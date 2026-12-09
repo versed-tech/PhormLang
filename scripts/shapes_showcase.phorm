@@ -1,0 +1,198 @@
+// shapes_showcase.phorm -- five shapes bouncing around a window, cycling through the rainbow.
+//
+// Shows: an enum whose variants carry each shape's geometry (no class hierarchy), one
+// `switch` that draws every kind, coroutines that hold animation state between frames,
+// a user-defined operator, and the GL kit's window and shape primitives.
+//
+// Run: phorm scripts/shapes_showcase.phorm   (opens a window; close it to quit)
+import std;
+import gl_kit;
+import gl_font;
+import image;   // Color, rgba
+
+// ============================================================================
+// Geometry: what each kind of shape needs, and nothing else
+// ============================================================================
+
+struct RectGeom { float width; float height; };
+struct CircleGeom { float radius; };
+struct TriangleGeom { float size; };            // side length of an equilateral triangle
+struct EllipseGeom { float radiusH; float radiusV; };
+struct PolygonGeom { int sides; float radius; float rotation; };   // rotation in degrees
+
+// A shape is exactly one of these. Reading the wrong variant's payload stops the
+// program rather than reading garbage.
+enum Shape : u8 {
+    rect(RectGeom),
+    circle(CircleGeom),
+    triangle(TriangleGeom),
+    ellipse(EllipseGeom),
+    polygon(PolygonGeom)
+};
+
+// ============================================================================
+// Motion
+// ============================================================================
+
+struct Vec2 { float x; float y; };
+
+// Moving a point by a velocity reads as `pos += vel`.
+operator += (Point* p, Vec2 v) -> void {
+    p.x += v.x;
+    p.y += v.y;
+}
+
+struct AnimatedShape {
+    Shape shape;
+    Point pos;      // the shape's centre
+    Vec2 vel;       // pixels per frame
+    int colorPhase;
+    int colorSpeed;
+};
+
+// Turns the velocity around at the edges of the window.
+function bounce(Point pos, Vec2* vel, float w, float h, float margin) -> void {
+    if (pos.x <= margin && vel.x < 0.0) { vel.x = -vel.x; }
+    if (pos.x >= w - margin && vel.x > 0.0) { vel.x = -vel.x; }
+    if (pos.y <= margin && vel.y < 0.0) { vel.y = -vel.y; }
+    if (pos.y >= h - margin && vel.y > 0.0) { vel.y = -vel.y; }
+}
+
+// A colour around the rainbow, `phase` from 0 to 767.
+function rainbowColor(int phase) -> Color {
+    int r = 0;
+    int g = 0;
+    int b = 0;
+    int segment = phase % 768;
+    if (segment < 256) {
+        r = 255;
+        g = segment;
+    } else if (segment < 512) {
+        r = 511 - segment;
+        g = 255;
+    } else {
+        g = 767 - segment;
+        b = segment - 512;
+    }
+    return rgba(r, g, b, 255);
+}
+
+// ============================================================================
+// Animation coroutines: each keeps its state in its own locals between yields
+// ============================================================================
+
+coroutine sizePulse(int minSize, int maxSize, int speed) -> int {
+    int size = minSize;
+    int dir = 1;
+    while (true) {
+        yield size;
+        size += dir * speed;
+        if (size >= maxSize) { size = maxSize; dir = -1; }
+        else if (size <= minSize) { size = minSize; dir = 1; }
+    }
+}
+
+coroutine rotator(float speed) -> float {
+    float angle = 0.0;
+    while (true) {
+        yield angle;
+        angle += speed;
+        if (angle >= 360.0) { angle -= 360.0; }
+    }
+}
+
+// ============================================================================
+// Drawing: one switch, every kind
+// ============================================================================
+
+function drawShape(Window* w, AnimatedShape* s, Color color) -> void {
+    switch (s.shape) {
+        case Shape::rect(r): {
+            Rect box = Rect(s.pos.x - r.width / 2.0, s.pos.y - r.height / 2.0, r.width, r.height);
+            w.draw_rect(box, color);
+        }
+        case Shape::circle(c):
+            w.draw_circle(s.pos, c.radius, color);
+        case Shape::triangle(t):
+            // An equilateral triangle is a 3-sided polygon whose corners lie on a
+            // circle of side / sqrt(3); a corner pointing up is a rotation of -90 degrees.
+            w.draw_polygon(s.pos, 3, t.size / sqrt(3.0), -PI / 2.0, color);
+        case Shape::ellipse(e):
+            w.draw_ellipse(s.pos, e.radiusH, e.radiusV, color);
+        case Shape::polygon(p):
+            w.draw_polygon(s.pos, p.sides, p.radius, p.rotation * PI / 180.0, color);
+    }
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+
+#if (PLATFORM == "Windows")
+const char* FONT_PATH = "C:/Windows/Fonts/segoeui.ttf";
+#else
+const char* FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+#endif
+
+function main() -> int {
+    float screenW = 1024.0;
+    float screenH = 768.0;
+
+    GlResult<Window> opened = open("Phorm Language Showcase - Shapes", int(screenW), int(screenH));
+    if (opened.tag == GlResult<Window>::error) {
+        print(`cannot open a window: {opened.error}`);
+        return 1;
+    }
+    Window w = move(opened.ok);
+    w.set_target_fps(60);
+
+    // Text is optional: without the font, the shapes still draw.
+    Font title = font_open(FONT_PATH, 24);
+    Font small = font_open(FONT_PATH, 16);
+
+    AnimatedShape[] shapes = [
+        AnimatedShape{Shape::rect(RectGeom{60.0, 40.0}), Point(130, 120), Vec2{3.0, 2.0}, 0, 3},
+        AnimatedShape{Shape::circle(CircleGeom{35.0}), Point(300, 200), Vec2{-2.0, 3.0}, 100, 5},
+        AnimatedShape{Shape::triangle(TriangleGeom{70.0}), Point(500, 150), Vec2{4.0, -2.0}, 200, 7},
+        AnimatedShape{Shape::ellipse(EllipseGeom{50.0, 30.0}), Point(700, 200), Vec2{-3.0, -3.0}, 300, 4},
+        AnimatedShape{Shape::polygon(PolygonGeom{6, 40.0, 0.0}), Point(200, 400), Vec2{2.0, 4.0}, 400, 6}
+    ];
+
+    auto pulse = sizePulse(20, 50, 1);
+    auto spin = rotator(2.0);
+    Color background = rgba(30, 30, 40, 255);
+
+    until (w.should_close()) {
+        w.poll();
+        float radius = resume(pulse).Value;
+        float rotation = resume(spin).Value;
+
+        // Move, bounce and recolour every shape; circles pulse and polygons spin.
+        // The animations find their shapes by kind, not by position in the array.
+        // Every kind is listed, with no `default`: a new kind of shape does not
+        // compile until someone decides here whether it animates.
+        for shapes : s {
+            s.pos += s.vel;
+            bounce(s.pos, &s.vel, screenW, screenH, 50.0);
+            s.colorPhase = (s.colorPhase + s.colorSpeed) % 768;
+            switch (s.shape) {
+                case Shape::circle(c): c.radius = radius;
+                case Shape::polygon(p): p.rotation = rotation;
+                case Shape::rect, Shape::triangle, Shape::ellipse: {}
+            }
+        }
+
+        viewport(0, 0, w.width, w.height);
+        clear(background);
+        for shapes : s {
+            drawShape(&w, s, rainbowColor(s.colorPhase));
+        }
+        font_draw(&w, &title, "Phorm Language Showcase", 10.0, 34.0, rgba(255, 255, 255, 255));
+        font_draw(&w, &small, "an enum per shape, one switch to draw them, coroutines for the animation",
+                  10.0, 60.0, rgba(200, 200, 200, 255));
+        w.swap();
+        w.pace();
+    }
+    w.close();
+    return 0;
+}

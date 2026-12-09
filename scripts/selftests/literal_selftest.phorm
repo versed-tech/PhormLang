@@ -1,0 +1,60 @@
+// Self-test: #literal / sigil parser-position dispatch. The no-prefix regex
+// sigil `/.../ ` is recognized as a sigil in nud (operand) position and stays
+// division in led position; it dispatches correctly in nested parser positions
+// (call args, ternary branches, f-string interpolation).
+//
+// In conphorm/test_literal.cpp (compile diagnostics, tryTypeCheck +
+// REQUIRE_FALSE): handler compile_error surfacing, duplicate-sigil conflict,
+// handler-return-type-must-be-Syntax, handler-arity, malformed-sigil-pair.
+//
+// The literals are the `regex` module's (`/.../` and `re/.../`); PCRE2's `re`
+// registers `re_/.../` beside them, and importing both is not a conflict. Neither
+// is in std, so both are imported explicitly.
+import regex;
+import re;
+import string;
+import testkit;
+
+function lit_id(int x) -> int { return x; }
+
+function t_nud_dispatch() -> int {
+    int f = 0;
+    // `/` in nud (operand) position is the no-prefix regex sigil, not divide.
+    f += ok("=~ /\\d+/ in nud position", "abc123" =~ /\d+/);
+    f += ok("!~ /[0-9]+/ in nud position", "abc" !~ /[0-9]+/);
+    // Prefixed forms (lexer-emitted) are unaffected: regex's, then PCRE2's.
+    f += ok("prefixed re/\\d+/", "xy99" =~ re/\d+/);
+    f += ok("prefixed re_/\\d+/ (PCRE2)", "xy99" =~ re_/\d+/);
+    // A `g` literal is a ReGlobal: `=~` gives every match.
+    regex.CaptureSet all = ("a1 b22 c333" =~ /\d+/g);
+    f += eq_z("global literal finds every match", count(&all), 3);
+    // `/` in led position is still division.
+    f += eq_i("led-position '/' is division", 100 / 4, 25);
+    // A binary operator after a bare literal is infix: the literal is the operand
+    // before it, as a prefixed one is.
+    f += ok("&& after a bare literal", "abc" =~ /b/ && "abc" !~ /z/);
+    bool either = "abc" =~ /z/ || "abc" =~ /c/;
+    f += ok("|| after a bare literal", either);
+    return f;
+}
+
+function t_nested_positions() -> int {
+    int f = 0;
+    // sigil immediately after `(` as a call argument
+    int a = lit_id(("abc" =~ /abc/) ? 1 : 2);
+    f += eq_i("sigil after '(' in call arg", a, 1);
+    // sigil in both branches of a ternary
+    int b = ("foo" =~ /^f/) ? ("bar" =~ /z$/ ? 30 : 20) : 0;
+    f += eq_i("sigil in ternary then/else", b, 20);
+    // sigil inside an f-string interpolation
+    string s = `result-{("123" =~ /\d+/) ? "yes" : "no"}-end`;
+    f += eq_b("sigil in f-string interpolation", s == "result-yes-end", true);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_nud_dispatch();
+    fails += t_nested_positions();
+    return fails;
+}

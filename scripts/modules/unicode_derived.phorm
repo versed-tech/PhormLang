@@ -1,0 +1,14 @@
+// ============================================================================
+// unicode_derived.phorm -- the sets and value indices `unicode` derives, from the UCD
+// ============================================================================
+//
+// \w, \s, Cased, Case_Ignorable and Emoji as sets, \w's bitmap below U+0800, and the
+// segmentation and line-break value indices, computed by tools/unicode_gen from the
+// tables it builds (ucd_build_derived, through unicode_core) into unicode_derived_data.
+// Programs use it through the `unicode` module.
+
+import std;
+import unicode_core;
+import unicode_derived_data;
+
+export const DerivedSets DERIVED = derived_sets();

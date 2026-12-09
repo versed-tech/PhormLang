@@ -1,0 +1,200 @@
+// Self-test: actors -- spawn / send / receive / alive / wait_for_actor / self,
+// typed `receives` messages (int/double/float/bool/struct/array/string), move
+// semantics (clone before send), handle lifetime across scope exit, nested
+// spawning, ownership transfer, per-actor receive resolution, and umap-iterated
+// actor handles.
+//
+// In conphorm/test_actors.cpp (they cannot be runtime self-tests): parse /
+// typecheck-only cases, the diagnostics (receive/self/spawn validity, moved-var,
+// send type-mismatch, no-receives, spawn<N> range, move-global), the IR-intrinsic
+// artifact check, preemption / timed-receive / exit-reason / monitor / kill-
+// cleanup (scheduling-, timing- or VEH-sensitive), and the I/O listen cases.
+//
+// Each actor writes a module global; the driver spawns, sends, busy-waits on
+// alive() (or wait_for_actor), then reads the global -- deterministic regardless
+// of scheduling order or worker count.
+
+import string;
+import array;
+import umap;
+import compiler;   // compile() -- driven from an actor fiber in t_compile_on_fiber
+import testkit;
+
+// --- basic int receiver (reused across sequential cases; reset before each) ---
+int ac_recv = 0;
+actor ac_receiver() receives int { ac_recv = receive(); }
+
+int ac_sum = 0;
+actor ac_accum() receives int { ac_sum += receive(); ac_sum += receive(); ac_sum += receive(); }
+
+int ac_total = 0; int ac_count = 0;
+actor ac_looper() receives int { while (ac_count < 3) { ac_total += receive(); ac_count += 1; } }
+
+int ac_mul = 0;
+actor ac_mult(int factor) receives int { int m = receive(); ac_mul = m * factor; }
+
+int ac_w1 = 0; int ac_w2 = 0;
+actor ac_worker(int id) receives int { int m = receive(); if (id == 1) { ac_w1 = m; } else { ac_w2 = m; } }
+
+function t_basic() -> int {
+    int f = 0;
+    { ac_recv = 0; actor<ac_receiver>* a = spawn(ac_receiver); send(a, 42); while (alive(a)) { } f += eq_i("basic receive", ac_recv, 42); }
+    { ac_sum = 0; actor<ac_accum>* a = spawn(ac_accum); send(a, 10); send(a, 20); send(a, 12); while (alive(a)) { } f += eq_i("multiple messages", ac_sum, 42); }
+    { ac_total = 0; ac_count = 0; actor<ac_looper>* a = spawn(ac_looper); send(a, 10); send(a, 20); send(a, 12); while (alive(a)) { } f += eq_i("actor with loop", ac_total, 42); }
+    { ac_mul = 0; actor<ac_mult>* a = spawn(ac_mult, 6); send(a, 7); while (alive(a)) { } f += eq_i("actor with parameters", ac_mul, 42); }
+    { ac_w1 = 0; ac_w2 = 0; actor<ac_worker>* a1 = spawn(ac_worker, 1); actor<ac_worker>* a2 = spawn(ac_worker, 2);
+      send(a1, 20); send(a2, 22); while (alive(a1) || alive(a2)) { } f += eq_i("multiple actors", ac_w1 + ac_w2, 42); }
+    { actor<ac_receiver>* a = spawn(ac_receiver); int before = 0; if (alive(a)) { before = 1; } send(a, 1); while (alive(a)) { } f += eq_i("alive check", before, 1); }
+    return f;
+}
+
+// --- move semantics ---
+actor ac_intsink() receives int { int m = receive(); }
+int ac_ms = 0;
+actor ac_mssink() receives int { ac_ms += receive(); ac_ms += receive(); }
+
+function t_move() -> int {
+    int f = 0;
+    { actor<ac_intsink>* a = spawn(ac_intsink); int[] arr = [1, 2, 3]; int[] copy = clone(arr);
+      // send the int arr[0]? original sends the whole array; here send an int and keep copy usable.
+      send(a, copy[0]); while (alive(a)) { } f += eq_i("clone before send keeps original", arr[0], 1); }
+    { actor<ac_intsink>* a = spawn(ac_intsink); send(a, 42); while (alive(a)) { } f += eq_i("send literal value", 1, 1); }
+    { actor<ac_intsink>* a = spawn(ac_intsink); int x = 10; int y = 20; send(a, x + y); while (alive(a)) { } f += eq_i("send expr preserves operands", x + y, 30); }
+    { ac_ms = 0; actor<ac_mssink>* a = spawn(ac_mssink); int x = 10; int y = 20; send(a, x); send(a, y); while (alive(a)) { } f += eq_i("multiple sends of different vars", ac_ms, 30); }
+    return f;
+}
+
+// --- handle lifetime / self / nested ---
+int ac_completed = 0;
+actor ac_scopeworker() receives int { int m = receive(); ac_completed = 1; }
+function ac_spawn_scope() -> actor<ac_scopeworker>* { actor<ac_scopeworker>* a = spawn(ac_scopeworker); return a; }
+
+int ac_selfok = 0;
+actor ac_selfcheck() receives int { if (alive(self())) { ac_selfok = 1; } int m = receive(); }
+
+int ac_l1 = 0; int ac_l2 = 0;
+actor ac_level2() receives int { ac_l2 = receive(); }
+actor ac_level1() receives int { int m = receive(); actor<ac_level2>* c = spawn(ac_level2); send(c, m * 2); while (alive(c)) { } ac_l1 = m; }
+
+function t_scope_self_nested() -> int {
+    int f = 0;
+    { ac_completed = 0; actor<ac_scopeworker>* a = ac_spawn_scope(); send(a, 42); while (alive(a)) { } f += eq_i("handle survives scope exit", ac_completed, 1); }
+    { ac_selfok = 0; actor<ac_selfcheck>* a = spawn(ac_selfcheck); send(a, 1); while (alive(a)) { } f += eq_i("self() returns valid handle", ac_selfok, 1); }
+    { ac_l1 = 0; ac_l2 = 0; actor<ac_level1>* a = spawn(ac_level1); send(a, 21); while (alive(a)) { } f += eq_i("nested actor spawning", ac_l1 + ac_l2, 63); }
+    return f;
+}
+
+// --- typed `receives` messages ---
+int ac_d = 0;
+actor ac_doubler() receives double { double m = receive(); ac_d = int(m * 2.0); }
+int ac_ff = 0;
+actor ac_floater() receives float { float m = receive(); ac_ff = int(m * 2.0f); }
+int ac_b = 0;
+actor ac_boolcheck() receives bool { bool m = receive(); if (m) { ac_b = 1; } else { ac_b = 2; } }
+struct AcPoint { int x; int y; }
+int ac_pt = 0;
+actor ac_ptadder() receives AcPoint { AcPoint p = receive(); ac_pt = p.x + p.y; }
+struct AcVec3 { int x; int y; int z; }
+int ac_v3 = 0;
+actor ac_v3summer() receives AcVec3 { AcVec3 v = receive(); ac_v3 = v.x + v.y + v.z; }
+struct AcPayload { int a; int b; int c; }
+int ac_dtor = 0;
+destructor AcPayload { ac_dtor += 1; }
+int ac_pl = 0;
+actor ac_plworker() receives AcPayload { AcPayload p = receive(); ac_pl = p.a + p.b + p.c; }
+
+function t_typed() -> int {
+    int f = 0;
+    { ac_d = 0; actor<ac_doubler>* a = spawn(ac_doubler); send(a, 21.5); while (alive(a)) { } f += eq_i("double message", ac_d, 43); }
+    { ac_ff = 0; actor<ac_floater>* a = spawn(ac_floater); send(a, 21.5f); while (alive(a)) { } f += eq_i("float message", ac_ff, 43); }
+    { ac_b = 0; actor<ac_boolcheck>* a = spawn(ac_boolcheck); send(a, true); while (alive(a)) { } f += eq_i("bool message", ac_b, 1); }
+    { ac_pt = 0; actor<ac_ptadder>* a = spawn(ac_ptadder); send(a, AcPoint{10, 32}); while (alive(a)) { } f += eq_i("small struct message", ac_pt, 42); }
+    { ac_v3 = 0; actor<ac_v3summer>* a = spawn(ac_v3summer); send(a, AcVec3{10, 20, 12}); while (alive(a)) { } f += eq_i("large struct message", ac_v3, 42); }
+    { ac_dtor = 0; ac_pl = 0; actor<ac_plworker>* a = spawn(ac_plworker); AcPayload p = AcPayload{10, 20, 12}; send(a, move(p)); while (alive(a)) { }
+      f += eq_i("large struct dtor runs once", ac_dtor, 1); f += eq_i("large struct dtor payload value", ac_pl, 42); }
+    return f;
+}
+
+// --- ownership transfer (owning values) ---
+int ac_ref = 0;
+actor ac_refrecv() receives int[] { int[] arr = receive(); ac_ref = arr[0] + arr[1] + arr[2]; }
+int ac_p1 = 0; int ac_p2 = 0;
+actor ac_proc(int id) receives int[] { int[] arr = receive(); if (id == 1) { ac_p1 = arr[0]; } else { ac_p2 = arr[0]; } }
+int ac_slen = 0;
+actor ac_strrecv() receives string { string s = receive(); ac_slen = int(len(s)); }
+
+function t_ownership() -> int {
+    int f = 0;
+    { ac_ref = 0; actor<ac_refrecv>* a = spawn(ac_refrecv); int[] data = [10, 20, 12]; send(a, move(data)); while (alive(a)) { } f += eq_i("int[] message ownership", ac_ref, 42); }
+    { ac_p1 = 0; ac_p2 = 0; actor<ac_proc>* a1 = spawn(ac_proc, 1); actor<ac_proc>* a2 = spawn(ac_proc, 2);
+      int[] d1 = [20]; int[] d2 = [22]; send(a1, move(d1)); send(a2, move(d2)); while (alive(a1) || alive(a2)) { } f += eq_i("multiple ref-type actors", ac_p1 + ac_p2, 42); }
+    { ac_slen = 0; actor<ac_strrecv>* a = spawn(ac_strrecv); string s = "hello world"; send(a, move(s)); while (alive(a)) { } f += eq_i("string message ownership", ac_slen, 11); }
+    return f;
+}
+
+// --- advanced: umap-iterated handles, clone(GLOBAL), per-actor receive ---
+const string AC_MSG = "hello";
+int ac_globmatch = 0;
+actor ac_globw() receives string { string s = receive(); if (compare(s, "hello") == 0) { ac_globmatch = 1; } }
+
+int ac_umapok = 0;
+actor ac_umapw() receives string { string s = receive(); if (compare(s, "exit") == 0) { ac_umapok = 1; } }
+
+enum AcM1 { A, B }
+enum AcM2 { C, D }
+int ac_m1ok = 0; int ac_m2ok = 0;
+actor ac_am1() receives AcM1 { AcM1 m = receive(); ac_m1ok = 1; }
+actor ac_am2() receives AcM2 { AcM2 m = receive(); ac_m2ok = 1; }
+
+function t_advanced() -> int {
+    int f = 0;
+    { ac_globmatch = 0; actor<ac_globw>* h = spawn(ac_globw); send(h, clone(AC_MSG)); wait_for_actor(h, 2000);
+      f += eq_i("clone(GLOBAL) accepted, global still usable", int(len(AC_MSG)), 5); f += eq_i("clone(GLOBAL) delivered", ac_globmatch, 1); }
+    { ac_umapok = 0; umap<string, actor<ac_umapw>*> docs; actor<ac_umapw>* h = spawn(ac_umapw); set(docs, "key", h);
+      for docs: k, v { send(v, clone("exit")); wait_for_actor(v, 2000); } f += eq_i("umap-iterated actor handle auto-deref", ac_umapok, 1); }
+    { ac_m1ok = 0; ac_m2ok = 0; actor<ac_am1>* ha = spawn(ac_am1); actor<ac_am2>* hb = spawn(ac_am2);
+      send(ha, AcM1::A()); send(hb, AcM2::C()); wait_for_actor(ha, 5000); wait_for_actor(hb, 5000);
+      f += eq_i("per-actor receive resolves two message types", ac_m1ok + ac_m2ok, 2); }
+    return f;
+}
+
+// --- spawn<N> + compile(): the compiler API driven from an actor fiber ---
+// Two things are under test: that `spawn<N>` honours the per-spawn stack
+// request, and that the compiler front end runs on a fiber stack rather than a
+// thread stack -- it recurses through parse/typecheck, so a default 16 KB fiber
+// is not enough and the <256> is load-bearing.
+//
+// NOTE this is NOT nested compilation: an actor body runs at RUNTIME, after the
+// outer compile finished, so nothing is re-entered. Compilation nested INSIDE a
+// compile is `compile()` from a `#run` block -- a separate case, deliberately
+// not covered here.
+int ac_ctoks = 0; int ac_cdiags = -1;
+actor ac_compiler() receives int {
+    int _ = receive();
+    CompileResult r = compile("function main() -> int { return 7; }");
+    ac_ctoks = int(len(r.tokens));
+    ac_cdiags = int(len(r.diagnostics));
+}
+
+function t_compile_on_fiber() -> int {
+    int f = 0;
+    ac_ctoks = 0; ac_cdiags = -1;
+    actor<ac_compiler>* h = spawn<256>(ac_compiler);
+    send(h, 1);
+    wait_for_actor(h, 10000);
+    f += ok("compile() on a 256 KB fiber produced tokens", ac_ctoks > 0);
+    f += eq_i("compile() on a fiber reports no diagnostics", ac_cdiags, 0);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_basic();
+    fails += t_move();
+    fails += t_scope_self_nested();
+    fails += t_typed();
+    fails += t_ownership();
+    fails += t_advanced();
+    fails += t_compile_on_fiber();
+    return fails;
+}

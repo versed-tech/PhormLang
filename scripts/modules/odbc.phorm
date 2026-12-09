@@ -1,0 +1,1310 @@
+// ============================================================================
+// odbc.phorm — ODBC Database Access Module
+// ============================================================================
+//
+// Ergonomic, safe database access via ODBC. Supports any ODBC-compliant
+// database (SQL Server, PostgreSQL, MySQL, SQLite, etc.)
+//
+// Language features showcased:
+//   - OdbcResult<T> generic enum with postfix ! for error propagation
+//   - UFCS: db.query("..."), q.next(), q.cell("name"), q.get_int(0)
+//   - RAII: DbState and Stmt auto-cleanup via destructors
+//   - Move constructors for safe ownership transfer through result enums
+//   - Cell enum with typed payloads for column values
+//   - umap<string, int> for O(1) column name lookup
+//   - Params builder pattern for safe parameterized queries
+//   - Platform-conditional FFI via #if PLATFORM
+//   - Switch statements for type dispatch
+//
+// Usage — with ! operator (recommended):
+//
+//   import odbc;
+//
+//   function do_query() -> OdbcResult<ResultSet> {
+//       DbState db = open("Driver={SQL Server};Server=.;Database=test;Trusted_Connection=yes;")!;
+//
+//       Stmt q = db.query("SELECT id, name, age FROM users")!;
+//       while (q.next()!) {      // a fetch error is an error, not the end of the rows
+//           print(`{q.get_int(0)} | {q.get_text("name")} | {q.get_int("age")}`);
+//       }
+//
+//       // Prepared statement with parameters
+//       Stmt ps = db.prepare("SELECT * FROM users WHERE age > ?")!;
+//       ps.execute(sqlp[25])!;
+//       ResultSet rs = ps.fetch_result()!;
+//       return OdbcResult<ResultSet>::ok(rs);
+//   }
+//
+// Usage — with manual error checking:
+//
+//   function main() -> int {
+//       OdbcResult<DbState> db_res = open("Driver=...");
+//       if (db_res.tag == OdbcResult<DbState>::error) {
+//           print(`Error: {db_res.error}`);
+//           return 1;
+//       }
+//       DbState db = db_res.ok;
+//
+//       OdbcResult<Stmt> q_res = db.query("SELECT id, name FROM users");
+//       if (q_res.tag == OdbcResult<Stmt>::error) {
+//           print(`Query failed: {q_res.error}`);
+//           return 1;
+//       }
+//       Stmt q = q_res.ok;
+//       OdbcResult<bool> more = q.next();
+//       while (more.tag == OdbcResult<bool>::ok && more.ok) {
+//           Cell c = q.cell("name");
+//           if (c.tag == Cell::Text) { print(c.Text); }
+//           more = q.next();
+//       }
+//       if (more.tag == OdbcResult<bool>::error) { print(`Fetch failed: {more.error}`); }
+//
+//       // DML
+//       int rows = db.exec("DELETE FROM sessions WHERE expired = 1")!;
+//       print(`Deleted {rows} rows`);
+//
+//       // Transactions
+//       db.begin_transaction()!;
+//       db.exec("INSERT INTO audit (msg) VALUES ('start')")!;
+//       db.commit()!;
+//
+//       return 0;
+//   }
+
+import array;
+import string;
+import umap;
+import datetime;
+import result;   // Result<E,T>
+// The values, parameter lists and results (Cell, Column, ColType, Params, Row, ResultSet,
+// SqlResult), with their builders and accessors, shared with sqlite.
+import sql_proto;
+#if (PLATFORM == "Windows")
+import wstring;     // text as UTF-16 to and from the driver (TEXT ON WINDOWS, below)
+#endif
+// --define=ODBC_PROFILE: a profile zone around each call that reaches the server (open, a direct
+// query or exec, prepare, an execute, a transaction's end, a fetch), for the caller's report.
+#if (#defined(ODBC_PROFILE))
+import profile;
+#endif
+
+// ============================================================================
+// ODBC Constants (internal)
+// ============================================================================
+
+const int ODBC_HANDLE_ENV  = 1;
+const int ODBC_HANDLE_DBC  = 2;
+const int ODBC_HANDLE_STMT = 3;
+
+const int ODBC_SUCCESS           = 0;
+const int ODBC_SUCCESS_WITH_INFO = 1;
+const int ODBC_NO_DATA           = 100;
+const int ODBC_ERROR             = -1;
+
+const int ODBC_ATTR_ODBC_VERSION = 200;
+const int ODBC_OV_ODBC3          = 3;
+const int ODBC_IS_INTEGER        = -6;
+
+const int ODBC_DRIVER_NOPROMPT = 0;
+const int ODBC_NTS = -3;
+const size_t ODBC_NULL_IND = 0 - 1;
+
+const int ODBC_ATTR_AUTOCOMMIT = 102;
+const int ODBC_AUTOCOMMIT_ON   = 1;
+const int ODBC_AUTOCOMMIT_OFF  = 0;
+
+const int ODBC_COMMIT   = 0;
+const int ODBC_ROLLBACK = 1;
+
+const int ODBC_FREE_CLOSE        = 0;
+const int ODBC_FREE_UNBIND       = 2;
+const int ODBC_FREE_RESET_PARAMS = 3;
+
+const int ODBC_PARAM_INPUT = 1;
+
+// SQL data types
+const int ODBC_SQL_CHAR           = 1;
+const int ODBC_SQL_VARCHAR        = 12;
+const int ODBC_SQL_LONGVARCHAR    = -1;
+const int ODBC_SQL_WCHAR          = -8;
+const int ODBC_SQL_WVARCHAR       = -9;
+const int ODBC_SQL_WLONGVARCHAR   = -10;
+const int ODBC_SQL_INTEGER        = 4;
+const int ODBC_SQL_SMALLINT       = 5;
+const int ODBC_SQL_TINYINT        = -6;
+const int ODBC_SQL_BIGINT         = -5;
+const int ODBC_SQL_FLOAT          = 6;
+const int ODBC_SQL_DOUBLE         = 8;
+const int ODBC_SQL_REAL           = 7;
+const int ODBC_SQL_BIT            = -7;
+const int ODBC_SQL_NUMERIC        = 2;
+const int ODBC_SQL_DECIMAL        = 3;
+const int ODBC_SQL_TYPE_DATE      = 91;
+const int ODBC_SQL_TYPE_TIME      = 92;
+const int ODBC_SQL_TYPE_TIMESTAMP = 93;
+const int ODBC_SQL_BINARY         = -2;
+const int ODBC_SQL_VARBINARY      = -3;
+const int ODBC_SQL_LONGVARBINARY  = -4;
+
+// C data types (for SQLGetData / SQLBindParameter)
+const int ODBC_C_CHAR    = 1;
+const int ODBC_C_WCHAR   = -8;
+const int ODBC_SQL_WVARCHAR = -9;
+const int ODBC_SUCCESS_WITH_INFO = 1;
+const int ODBC_NO_TOTAL = -4;
+const int ODBC_C_SLONG   = 4;
+const int ODBC_C_DOUBLE  = 8;
+const int ODBC_C_FLOAT   = 7;
+const int ODBC_C_BIT     = -7;
+const int ODBC_C_BINARY  = -2;
+const int ODBC_C_SBIGINT = -25;
+const int ODBC_C_TYPE_DATE      = 91;
+const int ODBC_C_TYPE_TIME      = 92;
+const int ODBC_C_TYPE_TIMESTAMP = 93;
+
+// ============================================================================
+// ODBC date/time structs — match SQL_DATE_STRUCT, SQL_TIME_STRUCT,
+// SQL_TIMESTAMP_STRUCT from sqlext.h for zero-copy SQLGetData/SQLBindParameter.
+// ============================================================================
+
+struct OdbcDate {
+    i16 year;
+    u16 month;
+    u16 day;
+};
+
+struct OdbcTime {
+    u16 hour;
+    u16 minute;
+    u16 second;
+};
+
+struct OdbcTimestamp {
+    i16 year;
+    u16 month;
+    u16 day;
+    u16 hour;
+    u16 minute;
+    u16 second;
+    u32 fraction;  // nanoseconds
+};
+
+// ============================================================================
+// FFI — odbc32.dll on Windows, unixODBC's driver manager elsewhere
+// ============================================================================
+
+// SQLRETURN and SQLSMALLINT are 16 bits (sql.h), so every return and every
+// SQLSMALLINT* out-parameter is i16. Declared int, a negative code read back
+// zero-extended: SQL_ERROR as 65535 and SQL_LONGVARCHAR (-1) as type 65535.
+// Narrow IN parameters may stay int: the callee reads their low bits.
+//
+// unixODBC exports the same names, the ...A (ANSI) ones included, with SQLLEN and SQLULEN 64 bits
+// (its default build), so one list serves both. A driver there is named as in its odbcinst.ini
+// (Ubuntu's odbc-postgresql: "PostgreSQL Unicode", "PostgreSQL ANSI").
+#from #if (PLATFORM == "Windows") "odbc32.dll" #else "libodbc.so.2" #endif {
+    extern function SQLAllocHandle(int handleType, void* input, void** output) -> i16 as _SQLAllocHandle;
+    extern function SQLFreeHandle(int handleType, void* handle) -> i16 as _SQLFreeHandle;
+    extern function SQLSetEnvAttr(void* env, int attr, int value, int strLen) -> i16 as _SQLSetEnvAttr;
+    extern function SQLDriverConnectA(void* dbc, void* hwnd, const char* inStr, int inLen, char* outStr, int outBufLen, i16* outLen, int completion) -> i16 as _SQLDriverConnect;
+    extern function SQLDisconnect(void* dbc) -> i16 as _SQLDisconnect;
+    extern function SQLSetConnectAttr(void* dbc, int attr, int value, int strLen) -> i16 as _SQLSetConnectAttr;
+    extern function SQLEndTran(int handleType, void* handle, int completionType) -> i16 as _SQLEndTran;
+
+    extern function SQLFreeStmt(void* stmt, int option) -> i16 as _SQLFreeStmt;
+    extern function SQLPrepareA(void* stmt, const char* sql, int sqlLen) -> i16 as _SQLPrepare;
+    extern function SQLExecute(void* stmt) -> i16 as _SQLExecute;
+    extern function SQLExecDirectA(void* stmt, const char* sql, int sqlLen) -> i16 as _SQLExecDirect;
+    extern function SQLPrepareW(void* stmt, const u16* sql, int sqlLen) -> i16 as _SQLPrepareW;
+    extern function SQLExecDirectW(void* stmt, const u16* sql, int sqlLen) -> i16 as _SQLExecDirectW;
+    extern function SQLBindParameter(void* stmt, int paramNum, int ioType, int cType, int sqlType,
+        size_t colSize, int decDigits, void* valueBuf, size_t bufLen, size_t* indPtr) -> i16 as _SQLBindParameter;
+
+    extern function SQLNumResultCols(void* stmt, i16* count) -> i16 as _SQLNumResultCols;
+    extern function SQLDescribeColA(void* stmt, int col, char* nameBuf, int nameBufLen,
+        i16* nameLen, i16* dataType, size_t* colSize, i16* decDigits, i16* nullable) -> i16 as _SQLDescribeCol;
+    extern function SQLFetch(void* stmt) -> i16 as _SQLFetch;
+    extern function SQLGetData(void* stmt, int col, int targetType,
+        void* targetBuf, size_t bufLen, size_t* indPtr) -> i16 as _SQLGetData;
+    extern function SQLRowCount(void* stmt, size_t* count) -> i16 as _SQLRowCount;
+    extern function SQLCloseCursor(void* stmt) -> i16 as _SQLCloseCursor;
+    extern function SQLMoreResults(void* stmt) -> i16 as _SQLMoreResults;
+
+    extern function SQLGetDiagRecA(int handleType, void* handle, int recNum,
+        char* sqlState, int* nativeErr, char* msgBuf, int msgBufLen, i16* msgLen) -> i16 as _SQLGetDiagRec;
+}
+
+// ============================================================================
+// OdbcResult<T> — Generic result enum with ! operator for error propagation
+// ============================================================================
+//
+// Every fallible ODBC operation returns OdbcResult<T>.
+// Use postfix ! to unwrap the ok value or propagate the error to the caller:
+//   DbState db = open("...")!;           // unwrap or early-return error
+//   Stmt q = db.query("SELECT ...")!;    // chain naturally
+//
+// The caller's return type must also have an error(string) variant for ! to work.
+
+// sql_proto's SqlResult under this module's own name, which its call sites use.
+export using<T> OdbcResult = SqlResult<T>;
+
+// ============================================================================
+// DbState — ODBC connection (RAII)
+// ============================================================================
+
+export struct DbState {
+    string conn_str;     // stored for reconnection on copy (ODBC pooling makes this cheap)
+    void* env_handle;
+    void* dbc_handle;
+    int tz_offset_min;   // server's UTC offset in minutes, queried at connection time
+};
+
+function DbState() -> DbState {
+    DbState result;
+    return result;
+}
+
+// Copy constructor: reconnect using the stored connection string.
+// ODBC connection pooling ensures this is fast (reuses the physical connection).
+function DbState(const DbState* src) -> DbState {
+    DbState result;
+    result.conn_str = src.conn_str;
+    result.tz_offset_min = src.tz_offset_min;
+
+    int rc = _SQLAllocHandle(ODBC_HANDLE_ENV, null, &result.env_handle);
+    if (!_odbc_ok(rc)) { return result; }
+
+    rc = _SQLSetEnvAttr(result.env_handle, ODBC_ATTR_ODBC_VERSION, ODBC_OV_ODBC3, ODBC_IS_INTEGER);
+    if (!_odbc_ok(rc)) { return result; }
+
+    rc = _SQLAllocHandle(ODBC_HANDLE_DBC, result.env_handle, &result.dbc_handle);
+    if (!_odbc_ok(rc)) { return result; }
+
+    i16 out_len = 0;
+    rc = _SQLDriverConnect(result.dbc_handle, null, data(result.conn_str), ODBC_NTS,
+        null, 0, &out_len, ODBC_DRIVER_NOPROMPT);
+    return result;
+}
+
+destructor DbState {
+    if (this.dbc_handle !=@ null) {
+        _SQLDisconnect(this.dbc_handle);
+        _SQLFreeHandle(ODBC_HANDLE_DBC, this.dbc_handle);
+        this.dbc_handle =@ null;
+    }
+    if (this.env_handle !=@ null) {
+        _SQLFreeHandle(ODBC_HANDLE_ENV, this.env_handle);
+        this.env_handle =@ null;
+    }
+}
+
+function DbState(DbState&& src) -> DbState {
+    DbState result;
+    memcpy(&result, &src, sizeof<DbState>());
+    memset(&src, 0, sizeof<DbState>());
+    return result;
+}
+
+// ============================================================================
+// Stmt — ODBC statement / cursor (RAII)
+// ============================================================================
+
+export struct Stmt {
+    void* handle;
+    void* db_handle;
+    Array<Column> cols;
+    umap<string, int> col_index;
+    int num_cols;
+    int tz_offset_min;
+    bool prepared;
+    bool has_results;
+};
+
+function Stmt() -> Stmt {
+    Stmt result;
+    return result;
+}
+
+// Move-only. A statement handle has one owner, and a copy cannot be made: an
+// executed statement's cursor cannot be duplicated, and re-running the query
+// (as sqlite's Stmt re-prepares) would run it twice. A copy constructor that
+// copied the handle and left the source to free it would make `query`'s
+// `ok(q)` return a statement whose handle `q`'s destructor had already freed
+// (every fetch SQL_INVALID_HANDLE). With no copy constructor, `ok(q)` moves
+// `q` into the result.
+function Stmt(Stmt* src) -> Stmt = delete;
+
+destructor Stmt {
+    if (this.handle !=@ null) {
+        _SQLFreeHandle(ODBC_HANDLE_STMT, this.handle);
+        this.handle =@ null;
+    }
+}
+
+function Stmt(Stmt&& src) -> Stmt {
+    Stmt result;
+    memcpy(&result, &src, sizeof<Stmt>());
+    memset(&src, 0, sizeof<Stmt>());
+    return result;
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+function _odbc_ok(int rc) -> bool {
+    return rc == ODBC_SUCCESS || rc == ODBC_SUCCESS_WITH_INFO;
+}
+
+// Whether an execute succeeded. SQL_NO_DATA is a success there: a searched UPDATE or DELETE that
+// matched no row returns it (psqlODBC does), and its row count is 0.
+export function _executed(int rc) -> bool { return _odbc_ok(rc) || rc == ODBC_NO_DATA; }
+
+function _get_diag(int handle_type, void* handle) -> string {
+    char<8> sqlstate;
+    int native_err = 0;
+    char<512> msg;
+    i16 msg_len = 0;
+    int rc = _SQLGetDiagRec(handle_type, handle, 1,
+        begin(sqlstate), &native_err, begin(msg), 512, &msg_len);
+    if (_odbc_ok(rc)) { return begin(msg); }
+    return "Unknown ODBC error";
+}
+
+// Query the server's UTC offset in minutes.
+function _query_tz_offset(void* dbc_handle) -> int {
+    void* sh = null;
+    int rc = _SQLAllocHandle(ODBC_HANDLE_STMT, dbc_handle, &sh);
+    if (!_odbc_ok(rc)) { return 0; }
+
+    rc = _SQLExecDirect(sh, "SELECT EXTRACT(timezone FROM CURRENT_TIMESTAMP)::int", ODBC_NTS);
+    if (!_odbc_ok(rc)) {
+        _SQLFreeHandle(ODBC_HANDLE_STMT, sh);
+        return 0;
+    }
+
+    rc = _SQLFetch(sh);
+    if (!_odbc_ok(rc)) {
+        _SQLFreeHandle(ODBC_HANDLE_STMT, sh);
+        return 0;
+    }
+
+    int offset_secs = 0;
+    size_t ind = 0;
+    _SQLGetData(sh, 1, ODBC_C_SLONG, &offset_secs, 4, &ind);
+    _SQLFreeHandle(ODBC_HANDLE_STMT, sh);
+    return offset_secs / 60;
+}
+
+function _classify_sql_type(int sql_type) -> ColType {
+    switch (sql_type) {
+        case ODBC_SQL_INTEGER, ODBC_SQL_SMALLINT, ODBC_SQL_TINYINT, ODBC_SQL_BIGINT:
+            return ColType::Integer;
+        case ODBC_SQL_FLOAT, ODBC_SQL_DOUBLE, ODBC_SQL_REAL, ODBC_SQL_NUMERIC, ODBC_SQL_DECIMAL:
+            return ColType::Float;
+        case ODBC_SQL_BIT:
+            return ColType::Bool;
+        case ODBC_SQL_TYPE_DATE:
+            return ColType::Date;
+        case ODBC_SQL_TYPE_TIME:
+            return ColType::Time;
+        case ODBC_SQL_TYPE_TIMESTAMP:
+            return ColType::Timestamp;
+        case ODBC_SQL_BINARY, ODBC_SQL_VARBINARY, ODBC_SQL_LONGVARBINARY:
+            return ColType::Binary;
+        case ODBC_SQL_CHAR, ODBC_SQL_VARCHAR, ODBC_SQL_LONGVARCHAR,
+             ODBC_SQL_WCHAR, ODBC_SQL_WVARCHAR, ODBC_SQL_WLONGVARCHAR:
+            return ColType::Text;
+        default:
+            print(`odbc: unknown SQL type code {sql_type}`);
+            return ColType::Unknown;
+    }
+}
+
+function _populate_columns(Stmt* q) -> void {
+    i16 nc = 0;
+    _SQLNumResultCols(q.handle, &nc);
+    q.num_cols = nc;
+
+    while (len(q.cols) > 0) { pop(q.cols); }
+    clear(q.col_index);
+
+    int i = 0;
+    while (i < nc) {
+        char<256> name_buf;
+        i16 name_len = 0;
+        i16 data_type = 0;
+        size_t col_size = 0;
+        i16 dec_digits = 0;
+        i16 nullable = 0;
+
+        _SQLDescribeCol(q.handle, i + 1, begin(name_buf), 256,
+            &name_len, &data_type, &col_size, &dec_digits, &nullable);
+
+        Column col;
+        col.name = begin(name_buf);
+        col.sql_type = data_type;
+        col.col_type = _classify_sql_type(data_type);
+        col.size = int(col_size);
+        col.decimals = dec_digits;
+        col.nullable = nullable == 1;
+
+        set(q.col_index, col.name, i);
+        push(q.cols, col);
+        ++i;
+    }
+}
+
+// Fill an OdbcTimestamp from a DateTime and bind it as SQL_TYPE_TIMESTAMP.
+// Both timestamp arms of _bind_and_execute need exactly this and differ only in
+// where the DateTime comes from, so the seven-field fill lives here once -- two
+// copies of it would drift a field at a time and each drift is silent.
+function _bind_timestamp(Stmt* q, int param_num, DateTime dt,
+                         u8* val_ptr, size_t* ind_ptr) -> void {
+    OdbcTimestamp* ots_ptr = val_ptr;
+    ots_ptr.year = i16(dt.date.year);
+    ots_ptr.month = u16(dt.date.month);
+    ots_ptr.day = u16(dt.date.day);
+    ots_ptr.hour = u16(dt.time.hour);
+    ots_ptr.minute = u16(dt.time.minute);
+    ots_ptr.second = u16(dt.time.second);
+    ots_ptr.fraction = dt.time.nanos;
+    *ind_ptr = 0;
+    _SQLBindParameter(q.handle, param_num, ODBC_PARAM_INPUT,
+        ODBC_C_TYPE_TIMESTAMP, ODBC_SQL_TYPE_TIMESTAMP, 23, 3,
+        val_ptr, sizeof<OdbcTimestamp>(), ind_ptr);
+}
+
+// TEXT ON WINDOWS. The Windows driver manager converts text read or bound as SQL_C_CHAR, and SQL
+// passed to the ...A functions, to and from the process's ANSI code page, so UTF-8 does not survive
+// it: an em dash read from Postgres came back as 0x97 (Windows-1252's). There, text goes as UTF-16
+// (SQL_C_WCHAR, the ...W functions) and is converted to and from UTF-8 here. unixODBC passes the
+// bytes of SQL_C_CHAR through, so elsewhere they stay UTF-8 as they are.
+
+// The statement `sql` run directly (SQLExecDirect).
+function _exec_direct(void* stmt, const char* sql) -> int {
+#if (PLATFORM == "Windows")
+    wstring w = sql;
+    return _SQLExecDirectW(stmt, data(&w), ODBC_NTS);
+#else
+    return _SQLExecDirect(stmt, sql, ODBC_NTS);
+#endif
+}
+
+// The statement `sql` prepared (SQLPrepare).
+function _prepare_sql(void* stmt, const char* sql) -> int {
+#if (PLATFORM == "Windows")
+    wstring w = sql;
+    return _SQLPrepareW(stmt, data(&w), ODBC_NTS);
+#else
+    return _SQLPrepare(stmt, sql, ODBC_NTS);
+#endif
+}
+
+// A text column's value, read whole as UTF-8 (`*is_null` when it is NULL): in pieces until the driver
+// has no more, so a long text is not cut at the buffer.
+function _read_text(void* stmt, int odbc_col, bool* is_null) -> string {
+#if (PLATFORM == "Windows")
+    const int ctype = ODBC_C_WCHAR;
+    const size_t unit = 2;
+#else
+    const int ctype = ODBC_C_CHAR;
+    const size_t unit = 1;
+#endif
+    const size_t cap = 8192;
+    u8* buf = alloc(cap);
+    u8[] bytes;
+    *is_null = false;
+    while (true) {
+        size_t ind = 0;
+        const int rc = _SQLGetData(stmt, odbc_col, ctype, buf, cap, &ind);
+        if (!_odbc_ok(rc)) { break; }
+        if (ind == ODBC_NULL_IND) {
+            *is_null = true;
+            break;
+        }
+        // A piece that did not fit fills the buffer but its terminator.
+        const bool more = rc == ODBC_SUCCESS_WITH_INFO && (ind == size_t(ODBC_NO_TOTAL) || ind > cap - unit);
+        const size_t got = more ? cap - unit : ind;
+        for 0..got : i { push(bytes, buf[i]); }
+        if (!more) { break; }
+    }
+    free(buf);
+#if (PLATFORM == "Windows")
+    wstring w;
+    for 0..(len(bytes) / 2) : k {
+        const u16 lo = bytes[2 * k];
+        const u16 hi = bytes[2 * k + 1];
+        push(w.buf, u16(lo | (hi << 8)));
+    }
+    push(w.buf, 0);
+    return to_string(w);
+#else
+    string out;
+    for bytes : b { push_back(&out, char(*b)); }
+    return out;
+#endif
+}
+
+// A text parameter's value in a buffer the caller frees, its length in bytes in `*bytes`: UTF-16 on
+// Windows, the string's bytes elsewhere, each with its terminator (written, not copied: an empty
+// string has no buffer, data() is null).
+export function _text_param_buf(const string s, size_t* bytes) -> u8* {
+#if (PLATFORM == "Windows")
+    wstring w = s;
+    const size_t n = len(w) * 2;
+    u8* buf = alloc(n + 2);
+    if (n > 0) { memcpy(buf, data(&w), n); }
+    buf[n] = 0;
+    buf[n + 1] = 0;
+    *bytes = n;
+    return buf;
+#else
+    const size_t slen = len(s);
+    u8* buf = alloc(slen + 1);
+    if (slen > 0) { memcpy(buf, data(s), slen); }
+    buf[slen] = 0;
+    *bytes = slen;
+    return buf;
+#endif
+}
+
+function _bind_and_execute(Stmt* q, Params* p) -> int {
+    int n = int(len(p.values));
+    if (n == 0) { return _SQLExecute(q.handle); }
+
+    // A slot is the widest value a parameter can take, then its indicator.
+    // The indicator MUST sit past the value: an OdbcTimestamp is 16 bytes, so
+    // an indicator overlapping that span is both written by the struct fill and
+    // writes back over it -- `*ind_ptr = 0` would zero minute, second and
+    // fraction, and the query would still succeed.
+    size_t val_size = sizeof<OdbcTimestamp>();
+    size_t slot_size = val_size + sizeof<size_t>();
+    u8* buf = alloc(n * slot_size);
+    memset(buf, 0, n * slot_size);
+
+    Array<u8*> text_bufs;
+
+    int i = 0;
+    while (i < n) {
+        size_t off = i * slot_size;
+        u8* val_ptr = buf +@ off;
+        size_t* ind_ptr = size_t*(buf +@ (off + val_size));
+        Cell c = p.values[i];
+
+        switch (c.tag) {
+            case Cell::Int:
+                *int*(val_ptr) = c.Int;
+                *ind_ptr = 0;
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_SLONG, ODBC_SQL_INTEGER, 10, 0,
+                    val_ptr, 4, ind_ptr);
+            case Cell::Double:
+                *double*(val_ptr) = c.Double;
+                *ind_ptr = 0;
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_DOUBLE, ODBC_SQL_DOUBLE, 15, 0,
+                    val_ptr, 8, ind_ptr);
+            case Cell::Text:
+                size_t tbytes = 0;
+                u8* text_buf = _text_param_buf(c.Text, &tbytes);
+                push(text_bufs, text_buf);
+                *ind_ptr = tbytes;
+#if (PLATFORM == "Windows")
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_WCHAR, ODBC_SQL_WVARCHAR, tbytes > 0 ? tbytes / 2 : 1, 0,
+                    text_buf, tbytes + 2, ind_ptr);
+#else
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_CHAR, ODBC_SQL_VARCHAR, tbytes, 0,
+                    text_buf, tbytes + 1, ind_ptr);
+#endif
+            case Cell::Bool:
+                if (c.Bool) { *val_ptr = 1; }
+                *ind_ptr = 0;
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_BIT, ODBC_SQL_BIT, 1, 0,
+                    val_ptr, 1, ind_ptr);
+            case Cell::Date:
+                OdbcDate* od_ptr = val_ptr;
+                od_ptr.year = i16(c.Date.year);
+                od_ptr.month = u16(c.Date.month);
+                od_ptr.day = u16(c.Date.day);
+                *ind_ptr = 0;
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_TYPE_DATE, ODBC_SQL_TYPE_DATE, 10, 0,
+                    val_ptr, sizeof<OdbcDate>(), ind_ptr);
+            case Cell::Time:
+                OdbcTime* ot_ptr = val_ptr;
+                ot_ptr.hour = u16(c.Time.hour);
+                ot_ptr.minute = u16(c.Time.minute);
+                ot_ptr.second = u16(c.Time.second);
+                *ind_ptr = 0;
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_TYPE_TIME, ODBC_SQL_TYPE_TIME, 8, 0,
+                    val_ptr, sizeof<OdbcTime>(), ind_ptr);
+            case Cell::Timestamp:
+                _bind_timestamp(q, i + 1, c.Timestamp, val_ptr, ind_ptr);
+            case Cell::TimestampTz:
+                // SQL_TYPE_TIMESTAMP carries no zone, so what goes on the wire
+                // is the wall time in the CONNECTION's offset. That is the
+                // inverse of _read_cell, which tags the naive timestamp it
+                // reads back with that same q.tz_offset_min, so a value
+                // round-trips through the database unchanged.
+                DateTimeTz at_conn = to_datetime_tz(to_instant(c.TimestampTz),
+                                                    q.tz_offset_min);
+                _bind_timestamp(q, i + 1, at_conn.dt, val_ptr, ind_ptr);
+            case Cell::I64:
+                *i64*(val_ptr) = c.I64;
+                *ind_ptr = 0;
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_SBIGINT, ODBC_SQL_BIGINT, 19, 0,
+                    val_ptr, 8, ind_ptr);
+            case Cell::Bytes:
+                // Owned for the execute like a text value's copy; at least one byte allocated, so
+                // an empty value still binds a valid buffer.
+                size_t blen = len(c.Bytes);
+                u8* bytes_buf = alloc(blen > 0 ? blen : 1);
+                if (blen > 0) { memcpy(bytes_buf, &c.Bytes[0], blen); }
+                push(text_bufs, bytes_buf);
+                *ind_ptr = blen;
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_BINARY, ODBC_SQL_LONGVARBINARY, blen > 0 ? blen : 1, 0,
+                    bytes_buf, blen, ind_ptr);
+            case Cell::Null:
+                *ind_ptr = ODBC_NULL_IND;
+                _SQLBindParameter(q.handle, i + 1, ODBC_PARAM_INPUT,
+                    ODBC_C_CHAR, ODBC_SQL_VARCHAR, 1, 0,
+                    null, 0, ind_ptr);
+        }
+        ++i;
+    }
+
+    int rc = _SQLExecute(q.handle);
+
+    i = 0;
+    while (i < int(len(text_bufs))) {
+        free(text_bufs[i]);
+        ++i;
+    }
+    free(buf);
+    return rc;
+}
+
+function _read_cell(Stmt* q, int col) -> Cell {
+    int odbc_col = col + 1;
+    if (col < 0 || col >= q.num_cols) { return Cell::Null(); }
+
+    Column meta = q.cols[col];
+
+    switch (meta.col_type) {
+        case ColType::Integer:
+            int int_val = 0;
+            size_t int_ind = 0;
+            _SQLGetData(q.handle, odbc_col, ODBC_C_SLONG, &int_val, 4, &int_ind);
+            if (int_ind == ODBC_NULL_IND) { return Cell::Null(); }
+            return Cell::Int(int_val);
+
+        case ColType::Float:
+            double dbl_val = 0.0;
+            size_t dbl_ind = 0;
+            _SQLGetData(q.handle, odbc_col, ODBC_C_DOUBLE, &dbl_val, 8, &dbl_ind);
+            if (dbl_ind == ODBC_NULL_IND) { return Cell::Null(); }
+            return Cell::Double(dbl_val);
+
+        case ColType::Bool:
+            int bit_val = 0;
+            size_t bit_ind = 0;
+            _SQLGetData(q.handle, odbc_col, ODBC_C_BIT, &bit_val, 1, &bit_ind);
+            if (bit_ind == ODBC_NULL_IND) { return Cell::Null(); }
+            return Cell::Bool(bit_val != 0);
+
+        case ColType::Date:
+            OdbcDate od;
+            size_t date_ind = 0;
+            _SQLGetData(q.handle, odbc_col, ODBC_C_TYPE_DATE, &od, sizeof<OdbcDate>(), &date_ind);
+            if (date_ind == ODBC_NULL_IND) { return Cell::Null(); }
+            return Cell::Date(date(od.year, od.month, od.day));
+
+        case ColType::Time:
+            OdbcTime ot;
+            size_t time_ind = 0;
+            _SQLGetData(q.handle, odbc_col, ODBC_C_TYPE_TIME, &ot, sizeof<OdbcTime>(), &time_ind);
+            if (time_ind == ODBC_NULL_IND) { return Cell::Null(); }
+            return Cell::Time(time(ot.hour, ot.minute, ot.second));
+
+        case ColType::Timestamp:
+            OdbcTimestamp ots;
+            size_t ts_ind = 0;
+            _SQLGetData(q.handle, odbc_col, ODBC_C_TYPE_TIMESTAMP, &ots, sizeof<OdbcTimestamp>(), &ts_ind);
+            if (ts_ind == ODBC_NULL_IND) { return Cell::Null(); }
+            DateTime dt_val = datetime(ots.year, ots.month, ots.day,
+                                       ots.hour, ots.minute, ots.second);
+            dt_val.time.nanos = int(ots.fraction);
+            return Cell::TimestampTz(with_offset(dt_val, q.tz_offset_min));
+
+        default:
+            bool txt_null = false;
+            const string txt_result = _read_text(q.handle, odbc_col, &txt_null);
+            if (txt_null) { return Cell::Null(); }
+            return Cell::Text(txt_result);
+    }
+}
+
+// ============================================================================
+// open — Connect to database
+// ============================================================================
+
+export function open(const char* conn_str) -> OdbcResult<DbState> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: open");
+#endif
+    DbState state;
+    state.conn_str = conn_str;
+
+    int rc = _SQLAllocHandle(ODBC_HANDLE_ENV, null, &state.env_handle);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<DbState>::error(string("Failed to allocate ODBC environment"));
+    }
+
+    rc = _SQLSetEnvAttr(state.env_handle, ODBC_ATTR_ODBC_VERSION, ODBC_OV_ODBC3, ODBC_IS_INTEGER);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<DbState>::error(_get_diag(ODBC_HANDLE_ENV, state.env_handle));
+    }
+
+    rc = _SQLAllocHandle(ODBC_HANDLE_DBC, state.env_handle, &state.dbc_handle);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<DbState>::error(_get_diag(ODBC_HANDLE_ENV, state.env_handle));
+    }
+
+    i16 out_len = 0;
+    rc = _SQLDriverConnect(state.dbc_handle, null, conn_str, ODBC_NTS,
+        null, 0, &out_len, ODBC_DRIVER_NOPROMPT);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<DbState>::error(_get_diag(ODBC_HANDLE_DBC, state.dbc_handle));
+    }
+
+    state.tz_offset_min = _query_tz_offset(state.dbc_handle);
+    return OdbcResult<DbState>::ok(state);
+}
+
+export function open(const string conn_str) -> OdbcResult<DbState> {
+    return open(data(conn_str));
+}
+
+// ============================================================================
+// DbState — query / exec / prepare / close / transactions
+// ============================================================================
+
+export function close(DbState* db) -> void {
+    if (db.dbc_handle !=@ null) {
+        _SQLDisconnect(db.dbc_handle);
+        _SQLFreeHandle(ODBC_HANDLE_DBC, db.dbc_handle);
+        db.dbc_handle =@ null;
+    }
+    if (db.env_handle !=@ null) {
+        _SQLFreeHandle(ODBC_HANDLE_ENV, db.env_handle);
+        db.env_handle =@ null;
+    }
+}
+
+// Execute a SQL query directly. Returns a Stmt ready to iterate.
+// Usage: Stmt q = db.query("SELECT * FROM users")!;
+export function query(DbState* db, const char* sql) -> OdbcResult<Stmt> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: query");
+#endif
+    Stmt q;
+    q.db_handle =@ db.dbc_handle;
+    q.tz_offset_min = db.tz_offset_min;
+
+    int rc = _SQLAllocHandle(ODBC_HANDLE_STMT, db.dbc_handle, &q.handle);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<Stmt>::error(_get_diag(ODBC_HANDLE_DBC, db.dbc_handle));
+    }
+
+    rc = _exec_direct(q.handle, sql);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<Stmt>::error(_get_diag(ODBC_HANDLE_STMT, q.handle));
+    }
+
+    _populate_columns(&q);
+    q.has_results = true;
+    return OdbcResult<Stmt>::ok(q);
+}
+
+export function query(DbState* db, const string sql) -> OdbcResult<Stmt> {
+    return query(db, data(sql));
+}
+
+// Execute a DML statement. Returns affected row count.
+// Usage: int rows = db.exec("DELETE FROM old_records")!;
+export function exec(DbState* db, const char* sql) -> OdbcResult<int> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: exec");
+#endif
+    void* sh = null;
+    int rc = _SQLAllocHandle(ODBC_HANDLE_STMT, db.dbc_handle, &sh);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<int>::error(_get_diag(ODBC_HANDLE_DBC, db.dbc_handle));
+    }
+
+    rc = _exec_direct(sh, sql);
+    if (!_executed(rc)) {
+        string err = _get_diag(ODBC_HANDLE_STMT, sh);
+        _SQLFreeHandle(ODBC_HANDLE_STMT, sh);
+        return OdbcResult<int>::error(err);
+    }
+
+    size_t count = 0;
+    _SQLRowCount(sh, &count);
+    _SQLFreeHandle(ODBC_HANDLE_STMT, sh);
+    return OdbcResult<int>::ok(int(count));
+}
+
+export function exec(DbState* db, const string sql) -> OdbcResult<int> {
+    return exec(db, data(sql));
+}
+
+// Prepare a SQL statement for later execution with parameters.
+// Usage: Stmt ps = db.prepare("SELECT * FROM users WHERE age > ?")!;
+export function prepare(DbState* db, const char* sql) -> OdbcResult<Stmt> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: prepare");
+#endif
+    Stmt q;
+    q.db_handle =@ db.dbc_handle;
+    q.tz_offset_min = db.tz_offset_min;
+
+    int rc = _SQLAllocHandle(ODBC_HANDLE_STMT, db.dbc_handle, &q.handle);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<Stmt>::error(_get_diag(ODBC_HANDLE_DBC, db.dbc_handle));
+    }
+
+    rc = _prepare_sql(q.handle, sql);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<Stmt>::error(_get_diag(ODBC_HANDLE_STMT, q.handle));
+    }
+
+    q.prepared = true;
+    return OdbcResult<Stmt>::ok(q);
+}
+
+export function prepare(DbState* db, const string sql) -> OdbcResult<Stmt> {
+    return prepare(db, data(sql));
+}
+
+export function begin_transaction(DbState* db) -> OdbcResult<bool> {
+    int rc = _SQLSetConnectAttr(db.dbc_handle, ODBC_ATTR_AUTOCOMMIT,
+        ODBC_AUTOCOMMIT_OFF, ODBC_IS_INTEGER);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<bool>::error(_get_diag(ODBC_HANDLE_DBC, db.dbc_handle));
+    }
+    return OdbcResult<bool>::ok(true);
+}
+
+export function commit(DbState* db) -> OdbcResult<bool> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: commit");
+#endif
+    int rc = _SQLEndTran(ODBC_HANDLE_DBC, db.dbc_handle, ODBC_COMMIT);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<bool>::error(_get_diag(ODBC_HANDLE_DBC, db.dbc_handle));
+    }
+    _SQLSetConnectAttr(db.dbc_handle, ODBC_ATTR_AUTOCOMMIT,
+        ODBC_AUTOCOMMIT_ON, ODBC_IS_INTEGER);
+    return OdbcResult<bool>::ok(true);
+}
+
+export function rollback(DbState* db) -> OdbcResult<bool> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: rollback");
+#endif
+    int rc = _SQLEndTran(ODBC_HANDLE_DBC, db.dbc_handle, ODBC_ROLLBACK);
+    if (!_odbc_ok(rc)) {
+        return OdbcResult<bool>::error(_get_diag(ODBC_HANDLE_DBC, db.dbc_handle));
+    }
+    _SQLSetConnectAttr(db.dbc_handle, ODBC_ATTR_AUTOCOMMIT,
+        ODBC_AUTOCOMMIT_ON, ODBC_IS_INTEGER);
+    return OdbcResult<bool>::ok(true);
+}
+
+// ============================================================================
+// Stmt — Execute prepared statements
+// ============================================================================
+
+// Execute a prepared query without parameters.
+export function execute(Stmt* q) -> OdbcResult<bool> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: execute");
+#endif
+    int rc = _SQLExecute(q.handle);
+    if (!_executed(rc)) {
+        return OdbcResult<bool>::error(_get_diag(ODBC_HANDLE_STMT, q.handle));
+    }
+    _populate_columns(q);
+    q.has_results = true;
+    return OdbcResult<bool>::ok(true);
+}
+
+// Execute a prepared query with parameters.
+// Usage: q.execute(params)!;
+export function execute(Stmt* q, Params p) -> OdbcResult<bool> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: execute");
+#endif
+    int rc = _bind_and_execute(q, &p);
+    if (!_executed(rc)) {
+        return OdbcResult<bool>::error(_get_diag(ODBC_HANDLE_STMT, q.handle));
+    }
+    _populate_columns(q);
+    q.has_results = true;
+    return OdbcResult<bool>::ok(true);
+}
+
+// The same from a list built in place: `q.execute(sqlp[25, "abc", null])!`.
+export function execute(Stmt* q, Cell[] values) -> OdbcResult<bool> {
+    Params p;
+    p.values = values;
+    return execute(q, p);
+}
+
+// Execute a prepared DML without parameters.
+export function exec(Stmt* q) -> OdbcResult<int> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: execute");
+#endif
+    int rc = _SQLExecute(q.handle);
+    if (!_executed(rc)) {
+        return OdbcResult<int>::error(_get_diag(ODBC_HANDLE_STMT, q.handle));
+    }
+    size_t count = 0;
+    _SQLRowCount(q.handle, &count);
+    return OdbcResult<int>::ok(int(count));
+}
+
+// Execute a prepared DML with parameters.
+export function exec(Stmt* q, Params p) -> OdbcResult<int> {
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: execute");
+#endif
+    int rc = _bind_and_execute(q, &p);
+    if (!_executed(rc)) {
+        return OdbcResult<int>::error(_get_diag(ODBC_HANDLE_STMT, q.handle));
+    }
+    size_t count = 0;
+    _SQLRowCount(q.handle, &count);
+    return OdbcResult<int>::ok(int(count));
+}
+
+// Reset a prepared statement for re-execution with new parameters.
+export function reset(Stmt* q) -> void {
+    if (q.handle !=@ null) {
+        _SQLCloseCursor(q.handle);
+        _SQLFreeStmt(q.handle, ODBC_FREE_RESET_PARAMS);
+    }
+    q.has_results = false;
+    q.num_cols = 0;
+    while (len(q.cols) > 0) { pop(q.cols); }
+    clear(q.col_index);
+}
+
+// ============================================================================
+// Stmt — Cursor navigation
+// ============================================================================
+
+// Advance to the next row: ok(true) a row, ok(false) the end (SQL_NO_DATA, or no result
+// set), and any other failure the driver's diagnostic -- not the end, which a read loop
+// would take a failed fetch for. `while (q.next()!) { ... }`, as in sqlite.
+export function next(Stmt* q) -> OdbcResult<bool> {
+    if (q.handle ==@ null || !q.has_results) { return OdbcResult<bool>::ok(false); }
+#if (#defined(ODBC_PROFILE))
+    ProfileZone pz = ProfileZone("odbc: fetch");
+#endif
+    int rc = _SQLFetch(q.handle);
+    if (rc == ODBC_NO_DATA) {
+        q.has_results = false;
+        return OdbcResult<bool>::ok(false);
+    }
+    if (!_odbc_ok(rc)) { return OdbcResult<bool>::error(_get_diag(ODBC_HANDLE_STMT, q.handle)); }
+    return OdbcResult<bool>::ok(true);
+}
+
+// ============================================================================
+// Stmt — Cell access (current row)
+// ============================================================================
+
+export function cell(Stmt* q, int col) -> Cell {
+    return _read_cell(q, col);
+}
+
+export function cell(Stmt* q, char* name) -> Cell {
+    int idx = find_col(q, name);
+    if (idx < 0) { return Cell::Null(); }
+    return _read_cell(q, idx);
+}
+
+export function cell(Stmt* q, string name) -> Cell {
+    return cell(q, data(name));
+}
+
+// --- Typed accessors (by index) ---
+
+export function get_int(Stmt* q, int col) -> int {
+    int value = 0;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_SLONG, &value, 4, &indicator);
+    return value;
+}
+
+// A BIGINT whole, as SQL_C_SBIGINT: get_int's SQL_C_SLONG narrows past 2^31, as sqlite's
+// get_i64 does not.
+export function get_i64(Stmt* q, int col) -> i64 {
+    i64 value = 0;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_SBIGINT, &value, 8, &indicator);
+    return value;
+}
+
+// A binary column (BLOB, bytea) whole, as SQL_C_BINARY: read in chunks until the driver reports no
+// more, so its length needs no column size. Empty for NULL, as get_text's is.
+export function get_bytes(Stmt* q, int col) -> u8[] {
+    u8[] out;
+    u8<1024> chunk;
+    while (true) {
+        size_t indicator = 0;
+        const int rc = _SQLGetData(q.handle, col + 1, ODBC_C_BINARY, &chunk[0], 1024, &indicator);
+        if (rc == ODBC_NO_DATA || !_odbc_ok(rc) || indicator == ODBC_NULL_IND) { break; }
+        // SUCCESS_WITH_INFO: a full chunk and more to come (or an unknown total); SUCCESS: the last.
+        const size_t got = (rc == ODBC_SUCCESS_WITH_INFO || indicator > 1024) ? 1024 : indicator;
+        for 0..got : i { out.push(chunk[i]); }
+        if (rc == ODBC_SUCCESS) { break; }
+    }
+    return out;
+}
+
+export function get_double(Stmt* q, int col) -> double {
+    double value = 0.0;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_DOUBLE, &value, 8, &indicator);
+    return value;
+}
+
+// The column's text, "" when NULL: read as _read_text reads it (whole, UTF-8 on every platform).
+export function get_text(Stmt* q, int col) -> string {
+    bool is_null = false;
+    return _read_text(q.handle, col + 1, &is_null);
+}
+
+export function get_bool(Stmt* q, int col) -> bool {
+    int value = 0;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_BIT, &value, 1, &indicator);
+    return value != 0;
+}
+
+export function get_date(Stmt* q, int col) -> Date {
+    OdbcDate od;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_TYPE_DATE, &od, sizeof<OdbcDate>(), &indicator);
+    if (indicator == ODBC_NULL_IND) { return date(1970, 1, 1); }
+    return date(od.year, od.month, od.day);
+}
+
+export function get_date(Stmt* q, int col, Date* out) -> bool {
+    OdbcDate od;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_TYPE_DATE, &od, sizeof<OdbcDate>(), &indicator);
+    if (indicator == ODBC_NULL_IND) { return false; }
+    *out = date(od.year, od.month, od.day);
+    return true;
+}
+
+export function get_time(Stmt* q, int col) -> Time {
+    OdbcTime ot;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_TYPE_TIME, &ot, sizeof<OdbcTime>(), &indicator);
+    if (indicator == ODBC_NULL_IND) { return time(0, 0, 0); }
+    return time(ot.hour, ot.minute, ot.second);
+}
+
+export function get_time(Stmt* q, int col, Time* out) -> bool {
+    OdbcTime ot;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_TYPE_TIME, &ot, sizeof<OdbcTime>(), &indicator);
+    if (indicator == ODBC_NULL_IND) { return false; }
+    *out = time(ot.hour, ot.minute, ot.second);
+    return true;
+}
+
+export function get_timestamp(Stmt* q, int col) -> DateTime {
+    OdbcTimestamp ots;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_TYPE_TIMESTAMP, &ots, sizeof<OdbcTimestamp>(), &indicator);
+    if (indicator == ODBC_NULL_IND) { return datetime(1970, 1, 1, 0, 0, 0); }
+    DateTime dt_val = datetime(ots.year, ots.month, ots.day,
+                               ots.hour, ots.minute, ots.second);
+    dt_val.time.nanos = int(ots.fraction);
+    return dt_val;
+}
+
+export function get_timestamp(Stmt* q, int col, DateTime* out) -> bool {
+    OdbcTimestamp ots;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_TYPE_TIMESTAMP, &ots, sizeof<OdbcTimestamp>(), &indicator);
+    if (indicator == ODBC_NULL_IND) { return false; }
+    *out = datetime(ots.year, ots.month, ots.day,
+                    ots.hour, ots.minute, ots.second);
+    out.time.nanos = int(ots.fraction);
+    return true;
+}
+
+export function get_timestamp_tz(Stmt* q, int col) -> DateTimeTz {
+    return with_offset(get_timestamp(q, col), q.tz_offset_min);
+}
+
+export function get_timestamp_tz(Stmt* q, int col, DateTimeTz* out) -> bool {
+    DateTime dt;
+    if (!get_timestamp(q, col, &dt)) { return false; }
+    *out = with_offset(dt, q.tz_offset_min);
+    return true;
+}
+
+export function is_null(Stmt* q, int col) -> bool {
+    int dummy = 0;
+    size_t indicator = 0;
+    _SQLGetData(q.handle, col + 1, ODBC_C_CHAR, &dummy, 0, &indicator);
+    return indicator == ODBC_NULL_IND;
+}
+
+// --- Typed accessors (by name) ---
+
+export function get_int(Stmt* q, char* name) -> int {
+    return get_int(q, find_col(q, name));
+}
+
+export function get_i64(Stmt* q, char* name) -> i64 {
+    return get_i64(q, find_col(q, name));
+}
+
+export function get_double(Stmt* q, char* name) -> double {
+    return get_double(q, find_col(q, name));
+}
+
+export function get_text(Stmt* q, char* name) -> string {
+    return get_text(q, find_col(q, name));
+}
+
+export function get_bool(Stmt* q, char* name) -> bool {
+    return get_bool(q, find_col(q, name));
+}
+
+export function get_date(Stmt* q, char* name) -> Date {
+    return get_date(q, find_col(q, name));
+}
+
+export function get_date(Stmt* q, char* name, Date* out) -> bool {
+    return get_date(q, find_col(q, name), out);
+}
+
+export function get_time(Stmt* q, char* name) -> Time {
+    return get_time(q, find_col(q, name));
+}
+
+export function get_time(Stmt* q, char* name, Time* out) -> bool {
+    return get_time(q, find_col(q, name), out);
+}
+
+export function get_timestamp(Stmt* q, char* name) -> DateTime {
+    return get_timestamp(q, find_col(q, name));
+}
+
+export function get_timestamp(Stmt* q, char* name, DateTime* out) -> bool {
+    return get_timestamp(q, find_col(q, name), out);
+}
+
+export function get_timestamp_tz(Stmt* q, char* name) -> DateTimeTz {
+    return get_timestamp_tz(q, find_col(q, name));
+}
+
+export function get_timestamp_tz(Stmt* q, char* name, DateTimeTz* out) -> bool {
+    return get_timestamp_tz(q, find_col(q, name), out);
+}
+
+export function is_null(Stmt* q, char* name) -> bool {
+    return is_null(q, find_col(q, name));
+}
+
+// ============================================================================
+// Stmt — Column metadata
+// ============================================================================
+
+export function col_count(Stmt* q) -> int {
+    return q.num_cols;
+}
+
+export function col(Stmt* q, int index) -> Column {
+    return q.cols[index];
+}
+
+export function col_name(Stmt* q, int index) -> string {
+    return q.cols[index].name;
+}
+
+export function col_type(Stmt* q, int index) -> ColType {
+    return q.cols[index].col_type;
+}
+
+export function columns(Stmt* q) -> Array<Column> {
+    return q.cols;
+}
+
+export function find_col(Stmt* q, char* name) -> int {
+    int idx = -1;
+    try_get(q.col_index, string(name), &idx);
+    return idx;
+}
+
+export function find_col(Stmt* q, string name) -> int {
+    int idx = -1;
+    try_get(q.col_index, name, &idx);
+    return idx;
+}
+
+// ============================================================================
+// Stmt — Fetch (bulk)
+// ============================================================================
+
+export function fetch_row(Stmt* q) -> Row {
+    Row row;
+    int i = 0;
+    while (i < q.num_cols) {
+        push(row.cells, _read_cell(q, i));
+        ++i;
+    }
+    return row;
+}
+
+// Every remaining row, or the fetch error that stopped the read: a failure part-way is not
+// a shorter result.
+export function fetch_all(Stmt* q) -> OdbcResult<Array<Row>> {
+    Array<Row> rows;
+    for (;;) {
+        OdbcResult<bool> more = next(q);
+        if (more.tag != OdbcResult<bool>::ok) { return OdbcResult<Array<Row>>::error(more.error); }
+        if (!more.ok) { break; }
+        push(rows, fetch_row(q));
+    }
+    return OdbcResult<Array<Row>>::ok(rows);
+}
+
+export function fetch_result(Stmt* q) -> OdbcResult<ResultSet> {
+    ResultSet rs;
+    int i = 0;
+    while (i < q.num_cols) {
+        set(rs.col_index, q.cols[i].name, i);
+        push(rs.columns, q.cols[i]);
+        ++i;
+    }
+    rs.rows = fetch_all(q)!;
+    return OdbcResult<ResultSet>::ok(rs);
+}

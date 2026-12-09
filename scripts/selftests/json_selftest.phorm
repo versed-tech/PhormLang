@@ -1,0 +1,224 @@
+// Self-test: json module — parse scalars & objects, typed accessors, object
+// membership, and stringify. json is not exercised by conphorm at all.
+import json;
+import optional;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // Scalar int.
+    JsonResult<JsonValue> ri = json_parse("42");
+    fails += ok("parse 42", ri.tag == JsonResult<JsonValue>::ok);
+    if (ri.tag == JsonResult<JsonValue>::ok) {
+        i64 n = as_int(ri.ok) ?? -1;
+        fails += eq_i64("as_int 42", n, 42);
+    }
+
+    // Scalar string.
+    JsonResult<JsonValue> rs = json_parse("\"hello\"");
+    fails += ok("parse string", rs.tag == JsonResult<JsonValue>::ok);
+    if (rs.tag == JsonResult<JsonValue>::ok) {
+        string s = as_string(rs.ok) ?? "";
+        fails += eq_s("as_string hello", s, "hello");
+    }
+
+    // Object: membership, len, indexed field access.
+    JsonResult<JsonValue> ro = json_parse("{\"a\": 1, \"b\": 2}");
+    fails += ok("parse object", ro.tag == JsonResult<JsonValue>::ok);
+    if (ro.tag == JsonResult<JsonValue>::ok) {
+        JsonValue obj = ro.ok;
+        fails += ok("is_object", is_object(obj));
+        fails += eq_z("object len", len(obj), 2);
+        fails += ok("contains(a)", contains(obj, "a"));
+        fails += ok("contains(z) absent", !contains(obj, "z"));
+        i64 av = as_int(obj["a"]) ?? -1;
+        fails += eq_i64("obj[a] as_int", av, 1);
+        // Both subscripts only read: a const object and a const key bind to them.
+        const JsonValue fixed = obj;
+        const string key = "b";
+        fails += eq_i64("const obj[const key]", as_int(fixed[key]) ?? -1, 2);
+    }
+    JsonResult<JsonValue> rarr = json_parse("[7, 8]");
+    if (rarr.tag == JsonResult<JsonValue>::ok) {
+        const JsonValue arr = rarr.ok;
+        fails += eq_i64("const arr[1]", as_int(arr[1]) ?? -1, 8);
+    }
+
+    // Float parsing: fraction + exponent. The NEGATIVE-exponent path divides
+    // (dval /= mul) while the positive path multiplies; a branchless-select
+    // miscompile once dropped the divide branch, so "5e-1" parsed to 50 instead
+    // of 0.5. Exercise both signs and a fraction so the regression can't recur.
+    JsonResult<JsonValue> rneg = json_parse("5e-1");
+    fails += ok("parse 5e-1", rneg.tag == JsonResult<JsonValue>::ok);
+    if (rneg.tag == JsonResult<JsonValue>::ok) {
+        fails += eq_f("5e-1 == 0.5", as_float(rneg.ok) ?? -1.0, 0.5, 1e-12);
+    }
+    JsonResult<JsonValue> rneg2 = json_parse("2e-3");
+    fails += ok("parse 2e-3", rneg2.tag == JsonResult<JsonValue>::ok);
+    if (rneg2.tag == JsonResult<JsonValue>::ok) {
+        fails += eq_f("2e-3 == 0.002", as_float(rneg2.ok) ?? -1.0, 0.002, 1e-12);
+    }
+    JsonResult<JsonValue> rpos = json_parse("3e2");
+    fails += ok("parse 3e2", rpos.tag == JsonResult<JsonValue>::ok);
+    if (rpos.tag == JsonResult<JsonValue>::ok) {
+        fails += eq_f("3e2 == 300", as_float(rpos.ok) ?? -1.0, 300.0, 1e-9);
+    }
+    JsonResult<JsonValue> rfrac = json_parse("3.14159");
+    fails += ok("parse 3.14159", rfrac.tag == JsonResult<JsonValue>::ok);
+    if (rfrac.tag == JsonResult<JsonValue>::ok) {
+        fails += eq_f("3.14159", as_float(rfrac.ok) ?? -1.0, 3.14159, 1e-9);
+    }
+
+    // Integers are i64: whole numbers past 2^31 stay exact integers (a 3.27e9 nanosecond
+    // count once parsed negative, rebuilt from a wrapped int), the i64 extremes included;
+    // only past the i64 range does a whole number become a float.
+    fails += _int_exact("3271000000", 3271000000);
+    fails += _int_exact("-2147483648", -2147483648);
+    fails += _int_exact("9223372036854775807", 9223372036854775807);
+    fails += _int_exact("-9223372036854775808", -9223372036854775807 - 1);
+    fails += _int_exact("9007199254740993", 9007199254740993);   // 2^53 + 1: no double holds it
+    fails += _float_from("9223372036854775808", 9223372036854775808.0);
+    fails += _float_from("-9223372036854775809", -9223372036854775808.0);
+    fails += eq_s("stringify i64 max", stringify(json_int(9223372036854775807)), "9223372036854775807");
+    fails += eq_s("stringify i64 min", stringify(json_int(-9223372036854775807 - 1)), "-9223372036854775808");
+    JsonResult<JsonValue> rbigf = json_parse("12345678901.5");
+    fails += ok("parse 12345678901.5", rbigf.tag == JsonResult<JsonValue>::ok);
+    if (rbigf.tag == JsonResult<JsonValue>::ok) {
+        fails += eq_f("12345678901.5", as_float(rbigf.ok) ?? -1.0, 12345678901.5, 1e-3);
+    }
+
+    // Parse error path: malformed input must report error, not ok.
+    JsonResult<JsonValue> bad = json_parse("{ oops");
+    fails += ok("malformed errors", bad.tag == JsonResult<JsonValue>::error);
+
+    // \u escapes are UTF-16 code units: a pair joins into one character, an unpaired
+    // surrogate becomes U+FFFD, and an escape after a high surrogate that is not a low one
+    // is a character of its own.
+    fails += ok("\\ud83d\\ude00 is U+1F600", _json_str("\"\\ud83d\\ude00\"") == _cps1(0x1F600));
+    fails += ok("a lone high surrogate is U+FFFD", _json_str("\"\\ud800\"") == _cps1(0xFFFD));
+    fails += ok("a lone low surrogate is U+FFFD", _json_str("\"\\udc00x\"") == _cps2(0xFFFD, 'x'));
+    fails += ok("\\ud800\\u0041 is U+FFFD then A", _json_str("\"\\ud800\\u0041\"") == _cps2(0xFFFD, 'A'));
+
+    // Stringify.
+    string out = stringify(json_int(7));
+    fails += eq_s("stringify int", out, "7");
+
+    // JSON text is Unicode: well-formed UTF-8 is written as itself, and each ill-formed maximal
+    // subpart as �. Copying the bytes through wrote a text a strict reader refuses: a shell
+    // tool's output of a binary file made a server answer HTTP 400 to every later request.
+    fails += eq_s("stringify keeps UTF-8", stringify(json_str("straße → 😀")), "\"straße → 😀\"");
+    string ill = "PMOD";
+    ill += char(0xA8);   // a continuation byte with no lead
+    ill += "=";
+    ill += char(0xE2);   // a three-byte lead, cut short by the next byte
+    ill += "x";
+    ill += char(0xF0);   // a four-byte lead and one continuation, cut short by the end
+    ill += char(0x9F);
+    fails += eq_s("stringify writes ill-formed UTF-8 as U+FFFD", stringify(json_str(ill)),
+                  "\"PMOD\\ufffd=\\ufffdx\\ufffd\"");
+    fails += ok("which reads back", json_parse(stringify(json_str(ill))).tag == JsonResult<JsonValue>::ok);
+
+    // A float is written in the fewest digits that read back as the same double, and read
+    // correctly rounded. Six digits (%g) wrote a futures price of 110.796875 as 110.797, and
+    // a fraction summed digit by digit read "0.3" as 0.30000000000000004.
+    fails += eq_s("stringify 110.796875", stringify(json_float(110.796875)), "110.796875");
+    fails += eq_s("stringify 0.1", stringify(json_float(0.1)), "0.1");
+    fails += ok("parse 0.3 exactly", (as_float(json_parse("0.3").ok) ?? -1.0) == 0.3);
+    double[] values = [0.1, 1.0 / 3.0, 110.796875, 1e300, 5e-324, -2.5e-8, 123456789.123, 0.30000000000000004];
+    for values : v {
+        string text = stringify(json_float(*v));
+        JsonResult<JsonValue> back = json_parse(text);
+        bool same = back.tag == JsonResult<JsonValue>::ok && (as_float(back.ok) ?? 0.0) == *v;
+        fails += ok(`{text} reads back as itself`, same);
+    }
+
+    // An array reserves for itself, not for what follows it. Each small row once reserved room
+    // for every comma in the next 64 KB, so a 1.2 MB file of rows took 18 s to parse, and
+    // every copy of the document carried the reserve.
+    string rows = "[";
+    for 0..200 : i {
+        if (i > 0) { rows += ","; }
+        rows += "[1,2,3]";
+    }
+    rows += "]";
+    JsonResult<JsonValue> table = json_parse(rows);
+    fails += ok("parse 200 rows", table.tag == JsonResult<JsonValue>::ok);
+    if (table.tag == JsonResult<JsonValue>::ok) {
+        const JsonValue* first = &table.ok.Arr[0];
+        fails += ok(`a 3-element row reserves at most 8, not {capacity(first.Arr)}`, capacity(first.Arr) <= 8);
+    }
+
+    // Nesting: JSON_MAX_DEPTH levels parse, one more is refused (not a stack overflow), however
+    // deep the text goes; objects count as arrays do; a lower limit is kept; zeroed options are
+    // the defaults.
+    fails += ok("512 nested arrays parse", json_parse(nested(JSON_MAX_DEPTH, "[", "]")).tag == JsonResult<JsonValue>::ok);
+    const JsonResult<JsonValue> deeper = json_parse(nested(JSON_MAX_DEPTH + 1, "[", "]"));
+    fails += ok("513 are refused", deeper.tag == JsonResult<JsonValue>::error);
+    fails += has_s("as nested too deeply", deeper.error, "nested deeper than 512 levels");
+    fails += ok("100,000 opening brackets are refused",
+                json_parse(nested_open(100000)).tag == JsonResult<JsonValue>::error);
+    fails += ok("objects count as arrays do",
+                json_parse(nested(JSON_MAX_DEPTH + 1, "{\"k\":", "}")).tag == JsonResult<JsonValue>::error);
+    JsonParseOptions shallow;
+    shallow.max_depth = 3;
+    fails += ok("max_depth 3 takes 3 levels", json_parse(nested(3, "[", "]"), shallow).tag == JsonResult<JsonValue>::ok);
+    fails += ok("and refuses 4", json_parse(nested(4, "[", "]"), shallow).tag == JsonResult<JsonValue>::error);
+    JsonParseOptions zeroed;
+    zeroed.refuse_duplicate_keys = true;
+    fails += ok("options with only another field set keep the default depth",
+                json_parse(nested(JSON_MAX_DEPTH, "[", "]"), zeroed).tag == JsonResult<JsonValue>::ok);
+
+    return fails;
+}
+
+// `n` levels: `open` n times, then `close` n times.
+function nested(int n, const string open, const string close) -> string {
+    string s;
+    for 0..n : i { s << open; }
+    for 0..n : i { s << close; }
+    return s;
+}
+
+// `n` opening brackets and nothing after: JSONTestSuite's n_structure_100000_opening_arrays.
+function nested_open(int n) -> string {
+    string s;
+    for 0..n : i { s << "["; }
+    return s;
+}
+
+// `text` parses to the integer `want`, exactly, and is not a float.
+function _int_exact(char* text, i64 want) -> int {
+    JsonResult<JsonValue> r = json_parse(text);
+    if (r.tag != JsonResult<JsonValue>::ok) { return ok(`parse {text}`, false); }
+    int fails = ok(`{text} is an integer`, is_int(r.ok));
+    return fails + eq_i64(text, as_int(r.ok) ?? 0, want);
+}
+
+// `text`, a whole number past the i64 range, parses to the float `want`.
+function _float_from(char* text, double want) -> int {
+    JsonResult<JsonValue> r = json_parse(text);
+    if (r.tag != JsonResult<JsonValue>::ok) { return ok(`parse {text}`, false); }
+    int fails = ok(`{text} is a float`, is_float(r.ok));
+    return fails + eq_f(text, as_float(r.ok) ?? 0.0, want, 0.0);
+}
+
+function _json_str(char* text) -> string {
+    JsonResult<JsonValue> r = json_parse(text);
+    if (r.tag != JsonResult<JsonValue>::ok) { return "<parse error>"; }
+    return as_string(r.ok) ?? string("<not a string>");
+}
+
+function _cps1(u32 a) -> string {
+    string s;
+    append_codepoint(&s, a);
+    return s;
+}
+
+function _cps2(u32 a, u32 b) -> string {
+    string s;
+    append_codepoint(&s, a);
+    append_codepoint(&s, b);
+    return s;
+}

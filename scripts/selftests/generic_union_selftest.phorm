@@ -1,0 +1,152 @@
+// Self-test: GENERIC UNIONS -- `union<T>` and `union<T, size_t N>`.
+//
+// A union is an enum with no tag, so all of this rides the generic-enum
+// machinery. Covered here, none of which a sizeof check touches: constructing
+// and reading an arm, overlay semantics (writing one arm changes the other), a
+// MANAGED arm's ownership, and the cross-module .pmod round trip. The
+// union-specific compile errors applying to generic ones live in conphorm,
+// since a selftest that fails to compile fails the sweep.
+import gunion_mod;
+import thin_array;   // the 8-byte heap handle arm, as string's
+import memory;
+import string;
+import testkit;
+
+union<T> Local {
+    num(T),
+    raw(i64)
+};
+
+union<T, size_t N> LocalBuf {
+    small(T<N>),
+    heap(ThinArray<T>)
+};
+
+// A struct holding a union with a MANAGED arm and NO destructor of its own.
+// This is inert -- the compiler destroys neither arm, because with no tag it
+// cannot know which is live -- and it must compile: a `needsCleanup` that
+// recursed into the arms would report true, and drop elaboration would then
+// throw "reached drop expansion with no synthesized glue destructor". Neither
+// the small_array nor the XHolder case covers it: both declare a destructor.
+struct<T, size_t N> Inert {
+    LocalBuf<T, N> data;
+    size_t count;
+};
+
+// A union whose buffer arm is ZERO-LENGTH. `T<0>` is a complete type that
+// occupies no bytes, but size 0 is also the sentinel for a buffer whose length
+// is not yet known; reading the two as the same thing, finalizeEnum would defer
+// the union forever and size it 0, ignoring the 8-byte handle arm.
+union<T> ZeroArm {
+    none(T<0>),
+    heap(ThinArray<T>)
+};
+
+function main() -> int {
+    int fails = 0;
+
+    // --- a generic union sizes to its largest arm ---
+    {
+        fails += eq_z("union<double> is its widest arm", sizeof<Local<double>>(), 8);
+        fails += eq_z("union<u8> too", sizeof<Local<u8>>(), 8);   // i64 arm dominates
+        fails += ok("distinct specializations are distinct types",
+                    sizeof<LocalBuf<int, 4>>() != sizeof<LocalBuf<int, 16>>());
+        fails += eq_z("NTTP arm drives the size", sizeof<LocalBuf<int, 4>>(), 16);
+    }
+
+    // --- construct and read an arm ---
+    {
+        Local<int> u = Local<int>::num(42);
+        fails += eq_i("read the arm just written", u.num, 42);
+        Local<int> v = Local<int>::raw(i64(7));
+        fails += ok("the other arm reads back too", v.raw == i64(7));
+    }
+
+    // --- OVERLAY: the arms share storage, which is the point ---
+    // Writing `raw` changes what `num` reads, because they are the same bytes.
+    // An enum would keep a tag and these would be independent; a union must not.
+    {
+        Local<i64> u = Local<i64>::num(i64(0));
+        u.raw = 1234;
+        fails += ok("writing one arm is visible through the other",
+                    u.num == i64(1234));
+    }
+
+    // --- the NTTP arm is a real inline buffer ---
+    {
+        LocalBuf<int, 4> b;
+        b.small[0] = 10;
+        b.small[3] = 40;
+        fails += eq_i("inline arm index 0", b.small[0], 10);
+        fails += eq_i("inline arm index 3", b.small[3], 40);
+    }
+
+    // --- a MANAGED arm is the owner's business, not the compiler's ---
+    // A union has no tag, so nothing can know which arm is live; the compiler
+    // must not auto-destroy either one. `string` relies on exactly this, holding
+    // `heap(ThinArray<char>)` and cleaning up in its own destructor. If the compiler
+    // did destroy an arm, this block would double-free rather than leak.
+    {
+        size_t base = alloc_live_count();
+        {
+            LocalBuf<int, 4> b;   // zero-initialized: the heap arm is an empty ThinArray
+            *push_empty(&b.heap) = 1;
+            *push_empty(&b.heap) = 2;
+            fails += eq_z("the managed arm works", len(b.heap), 2);
+            // `destroy`, not emptying it: an empty array KEEPS its buffer, so
+            // nulling the pointer after that strands the allocation.
+            // There is no tag to consult, so releasing the live arm by hand is
+            // the owner's job -- which is the whole contract being tested.
+            destroy(&b.heap);
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("a hand-managed union arm leaks nothing", after, base);
+    }
+
+    // --- CROSS-MODULE: the same shapes through a .pmod round trip ---
+    // genericTypeArgs must survive serialization, which an in-file test would not
+    // cover.
+    {
+        fails += eq_z("imported union<T> sizes correctly", sizeof<XU<double>>(), 8);
+        XU<int> x = XU<int>::one(9);
+        fails += eq_i("imported union arm reads back", x.one, 9);
+
+        fails += ok("imported NTTP union specializations differ",
+                    sizeof<XBuf<int, 4>>() != sizeof<XBuf<int, 16>>());
+
+        XHolder<int, 8> h = XHolder<int, 8>();
+        fails += eq_i("imported holder kept its hand-written tag", h.is_small, 1);
+        *xholder_small_at(&h, 2) = 77;
+        fails += eq_i("and its inline arm round-trips", *xholder_small_at(&h, 2), 77);
+        fails += ok("the holder is sized", sizeof<XHolder<int, 8>>() > 0);
+    }
+
+    // --- a struct wrapping a managed-arm union, with NO destructor ---
+    // Compiling this at all is the assertion. It is inert by design: the
+    // compiler destroys neither arm, so declaring one leaks nothing because
+    // nothing was ever allocated into it.
+    {
+        size_t base = alloc_live_count();
+        {
+            Inert<int, 4> z;
+            z.count = 3;
+            fails += eq_z("an inert union wrapper keeps its own fields", z.count, 3);
+            fails += ok("and is sized by the union's largest arm",
+                        sizeof<Inert<int, 4>>() >= 16);
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("declaring one allocates and frees nothing", after, base);
+    }
+
+    // --- a zero-length arm does not collapse the union ---
+    // A union is as large as its LARGEST arm, so an 8-byte handle arm sets the
+    // size even when the other arm occupies no bytes at all.
+    {
+        fails += eq_z("a zero-length arm leaves the handle arm's size",
+                      sizeof<ZeroArm<int>>(), 8);
+        fails += ok("and a struct holding one is sized too",
+                    sizeof<Inert<int, 0>>() > 0);
+    }
+
+    return fails;
+}

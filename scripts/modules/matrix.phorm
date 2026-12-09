@@ -1,0 +1,128 @@
+// matrix -- the numerics library's matrix objects, on top of the pointer core, not instead
+// of it: matrix_base<T> owns its elements, matrix_view<T> refers to elements someone else
+// owns (a submatrix, a tile, a caller's buffer). Both are row-major, the core's native
+// order, and expose data(), rows(), cols() and ld(), so any core routine
+// takes either: `dgemm(Layout::RowMajor, ..., data(a), ld(a), ...)`. Operations here call the
+// core, one implementation of each kernel.
+//
+// Dimensions are i64, as the core's are (blas.phorm: they become addresses).
+import array;
+import result;
+import string;   // panic, bad_shape's message
+import blas;
+
+export struct<T> matrix_base {
+    T[] elems;
+    i64 nrows;
+    i64 ncols;
+};
+
+export struct<T> matrix_view {
+    T* p;
+    i64 nrows;
+    i64 ncols;
+    i64 stride;     // the leading dimension: elements from one row's start to the next
+};
+
+export using matrix = matrix_base<double>;
+export using matrixf = matrix_base<float>;
+
+// rows x cols zeros.
+export function<T> matrix_base(i64 rows, i64 cols) -> matrix_base<T> {
+    matrix_base<T> m;
+    m.nrows = rows;
+    m.ncols = cols;
+    resize(m.elems, rows * cols);
+    return m;
+}
+
+// rows x cols from `values`, row by row.
+export function<T> matrix_base(i64 rows, i64 cols, const T[] values) -> matrix_base<T> {
+    if (i64(len(values)) != rows * cols) { panic(`matrix_base: {len(values)} values for {rows} x {cols}`); }
+    matrix_base<T> m;
+    m.nrows = rows;
+    m.ncols = cols;
+    m.elems = values;
+    return m;
+}
+
+// A view of rows x cols elements at `p`, each row `ld` elements after the one before.
+export function<T> matrix_view(T* p, i64 rows, i64 cols, i64 ld) -> matrix_view<T> {
+    matrix_view<T> v;
+    v.p =@ p;
+    v.nrows = rows;
+    v.ncols = cols;
+    v.stride = ld;
+    return v;
+}
+
+export function<T> rows(const matrix_base<T> m) -> i64 { return m.nrows; }
+export function<T> cols(const matrix_base<T> m) -> i64 { return m.ncols; }
+export function<T> ld(const matrix_base<T> m) -> i64 { return m.ncols; }
+export function<T> data(matrix_base<T> m) -> T* { return begin(m.elems); }
+export function<T> data(const matrix_base<T> m) -> const T* { return begin(m.elems); }
+
+export function<T> rows(const matrix_view<T> v) -> i64 { return v.nrows; }
+export function<T> cols(const matrix_view<T> v) -> i64 { return v.ncols; }
+export function<T> ld(const matrix_view<T> v) -> i64 { return v.stride; }
+export function<T> data(const matrix_view<T> v) -> T* { return v.p; }
+
+// The element at row i, column j.
+export function<T> at(matrix_base<T> m, i64 i, i64 j) -> T* { return at(m.elems, size_t(i * m.ncols + j)); }
+export function<T> at(const matrix_base<T> m, i64 i, i64 j) -> const T* { return at(m.elems, size_t(i * m.ncols + j)); }
+export function<T> at(const matrix_view<T> v, i64 i, i64 j) -> T* { return v.p +@ (i * v.stride + j); }
+
+// The whole matrix as a view, and a block of a view: rows r0.. r0 + nr, columns c0.. c0 + nc.
+export function<T> view(matrix_base<T> m) -> matrix_view<T> {
+    return matrix_view<T>(begin(m.elems), m.nrows, m.ncols, m.ncols);
+}
+export function<T> block(const matrix_view<T> v, i64 r0, i64 c0, i64 nr, i64 nc) -> matrix_view<T> {
+    return matrix_view<T>(v.p +@ (r0 * v.stride + c0), nr, nc, v.stride);
+}
+
+// An owning copy of a view's elements.
+export function<T> copy_of(const matrix_view<T> v) -> matrix_base<T> {
+    matrix_base<T> m = matrix_base<T>(v.nrows, v.ncols);
+    for 0..v.nrows : i {
+        for 0..v.ncols : j { *at(m, i, j) = *at(v, i, j); }
+    }
+    return m;
+}
+
+// The n x n identity.
+export function<T> identity(i64 n) -> matrix_base<T> {
+    matrix_base<T> m = matrix_base<T>(n, n);
+    for 0..n : i { *at(m, i, i) = T(1); }
+    return m;
+}
+
+export function<T> transpose(const matrix_base<T> a) -> matrix_base<T> {
+    matrix_base<T> t = matrix_base<T>(a.ncols, a.nrows);
+    for 0..a.nrows : i {
+        for 0..a.ncols : j { *at(t, j, i) = *at(a, i, j); }
+    }
+    return t;
+}
+
+// op(A) op(B), op a transpose or not, through the core's ?gemm.
+export function<T> multiply(const matrix_base<T> a, Transpose ta, const matrix_base<T> b, Transpose tb)
+        -> Result<SolveError, matrix_base<T>> {
+    i64 m = ta == Transpose::NoTrans ? a.nrows : a.ncols;
+    i64 k = ta == Transpose::NoTrans ? a.ncols : a.nrows;
+    i64 kb = tb == Transpose::NoTrans ? b.nrows : b.ncols;
+    i64 n = tb == Transpose::NoTrans ? b.ncols : b.nrows;
+    if (k != kb) {
+        return Result<SolveError, matrix_base<T>>::error(SolveError::bad_shape(`inner dimensions differ: {k} and {kb}`));
+    }
+    matrix_base<T> c = matrix_base<T>(m, n);
+    switch (vgemm(Layout::RowMajor, ta, tb, m, n, k, T(1), begin(a.elems), a.ncols, begin(b.elems), b.ncols, T(0),
+                  begin(c.elems), n, null, 0)) {
+        case BlasResult::ok(info): {}
+        case BlasResult::error(e): return Result<SolveError, matrix_base<T>>::error(e);
+    }
+    return Result<SolveError, matrix_base<T>>::ok(c);
+}
+
+export function<T> multiply(const matrix_base<T> a, const matrix_base<T> b) -> Result<SolveError, matrix_base<T>> {
+    return multiply(a, Transpose::NoTrans, b, Transpose::NoTrans);
+}

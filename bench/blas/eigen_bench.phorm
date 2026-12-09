@@ -1,0 +1,802 @@
+// bench/blas/eigen_bench.phorm -- eigen's routines timed against LAPACK in the same process,
+// the pinned OpenBLAS 0.3.34 single-threaded.
+//
+// Cells, each a fresh copy of its input per call (the copy is timed too: `copy` cells show
+// what it costs, negligible next to an SVD):
+//   * svd: phorm ?gesvj against LAPACKE_?gesvj (the same algorithm), LAPACKE_?gesvd (the
+//     bidiagonal QR-iteration SVD) and LAPACKE_?gesdd (divide and conquer, LAPACK's fastest), and
+//     phorm ?gesdd against LAPACKE_?gesdd (the same algorithm), U and V both, column-major,
+//     square n = 32 .. 1024 and a tall 4000 x 128 (an embedding table's shape); `--svd` runs this
+//     section alone;
+//   * steqr: phorm dsteqr against LAPACKE_dsteqr, eigenvectors of T (COMPZ 'I');
+//   * procrustes: phorm dprocrustes against the same composite on OpenBLAS (dgemm, dgesvd,
+//     dgemm);
+//   * lanczos / power: no LAPACK counterpart (matrix-free); shown beside LAPACKE_dsyev on the
+//     same dense matrix, the cost of computing the whole spectrum instead;
+//   * --parts: ?gesdd's building blocks against their LAPACK routines: QR / LQ,
+//     forming and applying Q, the bidiagonal reduction and ?ormbr, ?bdsqr, the dlasdq leaf and
+//     ?bdsdc (divide and conquer, with vectors).
+// Protocol: clock pinned (powercfg_pin), run pinned to one core by the
+// caller, --rounds interleaved rounds (8), each cell's minimum within a round, then the trimmed
+// mean (min and max round dropped) and CoV across rounds.
+//
+// Run, on CPU 2:
+//   PHORM_JIT=1 PHORM_MODULES_PATH="scripts/modules;bench;bench/blas" \
+//     cmd //c "start /b /wait /affinity 4 x64\Release\phorm.exe -O2 bench\blas\eigen_bench.phorm"
+import std;
+import rng;
+import kernel_macro;
+import pipeline;
+import blas;
+import linop;
+import eigen;
+import householder;   // the --parts cells
+import lapack_aux;
+import bidiag;
+import svd;          // ?gesdd
+import openblas;
+
+// Interleaved rounds (--rounds N). A layout-salted run (one process per func-base-salt seed, as
+// bench/ab.phorm runs its configs) spends its budget on layouts rather than rounds: 2 here.
+int g_rounds = 8;
+
+// ---- the problems -----------------------------------------------------------------
+
+struct Svd {
+    i64 m;
+    i64 n;
+    double[] a0;
+    double[] a;
+    double[] s;
+    double[] u;
+    double[] v;
+    double[] w;
+    double<6> stat;
+    float[] af0;
+    float[] af;
+    float[] sf;
+    float[] uf;
+    float[] vf;
+    float[] wf;
+    float<6> statf;
+}
+function Svd(Rng* g, i64 m, i64 n) -> Svd {
+    Svd p;
+    p.m = m;
+    p.n = n;
+    for 0..m * n : i {
+        const double x = next_double(g) - 0.5;
+        push(p.a0, x);
+        push(p.a, 0.0);
+        push(p.af0, float(x));
+        push(p.af, float(0));
+        push(p.u, 0.0);
+        push(p.uf, float(0));
+    }
+    for 0..n : i {
+        push(p.s, 0.0);
+        push(p.sf, float(0));
+    }
+    for 0..n * n : i {
+        push(p.v, 0.0);
+        push(p.vf, float(0));
+    }
+    for 0..gesvj_work_size(m, n) + n : i {
+        push(p.w, 0.0);
+        push(p.wf, float(0));
+    }
+    return p;
+}
+function svd_copy(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+}
+function phorm_dgesvj(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, p.m, p.n, &p.a[0], p.m, &p.s[0], 0, &p.v[0],
+           p.n, &p.w[0], i64(len(p.w)));
+}
+function lapack_dgesvj(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    LAPACKE_dgesvj(LAPACK_COL_MAJOR, 'G', 'U', 'V', int(p.m), int(p.n), &p.a[0], int(p.m), &p.s[0], 0, &p.v[0],
+                   int(p.n), &p.stat[0]);
+}
+function lapack_dgesvd(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    LAPACKE_dgesvd(LAPACK_COL_MAJOR, 'S', 'A', int(p.m), int(p.n), &p.a[0], int(p.m), &p.s[0], &p.u[0], int(p.m),
+                   &p.v[0], int(p.n), &p.w[0]);
+}
+// ours by divide and conquer, the cells LAPACKE_?gesdd's below are: JOBZ 'S', the
+// workspace allocated per call as LAPACKE's is
+function phorm_dgesdd(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    dgesdd(Layout::ColMajor, SvdJobz::Some, p.m, p.n, &p.a[0], p.m, &p.s[0], &p.u[0], p.m, &p.v[0], p.n, null, 0, null);
+}
+function phorm_sgesdd(u8* c) -> void {
+    Svd* p = Svd*(c);
+    scopy(p.m * p.n, &p.af0[0], 1, &p.af[0], 1);
+    sgesdd(Layout::ColMajor, SvdJobz::Some, p.m, p.n, &p.af[0], p.m, &p.sf[0], &p.uf[0], p.m, &p.vf[0], p.n, null, 0,
+           null);
+}
+function lapack_dgesdd(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    LAPACKE_dgesdd(LAPACK_COL_MAJOR, 'S', int(p.m), int(p.n), &p.a[0], int(p.m), &p.s[0], &p.u[0], int(p.m), &p.v[0],
+                   int(p.n));
+}
+// JOBZ 'N': the values alone (the bidiagonal's by dqds)
+function phorm_dgesdd_n(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    dgesdd(Layout::ColMajor, SvdJobz::None, p.m, p.n, &p.a[0], p.m, &p.s[0], &p.u[0], 1, &p.v[0], 1, null, 0, null);
+}
+function lapack_dgesdd_n(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    LAPACKE_dgesdd(LAPACK_COL_MAJOR, 'N', int(p.m), int(p.n), &p.a[0], int(p.m), &p.s[0], &p.u[0], 1, &p.v[0], 1);
+}
+// JOBZ 'O': U over A (the shapes are tall or square), VT in v
+function phorm_dgesdd_o(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    dgesdd(Layout::ColMajor, SvdJobz::Overwrite, p.m, p.n, &p.a[0], p.m, &p.s[0], &p.u[0], p.m, &p.v[0], p.n, null, 0,
+           null);
+}
+function lapack_dgesdd_o(u8* c) -> void {
+    Svd* p = Svd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    LAPACKE_dgesdd(LAPACK_COL_MAJOR, 'O', int(p.m), int(p.n), &p.a[0], int(p.m), &p.s[0], &p.u[0], int(p.m), &p.v[0],
+                   int(p.n));
+}
+function lapack_sgesdd(u8* c) -> void {
+    Svd* p = Svd*(c);
+    scopy(p.m * p.n, &p.af0[0], 1, &p.af[0], 1);
+    LAPACKE_sgesdd(LAPACK_COL_MAJOR, 'S', int(p.m), int(p.n), &p.af[0], int(p.m), &p.sf[0], &p.uf[0], int(p.m),
+                   &p.vf[0], int(p.n));
+}
+function phorm_sgesvj(u8* c) -> void {
+    Svd* p = Svd*(c);
+    scopy(p.m * p.n, &p.af0[0], 1, &p.af[0], 1);
+    sgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, p.m, p.n, &p.af[0], p.m, &p.sf[0], 0,
+           &p.vf[0], p.n, &p.wf[0], i64(len(p.wf)));
+}
+function lapack_sgesvj(u8* c) -> void {
+    Svd* p = Svd*(c);
+    scopy(p.m * p.n, &p.af0[0], 1, &p.af[0], 1);
+    LAPACKE_sgesvj(LAPACK_COL_MAJOR, 'G', 'U', 'V', int(p.m), int(p.n), &p.af[0], int(p.m), &p.sf[0], 0, &p.vf[0],
+                   int(p.n), &p.statf[0]);
+}
+function lapack_sgesvd(u8* c) -> void {
+    Svd* p = Svd*(c);
+    scopy(p.m * p.n, &p.af0[0], 1, &p.af[0], 1);
+    LAPACKE_sgesvd(LAPACK_COL_MAJOR, 'S', 'A', int(p.m), int(p.n), &p.af[0], int(p.m), &p.sf[0], &p.uf[0], int(p.m),
+                   &p.vf[0], int(p.n), &p.wf[0]);
+}
+
+struct Tri {
+    i64 n;
+    double[] d0;
+    double[] e0;
+    double[] d;
+    double[] e;
+    double[] z;
+    double[] w;
+}
+function Tri(Rng* g, i64 n) -> Tri {
+    Tri t;
+    t.n = n;
+    for 0..n : i {
+        push(t.d0, next_double(g) * 4.0 - 2.0);
+        push(t.e0, next_double(g) - 0.5);
+        push(t.d, 0.0);
+        push(t.e, 0.0);
+    }
+    for 0..n * n : i { push(t.z, 0.0); }
+    for 0..steqr_work_size(CompZ::Identity, n) : i { push(t.w, 0.0); }
+    return t;
+}
+function phorm_dsteqr(u8* c) -> void {
+    Tri* t = Tri*(c);
+    dcopy(t.n, &t.d0[0], 1, &t.d[0], 1);
+    dcopy(t.n, &t.e0[0], 1, &t.e[0], 1);
+    dsteqr(Layout::ColMajor, CompZ::Identity, t.n, &t.d[0], &t.e[0], &t.z[0], t.n, &t.w[0], i64(len(t.w)));
+}
+function lapack_dsteqr(u8* c) -> void {
+    Tri* t = Tri*(c);
+    dcopy(t.n, &t.d0[0], 1, &t.d[0], 1);
+    dcopy(t.n, &t.e0[0], 1, &t.e[0], 1);
+    LAPACKE_dsteqr(LAPACK_COL_MAJOR, 'I', int(t.n), &t.d[0], &t.e[0], &t.z[0], int(t.n));
+}
+
+struct Pro {
+    i64 m;
+    i64 d;
+    double[] a;
+    double[] b;
+    double[] r;
+    double[] w;
+    double[] mm;
+    double[] u;
+    double[] vt;
+    double[] s;
+    double[] sup;
+}
+function Pro(Rng* g, i64 m, i64 d) -> Pro {
+    Pro p;
+    p.m = m;
+    p.d = d;
+    for 0..m * d : i {
+        push(p.a, next_double(g) - 0.5);
+        push(p.b, next_double(g) - 0.5);
+    }
+    for 0..d * d : i {
+        push(p.r, 0.0);
+        push(p.mm, 0.0);
+        push(p.u, 0.0);
+        push(p.vt, 0.0);
+    }
+    for 0..d + 1 : i {
+        push(p.s, 0.0);
+        push(p.sup, 0.0);
+    }
+    for 0..procrustes_work_size(m, d) : i { push(p.w, 0.0); }
+    return p;
+}
+function phorm_procrustes(u8* c) -> void {
+    Pro* p = Pro*(c);
+    dprocrustes(Layout::ColMajor, p.m, p.d, &p.a[0], p.m, &p.b[0], p.m, &p.r[0], p.d, &p.w[0], i64(len(p.w)));
+}
+function lapack_procrustes(u8* c) -> void {
+    Pro* p = Pro*(c);
+    const int m = int(p.m);
+    const int d = int(p.d);
+    cblas_dgemm(CBLAS_COL_MAJOR, CBLAS_TRANS, CBLAS_NO_TRANS, d, d, m, 1.0, &p.a[0], m, &p.b[0], m, 0.0, &p.mm[0], d);
+    LAPACKE_dgesvd(LAPACK_COL_MAJOR, 'S', 'S', d, d, &p.mm[0], d, &p.s[0], &p.u[0], d, &p.vt[0], d, &p.sup[0]);
+    cblas_dgemm(CBLAS_COL_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS, d, d, d, 1.0, &p.u[0], d, &p.vt[0], d, 0.0, &p.r[0], d);
+}
+
+struct Spec {
+    i64 n;
+    i64 k;
+    double[] a;      // symmetric, column-major
+    double[] a2;     // dsyev's copy
+    double[] v0;
+    double[] x;
+    double[] theta;
+    double[] bound;
+    double[] w;
+    double[] eig;
+}
+function apply_spec(const u8* ctx, const double* x, double* y) -> void {
+    const Spec* s = ctx;
+    dgemv(Layout::ColMajor, Transpose::NoTrans, s.n, s.n, 1.0, &s.a[0], s.n, x, 1, 0.0, y, 1);
+}
+// A = B + B^T plus a separated top eigenvalue, so power iteration converges at a known rate.
+function Spec(Rng* g, i64 n, i64 k) -> Spec {
+    Spec s;
+    s.n = n;
+    s.k = k;
+    for 0..n * n : i { push(s.a, 0.0); }
+    for 0..n : i {
+        for 0..i + 1 : j {
+            const double x = next_double(g) - 0.5;
+            s.a[j * n + i] = x;
+            s.a[i * n + j] = x;
+        }
+    }
+    double[] u;
+    double nu = 0.0;
+    for 0..n : i {
+        const double x = next_double(g) - 0.5;
+        push(u, x);
+        nu += x * x;
+    }
+    const double top = 4.0 * sqrt(double(n));
+    for 0..n : i { for 0..n : j { s.a[j * n + i] += top * u[i] * u[j] / nu; } }
+    for 0..n * n : i { push(s.a2, 0.0); }
+    for 0..n : i {
+        push(s.v0, next_double(g) - 0.5);
+        push(s.x, 0.0);
+        push(s.eig, 0.0);
+    }
+    for 0..k : i {
+        push(s.theta, 0.0);
+        push(s.bound, 0.0);
+    }
+    for 0..lanczos_work_size(n, k) : i { push(s.w, 0.0); }
+    return s;
+}
+function phorm_lanczos(u8* c) -> void {
+    Spec* s = Spec*(c);
+    LinOpD op = LinOpD(c, s.n, apply_spec);
+    dlanczos(op, &s.v0[0], s.k, &s.theta[0], &s.bound[0], null, 0, &s.w[0], i64(len(s.w)));
+}
+function phorm_power(u8* c) -> void {
+    Spec* s = Spec*(c);
+    LinOpD op = LinOpD(c, s.n, apply_spec);
+    dcopy(s.n, &s.v0[0], 1, &s.x[0], 1);
+    double ev = 0.0;
+    dpower_iteration(op, &s.x[0], 1000, 1e-10, &ev, &s.w[0], i64(len(s.w)));
+}
+function lapack_dsyev(u8* c) -> void {
+    Spec* s = Spec*(c);
+    dcopy(s.n * s.n, &s.a[0], 1, &s.a2[0], 1);
+    LAPACKE_dsyev(LAPACK_COL_MAJOR, 'N', 'U', int(s.n), &s.a2[0], int(s.n), &s.eig[0]);
+}
+
+// ---- ?gesdd's building blocks: `--parts` runs this section alone ----------------------
+//
+// Each against its own LAPACKE / LAPACK routine, column-major, double. The inputs of a routine
+// that consumes a factorization (orgqr, ormqr, ormbr) are LAPACK's factors, made once at setup,
+// so both columns time the same work; each call copies its input first, as the SVD cells do.
+
+struct Qr {
+    i64 m;
+    i64 n;
+    double[] a0;
+    double[] a;
+    double[] tau;
+    double[] af;     // LAPACKE_dgeqrf's factors of a0
+    double[] tauf;
+    double[] c0;     // m x n, for Q^T C
+    double[] c;
+}
+function Qr(Rng* g, i64 m, i64 n) -> Qr {
+    Qr p;
+    p.m = m;
+    p.n = n;
+    for 0..m * n : i {
+        push(p.a0, next_double(g) - 0.5);
+        push(p.c0, next_double(g) - 0.5);
+    }
+    p.a = p.a0;
+    p.c = p.c0;
+    p.af = p.a0;
+    resize(p.tau, size_t(m + n));
+    resize(p.tauf, size_t(m + n));
+    LAPACKE_dgeqrf(LAPACK_COL_MAJOR, int(m), int(n), &p.af[0], int(m), &p.tauf[0]);
+    return p;
+}
+function phorm_dgeqrf(u8* c) -> void {
+    Qr* p = Qr*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    dgeqrf(Layout::ColMajor, p.m, p.n, &p.a[0], p.m, &p.tau[0], null, 0);
+}
+function lapack_dgeqrf(u8* c) -> void {
+    Qr* p = Qr*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    LAPACKE_dgeqrf(LAPACK_COL_MAJOR, int(p.m), int(p.n), &p.a[0], int(p.m), &p.tau[0]);
+}
+// LQ of the same values read as the n x m (wide) matrix, the shape ?gesdd's m < n path factors
+function phorm_dgelqf(u8* c) -> void {
+    Qr* p = Qr*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    dgelqf(Layout::ColMajor, p.n, p.m, &p.a[0], p.n, &p.tau[0], null, 0);
+}
+function lapack_dgelqf(u8* c) -> void {
+    Qr* p = Qr*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    LAPACKE_dgelqf(LAPACK_COL_MAJOR, int(p.n), int(p.m), &p.a[0], int(p.n), &p.tau[0]);
+}
+function phorm_dorgqr(u8* c) -> void {
+    Qr* p = Qr*(c);
+    dcopy(p.m * p.n, &p.af[0], 1, &p.a[0], 1);
+    dorgqr(Layout::ColMajor, p.m, p.n, p.n, &p.a[0], p.m, &p.tauf[0], null, 0);
+}
+function lapack_dorgqr(u8* c) -> void {
+    Qr* p = Qr*(c);
+    dcopy(p.m * p.n, &p.af[0], 1, &p.a[0], 1);
+    LAPACKE_dorgqr(LAPACK_COL_MAJOR, int(p.m), int(p.n), int(p.n), &p.a[0], int(p.m), &p.tauf[0]);
+}
+function phorm_dormqr(u8* c) -> void {
+    Qr* p = Qr*(c);
+    dcopy(p.m * p.n, &p.c0[0], 1, &p.c[0], 1);
+    dormqr(Layout::ColMajor, Side::Left, Transpose::Trans, p.m, p.n, p.n, &p.af[0], p.m, &p.tauf[0], &p.c[0], p.m,
+           null, 0);
+}
+function lapack_dormqr(u8* c) -> void {
+    Qr* p = Qr*(c);
+    dcopy(p.m * p.n, &p.c0[0], 1, &p.c[0], 1);
+    LAPACKE_dormqr(LAPACK_COL_MAJOR, 'L', 'T', int(p.m), int(p.n), int(p.n), &p.af[0], int(p.m), &p.tauf[0], &p.c[0],
+                   int(p.m));
+}
+
+struct Brd {
+    i64 m;
+    i64 n;
+    double[] a0;
+    double[] a;
+    double[] d;
+    double[] e;
+    double[] tq;
+    double[] tp;
+    double[] af;    // LAPACKE_dgebrd's reduction of a0
+    double[] tqf;
+    double[] tpf;
+    double[] u0;    // m x n: U = Q U0, as ?gesdd forms U
+    double[] u;
+    double[] vt0;   // n x n: VT = VT0 P^T, as ?gesdd forms VT
+    double[] vt;
+}
+function Brd(Rng* g, i64 m, i64 n) -> Brd {
+    Brd p;
+    p.m = m;
+    p.n = n;
+    for 0..m * n : i {
+        push(p.a0, next_double(g) - 0.5);
+        push(p.u0, next_double(g) - 0.5);
+    }
+    for 0..n * n : i { push(p.vt0, next_double(g) - 0.5); }
+    p.a = p.a0;
+    p.af = p.a0;
+    p.u = p.u0;
+    p.vt = p.vt0;
+    resize(p.d, size_t(n + 1));
+    resize(p.e, size_t(n + 1));
+    resize(p.tq, size_t(n + 1));
+    resize(p.tp, size_t(n + 1));
+    resize(p.tqf, size_t(n + 1));
+    resize(p.tpf, size_t(n + 1));
+    LAPACKE_dgebrd(LAPACK_COL_MAJOR, int(m), int(n), &p.af[0], int(m), &p.d[0], &p.e[0], &p.tqf[0], &p.tpf[0]);
+    return p;
+}
+function phorm_dgebrd(u8* c) -> void {
+    Brd* p = Brd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    dgebrd(Layout::ColMajor, p.m, p.n, &p.a[0], p.m, &p.d[0], &p.e[0], &p.tq[0], &p.tp[0], null, 0);
+}
+function lapack_dgebrd(u8* c) -> void {
+    Brd* p = Brd*(c);
+    dcopy(p.m * p.n, &p.a0[0], 1, &p.a[0], 1);
+    LAPACKE_dgebrd(LAPACK_COL_MAJOR, int(p.m), int(p.n), &p.a[0], int(p.m), &p.d[0], &p.e[0], &p.tq[0], &p.tp[0]);
+}
+function phorm_dormbr_q(u8* c) -> void {
+    Brd* p = Brd*(c);
+    dcopy(p.m * p.n, &p.u0[0], 1, &p.u[0], 1);
+    dormbr(Layout::ColMajor, BrVect::Q, Side::Left, Transpose::NoTrans, p.m, p.n, p.n, &p.af[0], p.m, &p.tqf[0], &p.u[0],
+           p.m, null, 0);
+}
+function lapack_dormbr_q(u8* c) -> void {
+    Brd* p = Brd*(c);
+    dcopy(p.m * p.n, &p.u0[0], 1, &p.u[0], 1);
+    LAPACKE_dormbr(LAPACK_COL_MAJOR, 'Q', 'L', 'N', int(p.m), int(p.n), int(p.n), &p.af[0], int(p.m), &p.tqf[0],
+                   &p.u[0], int(p.m));
+}
+function phorm_dormbr_p(u8* c) -> void {
+    Brd* p = Brd*(c);
+    dcopy(p.n * p.n, &p.vt0[0], 1, &p.vt[0], 1);
+    dormbr(Layout::ColMajor, BrVect::P, Side::Right, Transpose::Trans, p.n, p.n, p.m, &p.af[0], p.m, &p.tpf[0],
+           &p.vt[0], p.n, null, 0);
+}
+function lapack_dormbr_p(u8* c) -> void {
+    Brd* p = Brd*(c);
+    dcopy(p.n * p.n, &p.vt0[0], 1, &p.vt[0], 1);
+    LAPACKE_dormbr(LAPACK_COL_MAJOR, 'P', 'R', 'T', int(p.n), int(p.n), int(p.m), &p.af[0], int(p.m), &p.tpf[0],
+                   &p.vt[0], int(p.n));
+}
+
+// A random n x n upper bidiagonal and its SVD with U and VT both (from I, reset each call)
+struct Bd {
+    i64 n;
+    double[] d0;
+    double[] e0;
+    double[] d;
+    double[] e;
+    double[] u;
+    double[] vt;
+    double[] work;
+}
+function Bd(Rng* g, i64 n) -> Bd {
+    Bd p;
+    p.n = n;
+    for 0..n : i {
+        push(p.d0, next_double(g) - 0.5);
+        push(p.e0, next_double(g) - 0.5);
+    }
+    p.d = p.d0;
+    p.e = p.e0;
+    resize(p.u, size_t(n * n));
+    resize(p.vt, size_t(n * n));
+    resize(p.work, size_t(4 * n + 4));
+    return p;
+}
+function bd_reset(Bd* p) -> void {
+    dcopy(p.n, &p.d0[0], 1, &p.d[0], 1);
+    dcopy(p.n, &p.e0[0], 1, &p.e[0], 1);
+    for 0..p.n * p.n : i {
+        p.u[i] = 0.0;
+        p.vt[i] = 0.0;
+    }
+    for 0..p.n : i {
+        p.u[i * p.n + i] = 1.0;
+        p.vt[i * p.n + i] = 1.0;
+    }
+}
+function phorm_dbdsqr(u8* c) -> void {
+    Bd* p = Bd*(c);
+    bd_reset(p);
+    dbdsqr(Layout::ColMajor, Uplo::Upper, p.n, p.n, p.n, 0, &p.d[0], &p.e[0], &p.vt[0], p.n, &p.u[0], p.n, &p.work[0],
+           1, null, 0);
+}
+function lapack_dbdsqr(u8* c) -> void {
+    Bd* p = Bd*(c);
+    bd_reset(p);
+    LAPACKE_dbdsqr(LAPACK_COL_MAJOR, 'U', int(p.n), int(p.n), int(p.n), 0, &p.d[0], &p.e[0], &p.vt[0], int(p.n),
+                   &p.u[0], int(p.n), &p.work[0], 1);
+}
+// divide and conquer, COMPQ 'I': the workspace allocated per call on both sides, since
+// LAPACKE_dbdsdc allocates its own
+function phorm_dbdsdc(u8* c) -> void {
+    Bd* p = Bd*(c);
+    bd_reset(p);
+    dbdsdc(Layout::ColMajor, Uplo::Upper, true, p.n, &p.d[0], &p.e[0], &p.u[0], p.n, &p.vt[0], p.n, null, 0, null);
+}
+function lapack_dbdsdc(u8* c) -> void {
+    Bd* p = Bd*(c);
+    bd_reset(p);
+    double q = 0.0;
+    int iq = 0;
+    LAPACKE_dbdsdc(LAPACK_COL_MAJOR, 'U', 'I', int(p.n), &p.d[0], &p.e[0], &p.u[0], int(p.n), &p.vt[0], int(p.n), &q,
+                   &iq);
+}
+// divide and conquer's leaf: n x (n + 1) upper (SQRE 1), VT (n + 1) x (n + 1), U n x n; d, e
+// and the vectors from Bd(n + 1)'s buffers
+function phorm_lasdq(u8* c) -> void {
+    Bd* p = Bd*(c);
+    bd_reset(p);
+    const i64 n = p.n - 1;
+    SvdVecs<double> v = SvdVecs(VecView(&p.vt[0], true, p.n), p.n, VecView(&p.u[0], false, p.n), n,
+                                VecView(&p.vt[0], true, p.n), 0);
+    lasdq(false, 1, n, &p.d[0], &p.e[0], v, &p.work[0]);
+}
+function lapack_lasdq(u8* c) -> void {
+    Bd* p = Bd*(c);
+    bd_reset(p);
+    const int n = int(p.n - 1);
+    const int sqre = 1;
+    const int ld = int(p.n);
+    const int ncc = 0;
+    const int one = 1;
+    int info = 0;
+    dlasdq_("U", &sqre, &n, &ld, &n, &ncc, &p.d[0], &p.e[0], &p.vt[0], &ld, &p.u[0], &ld, &p.work[0], &one, &p.work[0],
+            &info, 1);
+}
+
+// ---- the harness --------------------------------------------------------------------
+
+using Op = function_ptr(u8*) -> void;
+struct Cell {
+    string name;
+    Op f;
+    u8* ctx;
+    i64 samples;
+    double[] rounds;
+}
+function cell(string name, Op f, u8* ctx, i64 samples) -> Cell {
+    Cell c;
+    c.name = name;
+    c.f = f;
+    c.ctx =@ ctx;
+    c.samples = samples;
+    return c;
+}
+function min_us(Cell* c) -> double {
+    double best = 1.0e18;
+    for 0..c.samples : k {
+        u64 t = timer_start();
+        c.f(c.ctx);
+        const double us = timer_elapsed_us(t);
+        if (us < best) { best = us; }
+    }
+    return best;
+}
+// The mean with the minimum and maximum round dropped, once there are three or more; fewer rounds
+// are averaged whole.
+function trimmed(double[] xs, double* cov) -> double {
+    double[] s = xs;
+    sort(s);
+    double sum = 0.0;
+    double sq = 0.0;
+    int k = 0;
+    const size_t drop = len(s) >= 3 ? 1 : 0;
+    for drop..len(s) - drop : i {
+        sum += s[i];
+        sq += s[i] * s[i];
+        k += 1;
+    }
+    const double mean = sum / double(k);
+    const double var = sq / double(k) - mean * mean;
+    *cov = mean > 0.0 ? 100.0 * sqrt(var > 0.0 ? var : 0.0) / mean : 0.0;
+    return mean;
+}
+
+// Pinned rounds over the cells whose name contains `only` (all when it is empty), then one RESULT
+// line each.
+function run(Cell[]* all, const string* only) -> void {
+    Cell[] kept;
+    for 0..len(*all) : i {
+        if (len(*only) == 0 || find(all[i].name, *only, 0) != NPOS) { push(kept, all[i]); }
+    }
+    Cell[]* cells = &kept;
+    string saved = powercfg_pin(u64(0));   // pinned by its launch command (start /affinity): no mask here
+    print(`[eigen_bench] clock pinned, {len(*cells)} cells, {g_rounds} rounds`);
+    for 0..len(*cells) : i { cells[i].f(cells[i].ctx); }   // warm-up: one call each
+    for 0..g_rounds : r {
+        print(`[eigen_bench] round {r + 1}/{g_rounds}`);
+        for 0..len(*cells) : i { push(cells[i].rounds, min_us(&cells[i])); }
+    }
+    const bool pinned = !turbo_uncapped();
+    powercfg_restore(saved);
+    print(`[eigen_bench] clock restored (pinned throughout: {pinned})`);
+    for 0..len(*cells) : i {
+        double cov = 0.0;
+        const double us = trimmed(cells[i].rounds, &cov);
+        print(`RESULT {cells[i].name} {us} us CoV {cov}%`);
+    }
+}
+
+// The --parts cells: phorm then lapack for each routine and shape.
+function parts_cells(Rng* g, Qr[]* qrs, Brd[]* brds, Bd[]* bds) -> Cell[] {
+    i64[] ms = [256, 1024, 4000];
+    i64[] ns = [256, 1024, 128];
+    for 0..len(ms) : i {
+        push(*qrs, Qr(g, ms[i], ns[i]));
+        push(*brds, Brd(g, ms[i], ns[i]));
+    }
+    i64[] bn = [26, 100, 400, 1000];   // 26: the lasdq leaf, n = 25 with its extra column
+    for bn : n { push(*bds, Bd(g, n)); }
+    Cell[] cells;
+    for 0..len(*qrs) : i {
+        Qr* p = &qrs[i];
+        Brd* b = &brds[i];
+        const string sz = `{p.m}x{p.n}`;
+        const i64 smp = p.m * p.n >= 1000000 ? 1 : 5;
+        push(cells, cell("phorm.dgeqrf." + sz, phorm_dgeqrf, u8*(p), smp));
+        push(cells, cell("lapack.dgeqrf." + sz, lapack_dgeqrf, u8*(p), smp));
+        push(cells, cell(`phorm.dgelqf.{p.n}x{p.m}`, phorm_dgelqf, u8*(p), smp));
+        push(cells, cell(`lapack.dgelqf.{p.n}x{p.m}`, lapack_dgelqf, u8*(p), smp));
+        push(cells, cell("phorm.dorgqr." + sz, phorm_dorgqr, u8*(p), smp));
+        push(cells, cell("lapack.dorgqr." + sz, lapack_dorgqr, u8*(p), smp));
+        push(cells, cell("phorm.dormqr." + sz, phorm_dormqr, u8*(p), smp));
+        push(cells, cell("lapack.dormqr." + sz, lapack_dormqr, u8*(p), smp));
+        push(cells, cell("phorm.dgebrd." + sz, phorm_dgebrd, u8*(b), smp));
+        push(cells, cell("lapack.dgebrd." + sz, lapack_dgebrd, u8*(b), smp));
+        push(cells, cell("phorm.dormbr_q." + sz, phorm_dormbr_q, u8*(b), smp));
+        push(cells, cell("lapack.dormbr_q." + sz, lapack_dormbr_q, u8*(b), smp));
+        push(cells, cell("phorm.dormbr_p." + sz, phorm_dormbr_p, u8*(b), smp));
+        push(cells, cell("lapack.dormbr_p." + sz, lapack_dormbr_p, u8*(b), smp));
+    }
+    push(cells, cell("phorm.lasdq.25", phorm_lasdq, u8*(&bds[0]), 200));
+    push(cells, cell("lapack.lasdq.25", lapack_lasdq, u8*(&bds[0]), 200));
+    for 1..len(*bds) : i {
+        Bd* p = &bds[i];
+        const i64 smp = p.n >= 1000 ? 1 : (p.n >= 400 ? 2 : 10);
+        push(cells, cell(`phorm.dbdsqr.{p.n}`, phorm_dbdsqr, u8*(p), smp));
+        push(cells, cell(`lapack.dbdsqr.{p.n}`, lapack_dbdsqr, u8*(p), smp));
+        push(cells, cell(`phorm.dbdsdc.{p.n}`, phorm_dbdsdc, u8*(p), smp));
+        push(cells, cell(`lapack.dbdsdc.{p.n}`, lapack_dbdsdc, u8*(p), smp));
+    }
+    return cells;
+}
+
+function main(int argc, char** argv) -> int {
+    bool only_svd = false;
+    bool parts = false;
+    i64 max_n = i64(1) << 62;
+    string only;   // --only TEXT: the cells whose name contains TEXT (`--only dgesvj.256x256`)
+    for 1..argc : i {
+        if (string(argv[i]) == "--svd") { only_svd = true; }
+        if (string(argv[i]) == "--parts") { parts = true; }
+        if (string(argv[i]) == "--only" && i + 1 < argc) { only = argv[i + 1]; }
+        if (string(argv[i]) == "--rounds" && i + 1 < argc) {
+            int n = 0;
+            if (!parse_int(string(argv[i + 1]), &n) || n < 1) { panic("--rounds takes a count of 1 or more"); }
+            g_rounds = n;
+        }
+        // --max-n N: leave out the SVD and tridiagonal problems over N columns. They are still
+        // BUILT, so every remaining problem has the input a full run gives it.
+        if (string(argv[i]) == "--max-n" && i + 1 < argc) {
+            int n = 0;
+            if (!parse_int(string(argv[i + 1]), &n) || n < 1) { panic("--max-n takes a size of 1 or more"); }
+            max_n = i64(n);
+        }
+    }
+    openblas_set_num_threads(1);
+    Rng g;
+    seed(&g, 2026);
+    if (parts) {
+        // ?gesdd's building blocks alone (--parts)
+        Qr[] qrs;
+        Brd[] brds;
+        Bd[] bds;
+        Cell[] pc = parts_cells(&g, &qrs, &brds, &bds);
+        run(&pc, &only);
+        return 0;
+    }
+    i64[] ms = [32, 64, 128, 256, 512, 1024, 4000];
+    i64[] ns = [32, 64, 128, 256, 512, 1024, 128];
+    Svd[] svds;
+    for 0..len(ms) : i { push(svds, Svd(&g, ms[i], ns[i])); }
+    i64[] tn = [100, 400, 1000];
+    Tri[] tris;
+    for 0..len(tn) : i { push(tris, Tri(&g, tn[i])); }
+    Pro[] pros;
+    push(pros, Pro(&g, 10000, 64));
+    push(pros, Pro(&g, 10000, 256));
+    Spec[] specs;
+    push(specs, Spec(&g, 1000, 50));
+
+    // --sweeps: no timing. Each SVD problem once through ours and LAPACKE's ?gesvj on the same
+    // input, and both sides' DGESVJ statistics (WORK(4:6): sweeps, the last sweep's largest |cos|
+    // and rotation |sin|). The same work done slower or more work done: which one a gap is.
+    for 1..argc : i {
+        if (string(argv[i]) != "--sweeps") { continue; }
+        for 0..len(svds) : k {
+            Svd* p = &svds[k];
+            if (p.n > max_n) { continue; }
+            phorm_dgesvj(u8*(p));
+            lapack_dgesvj(u8*(p));
+            print(`SWEEPS dgesvj {p.m}x{p.n}: phorm {p.w[3]} (max cos {p.w[4]}, max sin {p.w[5]}) | lapack {p.stat[3]} (max cos {p.stat[4]}, max sin {p.stat[5]})`);
+            if (p.n > 512) { continue; }
+            phorm_sgesvj(u8*(p));
+            lapack_sgesvj(u8*(p));
+            print(`SWEEPS sgesvj {p.m}x{p.n}: phorm {p.wf[3]} (max cos {p.wf[4]}, max sin {p.wf[5]}) | lapack {p.statf[3]} (max cos {p.statf[4]}, max sin {p.statf[5]})`);
+        }
+        return 0;
+    }
+
+    Cell[] cells;
+    for 0..len(svds) : i {
+        Svd* p = &svds[i];
+        if (p.n > max_n) { continue; }
+        const string sz = `{p.m}x{p.n}`;
+        const i64 smp = p.n >= 512 ? 1 : (p.n >= 128 ? 3 : 20);
+        push(cells, cell("copy.svd." + sz, svd_copy, u8*(p), smp));
+        push(cells, cell("phorm.dgesvj." + sz, phorm_dgesvj, u8*(p), smp));
+        push(cells, cell("lapack.dgesvj." + sz, lapack_dgesvj, u8*(p), smp));
+        push(cells, cell("lapack.dgesvd." + sz, lapack_dgesvd, u8*(p), smp));
+        push(cells, cell("phorm.dgesdd." + sz, phorm_dgesdd, u8*(p), smp));
+        push(cells, cell("lapack.dgesdd." + sz, lapack_dgesdd, u8*(p), smp));
+        push(cells, cell("phorm.dgesddn." + sz, phorm_dgesdd_n, u8*(p), smp));
+        push(cells, cell("lapack.dgesddn." + sz, lapack_dgesdd_n, u8*(p), smp));
+        push(cells, cell("phorm.dgesddo." + sz, phorm_dgesdd_o, u8*(p), smp));
+        push(cells, cell("lapack.dgesddo." + sz, lapack_dgesdd_o, u8*(p), smp));
+        if (p.n <= 512) {
+            push(cells, cell("phorm.sgesvj." + sz, phorm_sgesvj, u8*(p), smp));
+            push(cells, cell("lapack.sgesvj." + sz, lapack_sgesvj, u8*(p), smp));
+            push(cells, cell("lapack.sgesvd." + sz, lapack_sgesvd, u8*(p), smp));
+            push(cells, cell("phorm.sgesdd." + sz, phorm_sgesdd, u8*(p), smp));
+            push(cells, cell("lapack.sgesdd." + sz, lapack_sgesdd, u8*(p), smp));
+        }
+    }
+    if (only_svd) {
+        // the SVD section alone (--svd): skip the rest
+        run(&cells, &only);
+        return 0;
+    }
+    for 0..len(tris) : i {
+        Tri* t = &tris[i];
+        if (t.n > max_n) { continue; }
+        const i64 smp = t.n >= 1000 ? 2 : 10;
+        push(cells, cell(`phorm.dsteqr.{t.n}`, phorm_dsteqr, u8*(t), smp));
+        push(cells, cell(`lapack.dsteqr.{t.n}`, lapack_dsteqr, u8*(t), smp));
+    }
+    for 0..len(pros) : i {
+        Pro* p = &pros[i];
+        push(cells, cell(`phorm.procrustes.{p.m}x{p.d}`, phorm_procrustes, u8*(p), 3));
+        push(cells, cell(`lapack.procrustes.{p.m}x{p.d}`, lapack_procrustes, u8*(p), 3));
+    }
+    for 0..len(specs) : i {
+        Spec* s = &specs[i];
+        push(cells, cell(`phorm.lanczos.{s.n}.k{s.k}`, phorm_lanczos, u8*(s), 3));
+        push(cells, cell(`phorm.power.{s.n}`, phorm_power, u8*(s), 3));
+        push(cells, cell(`lapack.dsyev.{s.n}`, lapack_dsyev, u8*(s), 2));
+    }
+
+    run(&cells, &only);
+    return 0;
+}

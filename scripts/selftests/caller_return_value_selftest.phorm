@@ -1,0 +1,96 @@
+// Regression: `#return` from an #inline helper into a REAL function returning a value in
+// a register. `#return` needs both steps `return` takes: a buffer returns its CONTENTS (its
+// address is a slot in the dying frame), and an owned value hands its ownership to the
+// caller (the local's or temp's slot is consumed, or a borrow deep-copied) -- else scope
+// exit drops what the caller is about to receive: a `u8<8>` comes back as garbage and an
+// owning `int[]<1>` as a dropped, empty array that is then freed again.
+import array;
+import testkit;
+
+function sum8(u8<8> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 8; ++k) { s += b[k]; }
+    return s;
+}
+
+function mk8(int base) -> u8<8> {
+    u8<8> r;
+    for (int k = 0; k < 8; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+
+function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+
+#inline function early8(int x) -> void { if (x > 0) { #return mk8(x); } }
+function via8(int x) -> u8<8> { early8(x); return mk8(0); }
+
+#inline function earlyTemp(int x) -> void { if (x > 0) { #return mk1(x, x); } }
+function viaTemp(int x) -> int[]<1> { earlyTemp(x); return mk1(0, 0); }
+
+#inline function earlyLocal(int x) -> void { if (x > 0) { int[]<1> r = mk1(x, 1); #return r; } }
+function viaLocal(int x) -> int[]<1> { earlyLocal(x); return mk1(0, 0); }
+
+// `#return` into a caller that is ITSELF inlined: the value lands in the caller expansion's
+// result, which must then be owned by the expansion like a plain return's. With no destination
+// the expansion makes its own return slot, and a `#return` that filled it without saying so had
+// it consumed as never filled when no plain `return` of the caller said so either: the value
+// was never dropped. Every exit of these callers with a value is the `#return` (the result
+// module's `!` then `panic` is the shape in the wild).
+#inline function earlyMsg(int x) -> void {
+    if (x > 0) { #return mkMsg(x); }
+}
+function mkMsg(int x) -> int[] {
+    int[] r;
+    for (int k = 0; k < x; ++k) { push(r, k); }
+    return r;
+}
+#inline function onlyThroughCallerReturn(int x) -> int[] {
+    earlyMsg(x);
+    panic("earlyMsg returns for x > 0");
+}
+#inline function bigThroughCallerReturn(int x) -> int[]<2> {
+    earlyBig(x);
+    panic("earlyBig returns for x > 0");
+}
+#inline function earlyBig(int x) -> void {
+    if (x > 0) {
+        int[]<2> r;
+        push(r[0], x);
+        push(r[1], x + 1);
+        #return r;
+    }
+}
+
+// Lengths read with no destination, many times: what the caller's expansion owns is dropped.
+function leakedByInlinedCallerReturn() -> int {
+    u64 before = alloc_live_count();
+    int got = 0;
+    for (int k = 1; k <= 20; ++k) {
+        got += int(len(onlyThroughCallerReturn(3)));
+        got += len(bigThroughCallerReturn(k)[1]) == 1 ? 1 : 0;
+    }
+    return int(alloc_live_count() - before) * 1000 + got;
+}
+
+function main() -> int {
+    expect_checks(5);
+    int fails = 0;
+    fails += eq_i("#return into an inlined caller: values, no allocation kept",
+                  leakedByInlinedCallerReturn(), 20 * 3 + 20);
+    fails += eq_i("#return u8<8>", sum8(via8(30)), 30 * 8 + 28);
+    fails += eq_i("#return not taken", sum8(via8(0)), 28);
+    fails += eq_i("#return an owned temp int[]<1>", total(viaTemp(3)), 6);
+    fails += eq_i("#return a local int[]<1>", total(viaLocal(5)), 6);
+    return fails;
+}

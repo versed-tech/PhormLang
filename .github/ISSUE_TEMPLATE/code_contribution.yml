@@ -1,0 +1,29 @@
+name: Code contribution
+description: Offer a fix or a change as a patch or code. Pull requests are open to the maintainers only.
+labels: ["contribution"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What it changes
+      description: The problem it fixes or the feature it adds, and how you tested it.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: The patch or code
+      description: "`git diff` output, or the changed code. Name any part that is not your own work and its licence."
+      render: diff
+    validations:
+      required: true
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Contribution terms
+      description: Your code is licensed, not assigned; see CONTRIBUTING.md.
+      options:
+        - label: I accept the contribution terms in CONTRIBUTING.md for this code and for anything I post in my later comments on this issue.
+          required: true
+        - label: This is my own work, or I have the right to submit it under those terms (including any rights my employer may have).
+          required: true

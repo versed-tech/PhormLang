@@ -1,0 +1,148 @@
+// =============================================================================
+// in_process_bench.phorm -- server + bench in a single process, two threads.
+//
+// Thread 1: runs the HTTP server (serve() blocks until /quit).
+// Thread 2: waits for the server to start accepting, runs the benchmark,
+//           then hits /quit to shut the server down.
+// Main:     joins both threads.
+//
+// Load generation is httpload (shared with http_compare / http_bench_actors)
+// so keep-alive reconnect and response framing stay in one place. Allocations
+// and sockets still land in the same process so the alloc tracker sees the
+// full server+client load.
+//
+// Usage:
+//   PHORM_WORKERS=4 PHORM_JIT=1 phorm.exe in_process_bench.phorm
+//       [requests] [concurrency] [keepalive] [timeout_ms]
+// =============================================================================
+
+import webserver;
+import http_proto;
+import httpload;
+import args;
+import thread;
+import io;
+
+// =============================================================================
+// Server side
+// =============================================================================
+
+function handle_home(HttpRequestView req) -> HttpResponse {
+    return html("<h1>Phorm in-process bench</h1>");
+}
+
+function handle_quit(HttpRequestView req) -> HttpResponse {
+    request_shutdown();
+    return ok("shutting down");
+}
+
+function run_server(int port) -> void {
+    use(cors);
+    use(compression);
+
+    Route[] routes = [
+        get("/", handle_home),
+        get("/quit", handle_quit)
+    ];
+
+    ServerConfig cfg;
+    cfg.port = port;
+    cfg.max_body_size = 1048576;   // 1MB -- reject oversized requests (bare ServerConfig zero-inits this to 0 = unlimited)
+    cfg.cache_static = true;
+    cfg.cache_max_bytes = 10485760;
+    cfg.compress = true;
+    cfg.keep_alive_max = 0;  // unlimited keep-alive requests per connection
+    serve(cfg, routes);
+}
+
+// =============================================================================
+// Bench side
+// =============================================================================
+
+function send_quit(string host, int port) -> void {
+    Socket s = connect(host, port);
+    if (s.tag != Socket::handle) { return; }
+    string quit_req = `GET /quit HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n`;
+    io_write_all(s, data(quit_req), len(quit_req));
+    u8<512> drain;
+    io_read(s, begin(drain), 512);
+    close_socket(s);
+}
+
+function run_bench(string host, int port, int total, int concurrency,
+                   int keepalive, int timeout_ms) -> void {
+    if (!wait_for_server(host, port, 5000)) {
+        print("server did not come up in time");
+        return;
+    }
+
+    // Warmup: one round-trip so the server's JIT compiles its hot paths
+    // before the timed section starts.
+    Socket ws = connect(host, port);
+    if (ws.tag != Socket::handle) {
+        print(`Cannot connect to {host}:{port}`);
+        return;
+    }
+    if (timeout_ms > 0) { set_recv_timeout(ws, timeout_ms); }
+    string warm = `GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n`;
+    u8<4096> warmup_buf;
+    io_write_all(ws, data(warm), len(warm));
+    read_response(ws, begin(warmup_buf), 4096);
+    close_socket(ws);
+
+    print(`Benchmarking http://{host}:{port}/`);
+
+    LoadResult lr = http_load(host, port, "/", total, concurrency, keepalive, timeout_ms);
+    bool use_ka = keepalive != 0;
+    double rps = double(lr.ok) / (lr.elapsed_ms / 1000.0);
+    string mode = use_ka ? string("keep-alive") : string("close");
+    print(`{lr.ok}/{lr.attempted}, {to_fixed(lr.elapsed_ms, 0)}ms ({to_fixed(rps, 0)} req/s) [{mode}, {concurrency} workers]`);
+    // Machine-readable for bench/http/http_sweep.phorm's harvest. us/req, not
+    // req/s: pipeline's reduction takes the MIN within a round and _verdict
+    // scores lower as better, so the metric has to be latency-shaped. Same
+    // definition as loopback_ceiling's, so the two are directly comparable.
+    double us_per_req = (lr.elapsed_ms * 1000.0) / double(lr.ok);
+    print(`BENCHRESULT http {us_per_req}`);
+    // The TIMED window, so the driver can subtract it from this process's total
+    // wall time and get startup + compilation. Derived that way because module
+    // compilation happens BEFORE main runs -- no timer in here spans it.
+    print(`BENCHRESULT http_loadms {lr.elapsed_ms}`);
+}
+
+// =============================================================================
+// Main
+// =============================================================================
+
+function main(int argc, char** argv) -> int {
+    int port = 9091;
+    int total = arg_int_or(argc, argv, 1, 64000);
+    int concurrency = arg_int_or(argc, argv, 2, 8);
+    int keepalive = arg_int_or(argc, argv, 3, 1);
+    int timeout_ms = arg_int_or(argc, argv, 4, 5000);
+
+    string host = "127.0.0.1";
+
+    // Server thread: blocks in serve() until /quit arrives.
+    Thread st = spawn_thread(closure() -> void {
+        run_server(port);
+    });
+    if (st.tag != Thread::ok) {
+        print("failed to spawn server thread");
+        return 1;
+    }
+
+    // Bench thread: waits for the server to accept, runs the bench,
+    // then sends /quit so the server exits cleanly.
+    Thread bt = spawn_thread(closure() -> void {
+        run_bench(host, port, total, concurrency, keepalive, timeout_ms);
+        send_quit(host, port);
+    });
+    if (bt.tag != Thread::ok) {
+        print("failed to spawn bench thread");
+        return 1;
+    }
+
+    join(bt.ok);
+    join(st.ok);
+    return 0;
+}

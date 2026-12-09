@@ -1,0 +1,1202 @@
+// bench/pipeline.phorm -- shared hardened-benchmark pipeline.
+//
+// Common machinery used by bench/native.phorm and bench/ab.phorm :
+//   - pmod cache clearing
+//   - Windows powercfg clock pin / restore
+//   - direct process.start with affinity (RunOpts.affinity_mask)
+//   - BENCHRESULT line harvester
+//   - per-(round, cfg) data store + two-level reduction (within-round
+//     MIN, across-round TRIMMED MEAN + CoV)
+//   - the columnar summary table
+//
+// Consumers compose these into a per-config round loop ; this module
+// doesn't pick the configs or the target binary.
+
+import io;
+import fs;
+import string;
+import array;
+import optional;
+import result;
+import os;
+import process;
+import umap;
+import oset;
+import algorithm;
+import math;           // sqrt -- sample_sd
+import phorm_build;    // _win, phorm_exe_of, compiler_tree: a PhormLang tree's compiler per platform
+
+// ============================================================================
+// Path + parse helpers
+// ============================================================================
+
+// _win, phorm_exe_of and compiler_tree are phorm_build's (imported above), so the tools that do
+// not see bench/ have them too.
+
+// This checkout's compiler, relative to the repository root: the ladder drivers' form
+// (cpp_std_compile among them). The drivers that derive an absolute ROOT first (native, ab)
+// pass it to phorm_exe_of.
+export function phorm_exe() -> string { return phorm_exe_of("."); }
+
+// Splice `data` into a checked-in HTML template at its `__DATA__` placeholder and write the
+// result. The template owns the presentation (inline CSS + JS); the driver owns the numbers.
+//
+// A self-contained page with no external toolchain, no CDN and no build step, so a report
+// opens from the repo years later. It lives here so every report driver
+// (bench/cpp_std_compile.phorm's element-type ladder among them) shares it.
+export function splice_into_template(const string tmplPath, const string data,
+                                     const string outPath) -> FsResult<bool> {
+    string tmpl = read_text(tmplPath)!;
+    size_t at = find(tmpl, "__DATA__");
+    if (at == NPOS) {
+        return FsResult<bool>::error("template is missing the __DATA__ placeholder");
+    }
+    // html = template[0..at) + <the raw JSON> + template[at + 8 ..]   (8 == len("__DATA__"))
+    string html = substr(tmpl, 0, at);
+    string rest = substr(tmpl, at + 8);
+    // A SECOND placeholder is ambiguous: silently taking the first, a template that
+    // MENTIONS the token in its own header comment gets the payload spliced into the
+    // comment while the real data slot keeps the literal -- which yields a JS syntax error
+    // and a blank page, reported by nothing.
+    if (find(rest, "__DATA__") != NPOS) {
+        return FsResult<bool>::error("template has more than one __DATA__ placeholder");
+    }
+    html << data << rest;
+    return write_text(outPath, html);
+}
+
+// Parent directory of a '/'-separated path (the trailing slash is dropped).
+// Returns "" when there is no slash (a bare filename).
+export function _parent_dir(string p) -> string {
+    size_t n = len(p);
+    while (n > 0 && data(p)[n - 1] != '/') { --n; }
+    if (n == 0) { return ""; }
+    return string(data(p), n - 1);
+}
+
+// Worktree root from a run-from-root script's argv[0] (= <ROOT>/<dir>/<script>):
+// strip the script's own two trailing path components, normalizing backslashes.
+// A bare relative argv[0] yields "."; an absolute argv[0] yields the absolute
+// worktree root -- so a sibling worktree drives its OWN binaries, not trunk's.
+export function _derive_root(char* arg0) -> string {
+    string s = arg0;
+    for 0..int(len(s)) : i { if (data(s)[i] == '\\') { data(s)[i] = '/'; } }
+    string root = _parent_dir(_parent_dir(s));
+    return empty(root) ? string(".") : root;
+}
+
+// Absolute worktree root from argv[0]. Strips `levels` trailing components,
+// so a script at <ROOT>/bench/<script> passes 2 and one at
+// <ROOT>/bench/regex/<script> passes 3. Unlike _derive_root above, a RELATIVE
+// argv[0] is absolutized against cwd() first,
+// so `phorm bench/foo.phorm` run from a worktree root resolves THAT worktree instead
+// of "." (or, worse, a compiled-in default pointing at a DIFFERENT worktree). Returns
+// "" only if cwd() also fails, so the caller can warn rather than silently write
+// somewhere unexpected.
+//
+// Shared because every bench-adjacent script needs it, and a per-script copy (a
+// hardcoded root, or a variant without the absolutize-against-cwd() handling) is
+// how a tool silently writes its artifacts into the wrong worktree. `levels` is
+// parameterised rather than copied for the same reason.
+export function _derive_root_abs(char* arg0, int levels) -> string {
+    string s = arg0;
+    for 0..int(len(s)) : i { if (data(s)[i] == '\\') { data(s)[i] = '/'; } }
+    if (!is_absolute(s)) {
+        string here = cwd();
+        if (len(here) == 0) { return ""; }
+        s = here + "/" + s;
+    }
+    for 0..levels : i { s = _parent_dir(s); }
+    return s;
+}
+
+// Hex string -> u64 (for affinity masks).
+// Split a comma-separated list. Shared rather than copied: ab.phorm and
+// native.phorm both take `--kernels a,b`, and a per-script copy is how a tool
+// ends up parsing the list slightly differently from its sibling.
+export function split_csv(const string s) -> string[] {
+    string[] out;
+    if (empty(s)) { return out; }
+    size_t i = 0;
+    while (i < len(s)) {
+        size_t comma = i;
+        while (comma < len(s) && data(s)[comma] != ',') { ++comma; }
+        if (comma > i) { push(out, string(data(s) +@ i, comma - i)); }
+        i = comma + 1;
+    }
+    return out;
+}
+
+export function parse_hex_u64(const string s) -> u64 {
+    u64 v = 0;
+    int n = int(len(s));
+    for 0..n : i {
+        char c = data(s)[i];
+        int d = -1;
+        if (c >= '0' && c <= '9') { d = int(c) - int('0'); }
+        else if (c >= 'a' && c <= 'f') { d = int(c) - int('a') + 10; }
+        else if (c >= 'A' && c <= 'F') { d = int(c) - int('A') + 10; }
+        else { break; }
+        v = v * u64(16) + d;
+    }
+    return v;
+}
+
+// Wrap the bool-out-param parse_double from os.phorm to return 0.0 on
+// failure ; benign for the harvester (a bad line just contributes 0).
+export function parse_double_or_zero(const string s) -> double {
+    double v = 0.0;
+    if (parse_double(s, &v)) { return v; }
+    return 0.0;
+}
+
+export function format_us(double v) -> string { return to_string(v); }
+
+// ============================================================================
+// pmod cache management
+// ============================================================================
+
+// Remove every `*.pmod` file in each named directory. Used between A/B
+// runs whose env-toggle isn't part of the pmod hash key (LSR-A, full
+// unroll, etc.), so cached kernel pmods would silently mask the toggle.
+export function clear_pmods_in(string[] dirs) -> void {
+    for dirs : d {
+        FsResult<Array<DirEntry>> r = list_dir(d);
+        if (r.tag != FsResult<Array<DirEntry>>::ok) { continue; }
+        Array<DirEntry> entries = r.ok;
+        for entries : e {
+            size_t n = len(e.name);
+            if (n < 5) { continue; }
+            string suffix = string(data(e.name) +@ (n - 5), 5);
+            if (suffix == ".pmod") {
+                FsResult<bool> _ = remove(d + "/" + e.name);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// CPU clock pin (Windows powercfg ; non-fatal if admin denies)
+// ============================================================================
+
+function _extract_guid(string out) -> string {
+    // `powercfg /getactivescheme` prints: "Power Scheme GUID: <guid>  (Name)"
+    // The GUID is token-4 (1-based) when whitespace-split. Walk and return
+    // the substring between the 3rd and 4th whitespace runs.
+    size_t i = 0; int field = 0; size_t gs = 0;
+    while (i < len(out)) {
+        char c = data(out)[i];
+        if (c == ' ' || c == '\t') {
+            ++field;
+            if (field == 3) { gs = i + 1; }
+            if (field == 4) { return string(data(out) +@ gs, i - gs); }
+        }
+        ++i;
+    }
+    return "";
+}
+
+// The pinned duplicate is renamed to "<_PIN_TAG> <original-scheme-guid>", so
+// the scheme list itself records which plan to go back to. Everything after
+// the tag up to the closing paren is that GUID.
+//
+// Storing the restore target IN THE NAME (rather than in a sidecar file) is
+// what makes crash recovery correct: the power configuration is MACHINE-global
+// state, so the record has to be machine-global too. A file under trace/ is
+// invisible to a sibling worktree, and one under TEMP is invisible across the
+// elevation boundary -- pinning needs admin, so the pinning run's TEMP is not
+// the TEMP a later unprivileged run would read.
+char* _PIN_TAG = "PHORM-bench-pin";
+
+// Pull the recorded original-scheme GUID out of a `powercfg /list` line for a
+// pin scheme. Returns "" for a pin written by an older build (bare tag, no
+// GUID) -- the caller then falls back to a real scheme.
+function _pin_origin_guid(string line) -> string {
+    size_t at = find(line, string(_PIN_TAG));
+    if (at == NPOS) { return ""; }
+    size_t s = at + len(string(_PIN_TAG));
+    while (s < len(line) && data(line)[s] == ' ') { ++s; }
+    size_t e = s;
+    while (e < len(line) && data(line)[e] != ')') { ++e; }
+    if (e <= s) { return ""; }
+    return string(data(line) +@ s, e - s);
+}
+
+// Set true by powercfg_pin() when the turbo cap did NOT take effect (the live
+// turbo ratio stayed above base after pinning). Almost always means the bench
+// is not elevated -- powercfg /set*valueindex needs admin. The report reads
+// this and warns loudly instead of silently reporting drifting turbo numbers.
+bool g_turbo_uncapped = false;
+
+// Did the clock actually stay capped for this run?
+//
+// Exported because a run RECORDED as clock-pinned when it was not is worse than
+// one recorded as unpinned: the number goes into the history looking comparable
+// and silently is not. The flag is set from a MEASURED clock percentage (see
+// powercfg_pin / the >105% check), not merely from "we tried to pin", so this is
+// evidence rather than intent.
+export function turbo_uncapped() -> bool { return g_turbo_uncapped; }
+
+// Set true by powercfg_pin() when the clock MOVED across the verification
+// samples, whatever level it settled at.
+//
+// SEPARATE FROM g_turbo_uncapped because they are different failures needing
+// different fixes, and collapsing them into one boolean sends the reader to the
+// wrong place. "Uncapped" means the pin did not take -- elevate. "Unsteady" means
+// the pin took and the clock still moves -- the machine is not quiet (thermal
+// state, another load, or on a HYBRID part the thread migrating between a P-core
+// and an E-core, which no powercfg setting addresses).
+//
+// A capped clock is NOT sufficient for a usable wall-clock delta: elevated, with
+// the pin reporting success, a ladder's per-row spread can still be 7-25%.
+bool g_clock_unsteady = false;
+
+// Did the clock hold STILL for this run, as opposed to merely staying off turbo?
+export function clock_unsteady() -> bool { return g_clock_unsteady; }
+
+// Cells (`tag#cfg`) whose number is real but NOT COMPARABLE with the columns beside
+// it, mapped to why. Such a number is flagged in the cell, its verdict is withheld rather than quietly driving a
+// target, and the reason is recorded with the run (results_db's cell_note) so a
+// later query shows the same flag. Reasons:
+//   "vectorized"     -- packed SIMD while the run claimed scalar mode; see
+//                       native.phorm's packed_simd_functions for why that needs
+//                       verifying at all.
+//   "undef-overflow" -- the compiler relies on signed overflow being undefined,
+//                       which Phorm (wrapping) and the -fwrapv columns cannot.
+umap<string, string> g_incomparable_cells;
+
+export function note_incomparable_cell(const string tag, const string cfg, const string reason) -> void {
+    set(g_incomparable_cells, tag + string("#") + cfg, reason);
+}
+
+// The flags of this run, `tag#cfg` -> reason.
+export function incomparable_cells() -> umap<string, string>* { return &g_incomparable_cells; }
+
+// The one-letter mark a reason puts on a time, as '!' marks a wide CoV.
+export function incomparable_mark(string reason) -> string {
+    if (reason == "vectorized") { return "v"; }
+    if (reason == "undef-overflow") { return "u"; }
+    panic(`incomparable_mark: unknown reason '{reason}'`);
+    return "";
+}
+
+// Live CPU turbo ratio via the perf counter (100 == base, >100 == turbo), read
+// SEVERAL TIMES a second apart: `hi` and `lo` receive the extremes.
+//
+// A SINGLE SAMPLE CANNOT ANSWER THE QUESTION THE PIN IS ASKED. One instantaneous
+// number, taken at pin time with the machine idle, says nothing about whether the
+// clock then HOLDS -- it cannot tell a
+// pinned clock from one that happened to be passing through base on its way
+// somewhere else. The range can, and it costs one powershell startup either way
+// (the samples come from the same process).
+//
+// Readable WITHOUT admin. ~4s -- called only at pin time, never per-round.
+function _cpu_perf_range(double* lo, double* hi) -> void {
+    lo = 0.0;
+    hi = 0.0;
+    string[] q = ["powershell", "-NoProfile", "-Command",
+        "(Get-Counter '\\Processor Information(_Total)\\% Processor Performance' -MaxSamples 4).CounterSamples | ForEach-Object { $_.CookedValue }"];
+    ProcResult<ProcessResult> r = run(&q, RunOpts());
+    if (r.tag != Result<string, ProcessResult>::ok) { return; }
+    bool first = true;
+    for split(bytes_to_string(&r.ok.stdout), '\n') : lv {
+        string t = trim(string(lv));
+        if (empty(t)) { continue; }
+        double v = parse_double_or_zero(t);
+        if (v <= 0.0) { continue; }
+        if (first || v < lo) { lo = v; }
+        if (first || v > hi) { hi = v; }
+        first = false;
+    }
+}
+
+// Crash-safety: reclaim any leftover pin scheme from a PREVIOUS bench that died
+// before powercfg_restore ran (a kill, a bugcheck, a power loss). The pinned
+// duplicate is named "<_PIN_TAG> <original-guid>" (see powercfg_pin), so a
+// stale one is both identifiable AND self-describing: the name says which
+// scheme the dead run was going to restore.
+//
+// We switch to that recorded original rather than to whatever real scheme
+// happens to come first in `/list`. The positional guess is not merely
+// arbitrary, it is often UNABLE to be right: Windows omits a hidden plan from
+// `/list` unless it is the active one, so on a box running "High performance"
+// the correct target is invisible the moment we step off it, and first-non-pin
+// lands on Balanced. Turbo comes back, but on the wrong plan -- a quiet
+// benchmark skew that looks like nothing went wrong. `/setactive` and `/query`
+// DO accept a hidden scheme by GUID, which is what makes the recorded name a
+// usable restore target where the listing is not.
+//
+// The positional fallback survives only for pins written by an older build
+// (bare tag, no GUID) and for a recorded GUID that no longer resolves.
+//
+// Called at pin start, so a crashed run self-heals on the next invocation.
+function _heal_stale_pins() -> void {
+    string[] q = ["powercfg", "/list"];
+    ProcResult<ProcessResult> r = run(&q, RunOpts());
+    if (r.tag != Result<string, ProcessResult>::ok) { return; }
+    string out = bytes_to_string(&r.ok.stdout);
+    size_t n = len(out);
+
+    string[] pins;
+    bool pin_active = false;
+    string origin = "";                   // restore target recorded in a pin name
+    string fallback = "";                 // first real scheme -> last-resort target
+    size_t start = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        if (i == n || data(out)[i] == '\n') {
+            string line = string(data(out) +@ start, i - start);
+            if (find(line, "Power Scheme GUID:") != NPOS) {
+                string g = _extract_guid(line);
+                if (!empty(g)) {
+                    // Match the bare tag, NOT "(tag)" -- the name carries a
+                    // trailing GUID, and pins from older builds do not.
+                    if (find(line, string(_PIN_TAG)) != NPOS) {
+                        push(pins, g);
+                        if (find(line, "*") != NPOS) { pin_active = true; }
+                        if (empty(origin)) { origin = _pin_origin_guid(line); }
+                    } else if (empty(fallback)) {
+                        fallback = g;
+                    }
+                }
+            }
+            start = i + 1;
+        }
+    }
+    if (empty(pins)) { return; }
+
+    // /delete of the ACTIVE scheme fails, so step off a live pin first. Prefer
+    // the recorded original; verify it actually took, since the user may have
+    // deleted that plan since the crash, and fall back positionally if not.
+    if (pin_active) {
+        bool restored = false;
+        if (!empty(origin)) {
+            string[] sw = ["powercfg", "/setactive", origin];
+            ProcResult<ProcessResult> _sw = run(&sw, RunOpts());
+            string[] chk = ["powercfg", "/getactivescheme"];
+            ProcResult<ProcessResult> rc = run(&chk, RunOpts());
+            if (rc.tag == Result<string, ProcessResult>::ok) {
+                restored = (_extract_guid(bytes_to_string(&rc.ok.stdout)) == origin);
+            }
+        }
+        if (!restored && !empty(fallback)) {
+            string[] sw2 = ["powercfg", "/setactive", fallback];
+            ProcResult<ProcessResult> _sw2 = run(&sw2, RunOpts());
+        }
+    }
+    for pins : g {
+        string[] del = ["powercfg", "/delete", g];
+        ProcResult<ProcessResult> _d = run(&del, RunOpts());
+    }
+}
+
+// The local CPU lock (tools/cpu_lock.ps1, on Linux tools/cpu_lock.sh: the same flags and
+// rules), for the pinned slot: `action` is "-Acquire" or "-Release". The lock's owner is THIS
+// process, so a bench that dies without powercfg_restore frees it. The script is the one in
+// the tree of the running compiler (compiler_tree), so a tool run from another repository
+// (uge's magic_load) takes the same lock; every tree's script keeps its locks in the one
+// per-user directory.
+function _cpu_lock(string action) -> bool {
+    const string tree = compiler_tree();
+    #if (PLATFORM == "Windows")
+        string script = join(tree, "tools/cpu_lock.ps1");
+        string[] argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, action];
+    #else
+        string script = join(tree, "tools/cpu_lock.sh");
+        string[] argv = ["bash", script, action];
+    #endif
+    if (empty(tree) || !exists(script)) {
+        panic(`pipeline: no {script} in the tree of the running compiler ({executable_path()})`);
+    }
+    if (action == "-Acquire") {
+        string[] me = args();
+        string driver = empty(me) ? string("bench") : me[0];
+        push(argv, string("pinned"));
+        push(argv, string("-What"));
+        push(argv, `{driver} ({cwd()})`);
+    }
+    RunOpts o = RunOpts();
+    o.stdout_mode = Stdio::Inherit;
+    o.stderr_mode = Stdio::Inherit;
+    ProcResult<ProcessResult> r = run(&argv, o);
+    return r.tag == Result<string, ProcessResult>::ok && r.ok.exit_code == 0;
+}
+
+// Off Windows the clock pin is per CPU: the root helper tools/phorm_cpu_cap.sh, installed as
+// _CPU_CAP_HELPER with a sudoers line for it alone, fixes the run's CPUs and their SMT siblings at
+// _CPU_CAP_KHZ (scaling_min_freq = scaling_max_freq), the rest of the machine as it was. The
+// frequency is pinned LOW, well under nominal (beast's 9950X: 4.3 GHz), so neither boost, the
+// package power limit nor temperature can move it. The pin's token names the CPUs.
+const char* _CPU_CAP_HELPER = "/usr/local/sbin/phorm-cpu-cap";
+const char* _CPU_CAP_TOKEN = "cpucap:";
+const int _CPU_CAP_KHZ = 3000000;
+
+// The CPUs of `mask` as the helper takes them: "14,30".
+function _cpu_list(u64 mask) -> string {
+    string s;
+    for 0..64 : c {
+        if (((mask >> u64(c)) & u64(1)) == u64(0)) continue;
+        if (!empty(s)) s += ",";
+        s += to_string(int(c));
+    }
+    return s;
+}
+
+// The helper run without a password prompt; whether it succeeded.
+function _cpu_cap(const char* action, const string list) -> bool {
+    string[] argv = [string("sudo"), string("-n"), string(_CPU_CAP_HELPER), string(action), list];
+    if (string(action) == "cap") push(argv, to_string(_CPU_CAP_KHZ));
+    ProcResult<ProcessResult> r = run(&argv, RunOpts());
+    return r.tag == Result<string, ProcessResult>::ok && r.ok.exit_code == 0;
+}
+
+// Whether every CPU of `mask` reads both its floor and its ceiling as _CPU_CAP_KHZ: the pin read
+// back in place, not assumed from the helper's exit.
+function _cpus_capped(u64 mask) -> bool {
+    const string want = to_string(_CPU_CAP_KHZ);
+    for 0..64 : c {
+        if (((mask >> u64(c)) & u64(1)) == u64(0)) continue;
+        for ["scaling_min_freq", "scaling_max_freq"] : f {
+            FsResult<string> v = read_text(`/sys/devices/system/cpu/cpu{int(c)}/cpufreq/{*f}`);
+            if (v.tag != FsResult<string>::ok || !starts_with(v.ok, want)) return false;
+        }
+    }
+    return true;
+}
+
+// `cpus`: the mask the run pins its work to, the CPUs capped off Windows (on Windows the
+// power scheme caps the machine). 0 for a run pinned to no CPUs, which off Windows is uncapped.
+export function powercfg_pin(u64 cpus) -> string {
+    // THE MACHINE FIRST: wait until no other run is using the CPU (and none starts),
+    // or the clock this pins measures them too.
+    if (!_cpu_lock("-Acquire")) { panic("pipeline: could not take the local CPU lock for a pinned run"); }
+    #if (PLATFORM != "Windows")
+        // A run pinned to no CPUs, or a machine without the helper (or its sudoers line), is
+        // said to be uncapped, as an uncapped pin is on Windows, rather than reported as pinned.
+        if (cpus == u64(0)) { g_turbo_uncapped = true; return ""; }
+        const string list = _cpu_list(cpus);
+        if (!_cpu_cap("cap", list) || !_cpus_capped(cpus)) {
+            const bool _undone = _cpu_cap("restore", list);   // whatever part took
+            g_turbo_uncapped = true;
+            return "";
+        }
+        return string(_CPU_CAP_TOKEN) + list;
+    #endif
+
+    // Reclaim leftovers from a prior crashed bench BEFORE reading the active
+    // scheme, so `saved` below is a real scheme and not a stale pin duplicate.
+    _heal_stale_pins();
+
+    string saved = "";
+    string active_line = "";
+    string[] q1 = ["powercfg", "/getactivescheme"];
+    ProcResult<ProcessResult> r1 = run(&q1, RunOpts());
+    if (r1.tag == Result<string, ProcessResult>::ok) {
+        active_line = bytes_to_string(&r1.ok.stdout);
+        saved = _extract_guid(active_line);
+    }
+    if (empty(saved)) { g_turbo_uncapped = true; return ""; }
+
+    // NEVER pin on top of a pin. If the heal above could not reclaim a live
+    // pin -- /delete denied, an unreadable scheme list, anything -- the active
+    // scheme is still a throwaway with turbo disabled. Duplicating THAT would
+    // nest the record (the new pin's name would point at the old pin rather
+    // than at a real plan), and each nesting puts the user's actual scheme one
+    // more hop out of reach. The pin's own name already carries the way out, so
+    // unwind to it instead.
+    if (find(active_line, _PIN_TAG) != NPOS) {
+        string unwound = _pin_origin_guid(active_line);
+        if (empty(unwound)) { g_turbo_uncapped = true; return ""; }
+        string[] sw = ["powercfg", "/setactive", unwound];
+        ProcResult<ProcessResult> _sw = run(&sw, RunOpts());
+        string[] chk = ["powercfg", "/getactivescheme"];
+        ProcResult<ProcessResult> rc = run(&chk, RunOpts());
+        if (rc.tag != Result<string, ProcessResult>::ok) { g_turbo_uncapped = true; return ""; }
+        saved = _extract_guid(bytes_to_string(&rc.ok.stdout));
+        if (saved != unwound) { g_turbo_uncapped = true; return ""; }
+    }
+
+    // Pin the clock on a THROWAWAY DUPLICATE of the active scheme -- never touch
+    // the user's real plan. Not `SCHEME_MIN` as a "scratch" scheme: SCHEME_MIN is
+    // just an ALIAS, and on a machine whose active plan is "High performance" (its
+    // own alias == SCHEME_MIN) the scratch IS the live plan, so PERFBOOSTMODE=0
+    // lands on it and the scheme-switch "restore" is a no-op -- turbo stays capped
+    // until a manual re-enable. Duplicating gives a
+    // genuinely separate GUID; restore switches back to the untouched original
+    // (turbo intact) and deletes the duplicate.
+    string scratch = "";
+    string[] dup = ["powercfg", "/duplicatescheme", saved];
+    ProcResult<ProcessResult> rd = run(&dup, RunOpts());
+    if (rd.tag == Result<string, ProcessResult>::ok) {
+        scratch = _extract_guid(bytes_to_string(&rd.ok.stdout));
+    }
+    // Safety: NEVER pin in place. If the duplicate did not materialise (almost
+    // always: not elevated, so /set*valueindex would no-op anyway), skip the
+    // boost-disable entirely rather than risk leaving PERFBOOSTMODE=0 on the
+    // user's REAL scheme after a crash. Warn (uncapped) instead of silently
+    // reporting drifting turbo numbers.
+    if (empty(scratch)) { g_turbo_uncapped = true; return ""; }
+    string plan = scratch;
+    // Tag the duplicate so a crash before powercfg_restore leaves an
+    // IDENTIFIABLE scheme that _heal_stale_pins() reclaims on the next run, and
+    // record the scheme to go BACK to in the same name -- that is the only
+    // machine-global place to put it that survives an abrupt death.
+    //
+    // This runs BEFORE /setactive and before any value change, so the window in
+    // which a crash leaves an unrecognisable duplicate contains no modification:
+    // an orphan from that window is a byte-identical, inactive copy of the
+    // user's own plan. Once the rename lands, every later failure point leaves a
+    // scheme that heals itself.
+    string pin_name = string(_PIN_TAG) + " " + saved;
+    string[] rn = ["powercfg", "/changename", plan, pin_name,
+                   "Phorm bench clock pin -- safe to delete"];
+    ProcResult<ProcessResult> _rn = run(&rn, RunOpts());
+    string[] qs = ["powercfg", "/setactive", plan];
+    ProcResult<ProcessResult> _qs = run(&qs, RunOpts());
+    if (!empty(plan)) {
+        // TWO independent knobs, both needed:
+        //  (1) PERFBOOSTMODE=0 -- disables Intel Turbo Boost. This is the knob
+        //      that actually kills the drift; PROCTHROTTLEMAX does NOT touch
+        //      turbo on modern Windows (verified: turbo 178% -> 97% only when
+        //      PERFBOOSTMODE goes to 0).
+        //  (2) MIN==MAX==100 -- pins the base P-state (no idle downclock between
+        //      kernels), so even the non-turbo clock can't drift.
+        // Set BOTH AC and DC so it holds on battery.
+        string[] b1 = ["powercfg", "/setacvalueindex", plan, "SUB_PROCESSOR", "PERFBOOSTMODE", "0"];
+        ProcResult<ProcessResult> _b1 = run(&b1, RunOpts());
+        string[] b2 = ["powercfg", "/setdcvalueindex", plan, "SUB_PROCESSOR", "PERFBOOSTMODE", "0"];
+        ProcResult<ProcessResult> _b2 = run(&b2, RunOpts());
+        string[] a1 = ["powercfg", "/setacvalueindex", plan, "SUB_PROCESSOR", "PROCTHROTTLEMAX", "100"];
+        ProcResult<ProcessResult> _a1 = run(&a1, RunOpts());
+        string[] a2 = ["powercfg", "/setacvalueindex", plan, "SUB_PROCESSOR", "PROCTHROTTLEMIN", "100"];
+        ProcResult<ProcessResult> _a2 = run(&a2, RunOpts());
+        string[] d1 = ["powercfg", "/setdcvalueindex", plan, "SUB_PROCESSOR", "PROCTHROTTLEMAX", "100"];
+        ProcResult<ProcessResult> _d1 = run(&d1, RunOpts());
+        string[] d2 = ["powercfg", "/setdcvalueindex", plan, "SUB_PROCESSOR", "PROCTHROTTLEMIN", "100"];
+        ProcResult<ProcessResult> _d2 = run(&d2, RunOpts());
+        string[] qc = ["powercfg", "/setactive", plan];
+        ProcResult<ProcessResult> _c = run(&qc, RunOpts());
+    }
+    // VERIFY, on two independent questions.
+    //
+    //   (1) DID THE CAP TAKE? With Turbo forbidden the ratio must fall to ~100, so
+    //       a sample still above 105 means the pin was a no-op -- almost always
+    //       not elevated, since /set*valueindex needs admin. Read off the MAX
+    //       sample rather than a single reading: one instantaneous sample that
+    //       happens to land at base does not show the cap holding.
+    //
+    //   (2) DOES THE CLOCK HOLD STILL? A capped clock is necessary and NOT
+    //       sufficient: with (1) passing, a ladder can still see 7-25% per-row
+    //       spread, and without this check a drifting number gets recorded as
+    //       clock-pinned. A
+    //       clock that moves across the samples is reported separately because
+    //       the remedy is different: quiet the machine (or, on a hybrid part,
+    //       stop the thread migrating between core classes), not elevate.
+    //
+    // 3% is deliberately loose. The point is to catch a clock that is plainly
+    // moving, not to certify one that is not -- these samples are taken at IDLE,
+    // so a quiet reading here does not promise a quiet clock under load, and only
+    // the run's own per-row spread can show that.
+    double lo = 0.0;
+    double hi = 0.0;
+    _cpu_perf_range(&lo, &hi);
+    g_turbo_uncapped = (hi > 105.0);
+    g_clock_unsteady = (lo > 0.0) && ((hi - lo) / lo > 0.03);
+    // Restore token: "<original-scheme> <pinned-plan>". When the pinned plan is a
+    // fresh duplicate it differs from the original and restore deletes it.
+    return saved + " " + plan;
+}
+
+export function powercfg_restore(const string token) -> void {
+    // Before the empty-token return: a pin that failed part-way still holds the lock.
+    bool _released = _cpu_lock("-Release");
+    if (empty(token)) { return; }   // nothing was pinned
+    if (starts_with(token, _CPU_CAP_TOKEN)) {   // off Windows: the run's CPUs boost again
+        const string list = substr(token, len(_CPU_CAP_TOKEN), len(token) - len(_CPU_CAP_TOKEN));
+        if (!_cpu_cap("restore", list)) print(`pipeline: could not restore boost on CPUs {list} ({_CPU_CAP_HELPER})`);
+        return;
+    }
+    size_t sp = find(token, ' ');
+    string orig = (sp == NPOS) ? token : substr(token, 0, sp);
+    string scratch = (sp == NPOS) ? "" : substr(token, sp + 1);
+    if (empty(orig)) { return; }
+    // Switch back to the ORIGINAL (untouched) scheme -- this alone re-enables
+    // turbo, because the original's PERFBOOSTMODE was never changed.
+    string[] q = ["powercfg", "/setactive", orig];
+    ProcResult<ProcessResult> _q = run(&q, RunOpts());
+    // Delete the throwaway duplicate we pinned on (skip the in-place fallback).
+    if (!empty(scratch) && scratch != orig) {
+        string[] del = ["powercfg", "/delete", scratch];
+        ProcResult<ProcessResult> _d = run(&del, RunOpts());
+    }
+}
+
+// ============================================================================
+// Direct affinity-pinned spawn (no shell, no nested quoting)
+// ============================================================================
+
+// What actually happened to a spawned child. run_pinned reduces all three
+// failure modes to an empty string, which is enough to DETECT a bad run and
+// useless for diagnosing one: a child that never spawned, one whose stdout
+// could not be drained, and one that ran fine but printed nothing are
+// indistinguishable to the caller. A driver that aborts on a bad warm-up then
+// reports only "no results", and the evidence dies with the process.
+export struct RunOutcome {
+    string out;          // captured stdout
+    string err;          // captured stderr -- where a failing child says why
+    int    exit_code;    // child's exit status; -1 if it never started
+    bool   started;      // false = the spawn itself failed
+    bool   drained;      // false = the streams could not be read
+};
+
+// Spawn `argv[0] argv[1..]` directly via process.start. Set affinity via
+// RunOpts.affinity_mask (kernel32 SetProcessAffinityMask). Drain captured
+// stdout, wait for exit, and report everything needed to explain a failure.
+// Goes through process.run rather than driving start/read_all here. Draining
+// stdout ALONE with read_all reads to EOF, and the child only reaches EOF by
+// exiting: RunOpts captures stderr by default, so a child that fills the stderr
+// pipe blocks writing, never exits, and the parent waits on a stdout EOF that
+// never comes. run()'s drain_capture drains both streams concurrently
+// (PeekNamedPipe-driven) and keeps the child's stderr, so a failing run reports
+// its reason.
+export function run_pinned_ex(string[] argv, RunOpts opts) -> RunOutcome {
+    RunOutcome r;
+    r.exit_code = -1;
+    ProcResult<ProcessResult> pr = run(&argv, opts);
+    if (pr.tag != Result<string, ProcessResult>::ok) { return r; }
+    r.started = true;
+    r.drained = true;
+    r.exit_code = pr.ok.exit_code;
+    r.out = bytes_to_string(&pr.ok.stdout);
+    r.err = bytes_to_string(&pr.ok.stderr);
+    return r;
+}
+
+// Just the captured text, for callers that do not care why a run failed.
+export function run_pinned(string[] argv, RunOpts opts) -> string {
+    RunOutcome r = run_pinned_ex(argv, opts);
+    return r.out;
+}
+
+// ============================================================================
+// Build staleness (native.phorm and cpp_std_compile.phorm's C++ twins)
+// ============================================================================
+
+// First line of `<exe> --version`, or empty if the probe fails.
+//
+// Recorded per column because a cross-compiler comparison only means something
+// against a KNOWN compiler: "gcc was 74% slower" ages exactly as badly as a
+// phorm number taken before a default flipped, and the version is the only thing
+// that says which gcc. MSVC has no --version, so bare `cl` is used -- it prints
+// its banner to stderr, which run_pinned_ex captures too.
+export function compiler_version(string exe) -> string {
+    string[] argv;
+    push(argv, exe);
+    if (exe != "cl") { push(argv, "--version"); }
+    RunOutcome r = run_pinned_ex(argv, RunOpts());
+    // Search BOTH streams for a line that actually names a version, rather than
+    // trusting either one: clang/gcc answer --version on stdout, while bare `cl`
+    // prints its banner on STDERR and a usage message on stdout. Preferring
+    // stdout would record MSVC's compiler version as
+    // "usage: cl [ option... ] filename..." -- a provenance field that looks
+    // populated and says nothing.
+    string_view[] err_lines = split(r.err, '\n');
+    for err_lines : lv {
+        string one = trim(string(lv));
+        if (find(one, "ersion") != NPOS) { return one; }
+    }
+    string_view[] out_lines = split(r.out, '\n');
+    for out_lines : lv {
+        string one = trim(string(lv));
+        if (find(one, "ersion") != NPOS) { return one; }
+    }
+    // No version-looking line: first non-empty output, so an unknown compiler
+    // still records SOMETHING identifiable rather than an empty column.
+    for out_lines : lv {
+        string one = trim(string(lv));
+        if (!empty(one)) { return one; }
+    }
+    return "";
+}
+
+// One `path size hash` line per file: the content half of a build stamp. Empty if any file
+// is unreadable, which the stamp check reads as "rebuild" -- uncertainty never skips.
+export function file_stamp_lines(string[] files) -> string {
+    string s;
+    for files : f {
+        FsResult<string> src = read_text(f);
+        if (src.tag == FsResult<string>::error) { return ""; }
+        s << f << " " << to_string(len(src.ok)) << " " << to_string(hash(src.ok)) << "\n";
+    }
+    return s;
+}
+
+// Is `exe_path` current? Only if it exists and the stamp beside it holds exactly `want`.
+// An empty `want` (an unreadable input) or a missing stamp answers no: paying for a build you
+// did not need is an annoyance, measuring a stale binary is a false measurement. Write the
+// stamp only after a SUCCESSFUL build, or a failed one would be recorded as current.
+export function stamp_current(string exe_path, string stamp_path, string want) -> bool {
+    if (empty(want) || !exists(exe_path)) { return false; }
+    FsResult<string> had = read_text(stamp_path);
+    return had.tag == FsResult<string>::ok && had.ok == want;
+}
+
+// ============================================================================
+// Harvest BENCHRESULT lines
+// ============================================================================
+
+// Parse "<marker><tag> <value>" lines. Returns a flat string[] of alternating
+// tag, value pairs : [tag0, val0, tag1, val1, ...]. Caller re-pairs by
+// stride-2 iteration.
+//
+// Shared by the BENCHRESULT (timing) and CHECKSUM (correctness) harvests:
+// identical line shape, different marker. Both harnesses emit both lines.
+export function harvest_prefixed(string text, string marker) -> string[] {
+    string[] tags;
+    size_t i = 0; size_t n = len(text); char* d_ = data(text);
+    size_t mlen = len(marker);
+    while (i < n) {
+        size_t ls = i;
+        while (i < n && d_[i] != '\n') { ++i; }
+        size_t le = i;
+        if (i < n) { ++i; }
+        if (le - ls < mlen + 1) { continue; }
+        string prefix = string(d_ +@ ls, mlen);
+        if (prefix != marker) { continue; }
+        size_t p = ls + mlen;
+        size_t tag_s = p;
+        while (p < le && d_[p] != ' ' && d_[p] != '\t') { ++p; }
+        size_t tag_e = p;
+        while (p < le && (d_[p] == ' ' || d_[p] == '\t')) { ++p; }
+        size_t us_s = p;
+        while (p < le && d_[p] != ' ' && d_[p] != '\t' && d_[p] != '\r') { ++p; }
+        size_t us_e = p;
+        if (tag_e <= tag_s || us_e <= us_s) { continue; }
+        push(tags, string(d_ +@ tag_s, tag_e - tag_s));
+        push(tags, string(d_ +@ us_s, us_e - us_s));
+    }
+    return tags;
+}
+
+// One tagged value out of a child's output. harvest_prefixed returns a FLAT
+// alternating [tag, value, tag, value, ...] and every caller then walks it in
+// pairs looking for a single tag, so the walk belongs beside it rather than
+// copied into each runner.
+//
+// `marker` must include its trailing space, as harvest_prefixed requires.
+// Returns 0.0 when the tag is absent, which reads as "the child did not report
+// this rung" -- the same convention parse_double_or_zero uses.
+export function harvested_value(string text, string marker, string tag) -> double {
+    string[] kv = harvest_prefixed(text, marker);
+    size_t i = 0;
+    while (i + 1 < len(kv)) {
+        if (kv[i] == tag) { return parse_double_or_zero(kv[i + 1]); }
+        i += 2;
+    }
+    return 0.0;
+}
+
+export function harvest_benchresults(string text) -> string[] {
+    return harvest_prefixed(text, "BENCHRESULT ");
+}
+
+// The correctness half. A kernel's time means nothing without knowing it
+// computed the right thing: a miscompile that deletes work reports as a WIN.
+export function harvest_checksums(string text) -> string[] {
+    return harvest_prefixed(text, "CHECKSUM ");
+}
+
+// ============================================================================
+// Two-level statistics
+// ============================================================================
+
+// Trimmed mean : sort, drop one low + one high when n >= 3, average the rest.
+// Robust to single-round outliers without throwing away signal at small N.
+export function trimmed_mean(double[] vals) -> double {
+    int n = int(len(vals));
+    if (n == 0) { return 0.0; }
+    double[] sorted;
+    for vals : v { push(sorted, v); }
+    sort(sorted);
+    int lo = (n >= 3) ? 1 : 0;
+    int hi = (n >= 3) ? n - 1 : n;
+    double sum = 0.0; int cnt = 0;
+    for lo..hi : i { sum = sum + sorted[i]; ++cnt; }
+    return (cnt > 0) ? sum / double(cnt) : 0.0;
+}
+
+// The FASTEST round. `trimmed_mean` drops exactly ONE low and ONE high, so a
+// variant with several disturbed rounds still reports a contaminated mean, and
+// a high CoV then says "do not trust the mean" without saying what to trust
+// instead. The minimum is the round that was interfered with least -- the same
+// statistic the native harness already takes within a round -- so when CoV is
+// high, compare minima rather than throwing the run away.
+export function best(double[] vals) -> double {
+    int n = int(len(vals));
+    if (n == 0) { return 0.0; }
+    double m = vals[0];
+    for vals : v { if (v < m) { m = v; } }
+    return m;
+}
+
+export function mean_of(double[] vals) -> double {
+    if (empty(vals)) { return 0.0; }
+    double sum = 0.0;
+    for vals : v { sum += v; }
+    return sum / double(len(vals));
+}
+
+// Sample standard deviation (n - 1); 0 for fewer than two values.
+export function sample_sd(double[] vals) -> double {
+    int n = int(len(vals));
+    if (n < 2) { return 0.0; }
+    double mean = mean_of(vals);
+    double ss = 0.0;
+    for vals : v { double d = v - mean; ss += d * d; }
+    return sqrt(ss / double(n - 1));
+}
+
+// CoV % = stddev / mean * 100.
+export function cov_pct(double[] vals) -> double {
+    double mean = mean_of(vals);
+    if (mean == 0.0) { return 0.0; }
+    return sample_sd(vals) / mean * 100.0;
+}
+
+// ============================================================================
+// Round data store + two-level reduction (within-round MIN, across-round
+// TRIMMED MEAN). Key shape : "<tag>#<cfg>" -> double[] (one entry per
+// round, holding the MIN of that round's within-round samples).
+// ============================================================================
+
+// Append a round's worth of (tag, us) pairs to the data store, taking the
+// MIN per tag for this (round, cfg) before pushing. Also updates the
+// running tag set.
+export function record_round(umap<string, double[]>* data,
+                              oset<string>* all_tags,
+                              const string cfg,
+                              string[] const pairs) -> void {
+    // Group within-round samples by tag.
+    umap<string, double[]> per_tag;
+    int np = int(len(pairs));
+    int i = 0;
+    while (i + 1 < np) {
+        string tag = pairs[i];
+        double us = parse_double_or_zero(pairs[i + 1]);
+        add(all_tags, tag);
+        if (!contains(&per_tag, tag)) {
+            double[] empty_arr;
+            set(&per_tag, tag, empty_arr);
+        }
+        push(get(&per_tag, tag), us);
+        i += 2;
+    }
+    // Level 1 : MIN per tag this round.
+    string[] this_round_tags = keys(&per_tag);
+    for this_round_tags : tag {
+        double[]* bucket = get(&per_tag, tag);
+        if (empty(*bucket)) { continue; }
+        double min_v = (*bucket)[0];
+        for *bucket : v { if (v < min_v) { min_v = v; } }
+        string key = tag + string("#") + cfg;
+        if (!contains(data, key)) {
+            double[] empty_arr;
+            set(data, key, empty_arr);
+        }
+        push(get(data, key), min_v);
+    }
+}
+
+// The rounds re-keyed for results.db, for a driver whose tags lead with an ENGINE
+// (`<engine>.<cell>`, recorded under config `all`): `<engine>.<cell>#all` becomes
+// `<cell>#<engine>`, so a cell is the KERNEL and the engine is its COLUMN -- the axis
+// results.db already has (native.phorm's compilers). The regex driver's `regex_vs_native`
+// view divides those columns.
+export function rows_by_engine(umap<string, double[]>* data) -> umap<string, double[]> {
+    umap<string, double[]> out;
+    for *data : key, vals {
+        size_t dot = find(key, '.');
+        size_t hash_at = rfind(key, '#');
+        if (dot == NPOS || hash_at == NPOS || hash_at < dot) {
+            panic(`rows_by_engine: unexpected round key '{key}'`);
+        }
+        string engine = substr(key, 0, dot);
+        string cell = substr(key, dot + 1, hash_at - dot - 1);
+        set(&out, cell + string("#") + engine, vals);
+    }
+    return out;
+}
+
+// CoV above this (percent) means the column's cross-round spread is too wide to
+// trust a same-magnitude delta -- flagged with a trailing '!' in the table.
+const double kHighCovPct = 5.0;
+
+// Round a percentage to 2 decimals so the verdict column stays legible (the raw
+// to_string(double) prints ~6 sig-figs, which is noise for a +/-% readout).
+// Exported so a summary line printed OUTSIDE render_table (bench/selftest_ab's
+// aggregate) rounds identically to the table it sits above.
+export function _pct2(double v) -> string {
+    double scaled = v * 100.0;
+    double r = scaled < 0.0 ? -0.5 : 0.5;
+    double rounded = double(int(scaled + r)) / 100.0;
+    return to_string(rounded);
+}
+
+// Verdict for one non-baseline config vs the baseline: a signed delta% plus a
+// trust tag. A delta is only BELIEVED when its magnitude exceeds the larger of
+// the two columns' cross-round CoV -- otherwise it is inside the
+// alignment/scheduling lottery and reported as "noise" (the harness's own
+// "believe a delta only if |%| > CoV" rule, applied instead of left to the eye).
+// Baseline of 0 (tag absent in the baseline config) -> "n/a".
+function _verdict(double base_tm, double cfg_tm, double base_cov, double cfg_cov) -> string {
+    if (base_tm == 0.0) { return "n/a"; }
+    double delta = (cfg_tm - base_tm) / base_tm * 100.0;
+    string pct = (delta < 0.0 ? string("") : string("+")) + _pct2(delta) + "%";
+    double noise = base_cov > cfg_cov ? base_cov : cfg_cov;
+    double mag = delta < 0.0 ? -delta : delta;
+    string verdict;
+    if (mag <= noise) { verdict = "noise"; }
+    else if (delta < 0.0) { verdict = "WIN"; }
+    else { verdict = "REGRESS"; }
+    return pct + " " + verdict;
+}
+
+// ---- salted layouts (ab.phorm --salts K) ---------------------------------
+// Each config runs under K function-base salts (func-base-salt), K draws of the
+// code layout. A column is stored once per salt, under salted_label.
+export function salted_label(string cfg, int salt) -> string {
+    return cfg + "~" + to_string(salt);
+}
+
+// The column's per-salt trimmed means, in salt order; empty if any salt is missing.
+function _salt_means(umap<string, double[]>* data, string tag, string cfg, int salts) -> double[] {
+    double[] ms;
+    for 0..salts : s {
+        string key = tag + string("#") + salted_label(cfg, s);
+        if (!contains(data, key)) {
+            double[] none;
+            return none;
+        }
+        push(ms, trimmed_mean(*get(data, key)));
+    }
+    return ms;
+}
+
+// Two-sided 95% Student t for `df` degrees of freedom (1.96 from 30 on).
+function _t95(int df) -> double {
+    double[] t = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+                  2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+                  2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045];
+    if (df <= 29) { return t[df - 1]; }
+    return 1.96;
+}
+
+// A column against its baseline, PAIRED by salt: a seed gives every unchanged
+// function the same gap in both arms, so salt s is one layout seen by both, and
+// d_s = cfg_s / base_s - 1 removes that layout's own speed from the comparison.
+// WIN / REGRESS only when the mean d clears its 95% interval, t(K-1) * sd / sqrt(K).
+function _salted_verdict(double[] base_ms, double[] cfg_ms) -> string {
+    int k = int(len(base_ms));
+    if (k == 0 || len(cfg_ms) != len(base_ms)) { return "n/a"; }
+    double[] d;
+    for 0..k : s {
+        if (base_ms[s] == 0.0) { return "n/a"; }
+        push(d, (cfg_ms[s] / base_ms[s] - 1.0) * 100.0);
+    }
+    double md = mean_of(d);
+    string pct = (md < 0.0 ? string("") : string("+")) + _pct2(md) + "%";
+    if (k < 2) { return pct + " n/a(1 salt)"; }
+    double half = _t95(k - 1) * sample_sd(d) / sqrt(double(k));
+    double mag = md < 0.0 ? -md : md;
+    string verdict;
+    if (mag <= half) { verdict = "noise"; }
+    else if (md < 0.0) { verdict = "WIN"; }
+    else { verdict = "REGRESS"; }
+    return pct + " +-" + _pct2(half) + " " + verdict;
+}
+
+// Render the two-level summary table. Columns = cfgs in caller order ;
+// rows = tags in sorted order. First column is the baseline reference.
+export function render_table(umap<string, double[]>* data,
+                              oset<string>* all_tags,
+                              string[] cfgs) -> void {
+    int[] base;
+    bool[] otherCore;
+    for 0..int(len(cfgs)) : _ { push(base, 0); push(otherCore, false); }
+    render_table_vs(data, all_tags, cfgs, base, otherCore, 0);
+}
+
+// The same table, each column's verdict taken against column `base[ci]` rather than
+// column 0. `otherCore[ci]` marks a column whose baseline ran on a different CPU, so its
+// delta compares hardware as much as code and the verdict says so. `salts` > 0: every
+// column was recorded once per salt (salted_label); a cell is the mean of its per-salt
+// trimmed means, its CoV the spread ACROSS layouts, and the verdict is _salted_verdict.
+export function render_table_vs(umap<string, double[]>* data,
+                                 oset<string>* all_tags,
+                                 string[] cfgs, int[] base, bool[] otherCore,
+                                 int salts) -> void {
+    // Fail loud rather than print an empty grid: an all_tags-empty render means
+    // every run harvested ZERO BENCHRESULT lines (broken harness, wrong modules
+    // path, or a kernel that never called report_min) -- a silent empty table
+    // reads as "nothing to see", the opposite of the truth.
+    if (empty(*all_tags)) {
+        print("");
+        print("[bench] ERROR: no BENCHRESULT lines harvested from ANY run -- table is empty.");
+        print("[bench]   check: kernel emits report_min, PHORM_MODULES_PATH resolves, harness ran.");
+        return;
+    }
+    print("");
+    if (g_turbo_uncapped) {
+        print("!!! WARNING: TURBO NOT CAPPED -- the powercfg clock pin did not take");
+        print("!!! effect (run the bench ELEVATED/as admin). CPU frequency drifts with");
+        print("!!! thermal state, so wall-time deltas below are UNRELIABLE, especially");
+        print("!!! for frequency-bound kernels (e.g. shuffle/rot8). Static codegen A/Bs");
+        print("!!! (--mode bytes|asm) are unaffected; prefer those without elevation.");
+        print("");
+    }
+    // A SEPARATE banner, because a capped clock that still moves is a different
+    // problem from a pin that did not take, and the fix is not elevation.
+    if (g_clock_unsteady && !g_turbo_uncapped) {
+        print("!!! WARNING: CLOCK CAPPED BUT NOT STEADY -- the pin took effect, and the");
+        print("!!! turbo ratio still MOVED across the verification samples. Something");
+        print("!!! other than turbo is changing the clock: thermal state, another load,");
+        print("!!! or on a hybrid CPU the run migrating between P-cores and E-cores,");
+        print("!!! which no powercfg setting addresses. Treat wall-time deltas smaller");
+        print("!!! than the per-column CoV below as noise, and prefer --mode bytes|asm.");
+        print("");
+    }
+    print("Two-level: min within round (kills scheduling noise), TRIMMED MEAN across rounds");
+    print("(summarises the alignment lottery). Primary stat = trimmed mean ; CoV%% per column.");
+    print("");
+    string header = "kernel                  ";
+    for cfgs : c { header += pad_left(c, 15); }
+    header += "    CoV%(";
+    bool first = true;
+    for cfgs : c {
+        if (!first) { header = header + "/"; }
+        header += c;
+        first = false;
+    }
+    header += ")";
+    print(header);
+    string dashes = "";
+    for 0..int(len(header)) : _ { dashes = dashes + "-"; }
+    print(dashes);
+
+    string[] tag_list;
+    for all_tags : t { push(tag_list, t); }
+    sort(tag_list);
+    for tag_list : tag {
+        string row = pad_right(tag, 24);
+        double[] tms; double[] cvs;
+        for cfgs : c {
+            double tm = 0.0; double cv = 0.0;
+            string key = tag + string("#") + c;
+            if (salts > 0) {
+                double[] ms = _salt_means(data, tag, c, salts);
+                tm = mean_of(ms);
+                cv = cov_pct(ms);
+            } else if (contains(data, key)) {
+                double[]* vals = get(data, key);
+                tm = trimmed_mean(*vals);
+                cv = cov_pct(*vals);
+            }
+            push(tms, tm); push(cvs, cv);
+            string us_str = format_us(tm);
+            // The same role '!' plays for CoV: the number is real, but it does not
+            // mean what the column beside it means.
+            string why;
+            if (try_get(g_incomparable_cells, key, &why)) { us_str = us_str + incomparable_mark(why); }
+            row += pad_left(us_str, 15);
+        }
+        // CoV column -- flag any column whose spread is too wide to trust ('!').
+        row += "   ";
+        bool firstc = true;
+        for 0..int(len(cvs)) : ci {
+            if (!firstc) { row = row + "/"; }
+            string cs = format_us(cvs[ci]);
+            if (cvs[ci] > kHighCovPct) { cs = cs + "!"; }
+            row += cs; firstc = false;
+        }
+        // Verdict column -- each non-baseline config vs its baseline column,
+        // trust-gated against CoV so the table SAYS what is real instead of
+        // leaving the reader to eyeball delta-vs-CoV.
+        for 1..int(len(cfgs)) : ci {
+            string vkey = tag + string("#") + cfgs[ci];
+            // Withhold the verdict outright rather than soften it. An incomparable
+            // column is not a slow/fast result at all, and a WIN/REGRESS label on
+            // it is a wrong answer, not a noisy one.
+            string vwhy;
+            if (try_get(g_incomparable_cells, vkey, &vwhy)) {
+                row += "  " + cfgs[ci] + ":" + vwhy + "-n/a";
+                continue;
+            }
+            const int b = base[ci];
+            string v = salts > 0
+                ? _salted_verdict(_salt_means(data, tag, cfgs[b], salts),
+                                  _salt_means(data, tag, cfgs[ci], salts))
+                : _verdict(tms[b], tms[ci], cvs[b], cvs[ci]);
+            row += "  " + cfgs[ci] + ":" + v;
+            if (b != 0) { row += " vs " + cfgs[b]; }
+            if (otherCore[ci]) { row += " (other core)"; }
+        }
+        print(row);
+    }
+    // For any column the '!' flagged, print its RAW per-round values (sorted).
+    // A CoV number says the spread is too wide to trust but not WHY, and the two
+    // causes call for opposite responses: one stray round (re-run / ignore) and a
+    // genuinely bimodal column (investigate the codegen -- an alignment cliff the
+    // layout is straddling) are indistinguishable from the single number. The gap
+    // is structural, not cosmetic: cov_pct uses the RAW values while the headline
+    // is the TRIMMED mean, so one outlier can flag a column whose centre is solid.
+    for tag_list : tag {
+        for cfgs : c {
+            string key = tag + string("#") + c;
+            if (!contains(data, key)) { continue; }
+            double[]* vals = get(data, key);
+            if (cov_pct(*vals) <= kHighCovPct) { continue; }
+            // ROUND ORDER, not sorted: sorting shows the distribution but destroys
+            // the one signal you cannot reconstruct from it -- whether the column
+            // DRIFTS (monotonic climb = thermal/frequency, affects every config) or
+            // SCATTERS (per-process code placement, affects one config only). Those
+            // have different fixes, and the sorted view makes them identical.
+            string line = string("  rounds ") + tag + "/" + c + " in order:";
+            for *vals : v { line = line + " " + format_us(v); }
+            print("");
+            print(line);
+        }
+    }
+    print("");
+    if (salts > 0) {
+        print(`Salted: {salts} code layouts per column (func-base-salt 0..{salts - 1}). A cell is the mean of`);
+        print("its per-salt trimmed means; CoV%% is the spread ACROSS layouts. Verdict is PAIRED by salt:");
+        print("the mean of (cfg/base - 1) over salts, +- its 95% interval; WIN/REGRESS only outside it.");
+    } else {
+        print("Verdict per non-baseline column: WIN/REGRESS only when |delta%%| exceeds BOTH columns'");
+        print("cross-round CoV%% ; otherwise 'noise' (inside the alignment/scheduling lottery). A '!'");
+        print("on a CoV means that column's spread alone is too wide to trust a same-size delta.");
+    }
+    bool anyV = false;
+    bool anyU = false;
+    for g_incomparable_cells : cell, why {
+        if (why == "vectorized") { anyV = true; }
+        if (why == "undef-overflow") { anyU = true; }
+    }
+    if (anyV) {
+        print("");
+        print("A 'v' on a time means that column emitted PACKED SIMD while this run claimed");
+        print("scalar mode, so it is not comparable with the scalar columns and gets no");
+        print("verdict. MSVC has no vectorizer-off switch: scalar mode relies on the kernel");
+        print("carrying `#pragma loop(no_vector)`, which annotates a loop in the SOURCE and");
+        print("so cannot reach a loop the compiler MANUFACTURES from recursion. Use the");
+        print("scalar columns as the reference for these rows, or re-run with --vectorize");
+        print("to compare everything on equal terms.");
+    }
+    if (anyU) {
+        print("");
+        print("A 'u' on a time means that compiler relies on signed overflow being UNDEFINED:");
+        print("it treats sext(x + c) as sext(x) + c for a 32-bit index, which Phorm (signed");
+        print("overflow wraps) and the -fwrapv gcc/clang columns may not. MSVC has no -fwrapv;");
+        print("its undocumented -d2UndefIntOverflow- is rejected by c2 19.51. The 64-bit-index");
+        print("twin of the row (matmul_tiled64) is the like-for-like comparison.");
+    }
+}

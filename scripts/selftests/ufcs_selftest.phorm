@@ -1,0 +1,193 @@
+// Self-test: UFCS (x.f(args) rewrites to f(x, args) at type-check). Covers
+// method-style calls on arrays/strings/umap/uset, chaining,
+// user-defined functions (+ extra args), generic functions, module-qualified
+// calls (NOT rewritten as UFCS) + module constants + UFCS-into-module
+// resolution, field access left unaffected, and mixed traditional/UFCS syntax.
+import array;
+import string;
+import umap;
+import uset;
+import math;
+import testkit;
+
+struct Vec2 { int x; int y; };
+function magnitude_sq(Vec2 v) -> int { return v.x * v.x + v.y * v.y; }
+function add(Vec2 a, Vec2 b) -> Vec2 { return Vec2{a.x + b.x, a.y + b.y}; }
+struct Point { int x; int y; };
+function<T> first(T[] arr) -> T { return arr[0]; }
+
+// --- CALLABLE FIELDS beat the UFCS rewrite ------------------------------
+//
+// `obj.name(args)` is ambiguous by construction: it can mean "call the callable
+// field `name`" or "UFCS, call `name(obj, args)`". A callable FIELD wins, which
+// is what makes a struct able to carry its own behaviour (a comparator, a
+// callback, a vtable-ish record) and still be called naturally.
+//
+// The CALLABLE trait is set for function_ptr, lambda AND closure; a rule testing
+// `kind == FUNCTION_PTR` lets a CLOSURE field lose to UFCS ("Undefined variable
+// '<field>'"). All three shapes are covered here, plus the case that must NOT
+// change: a non-callable member still rewrites to UFCS.
+struct FnHolder {
+    function_ptr(int, int) -> int op;
+    int tag;
+};
+function add_ints(int a, int b) -> int { return a + b; }
+
+struct ClosureHolder {
+    closure(int, int) -> bool cmp;
+    int tag;
+};
+
+struct<T> GenHolder {
+    closure(T, T) -> bool cmp;
+};
+function<T> gen_call(GenHolder<T>* h, T a, T b) -> bool { return h.cmp(a, b); }
+
+// A struct with a NON-callable field whose name is also a free function: the
+// rewrite must still pick the function, or every existing UFCS call on a struct
+// that happens to have a same-named data field would break.
+struct Shadow { int size; };
+function size(Shadow s) -> int { return s.size * 10; }
+
+// --- global receivers ---------------------------------------------------
+//
+// A UFCS receiver can be a GLOBAL, and when the callee takes `T*` the compiler
+// supplies the `&`. That combination gets its own coverage because the inliner
+// binds a global argument down a different path than a local one: deciding
+// address-vs-value on whether the PARAM is larger than 8 bytes, which an
+// auto-ref'd param never is (it is a pointer), hands the inlined body the
+// global's CONTENTS to dereference as an address.
+//
+// The struct is deliberately small (8 bytes, no cleanup) so it stays on the
+// by-value side of the pass-by-pointer rule and the auto-ref really is the only
+// reason the callee sees a pointer.
+struct Small { i64 v; };
+function read_small(Small* s) -> i64 { return s.v; }
+function bump_small(Small* s, i64 d) -> void { s.v += d; }
+
+struct Big { i64 a; i64 b; i64 c; };
+function read_big(Big* b) -> i64 { return b.a + b.b + b.c; }
+
+Small g_small;
+Big g_big;
+i64 g_scalar;
+function double_it(i64* p) -> i64 { return *p * 2; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- basic UFCS on built-in containers ---
+    int[] a1 = [10, 20, 30];
+    fails += eq_i("array len via UFCS", int(a1.len()), 3);
+    int[] a2 = [1, 2]; a2.push(3);
+    fails += eq_i("array push via UFCS", int(a2.len()), 3);
+    string s = "hello";
+    fails += eq_i("string len via UFCS", int(s.len()), 5);
+    string st = "  hello  ";
+    fails += eq_s("string trim via UFCS", st.trim(), "hello");
+
+    // --- chaining ---
+    string cs = "  Hello World  ";
+    fails += eq_s("chaining trim().to_lower()", cs.trim().to_lower(), "hello world");
+    int[] ci = [5, 10, 15]; ci.push(20);
+    fails += eq_i("chaining with intermediate value", int(ci.len()) + ci[3], 24);
+
+    // --- user-defined functions ---
+    Vec2 v = Vec2{3, 4};
+    fails += eq_i("user-defined function via UFCS", v.magnitude_sq(), 25);
+    Vec2 va = Vec2{1, 2}; Vec2 vb = Vec2{3, 4};
+    Vec2 vc = va.add(vb);
+    fails += eq_i("user-defined with extra args", vc.x + vc.y, 10);
+
+    // --- generic function ---
+    int[] gf = [42, 10, 20];
+    fails += eq_i("generic function via UFCS", gf.first(), 42);
+
+    // --- umap / uset ---
+    umap<int, int> m; m.set(1, 100); m.set(2, 200);
+    fails += eq_i("umap operations via UFCS", m.get(1) + int(m.len()), 102);
+    uset<int> us; us.add(10); us.add(20); us.add(30);
+    fails += eq_i("uset operations via UFCS", int(us.len()) + (us.contains(20) ? 1 : 0), 4);
+
+    // --- module-qualified (NOT UFCS) + module constant + UFCS-into-module ---
+    fails += eq_i("module-qualified call not rewritten as UFCS", int(math.sqrt(16.0)), 4);
+    fails += eq_i("module constant access", int(math.PI), 3);
+    double au = 4.0;
+    fails += eq_i("module function via unqualified UFCS", int(au.sqrt()), 2);
+    int[] arrm = [1, 2, 3, 4];
+    fails += eq_i("module function + UFCS in same program", int(math.sqrt(double(int(arrm.len())))), 2);
+
+    // --- field access unaffected + mixed syntax ---
+    Point p = Point{10, 20};
+    fails += eq_i("field access unaffected", p.x + p.y, 30);
+    int[] mx = [1, 2, 3, 4, 5];
+    fails += eq_i("mixed traditional + UFCS", int(len(mx)) + int(mx.len()), 10);
+
+    // --- global receiver with auto-& ---
+    // Read and mutate: a receiver bound to the global's VALUE rather than its
+    // address reads garbage on the way in and writes to the wrong place on the
+    // way out, so both directions are checked.
+    g_small.v = 7;
+    fails += eq_i("global receiver, auto-& read", int(g_small.read_small()), 7);
+    fails += eq_i("global receiver, explicit & agrees", int(read_small(&g_small)), 7);
+    g_small.bump_small(5);
+    fails += eq_i("global receiver, auto-& mutation lands on the global",
+                  int(g_small.v), 12);
+
+    // A local of the same type through the same callee: the two paths bind
+    // arguments differently, so agreeing here is the actual claim.
+    { Small local; local.v = 7;
+      fails += eq_i("local and global receivers agree",
+                    int(local.read_small()), int(g_small.read_small()) - 5); }
+
+    // >8 bytes takes the pass-by-pointer path instead of auto-&, which was
+    // always correct -- kept so a future change to the size gate has to keep
+    // both sides of it working.
+    g_big.a = 1; g_big.b = 2; g_big.c = 3;
+    fails += eq_i("large global receiver", int(g_big.read_big()), 6);
+
+    // A scalar global by EXPLICIT address. Auto-& does not apply to primitives
+    // (`x.double_it()` and `double_it(x)` are both rejected for an `i64` whether
+    // x is local or global), so this covers the other way a global's address
+    // reaches an inlined callee.
+    g_scalar = 21;
+    fails += eq_i("scalar global by explicit &", int(double_it(&g_scalar)), 42);
+
+    // --- callable fields beat UFCS ---
+    {
+        // function_ptr field: the kind that always worked.
+        FnHolder f;
+        f.op = add_ints;
+        f.tag = 1;
+        fails += eq_i("function_ptr field is called, not UFCS", f.op(3, 4), 7);
+
+        // closure field: the kind a FUNCTION_PTR-only rule loses to UFCS.
+        ClosureHolder c;
+        c.cmp = closure(int a, int b) -> bool { return a < b; };
+        fails += ok("closure field is called, not UFCS", c.cmp(1, 2));
+        fails += ok("and returns false correctly", !c.cmp(5, 2));
+
+        // A CAPTURING closure field still captures when reached this way.
+        int bias = 10;
+        ClosureHolder cap;
+        cap.cmp = closure(int a, int b) -> bool { return a + bias < b; };
+        fails += ok("a capturing closure field keeps its capture", !cap.cmp(0, 5));
+        fails += ok("and the capture is really applied", cap.cmp(0, 15));
+
+        // Through a GENERIC receiver, which is how a container calls its own
+        // stored comparator.
+        GenHolder<int> g;
+        g.cmp = closure(int a, int b) -> bool { return a > b; };
+        fails += ok("callable field through a generic receiver", gen_call(&g, 9, 4));
+        fails += ok("and the stored ordering is the one used", !gen_call(&g, 4, 9));
+
+        // The rule must not swallow ordinary UFCS: `s.size()` has a same-named
+        // DATA field, which is not callable, so the free function still wins.
+        Shadow s;
+        s.size = 4;
+        fails += eq_i("a non-callable field of the same name still UFCSes", s.size(), 40);
+        fails += eq_i("and the field itself is untouched", s.size, 4);
+    }
+
+    return fails;
+}

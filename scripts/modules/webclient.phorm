@@ -1,0 +1,634 @@
+// =============================================================================
+// webclient.phorm — HTTP/HTTPS client
+//
+// Built on http_proto.phorm (protocol types + parsing) and tls.phorm (HTTPS); requests go
+// through the proxy that proxy.phorm's settings name (HTTPS_PROXY / HTTP_PROXY / NO_PROXY, or
+// Windows' system proxy).
+//
+// Usage:
+//   import webclient;
+//   HttpResponse resp = http_get("https://httpbin.org/get")!;
+//   print(`status: {resp.status}`);
+// =============================================================================
+
+import http_proto;
+import feedbuf;
+import http_transport;
+import proxy;
+import tls;
+import string;
+import result;
+import io;
+import array;
+import optional;
+import encoding;
+
+// =============================================================================
+// URL Parsing (client-only)
+// =============================================================================
+
+// An http or https URL taken apart: the port defaults to the scheme's, the path to `/`.
+export struct UrlParts {
+    bool is_https;
+    string host;
+    int port;
+    string path;
+};
+
+export function parse_url(const string url) -> HttpResult<UrlParts> {
+    UrlParts parts;
+    parts.is_https = false;
+    parts.port = 80;
+    parts.path = "/";
+
+    size_t scheme_end = find(url, "://");
+    if (scheme_end == NPOS) {
+        return HttpResult<UrlParts>::error(string("invalid URL: missing scheme"));
+    }
+    string scheme = substr(url, 0, scheme_end);
+    if (scheme == "https") {
+        parts.is_https = true;
+        parts.port = 443;
+    } else if (scheme != "http") {
+        return HttpResult<UrlParts>::error(`unsupported scheme: {scheme}`);
+    }
+    size_t pos = scheme_end + 3;
+
+    size_t path_start = find(url, "/", pos);
+    string host_port;
+    if (path_start == NPOS) {
+        host_port = substr(url, pos, len(url) - pos);
+    } else {
+        host_port = substr(url, pos, path_start - pos);
+        parts.path = substr(url, path_start, len(url) - path_start);
+    }
+
+    size_t colon = find(host_port, ":");
+    if (colon != NPOS) {
+        parts.host = substr(host_port, 0, colon);
+        string port_str = substr(host_port, colon + 1, len(host_port) - colon - 1);
+        // Digits only, 1..65535: anything else is refused rather than read as the default
+        // port, which would send `:0` and `:abc` to port 80.
+        int port_val = 0;
+        bool digits = len(port_str) > 0;
+        for 0..len(port_str) : i {
+            char c = port_str[i];
+            if (c < '0' || c > '9' || port_val > 65535) { digits = false; break; }
+            port_val = port_val * 10 + int(c) - int('0');
+        }
+        if (!digits || port_val < 1 || port_val > 65535) {
+            return HttpResult<UrlParts>::error(`invalid port in URL: '{port_str}'`);
+        }
+        parts.port = port_val;
+    } else {
+        parts.host = host_port;
+    }
+
+    return HttpResult<UrlParts>::ok(parts);
+}
+
+// =============================================================================
+// Send request
+// =============================================================================
+
+// Opens `t` for `req` to `url` and returns the request as sent on the wire (its target, headers
+// and body). Through a proxy (`proxy`'s settings): https:// tunnels (CONNECT), while a plain
+// http:// request goes to the proxy itself with the whole URL as its target and the proxy's
+// credentials -- many proxies allow CONNECT only to port 443.
+function _open_for(Transport* t, const UrlParts* url, const HttpRequest* req) -> HttpResult<HttpRequest> {
+    HttpRequest wire;
+    wire.method = req.method;
+    wire.url = url.path;
+    wire.body = req.body;
+    wire.headers = req.headers;
+    const ProxySettings settings = proxy_settings();
+    const ProxyResult<ProxyRoute> via = proxy_route(&settings, url.is_https, url.host);
+    if (via.tag == ProxyResult<ProxyRoute>::error) { return HttpResult<HttpRequest>::error(via.error); }
+    if (url.is_https || empty(via.ok.host)) {
+        const TransportResult<bool> tc = transport_connect_via(t, &via.ok, url.host, url.port, url.is_https);
+        if (tc.tag == TransportResult<bool>::error) { return HttpResult<HttpRequest>::error(tc.error); }
+        return HttpResult<HttpRequest>::ok(wire);
+    }
+    ProxyRoute direct;
+    const TransportResult<bool> tc = transport_connect_via(t, &direct, via.ok.host, via.ok.port, false);
+    if (tc.tag == TransportResult<bool>::error) { return HttpResult<HttpRequest>::error(tc.error); }
+    wire.url = req.url;
+    if (!empty(via.ok.authorization)) { set_header(&wire, "Proxy-Authorization", via.ok.authorization); }
+    return HttpResult<HttpRequest>::ok(wire);
+}
+
+export function http_send(HttpRequest req) -> HttpResult<HttpResponse> {
+    UrlParts url = parse_url(req.url)!;
+    Transport t = Transport();
+    const HttpRequest wire = _open_for(&t, &url, &req)!;
+    string raw_req = build_request(wire, url.host, url.port, url.is_https, false);
+    if (!transport_tx(&t, Array<u8>(data(raw_req), len(raw_req)))) {
+        transport_teardown(&t);
+        return HttpResult<HttpResponse>::error("failed to send request");
+    }
+
+    // Read to the response's end, not to the connection's: a server may keep it open after
+    // answering though asked to close it (Edge's DevTools does).
+    string raw_resp;
+    while (_response_end(raw_resp, true) < 0) {
+        const RxOutcome rx = transport_rx(&t, 0);
+        if (rx.tag != RxOutcome::bytes) { break; }
+        raw_resp << rx.bytes;
+    }
+    transport_teardown(&t);
+
+    HttpResult<HttpResponse> pr = parse_response(raw_resp);
+    if (pr.tag == HttpResult<HttpResponse>::ok) {
+        HttpResponse resp = pr.ok;
+        resp.final_url = req.url;     // single hop: came from the request URL
+        return HttpResult<HttpResponse>::ok(resp);
+    }
+    return pr;
+}
+
+// =============================================================================
+// Persistent connection (keep-alive) — for many requests to the same host
+// =============================================================================
+//
+// http_send opens a fresh TLS connection per call and tells the server
+// "Connection: close" — fine for one-off requests, catastrophic for a scraper
+// that fires tens of thousands of requests at one host (ephemeral-port /
+// handle exhaustion → network interface lockup).
+//
+// http_request_on(conn, ...) sends ONE request over an already-open TLS
+// connection and reads EXACTLY one response (bounded by Content-Length or
+// chunked terminator — never reads past), leaving the connection ready for
+// the next request. The caller owns the TlsConnection's lifetime (typically
+// `TlsResult<TlsConnection> tr = tls_connect(host, port)` and pass `&tr.ok`
+// for many requests; destructor closes when `tr` goes out of scope).
+
+// Where the first response in `buf` ends once it is all there: its headers, then a body of its
+// Content-Length or a chunked body to its last chunk; -1 while it is not. A response with neither
+// ends where the connection does when `until_close` (a one-off request: HTTP/1.0's way), else with
+// its headers (a persistent connection's, which an empty body leaves no other way to end).
+function _response_end(const string buf, bool until_close) -> i64 {
+    const size_t h = find(view(buf), string_view("\r\n\r\n"));
+    if (h == NPOS) { return -1; }
+    const size_t hend = h + 4;
+    string_view headers = subview(view(buf), 0, hend);
+    size_t te = find(headers, string_view("Transfer-Encoding:"));
+    if (te != NPOS) {
+        size_t te_end = find(headers, string_view("\r\n"), te);
+        if (te_end != NPOS && find(subview(headers, te, te_end - te), string_view("chunked")) != NPOS) {
+            size_t term = find(view(buf), string_view("\r\n0\r\n\r\n"), hend);
+            return term == NPOS ? -1 : i64(term + 7);
+        }
+    }
+    size_t cl = find(headers, string_view("Content-Length:"));
+    if (cl == NPOS) { return until_close ? -1 : i64(hend); }
+    int cl_val = 0;
+    size_t cl_end = find(headers, string_view("\r\n"), cl);
+    if (cl_end != NPOS) {
+        cl_val = parse_content_length(to_string(subview(headers, cl + 15, cl_end - cl - 15)));
+        if (cl_val < 0) { cl_val = 0; }
+    }
+    const i64 total = i64(hend) + cl_val;
+    return i64(len(buf)) >= total ? total : -1;
+}
+
+// Read exactly one HTTP/1.1 response from a persistent TLS connection.
+function _read_one_response(TlsConnection* conn) -> HttpResult<string> {
+    string buf;
+    while (true) {
+        TlsResult<string> chunk = tls_read(conn);
+        if (chunk.tag == TlsResult<string>::error) { return HttpResult<string>::error(`tls_read: {chunk.error}`); }
+        if (len(chunk.ok) == 0) { return HttpResult<string>::error("connection closed by server"); }
+        buf += chunk.ok;
+        const i64 end = _response_end(buf, false);
+        if (end >= 0) { return HttpResult<string>::ok(substr(buf, 0, end)); }
+    }
+    return HttpResult<string>::error("unreachable");
+}
+
+// Send one request over an already-open TLS connection and parse one response.
+// The connection stays open after; reuse for the next request to the same host.
+export function http_request_on(TlsConnection* conn, HttpRequest req, string_view host, int port) -> HttpResult<HttpResponse> {
+    HttpRequest wire_req;
+    wire_req.method = req.method; wire_req.url = req.url;
+    wire_req.body = req.body; wire_req.headers = req.headers;
+    string raw_req = build_request(wire_req, host, port, true, true);     // is_https=true, keep_alive=true
+    tls_write(conn, Array<u8>(data(raw_req), len(raw_req)))!;
+    HttpResult<string> rr = _read_one_response(conn);
+    if (rr.tag == HttpResult<string>::error) { return HttpResult<HttpResponse>::error(rr.error); }
+    return parse_response(rr.ok);
+}
+
+// =============================================================================
+// Redirect following
+// =============================================================================
+
+// Resolve a (possibly relative) Location against the URL it came from.
+function urljoin(string base, string loc) -> string {
+    size_t scheme = find(loc, "://");
+    if (scheme != NPOS && scheme < 8) { return loc; }        // already absolute
+    HttpResult<UrlParts> bp = parse_url(base);
+    if (bp.tag == HttpResult<UrlParts>::error) { return loc; }
+    UrlParts u = bp.ok;
+    string sch = u.is_https ? "https" : "http";
+    bool default_port = (u.is_https && u.port == 443) || (!u.is_https && u.port == 80);
+    string hostport = default_port ? u.host : `{u.host}:{u.port}`;
+    if (!empty(loc) && charAt(loc, 0) == '/') { return `{sch}://{hostport}{loc}`; }
+    return `{sch}://{hostport}/{loc}`;                                // relative fallback
+}
+
+// =============================================================================
+// Cookies
+// =============================================================================
+
+// The cookies a site's responses set, sent back with the requests that follow:
+// each name's latest value, in the order first set. One site's, by design: there
+// is no domain or path matching, so a jar is not shared between hosts. A cookie
+// set with Max-Age=0 or less is removed (RFC 6265 section 5.2.2); Expires is not read.
+export struct CookieJar {
+    string[] names;
+    string[] values;
+};
+
+// The Cookie header the jar sends ("a=1; b=2"), or "" when it is empty.
+export function cookie_header(const CookieJar* jar) -> string {
+    string out;
+    for jar.names : name, i {
+        if (i > 0) { out += "; "; }
+        out += `{*name}={jar.values[i]}`;
+    }
+    return out;
+}
+
+function _forget(CookieJar* jar, size_t at) -> void {
+    erase(jar.names, at);
+    erase(jar.values, at);
+}
+
+// Takes in every Set-Cookie of a response: "name=value" before the first ';',
+// then its attributes, of which only Max-Age is read.
+export function remember(CookieJar* jar, HttpResponse* resp) -> void {
+    for values(&resp.headers, string("Set-Cookie")) : line {
+        size_t semi = find(*line, ";");
+        string pair = semi == NPOS ? *line : substr(*line, 0, semi);
+        size_t eq = find(pair, "=");
+        if (eq == NPOS) { continue; }
+        string name = trim(substr(pair, 0, eq));
+        string value = trim(substr(pair, eq + 1, len(pair) - eq - 1));
+        bool expired = false;
+        if (semi != NPOS) {
+            for split(substr(*line, semi + 1, len(*line) - semi - 1), ';') : attr {
+                string a = to_lower(trim(*attr));
+                if (starts_with(a, "max-age=")) {
+                    string age = substr(a, 8, len(a) - 8);
+                    expired = starts_with(age, "-") || age == "0";
+                }
+            }
+        }
+        size_t at = NPOS;
+        for jar.names : n, i { if (*n == name) { at = i; } }
+        if (expired) {
+            if (at != NPOS) { _forget(jar, at); }
+        } else if (at != NPOS) {
+            jar.values[at] = value;
+        } else {
+            push(jar.names, name);
+            push(jar.values, value);
+        }
+    }
+}
+
+// Send a request, following up to max_redirects 3xx hops. final_url on the
+// returned response reflects the URL the body actually came from. Per the usual
+// client convention, 303 (and 301/302 on a POST) downgrade to GET; 307/308
+// preserve the method and body.
+export function http_send_following(HttpRequest req, int max_redirects) -> HttpResult<HttpResponse> {
+    return _send_following(req, max_redirects, null);
+}
+
+// As http_send_following, sending `jar`'s cookies with the request and with each
+// redirect, and keeping every cookie a response sets, the redirects' included.
+export function http_send_with_cookies(CookieJar* jar, HttpRequest req, int max_redirects) -> HttpResult<HttpResponse> {
+    return _send_following(req, max_redirects, jar);
+}
+
+// The redirect loop; `jar` may be null.
+function _send_following(HttpRequest req, int max_redirects, CookieJar* jar) -> HttpResult<HttpResponse> {
+    HttpRequest cur = req;
+    int hops = 0;
+    while (true) {
+        if (jar !=@ null) {
+            string cookies = cookie_header(jar);
+            if (!empty(cookies)) { set_header(&cur, "Cookie", cookies); }
+        }
+        HttpResult<HttpResponse> r = http_send(cur);
+        if (r.tag == HttpResult<HttpResponse>::error) { return r; }
+        HttpResponse resp = r.ok;
+        if (jar !=@ null) { remember(jar, &resp); }
+        int st = resp.status;
+        bool is_redirect = (st == 301 || st == 302 || st == 303 || st == 307 || st == 308);
+        if (!is_redirect || hops >= max_redirects) { return HttpResult<HttpResponse>::ok(resp); }
+        Optional<string> loc = get_header(&resp, "Location");
+        if (loc.tag != Optional<string>::value || empty(loc.value)) { return HttpResult<HttpResponse>::ok(resp); }
+
+        HttpRequest nreq;
+        nreq.url = urljoin(cur.url, loc.value);
+        nreq.headers = cur.headers;
+        if (st == 303 || ((st == 301 || st == 302) && cur.method == "POST")) {
+            nreq.method = "GET";
+        } else {
+            nreq.method = cur.method;
+            nreq.body = cur.body;
+        }
+        cur = nreq;
+        ++hops;
+    }
+}
+
+// =============================================================================
+// Convenience functions (follow redirects by default; use http_send for one hop)
+// =============================================================================
+
+const int MAX_REDIRECTS = 5;
+
+export function http_get(const string url) -> HttpResult<HttpResponse> {
+    HttpRequest req;
+    req.url = url;
+    req.method = "GET";
+    return http_send_following(req, MAX_REDIRECTS);
+}
+
+export function http_post(const string url, const string body) -> HttpResult<HttpResponse> {
+    HttpRequest req;
+    req.url = url;
+    req.method = "POST";
+    req.body = body;
+    return http_send_following(req, MAX_REDIRECTS);
+}
+
+export function http_put(const string url, const string body) -> HttpResult<HttpResponse> {
+    HttpRequest req;
+    req.url = url;
+    req.method = "PUT";
+    req.body = body;
+    return http_send_following(req, MAX_REDIRECTS);
+}
+
+export function http_delete(const string url) -> HttpResult<HttpResponse> {
+    HttpRequest req;
+    req.url = url;
+    req.method = "DELETE";
+    return http_send_following(req, MAX_REDIRECTS);
+}
+
+export function http_patch(const string url, const string body) -> HttpResult<HttpResponse> {
+    HttpRequest req;
+    req.url = url;
+    req.method = "PATCH";
+    req.body = body;
+    return http_send_following(req, MAX_REDIRECTS);
+}
+
+// =============================================================================
+// HTTP Basic auth
+// =============================================================================
+//
+// RFC 7617 client-side helper : base64-encodes `user:pass` (routes through
+// the SSSE3 simd_base64_encode kernel via encoding.base64_encode) and
+// sets the request's `Authorization` header. Symmetric with the
+// `basic_auth` middleware in webserver.phorm. Single-user only ; multi-
+// credential / OAuth flows are out of scope for this helper.
+
+export function set_basic_auth(HttpRequest* req, const string user, const string pass) -> void {
+    string raw = `{user}:{pass}`;
+    string encoded = base64_encode(raw);
+    string header = `Basic {encoded}`;
+    set_header(req, "Authorization", header);
+}
+
+// =============================================================================
+// Streaming receive
+//
+// `http_send` above returns a FINISHED response: it reads until the framing
+// says stop and hands back one string. That is right when you want the whole
+// body and wrong when the point is to act on the first bytes before the last
+// ones exist -- a model API's token stream being the case this was built for.
+//
+// The parts underneath: `http_transport` owns the socket (TLS or
+// plain) and the header read, `http_proto.ChunkDecoder` owns the framing. This
+// layer is only the state machine between them, which is why it is short.
+// =============================================================================
+
+// How the body is delimited. RFC 7230 section 3.3.3 in the only three shapes a
+// response actually takes, named rather than inferred at each use.
+export enum _BodyFraming : u8 { Chunked, Counted, UntilClose };
+
+export enum StreamChunk {
+    data(string),
+    done,
+    error(string),
+};
+
+// A response whose head has arrived and whose body has not.
+//
+// `status` and `headers` are READY AS SOON AS THIS EXISTS -- that is the whole
+// point of the type. A caller decides what to do (dispatch on content-type,
+// abort on 401) without waiting for a body that may never end.
+export struct HttpStream {
+    Transport tp;
+    int status;
+    string headers;          // the raw block, for `header_from_block`
+    ChunkDecoder chunks;
+    _BodyFraming framing;
+    size_t remaining;        // Counted only: body bytes still owed
+    bool done;
+};
+
+export function HttpStream() -> HttpStream {
+    HttpStream result;
+    result.chunks = ChunkDecoder();
+    result.framing = _BodyFraming::UntilClose;
+    return result;
+}
+
+// Status code out of "HTTP/1.1 200 OK". -1 when the line is not a status line,
+// which the caller treats as a protocol error rather than a status.
+function _status_of(string headers) -> int {
+    size_t sp = find(headers, " ");
+    if (sp == NPOS) { return -1; }
+    int code = 0;
+    bool any = false;
+    for (size_t i = sp + 1; i < len(headers); ++i) {
+        char c = charAt(headers, i);
+        if (c < '0' || c > '9') { break; }
+        code = code * 10 + (int(c) - int('0'));
+        any = true;
+    }
+    return any ? code : -1;
+}
+
+// Send `req` and return once the HEAD has arrived. The body is then pulled with
+// `http_stream_next`.
+//
+// THE CALLER OWNS THE STREAM and passes it in, exactly as `ws_client_connect`
+// takes a `WsClient*`. It cannot be returned by value: `HttpStream` holds a
+// `Transport`, which holds a `TlsConnection`, which is move-only -- a returned
+// copy would bit-copy the handles while the original still owned them and both
+// would destruct.
+//
+//     HttpStream st;
+//     HttpResult<bool> r = http_stream_open(&st, req);
+//
+// On failure `st` is left closed and needs no `http_stream_close`.
+export function http_stream_open(HttpStream* s, HttpRequest req) -> HttpResult<bool> {
+    UrlParts url = parse_url(req.url)!;
+
+    // Init here rather than leaning on a ctor at the declaration: a bare
+    // `HttpStream st;` is only zero-initialized, and a zero ChunkDecoder has
+    // zero caps, which would reject the first chunk as "exceeds cap".
+    s.chunks = ChunkDecoder();
+    s.framing = _BodyFraming::UntilClose;
+    s.done = false;
+    s.remaining = 0;
+
+    const HttpResult<HttpRequest> opened = _open_for(&s.tp, &url, &req);
+    if (opened.tag == HttpResult<HttpRequest>::error) {
+        return HttpResult<bool>::error(opened.error);
+    }
+    const HttpRequest wire = opened.ok;
+    // keep_alive false: a stream is read to the end of ONE response and the
+    // connection is then done. Reusing it would mean tracking where the body
+    // stopped, which is the buffering this exists to avoid.
+    string raw_req = build_request(wire, url.host, url.port, url.is_https, false);
+    if (!transport_tx(&s.tp, Array<u8>(data(raw_req), len(raw_req)))) {
+        transport_teardown(&s.tp);
+        return HttpResult<bool>::error("failed to send request");
+    }
+
+    string head = read_until_headers_end(&s.tp, 64 * 1024);
+    if (len(head) == 0) {
+        transport_teardown(&s.tp);
+        return HttpResult<bool>::error("peer closed before sending headers");
+    }
+    size_t end = find(head, "\r\n\r\n");
+    if (end == NPOS) {
+        transport_teardown(&s.tp);
+        return HttpResult<bool>::error("malformed response (no header terminator)");
+    }
+    s.headers = substr(head, 0, end);
+    s.status = _status_of(s.headers);
+    if (s.status < 0) {
+        transport_teardown(&s.tp);
+        return HttpResult<bool>::error("malformed status line");
+    }
+
+    // THE BYTES AFTER THE TERMINATOR ARE ALREADY BODY. The same read that
+    // completed the headers routinely carries the first of it -- for a fast
+    // server, sometimes all of it. Dropping them here would lose data in a way
+    // that looks like an intermittent server fault, which is exactly why
+    // `read_until_headers_end` hands the tail back instead of swallowing it.
+    string rest = substr(head, end + 4, len(head) - end - 4);
+
+    // TRANSFER-ENCODING WINS OVER CONTENT-LENGTH when both are present (RFC
+    // 7230 3.3.3), and the disagreement is the request-smuggling shape, so it
+    // is decided in one place rather than at each read.
+    string te = header_from_block(s.headers, "Transfer-Encoding");
+    string cl = header_from_block(s.headers, "Content-Length");
+    if (len(te) > 0 && find(to_lower(te), "chunked") != NPOS) {
+        s.framing = _BodyFraming::Chunked;
+    } else if (len(cl) > 0) {
+        int n = parse_content_length(cl);
+        if (n < 0) {
+            transport_teardown(&s.tp);
+            return HttpResult<bool>::error("invalid Content-Length");
+        }
+        s.framing = _BodyFraming::Counted;
+        s.remaining = n;
+    }
+    // else: UntilClose, the default from the ctor.
+
+    if (len(rest) > 0) {
+        if (s.framing == _BodyFraming::Chunked) {
+            chunk_feed(&s.chunks, rest);
+        } else {
+            // Counted / UntilClose have no decoder, so the tail is stashed in
+            // the decoder's buffer anyway and drained by `_take_raw`. One place
+            // holding undelivered bytes rather than two that can disagree.
+            chunk_feed(&s.chunks, rest);
+        }
+    }
+    if (s.framing == _BodyFraming::Counted && s.remaining == 0) { s.done = true; }
+    return HttpResult<bool>::ok(true);
+}
+
+// Hand back whatever undelivered bytes are buffered, capped at `cap`
+// (SIZE_MAX for "all of it"). Used by the two unframed paths.
+function _take_raw(HttpStream* s, size_t cap) -> string {
+    size_t have = pending(&s.chunks.fb);
+    if (have == 0) { return ""; }
+    size_t take = have < cap ? have : cap;
+    string out;
+    take_exact(&s.chunks.fb, take, &out);
+    return out;
+}
+
+// Pull the next piece of body. BLOCKS until there is something to return or the
+// body ends -- unlike `chunk_next` underneath it, which answers `Need` because
+// it cannot read. That difference is deliberate: the decoder is a pure function
+// over a buffer and this is the thing that owns the socket.
+export function http_stream_next(HttpStream* s) -> StreamChunk {
+    if (s.done) { return StreamChunk::done(); }
+
+    while (true) {
+        if (s.framing == _BodyFraming::Chunked) {
+            ChunkResult r = chunk_next(&s.chunks);
+            if (r.tag == ChunkResult::Data) { return StreamChunk::data(r.Data); }
+            if (r.tag == ChunkResult::Done) {
+                s.done = true;
+                return StreamChunk::done();
+            }
+            if (r.tag == ChunkResult::Violation) {
+                s.done = true;
+                return StreamChunk::error(r.Violation);
+            }
+            // Need: fall through and read more.
+        } else {
+            // `pending`, not `len(buf)`: the buffer still holds the consumed prefix until
+            // it is compacted, so `len(buf)` would ask for a cap larger than what is
+            // there, harmless only because `_take_raw` clamps to what it has.
+            size_t cap = s.framing == _BodyFraming::Counted
+                       ? s.remaining : pending(&s.chunks.fb);
+            string got = _take_raw(s, cap);
+            if (len(got) > 0) {
+                if (s.framing == _BodyFraming::Counted) {
+                    s.remaining -= len(got);
+                    if (s.remaining == 0) { s.done = true; }
+                }
+                return StreamChunk::data(got);
+            }
+            if (s.framing == _BodyFraming::Counted && s.remaining == 0) {
+                s.done = true;
+                return StreamChunk::done();
+            }
+        }
+
+        RxOutcome rx = transport_rx(&s.tp, 0);
+        if (rx.tag == RxOutcome::bytes) { chunk_feed(&s.chunks, rx.bytes); continue; }
+
+        // The transport ended. For UntilClose that IS the end of the body and
+        // the only signal there is; for the other two it is truncation, and
+        // saying so beats handing back a short body that looks complete.
+        s.done = true;
+        if (s.framing == _BodyFraming::UntilClose) { return StreamChunk::done(); }
+        if (rx.tag == RxOutcome::timeout) { return StreamChunk::error("timed out mid-body"); }
+        return StreamChunk::error("connection closed mid-body");
+    }
+}
+
+export function http_stream_close(HttpStream* s) -> void {
+    transport_teardown(&s.tp);
+    s.done = true;
+}
+
+export function http_stream_header(HttpStream* s, string name) -> string {
+    return header_from_block(s.headers, name);
+}

@@ -1,0 +1,385 @@
+// listing_check -- our asm listing, checked against an INDEPENDENT decoder of its bytes.
+//
+//   tools/asm_identity.sh <A> 7 asm
+//   tools/asm_identity.sh <B> 7 bytes          (same binary)
+//   phorm -O2 bench/listing_check.phorm <A> <B> [objdump]
+//
+// The listing must render exactly the bytes emitted. The
+// emit log's tiling check proves every byte is ACCOUNTED FOR; this proves each record is
+// RENDERED as what its bytes are -- the hand encoders' records most of all, which no FASM
+// oracle checks. Per function, the code bytes (the constant pool excluded: decoding data
+// would desynchronise the stream) go through GNU objdump, and each listing instruction is
+// compared with the next decoded one: the mnemonic, the registers in order, and the nonzero
+// numbers modulo their width. A pad line (`nop xN`) consumes decoded NOPs worth N bytes.
+// Branch and call targets are not compared: ours are names, objdump's are addresses.
+//
+// Exit code: the number of mismatches (0 = the listing is the bytes).
+import std;
+import fs;
+import process;
+import analyze;
+
+struct Decoded {
+    size_t off;
+    size_t len;
+    string text;
+}
+
+struct FnCode {
+    string program;
+    string name;
+    size_t start;        // offset in the program's concatenated .bin
+    size_t len;          // code bytes only
+    string[] lines;      // listing instruction lines, pads included
+}
+
+function is_hex_digit(char c) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+function hex_val(char c) -> u64 {
+    if (c >= '0' && c <= '9') { return u64(c - '0'); }
+    if (c >= 'a' && c <= 'f') { return u64(c - 'a' + 10); }
+    return u64(c - 'A' + 10);
+}
+
+// The bytes of a `bytes`-mode section: `OOOO  HH HH ...` rows; `##` (a field a `; reloc`
+// line names, masked by asm_identity) decodes as 00.
+function section_bytes(string_view body) -> u8[] {
+    u8[] out;
+    string text = body;
+    string_view[] rows = split(text, '\n');
+    for rows : r {
+        string row = trim(string(*r));      // a raw dump's rows end in " \r"
+        if (len(row) < 6 || !is_hex_digit(charAt(row, 0)) || charAt(row, 4) != ' ') { continue; }
+        string[] f = asm_tokens_ws(row);
+        for 1..len(f) : i {
+            string h = f[i];
+            if (len(h) != 2) { continue; }
+            if (h == "##") { push(out, u8(0)); continue; }
+            push(out, u8(hex_val(charAt(h, 0)) * u64(16) + hex_val(charAt(h, 1))));
+        }
+    }
+    return out;
+}
+
+function is_listing_instr(string t) -> bool {
+    if (empty(t)) { return false; }
+    if (starts_with(t, ";")) { return false; }
+    if (ends_with(t, ":")) { return false; }
+    return true;
+}
+
+// `nop x17  ; align ...` -> 17 ; 0 when not a pad line.
+function pad_len(string t) -> size_t {
+    if (!starts_with(t, "nop x")) { return 0; }
+    int n = 0;
+    string digits;
+    for 5..len(t) : i {
+        char c = charAt(t, i);
+        if (c < '0' || c > '9') { break; }
+        push_back(&digits, c);
+    }
+    if (!parse_int(digits, &n)) { return 0; }
+    return n;
+}
+
+// The number of bytes on a `db 0x.., 0x..` line.
+function data_len(string t) -> size_t {
+    if (!starts_with(t, "db ")) { return 0; }
+    size_t n = 0;
+    size_t at = find(t, "0x", 0);
+    while (at != NPOS) {
+        ++n;
+        at = find(t, "0x", at + 2);
+    }
+    return n;
+}
+
+function is_reg(string w) -> bool {
+    if (w == "rip") { return true; }
+    string[] fixed = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+                      "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+                      "ax", "bx", "cx", "dx", "si", "di", "bp", "sp",
+                      "al", "bl", "cl", "dl", "ah", "bh", "ch", "dh", "sil", "dil", "bpl", "spl"];
+    for fixed : f { if (*f == w) { return true; } }
+    if (len(w) >= 2 && charAt(w, 0) == 'r' && charAt(w, 1) >= '0' && charAt(w, 1) <= '9') {
+        return true;
+    }
+    // xmm0..xmm15 / ymm0..ymm15, not `xmmword` (objdump's operand-size word).
+    if ((starts_with(w, "xmm") || starts_with(w, "ymm")) && len(w) > 3) {
+        for 3..len(w) : i {
+            if (charAt(w, i) < '0' || charAt(w, i) > '9') { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+
+// Registers in order, and the nonzero numbers (a number after `*` is a SIB scale, not a
+// value, and is skipped), from an operand text in either syntax.
+struct Operands {
+    string[] regs;
+    u64[] nums;
+}
+
+function operands_of(string ops) -> Operands {
+    Operands o;
+    string word;
+    bool neg = false;
+    bool afterStar = false;
+    string s = to_lower(ops) + " ";
+    for 0..len(s) : i {
+        char c = charAt(s, i);
+        bool wordChar = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (wordChar) { push_back(&word, c); continue; }
+        if (!empty(word)) {
+            char c0 = charAt(word, 0);
+            if (c0 >= '0' && c0 <= '9') {
+                u64 v = 0;
+                if (starts_with(word, "0x")) {
+                    for 2..len(word) : k { v = v * u64(16) + hex_val(charAt(word, k)); }
+                } else {
+                    for 0..len(word) : k { v = v * u64(10) + u64(charAt(word, k) - '0'); }
+                }
+                if (neg) { v = u64(0) - v; }
+                if (!afterStar && v != u64(0)) { push(o.nums, v); }
+            } else if (is_reg(word)) {
+                push(o.regs, word);
+            }
+            word = "";
+        }
+        neg = (c == '-');
+        afterStar = (c == '*');
+    }
+    return o;
+}
+
+// Equal as a value of SOME operand width: a narrow immediate prints as -1 in one syntax and
+// 0xff / 0xffffffff in the other.
+function same_value(u64 a, u64 b) -> bool {
+    if (a == b) { return true; }
+    u64[] masks = [u64(0xFF), u64(0xFFFF), u64(0xFFFFFFFF)];
+    for masks : m {
+        if ((a & *m) == (b & *m)) {
+            u64 ha = a & ~*m;
+            u64 hb = b & ~*m;
+            bool extA = ha == u64(0) || ha == ~*m;
+            bool extB = hb == u64(0) || hb == ~*m;
+            if (extA && extB) { return true; }
+        }
+    }
+    return false;
+}
+
+function split_mnemonic(string t, string* ops) -> string {
+    size_t sp = find(t, ' ', 0);
+    if (sp == NPOS) { ops = string(""); return to_lower(t); }
+    ops = substr(t, sp + 1, len(t) - sp - 1);
+    return to_lower(substr(t, 0, sp));
+}
+
+// Our listing line vs objdump's decode of the same bytes. Empty when they agree.
+function compare_line(string ours, string theirs) -> string {
+    string oo;
+    string to;
+    string mo = split_mnemonic(ours, &oo);
+    string mt = split_mnemonic(theirs, &to);
+    if (mt == "movabs") { mt = "mov"; }
+    if (mo != mt) { return `mnemonic {mo} vs {mt}`; }
+    bool branch = starts_with(mo, "j") || mo == "call";
+    if (branch) { return ""; }
+    size_t h = find(to, "#", 0);           // objdump's computed-address comment
+    if (h != NPOS) { to = substr(to, 0, h); }
+    Operands a = operands_of(oo);
+    Operands b = operands_of(to);
+    // An absolute address is NAMED in the listing (`&table[..]`, `&globals+N`, `&rodata+N`,
+    // `&interp`) and masked in the bytes (a `; reloc` field), and a RIP operand names its
+    // target (`[rip -> const pool]`) where objdump prints the displacement: no value to
+    // compare in either.
+    const bool masked = contains(oo, string("&table[")) || contains(oo, string("&globals"))
+                     || contains(oo, string("&rodata")) || contains(oo, string("&interp"))
+                     || contains(oo, string("rip ->"));
+    if (len(a.regs) != len(b.regs)) { return "register count"; }
+    for 0..len(a.regs) : i {
+        if (a.regs[i] != b.regs[i]) { return `register {a.regs[i]} vs {b.regs[i]}`; }
+    }
+    if (masked) { return ""; }
+    if (len(a.nums) != len(b.nums)) { return "number count"; }
+    for 0..len(a.nums) : i {
+        if (!same_value(a.nums[i], b.nums[i])) { return "number value"; }
+    }
+    return "";
+}
+
+// objdump -D -b binary: `   1a:\t4c 8b 4c 24 08       \tmov    r9,QWORD PTR [rsp+0x8]`, long
+// encodings continued on a line with bytes only (added to the previous instruction).
+function decode(string bin, string objdump) -> Decoded[] {
+    Decoded[] out;
+    string[] argv = [objdump, "-D", "-b", "binary", "-mi386:x86-64", "-M", "intel", bin];
+    RunOpts opts = RunOpts();
+    opts.timeout_ms = 120000;
+    ProcResult<ProcessResult> r = process.run(&argv, opts);
+    if (r.tag != ProcResult<ProcessResult>::ok) { return out; }
+    ProcessResult pr = move(r.ok);
+    string text = len(pr.stdout) > size_t(0) ? string(begin(pr.stdout), len(pr.stdout)) : string("");
+    string_view[] rows = split(text, '\n');
+    for rows : rv {
+        string row = trim(string(*rv));   // captured output ends lines in "\r"
+        size_t colon = find(row, ":\t", 0);
+        if (colon == NPOS) { continue; }
+        string offs = trim(substr(row, 0, colon));
+        u64 off = 0;
+        bool okOff = !empty(offs);
+        for 0..len(offs) : k {
+            if (!is_hex_digit(charAt(offs, k))) { okOff = false; break; }
+            off = off * u64(16) + hex_val(charAt(offs, k));
+        }
+        if (!okOff) { continue; }
+        string rest = substr(row, colon + 2, len(row) - colon - 2);
+        size_t tab = find(rest, '\t', 0);
+        string bytes = tab == NPOS ? rest : substr(rest, 0, tab);
+        size_t nb = len(asm_tokens_ws(bytes));
+        if (tab == NPOS) {
+            if (len(out) > 0) { out[len(out) - 1].len += nb; }
+            continue;
+        }
+        Decoded d;
+        d.off = off;
+        d.len = nb;
+        d.text = trim(substr(rest, tab + 1, len(rest) - tab - 1));
+        push(out, d);
+    }
+    return out;
+}
+
+function check_program(string asmPath, string bytesPath, string tmpBin, string objdump,
+                       size_t* nFns, size_t* nInstrs) -> int {
+    FsResult<string> ra = read_text(asmPath);
+    FsResult<string> rb = read_text(bytesPath);
+    if (ra.tag != FsResult<string>::ok || rb.tag != FsResult<string>::ok) {
+        print(`listing_check: cannot read {asmPath} or {bytesPath}`);
+        return 1;
+    }
+    string asmText = move(ra.ok);
+    string bytesText = move(rb.ok);
+    FuncSection[] asmSecs = split_sections(asmText);
+    FuncSection[] byteSecs = split_sections(bytesText);
+    u8[] image;
+    FnCode[] fns;
+    // A name can repeat (two `__freeze_1` bodies from different compile contexts); both
+    // dumps list repeats in the same order, so the n-th listing pairs with the n-th bytes.
+    for 0..len(asmSecs) : ai {
+        FuncSection* a = &asmSecs[ai];
+        size_t occurrence = 0;
+        for 0..ai : k { if (asmSecs[k].name == a.name) { ++occurrence; } }
+        FuncSection* match = null;
+        size_t seen = 0;
+        for byteSecs : b {
+            if (b.name != a.name) { continue; }
+            if (seen == occurrence) { match =@ b; break; }
+            ++seen;
+        }
+        if (match ==@ null) { continue; }
+        u8[] code = section_bytes(match.body);
+        FnCode f;
+        f.program = asmPath;
+        f.name = a.name;
+        string body = a.body;
+        string_view[] rows = split(body, '\n');
+        size_t pool = 0;
+        bool inPool = false;
+        for rows : rv {
+            string t = trim(string(*rv));
+            size_t d = data_len(t);
+            if (d > 0) {
+                // A pool is its data plus the pad right before the first entry.
+                if (!inPool && len(f.lines) > 0 && pad_len(f.lines[len(f.lines) - 1]) > 0) {
+                    pool += pad_len(f.lines[len(f.lines) - 1]);
+                    pop(f.lines);
+                }
+                inPool = true;
+                pool += d;
+                continue;
+            }
+            if (is_listing_instr(t)) { push(f.lines, t); }
+        }
+        if (pool > len(code)) { print(`listing_check: {f.name}: pool larger than the code`); return 1; }
+        f.start = len(image);
+        f.len = len(code) - pool;
+        for 0..f.len : i { push(image, code[i]); }
+        push(fns, f);
+    }
+    must(write_bytes(tmpBin, &image));
+    Decoded[] ds = decode(tmpBin, objdump);
+    int bad = 0;
+    size_t di = 0;
+    for fns : f {
+        nFns += 1;
+        while (di < len(ds) && ds[di].off < f.start) { ++di; }
+        for f.lines : lp {
+            string line = *lp;
+            size_t pad = pad_len(line);
+            if (pad > 0) {
+                size_t got = 0;
+                string seen;
+                while (got < pad && di < len(ds)) {
+                    got += ds[di].len;
+                    seen += ` [{ds[di].len}B @{ds[di].off} {ds[di].text}]`;
+                    ++di;
+                }
+                if (got != pad) {
+                    print(`MISMATCH {f.program} {f.name}: pad of {pad} decoded as {got} bytes:{seen}`);
+                    ++bad;
+                }
+                continue;
+            }
+            nInstrs += 1;
+            if (di >= len(ds) || ds[di].off >= f.start + f.len) {
+                print(`MISMATCH {f.program} {f.name}: listing has '{line}' past the decoded code`);
+                ++bad;
+                break;
+            }
+            string why = compare_line(line, ds[di].text);
+            if (!empty(why)) {
+                print(`MISMATCH {f.program} {f.name}: '{line}' vs '{ds[di].text}' ({why})`);
+                ++bad;
+            }
+            ++di;
+        }
+        if (di < len(ds) && ds[di].off < f.start + f.len) {
+            print(`MISMATCH {f.program} {f.name}: decoded '{ds[di].text}' has no listing line`);
+            ++bad;
+        }
+    }
+    return bad;
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc < 3) {
+        print("usage: phorm -O2 bench/listing_check.phorm <asm_dump_dir> <bytes_dump_dir> [objdump]");
+        return 2;
+    }
+    string asmDir = argv[1];
+    string bytesDir = argv[2];
+    string objdump = argc > 3 ? string(argv[3]) : string("objdump");
+    string tmpBin = join(temp_dir(), "phorm_listing_check.bin");
+    size_t nFns = 0;
+    size_t nInstrs = 0;
+    int bad = 0;
+    string[] levels = ["O0", "O2"];
+    for levels : lv {
+        string ad = join(asmDir, *lv);
+        FsResult<DirEntry[]> names = list_dir(ad);
+        if (names.tag != FsResult<DirEntry[]>::ok) { print(`listing_check: cannot list {ad}`); return 2; }
+        DirEntry[] files = move(names.ok);
+        for files : fp {
+            string file = fp.name;
+            if (!ends_with(file, ".asm")) { continue; }
+            bad += check_program(join(ad, file), join(join(bytesDir, *lv), file), tmpBin, objdump,
+                                 &nFns, &nInstrs);
+        }
+    }
+    print(`listing_check: {nFns} functions, {nInstrs} instructions, {bad} mismatches`);
+    return bad;
+}

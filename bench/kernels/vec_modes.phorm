@@ -1,0 +1,110 @@
+// One-dimensional vectorization modes -- bench tool input (pure module, no imports).
+// Each kernel isolates ONE mode.
+//
+//   saxpy_f32  f32 map, eight lanes a ymm (array1d's saxpy is the f64 one)
+//   isum_i32   integer reduction with wrap: exact in any order, so vectorizable
+//              without a reassociation policy
+//   isum_i64   the same at 64 bits
+//   fmax_f64   a max reduction written as a compare-and-select (no NaNs in the data; the
+//              harness feeds a drifting, noisy input so the max keeps changing)
+//   cvt_i32_f64  mixed width: int lanes in, double lanes out
+//   select_f64 an if-converted map with a compare (a blend)
+//   cmul_aos   complex multiply over interleaved re/im pairs (an interleave group of 2)
+//
+// Indices are i64 (the mode, not int wrap, is what is measured). Inputs are small
+// integers, so every FP result is exact and the checksums agree across engines bit for
+// bit, FMA-contracted or not. Every call rewrites its outputs from its inputs.
+
+export function saxpy_f32(float* x, float* b, float* y, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        float a = float(t % 4 + 1);
+        for 0..n : i { y[i] = a * x[i] + b[i]; }
+        acc += i64(y[t % n]);
+        ++t;
+    }
+    return acc;
+}
+
+export function isum_i32(int* a, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        for 0..n : i { s += a[i]; }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+export function isum_i64(i64* a, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        i64 s = t;
+        for 0..n : i { s += a[i]; }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+export function fmax_f64(double* x, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double m = double(-t);
+        for 0..n : i {
+            if (x[i] > m) { m = x[i]; }
+        }
+        acc += i64(m) + i64(t);
+        ++t;
+    }
+    return acc;
+}
+
+export function cvt_i32_f64(int* a, double* y, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double s = double(t % 3 + 1);
+        for 0..n : i { y[i] = double(a[i]) * s; }
+        acc += i64(y[t % n]);
+        ++t;
+    }
+    return acc;
+}
+
+export function select_f64(double* x, double* y, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double th = double(t % 5);
+        for 0..n : i { y[i] = x[i] > th ? x[i] * 2.0 : x[i] + 1.0; }
+        acc += i64(y[t % n]);
+        ++t;
+    }
+    return acc;
+}
+
+export function cmul_aos(double* a, double* b, double* o, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double s = double(t % 3 + 1);
+        for 0..n : i {
+            i64 r = 2 * i;
+            double ar = a[r];
+            double ai = a[r + 1];
+            double br = b[r] * s;
+            double bi = b[r + 1] * s;
+            o[r] = ar * br - ai * bi;
+            o[r + 1] = ar * bi + ai * br;
+        }
+        acc += i64(o[2 * (t % n) + 1]);
+        ++t;
+    }
+    return acc;
+}

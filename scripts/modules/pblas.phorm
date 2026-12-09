@@ -1,0 +1,187 @@
+// pblas.phorm -- the parallel layer over blas's kernels: a gemm split across
+// actors, built to compose with callers that are themselves actors.
+//
+// pgemm(..., ways) is gemm's call with a `ways` at the end. It cuts the row-major problem's C
+// (gemm_problem: column-major is C^T) into column tiles and runs each as one ordinary serial
+// vgemm on the caller's memory, so the kernels stay single-threaded. Columns, never rows:
+// the kernel a product takes (packed, or the unpacked sup path) is chosen from the row count
+// and k, so a row tile could take another kernel and round differently; and never k, which
+// would reorder each element's sum. Tile boundaries fall on multiples of PGEMM_ALIGN columns,
+// a multiple of both microkernels' widths (f64 6 x 8, f32 6 x 16), so a tile's elements are
+// computed by the same code in the same order as in the whole call. The result is the serial
+// call's, bit for bit, whatever `ways` is and whoever computed which tile.
+//
+// CALLER RUNS. The tiles sit behind an atomic counter; the caller and `tiles - 1` helper
+// actors each claim the next tile until none is left, and the caller then waits only for the
+// tiles already claimed -- each running on some worker right now. When no worker is free the
+// caller computes every tile itself, so a busy pool makes a call serial and never deadlocks
+// it: A actors each asking for C ways share the one worker pool. A fork-join on wait_for_actor
+// would not compose: phorm_actor_wait blocks the worker's OS thread rather than parking the
+// fiber, so actors waiting on their tiles hold the workers the tiles need. The job is freed by
+// whichever participant leaves it last, so a helper scheduled after the call returned finds no
+// tile, never touches the caller's buffers, and exits.
+//
+// A call splits into at most `ways` tiles, fewer when C is narrow or the product small (each
+// tile at least PGEMM_MIN_TILE_FLOPS, and wider than blas's GEMM_NARROW columns, so that no tile
+// computes transposed when its whole call does not): the count is a function of the shape and
+// `ways` alone.
+// One tile is the serial call itself. The workspace is a tile's workspace per tile, tile
+// i packing into slice i; pgemm_work says how much, and a null `work` allocates it.
+import memory;    // alloc, free
+import atomic;    // atomic_fetch_add_at, atomic_fetch_sub_at, atomic_load_at
+import blas;
+
+// Tile widths are multiples of this many columns.
+export const i64 PGEMM_ALIGN = 16;
+// A tile does at least this many FLOPs (2 m n k), against a helper's spawn of a few microseconds.
+export const i64 PGEMM_MIN_TILE_FLOPS = 1048576;
+
+function round_up_to(i64 v, i64 m) -> i64 { return (v + m - 1) / m * m; }
+
+// The tile width a call of the row-major problem's n columns uses at `ways`, and with it the
+// tile count: ceil(n / width).
+function tile_width(i64 m, i64 n, i64 k, i64 ways) -> i64 {
+    if (ways <= 1 || m <= 0 || n <= 0 || k <= 0) { return n; }
+    const i64 by_flops = (2 * m * n * k) / PGEMM_MIN_TILE_FLOPS;
+    i64 t = ways;
+    if (by_flops < t) { t = by_flops; }
+    if (t <= 1) { return n; }
+    // wider than GEMM_NARROW, so a tile never takes gemm's transposed path its whole call does not
+    i64 per = (n + t - 1) / t;
+    if (per <= GEMM_NARROW) { per = GEMM_NARROW + 1; }
+    const i64 w = round_up_to(per, PGEMM_ALIGN);
+    return w < n ? w : n;
+}
+
+// The tiles pgemm splits this call into (1: it runs serially).
+export function pgemm_tiles(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, i64 ways) -> i64 {
+    const GemmProblem g = gemm_problem(layout, ta, tb, m, n);
+    const i64 w = tile_width(g.m, g.n, k, ways);
+    return w <= 0 ? 1 : (g.n + w - 1) / w;
+}
+
+function trans_of(bool t) -> Transpose { return t ? Transpose::Trans : Transpose::NoTrans; }
+
+// Elements of workspace pgemm needs for this call: one tile's per tile (the serial call's
+// when it does not split). `z` picks the precision, as vgemm_work's does.
+export function<T> pgemm_work(T z, Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, i64 ways) -> i64 {
+    const GemmProblem g = gemm_problem(layout, ta, tb, m, n);
+    const i64 w = tile_width(g.m, g.n, k, ways);
+    if (w <= 0 || w >= g.n) { return vgemm_work(z, layout, ta, tb, m, n, k); }
+    const i64 tiles = (g.n + w - 1) / w;
+    return tiles * vgemm_work(z, Layout::RowMajor, trans_of(g.ta), trans_of(g.tb), g.m, w, k);
+}
+
+// One call's shared state: the row-major problem, the tiles, and three counters reached only
+// through atomics -- the next tile to claim, the tiles finished, and the participants still
+// holding the job.
+struct<T> PgemmJob {
+    i64 next;
+    i64 done;
+    i64 refs;
+    i64 failed;      // a tile's call reported an error (it cannot, past pgemm's own checks)
+    i64 tiles;
+    i64 width;
+    bool ta;
+    bool tb;
+    i64 m;
+    i64 n;
+    i64 k;
+    T alpha;
+    const T* a;
+    i64 lda;
+    const T* b;
+    i64 ldb;
+    T beta;
+    T* c;
+    i64 ldc;
+    T* work;
+    i64 tile_work;
+}
+
+// Tile t: C's columns t * width .. of the row-major problem, op(B)'s same columns.
+function<T> run_tile(PgemmJob<T>* j, i64 t) -> void {
+    const i64 j0 = t * j.width;
+    const i64 w = j.n - j0 < j.width ? j.n - j0 : j.width;
+    const T* bt = j.tb ? j.b +@ j0 * j.ldb : j.b +@ j0;
+    const BlasResult r = vgemm(Layout::RowMajor, trans_of(j.ta), trans_of(j.tb), j.m, w, j.k, j.alpha, j.a, j.lda,
+                               bt, j.ldb, j.beta, j.c +@ j0, j.ldc, j.work +@ t * j.tile_work, j.tile_work);
+    if (r.tag != BlasResult::ok) { atomic_store_at(&j.failed, i64(1)); }
+}
+
+// Claim and run tiles until none is left.
+function<T> take_tiles(PgemmJob<T>* j) -> void {
+    while (true) {
+        const i64 t = atomic_fetch_add_at(&j.next, i64(1));
+        if (t >= j.tiles) { return; }
+        run_tile(j, t);
+        atomic_fetch_add_at(&j.done, i64(1));
+    }
+}
+
+// A participant leaves the job; the last one frees it.
+function<T> release(PgemmJob<T>* j) -> void {
+    if (atomic_fetch_sub_at(&j.refs, i64(1)) == 1) { free(j); }
+}
+
+actor pgemm_helper_d(PgemmJob<double>* j) {
+    take_tiles(j);
+    release(j);
+}
+actor pgemm_helper_s(PgemmJob<float>* j) {
+    take_tiles(j);
+    release(j);
+}
+function spawn_helper(PgemmJob<double>* j) -> void { spawn<64>(pgemm_helper_d, j); }
+function spawn_helper(PgemmJob<float>* j) -> void { spawn<64>(pgemm_helper_s, j); }
+
+// C = alpha op(A) op(B) + beta C, as vgemm, split into at most `ways` tiles across actors. The
+// arguments are checked for the whole call at gemm's positions, `work` / `lwork` at 15 / 16.
+export function<T> pgemm(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, T alpha, const T* a, i64 lda,
+                         const T* b, i64 ldb, T beta, T* c, i64 ldc, T* work, i64 lwork, i64 ways) -> BlasResult {
+    if (ways < 1) { return bad_argument(17, "ways < 1"); }
+    const BlasResult dims = gemm_dims_check(layout, ta, tb, m, n, k, lda, ldb, ldc, 9, 11, 14);
+    if (dims.tag != BlasResult::ok) { return dims; }
+    const GemmProblem g = gemm_problem(layout, ta, tb, m, n);
+    const i64 w = tile_width(g.m, g.n, k, ways);
+    if (w <= 0 || w >= g.n) {
+        return vgemm(layout, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, work, lwork);
+    }
+    const i64 tiles = (g.n + w - 1) / w;
+    const T z = T(0);
+    const i64 tile_work = vgemm_work(z, Layout::RowMajor, trans_of(g.ta), trans_of(g.tb), g.m, w, k);
+    if (work !=@ null && lwork < tiles * tile_work) { return bad_argument(16, "lwork below pgemm_work"); }
+    T* own = null;
+    if (work ==@ null) { own =@ T*(alloc(tiles * tile_work * i64(sizeof<T>()))); }
+    PgemmJob<T>* j = PgemmJob<T>*(alloc(i64(sizeof<PgemmJob<T> >())));
+    j.next = 0;
+    j.done = 0;
+    j.refs = tiles;            // the caller and tiles - 1 helpers
+    j.failed = 0;
+    j.tiles = tiles;
+    j.width = w;
+    j.ta = g.ta;
+    j.tb = g.tb;
+    j.m = g.m;
+    j.n = g.n;
+    j.k = k;
+    j.alpha = alpha;
+    j.a =@ layout == Layout::RowMajor ? a : b;
+    j.lda = layout == Layout::RowMajor ? lda : ldb;
+    j.b =@ layout == Layout::RowMajor ? b : a;
+    j.ldb = layout == Layout::RowMajor ? ldb : lda;
+    j.beta = beta;
+    j.c =@ c;
+    j.ldc = ldc;
+    j.work =@ work ==@ null ? own : work;
+    j.tile_work = tile_work;
+    for 1..tiles : h { spawn_helper(j); }
+    take_tiles(j);
+    // the tiles still running were claimed by helpers that are running them now
+    while (atomic_load_at(&j.done) < tiles) {}
+    const bool failed = atomic_load_at(&j.failed) != 0;
+    release(j);
+    if (own !=@ null) { free(own); }
+    if (failed) { return bad_argument(0, "pgemm: a tile's gemm reported an error"); }
+    return BlasResult::ok(0);
+}

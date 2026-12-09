@@ -1,0 +1,77 @@
+// Regression: a struct's own copy constructor and destructor, reached by actor code through a
+// container's push (copy) and the drop glue (destructor), are charged like any function the
+// actor calls. They were linked plain, "no version in its charging build" (uge's Journal copied
+// into an array by a table actor, json's JsonObject copied and dropped): their loops ran in the
+// actor with no preemption check.
+//
+// Each probe runs one long loop inside one of the two and reads its actor's preemptions.
+import string;
+import array;
+import testkit;
+import actor_lifecycle_charging_mod;
+
+i64 g_copy_preemptions = -1;
+i64 g_drop_preemptions = -1;
+i64 g_box_copy_preemptions = -1;
+i64 g_box_drop_preemptions = -1;
+
+// Through an enum's glue, served to the module's charging build (see the module's #assert).
+actor box_copy_probe(int n) {
+    Box[] all;
+    const Box one = Box::one(Spinner(4));
+    g_lc_copy_spin = n;
+    push(&all, one);
+    g_lc_copy_spin = 0;
+    g_box_copy_preemptions = i64(actor_preemption_count(self()));
+}
+
+actor box_drop_probe(int n) {
+    const i64 before = i64(actor_preemption_count(self()));
+    {
+        Box one = Box::one(Spinner(4));
+        g_lc_drop_spin = n;
+    }
+    g_lc_drop_spin = 0;
+    g_box_drop_preemptions = i64(actor_preemption_count(self())) - before;
+}
+
+actor copy_probe(int n) {
+    Spinner[] all;
+    const Spinner one = Spinner(4);
+    g_lc_copy_spin = n;
+    push(&all, one);   // the copy constructor, through Array's push
+    g_lc_copy_spin = 0;
+    g_copy_preemptions = i64(actor_preemption_count(self()));
+}
+
+actor drop_probe(int n) {
+    const i64 before = i64(actor_preemption_count(self()));
+    {
+        Spinner one = Spinner(4);
+        g_lc_drop_spin = n;
+    }   // the destructor, through the drop glue
+    g_lc_drop_spin = 0;
+    g_drop_preemptions = i64(actor_preemption_count(self())) - before;
+}
+
+function main() -> int {
+    const int n = 2000000;
+    actor<copy_probe>* c = spawn(copy_probe, n);
+    while (alive(c)) { }
+    actor<drop_probe>* d = spawn(drop_probe, n);
+    while (alive(d)) { }
+    actor<box_copy_probe>* bc = spawn(box_copy_probe, n);
+    while (alive(bc)) { }
+    actor<box_drop_probe>* bd = spawn(box_drop_probe, n);
+    while (alive(bd)) { }
+    int rc = 0;
+    rc += ok(`a payload's copy constructor, through an enum's copy glue in an actor, preempts ({g_box_copy_preemptions} times)`,
+             g_box_copy_preemptions > 0);
+    rc += ok(`a payload's destructor, through an enum's drop glue in an actor, preempts ({g_box_drop_preemptions} times)`,
+             g_box_drop_preemptions > 0);
+    rc += ok(`a copy constructor's loop, reached through push in an actor, preempts ({g_copy_preemptions} times)`,
+             g_copy_preemptions > 0);
+    rc += ok(`a destructor's loop, reached through the drop glue in an actor, preempts ({g_drop_preemptions} times)`,
+             g_drop_preemptions > 0);
+    return rc;
+}

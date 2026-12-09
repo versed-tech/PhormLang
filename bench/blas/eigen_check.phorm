@@ -1,0 +1,662 @@
+// bench/blas/eigen_check.phorm -- eigen's SVD against LAPACK in the same process:
+// LAPACKE_?gesvj, and LAPACKE_?gesvd as an algorithm-independent
+// second opinion, from the pinned OpenBLAS (bench/blas/openblas.phorm).
+//
+// Per case (random m x n, both layouts, f64 and f32, n from 1 to 400):
+//   * each singular value within c n eps sigma_max of LAPACK's (?gesvj and ?gesvd);
+//   * each right singular vector whose value is separated from its neighbours by more than
+//     sqrt(eps) sigma_max equal to LAPACK's up to sign: | |v_i . v'_i| - 1 | within a bound
+//     that grows as the gap shrinks (the vectors of close values are not determined).
+// Exit 0 when every case agrees; a failure prints the case and the worst difference.
+//
+// Run: PHORM_MODULES_PATH="scripts/modules;bench/blas" PHORM_JIT=1 phorm -O2 bench/blas/eigen_check.phorm
+import std;
+import rng;
+import blas;
+import eigen;
+import householder;    // ?geqrf / ?gelqf and their Q
+import lapack_aux;     // VecView
+import bidiag;         // ?bdsqr, lasdq, ?bdsdc
+import svd;            // ?gesdd
+import linop;          // the operator Lanczos takes
+import blas_testkit;   // absd, DenseSym
+import openblas;
+
+function maxd(double a, double b) -> double { return a > b ? a : b; }
+
+struct Run {
+    double[] sva;
+    double[] v;      // n x n, column-major in double
+    int info;
+}
+
+function ours(const double* a0, Layout l, i64 m, i64 n, i64 lda) -> Run {
+    Run r;
+    double[] a;
+    for 0..lda * (l == Layout::ColMajor ? n : m) : i { push(a, a0[i]); }
+    for 0..n : i { push(r.sva, 0.0); }
+    for 0..n * n : i { push(r.v, 0.0); }
+    double[] w;
+    for 0..gesvj_work_size(m, n) : i { push(w, 0.0); }
+    BlasResult res = dgesvj(l, SvdA::General, SvdU::Vectors, SvdV::Vectors, m, n, &a[0], lda, &r.sva[0], 0, &r.v[0],
+                            n, &w[0], i64(len(w)));
+    r.info = res.tag == BlasResult::ok ? 0 : 1;
+    for 0..n : k { r.sva[k] = r.sva[k] * w[0]; }
+    if (l == Layout::RowMajor) { r.v = transposed(&r.v[0], n); }
+    return r;
+}
+function ours_f(const double* a0, Layout l, i64 m, i64 n, i64 lda) -> Run {
+    Run r;
+    float[] a;
+    for 0..lda * (l == Layout::ColMajor ? n : m) : i { push(a, float(a0[i])); }
+    float[] s;
+    float[] v;
+    for 0..n : i { push(s, float(0)); }
+    for 0..n * n : i { push(v, float(0)); }
+    float[] w;
+    for 0..gesvj_work_size(m, n) : i { push(w, float(0)); }
+    BlasResult res = sgesvj(l, SvdA::General, SvdU::Vectors, SvdV::Vectors, m, n, &a[0], lda, &s[0], 0, &v[0], n,
+                            &w[0], i64(len(w)));
+    r.info = res.tag == BlasResult::ok ? 0 : 1;
+    for 0..n : k { push(r.sva, double(s[k]) * double(w[0])); }
+    for 0..n * n : i { push(r.v, double(v[i])); }
+    if (l == Layout::RowMajor) { r.v = transposed(&r.v[0], n); }
+    return r;
+}
+function lapack_gesvj(const double* a0, Layout l, i64 m, i64 n, i64 lda) -> Run {
+    Run r;
+    double[] a;
+    for 0..lda * (l == Layout::ColMajor ? n : m) : i { push(a, a0[i]); }
+    for 0..n : i { push(r.sva, 0.0); }
+    for 0..n * n : i { push(r.v, 0.0); }
+    double<6> stat;
+    const int code = l == Layout::ColMajor ? LAPACK_COL_MAJOR : LAPACK_ROW_MAJOR;
+    r.info = LAPACKE_dgesvj(code, 'G', 'U', 'V', int(m), int(n), &a[0], int(lda), &r.sva[0], 0, &r.v[0], int(n),
+                            &stat[0]);
+    for 0..n : k { r.sva[k] = r.sva[k] * stat[0]; }
+    if (l == Layout::RowMajor) { r.v = transposed(&r.v[0], n); }
+    return r;
+}
+function lapack_gesvd(const double* a0, Layout l, i64 m, i64 n, i64 lda) -> Run {
+    Run r;
+    double[] a;
+    for 0..lda * (l == Layout::ColMajor ? n : m) : i { push(a, a0[i]); }
+    for 0..n : i { push(r.sva, 0.0); }
+    double[] vt;
+    for 0..n * n : i { push(vt, 0.0); }
+    double<1> u;
+    double[] superb;
+    for 0..n + 1 : i { push(superb, 0.0); }
+    const int code = l == Layout::ColMajor ? LAPACK_COL_MAJOR : LAPACK_ROW_MAJOR;
+    r.info = LAPACKE_dgesvd(code, 'N', 'A', int(m), int(n), &a[0], int(lda), &r.sva[0], &u[0], 1, &vt[0], int(n),
+                            &superb[0]);
+    // VT's rows are V's columns: column-major V = VT^T in column-major storage, and a
+    // row-major VT's storage already reads as column-major V.
+    if (l == Layout::ColMajor) {
+        r.v = transposed(&vt[0], n);
+    } else {
+        r.v = vt;
+    }
+    return r;
+}
+function transposed(const double* p, i64 n) -> double[] {
+    double[] t;
+    for 0..n * n : i { push(t, 0.0); }
+    for 0..n : i { for 0..n : j { t[j * n + i] = p[i * n + j]; } }
+    return t;
+}
+
+// How `got` agrees with `want`, values in `sva` (sorted either way: singular values descend,
+// eigenvalues ascend) and vectors in `v`: the worst value difference relative to the largest
+// magnitude, and the worst | |v.v'| - 1 | over vectors whose values are separated from their
+// neighbours by more than sqrt(eps) of it, scaled by that gap.
+function compare(Run* got, Run* want, i64 n, double eps, double* dval, double* dvec) -> void {
+    const double smax = maxd(maxd(absd(want.sva[0]), absd(want.sva[n - 1])), 1e-300);
+    *dval = 0.0;
+    *dvec = 0.0;
+    for 0..n : k {
+        *dval = maxd(*dval, absd(got.sva[k] - want.sva[k]) / smax);
+        double gap = 1e300;
+        if (k > 0) { gap = absd(want.sva[k - 1] - want.sva[k]); }
+        if (k + 1 < n) { gap = gap < absd(want.sva[k] - want.sva[k + 1]) ? gap : absd(want.sva[k] - want.sva[k + 1]); }
+        if (gap <= sqrt(eps) * smax) { continue; }
+        double d = 0.0;
+        for 0..n : i { d += got.v[k * n + i] * want.v[k * n + i]; }
+        *dvec = maxd(*dvec, absd(absd(d) - 1.0) * (gap / smax));
+    }
+}
+
+// ---- the symmetric eigensolvers ----------------------------------------------------
+
+// A random symmetric tridiagonal's eigenpairs: ours (dsteqr, Identity) and LAPACK's
+// (LAPACKE_dsteqr, 'I'), the vectors as columns of a column-major n x n in `v`.
+function tridiagonal_pair(Rng* g, Layout l, i64 n, Run* me, Run* lp) -> void {
+    double[] d;
+    double[] e;
+    for 0..n : i { push(d, next_double(g) - 0.5); }
+    for 0..n : i { push(e, i + 1 < n ? next_double(g) - 0.5 : 0.0); }
+    me.sva = d;
+    lp.sva = d;
+    double[] e2 = e;
+    for 0..n * n : i {
+        push(me.v, 0.0);
+        push(lp.v, 0.0);
+    }
+    double[] w;
+    for 0..steqr_work_size(CompZ::Identity, n) : i { push(w, 0.0); }
+    BlasResult r = dsteqr(l, CompZ::Identity, n, &me.sva[0], &e[0], &me.v[0], n, &w[0], i64(len(w)));
+    me.info = r.tag == BlasResult::ok ? 0 : 1;
+    const int code = l == Layout::ColMajor ? LAPACK_COL_MAJOR : LAPACK_ROW_MAJOR;
+    lp.info = LAPACKE_dsteqr(code, 'I', int(n), &lp.sva[0], &e2[0], &lp.v[0], int(n));
+    if (l == Layout::RowMajor) {
+        me.v = transposed(&me.v[0], n);
+        lp.v = transposed(&lp.v[0], n);
+    }
+}
+
+// A random dense symmetric matrix's eigenpairs: ours by n steps of Lanczos (full
+// reorthogonalization, so the Krylov space is the whole space and the Ritz pairs are the
+// eigenpairs), LAPACK's by LAPACKE_dsyev ('V', 'U'). `me.info` is the steps Lanczos took, or -1.
+function lanczos_pair(Rng* g, i64 n, Run* me, Run* lp) -> void {
+    DenseSym m;
+    m.n = n;
+    for 0..n * n : i { push(m.a, 0.0); }
+    for 0..n : j {
+        for 0..j + 1 : i {
+            const double v = next_double(g) - 0.5;
+            m.a[j * n + i] = v;
+            m.a[i * n + j] = v;
+        }
+    }
+    LinOpD op = dense_sym_op(&m);
+    double[] v0;
+    double[] bound;
+    for 0..n : i {
+        push(v0, next_double(g) - 0.5);
+        push(me.sva, 0.0);
+        push(bound, 0.0);
+    }
+    for 0..n * n : i { push(me.v, 0.0); }
+    BlasResult r = dlanczos(op, &v0[0], n, &me.sva[0], &bound[0], &me.v[0], n, null, 0);
+    me.info = r.tag == BlasResult::ok ? r.ok : -1;
+    lp.v = m.a;
+    for 0..n : i { push(lp.sva, 0.0); }
+    lp.info = LAPACKE_dsyev(LAPACK_COL_MAJOR, 'V', 'U', int(n), &lp.v[0], int(n), &lp.sva[0]);
+}
+
+function spectral_checks(Rng* g, double ed, int* cases) -> int {
+    int fails = 0;
+    i64[] ns = [1, 2, 5, 17, 64, 200, 400];
+    for 0..len(ns) : c {
+        const i64 n = ns[c];
+        const double bound = 32.0 * double(n + 2) * ed;
+        for 0..2 : li {
+            const Layout l = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+            Run me;
+            Run lp;
+            tridiagonal_pair(g, l, n, &me, &lp);
+            double dv = 0.0;
+            double dw = 0.0;
+            compare(&me, &lp, n, ed, &dv, &dw);
+            if (me.info != 0 || lp.info != 0 || dv > bound || dw > bound) {
+                print(`[FAIL] dsteqr vs LAPACKE_dsteqr {n} {li == 0 ? "col" : "row"}: info {me.info}/{lp.info} values {dv} vectors {dw}`);
+                fails += 1;
+            }
+            *cases += 1;
+        }
+        if (n > 150) { continue; }   // Lanczos to n steps is O(n^3) through gemv
+        Run me;
+        Run lp;
+        lanczos_pair(g, n, &me, &lp);
+        double dv = 0.0;
+        double dw = 0.0;
+        compare(&me, &lp, n, ed, &dv, &dw);
+        if (me.info != int(n) || lp.info != 0 || dv > bound || dw > bound) {
+            print(`[FAIL] dlanczos vs LAPACKE_dsyev {n}: steps {me.info}, info {lp.info} values {dv} vectors {dw}`);
+            fails += 1;
+        }
+        *cases += 1;
+    }
+    return fails;
+}
+
+// ---- the Householder layer ---------------------------------------------------------
+
+// The largest |x_i - y_i| over n elements.
+function maxdiff_n(const double* x, const double* y, i64 n) -> double {
+    double d = 0.0;
+    for 0..n : i { d = maxd(d, absd(x[i] - y[i])); }
+    return d;
+}
+
+// A random r x c matrix in [-1/2, 1/2) twice, `a` for ours and `b` for LAPACKE's, stored by a
+// layout with its leading dimension one past the stored row or column; `code` is LAPACKE's name
+// for the layout.
+struct MatPair {
+    double[] a;
+    double[] b;
+    i64 ld;
+    i64 size;
+    bool row;
+    int code;
+}
+function MatPair(Rng* g, Layout l, i64 r, i64 c) -> MatPair {
+    MatPair p;
+    p.row = l == Layout::RowMajor;
+    p.code = p.row ? LAPACK_ROW_MAJOR : LAPACK_COL_MAJOR;
+    p.ld = (p.row ? c : r) + 1;
+    p.size = p.ld * (p.row ? r : c);
+    for 0..p.size : i { push(p.a, next_double(g) - 0.5); }
+    p.b = p.a;
+    return p;
+}
+
+// One QR (lq false) or LQ case against LAPACKE: the factored A and tau, Q's k columns / rows
+// (?orgqr / ?orglq), and Q^T C from the left (?ormqr / ?ormlq), each within c (m + n) eps |A|
+// elementwise. The same algorithm with the same block sizes, so the factors agree to rounding.
+function householder_case(Rng* g, bool lq, Layout l, i64 m, i64 n, double ed, int* cases) -> int {
+    int fails = 0;
+    const i64 k = m < n ? m : n;
+    MatPair ap = MatPair(g, l, m, n);
+    double[] tau;
+    double[] taub;
+    resize(tau, size_t(k + 1));
+    resize(taub, size_t(k + 1));
+    const BlasResult rf = lq ? dgelqf(l, m, n, &ap.a[0], ap.ld, &tau[0], null, 0) : dgeqrf(l, m, n, &ap.a[0], ap.ld, &tau[0], null, 0);
+    const int info = lq ? LAPACKE_dgelqf(ap.code, int(m), int(n), &ap.b[0], int(ap.ld), &taub[0])
+                        : LAPACKE_dgeqrf(ap.code, int(m), int(n), &ap.b[0], int(ap.ld), &taub[0]);
+    const double bound = 8.0 * double(m + n + 2) * ed;   // |a0| <= 1/2 elementwise
+    const string tag = `{lq ? "LQ" : "QR"} {m}x{n} {ap.row ? "row" : "col"}`;
+    const double dfac = maxdiff_n(&ap.a[0], &ap.b[0], ap.size);
+    const double dtau = maxdiff_n(&tau[0], &taub[0], k);
+    if (rf.tag != BlasResult::ok || info != 0 || dfac > bound * double(m + n) || dtau > bound) {
+        print(`[FAIL] {lq ? "dgelqf" : "dgeqrf"} vs LAPACKE {tag}: info {info} factors {dfac} tau {dtau} (bound {bound})`);
+        fails += 1;
+    }
+    // Q's k columns (QR) or rows (LQ), over a copy of each run's own reflectors
+    const i64 qr_ = lq ? k : m;
+    const i64 qc = lq ? n : k;
+    if (qr_ > 0 && qc > 0) {
+        const i64 ldq = (ap.row ? qc : qr_) + 1;
+        const i64 qsz = ldq * (ap.row ? qr_ : qc);
+        double[] q;
+        double[] qb;
+        resize(q, size_t(qsz));
+        resize(qb, size_t(qsz));
+        for 0..qr_ : i {
+            for 0..qc : j {
+                const i64 src = ap.row ? i * ap.ld + j : i + j * ap.ld;
+                const i64 dst = ap.row ? i * ldq + j : i + j * ldq;
+                q[dst] = ap.a[src];
+                qb[dst] = ap.b[src];
+            }
+        }
+        const BlasResult rq = lq ? dorglq(l, qr_, qc, k, &q[0], ldq, &tau[0], null, 0) : dorgqr(l, qr_, qc, k, &q[0], ldq, &tau[0], null, 0);
+        const int iq = lq ? LAPACKE_dorglq(ap.code, int(qr_), int(qc), int(k), &qb[0], int(ldq), &taub[0])
+                          : LAPACKE_dorgqr(ap.code, int(qr_), int(qc), int(k), &qb[0], int(ldq), &taub[0]);
+        const double dq = maxdiff_n(&q[0], &qb[0], qsz);
+        if (rq.tag != BlasResult::ok || iq != 0 || dq > bound) {
+            print(`[FAIL] {lq ? "dorglq" : "dorgqr"} vs LAPACKE {tag}: info {iq} Q {dq} (bound {bound})`);
+            fails += 1;
+        }
+    }
+    // Q^T C from the left, C (Q's order) x 5
+    const i64 nq = lq ? n : m;
+    if (nq > 0) {
+        MatPair cp = MatPair(g, l, nq, 5);
+        const BlasResult ro = lq ? dormlq(l, Side::Left, Transpose::Trans, nq, 5, k, &ap.a[0], ap.ld, &tau[0], &cp.a[0], cp.ld, null, 0)
+                                 : dormqr(l, Side::Left, Transpose::Trans, nq, 5, k, &ap.a[0], ap.ld, &tau[0], &cp.a[0], cp.ld, null, 0);
+        const int io = lq ? LAPACKE_dormlq(ap.code, 'L', 'T', int(nq), 5, int(k), &ap.b[0], int(ap.ld), &taub[0], &cp.b[0], int(cp.ld))
+                          : LAPACKE_dormqr(ap.code, 'L', 'T', int(nq), 5, int(k), &ap.b[0], int(ap.ld), &taub[0], &cp.b[0], int(cp.ld));
+        const double dc = maxdiff_n(&cp.a[0], &cp.b[0], cp.size);
+        if (ro.tag != BlasResult::ok || io != 0 || dc > bound * double(nq)) {
+            print(`[FAIL] {lq ? "dormlq" : "dormqr"} vs LAPACKE {tag}: info {io} C {dc} (bound {bound})`);
+            fails += 1;
+        }
+    }
+    *cases += 3;
+    return fails;
+}
+
+// One bidiagonal reduction against LAPACKE: the reduced A, d, e, tauq and taup, then Q^T C
+// and P^T C from the left by ?ormbr, C the factor's order x 5, over each run's own reflectors.
+function bidiag_case(Rng* g, Layout l, i64 m, i64 n, double ed, int* cases) -> int {
+    int fails = 0;
+    MatPair ap = MatPair(g, l, m, n);
+    const i64 k = m < n ? m : n;
+    // d, e, tauq, taup for ours, then the same four for LAPACKE's, k + 1 each
+    const i64 w = k + 1;
+    double[] out;
+    resize(out, size_t(8 * w));
+    double* d = &out[0];
+    double* e = &out[w];
+    double* tq = &out[2 * w];
+    double* tp = &out[3 * w];
+    double* db = &out[4 * w];
+    double* eb = &out[5 * w];
+    double* tqb = &out[6 * w];
+    double* tpb = &out[7 * w];
+    const BlasResult rb = dgebrd(l, m, n, &ap.a[0], ap.ld, d, e, tq, tp, null, 0);
+    const int info = LAPACKE_dgebrd(ap.code, int(m), int(n), &ap.b[0], int(ap.ld), db, eb, tqb, tpb);
+    const double bound = 8.0 * double(m + n + 2) * ed;
+    const string tag = `{m}x{n} {ap.row ? "row" : "col"}`;
+    const double dfac = maxdiff_n(&ap.a[0], &ap.b[0], ap.size);
+    const double dd = maxdiff_n(d, db, k);
+    const double de = maxdiff_n(e, eb, k > 0 ? k - 1 : 0);
+    const double dtau = maxd(maxdiff_n(tq, tqb, k), maxdiff_n(tp, tpb, k));
+    // Every output here, tau included, is a forward quantity that summation order moves by up to
+    // (m + n) times the QR bound: LAPACK's own blocked ?gebrd and its ?gebd2 differ by 2.5e-12 in
+    // tau at 129 x 140, ours and LAPACKE's blocked by 8e-13 at most.
+    const double fwd = bound * double(m + n);
+    if (rb.tag != BlasResult::ok || info != 0 || dfac > fwd || dd > fwd || de > fwd || dtau > fwd) {
+        print(`[FAIL] dgebrd vs LAPACKE {tag}: info {info} factors {dfac} d {dd} e {de} tau {dtau} (bound {bound})`);
+        fails += 1;
+    }
+    for 0..2 : vi {
+        const bool p = vi == 1;
+        const i64 nq = p ? n : m;
+        const i64 kk = p ? m : n;
+        if (nq == 0) { continue; }
+        MatPair cp = MatPair(g, l, nq, 5);
+        const BlasResult ro = dormbr(l, p ? BrVect::P : BrVect::Q, Side::Left, Transpose::Trans, nq, 5, kk, &ap.a[0], ap.ld,
+                                     p ? tp : tq, &cp.a[0], cp.ld, null, 0);
+        const int io = LAPACKE_dormbr(ap.code, p ? 'P' : 'Q', 'L', 'T', int(nq), 5, int(kk), &ap.b[0], int(ap.ld),
+                                      p ? tpb : tqb, &cp.b[0], int(cp.ld));
+        const double dc = maxdiff_n(&cp.a[0], &cp.b[0], cp.size);
+        if (ro.tag != BlasResult::ok || io != 0 || dc > bound * double(nq)) {
+            print(`[FAIL] dormbr {p ? "P" : "Q"} vs LAPACKE {tag}: info {io} C {dc} (bound {bound})`);
+            fails += 1;
+        }
+    }
+    *cases += 3;
+    return fails;
+}
+
+// ---- the bidiagonal SVD ---------------------------------------------------------------
+
+// The n x n identity, leading dimension ld (either layout).
+function eye(i64 n, i64 ld) -> double[] {
+    double[] z;
+    resize(z, size_t(maxv(ld * n, i64(1))));
+    for 0..n : i { z[i * ld + i] = 1.0; }
+    return z;
+}
+
+// The largest |x_k - s_k y_k| over singular triplet k: U's column k, VT's row k and C's row k
+// (n x n, n x n, n x ncc in `l`), s_k the sign making U's columns agree. A singular vector is defined
+// up to sign, and which sign comes out depends on rounding: with the default fp-contract the
+// iteration can take a different (equally valid) path from LAPACK's unfused Fortran, and the two
+// agree to the bit with fp-contract=0.
+function svd_vec_diff(Layout l, i64 n, const double* u, const double* ub, const double* vt, const double* vtb, i64 ld,
+                      const double* c, const double* cb, i64 ldc, i64 ncc) -> double {
+    double d = 0.0;
+    for 0..n : k {
+        double dot = 0.0;
+        for 0..n : i { dot += u[mat_ix(l, ld, i, k)] * ub[mat_ix(l, ld, i, k)]; }
+        const double s = dot < 0.0 ? -1.0 : 1.0;
+        for 0..n : i {
+            d = maxd(d, absd(u[mat_ix(l, ld, i, k)] - s * ub[mat_ix(l, ld, i, k)]));
+            d = maxd(d, absd(vt[mat_ix(l, ld, k, i)] - s * vtb[mat_ix(l, ld, k, i)]));
+        }
+        for 0..ncc : j { d = maxd(d, absd(c[mat_ix(l, ldc, k, j)] - s * cb[mat_ix(l, ldc, k, j)])); }
+    }
+    return d;
+}
+
+// One ?bdsqr case against LAPACKE_dbdsqr: d, e random, VT = U = I, C random n x 3; the values and
+// all three vector sets, the vectors up to each triplet's sign.
+function bdsqr_check(Rng* g, Layout l, bool lower, i64 n, double ed, int* cases) -> int {
+    MatPair dp = MatPair(g, Layout::ColMajor, n, 1);
+    MatPair ep = MatPair(g, Layout::ColMajor, n, 1);
+    MatPair cp = MatPair(g, l, n, 3);
+    const i64 ld = n + 1;
+    double[] u = eye(n, ld);
+    double[] ub = u;
+    double[] vt = u;
+    double[] vtb = u;
+    const BlasResult r = dbdsqr(l, lower ? Uplo::Lower : Uplo::Upper, n, n, n, 3, &dp.a[0], &ep.a[0], &vt[0], ld, &u[0],
+                                ld, &cp.a[0], cp.ld, null, 0);
+    const int info = LAPACKE_dbdsqr(cp.code, lower ? 'L' : 'U', int(n), int(n), int(n), 3, &dp.b[0], &ep.b[0], &vtb[0],
+                                    int(ld), &ub[0], int(ld), &cp.b[0], int(cp.ld));
+    const double bound = 32.0 * double(n + 2) * ed;
+    const double dd = maxdiff_n(&dp.a[0], &dp.b[0], n);
+    const double dvec = svd_vec_diff(l, n, &u[0], &ub[0], &vt[0], &vtb[0], ld, &cp.a[0], &cp.b[0], cp.ld, 3);
+    *cases += 1;
+    if (r.tag != BlasResult::ok || info != 0 || dd > bound || dvec > bound * double(n)) {
+        print(`[FAIL] dbdsqr vs LAPACKE {lower ? "lower" : "upper"} {n} {cp.row ? "row" : "col"}: info {info} d {dd} vectors {dvec} (bound {bound})`);
+        return 1;
+    }
+    return 0;
+}
+
+// One ?bdsdc case against LAPACKE_dbdsdc: d, e random; the values, and with `vectors` (COMPQ 'I')
+// U and VT up to each triplet's sign. n above 25 runs the divide and conquer tree, not one leaf.
+function bdsdc_check(Rng* g, Layout l, bool lower, bool vectors, i64 n, double ed, int* cases) -> int {
+    MatPair dp = MatPair(g, Layout::ColMajor, n, 1);
+    MatPair ep = MatPair(g, Layout::ColMajor, n, 1);   // n - 1 used
+    const i64 ld = n + 1;
+    double[] u = eye(n, ld);
+    double[] ub = u;
+    double[] vt = u;
+    double[] vtb = u;
+    const Uplo uplo = lower ? Uplo::Lower : Uplo::Upper;
+    const BlasResult r = dbdsdc(l, uplo, vectors, n, &dp.a[0], &ep.a[0], &u[0], ld, &vt[0], ld, null, 0, null);
+    double q = 0.0;
+    int iq = 0;
+    const int code = l == Layout::RowMajor ? LAPACK_ROW_MAJOR : LAPACK_COL_MAJOR;
+    const int info = LAPACKE_dbdsdc(code, lower ? 'L' : 'U', vectors ? 'I' : 'N', int(n), &dp.b[0], &ep.b[0], &ub[0],
+                                    int(ld), &vtb[0], int(ld), &q, &iq);
+    const double bound = 32.0 * double(n + 2) * ed;
+    const double dd = maxdiff_n(&dp.a[0], &dp.b[0], n);
+    const double dvec = vectors ? svd_vec_diff(l, n, &u[0], &ub[0], &vt[0], &vtb[0], ld, &u[0], &ub[0], ld, 0) : 0.0;
+    *cases += 1;
+    if (r.tag != BlasResult::ok || info != 0 || dd > bound || dvec > bound * double(n)) {
+        print(`[FAIL] dbdsdc vs LAPACKE {lower ? "lower" : "upper"} {vectors ? "I" : "N"} {n} {l == Layout::RowMajor ? "row" : "col"}: info {info} d {dd} vectors {dvec} (bound {bound})`);
+        return 1;
+    }
+    return 0;
+}
+
+// One lasdq case against LAPACK's dlasdq_ (column-major): an n x (n + sqre) upper or
+// (n + sqre) x n lower bidiagonal, U and VT square identities of the row and column counts.
+function lasdq_check(Rng* g, bool lower, i64 sqre, i64 n, double ed, int* cases) -> int {
+    const i64 r = lower ? n + sqre : n;
+    const i64 c = lower ? n : n + sqre;
+    MatPair dp = MatPair(g, Layout::ColMajor, n, 1);
+    MatPair ep = MatPair(g, Layout::ColMajor, n, 1);   // n - 1 + sqre used
+    double[] u = eye(r, r);
+    double[] ub = u;
+    double[] vt = eye(c, c);
+    double[] vtb = vt;
+    double[] work;
+    resize(work, size_t(4 * n + 4));
+    SvdVecs<double> v = SvdVecs(VecView(&vt[0], true, c), c, VecView(&u[0], false, r), r, VecView(&vt[0], true, c), 0);
+    const i64 info = lasdq(lower, sqre, n, &dp.a[0], &ep.a[0], v, &work[0]);
+    const int isq = int(sqre);
+    const int in_ = int(n);
+    const int ic = int(c);
+    const int ir = int(r);
+    const int zero = 0;
+    const int one = 1;
+    int infob = 0;
+    dlasdq_(lower ? "L" : "U", &isq, &in_, &ic, &ir, &zero, &dp.b[0], &ep.b[0], &vtb[0], &ic, &ub[0], &ir, &work[0], &one,
+            &work[0], &infob, 1);
+    const double bound = 32.0 * double(n + 2) * ed;
+    const double dd = maxdiff_n(&dp.a[0], &dp.b[0], n);
+    const double du = maxdiff_n(&u[0], &ub[0], r * r);
+    const double dv = maxdiff_n(&vt[0], &vtb[0], c * c);
+    *cases += 1;
+    if (info != 0 || infob != 0 || dd > bound || du > bound * double(n) || dv > bound * double(n)) {
+        print(`[FAIL] lasdq vs dlasdq_ {lower ? "lower" : "upper"} sqre {sqre} {n}: info {info}/{infob} d {dd} U {du} VT {dv} (bound {bound})`);
+        return 1;
+    }
+    return 0;
+}
+
+function bidiag_checks(Rng* g, double ed, int* cases) -> int {
+    int fails = 0;
+    i64[] ns = [1, 2, 5, 17, 40, 100, 300];
+    for ns : n {
+        for 0..2 : li {
+            const Layout l = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+            fails += bdsqr_check(g, l, false, n, ed, cases);
+            fails += bdsqr_check(g, l, true, n, ed, cases);
+        }
+    }
+    i64[] ln = [1, 2, 5, 25];
+    for ln : n {
+        for 0..4 : shape { fails += lasdq_check(g, (shape & 1) != 0, i64(shape >> 1), n, ed, cases); }
+    }
+    i64[] dn = [1, 2, 5, 25, 26, 40, 100, 300];
+    for dn : n {
+        for 0..8 : shape {
+            const Layout l = (shape & 1) == 0 ? Layout::ColMajor : Layout::RowMajor;
+            fails += bdsdc_check(g, l, (shape & 2) != 0, (shape & 4) != 0, n, ed, cases);
+        }
+    }
+    return fails;
+}
+
+// ---- the general SVD by divide and conquer --------------------------------------------
+
+// One ?gesdd case against LAPACKE_dgesdd on the same m x n matrix and the same JOBZ: the values
+// within c (m + n) eps of the largest, and the first min(m, n) vector pairs -- U's columns, VT's
+// rows -- up to sign, gap-weighted as `compare` is, with U's and VT's signs flipping together.
+// The shapes reach every ported path: QR first past MNTHR = 11/6 n (paths 1 / 3 / 4), A itself
+// short of it (path 5), and their LQ mirrors for a wide A (1t / 3t / 4t / 5t).
+function gesdd_case(Rng* g, Layout l, SvdJobz jobz, i64 m, i64 n, double ed, int* cases) -> int {
+    const i64 k = minv(m, n);
+    const bool vectors = jobz != SvdJobz::None;
+    const i64 ucols = jobz == SvdJobz::All ? m : k;
+    const i64 vtrows = jobz == SvdJobz::All ? n : k;
+    MatPair ap = MatPair(g, l, m, n);
+    MatPair up = MatPair(g, l, vectors ? m : 1, vectors ? ucols : 1);
+    MatPair vp = MatPair(g, l, vectors ? vtrows : 1, vectors ? n : 1);
+    double[] s;
+    resize(s, size_t(maxv(k, i64(1))));
+    double[] sb = s;
+    const BlasResult r = dgesdd(l, jobz, m, n, &ap.a[0], ap.ld, &s[0], &up.a[0], up.ld, &vp.a[0], vp.ld, null, 0, null);
+    const char jz = jobz == SvdJobz::All ? 'A' : (jobz == SvdJobz::Some ? 'S' : (jobz == SvdJobz::Overwrite ? 'O' : 'N'));
+    const int info = LAPACKE_dgesdd(ap.code, jz, int(m), int(n), &ap.b[0], int(ap.ld), &sb[0], &up.b[0], int(up.ld),
+                                    &vp.b[0], int(vp.ld));
+    // Overwrite: the set over A (U for m >= n, else VT) is read from A's pair
+    const bool uOnA = jobz == SvdJobz::Overwrite && m >= n;
+    const bool vOnA = jobz == SvdJobz::Overwrite && m < n;
+    const double* ua = uOnA ? &ap.a[0] : &up.a[0];
+    const double* ub = uOnA ? &ap.b[0] : &up.b[0];
+    const i64 ldu = uOnA ? ap.ld : up.ld;
+    const double* va = vOnA ? &ap.a[0] : &vp.a[0];
+    const double* vb = vOnA ? &ap.b[0] : &vp.b[0];
+    const i64 ldv = vOnA ? ap.ld : vp.ld;
+    const double smax = maxd(sb[0], 1e-300);
+    double dval = 0.0;
+    for 0..k : i { dval = maxd(dval, absd(s[i] - sb[i]) / smax); }
+    double dvec = 0.0;
+    bool paired = true;
+    if (vectors) {
+        for 0..k : p {
+            double gap = 1e300;
+            if (p > 0) { gap = absd(sb[p - 1] - sb[p]); }
+            if (p + 1 < k) { gap = minv(gap, absd(sb[p] - sb[p + 1])); }
+            if (gap <= sqrt(ed) * smax) { continue; }
+            double du = 0.0;
+            for 0..m : i { du += ua[mat_ix(l, ldu, i, p)] * ub[mat_ix(l, ldu, i, p)]; }
+            double dv = 0.0;
+            for 0..n : j { dv += va[mat_ix(l, ldv, p, j)] * vb[mat_ix(l, ldv, p, j)]; }
+            dvec = maxd(dvec, maxd(absd(absd(du) - 1.0), absd(absd(dv) - 1.0)) * (gap / smax));
+            paired = paired && (du < 0.0) == (dv < 0.0);
+        }
+    }
+    const double bound = 32.0 * double(m + n + 2) * ed;
+    *cases += 1;
+    if (r.tag != BlasResult::ok || info != 0 || dval > bound || dvec > bound || !paired) {
+        print(`[FAIL] dgesdd vs LAPACKE {m}x{n} {jz} {l == Layout::RowMajor ? "row" : "col"}: info {info} values {dval} vectors {dvec} paired {paired} (bound {bound})`);
+        return 1;
+    }
+    return 0;
+}
+
+function gesdd_checks(Rng* g, double ed, int* cases) -> int {
+    int fails = 0;
+    // m x n: every path for a tall A (11/6 n the crossover), and the mirrors for a wide one
+    i64[] ms = [1, 3, 5, 17, 40, 30, 25, 20, 100, 200, 100, 300, 64, 129];
+    i64[] ns = [1, 5, 3, 17, 20, 25, 30, 40, 60, 100, 200, 128, 300, 140];
+    for 0..len(ms) : c {
+        for 0..2 : li {
+            const Layout l = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+            fails += gesdd_case(g, l, SvdJobz::All, ms[c], ns[c], ed, cases);
+            fails += gesdd_case(g, l, SvdJobz::Some, ms[c], ns[c], ed, cases);
+            fails += gesdd_case(g, l, SvdJobz::Overwrite, ms[c], ns[c], ed, cases);
+            fails += gesdd_case(g, l, SvdJobz::None, ms[c], ns[c], ed, cases);
+        }
+    }
+    return fails;
+}
+
+function householder_checks(Rng* g, double ed, int* cases) -> int {
+    int fails = 0;
+    i64[] ms = [1, 7, 40, 129, 300, 200, 160];
+    i64[] ns = [1, 5, 40, 140, 200, 300, 160];
+    for 0..len(ms) : c {
+        for 0..2 : li {
+            const Layout l = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+            fails += householder_case(g, false, l, ms[c], ns[c], ed, cases);
+            fails += householder_case(g, true, l, ms[c], ns[c], ed, cases);
+            fails += bidiag_case(g, l, ms[c], ns[c], ed, cases);
+        }
+    }
+    return fails;
+}
+
+function main() -> int {
+    openblas_set_num_threads(1);
+    Rng g;
+    seed(&g, 4242);
+    i64[] ms = [1, 3, 8, 9, 17, 40, 64, 100, 129, 200, 300, 400];
+    i64[] ns = [1, 3, 5, 9, 17, 33, 64, 100, 128, 150, 300, 400];
+    const double ed = bit_cast<double>(u64(0x3CB0000000000000));
+    const double ef = bit_cast<double>(u64(0x3E80000000000000));
+    int fails = 0;
+    int cases = 0;
+    for 0..len(ms) : c {
+        const i64 m = ms[c];
+        const i64 n = ns[c];
+        for 0..2 : li {
+            const Layout l = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+            const i64 lda = (l == Layout::ColMajor ? m : n) + 1;
+            double[] a;
+            for 0..lda * (l == Layout::ColMajor ? n : m) : i { push(a, next_double(&g) - 0.5); }
+            Run me = ours(&a[0], l, m, n, lda);
+            Run mf = ours_f(&a[0], l, m, n, lda);
+            Run lj = lapack_gesvj(&a[0], l, m, n, lda);
+            Run ld = lapack_gesvd(&a[0], l, m, n, lda);
+            const string tag = `{m}x{n} {li == 0 ? "col" : "row"}`;
+            double dv = 0.0;
+            double dw = 0.0;
+            const double bound_d = 32.0 * double(n + 2) * ed;
+            const double bound_f = 32.0 * double(n + 2) * ef;
+            compare(&me, &lj, n, ed, &dv, &dw);
+            if (me.info != 0 || lj.info != 0 || dv > bound_d || dw > bound_d) {
+                print(`[FAIL] dgesvj vs LAPACKE_dgesvj {tag}: info {me.info}/{lj.info} values {dv} vectors {dw}`);
+                fails += 1;
+            }
+            compare(&me, &ld, n, ed, &dv, &dw);
+            if (ld.info != 0 || dv > bound_d || dw > bound_d) {
+                print(`[FAIL] dgesvj vs LAPACKE_dgesvd {tag}: info {ld.info} values {dv} vectors {dw}`);
+                fails += 1;
+            }
+            compare(&mf, &ld, n, ef, &dv, &dw);
+            if (mf.info != 0 || dv > bound_f || dw > bound_f) {
+                print(`[FAIL] sgesvj vs LAPACKE_dgesvd {tag}: info {mf.info} values {dv} vectors {dw}`);
+                fails += 1;
+            }
+            cases += 3;
+        }
+    }
+    fails += spectral_checks(&g, ed, &cases);
+    fails += householder_checks(&g, ed, &cases);
+    fails += bidiag_checks(&g, ed, &cases);
+    fails += gesdd_checks(&g, ed, &cases);
+    print(`eigen_check: {cases} comparisons, {fails} failed`);
+    return fails;
+}

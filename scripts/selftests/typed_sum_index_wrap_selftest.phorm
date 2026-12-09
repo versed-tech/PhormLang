@@ -1,0 +1,62 @@
+// Self-test: a sub-word SUM used as an index wraps at its type. Phorm pins signed
+// overflow to wrap, so `i16(i)*n + i16(j)` past 32767 is negative and reads before
+// `mid`. An LSR that splits such a typed sum into separate 64-bit terms (the sum
+// of the operands, unwrapped) reads 64 KB past the element it names.
+//   default path: matmul's `i*n + j` shape, the base hoisted out of the inner loop
+//   lsr-formula:  `a + i16(i)`, the formula's registers taken from the split
+// The buffer holds 1 at non-negative offsets and 3 at negative ones.
+import testkit;
+
+#noinline function grid16(u8* mid, i16 n) -> int {
+    int s = 0;
+    for 0..int(n) : i {
+        for 0..int(n) : j {
+            i16 idx = i16(i) * n + i16(j);
+            s += mid[idx];
+        }
+    }
+    return s;
+}
+
+// A sub-word PRODUCT carried as an IV: operator strength reduction turns `i*4` into
+// an additive recurrence, which is exact only in the low 2 bytes once it wraps.
+// i runs 8180..8199, so i*4 crosses 32767 at i = 8192 and the reads move before mid.
+// The CONSTANT bound proves the counter itself in range, so IndVarWiden widens it to
+// 64 bits -- the shape where a fold that takes the widened IV's width for `i*4`
+// calls the product exact at 64 bits, and the address folder drops its sext
+// (pack_bytes' `[rbx + r8 + k]`).
+#noinline function scaled16(u8* mid) -> int {
+    int s = 0;
+    i16 i = 8180;
+    while (i < i16(8200)) {
+        s += mid[i * i16(4)];
+        ++i;
+    }
+    return s;
+}
+
+#noinline function run16(u8* mid, i16 a, int n) -> int {
+    int s = 0;
+    for 0..n : i {
+        i16 j = a + i16(i);
+        s += mid[j];
+    }
+    return s;
+}
+
+function main() -> int {
+    const int half = 65536;
+    u8* s = alloc(size_t(2 * half));
+    for 0..(2 * half) : i { s[i] = i < half ? u8(3) : u8(1); }
+    u8* mid = s +@ half;
+    int fails = 0;
+    // 40000 indices, 32768..39999 (7232 of them) wrap negative: 40000 + 2*7232.
+    fails += eq_i("i16 i*n + j wraps", grid16(mid, 200), 54464);
+    // 32760..32767 then -32768..-32761: 8*1 + 8*3.
+    fails += eq_i("i16 a + i wraps", run16(mid, 32760, 16), 32);
+    // 12 of the 20 indices (i = 8180..8191) are 32720..32764: 1 each; the other 8
+    // (i = 8192..8199) wrap to -32768..-32740: 3 each.
+    fails += eq_i("i16 i*4 wraps (OSR)", scaled16(mid), 12 + 8 * 3);
+    free(s);
+    return fails;
+}

@@ -1,0 +1,9 @@
+// actor_guard_xmod_selftest's middle: an owned string live across a call into ANOTHER module that
+// suspends in actor code. Its charging version is built by this module's charging build.
+import string;
+import guardx_leaf_mod;
+export #noinline function gx_mid(int n) -> int {
+    string s = "owned across the call, well past the inline size";
+    int r = gx_spin(n);
+    return r + int(len(s));
+}

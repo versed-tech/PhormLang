@@ -1,0 +1,70 @@
+// =============================================================================
+// module_prewarm.phorm -- the pre-warm program a test driver compiles before its
+// children start.
+//
+// Children that start together on a cold module cache each build every module
+// they import. Compiling one program that imports all of them first builds each
+// module once, and the children load the result. tools/run_selftests.phorm and
+// tools/run_conphorm.phorm both generate it from their tests' import lines.
+// =============================================================================
+import std;
+import fs;
+import os;
+
+// The directories of a `;`-separated module path, empty entries dropped.
+export function module_roots(string modpath) -> string[] {
+    string[] roots;
+    for split(modpath, ';') : d { if (len(*d) > 0) { push(roots, string(*d)); } }
+    return roots;
+}
+
+// Writes to `out_path` a program importing every module the files in `sources`
+// import from the module path, and returns `out_path`. A line counts when it is
+// `import a.b;` once trimmed, so imports inside a C++ raw string count as well.
+// Only modules whose file is on PHORM_MODULES_PATH are taken: a test's sibling
+// helper would not resolve from here.
+export function prewarm_program(string[] sources, string out_path) -> string {
+    return prewarm_program_in(sources, module_roots(getenv_or("PHORM_MODULES_PATH", "")), out_path);
+}
+
+// prewarm_program over the module directories `roots`, for a driver whose children take
+// their module path from a config file rather than PHORM_MODULES_PATH.
+export function prewarm_program_in(string[] sources, string[] roots, string out_path) -> string {
+    uset<string> seen;
+    string body = "";
+    for 0..len(sources) : i {
+        FsResult<string> src = read_text(sources[i]);
+        if (src.tag != Result<string, string>::ok) { continue; }
+        string_view[] lines = split(src.ok, '\n');
+        for 0..len(lines) : k {
+            string_view ln = trim(lines[k]);
+            if (!starts_with(ln, "import ") || !ends_with(ln, ";")) { continue; }
+            string name = trim(substr(ln, 7, len(ln) - size_t(8)));
+            if (len(name) == 0 || contains(seen, name)) { continue; }
+            add(seen, name);
+            string rel = name;
+            for 0..len(rel) : c { if (rel[c] == '.') { rel[c] = '/'; } }
+            bool found = false;
+            for 0..len(roots) : r {
+                if (exists(join(roots[r], rel + ".phorm"))) { found = true; }
+            }
+            if (found) { body += `import {name};\n`; }
+        }
+    }
+    body += "function main() -> int { return 0; }\n";
+    must(write_text(out_path, body));
+    return out_path;
+}
+
+// prewarm_program over every file in `dir` whose name ends in `ext` -- conphorm's tests,
+// whose sources are C++ holding their programs in raw strings. "" when `dir` cannot be
+// listed, so a caller can tell that from a program with no imports.
+export function prewarm_program_for_dir(string dir, string ext, string out_path) -> string {
+    FsResult<Array<DirEntry>> listed = list_dir(dir);
+    if (listed.tag != Result<string, Array<DirEntry>>::ok) { return ""; }
+    string[] sources;
+    for 0..len(listed.ok) : k {
+        if (listed.ok[k].is_file && ends_with(listed.ok[k].name, ext)) { push(sources, listed.ok[k].path); }
+    }
+    return prewarm_program(sources, out_path);
+}

@@ -1,0 +1,12 @@
+import string;
+struct Inner { int v; }
+struct Outer { Inner a; int w; }
+function main() -> int {
+    Outer<4> os = noinit;
+    int i = 0;
+    while (i < 4) { os[i].a.v = i; os[i].w = i + 5; ++i; }
+    int s = 0;
+    int k = 0;
+    while (k < 4) { s = s + os[k].a.v * os[k].w; ++k; }
+    print(`r={s}`); return 0;
+}

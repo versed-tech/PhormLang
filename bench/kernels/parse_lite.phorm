@@ -1,0 +1,56 @@
+// Text-scanning kernels -- bench tool input (pure module, no imports).
+//
+// Parsing loops a compiler sees constantly: a per-byte classification feeding
+// either an arithmetic recurrence or a nested skip loop. Neither has a
+// computable trip count per token.
+//
+//   atoi_loop  sum every decimal number in a buffer   -- v*10 + digit: mul-add,
+//              a range check per byte, and a reset on each separator
+//   ws_skip    count whitespace-separated tokens       -- two nested skip loops
+//              classifying each byte against four characters
+//
+// Each outer iteration starts a few bytes later, so successive passes see a
+// different buffer and the call cannot be hoisted out of the timer.
+
+// atoi_loop: digits accumulate `v = v * 10 + (c - '0')`; any other byte ends the number.
+export function atoi_loop(u8* s, int len, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        i64 sum = 0;
+        int v = 0;
+        int i = t % 8;
+        while (i < len) {
+            int c = s[i];
+            if (c >= 48 && c <= 57) {
+                v = v * 10 + (c - 48);
+            } else {
+                sum += v;
+                v = 0;
+            }
+            ++i;
+        }
+        sum += v;
+        acc += sum;
+        ++t;
+    }
+    return acc;
+}
+
+// ws_skip: skip a run of space / tab / newline / return, count a token, skip the token.
+export function ws_skip(u8* s, int len, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int words = 0;
+        int i = t % 8;
+        while (i < len) {
+            while (i < len && (s[i] == 32 || s[i] == 9 || s[i] == 10 || s[i] == 13)) { ++i; }
+            if (i < len) { ++words; }
+            while (i < len && s[i] != 32 && s[i] != 9 && s[i] != 10 && s[i] != 13) { ++i; }
+        }
+        acc += words;
+        ++t;
+    }
+    return acc;
+}

@@ -1,0 +1,262 @@
+// cdp_selftest -- the cdp module against a real headless browser: a test page loaded from a
+// file, and every kind of input and read-back the module offers checked on it, including the
+// two cases real input exists to catch: a click on a covered button is refused, naming what
+// covers it, and an element whose `draggable=""` is not a valid value cannot be dragged.
+// Skipped, said, on a machine with no Chromium, Chrome or Edge.
+
+import std;
+import json;
+import cdp;
+import image;
+import testkit;
+
+const string PAGE = `<!doctype html><html><head><title>cdp test</title><meta name="viewport" content="width=device-width"><style>
+.zone {{ width: 200px; height: 120px; border: 1px solid #000; display: inline-block; vertical-align: top; }}
+.card {{ width: 80px; height: 30px; background: #ccf; margin: 4px; user-select: none; }}
+canvas {{ border: 1px solid #000; }}
+#overlay {{ position: fixed; left: 0; top: 600px; width: 400px; height: 100px; background: #eee; }}
+#under {{ position: absolute; left: 20px; top: 620px; }}
+</style></head><body>
+<button id="inc">inc</button> <span id="count">0</span>
+<form id="f"><input id="name"> <button type="submit">go</button></form>
+<select id="sel"><option value="a">Apple</option><option value="b">Banana</option></select>
+<div><div class="zone" id="z1"><div class="card" id="c1" draggable="true">one</div><div class="card" id="c2" draggable="">two</div></div>
+<div class="zone" id="z2"></div></div>
+<canvas id="cv" width="100" height="100"></canvas>
+<button id="ask">ask</button>
+<button id="under">under</button><div id="overlay"></div><img id="gone" src="no_such_image.png" alt="">
+<div id="host"></div>
+<script>
+window.log = [];
+let n = 0;
+document.getElementById("inc").addEventListener("click", () => {{ n++; document.getElementById("count").textContent = n; }});
+document.getElementById("inc").addEventListener("click", e => {{ if (e.shiftKey) log.push("shift-click"); if (e.ctrlKey) log.push("ctrl-click"); }});
+document.getElementById("f").addEventListener("submit", e => {{ e.preventDefault(); log.push("submit:" + document.getElementById("name").value); }});
+document.addEventListener("keydown", e => log.push("key:" + e.key));
+document.getElementById("sel").addEventListener("change", e => log.push("change:" + e.target.value));
+for (const c of document.querySelectorAll(".card")) c.addEventListener("dragstart", e => e.dataTransfer.setData("text/plain", c.id));
+for (const z of document.querySelectorAll(".zone")) {{
+  z.addEventListener("dragover", e => e.preventDefault());
+  z.addEventListener("drop", e => {{ e.preventDefault(); z.appendChild(document.getElementById(e.dataTransfer.getData("text/plain"))); }});
+}}
+const cv = document.getElementById("cv"), g = cv.getContext("2d");
+let down = false;
+function paint(e) {{ const r = cv.getBoundingClientRect(); g.fillStyle = "#f00"; g.fillRect(e.clientX - r.left - 2, e.clientY - r.top - 2, 4, 4); }}
+cv.addEventListener("pointerdown", e => {{ down = true; paint(e); }});
+cv.addEventListener("pointermove", e => {{ if (down) paint(e); }});
+window.addEventListener("pointerup", () => {{ down = false; }});
+document.getElementById("ask").addEventListener("click", () => log.push("confirm:" + confirm("sure?")));
+document.getElementById("under").addEventListener("click", () => log.push("under"));
+// A web component's parts: a button inside a shadow root, and another under an overlay inside it.
+const sr = document.getElementById("host").attachShadow({{mode: "open"}});
+sr.innerHTML = '<div style="position: relative; height: 60px"><button id="sbtn">in shadow</button>' +
+  '<button id="sunder" style="position: absolute; left: 0; top: 30px">covered in shadow</button>' +
+  '<div id="soverlay" style="position: absolute; left: 0; top: 25px; width: 300px; height: 35px; background: #ddd"></div></div>';
+sr.getElementById("sbtn").addEventListener("click", () => log.push("shadow"));
+sr.getElementById("sunder").addEventListener("click", () => log.push("sunder"));
+localStorage.setItem("visits", String(Number(localStorage.getItem("visits") || 0) + 1));
+console.log("hello", 42);
+setTimeout(() => {{ throw new Error("boom"); }}, 0);
+</script></body></html>`;
+
+// The page's `log` array joined with spaces.
+function page_log(Browser* b) -> string {
+    const CdpResult<JsonValue> r = evaluate(b, "window.log.join(' ')");
+    return r.tag == CdpResult<JsonValue>::ok ? as_string_or(r.ok, "") : "(" + r.error + ")";
+}
+
+function ev_int(Browser* b, const string js) -> int {
+    const CdpResult<JsonValue> r = evaluate(b, js);
+    if (r.tag != CdpResult<JsonValue>::ok) { return -999; }
+    return int(as_int_or(r.ok, -1));
+}
+
+// 0 when the step succeeded, else 1 and its error printed.
+function done(const string label, const CdpResult<bool> r) -> int {
+    if (r.tag == CdpResult<bool>::ok) { return 0; }
+    print(`[FAIL] {label}: {r.error}`);
+    return 1;
+}
+
+function str_has(const string s, const string part) -> bool {
+    return contains(s, part);
+}
+
+function file_url(const string path) -> string {
+    string p = path;
+    for 0..i64(len(p)) : i { if (p[i] == '\\') { p[i] = '/'; } }
+    return starts_with(p, "/") ? "file://" + p : "file:///" + p;
+}
+
+function run(Browser* b, const string page_path) -> int {
+    int fails = 0;
+    fails += ok("navigate", navigate(b, file_url(page_path)).tag == CdpResult<bool>::ok);
+    const CdpResult<JsonValue> title = evaluate(b, "document.title");
+    fails += eq_s("evaluate a string", title.tag == CdpResult<JsonValue>::ok ? as_string_or(title.ok, "") : title.error,
+                  "cdp test");
+    fails += eq_i("evaluate a number", ev_int(b, "6 * 7"), 42);
+    const CdpResult<JsonValue> thrown = evaluate(b, "(() => { throw new Error('nope'); })()");
+    fails += ok("evaluate: a throw is the error",
+                thrown.tag == CdpResult<JsonValue>::error && str_has(thrown.error, "nope"));
+
+    // What the page said while it loaded.
+    pause(b, 100);
+    bool said = false;
+    for b.console : line { if (*line == "log: hello 42") { said = true; } }
+    fails += ok("console output collected", said);
+    bool missed = false;
+    for b.console : line { if (str_has(*line, "error: Failed to load resource")) { missed = true; } }
+    fails += ok("a failed load is logged as an error", missed);
+    bool boom = false;
+    for b.errors : e { if (str_has(*e, "boom")) { boom = true; } }
+    fails += ok("an uncaught exception collected", boom);
+
+    // Mouse: a click, then a click on a button under an overlay, refused within the timeout.
+    fails += done("click(b, '#inc')", click(b, "#inc"));
+    fails += done("click_element(b, element_by_text('button', 'inc'))", click_element(b, element_by_text("button", "inc")));
+    fails += eq_i("two clicks counted", ev_int(b, "Number(document.getElementById('count').textContent)"), 2);
+    fails += ok("... neither with a modifier", !str_has(page_log(b), "-click"));
+    // A modifier held by key_down is carried by the clicks until key_up.
+    fails += done("key_down(Shift)", key_down(b, "Shift"));
+    fails += done("click(b, '#inc') with Shift held", click(b, "#inc"));
+    fails += done("key_up(Shift)", key_up(b, "Shift"));
+    fails += ok("a shift-click", str_has(page_log(b), "shift-click") && !str_has(page_log(b), "ctrl-click"));
+    fails += done("key_down(Control)", key_down(b, "Control"));
+    fails += done("click(b, '#inc') with Control held", click(b, "#inc"));
+    fails += done("key_up(Control)", key_up(b, "Control"));
+    fails += ok("a ctrl-click", str_has(page_log(b), "ctrl-click"));
+    fails += done("click(b, '#inc') after both released", click(b, "#inc"));
+    fails += eq_i("... four clicks counted, the last plain", ev_int(b, "window.log.filter(x => x.endsWith('-click')).length"), 2);
+    const int keep = b.timeout_ms;
+    b.timeout_ms = 800;
+    const u64 t0 = timer_start();
+    const CdpResult<bool> covered = click(b, "#under");
+    const i64 took = i64(timer_elapsed_ms(t0));
+    b.timeout_ms = keep;
+    fails += ok("a covered button is refused, naming what covers it",
+                covered.tag == CdpResult<bool>::error && str_has(covered.error, "covered by div#overlay"));
+    fails += ok("... after about the timeout", took >= 700 && took < 5000);
+    fails += ok("... and was not clicked", !str_has(page_log(b), "under"));
+    // Inside a shadow root: the document's hit test names only the host, so the part must be found
+    // through the shadow root's own.
+    fails += done("click_element(a button inside a shadow root)",
+        click_element(b, "document.getElementById('host').shadowRoot.getElementById('sbtn')"));
+    fails += ok("... and it was clicked", str_has(page_log(b), "shadow"));
+    b.timeout_ms = 800;
+    const CdpResult<bool> covered_in = click_element(b, "document.getElementById('host').shadowRoot.getElementById('sunder')");
+    b.timeout_ms = keep;
+    fails += ok("a button covered inside a shadow root is refused, naming what covers it",
+                covered_in.tag == CdpResult<bool>::error && str_has(covered_in.error, "covered by div#soverlay"));
+    fails += ok("... and was not clicked", !str_has(page_log(b), "sunder"));
+    b.timeout_ms = 300;
+    const CdpResult<bool> missing = click_element(b, element_css("#no-such-thing"));
+    b.timeout_ms = keep;
+    fails += ok("a missing element is an error", missing.tag == CdpResult<bool>::error && str_has(missing.error, "no such element"));
+
+    // Keys and text: a field filled, Enter submits its form; a key reaches the document.
+    fails += done("fill(b, '#name', 'Ada')", fill(b, "#name", "Ada"));
+    fails += done("press_key(b, 'Enter')", press_key(b, "Enter"));
+    fails += done("press_key(b, 'ArrowLeft')", press_key(b, "ArrowLeft"));
+    pause(b, 50);
+    const string log1 = page_log(b);
+    fails += ok("fill then Enter submits the form", str_has(log1, "submit:Ada"));
+    fails += ok("a key's keydown", str_has(log1, "key:ArrowLeft"));
+    fails += ok("an unknown key name is an error", press_key(b, "NoSuchKey").tag == CdpResult<bool>::error);
+
+    // A select.
+    fails += done("select_option(b, '#sel', 'Banana')", select_option(b, "#sel", "Banana"));
+    fails += ok("select_option by text fires change", str_has(page_log(b), "change:b"));
+    fails += ok("select_option of a missing option is an error",
+                select_option(b, "#sel", "Cherry").tag == CdpResult<bool>::error);
+
+    // HTML5 drag: a draggable card moves; one with draggable="" cannot be dragged.
+    const CdpResult<bool> d1 = drag(b, element_css("#c1"), element_css("#z2"));
+    fails += ok("a draggable element drags", d1.tag == CdpResult<bool>::ok && d1.ok);
+    fails += eq_i("... and is dropped in the target", ev_int(b, "document.getElementById('z2').contains(document.getElementById('c1')) ? 1 : 0"), 1);
+    const CdpResult<bool> d2 = drag(b, element_css("#c2"), element_css("#z2"));
+    fails += ok("draggable=\"\" does not drag", d2.tag == CdpResult<bool>::ok && !d2.ok);
+    fails += eq_i("... and stays where it was", ev_int(b, "document.getElementById('z1').contains(document.getElementById('c2')) ? 1 : 0"), 1);
+
+    // A pointer drag across a canvas paints along its path.
+    const CdpResult<JsonValue> rect = evaluate(b, "(() => { const r = document.getElementById('cv').getBoundingClientRect(); return [r.left, r.top]; })()");
+    fails += ok("the canvas's position", rect.tag == CdpResult<JsonValue>::ok && rect.ok.tag == JsonValue::Arr);
+    if (rect.tag != CdpResult<JsonValue>::ok || rect.ok.tag != JsonValue::Arr) { return fails; }
+    const double left = as_float_or(rect.ok.Arr[0], 0.0);
+    const double top = as_float_or(rect.ok.Arr[1], 0.0);
+    fails += done("mouse_down(b, left + 21.0, top + 51.0)", mouse_down(b, left + 21.0, top + 51.0));
+    fails += done("mouse_move(b, left + 36.0, top + 51.0)", mouse_move(b, left + 36.0, top + 51.0));
+    fails += done("mouse_move(b, left + 51.0, top + 51.0)", mouse_move(b, left + 51.0, top + 51.0));
+    fails += done("mouse_up(b, left + 51.0, top + 51.0)", mouse_up(b, left + 51.0, top + 51.0));
+    fails += eq_i("a pointer drag paints the canvas", ev_int(b, "document.getElementById('cv').getContext('2d').getImageData(50, 50, 1, 1).data[0]"), 255);
+    fails += eq_i("... only along its path", ev_int(b, "document.getElementById('cv').getContext('2d').getImageData(90, 90, 1, 1).data[3]"), 0);
+
+    // A dialog is accepted and recorded, and the page goes on.
+    fails += done("click(b, '#ask')", click(b, "#ask"));
+    pause(b, 50);
+    fails += ok("a confirm is accepted", str_has(page_log(b), "confirm:true"));
+    fails += ok("... and recorded", len(b.dialogs) == 1 && b.dialogs[0] == "confirm: sure?");
+
+    // A reload keeps localStorage.
+    fails += eq_i("first visit", ev_int(b, "Number(localStorage.getItem('visits'))"), 1);
+    fails += done("reload", reload(b));
+    fails += eq_i("a reload keeps localStorage", ev_int(b, "Number(localStorage.getItem('visits'))"), 2);
+
+    // Waits: one met, one not, bounded.
+    fails += ok("wait_for a true condition", wait_for(b, "document.readyState === 'complete'", 2000).tag == CdpResult<bool>::ok);
+    const u64 t1 = timer_start();
+    const CdpResult<bool> never = wait_for(b, "false", 300);
+    fails += ok("wait_for a false one fails at its limit",
+                never.tag == CdpResult<bool>::error && i64(timer_elapsed_ms(t1)) < 3000);
+
+    // The viewport, then a screenshot of it.
+    fails += done("set_viewport(b, 390, 844, 3.0, true)", set_viewport(b, 390, 844, 3.0, true));
+    fails += eq_i("set_viewport: the width the page sees", ev_int(b, "window.innerWidth"), 390);
+    fails += eq_i("... and the pixel ratio", ev_int(b, "window.devicePixelRatio"), 3);
+    const string shot = `{temp_dir()}/cdp_selftest_{timer_start()}.png`;
+    fails += done("screenshot(b, shot, false)", screenshot(b, shot, false));
+    const FsResult<string> png = read_text(shot);
+    fails += ok("a screenshot is a PNG", png.tag == FsResult<string>::ok && len(png.ok) > 1000
+                && png.ok[1] == 'P' && png.ok[2] == 'N' && png.ok[3] == 'G');
+    const FsResult<bool> gone = remove_all(shot);
+
+    // The same capture as pixels: the device size, and the fixed overlay's grey where it is
+    // (CSS (10, 650), times the scale of 3).
+    const CdpResult<Image> img = screenshot_image(b, false);
+    fails += ok("screenshot_image decodes", img.tag == CdpResult<Image>::ok);
+    if (img.tag == CdpResult<Image>::ok) {
+        fails += eq_i("screenshot_image width", img.ok.width, 1170);
+        fails += eq_i("screenshot_image height", img.ok.height, 2532);
+        const Color c = pixel(&img.ok, 30, 1950);
+        fails += eq_i("the overlay's grey in the image", int(c.r * 255.0 + 0.5), 238);
+    }
+    return fails;
+}
+
+function main() -> int {
+    if (len(find_browser()) == 0) {
+        print("cdp: skipped, no Chromium, Chrome or Edge found");
+        return 0;
+    }
+    const string page_path = `{temp_dir()}/cdp_selftest_{timer_start()}.html`;
+    const FsResult<bool> wrote = write_text(page_path, PAGE);
+    if (wrote.tag != FsResult<bool>::ok) {
+        print(`[FAIL] cannot write the test page: {wrote.error}`);
+        return 1;
+    }
+    int fails = 0;
+    Browser b;
+    const CdpResult<bool> up = launch(&b, CdpOptions());
+    if (up.tag == CdpResult<bool>::error) {
+        print(`[FAIL] launch: {up.error}`);
+        return 1;
+    }
+    const string profile = b.profile;
+    fails += run(&b, page_path);
+    browser_close(&b);
+    fails += ok("close removes the profile", !exists(profile));
+    browser_close(&b);   // a second close is a no-op
+    fails += ok("a closed browser refuses commands", evaluate(&b, "1").tag == CdpResult<JsonValue>::error);
+    const FsResult<bool> gone = remove_all(page_path);
+    if (fails == 0) { print("[OK] cdp"); }
+    return fails;
+}

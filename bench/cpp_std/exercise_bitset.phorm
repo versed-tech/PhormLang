@@ -1,0 +1,138 @@
+// exercise_bitset -- the ONE Phorm bitset exerciser body. Same contract as exercise.phorm,
+// exercise_deque.phorm and exercise_small_array.phorm.
+//
+// TWO BODIES, because the module has two types. `exercise_bitset<N>` is the RUNG: it
+// specializes over N, and in the fixed-size set N selects the storage width, so each rung
+// instantiates a structurally different struct rather than the same struct over a different T.
+// `exercise_bitset_dyn` is the growing set, which is not a template and so is called once --
+// it contributes a fixed cost, like the baseline rung does.
+//
+// THE SEQUENCE IS BUILT TO BE PREDICTABLE IN CLOSED FORM. Every term folded into `acc` is a
+// length, a flag, a bit index or a capacity that is fixed by N -- never a heap capacity after
+// growth, and never anything address-derived. With that rule the two bodies must return
+//
+//     exercise_bitset<N>()   == 2N + 33
+//     exercise_bitset_dyn()  == 352
+//
+// derived in README.md. Two runs agreeing proves the two ports match each other; only the
+// predicted value proves either is right.
+//
+// THE WORD BOUNDARY IS THE POINT. The dynamic body straddles it deliberately (bits 0, 64, 65,
+// 66) so find_next, rank and the set algebra each cross from one word to the next, which is
+// the only place their word-at-a-time loops can be wrong.
+//
+// Kept in lockstep with exercise_bitset.hpp: same operations, same order.
+import bitset;
+
+// --- the rung: the fixed-size set, specialized per N -----------------------------------
+
+// The const readers, reached through a const receiver. Called for the calls, not the value.
+export function<size_t N> bitset_const_reads(const bitset<N>* b) -> size_t {
+    size_t cap = capacity_bits(b);
+    bool e = empty(b);
+    return len(b);
+}
+
+export function<size_t N> exercise_bitset() -> size_t {
+    size_t acc = 0;
+
+    bitset<N> b;                             // zero-init: no members
+    acc += len(&b);                          // 0
+    if (empty(&b)) { acc += 1; }             // +1
+    acc += capacity_bits(&b);                // +N, fixed by the type
+
+    // Membership. Bits 0..3 are valid at every rung, since the smallest N is 8.
+    if (add(&b, 0)) { acc += 1; }            // +1, changed
+    if (add(&b, 1)) { acc += 1; }            // +1
+    if (add(&b, 2)) { acc += 1; }            // +1
+    if (!add(&b, 2)) { acc += 1; }           // +1, already a member
+    acc += len(&b);                          // +3
+
+    if (contains(&b, 1)) { acc += 1; }       // +1
+    if (!contains(&b, 5)) { acc += 1; }      // +1
+
+    // Scanning and rank.
+    acc += find_first(&b);                   // +0, the lowest member is bit 0
+    acc += find_next(&b, 0);                 // +1, the next is bit 1
+    acc += rank(&b, 2);                      // +2, bits 0 and 1 are below 2
+
+    if (remove(&b, 1)) { acc += 1; }         // +1, changed
+    acc += len(&b);                          // +2
+    if (flip(&b, 1)) { acc += 1; }           // +1, flip returns the NEW state
+    acc += len(&b);                          // +3
+
+    // Set algebra against a second set of the same width.
+    bitset<N> o;
+    add(&o, 2);
+    add(&o, 3);
+    if (union_with(&b, &o)) { acc += 1; }    // +1, bit 3 is new
+    acc += len(&b);                          // +4, bits 0..3
+    if (intersects(&b, &o)) { acc += 1; }    // +1
+    if (subtract(&b, &o)) { acc += 1; }      // +1, bits 2 and 3 removed
+    acc += len(&b);                          // +2, bits 0 and 1
+
+    // Copy, then compare: equality is word-wise over the whole fixed width.
+    bitset<N> cp = b;
+    if (cp == b) { acc += 1; }               // +1
+    acc += bitset_const_reads(&cp);          // +2
+
+    clear(&b);
+    if (empty(&b)) { acc += 1; }             // +1
+    acc += len(&b);                          // +0
+    acc += capacity_bits(&b);                // +N, a fixed width clear cannot change
+
+    return acc;                              // 2N + 33
+}
+
+// --- the growing set, called once ------------------------------------------------------
+
+export function exercise_bitset_dyn() -> size_t {
+    size_t acc = 0;
+
+    bitset b;                                // bias 0, no words
+    acc += len(&b);                          // 0
+    if (empty(&b)) { acc += 1; }             // +1
+
+    // Two words up front, so the adds below do not also measure growth.
+    reserve_bits(&b, 128);
+    acc += capacity_bits(&b);                // +128
+
+    // Straddle the word boundary: bit 0 is word 0, bits 64..66 are word 1.
+    if (add(&b, 0)) { acc += 1; }            // +1
+    if (add(&b, 64)) { acc += 1; }           // +1
+    if (add(&b, 65)) { acc += 1; }           // +1
+    if (!add(&b, 65)) { acc += 1; }          // +1, already a member
+    acc += len(&b);                          // +3
+
+    if (contains(&b, 64)) { acc += 1; }      // +1
+    if (!contains(&b, 1)) { acc += 1; }      // +1
+
+    acc += find_first(&b);                   // +0
+    acc += find_next(&b, 0);                 // +64, the scan crosses into word 1
+    acc += rank(&b, 65);                     // +2, bits 0 and 64 are below 65
+
+    if (remove(&b, 64)) { acc += 1; }        // +1
+    acc += len(&b);                          // +2
+    if (flip(&b, 64)) { acc += 1; }          // +1, back on
+    acc += len(&b);                          // +3
+
+    bitset o;
+    add(&o, 65);
+    add(&o, 66);
+    if (union_with(&b, &o)) { acc += 1; }    // +1, bit 66 is new
+    acc += len(&b);                          // +4, bits 0, 64, 65, 66
+    if (intersects(&b, &o)) { acc += 1; }    // +1
+    if (subtract(&b, &o)) { acc += 1; }      // +1, bits 65 and 66 removed
+    acc += len(&b);                          // +2, bits 0 and 64
+
+    bitset cp = b;                           // deep copy: the words are a managed field
+    if (cp == b) { acc += 1; }               // +1
+    acc += len(&cp);                         // +2
+
+    clear(&b);
+    if (empty(&b)) { acc += 1; }             // +1
+    acc += len(&b);                          // +0
+    acc += capacity_bits(&b);                // +128, clear keeps the block
+
+    return acc;                              // 352
+}

@@ -1,0 +1,8 @@
+// mod2.phorm — imports mod1, uses Box<int>, exports func2
+import mod1;
+
+export function func2(int x) -> int {
+    Box<int> b = Box<int>{x};
+    set(&b, get(&b) + 20);
+    return get(&b);
+}

@@ -1,0 +1,7 @@
+// import_alias_selftest: a MODULE importing under an alias. Its pmod records `math` as a
+// dependency -- once, although `std` imports it again under its own name. Recording the
+// alias `m` instead failed the module's compile ("Cannot get published interface for
+// dependency 'm'").
+import std;
+import math as m;
+export function alias_dep_cos0() -> double { return m.cos(0.0); }

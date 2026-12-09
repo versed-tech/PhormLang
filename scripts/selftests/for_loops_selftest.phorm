@@ -1,0 +1,319 @@
+// Self-test: for loops + comprehensions. Covers C-style loops (count
+// up/down/nested), range loops (exclusive/inclusive/decreasing), array-container iteration
+// (value, index, element access, empty, nested, in-place modification),
+// break / continue (every loop kind + nested + combined), and list
+// comprehensions over array/range/variable/temporary sources plus umap/uset/
+// omap/oset iteration, filters, and nesting.
+import array;
+import string;
+import umap;
+import uset;
+import omap;
+import oset;
+import comprehension;
+import testkit;
+
+// For the runaway case at the end of main: a parameter taken BY POINTER, which is what
+// makes the loop variable's address be taken -- by auto-ref at an ordinary call site,
+// not only by a written `&`.
+struct Box { int v; };
+function boxed(Box* b) -> int { return b.v; }
+
+// A C-style loop's init may declare its variable with the enclosing generic's type
+// parameter, as a statement can: the init's "is this a type" test did not know about T.
+function<T> sum_below(T n) -> T {
+    T s = 0;
+    for (T i = 0; i < n; ++i) { s += i; }
+    return s;
+}
+
+function getStrings() -> string[] { return ["hello", "world"]; }
+function getUMap() -> umap<string, int> { return {"x": 10, "y": 20}; }
+function getUSet() -> uset<int> { uset<int> s; add(s, 5); add(s, 15); return s; }
+function getOMap() -> omap<int, int> { omap<int, int> m; set(m, 1, 10); set(m, 2, 20); return m; }
+function getOSet() -> oset<int> { oset<int> s; add(s, 7); add(s, 3); return s; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- C-style loops ---
+    int s1 = 0;
+    for (int i = 0; i < 5; i++) { s1 += i; }
+    fails += eq_i("c-style count up", s1, 10);
+    int s2 = 0;
+    for (int i = 5; i > 0; i--) { s2 += i; }
+    fails += eq_i("c-style count down", s2, 15);
+    int s3 = 0;
+    for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { ++s3; } }
+    fails += eq_i("c-style nested", s3, 9);
+
+    // --- range loops ---
+    int r1 = 0;
+    for 0..int(5): i { r1 += i; }
+    fails += eq_i("range exclusive", r1, 10);
+    int r2 = 0;
+    for 1..=int(5): i { r2 += i; }
+    fails += eq_i("range inclusive", r2, 15);
+    int r3 = 0;
+    for int(5)..0: i { r3 += i; }
+    fails += eq_i("range decreasing", r3, 15);
+
+    // --- array container iteration ---
+    int[] a1 = [10, 20, 30];
+    int cs = 0;
+    for a1: elem { cs += elem; }
+    fails += eq_i("array container basic", cs, 60);
+    // a binder over pointer elements (a char* buffer's: a char**) reads as its element too, so
+    // formatting it is the element's to_string, not u8*'s address (it printed 0xD8, 2026-11-14)
+    const char*<2> words = ["tf", "flat"];
+    string joined;
+    for words: w { joined += to_string(w); }
+    for ["ab", "c"]: w { joined += `{w}`; }
+    fails += eq_s("char* binder formats as its string", joined, "tfflatabc");
+    int[] a2 = [100, 200, 300];
+    size_t idxSum = 0;
+    for a2: elem, idx { idxSum += idx; }
+    fails += eq_i("array container with index", int(idxSum), 3);
+    int[] a3 = [1, 2, 3, 4, 5];
+    int prod = 1;
+    for a3: elem { prod *= elem; }
+    fails += eq_i("array container element access", prod, 120);
+    int[] a4;
+    int cnt = 0;
+    for a4: elem { ++cnt; }
+    fails += eq_i("array container empty", cnt, 0);
+    int[] na = [1, 2]; int[] nb = [10, 20];
+    int ns = 0;
+    for na: x { for nb: y { ns += x * y; } }
+    fails += eq_i("array container nested", ns, 90);
+    int[] am = [1, 2, 3];
+    for am: elem { elem *= 10; }
+    fails += eq_i("array container in-place modification", am[0] + am[1] + am[2], 60);
+
+    // --- break ---
+    int b1 = 0;
+    for (int i = 0; i < 10; i++) { if (i == 5) { break; } b1 += i; }
+    fails += eq_i("c-style break", b1, 10);
+    int b2 = 0;
+    for 0..int(10): i { if (i == 5) { break; } b2 += i; }
+    fails += eq_i("range break", b2, 10);
+    int[] ba = [10, 20, 30, 40, 50];
+    int b3 = 0;
+    for ba: elem { if (elem == 30) { break; } b3 += elem; }
+    fails += eq_i("array container break", b3, 30);
+    int bn = 0;
+    for (int i = 0; i < 3; i++) { for (int j = 0; j < 10; j++) { if (j == 2) { break; } ++bn; } }
+    fails += eq_i("nested break inner only", bn, 6);
+
+    // --- continue ---
+    int c1 = 0;
+    for (int i = 0; i < 10; i++) { if (i % 2 == 1) { continue; } c1 += i; }
+    fails += eq_i("c-style continue", c1, 20);
+    int c2 = 0;
+    for 1..=int(10): i { if (i % 2 == 1) { continue; } c2 += i; }
+    fails += eq_i("range continue", c2, 30);
+    int[] ca = [1, 2, 3, 4, 5, 6];
+    int c3 = 0;
+    for ca: elem { if (elem % 2 == 1) { continue; } c3 += elem; }
+    fails += eq_i("array container continue", c3, 12);
+    int[] ci = [10, 20, 30, 40, 50];
+    size_t cidx = 0;
+    for ci: elem, idx { if (elem == 30) { continue; } cidx += idx; }
+    fails += eq_i("array container continue with index", int(cidx), 8);
+    int cn = 0;
+    for (int i = 0; i < 3; i++) { for (int j = 0; j < 5; j++) { if (j == 2) { continue; } ++cn; } }
+    fails += eq_i("nested continue", cn, 12);
+    int bc = 0;
+    for (int i = 0; i < 10; i++) { if (i % 2 == 1) { continue; } if (i == 6) { break; } bc += i; }
+    fails += eq_i("break and continue combined", bc, 6);
+
+    // --- comprehensions ---
+    int[] doubled = [x * 2 for [1, 2, 3]: x];
+    fails += eq_i("comprehension basic array", doubled[0] + doubled[1] + doubled[2], 12);
+    int[] evens = [x for [1, 2, 3, 4, 5, 6]: x if x % 2 == 0];
+    fails += eq_i("comprehension with filter", int(len(evens)), 3);
+    int[] squares = [i * i for 1..int(5): i];
+    fails += eq_i("comprehension range source", squares[0] + squares[1] + squares[2] + squares[3], 30);
+    int[] varr = [10, 20, 30];
+    int[] plus1 = [x + 1 for varr: x];
+    fails += eq_i("comprehension variable source", plus1[0] + plus1[1] + plus1[2], 63);
+    size_t[] lengths = [len(s) for getStrings(): s];
+    fails += eq_i("comprehension temporary array source (ref elems)", int(lengths[0] + lengths[1]), 10);
+
+    // --- comprehensions over containers ---
+    umap<string, int> um = {"a": 1, "b": 2, "c": 3};
+    int[] uvals = [value(e) for um: e];
+    int usum = 0;
+    for uvals: v { usum += v; }
+    fails += eq_i("comprehension umap iteration", usum, 6);
+    int[] utvals = [value(e) for getUMap(): e];
+    int utsum = 0;
+    for utvals: v { utsum += v; }
+    fails += eq_i("comprehension umap temporary source", utsum, 30);
+    uset<int> us; add(us, 10); add(us, 20); add(us, 30);
+    int[] usarr = [x for us: x];
+    int ussum = 0;
+    for usarr: v { ussum += v; }
+    fails += eq_i("comprehension uset iteration", ussum, 60);
+    int[] ustarr = [x * 2 for getUSet(): x];
+    int ustsum = 0;
+    for ustarr: v { ustsum += v; }
+    fails += eq_i("comprehension uset temporary source", ustsum, 40);
+    omap<int, int> om; set(om, 1, 100); set(om, 2, 200); set(om, 3, 300);
+    int[] omvals = [value(e) for om: e];
+    fails += eq_i("comprehension omap iteration (key order)", omvals[0] + omvals[1] + omvals[2], 600);
+    int[] omkeys = [*key(e) for getOMap(): e];
+    fails += eq_i("comprehension omap temporary source", omkeys[0] + omkeys[1], 3);
+    oset<int> os; add(os, 30); add(os, 10); add(os, 20);
+    int[] osarr = [x for os: x];
+    fails += eq_i("comprehension oset iteration (sorted)", osarr[0] * 100 + osarr[1] * 10 + osarr[2], 1230);
+    int[] ostarr = [x for getOSet(): x];
+    fails += eq_i("comprehension oset temporary source", ostarr[0] * 10 + ostarr[1], 37);
+
+    // --- nested comprehension ---
+    int[] fa = [1, 2]; int[] fb = [10, 20];
+    int[] flat = [x * y for fa: x for fb: y];
+    int fsum = 0;
+    for flat: v { fsum += v; }
+    fails += eq_i("nested comprehension", fsum, 90);
+
+    // --- iteration through a POINTER to the container (auto-deref) ---
+    // The container-for condition calls operator!=(iter, end) via
+    // emitCallOrInline, and its NON-INLINE path must define the caller's dstReg:
+    // prepareCallResult honours dstReg only as currentDestSlot_, which a scalar
+    // result does not use. Only a callee that does NOT inline reaches it, which
+    // a pointer receiver (or module-compiled iteration) does.
+    oset<int> pos; add(pos, 30); add(pos, 10);
+    oset<int>* posp = &pos;
+    int possum = 0;
+    for posp: v { possum += v; }
+    fails += eq_i("oset iteration through pointer", possum, 40);
+
+    uset<int> pus; add(pus, 5); add(pus, 15);
+    uset<int>* pusp = &pus;
+    int pussum = 0;
+    for pusp: v { pussum += v; }
+    fails += eq_i("uset iteration through pointer", pussum, 20);
+
+    omap<int, int> pom; set(pom, 1, 100); set(pom, 2, 200);
+    omap<int, int>* pomp = &pom;
+    int pomsum = 0;
+    for pomp: pk, pv { pomsum += pv; }
+    fails += eq_i("omap iteration through pointer", pomsum, 300);
+
+    umap<string, int> pum; set(pum, "x", 10); set(pum, "y", 20);
+    umap<string, int>* pump = &pum;
+    int pumsum = 0;
+    for pump: uk, uv { pumsum += uv; }
+    fails += eq_i("umap iteration through pointer", pumsum, 30);
+
+    // A pointer receiver must accept EVERY binding shape a value receiver
+    // accepts; the begin()/end() overload fallback knows only the two-binding
+    // key/value form. Single-binding entry form, through a pointer:
+    int pentry = 0;
+    for pomp: e { pentry += value(e) + *key(e); }
+    fails += eq_i("omap single-binding entry through pointer", pentry, 303);
+
+    int puentry = 0;
+    for pump: e { puentry += value(e); }
+    fails += eq_i("umap single-binding entry through pointer", puentry, 30);
+
+    // The key binding points at the map's own key, const, as the value binding points at its
+    // value: nothing is copied per iteration (C++'s `auto& [k, v]`, Rust's `(&K, &V)`).
+    umap<string, int> keyed; set(keyed, "a key longer than the inline buffer", 1);
+    omap<string, int> okeyed; set(okeyed, "an ordered key longer than inline", 2);
+    bool same_key = false;
+    int key_len = 0;
+    for keyed : kk, kv {
+        const string* kp = kk;
+        same_key = kp ==@ kk;
+        key_len = int(len(*kk));
+    }
+    for okeyed : ok, ov { const string* op = ok; key_len += int(len(*op)) + *ov; }
+    fails += eq_b("a map's key binding is a const pointer to its key", same_key, true);
+    fails += eq_i("and reads through it", key_len, 35 + 33 + 2);
+    // A set's element binding too, mirroring the map's key.
+    uset<string> uelems; add(uelems, "an element longer than the inline");
+    oset<string> oelems; add(oelems, "an ordered element past inline");
+    int elem_len = 0;
+    for uelems : ue { const string* up = ue; elem_len += int(len(*up)); }
+    for oelems : oe { const string* opp = oe; elem_len += int(len(*opp)); }
+    fails += eq_i("a set's element binding is a const pointer to its element", elem_len, 33 + 30);
+
+    // An Array through a pointer, which that fallback rejects outright
+    // ("iterator lacks elem()").
+    int[] parr; push(parr, 4); push(parr, 6);
+    int[]* parrp = &parr;
+    int parrsum = 0;
+    for parrp: v { parrsum += v; }
+    fails += eq_i("array iteration through pointer", parrsum, 10);
+
+    // A BODY THAT INTERPOLATES THE LOOP VARIABLE'S ADDRESS must still terminate.
+    // It takes both a backtick interpolation (a BLOCK EXPRESSION, whose inner
+    // statements each end where temporaries are destroyed) AND the loop
+    // variable's address inside it -- `&b`, or a `Box*` parameter reached by
+    // auto-ref, as in `print(`{name_of(x)}`)`.
+    //
+    // The counter is a cap: the failure is a loop that never ends, and a hung
+    // self-test takes the sweep with it. The cap turns that into a failing
+    // assertion.
+    {
+        Box[] boxes;
+        Box b1; b1.v = 3; push(boxes, b1);
+        Box b2; b2.v = 4; push(boxes, b2);
+
+        // THE ADDRESS IS TAKEN EXACTLY ONCE, AND ONLY INSIDE THE INTERPOLATION. That
+        // is the whole trigger: a second use after the string extends the loop
+        // variable's live range and the loop then terminates correctly. The first
+        // version of this test had that second use and passed against the broken
+        // compiler, which is the only way a regression test can be worse than none.
+        int seen = 0;
+        for boxes : b {
+            ++seen;
+            if (seen > 8) { break; }
+            string s = `v={boxed(&b)}`;
+        }
+        fails += eq_i("interpolating the loop variable's address runs once per element",
+                      seen, 2);
+
+        // The control: the same loop with no address taken inside the interpolation
+        // always worked, and keeping it here says which of the two ingredients moved
+        // if this pair ever disagrees again.
+        int plain = 0;
+        for boxes : b {
+            ++plain;
+            if (plain > 8) { break; }
+            string s = `v={b.v}`;
+        }
+        fails += eq_i("and so does one that only reads a field", plain, 2);
+    }
+
+    fails += eq_i("C-style init typed by a type parameter", sum_below(5), 10);
+    fails += eq_i("...at another instantiation", int(sum_below(i64(6))), 15);
+
+    // A container binder is the element's address and reads as its value, in a range
+    // bound as everywhere: 0+1+2 + 0+1+2+3+4 = 13, and 1..=3 from the second is 6.
+    {
+        i64[] lens = [3, 5];
+        i64 total = 0;
+        for lens : n {
+            for 0..n : i { total += i; }
+        }
+        for lens : n, k {
+            if (k == 1) { for 1..=n - 2 : j { total += j; } }
+        }
+        fails += eq_i("a container binder as a range bound", int(total), 19);
+        // A plain pointer the same way, as either bound; the literal takes the pointee's
+        // type, so i is an i32 here.
+        i32 lo = 2;
+        i32 hi = 6;
+        i32* lp = &lo;
+        i32* hp = &hi;
+        i32 span = 0;
+        for lp..hp : i { span += i; }
+        for 0..hp : i { span += i; }
+        fails += eq_i("pointer variables as range bounds", span, 2 + 3 + 4 + 5 + 15);
+    }
+
+    return fails;
+}

@@ -1,0 +1,42 @@
+// Self-test: a pointer passed where a value is wanted is dereferenced and COPIED, never moved.
+// `push` has a by-value `const T` overload and a move-aware `T&&` one; a `T*` argument (a for-each
+// cursor, a named pointer) must reach the first. A `T*` is not a temporary: reaching `T&&`
+// through T's copy constructor would hand the move the caller's own object, and the move leaves
+// it zeroed. `move(x)` still moves.
+import array;
+import string;
+import testkit;
+
+function two() -> string[] {
+    string[] a;
+    push(a, string("alpha"));
+    push(a, string("beta"));
+    return a;
+}
+
+function main() -> int {
+    int fails = 0;
+    {
+        string[] src = two();
+        string[] dst;
+        for src : x { push(dst, x); }
+        fails += eq_s("a cursor's element is copied: the source keeps it", src[0], "alpha");
+        fails += eq_s("and the second", src[1], "beta");
+        fails += eq_s("and the copy holds it", dst[1], "beta");
+    }
+    {
+        string[] src = two();
+        string[] dst;
+        string* p = &src[0];
+        push(dst, p);
+        fails += eq_s("a named pointer's object is copied", src[0], "alpha");
+        fails += eq_s("into the destination", dst[0], "alpha");
+    }
+    {
+        string s = "gamma";
+        string[] dst;
+        push(dst, move(s));
+        fails += eq_s("move() still moves the string in", dst[0], "gamma");
+    }
+    return fails;
+}

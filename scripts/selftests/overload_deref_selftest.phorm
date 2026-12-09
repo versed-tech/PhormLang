@@ -1,0 +1,62 @@
+// Self-test: a candidate that needs its argument auto-dereferenced is chosen only when
+// no candidate takes the argument without one, as Java considers unboxing only after
+// every overload that needs none. A string literal can reach an `int` parameter by
+// dereferencing to its first char and widening, which would tie the `string`
+// overload's converting constructor and lose or win by declaration order.
+import string;
+import testkit;
+
+// Each pair declares the deref route first, where a tie would go its way.
+function lit_int(int n) -> int { return 1; }
+function lit_int(string s) -> int { return 2; }
+
+function lit_char(char c) -> int { return 1; }
+function lit_char(string s) -> int { return 2; }
+
+struct Box { int n; };
+operator [](Box* b, int i) -> int { return 1; }
+operator [](Box* b, const string k) -> int { return 2; }
+
+// A deref still beats a cast to the generic pointer: `{p}` on a `string*` formats the string.
+function show(u8* p) -> int { return 1; }
+function show(string s) -> int { return 2; }
+
+// Among deref routes, the exact pointee still beats a widening.
+function width(i64 n) -> int { return 1; }
+function width(int n) -> int { return 2; }
+
+function only_int(int n) -> int { return n; }
+
+// A type with a constructor taking the `char*` and one a dereferenced `char` reaches (widened to
+// `int`) is priced by the first, which is the one built: a literal takes it, not the `char`.
+struct Small { int how; };
+function Small(char* s) -> Small { Small t; t.how = 1; return t; }
+function Small(int k) -> Small { Small t; t.how = 2; return t; }
+function char_or_small(char c) -> int { return 1; }
+function char_or_small(Small s) -> int { return 2 + 10 * s.how; }
+
+// A const string* is not a const string_view*: pointees never convert through a
+// constructor, which would read a string's bytes as a view's. Both pointees const
+// reached the constructor lift, and once the deref went to its tier that route won.
+function view_or_string(const string_view* v) -> int { return 1; }
+function view_or_string(const string s) -> int { return 2; }
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("a literal reaches string, not int", lit_int("a"), 2);
+    fails += eq_i("a literal reaches string, not char", lit_char("a"), 2);
+    fails += eq_i("a literal reaches Small through Small(char*), not char", char_or_small("a"), 12);
+    Box b;
+    fails += eq_i("a literal subscript reaches string", b["a"], 2);
+    fails += eq_i("an int subscript still reaches int", b[3], 1);
+    string s = "text";
+    string* sp = &s;
+    fails += eq_i("a string* reaches string over u8*", show(sp), 2);
+    int seven = 7;
+    int* ip = &seven;
+    fails += eq_i("an int* reaches int over i64", width(ip), 2);
+    fails += eq_i("an int* still reaches the only candidate", only_int(ip), 7);
+    const string* csp = &s;
+    fails += eq_i("a const string* reaches string, never string_view*", view_or_string(csp), 2);
+    return fails;
+}

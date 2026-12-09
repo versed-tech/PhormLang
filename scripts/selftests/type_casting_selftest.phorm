@@ -1,0 +1,66 @@
+// Self-test: numeric type casts. Covers int<->float/double, float<->double,
+// float/double->int truncation (incl. negatives), integer narrowing
+// (i32/i16/i8/u8/u16 with/without sign extension), chained conversions, and casts
+// in expression / call / comparison positions, plus the same-type no-op cast.
+import testkit;
+import string;   // a runtime value the sign-branch check below cannot fold
+
+function addI(int a, int b) -> int { return a + b; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- int -> float/double ---
+    int a = 42;   fails += eq_i("int to float", int(float(a)), 42);
+    int b = 123;  fails += eq_i("int to double", int(double(b)), 123);
+    int c = -42;  fails += eq_i("negative int to float", int(float(c)), -42);
+
+    // --- float/double -> int (truncation) ---
+    float f1 = 3.7;   fails += eq_i("float to int truncates", int(f1), 3);
+    double d1 = 9.9;  fails += eq_i("double to int truncates", int(d1), 9);
+    float f2 = -3.7;  fails += eq_i("negative float to int", int(f2), -3);
+    double d2 = -9.9; fails += eq_i("negative double to int", int(d2), -9);
+
+    // --- float <-> double ---
+    float f3 = 3.14;  fails += eq_i("float to double", int(double(f3) * 100.0), 314);
+    double d3 = 2.5;  fails += eq_i("double to float", int(float(d3) * 10.0), 25);
+
+    // --- integer narrowing ---
+    int n32 = 0x12345678; fails += eq_i("int narrowing i32", int(i32(n32)), 0x12345678);
+    int n16 = 0x12345678; fails += eq_i("int narrowing i16", int(i16(n16)), 0x5678);
+    int n8  = 0x12345678; fails += eq_i("int narrowing i8", int(i8(n8)), 0x78);
+    int sx  = 0xFF;   fails += eq_i("signed narrowing sign extension (i8)", int(i8(sx)), -1);
+    int ux  = 0xFF;   fails += eq_i("unsigned narrowing no sign extension (u8)", int(u8(ux)), 255);
+    int sx16 = 0xFFFF; fails += eq_i("i16 sign extension", int(i16(sx16)), -1);
+    int ux16 = 0xFFFF; fails += eq_i("u16 no sign extension", int(u16(ux16)), 65535);
+
+    // --- chained conversions ---
+    int ch = 42;
+    fails += eq_i("chain int->float->double->int", int(double(float(ch))), 42);
+    double chd = 123.456;
+    fails += eq_i("chain double->float->int", int(float(chd)), 123);
+
+    // --- casts in expression / call / comparison ---
+    double ed = 3.5;
+    fails += eq_i("cast in expression", int(ed) + int(ed * 2.0), 10);
+    double cx = 10.5; double cy = 20.7;
+    fails += eq_i("cast in function call", addI(int(cx), int(cy)), 30);
+    double cmp = 5.9;
+    fails += eq_i("cast in comparison", (int(cmp) == 5) ? 1 : 0, 1);
+
+    // A negative i32 from a double, sign-tested in a BRANCH. The arms make calls so it
+    // stays a branch the peephole fuses into CMP_RI_JL, whose interpreter handler once
+    // read the zero-extended i32 at 64 bits and called -1 non-negative.
+    double nd = double(len(string("x"))) - 2.0;
+    i32 ng = i32(nd);
+    if (ng < 0) { fails += eq_i("negative i32 from double branches as negative", 1, 1); }
+    else        { fails += eq_i("negative i32 from double branches as negative", 0, 1); }
+
+    // --- same-type no-op cast ---
+    int st = 42;
+    fails += eq_i("same-type int to int", int(st), 42);
+    double sd = 3.14;
+    fails += eq_i("same-type double to double", int(double(sd) * 100.0), 314);
+
+    return fails;
+}

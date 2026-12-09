@@ -1,0 +1,422 @@
+// Palette -- a filter box over a list of commands.
+//
+// Deliberately GENERIC, not "the command palette". It holds display rows and
+// opaque caller ids and knows nothing about commands, which is what keeps it
+// independent of `ui_cmd`. The command palette is this populated from the
+// registry; a file picker or a branch switcher is the same widget populated
+// from somewhere else.
+//
+// `ids` is the caller's own numbering, returned untouched by `selected`. The
+// widget never interprets it, so it can be a command index, a file handle, or
+// anything else the caller can look up.
+//
+// A leaf: no children.
+import ui;
+import ui_core;
+import array;
+import string;
+
+export struct State {
+    string prompt;
+    string filter;
+    // Spans, one row each: the caller can embolden the characters a filter
+    // matched. The palette does no matching itself -- it never learns what a
+    // fuzzy score is, which is what keeps it a sibling of the command registry
+    // rather than a dependent.
+    Span[][] items;
+    string[] hints;   // right-aligned per row, e.g. the binding
+    int[] ids;        // opaque, handed back on selection
+    int cursor;       // index into items
+    int scroll;       // first visible row
+    // ENTER WAS PRESSED, and the app has not collected it yet.
+    //
+    // THE WIDGET OWNS ITS ANSWER AND THE APP OWNS WHAT HAPPENS NEXT -- the same split
+    // `confirm` makes, and for a reason that is structural rather than stylistic: a
+    // TRAPPING overlay swallows every key its widget ignores, so an app driven by
+    // `app_run` never sees the Enter at all. Without this, a palette could only be a
+    // modal in an app that hand-wrote its event loop and peeked ahead of `handle_key`.
+    //
+    // Polled rather than delivered through a callback, because a callback would make
+    // the widget hold a function pointer into the application, and answering "which row"
+    // is all this knows how to do.
+    // One line centred between the filter and the list, or empty for none.
+    //
+    // ABOVE THE LIST because that is where the reader is: a palette is looked at
+    // from the top down, and a hint about what Enter does belongs next to the thing
+    // Enter will act on. In the status bar, on a tall window, it would sit a thousand
+    // pixels below the list it describes.
+    //
+    // SPANS, not a string, so the key names inside it can be bold while the prose
+    // around them stays muted -- a hint reads as one phrase and scans as two keys,
+    // and one style for the whole line can only do the first.
+    Span[] hint;
+    // THE CALLER DRAWS THE FILTER INSIDE A ROW, so this widget draws no header line
+    // and puts the caret at the end of the selected row instead.
+    //
+    // For a picker whose filter is ALSO a value -- say, the name of a new session it
+    // would create -- a header copy is the same text twice, and the copy that is
+    // not next to the thing it names reads as loose text rather than as a field.
+    bool inlineFilter;
+    bool answered;
+    // WHICH MODIFIERS WERE HELD when Enter answered. The palette assigns them no
+    // meaning -- that is the caller's -- but it is the only place that can still see
+    // them: the answer is POLLED a frame later, by which time the key is gone, and a
+    // trapping overlay means the app never sees the Enter itself.
+    u8 answerMods;
+};
+
+export function State() -> State {
+    State result;
+    result.cursor = 0;
+    result.scroll = 0;
+    return result;
+}
+
+// The caller's id for the highlighted row, or -1. The widget never interprets
+// what it hands back.
+export function selected(State* p) -> int {
+    if (p.cursor < 0 || p.cursor >= int(p.ids.len())) { return -1; }
+    return p.ids[size_t(p.cursor)];
+}
+
+// Has Enter been pressed since the last `take_answer`?
+export function answered(State* p) -> bool { return p.answered; }
+
+// ANSWERED, AND CLEARED IN ONE CALL, because a flag the caller has to remember to reset
+// is a flag that fires twice: the palette stays up while the app decides what to do, and
+// the next frame would run the same choice again. Returns the selected id so the two
+// facts a caller needs -- that it happened, and to what -- cannot come apart.
+export function take_answer(State* p) -> int {
+    if (!p.answered) { return -1; }
+    p.answered = false;
+    return selected(p);
+}
+
+// The modifiers the pending answer was given with. Read BEFORE `take_answer`, which
+// clears the answer; the mods are left alone so the order of the two reads cannot
+// matter.
+export function answer_mods(const State* p) -> u8 { return p.answerMods; }
+
+export function set_items_spans(State* p, Span[][] items, string[] hints, int[] ids) -> void {
+    p.items = items;
+    p.hints = hints;
+    p.ids = ids;
+    // Clamp rather than leave the cursor past the end: the next paint reads
+    // `items[cursor]`.
+    int n = int(p.items.len());
+    if (p.cursor >= n) { p.cursor = n - 1; }
+    if (p.cursor < 0) { p.cursor = 0; }
+}
+
+// Plain rows, default styling. Forwards so the clamp lives in one place.
+export function set_items(State* p, string[] items, string[] hints, int[] ids) -> void {
+    Span[][] rows;
+    for items : it {
+        Span[] one;
+        one.push(Span(it));
+        rows.push(one);
+    }
+    set_items_spans(p, rows, hints, ids);
+}
+
+// FOCUSABLE, so this can also sit in the layout tree as an ordinary pane.
+//
+// A picker can be a whole SCREEN rather than an overlay -- a first screen with
+// nothing behind it to float above -- and a widget that cannot take focus never
+// receives a key when it lives in the tree.
+//
+// Raised as a modal it is still reached through `t.modal` and focus never enters
+// it, so nothing about that path changes: a modal is not IN the tree, and the
+// focus walk cannot arrive at a node it does not contain.
+export function focusable(State* p) -> bool { return true; }
+
+// Interactive because a filter always accepts typing.
+export function interactive(UiCore* c, State* p, Rect r) -> bool { return true; }
+
+export function contexts(State* p) -> string[] {
+    string[] out;
+    out.push(string("palette"));
+    return out;
+}
+
+// Filtering and row movement.
+//
+// Enter and Esc are deliberately NOT consumed: running a selection means looking
+// it up in something this widget does not know about, so it stays the caller's
+// decision, and Esc falls through to the modal dismissal.
+export function key(State* p, KeyEvent k) -> WidgetCmd {
+    int n = int(p.items.len());
+    // TEXT ONLY, for the reason `input` states: a control chord arrives as a
+    // `Char`, and a filter box that took those would eat the application's
+    // shortcuts for as long as the palette was up.
+    if (is_text_key(k)) {
+        append_codepoint(&p.filter, k.ch);
+        // Any edit to the filter invalidates the position: the row under the
+        // cursor is about to be a different row.
+        p.cursor = 0;
+        p.scroll = 0;
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Backspace()) {
+        // A whole character, so the filter never ends inside one.
+        if (p.filter.len() > 0) { p.filter = substr(p.filter, 0, prev_codepoint_start(p.filter, p.filter.len())); }
+        p.cursor = 0;
+        p.scroll = 0;
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Up()) {
+        // WRAPS. A picker is a short ring, not a document: reaching the last
+        // entry should cost one keypress from the top, and stopping dead at row
+        // 0 reads as the list being stuck.
+        if (n > 0) {
+            if (p.cursor > 0) { p.cursor -= 1; } else { p.cursor = n - 1; }
+        }
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Down()) {
+        if (n > 0) {
+            if (p.cursor + 1 < n) { p.cursor += 1; } else { p.cursor = 0; }
+        }
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::PageUp()) {
+        p.cursor -= 10;
+        if (p.cursor < 0) { p.cursor = 0; }
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::PageDown()) {
+        p.cursor += 10;
+        if (p.cursor >= n) { p.cursor = n - 1; }
+        if (p.cursor < 0) { p.cursor = 0; }
+        return cmd_consumed();
+    }
+    // ENTER IS THE ANSWER. Consumed rather than ignored, so a trapping overlay does not
+    // swallow it on the way to an app that would never have been told.
+    if (k.code == KeyCode::Enter()) {
+        p.answered = true;
+        p.answerMods = k.mods;
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Home()) { p.cursor = 0; return cmd_consumed(); }
+    if (k.code == KeyCode::End()) {
+        p.cursor = n - 1;
+        if (p.cursor < 0) { p.cursor = 0; }
+        return cmd_consumed();
+    }
+    return cmd_ignore();
+}
+
+// Pasted text goes into the filter, on one line.
+export function paste(State* p, string text) -> WidgetCmd {
+    for 0..text.len() : i {
+        char c = text[i];
+        if (c != '\r' && c != '\n') { append(p.filter, c); }
+    }
+    p.cursor = 0;
+    p.scroll = 0;
+    return cmd_consumed();
+}
+
+// Clear the filter and the position, so a picker never opens showing the last
+// search.
+// Set the muted line between the filter and the list. Empty removes it, and the
+// two rows it costs come back.
+export function set_hint(State* p, Span[] h) -> void { p.hint = h; }
+
+// Draw no header line; the caret follows the selected row instead.
+export function set_inline_filter(State* p, bool on) -> void { p.inlineFilter = on; }
+
+export function reset(State* p) -> void {
+    p.answered = false;
+    p.filter = "";
+    p.cursor = 0;
+    p.scroll = 0;
+}
+
+export function move_cursor(State* p, int delta) -> void {
+    int n = int(p.items.len());
+    if (n <= 0) { p.cursor = 0; return; }
+    p.cursor += delta;
+    if (p.cursor < 0) { p.cursor = 0; }
+    if (p.cursor >= n) { p.cursor = n - 1; }
+}
+
+// A caret: one reversed space at pixel (x, y), in the `input-cursor` context `input`
+// draws its own with, clipped at `limit`.
+function _caret(UiCore* c, i32 x, i32 y, i32 limit) -> void {
+    string[] ctx;
+    ctx.push(string("input-cursor"));
+    ctx_push(c, ctx);
+    put_line_text(c, x, y, limit - x, " ", "default", COLOR_DEFAULT);
+    ctx_pop(c, 1);
+}
+
+export function paint(UiCore* c, State* p, Rect rpx, bool focused) -> void {
+    TextMetrics tm = text_metrics(c, "default");
+    i32 ch = tm.lineH;
+    i32 cw = tm.charW;
+    // The arrangement is in ROWS of the palette's line; `rpx` places them.
+    Rect r = Rect(0, 0, rpx.w / cw, rpx.h / ch);
+    if (r.h < 1) { return; }
+
+    string head;
+    if (!p.inlineFilter) {
+        append(head, p.prompt);
+        append(head, p.filter);
+        i32 headW = put_line_text(c, rpx.x, rpx.y, rpx.w, head, "strong",
+                                  COLOR_DEFAULT);
+    // A block where the caret sits, so an empty filter still shows a cursor.
+    //
+    // Reverse video is right HERE and wrong for the selected row below, and the
+    // difference is size: one inverted cell reads as a caret, which is the
+    // oldest convention there is, while an inverted full-width row reads as a
+    // hole punched in the surface. `input` draws its caret the same way.
+        if (headW < rpx.w) { _caret(c, rpx.x + headW, rpx.y, rpx.x + rpx.w); }
+    }
+
+    // A BLANK ROW BETWEEN THE FILTER AND THE LIST.
+    //
+    // Adjacent, the first result would sit directly under what was being typed
+    // and the two would read as one block -- no way to see where the query ends
+    // and the answers begin. They are different KINDS of thing (an entry field
+    // and its results), and this kit separates those with space rather than
+    // with a rule, as it does between panes. A whole row, because the widget lays out at one line pitch and vertical
+    // space here is measured in rows; finer padding is the overlay's job and
+    // it already insets this box by `box.pad`.
+    //
+    // Below three rows there is a filter and nothing else. That is honest for a
+    // box too short to hold a list, and a palette is never that short in
+    // practice -- the alternative, dropping the gap to win one result row,
+    // would make the spacing depend on the height and look like a bug.
+    if (r.h < 3) { return; }
+    // Two rows for the filter and its gap, or none when the caller draws it inline.
+    i32 listTop = p.inlineFilter ? r.y : r.y + 2;
+
+    // THE HINT, centred, muted, with the blank row kept on both sides of it -- the
+    // same separation argument as above, applied twice: it is a different kind of
+    // thing from the filter AND from the results.
+    //
+    // DROPPED RATHER THAN SQUEEZED when the box is too short to hold it and a list
+    // as well. A hint that eats the last two result rows is worse than no hint, and
+    // this widget already refuses to trade the gap for a row on the same grounds.
+    if (p.hint.len() > 0 && r.h >= 5) {
+        // Centred by its MEASURED width.
+        i32 hx = (rpx.w - i32(text_width(c, p.hint) + 0.5)) / 2;
+        if (hx < 0) { hx = 0; }
+        put_line(c, rpx.x + hx, rpx.y + 2 * ch, rpx.w - hx, p.hint, COLOR_DEFAULT);
+        listTop = r.y + 4;
+    }
+
+    // THE LIST HAS ITS OWN PITCH: a line plus `listrow`'s vertical padding. At one
+    // line pitch the selection band would be exactly as tall as the glyphs in it,
+    // the cramped look of an unstyled list. The filter and hint above keep the
+    // line pitch, so `listTop` is still counted in lines. On a cell surface the
+    // padding resolves to 0 and the pitch is the line.
+    ResolvedStyle lr = style_of(c, "listrow");
+    i32 pitch = ch + lr.padding.top + lr.padding.bottom;
+    i32 listY = rpx.y + listTop * ch;
+    i32 rows = (rpx.y + rpx.h - listY) / pitch;
+    if (rows < 1) { return; }
+    i32 padL = lr.padding.left;
+    i32 padR = lr.padding.right;
+
+    // Keep the cursor inside the window. Without this a long result list
+    // scrolls the highlight straight off the bottom and the picker looks dead.
+    if (p.cursor < p.scroll) { p.scroll = p.cursor; }
+    if (p.cursor >= p.scroll + int(rows)) { p.scroll = p.cursor - int(rows) + 1; }
+    if (p.scroll < 0) { p.scroll = 0; }
+
+    // A SCROLLBAR, because a filtered list is exactly where you cannot tell how
+    // much you are not seeing.
+    //
+    // Type two characters, get forty matches, see twelve: without a bar nothing
+    // on screen indicates the other twenty-eight. A log at least has a growing
+    // body of text to imply its own length; a picker looks complete at any height.
+    // `paint_scrollbar` is the kit's shared helper.
+    //
+    // THE SCROLL DIRECTIONS ARE OPPOSITE and that is the whole of the
+    // conversion. The helper takes a log's scroll, counting BACK from the newest
+    // line so 0 is the bottom; a palette holds the FIRST VISIBLE row, counting
+    // forward from the top so 0 is the top. Passing ours straight in would put
+    // the thumb at the wrong end and move it the wrong way.
+    int total = int(p.items.len());
+    if (total > int(rows) && r.w >= 1) {
+        int maxScroll = total - int(rows);
+        int fromBottom = maxScroll - p.scroll;
+        // One style for the whole instrument, as in logview and tree.
+        ResolvedStyle sb = style_of(c, "scrollbar");
+        i32 strip = cw;
+        paint_scrollbar(&c.decor,
+                        Rect(rpx.x + rpx.w - strip, listY, strip, rows * pitch),
+                        sb.fg, total, rows, fromBottom, sb.outlineWidth.top,
+                        AXIS_VERTICAL);
+    }
+
+    // THE SELECTED ROW IS A DECOR FILL, NOT REVERSE VIDEO.
+    //
+    // Reverse swaps the surface's own foreground and background, so the
+    // highlighted row would come out as a hard near-white bar -- the loudest mark
+    // in the window sitting on the list, and an opaque rectangle over a panel that
+    // is rounded. The tab bar and the status bar avoid it for the same reason.
+    //
+    // `logview` defines WHAT a selection is in this kit -- `TOKEN_SELECTION`'s
+    // background, a role that exists so a selection has a constant colour
+    // instead of inverting whatever the line happened to be. `tabs` defines
+    // WHERE it goes: a fill that wants a radius is chrome, and chrome is decor,
+    // because a cell background is a rectangle by construction.
+    //
+    // Using the token rather than the surface fill also survives the case the
+    // tab bar guards against by hand -- a theme that sets two adjacent
+    // surfaces to the same colour hides a highlight built from them, and
+    // `TOKEN_SELECTION` is a separate role that cannot collapse that way. That
+    // is why this needs no second signal, and it must not have one: the caller
+    // owns the row's styling (the demo emboldens the characters the filter
+    // matched), so a whole-row weight or colour from the widget would erase the
+    // match highlight on the one row the user is looking at.
+    //
+    // Full width, for logview's reason: a highlight that stops at the last
+    // character makes a list of ragged rows hard to read as one band.
+    int n = int(p.items.len());
+    for (i32 row = 0; row < rows; ++row) {
+        int i = p.scroll + int(row);
+        if (i >= n) { break; }
+        if (i == p.cursor) {
+            // THE BAND OWNS ITS OWN CORNERS, rather than borrowing the radius of
+            // the card it sits on -- so a pack can round the highlight without
+            // rounding every pane, or the reverse.
+            ResolvedStyle sel = style_of(c, "selection");
+            decor_fill(&c.decor,
+                       Rect(rpx.x, listY + row * pitch, rpx.w, pitch),
+                       sel.bg, 0, sel.cornerRadius.tl);
+        }
+        // NO line background. The band is decor, so each span keeps exactly the
+        // styling it asked for and the band shows behind it.
+        i32 y = listY + row * pitch + lr.padding.top;
+        i32 wrote = put_line(c, rpx.x + padL, y, rpx.w - padL - padR, p.items[size_t(i)],
+                             COLOR_DEFAULT);
+
+        // THE CARET, on the selected row, when the filter is drawn inline. Same
+        // one-inverted-cell convention as the header's -- it is the caller's row
+        // text that ends with the filter, so the end of what was written IS where
+        // the next character will land.
+        if (p.inlineFilter && i == p.cursor) {
+            i32 at = rpx.x + padL + wrote;
+            if (at < rpx.x + rpx.w - padR) { _caret(c, at, y, rpx.x + rpx.w - padR); }
+        }
+
+        // The binding, right-aligned by its MEASURED width -- what is shown is what
+        // actually fires. Muted, because it is chrome: the title is what the eye
+        // should land on, and the chord is there to be read once it has. Same call
+        // `input` makes about its prompt.
+        if (i < int(p.hints.len())) {
+            Span[] hs;
+            hs.push(Span(p.hints[size_t(i)], string("muted")));
+            i32 hw = i32(text_width(c, hs) + 0.5);
+            if (hw > 0 && hw + padL + padR < rpx.w) {
+                put_line(c, rpx.x + rpx.w - hw - padR, y, hw, hs, COLOR_DEFAULT);
+            }
+        }
+    }
+}
+
+// A leaf: neither `children` nor `arrange`, both defaulted by the generator.

@@ -1,0 +1,2 @@
+import string;
+function main() -> int { int a=1; int b=0; for 0..8 : i { int t=a+b; b=a; a=t; } print(`r={a} {b}`); return 0; }

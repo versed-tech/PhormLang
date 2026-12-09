@@ -1,0 +1,67 @@
+// hypre -- the reference the relaxation team (iterative.phorm, RelaxTeam) is compared against.
+// Bench-only: the library never links it.
+//
+// The pinned build: hypre 2.33.0 from source, MSVC Release, BUILD_SHARED_LIBS with
+// CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS (hypre declares no exports of its own, and the relaxation
+// sweep, hypre_BoomerAMGRelax, is an internal function), HYPRE_ENABLE_MPI=OFF (sequential:
+// MPI_Comm is an int, MPI_COMM_WORLD 0) and HYPRE_ENABLE_OPENMP=ON (MSVC's OpenMP, vcomp140),
+// CMAKE_C_STANDARD=11 (pilut picks <stdbool.h> off __STDC_VERSION__, which MSVC defines only
+// under /std). Install it anywhere and put its bin directory (the one holding HYPRE.dll) on PATH;
+// on Linux the same configuration's libHYPRE.so on the loader's path.
+// Default integer build: HYPRE_Int and
+// HYPRE_BigInt are int, HYPRE_Real double. A machine without it fails to load this module
+// rather than skipping, so a missing baseline is never read as a result.
+//
+// Handles (HYPRE_IJMatrix, HYPRE_ParCSRMatrix, HYPRE_IJVector, HYPRE_ParVector) are opaque
+// pointers here, `u8*`; the functions return hypre's error flag, 0 on success.
+
+export const int HYPRE_COMM_WORLD = 0;     // the sequential build's MPI_COMM_WORLD
+export const int HYPRE_PARCSR     = 5555;
+
+// hypre_BoomerAMGRelax's relax_type values used by the comparison (par_relax.c).
+export const int HYPRE_RELAX_JACOBI    = 0;   // weighted Jacobi; threads split the rows, barrier per sweep
+export const int HYPRE_RELAX_HYBRID_GS = 3;   // forward GS in each thread's rows, the old u across threads
+export const int HYPRE_RELAX_CHAOTIC   = 5;   // GS in place across threads (no copy), barrier per sweep
+export const int HYPRE_RELAX_HYBRID_SSOR = 6; // type 3 forward, then backward: symmetric GS at omega 1
+
+export #from #if (PLATFORM == "Windows") "HYPRE.dll" #else "libHYPRE.so" #endif {
+    extern function HYPRE_Initialize() -> int;
+    extern function HYPRE_Finalize() -> int;
+
+    extern function HYPRE_IJMatrixCreate(int comm, int ilower, int iupper, int jlower, int jupper,
+                                         u8** matrix) -> int;
+    extern function HYPRE_IJMatrixSetObjectType(u8* matrix, int type) -> int;
+    extern function HYPRE_IJMatrixInitialize(u8* matrix) -> int;
+    extern function HYPRE_IJMatrixSetValues(u8* matrix, int nrows, int* ncols, const int* rows,
+                                            const int* cols, const double* values) -> int;
+    extern function HYPRE_IJMatrixAssemble(u8* matrix) -> int;
+    extern function HYPRE_IJMatrixGetObject(u8* matrix, u8** object) -> int;
+    extern function HYPRE_IJMatrixDestroy(u8* matrix) -> int;
+
+    extern function HYPRE_IJVectorCreate(int comm, int jlower, int jupper, u8** vector) -> int;
+    extern function HYPRE_IJVectorSetObjectType(u8* vector, int type) -> int;
+    extern function HYPRE_IJVectorInitialize(u8* vector) -> int;
+    extern function HYPRE_IJVectorSetValues(u8* vector, int nvalues, const int* indices,
+                                            const double* values) -> int;
+    extern function HYPRE_IJVectorAssemble(u8* vector) -> int;
+    extern function HYPRE_IJVectorGetObject(u8* vector, u8** object) -> int;
+    extern function HYPRE_IJVectorGetValues(u8* vector, int nvalues, const int* indices,
+                                            double* values) -> int;
+    extern function HYPRE_IJVectorDestroy(u8* vector) -> int;
+
+    // y = alpha A x + beta y
+    extern function HYPRE_ParCSRMatrixMatvec(double alpha, u8* a, u8* x, double beta, u8* y) -> int;
+    extern function HYPRE_ParVectorCopy(u8* x, u8* y) -> int;
+    extern function HYPRE_ParVectorInnerProd(u8* x, u8* y, double* prod) -> int;
+
+    // One relaxation sweep of `relax_type` over every point (relax_points 0: cf_marker unread).
+    extern function hypre_BoomerAMGRelax(u8* a, u8* f, int* cf_marker, int relax_type, int relax_points,
+                                         double relax_weight, double omega, double* l1_norms, u8* u,
+                                         u8* vtemp, u8* ztemp) -> int;
+}
+
+// The OpenMP runtime hypre was built against: its thread count is the comparison's.
+export #from "vcomp140" {
+    extern function omp_set_num_threads(int n) -> void;
+    extern function omp_get_max_threads() -> int;
+}

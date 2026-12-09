@@ -1,0 +1,181 @@
+// Self-test: operators. In conphorm (test_operators.cpp): the two [error]
+// cases (wrong subscript index type / undefined custom op) and the
+// [fixity-merge] conflict case assert the program fails to COMPILE, and the
+// [fixity][pmod] case round-trips a user operator's fixity through a temp .pmod
+// on disk — a module-serialization contract, not a running-program value.
+//
+// A single program has one operator namespace, so distinct semantics get
+// distinct lexemes here:
+//   $$  null-coalescing int (a != 0 ? a : b)
+//   ~~  generic return-lhs      ^^  generic return-rhs
+// Covers: operator[] (1/2-index, read/write, int*/double*/large-return/auto-ref
+// pointer receiver), operator() (functor, multi-call, 2-arg), user infix
+// + - *, #operator custom ops (assoc, precedence, prefix, struct operands,
+// bool-return), generic operators, per-slot fixity merge, and combined use.
+import string;
+import testkit;
+
+// --- structs for operator[] / operator() ---
+struct Vec3 { double x; double y; double z; };
+struct Mat2 { double m00; double m01; double m10; double m11; };
+struct Pair { int first; int second; };
+struct Vec2 { int x; int y; };
+struct Big  { int a; int b; int c; };
+struct Adder      { int offset; };
+struct Multiplier { int factor; };
+struct LinComb    { int a; int b; };
+enum   Color { Red, Green, Blue };
+
+// Pointer receivers, because these hand back a pointer INTO the receiver and
+// the caller then writes through it (`vw[0] = 10.0`). A POD aggregate is passed
+// by value -- reference/ch06-functions.tex, "POD types ... Passed by value" --
+// so a value receiver is the callee's own copy and its address dies with the
+// call. Auto-ref supplies the `&` at the call site, so `v3[0]` is unchanged.
+// Same shape as the `Big*` / `Color*` operators below.
+operator [] (Vec3* v, int i) -> double* { if (i == 0) { return &v.x; } if (i == 1) { return &v.y; } return &v.z; }
+operator [] (Mat2* m, int r, int c) -> double* {
+    if (r == 0) { if (c == 0) { return &m.m00; } return &m.m01; }
+    if (c == 0) { return &m.m10; } return &m.m11;
+}
+operator [] (Pair* p, int i) -> int* { if (i == 0) { return &p.first; } return &p.second; }
+operator [] (Vec2* v, int i) -> int*  { if (i == 0) { return &v.x; } return &v.y; }
+operator [] (Big* arr, int i) -> Big { if (i == 0) { return Big{10, 20, 30}; } return Big{40, 50, 60}; }
+operator [] (Color* c, int i) -> int { if (c.tag == Color::Green) { return 42; } return -1; }
+
+operator () (Adder a, int x)          -> int { return a.offset + x; }
+operator () (Multiplier m, int x)     -> int { return m.factor * x; }
+operator () (LinComb lc, int x, int y) -> int { return lc.a * x + lc.b * y; }
+
+// --- user-defined infix on Vec2 ---
+operator +  (Vec2 a, Vec2 b) -> Vec2 { return Vec2{a.x + b.x, a.y + b.y}; }
+operator -  (Vec2 a, Vec2 b) -> Vec2 { return Vec2{a.x - b.x, a.y - b.y}; }
+operator *  (Vec2 v, int s)  -> Vec2 { return Vec2{v.x * s, v.y * s}; }
+
+// --- custom operators (#operator) ---
+#operator "$$", infix, 3, right
+operator $$ (int a, int b) -> int { if (a != 0) { return a; } return b; }        // null-coalesce int
+
+#operator "~~", infix, 3, right
+operator<T> ~~ (T lhs, T rhs) -> T { return lhs; }                                // generic return-lhs
+
+#operator "^^", infix, 3, right
+operator<T> ^^ (T lhs, T rhs) -> T { return rhs; }                                // generic return-rhs
+
+#operator "<>", infix, 5, left
+operator <> (int a, int b) -> int { return a * 10 + b; }
+
+#operator "**", infix, 9, left
+operator ** (Vec2 a, Vec2 b) -> int { return a.x * b.x + a.y * b.y; }             // struct operands (dot)
+
+#operator "##", prefix, 12, right
+operator ## (int a) -> int { return a * a; }                                      // prefix
+
+#operator "<+>", infix, 2, left
+#operator "<*>", infix, 8, left
+operator <+> (int a, int b) -> int { return a + b; }
+operator <*> (int a, int b) -> int { return a * b; }
+
+#operator "<=>", infix, 4, left
+operator <=> (int a, int b) -> int { if (a < b) { return -1; } if (a > b) { return 1; } return 0; }
+
+#operator "|?|", infix, 4, left
+operator<T> |?| (T a, T b) -> T { if (a < b) { return a; } return b; }            // generic min
+
+// per-slot fixity merge: same lexeme, prefix + infix into independent slots.
+#operator "%%", prefix, 30, left
+#operator "%%", infix, 5, left
+operator %% (int x)        -> int { return x + 100; }
+operator %% (int a, int b) -> int { return a * 10 + b; }
+
+function fclose(double v, double lo, double hi) -> bool { return v > lo && v < hi; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- operator[] : read via return pointer (double*) ---
+    Vec3 v3 = Vec3{1.0, 2.0, 3.0};
+    fails += ok("subscript read double*", fclose(v3[0], 0.9, 1.1) && fclose(v3[1], 1.9, 2.1) && fclose(v3[2], 2.9, 3.1));
+    // write through subscript
+    Vec3 vw = Vec3{0.0, 0.0, 0.0};
+    vw[0] = 10.0; vw[1] = 20.0; vw[2] = 30.0;
+    fails += ok("write through subscript", fclose(vw[0] + vw[1] + vw[2], 59.9, 60.1));
+    // used in expression
+    Vec3 ve = Vec3{2.0, 3.0, 6.0};
+    fails += ok("subscript in expression", fclose(ve[0]*ve[0] + ve[1]*ve[1] + ve[2]*ve[2], 48.9, 49.1));
+    // multi-index read
+    Mat2 m = Mat2{1.0, 2.0, 3.0, 4.0};
+    fails += ok("multi-index read", fclose(m[0, 0] + m[1, 1], 4.9, 5.1));
+    // multi-index write
+    Mat2 mw = Mat2{0.0, 0.0, 0.0, 0.0};
+    mw[0, 0] = 1.0; mw[0, 1] = 2.0; mw[1, 0] = 3.0; mw[1, 1] = 4.0;
+    fails += ok("multi-index write", fclose(mw[0,0] + mw[0,1] + mw[1,0] + mw[1,1], 9.9, 10.1));
+    // int fields
+    Pair pr = Pair{10, 20};
+    fails += eq_i("subscript int fields", pr[0] + pr[1], 30);
+    // large value-type return (>8 bytes: hidden return pointer)
+    Big bg;
+    Big got = bg[1];
+    fails += eq_i("subscript large-return value type", got.a + got.b + got.c, 150);
+    // pointer first parameter auto-ref (receiver is an enum by value)
+    Color cg = Color::Green();
+    fails += eq_i("subscript pointer-receiver auto-ref", cg[0], 42);
+
+    // --- operator() : functor / multi-call / 2-arg ---
+    Adder add5 = Adder{5};
+    fails += eq_i("call-op basic functor", add5(10), 15);
+    Multiplier mul3 = Multiplier{3};
+    fails += eq_i("call-op multiple calls", mul3(10) + mul3(20), 90);
+    LinComb lc = LinComb{2, 3};
+    fails += eq_i("call-op two-argument", lc(4, 5), 23);
+
+    // --- user-defined infix + - * ---
+    Vec2 ap = Vec2{1, 2} + Vec2{3, 4};
+    fails += eq_i("infix +", ap.x + ap.y, 10);
+    Vec2 sp = Vec2{10, 20} - Vec2{3, 5};
+    fails += eq_i("infix -", sp.x + sp.y, 22);
+    Vec2 mp = Vec2{3, 4} * 5;
+    fails += eq_i("infix *", mp.x + mp.y, 35);
+
+    // --- #operator custom ops ---
+    fails += eq_i("custom infix (null-coalesce, lhs zero)", 0 $$ 42, 42);
+    fails += eq_i("custom op returns first when nonzero", 7 $$ 42, 7);
+    fails += eq_i("right-assoc chaining", 0 $$ 0 $$ 99, 99);
+    fails += eq_i("left associativity", 1 <> 2 <> 3, 123);
+    fails += eq_i("custom op with struct operands", Vec2{3, 4} ** Vec2{5, 6}, 39);
+    fails += eq_i("prefix custom operator", ## 7, 49);
+    fails += eq_i("precedence ordering", 2 <+> 3 <*> 4, 14);
+    fails += eq_i("mixed custom and builtin", (0 $$ 5) + 10, 15);
+    int cmp1 = 3 <=> 5; int cmp2 = 5 <=> 3; int cmp3 = 4 <=> 4;
+    fails += eq_i("three-way compare custom op", cmp1 + cmp2 * 10 + cmp3 * 100, 9);
+
+    // --- generic operators ---
+    fails += eq_i("generic op basic (return lhs)", 42 ~~ 99, 42);
+    int gx = 3 ~~ 5; double gy = 1.5 ~~ 2.5;
+    fails += ok("generic int + double specializations", gx == 3 && fclose(gy, 1.49, 1.51));
+    double gy2 = 1.5 ~~ 2.5; int gx2 = 3 ~~ 5;   // double specialized first
+    fails += ok("generic double-first then int", gx2 == 3 && fclose(gy2, 1.49, 1.51));
+    fails += eq_i("generic returns second (default)", 10 ^^ 42, 42);
+    int na = 0 $$ 0 $$ 42; int nb = 7 $$ 99;
+    fails += eq_i("null-coalescing pattern", na + nb, 49);
+    int gsx = 10 |?| 3; int gsy = 1 |?| 7;
+    fails += eq_i("generic op with control flow (min)", gsx + gsy, 4);
+    int sa = 10 ~~ 20; int sb = 30 ~~ 40;
+    fails += eq_i("same specialization used twice", sa + sb, 40);
+    int ta = 1 ~~ 2; double tb = 3.14 ~~ 2.71; bool tc = true ~~ false;
+    fails += ok("three type specializations", ta == 1 && tb > 3.0 && tc);
+    Vec2 co = Vec2{1, 2} + Vec2{3, 4};
+    fails += eq_i("generic coexists with non-generic +", co.x + co.y + (10 + 20), 40);
+
+    // --- combined features ---
+    Vec2 cc = Vec2{1, 2} + Vec2{3, 4};
+    fails += eq_i("operator[] and operator+ combined", cc[0] + cc[1], 10);
+    Adder ca = Adder{10}; Adder cb = Adder{20};
+    fails += eq_i("operator() with operator+", ca(5) + cb(5), 40);
+    Pair cp = Pair{0, 42};
+    fails += eq_i("#operator and operator[] together", cp[0] $$ cp[1], 42);
+
+    // --- per-slot fixity merge: prefix %% and infix %% coexist ---
+    fails += eq_i("per-slot fixity merge (prefix + infix)", %%5 + (3 %% 4), 139);
+
+    return fails;
+}

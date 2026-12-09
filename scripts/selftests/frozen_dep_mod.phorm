@@ -1,0 +1,33 @@
+// Helper module for frozen_dep_selftest -- the DEPENDENCY half. Not a
+// *_selftest, so the runner never runs it directly; it is resolved via `import`
+// from the selftest's directory, like testkit.
+//
+// The frozen global has to live HERE, in an imported module. A `#run` global is
+// frozen into a relocatable image in rodata, and the module's __phorm_thaw
+// patches that image's internal pointer slots in place: its RODATA_ADDRs point
+// INSIDE the image (image + slot offset), not at the start of a rodata entry. A
+// program's own thaw body is never served, so a frozen global in the PROGRAM does
+// not exercise the path. An imported module's thaw is served into the program,
+// and that serve has to relocate an address inside an entry, and give the image
+// a copy the thaw can write without touching interned content.
+//
+// The string and the string[] are what put pointer slots inside the image.
+import std;
+
+export struct FrozenTable {
+    string title;
+    string[] rows;
+    int count;
+}
+
+function _build() -> FrozenTable {
+    FrozenTable t;
+    t.title = "frozen dependency table";
+    push(t.rows, string("first row"));
+    push(t.rows, string("second row"));
+    push(t.rows, string("third row"));
+    t.count = 3;
+    return t;
+}
+
+export FrozenTable FROZEN_TABLE = #run { return _build(); };

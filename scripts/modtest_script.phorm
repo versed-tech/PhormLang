@@ -1,0 +1,43 @@
+// modtest_script.phorm — Test script for module system debugging
+//
+// Module hierarchy:
+//   modtest_genA.phorm  — defines generic Box<T>, wrap<T>, unwrap<T>
+//   modtest_genB.phorm  — defines a DIFFERENT Box<T> (same name, different struct: has tag field)
+//                         Used to test disambiguation when two modules define same-named generics.
+//   modtest_userA.phorm — imports genA, exports make_box(int) and get_val(Box<int>)
+//                         This causes Box<int> specialization to be compiled in userA's pmod.
+//   modtest_userB.phorm — also imports genA, exports double_box(int)
+//                         This causes the SAME Box<int> specialization to be compiled in userB's pmod.
+//                         Tests deduplication: both userA and userB have wrap@int in their IR.
+//
+// Test cases:
+//   1. Basic generic specialization: userA calls genA's wrap<int>/unwrap<int>
+//   2. Shared specialization: userB also uses genA's wrap<int>, same callable
+//   3. (Future) Import both genA and genB in a script — requires qualified calls
+//      to disambiguate: modtest_genA.wrap(x) vs modtest_genB.wrap(x)
+//
+// Expected: return 20 (v1=10 from make_box, v2=10 from double_box(5) = 5*2)
+//
+// Run with:
+//   PHORM_NO_PRELUDE=1 PHORM_MODULES_PATH=scripts/modules phorm scripts/modtest_script.phorm
+//
+// Debug with:
+//   PMOD_DEBUG=1 CALLABLES_DEBUG=1 PHORM_NO_PRELUDE=1 PHORM_MODULES_PATH=scripts/modules \
+//     phorm scripts/modtest_script.phorm > trace/modtest_debug.txt 2>&1
+//   grep -E "WARNING|registerFunction|linked|writeIR fn:" trace/modtest_debug.txt
+
+import modtest_userA;
+import modtest_userB;
+
+function main() -> int {
+    // Test 1: userA wraps and unwraps via genA's Box<int>
+    Box<int> b1 = make_box(10);
+    int v1 = get_val(b1);
+
+    // Test 2: userB also uses genA's Box<int>
+    Box<int> b2 = double_box(5);
+    int v2 = get_val(b2);
+
+    // v1=10, v2=10 -> return 20
+    return v1 + v2;
+}

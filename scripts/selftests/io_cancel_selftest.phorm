@@ -1,0 +1,136 @@
+// io_cancel_selftest.phorm -- abandoning a connection from ANOTHER actor.
+//
+// The case it pins: a worker parked on a provider that accepted the connection and never
+// answered. An actor parked in a read runs no code, so a cancel flag cannot reach it; only
+// ending the read does. Otherwise the process waits out the whole hold at exit, because the
+// runtime joins actors.
+//
+// Each case: a server thread accepts and HOLDS the connection, answering nothing, until the
+// test releases it. A reader actor parks in a read on that connection. The test cancels from
+// main, then checks the reader returned well inside the hold -- so a cancel that does not land
+// shows as a timeout, never as a pass by accident.
+import string;
+import fs;
+import atomic;
+import thread;
+import io;
+import http_transport;
+import testkit;
+
+const int HOLD_MS = 3000;     // the server's hold; release comes from the test before this
+const int PARK_MS = 200;      // time for the reader to park, once it has reached its read
+const int WAIT_MS = 1500;     // a cancelled reader must be back within this
+
+struct Probe {
+    IoCancel slot;
+    Transport tp;
+    int port;
+    bool viaTransport;
+    atomic<i32> reading;      // the reader is connected and about to read
+    atomic<i32> done;
+    atomic<i32> release;      // the server holds until this is set
+    i64 elapsedUs;
+    int got;                  // the read's byte count; -1 failure, -2 connect failed
+};
+
+actor reader() receives Probe* {
+    Probe* p = receive();
+    if (p ==@ null) { return; }
+    i64 t0 = timer_start();
+    if (p.viaTransport) {
+        // The transport path: a transport pointed at a cancel slot, reading a response head
+        // that never comes.
+        p.tp.cancel =@ &p.slot;
+        TransportResult<bool> c = transport_connect(&p.tp, "127.0.0.1", p.port, false);
+        if (c.tag == TransportResult<bool>::error) {
+            p.got = -2;
+        } else {
+            t0 = timer_start();
+            store(&p.reading, 1);
+            p.got = int(len(read_until_headers_end(&p.tp, 65536)));
+            transport_teardown(&p.tp);
+        }
+    } else {
+        Socket s = connect("127.0.0.1", p.port);
+        if (s.tag == Socket::error) {
+            p.got = -2;
+        } else {
+            io_cancel_attach(&p.slot, s);
+            u8<64> buf;
+            t0 = timer_start();
+            store(&p.reading, 1);
+            SocketRW rw = io_read(s, buf);
+            p.got = rw.tag == SocketRW::bytes ? rw.bytes : -1;
+            io_cancel_detach(&p.slot);
+            close_socket(s);
+        }
+    }
+    p.elapsedUs = i64(timer_elapsed_us(t0));
+    store(&p.done, 1);
+}
+
+// Accept one connection and hold it, silent, until released or HOLD_MS passes.
+function hold_one(Socket listener, Probe* p) -> Thread {
+    return spawn_thread(closure() -> void {
+        Socket c = accept(listener);
+        int waited = 0;
+        while (load(&p.release) == 0 && waited < HOLD_MS) { sleep_ms(10); waited += 10; }
+        close_socket(c);
+    });
+}
+
+function wait_done(Probe* p, int ms) -> bool {
+    int waited = 0;
+    while (load(&p.done) == 0 && waited < ms) { sleep_ms(10); waited += 10; }
+    return load(&p.done) != 0;
+}
+
+// One case end to end; answers the failures.
+function run_case(string label, bool viaTransport) -> int {
+    int fails = 0;
+    Socket listener = listen(0);
+    Probe p;
+    p.port = local_port(listener);
+    p.viaTransport = viaTransport;
+    Thread srv = hold_one(listener, &p);
+    actor<reader>* r = spawn<128>(reader);
+    send(r, &p);
+    // The cancel is for a reader that is PARKED: wait for it to reach its read (on a loaded
+    // machine connecting can take longer than any fixed pause), then give it time to park.
+    int reached = 0;
+    while (load(&p.reading) == 0 && load(&p.done) == 0 && reached < HOLD_MS) { sleep_ms(10); reached += 10; }
+    sleep_ms(PARK_MS);
+    io_cancel_request(&p.slot);
+    bool back = wait_done(&p, WAIT_MS);
+    fails += ok(label + ": the parked reader came back", back);
+    if (back) {
+        fails += ok(label + ": within the wait, not at the hold",
+                    p.elapsedUs < i64(WAIT_MS + PARK_MS) * 1000);
+        fails += ok(label + ": and read nothing", p.got <= 0 && p.got != -2);
+    }
+    store(&p.release, 1);
+    wait_done(&p, HOLD_MS);
+    if (srv.tag == Thread::ok) { join(srv.ok); }
+    close_socket(listener);
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += run_case("io_read", false);
+    fails += run_case("transport read of a response head", true);
+
+    // A cancel requested before the owner attaches is not lost: the attach refuses.
+    {
+        Socket listener = listen(0);
+        IoCancel slot;
+        io_cancel_request(&slot);
+        fails += ok("a request before attach makes the attach refuse",
+                    !io_cancel_attach(&slot, listener));
+        io_cancel_detach(&slot);
+        close_socket(listener);
+    }
+
+    if (fails == 0) { print("[ok]   io_cancel"); }
+    return fails;
+}

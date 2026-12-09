@@ -1,0 +1,623 @@
+% Chapter 12: Macros
+
+\chapter{Macros}
+\label{ch:macros}
+
+Phorm has a typed AST-rewriting macro system that runs at compile
+time. Macros are ordinary Phorm functions whose return type is
+\texttt{Syntax} (a handle on an AST node); their invocations cause
+the compiler to splice the returned AST into the program. The
+mechanism covers four user-visible surfaces:
+
+\begin{itemize}
+    \item \textbf{Quote / splice} (\texttt{quote \{ \dots \}},
+    \texttt{\$expr}, \texttt{\$@list}) --- a code-as-data substrate
+    for constructing AST values.
+    \item \textbf{\texttt{\#graft} directive} --- comptime-evaluates
+    its operand and splices the resulting AST in place.
+    \item \textbf{Decorators} (\texttt{@<expr>}) --- attribute-style
+    prefixes on declarations that route the wrapped decl through a
+    handler.
+    \item \textbf{Reflection} (\texttt{\_decl\_*} / \texttt{\_type\_*}
+    intrinsics + the \texttt{macro} module) --- handlers
+    introspect the AST they receive.
+\end{itemize}
+
+All four surfaces share one primitive: \texttt{Syntax}, a compile-
+time-only handle on an AST node. The substrate is uniform; the
+distinct syntactic forms above are sugar for different ways of
+producing and consuming \texttt{Syntax} values.
+
+\section{The Syntax Primitive}
+
+\texttt{Syntax} is a built-in opaque type whose values are handles
+into a per-compile-unit arena holding AST nodes. The handle is a
+32-bit integer underneath, but users never construct one directly;
+they obtain a \texttt{Syntax} from:
+
+\begin{itemize}
+    \item A \texttt{quote \{ \dots \}} expression (constructs the
+    AST of the body and returns a handle).
+    \item \texttt{parse\_expr(s)}, \texttt{parse\_stmt(s)},
+    \texttt{parse\_type(s)} --- runtime parsing of strings to AST.
+    \item Reflection intrinsics that return sub-pieces (e.g.
+    \texttt{\_decl\_field\_type} returns a \texttt{Syntax} wrapping
+    a \texttt{TYPE\_REF}).
+    \item \texttt{\_\_decoratee()} --- inside a decorator handler,
+    a handle on the wrapped declaration.
+\end{itemize}
+
+\texttt{Syntax} values exist only at compile time. Trying to store
+one in a runtime variable, return one from a non-comptime function,
+or pass one to native code is a type-system error. The constraint
+is checked at type-check time; there is no runtime representation.
+
+\section{Quote and Splice}
+
+\texttt{quote \{ \dots \}} produces a \texttt{Syntax} value wrapping
+the AST of its body. The body is parsed at the quote site but its
+identifier references are resolved at \emph{expansion} time (where
+the value gets spliced).
+
+\begin{lstlisting}
+function make_greeter() -> Syntax {
+    return quote {
+        function greet() -> int {
+            print("hello");
+            return 0;
+        }
+    };
+}
+\end{lstlisting}
+
+Inside a quote body, \texttt{\$expr} and \texttt{\$@list} are splice
+placeholders. They are valid \emph{only} inside a quote body; bare
+\texttt{\$} outside a quote is a parse error.
+
+\subsection{Single Splice: \texttt{\$expr}}
+
+\texttt{\$expr} consumes a \texttt{Syntax} value from the handler's
+scope and substitutes the wrapped AST in place of the placeholder at
+expansion time.
+
+\begin{lstlisting}
+function call_with(Syntax callee, Syntax arg) -> Syntax {
+    return quote { $callee($arg) };
+}
+\end{lstlisting}
+
+The expression after \texttt{\$} is parsed as a primary expression
+(an identifier or parenthesized expression). Precedence is kept high
+so \texttt{\$x * 10} parses as \texttt{(\$x) * 10}, not
+\texttt{\$(x * 10)}.
+
+\subsection{List Splice: \texttt{\$@xs}}
+
+\texttt{\$@xs} consumes a \texttt{Syntax[]} (an array of \texttt{Syntax}
+values) and expands inline at sequence positions:
+
+\begin{itemize}
+    \item Block statement positions
+    \item Call argument lists
+    \item Buffer-literal element lists
+    \item Struct-body field positions (for synthesizing fields)
+\end{itemize}
+
+Using \texttt{\$@} at a single-node position is a comptime error.
+
+\begin{lstlisting}
+function call_with_many(Syntax callee, Syntax[] args) -> Syntax {
+    return quote { $callee($@args); };
+}
+
+function build_struct(string name, Syntax[] fields) -> Syntax {
+    return quote {
+        struct $name { $@fields }
+    };
+}
+\end{lstlisting}
+
+\subsection{Splice Positions}
+
+Splices are accepted at many positions, not just expressions:
+
+\begin{itemize}
+    \item Expression position: \texttt{\$expr}
+    \item Statement position: \texttt{\$stmt;}
+    \item Type position: \texttt{\$T} (as a field/parameter type)
+    \item Generic-application argument: \texttt{Array<\$T>}
+    \item Function-decl name: \texttt{function \$name(\dots)}
+    \item Function param name: \texttt{function f(int \$name) -> \dots}
+    \item Struct-decl name: \texttt{struct \$name \{\dots\}}
+    \item Struct field name: \texttt{struct S \{ int \$name; \}}
+    \item Member-access RHS: \texttt{obj.\$field}
+    \item Sequence positions (via \texttt{\$@}): block stmts, call
+    args, buffer-literal elements, struct fields
+\end{itemize}
+
+The parser gates all of these on a positive quote nesting depth;
+outside a quote body, \texttt{\$} is always a parse error.
+
+\subsection{String-Splice Sigil: \texttt{\#expr}}
+\label{sec:hash-splice}
+
+The \texttt{\$} family above takes a \texttt{Syntax} fill --- the
+handler has already produced an AST value, and the splice pastes it
+in. The parallel \texttt{\#} family takes a \texttt{char*} fill and
+re-enters the parser at apply time, at the splice's grammatical
+position:
+
+\begin{center}
+\begin{tabular}{l|l|l}
+\textbf{Position}        & \textbf{Fill type} & \textbf{Conversion} \\ \hline
+expression               & \texttt{char*}     & \texttt{parse\_expr} \\
+type                     & \texttt{char*}     & \texttt{parse\_type} \\
+var-decl / fn / struct / param / field name & \texttt{char*} & \texttt{ident} (lift to IDENTIFIER) \\
+member-access RHS        & \texttt{char*}     & \texttt{ident} \\
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}
+char* type_name = "int";
+char* var_name  = "result";
+char* init_text = "42 * 2";
+return quote {
+    #type_name #var_name = #init_text;   // int result = 42 * 2;
+};
+\end{lstlisting}
+
+A handler that wants to assemble \texttt{obj.field = value;}
+structurally combines a member-position \texttt{\#} on the LHS with
+an expression-position \texttt{\#} on the RHS:
+
+\begin{lstlisting}
+char* fname = "x";       // field name from runtime input
+char* fval  = "7";       // RHS expression source from runtime input
+return quote {
+    p.#fname = #fval;
+};
+\end{lstlisting}
+
+The \texttt{\#} family does not replace \texttt{parse\_expr} /
+\texttt{parse\_stmt} / \texttt{parse\_type} --- it folds them into the
+substrate. The parse still happens at apply time; the handler does
+not need to call the parser, register the result, and feed it
+back through \texttt{\$\{\dots\}}. Diagnostics emitted during the
+apply-time parse are attributed to the splice site.
+
+Inside a quote body, \texttt{\#} followed by an identifier is the
+splice; \texttt{\#} followed by a directive keyword
+(\texttt{run}, \texttt{graft}, \texttt{return\_type}) keeps its
+existing comptime-directive meaning.
+
+The fill must be \texttt{char*}. To splice a \texttt{string} value,
+pass \texttt{data(\&str)} explicitly; the parser composes
+\texttt{\#data(\&fname)} as the \texttt{\#data} splice followed by a
+call argument list.
+
+\section{\texttt{\#graft} Directive}
+
+\texttt{\#graft <expr>} comptime-evaluates its operand (which must
+yield a \texttt{Syntax}) and splices the resulting AST in place of
+the directive.
+
+\begin{lstlisting}
+// Top-level: synthesize declarations
+#graft build_decls();
+
+// Type expression: synthesize a type
+using ParticleSoA = #graft soa(parse_type("Particle"));
+\end{lstlisting}
+
+\texttt{\#graft} is the placement primitive. Where \texttt{quote}
+constructs an AST value, \texttt{\#graft} consumes one and pastes it
+into the surrounding program text. The two are duals: a typical
+handler-driven pipeline builds AST with \texttt{quote} and pastes it
+with \texttt{\#graft} (or with a decorator, which lowers to the
+same expansion path).
+
+\section{Comptime Evaluation Context}
+
+Macro handlers run at compile time, inside an isolated comptime
+evaluator. They have access to:
+
+\begin{itemize}
+    \item All non-comptime-only language features.
+    \item Quote / splice / \texttt{\#graft}.
+    \item Parsing intrinsics (\texttt{parse\_expr}, \texttt{parse\_stmt},
+    \texttt{parse\_type}).
+    \item Reflection intrinsics (\texttt{\_decl\_*}, \texttt{\_type\_*}).
+    \item Diagnostic emission (\texttt{compile\_error("msg")}).
+    \item Fresh-name generation (\texttt{gensym("prefix")}).
+\end{itemize}
+
+They do not have access to runtime-only resources (sockets, fibers,
+JIT, etc.) or to mutable global state across handler invocations.
+
+\section{Decorators}
+
+A decorator is an \texttt{@<expr>} prefix on a declaration. At
+expansion time the compiler synthesizes a call
+\texttt{<expr>(\_\_decoratee(), \dots extras)} and replaces the
+wrapped declaration with whatever \texttt{Syntax} value the handler
+returns.
+
+\subsection{Three Decorator Shapes}
+
+\begin{lstlisting}
+// Bare decorator
+@with_id
+struct Tagged { int x; }
+
+// With extra args
+@multiplied(7)
+struct Marker { int dummy; }
+
+// Chained: innermost-first; outer sees inner's output
+@outer @inner
+struct Holder { int v; }
+\end{lstlisting}
+
+For the chained form, the compiler expands inner-to-outer: the inner
+handler runs first, its output becomes the input to the outer
+handler. The outermost handler's return value replaces the original
+decoration in the program.
+
+\subsection{Handler Signature}
+
+\begin{lstlisting}
+function handler(Syntax decoratee[, extras]) -> Syntax
+\end{lstlisting}
+
+The first parameter is always the wrapped declaration's AST. For
+decorators with extra args (\texttt{@handler(args)}), the extras
+follow as additional parameters --- handlers see them as ordinary
+function parameters typed by the call site's argument types.
+
+\subsection{\texttt{\_\_decoratee()}}
+
+\texttt{\_\_decoratee()} is a built-in intrinsic returning the same
+\texttt{Syntax} handle the handler received as its first parameter.
+It is accessible from anywhere in the handler (including in
+parse-string contexts that don't have the first-parameter name in
+scope). Outside a decorator expansion the intrinsic returns an
+invalid sentinel; the substrate only synthesizes calls to it during
+its own expansion, so user code never sees that case.
+
+\subsection{Splicing the Decoratee Back}
+
+Returning the decoratee unchanged preserves the original
+declaration. The handler emits new declarations alongside, or
+replaces the original entirely, by varying its return value:
+
+\begin{lstlisting}
+function add_sibling(Syntax decl) -> Syntax {
+    return quote {
+        $decl;
+        function sibling() -> int { return 42; }
+    };
+}
+@add_sibling
+struct Carrier { int x; }
+// Post-expansion: struct Carrier survives; sibling() is new.
+\end{lstlisting}
+
+\section{Reflection}
+
+Two intrinsic families let handlers introspect the AST they
+receive: \texttt{\_decl\_*} (for AST declaration nodes:
+\texttt{FUNCTION\_DECL}, \texttt{STRUCT\_DECL}, \texttt{ENUM\_DECL},
+\ldots) and \texttt{\_type\_*} (for \texttt{TYPE\_REF} handles,
+which wrap a resolved \texttt{TypeInfo}). Both return \texttt{char*}
+for names; the \texttt{macro} module provides ergonomic
+wrappers that return \texttt{string}.
+
+\subsection{Underscore Convention}
+
+The raw intrinsics are underscore-prefixed (\texttt{\_decl\_name},
+\texttt{\_type\_kind}, \texttt{\_parse\_expr}, etc.). The
+\texttt{macro} module owns the public unprefixed names with
+friendlier signatures (return \texttt{string} instead of
+\texttt{char*}, accept \texttt{string} arguments, etc.).
+
+\texttt{string.phorm} is foundational and cannot import
+\texttt{macro} (cyclic). Its f-string interpolation handler calls
+the underscore intrinsics directly. Other modules import
+\texttt{macro} and use the wrapped names.
+
+\subsection{Shape Queries}
+
+UFCS-style access via the \texttt{macro} module:
+
+\begin{lstlisting}
+import macro;
+
+function describe(Syntax decl) -> Syntax {
+    string n = decl.name();           // returns string
+    int k = decl.kind();              // raw NodeKind value
+    size_t fc = decl.field_count();   // dispatches on STRUCT vs TYPE_REF
+    string[] fields = decl.field_names();
+    // ...
+}
+\end{lstlisting}
+
+Available queries:
+
+\begin{itemize}
+    \item \textbf{Universal:} \texttt{kind()}, \texttt{name()},
+    \texttt{field\_count()}, \texttt{field\_name(i)},
+    \texttt{field\_type(i)} --- the field-related ones dispatch
+    between \texttt{STRUCT\_DECL} and \texttt{TYPE\_REF}.
+    \item \textbf{Function-shape:} \texttt{param\_count()},
+    \texttt{param\_name(i)}, \texttt{param\_type(i)},
+    \texttt{return\_type()}, \texttt{body()}.
+    \item \textbf{Enum-shape:} \texttt{variant\_count()},
+    \texttt{variant\_name(i)}, \texttt{variant\_has\_payload(i)},
+    \texttt{variant\_payload\_type(i)}, \texttt{tag\_type()}.
+    \item \textbf{Generic type params:} \texttt{type\_param\_count()},
+    \texttt{type\_param\_name(i)}.
+    \item \textbf{Generic value params:} \texttt{value\_param\_count()},
+    \texttt{value\_param\_name(i)}.
+    \item \textbf{Body statement access:}
+    \texttt{body\_stmt\_count()}, \texttt{body\_stmts()} --- returns
+    body statements as a \texttt{Syntax[]} for inline splicing with
+    \texttt{\$@}.
+    \item \textbf{Predicates:} \texttt{is\_function()},
+    \texttt{is\_struct()}, \texttt{is\_enum()},
+    \texttt{is\_type\_param()}, etc.
+\end{itemize}
+
+\subsection{Mutation Primitive}
+
+\texttt{decl.rename(s, "new\_name")} clones the wrapped declaration
+with a fresh name. This is the only AST-mutation primitive; richer
+rewrites go via parsing new code with \texttt{parse\_stmt} /
+\texttt{parse\_expr} and splicing it alongside the cloned original.
+
+\texttt{rename} refuses to rename a function whose name matches a
+registered type (the constructor convention). Attempting to rename
+\texttt{function Point(\dots) -> Point} emits a clear diagnostic
+and halts --- the constructor binding would otherwise be silently
+orphaned.
+
+\section{Canonical Patterns}
+
+\subsection{Memoize}
+
+\begin{lstlisting}
+function memoize(Syntax fn) -> Syntax {
+    string orig = fn.name();
+    string impl = `_{orig}_impl`;
+    Syntax renamed = fn.rename(impl);
+    string pname = fn.param_name(size_t(0));
+    string code = `function {orig}(int {pname}) -> int {{
+        // cache lookup elided
+        return {impl}({pname});
+    }}`;
+    Syntax wrapper = parse_stmt(data(&code));
+    return quote { $renamed; $wrapper; };
+}
+
+@memoize
+function expensive(int x) -> int { /* ... */ }
+\end{lstlisting}
+
+The handler renames the original to \texttt{\_expensive\_impl},
+splices it back, and emits a wrapper under the original name that
+delegates. Subsequent calls hit the wrapper.
+
+\subsection{Derive on a Generic Struct}
+
+\begin{lstlisting}
+function derive_eq(Syntax decl) -> Syntax {
+    string sname = decl.name();
+    string tname = decl.type_param_name(size_t(0));
+    string fa = decl.field_name(size_t(0));
+    string fb = decl.field_name(size_t(1));
+    string code = `function<{tname}> eq_helper(
+        {sname}<{tname}> a, {sname}<{tname}> b) -> bool {{
+        return a.{fa} == b.{fa} && a.{fb} == b.{fb};
+    }}`;
+    Syntax fn = parse_stmt(data(&code));
+    return quote { $decl; $fn; };
+}
+
+@derive_eq
+struct<T> Point { T x; T y; }
+\end{lstlisting}
+
+The handler reads the struct's type-parameter name (\texttt{"T"})
+and emits a generic function over \texttt{T} --- the type parameter
+re-resolves per specialization at the call site.
+
+\subsection{Wrap with Body Splice}
+
+\begin{lstlisting}
+function wrap(Syntax fn) -> Syntax {
+    Syntax[] stmts = body_stmts(fn);
+    return quote {
+        function wrapped(int x) -> int {
+            print("before");
+            $@stmts
+        }
+    };
+}
+\end{lstlisting}
+
+Using \texttt{body\_stmts} + \texttt{\$@} interleaves the user's
+statements with macro-introduced ones at the same lexical level
+(rather than nesting the user body in a sub-block, which
+\texttt{\$body} does).
+
+\section{Hygiene}
+
+Macro expansion attaches a fresh expansion-scope ID to every
+identifier introduced by the cloned template. The resolver matches
+references against bindings by scope-set subsetting (Flatt's
+"Bindings as Sets of Scopes", POPL 2016): a reference resolves to
+the binding whose scope set is the most specific subset of the
+reference's scope set.
+
+In practice this means a macro-introduced local does not capture or
+shadow same-named identifiers in user-spliced code, and a user
+reference does not capture macro-introduced locals. Module-level
+identifier disambiguation
+(\texttt{TypeRegistry::resolveUnqualified}) already handles
+cross-module name clashes, so set-of-scopes is needed only for local
+bindings (block-local var decls, function params, struct fields).
+
+\begin{lstlisting}
+function inject(Syntax fn) -> Syntax {
+    Syntax[] stmts = body_stmts(fn);
+    return quote {
+        function wrapper(int x) -> int {
+            int t = 999;       // macro-introduced
+            $@stmts            // user stmts splatted at SAME level
+        }
+    };
+}
+@inject
+function dbl(int x) -> int {
+    int t = 5;
+    return t + x;
+}
+function main() -> int { return wrapper(5); }
+// Returns 10, NOT 1004: hygiene preserves user's t = 5.
+\end{lstlisting}
+
+\section{Debugging}
+
+\subsection{\texttt{-{}-expand-macros}}
+
+\texttt{phorm -{}-expand-macros <file>} parses, type-checks (which
+runs the decorator expander), prints the post-expansion AST as
+Phorm source, and exits without IR generation or execution. Use
+this to confirm what a handler actually produced.
+
+\begin{verbatim}
+phorm --expand-macros script.phorm
+\end{verbatim}
+
+The output is best-effort Phorm source: top-level decls (function,
+struct, enum, var, import, extern), common body forms (return, if,
+while, expr-stmt, block), and most expression kinds. Rare or
+specialized kinds (\texttt{QUOTE\_EXPR}, backtick interpolation,
+coroutine literals, \ldots) appear as
+\texttt{/* expr-AST:<kind> */} placeholders rather than wrong
+syntax.
+
+\subsection{Decorating an Exported Declaration}
+
+A decorator may precede \texttt{export}:
+
+\begin{lstlisting}
+@derive
+export struct Spot { int x; int y; };
+\end{lstlisting}
+
+The handler receives the declaration as written after \texttt{export}
+(\texttt{decl.is\_struct()} holds), and every declaration it returns
+is exported: the decorated one and whatever it generated beside it, so
+an importer of \texttt{Spot} also has \texttt{==}, \texttt{hash},
+\texttt{to\_string} and \texttt{<}. An \texttt{export} that is not a
+declaration (\texttt{export \#from}, \texttt{export using}) cannot be
+decorated.
+
+\subsection{Error Attribution}
+
+Diagnostics emitted inside a decorator expansion include a NOTE
+that points at the \texttt{@<expr>} site that triggered the
+expansion. The user sees both the inner error location and the
+decorator-application location, not just the synthesized-source
+position.
+
+\subsection{Unknown Decorators}
+
+\texttt{@<expr>} where the callee identifier resolves to no
+function in scope emits a single decorator-aware error:
+
+\begin{verbatim}
+error: Decorator @no_such_decorator: no function with that name
+is in scope. Decorator handlers must be exported by the current
+module or imported from another. Check the spelling and `import`
+list.
+\end{verbatim}
+
+This replaces the pre-substrate cascade of "Undefined variable" +
+"Cannot resolve function name" + downstream noise.
+
+\section{Module Conventions}
+
+\subsection{The \texttt{macro} Module}
+
+\texttt{scripts/modules/macro.phorm} exports the ergonomic UFCS surface
+over the raw \texttt{\_decl\_*} / \texttt{\_type\_*} intrinsics:
+named constants (\texttt{TYPE\_STRUCT}, \texttt{DECL\_FUNCTION},
+\ldots), predicates (\texttt{is\_function\_decl}, etc.), array-
+returning iterators (\texttt{field\_names}, \texttt{param\_names},
+\texttt{variant\_names}), and string-converting wrappers.
+
+\texttt{macro} imports \texttt{string} and \texttt{array} for its
+ergonomic returns. The \texttt{macro} module is part of \texttt{std},
+so a program that writes \texttt{import std;} has it; one that imports
+modules individually writes \texttt{import macro;}.
+
+\subsection{Cross-Module Decorator Handlers}
+
+Decorator handlers are ordinary exported functions. A library
+exports a handler; consumers import the library and apply the
+decorator via \texttt{@<handler>}. The handler is invoked at the
+consumer's compile time inside the consumer's comptime evaluator.
+
+\begin{lstlisting}
+// in lib/decorators.phorm
+import macro;
+
+export function with_tag(Syntax decl) -> Syntax {
+    string n = decl.name();
+    string code = `function {n}_tag() -> int {{ return 7; }}`;
+    Syntax fn = parse_stmt(data(&code));
+    return quote { $decl; $fn; };
+}
+
+// in consumer.phorm
+import lib.decorators;
+
+@with_tag
+struct Widget { int n; }
+function main() -> int { return Widget_tag(); }
+\end{lstlisting}
+
+\section{Diagnostic Emission from Handlers}
+
+\texttt{compile\_error("msg")} emits a comptime diagnostic from
+within a handler and halts compilation. Use it for input
+validation:
+
+\begin{lstlisting}
+function memoize(Syntax fn) -> Syntax {
+    if (!fn.is_function()) {
+        return compile_error("@memoize: expected a function");
+    }
+    // ...
+}
+\end{lstlisting}
+
+\texttt{expected\_type()} (Chapter~\ref{ch:comptime},
+Section~\ref{sec:macro-substrate-intrinsics}) is the standard
+context-sensitive companion. It returns the surrounding context
+type at the splice site and works uniformly across assignment
+targets, struct-field positions, and function-call argument
+slots --- at a CALL slot the type checker peeks the overload set
+and supplies the parameter type when every viable candidate
+agrees on it. A handler that needs context gates on
+\texttt{is\_valid(expected\_type())} and emits
+\texttt{compile\_error("...")} on the no-context branch.
+
+\section{Where to Look}
+
+\begin{itemize}
+    \item \texttt{scripts/modules/macro.phorm} --- ergonomic wrapper module
+    (\texttt{decl.kind()}, \texttt{decl.name()}, predicates,
+    iterators).
+\end{itemize}

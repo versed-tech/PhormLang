@@ -1,0 +1,265 @@
+// check_cpp_std_twins.phorm -- enforce the "kept in lockstep" contract that every
+// bench/cpp_std twin asserts in its own header and that nothing verified.
+//
+//   phorm bench/check_cpp_std_twins.phorm [corpus_dir]
+//
+// WHY THIS EXISTS. The contract is written as prose in ~40 file headers ("Kept in lockstep
+// with X: same operations, same order"), and reading the row under investigation does not
+// verify it: a Phorm STRIDED loop written `while (i < N) { ...; i += 2; }` where the C++
+// twin writes `for (size_t i = 0; i < N; i += 2)` passes a spot check, because the loop it
+// spot-checks is whichever one the current question is about.
+//
+// WHAT IT CHECKS: the ordered sequence of LOOP SHAPES in each file, canonicalized so that
+// spelling differences the two languages force are NOT flagged and real differences are:
+//
+//   phorm `for 0..N : i`            -> COUNTED1
+//   cpp   `for (i = 0; i < N; ++i)` -> COUNTED1      (same token, correctly not a finding)
+//   either `for (...; i += 2)`      -> COUNTED2
+//   either `while (...)`            -> WHILE
+//   either `do {...} while (...)`   -> DOWHILE
+//   cpp   `for (auto& x : y)`       -> FOREACH
+//
+// So a phorm `while` against a cpp `for (...; i += 2)` reports WHILE vs COUNTED2, which is
+// the real finding, while a phorm range-for against a cpp index-for reports nothing.
+//
+// WHAT IT DOES *NOT* CHECK, stated because over-reading a narrow check is the failure this
+// tool exists to prevent. A PASS here means the loop shapes agree, and NOTHING more:
+//   - the ORDER AND IDENTITY OF OPERATIONS. "same operations, same order" is most of the
+//     contract and is unverified. Spellings diverge legitimately (`size_t(x)` against
+//     `static_cast<size_t>(x)`, UFCS against `pstd::`), so a naive comparison is noise, and
+//     a noisy check gets ignored, which is worse than an absent one.
+//   - loop BOUNDS and BODIES. COUNTED1 against COUNTED1 says nothing about the trip count.
+//   - whether a timed region holds a CALL (collapsible when the callee is pure and its
+//     arguments are loop-invariant) or an inline loop.
+//   - the const / constexpr distinction on bounds.
+// Do not report "twins verified" on the strength of this tool. Report "loop shapes match".
+import std;
+
+struct Twin {
+    string name;
+    string phorm_path;
+    string cpp_path;
+};
+
+function is_id_char(char c) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+// True when a word `w` starts exactly at `i`: the text matches and neither side continues an
+// identifier, so `for` in `format` and `while` in `erstwhile` are not loops.
+function word_is(char* p, size_t n, size_t i, char* w) -> bool {
+    size_t m = 0;
+    while (w[m] != '\0') { m += 1; }
+    if (i + m > n) { return false; }
+    for 0..m : k { if (p[i + k] != w[k]) { return false; } }
+    if (i > 0 && is_id_char(p[i - 1])) { return false; }
+    if (i + m < n && is_id_char(p[i + m])) { return false; }
+    return true;
+}
+
+function skip_spaces(char* p, size_t n, size_t from) -> size_t {
+    size_t i = from;
+    while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r')) { i += 1; }
+    return i;
+}
+
+// Index just past the ')' matching the '(' at `open`, counting depth so a call in the header
+// (`i < pstd::len(sp)`) does not end the region early.
+function match_paren(char* p, size_t n, size_t open) -> size_t {
+    size_t depth = 0;
+    size_t i = open;
+    while (i < n) {
+        if (p[i] == '(') { depth += 1; }
+        else if (p[i] == ')') {
+            depth -= 1;
+            if (depth == 0) { return i; }
+        }
+        i += 1;
+    }
+    return n;
+}
+
+function region_has_char(char* p, size_t from, size_t to, char c) -> bool {
+    for from..to : i { if (p[i] == c) { return true; } }
+    return false;
+}
+
+function region_has_word(char* p, size_t from, size_t to, char* w) -> bool {
+    if (to <= from) { return false; }
+    for from..to : i { if (word_is(p, to, i, w)) { return true; } }
+    return false;
+}
+
+// The stride of a C-style for header, read from its third clause. `+= N` yields N, `++`/`--`
+// yield 1, anything else is unknown and says so rather than guessing 1.
+function header_stride(char* p, size_t from, size_t to) -> string {
+    size_t i = from;
+    while (i + 1 < to) {
+        if (p[i] == '+' && p[i + 1] == '=') {
+            size_t j = skip_spaces(p, to, i + 2);
+            string digits;
+            while (j < to && p[j] >= '0' && p[j] <= '9') { push_back(&digits, p[j]); j += 1; }
+            if (len(digits) > 0) { return digits; }
+            return "?";
+        }
+        if (p[i] == '+' && p[i + 1] == '+') { return "1"; }
+        if (p[i] == '-' && p[i + 1] == '-') { return "1"; }
+        i += 1;
+    }
+    return "?";
+}
+
+// The ordered loop-shape sequence of one source file. Comments and string literals are
+// skipped so neither prose nor a literal containing "for" is ever counted as a loop.
+function scan_loops(string text) -> string[] {
+    string[] out;
+    char* p = data(text);
+    size_t n = len(text);
+    size_t i = 0;
+    while (i < n) {
+        if (p[i] == '/' && i + 1 < n && p[i + 1] == '/') {
+            while (i < n && p[i] != '\n') { i += 1; }
+            continue;
+        }
+        if (p[i] == '/' && i + 1 < n && p[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(p[i] == '*' && p[i + 1] == '/')) { i += 1; }
+            i += 2;
+            continue;
+        }
+        if (p[i] == '"' || p[i] == '`') {
+            char q = p[i];
+            i += 1;
+            while (i < n && p[i] != q) {
+                if (p[i] == '\\') { i += 1; }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (p[i] == '\'') {
+            i += 1;
+            while (i < n && p[i] != '\'') {
+                if (p[i] == '\\') { i += 1; }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if (word_is(p, n, i, "for")) {
+            size_t j = skip_spaces(p, n, i + 3);
+            if (j < n && p[j] == '(') {
+                size_t close = match_paren(p, n, j);
+                if (region_has_char(p, j, close, ';')) {
+                    string t = "COUNTED";
+                    t += header_stride(p, j, close);
+                    push(out, t);
+                } else {
+                    push(out, string("FOREACH"));
+                }
+                i = close + 1;
+            } else {
+                // phorm range-for `for 0..N : i`, always stride 1
+                push(out, string("COUNTED1"));
+                i += 3;
+            }
+            continue;
+        }
+        if (word_is(p, n, i, "while")) {
+            // A `do { ... } while (c)` is a different shape from a leading `while`.
+            size_t b = i;
+            bool dow = false;
+            while (b > 0) {
+                b -= 1;
+                if (p[b] == ' ' || p[b] == '\t' || p[b] == '\n' || p[b] == '\r') { continue; }
+                dow = (p[b] == '}');
+                break;
+            }
+            push(out, dow ? string("DOWHILE") : string("WHILE"));
+            i += 5;
+            continue;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+function join_seq(string[] seq) -> string {
+    string s;
+    for 0..len(seq) : i {
+        if (i > 0) { s += " "; }
+        s += seq[i];
+    }
+    if (len(seq) == 0) { s += "(none)"; }
+    return s;
+}
+
+function main(int argc, char** argv) -> int {
+    string dir = "bench/cpp_std";
+    if (argc > 1) { dir = argv[1]; }
+
+    FsResult<Array<DirEntry>> listing = list_dir(dir);
+    if (listing.tag == FsResult<Array<DirEntry>>::error) {
+        print(`cannot list {dir}: {listing.error}`);
+        return 1;
+    }
+
+    // Pair every .phorm with its .cpp twin, falling back to .hpp (the exercise bodies are
+    // headers on the C++ side).
+    Array<DirEntry> entries = listing.ok;
+    Twin[] twins;
+    for 0..len(entries) : i {
+        string nm = entries[i].name;
+        if (!ends_with(nm, ".phorm")) { continue; }
+        string base = substr(nm, 0, len(nm) - 6);
+        string cpp = join(dir, base + ".cpp");
+        string hpp = join(dir, base + ".hpp");
+        Twin t;
+        t.name = base;
+        t.phorm_path = join(dir, nm);
+        if (exists(cpp)) { t.cpp_path = cpp; }
+        else if (exists(hpp)) { t.cpp_path = hpp; }
+        else { continue; }
+        push(twins, t);
+    }
+
+    size_t mismatched = 0;
+    size_t checked = 0;
+    for 0..len(twins) : i {
+        FsResult<string> pr = read_text(twins[i].phorm_path);
+        FsResult<string> cr = read_text(twins[i].cpp_path);
+        if (pr.tag == FsResult<string>::error || cr.tag == FsResult<string>::error) {
+            print(`  SKIP {twins[i].name}: unreadable`);
+            continue;
+        }
+        string[] pl = scan_loops(pr.ok);
+        string[] cl = scan_loops(cr.ok);
+        checked += 1;
+
+        bool same = len(pl) == len(cl);
+        size_t first_bad = len(pl) < len(cl) ? len(pl) : len(cl);
+        if (same) {
+            for 0..len(pl) : k {
+                if (pl[k] != cl[k]) { same = false; first_bad = k; break; }
+            }
+        }
+        if (!same) {
+            mismatched += 1;
+            print(`MISMATCH {twins[i].name}  (first divergence at loop {first_bad})`);
+            print(`    phorm: {join_seq(pl)}`);
+            print(`    cpp  : {join_seq(cl)}`);
+        }
+    }
+
+    print(`
+loop shapes: {mismatched} mismatched of {checked} twin pairs checked`);
+    if (mismatched > 0) {
+        print("NOTE: loop shapes only. Operation order, bounds, bodies and timed-region");
+        print("      shape are NOT verified by this tool -- see the header.");
+        return 1;
+    }
+    print("NOTE: loop shapes match. That is NOT the whole lockstep contract -- operation");
+    print("      order, bounds, bodies and timed-region shape are unverified here.");
+    return 0;
+}

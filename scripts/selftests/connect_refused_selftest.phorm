@@ -1,0 +1,63 @@
+// connect_refused_selftest.phorm -- a connect to a closed local port fails at once.
+//
+// Nothing listening on a loopback port answers the SYN with a reset, and Linux reports that
+// at once. Windows by design retries the SYN after the reset and reports the refusal
+// about 2 s later, so a program asking whether a local server is up can wait that long.
+// The port is one this test just closed, so nothing can be listening on it.
+import string;
+import atomic;
+import io;
+import testkit;
+
+const i64 PROMPT_US = 500000;   // a refusal is microseconds; the retry was 2 s
+
+struct Attempt {
+    int port;
+    bool refused;
+    i64 elapsedUs;
+    atomic<i32> done;
+};
+
+// The same connect from an actor, which takes the runtime's asynchronous path.
+actor connector() receives Attempt* {
+    Attempt* a = receive();
+    if (a ==@ null) { return; }
+    u64 t0 = timer_start();
+    Socket s = connect("127.0.0.1", a.port);
+    a.elapsedUs = i64(timer_elapsed_us(t0));
+    a.refused = s.tag == Socket::error;
+    if (!a.refused) { close_socket(s); }
+    store(&a.done, 1);
+}
+
+function closed_port() -> int {
+    Socket l = listen(0);
+    int port = local_port(l);
+    close_socket(l);
+    return port;
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+
+    int port = closed_port();
+    u64 t0 = timer_start();
+    Socket s = connect("127.0.0.1", port);
+    i64 us = i64(timer_elapsed_us(t0));
+    fails += ok("a connect to a closed port is refused", s.tag == Socket::error);
+    fails += ok("at once", us < PROMPT_US);
+    if (us >= PROMPT_US) { print(`  took {us} us`); }
+    if (s.tag != Socket::error) { close_socket(s); }
+
+    Attempt a;
+    a.port = closed_port();
+    actor<connector>* c = spawn<128>(connector);
+    send(c, &a);
+    int waited = 0;
+    while (load(&a.done) == 0 && waited < 5000) { sleep_ms(5); waited += 5; }
+    fails += ok("from an actor too", load(&a.done) != 0 && a.refused);
+    fails += ok("as promptly", load(&a.done) != 0 && a.elapsedUs < PROMPT_US);
+    if (a.elapsedUs >= PROMPT_US) { print(`  the actor's took {a.elapsedUs} us`); }
+    return fails;
+}

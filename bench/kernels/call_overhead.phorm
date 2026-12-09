@@ -1,0 +1,45 @@
+// call_overhead kernel -- bench tool input (pure module, no imports).
+//
+// WHAT IT MEASURES: the cost of a CALL that survives, and nothing else. Call,
+// return, argument setup, and whatever prologue/epilogue the callee is given.
+//
+// bench/kernels/inline_leaves.phorm is the kernel whose leaves all inline away;
+// without a surviving call an accumulator-chain win can be reported as a
+// call-overhead win. `callpress` does keep a real call, but it exists to put
+// the register allocator under across-call PRESSURE: 20 live values, guarded
+// blocks, spills. That is the opposite measurement, and its cost is dominated by
+// the pressure rather than the call.
+//
+// THE FOUR PROPERTIES, and how each is obtained:
+//
+//   1. THE CALL SURVIVES. `#noinline`. Without it `tick` is a trivial leaf and
+//      inlining deletes the thing being measured.
+//
+//   2. THE CALLEE IS AS CHEAP AS IT CAN BE while still being a real function.
+//      One add. Anything heavier and the body, not the call, is what the number
+//      reports. This is the whole difference from callpress, whose callee is a
+//      deliberate integer mix.
+//
+//   3. ALMOST NOTHING IS LIVE ACROSS THE CALL. Just the accumulator and the
+//      counter, so the caller needs no callee-saved shuffling and the figure is
+//      not contaminated by spill traffic. Again the opposite of callpress.
+//
+//   4. THE CALLS CANNOT OVERLAP. `t` is loop-carried through the return value,
+//      so call N+1 cannot begin until call N has returned. Without that the
+//      out-of-order engine hides most of the cost and the kernel measures
+//      throughput of independent calls, which is a different (and much smaller)
+//      number.
+//
+// `iters` comes from the caller, never a literal, so nothing folds the loop away
+// -- the trap kernels/cpp/harness.cpp documents for the tre_* kernels, where
+// passing constants let clang fold an entire repeat loop and report a 287x win.
+
+export #noinline function tick(int x) -> int { return x + 1; }
+
+export function call_overhead(int iters) -> i64 {
+    int t = 0;
+    for 0..iters : i {
+        t = tick(t);
+    }
+    return t;
+}

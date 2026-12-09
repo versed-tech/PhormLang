@@ -1,0 +1,29 @@
+// float_decimal_numtest -- float_decimal_data, as committed, is what float_decimal_tables derives:
+// every 128-bit power of five recomputed and compared bit for bit, so the generated file
+// (tools/gen_f64_pow5.phorm) can never drift from its derivation.
+import string;
+import float_decimal_data;
+import float_decimal_tables;
+import testkit;
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    size_t differ = 0;
+    i64 first = 0;
+    for F64_POW5_MIN..F64_POW5_MAX + 1 : q {
+        u64 hi = 0;
+        u64 lo = 0;
+        f64_pow5_entry(q, &hi, &lo);
+        const size_t k = size_t(2 * (q - F64_POW5_MIN));
+        if (hi != F64_POW5_128[k] || lo != F64_POW5_128[k + 1]) {
+            if (differ == 0) { first = q; }
+            differ += 1;
+        }
+    }
+    fails += eq_z("the table holds an entry for every q", len(F64_POW5_128), size_t(2 * (F64_POW5_MAX - F64_POW5_MIN + 1)));
+    string label = "every entry is its derivation";
+    if (differ != 0) { label << " (" << differ << " differ, the first at 5^" << first << ")"; }
+    fails += ok(label, differ == 0);
+    return fails;
+}

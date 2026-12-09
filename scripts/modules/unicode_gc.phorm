@@ -1,0 +1,13 @@
+// ============================================================================
+// unicode_gc.phorm -- General_Category, from the UCD
+// ============================================================================
+//
+// Built from extracted/DerivedGeneralCategory.txt and the gc lines of
+// PropertyValueAliases.txt by tools/unicode_gen (see unicode_ucd), which writes the
+// tables into unicode_gc_data. Programs use it through the `unicode` module.
+
+import std;
+import unicode_ucd;
+import unicode_gc_data;
+
+export const GcTables GC = gc_tables();

@@ -1,0 +1,152 @@
+// =============================================================================
+// memory.phorm — generic, type-agnostic memory primitives
+// =============================================================================
+//
+// Houses helpers that operate on the raw bit-representation of any type T
+// rather than on T's value semantics:
+//
+//   clone<T>(T) -> T     // value copy via copy ctor (deep where T owns)
+//   swap<T>(T*, T*)      // bit-exchange of two storage slots
+//   bit_cast<T>(S) -> T  // a float's bits as a same-size integer, or the reverse
+//
+// They live outside the per-container modules, which import memory.phorm
+// explicitly when they need these primitives.
+
+// bit_cast<T>(v) -- v's bits as a T of the same size, moved through registers. The
+// defined way to read a float's bits as an integer or the reverse: punning them
+// through a pointer cast is undefined, because the alias rule assumes an FP and an
+// integer access never overlap. Same-size integer
+// <-> float only; `bit_cast<u64>(d)` names the result and deduces the source.
+// The reinterprets are compiler builtins, one register move each, so a bit_cast of a
+// constant folds and a vector loop can widen one.
+export function<T, S> bit_cast(S v) -> T {
+    T r;
+    #switch (S) {
+        case double:
+            #switch (T) {
+                case u64, i64:
+                    r = T(__f64_bits(v));
+                default:
+                    #assert(false, "bit_cast: a double's bits convert to u64 or i64");
+            }
+        case float:
+            #switch (T) {
+                case u32, i32, int:
+                    r = T(__f32_bits(v));
+                default:
+                    #assert(false, "bit_cast: a float's bits convert to u32, i32 or int");
+            }
+        case u64, i64:
+            #switch (T) {
+                case double:
+                    r = __f64_from_bits(u64(v));
+                default:
+                    #assert(false, "bit_cast: a 64-bit integer's bits convert to double");
+            }
+        case u32, i32, int:
+            #switch (T) {
+                case float:
+                    r = __f32_from_bits(u32(v));
+                default:
+                    #assert(false, "bit_cast: a 32-bit integer's bits convert to float");
+            }
+        default:
+            #assert(false, "bit_cast: converts between a same-size integer and float");
+    }
+    return r;
+}
+
+// clone<T> — return a fresh value-copy of `a`.
+// For plain value types this collapses to a bit-copy; for types with a
+// copy constructor (Array<T>, string, umap<K,V>, etc.) the constructor
+// runs and produces a deep copy with no aliasing of internal storage.
+export function<T> clone(const T a) -> T {
+    T b = a;
+    return b;
+}
+
+// swap<T> — exchange the contents of *a and *b in place.
+//
+// This is a *bit*-swap: we move sizeof<T>() bytes through a stack temp
+// without ever invoking T's copy constructor or destructor. That's the
+// only correct semantics for swap — going through copy-ctor + dtor would
+// either alias internal pointers (double-free at scope exit) or perform
+// O(N) deep work where O(1) is what the caller asked for.
+//
+// Drop-elaboration sees `tmp` as a plain `u8<...>` buffer with no
+// destructor, so its bytes are abandoned at scope exit (which is what we
+// want — by the final memcpy the meaningful T-value has moved back into
+// *b). After the call the original *a-value lives at *b and vice versa;
+// each caller-side local still owns exactly one T value and DE destroys
+// it exactly once at scope exit.
+//
+// Caveat: T must not be address-sensitive — a field holding
+// `&this.otherField`, or anything else that has handed out its own address.
+// Bit-swap moves the bytes and breaks that. Phorm's standard types
+// (primitives, handle types, container structs, enums) are all safe.
+//
+// The caveat is enforced: a PINNED type, or one that transitively contains a
+// pinned value inline, is rejected below, so `sort` / `reverse` and anything
+// else built on swap cannot silently relocate an address-sensitive value.
+export function<T> swap(T* a, T* b) -> void {
+    #assert(is_relocatable<T>(),
+            "swap<T> is a bit-swap and T is PINNED (or contains a pinned value): swapping would move it");
+    u8<sizeof<T>()> tmp;
+    memcpy(&tmp, a, sizeof<T>());
+    memcpy(a, b, sizeof<T>());
+    memcpy(b, &tmp, sizeof<T>());
+}
+
+// store_at<T> -- `val` into the element slot `slot`, as a container stores an element. A
+// pointer T is stored with `=@` (the slot itself): `=` auto-derefs once and would copy into the
+// pointee instead, writing through a pointer the container was only meant to hold (and refused
+// outright when the pointee is const). Any other T is assigned with `=`, since `=@` takes only
+// pointers. Not `#inline`: a T's assignment may store into its own containers (an Array of
+// Arrays), which reaches store_at again, and an explicit #inline refuses to expand into itself
+// (drop_inline_selftest); auto-inline expands it where it can.
+export function<T> store_at(T* slot, const T val) -> void {
+    #if (is_pointer<T>())
+        *slot =@ val;
+    #else
+        *slot = val;
+    #endif
+}
+
+// destroy_range<T> — run element cleanup over `n` contiguous T at `base`.
+//
+// Every container that owns elements needs this loop, and it carries two rules:
+//
+//   1. Gate on `needs_cleanup<T>()`, NOT `has_destructor<T>()`. A composite with
+//      no user destructor still owns whatever its fields own -- `UMapBucket<K,V>`
+//      whose K or V is a string is the standing example -- and a buffer of
+//      managed elements never gets the destructor bit at all. `destroy()`
+//      dispatches by field recursion for exactly this case.
+//   2. The whole loop compiles away when T needs nothing, because the gate is
+//      `#if` and comptime. A plain `if` would leave a runtime branch per call.
+//
+// Use this one where the storage is about to be freed or forgotten.
+export function<T> destroy_range(T* base, size_t n) -> void {
+    #if (needs_cleanup<T>())
+    for (size_t i = 0; i < n; ++i) {
+        destroy(base +@ i);
+    }
+    #endif
+}
+
+// destroy_and_clear_range<T> — destroy `n` elements AND zero their bytes.
+//
+// The variant for slots that stay addressable and may be WRITTEN AGAIN: a
+// vacated tail after a shrink, a cleared container that will be refilled. The
+// zeroing prevents a double free: destroying a slot and leaving the freed bits
+// in place means the next write into it runs the "destruct the old value" half
+// of assignment over an already-freed handle (`Array<T>`'s `resize` and `clear`
+// rely on it). The memset sits INSIDE the same `needs_cleanup` gate: a type
+// that owns nothing has no stale handle to re-free and needs no zeroing.
+export function<T> destroy_and_clear_range(T* base, size_t n) -> void {
+    #if (needs_cleanup<T>())
+    for (size_t i = 0; i < n; ++i) {
+        destroy(base +@ i);
+    }
+    memset(base, 0, n * sizeof<T>());
+    #endif
+}

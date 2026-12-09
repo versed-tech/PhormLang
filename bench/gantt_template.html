@@ -1,0 +1,192 @@
+<title>Phorm cold-compile timeline</title>
+<style>
+  :root{
+    --bg:#0f1218; --panel:#171b24; --panel2:#1c2130; --line:#252b37;
+    --text:#d4d9e2; --muted:#828b9a; --dim:#59626f;
+    --k0:#e6c84f; --k1:#57c98a; --k2:#4d90fe; --k3:#35bccb;
+    --k4:#eb9d3e; --k7:#d96b9d; --k8:#a884e8; --k9:#6e7787;
+    --mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);
+       font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1240px;margin:0 auto;padding:28px 24px 56px}
+  header{display:flex;justify-content:space-between;align-items:baseline;gap:16px;flex-wrap:wrap;
+         border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px}
+  h1{font-size:19px;font-weight:600;margin:0;letter-spacing:-.01em}
+  h1 .sub{color:var(--muted);font-weight:400;margin-left:10px;font-size:14px}
+  .stats{display:flex;gap:26px;flex-wrap:wrap}
+  .stat .v{font-family:var(--mono);font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+  .stat .l{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+  .stat .v.accent{color:var(--k2)}
+  .legend{display:flex;gap:8px 16px;flex-wrap:wrap;margin:0 0 18px;font-family:var(--mono);font-size:12px}
+  .legend span{display:inline-flex;align-items:center;gap:6px;color:var(--muted)}
+  .legend i{width:11px;height:11px;border-radius:2px;display:inline-block}
+  .legend b{color:var(--text);font-weight:500}
+  .legend .t{color:var(--dim)}
+  .chart{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:2px}
+  canvas{display:block;width:100%;border-radius:7px}
+  .note{color:var(--muted);font-size:12.5px;margin-top:14px;max-width:70ch}
+  .note b{color:var(--text);font-weight:500}
+  .tip{position:fixed;pointer-events:none;z-index:9;background:var(--panel2);border:1px solid var(--line);
+       border-radius:6px;padding:8px 10px;font-family:var(--mono);font-size:12px;color:var(--text);
+       box-shadow:0 6px 22px rgba(0,0,0,.5);opacity:0;transition:opacity .08s;max-width:340px}
+  .tip .kd{font-weight:600}.tip .m{color:var(--muted)}.tip .n{font-variant-numeric:tabular-nums}
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>Cold-compile timeline<span class="sub" id="sub"></span></h1>
+    <div class="stats" id="stats"></div>
+  </header>
+  <div class="legend" id="legend"></div>
+  <div class="chart"><canvas id="cv"></canvas></div>
+  <p class="note"><b>Reading it:</b> one row per pool thread (t0 is the main/orchestrating thread),
+  one bar per job across time. <b>The gaps are idle</b> — the dark ground showing through a row is a
+  thread with no job running (waiting on a dependency / drained pool). The left rail shows each
+  thread's busy vs idle within the wall; hover any bar for kind, module, function and duration.</p>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const RAW = __DATA__;
+const KIND = {0:["Main","--k0"],1:["FrontEnd","--k1"],2:["Backend","--k2"],3:["Emit","--k3"],
+              4:["Serialize","--k4"],5:["Execute","--k9"],6:["Jit","--k3"],7:["Import","--k7"],
+              8:["Load","--k8"],9:["Schedule","--k9"]};
+const css = k => getComputedStyle(document.documentElement).getPropertyValue(KIND[k][1]).trim();
+
+// normalize to ms from first start
+const t0 = Math.min(...RAW.map(r=>r.s));
+const wall = (Math.max(...RAW.map(r=>r.e)) - t0)/1e6;
+const jobs = RAW.map(r=>({t:r.t,k:r.k,m:r.m,f:r.f,s:(r.s-t0)/1e6,e:(r.e-t0)/1e6,x:r.x/1e6}));
+const threads = [...new Set(jobs.map(j=>j.t))].sort((a,b)=>a-b);
+const sumX = jobs.reduce((a,j)=>a+j.x,0);
+const prefix = Math.min(...jobs.filter(j=>j.k!==0).map(j=>j.s));  // first pool job = end of serial startup
+
+// per-thread busy (union of spans) + idle
+const busy={}, idle={};
+for(const t of threads){
+  const iv = jobs.filter(j=>j.t===t).map(j=>[j.s,j.e]).sort((a,b)=>a[0]-b[0]);
+  let u=0, cur=-1;
+  for(const [s,e] of iv){ const a=Math.max(s,cur); if(e>a) u+=e-Math.max(a, s<cur?cur:s); if(e>cur){ if(s>cur) u+= 0; } }
+  // simpler robust union:
+  u=0; let ce=-1;
+  for(const [s,e] of iv){ if(s>ce){ u+=e-s; ce=e; } else if(e>ce){ u+=e-ce; ce=e; } }
+  busy[t]=u; idle[t]=Math.max(0,wall-u);
+}
+
+// per-kind totals (exclusive)
+const kx={}; for(const j of jobs){ kx[j.k]=(kx[j.k]||0)+j.x; }
+
+// ---- header ----
+document.getElementById("sub").textContent = "std + ast  ·  " + threads.length + " threads  ·  " + jobs.length + " jobs";
+const effp = sumX/wall;
+document.getElementById("stats").innerHTML = [
+  ["Wall", wall.toFixed(1)+" ms","accent"],
+  ["Sum exclusive", (sumX).toFixed(0)+" ms",""],
+  ["Eff. parallelism", effp.toFixed(2)+"×", effp<threads.length*0.7?"":"accent"],
+  ["Threads", threads.length, ""],
+].map(([l,v,c])=>`<div class="stat"><div class="v ${c}">${v}</div><div class="l">${l}</div></div>`).join("");
+
+// ---- legend (kinds present, by total desc) ----
+const present = Object.keys(kx).map(Number).sort((a,b)=>kx[b]-kx[a]);
+document.getElementById("legend").innerHTML = present.map(k=>
+  `<span><i style="background:${css(k)}"></i><b>${KIND[k][0]}</b> <span class="t">${kx[k].toFixed(0)} ms</span></span>`).join("");
+
+// ---- canvas ----
+const cv=document.getElementById("cv"), ctx=cv.getContext("2d");
+const RAIL=118, PADL=8, PADR=16, PADT=10, AXIS=22, ROW=30, GAP=6;
+let W=0, scale=1;
+const rowY = i => PADT + i*(ROW+GAP);
+const H = PADT + threads.length*(ROW+GAP) + AXIS;
+let bars=[];
+
+function layout(){
+  W = cv.parentElement.clientWidth - 4;
+  const dpr = window.devicePixelRatio||1;
+  cv.width = W*dpr; cv.height = H*dpr; cv.style.height = H+"px";
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  scale = (W - RAIL - PADL - PADR)/wall;
+  draw();
+}
+function xAt(ms){ return RAIL + PADL + ms*scale; }
+
+function draw(){
+  bars=[];
+  ctx.clearRect(0,0,W,H);
+  const plotX0=RAIL+PADL, plotX1=W-PADR;
+  // time gridlines
+  ctx.font="11px "+getComputedStyle(document.body).getPropertyValue("--mono");
+  ctx.textBaseline="middle";
+  const step = wall>80?20:(wall>40?10:5);
+  for(let ms=0; ms<=wall+0.1; ms+=step){
+    const x=xAt(ms);
+    ctx.strokeStyle="#1d2330"; ctx.beginPath(); ctx.moveTo(x,PADT); ctx.lineTo(x,PADT+threads.length*(ROW+GAP)-GAP); ctx.stroke();
+    ctx.fillStyle="#59626f"; ctx.textAlign="center";
+    ctx.fillText(ms+(ms===0?" ms":""), x, PADT+threads.length*(ROW+GAP)+8);
+  }
+  // rows
+  threads.forEach((t,i)=>{
+    const y=rowY(i);
+    // row ground (idle color = bare ground already); subtle band
+    ctx.fillStyle="#12161f"; ctx.fillRect(plotX0,y,plotX1-plotX0,ROW);
+    // left rail: label + busy/idle mini bar
+    ctx.textAlign="left"; ctx.fillStyle="#d4d9e2"; ctx.font="600 12px "+getComputedStyle(document.body).getPropertyValue("--mono");
+    ctx.fillText("t"+t, 8, y+ROW/2-6);
+    ctx.font="11px "+getComputedStyle(document.body).getPropertyValue("--mono");
+    ctx.fillStyle="#828b9a";
+    ctx.fillText(busy[t].toFixed(0)+" / "+idle[t].toFixed(0)+" idle", 8, y+ROW/2+9);
+    // rail utilization bar
+    const railW=54, rx=52, frac=Math.min(1,busy[t]/wall);
+    ctx.fillStyle="#222836"; ctx.fillRect(rx,y+ROW/2-4,railW,8);
+    ctx.fillStyle= frac>0.85?"#4d90fe":(frac>0.5?"#57c98a":"#eb9d3e"); ctx.fillRect(rx,y+ROW/2-4,railW*frac,8);
+  });
+  // serial-startup prefix shade (0 -> first pool job): 7 threads idle through buildDag + setup
+  const px=xAt(prefix), rowsBottom=PADT+threads.length*(ROW+GAP)-GAP;
+  ctx.fillStyle="rgba(235,157,62,0.06)"; ctx.fillRect(plotX0,PADT,px-plotX0,rowsBottom-PADT);
+  ctx.strokeStyle="rgba(235,157,62,0.45)"; ctx.setLineDash([3,3]);
+  ctx.beginPath(); ctx.moveTo(px,PADT); ctx.lineTo(px,rowsBottom); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle="#c79a4a"; ctx.textAlign="left";
+  ctx.font="10px "+getComputedStyle(document.body).getPropertyValue("--mono");
+  ctx.fillText("serial startup "+prefix.toFixed(1)+"ms", plotX0+5, PADT+9);
+  // bars: longest first (containers behind), leaves on top
+  const order=[...jobs].sort((a,b)=>(b.e-b.s)-(a.e-a.s));
+  for(const j of order){
+    const i=threads.indexOf(j.t), y=rowY(i);
+    const x=xAt(j.s), w=Math.max(1.1,(j.e-j.s)*scale);
+    ctx.fillStyle=css(j.k);
+    ctx.globalAlpha = (j.k===0)?0.28:1;      // Main = faint container band
+    const h = (j.k===0)?ROW:(ROW-6), yy=(j.k===0)?y:y+3;
+    ctx.fillRect(x,yy,w,h);
+    ctx.globalAlpha=1;
+    if(w>2) bars.push({x,y:yy,w,h,j});
+  }
+  // wall marker
+  const xw=xAt(wall);
+  ctx.strokeStyle="#4d90fe"; ctx.globalAlpha=.5; ctx.setLineDash([4,3]);
+  ctx.beginPath(); ctx.moveTo(xw,PADT); ctx.lineTo(xw,PADT+threads.length*(ROW+GAP)-GAP); ctx.stroke();
+  ctx.setLineDash([]); ctx.globalAlpha=1;
+}
+
+// ---- hover ----
+const tip=document.getElementById("tip");
+cv.addEventListener("mousemove", ev=>{
+  const r=cv.getBoundingClientRect(), mx=ev.clientX-r.left, my=ev.clientY-r.top;
+  let hit=null;
+  for(let i=bars.length-1;i>=0;i--){ const b=bars[i];
+    if(mx>=b.x&&mx<=b.x+b.w&&my>=b.y&&my<=b.y+b.h){ hit=b.j; break; } }
+  if(!hit){ tip.style.opacity=0; return; }
+  tip.style.opacity=1;
+  tip.style.left=Math.min(ev.clientX+14, innerWidth-350)+"px";
+  tip.style.top=(ev.clientY+14)+"px";
+  const dur=(hit.e-hit.s);
+  tip.innerHTML=`<div class="kd" style="color:${css(hit.k)}">${KIND[hit.k][0]}${hit.m?` <span class="m">${hit.m}</span>`:""}</div>`+
+    (hit.f?`<div class="m">${hit.f}</div>`:"")+
+    `<div class="n">${hit.s.toFixed(2)}–${hit.e.toFixed(2)} ms  ·  <b>${dur.toFixed(2)} ms</b></div>`;
+});
+cv.addEventListener("mouseleave",()=>tip.style.opacity=0);
+
+addEventListener("resize", layout);
+layout();
+</script>

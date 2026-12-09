@@ -1,0 +1,123 @@
+// dotenv.phorm -- settings and secrets from a `.env` file, so a script never carries a password.
+//
+//     DotEnv env = dotenv_load(".env")!;
+//     const string conn = dotenv_get(env, "ODBC_CONNECTION")!;
+//
+// The file is KEY=VALUE lines. Blank lines and lines starting with '#' are skipped, a leading
+// `export ` is allowed (so the file can also be sourced by a shell), and a value is bare (trailing
+// spaces and a ` #comment` dropped), "double quoted" (\n \t \r \" \\ escapes) or 'single quoted'
+// (literal). A key is a letter or '_', then letters, digits and '_'.
+//
+// The process environment wins over the file, so a shell or CI sets a value without editing it. A
+// missing file is not an error: everything may come from the environment. An error names the
+// file, the line and the variable, never a value.
+//
+// `.env` files are git-ignored; commit a `.env.example` with the keys and no values.
+import string;
+import array;
+import result;
+import umap;
+import fs;
+import os;
+import parsing;     // is_alpha, is_alnum, is_ws
+
+export struct DotEnv {
+    string path;                    // the file the values came from, for messages
+    umap<string, string> vars;      // its KEY=VALUE lines
+}
+
+function _dotenv_key_ok(string_view k) -> bool {
+    if (len(k) == 0 || !(is_alpha(k[0]) || k[0] == '_')) { return false; }
+    for 1..len(k) : i {
+        if (!(is_alnum(k[i]) || k[i] == '_')) { return false; }
+    }
+    return true;
+}
+
+// What a backslash escape in a double-quoted value stands for: the letter's control character at
+// the same index, else the character itself (\" and \\).
+function _dotenv_unescape(char e) -> char {
+    const string_view names = "ntr";
+    const string_view values = "\n\t\r";
+    const size_t at = find(names, e);
+    return at == NPOS ? e : values[at];
+}
+
+// One value, as written after the '='.
+function _dotenv_value(string_view v) -> Result<string, string> {
+    if (len(v) == 0 || (v[0] != '"' && v[0] != '\'')) {
+        size_t end = len(v);
+        for 0..len(v) : i {
+            if (v[i] == '#' && (i == 0 || is_ws(v[i - 1]))) {
+                end = i;
+                break;
+            }
+        }
+        return Result<string, string>::ok(string(trim(substr(v, 0, end))));
+    }
+    const char q = v[0];
+    string out;
+    size_t i = 1;
+    while (i < len(v) && v[i] != q) {
+        char c = v[i];
+        if (q == '"' && c == '\\' && i + 1 < len(v)) {
+            ++i;
+            c = _dotenv_unescape(v[i]);
+        }
+        out += c;
+        ++i;
+    }
+    if (i >= len(v)) { return Result<string, string>::error(string("a quoted value is not closed")); }
+    const string_view rest = trim(substr(v, i + 1));
+    if (len(rest) > 0 && rest[0] != '#') {
+        return Result<string, string>::error(string("text after the closing quote"));
+    }
+    return Result<string, string>::ok(out);
+}
+
+// `text` as a .env file; `path` names it in messages.
+export function dotenv_parse(string_view text, const string path) -> Result<string, DotEnv> {
+    DotEnv e;
+    e.path = path;
+    const string_view[] lines = split(text, '\n');
+    for lines : line, n {
+        string_view s = trim(line);
+        if (len(s) == 0 || s[0] == '#') { continue; }
+        if (starts_with(s, "export ")) { s = trim(substr(s, 7)); }
+        const size_t eq = find(s, '=');
+        if (eq == NPOS) {
+            return Result<string, DotEnv>::error(`{path}:{n + 1}: expected KEY=VALUE`);
+        }
+        const string_view key = trim(substr(s, 0, eq));
+        if (!_dotenv_key_ok(key)) {
+            return Result<string, DotEnv>::error(`{path}:{n + 1}: '{key}' is not a valid key`);
+        }
+        const Result<string, string> value = _dotenv_value(trim(substr(s, eq + 1)));
+        if (value.tag == Result<string, string>::error) {
+            return Result<string, DotEnv>::error(`{path}:{n + 1}: {key}: {value.error}`);
+        }
+        set(e.vars, string(key), value.ok);
+    }
+    return Result<string, DotEnv>::ok(e);
+}
+
+// The .env file at `path`, or no values when there is none.
+export function dotenv_load(const string path) -> Result<string, DotEnv> {
+    if (!exists(path)) {
+        DotEnv e;
+        e.path = path;
+        return Result<string, DotEnv>::ok(e);
+    }
+    const string text = read_text(path)!;
+    return dotenv_parse(text, path);
+}
+
+// `name`'s value: the process environment's when it is set and not empty, else the file's.
+export function dotenv_get(const DotEnv e, const char* name) -> Result<string, string> {
+    const string fromEnv = getenv_or(name, "");
+    if (len(fromEnv) > 0) { return Result<string, string>::ok(fromEnv); }
+    const string key = name;
+    const string* v = lookup(e.vars, key);
+    if (v !=@ null) { return Result<string, string>::ok(*v); }
+    return Result<string, string>::error(`{name} is not set: neither in the environment nor in {e.path}`);
+}

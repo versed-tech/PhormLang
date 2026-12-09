@@ -1,0 +1,36 @@
+// Fixture for spec_self_copy_selftest: a struct holding an array of itself, copied only as part of
+// a umap's values, inserted by a function with a backtick literal. Expanding the literal runs the
+// string module's handler while this module compiles, so the copy glue is built on demand: building
+// Array<Tree>'s copy constructor builds Tree's copy, which needs Array<Tree>'s copy constructor
+// again, mid-build ("ModuleWriter: two bodies of 'array.Array@const Array<...Tree>*'").
+import std;
+
+export struct Tree {
+    int v;
+    Tree[] kids;
+};
+
+export struct Entry {
+    bool ready;
+    Tree t;
+};
+
+export struct Table {
+    umap<string, Entry> rows;
+};
+
+export function add(Table* tb, const string name, int v) -> void {
+    if (len(name) == 0) { panic(`no name for "{name}"`); }
+    Entry e;
+    e.t.v = v;
+    set(tb.rows, name, e);
+}
+
+export function grow(Table* tb, const string name, int v) -> void {
+    Entry* e = get(tb.rows, name);
+    Tree k;
+    k.v = v;
+    push(e.t.kids, k);
+}
+
+export function kids_of(const Table* tb, const string name) -> int { return int(len(lookup(tb.rows, name).t.kids)); }

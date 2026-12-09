@@ -1,0 +1,170 @@
+import array;
+import string;
+
+// Performance benchmark: `string` (SSO) operations, one BENCHRESULT line each.
+//
+// Run:  phorm bench/micro/string_bench.phorm
+//       phorm -O2 bench/micro/string_bench.phorm
+
+function main() -> int {
+    int N = 10000;
+    double us = 0.0;
+
+    print("============================================\n");
+    print("  string (SSO) operation performance\n");
+    print("============================================\n");
+    print(`  N = {N} iterations\n\n`);
+
+    // len — trivial accessor, measures call overhead
+    {
+        string s = "Hello, World!";
+        int sum = 0;
+        i64 t = timer_start();
+        for 0..N : i { sum += int(len(s)); }
+        us = timer_elapsed_us(t);
+    }
+    print(`  len:             {us} us\n`);
+    print(`BENCHRESULT string_bench.len {us} us\n`);
+
+    // charAt — single character access
+    {
+        string s = "The quick brown fox jumps over the lazy dog";
+        int sum = 0;
+        i64 t = timer_start();
+        for 0..N : i { sum += int(charAt(s, i % 43)); }
+        us = timer_elapsed_us(t);
+    }
+    print(`  charAt:          {us} us\n`);
+    print(`BENCHRESULT string_bench.charAt {us} us\n`);
+
+    // concat — SSO-range (short, stays inline)
+    {
+        string sa = "abc";
+        string sb = "def";
+        i64 t = timer_start();
+        for 0..N : i { string r = concat(sa, sb); }
+        us = timer_elapsed_us(t);
+    }
+    print(`  concat short:    {us} us\n`);
+    print(`BENCHRESULT string_bench.concat_short {us} us\n`);
+
+    // concat — heap-range (exceeds SSO)
+    {
+        string sa = "The quick brown fox";
+        string sb = " jumps over the lazy dog";
+        i64 t = timer_start();
+        for 0..N : i { string r = concat(sa, sb); }
+        us = timer_elapsed_us(t);
+    }
+    print(`  concat long:     {us} us\n`);
+    print(`BENCHRESULT string_bench.concat_long {us} us\n`);
+
+    // substr — extract a portion
+    {
+        string s = "The quick brown fox jumps over the lazy dog";
+        i64 t = timer_start();
+        for 0..N : i { string r = substr(s, i % 30, 10); }
+        us = timer_elapsed_us(t);
+    }
+    print(`  substr(10):      {us} us\n`);
+    print(`BENCHRESULT string_bench.substr {us} us\n`);
+
+    // find — hit (needle near end)
+    {
+        string s = "The quick brown fox jumps over the lazy dog";
+        string needle = "lazy";
+        i64 t = timer_start();
+        for 0..N : i { find(s, needle); }
+        us = timer_elapsed_us(t);
+    }
+    print(`  find (hit):      {us} us\n`);
+    print(`BENCHRESULT string_bench.find_hit {us} us\n`);
+
+    // find — miss (needle absent)
+    {
+        string s = "The quick brown fox jumps over the lazy dog";
+        string needle = "xyz!";
+        i64 t = timer_start();
+        for 0..N : i { find(s, needle); }
+        us = timer_elapsed_us(t);
+    }
+    print(`  find (miss):     {us} us\n`);
+    print(`BENCHRESULT string_bench.find_miss {us} us\n`);
+
+    // equality — equal
+    {
+        string a = "Hello, World!";
+        string b = "Hello, World!";
+        int count = 0;
+        i64 t = timer_start();
+        for 0..N : i { if (a == b) { ++count; } }
+        us = timer_elapsed_us(t);
+    }
+    print(`  compare equal:   {us} us\n`);
+    print(`BENCHRESULT string_bench.cmp_eq {us} us\n`);
+
+    // equality — unequal (differ at end)
+    {
+        string a = "Hello, World!";
+        string b = "Hello, World?";
+        int count = 0;
+        i64 t = timer_start();
+        for 0..N : i { if (a == b) { ++count; } }
+        us = timer_elapsed_us(t);
+    }
+    print(`  compare neq:     {us} us\n`);
+    print(`BENCHRESULT string_bench.cmp_neq {us} us\n`);
+
+    // append — mutating, grow incrementally
+    {
+        string s = "";
+        string x = "x";
+        i64 t = timer_start();
+        for 0..N : i { append(s, x); }
+        us = timer_elapsed_us(t);
+    }
+    print(`  append 1 char:   {us} us\n`);
+    print(`BENCHRESULT string_bench.append {us} us\n`);
+
+    // construction — short (SSO path)
+    {
+        i64 t = timer_start();
+        for 0..N : i { string s = "Hello"; }
+        us = timer_elapsed_us(t);
+    }
+    print(`  ctor short:      {us} us\n`);
+    print(`BENCHRESULT string_bench.ctor_short {us} us\n`);
+
+    // construction — long (heap path)
+    {
+        i64 t = timer_start();
+        for 0..N : i {
+            string s = "The quick brown fox jumps over the lazy dog and more text here";
+        }
+        us = timer_elapsed_us(t);
+    }
+    print(`  ctor long:       {us} us\n`);
+    print(`BENCHRESULT string_bench.ctor_long {us} us\n`);
+
+    // mixed workload — build then search
+    {
+        string haystack = "abcdefghij";
+        for 0..5 : i { haystack = concat(haystack, haystack); }  // 320 chars
+        string needle1 = "xyz";
+        string needle2 = "fgh";
+        i64 t = timer_start();
+        for 0..N : i {
+            find(haystack, needle1);
+            find(haystack, needle2);
+            substr(haystack, i % 100, 20);
+        }
+        us = timer_elapsed_us(t);
+    }
+    print(`  find+substr mix: {us} us\n`);
+    print(`BENCHRESULT string_bench.mixed {us} us\n`);
+
+    print("\n============================================\n");
+    print("  Lower is better.\n");
+    print("============================================\n");
+    return 0;
+}

@@ -1,0 +1,16 @@
+// ============================================================================
+// unicode_linebreak.phorm -- what UAX #14 line breaking reads, from the UCD
+// ============================================================================
+//
+// From LineBreak.txt, EastAsianWidth.txt, extracted/DerivedGeneralCategory.txt and
+// emoji/emoji-data.txt, built by tools/unicode_gen (see unicode_ucd) into
+// unicode_linebreak_data. Each codepoint has its Line_Break class RESOLVED per LB1 -- AI,
+// SG, XX and SA (other than its Mn / Mc) are AL, SA's Mn / Mc are CM, CJ is NS -- and the
+// LB_* flags (unicode_ucd) the rules test beside the class. Programs use it through the
+// `unicode` module's line_breaks.
+
+import std;
+import unicode_ucd;
+import unicode_linebreak_data;
+
+export const LineBreakTables LINEBREAK = linebreak_tables();

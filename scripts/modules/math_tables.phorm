@@ -1,0 +1,1332 @@
+// math_tables -- the quantities math's kernels are built from, in dd.
+//
+// tools/gen_math_data.phorm writes them, rounded, into math_data; math_data_numtest recomputes
+// them here and compares bit for bit. One function per quantity, so the two can never differ in
+// how a table is derived.
+
+import memory;   // bit_cast
+import array;
+import string;   // panic (log_select_invc)
+import dd;
+import remez;
+
+// x with its mantissa cut to the top `kept` of its 52 bits (toward zero).
+export function truncate_mantissa(double x, i64 kept) -> double {
+    if (kept < 0 || kept > 52) panic(`truncate_mantissa: {kept} mantissa bits kept; a double stores 0 to 52`);
+    const u64 mask = ~((u64(1) << u64(52 - kept)) - u64(1));
+    return bit_cast<double>(bit_cast<u64>(x) & mask);
+}
+
+// v as hi + lo: hi cut to `kept` mantissa bits (so a small integer times it is exact), lo the
+// rest rounded.
+export struct Split { double hi; double lo; }
+export function split(dd v, i64 kept) -> Split {
+    Split s;
+    s.hi = truncate_mantissa(to_double(v), kept);
+    s.lo = to_double(v - s.hi);
+    return s;
+}
+
+// ---- exp: e^x = 2^(k/N) e^r, k = round(x N / ln 2), |r| <= ln 2 / 2N --------------------
+
+export const i64 EXP_TABLE_BITS = 7;
+export const i64 EXP_N = 128;
+
+// 2^(j/N) = HI[j] (1 + TAIL[j]): HI the value rounded, TAIL the relative rest.
+export function exp_table_hi(i64 j) -> double { return to_double(exp2(double(j) / double(EXP_N))); }
+export function exp_table_tail(i64 j) -> double {
+    const dd v = exp2(double(j) / double(EXP_N));
+    const double h = to_double(v);
+    return to_double((v - h) / h);
+}
+// HI[j]'s bits less j << 45 (glibc's table): with k = N e + j, bits + (k << 45) is HI[j]'s bits
+// with e added into the exponent -- the scale from k's bits by one shift.
+export function exp_table_sbits(i64 j) -> u64 {
+    return bit_cast<u64>(exp_table_hi(j)) - (u64(j) << (52 - EXP_TABLE_BITS));
+}
+// ln 2 / N split for the reduction: |k| <= 1076 N (18 bits), so 31 kept bits keep k hi exact.
+export function exp_ln2_n() -> Split { return split(dd_ln2() / double(EXP_N), 31); }
+export function exp_n_inv_ln2() -> double { return to_double(dd(double(EXP_N)) / dd_ln2()); }
+
+// e^r = 1 + r + r^2 Q(r): Q's target (e^r - 1 - r) / r^2 = sum r^k / (k + 2)!, and the weight
+// that makes Q's error the relative error of e^r.
+function exp_q_series() -> dd[] {
+    dd[] c;
+    dd fact = 2.0;
+    for 0..24 : k {
+        push(c, dd(1.0) / fact);
+        fact = fact * double(k + 3);
+    }
+    return c;
+}
+dd[] EXP_Q_SERIES = exp_q_series();
+function exp_q_target(dd r) -> dd { return poly_eval(EXP_Q_SERIES, r); }
+function exp_q_weight(dd r) -> dd { return r * r / exp(r); }
+// Q of degree `deg` on |r| <= ln 2 / 2N, the minimax fit rounded to double.
+export function exp_q(i64 deg) -> RemezResult<dd> {
+    const dd h = dd_ln2() / double(2 * EXP_N);
+    return remez(exp_q_target, exp_q_weight, -h, h, deg, 40);
+}
+
+// expm1's Q: the same target, weighted so its error is relative to e^r - 1 = r + r^2 Q(r)
+// rather than to e^r. Near r = 0 expm1 is r-sized, and exp's Q, held only to its relative error
+// in e^r, would leave expm1 a few ulps off there.
+function expm1_q_weight(dd r) -> dd { return fabs(r) / (dd(1.0) + r * exp_q_target(r)); }
+export function expm1_q(i64 deg) -> RemezResult<dd> {
+    const dd h = dd_ln2() / double(2 * EXP_N);
+    return remez(exp_q_target, expm1_q_weight, -h, h, deg, 40);
+}
+
+// ---- a table's invc chosen so -log(invc) needs no lo part ----------------------------------
+//
+// invc is stepped through the representable values (doubles, or floats when `f32`) next to the
+// centre's 1/c until -log(invc) lies within 2^-t of its own ulp of a representable value: its
+// rounding is then far below the result's, and a log reads invc and logc alone, where a centred
+// invc needed logc as hi + lo -- one table more. c off the centre moves the reduced range a
+// little; the fits are over the moved range.
+
+// The representable value `j` steps from `a` (j may be negative): its bits plus j.
+function rep_step(double a, i64 j, bool f32) -> double {
+    if (f32) { return bit_cast<float>(u32(bit_cast<u32>(float(a)) + j)); }
+    return bit_cast<double>(u64(i64(bit_cast<u64>(a)) + j));
+}
+// The gap from |h| to the next representable value up.
+function rep_ulp(double h, bool f32) -> double {
+    const double a = __fabs(h);
+    if (f32) { return double(bit_cast<float>(bit_cast<u32>(float(a)) + u32(1))) - a; }
+    return bit_cast<double>(bit_cast<u64>(a) + u64(1)) - a;
+}
+// The representable value nearest v.
+function rep_round(dd v, bool f32) -> double {
+    return f32 ? double(float(to_double(v))) : to_double(v);
+}
+
+// From a0 outward (0, +1, -1, +2, ...), the first invc whose -log is within 2^-t of its ulp of
+// a representable value. -log(a) = -log(a0) - log1p(d), d = (a - a0) / a0, by its series: |d|
+// stays below 2^-9, where the terms past d^6 are under the dd's precision.
+export function log_select_invc(double a0, bool f32, i64 t) -> double {
+    const dd l0 = -log(a0);
+    const double tol = double(i64(1) << t);
+    for 0..i64(1) << 26 : s {
+        const i64 j = s % 2 == 0 ? s / 2 : -(s + 1) / 2;
+        const double a = rep_step(a0, j, f32);
+        const dd d = (dd(a) - a0) / a0;
+        dd series = d;
+        dd term = d;
+        for 2..7 : n {
+            term = term * d;
+            const dd q = term / double(n);
+            series = n % 2 == 0 ? series - q : series + q;
+        }
+        const dd v = l0 - series;
+        const double h = rep_round(v, f32);
+        if (__fabs(to_double(v - h)) * tol <= rep_ulp(h, f32)) { return a; }
+    }
+    panic(`log_select_invc: no invc within 2^-{t} ulp near {a0}`);
+    return a0;
+}
+
+// ---- log: x = 2^k z, z in [OFF, 2 OFF); log x = k ln 2 - log(invc) + log1p(z invc - 1) ----
+
+export const i64 LOG_TABLE_BITS = 7;
+export const i64 LOG_N = 128;
+// A double log table's offset, buckets 2^-b of the mantissa wide: the double nearest sqrt 1/2
+// moved to the middle of its bucket's width, logf_tab_off's rule. 1.0's mantissa bits are zero,
+// so it then falls at the centre of a bucket, whose invc is exactly 1 and r = z - 1 exact -- log
+// x near 1 needs no branch of its own.
+export function log_tab_off(i64 b) -> u64 {
+    const u64 width = u64(1) << u64(52 - b);
+    return (bit_cast<u64>(__sqrt(0.5)) & ~(width - u64(1))) | (width >> 1);
+}
+export function log_off() -> u64 { return log_tab_off(LOG_TABLE_BITS); }
+
+// Bucket i's z range [lo, hi).
+export function log_bucket_lo(i64 i) -> double { return bit_cast<double>(log_off() + (u64(i) << u64(52 - LOG_TABLE_BITS))); }
+export function log_bucket_hi(i64 i) -> double { return bit_cast<double>(log_off() + (u64(i + 1) << u64(52 - LOG_TABLE_BITS))); }
+// 1 / c for the bucket's geometric centre c = sqrt(lo hi), rounded; exactly 1 where the bucket
+// holds 1. log(z / c) then spans a range symmetric in log, and 1 / c has a full mantissa: the
+// arithmetic centre of a bucket of log_tab_off's is a short dyadic (3/4 is one), whose 1 / c
+// moves -log by a short dyadic number of ulps a step, so log_select_invc's scan from it cycles
+// through a few residues and finds nothing within reach.
+function log_centre_invc(i64 i) -> double {
+    const double lo = log_bucket_lo(i);
+    const double hi = log_bucket_hi(i);
+    if (lo <= 1.0 && 1.0 < hi) { return 1.0; }
+    return to_double(dd(1.0) / sqrt(dd(lo) * hi));
+}
+// The bucket's invc: the double next to the centre's whose -log is within 2^-18 ulp of a double
+// (log_select_invc), so log(invc) is one table with no lo part. Each is a search of ~10^5
+// candidates, so the 128 are found once, on first use: log_invc, log_logc and the r range all
+// read them, and searching per call made math_data_numtest four times the searches.
+export const i64 LOG_SELECT_T = 18;
+double[] LOG_INVC_FOUND;
+export function log_invc(i64 i) -> double {
+    if (len(LOG_INVC_FOUND) == 0) {
+        for 0..LOG_N : b { push(LOG_INVC_FOUND, log_select_invc(log_centre_invc(b), false, LOG_SELECT_T)); }
+    }
+    return LOG_INVC_FOUND[i];
+}
+// -log(invc), rounded.
+export function log_logc(i64 i) -> double { return to_double(-log(log_invc(i))); }
+// ln 2 split: |k| <= 1075, so 41 kept bits keep k hi exact.
+export function log_ln2() -> Split { return split(dd_ln2(), 41); }
+
+// 1 / ln 10, hi the nearest double: log10 x = log x (1 / ln 10).
+export function log10_inv() -> Split { return split(dd(1.0) / log(10.0), 52); }
+
+// The reduced argument's range over every bucket: r = z invc - 1.
+export function log_r_min() -> double {
+    double m = 0.0;
+    for 0..LOG_N : i {
+        const double r = log_bucket_lo(i) * log_invc(i) - 1.0;
+        m = r < m ? r : m;
+    }
+    return m;
+}
+export function log_r_max() -> double {
+    double m = 0.0;
+    for 0..LOG_N : i {
+        const double r = log_bucket_hi(i) * log_invc(i) - 1.0;
+        m = r > m ? r : m;
+    }
+    return m;
+}
+
+// log1p(r) = r - r^2/2 + r^3 P(r): P's target (log1p(r) - r + r^2/2) / r^3 = sum (-1)^k r^k / (k + 3),
+// weighted so P's error is the error relative to r -- log x's own size in the bucket of 1, where
+// it is smallest.
+function log_p_series() -> dd[] {
+    dd[] c;
+    for 0..30 : k { push(c, dd(k % 2 == 0 ? 1.0 : -1.0) / double(k + 3)); }
+    return c;
+}
+dd[] LOG_P_SERIES = log_p_series();
+function log_p_target(dd r) -> dd { return poly_eval(LOG_P_SERIES, r); }
+function log_p_weight(dd r) -> dd { return r * r; }
+export function log_p(i64 deg) -> RemezResult<dd> {
+    return remez(log_p_target, log_p_weight, dd(log_r_min()), dd(log_r_max()), deg, 40);
+}
+
+// ---- pi to BIG_LIMBS * 32 bits, for the trig reductions ------------------------------------
+//
+// dd's pi has 106 bits; the reductions need pi/2 to ~160 (Cody-Waite in three exact parts) and
+// 2/pi to ~1300 (Payne-Hanek: a huge x's bits reach ~1100 places into 2/pi). A fixed-point
+// number: limb 0 the integer part, limb i weighing 2^(-32 i), each limb 32 bits in a u64.
+
+export const i64 BIG_LIMBS = 52;
+
+function big(u64 v) -> u64[] {
+    u64[] a;
+    for 0..BIG_LIMBS : i { push(a, u64(0)); }
+    a[0] = v;
+    return a;
+}
+// a / d, d < 2^32, by long division from the top: each step's dividend is below 2^64.
+function big_div(u64[] const a, u64 d) -> u64[] {
+    u64[] q = big(0);
+    u64 rem = 0;
+    for 0..BIG_LIMBS : i {
+        const u64 cur = (rem << 32) | a[i];
+        q[i] = cur / d;
+        rem = cur % d;
+    }
+    return q;
+}
+function big_mul(u64[] const a, u64 m) -> u64[] {
+    u64[] p = big(0);
+    u64 carry = 0;
+    i64 i = BIG_LIMBS - 1;
+    while (i >= 0) {
+        const u64 t = a[i] * m + carry;
+        p[i] = t & u64(0xFFFFFFFF);
+        carry = t >> 32;
+        i -= 1;
+    }
+    return p;
+}
+function big_add(u64[] const a, u64[] const b) -> u64[] {
+    u64[] s = big(0);
+    u64 carry = 0;
+    i64 i = BIG_LIMBS - 1;
+    while (i >= 0) {
+        const u64 t = a[i] + b[i] + carry;
+        s[i] = t & u64(0xFFFFFFFF);
+        carry = t >> 32;
+        i -= 1;
+    }
+    return s;
+}
+function big_sub(u64[] const a, u64[] const b) -> u64[] {   // a >= b
+    u64[] s = big(0);
+    u64 borrow = 0;
+    i64 i = BIG_LIMBS - 1;
+    while (i >= 0) {
+        const u64 t = a[i] + u64(0x100000000) - b[i] - borrow;
+        s[i] = t & u64(0xFFFFFFFF);
+        borrow = t >> 32 == u64(0) ? u64(1) : u64(0);
+        i -= 1;
+    }
+    return s;
+}
+function big_ge(u64[] const a, u64[] const b) -> bool {
+    for 0..BIG_LIMBS : i { if (a[i] != b[i]) return a[i] > b[i]; }
+    return true;
+}
+function big_is_zero(u64[] const a) -> bool {
+    for 0..BIG_LIMBS : i { if (a[i] != u64(0)) return false; }
+    return true;
+}
+// atan(1/n) = sum (-1)^k / ((2k + 1) n^(2k + 1)), until a term is zero at this precision.
+function big_atan_inv(u64 n) -> u64[] {
+    u64[] term = big_div(big(1), n);
+    u64[] sum = big_add(big(0), term);
+    u64 k = 1;
+    while (true) {
+        term = big_div(term, n * n);
+        if (big_is_zero(term)) break;
+        u64[] const t = big_div(term, 2 * k + 1);
+        sum = k % 2 == 1 ? big_sub(sum, t) : big_add(sum, t);
+        k += 1;
+    }
+    return sum;
+}
+// pi = 16 atan(1/5) - 4 atan(1/239) (Machin); its last few bits are the series' truncations.
+function big_pi() -> u64[] { return big_sub(big_mul(big_atan_inv(5), 16), big_mul(big_atan_inv(239), 4)); }
+u64[] const BIG_PI = big_pi();
+
+// Bit j (weight 2^-j, j >= 1) of a fixed-point number's fraction.
+function big_bit(u64[] const a, i64 j) -> u64 {
+    return (a[(j - 1) / 32 + 1] >> u64(31 - (j - 1) % 32)) & u64(1);
+}
+// The n <= 53 bits of `a` from weight 2^-j0 down, as a double (exact): bit j0 = 0 is the
+// integer part's lowest bit.
+function big_chunk(u64[] const a, i64 j0, i64 n) -> double {
+    u64 m = 0;
+    for 0..n : t {
+        const i64 j = j0 + t;
+        m = (m << 1) | (j == 0 ? a[0] & u64(1) : big_bit(a, j));
+    }
+    return double(m) * bit_cast<double>(u64(1023 - (j0 + n - 1)) << 52);
+}
+
+// 2/pi's first 32 n fraction bits as u32 words, word w holding bits 32 w + 1 .. 32 w + 32
+// (most significant first): r doubles each step and pi is subtracted when it fits.
+export function two_over_pi_words(i64 n) -> u32[] {
+    if (32 * n > 32 * (BIG_LIMBS - 1) - 64) panic(`two_over_pi_words: {n} words is past BIG_LIMBS' precision`);
+    u32[] w;
+    u64[] r = big(2);
+    for 0..n : k {
+        u64 word = 0;
+        for 0..32 : b {
+            r = big_mul(r, 2);
+            const bool fits = big_ge(r, BIG_PI);
+            if (fits) r = big_sub(r, BIG_PI);
+            word = (word << 1) | (fits ? u64(1) : u64(0));
+        }
+        push(w, u32(word));
+    }
+    return w;
+}
+
+// pi/2 as three 53-bit parts, each its bits exactly: P1 + P2 + P3 to 2^-158. P1's product with
+// an integer k < 2^20 is exact in an fma's x - k P1.
+export function pio2_part(i64 i) -> double { return big_chunk(big_div(BIG_PI, 2), 53 * i, 53); }
+// 2/pi rounded to a double: its fraction bits 1..53 as an integer m, times 2^-53, rounded up by
+// bit 54 (2/pi is irrational: the bits past 54 are never all zero, so there is no tie).
+export function inv_pio2() -> double {
+    u32[] const w = two_over_pi_words(2);
+    const u64 m = (u64(w[0]) << 21) | (u64(w[1]) >> 11);
+    const u64 up = (u64(w[1]) >> 10) & u64(1);
+    return double(m + up) * 1.1102230246251565e-16;
+}
+
+// ---- sin / cos on |r| <= pi/4: fdlibm's kernels, the fits from remez ------------------------
+//
+// sin r = r + r^3 S(z), cos r = 1 - z/2 + z^2 C(z), z = r^2. The targets are power series in z,
+// summed in dd as exp's Q is; the weights make each error relative to sin r / cos r.
+
+// |r| reaches pi/4 plus the reduction's slack: k from x 2/pi rounded once, |x| < 2^20.
+export const double TRIG_R_MAX = 0.7853985;
+
+function sin_s_series() -> dd[] {
+    dd[] c;
+    dd fact = 6.0;   // 3!
+    for 0..20 : k {
+        push(c, dd(k % 2 == 0 ? -1.0 : 1.0) / fact);
+        fact = fact * double((2 * k + 4) * (2 * k + 5));
+    }
+    return c;
+}
+// cbrt m for m in [1, 2], relative to cbrt m: the seed math's cbrt refines with one Newton
+// step, so its error squared must sit far below a double's ulp.
+function cbrt_target(dd m) -> dd { return cbrt(m); }
+function cbrt_weight(dd m) -> dd { return dd(1.0) / cbrt(m); }
+export function cbrt_p(i64 deg) -> RemezResult<dd> {
+    return remez(cbrt_target, cbrt_weight, dd(1.0), dd(2.0), deg, 40);
+}
+// The same seed for the float cbrt, its coefficients floats.
+export function cbrt_p_float(i64 deg, dd* e) -> dd[] {
+    return float_fit(cbrt_target, cbrt_weight, 1.0, 2.0, deg, e);
+}
+
+dd[] SIN_S_SERIES = sin_s_series();
+function sin_s_target(dd z) -> dd { return poly_eval(SIN_S_SERIES, z); }
+function sin_s_weight(dd z) -> dd { return z / (dd(1.0) + z * sin_s_target(z)); }
+// S of degree `deg` in z on [0, TRIG_R_MAX^2].
+export function sin_s(i64 deg) -> RemezResult<dd> {
+    return remez(sin_s_target, sin_s_weight, dd(0.0), dd(TRIG_R_MAX) * TRIG_R_MAX, deg, 40);
+}
+// The same S on |r| <= pi/2 (MATH_F64 fast: a reduction on pi), the reduction's
+// slack included.
+export const double TRIG_PI_R_MAX = 1.5707966;
+export function sin_s_pi(i64 deg) -> RemezResult<dd> {
+    return remez(sin_s_target, sin_s_weight, dd(0.0), dd(TRIG_PI_R_MAX) * TRIG_PI_R_MAX, deg, 40);
+}
+
+function cos_c_series() -> dd[] {
+    dd[] c;
+    dd fact = 24.0;   // 4!
+    for 0..20 : k {
+        push(c, dd(k % 2 == 0 ? 1.0 : -1.0) / fact);
+        fact = fact * double((2 * k + 5) * (2 * k + 6));
+    }
+    return c;
+}
+dd[] COS_C_SERIES = cos_c_series();
+function cos_c_target(dd z) -> dd { return poly_eval(COS_C_SERIES, z); }
+function cos_c_weight(dd z) -> dd { return z * z / (dd(1.0) - z * 0.5 + z * z * cos_c_target(z)); }
+export function cos_c(i64 deg) -> RemezResult<dd> {
+    return remez(cos_c_target, cos_c_weight, dd(0.0), dd(TRIG_R_MAX) * TRIG_R_MAX, deg, 40);
+}
+
+// tan h = h + h^3 T(w), w = h^2, |h| <= pi/8 (tan by the half angle: tan r = 2t / (1 - t^2)).
+// T = (sin h - h cos h) / (h^3 cos h), both series in w with no cancellation: the numerator's
+// k-th coefficient (-1)^(k+1) 2k / (2k + 1)!, k >= 1, and cos h's (-1)^k / (2k)!.
+function tan_num_series() -> dd[] {
+    dd[] c;
+    dd fact = 6.0;   // (2k + 1)! for k = 1
+    for 1..22 : k {
+        push(c, dd(k % 2 == 1 ? 2.0 * double(k) : -2.0 * double(k)) / fact);
+        fact = fact * double((2 * k + 2) * (2 * k + 3));
+    }
+    return c;
+}
+function tan_cos_series() -> dd[] {
+    dd[] c;
+    dd fact = 1.0;
+    for 0..22 : k {
+        push(c, dd(k % 2 == 0 ? 1.0 : -1.0) / fact);
+        fact = fact * double((2 * k + 1) * (2 * k + 2));
+    }
+    return c;
+}
+dd[] TAN_NUM_SERIES = tan_num_series();
+dd[] TAN_COS_SERIES = tan_cos_series();
+function tan_t_target(dd w) -> dd { return poly_eval(TAN_NUM_SERIES, w) / poly_eval(TAN_COS_SERIES, w); }
+function tan_t_weight(dd w) -> dd { return w / (dd(1.0) + w * tan_t_target(w)); }
+// |h| reaches pi/8 plus the reduction's slack.
+export const double TAN_H_MAX = 0.3926993;
+export function tan_t(i64 deg) -> RemezResult<dd> {
+    return remez(tan_t_target, tan_t_weight, dd(0.0), dd(TAN_H_MAX) * TAN_H_MAX, deg, 40);
+}
+
+// tan r = r N(z) / D(z), z = r^2 (MATH_F64 fast, |r| <= pi/4): the continued fraction tan r = r /
+// (1 - z / (3 - z / (5 - ...))) to `level`, as integer polynomials -- v = p / q from v = 2 level + 1
+// up by v' = (2k - 1) - z / v = ((2k - 1) p - z q) / p -- then each scaled by q's constant term (N(0)
+// = 1). Exact rationals, each coefficient its double. Level 8: 0.008 ulp as a fraction on [0, pi/4],
+// 0.13 with the coefficients rounded.
+export function tan_cf(i64 level, bool numerator) -> dd[] {
+    i64[] p = [2 * level + 1];
+    i64[] q = [1];
+    for (i64 k = level; k >= 1; --k) {
+        i64[] np;
+        for 0..i64(len(q)) + 1 : j {
+            const i64 a = j < i64(len(p)) ? (2 * k - 1) * p[j] : 0;
+            const i64 b = j >= 1 && j - 1 < i64(len(q)) ? q[j - 1] : 0;
+            push(np, a - b);
+        }
+        q = p;
+        p = np;
+    }
+    // tan r = r q / p.
+    dd[] c;
+    const Array<i64> src = numerator ? q : p;
+    for 0..len(src) : j { push(c, dd(double(src[j])) / dd(double(q[0]))); }
+    return c;
+}
+
+// sin(k pi/128), k in [0, 256), as hi + lo: the table sin / cos read at k and k + 64 (LLVM
+// libc's SIN_K_PI_OVER_128). sin a = cos(a - pi/2), dd's cos on |a - pi/2| < 2 pi; the
+// multiples of 64 exactly (0, 1, 0, -1), which dd only approaches.
+export const i64 SIN_K_N = 256;
+export function sin_k_pi128(i64 k) -> Split {
+    Split s;
+    if (k % 64 == 0) {
+        s.hi = k == 64 ? 1.0 : k == 192 ? -1.0 : 0.0;
+        s.lo = 0.0;
+        return s;
+    }
+    return split(cos(dd_pi() * (double(k - 64) / 128.0)), 52);
+}
+
+// tan(m pi/128), m = k - 32 for k in [0, 64), as hi + lo: tan's table, read at the reduction's
+// (k + 32) mod 64 with the quadrant apart (LLVM libc's tan reads sin and cos from SIN_K; one
+// table halves a vector loop's gathers). sin / cos in dd, sin a = cos(a - pi/2); tan 0 and
+// tan(-pi/4) exactly.
+export const i64 TAN_K_N = 64;
+export function tan_k_pi128(i64 k) -> Split {
+    const i64 m = k - 32;
+    Split s;
+    if (m == 0 || m == -32) {
+        s.hi = m == 0 ? 0.0 : -1.0;
+        s.lo = 0.0;
+        return s;
+    }
+    const dd a = dd_pi() * (double(m) / 128.0);
+    return split(cos(a - dd_pi() * 0.5) / cos(a), 52);
+}
+
+// ---- atan / asin: t + t^3 P(w), w = t^2 -----------------------------------------------------
+//
+// atan on |t| <= 7/16 (fdlibm's reductions bring every argument there); asin on |t| <= 1/2
+// (past it asin x = pi/2 - 2 asin(sqrt((1 - x) / 2))). Both targets are power series in w:
+// atan's k-th coefficient (-1)^(k+1) / (2k + 3), asin's (2k + 2)! / (4^(k+1) ((k + 1)!)^2 (2k + 3)).
+export const double ATAN_T_MAX = 0.4375;
+export const double ASIN_T_MAX = 0.5;
+function atan_p_series() -> dd[] {
+    dd[] c;
+    for 0..60 : k { push(c, dd(k % 2 == 0 ? -1.0 : 1.0) / double(2 * k + 3)); }
+    return c;
+}
+function asin_p_series() -> dd[] {
+    dd[] c;
+    dd a = 0.5;   // (2k)! / (4^k (k!)^2) at k = 1
+    for 1..90 : k {
+        push(c, a / double(2 * k + 1));
+        a = a * double(2 * k + 1) / double(2 * k + 2);
+    }
+    return c;
+}
+dd[] ATAN_P_SERIES = atan_p_series();
+dd[] ASIN_P_SERIES = asin_p_series();
+function atan_p_target(dd w) -> dd { return poly_eval(ATAN_P_SERIES, w); }
+function atan_p_weight(dd w) -> dd { return w / (dd(1.0) + w * atan_p_target(w)); }
+function asin_p_target(dd w) -> dd { return poly_eval(ASIN_P_SERIES, w); }
+function asin_p_weight(dd w) -> dd { return w / (dd(1.0) + w * asin_p_target(w)); }
+// atan x by its series, |x| <= 2/3, to dd precision (the ratio x^2 <= 4/9: ~100 terms).
+function dd_atan_series(dd x) -> dd {
+    const dd x2 = x * x;
+    dd term = x;
+    dd sum = x;
+    for 1..200 : k {
+        term = -(term * x2);
+        const dd t = term / double(2 * k + 1);
+        sum = sum + t;
+        if (fabs(t.hi) < fabs(sum.hi) * 1.0e-34) break;
+    }
+    return sum;
+}
+// atan of fdlibm's reduction points, c_i = 1/2, 1, 3/2, inf, each as hi (the nearest double)
+// + lo: atan(1) = pi/4, atan(3/2) = pi/2 - atan(2/3), atan(inf) = pi/2.
+export function atan_c(i64 i) -> Split {
+    const dd hp = dd_pi() / 2.0;
+    dd v = hp;
+    if (i == 0) v = dd_atan_series(0.5);
+    if (i == 1) v = dd_pi() / 4.0;
+    if (i == 2) v = hp - dd_atan_series(dd(2.0) / 3.0);
+    return split(v, 52);
+}
+export function atan_p(i64 deg) -> RemezResult<dd> {
+    return remez(atan_p_target, atan_p_weight, dd(0.0), dd(ATAN_T_MAX) * ATAN_T_MAX, deg, 40);
+}
+export function asin_p(i64 deg) -> RemezResult<dd> {
+    return remez(asin_p_target, asin_p_weight, dd(0.0), dd(ASIN_T_MAX) * ASIN_T_MAX, deg, 40);
+}
+
+// ---- pow's log: hi + lo to ~2^-68 relative (ARM optimized-routines' pow, its table rules) ---
+//
+// x = 2^k z, z in [OFF, 2 OFF) by its bits, bucket i = (bits(x) - OFF) >> 45 mod N, OFF log's
+// own (log_tab_off). invc has so few bits (j / N, or j / 2N past 1) that r = z invc - 1 is exact
+// by one fma; logc = -log(invc) is rounded to a multiple of 2^-43, so k LOG_LN2_HI + logc is
+// exact, and its rest is the tail.
+export const i64 POW_N = 128;
+export function pow_off() -> u64 { return log_tab_off(7); }
+function pow_bucket(i64 i, i64 edge) -> double { return bit_cast<double>(pow_off() + (u64(i + edge) << 45)); }
+export function pow_invc(i64 i) -> double {
+    const double c = 0.5 * (pow_bucket(i, 0) + pow_bucket(i, 1));
+    const double n = POW_N;
+    return c < 1.0 ? __roundeven(n / c) / n : __roundeven(2.0 * n / c) / (2.0 * n);
+}
+function pow_neg_log_invc(i64 i) -> dd { return -log(pow_invc(i)); }
+export function pow_logc(i64 i) -> double {
+    const double scale = 8796093022208.0;   // 2^43
+    return __roundeven(to_double(pow_neg_log_invc(i) * scale)) / scale;
+}
+export function pow_logctail(i64 i) -> double { return to_double(pow_neg_log_invc(i) - pow_logc(i)); }
+// r's range over every bucket.
+export function pow_r_bound() -> double {
+    double m = 0.0;
+    for 0..POW_N : i {
+        const double lo = __fabs(pow_bucket(i, 0) * pow_invc(i) - 1.0);
+        const double hi = __fabs(pow_bucket(i, 1) * pow_invc(i) - 1.0);
+        m = lo > m ? lo : m;
+        m = hi > m ? hi : m;
+    }
+    return m;
+}
+// log1p(r) = r - r^2/2 + r^3 P(r) on |r| <= pow_r_bound(), relative to r.
+export function pow_log_p(i64 deg) -> RemezResult<dd> {
+    const double b = pow_r_bound();
+    return remez(log_p_target, log_p_weight, dd(-b), dd(b), deg, 40);
+}
+
+// ---- a fit whose coefficients are floats ---------------------------------------------------
+//
+// A minimax fit rounded to float is no longer minimax among float polynomials. This one fixes
+// them from the top: the degree-d fit's top coefficient rounded to float, then the lower ones
+// refitted to t(x) - c_d x^d at degree d - 1, and so on to c_0 -- each refit absorbing the
+// roundings above it into the coefficients that weigh more. (From the bottom the refit target
+// (t - c_0) / x has a pole at 0.) remez takes a function, not a closure: the target in hand is
+// FIT_BASE less the fixed tail FIT_TOP (highest power first), module state the generator
+// alone uses, one fit at a time.
+function_ptr(dd) -> dd FIT_BASE;
+dd[] FIT_TOP;
+i64 FIT_DEG = 0;
+function fit_target(dd x) -> dd {
+    dd t = FIT_BASE(x);
+    const i64 n = i64(len(FIT_TOP));
+    for 0..n : k {   // FIT_TOP[k] is the coefficient of x^(deg - k), deg = the fit's degree
+        dd p = 1.0;
+        for 0..FIT_DEG - k : j { p = p * x; }
+        t = t - p * FIT_TOP[k];
+    }
+    return t;
+}
+
+// The max weighted error of `target` minus the polynomial c_0 + c_1 x + ..., c_0 first, over a
+// 4097-point Chebyshev scan of [a, b]: the returned polynomial's own error, every rounding in it.
+function fit_err(function_ptr(dd) -> dd target, function_ptr(dd) -> dd weight, dd a, dd b, dd[] const c) -> dd {
+    dd worst = 0.0;
+    for 0..4097 : k {
+        const double t = to_double(cos(3.141592653589793 * double(4096 - i64(k)) / 4096.0));
+        const dd x = (a + b) * 0.5 + (b - a) * (0.5 * t);
+        dd p = 0.0;
+        for (i64 j = i64(len(c)) - 1; j >= 0; --j) { p = p * x + c[j]; }
+        const dd v = fabs(weight(x) * (target(x) - p));
+        if (v > worst) { worst = v; }
+    }
+    return worst;
+}
+
+// `target` on [a, b] under `weight` at degree `deg`, every coefficient a float (as a dd), c_0
+// first, and c_0's rounding error as a float in `lo` -- a kernel that takes the lead's product
+// error-free (sin's and tan's accurate forms) adds it there. Fitted from the top: each refit absorbs
+// the roundings above it, but nothing is below c_0, and its rounding alone set the floor (tan's T,
+// lead ~1/3: 7.8e-9 relative, against 3.4e-10 with lo). `e` is the polynomial's measured error with
+// c_0 + lo; `e_hi`, with c_0 alone. Neither is a refit's levelled error, which is a lower bound on
+// minimax, not any polynomial's error. A refit's exchange can cycle rather than converge (remez), and
+// with few reference points against an error of several near-equal extrema its levelled bound is
+// loose (tan's degree-0 refit: 1.5% under), so one is accepted within 10% of it, and anything further
+// -- an exchange that is broken, not cycling (2.4x before remez kept its best iterate) -- panics.
+export function float_fit_split(function_ptr(dd) -> dd target, function_ptr(dd) -> dd weight, dd a, dd b, i64 deg,
+                                dd* e, dd* e_hi, dd* lo) -> dd[] {
+    FIT_BASE = target;
+    FIT_DEG = deg;
+    clear(FIT_TOP);
+    dd c0 = 0.0;
+    for (i64 k = deg; k >= 0; --k) {
+        const RemezResult<dd> r = remez(fit_target, weight, a, b, k, 40);
+        if (!r.converged && to_double(r.max_err) > __fabs(to_double(r.e)) * 1.1)
+            panic(`float_fit: the degree-{k} refit of a degree-{deg} fit is {to_double(r.max_err) / __fabs(to_double(r.e))}x its minimax lower bound after {r.iters} iterations (levelled {to_double(r.e)}, measured {to_double(r.max_err)})`);
+        push(FIT_TOP, dd(double(float(to_double(r.coefs[k])))));
+        c0 = r.coefs[k];
+    }
+    dd[] c;   // FIT_TOP[deg - k] is c_k
+    for 0..deg + 1 : k { push(c, FIT_TOP[deg - k]); }
+    *lo = double(float(to_double(c0 - c[0])));
+    *e_hi = fit_err(target, weight, a, b, c);
+    dd[] withLo = c;
+    withLo[0] = c[0] + *lo;
+    *e = fit_err(target, weight, a, b, withLo);
+    return c;
+}
+
+// float_fit_split with c_0 a float alone: `e` the error with c_0 rounded.
+export function float_fit(function_ptr(dd) -> dd target, function_ptr(dd) -> dd weight, dd a, dd b, i64 deg,
+                          dd* e) -> dd[] {
+    dd withLo = 0.0;
+    dd lo = 0.0;
+    dd[] c = float_fit_split(target, weight, a, b, deg, &withLo, e, &lo);
+    return c;
+}
+
+// ---- the f32 forms: computed in float, no table (eight lanes a vector, no gather) -----------
+
+// v as a float pair hi + lo, each a float: hi nearest, lo the rest's nearest. The reductions
+// are FMAs, so hi needs no spare bits.
+export function split_float(dd v) -> Split {
+    Split s;
+    s.hi = float(to_double(v));
+    s.lo = float(to_double(v - s.hi));
+    return s;
+}
+export function expf_ln2() -> Split { return split_float(dd_ln2()); }
+export function expf_inv_ln2() -> double { return float(to_double(dd(1.0) / dd_ln2())); }
+// expf: e^x = 2^k e^r, k = round(x / ln 2), |r| <= ln 2 / 2; e^r = 1 + r + r^2 Q(r), exp_q's
+// target and weight on the wider interval.
+export function expf_q(i64 deg) -> RemezResult<dd> {
+    const dd h = dd_ln2() / 2.0;
+    return remez(exp_q_target, exp_q_weight, -h, h, deg, 40);
+}
+// The same Q with float coefficients (float_fit); its last levelled error in `e`.
+export function expf_q_float(i64 deg, dd* e) -> dd[] {
+    const dd h = dd_ln2() / 2.0;
+    return float_fit(exp_q_target, exp_q_weight, -h, h, deg, e);
+}
+
+// logf: x = 2^k m, m in [OFF, 2 OFF), OFF the float nearest sqrt 1/2, f = m - 1 (exact);
+// log1p(f) = f - f^2/2 + f^3 P(f), log_p's target and weight over f's range.
+export const u32 LOGF_OFF = u32(0x3F3504F3);
+export function logf_f_min() -> double { return double(bit_cast<float>(LOGF_OFF)) - 1.0; }
+export function logf_f_max() -> double { return 2.0 * double(bit_cast<float>(LOGF_OFF)) - 1.0; }
+export function logf_p(i64 deg) -> RemezResult<dd> {
+    return remez(log_p_target, log_p_weight, dd(logf_f_min()), dd(logf_f_max()), deg, 40);
+}
+export function logf_p_float(i64 deg, dd* e) -> dd[] {
+    return float_fit(log_p_target, log_p_weight, logf_f_min(), logf_f_max(), deg, e);
+}
+
+// sinf / cosf in float: x = k pi/2 + r by pi/2 in float parts (24 bits each, as pio2_part's 53),
+// and the double forms' S and C with float coefficients. k comes from x times 2/pi as a float,
+// 2^-25 off, so below 2^20 (where the float forms reduce) r reaches pi/4 + 0.02 pi/2: the fits
+// cover |r| <= TRIGF_R_MAX.
+export const double TRIGF_R_MAX = 0.82;
+export function pio2_part_f(i64 i) -> double { return big_chunk(big_div(BIG_PI, 2), 24 * i, 24); }
+
+// The fast float reduction's parts of pi/2: 24, 11, 24 and 24 bits. The 11-bit second part keeps
+// k p1 (|k| < 2^13) a float and each step's rounding error recoverable (math's trigf_fast_reduce).
+export function pio2_part_fast(i64 i) -> double {
+    i64<4> at;
+    at[0] = 0; at[1] = 24; at[2] = 35; at[3] = 59;
+    return big_chunk(big_div(BIG_PI, 2), at[i], i == 1 ? 11 : 24);
+}
+export function inv_pio2_f() -> double { return float(inv_pio2()); }
+export function sin_s_float(i64 deg, dd* e) -> dd[] {
+    return float_fit(sin_s_target, sin_s_weight, 0.0, dd(TRIGF_R_MAX) * TRIGF_R_MAX, deg, e);
+}
+export function sin_s_float_split(i64 deg, dd* e, dd* e_hi, dd* lo) -> dd[] {
+    return float_fit_split(sin_s_target, sin_s_weight, 0.0, dd(TRIGF_R_MAX) * TRIGF_R_MAX, deg, e, e_hi, lo);
+}
+export function cos_c_float(i64 deg, dd* e) -> dd[] {
+    return float_fit(cos_c_target, cos_c_weight, 0.0, dd(TRIGF_R_MAX) * TRIGF_R_MAX, deg, e);
+}
+
+// tanf in float: tan r = r + r^3 T(z), T as tan's (tan_t_target) on |r| <= TRIGF_R_MAX; the fast
+// tier's plain, the accurate tier's with its lead as hi + lo.
+export function tanf_t_float(i64 deg, dd* e) -> dd[] {
+    return float_fit(tan_t_target, tan_t_weight, 0.0, dd(TRIGF_R_MAX) * TRIGF_R_MAX, deg, e);
+}
+export function tanf_t_float_split(i64 deg, dd* e, dd* e_hi, dd* lo) -> dd[] {
+    return float_fit_split(tan_t_target, tan_t_weight, 0.0, dd(TRIGF_R_MAX) * TRIGF_R_MAX, deg, e, e_hi, lo);
+}
+
+// atanf in float: |x| reduced to |t| <= tan(pi/8) (about 0, pi/4 or pi/2), atan t = t + t^3 P(t^2);
+// the bound holds t's rounding.
+export const double ATANF_T_MAX = 0.41421358;
+export function atanf_p_float_split(i64 deg, dd* e, dd* e_hi, dd* lo) -> dd[] {
+    return float_fit_split(atan_p_target, atan_p_weight, 0.0, dd(ATANF_T_MAX) * ATANF_T_MAX, deg, e, e_hi, lo);
+}
+
+// atan2 of floats in double: one quotient |t| <= 1 with no interval reduction, so
+// atan t = t + t^3 P(t^2) on all of it, in double. The target past the series' quick reach (w > 1/4)
+// by the half angle, atan t = 2 atan(t / (1 + sqrt(1 + t^2))), which brings the argument under
+// tan(pi/8). Exported as atan's dd reference on [0, 1] (the f64 accuracy sweeps').
+export function dd_atan_unit(dd t) -> dd { return dd_atan_series(t / (dd(1.0) + sqrt(dd(1.0) + t * t))) * 2.0; }
+function atan_unit_target(dd w) -> dd {
+    if (w.hi <= 0.25) return atan_p_target(w);
+    const dd t = sqrt(w);
+    return (dd_atan_unit(t) - t) / (t * w);
+}
+function atan_unit_weight(dd w) -> dd { return w / (dd(1.0) + w * atan_unit_target(w)); }
+export function atan_unit_p(i64 deg) -> RemezResult<dd> {
+    return remez(atan_unit_target, atan_unit_weight, dd(0.0), dd(1.0), deg, 40);
+}
+// atan t = t + t^3 P(t^2) on |t| <= 1/2 (MATH_F64 fast atan2: one reduction point, t = 1, chosen
+// before its division, so t - 1 is exact).
+export function atan_p_half(i64 deg) -> RemezResult<dd> {
+    return remez(atan_p_target, atan_p_weight, dd(0.0), dd(0.25), deg, 40);
+}
+
+// asinf / acosf in float: asin t = t + t^3 P(t^2) on |t| <= 1/2 (|x| itself, or sqrt((1 - |x|) / 2)).
+export function asinf_p_float_split(i64 deg, dd* e, dd* e_hi, dd* lo) -> dd[] {
+    return float_fit_split(asin_p_target, asin_p_weight, 0.0, dd(ASIN_T_MAX) * ASIN_T_MAX, deg, e, e_hi, lo);
+}
+
+// expm1f in float below ln 2 / 2: e^x - 1 = x + x^2 P(x), P relative to e^x - 1 (expm1's own
+// weight). Past it the table path's s - 1 and s t cancel by at most ln 2 / 2N of the result.
+export const double EXPM1F_X_MAX = 0.34657359;
+export function expm1f_p_float_split(i64 deg, dd* e, dd* e_hi, dd* lo) -> dd[] {
+    return float_fit_split(exp_q_target, expm1_q_weight, -dd(EXPM1F_X_MAX), EXPM1F_X_MAX, deg, e, e_hi, lo);
+}
+
+// The sum of a series in w from `first`, each term the last times w / den(k), to dd precision.
+function dd_series(dd first, dd w, function_ptr(i64) -> double den) -> dd {
+    dd term = first;
+    dd sum = first;
+    for 0..200 : k {
+        term = term * w / den(k);
+        sum = sum + term;
+        if (fabs(term.hi) <= fabs(sum.hi) * 1.0e-34) break;
+    }
+    return sum;
+}
+function sinh_den(i64 k) -> double { return double((2 * k + 4) * (2 * k + 5)); }
+function cosh_den(i64 k) -> double { return double((2 * k + 1) * (2 * k + 2)); }
+
+// sinhf in float below ln 2 / 2: sinh x = x + x^3 P(x^2), P(w) = sum w^k / (2k + 3)!.
+export const double SINHF_X_MAX = 0.34657359;
+function sinh_p_target(dd w) -> dd { return dd_series(dd(1.0) / 6.0, w, sinh_den); }
+function sinh_p_weight(dd w) -> dd { return w / (dd(1.0) + w * sinh_p_target(w)); }
+export function sinhf_p_float_split(i64 deg, dd* e, dd* e_hi, dd* lo) -> dd[] {
+    return float_fit_split(sinh_p_target, sinh_p_weight, 0.0, dd(SINHF_X_MAX) * SINHF_X_MAX, deg, e, e_hi, lo);
+}
+
+// tanhf in float below 1/4: tanh x = x + x^3 P(x^2). sinh x - x cosh x = -sum_{k >= 1} 2k x^(2k+1)
+// / (2k+1)! term by term, so P(w) = -N(w) / cosh x, N(w) = sum_{k >= 1} 2k w^(k-1) / (2k+1)!: two
+// series in w, nothing cancelling near 0 (where (tanh x - x) / x^3 itself would).
+export const double TANHF_X_MAX = 0.25;
+function tanh_p_target(dd w) -> dd {
+    dd n = 0.0;
+    dd wp = 1.0;
+    dd fact = 6.0;   // (2k+1)! at k = 1
+    for 1..200 : k {
+        const dd t = wp * double(2 * k) / fact;
+        n = n + t;
+        if (fabs(t.hi) <= fabs(n.hi) * 1.0e-34) break;
+        wp = wp * w;
+        fact = fact * double((2 * k + 2) * (2 * k + 3));
+    }
+    return -n / dd_series(1.0, w, cosh_den);
+}
+function tanh_p_weight(dd w) -> dd { return w / (dd(1.0) + w * tanh_p_target(w)); }
+export function tanhf_p_float_split(i64 deg, dd* e, dd* e_hi, dd* lo) -> dd[] {
+    return float_fit_split(tanh_p_target, tanh_p_weight, 0.0, dd(TANHF_X_MAX) * TANHF_X_MAX, deg, e, e_hi, lo);
+}
+
+// ---- the f32 forms on a table of N = 2^b entries ------------------------------------------
+//
+// b = 3: one ymm, which a vector reads with one vpermd (no gather); b = 7: the double forms'
+// table size, a gather a vector.
+
+// expf: e^x = 2^(k/N) e^r, k = round(N x / ln 2), |r| <= ln 2 / 2N. 2^(j/N) = HI[j] (1 + TAIL[j]),
+// both floats; SBITS[j] is HI[j]'s bits less j << (23 - b), so SBITS[j] + (k << (23 - b)) is
+// 2^(j/N) 2^e's bits for k = N e + j.
+function tab_n(i64 b) -> double { return double(i64(1) << b); }
+export function expf_tab_inv_ln2(i64 b) -> double { return float(to_double(dd(tab_n(b)) / dd_ln2())); }
+export function expf_tab_ln2(i64 b) -> Split { return split_float(dd_ln2() / tab_n(b)); }
+export function expf_tab_hi(i64 b, i64 j) -> double { return float(to_double(exp2(double(j) / tab_n(b)))); }
+export function expf_tab_tail(i64 b, i64 j) -> double {
+    const double h = expf_tab_hi(b, j);
+    return float(to_double((exp2(double(j) / tab_n(b)) - h) / h));
+}
+export function expf_tab_sbits(i64 b, i64 j) -> u64 {
+    return u64(bit_cast<u32>(float(expf_tab_hi(b, j))) - (u32(j) << u32(23 - b)));
+}
+export function expf_tab_q_float(i64 b, i64 deg, dd* e) -> dd[] {
+    const dd h = dd_ln2() / (2.0 * tab_n(b));
+    return float_fit(exp_q_target, exp_q_weight, -h, h, deg, e);
+}
+
+// logf: x = 2^k m, m in [OFF, 2 OFF), bucket i the top b bits of (bits(x) - OFF)'s mantissa;
+// log x = k ln 2 - log(invc) + log1p(m invc - 1). OFF is the float nearest sqrt 1/2 moved to the
+// middle of its bucket's width, which puts 1.0 mid-bucket -- that bucket's invc exactly 1 and
+// its log(invc) 0, as log_tab_off does for the double log.
+export function logf_tab_off(i64 b) -> u32 {
+    const u32 width = u32(1) << u32(23 - b);
+    return (u32(0x3F3504F3) & ~(width - u32(1))) | (width >> 1);
+}
+export function logf_tab_bucket_lo(i64 b, i64 i) -> double {
+    return bit_cast<float>(logf_tab_off(b) + (u32(i) << u32(23 - b)));
+}
+export function logf_tab_bucket_hi(i64 b, i64 i) -> double { return logf_tab_bucket_lo(b, i + 1); }
+function logf_tab_centre_invc(i64 b, i64 i) -> double {
+    const double lo = logf_tab_bucket_lo(b, i);
+    const double hi = logf_tab_bucket_hi(b, i);
+    if (lo <= 1.0 && 1.0 < hi) { return 1.0; }
+    return float(to_double(dd(1.0) / (dd(lo) + hi) * 2.0));
+}
+// The bucket's invc: the float next to the centre's whose -log is within 2^-14 ulp of a float
+// (log_select_invc), so log(invc) is one table with no lo part.
+export const i64 LOGF_SELECT_T = 14;
+export function logf_tab_invc(i64 b, i64 i) -> double {
+    return log_select_invc(logf_tab_centre_invc(b, i), true, LOGF_SELECT_T);
+}
+// -log(invc), rounded to float.
+export function logf_tab_logc(i64 b, i64 i) -> double { return float(to_double(-log(logf_tab_invc(b, i)))); }
+// 1 / ln 10 as a float pair, and log10 2 with a 16-bit hi (k log10 2's hi exact for |k| < 2^8).
+export function log10f_inv() -> Split { return split_float(dd(1.0) / log(10.0)); }
+export function log10f_2() -> Split {
+    const dd v = log(2.0) / log(10.0);
+    Split s = split(v, 16);
+    s.lo = float(s.lo);
+    return s;
+}
+// The reduced argument's range over every bucket: r = m invc - 1.
+export function logf_tab_r_min(i64 b) -> double {
+    double m = 0.0;
+    for 0..i64(1) << b : i {
+        const double r = logf_tab_bucket_lo(b, i) * logf_tab_invc(b, i) - 1.0;
+        m = r < m ? r : m;
+    }
+    return m;
+}
+export function logf_tab_r_max(i64 b) -> double {
+    double m = 0.0;
+    for 0..i64(1) << b : i {
+        const double r = logf_tab_bucket_hi(b, i) * logf_tab_invc(b, i) - 1.0;
+        m = r > m ? r : m;
+    }
+    return m;
+}
+export function logf_tab_p_float(i64 b, i64 deg, dd* e) -> dd[] {
+    return float_fit(log_p_target, log_p_weight, logf_tab_r_min(b), logf_tab_r_max(b), deg, e);
+}
+
+// The min and max r over the 2^w floats z from bits `lo` for c^-1 = inv, or false when some
+// r = fma(z, inv, -1) is inexact.
+function bucket_r_exact(u32 lo, i64 w, float inv, double* rmin, double* rmax) -> bool {
+    *rmin = 1.0;
+    *rmax = -1.0;
+    for 0..(i64(1) << w) : k {
+        const float z = bit_cast<float>(lo + u32(k));
+        const double r = double(inv) * double(z) - 1.0;   // exact: <= 24 + 11 significant bits
+        if (double(float(r)) != r) return false;
+        if (r < *rmin) *rmin = r;
+        if (r > *rmax) *rmax = r;
+    }
+    return true;
+}
+// A bucket's c^-1 of at most `max_bits` significant bits that makes r one exact fma for every z of
+// the 2^w floats from bits `lo`, the least max |r| among the candidates near the bucket's centre;
+// its r range alongside. Panics when none is exact.
+struct ShortInvc { double inv; double rlo; double rhi; }
+function short_invc(u32 lo, i64 w, i64 max_bits) -> ShortInvc {
+    const double target = 2.0 / (double(bit_cast<float>(lo)) + double(bit_cast<float>(lo + (u32(1) << u32(w)))));
+    ShortInvc best;
+    best.inv = 0.0;
+    double bw = 1.0e9;
+    for 3..max_bits + 1 : bits {
+        // the candidates of `bits` significant bits around the target
+        const i64 e = i64(__floor(to_double(log(target)) / 0.69314718055994531));
+        const double q = to_double(exp2(double(bits - 1 - e)));
+        const i64 m = i64(__floor(target * q + 0.5));
+        for -2..3 : dm {
+            const float c = float(double(m + dm) / q);
+            double a = 0.0;
+            double b = 0.0;
+            if (!bucket_r_exact(lo, w, c, &a, &b)) continue;
+            const double wr = __fabs(a) > __fabs(b) ? __fabs(a) : __fabs(b);
+            if (wr < bw) {
+                bw = wr;
+                best.inv = c;
+                best.rlo = a;
+                best.rhi = b;
+            }
+        }
+    }
+    if (bw > 1.0) { panic(`short_invc: no exact c^-1 of <= {max_bits} bits for the bucket at {lo}`); }
+    return best;
+}
+
+// logf on 8 buckets (MATH_F32 fast) takes log10's c^-1 on the same buckets (l10p8_invc: <= 5
+// significant bits, so r = fma(z, c^-1, -1) is exact; beside the bucket holding 1, moved to the edge
+// facing it, so r and log c share a sign). With log_select_invc's c^-1 instead -- a full float,
+// chosen so log c needs no lo part -- that fma rounded, which cost 1.22 ulp beside 1, where k = 0
+// and log c and r cancel to a result r's size. log c as hi + lo; P over the moved range.
+export function logf8_invc(i64 i) -> double { return l10p8_invc(i); }
+function logf8_c(i64 i) -> dd { return -log(logf8_invc(i)); }
+export function logf8_logc_hi(i64 i) -> double { return float(to_double(logf8_c(i))); }
+export function logf8_logc_lo(i64 i) -> double { return float(to_double(logf8_c(i) - dd(logf8_logc_hi(i)))); }
+export function logf8_r_min() -> double { return l10p8_r_lo(); }
+export function logf8_r_max() -> double { return l10p8_r_hi(); }
+
+// The LOGF<2^b>_* tables log_t8 / log_t128 read: logf8_* at b = 3 (c^-1 short, log c as hi +
+// lo), logf_tab_* at b = 7 (log_select_invc's full-float c^-1, log c with no lo part: the
+// accurate core carries the rounded product instead, math.phorm's LogfRed says why). logf_tab_*
+// at b = 3 stays log_select_invc's: powf's cascade's first stage. logc_lo is 0 where there is none.
+export function logf_n_short(i64 b) -> bool { return b == 3; }
+export function logf_n_invc(i64 b, i64 i) -> double { return logf_n_short(b) ? logf8_invc(i) : logf_tab_invc(b, i); }
+export function logf_n_logc(i64 b, i64 i) -> double { return logf_n_short(b) ? logf8_logc_hi(i) : logf_tab_logc(b, i); }
+export function logf_n_logc_lo(i64 b, i64 i) -> double { return logf_n_short(b) ? logf8_logc_lo(i) : 0.0; }
+export function logf_n_r_min(i64 b) -> double { return logf_n_short(b) ? logf8_r_min() : logf_tab_r_min(b); }
+export function logf_n_r_max(i64 b) -> double { return logf_n_short(b) ? logf8_r_max() : logf_tab_r_max(b); }
+export function logf_n_p_float(i64 b, i64 deg, dd* e) -> dd[] {
+    return float_fit(log_p_target, log_p_weight, logf_n_r_min(b), logf_n_r_max(b), deg, e);
+}
+
+// ---- powf's cascade: 8-entry tables only, each one ymm, a lookup one permute ----
+//
+// log x = k ln 2 - sum of log(invc_s) + log1p(r), stage s taking m (near 1 after the previous
+// stage) to m invc_s. Stage 1 is logf_tab's at b = 3. Stage s >= 2 has 8 buckets of width W_s
+// centred on 1 + (j - 4) W_s -- bucket 4 on 1 itself, invc exactly 1, so the chain through 1.0
+// stays exact -- and m's bucket is floor((m - B_s) S_s), B_s = 1 - 4.5 W_s, S_s = 1 / W_s. W_s is
+// the least float covering the previous stage's range of m with 2% to spare, so every index is
+// in [0, 8). invc by log_select_invc, so log(invc) is one float a bucket.
+export const i64 CASC_B = 3;
+// Each stage's numbers are computed once: the builders below read each other, and every invc
+// is a log_select_invc search. 0.0 is unset (every value cached here is positive).
+double<4> CASC_LO_MEMO;
+double<4> CASC_HI_MEMO;
+double<4> CASC_W_MEMO;
+double<32> CASC_INVC_MEMO;
+// m's range after stage s (1-based), the products taken exactly.
+export function casc_m_lo(i64 s) -> double {
+    if (CASC_LO_MEMO[s] != 0.0) { return CASC_LO_MEMO[s]; }
+    double m = 2.0;
+    for 0..i64(8) : j {
+        const double a = casc_bucket_lo(s, j);
+        if (a < casc_bucket_hi(s, j)) {
+            const double v = a * casc_invc(s, j);
+            m = v < m ? v : m;
+        }
+    }
+    CASC_LO_MEMO[s] = m;
+    return m;
+}
+export function casc_m_hi(i64 s) -> double {
+    if (CASC_HI_MEMO[s] != 0.0) { return CASC_HI_MEMO[s]; }
+    double m = 0.0;
+    for 0..i64(8) : j {
+        const double a = casc_bucket_lo(s, j);
+        const double b = casc_bucket_hi(s, j);
+        if (a < b) {
+            const double v = b * casc_invc(s, j);
+            m = v > m ? v : m;
+        }
+    }
+    CASC_HI_MEMO[s] = m;
+    return m;
+}
+// Stage s's width, base and scale (s >= 2), each a float.
+export function casc_width(i64 s) -> double {
+    if (CASC_W_MEMO[s] != 0.0) { return CASC_W_MEMO[s]; }
+    const double lo = casc_m_lo(s - 1);
+    const double hi = casc_m_hi(s - 1);
+    const double up = (hi - 1.0) / 3.5;
+    const double down = (1.0 - lo) / 4.5;
+    const double w = (up > down ? up : down) * 1.02;
+    const double f = float(w);
+    CASC_W_MEMO[s] = f >= w ? f : double(bit_cast<float>(bit_cast<u32>(float(w)) + u32(1)));
+    return CASC_W_MEMO[s];
+}
+export function casc_base(i64 s) -> double { return float(1.0 - 4.5 * casc_width(s)); }
+export function casc_scale(i64 s) -> double { return float(1.0 / casc_width(s)); }
+// Bucket j's range of m at stage s, clipped to what the previous stage leaves.
+function casc_bucket_lo(i64 s, i64 j) -> double {
+    if (s == 1) { return logf_tab_bucket_lo(CASC_B, j); }
+    const double prev = casc_m_lo(s - 1);
+    const double edge = casc_base(s) + double(j) * casc_width(s);
+    return prev > edge ? prev : edge;
+}
+function casc_bucket_hi(i64 s, i64 j) -> double {
+    if (s == 1) { return logf_tab_bucket_hi(CASC_B, j); }
+    const double prev = casc_m_hi(s - 1);
+    const double edge = casc_base(s) + double(j + 1) * casc_width(s);
+    return prev < edge ? prev : edge;
+}
+export function casc_invc(i64 s, i64 j) -> double {
+    const i64 at = s * 8 + j;
+    if (CASC_INVC_MEMO[at] != 0.0) { return CASC_INVC_MEMO[at]; }
+    double v = 1.0;
+    if (s == 1) {
+        v = logf_tab_invc(CASC_B, j);
+    } else if (j != 4) {
+        const double c = 1.0 + double(j - 4) * casc_width(s);
+        v = log_select_invc(float(1.0 / c), true, LOGF_SELECT_T);
+    }
+    CASC_INVC_MEMO[at] = v;
+    return v;
+}
+export function casc_logc(i64 s, i64 j) -> double { return float(to_double(-log(casc_invc(s, j)))); }
+// The fits' degrees: P after 2 stages (|r| ~ 2^-6.7) 2, after 3 (~2^-9.5) 1; exp's Q on
+// 2^(j/64) 1, on 2^(j/512) 0.
+export function casc_p_deg(i64 stages) -> i64 { return stages == 2 ? 2 : 1; }
+export function casc_q_deg(i64 b) -> i64 { return b == 6 ? 1 : 0; }
+// The same log1p in double, for a pow whose middle (log1p through y log x and exp's reduction)
+// runs in double: on two stages' r, P of degree CASC_PD_DEG.
+export const i64 CASC_PD_DEG = 3;
+export function casc_p_double(i64 stages, i64 deg) -> RemezResult<dd> {
+    return remez(log_p_target, log_p_weight, dd(casc_m_lo(stages) - 1.0), dd(casc_m_hi(stages) - 1.0), deg, 40);
+}
+// pow's log1p(r) = r - r^2/2 + r^3 P(r) on the r the last of `stages` stages leaves, the lead as
+// hi + lo (y log|x| needs ~2^-32 of itself).
+export function casc_p_float_split(i64 stages, i64 deg, dd* e, dd* e_hi, dd* lo) -> dd[] {
+    return float_fit_split(log_p_target, log_p_weight, casc_m_lo(stages) - 1.0, casc_m_hi(stages) - 1.0,
+                           deg, e, e_hi, lo);
+}
+
+// ---- powf p8 (MATH_F32 fast): all float, 8-entry tables (one permute a lookup) ---------------
+//
+// log2 x = k + log2 c_i + log2(1 + r), r = z c_i^-1 - 1, x = 2^k z, z in [0.71875, 1.4375): bucket i
+// of 8 = the top 3 bits of bits(x) - P8_BUCKET_OFF's mantissa, the bucket of 1 centred on 1 (c^-1 = 1).
+// c_i^-1 has at most 5 significant bits, chosen so that r is ONE exact fma for every z in the
+// bucket (checked over all 2^20 of them), the least max |r| among those candidates. log2 c_i is
+// hi + lo, hi a multiple of 2^-16 so that k + hi is exact. exp2: 2^(j/8) as hi + lo.
+export const u32 P8_BUCKET_OFF = u32(0x3f380000);
+double<8> P8_INVC_MEMO;
+double<8> P8_RLO_MEMO;
+double<8> P8_RHI_MEMO;
+// Bucket i's min and max r for c^-1 = inv, or false when some r = fma(z, inv, -1) is inexact.
+function p8_bucket_r(i64 i, float inv, double* rmin, double* rmax) -> bool {
+    return bucket_r_exact(P8_BUCKET_OFF + (u32(i) << 20), 20, inv, rmin, rmax);
+}
+export function p8_invc(i64 i) -> double {
+    if (P8_INVC_MEMO[i] != 0.0) { return P8_INVC_MEMO[i]; }
+    const ShortInvc s = short_invc(P8_BUCKET_OFF + (u32(i) << 20), 20, 6);
+    P8_INVC_MEMO[i] = s.inv;
+    P8_RLO_MEMO[i] = s.rlo;
+    P8_RHI_MEMO[i] = s.rhi;
+    return P8_INVC_MEMO[i];
+}
+// The least (or, `hi`, the greatest) r over the 8 buckets, from the memo that `fill` sets per bucket.
+function bucket_r_extreme(function_ptr(i64) -> double fill, const double* memo, bool hi) -> double {
+    double m = 0.0;
+    for 0..i64(8) : i {
+        fill(i);
+        if (hi ? memo[i] > m : memo[i] < m) { m = memo[i]; }
+    }
+    return m;
+}
+// r over every bucket.
+export function p8_r_lo() -> double { return bucket_r_extreme(p8_invc, &P8_RLO_MEMO[0], false); }
+export function p8_r_hi() -> double { return bucket_r_extreme(p8_invc, &P8_RHI_MEMO[0], true); }
+dd INV_LN2_DD = dd(1.0);
+function inv_ln2() -> dd {
+    if (INV_LN2_DD.hi == 1.0) { INV_LN2_DD = dd(1.0) / dd_ln2(); }
+    return INV_LN2_DD;
+}
+// log2 c_i = -log2 c_i^-1, as hi (a multiple of 2^-16) + lo (a float).
+function p8_log2c(i64 i) -> dd { return -log(p8_invc(i)) * inv_ln2(); }
+export function p8_lc_hi(i64 i) -> double { return __floor(to_double(p8_log2c(i)) * 65536.0 + 0.5) / 65536.0; }
+export function p8_lc_lo(i64 i) -> double { return float(to_double(p8_log2c(i) - dd(p8_lc_hi(i)))); }
+// 1 / ln 2 as float hi + lo.
+export function p8_l_hi() -> double { return float(to_double(inv_ln2())); }
+export function p8_l_lo() -> double { return float(to_double(inv_ln2() - dd(p8_l_hi()))); }
+// The tail Q: log2(1 + r) = r / ln 2 - r^2 / (2 ln 2) + r^3 Q(r), Q's error relative to log2 x's ~r.
+function p8_q_target(dd r) -> dd {
+    dd s = 0.0;
+    dd p = 1.0;
+    for 0..30 : k {
+        s = s + p / double(k + 3) * (k % 2 == 0 ? 1.0 : -1.0);
+        p = p * r;
+    }
+    return s * inv_ln2();
+}
+function p8_q_weight(dd r) -> dd { return r * r; }
+export const i64 P8_Q_DEG = 4;
+export function p8_q(dd* e) -> dd[] {
+    return float_fit(p8_q_target, p8_q_weight, p8_r_lo(), p8_r_hi(), P8_Q_DEG, e);
+}
+// exp2: 2^(j/8) as hi + lo floats, and 2^u - 1 = u E(u) on |u| <= 1/16 (with room for the
+// reduction's rounding), E's error absolute in 2^u - 1.
+export function p8_t_hi(i64 j) -> double { return float(to_double(exp2(double(j) / 8.0))); }
+export function p8_t_lo(i64 j) -> double { return float(to_double(exp2(double(j) / 8.0) - dd(p8_t_hi(j)))); }
+function pow_e_target(dd u) -> dd {   // (2^u - 1) / u
+    dd s = 0.0;
+    dd p = dd_ln2();
+    dd f = 1.0;
+    for 0..30 : k {
+        f = f * double(k + 1);
+        s = s + p / f;
+        p = p * dd_ln2() * u;
+    }
+    return s;
+}
+function pow_e_weight(dd u) -> dd { return fabs(u); }
+export const i64 P8_E_DEG = 3;
+export function p8_e(dd* e) -> dd[] { return float_fit(pow_e_target, pow_e_weight, -0.0627, 0.0627, P8_E_DEG, e); }
+
+// ---- log10f on p8's buckets (MATH_F32 fast and accurate) -----------------------------------------
+//
+// log10 x = k log10 2 + log10 c_i + log10(1 + r), r = fma(z, c_i^-1, -1) exact on p8's buckets.
+// c_i^-1 is p8's but in the two buckets beside the one holding 1, where k = 0 makes log10 x
+// smaller than log10 c_i and r / ln 10 when they have opposite signs: there c_i is moved to the
+// edge facing 1 -- c^-1 = 1 below (r = z - 1, Sterbenz), 15/16 above -- so r and log10 c_i share
+// a sign (above, all but r < 0.004 / ln 10 against log10 c_i = 0.028). At p8's centres the fast
+// tier's two roundings reached 1.51 ulp there. log10 c_i as hi + lo, hi on log10 2's hi grid
+// (LG2F_HI, a multiple of 2^-18) so that k log10 2's hi + log10 c_i's hi is exact; log10(1 + r) =
+// r / ln 10 + r^2 Q(r). Q = Q0 + r R(r), Q0 the float nearest -1 / (2 ln 10) and R the fit: near
+// x = 1 (k = 0, the bucket holding 1) the result is one fma, and a fitted Q0 -- off by 2e-6 of
+// itself where the minimax spends its error -- misrounded 68 of the reference rows' 3664 hard
+// cases there (each within 0.002 ulp of a midpoint). R's error relative to log10 x's ~r.
+export const i64 L10P8_GRID_BITS = 18;
+export const i64 L10P8_QF_DEG = 4;
+export const i64 L10P8_QA_DEG = 5;
+double<8> L10P8_RLO_MEMO;
+double<8> L10P8_RHI_MEMO;
+export function l10p8_invc(i64 i) -> double {
+    const double inv = i == 3 ? 1.0 : i == 5 ? 0.9375 : p8_invc(i);
+    double a = 0.0;
+    double b = 0.0;
+    if (!p8_bucket_r(i, float(inv), &a, &b)) { panic(`l10p8_invc: r is inexact in bucket {i}`); }
+    L10P8_RLO_MEMO[i] = a;
+    L10P8_RHI_MEMO[i] = b;
+    return inv;
+}
+function l10p8_r_lo() -> double { return bucket_r_extreme(l10p8_invc, &L10P8_RLO_MEMO[0], false); }
+function l10p8_r_hi() -> double { return bucket_r_extreme(l10p8_invc, &L10P8_RHI_MEMO[0], true); }
+function l10p8_c(i64 i) -> dd { return -log(l10p8_invc(i)) / log(10.0); }
+function l10p8_grid() -> double { return to_double(exp2(double(L10P8_GRID_BITS))); }
+export function l10p8_hi(i64 i) -> double {
+    const double g = l10p8_grid();
+    if (__floor(log10f_2().hi * g) != log10f_2().hi * g) { panic("l10p8_hi: LG2F_HI is off the 2^-18 grid"); }
+    return __floor(to_double(l10p8_c(i)) * g + 0.5) / g;
+}
+export function l10p8_lo(i64 i) -> double { return float(to_double(l10p8_c(i) - dd(l10p8_hi(i)))); }
+function l10p8_r_target(dd r) -> dd {   // (log10(1 + r) - r / ln 10 + r^2 / (2 ln 10)) / r^3
+    dd s = 0.0;
+    dd p = 1.0;
+    for 0..30 : k {
+        s = s + p / double(k + 3) * (k % 2 == 0 ? 1.0 : -1.0);
+        p = p * r;
+    }
+    return s / log(10.0);
+}
+function l10p8_r_weight(dd r) -> dd { return r * r; }
+export function l10p8_q(i64 deg, dd* e) -> dd[] {
+    dd[] const rf = float_fit(l10p8_r_target, l10p8_r_weight, l10p8_r_lo(), l10p8_r_hi(), deg - 1, e);
+    dd[] q;
+    push(q, dd(double(float(to_double(dd(-0.5) / log(10.0))))));
+    for rf : c { push(q, c); }
+    return q;
+}
+
+// ---- powf in double (MATH_F32 accurate and exact): glibc's shape -------------------------------
+//
+// log2 x = k + log2 c_i + r P(r), r = z c_i^-1 - 1, x = 2^k z, z in [0x1.6ap-1, 0x1.6ap0): bucket i
+// of 2^b = the top b bits of bits(x) - powd_off()'s mantissa; c_i^-1 the double nearest 1 / the
+// bucket's centre, 1 exactly in the bucket holding 1 (r = z - 1 exact there, where log2 x is
+// smallest). log2 c_i rounded to double. exp2: 2^(j/32) as doubles, 2^u = 1 + u E(u), |u| <= 1/64.
+// The accurate tier on 16 buckets, the exact tier's fast pass on 64 (its error ~2^-47 relative).
+// The two tiers share one offset, so a 16-bucket is four 64-buckets for any offset: the finer
+// tier's (logf_tab_off(6)), which puts 1.0 at a 64-bucket's centre.
+export function powd_off() -> u32 { return logf_tab_off(6); }
+function powd_z(i64 b, i64 i) -> double { return bit_cast<float>(powd_off() + (u32(i) << u32(23 - b))); }
+export function powd_one(i64 b) -> i64 { return i64((u32(0x3f800000) - powd_off()) >> u32(23 - b)); }
+export function powd_invc(i64 b, i64 i) -> double {
+    if (i == powd_one(b)) { return 1.0; }
+    return 2.0 / (powd_z(b, i) + powd_z(b, i + 1));
+}
+export function powd_log2c(i64 b, i64 i) -> double { return to_double(-log(powd_invc(b, i)) * inv_ln2()); }
+// r's range over every bucket (each bucket's z up to, not including, the next one's start).
+export function powd_r_lo(i64 b) -> double {
+    double m = 0.0;
+    for 0..(i64(1) << b) : i {
+        const double r = powd_z(b, i) * powd_invc(b, i) - 1.0;
+        m = r < m ? r : m;
+    }
+    return m;
+}
+export function powd_r_hi(i64 b) -> double {
+    double m = 0.0;
+    for 0..(i64(1) << b) : i {
+        const double r = powd_z(b, i + 1) * powd_invc(b, i) - 1.0;
+        m = r > m ? r : m;
+    }
+    return m;
+}
+// P: log2(1 + r) / r, its error relative to log2(1 + r).
+function powd_p_target(dd r) -> dd {
+    dd s = 0.0;
+    dd p = 1.0;
+    for 0..40 : k {
+        s = s + p / double(k + 1) * (k % 2 == 0 ? 1.0 : -1.0);
+        p = p * r;
+    }
+    return s * inv_ln2();
+}
+function powd_p_weight(dd r) -> dd { return dd(1.0) / powd_p_target(r); }
+export function powd_p(i64 b, i64 deg) -> RemezResult<dd> {
+    return remez(powd_p_target, powd_p_weight, dd(powd_r_lo(b)), dd(powd_r_hi(b)), deg, 40);
+}
+export function powd_t(i64 j) -> double { return to_double(exp2(double(j) / 32.0)); }
+export function powd_e(i64 deg) -> RemezResult<dd> {
+    const dd h = 1.0 / 64.0 * 1.001;
+    return remez(pow_e_target, pow_e_weight, -h, h, deg, 40);
+}
+// The tiers' degrees: accurate P 5 (glibc's 4 plus one, for 0.5x ulp at |y log2 x| ~ 126), E 2;
+// exact's fast pass P and E to ~2^-47 of the result.
+export const i64 POWA_B = 4;
+export const i64 POWA_P_DEG = 5;
+export const i64 POWA_E_DEG = 2;
+export const i64 POWX_B = 6;
+export const i64 POWX_P_DEG = 5;
+export const i64 POWX_E_DEG = 4;
+
+// ---- erf: a table at r = j / ERF_N and a Taylor series in d = |x| - r ----------------------
+//
+// erf r = 2/sqrt(pi) e^(-r^2) sum_n 2^n r^(2n+1) / (1 3 5 ... (2n+1)): every term positive, so
+// nothing cancels (the alternating Taylor series loses e^(r^2) to cancellation -- 2^52 at r = 6).
+// Past ERF_JMAX / ERF_N erf rounds to 1 (erfc 6 is 2e-17, below half 1's ulp).
+export const i64 ERF_N = 128;
+export const i64 ERF_JMAX = 768;
+export function two_over_sqrt_pi() -> dd { return dd(2.0) / sqrt(dd_pi()); }
+export function erf_dd(dd r) -> dd {
+    const dd r2 = r * r;
+    dd term = r;
+    dd sum = r;
+    for (int n = 1; n < 1000; ++n) {
+        term = term * r2 * 2.0 / double(2 * n + 1);   // a dd divide: 2 / (2n + 1) as a double erred 2^-53 a term
+        sum = sum + term;
+        if (term.hi < sum.hi * 1e-35) break;
+    }
+    return sum * exp(-r2) * two_over_sqrt_pi();
+}
+function erf_r(i64 j) -> dd { return double(j) / double(ERF_N); }
+// erf(r) as hi + lo, and s = 2/sqrt(pi) e^(-r^2), erf's slope at r, as hi + lo.
+export function erf_hi(i64 j) -> double { return to_double(erf_dd(erf_r(j))); }
+export function erf_lo(i64 j) -> double { const dd v = erf_dd(erf_r(j)); return to_double(v - to_double(v)); }
+function erf_slope(i64 j) -> dd { const dd r = erf_r(j); return exp(-(r * r)) * two_over_sqrt_pi(); }
+export function erf_s_hi(i64 j) -> double { return to_double(erf_slope(j)); }
+export function erf_s_lo(i64 j) -> double { const dd v = erf_slope(j); return to_double(v - to_double(v)); }
+
+// erfc on the same grid, to ERFC_JMAX / ERFC_N -- past which erfc is below the least subnormal,
+// and so is GELU's |x| / 2 erfc(|x| / sqrt 2) (mpmath: it rounds to 0 from row 3495; ARM's table
+// stops at 3487, where erfc alone does) -- every value times 2^ERFC_SCALE_EXP so the rows near 27
+// stay normal doubles (ARM's). Below 3 erfc
+// is 1 - erf (erf_dd's 2^-106 absolute is 2^-90 of erfc 3); from 3 Laplace's continued fraction,
+// e^(-r^2) / (sqrt(pi) (r + (1/2) / (r + 1 / (r + (3/2) / (r + ...))))), from 400 terms back.
+export const i64 ERFC_JMAX = 3497;
+export const i64 ERFC_SCALE_EXP = 128;
+// erfc r 2^e, the scale inside the exponential: e^(-r^2) alone is subnormal past r ~ 26.6, and its
+// lost bits do not come back with a later ldexp.
+export function erfc_dd(dd r, int e) -> dd {
+    if (r.hi < 3.0) return ldexp(dd(1.0) - erf_dd(r), e);
+    dd t = r;
+    for (int n = 400; n >= 1; --n) { t = r + dd(double(n) * 0.5) / t; }
+    return exp(dd(double(e)) * dd_ln2() - r * r) / (t * sqrt(dd_pi()));
+}
+function erfc_scaled(i64 j) -> dd { return erfc_dd(erf_r(j), int(ERFC_SCALE_EXP)); }
+export function erfc_hi(i64 j) -> double { return to_double(erfc_scaled(j)); }
+export function erfc_lo(i64 j) -> double { const dd v = erfc_scaled(j); return to_double(v - to_double(v)); }
+// erf's slope at r times 2^e, the scale inside the exponential as erfc_dd's.
+function erf_slope_scaled(i64 j, i64 e) -> dd {
+    const dd r = erf_r(j);
+    return exp(dd(double(e)) * dd_ln2() - r * r) * two_over_sqrt_pi();
+}
+export function erfc_s_hi(i64 j) -> double { return to_double(erf_slope_scaled(j, ERFC_SCALE_EXP)); }
+
+// The f32 forms' rows, each value a float pair (split_float): erf to r = 4 (float erf rounds to 1
+// past ~3.92), erfc to r = ERFCF_JMAX / 128 (past which float erfc is below half the least
+// subnormal, and GELU's |x| / 2 erfc too: mpmath, from row 1300) times 2^ERFCF_SCALE_EXP, its
+// slope one float (as erfc's: a fifth of the result).
+export const i64 ERFF_JMAX = 512;
+export const i64 ERFCF_JMAX = 1300;
+export const i64 ERFCF_SCALE_EXP = 64;
+export function erff_hi(i64 j) -> double { return split_float(erf_dd(erf_r(j))).hi; }
+export function erff_lo(i64 j) -> double { return split_float(erf_dd(erf_r(j))).lo; }
+export function erff_s_hi(i64 j) -> double { return split_float(erf_slope(j)).hi; }
+export function erff_s_lo(i64 j) -> double { return split_float(erf_slope(j)).lo; }
+export function erfcf_hi(i64 j) -> double { return split_float(erfc_dd(erf_r(j), int(ERFCF_SCALE_EXP))).hi; }
+export function erfcf_lo(i64 j) -> double { return split_float(erfc_dd(erf_r(j), int(ERFCF_SCALE_EXP))).lo; }
+export function erfcf_s(i64 j) -> double { return split_float(erf_slope_scaled(j, ERFCF_SCALE_EXP)).hi; }

@@ -1,0 +1,3416 @@
+// gl_kit.phorm -- the window, the frame, input and the draw primitives, over our
+// own GL bindings.
+//
+// Everything the UI needs from a surface library lives here, so `ui_gl` talks to
+// one module rather than to a platform at ~60 call sites.
+//
+// WHY A MODULE, when ui_gl already holds this codebase's Win32 declarations:
+// those are nine functions serving ui_gl's own quirks (the Alt+Space menu, the
+// physical key state). This is a RENDERER -- window, context, frame, textures,
+// shaders -- with no knowledge of widgets, instanced per window and implemented
+// per platform, and keeping it separate keeps both of those in one file.
+//
+// It sits on `gl_bindings` + `gl_load` (67 entry points, generated from
+// scripts/bindgen/headers/gl_core.h), so nothing here declares a GL entry point
+// by hand.
+
+import std;
+import wstring;   // UTF-16 for the W entry points; every one of them wants it
+import foreign_handle;
+import gl_bindings;
+import gl_load;
+import image;     // Color and Image
+
+// Declared before anything uses it. Every fallible entry point here returns the
+// REASON rather than a bool or a half-built value: "the window did not open" is
+// never as useful as which of RegisterClassExW / ChoosePixelFormat / wglMakeCurrent
+// refused, and the caller cannot find that out afterwards.
+export using<T> GlResult = Result<string, T>;
+
+// --- values ------------------------------------------------------------------
+//
+// Rect (and `image`'s Color) are STRUCTS rather than loose floats because every draw call
+// takes one of each, and four positional floats at a call site is where x/y and
+// w/h get transposed with no diagnostic.
+
+export struct Rect { float x; float y; float w; float h; };
+
+// The constructors take DOUBLE, not float, and narrow once here. A literal is a
+// double, so a float parameter would put `float(0.5)` at every call site -- and
+// these are called with literals constantly (rects, radii, tints). Narrowing is
+// explicit in Phorm, so this is the one place it belongs: inside the ctor whose
+// job is making the value.
+export function Rect(double x, double y, double w, double h) -> Rect {
+    Rect r;
+    r.x = float(x); r.y = float(y); r.w = float(w); r.h = float(h);
+    return r;
+}
+
+// The integer overload is not redundant: widget rects are pixel INTEGERS, and
+// int does not convert to double in overload resolution, so without this every
+// layout site would read Rect(20.0, 20.0, 280.0, 120.0).
+export function Rect(int x, int y, int w, int h) -> Rect {
+    Rect r;
+    r.x = x; r.y = y; r.w = w; r.h = h;
+    return r;
+}
+
+// A position in window pixels: a shape's centre or a triangle's corner. A struct
+// for the same reason Rect is one -- loose x/y floats at a call site transpose.
+export struct Point { float x; float y; };
+
+export function Point(double x, double y) -> Point {
+    Point p;
+    p.x = float(x); p.y = float(y);
+    return p;
+}
+
+export function Point(int x, int y) -> Point {
+    Point p;
+    p.x = x; p.y = y;
+    return p;
+}
+
+// --- window chrome ------------------------------------------------------------
+//
+// The system title bar is the one surface a style pack cannot reach by drawing:
+// this kit draws every pixel INSIDE the window and none of the frame around it.
+// DWM will colour that frame for us with no custom frame at all -- no WM_NCCALCSIZE, no hit testing, no
+// non-client painting -- which is why this is a handful of attribute calls
+// rather than a frame rewrite.
+//
+// THE COLOURS ARE THE CALLER'S. Nothing here knows a style name: `gl_kit` has no
+// idea what a pack is, and taking already-resolved colours is what keeps it that
+// way while still making the caption part of what a pack swap changes.
+//
+// DECLARED OUTSIDE THE PLATFORM BLOCK because the types ARE the API: a caller
+// composes one of these on any platform, and only the setter differs.
+
+// How the OS should round the window's corners. `System` leaves the preference
+// alone, and that is NOT the same as asking for square: Windows 11 rounds by
+// default, so a caller with no opinion about corners must be able to say so
+// without silently unrounding the window.
+export enum CaptionCorner : u8 {
+    System,
+    Square,
+    Round,
+    RoundSmall
+};
+
+// ONE STRUCT RATHER THAN FOUR PARAMETERS, because these are one decision. A
+// caption fill that changed without its text is a caption nobody can read, and
+// nothing ever picks the two separately.
+//
+// THERE IS NO `dark` FIELD, deliberately. Windows draws the minimise, maximise
+// and close glyphs itself and takes their colour from the immersive-dark-mode
+// flag, so that flag has to agree with the fill or the glyphs disappear into it.
+// A caller cannot get that wrong if it is never asked: the setter derives it from
+// the fill's luminance, which is the only thing it could correctly be.
+// Where a window sits on the desktop: the rect it has when not maximized, in screen pixels,
+// and whether it is maximized. `ok` is false when the platform could not say.
+export struct Placement {
+    bool ok;
+    int x;
+    int y;
+    int w;
+    int h;
+    bool maximized;
+};
+
+export struct CaptionStyle {
+    Color fill;      // the title bar itself
+    Color text;      // the title, and what the system glyphs are matched to
+    Color border;    // the window's outer edge, against the desktop
+    CaptionCorner corner;
+};
+
+export function CaptionStyle(Color fill, Color text, Color border,
+                             CaptionCorner corner) -> CaptionStyle {
+    CaptionStyle s;
+    s.fill = fill;
+    s.text = text;
+    s.border = border;
+    s.corner = corner;
+    return s;
+}
+
+// --- message handlers ----------------------------------------------------------
+//
+// The window procedure below is a fixed chain of the messages this kit needs; a
+// message an APP wants goes through a table the window owns, from message to
+// handler, consulted after the built-ins and falling through to DefWindowProcW.
+//
+// A handler answers BOTH: whether it handled the message, and what to return. A
+// `void` handler with a dispatcher answering a hardcoded 0 is right for the
+// GUI-form messages -- WM_COMMAND, WM_NOTIFY, WM_HSCROLL all want 0 -- and WRONG
+// for the ones a custom frame lives on: WM_NCHITTEST must answer
+// HTCAPTION/HTCLIENT/HTTOPLEFT and WM_NCCALCSIZE has its own return. A void
+// handler there gives a window that cannot be dragged or resized, and nothing
+// about the failure points at the dispatcher.
+//
+// One value rather than an out-parameter, because "handled" and "the result" are
+// not independently meaningful -- a result with no claim is noise, and a claim
+// with no result is the hardcoded-0 bug.
+export struct MsgResult {
+    bool handled;
+    i64 result;
+};
+
+// Named for the two things a handler can say, so a call site reads as the
+// decision rather than as a struct literal. The same shape `ui_core` uses for a
+// key (`cmd_consumed` / `cmd_ignore`), and for the same reason.
+export function msg_handled(i64 result) -> MsgResult {
+    MsgResult r;
+    r.handled = true;
+    r.result = result;
+    return r;
+}
+
+export function msg_ignored() -> MsgResult {
+    MsgResult r;
+    r.handled = false;
+    r.result = 0;
+    return r;
+}
+
+// The Win32 handles this kit holds, one kind each (foreign_handle says why a handle is
+// not a pointer). HMODULE is HINSTANCE, as in windef.h.
+export struct WindowKind {};
+export struct DcKind {};
+export struct GlContextKind {};
+export struct InstanceKind {};
+export struct MenuKind {};
+
+export using Hwnd = ForeignHandle<WindowKind>;
+export using Hdc = ForeignHandle<DcKind>;
+export using Hglrc = ForeignHandle<GlContextKind>;
+export using Hinstance = ForeignHandle<InstanceKind>;
+export using Hmenu = ForeignHandle<MenuKind>;
+
+// THE MESSAGE IS PASSED as well as the handle and the two parameters, though the
+// table's key already implies it. One handler can then serve several related messages -- a custom frame wants NCHITTEST,
+// NCCALCSIZE and NCPAINT reasoning about the same geometry -- instead of being
+// split into one function per message because the function cannot tell which it
+// is in.
+export using MsgHandler = function_ptr(Hwnd, u32, u64, u8*) -> MsgResult;
+
+// --- owning GL handles -------------------------------------------------------
+//
+// Declared here, ahead of the platform block, because Window holds one of
+// each and needs their layout. Their functions live further down with the rest
+// of the shader and texture code.
+//
+// Both RELEASE ON DROP, so there is no Unload* to forget. The ordering rule that
+// makes that safe: a GL object belongs to a context, so it must die before the
+// window that owns one. Declaring the window FIRST gets this for free, since
+// destructors run LIFO.
+
+export struct Shader {
+    u32 program;
+    umap<string, int> locs;   // uniform name -> location, filled on first use
+    bool ready;
+};
+
+destructor Shader {
+    if (this.program != 0) { glDeleteProgram(this.program); this.program = 0; }
+}
+
+export struct Texture {
+    u32 id;
+    int width;
+    int height;
+};
+
+destructor Texture {
+    if (this.id != 0) { glDeleteTextures(1, &this.id); this.id = 0; }
+}
+
+// An off-screen surface: a texture you can draw INTO and then sample from. This
+// is what the effects chain needs -- draw the UI once, then run it through a
+// fragment shader.
+export struct Target {
+    u32 fbo;
+    Texture tex;
+};
+
+destructor Target {
+    if (this.fbo != 0) { glDeleteFramebuffers(1, &this.fbo); this.fbo = 0; }
+}
+
+// THE GL SHARE GROUP, on every platform: each window's context joins the first
+// one's group, so the quad program, vertex buffer and white pixel are built once.
+// How a context JOINS is platform code (wglShareLists, eglCreateContext's share
+// argument); what the group holds, and who deletes it, is not.
+u32 _glk_sharedProgram = 0;
+u32 _glk_sharedVbo = 0;
+u32 _glk_sharedWhite = 0;
+// Live members of the group. The shared objects outlive any single context -- GL
+// keeps them while the group still has a member -- so the LAST window out deletes
+// them, not the first and not whichever one happened to create them.
+int _glk_shareRefs = 0;
+
+// THE FRAMEBUFFER THAT MEANS "THE WINDOW" for the CURRENT context: 0 where the
+// platform gives a window a default framebuffer, an FBO where it does not (a
+// headless surface has none). `target` returns to it rather than to 0 -- binding 0
+// there would send every later draw into nothing. Set wherever a context becomes
+// current.
+u32 _glk_windowFbo = 0;
+
+// Why a clipboard write did not happen, because a bare "false" would be three different
+// answers.
+//
+// `unreachable` is the environment: the OS denied us, or another process held the
+// clipboard longer than the kit is willing to wait -- or there is no clipboard at
+// all, as on a headless surface. Nothing in this module is wrong when that happens
+// and no caller can fix it.
+//
+// `refused` is the clipboard accepting the open and then rejecting the data -- an
+// allocation that failed or a `SetClipboardData` that said no. That IS a defect, and
+// collapsing it into the same `false` as contention would let a real one hide.
+//
+// The answer has to come from the attempt itself: a re-probe after a failed write can
+// find the clipboard reachable because a holder let go in between, and "reachable
+// afterwards" cannot establish "reachable during".
+export enum ClipWrite { ok, unreachable, refused };
+
+#if (PLATFORM == "Windows")
+
+// THE GL SHARE GROUP's root: the context the others share with; no handle = no group.
+Hglrc _glk_shareRoot;
+
+function _glk_forget_share_root() -> void { _glk_shareRoot = Hglrc(); }
+
+// --- Win32 surface -----------------------------------------------------------
+//
+// Hand-written rather than generated from windows.h: this is a dozen declarations.
+
+struct WndClassExW {
+    u32 cbSize;
+    u32 style;
+    u8* lpfnWndProc;
+    int cbClsExtra;
+    int cbWndExtra;
+    Hinstance hInstance;
+    u8* hIcon;
+    u8* hCursor;
+    u8* hbrBackground;
+    u16* lpszMenuName;
+    u16* lpszClassName;
+    u8* hIconSm;
+};
+
+struct Win32Point { i32 x; i32 y; };
+struct Win32Rect { i32 left; i32 top; i32 right; i32 bottom; };
+
+// FLASHWINFO: 32 bytes on x64 (the handle is 8-aligned, so 4 bytes of padding after cbSize).
+struct Win32FlashInfo {
+    u32 cbSize;
+    Hwnd hwnd;
+    u32 flags;
+    u32 count;
+    u32 timeout;
+};
+
+// WINDOWPLACEMENT: 44 bytes, `length` set to that before either call.
+struct Win32Placement {
+    u32 length;
+    u32 flags;
+    u32 showCmd;
+    Win32Point minPos;
+    Win32Point maxPos;
+    Win32Rect normal;
+};
+
+// WM_GETMINMAXINFO hands this over by pointer, already filled with the system's
+// defaults; a handler edits the fields it cares about and returns 0. Only
+// ptMinTrackSize is read here, but the whole struct is spelled out because the
+// message writes THROUGH the pointer -- a short struct would leave the fields
+// past it landing in whatever follows.
+struct Win32MinMaxInfo {
+    Win32Point ptReserved;
+    Win32Point ptMaxSize;
+    Win32Point ptMaxPosition;
+    Win32Point ptMinTrackSize;
+    Win32Point ptMaxTrackSize;
+};
+
+// WM_NCCREATE and WM_CREATE hand this over by pointer. Only the first field is
+// read -- CreateWindowExW's last argument arrives there, and it is how a window
+// learns which state block is its own -- but the whole struct is spelled out for
+// the reason Win32MinMaxInfo is: a short struct is only ever accidentally right,
+// and the cost of being complete is twelve lines once.
+struct Win32CreateStruct {
+    u8* lpCreateParams;
+    Hinstance hInstance;
+    Hmenu hMenu;
+    Hwnd hwndParent;
+    i32 cy;
+    i32 cx;
+    i32 y;
+    i32 x;
+    i32 style;
+    u16* lpszName;
+    u16* lpszClass;
+    u32 dwExStyle;
+};
+
+struct Win32Msg {
+    Hwnd hwnd;
+    u32 message;
+    u64 wParam;
+    i64 lParam;
+    u32 time;
+    Win32Point pt;
+    u32 lPrivate;
+};
+
+// Every field matters to ChoosePixelFormat even though most are zero, so it is
+// spelled out rather than trusting a partial struct to land the same way.
+struct PixelFormatDescriptor {
+    u16 nSize;
+    u16 nVersion;
+    u32 dwFlags;
+    u8 iPixelType;
+    u8 cColorBits;
+    u8 cRedBits;
+    u8 cRedShift;
+    u8 cGreenBits;
+    u8 cGreenShift;
+    u8 cBlueBits;
+    u8 cBlueShift;
+    u8 cAlphaBits;
+    u8 cAlphaShift;
+    u8 cAccumBits;
+    u8 cAccumRedBits;
+    u8 cAccumGreenBits;
+    u8 cAccumBlueBits;
+    u8 cAccumAlphaBits;
+    u8 cDepthBits;
+    u8 cStencilBits;
+    u8 cAuxBuffers;
+    u8 iLayerType;
+    u8 bReserved;
+    u32 dwLayerMask;
+    u32 dwVisibleMask;
+    u32 dwDamageMask;
+};
+
+#from "user32" {
+    extern function RegisterClassExW(WndClassExW* c) -> u16;
+    // THE RESOURCE ID IS DECLARED AS u64, NOT u16*, and for the same reason the
+    // lParam below is declared the other way round: MAKEINTRESOURCE is an integer
+    // wearing a pointer's type, and the language rejects integer-to-pointer. The
+    // ABI puts the id in RDX either way, so declaring the parameter as what it
+    // actually carries costs nothing and needs no cast.
+    extern function LoadCursorW(Hinstance inst, u64 name) -> u8*;
+    extern function CreateWindowExW(u32 exStyle, u16* cls, u16* name, u32 style,
+                                    int x, int y, int w, int h,
+                                    Hwnd parent, Hmenu menu, Hinstance inst, u8* param) -> Hwnd;
+    extern function DestroyWindow(Hwnd hWnd) -> int;
+    // lParam IS DECLARED AS A POINTER, not an integer, and the direction is
+    // forced: it carries a pointer for some messages (WM_GETMINMAXINFO) and
+    // packed coordinates for others (WM_MOUSEMOVE), and the language allows
+    // pointer-to-integer while rejecting integer-to-pointer -- an address with no
+    // provenance defeats escape analysis. So the pointer spelling is the only one
+    // of the two that can express both; the packed cases take size_t(lp).
+    extern function DefWindowProcW(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64;
+    extern function PeekMessageW(Win32Msg* msg, Hwnd hWnd, u32 lo, u32 hi,
+                                 u32 remove) -> int;
+    extern function TranslateMessage(Win32Msg* msg) -> int;
+    extern function DispatchMessageW(Win32Msg* msg) -> i64;
+    extern function GetDC(Hwnd hWnd) -> Hdc;
+    extern function ReleaseDC(Hwnd hWnd, Hdc hdc) -> int;
+    extern function ShowWindow(Hwnd hWnd, int cmd) -> int;
+    extern function PostQuitMessage(int code) -> void;
+    // DPI AWARENESS. Declared once per process, before any window exists.
+    //
+    // `ctx` IS A PSEUDO-HANDLE, not a pointer to anything:
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is the literal value -4 cast to a
+    // handle type. Declared `i64` rather than `u8*` because this language rejects
+    // integer-to-pointer (an address with no provenance defeats escape analysis, as
+    // the lParam note above records), and the two spellings are identical at the ABI:
+    // one register, pointer-width.
+    extern function SetProcessDpiAwarenessContext(i64 ctx) -> int;
+    // The Vista-era fallback: no argument, system-DPI-aware only, and present on
+    // every Windows this kit targets. Used when the call above is unavailable.
+    extern function SetProcessDPIAware() -> int;
+    extern function GetDpiForWindow(Hwnd hWnd) -> u32;
+    extern function GetClientRect(Hwnd hWnd, Win32Rect* r) -> int;
+    // Inflates a desired CLIENT rect into the window rect that contains it.
+    // Without this, a caller asking for 640x400 gets a 640x400 window with a
+    // ~624x361 client area, and every pixel coordinate is off by the frame.
+    extern function AdjustWindowRect(Win32Rect* r, u32 style, int menu) -> int;
+    // Restyling a live window takes both calls: the first changes the bits, and
+    // only SWP_FRAMECHANGED makes the frame recompute against them.
+    // THE VALUE IS DECLARED AS AN INTEGER AND THE GETTER RETURNS A POINTER, which
+    // looks asymmetric and is forced by the same language rule as lParam above,
+    // applied in the other direction. This slot carries a style bitmask for
+    // GWL_STYLE and a state address for GWLP_USERDATA; pointer-to-integer is
+    // allowed and the reverse is not, so an OUTBOUND parameter can only be the
+    // integer spelling (the pointer converts out) and an INBOUND result can only
+    // be the pointer spelling (nothing could convert back). size_t rather than
+    // Win32's signed LONG_PTR because every value that goes through here is an
+    // address or a bitmask -- the signed spelling would buy nothing and cost a
+    // second cast on the one call that passes a pointer.
+    extern function SetWindowLongPtrW(Hwnd hWnd, int index, size_t value) -> size_t;
+    extern function GetWindowLongPtrW(Hwnd hWnd, int index) -> u8*;
+    extern function GetCursorPos(Win32Point* p) -> int;
+    extern function ScreenToClient(Hwnd hWnd, Win32Point* p) -> int;
+    // TAKES A POINT BY VALUE, AND THAT IS WHY IT IS DECLARED u64. Win64 passes an
+    // 8-byte POD as a packed integer in ONE register, so a POINT arrives in RCX as
+    // x in the low half and y in the high half -- which the u64 spelling expresses
+    // exactly, with no struct-by-value marshalling to get right. Pack with
+    // `_glk_pack_point`, which keeps the sign handling in one place: a negative
+    // coordinate is real (a monitor left of the primary one) and must be truncated
+    // to 32 bits before it is shifted, or the y half is destroyed.
+    extern function WindowFromPoint(u64 packedPoint) -> Hwnd;
+    // WindowFromPoint answers the deepest CHILD at the point; GA_ROOT walks up to
+    // the top-level window, which is the only thing this kit's windows are
+    // identified by. Without it a point over a child control reports a handle that
+    // matches none of ours and a drop reads as "outside every window".
+    extern function GetAncestor(Hwnd hWnd, u32 flags) -> Hwnd;
+    extern function SetWindowPos(Hwnd hWnd, Hwnd after, int x, int y, int cx, int cy,
+                                 u32 flags) -> int;
+    extern function GetWindowPlacement(Hwnd hWnd, Win32Placement* wp) -> int;
+    extern function SetWindowPlacement(Hwnd hWnd, Win32Placement* wp) -> int;
+    extern function FlashWindowEx(Win32FlashInfo* fi) -> int;
+}
+
+#from "gdi32" {
+    extern function ChoosePixelFormat(Hdc hdc, PixelFormatDescriptor* pfd) -> int;
+    extern function SetPixelFormat(Hdc hdc, int fmt, PixelFormatDescriptor* pfd) -> int;
+    extern function SwapBuffers(Hdc hdc) -> int;
+}
+
+#from "opengl32" {
+    extern function wglCreateContext(Hdc hdc) -> Hglrc;
+    extern function wglMakeCurrent(Hdc hdc, Hglrc hglrc) -> int;
+    extern function wglDeleteContext(Hglrc hglrc) -> int;
+    // Puts the SECOND context into the first's share group, so a texture, buffer
+    // or program created through either is visible to both. The order matters and
+    // the second argument must be freshly created with nothing in it yet -- the
+    // call fails once the new context owns any object of its own, which is why
+    // `open` makes it before anything else touches the context.
+    extern function wglShareLists(Hglrc hglrc, Hglrc toShare) -> int;
+    extern function wglGetProcAddress(char* name) -> u8*;
+}
+
+#from "kernel32" {
+    extern function GetModuleHandleW(u16* name) -> Hinstance;
+    extern function LoadLibraryA(char* name) -> Hinstance;
+    extern function GetProcAddress(Hinstance mod, char* name) -> u8*;
+    extern function GetLastError() -> u32;
+    // The clipboard takes ownership of a MOVEABLE global allocation, which is
+    // why this cannot just hand over a Phorm buffer.
+    extern function GlobalAlloc(u32 flags, size_t bytes) -> u8*;
+    extern function GlobalLock(u8* h) -> u8*;
+    extern function GlobalUnlock(u8* h) -> int;
+    extern function GetCurrentThreadId() -> u32;
+}
+
+#from "user32" {
+    extern function OpenClipboard(Hwnd hWnd) -> int;
+    // Which KIND of failure an OpenClipboard refusal was: non-null means another
+    // process is holding it and waiting will work, null means the OS denied us and
+    // waiting cannot. Both return ERROR_ACCESS_DENIED, so this is the only way to
+    // tell them apart -- see `_open_clipboard`.
+    extern function GetOpenClipboardWindow() -> Hwnd;
+    extern function CloseClipboard() -> int;
+    extern function EmptyClipboard() -> int;
+    extern function GetClipboardData(u32 fmt) -> u8*;
+    extern function SetClipboardData(u32 fmt, u8* mem) -> u8*;
+    extern function GetForegroundWindow() -> Hwnd;
+    extern function SetForegroundWindow(Hwnd hWnd) -> int;
+    extern function SetActiveWindow(Hwnd hWnd) -> Hwnd;
+    extern function GetWindowThreadProcessId(Hwnd hWnd, u32* pid) -> u32;
+    extern function AttachThreadInput(u32 attach, u32 attachTo, int join) -> int;
+    extern function BringWindowToTop(Hwnd hWnd) -> int;
+}
+
+// The desktop compositor, which owns the frame this kit does not draw. ONE
+// entry point, and it is deliberately the only thing taken from dwmapi: a
+// custom frame would need WM_NCCALCSIZE and hit testing, and colouring DWM's
+// frame needs neither.
+#from "dwmapi" {
+    // The value is passed BY ADDRESS with its own size, because the attribute
+    // decides the type: a BOOL for dark mode, a COLORREF for each colour, an
+    // enum for the corner preference. `u8*` spells LPCVOID, and every caller
+    // below passes `&` a local of the right width.
+    extern function DwmSetWindowAttribute(Hwnd hWnd, u32 attr, u8* value,
+                                          u32 size) -> i32;
+}
+
+const u32 _CF_UNICODETEXT = 13;
+const u32 _GMEM_MOVEABLE  = 0x0002;
+
+const u32 _CS_OWNDC            = 0x0020;
+const u32 _WS_OVERLAPPEDWINDOW = 0x00CF0000;
+// The same window minus WS_THICKFRAME (0x00040000) and WS_MAXIMIZEBOX
+// (0x00010000): the drag-to-resize border and the button that bypasses it. The
+// caption, system menu and minimise box stay, because a fixed-size window is
+// still an ordinary window -- it just has no size to negotiate.
+const u32 _WS_FIXEDWINDOW      = 0x00CA0000;
+const u32 _WS_VISIBLE          = 0x10000000;
+const int _GWL_STYLE           = -16;
+// The one pointer-sized slot Win32 reserves per window for its owner's use. It
+// is what makes the window procedure's HWND enough to find everything else.
+const int _GWLP_USERDATA       = -21;
+const u32 _GA_ROOT             = 2;
+const u32 _SWP_NOSIZE          = 0x0001;
+const u32 _SWP_NOMOVE          = 0x0002;
+const u32 _SWP_NOZORDER        = 0x0004;
+const u32 _SWP_FRAMECHANGED    = 0x0020;
+const u32 _PFD_DRAW_TO_WINDOW  = 0x00000004;
+const u32 _PFD_SUPPORT_OPENGL  = 0x00000020;
+const u32 _PFD_DOUBLEBUFFER    = 0x00000001;
+const u32 _PM_REMOVE           = 0x0001;
+// The standard arrow, as MAKEINTRESOURCE(32512). An INTEGER here rather than a
+// pointer constant because that is what the value is; see LoadCursorW above.
+const u64 _IDC_ARROW           = 32512;
+
+const u32 _WM_CLOSE            = 0x0010;
+const u32 _WM_DESTROY          = 0x0002;
+const int _SW_SHOW             = 5;
+const int _SW_HIDE             = 0;
+const int _SW_SHOWNORMAL       = 1;
+const int _SW_SHOWMAXIMIZED    = 3;
+
+// DWM window attributes. The numbers are the enum positions in dwmapi.h and
+// there is no header to include, so they are written out with their names --
+// a bare 35 at a call site is unreadable and unverifiable.
+//
+// ONLY THE FIRST IS OLD. Immersive dark mode has worked since Windows 10 1809
+// (under attribute 19 before 20, which is a distinction this code does not need
+// to make: an unsupported attribute is refused, and refusing is survivable).
+// The other four need Windows 11 build 22000 or later and are simply refused
+// below it -- see the note on the setter.
+const u32 _DWMWA_USE_IMMERSIVE_DARK_MODE   = 20;
+const u32 _DWMWA_WINDOW_CORNER_PREFERENCE  = 33;
+const u32 _DWMWA_BORDER_COLOR              = 34;
+const u32 _DWMWA_CAPTION_COLOR             = 35;
+const u32 _DWMWA_TEXT_COLOR                = 36;
+
+// DWM_WINDOW_CORNER_PREFERENCE, in the same order.
+const u32 _DWMWCP_DEFAULT    = 0;
+const u32 _DWMWCP_DONOTROUND = 1;
+const u32 _DWMWCP_ROUND      = 2;
+const u32 _DWMWCP_ROUNDSMALL = 3;
+
+// --- the state the window procedure owns --------------------------------------
+//
+// EVERYTHING WIN32 PUSHES AT US LIVES HERE, one block per window, because the
+// window procedure is called back from inside DispatchMessageW with nothing but
+// an HWND to go on. The standard answer is to hand the block's address to CreateWindowExW, catch it on WM_NCCREATE as
+// CREATESTRUCT.lpCreateParams, and park it in GWLP_USERDATA; every later message
+// reads it back out. That is the whole mechanism, and it is why these fields can
+// be per-window rather than per-module.
+//
+// The split against `Window` is not arbitrary: a field belongs here if the
+// WINDOW PROCEDURE touches it, and in `Window` otherwise. Only this block needs
+// an address that Win32 can hold, which is what forces the container below.
+//
+// HELD state (is this key down?) and EVENT state (which keys were pressed since
+// I last asked?) are different things and both are needed: a held key drives
+// repeat and modifiers, while an edge drives a command. The queues here are
+// drained by the READER rather than by an internal frame tick, so a reader that
+// polls twice in a frame does not lose the second look.
+const int _GLK_VK_COUNT = 256;
+
+export struct WndProcState {
+    // THE LIVE MARKER, and the slot allocator's free list in one field: a slot is
+    // in use exactly when this is a window. WM_NCCREATE sets it, because that is
+    // the first moment Win32 tells us which handle the block belongs to, and
+    // `close` clears it to hand the slot back.
+    Hwnd hwnd;
+    bool quit;
+    // The smallest CLIENT area the window may be dragged down to, and the style
+    // the frame currently has. Both are read from the window procedure, and the
+    // style is kept because turning a client minimum into the window minimum the
+    // OS actually enforces needs it. Zero means "no minimum", the state a window
+    // opens in.
+    int minW;
+    int minH;
+    u32 style;
+    bool<256> keyDown;
+    int[] keyQueue;     // virtual-key codes, oldest first
+    int[] charQueue;    // UTF-16 code units from WM_CHAR
+    int mouseX;
+    int mouseY;
+    float wheel;
+    // The horizontal axis, accumulated separately rather than packed with the
+    // vertical: a touchpad sends the two as different messages and a reader wants
+    // to ask about one without consuming the other.
+    float wheelX;
+    bool<8> mouseDown;
+    // HELD state and EDGE state, for the same reason the keyboard has both: a
+    // held button drags, a transition clicks. These are LATCHES consumed by the
+    // reader rather than a queue, which is all a click needs -- a down and an up
+    // inside one frame sets both, and the reader emits both.
+    bool<8> mousePressed;
+    bool<8> mouseReleased;
+    bool resized;          // for took_resize, which consumes it
+    bool sizeStale;        // for poll, which refreshes the window's size and consumes it
+    // The key that closes the window, or 0 for none. Stored TRANSLATED to a
+    // platform code, because the window procedure compares against the raw code
+    // it was handed and translating there would be a lookup per keystroke.
+    int exitKey;
+    // THE APP'S OWN MESSAGE HANDLERS, here rather than on `Window` for the
+    // reason everything else in this block is: the window procedure has an HWND
+    // and nothing else, and this is the block it can find from one.
+    umap<u32, MsgHandler> handlers;
+};
+
+// STABLE ADDRESSES ARE THE WHOLE REQUIREMENT, so this is a stable_array and not
+// an Array: Win32 holds a pointer to an element for the life of the window, and
+// Array's growth relocates every element and dangles it. Four inline, so the
+// ordinary case never reaches the heap shelves at all.
+stable_array<WndProcState, 4> _glk_states;
+
+// Zero a slot back to the state a window opens in. Reached from the allocator
+// rather than from `open`, so a REUSED slot and a fresh one cannot disagree --
+// otherwise a second window could inherit the first one's minimum, its exit key
+// or a keystroke queued after it was already closed.
+function _glk_reset_state(WndProcState* s) -> void {
+    s.hwnd = Hwnd();
+    s.quit = false;
+    s.minW = 0;
+    s.minH = 0;
+    // A window opens RESIZABLE with no minimum, which is the OVERLAPPEDWINDOW
+    // default; `resizable` and `min_size` are what change that.
+    //
+    // NOT `_WS_VISIBLE`: a window mapped at creation is on screen before a single
+    // frame has been drawn into it, and the class has no background brush, so what
+    // the compositor shows for that gap is undefined -- in practice a white
+    // rectangle. `swap` maps it after the first present instead, so the first
+    // thing ever seen is a finished frame. The gap is small when the app is fast
+    // (about 40 ms here under JIT) and seconds when it is not, which is exactly
+    // when a flash of white is least welcome.
+    s.style = _WS_OVERLAPPEDWINDOW;
+    memset(begin(s.keyDown), 0, _GLK_VK_COUNT);
+    clear(s.keyQueue);
+    clear(s.charQueue);
+    s.mouseX = 0;
+    s.mouseY = 0;
+    s.wheel = 0.0;
+    s.wheelX = 0.0;
+    memset(begin(s.mouseDown), 0, 8);
+    memset(begin(s.mousePressed), 0, 8);
+    memset(begin(s.mouseReleased), 0, 8);
+    s.resized = false;
+    s.sizeStale = false;
+    s.exitKey = 0;
+    // A REUSED SLOT MUST NOT INHERIT THE LAST WINDOW'S HANDLERS. That would be
+    // the worst kind of leak here: the handler would fire for a window its author
+    // never registered it on, and the symptom -- a window behaving like the one
+    // closed before it -- points nowhere near this line.
+    clear(s.handlers);
+}
+
+// A slot for a window being opened. Closed windows hand their slots back, so a
+// program that opens and closes repeatedly does not grow this without bound.
+//
+// The window it is for does not exist yet, so the slot reads FREE until
+// WM_NCCREATE binds it -- which happens inside the CreateWindowExW call that
+// receives this address, so the gap is that one call and no message can arrive
+// in it for a window that has no handle.
+function _glk_new_state() -> WndProcState* {
+    for 0..len(_glk_states) : i {
+        WndProcState* free = at(_glk_states, i);
+        if (is_null(free.hwnd)) {
+            _glk_reset_state(free);
+            return free;
+        }
+    }
+    WndProcState* fresh = push_empty(_glk_states);
+    _glk_reset_state(fresh);
+    return fresh;
+}
+
+// The window's own state, or null before WM_NCCREATE has installed it. ONE
+// lookup site: the window procedure calls this, and everything else reaches the
+// block through `Window.input`, so the cost is a message rather than a read.
+function _glk_state(Hwnd hWnd) -> WndProcState* {
+    return GetWindowLongPtrW(hWnd, _GWLP_USERDATA);
+}
+
+// One place each, so the held bit and the edge latch cannot be updated out of
+// step -- the defect that makes a button read as down with no press ever seen.
+function _glk_press(WndProcState* s, int button) -> void {
+    s.mouseDown[button] = true;
+    s.mousePressed[button] = true;
+}
+
+function _glk_release(WndProcState* s, int button) -> void {
+    s.mouseDown[button] = false;
+    s.mouseReleased[button] = true;
+}
+
+// --- window ------------------------------------------------------------------
+//
+// DECLARED AFTER WndProcState because it holds a pointer to one, and a struct
+// field's type has to be known by the time the field is parsed -- there is no
+// forward declaration to lean on.
+
+export struct Window {
+    Hwnd hwnd;
+    Hdc hdc;
+    Hglrc hglrc;
+    int width;
+    int height;
+    bool ready;
+    // The window's framebuffer: always 0 here, since a Win32 GL window has a
+    // default one. See `_glk_windowFbo`.
+    u32 fbo;
+    // Everything Win32 pushes at this window, at an address Win32 itself holds.
+    // A BORROW, not an owner: the block lives in `_glk_states`, and `close`
+    // hands the slot back rather than freeing anything. See WndProcState.
+    WndProcState* input;
+    // Has this window been mapped yet? It is created hidden and shown by the
+    // first `swap`, so the user never sees an unpainted frame. One bool rather
+    // than asking Win32 with IsWindowVisible: the question is "have WE shown it",
+    // and a window the user minimised is still one we have shown.
+    bool mapped;
+    // Show it maximized when it is first mapped: a placement restored before the first
+    // frame (`set_placement`).
+    bool showMaximized;
+    // The renderer's own state, per window because the renderer is instanced
+    // per window. Its GL objects must die BEFORE the context, so `close` releases
+    // them by hand and zeroes the ids -- see the note there.
+    u32 quadVao;
+    u32 quadVbo;
+    Shader quad;      // the one program every draw call goes through
+    Texture white;    // 1x1 opaque white: a solid rect is a textured quad
+    // The surface being drawn INTO, which is the window itself until a
+    // render_to block swaps it. Kept separate from width/height so those always
+    // mean "the window" -- see render_to.
+    int surfaceW;
+    int surfaceH;
+    // Frame timing and pacing, per window for the same reason the input state is:
+    // two windows are two independent cadences, and one shared timer would have
+    // the second `frame_time` of a frame answer ~0 for whichever asked second.
+    u64 frameTimer;
+    bool frameTimerStarted;
+    int targetFps;
+    u64 paceTimer;
+    bool pacing;
+    // WHAT DWM WAS LAST TOLD, so `set_caption_style` can be called from the
+    // frame loop. A pack is swappable at RUNTIME, so the caption has to follow a
+    // theme change, and the alternatives to re-applying every frame are all
+    // worse: a caller that remembers to re-apply is a caller that will forget,
+    // and a style-revision test here would put a second copy of the invalidation
+    // rule in a module that knows nothing about styles. Comparing four words is
+    // cheaper than either, and it is what makes a per-frame call free.
+    //
+    // COLORREFs rather than Colors: that is the form actually handed over, so
+    // two fills that differ only below the rounding to a byte compare EQUAL,
+    // which is the correct answer to "would this call change anything".
+    u32 capFill;
+    u32 capText;
+    u32 capBorder;
+    u8 capCorner;
+    bool capApplied;   // has anything been handed over yet
+    bool capOk;        // did DWM accept the colours (false below Win11 22000)
+};
+
+// --- the GL share group -------------------------------------------------------
+//
+// EVERY WINDOW HAS ITS OWN GL CONTEXT, and a GL object belongs to the context
+// that created it, so a second window would otherwise need its own copy of the
+// quad program, the vertex buffer, the white pixel and -- the one that actually
+// costs something -- every glyph atlas and image the UI has uploaded.
+// wglShareLists puts each new context into the first one's group instead, and
+// then one upload serves every window.
+//
+// WHAT SHARING DOES NOT COVER IS CONTAINER OBJECTS. Buffers, textures, programs
+// and renderbuffers are shared; VERTEX ARRAY OBJECTS, framebuffers and program
+// pipelines are NOT, per the GL spec. So each context builds its own VAO over the
+// shared buffer, and a VAO name is meaningful only in the context that made it --
+// which is why `close` makes its own context current before deleting anything.
+// Both halves of that are invisible with one window and wrong with two.
+// Registered lazily by the first `open` and never unregistered: the class outlives
+// individual windows, and there is nothing to gain by taking it down.
+bool _glk_classRegistered = false;
+
+// DPI awareness, declared once per process by the first `open`.
+//
+// WITHOUT IT WINDOWS LIES TO US AND THEN STRETCHES THE RESULT. A DPI-unaware
+// process is told the desktop is smaller than it is (measured on a 200% display:
+// physical height 1800, reported 900, reported DPI 96), renders at that smaller
+// size, and the compositor bitmap-scales the output up to fill the real window.
+// Text comes out soft and oversized and every colour is bilinear-blended with its
+// neighbour -- the frame looks washed out, and nothing in the frame is wrong.
+//
+// THE GOLDEN SHOTS CANNOT SEE THIS. A shot is `glReadPixels` of our own
+// framebuffer at our own size, so it is identical either way; the fault lives
+// entirely in what the compositor does with that buffer afterwards. Only a person
+// looking at the window can catch it.
+//
+// Nothing else declares it for us. A library like raylib makes the process
+// DPI-aware as a side effect (its DLL imports SetProcessDPIAware,
+// SetProcessDpiAwareness, SetProcessDpiAwarenessContext and GetDpiForWindow);
+// this kit has no such dependency, so the call is load-bearing here.
+bool _glk_dpiDeclared = false;
+
+// PER_MONITOR_AWARE_V2 is the pseudo-handle -4. V2 rather than the original
+// per-monitor context because it is the one that also scales the non-client area
+// and dialogs, and it is what a window that will be dragged between monitors of
+// different scale needs.
+const i64 _DPI_PER_MONITOR_AWARE_V2 = 0 - 4;
+
+function _glk_declare_dpi() -> void {
+    if (_glk_dpiDeclared) { return; }
+    _glk_dpiDeclared = true;
+    // The modern call first; it is per-monitor and it is what a multi-window kit
+    // wants. It fails on Windows older than 1703, where the argument-less call is
+    // the whole story -- so the fallback is not belt-and-braces, it is the older
+    // platform's only answer.
+    if (SetProcessDpiAwarenessContext(_DPI_PER_MONITOR_AWARE_V2) != 0) { return; }
+    SetProcessDPIAware();
+}
+
+// --- where the pointer is, across windows ------------------------------------
+//
+// A DRAG THAT LEAVES ITS WINDOW is the one gesture that cannot be answered from
+// inside a window procedure. Win32 delivers mouse messages to the window under
+// the cursor, so the source window stops hearing about a drag the moment it
+// crosses out -- and "the pointer is over no window of mine" is precisely the
+// condition that turns a tab drag into a new window. So the kit asks the OS
+// directly instead of accumulating it from messages.
+//
+// The kit can answer whether a handle is ITS OWN, which nothing outside could:
+// `_glk_states` already holds every live window's handle, because that is the
+// slot's live marker.
+
+// x in the low half, y in the high half -- the layout Win64 gives a POINT passed
+// by value. TRUNCATED TO 32 BITS FIRST, and that is the whole reason this is a
+// function: a negative coordinate is ordinary (a monitor to the left of the
+// primary one has negative x), and shifting a sign-extended negative into the
+// high half overwrites it.
+function _glk_pack_point(i32 x, i32 y) -> u64 {
+    return u32(x) | (u64(u32(y)) << u64(32));
+}
+
+// The top-level window at a SCREEN point, or no window. NOT necessarily one of
+// ours -- the desktop and every other application answer here too, which is the
+// point: pair it with `is_kit_window` to tell "dropped on my other window" from
+// "dropped outside the application entirely".
+export function window_at(i32 sx, i32 sy) -> Hwnd {
+    Hwnd h = WindowFromPoint(_glk_pack_point(sx, sy));
+    if (is_null(h)) { return h; }
+    return GetAncestor(h, _GA_ROOT);
+}
+
+// Is this handle a window this kit opened and still holds? Only the kit can
+// answer it: `_glk_states` holds every live handle, because that is a slot's live
+// marker.
+export function is_kit_window(Hwnd h) -> bool {
+    if (is_null(h)) { return false; }
+    for 0..len(_glk_states) : i {
+        if (at(_glk_states, i).hwnd == h) { return true; }
+    }
+    return false;
+}
+
+// Is the cursor over ANY window this kit owns? The question a drop asks: false
+// means the drag ended on the desktop or over another application, which is what
+// a detach gesture treats as "make this a window of its own".
+export function cursor_over_any(Window* w) -> bool {
+    Win32Point p;
+    if (GetCursorPos(&p) == 0) { return false; }
+    return is_kit_window(window_at(p.x, p.y));
+}
+
+// Is the cursor over THIS window specifically? What a reattach asks of each
+// candidate.
+export function cursor_over(Window* w) -> bool {
+    if (is_null(w.hwnd)) { return false; }
+    Win32Point p;
+    if (GetCursorPos(&p) == 0) { return false; }
+    return window_at(p.x, p.y) == w.hwnd;
+}
+
+// The cursor in THIS window's client coordinates, whether or not it is the window
+// under the cursor -- which is the point: a drop test converts one screen position
+// into each candidate window's own frame, and a window that is not under the
+// cursor simply reports a position outside its own bounds.
+//
+// Two entry points rather than one returning a pair, because the kit exports no
+// integer point type and claiming the name `Point` for one would take that word
+// from every program that imports this.
+export function cursor_client_x(Window* w) -> i32 {
+    Win32Point p;
+    if (GetCursorPos(&p) == 0) { return 0; }
+    if (!is_null(w.hwnd)) { ScreenToClient(w.hwnd, &p); }
+    return p.x;
+}
+
+export function cursor_client_y(Window* w) -> i32 {
+    Win32Point p;
+    if (GetCursorPos(&p) == 0) { return 0; }
+    if (!is_null(w.hwnd)) { ScreenToClient(w.hwnd, &p); }
+    return p.y;
+}
+
+// Point every following GL call at this window. One window never needs it, since
+// `open` leaves its context current; two windows do, because this is what decides
+// which framebuffer a draw lands in. A two-window loop calls it once per window
+// per frame, before drawing that window.
+export function make_current(Window* w) -> bool {
+    if (is_null(w.hdc) || is_null(w.hglrc)) { return false; }
+    if (wglMakeCurrent(w.hdc, w.hglrc) == 0) { return false; }
+    _glk_windowFbo = w.fbo;
+    return true;
+}
+
+// The first message carrying CREATESTRUCT, and so the only chance to pick the
+// state pointer out of it.
+const u32 _WM_NCCREATE      = 0x0081;
+const u32 _WM_SIZE          = 0x0005;
+const u32 _WM_GETMINMAXINFO = 0x0024;
+const u32 _WM_KILLFOCUS     = 0x0008;
+const u32 _WM_KEYDOWN       = 0x0100;
+const u32 _WM_KEYUP         = 0x0101;
+const u32 _WM_SYSKEYDOWN    = 0x0104;
+const u32 _WM_SYSKEYUP      = 0x0105;
+const u32 _WM_CHAR          = 0x0102;
+const u32 _WM_MOUSEMOVE     = 0x0200;
+const u32 _WM_LBUTTONDOWN   = 0x0201;
+const u32 _WM_LBUTTONUP     = 0x0202;
+const u32 _WM_RBUTTONDOWN   = 0x0204;
+const u32 _WM_RBUTTONUP     = 0x0205;
+const u32 _WM_MBUTTONDOWN   = 0x0207;
+const u32 _WM_MBUTTONUP     = 0x0208;
+const u32 _WM_MOUSEWHEEL    = 0x020A;
+// The HORIZONTAL wheel. Sent by a tilt wheel and, far more commonly, by a
+// two-finger sideways slide on a precision touchpad -- which is how anyone on a
+// laptop expects to scroll sideways.
+const u32 _WM_MOUSEHWHEEL   = 0x020E;
+
+// --- the app's message handlers -------------------------------------------------
+
+// THE MESSAGES THIS KIT ANSWERS ITSELF, and therefore the ones a registered
+// handler could never see: the procedure below returns from each of them before
+// the table is consulted.
+//
+// REGISTERING ONE OF THESE IS REFUSED RATHER THAN ACCEPTED-AND-IGNORED. A
+// handler silently never firing is the worst available outcome -- the app's
+// author has written correct code, installed it correctly, and gets nothing, with
+// no line to look at. `add_handler` answering false at the moment of the mistake
+// names it.
+//
+// WM_SYSKEYDOWN AND WM_SYSKEYUP ARE DELIBERATELY ABSENT from this list even
+// though the procedure touches them. It records the key and then FALLS THROUGH
+// (the system menu stops working otherwise), so a handler for them does fire,
+// after the kit's own bookkeeping. The line is "can this handler ever run", not
+// "does the kit look at this message" -- and that is the line an app can verify,
+// because it is the one it experiences.
+export function handler_reserved(u32 msg) -> bool {
+    if (msg == _WM_NCCREATE || msg == _WM_CLOSE || msg == _WM_DESTROY) { return true; }
+    if (msg == _WM_SIZE || msg == _WM_GETMINMAXINFO || msg == _WM_KILLFOCUS) { return true; }
+    if (msg == _WM_KEYDOWN || msg == _WM_KEYUP || msg == _WM_CHAR) { return true; }
+    if (msg == _WM_MOUSEMOVE || msg == _WM_MOUSEWHEEL || msg == _WM_MOUSEHWHEEL) { return true; }
+    if (msg == _WM_LBUTTONDOWN || msg == _WM_LBUTTONUP) { return true; }
+    if (msg == _WM_RBUTTONDOWN || msg == _WM_RBUTTONUP) { return true; }
+    if (msg == _WM_MBUTTONDOWN || msg == _WM_MBUTTONUP) { return true; }
+    return false;
+}
+
+// Install a handler for one message on ONE window. Per window rather than per
+// class, matching where the rest of this state lives: two windows of the same
+// app can want different frames, and a class-wide table would make the second
+// window's registration silently change the first.
+//
+// A SECOND REGISTRATION FOR THE SAME MESSAGE REPLACES THE FIRST, which is what
+// `set` on a map means everywhere else and the only answer that lets a caller
+// re-register without first asking whether it had.
+//
+// ONE TIMING TRAP, and it is the one a custom frame will hit: handlers can only
+// be installed after `open` returns, so the WM_NCCALCSIZE and WM_NCCREATE sent
+// from INSIDE CreateWindowExW are already gone. A frame that needs the non-client
+// area recomputed must ask for it -- SetWindowPos with SWP_FRAMECHANGED, exactly
+// as `resizable` does after changing the style bits.
+export function add_handler(Window* w, u32 msg, MsgHandler h) -> bool {
+    if (w.input ==@ null) { return false; }
+    if (handler_reserved(msg)) { return false; }
+    set(w.input.handlers, msg, h);
+    return true;
+}
+
+// Answers whether there was one to remove, so a caller can tell "gone" from
+// "was never there" -- the same reason `remove` on the map does.
+export function remove_handler(Window* w, u32 msg) -> bool {
+    if (w.input ==@ null) { return false; }
+    return remove(w.input.handlers, msg);
+}
+
+export function has_handler(Window* w, u32 msg) -> bool {
+    if (w.input ==@ null) { return false; }
+    return contains(w.input.handlers, msg);
+}
+
+// Ask Win32 to recompute the non-client area, which is the OTHER half of the
+// timing trap on `add_handler` and useless without it: WM_NCCALCSIZE is sent
+// from inside CreateWindowExW, before any handler can be registered, so a
+// custom frame registered afterwards is never asked to lay itself out and simply
+// does not appear. Nothing about that failure points at the missing request.
+//
+// The same SWP_FRAMECHANGED `resizable` relies on after changing style bits, with
+// NOSIZE and NOMOVE so this asks ONLY for the recompute: a window that has
+// already been positioned by the user must not jump because its frame was
+// re-evaluated.
+export function refresh_frame(Window* w) -> void {
+    if (is_null(w.hwnd)) { return; }
+    SetWindowPos(w.hwnd, Hwnd(), 0, 0, 0, 0,
+                 _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_FRAMECHANGED);
+}
+
+// Ask this window to close, as if the user had.
+//
+// THE SAME FLAG WM_CLOSE SETS, deliberately: a programmatic quit and a clicked
+// one then take one path, and `should_close` is the single exit test. An app
+// that tracked its own `running` bool instead would have two, and the two
+// disagree the moment a window is closed by the system.
+export function request_close(Window* w) -> void {
+    if (w.input ==@ null) { return; }
+    w.input.quit = true;
+}
+
+// THE WINDOW PROCEDURE, IN PHORM. Win32 calls it from inside DispatchMessageW,
+// so it has to be reachable as a C callback with the platform ABI.
+//
+// SYSKEYDOWN/SYSKEYUP are handled alongside the ordinary ones because Alt and F10
+// arrive only as those, and the kit needs Alt as a modifier. They are still
+// passed on to DefWindowProcW afterwards, or the system menu stops working.
+function _glk_wndproc(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64 {
+    // WM_NCCREATE IS WHERE A WINDOW LEARNS WHICH STATE BLOCK IS ITS OWN. Win32
+    // hands CreateWindowExW's last argument back here inside CREATESTRUCT, and
+    // this is the earliest message that carries it, so parking it in
+    // GWLP_USERDATA now is what makes every later message able to find it.
+    //
+    // The store goes out as an integer because that is the direction the language
+    // permits (see the note on the two entry points); GetWindowLongPtrW is
+    // declared to return the pointer, so nothing has to cast back.
+    if (msg == _WM_NCCREATE) {
+        Win32CreateStruct* cs = lp;
+        SetWindowLongPtrW(hWnd, _GWLP_USERDATA, size_t(cs.lpCreateParams));
+        WndProcState* born = cs.lpCreateParams;
+        // The handle is the slot's live marker, and this is the first moment it
+        // is known -- `open` cannot set it, because CreateWindowExW has not
+        // returned yet when this runs.
+        if (born !=@ null) { born.hwnd = hWnd; }
+        // PASSING THIS ON IS NOT OPTIONAL: DefWindowProcW is what creates the
+        // non-client area, and answering 0 to WM_NCCREATE aborts the creation --
+        // CreateWindowExW then returns null with no error worth reading.
+        return DefWindowProcW(hWnd, msg, wp, lp);
+    }
+
+    WndProcState* st = _glk_state(hWnd);
+    // WM_GETMINMAXINFO ARRIVES BEFORE WM_NCCREATE for an overlapped window, so
+    // this is a live path and not merely a guard against the impossible: the
+    // first size negotiation genuinely happens with no state installed. The
+    // system default is the right answer there -- a window that has not been
+    // created yet has no minimum -- which is what DefWindowProcW gives.
+    if (st ==@ null) { return DefWindowProcW(hWnd, msg, wp, lp); }
+
+    if (msg == _WM_CLOSE) { st.quit = true; return 0; }
+    if (msg == _WM_DESTROY) { PostQuitMessage(0); return 0; }
+    if (msg == _WM_SIZE) {
+        st.resized = true;
+        st.sizeStale = true;
+        return 0;
+    }
+
+    // THE MINIMUM IS ENFORCED BY THE OS, not by clamping after the fact. The
+    // alternative -- catching WM_SIZE and calling SetWindowPos back up -- fights
+    // the drag and visibly snaps; this makes the edge simply stop moving.
+    //
+    // The numbers handed over are WINDOW sizes while minW/minH are CLIENT
+    // sizes, so the frame has to be added, exactly as `open` does for the
+    // initial size. Missing that lets the client area go under the requested
+    // minimum by the border and caption.
+    if (msg == _WM_GETMINMAXINFO) {
+        if (st.minW <= 0 && st.minH <= 0) {
+            return DefWindowProcW(hWnd, msg, wp, lp);
+        }
+        Win32Rect frame;
+        frame.left = 0;
+        frame.top = 0;
+        frame.right = st.minW;
+        frame.bottom = st.minH;
+        AdjustWindowRect(&frame, st.style, 0);
+        Win32MinMaxInfo* mmi = lp;
+        mmi.ptMinTrackSize.x = frame.right - frame.left;
+        mmi.ptMinTrackSize.y = frame.bottom - frame.top;
+        return 0;
+    }
+
+    // LOSING FOCUS RELEASES EVERYTHING HELD. The key-up for anything down when
+    // focus leaves is delivered to whoever took it, never to us -- so alt-tabbing
+    // away mid-chord would leave that key "held" forever, and the next thing the
+    // UI does with a modifier reads a phantom. ui_gl already carries a
+    // hand-rolled cache for exactly this on the Alt path; this removes the cause
+    // rather than caching around it.
+    if (msg == _WM_KILLFOCUS) {
+        memset(begin(st.keyDown), 0, _GLK_VK_COUNT);
+        // A BUTTON HELD WHEN FOCUS LEAVES IS REPORTED AS RELEASED, not merely
+        // forgotten. Its WM_*UP goes to whoever took focus, so dropping the held
+        // bit silently would leave a drag that began and never ended -- the
+        // widget stays in its dragging state with nothing left to end it. Same
+        // defect as a latched modifier, and the same fix.
+        for 0..3 : b {
+            if (st.mouseDown[b]) { st.mouseReleased[b] = true; }
+        }
+        memset(begin(st.mouseDown), 0, 8);
+        return 0;
+    }
+
+    if (msg == _WM_KEYDOWN || msg == _WM_SYSKEYDOWN) {
+        int vk = int(wp & u64(255));
+        if (!st.keyDown[vk]) { push(st.keyQueue, vk); }
+        st.keyDown[vk] = true;
+        if (st.exitKey != 0 && vk == st.exitKey) { st.quit = true; }
+        if (msg == _WM_KEYDOWN) { return 0; }
+    } else if (msg == _WM_KEYUP || msg == _WM_SYSKEYUP) {
+        st.keyDown[int(wp & u64(255))] = false;
+        if (msg == _WM_KEYUP) { return 0; }
+    } else if (msg == _WM_CHAR) {
+        push(st.charQueue, int(wp & u64(0xFFFF)));
+        return 0;
+    } else if (msg == _WM_MOUSEMOVE) {
+        // The position is packed into lParam as two SIGNED 16-bit halves, and a
+        // drag off the left or top edge really does deliver negatives -- masking
+        // without sign-extending puts the cursor at 65000 instead of -1.
+        size_t packed = size_t(lp);
+        st.mouseX = i16(packed & size_t(0xFFFF));
+        st.mouseY = i16((packed >> size_t(16)) & size_t(0xFFFF));
+        return 0;
+    } else if (msg == _WM_MOUSEWHEEL) {
+        // The delta is a signed 16-bit value in the HIGH half of wParam, in
+        // multiples of 120 (WHEEL_DELTA).
+        int raw = i16((wp >> u64(16)) & u64(0xFFFF));
+        st.wheel += float(raw) / float(120);
+        return 0;
+    } else if (msg == _WM_MOUSEHWHEEL) {
+        // Same packing as the vertical wheel, and accumulated the same fractional
+        // way -- a precision touchpad sends deltas that are NOT multiples of 120,
+        // so rounding each message to a whole notch would throw away most of a
+        // slow slide and make a fast one jump.
+        //
+        // POSITIVE IS RIGHTWARD, which is Win32's convention here and the opposite
+        // of the vertical wheel's (where positive is away from the user, i.e.
+        // scrolling UP toward earlier content). The two axes genuinely disagree in
+        // the platform, so neither is negated to match the other; the consumer is
+        // told which way is which and that is the end of it.
+        int rawX = i16((wp >> u64(16)) & u64(0xFFFF));
+        st.wheelX += float(rawX) / float(120);
+        return 0;
+    } else if (msg == _WM_LBUTTONDOWN) { _glk_press(st, 0);   return 0; }
+    else if (msg == _WM_LBUTTONUP)     { _glk_release(st, 0); return 0; }
+    else if (msg == _WM_RBUTTONDOWN)   { _glk_press(st, 1);   return 0; }
+    else if (msg == _WM_RBUTTONUP)     { _glk_release(st, 1); return 0; }
+    else if (msg == _WM_MBUTTONDOWN)   { _glk_press(st, 2);   return 0; }
+    else if (msg == _WM_MBUTTONUP)     { _glk_release(st, 2); return 0; }
+
+    // THE APP'S TABLE: after everything the kit answers itself, before the
+    // system default. That order is what makes the kit's own behaviour
+    // unbreakable by an app -- a handler cannot stop `close` from closing or a
+    // keystroke from being recorded -- and `handler_reserved` refuses the
+    // registrations this order would otherwise strand.
+    //
+    // A HANDLER MAY STILL DECLINE. `msg_ignored` is not the same as having no
+    // handler registered: it is a handler that looked and passed, which a custom
+    // frame needs for exactly the messages it handles CONDITIONALLY (a hit test
+    // that claims the caption strip and leaves the rest of the window alone).
+    // Declining falls through to DefWindowProcW like an empty table.
+    MsgHandler h;
+    if (try_get(st.handlers, msg, &h)) {
+        MsgResult r = h(hWnd, msg, wp, lp);
+        if (r.handled) { return r.result; }
+    }
+
+    return DefWindowProcW(hWnd, msg, wp, lp);
+}
+
+// GL entry points come from TWO places, and neither alone is enough: the 1.1
+// core set is exported by opengl32.dll itself, while anything newer is reachable
+// only through wglGetProcAddress and only once a context is current. Measured on
+// Windows 11: opengl32 exports 337 gl* names, exactly the 1.1 set, and none of
+// glCreateShader / glGenBuffers / glGenVertexArrays / glUseProgram. Asking wgl
+// first and falling back is what GLAD and GLEW do for the same reason.
+Hinstance _opengl32;
+
+function _glk_proc(char* name) -> u8* {
+    u8* p = wglGetProcAddress(name);
+    if (p !=@ null) { return p; }
+    if (is_null(_opengl32)) { _opengl32 = LoadLibraryA("opengl32.dll"); }
+    if (is_null(_opengl32)) { return null; }
+    return GetProcAddress(_opengl32, name);
+}
+
+// Open a window with a current GL context and every binding resolved.
+//
+// Returns a window whose `ready` is false if any step failed; the caller checks
+// that rather than receiving a half-built window it cannot tell apart from a
+// good one. Failure reasons go to the diagnostic, since there is no error
+// channel worth inventing before ui_gl needs one.
+// The window owns the OS window, the DC and the GL context, so it releases them
+// on drop; `glk_close` stays public and idempotent for a caller that wants to
+// tear down early. Declare the window BEFORE any texture or shader: destructors
+// run LIFO, so the context outlives the objects that belong to it.
+destructor Window { this.close(); }
+
+// CALLING THIS FROM AN ACTOR NEEDS MORE THAN THE DEFAULT 16 KB FIBER STACK --
+// spawn the actor as `spawn<N>(...)` with a bigger N (256 is a safe starting
+// point). CreateWindowExW below is not an ordinary call that returns: the OS
+// spends its own stack inside it and then dispatches WM_NCCREATE and WM_CREATE
+// back into _glk_wndproc ON THE SAME STACK before the call returns, so the whole
+// window-procedure chain has to fit under whatever the caller has already used.
+// The default 16 KB is sized for ordinary actors and is deliberately NOT raised
+// for this, because driving a Win32 window from an actor is the unusual case and
+// every other actor would pay for it.
+//
+// Getting it wrong does not report cleanly: a fiber-stack overflow can bypass all
+// three of the runtime's detection layers and terminate the process with no crash
+// report and no minidump.
+export function open(string title, int width, int height) -> GlResult<Window> {
+    // BEFORE ANYTHING ELSE, and before any HWND exists: the awareness a process
+    // declares after it has a window does not apply to that window.
+    _glk_declare_dpi();
+
+    Window w;
+    w.width = width;
+    w.height = height;
+
+    // The state block comes FIRST, because CreateWindowExW needs its address:
+    // WM_GETMINMAXINFO and WM_NCCREATE both arrive from inside that call, so a
+    // window whose state was installed afterwards would already have missed
+    // messages. Freshly reset, so nothing is inherited from a closed window that
+    // used this slot before.
+    w.input =@ _glk_new_state();
+
+    Hinstance inst = GetModuleHandleW(null);
+    wstring clsName = "PhormGlKit";
+    wstring wtitle = title;
+
+    // THE CLASS IS REGISTERED ONCE PER PROCESS, NOT ONCE PER WINDOW. Every window
+    // this kit opens wants the identical class -- same procedure, same CS_OWNDC --
+    // and a second RegisterClassExW under a name already taken fails outright with
+    // ERROR_CLASS_ALREADY_EXISTS, so registering per window would fail the second
+    // window's open.
+    //
+    // Every failure below returns the REASON. `w` drops on the way out, and its
+    // destructor releases whatever had been created by then, so a half-built
+    // window is never handed back for the caller to misread as good.
+    if (!_glk_classRegistered) {
+        WndClassExW wc;
+        wc.cbSize = u32(sizeof<WndClassExW>());   // narrowing size_t -> u32
+        // CS_OWNDC: the window keeps its own device context, so ONE dc stays
+        // valid for the life of the context instead of being fetched and released
+        // per frame.
+        wc.style = _CS_OWNDC;
+        // c_callback, NOT a cast. A function_ptr holds a dispatch id rather than
+        // an address, so there is nothing to reinterpret; c_callback hands back
+        // the dispatch entry, which IS a C-callable address under the platform
+        // ABI.
+        wc.lpfnWndProc =@ c_callback(_glk_wndproc);
+        wc.hInstance = inst;
+        wc.lpszClassName =@ data(&clsName);
+        // A CLASS WITH NO CURSOR DOES NOT MEAN "THE DEFAULT ARROW", IT MEANS
+        // "NOBODY SETS THE CURSOR HERE". DefWindowProcW's WM_SETCURSOR arm calls
+        // SetCursor only when the class has one, so with a null hCursor the shape
+        // is simply never reset on entering the client area -- the pointer keeps
+        // whatever the last window to set it chose, and keeps it indefinitely.
+        //
+        // The shapes that stick are the ones something else sets and we then
+        // inherit, mostly acquired on the way in from a frame edge (the resize
+        // arrows) or the wait cursor a slow frame put up; nothing in this kit
+        // calls SetCursor, so the class cursor is what puts it back.
+        wc.hCursor =@ LoadCursorW(Hinstance(), _IDC_ARROW);
+        if (RegisterClassExW(&wc) == 0) {
+            return GlResult<Window>::error(
+                `RegisterClassExW: GetLastError={GetLastError()}`);
+        }
+        _glk_classRegistered = true;
+    }
+
+    // `width`/`height` are the CLIENT size the caller wants to draw into, so the
+    // frame has to be added before asking for a window. Getting this wrong is
+    // not cosmetic: it silently shifts every pixel coordinate by the border and
+    // title-bar height, and a read-back near the bottom edge lands outside the
+    // framebuffer entirely and returns zeros.
+    Win32Rect want;
+    want.left = 0;
+    want.top = 0;
+    want.right = width;
+    want.bottom = height;
+    AdjustWindowRect(&want, w.input.style, 0);
+
+    // THE LAST ARGUMENT IS THE WHOLE PER-WINDOW MECHANISM: Win32 hands it back on
+    // WM_NCCREATE inside CREATESTRUCT, and the procedure parks it where every
+    // later message can find it. Passing null here would make the kit
+    // single-window.
+    w.hwnd = CreateWindowExW(0, data(&clsName), data(&wtitle), w.input.style,
+                             120, 120, want.right - want.left, want.bottom - want.top,
+                             Hwnd(), Hmenu(), inst, w.input);
+    if (is_null(w.hwnd)) {
+        return GlResult<Window>::error(`CreateWindowExW: GetLastError={GetLastError()}`);
+    }
+    // NOT SHOWN HERE. `swap` maps it after the first present; see the style note
+    // in _glk_reset_state. Showing it now would put an unpainted white
+    // rectangle on screen for the whole of startup.
+
+    // Trust the OS over the arithmetic: the actual client area is what every
+    // viewport and pixel coordinate is measured against.
+    _glk_read_client_size(w);
+
+    w.hdc = GetDC(w.hwnd);
+    if (is_null(w.hdc)) { return GlResult<Window>::error(string("GetDC returned null")); }
+
+    PixelFormatDescriptor pfd;
+    pfd.nSize = u16(sizeof<PixelFormatDescriptor>());   // narrowing size_t -> u16
+    pfd.nVersion = 1;
+    pfd.dwFlags = _PFD_DRAW_TO_WINDOW | _PFD_SUPPORT_OPENGL | _PFD_DOUBLEBUFFER;
+    pfd.cColorBits = 32;
+    pfd.cDepthBits = 24;
+    pfd.cStencilBits = 8;
+
+    int fmt = ChoosePixelFormat(w.hdc, &pfd);
+    if (fmt == 0) {
+        return GlResult<Window>::error(string("ChoosePixelFormat found no matching format"));
+    }
+    if (SetPixelFormat(w.hdc, fmt, &pfd) == 0) {
+        return GlResult<Window>::error(string("SetPixelFormat failed"));
+    }
+
+    w.hglrc = wglCreateContext(w.hdc);
+    if (is_null(w.hglrc)) {
+        return GlResult<Window>::error(string("wglCreateContext failed"));
+    }
+
+    // JOIN THE SHARE GROUP BEFORE THE CONTEXT OWNS ANYTHING -- wglShareLists
+    // refuses a context that already holds objects of its own, so this cannot
+    // wait until the renderer has been built.
+    //
+    // The count goes up FIRST, and on every path: from here the context exists,
+    // so `close` will run and decrement, and doing the two in the same breath is
+    // what keeps them balanced when a later step fails and drops the window.
+    ++_glk_shareRefs;
+    if (is_null(_glk_shareRoot)) {
+        _glk_shareRoot = w.hglrc;
+    } else if (wglShareLists(_glk_shareRoot, w.hglrc) == 0) {
+        return GlResult<Window>::error(
+            `wglShareLists: GetLastError={GetLastError()}`);
+    }
+
+    if (wglMakeCurrent(w.hdc, w.hglrc) == 0) {
+        return GlResult<Window>::error(string("wglMakeCurrent failed"));
+    }
+    _glk_windowFbo = w.fbo;
+
+    string rerr;
+    if (!_glk_prepare_gl(&w, &rerr)) {
+        return GlResult<Window>::error(rerr);
+    }
+
+    w.ready = true;
+    return GlResult<Window>::ok(w);
+}
+
+// Pump the message queue. Returns false once the window has been asked to close,
+// so a caller's loop reads `while (glk_poll(&w)) { ... }`.
+//
+// THE PUMP IS PER-THREAD, NOT PER-WINDOW -- PeekMessageW is asked for a null
+// hWnd, which is the whole thread's queue -- so with two windows open ONE call
+// delivers to both, and DispatchMessageW routes each message to the procedure of
+// whichever window it names. Filtering by handle instead would starve every
+// window the caller did not happen to pass, which is why this reads the way it
+// does; the window argument decides only whose close flag is ANSWERED.
+//
+// A RESIZE IS APPLIED HERE, before the caller draws: the window's size, its surface's and
+// the viewport follow the new client area at once. Left to took_resize, a caller that
+// never asks (a game's loop has no layout to redo) kept drawing a maximised window at its
+// opening size in one corner.
+export function poll(Window* w) -> bool {
+    Win32Msg msg;
+    while (PeekMessageW(&msg, Hwnd(), 0, 0, _PM_REMOVE) != 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (w.input.sizeStale) {
+        w.input.sizeStale = false;
+        _glk_read_client_size(w);
+        glViewport(0, 0, w.width, w.height);
+    }
+    return !w.input.quit;
+}
+
+export function should_close(Window* w) -> bool {
+    return w.input.quit;
+}
+
+// --- clipboard ---------------------------------------------------------------
+//
+// UTF-16 both ways, via `wstring`, because CF_UNICODETEXT is the only format
+// worth using -- CF_TEXT loses anything outside the active code page.
+
+// RETRY IMMEDIATELY FIRST, because the clipboard is an exclusive system resource:
+// OpenClipboard fails while any other process holds it, and a clipboard manager, a
+// sync tool or an RDP session doing its own Open/Close means a single attempt can
+// lose that race. Reporting that as "cannot set the clipboard" is wrong -- the
+// operation was never attempted. The common window is one process's Open..Close,
+// microseconds, so immediate retries cover it at no cost.
+//
+// THEN WAIT, BUT ONLY WHEN WAITING CAN WORK. Both failures return
+// ERROR_ACCESS_DENIED, and `GetOpenClipboardWindow()` separates them. A non-null
+// owner means another process is HOLDING it and will let go, so waiting works. Null
+// means the OS refused us for not being the foreground process (a bare probe:
+// `OpenClipboard(NULL)` rc=0, lastError=5, owner NULL) and no amount of waiting
+// changes that. An unconditional sleep is paid in full on every DENIED call, the
+// case that exhausts every attempt by definition: 10 x `sleep_ms(5)` turns a 205ms
+// self-test into 750-2600ms. Gated on a real owner, the sleep is paid only when
+// someone is demonstrably there to wait for; a denial costs the eight free attempts
+// and stops. `clipboard_available` tells a caller which world it is in, and
+// `ClipWrite` tells it which one an attempt met.
+function _open_clipboard(Hwnd hwnd) -> bool {
+    // The common window is one process's Open..Close, microseconds, so immediate
+    // retries cover it without any wait at all.
+    for 0..8 : attempt {
+        if (OpenClipboard(hwnd) != 0) { return true; }
+    }
+    // Still refused. Only now is it worth asking why, and only a real owner earns a
+    // sleep.
+    //
+    // ATTEMPT BEFORE CONCLUDING, ALWAYS. Asking who owns it first and bailing on null
+    // is wrong: a holder that let go during the eight fast attempts leaves the
+    // clipboard FREE and the owner null, which would read as denial and give up on a
+    // clipboard nobody is holding.
+    //
+    // UP TO HALF A SECOND, and only while somebody is demonstrably holding it. 50ms is
+    // not enough: a holder does not keep the clipboard long, but it can be descheduled
+    // while holding it on a saturated machine, which stretches a microsecond window
+    // into tens of milliseconds.
+    //
+    // Bounded because this can run on a UI thread: half a second of a copy not yet
+    // happening is tolerable, an unbounded wait is not, and a copy that silently did
+    // nothing is the worst of the three. Costs nothing when uncontended -- the eight
+    // free attempts above carry that case.
+    for 0..50 : attempt {
+        if (OpenClipboard(hwnd) != 0) { return true; }
+        if (is_null(GetOpenClipboardWindow())) {
+            // Nobody holds it and we still cannot have it: the OS is denying us, and
+            // waiting cannot change that. Unless the holder left in the instant
+            // between the failure and this question -- one more attempt is what
+            // separates those, and it is cheaper than a sleep.
+            return OpenClipboard(hwnd) != 0;
+        }
+        sleep_ms(10);
+    }
+    return false;
+}
+
+// Can this process reach the clipboard AT ALL? Distinguishes "the OS denied us" from
+// "our data was wrong", which matters to more than tests: an app can grey out Paste
+// instead of offering an action that cannot work. A test that cannot acquire the
+// resource must report SKIPPED, not failed: ERROR_ACCESS_DENIED is not a gl_kit defect.
+export function clipboard_available(Window* w) -> bool {
+    if (!_open_clipboard(w.hwnd)) { return false; }
+    CloseClipboard();
+    return true;
+}
+
+// The read, with ACCESS separated from CONTENT. False means the clipboard could not
+// be opened; true means it was read, and an empty `out` then means it was genuinely
+// empty.
+//
+// `clipboard` below conflates those two. A reader that answered both with "" would
+// give a contention failure a data defect's name: a test that probed availability and
+// wrote successfully can still lose the clipboard on the READ to a parallel run, and
+// could then only report the round trip as failing.
+export function clipboard_read(Window* w, string* out) -> bool {
+    *out = "";
+    if (!_open_clipboard(w.hwnd)) { return false; }
+    u8* h = GetClipboardData(_CF_UNICODETEXT);
+    if (h !=@ null) {
+        u16* p = GlobalLock(h);
+        if (p !=@ null) {
+            // Walk to the terminator: the clipboard gives no length.
+            wstring ws;
+            size_t i = 0;
+            while (p[i] != 0) { push(ws.buf, p[i]); ++i; }
+            push(ws.buf, 0);
+            *out = to_string(ws);
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return true;
+}
+
+// The convenience form, for a caller that has nothing different to do about an
+// unreachable clipboard than an empty one -- pasting into a text field, say.
+// Anything that must tell them apart wants `clipboard_read`.
+export function clipboard(Window* w) -> string {
+    string out;
+    clipboard_read(w, &out);
+    return out;
+}
+
+export function clipboard_write(Window* w, string text) -> ClipWrite {
+    wstring ws = text;
+    if (!_open_clipboard(w.hwnd)) { return ClipWrite::unreachable(); }
+    EmptyClipboard();
+    // `len(wstring)` EXCLUDES the terminator, so room for it has to be added and
+    // it has to be written explicitly. GMEM_MOVEABLE memory is NOT zeroed, so
+    // omitting it does not merely truncate -- the receiver reads on into
+    // whatever the allocation happened to contain.
+    size_t units = len(ws);
+    u8* mem = GlobalAlloc(_GMEM_MOVEABLE, (units + 1) * 2);
+    if (mem ==@ null) { CloseClipboard(); return ClipWrite::refused(); }
+    u16* dst = GlobalLock(mem);
+    if (dst ==@ null) { CloseClipboard(); return ClipWrite::refused(); }
+    for 0..units : i { dst[i] = charAt(ws, i); }
+    dst[units] = 0;
+    GlobalUnlock(mem);
+    // On success the CLIPBOARD owns `mem`; freeing it here would be a
+    // double-free, which is why there is no GlobalFree on this path.
+    bool stored = SetClipboardData(_CF_UNICODETEXT, mem) !=@ null;
+    CloseClipboard();
+    return stored ? ClipWrite::ok() : ClipWrite::refused();
+}
+
+// The convenience form, matching `clipboard` beside `clipboard_read`: for a caller
+// whose only choice is whether the copy happened. Anything that must tell an
+// unreachable clipboard from a rejected one wants `clipboard_write`.
+export function set_clipboard(Window* w, string text) -> bool {
+    return clipboard_write(w, text).tag == ClipWrite::ok;
+}
+
+// --- window state ------------------------------------------------------------
+
+export function focused(Window* w) -> bool {
+    return GetForegroundWindow() == w.hwnd;
+}
+
+// ASK FOR THE USER without taking focus: the taskbar button flashes until the window is
+// brought forward (FLASHW_ALL | FLASHW_TIMERNOFG). Nothing when it is already in front --
+// taking focus instead would steal the keys from whatever the user is typing into.
+export function request_attention(Window* w) -> void {
+    if (is_null(w.hwnd) || focused(w)) { return; }
+    Win32FlashInfo fi;
+    fi.cbSize = u32(sizeof<Win32FlashInfo>());
+    fi.hwnd = w.hwnd;
+    fi.flags = u32(3 | 12);
+    fi.count = 0;
+    fi.timeout = 0;
+    FlashWindowEx(&fi);
+}
+
+// BECOME the foreground window. Returns whether the OS granted it.
+//
+// A bare `SetForegroundWindow` is not enough and must not be what this does.
+// Windows enforces a FOREGROUND LOCK: the call is refused from a process that
+// does not already own the foreground and has had no recent user input -- which
+// is the normal situation for anything launched from a script. The refusal is
+// silent (it returns 0 and nothing else happens), and it is INTERMITTENT, because
+// the lock lapses on a timeout: the same script grants focus to some of its runs
+// and not others, differing between runs by nothing but what else the desktop is
+// doing.
+//
+// The documented way through it is to ATTACH TO THE FOREGROUND THREAD'S INPUT
+// QUEUE first. While two threads share an input queue the lock treats them as one
+// application, so the request comes from the process that already owns the
+// foreground and is granted. Detached immediately afterwards: a lasting
+// attachment means this window's message loop stalls whenever the other one does.
+//
+// `SetActiveWindow` as well, because foreground and active are different
+// questions -- which window the OS considers the user's, and which window of THIS
+// thread takes the keys. A window that is foreground but not active receives
+// none, and only the second call fixes that.
+export function take_focus(Window* w) -> bool {
+    Hwnd fg = GetForegroundWindow();
+    if (fg == w.hwnd) { return true; }
+
+    u32 otherTid = 0;
+    if (!is_null(fg)) { otherTid = GetWindowThreadProcessId(fg, null); }
+    u32 selfTid_ = GetCurrentThreadId();
+
+    // `self` is a reserved word, hence the trailing underscore. Attaching a
+    // thread to itself is an error, so a foreground window that is already ours
+    // skips the dance and just asks.
+    bool attached = otherTid != u32(0) && otherTid != selfTid_
+                 && AttachThreadInput(otherTid, selfTid_, 1) != 0;
+
+    BringWindowToTop(w.hwnd);
+    SetActiveWindow(w.hwnd);
+    bool got = SetForegroundWindow(w.hwnd) != 0;
+
+    if (attached) { AttachThreadInput(otherTid, selfTid_, 0); }
+
+    // THE RESULT IS RE-READ, and `got` is deliberately not part of the answer:
+    // `SetForegroundWindow` reports success in cases where it only flashed the
+    // window in the taskbar, so a caller waiting for focus would stop waiting
+    // while still not having it. `focused()` asks the OS the same way; this must
+    // not be able to disagree with it.
+    return GetForegroundWindow() == w.hwnd;
+}
+
+export function handle(Window* w) -> Hwnd { return w.hwnd; }
+
+// Seconds since this was last called. Built on the timer intrinsics rather than
+// QueryPerformanceCounter: the runtime already has a monotonic clock, and one
+// more FFI declaration to re-derive it would be a second source of truth.
+export function frame_time(Window* w) -> float {
+    if (!w.frameTimerStarted) {
+        w.frameTimer = timer_start();
+        w.frameTimerStarted = true;
+        return 0.0;   // no previous frame to measure against
+    }
+    double us = timer_elapsed_us(w.frameTimer);
+    w.frameTimer = timer_start();
+    return float(us / 1000000.0);
+}
+
+// --- frame pacing ------------------------------------------------------------
+//
+// A target frame rate, enforced by sleeping at the end of a frame. Held in the
+// window (see the fields there), and 0 means unlimited.
+//
+// Sleeping is a blunt instrument -- it cannot hit a rate more precisely than the
+// OS timer granularity -- but it is the difference between a UI idling at 60Hz
+// and one spinning a core.
+export function set_target_fps(Window* w, int fps) -> void {
+    w.targetFps = fps;
+    w.pacing = false;
+}
+
+// Call after swap. Named for what it does to the caller, not for what it sets.
+export function pace(Window* w) -> void {
+    if (w.targetFps <= 0) { return; }
+    double budgetUs = 1000000.0 / double(w.targetFps);
+    if (w.pacing) {
+        double spentUs = timer_elapsed_us(w.paceTimer);
+        double leftUs = budgetUs - spentUs;
+        if (leftUs > 1000.0) { sleep_ms(int(leftUs / 1000.0)); }
+    }
+    w.paceTimer = timer_start();
+    w.pacing = true;
+}
+
+// The key that closes the window, or 0 for none. Defaulting this to ESC is a
+// surprise in an app where ESC cancels a dialog, so the default is NONE and a
+// caller opts in.
+//
+// Takes a KIT key code like every other key entry point; 0 disables it. Stored
+// TRANSLATED, because the window procedure compares against the raw platform
+// code it was handed and translating there would be a lookup per keystroke.
+export function set_exit_key(Window* w, int key) -> void {
+    w.input.exitKey = (key == 0) ? 0 : _glk_to_vk(key);
+}
+
+// --- input readers -----------------------------------------------------------
+//
+// The queues are DRAINED BY THE READER, not reset by a frame tick: a caller that
+// polls twice in one frame sees each key once, and a caller that skips a frame
+// does not lose events -- which a queue cleared by the frame swap cannot promise.
+//
+// THE WINDOW PARAMETER IS LOAD-BEARING. Win32 routes keyboard messages to the
+// window with FOCUS, so an unfocused window genuinely observes nothing held: "is
+// this key down" has a different answer per window.
+
+// Takes a KIT key code (KEY_*), not a platform one -- see the translation above.
+export function key_down(Window* w, int key) -> bool {
+    int vk = _glk_to_vk(key);
+    if (vk <= 0 || vk >= _GLK_VK_COUNT) { return false; }
+    // The window argument DECIDES the answer: Win32 delivers keyboard messages
+    // only to the focused window, so an unfocused one observes nothing held.
+    // Without this the parameter would be decoration, and worse, the answer
+    // would be wrong -- see the WM_KILLFOCUS handling for the stuck-key case
+    // this pairs with.
+    if (!w.focused()) { return false; }
+    return w.input.keyDown[vk];
+}
+
+// The next key press as a KIT key code, or 0 when the queue is empty. A key the
+// translation does not name also answers 0 and is DROPPED here rather than
+// handed up as a platform number the caller could not interpret.
+export function next_key(Window* w) -> int {
+    while (len(w.input.keyQueue) > 0) {
+        int vk = w.input.keyQueue[0];
+        erase(w.input.keyQueue, 0);
+        int key = _glk_to_key(vk);
+        if (key != 0) { return key; }
+    }
+    return 0;
+}
+
+// The next typed character as a UTF-16 code unit, or 0 when empty. Separate from
+// next_key because a keystroke and a character are not the same event: Shift+1
+// is one key and the character '!', and dead keys produce characters with no
+// press of their own.
+export function next_char(Window* w) -> int {
+    if (len(w.input.charQueue) == 0) { return 0; }
+    int cp = w.input.charQueue[0];
+    erase(w.input.charQueue, 0);
+    return cp;
+}
+
+export function mouse_x(Window* w) -> int { return w.input.mouseX; }
+export function mouse_y(Window* w) -> int { return w.input.mouseY; }
+
+export function mouse_down(Window* w, int button) -> bool {
+    if (button < 0 || button >= 8) { return false; }
+    return w.input.mouseDown[button];
+}
+
+#endif
+
+// --- key codes -------------------------------------------------------------
+//
+// ON EVERY PLATFORM: the vocabulary and the VK table are pure data, and a consumer
+// names KEY_* whatever surface it runs on. The Win32 arm translates through the
+// table; an X11 arm adds a keysym table beside it.
+//
+// THE KIT SPEAKS ONE KEY VOCABULARY AND TRANSLATES AT THE EDGE: a consumer that
+// had to switch on Win32 virtual-key codes would need a second table for X11, in
+// a module that is supposed to have stopped knowing what platform it is on.
+//
+// The vocabulary is GLFW's numbering -- named keys at 256+, printable keys at
+// their ASCII value. Not for GLFW's sake: it is the one property the consumer's
+// mapping depends on, because it lets punctuation fall through as itself.
+//
+// VK CANNOT BE PASSED THROUGH RAW, and the reason is a silent one. In VK space
+// nothing printable keeps its ASCII value past the letters and digits: `-` is
+// VK_OEM_MINUS (189) while VK 45 is INSERT, and `=` is VK_OEM_PLUS (187). Handing
+// those up would make Ctrl+- and Ctrl+= match nothing while Insert typed a
+// hyphen -- bindings that read as unbound rather than broken.
+const int _VK_BACK = 8;      const int _VK_TAB = 9;
+const int _VK_RETURN = 13;   const int _VK_ESCAPE = 27;
+const int _VK_SPACE = 32;    const int _VK_PRIOR = 33;
+const int _VK_NEXT = 34;     const int _VK_END = 35;
+const int _VK_HOME = 36;     const int _VK_LEFT = 37;
+const int _VK_UP = 38;       const int _VK_RIGHT = 39;
+const int _VK_DOWN = 40;     const int _VK_INSERT = 45;
+const int _VK_DELETE = 46;   const int _VK_LWIN = 91;
+const int _VK_RWIN = 92;     const int _VK_NUMPAD0 = 96;
+const int _VK_MULTIPLY = 106; const int _VK_ADD = 107;
+const int _VK_SUBTRACT = 109; const int _VK_DECIMAL = 110;
+const int _VK_DIVIDE = 111;  const int _VK_F1 = 112;
+const int _VK_LSHIFT = 160;  const int _VK_RSHIFT = 161;
+const int _VK_LCONTROL = 162; const int _VK_RCONTROL = 163;
+const int _VK_LMENU = 164;   const int _VK_RMENU = 165;
+const int _VK_OEM_PLUS = 187; const int _VK_OEM_MINUS = 189;
+// The BRACKETS, by the same argument as `-` and `=` above and for a binding that
+// wants them: `[` is VK_OEM_4 and `]` is VK_OEM_6, neither anywhere near their
+// ASCII values, so without these they reach the consumer as nothing at all.
+// THE WHOLE PRINTABLE PUNCTUATION SET, not the keys some binding happens to want:
+// a missing entry never reports; the binding simply never fires, and reads as
+// unbound rather than broken. Backslash sits BETWEEN the brackets in VK space
+// exactly as it does on the keyboard, so a table with 219 and 221 but not 220
+// looks complete and leaves `Ctrl+\` matching nothing.
+//
+// So the row is complete here. Letters (65..90) and digits (48..57) already keep
+// their ASCII values and need no entry; these eleven are every printable that does
+// not.
+//
+// US LAYOUT, which is what the OEM codes mean: VK_OEM_1 is `;` on a US keyboard and
+// something else on a German one. That limitation comes from the consumer mapping
+// by ASCII value, and a layout-aware path would have to translate through the OS
+// rather than a fixed table.
+const int _VK_OEM_1     = 186;   // ;
+const int _VK_OEM_COMMA = 188;   // ,
+const int _VK_OEM_PERIOD = 190;  // .
+const int _VK_OEM_2     = 191;   // /
+const int _VK_OEM_3     = 192;   // `
+const int _VK_OEM_4     = 219;   // [
+const int _VK_OEM_5     = 220;   // backslash
+const int _VK_OEM_6     = 221;   // ]
+const int _VK_OEM_7     = 222;   // '
+
+// The kit's codes, matching GLFW's KeyboardKey numbering.
+// Printables sit at their ASCII value in this numbering, which is what lets the
+// consumer's map hand punctuation through as itself -- and is why these names are
+// worth having even though the number is guessable.
+export const int KEY_SPACE = 32;
+export const int KEY_APOSTROPHE = 39;
+export const int KEY_COMMA = 44;
+export const int KEY_MINUS = 45;
+export const int KEY_PERIOD = 46;
+export const int KEY_SLASH = 47;
+export const int KEY_SEMICOLON = 59;
+export const int KEY_EQUAL = 61;
+export const int KEY_LEFT_BRACKET = 91;
+export const int KEY_BACKSLASH = 92;
+export const int KEY_RIGHT_BRACKET = 93;
+export const int KEY_GRAVE = 96;
+export const int KEY_ESCAPE = 256;
+export const int KEY_ENTER = 257;
+export const int KEY_TAB = 258;
+export const int KEY_BACKSPACE = 259;
+export const int KEY_INSERT = 260;
+export const int KEY_DELETE = 261;
+export const int KEY_RIGHT = 262;
+export const int KEY_LEFT = 263;
+export const int KEY_DOWN = 264;
+export const int KEY_UP = 265;
+export const int KEY_PAGE_UP = 266;
+export const int KEY_PAGE_DOWN = 267;
+export const int KEY_HOME = 268;
+export const int KEY_END = 269;
+export const int KEY_F1 = 290;
+export const int KEY_KP_0 = 320;
+export const int KEY_KP_DECIMAL = 330;
+export const int KEY_KP_DIVIDE = 331;
+export const int KEY_KP_MULTIPLY = 332;
+export const int KEY_KP_SUBTRACT = 333;
+export const int KEY_KP_ADD = 334;
+export const int KEY_KP_ENTER = 335;
+export const int KEY_LEFT_SHIFT = 340;
+export const int KEY_LEFT_CONTROL = 341;
+export const int KEY_LEFT_ALT = 342;
+export const int KEY_LEFT_SUPER = 343;
+export const int KEY_RIGHT_SHIFT = 344;
+export const int KEY_RIGHT_CONTROL = 345;
+export const int KEY_RIGHT_ALT = 346;
+export const int KEY_RIGHT_SUPER = 347;
+
+// Letters are their ASCII uppercase in this numbering, so A and Z bound the
+// range a chord binding tests; F12 completes the function row; the keypad
+// digits are the half `ui_gl` needs to tell KP_5 from the arrow cluster.
+export const int KEY_A = 65;
+export const int KEY_Z = 90;
+export const int KEY_F12 = 301;
+export const int KEY_KP_1 = 321;
+export const int KEY_KP_2 = 322;
+export const int KEY_KP_3 = 323;
+export const int KEY_KP_4 = 324;
+export const int KEY_KP_5 = 325;
+export const int KEY_KP_6 = 326;
+export const int KEY_KP_7 = 327;
+export const int KEY_KP_8 = 328;
+export const int KEY_KP_9 = 329;
+export const int KEY_KP_EQUAL = 336;
+
+// ONE TABLE, WALKED BOTH WAYS.
+//
+// Two `if`-chains of these same pairs would give a new mapping two places to be
+// written and no way to see that only one of them was: a pair present forward and
+// absent backward reads exactly like a pair present in both, and a VK skipped
+// between its two neighbours reads exactly like a VK that has no mapping. Derived
+// from one array, a pair exists for both directions or for neither.
+//
+// Pairs are (Windows VK, kit key). Letters, digits, the function row and the keypad
+// digits are contiguous in BOTH numberings, so they stay arithmetic ranges in the
+// two functions rather than 60 entries here -- a range that holds is worth more
+// than a table row, and unlike the rows it cannot go half-missing.
+//
+// The punctuation run is in VK order (186..222) so a hole in it is visible as a
+// hole.
+//
+// The 78 is 39 pairs and has to be kept, but neither way of getting it wrong is
+// silent: too many rows is a compile error from the buffer itself ("Too many
+// elements for buffer"), and too few zero-fills a row, which the `#assert` below
+// rejects at compile time.
+const int<78> _VK_KEY_PAIRS = [
+    _VK_SPACE,      KEY_SPACE,
+    _VK_RETURN,     KEY_ENTER,
+    _VK_TAB,        KEY_TAB,
+    _VK_BACK,       KEY_BACKSPACE,
+    _VK_ESCAPE,     KEY_ESCAPE,
+    _VK_INSERT,     KEY_INSERT,
+    _VK_DELETE,     KEY_DELETE,
+    _VK_RIGHT,      KEY_RIGHT,
+    _VK_LEFT,       KEY_LEFT,
+    _VK_DOWN,       KEY_DOWN,
+    _VK_UP,         KEY_UP,
+    _VK_PRIOR,      KEY_PAGE_UP,
+    _VK_NEXT,       KEY_PAGE_DOWN,
+    _VK_HOME,       KEY_HOME,
+    _VK_END,        KEY_END,
+    _VK_DECIMAL,    KEY_KP_DECIMAL,
+    _VK_DIVIDE,     KEY_KP_DIVIDE,
+    _VK_MULTIPLY,   KEY_KP_MULTIPLY,
+    _VK_SUBTRACT,   KEY_KP_SUBTRACT,
+    _VK_ADD,        KEY_KP_ADD,
+    _VK_OEM_1,      KEY_SEMICOLON,
+    _VK_OEM_PLUS,   KEY_EQUAL,
+    _VK_OEM_COMMA,  KEY_COMMA,
+    _VK_OEM_MINUS,  KEY_MINUS,
+    _VK_OEM_PERIOD, KEY_PERIOD,
+    _VK_OEM_2,      KEY_SLASH,
+    _VK_OEM_3,      KEY_GRAVE,
+    _VK_OEM_4,      KEY_LEFT_BRACKET,
+    _VK_OEM_5,      KEY_BACKSLASH,
+    _VK_OEM_6,      KEY_RIGHT_BRACKET,
+    _VK_OEM_7,      KEY_APOSTROPHE,
+    _VK_LSHIFT,     KEY_LEFT_SHIFT,
+    _VK_RSHIFT,     KEY_RIGHT_SHIFT,
+    _VK_LCONTROL,   KEY_LEFT_CONTROL,
+    _VK_RCONTROL,   KEY_RIGHT_CONTROL,
+    _VK_LMENU,      KEY_LEFT_ALT,
+    _VK_RMENU,      KEY_RIGHT_ALT,
+    _VK_LWIN,       KEY_LEFT_SUPER,
+    _VK_RWIN,       KEY_RIGHT_SUPER
+];
+
+// THE VK TRANSLATION, EXPORTED SO IT CAN BE TESTED.
+//
+// It is the layer that silently drops a key when a punctuation VK is missing from
+// the table, and a test of `gl_key_map` cannot see that gap: it starts AFTER this
+// translation.
+//
+// A thin export rather than making the internal public: the wndproc keeps calling
+// the private one, and a test can name the layer that actually fails.
+export function vk_to_key(int vk) -> int { return _glk_to_key(vk); }
+
+// The other direction, exported for the same reason and specifically so a test can
+// assert the ROUND TRIP. Both directions walk one table, so a test that goes out and
+// back is a test of the table itself.
+export function key_to_vk(int key) -> int { return _glk_to_vk(key); }
+
+function _glk_to_key(int vk) -> int {
+    // Letters and digits already agree, which is why they are not in the table.
+    if (vk >= 48 && vk <= 57)  { return vk; }
+    if (vk >= 65 && vk <= 90)  { return vk; }
+    if (vk >= _VK_F1 && vk <= _VK_F1 + 11) { return KEY_F1 + (vk - _VK_F1); }
+    if (vk >= _VK_NUMPAD0 && vk <= _VK_NUMPAD0 + 9) {
+        return KEY_KP_0 + (vk - _VK_NUMPAD0);
+    }
+    size_t n = len(_VK_KEY_PAIRS);
+    for (size_t i = 0; i < n; i += 2) {
+        if (_VK_KEY_PAIRS[i] == vk) { return _VK_KEY_PAIRS[i + 1]; }
+    }
+    return 0;
+}
+
+// The inverse, for asking whether a key the caller NAMED is held. Held state is
+// stored VK-indexed because that is what the window procedure receives, so the
+// question has to be translated rather than the storage.
+function _glk_to_vk(int key) -> int {
+    if (key >= 48 && key <= 57) { return key; }
+    if (key >= 65 && key <= 90) { return key; }
+    if (key >= KEY_F1 && key <= KEY_F1 + 11) { return _VK_F1 + (key - KEY_F1); }
+    if (key >= KEY_KP_0 && key <= KEY_KP_0 + 9) {
+        return _VK_NUMPAD0 + (key - KEY_KP_0);
+    }
+    // The one pair that is not a bijection, and so the one that cannot live in a
+    // table read from both ends: Windows has no separate keypad-Enter VK, so both
+    // Enters answer VK_RETURN while VK_RETURN can only come back as one of them.
+    if (key == KEY_KP_ENTER) { return _VK_RETURN; }
+    size_t n = len(_VK_KEY_PAIRS);
+    for (size_t i = 0; i < n; i += 2) {
+        if (_VK_KEY_PAIRS[i + 1] == key) { return _VK_KEY_PAIRS[i]; }
+    }
+    return 0;
+}
+
+// THE TABLE'S INVARIANTS, CHECKED WHILE THE MODULE COMPILES.
+//
+// One table has three failure modes of its own, every one of them silent. A lookup
+// that finds nothing returns 0, so the key simply never arrives and the binding
+// reads as unbound rather than broken:
+//
+//   - a row zero-filled, because the buffer size outruns the rows;
+//   - a VK or a kit key written in two rows, where the directions then disagree --
+//     each takes its first match and they are not the same pair;
+//   - a row shadowed by one of the arithmetic ranges, which answers first and
+//     leaves the row unreachable.
+//
+// These run through the REAL functions rather than over the data, so what is
+// checked is what a keystroke will actually get. A `const` buffer with a literal
+// initializer is visible to the compile-time interpreter (a global that needs
+// RUNTIME construction is not, which is the usual reason a comptime read comes back
+// empty), so the check needs no second copy of the table to read.
+//
+// At compile time rather than in `ui_gl_uitest` because a hand-written case per key
+// omits the key nobody bound yet. A build that cannot produce a broken table does
+// not depend on anyone remembering to look.
+function _vk_table_round_trips() -> bool {
+    size_t n = len(_VK_KEY_PAIRS);
+    if (n % 2 != 0) { return false; }
+    for (size_t i = 0; i < n; i += 2) {
+        int vk = _VK_KEY_PAIRS[i];
+        int key = _VK_KEY_PAIRS[i + 1];
+        if (vk == 0 || key == 0) { return false; }
+        if (_glk_to_key(vk) != key) { return false; }
+        if (_glk_to_vk(key) != vk) { return false; }
+    }
+    return true;
+}
+
+// Both columns, because a duplicate in either one breaks a different direction.
+function _vk_table_is_injective() -> bool {
+    size_t n = len(_VK_KEY_PAIRS);
+    for (size_t i = 0; i < n; i += 2) {
+        for (size_t j = i + 2; j < n; j += 2) {
+            if (_VK_KEY_PAIRS[i] == _VK_KEY_PAIRS[j]) { return false; }
+            if (_VK_KEY_PAIRS[i + 1] == _VK_KEY_PAIRS[j + 1]) { return false; }
+        }
+    }
+    return true;
+}
+
+// Injectivity is asserted FIRST because a duplicate also breaks the round trip, and
+// whichever check runs first is the message the next person reads. "Two rows share
+// a VK" says where to look; "does not survive the round trip" says only that
+// something is wrong.
+#assert(_vk_table_is_injective(),
+        "gl_kit VK table: a VK or a kit key appears in two rows, so the two directions answer with different pairs");
+#assert(_vk_table_round_trips(),
+        "gl_kit VK table: a row is zero-filled, unreachable behind an arithmetic range, or does not survive the round trip");
+
+#if (PLATFORM == "Windows")
+
+// The TRANSITIONS, consumed by reading, which is what a click is made of: a
+// button that went down since the last ask, and one that came up. `mouse_down`
+// answers a different question -- is it held NOW -- and a drag needs that one.
+//
+// Named `took_` like `took_resize` and for the same reason: reading is what
+// clears it, so two readers of the same edge is a bug the name warns about.
+export function took_press(Window* w, int button) -> bool {
+    if (button < 0 || button >= 8) { return false; }
+    if (!w.input.mousePressed[button]) { return false; }
+    w.input.mousePressed[button] = false;
+    return true;
+}
+
+export function took_release(Window* w, int button) -> bool {
+    if (button < 0 || button >= 8) { return false; }
+    if (!w.input.mouseReleased[button]) { return false; }
+    w.input.mouseReleased[button] = false;
+    return true;
+}
+
+// Accumulated wheel movement in notches, and CONSUMED by reading -- scrolling is
+// a delta, so a reader that does not take it must not see it again next frame.
+export function take_wheel(Window* w) -> float {
+    float v = w.input.wheel;
+    w.input.wheel = 0.0;
+    return v;
+}
+
+// The horizontal axis, consumed on the same terms. Separate from `take_wheel` so a
+// caller that handles only one axis does not silently swallow the other.
+// POSITIVE IS RIGHTWARD; see the WM_MOUSEHWHEEL arm for why that differs from the
+// vertical wheel's sign.
+export function take_wheel_x(Window* w) -> float {
+    float v = w.input.wheelX;
+    w.input.wheelX = 0.0;
+    return v;
+}
+
+// Did the window change size since this was last asked? Also consumed, since the
+// answer drives a one-off reallocation of the render targets. The size itself is
+// already current: poll refreshed it when the resize arrived.
+export function took_resize(Window* w) -> bool {
+    if (!w.input.resized) { return false; }
+    w.input.resized = false;
+    return true;
+}
+
+// The window's size and its surface's, from its client area: the one every viewport and
+// pixel coordinate is measured against.
+function _glk_read_client_size(Window* w) -> void {
+    Win32Rect client;
+    if (GetClientRect(w.hwnd, &client) != 0) {
+        w.width = client.right - client.left;
+        w.height = client.bottom - client.top;
+        // The window IS the surface unless a render_to block is active, and this
+        // has to stay in step or the shader maps pixels against a stale size --
+        // zero on the first frame, the old size after a resize.
+        w.surfaceW = w.width;
+        w.surfaceH = w.height;
+    }
+}
+
+// The smallest CLIENT area the user may drag the window down to. Given in the
+// same units as `open`'s width/height, so a caller never converts; the window
+// procedure adds the frame. Zero or negative on both lifts the limit.
+//
+// A minimum is what stops a layout from being asked to lay out inside 40x12,
+// which is not a case widget code should have to be correct for.
+export function min_size(Window* w, int minW, int minH) -> void {
+    w.input.minW = minW;
+    w.input.minH = minH;
+    if (is_null(w.hwnd)) { return; }
+    // Setting a minimum does not itself resize anything: Win32 applies it at the
+    // next size negotiation, so this asks for one. What it asks for is the
+    // CURRENT size -- the window procedure clamps it up. Measured, because MSDN
+    // does not settle it ("for a window with the WS_OVERLAPPED or WS_THICKFRAME
+    // style", and WS_OVERLAPPED is 0): a programmatic SetWindowPos IS clamped to
+    // ptMinTrackSize, under a fixed frame as well as a resizable one.
+    //
+    // So the client-to-window inflation lives in exactly ONE place, the handler.
+    // Computing the clamped size here as well would be a second copy of it, free
+    // to drift, and would leave the test that watches a window grow unable to
+    // tell a working handler from a dead one.
+    Win32Rect want;
+    want.left = 0;
+    want.top = 0;
+    want.right = w.width;
+    want.bottom = w.height;
+    AdjustWindowRect(&want, w.input.style, 0);
+    SetWindowPos(w.hwnd, Hwnd(), 0, 0, want.right - want.left, want.bottom - want.top,
+                 _SWP_NOMOVE | _SWP_NOZORDER);
+}
+
+// Whether the user may resize the window. Restyling a live window rather than
+// choosing at creation keeps `open` to the three arguments that always matter,
+// and matches how the rest of the kit configures a window (set_target_fps,
+// set_exit_key, min_size) -- Win32 supports the change directly.
+export function resizable(Window* w, bool on) -> void {
+    u32 style = _WS_FIXEDWINDOW;
+    if (on) { style = _WS_OVERLAPPEDWINDOW; }
+    w.input.style = style;
+    if (is_null(w.hwnd)) { return; }
+    // VISIBILITY IS PRESERVED, NEVER ASSERTED. `open` creates the window WITHOUT
+    // _WS_VISIBLE on purpose -- see the comment there -- so that the first thing ever on
+    // screen is a finished frame, and `swap` maps it after the first present.
+    // `ui_gl.gl_open_window` calls this immediately after `open`, so ORing the bit in
+    // here would map the window before a single pixel is drawn, and with no background
+    // brush the compositor shows an undefined rectangle -- white in practice -- for the
+    // entire startup.
+    //
+    // `w.mapped` is the kit's own record of whether `swap` has shown it yet, so it answers
+    // this without reading the style back off the window.
+    u32 visible = w.mapped ? _WS_VISIBLE : u32(0);
+    SetWindowLongPtrW(w.hwnd, _GWL_STYLE, style | visible);
+    // The client area is what the caller cares about and what every pixel
+    // coordinate is measured against, so it is held fixed while the frame around
+    // it changes: re-inflate the CURRENT client size against the new style.
+    // Without this, dropping the resize border silently hands the drawing area a
+    // different size than it had a moment earlier.
+    Win32Rect want;
+    want.left = 0;
+    want.top = 0;
+    want.right = w.width;
+    want.bottom = w.height;
+    AdjustWindowRect(&want, style, 0);
+    // SWP_FRAMECHANGED is the load-bearing flag: without it the new style bits
+    // are set but the frame is never recomputed, so nothing visibly changes until
+    // something else happens to invalidate it.
+    SetWindowPos(w.hwnd, Hwnd(), 0, 0, want.right - want.left, want.bottom - want.top,
+                 _SWP_NOMOVE | _SWP_NOZORDER | _SWP_FRAMECHANGED);
+}
+
+// --- the caption ---------------------------------------------------------------
+
+// One channel, 0..1 float to 0..255 byte, CLAMPED. A resolved colour arrives as
+// a float and nothing upstream promises the range: a pack can write anything, and
+// an unclamped 1.2 wraps to a dark red rather than staying white.
+function _glk_channel(float v) -> u32 {
+    i32 b = i32(v * 255.0 + 0.5);
+    if (b < 0) { b = 0; }
+    if (b > 255) { b = 255; }
+    return b;
+}
+
+// COLORREF IS 0x00BBGGRR -- the reverse of the 0xRRGGBBAA every other colour in
+// this file is written in, and the high byte must be zero rather than an alpha.
+// That is a real trap, which is why it is a named function rather than the same
+// expression spelled out at three call sites.
+function _glk_colorref(Color c) -> u32 {
+    return _glk_channel(c.r) | (_glk_channel(c.g) << 8) | (_glk_channel(c.b) << 16);
+}
+
+// Rec. 709 luma, the same weighting a display uses, because the question is
+// whether a PERSON reads this fill as dark rather than whether its channels
+// average low: a saturated green at 0.5 is bright and a saturated blue at 0.5 is
+// not, and a flat mean says they are the same.
+function _glk_is_dark(Color c) -> bool {
+    double y = c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
+    return y < 0.5;
+}
+
+function _glk_corner_pref(CaptionCorner c) -> u32 {
+    switch (c) {
+        case CaptionCorner::System:     return _DWMWCP_DEFAULT;
+        case CaptionCorner::Square:     return _DWMWCP_DONOTROUND;
+        case CaptionCorner::Round:      return _DWMWCP_ROUND;
+        case CaptionCorner::RoundSmall: return _DWMWCP_ROUNDSMALL;
+    }
+    return _DWMWCP_DEFAULT;
+}
+
+// Colour the system title bar, the window border and the corners.
+//
+// SAFE TO CALL EVERY FRAME. It compares against what DWM was last told and
+// returns early when nothing changed, which is what lets a caller put it beside
+// its present call and get a caption that follows a runtime pack swap with no
+// invalidation logic of its own. See the cache fields on `Window`.
+//
+// A REFUSAL IS A NORMAL OUTCOME, NOT A DIAGNOSTIC. The four colour and corner
+// attributes need Windows 11 build 22000 or later; on Windows 10 DWM returns
+// E_INVALIDARG and the window keeps the system's own caption: it degrades rather
+// than fails, so nothing here prints or panics. The bool is reported instead, for
+// a caller that wants to know whether the theme reached the frame, and it comes
+// from the CAPTION COLOUR specifically: the four stand or fall together on
+// the OS build, so one of them is the whole answer and testing all four would
+// just be the same fact counted four times.
+export function set_caption_style(Window* w, CaptionStyle s) -> bool {
+    // BEFORE THE CACHE IS WRITTEN. A window with no handle yet has been told
+    // nothing, and recording these values as applied would make the real call --
+    // the one after the HWND exists -- look like a repeat and skip.
+    if (is_null(w.hwnd)) { return false; }
+
+    u32 fill = _glk_colorref(s.fill);
+    u32 text = _glk_colorref(s.text);
+    u32 border = _glk_colorref(s.border);
+    u32 pref = _glk_corner_pref(s.corner);
+    u8 corner = u8(pref);
+
+    if (w.capApplied && w.capFill == fill && w.capText == text
+        && w.capBorder == border && w.capCorner == corner) {
+        return w.capOk;
+    }
+    w.capFill = fill;
+    w.capText = text;
+    w.capBorder = border;
+    w.capCorner = corner;
+    w.capApplied = true;
+
+    // DARK MODE FIRST, because it decides what the minimise, maximise and close
+    // glyphs are drawn in, and those are drawn over the fill set below. Derived
+    // rather than asked for: see CaptionStyle.
+    i32 dark = 0;
+    if (_glk_is_dark(s.fill)) { dark = 1; }
+    DwmSetWindowAttribute(w.hwnd, _DWMWA_USE_IMMERSIVE_DARK_MODE,
+                          &dark, u32(sizeof<i32>()));
+
+    i32 hr = DwmSetWindowAttribute(w.hwnd, _DWMWA_CAPTION_COLOR,
+                                   &fill, u32(sizeof<u32>()));
+    DwmSetWindowAttribute(w.hwnd, _DWMWA_TEXT_COLOR, &text, u32(sizeof<u32>()));
+    DwmSetWindowAttribute(w.hwnd, _DWMWA_BORDER_COLOR, &border, u32(sizeof<u32>()));
+    DwmSetWindowAttribute(w.hwnd, _DWMWA_WINDOW_CORNER_PREFERENCE,
+                          &pref, u32(sizeof<u32>()));
+
+    w.capOk = (hr == 0);
+    return w.capOk;
+}
+
+// Present the frame. Named for what it does -- the buffer swap is the whole of
+// it, there is no batch to flush.
+export function swap(Window* w) -> void {
+    SwapBuffers(w.hdc);
+    // MAP IT ONLY NOW, and only once. The window is created hidden precisely so
+    // that the first thing on screen is a drawn frame rather than whatever was in
+    // the framebuffer; showing it AFTER the swap is what makes that true, because
+    // the back buffer has already become the front one by this point.
+    if (!w.mapped) {
+        ShowWindow(w.hwnd, w.showMaximized ? _SW_SHOWMAXIMIZED : _SW_SHOW);
+        w.mapped = true;
+    }
+}
+
+// Where the window sits, to be put back there next time: its RESTORED rect in screen
+// pixels -- what it returns to from maximized -- and whether it is maximized now. Win32's
+// placement rather than its current rect, because a maximized window's rect is the
+// monitor's, and restoring that would make a maximized window that cannot un-maximize.
+export function placement(Window* w) -> Placement {
+    Placement p;
+    if (is_null(w.hwnd)) { return p; }
+    Win32Placement wp;
+    wp.length = u32(sizeof<Win32Placement>());
+    if (GetWindowPlacement(w.hwnd, &wp) == 0) { return p; }
+    p.ok = true;
+    p.x = wp.normal.left;
+    p.y = wp.normal.top;
+    p.w = int(wp.normal.right - wp.normal.left);
+    p.h = int(wp.normal.bottom - wp.normal.top);
+    p.maximized = wp.showCmd == u32(_SW_SHOWMAXIMIZED);
+    return p;
+}
+
+// Put the window where `p` says. Before its first frame the window stays hidden and is
+// shown maximized by that frame when `p` says so, so it never appears in the wrong place.
+export function set_placement(Window* w, Placement p) -> bool {
+    if (is_null(w.hwnd) || p.w <= 0 || p.h <= 0) { return false; }
+    Win32Placement wp;
+    wp.length = u32(sizeof<Win32Placement>());
+    wp.normal.left = p.x;
+    wp.normal.top = p.y;
+    wp.normal.right = i32(p.x + p.w);
+    wp.normal.bottom = i32(p.y + p.h);
+    if (w.mapped) {
+        wp.showCmd = u32(p.maximized ? _SW_SHOWMAXIMIZED : _SW_SHOWNORMAL);
+    } else {
+        wp.showCmd = _SW_HIDE;
+        w.showMaximized = p.maximized;
+    }
+    return SetWindowPlacement(w.hwnd, &wp) != 0;
+}
+
+export function close(Window* w) -> void {
+    // GL objects go first, while a context is current (`_glk_release_renderer`).
+    // AND THE CONTEXT HAS TO BE THIS WINDOW'S. With two windows open, whichever
+    // was drawn last is the current one, and a VAO name means nothing outside the
+    // context that created it -- deleting "1" with a sibling current destroys the
+    // SIBLING's array object and leaves this one behind. One window can never
+    // show that, so the call is not redundant defensiveness.
+    if (!is_null(w.hglrc) && !is_null(w.hdc)) { wglMakeCurrent(w.hdc, w.hglrc); }
+
+    _glk_release_renderer(w, !is_null(w.hglrc));
+
+    if (!is_null(w.hglrc)) {
+        wglMakeCurrent(Hdc(), Hglrc());
+        wglDeleteContext(w.hglrc);
+        w.hglrc = Hglrc();
+    }
+    if (!is_null(w.hdc) && !is_null(w.hwnd)) {
+        ReleaseDC(w.hwnd, w.hdc);
+        w.hdc = Hdc();
+    }
+    if (!is_null(w.hwnd)) {
+        DestroyWindow(w.hwnd);
+        w.hwnd = Hwnd();
+        // HAND THE SLOT BACK, inside the same guard that owns the window, so only
+        // the Window that actually held it can release it -- a copy that was
+        // moved from has a null handle and must not free a slot still in use.
+        // Clearing the handle IS the release: that field is the live marker the
+        // allocator scans, and the queues are emptied when the slot is reused
+        // rather than here, since a reset needs the fresh path to agree.
+        if (w.input !=@ null) {
+            w.input.hwnd = Hwnd();
+            w.input =@ null;
+        }
+    }
+    w.ready = false;
+}
+
+#else
+
+// The share-group root; see the Windows block.
+u8* _glk_shareRoot = null;
+
+function _glk_forget_share_root() -> void { _glk_shareRoot =@ null; }
+
+// A HEADLESS SURFACE, opt-in with GL_KIT_HEADLESS=1. An EGL SURFACELESS context -- no display, no window, no X server --
+// drawing into an FBO that stands in for the window, so the whole draw path runs
+// and `screenshot` reads it back. What the driver is (llvmpipe for a reproducible
+// golden) is the caller's environment, not decided here.
+//
+// There is no real X11 window here: everything a window manager or a person would supply -- keys, pointer, focus,
+// caption, clipboard -- answers "nothing" below, which is true of a surface nobody
+// can see.
+
+#from "libEGL.so.1" {
+    extern function eglGetPlatformDisplay(u32 platform, u8* nativeDisplay,
+                                          i64* attribs) -> u8*;
+    extern function eglInitialize(u8* dpy, i32* major, i32* minor) -> u32;
+    extern function eglBindAPI(u32 api) -> u32;
+    extern function eglChooseConfig(u8* dpy, i32* attribs, u8** configs, i32 size,
+                                    i32* numConfig) -> u32;
+    extern function eglCreateContext(u8* dpy, u8* config, u8* shareContext,
+                                     i32* attribs) -> u8*;
+    extern function eglMakeCurrent(u8* dpy, u8* draw, u8* read, u8* ctx) -> u32;
+    extern function eglDestroyContext(u8* dpy, u8* ctx) -> u32;
+    extern function eglGetError() -> i32;
+    extern function eglGetProcAddress(char* name) -> u8*;
+}
+
+const u32 _EGL_PLATFORM_SURFACELESS_MESA = 0x31DD;
+const u32 _EGL_OPENGL_API = 0x30A2;
+const i32 _EGL_NONE = 0x3038;
+const i32 _EGL_SURFACE_TYPE = 0x3033;
+const i32 _EGL_RENDERABLE_TYPE = 0x3040;
+const i32 _EGL_OPENGL_BIT = 0x0008;
+const i32 _EGL_CONTEXT_MAJOR_VERSION = 0x3098;
+const i32 _EGL_CONTEXT_MINOR_VERSION = 0x30FB;
+const i32 _EGL_CONTEXT_OPENGL_PROFILE_MASK = 0x30FD;
+const i32 _EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT = 0x0001;
+
+// ONE display per process, initialized by the first `open` and never terminated:
+// every headless window's context lives on it, and there is nothing to gain by
+// taking it down between windows.
+u8* _glk_eglDisplay = null;
+u8* _glk_eglConfig = null;
+
+// Mesa answers eglGetProcAddress for core entry points too, so this one source
+// serves the whole binding set -- the Windows arm needs two.
+function _glk_proc(char* name) -> u8* {
+    return eglGetProcAddress(name);
+}
+
+export struct Window {
+    u8* ctx;          // the EGL context; null once closed
+    int width;
+    int height;
+    bool ready;
+    // THE WINDOW'S FRAMEBUFFER: a surfaceless context has no default one, so this
+    // FBO is what "the window" is. `fbo` repeats `frame.fbo` for the shared code,
+    // which reads `w.fbo` on both platforms.
+    Target frame;
+    u32 fbo;
+    // Set by `request_close`: nothing else can ask a surface nobody can see to
+    // close, so this is the loop's only way out.
+    bool quit;
+    // The renderer's own state, per window because the renderer is instanced
+    // per window. Its GL objects must die BEFORE the context, so `close` releases
+    // them by hand and zeroes the ids -- see the note there.
+    u32 quadVao;
+    u32 quadVbo;
+    Shader quad;      // the one program every draw call goes through
+    Texture white;    // 1x1 opaque white: a solid rect is a textured quad
+    // The surface being drawn INTO, which is the window itself until a
+    // render_to block swaps it. Kept separate from width/height so those always
+    // mean "the window" -- see render_to.
+    int surfaceW;
+    int surfaceH;
+};
+
+destructor Window { this.close(); }
+
+function _glk_headless_requested() -> bool {
+    char* v = getenv("GL_KIT_HEADLESS");
+    return v !=@ null && string(v) == string("1");
+}
+
+function _glk_egl_error(string what) -> string {
+    return `{what}: eglGetError=0x{to_hex(int(eglGetError()))}`;
+}
+
+// The display and its one config, once. Surfaceless: no native display to name,
+// and a config asked for no surface type at all, since nothing is ever presented.
+function _glk_egl_display(string* err) -> bool {
+    if (_glk_eglDisplay !=@ null) { return true; }
+    u8* dpy = eglGetPlatformDisplay(_EGL_PLATFORM_SURFACELESS_MESA, null, null);
+    if (dpy ==@ null) {
+        *err = _glk_egl_error(string("eglGetPlatformDisplay(surfaceless)"));
+        return false;
+    }
+    i32 major = 0;
+    i32 minor = 0;
+    if (eglInitialize(dpy, &major, &minor) == u32(0)) {
+        *err = _glk_egl_error(string("eglInitialize"));
+        return false;
+    }
+    // Desktop GL, the profile the kit's shaders are written against.
+    if (eglBindAPI(_EGL_OPENGL_API) == u32(0)) {
+        *err = _glk_egl_error(string("eglBindAPI(OpenGL)"));
+        return false;
+    }
+    i32<5> cattr = [_EGL_RENDERABLE_TYPE, _EGL_OPENGL_BIT, _EGL_SURFACE_TYPE, 0, _EGL_NONE];
+    u8* cfg = null;
+    i32 n = 0;
+    if (eglChooseConfig(dpy, begin(cattr), &cfg, 1, &n) == u32(0) || n < 1) {
+        *err = _glk_egl_error(string("eglChooseConfig"));
+        return false;
+    }
+    _glk_eglDisplay =@ dpy;
+    _glk_eglConfig =@ cfg;
+    return true;
+}
+
+// `title` is unused: a headless surface has no caption to put it in.
+export function open(string title, int width, int height) -> GlResult<Window> {
+    if (!_glk_headless_requested()) {
+        return GlResult<Window>::error(string(
+            "gl_kit: no X11 window backend yet; set GL_KIT_HEADLESS=1 to render "
+            "offscreen through EGL instead"));
+    }
+    Window w;
+    w.width = width;
+    w.height = height;
+    w.surfaceW = width;
+    w.surfaceH = height;
+
+    string err;
+    if (!_glk_egl_display(&err)) { return GlResult<Window>::error(err); }
+
+    i32<7> xattr = [_EGL_CONTEXT_MAJOR_VERSION, 3, _EGL_CONTEXT_MINOR_VERSION, 3,
+                    _EGL_CONTEXT_OPENGL_PROFILE_MASK, _EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                    _EGL_NONE];
+    // JOINS THE SHARE GROUP AT CREATION -- EGL's share argument is wglShareLists
+    // folded into the constructor. The count goes up with the context, as on
+    // Windows, so `close` always has a matching decrement.
+    w.ctx =@ eglCreateContext(_glk_eglDisplay, _glk_eglConfig, _glk_shareRoot,
+                              begin(xattr));
+    if (w.ctx ==@ null) {
+        return GlResult<Window>::error(_glk_egl_error(string("eglCreateContext(GL 3.3 core)")));
+    }
+    ++_glk_shareRefs;
+    if (_glk_shareRoot ==@ null) { _glk_shareRoot =@ w.ctx; }
+
+    if (eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx) == u32(0)) {
+        return GlResult<Window>::error(_glk_egl_error(string("eglMakeCurrent")));
+    }
+
+    if (!_glk_prepare_gl(&w, &err)) { return GlResult<Window>::error(err); }
+
+    GlResult<Target> fr = target(width, height);
+    if (fr.tag == GlResult<Target>::error) {
+        return GlResult<Window>::error(`headless framebuffer: {fr.error}`);
+    }
+    w.frame = move(fr.ok);
+    w.fbo = w.frame.fbo;
+    _glk_windowFbo = w.fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, w.fbo);
+    glViewport(0, 0, width, height);
+
+    w.ready = true;
+    return GlResult<Window>::ok(w);
+}
+
+// Nothing to pump: no window manager sends a headless surface anything.
+export function poll(Window* w) -> bool { return !w.quit; }
+export function should_close(Window* w) -> bool { return w.quit; }
+export function request_close(Window* w) -> void { w.quit = true; }
+// Nothing to present: the frame is read back from the FBO, not shown.
+export function swap(Window* w) -> void { }
+
+export function make_current(Window* w) -> bool {
+    if (w.ctx ==@ null) { return false; }
+    if (eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx) == u32(0)) { return false; }
+    _glk_windowFbo = w.fbo;
+    return true;
+}
+
+export function close(Window* w) -> void {
+    if (w.ctx ==@ null) { w.ready = false; return; }
+    // THIS window's context, for the same reason as on Windows: a VAO and an FBO
+    // mean nothing outside the context that made them.
+    eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx);
+    // The frame is this window's own and dies with it, before the context does --
+    // its field destructor would run after the context is gone.
+    if (w.frame.fbo != 0) { glDeleteFramebuffers(1, &w.frame.fbo); w.frame.fbo = 0; }
+    if (w.frame.tex.id != 0) { glDeleteTextures(1, &w.frame.tex.id); w.frame.tex.id = 0; }
+    w.fbo = 0;
+    _glk_release_renderer(w, true);
+    eglMakeCurrent(_glk_eglDisplay, null, null, null);
+    eglDestroyContext(_glk_eglDisplay, w.ctx);
+    w.ctx =@ null;
+    w.ready = false;
+}
+
+// EVERY Windows entry point is mirrored, not just the ones drawing needs. The
+// contract this block is keeping is "the consumer compiles unchanged", and it is
+// only as good as its least-covered function: one missing name fails the build
+// just as hard as twenty.
+export function min_size(Window* w, int minW, int minH) -> void { }
+export function resizable(Window* w, bool on) -> void { }
+// No window manager has been asked where anything is, so there is no placement to report
+// or to set: `ok` false and `false` are the answers, not placeholders.
+export function placement(Window* w) -> Placement {
+    Placement p;
+    return p;
+}
+export function set_placement(Window* w, Placement p) -> bool { return false; }
+// `false` is the answer, not a placeholder: no window manager here has been told
+// anything about the caption, so the theme did NOT reach the frame. An X11 window
+// would answer through the freedesktop equivalent, _GTK_FRAME_EXTENTS and the WM's
+// own decoration, and a WM that ignores the hint is the same "asked, refused"
+// outcome the Windows arm reports.
+export function set_caption_style(Window* w, CaptionStyle s) -> bool { return false; }
+// THE HANDLER TABLE IS SHAPED BY WIN32 and mirrored here anyway, because the
+// contract this block keeps is "the consumer compiles unchanged". `false` is
+// again the answer rather than a placeholder: there is no procedure to install
+// into, so nothing was installed, and an app that checks gets told.
+//
+// An X11 arm cannot reuse the mechanism by renaming it. An X11 event is a
+// tagged union delivered by XNextEvent, not a (message, wParam, lParam) triple
+// dispatched by the system, so the equivalent is a table over event TYPES with a
+// different payload -- a sibling of this, not this.
+export function handler_reserved(u32 msg) -> bool { return true; }
+export function add_handler(Window* w, u32 msg, MsgHandler h) -> bool { return false; }
+export function remove_handler(Window* w, u32 msg) -> bool { return false; }
+export function has_handler(Window* w, u32 msg) -> bool { return false; }
+export function refresh_frame(Window* w) -> void { }
+// A HEADLESS SURFACE IS ALWAYS FOCUSED once open: it is the only surface there is,
+// and the only input that exists -- what the app injects itself -- goes to it. Fixed
+// by construction, which is what a golden capture waits on focus FOR: a picture that
+// does not depend on which window won the OS's focus race. A real X11 window maps
+// these to XSetInputFocus plus a _NET_ACTIVE_WINDOW message, which can be refused.
+export function focused(Window* w) -> bool { return w.ready; }
+export function take_focus(Window* w) -> bool { return w.ready; }
+export function request_attention(Window* w) -> void { }
+export function handle(Window* w) -> Hwnd { return Hwnd(); }
+// An X11 window answers these from XQueryPointer, which returns the child window under the
+// pointer and its coordinates in one round trip -- the same question, one call
+// instead of three. `is_kit_window` stays the kit's to answer either way: only the
+// kit knows which windows are its own.
+export function window_at(i32 sx, i32 sy) -> Hwnd { return Hwnd(); }
+export function is_kit_window(Hwnd h) -> bool { return false; }
+export function cursor_over_any(Window* w) -> bool { return false; }
+export function cursor_over(Window* w) -> bool { return false; }
+export function cursor_client_x(Window* w) -> i32 { return 0; }
+export function cursor_client_y(Window* w) -> i32 { return 0; }
+// No clipboard reaches a headless surface: unreachable, never refused.
+export function clipboard_read(Window* w, string* out) -> bool { return false; }
+export function clipboard_write(Window* w, string text) -> ClipWrite {
+    return ClipWrite::unreachable;
+}
+export function clipboard(Window* w) -> string { return string(""); }
+export function set_clipboard(Window* w, string text) -> bool { return false; }
+export function clipboard_available(Window* w) -> bool { return false; }
+export function frame_time(Window* w) -> float { return float(0.0); }
+export function set_target_fps(Window* w, int fps) -> void { }
+export function pace(Window* w) -> void { }
+export function set_exit_key(Window* w, int vk) -> void { }
+
+// The input readers exist here too, answering "nothing happened", so a consumer
+// compiles on Linux and fails at open rather than at every call site.
+export function key_down(Window* w, int vk) -> bool { return false; }
+export function next_key(Window* w) -> int { return 0; }
+export function next_char(Window* w) -> int { return 0; }
+export function mouse_x(Window* w) -> int { return 0; }
+export function mouse_y(Window* w) -> int { return 0; }
+export function mouse_down(Window* w, int button) -> bool { return false; }
+export function took_press(Window* w, int button) -> bool { return false; }
+export function took_release(Window* w, int button) -> bool { return false; }
+export function take_wheel(Window* w) -> float { return float(0.0); }
+export function take_wheel_x(Window* w) -> float { return float(0.0); }
+export function took_resize(Window* w) -> bool { return false; }
+
+#endif
+
+// --- the renderer, on every platform -----------------------------------------
+//
+// Everything a window needs once ITS context is current. How a context is made
+// is platform code; what goes into it is not, so both `open`s call this.
+
+// Bindings resolve only once a context is CURRENT -- the platform's resolver
+// answers null otherwise. A partial load is NOT an error: a driver legitimately
+// lacks some entry points, and an unbound one holds a trap that reports itself if
+// called, rather than a null that would be jumped to.
+function _glk_prepare_gl(Window* w, string* err) -> bool {
+    if (!load_bindings(_glk_proc)) {
+        print("gl_kit: some GL entry points did not resolve (see gl_bindings)");
+    }
+    // Alpha blending is on for the whole surface: every widget the kit draws is
+    // either translucent chrome or an antialiased glyph, so the one case that
+    // would want it off does not exist here.
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    return _glk_init_renderer(w, err);
+}
+
+// ONE fragment shader for every draw call. A solid rectangle is the white 1x1
+// sampled flat; a rounded rectangle is the same with an SDF trimming the corner
+// alpha; a texture is the same with a real sampler and a sub-rect. The
+// alternative is five entry points -- fill, rounded fill, rounded outline,
+// texture, texture sub-rect -- taking different paths and rounding differently
+// from one another.
+const char* _GLK_QUAD_FS =
+    "#version 330 core\n"
+    "in vec2 vUV;\n"
+    "uniform sampler2D uTex;\n"
+    "uniform vec4 uColor;\n"
+    "uniform vec4 uSrc;\n"      // sub-rect in UV space
+    "uniform vec2 uSize;\n"     // destination size in px, for the SDF
+    "uniform float uRadius;\n"  // corner radius in px; 0 = square
+    "uniform float uThick;\n"   // >0 = draw an outline of this width, not a fill
+    // The shape the rect holds (GLK_SHAPE_*): 0 is the rect itself, the path
+    // above; the others fill a shape inscribed in it, which is why they need
+    // no second program and no geometry upload.
+    "uniform float uShape;\n"
+    "uniform float uSides;\n"   // a polygon's sides
+    "uniform float uRot;\n"     // a polygon's first vertex, radians, y down
+    "uniform vec2 uP0;\n"       // a triangle's corners, px from the rect's top-left
+    "uniform vec2 uP1;\n"
+    "uniform vec2 uP2;\n"
+    "out vec4 fragColor;\n"
+    "float sdRound(vec2 p, vec2 b, float r) {\n"
+    "  vec2 q = abs(p) - b + r;\n"
+    "  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+    "}\n"
+    // Distance in px from p to the line a->b, positive on the left of it.
+    "float sdEdge(vec2 p, vec2 a, vec2 b) {\n"
+    "  vec2 e = b - a;\n"
+    "  return (e.x * (p.y - a.y) - e.y * (p.x - a.x)) / length(e);\n"
+    "}\n"
+    // Each shape's signed distance in px from its edge, negative inside. The
+    // rect is inset by the one pixel the antialias needs, so a shape's edge is
+    // where its caller put it rather than shaved by the quad's border.
+    "float sdShape(vec2 p) {\n"
+    "  vec2 ctr = uSize * 0.5;\n"
+    "  vec2 q = p - ctr;\n"
+    "  if (uShape < 1.5) {\n"
+    // An ellipse has no closed-form distance; its implicit function divided by
+    // the function's own screen-space gradient is one in px near the edge, which
+    // is all a one-pixel antialias reads.
+    "    float f = length(q / (ctr - 1.0)) - 1.0;\n"
+    "    return f / max(length(vec2(dFdx(f), dFdy(f))), 1e-6);\n"
+    "  }\n"
+    "  if (uShape < 2.5) {\n"
+    // A regular polygon: fold the angle into the one edge whose normal is
+    // nearest, then that edge is a line at the apothem.
+    "    float seg = 6.28318530718 / uSides;\n"
+    "    float a = atan(q.y, q.x) - uRot - seg * 0.5;\n"
+    "    float r = min(ctr.x, ctr.y) - 1.0;\n"
+    "    return cos(floor(0.5 + a / seg) * seg - a) * length(q) - r * cos(3.14159265359 / uSides);\n"
+    "  }\n"
+    // A triangle: outside any one edge is outside. The winding's sign makes
+    // the left of every edge the inside, whichever order the corners came in.
+    "  float s = sign(sdEdge(uP2, uP0, uP1));\n"
+    "  return -min(min(s * sdEdge(p, uP0, uP1), s * sdEdge(p, uP1, uP2)), s * sdEdge(p, uP2, uP0));\n"
+    "}\n"
+    "void main(){\n"
+    "  vec2 uv = uSrc.xy + vUV * uSrc.zw;\n"
+    "  vec4 c = texture(uTex, uv) * uColor;\n"
+    "  if (uShape > 0.5) {\n"
+    "    c.a *= 1.0 - smoothstep(-1.0, 1.0, sdShape(vUV * uSize));\n"
+    "  } else if (uRadius > 0.0 || uThick > 0.0) {\n"
+    "    vec2 p = (vUV - 0.5) * uSize;\n"
+    "    float d = sdRound(p, uSize * 0.5, uRadius);\n"
+    // AN OUTLINE IS THE FILL'S OWN DISTANCE FIELD FOLDED ABOUT ITS EDGE, which
+    // is why it needs no second shape and no second draw: shifting the field
+    // inward by half the width and taking |d| turns "inside the rect" into
+    // "within half a width of the boundary". The stroke lands INSIDE the rect
+    // (d in [-uThick, 0]), which is how a widget border is specified -- outer
+    // edge ON the box -- and it keeps corners concentric for free, where four
+    // straight segments would leave a notch at each one.
+    "    if (uThick > 0.0) { d = abs(d + uThick * 0.5) - uThick * 0.5; }\n"
+    // One pixel of smoothstep is the antialias; the chrome is drawn at whole
+    // pixels, so a wider band reads as a blurry edge rather than a soft one.
+    "    c.a *= 1.0 - smoothstep(-1.0, 1.0, d);\n"
+    "  }\n"
+    "  fragColor = c;\n"
+    "}\n";
+
+// SPLIT IN TWO BY WHAT SHARING COVERS, not by taste: the program, the vertex
+// buffer and the white pixel are built once for the whole share group, while the
+// VAO is built per context because a VAO is not shareable. A second window that
+// rebuilt the shared half would waste the upload; one that reused the first
+// window's VAO would draw nothing at all.
+function _glk_init_renderer(Window* w, string* err) -> bool {
+    if (_glk_sharedProgram == 0) {
+        GlResult<Shader> sr = shader("", _GLK_QUAD_FS);
+        if (sr.tag == GlResult<Shader>::error) {
+            *err = `quad shader: {sr.error}`;
+            return false;
+        }
+        _glk_sharedProgram = sr.ok.program;
+        // The id is taken out of the handle and the GROUP owns it from here, so
+        // the local Shader must not delete it on the way out of this scope.
+        sr.ok.program = 0;
+
+        // The unit quad: two triangles, position only. The vertex shader scales
+        // it into the destination rect, so ONE buffer serves every draw and
+        // nothing is uploaded per frame.
+        float<12> verts = [
+            float(0.0), float(0.0),
+            float(1.0), float(0.0),
+            float(1.0), float(1.0),
+            float(0.0), float(0.0),
+            float(1.0), float(1.0),
+            float(0.0), float(1.0)
+        ];
+        glGenBuffers(1, &_glk_sharedVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, _glk_sharedVbo);
+        glBufferData(GL_ARRAY_BUFFER, 48, begin(verts), GL_STATIC_DRAW);
+
+        u8<4> px = [255, 255, 255, 255];
+        Texture wt = texture(begin(px), 1, 1, 4);
+        _glk_sharedWhite = wt.id;
+        wt.id = 0;   // same handover as the program above
+    }
+
+    // The shared ids are copied into the window rather than read from the globals
+    // at every draw, so the draw path stays exactly what it was with one window.
+    // These are BORROWS: `close` zeroes them unless it is the last one out, which
+    // leaves the field destructors correctly inert.
+    w.quad.program = _glk_sharedProgram;
+    w.quad.ready = true;
+    w.quadVbo = _glk_sharedVbo;
+    w.white.id = _glk_sharedWhite;
+    w.white.width = 1;
+    w.white.height = 1;
+
+    // THIS window's VAO, over the shared buffer. Not shareable, so every context
+    // makes its own; the attribute layout it records is the same either way.
+    glGenVertexArrays(1, &w.quadVao);
+    glBindVertexArray(w.quadVao);
+    glBindBuffer(GL_ARRAY_BUFFER, w.quadVbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 8, null);
+    glBindVertexArray(0);
+    return true;
+}
+
+// The renderer half of `close`, with the window's OWN context current. `member`
+// says whether this window's context joined the share group -- only then does it
+// hold a count to give back.
+//
+// GL OBJECTS BEFORE THE CONTEXT. Field destructors run after `close`, by which
+// time the context is gone and their glDelete* calls would land nowhere, so the
+// ids are released here and zeroed, leaving those destructors correctly inert.
+function _glk_release_renderer(Window* w, bool member) -> void {
+    // Never shared, so always this window's to delete.
+    if (w.quadVao != 0) { glDeleteVertexArrays(1, &w.quadVao); w.quadVao = 0; }
+
+    if (member) {
+        // LAST ONE OUT DELETES THE SHARED OBJECTS. They belong to the group, not
+        // to the window that created them, and GL keeps them alive while any
+        // member context remains -- so a window closing while a sibling is still
+        // open must let go of the ids without deleting them.
+        --_glk_shareRefs;
+        if (_glk_shareRefs <= 0) {
+            if (_glk_sharedVbo != 0) {
+                glDeleteBuffers(1, &_glk_sharedVbo);
+                _glk_sharedVbo = 0;
+            }
+            if (_glk_sharedProgram != 0) {
+                glDeleteProgram(_glk_sharedProgram);
+                _glk_sharedProgram = 0;
+            }
+            if (_glk_sharedWhite != 0) {
+                glDeleteTextures(1, &_glk_sharedWhite);
+                _glk_sharedWhite = 0;
+            }
+            // The group is gone, so a later `open` founds a fresh one rather than
+            // sharing with a context that no longer exists.
+            _glk_forget_share_root();
+            _glk_shareRefs = 0;
+        }
+    }
+    // Let go of the borrowed ids either way: they were never this window's to
+    // free, and zeroing is what keeps the field destructors inert.
+    w.quadVbo = 0;
+    w.quad.program = 0;
+    w.white.id = 0;
+}
+
+// --- frame -------------------------------------------------------------------
+//
+// Platform-independent: these are GL, and gl_bindings is the same on both.
+
+export function viewport(int x, int y, int width, int height) -> void {
+    glViewport(x, y, width, height);
+}
+
+export function clear(float r, float g, float b, float a) -> void {
+    glClearColor(r, g, b, a);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+export function clear(Color c) -> void {
+    glClearColor(c.r, c.g, c.b, c.a);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+// Color + depth (ortho mesh passes). Window PFDs already request a depth buffer.
+export function clear(Color c, bool depth) -> void {
+    glClearColor(c.r, c.g, c.b, c.a);
+    int mask = GL_COLOR_BUFFER_BIT;
+    if (depth) { mask = mask | GL_DEPTH_BUFFER_BIT; }
+    glClear(mask);
+}
+
+export function depth_test(bool on) -> void {
+    if (on) { glEnable(GL_DEPTH_TEST); }
+    else { glDisable(GL_DEPTH_TEST); }
+}
+
+// What is drawing: the current context's GL_RENDERER string -- "llvmpipe (LLVM
+// 21.1.8, 256 bits)", "Intel(R) UHD Graphics". A golden records it, because one frame
+// drawn by two drivers differs in its low bits, so only a same-renderer comparison
+// can be byte-exact.
+export function renderer() -> string {
+    u8* s = glGetString(GL_RENDERER);
+    if (s ==@ null) { return ""; }
+    return char*(s);
+}
+
+// =============================================================================
+// Drawing
+// =============================================================================
+//
+// Every call below is the same quad through the same program; only the uniforms
+// differ. `src` is in UV space (0..1), so an atlas glyph and a full texture are
+// the same call with a different sub-rect.
+
+// What the quad holds: the rect itself, or a shape the shader cuts out of it.
+enum GlkShape : u8 { rect, ellipse, polygon, triangle }
+
+// The shader's uShape for each, which its comparisons read as 0, 1, 2, 3.
+function _glk_shape_code(GlkShape s) -> float {
+    switch (s) {
+        case GlkShape::rect: return 0.0;
+        case GlkShape::ellipse: return 1.0;
+        case GlkShape::polygon: return 2.0;
+        case GlkShape::triangle: return 3.0;
+    }
+}
+
+function _glk_quad(Window* w, Texture* tex, Rect dst, Rect src,
+                  Color tint, float radius, float thick, GlkShape shape) -> void {
+    w.quad.use();
+    w.quad.set("uShape", _glk_shape_code(shape));
+    // The SURFACE size, not the window's: inside a render_to block these differ,
+    // and the vertex shader maps pixels against whatever is actually being drawn
+    // into.
+    w.quad.set("uResolution", float(w.surfaceW), float(w.surfaceH));
+    w.quad.set("uRect", dst.x, dst.y, dst.w, dst.h);
+    w.quad.set("uSrc", src.x, src.y, src.w, src.h);
+    w.quad.set("uSize", dst.w, dst.h);
+    w.quad.set("uRadius", radius);
+    w.quad.set("uThick", thick);
+    w.quad.set("uColor", tint);
+    w.quad.set_sampler("uTex", 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex.id);
+    glBindVertexArray(w.quadVao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(0);
+}
+
+const Rect GLK_FULL = Rect(0.0, 0.0, 1.0, 1.0);
+
+export function draw_rect(Window* w, Rect r, Color c) -> void {
+    _glk_quad(w, &w.white, r, GLK_FULL, c, 0.0, 0.0, GlkShape::rect);
+}
+
+export function draw_rect(Window* w, Rect r, Color c, float radius) -> void {
+    _glk_quad(w, &w.white, r, GLK_FULL, c, radius, 0.0, GlkShape::rect);
+}
+
+// FILLED SHAPES. Each is the same quad as a rect, sized to the shape's bounding
+// box plus the one pixel its antialiased edge needs, with the shader cutting the
+// shape out of it: no geometry is built or uploaded, and the edges antialias
+// exactly as a rounded rect's do.
+
+// Sizes and angles are DOUBLE, narrowed here, for the reason Rect's constructors are:
+// a literal or a double computation (`-PI / 2.0`) would otherwise need a cast at the
+// call site, while a float argument still widens to a double by itself.
+
+// The box around a centre with these half-extents, grown by the antialias pixel.
+function _glk_box(Point centre, double rx, double ry) -> Rect {
+    Rect r;
+    r.x = centre.x - float(rx) - 1.0;
+    r.y = centre.y - float(ry) - 1.0;
+    r.w = float(2.0 * rx + 2.0);
+    r.h = float(2.0 * ry + 2.0);
+    return r;
+}
+
+export function draw_circle(Window* w, Point centre, double radius, Color c) -> void {
+    draw_ellipse(w, centre, radius, radius, c);
+}
+
+// `rx` across, `ry` down.
+export function draw_ellipse(Window* w, Point centre, double rx, double ry, Color c) -> void {
+    _glk_quad(w, &w.white, _glk_box(centre, rx, ry), GLK_FULL, c, 0.0, 0.0, GlkShape::ellipse);
+}
+
+// A regular polygon of `sides` corners on a circle of `radius`. `rotation` is the
+// direction of the first corner in radians: 0 points right, and with y down a
+// positive rotation turns clockwise on screen.
+export function draw_polygon(Window* w, Point centre, int sides, double radius, double rotation,
+                             Color c) -> void {
+    if (sides < 3) { panic(`draw_polygon: {sides} sides, and a polygon needs at least 3`); }
+    w.quad.use();   // a uniform is set on the program in use
+    w.quad.set("uSides", float(sides));
+    w.quad.set("uRot", float(rotation));
+    _glk_quad(w, &w.white, _glk_box(centre, radius, radius), GLK_FULL, c, 0.0, 0.0, GlkShape::polygon);
+}
+
+// Any triangle, its corners in either winding.
+export function draw_triangle(Window* w, Point a, Point b, Point c, Color col) -> void {
+    float left = a.x < b.x ? (a.x < c.x ? a.x : c.x) : (b.x < c.x ? b.x : c.x);
+    float top = a.y < b.y ? (a.y < c.y ? a.y : c.y) : (b.y < c.y ? b.y : c.y);
+    float right = a.x > b.x ? (a.x > c.x ? a.x : c.x) : (b.x > c.x ? b.x : c.x);
+    float bottom = a.y > b.y ? (a.y > c.y ? a.y : c.y) : (b.y > c.y ? b.y : c.y);
+    Rect box;
+    box.x = left - 1.0;
+    box.y = top - 1.0;
+    box.w = right - left + 2.0;
+    box.h = bottom - top + 2.0;
+    w.quad.use();   // a uniform is set on the program in use
+    // The corners relative to the box, which is the space the shader measures in.
+    w.quad.set("uP0", a.x - box.x, a.y - box.y);
+    w.quad.set("uP1", b.x - box.x, b.y - box.y);
+    w.quad.set("uP2", c.x - box.x, c.y - box.y);
+    _glk_quad(w, &w.white, box, GLK_FULL, col, 0.0, 0.0, GlkShape::triangle);
+}
+
+// The same rect as an OUTLINE, stroked inside its own edge. `radius` is the
+// OUTER corner; the inner one follows from the thickness, so a ring stays
+// concentric without the caller computing a second radius.
+//
+// A separate name rather than a `thickness` parameter on draw_rect: a fill and a
+// stroke are different intents, and an overload that turned one into the other
+// on a numeric argument is the kind of signature where a stray 0 silently
+// changes the shape.
+export function draw_rect_outline(Window* w, Rect r, Color c, float radius,
+                                  float thickness) -> void {
+    if (thickness <= float(0.0)) { return; }
+    _glk_quad(w, &w.white, r, GLK_FULL, c, radius, thickness, GlkShape::rect);
+}
+
+// Tint defaults to white at the call site rather than here, because a texture
+// drawn with a colour is the SAME operation -- that is how a glyph gets its
+// colour out of a coverage-only atlas.
+export function draw(Window* w, Texture* tex, Rect dst, Color tint) -> void {
+    _glk_quad(w, tex, dst, GLK_FULL, tint, 0.0, 0.0, GlkShape::rect);
+}
+
+export function draw(Window* w, Texture* tex, Rect dst, Rect src,
+                     Color tint) -> void {
+    _glk_quad(w, tex, dst, src, tint, 0.0, 0.0, GlkShape::rect);
+}
+
+// DRAW A QUAD THROUGH THE CALLER'S OWN SHADER. One call, no mode to enter and
+// leave around it.
+//
+// The shader must be built against GLK_DEFAULT_VS (or supply the same two vertex
+// uniforms), because the geometry is still the kit's unit quad: `uRect` places
+// it and `uResolution` maps pixels to clip space. Those two are set HERE rather
+// than left to the caller, since getting either wrong puts the quad off-screen
+// with no error -- and they are the only uniforms the kit can know.
+//
+// Everything the fragment stage needs is the caller's, set after `use` and
+// before this call. The program is bound on entry for the same reason render_to
+// takes a closure: a glUniform issued with no program current writes nowhere and
+// reports nothing.
+export function draw_with(Window* w, Shader* s, Texture* tex, Rect dst) -> void {
+    s.use();
+    s.set("uResolution", float(w.surfaceW), float(w.surfaceH));
+    s.set("uRect", dst.x, dst.y, dst.w, dst.h);
+    s.set_sampler("uTex", 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex.id);
+    glBindVertexArray(w.quadVao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(0);
+}
+
+// Procedural path: unit quad + custom FS, no sampler bind. For shaders that paint
+// entirely from uniforms / vUV (phosphor G13). Still requires `use()` + caller
+// uniforms set before this call.
+export function draw_with(Window* w, Shader* s, Rect dst) -> void {
+    s.use();
+    s.set("uResolution", float(w.surfaceW), float(w.surfaceH));
+    s.set("uRect", dst.x, dst.y, dst.w, dst.h);
+    glBindVertexArray(w.quadVao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(0);
+}
+
+// =============================================================================
+// Render targets
+// =============================================================================
+
+export function target(int width, int height) -> GlResult<Target> {
+    return _target_on(texture(null, width, height, 4));   // null pixels: allocate only
+}
+
+// A target whose channels are half floats, so what is drawn into it adds up past 1 rather than
+// clipping there: a light map, where overlapping lights must keep their colour (8-bit channels
+// clip a warm light's red first, and two warm lights read yellow-green).
+export function target_hdr(int width, int height) -> GlResult<Target> {
+    return _target_on(texture_hdr(width, height));
+}
+
+// A target drawing into `tex`, which it takes.
+function _target_on(Texture&& tex) -> GlResult<Target> {
+    Target t;
+    t.tex = move(tex);
+    t.tex.filter(true);
+
+    glGenFramebuffers(1, &t.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, t.tex.id, 0);
+    int status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, _glk_windowFbo);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        return GlResult<Target>::error(`framebuffer incomplete: status={status}`);
+    }
+    return GlResult<Target>::ok(t);
+}
+
+// TAKES A CLOSURE, so the unbind cannot be skipped and cannot be forgotten.
+//
+// With an explicit Begin/End pair, an early return between them leaves the target
+// bound and every later draw goes to the wrong surface. A scope object whose
+// destructor unbinds has a failure mode with no diagnostic: written as a bare
+// statement, `render_to(&w, &rt);` creates a temporary that drops IMMEDIATELY, so
+// the target unbinds before a single draw and every following call silently lands
+// on the window instead. Passing the drawing in removes the possibility.
+//
+// CAPTURE A POINTER TO THE WINDOW, never the window itself. A closure copies
+// what it captures, and Window owns a shader, a texture and GL objects -- copying
+// it would hand a second owner to all of them. The compiler refuses the by-value
+// capture outright; this is the shape it is asking for:
+//
+//     Window* wp = &w;
+//     w.render_to(&rt, closure() -> void {
+//         clear(green);
+//         wp.draw_rect(...);       // lands in rt
+//     });
+export function render_to(Window* w, Target* t, closure() -> void body) -> void {
+    int prevW = w.surfaceW;
+    int prevH = w.surfaceH;
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    // Only the SURFACE size changes, never w.width/w.height. Those keep meaning
+    // "the window", so a caller that reads them inside this block -- to centre
+    // something, say -- is not silently handed the target's dimensions instead.
+    w.surfaceW = t.tex.width;
+    w.surfaceH = t.tex.height;
+    glViewport(0, 0, t.tex.width, t.tex.height);
+
+    body();
+
+    // Back to THE WINDOW, which is not framebuffer 0 on a headless surface.
+    glBindFramebuffer(GL_FRAMEBUFFER, w.fbo);
+    w.surfaceW = prevW;
+    w.surfaceH = prevH;
+    glViewport(0, 0, prevW, prevH);
+}
+
+// The colour at one pixel, read back from the framebuffer. This is what lets a
+// test ASSERT what was drawn rather than trusting a frame that did not crash --
+// the same role the golden screenshots play for the widget kit, at one pixel.
+//
+// y is given in the kit's screen space (origin top-left) and flipped here,
+// because GL reads from the bottom. Doing that conversion in one place is the
+// point: a caller comparing "the rect I asked for" against "the pixel I read"
+// must not have to remember which way up each one is.
+export function pixel(Window* w, int x, int y) -> Color {
+    u8<4> px = [0, 0, 0, 0];
+    glReadPixels(x, w.height - 1 - y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, begin(px));
+    Color c;
+    c.r = float(px[0]) / 255.0;
+    c.g = float(px[1]) / 255.0;
+    c.b = float(px[2]) / 255.0;
+    c.a = float(px[3]) / 255.0;
+    return c;
+}
+
+// The whole framebuffer, read back. GL hands rows bottom-first, so they are
+// flipped here -- an image that is upside down compared to every rect coordinate
+// in the kit would be a trap for every later reader.
+export function screenshot(Window* w) -> Image {
+    Image img;
+    img.width = w.width;
+    img.height = w.height;
+    size_t n = w.width * w.height * 4;
+    resize(img.pixels, n);
+    glReadPixels(0, 0, w.width, w.height, GL_RGBA, GL_UNSIGNED_BYTE, begin(img.pixels));
+
+    // Swap whole ROWS with memcpy, not bytes in a loop. A 400x300 capture is
+    // 240,000 byte operations done the naive way -- unnoticeable under the JIT
+    // and pathological under the interpreter, which the selftest sweep runs. One
+    // scratch row and three memcpys per pair makes it 150 iterations instead.
+    size_t stride = w.width * 4;
+    u8[] rowbuf;
+    resize(rowbuf, stride);
+    for 0..(w.height / 2) : row {
+        u8* top = begin(img.pixels) +@ (row * stride);
+        u8* bot = begin(img.pixels) +@ ((w.height - 1 - row) * stride);
+        memcpy(begin(rowbuf), top, stride);
+        memcpy(top, bot, stride);
+        memcpy(bot, begin(rowbuf), stride);
+    }
+    return img;
+}
+
+// The pixel sub-rect a caller actually has (an atlas cell) converted to the UV
+// space the shader wants. Kept here so no caller does the division itself and
+// gets it wrong by half a texel.
+export function uv(Texture* tex, Rect px) -> Rect {
+    Rect uv;
+    uv.x = px.x / float(tex.width);
+    uv.y = px.y / float(tex.height);
+    uv.w = px.w / float(tex.width);
+    uv.h = px.h / float(tex.height);
+    return uv;
+}
+
+// =============================================================================
+// Shaders
+// =============================================================================
+//
+// UNIFORMS ARE SET BY NAME, and the location cache is the module's problem.
+// The alternative is a caller holding a location int and a type enum alongside
+// the value -- three things to keep in agreement, and a `loc` field per knob
+// carried purely to serve it. Here the name
+// IS the handle, the overload picks the type, and a miss is reported once.
+
+// (struct and destructor declared above, with the other value types: Window
+//  holds one, so its layout has to be known before the window is defined.)
+
+function _glk_compile(int kind, string src, string* err) -> u32 {
+    u32 sh = glCreateShader(kind);
+    char*[] srcs;
+    push(srcs, data(src));
+    glShaderSource(sh, 1, begin(srcs), null);
+    glCompileShader(sh);
+
+    int ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (ok == 0) {
+        // The log is the only thing that says WHY, so it is carried out rather
+        // than reduced to a bool the caller has to guess about.
+        char<1024> buf;
+        int written = 0;
+        glGetShaderInfoLog(sh, 1024, &written, begin(buf));
+        *err = begin(buf);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+// The default vertex shader. A caller that only wants a fragment effect -- which
+// is every effect ui_gl has -- passes an empty vertex source and gets this.
+const char* GLK_DEFAULT_VS =
+    "#version 330 core\n"
+    // ONE attribute. The quad is the unit square, so its UV and its position are
+    // the same numbers -- a second attribute would upload the identical data and
+    // then need a byte offset into the buffer, which Phorm rightly refuses to
+    // spell as an integer-to-pointer cast.
+    "layout(location=0) in vec2 aPos;\n"
+    "uniform vec4 uRect;\n"
+    "uniform vec2 uResolution;\n"
+    "out vec2 vUV;\n"
+    "void main(){\n"
+    "  vec2 p = uRect.xy + aPos * uRect.zw;\n"
+    // y flips: the kit works in screen space with the origin top-left, which is
+    // what every widget rect is expressed in.
+    "  vec2 ndc = vec2(p.x / uResolution.x * 2.0 - 1.0,\n"
+    "                  1.0 - p.y / uResolution.y * 2.0);\n"
+    "  gl_Position = vec4(ndc, 0.0, 1.0);\n"
+    "  vUV = aPos;\n"
+    "}\n";
+
+export function shader(string vertexSrc, string fragmentSrc) -> GlResult<Shader> {
+    Shader s;
+    string vsrc = vertexSrc;
+    if (len(vsrc) == 0) { vsrc = GLK_DEFAULT_VS; }
+
+    string err;
+    u32 vs = _glk_compile(GL_VERTEX_SHADER, vsrc, &err);
+    if (vs == 0) { return GlResult<Shader>::error(`vertex shader: {err}`); }
+    u32 fs = _glk_compile(GL_FRAGMENT_SHADER, fragmentSrc, &err);
+    if (fs == 0) {
+        glDeleteShader(vs);
+        return GlResult<Shader>::error(`fragment shader: {err}`);
+    }
+
+    s.program = glCreateProgram();
+    glAttachShader(s.program, vs);
+    glAttachShader(s.program, fs);
+    glLinkProgram(s.program);
+
+    int ok = 0;
+    glGetProgramiv(s.program, GL_LINK_STATUS, &ok);
+    // The shader objects are attached to the program, so they can go now
+    // whichever way the link went.
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (ok == 0) {
+        char<1024> buf;
+        int written = 0;
+        glGetProgramInfoLog(s.program, 1024, &written, begin(buf));
+        string linkErr = begin(buf);
+        glDeleteProgram(s.program);
+        s.program = 0;
+        return GlResult<Shader>::error(`link: {linkErr}`);
+    }
+
+    s.ready = true;
+    return GlResult<Shader>::ok(s);
+}
+
+// Name -> location, cached. A name the shader does not use (or that the compiler
+// optimized away) resolves to -1, which every glUniform* call ignores -- so a
+// stale uniform name is inert rather than fatal, which is what a live-editable
+// effect panel needs.
+function _glk_loc(Shader* s, string name) -> int {
+    int cached = 0;
+    if (try_get(s.locs, name, &cached)) { return cached; }
+    int loc = glGetUniformLocation(s.program, data(name));
+    set(s.locs, name, loc);
+    return loc;
+}
+
+// Named for UFCS: `sh.use()`, `sh.set("uColor", c)`. Auto-ref supplies the `&`,
+// so a caller never writes one. The overload set is the type system doing what
+// would otherwise need a SHADER_UNIFORM_* enum passed alongside every value.
+export function use(Shader* s) -> void { glUseProgram(s.program); }
+
+export function set(Shader* s, string name, float v) -> void {
+    glUniform1f(_glk_loc(s, name), v);
+}
+// NOT an overload of `set`. An int overload beside the float one is a trap: a
+// literal binds to whichever the resolver prefers, so `set("uAmount", 1)` on a
+// float uniform issues glUniform1i, GL answers GL_INVALID_OPERATION, and the
+// uniform SILENTLY KEEPS ITS OLD VALUE -- measured, err=1282, no throw and no
+// print. Integer uniforms are only ever sampler bindings here, so they get a name
+// that says which one it is.
+export function set_sampler(Shader* s, string name, int unit) -> void {
+    glUniform1i(_glk_loc(s, name), unit);
+}
+export function set(Shader* s, string name, float x, float y) -> void {
+    glUniform2f(_glk_loc(s, name), x, y);
+}
+export function set(Shader* s, string name, float x, float y, float z) -> void {
+    glUniform3f(_glk_loc(s, name), x, y, z);
+}
+export function set(Shader* s, string name, float x, float y, float z, float w) -> void {
+    glUniform4f(_glk_loc(s, name), x, y, z, w);
+}
+export function set(Shader* s, string name, Color c) -> void {
+    glUniform4f(_glk_loc(s, name), c.r, c.g, c.b, c.a);
+}
+
+// Column-major 4x4 (OpenGL). `m` must hold at least 16 floats.
+export function set_mat4(Shader* s, string name, float* m) -> void {
+    glUniformMatrix4fv(_glk_loc(s, name), 1, 0, m);
+}
+
+// =============================================================================
+// Textures
+// =============================================================================
+
+// (struct and destructor declared above, for the same reason as Shader.)
+
+// `channels` is 1 or 4: the glyph atlas is coverage-only, everything else is
+// RGBA. A 1-channel texture arrives as GL_RED and the shader swizzles, which is
+// why there is no separate "alpha texture" type.
+export function texture(u8* pixels, int width, int height, int channels) -> Texture {
+    // Rows are tightly packed; the default is 4-byte alignment, which shears a
+    // 1-channel atlas whose width is not a multiple of 4.
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    int fmt = (channels == 1) ? GL_RED : GL_RGBA;
+    return _texture_of(width, height, fmt, fmt, GL_UNSIGNED_BYTE, pixels);
+}
+
+// An RGBA texture of half floats, allocated with no pixels (a target_hdr's).
+export function texture_hdr(int width, int height) -> Texture {
+    return _texture_of(width, height, GL_RGBA16F, GL_RGBA, GL_FLOAT, null);
+}
+
+// A texture stored as `internal`, from `pixels` (null: allocated only) laid out as `fmt` of
+// `type`; sampled nearest, clamped at its edges.
+function _texture_of(int width, int height, int internal, int fmt, int type, u8* pixels) -> Texture {
+    Texture t;
+    t.width = width;
+    t.height = height;
+    glGenTextures(1, &t.id);
+    glBindTexture(GL_TEXTURE_2D, t.id);
+    glTexImage2D(GL_TEXTURE_2D, 0, internal, width, height, 0, fmt, type, pixels);
+    t.filter(false);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return t;
+}
+
+export function filter(Texture* t, bool linear) -> void {
+    glBindTexture(GL_TEXTURE_2D, t.id);
+    int mode = linear ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
+}
+
+// Replace a sub-rectangle. The atlas grows glyph by glyph, and re-uploading the
+// whole sheet per glyph is the difference between a warm cache and a stutter.
+export function update(Texture* t, int x, int y, int w, int h,
+                       u8* pixels, int channels) -> void {
+    glBindTexture(GL_TEXTURE_2D, t.id);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    int fmt = (channels == 1) ? GL_RED : GL_RGBA;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, fmt, GL_UNSIGNED_BYTE, pixels);
+}

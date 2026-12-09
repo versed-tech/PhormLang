@@ -1,0 +1,220 @@
+// Self-test: oset (ordered B-tree set). The [set][typechecker] cases (compile-time
+// element-constraint rejects: element needs operator<, arrays/hmaps aren't ordered
+// elements) cannot run as a self-test and are in conphorm.
+import oset;
+import string;
+import testkit;
+
+// Set-literal global (the `[...]` set-literal form at global scope).
+oset<int> NUMS = [30, 10, 20];
+
+// A set that lives and dies inside a call — scope-exit cleanup (a leak would
+// trip the sweep's allocation tracker).
+function make_and_drop() -> int {
+    oset<int> s;
+    add(s, 1); add(s, 2);
+    return 42;
+}
+
+function sum_elems(oset<int> s) -> int {
+    int t = 0;
+    for s: e { t += e; }
+    return t;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- declaration / add / dup-reject / len ---
+    oset<int> none;
+    fails += eq_z("empty decl len", len(none), 0);
+    fails += ok("empty() on empty", empty(none));
+    oset<int> s;
+    fails += ok("add(5) new -> true", add(s, 5));
+    add(s, 2); add(s, 8); add(s, 1);
+    fails += ok("add(5) dup -> false", !add(s, 5));
+    fails += eq_z("len after 4 distinct", len(s), 4);
+    fails += ok("not empty() after adds", !empty(s));
+
+    // --- contains / remove ---
+    fails += ok("contains(8)", contains(s, 8));
+    fails += ok("contains(9) absent", !contains(s, 9));
+    fails += ok("remove(2)", remove(s, 2));
+    fails += ok("contains(2) after remove absent", !contains(s, 2));
+    fails += ok("remove(2) again -> false", !remove(s, 2));
+    fails += eq_z("len after remove", len(s), 3);
+
+    // --- clear ---
+    oset<int> cl; add(cl, 1); add(cl, 2); add(cl, 3);
+    clear(cl);
+    fails += eq_z("clear -> len 0", len(cl), 0);
+
+    // --- iteration: sum, count, empty, SORTED, negative-sorted, break, continue ---
+    oset<int> it; add(it, 30); add(it, 10); add(it, 50); add(it, 20); add(it, 40);
+    int sum = 0; int cnt = 0; int seq = 0;
+    for it: e { sum += e; ++cnt; seq = seq * 10 + (e / 10); }
+    fails += eq_i("iter sum", sum, 150);
+    fails += eq_i("iter count", cnt, 5);
+    fails += eq_i("iteration is sorted", seq, 12345);   // 10,20,30,40,50 -> 1,2,3,4,5
+    oset<int> ei;
+    int ecnt = 0;
+    for ei: e { ++ecnt; }
+    fails += eq_i("iter empty count", ecnt, 0);
+    oset<int> ng; add(ng, 10); add(ng, -20); add(ng, 0);
+    int firstElem = 999;
+    for ng: e { firstElem = e; break; }
+    fails += eq_i("negative elements: smallest first", firstElem, -20);
+    oset<int> br; add(br, 1); add(br, 2); add(br, 3); add(br, 4); add(br, 5);
+    int bcnt = 0;
+    for br: e { ++bcnt; if (bcnt == 3) { break; } }
+    fails += eq_i("iter break at 3", bcnt, 3);
+    oset<int> co; add(co, 1); add(co, 2); add(co, 3); add(co, 4);
+    int csum = 0;
+    for co: e { if (e % 2 == 1) { continue; } csum += e; }
+    fails += eq_i("iter continue (even only)", csum, 6);   // 2 + 4
+
+    // --- ordering queries: lower_bound / upper_bound ---
+    OSetIter<int> lb = lower_bound(s, 3);   // s = {1,5,8}; first >= 3 is 5
+    OSetIter<int> ub = upper_bound(s, 5);   // first > 5 is 8
+    fails += eq_i("lower_bound(3)", elem(lb), 5);
+    fails += eq_i("upper_bound(5)", elem(ub), 8);
+
+    // --- stress + edge (negative, zero) ---
+    oset<int> many;
+    for 0..100 : i { add(many, int(i)); }
+    fails += eq_z("many elements len", len(many), 100);
+    fails += ok("contains after many adds", contains(many, 50) && contains(many, 99) && !contains(many, 100));
+    oset<int> neg; add(neg, -5); add(neg, -10); add(neg, 15);
+    fails += ok("negative element contains", contains(neg, -10));
+    oset<int> zk = [0,];
+    fails += ok("zero element contains", contains(zk, 0));
+
+    // --- a set parameter, borrowed by address + scope-exit cleanup ---
+    oset<int> pf; add(pf, 10); add(pf, 20); add(pf, 30);
+    fails += eq_i("pass to function", sum_elems(pf), 60);
+    fails += eq_i("set drops cleanly in a call", make_and_drop(), 42);
+
+    // --- string elements: dedup, contains, sorted iteration ---
+    oset<string> ss;
+    add(ss, "cherry"); add(ss, "apple"); add(ss, "banana"); add(ss, "apple");
+    fails += eq_z("string set dedup len", len(ss), 3);
+    fails += ok("string set contains", contains(ss, "apple"));
+    fails += ok("string set absent", !contains(ss, "grape"));
+    string firstStr = "";
+    for ss: e { firstStr = e; break; }   // sorted -> "apple" first
+    fails += ok("string set sorted (apple first)", firstStr == "apple");
+
+    // --- set literals: basic, string, global ---
+    oset<int> lit = [3, 1, 2];
+    fails += eq_z("set literal len", len(lit), 3);
+    int litFirst = 999;
+    for lit: e { litFirst = e; break; }
+    fails += eq_i("set literal sorted (1 first)", litFirst, 1);
+    oset<string> sl = ["cherry", "apple", "banana"];
+    fails += eq_z("string set literal len", len(sl), 3);
+    fails += ok("string set literal contains", contains(sl, "apple"));
+    fails += eq_z("global set literal len", len(NUMS), 3);
+    fails += ok("global set literal contains", contains(NUMS, 20));
+
+    // --- past the first B-tree split ---
+    // Everything above stays under _OS_MAX_KEYS (9), so the root never splits;
+    // the 10th insert reaches _os_split_child.
+    //
+    // The split's copy loop is bounded by the module global _OS_MIN_KEYS, so it
+    // compiles to `cmp i, [global]` (CMP_RM). An LSR step placed BETWEEN that
+    // compare and its `jb` overwrites CF, and the loop runs once instead of four
+    // times, leaving three of every four moved keys empty. JIT-only at -O2 (the
+    // interpreter does not model EFLAGS clobbering).
+    //
+    // Runs to 60 to cover several splits and a second tree level.
+    oset<string> big;
+    for 0..60 : i { add(big, `key_{i}`); }
+    fails += eq_z("post-split len", len(big), 60);
+
+    int seen = 0;
+    int blanks = 0;
+    string prev = "";
+    bool ordered = true;
+    for big : e {
+        if (empty(e)) { ++blanks; }
+        if (seen > 0 && !(prev < e)) { ordered = false; }   // strictly ascending
+        prev = e;
+        ++seen;
+    }
+    fails += eq_i("post-split iterated count", seen, 60);
+    fails += eq_i("post-split no empty keys", blanks, 0);
+    fails += ok("post-split still sorted and duplicate-free", ordered);
+
+    // Every key must still be findable through the split nodes.
+    int missing = 0;
+    for 0..60 : i { if (!contains(big, `key_{i}`)) { ++missing; } }
+    fails += eq_i("post-split all keys findable", missing, 0);
+
+    // Re-adding an existing key must not grow the set. When the split dropped
+    // keys, add() stopped recognising them and inserted duplicates instead.
+    for 0..60 : i { add(big, `key_{i}`); }
+    fails += eq_z("re-add of existing keys does not grow", len(big), 60);
+
+    // --- managed members across splits, borrows and merges -----------------
+    //
+    // Every member movement here is an ASSIGNMENT, which copy-constructs and
+    // leaves the source owning its original, so split / merge / borrow /
+    // leaf-delete can strand members past `num_keys` where `_os_free_subtree`
+    // never reaches them -- a leak from simply GROWING past one node.
+    //
+    // Members long enough to be heap-allocated: an SSO string owns nothing.
+    //
+    // ASSERTED WITH `alloc_live_count`, because a leak is invisible to every
+    // value-based check. Nothing may allocate inside the measured window, so the
+    // assertions come afterwards from recorded scalars: an `eq_z` in there
+    // interpolates a message string that is still live when the count is taken.
+    size_t osFilled = 0;
+    size_t osHalf = 0;
+    size_t osEmptied = 0;
+    size_t osRefilled = 0;
+    bool osSurvivor = false;
+    bool osRemoved = false;
+    bool osRefillFound = false;
+    u64 osBefore = alloc_live_count();
+    {
+        oset<string> mk;
+        for 0..200 : i { add(mk, `member-{i}-padded-well-past-any-inline-storage`); }
+        osFilled = len(mk);
+        for 0..100 : i { remove(mk, `member-{i}-padded-well-past-any-inline-storage`); }
+        osHalf = len(mk);
+        osSurvivor = contains(mk, string("member-150-padded-well-past-any-inline-storage"));
+        osRemoved = contains(mk, string("member-50-padded-well-past-any-inline-storage"));
+        for 0..100 : i { remove(mk, `member-{199 - int(i)}-padded-well-past-any-inline-storage`); }
+        osEmptied = len(mk);
+        // Refill writes every retired slot again: one left holding freed bits
+        // double-frees here rather than leaking.
+        for 0..200 : i { add(mk, `member-{i}-padded-well-past-any-inline-storage`); }
+        osRefilled = len(mk);
+        osRefillFound = contains(mk, string("member-77-padded-well-past-any-inline-storage"));
+    }
+    u64 osLeaked = alloc_live_count() - osBefore;
+
+    fails += eq_z("managed-member set filled", osFilled, 200);
+    fails += eq_z("half removed", osHalf, 100);
+    fails += ok("survivor still present", osSurvivor);
+    fails += ok("removed member is gone", !osRemoved);
+    fails += eq_z("emptied", osEmptied, 0);
+    fails += eq_z("refilled", osRefilled, 200);
+    fails += ok("refilled member reachable", osRefillFound);
+    fails += eq_z("split/borrow/merge leak nothing", osLeaked, 0);
+
+    // Insert-ONLY: the path that leaked worst and the one a program hits
+    // without ever calling remove.
+    size_t osGrow = 0;
+    u64 osGrowBefore = alloc_live_count();
+    {
+        oset<string> g;
+        for 0..200 : i { add(g, `member-{i}-padded-well-past-any-inline-storage`); }
+        osGrow = len(g);
+    }
+    u64 osGrowLeaked = alloc_live_count() - osGrowBefore;
+    fails += eq_z("grow-only filled", osGrow, 200);
+    fails += eq_z("growing alone leaks nothing", osGrowLeaked, 0);
+
+    return fails;
+}

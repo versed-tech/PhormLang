@@ -1,0 +1,297 @@
+// Self-test: NRVO (Named Return Value Optimization) — observable behavior.
+// The compiler-artifact cases are in conphorm/test_nrvo.cpp: the "small struct
+// (Array) drop count" case (counts executed DROPs in the IR trace) and the three
+// "elides memcpy" cases (assert REQUIRE_FALSE functionHasCall(func, "memcpy")) --
+// those inspect IR, not results.
+//
+// Dtor-count cases prove NRVO eliminates the copy by returning v*100 + dtor_count
+// through a global counter reset per case.
+import string;
+import array;
+import testkit;
+
+// --- a struct whose FIELD owns memory, and a pair of them ------------------
+// The field must be heap-owning for the bug to bite: an SSO string owns nothing
+// and its bogus destruction is a no-op, so the text is padded past the inline
+// limit. `Boxed` is 24 bytes and `BoxPair` is 48, which is what makes the
+// mis-typed drop walk a second Boxed's worth of uninitialised frame.
+struct Boxed { string name; int id; };
+struct BoxPair { Boxed a; Boxed b; };
+function big_text(int i) -> string { return `boxed-{i}-padded-well-past-any-inline-storage`; }
+function pair_of(Boxed k, Boxed v) -> BoxPair { BoxPair r; r.a = k; r.b = v; return r; }
+// The ternary lives in a RETURN here: that path decides its own destination
+// advertisement, separately from a var-decl's.
+function pick_pair(bool c) -> BoxPair {
+    return c ? pair_of(Boxed{big_text(1), 1}, Boxed{big_text(2), 2})
+             : pair_of(Boxed{big_text(3), 3}, Boxed{big_text(4), 4});
+}
+// One managed argument, no struct literal: the shape that isolates the BRANCH
+// TEMP leak from the destination steal: it can only leak, never corrupt.
+function one_of(string s) -> BoxPair { BoxPair r; r.a.name = s; return r; }
+// The returned local's name is shared by a loop's local declared before it.
+function shared_name(int n) -> string {
+    string[] all;
+    for 0..n : k {
+        string j = big_text(k);
+        push(all, j);
+    }
+    string j = big_text(99);
+    return j;
+}
+
+// --- large struct with copy ctor + dtor (dtor counting) ---
+int g_bb_dtor = 0;
+struct BigBox { size_t a; size_t b; size_t c; };
+function BigBox(size_t v) -> BigBox { BigBox r; r.a = v; r.b = v + 1; r.c = v + 2; return r; }
+destructor BigBox { ++g_bb_dtor; }
+function BigBox(const BigBox* other) -> BigBox { BigBox r; r.a = other.a; r.b = other.b; r.c = other.c; return r; }
+function bb_make() -> BigBox { BigBox r = 10; return r; }
+function bb_makeReplace(bool replace) -> BigBox {
+    BigBox r = 1;
+    if (replace) { r = 100; }
+    return r;
+}
+function bb_pick(bool flag) -> BigBox {
+    BigBox r = 0;
+    if (flag) { r = 10; return r; }
+    r = 20;
+    return r;
+}
+
+// --- large struct with dtor, no copy ctor ---
+int g_res_dtor = 0;
+struct Resource { size_t id; size_t handle; size_t flags; };
+destructor Resource { ++g_res_dtor; }
+function makeResource(size_t id) -> Resource { Resource r = Resource{id, 999, 0}; return r; }
+
+// --- large POD struct (no ctor/dtor, NRVO does not apply) ---
+struct Point3D { size_t x; size_t y; size_t z; };
+function makePoint() -> Point3D { Point3D r = Point3D{1, 2, 3}; return r; }
+
+// --- string returns ---
+function str_make() -> string { string r = "hello world"; return r; }
+function str_pick(bool flag) -> string {
+    string r;
+    if (flag) { r = "yes"; } else { r = "no"; }
+    return r;
+}
+function str_maybe(int x) -> string {
+    string r = "default";
+    if (x > 10) { return r; }
+    r = "small";
+    return r;
+}
+function str_pickAB(bool flag) -> string {
+    string a = "yes";
+    string b = "no";
+    if (flag) { return a; }
+    return b;
+}
+function str_makeExpr() -> string { return "hello"; }
+const string GREETING = "hello";
+function str_getGlobal() -> string { return GREETING; }
+function str_cat(string a, string b) -> string { string r = concat(a, b); return r; }
+function str_wrapper() -> string { return concat("hello", " world"); }
+function str_yesno(bool b) -> string { return b ? "yes" : "no"; }
+
+// --- array return ---
+function arr_make(int n) -> int[] { int[] r = [1, 2, 3]; push(r, n); return r; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- dtor counting proves no copy ---
+    g_bb_dtor = 0;
+    int v1 = 0;
+    { BigBox b = bb_make(); v1 = int(b.a + b.b + b.c); }
+    fails += eq_i("NRVO dtor count no copy (large struct)", v1 * 100 + g_bb_dtor, 3301);
+
+    g_bb_dtor = 0;
+    int v2 = 0;
+    { BigBox b = bb_makeReplace(true); v2 = int(b.a); }
+    fails += eq_i("NRVO reassignment of large struct", v2 * 100 + g_bb_dtor, 10002);
+
+    g_bb_dtor = 0;
+    int v3 = 0;
+    { BigBox b = bb_pick(true); v3 = int(b.a); }
+    fails += eq_i("NRVO multi-return same large struct", v3 * 100 + g_bb_dtor, 1002);
+
+    g_res_dtor = 0;
+    int vr = 0;
+    { Resource r = makeResource(42); vr = int(r.id); }
+    fails += eq_i("NRVO large struct dtor only (no copy ctor)", vr * 100 + g_res_dtor, 4201);
+
+    // --- large POD struct (no NRVO, correctness) ---
+    Point3D p = makePoint();
+    fails += eq_i("NRVO large POD struct correctness", int(p.x + p.y + p.z), 6);
+
+    // --- string returns ---
+    string sm = str_make();
+    fails += eq_z("NRVO simple string return", len(sm), 11);
+    string sa = str_pick(true);
+    string sb = str_pick(false);
+    fails += eq_z("NRVO string conditional assignment", len(sa) + len(sb), 5);
+    string ma = str_maybe(20);
+    string mb = str_maybe(5);
+    fails += eq_z("NRVO string early return same var", len(ma) * 100 + len(mb), 705);
+    fails += eq_z("NRVO disabled different vars returned", len(str_pickAB(true)), 3);
+    fails += eq_z("NRVO disabled return expression", len(str_makeExpr()), 5);
+    fails += eq_z("NRVO disabled return global", len(str_getGlobal()), 5);
+    string sc = str_cat("hello", " world");
+    fails += eq_z("NRVO CALL init (concat)", len(sc), 11);
+    string sw = str_wrapper();
+    fails += eq_z("NRVO return CALL expression correct", len(sw), 11);
+    string ya = str_yesno(true);
+    string yb = str_yesno(false);
+    fails += eq_z("NRVO return ternary correct", len(ya) + len(yb), 5);
+    fails += eq_z("NRVO prelude concat", len(concat("hello", " world")), 11);
+    fails += eq_z("NRVO prelude repeat", len(repeat("ab", 3)), 6);
+    fails += eq_z("NRVO prelude to_string", len(to_string(12345)), 5);
+
+    // --- array return ---
+    int[] arr = arr_make(42);
+    fails += eq_i("NRVO array return", int(len(arr)) * 100 + arr[3], 442);
+
+    // --- a struct-literal ARGUMENT must not take the caller's destination ---
+    //
+    // The caller advertises `currentDestSlot_` for the CALL'S RESULT, but every
+    // producer that honours it takes it from whoever asks FIRST -- and arguments
+    // are evaluated before the call's result form is chosen. A struct literal
+    // asks (via acquireValueSlot): if `pair_of(Boxed{...}, Boxed{...})` builds the
+    // first literal into the variable's slot, the variable is still dropped as
+    // the return type, and a 24-byte literal in a 48-byte slot has its second
+    // half destructed as whatever the frame held.
+    //
+    // Values AND a leak count: the value check catches the destination
+    // diverging, the allocation count catches the bogus free/leak. The
+    // interpreter's zeroed stack turns the garbage half into a no-op drop, so
+    // only the JIT shows the corruption.
+    //
+    // Nothing may allocate inside the measured window: the expected strings are
+    // built before it and only compared inside it, and the assertions follow it
+    // from recorded values.
+    string want1 = big_text(1);
+    string want2 = big_text(2);
+    bool okFirst = false;
+    bool okSecond = false;
+    u64 beforeLit = alloc_live_count();
+    {
+        BoxPair bp = pair_of(Boxed{big_text(1), 1}, Boxed{big_text(2), 2});
+        okFirst = bp.a.name == want1;
+        okSecond = bp.b.name == want2;
+    }
+    size_t litLeaked = size_t(alloc_live_count() - beforeLit);
+    fails += ok("struct-literal arg: first survives", okFirst);
+    fails += ok("struct-literal arg: second survives", okSecond);
+    fails += eq_z("struct-literal arg leaks nothing", litLeaked, 0);
+
+    // The same call with the literals hoisted into locals. This ALWAYS worked --
+    // no argument asks for the destination -- so it is the control that proves
+    // the case above is about the literal and not about the shape of `pair_of`.
+    string want3 = big_text(3);
+    bool okCtrl = false;
+    {
+        Boxed b1 = Boxed{big_text(3), 3};
+        Boxed b2 = Boxed{big_text(4), 4};
+        BoxPair bp = pair_of(b1, b2);
+        okCtrl = bp.a.name == want3;
+    }
+    fails += ok("hoisted-local control", okCtrl);
+
+    // --- the same steal reached through a CONTAINER init ---------------------
+    //
+    // A destination is not forwarded only to a bare call. A ternary hands the
+    // SAME slot to both branches (branch-NRVO), and a block-expr forwards it to
+    // its trailing value -- so the call whose argument steals is usually nested
+    // one or two containers down, where a check that fires only on a bare CALL
+    // init never looks. Each container is its own case.
+    bool okTern = false;
+    u64 beforeTern = alloc_live_count();
+    {
+        bool c = true;
+        BoxPair bp = c ? pair_of(Boxed{big_text(1), 1}, Boxed{big_text(2), 2})
+                       : pair_of(Boxed{big_text(3), 3}, Boxed{big_text(4), 4});
+        okTern = bp.a.name == want1 && bp.b.name == want2;
+    }
+    size_t ternLeaked = size_t(alloc_live_count() - beforeTern);
+    fails += ok("ternary init: value survives", okTern);
+    fails += eq_z("ternary init leaks nothing", ternLeaked, 0);
+
+    // Nested, because the walk that fixes this is recursive and a single level
+    // would pass a one-deep test while still corrupting two deep.
+    bool okNest = false;
+    u64 beforeNest = alloc_live_count();
+    {
+        bool c = true;
+        bool d = false;
+        BoxPair bp = c ? (d ? pair_of(Boxed{big_text(3), 3}, Boxed{big_text(4), 4})
+                            : pair_of(Boxed{big_text(1), 1}, Boxed{big_text(2), 2}))
+                       : pair_of(Boxed{big_text(3), 3}, Boxed{big_text(4), 4});
+        okNest = bp.a.name == want1 && bp.b.name == want2;
+    }
+    size_t nestLeaked = size_t(alloc_live_count() - beforeNest);
+    fails += ok("nested ternary init: value survives", okNest);
+    fails += eq_z("nested ternary init leaks nothing", nestLeaked, 0);
+
+    // A block-expr forwards the destination to its TRAILING value.
+    bool okBlock = false;
+    u64 beforeBlock = alloc_live_count();
+    {
+        BoxPair bp = { int z = 1; pair_of(Boxed{big_text(1), 1}, Boxed{big_text(2), 2}) };
+        okBlock = bp.a.name == want1 && bp.b.name == want2;
+    }
+    size_t blockLeaked = size_t(alloc_live_count() - beforeBlock);
+    fails += ok("block-expr init: value survives", okBlock);
+    fails += eq_z("block-expr init leaks nothing", blockLeaked, 0);
+
+    // The RETURN path asks the same question about its own expression at a
+    // SEPARATE call site, so a fix applied only to the var-decl path misses it.
+    bool okRet = false;
+    u64 beforeRet = alloc_live_count();
+    {
+        BoxPair bp = pick_pair(true);
+        okRet = bp.a.name == want1 && bp.b.name == want2;
+    }
+    size_t retLeaked = size_t(alloc_live_count() - beforeRet);
+    fails += ok("ternary in a return: value survives", okRet);
+    fails += eq_z("ternary in a return leaks nothing", retLeaked, 0);
+
+    // --- a branch TEMPORARY is freed, isolated from the destination steal ----
+    //
+    // One managed argument, no struct literal, no destination to steal: the
+    // value is right either way. A temp built inside a ternary branch that
+    // belongs to the ENCLOSING scope leaks, because that scope's SCOPE_END is in
+    // the merge block, which the branch does not dominate, so drop elaboration
+    // refuses the drop. Each branch is its own scope, closed before its jump,
+    // where the temp's definition and any CONSUME_SLOT both dominate the end.
+    // This one fails on the count, the steal cases above on values.
+    bool okBranch = false;
+    u64 beforeBranch = alloc_live_count();
+    {
+        bool c = true;
+        BoxPair bp = c ? one_of(big_text(1)) : one_of(big_text(2));
+        okBranch = bp.a.name == want1;
+    }
+    size_t branchLeaked = size_t(alloc_live_count() - beforeBranch);
+    fails += ok("branch temp: value survives", okBranch);
+    fails += eq_z("branch temp is freed", branchLeaked, 0);
+
+    // --- a returned name another local shares ---------------------------------
+    //
+    // The NRVO candidate is a NAME, and every declaration of it was homed at the
+    // return slot: the loop's `j`, declared before the returned `j`, was built
+    // there on each pass and never dropped. A name declared more than once is no
+    // candidate.
+    string want99 = big_text(99);
+    bool okShared = false;
+    u64 beforeShared = alloc_live_count();
+    {
+        string s = shared_name(3);
+        okShared = s == want99;
+    }
+    size_t sharedLeaked = size_t(alloc_live_count() - beforeShared);
+    fails += ok("a returned name a loop's local shares: value survives", okShared);
+    fails += eq_z("a returned name a loop's local shares leaks nothing", sharedLeaked, 0);
+
+    return fails;
+}

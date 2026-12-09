@@ -1,0 +1,113 @@
+// Parked subprocess stdio.
+//
+// An actor reading a child's output leaves its worker free while it waits.
+// THE COUNTER ACTOR IS THE INSTRUMENT and PHORM_WORKERS is NOT set here, so the
+// pool has several workers and this file asserts CORRECTNESS -- that a parked
+// read returns the child's bytes.
+//
+// On Windows an anonymous pipe cannot do async I/O (CreateIoCompletionPort
+// refuses the handle), so `async_stdio` builds the parent's end as an
+// OVERLAPPED NAMED pipe. A Linux pipe fd is pollable as it comes, but the flag is
+// required there too, so a program that forgets it fails on both platforms
+// rather than working on one.
+
+import process;
+import string;
+import testkit;
+
+enum Ctl : u8 { stop }
+
+// Written by one actor, read after it is dead: globals are unsynchronised
+// between actors.
+int g_bytes = 0;
+int g_hits = 0;
+int g_err = 0;
+string g_text;
+
+actor reader(string prog, string arg1, string arg2) receives Ctl {
+    string[] argv;
+    push(argv, prog);
+    push(argv, arg1);
+    push(argv, arg2);
+
+    RunOpts o = RunOpts();
+    o.stdout_mode = Stdio::Pipe;
+    o.async_stdio = true;          // the whole point: parkable pipe ends
+
+    ProcResult<Process> pr = start(&argv, o);
+    if (pr.tag == ProcResult<Process>::error) { g_err = 1; return; }
+    Process p = move(pr.ok);
+
+    u8* buf = alloc(4096);
+    // Bounded: a child that says nothing must not hang the suite.
+    for 0..40 : i {
+        ProcResult<size_t> r = read_some_parked(&p, Stream::Stdout, buf, 4096, 250);
+        if (r.tag == ProcResult<size_t>::error) { g_err = 2; break; }
+        // Zero is EOF OR the deadline (read_some_parked says so); try_wait tells them
+        // apart. A child still running has not spoken YET -- under load, cmd takes longer
+        // than 250 ms to print -- so read again.
+        if (r.ok == 0) {
+            if (try_wait(&p).tag == Optional<int>::none) { continue; }
+            break;
+        }
+        g_bytes += int(r.ok);
+        g_hits += 1;
+        g_text << string(char*(buf), r.ok);
+    }
+    free(buf);
+    must(wait(&p));
+}
+
+function main() -> int {
+    int fails = 0;
+
+    #if (PLATFORM == "Windows")
+        string prog = "cmd";
+        string a1 = "/c";
+        string a2 = "echo parked-hello";
+    #else
+        string prog = string("/bin/sh");
+        string a1 = string("-c");
+        string a2 = string("echo parked-hello");
+    #endif
+
+    // 32 KB, not the 16 KB default. This actor calls process.start, and
+    // CreateProcessW runs ON THIS FIBER: measured 16,864 bytes peak, of which
+    // ~12.8 KB is the single CreateProcessW call (its ntdll command-line /
+    // environment conversion), against the actor's own <400 bytes. No Phorm-side
+    // change can fit that under 16 KB.
+    actor<reader>* a = spawn<32>(reader, string(data(prog)),
+                                 string(data(a1)), string(data(a2)));
+    while (alive(a)) { }
+
+    fails += ok("parked spawn succeeded", g_err != 1);
+    fails += ok("parked read did not error", g_err != 2);
+    // The bytes are the assertion: a park that returned without them would pass
+    // any check that only counted calls.
+    fails += ok("parked read got the child's output", g_bytes > 0);
+    fails += ok("parked read got the RIGHT output",
+                find(g_text, string("parked-hello")) != NPOS);
+
+    // The refusal is part of the contract: without async_stdio the pipe is not
+    // overlapped, and attempting the read anyway is what must not happen.
+    string[] argv2;
+    push(argv2, prog);
+    push(argv2, a1);
+    push(argv2, a2);
+    RunOpts plain = RunOpts();
+    plain.stdout_mode = Stdio::Pipe;      // no async_stdio
+    ProcResult<Process> pr2 = start(&argv2, plain);
+    if (pr2.tag == ProcResult<Process>::ok) {
+        Process p2 = move(pr2.ok);
+        u8* b2 = alloc(64);
+        ProcResult<size_t> r2 = read_some_parked(&p2, Stream::Stdout, b2, 64, 100);
+        fails += ok("a non-async pipe REFUSES a parked read",
+                    r2.tag == ProcResult<size_t>::error);
+        free(b2);
+        must(wait(&p2));
+    } else {
+        fails += ok("control spawn succeeded", false);
+    }
+
+    return fails;
+}

@@ -1,0 +1,184 @@
+// face_compare -- render the SAME scene in each candidate face pair, one PNG each.
+//
+// The companion to `scripts/face_metrics.phorm`. That one reads what a face DECLARES;
+// this one shows what our own rasterizer DOES with it, in the layout the faces will
+// actually be read in. Both are needed and neither substitutes: the metrics table cannot
+// show colour-on-dark weight, and a screenshot cannot show an x-height ratio.
+//
+// WHY THE DEMO AND NOT A NEW SPECIMEN SCREEN: `scripts/ui_gl_demo.phorm` already composes
+// the fixed golden scenes -- three panes, a tree, a syntax-coloured
+// document and a log. A purpose-built specimen sheet would show alphabets, which is what
+// every foundry site already shows and which answers nothing about a face in a UI. Holding
+// the SCENE fixed and moving only the face is what makes two shots comparable at all.
+//
+// The pairs below move ONE thing each against the baseline, because a comparison that
+// changes the mono, the sans and the weight together cannot attribute what it shows.
+//
+// Usage: UI_FONTS_DIR=<dir holding the candidate faces> phorm scripts/face_compare.phorm [outdir] [phorm.exe]
+// Run from the repository root (the demo is launched as scripts/ui_gl_demo.phorm and the
+// module path is taken from the current directory).
+
+import std;
+import fs;
+import process;
+import phorm_build;   // phorm_exe_of: this tree's compiler
+
+string FONTS = string("");   // set in main from UI_FONTS_DIR
+
+struct Pair {
+    string id;
+    string note;
+    string mono;
+    string monoBold;
+    string sans;
+    string sansBold;
+    int size;
+};
+
+function Pair(char* id, char* note, string mono, string monoBold,
+              string sans, string sansBold, int size) -> Pair {
+    Pair p;
+    p.id = id;
+    p.note = note;
+    p.mono = mono;
+    p.monoBold = monoBold;
+    p.sans = sans;
+    p.sansBold = sansBold;
+    p.size = size;
+    return p;
+}
+
+function f(char* name) -> string { return FONTS + string("/") + string(name); }
+
+// 15px, and the same 15px for every pair, which is only fair because the measurement says
+// it is: face_metrics puts JetBrains Mono at xh/em 0.550 and Inter at 0.546 (0.7% apart),
+// and IBM Plex Mono and Sans at 0.516 each, exactly equal. Those two pairs need no size
+// compensation, so holding the size fixed compares the FACES rather than a size choice.
+// A cross-family pair that is NOT matched would need the px sizes face_metrics prints.
+const int SIZE = 15;
+
+function pairs() -> Pair[] {
+    Pair[] ps;
+    // The baseline is the platform's own fallback pair, the one ui_app ships when no
+    // candidate face is installed.
+    #if (PLATFORM == "Windows")
+    push(ps, Pair("0-baseline", "Consolas + Segoe UI, what the app ships today",
+                  "C:/Windows/Fonts/consola.ttf", "C:/Windows/Fonts/consolab.ttf",
+                  "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/segoeuib.ttf", SIZE));
+    #else
+    push(ps, Pair("0-baseline", "DejaVu Sans Mono + DejaVu Sans, what the app ships today",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", SIZE));
+    #endif
+    // IOSEVKA + AILE: the same design as mono and as proportional. face_metrics reads
+    // IDENTICAL vertical metrics for the two (upem 1000, cap 11.0, x-height 7.8, declared
+    // line box 18.8) while i/M separates them, 1.000 against 0.375. So the pair needs no
+    // size compensation BY CONSTRUCTION rather than by luck, and both halves carry box
+    // drawing -- Aile is the only proportional face in the set that does.
+    push(ps, Pair("1-iosevka", "Iosevka + Aile: one superfamily, metrics identical",
+                  f("Iosevka-Regular.ttf"), f("Iosevka-Bold.ttf"),
+                  f("IosevkaAile-Regular.ttf"), f("IosevkaAile-Bold.ttf"), SIZE));
+    // The halo claim on the leading candidate: light-on-dark reads heavier than it
+    // measures, so a dark instrument should want the step below Regular.
+    push(ps, Pair("2-iosevka-light", "the same pair one weight DOWN, for the dark halo",
+                  f("Iosevka-Light.ttf"), f("Iosevka-Medium.ttf"),
+                  f("IosevkaAile-Light.ttf"), f("IosevkaAile-Medium.ttf"), SIZE));
+    // The best the Google Fonts route can do, kept for contrast: x-heights 0.7% apart, so
+    // effectively matched -- but neither half carries box drawing.
+    push(ps, Pair("3-jbm-inter", "JetBrains Mono + Inter; no box drawing in either",
+                  f("JetBrainsMono-400.ttf"), f("JetBrainsMono-700.ttf"),
+                  f("Inter-400.ttf"), f("Inter-700.ttf"), SIZE));
+    return ps;
+}
+
+// Built by concatenation, NOT by backtick interpolation: `{` opens an interpolation in a
+// backtick literal and there is no `{{` escape, so a JSON object cannot be written as one.
+function config_json(Pair* p) -> string {
+    string s = "{\n  \"font\": {\n";
+    s += string("    \"path\": \"") + p.mono + string("\",\n");
+    s += string("    \"boldPath\": \"") + p.monoBold + string("\",\n");
+    s += string("    \"sansPath\": \"") + p.sans + string("\",\n");
+    s += string("    \"sansBoldPath\": \"") + p.sansBold + string("\",\n");
+    s += string("    \"size\": ") + to_string(p.size) + string("\n");
+    s += string("  }\n}\n");
+    return s;
+}
+
+function missing(Pair* p) -> string {
+    if (!is_file(p.mono)) { return p.mono; }
+    if (!is_file(p.monoBold)) { return p.monoBold; }
+    if (!is_file(p.sans)) { return p.sans; }
+    if (!is_file(p.sansBold)) { return p.sansBold; }
+    return "";
+}
+
+function shoot(Pair* p, string outdir, string exe) -> bool {
+    string gap = missing(p);
+    if (len(gap) > 0) {
+        print(`  {p.id}: no such font {gap} -- run scripts/repro/fetch_fonts.phorm`);
+        return false;
+    }
+
+    string cfgPath = `{outdir}/face_{p.id}.json`;
+    string shotPath = `{outdir}/face_{p.id}.png`;
+    FsResult<bool> w = write_text(cfgPath, config_json(p));
+    if (w.tag != Result<string, bool>::ok) {
+        print(`  {p.id}: {w.error}`);
+        return false;
+    }
+
+    string[] argv;
+    push(argv, exe);
+    push(argv, string("-O2"));
+    push(argv, string("scripts/ui_gl_demo.phorm"));
+
+    RunOpts o;
+    // G0 is the frame the demo opens as: three panes, the tree, a syntax-coloured document
+    // and the log. Every pair gets THIS one, because comparability is the whole point.
+    push(o.env_keys, string("UI_CONFIG"));   push(o.env_vals, cfgPath);
+    push(o.env_keys, string("UI_SCENE"));    push(o.env_vals, string("G0"));
+    push(o.env_keys, string("UI_SHOT"));     push(o.env_vals, shotPath);
+    push(o.env_keys, string("PHORM_MODULES_PATH"));
+    push(o.env_vals, cwd() + string("/scripts/modules"));
+    o.stdout_mode = Stdio::Pipe;
+    o.stderr_mode = Stdio::Pipe;
+    o.timeout_ms = 120000;
+
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok) {
+        print(`  {p.id}: {r.error}`);
+        return false;
+    }
+    // THE PNG IS THE ORACLE, not the exit code: the capture is gated on the window
+    // reaching foreground, so a run can exit 0 having written nothing at all.
+    if (!is_file(shotPath)) {
+        print(`  {p.id}: exit {r.ok.exit_code} but no shot -- window never got focus?`);
+        return false;
+    }
+    print(`  {p.id}  {shotPath}   ({p.note})`);
+    return true;
+}
+
+function main(int argc, char** argv) -> int {
+    string outdir = argc >= 2 ? string(argv[1]) : string("trace");
+    string exe = argc >= 3 ? string(argv[2]) : phorm_exe_of(".");
+    if (!is_dir(outdir)) {
+        print(`not a directory: {outdir}`);
+        return 2;
+    }
+    char* fontsEnv = getenv("UI_FONTS_DIR");
+    if (fontsEnv ==@ null) {
+        print(`face_compare: UI_FONTS_DIR must name the directory holding the candidate font files`);
+        return 2;
+    }
+    FONTS = fontsEnv;
+
+    int ok = 0;
+    Pair[] ps = pairs();
+    print(`{len(ps)} pairs, scene G0, {SIZE}px:`);
+    for ps : p {
+        if (shoot(&p, outdir, exe)) { ++ok; }
+    }
+    print(`{ok}/{len(ps)} shots written to {outdir}`);
+    return ok == int(len(ps)) ? 0 : 1;
+}

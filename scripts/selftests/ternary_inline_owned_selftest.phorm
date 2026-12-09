@@ -1,0 +1,109 @@
+// Regression: a ternary arm that is an #INLINE call returning an owned value takes that value, as an
+// arm that is an out-of-line call does.
+//
+// IRGen has two ways a producer announces an owned temporary: an out-of-line call's register-carried
+// result is a pending temporary (trackTemporary), an inline expansion's is its advertised return
+// slot (pendingOwnedSlot_). The ternary's merge asked the first alone, so an inline arm -- the
+// library's postfix `!` is one, `x = c ? mk(4)! : mk(8)!` -- read as a BORROW and was cloned: an
+// internal error for a type with no copy constructor ("emitCloneValue reached for
+// non-implicitly-copyable type"), a silent copy of a copyable one (cacotopos' dag_pack_cuda,
+// 2026-11-18).
+//
+// Checked: arms that are #inline calls returning a non-copyable owning value, register-carried
+// (8 bytes) and address-carried (larger), as an initializer and as an assignment, both directions;
+// the `!` form; an owning COPYABLE value (a string) through inline arms, its bytes intact; and an
+// inline owned result passed to a borrowed parameter. The allocation ledger (on in Release) fails
+// the run on a leak or a double free.
+import array;
+import string;
+import result;
+import testkit;
+
+struct Owned {
+    u8* p;
+}
+
+destructor Owned { free(this.p); }
+
+// a non-copyable owning value holding n in its first byte
+function owned_of(int n) -> Owned {
+    Owned o;
+    o.p =@ alloc(8);
+    o.p[0] = u8(n);
+    return o;
+}
+
+// ... larger than a register: address-carried
+struct Wide {
+    Owned o;
+    i64 tag;
+    i64 pad;
+}
+
+function wide_of(int n) -> Wide {
+    Wide w;
+    w.o = owned_of(n);
+    w.tag = n;
+    return w;
+}
+
+struct Holder {
+    Owned o;
+    int n;
+}
+
+function holder_of(int n) -> Holder {
+    Holder h;
+    h.o = owned_of(n);
+    h.n = n;
+    return h;
+}
+
+// #inline producers, each taking a temporary apart (as `!`'s T&& form does)
+#inline function take_owned(Holder&& h) -> Owned { return h.o; }
+#inline function take_wide(Wide&& w) -> Wide { return w; }
+#inline function named(int n) -> string { return `inline-owned-string-well-past-inline-storage-{n}`; }
+
+function mk(int n) -> Result<string, Owned> { return Result<string, Owned>::ok(owned_of(n)); }
+
+function first(const Owned* o) -> int { return o.p[0]; }
+
+function borrowed(Owned o) -> int { return o.p[0]; }
+
+function via_bang(bool c) -> Result<string, int> {
+    Owned x = mk(1)!;
+    x = c ? mk(4)! : mk(8)!;
+    Owned y = c ? mk(5)! : mk(9)!;
+    return Result<string, int>::ok(first(&x) * 10 + first(&y));
+}
+
+function main() -> int {
+    int fails = 0;
+    for [true, false] : c {
+        const int a = *c ? 4 : 8;
+        const int b = *c ? 5 : 9;
+        // register-carried, an initializer and an assignment
+        Owned i = *c ? take_owned(holder_of(4)) : take_owned(holder_of(8));
+        Owned s = owned_of(1);
+        s = *c ? take_owned(holder_of(5)) : take_owned(holder_of(9));
+        fails += ok(`an inline arm's register-carried owned value (c {*c})`, first(&i) == a && first(&s) == b);
+        // address-carried
+        Wide wi = *c ? take_wide(wide_of(4)) : take_wide(wide_of(8));
+        Wide ws = wide_of(1);
+        ws = *c ? take_wide(wide_of(5)) : take_wide(wide_of(9));
+        fails += ok(`an inline arm's address-carried owned value (c {*c})`,
+                    first(&wi.o) == a && wi.tag == a && first(&ws.o) == b && ws.tag == b);
+        // the library's `!`
+        const Result<string, int> r = via_bang(*c);
+        fails += ok(`a ternary of '!' arms (c {*c})`, r.tag == Result<string, int>::ok && r.ok == a * 10 + b);
+        // a copyable owning value: its bytes intact through the arms
+        string t = *c ? named(4) : named(8);
+        string u = "x";
+        u = *c ? named(5) : named(9);
+        fails += ok(`an inline arm's string (c {*c})`, t == `inline-owned-string-well-past-inline-storage-{a}` &&
+                                                       u == `inline-owned-string-well-past-inline-storage-{b}`);
+        // an inline owned result to a borrowed parameter
+        fails += ok(`an inline owned result borrowed by a call (c {*c})`, borrowed(take_owned(holder_of(a))) == a);
+    }
+    return fails;
+}

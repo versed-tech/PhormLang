@@ -1,0 +1,111 @@
+// SQLite3 Database Demo
+//
+// Uses the `sqlite` module (open / exec / query / next / get_*),
+// not raw FFI. Fallible calls return SqliteResult<T>; the postfix `!`
+// unwraps the ok value or early-returns the error to the caller.
+//
+// Prerequisites:
+//   - sqlite3.dll on PATH (or beside phorm.exe)
+//   - demo.db is created in the working directory if it doesn't exist.
+
+import sqlite;
+import string;
+
+// ===========================================================================
+// Schema + seed data
+// ===========================================================================
+
+function seed(Db* db) -> SqliteResult<int> {
+    print(`Creating tables...`);
+    exec(db, "DROP TABLE IF EXISTS employees")!;
+    exec(db, "CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT, department TEXT, salary REAL)")!;
+
+    print(`Inserting test data...`);
+    exec(db, "INSERT INTO employees (name, department, salary) VALUES ('Alice', 'Engineering', 95000.0)")!;
+    exec(db, "INSERT INTO employees (name, department, salary) VALUES ('Bob', 'Engineering', 87000.0)")!;
+    exec(db, "INSERT INTO employees (name, department, salary) VALUES ('Carol', 'Sales', 72000.0)")!;
+    exec(db, "INSERT INTO employees (name, department, salary) VALUES ('David', 'Sales', 68000.0)")!;
+    exec(db, "INSERT INTO employees (name, department, salary) VALUES ('Eve', 'Marketing', 78000.0)")!;
+    exec(db, "INSERT INTO employees (name, department, salary) VALUES ('Frank', 'Engineering', 102000.0)")!;
+    return SqliteResult<int>::ok(0);
+}
+
+// ===========================================================================
+// Queries
+// ===========================================================================
+
+function print_all(Db* db) -> SqliteResult<int> {
+    print(``);
+    print(`=== All Employees ===`);
+    Stmt q = query(db, "SELECT id, name, department, salary FROM employees ORDER BY name")!;
+    while (next(q)!) {
+        int id = get_int(q, 0);
+        string name = get_text(q, 1);
+        string dept = get_text(q, 2);
+        double salary = get_double(q, 3);
+        print(`{id}  {name}  {dept}  {salary}`);
+    }
+    return SqliteResult<int>::ok(0);
+}
+
+function print_department_stats(Db* db) -> SqliteResult<int> {
+    print(``);
+    print(`=== Department Statistics ===`);
+    Stmt q = query(db, "SELECT department, COUNT(*), AVG(salary) FROM employees GROUP BY department")!;
+    while (next(q)!) {
+        string dept = get_text(q, 0);
+        int count = get_int(q, 1);
+        double avg_salary = get_double(q, 2);
+        print(`{dept}: {count} employees, avg salary: {avg_salary}`);
+    }
+    return SqliteResult<int>::ok(0);
+}
+
+function print_high_earners(Db* db, double threshold) -> SqliteResult<int> {
+    print(``);
+    print(`=== Employees earning over {threshold} ===`);
+    Stmt q = query(db, "SELECT name, salary FROM employees WHERE salary > 80000 ORDER BY salary DESC")!;
+    while (next(q)!) {
+        string name = get_text(q, 0);
+        double salary = get_double(q, 1);
+        print(`{name}  {salary}`);
+    }
+    return SqliteResult<int>::ok(0);
+}
+
+// ===========================================================================
+// Demo body (everything fallible, so `!` can propagate to run_demo)
+// ===========================================================================
+
+function run_demo() -> SqliteResult<int> {
+    Db db = open("demo.db")!;
+    print(`Database opened successfully`);
+
+    seed(db)!;
+    print_all(db)!;
+    print_department_stats(db)!;
+    print_high_earners(db, 80000.0)!;
+
+    print(``);
+    Stmt q = query(db, "SELECT COUNT(*) FROM employees")!;
+    int total = 0;
+    if (next(q)!) { total = get_int(q, 0); }
+    print(`Total employees: {total}`);
+
+    return SqliteResult<int>::ok(0);
+}
+
+function main() -> int {
+    print(`SQLite Demo - Phorm Database Access`);
+    print(`====================================`);
+
+    SqliteResult<int> r = run_demo();
+    if (r.tag == SqliteResult<int>::error) {
+        print(`Database error: {r.error}`);
+        return 1;
+    }
+
+    print(``);
+    print(`Demo complete!`);
+    return 0;
+}

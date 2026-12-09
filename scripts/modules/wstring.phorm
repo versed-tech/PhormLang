@@ -1,0 +1,156 @@
+// ============================================================================
+// wstring.phorm — UTF-16 wide string for Windows API interop
+// ============================================================================
+//
+// Simple wide string backed by Array<u16>. No SSO — all heap-allocated.
+// Primarily for calling Windows W-suffix APIs (CreateFileW, etc.)
+//
+// Usage:
+//
+//   import wstring;
+//   import encoding;
+//
+//   wstring ws = wstring("Hello");          // from UTF-8 string
+//   string s = to_string(ws);              // back to UTF-8
+//   u16* ptr = data(&ws);                  // raw pointer for FFI
+//   print(`len: {len(ws)}`);               // code unit count
+
+import array;
+import string;
+import unicode_utf8;
+
+// ============================================================================
+// wstring struct — Array<u16> with null terminator
+// ============================================================================
+
+export struct wstring {
+    Array<u16> buf;
+};
+
+// --- Default constructor ---
+function wstring() -> wstring {
+    wstring result;
+    push(result.buf, 0);  // null terminator
+    return result;
+}
+
+// --- From UTF-8 string --- (an ill-formed sequence becomes U+FFFD)
+function wstring(string src) -> wstring {
+    wstring result;
+    size_t i = 0;
+    while (i < len(src)) {
+        DecodedChar c = decode_at(src, i);
+        i += c.len;
+        u16<2> units;
+        u32 n = utf16_encode(c.cp, &units[0]);
+        for 0..n : k { push(result.buf, units[k]); }
+    }
+    push(result.buf, 0);  // null terminator
+    return result;
+}
+
+// --- From char* ---
+function wstring(char* src) -> wstring {
+    return string(src);
+}
+
+// ============================================================================
+// Accessors
+// ============================================================================
+
+// Length in UTF-16 code units (not including null terminator)
+export function len(wstring ws) -> size_t {
+    size_t n = len(ws.buf);
+    if (n > 0) { return n - 1; }  // exclude null terminator
+    return 0;
+}
+
+export function empty(wstring ws) -> bool {
+    return len(ws) == 0;
+}
+
+// Raw u16 pointer for FFI (null-terminated)
+export function data(wstring* ws) -> u16* {
+    return ws.buf.ptr;
+}
+
+// Code unit at index
+export function charAt(wstring ws, size_t i) -> u16 {
+    return ws.buf[i];
+}
+
+// ============================================================================
+// Conversion back to UTF-8
+// ============================================================================
+
+// An unpaired surrogate becomes U+FFFD: a `string` holds well-formed UTF-8.
+export function to_string(wstring ws) -> string {
+    string result_;
+    size_t n = len(ws);
+    size_t i = 0;
+    while (i < n) {
+        DecodedChar c = utf16_decode(ws.buf.ptr, n, i);
+        append_codepoint(&result_, c.cp);
+        i += c.len;
+    }
+    return result_;
+}
+
+// ============================================================================
+// Mutation
+// ============================================================================
+
+export function append(wstring* ws, wstring other) -> void {
+    // Remove our null terminator, append other's data including null terminator
+    if (len(ws.buf) > 0) { pop(ws.buf); }
+    size_t n = len(other.buf);
+    size_t i = 0;
+    while (i < n) {
+        push(ws.buf, other.buf[i]);
+        ++i;
+    }
+}
+
+export function append(wstring* ws, string s) -> void {
+    wstring other = s;
+    append(ws, other);
+}
+
+export function clear(wstring* ws) -> void {
+    while (len(ws.buf) > 0) { pop(ws.buf); }
+    push(ws.buf, 0);
+}
+
+// ============================================================================
+// Comparison
+// ============================================================================
+
+export operator == (wstring a, wstring b) -> bool {
+    size_t la = len(a);
+    size_t lb = len(b);
+    if (la != lb) { return false; }
+    size_t i = 0;
+    while (i < la) {
+        if (a.buf[i] != b.buf[i]) { return false; }
+        ++i;
+    }
+    return true;
+}
+
+export operator != (wstring a, wstring b) -> bool {
+    return !(a == b);
+}
+
+export operator < (wstring a, wstring b) -> bool {
+    size_t la = len(a);
+    size_t lb = len(b);
+    size_t n = la;
+    if (lb < n) { n = lb; }
+    size_t i = 0;
+    while (i < n) {
+        if (a.buf[i] < b.buf[i]) { return true; }
+        if (a.buf[i] > b.buf[i]) { return false; }
+        ++i;
+    }
+    return la < lb;
+}

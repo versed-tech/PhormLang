@@ -1,0 +1,15 @@
+// ============================================================================
+// unicode_width.phorm -- each codepoint's display width, from the UCD
+// ============================================================================
+//
+// One two-stage table of the WIDTH_* classes (unicode_ucd), from EastAsianWidth.txt
+// (UAX #11), DerivedGeneralCategory.txt and DerivedCoreProperties.txt, built by
+// tools/unicode_gen (see unicode_ucd) into unicode_width_data. Programs use it through
+// the `unicode` module's display_width, which also applies the per-grapheme rules (emoji
+// presentation, ZWJ sequences).
+
+import std;
+import unicode_ucd;
+import unicode_width_data;
+
+export const StageTable WIDTH = width_table();

@@ -1,0 +1,120 @@
+// ring_bench.phorm -- make_contiguous by rebuilding against rotating in place.
+//
+// THE QUESTION. `ring_array`'s `make_contiguous` rotates by REBUILDING: it
+// allocates a fresh block, memcpys the one or two live runs into it in order,
+// and swaps. Rust's `VecDeque::make_contiguous` rotates IN PLACE.
+//
+// The rebuild's cost is one allocation + one free + a memcpy of the live
+// elements. The in-place rotation is a three-reversal rotate of the WHOLE
+// buffer -- no allocation, but it touches every slot including the unused gap,
+// and it moves each element up to three times rather than once.
+//
+// So the trade is: rebuild pays an allocator round trip and copies `count`
+// elements once; in-place pays no allocator and copies `capacity` elements
+// three times. Which wins depends on the allocator's speed against the
+// capacity/count ratio, and that is exactly the kind of thing a benchmark
+// settles and reasoning does not.
+//
+// FAIRNESS. Both paths start from an identically-constructed WRAPPED ring
+// (worst case: the live range straddles the end of the buffer, so the rebuild
+// does two memcpys and the rotation has real work). Both are checked to produce
+// the same logical order, so a broken path cannot post a fast time.
+import ring_array;
+import array;
+import memory;
+import string;
+
+// Drive a ring into a wrapped state with `count` live elements in a buffer of at
+// least `cap_hint`, with the live range straddling the end.
+function build_wrapped(ring_array<int> r, int count) -> void {
+    clear(r);
+    reserve(r, size_t(count) * 2);
+    // Fill, drain most of it to push `head` deep into the buffer, then refill so
+    // the live range wraps past the end.
+    size_t cap = capacity(r);
+    for 0..cap : i { push_back(r, int(i)); }
+    size_t drop = cap - (cap / 4);
+    for 0..drop : i { pop_front(r); }
+    for 0..drop : i { push_back(r, int(1000 + i)); }
+}
+
+// The in-place alternative: rotate the whole buffer left by `head` using three
+// reversals, which brings element 0 to slot 0. A rotation is a permutation, so
+// no element is duplicated and the unused gap slots simply move with everything
+// else -- they stay exactly-once, which is what the destructor's null-drop
+// contract needs.
+function reverse_range(int* p, size_t lo, size_t hi) -> void {
+    size_t i = lo;
+    size_t j = hi;
+    while (i + 1 <= j && j > 0 && i < j) {
+        int t = *(p +@ i);
+        *(p +@ i) = *(p +@ j);
+        *(p +@ j) = t;
+        ++i;
+        if (j == 0) { break; }
+        --j;
+    }
+}
+
+function make_contiguous_inplace(ring_array<int> r) -> void {
+    size_t cap = len(r.buf);
+    if (cap == 0 || r.head == 0) { return; }
+    int* p = begin(r.buf);
+    // rotate-left by head == reverse[0,head) ; reverse[head,cap) ; reverse[0,cap)
+    reverse_range(p, 0, r.head - 1);
+    reverse_range(p, r.head, cap - 1);
+    reverse_range(p, 0, cap - 1);
+    r.head = 0;
+}
+
+function order_ok(ring_array<int> r) -> bool {
+    // Every element must still be reachable in the same logical order; compare
+    // the ring's own view against a linear read of the buffer from slot 0.
+    size_t n = len(r);
+    if (n == 0) { return true; }
+    int* p = begin(r.buf);
+    for 0..n : i {
+        if (*at(r, i) != *(p +@ i)) { return false; }
+    }
+    return true;
+}
+
+function run_pair(int count, int rounds) -> void {
+    double best_rebuild = 1000000.0;
+    double best_inplace = 1000000.0;
+    int bad = 0;
+
+    for 0..rounds : k {
+        ring_array<int> a;
+        build_wrapped(a, count);
+        int a0 = *front(a);
+        u64 t0 = timer_start();
+        span<int> s = make_contiguous(a);
+        double ms0 = timer_elapsed_ms(t0);
+        if (len(s) != len(a) || *front(a) != a0 || !order_ok(a)) { bad += 1; }
+        if (ms0 < best_rebuild) { best_rebuild = ms0; }
+
+        ring_array<int> b;
+        build_wrapped(b, count);
+        int b0 = *front(b);
+        u64 t1 = timer_start();
+        make_contiguous_inplace(b);
+        double ms1 = timer_elapsed_ms(t1);
+        if (*front(b) != b0 || !order_ok(b)) { bad += 1; }
+        if (ms1 < best_inplace) { best_inplace = ms1; }
+    }
+
+    double delta = (best_inplace - best_rebuild) / best_rebuild * 100.0;
+    print(`  live={count}: rebuild {best_rebuild}ms  in-place {best_inplace}ms  delta {delta}%  (bad={bad})`);
+    print(`BENCHRESULT ring_bench.rebuild_{count} {best_rebuild} ms`);
+    print(`BENCHRESULT ring_bench.inplace_{count} {best_inplace} ms`);
+}
+
+function main() -> int {
+    print("ring_array make_contiguous: rebuild (shipped) vs in-place three-reversal rotate");
+    print("wrapped ring, best-of-rounds, identical construction per path");
+    run_pair(10000,   9);
+    run_pair(100000,  7);
+    run_pair(1000000, 5);
+    return 0;
+}

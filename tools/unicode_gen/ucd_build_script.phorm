@@ -1,0 +1,53 @@
+// Script and Script_Extensions from Scripts.txt, ScriptExtensions.txt and the sc lines
+// of PropertyValueAliases.txt. Run by gen_unicode_tables.phorm; see unicode_ucd.
+
+import std;
+import unicode_ucd;
+
+export function build_script() -> ScriptTables {
+    ScriptTables t;
+    t.values = property_values("sc");
+    u16[] vals;
+    resize(vals, CODEPOINT_LIMIT);
+    u16 unknown = value_index(&t.values, "Zzzz");
+    for vals : v { v = unknown; }
+    for ucd_rows("Scripts.txt") : row {
+        u16 v = value_index(&t.values, row.fields[0]);
+        for row.lo..=row.hi : cp { vals[cp] = v; }
+    }
+    t.ranges = ranges_by_value(vals, len(t.values));
+    verify_totals("Scripts.txt", &t.ranges, &t.values, 1);
+    t.lookup = two_stage(vals);
+
+    // A codepoint ScriptExtensions.txt lists has exactly the scripts it lists; every
+    // other codepoint's extensions are its Script alone.
+    u16[][] lists;            // lists[k - 1]: the scripts of the k-th listed row
+    u16[] listOf;             // codepoint -> its row's k, 0 when not listed
+    resize(listOf, CODEPOINT_LIMIT);
+    for ucd_rows("ScriptExtensions.txt") : row {
+        u16[] scripts;
+        for split(row.fields[0], ' ') : name {
+            if (!empty(name)) { push(scripts, value_index(&t.values, name)); }
+        }
+        push(lists, move(scripts));
+        u16 k = u16(len(lists));
+        for row.lo..=row.hi : cp { listOf[cp] = k; }
+    }
+    u32[][] ext;
+    resize(ext, len(t.values));
+    u32 run_lo = 0;
+    for 1..=CODEPOINT_LIMIT : cp {
+        if (cp < CODEPOINT_LIMIT && vals[cp] == vals[run_lo] && listOf[cp] == listOf[run_lo]) {
+            continue;
+        }
+        u16 k = listOf[run_lo];
+        if (k == 0) {
+            append_range(&ext[vals[run_lo]], run_lo, cp - 1);
+        } else {
+            for lists[k - 1] : v { append_range(&ext[v], run_lo, cp - 1); }
+        }
+        run_lo = cp;
+    }
+    t.extensions = pack_ranges(ext);
+    return t;
+}

@@ -1,0 +1,11 @@
+import string;
+function main() -> int {
+    i64 acc = i64(0);
+    for 0..3 : k {
+        int s = 0;
+        for 0..4 : i { for 0..4 : j { s = s + (int(i) * 4 + int(j)) + int(k); } }
+        acc += i64(s);
+    }
+    int r = int(acc);
+    print(`r={r}`); return 0;
+}

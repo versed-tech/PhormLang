@@ -1,0 +1,120 @@
+// Self-test: partial unrolling of an INCLUSIVE ascending loop (`while (i <= hi)`) whose
+// IV runs at the top of the int range. The unroller sends hi > INT_MAX - 1 to the rolled
+// remainder (the only value where the main loop's last advance would wrap), and SCEV
+// takes that guard as the proof that lets the main loop's IV be widened -- so the
+// widened index must still address exactly what the narrow one did. Every remainder
+// length up to hi = INT_MAX - 1, and windows crossing zero, against an i64-counted
+// reference. `p` is offset so that p[i] lands inside a small buffer for huge i.
+import array;
+import string;
+import testkit;
+
+// Single-block body: the flat partial unroller.
+#noinline function incl_mix(int* p, int lo, int hi) -> int {
+    int s = 0;
+    int i = lo;
+    while (i <= hi) {
+        s = s * 3 + p[i];
+        ++i;
+    }
+    return s;
+}
+
+// A branch in the body, the index used in one arm (NarrowIvRecurrence carries `++i` past
+// the join that arm's in-place widen creates, so the loop counts and unrolls).
+#noinline function incl_branchy(int* p, int lo, int hi) -> int {
+    int s = 0;
+    int i = lo;
+    while (i <= hi) {
+        if (*(p +@ i) % 3 == 0) { s = s + i; } else { s = s - *(p +@ i); }
+        ++i;
+    }
+    return s;
+}
+
+// An early exit: the region-clone unroller, whose guard skips to the original loop.
+#noinline function incl_until(int* p, int lo, int hi, int stop) -> int {
+    int s = 0;
+    int i = lo;
+    while (i <= hi) {
+        const int v = *(p +@ i);
+        if (v == stop) { return s - 7; }
+        s = s * 3 + v;
+        ++i;
+    }
+    return s;
+}
+
+function ref_until(int* a, i64 base, i64 lo, i64 hi, int stop) -> int {
+    int s = 0;
+    for (i64 j = lo; j <= hi; ++j) {
+        const int v = a[j - base];
+        if (v == stop) { return s - 7; }
+        s = s * 3 + v;
+    }
+    return s;
+}
+function ref_mix(int* a, i64 base, i64 lo, i64 hi) -> int {
+    int s = 0;
+    for (i64 j = lo; j <= hi; ++j) { s = s * 3 + a[j - base]; }
+    return s;
+}
+function ref_branchy(int* a, i64 base, i64 lo, i64 hi) -> int {
+    int s = 0;
+    for (i64 j = lo; j <= hi; ++j) {
+        const int v = a[j - base];
+        if (v % 3 == 0) { s = s + int(j); } else { s = s - v; }
+    }
+    return s;
+}
+
+function check_window(int* a, int base, int lo, int hi) -> int {
+    int fails = 0;
+    int* p = a -@ base;
+    fails += eq_u64(`incl_mix({lo}, {hi})`, i64(incl_mix(p, lo, hi)),
+                    i64(ref_mix(a, base, lo, hi)));
+    fails += eq_u64(`incl_branchy({lo}, {hi})`, i64(incl_branchy(p, lo, hi)),
+                    i64(ref_branchy(a, base, lo, hi)));
+    // A stop value that never occurs (every trip runs out at hi), and one that does.
+    fails += eq_u64(`incl_until({lo}, {hi}, 999)`, i64(incl_until(p, lo, hi, 999)),
+                    i64(ref_until(a, base, lo, hi, 999)));
+    fails += eq_u64(`incl_until({lo}, {hi}, {a[50]})`, i64(incl_until(p, lo, hi, a[50])),
+                    i64(ref_until(a, base, lo, hi, a[50])));
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    int[] a;
+    for 0..64 : i { push(a, int((i * 37 + 11) % 101) - 50); }
+    int* a0 = begin(a);
+
+    // The top of the range: base so that INT_MAX - 1 maps to the buffer's end.
+    const int top = 2147483646;
+    const int topBase = top - 63;
+    for (int len = 0; len <= 24; ++len) {
+        for (int below = 0; below <= 3; ++below) {
+            const int hi = top - below;
+            fails += check_window(a0, topBase, hi - len + 1, hi);
+        }
+    }
+    // hi = INT_MAX, the one value the headroom guard sends to the rolled loop. Entered,
+    // the source loop ends only by its early exit (past INT_MAX it wraps), so the stop
+    // value is the element at i = INT_MAX.
+    const int imax = 2147483647;
+    const int maxBase = imax - 63;
+    int* pm = a0 -@ maxBase;
+    for (int len = 1; len <= 24; ++len) {
+        const int lo = imax - len + 1;
+        fails += eq_u64(`incl_until({lo}, INT_MAX)`, i64(incl_until(pm, lo, imax, a[63])),
+                        i64(ref_until(a0, maxBase, lo, imax, a[63])));
+    }
+    // Windows crossing zero.
+    for (int len = 0; len <= 24; ++len) {
+        fails += check_window(a0, -32, -len / 2, len - len / 2 - 1);
+    }
+
+    if (fails == 0) { print("unroll_inclusive_selftest: all passed"); }
+    else { print(`unroll_inclusive_selftest: {fails} FAIL`); }
+    return fails;
+}

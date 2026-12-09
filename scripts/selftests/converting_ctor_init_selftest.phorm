@@ -1,0 +1,58 @@
+// converting_ctor_init_selftest.phorm -- a declaration initialized by a constructor call of
+// ANOTHER type converts that call's value: `Tag t = string("solo")` builds a string and passes it
+// to Tag(string). The declaration took any constructor call for its own type's and ran
+// string(const char*) as if it built `t`, passing the literal where string's hidden return
+// pointer goes, so the string constructor read a null text.
+import string;
+import testkit;
+
+struct Tag { size_t n; }
+function Tag(char* s) -> Tag {
+    Tag t;
+    t.n = strlen(s);
+    return t;
+}
+function Tag(string s) -> Tag {
+    Tag t;
+    t.n = len(s) + 100;
+    return t;
+}
+destructor Tag { }
+
+// A source reaching the constructor through another conversion: a literal or a view becomes the
+// string WrapS(string) takes, as `WrapS("hello")` makes it; an `int*` is read for WrapI(int).
+struct WrapS { string s; }
+function WrapS(string s) -> WrapS { WrapS w; w.s = s; return w; }
+struct WrapI { int v; }
+function WrapI(int v) -> WrapI { WrapI r; r.v = v; return r; }
+
+// The one local every return names is built in the return slot (NRVO) only when it has the
+// return type: a string_view there was handed back as the string's own bytes.
+function first5(string_view src) -> string {
+    string_view sv = subview(src, 0, 5);
+    return sv;
+}
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+    Tag a = string("solo");
+    fails += eq_z("a constructed string, converted by Tag(string)", a.n, 104);
+    Tag b = Tag("solo");
+    fails += eq_z("Tag's own constructor, written out", b.n, 4);
+    Tag c = Tag(string("solo"));
+    fails += eq_z("Tag(string) of a constructed string", c.n, 104);
+    string f = first5(view("hello world"));
+    fails += ok("a returned string_view becomes the string it converts to", f == "hello");
+    WrapS w1 = "hello";
+    fails += ok("a literal through string(char*) into WrapS(string)", w1.s == "hello");
+    string t = "world";
+    string_view sv = t;
+    WrapS w2 = sv;
+    fails += ok("a view through string(string_view) into WrapS(string)", w2.s == "world");
+    int seven = 7;
+    int* np = &seven;
+    WrapI wi = np;
+    fails += eq_i("an int* read for WrapI(int)", wi.v, 7);
+    return fails;
+}

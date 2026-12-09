@@ -1,0 +1,138 @@
+// Regression: a value defined AFTER a mid-block conditional exit, reused in a
+// block that the defining block only "block-dominates".
+//
+// Sibling of loop_scjoin_selftest.phorm -- same malformed-block family, caught
+// at the other end. That one covers a CONSUMER guard
+// (InstrAccess::endsWithSoleTerminator) added when block-folding tripped over
+// the shape; this one covers the PRODUCER fix that stops the shape existing.
+// Kept in its own file because loop_scjoin_selftest deliberately imports
+// nothing but testkit -- `import std;` perturbs its layout enough to hide ITS
+// bug, and this test needs strings.
+//
+// The shape: branch-context `||` lowered to ONE block containing
+//     Jcc -> scjoin ; <RHS operand evaluation> ; Jcc -> target ; jmp -> scjoin
+// i.e. four control-flow ops with vreg DEFS between the exits. Block-level
+// dominance then lies -- the block "dominates" scjoin while the defs after the
+// first Jcc never execute on that edge. reference/appendix-cfg.tex defines a
+// basic block as single-exit precisely so dominance-based passes can trust it.
+//
+// At -O2, CSE shares a frame-slot LEA defined after the first Jcc (its
+// FLAG_FRAME_SLOT carve-out makes such LEAs value-numbered), SimplifyCfg merges a
+// USER of it into the join, and the join is reached by the edge that skips the
+// def: the first loop iteration reads a stale register.
+//
+// Trigger needs all of: a loop, a short-circuit `||` whose LEFT operand
+// short-circuits on the first iteration, a struct returned BY VALUE from a
+// bounds-checked accessor (so it spills to a frame slot whose address is the
+// CSE'd LEA), and a field read on the RHS of the `||`.
+//
+// Only -O2 miscompiles, in both engines.
+
+import string;
+import array;
+import testkit;
+
+struct Cell { u8 ch; u8 style; };
+
+function Cell(u8 ch, u8 style) -> Cell {
+    Cell r;
+    r.ch = ch;
+    r.style = style;
+    return r;
+}
+
+struct Buf { i32 cols; Cell[] cells; };
+
+// Bounds-checked, returns BY VALUE -- the returned struct lands in a frame slot
+// and the LEA of that slot is what CSE shares across blocks.
+function cell_at(Buf* b, i32 col) -> Cell {
+    if (col < 0 || col >= b.cols) { return Cell(u8(0), u8(0)); }
+    return b.cells[size_t(col)];
+}
+
+function style_tag(string* o, u8 style) -> void {
+    append(o, "<");
+    if ((style & u8(1)) != u8(0)) { append(o, "b"); }
+    if ((style & u8(2)) != u8(0)) { append(o, "d"); }
+    append(o, ">");
+}
+
+// `!seen || cell.style != cur` is the short-circuit: on the FIRST iteration
+// `!seen` is true, so the RHS -- which reads cell.style through the CSE'd
+// frame-slot address -- is skipped, and the join must not depend on a value
+// defined on the skipped path.
+function run(Buf* b, i32 lo, i32 hi) -> string {
+    string out;
+    u8 cur = 0;
+    bool seen = false;
+
+    // A string interpolation before the loop is part of the trigger: it creates
+    // the other frame-slot temporaries CSE unifies against.
+    append(out, `[{lo + 1}:{hi + 1}]`);
+
+    for (i32 c = lo; c <= hi; ++c) {
+        Cell cell = cell_at(b, c);
+        if (!seen || cell.style != cur) {
+            style_tag(&out, cell.style);
+            cur = cell.style;
+            seen = true;
+        }
+        // A zero cell renders as a space, mirroring the code this was reduced
+        // from -- and keeping the expected strings printable rather than
+        // NUL-terminated.
+        u8 ch = cell.ch;
+        if (ch == u8(0)) { ch = ' '; }
+        append(out, char(ch));
+    }
+    return out;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // All cells identical and unstyled: one style tag, then the characters.
+    {
+        Buf b;
+        b.cols = 8;
+        for (i32 i = 0; i < 8; ++i) { push(b.cells, Cell(u8('b'), u8(0))); }
+        // Pre-fix at -O2 this produced "[1:4]<bd>a bbb" style garbage: the
+        // first cell read a stale pointer, yielding a character from an
+        // unrelated temporary and a nonzero style.
+        fails += eq_s("uniform run", run(&b, 0, 3), "[1:4]<>bbbb");
+    }
+
+    // A style change mid-run must emit a second tag -- proves the RHS of the
+    // `||` is actually evaluated once `seen` is true.
+    {
+        Buf b;
+        b.cols = 4;
+        push(b.cells, Cell(u8('x'), u8(0)));
+        push(b.cells, Cell(u8('y'), u8(1)));
+        push(b.cells, Cell(u8('z'), u8(1)));
+        push(b.cells, Cell(u8('w'), u8(0)));
+        fails += eq_s("style transitions", run(&b, 0, 3),
+                      "[1:4]<>x<b>yz<>w");
+    }
+
+    // Single iteration: the short-circuit path is the ONLY path taken, so the
+    // value defined after the exit is never defined at all.
+    {
+        Buf b;
+        b.cols = 2;
+        push(b.cells, Cell(u8('q'), u8(2)));
+        push(b.cells, Cell(u8('r'), u8(0)));
+        fails += eq_s("single iteration", run(&b, 0, 0), "[1:1]<d>q");
+    }
+
+    // Out-of-range index goes through cell_at's early return, a second
+    // mid-block exit in the same family.
+    {
+        Buf b;
+        b.cols = 1;
+        push(b.cells, Cell(u8('k'), u8(0)));
+        fails += eq_s("past the end reads the zero cell", run(&b, 0, 1),
+                      "[1:2]<>k ");
+    }
+
+    return fails;
+}

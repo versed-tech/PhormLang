@@ -1,0 +1,485 @@
+// ttf_subset -- keep the glyphs the UI draws, drop the forty-five thousand it does not.
+//
+// WHY: Iosevka was chosen because it ships COMPLETE rather than subset to Latin -- it is
+// the only face measured that carries the U+2500 box drawing
+// the table widget rules its columns with. That completeness is 46,791 glyphs and 10.8 MB a
+// weight. The UI seeds its atlas with 242 codepoints. We use about one percent of the file,
+// hold the whole of it resident (a `ttf.Face` keeps the bytes, because the tables are
+// offsets into them), and re-read it on every launch.
+//
+// THE ORACLE. `pyftsubset` (fonttools) was run first, not as the implementation but as the
+// reference this is measured against, exactly as FASM is a dev-time oracle for `inphorm`'s
+// byte encoder and never a runtime dependency. It answers what the output SHOULD weigh:
+//
+//     coverage                                  glyphs     bytes
+//     242 seeded codepoints                        264    35,836
+//     + full box drawing, blocks, geometric        772   103,096
+//     + Latin Ext, Greek, Cyrillic, math         1,829   225,828
+//     (unsubset Iosevka-Regular)                46,791 10,822,640
+//
+// BYTES ARE COPIED, NOT RE-ENCODED. `face_outline` is a lossy view -- it drops the 2x2
+// component transforms and every hinting instruction -- so a subsetter built on it would
+// quietly degrade the face it exists to preserve. Each kept glyph's raw `glyf` span is
+// copied verbatim and only the component glyph ids inside a composite are patched.
+//
+// Usage: phorm scripts/ttf_subset.phorm <in.ttf> <out.ttf> [ranges]
+//   ranges default to the UI's own coverage; "20-7E,2500-257F" style, hex, comma separated.
+
+import std;
+import fs;
+import raster;
+import ttf;
+
+// The default coverage, and it is a DECISION rather than a measurement of today's atlas.
+//
+// `ui_gl._atlas_seed` seeds 242 codepoints, but anything else renders a frame later through
+// the on-demand path -- so subsetting to exactly the seed would turn every unseeded
+// character into tofu, which is the failure that disqualified the Google Fonts faces in the
+// first place. This keeps everything a coding harness plausibly shows: Latin and its
+// extensions, Greek, Cyrillic, punctuation, arrows, math, and the whole box-drawing and
+// block-element range. CJK is the deliberate omission.
+const string DEFAULT_RANGES = string(
+    "20-7E,A0-24F,370-3FF,400-4FF,2000-206F,2190-21FF,2200-22FF,2500-25FF,2600-26FF");
+
+// --- big-endian output -------------------------------------------------------
+//
+// The same most-significant-byte-first convention the reader uses; TrueType predates the
+// x86 monoculture and never moved.
+
+function put_u8(u8[]* d, u32 v) -> void { push(*d, u8(v & u32(0xFF))); }
+
+function put_u16(u8[]* d, u32 v) -> void {
+    put_u8(d, (v >> 8) & u32(0xFF));
+    put_u8(d, v & u32(0xFF));
+}
+
+function put_u32(u8[]* d, u32 v) -> void {
+    put_u16(d, (v >> 16) & u32(0xFFFF));
+    put_u16(d, v & u32(0xFFFF));
+}
+
+function set_u32(u8[]* d, size_t at, u32 v) -> void {
+    (*d)[at] = u8((v >> 24) & u32(0xFF));
+    (*d)[at + size_t(1)] = u8((v >> 16) & u32(0xFF));
+    (*d)[at + size_t(2)] = u8((v >> 8) & u32(0xFF));
+    (*d)[at + size_t(3)] = u8(v & u32(0xFF));
+}
+
+function set_u16(u8[]* d, size_t at, u32 v) -> void {
+    (*d)[at] = u8((v >> 8) & u32(0xFF));
+    (*d)[at + size_t(1)] = u8(v & u32(0xFF));
+}
+
+function put_bytes(u8[]* d, u8[]* src, size_t from, size_t n) -> void {
+    for 0..n : i { push(*d, (*src)[from + i]); }
+}
+
+// Every table starts on a four-byte boundary and its checksum is taken over the PADDED
+// length, so the padding is part of the format rather than tidiness.
+function pad4(u8[]* d) -> void {
+    while (len(*d) % size_t(4) != size_t(0)) { push(*d, u8(0)); }
+}
+
+// --- range parsing -----------------------------------------------------------
+
+function parse_hex(string s, u32* out) -> bool {
+    if (len(s) == 0) { return false; }
+    u32 v = 0;
+    for 0..len(s) : i {
+        char c = s[i];
+        u32 d = 0;
+        if (c >= '0' && c <= '9') { d = u32(int(c) - int('0')); }
+        else if (c >= 'a' && c <= 'f') { d = u32(int(c) - int('a') + 10); }
+        else if (c >= 'A' && c <= 'F') { d = u32(int(c) - int('A') + 10); }
+        else { return false; }
+        v = v * u32(16) + d;
+    }
+    out = v;
+    return true;
+}
+
+function parse_ranges(string spec, oset<int>* cps) -> bool {
+    string_view[] parts = split(spec, ',');
+    for parts : p {
+        string item = trim(p);
+        if (len(item) == 0) { continue; }
+        size_t dash = find(item, '-');
+        u32 lo = 0;
+        u32 hi = 0;
+        if (dash == NPOS) {
+            if (!parse_hex(item, &lo)) { return false; }
+            hi = lo;
+        } else {
+            if (!parse_hex(substr(item, 0, dash), &lo)) { return false; }
+            if (!parse_hex(substr(item, dash + size_t(1)), &hi)) { return false; }
+        }
+        if (hi < lo) { return false; }
+        for lo..(hi + u32(1)) : c { add(*cps, int(c)); }
+    }
+    return true;
+}
+
+// --- glyph selection ---------------------------------------------------------
+
+// The components a composite glyph is built from. A composite may reference another
+// composite, so the caller closes over this transitively -- dropping a component would
+// leave an accented letter referring to a glyph id that no longer exists, which is a
+// corrupt file rather than a missing accent.
+function composite_components(Face* f, int gid, int[]* out) -> void {
+    u32 start = 0;
+    u32 end = 0;
+    if (!face_glyph_span(f, gid, &start, &end)) { return; }
+    if (end <= start) { return; }
+
+    size_t at = size_t(f.glyfOff) + size_t(start);
+    if (at + size_t(10) > len(f.data)) { return; }
+    if (int(be_i16(f.data, at)) >= 0) { return; }   // simple glyph, no components
+
+    size_t p = at + size_t(10);
+    bool more = true;
+    while (more) {
+        if (p + size_t(4) > len(f.data)) { return; }
+        u32 cflags = be_u16(f.data, p);
+        push(*out, int(be_u16(f.data, p + size_t(2))));
+        p += size_t(4);
+        // Skip the arguments and any transform, to reach the next component record.
+        p += (cflags & u32(0x0001)) != u32(0) ? size_t(4) : size_t(2);   // ARG_1_AND_2_ARE_WORDS
+        if ((cflags & u32(0x0008)) != u32(0)) { p += size_t(2); }        // WE_HAVE_A_SCALE
+        else if ((cflags & u32(0x0040)) != u32(0)) { p += size_t(4); }   // X_AND_Y_SCALE
+        else if ((cflags & u32(0x0080)) != u32(0)) { p += size_t(8); }   // TWO_BY_TWO
+        more = (cflags & u32(0x0020)) != u32(0);                         // MORE_COMPONENTS
+    }
+}
+
+// --- table builders ----------------------------------------------------------
+
+// `cmap` format 4, the BMP table every consumer reads.
+//
+// SEGMENTS ARE RUNS, not one per codepoint. A run is a stretch where the new glyph id minus
+// the codepoint holds constant, which is exactly what `idDelta` encodes; one segment per
+// codepoint would be correct and about eight times larger for no gain.
+function build_cmap(oset<int>* cps, umap<int, int>* newGid) -> u8[] {
+    int[] starts;
+    int[] ends;
+    int[] deltas;
+
+    bool open_ = false;
+    int runStart = 0;
+    int runPrev = 0;
+    int runDelta = 0;
+    for *cps : cursor {
+        // BOUND BY VALUE FIRST. The cursor is a POINTER into the set, and comparing it
+        // against an int with `==` is the case the compiler warns about -- it would compare
+        // through the pointer here, which happens to be right and reads as if by accident.
+        int cp = cursor;
+        if (!contains(*newGid, cp)) { continue; }
+        int g = get(*newGid, cp);
+        int delta = g - cp;
+        if (open_ && cp == runPrev + 1 && delta == runDelta) {
+            runPrev = cp;
+            continue;
+        }
+        if (open_) {
+            push(starts, runStart); push(ends, runPrev); push(deltas, runDelta);
+        }
+        open_ = true;
+        runStart = cp;
+        runPrev = cp;
+        runDelta = delta;
+    }
+    if (open_) { push(starts, runStart); push(ends, runPrev); push(deltas, runDelta); }
+
+    // The format REQUIRES a final 0xFFFF segment, and a reader that trusts the spec will
+    // walk off the end without it.
+    push(starts, 0xFFFF); push(ends, 0xFFFF); push(deltas, 1);
+
+    u32 segCount = u32(len(starts));
+    u8[] sub;
+    put_u16(&sub, 4);                       // format
+    put_u16(&sub, u32(16) + segCount * u32(8));  // length
+    put_u16(&sub, 0);                       // language
+    put_u16(&sub, segCount * u32(2));            // segCountX2
+    u32 sr = 2;
+    u32 es = 0;
+    while (sr * u32(2) <= segCount * u32(2)) { sr = sr * u32(2); ++es; }
+    put_u16(&sub, sr);                           // searchRange
+    put_u16(&sub, es);                           // entrySelector
+    put_u16(&sub, segCount * u32(2) - sr);       // rangeShift
+    // INDEXED, not container-for: `for ends : e` binds a POINTER cursor, and an explicit
+    // cast on it casts the address rather than the value.
+    for 0..len(ends) : i { put_u16(&sub, ends[i]); }
+    put_u16(&sub, 0);                       // reservedPad
+    for 0..len(starts) : i { put_u16(&sub, starts[i]); }
+    for 0..len(deltas) : i { put_u16(&sub, u32(deltas[i]) & u32(0xFFFF)); }
+    for 0..segCount : i { put_u16(&sub, 0); }   // idRangeOffset, all direct
+
+    u8[] out;
+    put_u16(&out, 0);   // version
+    put_u16(&out, 1);   // numTables
+    put_u16(&out, 3);   // platformID: Windows
+    put_u16(&out, 1);   // encodingID: Unicode BMP
+    put_u32(&out, 12);  // offset to the subtable
+    put_bytes(&out, &sub, 0, len(sub));
+    return out;
+}
+
+// --- the sfnt ----------------------------------------------------------------
+
+struct Table {
+    string tag;
+    u8[] data;
+};
+
+function Table(char* tag, u8[] data) -> Table {
+    Table t;
+    t.tag = tag;
+    t.data = data;
+    return t;
+}
+
+function table_checksum(u8[]* d) -> u32 {
+    u32 sum = 0;
+    size_t n = len(*d);
+    size_t i = 0;
+    while (i < n) {
+        u32 w = 0;
+        for 0..4 : k {
+            w = w << 8;
+            if (i + k < n) { w = w | u32((*d)[i + k]); }
+        }
+        sum += w;
+        i += size_t(4);
+    }
+    return sum;
+}
+
+function write_sfnt(Table[]* tables, size_t headIndex) -> u8[] {
+    u32 n = u32(len(*tables));
+    u8[] out;
+    put_u32(&out, 0x00010000);   // sfntVersion: TrueType outlines
+    put_u16(&out, n);
+    u32 sr = 16;
+    u32 es = 0;
+    while (sr * u32(2) <= n * u32(16)) { sr = sr * u32(2); ++es; }
+    put_u16(&out, sr);
+    put_u16(&out, es);
+    put_u16(&out, n * u32(16) - sr);
+
+    // The directory is written with placeholder offsets and patched once the tables have
+    // been laid down, because an entry has to name a position that does not exist yet.
+    size_t dirAt = len(out);
+    for 0..n : i { for 0..16 : k { push(out, u8(0)); } }
+
+    for 0..len(*tables) : i {
+        pad4(&out);
+        u32 off = u32(len(out));
+        Table* t = (*tables).at(i);
+        u32 sum = table_checksum(&t.data);
+        put_bytes(&out, &t.data, 0, len(t.data));
+
+        size_t e = dirAt + i * size_t(16);
+        for 0..4 : k { out[e + k] = t.tag[k]; }
+        set_u32(&out, e + size_t(4), sum);
+        set_u32(&out, e + size_t(8), off);
+        set_u32(&out, e + size_t(12), u32(len(t.data)));
+    }
+    pad4(&out);
+
+    // `head.checkSumAdjustment` is the one field that depends on the finished file: it is
+    // the constant minus the checksum of everything, computed with the field itself zero.
+    // Written last, into the copy already placed in the output.
+    // Where head landed is recovered from its own directory entry rather than tracked in a
+    // second variable that could drift from it.
+    size_t he = dirAt + headIndex * size_t(16);
+    size_t headOff = size_t(u32(out[he + size_t(8)]) << 24 | u32(out[he + size_t(9)]) << 16
+                   | u32(out[he + size_t(10)]) << 8 | u32(out[he + size_t(11)]));
+    set_u32(&out, headOff + size_t(8), 0);
+    u32 whole = table_checksum(&out);
+    set_u32(&out, headOff + size_t(8), u32(0xB1B0AFBA) - whole);
+    return out;
+}
+
+// --- driver ------------------------------------------------------------------
+
+function copy_table(Face* f, char* tag, u8[]* out) -> bool {
+    u32 off = 0;
+    u32 length = 0;
+    if (!face_table(f, tag, &off, &length)) { return false; }
+    if (size_t(off) + size_t(length) > len(f.data)) { return false; }
+    put_bytes(out, &f.data, off, length);
+    return true;
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc < 3) {
+        print("usage: ttf_subset <in.ttf> <out.ttf> [ranges]");
+        return 2;
+    }
+    string inPath = argv[1];
+    string outPath = argv[2];
+    string spec = argc >= 4 ? string(argv[3]) : DEFAULT_RANGES;
+
+    Face f = face_load(inPath);
+    if (!f.ok) {
+        print(`{inPath}: {f.error}`);
+        return 1;
+    }
+
+    oset<int> cps;
+    if (!parse_ranges(spec, &cps)) {
+        print(`bad ranges: {spec}`);
+        return 2;
+    }
+
+    // WANTED CODEPOINTS -> OLD GLYPH IDS. A codepoint the face does not cover resolves to
+    // glyph 0, which is `.notdef` and is kept anyway; it must not enter the cmap, or the
+    // subset would claim coverage the source never had.
+    umap<int, int> cpToOld;
+    oset<int> keep;
+    add(keep, 0);
+    for cps : cp {
+        int g = face_glyph(&f, cp);
+        if (g == 0) { continue; }
+        set(cpToOld, cp, g);
+        add(keep, g);
+    }
+
+    // COMPOSITE CLOSURE, to a fixed point: a component may itself be composite.
+    bool grew = true;
+    while (grew) {
+        grew = false;
+        int[] found;
+        for keep : g { composite_components(&f, g, &found); }
+        for found : c {
+            if (!contains(keep, c)) { add(keep, c); grew = true; }
+        }
+    }
+
+    // OLD -> NEW, in ascending old order, so glyph 0 stays glyph 0 and the mapping is
+    // deterministic rather than dependent on iteration order.
+    umap<int, int> oldToNew;
+    int[] order;
+    for keep : g { set(oldToNew, g, int(len(order))); push(order, g); }
+
+    // --- glyf + loca ---------------------------------------------------------
+    u8[] glyf;
+    u8[] loca;
+    for order : g {
+        put_u32(&loca, u32(len(glyf)));
+        u32 start = 0;
+        u32 end = 0;
+        if (!face_glyph_span(&f, g, &start, &end) || end <= start) { continue; }
+
+        size_t at = size_t(f.glyfOff) + size_t(start);
+        size_t n = size_t(end - start);
+        size_t base = len(glyf);
+        put_bytes(&glyf, &f.data, at, n);
+
+        // A COMPOSITE'S COMPONENT IDS ARE PATCHED IN PLACE. The rest of the glyph -- the
+        // arguments, the transforms, the hinting -- is carried across untouched, which is
+        // the whole reason for copying bytes instead of re-encoding an outline.
+        if (int(be_i16(f.data, at)) < 0) {
+            size_t p = at + size_t(10);
+            size_t q = base + size_t(10);
+            bool more = true;
+            while (more) {
+                if (p + size_t(4) > len(f.data)) { break; }
+                u32 cflags = be_u16(f.data, p);
+                int comp = int(be_u16(f.data, p + size_t(2)));
+                // A component outside the kept set cannot happen -- the closure above ran
+                // to a fixed point -- so it maps to .notdef rather than being invented.
+                int mapped = 0;
+                if (contains(oldToNew, comp)) { mapped = get(oldToNew, comp); }
+                set_u16(&glyf, q + size_t(2), mapped);
+                size_t step = 4;
+                step += (cflags & u32(0x0001)) != u32(0) ? size_t(4) : size_t(2);
+                if ((cflags & u32(0x0008)) != u32(0)) { step += size_t(2); }
+                else if ((cflags & u32(0x0040)) != u32(0)) { step += size_t(4); }
+                else if ((cflags & u32(0x0080)) != u32(0)) { step += size_t(8); }
+                p += step;
+                q += step;
+                more = (cflags & u32(0x0020)) != u32(0);
+            }
+        }
+        while (len(glyf) % size_t(2) != size_t(0)) { push(glyf, u8(0)); }
+    }
+    put_u32(&loca, u32(len(glyf)));   // the extra trailing entry: end of the last glyph
+
+    // --- hmtx ----------------------------------------------------------------
+    //
+    // A FULL longHorMetric PER GLYPH. The format lets a run of trailing glyphs share the
+    // last advance, which is what makes `numHMetrics` smaller than `numGlyphs`; spending
+    // four bytes a glyph here costs a few kilobytes and removes a whole class of off-by-one.
+    u8[] hmtx;
+    for order : g {
+        i32 adv = face_advance(&f, g);
+        i32 lsb = 0;
+        if (f.hmtxOff != u32(0)) {
+            int idx = g < f.numHMetrics ? g : f.numHMetrics - 1;
+            size_t at = f.hmtxOff + size_t(idx) * size_t(4);
+            if (at + size_t(4) <= len(f.data)) { lsb = be_i16(f.data, at + size_t(2)); }
+        }
+        put_u16(&hmtx, u32(adv) & u32(0xFFFF));
+        put_u16(&hmtx, u32(lsb) & u32(0xFFFF));
+    }
+
+    // --- the copied tables, with the three fields a subset invalidates -------
+    u8[] head;
+    u8[] hhea;
+    u8[] maxp;
+    u8[] os2;
+    u8[] name;
+    if (!copy_table(&f, "head", &head) || !copy_table(&f, "hhea", &hhea)
+        || !copy_table(&f, "maxp", &maxp)) {
+        print("source is missing head, hhea or maxp");
+        return 1;
+    }
+    copy_table(&f, "OS/2", &os2);
+    copy_table(&f, "name", &name);
+
+    set_u16(&head, 50, 1);                  // indexToLocFormat: long offsets
+    set_u16(&hhea, 34, u32(len(order)));         // numberOfHMetrics
+    set_u16(&maxp, 4, u32(len(order)));          // numGlyphs
+
+    // `post` is emitted FRESH at format 3.0 rather than copied: format 2.0 carries glyph
+    // NAMES indexed by glyph id, and every one of those indices has just changed.
+    u8[] post;
+    put_u32(&post, 0x00030000);
+    for 0..7 : i { put_u32(&post, 0); }
+
+    // The cmap maps to NEW ids, and `cpToOld` holds old ones. Remapped here rather than
+    // inside `build_cmap` so that function stays about the format and not about this
+    // program's bookkeeping.
+    umap<int, int> cpToNew;
+    for cps : cp {
+        if (!contains(cpToOld, cp)) { continue; }
+        int old = get(cpToOld, cp);
+        set(cpToNew, cp, get(oldToNew, old));
+    }
+    u8[] cmap = build_cmap(&cps, &cpToNew);
+
+    // TAG ORDER IS ALPHABETICAL, which the spec asks for in the directory.
+    Table[] tables;
+    if (len(os2) > 0) { push(tables, Table("OS/2", os2)); }
+    push(tables, Table("cmap", cmap));
+    push(tables, Table("glyf", glyf));
+    size_t headIndex = len(tables);
+    push(tables, Table("head", head));
+    push(tables, Table("hhea", hhea));
+    push(tables, Table("hmtx", hmtx));
+    push(tables, Table("loca", loca));
+    push(tables, Table("maxp", maxp));
+    if (len(name) > 0) { push(tables, Table("name", name)); }
+    push(tables, Table("post", post));
+
+    u8[] file = write_sfnt(&tables, headIndex);
+    FsResult<bool> w = write_bytes(outPath, &file);
+    if (w.tag != Result<string, bool>::ok) {
+        print(`{outPath}: {w.error}`);
+        return 1;
+    }
+
+    print(`{inPath}  {len(f.data)} bytes, {f.numGlyphs} glyphs`);
+    print(`{outPath}  {len(file)} bytes, {len(order)} glyphs, {len(cpToNew)} codepoints`);
+    return 0;
+}

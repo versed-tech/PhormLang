@@ -1,0 +1,33 @@
+import std;
+import derive;
+
+@derive
+struct Point { int x; int y; }
+
+function main() -> int {
+    Point a = Point{1, 2};
+    Point b = Point{1, 2};
+    Point c = Point{2, 3};
+
+    // operator ==
+    if (!(a == b)) { print("FAIL: a == b"); return 1; }
+    if (a == c)    { print("FAIL: a == c"); return 1; }
+
+    // hash + umap (asserts HASHABLE)
+    umap<Point, string> grid;
+    set(grid, a, string("origin"));
+    if (get(grid, b) != string("origin")) { print("FAIL: umap get"); return 1; }
+
+    // operator < + omap (asserts ORDERED)
+    omap<Point, int> sorted;
+    set(sorted, c, 100);
+    set(sorted, a, 50);
+    if (get(sorted, a) != 50) { print("FAIL: omap get"); return 1; }
+
+    // to_string
+    print(`a={a}`);
+    print(`c={c}`);
+
+    print("ALL PASS");
+    return 0;
+}

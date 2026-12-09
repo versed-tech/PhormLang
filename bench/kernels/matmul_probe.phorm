@@ -1,0 +1,560 @@
+// bench/kernels/matmul_probe.phorm - isolate matmul_tiled codegen impact
+//
+// Reproduces the innermost 32-wide FMA of matmul_tiled with variants that
+// each toggle one difference vs clang's output :
+//   v0 : baseline. Reproduces phorm's current codegen output for the
+//        4-way-unrolled inner-j-loop, INCLUDING the 3 redundant MOVAPD
+//        copies per 4-iter body (a->xmm1->xmm2 -> xmm2 -> xmm2).
+//   v1 : same 32-iter workload, no redundant MOVAPD (matches clang's
+//        `movsd xmm1, [B]; mulsd xmm1, xmm0` shape). Isolates the impact
+//        of the redundant register-rename ops.
+//   v2 : v1 + 4 xmm registers (xmm1..xmm4) instead of 1 (xmm1). Breaks
+//        the write-after-write dependency chain that might serialize on
+//        the machine even with rename elimination.
+//   v3 : v1 collapsed to 2-address `mulsd r, [mem]` + `addsd r, [mem]` with
+//        source memory ops in both slots -- matches clang exactly.
+//
+// Each variant is called N times over a small fixed-size buffer so the
+// hot-loop shape dominates and stack/allocator noise is bounded.
+
+export function probe_v0(double* B, double* C, double a) -> void {
+    #asm in(rax, B), in(rdx, C), in(xmm0, a),
+         clobber(xmm1, xmm2)
+    {
+        MOVAPD xmm1, xmm0;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 0];
+        ADDSD  xmm2, [rdx + 0];
+        MOVSD  [rdx + 0], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 8];
+        ADDSD  xmm2, [rdx + 8];
+        MOVSD  [rdx + 8], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 16];
+        ADDSD  xmm2, [rdx + 16];
+        MOVSD  [rdx + 16], xmm2;
+        MULSD  xmm1, [rax + 24];
+        ADDSD  xmm1, [rdx + 24];
+        MOVSD  [rdx + 24], xmm1;
+        MOVAPD xmm1, xmm0;   // re-establish for next group
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 32];
+        ADDSD  xmm2, [rdx + 32];
+        MOVSD  [rdx + 32], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 40];
+        ADDSD  xmm2, [rdx + 40];
+        MOVSD  [rdx + 40], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 48];
+        ADDSD  xmm2, [rdx + 48];
+        MOVSD  [rdx + 48], xmm2;
+        MULSD  xmm1, [rax + 56];
+        ADDSD  xmm1, [rdx + 56];
+        MOVSD  [rdx + 56], xmm1;
+        MOVAPD xmm1, xmm0;   // re-establish for next group
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 64];
+        ADDSD  xmm2, [rdx + 64];
+        MOVSD  [rdx + 64], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 72];
+        ADDSD  xmm2, [rdx + 72];
+        MOVSD  [rdx + 72], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 80];
+        ADDSD  xmm2, [rdx + 80];
+        MOVSD  [rdx + 80], xmm2;
+        MULSD  xmm1, [rax + 88];
+        ADDSD  xmm1, [rdx + 88];
+        MOVSD  [rdx + 88], xmm1;
+        MOVAPD xmm1, xmm0;   // re-establish for next group
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 96];
+        ADDSD  xmm2, [rdx + 96];
+        MOVSD  [rdx + 96], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 104];
+        ADDSD  xmm2, [rdx + 104];
+        MOVSD  [rdx + 104], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 112];
+        ADDSD  xmm2, [rdx + 112];
+        MOVSD  [rdx + 112], xmm2;
+        MULSD  xmm1, [rax + 120];
+        ADDSD  xmm1, [rdx + 120];
+        MOVSD  [rdx + 120], xmm1;
+        MOVAPD xmm1, xmm0;   // re-establish for next group
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 128];
+        ADDSD  xmm2, [rdx + 128];
+        MOVSD  [rdx + 128], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 136];
+        ADDSD  xmm2, [rdx + 136];
+        MOVSD  [rdx + 136], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 144];
+        ADDSD  xmm2, [rdx + 144];
+        MOVSD  [rdx + 144], xmm2;
+        MULSD  xmm1, [rax + 152];
+        ADDSD  xmm1, [rdx + 152];
+        MOVSD  [rdx + 152], xmm1;
+        MOVAPD xmm1, xmm0;   // re-establish for next group
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 160];
+        ADDSD  xmm2, [rdx + 160];
+        MOVSD  [rdx + 160], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 168];
+        ADDSD  xmm2, [rdx + 168];
+        MOVSD  [rdx + 168], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 176];
+        ADDSD  xmm2, [rdx + 176];
+        MOVSD  [rdx + 176], xmm2;
+        MULSD  xmm1, [rax + 184];
+        ADDSD  xmm1, [rdx + 184];
+        MOVSD  [rdx + 184], xmm1;
+        MOVAPD xmm1, xmm0;   // re-establish for next group
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 192];
+        ADDSD  xmm2, [rdx + 192];
+        MOVSD  [rdx + 192], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 200];
+        ADDSD  xmm2, [rdx + 200];
+        MOVSD  [rdx + 200], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 208];
+        ADDSD  xmm2, [rdx + 208];
+        MOVSD  [rdx + 208], xmm2;
+        MULSD  xmm1, [rax + 216];
+        ADDSD  xmm1, [rdx + 216];
+        MOVSD  [rdx + 216], xmm1;
+        MOVAPD xmm1, xmm0;   // re-establish for next group
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 224];
+        ADDSD  xmm2, [rdx + 224];
+        MOVSD  [rdx + 224], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 232];
+        ADDSD  xmm2, [rdx + 232];
+        MOVSD  [rdx + 232], xmm2;
+        MOVAPD xmm2, xmm1;
+        MULSD  xmm2, [rax + 240];
+        ADDSD  xmm2, [rdx + 240];
+        MOVSD  [rdx + 240], xmm2;
+        MULSD  xmm1, [rax + 248];
+        ADDSD  xmm1, [rdx + 248];
+        MOVSD  [rdx + 248], xmm1;
+    }
+}
+
+export function probe_v1(double* B, double* C, double a) -> void {
+    #asm in(rax, B), in(rdx, C), in(xmm0, a),
+         clobber(xmm1)
+    {
+        MOVSD  xmm1, [rax + 0];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 0];
+        MOVSD  [rdx + 0], xmm1;
+        MOVSD  xmm1, [rax + 8];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 8];
+        MOVSD  [rdx + 8], xmm1;
+        MOVSD  xmm1, [rax + 16];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 16];
+        MOVSD  [rdx + 16], xmm1;
+        MOVSD  xmm1, [rax + 24];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 24];
+        MOVSD  [rdx + 24], xmm1;
+        MOVSD  xmm1, [rax + 32];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 32];
+        MOVSD  [rdx + 32], xmm1;
+        MOVSD  xmm1, [rax + 40];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 40];
+        MOVSD  [rdx + 40], xmm1;
+        MOVSD  xmm1, [rax + 48];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 48];
+        MOVSD  [rdx + 48], xmm1;
+        MOVSD  xmm1, [rax + 56];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 56];
+        MOVSD  [rdx + 56], xmm1;
+        MOVSD  xmm1, [rax + 64];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 64];
+        MOVSD  [rdx + 64], xmm1;
+        MOVSD  xmm1, [rax + 72];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 72];
+        MOVSD  [rdx + 72], xmm1;
+        MOVSD  xmm1, [rax + 80];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 80];
+        MOVSD  [rdx + 80], xmm1;
+        MOVSD  xmm1, [rax + 88];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 88];
+        MOVSD  [rdx + 88], xmm1;
+        MOVSD  xmm1, [rax + 96];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 96];
+        MOVSD  [rdx + 96], xmm1;
+        MOVSD  xmm1, [rax + 104];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 104];
+        MOVSD  [rdx + 104], xmm1;
+        MOVSD  xmm1, [rax + 112];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 112];
+        MOVSD  [rdx + 112], xmm1;
+        MOVSD  xmm1, [rax + 120];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 120];
+        MOVSD  [rdx + 120], xmm1;
+        MOVSD  xmm1, [rax + 128];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 128];
+        MOVSD  [rdx + 128], xmm1;
+        MOVSD  xmm1, [rax + 136];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 136];
+        MOVSD  [rdx + 136], xmm1;
+        MOVSD  xmm1, [rax + 144];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 144];
+        MOVSD  [rdx + 144], xmm1;
+        MOVSD  xmm1, [rax + 152];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 152];
+        MOVSD  [rdx + 152], xmm1;
+        MOVSD  xmm1, [rax + 160];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 160];
+        MOVSD  [rdx + 160], xmm1;
+        MOVSD  xmm1, [rax + 168];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 168];
+        MOVSD  [rdx + 168], xmm1;
+        MOVSD  xmm1, [rax + 176];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 176];
+        MOVSD  [rdx + 176], xmm1;
+        MOVSD  xmm1, [rax + 184];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 184];
+        MOVSD  [rdx + 184], xmm1;
+        MOVSD  xmm1, [rax + 192];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 192];
+        MOVSD  [rdx + 192], xmm1;
+        MOVSD  xmm1, [rax + 200];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 200];
+        MOVSD  [rdx + 200], xmm1;
+        MOVSD  xmm1, [rax + 208];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 208];
+        MOVSD  [rdx + 208], xmm1;
+        MOVSD  xmm1, [rax + 216];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 216];
+        MOVSD  [rdx + 216], xmm1;
+        MOVSD  xmm1, [rax + 224];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 224];
+        MOVSD  [rdx + 224], xmm1;
+        MOVSD  xmm1, [rax + 232];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 232];
+        MOVSD  [rdx + 232], xmm1;
+        MOVSD  xmm1, [rax + 240];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 240];
+        MOVSD  [rdx + 240], xmm1;
+        MOVSD  xmm1, [rax + 248];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 248];
+        MOVSD  [rdx + 248], xmm1;
+    }
+}
+
+export function probe_v2(double* B, double* C, double a) -> void {
+    #asm in(rax, B), in(rdx, C), in(xmm0, a),
+         clobber(xmm1, xmm2, xmm3, xmm4)
+    {
+        MOVSD  xmm1, [rax + 0];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 0];
+        MOVSD  [rdx + 0], xmm1;
+        MOVSD  xmm2, [rax + 8];
+        MULSD  xmm2, xmm0;
+        ADDSD  xmm2, [rdx + 8];
+        MOVSD  [rdx + 8], xmm2;
+        MOVSD  xmm3, [rax + 16];
+        MULSD  xmm3, xmm0;
+        ADDSD  xmm3, [rdx + 16];
+        MOVSD  [rdx + 16], xmm3;
+        MOVSD  xmm4, [rax + 24];
+        MULSD  xmm4, xmm0;
+        ADDSD  xmm4, [rdx + 24];
+        MOVSD  [rdx + 24], xmm4;
+        MOVSD  xmm1, [rax + 32];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 32];
+        MOVSD  [rdx + 32], xmm1;
+        MOVSD  xmm2, [rax + 40];
+        MULSD  xmm2, xmm0;
+        ADDSD  xmm2, [rdx + 40];
+        MOVSD  [rdx + 40], xmm2;
+        MOVSD  xmm3, [rax + 48];
+        MULSD  xmm3, xmm0;
+        ADDSD  xmm3, [rdx + 48];
+        MOVSD  [rdx + 48], xmm3;
+        MOVSD  xmm4, [rax + 56];
+        MULSD  xmm4, xmm0;
+        ADDSD  xmm4, [rdx + 56];
+        MOVSD  [rdx + 56], xmm4;
+        MOVSD  xmm1, [rax + 64];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 64];
+        MOVSD  [rdx + 64], xmm1;
+        MOVSD  xmm2, [rax + 72];
+        MULSD  xmm2, xmm0;
+        ADDSD  xmm2, [rdx + 72];
+        MOVSD  [rdx + 72], xmm2;
+        MOVSD  xmm3, [rax + 80];
+        MULSD  xmm3, xmm0;
+        ADDSD  xmm3, [rdx + 80];
+        MOVSD  [rdx + 80], xmm3;
+        MOVSD  xmm4, [rax + 88];
+        MULSD  xmm4, xmm0;
+        ADDSD  xmm4, [rdx + 88];
+        MOVSD  [rdx + 88], xmm4;
+        MOVSD  xmm1, [rax + 96];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 96];
+        MOVSD  [rdx + 96], xmm1;
+        MOVSD  xmm2, [rax + 104];
+        MULSD  xmm2, xmm0;
+        ADDSD  xmm2, [rdx + 104];
+        MOVSD  [rdx + 104], xmm2;
+        MOVSD  xmm3, [rax + 112];
+        MULSD  xmm3, xmm0;
+        ADDSD  xmm3, [rdx + 112];
+        MOVSD  [rdx + 112], xmm3;
+        MOVSD  xmm4, [rax + 120];
+        MULSD  xmm4, xmm0;
+        ADDSD  xmm4, [rdx + 120];
+        MOVSD  [rdx + 120], xmm4;
+        MOVSD  xmm1, [rax + 128];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 128];
+        MOVSD  [rdx + 128], xmm1;
+        MOVSD  xmm2, [rax + 136];
+        MULSD  xmm2, xmm0;
+        ADDSD  xmm2, [rdx + 136];
+        MOVSD  [rdx + 136], xmm2;
+        MOVSD  xmm3, [rax + 144];
+        MULSD  xmm3, xmm0;
+        ADDSD  xmm3, [rdx + 144];
+        MOVSD  [rdx + 144], xmm3;
+        MOVSD  xmm4, [rax + 152];
+        MULSD  xmm4, xmm0;
+        ADDSD  xmm4, [rdx + 152];
+        MOVSD  [rdx + 152], xmm4;
+        MOVSD  xmm1, [rax + 160];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 160];
+        MOVSD  [rdx + 160], xmm1;
+        MOVSD  xmm2, [rax + 168];
+        MULSD  xmm2, xmm0;
+        ADDSD  xmm2, [rdx + 168];
+        MOVSD  [rdx + 168], xmm2;
+        MOVSD  xmm3, [rax + 176];
+        MULSD  xmm3, xmm0;
+        ADDSD  xmm3, [rdx + 176];
+        MOVSD  [rdx + 176], xmm3;
+        MOVSD  xmm4, [rax + 184];
+        MULSD  xmm4, xmm0;
+        ADDSD  xmm4, [rdx + 184];
+        MOVSD  [rdx + 184], xmm4;
+        MOVSD  xmm1, [rax + 192];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 192];
+        MOVSD  [rdx + 192], xmm1;
+        MOVSD  xmm2, [rax + 200];
+        MULSD  xmm2, xmm0;
+        ADDSD  xmm2, [rdx + 200];
+        MOVSD  [rdx + 200], xmm2;
+        MOVSD  xmm3, [rax + 208];
+        MULSD  xmm3, xmm0;
+        ADDSD  xmm3, [rdx + 208];
+        MOVSD  [rdx + 208], xmm3;
+        MOVSD  xmm4, [rax + 216];
+        MULSD  xmm4, xmm0;
+        ADDSD  xmm4, [rdx + 216];
+        MOVSD  [rdx + 216], xmm4;
+        MOVSD  xmm1, [rax + 224];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 224];
+        MOVSD  [rdx + 224], xmm1;
+        MOVSD  xmm2, [rax + 232];
+        MULSD  xmm2, xmm0;
+        ADDSD  xmm2, [rdx + 232];
+        MOVSD  [rdx + 232], xmm2;
+        MOVSD  xmm3, [rax + 240];
+        MULSD  xmm3, xmm0;
+        ADDSD  xmm3, [rdx + 240];
+        MOVSD  [rdx + 240], xmm3;
+        MOVSD  xmm4, [rax + 248];
+        MULSD  xmm4, xmm0;
+        ADDSD  xmm4, [rdx + 248];
+        MOVSD  [rdx + 248], xmm4;
+    }
+}
+
+export function probe_v3(double* B, double* C, double a) -> void {
+    // Same as v1 : `movsd tmp, [B+off]; mulsd tmp, xmm0; addsd tmp, [C+off]; movsd [C+off], tmp`
+    // This IS clang's inner-loop shape.
+    #asm in(rax, B), in(rdx, C), in(xmm0, a),
+         clobber(xmm1)
+    {
+        MOVSD  xmm1, [rax + 0];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 0];
+        MOVSD  [rdx + 0], xmm1;
+        MOVSD  xmm1, [rax + 8];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 8];
+        MOVSD  [rdx + 8], xmm1;
+        MOVSD  xmm1, [rax + 16];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 16];
+        MOVSD  [rdx + 16], xmm1;
+        MOVSD  xmm1, [rax + 24];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 24];
+        MOVSD  [rdx + 24], xmm1;
+        MOVSD  xmm1, [rax + 32];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 32];
+        MOVSD  [rdx + 32], xmm1;
+        MOVSD  xmm1, [rax + 40];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 40];
+        MOVSD  [rdx + 40], xmm1;
+        MOVSD  xmm1, [rax + 48];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 48];
+        MOVSD  [rdx + 48], xmm1;
+        MOVSD  xmm1, [rax + 56];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 56];
+        MOVSD  [rdx + 56], xmm1;
+        MOVSD  xmm1, [rax + 64];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 64];
+        MOVSD  [rdx + 64], xmm1;
+        MOVSD  xmm1, [rax + 72];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 72];
+        MOVSD  [rdx + 72], xmm1;
+        MOVSD  xmm1, [rax + 80];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 80];
+        MOVSD  [rdx + 80], xmm1;
+        MOVSD  xmm1, [rax + 88];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 88];
+        MOVSD  [rdx + 88], xmm1;
+        MOVSD  xmm1, [rax + 96];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 96];
+        MOVSD  [rdx + 96], xmm1;
+        MOVSD  xmm1, [rax + 104];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 104];
+        MOVSD  [rdx + 104], xmm1;
+        MOVSD  xmm1, [rax + 112];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 112];
+        MOVSD  [rdx + 112], xmm1;
+        MOVSD  xmm1, [rax + 120];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 120];
+        MOVSD  [rdx + 120], xmm1;
+        MOVSD  xmm1, [rax + 128];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 128];
+        MOVSD  [rdx + 128], xmm1;
+        MOVSD  xmm1, [rax + 136];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 136];
+        MOVSD  [rdx + 136], xmm1;
+        MOVSD  xmm1, [rax + 144];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 144];
+        MOVSD  [rdx + 144], xmm1;
+        MOVSD  xmm1, [rax + 152];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 152];
+        MOVSD  [rdx + 152], xmm1;
+        MOVSD  xmm1, [rax + 160];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 160];
+        MOVSD  [rdx + 160], xmm1;
+        MOVSD  xmm1, [rax + 168];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 168];
+        MOVSD  [rdx + 168], xmm1;
+        MOVSD  xmm1, [rax + 176];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 176];
+        MOVSD  [rdx + 176], xmm1;
+        MOVSD  xmm1, [rax + 184];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 184];
+        MOVSD  [rdx + 184], xmm1;
+        MOVSD  xmm1, [rax + 192];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 192];
+        MOVSD  [rdx + 192], xmm1;
+        MOVSD  xmm1, [rax + 200];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 200];
+        MOVSD  [rdx + 200], xmm1;
+        MOVSD  xmm1, [rax + 208];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 208];
+        MOVSD  [rdx + 208], xmm1;
+        MOVSD  xmm1, [rax + 216];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 216];
+        MOVSD  [rdx + 216], xmm1;
+        MOVSD  xmm1, [rax + 224];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 224];
+        MOVSD  [rdx + 224], xmm1;
+        MOVSD  xmm1, [rax + 232];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 232];
+        MOVSD  [rdx + 232], xmm1;
+        MOVSD  xmm1, [rax + 240];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 240];
+        MOVSD  [rdx + 240], xmm1;
+        MOVSD  xmm1, [rax + 248];
+        MULSD  xmm1, xmm0;
+        ADDSD  xmm1, [rdx + 248];
+        MOVSD  [rdx + 248], xmm1;
+    }
+}

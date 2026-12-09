@@ -1,0 +1,47 @@
+// Spec-store coverage fixture: a #run that needs specializations DURING this
+// module's front end, so they are built and pipelined at comptime.
+import std;
+import ss_box;
+
+// Owning fields, defined here and first copied inside the #run below: its glue is
+// needed while this module's #run executes, before any backend has built it.
+struct Note {
+    string text;
+    int n;
+};
+
+export int CT_NOTES = #run {
+    Note a;
+    a.text = "note";
+    a.n = 3;
+    Note b = a;
+    Note[] ns;
+    push(ns, b);
+    return ns[0].n + int(len(ns[0].text));
+};
+
+// Copying ss_box's Tag at comptime needs Tag's copy ctor BODY now. It is synthesized and
+// exported by ss_box, which publishes it before its interface (its backend job is run
+// first), so this module, which starts only after that, always finds it filled.
+export int CT_TAG = #run {
+    Tag t = Tag{"comptime", 9};
+    Tag u = t;
+    return u.id + int(len(u.name));
+};
+
+// Runs ss_box's shape_code at comptime, whose private callee copies ss_box's private
+// Shape: that copy ctor's body must be in the store when this module starts.
+export int CT_SHAPE = #run {
+    return int(len(shape_code("string")));
+};
+
+// The first module to need box_sum over Box<i64>, which ss_box never instantiates: this
+// #run builds it during this module's front end, as a job a sibling that needs it too
+// (ss_left) waits for and takes, rather than building one of its own.
+export int CT_TOTAL = #run {
+    Box<i64>[] bs;
+    push(bs, box_make(i64(20), "c"));
+    push(bs, box_make(i64(22), "c"));
+    Box<string> named = box_make(string("comptime"), "n");
+    return int(box_sum(&bs)) + int(len(box_get(&named)));
+};

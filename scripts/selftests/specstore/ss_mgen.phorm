@@ -1,0 +1,11 @@
+// Spec-store coverage fixture: two specializations that call each other, so a module that
+// instantiates them pipelines them as ONE call-graph component, published only when both jobs
+// have finished.
+export #noinline function<T> mg_even(T n) -> bool {
+    if (n == 0) { return true; }
+    return mg_odd<T>(n - 1);
+}
+export #noinline function<T> mg_odd(T n) -> bool {
+    if (n == 0) { return false; }
+    return mg_even<T>(n - 1);
+}

@@ -1,0 +1,15 @@
+// baseline_tu.phorm -- the FIXED-COST floor for array_tu.phorm.
+//
+// Same import, zero use of it. Subtracting this from array_tu's time leaves the cost of
+// the container work itself, with module loading, process startup and driver overhead
+// removed. Paired with baseline_tu.cpp, which does the same for the C++ side.
+//
+// It must track array_tu.phorm's import line exactly. If that file's imports change and
+// this one does not, the subtraction silently starts measuring the difference in imports
+// instead of the difference in work. That is why it imports `exercise` as well: the
+// exerciser module's own compile cost belongs to the floor, not to the specializations
+// being measured.
+import array;
+import exercise;
+
+function main() -> int { return 0; }

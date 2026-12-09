@@ -1,0 +1,566 @@
+// Self-test: bitset module.
+//
+// Three things here are easy to get wrong and silent when wrong, so they get
+// deliberate coverage rather than incidental:
+//
+//   - WORD BOUNDARIES. Everything is `idx >> 6` / `idx & 63`, so a set that only
+//     ever touches indices 0..10 exercises one word and proves nothing. Indices
+//     63/64/65, 127/128, and multi-word gaps appear throughout.
+//   - THE BIAS. `idx - bias` is size_t arithmetic, so an index below the bias
+//     underflows to a colossal number rather than going negative. `add` and
+//     `flip` panic on it; `contains` and `remove` answer "absent" as a query
+//     about a value that simply is not in the set.
+//   - THE SCAN's zero-word contract. `ctz(0)` is 64, not an error, and
+//     find_next relies on that to step to the next word without a branch.
+//
+// The scans are cross-checked against `contains` over the whole range rather
+// than against a hand-written expected list: the two are independent readings of
+// the same set, and disagreeing is the bug.
+import bitset;
+import array;
+import bits;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // --- membership, and the word boundary right at 63/64 ---
+    {
+        bitset b = bitset();
+        fails += ok("a fresh bitset is empty", empty(&b));
+        fails += eq_z("with no members", len(&b), 0);
+        fails += ok("and contains nothing", !contains(&b, 0));
+
+        fails += ok("add reports a change", add(&b, 5));
+        fails += ok("adding again does not", !add(&b, 5));
+        fails += ok("and it is a member", contains(&b, 5));
+        fails += eq_z("one member", len(&b), 1);
+
+        // The boundary: 63 is the last bit of word 0, 64 the first of word 1.
+        add(&b, 63);
+        add(&b, 64);
+        add(&b, 65);
+        fails += ok("bit 63 (last of word 0)", contains(&b, 63));
+        fails += ok("bit 64 (first of word 1)", contains(&b, 64));
+        fails += ok("bit 65", contains(&b, 65));
+        fails += ok("and 62 was not touched", !contains(&b, 62));
+        fails += eq_z("four members", len(&b), 4);
+
+        fails += ok("remove reports a change", remove(&b, 64));
+        fails += ok("removing again does not", !remove(&b, 64));
+        fails += ok("64 is gone", !contains(&b, 64));
+        fails += ok("but 63 and 65 remain", contains(&b, 63) && contains(&b, 65));
+    }
+
+    // --- a far index does not allocate the whole range as members ---
+    {
+        bitset b = bitset();
+        add(&b, 10000);
+        fails += eq_z("one distant member is still one member", len(&b), 1);
+        fails += ok("and it is there", contains(&b, 10000));
+        fails += ok("with nothing below it", !contains(&b, 9999) && !contains(&b, 0));
+        fails += ok("capacity covers it", capacity_bits(&b) > 10000);
+    }
+
+    // --- flip returns the NEW state ---
+    {
+        bitset b = bitset();
+        fails += ok("flip on turns on", flip(&b, 100));
+        fails += ok("and it is a member", contains(&b, 100));
+        fails += ok("flip again turns off", !flip(&b, 100));
+        fails += ok("and it is gone", !contains(&b, 100));
+    }
+
+    // --- THE BIAS: a dense range that does not start at zero ---
+    {
+        bitset b = 10000;
+        fails += eq_z("the bias is recorded", bias_of(&b), 10000);
+
+        add(&b, 10000);
+        add(&b, 10063);
+        add(&b, 10064);
+        fails += eq_z("three members", len(&b), 3);
+        fails += ok("the biased low bit", contains(&b, 10000));
+        fails += ok("across the biased word boundary", contains(&b, 10064));
+
+        // 64 members from 10000 need exactly ONE word past the bias, where an
+        // unbiased set would have needed 157 to reach the same indices.
+        fails += eq_z("storage is relative to the bias, not absolute",
+                      capacity_bits(&b), 128);
+
+        // Below the bias is not a member, and asking is not an error.
+        fails += ok("an index below the bias is absent", !contains(&b, 9999));
+        fails += ok("and removing it is a no-op", !remove(&b, 9999));
+    }
+
+    // --- scanning: find_first / find_next across words and gaps ---
+    {
+        bitset b = bitset();
+        fails += eq_z("find_first on an empty set is NPOS", find_first(&b), BITSET_NPOS);
+
+        // Deliberately spread across four words with two empty words between,
+        // so the scan must skip zero words rather than step bit by bit.
+        add(&b, 3);
+        add(&b, 63);
+        add(&b, 64);
+        add(&b, 200);
+        add(&b, 255);
+
+        fails += eq_z("find_first", find_first(&b), 3);
+        fails += eq_z("next after 3", find_next(&b, 3), 63);
+        fails += eq_z("next across the word boundary", find_next(&b, 63), 64);
+        fails += eq_z("next across two empty words", find_next(&b, 64), 200);
+        fails += eq_z("next to the last", find_next(&b, 200), 255);
+        fails += eq_z("past the last is NPOS", find_next(&b, 255), BITSET_NPOS);
+
+        // The scan and `contains` are independent readings of the same set.
+        // Walking both over the whole range is the strongest check available.
+        size_t seen = 0;
+        size_t i = find_first(&b);
+        int mismatched = 0;
+        while (i != BITSET_NPOS) {
+            if (!contains(&b, i)) { mismatched += 1; }
+            seen += 1;
+            i = find_next(&b, i);
+        }
+        fails += eq_i("every scanned index is a member", mismatched, 0);
+        fails += eq_z("and the scan visits exactly len() of them", seen, len(&b));
+
+        // And the other direction: nothing `contains` says is a member may be
+        // missed by the scan.
+        size_t counted = 0;
+        for 0..256 : k { if (contains(&b, k)) { counted += 1; } }
+        fails += eq_z("contains agrees with len over the range", counted, len(&b));
+    }
+
+    // --- scanning WITH a bias ---
+    {
+        bitset b = 1000;
+        add(&b, 1000);
+        add(&b, 1100);
+        add(&b, 1200);
+        fails += eq_z("biased find_first returns an ABSOLUTE index",
+                      find_first(&b), 1000);
+        fails += eq_z("biased find_next", find_next(&b, 1000), 1100);
+        fails += eq_z("biased find_next again", find_next(&b, 1100), 1200);
+        fails += eq_z("biased end", find_next(&b, 1200), BITSET_NPOS);
+        // find_next below the bias must start from the beginning, not underflow.
+        fails += eq_z("find_next from below the bias finds the first",
+                      find_next(&b, 0), 1000);
+    }
+
+    // --- a dense sweep, which is where an off-by-one in the word math shows ---
+    {
+        bitset b = bitset();
+        for 0..300 : i { if (i % 3 == 0) { add(&b, i); } }
+        fails += eq_z("100 multiples of three", len(&b), 100);
+
+        int bad = 0;
+        for 0..300 : i {
+            bool want = (i % 3) == 0;
+            if (contains(&b, i) != want) { bad += 1; }
+        }
+        fails += eq_i("every index in 0..300 reads correctly", bad, 0);
+
+        // Walk them via the scan and confirm the same 100 in the same order.
+        size_t expect = 0;
+        int order_bad = 0;
+        size_t i = find_first(&b);
+        while (i != BITSET_NPOS) {
+            if (i != expect) { order_bad += 1; }
+            expect += 3;
+            i = find_next(&b, i);
+        }
+        fails += eq_i("the scan yields them in ascending order", order_bad, 0);
+        fails += eq_z("and reaches the end", expect, 300);
+    }
+
+    // --- clear keeps the storage but drops every member ---
+    {
+        bitset b = bitset();
+        for 0..200 : i { add(&b, i); }
+        size_t cap = capacity_bits(&b);
+        clear(&b);
+        fails += ok("clear empties", empty(&b));
+        fails += eq_z("no members remain", len(&b), 0);
+        fails += eq_z("and the block is kept", capacity_bits(&b), cap);
+        fails += eq_z("find_first after clear is NPOS", find_first(&b), BITSET_NPOS);
+        add(&b, 7);
+        fails += ok("and it is reusable", contains(&b, 7));
+    }
+
+    // --- set algebra, and the CHANGED answer a fixpoint needs ---
+    {
+        bitset a = bitset();
+        bitset c = bitset();
+        add(&a, 1); add(&a, 2); add(&a, 100);
+        add(&c, 2); add(&c, 3); add(&c, 200);
+
+        fails += ok("union reports a change", union_with(&a, &c));
+        fails += eq_z("union size", len(&a), 5);
+        fails += ok("union has both sides",
+                    contains(&a, 1) && contains(&a, 3) && contains(&a, 200));
+        // Unioning the same thing again changes nothing -- the fixpoint answer.
+        fails += ok("a second union reports NO change", !union_with(&a, &c));
+    }
+    {
+        bitset a = bitset();
+        bitset c = bitset();
+        add(&a, 1); add(&a, 2); add(&a, 100);
+        add(&c, 2); add(&c, 100); add(&c, 300);
+
+        fails += ok("intersect reports a change", intersect_with(&a, &c));
+        fails += eq_z("intersection size", len(&a), 2);
+        fails += ok("only the shared members remain",
+                    contains(&a, 2) && contains(&a, 100) && !contains(&a, 1));
+        fails += ok("a second intersect reports NO change", !intersect_with(&a, &c));
+    }
+    {
+        bitset a = bitset();
+        bitset c = bitset();
+        add(&a, 1); add(&a, 2); add(&a, 3);
+        add(&c, 2);
+
+        fails += ok("subtract reports a change", subtract(&a, &c));
+        fails += eq_z("after removing one", len(&a), 2);
+        fails += ok("the right one went", !contains(&a, 2) && contains(&a, 1));
+        fails += ok("a second subtract reports NO change", !subtract(&a, &c));
+    }
+    {
+        bitset a = bitset();
+        bitset c = bitset();
+        add(&a, 5);
+        add(&c, 500);
+        fails += ok("disjoint sets do not intersect", !intersects(&a, &c));
+        add(&c, 5);
+        fails += ok("and do once they share a member", intersects(&a, &c));
+    }
+
+    // --- equality ignores trailing zero words ---
+    // A set that grew and then shed its high members must equal one that never
+    // grew, or every fixpoint comparison against a fresh set is wrong.
+    {
+        bitset grown = bitset();
+        add(&grown, 1);
+        add(&grown, 5000);
+        remove(&grown, 5000);
+
+        bitset small = bitset();
+        add(&small, 1);
+
+        fails += ok("a shrunk set equals a never-grown one", grown == small);
+        fails += ok("and != agrees", !(grown != small));
+        fails += ok("capacity really did differ",
+                    capacity_bits(&grown) > capacity_bits(&small));
+
+        add(&small, 2);
+        fails += ok("a real difference is detected", grown != small);
+    }
+
+    // --- reserve_bits pre-sizes without adding members ---
+    {
+        bitset b = bitset();
+        reserve_bits(&b, 500);
+        fails += ok("reserve_bits grows the storage", capacity_bits(&b) >= 500);
+        fails += eq_z("but adds no members", len(&b), 0);
+        fails += ok("and the set is still empty", empty(&b));
+    }
+
+    // =========================================================================
+    // bitset<N> -- the STACK-ALLOCATED sibling. Same names, same call spelling,
+    // overloaded on the receiver, so everything below reads identically to the
+    // growing set's tests above.
+    // =========================================================================
+
+    // --- LAYOUT. `u64<(N + 63) / 64>` is a buffer whose length is an EXPRESSION,
+    // and this is the only place its fold is observable from Phorm. Checked first
+    // and per-width because a fold that silently yields ZERO produces a type that
+    // still compiles and still answers `empty` correctly -- the damage shows up
+    // only when something writes through it. N is BITS, matching std::bitset<N>.
+    //
+    // The WORD TYPE is also chosen by N, via a field-position `#if`, so a small set
+    // is not rounded up to eight bytes to hold one bit. Every width is checked
+    // because the boundaries are what a wrong comparison in that `#if` would move,
+    // and a set one size class too wide still answers every query correctly.
+    {
+        fails += eq_z("bitset<64> is one word", sizeof<bitset<64>>(), 8);
+        fails += eq_z("bitset<128> is two words", sizeof<bitset<128>>(), 16);
+        // 130 bits rounds UP to three words: the +63 in the expression.
+        fails += eq_z("bitset<130> rounds up to three words", sizeof<bitset<130>>(), 24);
+        fails += eq_z("bitset<1> costs one byte", sizeof<bitset<1>>(), 1);
+        fails += eq_z("bitset<8> costs one byte", sizeof<bitset<8>>(), 1);
+        fails += eq_z("bitset<9> steps up to u16", sizeof<bitset<9>>(), 2);
+        fails += eq_z("bitset<16> stays u16", sizeof<bitset<16>>(), 2);
+        fails += eq_z("bitset<17> steps up to u32", sizeof<bitset<17>>(), 4);
+        fails += eq_z("bitset<32> stays u32", sizeof<bitset<32>>(), 4);
+        fails += eq_z("bitset<33> steps up to u64", sizeof<bitset<33>>(), 8);
+        // No heap block and no indirection: the whole object IS its words.
+        fails += eq_z("bitset<256> is exactly its words", sizeof<bitset<256>>(), 32);
+    }
+
+    // --- membership and the same 63/64/65 boundary, on a fixed set ---
+    {
+        bitset<128> b;
+        fails += ok("a fresh bitset<N> is empty", empty(&b));
+        fails += eq_z("with no members", len(&b), 0);
+        fails += eq_z("and capacity_bits is N", capacity_bits(&b), 128);
+
+        fails += ok("add reports a change", add(&b, 5));
+        fails += ok("adding again does not", !add(&b, 5));
+        fails += ok("and it is a member", contains(&b, 5));
+
+        add(&b, 63);
+        add(&b, 64);
+        add(&b, 65);
+        fails += ok("bit 63 (last of word 0)", contains(&b, 63));
+        fails += ok("bit 64 (first of word 1)", contains(&b, 64));
+        fails += ok("bit 65", contains(&b, 65));
+        fails += ok("a gap is not a member", !contains(&b, 62));
+        fails += eq_z("four members across two words", len(&b), 4);
+        fails += ok("not empty", !empty(&b));
+
+        fails += ok("remove reports a change", remove(&b, 64));
+        fails += ok("removing again does not", !remove(&b, 64));
+        fails += ok("and it is gone", !contains(&b, 64));
+        fails += ok("its word neighbours survive", contains(&b, 63) && contains(&b, 65));
+
+        // flip returns the NEW state, both directions.
+        fails += ok("flip on sets it", flip(&b, 100));
+        fails += ok("and it is a member", contains(&b, 100));
+        fails += ok("flip off clears it", !flip(&b, 100));
+        fails += ok("and it is gone", !contains(&b, 100));
+
+        clear(&b);
+        fails += ok("clear empties it", empty(&b));
+        fails += eq_z("no members left", len(&b), 0);
+    }
+
+    // --- OUT OF RANGE. The window is [0, N) and the growing set's own split
+    // applies: a query or a removal answers "absent" rather than panicking, so
+    // `contains` past the end is a legitimate question with answer no. The `add`
+    // and `flip` halves panic and so cannot be asserted here.
+    {
+        bitset<64> b;
+        add(&b, 63);
+        fails += ok("the last in-range bit works", contains(&b, 63));
+        fails += ok("one past N is absent, not a panic", !contains(&b, 64));
+        fails += ok("far past N is absent", !contains(&b, 100000));
+        fails += ok("removing out of range reports no change", !remove(&b, 64));
+        fails += eq_z("and changed nothing", len(&b), 1);
+    }
+
+    // --- the scan, across a word boundary, cross-checked against contains ---
+    // Same method as the growing set's scan tests: walking find_first/find_next and
+    // filtering the range through `contains` are two independent readings of one
+    // set, so a disagreement is the bug.
+    {
+        bitset<192> b;
+        add(&b, 3);
+        add(&b, 70);
+        add(&b, 129);
+        fails += eq_z("find_first is the lowest member", find_first(&b), 3);
+        fails += eq_z("then across into word 1", find_next(&b, 3), 70);
+        fails += eq_z("then into word 2", find_next(&b, 70), 129);
+        fails += eq_z("then exhausted", find_next(&b, 129), BITSET_NPOS);
+
+        size_t[] scanned;
+        size_t i = find_first(&b);
+        while (i != BITSET_NPOS) {
+            push(scanned, i);
+            i = find_next(&b, i);
+        }
+        size_t[] probed;
+        for 0..192 : k {
+            if (contains(&b, k)) { push(probed, k); }
+        }
+        fails += eq_z("the scan visited every member", len(scanned), len(probed));
+        bool same = len(scanned) == len(probed);
+        if (same) {
+            for 0..len(scanned) : k {
+                if (scanned[k] != probed[k]) { same = false; }
+            }
+        }
+        fails += ok("scan and contains agree exactly", same);
+
+        bitset<192> e;
+        fails += eq_z("find_first on an empty set is NPOS", find_first(&e), BITSET_NPOS);
+        fails += eq_z("find_next on an empty set is NPOS", find_next(&e, 0), BITSET_NPOS);
+    }
+
+    // --- set algebra. Same width only (two different N are two different types,
+    // so the signature states it), and each returns whether the RECEIVER changed,
+    // which is what a fixpoint tests.
+    {
+        bitset<128> a;
+        add(&a, 1); add(&a, 70);
+        bitset<128> c;
+        add(&c, 70); add(&c, 100);
+
+        fails += ok("the two sets intersect", intersects(&a, &c));
+        fails += ok("a set intersects itself", intersects(&a, &a));
+
+        bitset<128> u = a;
+        fails += ok("union_with reports a change", union_with(&u, &c));
+        fails += ok("and holds both sides", contains(&u, 1) && contains(&u, 70) && contains(&u, 100));
+        fails += eq_z("three members", len(&u), 3);
+        fails += ok("union with a subset reports no change", !union_with(&u, &c));
+
+        bitset<128> x = a;
+        fails += ok("intersect_with reports a change", intersect_with(&x, &c));
+        fails += ok("keeping only the common member", contains(&x, 70) && !contains(&x, 1));
+        fails += eq_z("one member", len(&x), 1);
+
+        bitset<128> s = a;
+        fails += ok("subtract reports a change", subtract(&s, &c));
+        fails += ok("removing the common member", contains(&s, 1) && !contains(&s, 70));
+        fails += ok("subtracting a disjoint set reports no change", !subtract(&s, &c));
+
+        bitset<128> d;
+        add(&d, 5);
+        fails += ok("disjoint sets do not intersect", !intersects(&d, &c));
+
+        // Equality, and the operators that wrap it.
+        bitset<128> a2;
+        add(&a2, 1); add(&a2, 70);
+        fails += ok("bitset_equal on equal sets", bitset_equal(&a, &a2));
+        fails += ok("== agrees", a == a2);
+        fails += ok("!= on equal sets is false", !(a != a2));
+        fails += ok("a different set is not equal", a != c);
+        fails += ok("== on a different set is false", !(a == c));
+    }
+
+    // --- BOTH bitsets under ONE call spelling. The reason the fixed one shares
+    // every name: code that does not care which it holds should not have to say.
+    // A regression here is an overload-resolution failure, not a logic error.
+    {
+        bitset grown = bitset();
+        add(&grown, 77);
+        bitset<128> fixed;
+        add(&fixed, 77);
+        fails += ok("contains resolves for both", contains(&grown, 77) && contains(&fixed, 77));
+        fails += ok("len resolves for both", len(&grown) == 1 && len(&fixed) == 1);
+        fails += ok("find_first resolves for both",
+                    find_first(&grown) == 77 && find_first(&fixed) == 77);
+        fails += ok("empty resolves for both", !empty(&grown) && !empty(&fixed));
+    }
+
+    // --- A NARROW word, exercised for BEHAVIOUR and not just for `sizeof`. Every
+    // operation goes through a cast back to the selected word type (a shift or a
+    // complement promotes to size_t), and `popcount`/`ctz` are u64 ops a narrow word
+    // widens into. All of that is invisible to the layout checks above: a set that
+    // stored into the wrong half of its word, or counted a sign-extended value, has
+    // exactly the right sizeof. The full-word width is covered by the u64 blocks
+    // above, so this only has to prove the narrow arms answer the same way.
+    {
+        bitset<8> b;
+        fails += ok("narrow set starts empty", empty(&b) && len(&b) == 0);
+        fails += ok("add to a narrow set reports the change", add(&b, 0) && add(&b, 7));
+        fails += ok("re-adding a narrow member does not", !add(&b, 7));
+        fails += eq_z("narrow len counts members", len(&b), 2);
+        fails += eq_z("narrow find_first is the lowest", find_first(&b), 0);
+        fails += eq_z("narrow find_next reaches the top bit", find_next(&b, 0), 7);
+        fails += eq_z("narrow find_next past the end is NPOS", find_next(&b, 7), BITSET_NPOS);
+        // The top bit is where a sign-extending widen would show: a u8 holding 0x80
+        // read as signed counts 57 members, not one.
+        fails += ok("the top bit alone does not sign-extend",
+                    remove(&b, 0) && len(&b) == 1 && contains(&b, 7));
+        fails += ok("out of range is absent, not wrapped", !contains(&b, 8));
+        fails += ok("narrow flip returns the new state", flip(&b, 3) && !flip(&b, 3));
+        fails += ok("narrow clear empties", { clear(&b); empty(&b) });
+
+        // Set algebra on a narrow word: each stores a computed word back.
+        bitset<8> x;
+        add(&x, 1); add(&x, 2);
+        bitset<8> y;
+        add(&y, 2); add(&y, 3);
+        bitset<8> u = x;
+        fails += ok("narrow union changed", union_with(&u, &y));
+        fails += eq_z("narrow union counts 3", len(&u), 3);
+        bitset<8> i2 = x;
+        fails += ok("narrow intersect changed", intersect_with(&i2, &y));
+        fails += ok("narrow intersect is {2}", len(&i2) == 1 && contains(&i2, 2));
+        bitset<8> s2 = x;
+        fails += ok("narrow subtract changed", subtract(&s2, &y));
+        fails += ok("narrow subtract is {1}", len(&s2) == 1 && contains(&s2, 1));
+        fails += ok("narrow intersects", intersects(&x, &y));
+        fails += ok("narrow equality", x == x && x != y);
+
+        // The middle width, so a wrong boundary in the `#if` cannot hide behind the
+        // two ends both working.
+        bitset<20> m;
+        add(&m, 19);
+        fails += ok("u32-width set holds its top bit",
+                    len(&m) == 1 && contains(&m, 19) && find_first(&m) == 19);
+    }
+
+    // --- rank: members BELOW an index -----------------------------------------
+    //
+    // What makes a bitset plus a compact parallel array into a sparse map, so the
+    // checks are the ones an indexer depends on rather than a sample: the two
+    // identities (`rank(0) == 0`, `rank(past the end) == len`), a member's own rank
+    // NOT counting itself, and the word boundary -- the partial-word mask is the only
+    // arithmetic here and 64 is where it is either applied or skipped.
+    {
+        bitset<200> b;
+        add(&b, 0); add(&b, 5); add(&b, 63); add(&b, 64); add(&b, 130);
+        fails += eq_z("rank(0) is 0", rank(&b, 0), 0);
+        fails += eq_z("rank does not count the index itself", rank(&b, 5), 1);
+        fails += eq_z("rank just past a member counts it", rank(&b, 6), 2);
+        // 63 is the last bit of word 0, 64 the first of word 1: the boundary where
+        // the masked partial word gives way to a whole one.
+        fails += eq_z("rank at the word boundary", rank(&b, 63), 2);
+        fails += eq_z("rank one past the boundary", rank(&b, 64), 3);
+        fails += eq_z("rank two past the boundary", rank(&b, 65), 4);
+        fails += eq_z("rank past the end is len", rank(&b, 200), len(&b));
+        fails += eq_z("rank beyond N is still len", rank(&b, 10000), len(&b));
+
+        // The slot identity an indexer relies on: for every member, its rank is its
+        // position in ascending order. Checked by walking the set.
+        size_t expect = 0;
+        size_t m = find_first(&b);
+        bool slotsOk = true;
+        while (m != BITSET_NPOS) {
+            if (rank(&b, m) != expect) { slotsOk = false; }
+            ++expect;
+            m = find_next(&b, m);
+        }
+        fails += ok("every member's rank is its ordinal", slotsOk);
+
+        // A NARROW word, where the whole set is one masked partial word.
+        bitset<8> n;
+        add(&n, 1); add(&n, 7);
+        fails += eq_z("narrow rank(0)", rank(&n, 0), 0);
+        fails += eq_z("narrow rank(2)", rank(&n, 2), 1);
+        fails += eq_z("narrow rank past the end", rank(&n, 8), 2);
+
+        // The growing set, where `bias` shifts the window.
+        bitset g = 1000;
+        add(&g, 1000); add(&g, 1005);
+        fails += eq_z("biased rank below the bias is 0", rank(&g, 999), 0);
+        fails += eq_z("biased rank at the bias is 0", rank(&g, 1000), 0);
+        fails += eq_z("biased rank counts from the bias", rank(&g, 1001), 1);
+        fails += eq_z("biased rank past the end is len", rank(&g, 2000), len(&g));
+    }
+
+    // --- the ctz(0) == 64 contract this module's scan depends on ---
+    // Asserted here rather than assumed: find_next reads a shifted word and
+    // relies on a zero result meaning "nothing left in this word".
+    //
+    // These are not a restatement of `bits`' own tests: they are the only coverage
+    // that catches an `#asm` function whose `out` target loses its home vreg when
+    // auto-inlined, so the marshal writes to no register and every call returns 0.
+    // That takes this exact shape -- an `#asm` callee in an imported module,
+    // inlined into a caller that also makes module calls (the set-algebra block
+    // above) -- so the equivalent checks in `asm_selftest` do not catch it, and
+    // these must run AFTER the set algebra.
+    {
+        fails += eq_z("ctz(0) is the operand width", ctz(0), 64);
+        fails += eq_z("ctz(1) is 0", ctz(1), 0);
+        fails += eq_z("ctz(8) is 3", ctz(8), 3);
+        fails += eq_z("popcount(0) is 0", popcount(0), 0);
+        fails += eq_z("popcount of all ones is 64", popcount(~u64(0)), 64);
+    }
+
+    return fails;
+}

@@ -1,0 +1,90 @@
+// =============================================================================
+// http_bench_actors.phorm -- thin CLI over httpload (shared HTTP load client).
+//
+// Usage: phorm http_bench_actors.phorm [url] [requests] [concurrency] [keepalive] [timeout_ms]
+//   url:         target URL (default: http://127.0.0.1:9091/)
+//   requests:    total number of requests (default: 10000)
+//   concurrency: number of parallel workers (connections active at once, default: 10)
+//   keepalive:   0 = close after each request; non-zero = reuse per worker, and
+//                reconnect when the server sends Connection: close or the socket
+//                dies (e.g. nginx keepalive_requests). Default 0.
+//   timeout_ms:  per-request receive timeout (default: 1000). 0 = no timeout.
+//
+// Load generation lives in httpload.phorm so this driver stays comparable to
+// http_compare / in_process_bench. Do not re-copy the reader or KA loop here.
+// =============================================================================
+
+import httpload;
+import http_proto;
+import io;
+import args;
+
+struct UrlInfo {
+    string host;
+    int port;
+    string path;
+};
+
+function parse_simple_url(string url) -> UrlInfo {
+    UrlInfo info;
+    info.host = "127.0.0.1";
+    info.port = 9091;
+    info.path = "/";
+
+    size_t start = 0;
+    if (starts_with(url, "http://")) { start = 7; }
+
+    size_t slash = find(url, "/", start);
+    string hostport;
+    if (slash != NPOS) {
+        hostport = substr(url, start, slash - start);
+        info.path = substr(url, slash);
+    } else {
+        hostport = substr(url, start);
+    }
+
+    size_t colon = find(hostport, ":");
+    if (colon != NPOS) {
+        info.host = substr(hostport, 0, colon);
+        string port_str = substr(hostport, colon + 1);
+        if (!parse_int(port_str, &info.port)) { panic(`not a port in {url}: {port_str}`); }
+    } else {
+        info.host = hostport;
+    }
+
+    return info;
+}
+
+function main(int argc, char** argv) -> int {
+    string url = argc > 1 ? string(argv[1]) : string("http://127.0.0.1:9091/");
+    int total = arg_int_or(argc, argv, 2, 10000);
+    int concurrency = arg_int_or(argc, argv, 3, 10);
+    int keepalive = arg_int_or(argc, argv, 4, 0);
+    int timeout_ms = arg_int_or(argc, argv, 5, 1000);
+
+    UrlInfo info = parse_simple_url(url);
+
+    // Warmup + reachability check (http_load assumes the server is up).
+    Socket ws = connect(info.host, info.port);
+    if (ws.tag == Socket::error) {
+        print(`Cannot connect to {url}`);
+        return 1;
+    }
+    if (timeout_ms > 0) { set_recv_timeout(ws, timeout_ms); }
+    string warm = `GET {info.path} HTTP/1.1\r\nHost: {info.host}\r\nConnection: close\r\n\r\n`;
+    u8<4096> warmup_buf;
+    io_write_all(ws, data(warm), len(warm));
+    read_response(ws, begin(warmup_buf), 4096);
+    close_socket(ws);
+
+    print(`Benchmarking {url}`);
+
+    LoadResult lr = http_load(info.host, info.port, info.path, total, concurrency,
+                              keepalive, timeout_ms);
+    bool use_ka = keepalive != 0;
+    double rps = double(lr.ok) / (lr.elapsed_ms / 1000.0);
+    string mode = use_ka ? string("keep-alive") : string("close");
+    print(`{lr.ok}/{lr.attempted}, {to_fixed(lr.elapsed_ms, 0)}ms ({to_fixed(rps, 0)} req/s) [{mode}, {concurrency} workers]`);
+
+    return lr.ok == lr.attempted ? 0 : 1;
+}

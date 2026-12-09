@@ -1,0 +1,87 @@
+// exercise_small_array -- the ONE Phorm small_array exerciser body, specialized per element
+// type. Same contract as exercise.phorm and exercise_deque.phorm.
+//
+// THE SEQUENCE IS BUILT TO BE PREDICTABLE IN CLOSED FORM. Every term folded into `acc` is a
+// length, or a flag whose value follows from the operation before it -- never a capacity
+// after the spill, and never anything address-derived. Capacity is accumulated only while
+// INLINE, where it is exactly N; once spilled it is Array<T>'s growth policy, and an oracle
+// that depends on that is testing the wrong module. With that rule the whole body must return
+//
+//     7 * N + 10
+//
+// per element type, derived in README.md. Two runs agreeing proves the two ports match each
+// other; only the predicted value proves either is right.
+//
+// THE SPILL IS THE POINT. N + 1 pushes cross it, which is what separates this container from
+// the two already ported: after the spill every accessor is reading through the other arm of
+// the union, and the destructor has to branch on the tag bit to know that.
+//
+// Kept in lockstep with exercise_small_array.hpp: same operations, same order.
+import array;
+import small_array;
+
+// The const readers, reached through a const receiver.
+export function<T, size_t N> small_array_const_reads(const small_array<T, N>* sa) -> size_t {
+    const T* d = data(sa);
+    const T* f = front(sa);
+    const T* b = back(sa);
+    const T* a0 = at(sa, 0);
+    // `&sa[0]`, not `sa[0]`: the operator returns `T*`, but indexing AUTO-DEREFS it, so
+    // `sa[0]` is the element and `&sa[0]` is the pointer the operator actually returned.
+    const T* s0 = &sa[0];
+    return len(sa);
+}
+
+export function<T, size_t N> exercise_small_array(T a_val, T b_val) -> size_t {
+    size_t acc = 0;
+
+    small_array<T, N> sa;
+    acc += len(&sa);                       // 0
+    if (empty(&sa)) { acc += 1; }          // +1
+    if (is_inline(&sa)) { acc += 1; }      // +1
+    acc += capacity(&sa);                  // +N, inline
+
+    // Fill the inline buffer exactly: the Nth push still does not spill.
+    for 0..N : i { push(&sa, a_val); }
+    acc += len(&sa);                       // +N
+    if (is_inline(&sa)) { acc += 1; }      // +1
+    acc += capacity(&sa);                  // +N, still inline
+
+    // One more: this is the spill.
+    T* slot = push_empty(&sa);
+    *slot = b_val;
+    if (!is_inline(&sa)) { acc += 1; }     // +1
+    acc += len(&sa);                       // +(N+1)
+
+    // Reached for the calls, not for the value: nothing address-derived is accumulated.
+    T* d = data(&sa);
+    T* f = front(&sa);
+    T* b = back(&sa);
+    T* a1 = at(&sa, 1);
+    T* s1 = &sa[1];
+
+    acc += small_array_const_reads(&sa);   // +(N+1)
+
+    pop(&sa);
+    acc += len(&sa);                       // +N
+
+    // Copy ctor from a SPILLED source holding N elements. N fits inline, so the copy does not
+    // allocate -- which is the branch the copy ctor exists for.
+    small_array<T, N> cp = sa;
+    acc += len(&cp);                       // +N
+    if (is_inline(&cp)) { acc += 1; }      // +1
+
+    clear(&sa);
+    if (empty(&sa)) { acc += 1; }          // +1
+    // clear KEEPS the spilled block, so this is still the heap arm.
+    if (!is_inline(&sa)) { acc += 1; }     // +1
+    acc += len(&sa);                       // +0
+
+    reserve(&sa, 2 * N);                   // reserve on the spilled arm
+    acc += len(&sa);                       // +0
+
+    push(&sa, a_val);
+    acc += len(&sa);                       // +1
+
+    return acc;                            // 7N + 10
+}

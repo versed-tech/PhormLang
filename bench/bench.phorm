@@ -1,0 +1,226 @@
+// bench/bench.phorm — codegen-quality bench tool driver: a kernel's (or every kernel's)
+// mnemonic counts as the run compiles it, with side-by-side asm, per-pass attribution, and
+// tagged baselines to record and compare.
+//
+// Usage:
+//   phorm bench/bench.phorm <kernel|all> [--diff] [--record TAG] [--compare TAG] [--phase-trace]
+//
+// Reference compilers' code for the same kernel comes from bench/native.phorm and
+// bench/codegen_compare.phorm, which run the installed compilers.
+
+import fs;
+import string;
+import array;
+import result;
+import optional;
+import args;
+
+import analyze;
+import report;
+import diff;
+import baseline;
+import phase_trace;
+
+// =============================================================================
+// CLI specs (parsed via scripts/modules/args.phorm)
+// =============================================================================
+
+function build_arg_specs() -> ArgSpec[] {
+    ArgSpec[] specs;
+    push(specs, flag("diff", 0,
+                     "render side-by-side asm columns (in addition to the metric table)"));
+    push(specs, int_opt("col-width", 0,
+                        "column width for --diff (default 36)"));
+    push(specs, str_opt("record", 0,
+                        "write per-kernel counts as a tagged baseline (bench/baselines/<tag>.json)"));
+    push(specs, str_opt("compare", 0,
+                        "diff this run against a recorded baseline tag"));
+    push(specs, flag("phase-trace", 0,
+                     "show per-pass attribution (ConstProp/CSE/DCE/LICM/Peephole/...) for each kernel"));
+    return specs;
+}
+
+// =============================================================================
+// Kernels
+// =============================================================================
+
+function kernel_path(string kernel_name) -> string {
+    return `bench/kernels/{kernel_name}.phorm`;
+}
+
+// Enumerate kernel names by scanning bench/kernels/ for *.phorm files
+// (sorted alphabetically — order is the report order). Used by the
+// `all` mode so a new kernel auto-appears in the suite just by
+// dropping its .phorm + cpp/ pair in place.
+function discover_kernels() -> string[] {
+    string[] names;
+    FsResult<Array<DirEntry>> r = list_dir("bench/kernels");
+    if (r.tag == FsResult<Array<DirEntry>>::error) { return names; }
+    Array<DirEntry> entries = r.ok;
+    for entries: e {
+        if (!e.is_file) { continue; }
+        if (!ends_with(e.name, ".phorm")) { continue; }
+        // Strip the .phorm suffix to get the kernel name.
+        size_t n = len(e.name);
+        push(names, string(substr(view(e.name), 0, n - 6)));
+    }
+    return names;
+}
+
+// =============================================================================
+// Column construction
+// =============================================================================
+//
+// Aggregate counts across every (non-prelude) function in a dump.
+// Single-section reports use format_section per function; the multi-
+// column table view reports per-kernel totals so the columns line up
+// across compilers (each compiler may emit a different function order
+// or split the kernel into differently-named helpers).
+
+function aggregate_counts(FuncSection[] sections) -> MnemonicCounts {
+    MnemonicCounts total;
+    for sections: section {
+        MnemonicCounts c = analyze_section(section);
+        total.lines += c.lines;
+        total.rol += c.rol;
+        total.ror += c.ror;
+        total.shl += c.shl;
+        total.shr += c.shr;
+        total.sar += c.sar;
+        total.mov += c.mov;
+        total.movzx += c.movzx;
+        total.lea += c.lea;
+        total.alu += c.alu;
+        total.add += c.add;
+        total.sub += c.sub;
+        total.and_ += c.and_;
+        total.or_ += c.or_;
+        total.xor_ += c.xor_;
+        total.not_ += c.not_;
+        total.cmp += c.cmp;
+        total.test += c.test;
+        total.jcc += c.jcc;
+        total.jmp += c.jmp;
+        total.call += c.call;
+        total.push += c.push;
+        total.pop += c.pop;
+        total.load += c.load;
+        total.store += c.store;
+    }
+    return total;
+}
+
+// Build a "phorm" column from the kernel's code as a run compiles it.
+function build_phorm_column(string path) -> Optional<Column> {
+    Result<string, string> d = code_dump(path, "asm", false, -1, true);
+    if (d.tag == Result<string, string>::error) {
+        print(d.error);
+        return Optional<Column>::none();
+    }
+    FuncSection[] sections = split_sections(view(d.ok));
+    Column col;
+    col.name = "phorm";
+    col.counts = aggregate_counts(sections);
+    col.asm_text = d.ok;
+    return Optional<Column>::value(col);
+}
+
+// =============================================================================
+// Main
+// =============================================================================
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = build_arg_specs();
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict_with_positional(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench: {parsed.error}`);
+        print(format_usage("bench/bench.phorm <kernel>", specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+    if (empty(r.positional)) {
+        print("bench: missing required <kernel> argument");
+        print(format_help("bench/bench.phorm <kernel>", specs));
+        return 1;
+    }
+    string kernel = r.positional[0];
+    bool show_diff = get_flag(r, "diff");
+    int col_width = get_int_or(r, "col-width", 36);
+    Optional<string_view> record_tag  = get_str(r, "record");
+    Optional<string_view> compare_tag = get_str(r, "compare");
+    bool show_phase_trace = get_flag(r, "phase-trace");
+
+    // Build the kernel-name list (1 for a named kernel, N for `all`).
+    string[] kernels;
+    if (kernel == "all") {
+        kernels = discover_kernels();
+        if (empty(kernels)) {
+            print("bench: no kernels found in bench/kernels/");
+            return 4;
+        }
+    } else {
+        push(kernels, kernel);
+    }
+
+    // Run each kernel; collect reports so record/compare can serialize
+    // the aggregated state at the end.
+    KernelReport[] all_reports;
+    int last_rc = 0;
+    for kernels: k {
+        Optional<KernelReport> rep = run_one(k, show_diff, col_width);
+        if (rep.tag == Optional<KernelReport>::value) {
+            push(all_reports, rep.value);
+        } else {
+            last_rc = 3;
+        }
+        // --phase-trace runs after the regular report so the user
+        // sees the table first, then the per-pass attribution.
+        if (show_phase_trace && rep.tag == Optional<KernelReport>::value) {
+            print(format_phase_trace(k, kernel_path(k)));
+        }
+    }
+
+    if (record_tag.tag == Optional<string_view>::value) {
+        if (write_baseline(record_tag.value, all_reports)) {
+            print(`bench: recorded baseline '{record_tag.value}' ({len(all_reports)} kernels)`);
+        }
+    }
+    if (compare_tag.tag == Optional<string_view>::value) {
+        Optional<KernelReport[]> base = read_baseline(compare_tag.value);
+        if (base.tag == Optional<KernelReport[]>::value) {
+            print(format_baseline_diff(compare_tag.value, all_reports, base.value));
+        }
+    }
+    return last_rc;
+}
+
+// Run a single kernel through the report pipeline. Hoisted out of
+// main so the `all` fan-out can loop without duplicating the body.
+// Returns the resulting KernelReport on success (for caller-side
+// aggregation), or none() on failure.
+function run_one(string kernel, bool show_diff, int col_width) -> Optional<KernelReport> {
+    Column[] columns;
+    Optional<Column> phorm = build_phorm_column(kernel_path(kernel));
+    if (phorm.tag == Optional<Column>::value) {
+        push(columns, phorm.value);
+    } else {
+        return Optional<KernelReport>::none();
+    }
+
+    string out;
+    append(out, "Bench report — kernel: ");
+    append(out, kernel);
+    append(out, "\n\n");
+    append(out, format_table(kernel, columns));
+    if (show_diff) {
+        append(out, "\n");
+        append(out, format_diff(columns, col_width));
+    }
+    print(out);
+
+    KernelReport kr;
+    kr.name = kernel;
+    kr.columns = columns;
+    return Optional<KernelReport>::value(kr);
+}

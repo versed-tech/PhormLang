@@ -1,0 +1,50 @@
+// Self-test: a foreign-pointer binding site survives the .pmod boundary.
+//
+// `F(addr)` reserves a dispatch slot at COMPILE time, because the funcId table
+// is sized from numFuncIds() and its base is baked into every emitted
+// CALL_INDIRECT -- a slot minted at run time would have nowhere to live. That
+// reservation happens in whatever compile contains the cast, and for a GL loader
+// that compile is a MODULE's.
+//
+// A site has no body, so it does not appear among a module's IR functions;
+// carrying it takes an explicit FN_FOREIGN_SITE entry that the consumer
+// re-registers into the registry that will run it. Without that, importing a
+// module with a cast fails with "not in dispatch table" (JIT) / "Function not
+// found" (interpreter).
+//
+// Windows-gated: it needs a real symbol lookup to have an address to bind. The
+// producer returns -1 elsewhere and the checks below skip.
+
+import string;
+import ffp_mod;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    i32 n = ffp_mod_strlen("hello");
+    if (n < 0) {
+        // No symbol lookup on this platform; nothing to bind, nothing to check.
+        return 0;
+    }
+
+    // The cast site is in the imported module; this program contains none.
+    fails += eq_i("module-owned cast site binds and calls", n, 5);
+    fails += eq_i("module-owned cast site, second call",
+                  ffp_mod_strlen("abcdefg"), 7);
+
+    // A second site with a different signature, imported from the same module.
+    fails += eq_i("second site in the same module", ffp_mod_muldiv(10, 30, 5), 60);
+
+    // Both in one call: 5 * 1000 + 60. A shared slot would make the first call
+    // return the second's binding and this would not be 5060.
+    fails += eq_i("two sites stay distinct across the import",
+                  ffp_mod_both("hello"), 5060);
+
+    // The first site still works after the second has bound -- the property
+    // that a per-site slot exists at all.
+    fails += eq_i("first site survives the second binding",
+                  ffp_mod_strlen("abcd"), 4);
+
+    return fails;
+}

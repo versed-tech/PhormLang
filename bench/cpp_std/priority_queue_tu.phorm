@@ -1,0 +1,54 @@
+// priority_queue_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for
+// priority_queue<T>, matched operation-for-operation against priority_queue_tu.cpp.
+//
+// The exerciser body lives in `exercise_priority_queue.phorm`; this file contributes only the
+// ELEMENT TYPES and the calls that specialize over them.
+//
+// SAME THREE ELEMENT TYPES AS oset_tu.phorm, not array_tu's: this container ORDERS its
+// elements, so the type axis has to be ordered types. `int`, `u64`, and a managed struct that
+// owns heap through a field.
+//
+// IMPORTS ONLY `priority_queue` (which pulls array + algorithm), NOT `std` -- the fairness
+// requirement a C++ TU imposes by only paying for the headers it includes. See README.md for
+// the one place that correspondence is IMPERFECT for this module: `import algorithm;` is a
+// 735-line module and heap.hpp reproduces only its heap section, so the Phorm column pays for
+// more of its import than the C++ column does of its include.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with priority_queue_tu.cpp: same element types, same order.
+import priority_queue;
+import array;
+import exercise_priority_queue;
+
+struct PKey {
+    int a;
+    int[] tags;
+}
+
+operator == (PKey x, PKey y) -> bool { return x.a == y.a; }
+operator <  (PKey x, PKey y) -> bool { return x.a < y.a; }
+operator >  (PKey x, PKey y) -> bool { return x.a > y.a; }
+
+function main() -> int {
+    int[] ai;
+    u64[] au;
+    PKey[] ak;
+    for 0..PQ_N : i {
+        push(ai, int(i));
+        push(au, u64(i));
+        PKey k;
+        k.a = int(i);
+        push(k.tags, int(i));
+        push(ak, k);
+    }
+
+    size_t acc = 0;
+    acc += exercise_priority_queue(ai);      // int element
+    acc += exercise_priority_queue(au);      // u64 element
+    acc += exercise_priority_queue(ak);      // MANAGED ordered element
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form" and anything
+    // else means "did not". `exercise_priority_queue` returns 327 for every element type, so
+    // three rungs give 981. See array_tu.cpp for why a difference and not a reduction.
+    return int(acc) - 981;
+}

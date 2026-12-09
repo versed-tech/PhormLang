@@ -1,0 +1,99 @@
+// Self-test: aho_corasick -- leftmost-first matches against a naive search, over random
+// pattern sets and haystacks on small alphabets (where prefixes, infixes and repeats of
+// one pattern in another are common), plus the cases the construction exists for.
+import array;
+import string;
+import testkit;  // shared eq_* / ok assertion helpers
+import aho_corasick;
+
+// The leftmost start where some pattern matches, the first such pattern in order.
+function _naive(string[]* pats, u8* h, size_t n, size_t pos, size_t* ms, size_t* me) -> bool {
+    for pos..n : s {
+        for *pats : p {
+            size_t m = len(*p);
+            if (s + m > n) { continue; }
+            bool same = true;
+            for 0..m : k {
+                if (h[s + k] != u8(data(*p)[k])) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                *ms = s;
+                *me = s + m;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Every non-overlapping match, as "(s,e)" runs: the automaton's, or the naive search's.
+function _spans(string[]* pats, string* hay, bool naive) -> string {
+    AhoCorasick ac = ac_build(pats);
+    u8* h = data(hay);
+    string out;
+    size_t pos = 0;
+    size_t s = 0;
+    size_t e = 0;
+    while (naive ? _naive(pats, h, len(*hay), pos, &s, &e) : ac_find(&ac, h, len(*hay), pos, &s, &e)) {
+        out << `({s},{e})`;
+        pos = e;
+    }
+    return out;
+}
+
+u64 _rng = 88172645463325252;
+function _rnd(u64 m) -> u64 {
+    _rng ^= _rng << 13;
+    _rng ^= _rng >> 7;
+    _rng ^= _rng << 17;
+    return _rng % m;
+}
+
+function _random_vs_naive() -> int {
+    int bad = 0;
+    for 0..4000 : iter {
+        u64 alpha = 2 + _rnd(4);
+        string[] pats;
+        u64 np = 1 + _rnd(8);
+        for 0..np : i {
+            string p;
+            u64 l = 1 + _rnd(5);
+            for 0..l : k { push_back(&p, char(u8(97 + _rnd(alpha)))); }
+            push(&pats, p);
+        }
+        string hay;
+        u64 hl = _rnd(40);
+        for 0..hl : k { push_back(&hay, char(u8(97 + _rnd(alpha + 1)))); }
+        string a = _spans(&pats, &hay, false);
+        string b = _spans(&pats, &hay, true);
+        if (a != b) {
+            ++bad;
+            if (bad <= 5) {
+                string ps;
+                for pats : p { ps << *p << "|"; }
+                print(`  {ps} on {hay}: {a}, naive {b}`);
+            }
+        }
+    }
+    return bad;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("leftmost-first matches agree with a naive search", _random_vs_naive(), 0);
+    string[] first = ["a", "ab"];
+    string[] later = ["ab", "a"];
+    string[] inner = ["abcd", "bc"];
+    string[] fallback = ["abcd", "bc", "b"];
+    string hay = "abcx abcd";
+    fails += eq_s("the earlier pattern wins at a start", _spans(&first, &hay, false), "(0,1)(5,6)");
+    fails += eq_s("a later pattern an earlier one prefixes is never reported",
+                  _spans(&later, &hay, false), "(0,2)(5,7)");
+    fails += eq_s("a match is kept over one starting later", _spans(&inner, &hay, false), "(1,3)(5,9)");
+    fails += eq_s("a state with no match of its own reports its failure state's",
+                  _spans(&fallback, &hay, false), "(1,3)(5,9)");
+    return fails;
+}

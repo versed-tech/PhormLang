@@ -1,0 +1,63 @@
+// Self-test: a coroutine LITERAL captures through the same routine a closure does.
+// Its own copy of the capture loop had no owning arm -- it handed an int[]'s copy ctor
+// the handle where it needs an address, and crashed in both engines. A capture COPIES,
+// as a closure's does: the source stays usable and the env drops its own copy once (the
+// runner's allocation ledger, 0 live, is half of each check). A global is not captured:
+// the body reaches it directly.
+import array;
+import string;
+import testkit;
+
+int[] g_arr;
+
+function mkA(int a, int b) -> int[] {
+    int[] r;
+    push(r, a);
+    push(r, b);
+    return r;
+}
+
+function sum_via_literal(int[]* p) -> int {
+    // A pointer parameter captured: the literal borrows through it.
+    auto c = coroutine () -> int { for (size_t k = 0; k < len(p); ++k) { yield p[k]; } };
+    int s = 0;
+    int y;
+    while (try_get(resume(c).Value, &y)) { s += y; }
+    return s;
+}
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+
+    int[] v = mkA(6, 7);
+    auto c1 = coroutine () -> int { for (size_t k = 0; k < len(v); ++k) { yield v[k]; } };
+    int s1 = 0;
+    int y;
+    while (try_get(resume(c1).Value, &y)) { s1 += y; }
+    fails += eq_i("coroutine literal capturing an int[]", s1, 13);
+    fails += eq_i("the captured int[] is a copy: the source is intact", int(len(v)), 2);
+
+    string s = "a captured string long enough to live on the heap";
+    auto c2 = coroutine () -> int { yield int(len(s)); };
+    int y2;
+    try_get(resume(c2).Value, &y2);
+    fails += eq_i("coroutine literal capturing a string", y2, 49);
+
+    g_arr = mkA(1, 2);
+    auto c3 = coroutine () -> int { yield int(len(g_arr)); };
+    push(g_arr, 3);
+    int y3;
+    try_get(resume(c3).Value, &y3);
+    fails += eq_i("coroutine literal reads a global's current value", y3, 3);
+
+    int[] w = mkA(3, 4);
+    fails += eq_i("coroutine literal capturing a pointer parameter", sum_via_literal(&w), 7);
+    fails += eq_i("and the pointee is untouched", int(len(w)), 2);
+
+    auto c4 = coroutine () -> int { push(g_arr, 4); yield 0; };
+    int y4;
+    try_get(resume(c4).Value, &y4);
+    fails += eq_i("coroutine literal writes the global itself", int(len(g_arr)), 4);
+    return fails;
+}

@@ -1,0 +1,53 @@
+import datetime;
+
+function main() -> int {
+    // Date construction and display
+    Date d = date(2024, 3, 15);
+    print(`Date: {d}`);
+    print(`Weekday: {weekday_name(d)} ({weekday_short(d)})`);
+
+    print(`Day of year: {day_of_year(d)}`);
+    print(`Leap year: {is_leap_year(d.year)}`);
+
+    // Date arithmetic
+    Date tomorrow = d + 1;
+    Date last_week = d - 7;
+    print(`Tomorrow: {tomorrow}`);
+    print(`Last week: {last_week}`);
+    print(`Diff: {tomorrow - d} days`);
+    // Month arithmetic
+    Date next_month = add_months(d, 1);
+    Date prev_year = add_years(d, -1);
+    print(`Next month: {next_month}`);
+    print(`Previous year: {prev_year}`);
+
+    // Jan 31 + 1 month → Feb 28 (clamped)
+    Date jan31 = date(2024, 1, 31);
+    Date feb_clamped = add_months(jan31, 1);
+    print(`Jan 31 + 1 month = {feb_clamped}`);
+
+    // Current time
+    Instant now_ = now();
+    DateTime local = to_local(now_);
+    DateTime utc = to_datetime(now_);
+    print(`Local: {local}`);
+    print(`UTC:   {utc}`);
+
+    // Formatting
+    print(`Formatted: {format(local, "%A, %B %d %Y")}`);
+
+    // Today
+    Date tod = today();
+    print(`Today: {tod} ({weekday_name(tod)})`);
+
+    // Known date verification: 1970-01-01 is Thursday
+    Date epoch = date(1970, 1, 1);
+    print(`Epoch weekday: {weekday_name(epoch)} (should be Thursday)`);
+    print(`Epoch rata_die: {epoch.rata_die} (should be 0)`);
+
+    // Round-trip: date → rata_die → date
+    Date rt = from_days(d.rata_die);
+    print(`Round-trip: {rt} (should be {d})`);
+
+    return 0;
+}

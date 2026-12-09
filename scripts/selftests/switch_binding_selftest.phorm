@@ -1,0 +1,318 @@
+// Self-test: what a payload binding in a `switch` on an enum VALUE is -- the payload itself,
+// in the subject, or a copy of it.
+//
+// `case E::v(b):` binds the payload to `b`. Each check writes through the binding (or reads it
+// after changing the subject another way) and then reads the SUBJECT, so a binding that is the
+// payload in place passes and one that is a copy fails. The matrix covers what decides how a
+// binding is made today:
+//   - the payload: a 4-byte int and a 4-byte float in an enum that fits a register (8 bytes),
+//     an 8-byte and a 12-byte struct in an enum carried by address (16 bytes), and a string
+//     (a payload that needs cleanup);
+//   - the subject: a local, an array element, a for-each binding, a struct field, and a
+//     pointer, auto-dereferenced and through `*`;
+//   - the operation: assignment, `+=`, a field write, an append, a write through `&b`, and a
+//     read after the subject changed by another path.
+//
+// The rule (Marc, 2026-12-08): a binding is ALWAYS the payload in place, as a for-each binding
+// is the element. It used to be in place only for a payload over 8 bytes or one needing
+// cleanup, and a copy otherwise, so every write to a small payload was silently lost (17 of
+// these checks failed). A const subject's binding is const; that is pinned in
+// conphorm/test_switch.cpp, since a refused write is a compile error rather than a run.
+import std;
+import testkit;
+
+struct Pair { int a; int b; }          // 8 bytes: a payload a register holds
+struct Wide { int a; int b; int c; }   // 12 bytes: a payload carried by address
+
+enum Small : u8 { num(int), none }               // 8 bytes: the whole enum fits a register
+enum SmallF : u8 { val(float), none }            // the same, with a float payload
+enum Mid : u8 { pair(Pair), wide(Wide), none }   // 16 bytes: carried by address
+enum Text : u8 { text(string), none }            // a payload that needs cleanup
+
+struct Holder { Small s; Mid m; Text t; int other; }
+
+// --- Small: an int payload in an enum held in a register ---------------------------------
+
+function small_local_assign() -> int {
+    Small x = Small::num(1);
+    switch (x) { case Small::num(n): n = 5; case Small::none: {} }
+    return x.num;
+}
+
+function small_local_add() -> int {
+    Small x = Small::num(1);
+    switch (x) { case Small::num(n): n += 4; case Small::none: {} }
+    return x.num;
+}
+
+function small_element() -> int {
+    Small[] xs = [Small::num(1), Small::none()];
+    switch (xs[0]) { case Small::num(n): n = 5; case Small::none: {} }
+    return xs[0].num;
+}
+
+function small_foreach() -> int {
+    Small[] xs = [Small::num(1), Small::none()];
+    for xs : e {
+        switch (e) { case Small::num(n): n = 5; case Small::none: {} }
+    }
+    return xs[0].num;
+}
+
+function small_field() -> int {
+    Holder h;
+    h.s = Small::num(1);
+    switch (h.s) { case Small::num(n): n = 5; case Small::none: {} }
+    return h.s.num;
+}
+
+function small_pointer() -> int {
+    Small x = Small::num(1);
+    Small* p = &x;
+    switch (p) { case Small::num(n): n = 5; case Small::none: {} }
+    return x.num;
+}
+
+function small_deref() -> int {
+    Small x = Small::num(1);
+    Small* p = &x;
+    switch (*p) { case Small::num(n): n = 5; case Small::none: {} }
+    return x.num;
+}
+
+function small_address_of() -> int {
+    Small x = Small::num(1);
+    switch (x) {
+        case Small::num(n): {
+            int* q = &n;
+            *q = 5;
+        }
+        case Small::none: {}
+    }
+    return x.num;
+}
+
+// The binding read after the subject changed another way: the new value if it is the payload
+// in place, the old one if it is a copy.
+function small_sees_subject() -> int {
+    Small x = Small::num(1);
+    int seen = 0;
+    switch (x) {
+        case Small::num(n): {
+            x = Small::num(7);
+            seen = n;
+        }
+        case Small::none: {}
+    }
+    return seen;
+}
+
+// A binding passed BY VALUE is its value at the call, whatever the callee then does to the
+// subject. The binding is the payload in place, so an inlined callee whose parameter aliased it
+// returned the overwritten payload (2026-12-08, found by the verifier in xlcall's xl_out).
+function keep_small(int v, Small* s) -> int {
+    *s = Small::num(0);
+    return v;
+}
+
+function small_by_value() -> int {
+    Small x = Small::num(9);
+    switch (x) {
+        case Small::num(n): return keep_small(n, &x);
+        case Small::none: return -1;
+    }
+}
+
+function keep_smallf(float v, SmallF* s) -> float {
+    *s = SmallF::val(0.0);
+    return v;
+}
+
+function smallf_by_value() -> float {
+    SmallF x = SmallF::val(2.5);
+    switch (x) {
+        case SmallF::val(f): return keep_smallf(f, &x);
+        case SmallF::none: return -1.0;
+    }
+}
+
+// A temporary subject has no storage of its own: its bindings are into a copy, and still read.
+function make_small(int v) -> Small { return Small::num(v); }
+
+function small_temporary() -> int {
+    switch (make_small(4)) {
+        case Small::num(n): return n * 10;
+        case Small::none: return -1;
+    }
+}
+
+function make_mid(int v) -> Mid { return Mid::wide(Wide{v, 0, 0}); }
+
+function mid_temporary() -> int {
+    switch (make_mid(4)) {
+        case Mid::wide(w): return w.a * 10;
+        case Mid::pair, Mid::none: return -1;
+    }
+}
+
+// --- SmallF: a float payload in an enum held in a register -------------------------------
+
+function smallf_local() -> float {
+    SmallF x = SmallF::val(1.0);
+    switch (x) { case SmallF::val(f): f = 2.5; case SmallF::none: {} }
+    return x.val;
+}
+
+function smallf_element() -> float {
+    SmallF[] xs = [SmallF::val(1.0), SmallF::none()];
+    switch (xs[0]) { case SmallF::val(f): f = 2.5; case SmallF::none: {} }
+    return xs[0].val;
+}
+
+// --- Mid: 8- and 12-byte payloads in an enum carried by address --------------------------
+
+function mid_pair_local() -> int {
+    Mid x = Mid::pair(Pair{1, 2});
+    switch (x) { case Mid::pair(p): p.a = 5; case Mid::wide, Mid::none: {} }
+    return x.pair.a;
+}
+
+function mid_pair_element() -> int {
+    Mid[] xs = [Mid::pair(Pair{1, 2}), Mid::none()];
+    switch (xs[0]) { case Mid::pair(p): p.a = 5; case Mid::wide, Mid::none: {} }
+    return xs[0].pair.a;
+}
+
+function mid_pair_foreach() -> int {
+    Mid[] xs = [Mid::pair(Pair{1, 2}), Mid::none()];
+    for xs : e {
+        switch (e) { case Mid::pair(p): p.a = 5; case Mid::wide, Mid::none: {} }
+    }
+    return xs[0].pair.a;
+}
+
+function mid_pair_field() -> int {
+    Holder h;
+    h.m = Mid::pair(Pair{1, 2});
+    switch (h.m) { case Mid::pair(p): p.a = 5; case Mid::wide, Mid::none: {} }
+    return h.m.pair.a;
+}
+
+function mid_pair_whole() -> int {
+    Mid x = Mid::pair(Pair{1, 2});
+    switch (x) { case Mid::pair(p): p = Pair{5, 6}; case Mid::wide, Mid::none: {} }
+    return x.pair.a;
+}
+
+function mid_wide_local() -> int {
+    Mid x = Mid::wide(Wide{1, 2, 3});
+    switch (x) { case Mid::wide(w): w.a = 5; case Mid::pair, Mid::none: {} }
+    return x.wide.a;
+}
+
+function mid_wide_element() -> int {
+    Mid[] xs = [Mid::wide(Wide{1, 2, 3}), Mid::none()];
+    switch (xs[0]) { case Mid::wide(w): w.a = 5; case Mid::pair, Mid::none: {} }
+    return xs[0].wide.a;
+}
+
+function mid_wide_field() -> int {
+    Holder h;
+    h.m = Mid::wide(Wide{1, 2, 3});
+    switch (h.m) { case Mid::wide(w): w.a = 5; case Mid::pair, Mid::none: {} }
+    return h.m.wide.a;
+}
+
+function mid_wide_pointer() -> int {
+    Mid x = Mid::wide(Wide{1, 2, 3});
+    Mid* p = &x;
+    switch (p) { case Mid::wide(w): w.a = 5; case Mid::pair, Mid::none: {} }
+    return x.wide.a;
+}
+
+function mid_pair_sees_subject() -> int {
+    Mid x = Mid::pair(Pair{1, 2});
+    int seen = 0;
+    switch (x) {
+        case Mid::pair(p): {
+            x = Mid::pair(Pair{7, 8});
+            seen = p.a;
+        }
+        case Mid::wide, Mid::none: {}
+    }
+    return seen;
+}
+
+function mid_wide_sees_subject() -> int {
+    Mid x = Mid::wide(Wide{1, 2, 3});
+    int seen = 0;
+    switch (x) {
+        case Mid::wide(w): {
+            x = Mid::wide(Wide{7, 8, 9});
+            seen = w.a;
+        }
+        case Mid::pair, Mid::none: {}
+    }
+    return seen;
+}
+
+// --- Text: a payload that needs cleanup ---------------------------------------------------
+
+function text_local() -> string {
+    Text x = Text::text(string("ab"));
+    switch (x) { case Text::text(s): s << "!"; case Text::none: {} }
+    return x.text;
+}
+
+function text_element() -> string {
+    Text[] xs = [Text::text(string("ab")), Text::none()];
+    switch (xs[0]) { case Text::text(s): s << "!"; case Text::none: {} }
+    return xs[0].text;
+}
+
+function text_field() -> string {
+    Holder h;
+    h.t = Text::text(string("ab"));
+    switch (h.t) { case Text::text(s): s << "!"; case Text::none: {} }
+    return h.t.text;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    fails += eq_i("Small (int, 8-byte enum), local: n = 5 reaches the subject", small_local_assign(), 5);
+    fails += eq_i("Small, local: n += 4 reaches the subject", small_local_add(), 5);
+    fails += eq_i("Small, array element: n = 5 reaches it", small_element(), 5);
+    fails += eq_i("Small, for-each binding: n = 5 reaches the element", small_foreach(), 5);
+    fails += eq_i("Small, struct field: n = 5 reaches it", small_field(), 5);
+    fails += eq_i("Small, pointer subject: n = 5 reaches the pointee", small_pointer(), 5);
+    fails += eq_i("Small, *pointer subject: n = 5 reaches the pointee", small_deref(), 5);
+    fails += eq_i("Small, local: a write through &n reaches the subject", small_address_of(), 5);
+    fails += eq_i("Small, local: n sees the subject changed another way", small_sees_subject(), 7);
+    fails += eq_i("Small, a binding passed by value keeps its value when the callee changes the subject", small_by_value(), 9);
+    fails += eq_f("SmallF, a binding passed by value keeps its value when the callee changes the subject", smallf_by_value(), 2.5, 1e-6);
+    fails += eq_i("Small, a temporary subject: its binding reads", small_temporary(), 40);
+    fails += eq_i("Mid.wide, a temporary subject: its binding reads", mid_temporary(), 40);
+
+    fails += eq_f("SmallF (float, 8-byte enum), local: f = 2.5 reaches the subject", smallf_local(), 2.5, 1e-6);
+    fails += eq_f("SmallF, array element: f = 2.5 reaches it", smallf_element(), 2.5, 1e-6);
+
+    fails += eq_i("Mid.pair (8-byte struct, 16-byte enum), local: p.a = 5 reaches the subject", mid_pair_local(), 5);
+    fails += eq_i("Mid.pair, array element: p.a = 5 reaches it", mid_pair_element(), 5);
+    fails += eq_i("Mid.pair, for-each binding: p.a = 5 reaches the element", mid_pair_foreach(), 5);
+    fails += eq_i("Mid.pair, struct field: p.a = 5 reaches it", mid_pair_field(), 5);
+    fails += eq_i("Mid.pair, local: p = Pair{5, 6} reaches the subject", mid_pair_whole(), 5);
+    fails += eq_i("Mid.pair, local: p sees the subject changed another way", mid_pair_sees_subject(), 7);
+
+    fails += eq_i("Mid.wide (12-byte struct, 16-byte enum), local: w.a = 5 reaches the subject", mid_wide_local(), 5);
+    fails += eq_i("Mid.wide, array element: w.a = 5 reaches it", mid_wide_element(), 5);
+    fails += eq_i("Mid.wide, struct field: w.a = 5 reaches it", mid_wide_field(), 5);
+    fails += eq_i("Mid.wide, pointer subject: w.a = 5 reaches the pointee", mid_wide_pointer(), 5);
+    fails += eq_i("Mid.wide, local: w sees the subject changed another way", mid_wide_sees_subject(), 7);
+
+    fails += eq_s("Text (string, needs cleanup), local: an append reaches the subject", text_local(), "ab!");
+    fails += eq_s("Text, array element: an append reaches it", text_element(), "ab!");
+    fails += eq_s("Text, struct field: an append reaches it", text_field(), "ab!");
+
+    return fails;
+}

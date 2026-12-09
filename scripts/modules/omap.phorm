@@ -1,0 +1,334 @@
+// omap.phorm — B-tree ordered map
+
+import array;
+import pair;    // Pair<K,V> — the map-literal sigil `{...}` lowers to a buffer of Pairs
+import btree;   // the tree and its walk, shared with oset
+
+// =============================================================================
+// omap<K,V> — B-tree ordered map (order 10)
+// Keys are stored in sorted order within each node, each with its value in the
+// parallel `values` array. The tree is btree's, shared with oset. Supports
+// O(log n) lookup, insert, and delete. In-order iteration yields keys in
+// ascending order.
+// =============================================================================
+
+export struct<K,V> OMapNode {
+    size_t num_keys;
+    size_t is_leaf;
+    K<9> keys;
+    V<9> values;
+    OMapNode<K,V>*<10> children;
+};
+
+export struct<K,V> omap {
+    OMapNode<K,V>* root;
+    size_t count;
+};
+
+// `node` / `pos` are THE CURRENT POSITION, held denormalised in front of the ancestor
+// stack; the walk over them, its invariant and the measurements behind it are in
+// btree.phorm.
+export struct<K,V> OMapIter {
+    OMapNode<K,V>* node;
+    size_t pos;
+    OMapNode<K,V>*<20> stack;
+    size_t<20> indices;
+    size_t depth;
+};
+
+// --- Internal helpers ---
+
+// The node's slots, for btree's shared tree code (its header lists the contract): a slot is
+// a key and its value, moving together. (`lo`/`hi` rather than `from`/`to`: `from` is the
+// FFI-block keyword.)
+export function<K,V> _bt_new_node(const OMapNode<K,V>* like) -> OMapNode<K,V>* {
+    size_t sz = sizeof<OMapNode<K,V>>();
+    OMapNode<K,V>* node = OMapNode<K,V>*(alloc(sz));
+    memset(node, 0, sz);
+    return node;
+}
+
+export function<K,V> _bt_move_slot(OMapNode<K,V>* dst, size_t di, const OMapNode<K,V>* src, size_t si) -> void {
+    dst.keys[di] = src.keys[si];
+    dst.values[di] = src.values[si];
+}
+
+export function<K,V> _bt_store(OMapNode<K,V>* node, size_t i, const K key, const V val) -> void {
+    node.keys[i] = key;
+    node.values[i] = val;
+}
+
+export function<K,V> _bt_update(OMapNode<K,V>* node, size_t i, const V val) -> void {
+    node.values[i] = val;
+}
+
+export function<K,V> _bt_retire(OMapNode<K,V>* node, size_t lo, size_t hi) -> void {
+    #if (needs_cleanup<K>() || needs_cleanup<V>())
+    for (size_t i = lo; i < hi; ++i) {
+        #if (needs_cleanup<K>())
+        destroy(&node.keys[i]);
+        memset(&node.keys[i], 0, sizeof<K>());
+        #endif
+        #if (needs_cleanup<V>())
+        destroy(&node.values[i]);
+        memset(&node.values[i], 0, sizeof<V>());
+        #endif
+    }
+    #endif
+}
+
+export function<K,V> _bt_release(OMapNode<K,V>* node, size_t lo, size_t hi) -> void {
+    #if (needs_cleanup<K>() || needs_cleanup<V>())
+    for (size_t i = lo; i < hi; ++i) {
+        #if (needs_cleanup<K>())
+        destroy(&node.keys[i]);
+        #endif
+        #if (needs_cleanup<V>())
+        destroy(&node.values[i]);
+        #endif
+    }
+    #endif
+}
+
+// --- Lifecycle ---
+
+// Default constructor: init empty map
+function<K,V> omap() -> omap<K,V> {
+    #assert(hasTrait<K>("ORDERED"), "omap key type must be ordered");
+    #assert(hasTrait<K>("EQUATABLE"), "omap key type must be equatable");
+    omap<K,V> result;
+    return result;
+}
+
+// Copy constructor: deep-copy from source
+function<K,V> omap(const omap<K,V>* src) -> omap<K,V> {
+    #assert(hasTrait<K>("ORDERED"), "omap key type must be ordered");
+    #assert(hasTrait<K>("EQUATABLE"), "omap key type must be equatable");
+    omap<K,V> result;
+    result.count = src.count;
+    result.root =@ _bt_clone_subtree(src.root);
+    return result;
+}
+
+// Converting constructor: lift a buffer of Pairs into an omap. The map-literal
+// sigil `{k:v, …}` lowers to `<makePair(k,v), …>`; the expected type picks
+// omap over umap. Key/value convert to the declared K/V at the `set()` call
+// boundary (K2→K1, V2→V1). See umap.phorm for the rationale.
+function<K1,V1,K2,V2,size_t N> omap(Pair<K2,V2><N> entries) -> omap<K1,V1> {
+    omap<K1,V1> result;
+    for (size_t i = 0; i < N; ++i) {
+        set(result, entries[i].first, entries[i].second);   // K2->K1, V2->V1 at the call boundary
+    }
+    return result;
+}
+
+destructor<K,V> omap<K,V> {
+    _bt_free_subtree(this.root);
+}
+
+// --- Public API ---
+
+// Value-returning readers take a CONST receiver in their single definition: a
+// mutable `omap` binds here too, since adding const to an argument is implicit.
+export function<K,V> len(const omap<K,V> m) -> size_t {
+    return m.count;
+}
+
+export function<K,V> empty(const omap<K,V> m) -> bool {
+    return m.count == 0;
+}
+
+export function<K,V> contains(const omap<K,V> m, const K key) -> bool {
+    size_t pos = 0;
+    return _bt_find(m.root, key, &pos) !=@ null;
+}
+
+// STL-like: if key doesn't exist, insert a default-constructed value
+// and return a pointer to it. Auto-deref makes `get(m, k)` read as V.
+// For query-only access (avoiding insertion), use try_get() or contains().
+export function<K,V> get(omap<K,V> m, const K key) -> V* {
+    size_t pos = 0;
+    OMapNode<K,V>* node = _bt_find(m.root, key, &pos);
+    if (node ==@ null) {
+        // Key not found -- insert default and find it again for a stable pointer
+        // (the tree structure may have changed via split during insertion).
+        V default_val;
+        set(m, key, default_val);
+        node =@ _bt_find(m.root, key, &pos);
+    }
+    return &node.values[pos];
+}
+
+export function<K,V> try_get(omap<K,V> m, const K key, V* out) -> bool {
+    size_t pos = 0;
+    OMapNode<K,V>* node = _bt_find(m.root, key, &pos);
+    if (node ==@ null) { return false; }
+    // Pointer V: rebind *out via =@ (don't auto-deref through it).
+    #if (is_pointer<V>())
+        *out =@ node.values[pos];
+    #else
+        *out = node.values[pos];
+    #endif
+    return true;
+}
+
+export function<K,V> set(omap<K,V> m, const K key, const V val) -> size_t {
+    bool added = false;
+    m.root =@ _bt_insert(m.root, key, val, &added);
+    if (added) { m.count = m.count + 1; }
+    return m.count;
+}
+
+export function<K,V> remove(omap<K,V> m, const K key) -> bool {
+    bool removed = false;
+    m.root =@ _bt_remove(m.root, key, &removed);
+    if (removed) { m.count = m.count - 1; }
+    return removed;
+}
+
+export function<K,V> clear(omap<K,V> m) -> size_t {
+    size_t old_count = m.count;
+    _bt_free_subtree(m.root);
+    m.root =@ null;
+    m.count = 0;
+    return old_count;
+}
+
+export function<K,V> keys(omap<K,V> m) -> Array<K> {
+    Array<K> result;
+    reserve(result, m.count);
+    OMapIter<K,V> it = begin(m);
+    OMapIter<K,V> e = end(m);
+    while (it != e) {
+        push(result, *key(&it));
+        advance(&it);
+    }
+    return result;
+}
+
+export function<K,V> values(omap<K,V> m) -> Array<V> {
+    Array<V> result;
+    reserve(result, m.count);
+    OMapIter<K,V> it = begin(m);
+    OMapIter<K,V> e = end(m);
+    while (it != e) {
+        push(result, *value(it));
+        advance(&it);
+    }
+    return result;
+}
+
+// `get`: the value under `key`, inserted zero-initialized when absent.
+export operator<K,V> [] (omap<K,V> m, const K key) -> V* {
+    return get(m, key);
+}
+
+// CONST POINTER RECEIVERS, not by value. `OMapIter<K,V>` is `OMapNode*<20> stack` +
+// `size_t<20> indices` + `depth` = 328 bytes for <int,int>, and a by-value param of a
+// type that needs no cleanup is COPIED (a cleanup type is borrowed instead), so a
+// by-value `it != e` would copy 656 bytes per walk step to read one `depth` and one
+// stack entry.
+//
+// ONE definition each rather than a const/mutable pair, per the container-reader
+// rule: these return a VALUE, so a mutable argument binds to the const parameter
+// (adding const is implicit). Only a reader handing back a pointer INTO the
+// iterator needs the pair -- that is `value` below. Matches `bitset`'s `==`/`!=`,
+// which take `const bitset*` for the same shape. ONE comparison, with `!=`
+// delegating, which keeps both inside the auto-inline budget so the walk loop pays no call
+// per step.
+export operator<K,V> ==(const OMapIter<K,V>* a, const OMapIter<K,V>* b) -> bool {
+    return _bt_iter_eq(a, b);
+}
+
+export operator<K,V> !=(const OMapIter<K,V>* a, const OMapIter<K,V>* b) -> bool {
+    // Written `*a == *b` only to suppress the two-pointer warning: both operands are
+    // pointers here, so the bare form is auto-dereffed to the same call. `oset`'s
+    // identical operator carries the measurement -- no copy of the iterator is
+    // materialized, which for a type this size is the thing that would matter.
+    return !(*a == *b);
+}
+
+// What a CONST map iterates with -- C++'s const_iterator: the same walk over `const`
+// nodes, so `value` can only hand back `const V*`.
+export struct<K,V> OMapConstIter {
+    const OMapNode<K,V>* node;
+    size_t pos;
+    const OMapNode<K,V>*<20> stack;
+    size_t<20> indices;
+    size_t depth;
+};
+
+export operator<K,V> ==(const OMapConstIter<K,V>* a, const OMapConstIter<K,V>* b) -> bool {
+    return _bt_iter_eq(a, b);
+}
+
+export operator<K,V> !=(const OMapConstIter<K,V>* a, const OMapConstIter<K,V>* b) -> bool {
+    return !(*a == *b);
+}
+
+// `= noinit`: btree's `_bt_begin` carries why it is safe and what it buys.
+export function<K,V> begin(omap<K,V> m) -> OMapIter<K,V> {
+    OMapIter<K,V> it = noinit;
+    _bt_begin(&it, m.root);
+    return it;
+}
+
+export function<K,V> begin(const omap<K,V> m) -> OMapConstIter<K,V> {
+    OMapConstIter<K,V> it = noinit;
+    _bt_begin(&it, m.root);
+    return it;
+}
+
+export function<K,V> end(omap<K,V> m) -> OMapIter<K,V> {
+    OMapIter<K,V> it = noinit;
+    _bt_end(&it);
+    return it;
+}
+
+export function<K,V> end(const omap<K,V> m) -> OMapConstIter<K,V> {
+    OMapConstIter<K,V> it = noinit;
+    _bt_end(&it);
+    return it;
+}
+
+export function<K,V> advance(OMapIter<K,V>* it) -> void { _bt_advance(it); }
+export function<K,V> advance(OMapConstIter<K,V>* it) -> void { _bt_advance(it); }
+
+// Const receiver. The key is handed out by `const` pointer, as C++'s `pair<const K, V>&` and
+// Rust's `(&K, &V)`: `for m : k, v` binds the map's own key instead of copying it each
+// iteration, and `const` because changing a key in place would break the order. See the note
+// on `==` for why the receivers are pointers. These read the hot pair: two plain loads, where
+// indexing the stack by a runtime depth cost three and one of them fed the other's address.
+export function<K,V> key(const OMapIter<K,V>* it) -> const K* {
+    return &it.node.keys[it.pos];
+}
+
+// Const receiver too, as C++'s `const iterator&` dereferences to a writable element: an
+// iterator's own const does not reach the node it points at. The const map's walk has
+// its own iterator, whose `value` is the `const V*` one below.
+export function<K,V> value(const OMapIter<K,V>* it) -> V* {
+    return &it.node.values[it.pos];
+}
+
+export function<K,V> key(const OMapConstIter<K,V>* it) -> const K* {
+    return &it.node.keys[it.pos];
+}
+
+export function<K,V> value(const OMapConstIter<K,V>* it) -> const V* {
+    return &it.node.values[it.pos];
+}
+
+// Returns iterator to first entry with key >= search key, or end() if none
+export function<K,V> lower_bound(omap<K,V> m, const K search) -> OMapIter<K,V> {
+    OMapIter<K,V> it = noinit;
+    _bt_lower_bound(&it, m.root, search);
+    return it;
+}
+
+// Returns iterator to first entry with key > search key, or end() if none
+export function<K,V> upper_bound(omap<K,V> m, const K search) -> OMapIter<K,V> {
+    OMapIter<K,V> it = lower_bound(m, search);
+    _bt_skip_equal(&it, search);
+    return it;
+}
+

@@ -1,0 +1,163 @@
+// =============================================================================
+// gzip.phorm — Gzip compression/decompression via zlib
+//
+// Requires zlib1.dll (Windows) or libz (Linux/macOS) on the library path.
+//
+// Usage:
+//   import gzip;
+//   string compressed = gzip_compress(data)!;
+//   string decompressed = gzip_decompress(compressed)!;
+// =============================================================================
+
+import result;
+import string;
+
+// =============================================================================
+// FFI bindings — platform-specific library name
+// =============================================================================
+
+#from #if (PLATFORM == "Windows") "zlib1" #else "libz.so.1" #endif {
+    extern function deflateInit2_(u8* strm, int level, int method, int windowBits,
+                                  int memLevel, int strategy, char* version, int stream_size) -> int;
+    extern function deflate(u8* strm, int flush) -> int;
+    extern function deflateEnd(u8* strm) -> int;
+    extern function inflateInit2_(u8* strm, int windowBits, char* version, int stream_size) -> int;
+    extern function inflate(u8* strm, int flush) -> int;
+    extern function inflateEnd(u8* strm) -> int;
+}
+
+// =============================================================================
+// z_stream layout — ulong maps to platform's unsigned long automatically
+// =============================================================================
+
+// zlib constants
+const int Z_OK = 0;
+const int Z_STREAM_END = 1;
+const int Z_FINISH = 4;
+const int Z_DEFLATED = 8;
+const int MAX_WBITS = 15;
+const int GZIP_WBITS = 31;       // MAX_WBITS + 16 = gzip format
+const int Z_DEFAULT_COMPRESSION = -1;
+const int Z_DEFAULT_STRATEGY = 0;
+const int DEF_MEM_LEVEL = 8;
+
+struct ZStream {
+    const u8* next_in;   // zlib's z_const Bytef*: zlib never writes through it
+    int avail_in;
+    ulong total_in;
+    u8* next_out;
+    int avail_out;
+    ulong total_out;
+    u8* msg;
+    u8* state;
+    u8* zalloc;
+    u8* zfree;
+    u8* opaque;
+    int data_type;
+    ulong adler;
+    ulong reserved;
+};
+
+const char* ZLIB_VERSION = "1.2.13";
+
+using<T> GzipResult = Result<string, T>;
+
+// =============================================================================
+// Public API
+// =============================================================================
+
+export function gzip_compress(const string input) -> GzipResult<string> {
+    return gzip_compress_level(input, Z_DEFAULT_COMPRESSION);
+}
+
+export function gzip_compress_level(const string input, int level) -> GzipResult<string> {
+    size_t src_len = len(input);
+    if (src_len == 0) {
+        return GzipResult<string>::ok("");
+    }
+
+    // Output buffer: worst case is input + overhead
+    size_t dest_len = src_len + src_len / 1000 + 64;
+    u8* dest = alloc(dest_len);
+
+    ZStream strm;
+    memset(&strm, u8(0), sizeof<ZStream>());
+
+    int ret = deflateInit2_(&strm, level, Z_DEFLATED, GZIP_WBITS,
+                            DEF_MEM_LEVEL, Z_DEFAULT_STRATEGY,
+                            ZLIB_VERSION, int(sizeof<ZStream>()));
+    if (ret != Z_OK) {
+        free(dest);
+        return GzipResult<string>::error("deflateInit2 failed");
+    }
+
+    strm.next_in =@ data(input);
+    strm.avail_in = int(src_len);
+    strm.next_out =@ dest;
+    strm.avail_out = int(dest_len);
+
+    ret = deflate(&strm, Z_FINISH);
+    if (ret != Z_STREAM_END) {
+        deflateEnd(&strm);
+        free(dest);
+        return GzipResult<string>::error("deflate failed");
+    }
+
+    size_t compressed_len = dest_len - strm.avail_out;
+    deflateEnd(&strm);
+
+    string result = string(dest, compressed_len);
+    free(dest);
+    return GzipResult<string>::ok(result);
+}
+
+export function gzip_decompress(const string input) -> GzipResult<string> {
+    size_t src_len = len(input);
+    if (src_len == 0) {
+        return GzipResult<string>::ok("");
+    }
+
+    // Start with 4x input size, grow if needed
+    size_t dest_len = src_len * 4;
+    if (dest_len < 256) { dest_len = 256; }
+    u8* dest = alloc(dest_len);
+
+    ZStream strm;
+    memset(&strm, u8(0), sizeof<ZStream>());
+
+    int ret = inflateInit2_(&strm, GZIP_WBITS, ZLIB_VERSION, int(sizeof<ZStream>()));
+    if (ret != Z_OK) {
+        free(dest);
+        return GzipResult<string>::error("inflateInit2 failed");
+    }
+
+    strm.next_in =@ data(input);
+    strm.avail_in = int(src_len);
+    strm.next_out =@ dest;
+    strm.avail_out = int(dest_len);
+
+    ret = inflate(&strm, Z_FINISH);
+
+    // If buffer was too small, reallocate and retry
+    while (ret != Z_STREAM_END && strm.avail_out == 0) {
+        size_t used = dest_len;
+        dest_len *= 2;
+        dest =@ realloc(dest, dest_len);
+        strm.next_out =@ dest +@ used;
+        strm.avail_out = int(dest_len - used);
+        ret = inflate(&strm, Z_FINISH);
+    }
+
+    if (ret != Z_STREAM_END) {
+        inflateEnd(&strm);
+        free(dest);
+        return GzipResult<string>::error("inflate failed");
+    }
+
+    size_t decompressed_len = dest_len - strm.avail_out;
+    inflateEnd(&strm);
+
+    string result = string(dest, decompressed_len);
+    free(dest);
+    return GzipResult<string>::ok(result);
+}

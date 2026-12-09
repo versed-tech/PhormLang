@@ -1,0 +1,1278 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="bump_arena.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\peephole.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\super_instr_fuse.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\erase_nops.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\emit_prepare.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\block_layout.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\chain_placement.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\emit_lower_runtime_ops.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\lowering_clobber_check.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\emit_cursor_indep_rewrites.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\frame_finalize.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="frame_slot.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="jit_compiler.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="program_image.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="fixup.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="aot_c_header.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="aot_image.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="aot_library_manifest.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="actor_charging.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="phorm_flags.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="pun_check.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="executable_path.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="read_file.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="intrinsic_natives.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="jit_emitter_self.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="keyword_registry.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="lexer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="callable_registry.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="parser.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="punctuation_registry.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Strng.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ISymbol.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="type_registry.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="comptime_defines.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="comptime_cond.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="const_fold.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="validation_registry.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="interpreter.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="execution_stats.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="target_isa.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="type_checker.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="diagnostic.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="capture_analyzer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="environment_builder.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="module_writer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="file_holders.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="pmod_file.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="payload_type_dict.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="module_reader.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="module_loader.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="parallel_compiler.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="work_stealing_pool.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="interpreter_bounds_checking.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="interpreter_actors.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="interpreter_execution.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="interpreter_intrinsics.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="macro_intrinsics.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="irgen.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="irgen_stmts.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="irgen_exprs.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="irgen_closures.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="irgen_runtime.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ir_core.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ir_instruction.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="mem_operand.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="phorm_runtime.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="op_registry.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="crash_diagnostics.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ir_serialization.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ir_operand_shape.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ast.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="use_tally.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ast_ser_des.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\pipeline.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\pass_registry.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\cfg.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="ir_access.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\cfg_access.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\vreg_minter.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\frame_layout.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\cc_lowering.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\drop_elaboration.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\ssa_construct.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\ssa_rename.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\ssa_validate.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\belady_spill.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\cssa_isolate.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\spill_in_place.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\spilled_phi_lower.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\live_range_split.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\call_split.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\recon_equiv.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\remat.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_unroll.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\if_convert_arms.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_tail_dup.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\libcall_simplify.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\load_cse.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\sra.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\store_to_load.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\narrow_iv_recurrence.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_carried_load.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\latch_iv_sink.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\parallel_accumulators.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\induction_rebase.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\select_sink.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\jump_thread.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\fsm_thread.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\mem_rmw_fuse.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\dead_store.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\register_names_check.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\slot_color.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\fp_const_fold.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\fp_contract.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\integrated_alloc.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\coalesce.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\prune_dead_phis.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\phi_destruct.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\ssa_pipeline.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\reg_rewrite.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\spill_lower.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\memory_location.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\memory_ssa.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\reachability.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\dominance.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\post_dominance.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\escape.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\liveness.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\unreachable.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\loops.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\affine_iv.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\arm_tree_match.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\available_exprs.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\gen_kill.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\reaching_defs.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\mention_index.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\induction_vars.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\ssa_liveness.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\live_ranges.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\next_use_distance.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\interference_graph.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\reg_alloc.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\dce.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\licm.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\cse.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\const_prop.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\copy_prop.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\strength_reduce.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\tail_call.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\tail_call_lower.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="module_format.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="interpreter_runtime.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ISymbolMtx.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="purity_analysis.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\const_operand.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\cfg_edit.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\dominating_condition.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_invariance.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_unswitch.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_vectorize.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\vec_build.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\slp_vectorize.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_version.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_copy.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\eq_exit_unroll.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\scan_loop_split.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\wide_scan.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_peel.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\block_copy.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_rotate_ssa.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="ast_json.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="asm_name.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="arg_binding.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="borrow_infer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="compile_timing.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="lsp_intrinsics.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\copy_elim_ssa.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\interference_query.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\region_map.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\regional_liveness.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\regional_liveness_build.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\vreg_audit.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="actor_stack_analysis.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analysis.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\cfg_debug.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analysis_registry.cpp">
+      <Filter>cfg</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\block_frequency.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\branch_probability.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\register_pressure.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\kept_liveness.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\scev.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\analyses\scev_expander.cpp">
+      <Filter>cfg\analyses</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\cfg_simplify.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\byte_combine.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_deletion.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_idiom.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_rotation.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\loop_strength_reduce.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\reassociate.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\tail_recursion.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\direct_call.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\store_imm.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\copy_forward.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\select_setcc.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+    <ClCompile Include="cfg\transforms\switch_table.cpp">
+      <Filter>cfg\transforms</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="bump_arena.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ast.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="json_escape.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="asm_name.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="arg_binding.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="borrow_facts.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="borrow_frame_audit.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="borrow_infer.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="use_tally.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="jit_compiler.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="program_image.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="code_image.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="comptime_arena.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="fixup.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="aot_c_header.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="aot_image.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="aot_subsystem.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="aot_library_manifest.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="actor_charging.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="section_bytes.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="pun_check.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="phorm_flags.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="executable_path.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="read_file.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="intrinsic_natives.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="jit_emit_context.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="jit_emitter_self.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="keyword_registry.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="lexer.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="lexer_simd.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="callable_registry.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="operator_fixity.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="parser.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="punctuation_registry.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Strng.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ISymbol.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="target_isa.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="type_checker.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="type_registry.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="visible_set.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="comptime_defines.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="comptime_cond.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="const_fold.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="validation_registry.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="interpreter.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="interp_flags.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="interp_memory.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="crash_diagnostics.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="compile_function.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="diagnostic.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="source_location.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="hashmap.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="strng_hash.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="capture_analyzer.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="environment_builder.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="type_info.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="module_facts.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="module_format.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="module_writer.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="file_holders.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="pmod_file.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="payload_type_dict.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="module_reader.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="module_loader.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="work_stealing_pool.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="parallel_compiler.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="execution_context.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="execution_stats.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="irgen.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="basic_block.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ir_core.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="compile_context.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="global_at.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ir_instruction.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="mem_operand.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="frame_slot.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="phorm_runtime.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="opt_level.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="compile_timing.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="op_registry.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="symbols.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analysis.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\bitvector.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\cfg.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\loop_shape.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\compact_vreg_set.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\cfg_debug.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="ir_access.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\cfg_access.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\vreg_minter.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\frame_layout.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\drop_callees.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\pipeline.h">
+      <Filter>cfg</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\dominance.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\post_dominance.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\escape.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\liveness.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\unreachable.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\loops.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\affine_iv.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\arm_tree_match.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\available_exprs.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\gen_kill.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\reaching_defs.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\mention_index.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\induction_vars.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\ssa_liveness.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\live_ranges.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\next_use_distance.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\interference_graph.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\interference_rules.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\definite_assignment.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\memory_location.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\memory_ssa.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\reachability.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\cc_lowering.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\drop_elaboration.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\ssa_construct.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\ssa_rename.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\ssa_validate.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\belady_spill.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\cssa_isolate.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\spill_in_place.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\spilled_phi_lower.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\live_range_split.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\call_split.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\recon_equiv.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\remat.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\loop_unroll.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\loop_vectorize.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\vec_build.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\slp_vectorize.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\if_convert_arms.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\loop_tail_dup.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\libcall_simplify.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\load_cse.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\sra.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\store_to_load.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\narrow_iv_recurrence.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\loop_carried_load.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\latch_iv_sink.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\parallel_accumulators.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\induction_rebase.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\select_sink.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\jump_thread.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\fsm_thread.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\mem_rmw_fuse.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\dead_store.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\register_names_check.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\slot_color.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\copy_forward.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\select_setcc.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\switch_table.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\fp_const_fold.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\fp_contract.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\integrated_alloc.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\coalesce.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\prune_dead_phis.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\phi_destruct.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\ssa_pipeline.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\reg_rewrite.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\spill_lower.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\peephole.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\super_instr_fuse.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\erase_nops.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\zero_stores.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\block_layout.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\chain_placement.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\emit_passes.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\lowering_clobber_check.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\frame_finalize.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\dce.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\licm.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\cse.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\const_prop.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\copy_prop.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\strength_reduce.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\tail_call.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\tail_call_lower.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\reg_alloc.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="memory_layout.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="builtin_enums.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ir_serialization.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="instr_encoding.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ir_operand_shape.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="sse_round.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="mul_wide.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="btree.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="map_subscript.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="interpreter_runtime.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ISymbolMtx.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="fast_hash.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="mix_hash.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="compile_trace.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="purity_analysis.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\const_operand.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="lsp_intrinsics.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="macro_intrinsics.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\copy_elim_ssa.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\interference_query.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\region_map.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\regional_liveness.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\vreg_audit.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="actor_stack_analysis.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\block_frequency.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\branch_probability.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\register_pressure.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\analyses\kept_liveness.h">
+      <Filter>cfg\analyses</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\loop_deletion.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\loop_idiom.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\loop_rotation.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+    <ClInclude Include="cfg\transforms\reassociate.h">
+      <Filter>cfg\transforms</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="Header Files">
+      <UniqueIdentifier>{4db9e1be-fe86-4518-a9c5-e7e728bb40ff}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{59b275f7-d471-46ae-bc2f-4ff5097b12be}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="cfg">
+      <UniqueIdentifier>{c1a2b3d4-e5f6-7890-abcd-ef1234567890}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="cfg\analyses">
+      <UniqueIdentifier>{c1a2b3d4-e5f6-7890-abcd-ef1234567891}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="cfg\transforms">
+      <UniqueIdentifier>{c1a2b3d4-e5f6-7890-abcd-ef1234567892}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="encoder">
+      <UniqueIdentifier>{e1a2b3d4-e5f6-7890-abcd-ef1234567890}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

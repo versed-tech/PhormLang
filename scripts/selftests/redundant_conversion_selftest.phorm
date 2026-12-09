@@ -1,0 +1,157 @@
+// redundant_conversion_selftest.phorm -- an explicit conversion that changes nothing is warned:
+// one landing in a slot of its own type (a declaration, a `return`, an assignment) of a value that
+// converts to that type by itself, and a value converted to its own type anywhere. A conversion
+// that does something is not: one inside an expression (`i64(a) * b` makes the product 64-bit), a
+// truncation, a narrowing, a pointer read as its address, one that gives an `auto` its type, one
+// around arithmetic (`size_t(m - 3)` fixes the width the subtraction runs at), and
+// one in a generic, where another instantiation may need it, and one that the language makes
+// implicitly but that does not keep every value (a u32 into an int).
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+// The program's lines 4 and 7 to 18 hold a conversion each. Warned: 4, 7, 8, 9, 10, 18; and the
+// arguments `i64(2)` and `u32(9)` on line 23. Lines 27 to 35: an argument whose conversion picks
+// the overload (29, not warned), a converting constructor written out (33, twice), and an
+// argument to a generic, whose own type would pick another specialization (35, not warned).
+// Lines 36 to 42, none warned: two arguments each redundant alone that together pick another
+// overload (37: `fm(double(a), double(b))` of floats would call fm(float, float), itself), a
+// literal typed by its conversion that bare is an int no overload takes (40), and the copy
+// constructor written out (42). Line 45: a deduced generic constructor, warned at its name
+// (column 45), not at its `(`.
+// An operand of an arithmetic operator widened by a conversion the operator makes by itself:
+// warned when the other operand already has its type (19's `i64(t)` and `i64(bp[0])`, u8s added
+// to an i64 sum; 50's `i64(a) * m`; 55's `s7 += i64(u)`), or is a literal and the operator lands
+// in a slot of its type (48's `i64(a) + 1`: the slot makes the addition 64-bit). Not when it
+// decides the width: 49's `i64(a) * 2 + 1` (only the `+` takes the slot's type, so `a * 2`
+// would be an int product), 51's argument (an argument does not type the literal), 52's
+// same-width `i64(sz)` (without it, `size_t + i64` is refused), 53's shift, 56's pair
+// `i64(a) + i64(b)` (each redundant beside the other, but without both two ints add at 32
+// bits), 57's argument `i64(a) + b` and 11's `i64(a) * b`. An operand narrower than int is
+// promoted to int first, and only then meets the other operand: so 62's `i64(p[2]) + m` is
+// warned (int to i64), but not 60's `u32(p[0]) | w` (`int | u32` is one width of two
+// signednesses, refused) nor 61's `u16(p[1]) | h` (an int, which a u16 does not take). Nor a
+// literal's conversion, 63's `w * u32(16777619)`: that is no operand widened.
+const char* PROGRAM = "function<T> conv(i64 v) -> T { return T(v); }
+function size_of(int k) -> size_t {
+    if (k < 0) { return 0; }
+    return size_t(k);
+}
+function run(int n, i64 m, int* ip, size_t sz, int a, int b) -> i64 {
+    i64 x = i64(n);
+    i64 y = i64(m);
+    size_t z = size_t(0);
+    u8* bp = u8*(ip);
+    i64 p = i64(a) * b;
+    u8 t = u8(1001);
+    size_t addr = size_t(ip);
+    int nn = int(sz);
+    auto d = i64(0);
+    double q = double(n) / 2;
+    i64 g = conv<i64>(m);
+    x = i64(n);
+    return x + y + i64(z) + p + i64(t) + i64(addr) + nn + d + i64(q) + g + i64(bp[0]);
+}
+function main() -> int {
+    int v = 7;
+    return run(1, i64(2), &v, 3, 4, 5) > 0 && size_of(1) == 1 && sign(u32(9)) == 9 ? 0 : 1;
+}
+function sign(u32 u) -> int { int w = int(u); return w; }
+function month(int m) -> size_t { size_t mp = size_t(m - 3); return mp; }
+function pick(int v) -> int { return 1; }
+function pick(i64 v) -> int { return 2; }
+function use_pick(int n) -> int { return pick(i64(n)); }
+struct Box { int v; }
+function Box(int v) -> Box { Box b; b.v = v; return b; }
+function box_v(Box b) -> int { return b.v; }
+function use_box(int n) -> int { Box d = Box(n); return box_v(Box(n)) + d.v; }
+function<T> width(T v) -> int { return int(sizeof<T>()); }
+function use_width(int n) -> int { return width(i64(n)); }
+function fm(double a, double b) -> double { return a + b; }
+function fm(float a, float b) -> float { return float(fm(double(a), double(b))); }
+function take8(u8 b) -> int { return 1; }
+function take8(i16 b) -> int { return 2; }
+function use8() -> int { return take8(u8(200)); }
+function Box(Box* src) -> Box { Box b; b.v = src.v; return b; }
+function copy_box(Box x) -> Box { Box y = Box(&x); return y; }
+struct<T> GB { T v; }
+function<T> GB(T v) -> GB<T> { GB<T> b; b.v = v; return b; }
+function use_gb(int n) -> int { GB<int> g = GB(n); return g.v; }
+function take64(i64 v) -> i64 { return v; }
+function operands(int a, int b, i64 m, size_t sz, u32 u) -> i64 {
+    i64 s1 = i64(a) + 1;
+    i64 s2 = i64(a) * 2 + 1;
+    i64 s3 = i64(a) * m;
+    i64 s4 = take64(i64(a) + 1);
+    i64 s5 = i64(sz) + m;
+    i64 s6 = i64(a) << 40;
+    i64 s7 = m;
+    s7 += i64(u);
+    i64 s8 = i64(a) + i64(b);
+    return s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + take64(i64(a) + b);
+}
+function narrow(u8* p, u32 w, u16 h, i64 m) -> i64 {
+    u32 v = u32(p[0]) | w;
+    u16 g = u16(p[1]) | h;
+    i64 e = i64(p[2]) + m;
+    u32 k = w * u32(16777619);
+    return e + v + g + k;
+}
+";
+
+function warned_at(const PhormRun* r, int line) -> bool {
+    return contains(r.err, `redundant_conversion.phorm:{line}:`);
+}
+
+function main() -> int {
+    expect_checks(28);
+    int fails = 0;
+    const string dir = scratch_dir("redundant_conversion");
+    const string path = join(dir, "redundant_conversion.phorm");
+    must(write_text(path, PROGRAM));
+    const PhormRun r = run_phorm(["-O2", path]);
+    fails += ok(`the program compiles and runs ({r.exitCode}: {r.err})`, r.ran && r.exitCode == 0);
+    fails += ok("`return size_t(k)` for an int k", warned_at(&r, 4) &&
+                contains(r.err, "'size_t(...)' converts a 'int' to 'size_t' where it becomes one by itself"));
+    fails += ok("`i64 x = i64(n)` for an int n", warned_at(&r, 7));
+    fails += ok("`i64 y = i64(m)` for an i64 m, its own type", warned_at(&r, 8) &&
+                contains(r.err, "'i64(...)' converts a 'i64' to its own type"));
+    fails += ok("`size_t z = size_t(0)`, a literal", warned_at(&r, 9));
+    fails += ok("`u8* bp = u8*(ip)`", warned_at(&r, 10));
+    fails += ok("`x = i64(n)`, an assignment", warned_at(&r, 18));
+    fails += ok("arguments: `run(1, i64(2), ...)` and `sign(u32(9))`", warned_at(&r, 23));
+    fails += ok("not `pick(i64(n))`: without it the call picks pick(int)", !warned_at(&r, 29));
+    fails += ok("a converting constructor written out, in a declaration and an argument",
+                warned_at(&r, 33) && contains(r.err, "'Box(...)' converts a 'int' to 'Box'"));
+    fails += ok("not `width(i64(n))`: the argument's own type would specialize width<int>",
+                !warned_at(&r, 35));
+    fails += ok("not `fm(double(a), double(b))`: both gone, the call picks fm(float, float)", !warned_at(&r, 37));
+    fails += ok("not `take8(u8(200))`: a bare 200 is an int, which no take8 takes", !warned_at(&r, 40));
+    fails += ok("not `Box(&x)`: the copy constructor", !warned_at(&r, 42));
+    fails += ok("`GB<int> g = GB(n)`, at the constructor's name",
+                contains(r.err, "redundant_conversion.phorm:45:45"));
+    fails += ok(`the seventeen, and no other ({r.err})`, contains(r.err, "17 warnings generated."));
+    fails += ok("not `i64(a) * b`, `u8(1001)`, `size_t(ip)`, `int(sz)`, `auto d = i64(0)`, `double(n) / 2`",
+                !warned_at(&r, 11) && !warned_at(&r, 12) && !warned_at(&r, 13) && !warned_at(&r, 14) &&
+                !warned_at(&r, 15) && !warned_at(&r, 16));
+    fails += ok("not the generic's `T(v)`", !warned_at(&r, 1));
+    fails += ok("not `int w = int(u)` for a u32 u: implicit, but not every value fits", !warned_at(&r, 25));
+    fails += ok("not `size_t(m - 3)`: it subtracts in 32 bits, where `m - 3` in the slot would in 64",
+                !warned_at(&r, 26));
+    fails += ok("the return's sum: `i64(t)` and `i64(bp[0])`, u8s added to an i64",
+                warned_at(&r, 19) && contains(r.err, "'i64(...)' converts a 'u8' operand of '+' to 'i64'"));
+    fails += ok("`i64 s1 = i64(a) + 1`: the slot makes the addition 64-bit", warned_at(&r, 48));
+    fails += ok("`i64(a) * m` for an i64 m, and `s7 += i64(u)`", warned_at(&r, 50) && warned_at(&r, 55));
+    fails += ok("not `i64(a) * 2 + 1`, an argument's `i64(a) + 1`, `i64(sz) + m`, `i64(a) << 40`, `i64(a) + b`",
+                !warned_at(&r, 49) && !warned_at(&r, 51) && !warned_at(&r, 52) && !warned_at(&r, 53) &&
+                !warned_at(&r, 57));
+    fails += ok("not the pair `i64(a) + i64(b)`: without both, two ints add at 32 bits", !warned_at(&r, 56));
+    fails += ok("`i64(p[2]) + m`: a u8 promotes to int, which widens to i64", warned_at(&r, 62));
+    fails += ok("not `u32(p[0]) | w` nor `u16(p[1]) | h`: a u8 promotes to int, not to the other's type",
+                !warned_at(&r, 60) && !warned_at(&r, 61));
+    fails += ok("not `w * u32(16777619)`, a literal's conversion", !warned_at(&r, 63));
+    must(remove_all(dir));
+    return fails;
+}

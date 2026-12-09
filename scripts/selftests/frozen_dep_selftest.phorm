@@ -1,0 +1,29 @@
+// Regression: an imported module's frozen `#run` global.
+//
+// A dependency's __phorm_init / __phorm_thaw / __phorm_fini are served into the
+// program through the payload path, like every other imported function. A thaw
+// body patches pointer slots inside the frozen image, so its RODATA_ADDRs are
+// image + slot offset, not the START of a rodata entry; the serve relocates an
+// address by its offset within the containing entry.
+//
+// The frozen global lives in frozen_dep_mod on purpose; see that file for why a
+// program-local one would not reach the path.
+import string;
+import testkit;
+import frozen_dep_mod;
+
+function main() -> int {
+    int fails = 0;
+
+    fails += eq_s("the frozen title survives the thaw", FROZEN_TABLE.title,
+                  "frozen dependency table");
+    fails += eq_i("the count field", FROZEN_TABLE.count, 3);
+    fails += eq_z("the frozen array keeps its length", len(FROZEN_TABLE.rows), 3);
+    // Each element's buffer pointer is a slot inside the image: a wrong
+    // relocation reads a different element, garbage, or faults.
+    fails += eq_s("first element", FROZEN_TABLE.rows[0], "first row");
+    fails += eq_s("middle element", FROZEN_TABLE.rows[1], "second row");
+    fails += eq_s("last element", FROZEN_TABLE.rows[2], "third row");
+
+    return fails;
+}

@@ -1,0 +1,192 @@
+// phormxl.phorm -- an Excel add-in written in Phorm, the proof of concept for
+// shared libraries.
+//
+//     phorm -O2 --aot-shared scripts/excel/phormxl.phorm -o phormxl.xll
+//
+// then load phormxl.xll in Excel (File > Options > Add-ins > Excel Add-ins >
+// Browse), or run scripts/excel/smoke.ps1, which does it through COM.
+//
+// Each @xl_func is an ordinary Phorm function; the decorator generates the C entry
+// point Excel calls and its registration (xlcall.phorm). The library initializes
+// itself on Excel's first call, xlAutoOpen.
+
+import std;
+import xlcall;
+
+// Excel opens the add-in: this runs first, then every @xl_func below is registered.
+int g_opened = 0;
+
+@xl_addin(.{ name: "Phorm add-in", category: "Phorm" })
+function on_open() -> void { ++g_opened; }
+
+@xl_func(.{ help: "How many times Excel has opened the add-in.", name: "PHORM.OPENED" })
+function opened() -> int { return g_opened; }
+
+// The optional callbacks: each handler written becomes the export Excel looks for.
+int g_added = 0;
+int g_removed = 0;
+int g_closed = 0;
+
+@xl_on_add
+function on_add() -> void { ++g_added; }
+
+@xl_on_remove
+function on_remove() -> void { ++g_removed; }
+
+// Excel's own call of xlAutoClose outlives the counter, so the handler also appends to
+// `<xll>.close-log` beside the add-in -- only when that file exists, which smoke.ps1 creates
+// to check that Excel called it.
+@xl_on_close
+function on_close() -> void {
+    ++g_closed;
+    switch (xl_addin_path()) {
+        case Result<int, string>::ok(path): {
+            string log = path + ".close-log";
+            if (exists(log)) { must(append_text(log, "closed\n")); }
+        }
+        case Result<int, string>::error(code): {}
+    }
+}
+
+@xl_func(.{ help: "Which callbacks have run: added * 100 + removed * 10 + closed.",
+            name: "PHORM.CALLBACKS" })
+function callbacks() -> int { return g_added * 100 + g_removed * 10 + g_closed; }
+
+@xl_func(.{ help: "Adds two numbers.", args: ["the first number", "the second number"],
+            name: "PHORM.ADD" })
+function add(double a, double b) -> double { return a + b; }
+
+@xl_func(.{ help: "The n-th Fibonacci number.", args: ["which one, from 0"], name: "PHORM.FIB",
+            threadsafe: true })
+function fib(int n) -> double {
+    double a = 0.0;
+    double b = 1.0;
+    for 0..n : i {
+        double next = a + b;
+        a = b;
+        b = next;
+    }
+    return a;
+}
+
+@xl_func(.{ help: "Greets someone.", args: ["who to greet"], name: "PHORM.HELLO" })
+function hello(string name) -> string { return `Hello, {name}, from Phorm`; }
+
+@xl_func(.{ help: "The sum of the squares of the numbers in a range.",
+            args: ["numbers only"], name: "PHORM.SUMSQ" })
+function sumsq(double[] values) -> double {
+    double sum = 0.0;
+    for values : v { sum += v * v; }
+    return sum;
+}
+
+@xl_func(.{ help: "The square root, or #VALUE! for a negative number.", name: "PHORM.SQRT" })
+function checked_sqrt(double x) -> Result<string, double> {
+    if (x < 0.0) { return Result<string, double>::error("negative"); }
+    return Result<string, double>::ok(sqrt(x));
+}
+
+@xl_func(.{ help: "Each number doubled, as a column.", name: "PHORM.DOUBLED" })
+function doubled(double[] values) -> double[] {
+    double[] out;
+    for values : v { push(out, v * 2.0); }
+    return out;
+}
+
+// Volatile: recomputed on every recalculation, so the count goes up each time.
+int g_recalcs = 0;
+
+@xl_func(.{ help: "How many times Excel has recalculated it.", name: "PHORM.RECALCS",
+            volatile: true })
+function recalcs() -> int {
+    ++g_recalcs;
+    return g_recalcs;
+}
+
+@xl_func(.{ help: "Whether a number is even.", name: "PHORM.ISEVEN" })
+function is_even(int n) -> bool { return n % 2 == 0; }
+
+// Optional arguments: none when left out of the call or given an empty cell.
+@xl_func(.{ help: "x times a factor, 2 unless given.", args: ["the number", "the factor (optional)"],
+            name: "PHORM.SCALE" })
+function scale(double x, Optional<double> factor) -> double {
+    double f = 2.0;
+    switch (factor) {
+        case Optional<double>::value(v): f = v;
+        case Optional<double>::none(): {}
+    }
+    return x * f;
+}
+
+@xl_func(.{ help: "Text repeated, twice unless told, in capitals if asked.",
+            args: ["the text", "how many times (optional)", "in capitals (optional)"], name: "PHORM.REPEAT" })
+function repeat_text(string text, Optional<int> times, Optional<bool> shout) -> string {
+    int n = 2;
+    switch (times) {
+        case Optional<int>::value(v): n = v;
+        case Optional<int>::none(): {}
+    }
+    bool upper = false;
+    switch (shout) {
+        case Optional<bool>::value(v): upper = v;
+        case Optional<bool>::none(): {}
+    }
+    string out;
+    for 0..n : i { out += upper ? to_upper(text) : text; }
+    return out;
+}
+
+// An optional string: Optional<string>'s type argument is named string.string, which the
+// generator must still read as a string.
+@xl_func(.{ help: "Greets someone, with Hello unless told otherwise.", args: ["who", "the greeting (optional)"],
+            name: "PHORM.GREET" })
+function greet(string who, Optional<string> greeting) -> string {
+    string g = "Hello";
+    switch (greeting) {
+        case Optional<string>::value(v): g = v;
+        case Optional<string>::none(): {}
+    }
+    return `{g}, {who}`;
+}
+
+// Ranges of numbers as Excel's FP12, in, and blocks of numbers, out.
+@xl_func(.{ help: "A range's rows times 1000 plus its columns, as Excel passed its numbers.", name: "PHORM.NUMSHAPE" })
+function number_shape(XlNumbers m) -> double { return double(m.rows * 1000 + m.columns); }
+
+@xl_func(.{ help: "Each value of a range times its position, 1, 2, ..., row by row, summed.", name: "PHORM.NUMWEIGHTED" })
+function number_weighted(XlNumbers m) -> double {
+    double sum = 0.0;
+    for 0..m.rows * m.columns : k { sum += m.values[k] * double(k + 1); }
+    return sum;
+}
+
+@xl_func(.{ help: "A range of numbers scaled, in its shape, under a header row C1, C2, ... when asked.",
+            args: ["the numbers", "the factor", "a header row"], name: "PHORM.SCALED" })
+function scaled(XlNumbers m, double factor, bool header) -> XlMatrix {
+    XlMatrix out = XlMatrix(m.rows, m.columns);
+    for 0..m.rows * m.columns : k { out.values[k] = m.values[k] * factor; }
+    if (header) {
+        for 0..m.columns : j { push(out.header, `C{j + 1}`); }
+    }
+    return out;
+}
+
+@xl_func(.{ help: "A range of numbers' square roots in its shape, or #VALUE! for a negative one.", name: "PHORM.ROOTS" })
+function roots(XlNumbers m) -> Result<string, XlMatrix> {
+    XlMatrix out = XlMatrix(m.rows, m.columns);
+    for 0..m.rows * m.columns : k {
+        if (m.values[k] < 0.0) { return Result<string, XlMatrix>::error("negative"); }
+        out.values[k] = sqrt(m.values[k]);
+    }
+    return Result<string, XlMatrix>::ok(out);
+}
+
+// A range of any values, in and out.
+@xl_func(.{ help: "A range turned on its side, every kind of value kept.", name: "PHORM.TRANSPOSE" })
+function transpose_range(XlRange r) -> XlRange {
+    XlRange out = XlRange(r.columns, r.rows);
+    for 0..r.rows : i {
+        for 0..r.columns : j { set(out, j, i, *at(r, i, j)); }
+    }
+    return out;
+}

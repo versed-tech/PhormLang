@@ -1,0 +1,58 @@
+// module_two_sources_selftest.phorm -- one module name is one module: a name that names more than
+// one file where it is looked up (beside its importer, the working directory, the module path) is an
+// error, whatever has been compiled (Marc, 2026-11-05: any ambiguity as to modules is an error).
+//
+// A copy of sh_mod (shadow/) and the original (real/, beside sh_user, which imports it), both on the
+// module path. The lookup used to take a pmod beside the importer when one existed and otherwise go
+// by the path, so the program reached the copy and sh_user the original: the compile built two
+// modules under one name, silently, and what it chose changed once a pmod was written. Now both
+// compiles are refused, naming both files: the first with nothing compiled, the second after the
+// original alone was compiled (its pmods beside it).
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_tree(const string dir) -> void {
+    must(mkdir(join(dir, "shadow")));
+    must(mkdir(join(dir, "real")));
+    must(write_text(join([dir, "shadow", "sh_mod.phorm"]), "export function sh_value() -> int { return 2; }\n"));
+    must(write_text(join([dir, "real", "sh_mod.phorm"]), "export function sh_value() -> int { return 1; }\n"));
+    must(write_text(join([dir, "real", "sh_user.phorm"]), "import sh_mod;
+export function sh_twice() -> int { return sh_value() * 2; }
+"));
+    must(write_text(join(dir, "sh_main.phorm"), "import sh_mod;
+import sh_user;
+function main() -> int { return sh_twice() + sh_value() - 3; }
+"));
+}
+
+// r refused as an ambiguous sh_mod, both files named.
+function refused(const PhormRun* r, const char* what) -> int {
+    int fails = 0;
+    fails += ok(`{what}: the compile is refused ({r.exitCode})`, r.ran && r.exitCode != 0);
+    fails += ok(`{what}: as an ambiguous module: {r.err}`, contains(r.err, "module 'sh_mod' is ambiguous"));
+    fails += ok(`{what}: naming both files`, contains(r.err, "shadow") && contains(r.err, "real"));
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+    const string dir = scratch_dir("module_two_sources");
+    write_tree(dir);
+    const string program = join(dir, "sh_main.phorm");
+    const string both = join(dir, "shadow") + ";" + join(dir, "real");
+
+    const PhormRun cold = run_phorm_before(["-O2", program], both);
+    fails += refused(&cold, "nothing compiled");
+
+    const PhormRun original = run_phorm_before(["-O2", program], join(dir, "real"));
+    fails += ok(`the original alone compiles, and main returns 0 ({original.exitCode}: {original.err})`,
+                original.ran && original.exitCode == 0);
+    const PhormRun warm = run_phorm_before(["-O2", program], both);
+    fails += refused(&warm, "the original's pmods beside it");
+    must(remove_all(dir));
+    return fails;
+}

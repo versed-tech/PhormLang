@@ -1,0 +1,9 @@
+// Producer half of global_align_selftest: a module whose globals END ON AN ODD BYTE.
+//
+// The program's OWN block must get an aligned base like the imported segments: started
+// at the raw end of the last one, a dependency ending on a lone `bool` puts every global
+// of the importing program one byte off.
+export i64 g_align_wide = 0;
+export bool g_align_odd = false;
+
+export function global_align_touch() -> bool { return g_align_odd; }

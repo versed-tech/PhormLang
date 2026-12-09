@@ -1,0 +1,903 @@
+// iterative_numtest.phorm -- conjugate gradient on standard SPD problems, matrix-free,
+// with the textbook properties as the checks:
+// (The unsynchronized team's sweep count is how long a worker ran alone, so it runs alone:)
+// selftest-exclusive
+//
+//   * the 2D Poisson matrix (the 5-point Laplacian on an m x m grid, Dirichlet boundary), b
+//     made from a known solution: CG converges within the bound its condition number sets,
+//     m_iter <= sqrt(kappa) / 2 * ln(2 / tol) (kappa = cot^2(pi / (2 (m + 1)))), the TRUE
+//     residual ||b - A x|| / ||b|| agrees with the reported one, and x is the solution;
+//   * an operator with k distinct eigenvalues converges in at most k iterations (finite
+//     termination over the Krylov space), the identity in one;
+//   * -I is not positive definite (the first curvature is negative); too few iterations is
+//     no_convergence; b = 0 gives x = 0; a start that is already the solution takes none;
+//   * f32; the argument positions;
+//   * many actors solving at once on their own buffers give the single solve's bits.
+// selftest-configs: jit-O0 jit-O2
+import std;
+import rng;
+import blas;
+import linop;
+import iterative;
+import blas_testkit;   // absd, position_of
+import testkit;
+
+const double PI = 3.14159265358979323846;
+
+// The Poisson problem itself (poisson_at, Grid, PoissonBlocks, Poisson) is blas_testkit's,
+// shared with bench/relax/relax_check.
+function apply_poisson_f(const u8* ctx, const float* x, float* y) -> void {
+    const Grid* g = ctx;
+    const i64 m = g.m;
+    for 0..m * m : k { y[k] = poisson_at(m, x, k); }
+}
+
+// y = diag(d) x.
+struct Diag {
+    double* d;
+    i64 n;
+}
+function apply_diag(const u8* ctx, const double* x, double* y) -> void {
+    const Diag* dg = ctx;
+    for 0..dg.n : i { y[i] = dg.d[i] * x[i]; }
+}
+
+// ||x - xs|| / ||xs||, in double.
+function<T> rel_error(i64 n, const T* x, const T* xs) -> double {
+    double err = 0.0;
+    double nx = 0.0;
+    for 0..n : i {
+        const double e = double(x[i]) - double(xs[i]);
+        err += e * e;
+        nx += double(xs[i]) * double(xs[i]);
+    }
+    return sqrt(err / nx);
+}
+
+// Whether two vectors hold the same bits.
+function same_bits(i64 n, const double* x, const double* y) -> bool {
+    for 0..n : i { if (bit_cast<u64>(x[i]) != bit_cast<u64>(y[i])) { return false; } }
+    return true;
+}
+
+// ||b - A x|| / ||b||, the residual of the iterate itself.
+function true_residual(LinOpD op, const double* b, const double* x) -> double {
+    const i64 n = op.n;
+    double[] ax;
+    for 0..n : i { push(ax, 0.0); }
+    apply_op(op, x, &ax[0]);
+    double rr = 0.0;
+    double bb = 0.0;
+    for 0..n : i {
+        const double d = b[i] - ax[i];
+        rr += d * d;
+        bb += b[i] * b[i];
+    }
+    return sqrt(rr / bb);
+}
+
+function poisson_cases() -> int {
+    int f = 0;
+    Rng g;
+    seed(&g, 17);
+    i64[] ms = [8, 32];
+    for 0..len(ms) : c {
+        const i64 m = ms[c];
+        const i64 n = m * m;
+        Grid grid;
+        grid.m = m;
+        LinOpD op = LinOpD(&grid, n, apply_poisson);
+        double[] xs;
+        double[] b;
+        double[] x;
+        double[] w;
+        for 0..n : i {
+            push(xs, next_double(&g) - 0.5);
+            push(b, 0.0);
+            push(x, 0.0);
+        }
+        for 0..cg_work_size(n) : i { push(w, 0.0); }
+        apply_op(op, &xs[0], &b[0]);
+        const double tol = 1e-10;
+        double resid = 0.0;
+        BlasResult r = dcg(op, &b[0], &x[0], 10 * n, tol, &resid, &w[0], i64(len(w)));
+        f += ok(`poisson {m} ok`, r.tag == BlasResult::ok);
+        const int its = r.tag == BlasResult::ok ? r.ok : -1;
+        const double t = 1.0 / tan(PI / (2.0 * double(m + 1)));
+        const double bound = 0.5 * t * log(2.0 / tol);   // sqrt(kappa) / 2 * ln(2 / tol)
+        f += ok(`poisson {m} within the condition-number bound ({its} <= {bound})`, double(its) <= bound);
+        f += ok(`poisson {m} reported residual`, resid <= tol);
+        const double tr = true_residual(op, &b[0], &x[0]);
+        f += ok(`poisson {m} true residual ({tr})`, tr <= 4.0 * tol);
+        // ||e|| / ||x|| <= kappa ||r|| / ||b||, kappa = t^2
+        f += ok(`poisson {m} solution`, rel_error(n, &x[0], &xs[0]) <= t * t * 4.0 * tol);
+        // too few iterations: no_convergence, the iterate and its residual still returned
+        for 0..n : i { x[i] = 0.0; }
+        r = dcg(op, &b[0], &x[0], 3, tol, &resid, null, 0);
+        f += ok(`poisson {m} no_convergence`, r.tag == BlasResult::error && r.error.tag == SolveError::no_convergence);
+        f += ok(`poisson {m} no_convergence residual`, resid > tol && resid < 1.0);
+        // a start that is the solution: no iteration
+        r = dcg(op, &b[0], &xs[0], 5, 1e-6, &resid, null, 0);
+        f += eq_i(`poisson {m} start at the solution`, r.tag == BlasResult::ok ? r.ok : -1, 0);
+    }
+    return f;
+}
+
+function spectrum_cases() -> int {
+    int f = 0;
+    const i64 n = 200;
+    double[] d;
+    double[] b;
+    double[] x;
+    for 0..n : i {
+        push(d, 0.0);
+        push(b, 1.0 + double(i % 7));
+        push(x, 0.0);
+    }
+    Diag dg;
+    dg.d =@ &d[0];
+    dg.n = n;
+    LinOpD op = LinOpD(&dg, n, apply_diag);
+    double resid = 0.0;
+    // four distinct eigenvalues: at most four iterations
+    for 0..n : i { d[i] = i % 4 == 0 ? 1.0 : (i % 4 == 1 ? 3.0 : (i % 4 == 2 ? 7.0 : 15.0)); }
+    BlasResult r = dcg(op, &b[0], &x[0], 50, 1e-10, &resid, null, 0);
+    f += ok("four eigenvalues ok", r.tag == BlasResult::ok);
+    f += ok("four eigenvalues: at most four iterations", r.tag == BlasResult::ok && r.ok <= 4);
+    double worst = 0.0;
+    for 0..n : i {
+        const double e = absd(x[i] * d[i] - b[i]);
+        if (e > worst) { worst = e; }
+    }
+    f += ok("four eigenvalues solution", worst <= 1e-8);
+    // the identity: one
+    for 0..n : i {
+        d[i] = 1.0;
+        x[i] = 0.0;
+    }
+    r = dcg(op, &b[0], &x[0], 50, 1e-12, &resid, null, 0);
+    f += eq_i("identity one iteration", r.tag == BlasResult::ok ? r.ok : -1, 1);
+    // -I: the first curvature is negative
+    for 0..n : i {
+        d[i] = -1.0;
+        x[i] = 0.0;
+    }
+    r = dcg(op, &b[0], &x[0], 50, 1e-12, &resid, null, 0);
+    f += ok("-I not positive definite at iteration 1",
+            r.tag == BlasResult::error && r.error.tag == SolveError::not_positive_definite &&
+            r.error.not_positive_definite == 1);
+    // b = 0: x = 0
+    for 0..n : i {
+        b[i] = 0.0;
+        x[i] = 3.0;
+        d[i] = 2.0;
+    }
+    r = dcg(op, &b[0], &x[0], 50, 1e-12, &resid, null, 0);
+    bool zero = true;
+    for 0..n : i { if (x[i] != 0.0) { zero = false; } }
+    f += ok("b zero: x zero, no iteration", r.tag == BlasResult::ok && r.ok == 0 && zero && resid == 0.0);
+    return f;
+}
+
+function f32_cases() -> int {
+    int f = 0;
+    Rng g;
+    seed(&g, 23);
+    const i64 m = 16;
+    const i64 n = m * m;
+    Grid grid;
+    grid.m = m;
+    LinOpS op = LinOpS(&grid, n, apply_poisson_f);
+    float[] xs;
+    float[] b;
+    float[] x;
+    for 0..n : i {
+        push(xs, float(next_double(&g) - 0.5));
+        push(b, 0.0);
+        push(x, 0.0);
+    }
+    apply_op(op, &xs[0], &b[0]);
+    float resid = 0.0;
+    BlasResult r = scg(op, &b[0], &x[0], 10 * n, 1e-5, &resid, null, 0);
+    f += ok("f32 poisson ok", r.tag == BlasResult::ok);
+    f += ok("f32 poisson solution", rel_error(n, &x[0], &xs[0]) <= 1e-3);
+    // red-black SOR at the factor from the monitored radius
+    PoissonBlocks pb = PoissonBlocks(m, false, 1.0);
+    BlockOpS bop = block_op_f(&pb);
+    for 0..n : i { x[i] = 1.0; }
+    float rho = 0.0;
+    r = sjacobi_radius(bop, &x[0], 5000, 1e-6, &rho, null, 0);
+    f += ok(`f32 radius {rho}`, r.tag == BlasResult::ok && absd(rho - poisson_radius(m, false)) <= 1e-4);
+    float omega = 0.0;
+    r = young_omega(rho, &omega);
+    Schedule rb = poisson_red_black(m, false);
+    for 0..n : i { x[i] = 0.0; }
+    r = srelax(bop, &rb, omega, &b[0], &x[0], 1000, 1e-5, &resid, null, 0);
+    f += ok("f32 red-black sor ok", r.tag == BlasResult::ok);
+    f += ok("f32 red-black sor solution", rel_error(n, &x[0], &xs[0]) <= 1e-3);
+    return f;
+}
+
+function position_cases() -> int {
+    int f = 0;
+    Grid grid;
+    grid.m = 2;
+    LinOpD op = LinOpD(&grid, 4, apply_poisson);
+    LinOpD empty = LinOpD(&grid, 0, apply_poisson);
+    double<4> b;
+    double<4> x;
+    double<12> w;
+    double resid = 0.0;
+    b[0] = 1.0;
+    f += eq_i("cg n < 1", position_of(dcg(empty, &b[0], &x[0], 10, 1e-8, &resid, null, 0)), 1);
+    f += eq_i("cg maxit", position_of(dcg(op, &b[0], &x[0], 0, 1e-8, &resid, null, 0)), 4);
+    f += eq_i("cg tol", position_of(dcg(op, &b[0], &x[0], 10, 0.0, &resid, null, 0)), 5);
+    f += eq_i("cg lwork", position_of(dcg(op, &b[0], &x[0], 10, 1e-8, &resid, &w[0], 11)), 8);
+    return f;
+}
+
+// ---- relaxation ---------------------------------------------------------------------------
+
+// The block Jacobi radius of the m x m Poisson matrix, h = 1 / (m + 1): cos(pi h) with points
+// as blocks; with grid rows as blocks (each row's tridiagonal solved exactly), mode (j, k)
+// gives 2 cos(j pi h) / (4 - 2 cos(k pi h)), largest at j = k = 1: cos(pi h) / (2 - cos(pi h)).
+function poisson_radius(i64 m, bool lines) -> double {
+    const double c = cos(PI / double(m + 1));
+    return lines ? c / (2.0 - c) : c;
+}
+
+// The Poisson matrix's red-black schedule: the rows are a chain (alternate rows), the points a
+// checkerboard.
+function poisson_red_black(i64 m, bool lines) -> Schedule {
+    if (lines) { return red_black_schedule(m); }
+    i64[] colour;
+    for 0..m * m : k { push(colour, (k / m + k % m) % 2); }
+    return coloured_schedule(colour, 2);
+}
+
+// The contraction a sweep, measured: after `warm` sweeps from x, the residual's reduction over
+// `span` more, to the power 1 / span.
+function sweep_rate(BlockOpD op, const Schedule* s, double omega, const double* b, double* x, i64 warm,
+                    i64 span) -> double {
+    double r1 = 0.0;
+    double r2 = 0.0;
+    BlasResult r = drelax(op, s, omega, b, x, warm, 0.0, &r1, null, 0);
+    r = drelax(op, s, omega, b, x, span, 0.0, &r2, null, 0);
+    return exp(log(r2 / r1) / double(span));
+}
+
+// One method on the Poisson problem: its measured rate against `want` (relative `slack`), and
+// a solve to tol from zero that stops on the true residual at the solution.
+function method_case(string name, BlockOpD bop, LinOpD op, const Schedule* s, double omega, const double* b,
+                     const double* xs, double want, double slack, i64 warm, i64 span) -> int {
+    int f = 0;
+    const i64 n = op.n;
+    double[] x;
+    for 0..n : i { push(x, 0.0); }
+    const double rate = sweep_rate(bop, s, omega, b, &x[0], warm, span);
+    f += ok(`{name}: rate {rate} vs {want}`, rate >= want * (1.0 - slack) && rate <= want * (1.0 + slack));
+    for 0..n : i { x[i] = 0.0; }
+    const double tol = 1e-8;
+    double resid = 0.0;
+    BlasResult r = drelax(bop, s, omega, b, &x[0], 20000, tol, &resid, null, 0);
+    f += ok(`{name} ok`, r.tag == BlasResult::ok);
+    const double tr = true_residual(op, b, &x[0]);
+    f += ok(`{name}: reported residual {resid} is the true one {tr}`, resid <= tol && absd(tr - resid) <= 1e-6 * tr);
+    f += ok(`{name} solution`, rel_error(n, &x[0], xs) <= 200.0 * tol);   // kappa < 120 at m = 16
+    return f;
+}
+
+// Points and lines on a 16 x 16 grid: the monitored radius against the formula, then each
+// method's rate against Young's theory -- Jacobi rho, Gauss-Seidel and red-black rho^2, SOR
+// (natural and red-black order) at the factor from the MONITORED radius omega - 1. There every
+// eigenvalue has modulus omega - 1, so a short window reads phases interfering (20 sweeps read
+// 0.652 for 0.690), and the defective one decays as k (omega - 1)^k: over sweeps 10 to 60 that
+// is a factor (60 / 10)^(1 / 50) = 1.036 (measured 0.7140, predicted 0.7147), inside the 5%.
+function relax_kind(Poisson* pp, Rng* g, bool lines) -> int {
+    int f = 0;
+    const i64 m = pp.grid.m;
+    const i64 n = m * m;
+    LinOpD op = poisson_op(pp);
+    const double* xs = &pp.xs[0];
+    const double* b = &pp.b[0];
+    const string kind = lines ? "lines" : "points";
+    PoissonBlocks pb = PoissonBlocks(m, lines, 1.0);
+    BlockOpD bop = block_op(&pb);
+    const double rho = poisson_radius(m, lines);
+    double[] x0;
+    for 0..n : i { push(x0, next_double(g) - 0.5); }
+    double est = 0.0;
+    BlasResult r = djacobi_radius(bop, &x0[0], 5000, 1e-14, &est, null, 0);
+    f += ok(`{kind} radius ok`, r.tag == BlasResult::ok);
+    f += ok(`{kind} radius {est} vs {rho}`, absd(est - rho) <= 1e-9 * rho);
+    double omega = 0.0;
+    r = young_omega(est, &omega);
+    f += ok(`{kind} young ok`, r.tag == BlasResult::ok);
+    Schedule jac = jacobi_schedule(bop.nblocks);
+    Schedule gs = gauss_seidel_schedule(bop.nblocks);
+    Schedule rb = poisson_red_black(m, lines);
+    f += method_case(`{kind} jacobi`, bop, op, &jac, 1.0, b, xs, rho, 0.01, 200, 200);
+    f += method_case(`{kind} gauss-seidel`, bop, op, &gs, 1.0, b, xs, rho * rho, 0.01, 100, 100);
+    f += method_case(`{kind} red-black`, bop, op, &rb, 1.0, b, xs, rho * rho, 0.01, 100, 100);
+    f += method_case(`{kind} sor`, bop, op, &gs, omega, b, xs, omega - 1.0, 0.05, 10, 50);
+    f += method_case(`{kind} red-black sor`, bop, op, &rb, omega, b, xs, omega - 1.0, 0.05, 10, 50);
+    return f;
+}
+
+// One case function over a 16 x 16 Poisson problem with points, then lines, as the blocks.
+function both_kinds(u64 s, function_ptr(Poisson*, Rng*, bool) -> int each) -> int {
+    Rng g;
+    seed(&g, s);
+    Poisson pp = Poisson(&g, 16);
+    return each(&pp, &g, false) + each(&pp, &g, true);
+}
+
+function relax_edge_cases() -> int {
+    int f = 0;
+    const i64 m = 6;
+    const i64 n = m * m;
+    Grid grid;
+    grid.m = m;
+    LinOpD op = LinOpD(&grid, n, apply_poisson);
+    PoissonBlocks pb = PoissonBlocks(m, false, 1.0);
+    BlockOpD bop = block_op(&pb);
+    Schedule gs = gauss_seidel_schedule(n);
+    double[] b;
+    double[] x;
+    double[] y;
+    for 0..n : i {
+        push(b, 1.0 + double(i % 5));
+        push(x, 0.0);
+        push(y, 0.0);
+    }
+    double resid = 0.0;
+    // tol = 0: exactly maxit sweeps, the residual measured once at the end
+    BlasResult r = drelax(bop, &gs, 1.0, &b[0], &x[0], 7, 0.0, &resid, null, 0);
+    f += eq_i("fixed sweeps: ok(maxit)", r.tag == BlasResult::ok ? r.ok : -1, 7);
+    const double tr = true_residual(op, &b[0], &x[0]);
+    f += ok(`fixed sweeps: resid {resid} is the true residual {tr}`, absd(tr - resid) <= 1e-12 * tr);
+    // measuring between sweeps (a tol never met) changes nothing in the sweeps: the same bits
+    r = drelax(bop, &gs, 1.3, &b[0], &y[0], 10, 1e-300, &resid, null, 0);
+    f += ok("unmet tol: no_convergence", r.tag == BlasResult::error && r.error.tag == SolveError::no_convergence);
+    for 0..n : i { x[i] = 0.0; }
+    r = drelax(bop, &gs, 1.3, &b[0], &x[0], 10, 0.0, &resid, null, 0);
+    f += ok("measured and unmeasured sweeps give the same bits", same_bits(n, &x[0], &y[0]));
+    // symmetric Gauss-Seidel converges
+    Schedule sgs = symmetric_gauss_seidel_schedule(n);
+    for 0..n : i { x[i] = 0.0; }
+    r = drelax(bop, &sgs, 1.0, &b[0], &x[0], 1000, 1e-10, &resid, null, 0);
+    f += ok("symmetric gauss-seidel ok", r.tag == BlasResult::ok && true_residual(op, &b[0], &x[0]) <= 1e-10);
+    // over-relaxed Jacobi diverges on Poisson (1 - omega (1 + rho) < -1): no_convergence
+    Schedule jac = jacobi_schedule(n);
+    for 0..n : i { x[i] = 0.0; }
+    r = drelax(bop, &jac, 1.9, &b[0], &x[0], 200, 1e-8, &resid, null, 0);
+    f += ok(`diverging jacobi: no_convergence, resid {resid}`,
+            r.tag == BlasResult::error && r.error.tag == SolveError::no_convergence && resid > 1.0);
+    // b = 0: x = 0
+    for 0..n : i {
+        b[i] = 0.0;
+        x[i] = 3.0;
+    }
+    r = drelax(bop, &gs, 1.0, &b[0], &x[0], 10, 1e-8, &resid, null, 0);
+    bool zero = true;
+    for 0..n : i { if (x[i] != 0.0) { zero = false; } }
+    f += ok("relax b zero: x zero, no sweep", r.tag == BlasResult::ok && r.ok == 0 && zero && resid == 0.0);
+    // -A: x^T A x < 0 at the start
+    PoissonBlocks neg = PoissonBlocks(m, false, -1.0);
+    for 0..n : i { x[i] = 1.0; }
+    double rho = 0.0;
+    r = djacobi_radius(block_op(&neg), &x[0], 100, 1e-10, &rho, null, 0);
+    f += ok("radius of -A: not positive definite at step 0",
+            r.tag == BlasResult::error && r.error.tag == SolveError::not_positive_definite &&
+            r.error.not_positive_definite == 0);
+    return f;
+}
+
+// A schedule spelled out.
+function schedule_of(i64[] const order, i64[] const stage_end) -> Schedule {
+    Schedule s;
+    for order : q { push(s.order, q); }
+    for stage_end : e { push(s.stage_end, e); }
+    return s;
+}
+
+function relax_position_cases() -> int {
+    int f = 0;
+    PoissonBlocks pb = PoissonBlocks(2, false, 1.0);
+    BlockOpD op = block_op(&pb);
+    BlockOpD empty = poisson_block_op<double>(&pb, 0, &pb.offset[0]);
+    i64[] flat = [0, 2, 2, 3, 4];
+    BlockOpD bad = poisson_block_op<double>(&pb, 4, &flat[0]);
+    Schedule gs = gauss_seidel_schedule(4);
+    double<4> b;
+    double<4> x;
+    double<8> w;
+    double resid = 0.0;
+    double rho = 0.0;
+    b[0] = 1.0;
+    x[0] = 1.0;
+    f += eq_i("relax nblocks < 1", position_of(drelax(empty, &gs, 1.0, &b[0], &x[0], 10, 1e-8, &resid, null, 0)), 1);
+    f += eq_i("relax empty block", position_of(drelax(bad, &gs, 1.0, &b[0], &x[0], 10, 1e-8, &resid, null, 0)), 1);
+    Schedule[] faults;
+    push(faults, schedule_of([0, 1, 2], [3]));            // block 3 never visited
+    push(faults, schedule_of([0, 1, 2, 4], [4]));         // no block 4
+    push(faults, schedule_of([1, 0, 2, 3], [4]));         // a stage out of order
+    push(faults, schedule_of([0, 1, 2, 3], [0, 4]));      // an empty stage
+    push(faults, schedule_of([0, 1, 2, 3], [3]));         // the stages stop short
+    push(faults, schedule_of([0, 0, 1, 2, 3], [5]));      // a block twice in one stage
+    for faults : each {
+        f += eq_i("relax schedule", position_of(drelax(op, &each, 1.0, &b[0], &x[0], 10, 1e-8, &resid, null, 0)), 2);
+    }
+    f += eq_i("relax omega 0", position_of(drelax(op, &gs, 0.0, &b[0], &x[0], 10, 1e-8, &resid, null, 0)), 3);
+    f += eq_i("relax omega 2", position_of(drelax(op, &gs, 2.0, &b[0], &x[0], 10, 1e-8, &resid, null, 0)), 3);
+    f += eq_i("relax maxit", position_of(drelax(op, &gs, 1.0, &b[0], &x[0], 0, 1e-8, &resid, null, 0)), 6);
+    f += eq_i("relax tol", position_of(drelax(op, &gs, 1.0, &b[0], &x[0], 10, -1.0, &resid, null, 0)), 7);
+    f += eq_i("relax lwork", position_of(drelax(op, &gs, 1.0, &b[0], &x[0], 10, 1e-8, &resid, &w[0], 7)), 10);
+    f += eq_i("radius nblocks < 1", position_of(djacobi_radius(empty, &x[0], 10, 1e-8, &rho, null, 0)), 1);
+    f += eq_i("radius maxit", position_of(djacobi_radius(op, &x[0], 0, 1e-8, &rho, null, 0)), 3);
+    f += eq_i("radius tol", position_of(djacobi_radius(op, &x[0], 10, 0.0, &rho, null, 0)), 4);
+    f += eq_i("radius lwork", position_of(djacobi_radius(op, &x[0], 10, 1e-8, &rho, &w[0], 7)), 7);
+    x[0] = 0.0;
+    f += eq_i("radius x zero", position_of(djacobi_radius(op, &x[0], 10, 1e-8, &rho, null, 0)), 2);
+    double omega = 0.0;
+    f += eq_i("young rho 1", position_of(young_omega(1.0, &omega)), 1);
+    f += eq_i("young rho < 0", position_of(young_omega(-0.25, &omega)), 1);
+    return f;
+}
+
+// ---- actors at once, on their own buffers ---------------------------------------------
+
+// Returns once none of the n actors is alive.
+function<A> await_all(A* live, int n) -> void {
+    bool running = true;
+    while (running) {
+        running = false;
+        for 0..n : a { if (alive(live[a])) { running = true; } }
+    }
+}
+
+const int ACTORS = 8;
+struct Job {
+    i64 m;
+    bool relax;
+    double* b;
+    double* x;
+    double* w;
+    int its;
+}
+Job* g_jobs;
+
+// One job's solve on the m x m Poisson matrix: CG, or red-black line SOR at Young's factor
+// (each actor its own block operator, so nothing the calls read is shared but b's copy).
+function solve(Job* j) -> void {
+    const i64 n = j.m * j.m;
+    double resid = 0.0;
+    BlasResult r = BlasResult::ok(0);
+    if (j.relax) {
+        PoissonBlocks pb = PoissonBlocks(j.m, true, 1.0);
+        Schedule s = poisson_red_black(j.m, true);
+        double omega = 0.0;
+        r = young_omega(poisson_radius(j.m, true), &omega);
+        if (r.tag == BlasResult::ok) {
+            r = drelax(block_op(&pb), &s, omega, j.b, j.x, 10 * n, 1e-10, &resid, j.w, relax_work_size(n));
+        }
+    } else {
+        Grid grid;
+        grid.m = j.m;
+        r = dcg(LinOpD(&grid, n, apply_poisson), j.b, j.x, 10 * n, 1e-10, &resid, j.w, cg_work_size(n));
+    }
+    j.its = r.tag == BlasResult::ok ? r.ok : -1;
+}
+
+actor solver(int id) { solve(g_jobs +@ id); }
+
+// Job ACTORS runs alone first (the reference), then jobs 0 .. ACTORS - 1 at once.
+function concurrency_cases(bool relax) -> int {
+    int f = 0;
+    const string what = relax ? "red-black line SOR" : "CG";
+    const i64 m = 20;
+    const i64 n = m * m;
+    Rng g;
+    seed(&g, 5);
+    g_jobs =@ Job*(alloc(i64(ACTORS + 1) * i64(sizeof<Job>())));
+    for 0..ACTORS + 1 : a {
+        Job* j = g_jobs +@ a;
+        j.m = m;
+        j.relax = relax;
+        j.b =@ double*(alloc(n * 8));
+        j.x =@ double*(alloc(n * 8));
+        j.w =@ double*(alloc(larger(cg_work_size(n), relax_work_size(n)) * 8));   // one buffer serves both
+        for 0..n : i { j.x[i] = 0.0; }
+    }
+    for 0..n : i {
+        const double v = next_double(&g) - 0.5;
+        for 0..ACTORS + 1 : a { (g_jobs +@ a).b[i] = v; }
+    }
+    Job* ref = g_jobs +@ ACTORS;
+    solve(ref);
+    f += ok(`{what} concurrency reference ok`, ref.its > 0);
+    actor<solver>*<8> live;
+    for 0..ACTORS : a { live[a] =@ spawn(solver, a); }
+    await_all(&live[0], ACTORS);
+    bool same = true;
+    for 0..ACTORS : a {
+        Job* j = g_jobs +@ a;
+        if (j.its != ref.its || !same_bits(n, j.x, ref.x)) { same = false; }
+    }
+    for 0..ACTORS + 1 : a {
+        Job* j = g_jobs +@ a;
+        free(j.b);
+        free(j.x);
+        free(j.w);
+    }
+    free(g_jobs);
+    f += ok(`{what} concurrency: every actor's solve has the single call's bits`, same);
+    return f;
+}
+
+// ---- one solve, many workers: a RelaxTeam -----------------------------------------------
+
+RelaxTeamD* g_team;
+actor team_worker(int id) { drelax_worker(g_team, id); }
+
+// `workers` actors on the team (at most 8), returning when all have.
+function run_team(RelaxTeamD* t, int workers) -> void {
+    g_team =@ t;
+    actor<team_worker>*<8> live;
+    for 0..workers : a { live[a] =@ spawn(team_worker, a); }
+    await_all(&live[0], workers);
+}
+
+// One team solve from zero: its result, x and the true residual.
+struct TeamRun {
+    BlasResult res;
+    double[] x;
+    double resid;
+}
+function team_run(BlockOpD bop, const Schedule* s, double omega, const double* b, i64 n, int workers,
+                  RelaxMode mode, i64 maxit, double tol) -> TeamRun {
+    TeamRun out;
+    for 0..n : i { push(out.x, 0.0); }
+    RelaxTeamD t;
+    out.res = drelax_team(&t, bop, s, omega, b, &out.x[0], maxit, tol, workers, mode, null, 0);
+    if (out.res.tag == BlasResult::ok) {
+        run_team(&t, workers);
+        out.res = drelax_finish(&t, &out.resid);
+    }
+    return out;
+}
+
+// Synchronized: the serial sweep's result, sweep count, residual and x bit for bit, on 4 and 8
+// workers, for one-stage (Jacobi), two-stage (red-black, SOR at Young's factor) and one-block-
+// a-stage (Gauss-Seidel, lines) schedules. Unsynchronized: no barrier, no lock -- converged, to
+// the solution, its residual measured afterwards.
+function team_kind(Poisson* pp, Rng* g, bool lines) -> int {
+    int f = 0;
+    const i64 m = pp.grid.m;
+    const i64 n = m * m;
+    const double* xs = &pp.xs[0];
+    const double* b = &pp.b[0];
+    const string kind = lines ? "lines" : "points";
+    PoissonBlocks pb = PoissonBlocks(m, lines, 1.0);
+    BlockOpD bop = block_op(&pb);
+    double omega = 0.0;
+    BlasResult yr = young_omega(poisson_radius(m, lines), &omega);
+    Schedule[] scheds;
+    string[] names;
+    double[] omegas;
+    push(scheds, jacobi_schedule(bop.nblocks));
+    push(names, "jacobi");
+    push(omegas, 1.0);
+    push(scheds, poisson_red_black(m, lines));
+    push(names, "red-black sor");
+    push(omegas, omega);
+    if (lines) {
+        push(scheds, gauss_seidel_schedule(bop.nblocks));
+        push(names, "gauss-seidel");
+        push(omegas, 1.0);
+    }
+    int[] teams = [4, 8];
+    for 0..len(scheds) : k {
+        double[] x0;
+        for 0..n : i { push(x0, 0.0); }
+        double resid0 = 0.0;
+        BlasResult r0 = drelax(bop, &scheds[k], omegas[k], b, &x0[0], 20000, 1e-8, &resid0, null, 0);
+        for teams : w {
+            const string what = `{kind} {names[k]} synchronized x{w}`;
+            TeamRun tr = team_run(bop, &scheds[k], omegas[k], b, n, w, RelaxMode::synchronized, 20000, 1e-8);
+            f += ok(`{what}: the serial result`, tr.res.tag == r0.tag && r0.tag == BlasResult::ok && tr.res.ok == r0.ok);
+            f += ok(`{what}: the serial bits`,
+                    same_bits(n, &tr.x[0], &x0[0]) && bit_cast<u64>(tr.resid) == bit_cast<u64>(resid0));
+        }
+    }
+    // unsynchronized: Jacobi, and on lines Gauss-Seidel within each worker's range
+    for 0..len(scheds) : k {
+        if (omegas[k] != 1.0) { continue; }
+        for teams : w {
+            const string what = `{kind} {names[k]} unsynchronized x{w}`;
+            TeamRun tr = team_run(bop, &scheds[k], 1.0, b, n, w, RelaxMode::unsynchronized, 20000, 1e-8);
+            f += ok(`{what} ok ({tr.res.tag == BlasResult::ok ? tr.res.ok : -1} sweeps)`, tr.res.tag == BlasResult::ok);
+            f += ok(`{what}: true residual {tr.resid}`, tr.resid <= 1e-7);
+            f += ok(`{what} solution`, rel_error(n, &tr.x[0], xs) <= 200.0 * 1e-7);
+        }
+    }
+    return f;
+}
+
+RelaxTeam<double, CsrOpD>* g_csr_team;
+actor csr_team_worker(int id) { relax_worker(g_csr_team, id); }
+
+// team_run on a CsrOp.
+function csr_team_run(const CsrOpD* op, const Schedule* s, double omega, const double* b, i64 n, int workers,
+                      RelaxMode mode, i64 maxit, double tol) -> TeamRun {
+    TeamRun out;
+    for 0..n : i { push(out.x, 0.0); }
+    RelaxTeam<double, CsrOpD> t;
+    out.res = relax_team(&t, *op, s, omega, b, &out.x[0], maxit, tol, i64(workers), mode, null, 0);
+    if (out.res.tag == BlasResult::ok) {
+        g_csr_team =@ &t;
+        actor<csr_team_worker>*<8> live;
+        for 0..workers : w { live[w] =@ spawn(csr_team_worker, w); }
+        await_all(&live[0], workers);
+        out.res = relax_finish(&t, &out.resid);
+    }
+    return out;
+}
+
+// Fixed sweeps (tol = 0, a smoother's use): every stage computes its residuals, so a stage of
+// several blocks (Jacobi's one, red-black's two) relaxes each block in one pass from a copy of x.
+// A synchronized team, each worker copying its own part, must give the serial sweeps' bits -- on
+// both operators.
+function fixed_sweep_cases() -> int {
+    int f = 0;
+    const i64 m = 16;
+    const i64 n = m * m;
+    Rng g = 73;
+    Poisson p = Poisson(&g, m);
+    PoissonCsr a = m;
+    const CsrOpD cop = csr_op(&a);
+    PoissonBlocks pb = PoissonBlocks(m, false, 1.0);
+    BlockOpD bop = block_op(&pb);
+    Schedule[] scheds;
+    push(scheds, jacobi_schedule(n));
+    push(scheds, poisson_red_black(m, false));
+    string[] names = ["jacobi", "red-black"];
+    for 0..len(scheds) : k {
+        for 0..2 : which {
+            const bool csr = which == 0;
+            const string what = `fixed {names[k]} {csr ? "csr" : "blockop"}`;
+            double[] x0;
+            for 0..n : i { push(x0, 0.0); }
+            double resid0 = 0.0;
+            BlasResult r0 = csr ? relax(cop, &scheds[k], 1.0, &p.b[0], &x0[0], 40, 0.0, &resid0, null, 0)
+                                : drelax(bop, &scheds[k], 1.0, &p.b[0], &x0[0], 40, 0.0, &resid0, null, 0);
+            f += ok(`{what} serial ok`, r0.tag == BlasResult::ok && r0.ok == 40);
+            TeamRun tr = csr ? csr_team_run(&cop, &scheds[k], 1.0, &p.b[0], n, 4, RelaxMode::synchronized, 40, 0.0)
+                             : team_run(bop, &scheds[k], 1.0, &p.b[0], n, 4, RelaxMode::synchronized, 40, 0.0);
+            f += ok(`{what} synchronized x4: the serial bits`,
+                    tr.res.tag == BlasResult::ok && same_bits(n, &tr.x[0], &x0[0]) &&
+                        bit_cast<u64>(tr.resid) == bit_cast<u64>(resid0));
+        }
+    }
+    return f;
+}
+
+// CsrOp relaxes a one-block stage with its own relax_row (Gauss-Seidel's update from the
+// off-diagonal sum, SOR blended), a multi-block one in the general form: each converges to the
+// solution, and a synchronized team reproduces the serial solve's bits.
+function csr_cases() -> int {
+    int f = 0;
+    Rng g = 71;
+    const i64 m = 16;
+    const i64 n = m * m;
+    Poisson p = Poisson(&g, m);
+    PoissonCsr a = m;
+    const CsrOpD op = csr_op(&a);
+    Schedule[] scheds;
+    string[] names;
+    double[] omegas;
+    push(scheds, gauss_seidel_schedule(n));
+    push(names, "gauss-seidel");
+    push(omegas, 1.0);
+    push(scheds, gauss_seidel_schedule(n));
+    push(names, "sor 1.5");
+    push(omegas, 1.5);
+    push(scheds, poisson_red_black(m, false));
+    push(names, "red-black");
+    push(omegas, 1.0);
+    for 0..len(scheds) : k {
+        const string what = `csr {names[k]}`;
+        double[] x0;
+        for 0..n : i { push(x0, 0.0); }
+        double resid0 = 0.0;
+        BlasResult r0 = relax(op, &scheds[k], omegas[k], &p.b[0], &x0[0], 20000, 1e-8, &resid0, null, 0);
+        f += ok(`{what} ok ({r0.tag == BlasResult::ok ? r0.ok : -1} sweeps)`, r0.tag == BlasResult::ok);
+        f += ok(`{what}: true residual {resid0}`, true_residual(poisson_op(&p), &p.b[0], &x0[0]) <= 1e-8);
+        f += ok(`{what} solution`, rel_error(n, &x0[0], &p.xs[0]) <= 200.0 * 1e-8);
+        // The same operator behind a BlockOp (block_op_of): dynamic dispatch of the same six
+        // functions, so CsrOp's own point form runs -- the same sweeps and bits as the static call.
+        double[] xd;
+        for 0..n : i { push(xd, 0.0); }
+        double residd = 0.0;
+        BlasResult rd = drelax(block_op_of(&op, &a.offset[0]), &scheds[k], omegas[k], &p.b[0], &xd[0], 20000, 1e-8,
+                               &residd, null, 0);
+        f += ok(`{what} through a BlockOp: the static result and bits`,
+                rd.tag == r0.tag && rd.tag == BlasResult::ok && rd.ok == r0.ok && same_bits(n, &xd[0], &x0[0]) &&
+                bit_cast<u64>(residd) == bit_cast<u64>(resid0));
+        TeamRun tr = csr_team_run(&op, &scheds[k], omegas[k], &p.b[0], n, 4, RelaxMode::synchronized, 20000, 1e-8);
+        f += ok(`{what} synchronized x4: the serial result`, tr.res.tag == BlasResult::ok && tr.res.ok == r0.ok);
+        f += ok(`{what} synchronized x4: the serial bits`,
+                same_bits(n, &tr.x[0], &x0[0]) && bit_cast<u64>(tr.resid) == bit_cast<u64>(resid0));
+        // Unsynchronized: the stop reads the residuals each worker publishes from r, so the team
+        // must stop near tol -- not run every sweep down to rounding.
+        if (omegas[k] != 1.0) { continue; }
+        TeamRun ur = csr_team_run(&op, &scheds[k], 1.0, &p.b[0], n, 4, RelaxMode::unsynchronized, 20000, 1e-8);
+        const i64 sweeps = ur.res.tag == BlasResult::ok ? i64(ur.res.ok) : -1;
+        f += ok(`{what} unsynchronized x4 ({sweeps} sweeps against {r0.ok} serial)`,
+                sweeps > 0 && sweeps <= 3 * i64(r0.ok));
+        f += ok(`{what} unsynchronized x4: true residual {ur.resid}`, ur.resid <= 1e-8 && ur.resid > 1e-12);
+    }
+    return f;
+}
+
+// A CSR matrix the test builds row by row, each row's diagonal first.
+struct TestCsr {
+    i64 n;
+    i64[] rowptr;
+    i64[] col;
+    double[] val;
+}
+function TestCsr(i64 n) -> TestCsr {
+    TestCsr a;
+    a.n = n;
+    push(a.rowptr, 0);
+    return a;
+}
+// Row i (the next one): its diagonal, then -1 in each of `cols`.
+function add_row(TestCsr* a, i64 i, i64[] const cols) -> void {
+    push(a.col, i);
+    push(a.val, 10.0);
+    for cols : j { push(a.col, j); push(a.val, -1.0); }
+    push(a.rowptr, i64(len(a.col)));
+}
+function test_csr_op(const TestCsr* a) -> CsrOpD { return CsrOp(a.n, &a.rowptr[0], &a.col[0], &a.val[0]); }
+
+// Whether every block is in exactly one stage and no entry a_ij couples two blocks of one stage.
+function colouring_valid(const CsrOpD* op, const Schedule* s) -> bool {
+    i64[] stage;
+    for 0..op.n : i { push(stage, -1); }
+    i64 at = 0;
+    for 0..len(s.stage_end) : st {
+        for at..s.stage_end[st] : q {
+            if (stage[s.order[q]] != -1) { return false; }
+            stage[s.order[q]] = i64(st);
+        }
+        at = s.stage_end[st];
+    }
+    for 0..op.n : i {
+        if (stage[i] < 0) { return false; }
+        for op.rowptr[i] + 1..op.rowptr[i + 1] : e {
+            if (stage[op.col[e]] == stage[i]) { return false; }
+        }
+    }
+    return true;
+}
+
+// multicolour_schedule colours a CsrOp's graph greedily and marks its stages independent, so a
+// stage relaxes in place: Gauss-Seidel in the colour order, the same bits as relaxing each stage
+// from a copy (coloured_schedule), and a synchronized team gives them on any worker count.
+function multicolour_cases() -> int {
+    int f = 0;
+    const i64 m = 16;
+    const i64 n = m * m;
+    Rng g = 79;
+    Poisson p = Poisson(&g, m);
+    PoissonCsr a = m;
+    const CsrOpD op = csr_op(&a);
+    const Schedule mc = multicolour_schedule(&op);
+    const Schedule rb = poisson_red_black(m, false);
+    f += ok("multicolour on the 5-point grid: the checkerboard",
+            len(mc.stage_end) == 2 && mc.stage_end[0] == rb.stage_end[0] && len(mc.order) == len(rb.order) &&
+                same_order(&mc, &rb));
+    f += ok("multicolour on the 5-point grid: a valid colouring", colouring_valid(&op, &mc));
+    for 0..2 : fixed {
+        const i64 maxit = fixed == 1 ? 40 : 20000;
+        const double tol = fixed == 1 ? 0.0 : 1e-8;
+        const string what = `multicolour {fixed == 1 ? "fixed 40" : "to 1e-8"}`;
+        double[] x0;
+        double[] x1;
+        for 0..n : i { push(x0, 0.0); push(x1, 0.0); }
+        double resid0 = 0.0;
+        double resid1 = 0.0;
+        BlasResult r0 = relax(op, &rb, 1.0, &p.b[0], &x0[0], maxit, tol, &resid0, null, 0);
+        BlasResult r1 = relax(op, &mc, 1.0, &p.b[0], &x1[0], maxit, tol, &resid1, null, 0);
+        f += ok(`{what} ok ({r1.tag == BlasResult::ok ? r1.ok : -1} sweeps)`, r1.tag == BlasResult::ok);
+        f += ok(`{what}: coloured_schedule's result and bits`,
+                r0.tag == BlasResult::ok && r0.ok == r1.ok && same_bits(n, &x1[0], &x0[0]) &&
+                    bit_cast<u64>(resid1) == bit_cast<u64>(resid0));
+        int[] teams = [4, 8];
+        for teams : w {
+            TeamRun tr = csr_team_run(&op, &mc, 1.0, &p.b[0], n, w, RelaxMode::synchronized, maxit, tol);
+            f += ok(`{what} synchronized x{w}: the serial result and bits`,
+                    tr.res.tag == BlasResult::ok && tr.res.ok == r1.ok && same_bits(n, &tr.x[0], &x1[0]) &&
+                        bit_cast<u64>(tr.resid) == bit_cast<u64>(resid1));
+        }
+    }
+    // A pattern that is not symmetric: row 0 reads x_2, row 2 does not read x_0. Colouring rows
+    // by their own columns alone would put 0 and 2 together.
+    TestCsr t = 3;
+    i64[] none;
+    add_row(&t, 0, [2]);
+    add_row(&t, 1, none);
+    add_row(&t, 2, none);
+    const CsrOpD top = test_csr_op(&t);
+    const Schedule ts = multicolour_schedule(&top);
+    f += ok("multicolour: a coupling in one direction only separates the two", colouring_valid(&top, &ts));
+    // A random pattern, about five off-diagonal columns a row.
+    TestCsr u = 200;
+    for 0..200 : i {
+        i64[] cols;
+        for 0..5 : k {
+            const i64 j = next_int(&g, 0, 199);
+            bool dup = j == i64(i);
+            for cols : c { dup = dup || c == j; }
+            if (!dup) { push(cols, j); }
+        }
+        add_row(&u, i64(i), cols);
+    }
+    const CsrOpD uop = test_csr_op(&u);
+    const Schedule us = multicolour_schedule(&uop);
+    f += ok(`multicolour: a random pattern, a valid colouring in {len(us.stage_end)} colours`,
+            colouring_valid(&uop, &us));
+    return f;
+}
+
+// Whether two schedules list the same order with the same stages.
+function same_order(const Schedule* a, const Schedule* b) -> bool {
+    if (len(a.order) != len(b.order) || len(a.stage_end) != len(b.stage_end)) { return false; }
+    for 0..len(a.order) : q { if (a.order[q] != b.order[q]) { return false; } }
+    for 0..len(a.stage_end) : st { if (a.stage_end[st] != b.stage_end[st]) { return false; } }
+    return true;
+}
+
+function team_position_cases() -> int {
+    int f = 0;
+    PoissonBlocks pb = PoissonBlocks(2, false, 1.0);
+    BlockOpD op = block_op(&pb);
+    BlockOpD empty = poisson_block_op<double>(&pb, 0, &pb.offset[0]);
+    Schedule gs = gauss_seidel_schedule(4);
+    Schedule short = schedule_of([0, 1, 2], [3]);
+    double<4> b;
+    double<4> x;
+    double<8> w;
+    RelaxTeamD t;
+    const RelaxMode sync = RelaxMode::synchronized;
+    f += eq_i("team nblocks < 1", position_of(drelax_team(&t, empty, &gs, 1.0, &b[0], &x[0], 10, 1e-8, 2, sync, null, 0)), 2);
+    f += eq_i("team schedule", position_of(drelax_team(&t, op, &short, 1.0, &b[0], &x[0], 10, 1e-8, 2, sync, null, 0)), 3);
+    f += eq_i("team omega", position_of(drelax_team(&t, op, &gs, 2.0, &b[0], &x[0], 10, 1e-8, 2, sync, null, 0)), 4);
+    f += eq_i("team maxit", position_of(drelax_team(&t, op, &gs, 1.0, &b[0], &x[0], 0, 1e-8, 2, sync, null, 0)), 7);
+    f += eq_i("team tol", position_of(drelax_team(&t, op, &gs, 1.0, &b[0], &x[0], 10, -1.0, 2, sync, null, 0)), 8);
+    f += eq_i("team nworkers", position_of(drelax_team(&t, op, &gs, 1.0, &b[0], &x[0], 10, 1e-8, 0, sync, null, 0)), 9);
+    f += eq_i("team lwork", position_of(drelax_team(&t, op, &gs, 1.0, &b[0], &x[0], 10, 1e-8, 2, sync, &w[0], 7)), 12);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += poisson_cases();
+    fails += spectrum_cases();
+    fails += f32_cases();
+    fails += position_cases();
+    fails += both_kinds(31, relax_kind);
+    fails += relax_edge_cases();
+    fails += relax_position_cases();
+    fails += concurrency_cases(false);
+    fails += concurrency_cases(true);
+    fails += both_kinds(53, team_kind);
+    fails += team_position_cases();
+    fails += csr_cases();
+    fails += fixed_sweep_cases();
+    fails += multicolour_cases();
+    if (fails == 0) { print("[OK] iterative"); }
+    return fails;
+}

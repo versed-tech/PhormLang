@@ -1,0 +1,71 @@
+// Self-test: remez, generic over double and dd, on the fits exp's kernels use -- e^s = 1 + s +
+// s^2 Q(s) for relative error on |s| <= ln 2 / 2. A fit is checked by what makes it minimax, not
+// against numbers from elsewhere: it converged, the weighted error ALTERNATES in sign at the n + 2
+// reference points (de la Vallee Poussin: then no polynomial of the degree does better than the
+// smallest of them), and a dense scan finds no larger error anywhere (then it is the minimax).
+// Q of degree 9 is fitted only in dd: a double evaluation of an error at 3.6e-18 is noise.
+
+import array;
+import string;
+import math;
+import dd;
+import remez;
+import testkit;
+
+// g(s) = (e^s - 1 - s) / s^2 = sum s^k / (k + 2)!, to k = 22 (the next term is below 2^-106 of
+// g on |s| <= 0.35); the coefficients once, in dd.
+function g_coefs() -> dd[] {
+    dd[] c;
+    dd fact = 2.0;
+    for 0..23 : k {
+        push(c, dd(1.0) / fact);
+        fact = fact * double(k + 3);
+    }
+    return c;
+}
+dd[] G = g_coefs();
+function g_dd(dd s) -> dd { return poly_eval(G, s); }
+function w_dd(dd s) -> dd { return s * s / exp(s); }
+function g_d(double s) -> double { return to_double(g_dd(s)); }
+function w_d(double s) -> double { return s * s / exp(s); }
+
+// The fit's properties, in its own type: alternation at the reference, and the largest
+// |weighted error| over `scan` + 1 points of the interval within 1e-6 of |E|.
+function<T> minimax(const RemezResult<T> r, function_ptr(T) -> T f, function_ptr(T) -> T w, T a, T b,
+                    i64 scan, const char* what) -> int {
+    bool alternates = true;
+    T prev = T(0.0);
+    for 0..len(r.points) : i {
+        const T e = w(r.points[i]) * (f(r.points[i]) - poly_eval(r.coefs, r.points[i]));
+        if (i > 0 && (e < T(0.0)) == (prev < T(0.0))) { alternates = false; }
+        prev = e;
+    }
+    T worst = T(0.0);
+    for 0..(scan + 1) : k {
+        const T x = a + (b - a) * (double(k) / double(scan));
+        const T e = fabs(w(x) * (f(x) - poly_eval(r.coefs, x)));
+        if (e > worst) { worst = e; }
+    }
+    int fails = 0;
+    fails += ok(`{what}: converged`, r.converged);
+    fails += ok(`{what}: the error alternates at the reference`, alternates);
+    fails += ok(`{what}: nothing larger than |E| on a dense scan`, worst <= fabs(r.e) * 1.000001);
+    return fails;
+}
+
+function main() -> int {
+    int f = 0;
+    const double h = 0.34657359027997264;   // ln 2 / 2
+    RemezResult<dd> d9 = remez(g_dd, w_dd, dd(-h), dd(h), 9, 30);
+    print(`  dd, Q degree 9: |E| {fabs(to_double(d9.e))} in {d9.iters} iterations`);
+    f += minimax(d9, g_dd, w_dd, dd(-h), dd(h), 2000, "dd degree 9");
+    RemezResult<dd> d4 = remez(g_dd, w_dd, dd(-h), dd(h), 4, 30);
+    f += minimax(d4, g_dd, w_dd, dd(-h), dd(h), 2000, "dd degree 4");
+    RemezResult<double> f4 = remez(g_d, w_d, -h, h, 4, 30);
+    print(`  double, Q degree 4: |E| {fabs(f4.e)} in {f4.iters} iterations`);
+    f += minimax(f4, g_d, w_d, -h, h, 20000, "double degree 4");
+    // One fit, either type: where double resolves it, the two agree.
+    f += ok("double and dd agree on the degree-4 fit",
+            fabs(f4.e - to_double(d4.e)) <= fabs(f4.e) * 1.0e-9 && fabs(f4.coefs[0] - to_double(d4.coefs[0])) <= 1.0e-12);
+    return f;
+}

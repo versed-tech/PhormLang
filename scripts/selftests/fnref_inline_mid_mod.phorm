@@ -1,0 +1,10 @@
+// Middle half of fnref_inline_selftest: a MODULE that expands fnref_inline_mod's
+// `fnref_install` into a body of its own, which then reaches the program through
+// this module's .pmod. The address it takes crosses a second boundary there, and
+// the program knows neither the private function nor where it lives unless the
+// address says so.
+import fnref_inline_mod;
+
+export #noinline function fnref_mid_install(FnrefBox* b) -> void {
+    fnref_install(b);
+}

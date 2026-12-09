@@ -1,0 +1,1784 @@
+// Doc -- a document of MIXED BLOCKS, measured per kind, virtualized, and
+// anchored so a reflow keeps your place.
+//
+// A widget whose height genuinely depends on its width. The numbers in the
+// comments below are from a 45-block model document.
+//
+// WHY THIS IS NOT A LOGVIEW, since the two look similar from outside.
+//
+// A logview is a list of LINES, each one row tall, so "line 40" and "row 40"
+// are the same number and scrolling is index arithmetic. A doc is a list of
+// BLOCKS of differing height, and a paragraph's height depends on how wide the
+// pane is. That one difference is what forces everything here: a measure pass,
+// a running offset table, a binary search to find the top of the viewport, and
+// a scroll position that is not a number.
+//
+// The two stay separate widgets deliberately. A log is bottom-anchored because it
+// grows while you are not looking at it; a document is read from the top and
+// reflows.
+//
+// A leaf: no children.
+import ui;
+import ui_core;
+import array;
+import string;
+import unidiff;
+
+// A block is CONTENT: no focus, no keys, no children. That is the whole reason
+// paragraphs are not tree nodes -- `WidgetTree` walks every node twice a frame
+// and every node costs `sizeof(largest State)`, so a 5,000-paragraph transcript
+// would pay a logview's footprint 5,000 times over.
+//
+// THREE KINDS, and each measures differently on purpose:
+//   Prose   wraps, so its height depends on the width
+//   Code    does NOT wrap, so its height does not
+//   Heading is one row plus air, so its height depends on what precedes it
+//
+// One formula cannot express those three, which is why `measure` is on the
+// widget contract rather than being something the kit applies uniformly.
+//
+// There is no `Embed` arm -- an opaque id the host resolves to a real widget, so a
+// diff with expandable hunks would cost one block rather than a widget per line.
+// It stays out until there is a widget to host, because an arm that reserves blank space for nothing is a feature that
+// cannot be used and can still be wrong.
+// A code block's text, plus OPTIONALLY the styled spans to paint it with.
+//
+// The widget does not highlight and does not know what a grammar is. It takes
+// spans already classified, exactly as `Span` is already "a style NAME the widget
+// carries and `ui_core` resolves" -- so `doc` needs no grammar files, no `fs`, and
+// stays testable against hand-built spans. Choosing a language, loading its
+// grammar and caching the result belong to whoever appends the block.
+//
+// `text` is kept even when spans are present, and is not redundant: `code_lines`
+// splits it into the lines the block HAS, and a line the spans do not cover is drawn
+// from it. The spans say how a line looks; the text says how many there are.
+//
+// `spans` empty means "not highlighted": `add_code` still exists and still paints
+// one colour, which is what every caller that has no grammar wants.
+//
+// FLAT, not one array per line. `Array<Span>` owns a heap buffer, so a `Span[][]`
+// deep-copies inner arrays whenever the outer one grows -- and nesting owning
+// containers is what `stable_array` exists to answer, except that its product is
+// stable ADDRESSES and nothing here holds a `Span*` across an append. One array
+// plus per-line offsets needs neither, and it is the shape `ui_syntax`'s own
+// `Highlighted` already uses for exactly this reason.
+//
+// `lineStart` has one entry per line PLUS a sentinel equal to len(spans), so line i
+// is `[lineStart[i], lineStart[i+1])` with no special case for the last line.
+export struct CodeBlock {
+    string text;
+    Span[] spans;
+    size_t[] lineStart;
+    // A DIFF is a code block whose lines carry a kind (`unidiff.LINE_*`), one per line; empty
+    // for ordinary code. The kind bands the line's background; the spans still colour its text.
+    u8[] lineKind;
+    // Each line's number for the gutter (`unidiff.gutter_number`), 0 for none. A gutter is drawn
+    // only when some line has one.
+    i32[] lineNo;
+}
+
+// The gutter's width in px: the widest number and a column of air, or 0 when no line has one.
+// FIXED while the code scrolls sideways, so a number stays beside its line.
+function _gutter_w(UiCore* c, CodeBlock* cb) -> i32 {
+    i32 widest = 0;
+    for cb.lineNo : n { if (n > widest) { widest = n; } }
+    if (widest <= 0) { return 0; }
+    i32 digits = 1;
+    while (widest >= 10) {
+        widest = widest / 10;
+        ++digits;
+    }
+    return (digits + 1) * (c.cellW < 1 ? i32(1) : c.cellW);
+}
+
+export function CodeBlock(string text) -> CodeBlock {
+    CodeBlock cb;
+    cb.text = _expand_tabs(text);
+    return cb;
+}
+
+// A TAB IN CODE IS A RUN OF SPACES TO THE NEXT STOP, here where code enters the document:
+// the glyph path draws no control character, so a tab left in would take no width at all.
+// The text and the spans are expanded the same way, so the lines and their colours agree.
+// A copy out of the view therefore holds spaces where the file had tabs.
+const i32 TAB_STOP = 4;
+
+// One piece of a line, continuing from column `*col`.
+function _expand_piece(string s, i32* col) -> string {
+    if (find(s, '\t') == NPOS) {
+        size_t pos = 0;
+        while (pos < s.len()) {
+            next_codepoint(s, &pos);
+            *col += 1;
+        }
+        return s;
+    }
+    string out;
+    size_t pos = 0;
+    while (pos < s.len()) {
+        size_t at = pos;
+        u32 cp = next_codepoint(s, &pos);
+        if (cp == u32('\t')) {
+            i32 n = TAB_STOP - *col % TAB_STOP;
+            for 0..n : k { out << ' '; }
+            *col += n;
+        } else {
+            out << substr(s, at, pos - at);
+            *col += 1;
+        }
+    }
+    return out;
+}
+
+function _expand_tabs(string text) -> string {
+    if (find(text, '\t') == NPOS) { return text; }
+    string out;
+    i32 col = 0;
+    for code_lines(text) : line, i {
+        if (i > 0) { out << '\n'; }
+        col = 0;
+        out << _expand_piece(line, &col);
+    }
+    return out;
+}
+
+// The highlighted form, its spans expanded line by line to match the text.
+function _code_block(string text, Span[] spans, size_t[] lineStart) -> CodeBlock {
+    CodeBlock cb = text;
+    cb.spans = spans;
+    cb.lineStart = lineStart;
+    for 0..lineStart.len() : li {
+        if (li + 1 >= lineStart.len()) { break; }
+        i32 col = 0;
+        for lineStart[li]..lineStart[li + 1] : k {
+            if (k >= cb.spans.len()) { break; }
+            cb.spans[k].text = _expand_piece(cb.spans[k].text, &col);
+        }
+    }
+    return cb;
+}
+
+// A paragraph, and the spans it is drawn with when markup was rendered or coloured: they cover
+// the text exactly, and one of class `default` takes the block's look. No spans is the whole text
+// in the look. `hangs`, per hard line, the byte length of its prefix (a list marker): a line it
+// wraps onto starts under the text, not under the marker. Empty is no hang anywhere.
+export struct ProseBlock {
+    string text;
+    Span[] spans;
+    size_t[] hangs;
+};
+
+function _prose_block(string text, Span[] spans, size_t[] hangs) -> ProseBlock {
+    if (spans.len() > 0) {
+        size_t covered = 0;
+        for spans : s { covered += s.text.len(); }
+        if (covered != text.len()) {
+            panic(`doc: prose spans cover {covered} bytes of a {text.len()}-byte text`);
+        }
+    }
+    ProseBlock pb;
+    pb.text = text;
+    pb.spans = spans;
+    pb.hangs = hangs;
+    return pb;
+}
+
+// A TABLE: its cells' spans back to back, row-major and row 0 the
+// header, `cellStart[k]` where cell k's begin (a sentinel at the end); `cols` columns, an
+// alignment each (0 left, 1 centre, 2 right). Laid out at the pane's width: columns at their
+// natural width when they fit, else a fair share with the text wrapping inside its cell. `text`
+// is what a copy gives: a row a line, cells joined by a tab, as a spreadsheet pastes them.
+export struct TableBlock {
+    string text;
+    Span[] spans;
+    size_t[] cellStart;
+    size_t cols;
+    u8[] aligns;
+};
+
+function _table_block(Span[] spans, size_t[] cellStart, size_t cols, u8[] aligns) -> TableBlock {
+    if (cols == 0 || cellStart.len() == 0 || (cellStart.len() - 1) % cols != 0) {
+        panic(`doc: a table of {cols} columns given {cellStart.len()} cell starts`);
+    }
+    TableBlock tb;
+    tb.spans = spans;
+    tb.cellStart = cellStart;
+    tb.cols = cols;
+    tb.aligns = aligns;
+    size_t cellCount = cellStart.len() - 1;
+    for 0..cellCount : k {
+        if (k > 0) { tb.text << (k % cols == 0 ? "\n" : "\t"); }
+        for cellStart[k]..cellStart[k + 1] : s { tb.text << spans[s].text; }
+    }
+    return tb;
+}
+
+export enum Block : u8 {
+    Prose(ProseBlock),
+    Table(TableBlock),
+    Code(CodeBlock),
+    Heading(string),
+};
+
+// How one block wants to be painted: a style NAME, and a CONTEXT to paint it inside.
+// Empty means "the widget's own default" for the first and "push nothing" for the
+// second, so a caller that sets neither gets the widget's own appearance.
+export struct BlockLook {
+    string styleName;
+    string ctx;
+};
+
+export function BlockLook() -> BlockLook {
+    BlockLook l;
+    return l;
+}
+
+export function BlockLook(string styleName, string ctx) -> BlockLook {
+    BlockLook l;
+    l.styleName = styleName;
+    l.ctx = ctx;
+    return l;
+}
+
+export struct State {
+    // What this pane calls itself; a tab bar draws it via the walker.
+    string name;
+
+    Block[] blocks;
+
+    // MEASURED STATE, parallel to `blocks`: each block's height in PIXELS and the
+    // running offset of its top. The offsets are what make "which block is at
+    // scroll y?" a binary search instead of a scan, which is what makes
+    // virtualization real rather than nominal -- 20 blocks touched out of 45 in
+    // the model document, and the ratio only improves as a document grows.
+    //
+    // Pixels because a block is laid out by `wrap_spans`: its lines are as tall as
+    // their faces, so a heading in a larger size is simply a taller block.
+    i32[] heights;
+    i32[] tops;
+    i32 contentH;
+    // The widest code line, in px, and each block's own (0 for anything but code and a
+    // table's natural width). Width-independent -- code does not wrap -- but they depend on
+    // the faces, so they are measured with the heights and not per frame; per block so that
+    // one block changing re-measures one block. `codeW` is the horizontal scroll's range;
+    // `columnW` the content column's want, which a TABLE widens too -- it wraps to the column,
+    // so it never scrolls it.
+    i32 codeW;
+    i32 columnW;
+    i32[] widths;
+
+    // WHAT THE TABLE WAS MEASURED AGAINST: the content width, the content revision, and
+    // the type (root font size and style table), since a font or a pack change moves
+    // every line without touching the content. -1 = never measured.
+    i32 measuredW;
+    i32 measuredRev;
+    i32 measuredFont;
+    i32 measuredStyles;
+    i32 rev;            // bumped on every content change
+
+    // The viewport, in px. Only known at paint time, and the scroll clamp needs it --
+    // the same reason logview records it. `viewW` is the CONTENT column, what the
+    // horizontal clamp measures against.
+    i32 viewH;
+    i32 viewW;
+    // The steps a key or a wheel notch moves by -- a line and a character advance --
+    // recorded at paint for the same reason: input arrives without the core.
+    i32 lineH;
+    i32 charW;
+
+    // Scroll counts PIXELS DOWN FROM THE TOP: 0 is the top of the first block.
+    // Opposite to logview, which counts back from its newest line, and the difference
+    // is not an inconsistency -- it is the anchoring difference between a document and
+    // a live log, spelled in the field.
+    i32 scroll;
+
+    // THE READING POSITION, WHICH IS NOT THE SCROLL.
+    //
+    // `scroll` is a row offset into a layout that only exists at one width. In the
+    // model document: reading at block 33, narrow the window, and pixel 900 shows
+    // block 17. Not a rounding artefact -- a different part of the document,
+    // because every paragraph above grew taller.
+    //
+    // So the durable position is a BLOCK plus how far into it, and the "how far"
+    // is a FRACTION rather than an offset because the block itself rewraps: an
+    // absolute offset drifts inside a paragraph that went from two lines to
+    // five. Restoring it after that reflow moves the scroll 900 -> 1569 and lands
+    // back on block 33. Not a whole percent: a file view is one block, and 1% of a
+    // long file is many lines.
+    i32 anchorBlock;
+    double anchorFrac;
+
+    // HORIZONTAL SCROLL, AND IT MOVES CODE ONLY.
+    //
+    // Prose WRAPS, so it cannot overflow and has nothing to reveal: shifting it
+    // left would hide text and show blank. Code does not wrap -- that is what
+    // makes it code, and why `code_lines` is width-independent -- so a long line
+    // is clipped at the pane edge with no way to read the rest. This is the way.
+    //
+    // Scrolling the whole document instead would move the paragraphs for no
+    // reason, which is also the answer every documentation renderer reaches: the
+    // code block scrolls, the page does not.
+    //
+    // In px, like everything else in this widget.
+    i32 scrollX;
+
+    // PER-BLOCK REVISION, parallel to `blocks`: what a caller caches against if it
+    // keeps anything of its own per block (`block_rev`).
+    //
+    // The document-wide `rev` invalidates the MEASUREMENT, which is document-wide
+    // because every block below moves; this names the one block that changed.
+    //
+    // The values come from `blockSeq` and are never reused, which matters more than
+    // it looks. A per-block counter restarting at 0 after `clear_blocks` would let a
+    // NEW block 0 present the same (index, revision) pair as the old one, and a
+    // cache keyed on both would silently serve the old content. A monotonic sequence
+    // cannot collide, for the same reason the transcript model never reuses an id.
+    i32[] blockRev;
+    i32 blockSeq;
+
+    // PER-BLOCK PRESENTATION THE CALLER CHOSE, parallel to `blocks`: a style NAME and
+    // an optional CONTEXT, never a colour. A transcript needs to say "this paragraph is
+    // the tool speaking" and "this one is still arriving", and both are appearance
+    // questions a PACK should be able to answer differently -- so the block carries the
+    // name and `ui_core` resolves it, exactly as `Span` already does for a line.
+    //
+    // The CONTEXT is the half that matters for streaming. It is pushed for the duration
+    // of that block's paint, so a style can be qualified `assistant@run-active` and a
+    // pack can dress an arriving message without any new style name and without the
+    // widget knowing what streaming is. Spending a fourth colour on it instead would
+    // take the one channel the roles are already using.
+    BlockLook[] looks;
+
+    // WHICH block changed since the last measurement, or -1 for none. `dirtyAll`
+    // dominates it and means structural: a block was added or the list was cleared,
+    // so every height and offset below is suspect.
+    //
+    // This exists so a grown block costs ONE `block_rows` call instead of rewrapping
+    // the document. Two different blocks changing before the next measurement
+    // degrades to `dirtyAll`, because the cheap path can only fix up one delta.
+    i32 dirtyBlock;
+    bool dirtyAll;
+
+    // FOLLOWING THE END, for a document that grows at the bottom (a transcript). `follow`
+    // is the caller's choice; `stuck` is whether the reader is at the bottom, and while
+    // both hold every paint puts the view at the new bottom. Scrolling up unsticks it, and
+    // scrolling back to the bottom sticks it again -- the terminal's rule, so a reader who
+    // went back to read something is not dragged away from it by the next line.
+    bool follow;
+    bool stuck;
+
+    // THE SELECTION: from an anchor to a focus, each a block and a byte
+    // offset into that block's text; empty when the two are equal. `core` is recorded at paint
+    // because a press arrives without one, and hit-testing needs the same layout paint used.
+    UiCore* core;
+    i32 selAnchorBlock;
+    i32 selAnchorAt;
+    i32 selFocusBlock;
+    i32 selFocusAt;
+
+    // Lay out across the whole pane from its left edge rather than in a centred reading
+    // column (`content_rect`).
+    bool flush;
+
+    // The scrollbars, while one is held.
+    ScrollDrag vbar;
+    ScrollDrag hbar;
+};
+
+export function set_flush(State* d, bool on) -> void {
+    if (d.flush == on) { return; }
+    d.flush = on;
+    _touch_all(d);
+}
+
+export function State() -> State {
+    State result;
+    result.measuredW = -1;
+    result.measuredRev = -1;
+    result.measuredFont = -1;
+    result.measuredStyles = -1;
+    result.blockSeq = 0;
+    result.dirtyBlock = -1;
+    result.dirtyAll = false;
+    return result;
+}
+
+// A block was added or removed: the measurement is wholly suspect.
+function _touch_all(State* d) -> void {
+    ++d.rev;
+    d.dirtyAll = true;
+}
+
+// ONE block's content changed in place. Bumps that block's revision so only its
+// cached pixels die, and records it as the single candidate for an incremental
+// remeasure -- unless a different block is already pending, which the cheap path
+// cannot express.
+function _touch_block(State* d, size_t i) -> void {
+    ++d.blockSeq;
+    d.blockRev[i] = d.blockSeq;
+    ++d.rev;
+    if (d.dirtyAll) { return; }
+    if (d.dirtyBlock >= 0 && d.dirtyBlock != i32(i)) {
+        d.dirtyAll = true;
+        return;
+    }
+    d.dirtyBlock = i32(i);
+}
+
+// --- content ---------------------------------------------------------------
+//
+// Every mutator bumps `rev`, which is what invalidates the measurement. Without
+// it a document that gained a paragraph would keep painting the old offset
+// table and simply lose the new block.
+
+// Appends the parallel revision slot for a block just pushed. Every adder goes
+// through this, so `blockRev` cannot drift out of step with `blocks` in one of them.
+function _pushed(State* d) -> void {
+    ++d.blockSeq;
+    d.blockRev.push(d.blockSeq);
+    d.looks.push(BlockLook());
+    _touch_all(d);
+}
+
+export function add_prose(State* d, string text) -> void {
+    Span[] none;
+    size_t[] noHangs;
+    add_prose_spans(d, text, none, noHangs);
+}
+
+// Prose drawn with its own spans and hangs (see `ProseBlock`).
+export function add_prose_spans(State* d, string text, Span[] spans, size_t[] hangs) -> void {
+    d.blocks.push(Block::Prose(_prose_block(text, spans, hangs)));
+    _pushed(d);
+}
+
+// Prose that says how it wants to be painted. `styleName` empty keeps the widget's
+// default; `ctx` empty pushes nothing.
+export function add_prose_styled(State* d, string text, string styleName,
+                                 string ctx) -> void {
+    Span[] none;
+    size_t[] noHangs;
+    d.blocks.push(Block::Prose(_prose_block(text, none, noHangs)));
+    _pushed(d);
+    d.looks[d.looks.len() - 1] = BlockLook(styleName, ctx);
+}
+
+export function add_code(State* d, string text) -> void {
+    d.blocks.push(Block::Code(CodeBlock(text)));
+    _pushed(d);
+}
+
+// The highlighted form. `spans` holds every line's spans back to back and
+// `lineStart` says where each line begins, with a trailing sentinel --
+// `ui_syntax.line_spans_flat` produces exactly that pair from a `Highlighted`.
+//
+// A MISMATCHED COUNT IS NOT AN ERROR HERE. Paint falls back to the plain path for
+// any line `lineStart` does not cover, so a caller that highlighted fewer lines
+// than it appended gets uncoloured code rather than a missing line or a crash. The
+// alternative -- rejecting the append -- would make a highlighter's off-by-one take
+// the whole document out, and the block's SIZE comes from `text` either way.
+export function add_code_spans(State* d, string text, Span[] spans,
+                               size_t[] lineStart) -> void {
+    d.blocks.push(Block::Code(_code_block(text, spans, lineStart)));
+    _pushed(d);
+}
+
+// A diff: highlighted code whose lines carry a kind each (`kinds`, one per line of `text`),
+// banded the way the `diff` pane bands them, and a number each for the gutter (`numbers`).
+export function add_diff(State* d, string text, u8[] kinds, i32[] numbers, Span[] spans,
+                         size_t[] lineStart) -> void {
+    CodeBlock cb = _code_block(text, spans, lineStart);
+    cb.lineKind = kinds;
+    cb.lineNo = numbers;
+    d.blocks.push(Block::Code(cb));
+    _pushed(d);
+}
+
+export function add_heading(State* d, string text) -> void {
+    d.blocks.push(Block::Heading(text));
+    _pushed(d);
+}
+
+// A table (see `TableBlock`).
+export function add_table(State* d, Span[] spans, size_t[] cellStart, size_t cols, u8[] aligns) -> void {
+    d.blocks.push(Block::Table(_table_block(spans, cellStart, cols, aligns)));
+    _pushed(d);
+}
+
+// --- replacing one block, which is what STREAMING needs --------------------
+//
+// A message still arriving is a block whose text grows. Without these the only way
+// to reflect a new token is `clear_blocks` plus re-adding every block, which throws
+// away every cached raster in the document and rewraps all of it -- per token. With
+// them the cost is one block's pixels and one block's height.
+//
+// False for an index that does not exist, rather than appending or clamping to the
+// last block. A caller that lost track of which block it was streaming into would
+// otherwise silently overwrite a finished message, and the transcript above it is
+// exactly what must not change.
+
+// `Block&&`, not a by-value parameter: a by-value one is BORROWED, so moving out of it
+// would empty the caller's variable, and copying would duplicate a code block's span
+// arrays on every streamed token.
+//
+// A leak here shows under `PHORM_DUMP_ALLOCS=1` over uiw_uitest; a plain run reports
+// nothing.
+function _replace(State* d, size_t index, Block&& b) -> bool {
+    if (index >= d.blocks.len()) { return false; }
+    d.blocks[index] = move(b);
+    _touch_block(d, index);
+    return true;
+}
+
+export function set_prose(State* d, size_t index, string text) -> bool {
+    Span[] none;
+    size_t[] noHangs;
+    return set_prose_spans(d, index, text, none, noHangs);
+}
+
+export function set_table(State* d, size_t index, Span[] spans, size_t[] cellStart, size_t cols,
+                          u8[] aligns) -> bool {
+    Block b = Block::Table(_table_block(spans, cellStart, cols, aligns));
+    return _replace(d, index, move(b));
+}
+
+export function set_prose_spans(State* d, size_t index, string text, Span[] spans,
+                                size_t[] hangs) -> bool {
+    Block b = Block::Prose(_prose_block(text, spans, hangs));
+    return _replace(d, index, move(b));
+}
+
+export function set_code_spans(State* d, size_t index, string text, Span[] spans,
+                               size_t[] lineStart) -> bool {
+    Block b = Block::Code(_code_block(text, spans, lineStart));
+    return _replace(d, index, move(b));
+}
+
+export function set_diff(State* d, size_t index, string text, u8[] kinds, i32[] numbers,
+                         Span[] spans, size_t[] lineStart) -> bool {
+    CodeBlock cb = _code_block(text, spans, lineStart);
+    cb.lineKind = kinds;
+    cb.lineNo = numbers;
+    Block b = Block::Code(cb);
+    return _replace(d, index, move(b));
+}
+
+// Drop every block from `n` on: how a streaming message whose tail changed shape (a fence
+// opened, say) is cut back to what still holds before the new tail is appended.
+export function truncate_blocks(State* d, size_t n) -> void {
+    if (n >= d.blocks.len()) { return; }
+    while (d.blocks.len() > n) {
+        d.blocks.pop();
+        d.blockRev.pop();
+        d.looks.pop();
+    }
+    _touch_all(d);
+    if (size_t(d.selAnchorBlock) >= n || size_t(d.selFocusBlock) >= n) { clear_selection(d); }
+}
+
+// The revision of one block, which is what a caller would cache against if it kept
+// anything of its own per block. Zero for an index that does not exist -- a revision
+// no real block can ever have, `blockSeq` starting at 1.
+export function block_rev(State* d, size_t index) -> i32 {
+    if (index >= d.blockRev.len()) { return 0; }
+    return d.blockRev[index];
+}
+
+// The style NAME and CONTEXT for one block. False for an index that does not exist,
+// rather than silently restyling a neighbour.
+//
+// A LOOK CHANGE IS STRUCTURAL: a context can change a style's size, so it can change
+// how the block wraps, and a caller that only patched pixels would keep a stale height.
+export function set_block_look(State* d, size_t index, string styleName,
+                               string ctx) -> bool {
+    if (index >= d.looks.len()) { return false; }
+    d.looks[index] = BlockLook(styleName, ctx);
+    _touch_block(d, index);
+    _touch_all(d);
+    return true;
+}
+
+export function block_look(State* d, size_t index) -> BlockLook {
+    if (index >= d.looks.len()) { return BlockLook(); }
+    return d.looks[index];
+}
+
+export function clear_blocks(State* d) -> void {
+    d.blocks.clear();
+    d.blockRev.clear();
+    d.looks.clear();
+    _touch_all(d);
+    // A FOLLOWING DOCUMENT KEEPS ITS PLACE: it is rebuilt from the same conversation grown
+    // by a row, so the reader who scrolled up is still reading the same pixels, and one at
+    // the bottom is put back there by the next paint.
+    // Its selection stays for the same reason: the blocks it names are the same blocks.
+    if (d.follow) { return; }
+    d.scroll = 0;
+    // The document this position pointed into is gone. Keeping the anchor would
+    // restore a reader to block 33 of a document that now has four blocks.
+    d.anchorBlock = 0;
+    d.anchorFrac = 0.0;
+    clear_selection(d);
+}
+
+// Follow the end of the document as it grows (see `follow` on State). Turning it on puts
+// the reader at the bottom.
+export function set_follow(State* d, bool on) -> void {
+    d.follow = on;
+    d.stuck = on;
+}
+
+// Is the reader at the bottom? Recorded after every move a reader makes, so following
+// resumes exactly when they come back down.
+function _restick(State* d) -> void {
+    d.stuck = d.follow && d.scroll >= max_scroll(d);
+}
+
+export function block_count(State* d) -> int { return int(d.blocks.len()); }
+
+// The measured height of the whole document, in px.
+export function content_height(State* d) -> int { return d.contentH; }
+
+// --- spans -----------------------------------------------------------------
+//
+// ONE LAYOUT, used by both the measure and the paint, and that is the point: a block
+// measured one way and drawn another reserves a different height than it draws, and
+// the difference lands on whatever block comes next. Both go through `wrap_spans`, so
+// the measure is the layout the paint will be served from its cache.
+
+// The spans a prose block is drawn with: its own, `default` ones in its look's style; or, with
+// none, its text in that style.
+function _prose_spans(State* d, size_t index, ProseBlock* pb) -> Span[] {
+    string look = _look_style(d, index);
+    Span[] s;
+    if (pb.spans.len() == 0) {
+        s.push(Span(pb.text, look));
+        return s;
+    }
+    for pb.spans : sp {
+        s.push(Span(sp.text, sp.styleName == "default" ? look : sp.styleName));
+    }
+    return s;
+}
+
+function _heading_spans(string text) -> Span[] {
+    Span[] s;
+    s.push(Span(text, string("heading")));
+    return s;
+}
+
+// One code line's spans: the caller's highlighting when it covers the line, else the
+// plain text in the default style.
+function _code_line_spans(CodeBlock* cb, string[] lines, size_t i) -> Span[] {
+    Span[] s;
+    if (i + 1 < cb.lineStart.len()) {
+        for cb.lineStart[i]..cb.lineStart[i + 1] : k { s.push(cb.spans[k]); }
+    }
+    // An EMPTY highlighted line has no spans, and no spans lay out to no lines -- a blank
+    // line in the code would vanish. One empty span is one blank line.
+    if (s.len() == 0) { s.push(Span(lines[i], string("default"))); }
+    return s;
+}
+
+// --- tables ----------------------------------------------------------------
+//
+// ONE LAYOUT for the measure, the paint and the hit-test, as for every block: the columns at their
+// natural width when the table fits, else water-filled -- a column that fits in a fair share keeps
+// its width, the rest split what is left and wrap inside their cells.
+
+const i32 TABLE_RULE = i32(1);
+
+// Cell k's spans; an empty cell is one empty line, since no spans lay out to no lines.
+function _cell_spans(TableBlock* tb, size_t k) -> Span[] {
+    Span[] s;
+    for tb.cellStart[k]..tb.cellStart[k + 1] : i { s.push(tb.spans[i]); }
+    if (s.len() == 0) { s.push(Span("", "default")); }
+    return s;
+}
+
+struct TableLayout {
+    i32[] colW;     // each column's text width
+    i32[] colX;     // each column's text left, from the table's left edge
+    i32[] rowY;     // each row's text top, from the table's top
+    i32[] rowH;     // each row's text height
+    i32 pad;        // a cell's inset across
+    i32 padV;       // and down
+    i32 width;
+    i32 height;
+};
+
+// What the table needs unwrapped: its rules and padding, and every column's widest cell.
+function _table_natural(UiCore* c, TableBlock* tb, i32[]* natural) -> i32 {
+    i32 pad = c.cellW;
+    for 0..tb.cols : ci { natural.push(0); }
+    size_t cells = tb.cellStart.len() - 1;
+    for 0..cells : k {
+        i32 w = i32(text_width(c, _cell_spans(tb, k)) + 0.5);
+        size_t ci = k % tb.cols;
+        if (w > (*natural)[ci]) { (*natural)[ci] = w; }
+    }
+    i32 total = TABLE_RULE + i32(tb.cols) * (2 * pad + TABLE_RULE);
+    for *natural : w { total += *w; }
+    return total;
+}
+
+function _table_layout(UiCore* c, TableBlock* tb, i32 avail) -> TableLayout {
+    TableLayout L;
+    L.pad = c.cellW;
+    L.padV = c.cellH / 4;
+    i32[] natural;
+    i32 total = _table_natural(c, tb, &natural);
+    L.colW = natural;
+    if (total > avail) {
+        i32 left = avail - (total - _sum(natural));
+        bool[] fixed;
+        for 0..tb.cols : ci { fixed.push(false); }
+        size_t open = tb.cols;
+        bool changed = true;
+        while (changed && open > 0) {
+            changed = false;
+            i32 share = left / i32(open);
+            for 0..tb.cols : ci {
+                if (!fixed[ci] && natural[ci] <= share) {
+                    fixed[ci] = true;
+                    left -= natural[ci];
+                    --open;
+                    changed = true;
+                }
+            }
+        }
+        if (open > 0) {
+            // Never narrower than a few characters: past that a table is wider than its pane.
+            i32 share = left / i32(open);
+            i32 least = 4 * c.cellW;
+            for 0..tb.cols : ci {
+                if (!fixed[ci]) { L.colW[ci] = share > least ? share : least; }
+            }
+        }
+    }
+    i32 x = TABLE_RULE;
+    for 0..tb.cols : ci {
+        L.colX.push(x + L.pad);
+        x += 2 * L.pad + L.colW[ci] + TABLE_RULE;
+    }
+    L.width = x;
+    size_t rows = (tb.cellStart.len() - 1) / tb.cols;
+    i32 y = TABLE_RULE;
+    for 0..rows : r {
+        i32 h = 0;
+        for 0..tb.cols : ci {
+            i32 ch = text_height(c, _cell_spans(tb, r * tb.cols + ci), L.colW[ci]);
+            if (ch > h) { h = ch; }
+        }
+        L.rowY.push(y + L.padV);
+        L.rowH.push(h);
+        y += h + 2 * L.padV;
+        if (r == 0) { y += TABLE_RULE; }
+    }
+    L.height = y + TABLE_RULE;
+    return L;
+}
+
+function _sum(i32[] xs) -> i32 {
+    i32 s = 0;
+    for xs : x { s += *x; }
+    return s;
+}
+
+// How far a cell's text sits in from its column's left: its alignment applied to the slack
+// between its widest line and the column.
+function _cell_offset(UiCore* c, TableBlock* tb, TableLayout* L, size_t k) -> i32 {
+    size_t ci = k % tb.cols;
+    u8 align = ci < tb.aligns.len() ? tb.aligns[ci] : u8(0);
+    if (align == u8(0)) { return 0; }
+    i32 widest = 0;
+    for wrap_spans(c, _cell_spans(tb, k), L.colW[ci]) : ln {
+        i32 w = i32(ln.width + 0.5);
+        if (w > widest) { widest = w; }
+    }
+    i32 slack = L.colW[ci] - widest;
+    if (slack < 0) { slack = 0; }
+    return align == u8(2) ? slack : slack / 2;
+}
+
+// Where cell k's text begins in the table's copy text: the cells before it and a separator each.
+function _cell_text_at(TableBlock* tb, size_t k) -> i32 {
+    i32 at = 0;
+    for 0..k : j {
+        for tb.cellStart[j]..tb.cellStart[j + 1] : s { at += i32(tb.spans[s].text.len()); }
+        ++at;
+    }
+    return at;
+}
+
+// A rect filled, clipped to the viewport's rows.
+function _fill_in_view(UiCore* c, Rect r, Rect view, u32 color) -> void {
+    i32 y0 = r.y > view.y ? r.y : view.y;
+    i32 y1 = r.y + r.h < view.y + view.h ? r.y + r.h : view.y + view.h;
+    if (y1 > y0 && r.w > 0) { decor_fill(&c.decor, Rect(r.x, y0, r.w, y1 - y0), color, 0, 0); }
+}
+
+// The literal lines of a code block. Code does NOT wrap -- it is clipped at the
+// pane edge -- so this only splits on newlines, and its row count is
+// width-independent. That difference between the two kinds is the reason
+// `measure` is per widget.
+export function code_lines(string s) -> string[] {
+    string[] out;
+    size_t start = 0;
+    size_t n = s.len();
+    while (start <= n) {
+        size_t nl = find(s, '\n', start);
+        if (nl == NPOS) {
+            out.push(substr(s, start));
+            break;
+        }
+        out.push(substr(s, start, nl - start));
+        start = nl + 1;
+    }
+    if (out.len() == 0) { out.push(string("")); }
+    return out;
+}
+
+// The widest code line in the document, in px, as last measured. Prose is
+// deliberately not considered: it wraps to whatever width it is given, so it is
+// never wider than the pane and can only drag this figure up to a number nothing
+// needs.
+export function max_code_width(State* d) -> i32 { return d.codeW; }
+
+// The readable measure, in characters. 45-75 is the classic range and 66 the
+// single-column ideal; 72 sits at the comfortable end of it.
+//
+// The failure past this is not in reading a line, it is in the RETURN SWEEP -- the eye
+// loses which line comes next on the way back. So the cap gets worse as the window gets
+// bigger, which is exactly backwards for a desktop shell.
+export const i32 MEASURE_MAX = 72;
+
+// Prose wraps at the measure, never at the column. The column can be wider than the
+// measure because CODE widened it, and prose has no business filling that. A character
+// is the root face's advance (`cellW`), so the measure scales with the type.
+export function prose_width(UiCore* c, i32 w) -> i32 {
+    i32 measure = MEASURE_MAX * c.cellW;
+    return w < measure ? w : measure;
+}
+
+// The CONTENT COLUMN: as wide as the widest code line, but never narrower than the
+// readable measure and never wider than the pane, centred in whatever is left.
+//
+// CODE SETS THE WIDTH AND PROSE SETS THE FLOOR, which is why this is one column and not
+// two. Prose alone could simply be capped and left flush, but then a document that mixes
+// both would hang its code blocks off a different left edge than its paragraphs. Sizing
+// the column to the code and centring THAT keeps one left margin for everything, and the
+// prose inside it still wraps at `MEASURE_MAX` rather than filling it.
+//
+// FLUSH is the other layout: the whole pane from its left edge, for a source file, where
+// position on the line means something and a centred column only moves it.
+export function content_rect(UiCore* c, State* d, Rect r) -> Rect {
+    if (d.flush) { return r; }
+    i32 want = MEASURE_MAX * c.cellW;
+    if (d.columnW > want) { want = d.columnW; }
+    if (want > r.w) { want = r.w; }
+    if (want < 1) { want = 1; }
+    return Rect(r.x + (r.w - want) / 2, r.y, want, r.h);
+}
+
+// How far right the code can be pushed: the overflow past the column, and no
+// further. Zero when everything fits, which is what makes the bar and the keys
+// inert on a document of prose.
+export function max_scroll_x(State* d, i32 w) -> i32 {
+    i32 m = d.codeW - w;
+    if (m < 0) { m = 0; }
+    return m;
+}
+
+// --- measure ---------------------------------------------------------------
+
+// Push a block's own context for the duration of its measure or paint, so a qualifier
+// like `assistant@run-active` applies to exactly the block that asked for it. Returns
+// how many to pop, by COUNT, which is what `widget_paint` does for a node's contexts and
+// for the same reason: popping by name gets an ancestor's when both declare the same one.
+function _push_look(UiCore* c, State* d, size_t index) -> size_t {
+    if (index >= d.looks.len() || d.looks[index].ctx.len() == 0) { return 0; }
+    string[] one;
+    one.push(d.looks[index].ctx);
+    ctx_push(c, one);
+    return 1;
+}
+
+// A block's height in px. A trailing blank line after every block, and a leading one
+// before a heading that is not the first thing in the document. Without the trailing
+// line a page of paragraphs is one wall of text; without the leading one a heading sits
+// against the paragraph above it and reads as part of it.
+function _block_height(UiCore* c, State* d, size_t index, i32 width) -> i32 {
+    i32 gap = c.cellH;
+    size_t pushed = _push_look(c, d, index);
+    i32 h = gap;
+    switch (d.blocks[index]) {
+        case Block::Prose(pb): {
+            h += text_height_hung(c, _prose_spans(d, index, &pb),
+                                  _prose_box(c, d, index, Rect(0, 0, width, 0)).w,
+                                  pb.hangs);
+        }
+        case Block::Table(tb): {
+            h += _table_layout(c, &tb, width).height;
+        }
+        case Block::Code(cb): {
+            string[] lines = code_lines(cb.text);
+            for 0..len(lines) : i {
+                h += text_height(c, _code_line_spans(&cb, lines, i), TEXT_NO_WRAP);
+            }
+        }
+        case Block::Heading(text): {
+            if (index != size_t(0)) { h += gap; }
+            h += text_height(c, _heading_spans(text), width);
+        }
+    }
+    if (pushed > 0) { ctx_pop(c, pushed); }
+    return h;
+}
+
+// The widest line of a code block in px; 0 for anything else.
+function _block_code_width(UiCore* c, State* d, size_t index) -> i32 {
+    i32 widest = 0;
+    size_t pushed = _push_look(c, d, index);
+    switch (d.blocks[index]) {
+        case Block::Code(cb): {
+            string[] lines = code_lines(cb.text);
+            for 0..len(lines) : i {
+                i32 w = i32(text_width(c, _code_line_spans(&cb, lines, i)) + 0.5);
+                if (w > widest) { widest = w; }
+            }
+            // The gutter is part of the block's width, so the scroll range covers the code.
+            widest += _gutter_w(c, &cb);
+        }
+        case Block::Table(tb): {
+            // Its natural width, so the content column widens for it as it does for code.
+            i32[] natural;
+            widest = _table_natural(c, &tb, &natural);
+        }
+        default: { }
+    }
+    if (pushed > 0) { ctx_pop(c, pushed); }
+    return widest;
+}
+
+// Recompute what moved -- code widths, then the content column, then the offset table --
+// and put the reader back where they were if the layout reflowed. Returns the content
+// column, since that is what the table was measured at.
+function ensure_measured(UiCore* c, State* d, Rect pane) -> Rect {
+    // THE TYPE MOVED: a font size or a style table change re-lays-out every line without
+    // touching the content, so it invalidates like a structural change.
+    bool typeMoved = d.measuredFont != c.fontPx || d.measuredStyles != c.styles.rev;
+    bool contentMoved = d.measuredRev != d.rev;
+    // THE INCREMENTAL CASE: exactly one block changed in place, over tables that are
+    // still the right length. Every clause is load-bearing. `!dirtyAll` because a block
+    // was added or removed otherwise, and then the tables are the wrong shape. The
+    // length check because a cleared document leaves `dirtyBlock` naming an index into
+    // a table that no longer exists. `!typeMoved` because then EVERY block moved.
+    bool oneBlock = !d.dirtyAll && !typeMoved && d.dirtyBlock >= 0
+                    && size_t(d.dirtyBlock) < d.blocks.len()
+                    && d.widths.len() == d.blocks.len();
+
+    if (typeMoved || contentMoved) {
+        if (oneBlock) {
+            size_t bi = d.dirtyBlock;
+            d.widths[bi] = _block_code_width(c, d, bi);
+        } else {
+            d.widths.clear();
+            for 0..len(d.blocks) : bi { d.widths.push(_block_code_width(c, d, bi)); }
+        }
+        d.codeW = 0;
+        d.columnW = 0;
+        for d.widths : wp, bi {
+            i32 w = wp;
+            if (w > d.columnW) { d.columnW = w; }
+            if (d.blocks[bi].tag != Block::Table && w > d.codeW) { d.codeW = w; }
+        }
+    }
+
+    Rect cr = content_rect(c, d, pane);
+    i32 width = cr.w < 1 ? 1 : cr.w;
+    if (d.measuredW == width && !contentMoved && !typeMoved) { return cr; }
+    // A REFLOW, specifically -- the same content laid out again at another width or in
+    // other type. A first measurement has no previous position to restore, and a
+    // content change already reset the anchor if it needed to.
+    bool reflow = d.measuredW > 0 && (d.measuredW != width || typeMoved) && !contentMoved;
+
+    // Then only that block needs measuring -- which for prose means a rewrap, the
+    // expensive part -- and everything below it shifts by the delta. Not across a width
+    // change, which moves EVERY height.
+    if (oneBlock && d.measuredW == width && d.heights.len() == d.blocks.len()
+        && d.tops.len() == d.blocks.len()) {
+        size_t bi = d.dirtyBlock;
+        i32 h = _block_height(c, d, bi, width);
+        i32 delta = h - d.heights[bi];
+        if (delta != 0) {
+            d.heights[bi] = h;
+            // The offsets BELOW move; the ones above and the block's own top do not.
+            for (size_t k = bi + 1; k < d.tops.len(); ++k) {
+                d.tops[k] = d.tops[k] + delta;
+            }
+            d.contentH = d.contentH + delta;
+        }
+        d.measuredRev = d.rev;
+        d.dirtyBlock = -1;
+        // No `restore_anchor`: the reader is where they were, and the content above
+        // them did not move. That is the whole point of the block being the last one.
+        return cr;
+    }
+
+    d.heights.clear();
+    d.tops.clear();
+    i32 y = 0;
+    for 0..len(d.blocks) : bi {
+        i32 h = _block_height(c, d, bi, width);
+        d.heights.push(h);
+        d.tops.push(y);
+        y += h;
+    }
+    d.contentH = y;
+    d.measuredW = width;
+    d.measuredRev = d.rev;
+    d.measuredFont = c.fontPx;
+    d.measuredStyles = c.styles.rev;
+    d.dirtyBlock = -1;
+    d.dirtyAll = false;
+
+    if (reflow) { restore_anchor(d); }
+    return cr;
+}
+
+// You can only scroll by the pixels that do not fit.
+export function max_scroll(State* d) -> i32 {
+    i32 visible = d.viewH;
+    if (visible < 1) { visible = 1; }
+    i32 m = d.contentH - visible;
+    if (m < 0) { m = 0; }
+    return m;
+}
+
+function clamp_scroll(State* d) -> void {
+    i32 m = max_scroll(d);
+    if (d.scroll > m) { d.scroll = m; }
+    if (d.scroll < 0) { d.scroll = 0; }
+}
+
+// The first block whose bottom is below the scroll line. Binary search over
+// `tops`, so entering the viewport is O(log n) rather than a walk from block 0.
+export function first_visible(State* d, i32 scrollY) -> size_t {
+    size_t lo = 0;
+    size_t hi = d.tops.len();
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (d.tops[mid] + d.heights[mid] <= scrollY) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+// Record where the reader is, as a block and a fraction into it. Called at
+// the END of paint, from the scroll that was actually drawn -- so a scroll made
+// by a keystroke is captured before any reflow can happen to it, which is the
+// ordering the whole scheme depends on.
+function capture_anchor(State* d) -> void {
+    if (d.tops.len() == 0) { d.anchorBlock = 0; d.anchorFrac = 0.0; return; }
+    size_t b = first_visible(d, d.scroll);
+    if (b >= d.tops.len()) { b = d.tops.len() - 1; }
+    i32 into = d.scroll - d.tops[b];
+    i32 h = d.heights[b];
+    d.anchorBlock = i32(b);
+    d.anchorFrac = h > 0 ? double(into) / double(h) : 0.0;
+}
+
+// ...and put them back, against the offsets just recomputed at the new width.
+function restore_anchor(State* d) -> void {
+    if (d.tops.len() == 0) { return; }
+    size_t b = d.anchorBlock;
+    if (b >= d.tops.len()) { b = d.tops.len() - 1; }
+    d.scroll = d.tops[b] + i32(double(d.heights[b]) * d.anchorFrac + 0.5);
+}
+
+// The contract's measure: how tall is this document at this width. A `doc` given a
+// CONTENT basis therefore lays out to its whole content, which is the honest answer --
+// it is normally a flex child instead, and scrolls. No width of its own: prose wraps to
+// the one it is given.
+export function measure(UiCore* c, State* d, Rect r) -> Extent {
+    ensure_measured(c, d, r);
+    return Extent(0, d.contentH);
+}
+
+// --- paint -----------------------------------------------------------------
+
+// The style name to paint block `index` with, falling back to the widget's own
+// default. A FALLBACK rather than a loud failure, deliberately, and it is the one
+// place in this kit where that is right: an unset look is the state most callers are
+// in, so it means "you did not ask", not "you named something that does not exist".
+// The loud unmapped-class rule is about a name nobody defined, which `style_resolve`
+// still seeds from the root.
+function _look_style(State* d, size_t index) -> string {
+    if (index < d.looks.len() && d.looks[index].styleName.len() > 0) {
+        return d.looks[index].styleName;
+    }
+    return "default";
+}
+
+// A BAND behind a prose block whose look has a background of its own -- one that differs from
+// what `default` resolves to here, so a role that only inherits the ground (or the streaming
+// wash) gets none. How a person's own turn is marked: a block, not a label. Asked with the
+// block's look pushed, as measure, paint and the hit test all are.
+function _banded(UiCore* c, State* d, size_t index) -> bool {
+    return style_of(c, _look_style(d, index)).bg != style_of(c, "default").bg;
+}
+
+// Where a prose block's text goes in column `col`: the column, or a character in from each
+// side when it is banded, so the text does not touch the band's edge. ONE answer for measure,
+// paint and the hit test, or a click would land a character off what is drawn.
+function _prose_box(UiCore* c, State* d, size_t index, Rect col) -> Rect {
+    i32 inset = _banded(c, d, index) ? c.cellW : i32(0);
+    i32 w = col.w - inset * 2;
+    if (w < 1) { w = 1; }
+    return Rect(col.x + inset, col.y, prose_width(c, w), col.h);
+}
+
+// The band: across the column, a third of a line above and below the text, inside the blank
+// line every block already ends with; its corners are the style's.
+function _paint_band(UiCore* c, State* d, size_t index, Rect col, Rect view, i32 top) -> void {
+    if (!_banded(c, d, index)) { return; }
+    ResolvedStyle look = style_of(c, _look_style(d, index));
+    i32 padY = c.cellH / 3;
+    i32 textH = d.heights[index] - c.cellH;
+    i32 y0 = top - padY > view.y ? top - padY : view.y;
+    i32 y1 = top + textH + padY < view.y + view.h ? top + textH + padY : view.y + view.h;
+    if (col.w > 0 && y1 > y0) {
+        decor_fill(&c.decor, Rect(col.x, y0, col.w, y1 - y0), look.bg, 0, look.cornerRadius.tl);
+    }
+}
+
+// One block at `top` (px, in pane coordinates), which may be above or below the
+// viewport -- a block straddling either edge emits the lines that land inside `view`
+// and drops the rest, which is what lets the viewport start mid-paragraph. `col` is the
+// content column the block is laid out in.
+//
+// Colours are resolved from style NAMES as the block paints; `style_of` memoises for
+// the current context set, so the second block onward is a short scan.
+function draw_block(UiCore* c, State* d, size_t index, Rect col, Rect view, i32 top) -> void {
+    Rect clip = Rect(col.x, view.y, col.w, view.h);
+    switch (d.blocks[index]) {
+        case Block::Prose(pb): {
+            // THE BLOCK'S OWN STYLE, resolved rather than chosen here: the caller
+            // supplied a NAME and the pack decides what it looks like, against the
+            // context this block's paint pushed -- so a `role@run-active` qualifier
+            // takes effect with nothing in this function knowing why. Its BACKGROUND
+            // comes from the style too, which is what lets a context dress an arriving
+            // message as a wash instead of recolouring its text -- the channel split
+            // `diff` settled: state on the background, content on the foreground.
+            _paint_band(c, d, index, col, view, top);
+            paint_selection(c, d, index, col, view, top);
+            Rect box = _prose_box(c, d, index, col);
+            put_text_in_hung(c, Rect(box.x, clip.y, box.w, clip.h), top,
+                             _prose_spans(d, index, &pb), box.w,
+                             pb.hangs, 0.0, COLOR_DEFAULT);
+        }
+        case Block::Code(cb): {
+            // A CARD, one elevation up, which is how editors mark code inside
+            // prose -- a fill rather than a colour on the text, so the
+            // code keeps the same foreground as everything else and stays as readable
+            // as the paragraph above it.
+            //
+            // THE CARD SPANS THE COLUMN WHATEVER THE SCROLL, because the card is the
+            // block's extent and not the text's: filling only as far as the visible
+            // text would make the elevation shrink and grow as the reader scrolls.
+            // Clipped to the viewport like the text, so a card entering at the top
+            // does not paint over the pane above it.
+            u32 codeBg = style_of(c, "panel").bg;
+            string[] lines = code_lines(cb.text);
+            i32 cardH = d.heights[index] - c.cellH;
+            i32 y0 = top > view.y ? top : view.y;
+            i32 y1 = top + cardH < view.y + view.h ? top + cardH : view.y + view.h;
+            if (y1 > y0) { decor_bg(&c.decor, Rect(col.x, y0, col.w, y1 - y0), codeBg); }
+            paint_selection(c, d, index, col, view, top);
+            // THE SCROLL IS A SHIFT, and every line takes the same one: `scrollX` is
+            // clamped against the widest line in the document, so the lines stay aligned
+            // as they move. The card's colour is every run's background, so a token
+            // class carrying its own cannot punch a hole in it.
+            // A DIFF'S LINES ARE BANDED across the column, under their text, and the band is
+            // the text's background, so a token style cannot punch a hole in it.
+            // THE GUTTER (a diff's line numbers) is fixed at the column's left; the code scrolls
+            // to the right of it, clipped there so it never runs under a number.
+            i32 g = _gutter_w(c, &cb);
+            Rect textClip = Rect(clip.x + g, clip.y, clip.w - g, clip.h);
+            i32 y = top;
+            for 0..len(lines) : i {
+                Span[] spans = _code_line_spans(&cb, lines, i);
+                u32 bg = codeBg;
+                if (i < cb.lineKind.len()) {
+                    string band = unidiff.band_style(cb.lineKind[i]);
+                    if (band.len() > 0) {
+                        bg = style_of(c, band).bg;
+                        i32 h = text_height(c, spans, TEXT_NO_WRAP);
+                        i32 b0 = y > view.y ? y : view.y;
+                        i32 b1 = y + h < view.y + view.h ? y + h : view.y + view.h;
+                        if (b1 > b0) { decor_bg(&c.decor, Rect(col.x, b0, col.w, b1 - b0), bg); }
+                    }
+                }
+                if (g > 0 && i < cb.lineNo.len() && cb.lineNo[i] > 0) {
+                    // Right-aligned, a column of air before the code.
+                    string num;
+                    num << cb.lineNo[i];
+                    i32 cols = g / (c.cellW < 1 ? i32(1) : c.cellW) - 1;
+                    string padded;
+                    for 0..cols - i32(num.len()) : k { padded << ' '; }
+                    padded << num;
+                    Span[] mark;
+                    mark.push(Span(padded, "muted"));
+                    put_text_in(c, Rect(clip.x, clip.y, g, clip.h), y, mark, TEXT_NO_WRAP, 0.0, bg);
+                }
+                y += put_text_in(c, textClip, y, spans, TEXT_NO_WRAP, d.scrollX, bg);
+            }
+        }
+        case Block::Table(tb): {
+            // The rules first -- the box, a line between columns, one under the header -- then
+            // the selection, then each cell's text in its column.
+            TableLayout L = _table_layout(c, &tb, col.w);
+            u32 rule = style_of(c, "md.table").fg;
+            _fill_in_view(c, Rect(col.x, top, L.width, TABLE_RULE), view, rule);
+            _fill_in_view(c, Rect(col.x, top + L.height - TABLE_RULE, L.width, TABLE_RULE), view, rule);
+            for 0..tb.cols : ci {
+                i32 x = col.x + L.colX[ci] - L.pad - TABLE_RULE;
+                _fill_in_view(c, Rect(x, top, TABLE_RULE, L.height), view, rule);
+            }
+            _fill_in_view(c, Rect(col.x + L.width - TABLE_RULE, top, TABLE_RULE, L.height), view, rule);
+            if (L.rowY.len() > 1) {
+                i32 y = top + L.rowY[0] + L.rowH[0] + L.padV;
+                _fill_in_view(c, Rect(col.x, y, L.width, TABLE_RULE), view, rule);
+            }
+            paint_selection(c, d, index, col, view, top);
+            size_t cells = tb.cellStart.len() - 1;
+            for 0..cells : k {
+                size_t ci = k % tb.cols;
+                i32 x = col.x + L.colX[ci] + _cell_offset(c, &tb, &L, k);
+                put_text_in(c, Rect(x, clip.y, L.colW[ci], clip.h), top + L.rowY[k / tb.cols],
+                            _cell_spans(&tb, k), L.colW[ci], 0.0, COLOR_DEFAULT);
+            }
+        }
+        case Block::Heading(text): {
+            // The leading blank line is part of the heading's measured height, so the
+            // text sits BELOW it -- otherwise the air would land under the heading
+            // instead of above it, which is the wrong side.
+            i32 y = index == size_t(0) ? top : top + c.cellH;
+            paint_selection(c, d, index, col, view, top);
+            put_text_in(c, clip, y, _heading_spans(text), col.w, 0.0, COLOR_DEFAULT);
+        }
+    }
+}
+
+// --- selection ---------------------------------------------------------------------
+
+// The text a block holds, which is what a selection copies out of it.
+export function block_text(State* d, size_t i) -> string {
+    switch (d.blocks[i]) {
+        case Block::Prose(pb): { return pb.text; }
+        case Block::Table(tb): { return tb.text; }
+        case Block::Code(cb): { return cb.text; }
+        case Block::Heading(text): { return text; }
+    }
+    return "";
+}
+
+// One laid-out line of a block, where it was painted and where its text starts.
+struct HitLine {
+    i32 y0;
+    i32 y1;
+    i32 x0;
+    i32[] runStart;     // per run: byte offset of its text in the block's text
+    i32 end;            // byte offset just past the line's last run
+    LaidLine line;
+};
+
+function hit_lines(LaidLine[] laid, string text, i32 x0, i32 top, i32* pos, HitLine[]* out) -> i32 {
+    i32 y = top;
+    for laid : ln {
+        HitLine h;
+        h.y0 = y;
+        y += ln.height;
+        h.y1 = y;
+        h.x0 = x0;
+        h.line = ln;
+        for ln.runs : run {
+            size_t at = find(text, run.text, size_t(*pos));
+            i32 s = at == NPOS ? *pos : i32(at);
+            h.runStart.push(s);
+            *pos = s + i32(run.text.len());
+        }
+        h.end = *pos;
+        out.push(h);
+    }
+    return y;
+}
+
+// The lines of block `bi` as painted at `top` in content column `col`: the same layout
+// `draw_block` uses, so a hit lands on what is drawn.
+function block_lines(UiCore* c, State* d, size_t bi, Rect col, i32 top) -> HitLine[] {
+    HitLine[] out;
+    size_t pushed = _push_look(c, d, bi);
+    switch (d.blocks[bi]) {
+        case Block::Prose(pb): {
+            i32 pos = 0;
+            Rect box = _prose_box(c, d, bi, col);
+            hit_lines(wrap_spans_hung(c, _prose_spans(d, bi, &pb), box.w, pb.hangs),
+                      pb.text, box.x, top, &pos, &out);
+        }
+        case Block::Table(tb): {
+            // A line per wrapped line of each cell, at the cell's place, its offsets into the
+            // table's copy text -- so lines share a row's band, and `hit` takes the one under x.
+            TableLayout L = _table_layout(c, &tb, col.w);
+            size_t cells = tb.cellStart.len() - 1;
+            for 0..cells : k {
+                size_t ci = k % tb.cols;
+                i32 pos = _cell_text_at(&tb, k);
+                hit_lines(wrap_spans(c, _cell_spans(&tb, k), L.colW[ci]), tb.text,
+                          col.x + L.colX[ci] + _cell_offset(c, &tb, &L, k), top + L.rowY[k / tb.cols],
+                          &pos, &out);
+            }
+        }
+        case Block::Heading(text): {
+            i32 pos = 0;
+            i32 y = bi == size_t(0) ? top : top + c.cellH;
+            hit_lines(wrap_spans(c, _heading_spans(text), col.w), text, col.x, y, &pos, &out);
+        }
+        case Block::Code(cb): {
+            string[] lines = code_lines(cb.text);
+            i32 y = top;
+            i32 lineStart = 0;
+            // The code starts past the gutter, as `draw_block` paints it.
+            i32 x0 = col.x + _gutter_w(c, &cb) - d.scrollX;
+            for 0..len(lines) : i {
+                i32 pos = lineStart;
+                y = hit_lines(wrap_spans(c, _code_line_spans(&cb, lines, i), TEXT_NO_WRAP),
+                              cb.text, x0, y, &pos, &out);
+                lineStart += i32(lines[i].len()) + 1;
+            }
+        }
+    }
+    if (pushed > 0) { ctx_pop(c, pushed); }
+    return out;
+}
+
+// The byte offset under pixel x on line `h`: before a glyph's middle is before the glyph.
+function offset_at_x(UiCore* c, HitLine* h, i32 x) -> i32 {
+    if (h.line.runs.len() == 0) { return h.end; }
+    for 0..len(h.line.runs) : ri {
+        LaidRun* run = &h.line.runs[ri];
+        double px = double(h.x0) + run.x;
+        if (double(x) < px) { return h.runStart[ri]; }
+        size_t i = 0;
+        while (i < run.text.len()) {
+            size_t was = i;
+            u32 cp = next_codepoint(run.text, &i);
+            double adv = text_advance(c, run.face, run.bold, cp);
+            if (double(x) < px + adv / 2.0) { return h.runStart[ri] + i32(was); }
+            px += adv;
+        }
+    }
+    return h.end;
+}
+
+// The pixel x of byte offset `at` on line `h`.
+function x_at_offset(UiCore* c, HitLine* h, i32 at) -> i32 {
+    double x = h.x0;
+    for 0..len(h.line.runs) : ri {
+        LaidRun* run = &h.line.runs[ri];
+        double px = double(h.x0) + run.x;
+        i32 s = h.runStart[ri];
+        if (at <= s) { return i32(px); }
+        size_t i = 0;
+        while (i < run.text.len() && s + i32(i) < at) {
+            u32 cp = next_codepoint(run.text, &i);
+            px += text_advance(c, run.face, run.bold, cp);
+        }
+        x = px;
+        if (s + i32(run.text.len()) >= at) { return i32(px); }
+    }
+    return i32(x);
+}
+
+// The (block, offset) under a point of pane `r`; false for an empty document.
+function hit(UiCore* c, State* d, Rect r, i32 x, i32 y, i32* block, i32* at) -> bool {
+    if (d.blocks.len() == 0 || d.tops.len() != d.blocks.len()) { return false; }
+    Rect cr = content_rect(c, d, r);
+    i32 yDoc = d.scroll + (y - r.y);
+    if (yDoc < 0) {
+        *block = 0;
+        *at = 0;
+        return true;
+    }
+    size_t bi = first_visible(d, yDoc);
+    if (bi >= d.blocks.len()) {
+        *block = i32(d.blocks.len()) - 1;
+        *at = i32(block_text(d, *block).len());
+        return true;
+    }
+    *block = i32(bi);
+    HitLine[] lines = block_lines(c, d, bi, cr, r.y + d.tops[bi] - d.scroll);
+    if (lines.len() == 0) {
+        *at = 0;
+        return true;
+    }
+    if (y < lines[0].y0) {
+        *at = lines[0].runStart.len() > 0 ? lines[0].runStart[0] : 0;
+        return true;
+    }
+    // In the band of the pointer's row, the line under its x: a table's cells share a band. With
+    // none under x, the band's first line; between bands, the first line still below the pointer.
+    HitLine* inBand = null;
+    for lines : h {
+        if (y >= h.y0 && y < h.y1) {
+            if (inBand ==@ null) { inBand =@ h; }
+            if (x >= h.x0 && x <= h.x0 + i32(h.line.width + 0.5)) {
+                inBand =@ h;
+                break;
+            }
+        }
+    }
+    if (inBand !=@ null) {
+        *at = offset_at_x(c, inBand, x);
+        return true;
+    }
+    for lines : h {
+        if (y < h.y1) {
+            *at = offset_at_x(c, h, x);
+            return true;
+        }
+    }
+    *at = lines[lines.len() - 1].end;
+    return true;
+}
+
+export function clear_selection(State* d) -> void {
+    d.selAnchorBlock = 0;
+    d.selAnchorAt = 0;
+    d.selFocusBlock = 0;
+    d.selFocusAt = 0;
+}
+
+export function has_selection(State* d) -> bool {
+    return d.selAnchorBlock != d.selFocusBlock || d.selAnchorAt != d.selFocusAt;
+}
+
+// The selection in reading order: (b0, a0) up to (b1, a1).
+function sel_bounds(State* d, i32* b0, i32* a0, i32* b1, i32* a1) -> void {
+    bool forward = d.selAnchorBlock < d.selFocusBlock
+                   || (d.selAnchorBlock == d.selFocusBlock && d.selAnchorAt <= d.selFocusAt);
+    *b0 = forward ? d.selAnchorBlock : d.selFocusBlock;
+    *a0 = forward ? d.selAnchorAt : d.selFocusAt;
+    *b1 = forward ? d.selFocusBlock : d.selAnchorBlock;
+    *a1 = forward ? d.selFocusAt : d.selAnchorAt;
+}
+
+// The selected text, blocks joined by a blank line; '' when nothing is selected.
+export function selection_text(State* d) -> string {
+    string out;
+    if (!has_selection(d)) { return out; }
+    i32 b0 = 0;
+    i32 a0 = 0;
+    i32 b1 = 0;
+    i32 a1 = 0;
+    sel_bounds(d, &b0, &a0, &b1, &a1);
+    for (i32 b = b0; b <= b1 && b < i32(d.blocks.len()); ++b) {
+        string text = block_text(d, b);
+        i32 s = b == b0 ? a0 : 0;
+        i32 e = b == b1 ? a1 : i32(text.len());
+        if (e > i32(text.len())) { e = i32(text.len()); }
+        if (s > e) { s = e; }
+        if (b > b0) { out << "\n\n"; }
+        out << substr(text, s, size_t(e - s));
+    }
+    return out;
+}
+
+// The selection's fill on block `bi`, under its text and inside `view`.
+function paint_selection(UiCore* c, State* d, size_t bi, Rect col, Rect view, i32 top) -> void {
+    if (!has_selection(d)) { return; }
+    i32 b0 = 0;
+    i32 a0 = 0;
+    i32 b1 = 0;
+    i32 a1 = 0;
+    sel_bounds(d, &b0, &a0, &b1, &a1);
+    if (i32(bi) < b0 || i32(bi) > b1) { return; }
+    i32 s = i32(bi) == b0 ? a0 : 0;
+    i32 e = i32(bi) == b1 ? a1 : i32(block_text(d, bi).len()) + 1;
+    u32 bg = style_of(c, "selection").bg;
+    for block_lines(c, d, bi, col, top) : h {
+        i32 lineStart = h.runStart.len() > 0 ? h.runStart[0] : h.end;
+        if (e <= lineStart || s > h.end) { continue; }
+        i32 xs = x_at_offset(c, h, s > lineStart ? s : lineStart);
+        // A selection running past the line's end takes a space's width more, so a selected
+        // newline and an empty line show.
+        i32 xe = e > h.end ? x_at_offset(c, h, h.end) + c.cellW : x_at_offset(c, h, e);
+        i32 y0 = h.y0 > view.y ? h.y0 : view.y;
+        i32 y1 = h.y1 < view.y + view.h ? h.y1 : view.y + view.h;
+        if (y1 > y0 && xe > xs) { decor_fill(&c.decor, Rect(xs, y0, xe - xs, y1 - y0), bg, 0, 0); }
+    }
+}
+
+// The two scrollbars, by the geometry `paint` draws them with: true when the press (or, with
+// `dragging`, the move) was on one, and then the document has scrolled.
+function _scrollbars(State* d, Rect r, i32 x, i32 y, bool dragging) -> bool {
+    int top = d.scroll;
+    Rect vbar = scrollbar_strip(r, d.charW, AXIS_VERTICAL);
+    bool v = dragging
+           ? scroll_drag(&d.vbar, vbar, d.contentH, r.h, &top, x, y, AXIS_VERTICAL)
+           : scroll_press(&d.vbar, vbar, d.contentH, r.h, &top, x, y, AXIS_VERTICAL);
+    if (v) {
+        d.scroll = top;
+        clamp_scroll(d);
+        _restick(d);
+        return true;
+    }
+    int left = d.scrollX;
+    Rect hbar = scrollbar_strip(r, d.lineH, AXIS_HORIZONTAL);
+    bool h = dragging
+           ? scroll_drag(&d.hbar, hbar, d.codeW, d.viewW, &left, x, y, AXIS_HORIZONTAL)
+           : scroll_press(&d.hbar, hbar, d.codeW, d.viewW, &left, x, y, AXIS_HORIZONTAL);
+    if (h) { d.scrollX = left; }
+    return h;
+}
+
+// A press on a scrollbar scrolls; anywhere else it starts a selection where it lands, and a
+// press without a drag selects nothing.
+export function mouse_press(State* d, Rect r, i32 x, i32 y) -> WidgetCmd {
+    if (d.core ==@ null) { return cmd_ignore(); }
+    if (_scrollbars(d, r, x, y, false)) { return cmd_consumed(); }
+    i32 b = 0;
+    i32 at = 0;
+    if (!hit(d.core, d, r, x, y, &b, &at)) { return cmd_ignore(); }
+    d.selAnchorBlock = b;
+    d.selAnchorAt = at;
+    d.selFocusBlock = b;
+    d.selFocusAt = at;
+    return cmd_consumed();
+}
+
+// A held scrollbar follows the pointer. Otherwise the drag moves the selection's focus, and
+// past the top or bottom edge the document scrolls under it.
+export function mouse_drag(State* d, Rect r, i32 x, i32 y) -> WidgetCmd {
+    if (d.core ==@ null) { return cmd_ignore(); }
+    if (d.vbar.active || d.hbar.active) {
+        _scrollbars(d, r, x, y, true);
+        return cmd_consumed();
+    }
+    if (y < r.y) {
+        d.scroll -= _line_step(d);
+        d.stuck = false;
+    }
+    if (y >= r.y + r.h) { d.scroll += _line_step(d); }
+    clamp_scroll(d);
+    i32 b = 0;
+    i32 at = 0;
+    if (!hit(d.core, d, r, x, y, &b, &at)) { return cmd_ignore(); }
+    d.selFocusBlock = b;
+    d.selFocusAt = at;
+    return cmd_consumed();
+}
+
+export function paint(UiCore* c, State* d, Rect r, bool focused) -> void {
+    d.core =@ c;
+    d.lineH = c.cellH < 1 ? i32(1) : c.cellH;
+    d.charW = c.cellW < 1 ? i32(1) : c.cellW;
+    // Measured HERE, against the rect being painted, so the wrap the reader sees is the
+    // wrap that was counted. A resize reaches this widget as a different `r` and nothing
+    // else -- there is no resize notification to miss.
+    //
+    // THE CONTENT COLUMN, not the pane, from here down: it is what the document wraps
+    // to, what it draws into and what the horizontal scroll is clamped against. The
+    // SCROLLBARS stay on the pane rect below -- they are chrome on the pane's edge, and
+    // an instrument that drifted inward with the text would be harder to hit.
+    Rect cr = ensure_measured(c, d, r);
+    d.viewH = r.h;
+    d.viewW = cr.w;
+    // A pane that got wider can leave the code scrolled further right than there is now
+    // anything to see, with no key pressed -- the same reason the vertical scroll is
+    // clamped here and not only on input.
+    i32 mxNow = max_scroll_x(d, cr.w);
+    if (d.scrollX > mxNow) { d.scrollX = mxNow; }
+    if (d.scrollX < 0) { d.scrollX = 0; }
+    // AFTER the measurement and the viewport, which are what the bottom is measured against:
+    // a row that just arrived, or a pane that just shrank, moves it.
+    if (d.stuck) { d.scroll = max_scroll(d); }
+    clamp_scroll(d);
+
+    if (r.w <= 0 || r.h <= 0) { return; }
+
+    // VIRTUALIZED: enter at the first block the viewport touches and stop at the first
+    // one past its bottom. A transcript of ten thousand paragraphs costs the same to
+    // draw as one of forty.
+    size_t first = first_visible(d, d.scroll);
+    for (size_t bi = first; bi < d.blocks.len(); ++bi) {
+        i32 top = r.y + d.tops[bi] - d.scroll;
+        if (top >= r.y + r.h) { break; }
+        size_t pushed = _push_look(c, d, bi);
+        draw_block(c, d, bi, cr, r, top);
+        if (pushed > 0) { ctx_pop(c, pushed); }
+    }
+
+    // THE SCROLLBARS AFTER THE TEXT, because the display list is the z-order: a bar is
+    // an instrument on top of the content, and one emitted first is drawn under it.
+    //
+    // The third caller of the shared scrollbar, and the second that has to convert:
+    // `paint_scrollbar` takes a log's scroll, counting back from the newest so 0 is the
+    // bottom, and a document counts forward from the top.
+    i32 total = d.contentH;
+    if (total > r.h) {
+        i32 m = max_scroll(d);
+        i32 fromBottom = m - d.scroll;
+        // One style for the instrument, as in logview, tree and palette.
+        ResolvedStyle sb = style_of(c, "scrollbar");
+        paint_scrollbar(&c.decor, scrollbar_strip(r, d.charW, AXIS_VERTICAL),
+                        sb.fg, total, r.h, fromBottom,
+                        sb.outlineWidth.top, AXIS_VERTICAL);
+    }
+
+    // THE HORIZONTAL BAR, along the bottom and only when code overflows. Same decor as
+    // the vertical one with the axis flipped, and the same conversion every non-log
+    // caller makes: `paint_scrollbar` counts from the far end.
+    i32 mx = max_scroll_x(d, cr.w);
+    if (mx > 0) {
+        // The SAME style as the vertical bar: one scrollbar look, two axes.
+        ResolvedStyle hsb = style_of(c, "scrollbar");
+        paint_scrollbar(&c.decor, scrollbar_strip(r, d.lineH, AXIS_HORIZONTAL),
+                        hsb.fg, d.codeW, cr.w,
+                        int(mx - d.scrollX), hsb.outlineWidth.top, AXIS_HORIZONTAL);
+    }
+
+    capture_anchor(d);
+}
+
+// --- input -----------------------------------------------------------------
+
+// A line and a character, in px: the steps input moves by. At least one pixel, so a
+// key pressed before the first paint still moves in the right direction.
+function _line_step(State* d) -> i32 { return d.lineH < 1 ? i32(1) : d.lineH; }
+function _char_step(State* d) -> i32 { return d.charW < 1 ? i32(1) : d.charW; }
+
+// THE PREVIOUS OR NEXT BLOCK WITH LOOK `styleName` brought to the top of the view (`dir` < 0
+// up, > 0 down), with its band's padding showing above it; past the last one going down, the
+// bottom. False when there is nowhere to go. Measured as last painted, as the keys are.
+//
+// Targets are where the scroll would come to rest, clamped: a block within the last screen
+// cannot reach the top, so going up from the bottom passes over the ones already in view.
+export function scroll_to_look(State* d, string styleName, int dir) -> bool {
+    i32 m = max_scroll(d);
+    i32 pad = d.lineH / 3;
+    i32 best = -1;
+    for 0..d.blocks.len() : b {
+        if (b >= d.looks.len() || d.looks[b].styleName != styleName || b >= d.tops.len()) {
+            continue;
+        }
+        i32 at = d.tops[b] - pad;
+        if (at < 0) { at = 0; }
+        if (at > m) { at = m; }
+        if (dir < 0 && at < d.scroll && (best < 0 || at > best)) { best = at; }
+        if (dir > 0 && at > d.scroll && (best < 0 || at < best)) { best = at; }
+    }
+    if (best < 0 && dir > 0 && d.scroll < m) { best = m; }
+    if (best < 0) { return false; }
+    d.scroll = best;
+    _restick(d);
+    return true;
+}
+
+export function key(State* d, KeyEvent k) -> WidgetCmd {
+    // ALT IS NOT A SCROLL KEY: Alt+Up/Down are the app's (the shell's step between a
+    // person's turns), so they pass through rather than moving a line.
+    if ((k.mods & MOD_ALT) != u8(0)) { return cmd_ignore(); }
+    i32 line = _line_step(d);
+    // A page is the viewport less one line, so the line that was at the bottom is at
+    // the top after the jump and the reader keeps their place.
+    i32 page = d.viewH > line ? d.viewH - line : line;
+    i32 m = max_scroll(d);
+    bool used = false;
+    if (k.code == KeyCode::Up())            { d.scroll -= line; used = true; }
+    else if (k.code == KeyCode::Down())     { d.scroll += line; used = true; }
+    else if (k.code == KeyCode::PageUp())   { d.scroll -= page; used = true; }
+    else if (k.code == KeyCode::PageDown()) { d.scroll += page; used = true; }
+    // Home is the top and End is the bottom, the way they read. Worth saying
+    // because logview's are the other way round -- there `scroll` counts back
+    // from the newest line, so its Home is `max_scroll`. Same keys, opposite
+    // arithmetic, because the two widgets anchor at opposite ends.
+    else if (k.code == KeyCode::Home())     { d.scroll = 0;     used = true; }
+    else if (k.code == KeyCode::End())      { d.scroll = m;     used = true; }
+    // LEFT AND RIGHT MOVE THE CODE, and they are IGNORED when nothing overflows
+    // rather than consumed-and-clamped. A document of prose has no horizontal
+    // axis, so swallowing the key there would make Left do nothing visible while
+    // still denying it to whatever binding the app has -- the widget claiming an
+    // axis it does not have.
+    //
+    // Measured against the LAST PAINTED width: `viewW` is the content column, and like
+    // `viewH` it is only known once something has been drawn.
+    else if (k.code == KeyCode::Left() || k.code == KeyCode::Right()) {
+        i32 mx = max_scroll_x(d, d.viewW);
+        if (mx <= 0) { return cmd_ignore(); }
+        d.scrollX += k.code == KeyCode::Right() ? _char_step(d) : -_char_step(d);
+        if (d.scrollX < 0) { d.scrollX = 0; }
+        if (d.scrollX > mx) { d.scrollX = mx; }
+        return cmd_consumed();
+    }
+    if (d.scroll < 0) { d.scroll = 0; }
+    if (d.scroll > m) { d.scroll = m; }
+    if (used) { _restick(d); return cmd_consumed(); }
+    return cmd_ignore();
+}
+
+// A page of prose is a legitimate place for the cursor even when it all fits,
+// for the reason logview always holds focus: tying this to scrollability drops
+// the pane out of the Tab cycle and adds it back when a paragraph arrives.
+export function focusable(State* d) -> bool { return true; }
+
+// The narrower question, which drives the ring: is there anything to do here.
+export function interactive(UiCore* c, State* d, Rect r) -> bool {
+    return (d.contentH > r.h) || (d.scroll > 0);
+}
+
+// The horizontal twin, and the only widget in the kit that has anywhere to put it:
+// `doc` already scrolls sideways by Left/Right, so a two-finger slide is the same
+// motion by a different gesture rather than a new capability.
+//
+// CLAMPED AGAINST THE LAST PAINTED WIDTH, exactly as the Left/Right arms are:
+// `max_scroll_x` needs the column's width, and `viewW` is only known once something
+// has been drawn. A slide before the first paint therefore clamps to 0 and does
+// nothing, which is right, because there is no viewport to scroll within yet.
+export function wheel_x(State* d, int cols) -> WidgetCmd {
+    i32 mx = max_scroll_x(d, d.viewW);
+    if (mx <= 0) { return cmd_ignore(); }
+    i32 before = d.scrollX;
+    d.scrollX += i32(cols) * _char_step(d);
+    if (d.scrollX < 0) { d.scrollX = 0; }
+    if (d.scrollX > mx) { d.scrollX = mx; }
+    if (d.scrollX == before) { return cmd_ignore(); }
+    return cmd_consumed();
+}
+
+// POSITIVE IS AWAY FROM THE USER, which is back toward the TOP of a document -- so the
+// scroll, counted down from the top, goes DOWN. (logview's counts back from the bottom, so
+// there the same notch adds.)
+export function wheel(State* d, int lines) -> WidgetCmd {
+    i32 before = d.scroll;
+    d.scroll -= i32(lines) * _line_step(d);
+    i32 m = max_scroll(d);
+    if (d.scroll < 0) { d.scroll = 0; }
+    if (d.scroll > m) { d.scroll = m; }
+    if (d.scroll == before) { return cmd_ignore(); }
+    _restick(d);
+    return cmd_consumed();
+}
+
+export function contexts(State* d) -> string[] {
+    string[] out;
+    out.push(string("doc"));
+    return out;
+}
+
+export function label(State* d) -> string { return d.name; }
+
+export function set_name(State* d, string name) -> void { d.name = name; }
+
+// A leaf: neither `children` nor `arrange`, both defaulted by the generator.

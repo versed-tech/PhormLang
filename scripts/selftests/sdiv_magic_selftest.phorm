@@ -1,0 +1,86 @@
+// Signed 32-bit division and remainder by a constant through the magic reciprocal
+// (strength_reduce.cpp reduceSignedMagicDivides). Each `cdiv_*` / `crem_*` takes a
+// literal divisor, so it gets the multiply; `rdiv` / `rrem` take it as a parameter, so
+// they keep the idiv and are the reference. Divisors cover both signs of d, both signs
+// of the magic number (the add-back and subtract-back forms), a zero shift (3), and the
+// largest magnitude; operands cover both ends of the int range and the values beside
+// each multiple, where a rounding error would show.
+import testkit;
+
+#noinline function rdiv(int x, int d) -> int { return x / d; }
+#noinline function rrem(int x, int d) -> int { return x % d; }
+
+#noinline function cdiv_3(int x) -> int { return x / 3; }
+#noinline function cdiv_5(int x) -> int { return x / 5; }
+#noinline function cdiv_6(int x) -> int { return x / 6; }
+#noinline function cdiv_7(int x) -> int { return x / 7; }
+#noinline function cdiv_10(int x) -> int { return x / 10; }
+#noinline function cdiv_641(int x) -> int { return x / 641; }
+#noinline function cdiv_m3(int x) -> int { return x / -3; }
+#noinline function cdiv_m7(int x) -> int { return x / -7; }
+#noinline function cdiv_m10(int x) -> int { return x / -10; }
+#noinline function cdiv_big(int x) -> int { return x / 2147483647; }
+#noinline function cdiv_mbig(int x) -> int { return x / -2147483647; }
+#noinline function crem_3(int x) -> int { return x % 3; }
+#noinline function crem_7(int x) -> int { return x % 7; }
+#noinline function crem_10(int x) -> int { return x % 10; }
+#noinline function crem_m7(int x) -> int { return x % -7; }
+#noinline function crem_big(int x) -> int { return x % 2147483647; }
+
+function check(string name, int got, int want) -> int {
+    return eq_u64(name, i64(got), i64(want));
+}
+
+function main() -> int {
+    int[] xs;
+    push(xs, -2147483647 - 1);
+    push(xs, -2147483647);
+    push(xs, -1000000007);
+    push(xs, -642);
+    push(xs, -641);
+    push(xs, -640);
+    push(xs, -22);
+    push(xs, -21);
+    push(xs, -20);
+    push(xs, -7);
+    push(xs, -1);
+    push(xs, 0);
+    push(xs, 1);
+    push(xs, 6);
+    push(xs, 7);
+    push(xs, 8);
+    push(xs, 9);
+    push(xs, 10);
+    push(xs, 11);
+    push(xs, 640);
+    push(xs, 641);
+    push(xs, 642);
+    push(xs, 1000000007);
+    push(xs, 2147483646);
+    push(xs, 2147483647);
+    u32 s = 123456789;
+    for 0..64 : k {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        push(xs, int(s));
+    }
+    int fails = 0;
+    for xs : x {
+        fails += check(`{x}/3`, cdiv_3(x), rdiv(x, 3));
+        fails += check(`{x}/5`, cdiv_5(x), rdiv(x, 5));
+        fails += check(`{x}/6`, cdiv_6(x), rdiv(x, 6));
+        fails += check(`{x}/7`, cdiv_7(x), rdiv(x, 7));
+        fails += check(`{x}/10`, cdiv_10(x), rdiv(x, 10));
+        fails += check(`{x}/641`, cdiv_641(x), rdiv(x, 641));
+        fails += check(`{x}/-3`, cdiv_m3(x), rdiv(x, -3));
+        fails += check(`{x}/-7`, cdiv_m7(x), rdiv(x, -7));
+        fails += check(`{x}/-10`, cdiv_m10(x), rdiv(x, -10));
+        fails += check(`{x}/max`, cdiv_big(x), rdiv(x, 2147483647));
+        fails += check(`{x}/-max`, cdiv_mbig(x), rdiv(x, -2147483647));
+        fails += check(`{x}%3`, crem_3(x), rrem(x, 3));
+        fails += check(`{x}%7`, crem_7(x), rrem(x, 7));
+        fails += check(`{x}%10`, crem_10(x), rrem(x, 10));
+        fails += check(`{x}%-7`, crem_m7(x), rrem(x, -7));
+        fails += check(`{x}%max`, crem_big(x), rrem(x, 2147483647));
+    }
+    return fails;
+}

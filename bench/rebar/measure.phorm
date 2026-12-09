@@ -1,0 +1,68 @@
+// measure.phorm -- `rebar measure`, pinned the way the bench drivers pin.
+//
+//   phorm bench/rebar/measure.phorm --rebar DIR --out FILE.csv [--affinity HEX] -- <rebar measure args>
+//
+// Holds the pinned local-CPU lock and the clock pin for the whole run (pipeline's
+// powercfg_pin: no other run starts, turbo capped), and starts rebar on the cores of
+// `--affinity` -- the engine runners it starts inherit that affinity. The default is C,
+// cores 2 and 3: on one core alone rebar's own process and the engine it times share it,
+// and both engines time out at rebar's 10 s on a 200 ns benchmark.
+// The CSV goes to `--out`; read it with `rebar cmp`. Run from the repo root
+// (the lock script is tools/cpu_lock.ps1).
+import std;
+import fs;
+import process;
+import pipeline;
+
+function main(int argc, char** argv) -> int {
+    string rebar_dir;
+    string out_path;
+    string mask = "C";
+    string[] rest;
+    int i = 1;
+    while (i < argc) {
+        string a = string(argv[i]);
+        if (a == "--") {
+            for i + 1..argc : k { push(&rest, string(argv[k])); }
+            break;
+        }
+        if (i + 1 >= argc) {
+            print(`measure: {a} needs a value`);
+            return 2;
+        }
+        string v = string(argv[i + 1]);
+        if (a == "--rebar") {
+            rebar_dir = v;
+        } else if (a == "--out") {
+            out_path = v;
+        } else if (a == "--affinity") {
+            mask = v;
+        } else {
+            print(`measure: unknown option {a}`);
+            return 2;
+        }
+        i += 2;
+    }
+    if (empty(rebar_dir) || empty(out_path)) {
+        print("usage: measure.phorm --rebar DIR --out FILE.csv [--affinity HEX] -- <rebar measure args>");
+        return 2;
+    }
+    string[] cmd;
+    push(&cmd, join(rebar_dir, "target/release/rebar.exe"));
+    push(&cmd, string("measure"));
+    for rest : r { push(&cmd, *r); }
+    RunOpts opts = RunOpts();
+    opts.cwd = rebar_dir;
+    opts.affinity_mask = parse_hex_u64(mask);
+    string saved = powercfg_pin(parse_hex_u64(mask));
+    RunOutcome o = run_pinned_ex(cmd, opts);
+    powercfg_restore(saved);
+    if (!o.started) {
+        print("measure: rebar did not start");
+        return 1;
+    }
+    write_text(out_path, o.out);
+    if (!empty(o.err)) { print(o.err); }
+    print(`measure: rebar exited {o.exit_code}; {out_path} written (affinity {mask})`);
+    return o.exit_code;
+}

@@ -1,0 +1,232 @@
+// Self-test: the profile module (scripts/modules/profile.phorm).
+//
+// Ordering matters: the LOCAL-mode cases (single producer + per-actor isolation)
+// run first, because the collector cases call profile_init() which spawns the
+// collector actor and switches every producer's drain target to it -- there is no
+// going back to local mode within one run. The collector section ends with
+// profile_shutdown() (without it the runtime waits on the collector's `while
+// (true)` receive loop and the program hangs).
+import profile;
+import testkit;
+import string;
+
+@profile
+function decorated_work(int n) -> int { return n * 2; }
+
+@profile
+function decorated_fib(int n) -> int {
+    if (n < 2) { return n; }
+    return decorated_fib(n - 1) + decorated_fib(n - 2);
+}
+
+// Manual-ProfileZone recursion: proves each call frame gets its own child_us=0 so
+// self-time of each level excludes its recursive child's inclusive.
+function fib_zoned(int n) -> int {
+    ProfileZone z = string("fib");
+    if (n < 2) { return n; }
+    return fib_zoned(n - 1) + fib_zoned(n - 2);
+}
+
+// --- LOCAL single-producer cases (from profile_producer_smoke) ---
+function t_producer() -> int {
+    int f = 0;
+
+    profile_reset();
+    { ProfileZone z = string("solo"); }
+    f += eq_z("producer: single zone", profile_zone_count(), 1);
+
+    profile_reset();
+    {
+        ProfileZone outer = string("outer");
+        { ProfileZone inner = string("inner"); }
+    }
+    f += eq_z("producer: nested zones", profile_zone_count(), 2);
+
+    profile_reset();
+    fib_zoned(5);                                   // fib(5) => 15 calls
+    f += eq_z("producer: recursive zones (fib 5)", profile_zone_count(), 15);
+
+    profile_reset();
+    int r4 = decorated_work(7);
+    f += eq_i("producer: @profile return value", r4, 14);
+    f += eq_z("producer: @profile records one zone", profile_zone_count(), 1);
+
+    profile_reset();
+    decorated_fib(5);
+    f += eq_z("producer: @profile recursion (15)", profile_zone_count(), 15);
+
+    profile_reset();
+    profile_counter("hits", 3);
+    profile_counter("hits", 2);
+    profile_counter("misses", 1);
+    profile_counter("hits", i64(-1));
+    f += eq_i("producer: counter hits", int(profile_counter_value("hits")), 4);
+    f += eq_i("producer: counter misses", int(profile_counter_value("misses")), 1);
+    f += eq_i("producer: counter absent (unknown)", int(profile_counter_value("absent")), 0);
+
+    profile_reset();
+    profile_disable();
+    { ProfileZone z = string("ignored"); }
+    profile_counter("ignored", 5);
+    f += eq_z("producer: disabled zone is a no-op", profile_zone_count(), 0);
+    f += eq_i("producer: disabled counter is a no-op", int(profile_counter_value("ignored")), 0);
+    profile_enable();
+    { ProfileZone z = string("active"); }
+    profile_counter("active", 3);
+    f += eq_z("producer: re-enabled zone counts", profile_zone_count(), 1);
+    f += eq_i("producer: re-enabled counter counts", int(profile_counter_value("active")), 3);
+
+    profile_reset();
+    profile_set_flush_at(4);
+    for 0..10 : i { ProfileZone z = string("batched"); }
+    f += eq_z("producer: 10 zones recorded under flush_at", profile_zone_count(), 10);
+    profile_set_flush_at(0);
+
+    return f;
+}
+
+// --- slots: flat accumulators registered once by name ---
+function t_slots() -> int {
+    int f = 0;
+    profile_reset();
+    i64 a = profile_slot("slot.a");
+    i64 b = profile_slot(string("slot.b"));
+    f += eq_b("slots: one name, one id", profile_slot("slot.a") == a, true);
+    f += eq_b("slots: two names, two ids", a != b, true);
+    for 0..5 : i { profile_slot_add(a, timer_start(), 10); }
+    profile_slot_count(b, 3);
+    profile_slot_count(b, 4);
+    f += eq_i("slots: timed events", int(profile_slot_events(a)), 5);
+    f += eq_i("slots: timed units", int(profile_slot_units(a)), 50);
+    f += eq_b("slots: time accumulates", profile_slot_us(a) >= 0.0, true);
+    f += eq_i("slots: untimed events", int(profile_slot_events(b)), 2);
+    f += eq_i("slots: untimed units", int(profile_slot_units(b)), 7);
+    profile_disable();
+    profile_slot_count(b, 100);
+    profile_enable();
+    f += eq_i("slots: disabled is a no-op", int(profile_slot_units(b)), 7);
+    profile_reset();
+    f += eq_i("slots: reset keeps the id, clears the totals", int(profile_slot_events(a)), 0);
+    f += eq_b("slots: the id survives reset", profile_slot("slot.a") == a, true);
+    return f;
+}
+
+// --- per-actor producer isolation (from profile_actor_smoke) ---
+// The actor records into its OWN producer (per-actor slot), not main's g_producer.
+actor iso_worker(bool* ok_out) receives int {
+    int kick = receive();
+    { ProfileZone z = string("worker_zone"); }
+    { ProfileZone z = string("worker_zone"); }
+    *ok_out = (profile_zone_count() == size_t(2));   // actor sees only its own 2 zones
+}
+
+function t_actor_isolation() -> int {
+    int f = 0;
+    profile_reset();
+    f += eq_z("actor: main producer empty pre-spawn", profile_zone_count(), 0);
+    { ProfileZone z = string("main_zone"); }
+    f += eq_z("actor: main producer has 1 zone", profile_zone_count(), 1);
+
+    bool actor_ok = false;
+    actor<iso_worker>* h = spawn(iso_worker, &actor_ok);
+    send(h, 1);
+    wait_for_actor(h, 60000);
+    f += eq_b("actor: 2 zones in its own producer", actor_ok, true);
+    f += eq_z("actor: main producer unaffected by actor", profile_zone_count(), 1);
+    return f;
+}
+
+// --- zone names interned by many actors at once ---
+// Every zone's name goes through one table the whole process shares (its id is what a zone
+// carries). Actors on different workers interning at once raced on it: uge's poker server,
+// zoned, lost a table actor to an access violation in the table's insert.
+const int NAME_WORKERS = 8;
+const int NAMES_EACH = 300;
+
+struct NameRun {
+    int who;
+    i64 zones;
+    i64 wrong;     // zones whose name is not the one given
+};
+
+actor name_worker(NameRun* r) receives int {
+    int kick = receive();
+    for 0..NAMES_EACH : i {
+        string name;
+        name << "w" << r.who << "_" << i;
+        { ProfileZone z = name; }
+    }
+    const ZoneStat[] zones = profile_zones();
+    r.zones = i64(len(zones));
+    for zones : z, k {
+        string want;
+        want << "w" << r.who << "_" << k;
+        if (zone_name(*z) != want) { ++r.wrong; }
+    }
+}
+
+function t_concurrent_names() -> int {
+    int f = 0;
+    NameRun[] runs;
+    for 0..NAME_WORKERS : w {
+        NameRun r;
+        r.who = w;
+        push(runs, r);
+    }
+    actor<name_worker>*[] workers;
+    for 0..NAME_WORKERS : w { push(workers, spawn(name_worker, &runs[w])); }
+    for workers : a { send(*a, 1); }
+    for workers : a { wait_for_actor(*a, 60000); }
+    i64 zones = 0;
+    i64 wrong = 0;
+    for runs : r {
+        zones += r.zones;
+        wrong += r.wrong;
+    }
+    f += eq_i64("names: every actor's zones recorded", zones, i64(NAME_WORKERS * NAMES_EACH));
+    f += eq_i64("names: every zone's name the one it was given", wrong, 0);
+    return f;
+}
+
+// --- collector aggregation (from profile_collector_smoke) ---
+actor coll_worker(int n) receives int {
+    int kick = receive();
+    for 0..n : i { ProfileZone z = string("worker_iter"); }
+    // No explicit flush: the self-monitor auto-flushes the leftover batch into
+    // the collector aggregate on actor death.
+}
+
+function t_collector() -> int {
+    int f = 0;
+    profile_reset();     // clear the leftover local accum before switching modes
+    profile_init();      // spawn the collector; producers now drain to it
+
+    { ProfileZone z = string("main_a"); }
+    { ProfileZone z = string("main_b"); }
+    { ProfileZone z = string("main_c"); }
+    f += eq_z("collector: 3 main zones aggregated", profile_zone_count(), 3);
+
+    actor<coll_worker>* w1 = spawn(coll_worker, 4);
+    actor<coll_worker>* w2 = spawn(coll_worker, 5);
+    send(w1, 1);
+    send(w2, 1);
+    wait_for_actor(w1, 60000);
+    wait_for_actor(w2, 60000);
+    sleep_ms(100);       // let the death-monitor FinalFlush sends land + collector drain
+    f += eq_z("collector: 3 + 4 + 5 = 12 across main + 2 workers", profile_zone_count(), 12);
+
+    profile_counter("main_count", 7);
+    profile_report();    // collector prints its tree + waits for Done (synchronous)
+    profile_shutdown();  // stop the collector's receive loop -- else the program hangs
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_producer();
+    fails += t_slots();
+    fails += t_actor_isolation();
+    fails += t_concurrent_names();
+    fails += t_collector();
+    return fails;
+}

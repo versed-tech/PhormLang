@@ -1,0 +1,603 @@
+// Self-test: generics, unions, generic types (struct/enum), traits, NTTP
+// (non-type template params), converting constructors, and #typesuffix.
+//
+// In conphorm/test_generics.cpp (compile-artifact / harness-specific): the 3
+// union compile-error cases, the generic-alias unknown-target diagnostic, the
+// #typesuffix parse-error + pmod round-trip cases, and the [argv] section
+// (main(argc,argv) marshaling needs the harness's programArgs injection).
+//
+// Types and ctors of distinct cases coexist under unique names; per-case locals
+// are scoped in { } blocks in main.
+import string;
+import array;
+import pair;
+import umap;
+import omap;
+import uset;
+import tagmod_user;
+import testkit;
+import generic_callshapes_mod;   // IMPORTED-generic call shapes; see the cases at the end
+
+// --- generic-local container lifecycle ---
+//
+// A container specialization whose ONLY demand comes from inside a generic
+// body. `Array<GenLocalBox>` appears nowhere else in this file or its imports,
+// so nothing else mints it.
+//
+// specializeGenericType QUEUES a new type's ctor/dtor templates
+// (pushCtorDtorTemplates) for the type checker to drain. Generic FUNCTIONS are
+// specialized in pass 2, after the pass-1 drain; if nothing drains the queue
+// again, Array<GenLocalBox> never gets HAS_DESTRUCTOR, the aggregate is passed
+// BY VALUE (so `push` writes through the caller's stale null pointer) and no
+// DROP is emitted.
+//
+// The element type must stay UNIQUE to this test: any non-generic use of the
+// same `T[]` elsewhere mints the specialization during pass 1, where the
+// existing drain covers it, and the bug is masked (the string module already
+// instantiates u8, char and string).
+struct GenLocalBox { int v; };
+
+function<T> g_local_push2(T v) -> size_t {
+    T[] xs;
+    push(xs, v);
+    push(xs, v);
+    return len(xs);
+}
+
+function<T> g_local_roundtrip(T v) -> T {
+    T[] xs;
+    push(xs, v);
+    return xs[0];
+}
+
+// --- a concrete type and a generic template sharing one name ---
+//
+// Both register, keyed separately, and the TYPE ARGUMENTS say which is meant:
+// bare `CoName` is the concrete type, `CoName<int>` a specialization. A parseType
+// that returns the concrete match without looking at the `<` binds `CoName<int>
+// v;` to bare `CoName` (sizeof 0, "Member access on non-struct"), whichever
+// declaration comes first.
+//
+// `#addTrait CoName "X"` (concrete)
+// vs `#addTrait<T> CoName<T> "X"` (template) relies on these two being
+// separately addressable.
+struct CoName { int concrete_field; };
+struct<T> CoName { T generic_field; };
+
+// --- shared generic functions ---
+function<T> g_identity(T x) -> T { return x; }
+function<T> g_minimum(T a, T b) -> T { if (a < b) { return a; } return b; }
+function<T> g_maximum(T a, T b) -> T { if (a > b) { return a; } return b; }
+function<T> g_swap2(T[] arr) -> void { T temp = arr[0]; arr[0] = arr[1]; arr[1] = temp; }
+function<T> g_first(T[] arr) -> T { return arr[0]; }
+function<A, B> g_pick_first(A a, B b) -> A { return a; }
+function<A, B> g_pick_second(A a, B b) -> B { return b; }
+function<T> g_add_one(T x) -> T { return x + 1; }
+function<T> g_double_it(T x) -> T { return x + x; }
+function<T> g_clamp(T val, T lo, T hi) -> T {
+    if (val < lo) { return lo; }
+    if (val > hi) { return hi; }
+    return val;
+}
+function<T> g_sum_array(T[] arr) -> T {
+    T total = arr[0];
+    int i = 1;
+    while (i < int(len(arr))) { total += arr[i]; ++i; }
+    return total;
+}
+function g_square(int x) -> int { return x * x; }
+function<T> g_apply_first(T[] arr) -> T { return arr[0]; }
+function<T> g_double_identity(T x) -> T { return g_identity(x); }
+
+// --- generic types ---
+struct<T> GBox { T value; };
+struct<T> GContainer { T[] items; };
+enum<T> GOption { None, Some(T) };
+enum<T, E> GResult { Ok(T), Err(E) };
+struct NGPoint { int x; int y; };
+function g_unbox(GBox<int> b) -> int { return b.value; }
+
+// Box variants with custom ctors/dtor -- unique names (bodies differ, can't share)
+struct<T> GBoxSC { T value; };
+function GBoxSC(int v) -> GBoxSC<int> { GBoxSC<int> r; r.value = v + 100; return r; }
+struct<T> GBoxTC { T value; };
+function<T> GBoxTC(T value) -> GBoxTC<T> { GBoxTC<T> r; r.value = value; return r; }
+struct<T> GBoxDtor { T value; };
+int g_dtorRan = 0;
+destructor<T> GBoxDtor<T> { g_dtorRan = 1; }
+struct<T> GBoxG1 { T value; };
+function<T> GBoxG1(T v) -> GBoxG1<T> { GBoxG1<T> r; r.value = v + 1; return r; }
+struct<T> GBoxG2 { T value; };
+function GBoxG2(int v) -> GBoxG2<int> { GBoxG2<int> r; r.value = v + 100; return r; }
+struct<T> GBoxStrC { T value; };
+function<T> GBoxStrC(T v) -> GBoxStrC<T> { GBoxStrC<T> r; r.value = v; return r; }
+
+// --- unions ---
+union UValIFD { i(int), f(float), d(double) };
+union UValID { i(int), d(double) };
+union USmall { a(int), b(bool) };
+union UBig { a(int), b(double) };
+function g_getInt_u(UValID v) -> int { return v.i; }
+function g_makeInt_u(int x) -> UValID { return UValID::i(x); }
+
+// --- trait types + registrations ---
+struct TPoint { int x; int y; };
+struct TVec3 { int x; int y; int z; };
+struct TMsg { int code; };
+struct TFoo { int val; };
+struct TEmpty {};
+#trait "Serializable";
+#trait "Cloneable";
+#trait "Printable";
+#trait "Dynamic";
+#addTrait TPoint "Serializable";
+#addTrait TPoint "Printable";
+#addTrait int "Printable";
+#addTrait TMsg "Serializable";
+#addTrait TMsg "Cloneable";
+function<T> g_has_print(T val) -> int {
+    #if (hasTrait<T>("Printable"))
+        return 1;
+    #else
+        return 0;
+    #endif
+}
+function<T> g_gsize() -> size_t { return sizeof<T>(); }
+
+// --- NTTP generic functions ---
+function<T, size_t N> g_first_b(T<N> b) -> T { return b[0]; }
+function<T, size_t N> g_count_b(T<N> b) -> int { return int(N); }
+function<T, size_t N> g_last_b(T<N> b) -> T { return b[N - 1]; }
+function<T, size_t N> g_sum_b(T<N> b) -> T {
+    T acc;
+    size_t i = 0;
+    while (i < N) { acc += b[i]; ++i; }
+    return acc;
+}
+function<size_t N> g_count_n(int<N> items) -> int { return int(N); }
+function<size_t N> g_sum_n(int<N> items) -> int {
+    int total = 0;
+    for 0..int(N) : i { total += items[i]; }
+    return total + int(N) * 100;
+}
+function<size_t N> g_mk_n(int<N> items) -> Array<int> { return Array<int>(items); }
+
+// --- NTTP given EXPLICITLY rather than inferred -------------------------------
+// The helpers above all DEDUCE N from a buffer argument. These are given it, which
+// is a different path (`specializeGenericExplicit` classifies each explicit
+// argument by kind), and an NTTP-ONLY template has zero type params -- the shape
+// that code asking only about `typeParams` silently mishandles.
+function<size_t N> g_nttp_explicit() -> int { return int(N); }
+function<T, size_t N> g_nttp_mixed() -> int { return int(sizeof<T>()) * 100 + int(N); }
+
+// --- a buffer whose length is an EXPRESSION over the parameters ---------------
+// `len` is the only way to observe the fold from Phorm. Two spellings, because
+// they reach the fold differently: one over a value parameter, one over
+// `sizeof<T>()` -- the latter is what `memory.swap<T>` uses for its temp.
+function<size_t N> g_expr_buf_n() -> size_t { u64<(N + 63) / 64> w; return len(w); }
+function<T> g_expr_buf_t(T* p) -> size_t { u8<sizeof<T>()> tmp; return len(tmp); }
+
+// --- a type param the PARAMETERS never mention -------------------------------
+// T appears ONLY in the return type, so every specialization has the SAME
+// parameter list and therefore the same params-only mangled name -- and T cannot be
+// inferred, so every call states it. Three of them must still be three functions,
+// or a call binds an earlier specialization and returns a value of the wrong type.
+// The chosen Ts make that observable two different ways: int vs
+// i64 differ in WIDTH, and i64 vs double differ in REGISTER CLASS at the same
+// width, so a collision cannot come back looking right by accident.
+function<T> g_ret_only(int x) -> T { T v; v += x; return v; }
+
+// --- a VALUE param the parameters never mention, next to an INFERRABLE one ----
+// The sibling of g_ret_only. T is deduced from the argument while N can only be explicit,
+// so every specialization has the SAME parameter list (`int`) and therefore the same
+// params-only mangled name. A guard asking whether that name is still the TEMPLATE's is
+// true only for the FIRST specialization: once `<int, 4>` owns it, the next call finds a
+// FUNCTION there and silently binds to it -- wrong values, no diagnostic.
+//
+// ORDER IS PART OF THE TEST. The first call cannot fail; the collision needs a sibling
+// already registered under the name, so a single N here would pass against the bug.
+function<T, size_t N> g_nttp_arg(T v) -> int { return int(N); }
+// The same N reaching a generic TYPE rather than the body, which held the OTHER stale value.
+function<T, size_t N> g_nttp_arg_buf(T v) -> int { T<N> b; return int(len(b)); }
+
+// --- converting-ctor helpers ---
+function g_mk_arr() -> Array<int> { return [7, 8, 9]; }
+function g_f_arr(Array<int> a) -> int { return a[0] + a[1] + a[2]; }
+
+// --- #typesuffix (in-file registration) ---
+#typesuffix T ! = Array<T>;
+// A suffix naming an enum, so the suffixed type names its variants: `int$::Some(5)`.
+#typesuffix T $ = GOption<T>;
+function<T> g_sfx_none() -> T$ { return T$::None(); }
+
+// --- generic globals ---
+UValID gUValID = UValID::i(123);
+GBox<int> gBoxInt = GBox<int>{42};
+Pair<int, int> gPairII = Pair<int, int>{3, 7};
+GBoxG1<int> gBoxG1v = GBoxG1(10);
+GBoxG2<int> gBoxG2v = GBoxG2(5);
+GOption<int> gOptSome = GOption<int>::Some(99);
+GOption<int> gOptNone = GOption<int>::None();
+GBox<string> gBoxStr = GBox<string>{"global-str"};
+GOption<string> gOptStr = GOption<string>::Some("global-opt");
+GResult<int, int> gResErr = GResult<int, int>::Err(404);
+
+// --- explicit generic specialization ---
+function ge_apply(function_ptr(int) -> int fn, int x) -> int { return fn(x); }
+
+// --- scoped type aliases via T::element_type / user `using` ---
+function<T> ge_first(T arr) -> T::element_type { return arr[0]; }
+function<T> ge_deref(T p) -> T::element_type { return *p; }
+function<T> ge_sum_first_two(T buf) -> T::element_type {
+    T::element_type a = buf[0];
+    T::element_type b = buf[1];
+    return a + b;
+}
+function<T, C> ge_my_sort(T arr, C less) -> void {
+    size_t n = len(arr);
+    size_t i = 1;
+    while (i < n) {
+        size_t j = i;
+        while (j > 0) {
+            T::element_type a = arr[j];
+            T::element_type b = arr[j - 1];
+            if (less(a, b)) {
+                T::element_type* pj = begin(arr) +@ j;
+                T::element_type* pk = begin(arr) +@ (j - 1);
+                T::element_type tmp = *pj;
+                *pj = *pk;
+                *pk = tmp;
+                --j;
+            } else { break; }
+        }
+        ++i;
+    }
+}
+function<T> ge_swap_first_two(T arr) -> void {
+    T::element_type* p0 = begin(arr);
+    T::element_type* p1 = begin(arr) +@ 1;
+    T::element_type tmp = *p0;
+    *p0 = *p1;
+    *p1 = tmp;
+}
+// A struct's field types substitute through the same walk as a function's signature: a `const T`
+// field stayed `const $0` and a `T::alias` field `$0::alias` (TypeRegistry::substituteType,
+// which was a separate copy missing both cases).
+struct<T> GConstRef { const T* p; T plain; };
+
+// A by-value `S*` parameter is a copy of the pointer, so its argument's own const does not stop
+// deduction: a const struct's pointer field (`int* const`) deduces S=int, a `const int*` S=const int.
+struct GPtrHolder { int* p; };
+function<S> gptr_read(S* src) -> int { return int(*src); }
+function gptr_through_const(const GPtrHolder h) -> int { return gptr_read(h.p); }
+struct<T> GScopedField { T::element_type first; T all; };
+struct<T> SUWrapper { using value_type = T; T data; };
+function<T> ge_get_value(T w) -> T::value_type { return w.data; }
+struct<T> SUHolder { using held_type = T; T val; };
+
+// --- generic + plain type aliases ---
+enum<E, T> GUResult : u8 { error(E), ok(T) };
+using<T> GUIntResult = GUResult<int, T>;
+using<K, V> GUKVResult = GUResult<K, V>;
+using<E> GUBoolResult = GUResult<E, bool>;
+struct<T> GUBox { T value; };
+using<T> GUMyBox = GUBox<T>;
+// An alias of an alias (which failed as "expands to unknown type", the target being no
+// generic template), two deep, and of one imported -- sqlite's `SqliteResult = SqlResult<T>`.
+using<T> GUChained = GUIntResult<T>;
+using<T> GUChained2 = GUChained<T>;
+using<T> GUImportedChained = GcsIntEither<T>;
+using MyIntAlias = int;
+using SIAlias = umap<string, int>;
+function gu_try_double(int x) -> GUIntResult<int> {
+    if (x < 0) { return GUIntResult<int>::error(-1); }
+    return GUIntResult<int>::ok(x * 2);
+}
+
+// `T(x)` in a generic is T's constructor when T is a struct, as `Meters(x)` is outside one:
+// the parser cannot know which T is, so it builds a cast, and a cast to a struct was refused
+// ("Cannot cast 'double' to 'Meters'") once T was substituted.
+struct Meters { double v; }
+function Meters(double x) -> Meters { Meters m; m.v = x * 2.0; return m; }
+function<T> make_from(double x) -> T { return T(x); }
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_f("T(x) constructs a struct T", make_from<Meters>(1.5).v, 3.0, 0.0);
+    fails += eq_f("T(x) still casts a numeric T", make_from<double>(1.5), 1.5, 0.0);
+
+    // --- basic generic functions ---
+    fails += eq_i("generic identity int", g_identity(42), 42);
+    { int a = g_identity(42); string s = g_identity("hello");
+      fails += eq_i("generic identity two-spec int", a, 42);
+      fails += eq_s("generic identity two-spec string", s, "hello"); }
+    fails += eq_i("generic minimum", g_minimum(10, 3), 3);
+    fails += eq_i("generic maximum", g_maximum(10, 3), 10);
+    { int[] nums = [10, 20, 30]; g_swap2(nums);
+      fails += eq_i("generic local var with type param (swap)", nums[0], 20); }
+    { int[] nums = [10, 20, 30]; fails += eq_i("generic infer T from T[]", g_first(nums), 10); }
+    { string[] names = ["Alice", "Bob"]; fails += eq_s("generic infer T from T[] string", g_first(names), "Alice"); }
+    fails += eq_i("generic two type params pick first", g_pick_first(7, "ignored"), 7);
+    fails += eq_s("generic two type params pick second", g_pick_second(42, "world"), "world");
+    fails += eq_i("generic specialization caching", g_add_one(10) + g_add_one(20), 32);
+    fails += eq_i("generic int specialization double_it", g_double_it(21), 42);
+    { int a = g_clamp(5, 1, 10); int b = g_clamp(-5, 0, 100); int c = g_clamp(999, 0, 100);
+      fails += eq_i("generic with if/else clamp", a + b + c, 105); }
+    { int[] nums = [10, 20, 30, 40]; fails += eq_i("generic with loop sum_array", g_sum_array(nums), 100); }
+    { int[] nums = [7, 8, 9]; fails += eq_i("generic calls non-generic", g_square(g_apply_first(nums)), 49); }
+    fails += eq_i("generic calls generic", g_double_identity(42), 42);
+
+    // --- concrete type and generic template sharing a name (see CoName above) ---
+    { CoName c; c.concrete_field = 7;
+      fails += eq_i("same-name: bare name is the concrete type", c.concrete_field, 7);
+      CoName<int> gi; gi.generic_field = 11;
+      fails += eq_i("same-name: <int> is the specialization", gi.generic_field, 11);
+      CoName<string> gs; gs.generic_field = "hi";
+      fails += eq_s("same-name: a second specialization", gs.generic_field, "hi");
+      fails += eq_z("same-name: concrete sizeof unaffected", sizeof<CoName>(), 4);
+      fails += eq_z("same-name: specialization sizeof is real", sizeof<CoName<int>>(), 4); }
+
+    // --- generic-local container lifecycle (see GenLocalBox above) ---
+    { GenLocalBox b; b.v = 41;
+      fails += eq_z("generic-local container len", g_local_push2(b), 2);
+      GenLocalBox got = g_local_roundtrip(b);
+      fails += eq_i("generic-local container round-trip", got.v, 41); }
+
+    // --- unions ---
+    { UValIFD v = UValIFD::i(42); fails += eq_i("union basic int", v.i, 42); }
+    { UValID v = UValID::d(3.14); fails += ok("union double variant", v.d > 3.0); }
+    { UValID v = UValID::i(10); int a = v.i; v = UValID::d(2.5); double d = v.d;
+      fails += ok("union reassignment to different variant", a == 10 && d > 2.0); }
+    { UValID v = UValID::i(99); fails += eq_i("union pass to function", g_getInt_u(v), 99); }
+    { UValID v = g_makeInt_u(77); fails += eq_i("union return from function", v.i, 77); }
+    { USmall s = USmall::a(1); UBig bg = UBig::a(2);
+      fails += eq_i("union size equals largest variant", s.a + bg.a, 3); }
+    { UValID v = UValID::i(0); v.i = 99; fails += eq_i("union direct field assignment", v.i, 99); }
+    { UValID v = UValID::i(10); v.d = 2.5; fails += ok("union direct assign different variant", v.d > 2.0); }
+    fails += eq_i("union global variable", gUValID.i, 123);
+
+    // --- generic structs ---
+    { GBox<int> b = GBox<int>{42}; fails += eq_i("generic struct basic", b.value, 42); }
+    { Pair<int, int> p = Pair<int, int>{10, 20}; fails += eq_i("generic struct multi param (Pair)", p.first + p.second, 30); }
+    { GBox<int> a = GBox<int>{10}; GBox<double> b = GBox<double>{3.14};
+      fails += eq_i("generic struct different specializations", a.value, 10); }
+    { GBox<GBox<int>> nested = GBox<GBox<int>>{GBox<int>{42}}; fails += eq_i("generic struct nested", nested.value.value, 42); }
+    { GBox<int> b = GBox<int>{55}; fails += eq_i("generic struct as function param", g_unbox(b), 55); }
+    { GBox<int> a = GBox<int>{10}; GBox<int> b = GBox<int>{20}; fails += eq_i("generic struct spec caching", a.value + b.value, 30); }
+    { GBoxSC<int> b = GBoxSC(5); fails += eq_i("generic struct specific ctor", b.value, 105); }
+    { GBoxTC<int> b = GBoxTC<int>{77}; fails += eq_i("generic struct template ctor auto-spec", b.value, 77); }
+    { g_dtorRan = 0; { GBoxDtor<int> b = GBoxDtor<int>{42}; } fails += eq_i("generic struct template destructor", g_dtorRan, 1); }
+    { NGPoint p = NGPoint{3, 4}; fails += eq_i("non-generic struct unaffected", p.x + p.y, 7); }
+
+    // --- generic enums ---
+    { GOption<int> x = GOption<int>::Some(42);
+      fails += eq_i("generic enum Option Some", (x.tag == GOption<int>::Some) ? x.Some : -1, 42); }
+    { GOption<int> x = GOption<int>::None(); fails += ok("generic enum Option None", x.tag == GOption<int>::None); }
+    { GResult<int, int> r = GResult<int, int>::Ok(99);
+      fails += eq_i("generic enum Result Ok", (r.tag == GResult<int, int>::Ok) ? r.Ok : -1, 99); }
+    { GResult<int, int> r = GResult<int, int>::Err(404);
+      fails += eq_i("generic enum Result Err", (r.tag == GResult<int, int>::Err) ? r.Err : -1, 404); }
+    { GOption<int> a = GOption<int>::Some(10); GOption<double> b = GOption<double>::Some(3.14);
+      fails += eq_i("generic enum different specializations", a.Some, 10); }
+
+    // --- generic globals ---
+    fails += eq_i("generic struct global", gBoxInt.value, 42);
+    fails += eq_i("generic struct global multi-param", gPairII.first + gPairII.second, 10);
+    fails += eq_i("generic struct global template ctor", gBoxG1v.value, 11);
+    fails += eq_i("generic struct global specific ctor", gBoxG2v.value, 105);
+    fails += eq_i("generic enum global Some", (gOptSome.tag == GOption<int>::Some) ? gOptSome.Some : -1, 99);
+    fails += ok("generic enum global None", gOptNone.tag == GOption<int>::None);
+    fails += eq_i("generic enum global Result", (gResErr.tag == GResult<int, int>::Err) ? gResErr.Err : -1, 404);
+
+    // --- owning fields ---
+    { GBox<string> b = GBox<string>{"hello"}; fails += eq_s("generic struct string field", b.value, "hello"); }
+    { GBox<int[]> b = GBox<int[]>{[10, 20, 30]}; fails += eq_i("generic struct array field", b.value[0] + b.value[1] + b.value[2], 60); }
+    { GBox<int[]> b = GBox<int[]>{[1, 2, 3]}; push(b.value, 4); fails += eq_i("generic struct array field mutation", b.value[3], 4); }
+    { GContainer<string> c = GContainer<string>{["hello", "world"]};
+      fails += eq_s("generic struct T[] field string 0", c.items[0], "hello");
+      fails += eq_s("generic struct T[] field string 1", c.items[1], "world"); }
+    { omap<string, int> m = {"a": 1, "b": 2}; GBox<omap<string, int>> b = GBox<omap<string, int>>{m};
+      fails += eq_i("generic struct omap field", get(b.value, "a") + get(b.value, "b"), 3); }
+    { umap<string, int> m = {"x": 10, "y": 20}; GBox<umap<string, int>> b = GBox<umap<string, int>>{m};
+      fails += eq_i("generic struct umap field", get(b.value, "x") + get(b.value, "y"), 30); }
+    { uset<int> s; add(s, 10); add(s, 20); GBox<uset<int>> b = GBox<uset<int>>{s};
+      fails += ok("generic struct uset field", contains(b.value, 10) && contains(b.value, 20)); }
+    { Pair<string, int> p = Pair<string, int>{"age", 30};
+      fails += eq_s("generic struct mixed string/int (first)", p.first, "age");
+      fails += eq_i("generic struct mixed string/int (second)", p.second, 30); }
+    { GOption<string> x = GOption<string>::Some("world");
+      fails += eq_s("generic enum string payload", (x.tag == GOption<string>::Some) ? x.Some : "?", "world"); }
+    { int[] arr = [10, 20, 30]; GOption<int[]> x = GOption<int[]>::Some(arr);
+      int sum = 0; if (x.tag == GOption<int[]>::Some) { int[] v = x.Some; sum = v[0] + v[1] + v[2]; }
+      fails += eq_i("generic enum array payload", sum, 60); }
+    fails += eq_s("generic struct global string field", gBoxStr.value, "global-str");
+    fails += eq_s("generic enum global string payload", (gOptStr.tag == GOption<string>::Some) ? gOptStr.Some : "?", "global-opt");
+    { GBoxStrC<string> b = GBoxStrC<string>{"ctor-str"}; fails += eq_s("generic struct template ctor string", b.value, "ctor-str"); }
+
+    // --- traits ---
+    fails += ok("trait hasTrait NUMERIC int", hasTrait<int>("NUMERIC"));
+    fails += ok("trait hasTrait NUMERIC struct false", !hasTrait<TPoint>("NUMERIC"));
+    fails += ok("trait user-defined Serializable on TPoint", hasTrait<TPoint>("Serializable"));
+    fails += ok("trait not-added returns false (TVec3)", !hasTrait<TVec3>("Serializable"));
+    { TPoint p = TPoint{1, 2}; TEmpty e = TEmpty{};
+      fails += eq_i("trait #if hasTrait in generic fn", g_has_print(p) + g_has_print(42) + g_has_print(e), 2); }
+    fails += eq_i("trait zero-arg generic sizeof<int>", int(g_gsize<int>()), 4);
+    { int r = 0;
+      if (hasTrait<TMsg>("Serializable")) { r += 10; }
+      if (hasTrait<TMsg>("Cloneable")) { r += 20; }
+      if (hasTrait<int>("Serializable")) { r += 100; }
+      fails += eq_i("trait multiple user-defined", r, 30); }
+    { #addTrait TFoo "Dynamic"; fails += ok("trait #addTrait inside function block", hasTrait<TFoo>("Dynamic")); }
+
+    // --- NTTP (non-type template params) ---
+    { int<3> a = [11, 22, 33]; fails += eq_i("nttp infer T and N", g_first_b(a), 11); }
+    { int<3> a = [5, 6, 7]; int<2> c = [40, 50]; fails += eq_i("nttp distinct N distinct specializations", g_first_b(a) + g_first_b(c), 45); }
+    { double<2> d = [2.5, 9.0]; fails += eq_i("nttp element type T inferred", int(g_first_b(d)), 2); }
+    { int<3> a = [1, 2, 3]; fails += eq_i("nttp N usable as value", g_count_b(a), 3); }
+    { int<3> a = [1, 2, 3]; int<5> c = [1, 2, 3, 4, 5]; fails += eq_i("nttp distinct N distinct results", g_count_b(a) * 10 + g_count_b(c), 35); }
+    { int<4> a = [10, 20, 30, 40]; fails += eq_i("nttp N as index expression", g_last_b(a), 40); }
+    { int<4> a = [1, 2, 3, 4]; fails += eq_i("nttp N as loop bound", g_sum_b(a), 10); }
+
+    // --- NTTP supplied explicitly (not deduced) ---
+    fails += eq_i("explicit value arg, nttp-only template", g_nttp_explicit<8>(), 8);
+    fails += eq_i("explicit value arg, distinct N distinct spec",
+                  g_nttp_explicit<3>() * 10 + g_nttp_explicit<7>(), 37);
+    fails += eq_i("explicit type and value args together", g_nttp_mixed<int, 5>(), 405);
+    fails += eq_i("explicit type and value args, other widths",
+                  g_nttp_mixed<double, 2>(), 802);
+
+    // --- a buffer length that is an EXPRESSION over the parameters ---
+    fails += eq_z("expr buffer length, exact word", g_expr_buf_n<64>(), 1);
+    fails += eq_z("expr buffer length rounds up", g_expr_buf_n<65>(), 2);
+    fails += eq_z("expr buffer length, three words", g_expr_buf_n<130>(), 3);
+    { int i = 0; fails += eq_z("expr buffer length from sizeof<T>", g_expr_buf_t(&i), 4); }
+    { double d = 0.0; fails += eq_z("expr buffer length from sizeof<T>, wider",
+                                    g_expr_buf_t(&d), 8); }
+
+    // --- a type param only the RETURN type mentions ---
+    // Every call below has parameter list `(int)`, so they collide unless the type
+    // argument reaches the mangled name.
+    fails += eq_i("return-only type param, int", g_ret_only<int>(5), 5);
+    { i64 b = g_ret_only<i64>(6); fails += eq_i("return-only type param, wider", int(b), 6); }
+    { double d = g_ret_only<double>(7);
+      fails += ok("return-only type param, other register class", d == 7.0); }
+    // All three live at once, in one expression, so a later specialization cannot
+    // quietly displace an earlier one.
+    { int a = g_ret_only<int>(1); i64 b = g_ret_only<i64>(2); double d = g_ret_only<double>(4);
+      fails += eq_i("all three specializations coexist", a + int(b) + int(d), 7); }
+    fails += eq_i("nttp value-param-only N as return", g_count_n([1, 2, 3, 4]), 4);
+    fails += eq_i("nttp value-param-only N runtime", g_sum_n([10, 20, 30]), 360);
+    { Array<int> a = g_mk_n([5, 6, 7]); fails += eq_i("nttp value-param-only builds Array", int(len(a)) * 100 + a[2], 307); }
+    // Explicit N alongside an INFERRABLE parameter. Order matters: the first call cannot
+    // fail, so a single N here would pass against the collision these guard.
+    fails += eq_i("explicit N with inferrable arg, first", g_nttp_arg<int, 4>(7), 4);
+    fails += eq_i("explicit N with inferrable arg, second", g_nttp_arg<int, 16>(7), 16);
+    fails += eq_i("explicit N with inferrable arg, third", g_nttp_arg<int, 64>(7), 64);
+    // All three in ONE expression, so a later specialization cannot displace an earlier one.
+    fails += eq_i("explicit N with inferrable arg, all coexist",
+                  g_nttp_arg<int, 4>(7) + g_nttp_arg<int, 16>(7) + g_nttp_arg<int, 64>(7), 84);
+    // The same N reaching a generic TYPE, which read a different stale value than the body.
+    fails += eq_i("explicit N into a buffer type, first", g_nttp_arg_buf<int, 4>(7), 4);
+    fails += eq_i("explicit N into a buffer type, second", g_nttp_arg_buf<int, 16>(7), 16);
+    fails += eq_i("explicit N into a buffer type, third", g_nttp_arg_buf<int, 64>(7), 64);
+
+    // --- Array converting ctor ---
+    { int<3> b = [4, 5, 6]; Array<int> a = b; fails += eq_i("Array converting ctor int<3>", a[0] + a[1] + a[2], 15); }
+    { string<2> b; b[0] = "x"; b[1] = "yy"; Array<string> a = b;
+      fails += eq_i("Array converting ctor string<2> copy-ctor", int(len(a[0])) + int(len(a[1])), 3); }
+
+    // --- buffer literal element coercion ---
+    { string<2> b = ["foo", "barbar"]; fails += eq_i("buffer literal coerces char* to string", int(len(b[0])) + int(len(b[1])), 9); }
+    { Array<string> a = ["foo", "barbar"]; fails += eq_i("Array<string> buffer-lit coercion + ctor", int(len(a[0])) + int(len(a[1])), 9); }
+
+    // --- #typesuffix (in-file) ---
+    { int! a = [1, 2, 3]; fails += eq_i("typesuffix in-file int! -> Array<int>", int(len(a)), 3); }
+    { int$ o = int$::Some(5); fails += eq_i("a suffixed type names its variant: int$::Some", o.tag == GOption<int>::Some ? o.Some : 0, 5); }
+    { const int$ n = g_sfx_none<int>(); fails += eq_i("in a generic body: T$::None", n.tag == GOption<int>::None ? 1 : 0, 1); }
+    { GOption<int>$ g = GOption<int>$::Some(GOption<int>::Some(7)); fails += eq_i("after type arguments: GOption<int>$::Some", g.tag == GOption<GOption<int>>::Some && g.Some.tag == GOption<int>::Some ? g.Some.Some : 0, 7); }
+
+    // --- converting ctor at every assignment context ---
+    { Array<int> a = [1, 2, 3]; fails += eq_i("converting ctor at var-decl init", a[0] + a[1] + a[2], 6); }
+    { Array<int> a = g_mk_arr(); fails += eq_i("converting ctor at return", a[0] + a[1] + a[2], 24); }
+    { Array<int> a; a = [4, 5, 6]; fails += eq_i("converting ctor at assignment", a[0] + a[1] + a[2], 15); }
+    fails += eq_i("converting ctor at call argument", g_f_arr([10, 20, 30]), 60);
+
+    // --- explicit generic specialization ---
+    fails += eq_i("explicit call with type arg", g_identity<int>(42), 42);
+    { auto f = g_identity<int>; fails += eq_i("explicit spec as value expr", f(42), 42); }
+    fails += eq_i("explicit multi type params", g_pick_second<string, int>("hello", 99), 99);
+    { string s = g_identity<string>("hello"); fails += eq_i("explicit string specialization", int(len(s)), 5); }
+    { auto f = g_identity<int>; fails += eq_i("explicit spec as higher-order arg", ge_apply(f, 77), 77); }
+    fails += eq_i("explicit mixed inference and explicit", g_identity<int>(10) + g_identity(20), 30);
+    fails += eq_i("explicit spec cached", g_double_it<int>(10) + g_double_it<int>(21), 62);
+    { int a = g_add_one<int>(10); auto f = g_add_one<int>; fails += eq_i("explicit call then value expr", a + f(20), 32); }
+
+    // --- scoped type aliases (T::element_type / user `using`) ---
+    { int[] a = [42, 10, 20]; fails += eq_i("scoped using array element_type", ge_first(a), 42); }
+    { int x = 99; int* p = &x; fails += eq_i("scoped using pointer element_type", ge_deref(p), 99); }
+    { int<3> b = [10, 20, 30]; fails += eq_i("scoped using buffer element_type", ge_sum_first_two(b), 30); }
+    { int[] a = [5, 3, 8, 1, 9, 2, 7, 4, 6, 0];
+      ge_my_sort(a, lambda(int x, int y) -> bool { return x < y; });
+      fails += eq_i("scoped using generic sort", a[0] * 10 + a[9], 9); }
+    { int[] a = [10, 20, 30]; ge_swap_first_two(a); fails += eq_i("scoped using derived pointer type", a[0] * 100 + a[1], 2010); }
+    { SUWrapper<int> w = SUWrapper<int>{42}; fails += eq_i("scoped using struct value_type", ge_get_value(w), 42); }
+    { SUHolder<int>::held_type x = 42; fails += eq_i("scoped using concrete StructName::alias", x, 42); }
+
+    // --- generic + plain type aliases ---
+    { GUIntResult<bool> r = GUIntResult<bool>::ok(true); fails += ok("generic using partial specialization", r.ok); }
+    { GUKVResult<int, bool> r = GUKVResult<int, bool>::ok(true); fails += ok("generic using two type params", r.ok); }
+    { GUBoolResult<int> r = GUBoolResult<int>::error(99);
+      fails += eq_i("generic using error variant access", (r.tag == GUBoolResult<int>::error) ? r.error : 0, 99); }
+    { GUIntResult<int> r = gu_try_double(21); fails += eq_i("generic using in function signature", (r.tag == GUIntResult<int>::ok) ? r.ok : -1, 42); }
+    { GUMyBox<int> b = GUBox<int>{42}; fails += eq_i("generic using with struct target", b.value, 42); }
+    { GUChained<int> r = gu_try_double(4);
+      fails += eq_i("an alias of an alias is the same type", (r.tag == GUIntResult<int>::ok) ? r.ok : -1, 8); }
+    { GUChained2<int> r = GUChained2<int>::error(3);
+      fails += eq_i("an alias two deep", (r.tag == GUResult<int, int>::error) ? r.error : -1, 3); }
+    { GUImportedChained<int> e = GcsIntEither<int>::right(5);
+      fails += eq_i("an alias of an imported alias", (e.tag == GcsEither<int, int>::right) ? e.right : -1, 5); }
+    // --- a generic body is checked at the INSTANTIATION site, and must not see
+    //     that site's locals ---
+    //
+    // `tagmod_read` qualifies its call with the `tagmod` MODULE. The local
+    // below deliberately shares that name, the ordinary collision an application
+    // makes without noticing. A local that captures the qualifier turns the call
+    // into UFCS on an int, reported as a missing overload of a function the
+    // caller never named.
+    {
+        int tagmod = 7;
+        int viaGeneric = tagmod_read(&tagmod);
+        fails += eq_i("a module qualifier inside a generic survives a local of that name",
+                      viaGeneric, 42);
+        fails += eq_i("and the local is untouched", tagmod, 7);
+    }
+
+    // A NON-DEPENDENT parameter takes the conversions a plain one takes. The
+    // literal is the case: deduction reached the pointer-ness of `char*` before
+    // the `string(char*)` converting constructor, stripped it, and asked whether
+    // a `char` makes a `string`.
+    {
+        int anchor = 0;
+        fails += eq_i("a generic's string parameter accepts a char* literal",
+                      tagmod_len(&anchor, "hello"), 5);
+        fails += eq_i("and still accepts a real string",
+                      tagmod_len(&anchor, string("hi")), 2);
+    }
+
+    { MyIntAlias x = 42; fails += eq_i("plain using alias basic type", x, 42); }
+    { SIAlias m; set(m, "a", 1); set(m, "b", 2); int sia = get(m, "a"); sia += get(m, "b"); fails += eq_i("plain using alias container type", sia, 3); }
+
+    // --- call shapes on an IMPORTED generic (generic_callshapes_mod) ---
+    //
+    // THE IMPORTED PATH IS ITS OWN AXIS, which is why these cannot be local. The parser
+    // admits explicit type arguments for a generic declared in THIS file unconditionally,
+    // but reaches an imported one through a separate gate, so a local equivalent can pass
+    // while the imported path fails.
+    fails += eq_i("imported generic, uninferrable type param", gcs_uninferrable<u64, int>(7), 807);
+    fails += eq_i("imported generic, redundant explicit args", gcs_both<int, int>(3, 4), 304);
+    fails += eq_i("imported generic, deduced", gcs_both(3, 4), 304);
+    fails += eq_i("imported generic, cast to type param", gcs_cast<int>(9), 9);
+    { GcsBox<int> b; b.v = 5; fails += eq_i("imported generic, param via generic arg", gcs_nested(b), 5); }
+    // The backtracking case the gate exists for: a name that is ALSO an imported generic,
+    // used as an ordinary variable on the left of `<`, must still read as a comparison and
+    // must leave no diagnostic behind from the abandoned type-argument parse.
+    { int[] nums = [1, 2, 3]; int at = 1;
+      fails += ok("imported generic name as variable in comparison", at < int(len(nums))); }
+
+    { int x = 41;
+      GConstRef<int> h = GConstRef<int>{&x, 1};
+      fails += eq_i("a const T* field substitutes", *h.p + h.plain, 42);
+      GScopedField<int[]> s;
+      s.first = 7;
+      push(s.all, 35);
+      fails += eq_i("a T::alias field substitutes", s.first + s.all[0], 42); }
+
+    { int x = 42;
+      GPtrHolder h;
+      h.p =@ &x;
+      const int cx = 41;
+      fails += eq_i("S* deduces through a pointer's own const (int* const)", gptr_through_const(h), 42);
+      fails += eq_i("S* deduces a pointee's const (const int*)", gptr_read(&cx), 41); }
+
+    return fails;
+}

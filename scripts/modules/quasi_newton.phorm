@@ -1,0 +1,213 @@
+// quasi_newton -- unconstrained minimisation by a quasi-Newton method: minimise f(x) given f and
+// its gradient, with the BFGS update (the default) or the Davidon-Fletcher-Powell one.
+//
+// Written from the method (Nocedal and Wright, Numerical Optimization, 2nd ed.). H estimates the
+// inverse Hessian; s is a step and y the gradient's change over it, rho = 1 / y.s:
+//   BFGS (eq. 6.17)  H = (I - rho s y^T) H (I - rho y s^T) + rho s s^T
+//   DFP  (eq. 6.15)  H += rho s s^T - (H y)(H y)^T / (y.H y)
+// skipped when y.s is not safely positive (the update would lose positive definiteness). BFGS
+// is what Numerical Recipes' dfpmin computes despite the name; the pure DFP update needs a near-exact line search, which this one is not, and is slow
+// on curved valleys. The step is a backtracking line search on p = -H g with Armijo's
+// sufficient-decrease condition (algorithm 3.1), each shorter trial the minimiser of the
+// quadratic through f(x), the slope and the last trial (section 3.5), kept within [0.1, 0.5]
+// of it. H starts as the identity, and is reset to it when p does not descend.
+//
+// The function and the gradient are closures:
+//   value(const double[] x, double* f) -> Result<string, bool>
+//   gradient(const double[] x, double[] g) -> Result<string, bool>    g has x's length
+// A caller's error comes back unchanged. A trial whose value is not finite counts as too far.
+// Stops, as QnReport.stop says: a step that moves no x by more than step_tolerance relative
+// (max(|x_i|, 1)), a gradient whose relative size max |g_i| max(|x_i|, 1) / max(|f|, 1) is
+// under gradient_tolerance, or max_iterations. A line search that cannot lower f by a step
+// longer than step_tolerance stops as the first.
+// Deterministic: every sum's order depends on the shapes alone.
+
+import array;
+import result;
+import math;
+import string;
+
+export enum QnUpdate : u8 { bfgs, dfp };
+
+export struct QnOptions {
+    QnUpdate update;
+    int max_iterations;
+    double step_tolerance;      // a step that moves no x by more than this, relative, ends it
+    double gradient_tolerance;  // a gradient under this, relative, ends it
+    double max_step;            // the longest step tried, times max(|x|, n)
+};
+
+export function QnOptions() -> QnOptions {
+    QnOptions o;
+    o.update = QnUpdate::bfgs;
+    o.max_iterations = 200;
+    o.step_tolerance = 0.0000001;
+    o.gradient_tolerance = 0.00000003;
+    o.max_step = 100.0;
+    return o;
+}
+
+export enum QnStop : u8 { step, gradient, iterations };
+
+export struct QnReport {
+    int iterations;
+    int evaluations;            // of the function
+    int gradients;              // of the gradient
+    double value;               // f at the x returned
+    QnStop stop;
+};
+
+function dot(const double[] a, const double[] b) -> double {
+    double s = 0.0;
+    for 0..a.len() : i { s += a[i] * b[i]; }
+    return s;
+}
+
+// The largest relative change a step makes to x.
+function relative_step(const double[] x, const double[] s) -> double {
+    double most = 0.0;
+    for 0..x.len() : i { most = fmax(most, fabs(s[i]) / fmax(fabs(x[i]), 1.0)); }
+    return most;
+}
+
+function relative_gradient(const double[] x, const double[] g, double f) -> double {
+    double most = 0.0;
+    for 0..x.len() : i { most = fmax(most, fabs(g[i]) * fmax(fabs(x[i]), 1.0)); }
+    return most / fmax(fabs(f), 1.0);
+}
+
+function identity(double[] h, size_t n) -> void {
+    clear(h);
+    resize(h, n * n);
+    for 0..n : i { h[i * n + i] = 1.0; }
+}
+
+// out = H v; H row-major n x n.
+function times(const double[] h, const double[] v, double[] out) -> void {
+    size_t n = v.len();
+    for 0..n : i {
+        double s = 0.0;
+        for 0..n : j { s += h[i * n + j] * v[j]; }
+        out[i] = s;
+    }
+}
+
+// H after the step s and the gradient change y, by the update chosen.
+function update(QnUpdate kind, double[] h, const double[] s, const double[] y, double[] hy) -> void {
+    size_t n = s.len();
+    double sy = dot(s, y);
+    if (!(sy > 0.00000001 * sqrt(dot(s, s) * dot(y, y)))) { return; }
+    times(h, y, hy);
+    double yhy = dot(y, hy);
+    double rho = 1.0 / sy;
+    switch (kind) {
+        case QnUpdate::bfgs: {
+            double ss = rho * rho * yhy + rho;
+            for 0..n : i {
+                for 0..n : j { h[i * n + j] += ss * s[i] * s[j] - rho * (s[i] * hy[j] + hy[i] * s[j]); }
+            }
+        }
+        case QnUpdate::dfp: {
+            if (!(yhy > 0.0)) { return; }
+            for 0..n : i {
+                for 0..n : j { h[i * n + j] += rho * s[i] * s[j] - hy[i] * hy[j] / yhy; }
+            }
+        }
+    }
+}
+
+// Minimises f from x, which holds the minimiser found on return.
+export function<F, G> quasi_newton(F value, G gradient, double[] x, const QnOptions* o) -> Result<string, QnReport> {
+    size_t n = x.len();
+    QnReport rep;
+    double f = 0.0;
+    value(x, &f)!;
+    ++rep.evaluations;
+    if (!isfinite(f)) { return Result<string, QnReport>::error("quasi_newton: the function is not finite at the start"); }
+    double[] g;
+    resize(g, n);
+    gradient(x, g)!;
+    ++rep.gradients;
+    double[] h;
+    identity(h, n);
+    double[] p;
+    resize(p, n);
+    double[] trial;
+    resize(trial, n);
+    double[] g_new;
+    resize(g_new, n);
+    double[] s;
+    resize(s, n);
+    double[] y;
+    resize(y, n);
+    double[] hy;
+    resize(hy, n);
+    double longest = o.max_step * fmax(sqrt(dot(x, x)), double(n));
+    // Declared once: the value closure is handed its address, so it outlives every trial.
+    double f_trial = 0.0;
+    rep.stop = QnStop::iterations;
+    while (rep.iterations < o.max_iterations) {
+        ++rep.iterations;
+        if (relative_gradient(x, g, f) < o.gradient_tolerance) {
+            rep.stop = QnStop::gradient;
+            break;
+        }
+        times(h, g, p);
+        for 0..n : i { p[i] = -p[i]; }
+        double slope = dot(g, p);
+        if (!(slope < 0.0)) {
+            // Not a descent direction: start the estimate again from the identity.
+            identity(h, n);
+            for 0..n : i { p[i] = -g[i]; }
+            slope = dot(g, p);
+        }
+        double length = sqrt(dot(p, p));
+        if (length > longest) {
+            for 0..n : i { p[i] *= longest / length; }
+            slope *= longest / length;
+        }
+        // Backtracking from the full step, Armijo's condition with c1 = 1e-4.
+        double alpha = 1.0;
+        bool accepted = false;
+        while (true) {
+            for 0..n : i { trial[i] = x[i] + alpha * p[i]; }
+            value(trial, &f_trial)!;
+            ++rep.evaluations;
+            if (isfinite(f_trial) && f_trial <= f + 0.0001 * alpha * slope) {
+                accepted = true;
+                break;
+            }
+            for 0..n : i { s[i] = alpha * p[i]; }
+            if (relative_step(x, s) < o.step_tolerance) { break; }
+            double next = 0.1 * alpha;
+            if (isfinite(f_trial)) {
+                double curvature = f_trial - f - slope * alpha;
+                if (curvature > 0.0) { next = -slope * alpha * alpha / (2.0 * curvature); }
+            }
+            alpha = fmin(fmax(next, 0.1 * alpha), 0.5 * alpha);
+        }
+        if (!accepted) {
+            rep.stop = QnStop::step;
+            break;
+        }
+        gradient(trial, g_new)!;
+        ++rep.gradients;
+        for 0..n : i {
+            s[i] = trial[i] - x[i];
+            y[i] = g_new[i] - g[i];
+        }
+        double moved = relative_step(x, s);
+        for 0..n : i {
+            x[i] = trial[i];
+            g[i] = g_new[i];
+        }
+        f = f_trial;
+        if (moved < o.step_tolerance) {
+            rep.stop = QnStop::step;
+            break;
+        }
+        update(o.update, h, s, y, hy);
+    }
+    rep.value = f;
+    return Result<string, QnReport>::ok(rep);
+}

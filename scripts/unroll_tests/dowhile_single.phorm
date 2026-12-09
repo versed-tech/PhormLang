@@ -1,0 +1,2 @@
+import string;
+function main() -> int { int a=10; int b=20; int s=0; int i=0; do { s=s+a+b; i=i+1; } while (i<3); print(`r={s}`); return 0; }

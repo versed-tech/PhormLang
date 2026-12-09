@@ -1,0 +1,70 @@
+import array;
+import umap;
+import io;
+
+// Simple Async Echo Server — event loop, no actors
+// Equivalent to actor_echo_server.phorm for benchmarking comparison.
+//
+// Run:  phorm scripts/async_echo_server_simple.phorm
+// Test: python bench/bench_client.py 9999 10 5000 10
+
+function main() -> int {
+    Socket s = listen(9999);
+    if (s.tag == Socket::error) { return 1; }
+
+    // Per-connection read buffers keyed by socket handle.
+    // The actor version gets this for free (each actor has its own stack).
+    umap<int, int> active;  // socket -> 1 (just tracking active connections)
+
+    // Shared buffer — only one read/write in flight at a time per socket
+    u8<1024> buf;
+
+    io_accept_async(s);
+
+    while (true) {
+        IoCompletion[] comps = io_poll(1000);
+        size_t n = len(comps);
+        size_t i = 0;
+        while (i < n) {
+            IoCompletion c = comps[i];
+
+            if (c.tag == IoCompletion::Accept) {
+                int sock = c.Accept;
+                set(active, sock, 1);
+                io_read_async(sock, begin(buf), 1024);
+                io_accept_async(s);
+
+            } else if (c.tag == IoCompletion::Read) {
+                IoRWResult rr = c.Read;
+                int sock = rr.socket;
+                int bytes = rr.bytesTransferred;
+                if (bytes > 0) {
+                    io_write_async(sock, begin(buf), bytes);
+                } else {
+                    remove(active, sock);
+                    close_socket(Socket::handle(sock));
+                }
+
+            } else if (c.tag == IoCompletion::ReadError) {
+                int sock = c.ReadError;
+                remove(active, sock);
+                close_socket(Socket::handle(sock));
+
+            } else if (c.tag == IoCompletion::Write) {
+                IoRWResult wr = c.Write;
+                remove(active, wr.socket);
+                close_socket(Socket::handle(wr.socket));
+
+            } else if (c.tag == IoCompletion::WriteError) {
+                int sock = c.WriteError;
+                remove(active, sock);
+                close_socket(Socket::handle(sock));
+            }
+
+            ++i;
+        }
+    }
+
+    close_socket(s);
+    return 0;
+}

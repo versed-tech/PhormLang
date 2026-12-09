@@ -1,0 +1,411 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+ASan|Win32">
+      <Configuration>Release+ASan</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+ASan|x64">
+      <Configuration>Release+ASan</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+Opt|x64">
+      <Configuration>Release+Opt</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="test_main.cpp" />
+    <ClCompile Include="test_flag_registry.cpp" />
+    <ClCompile Include="test_cpu_features.cpp" />
+    <ClCompile Include="test_target_isa.cpp" />
+    <ClCompile Include="test_evex_exec.cpp" />
+    <ClCompile Include="test_vec_interp_native.cpp" />
+    <ClCompile Include="test_serve_regalloc_guard.cpp" />
+    <ClCompile Include="test_implicit_operands.cpp" />
+    <ClCompile Include="test_instr_table.cpp" />
+    <ClCompile Include="test_mem_access_class.cpp" />
+    <ClCompile Include="test_mem_operand.cpp" />
+    <ClCompile Include="test_slot_peephole.cpp" />
+    <ClCompile Include="test_emit_prepare_unary.cpp" />
+    <ClCompile Include="test_lowering_clobber_check.cpp" />
+    <ClCompile Include="test_clobber_sentinel.cpp" />
+    <ClCompile Include="test_instr_register.cpp" />
+    <ClCompile Include="test_mach_buffer.cpp" />
+    <ClCompile Include="test_coff_object.cpp" />
+    <ClCompile Include="test_aot_image.cpp" />
+    <ClCompile Include="test_allocator_bench.cpp" />
+    <ClCompile Include="test_phorm_allocator.cpp" />
+    <ClCompile Include="test_phorm_allocator_threads.cpp" />
+    <ClCompile Include="test_encode_dispatch.cpp" />
+    <ClCompile Include="test_encoder_matrix.cpp" />
+    <ClCompile Include="test_arrays.cpp" />
+    <ClCompile Include="test_structs.cpp" />
+    <ClCompile Include="test_ctor_dtor.cpp" />
+    <ClCompile Include="test_enums.cpp" />
+    <ClCompile Include="test_cfg_de.cpp" />
+    <ClCompile Include="test_umap.cpp" />
+    <ClCompile Include="test_uset.cpp" />
+    <ClCompile Include="test_omap.cpp" />
+    <ClCompile Include="test_oset.cpp" />
+    <ClCompile Include="test_benchmarks.cpp" />
+    <ClCompile Include="test_instr_format.cpp" />
+    <ClCompile Include="test_lsp_compile.cpp" />
+    <ClCompile Include="test_generics.cpp" />
+    <ClCompile Include="test_comptime.cpp" />
+    <ClCompile Include="test_macro.cpp" />
+    <ClCompile Include="test_literal.cpp" />
+    <ClCompile Include="test_int_literals.cpp" />
+    <ClCompile Include="test_listing_fidelity.cpp" />
+    <ClCompile Include="test_inline_asm.cpp" />
+    <ClCompile Include="test_inline_params.cpp" />
+    <ClCompile Include="test_inline_census.cpp" />
+    <ClCompile Include="test_switch.cpp" />
+    <ClCompile Include="test_scopes.cpp" />
+    <ClCompile Include="test_return_paths.cpp" />
+    <ClCompile Include="test_lambda_capture.cpp" />
+    <ClCompile Include="test_closures.cpp" />
+    <ClCompile Include="test_callables.cpp" />
+    <ClCompile Include="test_foreign_fnptr.cpp" />
+    <ClCompile Include="test_extern_library.cpp" />
+    <ClCompile Include="test_coroutines.cpp" />
+    <ClCompile Include="test_context_switch_blob.cpp" />
+    <!-- The stub's emitter is deliberately not in platphorm.lib (that is what
+         keeps the runtime free of an encoder reference), so the drift test
+         compiles it here. -->
+    <ClCompile Include="..\stubphorm\context_switch_emit.cpp" />
+    <ClCompile Include="test_io_backend.cpp" />
+    <ClCompile Include="test_actor_stack_analysis.cpp" />
+    <ClCompile Include="test_actors.cpp" />
+    <ClCompile Include="test_fiber_lock_audit.cpp" />
+    <ClCompile Include="test_actor_races.cpp" />
+    <ClCompile Include="test_actor_select.cpp" />
+    <ClCompile Include="test_memory_leaks.cpp" />
+    <ClCompile Include="test_parallel.cpp" />
+    <ClCompile Include="test_parallel_races.cpp" />
+    <ClCompile Include="test_work_stealing.cpp" />
+    <ClCompile Include="test_sharded_map_bench.cpp" />
+    <ClCompile Include="test_server_thread.cpp" />
+    <ClCompile Include="test_actor_map_bench.cpp" />
+    <ClCompile Include="test_stack_pool_bench.cpp" />
+    <ClCompile Include="test_modules.cpp" />
+    <ClCompile Include="test_cfg_regalloc.cpp" />
+    <ClCompile Include="test_simd_regalloc.cpp" />
+    <ClCompile Include="test_vector_values.cpp" />
+    <ClCompile Include="test_loop_vectorize.cpp" />
+    <ClCompile Include="test_byteloop_bench.cpp" />
+    <ClCompile Include="test_buffers.cpp" />
+    <ClCompile Include="test_const.cpp" />
+    <ClCompile Include="test_noncopyable.cpp" />
+    <ClCompile Include="test_arena_bench.cpp" />
+    <ClCompile Include="test_pmod_io_bench.cpp" />
+    <ClCompile Include="test_bump_arena.cpp" />
+    <ClCompile Include="test_intern_bench.cpp" />
+    <ClCompile Include="test_lexer_bench.cpp" />
+    <ClCompile Include="test_lexer_simd.cpp" />
+    <ClCompile Include="test_simd_intrinsics.cpp" />
+    <ClCompile Include="test_simd_intrinsics_bench.cpp" />
+    <ClCompile Include="test_operators.cpp" />
+    <ClCompile Include="test_autoref.cpp" />
+    <ClCompile Include="test_hashmap.cpp" />
+    <ClCompile Include="tools.cpp" />
+    <ClCompile Include="test_ifconv_pressure.cpp" />
+    <ClCompile Include="test_shallow_fold_pressure.cpp" />
+    <ClCompile Include="test_ssa_construct.cpp" />
+    <ClCompile Include="test_ssa_liveness.cpp" />
+    <ClCompile Include="test_startup_threads.cpp" />
+    <ClCompile Include="test_live_ranges.cpp" />
+    <ClCompile Include="test_next_use_distance.cpp" />
+    <ClCompile Include="test_belady_spill.cpp" />
+    <ClCompile Include="test_ssa_color.cpp" />
+    <ClCompile Include="test_interference_query.cpp" />
+    <ClCompile Include="test_coalesce.cpp" />
+    <ClCompile Include="test_phi_destruct.cpp" />
+    <ClCompile Include="test_ssa_pipeline.cpp" />
+    <ClCompile Include="test_cfg_dataflow.cpp" />
+    <ClCompile Include="test_cfg_analysis.cpp" />
+    <ClCompile Include="test_cfg_licm.cpp" />
+    <ClCompile Include="test_scev.cpp" />
+    <ClCompile Include="test_loop_deletion.cpp" />
+    <ClCompile Include="test_full_unroll.cpp" />
+    <ClCompile Include="test_unroll_early_exit.cpp" />
+    <ClCompile Include="test_unroll_flat.cpp" />
+    <ClCompile Include="test_cfg_simplify_ssa.cpp" />
+    <ClCompile Include="test_byte_combine.cpp" />
+    <ClCompile Include="test_insert_on_edge.cpp" />
+    <ClCompile Include="test_cfg_reaching_defs.cpp" />
+    <ClCompile Include="test_cfg_memory_ssa.cpp" />
+    <ClCompile Include="test_cfg_const_prop.cpp" />
+    <ClCompile Include="test_cfg_copy_prop.cpp" />
+    <ClCompile Include="test_cfg_dce.cpp" />
+    <ClCompile Include="test_cfg_sra.cpp" />
+    <ClCompile Include="test_cfg_cse.cpp" />
+    <ClCompile Include="test_cfg_strength_reduce.cpp" />
+    <ClCompile Include="test_cfg_tco.cpp" />
+    <ClCompile Include="test_cfg_induction_vars.cpp" />
+    <ClCompile Include="test_cfg_bitvector.cpp" />
+    <ClCompile Include="test_cfg_escape.cpp" />
+    <ClCompile Include="test_cfg_loops.cpp" />
+    <ClCompile Include="test_cfg_safety.cpp" />
+    <ClCompile Include="test_nrvo.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\transphorm\transphorm.vcxproj">
+      <Project>{a1b2c3d4-e5f6-4a5b-9c8d-1e2f3a4b5c6d}</Project>
+    </ProjectReference>
+    <ProjectReference Include="..\platphorm\platphorm.vcxproj">
+      <Project>{6cac7128-92cc-4b51-a218-4d9cd17c0852}</Project>
+    </ProjectReference>
+    <!-- Build order only: conphorm keys its pmods by the phorm.exe beside it
+         (setCompilerHashExecutable in test_main.cpp), so that phorm must be current. -->
+    <ProjectReference Include="..\phorm\phorm.vcxproj">
+      <Project>{F1E2D3C4-B5A6-4789-8012-3456789ABCDE}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="bench_node_graph.h" />
+    <ClInclude Include="catch.hpp" />
+    <ClInclude Include="cfg_transform_test.h" />
+    <ClInclude Include="clobber_mask_sources.h" />
+    <ClInclude Include="map_reference_check.h" />
+    <ClInclude Include="simd_scalar_refs.h" />
+    <ClInclude Include="tools.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <MASM Include="dispatch_asm.asm">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </MASM>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{D2E3F4A5-B6C7-4D8E-9F01-234567890ABC}</ProjectGuid>
+    <RootNamespace>conphorm</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|Win32'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <!-- See transphorm.vcxproj — disable LTCG to avoid LNK1103. -->
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>false</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+    <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.props" />
+  </ImportGroup>
+  <ImportGroup Label="Shared">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|Win32'" Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>WIN32;_DEBUG;_CONSOLE;CATCH_CONFIG_NO_WINDOWS_SEH;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_CONSOLE;CATCH_CONFIG_NO_WINDOWS_SEH;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|Win32'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_CONSOLE;CATCH_CONFIG_NO_WINDOWS_SEH;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <EnableAddressSanitizer>true</EnableAddressSanitizer>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;CATCH_CONFIG_NO_WINDOWS_SEH;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <!-- 16 MiB stack: TypeChecker::checkExpr recurses through left-deep
+           binary chains (a0+a1+...+aN). With ASan instrumentation each
+           frame is ~10× the uninstrumented size, so the default 1 MiB
+           overflows on 32+ accumulator microkernel tests. -->
+      <StackReserveSize>16777216</StackReserveSize>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;CATCH_CONFIG_NO_WINDOWS_SEH;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <!-- LTCG disabled to match WholeProgramOptimization=false. -->
+      <LinkTimeCodeGeneration>Default</LinkTimeCodeGeneration>
+      <StackReserveSize>16777216</StackReserveSize>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;CATCH_CONFIG_NO_WINDOWS_SEH;PHORM_MODULE_PREFIX="releaseasan.";%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS;_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableAddressSanitizer>true</EnableAddressSanitizer>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <LinkTimeCodeGeneration>Default</LinkTimeCodeGeneration>
+      <StackReserveSize>16777216</StackReserveSize>
+    </Link>
+  </ItemDefinitionGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+    <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.targets" />
+  </ImportGroup>
+</Project>

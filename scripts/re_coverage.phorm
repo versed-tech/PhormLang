@@ -1,0 +1,145 @@
+// Coverage port of conphorm/test_regex.cpp capabilities onto the
+// re.phorm FFI API (s/.../.../ substitution syntax excluded — re.phorm
+// uses re_replace / re_replace_all functions instead).
+//
+// Each block mirrors one test_regex.cpp TEST_CASE; a failure returns a
+// distinct non-zero code so we can see exactly which capability gaps.
+
+import re;
+
+function main() -> int {
+    // 1. Simple pattern match
+    string s1 = "hello world";
+    if (!(s1 =~ re_/hello/))                       return 1;
+
+    // 2. Pattern no match
+    if ("hello world" =~ re_/xyz/)                 return 2;
+
+    // 3. Negated match operator
+    if (!("hello world" !~ re_/xyz/))              return 3;
+
+    // 4. Case insensitive flag
+    if (!("Hello World" =~ re_/hello/i))           return 4;
+
+    // 5. Word boundary
+    if (!("hello world" =~ re_/\bworld\b/))        return 5;
+
+    // 6. Digit pattern
+    if (!("abc123def" =~ re_/\d+/))                return 6;
+
+    // 7. Start anchor
+    if (!("hello world" =~ re_/^hello/))           return 7;
+
+    // 8. End anchor
+    if (!("hello world" =~ re_/world$/))           return 8;
+
+    // 12. Match in boolean expression
+    string s12 = "test123";
+    bool hasDigits  = s12 =~ re_/\d/;
+    bool hasLetters = s12 =~ re_/[a-z]/;
+    if (!(hasDigits && hasLetters))               return 12;
+
+    // 13. Match in loop condition
+    string[] items = ["abc", "123", "def", "456"];
+    int count = 0;
+    for items : item {
+        if (item =~ re_/\d+/) ++count;
+    }
+    if (count != 2)                               return 13;
+
+    // 14/15. Match context basic + start/end (find, UFCS subject-first)
+    string s15 = "hello world";
+    ReMatch m15 = s15.find(re_/world/);
+    if (!m15.matched)                             return 1400;
+    if (m15.start != 6 || m15.end != 11)          return 15;
+
+    // 16. No-match: re.phorm uses .matched (no -1 sentinel)
+    string s16 = "hello world";
+    ReMatch m16 = s16.find(re_/xyz/);
+    if (m16.matched)                              return 16;
+
+    // 17. Groups array: groups[0] == full match
+    string s17 = "hello world";
+    ReMatch m17 = s17.find(re_/(\w+)/);
+    if (len(m17.groups[0]) != 5)                  return 17;   // "hello"
+
+    // 18. Multiple capture groups
+    string s18 = "John Smith";
+    ReMatch m18 = s18.find(re_/(\w+) (\w+)/);
+    if (len(m18.groups) != 3)                     return 1800;
+    if (len(m18.groups[0]) != 10)                 return 1801; // "John Smith"
+    if (len(m18.groups[1]) != 4)                  return 1802; // "John"
+    if (len(m18.groups[2]) != 5)                  return 1803; // "Smith"
+
+    // 19. Anchored capture
+    string s19 = "hello";
+    ReMatch m19 = s19.find(re_/^(\w+)$/);
+    if (m19.start != 0 || m19.end != 5)           return 19;
+    if (len(m19.groups[1]) != 5)                  return 1901;
+
+    // 20. Digit extraction with offset
+    string s20 = "abc123def";
+    ReMatch m20 = s20.find(re_/(\d+)/);
+    if (m20.start != 3)                           return 20;
+    if (len(m20.groups[1]) != 3)                  return 2001; // "123"
+
+    // 21. Case-insensitive capture
+    string s21 = "Hello World";
+    ReMatch m21 = s21.find(re_/(hello)/i);
+    if (m21.start != 0)                           return 21;
+    if (len(m21.groups[1]) != 5)                  return 2101; // "Hello"
+
+    // 23. Conditional extraction: $(\d+).(\d+)
+    string s23 = "Price: $99.50";
+    ReMatch m23 = s23.find(re_/\$(\d+)\.(\d+)/);
+    if (!m23.matched)                             return 2300;
+    if (len(m23.groups[1]) != 2)                  return 2301; // "99"
+    if (len(m23.groups[2]) != 2)                  return 2302; // "50"
+
+    // 28. Email pattern, 3 captures
+    string em = "user@example.com";
+    ReMatch me = em.find(re_/(\w+)@(\w+)\.(\w+)/);
+    if (me.start != 0)                            return 28;
+    if (len(me.groups[1]) != 4)                   return 2801; // "user"
+    if (len(me.groups[2]) != 7)                   return 2802; // "example"
+    if (len(me.groups[3]) != 3)                   return 2803; // "com"
+
+    // 33. Named capture groups — accessed BY INDEX (test_regex only
+    //     uses them by index; PCRE2 parses (?<name>...) natively).
+    string nm = "John Smith";
+    ReMatch mn = nm.find(re_/(?<first>\w+) (?<last>\w+)/);
+    if (!mn.matched)                              return 3300;
+    if (len(mn.groups[1]) != 4)                   return 3301; // "John"
+    if (len(mn.groups[2]) != 5)                   return 3302; // "Smith"
+
+    // --- Capability beyond test_regex.cpp but expected of a regex lib ---
+
+    // find_all + container-for over re_/.../g
+    string txt = "a1 b22 c333";
+    int total = 0;
+    for txt =~ re_/\d+/g : mm {
+        total += int(len(mm.groups[0]));
+    }
+    if (total != 6)                               return 90;   // 1+2+3
+
+    // replace first / replace all
+    string subj = "abc123def456";
+    if (subj.replace(re_/\d+/, "X")     != "abcXdef456") return 91;
+    if (subj.replace_all(re_/\d+/, "X") != "abcXdefX")   return 92;
+
+    // split on the pattern (delimiters dropped)
+    string csv = "a,b,,c";
+    Array<string_view> parts = csv.split(re_/,/);
+    if (len(parts) != 4)              return 93;   // a | b | (empty) | c
+    if (len(parts[0]) != 1)           return 94;   // "a"
+    if (len(parts[2]) != 0)           return 95;   // "" (adjacent delims)
+    if (len(parts[3]) != 1)           return 96;   // "c"
+
+    // no match => whole subject as one piece
+    string nomatch = "abc";
+    Array<string_view> whole = nomatch.split(re_/,/);
+    if (len(whole) != 1)             return 97;
+    if (len(whole[0]) != 3)          return 98;
+
+    return 0;
+}

@@ -1,0 +1,285 @@
+// borrow_sweep -- every tracked .phorm compiled by one phorm binary, its warnings and errors
+// collected, so a change to the borrow check can be judged by what it changes across the whole
+// tree (a finding a change adds or removes is either a real dangling pointer or a model
+// imprecision, never left unexplained).
+//
+//   phorm -O2 tools/borrow_sweep.phorm --phorm BIN --out FILE [--workers N]
+//   phorm -O2 tools/borrow_sweep.phorm --compare BEFORE AFTER
+//
+// A file with a `main` is compiled as a program (`--norun`), any other as a module (`-c`, its
+// pmod written under trace/borrow_sweep). Every module is compiled FROM SOURCE once in the
+// sweep, as run_selftests' --cold does: the epoch is stamped first, every child gets
+// PHORM_FORCE_RECOMPILE with PHORM_RECOMPILE_SINCE, and a serial pre-warm builds what the
+// files import before the children start. A module's diagnostics print only where it is
+// compiled, so they are keyed by where they point, not by which child printed them:
+// `warning|path:line:col|message`, sorted and unique. Each file's exit code is a line too
+// (`exit|path|code`), so a compile that starts or stops failing shows. --compare prints the
+// lines only BEFORE has and those only AFTER has.
+import std;
+import process;
+import fs;
+import args;
+import module_prewarm;
+
+const int TIMEOUT_MS = 300000;
+
+string   g_phorm;
+string   g_root;
+string   g_epoch;
+string[] g_files;
+string[] g_found;   // per file, its lines; written by the worker that took it
+size_t   g_next = 0;
+int[]    g_done;
+
+function strip_ansi(string_view s) -> string {
+    string out;
+    size_t i = 0;
+    while (i < len(s)) {
+        if (s[i] == char(27)) {
+            while (i < len(s) && s[i] != 'm') { ++i; }
+            ++i;
+            continue;
+        }
+        out << s[i];
+        ++i;
+    }
+    return out;
+}
+
+// A diagnostic's path relative to the repository, forward slashes, so two sweeps agree.
+function rel_path(string_view p) -> string {
+    string s;
+    for 0..len(p) : i { s << (p[i] == '\\' ? '/' : p[i]); }
+    string root;
+    for 0..len(g_root) : i { root << (g_root[i] == '\\' ? '/' : g_root[i]); }
+    if (len(s) > len(root) && starts_with(to_lower(s), to_lower(root))) { return string(substr(s, len(root) + 1, len(s) - len(root) - 1)); }
+    return s;
+}
+
+// `path:line:col` from a `--> path:line:col` line; the drive's colon is not a separator.
+function where_of(string_view arrow) -> string {
+    string_view rest = trim(substr(arrow, 3, len(arrow) - 3));
+    size_t last = rfind(rest, ':');
+    if (last == NPOS) { return rel_path(rest); }
+    string_view head = substr(rest, 0, last);
+    size_t prev = rfind(head, ':');
+    if (prev == NPOS || prev <= 1) { return rel_path(head); }
+    return rel_path(substr(head, 0, prev)) + ":" + string(substr(rest, prev + 1, len(rest) - prev - 1));
+}
+
+// Every `warning:` / `error:` in `out` with the place its `-->` names, one line each.
+function diagnostics(const string out) -> string[] {
+    string_view[] lines = split(out, '\n');
+    string[] found;
+    for 0..len(lines) : i {
+        const string ln = strip_ansi(trim(lines[i]));
+        string sev;
+        if (starts_with(ln, "warning:")) { sev = "warning"; }
+        if (starts_with(ln, "error:")) { sev = "error"; }
+        if (empty(sev)) {
+            continue;
+        }
+        string msg = string(trim(substr(ln, len(sev) + 1, len(ln) - len(sev) - 1)));
+        string place = "-";
+        if (i + 1 < len(lines)) {
+            const string next = strip_ansi(trim(lines[i + 1]));
+            if (starts_with(next, "-->")) { place = where_of(next); }
+        }
+        push(found, `{sev}|{place}|{msg}`);
+    }
+    return found;
+}
+
+function child_opts() -> RunOpts {
+    RunOpts o = RunOpts();
+    o.timeout_ms = TIMEOUT_MS;
+    push(o.env_keys, "PHORM_MODULES_PATH");
+    push(o.env_vals, join(g_root, "scripts/modules") + ";" + join(g_root, "scripts/selftests"));
+    push(o.env_keys, "PHORM_FORCE_RECOMPILE");
+    push(o.env_vals, "1");
+    push(o.env_keys, "PHORM_RECOMPILE_SINCE");
+    push(o.env_vals, g_epoch);
+    push(o.env_keys, "PHORM_PARALLEL_THREADS");
+    push(o.env_vals, "1");
+    return o;
+}
+
+// Runs `argv`, returning its exit code and appending its diagnostics to `lines`.
+function compile(string[] argv, const string what, string* lines) -> void {
+    ProcResult<ProcessResult> r = run(&argv, child_opts());
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        *lines << `exit|{what}|did not complete: {r.error}\n`;
+        return;
+    }
+    const string out = bytes_to_string(&r.ok.stdout) + bytes_to_string(&r.ok.stderr);
+    for diagnostics(out) : d { *lines << *d << "\n"; }
+    *lines << `exit|{what}|{r.ok.exit_code}\n`;
+}
+
+function is_program(const string path) -> bool {
+    FsResult<string> src = read_text(path);
+    return src.tag == Result<string, string>::ok && contains(src.ok, "function main(");
+}
+
+function compile_file(size_t k) -> void {
+    const string path = g_files[k];
+    string[] argv;
+    push(argv, g_phorm);
+    push(argv, "-O0");
+    if (is_program(join(g_root, path))) {
+        push(argv, "--norun");
+        push(argv, join(g_root, path));
+    } else {
+        string slug;
+        for 0..len(path) : i { slug << (path[i] == '/' ? '_' : path[i]); }
+        push(argv, "-c");
+        push(argv, join(g_root, path));
+        push(argv, "-o");
+        push(argv, join(g_root, "trace/borrow_sweep/" + slug + ".pmod"));
+    }
+    string lines;
+    compile(argv, path, &lines);
+    g_found[k] = lines;
+}
+
+actor sweep_worker(size_t id) {
+    while (true) {
+        size_t k = atomic_fetch_add_at(&g_next, size_t(1));
+        if (k >= len(g_files)) { break; }
+        compile_file(k);
+    }
+    g_done[id] = 1;
+}
+
+function tracked_files() -> string[] {
+    string[] argv = ["git", "ls-files", "*.phorm"];
+    RunOpts o = RunOpts();
+    o.cwd = g_root;
+    ProcResult<ProcessResult> r = run(&argv, o);
+    string[] out;
+    if (r.tag != Result<string, ProcessResult>::ok) { panic(`borrow_sweep: git ls-files: {r.error}`); }
+    for split(bytes_to_string(&r.ok.stdout), '\n') : ln {
+        string_view f = trim(*ln);
+        if (len(f) > 0) { push(out, string(f)); }
+    }
+    return out;
+}
+
+function sweep(int workers, const string out_path) -> int {
+    g_files = tracked_files();
+    resize(g_found, len(g_files));
+    FsResult<bool> made = mkdir(join(g_root, "trace/borrow_sweep"));
+    if (made.tag != Result<string, bool>::ok) { print(`borrow_sweep: {made.error}`); return 2; }
+    g_epoch = join(g_root, "trace/borrow_sweep/epoch");
+    FsResult<bool> stamped = write_text(g_epoch, "");
+    if (stamped.tag != Result<string, bool>::ok) { print(`borrow_sweep: cannot stamp the epoch: {stamped.error}`); return 2; }
+    print(`borrow_sweep: {len(g_files)} files, {workers} workers, {g_phorm}`);
+    i64 t0 = timer_start();
+    // The pre-warm: every module the files import, built once from source, serially.
+    string[] sources;
+    for g_files : f { push(sources, join(g_root, *f)); }
+    const string warm = prewarm_program(sources, join(g_root, "trace/borrow_sweep/prewarm.phorm"));
+    string warm_lines;
+    string[] warm_argv;
+    push(warm_argv, g_phorm);
+    push(warm_argv, "-O0");
+    push(warm_argv, "--norun");
+    push(warm_argv, warm);
+    compile(warm_argv, "(prewarm)", &warm_lines);
+    print(`  pre-warm done, {i64(timer_elapsed_us(t0)) / 1000000} s`);
+    resize(g_done, size_t(workers));
+    for 0..workers : w { spawn<128>(sweep_worker, size_t(w)); }
+    bool all = false;
+    while (!all) {
+        sleep_ms(50);
+        all = true;
+        for 0..workers : w {
+            if (g_done[w] == 0) { all = false; }
+        }
+    }
+    uset<string> seen;
+    string[] lines;
+    for split(warm_lines, '\n') : ln {
+        if (len(*ln) > 0 && !contains(seen, string(*ln))) { add(seen, string(*ln)); push(lines, string(*ln)); }
+    }
+    for g_found : block {
+        for split(*block, '\n') : ln {
+            if (len(*ln) > 0 && !contains(seen, string(*ln))) { add(seen, string(*ln)); push(lines, string(*ln)); }
+        }
+    }
+    sort(lines);
+    string text;
+    for lines : l { text << *l << "\n"; }
+    FsResult<bool> w = write_text(out_path, text);
+    if (w.tag != Result<string, bool>::ok) { print(`borrow_sweep: {w.error}`); return 2; }
+    size_t warnings = 0;
+    size_t errors = 0;
+    for lines : l {
+        if (starts_with(*l, "warning|")) { ++warnings; }
+        if (starts_with(*l, "error|")) { ++errors; }
+    }
+    print(`borrow_sweep: {warnings} distinct warnings, {errors} distinct errors, {i64(timer_elapsed_us(t0)) / 1000000} s -> {out_path}`);
+    return 0;
+}
+
+function read_lines(const string path) -> uset<string> {
+    uset<string> s;
+    FsResult<string> t = read_text(path);
+    if (t.tag != Result<string, string>::ok) { panic(`borrow_sweep: {t.error}`); }
+    for split(t.ok, '\n') : ln {
+        string_view l = trim(*ln);
+        if (len(l) > 0) { add(s, string(l)); }
+    }
+    return s;
+}
+
+function compare_sweeps(const string before, const string after) -> int {
+    uset<string> a = read_lines(before);
+    uset<string> b = read_lines(after);
+    string[] gone;
+    string[] added;
+    for a : l {
+        if (!contains(b, *l)) { push(gone, *l); }
+    }
+    for b : l {
+        if (!contains(a, *l)) { push(added, *l); }
+    }
+    sort(gone);
+    sort(added);
+    print(`only before ({len(gone)}):`);
+    for gone : l { print(`  - {*l}`); }
+    print(`only after ({len(added)}):`);
+    for added : l { print(`  + {*l}`); }
+    return 0;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = [
+        with_default(str_opt("phorm", 0, "the phorm binary to sweep with"), ""),
+        with_default(str_opt("out", 0, "where to write the sweep's lines"), ""),
+        with_default(int_opt("workers", 0, "concurrent compiles (default 7)"), "7"),
+        flag("compare", 0, "compare two sweeps: --compare BEFORE AFTER")
+    ];
+    ArgsResult<ArgResult> pa = parse_args_strict_with_positional(args_view(argc, argv), specs);
+    if (pa.tag != Result<string, ArgResult>::ok) {
+        print(`borrow_sweep: {pa.error}`);
+        print(format_usage("borrow_sweep", specs));
+        return 2;
+    }
+    ArgResult opts = pa.ok;
+    g_root = cwd();
+    if (get_flag(&opts, "compare")) {
+        if (len(opts.positional) != 2) {
+            print("borrow_sweep: --compare takes two sweep files");
+            return 2;
+        }
+        return compare_sweeps(opts.positional[0], opts.positional[1]);
+    }
+    g_phorm = get_str_or(&opts, "phorm", "");
+    const string out_path = get_str_or(&opts, "out", "");
+    if (empty(g_phorm) || empty(out_path)) {
+        print(format_usage("borrow_sweep", specs));
+        return 2;
+    }
+    return sweep(get_int_or(&opts, "workers", 7), out_path);
+}

@@ -1,0 +1,32 @@
+// Regression: dereferencing a pointer to a buffer of <= 8 bytes must not hand on the
+// buffer's CONTENTS as its address. A buffer is carried by address at every size; a `*p`
+// that returns the pointer only for `size > 8` makes `u8<8> d = *p` memcpy from
+// 0x0807060504030201.
+import testkit;
+
+function sum8(u8<8> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 8; ++k) { s += b[k]; }
+    return s;
+}
+
+function sum2(int<2> v) -> int { return v[0] + v[1]; }
+
+function main() -> int {
+    int fails = 0;
+    u8<8> a;
+    for (int k = 0; k < 8; ++k) { a[k] = u8(k + 1); }
+    u8<8>* p = &a;
+    u8<8> d = *p;
+    fails += eq_i("u8<8> copied through *p", sum8(d), 36);
+    a[0] = 100;
+    fails += eq_i("the copy is a copy, not an alias", sum8(d), 36);
+
+    int<2> v;
+    v[0] = 20;
+    v[1] = 22;
+    int<2>* q = &v;
+    int<2> w = *q;
+    fails += eq_i("int<2> copied through *q", sum2(w), 42);
+    return fails;
+}

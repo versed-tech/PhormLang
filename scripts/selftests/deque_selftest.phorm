@@ -1,0 +1,171 @@
+// Self-test: deque module.
+//
+// The type exists for ONE normative sentence ([deque.modifiers]/1): insertion at
+// either end has no effect on the validity of REFERENCES to elements. So the
+// central test holds a `T*` across enough insertions to force many block
+// allocations and then dereferences it, and the second-most-important test is
+// that the MAP does not grow without bound under the canonical queue workload,
+// which is what re-centring buys and what a naive implementation omits.
+import deque;
+import array;
+import memory;
+import string;
+import testkit;
+
+// 256+ bytes, so `_deque_block_cap` returns its floor of 16 elements. A small
+// block is what makes the queue test cross block boundaries hundreds of times in
+// a few thousand operations instead of a few million.
+struct Big {
+    int id;
+    u8<256> pad;
+};
+
+function main() -> int {
+    int fails = 0;
+
+    // --- empty ---
+    {
+        deque<int> d;
+        fails += eq_z("a fresh deque is empty", len(&d), 0);
+        fails += ok("and reports empty", empty(&d));
+    }
+
+    // --- both ends, and the order they produce ---
+    {
+        deque<int> d;
+        for 0..10 : i { int* s = push_back(&d); *s = int(i); }
+        for 0..5 : i { int* s = push_front(&d); *s = -1 - int(i); }
+        // push_front reverses what it receives: -5 -4 -3 -2 -1 0 1 .. 9
+        fails += eq_z("length after both ends", len(&d), 15);
+        fails += eq_i("front is the last push_front", *front(&d), -5);
+        fails += eq_i("back is the last push_back", *back(&d), 9);
+        fails += eq_i("index 0", *at(&d, 0), -5);
+        fails += eq_i("index 4 is the first push_front", *at(&d, 4), -1);
+        fails += eq_i("index 5 is the first push_back", *at(&d, 5), 0);
+        fails += eq_i("index 14", *at(&d, 14), 9);
+        fails += eq_i("operator [] agrees with at", d[7], *at(&d, 7));
+
+        int bad = 0;
+        for 0..15 : i {
+            int want = int(i) - 5;
+            if (*at(&d, i) != want) { bad += 1; }
+        }
+        fails += eq_i("every element reads back in order", bad, 0);
+    }
+
+    // --- popping from both ends ---
+    {
+        deque<int> d;
+        for 0..6 : i { int* s = push_back(&d); *s = int(i); }
+        pop_front(&d);
+        pop_back(&d);
+        fails += eq_z("length after a pop at each end", len(&d), 4);
+        fails += eq_i("front advanced", *front(&d), 1);
+        fails += eq_i("back retreated", *back(&d), 4);
+        while (len(&d) > 0) { pop_front(&d); }
+        fails += ok("draining leaves it empty", empty(&d));
+        // Refilling after a full drain must work: no shrink-on-pop means the
+        // blocks are still there, and the cursors have to be consistent anyway.
+        int* s = push_back(&d);
+        *s = 99;
+        fails += eq_i("refill after drain", *front(&d), 99);
+        fails += eq_z("and length is 1", len(&d), 1);
+    }
+
+    // --- THE CONTRACT: references survive insertion at either end ---
+    {
+        deque<Big> d;
+        Big* first = push_back(&d);
+        first.id = 111;
+        for 0..40 : i { Big* b = push_back(&d); b.id = int(i); }
+        Big* mid = at(&d, 20);
+        mid.id = 222;
+
+        // 16 elements per block, so this forces well over a hundred new blocks
+        // AND several map reallocations/re-centrings underneath the held
+        // pointers.
+        for 0..2000 : i { Big* b = push_back(&d); b.id = int(i); }
+        for 0..2000 : i { Big* b = push_front(&d); b.id = -int(i) - 1; }
+
+        fails += eq_i("a reference survives 4000 insertions at both ends", first.id, 111);
+        fails += eq_i("and so does one taken mid-deque", mid.id, 222);
+        fails += ok("they still alias the deque's own storage",
+                    at(&d, 2000) ==@ first && at(&d, 2020) ==@ mid);
+    }
+
+    // --- THE MAP IS RE-CENTRED, not grown forever ---
+    // The canonical queue workload: push at the back, pop at the front. The live
+    // element count stays tiny while the linear position marches upward, so a
+    // deque that only ever GREW its map would reallocate it without bound. This
+    // asserts the bound directly rather than timing it.
+    {
+        deque<Big> d;
+        for 0..32 : i { Big* b = push_back(&d); b.id = int(i); }
+        size_t map_after_fill = len(d.map);
+        size_t live_after_fill = alloc_live_count();
+        for 0..8000 : i {
+            Big* b = push_back(&d);
+            b.id = int(i);
+            pop_front(&d);
+        }
+        size_t map_after_queue = len(d.map);
+        size_t live_after_queue = alloc_live_count();
+        fails += eq_z("the queue kept its length", len(&d), 32);
+        fails += ok("and the map did not grow without bound",
+                    map_after_queue <= map_after_fill + 8);
+        // The MEMORY bound, not just the map-slot bound. A drained block sits
+        // behind `first_block`, outside the live range, so a re-centring that
+        // nulls it leaks it unless pop_front frees the block it leaves. The map
+        // staying small does NOT imply the blocks did, hence a separate assertion.
+        fails += ok("and the queue leaked no blocks",
+                    live_after_queue <= live_after_fill + 4);
+        fails += eq_i("the queue's front is the expected element", d[0].id, 8000 - 32);
+    }
+
+    // --- clear and compact ---
+    {
+        deque<int> d;
+        for 0..3000 : i { int* s = push_back(&d); *s = int(i); }
+        clear(&d);
+        fails += ok("clear empties it", empty(&d));
+        for 0..10 : i { int* s = push_back(&d); *s = int(i) * 2; }
+        fails += eq_z("refilling after clear", len(&d), 10);
+        fails += eq_i("and the values are right", *at(&d, 9), 18);
+
+        size_t before = len(d.map);
+        compact(&d);
+        fails += ok("compact shrinks the map", len(d.map) <= before);
+        fails += eq_z("compact preserves the length", len(&d), 10);
+        fails += eq_i("compact preserves the front", *front(&d), 0);
+        fails += eq_i("compact preserves the back", *back(&d), 18);
+    }
+
+    // --- managed elements are destroyed exactly once ---
+    // A missed destroy leaks; a double destroy is a double free. Returning to the
+    // baseline is the assertion. Captured into its own statement, since inlining
+    // an alloc_live_count() into an assertion counts that assertion's own message.
+    {
+        size_t base = alloc_live_count();
+        {
+            deque<string> d;
+            for 0..200 : i {
+                string* s = push_back(&d);
+                *s = "a moderately long string that will not fit in SSO storage";
+            }
+            for 0..100 : i {
+                string* s = push_front(&d);
+                *s = "another string comfortably past the SSO boundary here";
+            }
+            fails += eq_z("deque of strings length", len(&d), 300);
+            // Popped elements must be destroyed too, not just the ones alive at
+            // scope exit.
+            for 0..50 : i { pop_front(&d); }
+            for 0..50 : i { pop_back(&d); }
+            fails += eq_z("after popping 100", len(&d), 200);
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("a deque of managed elements frees everything it owned", after, base);
+    }
+
+    return fails;
+}

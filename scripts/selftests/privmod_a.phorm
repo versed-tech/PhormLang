@@ -1,0 +1,12 @@
+// Fixture A for module_privacy_selftest. Its private names are deliberately the SAME as
+// privmod_b's: neither module exports them, so neither should be visible to the other or to a
+// program importing both.
+import std;
+
+string _shared_name;
+
+function _shared_helper() -> int { return 1; }
+
+export function pa_set(string v) -> void { _shared_name = v; }
+export function pa_get() -> string { return _shared_name; }
+export function pa_helper() -> int { return _shared_helper(); }

@@ -1,0 +1,37 @@
+// The banded module's solvers -- bench tool input. banded's routines, called as a caller would,
+// against their C++ ports (bench/kernels/cpp/band_solve.cpp: the same LAPACK algorithms, the
+// same storage, line for line). The targets: the single-system solves and gbtrf within
+// 1.2x of their twins, the batched ptsv within 1.2x of the clang
+// twin with the vectorizer on.
+//
+// Each kernel solves in place; the harness restores its inputs before every timed rep and
+// reads the solution's checksum after.
+
+import banded;
+import blas;   // Layout
+
+// A X = b, general tridiagonal, n x n, one right-hand side.
+export function gtsv_solve(double* dl, double* d, double* du, double* b, int n) -> int {
+    const BlasResult r = dgtsv(Layout::ColMajor, n, 1, dl, d, du, b, n);
+    return r.tag == BlasResult::ok ? 0 : 1;
+}
+// SPD tridiagonal.
+export function ptsv_solve(double* d, double* e, double* b, int n) -> int {
+    const BlasResult r = dptsv(Layout::ColMajor, n, 1, d, e, b, n);
+    return r.tag == BlasResult::ok ? 0 : 1;
+}
+// The band LU alone (factoring storage, ldd = n).
+export function gbtrf_factor(double* ab, i64* ipiv, int n, int kl, int ku) -> int {
+    const BlasResult r = dgbtrf(n, kl, ku, ab, n, ipiv);
+    return r.tag == BlasResult::ok ? 0 : 1;
+}
+// The band LU, then the solve.
+export function gbsv_solve(double* ab, i64* ipiv, double* b, int n, int kl, int ku) -> int {
+    const BlasResult r = dgbsv(Layout::ColMajor, n, kl, ku, 1, ab, n, ipiv, b, n);
+    return r.tag == BlasResult::ok ? 0 : 1;
+}
+// m interleaved SPD tridiagonal systems of size n.
+export function ptsv_batch_solve(double* d, double* e, double* b, i64* info, int n, int m) -> int {
+    const BlasResult r = dptsv_batch(n, m, d, e, b, info);
+    return r.tag == BlasResult::ok ? 0 : 1;
+}

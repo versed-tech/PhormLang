@@ -1,0 +1,35 @@
+// Regression: `g = g` for a GLOBAL of an owning type. The global store's borrow path
+// dropped the old value and then deep-copied from the same, now-destroyed, storage: a
+// string came back empty or garbage, an Array read a freed header (an "absurd size"
+// allocation). Locals never had it -- their store clones a possibly-aliasing right-hand
+// side first -- and the global path now does the same.
+import array;
+import string;
+import testkit;
+
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+
+string g_str = "long enough to live on the heap, not in SSO";
+int[] g_arr;
+int[]<1> g_buf;
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+    push(g_arr, 4);
+    push(g_arr, 5);
+    push(g_buf[0], 30);
+
+    g_str = g_str;
+    g_arr = g_arr;
+    g_buf = g_buf;
+
+    fails += eq_i("string global survives g = g", int(len(g_str)), 43);
+    fails += eq_i("Array global survives g = g", g_arr[0] + g_arr[1], 9);
+    fails += eq_i("owning buffer global survives g = g", total(g_buf), 30);
+    return fails;
+}

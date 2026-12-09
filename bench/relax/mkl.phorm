@@ -1,0 +1,44 @@
+// oneMKL -- a second reference for the relaxation sweeps, beside
+// hypre: its inspector-executor sparse BLAS, whose symmetric Gauss-Seidel (`mkl_sparse_d_symgs`)
+// is what Intel's optimized HPCG runs. Bench-only: the library never links it.
+//
+// oneMKL 2026.1, installed by winget (Intel.oneMKL) into the oneAPI tree on Windows, its runtime
+// (mkl_core, mkl_sequential / mkl_intel_thread, libiomp5md) beside mkl_rt.3.dll; on Linux the
+// oneAPI or distribution package's libmkl_rt.so.2. Found by name: put the oneAPI tree's bin
+// directory on PATH (Windows; oneAPI's setvars does it) or its lib directory on the loader's path
+// (Linux). A machine without it fails to load this module rather than skipping, so a missing
+// baseline is never read as a result. The `_64` entry points take 64-bit indices (MKL_INT64), as PoissonCsr stores them.
+//
+// symgs, per mkl_spblas.h, for a symmetric A = L + D + U: x0 = alpha x; (L + D) x1 = b - U x0;
+// (D + U) x = b - L x1 -- one forward Gauss-Seidel sweep, then one backward. The handle is an
+// opaque pointer, `u8*`; the functions return a sparse_status_t, 0 on success.
+
+export const int SPARSE_INDEX_BASE_ZERO      = 0;
+export const int SPARSE_OPERATION_NON_TRANSPOSE = 10;
+export const int SPARSE_MATRIX_TYPE_SYMMETRIC = 21;
+export const int SPARSE_FILL_MODE_LOWER      = 40;
+export const int SPARSE_FILL_MODE_UPPER      = 41;
+export const int SPARSE_DIAG_NON_UNIT        = 50;
+
+// struct matrix_descr, passed by value (three C enums, an int each).
+export struct MatrixDescr {
+    int type;
+    int mode;
+    int diag;
+}
+
+export #from #if (PLATFORM == "Windows") "mkl_rt.3.dll" #else "libmkl_rt.so.2" #endif {
+    extern function mkl_sparse_d_create_csr_64(u8** a, int indexing, i64 rows, i64 cols, i64* rows_start,
+                                               i64* rows_end, i64* col_indx, double* values) -> int;
+    extern function mkl_sparse_set_symgs_hint_64(u8* a, int operation, MatrixDescr descr, i64 expected_calls) -> int;
+    extern function mkl_sparse_optimize_64(u8* a) -> int;
+    extern function mkl_sparse_d_symgs_64(int op, u8* a, MatrixDescr descr, double alpha, const double* b,
+                                          double* x) -> int;
+    // y = alpha A x + beta y.
+    extern function mkl_sparse_d_mv_64(int op, double alpha, u8* a, MatrixDescr descr, const double* x, double beta,
+                                       double* y) -> int;
+    extern function mkl_sparse_destroy_64(u8* a) -> int;
+    // The C name: mkl_service.h's `mkl_set_num_threads` is a macro for it. The lowercase export is
+    // the Fortran entry point, which takes its argument by reference.
+    extern function MKL_Set_Num_Threads(int n) -> void;
+}

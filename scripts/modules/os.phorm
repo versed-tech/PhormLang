@@ -1,0 +1,156 @@
+// os.phorm — OS-level operations and C runtime wrappers
+
+import string;
+import array;
+
+#from #if (PLATFORM == "Windows") "ucrtbase" #else "libc.so.6" #endif {
+    extern function getenv(const char* name) -> char* as _c_getenv;
+    // The input is read only, and `*endptr` points INTO it, so both are `const char`: C's
+    // `char** endptr` is its const hole (an end pointer into a `const char*` typed writable).
+    extern function strtol(const char* str, const char** endptr, int base) -> int as _c_strtol;
+    extern function strtoull(const char* str, const char** endptr, int base) -> u64 as _c_strtoull;
+    extern function strtof(const char* str, const char** endptr) -> float as _c_strtof;
+}
+
+export function getenv(const char* name) -> char* {
+    return _c_getenv(name);
+}
+
+#if (PLATFORM == "Windows")
+#from "ucrtbase" { extern function _putenv_s(const char* name, const char* value) -> int as _c_putenv_s; }
+#else
+#from "libc.so.6" { extern function setenv(const char* name, const char* value, int overwrite) -> int as _c_setenv; }
+#endif
+
+// Sets this process's variable `name` to `value` (what getenv and a child process then see);
+// on Windows an empty value removes it. False when the C runtime refuses.
+export function setenv(const char* name, const char* value) -> bool {
+#if (PLATFORM == "Windows")
+    return _c_putenv_s(name, value) == 0;
+#else
+    return _c_setenv(name, value, 1) == 0;
+#endif
+}
+
+// The variable as a `string`, or `fallback` when it is unset or empty.
+//
+// WRAPPING getenv IN A string DIRECTLY IS A SEGFAULT WAITING FOR AN UNSET
+// VARIABLE: `string(getenv("X"))` hands a null `char*` to the char* constructor,
+// which calls strlen on it. POSIX leaves TMPDIR unset far more often than Windows
+// leaves TEMP unset, and the fault surfaces inside `string@char*` calling
+// `_c_strlen` with RDI=0, naming neither the variable nor the caller.
+//
+// EMPTY COUNTS AS UNSET, because a variable set to "" is no more usable than a
+// missing one to every caller that wants a path out of it, and the alternative is
+// each caller testing the length afterwards and one of them forgetting.
+export function getenv_or(const char* name, const char* fallback) -> string {
+    char* v = _c_getenv(name);
+    if (v ==@ null) { return fallback; }
+    string s = v;
+    if (len(s) == 0) { return fallback; }
+    return s;
+}
+
+// Parse an integer from a string. Returns true on success, writes result to *out.
+// Rejects empty strings, non-numeric input, and trailing non-whitespace. #nodiscard: on a
+// failure *out is not written, so a caller that does not look reads whatever it held.
+export #nodiscard function parse_int(const string s, int* out) -> bool {
+    const char* p = data(&s);
+    if (p ==@ null || *p == char(0)) { return false; }
+    const char* end = null;
+    *out = _c_strtol(p, &end, 10);
+    if (end ==@ p) { return false; }
+    while (*end == char(32) || *end == char(9)) { ++@end; }
+    return *end == char(0);
+}
+
+// Parse an UNSIGNED integer in `base` (2..36, or 0 to auto-detect a `0x` or
+// leading-`0` prefix). Returns true on success, writes result to *out. Same
+// contract as parse_int otherwise: rejects empty strings, non-numeric input and
+// trailing non-whitespace.
+//
+// It exists because parse_int is neither wide enough nor base-aware, so every
+// caller reading a hex address or a 64-bit immediate hand-rolled a digit loop
+// instead. Those loops share a failure mode worth naming: with no way to report
+// a bad digit they treat it as 0 and return a plausible number, so a malformed
+// address parses as a real one rather than as an error.
+//
+// A leading '-' is REJECTED rather than wrapped. strtoull accepts it and
+// silently returns a huge value, which for the addresses and immediates this is
+// built to read is never what the caller wanted.
+export function parse_uint(const string s, int base, u64* out) -> bool {
+    const char* p = data(&s);
+    if (p ==@ null || *p == char(0)) { return false; }
+    if (*p == char(45)) { return false; }        // '-'
+    const char* end = null;
+    *out = _c_strtoull(p, &end, base);
+    if (end ==@ p) { return false; }
+    while (*end == char(32) || *end == char(9)) { ++@end; }
+    return *end == char(0);
+}
+
+// Parse a float from a string. Returns true on success, writes result to *out.
+export function parse_float(string s, float* out) -> bool {
+    char* p = data(&s);
+    if (p ==@ null || *p == char(0)) { return false; }
+    char* end = null;
+    *out = _c_strtof(p, &end);
+    if (end ==@ p) { return false; }
+    while (*end == char(32) || *end == char(9)) { ++@end; }
+    return *end == char(0);
+}
+
+// Command-line arguments (Go `os.Args` / Rust `std::env::args` style): args()[0]
+// is the script/program path, args()[1..] the user-supplied arguments. Backed by
+// the runtime's argv snapshot rather than main()'s params, so it is readable
+// everywhere -- including module #on_entry / #on_exit hooks that run around main.
+export function args() -> string[] {
+    string[] out;
+    size_t n = __argc();
+    for 0..n: i { push(out, string(__argv(i))); }
+    return out;
+}
+
+// The CPU time this process has used so far, in microseconds: in its own code (user) and in the
+// kernel on its behalf (system). Two readings subtracted give what a stretch of work cost.
+export struct CpuTimes {
+    i64 user_us;
+    i64 system_us;
+};
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function GetCurrentProcess() -> i64 as _os_GetCurrentProcess;
+    // FILETIMEs: 100 ns units.
+    extern function GetProcessTimes(i64 process, u64* creation, u64* exit, u64* kernel, u64* user) -> int as _os_GetProcessTimes;
+}
+
+export function cpu_times() -> CpuTimes {
+    u64 creation = 0;
+    u64 exit = 0;
+    u64 kernel = 0;
+    u64 user = 0;
+    if (_os_GetProcessTimes(_os_GetCurrentProcess(), &creation, &exit, &kernel, &user) == 0) {
+        panic("cpu_times: GetProcessTimes failed");
+    }
+    CpuTimes t;
+    t.user_us = i64(user / 10);
+    t.system_us = i64(kernel / 10);
+    return t;
+}
+#else
+#from "libc.so.6" {
+    // struct rusage is 144 bytes on x86-64: ru_utime and ru_stime first, each a timeval of two
+    // 8-byte fields (seconds, microseconds), then fourteen longs.
+    extern function getrusage(int who, i64* usage) -> int as _os_getrusage;
+}
+
+export function cpu_times() -> CpuTimes {
+    i64<18> usage;
+    if (_os_getrusage(0, begin(usage)) != 0) { panic("cpu_times: getrusage failed"); }   // 0: RUSAGE_SELF
+    CpuTimes t;
+    t.user_us = usage[0] * 1000000 + usage[1];
+    t.system_us = usage[2] * 1000000 + usage[3];
+    return t;
+}
+#endif

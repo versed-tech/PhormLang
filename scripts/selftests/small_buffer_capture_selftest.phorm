@@ -1,0 +1,82 @@
+// Regression: a closure capturing a buffer of <= 8 bytes must not read its CONTENTS back
+// as its address. The capture copies the bytes into the environment; a body that binds the
+// variable to the slot's loaded value, where a buffer's value is its address, indexes a
+// captured `u8<8>` through 0x3938373635343332 and crashes.
+//
+// And a struct of 3, 5, 6 or 7 bytes, register-carried, so its bytes travel as a word:
+// taking the word for an address to copy from faults (a TfShape in cacotopos), and handing
+// back the slot's address as the value's bits reads garbage.
+import testkit;
+
+struct B3 { u8 x; u8 y; u8 z; }
+struct B5 { u8 a; u8 b; u8 c; u8 d; u8 e; }
+struct B6 { i16 a; i16 b; i16 c; }
+struct B7 { u8 a; u8 b; u8 c; u8 d; u8 e; u8 f; u8 g; }
+
+// A 3-byte struct copied from a pointer, then captured (the shape that crashed).
+function captured_b3(const B3* p) -> int {
+    const B3 s = *p;
+    auto f = closure () -> int { return int(s.x) * 100 + int(s.y) * 10 + s.z; };
+    return f();
+}
+
+// ... and its ADDRESS taken in the closure (`&s` to a callee): the captured value is spilled to a
+// slot of its own in two chunks, a word and a byte, and at -O2 DSE deleted the byte's store, so
+// the callee read a stale third field (cacotopos' TfShape lost its last bool under the JIT).
+struct Held { i64[] v; i64 w; }
+function read_b3(i64 k, const B3* b) -> Held {
+    Held h;
+    h.w = int(b.x) * 100 + int(b.y) * 10 + b.z;
+    push(h.v, k);
+    return h;
+}
+function via_closure(closure(i64) -> Held make) -> i64 { Held h = make(6); return h.w; }
+function captured_b3_address(const B3* p) -> i64 {
+    const B3 s = *p;
+    return via_closure(closure(i64 k) -> Held { return read_b3(k, &s); });
+}
+
+function sum8(u8<8> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 8; ++k) { s += b[k]; }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    u8<8> cap;
+    for (int k = 0; k < 8; ++k) { cap[k] = u8(50 + k); }
+    auto f = closure () -> int { return sum8(cap) + cap[7]; };
+    fails += eq_i("captured u8<8>: sum 50..57 plus its last element", f(), 428 + 57);
+    cap[0] = 0;
+    fails += eq_i("captured by value: the source changing does not reach it", f(), 428 + 57);
+
+    int<2> pair;
+    pair[0] = 7;
+    pair[1] = 35;
+    auto g = closure () -> int { return pair[0] + pair[1]; };
+    fails += eq_i("captured int<2>", g(), 42);
+
+    B3 b3;
+    b3.x = 2;
+    b3.y = 1;
+    b3.z = 9;
+    fails += eq_i("captured 3-byte struct, copied from a pointer", captured_b3(&b3), 219);
+    fails += eq_i64("captured 3-byte struct, its address passed on: the third field kept", captured_b3_address(&b3), 219);
+    B5 b5;
+    b5.a = 1;
+    b5.e = 200;
+    auto f5 = closure () -> int { return int(b5.a) + int(b5.e); };
+    fails += eq_i("captured 5-byte struct", f5(), 201);
+    B6 b6;
+    b6.a = -3;
+    b6.c = 1000;
+    auto f6 = closure () -> int { return int(b6.a) + int(b6.c); };
+    fails += eq_i("captured 6-byte struct, a negative field kept", f6(), 997);
+    B7 b7;
+    b7.a = 7;
+    b7.g = 250;
+    auto f7 = closure () -> int { return int(b7.a) + int(b7.g); };
+    fails += eq_i("captured 7-byte struct", f7(), 257);
+    return fails;
+}

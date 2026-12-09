@@ -1,0 +1,197 @@
+// string_min.phorm — minimal string + string_view for the ast.phorm repro.
+// `string` uses Array<char> as its backing — no SSO, everything goes through
+// array's copy/move/destroy paths. `string_view` is a non-owning {ptr, length}
+// pair with the default + copy ctors we added in the main prelude.
+
+import array_min;
+
+#if (PLATFORM == "Windows")
+#from "ucrtbase" {
+    extern function _snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
+    extern function _snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
+}
+#else
+#from "libc.so.6" {
+    extern function snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
+    extern function snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
+}
+#endif
+
+#from "ucrtbase" {
+    extern function puts(char* s) -> int as _c_puts;
+}
+
+// -----------------------------------------------------------------------------
+// string — heap-backed, backed by Array<char>
+// -----------------------------------------------------------------------------
+
+export struct string {
+    Array<char> buf;
+}
+
+// Each ctor explicitly initializes s.buf because Phorm doesn't auto-run
+// field ctors when the enclosing struct has a user ctor.
+//
+// Default — empty string
+function string() -> string {
+    string result;
+    result.buf = Array<char>();
+    return result;
+}
+
+// Copy — deep-copy the backing array
+function string(const string* src) -> string {
+    string result;
+    result.buf = Array<char>();
+    result.buf = src.buf;
+    return result;
+}
+
+// Move — take the buffer, zero the origin so its destructor no-ops.
+function string(string&& src) -> string {
+    string result;
+    memcpy(&result.buf, &src.buf, sizeof<Array<char>>());
+    memset(&src.buf, 0, sizeof<Array<char>>());
+    return result;
+}
+
+// char*, size_t
+function string(char* data, size_t n) -> string {
+    string result;
+    result.buf = Array<char>();
+    for (size_t i = 0; i < n; ++i) {
+        push(&result.buf, data[i]);
+    }
+    return result;
+}
+
+// char* (null-terminated)
+function string(char* data) -> string {
+    string result;
+    result.buf = Array<char>();
+    size_t i = 0;
+    while (data[i] != char(0)) {
+        push(&result.buf, data[i]);
+        ++i;
+    }
+    return result;
+}
+
+destructor string {
+    // Array<char>'s destructor runs on this.buf implicitly via field destroy.
+}
+
+export function len(string s) -> size_t {
+    return len(s.buf);
+}
+
+export function data(string* s) -> char* {
+    return s.buf.ptr;
+}
+
+export function append(string* s, char* src, size_t n) -> void {
+    for (size_t i = 0; i < n; ++i) {
+        push(&s.buf, src[i]);
+    }
+}
+
+export function append(string* s, char* src) -> void {
+    size_t i = 0;
+    while (src[i] != char(0)) {
+        push(&s.buf, src[i]);
+        ++i;
+    }
+}
+
+export function append(string* s, string other) -> void {
+    append(s, data(&other), len(other));
+}
+
+export operator += (string* a, string b) -> void {
+    append(a, b);
+}
+
+export operator += (string* a, char* b) -> void {
+    append(a, b);
+}
+
+// Ensure null termination for C interop (puts). The buffer stays writable
+// via s.buf; we just guarantee the byte past len is 0.
+function _ensure_nul(string* s) -> void {
+    push(&s.buf, char(0));
+    _set_size(s.buf, len(s) - 1);
+}
+
+export function print(string s) -> void {
+    _ensure_nul(&s);
+    _c_puts(data(&s));
+}
+
+export function to_string(int val) -> string {
+    char<32> buf;
+    int n = _snprintf_int(begin(buf), 32, "%d", val);
+    return string(begin(buf), n);
+}
+
+export function to_string(size_t val) -> string {
+    char<32> buf;
+    int n = _snprintf_uint(begin(buf), 32, "%llu", val);
+    return string(begin(buf), n);
+}
+
+export function to_string(char* s) -> string {
+    return s;
+}
+
+export function to_string(string s) -> string {
+    return s;
+}
+
+// -----------------------------------------------------------------------------
+// string_view — non-owning {ptr, length}
+// -----------------------------------------------------------------------------
+
+export struct string_view {
+    char* ptr;
+    size_t length;
+}
+
+// Default — empty view (ptr=null, length=0)
+function string_view() -> string_view {
+    string_view result;
+    return result;
+}
+
+// Copy — trivial bit-copy equivalent
+function string_view(const string_view* src) -> string_view {
+    string_view result;
+    result.ptr =@ src.ptr;
+    result.length = src.length;
+    return result;
+}
+
+// char* (null-terminated) — caller keeps ownership of bytes
+function string_view(char* s) -> string_view {
+    string_view result;
+    result.ptr =@ s;
+    size_t n = 0;
+    while (s[n] != char(0)) { ++n; }
+    result.length = n;
+    return result;
+}
+
+// char* + length
+function string_view(char* s, size_t n) -> string_view {
+    string_view result;
+    result.ptr =@ s;
+    result.length = n;
+    return result;
+}
+
+// From string — view over the string's buffer
+function string_view(string s) -> string_view {
+    string_view result;
+    result.ptr =@ data(&s);
+    result.length = len(s);
+    return result;
+}

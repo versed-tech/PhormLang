@@ -1,0 +1,313 @@
+// bench/blas/banded_check.phorm -- the banded module against OpenBLAS's LAPACK and CBLAS:
+// dgtsv, dptsv, dgbsv (and dgbtrs transposed), dpbsv
+// (Upper and Lower) against LAPACKE_ on the same data, dgbmv and dsbmv against cblas_. Our
+// diagonal-major band is copied into LAPACK's column-major AB (AB(top + i - j, j) = A(i, j))
+// for each call. Checked: the solutions agree to a relative 1e-10 (random, well-conditioned
+// cases), the pivot sequences are identical, info is identical on singular and indefinite
+// inputs, the products agree to 1e-13. Reported: how many solutions are bit-identical (not
+// required: our JIT may fuse `a - b c` into one FMA where the Fortran rounds twice).
+//
+// Usage: PHORM_MODULES_PATH="bench/blas;bench;scripts/modules" phorm -O2 bench/blas/banded_check.phorm
+import array;
+import blas;
+import banded;
+import math;
+import openblas;
+import rng;
+import string;
+
+function uniform(Rng* g) -> double { return 2.0 * next_double(g) - 1.0; }
+
+// Running tallies of one routine's comparisons.
+struct Tally {
+    string name;
+    int cases;
+    int fails;
+    int identical;
+    double worst;
+}
+function Tally(char* name) -> Tally {
+    Tally t;
+    t.name = name;
+    return t;
+}
+// x against y over n: the relative max difference, counted into t.
+function compare(Tally* t, i64 n, const double* x, const double* y, double tol, const string what) -> void {
+    double num = 0.0;
+    double den = 0.0;
+    bool same = true;
+    for 0..n : i {
+        const double d = fabs(x[i] - y[i]);
+        if (d > num) { num = d; }
+        if (fabs(y[i]) > den) { den = fabs(y[i]); }
+        same = same && bit_cast<u64>(x[i]) == bit_cast<u64>(y[i]);
+    }
+    const double rel = den == 0.0 ? num : num / den;
+    t.cases += 1;
+    if (same) { t.identical += 1; }
+    if (rel > t.worst) { t.worst = rel; }
+    if (!(rel <= tol)) {
+        t.fails += 1;
+        print(`[FAIL] {t.name} {what}: relative difference {rel}`);
+    }
+}
+function flag(Tally* t, bool good, const string what) -> void {
+    t.cases += 1;
+    if (good) {
+        t.identical += 1;
+    } else {
+        t.fails += 1;
+        print(`[FAIL] {t.name} {what}`);
+    }
+}
+function report(const Tally* t) -> void {
+    print(`{t.name}: {t.cases} comparisons, {t.fails} failed, {t.identical} bit-identical, worst relative {t.worst}`);
+}
+
+// A random band (kl, ku) in our factoring storage (top = kl + ku, ldd = n) and in LAPACK's
+// column-major AB with ldab = 2 kl + ku + 1 (dgbsv's), its A rows from kl.
+struct GbCase {
+    i64 n;
+    i64 kl;
+    i64 ku;
+    double[] ours;
+    double[] lapack;
+}
+function GbCase(Rng* g, i64 n, i64 kl, i64 ku, bool dominant) -> GbCase {
+    GbCase c;
+    c.n = n;
+    c.kl = kl;
+    c.ku = ku;
+    const i64 rows = 2 * kl + ku + 1;
+    for 0..rows * n : k { push(c.ours, 0.0); push(c.lapack, 0.0); }
+    for 0..n : i {
+        for (i - kl > 0 ? i - kl : 0)..(i + ku + 1 < n ? i + ku + 1 : n) : j {
+            double v = uniform(g);
+            if (dominant && i == j) { v = v + double(kl + ku + 2); }
+            c.ours[(kl + ku - (j - i)) * n + i] = v;
+            c.lapack[(kl + ku + i - j) + j * rows] = v;
+        }
+    }
+    return c;
+}
+
+function gb_check(Rng* g, Tally* t, Tally* tt) -> void {
+    i64[] ns = [1, 3, 17, 120, 999];
+    i64[] kls = [0, 1, 2, 4];
+    i64[] kus = [0, 1, 3];
+    for ns : np {
+        const i64 n = *np;
+        for kls : klp {
+            const i64 kl = *klp;
+            for kus : kup {
+                const i64 ku = *kup;
+                for 0..2 : dom {
+                    GbCase c = GbCase(g, n, kl, ku, dom == 1);
+                    double[] b;
+                    for 0..n * 2 : k { push(b, uniform(g)); }
+                    double[] xo = b;
+                    double[] xl = b;
+                    double[] tro = b;
+                    double[] trl = b;
+                    i64[] po;
+                    int[] pl;
+                    for 0..n : i { push(po, 0); push(pl, 0); }
+                    double[] lu = c.ours;
+                    const BlasResult ro = dgbsv(Layout::ColMajor, n, kl, ku, 2, &lu[0], n, &po[0], &xo[0], n);
+                    const int rl = LAPACKE_dgbsv(LAPACK_COL_MAJOR, int(n), int(kl), int(ku), 2, &c.lapack[0],
+                                                 int(2 * kl + ku + 1), &pl[0], &xl[0], int(n));
+                    const string what = `n {n} kl {kl} ku {ku}{dom == 1 ? " dominant" : ""}`;
+                    const int info = ro.tag == BlasResult::ok ? 0 : ro.error.singular;
+                    // A pivot LAPACK finds exactly zero can be a rounding-level nonzero here: a fused
+                    // `a - b c` rounds once where the Fortran rounds twice (measured: n 120, kl 4, ku 0,
+                    // U(n, n) -1.1e-23 against 0; with --flag fp-contract=0 every dgbsv is bit-identical).
+                    bool same_info = info == rl;
+                    if (!same_info && info == 0 && rl > 0) {
+                        double big = 0.0;
+                        for 0..len(c.ours) : k { big = fabs(c.ours[k]) > big ? fabs(c.ours[k]) : big; }
+                        const double piv = fabs(lu[(kl + ku) * n + rl - 1]);
+                        same_info = piv <= 1e-14 * big;
+                        if (same_info) { print(`note: {t.name} {what}: LAPACK's pivot {rl} is 0, ours {piv} (rounding)`); }
+                    }
+                    flag(t, same_info, `{what}: info {info} against {rl}`);
+                    bool piv = true;
+                    for 0..n : i { piv = piv && po[i] + 1 == i64(pl[i]); }
+                    flag(t, piv, `{what}: the pivots`);
+                    if (rl != 0 || dom == 0) { continue; }   // a random band can be near singular
+                    compare(t, n * 2, &xo[0], &xl[0], 1e-10, what);
+                    must(dgbtrs(Layout::ColMajor, Transpose::Trans, n, kl, ku, 2, &lu[0], n, &po[0], &tro[0], n));
+                    LAPACKE_dgbtrs(LAPACK_COL_MAJOR, 'T', int(n), int(kl), int(ku), 2, &c.lapack[0], int(2 * kl + ku + 1),
+                                   &pl[0], &trl[0], int(n));
+                    compare(tt, n * 2, &tro[0], &trl[0], 1e-10, what);
+                }
+            }
+        }
+    }
+}
+
+function tri_check(Rng* g, Tally* tg, Tally* tp) -> void {
+    i64[] ns = [1, 2, 5, 64, 1000, 4097];
+    for ns : np {
+        const i64 n = *np;
+        for 0..3 : kind {
+            double[] dl;
+            double[] d;
+            double[] du;
+            for 0..n : i {
+                push(d, kind == 2 ? 4.0 + uniform(g) : (kind == 1 ? 0.1 * uniform(g) : uniform(g)));
+                push(dl, kind == 1 ? 2.0 + next_double(g) : uniform(g));
+                push(du, kind == 1 ? 2.0 + next_double(g) : uniform(g));
+            }
+            double[] b;
+            for 0..n * 3 : k { push(b, uniform(g)); }
+            double[] dlo = dl;
+            double[] do_ = d;
+            double[] duo = du;
+            double[] xo = b;
+            double[] xl = b;
+            const BlasResult ro = dgtsv(Layout::ColMajor, n, 3, &dlo[0], &do_[0], &duo[0], &xo[0], n);
+            const int rl = LAPACKE_dgtsv(LAPACK_COL_MAJOR, int(n), 3, &dl[0], &d[0], &du[0], &xl[0], int(n));
+            const int info = ro.tag == BlasResult::ok ? 0 : ro.error.singular;
+            flag(tg, info == rl, `n {n} kind {kind}: info {info} against {rl}`);
+            if (rl == 0) { compare(tg, n * 3, &xo[0], &xl[0], kind == 2 ? 1e-12 : 1e-8, `n {n} kind {kind}`); }
+        }
+        // SPD
+        double[] d;
+        double[] e;
+        for 0..n : i { push(d, 2.0 + next_double(g)); push(e, uniform(g)); }
+        if (n > 3) { d[n / 2] = -1.0 - next_double(g); }   // every other size: indefinite
+        double[] b;
+        for 0..n * 2 : k { push(b, uniform(g)); }
+        for 0..2 : pass {
+            double[] d1 = d;
+            double[] e1 = e;
+            double[] d2 = d;
+            double[] e2 = e;
+            double[] xo = b;
+            double[] xl = b;
+            if (pass == 1) {
+                for 0..n : i { d1[i] = fabs(d1[i]) + 2.0; d2[i] = d1[i]; }
+            }
+            const BlasResult ro = dptsv(Layout::ColMajor, n, 2, &d1[0], &e1[0], &xo[0], n);
+            const int rl = LAPACKE_dptsv(LAPACK_COL_MAJOR, int(n), 2, &d2[0], &e2[0], &xl[0], int(n));
+            const int info = ro.tag == BlasResult::ok ? 0 : ro.error.not_positive_definite;
+            flag(tp, info == rl, `n {n} pass {pass}: info {info} against {rl}`);
+            if (rl == 0) { compare(tp, n * 2, &xo[0], &xl[0], 1e-12, `n {n} pass {pass}`); }
+        }
+    }
+}
+
+function pb_check(Rng* g, Tally* t) -> void {
+    i64[] ns = [1, 6, 50, 700];
+    i64[] kds = [0, 1, 3, 9];
+    for ns : np {
+        const i64 n = *np;
+        for kds : kdp {
+            const i64 kd = *kdp;
+            for 0..2 : which {
+                const bool upper = which == 0;
+                const i64 lda = kd + 1;
+                double[] ours;
+                double[] lap;
+                for 0..lda * n : k { push(ours, 0.0); push(lap, 0.0); }
+                for 0..n : i {
+                    for i..(i + kd + 1 < n ? i + kd + 1 : n) : j {
+                        const double v = i == j ? 2.0 * double(kd) + 1.5 + next_double(g) : uniform(g);
+                        if (upper) {
+                            ours[(kd - (j - i)) * n + i] = v;
+                            lap[(kd + i - j) + j * lda] = v;
+                        } else {
+                            ours[(j - i) * n + j] = v;           // A(j, i), top = 0
+                            lap[(j - i) + i * lda] = v;          // AB(1 + j - i, i)
+                        }
+                    }
+                }
+                double[] b;
+                for 0..n : k { push(b, uniform(g)); }
+                double[] xo = b;
+                double[] xl = b;
+                const BlasResult ro = dpbsv(Layout::ColMajor, upper ? Uplo::Upper : Uplo::Lower, n, kd, 1, &ours[0], n,
+                                            &xo[0], n);
+                const int rl = LAPACKE_dpbsv(LAPACK_COL_MAJOR, upper ? 'U' : 'L', int(n), int(kd), 1, &lap[0], int(lda),
+                                             &xl[0], int(n));
+                const string what = `n {n} kd {kd} {upper ? "upper" : "lower"}`;
+                flag(t, (ro.tag == BlasResult::ok) == (rl == 0), `{what}: info against {rl}`);
+                if (rl == 0) { compare(t, n, &xo[0], &xl[0], 1e-12, what); }
+            }
+        }
+    }
+}
+
+function product_check(Rng* g, Tally* tg, Tally* ts) -> void {
+    i64[] ns = [1, 9, 1023, 1025, 5000];
+    for ns : np {
+        const i64 n = *np;
+        for 0..2 : tr {
+            const i64 kl = 2;
+            const i64 ku = 3;
+            const i64 lda = kl + ku + 1;
+            double[] ours;
+            double[] lap;
+            for 0..lda * n : k { push(ours, 0.0); push(lap, 0.0); }
+            for 0..n : i {
+                for (i - kl > 0 ? i - kl : 0)..(i + ku + 1 < n ? i + ku + 1 : n) : j {
+                    const double v = uniform(g);
+                    ours[(ku - (j - i)) * n + i] = v;
+                    lap[(ku + i - j) + j * lda] = v;
+                }
+            }
+            double[] x;
+            double[] y;
+            for 0..n : k { push(x, uniform(g)); push(y, uniform(g)); }
+            double[] yo = y;
+            double[] yl = y;
+            const bool trans = tr == 1;
+            must(dgbmv(trans ? Transpose::Trans : Transpose::NoTrans, n, kl, ku, 0.5, &ours[0], n, &x[0], 1, 1.5, &yo[0], 1));
+            cblas_dgbmv(CBLAS_COL_MAJOR, trans ? CBLAS_TRANS : CBLAS_NO_TRANS, int(n), int(n), int(kl), int(ku), 0.5,
+                        &lap[0], int(lda), &x[0], 1, 1.5, &yl[0], 1);
+            compare(tg, n, &yo[0], &yl[0], 1e-13, `n {n} {trans ? "T" : "N"}`);
+        }
+        const i64 kd = 4;
+        double[] up;
+        double[] lap;
+        for 0..(kd + 1) * n : k { push(up, 0.0); push(lap, 0.0); }
+        for 0..n : i {
+            for i..(i + kd + 1 < n ? i + kd + 1 : n) : j {
+                const double v = uniform(g);
+                up[(kd - (j - i)) * n + i] = v;
+                lap[(kd + i - j) + j * (kd + 1)] = v;
+            }
+        }
+        double[] x;
+        double[] y;
+        for 0..n : k { push(x, uniform(g)); push(y, uniform(g)); }
+        double[] yo = y;
+        double[] yl = y;
+        must(dsbmv(Uplo::Upper, n, kd, 2.0, &up[0], n, &x[0], 1, -1.0, &yo[0], 1));
+        cblas_dsbmv(CBLAS_COL_MAJOR, CBLAS_UPPER, int(n), int(kd), 2.0, &lap[0], int(kd + 1), &x[0], 1, -1.0, &yl[0], 1);
+        compare(ts, n, &yo[0], &yl[0], 1e-13, `n {n}`);
+    }
+}
+
+function main() -> int {
+    Rng g = 2207;
+    Tally gb = "dgbsv vs LAPACKE_dgbsv";
+    Tally gbt = "dgbtrs T vs LAPACKE_dgbtrs";
+    Tally gt = "dgtsv vs LAPACKE_dgtsv";
+    Tally pt = "dptsv vs LAPACKE_dptsv";
+    Tally pb = "dpbsv vs LAPACKE_dpbsv";
+    Tally gm = "dgbmv vs cblas_dgbmv";
+    Tally sm = "dsbmv vs cblas_dsbmv";
+    gb_check(&g, &gb, &gbt);
+    tri_check(&g, &gt, &pt);
+    pb_check(&g, &pb);
+    product_check(&g, &gm, &sm);
+    report(&gb);
+    report(&gbt);
+    report(&gt);
+    report(&pt);
+    report(&pb);
+    report(&gm);
+    report(&sm);
+    return gb.fails + gbt.fails + gt.fails + pt.fails + pb.fails + gm.fails + sm.fails;
+}

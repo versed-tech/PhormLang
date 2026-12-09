@@ -1,0 +1,67 @@
+// stats -- descriptive statistics of a data matrix (numerics library):
+// its column means, and its columns' sample covariance and correlation matrices. A data matrix
+// is a `matrix` with an observation a row and a variable a column, as on a worksheet.
+//
+// The covariance is (X - mean)^T (X - mean) / (rows - 1), the product through the core's gemm
+// (matrix.multiply); its two triangles are made equal afterwards, so a consumer reading either
+// one (dsyev reads one) sees the same matrix.
+import string;
+import array;
+import result;
+import math;
+import blas;
+import matrix;
+
+export function column_means(const matrix x) -> double[] {
+    double[] m;
+    resize(m, size_t(cols(x)));
+    for 0..rows(x) : i {
+        for 0..cols(x) : j { m[j] += *at(x, i, j); }
+    }
+    for m : v { v /= double(rows(x)); }
+    return m;
+}
+
+// The data less its column means.
+export function centred(const matrix x) -> matrix {
+    double[] m = column_means(x);
+    matrix c = x;
+    for 0..rows(x) : i {
+        for 0..cols(x) : j { *at(c, i, j) -= m[j]; }
+    }
+    return c;
+}
+
+// The sample covariance of the columns, divided by rows - 1.
+export function covariance(const matrix x) -> Result<string, matrix> {
+    if (rows(x) < 2) { return Result<string, matrix>::error("a covariance needs two observations"); }
+    matrix d = centred(x);
+    Result<SolveError, matrix> p = multiply(d, Transpose::Trans, d, Transpose::NoTrans);
+    if (p.tag == Result<SolveError, matrix>::error) { return Result<string, matrix>::error(to_string(p.error)); }
+    matrix c = p.ok;
+    const i64 n = cols(c);
+    const double scale = 1.0 / double(rows(x) - 1);
+    for 0..n : i {
+        for i..n : j {
+            const double v = *at(c, i, j) * scale;
+            *at(c, i, j) = v;
+            *at(c, j, i) = v;
+        }
+    }
+    return Result<string, matrix>::ok(c);
+}
+
+// The correlation of the columns: the covariance over the two standard deviations, 1 on the
+// diagonal. A column that does not vary has none.
+export function correlation(const matrix x) -> Result<string, matrix> {
+    matrix c = covariance(x)!;
+    const i64 n = cols(c);
+    for 0..n : j {
+        if (*at(c, j, j) <= 0.0) { return Result<string, matrix>::error(`column {j + 1} does not vary`); }
+    }
+    matrix r = matrix_base<double>(n, n);
+    for 0..n : p {
+        for 0..n : q { *at(r, p, q) = p == q ? 1.0 : *at(c, p, q) / sqrt(*at(c, p, p) * *at(c, q, q)); }
+    }
+    return Result<string, matrix>::ok(r);
+}

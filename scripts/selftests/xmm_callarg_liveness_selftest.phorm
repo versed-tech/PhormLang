@@ -1,0 +1,75 @@
+// A double the allocator seats in a call's ARGUMENT register must survive to the
+// call that reads it, however many blocks away that call is.
+//
+// Under SysV every XMM is caller-saved and doubles travel in XMM0..7, so a
+// loop-carried double can live in the very register a later call takes it in
+// (`curY` in XMM1 below). The XMM liveness peephole relies on
+// `InstrAccess::getXmmUses` listing a CALL's XMM arguments; if it does not, XMM1
+// looks dead at the end of the block that last set it and the copy is deleted.
+// Linux -O2 only, both engines. Win64 marshals FP arguments in the call's own
+// block, so there this passes either way.
+import array;
+import fs;
+import testkit;
+
+#noinline function emit(int* acc, double a, double b, double c, double d,
+                        double e, double f) -> void {
+    *acc = *acc + int(a + 3.0 * b + 5.0 * c + 7.0 * d + 11.0 * e + 13.0 * f);
+}
+
+#noinline function side(int* acc, double x, double y) -> void {
+    *acc = *acc + int(x) - int(y);
+}
+
+// ttf's `_simple_outline`, reduced: doubles carried around a loop, updated on some
+// paths, calls on others, and used by a call after it.
+function walk() -> int {
+    int[] xs = [3, 8, 2, 9, 4, 7, 1, 6, 5, 10];
+    int[] ys = [5, 1, 7, 2, 8, 3, 9, 4, 6, 11];
+    bool[] on = [true, false, false, true, false, true, true, false, true, false];
+    int acc = 0;
+    for 0..3 : lap {
+        double sx = double(xs[0] + int(lap));
+        double sy = ys[0];
+        double curX = sx;
+        double curY = sy;
+        bool havePending = false;
+        double pcx = 0.0;
+        double pcy = 0.0;
+        for 1..len(xs) : k {
+            double px = xs[k];
+            double py = ys[k];
+            if (on[k]) {
+                if (havePending) {
+                    emit(&acc, curX, curY, pcx, pcy, px, py);
+                    havePending = false;
+                } else {
+                    side(&acc, px, py);
+                }
+                curX = px;
+                curY = py;
+                continue;
+            }
+            if (havePending) {
+                double mx = (pcx + px) * 0.5;
+                double my = (pcy + py) * 0.5;
+                emit(&acc, curX, curY, pcx, pcy, mx, my);
+                curX = mx;
+                curY = my;
+            }
+            pcx = px;
+            pcy = py;
+            havePending = true;
+        }
+        if (havePending) {
+            emit(&acc, curX, curY, pcx, pcy, sx, sy);
+        }
+    }
+    return acc;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("loop-carried doubles reach every call intact", walk(), 3153);
+    return fails;
+}

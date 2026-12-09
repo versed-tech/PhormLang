@@ -1,0 +1,205 @@
+// Self-test: an accumulator that adds a value not changing in its loop (`s += c`) has the
+// closed form start + trips * c, and the compiler replaces the loop by it. Every function
+// here is such a loop or a near miss of one, and each expected value is a product worked
+// out apart from any loop, so a closed form that is off by a step, skips the zero-trip
+// case, or is taken where the addend does change shows as a wrong total.
+import testkit;
+
+#noinline function add_const(int n) -> i64 {
+    i64 s = 0;
+    for 0..n : _ { s += 7; }
+    return s;
+}
+
+#noinline function add_param(int n, i64 c) -> i64 {
+    i64 s = 0;
+    for 0..n : _ { s += c; }
+    return s;
+}
+
+#noinline function add_from(int n, i64 start, i64 c) -> i64 {
+    i64 s = start;
+    for 0..n : _ { s += c; }
+    return s;
+}
+
+#noinline function sub_param(int n, i64 c) -> i64 {
+    i64 s = 0;
+    for 0..n : _ { s -= c; }
+    return s;
+}
+
+// The addend is an int widened once: the same value every iteration.
+#noinline function add_widened(int n, int c) -> i64 {
+    i64 s = 0;
+    for 0..n : _ { s += c; }
+    return s;
+}
+
+// Two addends a step: the step is their sum.
+#noinline function add_two(int n, i64 a, i64 b) -> i64 {
+    i64 s = 0;
+    for 0..n : _ { s += a; s += b; }
+    return s;
+}
+
+// The addend is computed in the loop from values that do not change in it.
+#noinline function add_product(int n, i64 a, i64 b) -> i64 {
+    i64 s = 0;
+    for 0..n : _ { s += a * b; }
+    return s;
+}
+
+#noinline function add_unsigned(int n, u64 c) -> u64 {
+    u64 s = 0;
+    for 0..n : _ { s += c; }
+    return s;
+}
+
+// The test at the top of the loop, as written.
+#noinline function add_while(int n, i64 c) -> i64 {
+    i64 s = 0;
+    int i = 0;
+    while (i < n) { s += c; ++i; }
+    return s;
+}
+
+#noinline function add_down(int n, i64 c) -> i64 {
+    i64 s = 0;
+    for (int i = n; i > 0; --i) { s += c; }
+    return s;
+}
+
+// A stride of two: ceil(n / 2) trips.
+#noinline function add_stride(int n, i64 c) -> i64 {
+    i64 s = 0;
+    for (int i = 0; i < n; i += 2) { s += c; }
+    return s;
+}
+
+// An int accumulator wraps at 32 bits; its total is the wrapped one.
+#noinline function add_int(int n, int c) -> i64 {
+    int s = 0;
+    for 0..n : _ { s += c; }
+    i64 w = s;
+    return w;
+}
+
+// The value before the last update, read after the loop: one step behind the total.
+#noinline function before_last(int n, i64 c) -> i64 {
+    i64 s = 0;
+    i64 prev = 0;
+    for 0..n : _ { prev = s; s += c; }
+    return prev;
+}
+
+// An inclusive range tests its counter ahead of the step, so the count of steps the counter
+// takes is one short of the count of updates: a closed form built on it is one update behind
+// the value live after the loop.
+#noinline function add_inclusive(i64 lo, i64 hi, i64 c) -> i64 {
+    i64 s = 0;
+    for lo..=hi : _ { s += c; }
+    return s;
+}
+
+#noinline function sum_inclusive(i64 lo, i64 hi) -> i64 {
+    i64 s = 0;
+    for lo..=hi : j { s += j; }
+    return s;
+}
+
+// Near misses: the addend changes in the loop, or the loop has a second way out.
+#noinline function add_scaled_counter(int n, i64 c) -> i64 {
+    i64 s = 0;
+    for 0..n : i { s += i * c; }
+    return s;
+}
+
+#noinline function add_until(int n, int stop, i64 c) -> i64 {
+    i64 s = 0;
+    for 0..n : i {
+        if (i == stop) { break; }
+        s += c;
+    }
+    return s;
+}
+
+#noinline function add_changing(int n, i64 c) -> i64 {
+    i64 s = 0;
+    i64 d = c;
+    for 0..n : _ { s += d; d += 1; }
+    return s;
+}
+
+// Two accumulators in one loop, and one inside another's loop.
+#noinline function add_pair(int n, i64 a, i64 b) -> i64 {
+    i64 s = 0;
+    i64 t = 0;
+    for 0..n : _ { s += a; t += b; }
+    return s * 1000 + t;
+}
+
+#noinline function add_nested(int rows, int cols, i64 c) -> i64 {
+    i64 s = 0;
+    for 0..rows : _ {
+        for 0..cols : _ { s += c; }
+    }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    const i64 big = 0x7FFFFFFFFFFFFFFF;
+
+    fails += eq_i64("7 ten times", add_const(10), 70);
+    fails += eq_i64("7 no times", add_const(0), 0);
+    fails += eq_i64("7 a negative count of times", add_const(-5), 0);
+
+    fails += eq_i64("c ten times", add_param(10, 9), 90);
+    fails += eq_i64("a negative c", add_param(10, -4), -40);
+    fails += eq_i64("c no times", add_param(0, 9), 0);
+    fails += eq_i64("c a negative count of times", add_param(-3, 9), 0);
+    fails += eq_i64("c once", add_param(1, 9), 9);
+    fails += eq_i64("a c that wraps the total", add_param(3, big), big * 3);
+
+    fails += eq_i64("from a start", add_from(6, 100, 5), 130);
+    fails += eq_i64("from a start, no trips", add_from(0, 100, 5), 100);
+    fails += eq_i64("subtracting", sub_param(6, 5), -30);
+    fails += eq_i64("a widened int", add_widened(10, -3), -30);
+    fails += eq_i64("two addends", add_two(4, 3, 10), 52);
+    fails += eq_i64("a product of two", add_product(5, 3, 7), 105);
+    fails += eq_u64("unsigned, wrapping", add_unsigned(4, 0x8000000000000001), 4);
+    fails += eq_i64("a while loop", add_while(8, 6), 48);
+    fails += eq_i64("a while loop, no trips", add_while(0, 6), 0);
+    fails += eq_i64("counting down", add_down(8, 6), 48);
+    fails += eq_i64("counting down, no trips", add_down(0, 6), 0);
+    fails += eq_i64("a stride of two, even", add_stride(8, 5), 20);
+    fails += eq_i64("a stride of two, odd", add_stride(9, 5), 25);
+
+    // 10 * 1000000007 = 10000000070, which is 1410065478 as an int.
+    fails += eq_i64("an int total that wraps", add_int(10, 1000000007), 1410065478);
+    fails += eq_i64("an int total that fits", add_int(10, 12), 120);
+
+    fails += eq_i64("the value before the last update", before_last(5, 4), 16);
+    fails += eq_i64("before the last update, one trip", before_last(1, 4), 0);
+    fails += eq_i64("before the last update, no trips", before_last(0, 4), 0);
+
+    fails += eq_i64("an inclusive range", add_inclusive(4, 10, 5), 35);
+    fails += eq_i64("an inclusive range of one", add_inclusive(4, 4, 5), 5);
+    fails += eq_i64("an inclusive range of none", add_inclusive(5, 4, 5), 0);
+    // 4 + 5 + ... + 10 = 49.
+    fails += eq_i64("an inclusive range's own sum", sum_inclusive(4, 10), 49);
+    fails += eq_i64("an inclusive range's own sum, one term", sum_inclusive(4, 4), 4);
+
+    // 0 + 1 + ... + 9 = 45.
+    fails += eq_i64("a scaled counter", add_scaled_counter(10, 3), 135);
+    fails += eq_i64("stopped early", add_until(10, 4, 5), 20);
+    fails += eq_i64("never stopped", add_until(10, 99, 5), 50);
+    // 5 + 6 + 7 + 8 = 26.
+    fails += eq_i64("an addend that changes", add_changing(4, 5), 26);
+
+    fails += eq_i64("two accumulators", add_pair(7, 3, 5), 21035);
+    fails += eq_i64("a nest", add_nested(6, 7, 2), 84);
+    fails += eq_i64("a nest with an empty inner loop", add_nested(6, 0, 2), 0);
+    return fails;
+}

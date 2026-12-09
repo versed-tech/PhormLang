@@ -1,0 +1,193 @@
+#include <transphorm/cfg/transforms/remat.h>
+
+#include <inphorm/ir_ops.h>
+
+#include <transphorm/ir_access.h>                // InstrAccess::isXmmVirtual, isGprVirtual
+#include <transphorm/op_registry.h>
+
+#include <optional>
+
+
+// A rematerialization ROOT: a def with NO live register/memory inputs, so
+// re-emitting it anywhere reproduces the exact value. `MOV_RI` (integer / FP
+// bit-pattern constant) plus the baked-absolute address materializations
+// (`GLOBAL_ADDR`/`RODATA_ADDR` carry their offset in `disp`; `FUNC_ADDR` carries
+// its target in `funcName`) — none read a register. A broadcast pool constant
+// (VBROADCASTSD_RC / SS_RC, the bits in imm) is one too: one load, where a
+// `mov ; vmovq ; vbroadcastsd` chain rematerializes as three; and a scalar pool
+// constant (VMOVSD_RC / SS_RC), one load where `mov ; vmovq` is two.
+static bool isRematRoot(Op op) {
+    return op == Op::MOV_RI ||
+           op == OpRegistry::GLOBAL_ADDR ||
+           op == OpRegistry::RODATA_ADDR ||
+           op == OpRegistry::FUNC_ADDR ||
+           op == Op::VBROADCASTSD_RC || op == Op::VBROADCASTSS_RC ||
+           op == Op::VMOVSD_RC || op == Op::VMOVSS_RC;
+}
+
+// Instruction-level root test. An opcode root (above) OR a constant-address
+// `LEA_R` — `lea rd,[rip+disp]` (no base, no index: rs1==rs2==NO_REG) bakes a
+// fixed RIP-relative address with no register inputs, exactly like the *_ADDR
+// roots (the post-lowering form of RODATA_ADDR/GLOBAL_ADDR, which is what
+// survives to the spiller / post-lowering LICM). An indexed or based LEA is
+// handled as a chain LINK below, not a root.
+// The zero idiom before RegRewrite (fpZeroIdioms: rs1 unset) is a root too, as LLVM
+// rematerializes V_SET0.
+static bool isRematRootInstr(const Instruction& d) {
+    return isRematRoot(d.op) ||
+           (d.op == Op::LEA_R && d.rs1 == NO_REG && d.rs2 == NO_REG) ||
+           InstrAccess::isUnboundFpZero(d);
+}
+
+// A chain LINK forwards its single register input to its source: the copy
+// family, and a based-but-not-indexed `LEA_R` (`lea rd,[base+disp]`, rs2==NO_REG)
+// whose address is its base plus a constant — rematerializable iff the base is.
+// An indexed LEA (rs2!=NO_REG) has a second input the walk doesn't follow, so it
+// is conservatively NOT rematerializable.
+// The GPR->xmm lifts and the register broadcasts are links too, so a broadcast
+// CONSTANT (`mov_ri ; vmovd ; vpbroadcastb`, the mask-build idiom's '\n' or
+// case-fold byte) recomputes after a call instead of taking a 32-byte spill and
+// reload there, which a per-line scan otherwise pays on every line -- and
+// hoistRematChains lifts the whole splat out of a loop: with VBROADCASTSS / SD and
+// VPBROADCASTD left out, the `mov` and `vmovd` of an SLP tree's constant would go to
+// the preheader and its `vbroadcastss` run every iteration.
+static bool isRematChainLink(const Instruction& d) {
+    if (InstrAccess::moveSource(d) != NO_REG) return true;
+    if (d.rs1 == NO_REG || d.rs2 != NO_REG) return false;
+    return d.op == Op::MOVQ_XR || d.op == Op::MOVD_RX || d.op == Op::LEA_R ||
+           d.op == Op::MOVD_XR || d.op == Op::VMOVD_XR || d.op == Op::VMOVQ_XR ||
+           d.op == Op::VPBROADCASTB_RR || d.op == Op::VPBROADCASTD_RR ||
+           d.op == Op::VBROADCASTSS_RR || d.op == Op::VBROADCASTSD_RR;
+}
+
+DefLookup defLookupOf(const std::unordered_map<VReg, const Instruction*>& defOf) {
+    return [&defOf](VReg v) -> const Instruction* {
+        auto it = defOf.find(v);
+        return it == defOf.end() ? nullptr : it->second;
+    };
+}
+
+bool isRematerializable(VReg v, const DefLookup& defOf, int depth) {
+    if (depth > 8) return false;          // SSA ⇒ no cycle; bound anyway
+    const Instruction* def = defOf(v);
+    if (!def) return false;
+    const Instruction& d = *def;
+    // Opt-out: a def explicitly marked NO_HOIST cannot be lifted. Used by
+    // reverseLoops to keep an inner reversed loop's per-outer-iter IV
+    // reset from being hoisted to the outer preheader (where it would
+    // only run once per outer-loop invocation -- see FLAG_NO_HOIST).
+    if (d.hasFlag(FLAG_NO_HOIST)) return false;
+    if (isRematRootInstr(d)) return true;  // constant / baked-address root
+    if (isRematChainLink(d))
+        return isRematerializable(d.rs1, defOf, depth + 1);  // walk the chain
+    return false;
+}
+
+bool collectRematChain(VReg v, const DefLookup& defOf, InstrVec& chainOut) {
+    InstrVec rev;         // v-first; reversed at the end
+    VReg cur = v;
+    for (int depth = 0; depth <= 8; ++depth) {
+        const Instruction* def = defOf(cur);
+        if (!def) return false;
+        const Instruction& d = *def;
+        rev.push_back(d);
+        if (isRematRootInstr(d)) {         // root reached (const / baked address)
+            chainOut.assign(rev.rbegin(), rev.rend());
+            return true;
+        }
+        if (isRematChainLink(d)) {
+            cur = d.rs1;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool isRematFromLiveCandidate(const Instruction& d, const Function* fn) {
+    switch (d.op) {
+        case Op::LEA_R:
+        case Op::ADD_RI: case Op::SUB_RI: case Op::AND_RI: case Op::OR_RI: case Op::XOR_RI:
+        case Op::SHL_RI: case Op::SHR_RI: case Op::SAR_RI:
+        case Op::ADD_RR: case Op::SUB_RR: case Op::AND_RR: case Op::OR_RR: case Op::XOR_RR:
+        case Op::MOV_RR: case Op::COPY: case Op::MOVX_RR:
+        case Op::INC_R: case Op::DEC_R: case Op::NEG_R: case Op::NOT_R:
+            break;
+        default:
+            return false;   // memory, calls, division, flag readers, phis: GCC refuses them too
+    }
+    if (d.hasFlag(FLAG_NO_HOIST)) return false;
+    const VReg def = InstrAccess::getDef(d);
+    if (!InstrAccess::isGprVirtual(def, fn)) return false;
+    VRegList uses;
+    InstrAccess::getUses(d, uses);
+    if (uses.empty() || uses.size() > 2) return false;
+    for (VReg u : uses)
+        if (u == def || !InstrAccess::isGprVirtual(u, fn)) return false;
+    return true;
+}
+
+bool rematFromLiveForm(VReg v, const std::unordered_map<VReg, const Instruction*>& defOf,
+                       const Function* fn, RematFromLive& out) {
+    auto it = defOf.find(v);
+    if (it == defOf.end() || !fn || !isRematFromLiveCandidate(*it->second, fn)) return false;
+    out.def = *it->second;
+    out.names.clear();
+    InstrAccess::forEachUseSlot(out.def, [&](VReg x) {
+        std::vector<VReg> chain{x};
+        for (int guard = 0; guard < 16; ++guard) {
+            auto d = defOf.find(chain.back());
+            if (d == defOf.end()) break;
+            const VReg src = InstrAccess::valueCopySource(*fn, *d->second);
+            if (src == NO_REG) break;
+            chain.push_back(src);
+        }
+        out.names.push_back(std::move(chain));
+    });
+    return true;
+}
+
+bool rematAsFlagFreeLea(Instruction& r) {
+    if (r.size != 4 && r.size != 8) return false;
+    const std::optional<int32_t> disp = InstrAccess::leaDisplacement(r);
+    if (!disp || r.rs1 == NO_REG) return false;
+    const VReg base = r.rs1;
+    r.op  = Op::LEA_R;
+    r.imm = 0;
+    setMemOperand(r, RegAddr{base, NO_REG, 1, *disp, 0});
+    return true;
+}
+
+void emitRematCloneInto(
+    const InstrVec& chain,
+    VReg target,
+    VRegMinter& minter,
+    InstrVec& out,
+    VRegToVReg* prov) {
+    VRegToVReg remap;
+    for (size_t k = 0; k < chain.size(); ++k) {
+        const Instruction& orig = chain[k];
+        Instruction c = orig;             // copies op, imm, etc.
+        const bool isLast = (k + 1 == chain.size());
+        // A fresh intermediate keeps its class -- BOTH halves: the GPR/XMM pool
+        // and the natural width. The clone recomputes exactly orig.rd's value, so
+        // a narrow value stays narrow across rematerialization. That IS `mintLike`,
+        // which also seeds above the physreg boundary and publishes the high-water
+        // mark (vreg_minter.h). The final def writes `target`, whose class the
+        // caller already owns.
+        const VReg nv = isLast ? target
+                       : (orig.rd != NO_REG ? minter.mintLike(orig.rd)
+                                            : minter.mint(orig.size, false));
+        // Provenance: this clone recomputes orig's value -> same identity.
+        if (prov && nv != NO_REG && orig.rd != NO_REG && nv != orig.rd)
+            (*prov)[nv] = orig.rd;
+        if (c.rs1 != NO_REG) {
+            auto rit = remap.find(c.rs1);
+            if (rit != remap.end()) c.rs1 = rit->second;  // intra-chain wiring
+        }
+        if (orig.rd != NO_REG) remap[orig.rd] = nv;
+        c.rd = nv;
+        out.push_back(c);
+    }
+}
+

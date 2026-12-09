@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    inphorm.vcxproj : the IN-struction-form layer.
+
+    Standalone x86-64 encoder library : the per-Op instruction table
+    (`kInstrTable` + `kEncTable`), MachBuffer byte buffer, encode_row()
+    / encode_dispatch byte emitter, and the runtime extension API for
+    consumer-registered Ops (`registerInstr`). No FASM dep (the FASM
+    driver lives in prephorm). prephorm.exe links inphorm.lib (no
+    transphorm dep) and runs against kInstrTable to generate
+    enc_table.gen.cpp ; transphorm then compiles using the
+    freshly-generated table.
+  -->
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+Opt|x64">
+      <Configuration>Release+Opt</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+ASan|x64">
+      <Configuration>Release+ASan</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{C1D2E3F4-A5B6-4789-9ABC-DEF012345678}</ProjectGuid>
+    <RootNamespace>inphorm</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <!--
+    Include paths for inphorm sources:
+      $(ProjectDir)            = inphorm/             (for instr_table.h, encode_dispatch.h, ...)
+      $(ProjectDir)..\transphorm = transphorm/         (for ir_instruction.h's transphorm-side fields,
+                                                       jit_debug.h : headers still living in transphorm)
+    Note: this is INCLUDE-only; inphorm does NOT link transphorm.lib.
+    transphorm.lib will link inphorm.lib in the reverse direction.
+  -->
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>_DEBUG;_LIB;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_LIB;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <Optimization>MaxSpeed</Optimization>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_LIB;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <Optimization>MaxSpeed</Optimization>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableAddressSanitizer>true</EnableAddressSanitizer>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <!--
+    inphorm compiles ONLY the generated table + the table-driven dispatcher.
+    The table-free encoder core (instr_table / ir_ops / encode_row / mach_buffer
+    / operand_constraints / instr_format) is in cophorm.lib, which BOTH
+    inphorm and prephorm link. The .cpp files physically live in inphorm/
+    (cophorm.vcxproj compiles them in place).
+  -->
+  <ItemGroup>
+    <ClCompile Include="encode_dispatch.cpp" />
+    <ClCompile Include="enc_table.gen.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="instr_format.h" />
+    <ClInclude Include="instr_table.h" />
+    <ClInclude Include="ir_ops.h" />
+    <ClInclude Include="mach_buffer.h" />
+    <ClInclude Include="mem_access.h" />
+    <ClInclude Include="enc_table.h" />
+    <ClInclude Include="encode_dispatch.h" />
+    <ClInclude Include="x64_regs.h" />
+    <ClInclude Include="abi_arg.h" />
+    <ClInclude Include="avx_predicate.h" />
+    <ClInclude Include="operand_constraints.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Link the shared table-free encoder core. -->
+    <ProjectReference Include="..\cophorm\cophorm.vcxproj">
+      <Project>{d4e5f6a7-b8c9-4a1b-9c2d-3e4f5a6b7c8d}</Project>
+    </ProjectReference>
+    <!--
+      Build-order ONLY (no link): prephorm must build before inphorm so its
+      RegenEncTable target regenerates enc_table.gen.cpp (via the freshly-built
+      generator) BEFORE inphorm compiles it. prephorm does not depend on
+      inphorm (it links cophorm directly), so this makes no cycle.
+    -->
+    <ProjectReference Include="..\prephorm\prephorm.vcxproj">
+      <Project>{b3e1f2a4-c5d6-4789-abcd-ef0123456789}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+</Project>

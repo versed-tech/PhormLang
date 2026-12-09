@@ -1,0 +1,11 @@
+// Fixture B. Same private names as privmod_a, different values -- so a test can tell which
+// module's symbol was actually reached rather than only that something compiled.
+import std;
+
+string _shared_name;
+
+function _shared_helper() -> int { return 2; }
+
+export function pb_set(string v) -> void { _shared_name = v; }
+export function pb_get() -> string { return _shared_name; }
+export function pb_helper() -> int { return _shared_helper(); }

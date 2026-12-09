@@ -1,0 +1,46 @@
+// Smoke test for `compile_with_lsp` — confirms the new resolutions and
+// UFCS sections are populated and decoded into the AstBundle. Drives a
+// tiny snippet through the compiler and prints kind counts. Run via:
+//
+//     PHORM_MODULES_PATH=<repo>/scripts/modules \
+//         x64/Release/phorm.exe scripts/lsp_resolution_smoke.phorm
+
+import compiler;
+import std;
+
+function main() -> int {
+    // Exercises imported-type resolution through the LSP compile path: the
+    // buffer's `import string;` must load the string module into the store so
+    // the `string` type resolves. Regression guard: compile_with_lsp must
+    // precompile a buffer's imports.
+    string source = "import string;\nfunction main() -> int { string s = \"hi\"; return int(len(s)); }";
+    CompileResult r = compile_with_lsp(source);
+    print(`diagnostics={int(len(r.diagnostics))}`);
+    for 0..int(len(r.diagnostics)): di {
+        Diagnostic d = r.diagnostics[di];
+        print(`  diag[{di}] sev={d.severity} @{d.start_line}:{d.start_col}: {d.message}`);
+    }
+    print(`tokens={int(len(r.tokens))} resolutions={int(len(r.ast.resolutions))} ufcs={int(len(r.ast.ufcs_entries))}`);
+
+    int[] kindHist;
+    for 0..10: i { push(&kindHist, 0); }
+    for 0..int(len(r.ast.resolutions)): i {
+        Resolution res = r.ast.resolutions[i];
+        if (res.kind >= 0 && res.kind < 10) {
+            kindHist[res.kind] = kindHist[res.kind] + 1;
+        }
+    }
+    print("Resolution kind histogram:");
+    print(`  None=         {kindHist[0]}`);
+    print(`  Function=     {kindHist[1]}`);
+    print(`  Struct=       {kindHist[2]}`);
+    print(`  Enum=         {kindHist[3]}`);
+    print(`  EnumVariant=  {kindHist[4]}`);
+    print(`  Local=        {kindHist[5]}`);
+    print(`  Parameter=    {kindHist[6]}`);
+    print(`  Field=        {kindHist[7]}`);
+    print(`  Global=       {kindHist[8]}`);
+    print(`  Type=         {kindHist[9]}`);
+
+    return 0;
+}

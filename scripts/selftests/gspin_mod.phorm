@@ -1,0 +1,12 @@
+// actor_preempt_spec_chain_selftest's templates: an outer generic with no loop of its own whose
+// work is a loop in the generic it calls -- the shape of umap.set reaching _um_rehash. Not inlined,
+// so each stays a call: inlined, the loop lands in its caller and is charged there.
+export #noinline function<T> gs_inner(T n) -> T {
+    T acc = n - n;
+    for (T i = n - n; i < n; ++i) { acc += i & T(7); }
+    return acc;
+}
+
+export #noinline function<T> gs_outer(T n) -> T {
+    return gs_inner(n);
+}

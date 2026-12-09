@@ -1,0 +1,61 @@
+// Self-test: the textdiff module -- and the -O2 miscompile it caught.
+//
+// Stack-slot colouring may overlay two spill slots when both are written once,
+// from the same register, by adjacent SPILLs: they provably hold the same bits,
+// so the merge may ignore the interference BETWEEN THE TWINS -- but not the
+// duplicate's interference with everything else. Dropping the duplicate out of
+// the colouring entirely puts two simultaneously-live values on one stack slot:
+//
+//     mov rax, qword [slot5]   ; v0
+//     mov rbx, qword [slot5]   ; v3   <- v3's slot was slot2
+//     cmp eax, ebx                    ; compares a value with itself
+//
+// In diff_lines that makes `while (j < n)` read n as 0, so a 4-vs-3-line diff
+// reports 4 removes and ZERO adds.
+//
+// A selftest rather than a conphorm test: the failure needs diff_lines' real
+// shape -- the inlined line_eq (whose memcpy call drives the pressure that forces
+// the spill) and the trailing loop that reads `n` after the nest. A reduced `lcs`
+// function compiled in isolation does not spill the same way, so the RESULT of
+// the real module function is asserted, across interp/JIT x O0/O2.
+import string;
+import array;
+import textdiff;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    string a = "push rbx\npush rsi\nmov eax, 1\nret";
+    string b = "push rbx\nmov eax, 2\nret";
+
+    string_view[] la = split_lines(a);
+    string_view[] lb = split_lines(b);
+    fails += eq_i("split_lines a", int(len(la)), 4);
+    fails += eq_i("split_lines b", int(len(lb)), 3);
+
+    DiffOp[] ops = diff_lines(la, lb);
+
+    // The LCS is [push rbx, ret]: 2 equal, 2 removed, 1 added.
+    int only_a = 0;
+    int only_b = 0;
+    diff_counts(ops, &only_a, &only_b);
+    fails += eq_i("diff op count", int(len(ops)), 5);
+    fails += eq_i("lines only in a", only_a, 2);
+    // The decisive one: with `n` read as 0 the trailing `while (j < n)` never
+    // runs and this is 0 with ops=4.
+    fails += eq_i("lines only in b", only_b, 1);
+
+    // The ops must carry the right TEXT, not just the right shape -- a slot
+    // clobber shows up as a repeated line rather than a wrong count.
+    string joined = "";
+    for ops : op { joined += string(op.text); joined += "|"; }
+    fails += ok("diff ops carry their own text",
+                joined == "push rbx|push rsi|mov eax, 1|mov eax, 2|ret|");
+
+    // The renderer must not repeat a row either (the `push rbx x44` shape).
+    string rendered = render_side_by_side(ops, "l", "r", 24);
+    fails += ok("render mentions the phorm-only line", find(rendered, "mov eax, 1") != NPOS);
+
+    return fails;
+}

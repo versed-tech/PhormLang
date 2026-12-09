@@ -1,0 +1,98 @@
+// exercise_stable_array -- the ONE Phorm stable_array exerciser body, specialized per element
+// type. Same contract as exercise.phorm and exercise_small_array.phorm.
+//
+// THE SEQUENCE IS BUILT TO BE PREDICTABLE IN CLOSED FORM. Every term folded into `acc` is a
+// length, a flag whose value follows from the operation before it, or PREALLOC itself -- never
+// a heap capacity, and never anything address-derived. `inline_capacity` is safe to accumulate
+// where a shelf capacity would not be: it is exactly PREALLOC, a template argument, while a
+// shelf capacity is `_stable_shelf0_cap<T>() << s` and therefore a function of sizeof(T). An
+// oracle that varied per element type would be testing the slab arithmetic, not the container.
+//
+// With that rule the whole body must return
+//
+//     8 * P + 5
+//
+// per element type. Derivation, in order of the statements below:
+//
+//     len on empty                                    0
+//     empty flag                                     +1
+//     inline_capacity                                 +P
+//     len after P pushes (inline segment exactly full) +P
+//     len after P more   (first heap shelf reached)   +2P
+//     len after push_empty                            +(2P + 1)
+//     const reads, returning len                      +(2P + 1)
+//     empty flag after clear                          +1
+//     len after clear                                 +0
+//     len after one refilling push                    +1
+//                                                    = 8P + 5
+//
+// Two runs agreeing proves the two ports match each other; only the predicted value proves
+// either is right.
+//
+// CROSSING INTO THE SHELVES IS THE POINT. The 2P pushes take it one element past the inline
+// segment and into dynamic shelf 0, which is the transition this container exists for: before
+// it, indexing is a pointer add into the struct; after it, every access decomposes the index
+// into a shelf and a box with a divide, an ilog2 and two shifts.
+//
+// IT STOPS AT SHELF 0, deliberately. Shelf 1 begins at P + s0 elements, and s0 is 1024 for a
+// 4-byte T, so reaching it would need a thousand-iteration loop in a translation unit whose
+// COMPILE time is the measurement -- a longer loop, not another specialization, so it would
+// cost compile time while proving nothing extra about codegen. The multi-shelf path is
+// measured where it belongs, in run_stable_array_tu's traverse row, which walks 4096 elements
+// and therefore spans three shelves.
+//
+// NO COPY ANYWHERE. stable_array exports no copy constructor -- pointers into it are
+// permanent, so duplicating one would hand out two owners of the same shelves. The C++ port
+// deletes the copy rather than letting one be synthesized; this file simply never asks for it.
+//
+// Kept in lockstep with exercise_stable_array.hpp: same operations, same order.
+import stable_array;
+
+// The const readers, reached through a const receiver. There is no const `data`, `front` or
+// `back` to reach: the module exports none of them.
+export function<T, size_t P> stable_array_const_reads(const stable_array<T, P>* sa) -> size_t {
+    const T* a0 = at(sa, 0);
+    // `&sa[0]`, not `sa[0]`: the operator returns `T*`, but indexing AUTO-DEREFS it, so
+    // `sa[0]` is the element and `&sa[0]` is the pointer the operator actually returned.
+    const T* s0 = &sa[0];
+    return len(sa);
+}
+
+export function<T, size_t P> exercise_stable_array(T a_val, T b_val) -> size_t {
+    size_t acc = 0;
+
+    stable_array<T, P> sa;
+    acc += len(&sa);                          // 0
+    if (empty(&sa)) { acc += 1; }             // +1
+    acc += inline_capacity(&sa);              // +P
+
+    // Fill the inline segment exactly: the Pth push still does not touch the heap.
+    for 0..P : i { push(&sa, a_val); }
+    acc += len(&sa);                          // +P
+
+    // P more: this crosses into dynamic shelf 0, which is allocated on the first of them.
+    for 0..P : i { push(&sa, b_val); }
+    acc += len(&sa);                          // +2P
+
+    // The in-place form, which is the primary API: zeroed storage for the caller to fill.
+    T* slot = push_empty(&sa);
+    *slot = a_val;
+    acc += len(&sa);                          // +(2P + 1)
+
+    // Reached for the calls, not for the value: nothing address-derived is accumulated.
+    T* a1 = at(&sa, P);                       // the first element on a shelf
+    T* s1 = &sa[P];
+
+    acc += stable_array_const_reads(&sa);     // +(2P + 1)
+
+    clear(&sa);
+    if (empty(&sa)) { acc += 1; }             // +1
+    acc += len(&sa);                          // +0
+
+    // clear KEEPS the shelves, so this refills without allocating -- the property the
+    // DestroyAll shape exists for.
+    push(&sa, a_val);
+    acc += len(&sa);                          // +1
+
+    return acc;                               // 8P + 5
+}

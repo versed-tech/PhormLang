@@ -1,0 +1,75 @@
+// Self-test: a range loop whose bounds are narrower than its index. The index takes the
+// wider type, and each bound has to reach it extended as its own signedness says before the
+// index is set from it or compared with it. An `int` start kept its 32 bits: `for -1..n`
+// with an i64 n began at 4294967295 (`neg edx` leaving the upper half zero), so the JIT at
+// -O0 ran none of its iterations while the interpreter, whose registers are 64 bits wide,
+// ran them all. Each loop is checked by its trip count and the sum of its indices.
+import std;
+import testkit;
+
+#noinline function neg_lit(i64 n, i64* sum) -> i64 {
+    i64 c = 0;
+    for -1..n : i { ++c; *sum += i; }
+    return c;
+}
+
+#noinline function neg_lit3(i64 n, i64* sum) -> i64 {
+    i64 c = 0;
+    for -3..n : i { ++c; *sum += i; }
+    return c;
+}
+
+#noinline function int_start(int s, i64 n, i64* sum) -> i64 {
+    i64 c = 0;
+    for s..n : i { ++c; *sum += i; }
+    return c;
+}
+
+#noinline function narrow_end(i64 s, int e, i64* sum) -> i64 {
+    i64 c = 0;
+    for s..e : i { ++c; *sum += i; }
+    return c;
+}
+
+#noinline function u32_start(u32 s, i64 n, i64* sum) -> i64 {
+    i64 c = 0;
+    for s..n : i { ++c; *sum += i; }
+    return c;
+}
+
+#noinline function inclusive_neg(i64 n, i64* sum) -> i64 {
+    i64 c = 0;
+    for -2..=n : i { ++c; *sum += i; }
+    return c;
+}
+
+// The sum of a .. b - 1.
+function span_sum(i64 a, i64 b) -> i64 { return b <= a ? 0 : (a + b - 1) * (b - a) / 2; }
+
+function check(const string name, i64 c, i64 sum, i64 a, i64 b) -> int {
+    const i64 want_c = b > a ? b - a : 0;
+    const i64 want_s = span_sum(a, b);
+    return ok(`{name}: {c} iterations summing {sum} (want {want_c}, {want_s})`, c == want_c && sum == want_s);
+}
+
+function main() -> int {
+    int fails = 0;
+    i64 s = 0;
+    fails += check("for -1..n, n an i64", neg_lit(120, &s), s, -1, 120);
+    s = 0;
+    fails += check("for -3..n, n an i64", neg_lit3(5, &s), s, -3, 5);
+    s = 0;
+    fails += check("for -1..n, no iteration past n = -1", neg_lit(-1, &s), s, -1, -1);
+    s = 0;
+    fails += check("an int start of -7 to an i64 bound", int_start(-7, 10, &s), s, -7, 10);
+    s = 0;
+    fails += check("an int start of 3 to an i64 bound", int_start(3, 10, &s), s, 3, 10);
+    s = 0;
+    fails += check("an i64 start to an int end of -2", narrow_end(-9, -2, &s), s, -9, -2);
+    s = 0;
+    fails += check("a u32 start above 2^31, zero-extended", u32_start(4000000000, 4000000005, &s), s,
+                   4000000000, 4000000005);
+    s = 0;
+    fails += check("for -2..=n", inclusive_neg(3, &s), s, -2, 4);
+    return fails;
+}

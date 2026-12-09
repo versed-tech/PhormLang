@@ -1,0 +1,21 @@
+// A PRIVATE function's address, taken inside a body inlined across an import.
+// The producer is fnref_inline_mod; its header says why the split matters.
+import string;
+import fnref_inline_mod;
+import fnref_inline_mid_mod;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+    FnrefBox b;
+    fnref_install(&b);
+    fails += eq_i("the installed private function is the one called",
+                  b.op(null, string("ab"), 20), 42);
+
+    // The same body expanded inside ANOTHER module, and served to this program
+    // from that module's .pmod rather than compiled here.
+    FnrefBox m;
+    fnref_mid_install(&m);
+    fails += eq_i("and through a module that inlined it", m.op(null, string("ab"), 20), 42);
+    return fails;
+}

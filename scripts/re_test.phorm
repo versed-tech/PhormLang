@@ -1,0 +1,61 @@
+// Smoke test for the new FFI-based re.phorm module.
+
+import re;
+
+function main() -> int {
+    // ---- match (bool) + =~/!~ operators ----
+    string s = "abc123";
+    if (!(s =~ re_/\d+/))          return 1;
+    if (s !~ re_/\d+/)             return 2;
+    if (!("HELLO" =~ re_/hello/i)) return 3;
+
+    string t = "no digits here";
+    if (t =~ re_/\d+/)             return 4;
+    if (!(t !~ re_/\d+/))          return 5;
+
+    // ---- find: capture groups + offsets (UFCS, subject-first) ----
+    Re digits = re_/(\d+)/;
+    ReMatch m = s.find(digits);
+    if (!m.matched)               return 10;
+    if (m.start != 3)             return 11;
+    if (m.end != 6)               return 12;
+    if (len(m.groups) != 2)       return 13;
+    if (len(m.groups[0]) != 3)    return 14;
+    if (len(m.groups[1]) != 3)    return 15;
+
+    // ---- find_all: iterate every match ----
+    string text = "a1 b22 c333";
+    Array<ReMatch> all = text.find_all(re_/\d+/);
+    if (len(all) != 3)            return 20;
+    if (len(all[0].groups[0]) != 1) return 21;
+    if (len(all[1].groups[0]) != 2) return 22;
+    if (len(all[2].groups[0]) != 3) return 23;
+
+    // ---- replace: first match only ----
+    string subj = "abc123def456";
+    string r1 = subj.replace(re_/\d+/, "X");
+    if (r1 != "abcXdef456")        return 30;
+
+    // ---- replace_all: every match ----
+    string r2 = subj.replace_all(re_/\d+/, "X");
+    if (r2 != "abcXdefX")          return 31;
+
+    // ---- no-match preserves the subject ----
+    string r3 = t.replace_all(re_/\d+/, "X");
+    if (r3 != t)                   return 32;
+
+    // ---- container-for over `=~ /.../g` (returns Array<ReMatch>) ----
+    int count = 0;
+    int total_len = 0;
+    for text =~ re_/\d+/g : mm {
+        ++count;
+        total_len += int(len(mm.groups[0]));
+    }
+    if (count != 3)                return 40;
+    if (total_len != 6)            return 41;   // 1 + 2 + 3
+
+    // ---- bool sense of `=~` still works for non-g flag ----
+    if (!(text =~ re_/\d+/))        return 50;
+
+    return 0;
+}

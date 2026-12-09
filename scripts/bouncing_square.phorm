@@ -1,0 +1,70 @@
+// Tsoding-style raylib bouncing square demo
+// A red square bouncing off window edges
+
+#from "raylib.dll" {
+    extern function InitWindow(int width, int height, char* title) -> void;
+    extern function CloseWindow() -> void;
+    extern function WindowShouldClose() -> bool;
+    extern function BeginDrawing() -> void;
+    extern function EndDrawing() -> void;
+    extern function ClearBackground(u32 color) -> void;
+    extern function DrawRectangle(int x, int y, int width, int height, u32 color) -> void;
+    extern function SetTargetFPS(int fps) -> void;
+}
+
+function rgba(int r, int g, int b, int a) -> u32 {
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+function main() -> int {
+    // Window dimensions
+    int screenWidth = 800;
+    int screenHeight = 600;
+
+    // Square properties
+    int squareSize = 50;
+    int x = 100;
+    int y = 100;
+    int dx = 5;
+    int dy = 4;
+
+    // Colors
+    u32 bgColor = rgba(0, 0, 0, 255);        // Black
+    u32 redColor = rgba(230, 41, 55, 255);   // Red
+
+    InitWindow(screenWidth, screenHeight, "Bouncing Square");
+    SetTargetFPS(60);
+
+    until (WindowShouldClose()) {
+        // Update position
+        x += dx;
+        y += dy;
+
+        // Bounce off walls
+        if (x <= 0) {
+            x = 0;
+            dx = -dx;
+        }
+        if (x + squareSize >= screenWidth) {
+            x = screenWidth - squareSize;
+            dx = -dx;
+        }
+        if (y <= 0) {
+            y = 0;
+            dy = -dy;
+        }
+        if (y + squareSize >= screenHeight) {
+            y = screenHeight - squareSize;
+            dy = -dy;
+        }
+
+        // Draw
+        BeginDrawing();
+        ClearBackground(bgColor);
+        DrawRectangle(x, y, squareSize, squareSize, redColor);
+        EndDrawing();
+    }
+
+    CloseWindow();
+    return 0;
+}

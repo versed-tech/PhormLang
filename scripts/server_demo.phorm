@@ -1,0 +1,56 @@
+import webserver;
+import http_proto;
+
+function handle_home(HttpRequestView req) -> HttpResponse {
+    return html("<h1>Welcome to Phorm!</h1><p>A web server written in Phorm.</p>");
+}
+
+function handle_hello(HttpRequestView req) -> HttpResponse {
+    // Query pairs borrow the read buffer (HeaderView = string_view keys and
+    // values), so nothing is copied unless the handler keeps it.
+    HeaderView params = get_query(&req);
+    string_view name = "World";
+    try_get(&params, "name", &name);
+    return ok(`Hello, {name}!`);
+}
+
+function handle_users(HttpRequestView req) -> HttpResponse {
+    // Bind the bracket literal to an Array first: as a direct argument it is a
+    // JsonValue<3> buffer, which matches neither json_arr overload.
+    JsonValue[] names = [json_str("alice"), json_str("bob"), json_str("charlie")];
+    JsonValue users = json_arr(names);
+    return json_response(users);
+}
+
+function handle_echo(HttpRequestView req) -> HttpResponse {
+    return json_response(req.body);
+}
+
+function handle_quit(HttpRequestView req) -> HttpResponse {
+    request_shutdown();
+    return ok("quitting");
+}
+
+function main() -> int {
+    // use(logging);  // disabled for benchmarking — prints 2 lines per request
+    use(cors);
+    use(compression);
+
+    Route[] routes = [
+        get("/", handle_home),
+        get("/hello", handle_hello),
+        get("/api/users", handle_users),
+        post("/api/echo", handle_echo),
+        get("/quit", handle_quit),
+        static_files("/static", "./public")
+    ];
+
+    ServerConfig cfg = ServerConfig();
+    cfg.port = 9091;
+    cfg.cache_static = true;
+    cfg.cache_max_bytes = 10485760;  // 10MB
+    cfg.compress = true;
+    cfg.keep_alive_max = 0;  // unlimited requests per connection for benchmarks
+    serve(cfg, routes);
+    return 0;
+}

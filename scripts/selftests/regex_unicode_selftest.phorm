@@ -1,0 +1,236 @@
+// Self-test: regex's Unicode mode (the `u` flag): a pattern decoded as UTF-8, classes as
+// sets of scalars (UClass, compiled through the UTF-8 automaton forward and reversed),
+// \p{..}, set operations, \x{..} / \u{..}, inline flags, (?P<name>..) and verbose mode.
+//
+// PCRE2 in UTF + UCP mode (re's `u` flag) is the oracle wherever it has the syntax; where
+// it does not (Rust's &&, --, ~~, nested classes, \u{..}, != in \p), the expected spans
+// are written out.
+//
+// COMPILED ONLY: the UTF-8 automata are built and run over every case; the interpreter
+// configs took 15 s a stage and checked nothing the compiled ones do not.
+// selftest-configs: jit-O0 jit-O2
+import array;
+import string;
+import result;
+import testkit;
+import regex;
+import re;
+import unicode_utf8;
+import unicode;   // boundaries(Segmentation::word, ..), the oracle for \b{word}
+
+// A string of these bytes (UTF-8 the source should not carry as text: combining marks,
+// regional indicators).
+function _from_bytes(int[] bytes) -> string {
+    string s;
+    for bytes : b { push_back(&s, char(u8(*b))); }
+    return s;
+}
+
+function _spans_regex(string pattern, string flags, string input) -> string {
+    Result<regex.RegexError, regex.Re> c = re_compile(pattern, flags);
+    if (c.tag != Result<regex.RegexError, regex.Re>::ok) { return "<refused>"; }
+    regex.CaptureSet m = find_all(&input, c.ok);
+    string s;
+    for 0..m.count() : i {
+        regex.Captures k = m.at(i);
+        s << `({k.start},{k.end})`;
+    }
+    return s;
+}
+
+function _spans_pcre2(string pattern, string flags, string input) -> string {
+    re.Re pc = re.Re(data(pattern), data(flags));
+    if (pc.compiled ==@ null) { return "<pcre2 refused>"; }
+    Array<re.ReMatch> m = find_all(&input, pc);
+    string s;
+    for 0..len(m) : i { s << `({m[i].start},{m[i].end})`; }
+    return s;
+}
+
+// regex and PCRE2 agree on every match span.
+function _agree(string pattern, string flags, string input) -> int {
+    string mine = _spans_regex(pattern, flags, input);
+    string oracle = _spans_pcre2(pattern, flags, input);
+    if (mine != oracle) {
+        print(`  /{pattern}/{flags} on "{input}": regex {mine}, PCRE2 {oracle}`);
+        return 1;
+    }
+    return 0;
+}
+
+// A string of the given scalars, built from their UTF-8 (an editor cannot fold
+// U+212A KELVIN SIGN into a plain `K` here).
+function _utf8_of(u32[] cps) -> string {
+    string s;
+    for cps : cp {
+        u8<4> buf;
+        u32 n = utf8_encode(cp, &buf[0]);
+        for 0..n : i { push_back(&s, char(buf[i])); }
+    }
+    return s;
+}
+
+// regex under `flags` and PCRE2 under `pcre_flags` agree on every span.
+function _agree_flags(string pattern, string flags, string pcre_flags, string input) -> int {
+    string mine = _spans_regex(pattern, flags, input);
+    string pcre_pattern = pattern;
+    // PCRE2 has no (?-u); its byte mode is the absence of the u flag.
+    if (starts_with(pattern, "(?-u)")) { pcre_pattern = substr(pattern, 5); }
+    string oracle = _spans_pcre2(pcre_pattern, pcre_flags, input);
+    if (mine != oracle) {
+        print(`  /{pattern}/{flags} on "{input}": regex {mine}, PCRE2 /{pcre_pattern}/{pcre_flags} {oracle}`);
+        return 1;
+    }
+    return 0;
+}
+
+// The compile error's text, or "" when it compiles.
+function _error_of(string pattern, string flags) -> string {
+    Result<regex.RegexError, regex.Re> c = re_compile(pattern, flags);
+    if (c.tag == Result<regex.RegexError, regex.Re>::ok) { return ""; }
+    if (c.error.tag == regex.RegexError::Syntax) { return c.error.Syntax.message; }
+    return "<not a syntax error>";
+}
+
+function main() -> int {
+    int fails = 0;
+    string ru = "привет мир, Ωμέγα и ABC ×7";
+
+    int diverged = 0;
+    diverged += _agree("[а-я]+", "u", ru);
+    diverged += _agree("[^а-я ,]+", "u", ru);
+    diverged += _agree("[а-яΩ-ω]+", "u", ru);
+    diverged += _agree("\\p{Greek}+", "u", ru);
+    diverged += _agree("\\P{L}+", "u", ru);
+    diverged += _agree("\\pL+", "u", ru);
+    diverged += _agree("\\p{Lu}", "u", ru);
+    diverged += _agree("\\x{43C}и", "u", ru);
+    diverged += _agree("м.р", "u", ru);
+    diverged += _agree(".+", "u", ru);
+    diverged += _agree("[ω]", "iu", ru);
+    diverged += _agree("(?P<w>[а-я]+) (?P<x>[а-я]+)", "u", ru);
+    diverged += _agree("(?x) м  и  р   # a comment", "u", ru);
+    // Inline (?u), which PCRE2 spells as its `u` flag.
+    if (_spans_regex("(?u)[^\\x00-\\x7F]+", "", ru) != _spans_pcre2("[^\\x00-\\x7F]+", "u", ru)) {
+        print("  (?u)[^\\x00-\\x7F]+ differs from PCRE2's u flag");
+        ++diverged;
+    }
+    // Shapes that put a Unicode class into the reversed program (an inner literal with a
+    // class before it, a required literal after one).
+    diverged += _agree("[а-я]+ мир", "u", ru);
+    diverged += _agree("\\p{Greek}+ и", "u", ru);
+    diverged += _agree("[а-я]{2}ве", "u", ru);
+    fails += ok("Unicode mode agrees with PCRE2 (UTF + UCP) on every span", diverged == 0);
+
+    // Syntax PCRE2 lacks: Rust regex-syntax's set operators, nested classes, \u{..}, !=.
+    fails += eq_s("&& intersection", _spans_regex("[\\p{L}&&\\p{Greek}]+", "u", ru), "(21,31)");
+    fails += eq_s("-- difference", _spans_regex("[а-я--[и]]+", "u", "мир и"), "(0,2)(4,6)");
+    fails += eq_s("~~ symmetric difference", _spans_regex("[[a-c]~~[b-d]]+", "u", "abcd"), "(0,1)(3,4)");
+    fails += eq_s("nested classes", _spans_regex("[[а-в][x-z]]+", "u", "абгxyz"), "(0,4)(6,9)");
+    fails += eq_s("\\u{..}", _spans_regex("\\u{3A9}", "u", ru), "(21,23)");
+    fails += eq_s("\\p{sc!=Greek} on Greek and Latin", _spans_regex("\\p{sc!=Greek}+", "u", "ΩA"), "(2,3)");
+    // The UAX #29 break properties, as Rust's regex-syntax takes them (rebar's grapheme).
+    // "a", U+0301 and U+0302 (combining marks), "b"; "x" and the regional indicators F, R.
+    string marks = _from_bytes([0x61, 0xCC, 0x81, 0xCC, 0x82, 0x62]);
+    string flag = _from_bytes([0x78, 0xF0, 0x9F, 0x87, 0xAB, 0xF0, 0x9F, 0x87, 0xB7]);
+    fails += eq_s("\\p{gcb=Extend}: combining marks", _spans_regex("\\p{gcb=Extend}+", "u", marks), "(1,5)");
+    fails += eq_s("\\p{Grapheme_Cluster_Break=RI}", _spans_regex("\\p{Grapheme_Cluster_Break=RI}+", "u", flag), "(1,9)");
+    fails += eq_s("\\p{wb=Numeric}", _spans_regex("\\p{wb=Numeric}+", "u", "ab12c"), "(2,4)");
+    fails += eq_s("\\p{sb=Upper}", _spans_regex("\\p{sb=Upper}", "u", "aBc"), "(1,2)");
+    fails += ok("an unknown break value names the nearest one",
+        contains(_error_of("\\p{gcb=Extnd}", "u"), "did you mean 'Extend'"));
+
+    // Errors.
+    fails += ok("an unknown property names the nearest one",
+        contains(_error_of("\\p{Greeek}", "u"), "did you mean 'Greek'"));
+    fails += ok("\\p under (?-u) says which flag", contains(_error_of("(?-u)\\p{L}", ""), "`u` flag"));
+    string bad;
+    push_back(&bad, 'a');
+    push_back(&bad, char(0xFF));
+    fails += ok("a pattern that is not UTF-8 is refused in Unicode mode",
+        contains(_error_of(bad, "u"), "not valid UTF-8"));
+
+    // Unicode semantics for the existing syntax are the default (no flag).
+    string mixed = "Привет, мир! Ωμέγα 123 ٣٤٥ x_y";
+    int r3 = 0;
+    r3 += _agree_flags("\\w+", "", "u", mixed);
+    r3 += _agree_flags("\\W+", "", "u", mixed);
+    r3 += _agree_flags("\\d+", "", "u", mixed);
+    r3 += _agree_flags("\\D+", "", "u", mixed);
+    r3 += _agree_flags("[^\\w ]+", "", "u", mixed);
+    r3 += _agree_flags("привет", "i", "iu", mixed);
+    r3 += _agree_flags("ΩΜΈΓΑ", "i", "iu", mixed);
+    r3 += _agree_flags("\\p{Lu}+", "i", "iu", mixed);
+    r3 += _agree_flags("\\P{Lu}+", "i", "iu", "aB");
+    // (?-u) is byte mode exactly: \w is ASCII and `.` any byte but '\n'.
+    r3 += _agree_flags("(?-u)\\w+", "", "", mixed);
+    fails += ok("Unicode \\w \\d \\s and case folding agree with PCRE2 UTF + UCP", r3 == 0);
+
+    // \b and \B decide on the Unicode \w of the scalars either side (UTS #18 RL1.4).
+    int r4 = 0;
+    r4 += _agree_flags("\\b\\w+\\b", "", "u", mixed);
+    r4 += _agree_flags("\\bмир\\b", "", "u", "мир, мирный, мир");
+    fails += ok("Unicode \\b agrees with PCRE2 UCP", r4 == 0);
+    // Lone \b and \B match empty, which the PCRE2 wrapper cannot list (see above), so
+    // they are checked by what they mean: \b is exactly the ends of the \w runs.
+    string word_ends;
+    Result<regex.RegexError, regex.Re> wc = re_compile("\\w+", "");
+    regex.CaptureSet words = find_all(&mixed, wc.ok);
+    for 0..words.count() : i {
+        regex.Captures k = words.at(i);
+        word_ends << `({k.start},{k.start})({k.end},{k.end})`;
+    }
+    fails += eq_s("\\b is where \\w runs start and end", _spans_regex("\\b", "", mixed), word_ends);
+    // \B: between two word or two non-word scalars, and never inside a scalar.
+    fails += eq_s("\\B never splits a codepoint", _spans_regex("\\B", "", "мир ω ab"), "(2,2)(4,4)(11,11)");
+    // (?-u:\b) is the ASCII boundary: no word inside the Cyrillic, and the ASCII
+    // letters' edges as before.
+    fails += eq_s("(?-u:\\b) sees only ASCII words", _spans_regex("(?-u:\\b)", "", "a мир b"), "(0,0)(1,1)(9,9)(10,10)");
+
+    // \b{word}: UAX #29 word boundaries, exactly the unicode module's segmenter...
+    string prose = "can't stop: 3.14 мир's naïve";
+    string seg_ends;
+    for boundaries(Segmentation::word, prose) : b { seg_ends << `({*b},{*b})`; }
+    fails += eq_s("\\b{word} is the UAX #29 word boundaries", _spans_regex("\\b{word}", "", prose), seg_ends);
+    // ...which keep "can't" and "3.14" whole, where \b splits at the punctuation.
+    fails += eq_s("\\b{word} keeps can't whole", _spans_regex("\\b{word}can't\\b{word}", "", prose), "(0,5)");
+    fails += eq_s("\\b splits can't", _spans_regex("\\bcan\\b", "", prose), "(0,3)");
+    fails += eq_s("\\b{word} keeps 3.14 whole", _spans_regex("\\b{word}3\\b{word}", "", prose), "");
+    fails += eq_s("\\B{word} never splits a codepoint", _spans_regex("\\B{word}", "", "мир"), "(2,2)(4,4)");
+    fails += ok("\\b{..} names only word", contains(_error_of("\\b{line}", ""), "only \\b{word}"));
+
+    // The compile budget is the NFA's size (1M instructions), not a repetition count: a long
+    // repetition of a small class compiles (rebar's noseyparker), and of a Unicode \w -- one
+    // OP_SPARSE per UTF-8 automaton state, ~160 instructions -- up to about 6000 copies.
+    fails += ok("[0-9A-Za-z_-]{20,1024} compiles",
+        re_compile("[0-9A-Za-z_-]{20,1024}", "").tag == Result<regex.RegexError, regex.Re>::ok);
+    fails += ok("\\w{999} compiles", re_compile("\\w{999}", "").tag == Result<regex.RegexError, regex.Re>::ok);
+    Result<regex.RegexError, regex.Re> huge = re_compile("\\w{9999}", "");
+    fails += ok("\\w{9999} is over the size budget",
+        huge.tag == Result<regex.RegexError, regex.Re>::error && huge.error.tag == regex.RegexError::TooLarge);
+
+    // Simple case folding brings non-ASCII partners of ASCII letters.
+    string kelvin = _utf8_of([u32('k'), u32('K'), 0x212A]);
+    fails += eq_s("(?i)k matches KELVIN SIGN", _spans_regex("k", "i", kelvin), "(0,1)(1,2)(2,5)");
+    string long_s = _utf8_of([u32('s'), u32('S'), 0x17F]);
+    fails += eq_s("(?i)s+ takes LONG S", _spans_regex("s+", "i", long_s), "(0,4)");
+    fails += eq_s("(?-u:(?i)k) stays ASCII", _spans_regex("(?-u:(?i)k)", "", kelvin), "(0,1)(1,2)");
+
+    // An empty match never splits a codepoint: the search resumes at the next
+    // scalar boundary. (PCRE2's find_all wrapper stops at the first empty match, so these
+    // are stated.)
+    fails += eq_s("x* on \"éa\" skips the middle of é", _spans_regex("x*", "", "éa"), "(0,0)(2,2)(3,3)");
+    fails += eq_s("the empty pattern visits scalar boundaries", _spans_regex("", "", "ωé"), "(0,0)(2,2)(4,4)");
+    fails += eq_s("(?-u) keeps byte steps", _spans_regex("(?-u)x*", "", "éa"), "(0,0)(1,1)(2,2)(3,3)");
+
+    // `.*foo.*bar` without `s` must not report its match from the search position, across a
+    // '\n' the leading `.*` cannot cross (regex_native keeps the defect; it is frozen).
+    fails += eq_s(".*foo.*bar starts on the line it matches",
+        _spans_regex("(?-u).*foo.*bar", "", "f FIqB\nxfooybar"), "(7,15)");
+
+    // Byte mode, and two prefilter bugs: an exact letter beside case-fold classes was
+    // matched case-insensitively (its prefilter needle mixed cases), or not at all.
+    fails += eq_s("A[bB][cC]", _spans_regex("A[bB][cC]", "", "ABC aBC"), "(0,3)");
+    fails += eq_s("A(?i:bc)", _spans_regex("A(?i:bc)", "", "ABC Abc abc"), "(0,3)(4,7)");
+    return fails;
+}

@@ -1,0 +1,106 @@
+// A named `T&&` parameter is an lvalue of type T: calls and operators resolve on
+// it as on any T, rather than a `string&&` argument matching every `len` overload
+// equally ("Ambiguous call").
+// Each case also writes the parameter (the inline binder must isolate a written
+// parameter) and runs inlined and not, and the callee drops what it was given.
+// `auto` deduced from move() drops the reference: the local is an owned T, dropped
+// at its scope's end like any other.
+import array;
+import string;
+import testkit;
+
+enum Msg { text(string), num(int), none }
+
+function take_str(string&& s) -> int {
+    int n = int(len(s));
+    s = "rewritten";
+    return n + int(len(s));
+}
+function take_arr(int[]&& a) -> int {
+    int t = a[0] + a[1];
+    push(a, 100);
+    return t + int(len(a));
+}
+function take_buf(int[]<1>&& b) -> int {
+    int t = b[0][0];
+    push(b[0], 7);
+    return t + int(len(b[0]));
+}
+function take_msg(Msg&& m) -> int {
+    switch (m) {
+        case Msg::text(t): return int(len(t));
+        case Msg::num(v): return v;
+        case Msg::none(): return -1;
+    }
+}
+function take_msg_if(Msg&& m) -> int {
+    if (m.tag == Msg::num) { return m.num * 2; }
+    return 0;
+}
+// Passing it on takes an explicit move, as for any other lvalue.
+function forward_str(string&& s) -> int { return take_str(move(s)); }
+// A T&& of a REGISTER-carried type read as a value: it read the parameter's pointer as
+// the handle (a copy ctor then read a garbage length). And a function taking T&& and
+// returning T is not T's move constructor: its argument was never dropped.
+function return_arr(int[]&& a) -> int[] { return a; }
+function assign_from_arr(int[]&& a) -> int {
+    int[] c;
+    c = a;
+    push(c, 9);
+    return c[0] + int(len(c));
+}
+function capture_arr(int[]&& a) -> int {
+    auto f = closure() -> int { return a[0] + int(len(a)); };
+    return f();
+}
+// Reassigning a T&& drops the value it held: the old heap buffer leaked (the store
+// asked needsCleanup of `string&&` rather than `string`), which the ledger catches.
+function replace_heap_str(string&& s) -> int {
+    int n = int(len(s));
+    s = "a replacement string long enough to live on the heap";
+    return n + int(len(s));
+}
+
+function main() -> int {
+    int fails = 0;
+    string s = "hello";
+    fails += eq_i("string&& read and rewritten", take_str(move(s)), 14);
+    int[] a;
+    push(a, 3);
+    push(a, 4);
+    fails += eq_i("int[]&& read and pushed", take_arr(move(a)), 10);
+    int[]<1> b;
+    push(b[0], 5);
+    fails += eq_i("int[]<1>&& read and pushed", take_buf(move(b)), 7);
+    Msg m1 = Msg::text(string("abc"));
+    fails += eq_i("payload enum&& switched", take_msg(move(m1)), 3);
+    Msg m2 = Msg::num(21);
+    fails += eq_i("payload enum&& tag test", take_msg_if(move(m2)), 42);
+    string f = "forward";
+    fails += eq_i("string&& moved on", forward_str(move(f)), 16);
+    string heap = "an original string long enough to live on the heap";
+    fails += eq_i("string&& reassigned drops its heap value", replace_heap_str(move(heap)), 102);
+    int[] ra;
+    push(ra, 11);
+    push(ra, 12);
+    int[] back = return_arr(move(ra));
+    fails += eq_i("int[]&& returned", back[0] + back[1] + int(len(back)), 25);
+    int[] aa;
+    push(aa, 5);
+    fails += eq_i("int[]&& assigned from", assign_from_arr(move(aa)), 7);
+    int[] ca;
+    push(ca, 3);
+    fails += eq_i("int[]&& captured", capture_arr(move(ca)), 4);
+
+    string long1 = "a string long enough to live on the heap";
+    auto r = move(long1);
+    fails += eq_i("auto from move() is a string", int(len(r)), 40);
+    r += "!";
+    fails += eq_i("auto from move() appended", int(len(r)), 41);
+    int[] src;
+    push(src, 8);
+    auto owned = move(src);
+    push(owned, 9);
+    fails += eq_i("auto from move() is an owned int[]", owned[0] + owned[1], 17);
+    return fails;
+}

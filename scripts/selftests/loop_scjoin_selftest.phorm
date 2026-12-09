@@ -1,0 +1,58 @@
+// Regression: collapseLoopBodyChains folding a block into a header whose
+// trailing `jmp` was NOT its sole exit.
+//
+// The shape below lowers to a loop header ending
+//     jne -> or.scjoin ; ... ; jae -> if.end ; jmp -> or.scjoin
+// i.e. TWO edges from the header to the same short-circuit join block, whose
+// predecessor list is DEDUPED to one entry, so a count-based guard passes.
+// Folding then pops only the header's TRAILING jmp and leaves the earlier `jne`
+// pointing at a terminatorless block (a JIT hang, a garbage value in the
+// interpreter, -O2 only). The header's trailing jmp must be its only
+// control-flow instruction (InstrAccess::endsWithSoleTerminator).
+//
+// The trigger needs all three: a loop, a `||` whose left operand short-circuits
+// (so the join block exists), and a float compare as the right operand.
+// Deliberately NO imports -- `import std;` perturbs the block layout enough to
+// hide it.
+import testkit;
+
+// Verbatim from bench/kernels/shuffle.phorm -- the call inside the loop is part
+// of the shape (it forces the timed body to stay its own block).
+function rot8(int iters) -> i64 {
+    i64 a0 = 1; i64 a1 = 2; i64 a2 = 3; i64 a3 = 4;
+    i64 a4 = 5; i64 a5 = 6; i64 a6 = 7; i64 a7 = 8;
+    for 0..iters : i {
+        i64 t = a0 ^ a7;
+        a0 = a1; a1 = a2; a2 = a3; a3 = a4;
+        a4 = a5; a5 = a6; a6 = a7; a7 = t;
+    }
+    return a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7;
+}
+
+struct ShufState { int iters; i64 acc; }
+
+// Keep the trip count small: the bug is structural, not iteration-dependent.
+function shuf_setup() -> ShufState { ShufState s; s.iters = 20000; s.acc = 0; return s; }
+
+// The `rf || us < rbest` short-circuit is what mints the join block.
+function best_of(int reps) -> i64 {
+    ShufState rs = shuf_setup();
+    double rbest = 0.0;
+    bool rf = true;
+    for 0..reps : rr {
+        u64 t0 = timer_start();
+        rs.acc = rot8(rs.iters);
+        double us = timer_elapsed_us(t0);
+        if (rf || us < rbest) { rbest = us; rf = false; }
+    }
+    return rs.acc;
+}
+
+function main() -> int {
+    int fails = 0;
+    // rot8(20000) is deterministic; the loop must run to completion and return
+    // it.
+    fails += eq_i("short-circuit join in a loop survives block collapsing",
+                  int(best_of(5)), int(rot8(20000)));
+    return fails;
+}

@@ -1,0 +1,484 @@
+// ============================================================================
+// unicode_ucd.phorm -- the Unicode Character Database: the table types, and its reader
+// ============================================================================
+//
+// The table modules (unicode_gc, ...) hold tables computed from the UCD text files
+// vendored beside this module in unicode_data/<version>/. They are NOT computed when a
+// program compiles: tools/unicode_gen/gen_unicode_tables.phorm runs the builders once
+// and writes each area's tables as constant buffers into unicode_<area>_data.phorm,
+// which the table module loads. This module holds what both sides share: the table
+// types, the loaders the generated files call, and the UCD reader the builders (and the
+// self-tests that read UCD test files) use. The data directory is found through
+// `resolve_module`, i.e. the module search path. A missing or malformed file panics.
+
+import std;
+
+export const char* UCD_VERSION = "17.0.0";
+
+// One past the largest scalar value: tables indexed by codepoint have this many slots.
+export const u32 CODEPOINT_LIMIT = 0x110000;
+
+// One data line of a UCD file: its `;`-separated columns, trimmed, and the text of
+// its trailing `#` comment (also trimmed; empty when there is none).
+export struct UcdLine {
+    string[] fields;
+    string comment;
+}
+
+// A data line whose first column is a codepoint or a `lo..hi` range.
+export struct UcdRow {
+    u32 lo;
+    u32 hi;
+    string[] fields;   // the columns after the codepoint column
+}
+
+// Ranges grouped by property value: value v owns ranges starts[v] .. starts[v+1]-1,
+// and range r is [pairs[2r], pairs[2r+1]]. Each value's ranges are sorted and
+// disjoint, and adjacent ranges are merged.
+export struct RangeTable {
+    u32[] pairs;
+    u32[] starts;
+}
+
+// A per-codepoint value in two stages: value(cp) = stage2[stage1[cp >> 8] * 256 + (cp & 255)].
+// Identical 256-codepoint blocks are stored once.
+export struct StageTable {
+    u16[] stage1;
+    u8[] stage2;
+}
+
+// One grouping value of an enumerated property (gc's L, LC, M, ...): its names, short
+// first, and the short names of its members, as PropertyValueAliases.txt lists them.
+export struct PropertyGrouping {
+    string[] names;
+    string[] members;
+}
+
+// ---- The tables, one struct per table module ----
+
+// General_Category (unicode_gc).
+export struct GcTables {
+    string[][] values;            // per value: names, short first ("Lu", "Uppercase_Letter")
+    PropertyGrouping[] groups;    // L, LC, M, N, P, S, Z, C and their member values
+    RangeTable ranges;            // codepoints of each value
+    StageTable lookup;            // codepoint -> value index
+}
+
+// Age (unicode_age).
+export struct AgeTables {
+    string[][] values;  // per version, oldest first, then NA (unassigned): names, short
+                        // first ("6.0", "V6_0")
+    RangeTable ranges;  // the codepoints each version assigned
+    StageTable lookup;  // codepoint -> version
+}
+
+// The binary properties (unicode_props).
+export struct BinaryTables {
+    string[][] names;   // per property: short name first ("WSpace", "White_Space", "space")
+    RangeTable ranges;  // the codepoints that have each property
+}
+
+// Script and Script_Extensions (unicode_script).
+export struct ScriptTables {
+    string[][] values;        // per script: names, short first ("Latn", "Latin")
+    RangeTable ranges;        // Script: the codepoints of each script
+    StageTable lookup;        // codepoint -> Script
+    RangeTable extensions;    // Script_Extensions: the codepoints whose extensions name each script
+}
+
+// Case mapping and folding (unicode_case).
+// One codepoint to one, sorted by `from`; a codepoint absent maps to itself.
+export struct SimpleCaseMap {
+    u32[] from;
+    u32[] to;
+}
+
+// One codepoint to several, sorted by `from`: from[i] maps to data[start[i] ..
+// start[i + 1]). A codepoint absent maps as its simple mapping does.
+export struct FullCaseMap {
+    u32[] from;
+    u32[] start;
+    u32[] data;
+}
+
+// The simple-folding equivalence classes with more than one member ({K, k, U+212A}): the
+// codepoints a case-insensitive match treats as one. `cps` is sorted and cps[i] belongs to
+// class class_of[i]; class c's members are members[start[c] .. start[c + 1]).
+export struct FoldOrbits {
+    u32[] cps;
+    u32[] class_of;
+    u32[] start;
+    u32[] members;
+}
+
+export struct CaseTables {
+    SimpleCaseMap lower;
+    SimpleCaseMap upper;
+    SimpleCaseMap title;
+    SimpleCaseMap fold;      // CaseFolding status C and S
+    FullCaseMap full_lower;  // SpecialCasing, unconditional
+    FullCaseMap full_upper;
+    FullCaseMap full_title;
+    FullCaseMap full_fold;   // CaseFolding status F
+    FoldOrbits orbits;       // the classes of `fold`
+}
+
+// Normalization (unicode_norm).
+// A codepoint -> codepoint-sequence map: from[i] maps to data[start[i] .. start[i + 1]).
+export struct SequenceMap {
+    u32[] from;
+    u32[] start;
+    u32[] data;
+}
+
+export struct NormTables {
+    StageTable ccc;          // Canonical_Combining_Class
+    SequenceMap canonical;   // full canonical decomposition (NFD)
+    SequenceMap compat;      // full compatibility decomposition (NFKD), canonical included
+    u64[] pair;              // primary composites: (first << 21) | second, sorted ...
+    u32[] composite;         // ... and what each pair composes to
+    StageTable nfc_qc;       // NFC_Quick_Check: 0 Yes, 1 No, 2 Maybe
+}
+
+// Segmentation (unicode_segment).
+// One enumerated property: its values (names, short first) and codepoint -> value index,
+// and each value's codepoint ranges (for \p{gcb=Extend} and the like).
+export struct SegmentProperty {
+    string[][] values;
+    StageTable lookup;
+    RangeTable ranges;
+}
+
+export struct SegmentTables {
+    SegmentProperty gcb;    // Grapheme_Cluster_Break
+    SegmentProperty wb;     // Word_Break
+    SegmentProperty sb;     // Sentence_Break
+    SegmentProperty incb;   // Indic_Conjunct_Break: None, Linker, Consonant, Extend
+    StageTable ext_pict;    // Extended_Pictographic: 1 for a member, 0 otherwise
+}
+
+// Display width (unicode_width): a StageTable of these classes -- 0 and 1 and 2 columns,
+// and East Asian Ambiguous, whose width is the caller's choice (1 in most contexts, 2 in a
+// CJK one).
+export const u8 WIDTH_ZERO = 0;
+export const u8 WIDTH_ONE = 1;
+export const u8 WIDTH_TWO = 2;
+export const u8 WIDTH_AMBIGUOUS = 3;
+
+// Line breaking (unicode_linebreak): the flag bits beside each codepoint's class.
+export const u8 LB_EAST_ASIAN = 1;          // East_Asian_Width F, W or H
+export const u8 LB_PI = 2;                  // General_Category Pi (an initial quote)
+export const u8 LB_PF = 4;                  // General_Category Pf (a final quote)
+export const u8 LB_EXTPICT_UNASSIGNED = 8;  // Extended_Pictographic and unassigned (gc Cn)
+
+export struct LineBreakTables {
+    string[][] values;   // the Line_Break values, names short first (PropertyValueAliases order)
+    StageTable cls;      // codepoint -> resolved Line_Break value
+    StageTable flags;    // codepoint -> LB_* bits
+}
+
+// ---- Loaders for the generated files ----
+
+// A names table from its generated form: row r is names[start[r] .. start[r + 1]), for
+// `rows` rows (start has rows + 1 entries).
+export function names_from(char* const* names, const u32* start, size_t rows) -> string[][] {
+    string[][] out;
+    for 0..rows : r {
+        string[] row;
+        for start[r]..start[r + 1] : k { push(row, string(names[k])); }
+        push(out, move(row));
+    }
+    return out;
+}
+
+// Groupings from their two generated names tables, one row per grouping in each.
+export function groupings_from(string[][] names, string[][] members) -> PropertyGrouping[] {
+    PropertyGrouping[] out;
+    for names : n, i {
+        PropertyGrouping g;
+        g.names = *n;
+        g.members = members[i];
+        push(out, move(g));
+    }
+    return out;
+}
+
+// ---- The UCD reader ----
+
+// The directory this module was loaded from: the UCD is vendored beneath it, and the
+// generated table modules are written beside it.
+export function ucd_module_dir() -> string {
+    char* self_path = resolve_module("unicode_ucd");
+    if (self_path ==@ null) { panic("unicode_ucd: resolve_module cannot find this module"); }
+    string p = self_path;
+    size_t slash = NPOS;
+    for 0..len(p) : i {
+        char c = charAt(p, i);
+        if (c == '/' || c == '\\') { slash = i; }
+    }
+    if (slash == NPOS) { return "."; }
+    return substr(p, 0, slash);
+}
+
+// Absolute path of a file of the vendored UCD, e.g. ucd_path("extracted/DerivedAge.txt").
+export function ucd_path(string_view rel) -> string {
+    string p;
+    p << ucd_module_dir() << "/unicode_data/" << UCD_VERSION << "/" << rel;
+    return p;
+}
+
+function _read_ucd(string_view rel) -> string {
+    string path = ucd_path(rel);
+    FsResult<string> text = read_text(path);
+    if (text.tag == FsResult<string>::error) {
+        string m;
+        m << "unicode_ucd: cannot read " << path << ": " << text.error;
+        panic(m);
+    }
+    return move(text.ok);
+}
+
+// One raw line as a data line; false for a blank or comment-only line.
+function _parse_line(string_view raw, UcdLine* line) -> bool {
+    string_view body = raw;
+    size_t hash = find(body, '#');
+    if (hash != NPOS) {
+        line.comment = trim(substr(body, hash + 1, len(body) - hash - 1));
+        body = substr(body, 0, hash);
+    }
+    body = trim(body);
+    if (empty(body)) { return false; }
+    for split(body, ';') : col { push(line.fields, string(trim(col))); }
+    return true;
+}
+
+// Every data line of a UCD file, in file order.
+export function ucd_lines(string_view rel) -> UcdLine[] {
+    UcdLine[] out;
+    for split(_read_ucd(rel), '\n') : raw {
+        UcdLine line;
+        if (_parse_line(raw, &line)) { push(out, move(line)); }
+    }
+    return out;
+}
+
+// A count a UCD file states for one value: `# Total code points: N` (or `# Total
+// elements: N` in emoji-data) after the block of rows it totals. `fields` are that
+// block's columns after the codepoint ("Latin"; "White_Space"; "InCB", "Consonant").
+export struct UcdTotal {
+    string[] fields;
+    u64 count;
+}
+
+export function ucd_totals(string_view rel) -> UcdTotal[] {
+    UcdTotal[] out;
+    string[] last;   // the columns of the most recent data row
+    for split(_read_ucd(rel), '\n') : raw {
+        string_view t = trim(raw);
+        if (starts_with(t, "# Total code points:") || starts_with(t, "# Total elements:")) {
+            size_t colon = find(t, ':');
+            u64 n = 0;
+            unless (parse_uint(trim(substr(t, colon + 1, len(t) - colon - 1)), 10, &n)) {
+                string m;
+                m << "unicode_ucd: bad total line in " << rel << ": " << t;
+                panic(m);
+            }
+            UcdTotal total;
+            total.fields = last;
+            total.count = n;
+            push(out, move(total));
+            continue;
+        }
+        UcdLine line;
+        unless (_parse_line(raw, &line)) { continue; }
+        clear(&last);
+        for 1..len(line.fields) : i { push(last, line.fields[i]); }
+    }
+    return out;
+}
+
+export function parse_codepoint(string_view hex) -> u32 {
+    u64 v = 0;
+    unless (parse_uint(hex, 16, &v) && v < CODEPOINT_LIMIT) {
+        string m;
+        m << "unicode_ucd: bad codepoint '" << hex << "'";
+        panic(m);
+    }
+    return u32(v);
+}
+
+// Every data line of a UCD file whose first column is a codepoint or `lo..hi` range.
+export function ucd_rows(string_view rel) -> UcdRow[] {
+    UcdRow[] out;
+    for ucd_lines(rel) : line {
+        UcdRow row;
+        string_view cps = line.fields[0];
+        size_t dots = find(cps, string_view("..", 2));
+        if (dots == NPOS) {
+            row.lo = parse_codepoint(cps);
+            row.hi = row.lo;
+        } else {
+            row.lo = parse_codepoint(substr(cps, 0, dots));
+            row.hi = parse_codepoint(substr(cps, dots + 2, len(cps) - dots - 2));
+        }
+        for 1..len(line.fields) : i { push(row.fields, move(line.fields[i])); }
+        push(out, move(row));
+    }
+    return out;
+}
+
+// UnicodeData.txt rows, with each `<..., First>` / `<..., Last>` pair joined into one
+// range row (the CJK, Hangul, Tangut ... blocks the file lists by their ends only).
+export function unicode_data_rows() -> UcdRow[] {
+    UcdRow[] out;
+    bool open = false;
+    for ucd_rows("UnicodeData.txt") : row {
+        if (open) {
+            out[len(out) - 1].hi = row.lo;
+            open = false;
+            continue;
+        }
+        open = ends_with(row.fields[0], ", First>");
+        push(out, move(*row));
+    }
+    return out;
+}
+
+// Append [lo, hi] to one value's range list, built in ascending order, merging it with
+// the last range when they touch. Ranges arriving out of order or overlapping mean the
+// file is not the shape this reader assumes, so that panics.
+export function append_range(u32[]* l, u32 lo, u32 hi) {
+    size_t n = len(l);
+    if (n > 0) {
+        u32 last = (*l)[n - 1];
+        if (lo <= last) {
+            string m;
+            m << "unicode_ucd: range " << to_string(lo) << ".." << to_string(hi)
+              << " overlaps or precedes one ending at " << to_string(last);
+            panic(m);
+        }
+        if (lo == last + 1) {
+            (*l)[n - 1] = hi;
+            return;
+        }
+    }
+    push(l, lo);
+    push(l, hi);
+}
+
+// One RangeTable from each value's list of ranges (as append_range builds them).
+export function pack_ranges(u32[][] lists) -> RangeTable {
+    RangeTable t;
+    push(t.starts, 0);
+    for lists : l {
+        for l : x { push(t.pairs, x); }
+        push(t.starts, u32(len(t.pairs) / 2));
+    }
+    return t;
+}
+
+// Per-value ranges of a codepoint -> value-index array (CODEPOINT_LIMIT entries).
+export function ranges_by_value(u16[] vals, size_t nvalues) -> RangeTable {
+    u32[][] lists;
+    resize(lists, nvalues);
+    u32 run_lo = 0;
+    for 1..=CODEPOINT_LIMIT : cp {
+        if (cp < CODEPOINT_LIMIT && vals[cp] == vals[run_lo]) { continue; }
+        append_range(&lists[vals[run_lo]], run_lo, cp - 1);
+        run_lo = cp;
+    }
+    return pack_ranges(lists);
+}
+
+// Number of codepoints value `v` has in a RangeTable.
+export function value_codepoints(RangeTable* t, size_t v) -> u64 {
+    u64 n = 0;
+    for t.starts[v]..t.starts[v + 1] : r { n += t.pairs[2 * r + 1] - t.pairs[2 * r] + 1; }
+    return n;
+}
+
+// Check a table against the totals its source file states, for the totals whose value
+// has `columns` columns (a file can total another property's values too, as
+// DerivedCoreProperties totals Indic_Conjunct_Break's). A value the names do not know,
+// or a count that differs, panics: the file was read wrong, and the generator says so.
+export function verify_totals(string_view rel, RangeTable* t, string[][]* names, size_t columns) {
+    for ucd_totals(rel) : total {
+        if (len(total.fields) != columns) { continue; }
+        u16 v = value_index(names, total.fields[columns - 1]);
+        u64 have = value_codepoints(t, v);
+        if (have != total.count) {
+            string m;
+            m << "unicode_ucd: " << rel << " says " << total.fields[columns - 1] << " has "
+              << to_string(total.count) << " codepoints, the table has " << to_string(have);
+            panic(m);
+        }
+    }
+}
+
+// Two-stage lookup of a codepoint -> value-index array; every value must fit a u8.
+export function two_stage(u16[] vals) -> StageTable {
+    StageTable t;
+    umap<u64, u16> seen;   // block hash -> first stored block with it
+    for 0..(CODEPOINT_LIMIT >> 8) : block {
+        size_t base = block * 256;
+        u64 h = 14695981039346656037;   // FNV-1a over the block's values
+        for 0..256 : k {
+            u16 v = vals[base + k];
+            if (v > 255) { panic("unicode_ucd: two_stage value over 255"); }
+            h = (h ^ v) * 1099511628211;
+        }
+        u16 idx = 0;
+        if (try_get(seen, h, &idx)) {
+            size_t stored = idx;
+            stored *= 256;
+            for 0..256 : k {
+                if (t.stage2[stored + k] != vals[base + k]) { panic("unicode_ucd: two_stage hash collision"); }
+            }
+        } else {
+            idx = u16(len(t.stage2) / 256);
+            set(seen, h, idx);
+            for 0..256 : k { push(t.stage2, u8(vals[base + k])); }
+        }
+        push(t.stage1, idx);
+    }
+    return t;
+}
+
+// The values of an enumerated property in PropertyValueAliases.txt order, each as its
+// names (short name first, then the long name and any further aliases). Lines whose
+// comment lists members (`# Ll | Lm | Lo | Lt | Lu`) are groupings, not values, and are
+// returned by property_groupings instead.
+export function property_values(string_view prop) -> string[][] {
+    string[][] out;
+    for ucd_lines("PropertyValueAliases.txt") : line {
+        if (line.fields[0] != prop || find(line.comment, '|') != NPOS) { continue; }
+        string[] names;
+        for 1..len(line.fields) : i { push(names, line.fields[i]); }
+        push(out, move(names));
+    }
+    return out;
+}
+
+export function property_groupings(string_view prop) -> PropertyGrouping[] {
+    PropertyGrouping[] out;
+    for ucd_lines("PropertyValueAliases.txt") : line {
+        if (line.fields[0] != prop || find(line.comment, '|') == NPOS) { continue; }
+        PropertyGrouping g;
+        for 1..len(line.fields) : i { push(g.names, line.fields[i]); }
+        for split(line.comment, '|') : m { push(g.members, string(trim(m))); }
+        push(out, move(g));
+    }
+    return out;
+}
+
+// Index of `name` among the values' names; panics when absent (the UCD names a value
+// its own alias file does not list).
+export function value_index(string[][]* values, string_view name) -> u16 {
+    for values : names, v {
+        for names : n { if (n == name) { return u16(v); } }
+    }
+    string m;
+    m << "unicode_ucd: unknown property value '" << name << "'";
+    panic(m);
+    return 0;
+}

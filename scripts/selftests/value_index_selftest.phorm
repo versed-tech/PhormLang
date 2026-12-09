@@ -1,0 +1,51 @@
+// Two ownership cases: the result of a user operator[] that returns BY VALUE is a fresh value
+// (copying it and dropping nothing leaks), and a variable initialized from a POINTER to its type
+// is a copy of the pointee (a bitwise copy shares the pointee's buffers and double-frees). The
+// sweep's allocation tracking is the oracle.
+import string;
+import umap;
+import testkit;
+
+enum V { N, M(umap<string, V>), S(string) };
+
+function lookup(V* v, string key) -> V {
+    if (v.tag == V::M) {
+        V out;
+        if (try_get(v.M, key, &out)) { return out; }
+    }
+    return V::N();
+}
+
+operator [](V* v, string key) -> V { return lookup(v, key); }
+
+// Returned directly from a by-value parameter: the case that can leak.
+function pick(V s, string k) -> V { return s[k]; }
+
+// Initialized from a pointer: the case that double-freed.
+function copy_through(V* p) -> V {
+    V out = p;
+    return out;
+}
+
+function sample() -> V {
+    umap<string, V> inner;
+    inner.set("x", V::S("hi"));
+    umap<string, V> m;
+    m.set("a", V::M(move(inner)));
+    return V::M(move(m));
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    V v = sample();
+    V a = pick(v, "a");
+    fails += ok("a by-value index result returns", a.tag == V::M);
+    V x = a["x"];
+    fails += ok("and indexes again", x.tag == V::S && x.S == "hi");
+    V c = copy_through(&v);
+    fails += ok("a copy through a pointer is its own", c.tag == V::M);
+    V d = copy_through(&c);
+    fails += ok("and copies again", d.tag == V::M && len(d.M) == 1);
+    return fails;
+}

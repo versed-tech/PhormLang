@@ -1,0 +1,1092 @@
+// ============================================================================
+// datetime.phorm — Date, Time, DateTime, Duration, Instant
+// ============================================================================
+//
+// Dates are stored with dual representation: a single day number (rata die,
+// days since 1970-01-01) for fast arithmetic and comparison, plus year/month/day
+// fields for display and ODBC interop. Both are computed once at construction.
+//
+// Day number ↔ calendar conversion uses Hinnant's algorithms (branchless
+// integer math, O(1), no lookup tables). Based on the Neri-Schneider paper
+// "Euclidean Affine Functions and Applications to Calendar Algorithms" (2022).
+//
+// Usage:
+//
+//   import datetime;
+//
+//   Date d = date(2024, 3, 15);
+//   print(`{d}`);                           // 2024-03-15
+//   print(`Day of week: {d.weekday()}`);    // 5 (Friday)
+//
+//   Date tomorrow = d + 1;
+//   int diff = tomorrow - d;                // 1
+//
+//   Instant now_ = now();
+//   DateTime dt = now_.to_datetime();
+//   print(`{dt}`);                          // 2024-03-15 14:30:00
+//
+//   DateTime local = now_.to_local();
+//   string formatted = local.format("%A, %B %d %Y");
+
+import array;
+import string;
+import result;
+
+// ============================================================================
+// FFI — ucrtbase (time functions)
+// ============================================================================
+
+#if (PLATFORM == "Windows")
+#from "ucrtbase" {
+    extern function _time64(void* timer) -> i64 as _c_time64;
+    extern function _timespec64_get(void* ts, int base) -> int as _c_timespec_get;
+    extern function _localtime64_s(void* result_, void* time) -> int as _c_localtime64_s;
+    extern function _gmtime64_s(void* result_, void* time) -> int as _c_gmtime64_s;
+    extern function _mkgmtime64(void* tm) -> i64 as _c_mkgmtime64;
+    extern function strftime(char* buf, size_t max, char* fmt, void* tm) -> size_t as _c_strftime;
+}
+#else
+// POSIX (glibc). time_t is 64-bit on x86-64 Linux, so _time64 maps to time and
+// _mkgmtime64 to timegm directly. localtime_r/gmtime_r take (time, result) and
+// return a tm* -- the reverse arg order and a different return from MSVC's
+// _localtime64_s/_gmtime64_s(result, time)->errno_t -- so they are wrapped below
+// to keep every call site identical across platforms.
+#from "libc.so.6" {
+    extern function time(void* timer) -> i64 as _c_time64;
+    extern function timespec_get(void* ts, int base) -> int as _c_timespec_get;
+    extern function localtime_r(void* time, void* result_) -> void* as _c_localtime_r;
+    extern function gmtime_r(void* time, void* result_) -> void* as _c_gmtime_r;
+    extern function timegm(void* tm) -> i64 as _c_mkgmtime64;
+    extern function strftime(char* buf, size_t max, char* fmt, void* tm) -> size_t as _c_strftime;
+}
+function _c_localtime64_s(void* result_, void* time) -> int {
+    _c_localtime_r(time, result_);
+    return 0;
+}
+function _c_gmtime64_s(void* result_, void* time) -> int {
+    _c_gmtime_r(time, result_);
+    return 0;
+}
+#endif
+
+// ============================================================================
+// C struct tm layout (matches MSVC)
+// ============================================================================
+
+// The 9 ints match MSVC's `struct tm` exactly. glibc's `struct tm` appends
+// tm_gmtoff (long) + tm_zone (const char*) -- 56 bytes total -- and
+// localtime_r / gmtime_r write the whole struct, so the Linux definition
+// reserves those trailing 20 bytes or they clobber the stack. (`#if` is not
+// allowed inside a struct body, hence the two full definitions.)
+#if (PLATFORM == "Windows")
+struct CTime {
+    int sec;       // 0-60
+    int min;       // 0-59
+    int hour;      // 0-23
+    int mday;      // 1-31
+    int mon;       // 0-11 (NOT 1-12)
+    int year;      // years since 1900
+    int wday;      // 0-6 (Sunday=0)
+    int yday;      // 0-365
+    int isdst;     // DST flag
+};
+#else
+struct CTime {
+    int sec;
+    int min;
+    int hour;
+    int mday;
+    int mon;
+    int year;
+    int wday;
+    int yday;
+    int isdst;
+    int _tm_pad;      // align tm_gmtoff to its natural 8-byte boundary (36 -> 40)
+    i64 _tm_gmtoff;   // glibc tm_gmtoff
+    i64 _tm_zone;     // glibc tm_zone (const char*)
+};
+#endif
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+export struct Date {
+    int rata_die;  // days since 1970-01-01 (day 0 = epoch)
+    int year;      // Gregorian year
+    int month;     // 1-12
+    int day;       // 1-31
+};
+
+export struct Time {
+    int hour;      // 0-23
+    int minute;    // 0-59
+    int second;    // 0-59
+    int nanos;     // 0-999999999
+};
+
+export struct DateTime {
+    Date date;
+    Time time;
+};
+
+export struct Duration {
+    i64 secs;      // signed seconds
+    i64 nanos;     // 0-999999999 (always non-negative)
+};
+
+export struct Instant {
+    i64 secs;      // seconds since Unix epoch (UTC)
+    i64 nanos;     // 0-999999999
+};
+
+export struct DateTimeTz {
+    DateTime dt;       // local date and time
+    int offset_min;    // UTC offset in minutes (+330 = UTC+05:30, -480 = UTC-08:00)
+};
+
+// ============================================================================
+// Internal: Hinnant's date algorithms
+// Based on https://howardhinnant.github.io/date_algorithms.html
+// ============================================================================
+
+// Convert year/month/day to day number (days since 1970-01-01)
+function _days_from_civil(int y, int m, int d) -> int {
+    if (m <= 2) { --y; }
+    int era;
+    if (y >= 0) { era = y / 400; }
+    else { era = (y - 399) / 400; }
+    size_t yoe = size_t(y - era * 400);
+    size_t mp;
+    if (m > 2) { mp = size_t(m - 3); }
+    else { mp = size_t(m + 9); }
+    size_t doy = (153 * mp + 2) / 5 + d - 1;
+    size_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + int(doe) - 719468;
+}
+
+// Neri-Schneider optimized days-to-civil conversion.
+// Replaces divisions with multiply+shift (Euclidean affine functions).
+function _civil_from_days(int rd) -> Date {
+    // Shift to March 1, year 0 epoch and make non-negative.
+    // Add s=82 eras (82*146097 days) to guarantee unsigned range.
+    u64 n = u64(rd) + 719468 + u64(82) * 146097;
+
+    // Century decomposition: C = (4N+3) / 146097
+    u64 n1 = u64(4) * n + 3;
+    u64 c = n1 / 146097;
+    u64 nc = n1 % 146097 / 4;
+
+    // Year within century via magic multiplier (replaces /1461 with *2939745 >> 32)
+    u64 n2 = u64(4) * nc + 3;
+    u64 p2 = u64(2939745) * n2;
+    u64 z = p2 >> 32;
+    u64 ny = (p2 & 4294967295) / 2939745 / 4;
+
+    int y = int(u64(100) * c + z) - 82 * 400;
+
+    // Month via magic multiplier (replaces *5/153 with *2141+197913 >> 16)
+    u64 n3 = u64(2141) * ny + 197913;
+    u64 mo = n3 >> 16;
+    int d = int((n3 & 65535) / 2141) + 1;
+
+    int m;
+    if (ny >= 306) { m = int(mo) - 12; ++y; }
+    else { m = int(mo); }
+
+    Date out;
+    out.rata_die = rd;
+    out.year = y;
+    out.month = m;
+    out.day = d;
+    return out;
+}
+
+// Fill a CTime struct from Date + Time fields
+function _to_ctime(Date d, Time t) -> CTime {
+    CTime ct;
+    ct.sec = t.second;
+    ct.min = t.minute;
+    ct.hour = t.hour;
+    ct.mday = d.day;
+    ct.mon = d.month - 1;
+    ct.year = d.year - 1900;
+    ct.wday = weekday(d);
+    ct.yday = day_of_year(d) - 1;
+    ct.isdst = -1;
+    return ct;
+}
+
+// Build DateTime from CTime struct
+function _from_ctime(CTime* ct) -> DateTime {
+    DateTime dt;
+    dt.date = date(ct.year + 1900, ct.mon + 1, ct.mday);
+    dt.time.hour = ct.hour;
+    dt.time.minute = ct.min;
+    dt.time.second = ct.sec;
+    dt.time.nanos = 0;
+    return dt;
+}
+
+// ============================================================================
+// Date — Construction
+// ============================================================================
+
+// Create a Date from year, month, day
+export function date(int year, int month, int day) -> Date {
+    Date d;
+    d.year = year;
+    d.month = month;
+    d.day = day;
+    d.rata_die = _days_from_civil(year, month, day);
+    return d;
+}
+
+// Create a Date from a day number (days since 1970-01-01)
+export function from_days(int day_number) -> Date {
+    return _civil_from_days(day_number);
+}
+
+// Today's date (local time)
+export function today() -> Date {
+    i64 t = _c_time64(null);
+    CTime ct;
+    _c_localtime64_s(&ct, &t);
+    return date(ct.year + 1900, ct.mon + 1, ct.mday);
+}
+
+// Today's date (UTC)
+export function today_utc() -> Date {
+    i64 t = _c_time64(null);
+    CTime ct;
+    _c_gmtime64_s(&ct, &t);
+    return date(ct.year + 1900, ct.mon + 1, ct.mday);
+}
+
+// ============================================================================
+// Time — Construction
+// ============================================================================
+
+export function time(int hour, int minute, int second) -> Time {
+    Time t;
+    t.hour = hour;
+    t.minute = minute;
+    t.second = second;
+    t.nanos = 0;
+    return t;
+}
+
+export function time_with_nanos(int hour, int minute, int second, int nanos) -> Time {
+    Time t;
+    t.hour = hour;
+    t.minute = minute;
+    t.second = second;
+    t.nanos = nanos;
+    return t;
+}
+
+// ============================================================================
+// DateTime — Construction
+// ============================================================================
+
+export function datetime(int year, int month, int day, int hour, int minute, int second) -> DateTime {
+    DateTime dt;
+    dt.date = date(year, month, day);
+    dt.time = time(hour, minute, second);
+    return dt;
+}
+
+// ============================================================================
+// Instant — Current time
+// ============================================================================
+
+// C's timespec as timespec_get fills it: 16 bytes on both platforms. Windows' _timespec64 has a
+// 32-bit `long` tv_nsec and 4 bytes of padding after it, Linux's a 64-bit one, so only the low 32
+// bits of the second word are the nanoseconds.
+struct CTimespec {
+    i64 secs;
+    i64 nanos_word;
+};
+
+const int TIME_UTC = 1;
+
+// Current UTC time as an Instant, to the nanosecond the platform's clock gives.
+export function now() -> Instant {
+    CTimespec ts;
+    if (_c_timespec_get(&ts, TIME_UTC) != TIME_UTC) { panic("timespec_get(TIME_UTC) failed: the platform has no UTC clock"); }
+    Instant i;
+    i.secs = ts.secs;
+    i.nanos = ts.nanos_word & 0xFFFFFFFF;
+    return i;
+}
+
+// Convert Instant to DateTime (UTC)
+export function to_datetime(Instant i) -> DateTime {
+    CTime ct;
+    _c_gmtime64_s(&ct, &i.secs);
+    return _from_ctime(&ct);
+}
+
+// Convert Instant to DateTime (local time)
+export function to_local(Instant i) -> DateTime {
+    CTime ct;
+    _c_localtime64_s(&ct, &i.secs);
+    return _from_ctime(&ct);
+}
+
+// Convert DateTime (UTC) to Instant
+export function to_instant(DateTime dt) -> Instant {
+    CTime ct = _to_ctime(dt.date, dt.time);
+    Instant i;
+    i.secs = _c_mkgmtime64(&ct);
+    i.nanos = dt.time.nanos;
+    return i;
+}
+
+// ============================================================================
+// DateTimeTz — Construction and conversion
+// ============================================================================
+
+// Attach a UTC offset to a DateTime (the DateTime is interpreted as local time at that offset)
+export function with_offset(DateTime dt, int offset_min) -> DateTimeTz {
+    DateTimeTz dtz;
+    dtz.dt = dt;
+    dtz.offset_min = offset_min;
+    return dtz;
+}
+
+// Construct from components
+export function datetime_tz(int year, int month, int day, int hour, int minute, int second, int offset_min) -> DateTimeTz {
+    DateTimeTz dtz;
+    dtz.dt = datetime(year, month, day, hour, minute, second);
+    dtz.offset_min = offset_min;
+    return dtz;
+}
+
+// Convert DateTimeTz to UTC DateTime (subtract the offset)
+export function to_utc(DateTimeTz dtz) -> DateTime {
+    Instant i = to_instant(dtz);
+    return to_datetime(i);
+}
+
+// Convert DateTimeTz to Instant (subtract offset to get UTC epoch seconds)
+export function to_instant(DateTimeTz dtz) -> Instant {
+    Instant i = to_instant(dtz.dt);
+    i.secs = i.secs - i64(dtz.offset_min) * 60;
+    return i;
+}
+
+// Convert Instant to DateTimeTz at a given offset
+export function to_datetime_tz(Instant i, int offset_min) -> DateTimeTz {
+    Instant shifted;
+    shifted.secs = i.secs + i64(offset_min) * 60;
+    shifted.nanos = i.nanos;
+    DateTimeTz dtz;
+    dtz.dt = to_datetime(shifted);
+    dtz.dt.time.nanos = int(i.nanos);
+    dtz.offset_min = offset_min;
+    return dtz;
+}
+
+// Current time with local timezone offset
+export function now_local() -> DateTimeTz {
+    Instant i = now();
+    DateTime utc = to_datetime(i);
+    DateTime local = to_local(i);
+    // Compute offset from difference between local and UTC
+    Instant i_utc = to_instant(utc);
+    Instant i_local = to_instant(local);
+    int offset_min = int((i_local.secs - i_utc.secs) / 60);
+    return with_offset(local, offset_min);
+}
+
+// ============================================================================
+// Date — Queries
+// ============================================================================
+
+// Day of week: 0=Sunday, 1=Monday, ..., 6=Saturday
+export function weekday(Date d) -> int {
+    // 1970-01-01 was Thursday (4)
+    int w = (d.rata_die + 4) % 7;
+    if (w < 0) { w += 7; }
+    return w;
+}
+
+// ISO day of week: 1=Monday, ..., 7=Sunday
+export function weekday_iso(Date d) -> int {
+    int w = weekday(d);
+    if (w == 0) { return 7; }
+    return w;
+}
+
+export function is_leap_year(int y) -> bool {
+    return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+}
+
+export function days_in_month(int year, int month) -> int {
+    switch (month) {
+        case 1, 3, 5, 7, 8, 10, 12:
+            return 31;
+        case 4, 6, 9, 11:
+            return 30;
+        case 2:
+            if (is_leap_year(year)) { return 29; }
+            return 28;
+        default:
+            return 0;
+    }
+}
+
+export function days_in_year(int year) -> int {
+    if (is_leap_year(year)) { return 366; }
+    return 365;
+}
+
+// Day of year (1-366)
+export function day_of_year(Date d) -> int {
+    Date jan1 = date(d.year, 1, 1);
+    return d.rata_die - jan1.rata_die + 1;
+}
+
+// ============================================================================
+// Date — Calendar arithmetic
+// ============================================================================
+
+// Add months (clamps day to valid range)
+export function add_months(Date d, int months) -> Date {
+    int total_months = (d.year * 12 + d.month - 1) + months;
+    int new_year = total_months / 12;
+    int new_month = total_months % 12 + 1;
+    if (new_month <= 0) {
+        new_month += 12;
+        --new_year;
+    }
+    int max_day = days_in_month(new_year, new_month);
+    int new_day = d.day;
+    if (new_day > max_day) { new_day = max_day; }
+    return date(new_year, new_month, new_day);
+}
+
+// Add years (clamps Feb 29 → Feb 28 on non-leap years)
+export function add_years(Date d, int years) -> Date {
+    return add_months(d, years * 12);
+}
+
+// ============================================================================
+// Duration — Construction
+// ============================================================================
+
+export function seconds(int s) -> Duration {
+    Duration d;
+    d.secs = s;
+    d.nanos = 0;
+    return d;
+}
+
+export function minutes(int m) -> Duration {
+    Duration d;
+    d.secs = m * 60;
+    d.nanos = 0;
+    return d;
+}
+
+export function hours(int h) -> Duration {
+    Duration d;
+    d.secs = h * 3600;
+    d.nanos = 0;
+    return d;
+}
+
+export function days(int d) -> Duration {
+    Duration dur;
+    dur.secs = d * 86400;
+    dur.nanos = 0;
+    return dur;
+}
+
+// Total seconds in duration
+export function total_seconds(Duration d) -> i64 {
+    return d.secs;
+}
+
+// Total milliseconds
+export function total_millis(Duration d) -> i64 {
+    return d.secs * 1000 + d.nanos / 1000000;
+}
+
+// ============================================================================
+// Formatting
+// ============================================================================
+
+// Format a Date using strftime format string
+export function format(Date d, char* fmt) -> string {
+    Time t;
+    t.hour = 0;
+    t.minute = 0;
+    t.second = 0;
+    t.nanos = 0;
+    CTime ct = _to_ctime(d, t);
+    char<128> buf;
+    _c_strftime(begin(buf), 128, fmt, &ct);
+    return begin(buf);
+}
+
+// Format a DateTime using strftime format string
+export function format(DateTime dt, char* fmt) -> string {
+    CTime ct = _to_ctime(dt.date, dt.time);
+    char<128> buf;
+    _c_strftime(begin(buf), 128, fmt, &ct);
+    return begin(buf);
+}
+
+// How long ago, in the form a person scanning a list recognises: "14:32" within
+// today, the weekday within the week, and a date beyond it -- each the coarsest
+// label that is still unambiguous at that range.
+//
+// Calendar days decide, not elapsed seconds: something at 23:50 last night is
+// "yesterday" at 00:10. `rata_die` is days since the epoch, so the comparison is a
+// subtraction rather than a calendar walk.
+//
+// No "2 hours ago": a relative phrase is stale the moment it is drawn, and a
+// wall-clock time stays true on screen.
+//
+// `now` is a parameter so the caller stamps one instant across a whole list;
+// reading the clock per row lets two rows straddle midnight and disagree about
+// what day it is.
+export function format_relative(Instant then, Instant now) -> string {
+    if (now.secs - then.secs < i64(60) && now.secs >= then.secs) {
+        return "just now";
+    }
+    DateTime t = to_local(then);
+    DateTime n = to_local(now);
+    // A clock that went backwards still has to render: a file stamped in the
+    // future (a copied tree, a skewed clock) shows its date.
+    int days = n.date.rata_die - t.date.rata_die;
+    if (days == 0) { return format(t, "%H:%M"); }
+    if (days == 1) { return "yesterday"; }
+    if (days > 1 && days < 7) {
+        switch (weekday(t.date)) {
+            case 0: return "Sunday";
+            case 1: return "Monday";
+            case 2: return "Tuesday";
+            case 3: return "Wednesday";
+            case 4: return "Thursday";
+            case 5: return "Friday";
+            case 6: return "Saturday";
+        }
+    }
+    return format(t, "%Y-%m-%d");
+}
+
+// to_string for string interpolation support
+export function to_string(Date d) -> string {
+    return format(d, "%Y-%m-%d");
+}
+
+export function to_string(Time t) -> string {
+    Date dummy = date(2000, 1, 1);
+    CTime ct = _to_ctime(dummy, t);
+    char<128> buf;
+    _c_strftime(begin(buf), 128, "%H:%M:%S", &ct);
+    return begin(buf);
+}
+
+export function to_string(DateTime dt) -> string {
+    return format(dt, "%Y-%m-%d %H:%M:%S");
+}
+
+export function to_string(DateTimeTz dtz) -> string {
+    string base = format(dtz.dt, "%Y-%m-%d %H:%M:%S");
+    int off = dtz.offset_min;
+    if (off == 0) {
+        return concat(base, "Z");
+    }
+    char sign = '+';
+    if (off < 0) { sign = '-'; off = -off; }
+    int h = off / 60;
+    int m = off % 60;
+    string h_str = to_string(h);
+    if (h < 10) { h_str = concat("0", h_str); }
+    string m_str = to_string(m);
+    if (m < 10) { m_str = concat("0", m_str); }
+    return concat(base, concat(from_char(sign, 1), concat(h_str, concat(":", m_str))));
+}
+
+export function to_string(Duration d) -> string {
+    i64 total = d.secs;
+    bool neg = total < 0;
+    if (neg) { total = -total; }
+    i64 h = total / 3600;
+    i64 m = (total % 3600) / 60;
+    i64 s = total % 60;
+    if (neg) {
+        return concat("-", concat(to_string(h), concat(":", concat(to_string(m), concat(":", to_string(s))))));
+    }
+    return concat(to_string(h), concat(":", concat(to_string(m), concat(":", to_string(s)))));
+}
+
+// Weekday and month name tables (indexed directly, no branching)
+const char*<7> _WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const char*<7> _WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const char*<13> _MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"];
+const char*<13> _MONTH_SHORT = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+export function weekday_name(Date d) -> string {
+    return _WEEKDAY_NAMES[weekday(d)];
+}
+
+export function weekday_short(Date d) -> string {
+    return _WEEKDAY_SHORT[weekday(d)];
+}
+
+export function month_name(int month) -> string {
+    return _MONTH_NAMES[month];
+}
+
+export function month_short(int month) -> string {
+    return _MONTH_SHORT[month];
+}
+
+// ============================================================================
+// Parsing an HTTP date
+// ============================================================================
+
+// An HTTP date (a `Retry-After`, `Date` or `Expires` value) as an Instant. RFC 9110 5.6.7: a
+// recipient MUST accept all three forms, every one of them UTC:
+//     IMF-fixdate   Sun, 06 Nov 1994 08:49:37 GMT
+//     RFC 850       Sunday, 06-Nov-94 08:49:37 GMT
+//     asctime       Sun Nov  6 08:49:37 1994
+// A two-digit year more than 50 years after `nowYear` is the previous century's, as the RFC
+// says; `nowYear` is a parameter so the answer does not depend on the clock it is read at.
+// False for anything else, including a day the month does not have.
+export function parse_http_date(string s, int nowYear, Instant* out) -> bool {
+    string[] t = _http_date_tokens(s);
+    if (t.len() == 0 || !_is_weekday_name(t[0])) { return false; }
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hh = 0;
+    int mm = 0;
+    int ss = 0;
+    if (t.len() == 7 && _month_of(t[1]) > 0) {
+        // asctime: the month before the day, the year last.
+        month = _month_of(t[1]);
+        if (!_number(t[2], &day) || !_number(t[3], &hh) || !_number(t[4], &mm)
+            || !_number(t[5], &ss) || t[6].len() != 4 || !_number(t[6], &year)) {
+            return false;
+        }
+    } else if (t.len() == 8 && t[7] == "GMT") {
+        month = _month_of(t[2]);
+        if (month == 0 || !_number(t[1], &day) || !_number(t[3], &year) || !_number(t[4], &hh)
+            || !_number(t[5], &mm) || !_number(t[6], &ss)) {
+            return false;
+        }
+        if (t[3].len() == 2) {
+            year += 2000;
+            if (year > nowYear + 50) { year -= 100; }
+        } else if (t[3].len() != 4) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    // 60 is a leap second, which the grammar allows.
+    if (day < 1 || day > days_in_month(year, month) || hh > 23 || mm > 59 || ss > 60) {
+        return false;
+    }
+    out.secs = i64(date(year, month, day).rata_die) * 86400 + i64(hh) * 3600 + i64(mm) * 60
+               + ss;
+    out.nanos = 0;
+    return true;
+}
+
+// The words and numbers of an HTTP date: every form separates them with some of ' ' ',' ':' '-'.
+function _http_date_tokens(string s) -> string[] {
+    string[] out;
+    string cur;
+    for 0..s.len() : i {
+        char c = data(&s)[i];
+        if (c == ' ' || c == ',' || c == ':' || c == '-') {
+            if (cur.len() > 0) { out.push(cur); cur = ""; }
+        } else {
+            cur += c;
+        }
+    }
+    if (cur.len() > 0) { out.push(cur); }
+    return out;
+}
+
+function _is_weekday_name(string w) -> bool {
+    for 0..7 : i {
+        if (w == string(_WEEKDAY_SHORT[i]) || w == string(_WEEKDAY_NAMES[i])) { return true; }
+    }
+    return false;
+}
+
+// 1-12 for a month's three-letter name, else 0.
+function _month_of(string w) -> int {
+    for 1..13 : i { if (w == string(_MONTH_SHORT[i])) { return int(i); } }
+    return 0;
+}
+
+// All digits, at most four of them.
+function _number(string w, int* out) -> bool {
+    if (w.len() == 0 || w.len() > 4) { return false; }
+    int n = 0;
+    for 0..w.len() : i {
+        char c = data(&w)[i];
+        if (c < '0' || c > '9') { return false; }
+        n = n * 10 + int(c - '0');
+    }
+    *out = n;
+    return true;
+}
+
+// ============================================================================
+// Parsing a date: format's directives read back
+// ============================================================================
+
+// The digits at text[*at], at most `most` of them, as a number, *at moved past them; false
+// when there are fewer than `least`.
+function _digits_at(string_view text, size_t* at, int least, int most, int* out) -> bool {
+    int n = 0;
+    int count = 0;
+    while (count < most && *at < text.len() && text[*at] >= '0' && text[*at] <= '9') {
+        n = n * 10 + int(text[*at] - '0');
+        ++*at;
+        ++count;
+    }
+    *out = n;
+    return count >= least;
+}
+
+// The month whose name (`full`) or short name starts text at *at, *at moved past it; 0 for none.
+function _month_at(string_view text, size_t* at, bool full) -> int {
+    string_view rest = subview(text, *at, text.len() - *at);
+    for 1..13 : i {
+        string_view name = full ? _MONTH_NAMES[i] : _MONTH_SHORT[i];
+        if (starts_with(rest, name)) {
+            *at += name.len();
+            return int(i);
+        }
+    }
+    return 0;
+}
+
+// The date `text` reads as in `fmt`'s layout, format's directives read back: %Y four digits,
+// %m and %d one or two (as strptime reads them), %B a month's name and %b its short name, %%
+// a percent sign, any other character itself. The whole text, a year, month and day all
+// given, and a day the month has.
+export function parse_date(string_view text, const char* fmt) -> Result<string, Date> {
+    int year = -1;
+    int month = -1;
+    int day = -1;
+    size_t at = 0;
+    bool fits = true;
+    const char* f = fmt;
+    while (fits && *f != char(0)) {
+        if (*f != '%') {
+            fits = at < text.len() && text[at] == *f;
+            ++at;
+            ++@f;
+            continue;
+        }
+        ++@f;
+        const char d = *f;
+        if (d == 'Y') { fits = _digits_at(text, &at, 4, 4, &year); }
+        else if (d == 'm') { fits = _digits_at(text, &at, 1, 2, &month); }
+        else if (d == 'd') { fits = _digits_at(text, &at, 1, 2, &day); }
+        else if (d == 'B' || d == 'b') {
+            month = _month_at(text, &at, d == 'B');
+            fits = month != 0;
+        } else if (d == '%') {
+            fits = at < text.len() && text[at] == '%';
+            ++at;
+        } else {
+            return Result<string, Date>::error(`parse_date: %{d} in {fmt} is not a directive it reads (%Y %m %d %B %b %%)`);
+        }
+        ++@f;
+    }
+    if (!fits || at != text.len()) {
+        return Result<string, Date>::error(`parse_date: "{text}" does not read as {fmt}`);
+    }
+    if (year < 0 || month < 0 || day < 0) {
+        return Result<string, Date>::error(`parse_date: {fmt} does not give a year, a month and a day`);
+    }
+    if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month)) {
+        return Result<string, Date>::error(`parse_date: "{text}" is no such day`);
+    }
+    return Result<string, Date>::ok(date(year, month, day));
+}
+
+// ============================================================================
+// Operators — Date arithmetic
+// ============================================================================
+
+// Date - Date = difference in days
+export operator - (Date a, Date b) -> int {
+    return a.rata_die - b.rata_die;
+}
+
+// Date + int days = new Date
+export operator + (Date d, int n) -> Date {
+    return from_days(d.rata_die + n);
+}
+
+// Date - int days = new Date
+export operator - (Date d, int n) -> Date {
+    return from_days(d.rata_die - n);
+}
+
+// Date comparison (by day number)
+export operator == (Date a, Date b) -> bool {
+    return a.rata_die == b.rata_die;
+}
+
+export operator != (Date a, Date b) -> bool {
+    return a.rata_die != b.rata_die;
+}
+
+export operator < (Date a, Date b) -> bool {
+    return a.rata_die < b.rata_die;
+}
+
+export operator <= (Date a, Date b) -> bool {
+    return a.rata_die <= b.rata_die;
+}
+
+export operator > (Date a, Date b) -> bool {
+    return a.rata_die > b.rata_die;
+}
+
+export operator >= (Date a, Date b) -> bool {
+    return a.rata_die >= b.rata_die;
+}
+
+// ============================================================================
+// Operators — Time comparison and arithmetic
+// ============================================================================
+
+// Convert Time to total seconds for comparison
+function _time_to_secs(Time t) -> int {
+    return t.hour * 3600 + t.minute * 60 + t.second;
+}
+
+export operator == (Time a, Time b) -> bool {
+    return _time_to_secs(a) == _time_to_secs(b) && a.nanos == b.nanos;
+}
+
+export operator != (Time a, Time b) -> bool {
+    return !(a == b);
+}
+
+export operator < (Time a, Time b) -> bool {
+    int sa = _time_to_secs(a);
+    int sb = _time_to_secs(b);
+    if (sa != sb) { return sa < sb; }
+    return a.nanos < b.nanos;
+}
+
+export operator <= (Time a, Time b) -> bool {
+    return a < b || a == b;
+}
+
+export operator > (Time a, Time b) -> bool {
+    return b < a;
+}
+
+export operator >= (Time a, Time b) -> bool {
+    return b < a || a == b;
+}
+
+// Time - Time = difference in seconds
+export operator - (Time a, Time b) -> int {
+    return _time_to_secs(a) - _time_to_secs(b);
+}
+
+// ============================================================================
+// Operators — DateTime comparison and arithmetic
+// ============================================================================
+
+export operator == (DateTime a, DateTime b) -> bool {
+    return a.date == b.date && a.time == b.time;
+}
+
+export operator != (DateTime a, DateTime b) -> bool {
+    return !(a == b);
+}
+
+export operator < (DateTime a, DateTime b) -> bool {
+    if (a.date != b.date) { return a.date < b.date; }
+    return a.time < b.time;
+}
+
+export operator <= (DateTime a, DateTime b) -> bool {
+    return a < b || a == b;
+}
+
+export operator > (DateTime a, DateTime b) -> bool {
+    return b < a;
+}
+
+export operator >= (DateTime a, DateTime b) -> bool {
+    return b < a || a == b;
+}
+
+// DateTime - DateTime = Duration (converts both to Instant UTC and subtracts)
+export operator - (DateTime a, DateTime b) -> Duration {
+    Instant ia = to_instant(a);
+    Instant ib = to_instant(b);
+    return ia - ib;
+}
+
+// ============================================================================
+// Operators — DateTimeTz (compare by UTC instant)
+// ============================================================================
+
+export operator == (DateTimeTz a, DateTimeTz b) -> bool {
+    return to_instant(a) == to_instant(b);
+}
+
+export operator != (DateTimeTz a, DateTimeTz b) -> bool {
+    return !(a == b);
+}
+
+export operator < (DateTimeTz a, DateTimeTz b) -> bool {
+    return to_instant(a) < to_instant(b);
+}
+
+export operator <= (DateTimeTz a, DateTimeTz b) -> bool {
+    return a < b || a == b;
+}
+
+export operator > (DateTimeTz a, DateTimeTz b) -> bool {
+    return b < a;
+}
+
+export operator >= (DateTimeTz a, DateTimeTz b) -> bool {
+    return b < a || a == b;
+}
+
+// DateTimeTz - DateTimeTz = Duration
+export operator - (DateTimeTz a, DateTimeTz b) -> Duration {
+    return to_instant(a) - to_instant(b);
+}
+
+// ============================================================================
+// Operators — Instant / Duration arithmetic
+// ============================================================================
+
+// Instant - Instant = Duration
+export operator - (Instant a, Instant b) -> Duration {
+    Duration d;
+    d.secs = a.secs - b.secs;
+    d.nanos = a.nanos - b.nanos;
+    if (d.nanos < 0) {
+        d.secs = d.secs - 1;
+        d.nanos = d.nanos + 1000000000;
+    }
+    return d;
+}
+
+// Instant + Duration = Instant
+export operator + (Instant i, Duration d) -> Instant {
+    Instant result_;
+    result_.secs = i.secs + d.secs;
+    result_.nanos = i.nanos + d.nanos;
+    if (result_.nanos >= 1000000000) {
+        result_.secs = result_.secs + 1;
+        result_.nanos = result_.nanos - 1000000000;
+    }
+    return result_;
+}
+
+// Instant - Duration = Instant
+export operator - (Instant i, Duration d) -> Instant {
+    Instant result_;
+    result_.secs = i.secs - d.secs;
+    result_.nanos = i.nanos - d.nanos;
+    if (result_.nanos < 0) {
+        result_.secs = result_.secs - 1;
+        result_.nanos = result_.nanos + 1000000000;
+    }
+    return result_;
+}
+
+// Duration + Duration
+export operator + (Duration a, Duration b) -> Duration {
+    Duration result_;
+    result_.secs = a.secs + b.secs;
+    result_.nanos = a.nanos + b.nanos;
+    if (result_.nanos >= 1000000000) {
+        result_.secs = result_.secs + 1;
+        result_.nanos = result_.nanos - 1000000000;
+    }
+    return result_;
+}
+
+// Duration - Duration
+export operator - (Duration a, Duration b) -> Duration {
+    Duration result_;
+    result_.secs = a.secs - b.secs;
+    result_.nanos = a.nanos - b.nanos;
+    if (result_.nanos < 0) {
+        result_.secs = result_.secs - 1;
+        result_.nanos = result_.nanos + 1000000000;
+    }
+    return result_;
+}
+
+// Duration comparison
+export operator == (Duration a, Duration b) -> bool {
+    return a.secs == b.secs && a.nanos == b.nanos;
+}
+
+export operator != (Duration a, Duration b) -> bool {
+    return !(a == b);
+}
+
+export operator < (Duration a, Duration b) -> bool {
+    if (a.secs != b.secs) { return a.secs < b.secs; }
+    return a.nanos < b.nanos;
+}
+
+export operator <= (Duration a, Duration b) -> bool {
+    return a < b || a == b;
+}
+
+export operator > (Duration a, Duration b) -> bool {
+    return b < a;
+}
+
+export operator >= (Duration a, Duration b) -> bool {
+    return b < a || a == b;
+}
+
+// Instant comparison
+export operator < (Instant a, Instant b) -> bool {
+    if (a.secs != b.secs) { return a.secs < b.secs; }
+    return a.nanos < b.nanos;
+}
+
+export operator == (Instant a, Instant b) -> bool {
+    return a.secs == b.secs && a.nanos == b.nanos;
+}
+
+export operator != (Instant a, Instant b) -> bool {
+    return !(a == b);
+}
+
+export operator <= (Instant a, Instant b) -> bool {
+    return a < b || a == b;
+}
+
+export operator > (Instant a, Instant b) -> bool {
+    return b < a;
+}
+
+export operator >= (Instant a, Instant b) -> bool {
+    return b < a || a == b;
+}

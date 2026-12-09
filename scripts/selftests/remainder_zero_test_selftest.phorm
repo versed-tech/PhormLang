@@ -1,0 +1,105 @@
+// Self-test: a signed remainder by a power of two, asked only whether it is zero
+// (`i % 2 == 0`, `k % 8 != 0`), against the same question where the remainder's sign or
+// its value is read too. The first is a question about the low bits alone and compiles to
+// a mask; the others need the remainder itself, which takes the sign of its dividend
+// (-5 % 4 is -1, not 3). A mask used where the value is read would count every negative
+// remainder as positive. Each expected count is worked out by subtraction, with no `%`.
+import testkit;
+
+#noinline function is_even(i64 v) -> bool { return v % 2 == 0; }
+#noinline function is_even32(int v) -> bool { return v % 2 == 0; }
+#noinline function is_eighth16(i16 v) -> bool { return v % 8 == 0; }
+
+#noinline function count_even(int lo, int hi) -> int {
+    int c = 0;
+    for (int i = lo; i < hi; ++i) { if (i % 2 == 0) { ++c; } }
+    return c;
+}
+
+#noinline function count_off_eight(int lo, int hi) -> int {
+    int c = 0;
+    for (int i = lo; i < hi; ++i) { if (i % 8 != 0) { ++c; } }
+    return c;
+}
+
+// The largest power of two an int holds.
+#noinline function count_top(int lo, int hi) -> int {
+    int c = 0;
+    for (int i = lo; i < hi; ++i) { if (i % 1073741824 == 0) { ++c; } }
+    return c;
+}
+
+// A select on the test, no branch.
+#noinline function pick_sixteenth(i64 v) -> int { return v % 16 == 0 ? 7 : 9; }
+
+// The sign of the remainder is read.
+#noinline function count_negative(int lo, int hi) -> int {
+    int c = 0;
+    for (int i = lo; i < hi; ++i) { if (i % 4 < 0) { ++c; } }
+    return c;
+}
+
+// The remainder is tested for zero and used as a value.
+#noinline function zero_or_itself(int lo, int hi) -> int {
+    int s = 0;
+    for (int i = lo; i < hi; ++i) {
+        const int r = i % 4;
+        if (r == 0) { s += 100; }
+        s += r;
+    }
+    return s;
+}
+
+// Tested against a value that is not zero.
+#noinline function count_threes(int lo, int hi) -> int {
+    int c = 0;
+    for (int i = lo; i < hi; ++i) { if (i % 4 == 3) { ++c; } }
+    return c;
+}
+
+// `v`'s remainder by `m` (a positive m), by subtraction: toward zero, the sign of v.
+function rem_by_steps(int v, int m) -> int {
+    int a = v < 0 ? -v : v;
+    while (a >= m) { a -= m; }
+    return v < 0 ? -a : a;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    int evens = 0;
+    int off_eight = 0;
+    int negative = 0;
+    int or_itself = 0;
+    int threes = 0;
+    for (int i = -37; i < 41; ++i) {
+        const int r2 = rem_by_steps(i, 2);
+        const int r4 = rem_by_steps(i, 4);
+        const int r8 = rem_by_steps(i, 8);
+        if (r2 == 0) { ++evens; }
+        if (r8 != 0) { ++off_eight; }
+        if (r4 < 0) { ++negative; }
+        if (r4 == 0) { or_itself += 100; }
+        or_itself += r4;
+        if (r4 == 3) { ++threes; }
+        fails += eq_b("one value, even", is_even32(i), r2 == 0);
+        fails += eq_b("one value at 64 bits, even", is_even(i), r2 == 0);
+        fails += eq_b("one value at 16 bits, a multiple of eight", is_eighth16(i16(i)), r8 == 0);
+        fails += eq_i("a select on a multiple of sixteen", pick_sixteenth(i), rem_by_steps(i, 16) == 0 ? 7 : 9);
+    }
+    fails += eq_i("even values", count_even(-37, 41), evens);
+    fails += eq_i("values off a multiple of eight", count_off_eight(-37, 41), off_eight);
+    fails += eq_i("negative remainders", count_negative(-37, 41), negative);
+    fails += eq_i("zero or the remainder itself", zero_or_itself(-37, 41), or_itself);
+    fails += eq_i("remainders of three", count_threes(-37, 41), threes);
+
+    fails += eq_b("the least i64 is even", is_even(-9223372036854775807 - 1), true);
+    fails += eq_b("the greatest i64 is odd", is_even(9223372036854775807), false);
+    fails += eq_b("the least int is even", is_even32(-2147483647 - 1), true);
+    fails += eq_b("the least i16 is a multiple of eight", is_eighth16(i16(-32768)), true);
+    // -2^30, 0 and 2^30 - 1 is not: of the five values around each, only the multiple itself.
+    fails += eq_i("multiples of 2^30 around -2^30", count_top(-1073741826, -1073741821), 1);
+    fails += eq_i("multiples of 2^30 around zero", count_top(-2, 3), 1);
+    fails += eq_i("multiples of 2^30 below 2^30", count_top(1073741819, 1073741823), 0);
+    return fails;
+}

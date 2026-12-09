@@ -1,0 +1,38 @@
+// alloc_guard_selftest.phorm -- the absurd-size allocation guard names the Phorm function
+// that asked, and the functions that called it, interpreted and native alike. dbghelp alone
+// knows no JIT code and no interpreted instruction, so it would print "? (0x...)" for every
+// Phorm site; and the site alone says where, not how the program got there.
+//
+// `asker` does work after its call so the call is not a tail call: a tail call leaves no frame
+// behind it, in either engine, and the chain correctly skips it.
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function guarded(string engine, string path) -> int {
+    int fails = 0;
+    PhormRun r = run_phorm([string("-O2"), string("--flag"), `jit={engine}`, path]);
+    fails += ok(`jit={engine}: a 1 TiB allocation is refused`,
+                r.ran && r.exitCode != 0 && contains(r.err, string("absurd size")));
+    fails += ok(`jit={engine}: the refusal names the function that asked`, contains(r.err, string("grab")));
+    fails += ok(`jit={engine}: and the function that called it`, contains(r.err, string(" <- asker")));
+    fails += ok(`jit={engine}: and its caller`, contains(r.err, string(" <- main")));
+    if (fails != 0) { print(`exit {r.exitCode}\n{r.err}`); }
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(8);
+    int fails = 0;
+    string dir = scratch_dir("alloc_guard");
+    string path = join(dir, "grab.phorm");
+    must(write_text(path, "#noinline function grab(u64 n) -> u8* { return alloc(n); }\n"
+                            "#noinline function asker(u64 n) -> bool { return grab(n) ==@ null; }\n"
+                            "function main() -> int {\n"
+                            "    return asker(u64(1) << 40) ? 0 : 1;\n"
+                            "}\n"));
+    fails += guarded("0", path);
+    fails += guarded("1", path);
+    return fails;
+}

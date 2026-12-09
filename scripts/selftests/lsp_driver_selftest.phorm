@@ -1,0 +1,1056 @@
+// =============================================================================
+// lsp_driver_selftest.phorm — in-process LSP smoke test
+//
+// Thread 1 (server): runs lsp.serve_tcp(listener), blocks in accept()
+// Thread 2 (main):   acts as the editor — connects, sends JSON-RPC frames,
+//                    reads responses, verifies basic behavior
+//
+// Direct analog of bench/http/in_process_bench.phorm (webserver-in-thread,
+// client-in-main) — but talking LSP instead of HTTP. A self-test, so the gate runs it: outside
+// it, two LSP regressions went unseen for weeks (a const copy lost through a pmod; the document
+// actor dying on an exception the compiler catches itself). Each server listens on a port the
+// system chooses, as io_cancel_selftest's does, since the gate runs four configs at once.
+// =============================================================================
+
+import lsp;
+import lsp_client;
+import thread;
+import io;
+import string;
+import json;
+import testkit;
+
+// ---------------------------------------------------------------------------
+// Client-side frame I/O over the socket (the messages and the framing are lsp_client's)
+// ---------------------------------------------------------------------------
+
+function send_frame(Socket sock, string body) -> void {
+    print(`[send_frame] enter, body len={int(len(body))}`);
+    const string framed = frame(body);
+    print(`[send_frame] writing {int(len(framed))} bytes`);
+    io_write_all(sock, data(framed), len(framed));
+    print("[send_frame] write done");
+}
+
+// How long one read waits for the server. A server that died (an actor that threw) or wedged
+// never answers, and without a deadline the driver waits for it forever.
+const int RECV_TIMEOUT_MS = 20000;
+
+// Read a single LSP frame from a socket. Mirrors lsp's read_frame but
+// inlined here so the driver has no dependency on lsp's internal helpers.
+function recv_frame(Socket sock) -> string {
+    print("[recv_frame] enter");
+    size_t content_length = 0;
+    string line = "";
+    u8<1> b;
+
+    // Header phase: read lines until a blank one.
+    while (true) {
+        SocketRW rw = io_read_tmo(sock, begin(b), 1, RECV_TIMEOUT_MS);
+        if (rw.tag == SocketRW::timeout) {
+            print(`[recv_frame] no answer from the server in {RECV_TIMEOUT_MS} ms`);
+            return "";
+        }
+        if (rw.tag != SocketRW::bytes || rw.bytes <= 0) { print("[recv_frame] header read EOF/err"); return ""; }
+        char c = char(b[0]);
+        if (c == '\n') {
+            size_t L = len(line);
+            if (L > 0 && charAt(line, L - 1) == '\r') {
+                line = substr(line, 0, L - 1);
+            }
+            if (empty(line)) { break; }   // blank line → end of headers
+            const int announced = header_content_length(line);
+            if (announced >= 0) { content_length = announced; }
+            line = "";
+            continue;
+        }
+        char<2> ch; ch[0] = c; ch[1] = 0;
+        append(&line, begin(ch));
+    }
+
+    if (content_length == 0) { print("[recv_frame] no Content-Length"); return ""; }
+    print(`[recv_frame] reading body len={int(content_length)}`);
+    string body = "";
+    reserve(body, content_length);
+    u8<4096> chunk;
+    size_t got = 0;
+    while (got < content_length) {
+        size_t want = content_length - got;
+        if (want > 4096) { want = 4096; }
+        SocketRW rw = io_read_tmo(sock, begin(chunk), want, RECV_TIMEOUT_MS);
+        if (rw.tag != SocketRW::bytes || rw.bytes <= 0) { break; }   // a timeout too
+        append(&body, begin(chunk), rw.bytes);
+        got += rw.bytes;
+    }
+    print(`[recv_frame] done, got {int(got)} bytes`);
+    return body;
+}
+
+// ---------------------------------------------------------------------------
+// Test scenarios
+// ---------------------------------------------------------------------------
+
+// End a session: shutdown, its answer, then exit, so the server's run_loop returns and its
+// thread joins. False when the server does not answer.
+function end_session(Socket sock) -> bool {
+    send_frame(sock, build_shutdown(99));
+    if (empty(recv_frame(sock))) {
+        print("no response to shutdown");
+        return false;
+    }
+    send_frame(sock, build_exit());
+    return true;
+}
+
+// Issue a hover at (line, char) and assert the markdown contents include
+// `expected`. Used by run_scenario to spot-check the new resolution-table-
+// driven hover formatting (decl-site signatures, parameter labels,
+// cross-reference qualification). Each call sends a fresh hover request
+// with id=8 — the server doesn't index responses by id, it just replies
+// in order, so reusing 8 across calls is fine.
+function _check_hover_contains(Socket sock, string uri,
+                                int line, int character,
+                                string expected) -> bool {
+    print(`[scenario] hover at {line}:{character} expecting "{expected}"`);
+    send_frame(sock, build_hover(uri, 8, line, character));
+    string body = recv_frame(sock);
+    if (empty(body)) {
+        print("no hover response"); return false;
+    }
+    JsonResult<JsonValue> hp = json_parse(body);
+    if (hp.tag == JsonResult<JsonValue>::error) {
+        print(`hover unparsable: {hp.error}`); return false;
+    }
+    if (!contains(hp.ok, "result")) {
+        print("hover response missing `result`"); return false;
+    }
+    JsonValue hov_result = hp.ok["result"];
+    if (hov_result.tag != JsonValue::Obj) {
+        print(`hover result is not an object (tag={int(hov_result.tag)})`);
+        return false;
+    }
+    if (!contains(hov_result, "contents")) {
+        print("hover result missing `contents`"); return false;
+    }
+    JsonValue contents = hov_result["contents"];
+    string md = as_string_or(contents["value"], "");
+    if (find(md, expected) < 0) {
+        print(`hover content mismatch:`);
+        print(`  expected substring: "{expected}"`);
+        print(`  got: "{md}"`);
+        return false;
+    }
+    print(`ok — hover at {line}:{character} contains "{expected}"`);
+    return true;
+}
+
+// Issue a sigHelp request and assert the active signature label includes
+// `expected_label_substr`. Used by run_cross_module_scenario to verify
+// the imports-cache path produces a real function signature instead of
+// the `function name(...)` degraded fallback.
+function _check_signature_label_contains(Socket sock, string uri,
+                                          int line, int character,
+                                          string expected_label_substr) -> bool {
+    print(`[scenario] sigHelp at {line}:{character} expecting "{expected_label_substr}"`);
+    send_frame(sock, build_signature_help_msg(uri, 11, line, character));
+    string body = recv_frame(sock);
+    if (empty(body)) { print("no sigHelp response"); return false; }
+    JsonResult<JsonValue> sp = json_parse(body);
+    if (sp.tag == JsonResult<JsonValue>::error) {
+        print(`sigHelp unparsable: {sp.error}`); return false;
+    }
+    if (!contains(sp.ok, "result")) {
+        print("sigHelp response missing `result`"); return false;
+    }
+    JsonValue r = sp.ok["result"];
+    if (r.tag != JsonValue::Obj) {
+        print("sigHelp result is not an object"); return false;
+    }
+    if (!contains(r, "signatures")) {
+        print("sigHelp result missing `signatures`"); return false;
+    }
+    JsonValue sigs = r["signatures"];
+    if (sigs.tag != JsonValue::Arr || len(sigs) == 0) {
+        print("sigHelp signatures is empty"); return false;
+    }
+    JsonValue sig0 = sigs[0];
+    string label = as_string_or(sig0["label"], "");
+    if (find(label, expected_label_substr) < 0) {
+        print(`sigHelp label mismatch:`);
+        print(`  expected substring: "{expected_label_substr}"`);
+        print(`  got: "{label}"`);
+        return false;
+    }
+    print(`ok — sigHelp at {line}:{character} contains "{expected_label_substr}"`);
+    return true;
+}
+
+// Cross-module scenario. Source imports the `string` module and
+// hovers / requests sigHelp on a callable that resolves into it. The
+// expected behaviour is that the doc actor lazy-loads `string.phorm`
+// through resolve_module + fs.read_text + compile_with_lsp, finds the
+// matching FunctionDecl in the imported AstBundle, and renders its full
+// signature. Without that lookup, hover would fall through to a bare
+// `function string::len: size_t` label and sigHelp would emit the
+// degraded `function len(...)` form.
+function run_cross_module_scenario(Socket sock, string uri) -> bool {
+    print("[scenario] building initialize");
+    string init_msg = build_initialize();
+    send_frame(sock, init_msg);
+    string init_resp = recv_frame(sock);
+    if (empty(init_resp)) { print("no initialize response"); return false; }
+
+    // Source line layout (line indices are 0-based for LSP positions):
+    //   line 0: import string;
+    //   line 1: function main() -> int { string s = "hi"; return int(len(s)); }
+    //                                                                ^^^   ^
+    //                                                                53    57
+    // The `len` identifier spans 0-based columns 53–55. The `(` opening
+    // its argument list is at col 56; the cursor *inside* the parens at
+    // col 57 is where sigHelp expects to be when computing the active
+    // parameter index.
+    string text = "import string;\nfunction main() -> int { string s = \"hi\"; return int(len(s)); }";
+    send_frame(sock, build_did_open(uri, text));
+
+    // Drain publishDiagnostics. Expect 0 diagnostics (the source is valid).
+    string notif = recv_frame(sock);
+    if (empty(notif)) { print("no publishDiagnostics"); return false; }
+    JsonResult<JsonValue> np = json_parse(notif);
+    if (np.tag == JsonResult<JsonValue>::error) {
+        print(`publishDiagnostics unparsable: {np.error}`); return false;
+    }
+    JsonValue diag_params = np.ok["params"];
+    JsonValue diags = diag_params["diagnostics"];
+    if (len(diags) > 0) {
+        print(`unexpected {int(len(diags))} diagnostics on cross-module source`);
+        return false;
+    }
+
+    // Hover on `len` (line 1, col 54 = middle of "len") — expect full
+    // signature pulled from the imported `string` module's AST.
+    if (!_check_hover_contains(sock, uri, 1, 54,
+            "function len(string s) -> size_t")) {
+        return false;
+    }
+
+    // sigHelp at the cursor inside `len(s)` (line 1, col 57 = the `s`
+    // argument) — expect a real signature label including param names,
+    // not the `(...)` fallback.
+    if (!_check_signature_label_contains(sock, uri, 1, 57,
+            "len(s: string)")) {
+        return false;
+    }
+
+    // Shutdown / exit so the actor unwinds cleanly. Without the exit
+    // notification the doc actor would leak its stack across runs of
+    // this driver.
+    return end_session(sock);
+}
+
+// Sends a textDocument/completion request and verifies that the
+// `items` array contains at least one entry whose `label` equals
+// `expected_label`. Used to confirm transitive-import warming —
+// the editing buffer only directly imports module A, but the
+// expected label is exported by module B that A imports, so its
+// presence proves the warming pass walked A's import list and
+// loaded B too.
+function _check_completion_includes(Socket sock, string uri,
+                                      int line, int character, string trigger,
+                                      string expected_label) -> bool {
+    print(`[scenario] completion at {line}:{character} expecting label "{expected_label}"`);
+    send_frame(sock, build_completion_msg(uri, 14, line, character, trigger));
+    string body = recv_frame(sock);
+    if (body.empty()) { print("no completion response"); return false; }
+    JsonResult<JsonValue> p = json_parse(body);
+    if (p.tag == JsonResult<JsonValue>::error) {
+        print(`completion unparsable: {p.error}`); return false;
+    }
+    if (!p.ok.contains("result")) {
+        print("completion response missing `result`"); return false;
+    }
+    JsonValue r = p.ok["result"];
+    if (r.tag != JsonValue::Obj || !r.contains("items")) {
+        print("completion result missing `items`"); return false;
+    }
+    JsonValue items = r["items"];
+    if (items.tag != JsonValue::Arr) {
+        print("completion items is not an array"); return false;
+    }
+    for 0..int(items.len()): i {
+        JsonValue it = items[i];
+        if (it.tag != JsonValue::Obj || !it.contains("label")) { continue; }
+        if (as_string_or(it["label"], "") == expected_label) {
+            print(`ok — completion includes "{expected_label}"`);
+            return true;
+        }
+    }
+    print(`completion missing label "{expected_label}" — got {int(items.len())} item(s)`);
+    return false;
+}
+
+// Transitive-import warming scenario. The editing buffer directly imports
+// only `string`, but `string.phorm` itself imports `array`. Identifier
+// completion should surface `push` — exported by `array`, NOT by
+// `string` — proving that `_warm_imports_for_completion` walked `string`'s
+// own ImportDecl list and lazy-loaded `array`. Without the transitive
+// pass the cache would only contain `string` and the editor would never
+// see array operations.
+function run_transitive_imports_scenario(Socket sock, string uri) -> bool {
+    if (!open_document(sock, uri, "import string;\nfunction main() -> int { return 0; }")) {
+        return false;
+    }
+    // Identifier completion at line 1, col 38 (just before `return`) —
+    // a position where the editor would request "what can I type here".
+    // `push` is exported by `array`, which is imported by `string`,
+    // which is imported by the editing buffer.
+    if (!_check_completion_includes(sock, uri, 1, 38, "", "push")) {
+        return false;
+    }
+    return end_session(sock);
+}
+
+// Member completion: the editor fires it on `.`, and the server reads the receiver chain off
+// the tokens before the cursor. That walk compared token kinds against bare numbers, and once
+// the lexer's token enum grew it took `::` for `.`: every member completion came back empty.
+// The cursor is just past `p.` (line 1, column 40).
+function run_member_completion_scenario(Socket sock, string uri) -> bool {
+    if (!open_document(sock, uri,
+            "struct Pt { int xx; int yy; }\nfunction main() -> int { Pt p; return p.xx; }")) {
+        return false;
+    }
+    if (!_check_completion_includes(sock, uri, 1, 40, ".", "yy")) {
+        return false;
+    }
+    return end_session(sock);
+}
+
+// Find references with the cursor on a declaration's name (line 0, column 9: the `a` of `add`),
+// which is where an editor's "Find All References" usually starts. A declaration's name is not
+// an identifier the resolution table records, and references once came back empty from there
+// while working from a call. Expect the declaration and the call.
+function run_references_from_declaration_scenario(Socket sock, string uri) -> bool {
+    if (!open_document(sock, uri,
+            "function add(int a) -> int { return a; } function main() -> int { return add(1); }")) {
+        return false;
+    }
+    send_frame(sock, build_references_msg(uri, 40, 0, 9, true));
+    string body = recv_frame(sock);
+    if (empty(body)) { print("no references response"); return false; }
+    JsonResult<JsonValue> p = json_parse(body);
+    if (p.tag == JsonResult<JsonValue>::error) { print(`references unparsable: {p.error}`); return false; }
+    if (!contains(p.ok, "result") || p.ok["result"].tag != JsonValue::Arr) {
+        print("references result is not an array"); return false;
+    }
+    const int n = int(len(p.ok["result"]));
+    if (n < 2) {
+        print(`references from the declaration: {n} location(s), expected the declaration and the call`);
+        return false;
+    }
+    print(`ok — references from the declaration returned {n} location(s)`);
+    return end_session(sock);
+}
+
+// Start a session on one document: initialize, open it, and drain the diagnostics it publishes.
+function open_document(Socket sock, string uri, string text) -> bool {
+    send_frame(sock, build_initialize());
+    if (empty(recv_frame(sock))) {
+        print("no initialize response");
+        return false;
+    }
+    send_frame(sock, build_did_open(uri, text));
+    if (empty(recv_frame(sock))) {
+        print("no publishDiagnostics");
+        return false;
+    }
+    return true;
+}
+
+// Rename scenario. Editor opens a buffer that imports `string` and calls
+// `add(1, 2)` (a same-file function). Server is asked to rename `add` →
+// `sum`. We expect a WorkspaceEdit whose `changes` map covers the editing
+// buffer with two TextEdits: one at the decl site, one at the call site.
+// We don't exercise cross-file rename here because that path is already
+// validated at the helper level by the symbol-search scenario; this one
+// confirms the RPC plumbing + WorkspaceEdit shape.
+function run_rename_scenario(Socket sock, string uri) -> bool {
+    print("[scenario] rename: building initialize");
+    send_frame(sock, build_initialize());
+    string init_resp = recv_frame(sock);
+    if (init_resp.empty()) { print("no initialize response"); return false; }
+
+    string text = "function add(int a, int b) -> int { return a + b; } function main() -> int { return add(1, 2); }";
+    send_frame(sock, build_did_open(uri, text));
+    string notif = recv_frame(sock);
+    if (notif.empty()) { print("no publishDiagnostics"); return false; }
+
+    // Cursor on `add` at the decl site (line 0, col 9 — 'a' of "add").
+    // Rename to "sum".
+    send_frame(sock, build_rename_msg(uri, 30, 0, 9, "sum"));
+    string body = recv_frame(sock);
+    if (body.empty()) { print("no rename response"); return false; }
+    JsonResult<JsonValue> p = json_parse(body);
+    if (p.tag == JsonResult<JsonValue>::error) {
+        print(`rename unparsable: {p.error}`); return false;
+    }
+    if (!p.ok.contains("result")) {
+        print("rename response missing `result`"); return false;
+    }
+    JsonValue r = p.ok["result"];
+    if (r.tag != JsonValue::Obj || !r.contains("changes")) {
+        print("rename result missing `changes`"); return false;
+    }
+    JsonValue changes = r["changes"];
+    if (changes.tag != JsonValue::Obj || !changes.contains(uri)) {
+        print(`rename changes missing uri "{uri}"`); return false;
+    }
+    JsonValue file_edits = changes[uri];
+    if (file_edits.tag != JsonValue::Arr) {
+        print("rename file edits not an array"); return false;
+    }
+    int n_edits = int(file_edits.len());
+    // Expect at least 2 edits: the decl + the call site.
+    if (n_edits < 2) {
+        print(`rename expected >=2 edits in {uri}, got {n_edits}`); return false;
+    }
+    // Spot-check that each edit's `newText` is "sum".
+    for 0..n_edits: i {
+        JsonValue e = file_edits[i];
+        string nt = as_string_or(e["newText"], "");
+        if (compare(nt, "sum") != 0) {
+            print(`rename edit[{i}] newText="{nt}", expected "sum"`);
+            return false;
+        }
+    }
+    print(`ok — rename produced {n_edits} edit(s) in {uri}`);
+
+    // Negative path: invalid new name (a Phorm keyword) → null result.
+    send_frame(sock, build_rename_msg(uri, 31, 0, 9, "while"));
+    string body2 = recv_frame(sock);
+    if (body2.empty()) { print("no rename response (negative)"); return false; }
+    JsonResult<JsonValue> p2 = json_parse(body2);
+    if (p2.tag == JsonResult<JsonValue>::error) {
+        print(`rename negative unparsable: {p2.error}`); return false;
+    }
+    if (!p2.ok.contains("result")) {
+        print("rename negative missing `result`"); return false;
+    }
+    if (p2.ok["result"].tag != JsonValue::Null) {
+        print("rename to keyword should return null result"); return false;
+    }
+    print("ok — rename to reserved keyword rejected");
+
+    return end_session(sock);
+}
+
+// =============================================================================
+// In-process scenario: cross-bundle symbol search
+// =============================================================================
+// Doesn't go through the socket layer — `find_in_project` is a pure
+// workspace/didChangeWatchedFiles scenario. Opens a buffer, drains
+// the initial publishDiagnostics, sends a didChangeWatchedFiles
+// notification (a file changed on disk), and verifies the server
+// republishes diagnostics for the open buffer in response. The reply
+// is a notification, not a response, so we drain a publishDiagnostics
+// frame (whichever URI it carries).
+function run_watched_files_scenario(Socket sock, string uri) -> bool {
+    print("[scenario] watched-files: building initialize");
+    send_frame(sock, build_initialize());
+    string init_resp = recv_frame(sock);
+    if (init_resp.empty()) { print("no initialize response"); return false; }
+
+    string text = "function main() -> int { return 0; }";
+    send_frame(sock, build_did_open(uri, text));
+    string first_diag = recv_frame(sock);
+    if (first_diag.empty()) { print("no initial publishDiagnostics"); return false; }
+
+    // Send the notification — the editor is reporting that some file
+    // changed on disk. We pretend `string.phorm` changed (any URI works;
+    // the server doesn't filter on which file).
+    send_frame(sock, build_did_change_watched_files_msg(
+        "file:///workspace/scripts/modules/string.phorm"));
+
+    // Server should react by republishing diagnostics for the open
+    // buffer (because the doc actor's ImportsChanged handler clears
+    // its cache, recompiles, and publishes).
+    string second_diag = recv_frame(sock);
+    if (second_diag.empty()) {
+        print("no publishDiagnostics after watched-file change"); return false;
+    }
+    JsonResult<JsonValue> p = json_parse(second_diag);
+    if (p.tag == JsonResult<JsonValue>::error) {
+        print(`watched-files publishDiagnostics unparsable: {p.error}`);
+        return false;
+    }
+    if (compare(as_string_or(p.ok["method"], ""), "textDocument/publishDiagnostics") != 0) {
+        print("expected publishDiagnostics, got something else");
+        return false;
+    }
+    JsonValue diag_params = p.ok["params"];
+    if (compare(as_string_or(diag_params["uri"], ""), uri) != 0) {
+        print(`publishDiagnostics for wrong uri`); return false;
+    }
+    print("ok — watched-files notification triggered a republish");
+
+    return end_session(sock);
+}
+
+// workspace/symbol scenario. The editing buffer imports `string`. The
+// query "len" should return at least one match — the `len` exported
+// from `string` (also from `array` via transitive warming, deduped).
+// Empty query should return many matches (everything reachable). A
+// nonsense query should return zero.
+function run_workspace_symbol_scenario(Socket sock, string uri) -> bool {
+    print("[scenario] workspace/symbol: building initialize");
+    send_frame(sock, build_initialize());
+    string init_resp = recv_frame(sock);
+    if (init_resp.empty()) { print("no initialize response"); return false; }
+
+    string text = "import string;\nfunction main() -> int { string s = \"hi\"; return int(len(s)); }";
+    send_frame(sock, build_did_open(uri, text));
+    string notif = recv_frame(sock);   // drain publishDiagnostics
+    if (notif.empty()) { print("no publishDiagnostics"); return false; }
+
+    // Query "len" → should include at least the `len` function.
+    send_frame(sock, build_workspace_symbol_msg(40, "len"));
+    string body = recv_frame(sock);
+    if (body.empty()) { print("no workspace/symbol response"); return false; }
+    JsonResult<JsonValue> p = json_parse(body);
+    if (p.tag == JsonResult<JsonValue>::error) {
+        print(`workspace/symbol unparsable: {p.error}`); return false;
+    }
+    if (!p.ok.contains("result")) {
+        print("workspace/symbol response missing `result`"); return false;
+    }
+    JsonValue r = p.ok["result"];
+    if (r.tag != JsonValue::Arr) {
+        print("workspace/symbol result is not an array"); return false;
+    }
+    int n = int(r.len());
+    if (n == 0) {
+        print("workspace/symbol \"len\" returned 0 results"); return false;
+    }
+    bool saw_len = false;
+    for 0..n: i {
+        JsonValue s = r[i];
+        if (compare(as_string_or(s["name"], ""), "len") == 0) {
+            saw_len = true;
+            break;
+        }
+    }
+    if (!saw_len) {
+        print(`workspace/symbol "len" missed the symbol; got {n} other matches`);
+        return false;
+    }
+    print(`ok — workspace/symbol "len" returned {n} match(es) including "len"`);
+
+    // Nonsense query → empty array.
+    send_frame(sock, build_workspace_symbol_msg(41, "zzz_nope_nope"));
+    string body2 = recv_frame(sock);
+    if (body2.empty()) { print("no workspace/symbol negative response"); return false; }
+    JsonResult<JsonValue> p2 = json_parse(body2);
+    if (p2.tag == JsonResult<JsonValue>::error) {
+        print(`workspace/symbol negative unparsable: {p2.error}`); return false;
+    }
+    JsonValue r2 = p2.ok["result"];
+    if (r2.tag != JsonValue::Arr) {
+        print("workspace/symbol negative result not array"); return false;
+    }
+    if (int(r2.len()) != 0) {
+        print(`workspace/symbol nonsense query returned {int(r2.len())} matches, expected 0`);
+        return false;
+    }
+    print("ok — workspace/symbol nonsense query returned 0 matches");
+
+    return end_session(sock);
+}
+
+// Phorm-side helper, so we exercise it directly. Builds an editing-buffer
+// AstBundle that calls `len(string)` once, populates a project cache with
+// `string` + `array`, builds a SymbolKey for `(Function, "string", "len")`,
+// and verifies `find_in_project` returns at least one DECL site (in
+// string.phorm) plus references that include the editing buffer's call.
+// Also covers `symbol_keys_equal` semantics.
+function run_symbol_search_scenario() -> bool {
+    SymbolKey a; a.kind = 1; a.module_ = "string"; a.name = "len";
+    SymbolKey b; b.kind = 1; b.module_ = "string"; b.name = "len";
+    SymbolKey c; c.kind = 1; c.module_ = "array";  c.name = "len";
+    SymbolKey d; d.kind = 2; d.module_ = "string"; d.name = "len";
+    if (!symbol_keys_equal(a, b)) {
+        print("symbol_keys_equal: identical keys not equal"); return false;
+    }
+    if (symbol_keys_equal(a, c)) {
+        print("symbol_keys_equal: different module compared equal"); return false;
+    }
+    if (symbol_keys_equal(a, d)) {
+        print("symbol_keys_equal: different kind compared equal"); return false;
+    }
+
+    // Build an editing buffer that imports `string` and calls `len`.
+    string text = "import string;\nfunction main() -> int { string s = \"hi\"; return int(len(s)); }";
+    CompileResult cr = compile_with_lsp(text);
+    if (cr.diagnostics.len() != 0) {
+        print(`symbol-search: editing buffer produced {int(cr.diagnostics.len())} diagnostics`);
+        return false;
+    }
+
+    // Populate the cache with `string` + `array` (transitive dep).
+    // resolve_module returns a thread-local C string that the next call
+    // overwrites — copy each into an owned Phorm string before the next
+    // call invalidates the previous pointer.
+    umap<string, CompileResult> cache;
+    char* sp_raw = resolve_module("string");
+    if (sp_raw ==@ null) { print("symbol-search: no string path"); return false; }
+    string sp = sp_raw;
+    char* ap_raw = resolve_module("array");
+    if (ap_raw ==@ null) { print("symbol-search: no array path");  return false; }
+    string ap = ap_raw;
+    FsResult<string> stxt = read_text(sp);
+    FsResult<string> atxt = read_text(ap);
+    if (stxt.tag != FsResult<string>::ok) { print("string read failed"); return false; }
+    if (atxt.tag != FsResult<string>::ok) { print("array read failed");  return false; }
+    set(cache, "string", compile_module_with_lsp(stxt.ok, "string"));
+    set(cache, "array",  compile_module_with_lsp(atxt.ok, "array"));
+
+    SymbolOccurrence[] occs = find_in_project(
+        "file:///editing.phorm", &cr.ast, &cache, a, true);
+
+    int ndecl = 0; int nref = 0;
+    bool saw_editing_ref = false;
+    for 0..int(occs.len()): i {
+        SymbolOccurrence o = occs[i];
+        if (o.is_decl) { ++ndecl; } else { ++nref; }
+        if (compare(o.uri, "file:///editing.phorm") == 0) {
+            saw_editing_ref = true;
+        }
+    }
+    if (ndecl != 1) {
+        print(`symbol-search: expected 1 decl, got {ndecl}`); return false;
+    }
+    if (nref < 1) {
+        print(`symbol-search: expected >=1 ref, got {nref}`); return false;
+    }
+    if (!saw_editing_ref) {
+        print("symbol-search: editing buffer ref not in results"); return false;
+    }
+    print(`ok — symbol-search found 1 decl + {nref} ref(s)`);
+    return true;
+}
+
+// Run one end-to-end scenario: initialize, open a file, expect diagnostics
+// back, shutdown. Returns true if nothing blew up and we got a diagnostics
+// notification whose uri matches what we opened.
+function run_scenario(Socket sock, string uri, string text,
+                      bool expect_errors) -> bool {
+    print("[scenario] building initialize");
+    string init_msg = build_initialize();
+    print(`[scenario] sending initialize len={int(len(init_msg))}`);
+    send_frame(sock, init_msg);
+    print("[scenario] recv response");
+    string resp = recv_frame(sock);
+    print(`[scenario] got response len={int(len(resp))}`);
+    if (empty(resp)) { print("no response to initialize"); return false; }
+    JsonResult<JsonValue> p = json_parse(resp);
+    if (p.tag == JsonResult<JsonValue>::error) {
+        print(`initialize response unparsable: {p.error}`);
+        return false;
+    }
+    if (!contains(p.ok, "result")) {
+        print("initialize response missing `result`");
+        return false;
+    }
+
+    // 2. didOpen → expect publishDiagnostics notification
+    print("[scenario] sending didOpen");
+    send_frame(sock, build_did_open(uri, text));
+    print("[scenario] recv didOpen response");
+    string notif = recv_frame(sock);
+    print(`[scenario] got notif len={int(len(notif))}`);
+    if (empty(notif)) { print("no publishDiagnostics"); return false; }
+    JsonResult<JsonValue> np = json_parse(notif);
+    if (np.tag == JsonResult<JsonValue>::error) {
+        print(`publishDiagnostics unparsable: {np.error}`);
+        return false;
+    }
+    string method = as_string_or(np.ok["method"], "");
+    if (compare(method, "textDocument/publishDiagnostics") != 0) {
+        print(`expected publishDiagnostics, got method={method}`);
+        return false;
+    }
+    JsonValue diag_params = np.ok["params"];
+    string reported_uri = as_string_or(diag_params["uri"], "");
+    if (compare(reported_uri, uri) != 0) {
+        print(`diag uri mismatch: got {reported_uri}, expected {uri}`);
+        return false;
+    }
+    JsonValue diags = diag_params["diagnostics"];
+    size_t ndiag = len(diags);
+    if (expect_errors && ndiag == 0) {
+        print("expected errors but diagnostics array was empty");
+        return false;
+    }
+    if (!expect_errors && ndiag > 0) {
+        print(`expected no errors but got {int(ndiag)} diagnostics`);
+        return false;
+    }
+    print(`ok — uri={uri} diagnostics={int(ndiag)}`);
+
+    // 3. documentSymbol → expect an array result. For the clean source we
+    //    expect at least one entry (the `main` function); for broken source
+    //    the parser may have recovered enough to still see top-level decls.
+    print("[scenario] sending documentSymbol");
+    send_frame(sock, build_document_symbol(uri, 7));
+    print("[scenario] recv documentSymbol response");
+    string sym_body = recv_frame(sock);
+    if (empty(sym_body)) { print("no documentSymbol response"); return false; }
+    JsonResult<JsonValue> sp = json_parse(sym_body);
+    if (sp.tag == JsonResult<JsonValue>::error) {
+        print(`documentSymbol unparsable: {sp.error}`); return false;
+    }
+    if (!contains(sp.ok, "result")) {
+        print("documentSymbol response missing `result`"); return false;
+    }
+    JsonValue sym_result = sp.ok["result"];
+    if (sym_result.tag != JsonValue::Arr) {
+        print("documentSymbol result is not an array"); return false;
+    }
+    size_t nsym = len(sym_result);
+    print(`ok — documentSymbol returned {int(nsym)} top-level symbols`);
+    if (!expect_errors && nsym == 0) {
+        print("clean source: expected ≥1 top-level symbol"); return false;
+    }
+
+    // 3b. hover. The clean test source is
+    //
+    //   function add(int a) -> int { return a; } function main() -> int { return add(1); }
+    //   0........9.. 13.. 17  ..  ..  ..36....   .. 50  ..   ..73   ..
+    //   ^        ^   ^                          ^                  ^
+    //   keyword  add a-param                    main name          add-call
+    //
+    // We exercise three positions to cover the resolution-table-driven
+    // hover paths: a function decl name (full signature in a code block),
+    // a parameter reference inside the body (resolution kind=Parameter),
+    // and a call-site identifier (resolution kind=Function with the
+    // refined `function add: int` label). The broken source path keeps
+    // the original single-shot check at column 9 since hover-on-decl is
+    // the most useful smoke for a half-typed file.
+    if (!expect_errors) {
+        // Decl name `add` at column 9: full signature in a phorm code block.
+        if (!_check_hover_contains(sock, uri, 0, 9,
+                "function add(int a) -> int")) {
+            return false;
+        }
+        // Parameter `a` in `return a;` (column 36): identifier hover with
+        // resolution kind=Parameter selects the `parameter a: int` label.
+        if (!_check_hover_contains(sock, uri, 0, 36,
+                "parameter a: int")) {
+            return false;
+        }
+        // Call-site `add(1)` (column 73): identifier hover with resolution
+        // kind=Function selects the `function add: int` label (the type
+        // is the function's RETURN type, per the resolution table).
+        if (!_check_hover_contains(sock, uri, 0, 73,
+                "function add: int")) {
+            return false;
+        }
+    } else {
+        print("[scenario] sending hover (broken)");
+        send_frame(sock, build_hover(uri, 8, 0, 9));
+        string hov_body = recv_frame(sock);
+        if (empty(hov_body)) { print("no hover response"); return false; }
+        JsonResult<JsonValue> hp = json_parse(hov_body);
+        if (hp.tag == JsonResult<JsonValue>::error) {
+            print(`hover unparsable: {hp.error}`); return false;
+        }
+        if (!contains(hp.ok, "result")) {
+            print("hover response missing `result`"); return false;
+        }
+        JsonValue hov_result = hp.ok["result"];
+        // Either null (parser dropped the node) or a populated obj is fine.
+        if (hov_result.tag == JsonValue::Obj) {
+            if (!contains(hov_result, "contents")) {
+                print("hover result missing `contents`"); return false;
+            }
+            print("ok — broken-source hover responded");
+        } else if (hov_result.tag == JsonValue::Null) {
+            print("ok — broken-source hover returned null (parser dropped the node)");
+        } else {
+            print("hover result has unexpected shape"); return false;
+        }
+    }
+
+    // 3c. semanticTokens/full — expect a `data` array of 5-tuples. For the
+    //     clean source `function main() -> int { return 42; }` we expect
+    //     keyword/identifier/number/operator entries; for broken source the
+    //     lexer still produces tokens, so we should still get a non-empty
+    //     stream. Check that the count is a multiple of 5.
+    print("[scenario] sending semanticTokens");
+    send_frame(sock, build_semantic_tokens(uri, 9));
+    print("[scenario] recv semanticTokens response");
+    string st_body = recv_frame(sock);
+    if (empty(st_body)) { print("no semanticTokens response"); return false; }
+    JsonResult<JsonValue> stp = json_parse(st_body);
+    if (stp.tag == JsonResult<JsonValue>::error) {
+        print(`semanticTokens unparsable: {stp.error}`); return false;
+    }
+    if (!contains(stp.ok, "result")) {
+        print("semanticTokens response missing `result`"); return false;
+    }
+    JsonValue st_result = stp.ok["result"];
+    if (st_result.tag != JsonValue::Obj || !contains(st_result, "data")) {
+        print("semanticTokens result missing `data`"); return false;
+    }
+    JsonValue data = st_result["data"];
+    if (data.tag != JsonValue::Arr) {
+        print("semanticTokens.data is not an array"); return false;
+    }
+    size_t ndata = len(data);
+    if (ndata % 5 != 0) {
+        print(`semanticTokens.data length {int(ndata)} is not a multiple of 5`);
+        return false;
+    }
+    print(`ok — semanticTokens returned {int(ndata / 5)} tokens`);
+    if (!expect_errors && ndata == 0) {
+        print("clean source: expected ≥1 semantic token"); return false;
+    }
+
+    // 3d. textDocument/definition — for the clean source, cursor at
+    //     (line 0, character 73) lands on the `add` reference inside
+    //     `return add(1)`. Server should reply with a Location whose
+    //     range starts at column 0 of line 0 (the FunctionDecl `add`).
+    //     For the broken source we still send the request but accept null
+    //     since the parser may have skipped the relevant region.
+    print("[scenario] sending definition");
+    send_frame(sock, build_definition(uri, 10, 0, 73));
+    print("[scenario] recv definition response");
+    string def_body = recv_frame(sock);
+    if (empty(def_body)) { print("no definition response"); return false; }
+    JsonResult<JsonValue> dp = json_parse(def_body);
+    if (dp.tag == JsonResult<JsonValue>::error) {
+        print(`definition unparsable: {dp.error}`); return false;
+    }
+    if (!contains(dp.ok, "result")) {
+        print("definition response missing `result`"); return false;
+    }
+    JsonValue def_result = dp.ok["result"];
+    if (def_result.tag == JsonValue::Null) {
+        // Broken source may parse-skip the body so the IDENTIFIER doesn't
+        // exist at the queried position. Clean source should have hit the
+        // Location branch below; null on the clean source signals a bug.
+        if (!expect_errors) {
+            print("clean source: expected definition Location, got null");
+            return false;
+        }
+        print("definition result is null (broken source — accepted)");
+    } else if (def_result.tag == JsonValue::Obj) {
+        if (!contains(def_result, "uri") || !contains(def_result, "range")) {
+            print("definition result missing `uri` or `range`"); return false;
+        }
+        string def_uri = as_string_or(def_result["uri"], "");
+        if (compare(def_uri, uri) != 0) {
+            print(`definition uri mismatch: got {def_uri}`); return false;
+        }
+        print("ok — definition returned a Location");
+    } else {
+        print("definition result has unexpected shape"); return false;
+    }
+
+    // 3e. textDocument/signatureHelp — for the clean source, cursor at
+    //     (line 0, character 77) lands inside `add(1)` between `(` and `1`,
+    //     so the reply's signature should label `function add(...)` and
+    //     activeParameter should be 0 (cursor is on/before the first arg).
+    //     Broken source may not have a CALL at the same position; null is OK.
+    print("[scenario] sending signatureHelp");
+    send_frame(sock, build_signature_help_msg(uri, 11, 0, 77));
+    print("[scenario] recv signatureHelp response");
+    string sh_body = recv_frame(sock);
+    if (empty(sh_body)) { print("no signatureHelp response"); return false; }
+    JsonResult<JsonValue> shp = json_parse(sh_body);
+    if (shp.tag == JsonResult<JsonValue>::error) {
+        print(`signatureHelp unparsable: {shp.error}`); return false;
+    }
+    if (!contains(shp.ok, "result")) {
+        print("signatureHelp response missing `result`"); return false;
+    }
+    JsonValue sh_result = shp.ok["result"];
+    if (sh_result.tag == JsonValue::Null) {
+        if (!expect_errors) {
+            print("clean source: expected signatureHelp result, got null");
+            return false;
+        }
+        print("signatureHelp result is null (broken source — accepted)");
+    } else if (sh_result.tag == JsonValue::Obj) {
+        if (!contains(sh_result, "signatures")) {
+            print("signatureHelp result missing `signatures`"); return false;
+        }
+        JsonValue sigs = sh_result["signatures"];
+        size_t nsigs = len(sigs);
+        print(`ok — signatureHelp returned {int(nsigs)} signature(s)`);
+    } else {
+        print("signatureHelp result has unexpected shape"); return false;
+    }
+
+    // 3f. textDocument/references — for the clean source, cursor at
+    //     (line 0, character 36) lands on the IDENTIFIER `a` inside
+    //     `return a`. The reference walker matches by (kind, module,
+    //     name); with includeDeclaration=true the reply also carries the
+    //     enclosing FunctionDecl as a synthetic decl Location (param
+    //     names aren't separate AST nodes). Expect ≥1 location for the
+    //     clean source.
+    print("[scenario] sending references");
+    send_frame(sock, build_references_msg(uri, 12, 0, 36, true));
+    print("[scenario] recv references response");
+    string rf_body = recv_frame(sock);
+    if (empty(rf_body)) { print("no references response"); return false; }
+    JsonResult<JsonValue> rfp = json_parse(rf_body);
+    if (rfp.tag == JsonResult<JsonValue>::error) {
+        print(`references unparsable: {rfp.error}`); return false;
+    }
+    if (!contains(rfp.ok, "result")) {
+        print("references response missing `result`"); return false;
+    }
+    JsonValue rf_result = rfp.ok["result"];
+    if (rf_result.tag != JsonValue::Arr) {
+        print("references result is not an array"); return false;
+    }
+    print(`ok — references returned {int(len(rf_result))} location(s)`);
+
+    // 3g. textDocument/completion — invoked manually (Ctrl+Space-style),
+    //     no trigger character. Cursor at (line 0, character 0) sits at
+    //     the start of the document; the reply should include the
+    //     top-level `add` and `main` decl labels, plus at least one
+    //     keyword (e.g. "function").
+    print("[scenario] sending completion");
+    send_frame(sock, build_completion_msg(uri, 13, 0, 0, ""));
+    print("[scenario] recv completion response");
+    string cp_body = recv_frame(sock);
+    if (empty(cp_body)) { print("no completion response"); return false; }
+    JsonResult<JsonValue> cpp = json_parse(cp_body);
+    if (cpp.tag == JsonResult<JsonValue>::error) {
+        print(`completion unparsable: {cpp.error}`); return false;
+    }
+    if (!contains(cpp.ok, "result")) {
+        print("completion response missing `result`"); return false;
+    }
+    JsonValue cp_result = cpp.ok["result"];
+    if (cp_result.tag != JsonValue::Obj || !contains(cp_result, "items")) {
+        print("completion result missing `items`"); return false;
+    }
+    JsonValue items = cp_result["items"];
+    size_t nitems = len(items);
+    if (!expect_errors && nitems == 0) {
+        print("clean source: expected ≥1 completion item"); return false;
+    }
+    print(`ok — completion returned {int(nitems)} item(s)`);
+
+    // 4. shutdown + exit so the server's run_loop returns and its thread joins
+    return end_session(sock);
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+// One server for one scenario: serve_tcp accepts one connection and returns. It listens on a
+// port the system chooses, which the scenario's client connects to.
+function with_server(string what, closure(Socket) -> bool scenario) -> bool {
+    Socket listener = listen_on("127.0.0.1", 0);
+    if (listener.tag != Socket::handle) {
+        print(`{what}: cannot listen: {listener.error}`);
+        return false;
+    }
+    const int port = local_port(listener);
+    Thread st = spawn_thread(closure() -> void { serve_tcp(listener); });
+    if (st.tag != Thread::ok) {
+        print(`{what}: failed to spawn the server thread`);
+        return false;
+    }
+    Socket sock = connect_when_listening(port, 5000);
+    if (sock.tag != Socket::handle) {
+        print(`{what}: {sock.error}`);
+        return false;
+    }
+    const bool passed = scenario(sock);
+    close_socket(sock);
+    join(st.ok);
+    return passed;
+}
+
+function main() -> int {
+    expect_checks(10);
+    int fails = 0;
+
+    // Test 1: clean source — expect 0 diagnostics. The body has an in-file
+    // function call so textDocument/definition has something to navigate to.
+    //   columns:  0........9.. 13.. 17  ..  ..  ..36....   .. 50  ..   ..73
+    //             function add(int a) -> int { return a; } function main() -> int { return add(1); }
+    string good = "function add(int a) -> int { return a; } function main() -> int { return add(1); }";
+    fails += ok("clean source", with_server("clean source", closure(Socket s) -> bool {
+        return run_scenario(s, "file:///good.phorm", good, false);
+    }));
+
+    // Test 2: broken source — expect at least one diagnostic.
+    string broken = "function main() -> int { return undeclared_var; }";
+    fails += ok("broken source", with_server("broken source", closure(Socket s) -> bool {
+        return run_scenario(s, "file:///broken.phorm", broken, true);
+    }));
+
+    // Test 3: cross-module hover / sigHelp. Imports the `string`
+    // module and hovers / asks for sigHelp on a callable that resolves
+    // there. Exercises the lazy-import path: doc actor resolves the
+    // module name via `resolve_module(...)` against PHORM_MODULES_PATH,
+    // reads its source via fs.read_text, runs `compile_with_lsp`, and
+    // looks the decl up in the imported AstBundle. Without this path,
+    // both hover and sigHelp would fall through to the bare-label
+    // / `function name(...)` degraded forms.
+    fails += ok("cross-module hover and sigHelp", with_server("cross-module", closure(Socket s) -> bool {
+        return run_cross_module_scenario(s, "file:///cross.phorm");
+    }));
+
+    // Test 4: transitive import warming. Editing buffer imports `string`;
+    // `string` imports `array`. Completion should surface `push` (an
+    // `array`-only export), proving the doc actor's
+    // `_warm_imports_for_completion` walked the cache iteratively and
+    // loaded modules that aren't direct imports of the editing buffer.
+    fails += ok("transitive import warming", with_server("transitive imports", closure(Socket s) -> bool {
+        return run_transitive_imports_scenario(s, "file:///transitive.phorm");
+    }));
+    fails += ok("member completion after `.`", with_server("member completion", closure(Socket s) -> bool {
+        return run_member_completion_scenario(s, "file:///member.phorm");
+    }));
+    fails += ok("references from a declaration", with_server("references from a declaration", closure(Socket s) -> bool {
+        return run_references_from_declaration_scenario(s, "file:///refdecl.phorm");
+    }));
+
+    // Test 5: cross-bundle symbol search. Pure Phorm-side helper test —
+    // doesn't go through the socket. Builds an editing buffer that
+    // references `len(string)`, populates a project cache with `string` +
+    // `array`, and verifies `find_in_project` finds the decl in
+    // string.phorm plus the editing buffer's reference.
+    fails += ok("cross-bundle symbol search", run_symbol_search_scenario());
+
+    // Test 6: textDocument/rename. Rename a same-file function and
+    // confirm the WorkspaceEdit shape: changes map keyed by URI, each
+    // value an array of TextEdits with the right newText. Plus the
+    // negative path (rename to a reserved keyword → null result).
+    fails += ok("rename", with_server("rename", closure(Socket s) -> bool {
+        return run_rename_scenario(s, "file:///rename.phorm");
+    }));
+
+    // Test 7: workspace/symbol. Project-wide fuzzy search across the
+    // editing buffer + transitively-cached imports. Confirms the
+    // request reaches the doc actor, gets routed through
+    // build_workspace_symbols, and the dedupe by (module, name) is
+    // working (no duplicates of `len`).
+    fails += ok("workspace symbols", with_server("workspace symbols", closure(Socket s) -> bool {
+        return run_workspace_symbol_scenario(s, "file:///wsym.phorm");
+    }));
+
+    // Test 8: workspace/didChangeWatchedFiles. Editor notifies the
+    // server that a file changed on disk; server reacts by clearing
+    // imports_cache and republishing diagnostics for open buffers.
+    fails += ok("watched files", with_server("watched files", closure(Socket s) -> bool {
+        return run_watched_files_scenario(s, "file:///watched.phorm");
+    }));
+
+    return fails;
+}

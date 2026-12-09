@@ -1,0 +1,121 @@
+// Forward declarations: `struct X;`, `union X;` and `enum X;` register X before its
+// definition, so a type declared earlier can refer to it -- the way C breaks a cycle
+// between types.
+
+import testkit;
+import forward_decl_mod;
+
+// Two structs pointing at each other. The repeat is harmless, as in C.
+struct B;
+struct B;
+struct A {
+    B* b;
+    int x;
+};
+struct B {
+    A* a;
+    int y;
+};
+
+// The Excel XLOPER12 shape: a union whose array arm points back at the struct that
+// holds the union.
+struct Op;
+struct OpArray {
+    Op* items;
+    int count;
+};
+union OpValue {
+    num(double),
+    arr(OpArray),
+    raw(u64<3>)
+};
+struct Op {
+    OpValue val;
+    u32 type;
+};
+
+// By value before the definition: the outer struct's layout waits for the inner one.
+struct Inner;
+struct Outer {
+    Inner first;
+    int k;
+};
+struct Inner {
+    int a;
+    double b;
+};
+
+// An enum keeps the tag its definition gives it, and a union stays a union.
+enum Color;
+union Bits;
+struct Pixel {
+    Color* color;
+    Bits* bits;
+};
+enum Color : u16 {
+    Red,
+    Green(int)
+};
+union Bits {
+    whole(u32),
+    halves(u16<2>)
+};
+// The same two, declared directly: the forward-declared ones must lay out alike.
+enum DirectColor : u16 {
+    Red,
+    Green(int)
+};
+union DirectBits {
+    whole(u32),
+    halves(u16<2>)
+};
+
+function main() -> int {
+    int fails = 0;
+
+    A a;
+    B b;
+    a.b =@ &b;
+    b.a =@ &a;
+    a.x = 3;
+    b.y = 4;
+    fails += ok("struct cycle: each side reaches the other", a.b.y * 10 + b.a.x == 43);
+
+    Op<2> cells;
+    cells[0].val.num = 3.0;
+    cells[1].val.num = 4.0;
+    Op m;
+    m.val.arr.items =@ &cells[0];
+    m.val.arr.count = 2;
+    double sumsq = 0.0;
+    for 0..m.val.arr.count : i {
+        Op* c = m.val.arr.items +@ i;
+        sumsq += c.val.num * c.val.num;
+    }
+    fails += ok("union arm pointing back: 32 bytes", sizeof<Op>() == 32);
+    fails += ok("union arm pointing back: reads through", sumsq == 25.0);
+
+    fails += ok("by value before definition: laid out", sizeof<Outer>() == 24);
+    Outer o;
+    o.first.b = 1.5;
+    o.k = 7;
+    fails += ok("by value before definition: fields", o.first.b == 1.5 && o.k == 7);
+
+    fails += ok("forward enum lays out as declared directly", sizeof<Color>() == sizeof<DirectColor>());
+    fails += ok("forward union lays out as declared directly", sizeof<Bits>() == sizeof<DirectBits>());
+    fails += ok("forward union has no tag", sizeof<Bits>() == 4);
+    Color c = Color::Green(5);
+    Pixel p;
+    p.color =@ &c;
+    fails += ok("forward enum through a pointer", p.color.tag == Color::Green);
+
+    FdNode n1;
+    FdNode n2;
+    n1.out.to =@ &n2;
+    n1.out.weight = 3;
+    n2.out.to =@ &n1;
+    n2.out.weight = 4;
+    fails += ok("cycle across a module", fd_cycle_weight(&n1) == 7);
+
+    return fails;
+}

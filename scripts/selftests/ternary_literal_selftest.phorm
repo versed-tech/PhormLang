@@ -1,0 +1,72 @@
+// Self-test: a literal arm of `?:` with no type expected of the whole takes the
+// other arm's type, by the rule a literal operand of a binary operator follows.
+// `1.0 / (q < 0.5 ? 0.5 : q)` on a float q used to type the ternary double (the
+// literal's default) and the declaration then refused the narrowing.
+import std;
+import testkit;
+
+function half(float x) -> float { return x * 0.5; }
+
+function main() -> int {
+    int fails = 0;
+
+    float q = 0.25;
+    float k = 1.0 / (q < 0.5 ? 0.5 : q);
+    fails += eq_f("literal then-arm takes float", k, 2.0, 1e-6);
+    float k2 = 1.0 / (q > 0.5 ? q : 0.5);
+    fails += eq_f("literal else-arm takes float", k2, 2.0, 1e-6);
+    float k3 = (q < 0.1 ? -1.0 : q) * 4.0;
+    fails += eq_f("signed literal arm takes float", k3, 1.0, 1e-6);
+
+    u32 n = 7;
+    u32 m = (n > 3 ? n : 3) + n;
+    fails += ok("integral literal arm takes u32", m == u32(14));
+
+    // A choice between two literals is a literal: it takes the float beside it, the float
+    // parameter it is passed to, and the u32 beside it.
+    bool up = q < 0.5;
+    float lifted = q + (up ? 12.0 : 0.0);
+    fails += eq_f("literal pair beside a float", lifted, 12.25, 1e-6);
+    fails += eq_f("literal pair as a float argument", half(up ? 0.5 : -1.0), 0.25, 1e-6);
+    u32 m2 = n + (up ? 1 : 2);
+    fails += ok("integral literal pair beside a u32", m2 == u32(8));
+
+    // ... and the element type a generic's other argument binds: push's T from the u8[] or
+    // float[] it is given. A lone literal took it; a pair, a signed literal and a sum of
+    // literals were left at int or double, which no push of a u8[] or float[] takes.
+    u8[] bytes;
+    bytes.push(up ? 255 : 0);
+    bytes.push(200 + 55);
+    fails += ok("a literal pair and a literal sum pushed onto a u8[]", bytes[0] == 255 && bytes[1] == 255);
+    i8[] signs;
+    signs.push(-1);
+    signs.push(up ? -128 : 127);
+    fails += ok("signed literals pushed onto an i8[]", signs[0] == -1 && signs[1] == -128);
+    float[] fs;
+    fs.push(up ? 0.5 : -1.0);
+    fails += eq_f("a literal pair pushed onto a float[]", fs[0], 0.5, 1e-6);
+
+    // A store through a pointer is a store of the pointee: its right side takes the float, as
+    // it does assigned to a float. Only a bare literal did; a choice with a literal arm, a
+    // signed literal and a quotient of literals were left double and refused as narrowing.
+    float slot = 1.0;
+    float* sp = &slot;
+    sp = sp > q ? sp - q : 0.0;
+    fails += eq_f("a choice with a literal arm stored through a float*", slot, 0.75, 1e-6);
+    sp = up ? 0.5 : 0.0;
+    fails += eq_f("a literal pair stored through a float*", slot, 0.5, 1e-6);
+    sp = -1.0;
+    fails += eq_f("a signed literal stored through a float*", slot, -1.0, 1e-6);
+    sp = 1.0 / 4.0;
+    fails += eq_f("a quotient of literals stored through a float*", slot, 0.25, 1e-6);
+    u8 byte = 0;
+    u8* bp = &byte;
+    bp = up ? 200 : 0;
+    fails += ok("an integral literal pair stored through a u8*", byte == 200);
+
+    double d = 0.1;
+    double e = (d < 1.0 ? 0.1 : d) * 10.0;
+    fails += eq_f("double arm unchanged", e, 1.0, 1e-12);
+
+    return fails;
+}

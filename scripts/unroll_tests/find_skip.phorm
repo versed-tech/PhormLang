@@ -1,0 +1,10 @@
+// Real-world trigger: string.find's Boyer-Moore skip-table build loop has a
+// loop-invariant bound (inlen-1) materialized in the rotated latch; partial
+// unroll then makes a non-dominating bound use -> interference-graph miss ->
+// wrong skip table -> find returns NPOS. Needle length > 4 forces the BMH path.
+import string;
+function main() -> int {
+    string hw = "Hello World";
+    size_t r = find(hw, "World");   // expect 6
+    print(`r={r}`); return 0;
+}

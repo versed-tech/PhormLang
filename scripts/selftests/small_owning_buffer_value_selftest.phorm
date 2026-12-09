@@ -1,0 +1,46 @@
+// Regressions: an OWNING buffer of 8 bytes (int[]<1>) produced as a value.
+//   - A `#run` result is materialized into an owned slot, and a buffer's value is
+//     that slot's address; loading a <= 8-byte one as contents makes its consumer
+//     read through the Array pointer as the buffer (a crash).
+//   - A function returning one (mk1) decides with needsCleanup whether the return
+//     hands its local over. hasDestructor answers true for an int[]<1> only once
+//     glue is synthesized, so asking it, a copy compiled earlier -- the one a
+//     global's initializer runs -- drops its local and returns the freed handle: a
+//     double-free at teardown.
+//   - A global initialized from such a call is not built in place (that happens only
+//     above 8 bytes), so the value is homed in an owned temp and memcpy'd in; the
+//     temp must be consumed, or the initializer's scope exit drops it while the
+//     global keeps the same handle.
+import array;
+import testkit;
+
+function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+function mk4(int base) -> u8<4> {
+    u8<4> r;
+    for (int k = 0; k < 4; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+function sum4(u8<4> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 4; ++k) { s += b[k]; }
+    return s;
+}
+
+int[]<1> GR = #run { return mk1(7, 8); };
+int[]<1> GC = mk1(1, 2);
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("#run int[]<1> global", GR[0][0] + GR[0][1], 15);
+    fails += eq_i("int[]<1> global from a call", GC[0][0] + GC[0][1], 3);
+    int[]<1> o = #run { return mk1(3, 4); };
+    fails += eq_i("#run int[]<1> local", o[0][0] + o[0][1], 7);
+    u8<4> b = #run { return mk4(1); };
+    fails += eq_i("#run u8<4> local", sum4(b), 10);
+    return fails;
+}

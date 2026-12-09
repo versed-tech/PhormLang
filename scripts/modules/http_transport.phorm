@@ -1,0 +1,226 @@
+// =============================================================================
+// http_transport.phorm -- one connection, TLS or plain, behind one interface.
+//
+// WHY THIS EXISTS AS A MODULE. `ws_client` speaking `wss://` and a streaming
+// HTTP client need the identical four things: one `use_tls` flag, one send, one
+// timed read, and -- the part that is genuinely hard -- a header read that stops
+// exactly at the blank line and hands back whatever it over-read.
+//
+// IT IS DELIBERATELY NOT IN `webclient`. `ws_client` importing `webclient` for
+// two functions would drag the whole request/response layer in behind them, and
+// the dependency points the wrong way besides: a client is built ON a
+// transport, it does not own one.
+//
+// WHAT IT IS NOT. There is no connection pooling, no keep-alive bookkeeping and
+// no retry. It is the byte pipe and the one HTTP-shaped read that cannot be
+// done correctly without knowing about the pipe.
+// =============================================================================
+
+import string;
+import io;
+import array;
+import result;
+import tls;
+import proxy;
+
+export using<T> TransportResult = Result<string, T>;
+
+// ONE CONNECTION. `sock` is meaningful when `!use_tls` and `open`; `tls_conn` when `use_tls`.
+// `open` says the transport holds a socket of its own: a zeroed transport's `sock` is 0, which
+// on Linux is a file descriptor like any other, so teardown closes only an open socket, once.
+// They are not a union because `TlsConnection` owns a socket of its own and is
+// move-only, and a union would leave nothing able to say which arm is live.
+//
+// `cancel` is null unless a caller wants to abandon this connection from another actor: then
+// the socket is attached to it while it is in use, so a request ends a read in flight (see
+// io's IoCancel). Connect and the TLS handshake are not interruptible -- the socket exists only
+// once they return -- but a cancel issued meanwhile is seen at the next check.
+export struct Transport {
+    int sock;
+    bool open;
+    bool use_tls;
+    TlsConnection tls_conn;
+    IoCancel* cancel;
+};
+
+function _transport_socket(Transport* t) -> Socket {
+    return t.use_tls ? t.tls_conn.socket : Socket::handle(t.sock);
+}
+
+// One transport read attempt.
+//
+// `closed` COVERS EOF AND EVERY TRANSPORT ERROR, deliberately collapsed: a
+// caller can do nothing different about them, and a reader that distinguishes
+// them ends up with two branches that call the same teardown. `timeout` is
+// separate because it is the one outcome where the connection is still good.
+//
+// Only the plain path ever produces `timeout`: `tls_read` has no timed variant,
+// so a TLS transport ignores the deadline and blocks. Callers that care (a
+// keepalive ticker, say) must not arm themselves on a TLS transport -- stated
+// here because the type cannot say it.
+export enum RxOutcome { bytes(string), timeout, closed };
+
+export function Transport() -> Transport {
+    Transport result;
+    // Zero-init already gives open=false / use_tls=false, and TlsConnection is
+    // move-only so it is left zeroed (its destructor null-checks).
+    return result;
+}
+
+// To `host:port` by the proxy settings in force (`proxy`): through a proxy's tunnel, or directly.
+export function transport_connect(Transport* t, const string host, int port,
+                                  bool use_tls) -> TransportResult<bool> {
+    const ProxySettings settings = proxy_settings();
+    const ProxyResult<ProxyRoute> via = proxy_route(&settings, use_tls, host);
+    if (via.tag == ProxyResult<ProxyRoute>::error) { return TransportResult<bool>::error(via.error); }
+    return transport_connect_via(t, &via.ok, host, port, use_tls);
+}
+
+// To `host:port` by `via`: a proxy's tunnel, or directly when its host is empty.
+export function transport_connect_via(Transport* t, const ProxyRoute* via, const string host, int port,
+                                      bool use_tls) -> TransportResult<bool> {
+    if (t.cancel !=@ null && io_cancel_requested(t.cancel)) {
+        return TransportResult<bool>::error(string("cancelled"));
+    }
+    TransportResult<bool> made = _transport_connect(t, via, host, port, use_tls);
+    if (made.tag == TransportResult<bool>::ok && t.cancel !=@ null &&
+        !io_cancel_attach(t.cancel, _transport_socket(t))) {
+        transport_teardown(t);
+        return TransportResult<bool>::error(string("cancelled"));
+    }
+    return made;
+}
+
+function _transport_connect(Transport* t, const ProxyRoute* via, const string host, int port,
+                            bool use_tls) -> TransportResult<bool> {
+    t.use_tls = use_tls;
+    ProxyResult<Socket> s = proxy_connect(via, host, port);
+    if (s.tag == ProxyResult<Socket>::error) {
+        return TransportResult<bool>::error(`connect failed: {s.error}`);
+    }
+    if (use_tls) {
+        TlsResult<TlsConnection> tr = tls_connect_on(s.ok, host);
+        if (tr.tag == TlsResult<TlsConnection>::error) {
+            return TransportResult<bool>::error(`tls_connect failed: {tr.error}`);
+        }
+        // Manual move: bit-copy the SSL handle + socket across and zero the
+        // source so its scope-exit cleanup is a no-op. `move()` is reserved for
+        // actor contexts; this is the equivalent for a struct-field assignment.
+        memcpy(&t.tls_conn, &tr.ok, sizeof<TlsConnection>());
+        memset(&tr.ok, 0, sizeof<TlsConnection>());
+        return TransportResult<bool>::ok(true);
+    }
+    t.sock = s.ok.handle;
+    t.open = true;
+    return TransportResult<bool>::ok(true);
+}
+
+// Write every byte. False means a write error; the plain path always reports
+// true because `io_write_all` gives no status back.
+export function transport_tx(Transport* t, u8[] payload) -> bool {
+    if (t.use_tls) {
+        auto r = tls_write(&t.tls_conn, payload);
+        return r.tag == TlsResult<int>::ok;
+    }
+    io_write_all(Socket::handle(t.sock), begin(payload), len(payload));
+    return true;
+}
+
+// One read, waiting at most `timeout_ms` (0 = block). Plain path reads up to
+// 4 KiB; TLS reads one record and ignores the deadline (see RxOutcome).
+export function transport_rx(Transport* t, int timeout_ms) -> RxOutcome {
+    // A cancel that arrived between reads, when there was nothing in flight to end.
+    if (t.cancel !=@ null && io_cancel_requested(t.cancel)) { return RxOutcome::closed(); }
+    if (t.use_tls) {
+        auto r = tls_read(&t.tls_conn);
+        if (r.tag == TlsResult<string>::error) { return RxOutcome::closed(); }
+        if (len(r.ok) == 0) { return RxOutcome::closed(); }
+        return RxOutcome::bytes(r.ok);
+    }
+    u8<4096> buf;
+    SocketRW rw = timeout_ms > 0
+        ? io_read_tmo(Socket::handle(t.sock), begin(buf), 4096, timeout_ms)
+        : io_read(Socket::handle(t.sock), buf);
+    if (rw.tag == SocketRW::timeout) { return RxOutcome::timeout(); }
+    if (rw.tag == SocketRW::error) { return RxOutcome::closed(); }
+    if (rw.bytes <= 0) { return RxOutcome::closed(); }
+    return RxOutcome::bytes(string(begin(buf), rw.bytes));
+}
+
+// Shut down and close the underlying TCP fd. For TLS the SSL context is freed
+// later by TlsConnection's field-recursive cleanup when the owner is destroyed;
+// `tls` has no explicit close, so only the fd inside it is handled here.
+export function transport_teardown(Transport* t) -> void {
+    // Before the close: once closed, the socket's number can be reused.
+    if (t.cancel !=@ null) { io_cancel_detach(t.cancel); }
+    if (t.use_tls) {
+        if (t.tls_conn.socket.tag == Socket::handle) {
+            shutdown_socket(t.tls_conn.socket, 1);
+            close_socket(t.tls_conn.socket);
+        }
+    } else if (t.open) {
+        Socket s = Socket::handle(t.sock);
+        shutdown_socket(s, 1);
+        close_socket(s);
+        t.open = false;
+    }
+}
+
+// THE ONE HTTP-SHAPED READ THAT BELONGS DOWN HERE, and the hard part of every
+// streaming client above it.
+//
+// Read until the header terminator, and return EVERYTHING read -- including
+// whatever arrived after it. A transport read is not framed, so the same recv
+// that completes the headers routinely carries the first bytes of the body (or,
+// for a WebSocket upgrade, the server's first frames). The caller splits at
+// `\r\n\r\n` and feeds the remainder to whatever parses the body; a reader that
+// discarded the tail would lose data on a fast server and look like an
+// intermittent protocol fault.
+//
+// Empty means the peer closed first, or the cap was hit without a terminator --
+// collapsed for the same reason `closed` collapses above: there is one response
+// to both.
+export function read_until_headers_end(Transport* t, size_t max_bytes) -> string {
+    string acc;
+    while (len(acc) < max_bytes) {
+        RxOutcome rx = transport_rx(t, 0);
+        if (rx.tag != RxOutcome::bytes) { return ""; }
+        acc << rx.bytes;
+        if (find(acc, "\r\n\r\n") != NPOS) { return acc; }
+    }
+    return "";
+}
+
+// Look `name` up in a RAW header block (the bytes before the terminator, lines
+// separated by CRLF). Case-insensitive on the name; "" when absent; surrounding
+// whitespace stripped from the value.
+//
+// NOT a duplicate of `http_proto.get_header`, which reads a PARSED request or
+// response out of a umap. This answers the question you have before anything is
+// parsed, which is exactly the position a streaming client is in when it has
+// the status line and headers and has not decided what to do with the body yet.
+export function header_from_block(const string headers, const string name) -> string {
+    string lower_headers = to_lower(headers);
+    string lower_name = to_lower(name);
+    size_t pos = 0;
+    while (pos < len(lower_headers)) {
+        size_t eol = find(lower_headers, "\r\n", pos);
+        if (eol == NPOS) { eol = len(lower_headers); }
+        size_t colon = find(lower_headers, ":", pos);
+        if (colon != NPOS && colon < eol) {
+            string hname = substr(lower_headers, pos, colon - pos);
+            while (len(hname) > 0 && charAt(hname, len(hname) - 1) == ' ') {
+                hname = substr(hname, 0, len(hname) - 1);
+            }
+            if (hname == lower_name) {
+                size_t vstart = colon + 1;
+                while (vstart < eol && charAt(headers, vstart) == ' ') { ++vstart; }
+                size_t vend = eol;
+                while (vend > vstart && charAt(headers, vend - 1) == ' ') { --vend; }
+                return substr(headers, vstart, vend - vstart);
+            }
+        }
+        pos = eol + 2;
+    }
+    return "";
+}

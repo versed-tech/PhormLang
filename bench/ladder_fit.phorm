@@ -1,0 +1,84 @@
+// ladder_fit -- the growth-EXPONENT fit, shared by every ladder driver.
+//
+// WHY AN EXPONENT AND NOT A RANKING. A pass which is linear in the right quantity is
+// finished however many milliseconds it costs, while a superlinear one is a defect however
+// small it is today, because program size is the one input we do not control. A
+// single-size profile does not show it: CSE's quadratic showed up when CSE was 0.8% of the
+// wall at the small end.
+//
+// Shared so every driver (bench/cpp_std_compile.phorm's element-type axis among them) fits
+// identically: a number produced by a fit whose floor or slack differs from another
+// driver's is not comparable to it, and the difference is silent.
+//
+// The SHAPE BANDS are deliberately here and not per-driver. Two tables that both print
+// "QUADRATIC" must mean the same thing by it.
+import string;
+import array;
+import math;
+
+// Least-squares slope of log(y) against log(x) -- the growth exponent. Points with a
+// non-positive value are dropped rather than clamped: a pass that did not run at one size
+// has no exponent, and inventing one would be a fabricated finding. Fewer than two usable
+// points yields 0.0 and prints as `n/a`.
+export function fit_exponent(double[] xs, double[] ys, size_t* used) -> double {
+    double sx = 0.0; double sy = 0.0; size_t k = 0;
+    // The index binding is here only because `ys` runs PARALLEL to `xs`.
+    for xs : x, i {
+        if (x <= 0.0 || ys[i] <= 0.0) { continue; }
+        sx += log(x); sy += log(ys[i]); k += 1;
+    }
+    used = k;
+    if (k < 2) { return 0.0; }
+    double mx = sx / double(k); double my = sy / double(k);
+    double num = 0.0; double den = 0.0;
+    for xs : x, i {
+        if (x <= 0.0 || ys[i] <= 0.0) { continue; }
+        double dx = log(x) - mx;
+        num += dx * (log(ys[i]) - my);
+        den += dx * dx;
+    }
+    if (den == 0.0) { return 0.0; }
+    return num / den;
+}
+
+// Is this row big enough for its exponent to mean anything? The pass report prints tenths
+// of a millisecond, so a pass that runs in 0.0 -> 0.6 ms across the whole sweep is
+// quantization, and fitting it yields a huge exponent from rounding alone -- which then
+// SORTS TO THE TOP of a worst-first table and buries the real finding. Require the largest
+// point to be comfortably above the print resolution before believing any shape at all.
+export const double FIT_FLOOR_MS = 2.0;
+
+export function fittable(double[] ys) -> bool {
+    double top = 0.0;
+    for ys : y { if (y > top) { top = y; } }
+    return top >= FIT_FLOOR_MS;
+}
+
+// A cost cannot FALL as the program grows, so a series that drops along a monotonically
+// increasing axis is measurement noise, not a shape -- and fitting it anyway produces a
+// confident-looking exponent from a contaminated run. 25% slack absorbs ordinary jitter
+// without swallowing a real inversion.
+export function noisy(double[] ys) -> bool {
+    double prev = 0.0;
+    for ys : y {
+        if (prev > 0.0 && y < prev * 0.75) { return true; }
+        prev = y;
+    }
+    return false;
+}
+
+// The exponent is a MEASUREMENT, not a verdict: what counts as correct growth depends on
+// what that pass should be proportional to. This only flags the shape.
+export function shape_of_series(double e, size_t used, double[] ys) -> string {
+    if (noisy(ys)) { return "NOISY -- rerun"; }
+    return shape_of(e, used);
+}
+
+export function shape_of(double e, size_t used) -> string {
+    if (used < 2) { return "n/a"; }
+    if (e < 0.35) { return "flat"; }
+    if (e < 1.30) { return "linear"; }
+    if (e < 1.75) { return "n log n?"; }
+    if (e < 2.40) { return "QUADRATIC"; }
+    return "WORSE THAN n^2";
+}

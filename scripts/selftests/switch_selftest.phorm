@@ -1,0 +1,384 @@
+// Self-test: switch. The four [switch][typechecker] exhaustiveness cases are in
+// conphorm (test_switch.cpp): they assert a non-exhaustive enum switch fails to
+// COMPILE.
+//
+// Phorm switch does NOT fall through by default -- each case implicitly breaks;
+// `fallthrough;` opts in. A `break;` inside a switch targets the enclosing loop
+// (the switch itself already auto-breaks). Covers: int/char/expr/call scrutinee,
+// default, multi-value cases, explicit fallthrough (incl. to default), enum
+// switch (simple/exhaustive/default), payload switch-on-tag + payload access,
+// return-from-case, switch-in-loop-with-break, nested switch, empty/single/
+// default-only bodies, enum destructuring (payload bind, no-payload, string,
+// multi-value case, with default, tag-based), and the fallthrough-accumulator
+// register-allocation regression.
+import string;
+import testkit;
+
+enum Color     { Red, Green, Blue };
+enum Direction { North, South, East, West };
+enum Status    { Ok, Error, Pending };
+enum Op        { Add(int), Sub(int), Mul(int) };
+enum Outcome   { Ok(int), Err(int), None };
+enum Hue : u8  { Red, Green, Blue };
+enum DResult : u8 { error(int), ok(int) };
+enum Value     { none, number(int), text(string) };
+
+function apply(int value, Op op) -> int {
+    switch (op.tag) {
+        case Op::Add: return value + op.Add;
+        case Op::Sub: return value - op.Sub;
+        case Op::Mul: return value * op.Mul;
+    }
+    return value;
+}
+function get_value(int x) -> int {
+    switch (x) {
+        case 1: return 100;
+        case 2: return 200;
+        default: return 999;
+    }
+}
+function compute() -> int { return 3; }
+function describe(Value v) -> int {
+    switch (v) {
+        case Value::none(): return 0;
+        case Value::number(n): return n;
+        case Value::text(s): return int(s.len());
+    }
+    return -1;
+}
+// A pointer subject auto-derefs: the switch reads the value it points at -- an integer,
+// a small payload enum (packed in a register), a large one (address-carried).
+function get_value_at(int* x) -> int {
+    switch (x) {
+        case 1: return 100;
+        case 2: return 200;
+        default: return 999;
+    }
+}
+function apply_at(int value, Op* op) -> int {
+    switch (op) {
+        case Op::Add(n): return value + n;
+        case Op::Sub(n): return value - n;
+        case Op::Mul(n): return value * n;
+    }
+    return value;
+}
+function describe_at(Value* v) -> int {
+    switch (v) {
+        case Value::none(): return 0;
+        case Value::number(n): return n;
+        case Value::text(s): return int(s.len());
+    }
+    return -1;
+}
+// A const subject reads as its type: a const parameter, and a field read through a
+// const pointer. Both were refused as "must be integral or enum type, got 'const E'".
+struct Holder { Value v; };
+function describe_const(const Value v) -> int {
+    switch (v) {
+        case Value::none(): return 0;
+        case Value::number(n): return n;
+        case Value::text(s): return int(s.len());
+    }
+    return -1;
+}
+function apply_const(int value, const Op op) -> int {
+    switch (op) {
+        case Op::Add(n): return value + n;
+        case Op::Sub(n): return value - n;
+        case Op::Mul(n): return value * n;
+    }
+    return value;
+}
+function describe_held(const Holder* h) -> int {
+    switch (h.v) {
+        case Value::none(): return 0;
+        case Value::number(n): return n;
+        case Value::text(s): return int(s.len());
+    }
+    return -1;
+}
+function get_value_const(const int x) -> int {
+    switch (x) {
+        case 1: return 100;
+        case 2: return 200;
+        default: return 999;
+    }
+}
+// Regression: fallthrough cases chaining an accumulator must not coalesce the
+// pre-switch accumulator onto the switch-operand register.
+function pick(int sel) -> int {
+    int x = 10;
+    switch (sel) {
+        case 0: ++x; fallthrough;
+        case 1: ++x; fallthrough;
+        case 2: ++x;
+    }
+    return x;
+}
+
+// --- Regression: const-int globals as case labels + negative case values.
+// (1) IRGen folds a `const int` global reference to its value so it works as a
+// case label; (2) the switch compares at the scrutinee width, so a negative
+// case constant matches under JIT (a 64-bit cmp would sign-extend the imm
+// against a zero-extended int scrutinee and always fall to default).
+// The negative codes mirror ODBC's SQL type codes (SQL_LONGVARCHAR == -1).
+const int K_NEG1 = -1;
+const int K_NEG8 = -8;
+const int K_POS  = 12;
+
+function classify_const(int x) -> int {
+    switch (x) {
+        case K_NEG1, K_NEG8: return 111;   // grouped, both negative const globals
+        case K_POS:          return 222;
+        default:             return 0;
+    }
+}
+
+function classify_lit(int x) -> int {
+    switch (x) {
+        case -1: return 111;               // negative literal
+        case 12: return 222;
+        default: return 0;
+    }
+}
+
+// A container-foreach inside a switch case. Regression: the foreach desugar
+// (foreach -> C-style for, via a type-checker node-swap) must apply IN the
+// case body's own slot. If the case body is checked without the slot swap, the
+// swap leaks up and REPLACES the whole switch with the foreach's block -- so
+// the loop then runs for every scrutinee value. Assert real dispatch: the
+// foreach case runs only on its match; other cases + default are unaffected.
+function sum_in_case(int m) -> int {
+    int[] xs; push(xs, 10); push(xs, 20); push(xs, 30);
+    int t = 0;
+    switch (m) {
+        case 1:
+            for xs : v { t += v; }
+        case 2:
+            t = 7;
+        default:
+            t = -1;
+    }
+    return t;
+}
+
+// Cases that bind nothing still compare the TAG. With no binding in any case
+// the whole enum value was compared, which for an enum carried by address (a
+// string payload) is its address, so `case Value::none()` never matched.
+function is_none(Value v) -> int {
+    switch (v) {
+        case Value::none(): return 1;
+        default: return 0;
+    }
+}
+
+// A variant named without parentheses matches its tag and binds nothing: destructuring a
+// payload is optional, in a label of its own and in a list, beside cases that do bind.
+function kind_of(Value v) -> int {
+    switch (v) {
+        case Value::none: return 1;
+        case Value::number: return 2;
+        case Value::text: return 3;
+    }
+}
+
+function has_payload(Value v) -> int {
+    switch (v) {
+        case Value::number, Value::text: return 1;
+        case Value::none: return 0;
+    }
+}
+
+function number_or(Value v, int fallback) -> int {
+    switch (v) {
+        case Value::number(n): return n;
+        case Value::text, Value::none: return fallback;
+    }
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("bare label, no payload", kind_of(Value::none()), 1);
+    fails += eq_i("bare label, int payload", kind_of(Value::number(7)), 2);
+    fails += eq_i("bare label, string payload", kind_of(Value::text("hi")), 3);
+    fails += eq_i("bare labels in one case", has_payload(Value::text("x")) * 10 + has_payload(Value::none()), 10);
+    fails += eq_i("bare labels beside a binding case", number_or(Value::number(5), -1) * 10 + number_or(Value::text("y"), -1), 49);
+    fails += eq_i("a binding-free case on an address-carried enum", is_none(Value::none()), 1);
+    fails += eq_i("its default", is_none(Value::text(string("x"))), 0);
+    fails += eq_i("negative literal case matches",   classify_lit(-1), 111);
+    fails += eq_i("positive literal case matches",   classify_lit(12), 222);
+    fails += eq_i("literal case default",            classify_lit(7), 0);
+    fails += eq_i("const-global case label (neg -1)", classify_const(-1), 111);
+    fails += eq_i("const-global case label (neg -8)", classify_const(-8), 111);
+    fails += eq_i("const-global case label (pos 12)", classify_const(12), 222);
+    fails += eq_i("const-global case default",        classify_const(5), 0);
+
+    // --- basic int switch (no implicit fallthrough) ---
+    int bx = 2; int br = 0;
+    switch (bx) { case 1: br = 10; case 2: br = 20; case 3: br = 30; }
+    fails += eq_i("basic int switch", br, 20);
+    int nx = 99; int nr = 0;
+    switch (nx) { case 1: nr = 10; case 2: nr = 20; }
+    fails += eq_i("no match without default", nr, 0);
+    int dx = 99; int dr = 0;
+    switch (dx) { case 1: dr = 10; case 2: dr = 20; default: dr = 99; }
+    fails += eq_i("default case", dr, 99);
+    int mx = 5; int mr = 0;
+    switch (mx) { case 1, 2, 3: mr = 100; case 4, 5, 6: mr = 200; default: mr = 300; }
+    fails += eq_i("multiple case values", mr, 200);
+    int fx = 1; int fr = 0;
+    switch (fx) { case 1, 2, 3: fr = 100; case 4, 5, 6: fr = 200; }
+    fails += eq_i("multiple case values first match", fr, 100);
+
+    // --- fallthrough ---
+    int e1 = 0;
+    switch (1) { case 1: e1 += 10; fallthrough; case 2: e1 += 20; fallthrough; case 3: e1 += 30; }
+    fails += eq_i("explicit fallthrough", e1, 60);
+    int e2 = 0;
+    switch (1) { case 1: e2 += 10; fallthrough; case 2: e2 += 20; case 3: e2 += 30; }
+    fails += eq_i("fallthrough stops without keyword", e2, 30);
+    int e3 = 0;
+    switch (2) { case 1: e3 = 10; case 2: e3 = 20; fallthrough; default: e3 += 100; }
+    fails += eq_i("fallthrough to default", e3, 120);
+
+    // --- enum switch ---
+    Color col = Color::Green; int cr = 0;
+    switch (col) { case Color::Red: cr = 1; case Color::Green: cr = 2; case Color::Blue: cr = 3; }
+    fails += eq_i("simple enum switch", cr, 2);
+    Direction dir = Direction::West; int der = 0;
+    switch (dir) {
+        case Direction::North: der = 1; case Direction::South: der = 2;
+        case Direction::East: der = 3; case Direction::West: der = 4;
+    }
+    fails += eq_i("enum switch exhaustive", der, 4);
+    Status st = Status::Pending; int sr = 0;
+    switch (st) { case Status::Ok: sr = 1; default: sr = 99; }
+    fails += eq_i("enum with default", sr, 99);
+
+    // --- payload switch on tag ---
+    Op op1 = Op::Add(10); int or1 = 0;
+    switch (op1.tag) { case Op::Add: or1 = 1; case Op::Sub: or1 = 2; case Op::Mul: or1 = 3; }
+    fails += eq_i("payload switch on tag", or1, 1);
+    Op op2 = Op::Add(42); int or2 = 0;
+    switch (op2.tag) { case Op::Add: or2 = op2.Add; case Op::Sub: or2 = op2.Sub; case Op::Mul: or2 = op2.Mul; }
+    fails += eq_i("payload access after tag check", or2, 42);
+    int ax = 10;
+    ax = apply(ax, Op::Add(5)); ax = apply(ax, Op::Mul(2)); ax = apply(ax, Op::Add(12));
+    fails += eq_i("compute from payload", ax, 42);
+    Outcome oc = Outcome::Ok(42); int ocr = -1;
+    switch (oc.tag) { case Outcome::Ok: ocr = oc.Ok; case Outcome::Err: ocr = oc.Err; case Outcome::None: ocr = 0; }
+    fails += eq_i("payload mixed variants", ocr, 42);
+
+    // --- control flow ---
+    fails += eq_i("return from case", get_value(2), 200);
+    int lsum = 0;
+    for 1..5 : i {
+        switch (i) {
+            case 1: lsum += 10;
+            case 2: lsum += 20;
+            case 3: lsum += 30; break;   // breaks the loop, not the switch
+            default: ++lsum;
+        }
+    }
+    fails += eq_i("switch in loop with break", lsum, 60);
+    int ns_x = 1; int ns_y = 2; int nsr = 0;
+    switch (ns_x) {
+        case 1: switch (ns_y) { case 1: nsr = 11; case 2: nsr = 12; }
+        case 2: nsr = 20;
+    }
+    fails += eq_i("nested switch", nsr, 12);
+
+    // --- char / expr / call scrutinee ---
+    char ch = 'b'; int chr = 0;
+    switch (ch) { case 'a': chr = 1; case 'b': chr = 2; case 'c': chr = 3; }
+    fails += eq_i("char switch", chr, 2);
+    int ea = 5; int eb = 3; int exr = 0;
+    switch (ea - eb) { case 1: exr = 10; case 2: exr = 20; case 3: exr = 30; }
+    fails += eq_i("expression as switch value", exr, 20);
+    int fcr = 0;
+    switch (compute()) { case 1: fcr = 100; case 2: fcr = 200; case 3: fcr = 300; }
+    fails += eq_i("function call as switch value", fcr, 300);
+
+    // --- edge cases ---
+    int emx = 1; int emr = 99;
+    switch (emx) { case 1: case 2: emr = 2; }
+    fails += eq_i("empty case body (no fallthrough)", emr, 99);
+    int scx = 1; int scr = 0;
+    switch (scx) { case 1: scr = 42; }
+    fails += eq_i("single case", scr, 42);
+    int dox = 42; int dorr = 0;
+    switch (dox) { default: dorr = 100; }
+    fails += eq_i("default only", dorr, 100);
+
+    // --- enum destructuring ---
+    DResult drok = DResult::ok(42);
+    int drr = -1;
+    switch (drok) { case DResult::ok(v): drr = v; case DResult::error(e): drr = e; }
+    fails += eq_i("destructuring basic", drr, 42);
+    DResult drerr = DResult::error(99);
+    int derr = -1;
+    switch (drerr) { case DResult::ok(v): derr = v; case DResult::error(e): derr = e; }
+    fails += eq_i("destructuring error path", derr, 99);
+    Value vn = Value::none();
+    int vnr = -1;
+    switch (vn) { case Value::none(): vnr = 0; case Value::number(n): vnr = n; case Value::text(s): vnr = int(len(s)); }
+    fails += eq_i("destructuring no-payload variant", vnr, 0);
+    Value vt = Value::text("hello");
+    int vtr = -1;
+    switch (vt) { case Value::none(): vtr = 0; case Value::number(n): vtr = n; case Value::text(s): vtr = int(s.len()); }
+    fails += eq_i("destructuring string payload", vtr, 5);
+    int da = describe(Value::none());
+    int db = describe(Value::number(7));
+    int dc = describe(Value::text("hi"));
+    fails += eq_i("destructuring all variants", da * 100 + db * 10 + dc, 72);
+    Value vd = Value::text("world");
+    int vdr = -1;
+    switch (vd) { case Value::number(n): vdr = n; default: vdr = 99; }
+    fails += eq_i("destructuring with default", vdr, 99);
+    Value vm = Value::number(7);
+    int vmr = -1;
+    switch (vm) { case Value::number(n), Value::text(s): vmr = 1; case Value::none(): vmr = 0; }
+    fails += eq_i("destructuring multiple values in case", vmr, 1);
+    Hue hue = Hue::Green;
+    int hr = -1;
+    switch (hue.tag) { case Hue::Green: hr = 1; default: hr = 0; }
+    fails += eq_i("backward-compat tag-based switch", hr, 1);
+
+    // --- foreach inside a switch case must not corrupt switch dispatch ---
+    fails += eq_i("foreach-in-case runs on its match", sum_in_case(1), 60);
+    fails += eq_i("foreach-in-case leaves other case", sum_in_case(2), 7);
+    fails += eq_i("foreach-in-case leaves default",    sum_in_case(5), -1);
+
+    // --- fallthrough accumulator register allocation ---
+    fails += eq_i("fallthrough accumulator pick(0)", pick(0), 13);
+    fails += eq_i("fallthrough accumulator pick(1)", pick(1), 12);
+    fails += eq_i("fallthrough accumulator pick(2)", pick(2), 11);
+    fails += eq_i("fallthrough accumulator pick(5)", pick(5), 10);
+
+    // --- a pointer subject reads its pointee ---
+    {
+        int two = 2;
+        fails += eq_i("switch on an int*", get_value_at(&two), 200);
+        Op sub = Op::Sub(4);
+        fails += eq_i("switch on a small payload enum's pointer", apply_at(10, &sub), 6);
+        Value txt = Value::text("hello");
+        Value num = Value::number(41);
+        fails += eq_i("switch on a large payload enum's pointer, text", describe_at(&txt), 5);
+        fails += eq_i("switch on a large payload enum's pointer, number", describe_at(&num), 41);
+    }
+
+    // --- a const subject reads as its type ---
+    {
+        fails += eq_i("switch on a const int", get_value_const(2), 200);
+        fails += eq_i("switch on a const small payload enum", apply_const(10, Op::Mul(3)), 30);
+        fails += eq_i("switch on a const large payload enum, text", describe_const(Value::text("hey")), 3);
+        fails += eq_i("switch on a const large payload enum, none", describe_const(Value::none()), 0);
+        Holder h;
+        h.v = Value::number(17);
+        fails += eq_i("switch on a field through a const pointer", describe_held(&h), 17);
+    }
+
+    return fails;
+}

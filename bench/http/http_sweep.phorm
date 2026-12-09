@@ -1,0 +1,364 @@
+// =============================================================================
+// http_sweep.phorm -- the HTTP bench read against its own ceiling, hardened.
+//
+// `in_process_bench` req/s is loopback-IOCP-bound, not compiler-bound. On its
+// own the number is uninterpretable: you cannot tell "the code got slower" from
+// "this host caps us here", and figures from a DIFFERENT COMPUTER are not a
+// baseline for anything local.
+//
+// This driver runs both benches at each worker count and reports the HTTP bench
+// as a PERCENTAGE OF THE MEASURED CEILING. That ratio is the portable number:
+// it is a property of the code, not of the host's network stack.
+//
+//   loopback_ceiling  = same I/O topology, HTTP path deleted (server echoes)
+//   in_process_bench  = the real thing
+//   http / ceiling    = fraction of achievable maximum the request path reaches
+//   100% - that       = ALL the headroom any request-path optimization can buy
+//
+// Goes through `pipeline` exactly like the other drivers: powercfg clock pin,
+// RunOpts.affinity_mask, interleaved rounds (a round covers every config before
+// the next round starts, so drift hits all configs equally), min-within-round,
+// trimmed mean + CoV%.
+//
+// Both child benches emit `BENCHRESULT <tag> <us/req>`. The metric is us/req,
+// NOT req/s, because pipeline's reduction takes the min within a round and
+// scores lower as better -- it has to be latency-shaped. req/s is recovered for
+// the summary as 1e6 / us.
+//
+// Usage:
+//   phorm bench/http/http_sweep.phorm [--workers 1,2,4,8] [--rounds N]
+//        [--requests N] [--concurrency N] [--msg-size N] [--timeout-ms N]
+//        [--affinity HEX] [--exe PATH] [--exe-b PATH]
+//
+//   --exe-b runs a SECOND binary interleaved with the first (labels A/ and B/),
+//   which is how you A/B two worktrees without a block design folding machine
+//   drift into the delta.
+//
+// AFFINITY WARNING: default is 0 (inherit). Unlike the single-threaded kernel
+// benches, a one-core mask here would silently cap the worker sweep and make
+// W=8 meaningless. If you pass a mask, give it at least as many bits as the
+// largest --workers value.
+// =============================================================================
+
+import io;
+import string;
+import array;
+import optional;
+import result;
+import process;
+import umap;
+import oset;
+import args;
+import pipeline;
+
+string ROOT;
+string PHORM_EXE;
+string DEFAULT_MODS;
+
+// One (binary, worker-count) cell of the sweep.
+struct Cell {
+    string label;
+    string exe;
+    int    workers;
+};
+
+function Cell(string label, string exe, int workers) -> Cell {
+    Cell c;
+    c.label = label;
+    c.exe = exe;
+    c.workers = workers;
+    return c;
+}
+
+function parse_int_str(string s) -> int {
+    int val = 0;
+    size_t i = 0;
+    while (i < len(s)) {
+        char ch = charAt(s, i);
+        if (ch >= '0' && ch <= '9') { val = val * 10 + int(ch) - int('0'); }
+        ++i;
+    }
+    return val;
+}
+
+// Run one child bench and return its harvested BENCHRESULT pairs. `diag`
+// receives the outcome so a caller that harvests nothing can say WHY rather
+// than reporting a bare "no results".
+// Turn a child's harvested pairs into a startup measurement.
+//
+// `<tag>_loadms` is the child's own timed window; `wallMs` is what the parent
+// clocked around the whole process. The difference is everything that is not
+// the benchmark: process spawn, MODULE COMPILATION, JIT, socket setup, warm-up
+// and teardown. It has to be derived by subtraction because compilation happens
+// before the child's main runs, so nothing inside the child can time it.
+//
+// Emitted as `<tag>_startup` in MILLISECONDS -- the other rows are us/req, so
+// the table mixes units by row name. That is deliberate: startup is a per-RUN
+// cost, not a per-request one, and dividing it by requests would hide it.
+function append_startup_pairs(string[]* pairs, double wallMs) -> void {
+    int n = int(len(pairs));
+    int i = 0;
+    string[] add;
+    while (i + 1 < n) {
+        string tag = (*pairs)[i];
+        if (ends_with(tag, "_loadms")) {
+            double loadMs = parse_double_or_zero((*pairs)[i + 1]);
+            double startup = wallMs - loadMs;
+            if (startup < 0.0) { startup = 0.0; }   // clock skew guard
+            push(add, subview(string_view(tag), 0, len(tag) - 7) + "_startup");
+            push(add, to_string(startup));
+        }
+        i += 2;
+    }
+    for add : a { push(pairs, a); }
+}
+
+function run_bench_child(Cell cell, string script, string[] script_args,
+                         string mask_hex, int timeout_ms,
+                         RunOutcome* diag) -> string[] {
+    string[] argv = [cell.exe, "-O2", script];
+    for script_args : a { push(argv, a); }
+
+    RunOpts opts = RunOpts();
+    opts.affinity_mask = parse_hex_u64(mask_hex);
+    // A wedged actor scheduler must fail the cell, not hang the sweep.
+    opts.timeout_ms = timeout_ms;
+    opts.env_keys = ["PHORM_MODULES_PATH", "PHORM_JIT", "PHORM_WORKERS"];
+    opts.env_vals = [DEFAULT_MODS, "1", to_string(cell.workers)];
+
+    // Wall-clock the WHOLE child, so startup + compilation can be recovered by
+    // subtracting the child's own timed window.
+    size_t t0 = timer_start();
+    RunOutcome out = run_pinned_ex(argv, opts);
+    double wallMs = timer_elapsed_ms(t0);
+
+    diag = out;
+    string[] pairs = harvest_benchresults(out.out);
+    append_startup_pairs(&pairs, wallMs);
+    return pairs;
+}
+
+// started=false means the SPAWN failed, which is almost always a bad exe or
+// script path -- so print both.
+function report_dead_cell(string what, string script, Cell cell,
+                          RunOutcome* diag) -> void {
+    print(`[http_sweep] {what} produced no BENCHRESULT for {cell.label}`);
+    print(`[http_sweep]   started={diag.started} exit={diag.exit_code}`);
+    print(`[http_sweep]   exe:    {cell.exe}`);
+    print(`[http_sweep]   script: {script}`);
+    string e = diag.err;
+    if (!empty(e)) { print(`[http_sweep]   stderr: {e}`); }
+}
+
+function main(int argc, char** argv) -> int {
+    // Adapt every path to THIS worktree. Levels strip the filename too, so a
+    // script at <ROOT>/bench/http/<name> walks up 3 (same as bench/regex/).
+    ROOT = _derive_root_abs(argv[0], 3);
+    PHORM_EXE = phorm_exe_of(ROOT);
+    DEFAULT_MODS = ROOT + "/bench/kernels;" + ROOT + "/bench;" + ROOT + "/scripts/modules";
+
+    ArgSpec[] specs;
+    push(specs, with_default(str_opt("workers", char(0),
+        "comma-separated PHORM_WORKERS values to sweep"), "1,2,4,8"));
+    push(specs, with_default(int_opt("rounds", char(0),
+        "measured rounds per cell (interleaved)"), "3"));
+    push(specs, with_default(int_opt("requests", char(0),
+        "requests per run"), "64000"));
+    push(specs, with_default(int_opt("concurrency", char(0),
+        "client connections"), "8"));
+    push(specs, with_default(int_opt("msg-size", char(0),
+        "echo payload bytes (ceiling bench only)"), "64"));
+    push(specs, with_default(int_opt("timeout-ms", char(0),
+        "per-child timeout; a wedged scheduler fails the cell instead of hanging"), "120000"));
+    push(specs, with_default(str_opt("affinity", char(0),
+        "CPU affinity mask, hex. 0 = inherit (default). A mask narrower than --workers silently caps the sweep"), "0"));
+    push(specs, str_opt("exe", char(0),
+        "phorm.exe to measure (default: this worktree's Release build)"));
+    push(specs, str_opt("exe-b", char(0),
+        "second phorm.exe, run interleaved with --exe for a two-worktree A/B"));
+
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/http/http_sweep: {parsed.error}`);
+        print(format_usage(string_view("bench/http/http_sweep.phorm"), specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+
+    int rounds      = get_int_or(r, string_view("rounds"), 3);
+    int requests    = get_int_or(r, string_view("requests"), 64000);
+    int concurrency = get_int_or(r, string_view("concurrency"), 8);
+    int msg_size    = get_int_or(r, string_view("msg-size"), 64);
+    int timeout_ms  = get_int_or(r, string_view("timeout-ms"), 120000);
+    string mask_hex = string(get_str_or(r, string_view("affinity"), string_view("0")));
+    string exe_a    = string(get_str_or(r, string_view("exe"), string_view("")));
+    string exe_b    = string(get_str_or(r, string_view("exe-b"), string_view("")));
+    if (empty(exe_a)) { exe_a = PHORM_EXE; }
+
+    string[] wlist = split_csv(string(get_str_or(r, string_view("workers"),
+                                                 string_view("1,2,4,8"))));
+    if (empty(wlist)) {
+        print("[http_sweep] --workers is empty");
+        return 1;
+    }
+
+    // Build the cell list. Order matters: a round walks every cell before the
+    // next round begins, so A and B (and every worker count) are interleaved
+    // rather than run in blocks.
+    Cell[] cells;
+    bool have_b = !empty(exe_b);
+    for wlist : w {
+        int wn = parse_int_str(w);
+        if (wn <= 0) { continue; }
+        if (have_b) {
+            push(cells, Cell(string("A/W") + to_string(wn), exe_a, wn));
+            push(cells, Cell(string("B/W") + to_string(wn), exe_b, wn));
+        } else {
+            push(cells, Cell(string("W") + to_string(wn), exe_a, wn));
+        }
+    }
+
+    string ceiling_script = ROOT + "/bench/http/loopback_ceiling.phorm";
+    string http_script    = ROOT + "/bench/http/in_process_bench.phorm";
+
+    // Same ceiling bench in both server modes. mode=0 is actors + IOCP, mode=1
+    // is one OS thread per connection with blocking sockets; the echo body and
+    // the syscalls under it are identical, so the gap between the two rows IS
+    // the actor/IOCP machinery. Without the threads row, "ceiling" cannot be
+    // told apart from "our async I/O runtime".
+    string[] thread_args  = [to_string(requests), to_string(concurrency),
+                             to_string(msg_size), to_string(timeout_ms),
+                             string("1")];
+    string[] ceiling_args = [to_string(requests), to_string(concurrency),
+                             to_string(msg_size), to_string(timeout_ms)];
+    // in_process_bench: requests, concurrency, keepalive=1, timeout
+    string[] http_args    = [to_string(requests), to_string(concurrency),
+                             string("1"), to_string(timeout_ms)];
+
+    string saved = powercfg_pin(parse_hex_u64(mask_hex));
+    print(`[http_sweep] clock pinned, affinity={mask_hex}, rounds={rounds}, cells={int(len(cells))}`);
+    print(`[http_sweep] {requests} requests, concurrency {concurrency}, {msg_size} B echo`);
+
+    umap<string, double[]> data;
+    oset<string> all_tags;
+
+    for 0..rounds : round {
+        print(`[http_sweep] round {round + 1}/{rounds}`);
+        for cells : cell {
+            RunOutcome d1;
+            string[] cpairs = run_bench_child(cell, ceiling_script, ceiling_args,
+                                              mask_hex, timeout_ms, &d1);
+            if (empty(cpairs)) { report_dead_cell("loopback_ceiling", ceiling_script, cell, &d1); }
+            else { record_round(&data, &all_tags, cell.label, cpairs); }
+
+            RunOutcome dt;
+            string[] tpairs = run_bench_child(cell, ceiling_script, thread_args,
+                                              mask_hex, timeout_ms, &dt);
+            if (empty(tpairs)) { report_dead_cell("loopback_ceiling(threads)", ceiling_script, cell, &dt); }
+            else { record_round(&data, &all_tags, cell.label, tpairs); }
+
+            // Poller count tracks this cell's worker count, so poll and actors
+            // are thread-count matched and the difference between them is the
+            // fiber/scheduler layer alone.
+            string[] poll_args = [to_string(requests), to_string(concurrency),
+                                  to_string(msg_size), to_string(timeout_ms),
+                                  string("2"), to_string(cell.workers)];
+            RunOutcome dp;
+            string[] ppairs = run_bench_child(cell, ceiling_script, poll_args,
+                                              mask_hex, timeout_ms, &dp);
+            if (empty(ppairs)) { report_dead_cell("loopback_ceiling(poll)", ceiling_script, cell, &dp); }
+            else { record_round(&data, &all_tags, cell.label, ppairs); }
+
+            RunOutcome d2;
+            string[] hpairs = run_bench_child(cell, http_script, http_args,
+                                              mask_hex, timeout_ms, &d2);
+            if (empty(hpairs)) { report_dead_cell("in_process_bench", http_script, cell, &d2); }
+            else { record_round(&data, &all_tags, cell.label, hpairs); }
+        }
+    }
+
+    powercfg_restore(saved);
+
+    string[] labels;
+    for cells : c { push(labels, c.label); }
+    render_table(&data, &all_tags, labels);
+
+    // The portable number: HTTP as a fraction of the ceiling. Both tags are
+    // us/req, so the req/s ratio is ceiling_us / http_us.
+    print("");
+    print("Fraction of the measured loopback ceiling (higher = less headroom left).");
+    print("threads = same echo, one OS thread per connection, blocking sockets:");
+    print("the actor-vs-threads gap is the actor/IOCP machinery, nothing else.");
+    print("");
+    print("cell             threads      poll    actors    act/poll       http   % ceiling   headroom");
+    for cells : cell {
+        string ck = string("ceiling#") + cell.label;
+        string tk = string("ceiling_threads#") + cell.label;
+        string pk = string("ceiling_poll#") + cell.label;
+        string hk = string("http#") + cell.label;
+        if (!contains(&data, ck) || !contains(&data, hk)) { continue; }
+        double cus = trimmed_mean(*get(&data, ck));
+        double hus = trimmed_mean(*get(&data, hk));
+        if (cus <= 0.0 || hus <= 0.0) { continue; }
+        double crps = 1000000.0 / cus;
+        double hrps = 1000000.0 / hus;
+
+        double trps = 0.0;
+        if (contains(&data, tk)) {
+            double tus = trimmed_mean(*get(&data, tk));
+            if (tus > 0.0) { trps = 1000000.0 / tus; }
+        }
+
+        // act/poll is the headline: both are async I/O on the same thread
+        // count, so anything away from 100% is the fiber + scheduler layer.
+        double prps = 0.0;
+        double avp = 0.0;
+        if (contains(&data, pk)) {
+            double pus = trimmed_mean(*get(&data, pk));
+            if (pus > 0.0) {
+                prps = 1000000.0 / pus;
+                avp = crps / prps * 100.0;
+            }
+        }
+
+        // Measure against the BEST model, not the actor one. At low worker
+        // counts blocking threads beat actors outright, so scoring the HTTP
+        // bench against the actor ceiling flatters it: the achievable maximum
+        // is whichever model goes faster on this host (the actor number alone
+        // can read 65.6% at W=1 where the best model gives ~41%).
+        // Best of every model measured: that is what this host can actually do.
+        double best = crps > trps ? crps : trps;
+        if (prps > best) { best = prps; }
+        double pct = hrps / best * 100.0;
+
+        // Whole requests per second, one decimal for percentages.
+        string row = pad_right(cell.label, 14);
+        row += pad_left(trps > 0.0 ? to_fixed(trps, 0) : string("-"), 10);
+        row += pad_left(prps > 0.0 ? to_fixed(prps, 0) : string("-"), 10);
+        row += pad_left(to_fixed(crps, 0), 10);
+        row += pad_left(avp > 0.0 ? to_fixed(avp, 1) + "%" : string("-"), 12);
+        row += pad_left(to_fixed(hrps, 0), 11);
+        row += pad_left(to_fixed(pct, 1) + "%", 12);
+        row += pad_left(to_fixed(100.0 - pct, 1) + "%", 11);
+        print(row);
+    }
+    print("");
+    print("Three server models, same client and same echoed bytes:");
+    print("  threads = blocking sockets, one OS thread PER CONNECTION");
+    print("  poll    = async I/O (io_poll) on plain threads, no fibers/scheduler");
+    print("  actors  = async I/O + fibers + the actor scheduler");
+    print("poll vs threads isolates async I/O; act/poll isolates the fiber and");
+    print("scheduler layer (both async, thread-count matched, so anything away");
+    print("from 100% is that layer). Measured at W=8: 146.2k / 158.7k /");
+    print("159.7k -- async I/O is worth +8.5%, the scheduler costs +0.6% (noise),");
+    print("i.e. actors are a zero-cost abstraction over raw IOCP here.");
+    print("Mind the thread counts on low-W rows: threads mode always runs one");
+    print("thread per connection, so a low W is missing parallelism, not overhead.");
+    print("% ceiling is against the BETTER of the two models, since that is what");
+    print("is actually achievable on this host.");
+    print("");
+    print("Headroom bounds request-path work: even an infinitely fast handler only");
+    print("recovers that column. Measure handler CODE separately.");
+    return 0;
+}

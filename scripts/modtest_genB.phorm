@@ -1,0 +1,23 @@
+// modtest_genB.phorm — Module B: defines a DIFFERENT generic Box<T>
+// Same name as genA's Box<T> but different implementation.
+// Used to test disambiguation when two modules define same-named generics.
+
+export struct<T> Box {
+    T value;
+    int tag;
+};
+
+export function<T> wrap(T x) -> Box<T> {
+    Box<T> b;
+    b.value = x;
+    b.tag = 99;
+    return b;
+}
+
+export function<T> unwrap(Box<T> b) -> T {
+    return b.value;
+}
+
+export function<T> get_tag(Box<T> b) -> int {
+    return b.tag;
+}

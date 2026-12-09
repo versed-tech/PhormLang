@@ -1,0 +1,31 @@
+// Self-test: two modules each EXPORT a type with the same name, and a program imports both.
+//
+// Each module's body must see its OWN `Shape`: an unqualified name resolves among the
+// modules visible where it is WRITTEN (the module and what it imports), never among
+// everything the program loaded; otherwise the program fails with "Ambiguous enum type
+// 'Shape'" inside shapemod_a.phorm, a module that imports nothing, re-checked here by the
+// inliner.
+//
+// It also covers the operations the compiler derives for a type (`try_get`'s tag check, a
+// buffer's intrinsics, a pointer's operators): they are owned by the type's module, so the
+// second `Shape` cannot share the first one's entries. Each probe's value depends on its own
+// variants.
+import testkit;
+import shapemod_a;
+import shapemod_b;
+
+function main() -> int {
+    expect_checks(6);
+    int fails = 0;
+    fails += eq_i("module A's Shape, in its own body", sa_probe(), 47);
+    fails += eq_i("module B's Shape, in its own body", sb_probe(), 35);
+    // A `using` alias belongs to its declaring module (the alias map was global, so the
+    // second import's `Handle` replaced the first everywhere).
+    fails += eq_i("module A's Handle alias (int)", sa_handle(), 42);
+    fails += eq_i("module B's Handle alias (string)", sb_handle(), 5);
+    // A lambda type is spelled with module-qualified components, so the two modules'
+    // `lambda(Shape)->int` are two types.
+    fails += eq_i("a lambda over module A's Shape", sa_lambda(), 9);
+    fails += eq_i("a lambda over module B's Shape", sb_lambda(), 11);
+    return fails;
+}

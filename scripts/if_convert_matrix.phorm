@@ -1,0 +1,197 @@
+// if-conversion profitability matrix.
+//
+// Proves that our UNCONDITIONAL if-conversion (no predictability gate) is a WIN
+// on an unpredictable branch but a PESSIMIZATION on a predictable one -- the
+// two-sided case that motivates a BFI-driven if-conversion gate.
+//
+// Three kernels, IDENTICAL work except the branch condition's bias on a PRNG
+// value (so the hardware predictor sees the real distribution). Small arms
+// (acc += / acc -=) so if-conversion fires on all three.
+//   50/50 : if ((x & 1) == 0)        -- unpredictable  -> branchless SHOULD win
+//    7/8  : if ((x & 7) != 0)        -- taken 7/8       -> branch SHOULD win
+//    1/8  : if ((x & 7) == 0)        -- taken 1/8       -> branch SHOULD win
+//
+// Run the matrix (JIT), twice. -O2 IS REQUIRED, not optional: at -O0 every row
+// collapses to ~40000us and the entire effect vanishes -- the loop's -O0 cost swamps
+// the branch, and the matrix reads as "if-conversion does nothing". If a row here
+// disagrees with this file's recorded table, check the opt level before concluding
+// anything.
+//   phorm -O2 scripts/if_convert_matrix.phorm                          # if-convert ON (default)
+//   PHORM_NO_IF_CONVERT=1 phorm -O2 scripts/if_convert_matrix.phorm    # all if-conversion OFF
+//   PHORM_IFCONV_TRIANGLE=0 phorm -O2 scripts/if_convert_matrix.phorm  # diamonds only
+//
+// Recorded (-O2 JIT, min-us, this machine):
+//   row          if-conv ON    OFF      winner
+//   50/50 rand      11675     39421     branchless 3.4x
+//    7/8 rand       11656     19179     branchless 1.65x
+//    1/8 rand       11655     17859     branchless 1.53x
+//    7/8 det        10978      9950     branch     1.10x
+//   arith mask      12756     12753     (no branch either way)
+//   tri never       11415     10466     branch     1.09x
+//   tri rand        12016     38394     branchless 3.2x
+import string;
+
+// EXACT int_alu_mix shape (the acc += / acc -= diamond, verified to if-convert to
+// CMOVE in bench/disasm/int_alu_mix.phorm.asm). Only the branch CONDITION's bias
+// differs across the three -- the diamond shape (and thus if-conversion) is
+// identical, so the toggle affects all three the same way.
+function mix50(int iters) -> i64 {
+    i64 acc = 0;
+    u64 s = 0x12345;
+    for 0..iters : i {
+        s = s * u64(6364136223846793005) + u64(1442695040888963407);
+        u64 x = s ^ (s >> 29);
+        x *= u64(13787848793156543929);
+        x ^= (x >> 27);
+        if ((x & u64(1)) == u64(0)) { acc += i64(x & u64(65535)); }
+        else                        { acc -= i64((x >> 16) & u64(255)); }
+    }
+    return acc;
+}
+
+function mix78(int iters) -> i64 {
+    i64 acc = 0;
+    u64 s = 0x12345;
+    for 0..iters : i {
+        s = s * u64(6364136223846793005) + u64(1442695040888963407);
+        u64 x = s ^ (s >> 29);
+        x *= u64(13787848793156543929);
+        x ^= (x >> 27);
+        if ((x & u64(7)) != u64(0)) { acc += i64(x & u64(65535)); }
+        else                        { acc -= i64((x >> 16) & u64(255)); }
+    }
+    return acc;
+}
+
+function mix18(int iters) -> i64 {
+    i64 acc = 0;
+    u64 s = 0x12345;
+    for 0..iters : i {
+        s = s * u64(6364136223846793005) + u64(1442695040888963407);
+        u64 x = s ^ (s >> 29);
+        x *= u64(13787848793156543929);
+        x ^= (x >> 27);
+        if ((x & u64(7)) == u64(0)) { acc += i64(x & u64(65535)); }
+        else                        { acc -= i64((x >> 16) & u64(255)); }
+    }
+    return acc;
+}
+
+// Deterministic 7/8: condition on the LOOP COUNTER (period-8 pattern the branch
+// predictor learns to ~0% mispredict) -- SAME 0.875 static bias as mix78, but
+// truly predictable. This is where the branch SHOULD beat branchless, and the
+// point static Ball-Larus can't distinguish from mix78's random 7/8.
+function mixdet(int iters) -> i64 {
+    i64 acc = 0;
+    u64 s = 0x12345;
+    for 0..iters : i {
+        s = s * u64(6364136223846793005) + u64(1442695040888963407);
+        u64 x = s ^ (s >> 29);
+        x *= u64(13787848793156543929);
+        x ^= (x >> 27);
+        if ((i & 7) != 0) { acc += i64(x & u64(65535)); }
+        else              { acc -= i64((x >> 16) & u64(255)); }
+    }
+    return acc;
+}
+
+// Pure-ARITHMETIC branchless (no branch, no CMOV): same 50/50 parity result as
+// mix50, but written as `acc += m*a - (1-m)*b` where m in {0,1} is the mask.
+// bool does NOT cast to a number in Phorm (verified), so the mask comes from bit
+// arithmetic: m = (x & 1) ^ 1 (1 if even, 0 if odd). Must checksum-match mix50.
+// Data point: multiply-mask (2 IMULs/iter, no CMOV) vs mix50's CMOVE.
+function mixunconditional(int iters) -> i64 {
+    i64 acc = 0;
+    u64 s = 0x12345;
+    for 0..iters : i {
+        s = s * u64(6364136223846793005) + u64(1442695040888963407);
+        u64 x = s ^ (s >> 29);
+        x *= u64(13787848793156543929);
+        x ^= (x >> 27);
+        i64 m = i64((x & u64(1)) ^ u64(1));      // 1 if even (then), 0 if odd (else)
+        i64 a = i64(x & u64(65535));
+        i64 b = i64((x >> 16) & u64(255));
+        acc += m * a - (i64(1) - m) * b;
+    }
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// TRIANGLES (one-armed `if (c) { ... }`, no else). Everything above is a
+// DIAMOND. The triangle is the far more common source shape and needs
+// `ifconv-triangle` to be if-converted: a triangle's false-edge target IS
+// the merge block, so it has two predecessors and the diamond matcher rejects
+// it. These two rows bracket the profitability axis for that shape.
+// ---------------------------------------------------------------------------
+
+// ZERO-ENTROPY triangle -- the `hmap_mixed` shape, which regressed 10% when
+// triangles started converting. `h` is the result of `& 65535`, so it is never
+// negative and the arm NEVER runs: the branch predicts perfectly and costs
+// nothing, while if-conversion computes `-h & 65535` every iteration plus a
+// CMOV. NOT the same case as `mixdet`, whose arm still runs 1 time in 8.
+function tri_never(int iters) -> i64 {
+    i64 acc = 0;
+    u64 s = 0x12345;
+    for 0..iters : i {
+        s = s * u64(6364136223846793005) + u64(1442695040888963407);
+        u64 x = s ^ (s >> 29);
+        x *= u64(13787848793156543929);
+        x ^= (x >> 27);
+        int h = int(x & u64(65535));
+        if (h < 0) { h = -h & 65535; }        // never taken: h came from a mask
+        acc += h;
+    }
+    return acc;
+}
+
+// UNPREDICTABLE triangle -- the `callpress` guard shape (condition derived from
+// the mix, 50/50), where if-conversion is worth -15%.
+function tri_rand(int iters) -> i64 {
+    i64 acc = 0;
+    u64 s = 0x12345;
+    for 0..iters : i {
+        s = s * u64(6364136223846793005) + u64(1442695040888963407);
+        u64 x = s ^ (s >> 29);
+        x *= u64(13787848793156543929);
+        x ^= (x >> 27);
+        int h = int(x & u64(65535));
+        if ((x & u64(1)) == u64(0)) { h = h + int((x >> 16) & u64(255)); }
+        acc += h;
+    }
+    return acc;
+}
+
+function run(int iters, int which) -> i64 {
+    if (which == 0) { return mix50(iters); }
+    if (which == 1) { return mix78(iters); }
+    if (which == 2) { return mix18(iters); }
+    if (which == 3) { return mixdet(iters); }
+    if (which == 5) { return tri_never(iters); }
+    if (which == 6) { return tri_rand(iters); }
+    return mixunconditional(iters);
+}
+
+function bench(int iters, int which, char* name) -> void {
+    i64 acc = 0;
+    for 0..3 : _ { acc += run(iters, which); }        // warmup
+    double best = 0.0;
+    for 0..15 : rep {
+        u64 t = timer_start();
+        acc += run(iters, which);
+        double us = timer_elapsed_us(t);
+        if (rep == 0 || us < best) { best = us; }
+    }
+    print(`{name}: min_us={best} checksum={acc}`);
+}
+
+function main() -> int {
+    int iters = 10000000;
+    bench(iters, 0, "50/50 rand");
+    bench(iters, 1, " 7/8 rand ");
+    bench(iters, 2, " 1/8 rand ");
+    bench(iters, 3, " 7/8 det  ");
+    bench(iters, 4, "arith mask");
+    bench(iters, 5, "tri never ");
+    bench(iters, 6, "tri rand  ");
+    return 0;
+}

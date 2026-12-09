@@ -1,0 +1,43 @@
+// Self-test: universal initialization of FLOATING-POINT locals.
+//
+// A bare `double d;` must zero-fill like every other type path. A float/double
+// declaration that allocates an XMM home and emits NOTHING leaves a vreg with no
+// def, and reading it as a call argument fails with `RegRewrite: uncolored
+// virtual register ... use of an undefined value survived register allocation`
+// (the generic `V default_val;` that umap's get() hands to set() for a missing key).
+//
+// Covers: bare double/float read directly, passed to a call, and reached through
+// a generic (umap<K,V>'s insert-a-default path).
+import string;
+import umap;
+import testkit;
+
+function take_d(double d) -> double { return d; }
+function take_f(float f) -> float { return f; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- bare declarations are zero, not garbage ---
+    double d;
+    float f;
+    fails += ok("bare double is 0", d == 0.0);
+    fails += ok("bare float is 0", f == 0.0);
+
+    // --- consumed as a call argument (the shape that had no def at all) ---
+    double dc;
+    float fc;
+    fails += ok("uninit double as call arg", take_d(dc) == 0.0);
+    fails += ok("uninit float as call arg", take_f(fc) == 0.0);
+
+    // --- through a generic: umap get() inserts a default-constructed V ---
+    umap<string, double> md;
+    fails += ok("umap<double> default insert is 0", *get(md, "missing") == 0.0);
+    umap<string, float> mf;
+    fails += ok("umap<float> default insert is 0", *get(mf, "missing") == 0.0);
+    // an existing key still round-trips
+    set(md, "k", 2.5);
+    fails += ok("umap<double> stored value round-trips", *get(md, "k") == 2.5);
+
+    return fails;
+}

@@ -1,0 +1,59 @@
+// Must-not-break controls -- bench tool input (pure module, no imports).
+//
+// Shapes where the CORRECT code is the slow-looking one: a transform that speeds any
+// of them up by changing what they compute is a miscompile, and the checksum says
+// so.
+
+// volatile_acc: the accumulator lives behind a caller-owned pointer, which may alias `src` as
+// far as the compiler can tell. Hypothesis: the load-add-store per element stays.
+export function volatile_acc(int* src, int* acc, int n, int iters) -> i64 {
+    i64 ck = 0;
+    int t = 0;
+    while (t < iters) {
+        acc[0] = t;
+        int i = 0;
+        while (i < n) {
+            acc[0] = acc[0] + src[i];
+            ++i;
+        }
+        ck += acc[0];
+        ++t;
+    }
+    return ck;
+}
+
+// ordered_fp_sum: a strictly left-to-right FP sum. Hypothesis: no reassociation (one dependent
+// add chain), so this is the add latency and nothing should beat it.
+export function ordered_fp_sum(double* x, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double s = t;
+        int i = 0;
+        while (i < n) {
+            s = s + x[i];
+            ++i;
+        }
+        acc += i64(s);
+        ++t;
+    }
+    return acc;
+}
+
+// opaque_div: division by a divisor loaded per element. Hypothesis: a real idiv each time,
+// no constant strength reduction.
+export function opaque_div(int* a, int* d, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int i = 0;
+        while (i < n) {
+            s = s + a[i] / d[i];
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}

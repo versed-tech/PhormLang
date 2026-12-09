@@ -1,0 +1,311 @@
+// bench/fetch_corpora.phorm -- bench corpora populator.
+//
+// Builds four files under bench/corpora/ that the regex bench (and
+// any future input-throughput benches) read instead of generating a
+// synthetic corpus inline :
+//
+//   sherlock_50k.txt    Sherlock Holmes prose, ~50 KB    Project Gutenberg #1661
+//   sherlock_1m.txt     Sherlock Holmes prose, ~1 MB     (slice + repeat)
+//   logs_50k.txt        HAProxy/nginx-style access log, ~50 KB  synthesised here
+//   logs_1m.txt         HAProxy/nginx-style access log, ~1 MB
+//   ru_*, zh_*, mixed_* Unicode text, 50 KB / 1 MB          (see _fetch_unicode)
+//
+// Run :
+//   PHORM_MODULES_PATH=scripts/modules PHORM_JIT=1 phorm bench/fetch_corpora.phorm
+//
+// Idempotent : skips any destination that already exists. Delete the
+// file to force a re-fetch / re-synthesis.
+
+import fs;
+import webclient;
+import string;
+
+const string CORPUS_DIR = "bench/corpora";
+
+// sherlock.txt is the canonical regex-bench corpus, kept in BurntSushi/rebar and
+// referenced by a dozen downstream comparison tools. Fetched from GitHub raw at
+// the `master` branch, so it is whatever master holds, not pinned to a commit.
+const string SHERLOCK_URL =
+    "https://raw.githubusercontent.com/BurntSushi/rebar/master/benchmarks/haystacks/sherlock.txt";
+
+const size_t SIZE_50K = 50 * 1024;
+const size_t SIZE_1M  = 1 * 1024 * 1024;
+
+function _ensure_dir() -> bool {
+    if (file_exists(CORPUS_DIR)) { return true; }
+    FsResult<bool> r = mkdir(CORPUS_DIR);
+    if (r.tag != FsResult<bool>::ok) {
+        print(`mkdir {CORPUS_DIR} failed: {r.error}`);
+        return false;
+    }
+    return true;
+}
+
+function _write_if_missing(string path, string content) -> bool {
+    if (file_exists(path)) {
+        print(`  {path} : already present ({len(content)} bytes would be written ; skipping)`);
+        return true;
+    }
+    FsResult<bool> r = write_text(path, content);
+    if (r.tag != FsResult<bool>::ok) {
+        print(`  write {path} failed: {r.error}`);
+        return false;
+    }
+    print(`  {path} : wrote {len(content)} bytes`);
+    return true;
+}
+
+// Repeat `src` to fill `target` bytes ; tolerates len(src) < target via
+// concatenation. Used to build the 1 MB variants from a smaller seed
+// without re-fetching.
+function _repeat_to(string src, size_t target) -> string {
+    string out;
+    reserve(&out, target);
+    while (len(out) < target) {
+        size_t remain = target - len(out);
+        if (remain >= len(src)) {
+            append(&out, src);
+        } else {
+            string tail = substr(src, 0, remain);
+            append(&out, tail);
+        }
+    }
+    return out;
+}
+
+// Trim Project Gutenberg's boilerplate header + footer so the corpus
+// is the prose only. The header ends at "*** START OF THE PROJECT
+// GUTENBERG EBOOK ..." and the footer begins at "*** END OF THE
+// PROJECT GUTENBERG EBOOK ...".
+function _gutenberg_strip(string raw) -> string {
+    string start_marker = "*** START OF THE PROJECT GUTENBERG EBOOK";
+    string end_marker = "*** END OF THE PROJECT GUTENBERG EBOOK";
+    size_t start_at = find(raw, start_marker);
+    size_t end_at = find(raw, end_marker);
+    size_t lo = 0;
+    if (start_at != NPOS) {
+        // Skip past the line containing the marker.
+        size_t nl = find(raw, "\n", start_at);
+        if (nl != NPOS) { lo = nl + 1; }
+    }
+    size_t hi = len(raw);
+    if (end_at != NPOS && end_at > lo) { hi = end_at; }
+    return substr(raw, lo, hi - lo);
+}
+
+function _fetch_sherlock() -> bool {
+    string path_50k = "bench/corpora/sherlock_50k.txt";
+    string path_1m  = "bench/corpora/sherlock_1m.txt";
+    if (file_exists(path_50k) && file_exists(path_1m)) {
+        print(`sherlock : both sizes already present, skipping fetch`);
+        return true;
+    }
+    print(`sherlock : fetching {SHERLOCK_URL} ...`);
+    HttpResult<HttpResponse> r = http_get(SHERLOCK_URL);
+    if (r.tag != HttpResult<HttpResponse>::ok) {
+        print(`  http_get failed : {r.error}`);
+        return false;
+    }
+    HttpResponse resp = r.ok;
+    if (resp.status != 200) {
+        print(`  http_get returned status {resp.status}`);
+        return false;
+    }
+    print(`  fetched {len(resp.body)} bytes`);
+    string prose = _gutenberg_strip(resp.body);
+    print(`  stripped to {len(prose)} bytes of prose`);
+    // 50 KB slice -- first SIZE_50K bytes of stripped prose.
+    if (len(prose) < SIZE_50K) {
+        print(`  fetched prose is shorter than 50 KB ({len(prose)} bytes) -- something's off`);
+        return false;
+    }
+    string s50 = substr(prose, 0, SIZE_50K);
+    if (!_write_if_missing(path_50k, s50)) { return false; }
+    // 1 MB by repetition.
+    string s1m = _repeat_to(prose, SIZE_1M);
+    if (!_write_if_missing(path_1m, s1m)) { return false; }
+    return true;
+}
+
+// Synthesise a deterministic HAProxy-/nginx-shape access log corpus.
+// Each line :
+//   <ip> - <user> [<ts>] "<method> <path> HTTP/1.1" <status> <bytes> "<referrer>" "<ua>"
+// Cycles a fixed table of plausible IPs / users / methods / paths /
+// statuses / UAs so the output is repeatable and exercises a mix of
+// digit-runs, URL prefixes, timestamps, and quoted spans -- the
+// shapes a real regex caller would scan logs for.
+function _synth_logs(size_t target) -> string {
+    string[] ips;
+    push(&ips, "192.168.1.10");
+    push(&ips, "10.0.42.1");
+    push(&ips, "203.0.113.5");
+    push(&ips, "198.51.100.27");
+    push(&ips, "172.16.0.99");
+
+    string[] users;
+    push(&users, "-");
+    push(&users, "alice");
+    push(&users, "bob");
+    push(&users, "carol");
+
+    string[] methods;
+    push(&methods, "GET");
+    push(&methods, "POST");
+    push(&methods, "PUT");
+    push(&methods, "DELETE");
+    push(&methods, "PATCH");
+
+    string[] paths;
+    push(&paths, "/api/v1/users/12345?fields=name,email");
+    push(&paths, "/static/css/app.css");
+    push(&paths, "/health");
+    push(&paths, "/login");
+    push(&paths, "/api/v1/orders/98765/items");
+    push(&paths, "/assets/img/logo.png");
+    push(&paths, "/api/v2/search?q=phorm+regex&page=3");
+    push(&paths, "/admin/dashboard");
+
+    int[] statuses;
+    push(&statuses, 200);
+    push(&statuses, 200);
+    push(&statuses, 200);
+    push(&statuses, 301);
+    push(&statuses, 404);
+    push(&statuses, 500);
+    push(&statuses, 403);
+
+    string[] uas;
+    push(&uas, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/119.0 Safari/537.36");
+    push(&uas, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1");
+    push(&uas, "curl/8.4.0");
+    push(&uas, "Go-http-client/2.0");
+    push(&uas, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/121.0");
+
+    string out;
+    reserve(&out, target);
+    int line = 0;
+    while (len(out) < target) {
+        string ip = ips[line % int(len(ips))];
+        string user = users[line % int(len(users))];
+        string method = methods[line % int(len(methods))];
+        string path = paths[line % int(len(paths))];
+        int status = statuses[line % int(len(statuses))];
+        int bytes_ = 200 + (line * 173) % 8192;
+        string ua = uas[line % int(len(uas))];
+        int day = 1 + (line % 28);
+        int hour = (line * 7) % 24;
+        int min_ = (line * 13) % 60;
+        int sec = (line * 29) % 60;
+        string entry = `{ip} - {user} [{day}/Jun/2026:{hour}:{min_}:{sec} +0000] "{method} {path} HTTP/1.1" {status} {bytes_} "https://example.com/" "{ua}"
+`;
+        append(&out, entry);
+        ++line;
+    }
+    return substr(out, 0, target);
+}
+
+function _gen_logs() -> bool {
+    string path_50k = "bench/corpora/logs_50k.txt";
+    string path_1m  = "bench/corpora/logs_1m.txt";
+    if (!file_exists(path_50k)) {
+        string l50 = _synth_logs(SIZE_50K);
+        if (!_write_if_missing(path_50k, l50)) { return false; }
+    } else {
+        print(`  {path_50k} : already present`);
+    }
+    if (!file_exists(path_1m)) {
+        string l1m = _synth_logs(SIZE_1M);
+        if (!_write_if_missing(path_1m, l1m)) { return false; }
+    } else {
+        print(`  {path_1m} : already present`);
+    }
+    return true;
+}
+
+// ---- Unicode corpora ----------------------------------------------------------------
+// rebar's OpenSubtitles samples -- the haystacks its own Unicode benchmarks use -- in
+// Russian (Cyrillic, 2-byte UTF-8) and Chinese (CJK, 3-byte), and a MIXED corpus that
+// interleaves English, Russian and Chinese lines. rebar has no Greek haystack; Greek is
+// 2-byte UTF-8 like Cyrillic, so the Russian corpus stands for that width.
+//
+//   ru_50k.txt / ru_1m.txt        mixed_50k.txt / mixed_1m.txt
+//   zh_50k.txt / zh_1m.txt
+//
+// Every slice ends on a codepoint boundary: a corpus cut mid-character would end in an
+// ill-formed byte every Unicode-mode cell then has to step over.
+const string SUBTITLES_URL =
+    "https://raw.githubusercontent.com/BurntSushi/rebar/master/benchmarks/haystacks/opensubtitles/";
+
+function _fetch_text(string url) -> string {
+    HttpResult<HttpResponse> r = http_get(url);
+    if (r.tag != HttpResult<HttpResponse>::ok) {
+        print(`  http_get {url} failed : {r.error}`);
+        return string("");
+    }
+    if (r.ok.status != 200) {
+        print(`  http_get {url} returned status {r.ok.status}`);
+        return string("");
+    }
+    return r.ok.body;
+}
+
+// The first `n` bytes of `s` (repeated to reach them), cut back to a codepoint start.
+function _utf8_sized(string s, size_t n) -> string {
+    string big = len(s) >= n ? s : _repeat_to(s, n + 4);
+    size_t cut = codepoint_start(big, n);
+    return substr(big, 0, cut);
+}
+
+// Lines of the three samples, one from each in turn, until `n` bytes.
+function _interleave(string a, string b, string c, size_t n) -> string {
+    string_view[] la = split(string_view(a), '\n');
+    string_view[] lb = split(string_view(b), '\n');
+    string_view[] lc = split(string_view(c), '\n');
+    string out;
+    size_t i = 0;
+    while (len(out) < n + 4) {
+        append(&out, string(la[i % len(la)]));
+        push_back(&out, '\n');
+        append(&out, string(lb[i % len(lb)]));
+        push_back(&out, '\n');
+        append(&out, string(lc[i % len(lc)]));
+        push_back(&out, '\n');
+        ++i;
+    }
+    return _utf8_sized(out, n);
+}
+
+function _fetch_unicode() -> bool {
+    string[] want = ["bench/corpora/ru_50k.txt", "bench/corpora/ru_1m.txt", "bench/corpora/zh_50k.txt",
+                     "bench/corpora/zh_1m.txt", "bench/corpora/mixed_50k.txt", "bench/corpora/mixed_1m.txt"];
+    bool all = true;
+    for want : p { if (!file_exists(*p)) { all = false; } }
+    if (all) {
+        print(`unicode : every corpus already present, skipping fetch`);
+        return true;
+    }
+    print(`unicode : fetching rebar OpenSubtitles samples ...`);
+    string en = _fetch_text(SUBTITLES_URL + "en-sampled.txt");
+    string ru = _fetch_text(SUBTITLES_URL + "ru-sampled.txt");
+    string zh = _fetch_text(SUBTITLES_URL + "zh-sampled.txt");
+    if (empty(en) || empty(ru) || empty(zh)) { return false; }
+    if (!_write_if_missing(want[0], _utf8_sized(ru, SIZE_50K))) { return false; }
+    if (!_write_if_missing(want[1], _utf8_sized(ru, SIZE_1M))) { return false; }
+    if (!_write_if_missing(want[2], _utf8_sized(zh, SIZE_50K))) { return false; }
+    if (!_write_if_missing(want[3], _utf8_sized(zh, SIZE_1M))) { return false; }
+    if (!_write_if_missing(want[4], _interleave(en, ru, zh, SIZE_50K))) { return false; }
+    if (!_write_if_missing(want[5], _interleave(en, ru, zh, SIZE_1M))) { return false; }
+    return true;
+}
+
+function main() -> int {
+    if (!_ensure_dir()) { return 1; }
+    print(`-- bench corpora --`);
+    if (!_fetch_sherlock()) { return 2; }
+    print(`-- logs --`);
+    if (!_gen_logs()) { return 3; }
+    print(`-- unicode --`);
+    if (!_fetch_unicode()) { return 4; }
+    print(`done.`);
+    return 0;
+}

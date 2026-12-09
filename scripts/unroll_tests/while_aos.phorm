@@ -1,0 +1,11 @@
+import string;
+struct Pt { int x; int y; }
+function main() -> int {
+    Pt<4> ps = noinit;
+    int i = 0;
+    while (i < 4) { ps[i].x = i; ps[i].y = i + 10; ++i; }
+    int s = 0;
+    int k = 0;
+    while (k < 4) { s = s + ps[k].x * ps[k].y; ++k; }
+    print(`r={s}`); return 0;
+}

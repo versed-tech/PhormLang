@@ -1,0 +1,14 @@
+export struct Big {
+    int a;
+    int b;
+    int c;
+};
+
+export function makeBig(int x) -> Big {
+    Big b = Big{x, x+1, x+2};
+    return b;
+}
+
+export function add(int a, int b) -> int {
+    return a + b;
+}

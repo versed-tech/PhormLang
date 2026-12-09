@@ -1,0 +1,17 @@
+// ============================================================================
+// unicode_norm.phorm -- the data Unicode normalization (UAX #15) reads, from the UCD
+// ============================================================================
+//
+// From UnicodeData.txt (combining classes and decomposition mappings) and
+// DerivedNormalizationProps.txt (Full_Composition_Exclusion, NFC_QC), built by
+// tools/unicode_gen (see unicode_ucd) into unicode_norm_data. Decompositions are stored
+// FULLY expanded -- each mapping applied recursively when the tables are built -- so
+// normalizing never recurses. Hangul syllables are not in these tables: the standard
+// defines their decomposition and composition arithmetically (3.12), and the `unicode`
+// module does that. Programs use this through `unicode`'s normalize / is_nfc.
+
+import std;
+import unicode_ucd;
+import unicode_norm_data;
+
+export const NormTables NORM = norm_tables();

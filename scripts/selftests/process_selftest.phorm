@@ -1,0 +1,795 @@
+// Self-test: process module -- spawn, capture, redirect, feed, wait, kill.
+//
+// Covers the whole public surface: run() and its RunOpts (stdio modes, stdin
+// feeding, env override/replace, cwd, timeout, affinity), and the streaming
+// start()/wait()/try_wait()/kill()/read_some()/read_all()/read_line()/
+// close_stdin() path.
+//
+// Three of these guard failures invisible to any check that only looks at the
+// captured stream:
+//   * stdio modes MIXED (one stream captured, another not) -- a child given
+//     INVALID_HANDLE_VALUE for the non-captured one silently loses what it
+//     writes there.
+//   * both streams busy at once -- draining them one after the other deadlocks,
+//     because the child blocks writing the stream nobody is reading yet.
+//   * timeout_ms with capture on -- a drain that runs to EOF first waits for the
+//     child to exit, so the deadline bounds nothing.
+//
+// The children are stock system commands, always present and deterministic:
+// shell builtins (echo / exit / pwd / cat) for the one-shot cases, and a real
+// sort / long-sleeper for anything long-lived. That distinction matters --
+// `cmd /c sort` makes sort a GRANDCHILD, so killing the child we hold orphans
+// it, still holding every handle it inherited from us (the self-test runner's
+// output file among them).
+//
+// `sort` doubles as a stdin filter and, when its stdin is a pipe nobody has
+// closed, as a child that is definitively still running -- which is how the
+// alive/exited transitions are exercised without sleeping on a timer.
+//
+// WHICH command and what shell syntax reaches it is platform-specific, so every
+// child goes through the helpers below rather than a literal. A literal
+// "cmd.exe" still runs under WSL through binfmt interop, so most checks would
+// pass there by accident.
+import process;
+import fs;        // the flood fixture: write a file large enough to matter
+import string;
+import array;
+import optional;
+import result;
+import io;
+import testkit;
+import test_env;
+
+#if (PLATFORM == "Windows")
+const char* SHELL       = "cmd.exe";
+const char* SHELL_FLAG  = "/c";
+const char* SORT_PROG   = "sort.exe";
+const char* CAT_CMD     = "type";
+const char* PWD_CMD     = "cd";
+const char* SEQ         = "& ";           // cmd: run both, in order
+const char* CWD_TARGET  = "C:\\Windows";
+const char* CWD_MARKER  = "Windows";
+// A variable the parent always has and env_replace must therefore drop. cmd
+// echoes an unset %VAR% back literally, so its absence is what shows up.
+const char* INHERITED_VAR = "USERPROFILE";
+const char* UNSET_MARKER   = "%USERPROFILE%";
+#else
+const char* SHELL       = "/bin/sh";
+const char* SHELL_FLAG  = "-c";
+const char* SORT_PROG   = "sort";
+const char* CAT_CMD     = "cat";
+const char* PWD_CMD     = "pwd";
+const char* SEQ         = "; ";           // sh: `&` would BACKGROUND the first
+const char* CWD_TARGET  = "/usr";
+const char* CWD_MARKER  = "/usr";
+// sh expands an unset $VAR to nothing, so the empty brackets are the marker.
+const char* INHERITED_VAR = "HOME";
+const char* UNSET_MARKER   = "[]";
+#endif
+
+// argv for "run this command line through the platform shell".
+function sh(string cmd) -> string[] {
+    string[] argv;
+    push(&argv, string(SHELL));
+    push(&argv, string(SHELL_FLAG));
+    push(&argv, cmd);
+    return argv;
+}
+
+// How the shell spells "expand the variable NAME".
+function var_ref(char* name) -> string {
+#if (PLATFORM == "Windows")
+    return string("%") + string(name) + "%";
+#else
+    return string("$") + string(name);
+#endif
+}
+
+// A path spelled the way the platform's SHELL expects it. fs normalizes to '/',
+// and the Win32 file APIs accept that happily, but cmd's builtins do not: `type`
+// reads a leading '/' as a switch introducer, so `type C:/x/y.tmp` fails and the
+// flood child produces nothing at all.
+function native_path(string p) -> string {
+#if (PLATFORM == "Windows")
+    string out = p;
+    for 0..int(len(out)) : i { if (data(out)[i] == '/') { data(out)[i] = '\\'; } }
+    return out;
+#else
+    return p;
+#endif
+}
+
+// A child that keeps running for seconds with nothing to say, so a deadline has
+// something to cut short. Silence is deliberate: with capture on, a drain that
+// waits for EOF cannot finish until the child exits.
+function long_running() -> string[] {
+    string[] argv;
+#if (PLATFORM == "Windows")
+    push(&argv, string("ping.exe"));
+    push(&argv, string("-n"));
+    push(&argv, string("6"));
+    push(&argv, string("127.0.0.1"));
+#else
+    push(&argv, string("/bin/sleep"));
+    push(&argv, string("5"));
+#endif
+    return argv;
+}
+
+// A shell fragment that prints `marker`, leaves a LONG-LIVED GRANDCHILD holding
+// this child's stdout, and exits immediately. The grandchild inherits the capture
+// pipe's write end, so the pipe does NOT reach EOF when the child exits. Separate
+// from long_running() on purpose: that one is an argv vector for a direct spawn,
+// while backgrounding is the shell's verb, so this has to be a shell fragment.
+function marker_then_orphan(char* marker) -> string {
+#if (PLATFORM == "Windows")
+    // `start /b` launches with no new window and passes the inherited handles on.
+    // ping is the same long sleeper the rest of this file uses; its output lands in
+    // the same captured stdout, which is harmless -- the assertion is a find, not
+    // an equality.
+    return string("echo ") + string(marker) + "& start /b ping.exe -n 11 127.0.0.1";
+#else
+    return string("echo ") + string(marker) + "; /bin/sleep 10 &";
+#endif
+}
+
+// Captured stdout as text, for the many "did the child say X" assertions.
+function out_of(ProcessResult r) -> string {
+    if (len(r.stdout) == 0) { return ""; }
+    return string(begin(r.stdout), len(r.stdout));
+}
+function err_of(ProcessResult r) -> string {
+    if (len(r.stderr) == 0) { return ""; }
+    return string(begin(r.stderr), len(r.stderr));
+}
+
+function feed(RunOpts* o, string text) -> void {
+    o.stdin_mode = Stdio::Pipe;
+    for 0..len(text) : i { push(&o.stdin_input, u8(charAt(text, i))); }
+}
+
+// The same, leaving stdin_mode at its default -- run() is expected to work out
+// that bytes to send need a pipe to send them through.
+function feed_only(RunOpts* o, string text) -> void {
+    for 0..len(text) : i { push(&o.stdin_input, u8(charAt(text, i))); }
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- run(): the ordinary case ------------------------------------------
+    {
+        string[] argv = sh("echo hello");
+        ProcResult<ProcessResult> r = run(&argv, RunOpts());
+        fails += ok("run ok", r.tag == Result<string, ProcessResult>::ok);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += eq_i("exit 0", r.ok.exit_code, 0);
+            fails += ok("stdout captured", find(out_of(r.ok), "hello") != NPOS);
+            fails += eq_z("stderr empty", len(r.ok.stderr), 0);
+        }
+    }
+
+    // A non-zero exit is a SUCCESSFUL run that returned non-zero -- `error` is
+    // reserved for "failed to start", and conflating them hides both.
+    {
+        string[] argv = sh("exit 3");
+        ProcResult<ProcessResult> r = run(&argv, RunOpts());
+        fails += ok("nonzero exit is ok(...)", r.tag == Result<string, ProcessResult>::ok);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += eq_i("exit 3", r.ok.exit_code, 3);
+        }
+    }
+
+    // A program that does not exist fails to START.
+    {
+        string[] argv = ["phorm-no-such-program-xyzzy"];
+        ProcResult<ProcessResult> r = run(&argv, RunOpts());
+        fails += ok("missing program -> error", r.tag == Result<string, ProcessResult>::error);
+    }
+
+    // AN ARGUMENT CONTAINING A DOUBLE QUOTE REACHES THE CHILD INTACT.
+    //
+    // Windows has no argv -- only a command line -- so `start` re-quotes every argument to
+    // the CRT rule the child will un-quote by. Two backslashes before an embedded quote
+    // where one is correct give the child a literal backslash and a quote that toggles
+    // quoting state: `a"b` arrives as `a\b`.
+    //
+    // TESTED AS A PURE FUNCTION, NOT THROUGH A CHILD: a round-trip asserts the child's
+    // parser as much as ours, and the platform shell here IS `cmd.exe`, which does not use
+    // the CRT rule at all -- it leaves `\"` alone -- so its output cannot tell correct
+    // escaping from wrong.
+#if (PLATFORM == "Windows")
+    {
+        fails += eq_s("no metacharacter, no quoting at all", quote_win_arg("hello"), "hello");
+        fails += eq_s("a space forces quotes", quote_win_arg("hi there"), "\"hi there\"");
+
+        // A bare quote takes ONE escaping backslash.
+        fails += eq_s("an embedded quote is escaped with exactly one backslash",
+                      quote_win_arg("a\"b"), "\"a\\\"b\"");
+
+        // A run of backslashes before a quote is DOUBLED, then the quote is escaped: one
+        // backslash in becomes two, plus one more for the quote.
+        fails += eq_s("backslashes before a quote are doubled, then the quote escaped",
+                      quote_win_arg("a\\\"b"), "\"a\\\\\\\"b\"");
+
+        // Trailing backslashes are about to butt against the closing quote, so they double
+        // too -- but only when the argument is quoted at all.
+        fails += eq_s("a trailing backslash doubles before the closing quote",
+                      quote_win_arg("a b\\"), "\"a b\\\\\"");
+        fails += eq_s("and is left alone when nothing forced quoting",
+                      quote_win_arg("dir\\"), "dir\\");
+
+        fails += eq_s("an empty argument still occupies a slot", quote_win_arg(""), "\"\"");
+    }
+
+    // --- Windows program resolution -----------------------------------------
+    //
+    // CreateProcess searches PATH but appends only ".exe": it never reads PATHEXT and
+    // cannot execute a .cmd or .bat at all, so `["npx", ...]` fails with
+    // "CreateProcess failed: error 2" unless resolution handles it. These run real
+    // children because what matters is what the OS and cmd.exe do with what we hand them.
+    {
+        // A BARE NAME resolves through PATH. `where.exe` is in System32 on every Windows
+        // and prints the paths it finds, so it doubles as evidence the child really ran.
+        string[] bare = ["where", "cmd"];
+        ProcResult<ProcessResult> r = run(&bare, RunOpts());
+        fails += ok("a bare program name resolves via PATH",
+                    r.tag == Result<string, ProcessResult>::ok &&
+                    find(to_lower(out_of(r.ok)), "cmd.exe") != NPOS);
+
+        // THE FORWARD-SLASH TRAP. CreateProcess opens this path happily, so the child
+        // STARTS -- and then cmd.exe re-parses its own command line, where '/' introduces
+        // a SWITCH, and dies with "The syntax of the command is incorrect." (it reads
+        // `/Windows` and `/System32` as switches).
+        string[] fwd = ["C:/Windows/System32/cmd.exe", "/c", "echo", "slashes-ok"];
+        ProcResult<ProcessResult> r2 = run(&fwd, RunOpts());
+        fails += ok("a forward-slash program path still reaches cmd.exe",
+                    r2.tag == Result<string, ProcessResult>::ok &&
+                    find(out_of(r2.ok), "slashes-ok") != NPOS);
+
+        // A .cmd IS NOT EXECUTABLE BY CreateProcess, so this one only runs if the
+        // resolution handed it to cmd.exe. Written here rather than fixtured so the test
+        // needs nothing installed.
+        string script = scratch_file("selftest_echoargs.cmd");
+        FsResult<bool> w = write_text(script,
+            "@echo off\r\necho A1=[%1]\r\necho A2=[%2]\r\n");
+        if (w.tag != Result<string, bool>::ok) {
+            fails += ok("could write the .cmd fixture", false);
+        } else {
+            string[] c = [script, "plain"];
+            ProcResult<ProcessResult> r3 = run(&c, RunOpts());
+            fails += ok("a .cmd runs at all (CreateProcess cannot execute one)",
+                        r3.tag == Result<string, ProcessResult>::ok &&
+                        find(out_of(r3.ok), "A1=[") != NPOS);
+
+            // THE INJECTION CASE, and why the `^` escaping exists. An argument crossing
+            // cmd.exe's parser on the way into a .cmd is re-parsed there, so an unescaped
+            // `&` ends the command and runs the rest as a SECOND one. It has to arrive as
+            // literal text inside A1 instead.
+            string[] inj = [script, "a & echo PWNED", "second"];
+            ProcResult<ProcessResult> r4 = run(&inj, RunOpts());
+            string got = r4.tag == Result<string, ProcessResult>::ok
+                            ? out_of(r4.ok) : string("");
+            fails += ok("a metacharacter argument reaches the .cmd as one literal",
+                        find(got, "echo PWNED") != NPOS && find(got, "A2=[") != NPOS);
+            fails += ok("and cmd did not run it as a second command",
+                        find(got, "\nPWNED") == NPOS && find(got, "PWNED\r") == NPOS);
+
+            // `%VAR%` must survive as text too: cmd expands it otherwise, so an argument
+            // that merely MENTIONS an environment variable would arrive as its value.
+            string[] pct = [script, "%PATH%", "x"];
+            ProcResult<ProcessResult> r5 = run(&pct, RunOpts());
+            fails += ok("a %VAR% argument is not expanded by cmd",
+                        r5.tag == Result<string, ProcessResult>::ok &&
+                        find(out_of(r5.ok), "%PATH%") != NPOS);
+
+            must(remove(script));
+        }
+    }
+#endif
+
+    // --- stream routing -----------------------------------------------------
+    {
+        string[] argv = sh("echo oops 1>&2");
+        ProcResult<ProcessResult> r = run(&argv, RunOpts());
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += ok("stderr captured", find(err_of(r.ok), "oops") != NPOS);
+            fails += eq_z("stdout empty", len(r.ok.stdout), 0);
+        } else {
+            fails += ok("stderr child ran", false);
+        }
+    }
+
+    // Stdio::Null discards -- and, being a real handle rather than the
+    // "no redirect" sentinel, it also covers the mixed-mode wiring.
+    {
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Null;
+        string[] argv = sh("echo swallowed");
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += eq_i("null stdout: exit 0", r.ok.exit_code, 0);
+            fails += eq_z("null stdout captures nothing", len(r.ok.stdout), 0);
+        } else {
+            fails += ok("null stdout child ran", false);
+        }
+    }
+
+    // MIXED modes: capture one stream while the other is inherited. Setting up
+    // any redirection makes the child take ALL THREE handles from the spawn
+    // parameters, so an inherited stream must be given the parent's real handle
+    // and not a "no redirect" sentinel -- otherwise everything written there is
+    // lost, invisibly, because the captured stream still looks perfect.
+    //
+    // Asserted from INSIDE the child, since what reaches this process's console
+    // cannot be read back here: the child writes to the inherited stream and
+    // only reports success on the captured one if that write worked. With an
+    // invalid handle the redirect fails and `&&` short-circuits, so the
+    // confirmation never arrives.
+    {
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Capture;
+        o.stderr_mode = Stdio::Inherit;
+        string[] argv = sh("(echo process-selftest-inherited-marker 1>&2) && echo INHERIT-WRITE-OK");
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += eq_i("mixed modes: exit 0", r.ok.exit_code, 0);
+            fails += ok("mixed modes: inherited stream is writable",
+                        find(out_of(r.ok), "INHERIT-WRITE-OK") != NPOS);
+        } else {
+            fails += ok("mixed modes child ran", false);
+        }
+    }
+    {
+        // The reverse pairing: stdout inherited, stderr captured. The
+        // writability assertion lives in the case above, not here -- a shell
+        // reports a bad handle only for an EXPLICIT redirect, so a plain `echo`
+        // to a broken stdout succeeds silently and would prove nothing. What
+        // this pins down is that the captured stream still works when it is the
+        // SECOND one, and that an inherited stream captures nothing.
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Inherit;
+        o.stderr_mode = Stdio::Capture;
+        string[] argv = sh(string("echo process-selftest-inherited-marker")
+                           + SEQ + "echo CAPTURED-SECOND 1>&2");
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += eq_i("inherited stdout: exit 0", r.ok.exit_code, 0);
+            fails += eq_z("inherited stdout not captured", len(r.ok.stdout), 0);
+            fails += ok("captured stderr alongside inherited stdout",
+                        find(err_of(r.ok), "CAPTURED-SECOND") != NPOS);
+        } else {
+            fails += ok("inherited stdout child ran", false);
+        }
+    }
+    {
+        // The child EXITS while a grandchild still holds the capture pipe. A pipe
+        // reaches EOF only when every write end closes, and the child's own handles
+        // are not necessarily the last, so a drain that waits for EOF alone cannot
+        // finish here: it must also stop at child exit.
+        //
+        // The oracle is the OUTCOME, not a stopwatch. The grandchild outlives the
+        // deadline, so an EOF-only drain can only report `timeout after 4000ms` and
+        // a correct one can only report ok -- no timing threshold to tune.
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Capture;
+        o.stderr_mode = Stdio::Capture;
+        o.timeout_ms = 4000;   // strictly under the grandchild's lifetime
+        string[] argv = sh(marker_then_orphan("ORPHAN-HOLDS-PIPE"));
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += eq_i("orphan-held pipe: exit 0", r.ok.exit_code, 0);
+            fails += ok("orphan-held pipe: the child's own output was still collected",
+                        find(out_of(r.ok), "ORPHAN-HOLDS-PIPE") != NPOS);
+        } else {
+            fails += ok("orphan-held pipe: run() returned at child exit, not at the deadline",
+                        false);
+        }
+    }
+
+    // --- stdin -------------------------------------------------------------
+    {
+        // Explicit Pipe.
+        RunOpts o = RunOpts();
+        o.stdin_mode = Stdio::Pipe;
+        feed(&o, "beta\nalpha\n");
+        string[] argv = [string(SORT_PROG)];
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            string s = out_of(r.ok);
+            size_t a = find(s, "alpha");
+            size_t b = find(s, "beta");
+            fails += ok("stdin fed: both lines present", a != NPOS && b != NPOS);
+            fails += ok("stdin fed: child transformed them", a != NPOS && b != NPOS && a < b);
+        } else {
+            fails += ok("stdin child ran", false);
+        }
+    }
+    {
+        // stdin_input ALONE is enough: the mode defaults to Inherit, and
+        // demanding that a caller also flip it made the one field that means
+        // "feed the child this" fail with an error about a different field.
+        RunOpts o = RunOpts();
+        feed_only(&o, "delta\ncharlie\n");
+        string[] argv = [string(SORT_PROG)];
+        ProcResult<ProcessResult> r = run(&argv, o);
+        fails += ok("stdin_input alone: runs", r.tag == Result<string, ProcessResult>::ok);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            string s = out_of(r.ok);
+            size_t c = find(s, "charlie");
+            size_t d = find(s, "delta");
+            fails += ok("stdin_input alone: child received it",
+                        c != NPOS && d != NPOS && c < d);
+        }
+    }
+
+    // --- environment --------------------------------------------------------
+    {
+        RunOpts o = RunOpts();
+        o.env_keys = ["PHORM_SELFTEST_VAR"];
+        o.env_vals = ["selftest-value"];
+        string[] argv = sh(string("echo ") + var_ref("PHORM_SELFTEST_VAR"));
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += ok("env override visible to child",
+                        find(out_of(r.ok), "selftest-value") != NPOS);
+        } else {
+            fails += ok("env child ran", false);
+        }
+    }
+    {
+        // env_replace drops the parent's variables: the child must not see one
+        // that is always set for us. How an UNSET variable shows up is
+        // shell-specific -- cmd echoes %VAR% back literally, sh expands it to
+        // nothing -- hence UNSET_MARKER rather than a literal expectation.
+        RunOpts o = RunOpts();
+        o.env_replace = true;
+        o.env_keys = ["PHORM_ONLY_VAR"];
+        o.env_vals = ["solo"];
+        string[] argv = sh(string("echo [") + var_ref("PHORM_ONLY_VAR")
+                           + "] [" + var_ref(INHERITED_VAR) + "]");
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            string s = out_of(r.ok);
+            fails += ok("env_replace keeps the override", find(s, "solo") != NPOS);
+            fails += ok("env_replace drops inherited vars",
+                        find(s, UNSET_MARKER) != NPOS);
+        } else {
+            fails += ok("env_replace child ran", false);
+        }
+    }
+
+    // --- cwd ----------------------------------------------------------------
+    {
+        RunOpts o = RunOpts();
+        o.cwd = CWD_TARGET;
+        string[] argv = sh(PWD_CMD);
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += ok("cwd override", find(out_of(r.ok), CWD_MARKER) != NPOS);
+        } else {
+            fails += ok("cwd child ran", false);
+        }
+    }
+
+    // A working directory that does not exist is a start failure on both
+    // platforms. A POSIX spawn that ignores chdir's result runs the child in the
+    // PARENT's directory, where git answers for a repository nobody named.
+    {
+        RunOpts o = RunOpts();
+        o.cwd = string(CWD_TARGET) + "_no_such_dir_xyz";
+        string[] argv = sh(PWD_CMD);
+        ProcResult<ProcessResult> r = run(&argv, o);
+        fails += ok("a missing cwd is a start error, not the parent's directory",
+                    r.tag == Result<string, ProcessResult>::error);
+    }
+
+    // --- both streams busy at once (the serial-drain deadlock) --------------
+    {
+        // A pipe buffer is a few KB, so the child has
+        // to push well past that on BOTH streams: draining one to EOF before
+        // starting the other then blocks the child mid-write on the stream
+        // nobody is reading, and neither side can ever finish. Under a few KB
+        // everything fits in the buffers and even a broken drain "passes".
+        //
+        // Dumping a generated file moves that volume in one child, instead of
+        // thousands of echo invocations.
+        string payload = "";
+        for 0..400 : i {
+            append(&payload, "0123456789abcdef0123456789abcdef0123456789abcdef\n");
+        }
+        string path = scratch_file("process_flood.tmp");
+        FsResult<bool> w = write_text(path, payload);
+        fails += ok("flood: fixture written", w.tag == FsResult<bool>::ok);
+
+        string shown = native_path(path);
+        string cmd = string("(") + CAT_CMD + " " + shown + ") " + SEQ
+                   + "(" + CAT_CMD + " " + shown + " 1>&2)";
+        string[] argv = sh(cmd);
+        ProcResult<ProcessResult> r = run(&argv, RunOpts());
+        fails += ok("interleaved flood completes", r.tag == Result<string, ProcessResult>::ok);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += ok("flood: stdout fully drained", len(r.ok.stdout) >= size_t(19000));
+            fails += ok("flood: stderr fully drained", len(r.ok.stderr) >= size_t(19000));
+            fails += ok("flood: stdout content intact",
+                        find(out_of(r.ok), "0123456789abcdef") != NPOS);
+            fails += ok("flood: stderr content intact",
+                        find(err_of(r.ok), "0123456789abcdef") != NPOS);
+        }
+        must(remove(path));
+    }
+
+    // --- timeout ------------------------------------------------------------
+    {
+        // The child runs for seconds; the deadline must cut it short rather
+        // than waiting for EOF on the captured pipes.
+        RunOpts o = RunOpts();
+        o.timeout_ms = 200;
+        string[] argv = long_running();
+        u64 t = timer_start();
+        ProcResult<ProcessResult> r = run(&argv, o);
+        int ms = int(timer_elapsed_ms(t));
+        fails += ok("timeout -> error", r.tag == Result<string, ProcessResult>::error);
+        fails += ok(`timeout is prompt ({ms}ms)`, ms < 2000);
+    }
+    {
+        // What a child wrote before the deadline comes back in the error: a hung child's
+        // last words (a watchdog's stack dump) were the one thing a timeout threw away.
+        RunOpts o = RunOpts();
+        o.timeout_ms = 1000;
+#if (PLATFORM == "Windows")
+        string[] argv = sh("echo last-words& ping -n 6 127.0.0.1 >nul");
+#else
+        string[] argv = sh("echo last-words; sleep 5");
+#endif
+        ProcResult<ProcessResult> r = run(&argv, o);
+        bool timedOut = r.tag == Result<string, ProcessResult>::error;
+        fails += ok("timeout with output -> error", timedOut);
+        if (timedOut) {
+            fails += ok("timeout error names the timeout", contains(r.error, "timeout"));
+            fails += ok("timeout error keeps the output so far", contains(r.error, "last-words"));
+        }
+    }
+
+    // --- affinity -----------------------------------------------------------
+    {
+        RunOpts o = RunOpts();
+        o.affinity_mask = 1;             // pin to CPU 0
+        string[] argv = sh("echo pinned");
+        ProcResult<ProcessResult> r = run(&argv, o);
+        if (r.tag == Result<string, ProcessResult>::ok) {
+            fails += ok("affinity: child still runs", find(out_of(r.ok), "pinned") != NPOS);
+        } else {
+            fails += ok("affinity child ran", false);
+        }
+    }
+    // Pinned before its first instruction: the child reads its own CPU set at once. Applied after
+    // the spawn, a fast child read every CPU (and its threads kept them).
+    #if (PLATFORM != "Windows")
+    {
+        RunOpts o = RunOpts();
+        o.affinity_mask = 1;
+        string[] argv = sh("grep Cpus_allowed_list /proc/self/status");
+        ProcResult<ProcessResult> r = run(&argv, o);
+        fails += ok("affinity: the child runs on CPU 0 from its start",
+                    r.tag == Result<string, ProcessResult>::ok && contains(out_of(r.ok), "Cpus_allowed_list:\t0\n"));
+    }
+    #endif
+    // A mask the machine cannot honour (CPU 63 alone) fails the start, rather than running the
+    // child on CPUs its caller did not ask for.
+    {
+        RunOpts o = RunOpts();
+        o.affinity_mask = u64(1) << 63;
+        string[] argv = sh("echo ran");
+        ProcResult<ProcessResult> r = run(&argv, o);
+        fails += ok("affinity: an impossible mask fails the start",
+                    r.tag == Result<string, ProcessResult>::error && contains(r.error, "ffinity"));
+    }
+
+    // --- streaming: start / wait -------------------------------------------
+    {
+        string[] argv = sh("exit 7");
+        ProcResult<Process> sp = start(&argv, RunOpts());
+        fails += ok("start ok", sp.tag == Result<string, Process>::ok);
+        if (sp.tag == Result<string, Process>::ok) {
+            Process* p = &sp.ok;
+            ProcResult<int> w = wait(p);
+            fails += ok("wait ok", w.tag == Result<string, int>::ok);
+            if (w.tag == Result<string, int>::ok) { fails += eq_i("wait exit 7", w.ok, 7); }
+            // wait is idempotent: the code is cached after the first reap.
+            ProcResult<int> w2 = wait(p);
+            if (w2.tag == Result<string, int>::ok) { fails += eq_i("wait again", w2.ok, 7); }
+        }
+    }
+
+    // --- watching: read_ready never waits --------------------------------------
+    {
+        // A silent, long-lived child: read_ready answers at once, "may still deliver".
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Pipe;
+        o.stderr_mode = Stdio::Pipe;
+        string[] argv = long_running();
+        ProcResult<Process> sp = start(&argv, o);
+        if (sp.tag == Result<string, Process>::ok) {
+            Process* p = &sp.ok;
+            u8[] got;
+            u64 t = timer_start();
+            ProcResult<bool> r = read_ready(p, Stream::Stdout, &got);
+            int ms = int(timer_elapsed_ms(t));
+            fails += ok(`read_ready: a silent child is not waited for ({ms}ms)`, ms < 500);
+            fails += ok("read_ready: and may still deliver", r.tag == Result<string, bool>::ok && !r.ok);
+            must(kill(p));
+            must(wait(p));
+        } else {
+            fails += ok("read_ready silent child started", false);
+        }
+    }
+    {
+        // A child that speaks and exits: both streams read to EOF by polling alone.
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Pipe;
+        o.stderr_mode = Stdio::Pipe;
+        string[] argv = sh("echo ready-marker");
+        ProcResult<Process> sp = start(&argv, o);
+        if (sp.tag == Result<string, Process>::ok) {
+            Process* p = &sp.ok;
+            u8[] out;
+            u8[] err;
+            bool outDone = false;
+            bool errDone = false;
+            u64 t = timer_start();
+            while ((!outDone || !errDone) && timer_elapsed_ms(t) < 5000.0) {
+                ProcResult<bool> a = read_ready(p, Stream::Stdout, &out);
+                ProcResult<bool> b = read_ready(p, Stream::Stderr, &err);
+                if (a.tag == Result<string, bool>::ok && a.ok) { outDone = true; }
+                if (b.tag == Result<string, bool>::ok && b.ok) { errDone = true; }
+                sleep_ms(5);
+            }
+            fails += ok("read_ready: both streams reach EOF", outDone && errDone);
+            string s = len(out) > 0 ? string(&out[0], len(out)) : "";
+            fails += ok("read_ready: what the child wrote", find(s, "ready-marker") != NPOS);
+            must(wait(p));
+        } else {
+            fails += ok("read_ready speaking child started", false);
+        }
+    }
+
+    // --- streaming: read_all -----------------------------------------------
+    {
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Pipe;
+        string[] argv = sh("echo streamed");
+        ProcResult<Process> sp = start(&argv, o);
+        if (sp.tag == Result<string, Process>::ok) {
+            Process* p = &sp.ok;
+            ProcResult<u8[]> rr = read_all(p, Stream::Stdout);
+            fails += ok("read_all ok", rr.tag == Result<string, u8[]>::ok);
+            if (rr.tag == Result<string, u8[]>::ok) {
+                string s = "";
+                if (len(rr.ok) > 0) { s = string(&rr.ok[0], len(rr.ok)); }
+                fails += ok("read_all content", find(s, "streamed") != NPOS);
+            }
+            must(wait(p));
+        } else {
+            fails += ok("read_all child started", false);
+        }
+    }
+
+    // --- streaming: read_line ----------------------------------------------
+    {
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Pipe;
+        string[] argv = sh(string("(echo one") + SEQ + "echo two)");
+        ProcResult<Process> sp = start(&argv, o);
+        if (sp.tag == Result<string, Process>::ok) {
+            Process* p = &sp.ok;
+            Optional<string> l1 = read_line(p, Stream::Stdout);
+            Optional<string> l2 = read_line(p, Stream::Stdout);
+            fails += ok("read_line 1", l1.tag == Optional<string>::value);
+            fails += ok("read_line 2", l2.tag == Optional<string>::value);
+            if (l1.tag == Optional<string>::value) { fails += eq_s("line 1", l1.value, "one"); }
+            if (l2.tag == Optional<string>::value) { fails += eq_s("line 2", l2.value, "two"); }
+            // Past the last line the stream is at EOF.
+            Optional<string> l3 = read_line(p, Stream::Stdout);
+            fails += ok("read_line at EOF -> none", l3.tag == Optional<string>::none);
+            must(wait(p));
+        } else {
+            fails += ok("read_line child started", false);
+        }
+    }
+
+    // --- streaming: try_wait + close_stdin ----------------------------------
+    {
+        // `sort` cannot produce output until its input ends, so with stdin a
+        // pipe nobody has closed it is definitively still running -- an
+        // alive/exited transition with no sleeping and no race.
+        RunOpts o = RunOpts();
+        o.stdin_mode = Stdio::Pipe;
+        o.stdout_mode = Stdio::Pipe;
+        string[] argv = [string(SORT_PROG)];
+        ProcResult<Process> sp = start(&argv, o);
+        if (sp.tag == Result<string, Process>::ok) {
+            Process* p = &sp.ok;
+            Optional<int> t1 = try_wait(p);
+            fails += ok("try_wait while running -> none", t1.tag == Optional<int>::none);
+
+            string line = "zeta\n";
+            u8[] bytes;
+            for 0..len(line) : i { push(&bytes, u8(charAt(line, i))); }
+            ProcResult<size_t> w = write(p, &bytes[0], len(bytes));
+            fails += ok("write to stdin", w.tag == Result<string, size_t>::ok);
+
+            close_stdin(p);              // EOF is what lets `sort` finish
+            ProcResult<u8[]> rr = read_all(p, Stream::Stdout);
+            if (rr.tag == Result<string, u8[]>::ok) {
+                string s = "";
+                if (len(rr.ok) > 0) { s = string(&rr.ok[0], len(rr.ok)); }
+                fails += ok("child saw stdin EOF and echoed", find(s, "zeta") != NPOS);
+            } else {
+                fails += ok("read after close_stdin", false);
+            }
+            ProcResult<int> wr = wait(p);
+            fails += ok("wait after close_stdin", wr.tag == Result<string, int>::ok);
+            Optional<int> t2 = try_wait(p);
+            fails += ok("try_wait after exit -> value", t2.tag == Optional<int>::value);
+        } else {
+            fails += ok("try_wait child started", false);
+        }
+    }
+
+    // --- streaming: kill ----------------------------------------------------
+    {
+        // Same blocked-on-stdin child, terminated instead of released.
+        RunOpts o = RunOpts();
+        o.stdin_mode = Stdio::Pipe;
+        o.stdout_mode = Stdio::Pipe;
+        string[] argv = [string(SORT_PROG)];
+        ProcResult<Process> sp = start(&argv, o);
+        if (sp.tag == Result<string, Process>::ok) {
+            Process* p = &sp.ok;
+            ProcResult<bool> k = kill(p);
+            fails += ok("kill ok", k.tag == Result<string, bool>::ok);
+            ProcResult<int> w = wait(p);
+            fails += ok("wait after kill returns", w.tag == Result<string, int>::ok);
+            if (w.tag == Result<string, int>::ok) {
+                fails += ok("killed child exit != 0", w.ok != 0);
+            }
+        } else {
+            fails += ok("kill child started", false);
+        }
+    }
+
+    // --- kill_tree ----------------------------------------------------------
+    {
+        // The child exits at once, leaving a grandchild that holds its stdout for
+        // seconds: stdout reaches EOF only when the grandchild is gone, so a prompt EOF
+        // after `kill` is the grandchild killed too. A plain kill would leave it running
+        // (how a node `cluster` worker outlived its server, port and all).
+        RunOpts o = RunOpts();
+        o.stdout_mode = Stdio::Pipe;
+        o.kill_tree = true;
+        string[] argv = sh(marker_then_orphan("tree-marker"));
+        ProcResult<Process> sp = start(&argv, o);
+        if (sp.tag == Result<string, Process>::ok) {
+            Process* p = &sp.ok;
+            ProcResult<int> w = wait(p);
+            fails += ok("kill_tree: the child exits on its own", w.tag == Result<string, int>::ok);
+            ProcResult<bool> k = kill(p);
+            fails += ok("kill_tree: kill ok after the child exited", k.tag == Result<string, bool>::ok);
+            u64 t = timer_start();
+            ProcResult<u8[]> out = read_all(p, Stream::Stdout);
+            int ms = int(timer_elapsed_ms(t));
+            fails += ok(`kill_tree: the grandchild is gone, stdout at EOF promptly ({ms}ms)`, ms < 3000);
+            if (out.tag == Result<string, u8[]>::ok) {
+                string text = string(begin(out.ok), len(out.ok));
+                fails += ok("kill_tree: what the child wrote first", find(text, "tree-marker") != NPOS);
+            } else {
+                fails += ok("kill_tree: stdout read", false);
+            }
+        } else {
+            fails += ok(`kill_tree child started: {sp.error}`, false);
+        }
+    }
+
+    return fails;
+}

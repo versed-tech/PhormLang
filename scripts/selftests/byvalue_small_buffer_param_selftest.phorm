@@ -1,0 +1,36 @@
+// Regression: a PLAIN buffer of 8 bytes or less passed by value must not reach the
+// caller's storage. The callee treats every buffer parameter as an address; a call site
+// that passes by address only what passByPointer says (owning, or over 8 bytes) and
+// otherwise sends the argument's VALUE -- for a buffer, its address -- lets the callee
+// write straight into the caller's buffer, where the reference (ch06, Pass by Value)
+// promises a copy. At 16 bytes the argument takes the copying path.
+import testkit;
+
+function mk8(int base) -> u8<8> {
+    u8<8> r;
+    for (int k = 0; k < 8; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+function sum8(u8<8> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 8; ++k) { s += b[k]; }
+    return s;
+}
+function poke8(u8<8> b) -> int { b[0] = 99; return b[0]; }
+function assign8(u8<8> b) -> int { b = mk8(30); return sum8(b); }
+function poke2(int<2> p) -> int { p[1] = 7; return p[0] + p[1]; }
+
+function main() -> int {
+    int fails = 0;
+    u8<8> c = mk8(1);
+    fails += eq_i("element write in the callee", poke8(c), 99);
+    fails += eq_i("  the caller's element is untouched", c[0], 1);
+    fails += eq_i("assignment in the callee", assign8(c), 30 * 8 + 28);
+    fails += eq_i("  the caller's buffer is untouched", sum8(c), 1 * 8 + 28);
+    int<2> q;
+    q[0] = 1;
+    q[1] = 2;
+    fails += eq_i("int<2> element write in the callee", poke2(q), 8);
+    fails += eq_i("  the caller's int<2> is untouched", q[1], 2);
+    return fails;
+}

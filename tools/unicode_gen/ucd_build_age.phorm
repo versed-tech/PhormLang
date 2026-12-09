@@ -1,0 +1,22 @@
+// Age from DerivedAge.txt and the age lines of PropertyValueAliases.txt. Run by
+// gen_unicode_tables.phorm; see unicode_ucd.
+
+import std;
+import unicode_ucd;
+
+export function build_age() -> AgeTables {
+    AgeTables t;
+    t.values = property_values("age");
+    u16[] vals;
+    resize(vals, CODEPOINT_LIMIT);
+    u16 unassigned = value_index(&t.values, "NA");
+    for vals : v { v = unassigned; }
+    for ucd_rows("DerivedAge.txt") : row {
+        u16 v = value_index(&t.values, row.fields[0]);
+        for row.lo..=row.hi : cp { vals[cp] = v; }
+    }
+    t.ranges = ranges_by_value(vals, len(t.values));
+    verify_totals("DerivedAge.txt", &t.ranges, &t.values, 1);
+    t.lookup = two_stage(vals);
+    return t;
+}

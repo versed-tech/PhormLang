@@ -1,0 +1,218 @@
+// Self-test: umap (unordered hash map). The [umap][typechecker] cases
+// (compile-time key/value-constraint rejects: non-hashable keys, wrong
+// key/value types, `auto m = {...}` inference) are in conphorm.
+import umap;
+import pair;      // {k:v} map-literal sigil
+import array;     // keys()/values() -> int[], array-of-maps
+import string;
+import testkit;
+
+function sum_values(umap<int, int> m) -> int {
+    int s = 0;
+    for m: k, v { s += v; }
+    return s;
+}
+function add_entry(umap<int, int> m, int k, int v) -> void { set(m, k, v); }
+
+// try_get is a reader: it takes a const map, as contains does.
+function lookup_const(const umap<string, int> m, const string k) -> int {
+    int v = -1;
+    if (!try_get(m, k, &v)) { return -2; }
+    return v;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- literals / declaration ---
+    umap<int, int> lit = {1: 100, 2: 200, 3: 300};
+    fails += eq_z("literal len", len(lit), 3);
+    umap<int, int> none;
+    fails += eq_z("empty decl len", len(none), 0);
+    umap<int, int> single = {42: 999};
+    fails += eq_i("single-entry literal get", get(single, 42), 999);
+
+    // --- set / get / update / multiple ---
+    umap<int, int> m;
+    set(m, 42, 999);
+    fails += eq_i("set/get", get(m, 42), 999);
+    set(m, 1, 100); set(m, 2, 200); set(m, 3, 300);
+    fails += eq_i("multiple get", get(m, 2), 200);
+    set(m, 1, 111);
+    fails += eq_i("update existing key", get(m, 1), 111);
+
+    // --- contains / remove ---
+    fails += ok("contains found", contains(m, 42));
+    fails += ok("contains not found", !contains(m, 99));
+    remove(m, 42);
+    fails += ok("removed key absent", !contains(m, 42));
+
+    // --- empty / clear ---
+    umap<int, int> cl = {1: 100, 2: 200};
+    fails += ok("non-empty map", !empty(cl));
+    clear(cl);
+    fails += eq_z("clear -> len 0", len(cl), 0);
+    fails += ok("empty after clear", empty(cl));
+
+    // --- try_get (hit, miss-returns-false, miss-leaves-out, zero value) ---
+    umap<int, int> tg = {1: 100, 5: 0};
+    int tv = 0;
+    fails += ok("try_get hit", try_get(tg, 1, &tv));
+    fails += eq_i("try_get hit value", tv, 100);
+    int tvm = 999;
+    fails += ok("try_get miss -> false", !try_get(tg, 42, &tvm));
+    fails += eq_i("try_get miss leaves out param", tvm, 999);
+    int tvz = 999;
+    try_get(tg, 5, &tvz);
+    fails += eq_i("try_get zero value", tvz, 0);
+
+    // --- index syntax: read / write / update / compound / var / expr ---
+    umap<int, int> ix = {1: 100, 2: 200, 3: 300};
+    fails += eq_i("index read", ix[2], 200);
+    ix[2] = 222; ix[4] = 400;
+    fails += eq_i("index write", ix[2] + ix[4], 622);
+    ix[1] = 999;
+    fails += eq_i("index update existing", ix[1], 999);
+    ix[3] += 50;
+    fails += eq_i("index compound assign", ix[3], 350);
+    int keyv = 4;
+    fails += eq_i("index variable key", ix[keyv], 400);
+    fails += eq_i("index expression key", ix[1 + 1], 222);
+
+    // --- iteration: value/key sums, count, k*v, empty, break, continue ---
+    umap<int, int> it = {1: 10, 2: 20, 3: 30};
+    int vsum = 0; int ksum = 0; int cnt = 0;
+    for it: k, v { vsum += v; ksum += k; ++cnt; }
+    fails += eq_i("iter value sum", vsum, 60);
+    fails += eq_i("iter key sum", ksum, 6);
+    fails += eq_i("iter count", cnt, 3);
+    umap<int, int> kv = {1: 100, 2: 200};
+    int prod = 0;
+    for kv: k, v { prod += k * v; }
+    fails += eq_i("iter k*v", prod, 500);
+    umap<int, int> ei = {0: 0}; clear(ei);
+    int ecnt = 0;
+    for ei: k, v { ++ecnt; }
+    fails += eq_i("iter empty count", ecnt, 0);
+    umap<int, int> br = {1: 10, 2: 20, 3: 30, 4: 40, 5: 50};
+    int bsum = 0;
+    for br: k, v { bsum += v; if (bsum >= 30) { break; } }   // order not guaranteed
+    fails += ok("iter break past 30", bsum >= 30);
+    umap<int, int> co = {1: 10, 2: 20, 3: 30, 4: 40};
+    int csum = 0;
+    for co: k, v { if (k % 2 == 1) { continue; } csum += v; }
+    fails += eq_i("iter continue (even keys only)", csum, 60);
+    // The key binds by VALUE, a copy per iteration, and each copy must drop when its
+    // iteration ends -- also by continue or break. These keys are longer than the inline
+    // buffer, so each copy is a heap block, and the runner's leak gate counts them: a
+    // binding dropped once, after the loop, would leak all but the last.
+    umap<string, int> sk;
+    set(sk, string("a key longer than the inline buffer one"), 1);
+    set(sk, string("a key longer than the inline buffer two"), 2);
+    set(sk, string("a key longer than the inline buffer three"), 3);
+    int klen = 0;
+    for sk: k, v { klen += int(len(k)); }
+    fails += eq_i("string-key iteration sees every key", klen, 39 + 39 + 41);
+    int kcont = 0;
+    for sk: k, v { if (v == 2) { continue; } kcont += v; }
+    fails += eq_i("string-key iteration with continue", kcont, 4);
+    int kbrk = 0;
+    for sk: k, v { ++kbrk; if (kbrk == 2) { break; } }
+    fails += eq_i("string-key iteration with break", kbrk, 2);
+
+    // --- stress: many entries + capacity growth ---
+    umap<int, int> many;
+    for 0..100 : i { set(many, int(i), int(i) * 10); }
+    fails += eq_i("many-entries get(50)", get(many, 50), 500);
+    fails += eq_z("many-entries len", len(many), 100);
+    umap<int, int> cap;
+    for 0..50 : i { set(cap, int(i), int(i)); }
+    int capsum = 0;
+    for 0..50 : i { capsum += get(cap, int(i)); }
+    fails += eq_i("capacity-growth value sum", capsum, 1225);   // 0+1+...+49
+
+    // --- edge keys: negative, zero ---
+    umap<int, int> neg;
+    set(neg, -5, 100); set(neg, -10, 200);
+    fails += eq_i("negative key", get(neg, -5), 100);
+    umap<int, int> zk = {0: 42};
+    fails += eq_i("zero key", get(zk, 0), 42);
+
+    // --- keys() / values() ---
+    umap<int, int> kvm = {1: 10, 2: 20, 3: 30};
+    int[] ks = keys(kvm);
+    fails += eq_z("keys() len", len(ks), 3);
+    int[] vs = values(kvm);
+    int vssum = 0;
+    for vs: val { vssum += val; }
+    fails += eq_i("values() sum", vssum, 60);
+
+    // --- a map parameter, borrowed by address ---
+    umap<int, int> pf = {1: 10, 2: 20, 3: 30};
+    fails += eq_i("pass to function", sum_values(pf), 60);
+    umap<int, int> mf = {1: 100};
+    add_entry(mf, 2, 200);
+    fails += eq_i("modify via function", get(mf, 2), 200);
+
+    // --- array of maps ---
+    umap<int, int>[] maps = [ {1: 10, 2: 20}, {3: 30} ];
+    size_t maptotal = 0;
+    for maps : mm { maptotal += len(mm); }
+    fails += eq_z("array-of-maps total len", maptotal, 3);
+
+    // --- Robin Hood swap correctness for pointer-typed values ---
+    // Reshuffling swaps (hash,key,value) triples; for umap<K,V*> a swap must
+    // rebind the pointer, not write through it. N >> cap (power of two) forces
+    // many reshuffles; deleting even keys forces backward-shift moves too.
+    int[] cells;
+    for 0..128 : i { push(cells, int(i)); }
+    umap<int, int*> rh;
+    for 0..128 : i { set(rh, int(i), &cells[i]); }
+    for 0..128 : i { set(rh, int(i), &cells[i]); }        // dense-table update branch
+    for 0..128 : i { if (int(i) % 2 == 0) { remove(rh, int(i)); } }
+    int rhok = 0;
+    for 0..128 : i {
+        int* out;
+        bool found = try_get(rh, int(i), &out);
+        if (int(i) % 2 == 1) {
+            if (found && *out == int(i)) { ++rhok; }   // odd: present, points to itself
+        } else {
+            if (!found) { ++rhok; }                     // even: absent
+        }
+    }
+    fails += eq_i("Robin Hood pointer-V integrity", rhok, 128);
+
+    // --- growth must not leak, and must not steal the caller's key ---
+    //
+    // The rehash relocates entries rather than copying them, which puts two
+    // things at risk that no value-based check would notice. It could leak, or it
+    // could relocate out of storage it does not own: `set`'s by-value parameter is
+    // not a private copy -- a by-value struct parameter can ALIAS the caller's --
+    // so relocating from it empties the caller's string while the map holds a
+    // stolen key.
+    //
+    // Keys must exceed the 14-char SSO limit (an inline string allocates
+    // nothing) and be numerous enough to force several rehashes.
+    string keep = "xxxxxxxxxxxxxxxxxxxxKEEP";
+    size_t live_before = alloc_live_count();
+    {
+        umap<string, size_t> grow;
+        for 0..400 : i { set(grow, `xxxxxxxxxxxxxxxxxxxx{i}`, i); }
+        set(grow, keep, 99);
+        fails += eq_z("relocating insert does not steal the caller's key",
+                      get(grow, keep), 99);
+    }
+    size_t leaked = alloc_live_count() - live_before;
+    fails += eq_z("umap growth leaks nothing", leaked, 0);
+    fails += eq_s("caller's key survives insertion", keep,
+                  "xxxxxxxxxxxxxxxxxxxxKEEP");
+
+    {
+        umap<string, int> ro;
+        set(ro, string("a"), 7);
+        fails += eq_i("try_get through a const map finds a key", lookup_const(ro, "a"), 7);
+        fails += eq_i("and reports a missing one", lookup_const(ro, "b"), -2);
+    }
+
+    return fails;
+}

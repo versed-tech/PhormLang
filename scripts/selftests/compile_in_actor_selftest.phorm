@@ -1,0 +1,54 @@
+// compile_in_actor_selftest.phorm -- the compiler, run from an actor, reports what a run on the
+// main thread would. The compiler throws and catches its own exceptions (the generic-name
+// prescan lexes ahead of a `#literal` registration and catches what that throws; a compile
+// error raised as a throw becomes a diagnostic), and on a JIT actor's fiber no C++ handler runs:
+// fiber_seh turns every C++ throw there into the actor's death. So the LSP's document actor died
+// compiling `string.phorm` for a cross-module hover, and its editor buffer could kill it too.
+import string;
+import fs;
+import compiler;
+import testkit;
+
+// A buffer the lexer refuses by throwing: a backtick with no handler registered.
+const char* BROKEN = "function main() -> int { return `x`; }";
+
+int g_module_diags = -1;
+int g_broken_diags = -1;
+
+// The LSP's case: a module's own source, compiled as that module.
+function string_module_diagnostics() -> int {
+    char* path_cstr = resolve_module(data("string"));
+    if (path_cstr ==@ null) { return -2; }
+    string path = path_cstr;
+    FsResult<string> txt = read_text(path);
+    if (txt.tag != FsResult<string>::ok) { return -3; }
+    CompileResult mod = compile_module_with_lsp(txt.ok, "string");
+    return int(len(mod.diagnostics));
+}
+
+function broken_diagnostics() -> int {
+    string broken = BROKEN;
+    CompileResult bad = compile_with_lsp(broken);
+    return int(len(bad.diagnostics));
+}
+
+actor compiler_user() receives int {
+    int unused = receive();
+    g_module_diags = string_module_diagnostics();
+    g_broken_diags = broken_diagnostics();
+}
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    CompileSession session = CompileSession();
+    const int module_here = string_module_diagnostics();
+    const int broken_here = broken_diagnostics();
+    // The document actor's stack: a compile on the fiber needed it.
+    actor<compiler_user>* a = spawn<1024>(compiler_user);
+    send(a, 1);
+    while (alive(a)) { }
+    fails += eq_i("string.phorm compiled from an actor, as on the main thread", g_module_diags, module_here);
+    fails += eq_i("a compile error the compiler throws, as on the main thread", g_broken_diags, broken_here);
+    return fails;
+}

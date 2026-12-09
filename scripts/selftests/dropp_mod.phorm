@@ -1,0 +1,50 @@
+// actor_drop_preempt_selftest's module: an actor of its own that drops a struct whose field is an
+// array of another struct, so the drop runs the field glue and Array<DItem>'s destructor loop.
+// Non-actor code drops one too, so the glue and the destructor are shared with plain callers.
+import string;
+import array;
+
+export struct DItem { string s; int n; }
+export struct DBag { DItem[] items; }
+
+int dm_during = -1;
+
+export function dm_fill(DBag* b, int n) -> void {
+    for 0..n : i {
+        DItem it;
+        it.s = "an item long enough for the heap";
+        it.n = i;
+        push(&b.items, it);
+    }
+}
+
+actor dm_worker(int n) {
+    int before = 0;
+    {
+        DBag b;
+        dm_fill(&b, n);
+        before = actor_preemption_count(self());
+    }
+    dm_during = actor_preemption_count(self()) - before;
+}
+
+// Preemptions while this module's own actor dropped a bag of `n` items.
+export function dm_drop_in_actor(int n) -> int {
+    dm_during = -1;
+    actor<dm_worker>* a = spawn(dm_worker, n);
+    while (alive(a)) { }
+    return dm_during;
+}
+
+// Takes the bag over and drops it here: called from a program's actor, this body is the module's
+// charging build's version, so the drop is that build's. Not inlined: inlined into the actor, the
+// drop would be the program's.
+export #noinline function dm_drop(DBag* b) -> void {
+    DBag mine = move(*b);
+}
+
+export function dm_plain(int n) -> int {
+    DBag b;
+    dm_fill(&b, n);
+    return int(len(b.items));
+}

@@ -1,0 +1,9 @@
+import string;
+function main() -> int {
+    u8<16> lo; u8<16> hi;
+    for 0..16 : i { lo[i] = u8(0); hi[i] = u8(0); }
+    lo[0xB] = u8(0x04); hi[5] = hi[5] | u8(0x04);
+    lo[0xD] = u8(0x08); hi[5] = hi[5] | u8(0x08);
+    u32 b = int(lo[0xB]); u32 d = int(lo[0xD]); u32 h = int(hi[5]);
+    print(`r={b} {d} {h}`); return 0;
+}

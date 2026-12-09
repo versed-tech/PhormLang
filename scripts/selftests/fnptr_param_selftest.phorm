@@ -1,0 +1,32 @@
+// A parameter of function-pointer type shadows a function of the same name, even one of the same
+// type. The checker told a scope's binding apart from a function declaration by comparing types,
+// so OpN's constructor stored the function `row` instead of its parameter `row`, and row(&o, 1)
+// called itself until the stack ran out (linop's BlockOp constructor, apply_row and solve_diag).
+import testkit;
+
+struct OpN {
+    function_ptr(const OpN*, int) -> int row;
+}
+function OpN(function_ptr(const OpN*, int) -> int row) -> OpN {
+    OpN o;
+    o.row = row;   // the PARAMETER
+    return o;
+}
+// The function of the same name and the same type, through the field.
+function row(const OpN* o, int x) -> int { return o.row(o, x); }
+function seven(const OpN* o, int x) -> int { return x + 7; }
+
+// A local of the same name and type shadows it too.
+function through_local(const OpN* o) -> int {
+    function_ptr(const OpN*, int) -> int row = seven;
+    return row(o, 2);
+}
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    OpN o = seven;
+    fails += eq_i("the constructor stored its parameter, not the same-named function", row(&o, 1), 8);
+    fails += eq_i("a local of the same name and type is the local", through_local(&o), 9);
+    return fails;
+}

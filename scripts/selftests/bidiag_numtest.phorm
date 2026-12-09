@@ -1,0 +1,363 @@
+// bidiag_numtest.phorm -- the bidiagonal SVD against properties that need no outside
+// library. The LAPACK comparison is bench/blas/eigen_check.phorm.
+//
+//   * ?lasv2: its two rotations take [f g; 0 h] to diag(ssmax, ssmin) (|ssmax| >= |ssmin|), and
+//     its singular values are ?las2's, on random entries and on the cases its branches exist for
+//     (zeros, g dominant to working precision, h larger than f);
+//   * ?bdsqr, upper and lower, both layouts, f64 and f32: U and VT orthogonal (each started from
+//     I), U S VT = B, d nonnegative and decreasing, C = Q^T C0 = U^T C0;
+//   * dqds (?bdsqr's values alone): each value relatively close to the QR iteration's, on random,
+//     graded, split, tiny-e, clustered and diagonal bidiagonals;
+//   * lasdq (divide and conquer's leaf) on all four shapes, square and with an extra row or
+//     column: U [S 0] VT = B, d increasing as DLASDQ leaves it;
+//   * ?bdsdc (divide and conquer past n = 25), upper and lower, both layouts, f64 and f32, random
+//     and clustered (repeated values, zero off-diagonals: the deflation and split paths): U and VT
+//     orthogonal, U S VT = B, d nonnegative and decreasing, the values alone agreeing;
+//   * the argument positions LAPACKE names.
+//
+// COMPILED ONLY: the reconstruction is a dense triple loop at n up to 100.
+// selftest-configs: jit-O0 jit-O2
+import std;
+import rng;
+import blas;
+import lapack_aux;     // VecView
+import bidiag;
+import blas_testkit;   // absd, position_of, mat_ix, RandMat, orth_err, identity_mat, fro_norm
+import testkit;
+
+function bdsqr_v(Layout l, Uplo up, i64 n, i64 ncvt, i64 nru, i64 ncc, double* d, double* e, double* vt, i64 ldvt,
+                 double* u, i64 ldu, double* c, i64 ldc) -> BlasResult {
+    return dbdsqr(l, up, n, ncvt, nru, ncc, d, e, vt, ldvt, u, ldu, c, ldc, null, 0);
+}
+function bdsqr_v(Layout l, Uplo up, i64 n, i64 ncvt, i64 nru, i64 ncc, float* d, float* e, float* vt, i64 ldvt,
+                 float* u, i64 ldu, float* c, i64 ldc) -> BlasResult {
+    return sbdsqr(l, up, n, ncvt, nru, ncc, d, e, vt, ldvt, u, ldu, c, ldc, null, 0);
+}
+
+function bdsdc_v(Layout l, Uplo up, bool vectors, i64 n, double* d, double* e, double* u, i64 ldu, double* vt,
+                 i64 ldvt) -> BlasResult {
+    return dbdsdc(l, up, vectors, n, d, e, u, ldu, vt, ldvt, null, 0, null);
+}
+function bdsdc_v(Layout l, Uplo up, bool vectors, i64 n, float* d, float* e, float* u, i64 ldu, float* vt,
+                 i64 ldvt) -> BlasResult {
+    return sbdsdc(l, up, vectors, n, d, e, u, ldu, vt, ldvt, null, 0, null);
+}
+
+// One ?lasv2 / ?las2 case: the rotations' identity to c eps max(|f|, |g|, |h|).
+function<T> lasv2_case(T f, T g, T h, const string what) -> int {
+    T ssmin = T(0);
+    T ssmax = T(0);
+    T snr = T(0);
+    T csr = T(0);
+    T snl = T(0);
+    T csl = T(0);
+    lasv2(f, g, h, &ssmin, &ssmax, &snr, &csr, &snl, &csl);
+    T smin2 = T(0);
+    T smax2 = T(0);
+    las2(f, g, h, &smin2, &smax2);
+    const double eps = double(eps_of(T(0)));
+    const double scale = maxv(absd(double(f)), maxv(absd(double(g)), absd(double(h))));
+    // L B R with L = [csl snl; -snl csl], R = [csr -snr; snr csr]
+    const double b11 = double(f) * double(csr) + double(g) * double(snr);
+    const double b12 = -double(f) * double(snr) + double(g) * double(csr);
+    const double b21 = double(h) * double(snr);
+    const double b22 = double(h) * double(csr);
+    const double r11 = double(csl) * b11 + double(snl) * b21;
+    const double r12 = double(csl) * b12 + double(snl) * b22;
+    const double r21 = -double(snl) * b11 + double(csl) * b21;
+    const double r22 = -double(snl) * b12 + double(csl) * b22;
+    double err = absd(r11 - double(ssmax)) + absd(r12) + absd(r21) + absd(r22 - double(ssmin));
+    const double rot = absd(double(csl) * double(csl) + double(snl) * double(snl) - 1.0) +
+                       absd(double(csr) * double(csr) + double(snr) * double(snr) - 1.0);
+    const bool ordered = absd(double(ssmax)) >= absd(double(ssmin));
+    const bool agree = absd(absd(double(ssmax)) - double(smax2)) <= 8.0 * eps * maxv(double(smax2), 1e-300) &&
+                       absd(absd(double(ssmin)) - double(smin2)) <= 8.0 * eps * maxv(double(smax2), 1e-300);
+    // the rotations are not renormalized: LAPACK's own dlasv2 leaves |c^2 + s^2 - 1| at 9 eps
+    // over 200000 random triples (measured)
+    return ok(`lasv2 {what}: L B R = diag ({err}), rotations ({rot}), ordered, las2 agrees`,
+              err <= 16.0 * eps * maxv(scale, 1e-300) && rot <= 16.0 * eps && ordered && agree);
+}
+
+function<T> lasv2_cases(Rng* g, T z) -> int {
+    int fails = 0;
+    for 0..200 : i {
+        const T f = T(next_double(g) * 2.0 - 1.0);
+        const T gg = T(next_double(g) * 2.0 - 1.0);
+        const T h = T(next_double(g) * 2.0 - 1.0);
+        fails += lasv2_case(f, gg, h, `random {i}`);
+    }
+    fails += lasv2_case(T(0), T(0), T(0), "all zero");
+    fails += lasv2_case(T(2), T(0), T(-3), "g zero, h larger");
+    fails += lasv2_case(T(0), T(1), T(0), "f and h zero");
+    fails += lasv2_case(T(1), T(1e30), T(1), "g dominant");
+    fails += lasv2_case(T(1e-3), T(1), T(1e-3), "g large");
+    fails += lasv2_case(T(-1), T(0.5), T(1), "f = -h");
+    fails += lasv2_case(T(1), T(1e-20), T(1), "f = h, g tiny");
+    fails += lasv2_case(T(0), T(1), T(2), "f zero");
+    return fails;
+}
+
+// B (r x c dense, column-major, double) of a bidiagonal: d on the diagonal, e above it (upper) or
+// below it, k = min(r, c) diagonal entries and as many e as fit.
+function bidiag_dense(bool lower, i64 r, i64 c, const double* d, i64 nd, const double* e, i64 ne) -> double[] {
+    double[] b;
+    resize(b, size_t(maxv(r * c, i64(1))));
+    for 0..nd : i { b[i + i * r] = d[i]; }
+    for 0..ne : i {
+        if (lower) { b[i + 1 + i * r] = e[i]; } else { b[i + (i + 1) * r] = e[i]; }
+    }
+    return b;
+}
+
+// |U S VT - B| over r x c, U r x r and VT c x c in `layout`, S's k = min(r, c) values in s.
+function<T> recon_err(Layout layout, i64 r, i64 c, const T* u, i64 ldu, const T* s, const T* vt, i64 ldvt,
+                      const double* b) -> double {
+    const i64 k = minv(r, c);
+    double err = 0.0;
+    for 0..r : i {
+        for 0..c : j {
+            double acc = 0.0;
+            for 0..k : p { acc += double(u[mat_ix(layout, ldu, i, p)]) * double(s[p]) * double(vt[mat_ix(layout, ldvt, p, j)]); }
+            err = maxv(err, absd(acc - b[i + j * r]));
+        }
+    }
+    return err;
+}
+
+// One ?bdsqr case through the Layout entry: n x n, upper or lower, VT = I, U = I, C random n x 3.
+function<T> bdsqr_case(Layout layout, bool lower, i64 n, Rng* g, T z) -> int {
+    int fails = 0;
+    const bool row = layout == Layout::RowMajor;
+    const string what = `{lower ? "lower" : "upper"} {n} {row ? "row" : "col"} {sizeof<T>() == 8 ? "f64" : "f32"}`;
+    RandMat<T> dv = RandMat(Layout::ColMajor, maxv(n, i64(1)), 1, 0, g, z);
+    RandMat<T> ev = RandMat(Layout::ColMajor, maxv(n, i64(1)), 1, 0, g, z);
+    double[] const b = bidiag_dense(lower, n, n, dv.x0, n, ev.x0, maxv(n - 1, i64(0)));
+    const double bnorm = fro_norm(Layout::ColMajor, n, n, &b[0], maxv(n, i64(1)));
+    const i64 ld = n + 1;
+    T* u = identity_mat(layout, n, ld, z);
+    T* vt = identity_mat(layout, n, ld, z);
+    RandMat<T> cm = RandMat(layout, n, 3, 1, g, z);
+    const BlasResult res = bdsqr_v(layout, lower ? Uplo::Lower : Uplo::Upper, n, n, n, 3, dv.x, ev.x, vt, ld, u, ld,
+                                   cm.x, cm.ld);
+    fails += ok(`bdsqr {what}: reports ok`, res.tag == BlasResult::ok);
+    const double eps = double(eps_of(z));
+    bool sorted = true;
+    for 0..n : i {
+        sorted = sorted && dv.x[i] >= T(0);
+        if (i > 0) { sorted = sorted && dv.x[i - 1] >= dv.x[i]; }
+    }
+    fails += ok(`bdsqr {what}: d nonnegative and decreasing`, sorted);
+    const double ou = orth_err(layout, false, u, ld, n, n);
+    const double ov = orth_err(layout, true, vt, ld, n, n);
+    fails += ok(`bdsqr {what}: U ({ou}) and VT ({ov}) orthogonal`, ou <= 32.0 * double(n + 1) * eps && ov <= 32.0 * double(n + 1) * eps);
+    const double err = recon_err(layout, n, n, u, ld, dv.x, vt, ld, &b[0]);
+    fails += ok(`bdsqr {what}: U S VT = B ({err} against |B| {bnorm})`, err <= 32.0 * double(n + 1) * eps * maxv(bnorm, 1.0));
+    // C = Q^T C0, and Q is U
+    double cerr = 0.0;
+    for 0..n : i {
+        for 0..3 : j {
+            double acc = 0.0;
+            for 0..n : p { acc += double(u[mat_ix(layout, ld, p, i)]) * cm.x0[mat_ix(layout, cm.ld, p, j)]; }
+            cerr = maxv(cerr, absd(acc - double(cm.x[mat_ix(layout, cm.ld, i, j)])));
+        }
+    }
+    fails += ok(`bdsqr {what}: C = U^T C0 ({cerr})`, cerr <= 32.0 * double(n + 1) * eps * maxv(fro_norm(layout, n, 3, cm.x0, cm.ld), 1.0));
+    free(u);
+    free(vt);
+    return fails;
+}
+
+// One ?bdsdc case through the Layout entry: n x n, upper or lower, entries random or, with
+// `clustered`, every odd diagonal entry repeating the one before it and every fourth off-diagonal
+// zero -- the inputs DLASD2's two deflations and DBDSDC's split exist for. The values alone
+// (COMPQ 'N', the QR iteration) must agree with the vectors run (divide and conquer past n = 25).
+function<T> bdsdc_case(Layout layout, bool lower, bool clustered, i64 n, Rng* g, T z) -> int {
+    int fails = 0;
+    const bool row = layout == Layout::RowMajor;
+    const string what = `{lower ? "lower" : "upper"} {clustered ? "clustered " : ""}{n} {row ? "row" : "col"} {sizeof<T>() == 8 ? "f64" : "f32"}`;
+    RandMat<T> dv = RandMat(Layout::ColMajor, maxv(n, i64(1)), 1, 0, g, z);
+    RandMat<T> ev = RandMat(Layout::ColMajor, maxv(n, i64(1)), 1, 0, g, z);
+    if (clustered) {
+        for 1..n : i {
+            if (i % 2 == 1) {
+                dv.x0[i] = dv.x0[i - 1];
+                dv.x[i] = dv.x[i - 1];
+            }
+        }
+        for 0..n : i {
+            if (i % 4 == 3) {
+                ev.x0[i] = 0.0;
+                ev.x[i] = T(0);
+            }
+        }
+    }
+    T[] dn;
+    T[] en;
+    for 0..n : i {
+        push(dn, dv.x[i]);
+        push(en, ev.x[i]);
+    }
+    double[] const b = bidiag_dense(lower, n, n, dv.x0, n, ev.x0, maxv(n - 1, i64(0)));
+    const double bnorm = fro_norm(Layout::ColMajor, n, n, &b[0], maxv(n, i64(1)));
+    const i64 ld = n + 1;
+    T* u = identity_mat(layout, n, ld, z);
+    T* vt = identity_mat(layout, n, ld, z);
+    const Uplo up = lower ? Uplo::Lower : Uplo::Upper;
+    const BlasResult res = bdsdc_v(layout, up, true, n, dv.x, ev.x, u, ld, vt, ld);
+    fails += ok(`bdsdc {what}: reports ok`, res.tag == BlasResult::ok);
+    const double eps = double(eps_of(z));
+    bool sorted = true;
+    for 0..n : i {
+        sorted = sorted && dv.x[i] >= T(0);
+        if (i > 0) { sorted = sorted && dv.x[i - 1] >= dv.x[i]; }
+    }
+    fails += ok(`bdsdc {what}: d nonnegative and decreasing`, sorted);
+    const double ou = orth_err(layout, false, u, ld, n, n);
+    const double ov = orth_err(layout, true, vt, ld, n, n);
+    fails += ok(`bdsdc {what}: U ({ou}) and VT ({ov}) orthogonal`, ou <= 32.0 * double(n + 1) * eps && ov <= 32.0 * double(n + 1) * eps);
+    const double err = recon_err(layout, n, n, u, ld, dv.x, vt, ld, &b[0]);
+    fails += ok(`bdsdc {what}: U S VT = B ({err} against |B| {bnorm})`, err <= 32.0 * double(n + 1) * eps * maxv(bnorm, 1.0));
+    // the values alone (dqds) against the divide and conquer run's
+    const BlasResult rn = bdsdc_v(layout, up, false, n, n > 0 ? &dn[0] : dv.x, n > 0 ? &en[0] : ev.x, u, ld, vt, ld);
+    double dd = 0.0;
+    for 0..n : i { dd = maxv(dd, absd(double(dn[i]) - double(dv.x[i]))); }
+    fails += ok(`bdsdc {what}: values alone agree ({dd})`, rn.tag == BlasResult::ok && dd <= 32.0 * double(n + 1) * eps * maxv(bnorm, 1.0));
+    free(u);
+    free(vt);
+    return fails;
+}
+
+// One lasdq case (column-major): n rows and n + sqre columns (upper) or n + sqre rows and n
+// columns (lower), U and VT square identities of the row and column counts.
+function<T> lasdq_case(bool lower, i64 sqre, i64 n, Rng* g, T z) -> int {
+    int fails = 0;
+    const string what = `{lower ? "lower" : "upper"} sqre {sqre} {n} {sizeof<T>() == 8 ? "f64" : "f32"}`;
+    const i64 r = lower ? n + sqre : n;
+    const i64 c = lower ? n : n + sqre;
+    const i64 ne = n - 1 + sqre;
+    RandMat<T> dv = RandMat(Layout::ColMajor, n, 1, 0, g, z);
+    RandMat<T> ev = RandMat(Layout::ColMajor, maxv(ne, i64(1)), 1, 0, g, z);
+    double[] const b = bidiag_dense(lower, r, c, dv.x0, n, ev.x0, ne);
+    const double bnorm = fro_norm(Layout::ColMajor, r, c, &b[0], r);
+    T* u = identity_mat(Layout::ColMajor, r, r, z);
+    T* vt = identity_mat(Layout::ColMajor, c, c, z);
+    T* work = alloc(maxv(4 * (n + 1), i64(1)) * i64(sizeof<T>()));
+    SvdVecs<T> v = SvdVecs(VecView(vt, true, c), c, VecView(u, false, r), r, VecView(vt, true, c), 0);
+    const i64 info = lasdq(lower, sqre, n, dv.x, ev.x, v, work);
+    fails += ok(`lasdq {what}: converged`, info == 0);
+    bool sorted = true;
+    for 1..n : i { sorted = sorted && dv.x[i - 1] <= dv.x[i] && dv.x[i - 1] >= T(0); }
+    fails += ok(`lasdq {what}: d nonnegative and increasing`, sorted);
+    const double eps = double(eps_of(z));
+    const double ou = orth_err(Layout::ColMajor, false, u, r, r, r);
+    const double ov = orth_err(Layout::ColMajor, true, vt, c, c, c);
+    fails += ok(`lasdq {what}: U ({ou}) and VT ({ov}) orthogonal`, ou <= 32.0 * double(n + 2) * eps && ov <= 32.0 * double(n + 2) * eps);
+    const double err = recon_err(Layout::ColMajor, r, c, u, r, dv.x, vt, c, &b[0]);
+    fails += ok(`lasdq {what}: U S VT = B ({err} against |B| {bnorm})`, err <= 32.0 * double(n + 2) * eps * maxv(bnorm, 1.0));
+    free(u);
+    free(vt);
+    free(work);
+    return fails;
+}
+
+// One dqds case: ?bdsqr's values alone (dqds, DLASQ1) against its QR iteration's (one vector
+// column asked for, so the rotations run), value by value RELATIVELY -- both are accurate to
+// each singular value's own size, which is dqds's point: a graded bidiagonal's tiny values are
+// as exact as its large ones. Shapes: 0 random, 1 graded (2^-60 across), 2 split (every
+// seventh e zero), 3 e tiny against d, 4 a cluster (d all one), 5 diagonal (every e zero).
+function<T> dqds_case(bool lower, i64 shape, i64 n, Rng* g, T z) -> int {
+    const string what = `n={n} shape {shape} {lower ? "L" : "U"} {sizeof<T>() == 8 ? "f64" : "f32"}`;
+    T[] d;
+    T[] e;
+    for 0..maxv(n, i64(1)) : i {
+        T di = T(next_double(g) - 0.5);
+        T ei = T(next_double(g) - 0.5);
+        if (shape == 1) {
+            const T s = T(pow(0.5, 60.0 * double(i) / double(maxv(n, i64(1)))));
+            di *= s;
+            ei *= s;
+        }
+        if (shape == 2 && i % 7 == 6) { ei = z; }
+        if (shape == 3) { ei *= T(1e-6); }
+        if (shape == 4) {
+            di = T(1);
+            ei *= T(1e-3);
+        }
+        if (shape == 5) { ei = z; }
+        push(d, di);
+        push(e, ei);
+    }
+    T[] dq = d;
+    T[] eq = e;
+    T[] vt;
+    for 0..maxv(n, i64(1)) : i { push(vt, z); }
+    const Uplo uplo = lower ? Uplo::Lower : Uplo::Upper;
+    const BlasResult r = bdsqr_v(Layout::ColMajor, uplo, n, 0, 0, 0, &d[0], &e[0], &vt[0], 1, &vt[0], 1, &vt[0], 1);
+    const BlasResult rq = bdsqr_v(Layout::ColMajor, uplo, n, 1, 0, 0, &dq[0], &eq[0], &vt[0], maxv(n, i64(1)), &vt[0], 1,
+                                  &vt[0], 1);
+    const double eps = double(eps_of(z));
+    double worst = 0.0;
+    bool sorted = true;
+    for 0..n : i {
+        worst = maxv(worst, absd(double(d[i]) - double(dq[i])) / maxv(absd(double(dq[i])), 1e-300));
+        sorted = sorted && d[i] >= z;
+        if (i > 0) { sorted = sorted && d[i - 1] >= d[i]; }
+    }
+    return ok(`dqds {what}: each value to {worst} of the QR iteration's, sorted`,
+              r.tag == BlasResult::ok && rq.tag == BlasResult::ok && sorted && worst <= 16.0 * double(n + 1) * eps);
+}
+
+function main() -> int {
+    int fails = 0;
+    Rng g = 1931;
+    fails += lasv2_cases(&g, 0.0);
+    fails += lasv2_cases(&g, float(0));
+    i64[] ns = [0, 1, 2, 3, 5, 17, 40, 100];
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        for ns : n {
+            for 0..2 : lo {
+                fails += bdsqr_case(layout, lo == 1, n, &g, 0.0);
+                fails += bdsqr_case(layout, lo == 1, n, &g, float(0));
+            }
+        }
+    }
+    i64[] qn = [1, 2, 3, 5, 17, 60, 120];
+    for qn : n {
+        for 0..6 : shape {
+            for 0..2 : lo {
+                fails += dqds_case(lo == 1, i64(shape), n, &g, 0.0);
+                fails += dqds_case(lo == 1, i64(shape), n, &g, float(0));
+            }
+        }
+    }
+    i64[] ln = [1, 2, 5, 25];
+    for ln : n {
+        for 0..4 : shape {
+            fails += lasdq_case((shape & 1) != 0, i64(shape >> 1), n, &g, 0.0);
+            fails += lasdq_case((shape & 1) != 0, i64(shape >> 1), n, &g, float(0));
+        }
+    }
+    i64[] dn = [0, 1, 2, 5, 25, 26, 40, 100, 130];
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        for dn : n {
+            for 0..4 : shape {
+                fails += bdsdc_case(layout, (shape & 1) != 0, (shape & 2) != 0, n, &g, 0.0);
+                fails += bdsdc_case(layout, (shape & 1) != 0, (shape & 2) != 0, n, &g, float(0));
+            }
+        }
+    }
+    double<16> m16;
+    fails += ok("bdsdc n < 0 is argument 4", position_of(dbdsdc(Layout::ColMajor, Uplo::Upper, true, -1, &m16[0], &m16[0], &m16[0], 1, &m16[0], 1, null, 0, null)) == 4);
+    fails += ok("bdsdc ldu < n is argument 8", position_of(dbdsdc(Layout::ColMajor, Uplo::Upper, true, 3, &m16[0], &m16[0], &m16[0], 2, &m16[0], 3, null, 0, null)) == 8);
+    fails += ok("bdsdc ldvt < n is argument 10", position_of(dbdsdc(Layout::RowMajor, Uplo::Upper, true, 3, &m16[0], &m16[0], &m16[0], 3, &m16[0], 2, null, 0, null)) == 10);
+    fails += ok("bdsdc lwork short is argument 12", position_of(dbdsdc(Layout::ColMajor, Uplo::Upper, false, 3, &m16[0], &m16[0], &m16[0], 1, &m16[0], 1, &m16[0], 2, null)) == 12);
+    fails += ok("bdsqr n < 0 is argument 3", position_of(dbdsqr(Layout::ColMajor, Uplo::Upper, -1, 0, 0, 0, &m16[0], &m16[0], &m16[0], 1, &m16[0], 1, &m16[0], 1, null, 0)) == 3);
+    fails += ok("bdsqr ncc < 0 is argument 6", position_of(dbdsqr(Layout::ColMajor, Uplo::Upper, 2, 0, 0, -1, &m16[0], &m16[0], &m16[0], 1, &m16[0], 1, &m16[0], 1, null, 0)) == 6);
+    fails += ok("bdsqr ldvt < n is argument 10", position_of(dbdsqr(Layout::ColMajor, Uplo::Upper, 3, 2, 0, 0, &m16[0], &m16[0], &m16[0], 2, &m16[0], 1, &m16[0], 1, null, 0)) == 10);
+    fails += ok("bdsqr ldu < n (row) is argument 12", position_of(dbdsqr(Layout::RowMajor, Uplo::Upper, 3, 0, 2, 0, &m16[0], &m16[0], &m16[0], 1, &m16[0], 2, &m16[0], 1, null, 0)) == 12);
+    fails += ok("bdsqr lwork short is argument 16", position_of(dbdsqr(Layout::ColMajor, Uplo::Upper, 3, 0, 0, 0, &m16[0], &m16[0], &m16[0], 1, &m16[0], 1, &m16[0], 1, &m16[0], 2)) == 16);
+    if (fails == 0) { print("[OK] bidiag"); }
+    return fails;
+}

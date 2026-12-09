@@ -1,0 +1,22 @@
+# Hand-authored feature-grid cases (PCRE2 oracle). expected column (?) IGNORED.
+E	^abc$	abc	?
+E	^abc$	xabc	?
+E	a+	aaab	?
+E	a{2,3}	aaaa	?
+E	colou?r	color	?
+E	colou?r	colour	?
+E	(foo|bar|baz)	xbazy	?
+E	[a-c]+	abcabcd	?
+E	[^a-c]+	xyzabc	?
+E	\d+	ab123cd42	?
+E	\w+	hi_there 99	?
+E	\bword\b	a word here	?
+E	(ab){2,3}	ababab	?
+E	a|ab	abc	?
+E	[0-9]{2,4}	12345	?
+E	a{2,}	aaaa	?
+E	a{0,}	aaa	?
+E	a{1,}	aaa	?
+E	(ab){2,}	ababab	?
+E	[0-9]{2,}	12345	?
+E	a{3,}	aaaaa	?

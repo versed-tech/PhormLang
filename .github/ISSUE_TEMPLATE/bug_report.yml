@@ -1,0 +1,39 @@
+name: Bug report
+description: Phorm compiles or runs something wrongly, crashes, or rejects a valid program.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead (paste the output or error).
+    validations:
+      required: true
+  - type: textarea
+    id: program
+    attributes:
+      label: A minimal program that shows it
+      description: As small as you can make it. Include the command you ran.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Operating system and CPU (e.g. Windows 11 x64, Ubuntu 24.04 on a Zen 4).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Phorm release or commit
+    validations:
+      required: true
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Contribution terms
+      options:
+        - label: I accept the contribution terms in CONTRIBUTING.md for anything I submit in this issue and in my later comments on it.
+          required: true

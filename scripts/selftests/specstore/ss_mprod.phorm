@@ -1,0 +1,3 @@
+// Spec-store coverage fixture: builds mg_even<int> / mg_odd<int> (one component) in its flood.
+import ss_mgen;
+export function mprod_even(int n) -> bool { return mg_even<int>(n); }

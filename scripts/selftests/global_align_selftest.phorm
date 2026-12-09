@@ -1,0 +1,27 @@
+// The program's OWN globals stay aligned whatever its dependencies' globals end on.
+// The producer, global_align_mod, ends its segment on a `bool`; see its header.
+//
+// Asserted through atomic read-modify-writes: plain loads and stores tolerate a
+// misaligned `i64`, the interpreter's atomic emulation refuses it, and native
+// `LOCK XADD` splits the lock -- so the JIT alone would pass.
+import atomic;
+import global_align_mod;
+import testkit;
+
+i64 g_own_counter = 0;
+i64 g_own_other = 0;
+
+function main() -> int {
+    int fails = 0;
+    fails += ok("the dependency is loaded", !global_align_touch());
+    for 0..50 : i {
+        i64 one = 1;
+        #asm out(rax, one), in(rax, one), in(rcx, &g_own_counter) {
+            LOCK XADD [rcx], rax;
+        }
+    }
+    fails += eq_i("an atomic add on an own global", int(g_own_counter), 50);
+    for 0..7 : i { atomic_fetch_add_at(&g_own_other, i64(3)); }
+    fails += eq_i("through the atomic module too", int(atomic_load_at(&g_own_other)), 21);
+    return fails;
+}

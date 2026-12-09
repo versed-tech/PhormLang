@@ -1,0 +1,49 @@
+// =============================================================================
+// phorm_static_bench_server.phorm -- nginx-static peer for ab comparisons.
+//
+// No CORS middleware, no compression middleware, no compress flag. Serves one
+// static directory the same way the droplet's :9080 scratch vhost does
+// (try_files /index.html). Optional /quit for clean shutdown.
+//
+// Usage:
+//   PHORM_WORKERS=1 PHORM_JIT=1 phorm -O2 phorm_static_bench_server.phorm
+//       [port] [www_dir]
+// Defaults: port 9092, www_dir = ./nginx_bench_www beside the binary/cwd.
+// =============================================================================
+
+import webserver;
+import http_proto;
+import args;
+
+function handle_quit(HttpRequestView req) -> HttpResponse {
+    request_shutdown();
+    return ok("quitting");
+}
+
+function main(int argc, char** argv) -> int {
+    string[] args;
+    for (int i = 0; i < argc; ++i) { push(args, string(argv[i])); }
+
+    int port = arg_int_or(argc, argv, 1, 9092);
+    string www = "nginx_bench_www";
+    if (len(args) > 2) { www = args[2]; }
+
+    // Intentionally no use(cors) / use(compression) -- those are what made
+    // server_demo heavier than the nginx static bench.
+
+    Route[] routes = [
+        static_files("/", www),
+        get("/quit", handle_quit)
+    ];
+
+    ServerConfig cfg = ServerConfig();
+    cfg.port = port;
+    cfg.bind_address = "127.0.0.1";
+    cfg.cache_static = true;
+    cfg.cache_max_bytes = 1048576;
+    cfg.compress = false;
+    cfg.keep_alive_max = 0;  // unlimited, same as server_demo benches
+    print(`phorm static bench on 127.0.0.1:{port} root={www}`);
+    serve(cfg, routes);
+    return 0;
+}

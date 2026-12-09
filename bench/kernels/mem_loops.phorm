@@ -1,0 +1,40 @@
+// Explicit memory loops -- bench tool input (pure module, no imports).
+//
+// A copy and a fill written as loops. Neither is a plain memcpy / memset: gcc and clang
+// both recognize those and call the library routine, which would time the C library
+// instead of the compiler. The copy xors a per-pass key; the fill stores a value that
+// is not one repeated byte.
+
+// memcpy_loop: element copy with a key. Hypothesis: the store loop's addressing and unroll.
+export function memcpy_loop(int* dst, int* src, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int key = t * 7;
+        int i = 0;
+        while (i < n) {
+            dst[i] = src[i] ^ key;
+            ++i;
+        }
+        acc += dst[t % n];
+        ++t;
+    }
+    return acc;
+}
+
+// memset_loop: fill. Hypothesis: a store-only loop, how far stores combine without SIMD.
+export function memset_loop(int* dst, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int v = t * 16843009 + 1;
+        int i = 0;
+        while (i < n) {
+            dst[i] = v;
+            ++i;
+        }
+        acc += dst[(t * 7) % n];
+        ++t;
+    }
+    return acc;
+}

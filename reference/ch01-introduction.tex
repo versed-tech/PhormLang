@@ -1,0 +1,529 @@
+% Chapter 1: Introduction
+
+\chapter{Introduction}
+\label{ch:introduction}
+
+Phorm is a statically-typed, compiled systems programming language that emphasizes
+performance, safety, and developer productivity. This chapter provides an overview
+of the language and its key features.
+
+\section{Language Overview}
+
+Phorm is designed for systems programming tasks where performance and memory
+control are critical. Unlike languages with garbage collection, Phorm provides
+explicit memory management with compile-time analysis to ensure safety.
+
+The language compiles through a multi-stage pipeline:
+\begin{enumerate}
+    \item \textbf{Lexical Analysis} --- Source code is tokenized
+    \item \textbf{Parsing} --- Tokens are assembled into an Abstract Syntax Tree (AST)
+    \item \textbf{Type Checking} --- Semantic analysis validates type correctness
+    \item \textbf{IR Generation} --- AST is lowered to intermediate representation
+    \item \textbf{Execution/Compilation} --- IR is interpreted or JIT-compiled
+\end{enumerate}
+
+\section{Key Features}
+
+\subsection{Static Type System}
+
+Phorm uses a static type system with type inference. All types are resolved at
+compile time, enabling optimizations and catching errors early:
+
+\begin{lstlisting}
+int x = 42;           // Explicit type
+auto y = 3.14;        // Type inference: double
+string s = "Hello";   // Built-in string type
+\end{lstlisting}
+
+\subsection{Automatic Memory Management}
+
+Memory is managed automatically with compiler analysis to ensure safety:
+
+\begin{lstlisting}
+// Stack allocation for primitives
+int x = 10;
+
+// Heap allocation for composite types (automatic)
+int[] arr = [1, 2, 3];
+// Cleanup handled automatically at scope exit
+\end{lstlisting}
+
+\subsection{Auto-Dereferencing}
+
+Pointer operations are ergonomic through automatic dereferencing for value
+operations, while explicit operators enable precise pointer arithmetic:
+
+\begin{lstlisting}
+int* p = &x;
+
+// Auto-dereference for value operations
+int val = p + 3;      // Equivalent to: *p + 3
+
+// Explicit pointer arithmetic
+int* q = p +@ 3;      // Pointer offset: p + (3 * sizeof(int))
+\end{lstlisting}
+
+\subsection{Zero-Cost Abstractions}
+
+High-level features compile to efficient machine code with no runtime overhead.
+Structures, arrays, and function calls have predictable performance characteristics.
+
+\subsection{Generic Containers}
+
+Phorm provides type-parameterized containers with compile-time type checking:
+
+\begin{lstlisting}
+int[] numbers = [1, 2, 3, 4, 5];
+umap<string, int> ages;
+omap<int, string> sorted_names;
+\end{lstlisting}
+
+\section{Design Principle: Source Determines Behavior}
+\label{sec:wysiwyg}
+
+A foundational invariant in Phorm: \textbf{given a source file alone, a
+reader can predict what runs without consulting anything outside the
+file}. Imports, types, scopes, and operators carry full responsibility
+for the program's behavior; environment variables, hidden flags, and
+implicit import injections do not. The shorthand is WYSIWYG --- what
+you see is what runs.
+
+\subsection*{What this rules out}
+
+\begin{itemize}
+    \item No implicit imports. A file that uses \texttt{string} must
+        \texttt{import std;} (or whichever module provides \texttt{string});
+        the parser injects no import.
+    \item No env-var-driven import injection. \texttt{PHORM\_AUTO\_IMPORT}-style
+        mechanisms are deliberately not provided. The reasoning: Perl's
+        \texttt{PERL5OPT} and Ruby's \texttt{RUBYOPT} demonstrate the pattern
+        works mechanically, but they routinely cause CI-vs-local divergence
+        and break tooling (LSPs and IDEs treat the source's import list as
+        ground truth). Phorm rejects that trade.
+    \item No invisible coercions. Type conversions either appear in the
+        source as a cast, are documented as widening rules (\texttt{int}
+        $\to$ \texttt{size\_t}, narrower-signed $\to$ wider-signed), or
+        fall out of an unambiguous converting constructor. Surprise
+        conversions that depend on call-site context are out.
+\end{itemize}
+
+\subsection*{What this does \emph{not} rule out}
+
+WYSIWYG is about \emph{source-determines-behavior}, not \emph{every
+machine operation is textually visible}. Phorm freely uses compiler
+abstractions whose effect is fully determined by the source:
+
+\begin{itemize}
+    \item \textbf{RAII destructors.} A closing brace \texttt{\}}\ runs
+        destructors for in-scope owned values in LIFO order. The
+        destructor calls are not textually present, but they are
+        \emph{predictable from the source alone}: the types you used,
+        the order you declared them, the scope structure. The
+        transformation is documented (one rule, no exceptions),
+        deterministic (same source always inserts the same DROPs), and
+        inspectable (\texttt{DUMP\_IR} shows the inserted DROPs).
+    \item \textbf{Optimization passes.} Inlining, constant folding,
+        register allocation, copy elimination, drop elaboration ---
+        none of these are textually visible, but their input is the
+        source, not the environment. A reader who knows the rules can
+        predict the effect.
+    \item \texttt{phorm -e} \textbf{program synthesis.} The
+        \texttt{-e} flag wraps a user-supplied expression in a
+        synthesized \texttt{main} and prepends \texttt{import std;}.
+        This is documented program synthesis, not implicit magic ---
+        the transformation is part of the \texttt{-e} contract, the
+        user knows what it does, and the resulting program is fully
+        explicit. Files invoked normally never undergo any synthesis.
+\end{itemize}
+
+\subsection*{The line, explicitly}
+
+The test that separates ``allowed compiler abstraction'' from ``broken
+WYSIWYG'' is:
+
+\begin{quote}
+    Can a reader, holding only the source file and the language reference,
+    predict what runs?
+\end{quote}
+
+RAII passes (the language reference tells you the destructor rule, and
+the source tells you the types). Optimization passes pass (effects are
+deterministic given the source). Env-var-driven imports fail (effects
+depend on something the reader cannot see). Hidden coercions tied to
+ambient state fail.
+
+This principle is load-bearing for several downstream design decisions:
+explicit \texttt{import std;}, the rejection of environment-driven
+import injection, the rejection of implicit lossy conversions, and the
+general preference for explicit destructors and explicit constructors
+over compiler-magic synthesis. When future features are debated ---
+inline assembly escape hatches, ambient context parameters, scoped
+implicit conversions --- the question to ask first is whether the
+reader-with-source-and-reference can still predict behavior. If yes,
+the abstraction is on the table. If no, it does not ship.
+
+\section{Hello World}
+
+The traditional first program in Phorm:
+
+\begin{lstlisting}
+function main() -> int {
+    print("Hello, World!");
+    return 0;
+}
+\end{lstlisting}
+
+\section{Basic Program Structure}
+
+A Phorm program consists of:
+
+\begin{itemize}
+    \item Type declarations (structs, enums)
+    \item Function definitions
+    \item Global variable declarations
+\end{itemize}
+
+Example program structure:
+
+\begin{lstlisting}
+// Type declaration
+struct Point {
+    int x;
+    int y;
+}
+
+// Global variable
+int pointCount = 0;
+
+// Function definition
+function distance(Point a, Point b) -> float {
+    pointCount = pointCount + 1;
+    int dx = b.x - a.x;
+    int dy = b.y - a.y;
+    return sqrt(dx * dx + dy * dy);
+}
+
+// Main entry point
+function main() -> int {
+    Point p1 = Point{0, 0};
+    Point p2 = Point{3, 4};
+    float d = distance(p1, p2);
+    print(`distance = {d}, count = {pointCount}`);
+    return 0;
+}
+\end{lstlisting}
+
+\section{Compilation Model}
+
+\texttt{phorm prog.phorm} compiles a program, JIT-compiles its functions to native code and runs
+it; \texttt{jit=0} (\texttt{PHORM\_JIT=0}) runs it in the interpreter instead. Compiled ahead of time
+(\texttt{-{}-aot}, \texttt{-{}-aot-shared}, \texttt{-{}-aot-static}; Chapter~\ref{ch:aot}), a program
+becomes a native executable or library that runs without the compiler. Every mode starts from
+the same compilation:
+
+\begin{enumerate}
+    \item \textbf{SSA-based IR} --- Static Single Assignment intermediate representation
+    \item \textbf{Optimized IR} --- After escape analysis and register allocation
+    \item \textbf{Machine Code} --- x86-64 code from the compiler's own encoder, placed in memory
+          by the JIT or written to an object file by an AOT build
+\end{enumerate}
+
+\section{Performance Characteristics}
+
+Phorm is designed for predictable, high performance:
+
+\begin{itemize}
+    \item \textbf{Type checking}: O(1) via tagged union dispatch (1-2 CPU cycles)
+    \item \textbf{Memory access}: Direct pointer arithmetic, no indirection
+    \item \textbf{Function calls}: Zero abstraction cost, inline-eligible
+    \item \textbf{Virtual registers}: 60-80\% of variables optimized to registers
+    \item \textbf{Escape analysis}: Automatic stack/register allocation for non-escaping values
+\end{itemize}
+
+\section{Toolchain}
+
+The Phorm toolchain includes:
+
+\begin{itemize}
+    \item \textbf{Compiler} --- Lexer, parser, type checker, IR generator
+    \item \textbf{Interpreter} --- Executes the compiler's x86-64-shaped instructions on a model
+          of the machine's registers and stack (\texttt{PHORM\_JIT=0})
+    \item \textbf{JIT Compiler} --- Just-in-time compilation, the default way a program runs, through
+          the compiler's own x86-64 encoder
+    \item \textbf{Test Suite} --- Comprehensive unit and integration tests
+\end{itemize}
+
+\section{Running Phorm Programs}
+
+The \texttt{phorm} command-line tool provides several ways to run and compile Phorm code.
+
+\subsection{Running Scripts}
+
+Execute a Phorm script file:
+
+\begin{lstlisting}[language=bash]
+phorm script.phorm
+\end{lstlisting}
+
+The script must contain a \texttt{main()} function that serves as the entry point.
+The program's exit code is the return value of \texttt{main()}.
+
+Arguments after the script filename reach a \texttt{main(int argc, char** argv)}, with
+\texttt{argv[0]} the script's name:
+
+\begin{lstlisting}[language=bash]
+phorm script.phorm arg1 arg2      # argc == 3
+\end{lstlisting}
+
+See Section~\ref{ch:functions} for details on the \texttt{main()} function signature.
+
+\subsection{Inline Code Execution}
+
+Execute code directly from the command line using the \texttt{-e} flag:
+
+\begin{lstlisting}[language=bash]
+phorm -e "print(42);"
+phorm -e "int x = 1 + 2; print(x);"
+\end{lstlisting}
+
+For convenience, inline code is automatically wrapped in a \texttt{main()} function, with
+\texttt{std} imported, if it doesn't start with a top-level keyword (\texttt{function},
+\texttt{struct}, \texttt{import}, etc.). This allows quick testing without boilerplate:
+
+\begin{lstlisting}[language=bash]
+# These are equivalent:
+phorm -e "print(42);"
+phorm -e "function main() -> int { print(42); return 0; }"
+\end{lstlisting}
+
+Full programs with explicit \texttt{main()} are detected and run as-is:
+
+\begin{lstlisting}[language=bash]
+phorm -e "function main() -> int { return 99; }"
+# Exit code: 99
+\end{lstlisting}
+
+\subsection{Compiling Modules}
+
+Compile a Phorm source file to a binary module (\texttt{.pmod}) using the \texttt{-c} flag:
+
+\begin{lstlisting}[language=bash]
+phorm -c math.phorm              # Creates math.pmod
+phorm -c math.phorm -o lib.pmod  # Custom output name
+\end{lstlisting}
+
+Compiled modules can be imported by other Phorm programs. See
+Chapter~\ref{ch:advanced} for details on the module system.
+
+\subsection{Optimization Levels}
+
+\begin{lstlisting}[language=bash]
+phorm script.phorm            # -O0 (default): what correctness needs
+phorm -O1 script.phorm        # + cheap local cleanups
+phorm -O2 script.phorm        # + loop, memory and code-growing passes
+\end{lstlisting}
+
+\texttt{-O1} adds constant and copy propagation, dead-code elimination, common
+subexpressions, control-flow simplification and peephole rewrites; \texttt{-O2} adds
+loop-invariant hoisting, strength reduction, unrolling and vectorization.
+
+Register allocation, calling-convention lowering and drop elaboration run at
+\emph{every} level --- they implement the language, and are not optimizations.
+The level selects which additional passes layer on top.
+
+The level is also an ordinary flag (\texttt{opt-level}), so it can be set the same
+ways as anything else, which is what lets a configuration file pin it:
+
+\begin{lstlisting}[language=bash]
+PHORM_OPT_LEVEL=2 phorm script.phorm
+phorm --flag opt-level=2 script.phorm
+\end{lstlisting}
+
+An explicit \texttt{-O} argument still wins, since the command line has the
+highest precedence.
+
+\textbf{One level per process.} A given run compiles everything --- your code,
+imported modules, and any code executed at compile time by a macro --- at a single
+level. This is deliberate: a body built at one level and consumed at another can
+disagree about its own calling convention, and every past attempt to mix levels in
+this compiler produced exactly that class of defect.
+
+\subsection{Compiler Flags}
+
+Compiler behavior is configured through a single typed \emph{flag registry}, which
+is the one mechanism for every knob --- optimization level, JIT, module search
+path, diagnostics. A flag can be set three ways:
+
+\begin{lstlisting}[language=bash]
+PHORM_DUMP_IR=1 phorm script.phorm     # environment variable
+phorm --flag dump-ir script.phorm      # command line
+phorm --config gate.conf script.phorm  # config file: one name=value per line
+\end{lstlisting}
+
+Precedence is \textbf{environment \textless{} config file \textless{} command
+line}, so a config file overrides a stray environment variable and an explicit
+\texttt{-{}-flag} still beats the file. \texttt{phorm -{}-list-flags} prints the
+available flags with their current and default values. An unrecognized
+\texttt{PHORM\_*} variable is a hard error rather than a silent no-op, so a typo
+fails fast instead of leaving a knob quietly unset.
+
+Flags that change generated code are folded into the compiled-module cache key, so
+a module built under one configuration is never silently reused under another.
+
+\texttt{-{}-list-flags} deliberately shows only a dozen or so \emph{stable} flags ---
+the ones intended for normal use. The compiler carries several hundred more, which
+\texttt{-{}-list-flags-hidden} prints, grouped by tier:
+
+\begin{itemize}
+  \item \textbf{Stable} --- intended for normal use. What \texttt{-{}-list-flags} shows.
+  \item \textbf{Internal} --- implementation controls, most of them switches that
+    disable an individual optimization pass so a suspected miscompilation can be
+    bisected.
+  \item \textbf{Debug} --- diagnostic output: IR dumps, pass traces, decision logs.
+  \item \textbf{Tuning} --- numeric thresholds for the cost models (inlining,
+    unrolling, alignment, copy-lowering).
+\end{itemize}
+
+Only the stable tier is a promise. The others exist to make the compiler
+diagnosable and are deliberately undocumented here: they name passes and
+heuristics belonging to \emph{this} implementation rather than to the language,
+and they are added and removed as the compiler changes. They are listed rather
+than hidden because the alternative --- a knob you cannot discover --- is worse
+than one you are told not to depend on. Each carries a one-line description in
+the listing, which is the authoritative source for what it currently does.
+
+\subsection{Debugging Options}
+
+The \texttt{PHORM\_DUMP\_IR} flag prints the generated intermediate
+representation after executing the program:
+
+\begin{lstlisting}[language=bash]
+PHORM_DUMP_IR=1 phorm script.phorm
+PHORM_DUMP_IR=1 phorm -e "int x = 5; print(`{x}`);"
+phorm --flag dump-ir script.phorm      # equivalent CLI form
+\end{lstlisting}
+
+This is useful for understanding how Phorm code compiles and for debugging
+compiler issues.
+
+The \texttt{PHORM\_DUMP\_TRACE} flag prints each instruction as it executes:
+
+\begin{lstlisting}[language=bash]
+PHORM_DUMP_TRACE=1 phorm script.phorm
+\end{lstlisting}
+
+For verbose CFG pipeline output (escape analysis, register allocation, etc.):
+
+\begin{lstlisting}[language=bash]
+PHORM_CFG_DEBUG=1 phorm script.phorm
+\end{lstlisting}
+
+Multiple debug options can be combined:
+
+\begin{lstlisting}[language=bash]
+PHORM_DUMP_IR=1 PHORM_DUMP_TRACE=1 phorm script.phorm
+\end{lstlisting}
+
+\subsection{Profiling}
+
+\texttt{PHORM\_PROFILE} profiles the \emph{interpreter}: it counts what each instruction and
+function costs there, which shows where an algorithm spends its work. Code compiled with the JIT
+or ahead of time never passes through those counters, so \texttt{PHORM\_PROFILE} turns the JIT
+off for the run and says so (with \texttt{jit=1} set explicitly as well, its report is empty).
+To time compiled code, use the \texttt{profile} module: \texttt{ProfileZone} objects or the
+\texttt{@profile} decorator around the parts to measure, and \texttt{profile\_report()}.
+
+\begin{lstlisting}[language=bash]
+# Enable profiling (output to stdout)
+PHORM_PROFILE=1 phorm script.phorm
+
+# Output profile to a file
+PHORM_PROFILE=1 PHORM_PROFILE_OUTPUT=profile.txt phorm script.phorm
+\end{lstlisting}
+
+The profiler reports:
+\begin{itemize}
+    \item \textbf{Summary}: Wall clock time, total CPU cycles, heap/stack allocation counts and bytes
+    \item \textbf{Instruction statistics}: Per-opcode count, total cycles, average cycles, percentage of time (sorted by count)
+    \item \textbf{Function statistics}: Per-function call count, self cycles, total cycles, self\% (sorted by self cycles)
+    \item \textbf{Call tree}: Caller$\rightarrow$callee edges with call counts and cycle totals, printed as an indented tree from root functions
+\end{itemize}
+
+Example output:
+\begin{lstlisting}[numbers=none,basicstyle=\ttfamily\scriptsize]
+SUMMARY
+------------------------------------------------------------
+  Wall time:         12.345 ms
+  Total cycles:      45678901
+  Heap allocations:  128 (4 KB)
+  Stack allocations: 256 (2 KB)
+
+INSTRUCTION STATISTICS (sorted by count)
+------------------------------------------------------------
+Opcode         Count       Cycles  Avg Cyc  % Time
+MOV_RR       6731342    232666754     34.6   17.6%
+CALL         2692547    452844425    168.2   34.2%
+X86_RET      2692538    132886106     49.4   10.0%
+...
+
+FUNCTION STATISTICS (sorted by self cycles)
+------------------------------------------------------------
+Function                Calls   Self Cyc  Total Cyc  Self%
+main                        1    1234567    9876543  12.5%
+push@Array<int>          1024     876543    1234567   8.9%
+...
+
+CALL TREE
+------------------------------------------------------------
+main  9876543 total cycles
+  push@Array<int>  1024 calls  1234567 cycles
+  len@Array<int>  2048 calls  456789 cycles
+\end{lstlisting}
+
+\subsection{Command Summary}
+
+\begin{tabular}{ll}
+\texttt{phorm <file> [args]} & Run a script file \\
+\texttt{phorm -e <code>} & Execute inline code \\
+\texttt{phorm -c <file> [-o <out>]} & Compile to a \texttt{.pmod} module \\
+\texttt{phorm -{}-aot <file> -o <exe>} & Write an executable (Chapter~\ref{ch:aot}) \\
+\texttt{phorm -{}-aot-static / -{}-aot-shared} & Build a module as a static or shared library \\
+\texttt{phorm -{}-norun <file>} & Compile everything, run nothing \\
+\texttt{phorm -{}-expand-macros <file>} & Print the program after macro expansion \\
+\texttt{-{}-define=NAME=VALUE} & Set a compile-time define (Chapter~\ref{ch:comptime}) \\
+\texttt{-{}-flag NAME=VALUE} & Set a compiler flag \\
+\texttt{-{}-version}, \texttt{-{}-help} & The version; the usage text \\
+\end{tabular}
+
+\subsubsection*{Environment Variables}
+
+Compiler flags are set as \texttt{PHORM\_NAME=value} or, equivalently, \texttt{--flag
+name[=value]}; \texttt{phorm -{}-list-flags} lists them, and an unknown
+\texttt{PHORM\_*} is a hard error. Common flags:
+
+\begin{tabular}{ll}
+\texttt{PHORM\_DUMP\_IR=1} & Print generated IR (debugging) \\
+\texttt{PHORM\_DUMP\_TRACE=1} & Trace instruction execution (runs the interpreter) \\
+\texttt{PHORM\_CFG\_DEBUG=1} & Verbose CFG pipeline output \\
+\texttt{PHORM\_PROFILE=1} & Enable execution profiling (runs the interpreter) \\
+\texttt{PHORM\_PROFILE\_OUTPUT=<file>} & Write profile to file \\
+\texttt{PHORM\_JIT=0} & Run the interpreter instead of the JIT (see Section~\ref{sec:jit}) \\
+\texttt{PHORM\_JIT\_DEBUG=1} & Show JIT compilation details \\
+\end{tabular}
+
+\texttt{PHORM\_MODULES\_PATH} is not a flag but the module search path: directories separated by
+\texttt{;} (on every platform). When it is unset, \texttt{phorm} uses the \texttt{lib} directory
+beside its own \texttt{bin} directory, which is where a release keeps the library; when set, it
+replaces that default (section~\ref{sec:installation}).
+
+\section{Notation Conventions}
+
+Throughout this reference, the following conventions are used:
+
+\begin{itemize}
+    \item \texttt{monospace} --- Code, keywords, and identifiers
+    \item \textit{italic} --- Metasyntactic variables in grammar
+    \item \textbf{bold} --- Emphasis and important terms
+    \item $\langle$\textit{angle brackets}$\rangle$ --- Optional elements
+    \item \textbar\ --- Alternatives in grammar rules
+\end{itemize}

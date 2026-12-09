@@ -1,0 +1,111 @@
+// Numerics test: downhill_simplex -- Nelder-Mead. A convex quadratic in 6 dimensions, Rosenbrock's
+// curved valley (minimum 0 at (1, 1)), a minimum past the box's edge reached on the edge, a start at
+// the minimum, the evaluation cap, a caller's error passed through; and the machine driven by hand,
+// two simplices' points evaluated together, each ending where the driver ends it alone.
+import array;
+import result;
+import math;
+import string;
+import downhill_simplex;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+    SimplexOptions o = SimplexOptions();
+    o.max_evaluations = 5000;
+
+    // f = sum (x_i - c_i)^2 (i + 1): minimum 0 at c.
+    const double[] c = [0.3, -1.7, 2.5, 0.0, 4.2, -0.6];
+    auto quad = closure(const double[] x, double* f) -> Result<string, bool> {
+        double s = 0.0;
+        for 0..x.len() : i { s += (x[i] - c[i]) * (x[i] - c[i]) * double(i + 1); }
+        *f = s;
+        return Result<string, bool>::ok(true);
+    };
+    double[] x = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    Result<string, SimplexReport> rep = downhill_simplex(quad, x, o);
+    double off = 0.0;
+    for 0..6 : i { off = fmax(off, fabs(x[i] - c[i])); }
+    fails += ok("a quadratic in 6 dimensions converges", rep.tag == Result<string, SimplexReport>::ok && rep.ok.stop != SimplexStop::evaluations);
+    fails += ok("and reaches its minimum", off <= 1.0e-4 && rep.ok.value <= 1.0e-8);
+
+    // Rosenbrock from (-1.2, 1).
+    auto rosen = closure(const double[] x, double* f) -> Result<string, bool> {
+        double a = x[1] - x[0] * x[0];
+        double b = 1.0 - x[0];
+        *f = 100.0 * a * a + b * b;
+        return Result<string, bool>::ok(true);
+    };
+    double[] r = [-1.2, 1.0];
+    rep = downhill_simplex(rosen, r, o);
+    fails += ok("Rosenbrock's valley: its minimum at (1, 1)", fabs(r[0] - 1.0) <= 1.0e-4 && fabs(r[1] - 1.0) <= 1.0e-4);
+
+    // The quadratic's minimum outside the box [-1, 1]^6: reached on the box's edge.
+    SimplexOptions ob = o;
+    for 0..6 : _ {
+        ob.lower.push(-1.0);
+        ob.upper.push(1.0);
+    }
+    double[] xb = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    rep = downhill_simplex(quad, xb, ob);
+    const double[] edge = [0.3, -1.0, 1.0, 0.0, 1.0, -0.6];
+    double off_b = 0.0;
+    for 0..6 : i { off_b = fmax(off_b, fabs(xb[i] - edge[i])); }
+    fails += ok("a minimum past the box's edge is reached on the edge", off_b <= 1.0e-4);
+
+    // A start at the minimum stays there.
+    double[] at = c;
+    rep = downhill_simplex(quad, at, o);
+    double off_at = 0.0;
+    for 0..6 : i { off_at = fmax(off_at, fabs(at[i] - c[i])); }
+    fails += ok("a start at the minimum stays", off_at <= 1.0e-6);
+
+    // The cap: 20 evaluations, stopped by it.
+    SimplexOptions oc = o;
+    oc.max_evaluations = 20;
+    double[] xc = [-1.2, 1.0];
+    rep = downhill_simplex(rosen, xc, oc);
+    fails += ok("the evaluation cap stops it", rep.tag == Result<string, SimplexReport>::ok && rep.ok.stop == SimplexStop::evaluations && rep.ok.evaluations == 20);
+
+    // A caller's error comes back unchanged.
+    auto fails_at = closure(const double[] x, double* f) -> Result<string, bool> {
+        if (x[0] > 0.05) { return Result<string, bool>::error("out of its domain"); }
+        *f = x[0] * x[0];
+        return Result<string, bool>::ok(true);
+    };
+    double[] xe = [0.0];
+    rep = downhill_simplex(fails_at, xe, o);
+    fails += ok("a caller's error comes back unchanged", rep.tag == Result<string, SimplexReport>::error && rep.error == "out of its domain");
+
+    // The machine by hand: two simplices stepped together, each told its own function's value, end
+    // where each alone ends (the same points, the same evaluations).
+    double[] steps = [0.1, 0.1];
+    double[] none;
+    Simplex a = simplex_start([-1.2, 1.0], steps, none, none);
+    Simplex b = simplex_start([3.0, -2.0], steps, none, none);
+    double fa = 0.0;
+    double fb = 0.0;
+    for 0..400 : _ {
+        const double[] pa = simplex_next(&a);
+        const double[] pb = simplex_next(&b);
+        must(rosen(pa, &fa));
+        must(quad([pb[0], pb[1], 2.5, 0.0, 4.2, -0.6], &fb));
+        simplex_take(&a, fa);
+        simplex_take(&b, fb);
+    }
+    Simplex alone = simplex_start([-1.2, 1.0], steps, none, none);
+    for 0..400 : _ {
+        const double[] p = simplex_next(&alone);
+        must(rosen(p, &fa));
+        simplex_take(&alone, fa);
+    }
+    double va = 0.0;
+    double vl = 0.0;
+    const double[] best_a = simplex_best(&a, &va);
+    const double[] best_alone = simplex_best(&alone, &vl);
+    fails += ok("a simplex stepped beside another ends where it ends alone", best_a[0] == best_alone[0] && best_a[1] == best_alone[1] && va == vl);
+    double vb = 0.0;
+    const double[] best_b = simplex_best(&b, &vb);
+    fails += ok("and the other reaches its own minimum", fabs(best_b[0] - 0.3) <= 1.0e-3 && fabs(best_b[1] + 1.7) <= 1.0e-3);
+    return fails;
+}

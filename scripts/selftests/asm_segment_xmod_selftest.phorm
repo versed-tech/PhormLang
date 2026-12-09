@@ -1,0 +1,13 @@
+// Regression: an #asm segment-override operand in a module function lost its segment
+// on the .pmod round trip (see asm_segment_mod.phorm).
+import testkit;
+import asm_segment_mod;
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    fails += eq_i("#asm gs:/fs: operand survives the module round trip", segment_self_matches(), 0);
+    fails += eq_i("#asm gs:/fs: operand survives an inline expansion",
+                  segment_self_matches_inline(), 0);
+    return fails;
+}

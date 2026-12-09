@@ -1,0 +1,96 @@
+import array;
+import string;
+import io;
+
+// Actor-Based Echo Server
+// Demonstrates Erlang-style actors with transparent async I/O
+//
+// Run:  phorm scripts/actor_echo_server.phorm
+// Test: python bench/bench_client.py 9999 10 5000 10
+//
+// Each client connection is handled by its own actor.
+// I/O calls (accept, io_read, io_write) automatically yield the actor
+// and resume when the operation completes — no manual async needed.
+
+
+// Client handler actor — one per connection
+actor clientHandler(int clientSock) {
+    char[] readBuffer;
+    reserve(readBuffer, 1024);
+
+    char[] lineBuffer;
+    reserve(lineBuffer, 1024);
+
+    int bytesEchoed = 0;
+
+    // Echo loop: read until client disconnects
+    while (true) {
+        SocketRW readResult = io_read(Socket::handle(clientSock), begin(readBuffer), 1024);
+
+        if (readResult.tag == SocketRW::error) {
+            break;
+        }
+
+        int bytesRead = readResult.bytes;
+        if (bytesRead <= 0) {
+            break;
+        }
+
+        // Buffer data until newline, then echo
+        int i = 0;
+        while (i < bytesRead) {
+            char c = readBuffer[i];
+            push(lineBuffer, c);
+
+            if (c == '\n') {
+                int lineLen = int(len(lineBuffer));
+                SocketRW writeResult = io_write(Socket::handle(clientSock), begin(lineBuffer), lineLen);
+
+                if (writeResult.tag == SocketRW::error) {
+                    break;
+                }
+
+                bytesEchoed += lineLen;
+                clear(lineBuffer);
+            }
+            ++i;
+        }
+    }
+
+    close_socket(Socket::handle(clientSock));
+}
+
+// Acceptor actor — accepts connections and spawns handlers
+actor acceptor(int listenSock) {
+    while (true) {
+        Socket clientSock = accept(Socket::handle(listenSock));
+
+        if (clientSock.tag == Socket::error) {
+            continue;
+        }
+
+        spawn(clientHandler, clientSock.handle);
+    }
+}
+
+function main() -> int {
+    int port = 9999;
+
+    Socket listenSock = listen(port);
+    if (listenSock.tag == Socket::error) {
+        print(`Failed to listen on port {port}: {listenSock.error}`);
+        return 1;
+    }
+
+    print(`Echo server listening on port {port}`);
+    print(`Test: python bench/bench_client.py {port} 10 5000 10`);
+
+    actor<acceptor>* acc = spawn(acceptor, listenSock.handle);
+
+    while (alive(acc)) {
+        sleep_ms(10);
+    }
+
+    close_socket(listenSock);
+    return 0;
+}

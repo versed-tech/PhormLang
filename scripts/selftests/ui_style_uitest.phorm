@@ -1,0 +1,562 @@
+// ui_style -- the resolver, tested before anything depends on it.
+//
+// A `_uitest` because the code under test is the UI KIT, an application built on
+// Phorm rather than part of the language; the suffix tracks WHOSE code is tested,
+// not whether a window opens. Nothing here needs a window, a GL context or a
+// widget: a style table and its resolution rule are pure data.
+import std;
+import ui;
+import ui_style;
+import testkit;
+
+function ctx(string a) -> string[] {
+    string[] out;
+    push(out, a);
+    return out;
+}
+
+function ctx2(string a, string b) -> string[] {
+    string[] out;
+    push(out, a);
+    push(out, b);
+    return out;
+}
+
+function no_ctx() -> string[] {
+    string[] out;
+    return out;
+}
+
+// A style setting only `fg`, which is the common shape.
+function fg_style(string name, u32 col) -> Style {
+    Style s = name;
+    style_put(&s, PropVal::Fg(col));
+    return s;
+}
+
+function qualified_fg(string name, string qual, u32 col) -> Style {
+    Style s = fg_style(name, col);
+    push(s.qualifiers, qual);
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- lengths -------------------------------------------------------------
+    fails += eq_i("px is itself", resolve_len(Length::Px(7), 14, 16, 8), 7);
+    fails += eq_i("em is relative to the style's own size",
+                  resolve_len(Length::Em(float(0.5)), 14, 16, 8), 7);
+    fails += eq_i("rem is relative to the root",
+                  resolve_len(Length::Rem(float(1.5)), 14, 16, 8), 24);
+    // THE DISTINCTION THAT MATTERS: given a style whose own size differs from the
+    // root, em and rem must disagree. If they ever agree here, one of them is
+    // reading the wrong number and every relative length in the kit is wrong.
+    fails += ok("em and rem are not the same unit",
+                resolve_len(Length::Em(float(1.0)), 14, 16, 8)
+                != resolve_len(Length::Rem(float(1.0)), 14, 16, 8));
+    // `ch` IS THE CELL ADVANCE WIDTH, and it is a third independent number: a cell
+    // is narrower than it is tall, so no multiple of em spells it -- `confirm` pads
+    // a button by a full cell WIDTH sideways and a quarter of the cell HEIGHT
+    // vertically.
+    fails += eq_i("ch is relative to the cell width",
+                  resolve_len(Length::Ch(float(2.0)), 14, 16, 8), 16);
+    fails += ok("ch is its own unit, not em or rem",
+                resolve_len(Length::Ch(float(1.0)), 14, 16, 8)
+                != resolve_len(Length::Em(float(1.0)), 14, 16, 8)
+                && resolve_len(Length::Ch(float(1.0)), 14, 16, 8)
+                != resolve_len(Length::Rem(float(1.0)), 14, 16, 8));
+    // The shape the kit needs, in one value: asymmetric padding
+    // whose axes are measured in DIFFERENT units.
+    {
+        LengthPair btn;
+        btn.a = Length::Em(float(0.25));
+        btn.b = Length::Ch(float(1.0));
+        Edges e = resolve_edges(EdgeLengths::Axis(btn), 14, 16, 8);
+        fails += ok("a button's pad can be a quarter em tall and one ch wide",
+                    e.top == 3 && e.bottom == 3 && e.left == 8 && e.right == 8);
+    }
+
+    // --- shorthand -----------------------------------------------------------
+    {
+        Edges e = resolve_edges(EdgeLengths::All(Length::Px(4)), 14, 16, 8);
+        fails += ok("All sets every edge",
+                    e.top == 4 && e.right == 4 && e.bottom == 4 && e.left == 4);
+
+        LengthPair p;
+        p.a = Length::Px(2);
+        p.b = Length::Px(8);
+        Edges ax = resolve_edges(EdgeLengths::Axis(p), 14, 16, 8);
+        // VERTICAL FIRST, matching CSS's two-value shorthand.
+        fails += ok("Axis is vertical then horizontal",
+                    ax.top == 2 && ax.bottom == 2 && ax.left == 8 && ax.right == 8);
+
+        LengthQuad q;
+        q.top = Length::Px(1);
+        q.right = Length::Px(2);
+        q.bottom = Length::Px(3);
+        q.left = Length::Px(4);
+        Edges ea = resolve_edges(EdgeLengths::Each(q), 14, 16, 8);
+        fails += ok("Each is top right bottom left",
+                    ea.top == 1 && ea.right == 2 && ea.bottom == 3 && ea.left == 4);
+
+        // CORNERS TAKE THE DIAGONALS, which is why they are a separate type from
+        // edges even though the arms look alike: the same two-value form means
+        // something else here, and sharing the type would make it ambiguous.
+        LengthPair d;
+        d.a = Length::Px(6);
+        d.b = Length::Px(0);
+        Corners c = resolve_corners(CornerLengths::Diagonal(d), 14, 16, 8);
+        fails += ok("Diagonal pairs tl/br against tr/bl",
+                    c.tl == 6 && c.br == 6 && c.tr == 0 && c.bl == 0);
+
+        // The reduction to ONE radius, for a platform that cannot take four
+        // (Windows rounds a window's corners together or not at all). It
+        // reads the LARGEST, and this is the case that tells the two rules
+        // apart: `tl` alone answers 6 here only by luck of which diagonal was
+        // written first, and answers 0 for the pack that rounds the other one.
+        fails += eq_i("one radius from four is the largest", corner_max(c), 6);
+        Corners flipped;
+        flipped.tl = 0; flipped.tr = 0; flipped.br = 5; flipped.bl = 0;
+        fails += eq_i("a single rounded corner still reports rounded",
+                      corner_max(flipped), 5);
+        Corners none;
+        fails += eq_i("four square corners report square", corner_max(none), 0);
+    }
+
+    // --- matching ------------------------------------------------------------
+    {
+        StyleTable t = StyleTable();
+        style_add(&t, fg_style("muted", 0x111111FF));
+        style_add(&t, qualified_fg("muted", "status", 0x222222FF));
+
+        // An unqualified style is the general answer and applies everywhere.
+        ResolvedStyle plain = style_resolve(&t, "muted", no_ctx(), 14, 8);
+        fails += eq_i("the general answer applies with no context",
+                      int(plain.fg), int(u32(0x111111FF)));
+
+        // A qualifier applies only when the context set CONTAINS it.
+        ResolvedStyle inLog = style_resolve(&t, "muted", ctx("logview"), 14, 8);
+        fails += eq_i("an unrelated context does not select the variant",
+                      int(inLog.fg), int(u32(0x111111FF)));
+        ResolvedStyle inStatus = style_resolve(&t, "muted", ctx("status"), 14, 8);
+        fails += eq_i("the matching context selects it",
+                      int(inStatus.fg), int(u32(0x222222FF)));
+
+        // SUBSET, NOT EQUALITY. A one-name qualifier still matches a two-name
+        // active set, which is what lets `{status, modal}` pick up `muted@status`.
+        ResolvedStyle both = style_resolve(&t, "muted",
+                                           ctx2("modal", "status"), 14, 8);
+        fails += eq_i("a qualifier matches a SUPERSET of itself",
+                      int(both.fg), int(u32(0x222222FF)));
+    }
+
+    // --- specificity ---------------------------------------------------------
+    {
+        StyleTable t = StyleTable();
+        style_add(&t, fg_style("muted", 0x111111FF));
+        style_add(&t, qualified_fg("muted", "status", 0x222222FF));
+        Style two = fg_style("muted", 0x333333FF);
+        push(two.qualifiers, string("status"));
+        push(two.qualifiers, string("modal"));
+        style_add(&t, move(two));
+
+        // MORE QUALIFIERS WINS, regardless of the order they were declared in.
+        ResolvedStyle r = style_resolve(&t, "muted",
+                                        ctx2("modal", "status"), 14, 8);
+        fails += eq_i("more qualifiers beats fewer", int(r.fg), int(u32(0x333333FF)));
+
+        // Declaration order must NOT decide it. Same table, opposite order.
+        StyleTable t2 = StyleTable();
+        Style twoFirst = fg_style("muted", 0x333333FF);
+        push(twoFirst.qualifiers, string("status"));
+        push(twoFirst.qualifiers, string("modal"));
+        style_add(&t2, move(twoFirst));
+        style_add(&t2, qualified_fg("muted", "status", 0x222222FF));
+        style_add(&t2, fg_style("muted", 0x111111FF));
+        ResolvedStyle r2 = style_resolve(&t2, "muted",
+                                         ctx2("modal", "status"), 14, 8);
+        fails += eq_i("and declaration order does not change the answer",
+                      int(r2.fg), int(u32(0x333333FF)));
+    }
+
+    // --- the tie-break -------------------------------------------------------
+    {
+        // Two variants with ONE qualifier each, both active. The active list's
+        // ORDER decides, and that order is a precedence rule the kit already
+        // justifies where it builds it: a modal comes first.
+        StyleTable t = StyleTable();
+        style_add(&t, qualified_fg("muted", "status", 0x222222FF));
+        style_add(&t, qualified_fg("muted", "modal", 0x444444FF));
+
+        ResolvedStyle modalFirst = style_resolve(&t, "muted",
+                                                 ctx2("modal", "status"), 14, 8);
+        fails += eq_i("the earlier active context wins a tie",
+                      int(modalFirst.fg), int(u32(0x444444FF)));
+        // Flip the active order and the answer flips with it, which is what makes
+        // this the ACTIVE list's rule rather than the table's.
+        ResolvedStyle statusFirst = style_resolve(&t, "muted",
+                                                  ctx2("status", "modal"), 14, 8);
+        fails += eq_i("and flipping the active order flips the winner",
+                      int(statusFirst.fg), int(u32(0x222222FF)));
+    }
+
+    // --- the cascade ---------------------------------------------------------
+    {
+        // A qualified style OVERRIDES rather than REPLACES: saying only `fg` keeps
+        // everything else the general answer said. This is the property that makes
+        // overriding cheaper than restating, and it is the whole reason resolution
+        // merges instead of picking.
+        StyleTable t = StyleTable();
+        Style base = string("card");
+        style_put(&base, PropVal::Fg(u32(0x111111FF)));
+        style_put(&base, PropVal::Bg(u32(0x000000FF)));
+        style_put(&base, PropVal::Bold(true));
+        style_add(&t, move(base));
+
+        Style variant = string("card");
+        push(variant.qualifiers, string("modal"));
+        style_put(&variant, PropVal::Fg(u32(0x999999FF)));
+        style_add(&t, move(variant));
+
+        ResolvedStyle r = style_resolve(&t, "card", ctx("modal"), 14, 8);
+        fails += eq_i("the override wins where it speaks", int(r.fg), int(u32(0x999999FF)));
+        fails += eq_i("and inherits where it is silent", int(r.bg), int(u32(0x000000FF)));
+        fails += ok("including non-colour properties", r.bold);
+    }
+
+    // --- em resolves against the style's OWN size ----------------------------
+    {
+        // The property that let the nesting question dissolve: a style that sets
+        // its own size has its Em lengths measured against THAT, not against the
+        // root. Resolve size first, then everything else -- a total order.
+        StyleTable t = StyleTable();
+        Style s = string("heading");
+        // 2x the 10px root = 20px, then half of 20 rather than half of 10.
+        style_put(&s, PropVal::Size(Length::Rem(float(2.0))));
+        style_put(&s, PropVal::Padding(EdgeLengths::All(Length::Em(float(0.5)))));
+        style_add(&t, move(s));
+
+        ResolvedStyle r = style_resolve(&t, "heading", no_ctx(), 10, 8);
+        fails += eq_i("size resolves against the root", r.size, 20);
+        fails += eq_i("and em then resolves against that size, not the root",
+                      r.padding.top, 10);
+    }
+
+    // --- em on size is rejected ----------------------------------------------
+    {
+        Style ok_px = string("a");
+        style_put(&ok_px, PropVal::Size(Length::Px(14)));
+        fails += ok("px size is sound", len(style_check(&ok_px)) == size_t(0));
+
+        Style ok_rem = string("b");
+        style_put(&ok_rem, PropVal::Size(Length::Rem(float(1.5))));
+        fails += ok("rem size is sound", len(style_check(&ok_rem)) == size_t(0));
+
+        // CIRCULAR: it would mean 1.5x its own size. Reported rather than given a
+        // meaning, because a silent answer here is a wrong answer everywhere.
+        Style bad = string("c");
+        style_put(&bad, PropVal::Size(Length::Em(float(1.5))));
+        fails += ok("em size is rejected", len(style_check(&bad)) > size_t(0));
+
+        // And an Em elsewhere is fine, which is what makes the rule about `size`
+        // specifically rather than about the unit.
+        Style pad = string("d");
+        style_put(&pad, PropVal::Padding(EdgeLengths::All(Length::Em(float(0.5)))));
+        fails += ok("em is fine on a length that is not size",
+                    len(style_check(&pad)) == size_t(0));
+    }
+
+    // --- the root seed --------------------------------------------------------
+    //
+    // NOT INHERITANCE. Nothing walks an ancestor
+    // chain and no style can read its parent; the root is simply one named style
+    // that every other name STARTS from -- what a browser calls an initial value.
+    // Without it an unset `fg` resolves to 0, transparent black, which is
+    // indistinguishable from "this style did not say" because ResolvedStyle carries
+    // no `set` mask outward.
+    {
+        StyleTable t = StyleTable();
+        Style root = ROOT_STYLE;
+        style_put(&root, PropVal::Fg(u32(0xE0E4EEFF)));
+        style_put(&root, PropVal::Size(Length::Px(14)));
+        style_add(&t, move(root));
+        style_add(&t, fg_style("accent", 0x56C0D6FF));
+
+        ResolvedStyle acc = style_resolve(&t, "accent", no_ctx(), 16, 8);
+        fails += eq_i("a style's own property still wins over the root",
+                      int(acc.fg), int(u32(0x56C0D6FF)));
+        fails += eq_i("but a property it leaves unset comes from the root",
+                      acc.size, 14);
+
+        // A name the pack never defined is not NOTHING, it is the root. That is the
+        // whole difference between "no colour" and "the default colour", and every
+        // widget that does not style itself depends on which one it gets.
+        ResolvedStyle bare = style_resolve(&t, "undefined", no_ctx(), 16, 8);
+        fails += eq_i("an undefined name falls back to the root",
+                      int(bare.fg), int(u32(0xE0E4EEFF)));
+
+        // The root is subject to CONTEXT like any other name, which is what keeps it
+        // a style rather than a special record: `default@modal` re-grounds everything
+        // inside a modal in one line, instead of needing a second mechanism.
+        Style rootModal = ROOT_STYLE;
+        style_put(&rootModal, PropVal::Fg(u32(0x111111FF)));
+        push(rootModal.qualifiers, string("modal"));
+        style_add(&t, move(rootModal));
+        ResolvedStyle inModal = style_resolve(&t, "undefined",
+                                              ctx("modal"), 16, 8);
+        fails += eq_i("and the root itself can vary by context",
+                      int(inModal.fg), int(u32(0x111111FF)));
+
+        ResolvedStyle asRoot = style_resolve(&t, ROOT_STYLE, no_ctx(), 16, 8);
+        fails += eq_i("the root resolves to itself", int(asRoot.fg), int(u32(0xE0E4EEFF)));
+    }
+
+    // --- a name nobody defined, in a pack with no root ------------------------
+    {
+        StyleTable t = StyleTable();
+        style_add(&t, fg_style("muted", 0x111111FF));
+        // With no root style to seed from, an undefined name still yields a zeroed
+        // style rather than throwing. The LOUD failure belongs in the pack parser,
+        // where the pack text and the key are available to name in the message; a
+        // draw call has neither.
+        ResolvedStyle r = style_resolve(&t, "nonesuch", no_ctx(), 14, 8);
+        fails += eq_i("an unknown name with no root resolves to nothing set",
+                      int(r.fg), 0);
+    }
+
+    // --- cascade ORIGINS -----------------------------------------------------
+    //
+    // Origin is the OUTERMOST key, ahead of specificity. Each check below fixes one
+    // step of CSS's UA < user < author order, and the LOWER-specificity ones are the
+    // load-bearing half: they are the cases a specificity-only rule would pass for
+    // the wrong reason.
+    {
+        // A KIT style qualified by context versus a USER style with no qualifier.
+        // If specificity outranked origin, a user's `muted` would do nothing wherever
+        // the pack wrote `muted@status`. This is the falsifier: swap the comparison
+        // order in `_weaker` and only this check and its sibling below fail.
+        StyleTable t = StyleTable();
+        Style kitQ = fg_style("muted", 0x111111FF);
+        push(kitQ.qualifiers, string("status"));
+        kitQ.origin = Origin::Kit;
+        style_add(&t, move(kitQ));
+
+        Style userPlain = fg_style("muted", 0x222222FF);
+        userPlain.origin = Origin::User;
+        style_add(&t, move(userPlain));
+
+        ResolvedStyle inStatus = style_resolve(&t, "muted",
+                                              ctx("status"), 16, 8);
+        fails += eq_i("USER with no qualifier beats KIT with one",
+                      int(inStatus.fg), int(u32(0x222222FF)));
+
+        // And an APP style, still unqualified, takes it back -- the capability the
+        // kit had no way to express.
+        Style appPlain = fg_style("muted", 0x333333FF);
+        appPlain.origin = Origin::App;
+        style_add(&t, move(appPlain));
+        ResolvedStyle appWins = style_resolve(&t, "muted",
+                                             ctx("status"), 16, 8);
+        fails += eq_i("APP with no qualifier beats both",
+                      int(appWins.fg), int(u32(0x333333FF)));
+    }
+    {
+        // At EQUAL specificity the ranks line up the obvious way. Three origins, one
+        // name, no qualifiers: strongest wins regardless of table order, so this one
+        // adds them WEAKEST LAST to keep position from being what decides it.
+        StyleTable t = StyleTable();
+        Style app = fg_style("card", 0xAAAAAAFF);
+        app.origin = Origin::App;
+        style_add(&t, move(app));
+        Style user = fg_style("card", 0xBBBBBBFF);
+        user.origin = Origin::User;
+        style_add(&t, move(user));
+        Style kit = fg_style("card", 0xCCCCCCFF);
+        kit.origin = Origin::Kit;
+        style_add(&t, move(kit));
+
+        ResolvedStyle r = style_resolve(&t, "card", no_ctx(), 16, 8);
+        fails += eq_i("origin beats table position", int(r.fg), int(u32(0xAAAAAAFF)));
+    }
+    {
+        // WITHIN one origin nothing changed: a full tie still goes to the later
+        // entry, which is what keeps an appended override working. This is the check
+        // that would catch origin being made the ONLY key.
+        StyleTable t = StyleTable();
+        Style first = fg_style("pane", 0x010101FF);
+        first.origin = Origin::User;
+        style_add(&t, move(first));
+        Style second = fg_style("pane", 0x020202FF);
+        second.origin = Origin::User;
+        style_add(&t, move(second));
+
+        ResolvedStyle r = style_resolve(&t, "pane", no_ctx(), 16, 8);
+        fails += eq_i("a full tie still goes to the later entry",
+                      int(r.fg), int(u32(0x020202FF)));
+    }
+    {
+        // A style is KIT without being told. The baked pack predates origins and
+        // must not have needed editing, so the zero value has to be the right one.
+        Style s = string("anything");
+        fails += ok("a fresh style is Kit origin", s.origin == Origin::Kit);
+
+        // And the cascade still merges PROPERTY-WISE across origins -- a stronger
+        // origin overrides what it states and inherits the rest, which is what makes
+        // an origin an override rather than a replacement.
+        StyleTable t = StyleTable();
+        Style kit = fg_style("label", 0x444444FF);
+        style_put(&kit, PropVal::Bold(true));
+        kit.origin = Origin::Kit;
+        style_add(&t, move(kit));
+        Style user = fg_style("label", 0x555555FF);
+        user.origin = Origin::User;
+        style_add(&t, move(user));
+
+        ResolvedStyle r = style_resolve(&t, "label", no_ctx(), 16, 8);
+        fails += eq_i("a stronger origin overrides only what it states",
+                      int(r.fg), int(u32(0x555555FF)));
+        fails += eq_b("and inherits the rest", r.bold, true);
+    }
+    {
+        // `style_merge_over` STAMPS, overwriting whatever the source carried. A
+        // caller must not be able to smuggle a higher origin in through a table it
+        // built itself, and a pack parsed once must be adoptable at any origin.
+        StyleTable dst = StyleTable();
+        Style kit = fg_style("shell", 0x060606FF);
+        style_add(&dst, move(kit));
+
+        StyleTable src = StyleTable();
+        Style sneaky = fg_style("shell", 0x070707FF);
+        sneaky.origin = Origin::App;          // claims APP ...
+        style_add(&src, move(sneaky));
+        style_merge_over(&dst, &src, Origin::User);   // ... adopted as USER
+
+        fails += ok("merge stamps the origin it was given",
+                    dst.styles[1].origin == Origin::User);
+        ResolvedStyle r = style_resolve(&dst, "shell", no_ctx(), 16, 8);
+        fails += eq_i("and the stamped style still wins over KIT",
+                      int(r.fg), int(u32(0x070707FF)));
+    }
+
+    // --- the sparse property store ------------------------------------------
+    //
+    // A style holds only the properties it SETS, in a list kept ascending by
+    // `prop_index`, with a `bitset` saying which are present -- so presence is one bit
+    // test and the slot is one `rank`, and nothing scans. That makes the ORDERING an
+    // invariant rather than an incidental: a list out of step with the mask does not
+    // read as empty, it reads as some OTHER property's value, because the rank points
+    // at the wrong slot. These checks are about the store, not about any one property.
+    {
+        // Written OUT of index order, which is the case an append would get wrong.
+        // Axis is the last arm, Fg the first.
+        Style s = string("store");
+        style_put(&s, PropVal::Axis(AXIS_HORIZONTAL));
+        style_put(&s, PropVal::Fg(u32(0x111111FF)));
+        style_put(&s, PropVal::Gap(Length::Px(4)));
+        style_put(&s, PropVal::Bg(u32(0x222222FF)));
+
+        fails += eq_z("only what was set is stored", len(s.props), 4);
+        fails += eq_z("and the mask agrees", len(&s.set), 4);
+        fails += ok("the store invariant holds", len(style_check(&s)) == 0);
+
+        // Every entry's rank IS its slot, whatever order they arrived in.
+        bool ordered = true;
+        for 0..len(s.props) : i {
+            if (rank(&s.set, prop_index(&s.props[i])) != i) { ordered = false; }
+        }
+        fails += ok("every property's rank is its slot", ordered);
+
+        // Presence is answerable per property, which is the whole reason the mask is
+        // kept: "did this style say anything about bg" cannot be a sentinel, because
+        // a transparent bg is a legitimate answer.
+        PropVal fgP = PropVal::Fg(0);
+        PropVal boldP = PropVal::Bold(false);
+        fails += ok("a set property reads as present", style_has(&s, prop_index(&fgP)));
+        fails += ok("an unset one does not", !style_has(&s, prop_index(&boldP)));
+        fails += ok("and an unset one has no slot", style_at(&s, prop_index(&boldP)) ==@ null);
+
+        // REPLACING keeps the count, which is what makes `style_put` an override
+        // rather than an append -- the cascade merges many styles into one
+        // accumulator and each must land on top of the last.
+        style_put(&s, PropVal::Fg(u32(0x333333FF)));
+        fails += eq_z("replacing does not grow the list", len(s.props), 4);
+        PropVal* got = style_at(&s, prop_index(&fgP));
+        bool replaced = false;
+        if (got !=@ null) {
+            switch (*got) {
+                case PropVal::Fg(c): { replaced = c == u32(0x333333FF); }
+                default: { }
+            }
+        }
+        fails += ok("replacing overwrites in place", replaced);
+        fails += ok("and the invariant still holds", len(style_check(&s)) == 0);
+
+        // The LAST arm must fit the mask. `bitset<32>` is written as a literal
+        // because a value argument cannot be a named constant, so this is the check
+        // that catches a property added past the width, which would otherwise wrap
+        // SILENTLY into a bit that reads as "never set".
+        PropVal lastP = PropVal::Italic(true);
+        fails += ok("the last property fits the mask", prop_index(&lastP) < PROP_COUNT);
+
+        // CORRUPTION IS REPORTED, because the failure mode is silent otherwise. Only
+        // `style_put` may write the pair, so this reaches past it on purpose.
+        Style bad = string("bad");
+        style_put(&bad, PropVal::Fg(u32(1)));
+        add(&bad.set, prop_index(&boldP));     // a bit with no entry
+        fails += ok("a mask out of step with the list is reported",
+                    len(style_check(&bad)) > 0);
+    }
+
+    // --- merging leaves the SOURCE intact -----------------------------------
+    //
+    // The cascade merges a table entry into an accumulator, and that entry is merged
+    // again for every later resolve. A merge that consumed its source would degrade
+    // the table as it was read: the root seed would give everything to the first
+    // resolve and less to each one after, silently.
+    {
+        StyleTable t = StyleTable();
+        Style root = ROOT_STYLE;
+        style_put(&root, PropVal::Fg(u32(0xE0E4EEFF)));
+        style_put(&root, PropVal::Size(Length::Px(14)));
+        style_add(&t, move(root));
+
+        fails += eq_z("the root starts with two properties", len(t.styles[0].props), 2);
+        ResolvedStyle r1 = style_resolve(&t, "nothing", no_ctx(), 16, 8);
+        fails += eq_z("and still has two after one resolve", len(t.styles[0].props), 2);
+        ResolvedStyle r2 = style_resolve(&t, "nothing", no_ctx(), 16, 8);
+        fails += eq_z("and after a second", len(t.styles[0].props), 2);
+
+        // The values, not just the count: the same answer twice is the property that
+        // actually matters to a caller.
+        fails += eq_i("the seed resolves the same every time", int(r1.fg), int(r2.fg));
+        fails += eq_i("first resolve seeds fg", int(r1.fg), int(u32(0xE0E4EEFF)));
+        fails += eq_i("second resolve seeds fg too", int(r2.fg), int(u32(0xE0E4EEFF)));
+        fails += eq_i("and size survives as well", r2.size, 14);
+    }
+
+    // --- family ------------------------------------------------------------
+    //
+    // A span is monospaced or proportional because of the family its style resolves
+    // to. The resolver CARRIES the name (the surface maps family and size to a face),
+    // and it inherits like any other property: the root says "mono", and a style that
+    // sets "sans" overrides it for its own text only.
+    {
+        StyleTable t = StyleTable();
+        Style root = ROOT_STYLE;
+        style_put(&root, PropVal::Family(string("mono")));
+        style_add(&t, move(root));
+        Style prose = string("prose");
+        style_put(&prose, PropVal::Family(string("sans")));
+        style_add(&t, move(prose));
+        style_add(&t, fg_style("accent", 0x56C0D6FF));
+
+        ResolvedStyle p = style_resolve(&t, "prose", no_ctx(), 16, 8);
+        fails += eq_s("a style's own family wins", p.family, "sans");
+        ResolvedStyle a = style_resolve(&t, "accent", no_ctx(), 16, 8);
+        fails += eq_s("a style that names none inherits the root's", a.family, "mono");
+    }
+
+    if (fails == 0) { print("[ok]   ui_style"); }
+    return fails;
+}

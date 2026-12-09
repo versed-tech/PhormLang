@@ -1,0 +1,18 @@
+import string;
+
+struct Point {
+    int x;
+    int y;
+}
+
+function add(Point p) -> int {
+    return p.x + p.y;
+}
+
+function main() -> int {
+    Point p;
+    p.x = 1;
+    p.y = 2;
+    string s = "hi";
+    return add(p) + int(len(s));
+}

@@ -1,0 +1,60 @@
+import array;
+import string;
+
+// Benchmark: move semantics vs copy semantics
+//
+// Demonstrates that push(list, move(x)) avoids deep copying by
+// transferring ownership of the array's heap data directly.
+//
+// Usage: phorm bench/micro/bench_move.phorm
+
+function bench_copy(int n) -> double {
+    size_t t = timer_start();
+    string[][] list;
+    for 0..n: i {
+        string[] arr;
+        for 0..20: j {
+            push(arr, "a long string that exceeds the SSO buffer size limit!!");
+        }
+        push(list, arr);       // deep copy: allocates new array + copies 20 strings
+    }
+    return timer_elapsed_ms(t);
+}
+
+function bench_move(int n) -> double {
+    size_t t = timer_start();
+    string[][] list;
+    for 0..n: i {
+        string[] arr;
+        for 0..20: j {
+            push(arr, "a long string that exceeds the SSO buffer size limit!!");
+        }
+        push(list, move(arr)); // move: transfers thin pointer, zeros source — no deep copy
+    }
+    return timer_elapsed_ms(t);
+}
+
+function main() -> int {
+    int n = 5000;
+
+    // Warmup
+    bench_copy(100);
+    bench_move(100);
+
+    // Run benchmarks
+    double copy_ms = bench_copy(n);
+    double move_ms = bench_move(n);
+    double saved = copy_ms - move_ms;
+    double pct = (saved / copy_ms) * 100.0;
+
+    print(`Benchmark: push string[20] x {n}`);
+    print(`  Copy: {copy_ms} ms`);
+    print(`  Move: {move_ms} ms`);
+    print(`  Saved: {saved} ms ({pct}%)`);
+
+    // Kernel-only signals (each timer brackets only its push loop).
+    print(`BENCHRESULT bench_move.copy {copy_ms} ms`);
+    print(`BENCHRESULT bench_move.move {move_ms} ms`);
+
+    return 0;
+}

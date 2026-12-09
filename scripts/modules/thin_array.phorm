@@ -1,0 +1,100 @@
+// thin_array.phorm — ThinArray<T>: a dynamic array that is ONE POINTER.
+//
+// Length and capacity live in a 16-byte header in front of the elements, so the
+// handle is 8 bytes:
+//   [ptr - 16]: capacity (size_t)
+//   [ptr - 8]:  length   (size_t)
+//   [ptr + 0]:  first element
+//
+// `Array<T>` is { ptr, length, capacity } instead: faster wherever the length is
+// written, and its elements start on the allocator's alignment rather than 16
+// bytes into it. ThinArray is for the one place 8 bytes is the point: the heap
+// arm of a union packed next to an inline buffer -- `string` (16 bytes, 14-char
+// SSO) and `small_array`. A null `ptr` is the empty array; the block is allocated
+// on first growth.
+
+export struct<T> ThinArray {
+    using element_type = T;
+    T* ptr;
+};
+
+export function<T> len(const ThinArray<T> arr) -> size_t {
+    if (arr.ptr ==@ null) { return 0; }
+    return *size_t*(u8*(arr.ptr) -@ 8);
+}
+
+export function<T> capacity(const ThinArray<T> arr) -> size_t {
+    if (arr.ptr ==@ null) { return 0; }
+    return *size_t*(u8*(arr.ptr) -@ 16);
+}
+
+// Writes through the block, so `arr` must already have one.
+export function<T> _set_size(ThinArray<T> arr, size_t n) -> void {
+    *size_t*(u8*(arr.ptr) -@ 8) = n;
+}
+
+// Grow to hold at least `min_cap` elements; the added capacity is zero-filled
+// (zero bytes are the destruction-safe state of every owning type).
+export function<T> _grow(ThinArray<T> arr, size_t min_cap) -> void {
+    #assert(is_relocatable<T>(),
+            "ThinArray element type is PINNED (or contains a pinned value): growth reallocs, which would move it");
+    const size_t cur_cap = capacity(arr);
+    if (min_cap <= cur_cap) { return; }
+    size_t new_cap = cur_cap * 2;
+    if (new_cap < min_cap) { new_cap = min_cap; }
+    if (new_cap < 4) { new_cap = 4; }
+    const size_t sz = len(arr);
+    u8* old_block = null;
+    if (arr.ptr !=@ null) { old_block =@ u8*(arr.ptr) -@ 16; }
+    u8* new_block = realloc(old_block, 16 + new_cap * sizeof<T>());
+    memset(new_block +@ (16 + cur_cap * sizeof<T>()), 0, (new_cap - cur_cap) * sizeof<T>());
+    *size_t*(new_block) = new_cap;
+    *size_t*(new_block +@ 8) = sz;
+    arr.ptr =@ T*(new_block +@ 16);
+}
+
+export function<T> reserve(ThinArray<T> arr, size_t new_cap) -> size_t {
+    _grow(arr, new_cap);
+    return capacity(arr);
+}
+
+export function<T> begin(ThinArray<T> arr) -> T* { return arr.ptr; }
+export function<T> begin(const ThinArray<T> arr) -> const T* { return arr.ptr; }
+
+// Grow by one zeroed slot and return it.
+export function<T> push_empty(ThinArray<T>* arr) -> T* {
+    const size_t sz = len(*arr);
+    _grow(*arr, sz + 1);
+    _set_size(*arr, sz + 1);
+    return (*arr).ptr +@ sz;
+}
+
+// Copy constructor — deep copies the block, element-wise when T owns anything.
+function<T> ThinArray(const ThinArray<T>* src) -> ThinArray<T> {
+    ThinArray<T> result;
+    const size_t cap = capacity(*src);
+    if (cap == 0) { return result; }
+    const size_t sz = len(*src);
+    u8* block = alloc(16 + cap * sizeof<T>());
+    *size_t*(block) = cap;
+    *size_t*(block +@ 8) = sz;
+    result.ptr =@ T*(block +@ 16);
+    #if (has_copy_constructor<T>() || needs_cleanup<T>())
+    for 0..sz : i { *(result.ptr +@ i) = *(src.ptr +@ i); }
+    #else
+    memcpy(result.ptr, src.ptr, sz * sizeof<T>());
+    #endif
+    return result;
+}
+
+destructor<T> ThinArray<T> {
+    if (this.ptr !=@ null) {
+        #if (needs_cleanup<T>())
+        const size_t sz = len(*this);
+        for 0..sz : i { destroy(this.ptr +@ i); }
+        #endif
+        free(u8*(this.ptr) -@ 16);
+        // A repeat drop must be a null drop (see Array's destructor).
+        this.ptr =@ null;
+    }
+}

@@ -1,0 +1,120 @@
+// Self-test: try-unwrap `!` operator. `expr!` on a `Result<E,T>` extracts the ok
+// payload or returns the error early to the caller (the postfix `!` is defined in the result module for `Result<E,T>` only, so
+// this imports the real type rather than a local error/ok enum). Covers success
+// payload extraction, error propagation (single + through multiple frames),
+// multiple unwraps (all-succeed / first-fails / second-fails), string + void
+// success payloads, unwrap inside an if / a loop, chained pipeline calls,
+// immediate-return, and unwrap used within an expression.
+import result;
+import string;
+import testkit;
+
+using R  = Result<string, int>;
+using RS = Result<string, string>;
+
+// success
+function getValue() -> R { return R::ok(42); }
+function procSuccess() -> R { int x = getValue()!; return R::ok(x); }
+// success + computation
+function parseNum(string s) -> R { if (s == "42") { return R::ok(42); } return R::error("not 42"); }
+function procParse(string s) -> R { int x = parseNum(s)!; return R::ok(x + 1); }
+// error propagates
+function failFn() -> R { return R::error("failed"); }
+function procFail() -> R { int x = failFn()!; return R::ok(x + 100); }
+// through multiple frames
+function inr() -> R { return R::error("inner error"); }
+function mid() -> R { int x = inr()!; return R::ok(x + 1); }
+function outr() -> R { int y = mid()!; return R::ok(y + 10); }
+// multiple unwraps all succeed
+function getA() -> R { return R::ok(10); }
+function getB() -> R { return R::ok(20); }
+function getC() -> R { return R::ok(12); }
+function sumAll() -> R { int a = getA()!; int b = getB()!; int c = getC()!; return R::ok(a + b + c); }
+// first fails
+function getAf() -> R { return R::error("a failed"); }
+function sumFirst() -> R { int a = getAf()!; int b = getB()!; return R::ok(a + b); }
+// second fails
+function getBs() -> R { return R::error("b failed"); }
+function sumSecond() -> R { int a = getA()!; int b = getBs()!; return R::ok(a + b); }
+// string payload
+function getGreeting() -> RS { return RS::ok("hello"); }
+function procGreeting() -> RS { string s = getGreeting()!; return RS::ok(s); }
+// unwrap in statement position (discard the success payload, then continue).
+// The conphorm case used a void `ok` variant; std Result is always `ok(T)`, so
+// this uses `ok(0)` unwrapped as a bare statement -- same `!`-on-success path.
+function doAction() -> R { return R::ok(0); }
+function procVoidUnwrap() -> R { doAction()!; return R::ok(0); }
+// in if branch
+function getValB(bool succeed) -> R { if (succeed) { return R::ok(42); } return R::error("failed"); }
+function procIf(bool flag) -> R { if (flag) { int x = getValB(true)!; return R::ok(x); } return R::ok(0); }
+// in loop
+int g_counter = 0;
+function getNext() -> R { ++g_counter; if (g_counter <= 3) { return R::ok(g_counter * 10); } return R::error("done"); }
+function sumUntilError() -> R { int total = 0; while (true) { int x = getNext()!; total += x; } return R::ok(total); }
+// chained pipeline
+function step1() -> R { return R::ok(10); }
+function step2(int x) -> R { return R::ok(x + 10); }
+function step3(int x) -> R { return R::ok(x + 22); }
+function pipeline() -> R { int a = step1()!; int b = step2(a)!; int c = step3(b)!; return R::ok(c); }
+// immediate return
+function procImmediate() -> R { return R::ok(getValue()!); }
+// used in expression
+function getAe() -> R { return R::ok(20); }
+function getBe() -> R { return R::ok(22); }
+function computeExpr() -> R { int sum = getAe()! + getBe()!; return R::ok(sum); }
+
+function okv(R r) -> int { int v = -1; try_get(r.ok, &v); return v; }
+function errmsg(R r) -> string { string s = ""; try_get(r.error, &s); return s; }
+
+// Regression: `!` propagating an error ACROSS Result specializations, where the
+// source ok-payload is a struct with a destructor. `mk_err()` returns
+// Result<string, Cleaned> (error variant); `!` in cross_spec() must re-wrap the
+// error into Result<string, int> and drop the source Result. The source is the
+// error variant, so its drop must free the error string -- NOT run Cleaned's
+// destructor / drop Cleaned's fields on the uninitialized ok payload: that frees
+// a garbage string pointer (and, for a handle-freeing destructor like odbc's
+// DbState, crashes). Mirrors the odbc `open()!` connect-failure path.
+struct Cleaned { string label; int handle; }
+destructor Cleaned { }
+function mk_err() -> Result<string, Cleaned> {
+    return Result<string, Cleaned>::error(string("boom"));
+}
+function cross_spec() -> Result<string, int> {
+    Cleaned c = mk_err()!;   // error -> re-wrap into Result<string,int>, drop source
+    return Result<string, int>::ok(c.handle);
+}
+
+function main() -> int {
+    int fails = 0;
+    {
+        Result<string, int> r = cross_spec();
+        fails += eq_b("! propagates error across Result specializations",
+                      r.tag == Result<string, int>::error, true);
+        if (r.tag == Result<string, int>::error) {
+            fails += eq_s("! cross-spec error payload intact (no mis-drop)", r.error, "boom");
+        }
+    }
+
+    fails += eq_i("success returns payload", okv(procSuccess()), 42);
+    fails += eq_i("success with computation", okv(procParse("42")), 43);
+    fails += eq_s("error propagates to caller", errmsg(procFail()), "failed");
+    fails += eq_s("error propagates through multiple frames", errmsg(outr()), "inner error");
+    fails += eq_i("multiple unwraps all succeed", okv(sumAll()), 42);
+    fails += eq_s("first unwrap fails", errmsg(sumFirst()), "a failed");
+    fails += eq_s("second unwrap fails", errmsg(sumSecond()), "b failed");
+
+    RS sr = procGreeting();
+    string sv = "";
+    fails += ok("string payload on success", try_get(sr.ok, &sv) && sv == "hello");
+
+    R vr = procVoidUnwrap();
+    fails += ok("unwrap in statement position (discard success)", vr.tag == R::ok);
+
+    fails += eq_i("unwrap in if branch that succeeds", okv(procIf(true)), 42);
+    fails += eq_s("unwrap in loop (error breaks out)", errmsg(sumUntilError()), "done");
+    fails += eq_i("chained pipeline calls", okv(pipeline()), 42);
+    fails += eq_i("immediate return after unwrap", okv(procImmediate()), 42);
+    fails += eq_i("unwrap used in expression", okv(computeExpr()), 42);
+
+    return fails;
+}

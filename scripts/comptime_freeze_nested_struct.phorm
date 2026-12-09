@@ -1,0 +1,42 @@
+// Spec repro -- comptime value materialization.
+// Acceptance: a RAII-sound user struct with nested owned heap fields
+// (string + int[]) freezes/thaws correctly, the compiler never
+// inspecting its layout (all work via the type's own copy ctor).
+// Expected: exit 0.
+import array;
+import string;
+
+struct Inner {
+    string name;
+    int[]  nums;
+}
+
+struct Outer {
+    Inner  inner;
+    string tag;
+}
+
+function build() -> Outer {
+    Inner i;                                  // default-constructed fields
+    i.name = "inner-name-long-enough-to-be-heap-allocated";
+    push(i.nums, 10);
+    push(i.nums, 20);
+    push(i.nums, 30);
+
+    Outer o;
+    o.inner = i;
+    o.tag   = "outer-tag-also-a-heap-allocated-string-value";
+    return o;
+}
+
+Outer G = #run { return build(); };
+
+function main() -> int {
+    if (G.inner.name != "inner-name-long-enough-to-be-heap-allocated") return 1;
+    if (len(G.inner.nums) != 3)                                return 2;
+    if (G.inner.nums[0] != 10)                                         return 3;
+    if (G.inner.nums[2] != 30)                                         return 4;
+    if (G.tag != "outer-tag-also-a-heap-allocated-string-value")       return 5;
+    print("comptime_freeze_nested_struct ok");
+    return 0;
+}

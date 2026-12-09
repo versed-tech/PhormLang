@@ -1,0 +1,143 @@
+// converting_return_selftest.phorm -- a return whose value converts to the return type through a
+// constructor (`return name;` with a `char* name`, the function returning a type made from one)
+// builds a temporary of the return type, and that temporary IS the returned value: it is handed
+// to the caller, never destroyed in the callee. The return took the expression's kind first: a
+// name the body does not own (a parameter, `char*`) went down the borrowed-lvalue path, which
+// deep-copies the value and returns the copy, while the conversion's temporary was left to the
+// callee's cleanup. So the destructor ran once inside the callee and again in the caller (an
+// RAII timing zone closed the moment it was opened). A converting LITERAL was right all along:
+// it is not a name.
+import string;
+import testkit;
+
+int g_drops = 0;
+
+// Register-sized: returned in RAX.
+struct Small {
+    i64 v;
+};
+
+function Small(char* s) -> Small {
+    Small t;
+    t.v = i64(strlen(s));
+    return t;
+}
+
+function Small(int k) -> Small {
+    Small t;
+    t.v = k + 100;
+    return t;
+}
+
+destructor Small { ++g_drops; }
+
+// Larger than a register: returned through the caller's hidden pointer.
+struct Big {
+    i64 a;
+    i64 b;
+    i64 c;
+};
+
+function Big(char* s) -> Big {
+    Big t;
+    t.a = i64(strlen(s));
+    t.b = 2;
+    t.c = 3;
+    return t;
+}
+
+destructor Big { ++g_drops; }
+
+struct Named {
+    char* name;
+};
+
+struct Row {
+    int key;
+    char* name;
+};
+
+const Row<2> ROWS = [Row{1, "one"}, Row{2, "three"}];
+
+function small_from_param(char* name) -> Small { return name; }
+function small_from_int_param(int k) -> Small { return k; }
+function small_from_local() -> Small {
+    char* name = "four";
+    return name;
+}
+function small_from_field(const Named* n) -> Small { return n.name; }
+function small_from_loop(int key) -> Small {
+    for ROWS : r { if (r.key == key) { return r.name; } }
+    return "";
+}
+function small_from_literal() -> Small { return "seven"; }
+
+function big_from_param(char* name) -> Big { return name; }
+function big_from_loop(int key) -> Big {
+    for ROWS : r { if (r.key == key) { return r.name; } }
+    return "";
+}
+
+// Each case: the destructor has not run while the value is in scope, and runs once when it leaves.
+function main() -> int {
+    expect_checks(23);
+    int fails = 0;
+    g_drops = 0;
+    {
+        Small s = small_from_param("abc");
+        fails += eq_i("a converted char* parameter: not destroyed in the callee", g_drops, 0);
+        fails += eq_i("a converted char* parameter: its value", int(s.v), 3);
+    }
+    fails += eq_i("a converted char* parameter: destroyed once", g_drops, 1);
+    g_drops = 0;
+    {
+        Small s = small_from_int_param(5);
+        fails += eq_i("a converted int parameter: not destroyed in the callee", g_drops, 0);
+        fails += eq_i("a converted int parameter: its value", int(s.v), 105);
+    }
+    fails += eq_i("a converted int parameter: destroyed once", g_drops, 1);
+    g_drops = 0;
+    {
+        Small s = small_from_local();
+        fails += eq_i("a converted local: not destroyed in the callee", g_drops, 0);
+        fails += eq_i("a converted local: its value", int(s.v), 4);
+    }
+    fails += eq_i("a converted local: destroyed once", g_drops, 1);
+    g_drops = 0;
+    {
+        Named n;
+        n.name =@ "fives";
+        Small s = small_from_field(&n);
+        fails += eq_i("a converted field: not destroyed in the callee", g_drops, 0);
+        fails += eq_i("a converted field: its value", int(s.v), 5);
+    }
+    fails += eq_i("a converted field: destroyed once", g_drops, 1);
+    g_drops = 0;
+    {
+        Small s = small_from_loop(2);
+        fails += eq_i("converted in a loop: not destroyed in the callee", g_drops, 0);
+        fails += eq_i("converted in a loop: its value", int(s.v), 5);
+    }
+    fails += eq_i("converted in a loop: destroyed once", g_drops, 1);
+    g_drops = 0;
+    {
+        Small s = small_from_literal();
+        fails += eq_i("a converted literal: not destroyed in the callee", g_drops, 0);
+    }
+    fails += eq_i("a converted literal: destroyed once", g_drops, 1);
+    g_drops = 0;
+    {
+        Big b = big_from_param("abcdef");
+        fails += eq_i("a large converted parameter: not destroyed in the callee", g_drops, 0);
+        fails += eq_i("a large converted parameter: its value", int(b.a + b.b + b.c), 11);
+    }
+    fails += eq_i("a large converted parameter: destroyed once", g_drops, 1);
+    g_drops = 0;
+    {
+        Big b = big_from_loop(1);
+        fails += eq_i("a large value converted in a loop: not destroyed in the callee", g_drops, 0);
+        fails += eq_i("a large value converted in a loop: its value", int(b.a), 3);
+    }
+    fails += eq_i("a large value converted in a loop: destroyed once", g_drops, 1);
+    return fails;
+}

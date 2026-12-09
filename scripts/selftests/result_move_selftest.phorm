@@ -1,0 +1,467 @@
+// A local returned as a variant's payload (`return Result<E, T>::ok(v)`) MOVES into it, as
+// returning it bare does (reference ch07: "Returning a local moves it").
+//
+// A value that owns heap memory counts its copies. The shapes that must still copy are
+// checked as well: a by-value parameter (a borrow: the caller's variable must survive), a
+// global, a const local, and a variant built outside a return.
+import string;
+import result;
+import testkit;
+
+int g_copies = 0;
+struct Counted { int* p; }
+function new_int(int v) -> int* {
+    int* p = alloc(8);
+    *p = v;
+    return p;
+}
+function Counted(int v) -> Counted { Counted c; c.p =@ new_int(v); return c; }
+function Counted(const Counted* src) -> Counted { ++g_copies; Counted c; c.p =@ new_int(*src.p); return c; }
+destructor Counted { free(this.p); }
+
+enum Box { empty, full(Counted) };
+
+Counted g_global = Counted(7);
+
+function ok_local() -> Result<string, Counted> {
+    Counted c = 1;
+    return Result<string, Counted>::ok(c);
+}
+function box_local() -> Box {
+    Counted c = 2;
+    return Box::full(c);
+}
+function<T> generic_local(int v) -> Result<string, T> {
+    T t = T(v);
+    return Result<string, T>::ok(t);
+}
+function branchy(bool first) -> Result<string, Counted> {
+    Counted a = 3;
+    if (first) { return Result<string, Counted>::ok(a); }
+    *a.p = 4;
+    return Result<string, Counted>::ok(a);
+}
+// A loop body that always returns moves its payload only on that return: the local is still
+// there after the loop (it was "Use of moved variable" at the second return).
+function loopy(int n) -> Result<string, Counted> {
+    Counted a = 5;
+    for 0..n : i {
+        *a.p = 10 + i;
+        return Result<string, Counted>::ok(a);
+    }
+    return Result<string, Counted>::ok(a);
+}
+function loopy_each(const int[] xs) -> Result<string, Counted> {
+    Counted a = 5;
+    for xs : x {
+        *a.p = *x;
+        return Result<string, Counted>::ok(a);
+    }
+    return Result<string, Counted>::ok(a);
+}
+// The same with a `continue` before the return: the return's own move reaches no later code.
+function loopy_skip(const int[] xs) -> Result<string, Counted> {
+    Counted a = 5;
+    for xs : x {
+        if (*x < 0) {
+            continue;
+        }
+        *a.p = *x;
+        return Result<string, Counted>::ok(a);
+    }
+    return Result<string, Counted>::ok(a);
+}
+function ok_param(Counted c) -> Result<string, Counted> {
+    return Result<string, Counted>::ok(c);
+}
+function ok_global() -> Result<string, Counted> {
+    return Result<string, Counted>::ok(g_global);
+}
+function ok_const_local() -> Result<string, Counted> {
+    const Counted c = 5;
+    return Result<string, Counted>::ok(c);
+}
+function value_of(Result<string, Counted>* r) -> int {
+    return r.tag == Result<string, Counted>::ok ? *r.ok.p : -1;
+}
+
+// `!` and returned fields. A returned field MOVES only out of storage that dies at the
+// return and is the returning body's own: a local, or `!`'s operand when it is a temporary.
+// Out of anything else -- a named Result `!` is applied to, a field reached through a
+// pointer, a const local -- it is COPIED, and the source keeps its value. `Wide` is the
+// same counter at 16 bytes, which is returned through memory rather than a register.
+struct Wide { int* p; int pad; }
+function Wide(int v) -> Wide { Wide w; w.p =@ new_int(v); return w; }
+function Wide(const Wide* src) -> Wide { ++g_copies; Wide w; w.p =@ new_int(*src.p); return w; }
+destructor Wide { free(this.p); }
+
+struct Pair { Counted c; Wide w; }
+struct Guarded { Counted c; }
+int g_guard_saw = 0;
+destructor Guarded { g_guard_saw = this.c.p ==@ null ? -1 : *this.c.p; }
+
+function make_counted(int v) -> Result<string, Counted> { return Result<string, Counted>::ok(Counted(v)); }
+function make_wide(int v) -> Result<string, Wide> { return Result<string, Wide>::ok(Wide(v)); }
+function pair_of(int v) -> Pair {
+    Pair p;
+    p.c = v;
+    p.w = v + 1;
+    return p;
+}
+
+function bang_temp_counted() -> Result<string, int> {
+    Counted c = make_counted(11)!;
+    return Result<string, int>::ok(*c.p);
+}
+function bang_temp_wide() -> Result<string, int> {
+    Wide w = make_wide(12)!;
+    return Result<string, int>::ok(*w.p);
+}
+function bang_named_counted() -> Result<string, int> {
+    Result<string, Counted> r = make_counted(13);
+    Counted a = r!;
+    Counted b = r!;
+    return Result<string, int>::ok(*a.p + *b.p + (r.ok.p ==@ null ? 0 : *r.ok.p));
+}
+function bang_named_wide() -> Result<string, int> {
+    Result<string, Wide> r = make_wide(14);
+    Wide a = r!;
+    Wide b = r!;
+    return Result<string, int>::ok(*a.p + *b.p + (r.ok.p ==@ null ? 0 : *r.ok.p));
+}
+function field_of_local_counted(int v) -> Counted {
+    Pair p = pair_of(v);
+    return p.c;
+}
+function field_of_local_wide(int v) -> Wide {
+    Pair p = pair_of(v);
+    return p.w;
+}
+function field_through_pointer(Pair* p) -> Counted { return p.c; }
+#inline function field_through_pointer_inline(Pair* p) -> Counted { return p.c; }
+function field_of_const_local(int v) -> Wide {
+    const Pair p = pair_of(v);
+    return p.w;
+}
+function field_of_guarded(int v) -> Counted {
+    Guarded g;
+    g.c = v;
+    return g.c;
+}
+
+// A switch case's payload binding is a PART of the subject: returned whole or by a field,
+// it is copied, and a subject the caller owns keeps its payload.
+function case_whole(Result<string, Counted> r) -> Counted {
+    switch (r) {
+        case Result<string, Counted>::ok(x): return x;
+        case Result<string, Counted>::error(e): return -1;
+    }
+    return -2;
+}
+function case_field(Result<string, Pair> r) -> Counted {
+    switch (r) {
+        case Result<string, Pair>::ok(p): return p.c;
+        case Result<string, Pair>::error(e): return -1;
+    }
+    return -2;
+}
+
+// An 8-byte struct holding the counter: a field move through the register return.
+struct Wrap { Counted c; }
+function field_of_wrap(int v) -> Counted {
+    Wrap w;
+    w.c = v;
+    return w.c;
+}
+
+// A type with its own move constructor: a move runs it, a copy runs the copy ctor.
+int g_moves = 0;
+struct Moved { int* p; int pad; }
+function Moved(int v) -> Moved { Moved m; m.p =@ new_int(v); return m; }
+function Moved(const Moved* src) -> Moved { ++g_copies; Moved m; m.p =@ new_int(*src.p); return m; }
+function Moved(Moved&& src) -> Moved { ++g_moves; Moved m; m.p =@ src.p; src.p =@ null; return m; }
+destructor Moved { if (this.p !=@ null) { free(this.p); } }
+struct HoldsMoved { Moved m; }
+function field_of_moved(int v) -> Moved {
+    HoldsMoved h;
+    h.m = v;
+    return h.m;
+}
+function make_moved(int v) -> Result<string, Moved> { return Result<string, Moved>::ok(Moved(v)); }
+
+// Moving OUT of a case binding empties the subject's payload, so the subject's drop and the
+// destination's do not both free it. The binding was a register copy of an 8-byte payload, the
+// move emptied only the copy, and the buffer was freed twice.
+function case_move_temp(int v) -> int {
+    Moved out;
+    switch (make_moved(v)) {
+        case Result<string, Moved>::ok(m): out = move(m);
+        case Result<string, Moved>::error(e): return -1;
+    }
+    return *out.p;
+}
+function case_move_named(int v) -> int {
+    Result<string, Moved> r = make_moved(v);
+    switch (r) {
+        case Result<string, Moved>::ok(m):
+            Moved out = move(m);
+            return *out.p + (r.ok.p ==@ null ? 0 : 1000);
+        case Result<string, Moved>::error(e): return -1;
+    }
+    return -2;
+}
+
+// A payload-less variant of a payload enum labels a case as a value: `Box::empty()`.
+function box_label(Box b) -> int {
+    switch (b) {
+        case Box::empty(): return 0;
+        case Box::full(c): return *c.p;
+    }
+    return -1;
+}
+function bang_temp_moved() -> Result<string, int> {
+    Moved m = make_moved(70)!;
+    return Result<string, int>::ok(*m.p);
+}
+
+// A payload that cannot be copied leaves a Result only by a move: `!` on a temporary, or
+// `move(r)!` on a named one (`r!` does not compile).
+struct Sole { int* p; }
+function Sole(Sole* src) -> Sole = delete;
+function Sole(int v) -> Sole { Sole s; s.p =@ new_int(v); return s; }
+destructor Sole { free(this.p); }
+function make_sole(int v) -> Result<string, Sole> { return Result<string, Sole>::ok(Sole(v)); }
+function sole_moved_out() -> Result<string, int> {
+    Result<string, Sole> r = make_sole(130);
+    Sole s = move(r)!;
+    Sole t = make_sole(140)!;
+    return Result<string, int>::ok(*s.p + *t.p);
+}
+
+// `!` propagating an ERROR: out of a temporary the error payload moves to the caller's
+// Result; out of a named Result it is copied, and the named one keeps it.
+function err_counted(int v) -> Result<Counted, int> { return Result<Counted, int>::error(Counted(v)); }
+function propagate_temp_err() -> Result<Counted, int> {
+    const int v = err_counted(150)!;
+    return Result<Counted, int>::ok(v);
+}
+function propagate_named_err() -> Result<Counted, int> {
+    Result<Counted, int> named = err_counted(160);
+    const int v = named!;
+    return Result<Counted, int>::ok(v);
+}
+
+// An owned temporary assigned to a field moves in, as one assigned to a variable does.
+function assign_temp_to_field(int v) -> int {
+    Pair p;
+    p.c = v;
+    return *p.c.p;
+}
+
+function main() -> int {
+    int fails = 0;
+    const u64 live_before = alloc_live_count();
+    {
+        g_copies = 0;
+        Result<string, Counted> r = ok_local();
+        fails += eq_i("return Result::ok(local) copies nothing", g_copies, 0);
+        fails += eq_i("... and the payload arrives", value_of(&r), 1);
+    }
+    {
+        g_copies = 0;
+        Box b = box_local();
+        fails += eq_i("return Box::full(local) copies nothing", g_copies, 0);
+        fails += eq_i("... and the payload arrives", b.tag == Box::full ? *b.full.p : -1, 2);
+    }
+    {
+        g_copies = 0;
+        Result<string, Counted> r = generic_local<Counted>(6);
+        fails += eq_i("a generic function's returned local copies nothing", g_copies, 0);
+        fails += eq_i("... and the payload arrives", value_of(&r), 6);
+    }
+    {
+        g_copies = 0;
+        Result<string, Counted> r1 = branchy(true);
+        Result<string, Counted> r2 = branchy(false);
+        fails += eq_i("both returns of a branch copy nothing", g_copies, 0);
+        fails += eq_i("... the first return's payload", value_of(&r1), 3);
+        fails += eq_i("... the second return's payload", value_of(&r2), 4);
+    }
+    {
+        g_copies = 0;
+        Result<string, Counted> r1 = loopy(1);
+        Result<string, Counted> r2 = loopy(0);
+        Result<string, Counted> r3 = loopy_each([7]);
+        int[] none;
+        Result<string, Counted> r4 = loopy_each(none);
+        fails += eq_i("a loop body that always returns, and the return after it, copy nothing", g_copies, 0);
+        fails += eq_i("... the body's return", value_of(&r1), 10);
+        fails += eq_i("... the return after a loop that ran no time", value_of(&r2), 5);
+        fails += eq_i("... the for-each body's return", value_of(&r3), 7);
+        fails += eq_i("... after an empty for-each", value_of(&r4), 5);
+        Result<string, Counted> r5 = loopy_skip([-1, 8]);
+        Result<string, Counted> r6 = loopy_skip([-1]);
+        fails += eq_i("a body continuing past some elements, its return and the one after it copy nothing", g_copies, 0);
+        fails += eq_i("... the body's return after a continue", value_of(&r5), 8);
+        fails += eq_i("... the return after the loop", value_of(&r6), 5);
+    }
+    {
+        Counted mine = 8;
+        g_copies = 0;
+        Result<string, Counted> r = ok_param(mine);
+        fails += eq_i("a by-value parameter is copied (it is the caller's)", g_copies, 1);
+        fails += eq_i("... and the caller's value survives", *mine.p, 8);
+        fails += eq_i("... and the copy arrives", value_of(&r), 8);
+    }
+    {
+        g_copies = 0;
+        Result<string, Counted> r = ok_global();
+        fails += eq_i("a global is copied", g_copies, 1);
+        fails += eq_i("... and the global survives", *g_global.p, 7);
+        fails += eq_i("... and the copy arrives", value_of(&r), 7);
+    }
+    {
+        g_copies = 0;
+        Result<string, Counted> r = ok_const_local();
+        fails += eq_i("a const local is copied", g_copies, 1);
+        fails += eq_i("... and the copy arrives", value_of(&r), 5);
+    }
+    {
+        Counted kept = 9;
+        g_copies = 0;
+        Result<string, Counted> r = Result<string, Counted>::ok(kept);
+        fails += eq_i("a variant built outside a return copies", g_copies, 1);
+        fails += eq_i("... and the local survives", *kept.p, 9);
+        fails += eq_i("... and the copy arrives", value_of(&r), 9);
+    }
+    {
+        g_copies = 0;
+        Result<string, int> r = bang_temp_counted();
+        fails += eq_i("x = temporary! copies nothing (8 bytes)", g_copies, 0);
+        fails += eq_i("... and the payload arrives", r.ok, 11);
+    }
+    {
+        g_copies = 0;
+        Result<string, int> r = bang_temp_wide();
+        fails += eq_i("x = temporary! copies nothing (16 bytes)", g_copies, 0);
+        fails += eq_i("... and the payload arrives", r.ok, 12);
+    }
+    {
+        g_copies = 0;
+        Result<string, int> r = bang_named_counted();
+        fails += eq_i("named! twice copies twice (8 bytes)", g_copies, 2);
+        fails += eq_i("... and both and the named Result have the payload", r.ok, 39);
+    }
+    {
+        g_copies = 0;
+        Result<string, int> r = bang_named_wide();
+        fails += eq_i("named! twice copies twice (16 bytes)", g_copies, 2);
+        fails += eq_i("... and both and the named Result have the payload", r.ok, 42);
+    }
+    {
+        g_copies = 0;
+        Counted c = field_of_local_counted(20);
+        Wide w = field_of_local_wide(30);
+        fails += eq_i("return local.field copies nothing", g_copies, 0);
+        fails += eq_i("... the 8-byte field arrives", *c.p, 20);
+        fails += eq_i("... the 16-byte field arrives", *w.p, 31);
+    }
+    {
+        Pair mine = pair_of(40);
+        g_copies = 0;
+        Counted a = field_through_pointer(&mine);
+        Counted b = field_through_pointer_inline(&mine);
+        fails += eq_i("a field through a pointer is copied, inlined or not", g_copies, 2);
+        fails += eq_i("... and the caller's object keeps it", mine.c.p ==@ null ? -1 : *mine.c.p, 40);
+        fails += eq_i("... and the copies arrive", *a.p + *b.p, 80);
+    }
+    {
+        g_copies = 0;
+        Wide w = field_of_const_local(50);
+        fails += eq_i("a const local's field is copied", g_copies, 1);
+        fails += eq_i("... and the copy arrives", *w.p, 51);
+    }
+    {
+        g_copies = 0;
+        g_guard_saw = 0;
+        Counted c = field_of_guarded(60);
+        fails += eq_i("a field of a struct with a destructor is copied", g_copies, 1);
+        fails += eq_i("... its destructor sees the field", g_guard_saw, 60);
+        fails += eq_i("... and the copy arrives", *c.p, 60);
+    }
+    {
+        Result<string, Counted> a = Result<string, Counted>::ok(Counted(80));
+        g_copies = 0;
+        Counted x = case_whole(a);
+        fails += eq_i("return of a case binding copies", g_copies, 1);
+        fails += eq_i("... and the subject keeps its payload", a.ok.p ==@ null ? -1 : *a.ok.p, 80);
+        fails += eq_i("... in a buffer of its own", x.p ==@ a.ok.p ? 1 : 0, 0);
+    }
+    {
+        Pair pr = pair_of(90);
+        Result<string, Pair> b = Result<string, Pair>::ok(pr);
+        g_copies = 0;
+        Counted f = case_field(b);
+        fails += eq_i("return of a case binding's field copies", g_copies, 1);
+        fails += eq_i("... and the subject keeps it", b.ok.c.p ==@ null ? -1 : *b.ok.c.p, 90);
+        fails += eq_i("... and the copy arrives", *f.p, 90);
+    }
+    {
+        g_copies = 0;
+        Counted c = field_of_wrap(100);
+        fails += eq_i("return local.field copies nothing (an 8-byte struct)", g_copies, 0);
+        fails += eq_i("... and the field arrives", *c.p, 100);
+    }
+    {
+        g_copies = 0;
+        g_moves = 0;
+        Moved m = field_of_moved(110);
+        fails += eq_i("a field move runs the move constructor", g_moves, 1);
+        fails += eq_i("... and no copy", g_copies, 0);
+        fails += eq_i("... and the field arrives", *m.p, 110);
+    }
+    {
+        g_copies = 0;
+        g_moves = 0;
+        Result<string, int> r = bang_temp_moved();
+        fails += eq_i("x = temporary! runs the move constructor, not the copy", g_copies, 0);
+        fails += eq_i("... and the payload arrives", r.ok, 70);
+    }
+    {
+        g_copies = 0;
+        Result<Counted, int> r = propagate_temp_err();
+        fails += eq_i("temporary! propagating an error copies nothing", g_copies, 0);
+        fails += eq_i("... and the error arrives", r.tag == Result<Counted, int>::error ? *r.error.p : -1, 150);
+    }
+    {
+        g_copies = 0;
+        Result<Counted, int> r = propagate_named_err();
+        fails += eq_i("named! propagating an error copies it", g_copies, 1);
+        fails += eq_i("... and the copy arrives", r.tag == Result<Counted, int>::error ? *r.error.p : -1, 160);
+    }
+    {
+        g_copies = 0;
+        g_moves = 0;
+        fails += eq_i("move out of a case binding (temporary subject)", case_move_temp(170), 170);
+        fails += eq_i("move out of a case binding (named subject), which it empties", case_move_named(180), 180);
+        fails += eq_i("... and copies nothing", g_copies, 0);
+    }
+    {
+        Box e = Box::empty();
+        Box f = Box::full(Counted(190));
+        fails += eq_i("a payload-less variant labels a payload enum's switch", box_label(e), 0);
+        fails += eq_i("... and the payload case still binds", box_label(f), 190);
+    }
+    {
+        Result<string, int> r = sole_moved_out();
+        fails += eq_i("move(r)! and temporary! hand over a payload that cannot be copied", r.ok, 270);
+    }
+    {
+        g_copies = 0;
+        const int v = assign_temp_to_field(120);
+        fails += eq_i("field = T(...) copies nothing", g_copies, 0);
+        fails += eq_i("... and the value arrives", v, 120);
+    }
+    fails += eq_z("nothing leaks", size_t(alloc_live_count() - live_before), 0);
+    return fails;
+}

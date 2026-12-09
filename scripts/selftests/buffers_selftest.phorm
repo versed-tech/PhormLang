@@ -1,0 +1,324 @@
+// Self-test: buffers (T<N> fixed-size stack arrays). In conphorm (test_buffers.cpp):
+// the two [noinit] REJECT cases (assert `= noinit` fails to COMPILE for a type
+// that needs cleanup) and the three `#ifdef _DEBUG` bounds-check cases (assert
+// an OOB index THROWS). Everything here is runtime behavior: zero-init, noinit,
+// literal/partial init, element assign, len/empty, for-each (value/index/typed),
+// by-value param copy semantics, computed index, bool/char/string buffers,
+// scope-exit + loop create/destroy, return/reassign/copy independence, nested
+// 2D buffers, compound assign, find/contains/begin/end/back/clone intrinsics,
+// and buffer-literal inference.
+import memory;   // for clone() (an exported fn, not a buffer built-in)
+import string;
+import testkit;
+
+struct NP  { int x; int y; };          // for the noinit-struct path
+struct BufBox { int<2> b; int tag; };  // a buffer-typed FIELD, for the member-assign path
+
+// A container with a USER operator[] returning a pointer, which is a different
+// lowering from indexing an Array or a buffer directly, and the one that was
+// wrong.
+struct BufHolder { int<2> slot; };
+operator [] (BufHolder* h, int i) -> int<2>* { return &h.slot; }
+
+struct BufHolder4 { char<4> slot; };
+operator [] (BufHolder4* h, int i) -> char<4>* { return &h.slot; }
+enum   NC : u8 { Red, Green, Blue };   // for the noinit-enum path
+
+function sum3(int<3> buf) -> int { return buf[0] + buf[1] + buf[2]; }
+function modify(int<3> buf) -> int { buf[0] = 999; return buf[0]; }
+function make_buf() -> int<3> { int<3> buf = [10, 20, 30]; return buf; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- zero-init ---
+    int<3> zi;
+    fails += eq_i("int buffer zero-init", zi[0] + zi[1] + zi[2], 0);
+    double<3> dzi;
+    fails += eq_i("double buffer zero-init", int(dzi[0] + dzi[1] + dzi[2]), 0);
+
+    // --- noinit (skips zero fill; fully assigned before read) ---
+    int<8> w = noinit;
+    for 0..8: i { w[i] = int(i * i); }
+    int ws = 0;
+    for 0..8: i { ws += w[i]; }
+    fails += eq_i("noinit buffer fully written reads back", ws, 140);
+    NP np = noinit; np.x = 10; np.y = 32;
+    fails += eq_i("noinit plain struct assigned reads back", np.x + np.y, 42);
+    NC nc = noinit; nc = NC::Blue;
+    fails += eq_i("noinit plain enum assigned before read", nc == NC::Blue ? 7 : 0, 7);
+
+    // --- literal / partial init ---
+    int<5> fi = [10, 20, 30, 40, 50];
+    fails += eq_i("full init index", fi[2], 30);
+    int<5> pi = [1, 2];
+    fails += eq_i("partial init zeros rest", pi[0] + pi[1] + pi[2] + pi[3] + pi[4], 3);
+    double<3> ddi = [1.5, 2.5, 3.0];
+    fails += eq_i("double buffer init", int(ddi[0] + ddi[1] + ddi[2]), 7);
+    float<4> ffi = [1.0f, 2.0f, 3.0f, 4.0f];
+    fails += eq_i("float buffer init", int(ffi[0] + ffi[3]), 5);
+
+    // --- element assign / overwrite ---
+    int<3> ea; ea[0] = 42; ea[1] = 10; ea[2] = 5;
+    fails += eq_i("element assignment", ea[0] + ea[1] + ea[2], 57);
+    int<3> ov = [1, 2, 3]; ov[1] = 99;
+    fails += eq_i("overwrite element", ov[0] + ov[1] + ov[2], 103);
+    int<3> ce = [10, 20, 30]; ce[1] += 5;
+    fails += eq_i("compound assign on element", ce[1], 25);
+
+    // --- len / empty ---
+    int<7> le;
+    fails += eq_z("len intrinsic", len(le), 7);
+    int<3> em;
+    fails += ok("non-empty buffer", !empty(em));
+
+    // --- for-each ---
+    int<4> fs = [10, 20, 30, 40];
+    int fsum = 0;
+    for fs: val { fsum += val; }
+    fails += eq_i("for-each sum", fsum, 100);
+    int<3> fidx = [10, 20, 30];
+    int fir = 0;
+    for fidx: val, i {
+        if (i == 1) { fir += val; }
+        if (i == 2) { fir += val * 2; }
+    }
+    fails += eq_i("for-each with index", fir, 80);
+    double<3> fdb = [1.5, 2.5, 3.0];
+    double fdsum = 0.0;
+    for fdb: val { fdsum += val; }
+    fails += eq_i("for-each double buffer", int(fdsum), 7);
+
+    // --- by-value param copy semantics ---
+    int<3> pp = [5, 10, 15];
+    fails += eq_i("pass to function by pointer", sum3(pp), 30);
+    int<3> mm = [1, 2, 3];
+    int mr = modify(mm);
+    fails += eq_i("function does not modify caller buffer", mm[0] + mr, 1000);
+
+    // --- computed index ---
+    int<5> ci = [2, 4, 6, 8, 10];
+    int cisum = 0; int cii = 0;
+    while (cii < 5) { cisum += ci[cii]; ++cii; }
+    fails += eq_i("computed index", cisum, 30);
+
+    // --- bool / char buffers ---
+    bool<4> bf = [true, false, true, false];
+    int bc = 0;
+    for bf: f { if (f) { ++bc; } }
+    fails += eq_i("bool buffer", bc, 2);
+    char<3> cb = ['A', 'B', 'C'];
+    fails += eq_i("char buffer", int(cb[0]) + int(cb[2]), 132);
+
+    // --- scope exit / loop create-destroy ---
+    int sr = 0;
+    { int<3> a = [1, 2, 3]; int<3> b = [4, 5, 6]; sr = a[2] + b[2]; }
+    fails += eq_i("multiple buffers in inner scope", sr, 9);
+    int lt = 0; int li = 0;
+    while (li < 5) { int<2> buf = [li, li * 2]; lt += buf[0] + buf[1]; ++li; }
+    fails += eq_i("buffer in loop create/destroy", lt, 30);
+
+    // --- return / reassign / copy independence ---
+    int<3> rb = make_buf();
+    fails += eq_i("return from function", rb[0] + rb[1] + rb[2], 60);
+    int<3> ra = [1, 2, 3]; ra = [10, 20, 30];
+    fails += eq_i("reassignment with literal", ra[0] + ra[1] + ra[2], 60);
+    int<3> caa = [10, 20, 30]; int<3> cab = caa; caa[0] = 0;
+    fails += eq_i("copy assignment independent", cab[0] + cab[1] + cab[2], 60);
+
+    // --- nested 2D buffer ---
+    int<2><3> mat;
+    mat[0] = [1, 2]; mat[1] = [3, 4]; mat[2] = [5, 6];
+    fails += eq_i("nested 2D buffer", mat[0][0] + mat[1][1] + mat[2][0], 10);
+
+    // --- find / contains ---
+    int<5> ff = [10, 20, 30, 40, 50];
+    fails += eq_i("find intrinsic found", int(find(ff, 30)), 2);
+    int<4> fnf = [1, 2, 3, 4];
+    fails += eq_i("find intrinsic not found", int(find(fnf, 99)), -1);
+    int<4> ct = [10, 20, 30, 40];
+    fails += ok("contains true", contains(ct, 30));
+    fails += ok("contains false", !contains(ct, 99));
+
+    // --- begin / end / back ---
+    int<3> be = [10, 20, 30];
+    int* bp = begin(be); int* ep = end(be);
+    int besum = 0;
+    while (bp !=@ ep) { besum += bp; ++@bp; }
+    fails += eq_i("begin/end pointer arithmetic", besum, 60);
+    int<4> bk = [10, 20, 30, 40];
+    int* bkp = back(bk);
+    fails += eq_i("back intrinsic", bkp, 40);
+
+    // --- clone ---
+    int<3> cla = [10, 20, 30]; int<3> clb = clone(cla); cla[0] = 0;
+    fails += eq_i("clone intrinsic independent", clb[0] + clb[1] + clb[2], 60);
+
+    // --- string buffers (deep-copied elements) ---
+    string<3> sb = ["hello", "world", "test"];
+    fails += eq_i("string buffer init + access", int(len(sb[0])) + int(len(sb[1])) + int(len(sb[2])), 14);
+    string<2> sca = ["hello", "world"];
+    string<2> scb = sca;
+    sca[0] = "changed";
+    fails += ok("string buffer copy is independent", scb[0] == "hello" && scb[1] == "world");
+
+    // --- buffer-literal inference ---
+    auto la = [10, 20, 30];
+    fails += eq_i("literal basic with auto", la[1], 20);
+    auto ll = [1, 2, 3, 4, 5];
+    fails += eq_z("literal len inference", len(ll), 5);
+    int<3> lt2 = [100, 200, 300];
+    fails += eq_i("literal explicit type annotation", lt2[0] + lt2[2], 400);
+    auto lfe = [1, 2, 3, 4];
+    int lfsum = 0;
+    for lfe: val { lfsum += val; }
+    fails += eq_i("literal for-each iteration", lfsum, 10);
+    int lx = 5;
+    auto lexpr = [lx, lx * 2, lx + 3];
+    fails += eq_i("literal expressions in elements", lexpr[0] + lexpr[1] + lexpr[2], 23);
+    fails += eq_i("literal passed to function", sum3([10, 20, 30]), 60);
+    auto ldb = [1.5, 2.5, 3.0];
+    fails += eq_i("literal double buffer", int(ldb[0] + ldb[1] + ldb[2]), 7);
+
+    // --- assigning a buffer through each kind of lvalue ---------------------
+    //
+    // A buffer of EIGHT BYTES OR FEWER reaches the small-store arm, where `*p =
+    // buf` must store the contents, not the source ADDRESS. Four assignment
+    // paths in storeToLValue each decide whether the value is an address.
+    //
+    // int<4> (16 bytes) goes down the memcpy arm; int<2> (8) and char<4> (4)
+    // take the small store. Keep all three.
+    int<2> bsrc;
+    bsrc[0] = 11; bsrc[1] = 22;
+
+    int<2> bdst;
+    int<2>* bufp = &bdst;
+    *bufp = bsrc;
+    fails += eq_i("8-byte buffer through a pointer keeps [0]", bdst[0], 11);
+    fails += eq_i("8-byte buffer through a pointer keeps [1]", bdst[1], 22);
+
+    char<4> csrc;
+    csrc[0] = 65; csrc[1] = 66; csrc[2] = 67; csrc[3] = 68;
+    char<4> cdst;
+    char<4>* cp = &cdst;
+    *cp = csrc;
+    fails += eq_i("4-byte buffer through a pointer keeps [0]", cdst[0], 65);
+    fails += eq_i("4-byte buffer through a pointer keeps [3]", cdst[3], 68);
+
+    int<4> wsrc = [1, 2, 3, 4];
+    int<4> wdst;
+    int<4>* wp = &wdst;
+    *wp = wsrc;
+    fails += eq_i("16-byte buffer through a pointer still works", wdst[3], 4);
+
+    // The other three lvalue shapes, which were correct and must stay so: the
+    // fix gave them a shared implementation and each one states for itself
+    // whether it holds the buffer or its address.
+    int<2><3> bgrid;
+    bgrid[1] = bsrc;
+    fails += eq_i("buffer into a plain index", bgrid[1][1], 22);
+
+    BufBox bbox;
+    bbox.b = bsrc;
+    fails += eq_i("buffer into a struct field", bbox.b[0], 11);
+
+    int<2>[] brows;
+    int<2> bzero;
+    push(brows, bzero);
+    brows[0] = bsrc;
+    fails += eq_i("buffer into an operator[] element", brows[0][1], 22);
+
+    // --- assignment must COPY, not alias -------------------------------------
+    //
+    // Reading back a value equal to the source proves nothing, because an ALIAS
+    // reads back equal too: mutate the source and look again. An 8-byte buffer
+    // assigned through a user operator[] that stored the source's ADDRESS, read
+    // back by a READ that indexes through those 8 bytes, looks correct exactly
+    // until the source changes.
+    //
+    // 16 bytes takes the memcpy path (`size > 8`), so the sizes below are 8 and 4.
+    {
+        int<2> asrc;
+        asrc[0] = 11; asrc[1] = 22;
+
+        BufHolder h;
+        h[0] = asrc;                      // user operator[] -- the broken one
+
+        int<2><2> agrid;
+        agrid[0] = asrc;                  // plain index
+
+        int<2> aptrDst;
+        int<2>* ap = &aptrDst;
+        *ap = asrc;                       // through a pointer
+
+        BufBox abox;
+        abox.b = asrc;                    // struct field
+
+        int<2>[] arows;
+        int<2> azero;
+        push(arows, azero);
+        arows[0] = asrc;                  // Array element
+
+        // Now break the source. Every destination must be unmoved.
+        asrc[0] = 99; asrc[1] = 88;
+
+        fails += eq_i("operator[] element is a copy, not an alias", h[0][0], 11);
+        fails += eq_i("and its second element too", h[0][1], 22);
+        fails += eq_i("plain index is a copy", agrid[0][0], 11);
+        fails += eq_i("pointer store is a copy", aptrDst[0], 11);
+        fails += eq_i("struct field is a copy", abox.b[0], 11);
+        fails += eq_i("Array element is a copy", arows[0][0], 11);
+
+        // Four bytes, the other size that took the small-store arm.
+        char<4> csrc2;
+        csrc2[0] = 65; csrc2[1] = 66;
+        BufHolder4 h4;
+        h4[0] = csrc2;
+        csrc2[0] = 90;
+        fails += eq_i("a 4-byte buffer is a copy too", h4[0][0], 65);
+    }
+
+    // --- a buffer of MANAGED elements: copy, move and teardown through glue ---
+    // A buffer carries `__dtor_`/`__copy_`/`__move_` glue like every other
+    // aggregate, so `move()` of one is legal. Six elements on purpose: past the
+    // unroll threshold, so the glue body is the COUNTED-LOOP form rather than the
+    // unrolled one, and both forms have to produce the same values.
+    {
+        string<6> src;
+        for 0..6 : i { src[i] = string("element-") + to_string(int(i)); }
+
+        string<6> cp = src;
+        src[0] = "clobbered";
+        fails += ok("managed buffer copy is deep", cp[0] == "element-0");
+        fails += ok("and copies every element past the unroll threshold",
+                    cp[5] == "element-5");
+
+        // No check on `cp` afterwards: reading a moved-from variable is a compile
+        // error ("Use of moved variable"), which is the language making the
+        // source-emptying half of a move unobservable on purpose.
+        string<6> mv = move(cp);
+        fails += ok("move() of a managed buffer carries the elements",
+                    mv[0] == "element-0" && mv[5] == "element-5");
+
+        // TEARDOWN through the glue. None of the above calls __dtor_: a local
+        // buffer's drop is expanded element by element. An Array element is torn
+        // down through its type's destructor_, which IS the glue, and its looped
+        // form once had no frame exit (a crash under the JIT, a silent stop in the
+        // interpreter) when this scope ended.
+        string<6>[] rows;
+        push(rows, mv);
+        push(rows, mv);
+        fails += ok("an array of managed buffers holds copies",
+                    rows[1][5] == "element-5");
+
+        // Two elements: the UNROLLED form of the same three bodies.
+        string<2> small;
+        small[0] = "a"; small[1] = "bb";
+        string<2> smallCopy = small;
+        small[1] = "zz";
+        fails += ok("unrolled form copies deeply too",
+                    smallCopy[0] == "a" && smallCopy[1] == "bb");
+    }
+
+    return fails;
+}

@@ -1,0 +1,101 @@
+// Self-test: `x + c == K` is compared as `x == K - c`, and `(x + c1) + c2` computed as
+// `x + (c1 + c2)` (cfg_simplify.cpp foldEqCompareOfOffset / foldOffsetOfOffset). Both are
+// exact under wrapping arithmetic only at the operation's own width, so every width is
+// driven across its overflow boundary. A signed `<` after the offset must keep the offset:
+// only an equality test is unchanged by adding a constant. The even/odd pair is the shape
+// the folds exist for: after TRE, `n - 1 == 0` and `(n - 1) - 1 != 0` in one loop.
+import array;
+import string;
+import testkit;
+
+function hits_i32(int x) -> int {
+    int n = 0;
+    if (x + 7 == -2147483647 - 1) { ++n; }      // x == INT_MAX - 6, through the wrap
+    if (x - 5 == 2147483647) { n += 2; }        // x == INT_MIN + 4
+    if (x + 1 != 0) { n += 4; }
+    return n;
+}
+
+function hits_i64(i64 x) -> int {
+    int n = 0;
+    if (x + i64(9) == -9223372036854775807 - i64(1)) { ++n; }
+    if (x - i64(3) == i64(0)) { n += 2; }
+    return n;
+}
+
+function hits_u8(u8 x) -> int {
+    int n = 0;
+    u8 y = x + u8(10);
+    if (y == u8(4)) { ++n; }                     // x == 250
+    return n;
+}
+
+function hits_i16(i16 x) -> int {
+    int n = 0;
+    i16 y = x + i16(100);
+    if (y == i16(-32768)) { ++n; }               // x == 32668
+    return n;
+}
+
+function chain_i32(int x) -> int {
+    int a = x - 1;
+    int b = a - 1;
+    if (b == 0) { return 1; }                    // x == 2
+    if (a < 0) { return 2; }                     // signed: not an equality test
+    return 3;
+}
+
+function chain_value(int x) -> int {
+    int a = x + 2147483647;
+    int b = a + 3;                               // x + INT_MIN + 2 at 32 bits
+    return b;
+}
+
+function is_even(int n) -> int {
+    if (n == 0) { return 1; }
+    return is_odd(n - 1);
+}
+
+function is_odd(int n) -> int {
+    if (n == 0) { return 0; }
+    return is_even(n - 1);
+}
+
+function want_hits_i32(int x) -> int {
+    int n = 0;
+    if (x == 2147483647 - 6) { ++n; }
+    if (x == -2147483647 - 1 + 4) { n += 2; }
+    if (x != -1) { n += 4; }
+    return n;
+}
+
+function main() -> int {
+    int fails = 0;
+    int[] xs;
+    push(xs, 0); push(xs, 1); push(xs, -1); push(xs, 2); push(xs, 2147483647 - 6);
+    push(xs, 2147483647); push(xs, -2147483647 - 1); push(xs, -2147483647 - 1 + 4);
+    push(xs, -2147483647 + 3); push(xs, 12345);
+    for 0..len(xs) : k {
+        int x = xs[k];
+        fails += eq_u64(`hits_i32({x})`, hits_i32(x), want_hits_i32(x));
+        int wc = x == 2 ? 1 : (x - 1 < 0 ? 2 : 3);
+        fails += eq_u64(`chain_i32({x})`, chain_i32(x), wc);
+        i64 wide = i64(x) + i64(2147483647) + i64(3);
+        int wrapped = int(wide & i64(4294967295));
+        fails += eq_u64(`chain_value({x})`, i64(chain_value(x)), i64(wrapped));
+    }
+    fails += eq_u64("hits_i64(INT64_MAX - 8)", hits_i64(i64(9223372036854775807) - i64(8)), 1);
+    fails += eq_u64("hits_i64(3)", hits_i64(3), 2);
+    fails += eq_u64("hits_i64(4)", hits_i64(4), 0);
+    for (int v = 0; v < 256; ++v) {
+        fails += eq_u64(`hits_u8({v})`, hits_u8(u8(v)), u64(v == 250 ? 1 : 0));
+    }
+    fails += eq_u64("hits_i16(32668)", hits_i16(32668), 1);
+    fails += eq_u64("hits_i16(32667)", hits_i16(32667), 0);
+    for (int n = 0; n < 300; ++n) {
+        int w = n % 2 == 0 ? 1 : 0;
+        fails += eq_u64(`is_even({n})`, is_even(n), w);
+        fails += eq_u64(`is_odd({n})`, is_odd(n), u64(1 - w));
+    }
+    return fails;
+}

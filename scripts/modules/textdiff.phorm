@@ -1,0 +1,289 @@
+// scripts/textdiff.phorm — general line-level diff + render utilities.
+//
+// Content-agnostic: operates on `string_view[]` line arrays, so it works for
+// anything that needs to show "what changed" between two text snapshots —
+// the bench asm/IR diff views, test golden-file comparison, config diffing,
+// etc. Computes a real Longest-Common-Subsequence line diff (so equal lines
+// line up and insert/remove show as +/-), plus unified and side-by-side
+// renderers.
+//
+// Lines are VIEWS into the caller's snapshot strings (no per-line copy), so
+// keep the source `string`s alive for as long as the DiffOp[] is used. Only
+// the rendered output is an owned, mutable `string`.
+
+import array;
+import string;
+
+// An edit op turning the "old" snapshot into the "new" one.
+export enum DiffKind : u8 { Equal, Remove, Add }
+
+export struct DiffOp {
+    DiffKind kind;
+    string_view text;
+}
+
+// Split text into lines (newline-delimited; trailing newline yields no
+// empty final element). Returns views into `text`, not copies.
+//
+// A line's trailing '\r' comes off. A child process on Windows writes CRLF, and a
+// line kept whole ends in '\r', so every "last character is X" test would read '\r'
+// instead (a label test `s[len-1] == ':'` could never fire).
+export function split_lines(string_view text) -> string_view[] {
+    string_view[] out;
+    size_t n = len(text);
+    size_t pos = 0;
+    while (pos < n) {
+        size_t nlp = find(text, '\n', pos);
+        size_t end = (nlp == NPOS) ? n : nlp;
+        size_t stop = end;
+        if (stop > pos && charAt(text, stop - 1) == '\r') { --stop; }
+        push(out, substr(text, pos, stop - pos));
+        pos = (nlp == NPOS) ? n : (nlp + 1);
+    }
+    return out;
+}
+
+// Pad-or-truncate a line to exactly `width` chars; truncation marks with `…`.
+// Returns an owned string (it has to add padding / the ellipsis).
+export function fit(string_view s, int width) -> string {
+    int n = int(len(s));
+    if (n > width) {
+        string out = substr(s, 0, size_t(width - 1));
+        append(out, "…");
+        return out;
+    }
+    string out = s;
+    int spaces = width - n;
+    while (spaces > 0) { append(out, " "); --spaces; }
+    return out;
+}
+
+function line_eq(string_view a, string_view b) -> bool {
+    return compare(a, b) == 0;
+}
+
+// LCS line diff: the edit sequence (in order) that turns `a` into `b`.
+// O(m*n) time/space — call it per function, not over a whole-program dump.
+export function diff_lines(string_view[] a, string_view[] b) -> DiffOp[] {
+    int m = int(len(a));
+    int n = int(len(b));
+    int w = n + 1;
+    int[] dp;
+    resize(dp, size_t((m + 1) * (n + 1)));   // zero-initialised
+    int i = m - 1;
+    while (i >= 0) {
+        int j = n - 1;
+        while (j >= 0) {
+            if (line_eq(a[i], b[j])) {
+                dp[i * w + j] = dp[(i + 1) * w + (j + 1)] + 1;
+            } else {
+                int down = dp[(i + 1) * w + j];
+                int right = dp[i * w + (j + 1)];
+                dp[i * w + j] = (down > right) ? down : right;
+            }
+            --j;
+        }
+        --i;
+    }
+
+    DiffOp[] ops;
+    i = 0;
+    int j = 0;
+    while (i < m && j < n) {
+        if (line_eq(a[i], b[j])) {
+            push(ops, DiffOp{ DiffKind::Equal, a[i] });
+            ++i;
+            ++j;
+        } else if (dp[(i + 1) * w + j] >= dp[i * w + (j + 1)]) {
+            push(ops, DiffOp{ DiffKind::Remove, a[i] });
+            ++i;
+        } else {
+            push(ops, DiffOp{ DiffKind::Add, b[j] });
+            ++j;
+        }
+    }
+    while (i < m) { push(ops, DiffOp{ DiffKind::Remove, a[i] }); ++i; }
+    while (j < n) { push(ops, DiffOp{ DiffKind::Add, b[j] }); ++j; }
+    return ops;
+}
+
+// True if the diff contains any insert/remove (i.e. the snapshots differ).
+export function diff_has_changes(DiffOp[] ops) -> bool {
+    for ops: op {
+        if (op.kind != DiffKind::Equal) { return true; }
+    }
+    return false;
+}
+
+// Count (removed, added) lines into the out-params.
+export function diff_counts(DiffOp[] ops, int* removed, int* added) -> void {
+    int r = 0;
+    int a = 0;
+    for ops: op {
+        if (op.kind == DiffKind::Remove) { ++r; }
+        else if (op.kind == DiffKind::Add) { ++a; }
+    }
+    removed = r;
+    added = a;
+}
+
+// Unified diff: context "  ", removed "- ", added "+ ".
+export function render_unified(DiffOp[] ops) -> string {
+    string out = "";
+    for ops: op {
+        if (op.kind == DiffKind::Equal) { append(out, "  "); }
+        else if (op.kind == DiffKind::Remove) { append(out, "- "); }
+        else { append(out, "+ "); }
+        append(out, op.text);
+        append(out, "\n");
+    }
+    return out;
+}
+
+// Side-by-side: old | new, aligned by the diff. A run of removes pairs
+// row-wise with the following run of adds (a "change" block); leftovers
+// fill one side with blanks. Middle marker: ' ' equal, '~' change,
+// '<' remove-only, '>' add-only.
+export function render_side_by_side(DiffOp[] ops, string_view left_name, string_view right_name, int width) -> string {
+    if (width < 12) { width = 12; }
+    string out = "";
+    append(out, fit(left_name, width));
+    append(out, " ");
+    append(out, fit(right_name, width));
+    append(out, "\n");
+
+    int i = 0;
+    int n = int(len(ops));
+    while (i < n) {
+        if (ops[i].kind == DiffKind::Equal) {
+            append(out, fit(ops[i].text, width));
+            append(out, " ");
+            append(out, fit(ops[i].text, width));
+            append(out, "\n");
+            ++i;
+        } else {
+            string_view[] rem;
+            string_view[] add;
+            while (i < n && ops[i].kind == DiffKind::Remove) { push(rem, ops[i].text); ++i; }
+            while (i < n && ops[i].kind == DiffKind::Add) { push(add, ops[i].text); ++i; }
+            int nr = int(len(rem));
+            int na = int(len(add));
+            int rows = (nr > na) ? nr : na;
+            int k = 0;
+            while (k < rows) {
+                string_view l = (k < nr) ? rem[k] : string_view("");
+                string_view rt = (k < na) ? add[k] : string_view("");
+                append(out, fit(l, width));
+                if (k < nr && k < na) { append(out, "~"); }
+                else if (k < nr) { append(out, "<"); }
+                else { append(out, ">"); }
+                append(out, fit(rt, width));
+                append(out, "\n");
+                ++k;
+            }
+        }
+    }
+    return out;
+}
+
+// --- patches: what a tool that changed a file shows ----------------------------------
+
+// The LCS table is m*n cells; past this the changed middle is shown as removed-then-added
+// rather than aligned, which is still a correct patch, only not the smallest one.
+const int PATCH_CELL_CAP = 4000000;
+
+// `diff_lines` with the lines the two share at the start and at the end taken off first: an
+// edit changes a few lines of a long file, and the table is then the size of the change.
+export function diff_lines_bounded(string_view[] a, string_view[] b) -> DiffOp[] {
+    size_t m = len(a);
+    size_t n = len(b);
+    size_t head = 0;
+    while (head < m && head < n && line_eq(a[head], b[head])) { ++head; }
+    size_t tail = 0;
+    while (tail < m - head && tail < n - head
+           && line_eq(a[m - 1 - tail], b[n - 1 - tail])) { ++tail; }
+    DiffOp[] ops;
+    for 0..head : i { push(ops, DiffOp{ DiffKind::Equal, a[i] }); }
+    string_view[] midA;
+    string_view[] midB;
+    for head..m - tail : i { push(midA, a[i]); }
+    for head..n - tail : i { push(midB, b[i]); }
+    if (int(len(midA)) * int(len(midB)) <= PATCH_CELL_CAP) {
+        for diff_lines(midA, midB) : op { push(ops, op); }
+    } else {
+        for midA : s { push(ops, DiffOp{ DiffKind::Remove, s }); }
+        for midB : s { push(ops, DiffOp{ DiffKind::Add, s }); }
+    }
+    for m - tail..m : i { push(ops, DiffOp{ DiffKind::Equal, a[i] }); }
+    return ops;
+}
+
+// A git-style patch of `ops` for `path`: the two file headers, then a hunk per run of changes
+// with `context` unchanged lines either side, runs closer than twice that merged. Empty when
+// nothing changed.
+export function render_patch(DiffOp[] ops, string_view path, int context) -> string {
+    string out;
+    if (!diff_has_changes(ops)) { return out; }
+    out << "--- a/" << path << "\n+++ b/" << path << "\n";
+    // Each op's line number in the old and the new text (1-based, the line it is or follows).
+    int[] oldAt;
+    int[] newAt;
+    int o = 1;
+    int w = 1;
+    for ops : op {
+        oldAt.push(o);
+        newAt.push(w);
+        if (op.kind != DiffKind::Add) { ++o; }
+        if (op.kind != DiffKind::Remove) { ++w; }
+    }
+    int n = int(len(ops));
+    int i = 0;
+    while (i < n) {
+        if (ops[i].kind == DiffKind::Equal) {
+            ++i;
+            continue;
+        }
+        // A hunk: back up over the context, then run forward until `2 * context` equal lines
+        // in a row (or the end) say the next change is a hunk of its own.
+        int start = i - context < 0 ? 0 : i - context;
+        int end = i;
+        int quiet = 0;
+        while (end < n) {
+            if (ops[end].kind == DiffKind::Equal) {
+                ++quiet;
+                if (quiet > 2 * context) { break; }
+            } else {
+                quiet = 0;
+            }
+            ++end;
+        }
+        // The equal lines ending [i, end): all of `quiet` at the end of the ops, one fewer when the
+        // loop stopped ON the line past the merge distance, which it did not take.
+        int trailing = end < n ? quiet - 1 : quiet;
+        int stop = end - (trailing > context ? trailing - context : 0);
+        int oldCount = 0;
+        int newCount = 0;
+        for start..stop : k {
+            if (ops[k].kind != DiffKind::Add) { ++oldCount; }
+            if (ops[k].kind != DiffKind::Remove) { ++newCount; }
+        }
+        // An empty side starts at the line BEFORE, as git writes it.
+        int oldStart = oldCount == 0 ? oldAt[start] - 1 : oldAt[start];
+        int newStart = newCount == 0 ? newAt[start] - 1 : newAt[start];
+        out << "@@ -" << oldStart << "," << oldCount << " +" << newStart << "," << newCount << " @@\n";
+        for start..stop : k {
+            if (ops[k].kind == DiffKind::Equal) { out << " "; }
+            else if (ops[k].kind == DiffKind::Remove) { out << "-"; }
+            else { out << "+"; }
+            out << ops[k].text << "\n";
+        }
+        i = stop;
+    }
+    return out;
+}
+
+// What a tool that rewrote `path` from `before` to `after` shows: its patch, three lines of
+// context. Empty when the text is unchanged.
+export function file_patch(string_view path, string_view before, string_view after) -> string {
+    return render_patch(diff_lines_bounded(split_lines(before), split_lines(after)), path, 3);
+}

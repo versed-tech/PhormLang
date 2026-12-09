@@ -1,0 +1,129 @@
+// A burst of spawns into an idle runtime starts every actor promptly, not when the parked
+// workers' 100 ms idle poll runs out. A burst that posts ONE wakeup (later pushes counting on
+// the woken worker to drain them) leaves the rest waiting out the poll once that worker takes
+// an actor that never blocks. Two producers: main (a push with no shard of its
+// own) and an actor (a push into its own worker's shard, which skips the wakeup outright).
+// Its deadlines measure the scheduler only on an otherwise idle machine:
+// selftest-exclusive
+import string;
+import atomic;
+import testkit;
+
+i64 g_arrived = 0;
+i64 g_count = 0;
+u64 g_t0 = 0;
+double g_last_ms = 0.0;
+i64 g_workers_numbered = 0;
+i64<8> g_ran_on;       // each arriver's worker number
+threadlocal i64 t_worker;   // follows the worker: its number, 0 until it runs an arriver
+
+// Arrives, then runs 20 ms without blocking, noting the worker it is on once the burst is
+// 5 ms old. It is preempted and may be stolen, so the worker it first ran on says nothing;
+// 5 ms is far longer than a wake hand-off (tens of us) and far shorter than the parked
+// workers' 100 ms poll, whose timeouts are what would otherwise spread the burst by chance.
+actor arriver(int id) {
+    if (atomic_fetch_add_at(&g_arrived, 1) == g_count - 1) {
+        g_last_ms = timer_elapsed_us(g_t0) / 1000.0;
+    }
+    g_ran_on[id] = 0;
+    u64 t = timer_start();
+    while (timer_elapsed_us(t) < 20000.0) {
+        if (g_ran_on[id] == 0 && timer_elapsed_us(g_t0) >= 5000.0) {
+            if (t_worker == 0) { t_worker = atomic_fetch_add_at(&g_workers_numbered, 1) + 1; }
+            g_ran_on[id] = t_worker;
+        }
+    }
+}
+
+// How many different workers the burst's `n` arrivers were on 5 ms in.
+function workers_used(int n) -> int {
+    int distinct = 0;
+    for 0..n : a {
+        bool seen = false;
+        for 0..a : b { if (g_ran_on[b] == g_ran_on[a]) { seen = true; } }
+        if (!seen) { ++distinct; }
+    }
+    return distinct;
+}
+
+// Spawns the burst from inside an actor, then busy-waits for it the same way.
+actor spawner(int n) {
+    actor<arriver>*<8> live;
+    for 0..n : a { live[a] =@ spawn(arriver, a); }
+    u64 t = timer_start();
+    while (atomic_load_at(&g_arrived) < g_count && timer_elapsed_us(t) < 2000000.0) {}
+    for 0..n : a { while (alive(live[a])) {} }
+}
+
+function start_burst(int n) -> void {
+    sleep_ms(10);   // every worker parks in its idle poll
+    atomic_store_at(&g_arrived, 0);
+    g_count = n;
+    g_last_ms = -1.0;
+    g_t0 = timer_start();
+}
+
+// The ms from the burst's start to its last arrival, `n` arrivers spawned by main.
+function from_main(int n) -> double {
+    start_burst(n);
+    actor<arriver>*<8> live;
+    for 0..n : a { live[a] =@ spawn(arriver, a); }
+    for 0..n : a { while (alive(live[a])) {} }
+    return g_last_ms;
+}
+
+// The same, the arrivers spawned by an actor.
+function from_actor(int n) -> double {
+    start_burst(n);
+    actor<spawner>* s = spawn(spawner, n);
+    while (alive(s)) {}
+    return g_last_ms;
+}
+
+// Runs 80 ms without blocking, so its worker is awake but busy the whole time.
+i64 g_hog_running = 0;
+actor hog() {
+    atomic_store_at(&g_hog_running, 1);
+    u64 t = timer_start();
+    while (timer_elapsed_us(t) < 80000.0) {}
+}
+
+// The burst spawned by main while one worker runs a hog: a push that sees a worker awake skips
+// its wake (compact), and the hog's worker, preempted and resuming it from its own shard, saw
+// only that shard -- the burst waited out the hog.
+function while_busy(int n) -> double {
+    sleep_ms(10);   // every worker parks in its idle poll
+    atomic_store_at(&g_hog_running, 0);
+    actor<hog>* h = spawn(hog);
+    while (atomic_load_at(&g_hog_running) == 0) {}
+    atomic_store_at(&g_arrived, 0);
+    g_count = n;
+    g_last_ms = -1.0;
+    g_t0 = timer_start();
+    actor<arriver>*<8> live;
+    for 0..n : a { live[a] =@ spawn(arriver, a); }
+    for 0..n : a { while (alive(live[a])) {} }
+    while (alive(h)) {}
+    return g_last_ms;
+}
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+    from_main(4);   // the workers start up
+    const double m = from_main(4);
+    fails += ok(`a burst spawned by main is running within 30 ms ({m} ms)`, m >= 0.0 && m < 30.0);
+    from_actor(4);
+    const int used = workers_used(4);
+    fails += ok(`a burst spawned by an actor is on its own workers 5 ms in ({used} of 4)`, used == 4);
+    // The worst of four: whether the hog's worker happened to look at the other shards depended
+    // on where the burst landed against its own shard, so one round could pass by luck.
+    double b = 0.0;
+    for 0..4 : r {
+        const double one = while_busy(3);
+        b = one < 0.0 || b < 0.0 ? -1.0 : (one > b ? one : b);
+    }
+    fails += ok(`a burst spawned while a worker runs a hog is running within 30 ms ({b} ms, worst of 4)`,
+                b >= 0.0 && b < 30.0);
+    return fails;
+}

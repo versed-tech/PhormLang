@@ -1,0 +1,25 @@
+// Module A: defines generic g_fill but does NOT specialize it itself.
+// Only dpro_b triggers the Box<int> specialization.
+
+export struct<T> Box {
+    T x;
+    T y;
+};
+
+export function helper(int v) -> int {
+    return v + 1;
+}
+
+export function<T> g_fill(Box<T>* b, int base) -> void {
+    int a = helper(base);
+    int c = helper(a);
+    int d = helper(c);
+    int e = helper(d);
+    int f = helper(e);
+    int g = helper(f);
+    int h = helper(g);
+    int i = helper(h);
+    int total = a + c + d + e + f + g + h + i;
+    b.x = total;
+    b.y = i;
+}

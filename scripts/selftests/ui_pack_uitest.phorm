@@ -1,0 +1,543 @@
+// ui_pack -- the style pack FORMAT, tested before the defaults are written in it.
+//
+// The order matters: `DEFAULT_PACK` is the default look written in this format
+// and baked by `#run`, so a parser bug would surface as a build failure in a file
+// nobody was editing. Gating the parser on its own first keeps that diagnosis
+// local.
+//
+// EVERY MALFORMED CASE ASSERTS THE PROBLEM COUNT, not just that parsing survived.
+// A parser that silently drops what it cannot read is worse than one that throws:
+// the pack looks accepted and the look is quietly wrong.
+import std;
+import ui;
+import ui_style;
+import ui_pack;
+import testkit;
+
+function no_ctx() -> string[] {
+    string[] out;
+    return out;
+}
+
+function ctx(string a) -> string[] {
+    string[] out;
+    push(out, a);
+    return out;
+}
+
+// Parse a pack that is expected to be CLEAN, and say so if it was not -- otherwise
+// a broken fixture reads as a broken assertion further down.
+function parse_ok(string label, string text, int* fails, PackProblems* probs) -> StyleTable {
+    StyleTable t = parse_styles(text, probs);
+    fails = fails + ok(`{label}: parses without problems`, problem_count(probs) == 0);
+    if (problem_count(probs) != 0) {
+        for 0..len(probs.messages) : i { print(`  {probs.messages[i]}`); }
+    }
+    return t;
+}
+
+// The baked defaults, resolved with no context. One helper per shape so the
+// gate below reads as the pairing it is asserting rather than as plumbing.
+function base_style(string name) -> ResolvedStyle {
+    return style_resolve(&BASE_STYLES, name, no_ctx(), 14, 8);
+}
+function base_fg(string name) -> u32 { return base_style(name).fg; }
+function base_bg(string name) -> u32 { return base_style(name).bg; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- the key ------------------------------------------------------------
+    {
+        string[] q;
+        string n = split_key("muted", &q);
+        fails += eq_s("a bare name has no qualifiers", n, "muted");
+        fails += eq_z("and an empty set", len(q), 0);
+
+        string[] q2;
+        string n2 = split_key("muted@status", &q2);
+        fails += eq_s("a qualified name splits off the name", n2, "muted");
+        fails += eq_z("with one qualifier", len(q2), 1);
+        fails += eq_s("which is the text after the @", q2[0], "status");
+
+        // THE SET IS UNORDERED, so these two keys are the same style. The parser's
+        // job is only to produce the members; `style_applies` is what makes the
+        // order irrelevant, and it is tested in ui_style.
+        string[] q3;
+        split_key("muted@modal,status", &q3);
+        fails += eq_z("a comma list yields every member", len(q3), 2);
+
+        // Whitespace around a member is the author's formatting, not part of the
+        // name -- `a@modal, status` is what someone actually types.
+        string[] q4;
+        split_key("muted@modal, status", &q4);
+        fails += eq_s("and members are trimmed", q4[1], "status");
+    }
+
+    // --- colours ------------------------------------------------------------
+    {
+        PackProblems p;
+        StyleTable t = parse_ok("colours",
+            "{\"styles\":{\"a\":{\"fg\":\"#405060\",\"bg\":\"#01020304\"}}}",
+            &fails, &p);
+        ResolvedStyle r = style_resolve(&t, "a", no_ctx(), 14, 8);
+        // #RRGGBB gets an opaque alpha; #RRGGBBAA carries its own.
+        fails += eq_i("6-digit hex is opaque", int(r.fg), int(u32(0x405060FF)));
+        fails += eq_i("8-digit hex keeps its alpha", int(r.bg), int(u32(0x01020304)));
+    }
+    {
+        PackProblems p;
+        parse_styles("{\"styles\":{\"a\":{\"fg\":\"405060\"}}}", &p);
+        fails += eq_i("a colour without its # is reported", problem_count(&p), 1);
+    }
+
+    // --- lengths ------------------------------------------------------------
+    {
+        PackProblems p;
+        // Four units on four properties, so a mix-up between them cannot pass by
+        // coincidence. own=14 (the style's own size), root=16, cell=8.
+        StyleTable t = parse_ok("lengths",
+            "{\"styles\":{\"a\":{\"size\":\"14px\",\"outlineOffset\":\"0.5em\","
+                   "\"shadow\":\"2rem\",\"padding\":\"1ch\"}}}",
+            &fails, &p);
+        ResolvedStyle r = style_resolve(&t, "a", no_ctx(), 16, 8);
+        fails += eq_i("px is absolute", r.size, 14);
+        fails += eq_i("em is against the style's own size", r.outlineOffset, 7);
+        fails += eq_i("rem is against the root", r.shadow, 32);
+        // A UNIT IN CELLS. Without it the kit's horizontal auto pads
+        // -- measured in cells, not in ems -- have no spelling at all.
+        fails += eq_i("ch is against the cell width", r.padding.left, 8);
+    }
+    {
+        PackProblems p;
+        parse_styles("{\"styles\":{\"a\":{\"shadow\":\"4\"}}}", &p);
+        fails += eq_i("a bare number has no unit and is reported", problem_count(&p), 1);
+        PackProblems p2;
+        parse_styles("{\"styles\":{\"a\":{\"shadow\":\"4pt\"}}}", &p2);
+        fails += eq_i("and an unknown unit is reported", problem_count(&p2), 1);
+    }
+
+    // --- the 1/2/4 shorthand -------------------------------------------------
+    {
+        PackProblems p;
+        StyleTable t = parse_ok("shorthand",
+            "{\"styles\":{"
+                   "\"one\":{\"padding\":\"4px\"},"
+                   "\"two\":{\"padding\":[\"2px\",\"8px\"]},"
+                   "\"four\":{\"padding\":[\"1px\",\"2px\",\"3px\",\"4px\"]},"
+                   "\"diag\":{\"cornerRadius\":[\"6px\",\"0px\"]}"
+                   "}}",
+            &fails, &p);
+        ResolvedStyle one = style_resolve(&t, "one", no_ctx(), 14, 8);
+        fails += ok("one length fills every edge",
+                    one.padding.top == 4 && one.padding.right == 4
+                    && one.padding.bottom == 4 && one.padding.left == 4);
+        ResolvedStyle two = style_resolve(&t, "two", no_ctx(), 14, 8);
+        fails += ok("two are vertical then horizontal",
+                    two.padding.top == 2 && two.padding.bottom == 2
+                    && two.padding.left == 8 && two.padding.right == 8);
+        ResolvedStyle four = style_resolve(&t, "four", no_ctx(), 14, 8);
+        fails += ok("four are top right bottom left",
+                    four.padding.top == 1 && four.padding.right == 2
+                    && four.padding.bottom == 3 && four.padding.left == 4);
+        // A CORNER PAIR IS THE DIAGONALS, not the axes -- the same two-element
+        // shape means something different here, which is why the two are separate
+        // types rather than one shared quad.
+        ResolvedStyle d = style_resolve(&t, "diag", no_ctx(), 14, 8);
+        fails += ok("a corner pair is the two diagonals",
+                    d.cornerRadius.tl == 6 && d.cornerRadius.br == 6
+                    && d.cornerRadius.tr == 0 && d.cornerRadius.bl == 0);
+    }
+    {
+        PackProblems p;
+        parse_styles("{\"styles\":{\"a\":{\"padding\":[\"1px\",\"2px\",\"3px\"]}}}", &p);
+        fails += eq_i("a three-element quad is not a shorthand", problem_count(&p), 1);
+    }
+
+    // --- flags and family ----------------------------------------------------
+    {
+        PackProblems p;
+        StyleTable t = parse_ok("flags",
+            "{\"styles\":{\"a\":{\"bold\":true,\"dim\":false,"
+                   "\"underline\":true,\"family\":\"mono\"}}}",
+            &fails, &p);
+        ResolvedStyle r = style_resolve(&t, "a", no_ctx(), 14, 8);
+        fails += ok("bold and underline are set, dim is not",
+                    r.bold && r.underline && !r.dim);
+    }
+    {
+        PackProblems p;
+        StyleTable t = parse_ok("italic",
+            "{\"styles\":{\"a\":{\"italic\":true},\"b\":{\"bold\":true}}}", &fails, &p);
+        fails += ok("italic is a flag of its own",
+                    style_resolve(&t, "a", no_ctx(), 14, 8).italic
+                    && !style_resolve(&t, "b", no_ctx(), 14, 8).italic);
+        PackProblems bad;
+        parse_styles("{\"styles\":{\"a\":{\"italic\":\"yes\"}}}", &bad);
+        fails += ok("and must be true or false", problem_count(&bad) == 1);
+    }
+    {
+        PackProblems p;
+        parse_styles("{\"styles\":{\"a\":{\"bold\":\"yes\"}}}", &p);
+        fails += eq_i("a flag that is not a bool is reported", problem_count(&p), 1);
+    }
+
+    // --- what the format REFUSES ---------------------------------------------
+    {
+        // An unknown PROPERTY is an error, unlike an unknown style NAME, which is
+        // just a definition. The property set is closed by what the painter can
+        // act on, so a name outside it is a typo or a wish.
+        PackProblems p;
+        parse_styles("{\"styles\":{\"a\":{\"colour\":\"#405060\"}}}", &p);
+        fails += eq_i("an unknown property is reported", problem_count(&p), 1);
+
+        // style_check runs on every parsed style, so a modelling error is caught
+        // at parse time rather than at the draw call.
+        PackProblems p2;
+        parse_styles("{\"styles\":{\"a\":{\"size\":\"1.5em\"}}}", &p2);
+        fails += eq_i("em on size is refused by the parser", problem_count(&p2), 1);
+        PackProblems p3;
+        parse_styles("{\"styles\":{\"a\":{\"size\":\"2ch\"}}}", &p3);
+        fails += eq_i("and so is ch on size", problem_count(&p3), 1);
+
+        PackProblems p4;
+        parse_styles("{\"styles\":{\"a\":\"#405060\"}}", &p4);
+        fails += eq_i("a style that is not an object is reported", problem_count(&p4), 1);
+
+        PackProblems p5;
+        parse_styles("{\"nostyles\":{}}", &p5);
+        fails += eq_i("a pack with no styles object is reported", problem_count(&p5), 1);
+
+        PackProblems p6;
+        parse_styles("{ this is not json", &p6);
+        fails += eq_i("and malformed JSON is reported, not thrown", problem_count(&p6), 1);
+    }
+
+    // --- EVERY problem, not the first ----------------------------------------
+    {
+        // A config with three typos should take ONE round trip to fix, not three.
+        // This is the check that would catch a parser that returns early.
+        PackProblems p;
+        parse_styles("{\"styles\":{\"a\":{\"fg\":\"405060\",\"bold\":\"yes\","
+                            "\"colour\":\"#405060\"}}}", &p);
+        fails += eq_i("three bad properties report three problems",
+                      problem_count(&p), 3);
+    }
+
+    // --- the qualified form, end to end --------------------------------------
+    {
+        PackProblems p;
+        StyleTable t = parse_ok("qualified",
+            "{\"styles\":{"
+                   "\"muted\":{\"fg\":\"#8C94A6\",\"bold\":true},"
+                   "\"muted@status\":{\"fg\":\"#606060\"}"
+                   "}}",
+            &fails, &p);
+        ResolvedStyle plain = style_resolve(&t, "muted", no_ctx(), 14, 8);
+        fails += eq_i("the general form applies with no context",
+                      int(plain.fg), int(u32(0x8C94A6FF)));
+        ResolvedStyle inStatus = style_resolve(&t, "muted",
+                                               ctx("status"), 14, 8);
+        fails += eq_i("the qualified form wins inside its context",
+                      int(inStatus.fg), int(u32(0x606060FF)));
+        // AND IT IS AN OVERRIDE, NOT A REPLACEMENT: the qualified entry said only
+        // `fg`, so everything else `muted` said still holds. That is the whole
+        // reason overriding is cheaper than restating, and it is a property of the
+        // cascade rather than of the parser -- asserted here because this is the
+        // first place both halves exist at once.
+        fails += ok("and inherits what it did not restate", inStatus.bold);
+    }
+
+    // --- the baked defaults set in MONO, and every style inherits it -----------
+    //
+    // The default pack's root declares "family":"mono" -- today's look, written down so
+    // a pack can move prose to "sans" with one line. A style that names no family, and
+    // a name the pack never defined, both resolve to it through the root.
+    fails += eq_s("the baked root is mono", base_style("default").family, "mono");
+    fails += eq_s("a style naming no family inherits it", base_style("accent").family,
+                  "mono");
+    fails += eq_s("and so does an undefined name", base_style("no-such-style").family,
+                  "mono");
+
+    // --- the baked defaults' values ------------------------------------------
+    //
+    // This is the check that catches a MODELLING error rather than a coding one:
+    // writing the defaults in the pack format and asserting their values is the
+    // argument, made executable, that the property set can express them.
+    //
+    // THE EXPECTED VALUES ARE LITERALS. They catch a parser bug, a cascade that
+    // stopped seeding from the root, a unit that resolved wrongly, and an
+    // accidental edit to the pack text.
+    //
+    // BASE_STYLES is parsed by `#run` at BUILD time, so reaching it here at all
+    // means the bake succeeded; a malformed default would have failed the compile.
+    {
+        // The rootSize/cellW arguments are irrelevant to the colours and to every
+        // geometry value that is `px`. Passing real-looking numbers anyway, so a
+        // value that accidentally became relative would move and be caught.
+        // `color_rgb` rather than a packed 0xRRGGBBAA literal: an opaque colour
+        // exceeds `int`'s range, and spelling the channels also makes these read
+        // against the pack text they are pinning.
+        fails += eq_i("default fg", int(base_fg("default")), 0);
+        fails += eq_i("default bg", int(base_bg("default")), 0);
+        fails += eq_i("muted fg", int(base_fg("muted")),
+                      int(color_rgb(0x8C, 0x94, 0xA6)));
+        fails += eq_i("accent fg", int(base_fg("accent")),
+                      int(color_rgb(0x56, 0xC0, 0xD6)));
+        fails += eq_i("error fg", int(base_fg("error")),
+                      int(color_rgb(0xF0, 0x71, 0x78)));
+        fails += eq_i("warn fg", int(base_fg("warn")),
+                      int(color_rgb(0xE4, 0xB2, 0x60)));
+        fails += eq_i("success fg", int(base_fg("success")),
+                      int(color_rgb(0x8C, 0xCE, 0x82)));
+        fails += eq_i("info fg", int(base_fg("info")),
+                      int(color_rgb(0x7A, 0xA2, 0xF7)));
+        // Selection asserts no foreground on purpose -- the text keeps whatever
+        // colour its own role gave it and only the background changes.
+        fails += eq_i("selection fg", int(base_fg("selection")), 0);
+        fails += eq_i("selection bg", int(base_bg("selection")),
+                      int(color_rgb(0x30, 0x37, 0x4C)));
+        // A selection band owns its CORNERS as well as its colour, so a pack can
+        // round the highlight without rounding every pane. By default it equals
+        // the card's, asserted as a RELATION rather than a number.
+        fails += eq_i("selection radius equals the card radius",
+                      base_style("selection").cornerRadius.tl,
+                      base_style("card").cornerRadius.tl);
+        fails += eq_i("status fg", int(base_fg("status")),
+                      int(color_rgb(0x96, 0x9E, 0xB0)));
+        fails += eq_i("status bg", int(base_bg("status")),
+                      int(color_rgb(0x18, 0x1A, 0x22)));
+        fails += eq_i("panel fg", int(base_fg("panel")),
+                      int(color_rgb(0x5C, 0x64, 0x7A)));
+        fails += eq_i("panel bg", int(base_bg("panel")),
+                      int(color_rgb(0x2C, 0x30, 0x3C)));
+        // `card`'s fg is a card's border and its bg the card's fill; a config
+        // file spells it `surface`.
+        fails += eq_i("card fg", int(base_fg("card")),
+                      int(color_rgb(0x36, 0x3A, 0x4A)));
+        fails += eq_i("card bg", int(base_bg("card")),
+                      int(color_rgb(0x20, 0x23, 0x2C)));
+        fails += eq_i("window fg", int(base_fg("window")),
+                      int(color_rgb(0xE0, 0xE4, 0xEE)));
+        fails += eq_i("window bg", int(base_bg("window")),
+                      int(color_rgb(0x10, 0x11, 0x16)));
+
+        // THE DIFF BANDS: success/error at alpha 56. The style model cannot express
+        // one value in terms of another, so `added` and `removed` are independent
+        // names -- which lets a pack tint a band differently from the status text,
+        // and also lets them drift. So the RELATION is asserted, not the literal.
+        u32 okFg = base_fg("success");
+        u32 badFg = base_fg("error");
+        fails += eq_i("the added band is success at alpha 56",
+                      int(base_bg("added")),
+                      int(color_rgba(color_r(okFg), color_g(okFg), color_b(okFg),
+                                     56)));
+        fails += eq_i("the removed band is error at alpha 56",
+                      int(base_bg("removed")),
+                      int(color_rgba(color_r(badFg), color_g(badFg), color_b(badFg),
+                                     56)));
+
+        // Geometry: `panel`, `focus`, `divider` and `card` each carry their colour
+        // and their geometry in one style.
+        ResolvedStyle panel = base_style("panel");
+        fails += eq_i("panel radius", panel.cornerRadius.tl, 6);
+        fails += eq_i("panel thickness", panel.outlineWidth.top, 2);
+        ResolvedStyle focus = base_style("focus");
+        // TIGHTER THAN THE PANEL'S, by two. A ring sits within the shape it marks;
+        // matching the radius exactly makes it read as a thickening of the border.
+        fails += eq_i("focus radius", focus.cornerRadius.tl, 4);
+        fails += eq_i("focus thickness", focus.outlineWidth.top, 2);
+        ResolvedStyle divider = base_style("divider");
+        fails += eq_i("divider radius", divider.cornerRadius.tl, 0);
+        fails += eq_i("divider thickness", divider.outlineWidth.top, 2);
+        // A divider owns its COLOUR too, asserted as a relation to the panel's so
+        // the line cannot move.
+        fails += eq_i("divider fg equals the panel fg",
+                      int(divider.fg), int(base_fg("panel")));
+
+        ResolvedStyle card = base_style("card");
+        fails += eq_i("card radius", card.cornerRadius.tl, 6);
+        // A card is separated from the window by its FILL and from its neighbours
+        // by the GAP, so it carries no stroke by default. Asserted rather than
+        // assumed: a non-zero default here would put an outline round every pane.
+        fails += eq_i("card thickness is zero", card.outlineWidth.top, 0);
+        fails += eq_i("card shadow", card.shadow, 8);
+        // A pane's content inset is the card's padding.
+        fails += eq_i("card padding", card.padding.top, 10);
+
+        // The scrollbar thumb WIDTH is not a property of its own -- it is
+        // outlineWidth on a `scrollbar` style.
+        ResolvedStyle sb = base_style("scrollbar");
+        fails += eq_i("scrollbar thumb width", sb.outlineWidth.top, 6);
+        // A scrollbar owns its COLOUR and its TRANSLUCENCY as well as its width:
+        // muted at alpha 170, asserted as that pairing so the wash cannot move.
+        u32 mutedBase = base_fg("muted");
+        fails += eq_i("scrollbar wash is muted at alpha 170", int(sb.fg),
+                      int(color_rgba(color_r(mutedBase), color_g(mutedBase),
+                                     color_b(mutedBase), 170)));
+
+        // The two padding styles are RELATIVE: `base_style` resolves at a root font
+        // of 14 and an advance of 8, so these are 0.34rem -- a third of the font --
+        // truncating to 4, and one full advance.
+        ResolvedStyle bar = base_style("tabbar");
+        fails += eq_i("tab strip inset is a third of the root font",
+                      bar.padding.top, 4);
+        ResolvedStyle ctl = base_style("control");
+        fails += eq_i("a control's vertical padding is a third of the root font",
+                      ctl.padding.top, 4);
+        fails += eq_i("and its horizontal padding is one cell advance",
+                      ctl.padding.left, 8);
+
+        // --- THE PACK VARIES BY CONTEXT -------------------------------------
+        //
+        // The first entry in the default pack that answers differently depending
+        // on WHERE it is asked. Asserted here rather than only through a golden,
+        // because a golden proves the frame changed, not that it changed for this
+        // reason. These three say it exactly: the plain answer, the qualified
+        // answer, and that they DIFFER.
+        string[] inStatus;
+        push(inStatus, string("status"));
+        u32 plainMuted = base_fg("muted");
+        u32 barMuted = style_resolve(&BASE_STYLES, "muted", inStatus, 14, 8).fg;
+        fails += eq_i("muted is unchanged outside a status bar",
+                      int(plainMuted), int(color_rgb(0x8C, 0x94, 0xA6)));
+        fails += eq_i("and dimmer inside one", int(barMuted),
+                      int(color_rgb(0x85, 0x8C, 0x9E)));
+        fails += ok("which is the point: one name, two answers",
+                    plainMuted != barMuted);
+        // THE REASON IT IS DIMMER, as a property rather than as a colour. The bar
+        // sits a step BELOW the card on the surface ladder, so the same grey has
+        // more contrast on it; `muted@status` exists to undo that, and the check
+        // that it still does is "darker", not "equal to #858C9E" -- which the
+        // assertion above already pins.
+        fails += ok("the bar's ground is darker than a card's",
+                    base_bg("status") != base_bg("card"));
+        fails += ok("and the qualified muted is darker than the plain one",
+                    color_r(barMuted) < color_r(plainMuted));
+        // A context nobody qualified for still gets the general answer -- the
+        // cascade falls back rather than failing to match.
+        string[] inLog;
+        push(inLog, string("log"));
+        fails += eq_i("an unqualified context gets the general answer",
+                      int(style_resolve(&BASE_STYLES, "muted", inLog, 14, 8).fg),
+                      int(plainMuted));
+        // AND THEY MOVE WITH THE TYPE, which a pixel count could not: the inset is a
+        // share of the root FONT size, so a bigger font gets a bigger inset. That is
+        // why the units are not `px`.
+        fails += eq_i("the inset follows the font",
+                      style_resolve(&BASE_STYLES, "tabbar", no_ctx(), 14, 8).padding.top,
+                      4);
+        fails += eq_i("and twice the font gets twice the share, less rounding",
+                      style_resolve(&BASE_STYLES, "tabbar", no_ctx(), 28, 16).padding.top,
+                      9);
+
+        // Every corner and every edge, not just one, so a quad that resolved only
+        // its first component would be caught.
+        fails += ok("panel radius is all four corners",
+                    panel.cornerRadius.tl == panel.cornerRadius.tr
+                    && panel.cornerRadius.tr == panel.cornerRadius.br
+                    && panel.cornerRadius.br == panel.cornerRadius.bl);
+        fails += ok("panel thickness is all four edges",
+                    panel.outlineWidth.top == panel.outlineWidth.right
+                    && panel.outlineWidth.right == panel.outlineWidth.bottom
+                    && panel.outlineWidth.bottom == panel.outlineWidth.left);
+    }
+
+    // --- the application's own sheet, at Origin::App --------------------------
+    //
+    // The capability the cascade had no way to express: an app ships an opinion and
+    // a user's config cannot clobber it. Built the way a real app would -- kit pack
+    // first, then the app's sheet, then the config -- so the ORDER of adoption is
+    // part of what is being tested, not arranged to make the answer easy.
+    {
+        string appSheet = "{ \"styles\": { \"muted\": { \"fg\": \"#AABBCCFF\" } } }";
+        string userCfg  = "{ \"styles\": { \"muted\": { \"fg\": \"#112233FF\" } } }";
+
+        StyleTable t = StyleTable();
+        Style seed = string("muted");
+        style_put(&seed, PropVal::Fg(u32(0xEEEEEEFF)));
+        style_add(&t, move(seed));                       // the kit, at Origin::Kit
+
+        PackProblems ap;
+        pack_declare(&t, appSheet, &ap);                 // the app, at Origin::App
+        fails += eq_i("an app sheet parses clean", problem_count(&ap), 0);
+
+        PackProblems up;
+        StyleTable user = parse_styles(userCfg, &up);
+        fails += eq_i("a user sheet parses clean", problem_count(&up), 0);
+        style_merge_over(&t, &user, Origin::User);       // the user, LAST in the table
+
+        // The app wins despite the config being adopted AFTER it -- which is the
+        // whole claim. Under table order alone the user's entry would win, so this
+        // check is only satisfiable by origin.
+        ResolvedStyle r = style_resolve(&t, "muted", no_ctx(), 14, 8);
+        fails += eq_i("an app-declared style survives a user override",
+                      int(r.fg), int(u32(0xAABBCCFF)));
+
+        // THE FALSIFIER. The identical sheet, identical order, the ONLY difference
+        // being the origin it is adopted at -- and the config wins on table
+        // position. That isolates the result above to the origin
+        // rather than to anything about the sheet or the sequence.
+        StyleTable t2 = StyleTable();
+        Style seed2 = string("muted");
+        style_put(&seed2, PropVal::Fg(u32(0xEEEEEEFF)));
+        style_add(&t2, move(seed2));
+
+        PackProblems ap2;
+        StyleTable asUser = parse_styles(appSheet, &ap2);
+        style_merge_over(&t2, &asUser, Origin::User);    // same sheet, WEAKER origin
+        PackProblems up2;
+        StyleTable user2 = parse_styles(userCfg, &up2);
+        style_merge_over(&t2, &user2, Origin::User);
+
+        ResolvedStyle r2 = style_resolve(&t2, "muted", no_ctx(), 14, 8);
+        fails += eq_i("the same sheet at Origin::User does NOT survive",
+                      int(r2.fg), int(u32(0x112233FF)));
+
+        // A malformed app sheet reports and still adopts what parsed, like every
+        // other pack read -- one bad key costs its own line, not the sheet.
+        StyleTable t3 = StyleTable();
+        PackProblems bad;
+        pack_declare(&t3, "{ \"styles\": { \"card\": { \"fg\": \"not-a-colour\" } } }", &bad);
+        fails += ok("a malformed app sheet reports a problem", problem_count(&bad) > 0);
+    }
+
+    // --- axis, the container half of flexbox ---------------------------------
+    //
+    // The first ENUMERATED-WORD property in the format, so the reject case matters
+    // as much as the accept ones: a word the kit does not have must be reported,
+    // not quietly taken as a default, or a pack would lay out the wrong way with
+    // nothing said.
+    {
+        PackProblems p;
+        StyleTable t = parse_styles(
+            "{ \"styles\": { \"shell\": { \"axis\": \"row\" },"
+            " \"pane\": { \"axis\": \"column\" } } }", &p);
+        fails += eq_i("axis words parse clean", problem_count(&p), 0);
+
+        ResolvedStyle row = style_resolve(&t, "shell", no_ctx(), 14, 8);
+        ResolvedStyle col = style_resolve(&t, "pane", no_ctx(), 14, 8);
+        fails += ok("\"row\" is AXIS_HORIZONTAL", row.axis == AXIS_HORIZONTAL);
+        fails += ok("\"column\" is AXIS_VERTICAL", col.axis == AXIS_VERTICAL);
+
+        // CSS has `row-reverse`; this kit has two axes, so accepting the word and
+        // ignoring half its meaning would be the silent failure. Rejected instead.
+        PackProblems bad;
+        parse_styles("{ \"styles\": { \"shell\": { \"axis\": \"row-reverse\" } } }", &bad);
+        fails += eq_i("a word the kit does not have is reported", problem_count(&bad), 1);
+
+        PackProblems bad2;
+        parse_styles("{ \"styles\": { \"shell\": { \"axis\": 1 } } }", &bad2);
+        fails += eq_i("a non-string axis is reported", problem_count(&bad2), 1);
+
+        // UNSET IS NOT "HORIZONTAL". A style that never mentions axis must leave the
+        // caller's value alone, which is what keeps every stack in tree unchanged.
+        PackProblems q;
+        StyleTable t2 = parse_styles("{ \"styles\": { \"quiet\": { \"fg\": \"#FFFFFFFF\" } } }", &q);
+        ResolvedStyle unset = style_resolve(&t2, "quiet", no_ctx(), 14, 8);
+        fails += ok("an unset axis resolves to the zero value, not a guess",
+                    unset.axis == AXIS_VERTICAL);
+    }
+
+    return fails;
+}

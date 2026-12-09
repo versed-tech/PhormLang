@@ -1,0 +1,494 @@
+// ui_app -- the scaffolding every application on this kit needs, so a second one
+// does not begin by copying the first.
+//
+// Find the config, find the fonts, open the window, pump it, paint it, present it,
+// tear it down in the one order that works: that is what any app owes the user,
+// and without this module every app would carry its own copy of it.
+//
+// WHAT IS HERE AND WHAT IS NOT, because the line is not where it first looks.
+// This module holds everything that touches NO GENERATED SYMBOL: config,
+// fonts, window lifecycle, teardown order. The frame loop lives in `ui_app_run`
+// instead, and is generic, for a reason that is a property of the kit rather
+// than a preference -- see the note at the top of that file.
+//
+// THE DEMO KEEPS ITS OWN LOOP either way. Multi-window detach and scene
+// composition are kit-showcase features a shell does not have, and folding them
+// into a shared runner would be the wrong generalisation: the point of this
+// module is that the SECOND app is cheap, not that both apps are the same app.
+import std;
+import fs;
+import ui;
+import ui_gl;
+import ui_config;
+import gl_kit;
+
+// --- the windows --------------------------------------------------------------
+
+// A window, and which root of the widget tree it shows.
+//
+// THE PAIRING LIVES HERE, not in the tree, and that split is load-bearing: the
+// tree layer must not learn that an OS window exists. It is also why this struct
+// can be in a module at all while the loop cannot -- `root` is an int, not a
+// generated type.
+export struct AppWindow {
+    GlWindow gw;
+    // Which root of the tree this window shows; -1 for a slot whose window has
+    // been closed.
+    int root;
+    // Where focus was when the user last left this window. The OS gives keyboard
+    // focus to one window at a time, so the tree keeps ONE live focus; without a
+    // per-window memory, clicking back into a window would land focus wherever
+    // the other window happened to leave it.
+    int savedFocus;
+    // IS THIS SLOT SPOKEN FOR? Separate from `root >= 0`, and the separation is
+    // load-bearing: a window that has been handed out but not yet given a subtree
+    // is claimed and must not be handed out again, while one whose window closed
+    // is free even though both read `root < 0`. Deriving "free" from the root
+    // alone would give the first caller of `app_add_window` the MAIN window back --
+    // silently, because the two are indistinguishable at that moment.
+    bool claimed;
+};
+
+// NOT `Array<AppWindow>`, and not by choice: `Array` requires a copy constructor
+// of its element, and a `GlWindow` owns a GL context, its atlases and its
+// shaders. `stable_array` is the container for an owning element -- and its
+// STABILITY is separately load-bearing, because callers take the address of an
+// element and hold it across a frame, which Array's growth would dangle.
+stable_array<AppWindow, 4> _wins;
+
+export function app_window_count() -> size_t { return len(_wins); }
+
+export function app_window_at(size_t i) -> AppWindow* { return at(_wins, i); }
+
+// The first window, created if there is none.
+//
+// SELF-INITIALIZING, which is what lets call sites ignore ordering: the first
+// window is needed BEFORE it is opened, because the font is chosen while there
+// is still no context to rasterize into. `push_empty` hands back zeroed storage,
+// and a zeroed `GlWindow` is exactly what `GlWindow()` produces.
+export function app_main_window() -> AppWindow* {
+    if (len(_wins) == size_t(0)) {
+        AppWindow* first = push_empty(_wins);
+        first.root = -1;
+        first.savedFocus = -1;
+        first.claimed = true;
+        return first;
+    }
+    return at(_wins, 0);
+}
+
+// A slot for an additional window (the detach path). Reuses a RELEASED slot
+// before growing, so a session that opens and closes windows repeatedly does not
+// grow this list without bound.
+export function app_add_window() -> AppWindow* {
+    for 0..len(_wins) : i {
+        AppWindow* free = at(_wins, i);
+        if (!free.claimed) {
+            free.root = -1;
+            free.savedFocus = -1;
+            free.claimed = true;
+            return free;
+        }
+    }
+    AppWindow* fresh = push_empty(_wins);
+    fresh.root = -1;
+    fresh.savedFocus = -1;
+    fresh.claimed = true;
+    return fresh;
+}
+
+// Hand a slot back after its window has been closed.
+//
+// EXPLICIT RATHER THAN INFERRED. The caller is the only one that knows the
+// window is finished with -- this module cannot tell "about to be given a
+// subtree" from "emptied and closed" by looking, which is exactly the confusion
+// `claimed` exists to end.
+export function app_release_window(AppWindow* w) -> void {
+    w.root = -1;
+    w.savedFocus = -1;
+    w.claimed = false;
+}
+
+// --- where the app's files are --------------------------------------------------
+//
+// BESIDE THE SCRIPT, not in the working directory. A bare "ui.json" would
+// resolve against wherever the process happened to be launched from, so an app's
+// own config would be found only when it was started from the right place.
+
+function _beside_script(string name) -> string {
+    string[] a = args();
+    if (len(a) > 0) {
+        string base = parent(a[0]);
+        if (len(base) > 0) { return join(base, name); }
+    }
+    return name;
+}
+
+// The config file. `UI_CONFIG` overrides, which is what lets a test point an app
+// at a fixture without moving files around.
+//
+// DELIBERATELY NOT `PHORM_UI_CONFIG`: the PHORM_ prefix is the compiler's
+// registered-flag namespace, and this is an application's variable.
+export function app_config_path() -> string {
+    char* fromEnv = getenv("UI_CONFIG");
+    if (fromEnv !=@ null) {
+        string p = fromEnv;
+        if (len(p) > 0) { return p; }
+    }
+    return _beside_script("ui.json");
+}
+
+export function app_themes_dir() -> string {
+    return _beside_script("themes");
+}
+
+// THE FILE HALF OF PACK RESOLUTION, and the reason it is here rather than in
+// `ui_config`: that module is PURE -- text in, config out, no file I/O -- which
+// is what lets it gate headlessly. Reading a directory is the caller's job for
+// the same reason reading ui.json is.
+//
+// A FILE WINS OVER A BUILT-IN of the same name, so `themes/quiet-dark.json`
+// re-skins the default without anyone editing Phorm. That is the whole point of
+// packs being files: adding one is dropping one.
+function _pack_text_for(UiConfig* probe, string[]* problems) -> string {
+    if (len(probe.themePack) == 0) { return ""; }
+    string path = join(app_themes_dir(), `{probe.themePack}.json`);
+    if (!exists(path)) {
+        // Reported only when BOTH halves fail. `ui_config` stays quiet about an
+        // unknown name because it cannot see this directory, so this is the
+        // first place that can tell a typo from a file pack.
+        if (!probe.themePackBuiltin) {
+            push(problems,
+                 `themePack "{probe.themePack}": no built-in of that name and no {path}`);
+        }
+        return "";
+    }
+    FsResult<string> r = read_text(path);
+    if (r.tag != FsResult<string>::ok) {
+        push(problems, `themePack "{probe.themePack}": {path}: {r.error}`);
+        return "";
+    }
+    return r.ok;
+}
+
+// Read the app's configuration, pack and all.
+//
+// TWO PASSES, because of an ordering: a pack
+// sets `theme` / `chrome` / `effects` and so does the config, so a pack applied
+// after the file would overwrite the user's own settings with the pack's. Pass
+// one learns only the pack NAME; pass two is the real parse with the pack
+// underneath, where the cascade puts it.
+//
+// A MISSING FILE IS NOT A PROBLEM -- an app with no ui.json runs on defaults,
+// which is the ordinary case. An UNREADABLE one is, and says so: running on
+// defaults silently would look identical to a config that had been applied.
+export function app_load_config() -> UiConfig {
+    UiConfig fresh = UiConfig();
+    return app_load_config_over(&fresh, app_config_path());
+}
+
+// The same load, applied OVER a config already in hand and from a NAMED path.
+//
+// Two layers of config want the same pack resolution, and a caller that read the
+// second file itself would either skip packs or own a second copy of the lookup --
+// so the layering goes here, where `_pack_text_for` already is, rather than in the
+// application. A MISSING FILE IS THE BASE UNCHANGED, which is what makes the second
+// layer optional without the caller testing for it.
+export function app_load_config_over(UiConfig* base, string path) -> UiConfig {
+    if (!exists(path)) { return *base; }
+    FsResult<string> r = read_text(path);
+    if (r.tag != FsResult<string>::ok) {
+        UiConfig bad = *base;
+        push(bad.problems, `{path}: {r.error}`);
+        return bad;
+    }
+    // The probe reads the file's OWN `themePack`, so a workspace layer can name a
+    // pack the user's file did not -- and, not naming one, inherits whatever the
+    // layer beneath resolved rather than silently dropping back to the built-in.
+    UiConfig probe = parse_config_over(r.ok, base);
+    string[] packProblems;
+    string packText = _pack_text_for(&probe, &packProblems);
+    UiConfig c;
+    if (len(packText) > 0) { c = parse_config_with_pack_over(r.ok, packText, base); }
+    else                   { c = parse_config_over(r.ok, base); }
+    for packProblems : p { push(c.problems, p); }
+    return c;
+}
+
+// --- the face ------------------------------------------------------------------
+
+// THE APP'S DEFAULT FACE, named in ONE place.
+//
+// Face 0 does not go through `gl_add_face` -- it is the surface's own face, set
+// by `gl_set_font` -- but it carries the same cross-window requirement: a second
+// window opened without naming a font would find an empty regular path, load
+// nothing, and paint its backgrounds with not one character of text on them.
+//
+// A CONFIGURED FACE REPLACES THE PLATFORM DEFAULT rather than merging with it.
+// Someone who names a regular path and no bold one wants THAT face; pairing their
+// choice with the platform's bold would be a worse answer than letting the
+// surface synthesise bold from the face they actually picked.
+// WHERE A PREFERRED FACE MIGHT LIVE, best first.
+//
+// The font files are deliberately NOT in the repo. Iosevka was chosen because it ships
+// COMPLETE rather than subset to Latin -- it and its companion Aile are the only faces
+// measured that carry the U+2500 box drawing the table widget rules its columns with, and
+// every Google-Fonts-distributed candidate renders that table as tofu. That completeness
+// is what costs 10.8 MB per weight. Forty-odd megabytes of binary that git would keep
+// forever, to avoid a fallback that has to exist anyway for every machine without them,
+// is the wrong trade -- so the face is PROBED FOR and Consolas catches the miss.
+//
+// `UI_FONT_DIR` overrides.
+//
+// NOT `PHORM_FONT_DIR`: the PHORM_ prefix belongs to the compiler's flag registry, which
+// validates the whole namespace and aborts on a name it does not know ("unknown flag env
+// var"). Same reasoning, and the same naming family, as the demo's UI_CONFIG / UI_SHOT.
+function _font_dirs() -> string[] {
+    string[] dirs;
+    // AN OVERRIDE REPLACES THE SEARCH PATH rather than being tried first. Naming a font
+    // directory and then silently falling through to three others is the surprising
+    // reading, and it also makes the fallback untestable: pointing this at an empty
+    // directory is how you exercise the Consolas path on a machine that HAS the faces.
+    char* named = getenv("UI_FONT_DIR");
+    if (named !=@ null) {
+        push(dirs, string(named));
+        return dirs;
+    }
+    #if (PLATFORM == "Windows")
+    // An ORDINARY INSTALL counts too, and the per-user directory comes first because
+    // installing a font without admin rights is what lands it there.
+    char* localApp = getenv("LOCALAPPDATA");
+    if (localApp !=@ null) {
+        push(dirs, string(localApp) + string("/Microsoft/Windows/Fonts"));
+    }
+    push(dirs, string("C:/Windows/Fonts"));
+    #else
+    char* home = getenv("HOME");
+    if (home !=@ null) { push(dirs, string(home) + string("/.local/share/fonts")); }
+    push(dirs, string("/usr/share/fonts/truetype"));
+    #endif
+    return dirs;
+}
+
+// The first directory holding BOTH halves.
+//
+// BOTH, and not either: a regular found without its bold would pair a chosen face with a
+// bold from somewhere else, which is the merge the comment above refuses to do for a
+// configured face. Half a family present is a miss, and the fallback pair is the answer.
+function _find_face_pair(string regularName, string boldName,
+                         string* regular, string* bold) -> bool {
+    string[] dirs = _font_dirs();
+    for dirs : d {
+        string r = d + string("/") + regularName;
+        string b = d + string("/") + boldName;
+        if (is_file(r) && is_file(b)) {
+            regular = r;
+            bold = b;
+            return true;
+        }
+    }
+    return false;
+}
+
+export function app_font_paths(UiConfig* cfg, string* regular, string* bold) -> void {
+    if (len(cfg.font.path) > 0) {
+        regular = cfg.font.path;
+        bold = cfg.font.boldPath;
+        return;
+    }
+    // IOSEVKA BY MEASUREMENT, not by taste: the only candidate carrying box drawing, and
+    // at 0.5em per character against everyone else's 0.6em it fits 182 columns where
+    // Consolas fits 160.
+    if (_find_face_pair("Iosevka-Regular.ttf", "Iosevka-Bold.ttf",
+                        regular, bold)) {
+        return;
+    }
+    #if (PLATFORM == "Windows")
+    regular = string("C:/Windows/Fonts/consola.ttf");
+    bold = string("C:/Windows/Fonts/consolab.ttf");
+    #else
+    regular = string("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf");
+    bold = string("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf");
+    #endif
+}
+
+// The PROPORTIONAL half of the pair, resolved the same way and for the same reason: an
+// app that registers a sans for its prose runs should not carry its own copy of the
+// platform's font paths, or the mono and the sans end up chosen in two different
+// places with only one of them configurable.
+export function app_sans_paths(UiConfig* cfg, string* regular, string* bold) -> void {
+    if (len(cfg.font.sansPath) > 0) {
+        regular = cfg.font.sansPath;
+        bold = cfg.font.sansBoldPath;
+        return;
+    }
+    // AILE IS IOSEVKA'S OWN PROPORTIONAL CUT, and that is the whole reason to prefer it
+    // over a better-known sans: measured, the two share every vertical metric exactly
+    // (upem 1000, cap 11.0, x-height 7.8, declared line box 18.8) while i/M separates them
+    // 1.000 to 0.375. The pair needs no size compensation BY CONSTRUCTION rather than by
+    // luck, and Aile is the only proportional face measured that also carries box drawing.
+    if (_find_face_pair("IosevkaAile-Regular.ttf", "IosevkaAile-Bold.ttf",
+                        regular, bold)) {
+        return;
+    }
+    #if (PLATFORM == "Windows")
+    regular = string("C:/Windows/Fonts/segoeui.ttf");
+    bold = string("C:/Windows/Fonts/segoeuib.ttf");
+    #else
+    regular = string("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+    bold = string("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf");
+    #endif
+}
+
+// --- opening a window -----------------------------------------------------------
+
+// The handlers an app wants on EVERY window it opens. Registered here
+// rather than by the caller afterwards, because handlers are per window and the
+// caller that remembers on the startup path is the caller that forgets on the
+// detach path -- and that failure is silent: one window behaves like a custom
+// frame and the other quietly does not.
+//
+// A LIST RATHER THAN A CALLBACK, so the set is data an app declares once and
+// this module can apply to a window the app never sees itself.
+export struct AppHandler {
+    u32 msg;
+    MsgHandler fn;
+};
+
+AppHandler[] _handlers;
+
+// Declare a handler for every window this module opens, including ones opened
+// later. Answers false for a message `gl_kit` answers itself, passing the
+// refusal straight through rather than storing something that could never fire.
+export function app_declare_handler(u32 msg, MsgHandler fn) -> bool {
+    if (handler_reserved(msg)) { return false; }
+    AppHandler h;
+    h.msg = msg;
+    h.fn = fn;
+    push(_handlers, h);
+    return true;
+}
+
+// EVERY WINDOW GETS THE SAME SET, which is the invariant this exists for.
+// Called on the way out of both open paths below.
+function _install_handlers(AppWindow* w) -> void {
+    for 0..len(_handlers) : i {
+        AppHandler* h = at(_handlers, i);
+        gl_add_handler(&w.gw, h.msg, h.fn);
+    }
+    // ONLY IF SOMETHING WAS INSTALLED. A frame handler has to be asked for --
+    // the WM_NCCALCSIZE sent from inside CreateWindowExW is already gone by the
+    // time a handler can be registered, so the non-client area must be
+    // recomputed once afterwards or a custom frame simply never appears. An app
+    // with no handlers has nothing to recompute, and asking anyway would cost a
+    // pointless resize on every window every run.
+    if (len(_handlers) > 0) { gl_refresh_frame(&w.gw); }
+}
+
+// Open the app's main window from its config.
+//
+// EVERY DIMENSION COMES FROM THE CONFIG, which is the point: the window no
+// longer changes size when the font does.
+//
+// THE FONT IS NAMED BEFORE THE WINDOW EXISTS, and that ordering is what makes it
+// one rasterize rather than two -- the paths are remembered while there is no
+// context and loaded by the enter.
+// THE TEXT SERVICE, served through the main window: the "mono" and "sans" families a
+// style's `family` names, from the same configured paths as the window's own font.
+// One place, so the paths the kit lays out with and the ones the window draws with
+// cannot be chosen twice.
+export function app_install_text(UiCore* core, UiConfig* cfg) -> void {
+    string regular;
+    string bold;
+    app_font_paths(cfg, &regular, &bold);
+    gl_add_family("mono", regular, bold);
+    string sansRegular;
+    string sansBold;
+    app_sans_paths(cfg, &sansRegular, &sansBold);
+    gl_add_family("sans", sansRegular, sansBold);
+    gl_install_text_service(&app_main_window().gw, core);
+}
+
+// FALLBACK FACES for what the text faces lack -- emoji above all, which a model writes into its
+// headings. The platform's own, tried in order; one that is not installed is skipped.
+bool _fallbacksAdded = false;
+
+function _add_fallbacks() -> void {
+    if (_fallbacksAdded) { return; }
+    _fallbacksAdded = true;
+    #if (PLATFORM == "Windows")
+    string[] paths = ["C:/Windows/Fonts/seguiemj.ttf", "C:/Windows/Fonts/seguisym.ttf"];
+    #else
+    string[] paths = ["/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
+                      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
+    #endif
+    for paths : p { if (is_file(*p)) { gl_add_fallback(*p); } }
+}
+
+export function app_open_main(UiConfig* cfg) -> bool {
+    AppWindow* w = app_main_window();
+    string regular;
+    string bold;
+    app_font_paths(cfg, &regular, &bold);
+    gl_set_font(&w.gw, regular, bold);
+    _add_fallbacks();
+
+    if (!gl_enter_px(&w.gw, cfg.window.title, cfg.window.width, cfg.window.height,
+                     cfg.window.minWidth, cfg.window.minHeight,
+                     cfg.font.size, cfg.window.targetFps,
+                     cfg.window.resizable)) {
+        return false;
+    }
+    _install_handlers(w);
+    return true;
+}
+
+// Open an ADDITIONAL window -- the detach path. Same face, same handlers, same
+// font size; only the geometry differs, because what is being opened is another
+// view of the same application rather than another application.
+export function app_open_extra(UiConfig* cfg, AppWindow* w, string title,
+                               int width, int height) -> bool {
+    string regular;
+    string bold;
+    app_font_paths(cfg, &regular, &bold);
+    gl_set_font(&w.gw, regular, bold);
+
+    if (!gl_enter_px(&w.gw, title, width, height,
+                     cfg.window.minWidth, cfg.window.minHeight,
+                     cfg.font.size, cfg.window.targetFps, true)) {
+        return false;
+    }
+    _install_handlers(w);
+    return true;
+}
+
+// --- shutting down ----------------------------------------------------------------
+
+// THE ORDER HERE IS THE WHOLE FUNCTION.
+//
+// A GL object belongs to the context that made it, so each window's objects must
+// be released while THAT window's context is current -- which is why this makes
+// each one current rather than tearing down from wherever the last frame left
+// off.
+//
+// THE SHARED FACES GO FIRST, while a context is still current. They outlive any
+// single window, so no window's teardown can be trusted to take them: the store
+// dropping at process exit would call glDeleteTextures with nothing current.
+//
+// NEWEST FIRST for the windows themselves: a detached window goes before the main
+// one, which is the reverse of the order they were created in and leaves the
+// share group's last member for last.
+export function app_shutdown() -> void {
+    if (len(_wins) == size_t(0)) { return; }
+    gl_make_current(&at(_wins, 0).gw);
+    gl_faces_shutdown();
+
+    for 0..len(_wins) : i {
+        AppWindow* w = at(_wins, len(_wins) - size_t(1) - i);
+        if (w.root < 0) { continue; }
+        gl_chrome_shutdown(&w.gw);
+        gl_effects_shutdown(&w.gw);
+        gl_leave(&w.gw);
+        w.root = -1;
+    }
+}

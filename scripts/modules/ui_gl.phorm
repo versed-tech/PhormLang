@@ -1,0 +1,3230 @@
+// GL surface: window, input and rendering behind enter / leave / size / poll /
+// present.
+//
+// Widgets paint a display list -- chrome and laid-out lines of text -- and this
+// draws it. It is the only backend, but the boundary stays, because it is what a
+// remote or headless surface would slot into. Keys arrive as events with a
+// modifier state, and a cell is drawn where we put it.
+//
+// Layering, not a fork: something below has to supply the window, the input
+// queue and glyph rasterization, none of which OpenGL itself does. `gl_kit`
+// does (see below). Raw GL stays available INSIDE this module -- the kit hands
+// over a live context -- if the draw path ever needs instancing, a decision for
+// a profiler and not for now.
+
+import std;
+import ui;
+// THE SURFACE, ours. Win32 + WGL sit behind this module: the window, the GL
+// context, the quad batch, the input queues and the render targets all come from
+// `gl_kit`, whose handle types release on drop, so there is nothing to unload.
+import gl_kit;
+import foreign_handle;   // is_null of the window handle gl_system_menu takes
+import gl_font;      // atlas pack + GlyphSlot
+import png;          // save_png, for screenshots
+import ttf;          // the face's own metric tables
+// ONLY for the text service (`gl_install_text_service`), which the kit measures
+// through, and the layout reset a face reload owes it. The per-FRAME boundary stays
+// decoupled on purpose -- `gl_present` takes the ground colours, a DecorList and
+// the text-line pool, never a UiCore -- and installing a service is a setup call,
+// which is a different kind of thing. `ui_core` imports only `ui`, so there is no
+// cycle.
+import ui_core;
+import image;
+
+// TWO MODULES DEFINE `Rect` AND THIS ONE NEEDS BOTH. `ui`'s is the LAYOUT rect a
+// widget is given; gl_kit's is the DRAW rect a quad is placed at. They hold the
+// same four numbers and mean different things, so the alias is not a workaround
+// for a name clash -- it is the distinction this file makes.
+using GlRect = gl_kit.Rect;
+// Atlas types live in gl_font so games can draw text without importing ui_gl.
+using GlyphSlot = gl_font.GlyphSlot;
+using GlAtlas = gl_font.FontAtlas;
+
+// ---------------------------------------------------------------------------
+// Key mapping -- PURE, so it is testable without a window
+// ---------------------------------------------------------------------------
+//
+// The fiddly logic is kept pure so a selftest can gate it with no surface at all.
+// Opening a window to check that F5 maps to F5 would be the same mistake as
+// reading pixels back to check what a widget painted.
+
+// KEYCODES COME FROM `gl_kit`. The kit PRODUCES these codes, so the kit owns
+// the vocabulary; a second copy here would agree with it only until someone
+// edited one of them.
+
+function _fkey(int n) -> KeyCode {
+    if (n == 0)  { return KeyCode::F1(); }
+    if (n == 1)  { return KeyCode::F2(); }
+    if (n == 2)  { return KeyCode::F3(); }
+    if (n == 3)  { return KeyCode::F4(); }
+    if (n == 4)  { return KeyCode::F5(); }
+    if (n == 5)  { return KeyCode::F6(); }
+    if (n == 6)  { return KeyCode::F7(); }
+    if (n == 7)  { return KeyCode::F8(); }
+    if (n == 8)  { return KeyCode::F9(); }
+    if (n == 9)  { return KeyCode::F10(); }
+    if (n == 10) { return KeyCode::F11(); }
+    if (n == 11) { return KeyCode::F12(); }
+    return KeyCode::Unknown();
+}
+
+// A kit keycode plus the modifier state, as the KeyEvent the widget kit
+// already consumes. Letters map to their LOWERCASE base with shift reported in
+// mods, matching the binding convention -- one binding table serves any
+// surface, which is the point of sharing KeyEvent.
+export function gl_key_map(int key, u8 mods) -> KeyEvent {
+    if (key == KEY_ENTER || key == KEY_KP_ENTER) {
+        return KeyEvent(KeyCode::Enter(), u8(0), mods);
+    }
+    if (key == KEY_TAB)       { return KeyEvent(KeyCode::Tab(), u8(0), mods); }
+    if (key == KEY_BACKSPACE) { return KeyEvent(KeyCode::Backspace(), u8(0), mods); }
+    if (key == KEY_ESCAPE)    { return KeyEvent(KeyCode::Esc(), u8(0), mods); }
+    if (key == KEY_INSERT)    { return KeyEvent(KeyCode::Insert(), u8(0), mods); }
+    if (key == KEY_DELETE)    { return KeyEvent(KeyCode::Delete(), u8(0), mods); }
+    if (key == KEY_RIGHT)     { return KeyEvent(KeyCode::Right(), u8(0), mods); }
+    if (key == KEY_LEFT)      { return KeyEvent(KeyCode::Left(), u8(0), mods); }
+    if (key == KEY_DOWN)      { return KeyEvent(KeyCode::Down(), u8(0), mods); }
+    if (key == KEY_UP)        { return KeyEvent(KeyCode::Up(), u8(0), mods); }
+    if (key == KEY_PAGE_UP)   { return KeyEvent(KeyCode::PageUp(), u8(0), mods); }
+    if (key == KEY_PAGE_DOWN) { return KeyEvent(KeyCode::PageDown(), u8(0), mods); }
+    if (key == KEY_HOME)      { return KeyEvent(KeyCode::Home(), u8(0), mods); }
+    if (key == KEY_END)       { return KeyEvent(KeyCode::End(), u8(0), mods); }
+    if (key >= KEY_F1 && key <= KEY_F12) {
+        return KeyEvent(_fkey(key - KEY_F1), u8(0), mods);
+    }
+    // Printable keys are reported by their ASCII VALUE -- 45 is '-', 61 is '=',
+    // 48..57 the digits, 65..90 the letters. Handling only A-Z would silently
+    // drop every digit and punctuation chord: Ctrl+= and Ctrl+- would parse into
+    // good bindings that no keypress could ever match, so the commands would
+    // look unbound rather than broken.
+    //
+    // Nothing named lives below 256 in this numbering, so the range is
+    // unambiguous.
+    if (key >= 32 && key <= 96) {
+        u32 c = key;
+        // Lowercase base with shift in mods, matching the binding convention.
+        if (c >= u32('A') && c <= u32('Z')) { c = c + u32(32); }
+        return KeyEvent(KeyCode::Char(), c, mods);
+    }
+    // Keypad +/- so zoom works from either place on the keyboard.
+    if (key == KEY_KP_SUBTRACT) { return KeyEvent(KeyCode::Char(), u8('-'), mods); }
+    if (key == KEY_KP_ADD)      { return KeyEvent(KeyCode::Char(), u8('+'), mods); }
+    if (key == KEY_KP_EQUAL)    { return KeyEvent(KeyCode::Char(), u8('='), mods); }
+    return KeyEvent(KeyCode::Unknown(), u8(0), mods);
+}
+
+// Is NumLock on?
+//
+// The kit's modifier mask carries shift/control/alt/super, not the lock keys, so
+// NumLock has to come from the OS directly. Without it the keypad cannot be
+// interpreted at all -- see gl_keypad_resolve.
+#if (PLATFORM == "Windows")
+// A Win32 RECT: four screen-space EDGES, in that order -- not an x/y/w/h float
+// rect like `ui.Rect`. Passing the wrong one to GetWindowRect would write eight
+// bytes of integer edges over a float pair and then read the answer as
+// coordinates that are not there.
+// NAMED FOR THIS MODULE, because gl_kit declares the same ABI struct for its own
+// AdjustWindowRect/GetClientRect calls and the two are ambiguous unqualified.
+// Duplicated rather than shared: it is four integers describing a Win32 call's
+// output, and each module declaring what its own externs need is what keeps
+// gl_kit's platform surface private to gl_kit.
+struct UiWin32Rect {
+    i32 left;
+    i32 top;
+    i32 right;
+    i32 bottom;
+};
+
+#from "user32" {
+    extern function GetKeyState(int nVirtKey) -> i16;
+    // The PHYSICAL key state, straight from the OS. See gl_mods.
+    extern function GetAsyncKeyState(int nVirtKey) -> i16;
+    // The window's own system menu -- Move / Size / Minimize / Maximize /
+    // Close. See gl_system_menu for why this window has to raise it by hand.
+    extern function GetSystemMenu(Hwnd hWnd, int bRevert) -> Hmenu;
+    extern function GetWindowRect(Hwnd hWnd, UiWin32Rect* lpRect) -> int;
+    extern function TrackPopupMenu(Hmenu hMenu, u32 uFlags, int x, int y,
+                                   int nReserved, Hwnd hWnd, u8* prcRect) -> int;
+    extern function PostMessageW(Hwnd hWnd, u32 msg, u64 wParam, i64 lParam) -> int;
+    // SYNCHRONOUS: returns only once the window procedure has finished with the
+    // message. That ordering is load-bearing -- see gl_system_menu.
+    extern function SendMessageW(Hwnd hWnd, u32 msg, u64 wParam, i64 lParam) -> i64;
+    extern function SetForegroundWindow(Hwnd hWnd) -> int;
+    // Synthesize a key event. Used to hand back the Alt release that opening
+    // the system menu swallows -- see gl_system_menu.
+    extern function keybd_event(u8 bVk, u8 bScan, u32 dwFlags, u64 dwExtraInfo) -> void;
+}
+#else
+// XKB carries the lock state for every indicator in one mask, so this is a
+// single call plus a display connection -- no event loop, no key tracking.
+// libX11 rather than a Wayland protocol on purpose: the GL surface reaches a
+// Wayland session through XWayland, so this asks the same server the window is
+// already drawing through rather than opening a second, unrelated connection.
+#from "libX11.so.6" {
+    extern function XOpenDisplay(char* name) -> u8*;
+    extern function XkbGetIndicatorState(u8* dpy, u32 deviceSpec, u32* state) -> int;
+}
+#endif
+
+// PREFIXED FOR THIS MODULE. gl_kit declares the same SDK names for its VK-to-kit
+// key translation, and two unqualified globals of one name are ambiguous. The
+// kit's copy keeps the bare SDK spelling because there it sits in a table whose
+// whole job is matching the SDK; these five are ui_gl's own GetAsyncKeyState
+// arguments.
+const int _UI_VK_NUMLOCK = 0x90;
+
+#if (PLATFORM != "Windows")
+// XkbUseCoreKbd: "whichever keyboard the core protocol is using", which is the
+// one whose NumLock the user just pressed.
+const u32 _XKB_USE_CORE_KBD = 0x0100;
+// Indicator 1 in the standard XKB order (0 = Caps, 1 = Num, 2 = Scroll).
+const u32 _XKB_NUMLOCK_MASK = 0x02;
+
+// The display connection is opened ONCE and kept: XOpenDisplay is a round trip
+// and gl_numlock is called every frame. Null means no X server reachable (a
+// pure-Wayland session with no XWayland), which is a real configuration rather
+// than an error -- gl_numlock says so by falling back below.
+u8* _x_display = null;
+bool _x_display_tried = false;
+#endif
+
+export function gl_numlock() -> bool {
+#if (PLATFORM == "Windows")
+    // The LOW bit is the toggle state; the high bit is "currently held down",
+    // which is a different question and the wrong one here.
+    return (int(GetKeyState(_UI_VK_NUMLOCK)) & 1) != 0;
+#else
+    if (!_x_display_tried) {
+        _x_display_tried = true;
+        _x_display =@ XOpenDisplay(null);   // null = use $DISPLAY
+    }
+    // No X server: assume NumLock on, which leaves the keypad meaning digits. Stated rather than silently assumed.
+    if (_x_display ==@ null) { return true; }
+
+    u32 state = 0;
+    if (XkbGetIndicatorState(_x_display, _XKB_USE_CORE_KBD, &state) != 0) {
+        return true;   // query failed; same fallback
+    }
+    return (state & _XKB_NUMLOCK_MASK) != 0;
+#endif
+}
+
+#if (PLATFORM == "Windows")
+const u32 _WM_SYSCOMMAND = 0x0112;
+// Return the chosen command instead of posting it, and hang the menu below and
+// to the right of the point given.
+const u32 _TPM_RETURNCMD = 0x0100;
+const u32 _TPM_LEFTALIGN = 0x0000;
+const u32 _TPM_TOPALIGN  = 0x0000;
+// keybd_event's "this is a release, not a press".
+const u32 _KEYEVENTF_KEYUP = 2;
+#endif
+
+// RAISE THE WINDOW'S SYSTEM MENU -- Move, Size, Minimize, Maximize, Close.
+//
+// Alt+Space is a WINDOW MANAGER chord, not an application one, and it is the
+// keyboard-only route to moving and resizing a window.
+//
+// The kit's own window procedure records a SYSKEY and then falls through to
+// DefWindowProc rather than consuming it (only plain WM_KEYDOWN returns
+// handled), so whether DefWindowProc would raise the menu itself is not
+// asserted either way here; this explicit path is what is tested.
+//
+// We already see the chord in our own key polling, so we ask the OS for this
+// window's system menu and track it ourselves. The RESULT goes back through the
+// window as an ordinary WM_SYSCOMMAND, so SC_MOVE / SC_SIZE / SC_MINIMIZE /
+// SC_MAXIMIZE / SC_CLOSE all reach DefWindowProc and do what they say.
+//
+// TrackPopupMenu is MODAL: it runs its own message pump and does not return
+// until the menu is dismissed, so this frame's render loop stops for as long as
+// the menu is up and the window keeps showing its last presented frame.
+//
+// Returns whether a menu was raised, so the caller knows whether to swallow the
+// key. False on any platform without a system menu, and on Windows if the
+// window is not up yet.
+// TAKES THE HANDLE, not the GlWindow: raising the system menu needs a window
+// HANDLE and nothing else about the surface. It also keeps this function in the
+// pure, window-free half of the file, which is what lets the selftest reach it.
+export function gl_system_menu(Hwnd hwnd) -> bool {
+#if (PLATFORM == "Windows")
+    if (is_null(hwnd)) { return false; }
+    // bRevert 0: the window's CURRENT menu, with whatever items are greyed for
+    // its present state. Passing 1 would reset the menu to the default and hand
+    // back nothing usable.
+    Hmenu menu = GetSystemMenu(hwnd, 0);
+    if (is_null(menu)) { return false; }
+
+    // Anchored to the window's top-left, which is where this menu comes from
+    // when the title bar is clicked -- the position is part of what identifies
+    // it.
+    UiWin32Rect wr;
+    if (GetWindowRect(hwnd, &wr) == 0) { return false; }
+
+    // Documented pairing: foreground before, a message after. TrackPopupMenu
+    // will not dismiss on a click outside an unfocused window, and without a
+    // message posted behind it the menu can stay up after a click-away.
+    SetForegroundWindow(hwnd);
+    int cmd = TrackPopupMenu(menu, _TPM_RETURNCMD | _TPM_LEFTALIGN | _TPM_TOPALIGN,
+                             wr.left, wr.top, 0, hwnd, null);
+    PostMessageW(hwnd, 0, 0, 0);   // WM_NULL, the "wake up" half of that pairing
+
+    // 0 means dismissed without choosing, which is not a failure -- the menu
+    // was still raised, and the key was still ours to swallow.
+    //
+    // SENT, NOT POSTED. Posting queues the command and returns immediately, so
+    // anything inspecting the window's state afterwards would see it before the
+    // command (a Maximize, say) had happened. Sending finishes the command first.
+    if (cmd != 0) { SendMessageW(hwnd, _WM_SYSCOMMAND, cmd, 0); }
+
+    // NOTHING CLEARS THE STUCK ALT HERE, deliberately.
+    //
+    // The menu eats the Alt key-up -- Win32 sends no WM_KEYUP to a window that
+    // is not focused, and the menu holds focus while it is up -- so Alt stays
+    // latched, every later key arrives as Alt+something, and `gl_text_allowed`
+    // correctly refuses to type any of them.
+    //
+    // No one-shot clear here can work: THE LATCH IS NOT CREATED BY THE MENU. It
+    // is created by carrying out the command the menu returned, which happens on
+    // a later turn of the message pump -- after this function has returned. That
+    // is also why the symptom follows Maximize and never a plain dismissal: a
+    // dismissal returns no command.
+    //
+    // The repair therefore lives in `_unstick_alt`, checked once per poll until
+    // the latch is gone.
+    return true;
+#else
+    // X11 and Wayland have no equivalent an application raises for itself: the
+    // window menu belongs to the compositor, and Alt+Space is its binding to
+    // change or unbind. Nothing to do, and nothing to swallow.
+    return false;
+#endif
+}
+
+// A keypad key is TWO keys, and which one it is depends on NumLock.
+//
+// The kit reports the PHYSICAL key -- keypad 7 is always KEY_KP_7, whether it
+// meant `7` or `Home` -- so nothing downstream can tell the difference. With
+// NumLock on the OS also emits a character, and the digit arrives through the
+// character queue like any other text. With NumLock off there is no character
+// and the key means Home, which is the ONLY thing that key does on a laptop
+// without a separate navigation cluster.
+//
+// So: resolve the physical key to what it currently means, and let the
+// ordinary mapping handle it from there. Home reached this way is
+// indistinguishable from Home on a full keyboard, mods included, which is why
+// this belongs here rather than as a second set of arms in gl_key_map.
+//
+// Returns the key unchanged when it is not a keypad key or when NumLock is on
+// -- in which case the digit is dropped by gl_key_map and delivered as text.
+export function gl_keypad_resolve(int key, bool numLock) -> int {
+    if (numLock) { return key; }
+    if (key == KEY_KP_7) { return KEY_HOME; }
+    if (key == KEY_KP_1) { return KEY_END; }
+    if (key == KEY_KP_9) { return KEY_PAGE_UP; }
+    if (key == KEY_KP_3) { return KEY_PAGE_DOWN; }
+    if (key == KEY_KP_8) { return KEY_UP; }
+    if (key == KEY_KP_2) { return KEY_DOWN; }
+    if (key == KEY_KP_4) { return KEY_LEFT; }
+    if (key == KEY_KP_6) { return KEY_RIGHT; }
+    if (key == KEY_KP_0) { return KEY_INSERT; }
+    if (key == KEY_KP_DECIMAL) { return KEY_DELETE; }
+    // KP_5 is the hole in the middle of the cluster and means nothing with
+    // NumLock off. Left as itself, so it maps to Unknown and is dropped.
+    return key;
+}
+
+// A modifier key is a HELD state, never an event -- reporting Ctrl as a
+// keypress would fire a binding every time someone reached for a chord.
+export function gl_is_modifier(int key) -> bool {
+    return key == KEY_LEFT_SHIFT   || key == KEY_RIGHT_SHIFT
+        || key == KEY_LEFT_CONTROL || key == KEY_RIGHT_CONTROL
+        || key == KEY_LEFT_ALT     || key == KEY_RIGHT_ALT
+        || key == KEY_LEFT_SUPER   || key == KEY_RIGHT_SUPER;
+}
+
+// Should a typed character be delivered as text?
+//
+// A chord arrives through BOTH queues: Ctrl+S shows up as the S key AND may
+// surface as a character. Delivering both would insert an 's' into the focused
+// input every time a shortcut fired,
+// so text is suppressed whenever Ctrl or Alt is held. Shift is NOT a
+// suppressor: Shift+A is how capital letters are typed.
+export function gl_text_allowed(u8 mods) -> bool {
+    return (mods & MOD_CTRL) == u8(0) && (mods & MOD_ALT) == u8(0);
+}
+
+// ---------------------------------------------------------------------------
+// Colour: packed RGBA -> gl_kit Color
+// ---------------------------------------------------------------------------
+//
+// Runs carry their colour outright, so the resolver's one job is deciding what
+// COLOR_DEFAULT looks like: the `window` style's foreground/background rather
+// than white-on-black, since a run that declined to choose a colour is asking to
+// blend in, and guessing white-on-black is what makes a light theme unreadable.
+//
+// A style packs its colour as 0xRRGGBBAA bytes; `gl_kit`'s Color is four
+// floats, so `rgba` divides each channel by 255 -- a real conversion, not a
+// reinterpretation.
+//
+// The ground colours are cached on the surface rather than threaded through
+// every draw call: the resolver is called per run, `gl_present` already
+// receives them once per frame, and passing them down through `_draw_decor` and
+// `_draw_text_line` would put a parameter on two functions that have no other
+// reason to know what a ground is. `_resolve` itself is below `GlWindow`, which
+// it takes.
+
+function _to_color(u32 c) -> Color {
+    return rgba(color_r(c), color_g(c), color_b(c), color_a(c));
+}
+
+// ---------------------------------------------------------------------------
+// Surface state
+// ---------------------------------------------------------------------------
+
+// GlyphSlot / GlAtlas (= gl_font.FontAtlas) -- factored to gl_font.phorm.
+
+// ONE FACE OF THE SET: a (family, size) pair, rasterized.
+//
+// Weight is NOT a separate face -- it is a style on a cell, so bold shares the
+// lattice of the text around it and a line of mixed weight still lines up. That
+// is why a face owns two atlases rather than being two faces.
+//
+// Its own `cellW`/`cellH`/`textDy`, because those are what "a different size"
+// means: the lattice is not global.
+// ADVANCES ALREADY ASKED FOR, in pixels, for one face at one weight. Zed's `LineWrapper`
+// shape: a fixed array for ASCII, a map for everything else. After a glyph's first
+// sighting, measuring a line is a sum of cached numbers -- which is the monospace fast
+// path for ANY font, with no special mono code. -1 marks an ASCII slot not yet asked.
+//
+// NO CONSTRUCTOR, like the `GlFace` that holds one: zero-init leaves `ascii` empty, and
+// `_advance_cached` fills it on first use, so there is one way to get a usable cache.
+export struct AdvanceCache {
+    double[] ascii;
+    umap<int, double> other;
+};
+
+export struct GlFace {
+    Face face;
+    Face boldFace;
+    AdvanceCache advRegular;
+    AdvanceCache advBold;
+    GlAtlas atlas;
+    GlAtlas atlasBold;
+    GlAtlas atlasItalic;
+    GlAtlas atlasBoldItalic;
+    string regularPath;
+    string boldPath;
+    int fontSize;
+    i32 cellW;
+    i32 cellH;
+    i32 textDy;
+    bool ready;
+    // The codepoints this face's atlases were last built with. A face outlives any one
+    // window and each window grows its own list, so the face keeps its own: a rebuild
+    // takes the UNION of this and the asking window's list, and two windows never take
+    // turns dropping each other's glyphs. A codepoint here whose outline failed to
+    // rasterize has no slot, and stays here, so it cannot trigger a rebuild per frame.
+    int[] codes;
+    uset<int> codeSet;
+};
+
+// NO CONSTRUCTOR: universal zero-init already says `ready = false`, and since the
+// type owns textures, `T x = T();` would be a copy-assign from a temporary, which
+// a type with a destructor and no copy rightly refuses. `GlFace f;` is the whole
+// of it.
+
+export struct GlSurface {
+    i32 cellW;
+    i32 cellH;
+    // Where a glyph's line box starts inside its cell. Cached rather than
+    // recomputed per glyph: it depends only on the face and the size, and it is
+    // read once per drawn character.
+    i32 textDy;
+    // The `window` style's pair, refreshed once per frame by gl_present.
+    // COLOR_DEFAULT here means "no theme handed over yet"; see _resolve.
+    u32 groundFg;
+    u32 groundBg;
+    int fontSize;
+    bool open;
+
+    // Bold is a SEPARATE face rather than an attribute: real weight means
+    // different glyph shapes, and faking it by drawing twice with an offset is
+    // the smear terminals resort to because they cannot do better.
+    //
+    // THERE IS NO BUILT-IN FONT to fall back to. `_draw_glyph` returns
+    // immediately when there is no atlas, so a window with no face loaded
+    // renders no text; cell metrics are derived arithmetically rather than
+    // measured off a fallback face. `haveRegular`/`haveBold` mean exactly one
+    // thing: our atlas is built.
+    bool haveRegular;
+    bool haveBold;
+    string regularPath;
+    string boldPath;
+    float spacing;
+
+    // Auto-repeat. The key QUEUE reports the initial press and nothing more, so
+    // without this a held arrow scrolls exactly one line and then stops -- which
+    // reads as the UI being stuck rather than as a missing feature.
+    int repeatKey;
+    float repeatTimer;
+    bool repeatStarted;
+    float repeatDelay;      // before the first repeat
+    float repeatInterval;   // between repeats after that
+
+    // Last observed pointer position, so a MOVE is only emitted when it
+    // actually moved. The kit reports the CURRENT position every frame, not a
+    // stream of movements, so without this every frame would post a move and a
+    // drag could not be told from a hover.
+    i32 mouseX;
+    i32 mouseY;
+    bool mouseSeen;         // false until the first poll, so the first frame is not a move from (0,0)
+
+    // THE PARSED FACE, when there is a file to parse.
+    //
+    // The cap box is READ, not inferred: ascender, descender and cap height are
+    // in the font's own `hhea` and `OS/2` tables, and `ttf` reads them. Parsed
+    // once per face load rather than per query: the tables do not change with the
+    // pixel size, only the scaling does.
+    Face face;
+    Face boldFace;
+    // Face 0's measured advances. Cleared whenever the faces reload, since a size
+    // change makes every cached advance wrong.
+    AdvanceCache advRegular;
+    AdvanceCache advBold;
+
+    // OUR OWN RASTERIZATION. `ttf` reads the outlines and `raster` fills them.
+    // Nothing outside this module measures or rasterizes a glyph: there is no
+    // built-in bitmap font to fall back to, so every face is a file with tables
+    // to parse and outlines to fill.
+    //
+    // Bold is a SEPARATE face and a separate atlas: real weight means
+    // different glyph shapes, and faking it by drawing twice with an offset is
+    // the smear terminals resort to because they cannot do better.
+    GlAtlas atlas2d;
+    GlAtlas atlasBold;
+    // THE SLANTED PAIR, sheared from the two above (`face_raster_sheared`): built once an
+    // italic run has been drawn (`_g_wantItalic`), and with every rebuild after.
+    GlAtlas atlasItalic;
+    GlAtlas atlasBoldItalic;
+    // An italic run met no slanted atlas this frame: the next flush builds them.
+    bool italicStale;
+
+    // The extra faces are `_g_faces`, shared by every window -- see the note there.
+    // Face 0 is the default one, whose face, atlases and metrics are the fields above, kept per window because a window's own font
+    // size is what `gl_enter_px` was given.
+
+    // What the glyph atlas currently holds.
+    //
+    // The atlas is a FIXED set of codepoints rasterized into one texture, so
+    // anything not in it renders as the font's missing-glyph box. Naming
+    // every script up front is not an option -- CJK unified alone is ~21k
+    // glyphs and a texture nobody wants -- so the set grows instead: a
+    // codepoint seen for the first time is queued and the faces re-rasterize
+    // once, at the end of that frame.
+    //
+    // The list is what `_build_atlas` walks to decide which glyphs to rasterize
+    // and pack; the set is the per-glyph membership test in the paint loop,
+    // which runs once per non-blank cell per frame and must not be a linear
+    // scan.
+    int[] atlas;
+    uset<int> atlasSet;
+    int[] pending;      // seen this frame, not yet rasterized
+    // An EXTRA face (`_g_faces`) was asked for a codepoint this window's set already
+    // holds but that face was never built with. Face 0 is rebuilt from this window's
+    // list whenever it grows; the extra faces are shared by every window, so they are
+    // refreshed at the flush rather than on the spot. See `_refresh_extra_faces`.
+    bool extraFacesStale;
+};
+
+// Ceiling on atlas growth.
+//
+// The atlas texture is sized to fit its set, so an unbounded set means an
+// unbounded texture, and a program that streams distinct CJK through a log
+// would grow one until the upload fails. Past the cap new codepoints render as
+// the missing-glyph box -- a bounded degradation rather than a crash.
+const int _ATLAS_MAX = 2048;
+
+// The post-process chain and the chrome shader, DECLARED HERE beside the
+// surface rather than beside the code that drives them, because `GlWindow` has
+// to name them and a struct cannot name one declared below it.
+//
+// ONE KNOB: a named float uniform and its value. A knob the CURRENT shader does
+// not declare is not an error -- it is what happens when someone hot-reloads a
+// shader that ignores `uScanline` -- and it has to survive that so it starts
+// working again if a shader declaring it is loaded later.
+//
+// NO `loc` FIELD. A uniform's location belongs to a PROGRAM; gl_kit's Shader
+// caches by NAME inside itself, so a swapped-in program arrives with an empty
+// cache and the invalidation cannot be forgotten.
+export struct FxUniform {
+    string name;
+    float value;
+};
+
+export function FxUniform(string name, float value) -> FxUniform {
+    FxUniform result;
+    result.name = name;
+    result.value = value;
+    return result;
+}
+
+export struct GlEffects {
+    Target target;
+    Shader shader;
+    bool ready;
+    bool enabled;
+
+    // A LIST, NOT NAMED FIELDS, because this module ships shader hot-reload
+    // (`gl_effects_reload_source`, bound in the demo as "live reload on save"). A
+    // user can write their own fragment shader, and a list keyed by name means a
+    // uniform it declares (`uCurvature`, say) works with no code change, which is
+    // the whole point of letting them supply a shader at all.
+    FxUniform[] knobs;
+
+    // ENGINE-DRIVEN, so deliberately NOT knobs. Nobody sets these from a config:
+    // one is the frame clock and the other is the framebuffer size, and putting
+    // them in the list would invite a pack to write nonsense into them. They are
+    // written by name at present time, like the knobs.
+    float time;
+
+    // NOT A SHADER UNIFORM AT ALL. The wave is a CPU-side glyph offset, read by
+    // `_draw_text_line` when it places each glyph, so it never reaches the
+    // shader and filing it under a uniform list would file it under something it
+    // is not.
+    bool wave;
+    float waveAmp;
+
+    i32 texW;
+    i32 texH;
+};
+
+// NO WHITE TEXTURE, and no cached locations. This shader never reads a texture
+// at all -- it is pure signed-distance field -- and gl_kit already owns a 1x1
+// white for the paths that do need something to sample, so a second one here
+// would be a second GL object to create, own and release for nothing.
+export struct GlChrome {
+    Shader shader;
+    bool ready;
+};
+
+// ONE WINDOW'S WHOLE STATE, AND THE CALLER OWNS IT.
+//
+// The font, the atlas, the cell metrics, the post-process chain and the chrome
+// shader are held here rather than in file-level globals, so every entry point
+// takes a `GlWindow*`, several windows work at once, and a function's signature
+// says whether it touches the surface: the ones that do not (`gl_key_map`,
+// `gl_text_dy`, `gl_keypad_resolve` and the rest) take nothing, which is why the
+// headless selftest can call them.
+//
+// STILL PER WINDOW: face 0's atlases. `fontSize` is a `gl_enter_px` argument, so
+// two windows may legitimately want different ones and a shared atlas would have
+// to be keyed by (face, size). Two windows at the SAME size therefore rasterize the
+// same glyphs twice: duplicated memory, not a wrong pixel.
+export struct GlWindow {
+    // THE WINDOW IS DECLARED FIRST, and that is a lifetime requirement rather
+    // than a style choice. Destructors run LIFO, so the field declared first is
+    // destroyed LAST -- which is what keeps the GL context alive while the
+    // atlases, shaders and render targets below it release their objects. Put it
+    // at the bottom instead and every glDelete* lands after the context is gone.
+    Window glw;
+    GlSurface surface;
+    GlEffects fx;
+    GlChrome chrome;
+    // A capture asked for but not yet taken. Empty means none.
+    //
+    // A screenshot cannot be taken whenever the caller happens to ask, because
+    // there is only one moment at which the frame is READABLE: after it is drawn
+    // and before it is presented. `gl_screenshot` therefore records the request
+    // here and `gl_present` honours it at that moment. See gl_screenshot.
+    string pendingShot;
+    // The frame TRANSCRIPT asked for, held separately from the shot because the
+    // two have different preconditions. Reading pixels back needs a frame the OS
+    // actually composited, which in practice means a focused window; the
+    // transcript is a record of the paint CALLS, which happen whether anyone is
+    // looking. Coupling them would make the text instrument inherit the
+    // picture's one failure mode, which is the opposite of why it exists.
+    string pendingTrace;
+    // The core this window's text service reports faces into (`gl_install_text_service`):
+    // a face created on first use has to be registered on BOTH sides under one index,
+    // exactly as `gl_add_face` does, so the service needs the core it serves.
+    UiCore* textCore;
+};
+
+export function GlWindow() -> GlWindow {
+    GlWindow result;
+    return result;
+}
+
+// The fallbacks are fixed colours, for the window that draws a frame before a
+// theme has ever been handed over.
+function _resolve(GlWindow* w, u32 c, bool isBg) -> Color {
+    if (color_is_default(c)) {
+        if (isBg) {
+            if (color_is_default(w.surface.groundBg)) { return rgba(16, 17, 22, 255); }
+            return _to_color(w.surface.groundBg);
+        }
+        if (color_is_default(w.surface.groundFg)) { return rgba(224, 228, 238, 255); }
+        return _to_color(w.surface.groundFg);
+    }
+    return _to_color(c);
+}
+
+// The `Face` (from ttf) is reached directly through the surface; with no face
+// loaded there is no font behind it at all, so that case is answered
+// arithmetically.
+
+// Cell metrics MEASURED, not guessed: with a real face the advance and the line
+// box both come from the font, which is what makes an arbitrary size get a line
+// pitch that actually fits its glyphs.
+function _measure_cell(GlWindow* w) -> void {
+    // THE ADVANCE, FROM `hmtx`. Measuring a rasterized 'M' answers with the
+    // advance of the glyph that happened to be built; the face states it
+    // directly, and for a monospace face it is the same number for every glyph
+    // by construction rather than by luck.
+    // WITH NO FACE, THE NUMBER IS ARITHMETIC, not a measurement of some other
+    // font. There is nothing to measure -- no fallback face exists -- and a
+    // window in this state draws no text at all (`_draw_glyph` returns
+    // immediately without an atlas), so the cell size only has to be SANE,
+    // not accurate. Half the point size is the usual monospace ratio.
+    w.surface.cellW = i32(w.surface.fontSize / 2);
+    if (w.surface.face.ok) {
+        int gM = face_glyph(&w.surface.face, 'M');
+        i32 adv = face_advance(&w.surface.face, gM);
+        w.surface.cellW = face_px(&w.surface.face, adv, w.surface.fontSize);
+    }
+    if (w.surface.cellW < 1) { w.surface.cellW = i32(w.surface.fontSize / 2); }
+
+    // HEIGHT IS CHOSEN AGAINST THE FONT SIZE, not taken from the face.
+    //
+    // The face's declared line box is ascender - descender + lineGap. That gap is the
+    // designer's leading SUGGESTION: at 15px the faces tried declare 18.0-19.8, 1.2 to
+    // 1.3x the size, where code is conventionally set at 1.4 (`LINE_RATIO_CODE`).
+    //
+    // THE INK IS STILL A FLOOR, but the ink is ascender - descender WITHOUT the gap: a
+    // face whose glyphs are taller than the pitch we picked would clip descenders into the
+    // row below, and that is a rendering fault rather than a matter of taste.
+    i32 ink = 0;
+    if (w.surface.face.ok) {
+        i32 inkUnits = w.surface.face.ascender - w.surface.face.descender;
+        ink = face_px(&w.surface.face, inkUnits, w.surface.fontSize);
+    }
+    // SNAPPED, and the snap is what makes two sizes commensurate: the demo registers a
+    // second face at 7/5 the base size, so 18 and 25 become pitches of 24 and 36 -- both
+    // on the grid, and 36 exactly 1.5 rows of 24 -- where unsnapped 25 and 35 share
+    // nothing. The cost is that the ratio is quantized: at 18px the nearest multiple of 4
+    // to 25.2 is 24, so the pitch lands at 1.33x rather than the 1.4 target.
+    w.surface.cellH = snap_base(i32(double(w.surface.fontSize) * LINE_RATIO_CODE));
+    if (ink > w.surface.cellH) { w.surface.cellH = ink; }
+    if (w.surface.cellH < 1) { w.surface.cellH = 1; }
+
+    // Depends on the cell height just settled, so it goes last rather than
+    // beside the other metrics.
+    _measure_text_dy(w);
+}
+
+// WHERE A GLYPH'S LINE BOX GOES INSIDE ITS CELL, so that the TEXT looks
+// centred in the row rather than the line box being centred in it.
+//
+// A glyph drawn at the cell's TOP EDGE piles all of a cell's slack up underneath
+// the text and none above: a row with a background (a selection band, the status
+// bar, a reverse-video caret) then shows text jammed against the top of the fill.
+// Fixed at the single draw site rather than in each widget.
+//
+// CENTRING THE LINE BOX IS NOT ENOUGH: the box runs from the ascender down to the
+// descender, but most UI strings ("Show all commands") have no descender, so the
+// space held for a 'p' reads as a gap under the text. Line-box centring is correct
+// for a paragraph and wrong for a row of chrome.
+//
+// So the reference is CAP HEIGHT rather than the line box, clamped against a
+// DESCENDER so the shift can never push ink out of the cell and into the row
+// below. Where a face cannot satisfy both, the descender wins: text sitting a
+// pixel high is a look, text colliding with the next row is a bug.
+//
+// Only the arithmetic lives here, split from the measuring so it can be gated
+// without a rasterized face and therefore without a window.
+//
+// `capTop`/`capH` locate the cap box inside the line box; `descBottom` is the
+// lowest ink of a descending glyph, measured from that same origin.
+export function gl_text_dy(i32 cellH, i32 capTop, i32 capH, i32 descBottom) -> i32 {
+    // A face that reports nothing usable: leave the text where it was rather
+    // than centring on a measurement that is not one.
+    if (capH <= 0) { return 0; }
+
+    i32 dy = (cellH - capH) / 2 - capTop;
+
+    // The descender wins over centring: text sitting a pixel high is a worse
+    // look, but text colliding with the row below is a worse BUG.
+    if (descBottom > 0 && dy + descBottom > cellH) { dy = cellH - descBottom; }
+    if (dy + capTop < 0) { dy = 0 - capTop; }
+    if (dy < 0) { dy = 0; }
+    return dy;
+}
+
+// The measuring half: FROM THE FACE'S TABLES.
+//
+// The three numbers `gl_text_dy` wants are where the cap box starts, how tall it
+// is, and how far a descender reaches. Rasterizing 'M' and 'g' and measuring the
+// results would measure the RASTERIZER, not the face: an antialiased bitmap
+// carries a row of partial coverage past the mathematical cap, so 'M' measures
+// one pixel taller than the cap height and starts one pixel higher than the cap
+// top. Those two errors nearly cancel in `(cellH - capH) / 2 - capTop` -- at 18px
+// on Consolas both routes answer 3 -- but across 8..40px they disagree at sixteen
+// of thirty-three sizes, always by one pixel.
+function _measure_text_dy(GlWindow* w) -> void {
+    if (w.surface.face.ok && w.surface.fontSize > 0) {
+        Face* tf = &w.surface.face;
+        i32 px = w.surface.fontSize;
+        // The baseline sits `ascender` below the line box top, so the cap box
+        // begins that far down less its own height, and a descender reaches
+        // `-descender` below the baseline.
+        i32 ascPx = face_px(tf, tf.ascender, px);
+        i32 capPx = face_px(tf, tf.capHeight, px);
+        i32 descPx = face_px(tf, 0 - tf.descender, px);
+        // A face predating OS/2 version 2 states no cap height. Falling through
+        // to the guess below is better than centring on a zero.
+        if (tf.hasCapHeight && capPx > 0) {
+            w.surface.textDy = gl_text_dy(w.surface.cellH, ascPx - capPx, capPx,
+                                          ascPx + descPx);
+            return;
+        }
+    }
+    // NO CAP HEIGHT TO CENTRE ON (no face, or no OS/2 cap height). Centring the
+    // nominal point size in the cell is the fallback, and it is what `gl_text_dy`
+    // already computes given a cap box guessed from the size -- roughly 0.7 em,
+    // the usual cap-height ratio.
+    i32 capGuess = i32(w.surface.fontSize * 7 / 10);
+    w.surface.textDy = gl_text_dy(w.surface.cellH, 0, capGuess,
+                                  w.surface.fontSize);
+}
+
+// Rasterize a face at the CURRENT size. A TTF drawn at the size it was
+// rasterized at is crisp with point filtering; scaling one is a blur whichever
+// filter is chosen, which is why a size change re-rasterizes rather than
+// scaling what is already loaded.
+// Which glyphs the atlas is built with.
+//
+// A cell can hold any codepoint, so the atlas has to cover more than ASCII: a
+// box-drawing character with no slot would render as nothing at all.
+//
+// A WARM START, not the whole story: the atlas also grows on demand (see
+// `_atlas_note` below, which queues an unseen codepoint for the next reload). So
+// a codepoint left out is not unrenderable, it simply costs one frame the first
+// time it appears.
+function _atlas_add(GlWindow* w, int cp) -> void {
+    if (w.surface.atlasSet.contains(cp)) { return; }
+    if (int(w.surface.atlas.len()) >= _ATLAS_MAX) { return; }
+    add(w.surface.atlasSet, cp);
+    w.surface.atlas.push(cp);
+}
+
+// The set every run starts with: what a UI draws before anyone types anything
+// unusual. Seeding it up front rather than discovering it a frame at a time
+// means the first frame is already correct for Latin text and box drawing,
+// which is otherwise a visible flicker of reloads at startup.
+function _atlas_seed(GlWindow* w) -> void {
+    for 32..127 : c        { _atlas_add(w, int(c)); } // ASCII printable
+    for 160..256 : c       { _atlas_add(w, int(c)); } // Latin-1 supplement
+    for 0x2010..0x2028 : c { _atlas_add(w, int(c)); } // dashes, quotes, ellipsis
+    for 0x2190..0x21A0 : c { _atlas_add(w, int(c)); } // arrows
+    // BOX DRAWING: THE ELEVEN A TABLE DRAWS, not the block it lives in.
+    //
+    // Panels, dividers, focus rings and scrollbar thumbs are SDF decor, drawn as
+    // quads, so seeding the whole `0x2500..0x25D0` block (208 codepoints) would
+    // rasterize glyphs per face per load that nothing draws. `ui_table` does draw
+    // box characters, so only the ones it emits are seeded.
+    //
+    // Anything else box-drawn still renders via the on-demand path, one frame
+    // later, exactly like CJK.
+    _atlas_add(w, 0x2500); // horizontal
+    _atlas_add(w, 0x2502); // vertical
+    _atlas_add(w, 0x250C); // top left
+    _atlas_add(w, 0x252C); // top tee
+    _atlas_add(w, 0x2510); // top right
+    _atlas_add(w, 0x251C); // left tee
+    _atlas_add(w, 0x253C); // cross
+    _atlas_add(w, 0x2524); // right tee
+    _atlas_add(w, 0x2514); // bottom left
+    _atlas_add(w, 0x2534); // bottom tee
+    _atlas_add(w, 0x2518); // bottom right
+}
+
+// Seed on first use rather than at startup, so the atlas does not depend on a
+// window existing. gl_set_font, gl_set_font_size, gl_enter and the accessors
+// below can each be first, and any of them is a fine moment to decide what the
+// baseline set is.
+function _atlas_ensure(GlWindow* w) -> void {
+    if (w.surface.atlas.len() == 0) { _atlas_seed(w); }
+}
+
+// How many codepoints the atlas currently holds, and whether a specific one is
+// in it. Exported because "will this character render, or will it be a box?" is
+// a real question for an app that is about to display arbitrary text -- and it
+// is what makes the growth testable without a window.
+export function gl_atlas_size(GlWindow* w) -> int {
+    _atlas_ensure(w);
+    return int(w.surface.atlas.len());
+}
+
+export function gl_atlas_has(GlWindow* w, int cp) -> bool {
+    _atlas_ensure(w);
+    return w.surface.atlasSet.contains(cp);
+}
+
+// The same question for an EXTRA face (`gl_add_face`), which keeps its own atlas: a
+// window's set holding a codepoint says nothing about whether a face it registered was
+// built with it. False for an id nothing registered.
+export function gl_face_has(i32 face, int cp) -> bool {
+    GlFace* f = _face_by_id(face);
+    if (f ==@ null) { return false; }
+    return f.atlas.slots.contains(cp);
+}
+
+// Note a codepoint the atlas does not have. Queued rather than rasterized on
+// the spot: a reload replaces the font texture, and doing that midway through
+// a frame that is already drawing from it is not something to attempt.
+function _atlas_note(GlWindow* w, int cp) -> void {
+    if (w.surface.atlasSet.contains(cp)) { return; }
+    for w.surface.pending : p { if (p == cp) { return; } }
+    w.surface.pending.push(cp);
+}
+
+// Fold anything queued into the atlas and re-rasterize. Returns whether it did.
+//
+// Called at END of frame. A codepoint therefore takes one frame to appear,
+// which at 60fps is invisible, and the alternative -- drawing the
+// missing-glyph box in the meantime -- would flash a tofu box that then turns
+// into the real character, which is worse than a character that arrives a
+// frame late.
+function _atlas_flush(GlWindow* w) -> bool {
+    bool grew = false;
+    for w.surface.pending : cp {
+        if (w.surface.atlasSet.contains(cp)) { continue; }
+        if (int(w.surface.atlas.len()) >= _ATLAS_MAX) { break; }
+        _atlas_add(w, cp);
+        grew = true;
+    }
+    w.surface.pending.clear();
+    if (grew) { _load_faces(w); }
+    // After face 0, so the extra faces are rebuilt from the list face 0 now has.
+    if (grew || w.surface.extraFacesStale) { _refresh_extra_faces(w); }
+    w.surface.extraFacesStale = false;
+    if (w.surface.italicStale) {
+        _g_wantItalic = true;
+        _ensure_italics(w);
+        w.surface.italicStale = false;
+    }
+    return grew;
+}
+
+// ITALICS ARE DRAWN FROM THE UPRIGHT FACES, sheared (a synthetic oblique), at about 12
+// degrees: no italic font file to find or ship, and every face -- mono, sans, a fallback --
+// slants the same way. `_g_wantItalic` is process-wide like `_g_faces`: once any window has
+// drawn an italic run, every atlas build makes the slanted pair too.
+const double _ITALIC_SHEAR = 0.21;
+bool _g_wantItalic = false;
+
+// The slanted pair for one face: from its regular face, and from its bold one when it has one.
+function _build_italics(int[] codes, Face* face, Face* boldFace, i32 px, GlAtlas* italic,
+                        GlAtlas* boldItalic) -> void {
+    if (face.ok) {
+        GlAtlas a = _build_atlas(codes, face, px, _ITALIC_SHEAR);
+        if (a.ready) { *italic = move(a); }
+    }
+    if (boldFace.ok) {
+        GlAtlas b = _build_atlas(codes, boldFace, px, _ITALIC_SHEAR);
+        if (b.ready) { *boldItalic = move(b); }
+    }
+}
+
+// The first italic run: build the slanted pairs that do not exist yet, for face 0 and every
+// extra face, without reloading anything else.
+function _ensure_italics(GlWindow* w) -> void {
+    if (!w.surface.atlasItalic.ready) {
+        _build_italics(w.surface.atlas, &w.surface.face, &w.surface.boldFace,
+                       w.surface.fontSize, &w.surface.atlasItalic, &w.surface.atlasBoldItalic);
+    }
+    for 0..len(_g_faces) : i {
+        GlFace* f = _g_faces.at(i);
+        if (!f.ready || f.atlasItalic.ready) { continue; }
+        _build_italics(f.codes, &f.face, &f.boldFace, f.fontSize, &f.atlasItalic,
+                       &f.atlasBoldItalic);
+    }
+}
+
+// Process-wide emoji/fallback faces (must outlive atlas builds). Declared here
+// so `_build_atlas` can pass them into gl_font; `gl_add_fallback` pushes onto it.
+Face[] _g_fallbacks;
+
+// Build one atlas texture from a parsed face.
+//
+// SHELF PACKING lives in gl_font (`font_build_atlas`): glyphs left-to-right on a
+// row, new row when the next one does not fit. Returns ready=false if nothing
+// rasterized.
+//
+// `wanted` is the codepoint list to rasterize: a window's own list for face 0, and the
+// union of the face's and the window's for an extra face (`_refresh_extra_faces`).
+// `shear` 0 is the upright face; `_ITALIC_SHEAR` the slanted one (see `face_raster_sheared`).
+function _build_atlas(int[] wanted, Face* face, i32 pixelSize, double shear) -> GlAtlas {
+    return font_build_atlas(wanted, face, &_g_fallbacks, pixelSize, shear);
+}
+
+// THE EXTRA FACES, ONE SET FOR THE PROCESS, keyed by what actually distinguishes
+// a face: the two paths and the size. Indexed from 1, because face 0 is each
+// window's own default.
+//
+// ONE SET is a CORRECTNESS property before it is a saving. A face id is an index
+// into this list, and it is stored in the SHARED tree -- a `Decor.face`, or the
+// log pane's chosen face. With a list per window, the same id would mean the same
+// face only if every window registered the same faces in the same order; a window
+// that registered a different set would silently draw a widget in the WRONG face.
+// One list means an id cannot mean two things.
+//
+// The saving: rasterizing this set again for a detached window costs ~34ms, which
+// is dropped frames at the moment the new window appears. gl_kit's share group
+// makes one copy legal: a texture created by any window in the group is valid in
+// all of them.
+//
+// Two windows at different font sizes are a cache MISS, not a conflict:
+// `gl_enter_px` takes a size per window.
+//
+// A stable_array, not an Array: the draw path holds a `GlFace*` across frames, and
+// Array's growth would dangle every one already handed out. It also accepts an
+// element owning GL objects, which Array does not.
+stable_array<GlFace, 8> _g_faces;
+
+// The id of an already-rasterized face, or 0. The key is the whole identity of a
+// face: same paths, same size, same glyphs.
+function _face_lookup(string regularPath, string boldPath, int fontSize) -> i32 {
+    for 0..len(_g_faces) : i {
+        GlFace* f = _g_faces.at(i);
+        if (!f.ready) { continue; }
+        if (f.fontSize == fontSize && f.regularPath == regularPath
+            && f.boldPath == boldPath) {
+            return i32(i) + i32(1);
+        }
+    }
+    return 0;
+}
+
+// A face's rasterized side, or null for an id nothing registered. Takes no window:
+// the set is the process's.
+function _face_by_id(i32 face) -> GlFace* {
+    if (face <= 0) { return null; }
+    size_t idx = size_t(face) - size_t(1);
+    if (idx >= _g_faces.len()) { return null; }
+    GlFace* f = _g_faces.at(idx);
+    if (!f.ready) { return null; }
+    return f;
+}
+
+// RELEASE THE SHARED FACES WHILE A CONTEXT IS STILL CURRENT. They own GL textures,
+// and this set outlives any single window, so nothing else can be relied on to
+// tear it down at the right moment: a store dropped at process exit would call
+// glDeleteTextures with no context current. The app calls this before its last
+// window goes.
+export function gl_faces_shutdown() -> void {
+    _g_faces.clear();
+}
+
+// REBUILD EVERY EXTRA FACE MISSING A CODEPOINT this window's list holds.
+//
+// Growth rebuilds face 0 (`_load_faces`); without this, the extra faces would keep the
+// atlas they were registered with, and a codepoint first drawn after registration would
+// be skipped in every extra face forever: the window's set says "have it", the face's
+// slots say nothing.
+//
+// The rebuild takes the UNION of the face's own list and the window's, because a face is
+// shared by every window and a rebuild from one window's list alone would drop what
+// another window had grown it with.
+function _refresh_extra_faces(GlWindow* w) -> void {
+    for 0..len(_g_faces) : i {
+        GlFace* f = _g_faces.at(i);
+        if (!f.ready) { continue; }
+        bool missing = false;
+        for w.surface.atlas : cp {
+            if (!f.codeSet.contains(cp)) { missing = true; break; }
+        }
+        if (!missing) { continue; }
+        for w.surface.atlas : cp {
+            if (f.codeSet.contains(cp)) { continue; }
+            if (int(f.codes.len()) >= _ATLAS_MAX) { break; }
+            f.codes.push(cp);
+            add(f.codeSet, cp);
+        }
+        GlAtlas at = _build_atlas(f.codes, &f.face, f.fontSize, 0.0);
+        if (at.ready) { f.atlas = move(at); }
+        if (f.boldFace.ok) {
+            GlAtlas ab = _build_atlas(f.codes, &f.boldFace, f.fontSize, 0.0);
+            if (ab.ready) { f.atlasBold = move(ab); }
+        }
+        if (_g_wantItalic) {
+            _build_italics(f.codes, &f.face, &f.boldFace, f.fontSize, &f.atlasItalic,
+                           &f.atlasBoldItalic);
+        }
+    }
+}
+
+// REGISTER A FACE and get its id: what the text service hands the kit for a
+// (family, size), and what a laid-out run carries back to be drawn in.
+//
+// Returns 0 -- the default face -- if the face cannot be loaded or rasterized,
+// so a pack naming a font that is not installed gets the default rather than
+// blank text.
+export function gl_add_face(GlWindow* w, string regularPath, string boldPath,
+                            int fontSize) -> i32 {
+    if (!w.surface.open || fontSize <= 0) { return 0; }
+
+    // ALREADY RASTERIZED: hand back the same id and do no GL work at all. This is
+    // the saving, and it is also what makes a second window's ids agree with
+    // the first's by construction rather than by matching registration order.
+    i32 hit = _face_lookup(regularPath, boldPath, fontSize);
+    if (hit > i32(0)) { return hit; }
+
+    // EVERYTHING FALLIBLE HAPPENS BEFORE THE SLOT EXISTS. A GlFace owns atlas
+    // textures, so the list holding it is a `stable_array`, which
+    // appends and indexes and deliberately cannot remove -- that is what lets it
+    // promise the stable addresses `_extra_face` hands out. With no way to take
+    // an entry back, a half-built face must never be appended in the first place.
+    //
+    // The stability is not incidental: `_extra_face` returns a `GlFace*` that the
+    // draw path holds, and an `Array` would reallocate on the next append and
+    // dangle every one of them.
+    Face f = face_load(regularPath);
+    if (!f.ok) { return 0; }
+    _atlas_ensure(w);
+    GlAtlas at = _build_atlas(w.surface.atlas, &f, fontSize, 0.0);
+    if (!at.ready) { return 0; }
+
+    Face bf;
+    GlAtlas atBold;
+    if (boldPath.len() > 0) {
+        bf = face_load(boldPath);
+        if (bf.ok) { atBold = _build_atlas(w.surface.atlas, &bf, fontSize, 0.0); }
+    }
+    GlAtlas atItalic;
+    GlAtlas atBoldItalic;
+    if (_g_wantItalic) {
+        _build_italics(w.surface.atlas, &f, &bf, fontSize, &atItalic, &atBoldItalic);
+    }
+
+    GlFace* gf = push_empty(&_g_faces);
+    gf.regularPath = regularPath;
+    gf.boldPath = boldPath;
+    gf.fontSize = fontSize;
+    gf.face = move(f);
+    gf.atlas = move(at);
+    gf.boldFace = move(bf);
+    gf.atlasBold = move(atBold);
+    gf.atlasItalic = move(atItalic);
+    gf.atlasBoldItalic = move(atBoldItalic);
+    for w.surface.atlas : cp {
+        gf.codes.push(cp);
+        add(gf.codeSet, cp);
+    }
+
+    // The same metric derivation face 0 uses, from the face's own tables rather
+    // than from measuring a rasterized glyph.
+    int gM = face_glyph(&gf.face, 'M');
+    gf.cellW = face_px(&gf.face, face_advance(&gf.face, gM), fontSize);
+    if (gf.cellW < 1) { gf.cellW = i32(fontSize / 2); }
+    i32 measured = face_line_height(&gf.face, fontSize);
+    i32 leading = i32(fontSize + fontSize / 5);
+    gf.cellH = measured > leading ? measured : leading;
+    if (gf.cellH < 1) { gf.cellH = 1; }
+    i32 ascPx = face_px(&gf.face, gf.face.ascender, fontSize);
+    i32 capPx = face_px(&gf.face, gf.face.capHeight, fontSize);
+    i32 descPx = face_px(&gf.face, 0 - gf.face.descender, fontSize);
+    gf.textDy = gf.face.hasCapHeight && capPx > 0
+                ? gl_text_dy(gf.cellH, ascPx - capPx, capPx, ascPx + descPx)
+                : i32(0);
+    gf.ready = true;
+    // Face ids count from 1 for this list; 0 is each window's own face.
+    return i32(_g_faces.len());
+}
+
+
+// Cell metrics for a face, so a caller can size something in it.
+export function gl_face_cell_w(GlWindow* w, i32 face) -> i32 {
+    GlFace* f = _face_by_id(face);
+    if (f ==@ null) { return w.surface.cellW; }
+    return f.cellW;
+}
+
+export function gl_face_cell_h(GlWindow* w, i32 face) -> i32 {
+    GlFace* f = _face_by_id(face);
+    if (f ==@ null) { return w.surface.cellH; }
+    return f.cellH;
+}
+
+export function gl_face_count(GlWindow* w) -> int {
+    // The shared set plus this window's own face 0.
+    return int(_g_faces.len()) + 1;
+}
+
+// Release the sheet and forget its slots. The Texture itself releases on drop,
+// so this ASSIGNS A FRESH ONE rather than calling any Unload: overwriting the
+// field drops the old value, which is what frees the GL object.
+function _unload_atlas(GlAtlas* a) -> void {
+    font_atlas_clear(a);
+}
+
+// WE RASTERIZE THE FACES. `ttf` reads the outlines, `raster` fills them, and the
+// result is packed into a texture here. A glyph rasterized taller than the
+// nominal point size is ordinary and not a warning: the nominal size names the
+// em, and ink routinely exceeds it.
+//
+// `haveRegular`/`haveBold` mean "our atlas is built".
+function _load_faces(GlWindow* w) -> void {
+    _unload_atlas(&w.surface.atlas2d);
+    _unload_atlas(&w.surface.atlasBold);
+    _unload_atlas(&w.surface.atlasItalic);
+    _unload_atlas(&w.surface.atlasBoldItalic);
+    _advance_reset(&w.surface.advRegular);
+    _advance_reset(&w.surface.advBold);
+    // Face 0 keeps its id through a reload, so layouts keyed by that id would be served
+    // at the old font's widths.
+    if (w.textCore !=@ null) { text_layout_reset(w.textCore); }
+    w.surface.haveRegular = false;
+    w.surface.haveBold = false;
+
+    _atlas_ensure(w);
+
+    // Gated split of the two halves, because they have DIFFERENT threading
+    // futures: `face_load` is pure CPU and could run off the GL thread, while
+    // `_build_atlas` ends in a texture upload that cannot. Measuring them as a
+    // lump would hide which half is worth moving. `--define=FACE_TRACE=1`.
+    #if (#defined(FACE_TRACE))
+    size_t _tf = timer_start();
+    #endif
+    if (w.surface.regularPath.len() > 0) {
+        w.surface.face = face_load(w.surface.regularPath);
+        #if (#defined(FACE_TRACE))
+        eprint(`[face] regular parse {int(i64(timer_elapsed_ms(_tf)))} ms\n`);
+        _tf = timer_start();
+        #endif
+        if (w.surface.face.ok) {
+            w.surface.atlas2d = _build_atlas(w.surface.atlas, &w.surface.face,
+                                             w.surface.fontSize, 0.0);
+            w.surface.haveRegular = w.surface.atlas2d.ready;
+        }
+        #if (#defined(FACE_TRACE))
+        eprint(`[face] regular atlas {int(i64(timer_elapsed_ms(_tf)))} ms\n`);
+        _tf = timer_start();
+        #endif
+    }
+    if (w.surface.boldPath.len() > 0) {
+        w.surface.boldFace = face_load(w.surface.boldPath);
+        #if (#defined(FACE_TRACE))
+        eprint(`[face] bold parse {int(i64(timer_elapsed_ms(_tf)))} ms\n`);
+        _tf = timer_start();
+        #endif
+        if (w.surface.boldFace.ok) {
+            w.surface.atlasBold = _build_atlas(w.surface.atlas, &w.surface.boldFace,
+                                               w.surface.fontSize, 0.0);
+            w.surface.haveBold = w.surface.atlasBold.ready;
+        }
+        #if (#defined(FACE_TRACE))
+        eprint(`[face] bold atlas {int(i64(timer_elapsed_ms(_tf)))} ms\n`);
+        #endif
+    }
+    if (_g_wantItalic) {
+        _build_italics(w.surface.atlas, &w.surface.face, &w.surface.boldFace,
+                       w.surface.fontSize, &w.surface.atlasItalic, &w.surface.atlasBoldItalic);
+    }
+}
+
+// Point a face at a file. Safe to call before gl_enter -- rasterizing needs a
+// GL context, so the paths are remembered and loaded once the window exists.
+// A path that will not load does not fail the app: a missing font is a
+// downgrade, not a fatal error.
+export function gl_set_font(GlWindow* w, string regularPath, string boldPath) -> void {
+    w.surface.regularPath = regularPath;
+    w.surface.boldPath = boldPath;
+    if (!w.surface.open) { return; }
+    _load_faces(w);
+    _measure_cell(w);
+}
+
+export function gl_font_size(GlWindow* w) -> int { return w.surface.fontSize; }
+export function gl_cell_w(GlWindow* w) -> i32 { return w.surface.cellW; }
+export function gl_cell_h(GlWindow* w) -> i32 { return w.surface.cellH; }
+export function gl_font_is_real(GlWindow* w) -> bool { return w.surface.haveRegular; }
+// The driver drawing this window (gl_kit `renderer`), for a golden to record.
+export function gl_renderer(GlWindow* w) -> string {
+    w.glw.make_current();
+    return renderer();
+}
+
+// Change size at RUNTIME. The face is re-rasterized at the new size and the
+// cell metrics change with it, so the caller must re-read them (and gl_size())
+// and hand them to its `UiCore` -- the same thing a window resize already requires.
+export function gl_set_font_size(GlWindow* w, int fontSize) -> bool {
+    if (fontSize < 6 || fontSize > 200) { return false; }
+    w.surface.fontSize = fontSize;
+    if (!w.surface.open) { return true; }
+    _load_faces(w);
+    _measure_cell(w);
+    return true;
+}
+
+// Open a window at an explicit PIXEL size.
+//
+// Preferred over `gl_enter`, whose cols/rows sizing multiplies by the font
+// size, so changing the font RESIZES THE WINDOW, which is not what anyone means
+// by "font size". The framework's coordinate system is pixels.
+//
+// `minW`/`minH` are enforced by the window manager, not merely advisory: a pane
+// whose content box shrinks below one row draws NOTHING and does so silently,
+// so a floor is cheaper than the bug report.
+export function gl_enter_px(GlWindow* w, string title, int width, int height,
+                            int minW, int minH, int fontSize,
+                            int targetFps, bool resizable) -> bool {
+    // NO SECOND-WINDOW GUARD: gl_kit's window-procedure state is per-HWND, so
+    // every window here owns its own queues, close flag and minimum, and `w` is
+    // the only thing that decides which.
+    w.surface.fontSize = fontSize;
+    w.surface.spacing = 0.0;
+    w.surface.repeatDelay = 0.35;
+    w.surface.repeatInterval = 0.03;
+
+    // The REASON for the failure -- a missing driver, a refused pixel format, a
+    // failed context -- is reported rather than returned, because this returns a
+    // bool and every caller branches on it.
+    GlResult<Window> wr = open(title, width, height);
+    if (wr.tag == GlResult<Window>::error) {
+        print(`ui_gl: {wr.error}`);
+        return false;
+    }
+    w.glw = move(wr.ok);
+    w.glw.min_size(minW, minH);
+    w.glw.resizable(resizable);
+    w.glw.set_exit_key(0);      // Esc cancels a selection; it does not quit
+    w.glw.set_target_fps(targetFps);
+    w.surface.open = true;
+
+    _load_faces(w);
+    _measure_cell(w);
+    return true;
+}
+
+export function gl_set_target_fps(GlWindow* w, int fps) -> void {
+    w.glw.set_target_fps(fps);
+}
+
+// Colour the system title bar from the style table.
+//
+// THE COLOURS ARRIVE PACKED, the way a resolved style holds them, and leave as
+// `gl_kit` Colors -- the same conversion `gl_present` does for the ground, for
+// the same reason: the packed form is how a pack writes a colour and the float
+// form is how the platform is told one. `rgba` is the single decoder, so the
+// caption cannot end up interpreting a byte order differently from the text.
+//
+// PIXELS IN, A PREFERENCE OUT. DWM offers three coarse states rather than a
+// radius, so the mapping lives here: this is the layer that already knows what a
+// resolved style's lengths mean, and `gl_kit` is the layer that knows what DWM
+// accepts. Neither could do it alone without learning the other's units.
+//
+// SAFE TO CALL EVERY FRAME -- `set_caption_style` compares against what it last
+// sent. Calling it beside the present is what makes a runtime pack swap reach the
+// caption, and it is why this takes colours rather than reading them: nothing in
+// this module knows a style name.
+export function gl_set_caption(GlWindow* w, u32 fill, u32 text, u32 border,
+                               i32 cornerPx) -> bool {
+    // ONE PREFERENCE FOR THE WHOLE WINDOW is all DWM has, so the four corners of
+    // a resolved radius have to become one number before they get here, and the
+    // caller passes whichever it means. The thresholds are Windows' own shapes:
+    // the small rounding is about 4px and the full one about 8px, so a pack
+    // asking for 4 gets the small one rather than being rounded up to a corner
+    // twice the size it asked for.
+    CaptionCorner corner = CaptionCorner::Square;
+    if (cornerPx >= 6) { corner = CaptionCorner::Round; }
+    else if (cornerPx >= 1) { corner = CaptionCorner::RoundSmall; }
+    return w.glw.set_caption_style(
+        CaptionStyle(rgba(fill), rgba(text), rgba(border), corner));
+}
+
+// The window's message-handler table, reached through the surface so an app that holds a
+// `GlWindow` never has to know there is a `gl_kit.Window` inside it -- the same
+// reason every other window setting is wrapped here.
+export function gl_add_handler(GlWindow* w, u32 msg, MsgHandler h) -> bool {
+    return w.glw.add_handler(msg, h);
+}
+
+export function gl_remove_handler(GlWindow* w, u32 msg) -> bool {
+    return w.glw.remove_handler(msg);
+}
+
+// Ask for the non-client area to be recomputed. Needed once after registering a
+// frame handler, because the layout message that would have asked for it was
+// sent from inside window creation.
+export function gl_refresh_frame(GlWindow* w) -> void {
+    w.glw.refresh_frame();
+}
+
+// Quit from inside the app, through the SAME flag the close button sets, so
+// `gl_should_close` stays the one exit test an app has to consult.
+export function gl_request_close(GlWindow* w) -> void {
+    w.glw.request_close();
+}
+
+// The same window, sized in CELLS. Delegates rather than repeating the sequence:
+// two near-identical copies are how one of them ends up with a fix the other
+// never gets.
+//
+// The size is a GUESS on purpose. Real cell metrics need a rasterized face,
+// which needs a GL context, which does not exist until the window does -- so the
+// window opens at an approximate size and `gl_size` derives the true grid from
+// it immediately after.
+export function gl_enter(GlWindow* w, string title, i32 cols, i32 rows,
+                         int fontSize) -> bool {
+    return gl_enter_px(w, title,
+                       int(cols) * fontSize / 2, int(rows) * fontSize,
+                       0, 0, fontSize, 60, true);
+}
+
+export function gl_leave(GlWindow* w) -> void {
+    if (!w.surface.open) { return; }
+    // ATLASES FIRST, WHILE THE CONTEXT IS STILL CURRENT. `close` tears the GL
+    // context down, and a texture released afterwards would call glDeleteTextures
+    // with nothing to receive it.
+    _unload_atlas(&w.surface.atlas2d);
+    _unload_atlas(&w.surface.atlasBold);
+    _unload_atlas(&w.surface.atlasItalic);
+    _unload_atlas(&w.surface.atlasBoldItalic);
+    w.surface.haveRegular = false;
+    w.surface.haveBold = false;
+    gl_effects_shutdown(w);
+    gl_chrome_shutdown(w);
+    w.glw.close();
+    // `surface.open` is this window's own claim and nothing else's, which is what
+    // the early return above reads: a GlWindow that never entered never gets here,
+    // and one closing beside a live sibling leaves that sibling untouched. There
+    // is no process-wide claim to release.
+    w.surface.open = false;
+}
+
+// Size in CELLS, derived from the window.
+export function gl_size(GlWindow* w) -> Size {
+    i32 cols = i32(w.glw.width / int(w.surface.cellW));
+    i32 rows = i32(w.glw.height / int(w.surface.cellH));
+    if (cols < 1) { cols = 1; }
+    if (rows < 1) { rows = 1; }
+    return Size(cols, rows);
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard
+// ---------------------------------------------------------------------------
+//
+// Copying is I/O, so it belongs to the surface: the widget owns the selection
+// MODEL and hands back text (log_selection), and the application decides when
+// to copy. The kit does the per-platform work underneath, so this is two calls
+// and works everywhere the window does.
+
+// NO NUL TERMINATOR TO APPEND, and no borrowed buffer to copy out of. The kit
+// takes and returns a `string`, so neither C-boundary hazard exists: a
+// char*-taking setter would read whatever followed an unterminated Phorm string,
+// and a char*-returning getter would hand back a pointer it reused on the next
+// call.
+export function gl_clipboard_set(GlWindow* w, string s) -> bool {
+    if (!w.surface.open) { return false; }
+    return w.glw.set_clipboard(s);
+}
+
+// Empty when there is no window, no clipboard text, or the clipboard holds
+// something that is not text.
+export function gl_clipboard_get(GlWindow* w) -> string {
+    string out;
+    if (!w.surface.open) { return out; }
+    return w.glw.clipboard();
+}
+
+export function gl_should_close(GlWindow* w) -> bool {
+    return w.glw.should_close();
+}
+
+// BOTH VIEWS OF THE ALT KEY, side by side, for telling apart two explanations
+// of the same symptom that need completely different fixes.
+//
+// Bit 0 is the OS's PHYSICAL state (`_held`: GetAsyncKeyState's high bit), which
+// is what gl_mods reads. Bit 1 is the kit's CACHED state -- an array filled from
+// the window procedure, which a modal loop starves. Bit 2 is the same
+// GetAsyncKeyState read as bit 0, so the two are always equal.
+//
+// Bit 1 set with bit 0 clear means the cache is stranded and the OS is fine, so
+// anything still reporting Alt is not coming from gl_mods. Bit 0 set means the OS
+// itself believes Alt is held, and the key genuinely has to be released or cleared.
+export function gl_alt_state(GlWindow* w) -> int {
+    int v = 0;
+#if (PLATFORM == "Windows")
+    if (_held(_UI_VK_MENU)) { v = v | 1; }
+    if ((int(GetAsyncKeyState(_UI_VK_MENU)) & 0x8000) != 0) { v = v | 4; }
+#endif
+    // Bit 1: the kit's key table.
+    if (w.glw.key_down(KEY_LEFT_ALT) || w.glw.key_down(KEY_RIGHT_ALT)) { v = v | 2; }
+    return v;
+}
+
+// Does the WINDOW have keyboard focus? Distinct from anything the widget tree
+// calls focus -- that is which node a key would go to, this is whether a key
+// arrives at all. Key events are delivered only to a focused window, so an
+// application can look perfectly alive and receive nothing.
+export function gl_window_focused(GlWindow* w) -> bool { return w.glw.focused(); }
+
+// Flash the window's taskbar button until it is brought forward; nothing when it is in front.
+export function gl_request_attention(GlWindow* w) -> void { w.glw.request_attention(); }
+
+// Where the window sits, and putting it back there (gl_kit's `placement`).
+export using GlPlacement = gl_kit.Placement;
+export function gl_window_placement(GlWindow* w) -> GlPlacement { return w.glw.placement(); }
+export function gl_set_window_placement(GlWindow* w, GlPlacement p) -> bool {
+    return w.glw.set_placement(p);
+}
+// Ask the OS to make this window the foreground one. CHECK THE RESULT: Windows
+// refuses this from a process with no recent user input, which is exactly the case
+// for anything launched from a script. See gl_kit's `take_focus`.
+export function gl_take_focus(GlWindow* w) -> bool { return w.glw.take_focus(); }
+export function gl_resized(GlWindow* w) -> bool { return w.glw.took_resize(); }
+// Point the GL calls at this window. Needed only once there is more than one: each
+// window has its own context, so whichever was drawn last is the current one, and
+// painting the next without this draws into the previous window's framebuffer.
+export function gl_make_current(GlWindow* w) -> bool { return w.glw.make_current(); }
+
+// IS THE POINTER STILL INSIDE THIS APPLICATION? The question a drag asks when it
+// ends: false means the release landed on the desktop or another program, which is
+// what an app may choose to treat as "make this its own window". Answered by the
+// kit from the OS, because a window procedure only ever hears about the window the
+// pointer is currently over.
+//
+// WHETHER that becomes a window is the APP's policy, not this module's -- ui_gl
+// reports where the pointer was and nothing more.
+export function gl_cursor_over_any(GlWindow* w) -> bool { return w.glw.cursor_over_any(); }
+export function gl_cursor_over(GlWindow* w) -> bool { return w.glw.cursor_over(); }
+// The cursor in THIS window's client frame, whether or not it is the window under
+// the cursor. What a cross-window drag needs: the drag's coordinates have to be
+// re-expressed in the window it has moved into, and the source window's numbers
+// mean nothing there.
+export function gl_cursor_client_x(GlWindow* w) -> i32 { return w.glw.cursor_client_x(); }
+export function gl_cursor_client_y(GlWindow* w) -> i32 { return w.glw.cursor_client_y(); }
+
+// HAS THE DRAG BUTTON DEFINITELY COME UP? The other half of the question above,
+// and it has to be asked the same way for the same reason.
+//
+// `gl_cursor_over_any` exists because a window procedure only hears about the
+// window the pointer is over. That is equally true of the BUTTON: releasing over
+// the desktop sends WM_LBUTTONUP to the desktop, so `mouse_down` -- which is
+// latched from the messages this window received -- stays true forever and no
+// MOUSE_RELEASE is ever emitted. The keyboard has the same failure (the stranded
+// Alt, see gl_mods) and the same answer: ask the OS as of NOW.
+//
+// PHRASED AS "RELEASED", NOT "HELD", because only one direction can be answered
+// everywhere. A platform with no way to ask says `false` -- "I cannot tell you it
+// is up" -- which leaves a caller as it would be without this rather than
+// silently cancelling every drag.
+export function gl_drag_button_released(int button) -> bool {
+#if (PLATFORM == "Windows")
+    int vk = _UI_VK_LBUTTON;
+    if (button == 1) { vk = _UI_VK_RBUTTON; }
+    else if (button == 2) { vk = _UI_VK_MBUTTON; }
+    else if (button != 0) { return false; }
+    // The HIGH bit is "down at this instant". Bit 0 means "went down since the
+    // last call", which is a different question and consumed by asking it.
+    return (int(GetAsyncKeyState(vk)) & 0x8000) == 0;
+#else
+    // No X11 pointer query is wired here yet, so this cannot be answered on
+    // Linux. Said rather than guessed: the cross-window drag gesture is
+    // Windows-only.
+    return false;
+#endif
+}
+
+// Ask for the NEXT presented frame to be written to `path`.
+//
+// A REQUEST, NOT A CAPTURE, and the difference is a correctness one. Reading the
+// framebuffer when called -- which callers naturally do between frames, that is,
+// AFTER a swap -- reads a back buffer whose contents are UNDEFINED: the window
+// system is allowed to implement a swap as a FLIP (exchange two buffers) rather
+// than a copy, in which case what is read back is the previous frame, or nothing
+// meaningful at all. There is exactly one moment the back buffer is guaranteed to
+// hold the frame just drawn -- after drawing and before swapping -- so the request
+// is recorded and `gl_present` takes the picture there.
+//
+// When an effects profile is active the frame is drawn into an FBO the application
+// owns (`gl_present`'s pass 1), so the capture is taken from the effect target
+// then and from the back buffer otherwise.
+//
+// It lives on the surface because reading pixels back is a property of the
+// backend, which a widget kit should not know.
+// Read the frame back and write it. PRIVATE, and called from exactly one place:
+// `gl_present`, after the frame is drawn and before it is swapped.
+function _write_shot(GlWindow* w, string path) -> bool {
+    Image img = w.glw.screenshot();
+    // THE CROP. On a scaled display the read-back can be PHYSICAL pixels while
+    // the viewport is LOGICAL, and GL's origin is the bottom-left, so a 200%
+    // display would return the window sitting in the bottom-left quarter of a
+    // mostly-black image. This process does not declare DPI awareness, so
+    // Windows virtualizes and the two agree -- but that is a property of a
+    // manifest setting, not of the code. A no-op when the sizes match.
+    i32 lw = w.glw.width;
+    i32 lh = w.glw.height;
+    if (img.width > lw || img.height > lh) {
+        Image cut = img.crop(0, img.height - int(lh), lw, lh);
+        return save_png(&cut, path);
+    }
+    return save_png(&img, path);
+}
+
+// Asks for BOTH artifacts, so the picture and the transcript describe the same
+// frame by construction -- which is the pairing the golden set depends on.
+export function gl_screenshot(GlWindow* w, string path) -> bool {
+    w.pendingShot = path;
+    string tracePath = path;
+    tracePath << ".trace.txt";
+    w.pendingTrace = tracePath;
+    return true;
+}
+
+// The transcript ALONE, for a caller that cannot get a picture. A script-launched
+// process may never be granted the foreground, and a shot taken without it is a
+// black or stale frame rather than an error -- so the capture is gated on focus and
+// a golden run can legitimately end with no image. The paint calls still happened,
+// so the answer to "did this frame change" is still available in text, and this is
+// how a caller asks for just that.
+//
+// Named for what it produces rather than mirroring `gl_screenshot`: it is not a
+// degraded screenshot, it is the other artifact.
+export function gl_frame_trace(GlWindow* w, string path) -> bool {
+    w.pendingTrace = path;
+    return true;
+}
+
+// Has a requested capture not been taken yet? A caller that shuts the loop down
+// in the same frame it asks can use this to keep pumping until the picture
+// exists, rather than guessing how many frames to wait.
+export function gl_shot_pending(GlWindow* w) -> bool {
+    return w.pendingShot.len() > 0;
+}
+
+// The same question for the transcript, so a caller that asked for one alone can
+// pump until it exists rather than guessing a frame count.
+export function gl_trace_pending(GlWindow* w) -> bool {
+    return w.pendingTrace.len() > 0;
+}
+
+// Current modifier state. Held, not queued -- see gl_is_modifier.
+// ASKED OF THE OS, NOT OF A CACHED KEY TABLE -- on Windows, where a modal loop
+// can strand a modifier permanently.
+//
+// The kit keeps a `keyDown` array filled from its window procedure, so that
+// array is only as current as the last message the procedure SAW. A modal Win32
+// loop runs its own message pump and delivers nothing to that procedure, and the
+// system menu is exactly that: hold Alt, press Space, and the key-up lands in the
+// menu's pump instead. Alt is then held, as far as the table is concerned,
+// forever.
+//
+// A latched Alt is not a small error. `gl_text_allowed` refuses text while Alt
+// or Ctrl is down, so a stranded Alt means the window silently stops accepting
+// typing, and every other key arrives carrying a modifier nobody pressed.
+//
+// The system menu is only the first way in; SC_MOVE and SC_SIZE from that same
+// menu start drag loops with the same property, as do alt-tab and any OS
+// dialog. So a physical key's state is the OS's to answer: GetAsyncKeyState's
+// high bit is "down at this instant".
+//
+// The virtual-key codes are the SIDE-AGNOSTIC ones -- VK_MENU covers both Alts --
+// so this is one call per modifier instead of two.
+#if (PLATFORM == "Windows")
+const int _UI_VK_SHIFT   = 0x10;
+const int _UI_VK_CONTROL = 0x11;
+const int _UI_VK_MENU    = 0x12;   // Alt
+const int _UI_VK_LWIN    = 0x5B;
+const int _UI_VK_RWIN    = 0x5C;
+// The mouse buttons, for `gl_drag_button_released`. These are the PRIMARY and
+// secondary buttons as the user has them configured, not physical sides: Win32
+// swaps them for a left-handed setup before it reports either, so asking about
+// VK_LBUTTON asks about whichever button the WM_LBUTTONDOWN came from.
+const int _UI_VK_LBUTTON = 0x01;
+const int _UI_VK_RBUTTON = 0x02;
+const int _UI_VK_MBUTTON = 0x04;
+
+// GetAsyncKeyState, not GetKeyState or the cached key table. After Alt+Space and
+// a Maximize, GetKeyState and the cache both say Alt is HELD (wrong) and
+// GetAsyncKeyState says RELEASED (correct).
+//
+// Win32 sends no WM_KEYUP to a window that is not focused (glfw/glfw#1622), and
+// the system menu takes focus while it is up -- so the release never reaches this
+// thread's message queue. The cached table is filled from that queue, and
+// GetKeyState is synchronised to it too: it answers "as of the last message
+// retrieved". Only the async call reads state the queue cannot corrupt.
+//
+// Sign-extended to int first: the high bit of a SHORT is the sign bit, and
+// testing it on the i16 directly would read as an accident.
+function _held(int vk) -> bool {
+    return (int(GetAsyncKeyState(vk)) & 0x8000) != 0;
+}
+
+// THE REPAIR, RUN EVERY POLL -- and the per-frame part is load-bearing: a
+// one-shot clear when the menu closes cannot work. The latch is not created by
+// the menu, it is created by CARRYING OUT the command the menu returned, on a
+// later turn of the message pump after gl_system_menu has returned, so there is
+// no single moment inside it late enough to catch it.
+//
+// GLFW has the same kind of sweep in its poll loop (glfw/glfw#1622), releasing a
+// modifier the cache still holds, but only for Shift and Super: VK_MENU is not in
+// its list, so Alt is the one modifier nobody upstream un-sticks.
+//
+// The guards are ordered so a normal frame does NO WORK: the kit's `key_down` is
+// a lookup in an array already in memory, so the common frame, where Alt has not
+// been touched, costs two array reads and stops; the OS is asked only on frames
+// where Alt appears to be down.
+//
+// It fires only for "cache says down, OS says up" -- a key that cannot be held.
+// The reverse, "OS says down, cache says up", is left alone: that is a key
+// genuinely being pressed, and synthesizing a release into it would break the
+// chord being typed.
+function _unstick_alt(GlWindow* w) -> void {
+    // The CACHED view is the kit's key table, filled by our window procedure.
+    // Direction matters: fire only when the cache says held and the OS says not.
+    if (!w.glw.key_down(KEY_LEFT_ALT) && !w.glw.key_down(KEY_RIGHT_ALT)) { return; }
+    if (_held(_UI_VK_MENU)) { return; }
+    keybd_event(u8(_UI_VK_MENU), 0, _KEYEVENTF_KEYUP, 0);
+}
+#else
+// Nothing to repair: the release reaches the client regardless of focus, and
+// there is no menu mode to swallow it.
+function _unstick_alt(GlWindow* w) -> void { }
+#endif
+
+// NO `#else` BRANCH: off Windows this answers MOD_NONE, which is honest rather
+// than guessed. There is no X11 backend behind the kit yet -- gl_kit's non-Windows
+// `open` fails by design -- so a window that cannot exist has no modifier state
+// to read. An X11 backend would answer it with the equivalent of the Windows
+// path, a live XQueryPointer mask read, rather than a cached array.
+export function gl_mods() -> u8 {
+    u8 m = MOD_NONE;
+#if (PLATFORM == "Windows")
+    if (_held(_UI_VK_CONTROL))                    { m = m | MOD_CTRL; }
+    if (_held(_UI_VK_MENU))                       { m = m | MOD_ALT; }
+    if (_held(_UI_VK_SHIFT))                      { m = m | MOD_SHIFT; }
+    if (_held(_UI_VK_LWIN) || _held(_UI_VK_RWIN))    { m = m | MOD_SUPER; }
+#endif
+    return m;
+}
+
+// Drain this frame's input as KeyEvents.
+//
+// Two queues, drained in order: named keys from `next_key`, then typed text from
+// `next_char`. Text is dropped while Ctrl or Alt is held so a shortcut
+// does not also type a character.
+export function gl_poll(GlWindow* w) -> KeyEvent[] {
+    KeyEvent[] out;
+    // DRAIN THE WIN32 QUEUE FIRST. Everything below reads state the WINDOW
+    // PROCEDURE fills -- `next_key`, `next_char`, the mouse position, the close
+    // flag -- and that procedure only runs when a message is dispatched to it.
+    //
+    // A window whose thread never services its queue is also one Windows declares
+    // NOT RESPONDING: a spinner cursor and a white ghost in place of the frame,
+    // while the GL loop keeps running and a screenshot (our own framebuffer read
+    // back) stays perfect, so no golden can catch its absence.
+    //
+    // `gl_kit` separates the two -- `poll` is the pump, `next_key` is the reader
+    // -- so reading input does not pump the queue by itself.
+    //
+    // One call drains the whole THREAD queue, so per-window calls after the first
+    // find it empty and cost a single PeekMessage. The close flag `poll` returns
+    // is ignored here; `gl_should_close` is the reader for it.
+    w.glw.poll();
+
+    // BEFORE the mask is taken, so this frame's keys are stamped with the
+    // repaired state rather than one frame's worth of wrong chords.
+    _unstick_alt(w);
+    u8 mods = gl_mods();
+
+    // Read once per frame rather than per key: it is an OS call, and a NumLock
+    // press cannot take effect halfway through a frame's own queue anyway.
+    bool numLock = gl_numlock();
+
+    int k = w.glw.next_key();
+    while (k != 0) {
+        // ALT+SPACE IS THE WINDOW MANAGER'S, NOT THE APPLICATION'S.
+        //
+        // Handled in the SURFACE rather than left to a keymap, because it is
+        // not an app binding to compete over: every window on the desktop
+        // answers it the same way, and an app that rebound it would be the
+        // broken one. Doing it here means no application on this kit has to
+        // know the chord exists -- and it is also the layer that can, since
+        // raising the menu needs the window handle.
+        //
+        // Swallowed rather than also emitted: the menu is modal, so by the time
+        // this returns the user has finished with it, and delivering a stale
+        // Space to whatever had focus would type a character into it.
+        if (k == KEY_SPACE && (mods & MOD_ALT) != u8(0)) {
+            if (gl_system_menu(w.glw.handle())) { k = w.glw.next_key(); continue; }
+        }
+        if (!gl_is_modifier(k)) {
+            KeyEvent ev = gl_key_map(gl_keypad_resolve(k, numLock), mods);
+            // A letter with no Ctrl/Alt is TEXT: it arrives through the
+            // character queue with its case already resolved, so emitting it
+            // here as well would double every keystroke.
+            bool isText = ev.code == KeyCode::Char() && gl_text_allowed(mods);
+            if (ev.code != KeyCode::Unknown() && !isText) {
+                out.push(ev);
+                // Arm repeat on whatever was just pressed. Only non-text keys
+                // get here, which is exactly right: text already repeats on its
+                // own, because the OS repeat drives the character callback.
+                // Repeating both would double every held letter.
+                w.surface.repeatKey = k;
+                w.surface.repeatTimer = 0.0;
+                w.surface.repeatStarted = false;
+            }
+        }
+        k = w.glw.next_key();
+    }
+
+    int c = w.glw.next_char();
+    while (c != 0) {
+        if (gl_text_allowed(mods) && c >= 32 && c < 127) {
+            out.push(KeyEvent(KeyCode::Char(), u8(c), mods & MOD_SHIFT));
+        }
+        c = w.glw.next_char();
+    }
+
+    // Fire the held key on a delay, then at an interval.
+    if (w.surface.repeatKey != 0) {
+        if (!w.glw.key_down(w.surface.repeatKey)) {
+            w.surface.repeatKey = 0;
+        } else if (w.surface.repeatInterval > float(0.0)) {
+            w.surface.repeatTimer = w.surface.repeatTimer + w.glw.frame_time();
+            float threshold = w.surface.repeatDelay;
+            if (w.surface.repeatStarted) { threshold = w.surface.repeatInterval; }
+            // A LOOP, not a single fire: a slow frame would otherwise swallow
+            // repeats and make scrolling speed depend on the frame rate.
+            while (w.surface.repeatTimer >= threshold) {
+                w.surface.repeatTimer = w.surface.repeatTimer - threshold;
+                w.surface.repeatStarted = true;
+                threshold = w.surface.repeatInterval;
+                // repeatKey stays PHYSICAL, because IsKeyDown above needs the
+                // real key; the resolve happens here, on each repeat, so
+                // toggling NumLock while a key is held cannot leave the repeat
+                // firing the meaning the key no longer has.
+                KeyEvent ev = gl_key_map(gl_keypad_resolve(w.surface.repeatKey, numLock), mods);
+                if (ev.code != KeyCode::Unknown()) { out.push(ev); }
+            }
+        }
+    }
+    return out;
+}
+
+// Pointer events for this frame, in the order they should be handled: wheel,
+// then movement, then button transitions.
+//
+// THE EDGES COME FROM THE KIT, not from comparing frames. The window procedure
+// sees WM_LBUTTONDOWN itself, so `took_press` reports the transition that actually
+// happened and a click cannot be lost to a slow frame or seen twice on a fast one.
+//
+// Positions are pixels, surface-relative, which is what the whole kit lays out
+// in -- no cell quantisation here.
+export function gl_poll_mouse(GlWindow* w) -> MouseEvent[] {
+    MouseEvent[] out;
+    u8 mods = gl_mods();
+
+    i32 mx = w.glw.mouse_x();
+    i32 my = w.glw.mouse_y();
+
+    // Wheel first: it is the one event that is meaningful without a position
+    // change, and handling it before movement means a scroll-while-moving
+    // arrives against the position it was aimed at.
+    float wheel = w.glw.take_wheel();
+    if (wheel != float(0.0)) {
+        MouseEvent ev = MouseEvent(mx, my, MOUSE_WHEEL, MOUSE_NONE);
+        ev.mods = mods;
+        ev.wheel = wheel;
+        out.push(ev);
+    }
+
+    // The horizontal axis, taken SEPARATELY and emitted as its own event. Both
+    // must be consumed every frame even when only one has a consumer: `take_*`
+    // clears as it reads, so an axis nobody takes accumulates and then arrives all
+    // at once the first time something does.
+    float wheelH = w.glw.take_wheel_x();
+    if (wheelH != float(0.0)) {
+        MouseEvent ev = MouseEvent(mx, my, MOUSE_WHEEL_H, MOUSE_NONE);
+        ev.mods = mods;
+        ev.wheel = wheelH;
+        out.push(ev);
+    }
+
+    if (!w.surface.mouseSeen || mx != w.surface.mouseX || my != w.surface.mouseY) {
+        // Suppress the very first frame: there is no previous position, so
+        // reporting one would be a move from (0,0) that never happened.
+        if (w.surface.mouseSeen) {
+            MouseEvent ev = MouseEvent(mx, my, MOUSE_MOVE, MOUSE_NONE);
+            ev.mods = mods;
+            out.push(ev);
+        }
+        w.surface.mouseX = mx;
+        w.surface.mouseY = my;
+        w.surface.mouseSeen = true;
+    }
+
+    for 0..3 : b {
+        int rb = int(b);   // 0 left, 1 right, 2 middle -- same order as MOUSE_*
+        if (w.glw.took_press(rb)) {
+            MouseEvent ev = MouseEvent(mx, my, MOUSE_PRESS, u8(b));
+            ev.mods = mods;
+            out.push(ev);
+        }
+        if (w.glw.took_release(rb)) {
+            MouseEvent ev = MouseEvent(mx, my, MOUSE_RELEASE, u8(b));
+            ev.mods = mods;
+            out.push(ev);
+        }
+    }
+
+    return out;
+}
+
+// Tune or disable auto-repeat. An interval of 0 turns it off.
+export function gl_set_key_repeat(GlWindow* w, float delay, float interval) -> void {
+    w.surface.repeatDelay = delay;
+    w.surface.repeatInterval = interval;
+}
+
+// ---------------------------------------------------------------------------
+// Present
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// FRAME TRACE -- a symbolic transcript of one painted frame.
+//
+// Every pixel in a frame arrives through one of six backend calls: a rect, a
+// rounded rect, a rect outline, a textured quad (every glyph, and the effect
+// pass's full-screen resample), a clear and a viewport. Route all six through a
+// wrapper and the wrappers can write down what they were asked to paint, which
+// makes the transcript COMPLETE BY CONSTRUCTION rather than by review: a frame
+// whose transcript is unchanged cannot have moved a pixel, and two frames that
+// differ differ on a line naming the primitive, the part of the UI that asked,
+// the rect, the colour and -- for a glyph -- the character.
+//
+// A pixel diff can report that 4407 pixels moved in a band 17 rows tall; the
+// transcript reports that the status line now reads `win=yes` where it read
+// `win=no`, without decoding text back out of glyph bitmaps.
+//
+// Gated on a comptime define, and gated AT EACH CALL SITE rather than inside one
+// trace function: an unconditional call would still have to BUILD its line, and
+// a per-glyph interpolation on every frame is not a cost to carry when the
+// define is absent.
+//
+//   phorm.exe --define=UI_FRAME_TRACE=1 scripts/ui_gl_demo.phorm --shot=x.png
+//
+// The transcript is written beside the screenshot as `<shot>.trace.txt`, for
+// exactly the frame the screenshot captured -- one request, one moment, two
+// artifacts. A trace flushed on a timer would be a transcript of some other
+// frame, which is worse than no transcript at all.
+// NO BACKTICKS ANYWHERE BELOW, and that is a compile-time decision rather than
+// a stylistic one. A backtick literal is a `#literal` macro the comptime
+// interpreter expands one occurrence at a time on the serial front-end thread;
+// this module is large and the trace is per-glyph, so the dozen sites a natural
+// interpolation would put here would be paid by everyone who compiles ui_gl,
+// define or no define. `<<` is ordinary operator calls.
+//
+// The formatters APPEND into the caller's buffer rather than returning a string
+// for the same reason `<<` beats `+`: one growing buffer per line instead of a
+// temporary per field.
+#if (#defined(UI_FRAME_TRACE))
+string[] _frameTrace;
+
+// Fixed two decimals. gl_kit's rects and colours are floats, and a full-precision
+// rendering lets two frames that painted the same thing disagree in the last
+// digit -- which would make every transcript differ from every other one and the
+// instrument useless for the only question it is asked.
+function _tr_f(string* out, float v) -> void {
+    double scaled = double(v) * 100.0;
+    if (scaled < 0.0) { scaled -= 0.5; } else { scaled += 0.5; }
+    int hundredths = int(scaled);
+    int whole = hundredths / 100;
+    int frac = hundredths % 100;
+    if (frac < 0) { frac = -frac; }
+    out << whole << ".";
+    if (frac < 10) { out << "0"; }
+    out << frac;
+}
+function _tr_rect(string* out, GlRect r) -> void {
+    out << "[";
+    _tr_f(out, r.x); out << " ";
+    _tr_f(out, r.y); out << " ";
+    _tr_f(out, r.w); out << " ";
+    _tr_f(out, r.h);
+    out << "]";
+}
+// 0..255 per channel, because that is the domain the colour was authored in: a
+// token value is 8-bit, and reporting the float it was converted into would make
+// an exact match read as an approximate one.
+function _tr_color(string* out, Color c) -> void {
+    int r = int(double(c.r) * 255.0 + 0.5);
+    int g = int(double(c.g) * 255.0 + 0.5);
+    int b = int(double(c.b) * 255.0 + 0.5);
+    int a = int(double(c.a) * 255.0 + 0.5);
+    out << r << "," << g << "," << b << "," << a;
+}
+// The CHARACTER where there is one, so a line of the transcript can simply be
+// read. A codepoint number would make recovering the text a second decoding
+// step, which is the thing this trace exists to remove.
+//
+// UTF-8, NOT ASCII-ONLY. This UI draws box-drawing runs and ellipses, and forty
+// `u+9472` in a row where a table border belongs is the transcript failing at
+// its one job. Control codes keep the numeric form: they have no glyph to show.
+//
+// The SPACE is deliberately numeric too, even though it is printable. The
+// transcript is space-separated, so a quoted space would split one field into
+// two and silently derail every parser downstream. Nothing draws a space today
+// (both text paths skip a zero-size bitmap), which makes this a guard against a
+// future glyph rather than a live case -- and exactly the kind of guard worth
+// having, since the symptom would be a misparse far from here.
+function _tr_cp(int cp) -> string {
+    string out;
+    if (cp > 32 && cp != 127) {
+        out << "'";
+        append_codepoint(&out, u32(cp));
+        out << "'";
+        return out;
+    }
+    out << "u+" << cp;
+    return out;
+}
+// The four fields every shaped paint line carries. Extracted because five of the
+// wrappers below would otherwise repeat this exact sequence, and a transcript
+// whose lines drift apart in format is one that two frames cannot be diffed
+// from. `what` is the part of the UI that asked -- or, for a glyph, the
+// character, which is the same question answered for a glyph.
+function _tr_line(char* kind, string what, GlRect r, Color c) -> string {
+    string out;
+    out << kind << " " << what << " ";
+    _tr_rect(&out, r);
+    out << " ";
+    _tr_color(&out, c);
+    return out;
+}
+#endif
+
+// The paint primitives, and the only places the backend is touched from here.
+// `what` names the part of the UI that asked, so a differing transcript line
+// points at a widget rather than at a bare rectangle.
+function _paint_rect(Window* wnd, char* what, GlRect r, Color c) -> void {
+    #if (#defined(UI_FRAME_TRACE))
+    _frameTrace.push(_tr_line("rect   ", what, r, c));
+    #endif
+    wnd.draw_rect(r, c);
+}
+function _paint_round(Window* wnd, char* what, GlRect r, Color c, float radius) -> void {
+    #if (#defined(UI_FRAME_TRACE))
+    string line = _tr_line("round  ", what, r, c);
+    line << " rad=";
+    _tr_f(&line, radius);
+    _frameTrace.push(line);
+    #endif
+    wnd.draw_rect(r, c, radius);
+}
+function _paint_outline(Window* wnd, char* what, GlRect r, Color c, float radius,
+                        float thickness) -> void {
+    #if (#defined(UI_FRAME_TRACE))
+    string line = _tr_line("outline", what, r, c);
+    line << " rad=";
+    _tr_f(&line, radius);
+    line << " th=";
+    _tr_f(&line, thickness);
+    _frameTrace.push(line);
+    #endif
+    wnd.draw_rect_outline(r, c, radius, thickness);
+}
+function _paint_clear(char* what, Color c) -> void {
+    #if (#defined(UI_FRAME_TRACE))
+    string line;
+    line << "clear   " << what << " ";
+    _tr_color(&line, c);
+    _frameTrace.push(line);
+    #endif
+    c.clear();
+}
+function _paint_viewport(char* what, int x, int y, int vw, int vh) -> void {
+    #if (#defined(UI_FRAME_TRACE))
+    string line;
+    line << "view    " << what << " " << x << " " << y << " " << vw << " " << vh;
+    _frameTrace.push(line);
+    #endif
+    viewport(x, y, vw, vh);
+}
+function _paint_quad(Window* wnd, char* what, Shader* s, Texture* tex, GlRect dst) -> void {
+    #if (#defined(UI_FRAME_TRACE))
+    string line;
+    line << "quad    " << what << " ";
+    _tr_rect(&line, dst);
+    _frameTrace.push(line);
+    #endif
+    wnd.draw_with(s, tex, dst);
+}
+// Shared by BOTH text paths -- the cell lattice and the proportional pen -- which
+// is what makes one transcript line format cover every glyph on screen.
+// THE PEN AND THE BASELINE, beside the destination rect. The rect alone cannot
+// be grouped back into lines of text: `dst.y` is the baseline plus the glyph's
+// own `top`, so it moves by the cap height WITHIN one row and an 'x' lands on a
+// different y than an 'l' beside it. The baseline is constant across a row and
+// the pen advances along it, which makes them the two keys a reader needs to put
+// the frame's text back together -- and reading the text back is the whole
+// reason the transcript exists.
+function _paint_glyph(Window* wnd, int cp, i32 penX, i32 baseline, Texture* tex,
+                      GlRect dst, GlRect src, Color tint) -> void {
+    #if (#defined(UI_FRAME_TRACE))
+    string line = _tr_line("glyph  ", _tr_cp(cp), dst, tint);
+    line << " pen=" << int(penX) << "," << int(baseline);
+    _frameTrace.push(line);
+    #endif
+    wnd.draw(tex, dst, tex.uv(src), tint);
+}
+
+// WHERE ONE FACE'S GLYPHS COME FROM, resolved once per run.
+//
+// Face 0 lives in the surface's own fields and anything else is an entry in `_g_faces`.
+// One resolver for both text paths is what
+// makes the two paths letter a face identically -- same atlas, same size, same baseline.
+struct _GlyphSource {
+    GlAtlas* regular;
+    GlAtlas* bold;
+    GlAtlas* italic;
+    GlAtlas* boldItalic;
+    Face* face;
+    // The bold weight's own face, whose advances can differ from the regular's; the
+    // text service measures bold text with it when it loaded.
+    Face* boldFace;
+    AdvanceCache* advRegular;
+    AdvanceCache* advBold;
+    int px;
+    // Down from a line box's top to where text sits in it (see `gl_text_dy`).
+    i32 textDy;
+    // Up from the baseline to the line box's text origin: `face_raster` measures a
+    // glyph's `top` from the baseline, so a caller adds this to its text origin to put
+    // the pen where the glyph expects it. 0 when there is no face to ask.
+    i32 ascent;
+    // The `_g_faces` entry, or null for face 0 -- whose atlas IS the window's list, so
+    // a miss there is only ever a codepoint the window has not seen.
+    GlFace* extra;
+};
+
+function _glyph_source(GlWindow* win, i32 face) -> _GlyphSource {
+    _GlyphSource g;
+    g.regular =@ &win.surface.atlas2d;
+    g.bold =@ &win.surface.atlasBold;
+    g.italic =@ &win.surface.atlasItalic;
+    g.boldItalic =@ &win.surface.atlasBoldItalic;
+    g.face =@ &win.surface.face;
+    g.boldFace =@ &win.surface.boldFace;
+    g.advRegular =@ &win.surface.advRegular;
+    g.advBold =@ &win.surface.advBold;
+    g.px = win.surface.fontSize;
+    g.textDy = win.surface.textDy;
+    g.extra =@ null;
+    GlFace* gf = _face_by_id(face);
+    if (gf !=@ null) {
+        g.regular =@ &gf.atlas;
+        g.bold =@ &gf.atlasBold;
+        g.italic =@ &gf.atlasItalic;
+        g.boldItalic =@ &gf.atlasBoldItalic;
+        g.face =@ &gf.face;
+        g.boldFace =@ &gf.boldFace;
+        g.advRegular =@ &gf.advRegular;
+        g.advBold =@ &gf.advBold;
+        g.px = gf.fontSize;
+        g.textDy = gf.textDy;
+        g.extra =@ gf;
+    }
+    g.ascent = g.face.ok ? face_px(g.face, g.face.ascender, g.px) : i32(0);
+    return g;
+}
+
+// A codepoint the atlas being drawn from does not have. New to the window: queue it,
+// and it arrives next frame when the faces are rebuilt. Known to the window but never
+// built into this EXTRA face: mark the extra faces stale, and the same flush refreshes
+// them. The one frame late is deliberate -- see `_atlas_flush`.
+function _glyph_missing(GlWindow* win, _GlyphSource* g, int cp) -> void {
+    if (!win.surface.atlasSet.contains(cp)) {
+        _atlas_note(win, cp);
+        return;
+    }
+    if (g.extra !=@ null && !g.extra.codeSet.contains(cp)) {
+        win.surface.extraFacesStale = true;
+    }
+}
+
+// Draw one codepoint with its pen at `penX` on `baseline`. The one glyph draw both text
+// paths share: they differ only in where the pen goes -- a fixed advance on the cell
+// lattice, the face's measured advance on a run.
+//
+// The slot's `left`/`top` are measured from the pen at the baseline, and `top` is
+// negative for anything rising above it. The source rect is in PIXELS and the kit
+// samples in UV, so `uv` converts against the sheet this glyph actually came from.
+function _draw_codepoint(GlWindow* win, _GlyphSource* g, bool bold, bool italic, int cp,
+                         i32 penX, i32 baseline, Color tint) -> void {
+    if (_no_glyph(cp)) { return; }
+    GlAtlas* a = g.regular;
+    if (bold && g.bold.ready) { a =@ g.bold; }
+    if (italic) {
+        // The slanted atlas when it exists; the first italic run finds none, is drawn upright
+        // for that frame, and asks the next flush to build them -- a glyph's one frame late.
+        GlAtlas* slanted = bold && g.boldItalic.ready ? g.boldItalic : g.italic;
+        if (slanted.ready) { a =@ slanted; } else { win.surface.italicStale = true; }
+    }
+    if (!a.ready) { return; }
+    if (!a.slots.contains(cp)) {
+        _glyph_missing(win, g, cp);
+        return;
+    }
+    GlyphSlot s = get(a.slots, cp);
+    if (s.w <= 0 || s.h <= 0) { return; }
+    GlRect src = GlRect(int(s.x), int(s.y), int(s.w), int(s.h));
+    GlRect dst = GlRect(int(penX + s.left), int(baseline + s.top), int(s.w), int(s.h));
+    // A colour glyph keeps its colours: white times its pixels, at the text's opacity.
+    Color t = s.color ? Color(1.0, 1.0, 1.0, double(tint.a)) : tint;
+    _paint_glyph(&win.glw, cp, penX, baseline, &a.tex, dst, src, t);
+}
+
+// A RUN'S COLOURS AS DRAWN, for both painting paths. Defaults resolve against the
+// ground; reverse is a swap; dim is a real colour.
+//
+// Reverse is a colour swap, resolved at draw time because only the surface knows
+// the ground a default stands for. Dim is the muted colour: dim and muted are the same request said two ways -- one by
+// style, one by role -- and two greys a shade apart on one screen reads as an
+// inconsistency rather than as a distinction.
+struct _RunColors {
+    Color fg;
+    Color bg;
+    // Whether the background is drawn at all: a run on the ground leaves it alone.
+    bool paintBg;
+};
+
+function _run_colors(GlWindow* win, u32 fg, u32 bg, bool reverse, bool dim) -> _RunColors {
+    _RunColors out;
+    out.fg = _resolve(win, fg, false);
+    out.bg = _resolve(win, bg, true);
+    if (reverse) {
+        Color t = out.fg;
+        out.fg = out.bg;
+        out.bg = t;
+    }
+    if (dim) { out.fg = rgba(126, 134, 152, 255); }
+    out.paintBg = reverse || !color_is_default(bg);
+    return out;
+}
+
+// Where the text path's time goes. `--define=DRAW_STATS=1`, and the whole of it
+// compiles out otherwise -- counters, timers and call sites alike.
+//
+// WHAT IT ANSWERS: whether the cost is per LINE, per RUN or per GLYPH. On the cell
+// path it measured per GLYPH (the atlas hash probe that looked expensive measured
+// zero).
+//
+// COUNT PER LINE, not per frame: a frame draws many lines, so a "frame" number here
+// would be an average over a count this function does not know.
+#if (#defined(DRAW_STATS))
+i32 _statLines = 0;
+i32 _statRuns = 0;
+i32 _statGlyphs = 0;
+i64 _statUs = 0;
+
+function _stat_line() -> void { ++_statLines; }
+function _stat_run() -> void { ++_statRuns; }
+function _stat_glyph() -> void { ++_statGlyphs; }
+function _stat_add_us(i64 us) -> void { _statUs += us; }
+
+export function gl_draw_stats() -> void {
+    if (_statLines < 1) { return; }
+    // ONE eprint: two would let another thread's line land between the halves, and
+    // a stat line that can be torn is one a script cannot grep.
+    i32 n = _statLines;
+    string line = `[draw] lines={n} runs/l={_statRuns / n} glyphs/l={_statGlyphs / n}`;
+    line += ` us/l={_statUs / i64(n)} totalMs={_statUs / 1000}\n`;
+    eprint(line);
+}
+#else
+function _stat_line() -> void { }
+function _stat_run() -> void { }
+function _stat_glyph() -> void { }
+function _stat_add_us(i64 us) -> void { }
+export function gl_draw_stats() -> void { }
+#endif
+
+// A LINE OF TEXT (DECOR_TEXT): runs by measured advance, on one baseline.
+//
+// No lattice. Each run's pen starts where layout put it and moves by each glyph's
+// own advance, so an 'i' takes less room than a 'W'; a mono face comes out on
+// columns because its advances are equal, not because this path knows it is mono.
+// The baseline is the LOWEST any run's face needs, so a larger face mid-line pushes
+// the smaller ones down to share it rather than floating above.
+//
+// Per run: background, then glyphs, then underline, so the underline sits over the
+// glyphs and a later run's background cannot cover an earlier run's text.
+//
+// The pen accumulates in DOUBLE so the run's overall spacing is the face's true
+// metrics, but each glyph is drawn at a ROUNDED origin. Subpixel origins would
+// need an atlas entry per subpixel phase, and text that MOVES would re-land each
+// glyph on a different phase every frame (stems snapping to different pixel
+// boundaries: line boil). Rounding keeps one atlas entry per glyph and cannot
+// boil at any scroll offset; the cost is up to half a pixel of spacing error per
+// glyph, which does not accumulate because the pen carries the true position
+// forward.
+function _draw_text_line(GlWindow* win, TextLine* t) -> void {
+    _stat_line();
+    #if (#defined(DRAW_STATS))
+    size_t _t0 = timer_start();
+    #endif
+    // The wave's phase advances per COLUMN and per ROW of the default face, so its
+    // spatial frequency is the same whatever face a run is in.
+    double waveCol = int(win.surface.cellW < 1 ? i32(1) : win.surface.cellW);
+    double waveRow = int(win.surface.cellH < 1 ? i32(1) : win.surface.cellH);
+    i32 baseline = t.rect.y;
+    for t.runs : r0 {
+        _GlyphSource g0 = _glyph_source(win, r0.face);
+        if (!g0.face.ok) { continue; }
+        i32 b = t.rect.y + g0.textDy + g0.ascent;
+        if (b > baseline) { baseline = b; }
+    }
+    // Clipped to the line box on BOTH sides: a line scrolled sideways (`shift`) starts
+    // left of it, and a glyph that would straddle either edge is not drawn at all.
+    double left = int(t.rect.x);
+    double origin = left - t.shift;
+    double limit = int(t.rect.x + t.rect.w);
+
+    for t.runs : r {
+        _GlyphSource g = _glyph_source(win, r.face);
+        if (!g.face.ok) { continue; }
+        _stat_run();
+        _RunColors col = _run_colors(win, r.fg, r.bg, r.reverse, r.dim);
+
+        double start = origin + r.x;
+        double end = start + r.width;
+        double shownStart = start < left ? left : start;
+        if (end > limit) { end = limit; }
+        i32 x0 = i32(shownStart + 0.5);
+        i32 x1 = i32(end + 0.5);
+        if (col.paintBg && x1 > x0) {
+            _paint_rect(&win.glw, "text.bg", GlRect(int(x0), int(t.rect.y), int(x1 - x0),
+                                                    int(t.rect.h)), col.bg);
+        }
+
+        double pen = start;
+        size_t i = 0;
+        size_t n = r.text.len();
+        while (i < n) {
+            u32 cp = next_codepoint(r.text, &i);
+            if (cp == u32(0)) { break; }
+            // The TRUE advance in font units, scaled -- not the slot's rounded one,
+            // which is what would make the error accumulate along the line. Taken from
+            // the face rather than the atlas, so the pen advances correctly even past a
+            // glyph that arrives a frame late.
+            double adv = _glyph_advance(&g, r.bold, cp);
+            if (pen + adv > limit) { break; }   // clipped at the line's width
+            if (cp != u32(' ') && pen >= left) {
+                _stat_glyph();
+                // Per-glyph pixel offset. Layout fixes WHERE a glyph belongs; GL owns
+                // where it is drawn, so a glyph can wave without the layout knowing.
+                // It ADDS to the baseline: the wave is a displacement from where the
+                // glyph belongs, not a new place for it.
+                i32 dy = 0;
+                if (win.fx.wave) {
+                    double phase = double(win.fx.time) * 4.0 + (pen / waveCol) * 0.35
+                                 + (double(int(t.rect.y)) / waveRow) * 0.15;
+                    dy = i32(sin(phase) * double(win.fx.waveAmp));
+                }
+                _draw_codepoint(win, &g, r.bold, r.italic, int(cp), i32(pen + 0.5),
+                                baseline + dy, col.fg);
+            }
+            pen += adv;
+        }
+
+        if (r.underline && x1 > x0) {
+            _paint_rect(&win.glw, "text.underline",
+                        GlRect(int(x0), int(t.rect.y + t.rect.h - 1), int(x1 - x0), 1), col.fg);
+        }
+    }
+    #if (#defined(DRAW_STATS))
+    _stat_add_us(i64(timer_elapsed_us(_t0)));
+    #endif
+}
+
+// --- the text service (ui_core.TextService) ----------------------------------------
+
+function _advance_reset(AdvanceCache* c) -> void {
+    c.ascii.clear();
+    c.other.clear();
+}
+
+// The advance of `cp` in `f` at `px`, through `c`: the TRUE advance in font units,
+// scaled, and fractional -- a pen summing rounded advances drifts (see `_draw_text_line`).
+function _advance_cached(AdvanceCache* c, Face* f, int px, u32 cp) -> double {
+    if (c.ascii.len() == 0) {
+        for 0..128 : i { c.ascii.push(-1.0); }
+    }
+    int k = int(cp);
+    if (k < 128) {
+        double hit = c.ascii[size_t(k)];
+        if (hit >= 0.0) { return hit; }
+    } else {
+        double got = 0.0;
+        if (try_get(c.other, k, &got)) { return got; }
+    }
+    Face* src = null;
+    int glyph = _glyph_for(f, k, &src);
+    double adv = double(int(face_advance(src, glyph))) * face_scale(src, px);
+    if (k < 128) { c.ascii[size_t(k)] = adv; } else { set(c.other, k, adv); }
+    return adv;
+}
+
+// THE ONE ADVANCE: what the text service reports and what `_draw_text_line` moves its pen by,
+// so a line the kit laid out and the surface drew cannot disagree about a width. Bold
+// is measured with the bold face when one loaded -- its advances can differ.
+// NOT A GLYPH, so no width and no ink: a C0 control or DEL (a CR before a LF would draw as the
+// font's missing-glyph box), and the default-ignorable codepoints that only modify a neighbour --
+// variation selectors (the FE0F after an emoji asks for colour), joiners, zero-width spaces, the
+// BOM, tag characters. An emoji face has a glyph for FE0F with a full emoji's advance, which
+// would leave a gap after every emoji written with one.
+function _no_glyph(u32 cp) -> bool {
+    if (cp < u32(32) || cp == u32(127)) { return true; }
+    if (cp >= u32(0x200B) && cp <= u32(0x200F)) { return true; }
+    if (cp >= u32(0x2060) && cp <= u32(0x2064)) { return true; }
+    if (cp >= u32(0xFE00) && cp <= u32(0xFE0F)) { return true; }
+    if (cp == u32(0xFEFF)) { return true; }
+    return cp >= u32(0xE0000) && cp <= u32(0xE01EF);
+}
+
+// FALLBACK FACES: `_g_fallbacks` is declared next to `_build_atlas` (atlas pack
+// needs the pointer). Tried in order added; process-wide.
+
+// Load `path` as a fallback face; false when it cannot be read as one.
+export function gl_add_fallback(string path) -> bool {
+    Face f = face_load(path);
+    if (!f.ok) { return false; }
+    _g_fallbacks.push(move(f));
+    return true;
+}
+
+// The glyph `cp` is drawn with, and the face it comes from: `f`'s own, else the first fallback
+// that has it, else `f`'s missing-glyph box.
+function _glyph_for(Face* f, int cp, Face** src) -> int {
+    *src =@ f;
+    int g = face_glyph(f, cp);
+    if (g != 0) { return g; }
+    for 0..len(_g_fallbacks) : i {
+        Face* fb = _g_fallbacks.at(i);
+        int fg = face_glyph(fb, cp);
+        if (fg != 0) {
+            *src =@ fb;
+            return fg;
+        }
+    }
+    return g;
+}
+
+function _glyph_advance(_GlyphSource* g, bool bold, u32 cp) -> double {
+    if (_no_glyph(cp)) { return 0.0; }
+    if (bold && g.boldFace.ok) { return _advance_cached(g.advBold, g.boldFace, g.px, cp); }
+    if (!g.face.ok) {
+        panic(string("ui_gl: measuring text in a face with no font loaded"));
+    }
+    return _advance_cached(g.advRegular, g.face, g.px, cp);
+}
+
+// NAMED FAMILIES: what a style's `family` means to this surface. Process-wide, like
+// `_g_faces`, since a face id made from one is shared by every window. A family is a
+// pair of files; a (family, size) becomes a face the first time something asks.
+struct _GlFamily {
+    string name;
+    string regular;
+    string bold;
+};
+_GlFamily[] _g_families;
+
+// Register or REPLACE a family. Replacing is safe: faces are keyed by their files and
+// size, so a face made from the old pair stays valid for whatever already holds its id.
+export function gl_add_family(string name, string regular, string bold) -> void {
+    for 0..len(_g_families) : i {
+        if (_g_families[i].name == name) {
+            _g_families[i].regular = regular;
+            _g_families[i].bold = bold;
+            return;
+        }
+    }
+    _GlFamily f;
+    f.name = name;
+    f.regular = regular;
+    f.bold = bold;
+    _g_families.push(f);
+}
+
+function _gl_text_face(u8* ctx, string family, i32 sizePx) -> i32 {
+    GlWindow* w = ctx;
+    _GlFamily* f = null;
+    for 0..len(_g_families) : i {
+        if (_g_families[i].name == family) { f =@ _g_families.at(i); break; }
+    }
+    if (f ==@ null) {
+        panic(string("ui_gl: no family named '") + family
+              + "' is registered (gl_add_family) -- a style asked for it by name");
+    }
+    // FACE 0 IS THE WINDOW'S OWN FACE: the same file at the same size, so a span in the
+    // root family lands on the metrics the cell path already uses.
+    if (f.regular == w.surface.regularPath && int(sizePx) == w.surface.fontSize) {
+        return 0;
+    }
+    return gl_add_face(w, f.regular, f.bold, sizePx);
+}
+
+function _gl_text_advance(u8* ctx, i32 face, bool bold, u32 cp) -> double {
+    GlWindow* w = ctx;
+    _GlyphSource g = _glyph_source(w, face);
+    return _glyph_advance(&g, bold, cp);
+}
+
+function _gl_text_line_height(u8* ctx, i32 face) -> i32 {
+    return gl_face_cell_h(ctx, face);
+}
+
+// Serve `core`'s text through this window: faces are created here on first use and
+// registered on both sides under one id, as `gl_add_face` does.
+export function gl_install_text_service(GlWindow* w, UiCore* core) -> void {
+    w.textCore =@ core;
+    install_text_service(core, w, _gl_text_face, _gl_text_advance,
+                         _gl_text_line_height);
+}
+
+// ---------------------------------------------------------------------------
+// Effects
+// ---------------------------------------------------------------------------
+//
+// Layout places a glyph; it does not decide how it is rendered. Everything here
+// works because GL owns rasterization: the frame is drawn into a texture and then
+// resampled through a fragment shader, and individual glyphs can move in pixel
+// space while still belonging where layout put them.
+//
+// That is why the effects live in the surface rather than in the widget kit -- widgets stay backend-neutral, and a
+// backend that cannot do this is not asked to.
+
+// `GlEffects` is declared with the surface, since `GlWindow` has to name it.
+
+// Adjacent plain string literals concatenate at parse time, so this is ONE
+// rodata entry with no runtime concatenation.
+char* _FX_FRAGMENT =
+    "#version 330\n"
+    // gl_kit's contract: the varying is `vUV`, the sampler is `uTex`, and the
+    // output is `fragColor`.
+    "in vec2 vUV;\n"
+    "out vec4 fragColor;\n"
+    "uniform sampler2D uTex;\n"
+    "uniform float uTime;\n"
+    // NOT `uResolution`: draw_with owns that one and sets it to the SURFACE size
+    // for the vertex stage. This is the size of the TEXTURE being resampled, and
+    // the two are equal only while the target tracks the window -- exactly the
+    // coincidence that stops holding the moment a resize is missed.
+    "uniform vec2 uTexSize;\n"
+    "uniform float uScanline;\n"
+    "uniform float uGlow;\n"
+    "uniform float uVignette;\n"
+    "uniform float uAberration;\n"
+    "void main() {\n"
+    // FLIPPED. A framebuffer's first row is its BOTTOM one, so sampling the
+    // target with vUV as-is presents the frame upside down.
+    "    vec2 uv = vec2(vUV.x, 1.0 - vUV.y);\n"
+    "    vec3 col;\n"
+    "    if (uAberration > 0.0) {\n"
+    "        vec2 off = vec2(uAberration / uTexSize.x, 0.0);\n"
+    "        col.r = texture(uTex,uv + off).r;\n"
+    "        col.g = texture(uTex,uv).g;\n"
+    "        col.b = texture(uTex,uv - off).b;\n"
+    "    } else {\n"
+    "        col = texture(uTex,uv).rgb;\n"
+    "    }\n"
+    "    if (uGlow > 0.0) {\n"
+    "        vec2 px = 1.0 / uTexSize;\n"
+    "        vec3 blur = vec3(0.0);\n"
+    "        blur += texture(uTex,uv + vec2( px.x, 0.0)).rgb;\n"
+    "        blur += texture(uTex,uv + vec2(-px.x, 0.0)).rgb;\n"
+    "        blur += texture(uTex,uv + vec2(0.0,  px.y)).rgb;\n"
+    "        blur += texture(uTex,uv + vec2(0.0, -px.y)).rgb;\n"
+    "        blur += texture(uTex,uv + px * 2.0).rgb;\n"
+    "        blur += texture(uTex,uv - px * 2.0).rgb;\n"
+    "        col += (blur / 6.0) * uGlow;\n"
+    "    }\n"
+    "    if (uScanline > 0.0) {\n"
+    "        float line = sin(uv.y * uTexSize.y * 3.14159) * 0.5 + 0.5;\n"
+    "        col *= 1.0 - uScanline * line;\n"
+    "    }\n"
+    "    if (uVignette > 0.0) {\n"
+    "        vec2 d = uv - 0.5;\n"
+    "        float v = 1.0 - dot(d, d) * uVignette;\n"
+    "        col *= clamp(v, 0.0, 1.0);\n"
+    "    }\n"
+    // No tint and no vertex colour to multiply by -- this pass owns the whole
+    // frame, so the product would always have been `col`.
+    "    fragColor = vec4(col, 1.0);\n"
+    "}\n";
+
+// Compile the post-process chain. Returns false when the shader will not
+// build, and the caller keeps drawing WITHOUT effects rather than showing
+// nothing -- a driver that refuses a shader must not take the UI with it.
+export function gl_effects_init(GlWindow* w) -> bool {
+    w.fx.texW = w.glw.width;
+    w.fx.texH = w.glw.height;
+    GlResult<Target> tr = target(w.fx.texW, w.fx.texH);
+    if (tr.tag == GlResult<Target>::error) {
+        print(`ui_gl: effects target: {tr.error}`);
+        return false;
+    }
+    w.fx.target = move(tr.ok);
+    // Empty vertex source means the kit's default one, which is what supplies
+    // `vUV` and consumes `uRect`/`uResolution`.
+    GlResult<Shader> sr = shader("", _FX_FRAGMENT);
+    if (sr.tag == GlResult<Shader>::error) {
+        // THE REASON, not just the fact: a bool would report only that the
+        // shader failed to build.
+        print(`ui_gl: effects shader: {sr.error}`);
+        return false;
+    }
+    w.fx.shader = move(sr.ok);
+
+    // The BUILT-IN shader's knobs, seeded with the built-in shader's defaults.
+    // They are ordinary entries rather than special ones: a config or a
+    // hot-reloaded shader adds to this list on exactly the same terms, and
+    // nothing downstream can tell which came from here.
+    w.fx.knobs.clear();
+    w.fx.knobs.push(FxUniform(string("uScanline"), float(0.10)));
+    w.fx.knobs.push(FxUniform(string("uGlow"), float(0.35)));
+    w.fx.knobs.push(FxUniform(string("uVignette"), float(0.45)));
+    w.fx.knobs.push(FxUniform(string("uAberration"), float(0.6)));
+
+    w.fx.waveAmp = 0.0;
+    w.fx.ready = true;
+    w.fx.enabled = true;
+    return true;
+}
+
+// Find a knob by name, or -1. Linear because the list is four entries long and
+// is walked once per frame; a map would cost more to maintain than to skip.
+function _knob_index(GlWindow* w, string name) -> int {
+    for 0..len(w.fx.knobs) : i {
+        if (w.fx.knobs[i].name == name) { return int(i); }
+    }
+    return -1;
+}
+
+// The built-in fragment source, so a caller can write it out as the starting
+// point for editing. Exposed rather than shipping a copy of the shader as a
+// file: two copies of the same source is exactly the drift this avoids, and the
+// one compiled into the binary is the one that must stay authoritative.
+export function gl_effects_source() -> string { return _FX_FRAGMENT; }
+
+// A location belongs to a PROGRAM, so every swap invalidates every one of them;
+// gl_kit's Shader carries its own name-to-location cache, so a newly compiled
+// program arrives empty and there is nothing to re-bind. A knob the new shader
+// does not declare resolves to -1, which glUniform ignores, so the entry stays in
+// the list rather than being dropped -- someone editing their own effect passes
+// through versions that mention `uGlow` and versions that do not, and the knob
+// starts working again the moment a shader declaring it is loaded.
+
+// Swap the post-process shader for one compiled from `src`. Returns "" on
+// success, a message otherwise.
+//
+// A FAILED COMPILE KEEPS THE RUNNING SHADER: a shader being edited is invalid
+// for most of the time it is being edited, so a reload that dropped effects on
+// every unbalanced brace would flash the UI between styled and unstyled. The last
+// shader that WORKED stays on screen until another one works.
+//
+// The GL compiler's own info log comes back with the failure and is returned to
+// the caller verbatim, line numbers included.
+//
+// Takes SOURCE, not a path: this module has no filesystem dependency and the
+// caller is already doing the I/O. Mechanism here, policy in the app.
+export function gl_effects_reload_source(GlWindow* w, string src) -> string {
+    if (!w.fx.ready) { return "effects are not initialised"; }
+    GlResult<Shader> sr = shader("", src.data());
+    if (sr.tag == GlResult<Shader>::error) {
+        // THE COMPILER'S OWN MESSAGE, handed to the caller -- not "a shader
+        // failed, look elsewhere for why".
+        return sr.error;
+    }
+    // Assigning drops the old program, which is what releases it.
+    w.fx.shader = move(sr.ok);
+    return "";
+}
+
+export function gl_effects_available(GlWindow* w) -> bool { return w.fx.ready; }
+export function gl_effects_enabled(GlWindow* w) -> bool {
+    return w.fx.ready && w.fx.enabled;
+}
+export function gl_effects_toggle(GlWindow* w) -> void {
+    w.fx.enabled = !w.fx.enabled;
+}
+export function gl_effects_set_wave(GlWindow* w, bool on, float amp) -> void {
+    w.fx.wave = on;
+    w.fx.waveAmp = amp;
+}
+export function gl_effects_wave_on(GlWindow* w) -> bool { return w.fx.wave; }
+
+// SET ONE KNOB BY NAME, creating it if this is the first time it is mentioned.
+//
+// Creating rather than rejecting is what makes a user's own shader work: a pack
+// naming `uCurvature` gets a knob that the built-in shader ignores and a shader
+// declaring it picks up. An unknown name is therefore INERT, not an error, and
+// starts working if the shader catches up.
+export function gl_effects_set(GlWindow* w, string name, float value) -> void {
+    int at = _knob_index(w, name);
+    if (at >= 0) {
+        w.fx.knobs[size_t(at)].value = value;
+        return;
+    }
+    // Nothing to resolve at registration: the location is looked up by
+    // NAME at upload, so a knob added before its shader exists starts working
+    // when one declaring it loads, with no second step to remember.
+    w.fx.knobs.push(FxUniform(name, value));
+}
+
+// What a knob is currently set to, or 0 if nothing has named it. For a config
+// round-trip and for the status readout.
+export function gl_effects_get(GlWindow* w, string name) -> float {
+    int at = _knob_index(w, name);
+    if (at < 0) { return 0.0; }
+    return w.fx.knobs[size_t(at)].value;
+}
+
+// The knob names currently live, in the order they were added. A caller that
+// wants to render the set -- a settings pane, a status line -- needs to be able
+// to ask, and hardcoding the four names in the caller would make the set closed
+// again.
+export function gl_effects_knobs(GlWindow* w) -> string[] {
+    string[] out;
+    for 0..w.fx.knobs.len() : i { out.push(w.fx.knobs[i].name); }
+    return out;
+}
+
+// The render texture is sized in PIXELS, so a window resize invalidates it.
+// Without this the frame is resampled from a stale texture and the whole UI
+// stretches.
+export function gl_effects_resize(GlWindow* w) -> void {
+    if (!w.fx.ready) { return; }
+    i32 sw = w.glw.width;
+    i32 sh = w.glw.height;
+    if (sw == w.fx.texW && sh == w.fx.texH) { return; }
+    GlResult<Target> tr = target(sw, sh);
+    // A FAILED RESIZE KEEPS THE OLD TARGET, which is the wrong size but is
+    // something. Dropping it would leave the present path with no surface to
+    // render into at all, and a driver that refuses one allocation at a new size
+    // may well accept the next request.
+    if (tr.tag == GlResult<Target>::error) { return; }
+    w.fx.target = move(tr.ok);
+    w.fx.texW = sw;
+    w.fx.texH = sh;
+}
+
+// The Shader and the Target release themselves on drop, so this only has to make
+// that happen at a moment when the GL context is still current -- assigning a
+// fresh empty value is what drops the old one.
+export function gl_effects_shutdown(GlWindow* w) -> void {
+    if (!w.fx.ready) { return; }
+    Shader noShader;
+    Target noTarget;
+    w.fx.shader = move(noShader);
+    w.fx.target = move(noTarget);
+    w.fx.ready = false;
+}
+
+// ---------------------------------------------------------------------------
+// Chrome: rounded boxes as a distance field
+// ---------------------------------------------------------------------------
+//
+// A rounded box built as a FAN OF TRIANGLES is a faceted arc with a hard edge
+// (a triangle either covers a pixel or does not), and it cannot blur, so a shadow
+// would be a solid offset card.
+//
+// A signed distance field answers both. `sdRoundBox` returns the distance from
+// a point to the shape's edge -- negative inside, positive outside -- so every
+// pixel asks how far it is from the edge and the answer is exact at any radius.
+// Antialiasing is a smoothstep across one pixel, and a SHADOW is the same
+// smoothstep across the blur radius instead: one function, three shapes, and no
+// framebuffer sampling.
+//
+// Position comes from `vUV`, which the kit's vertex shader defines as the unit
+// quad's own coordinate -- exactly 0..1 across whatever rectangle is being
+// drawn. That makes the quad-local position derivable WITHOUT touching
+// `gl_FragCoord`, whose origin flips inside a render target and would put every
+// gradient upside down in one of the two paths.
+char* _CHROME_FRAGMENT =
+    "#version 330\n"
+    "in vec2 vUV;\n"
+    "out vec4 fragColor;\n"
+    // NO SAMPLER. This shader never reads a texture -- it is pure signed-distance
+    // field.
+    "uniform vec2 uQuad;\n"
+    "uniform vec2 uHalf;\n"
+    "uniform float uRadius;\n"
+    "uniform float uSoft;\n"
+    "uniform float uThick;\n"
+    "uniform vec4 uColor;\n"
+    "uniform float uTopLight;\n"
+    "float sdRoundBox(vec2 p, vec2 b, float r) {\n"
+    "    vec2 q = abs(p) - b + r;\n"
+    "    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
+    "}\n"
+    // Interleaved gradient noise (Jimenez): a cheap hash of the pixel position
+    // that returns 0..1 with no visible structure of its own. Fed `p`, the
+    // quad-local pixel coordinate, rather than gl_FragCoord -- the note above
+    // this shader explains why that one is off limits here, and a hash does not
+    // care which corner the origin is in.
+    "float ign(vec2 q) {\n"
+    "    return fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 p = vUV * uQuad - uQuad * 0.5;\n"
+    "    float d = sdRoundBox(p, uHalf, uRadius);\n"
+    "    float a;\n"
+    "    if (uSoft > 0.0) {\n"
+    "        a = 1.0 - smoothstep(-uSoft, uSoft, d);\n"
+    "        a *= a;\n"
+    "    } else if (uThick > 0.0) {\n"
+    "        float ring = abs(d + uThick * 0.5) - uThick * 0.5;\n"
+    "        a = 1.0 - smoothstep(-0.7, 0.7, ring);\n"
+    "    } else {\n"
+    "        a = 1.0 - smoothstep(-0.7, 0.7, d);\n"
+    "    }\n"
+    "    vec3 col = uColor.rgb;\n"
+    "    if (uTopLight > 0.0) {\n"
+    "        float t = clamp((p.y + uHalf.y) / max(uHalf.y * 2.0, 1.0), 0.0, 1.0);\n"
+    "        col += uTopLight * (1.0 - t);\n"
+    // DITHERED, or the gradient comes out as STAIRS on a large pane.
+    //
+    // The framebuffer holds 8 bits per channel, so this ramp only has
+    // `uTopLight * 255` distinct values to spend -- at 0.03 that is eight. On a
+    // small pane the steps are a few pixels apart and invisible; maximized,
+    // each one stretches over a hundred-odd rows and the light reads as a stack
+    // of flat blocks. The banding arrives when the gradient is ROUNDED to a
+    // byte, per pane, since every card is its own quad with its own ramp.
+    //
+    // Half a level of noise, added before that rounding, makes a pixel near a
+    // boundary round either way, so the hard edge scatters into a mix of the two
+    // levels. Below one LSB by construction, so it is not visible as noise.
+    "        col += (ign(p) - 0.5) / 255.0;\n"
+    "    }\n"
+    "    fragColor = vec4(col, uColor.a * a);\n"
+    "}\n";
+
+// `GlChrome` is declared with the surface, since `GlWindow` has to name it.
+
+// Build the chrome shader. Like the effects chain it returns false rather than
+// failing the frame: a driver that will not compile it leaves every box drawn
+// by the no-shader path, which is worse-looking and completely functional.
+export function gl_chrome_init(GlWindow* w) -> bool {
+    GlResult<Shader> sr = shader("", _CHROME_FRAGMENT);
+    if (sr.tag == GlResult<Shader>::error) {
+        print(`ui_gl: chrome shader: {sr.error}`);
+        return false;
+    }
+    w.chrome.shader = move(sr.ok);
+    // The uniform LOCATIONS are not cached here: the kit's Shader looks each name
+    // up once and then remembers it.
+    w.chrome.ready = true;
+    return true;
+}
+
+export function gl_chrome_available(GlWindow* w) -> bool { return w.chrome.ready; }
+
+export function gl_chrome_shutdown(GlWindow* w) -> void {
+    if (!w.chrome.ready) { return; }
+    Shader noShader;
+    w.chrome.shader = move(noShader);
+    w.chrome.ready = false;
+}
+
+// One rounded box. `soft` blurs it into a shadow, `thick` makes it a ring, and
+// neither makes it a fill -- the three shapes the decor list actually asks for.
+//
+// The quad is grown by the blur on every side, because a blurred edge extends
+// past the shape it came from and anything outside the drawn quad is simply not
+// rasterized: too tight a pad crops the shadow into a hard-edged rectangle,
+// which is the exact artifact being removed. Plus one pixel for the
+// antialiasing smoothstep, which reaches half a pixel past the edge even when
+// `soft` is zero.
+function _chrome_box(GlWindow* w, GlRect rc, float radius, float soft,
+                     float thick, Color col, float topLight) -> void {
+    float pad = soft + float(1.0);
+    GlRect quad = GlRect{rc.x - pad, rc.y - pad,
+                     rc.w + pad * float(2.0),
+                     rc.h + pad * float(2.0)};
+    // The radius cannot exceed half the SHORTER side, or the corner arcs
+    // overlap and the field folds back on itself -- the shape stops being a
+    // rounded rectangle and starts eroding from the middle.
+    float lim = rc.w;
+    if (rc.h < lim) { lim = rc.h; }
+    float r = radius;
+    if (r > lim * float(0.5)) { r = lim * float(0.5); }
+    if (r < float(0.0)) { r = 0.0; }
+
+    // The kit takes the components directly, and the colour is already
+    // normalised -- gl_kit's Color is 0..1 floats.
+    //
+    // `use` FIRST: a uniform written with no program current is discarded, and
+    // GL reports nothing.
+    w.chrome.shader.use();
+    w.chrome.shader.set("uQuad", quad.w, quad.h);
+    w.chrome.shader.set("uHalf", rc.w * float(0.5), rc.h * float(0.5));
+    w.chrome.shader.set("uColor", col);
+    w.chrome.shader.set("uRadius", r);
+    w.chrome.shader.set("uSoft", soft);
+    w.chrome.shader.set("uThick", thick);
+    w.chrome.shader.set("uTopLight", topLight);
+    // THE UNIFORMS, not just the quad. Every chrome shape is the same
+    // full-screen-style quad through the same program; what separates a shadow
+    // from a border is entirely what was uploaded, so a transcript holding only
+    // the quad would record eight identical draws for eight different shapes.
+    // `_paint_quad` still logs the draw itself -- an untraced backend call is
+    // how the next primitive added here would escape the transcript.
+    #if (#defined(UI_FRAME_TRACE))
+    string line = _tr_line("chrome ", "box", rc, col);
+    line << " rad=";   _tr_f(&line, r);
+    line << " soft=";  _tr_f(&line, soft);
+    line << " th=";    _tr_f(&line, thick);
+    line << " light="; _tr_f(&line, topLight);
+    _frameTrace.push(line);
+    #endif
+    _paint_quad(&w.glw, "chrome", &w.chrome.shader, &w.glw.white, quad);
+}
+
+// Apply `inset` to a shape's rect. A negative inset GROWS it, which is how a
+// shadow spreads beyond the box it belongs to and how a panel extends past the
+// content it surrounds. Nothing is converted: chrome and layout are the same
+// coordinate system, so the surface draws what it is handed.
+function _decor_rect(Decor d) -> GlRect {
+    return Rect(int(d.rect.x + d.inset), int(d.rect.y + d.inset),
+                int(d.rect.w - d.inset * 2), int(d.rect.h - d.inset * 2));
+}
+
+// A PIXEL RADIUS. The only work is the clamp both paths need: past half the
+// shorter side the corner arcs overlap and the shape erodes from the middle.
+function _decor_radius(Decor d, GlRect rc) -> float {
+    if (d.radius <= 0) { return 0.0; }
+    float shorter = rc.w;
+    if (rc.h < shorter) { shorter = rc.h; }
+    if (shorter <= float(0.0)) { return 0.0; }
+    float r = int(d.radius);
+    if (r > shorter * float(0.5)) { r = shorter * float(0.5); }
+    return r;
+}
+
+// One ordered walk. Z-ORDER IS EMISSION ORDER.
+//
+// With text IN the list as DECOR_TEXT there is nothing to split around: a panel
+// emits fill then text then outline, and each is drawn where it was pushed. A
+// kind-based rule (shadows and fills under the content, outlines over it) could
+// not express two panes with different stacking.
+function _draw_decor(GlWindow* w, DecorList* d, TextLine[] lines) -> void {
+    // ALIASED ONCE, because two branches below declare a local `w` of their own
+    // -- a thumb's width and a segment's width -- which would shadow the window
+    // exactly where the drawing calls need it. Renaming those locals would be
+    // the other fix; they are named for what they are and the window is what is
+    // being borrowed, so the borrow gets the new name.
+    Window* wnd = &w.glw;
+    for d.items : x {
+        if (x.kind == DECOR_TEXT) {
+            size_t li = x.line;
+            if (li < lines.len()) { _draw_text_line(w, &lines[li]); }
+            continue;
+        }
+
+        GlRect rc = _decor_rect(x);
+        if (rc.w <= float(0.0) || rc.h <= float(0.0)) { continue; }
+        float rn = _decor_radius(x, rc);
+        Color c = rgba(color_r(x.color), color_g(x.color),
+                       color_b(x.color), color_a(x.color));
+
+        if (x.kind == DECOR_SCROLL) {
+            // The widget gave the true proportion; the pixels and the minimum
+            // are decided here, because only the surface knows how few pixels
+            // is too few to see. A thumb of a hundredth of a long log would be
+            // a fraction of one pixel and simply vanish.
+            float w = int(x.thickness);
+            if (w < float(2.0)) { w = 2.0; }
+            // THE TRACK'S LENGTH IS ITS OWN AXIS, which is the only thing that
+            // differs between the two orientations -- the thumb fraction, the
+            // minimum and the rounding are identical, so they are computed once.
+            // Same shape as DECOR_LINE below, which already branches this way.
+            bool horiz = x.axis == AXIS_HORIZONTAL;
+            float track = horiz ? rc.w : rc.h;
+            float start = (horiz ? rc.x : rc.y) + track * x.frac0;
+            float len = track * (x.frac1 - x.frac0);
+            float minLen = w * float(3.0);
+            if (len < minLen) { len = minLen; }
+            // Keep a shortened thumb inside the track rather than letting the
+            // minimum push it out of the far end.
+            float trackStart = horiz ? rc.x : rc.y;
+            if (start + len > trackStart + track) { start = trackStart + track - len; }
+            if (start < trackStart) { start = trackStart; }
+            // Fully rounded: the radius is half the thickness.
+            if (horiz) {
+                float cy = rc.y + (rc.h - w) * float(0.5);
+                _paint_round(wnd, "scroll.thumb", GlRect{start, cy, len, w}, c,
+                             w * float(0.5));
+            } else {
+                float cx = rc.x + (rc.w - w) * float(0.5);
+                _paint_round(wnd, "scroll.thumb", GlRect{cx, start, w, len}, c,
+                             w * float(0.5));
+            }
+        } else if (x.kind == DECOR_LINE) {
+            // Centred in its cell rect. This is the whole reason a line is its
+            // own kind: the widget said "a divider in this gap" and only here
+            // is it known how many pixels wide that gap is.
+            float th = int(x.thickness);
+            if (th < float(1.0)) { th = 1.0; }
+            if (x.axis == AXIS_VERTICAL) {
+                float cx = rc.x + (rc.w - th) * float(0.5);
+                _paint_rect(wnd, "line.v", GlRect{cx, rc.y, th, rc.h}, c);
+            } else {
+                float cy = rc.y + (rc.h - th) * float(0.5);
+                _paint_rect(wnd, "line.h", GlRect{rc.x, cy, rc.w, th}, c);
+            }
+        } else if (x.kind == DECOR_SHADOW) {
+            GlRect sh = GlRect{rc.x + float(int(x.offset)),
+                           rc.y + float(int(x.offset)),
+                           rc.w, rc.h};
+            if (w.chrome.ready) {
+                // The OFFSET is the blur radius as well as the displacement.
+                // One number because they are one intent -- "how far does this
+                // thing float" -- and a shadow thrown 8px with a 2px blur reads
+                // as a hard duplicate of the card sitting behind it.
+                float soft = int(x.offset);
+                if (soft < float(1.0)) { soft = 1.0; }
+                _chrome_box(w, sh, int(x.radius), soft, 0.0, c,
+                            0.0);
+            } else {
+                // No shader, so no blur: a hard rounded rect where the shadow
+                // would be. Worse-looking and completely functional, which is
+                // the whole point of keeping a path that needs no shader.
+                _paint_round(wnd, "shadow.flat", sh, c, rn);
+            }
+        } else if (x.kind == DECOR_BG) {
+            // Flat: no light, no radius.
+            _paint_rect(wnd, "bg", rc, c);
+        } else if (x.kind == DECOR_FILL) {
+            if (w.chrome.ready) {
+                // A TOP-EDGE LIGHT on the fill: a surface lit from above is the
+                // convention that makes a flat rectangle read as a physical
+                // card, and it is what separates two adjacent panes whose fills
+                // are the same colour. Small -- 3% at the top, fading out over
+                // the height -- because at any strength worth noticing it stops
+                // being light and becomes a gradient someone chose.
+                _chrome_box(w, rc, int(x.radius), 0.0, 0.0, c,
+                            0.03);
+            } else {
+                _paint_round(wnd, "fill.flat", rc, c, rn);
+            }
+        } else {
+            // Place the stroke by OFFSET. See OutlineStyle: offset 0 puts its
+            // outer edge on the rect, positive pushes it outward, negative
+            // pulls it in.
+            //
+            // The stroke is placed by its CENTRELINE, half a thickness inside the
+            // rect for the outer edge to land on it -- and offset then moves that
+            // centreline. Getting this wrong loses a focus ring its left edge on
+            // a pane starting at x=0: half of a 2px stroke falls at negative x and
+            // is clipped.
+            float th = int(x.thickness);
+            if (th < float(1.0)) { th = 1.0; }
+            // Distance from the rect edge to the stroke's CENTRELINE, measured
+            // inward. Offset moves it outward.
+            float mid = th * float(0.5) - float(int(x.offset));
+            GlRect inner = GlRect{rc.x + mid, rc.y + mid,
+                              rc.w - mid * float(2.0),
+                              rc.h - mid * float(2.0)};
+            if (inner.w <= float(0.0) || inner.h <= float(0.0)) { continue; }
+
+            // The radius shrinks with the inset, so a ring pulled 2px inside a
+            // 12px corner traces a 10px one. Concentric is the point: a constant
+            // radius would make the gap between a card's edge and its ring wider
+            // at the corners than along the sides, which is the exact thing that
+            // reads as "the border does not fit the box".
+            float r2 = float(int(x.radius)) - mid;
+            if (r2 < float(0.0)) { r2 = 0.0; }
+
+            if (x.sides == SIDE_ALL) {
+                if (w.chrome.ready) {
+                    _chrome_box(w, inner, r2, 0.0, th, c, 0.0);
+                    continue;
+                }
+                // THE TWO PATHS AGREE: both fold the same distance field about
+                // its own edge, so both stroke INSIDE the rect they are given,
+                // and the no-shader path is plainer rather than subtly wrong.
+                _paint_outline(wnd, "border.all", inner, c, r2, th);
+                continue;
+            }
+
+            // Partial sides are drawn as straight segments, and the radius is
+            // ignored: a corner belongs to two edges at once, so rounding one
+            // of a pair that is not both present has no meaning. Each segment
+            // is centred on the path and overlaps at the corners, so adjacent
+            // sides meet cleanly instead of leaving a notch.
+            float half = th * float(0.5);
+            float l = inner.x - half;
+            float t = inner.y - half;
+            float segW = inner.w + th;
+            float segH = inner.h + th;
+            if ((x.sides & SIDE_LEFT) != u8(0)) {
+                _paint_rect(wnd, "border.left", GlRect{l, t, th, segH}, c);
+            }
+            if ((x.sides & SIDE_RIGHT) != u8(0)) {
+                _paint_rect(wnd, "border.right",
+                            GlRect{inner.x + inner.w - half, t, th, segH}, c);
+            }
+            if ((x.sides & SIDE_TOP) != u8(0)) {
+                _paint_rect(wnd, "border.top", GlRect{l, t, segW, th}, c);
+            }
+            if ((x.sides & SIDE_BOTTOM) != u8(0)) {
+                _paint_rect(wnd, "border.bottom",
+                            GlRect{l, inner.y + inner.h - half, segW, th}, c);
+            }
+        }
+    }
+}
+
+// Serve a pending capture, and flush the frame transcript alongside it.
+//
+// BOTH present paths reach the same moment -- the frame drawn, not yet swapped --
+// and call this, so a change to what a capture means is made once; a second copy
+// in the effects path would be the one missed, since nobody runs it by default.
+//
+// The transcript goes out under the SHOT's name, for the same frame, so the two
+// artifacts cannot describe different frames. It is cleared whether or not a
+// shot was pending, because this is also the end of the frame -- a per-frame
+// buffer only ever cleared on capture would grow until the capture arrived.
+function _serve_shot(GlWindow* w) -> void {
+    if (w.pendingShot.len() > 0) {
+        _write_shot(w, w.pendingShot);
+        w.pendingShot = "";
+    }
+    #if (#defined(UI_FRAME_TRACE))
+    // INDEPENDENT of the shot above. `gl_screenshot` asks for both and they
+    // describe one frame; `gl_frame_trace` asks for this one alone, which is what
+    // an unfocused run can still produce.
+    if (w.pendingTrace.len() > 0) {
+        string body;
+        for _frameTrace : line { body << line << "\n"; }
+        FsResult<bool> wrote = write_text(w.pendingTrace, body);
+        if (wrote.tag == FsResult<bool>::error) {
+            string msg;
+            msg << "[trace] cannot write " << w.pendingTrace << ": " << wrote.error;
+            print(msg);
+        }
+        w.pendingTrace = string("");
+    }
+    _frameTrace.clear();
+    #endif
+}
+
+// A display list plus the text-line pool it references. Everything the frame
+// draws is in the list, in the order it should be drawn.
+// The GROUND is taken here, once per frame, so `_resolve` can answer "what does
+// text that chose no colour look like" from the pack rather than from a
+// literal. Passed rather than stored at setup because a pack swap changes it at
+// runtime, and a value captured once at startup goes stale.
+// `lines` is the pool DECOR_TEXT indexes. Passed rather than reached through a
+// `UiCore` so the per-frame boundary stays the ground colours, a display list,
+// and the pool the list indexes.
+//
+// TWO COLOURS RATHER THAN A STYLE TABLE: the GL backend need not know what a
+// style table is to answer a question that is two u32s. The caller resolves;
+// this draws.
+export function gl_present(GlWindow* w, u32 groundFg, u32 groundBg,
+                           DecorList* decor, TextLine[] lines) -> void {
+    w.surface.groundFg = groundFg;
+    w.surface.groundBg = groundBg;
+    w.fx.time = w.fx.time + w.glw.frame_time();
+
+    if (!gl_effects_enabled(w)) {
+        // No batch to open and none to flush: a draw call goes to GL when it is
+        // made, and the end of a frame is the buffer swap.
+        _paint_viewport("screen", 0, 0, w.glw.width, w.glw.height);
+        _paint_clear("ground", _resolve(w, COLOR_DEFAULT, true));
+        _draw_decor(w, decor, lines);
+        // THE ONE MOMENT THE FRAME IS READABLE: drawn, and not yet swapped. After
+        // the swap below the back buffer's contents are undefined -- a swap may
+        // flip rather than copy -- so a capture taken any later is reading the
+        // previous frame or worse. See gl_screenshot.
+        _serve_shot(w);
+        w.glw.pace();
+        w.glw.swap();
+        // After the frame is on screen, never during it: a reload replaces the
+        // texture the draw calls above are reading from.
+        _atlas_flush(w);
+        return;
+    }
+
+    // Pass 1: the frame, into a texture rather than the screen. Chrome goes in
+    // the SAME texture, so the post-process pass treats a panel exactly like
+    // the text on it -- a shadow that skipped the shader would sit outside the
+    // effect and read as pasted on.
+    // A CLOSURE, so the target cannot be left bound. A Begin/End pair has the
+    // failure mode every such pair has -- an early return between them leaves
+    // every later draw going into the texture.
+    //
+    // A POINTER IS CAPTURED, NEVER THE POOL. A closure copies what it captures, so
+    // naming `lines` directly would deep-copy it every frame -- and `w` is already a
+    // pointer.
+    TextLine[]* rp = &lines;
+    render_to(&w.glw, &w.fx.target, closure() -> void {
+        _paint_clear("ground.offscreen", _resolve(w, COLOR_DEFAULT, true));
+        _draw_decor(w, decor, *rp);
+    });
+
+    // Pass 2: resample it through the shader.
+    _paint_viewport("screen", 0, 0, w.glw.width, w.glw.height);
+    _paint_clear("letterbox", rgba(0, 0, 0, 255));
+
+    w.fx.shader.use();
+    w.fx.shader.set("uTime", w.fx.time);
+    w.fx.shader.set("uTexSize", float(int(w.fx.texW)), float(int(w.fx.texH)));
+    // EVERY KNOB, including ones this shader does not declare. The name resolves
+    // to -1, which glUniform ignores -- so "a knob the shader has no slot for"
+    // stays a first-class state rather than something that has to be filtered
+    // out, and the entry starts working the moment a shader declaring it loads.
+    for 0..len(w.fx.knobs) : i {
+        w.fx.shader.set(w.fx.knobs[i].name, w.fx.knobs[i].value);
+    }
+    // THE UNIFORMS, for the same reason `_chrome_box` traces its own: the quad
+    // below is identical every frame and every profile, so a transcript holding
+    // only the quad would say nothing about what the shader did with it.
+    //
+    // `uTime` is the one line in a transcript that is EXPECTED to differ between
+    // two runs -- it accumulates real frame time. That is worth recording rather
+    // than hiding: a CRT-profile capture is reproducible only to the extent this
+    // number is, and a diff that shows uTime AND something else has a different
+    // meaning from one that shows uTime alone.
+    #if (#defined(UI_FRAME_TRACE))
+    string fxLine;
+    fxLine << "fx      uTime=";
+    _tr_f(&fxLine, w.fx.time);
+    fxLine << " tex=" << int(w.fx.texW) << "x" << int(w.fx.texH);
+    for w.fx.knobs : knob {
+        fxLine << " " << knob.name << "=";
+        _tr_f(&fxLine, knob.value);
+    }
+    _frameTrace.push(fxLine);
+    #endif
+    // The vertical flip lives in the SHADER (see _FX_FRAGMENT), not in a negative
+    // source height: the kit samples in UV and a negative extent there would mean
+    // something different.
+    _paint_quad(&w.glw, "fx.resample", &w.fx.shader, &w.fx.target.tex,
+                GlRect(0, 0, w.glw.width, w.glw.height));
+
+    // Same moment as the effects-off branch: the post-processed frame is on the
+    // back buffer and has not been swapped. Captured HERE rather than from
+    // `w.fx.target` so the shot is what the user sees -- the target holds pass 1,
+    // before the shader, and a golden of the CRT profile that skipped the shader
+    // would be a picture of the thing the profile exists to change.
+    _serve_shot(w);
+    w.glw.pace();
+    w.glw.swap();
+    _atlas_flush(w);
+}

@@ -1,0 +1,172 @@
+// text_edit -- the editing keys of a text field, shared by `input` (the prompt) and `form`'s
+// field editor, so they behave alike: a selection from an anchor to the cursor, word moves, and
+// deletion by character, word or selection.
+//
+// The field keeps its own text, cursor and anchor (byte offsets, always on character starts);
+// these functions edit them through pointers. The selection is empty when anchor == cursor.
+import std;
+import ui;
+import ui_core;
+
+export function te_has_selection(int cursor, int anchor) -> bool { return cursor != anchor; }
+
+export function te_selection(string* text, int cursor, int anchor) -> string {
+    int lo = cursor < anchor ? cursor : anchor;
+    int hi = cursor < anchor ? anchor : cursor;
+    return substr(*text, lo, size_t(hi - lo));
+}
+
+// Remove the selection; the cursor lands where it began.
+export function te_delete_selection(string* text, int* cursor, int* anchor) -> void {
+    int lo = *cursor < *anchor ? *cursor : *anchor;
+    int hi = *cursor < *anchor ? *anchor : *cursor;
+    string next;
+    next << substr(*text, 0, lo) << substr(*text, hi, text.len() - hi);
+    *text = next;
+    *cursor = lo;
+    *anchor = lo;
+}
+
+// Insert at the cursor, replacing the selection.
+export function te_insert(string* text, int* cursor, int* anchor, string s) -> void {
+    if (*cursor != *anchor) { te_delete_selection(text, cursor, anchor); }
+    string next;
+    next << substr(*text, 0, *cursor) << s
+         << substr(*text, *cursor, text.len() - (*cursor));
+    *text = next;
+    *cursor += int(s.len());
+    *anchor = *cursor;
+}
+
+function next_char(string* text, int at) -> int { return int(next_codepoint_start(*text, at)); }
+
+function prev_char(string* text, int at) -> int { return int(prev_codepoint_start(*text, at)); }
+
+// 0 space, 1 a word character (letters, digits, '_', and anything non-ASCII), 2 punctuation.
+function char_class(string* text, int at) -> int {
+    char c = (*text)[size_t(at)];
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { return 0; }
+    u8 b = c;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        || b >= u8(0x80)) { return 1; }
+    return 2;
+}
+
+// Ctrl+Right: past the rest of this word (or run of punctuation), then past the space after it.
+function word_right(string* text, int at) -> int {
+    int n = int(text.len());
+    if (at >= n) { return n; }
+    int cls = char_class(text, at);
+    if (cls != 0) {
+        while (at < n && char_class(text, at) == cls) { at = next_char(text, at); }
+    }
+    while (at < n && char_class(text, at) == 0) { at = next_char(text, at); }
+    return at;
+}
+
+// Ctrl+Left: back past the space before, then to the start of the word (or punctuation run).
+function word_left(string* text, int at) -> int {
+    while (at > 0 && char_class(text, prev_char(text, at)) == 0) { at = prev_char(text, at); }
+    if (at == 0) { return 0; }
+    int cls = char_class(text, prev_char(text, at));
+    while (at > 0 && char_class(text, prev_char(text, at)) == cls) { at = prev_char(text, at); }
+    return at;
+}
+
+function line_start(string* text, int at) -> int {
+    while (at > 0 && (*text)[size_t(at - 1)] != '\n') { --at; }
+    return at;
+}
+
+function line_end(string* text, int at) -> int {
+    int n = int(text.len());
+    while (at < n && (*text)[size_t(at)] != '\n') { ++at; }
+    return at;
+}
+
+// The same column on the line above (-1) or below (+1), or -1 when there is none.
+function vertical(string* text, int at, int dir) -> int {
+    int ls = line_start(text, at);
+    int col = at - ls;
+    int target = 0;
+    if (dir < 0) {
+        if (ls == 0) { return -1; }
+        target = line_start(text, ls - 1);
+    } else {
+        int le = line_end(text, at);
+        if (le >= int(text.len())) { return -1; }
+        target = le + 1;
+    }
+    int width = line_end(text, target) - target;
+    return int(codepoint_start(*text, size_t(target + (col < width ? col : width))));
+}
+
+// Move the cursor to `to`; with Shift the anchor stays, extending the selection.
+function go_to(int* cursor, int* anchor, int to, bool extend) -> WidgetCmd {
+    *cursor = to;
+    if (!extend) { *anchor = to; }
+    return cmd_consumed();
+}
+
+// One key. Consumes what is the field's; Enter (unless Shift in a multi-line field) and keys it
+// does not use are left to the caller, as are Up/Down past the first or last line.
+export function te_key(string* text, int* cursor, int* anchor, bool multiline,
+                       KeyEvent k) -> WidgetCmd {
+    bool shift = (k.mods & MOD_SHIFT) != u8(0);
+    bool ctrl = (k.mods & MOD_CTRL) != u8(0);
+    if (is_text_key(k)) {
+        string ch;
+        append_codepoint(&ch, k.ch);
+        te_insert(text, cursor, anchor, ch);
+        return cmd_consumed();
+    }
+    // NO EDITING KEY USES ALT, so an Alt chord is never the field's: it goes on to the app's
+    // bindings (the shell's Alt+Up/Down between a person's turns), even from a multi-line field.
+    if ((k.mods & MOD_ALT) != u8(0)) { return cmd_ignore(); }
+    if (ctrl && !shift && k.code == KeyCode::Char() && k.ch == u32('a')) {
+        *anchor = 0;
+        *cursor = int(text.len());
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Backspace() || k.code == KeyCode::Delete()) {
+        if (*cursor == *anchor) {
+            bool back = k.code == KeyCode::Backspace();
+            int to = back ? (ctrl ? word_left(text, *cursor) : prev_char(text, *cursor))
+                          : (ctrl ? word_right(text, *cursor) : next_char(text, *cursor));
+            *anchor = to;
+        }
+        te_delete_selection(text, cursor, anchor);
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Left()) {
+        if (*cursor != *anchor && !shift) {
+            return go_to(cursor, anchor, *cursor < *anchor ? *cursor : *anchor, false);
+        }
+        return go_to(cursor, anchor, ctrl ? word_left(text, *cursor) : prev_char(text, *cursor), shift);
+    }
+    if (k.code == KeyCode::Right()) {
+        if (*cursor != *anchor && !shift) {
+            return go_to(cursor, anchor, *cursor > *anchor ? *cursor : *anchor, false);
+        }
+        return go_to(cursor, anchor, ctrl ? word_right(text, *cursor) : next_char(text, *cursor), shift);
+    }
+    if (k.code == KeyCode::Home()) {
+        int to = (ctrl || !multiline) ? 0 : line_start(text, *cursor);
+        return go_to(cursor, anchor, to, shift);
+    }
+    if (k.code == KeyCode::End()) {
+        int to = (ctrl || !multiline) ? int(text.len()) : line_end(text, *cursor);
+        return go_to(cursor, anchor, to, shift);
+    }
+    if (!multiline) { return cmd_ignore(); }
+    if (k.code == KeyCode::Enter() && shift) {
+        te_insert(text, cursor, anchor, "\n");
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Up() || k.code == KeyCode::Down()) {
+        int to = vertical(text, *cursor, k.code == KeyCode::Up() ? -1 : 1);
+        if (to < 0) { return cmd_ignore(); }
+        return go_to(cursor, anchor, to, shift);
+    }
+    return cmd_ignore();
+}

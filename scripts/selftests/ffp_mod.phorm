@@ -1,0 +1,59 @@
+// Producer half of the foreign-function-pointer cross-module self-test.
+//
+// The `F(addr)` cast site lives HERE, in a module, which is the case a GL
+// loader actually has. A binding site is a reserved dispatch slot with NO body,
+// so it is invisible to the IR-walk that builds a pmod's exports and has to be
+// carried deliberately (FN_FOREIGN_SITE); the consumer then re-registers it,
+// because the funcId minted during THIS compile means nothing in the registry
+// that runs it. Without that, importing this module fails with "not in dispatch
+// table" under the JIT and "Function not found" under the interpreter.
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function GetModuleHandleA(char* name) -> u8*;
+    extern function GetProcAddress(u8* mod, char* name) -> u8*;
+}
+#endif
+
+using PFN_LSTRLEN = function_ptr(char*) -> i32;
+using PFN_MULDIV  = function_ptr(i32, i32, i32) -> i32;
+
+// Returns -1 if the platform has no such symbol, so the consumer can skip
+// rather than fail on a non-Windows host.
+export function ffp_mod_strlen(char* s) -> i32 {
+#if (PLATFORM == "Windows")
+    u8* k32 = GetModuleHandleA("kernel32.dll");
+    if (k32 ==@ null) { return -1; }
+    u8* raw = GetProcAddress(k32, "lstrlenA");
+    if (raw ==@ null) { return -1; }
+    PFN_LSTRLEN f = PFN_LSTRLEN(raw);
+    return f(s);
+#else
+    return -1;
+#endif
+}
+
+// A SECOND site in the same module, with a different signature. Two sites must
+// get two slots across the boundary too -- if the import collapsed them, this
+// would return whatever the other site bound.
+export function ffp_mod_muldiv(i32 a, i32 b, i32 c) -> i32 {
+#if (PLATFORM == "Windows")
+    u8* k32 = GetModuleHandleA("kernel32.dll");
+    if (k32 ==@ null) { return -1; }
+    u8* raw = GetProcAddress(k32, "MulDiv");
+    if (raw ==@ null) { return -1; }
+    PFN_MULDIV f = PFN_MULDIV(raw);
+    return f(a, b, c);
+#else
+    return -1;
+#endif
+}
+
+// Both sites exercised from one call, in the order strlen-then-muldiv, so a
+// shared slot would show up as the first call returning the second's result.
+export function ffp_mod_both(char* s) -> i32 {
+    i32 n = ffp_mod_strlen(s);
+    i32 m = ffp_mod_muldiv(10, 30, 5);
+    if (n < 0 || m < 0) { return -1; }
+    return n * 1000 + m;
+}

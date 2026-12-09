@@ -1,0 +1,81 @@
+// A panic with work still running. A fatal teardown must not free the globals, the code and
+// the heap under whatever is still running: the actors are killed and the threads given
+// `fatal-stop-ms` to finish; whatever finishes gets the ordinary teardown, and anything still
+// running at the deadline keeps the program's memory, with a [PANIC] line saying so.
+//
+// Each case runs fatal_stop_child.phorm in a child, since a run that keeps its memory ends
+// its process (phorm_exit_status) rather than returning to a harness.
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function run_mode(string mode, string[] flags) -> PhormRun {
+    string[] args;
+    for flags : f { args.push(f); }
+    args.push(join(join(scripts_dir(), "selftests"), "fatal_stop_child.phorm"));
+    args.push(mode);
+    PhormRun r = run_phorm(args);
+    r.out += r.err;
+    return r;
+}
+
+// What every case shares: the panic reaches the caller (exit 1, its message), nothing
+// crashed, and the exit hook ran.
+function check_panicked(string what, PhormRun r) -> int {
+    int fails = 0;
+    fails += ok(`{what}: the child ran`, r.ran);
+    fails += eq_i(`{what}: exit status is the panic's`, r.exitCode, 1);
+    fails += ok(`{what}: the panic is reported`, contains(r.out, string("deliberate: main panics")));
+    fails += ok(`{what}: no crash`, !contains(r.out, string("[CRASH]")));
+    fails += ok(`{what}: no read of freed globals`, !contains(r.out, string("GLOBAL_ADDR out of bounds")));
+    fails += ok(`{what}: #on_exit ran`, contains(r.out, string("on_exit ran")));
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += ok("GATE_PHORM_BIN is published by the runner", phorm_bin().len() > 0);
+    string[] none;
+
+    // Killed and reaped within the budget: the ordinary panic teardown, globals destroyed.
+    PhormRun actors = run_mode("actor", none);
+    fails += check_panicked("actors", actors);
+    fails += ok("actors: the globals were destroyed", contains(actors.out, string("fini ran")));
+    fails += ok("actors: nothing kept running", !contains(actors.out, string("thread(s) still running")));
+    if (fails > 0) { print(actors.out); }
+
+    PhormRun shortThread = run_mode("thread_short", none);
+    int before = fails;
+    fails += check_panicked("short thread", shortThread);
+    fails += ok("short thread: joined, globals destroyed", contains(shortThread.out, string("fini ran")));
+    fails += ok("short thread: nothing kept running", !contains(shortThread.out, string("thread(s) still running")));
+    if (fails > before) { print(shortThread.out); }
+
+    // Asleep past a 200 ms budget: kept running, so the globals must NOT be destroyed.
+    string[] shortBudget = ["--flag", "fatal-stop-ms=200"];
+    PhormRun longThread = run_mode("thread_long", shortBudget);
+    before = fails;
+    fails += check_panicked("long thread", longThread);
+    fails += ok("long thread: reported as still running",
+                contains(longThread.out, string("0 actor worker(s) and 1 thread(s) still running")));
+    fails += ok("long thread: the globals were kept", !contains(longThread.out, string("fini ran")));
+    if (fails > before) { print(longThread.out); }
+
+    // An ACTOR's panic kills that actor only: its monitor learns why, main runs on, and
+    // main's return is the exit status. (Running the process's fatal teardown on the actor's
+    // own worker would crash at main's exit -- which Git Bash shows as exit 127.)
+    PhormRun actorPanic = run_mode("actor_panic", none);
+    before = fails;
+    fails += ok("actor panic: the child ran", actorPanic.ran);
+    fails += ok("actor panic: main finished", contains(actorPanic.out, string("main returns 0")));
+    fails += eq_i("actor panic: the exit status is main's", actorPanic.exitCode, 0);
+    fails += ok("actor panic: the panic is reported",
+                contains(actorPanic.out, string("[PANIC] deliberate: an actor panics")));
+    fails += ok("actor panic: the monitor was told why",
+                contains(actorPanic.out, string("monitor saw: panic: deliberate: an actor panics")));
+    fails += ok("actor panic: no crash", !contains(actorPanic.out, string("[CRASH]")));
+    if (fails > before) { print(actorPanic.out); }
+    return fails;
+}

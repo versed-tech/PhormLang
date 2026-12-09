@@ -1,0 +1,235 @@
+// umap_min.phorm — minimal Robin Hood hash map for SSA-regalloc debugging.
+//
+// Stripped-down copy of umap.phorm's insert/find/grow/set/get path, built
+// on array_min.phorm's Array<T> so the whole thing compiles under
+// PHORM_NO_PRELUDE=1 + `import umap_min;` — no 600k-line prelude noise in
+// the IR / CFG dumps. The `_um_insert_entry` probe loop is kept structurally
+// identical to umap.phorm's so the same codegen bugs reproduce.
+
+import array_min;
+
+export const size_t _UM_MIN_CAP = 16;
+export const size_t _UM_LF_NUM  = 3;   // load factor numerator
+export const size_t _UM_LF_DEN  = 4;   // load factor denominator (3/4 = 75%)
+
+export struct<K,V> UMapBucket {
+    size_t hash;
+    K key;
+    V value;
+};
+
+export struct<K,V> umap {
+    Array<UMapBucket<K,V>> buckets;
+    size_t count;
+};
+
+// Default constructor: init empty map
+function<K,V> umap() -> umap<K,V> {
+    umap<K,V> result;
+    return result;
+}
+
+// Copy constructor: deep-copy from source. Preserves bucket layout via
+// memcpy (probing depends on slot positions), then deep-copies managed
+// K/V fields so the copy owns independent heap data.
+function<K,V> umap(const umap<K,V>* src) -> umap<K,V> {
+    umap<K,V> result;
+    result.count = src.count;
+    size_t sz  = len(src.buckets);
+    size_t cap = capacity(src.buckets);
+    if (src.buckets.ptr !=@ null) {
+        size_t elem_size = sizeof<UMapBucket<K,V>>();
+        reserve(result.buckets, cap);
+        UMapBucket<K,V>* new_ptr = result.buckets.ptr;
+        memset(new_ptr, 0, cap * elem_size);
+        if (sz > 0) {
+            memcpy(new_ptr, src.buckets.ptr, sz * elem_size);
+            #if (needs_cleanup<K>() || needs_cleanup<V>())
+            for (size_t i = 0; i < sz; ++i) {
+                if ((new_ptr +@ i).hash != 0) {
+                    #if (needs_cleanup<K>())
+                    memset(&(new_ptr +@ i).key, 0, sizeof<K>());
+                    (new_ptr +@ i).key = (src.buckets.ptr +@ i).key;
+                    #endif
+                    #if (needs_cleanup<V>())
+                    memset(&(new_ptr +@ i).value, 0, sizeof<V>());
+                    (new_ptr +@ i).value = (src.buckets.ptr +@ i).value;
+                    #endif
+                }
+            }
+            #endif
+        }
+        _set_size(result.buckets, sz);
+    }
+    return result;
+}
+
+destructor<K,V> umap<K,V> {
+    if (this.buckets.ptr !=@ null) {
+        #if (needs_cleanup<K>() || needs_cleanup<V>())
+        size_t cap = len(this.buckets);
+        for (size_t i = 0; i < cap; ++i) {
+            if ((this.buckets.ptr +@ i).hash != 0) {
+                #if (needs_cleanup<K>())
+                destroy(&(this.buckets.ptr +@ i).key);
+                #endif
+                #if (needs_cleanup<V>())
+                destroy(&(this.buckets.ptr +@ i).value);
+                #endif
+            }
+        }
+        #endif
+        free(this.buckets.ptr);
+        this.buckets.ptr =@ null;
+    }
+}
+
+export function<K,V> len(umap<K,V> m) -> size_t {
+    return m.count;
+}
+
+// distance-to-initial-bucket
+export function _um_dib(size_t idx, size_t h, size_t cap) -> size_t {
+    size_t home = h & (cap - 1);
+    if (idx >= home) { return idx - home; }
+    return cap + idx - home;
+}
+
+// find slot for key (returns index): the matching bucket if present,
+// else the first empty bucket on the probe path.
+export function<K,V> _um_find(umap<K,V> m, K key) -> size_t {
+    size_t cap = len(m.buckets);
+    if (cap == 0) { return 0; }
+    size_t h = hash(key) | 1;
+    size_t idx = h & (cap - 1);
+    while (true) {
+        size_t bh = (m.buckets.ptr +@ idx).hash;
+        if (bh == 0) { return idx; }
+        if (bh == h && (m.buckets.ptr +@ idx).key == key) { return idx; }
+        idx = (idx + 1) & (cap - 1);
+    }
+    return idx;
+}
+
+// Robin Hood insert (assumes capacity available). Structurally identical
+// to umap.phorm's so codegen bugs reproduce.
+export function<K,V> _um_insert_entry(umap<K,V> m, size_t h, K key, V value) -> void {
+    size_t cap = len(m.buckets);
+    size_t idx = h & (cap - 1);
+    size_t cur_dib = 0;
+    size_t cur_h = h;
+    K cur_k = key;
+    V cur_v = value;
+    while (true) {
+        UMapBucket<K,V>* slot = m.buckets.ptr +@ idx;
+        if (slot.hash == 0) {
+            slot.hash = cur_h;
+            #if (is_pointer<K>())
+                slot.key =@ cur_k;
+            #else
+                slot.key = cur_k;
+            #endif
+            #if (is_pointer<V>())
+                slot.value =@ cur_v;
+            #else
+                slot.value = cur_v;
+            #endif
+            m.count = m.count + 1;
+            return;
+        }
+        if (slot.hash == cur_h && slot.key == cur_k) {
+            #if (is_pointer<V>())
+                slot.value =@ cur_v;
+            #else
+                slot.value = cur_v;
+            #endif
+            return;
+        }
+        size_t slot_dib = _um_dib(idx, slot.hash, cap);
+        if (cur_dib > slot_dib) {
+            size_t tmp_h = slot.hash;
+            K tmp_k = slot.key;
+            V tmp_v = slot.value;
+            slot.hash = cur_h;
+            #if (is_pointer<K>())
+                slot.key =@ cur_k;
+            #else
+                slot.key = cur_k;
+            #endif
+            #if (is_pointer<V>())
+                slot.value =@ cur_v;
+            #else
+                slot.value = cur_v;
+            #endif
+            cur_h = tmp_h;
+            #if (is_pointer<K>())
+                cur_k =@ tmp_k;
+            #else
+                cur_k = tmp_k;
+            #endif
+            #if (is_pointer<V>())
+                cur_v =@ tmp_v;
+            #else
+                cur_v = tmp_v;
+            #endif
+            cur_dib = slot_dib;
+        }
+        idx = (idx + 1) & (cap - 1);
+        ++cur_dib;
+    }
+}
+
+export function<K,V> _um_grow(umap<K,V> m) -> void {
+    size_t old_cap = len(m.buckets);
+    size_t new_cap = old_cap * 2;
+    if (new_cap < _UM_MIN_CAP) { new_cap = _UM_MIN_CAP; }
+    UMapBucket<K,V>* old_ptr = m.buckets.ptr;
+    size_t old_count = m.count;
+    m.buckets.ptr =@ null;
+    m.buckets.length = 0;
+    m.buckets.capacity = 0;
+    m.count = 0;
+    resize(m.buckets, new_cap);
+    size_t i = 0;
+    while (i < old_cap) {
+        size_t bh = (old_ptr +@ i).hash;
+        if (bh != 0) {
+            _um_insert_entry(m, bh, (old_ptr +@ i).key, (old_ptr +@ i).value);
+        }
+        ++i;
+    }
+    if (old_ptr !=@ null) { free(old_ptr); }
+}
+
+export function<K,V> set(umap<K,V> m, K key, V value) -> size_t {
+    size_t cap = len(m.buckets);
+    if (cap == 0 || m.count * _UM_LF_DEN >= cap * _UM_LF_NUM) {
+        _um_grow(m);
+    }
+    size_t h = hash(key) | 1;
+    _um_insert_entry(m, h, key, value);
+    return m.count;
+}
+
+export function<K,V> contains(umap<K,V> m, K key) -> bool {
+    if (len(m.buckets) == 0) { return false; }
+    size_t idx = _um_find(m, key);
+    return (m.buckets.ptr +@ idx).hash != 0;
+}
+
+export function<K,V> get(umap<K,V> m, K key) -> V* {
+    size_t idx;
+    if (len(m.buckets) == 0) {
+        V default_val;
+        set(m, key, default_val);
+        idx = _um_find(m, key);
+    } else {
+        idx = _um_find(m, key);
+        if ((m.buckets.ptr +@ idx).hash == 0) {
+            V default_val;
+            set(m, key, default_val);
+            idx = _um_find(m, key);
+        }
+    }
+    return &(m.buckets.ptr +@ idx).value;
+}

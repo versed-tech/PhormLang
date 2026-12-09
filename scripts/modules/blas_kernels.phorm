@@ -1,0 +1,325 @@
+// blas_kernels -- the gemm microkernels and the packing they read (the register blocking the
+// vectorizer does not produce is written in #asm, one kernel per ISA, as BLIS writes its
+// own). AVX2 + FMA.
+//
+// A microkernel computes one MR x NR tile of C (row-major, `ldc` apart):
+//     C = alpha * (Ap Bp) + beta * C
+// over kc steps, where Ap is MR elements a step and Bp NR (the packed panels below). With
+// beta == 0 C is written without being read (BLAS: a NaN in C does not survive). coef holds
+// [alpha, beta].
+//
+// Packing copies a block of op(A) / a panel of op(B) into micro-panels in the kernel's read
+// order: A as MR-tall panels, each k-major (`ap[p * MR + i]`), B as NR-wide panels, each
+// k-major (`bp[p * NR + j]`). A short last panel is ZERO-PADDED to MR / NR, so a kernel only
+// ever reads full panels. op() is resolved here (the copy reads A or A^T), so the kernels
+// have no transpose cases.
+
+import blas_sup_gen;
+
+// The small, unpacked kernel family (BLIS's gemmsup): sup_rv / sup_rd and every edge kernel
+// they dispatch to, generated (blas_sup_gen).
+#graft sup_kernels();
+
+export const i64 DGEMM_MR = 6;
+export const i64 DGEMM_NR = 8;
+
+// f64 6 x 8: BLIS haswell's d6x8 loop (12 ymm accumulators; per k step two B loads, six A
+// broadcasts, twelve FMAs). Measured at 15.3-15.4 of the 16 f64 flops / cycle peak; BLIS's
+// x4 unroll measured the same, so the loop is the plain one.
+export function gemm_ukr(i64 k, const double* ap, const double* bp, double* c, i64 ldc, const double* coef) -> void {
+    const i64 ldc_bytes = ldc * 8;
+    #asm in(rax, ap), in(r9, bp), in(rcx, c), in(rdi, ldc_bytes), in(rsi, k), in(rdx, coef),
+         clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
+                 xmm14, xmm15)
+    {
+        VXORPD ymm4, ymm4, ymm4;
+        VXORPD ymm5, ymm5, ymm5;
+        VXORPD ymm6, ymm6, ymm6;
+        VXORPD ymm7, ymm7, ymm7;
+        VXORPD ymm8, ymm8, ymm8;
+        VXORPD ymm9, ymm9, ymm9;
+        VXORPD ymm10, ymm10, ymm10;
+        VXORPD ymm11, ymm11, ymm11;
+        VXORPD ymm12, ymm12, ymm12;
+        VXORPD ymm13, ymm13, ymm13;
+        VXORPD ymm14, ymm14, ymm14;
+        VXORPD ymm15, ymm15, ymm15;
+        TEST rsi, rsi;
+        JE d6x8_post;
+        d6x8_loop:
+        VMOVUPD ymm0, [r9 + 0];
+        VMOVUPD ymm1, [r9 + 32];
+        VBROADCASTSD ymm2, [rax + 0];
+        VBROADCASTSD ymm3, [rax + 8];
+        VFMADD231PD ymm4, ymm0, ymm2;
+        VFMADD231PD ymm5, ymm1, ymm2;
+        VFMADD231PD ymm6, ymm0, ymm3;
+        VFMADD231PD ymm7, ymm1, ymm3;
+        VBROADCASTSD ymm2, [rax + 16];
+        VBROADCASTSD ymm3, [rax + 24];
+        VFMADD231PD ymm8, ymm0, ymm2;
+        VFMADD231PD ymm9, ymm1, ymm2;
+        VFMADD231PD ymm10, ymm0, ymm3;
+        VFMADD231PD ymm11, ymm1, ymm3;
+        VBROADCASTSD ymm2, [rax + 32];
+        VBROADCASTSD ymm3, [rax + 40];
+        VFMADD231PD ymm12, ymm0, ymm2;
+        VFMADD231PD ymm13, ymm1, ymm2;
+        VFMADD231PD ymm14, ymm0, ymm3;
+        VFMADD231PD ymm15, ymm1, ymm3;
+        ADD rax, 48;
+        ADD r9, 64;
+        DEC rsi;
+        JNE d6x8_loop;
+        d6x8_post:
+        VBROADCASTSD ymm0, [rdx + 0];
+        VBROADCASTSD ymm3, [rdx + 8];
+        VMULPD ymm4, ymm4, ymm0;
+        VMULPD ymm5, ymm5, ymm0;
+        VMULPD ymm6, ymm6, ymm0;
+        VMULPD ymm7, ymm7, ymm0;
+        VMULPD ymm8, ymm8, ymm0;
+        VMULPD ymm9, ymm9, ymm0;
+        VMULPD ymm10, ymm10, ymm0;
+        VMULPD ymm11, ymm11, ymm0;
+        VMULPD ymm12, ymm12, ymm0;
+        VMULPD ymm13, ymm13, ymm0;
+        VMULPD ymm14, ymm14, ymm0;
+        VMULPD ymm15, ymm15, ymm0;
+        VXORPD xmm1, xmm1, xmm1;
+        VUCOMISD xmm3, xmm1;
+        JE d6x8_beta0;
+        VFMADD231PD ymm4, ymm3, [rcx + 0];
+        VMOVUPD [rcx + 0], ymm4;
+        VFMADD231PD ymm5, ymm3, [rcx + 32];
+        VMOVUPD [rcx + 32], ymm5;
+        ADD rcx, rdi;
+        VFMADD231PD ymm6, ymm3, [rcx + 0];
+        VMOVUPD [rcx + 0], ymm6;
+        VFMADD231PD ymm7, ymm3, [rcx + 32];
+        VMOVUPD [rcx + 32], ymm7;
+        ADD rcx, rdi;
+        VFMADD231PD ymm8, ymm3, [rcx + 0];
+        VMOVUPD [rcx + 0], ymm8;
+        VFMADD231PD ymm9, ymm3, [rcx + 32];
+        VMOVUPD [rcx + 32], ymm9;
+        ADD rcx, rdi;
+        VFMADD231PD ymm10, ymm3, [rcx + 0];
+        VMOVUPD [rcx + 0], ymm10;
+        VFMADD231PD ymm11, ymm3, [rcx + 32];
+        VMOVUPD [rcx + 32], ymm11;
+        ADD rcx, rdi;
+        VFMADD231PD ymm12, ymm3, [rcx + 0];
+        VMOVUPD [rcx + 0], ymm12;
+        VFMADD231PD ymm13, ymm3, [rcx + 32];
+        VMOVUPD [rcx + 32], ymm13;
+        ADD rcx, rdi;
+        VFMADD231PD ymm14, ymm3, [rcx + 0];
+        VMOVUPD [rcx + 0], ymm14;
+        VFMADD231PD ymm15, ymm3, [rcx + 32];
+        VMOVUPD [rcx + 32], ymm15;
+        JMP d6x8_done;
+        d6x8_beta0:
+        VMOVUPD [rcx + 0], ymm4;
+        VMOVUPD [rcx + 32], ymm5;
+        ADD rcx, rdi;
+        VMOVUPD [rcx + 0], ymm6;
+        VMOVUPD [rcx + 32], ymm7;
+        ADD rcx, rdi;
+        VMOVUPD [rcx + 0], ymm8;
+        VMOVUPD [rcx + 32], ymm9;
+        ADD rcx, rdi;
+        VMOVUPD [rcx + 0], ymm10;
+        VMOVUPD [rcx + 32], ymm11;
+        ADD rcx, rdi;
+        VMOVUPD [rcx + 0], ymm12;
+        VMOVUPD [rcx + 32], ymm13;
+        ADD rcx, rdi;
+        VMOVUPD [rcx + 0], ymm14;
+        VMOVUPD [rcx + 32], ymm15;
+        d6x8_done:
+        VZEROUPPER;
+    }
+}
+
+export const i64 SGEMM_MR = 6;
+export const i64 SGEMM_NR = 16;
+
+// f32 6 x 16: BLIS haswell's s6x16 loop, the f64 kernel's shape over floats (a tile row is
+// 16 floats, two ymm; per k step two B loads, six A broadcasts, twelve FMAs).
+export function gemm_ukr(i64 k, const float* ap, const float* bp, float* c, i64 ldc, const float* coef) -> void {
+    const i64 ldc_bytes = ldc * 4;
+    #asm in(rax, ap), in(r9, bp), in(rcx, c), in(rdi, ldc_bytes), in(rsi, k), in(rdx, coef),
+         clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
+                 xmm14, xmm15)
+    {
+        VXORPS ymm4, ymm4, ymm4;
+        VXORPS ymm5, ymm5, ymm5;
+        VXORPS ymm6, ymm6, ymm6;
+        VXORPS ymm7, ymm7, ymm7;
+        VXORPS ymm8, ymm8, ymm8;
+        VXORPS ymm9, ymm9, ymm9;
+        VXORPS ymm10, ymm10, ymm10;
+        VXORPS ymm11, ymm11, ymm11;
+        VXORPS ymm12, ymm12, ymm12;
+        VXORPS ymm13, ymm13, ymm13;
+        VXORPS ymm14, ymm14, ymm14;
+        VXORPS ymm15, ymm15, ymm15;
+        TEST rsi, rsi;
+        JE s6x16_post;
+        s6x16_loop:
+        VMOVUPS ymm0, [r9 + 0];
+        VMOVUPS ymm1, [r9 + 32];
+        VBROADCASTSS ymm2, [rax + 0];
+        VBROADCASTSS ymm3, [rax + 4];
+        VFMADD231PS ymm4, ymm0, ymm2;
+        VFMADD231PS ymm5, ymm1, ymm2;
+        VFMADD231PS ymm6, ymm0, ymm3;
+        VFMADD231PS ymm7, ymm1, ymm3;
+        VBROADCASTSS ymm2, [rax + 8];
+        VBROADCASTSS ymm3, [rax + 12];
+        VFMADD231PS ymm8, ymm0, ymm2;
+        VFMADD231PS ymm9, ymm1, ymm2;
+        VFMADD231PS ymm10, ymm0, ymm3;
+        VFMADD231PS ymm11, ymm1, ymm3;
+        VBROADCASTSS ymm2, [rax + 16];
+        VBROADCASTSS ymm3, [rax + 20];
+        VFMADD231PS ymm12, ymm0, ymm2;
+        VFMADD231PS ymm13, ymm1, ymm2;
+        VFMADD231PS ymm14, ymm0, ymm3;
+        VFMADD231PS ymm15, ymm1, ymm3;
+        ADD rax, 24;
+        ADD r9, 64;
+        DEC rsi;
+        JNE s6x16_loop;
+        s6x16_post:
+        VBROADCASTSS ymm0, [rdx + 0];
+        VBROADCASTSS ymm3, [rdx + 4];
+        VMULPS ymm4, ymm4, ymm0;
+        VMULPS ymm5, ymm5, ymm0;
+        VMULPS ymm6, ymm6, ymm0;
+        VMULPS ymm7, ymm7, ymm0;
+        VMULPS ymm8, ymm8, ymm0;
+        VMULPS ymm9, ymm9, ymm0;
+        VMULPS ymm10, ymm10, ymm0;
+        VMULPS ymm11, ymm11, ymm0;
+        VMULPS ymm12, ymm12, ymm0;
+        VMULPS ymm13, ymm13, ymm0;
+        VMULPS ymm14, ymm14, ymm0;
+        VMULPS ymm15, ymm15, ymm0;
+        VXORPS xmm1, xmm1, xmm1;
+        VUCOMISS xmm3, xmm1;
+        JE s6x16_beta0;
+        VFMADD231PS ymm4, ymm3, [rcx + 0];
+        VMOVUPS [rcx + 0], ymm4;
+        VFMADD231PS ymm5, ymm3, [rcx + 32];
+        VMOVUPS [rcx + 32], ymm5;
+        ADD rcx, rdi;
+        VFMADD231PS ymm6, ymm3, [rcx + 0];
+        VMOVUPS [rcx + 0], ymm6;
+        VFMADD231PS ymm7, ymm3, [rcx + 32];
+        VMOVUPS [rcx + 32], ymm7;
+        ADD rcx, rdi;
+        VFMADD231PS ymm8, ymm3, [rcx + 0];
+        VMOVUPS [rcx + 0], ymm8;
+        VFMADD231PS ymm9, ymm3, [rcx + 32];
+        VMOVUPS [rcx + 32], ymm9;
+        ADD rcx, rdi;
+        VFMADD231PS ymm10, ymm3, [rcx + 0];
+        VMOVUPS [rcx + 0], ymm10;
+        VFMADD231PS ymm11, ymm3, [rcx + 32];
+        VMOVUPS [rcx + 32], ymm11;
+        ADD rcx, rdi;
+        VFMADD231PS ymm12, ymm3, [rcx + 0];
+        VMOVUPS [rcx + 0], ymm12;
+        VFMADD231PS ymm13, ymm3, [rcx + 32];
+        VMOVUPS [rcx + 32], ymm13;
+        ADD rcx, rdi;
+        VFMADD231PS ymm14, ymm3, [rcx + 0];
+        VMOVUPS [rcx + 0], ymm14;
+        VFMADD231PS ymm15, ymm3, [rcx + 32];
+        VMOVUPS [rcx + 32], ymm15;
+        JMP s6x16_done;
+        s6x16_beta0:
+        VMOVUPS [rcx + 0], ymm4;
+        VMOVUPS [rcx + 32], ymm5;
+        ADD rcx, rdi;
+        VMOVUPS [rcx + 0], ymm6;
+        VMOVUPS [rcx + 32], ymm7;
+        ADD rcx, rdi;
+        VMOVUPS [rcx + 0], ymm8;
+        VMOVUPS [rcx + 32], ymm9;
+        ADD rcx, rdi;
+        VMOVUPS [rcx + 0], ymm10;
+        VMOVUPS [rcx + 32], ymm11;
+        ADD rcx, rdi;
+        VMOVUPS [rcx + 0], ymm12;
+        VMOVUPS [rcx + 32], ymm13;
+        ADD rcx, rdi;
+        VMOVUPS [rcx + 0], ymm14;
+        VMOVUPS [rcx + 32], ymm15;
+        s6x16_done:
+        VZEROUPPER;
+    }
+}
+
+// op(X)'s element (r, s), X stored row-major with leading dimension ld: X itself, or X^T.
+export #inline function<T> op_at(const T* x, bool trans, i64 ld, i64 r, i64 s) -> T {
+    if (trans) { return x[s * ld + r]; }
+    return x[r * ld + s];
+}
+
+// Rows [r0, r0 + mc) x columns [p0, p0 + kc) of op(A) into MR-tall micro-panels at ap, the
+// last one zero-padded. A panel is kc * MR elements.
+export function<T, size_t MR> pack_a(const T* a, bool trans, i64 lda, i64 r0, i64 mc, i64 p0, i64 kc, T* ap) -> void {
+    const i64 mr = i64(MR);
+    i64 out = 0;
+    for (i64 ir = 0; ir < mc; ir += mr) {
+        const i64 rows = mc - ir < mr ? mc - ir : mr;
+        for 0..kc : p {
+            for 0..rows : i { ap[out + i] = op_at<T>(a, trans, lda, r0 + ir + i, p0 + p); }
+            for rows..mr : i { ap[out + i] = T(0); }
+            out += mr;
+        }
+    }
+}
+
+const i64 PACK_ROWS = 8;   // pack_b's rows of k a pass over the panels (eight read streams)
+
+// Rows [p0, p0 + kc) x columns [c0, c0 + nc) of op(B) into NR-wide micro-panels at bp, the
+// last one zero-padded. A panel is kc * NR elements.
+export function<T, size_t NR> pack_b(const T* b, bool trans, i64 ldb, i64 p0, i64 kc, i64 c0, i64 nc, T* bp) -> void {
+    const i64 nr = i64(NR);
+    if (!trans) {
+        // B's rows are contiguous: PACK_ROWS rows of k at a time, each panel's PACK_ROWS x NR
+        // block from them, so the reads are that many rows advancing in order and the writes a
+        // panel's contiguous run. A panel at a time reads one line of every one of the kc rows
+        // per panel, kc streams 1 ldb apart: 1.10x OpenBLAS at 992 x 128 x 992 NT.
+        for (i64 p = 0; p < kc; p += PACK_ROWS) {
+            const i64 pb = kc - p < PACK_ROWS ? kc - p : PACK_ROWS;
+            for (i64 jr = 0; jr < nc; jr += nr) {
+                const i64 cols = nc - jr < nr ? nc - jr : nr;
+                T* out = bp +@ ((jr / nr) * kc * nr + p * nr);
+                for 0..pb : q {
+                    const T* src = b +@ ((p0 + p + q) * ldb + c0 + jr);
+                    for 0..cols : j { out[q * nr + j] = src[j]; }
+                    for cols..nr : j { out[q * nr + j] = T(0); }
+                }
+            }
+        }
+        return;
+    }
+    // op(B) = B^T: a panel's column j is B's row c0 + jr + j, contiguous along k. Row by row of
+    // the panel (each p's NR elements one contiguous write, NR streams read in order), from one
+    // base pointer per panel rather than op_at's s * ld + r per element. Column by column (each
+    // column's writes NR apart) is slower still: 1.17x OpenBLAS at 992 x 32 x 992 TN.
+    for (i64 jr = 0; jr < nc; jr += nr) {
+        const i64 cols = nc - jr < nr ? nc - jr : nr;
+        T* out = bp +@ (jr / nr) * kc * nr;
+        const T* src = b +@ ((c0 + jr) * ldb + p0);
+        for 0..kc : p {
+            for 0..cols : j { out[p * nr + j] = src[j * ldb + p]; }
+            for cols..nr : j { out[p * nr + j] = T(0); }
+        }
+    }
+}

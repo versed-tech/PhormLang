@@ -1,0 +1,39 @@
+// An actor's handle names that actor only: once it has ended, the handle is dead for good,
+// whatever is spawned after. A handle used to be the runtime object's address, so a later
+// actor allocated at a dead one's address answered `alive` for it and received its mail.
+import std;
+import testkit;
+
+const int LATER = 200;
+
+i64 g_received = 0;
+
+// Waits for one message and adds it up; `stay` false ends at once.
+actor waiter(bool stay) receives int {
+    if (!stay) { return; }
+    const int v = receive();
+    atomic_fetch_add_at(&g_received, i64(v));
+}
+
+function main() -> int {
+    expect_checks(3);
+    actor<waiter>* gone = spawn(waiter, false);
+    const bool ended = wait_for_actor(gone, 10000);
+    sleep_ms(50);
+    actor<waiter>*[] later;
+    bool answered = false;
+    for 0..LATER : i {
+        push(later, spawn(waiter, true));
+        if (alive(gone)) { answered = true; }
+    }
+    // Mail to the dead handle must reach none of the later actors; each of them then gets 1.
+    send(gone, 1000);
+    for later : a { send(*a, 1); }
+    bool all_ended = true;
+    for later : a { if (!wait_for_actor(*a, 10000)) { all_ended = false; } }
+    int fails = 0;
+    fails += ok("the first actor ended", ended);
+    fails += ok(`its handle stayed dead while {LATER} later actors were spawned`, !answered);
+    fails += ok("mail sent to it reached none of them", all_ended && atomic_load_at(&g_received) == i64(LATER));
+    return fails;
+}

@@ -1,0 +1,36 @@
+// Regression: `send(actor, f())` where the message is an 8-byte owning handle (`int[]`)
+// produced by a temporary. send MOVES its argument; for a temporary the move took the
+// handle's address through a spill slot and zeroed that, while the statement-temporary
+// tracker still held the handle's REGISTER -- so the receiver freed the array and the
+// sender freed it again at the end of the statement (double free, trunk included).
+import array;
+import testkit;
+
+function mkA(int a, int b) -> int[] {
+    int[] r;
+    push(r, a);
+    push(r, b);
+    return r;
+}
+
+int g_got = 0;
+actor sink() receives int[] {
+    int[] m = receive();
+    g_got = int(len(m)) * 100 + m[0] + m[1];
+}
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    actor<sink>* a = spawn(sink);
+    send(a, mkA(5, 6));
+    while (alive(a)) { }
+    fails += eq_i("temporary Array message received", g_got, 211);
+
+    actor<sink>* b = spawn(sink);
+    int[] v = mkA(7, 8);
+    send(b, move(v));
+    while (alive(b)) { }
+    fails += eq_i("moved Array message received", g_got, 215);
+    return fails;
+}

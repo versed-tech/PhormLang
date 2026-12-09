@@ -1,0 +1,7 @@
+import array;
+
+function main() -> int {
+    Array<char> a;
+    push(a, char(65));
+    return 0;
+}

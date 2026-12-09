@@ -1,0 +1,209 @@
+// linop -- matrix-free linear operators for the numerics library.
+//
+// A solver or eigenvalue routine takes an operator, never a matrix, so the matrix need never be
+// assembled. The pointer-core form is the C one,
+// `struct op_d { const void* ctx; size_t n; void (*apply)(const void* ctx, const double* x, double* y); }`:
+// `apply` writes y = A x for the n-vector x, both unit-stride, and must not keep either
+// pointer. `ctx` is read-only: applying an operator does not change it (an operator reads it as
+// `const T* p = ctx;`), so the calls a relaxation team makes on it from several workers at once
+// need no locking. Its own module so that both `eigen` (power iteration, Lanczos) and
+// `iterative` (CG, relaxation) take it without a cycle.
+import string;
+
+export using ApplyD = function_ptr(const u8*, const double*, double*) -> void;
+export using ApplyS = function_ptr(const u8*, const float*, float*) -> void;
+
+export struct LinOpD {
+    const u8* ctx;
+    i64 n;
+    ApplyD apply;
+}
+export struct LinOpS {
+    const u8* ctx;
+    i64 n;
+    ApplyS apply;
+}
+
+export function LinOpD(const u8* ctx, i64 n, ApplyD apply) -> LinOpD {
+    LinOpD op;
+    op.ctx =@ ctx;
+    op.n = n;
+    op.apply = apply;
+    return op;
+}
+export function LinOpS(const u8* ctx, i64 n, ApplyS apply) -> LinOpS {
+    LinOpS op;
+    op.ctx =@ ctx;
+    op.n = n;
+    op.apply = apply;
+    return op;
+}
+
+// y = A x.
+export function apply_op(LinOpD op, const double* x, double* y) -> void { op.apply(op.ctx, x, y); }
+export function apply_op(LinOpS op, const float* x, float* y) -> void { op.apply(op.ctx, x, y); }
+
+// A block operator, what the relaxation methods take: the unknowns split
+// into contiguous blocks, and the methods are generic over the operator's TYPE, calling six
+// functions on it that resolve when a method is instantiated for that type (static dispatch: a
+// concrete operator's rows are direct calls the inliner can open):
+//   block_count(op)               the number of blocks
+//   block_start(op, i)            block i's first unknown, i in [0, block_count]: block i holds
+//                                 x[block_start(op, i) .. block_start(op, i + 1)), the last is n
+//   apply_row(op, i, x, y_i)      y_i = sum_j A_ij x_j, block row i against the whole x
+//   solve_diag(op, i, r_i, d_i)   d_i = A_ii^-1 r_i (r_i and d_i do not overlap)
+//   relax_row(op, i, b, from, x, omega, r, d)
+//                                 block i of x relaxed from the values in `from`: from = x for
+//                                 Gauss-Seidel (in place), a copy of x as a stage found it for a
+//                                 stage of several blocks (Jacobi's, a colour's), so each block is
+//                                 one pass. x_i = from_i + omega * the correction. r (the
+//                                 residual vector) and d (a block's scratch) are the operator's
+//                                 to use. The general form is the residual into r, the diagonal
+//                                 solve into d (BlockOp's); an operator of scalar diagonals can
+//                                 update x_i directly, as CsrOp does, with a shorter chain from
+//                                 one point to the next.
+//   op_fault(op)                  what is wrong with the operator's own storage, or ""
+// Each takes the operator by `const` pointer: by value, every inlined call would copy the struct
+// into its own frame slot, which nothing removes when the callee reads few of its fields.
+// None keeps a pointer. The sparsity between blocks stays the operator's: a layer chain's
+// apply_row reads only the neighbouring layers. Two ways to provide them, ONE interface: an
+// operator type (CsrOp, a stored matrix), the methods instantiated for it; or a BlockOp, the
+// same functions through pointers (what crosses a DLL boundary, the C layer). Any operator
+// type also runs as a BlockOp (block_op_of), its own functions behind the pointers.
+
+// The general relax_row, for an operator that has only its rows and diagonal blocks (a line
+// block, a dense diagonal block): the residual into r, the diagonal solve into d, x_i from those.
+export function<T, O> residual_relax_row(const O* op, i64 i, const T* b, const T* from, T* x, T omega, T* r,
+                                         T* d) -> void {
+    const i64 lo = block_start(op, i);
+    const i64 m = block_start(op, i + 1) - lo;
+    apply_row(op, i, from, r +@ lo);
+    for 0..m : k { r[lo + k] = b[lo + k] - r[lo + k]; }
+    solve_diag(op, i, r +@ lo, d);
+    for 0..m : k { x[lo + k] = from[lo + k] + omega * d[k]; }
+}
+
+// The dynamic operator: block i holds x[offset[i] .. offset[i + 1]) (offset has nblocks + 1
+// entries, offset[0] = 0, offset[nblocks] = n), and the interface's functions that reach the
+// operator's code are pointers, each given the BlockOp (its `ctx` is the operator's data). An
+// operator of rows and diagonal blocks alone points relax_row at residual_relax_row<T, BlockOp<T>>
+// and op_fault at no_fault<T>.
+export struct<T> BlockOp {
+    using element_type = T;
+    const u8* ctx;
+    i64 nblocks;
+    const i64* offset;
+    function_ptr(const BlockOp<T>*, i64, const T*, T*) -> void apply_row;
+    function_ptr(const BlockOp<T>*, i64, const T*, T*) -> void solve_diag;
+    function_ptr(const BlockOp<T>*, i64, const T*, const T*, T*, T, T*, T*) -> void relax_row;
+    function_ptr(const BlockOp<T>*) -> string op_fault;
+}
+export using BlockOpD = BlockOp<double>;
+export using BlockOpS = BlockOp<float>;
+
+export function<T> BlockOp(const u8* ctx, i64 nblocks, const i64* offset,
+                           function_ptr(const BlockOp<T>*, i64, const T*, T*) -> void apply_row,
+                           function_ptr(const BlockOp<T>*, i64, const T*, T*) -> void solve_diag,
+                           function_ptr(const BlockOp<T>*, i64, const T*, const T*, T*, T, T*, T*) -> void relax_row,
+                           function_ptr(const BlockOp<T>*) -> string op_fault) -> BlockOp<T> {
+    BlockOp<T> op;
+    op.ctx =@ ctx;
+    op.nblocks = nblocks;
+    op.offset =@ offset;
+    op.apply_row = apply_row;
+    op.solve_diag = solve_diag;
+    op.relax_row = relax_row;
+    op.op_fault = op_fault;
+    return op;
+}
+export function<T> block_count(const BlockOp<T>* op) -> i64 { return op.nblocks; }
+export function<T> block_start(const BlockOp<T>* op, i64 i) -> i64 { return op.offset[i]; }
+export function<T> apply_row(const BlockOp<T>* op, i64 i, const T* x, T* y) -> void { op.apply_row(op, i, x, y); }
+export function<T> solve_diag(const BlockOp<T>* op, i64 i, const T* r, T* d) -> void { op.solve_diag(op, i, r, d); }
+export function<T> relax_row(const BlockOp<T>* op, i64 i, const T* b, const T* from, T* x, T omega, T* r,
+                             T* d) -> void {
+    op.relax_row(op, i, b, from, x, omega, r, d);
+}
+export function<T> op_fault(const BlockOp<T>* op) -> string { return op.op_fault(op); }
+// An operator whose storage has nothing to check.
+export function<T> no_fault(const BlockOp<T>* op) -> string { return ""; }
+
+// Any operator type O as a BlockOp: ctx is `o`, and each pointer forwards to O's own function, so
+// the BlockOp relaxes as O does (CsrOp's point form, not the general one). `offset` is O's block
+// starts as an array (block_start(o, i) for i in [0, block_count(o)]); `o` and it stay the caller's.
+export function<T, O> forward_apply_row(const BlockOp<T>* op, i64 i, const T* x, T* y) -> void {
+    const O* o = op.ctx;
+    apply_row(o, i, x, y);
+}
+export function<T, O> forward_solve_diag(const BlockOp<T>* op, i64 i, const T* r, T* d) -> void {
+    const O* o = op.ctx;
+    solve_diag(o, i, r, d);
+}
+export function<T, O> forward_relax_row(const BlockOp<T>* op, i64 i, const T* b, const T* from, T* x, T omega, T* r,
+                                        T* d) -> void {
+    const O* o = op.ctx;
+    relax_row(o, i, b, from, x, omega, r, d);
+}
+export function<T, O> forward_op_fault(const BlockOp<T>* op) -> string {
+    const O* o = op.ctx;
+    return op_fault(o);
+}
+export function<O> block_op_of(const O* o, const i64* offset) -> BlockOp<O::element_type> {
+    return BlockOp(o, block_count(o), offset, forward_apply_row<O::element_type, O>,
+                   forward_solve_diag<O::element_type, O>, forward_relax_row<O::element_type, O>,
+                   forward_op_fault<O::element_type, O>);
+}
+
+// A sparse matrix in compressed sparse row form, one row a block: row i's entries are
+// val[rowptr[i] .. rowptr[i + 1]) in columns col[...], its diagonal FIRST, as hypre's ParCSR
+// keeps it, so solve_diag reads one entry. The arrays stay the caller's.
+export struct<T> CsrOp {
+    using element_type = T;
+    i64 n;
+    const i64* rowptr;   // n + 1
+    const i64* col;
+    const T* val;
+}
+export using CsrOpD = CsrOp<double>;
+export using CsrOpS = CsrOp<float>;
+
+export function<T> CsrOp(i64 n, const i64* rowptr, const i64* col, const T* val) -> CsrOp<T> {
+    CsrOp<T> op;
+    op.n = n;
+    op.rowptr =@ rowptr;
+    op.col =@ col;
+    op.val =@ val;
+    return op;
+}
+export function<T> block_count(const CsrOp<T>* op) -> i64 { return op.n; }
+export function<T> block_start(const CsrOp<T>* op, i64 i) -> i64 { return i; }
+export function<T> apply_row(const CsrOp<T>* op, i64 i, const T* x, T* y) -> void {
+    T s = T(0);
+    for op.rowptr[i]..op.rowptr[i + 1] : e { s += op.val[e] * x[op.col[e]]; }
+    y[0] = s;
+}
+export function<T> solve_diag(const CsrOp<T>* op, i64 i, const T* r, T* d) -> void {
+    d[0] = r[0] / op.val[op.rowptr[i]];
+}
+// The point update, `x_i = (b_i - sum_{j != i} a_ij from_j) / a_ii`, blended with from_i when
+// omega != 1 (SOR). r and d are not needed.
+export function<T> relax_row(const CsrOp<T>* op, i64 i, const T* b, const T* from, T* x, T omega, T* r,
+                             T* d) -> void {
+    const i64 diag = op.rowptr[i];   // the diagonal is the row's first entry
+    T res = b[i];
+    for diag + 1..op.rowptr[i + 1] : e { res -= op.val[e] * from[op.col[e]]; }
+    const T g = res / op.val[diag];
+    x[i] = omega == T(1) ? g : from[i] + omega * (g - from[i]);
+}
+export function<T> op_fault(const CsrOp<T>* op) -> string {
+    if (op.n < 1) { return "n < 1"; }
+    if (op.rowptr[0] != 0) { return "rowptr[0] != 0"; }
+    for 0..op.n : i {
+        if (op.rowptr[i + 1] <= op.rowptr[i] || op.col[op.rowptr[i]] != i) {
+            string m;
+            m << "row " << i << " does not start with its diagonal";
+            return m;
+        }
+    }
+    return "";
+}

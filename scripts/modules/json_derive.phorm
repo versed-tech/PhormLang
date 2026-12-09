@@ -1,0 +1,588 @@
+// json_derive -- a struct's JSON reader and writer, generated from its declaration.
+//
+// The type is the schema: each field is named once, in the struct, and the reader and writer
+// follow it.
+//
+//   import json_derive;
+//
+//   @json
+//   struct Brick { float width; float height; string name; int[] tags; };
+//
+//   Brick b = json_decode<Brick>(text)!;          // strict: the first problem is the error
+//   string out = json_encode(b);
+//
+// On an exported struct (`@json export struct Theme { ... };`) the reader and writer are
+// exported with it, so an importer of the type can read and write it too.
+//
+// THE TRAIT PAIR. Phorm dispatches by signature, so "readable" and "writable" are overload
+// families, as `hash` and `to_string` are:
+//
+//   json_read(const JsonValue v, T* out, JsonRead* r) -> bool   // false: a problem was recorded
+//   to_json(const T v) -> JsonValue
+//
+// This module defines both for bool, every integer width, float, double, string, Array<T>,
+// Optional<T>, T<N>, umap<string, V> and JsonValue itself; the generator writes a struct's or
+// a simple enum's. A field's read is one `json_read` call chosen by the field's type, so nested
+// structs, arrays of structs and optional fields compose with nothing special.
+//
+// READING. The value being read into is the default: a key the JSON leaves out keeps the
+// field as it was, so a config file names only what it changes. A value the read makes --
+// the decoded T, an array element, an optional's or a map's value -- starts as `T()`, so a
+// struct's default constructor gives its defaults (a struct without one starts at zero). `JsonRead` carries the mode
+// (strict stops at the first problem, lenient records every problem and carries on), a prefix
+// of keys to skip as notes ("comment" for a config written by hand), and the path, which every
+// problem names: `brick.wat: unknown field`, `anims[2].frames: expected an array`.
+import json;
+import macro;
+import string;
+import array;
+import umap;
+import optional;
+import result;
+import math;
+
+export enum JsonMode : u8 { strict, lenient }
+
+export struct JsonRead {
+    JsonMode mode;
+    string skipPrefix;   // a key beginning with this is a note, not a field; "" skips none
+    string[] path;       // a key, or `[i]` for an element
+    string[] problems;
+};
+
+export function JsonRead(JsonMode mode, const string skipPrefix) -> JsonRead {
+    JsonRead r;
+    r.mode = mode;
+    r.skipPrefix = skipPrefix;
+    return r;
+}
+
+// Where the read is, as a problem names it: `anims[2].frames`.
+export function json_path(const JsonRead* r) -> string {
+    string out;
+    for r.path : seg {
+        if (len(out) > 0 && !starts_with(*seg, "[")) { out << "."; }
+        out << *seg;
+    }
+    return out;
+}
+
+// Record a problem at the current path. Returns false, the result of the read that found it.
+export function json_problem(JsonRead* r, const string what) -> bool {
+    string at = json_path(r);
+    if (len(at) == 0) { push(r.problems, what); }
+    else { push(r.problems, at << ": " << what); }
+    return false;
+}
+
+// =============================================================================
+// Readers and writers for the library's types
+// =============================================================================
+
+export function json_read(const JsonValue v, JsonValue* out, JsonRead* r) -> bool {
+    *out = v;
+    return true;
+}
+
+export function to_json(const JsonValue v) -> JsonValue { return v; }
+
+export function json_read(const JsonValue v, bool* out, JsonRead* r) -> bool {
+    if (v.tag != JsonValue::Bool) { return json_problem(r, "expected true or false"); }
+    *out = v.Bool;
+    return true;
+}
+
+export function to_json(const bool v) -> JsonValue { return JsonValue::Bool(v); }
+
+// A JSON number as a double, if it is one.
+function _json_number(const JsonValue v, double* out) -> bool {
+    if (v.tag == JsonValue::Int) { *out = v.Int; return true; }
+    if (v.tag == JsonValue::Float) { *out = v.Float; return true; }
+    return false;
+}
+
+export function json_read(const JsonValue v, double* out, JsonRead* r) -> bool {
+    if (!_json_number(v, out)) { return json_problem(r, "expected a number"); }
+    return true;
+}
+
+export function json_read(const JsonValue v, float* out, JsonRead* r) -> bool {
+    double d = 0.0;
+    if (!_json_number(v, &d)) { return json_problem(r, "expected a number"); }
+    *out = float(d);
+    return true;
+}
+
+export function to_json(const double v) -> JsonValue { return JsonValue::Float(v); }
+export function to_json(const float v) -> JsonValue { return JsonValue::Float(v); }
+
+// A whole number in [lo, hi] (`what` names the type), narrowed into `out`. A number outside
+// the range is a problem, never a wrap; 3.0 reads as 3. An `Int` is narrowed from its i64
+// directly, so it stays exact past 2^53 (the bounds are exact doubles for every type
+// narrower than 64 bits, and no i64 lies outside the 64-bit types' bounds).
+function<T> _json_whole(const JsonValue v, T* out, JsonRead* r, double lo, double hi,
+                        const char* what) -> bool {
+    double d = 0.0;
+    if (!_json_number(v, &d)) { return json_problem(r, "expected a number"); }
+    if (d != floor(d)) { return json_problem(r, "expected a whole number"); }
+    if (d < lo || d > hi) {
+        string msg = "out of range for ";
+        return json_problem(r, msg << what);
+    }
+    if (v.tag == JsonValue::Int) { *out = T(v.Int); } else { *out = T(d); }
+    return true;
+}
+
+export function json_read(const JsonValue v, i8* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, -128.0, 127.0, "i8");
+}
+export function json_read(const JsonValue v, i16* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, -32768.0, 32767.0, "i16");
+}
+export function json_read(const JsonValue v, i32* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, -2147483648.0, 2147483647.0, "i32");
+}
+export function json_read(const JsonValue v, int* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, -2147483648.0, 2147483647.0, "int");
+}
+export function json_read(const JsonValue v, i64* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, -9223372036854775808.0, 9223372036854775807.0, "i64");
+}
+export function json_read(const JsonValue v, u8* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, 0.0, 255.0, "u8");
+}
+export function json_read(const JsonValue v, u16* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, 0.0, 65535.0, "u16");
+}
+export function json_read(const JsonValue v, u32* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, 0.0, 4294967295.0, "u32");
+}
+export function json_read(const JsonValue v, u64* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, 0.0, 18446744073709551615.0, "u64");
+}
+export function json_read(const JsonValue v, size_t* out, JsonRead* r) -> bool {
+    return _json_whole(v, out, r, 0.0, 18446744073709551615.0, "size_t");
+}
+
+// JsonValue holds an i64: every signed type and every unsigned type narrower than 64 bits
+// widens into it; a u64 past the i64 range is written as a float.
+function _json_whole_out(const u64 v) -> JsonValue {
+    if (v <= u64(9223372036854775807)) { return JsonValue::Int(i64(v)); }
+    return JsonValue::Float(double(v));
+}
+
+export function to_json(const i8 v) -> JsonValue { return JsonValue::Int(v); }
+export function to_json(const i16 v) -> JsonValue { return JsonValue::Int(v); }
+export function to_json(const i32 v) -> JsonValue { return JsonValue::Int(v); }
+export function to_json(const int v) -> JsonValue { return JsonValue::Int(v); }
+export function to_json(const i64 v) -> JsonValue { return JsonValue::Int(v); }
+export function to_json(const u8 v) -> JsonValue { return JsonValue::Int(v); }
+export function to_json(const u16 v) -> JsonValue { return JsonValue::Int(v); }
+export function to_json(const u32 v) -> JsonValue { return JsonValue::Int(v); }
+export function to_json(const u64 v) -> JsonValue { return _json_whole_out(v); }
+export function to_json(const size_t v) -> JsonValue { return _json_whole_out(v); }
+
+export function json_read(const JsonValue v, string* out, JsonRead* r) -> bool {
+    if (v.tag != JsonValue::Str) { return json_problem(r, "expected a string"); }
+    *out = v.Str;
+    return true;
+}
+
+export function to_json(const string v) -> JsonValue { return JsonValue::Str(v); }
+
+// `[i]` on the path while element i is read.
+function _json_index(JsonRead* r, size_t i) -> void {
+    string seg = "[";
+    seg << i << "]";
+    push(r.path, seg);
+}
+
+// Element i of an array into `out`; false when the read must stop (strict, and it failed).
+function<T> _json_element(const JsonValue* arr, size_t i, T* out, JsonRead* r, bool* ok) -> bool {
+    _json_index(r, i);
+    bool got = json_read(arr.Arr[i], out, r);
+    pop(r.path);
+    return json_settle(r, got, ok);
+}
+
+export function<T> json_read(const JsonValue v, Array<T>* out, JsonRead* r) -> bool {
+    if (v.tag != JsonValue::Arr) { return json_problem(r, "expected an array"); }
+    Array<T> items;
+    bool ok = true;
+    for 0..len(v.Arr) : i {
+        push(items, T());   // each element is read in place, from T's default
+        if (!_json_element(&v, i, &items[i], r, &ok)) { return false; }
+    }
+    *out = move(items);
+    return ok;
+}
+
+export function<T> to_json(const Array<T> v) -> JsonValue {
+    JsonValue[] items;
+    for v : e { push(items, to_json(*e)); }
+    return JsonValue::Arr(items);
+}
+
+export function<T, size_t N> json_read(const JsonValue v, T<N>* out, JsonRead* r) -> bool {
+    if (v.tag != JsonValue::Arr) { return json_problem(r, "expected an array"); }
+    if (len(v.Arr) != N) {
+        string msg = "expected ";
+        return json_problem(r, msg << N << " elements, found " << len(v.Arr));
+    }
+    bool ok = true;
+    for 0..N : i {
+        if (!_json_element(&v, i, &(*out)[i], r, &ok)) { return false; }
+    }
+    return ok;
+}
+
+export function<T, size_t N> to_json(const T<N> v) -> JsonValue {
+    JsonValue[] items;
+    for 0..N : i { push(items, to_json(v[i])); }
+    return JsonValue::Arr(items);
+}
+
+// Absent or null is `none`.
+export function<T> json_read(const JsonValue v, Optional<T>* out, JsonRead* r) -> bool {
+    if (v.tag == JsonValue::Null) {
+        *out = Optional<T>::none();
+        return true;
+    }
+    T inner = T();
+    if (!json_read(v, &inner, r)) { return false; }
+    *out = Optional<T>::value(inner);
+    return true;
+}
+
+export function<T> to_json(const Optional<T> v) -> JsonValue {
+    if (v.tag == Optional<T>::none) { return JsonValue::Null(); }
+    return to_json(v.value);
+}
+
+export function<V> json_read(const JsonValue v, umap<string, V>* out, JsonRead* r) -> bool {
+    if (v.tag != JsonValue::Obj) { return json_problem(r, "expected an object"); }
+    bool ok = true;
+    for v.Obj : k, e {
+        push(r.path, *k);
+        V item = V();
+        bool got = json_read(*e, &item, r);
+        pop(r.path);
+        if (!got) {
+            ok = false;
+            if (r.mode == JsonMode::strict) { return false; }
+            continue;
+        }
+        set(*out, *k, item);
+    }
+    return ok;
+}
+
+export function<V> to_json(const umap<string, V> v) -> JsonValue {
+    JsonObject o;
+    for v : k, e { set(o, *k, to_json(*e)); }
+    return JsonValue::Obj(o);
+}
+
+// =============================================================================
+// What generated readers call
+// =============================================================================
+
+// `v` is an object whose keys are all in `keys` (or skipped as notes). False when the fields
+// cannot be read (not an object) or the read must stop (strict, and a key is unknown); an
+// unknown key read leniently is recorded and clears `*ok`.
+export function json_open_object(const JsonValue v, const string[] keys, JsonRead* r,
+                                 bool* ok) -> bool {
+    if (v.tag != JsonValue::Obj) {
+        *ok = false;
+        return json_problem(r, "expected an object");
+    }
+    for v.Obj : k, e {
+        if (len(r.skipPrefix) > 0 && starts_with(*k, r.skipPrefix)) { continue; }
+        bool known = false;
+        for keys : name { if (*name == *k) { known = true; } }
+        if (known) { continue; }
+        push(r.path, *k);
+        json_problem(r, "unknown field");
+        pop(r.path);
+        *ok = false;
+        if (r.mode == JsonMode::strict) { return false; }
+    }
+    return true;
+}
+
+// A generated reader reads each field itself, in ITS OWN module, rather than through a
+// generic here: a generic's specialization sees only this module and its type arguments'
+// modules, so a reader the program wrote for a type it does not own (brickbreaker's `Color`
+// from "#RRGGBB") would not be found. These are the steps around that call.
+
+// Member `key` of object `v`, read in place; null when absent.
+export function json_member(const JsonValue v, const string key) -> const JsonValue* {
+    return lookup(v.Obj, key);
+}
+
+export function json_enter(JsonRead* r, const string key) -> void { push(r.path, key); }
+export function json_leave(JsonRead* r) -> void { pop(r.path); }
+
+// After a member's read (`got`): false when the read must stop (strict, and it failed); a
+// failed read clears `*ok` either way.
+export function json_settle(JsonRead* r, bool got, bool* ok) -> bool {
+    if (got) { return true; }
+    *ok = false;
+    return r.mode == JsonMode::lenient;
+}
+
+// A required member the object lacks: a problem at its key, settled as a failed read.
+export function json_missing(JsonRead* r, const string key, bool* ok) -> bool {
+    json_enter(r, key);
+    json_problem(r, "required");
+    json_leave(r);
+    return json_settle(r, false, ok);
+}
+
+// No reader for T. Any `T*` converts to `u8*`, so without this a type with no `json_read`
+// would be read silently by the u8 reader. Taking `const T*` ranks it below every exact
+// reader (one found through a type's own module included) and above that conversion, so it
+// is chosen exactly when nothing else fits, and refuses. A reader for a type the program does
+// not own goes in the module that uses it in a @json struct's field, or in the type's own
+// module when it appears inside an array, an optional or a map (a specialization here sees
+// only the type's module). A missing writer needs no such guard: no conversion reaches one,
+// so it is already "No matching overload for 'to_json'".
+export function<T> json_read(const JsonValue v, const T* out, JsonRead* r) -> bool {
+    #switch (T) {
+        default:
+            #assert(false, "json_read: no reader for this type: define json_read(const JsonValue v, T* out, JsonRead* r) -> bool and to_json beside it, or give it @json");
+    }
+    return false;
+}
+
+// =============================================================================
+// Entry points
+// =============================================================================
+
+// Parse `text` and read it into `*out` with `r`, whose problems list what went wrong. True
+// when nothing did.
+export function<T> json_decode(const string text, T* out, JsonRead* r) -> bool {
+    JsonValue doc;
+    switch (json_parse(text)) {
+        case Result<string, JsonValue>::ok(v):
+            doc = v;
+        case Result<string, JsonValue>::error(e):
+            push(r.problems, e);
+            return false;
+    }
+    json_read(doc, out, r);
+    return len(r.problems) == 0;
+}
+
+// Strict: a T read from `text`, starting from T's default, or the first problem. A key
+// beginning with `notePrefix` is a note at any depth ("comment" for a file people write by
+// hand); "" skips none.
+export function<T> json_decode(const string text, const string notePrefix) -> Result<string, T> {
+    T out = T();
+    JsonRead r = JsonRead(JsonMode::strict, notePrefix);
+    if (!json_decode(text, &out, &r)) { return Result<string, T>::error(r.problems[0]); }
+    return Result<string, T>::ok(out);
+}
+
+export function<T> json_decode(const string text) -> Result<string, T> {
+    return json_decode<T>(text, "");
+}
+
+export function<T> json_encode(const T v) -> string { return stringify(to_json(v)); }
+export function<T> json_encode(const T v, int indent) -> string { return pretty(to_json(v), indent); }
+
+// =============================================================================
+// The generator
+// =============================================================================
+
+// `<T, U>` for a generic declaration, "" otherwise.
+function _json_type_params(Syntax decl) -> string {
+    if (!decl.is_generic()) { return ""; }
+    string out = "<";
+    for 0..decl.type_param_count() : i {
+        if (i > 0) { out << ", "; }
+        out << decl.type_param_name(i);
+    }
+    return out << ">";
+}
+
+// Each field's JSON key: its name, the key `options` gives it, or "" for a field `options`
+// skips; and whether it is required. `options` is a comma-separated list of `field=key`
+// (`"voidCol=void"`, for a key that cannot be a field name), `skip:field` (a field that is not
+// part of the JSON, such as a list of problems found reading it) and `required:field` (a key
+// whose absence is a problem rather than the field's default). An entry that names no field,
+// or is none of these, is the problem returned; "" when there is none.
+function _json_keys(Syntax t, const string options, string[]* keys, bool[]* required) -> string {
+    for 0..t.field_count() : i {
+        push(*keys, t.field_name(i));
+        push(*required, false);
+    }
+    for split(options, ',') : entry {
+        string_view item = trim(*entry);
+        if (len(item) == 0) { continue; }
+        string problem = "@json: \"";
+        problem << item << "\"";
+        string field;
+        string key;
+        bool skip = starts_with(item, "skip:");
+        bool must = starts_with(item, "required:");
+        if (skip) {
+            field = trim(substr(item, 5, len(item) - 5));
+        } else if (must) {
+            field = trim(substr(item, 9, len(item) - 9));
+        } else {
+            size_t eq = find(item, '=');
+            if (eq == NPOS) { return problem << " is none of field=key, skip:field, required:field"; }
+            field = trim(substr(item, 0, eq));
+            key = trim(substr(item, eq + 1, len(item) - eq - 1));
+            if (len(key) == 0) { return problem << " gives no key"; }
+        }
+        bool found = false;
+        for 0..t.field_count() : i {
+            if (t.field_name(i) == field) {
+                if (must) { (*required)[i] = true; }
+                else { (*keys)[i] = key; }
+                found = true;
+            }
+        }
+        if (!found) { return problem << " names no field of " << t.name(); }
+    }
+    return "";
+}
+
+// A struct's key table, reader and writer, field i read and written under keys[i] (or not at
+// all, for ""), its absence a problem when required[i]. `tparams` is "<T>" for a generic struct.
+function _json_struct_src(Syntax t, string tname, string tparams, const string[] keyOf,
+                          const bool[] required) -> string[] {
+    string self_;
+    self_ << tname << tparams;
+    string keysName = "__json_keys_";
+    keysName << tname;
+
+    string keys = "const string[] ";
+    keys << keysName << " = [";
+    bool first = true;
+    for 0..t.field_count() : i {
+        if (len(keyOf[i]) == 0) { continue; }
+        if (!first) { keys << ", "; }
+        keys << "\"" << keyOf[i] << "\"";
+        first = false;
+    }
+    keys << "];";
+
+    string read = "function";
+    read << tparams << " json_read(const JsonValue v, " << self_
+         << "* out, JsonRead* r) -> bool {\n"
+         << "    bool ok = true;\n"
+         << "    if (!json_open_object(v, " << keysName << ", r, &ok)) { return false; }\n";
+    for 0..t.field_count() : i {
+        if (len(keyOf[i]) == 0) { continue; }
+        string f = t.field_name(i);
+        string k = keyOf[i];
+        read << "    const JsonValue* m_" << f << " = json_member(v, \"" << k << "\");\n"
+             << "    if (m_" << f << " !=@ null) {\n"
+             << "        json_enter(r, \"" << k << "\");\n"
+             << "        bool got_" << f << " = json_read(*m_" << f << ", &out." << f << ", r);\n"
+             << "        json_leave(r);\n"
+             << "        if (!json_settle(r, got_" << f << ", &ok)) { return false; }\n"
+             << "    }";
+        if (required[i]) {
+            read << " else if (!json_missing(r, \"" << k << "\", &ok)) { return false; }";
+        }
+        read << "\n";
+    }
+    read << "    return ok;\n}";
+
+    string write = "function";
+    write << tparams << " to_json(const " << self_ << " v) -> JsonValue {\n"
+          << "    JsonObject o;\n";
+    for 0..t.field_count() : i {
+        if (len(keyOf[i]) == 0) { continue; }
+        string f = t.field_name(i);
+        write << "    set(o, \"" << keyOf[i] << "\", to_json(v." << f << "));\n";
+    }
+    write << "    return JsonValue::Obj(o);\n}";
+
+    string[] out;
+    push(out, keys);
+    push(out, read);
+    push(out, write);
+    return out;
+}
+
+// A simple enum's reader and writer: a variant is its name.
+function _json_enum_src(Syntax e) -> string[] {
+    string ename = e.name();
+    string choices;
+    for 0..e.variant_count() : i {
+        if (i > 0) { choices << ", "; }
+        choices << e.variant_name(i);
+    }
+
+    string read = "function json_read(const JsonValue v, ";
+    read << ename << "* out, JsonRead* r) -> bool {\n"
+         << "    if (v.tag != JsonValue::Str) { return json_problem(r, \"expected one of "
+         << choices << "\"); }\n";
+    for 0..e.variant_count() : i {
+        string n = e.variant_name(i);
+        read << "    if (v.Str == \"" << n << "\") { *out = " << ename << "::" << n
+             << "; return true; }\n";
+    }
+    read << "    string msg = \"\\\"\";\n"
+         << "    return json_problem(r, msg << v.Str << \"\\\" is not one of " << choices << "\");\n}";
+
+    string write = "function to_json(const ";
+    write << ename << " v) -> JsonValue {\n";
+    for 0..e.variant_count() : i {
+        string n = e.variant_name(i);
+        write << "    if (v == " << ename << "::" << n << ") { return JsonValue::Str(\"" << n
+              << "\"); }\n";
+    }
+    write << "    panic(\"to_json: an " << ename << " with no variant\");\n"
+          << "    return JsonValue::Null();\n}";
+
+    string[] out;
+    push(out, read);
+    push(out, write);
+    return out;
+}
+
+function _json_stmts(string[]* src) -> char*[] {
+    char*[] stmts;
+    for *src : s { push(stmts, data(s)); }
+    return stmts;
+}
+
+// `@json` on a struct or a simple enum.
+export function json(Syntax decl) -> Syntax {
+    return json(decl, "");
+}
+
+// `@json("field=key, skip:field, required:field, ...")`: a struct whose JSON keys differ from
+// some field names, that has fields the JSON does not hold, or keys it must hold.
+export function json(Syntax decl, char* options) -> Syntax {
+    string[] src;
+    if (decl.is_struct()) {
+        string[] keys;
+        bool[] required;
+        string problem = _json_keys(decl, options, &keys, &required);
+        if (len(problem) > 0) { return compile_error(data(&problem)); }
+        src = _json_struct_src(decl, decl.name(), _json_type_params(decl), keys, required);
+    } else if (len(string(options)) > 0) {
+        return compile_error("@json: renames apply to a struct's fields");
+    } else if (decl.is_enum()) {
+        for 0..decl.variant_count() : i {
+            if (decl.variant_has_payload(i)) {
+                return compile_error("@json: an enum variant with a payload is not supported yet");
+            }
+        }
+        src = _json_enum_src(decl);
+    } else {
+        return compile_error("@json: must be applied to a struct or an enum declaration");
+    }
+    char*[] stmts = _json_stmts(&src);
+    return quote {
+        $decl;
+        #@stmts;
+    };
+}

@@ -1,0 +1,94 @@
+// LSR's exit-test replacement (lsr-exit-replace) deletes a counter that only drives its own
+// exit test and moves the test onto another recurrence of the loop. regex's first-byte scan
+// is the shape: an int window counter beside a size_t position stepping 16, the position
+// handed on at every exit. If the test moved onto the position is an ORDERED signed
+// compare, a position crossing 2^63 inside the loop reads as below its start and the loop
+// stops after one window. The windows here start just below 2^63 (and just below 2^64), reached
+// through a base pointer moved back by the same amount, so every access still lands in the
+// buffer. Also covered: a symbolic bound (the entry proof comes from the loop's guard), a
+// loop that is never entered, and a non-unit counter step.
+import array;
+import string;
+import testkit;
+
+const int WINDOWS = 8;
+
+// regex's mask-build idiom. Its body is what keeps the window loops below rolled: with a
+// one-byte test they unroll whole and there is no exit test left to replace.
+function mask16(u8* at, u8 a, u8 b, u8 d) -> size_t {
+    size_t mask = 0;
+    for 0..16 : k {
+        u8 c = at[k];
+        if (c == a || c == b || c == d) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// Where a scan stopped, as a distance from where it began. Out of line, as regex's tail and
+// long scans are: the position itself crosses the call, so it is the recurrence LSR keeps.
+#noinline function stopped(size_t pos, size_t p) -> size_t { return p - pos; }
+
+// The first byte equal to `a` in WINDOWS windows of 16 from `pos`, as a distance from pos,
+// else 16 * WINDOWS. `end` is never reached here; it gives the loop regex's shape.
+#noinline function scan_const(u8* in, size_t pos, size_t end, u8 a) -> size_t {
+    size_t p = pos;
+    for 0..WINDOWS : k {
+        if (p + 16 > end) { return stopped(pos, p) + 1000; }
+        size_t mask = mask16(in +@ p, a, u8(a + 1), u8(a + 2));
+        if (mask != 0) { return stopped(pos, p) + simd_bsf(mask); }
+        p += 16;
+    }
+    return stopped(pos, p);
+}
+
+// The same over `n` windows, `n` unknown here.
+#noinline function scan_n(u8* in, size_t pos, size_t end, int n, u8 a) -> size_t {
+    size_t p = pos;
+    for 0..n : k {
+        if (p + 16 > end) { return stopped(pos, p) + 1000; }
+        size_t mask = mask16(in +@ p, a, u8(a + 1), u8(a + 2));
+        if (mask != 0) { return stopped(pos, p) + simd_bsf(mask); }
+        p += 16;
+    }
+    return stopped(pos, p);
+}
+
+// Two windows per counter step of 2: the counter may step over an odd bound.
+#noinline function scan_step2(u8* in, size_t pos, size_t end, int n, u8 a) -> size_t {
+    size_t p = pos;
+    int k = 0;
+    while (k < n) {
+        if (p + 16 > end) { return stopped(pos, p) + 1000; }
+        size_t mask = mask16(in +@ p, a, u8(a + 1), u8(a + 2));
+        if (mask != 0) { return stopped(pos, p) + simd_bsf(mask); }
+        p += 16;
+        k += 2;
+    }
+    return stopped(pos, p);
+}
+
+function main() -> int {
+    int fails = 0;
+    u8* buf = alloc(256);
+    for 0..256 : i { buf[i] = 1; }
+    size_t top = size_t(1) << 63;
+    size_t end = size_t(0) - 1;
+    size_t[] starts = [size_t(0), size_t(5), top - 64, top - 1, top, size_t(0) - 80];
+    for 0..len(starts) : s {
+        size_t pos = starts[s];
+        u8* in = buf +@ (size_t(0) - pos);      // in[pos + j] is buf[j]
+        string at = `start {pos}`;
+        fails += eq_z(`{at}: 8 windows, no hit`, scan_const(in, pos, end, 9), 128);
+        fails += eq_z(`{at}: n = 8, no hit`, scan_n(in, pos, end, 8, 9), 128);
+        fails += eq_z(`{at}: n = 3, no hit`, scan_n(in, pos, end, 3, 9), 48);
+        fails += eq_z(`{at}: n = 0, not entered`, scan_n(in, pos, end, 0, 9), 0);
+        fails += eq_z(`{at}: n = -3, not entered`, scan_n(in, pos, end, -3, 9), 0);
+        fails += eq_z(`{at}: step 2 to 7`, scan_step2(in, pos, end, 7, 9), 64);
+        buf[100] = 9;
+        fails += eq_z(`{at}: 8 windows, hit at 100`, scan_const(in, pos, end, 9), 100);
+        fails += eq_z(`{at}: n = 8, hit at 100`, scan_n(in, pos, end, 8, 9), 100);
+        buf[100] = 1;
+    }
+    free(buf);
+    return fails;
+}

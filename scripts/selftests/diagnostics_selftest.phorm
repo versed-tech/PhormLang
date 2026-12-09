@@ -1,0 +1,61 @@
+// A compile prints EVERY diagnostic it produced -- its warnings too when it fails, since a
+// warning often explains the error beside it (an octal `010` read as 8 is a likely cause
+// of a later type error). Checked on what a user sees, the stderr of a child phorm, on
+// the three paths that print: a program that fails, an imported module that fails to
+// parse, and a compile that succeeds.
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function occurrences(string s, string needle) -> int {
+    int n = 0;
+    size_t at = find(s, needle, 0);
+    while (at != NPOS) {
+        ++n;
+        at = find(s, needle, at + len(needle));
+    }
+    return n;
+}
+
+// The octal warning printed exactly once, and before `error` when there is one.
+function check_run(string what, PhormRun run, string error) -> int {
+    int fails = 0;
+    string warning = "'010' is an octal literal with value 8";
+    fails += ok(`{what}: the child ran`, run.ran);
+    fails += eq_i(`{what}: the warning, once`, occurrences(run.err, warning), 1);
+    fails += ok(`{what}: the warning count`, contains(run.err, string("1 warning generated.")));
+    if (error.len() > 0) {
+        fails += ok(`{what}: fails`, run.exitCode != 0);
+        fails += ok(`{what}: the error`, contains(run.err, error));
+        fails += ok(`{what}: in the order they were found`,
+                    find(run.err, warning, 0) < find(run.err, error, 0));
+    } else {
+        fails += eq_i(`{what}: succeeds`, run.exitCode, 0);
+    }
+    if (fails > 0) { print(run.err); }
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += ok("GATE_PHORM_BIN is published by the runner", phorm_bin().len() > 0);
+
+    string[] program = ["-e", "int a = 010; int s = 0; for 0..3: i { s += i; }"];
+    fails += check_run("a program that fails", run_phorm(program),
+                       "Cannot implicitly narrow");
+
+    string dir = scratch_dir("diagnostics_selftest");
+    must(write_text(join(dir, "badmod.phorm"), "export function f() -> int { return 010 }\n"));
+    string mainPath = join(dir, "main.phorm");
+    must(write_text(mainPath, "import badmod;\nfunction main() -> int { return f(); }\n"));
+    string[] module = [mainPath];
+    fails += check_run("a module that fails to parse", run_phorm(module),
+                       "Expected ';', got '}'");
+    must(remove_all(dir));
+
+    string[] success = ["-e", "int a = 010;"];
+    fails += check_run("a compile that succeeds", run_phorm(success), "");
+    return fails;
+}

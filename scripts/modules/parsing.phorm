@@ -1,0 +1,420 @@
+// =============================================================================
+// parsing.phorm — Shared parsing infrastructure
+//
+// Reusable state-machine parsing primitives for building protocol parsers
+// (JSON, HTTP, CSV, etc.). Designed for zero-copy scanning via string_view.
+//
+// Architecture: raw scanning functions (pointer + length → offset) are
+// separated from position tracking. ParseState wrappers call raw + update.
+// This allows future SIMD optimization of raw functions without changing
+// callers (e.g., json.phorm).
+// =============================================================================
+
+import string;
+import result;
+
+// --- Character classification (lookup-table based) ---
+//
+// Flags per byte:
+//   bit 0 (1):  whitespace (space, tab, \n, \r)
+//   bit 1 (2):  decimal digit (0-9)
+//   bit 2 (4):  hex digit (0-9, a-f, A-F)
+//   bit 3 (8):  alpha (a-z, A-Z)
+//   bit 4 (16): JSON structural ({, }, [, ], :, ,)
+
+u8<256> CHAR_FLAGS = #run {
+    u8<256> t;
+
+    // Whitespace (bit 0)
+    t[int(' ')]  = 1;
+    t[int('\t')] = 1;
+    t[int('\n')] = 1;
+    t[int('\r')] = 1;
+
+    // Digits 0-9: digit (2) + hex (4) = 6
+    int i = '0';
+    while (i <= int('9')) {
+        t[i] = 6;
+        ++i;
+    }
+
+    // a-f: hex (4) + alpha (8) = 12
+    i = 'a';
+    while (i <= int('f')) {
+        t[i] = 12;
+        ++i;
+    }
+    // g-z: alpha (8)
+    i = 'g';
+    while (i <= int('z')) {
+        t[i] = 8;
+        ++i;
+    }
+
+    // A-F: hex (4) + alpha (8) = 12
+    i = 'A';
+    while (i <= int('F')) {
+        t[i] = 12;
+        ++i;
+    }
+    // G-Z: alpha (8)
+    i = 'G';
+    while (i <= int('Z')) {
+        t[i] = 8;
+        ++i;
+    }
+
+    // JSON structural characters (bit 4 = 16)
+    t[int('{')] = 16;
+    t[int('}')] = 16;
+    t[int('[')] = 16;
+    t[int(']')] = 16;
+    t[int(':')] = 16;
+    t[int(',')] = 16;
+
+    return t;
+};
+
+// --- Classification functions ---
+
+export function is_ws(char c) -> bool {
+    return (CHAR_FLAGS[int(u8(c))] & u8(1)) != u8(0);
+}
+
+export function is_digit(char c) -> bool {
+    return (CHAR_FLAGS[int(u8(c))] & u8(2)) != u8(0);
+}
+
+export function is_hex(char c) -> bool {
+    return (CHAR_FLAGS[int(u8(c))] & u8(4)) != u8(0);
+}
+
+export function is_alpha(char c) -> bool {
+    return (CHAR_FLAGS[int(u8(c))] & u8(8)) != u8(0);
+}
+
+export function is_alnum(char c) -> bool {
+    return (CHAR_FLAGS[int(u8(c))] & u8(10)) != u8(0);
+}
+
+// C / general identifier class (shared by bindgen and other scanners).
+export function is_ident_start(char c) -> bool {
+    return is_alpha(c) || c == '_';
+}
+
+export function is_ident_continue(char c) -> bool {
+    return is_alnum(c) || c == '_';
+}
+
+export function is_structural(char c) -> bool {
+    return (CHAR_FLAGS[int(u8(c))] & u8(16)) != u8(0);
+}
+
+export function hex_val(char c) -> int {
+    if (c >= '0' && c <= '9') { return int(c) - int('0'); }
+    if (c >= 'a' && c <= 'f') { return int(c) - int('a') + 10; }
+    if (c >= 'A' && c <= 'F') { return int(c) - int('A') + 10; }
+    return -1;
+}
+
+// =============================================================================
+// Raw scanning functions (SIMD-ready)
+//
+// These operate on raw pointer + length, return bytes consumed.
+// No line/col tracking — that's done by _update_pos after the scan.
+// Future SIMD optimization replaces these without changing callers.
+// =============================================================================
+
+// Skip whitespace bytes, return count of bytes skipped
+export function _raw_skip_ws(const char* p, size_t n) -> size_t {
+    const char* s = p;
+    const char* e = p +@ n;
+    while (s !=@ e) {
+        if ((CHAR_FLAGS[int(u8(*s))] & u8(1)) == u8(0)) { return size_t(s -@ p); }
+        ++@s;
+    }
+    return n;
+}
+
+// Skip consecutive bytes matching flag mask, return count skipped
+export function _raw_skip_flag(const char* p, size_t n, u8 mask) -> size_t {
+    const char* s = p;
+    const char* e = p +@ n;
+    while (s !=@ e) {
+        if ((CHAR_FLAGS[int(u8(*s))] & mask) == u8(0)) { return size_t(s -@ p); }
+        ++@s;
+    }
+    return n;
+}
+
+// Find first occurrence of delimiter byte, return offset (or n if not found)
+export function _raw_find_char(const char* p, size_t n, char delim) -> size_t {
+    const char* s = p;
+    const char* e = p +@ n;
+    while (s !=@ e) {
+        if (*s == delim) { return size_t(s -@ p); }
+        ++@s;
+    }
+    return n;
+}
+
+// Find first occurrence of any byte in set, return offset (or n if not found)
+// SIMD-ready: small sets (2-4 chars) map directly to SSE4.2 _mm_cmpestri
+export function _raw_find_any(const char* p, size_t n, const char* set, size_t set_len) -> size_t {
+    const char* s = p;
+    const char* e = p +@ n;
+    while (s !=@ e) {
+        char c = *s;
+        size_t j = 0;
+        while (j < set_len) {
+            if (c == *(set +@ j)) { return size_t(s -@ p); }
+            ++j;
+        }
+        ++@s;
+    }
+    return n;
+}
+
+// Find first occurrence of quote, backslash, or control char (for JSON string scanning)
+// RFC 8259: control characters (U+0000 through U+001F) must be escaped.
+//
+// Backed by the simd_classify_until intrinsic with a hand-designed
+// (lo, hi) table pair. Class bit layout (no cross-product collisions —
+// verified by hand on all 256 input bytes) :
+//   bit 0 = control byte (hi=0 or hi=1 row covers 0x00..0x1F)
+//   bit 1 = '"' (only at hi=2, lo=2 ; lo[2] has bit set + hi[2] has bit set)
+//   bit 2 = '\\' (only at hi=5, lo=C ; same shape)
+// stop_mask = 0x07 (any of bits 0/1/2).
+//
+// SIMD wins on long string bodies (sparse stops — 8 KB body: 0.73 -> ~0.15
+// ns/byte = ~5x). Short bodies (~25 B) regress slightly because the
+// per-call SIMD setup doesn't amortize.
+// CONSTANTS, not functions that build them.
+//
+// Every byte is a literal, so building these per call would cost 28 stores plus two
+// 16-byte zero-fills every time `_raw_find_quote_or_escape` ran. As module data they
+// are materialised once for the program.
+//
+// lo indexes the low nibble, hi the high nibble; the class bit layout is above.
+const u8<16> _QE_LO = [
+    u8(0x01), u8(0x01),
+    u8(0x03),            // 0x01 control + 0x02 quote-candidate
+    u8(0x01), u8(0x01), u8(0x01), u8(0x01), u8(0x01),
+    u8(0x01), u8(0x01), u8(0x01), u8(0x01),
+    u8(0x05),            // 0x01 control + 0x04 backslash-candidate
+    u8(0x01), u8(0x01), u8(0x01) ];
+
+const u8<16> _QE_HI = [
+    u8(0x01),            // control row 0x00..0x0F
+    u8(0x01),            // control row 0x10..0x1F
+    u8(0x02),            // '"' row (only lo=2 has matching bit)
+    u8(0x00), u8(0x00),
+    u8(0x04),            // '\\' row (only lo=C has matching bit)
+    u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00),
+    u8(0x00), u8(0x00), u8(0x00), u8(0x00) ];
+
+export function _raw_find_quote_or_escape(const char* p, size_t n) -> size_t {
+    return simd_classify_until(p, n, begin(_QE_LO), begin(_QE_HI), 0x07);
+}
+
+// Compare n bytes, return true if equal
+export function _raw_match(const char* a, const char* b, size_t n) -> bool {
+    return memcmp(a, b, n) == 0;
+}
+
+// =============================================================================
+// ParseState — tracks position + line/column
+// =============================================================================
+
+export struct ParseState {
+    string_view input;
+    size_t pos;
+    int line;
+    int col;
+};
+
+function ParseState(string_view sv) -> ParseState {
+    ParseState result;
+    result.input = sv;
+    result.line = 1;
+    result.col = 1;
+    return result;
+}
+
+function ParseState(const string s) -> ParseState {
+    ParseState result;
+    result.input = s;
+    result.line = 1;
+    result.col = 1;
+    return result;
+}
+
+function ParseState(char* s) -> ParseState {
+    ParseState result;
+    result.input = s;
+    result.line = 1;
+    result.col = 1;
+    return result;
+}
+
+// --- Position tracking helper ---
+// Count newlines in a region and update line/col accordingly.
+// Called after raw scanning functions advance past bytes.
+export function _update_pos(ParseState* ps, size_t bytes) -> void {
+    const char* p = ps.input.ptr +@ ps.pos;
+    const char* e = p +@ bytes;
+    while (p !=@ e) {
+        if (*p == '\n') {
+            ps.line = ps.line + 1;
+            ps.col = 1;
+        } else {
+            ps.col = ps.col + 1;
+        }
+        ++@p;
+    }
+    ps.pos = ps.pos + bytes;
+}
+
+// --- Core ParseState operations ---
+
+export function at_end(ParseState* ps) -> bool {
+    return ps.pos >= len(ps.input);
+}
+
+export function remaining(ParseState* ps) -> size_t {
+    if (ps.pos >= len(ps.input)) { return 0; }
+    return len(ps.input) - ps.pos;
+}
+
+export function peek(ParseState* ps) -> char {
+    if (ps.pos >= len(ps.input)) { return 0; }
+    return charAt(ps.input, ps.pos);
+}
+
+export function peek_at(ParseState* ps, int offset) -> char {
+    size_t idx = ps.pos + offset;
+    if (idx >= len(ps.input)) { return 0; }
+    return charAt(ps.input, idx);
+}
+
+export function advance(ParseState* ps) -> char {
+    if (ps.pos >= len(ps.input)) { return 0; }
+    char c = charAt(ps.input, ps.pos);
+    ps.pos = ps.pos + 1;
+    if (c == '\n') {
+        ps.line = ps.line + 1;
+        ps.col = 1;
+    } else {
+        ps.col = ps.col + 1;
+    }
+    return c;
+}
+
+// Advance n bytes without returning content (fast bulk skip)
+export function advance_by(ParseState* ps, size_t n) -> void {
+    if (ps.pos + n > len(ps.input)) { n = len(ps.input) - ps.pos; }
+    _update_pos(ps, n);
+}
+
+// --- Scanning primitives (wrappers around raw functions) ---
+
+export function skip_ws(ParseState* ps) -> void {
+    size_t n = _raw_skip_ws(ps.input.ptr +@ ps.pos, remaining(ps));
+    _update_pos(ps, n);
+}
+
+// Scan consecutive chars matching a flag mask, return zero-copy view
+export function scan_flags(ParseState* ps, u8 mask) -> string_view {
+    size_t start = ps.pos;
+    size_t n = _raw_skip_flag(ps.input.ptr +@ ps.pos, remaining(ps), mask);
+    _update_pos(ps, n);
+    return subview(ps.input, start, n);
+}
+
+// Scan consecutive chars matching predicate, return zero-copy view
+export function scan_while(ParseState* ps, function_ptr(char) -> bool pred) -> string_view {
+    size_t start = ps.pos;
+    while (ps.pos < len(ps.input)) {
+        char c = charAt(ps.input, ps.pos);
+        if (!pred(c)) { break; }
+        ps.pos = ps.pos + 1;
+        if (c == '\n') {
+            ps.line = ps.line + 1;
+            ps.col = 1;
+        } else {
+            ps.col = ps.col + 1;
+        }
+    }
+    return subview(ps.input, start, ps.pos - start);
+}
+
+// Scan up to (not including) delimiter, return zero-copy view
+export function scan_until(ParseState* ps, char delim) -> string_view {
+    size_t start = ps.pos;
+    size_t n = _raw_find_char(ps.input.ptr +@ ps.pos, remaining(ps), delim);
+    _update_pos(ps, n);
+    return subview(ps.input, start, n);
+}
+
+// Scan up to (not including) any byte in set, return zero-copy view
+export function scan_until_any(ParseState* ps, char* set, size_t set_len) -> string_view {
+    size_t start = ps.pos;
+    size_t n = _raw_find_any(ps.input.ptr +@ ps.pos, remaining(ps), set, set_len);
+    _update_pos(ps, n);
+    return subview(ps.input, start, n);
+}
+
+// Match exact literal string; advance past it if matched
+export function scan_exact(ParseState* ps, char* expected) -> bool {
+    size_t elen = string.strlen(expected);
+    if (ps.pos + elen > len(ps.input)) { return false; }
+    if (!_raw_match(ps.input.ptr +@ ps.pos, expected, elen)) { return false; }
+    _update_pos(ps, elen);
+    return true;
+}
+
+// Parse a decimal integer at current position
+export function scan_int(ParseState* ps) -> Result<string, int> {
+    if (at_end(ps)) {
+        return Result<string, int>::error(parse_error(ps, "expected digit, got EOF"));
+    }
+    bool negative = false;
+    if (peek(ps) == '-') {
+        negative = true;
+        advance(ps);
+    }
+    if (at_end(ps) || !is_digit(peek(ps))) {
+        return Result<string, int>::error(parse_error(ps, "expected digit"));
+    }
+    int val = 0;
+    while (!at_end(ps) && is_digit(peek(ps))) {
+        val = val * 10 + int(peek(ps)) - int('0');
+        advance(ps);
+    }
+    if (negative) { val = -val; }
+    return Result<string, int>::ok(val);
+}
+
+// Expect and consume a specific character, or error
+export function expect(ParseState* ps, char expected) -> Result<string, bool> {
+    if (at_end(ps)) {
+        return Result<string, bool>::error(parse_error(ps, `expected '{expected}', got EOF`));
+    }
+    char c = peek(ps);
+    if (c != expected) {
+        return Result<string, bool>::error(parse_error(ps, `expected '{expected}', got '{c}'`));
+    }
+    advance(ps);
+    return Result<string, bool>::ok(true);
+}
+
+// --- Error formatting ---
+
+export function parse_error(ParseState* ps, char* msg) -> string {
+    return `{msg} at line {ps.line}, column {ps.col}`;
+}
+
+export function parse_error(ParseState* ps, string msg) -> string {
+    return `{msg} at line {ps.line}, column {ps.col}`;
+}
+// transitive test

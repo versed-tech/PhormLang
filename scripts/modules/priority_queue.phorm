@@ -1,0 +1,126 @@
+// priority_queue.phorm -- a max-heap adaptor over Array<T>.
+//
+// The heap operations live in `algorithm`; this type contributes one thing.
+//
+// WHAT THE ADAPTOR IS FOR: it BINDS THE COMPARATOR to the container. The heap
+// operations take a comparator per call, which means using them directly is a
+// standing obligation to pass the SAME one every time -- push with `<` and pop
+// with `>` and the heap silently stops being a heap, with no diagnostic and no
+// crash, just wrong answers later. Storing it makes that unrepresentable.
+//
+// It is NOT a new data structure: the heap is still the array, and
+// `priority_queue<T>` is `Array<T>` plus a closure. Reach for `make_heap` and
+// friends directly when the comparator is obvious and local; reach for this when
+// the queue outlives the function that built it, which is when the obligation
+// above becomes hard to keep.
+import array;
+import algorithm;
+
+export struct<T> priority_queue {
+    using element_type = T;
+    // Both fields are managed, so the compiler's own field cleanup destroys the
+    // elements, frees the block, and releases the closure environment. This type
+    // needs no destructor of its own, and copying it deep-copies both halves
+    // (a closure has a real copy constructor).
+    Array<T> data;
+    // A CLOSURE rather than a `function_ptr`, because a comparator that captures
+    // is the common case worth supporting -- ordering by a key held elsewhere,
+    // or by a field selected at run time. The cost is an environment allocation
+    // for the default `<` comparator, which captures nothing.
+    closure(T, T) -> bool less;
+};
+
+// --- construction ---
+
+export function<T> priority_queue() -> priority_queue<T> {
+    priority_queue<T> pq;
+    pq.less = closure(T a, T b) -> bool { return a < b; };
+    return pq;
+}
+
+export function<T> priority_queue(closure(T, T) -> bool cmp) -> priority_queue<T> {
+    priority_queue<T> pq;
+    pq.less = cmp;
+    return pq;
+}
+
+// Adopt an existing array and heapify it in ONE pass. This is the constructor
+// worth having: Floyd's construction is O(n), where pushing the same elements
+// one at a time is O(n log n), so building from a batch is strictly cheaper than
+// filling an empty queue.
+export function<T> priority_queue(Array<T> src) -> priority_queue<T> {
+    priority_queue<T> pq;
+    pq.less = closure(T a, T b) -> bool { return a < b; };
+    pq.data = src;
+    make_heap(pq.data, pq.less);
+    return pq;
+}
+
+export function<T> priority_queue(Array<T> src, closure(T, T) -> bool cmp) -> priority_queue<T> {
+    priority_queue<T> pq;
+    pq.less = cmp;
+    pq.data = src;
+    make_heap(pq.data, pq.less);
+    return pq;
+}
+
+// --- size ---
+
+export function<T> len(const priority_queue<T>* pq) -> size_t {
+    return len(pq.data);
+}
+
+export function<T> empty(const priority_queue<T>* pq) -> bool {
+    return len(pq.data) == 0;
+}
+
+export function<T> capacity(const priority_queue<T>* pq) -> size_t {
+    return capacity(pq.data);
+}
+
+export function<T> reserve(priority_queue<T>* pq, size_t n) -> void {
+    reserve(pq.data, n);
+}
+
+// --- the queue itself ---
+
+// The highest-priority element under the stored comparator. Checked, because
+// reading the top of an empty queue is a bug rather than an edge case.
+export function<T> top(priority_queue<T>* pq) -> T* {
+    if (len(pq.data) == 0) { panic("priority_queue top: queue is empty"); }
+    return begin(pq.data);
+}
+
+// The const half of the pair: a const queue still has a top, it just cannot be
+// written through.
+export function<T> top(const priority_queue<T>* pq) -> const T* {
+    if (len(pq.data) == 0) { panic("priority_queue top: queue is empty"); }
+    return begin(pq.data);
+}
+
+export function<T> push(priority_queue<T>* pq, const T val) -> void {
+    push(pq.data, val);
+    push_heap(pq.data, pq.less);
+}
+
+// Removes the top. Returns void rather than the element, matching `ring_array`
+// and `small_array`: `array`'s value-returning `pop` copies the element out and
+// then has to destroy the slot anyway. Read it with `top()` first.
+export function<T> pop(priority_queue<T>* pq) -> void {
+    if (len(pq.data) == 0) { return; }
+    // pop_heap parks the maximum at the END and re-heapifies the rest, so
+    // removing it is the array's own pop. That split is exactly why `pop_heap`
+    // does not shrink.
+    pop_heap(pq.data, pq.less);
+    pop(pq.data);
+}
+
+export function<T> clear(priority_queue<T>* pq) -> void {
+    clear(pq.data);
+}
+
+// Whether the backing array still satisfies the heap invariant under the stored
+// comparator. For tests and assertions; a correct queue can never return false.
+export function<T> is_valid(const priority_queue<T>* pq) -> bool {
+    return is_heap(pq.data, pq.less);
+}

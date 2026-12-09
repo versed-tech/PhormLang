@@ -1,0 +1,70 @@
+// Self-test: simdjson reads what json reads. Its numbers go through json's own reader, so
+// integers are exact i64 up to the range's ends and past it they are correctly rounded
+// floats, in both parsers alike; documents are compared by their stringified form.
+import json;
+import simdjson;
+import string;
+import testkit;
+
+// simdjson and json agree on `text`, and json's reading stringifies to `want`.
+function same(const string text, const string want) -> int {
+    JsonResult<JsonValue> a = json_parse(text);
+    JsonResult<JsonValue> b = simdjson_parse(text);
+    if (a.tag != JsonResult<JsonValue>::ok) { return ok(`json parses {text}`, false); }
+    if (b.tag != JsonResult<JsonValue>::ok) { return ok(`simdjson parses {text}`, false); }
+    int fails = eq_s(`json reads {text}`, stringify(a.ok), want);
+    return fails + eq_s(`simdjson reads {text} as json does`, stringify(b.ok), stringify(a.ok));
+}
+
+function main() -> int {
+    expect_checks(41);
+    int fails = 0;
+    fails += same("[1, -2, 0]", "[1,-2,0]");
+    fails += same("[3271000000, -2147483649]", "[3271000000,-2147483649]");
+    fails += same("[9223372036854775807, -9223372036854775808]",
+                  "[9223372036854775807,-9223372036854775808]");
+    fails += same("[9007199254740993]", "[9007199254740993]");
+    fails += same("[0.3, 5e-1, 2.5E2, -1.25e-3]", "[0.3,0.5,250,-0.00125]");
+    fails += same("[9223372036854775808]", "[9.223372036854776e+18]");
+    fails += same("[ 7 , 8 ]", "[7,8]");
+    // A container holding one number has no structural between its brackets; it was read
+    // as empty, so `[5]` came back `[]`.
+    fails += same("[5]", "[5]");
+    fails += same("[ ]", "[]");
+    fails += same("{\"k\": 5}", "{\"k\":5}");
+    fails += same("{ }", "{}");
+    fails += ok("an object holding a bare number is refused",
+                simdjson_parse("{ 5 }").tag == JsonResult<JsonValue>::error);
+    fails += same("[true, false, null, \"s\"]", "[true,false,null,\"s\"]");
+    // Escapes are decoded, in values and in keys: they came back as written (`x\ny` with a
+    // backslash, `\u00e9` as six characters).
+    fails += same("[\"x\\ny\", \"\\u00e9\", \"a\\\"b\", \"\\\\\"]", "[\"x\\ny\",\"é\",\"a\\\"b\",\"\\\\\"]");
+    fails += same("{\"k\\u0041\": 1}", "{\"kA\":1}");
+    // What json refuses, refused too: stage 1 indexes structurals only, and the text between them
+    // was not looked at where no value belongs (JSONTestSuite's must-reject files found 23).
+    fails += ok("a value with no comma before it is refused", simdjson_parse("[3[4]]").tag == JsonResult<JsonValue>::error);
+    fails += ok("content after the document is refused",
+                simdjson_parse("[1]]").tag == JsonResult<JsonValue>::error &&
+                simdjson_parse("{\"a\":1} x").tag == JsonResult<JsonValue>::error);
+    fails += ok("a literal with more after it is refused", simdjson_parse("[truex]").tag == JsonResult<JsonValue>::error);
+    fails += ok("a raw control character in a string is refused", simdjson_parse("[\"a\tb\"]").tag == JsonResult<JsonValue>::error);
+    fails += ok("a vertical tab is not whitespace", simdjson_parse("[\u{B}1]").tag == JsonResult<JsonValue>::error);
+    fails += ok("a stray character after a number is refused",
+                simdjson_parse("[12x]").tag == JsonResult<JsonValue>::error);
+    fails += ok("a lone minus is refused",
+                simdjson_parse("[-]").tag == JsonResult<JsonValue>::error);
+    fails += ok("a number past the i64 range is a float", is_float(simdjson_parse("9223372036854775808").ok));
+    fails += ok("the i64 maximum is an integer", is_int(simdjson_parse("9223372036854775807").ok));
+    // json's nesting limit, for json's reason: past it a refusal, not a stack overflow.
+    string at_limit;
+    string past;
+    string open;
+    for 0..JSON_MAX_DEPTH : i { at_limit << "["; }
+    for 0..JSON_MAX_DEPTH : i { at_limit << "]"; }
+    past << "[" << at_limit << "]";
+    for 0..100000 : i { open << "["; }
+    fails += ok("512 nested arrays parse", simdjson_parse(at_limit).tag == JsonResult<JsonValue>::ok);
+    fails += ok("513 are refused", simdjson_parse(past).tag == JsonResult<JsonValue>::error);
+    fails += ok("100,000 opening brackets are refused", simdjson_parse(open).tag == JsonResult<JsonValue>::error);
+    return fails;
+}

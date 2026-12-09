@@ -1,0 +1,154 @@
+// Scanning kernels -- bench tool input (pure module, no imports).
+//
+// The corpus already has `strfind`, which searches for a multi-byte NEEDLE and
+// counts every occurrence. That makes it a two-level loop that always runs to
+// the end of the haystack. None of the three here do: each one LEAVES THE LOOP
+// on a data-dependent condition, which is a different question for the compiler
+// entirely -- the trip count is not computable, so SCEV has no exit value,
+// unrolling has to keep a per-copy test, and the loop-guard machinery has
+// nothing to prove.
+//
+//   early_exit_scan  first i where a[i] > thr   -- COUNTED loop, early break.
+//                    The bound is known, the exit is not, so the compiler may
+//                    still use the count to bound the trip.
+//   memchr_scalar    first i where b[i] == c    -- same shape at BYTE width.
+//                    Pairs with the above: identical control flow, narrower
+//                    load, so the difference between the two rows is load
+//                    width and nothing else.
+//   strlen_scalar    count to NUL               -- SENTINEL loop, NO bound at
+//                    all. This is the one that separates the group: there is no
+//                    `n` to reason from, so a compiler that leans on the trip
+//                    count everywhere else has to fall back here.
+//
+// THE MATCH IS PLANTED LATE ON PURPOSE. A needle in the first few hundred bytes
+// makes all three exit almost immediately and the kernels measure loop SETUP
+// rather than the loop. The harness plants it in the last 32 bytes and varies
+// which one per outer iteration, so the scan is nearly the full buffer and the
+// answer still changes every trip -- a constant answer would let the whole call
+// be hoisted out of the timing loop.
+//
+// THREE MORE ROWS DO THE OPPOSITE, AND ALSO ON PURPOSE: `strlen_short`, `memchr_short` and
+// `slen_call_short` search inputs of 0 to 15 bytes, thousands of them a call, so they time
+// what the rows above are built to hide -- the way INTO the loop. A compiler that widens
+// these loops pays its setup (an alignment computation, a broadcast, a range check) once a
+// search, and the search is over before the wide body has run twice.
+//
+// Sized to stay in L1: this is a codegen bench, not a cache-miss bench.
+
+// COUNTED loop with a data-dependent break. Returns the first index whose
+// element exceeds `thr`, or `n` when there is none.
+export function early_exit_scan(int* a, int n, int thr, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int want = thr - (t % 8);
+        int hit = n;
+        int i = 0;
+        while (i < n) {
+            if (a[i] > want) { hit = i; break; }
+            ++i;
+        }
+        acc += hit;
+        ++t;
+    }
+    return acc;
+}
+
+// The same control flow one width down. Byte compare, byte load.
+export function memchr_scalar(u8* b, int n, int c, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int want = c + (t % 8);
+        int hit = -1;
+        int i = 0;
+        while (i < n) {
+            if (b[i] == want) { hit = i; break; }
+            ++i;
+        }
+        acc += hit;
+        ++t;
+    }
+    return acc;
+}
+
+// SENTINEL loop: no length is passed, so nothing bounds the trip count. The
+// start offset walks so the answer differs every outer iteration.
+export function strlen_scalar(u8* s, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        u8* p = s +@ (t % 8);
+        int len = 0;
+        while (p[len] != 0) { ++len; }
+        acc += len;
+        ++t;
+    }
+    return acc;
+}
+
+// The sentinel loop over SHORT strings laid end to end: each search starts where the last
+// one's NUL was. The first string is long enough that any of eight start offsets is inside
+// it, which is what changes the answer every outer iteration.
+export function strlen_short(u8* s, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int pos = t % 8;
+        while (pos < n) {
+            u8* p = s +@ pos;
+            int len = 0;
+            while (p[len] != 0) { ++len; }
+            acc += len;
+            pos += len + 1;
+        }
+        ++t;
+    }
+    return acc;
+}
+
+// The counted byte search over short RECORDS of `m` bytes (a runtime length, so the trip is
+// not a constant to unroll): one search a record, a hit somewhere in one record of eight.
+export function memchr_short(u8* b, int n, int m, int c, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int want = c + (t % 8);
+        int rec = 0;
+        while (rec + m <= n) {
+            u8* p = b +@ rec;
+            int hit = -1;
+            int i = 0;
+            while (i < m) {
+                if (p[i] == want) { hit = i; break; }
+                ++i;
+            }
+            acc += hit;
+            rec += m;
+        }
+        ++t;
+    }
+    return acc;
+}
+
+// strlen_short with the search behind a call, as a string helper is used: what the callee
+// saves and restores is paid once a string here, and once a kernel in the row above.
+export #noinline function slen(u8* p) -> int {
+    int len = 0;
+    while (p[len] != 0) { ++len; }
+    return len;
+}
+export function slen_call_short(u8* s, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int pos = t % 8;
+        while (pos < n) {
+            int len = slen(s +@ pos);
+            acc += len;
+            pos += len + 1;
+        }
+        ++t;
+    }
+    return acc;
+}

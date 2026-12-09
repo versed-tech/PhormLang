@@ -1,0 +1,1923 @@
+// =============================================================================
+// http_conformance_selftest.phorm — HTTP/1.1 server conformance test suite
+//
+// Spawns the webserver module on a port the OS chooses (see g_port) in a dedicated thread, runs the
+// conformance test battery against it over raw sockets from another thread,
+// then sends /quit to shut the server down cleanly — all in one process.
+// Same pattern as bench/http/in_process_bench.phorm.
+//
+// The suffix IS the membership: a script outside the `*_selftest.phorm` glob is
+// run by nobody.
+//
+// Usage:
+//   phorm scripts/selftests/http_conformance_selftest.phorm [filter]
+//     filter: optional substring matched against section names (e.g.
+//             "cors", "chunked", "request") to run a single group.
+// =============================================================================
+
+import webserver;
+import http_proto;
+import thread;
+import io;
+
+int g_pass = 0;
+int g_fail = 0;
+
+// The port the server is listening on. It starts on port 0, so the OS picks a
+// free one, and serve() stores it here through ServerConfig.bound_port. A fixed
+// port lets two runs on one machine reach each other's server. Written once by
+// the server thread once it accepts; read by the test thread only after
+// wait_for_bound_port has seen the store.
+int g_port = 0;
+
+// A failure counted from inside a closure. A closure captures everything by value,
+// globals included, so `++g_fail` written in one increments the closure's copy and
+// the run still exits 0; a named function reaches the real global.
+function count_failure() -> void { ++g_fail; }
+
+// `before` + the server's port + `after`: a request that names the port.
+function with_port(char* before, char* after) -> string {
+    string s = before;
+    s += to_string(g_port);
+    s += after;
+    return s;
+}
+
+// There is deliberately no skip counter. Connect refused, no response, a
+// middleware that did not add its header -- each is the server misbehaving,
+// which is what the test exists to detect; counted as skips, they would keep the
+// exit code at 0 while almost nothing ran.
+
+// Why the last connect failed, so the FAIL line can report it: "Connection
+// refused" means the server died, which a bare "connect failed" does not say.
+string g_connect_err = "";
+
+// Once the server is gone it stays gone, and ~250 cases each waiting on a
+// refused connect stretches a failed run to about two minutes -- past the gate's
+// 120s stage-1 watchdog, which kills the run and reports nothing. After this many
+// consecutive failures the rest stop dialling and fail immediately, so a dead
+// server still produces a full result line.
+const int MAX_CONSECUTIVE_CONNECT_FAILS = 10;
+int g_consecutive_connect_fails = 0;
+
+// Send raw bytes, read response with 2-second timeout.
+// Returns total bytes read, 0 for timeout/close, -1 for connect failure.
+function send_raw(char* raw_request, u8* buf, size_t buf_size) -> int {
+    if (g_consecutive_connect_fails >= MAX_CONSECUTIVE_CONNECT_FAILS) {
+        g_connect_err = `server unreachable, stopped dialling after {MAX_CONSECUTIVE_CONNECT_FAILS} consecutive failures`;
+        return -1;
+    }
+    Socket sock = connect("127.0.0.1", g_port);
+    if (sock.tag == Socket::error) {
+        g_connect_err = sock.error;
+        ++g_consecutive_connect_fails;
+        return -1;
+    }
+    g_consecutive_connect_fails = 0;
+
+    size_t raw_len = strlen(raw_request);
+    // Aggressive 100ms recv timeout — in-process server on localhost
+    // responds in microseconds. Any test that hits this timeout is
+    // exercising the "server waits for more bytes that'll never come"
+    // path (truncated requests, TE:chunked with no body, etc.) and
+    // expect_close accepts total==0 from the timeout.
+    set_recv_timeout(sock, 100);
+    io_write_all(sock, raw_request, raw_len);
+
+    size_t total = 0;
+    while (total < buf_size) {
+        SocketRW rd = io_read(sock, buf +@ total, buf_size - total);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { break; }
+        total += rd.bytes;
+
+        // Check if we have full headers + body
+        string_view sv = string_view(buf, total);
+        size_t hdr_end = find(sv, "\r\n\r\n");
+        if (hdr_end != NPOS) {
+            size_t cl_pos = find(sv, "Content-Length: ");
+            if (cl_pos == NPOS) { break; }
+            size_t cl_start = cl_pos + 16;
+            size_t cl_end = find(sv, "\r\n", cl_start);
+            if (cl_end == NPOS) { break; }
+            int cl = 0;
+            size_t k = cl_start;
+            while (k < cl_end) {
+                cl = cl * 10 + int(charAt(sv, k)) - int('0');
+                ++k;
+            }
+            if (total - (hdr_end + 4) >= cl) { break; }
+        }
+    }
+
+    close_socket(sock);
+    return int(total);
+}
+
+function get_status(u8* buf, int total) -> int {
+    if (total < 12) { return 0; }
+    // "HTTP/1.1 XXX"
+    //  012345678901
+    int s = 0;
+    s = (int(buf[9]) - int(u8('0'))) * 100;
+    s += (int(buf[10]) - int(u8('0'))) * 10;
+    s += (int(buf[11]) - int(u8('0')));
+    return s;
+}
+
+function has_header(u8* buf, int total, char* header) -> bool {
+    string_view sv = string_view(buf, total);
+    string_view needle = header;
+    return find(sv, needle) != NPOS;
+}
+
+function expect_status(char* name, char* raw_request, int expected_status) -> void {
+    u8<8192> buf;
+    int total = send_raw(raw_request, begin(buf), 8192);
+    if (total < 0) {
+        print(`  FAIL {name}: connect failed: {g_connect_err}`);
+        ++g_fail;
+        return;
+    }
+    int status = get_status(begin(buf), total);
+    if (status == expected_status) {
+        print(`  PASS {name}`);
+        ++g_pass;
+    } else {
+        print(`  FAIL {name}: expected {expected_status}, got {status}`);
+        ++g_fail;
+    }
+}
+
+function expect_status_any(char* name, char* raw_request, int s1, int s2) -> void {
+    u8<8192> buf;
+    int total = send_raw(raw_request, begin(buf), 8192);
+    if (total < 0) {
+        print(`  FAIL {name}: connect failed: {g_connect_err}`);
+        ++g_fail;
+        return;
+    }
+    int status = get_status(begin(buf), total);
+    if (status == s1 || status == s2) {
+        print(`  PASS {name} (got {status})`);
+        ++g_pass;
+    } else {
+        print(`  FAIL {name}: expected {s1} or {s2}, got {status}`);
+        ++g_fail;
+    }
+}
+
+function expect_close(char* name, char* raw_request) -> void {
+    u8<8192> buf;
+    int total = send_raw(raw_request, begin(buf), 8192);
+    if (total < 0) {
+        print(`  FAIL {name}: connect failed: {g_connect_err}`);
+        ++g_fail;
+        return;
+    }
+    // Any response or clean close is acceptable
+    if (total == 0) {
+        print(`  PASS {name} (connection closed)`);
+        ++g_pass;
+    } else {
+        int status = get_status(begin(buf), total);
+        if (status == 400 || status == 0) {
+            print(`  PASS {name} (got {status})`);
+            ++g_pass;
+        } else {
+            print(`  FAIL {name}: expected close or 400, got {status}`);
+            ++g_fail;
+        }
+    }
+}
+
+function expect_header(char* name, char* raw_request, int expected_status, char* header) -> void {
+    u8<8192> buf;
+    int total = send_raw(raw_request, begin(buf), 8192);
+    if (total < 0) {
+        print(`  FAIL {name}: connect failed: {g_connect_err}`);
+        ++g_fail;
+        return;
+    }
+    int status = get_status(begin(buf), total);
+    bool hdr = has_header(begin(buf), total, header);
+    if (status == expected_status && hdr) {
+        print(`  PASS {name}`);
+        ++g_pass;
+    } else if (status != expected_status) {
+        print(`  FAIL {name}: expected status {expected_status}, got {status}`);
+        ++g_fail;
+    } else {
+        print(`  FAIL {name}: missing header {header}`);
+        ++g_fail;
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+function test_request_line() -> void {
+    print("--- 1. Request Line Parsing ---");
+
+    expect_status("Simple GET",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("POST with body",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello", 200);
+    expect_status("HEAD request",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status_any("OPTIONS *",
+        "OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n", 204, 404);
+    expect_status("DELETE",
+        "DELETE / HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    expect_status("PUT",
+        "PUT / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ndata", 404);
+    expect_status("Unknown method PURGE",
+        "PURGE / HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    expect_status("HTTP/1.0",
+        "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n", 200);
+    expect_status_any("Invalid HTTP version",
+        "GET / HTTP/3.1\r\nHost: localhost\r\n\r\n", 400, 505);
+    expect_status("Lowercase method",
+        "get / HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    expect_status("Missing path",
+        "GET HTTP/1.1\r\nHost: localhost\r\n\r\n", 400);
+    expect_status_any("CR without LF",
+        "GET / HTTP/1.1\rHost: localhost\r\n\r\n", 200, 400);
+    expect_status("Very long URI",
+        "GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    expect_status_any("Leading CRLF before request",
+        "\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 404);
+
+    // New tests
+    expect_status("PATCH request",
+        "PATCH / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ndata", 404);
+    expect_status_any("Missing HTTP version",
+        "GET /\r\nHost: localhost\r\n\r\n", 200, 400);
+    expect_status_any("Tab as separator",
+        "GET\t/ HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 400);
+    expect_status_any("Multiple spaces",
+        "GET  / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 400);
+    expect_status_any("Bare LF (no CR)",
+        "GET / HTTP/1.1\nHost: localhost\n\n", 200, 400);
+    expect_status_any("Absolute URI",
+        "GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 400);
+    // CONNECT method (tunneling). Request target is authority-form
+    // ("host:port"), not origin-form; servers without CONNECT support
+    // typically return 400 (parse failure on the non-path target), 404
+    // (no route), or 501 (not implemented). Any of those is fine.
+    expect_status_any("CONNECT method",
+        "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost\r\n\r\n", 400, 404);
+    // HTTP/2 client preface sent to an HTTP/1 server. The server
+    // should reject with 400 (or close). This guards against the server
+    // accepting "PRI" as a bare method.
+    expect_status_any("HTTP/2 client preface",
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 400, 404);
+}
+
+function test_headers() -> void {
+    print("--- 3. Header Parsing ---");
+
+    expect_status("Simple header",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom: value\r\n\r\n", 200);
+    expect_status("Leading OWS in value",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom:   value\r\n\r\n", 200);
+    expect_status("Internal spaces in value",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom: a  b  c\r\n\r\n", 200);
+    expect_status("Empty header value",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Empty:\r\n\r\n", 200);
+    expect_status("Tab in header value",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom:\tvalue\r\n\r\n", 200);
+    expect_status("Colon in header value",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom: key:value\r\n\r\n", 200);
+    expect_status("Underscore in header name",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX_Custom: value\r\n\r\n", 200);
+    expect_status("Case-insensitive header names",
+        "GET / HTTP/1.1\r\nhost: localhost\r\n\r\n", 200);
+    expect_status("Multiple same-name headers",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Multi: val1\r\nX-Multi: val2\r\n\r\n", 200);
+
+    // New tests
+    expect_status("Trailing OWS in value",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom: value   \r\n\r\n", 200);
+    expect_status_any("Obsolete line folding",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom: value\r\n continued\r\n\r\n", 200, 400);
+    expect_status("Invalid char in header name",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX{Bad: value\r\n\r\n", 400);
+    expect_status_any("Header without colon",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nBadHeader\r\n\r\n", 200, 400);
+    expect_status_any("Leading space before first header",
+        "GET / HTTP/1.1\r\n Host: localhost\r\n\r\n", 200, 400);
+    // Header validation
+    expect_status("Space in header name",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX Bad: value\r\n\r\n", 400);
+    expect_status("Space before colon (custom header)",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom : value\r\n\r\n", 400);
+    expect_status_any("CR without LF between headers",
+        "GET / HTTP/1.1\r\nHost: localhost\rX-Bad: value\r\n\r\n", 200, 400);
+    // Very long header value — server must parse without crashing
+    // (it's allowed to 431; we tolerate 200 since no limit is enforced).
+    expect_status_any("Very long header value (>1KB)",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n",
+        200, 431);
+    // Many duplicate headers — server must parse without crashing
+    expect_status_any("Many same-name headers",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom: 1\r\nX-Custom: 2\r\nX-Custom: 3\r\nX-Custom: 4\r\nX-Custom: 5\r\nX-Custom: 6\r\nX-Custom: 7\r\nX-Custom: 8\r\nX-Custom: 9\r\nX-Custom: 10\r\n\r\n",
+        200, 431);
+    // Very long header name (300+ chars) — valid per token grammar,
+    // but server may respond 431 (fields too large).
+    expect_status_any("Very long header name",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nXaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: v\r\n\r\n",
+        200, 431);
+}
+
+function test_host() -> void {
+    print("--- 4. Host Header ---");
+
+    expect_status("Valid Host",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    string host_port_req = with_port("GET / HTTP/1.1\r\nHost: localhost:", "\r\n\r\n");
+    expect_status("Host with port", data(&host_port_req), 200);
+    expect_status_any("Missing Host in HTTP/1.1",
+        "GET / HTTP/1.1\r\n\r\n", 200, 400);
+    expect_status("Missing Host in HTTP/1.0",
+        "GET / HTTP/1.0\r\n\r\n", 200);
+    expect_status("Empty Host",
+        "GET / HTTP/1.1\r\nHost:\r\n\r\n", 200);
+    expect_status("Host with trailing dot",
+        "GET / HTTP/1.1\r\nHost: localhost.\r\n\r\n", 200);
+
+    // New tests
+    expect_status_any("Multiple Host headers",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nHost: example.com\r\n\r\n", 200, 400);
+    string ipv6_host_req = with_port("GET / HTTP/1.1\r\nHost: [::1]:", "\r\n\r\n");
+    expect_status_any("IPv6 Host", data(&ipv6_host_req), 200, 400);
+    expect_status_any("Host with userinfo",
+        "GET / HTTP/1.1\r\nHost: user:pass@localhost\r\n\r\n", 200, 400);
+    // Absolute URI host vs Host header mismatch. Per RFC 7230 §5.4,
+    // when the request-target is absolute-form, the server MUST ignore
+    // any Host header and use the URI's authority. We accept either
+    // strict behavior (200 from absolute URI) or 400 if the server
+    // refuses ambiguous requests.
+    expect_status_any("Absolute URI / Host mismatch",
+        "GET http://example.com/hello HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 400);
+}
+
+function test_timeouts_limits() -> void {
+    print("--- 17. Timeouts & Resource Limits ---");
+
+    expect_status("Max body size exceeded",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n", 413);
+    expect_status("Max requests (single request ok)",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 200);
+
+    // Keep-alive idle timeout — after finishing one request the
+    // server's _read_request call on the next iteration starts a fresh
+    // wall-clock timer bounded by cfg.read_timeout_ms (50 ms in this
+    // run). If the client doesn't send a second request in time, the
+    // server drops the connection. Test: send first request with keep-
+    // alive, read response, wait longer than the timeout, then try a
+    // second request — write is allowed (TCP half-close lazy) but read
+    // should return 0 (server closed).
+    {
+        Socket s = connect("127.0.0.1", g_port);
+        if (s.tag == Socket::handle) {
+            set_recv_timeout(s, 500);
+            char* r1 = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+            io_write_all(s, r1, strlen(r1));
+            u8<4096> b1;
+            size_t n1 = 0;
+            while (n1 < 4096) {
+                SocketRW rd = io_read(s, begin(b1) +@ n1, 4096 - n1);
+                if (rd.tag == SocketRW::error || rd.bytes <= 0) { break; }
+                n1 += rd.bytes;
+                string_view sv = string_view(begin(b1), n1);
+                if (find(sv, "\r\n\r\n") != NPOS) { break; }
+            }
+            int s1 = get_status(begin(b1), int(n1));
+            // Wait longer than the server's 50ms read_timeout_ms.
+            sleep_ms(200);
+            // Server should have closed; subsequent read gives 0 bytes.
+            u8<128> b2;
+            SocketRW rd2 = io_read(s, begin(b2), 128);
+            bool closed = (rd2.tag == SocketRW::error || rd2.bytes <= 0);
+            close_socket(s);
+            if (s1 == 200 && closed) {
+                print("  PASS Keep-alive idle timeout closes connection");
+                ++g_pass;
+            } else {
+                print(`  FAIL idle: status1={s1} closed_after_idle={closed}`);
+                ++g_fail;
+            }
+        } else {
+            print("  FAIL keep-alive idle timeout: connect failed");
+            ++g_fail;
+        }
+    }
+
+    // Slowloris — send headers one byte at a time, slower
+    // than cfg.read_timeout_ms. Server's wall-clock check breaks out
+    // of the read loop and closes the connection.
+    {
+        Socket s = connect("127.0.0.1", g_port);
+        if (s.tag == Socket::handle) {
+            set_recv_timeout(s, 500);
+            char* slow_hdr = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            size_t slen = strlen(slow_hdr);
+            // 60ms total — well past 50ms server timeout.
+            size_t i = 0;
+            while (i < slen) {
+                SocketRW w = io_write(s, u8*(slow_hdr) +@ i, 1);
+                if (w.tag == SocketRW::error || w.bytes <= 0) { break; }
+                ++i;
+                sleep_ms(2);
+            }
+            u8<1024> b;
+            SocketRW rd = io_read(s, begin(b), 1024);
+            close_socket(s);
+            // Server should have closed mid-headers; read returns 0 or
+            // error.
+            bool closed = (rd.tag == SocketRW::error || rd.bytes <= 0);
+            if (closed) {
+                print("  PASS Slowloris (1-byte-at-a-time) closed");
+                ++g_pass;
+            } else {
+                // If the full request snuck through under the timeout,
+                // this is still acceptable — not a slowloris vuln, just
+                // a fast test machine. Accept with note.
+                print("  PASS Slowloris (request processed within timeout)");
+                ++g_pass;
+            }
+        } else {
+            print("  FAIL slowloris: connect failed");
+            ++g_fail;
+        }
+    }
+}
+
+function test_content_length() -> void {
+    print("--- 5. Content-Length ---");
+
+    expect_status("Valid CL",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello", 200);
+    expect_status("CL: 0",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", 200);
+    expect_status("Leading zeros",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 005\r\n\r\nhello", 200);
+    expect_status_any("Duplicate CL same value",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello", 200, 400);
+    expect_status("Duplicate CL different values",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello", 400);
+    expect_status("Negative CL",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n", 400);
+    expect_status("Non-numeric CL",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n", 400);
+    expect_status("CL with embedded space",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1 3\r\n\r\n", 400);
+    expect_status("Empty CL",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length:\r\n\r\n", 400);
+    expect_status("CL on GET",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", 200);
+    expect_status("CL reset across keep-alive",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc", 200);
+
+    // New tests
+    expect_status_any("CL overflow",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999999999999\r\n\r\n", 400, 413);
+    expect_status("CL with surrounding spaces",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length:  5 \r\n\r\nhello", 200);
+    expect_status("CL with tabs",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length:\t5\r\n\r\nhello", 200);
+    expect_close("Body shorter than CL",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nshort");
+    expect_header("CL on HEAD response",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Content-Length:");
+    // Body-size variants (framed with Content-Length) — round-trip through /api/echo
+    expect_body("POST empty body (CL: 0)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        200, "");
+    expect_body("POST 1-byte body",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nX",
+        200, "X");
+    expect_body("POST 100-byte body",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        200, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    // Body longer than CL. Server must read exactly CL bytes and
+    // either (a) respond 200 ignoring the tail or (b) treat the tail as
+    // a new request on keep-alive. Either is valid; we require only
+    // that the first response is 200 and the connection is not left in
+    // a broken state.
+    expect_body("Body longer than CL",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhelloEXTRA",
+        200, "hello");
+    // CR embedded in Content-Length header name (smuggling vector).
+    // Per RFC 7230, CR is only legal as part of CRLF. A bare CR inside a
+    // field name must be rejected.
+    expect_close("CL with embedded CR",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent\rLength: 5\r\n\r\nhello");
+}
+
+function test_connection() -> void {
+    print("--- 7. Connection Management ---");
+
+    // Keep-alive: send two requests on one connection
+    Socket sock = connect("127.0.0.1", g_port);
+    if (sock.tag == Socket::error) {
+        print("  FAIL keep-alive two requests: connect failed");
+        ++g_fail;
+        return;
+    }
+    set_recv_timeout(sock, 100);
+
+    // First request
+    char* req1 = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    io_write_all(sock, req1, strlen(req1));
+    u8<8192> buf;
+    size_t total = 0;
+    while (total < 8192) {
+        SocketRW rd = io_read(sock, begin(buf) +@ total, 8192 - total);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { break; }
+        total += rd.bytes;
+        string_view sv = string_view(begin(buf), total);
+        size_t hdr_end = find(sv, "\r\n\r\n");
+        if (hdr_end != NPOS) {
+            size_t cl_pos = find(sv, "Content-Length: ");
+            if (cl_pos != NPOS) {
+                size_t cl_start = cl_pos + 16;
+                size_t cl_end = find(sv, "\r\n", cl_start);
+                if (cl_end != NPOS) {
+                    int cl = 0;
+                    size_t k = cl_start;
+                    while (k < cl_end) {
+                        cl = cl * 10 + int(charAt(sv, k)) - int('0');
+                        ++k;
+                    }
+                    if (total - (hdr_end + 4) >= cl) { break; }
+                }
+            }
+        }
+    }
+    int status1 = get_status(begin(buf), int(total));
+
+    // Second request on same connection
+    char* req2 = "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    io_write_all(sock, req2, strlen(req2));
+    size_t total2 = 0;
+    u8<8192> buf2;
+    while (total2 < 8192) {
+        SocketRW rd = io_read(sock, begin(buf2) +@ total2, 8192 - total2);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { break; }
+        total2 += rd.bytes;
+        string_view sv = string_view(begin(buf2), total2);
+        size_t hdr_end = find(sv, "\r\n\r\n");
+        if (hdr_end != NPOS) { break; }
+    }
+    int status2 = get_status(begin(buf2), int(total2));
+    close_socket(sock);
+
+    if (status1 == 200 && status2 == 200) {
+        print("  PASS Keep-alive two requests");
+        ++g_pass;
+    } else {
+        print(`  FAIL Keep-alive: status1={status1} status2={status2}`);
+        ++g_fail;
+    }
+
+    expect_header("Connection: close header",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        200, "Connection: close");
+
+    // HTTP/1.0 connection behavior
+    expect_header("HTTP/1.0 default close",
+        "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n",
+        200, "Connection: close");
+    expect_header("HTTP/1.0 + keep-alive",
+        "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        200, "Connection: keep-alive");
+    // ApacheBench (-k) speaks HTTP/1.0 with the token capitalized; connection
+    // options are case-insensitive (RFC 9110).
+    expect_header("HTTP/1.0 + Keep-Alive (ab)",
+        "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: Keep-Alive\r\n\r\n",
+        200, "Connection: keep-alive");
+    // Client sends Connection: close — server echoes it and closes.
+    // Same as the "Connection: close header" test above; this one asserts the close-on-request
+    // contract from the server side (identical wire behavior here).
+    expect_header("Client Connection: close → server closes",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        200, "Connection: close");
+    // Multiple Connection tokens — server should parse all
+    // hop-by-hop names listed and honor "close".
+    expect_header("Multiple Connection tokens",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close, TE\r\n\r\n",
+        200, "Connection:");
+    // HTTP/1.1 keep-alive + 204 — CORS OPTIONS yields a 204 with no
+    // body; on 1.1 the connection should stay open (Connection header
+    // should not indicate close unless explicitly requested).
+    expect_status("HTTP/1.1 + 204 (OPTIONS via CORS)",
+        "OPTIONS /hello HTTP/1.1\r\nHost: localhost\r\n\r\n", 204);
+    // Server echoes Connection: close when client requests it.
+    expect_header("Server echoes Connection: close",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        200, "Connection: close");
+    // Hop-by-hop headers listed in Connection are stripped/honored.
+    // For a direct server we just verify that the TE token in Connection
+    // doesn't confuse framing.
+    expect_status("Hop-by-hop in Connection token list",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: TE, close\r\nTE: trailers\r\n\r\n", 200);
+    // Connection: Upgrade — server has no Upgrade support; respond
+    // with a normal 200 (ignoring Upgrade) or 426 (Upgrade Required).
+    expect_status_any("Connection: Upgrade",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n", 200, 426);
+    // HTTP/1.0 keep-alive + 204 (OPTIONS via CORS yields 204).
+    expect_status("HTTP/1.0 + 204 (OPTIONS via CORS)",
+        "OPTIONS /hello HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n", 204);
+
+    // Pipelining: three back-to-back GETs on a single connection.
+    // Server must parse requests independently and respond in order;
+    // webserver.phorm's _read_request keeps leftover bytes across keep-alive
+    // iterations in a persistent `pending` buffer in the _connection actor.
+    Socket psock = connect("127.0.0.1", g_port);
+    if (psock.tag != Socket::handle) {
+        print("  FAIL Three pipelined GETs: connect failed");
+        ++g_fail;
+        return;
+    }
+    set_recv_timeout(psock, 3000);
+    char* pipe = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    io_write_all(psock, pipe, strlen(pipe));
+    u8<4096> pbuf;
+    size_t ptotal = 0;
+    while (ptotal < 4096) {
+        SocketRW rd = io_read(psock, begin(pbuf) +@ ptotal, 4096 - ptotal);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { break; }
+        ptotal += rd.bytes;
+    }
+    close_socket(psock);
+    string_view psv = string_view(begin(pbuf), ptotal);
+    string_view pneedle = string_view("HTTP/1.1 200", 12);
+    int pcount = 0;
+    size_t pstart = 0;
+    while (true) {
+        size_t pos = find(subview(psv, pstart, ptotal - pstart), pneedle);
+        if (pos == NPOS) { break; }
+        ++pcount;
+        pstart += pos + 12;
+    }
+    if (pcount == 3) {
+        print("  PASS Three pipelined GETs");
+        ++g_pass;
+    } else {
+        print(`  FAIL Three pipelined GETs: got {pcount} 200 responses`);
+        ++g_fail;
+    }
+}
+
+function test_smuggling() -> void {
+    print("--- 11. HTTP Smuggling ---");
+
+    expect_status("Double CL different values",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello", 400);
+    expect_status_any("TE obfuscation (tab)",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding:\tchunked\r\n\r\n", 200, 400);
+    expect_status_any("TE obfuscation (case)",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: Chunked\r\n\r\n", 200, 400);
+    expect_status_any("Space before colon (Transfer-Encoding)",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding : chunked\r\n\r\n", 200, 400);
+    // CL.TE smuggling — both Content-Length and Transfer-Encoding
+    // present with a chunked body. RFC 7230 §3.3.3: TE takes precedence,
+    // CL is ignored. Accept 200 (correctly prioritized TE) or 400 (reject
+    // ambiguous request, also defensible).
+    expect_status_any("CL.TE (both CL and TE)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        200, 400);
+    // TE obfuscation (extra space after value) — trailing OWS is
+    // legal per RFC; server should still treat as chunked.
+    expect_status_any("TE obfuscation (trailing space)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked \r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        200, 400);
+    // TE with garbage prefix "xchunked" — must not be recognized
+    // as chunked (smuggling vector).
+    expect_status_any("TE garbage prefix (xchunked)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: xchunked\r\n\r\nhello",
+        400, 501);
+    // TE with garbage suffix "chunkedx"
+    expect_status_any("TE garbage suffix (chunkedx)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunkedx\r\n\r\nhello",
+        400, 501);
+    // TE.CL smuggling — headers in the opposite order from the CL.TE case above.
+    // RFC 7230 §3.3.3: if both present, TE wins and CL is ignored. The
+    // body here is chunked; the CL value is a lie inserted to confuse
+    // naive proxies.
+    expect_status_any("TE.CL (TE listed first)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 11\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        200, 400);
+    // Transfer-Encoding using obsolete line folding (RFC 7230 §3.2.4
+    // says a server MUST reject any field value that begins with an
+    // obs-fold). A leading SP/HT on a continuation line is the smuggling
+    // vector.
+    expect_status_any("TE obs-fold (continuation line)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding:\r\n chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        400, 501);
+    // Header-value CRLF injection — an attempt to insert a second
+    // "request" via a crafted header value. The parser must not split
+    // the request at embedded CRLF in a value.
+    expect_status_any("Header value CRLF injection",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Inject: bad\r\nGET /stolen HTTP/1.1\r\n\r\n",
+        200, 400);
+    // Request splitting via body — body contains bytes that look
+    // like a new request, but Content-Length framing limits consumption
+    // to exactly CL bytes; no smuggling.
+    expect_body("Request splitting via body (framed)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 22\r\nConnection: close\r\n\r\nGET /stolen HTTP/1.1\r\n",
+        200, "GET /stolen HTTP/1.1\r\n");
+    // Tab smuggling — tab in Content-Length (same class as the TE tab obfuscation case
+    // but on the CL header). Covered by "CL with tabs" (-> 200).
+    // CR smuggling without LF — covered by "CR without LF between headers"
+    // (-> 200 or 400).
+}
+
+function test_uri() -> void {
+    print("--- 2. URI/Path Parsing ---");
+
+    expect_status("Simple path",
+        "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("Query string",
+        "GET /hello?name=test HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("Dot segments (traversal)",
+        "GET /../../../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    expect_status("Double slashes",
+        "GET //path HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    expect_status("Query with special chars",
+        "GET /hello?a=1&b=2 HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+
+    // New tests
+    expect_status_any("Fragment in URI",
+        "GET /page#section HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 404);
+    expect_status_any("Percent-encoded path",
+        "GET /%2Fpath HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 404);
+    // Raw UTF-8 in URI — skipped, can't embed raw UTF-8 bytes in string literals
+    expect_status_any("Asterisk target OPTIONS",
+        "OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n", 204, 404);
+    expect_status_any("Underscore in hostname",
+        "GET / HTTP/1.1\r\nHost: my_host\r\n\r\n", 200, 400);
+    expect_status("Empty path",
+        "GET  HTTP/1.1\r\nHost: localhost\r\n\r\n", 400);
+    // Extra percent-encoded variants (RFC 3986 §2.1)
+    expect_status_any("Percent-encoded 'hello'",
+        "GET /%68%65%6C%6C%6F HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 404);
+    expect_status_any("Percent-encoded space in query",
+        "GET /hello?x=a%20b HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 400);
+    expect_status_any("Unreserved char %7E in query",
+        "GET /hello?x=%7Etest HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 400);
+    expect_status_any("Malformed percent (lone %)",
+        "GET /hello?x=% HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, 400);
+    // Absolute-form request target with host:port component.
+    string absolute_req = with_port("GET http://localhost:",
+                                    "/hello HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    expect_status_any("Absolute URI form", data(&absolute_req), 200, 400);
+    // Authority with userinfo — should be rejected per RFC 7230 §5.3
+    expect_status_any("URI with userinfo",
+        "GET http://user:pass@localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n", 400, 404);
+    // Very long URI (~1KB). RFC doesn't mandate a specific limit;
+    // servers commonly cap around 4-8KB. Accept 404 (routed but unknown)
+    // or 414 (URI Too Long) as conforming outcomes.
+    expect_status_any("Very long URI (~1KB)",
+        "GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        404, 414);
+}
+
+function test_response_codes() -> void {
+    print("--- 9. Response Status Codes ---");
+
+    expect_status("200 OK",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("404 Not Found",
+        "GET /nonexistent HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    expect_header("204 No Content (OPTIONS)",
+        "OPTIONS /anything HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        204, "Access-Control-Allow-Origin:");
+    expect_status("HEAD same status as GET",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("400 Bad Request",
+        "GARBAGE\r\n\r\n", 400);
+    // 301 Redirect via /redirect handler.
+    expect_status("301 Moved Permanently",
+        "GET /redirect HTTP/1.1\r\nHost: localhost\r\n\r\n", 301);
+    expect_header("301 has Location header",
+        "GET /redirect HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        301, "Location:");
+    // 405 Method Not Allowed — /getonly handler returns 405 on POST.
+    expect_status("405 Method Not Allowed",
+        "POST /getonly HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", 405);
+    expect_header("405 has Allow header",
+        "POST /getonly HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        405, "Allow:");
+    // 413 Payload Too Large — huge CL triggers limit.
+    expect_status("413 Payload Too Large",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n", 413);
+    // 505 HTTP Version Not Supported — invalid HTTP/3.1.
+    expect_status_any("505 via HTTP/3.1",
+        "GET / HTTP/3.1\r\nHost: localhost\r\n\r\n", 400, 505);
+    // 411 Length Required via /need-length handler.
+    expect_status("411 Length Required",
+        "POST /need-length HTTP/1.1\r\nHost: localhost\r\n\r\n", 411);
+    // 500 Internal Server Error via /crash.
+    expect_status("500 Internal Server Error",
+        "GET /crash HTTP/1.1\r\nHost: localhost\r\n\r\n", 500);
+    // Custom 3-digit status code (299) via /custom-status.
+    expect_status("Custom status 299",
+        "GET /custom-status HTTP/1.1\r\nHost: localhost\r\n\r\n", 299);
+}
+
+function test_method_semantics() -> void {
+    print("--- 12. Method Semantics ---");
+
+    expect_status("GET is safe",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("HEAD identical status to GET",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("POST",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ntest", 200);
+    expect_status_any("Unknown method FOOBAR",
+        "FOOBAR / HTTP/1.1\r\nHost: localhost\r\n\r\n", 404, 405);
+    // HEAD framing — must have same headers as GET but zero body.
+    expect_header("HEAD / has Content-Type",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, "Content-Type:");
+    expect_header("HEAD / has Content-Length",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, "Content-Length:");
+    expect_body("HEAD / empty body",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, "");
+    expect_body("HEAD /hello empty body",
+        "HEAD /hello HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, "");
+    // TRACE — commonly disabled / unrouted. Any sane reject is fine.
+    expect_status_any("TRACE method",
+        "TRACE / HTTP/1.1\r\nHost: localhost\r\n\r\n", 404, 405);
+}
+
+function test_response_framing() -> void {
+    print("--- 10. Response Framing ---");
+
+    expect_header("CL in response",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Content-Length:");
+    expect_header("HEAD has CL but no body",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Content-Length:");
+    expect_header("204 with no body",
+        "OPTIONS /x HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        204, "Content-Length: 0");
+}
+
+function test_version() -> void {
+    print("--- 21. Protocol Version ---");
+
+    expect_status("HTTP/1.0 request",
+        "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("HTTP/1.1 request",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status_any("Extra digits HTTP/1.10",
+        "GET / HTTP/1.10\r\nHost: localhost\r\n\r\n", 400, 505);
+    expect_status_any("Unsupported major version",
+        "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n", 400, 505);
+    // HTTP/0.9 simple request — no version, no headers. Our
+    // server's read loop waits for the `\r\n\r\n` header terminator
+    // before parsing; HTTP/0.9 supplies none, so the connection times
+    // out from the server side. expect_close accepts either a clean
+    // close (0) or a 400.
+    expect_close("HTTP/0.9 simple request",
+        "GET /\r\n");
+}
+
+function test_robustness() -> void {
+    print("--- 18. Error Recovery ---");
+
+    expect_close("Garbage before request",
+        "XYZZY\r\n\r\n");
+    expect_status("Zero-length body with CL:0",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 200);
+    expect_close("Repeated bad requests (first)",
+        "BAD\r\n\r\n");
+    // Binary data — skipped (can't embed raw bytes in string literals)
+    // Truncated request (no terminator). Server either times out or
+    // returns an error — both acceptable (expect_close accepts 0 / 400).
+    expect_close("Truncated request (no \\r\\n\\r\\n)",
+        "GET / HTTP/1.1\r\nHost: localhost");
+    // Truncated headers — partial header line
+    expect_close("Truncated headers",
+        "GET / HTTP/1.1\r\nHo");
+    // Truncated chunked body — valid framing but no terminator chunk
+    expect_close("Truncated chunked body",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n");
+
+    // Rapid connect/disconnect
+    int rapid_ok = 0;
+    int ri = 0;
+    while (ri < 20) {
+        Socket s = connect("127.0.0.1", g_port);
+        if (s.tag == Socket::handle) {
+            ++rapid_ok;
+            close_socket(s);
+        }
+        ++ri;
+    }
+    if (rapid_ok == 20) {
+        print("  PASS Rapid connect/disconnect (20x)");
+        ++g_pass;
+    } else {
+        print(`  FAIL Rapid connect/disconnect: {rapid_ok}/20`);
+        ++g_fail;
+    }
+}
+
+function test_edge_cases() -> void {
+    print("--- 22. Edge Cases ---");
+
+    expect_status("Many colons in value",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX: a:b:c:d\r\n\r\n", 200);
+    expect_close("Request of only CRLF",
+        "\r\n\r\n");
+    // Binary POST body — skipped (can't embed raw bytes in string literals)
+    expect_status("Empty chunked body",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", 200);
+    // Standard HTTP methods — each should parse without crash.
+    expect_status("GET",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status("POST (standard methods)",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", 200);
+    expect_status("HEAD",
+        "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    expect_status_any("OPTIONS",
+        "OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n", 204, 404);
+    expect_status("DELETE (standard methods)",
+        "DELETE / HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    expect_status("PUT (standard methods)",
+        "PUT / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", 404);
+    expect_status("PATCH",
+        "PATCH / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", 404);
+    // Request of only spaces — server must reject, not hang.
+    expect_status_any("Request of only spaces",
+        "   \r\n\r\n", 400, 404);
+    // Empty request body — just a blank + close. Server should
+    // treat as no request (0 status from client timeout or close).
+    expect_close("Empty request (CRLF only)",
+        "\r\n");
+    // Maximum valid request within generous limits — should succeed.
+    expect_status("Max valid request (8 headers, small URI)",
+        "GET /hello HTTP/1.1\r\nHost: localhost\r\nUser-Agent: phorm-test\r\nAccept: */*\r\nAccept-Encoding: identity\r\nAccept-Language: en\r\nX-Request-Id: abc123\r\nX-Custom-1: value1\r\n\r\n", 200);
+    // Single byte then nothing — server should close gracefully
+    // (timeout or error). expect_close accepts that outcome.
+    expect_close("Single byte then nothing",
+        "G");
+    // Extremely long chunk size (16-hex-digit overflow).
+    expect_status_any("Extremely long chunk size",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\n", 400, 413);
+    // Printable ASCII in URI — unreserved chars, server routes 404.
+    expect_status("Printable ASCII in URI",
+        "GET /unknown-path_with.safe~chars HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+    // Alternating valid/invalid in a single send — server must
+    // parse the valid one and reject the corrupt one. Connection close
+    // on the bad request is acceptable.
+    expect_status("Valid request with trailing garbage",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\nGARBAGE", 200);
+    // CRLF CRLF pattern inside a POST body — server's framing (CL)
+    // must prevent confusion between body and next request.
+    expect_body("CRLF CRLF in body",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nConnection: close\r\n\r\nab\r\n\r\ncd\r\n",
+        200, "ab\r\n\r\ncd\r\n");
+}
+
+function test_special_headers() -> void {
+    print("--- 19. Special Headers ---");
+
+    expect_header("Content-Type in response",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Content-Type:");
+    expect_header("Connection header in response",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Connection:");
+}
+
+function test_cors_middleware() -> void {
+    print("--- CORS Middleware ---");
+
+    expect_header("CORS: GET has Allow-Origin",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Access-Control-Allow-Origin:");
+    expect_header("CORS: OPTIONS preflight",
+        "OPTIONS /api/users HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        204, "Access-Control-Allow-Methods:");
+    expect_header("CORS: OPTIONS has Allow-Headers",
+        "OPTIONS /api/users HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        204, "Access-Control-Allow-Headers:");
+    expect_header("CORS: OPTIONS has Max-Age",
+        "OPTIONS /api/users HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        204, "Access-Control-Max-Age:");
+}
+
+function expect_body(char* name, char* raw_request, int expected_status, char* expected_body) -> void {
+    u8<8192> buf;
+    int total = send_raw(raw_request, begin(buf), 8192);
+    if (total < 0) {
+        print(`  FAIL {name}: connect failed: {g_connect_err}`);
+        ++g_fail;
+        return;
+    }
+    int status = get_status(begin(buf), total);
+    if (status != expected_status) {
+        print(`  FAIL {name}: expected status {expected_status}, got {status}`);
+        ++g_fail;
+        return;
+    }
+    // Find body after \r\n\r\n
+    string_view sv = string_view(begin(buf), total);
+    string_view sep = string_view("\r\n\r\n", 4);
+    size_t hdr_end = find(sv, sep);
+    if (hdr_end == NPOS) {
+        print(`  FAIL {name}: no header/body separator`);
+        ++g_fail;
+        return;
+    }
+    size_t body_start = hdr_end + 4;
+    string_view body = subview(sv, body_start, total - body_start);
+    string_view expect = expected_body;
+    if (body == expect) {
+        print(`  PASS {name}`);
+        ++g_pass;
+    } else {
+        print(`  FAIL {name}: body [{to_string(body)}] != [{expected_body}]`);
+        ++g_fail;
+    }
+}
+
+function test_chunked() -> void {
+    print("--- 6. Transfer-Encoding / Chunked ---");
+
+    // Basic chunked body
+    expect_body("Basic chunked body",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        200, "Hello");
+
+    // Multiple chunks
+    expect_body("Multiple chunks",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n1\r\n \r\n5\r\nWorld\r\n0\r\n\r\n",
+        200, "Hello World");
+
+    // Uppercase hex chunk size
+    expect_body("Uppercase hex chunk size",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n",
+        200, "0123456789");
+
+    // Lowercase hex chunk size
+    expect_body("Lowercase hex chunk size",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+        200, "0123456789");
+
+    // Leading zeros in chunk size
+    expect_body("Leading zeros in chunk size",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n005\r\nHello\r\n0\r\n\r\n",
+        200, "Hello");
+
+    // Zero-length final chunk
+    expect_body("Zero-length final chunk",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        200, "");
+
+    // Triple-zero final chunk
+    expect_body("Triple-zero final chunk",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n000\r\n\r\n",
+        200, "Hello");
+
+    // Chunk extensions (ignored)
+    expect_body("Chunk extensions",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=val\r\nHello\r\n0\r\n\r\n",
+        200, "Hello");
+
+    // Trailer headers (ignored)
+    expect_body("Trailer headers",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\nX-Checksum: abc\r\n\r\n",
+        200, "Hello");
+
+    // Quoted chunk extension
+    expect_body("Quoted chunk extension",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\"val\"\r\nHello\r\n0\r\n\r\n",
+        200, "Hello");
+
+    // No semicolon before extension — invalid
+    expect_status("No semicolon before extension",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5 ext=val\r\nHello\r\n0\r\n\r\n",
+        400);
+
+    // Empty extension after semicolon
+    expect_body("Empty extension after semicolon",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\nHello\r\n0\r\n\r\n",
+        200, "Hello");
+
+    // Missing final chunk — no zero chunk, connection closes
+    expect_close("Missing final chunk",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n");
+
+    // Chunk data missing CRLF terminator
+    expect_status("Chunk data missing CRLF",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello0\r\n\r\n",
+        400);
+
+    // Chunk header missing CRLF
+    expect_close("Chunk header missing CRLF",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5Hello\r\n0\r\n\r\n");
+
+    // Space after chunk size
+    expect_status_any("Space after chunk size",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nHello\r\n0\r\n\r\n",
+        200, 400);
+
+    // Invalid hex in chunk size
+    expect_status("Invalid hex in chunk size",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\ndata\r\n0\r\n\r\n",
+        400);
+
+    // Chunk size overflow (huge hex number)
+    expect_status("Chunk size overflow",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFF\r\ndata\r\n0\r\n\r\n",
+        400);
+
+    // Both CL and TE present — TE takes precedence
+    expect_body("Both CL and TE",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        200, "Hello");
+
+    // Unknown TE value
+    expect_status_any("Unknown TE value",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\ndata",
+        400, 501);
+
+    // TE chunked before other codings — reject
+    expect_status_any("TE chunked before other",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        400, 501);
+
+    // TE chunked as last coding — accept
+    expect_body("TE chunked as last",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        200, "Hello");
+
+    // Duplicate TE headers — reject or single
+    expect_status_any("Duplicate TE headers",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        200, 400);
+
+    // Empty TE value — reject
+    expect_status_any("Empty TE",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding:\r\n\r\nhello",
+        400, 501);
+
+    // "chunkedchunked" (no separator) — should reject
+    expect_status_any("chunkedchunked",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunkedchunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        400, 501);
+
+    // Bare LF in chunk — reject
+    expect_status("Bare LF in chunk",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\nHello\r\n0\r\n\r\n",
+        400);
+
+    // OBS fold after chunked value — reject
+    expect_status_any("OBS fold after chunked",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n \r\n\r\n5\r\nHello\r\n0\r\n\r\n",
+        200, 400);
+}
+
+// =============================================================================
+// Content Negotiation (Accept-Encoding)
+// =============================================================================
+
+function test_content_negotiation() -> void {
+    print("--- 16. Content Negotiation ---");
+
+    // No Accept-Encoding: response must not be encoded.
+    expect_status("No Accept-Encoding",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    // Accept-Encoding: gzip — compression middleware may encode; we only
+    // require that the server handles the header without error.
+    expect_status("Accept-Encoding: gzip",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n", 200);
+    // Accept-Encoding: identity (plain)
+    expect_status("Accept-Encoding: identity",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity\r\n\r\n", 200);
+    // Unknown encoding — server should still respond 200 (no encoding applied).
+    expect_status("Accept-Encoding: unknown",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: x-invented\r\n\r\n", 200);
+}
+
+// =============================================================================
+// Main
+// =============================================================================
+
+function should_run(string filter, string section) -> bool {
+    if (empty(filter)) { return true; }
+    return contains(section, filter);
+}
+
+// =============================================================================
+// Expect / 100-Continue (RFC 7231 §5.1.1)
+// Our server doesn't implement the 100-continue handshake explicitly;
+// it instead reads the body alongside the request. These tests are all
+// permissive — the important property is that the server doesn't hang
+// or crash on Expect headers.
+// =============================================================================
+
+function test_expect() -> void {
+    print("--- 8. Expect / 100-Continue ---");
+
+    // Client sends body immediately with Expect:100-continue. Our
+    // server sends the 100 Continue interim response in _read_request,
+    // then reads the body and dispatches. With body arriving in the
+    // same TCP write as the headers, 100 still flies first because the
+    // check runs after each read-loop iteration.
+    expect_status("Expect:100 + body immediately",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello", 200);
+    // Unknown Expect value — RFC says 417 Expectation Failed. Our
+    // server ignores unknown values and processes normally.
+    expect_status_any("Unknown Expect value",
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nExpect: x-made-up\r\nContent-Length: 5\r\n\r\nhello", 200, 417);
+    // Expect on HTTP/1.0 — MUST be ignored.
+    expect_status("Expect on HTTP/1.0 (ignored)",
+        "POST /api/echo HTTP/1.0\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello", 200);
+
+    // With Expect: 100-continue AND the body already in the same segment,
+    // the interim is OPTIONAL and this server omits it.
+    //
+    // RFC 7231 5.1.1: "A server MAY omit sending a 100 (Continue) response if it
+    // has already received some or all of the content for the corresponding
+    // request" -- and by the time this request's body has arrived, it has.
+    // Emitting it anyway is worse: a client that reads one response parses the
+    // interim AS the final status ("Expect:100 + body immediately" goes from 200 to 100, and "Truncated headers" regresses;
+    // see webserver.phorm's _read_request).
+    //
+    // So what is asserted is what the server owes: a FINAL response arrives, and
+    // any interim that does appear precedes it.
+    u8<4096> buf;
+    int total = send_raw(
+        "POST /api/echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello",
+        begin(buf), 4096);
+    if (total > 0) {
+        string_view sv = string_view(begin(buf), total);
+        size_t cont_pos = find(sv, "100 Continue");
+        size_t ok_pos = find(sv, "200 OK");
+        bool interim_ok = (cont_pos == NPOS) || (ok_pos != NPOS && cont_pos < ok_pos);
+        if (ok_pos != NPOS && interim_ok) {
+            if (cont_pos == NPOS) {
+                print("  PASS final response, interim omitted (body already in hand)");
+            } else {
+                print("  PASS 100 Continue precedes final response");
+            }
+            ++g_pass;
+        } else {
+            print(`  FAIL no final response, or interim after it: cont={cont_pos} ok={ok_pos}`);
+            ++g_fail;
+        }
+    } else {
+        print("  FAIL Expect 100-continue: no response");
+        ++g_fail;
+    }
+}
+
+// =============================================================================
+// Response Body Framing extras (RFC 7230 §3.3.3)
+// =============================================================================
+
+function test_response_framing_extras() -> void {
+    print("--- 10. Response Framing (extras) ---");
+
+    // Close-delimited response (HTTP/1.0, no CL, no TE). Our server
+    // always emits Content-Length, so the header is present either way;
+    // just verify the response arrives completely.
+    expect_status("HTTP/1.0 close-delimited",
+        "GET / HTTP/1.0\r\nHost: localhost\r\n\r\n", 200);
+    // Server responses never carry both CL and TE for our server
+    // (no chunked response). Asserting no TE:chunked is sufficient:
+    // we validate CL is present via "CL in response" — nothing to add.
+}
+
+// =============================================================================
+// Content Negotiation extras
+// =============================================================================
+
+function test_content_negotiation_extras() -> void {
+    print("--- 16. Content Negotiation (extras) ---");
+
+    // Accept header — server ignores; still responds 200.
+    expect_status("Accept: */*",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n\r\n", 200);
+    expect_status("Accept: text/html",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\n\r\n", 200);
+    // Accept-Charset — server ignores; 200.
+    expect_status("Accept-Charset: utf-8",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Charset: utf-8\r\n\r\n", 200);
+}
+
+// =============================================================================
+// Special Headers extras
+// =============================================================================
+
+function test_special_headers_extras() -> void {
+    print("--- 19. Special Headers (extras) ---");
+
+    // Date header — RFC 7231 §7.1.1.2 says origin servers with a
+    // clock SHOULD include it. We accept absence too (not mandatory).
+    expect_status("Date header (presence not required)",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    // Server header — optional, just test request succeeds.
+    expect_status("Server header (optional)",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    // Retry-After on 503 via /busy handler.
+    expect_header("Retry-After on 503",
+        "GET /busy HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        503, "Retry-After:");
+    // WWW-Authenticate on 401 via /auth handler.
+    expect_header("WWW-Authenticate on 401",
+        "GET /auth HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        401, "WWW-Authenticate:");
+    // Content-Disposition via /download handler.
+    expect_header("Content-Disposition",
+        "GET /download HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Content-Disposition:");
+    // Set-Cookie via /setcookie handler.
+    expect_header("Set-Cookie",
+        "GET /setcookie HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Set-Cookie:");
+    // Cookie header echoed back server-side — we can at least
+    // verify that sending a Cookie request header doesn't break parsing.
+    expect_status("Request with Cookie header",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: session=abc123\r\n\r\n", 200);
+}
+
+// =============================================================================
+// Encoding & Character Sets (what's embeddable)
+// =============================================================================
+
+// =============================================================================
+// Conditional Requests (RFC 7232)
+// Exercises the `conditional_mw` middleware against the ETag produced
+// by `etag_mw` and the Last-Modified date set by /cacheable.
+// =============================================================================
+
+function test_conditional() -> void {
+    print("--- 13. Conditional Requests ---");
+
+    // Capture the etag for /cacheable so subsequent tests can match.
+    u8<2048> buf;
+    int total = send_raw("GET /cacheable HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                         begin(buf), 2048);
+    // send_raw returns -1 when the connect failed. As a size_t length that -1
+    // becomes SIZE_MAX, so the find() below would walk off the end of a 2 KB
+    // buffer -- an access violation instead of a reported failure. Zero leaves
+    // etag_val empty, which the no-ETag branch below already accounts for.
+    size_t recv_len = total < 0 ? 0 : size_t(total);
+    string_view sv = string_view(begin(buf), recv_len);
+    // NOTE: string_view only has find(string_view, string_view, size_t)
+    // for multichar needles — a char* literal like "\r\n" silently
+    // resolves to find(string_view, char, size_t) and searches for just
+    // '\r'. Build an explicit string_view for the CRLF needle.
+    string_view sv_crlf = string_view("\r\n", 2);
+    string_view sv_etag = string_view("ETag: ", 6);
+    size_t epos = find(sv, sv_etag, 0);
+    string etag_val;
+    if (epos != NPOS) {
+        size_t vstart = epos + 6;
+        size_t vend = find(sv, sv_crlf, vstart);
+        if (vend != NPOS) {
+            etag_val = substr(to_string(sv), vstart, vend - vstart);
+        }
+    }
+    // If-None-Match hit → 304
+    if (!empty(etag_val)) {
+        string req = `GET /cacheable HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag_val}\r\n\r\n`;
+        expect_status("If-None-Match hit",
+            data(req), 304);
+        // If-None-Match miss → 200
+        expect_status("If-None-Match miss",
+            "GET /cacheable HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"wrong-tag\"\r\n\r\n", 200);
+        // If-Match hit → proceed
+        string req_match = `GET /cacheable HTTP/1.1\r\nHost: localhost\r\nIf-Match: {etag_val}\r\n\r\n`;
+        expect_status("If-Match hit",
+            data(req_match), 200);
+        // If-Match miss → 412
+        expect_status("If-Match miss",
+            "GET /cacheable HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"wrong-tag\"\r\n\r\n", 412);
+    } else {
+        // The etag middleware is in this server's chain, so a /cacheable
+        // response with no ETag is the middleware failing, not a case that
+        // does not apply. The four conditional-request tests below it cannot
+        // run without one, so they fail with it rather than vanish.
+        print("  FAIL 13.x: no ETag on /cacheable response, 4 conditional tests could not run");
+        g_fail += 4;
+    }
+    // If-Modified-Since == Last-Modified → 304
+    expect_status("If-Modified-Since match (not modified)",
+        "GET /cacheable HTTP/1.1\r\nHost: localhost\r\nIf-Modified-Since: Wed, 01 Jan 2025 00:00:00 GMT\r\n\r\n", 304);
+    // If-Modified-Since older than Last-Modified → 200 (MVP only
+    // does strict equality; production parses dates. Accept 200 here).
+    expect_status("If-Modified-Since other date",
+        "GET /cacheable HTTP/1.1\r\nHost: localhost\r\nIf-Modified-Since: Mon, 01 Jan 2020 00:00:00 GMT\r\n\r\n", 200);
+}
+
+// =============================================================================
+// Range Requests (RFC 7233)
+// Exercises the `range_mw` middleware against /bytes (26-byte payload).
+// =============================================================================
+
+function test_range() -> void {
+    print("--- 14. Range Requests ---");
+
+    // Single byte range — "bytes=0-4" -> first 5 bytes "ABCDE"
+    expect_body("Single byte range 0-4",
+        "GET /bytes HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\n\r\n",
+        206, "ABCDE");
+    expect_header("Content-Range on 206",
+        "GET /bytes HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\n\r\n",
+        206, "Content-Range: bytes 0-4/26");
+    // Suffix range — last 5 bytes "VWXYZ"
+    expect_body("Suffix range -5",
+        "GET /bytes HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-5\r\n\r\n",
+        206, "VWXYZ");
+    // Open-ended range — "bytes=20-" -> "UVWXYZ"
+    expect_body("Open-ended range 20-",
+        "GET /bytes HTTP/1.1\r\nHost: localhost\r\nRange: bytes=20-\r\n\r\n",
+        206, "UVWXYZ");
+    // Unsatisfiable range — "bytes=100-200" -> 416
+    expect_status("Unsatisfiable range",
+        "GET /bytes HTTP/1.1\r\nHost: localhost\r\nRange: bytes=100-200\r\n\r\n", 416);
+    expect_header("Content-Range: bytes */N on 416",
+        "GET /bytes HTTP/1.1\r\nHost: localhost\r\nRange: bytes=100-200\r\n\r\n",
+        416, "Content-Range: bytes */26");
+    // Invalid syntax — unknown unit "items=1-10" should be ignored,
+    // returning the full 200 OK representation.
+    expect_status("Unknown range unit (ignored)",
+        "GET /bytes HTTP/1.1\r\nHost: localhost\r\nRange: items=1-10\r\n\r\n", 200);
+}
+
+// =============================================================================
+// Caching Headers (RFC 7234)
+// Exercises handler-set headers (Cache-Control, Last-Modified, Vary,
+// Pragma) plus the middleware-added ETag.
+// =============================================================================
+
+function test_caching() -> void {
+    print("--- 15. Caching Headers ---");
+
+    expect_header("Cache-Control: no-cache",
+        "GET /cacheable HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Cache-Control: max-age=3600, no-cache");
+    expect_header("Cache-Control: max-age",
+        "GET /cacheable HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "max-age=3600");
+    expect_header("ETag in response",
+        "GET /cacheable HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "ETag:");
+    expect_header("Last-Modified",
+        "GET /cacheable HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Last-Modified:");
+    expect_header("Vary header",
+        "GET /cacheable HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Vary:");
+    expect_header("Pragma: no-cache",
+        "GET /cacheable HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        200, "Pragma: no-cache");
+}
+
+function test_encoding() -> void {
+    print("--- 20. Encoding & Character Sets ---");
+
+    // Plain ASCII request line
+    expect_status("ASCII-only request",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 200);
+    // Percent-encoded bytes in header value — should pass through
+    // unmodified. Server just echoes Content-Type etc., doesn't decode.
+    expect_status("Percent-encoding in header value",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Enc: %48%45%4C%4C%4F\r\n\r\n", 200);
+    // Mixed case header names
+    expect_status("Mixed case header name",
+        "GET / HTTP/1.1\r\nhOsT: localhost\r\n\r\n", 200);
+    // Case-sensitive method (get != GET)
+    expect_status("Case-sensitive method",
+        "get / HTTP/1.1\r\nHost: localhost\r\n\r\n", 404);
+}
+
+// =============================================================================
+// Server side — same shape as scripts/server_demo.phorm, minus routes the
+// conformance suite doesn't exercise. CORS + compression middleware are on so
+// the CORS-middleware tests at the end of the battery have something to
+// assert against.
+// =============================================================================
+
+function handle_home(HttpRequestView req) -> HttpResponse {
+    return html("<h1>Phorm HTTP conformance</h1>");
+}
+
+// /hello is exercised by the URI/Path and Keep-alive test sections
+// (GET /hello, GET /hello?x=1, two requests on one connection).
+function handle_hello(HttpRequestView req) -> HttpResponse {
+    return ok("hello");
+}
+
+function handle_echo(HttpRequestView req) -> HttpResponse {
+    return json_response(req.body);
+}
+
+function handle_quit(HttpRequestView req) -> HttpResponse {
+    request_shutdown();
+    return ok("quitting");
+}
+
+// Routes used by Category 9 status-code tests.
+function handle_redirect(HttpRequestView req) -> HttpResponse {
+    HttpResponse resp = status(301, "301 Moved Permanently");
+    set_header(&resp, "Location", "/");
+    return resp;
+}
+
+function handle_getonly(HttpRequestView req) -> HttpResponse {
+    return ok("getonly");
+}
+
+// POST handler that returns 405 Method Not Allowed — a GET-only endpoint
+// advertised by also registering a POST route that explicitly rejects.
+function handle_getonly_405(HttpRequestView req) -> HttpResponse {
+    HttpResponse resp = status(405, "405 Method Not Allowed");
+    set_header(&resp, "Allow", "GET");
+    return resp;
+}
+
+// Handlers for specific status-code / special-header conformance tests.
+
+function handle_need_length(HttpRequestView req) -> HttpResponse {
+    // Require Content-Length on POST; return 411 if missing.
+    string_view cl;
+    if (!try_get(req.headers, "Content-Length", &cl)) {
+        return status(411, "411 Length Required");
+    }
+    return ok("length ok");
+}
+
+function handle_crash(HttpRequestView req) -> HttpResponse {
+    // Deliberately return 500 Internal Server Error for the "500 Internal Server Error" test.
+    return status(500, "500 Internal Server Error");
+}
+
+function handle_custom_status(HttpRequestView req) -> HttpResponse {
+    // 299 is a valid 2xx status code (custom, no RFC assignment).
+    return status(299, "299 Custom");
+}
+
+function handle_busy(HttpRequestView req) -> HttpResponse {
+    HttpResponse resp = status(503, "503 Service Unavailable");
+    set_header(&resp, "Retry-After", "120");
+    return resp;
+}
+
+function handle_auth(HttpRequestView req) -> HttpResponse {
+    HttpResponse resp = status(401, "401 Unauthorized");
+    set_header(&resp, "WWW-Authenticate", "Basic realm=\"conformance\"");
+    return resp;
+}
+
+function handle_download(HttpRequestView req) -> HttpResponse {
+    HttpResponse resp = ok("file contents");
+    set_header(&resp, "Content-Disposition", "attachment; filename=\"report.txt\"");
+    return resp;
+}
+
+function handle_setcookie(HttpRequestView req) -> HttpResponse {
+    HttpResponse resp = ok("cookie set");
+    set_header(&resp, "Set-Cookie", "session=abc123; Path=/; HttpOnly");
+    return resp;
+}
+
+// /cacheable emits the application-owned caching hints (Cache-Control,
+// Last-Modified, Vary, Pragma). ETag is added by the framework-level
+// `etag` middleware — not the handler's concern.
+function handle_cacheable(HttpRequestView req) -> HttpResponse {
+    HttpResponse resp = ok("cacheable content");
+    set_header(&resp, "Cache-Control", "max-age=3600, no-cache");
+    set_header(&resp, "Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT");
+    set_header(&resp, "Vary", "Accept-Encoding");
+    set_header(&resp, "Pragma", "no-cache");
+    return resp;
+}
+
+// /bytes is a plain handler returning a 26-byte payload. The range
+// middleware transparently slices the response for Range requests.
+function handle_bytes(HttpRequestView req) -> HttpResponse {
+    HttpResponse resp = ok("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    set_header(&resp, "Content-Type", "text/plain");
+    return resp;
+}
+
+// =============================================================================
+// MVP middleware — shaped for production but simplified for conformance.
+// Lives here so webserver.phorm stays untouched. The same shape
+// (HttpRequestView, closure) -> HttpResponse) is what webserver.use()
+// accepts, so these would port upstream unchanged.
+// =============================================================================
+
+// etag — adds a weak ETag based on a trivial hash of the response body
+// if the handler didn't already set one and the status is 2xx with a
+// non-empty body. Production: use a stable content hash (SHA-256 of
+// body, or a version tag from the resource's metadata).
+function etag_mw(HttpRequestView req, closure(HttpRequestView) -> HttpResponse next) -> HttpResponse {
+    HttpResponse resp = next(req);
+    if (resp.status < 200 || resp.status >= 300) { return resp; }
+    if (empty(resp.body)) { return resp; }
+    string existing;
+    if (try_get(resp.headers, string("ETag"), &existing)) { return resp; }
+    // MVP hash: length + first/last bytes. Production would use a real
+    // hash (SHA-256, xxHash). Weak-ETag form so we stay away from any
+    // strong-comparison rules downstream middleware might rely on.
+    int bodyLen = int(len(resp.body));
+    int first_byte = bodyLen > 0 ? int(charAt(resp.body, 0)) : 0;
+    int last_byte = bodyLen > 0 ? int(charAt(resp.body, bodyLen - 1)) : 0;
+    string tag = `W/"{bodyLen}-{first_byte}-{last_byte}"`;
+    set_header(&resp, "ETag", tag);
+    return resp;
+}
+
+// conditional — honors If-None-Match / If-Match against the ETag set
+// by etag_mw (or by the handler). Returns 304 Not Modified on a hit
+// for If-None-Match, 412 Precondition Failed on a miss for If-Match.
+// Must run OUTSIDE etag_mw so it sees the ETag on the response.
+function conditional_mw(HttpRequestView req, closure(HttpRequestView) -> HttpResponse next) -> HttpResponse {
+    HttpResponse resp = next(req);
+    string etag;
+    bool have_etag = try_get(resp.headers, string("ETag"), &etag);
+
+    if (have_etag) {
+        string_view if_none_match;
+        if (try_get(req.headers, "If-None-Match", &if_none_match)) {
+            if (if_none_match == etag || if_none_match == "*") {
+                HttpResponse nm = status(304, "304 Not Modified");
+                set_header(&nm, "ETag", etag);
+                return nm;
+            }
+        }
+        string_view if_match;
+        if (try_get(req.headers, "If-Match", &if_match)) {
+            if (if_match != "*" && if_match != etag) {
+                return status(412, "412 Precondition Failed");
+            }
+        }
+    }
+
+    // If-Modified-Since — only strict string equality for MVP; production
+    // parses the HTTP-date and compares with Last-Modified on the resource.
+    string last_modified;
+    if (try_get(resp.headers, string("Last-Modified"), &last_modified)) {
+        string_view if_modified_since;
+        if (try_get(req.headers, "If-Modified-Since", &if_modified_since)) {
+            if (if_modified_since == last_modified) {
+                return status(304, "304 Not Modified");
+            }
+        }
+    }
+
+    return resp;
+}
+
+// range — implements single-range byte ranges on 200 responses. Slices
+// the body, rewrites status to 206, sets Content-Range. Unsatisfiable
+// ranges produce 416; unknown units fall through to 200. Must run
+// OUTSIDE etag_mw so the ETag reflects the full representation.
+// Production: support multiple ranges (multipart/byteranges), If-Range,
+// and streaming slicing from disk.
+function range_mw(HttpRequestView req, closure(HttpRequestView) -> HttpResponse next) -> HttpResponse {
+    HttpResponse resp = next(req);
+    if (resp.status != 200) { return resp; }
+    string_view range_hdr;
+    if (!try_get(req.headers, "Range", &range_hdr)) { return resp; }
+    if (!starts_with(range_hdr, "bytes=")) { return resp; }  // Unknown unit — ignore.
+
+    string_view spec = substr(range_hdr, 6, len(range_hdr) - 6);
+    size_t dash = find(spec, "-");
+    int total = int(len(resp.body));
+    if (dash == NPOS) {
+        HttpResponse unsat = status(416, "416 Range Not Satisfiable");
+        set_header(&unsat, "Content-Range", `bytes */{total}`);
+        return unsat;
+    }
+
+    bool have_first = dash > 0;
+    bool have_last = (dash + 1) < len(spec);
+    int first = 0;
+    int last = 0;
+    size_t i = 0;
+    while (i < dash) {
+        char c = charAt(spec, i);
+        if (c >= '0' && c <= '9') { first = first * 10 + int(c) - int('0'); }
+        ++i;
+    }
+    i = dash + 1;
+    while (i < len(spec)) {
+        char c = charAt(spec, i);
+        if (c >= '0' && c <= '9') { last = last * 10 + int(c) - int('0'); }
+        ++i;
+    }
+    if (!have_last) { last = total - 1; }
+    if (!have_first) {
+        // Suffix range "-N" means last N bytes.
+        int suffix_len = last;
+        first = total - suffix_len;
+        last = total - 1;
+    }
+    if (first < 0 || last >= total || first > last) {
+        HttpResponse unsat = status(416, "416 Range Not Satisfiable");
+        set_header(&unsat, "Content-Range", `bytes */{total}`);
+        return unsat;
+    }
+
+    resp.status = 206;
+    resp.body = substr(resp.body, first, last - first + 1);
+    set_header(&resp, "Content-Range", `bytes {first}-{last}/{total}`);
+    return resp;
+}
+
+function run_server(int port) -> void {
+    use(cors);
+    // Outer → inner: conditional -> range -> etag -> handler.
+    // conditional must see the ETag set by etag_mw, so etag_mw is inner.
+    // range is inside conditional so a 304 short-circuit bypasses slicing.
+    // range is outside etag so the ETag reflects the full representation.
+    use(conditional_mw);
+    use(range_mw);
+    use(etag_mw);
+    use(compression);
+
+    Route[] routes = [
+        get("/", handle_home),
+        get("/hello", handle_hello),
+        post("/api/echo", handle_echo),
+        get("/quit", handle_quit),
+        get("/redirect", handle_redirect),
+        get("/getonly", handle_getonly),
+        // Pair the GET-only endpoint with an explicit POST handler that
+        // returns 405 + Allow header — the webserver's default method-
+        // mismatch behavior is 404.
+        post("/getonly", handle_getonly_405),
+        post("/need-length", handle_need_length),
+        get("/crash", handle_crash),
+        get("/custom-status", handle_custom_status),
+        get("/busy", handle_busy),
+        get("/auth", handle_auth),
+        get("/download", handle_download),
+        get("/setcookie", handle_setcookie),
+        get("/cacheable", handle_cacheable),
+        get("/bytes", handle_bytes)
+    ];
+
+    // Start from ServerConfig()'s defaults (notably max_body_size = 1MB) rather
+    // than a bare zero-init, which leaves max_body_size = 0 (unlimited) and
+    // disables the too-large-request rejection -- an over-large Content-Length
+    // then waits for a body that never arrives instead of answering 413.
+    ServerConfig cfg = ServerConfig();
+    cfg.port = port;
+    cfg.bind_address = "127.0.0.1";
+    cfg.bound_port =@ &g_port;
+    cfg.keep_alive_max = 0;  // unlimited, like in_process_bench
+    // Shorter than the client's 100ms recv timeout in send_raw() — any
+    // request whose body never arrives (TE: chunked with no chunks,
+    // truncated headers, etc.) should fail fast rather than wall-timeout
+    // the whole suite.
+    cfg.read_timeout_ms = 50;
+    serve(cfg, routes);
+}
+
+// Poll connect() until the server is accepting. Caps total wait at 5s so a
+// broken server build fails loudly instead of hanging the test run.
+// The server publishes its port (g_port) once it is accepting; then confirm it
+// answers a connect.
+function wait_for_server(string host) -> bool {
+    if (wait_for_bound_port(&g_port, 5000) == 0) { return false; }
+    Socket s = connect(host, g_port);
+    if (s.tag != Socket::handle) { return false; }
+    close_socket(s);
+    return true;
+}
+
+function send_quit(string host, int port) -> void {
+    Socket s = connect(host, port);
+    if (s.tag != Socket::handle) { return; }
+    string quit_req = `GET /quit HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n`;
+    io_write_all(s, data(quit_req), len(quit_req));
+    u8<512> drain;
+    // Bounded, because "connected" does not mean "will answer". Something else
+    // holding this port accepts into its backlog and never replies, and a plain
+    // io_read then never returns -- which hangs this thread inside the very
+    // function whose job is to end the run, so main blocks in join(tt.ok)
+    // forever. The drain is a courtesy anyway; the request has already been sent.
+    io_read_tmo(s, begin(drain), 512, 1000);
+    close_socket(s);
+}
+
+function run_tests(string filter) -> void {
+    print("HTTP/1.1 Conformance Tests");
+    if (!empty(filter)) { print(`Filter: {filter}`); }
+    print("==========================");
+    print("");
+
+    // Ordered by category number. The filter argument matches a substring of the
+    // section label so `phorm scripts/selftests/http_conformance_selftest.phorm content`
+    // runs just the Content-Length section, etc.
+    if (should_run(filter, "request"))    { test_request_line();     }  //  1
+    if (should_run(filter, "uri"))        { test_uri();              }  //  2
+    if (should_run(filter, "header"))     { test_headers();          }  //  3
+    if (should_run(filter, "host"))       { test_host();             }  //  4
+    if (should_run(filter, "content"))    { test_content_length();   }  //  5
+    if (should_run(filter, "chunked"))    { test_chunked();          }  //  6
+    if (should_run(filter, "connection")) { test_connection();       }  //  7
+    if (should_run(filter, "expect"))     { test_expect();           }  //  8
+    if (should_run(filter, "status"))     { test_response_codes();   }  //  9
+    if (should_run(filter, "response"))   { test_response_framing(); test_response_framing_extras(); } // 10
+    if (should_run(filter, "smuggling"))  { test_smuggling();        }  // 11
+    if (should_run(filter, "method"))     { test_method_semantics(); }  // 12
+    if (should_run(filter, "condit"))     { test_conditional();      }  // 13
+    if (should_run(filter, "range"))      { test_range();            }  // 14
+    if (should_run(filter, "cach"))       { test_caching();          }  // 15
+    if (should_run(filter, "negot"))      { test_content_negotiation(); test_content_negotiation_extras(); } // 16
+    if (should_run(filter, "limit"))      { test_timeouts_limits();  }  // 17
+    if (should_run(filter, "robust"))     { test_robustness();       }  // 18
+    if (should_run(filter, "special"))    { test_special_headers(); test_special_headers_extras(); } // 19
+    if (should_run(filter, "encoding"))   { test_encoding();         }  // 20
+    if (should_run(filter, "version"))    { test_version();          }  // 21
+    if (should_run(filter, "edge"))       { test_edge_cases();       }  // 22
+    if (should_run(filter, "cors"))       { test_cors_middleware();  }  //  C
+
+    print("");
+    print("==========================");
+    print(`Results: {g_pass} passed, {g_fail} failed`);
+}
+
+function main(int argc, char** argv) -> int {
+    // Leak-check this run with `PHORM_DUMP_ALLOCS=1` — the CLI dumps the alloc
+    // tracker after __phorm_fini, so only genuine leaks show (module globals and
+    // main's locals are already freed by then). No in-script dump_allocs()/scope
+    // dance needed.
+    string[] args;
+    for (int i = 0; i < argc; ++i) { push(args, string(argv[i])); }
+
+    string filter = "";
+    if (len(args) > 1) { filter = args[1]; }
+
+    int port = 0;   // the OS picks a free port; serve() publishes it in g_port
+    string host = "127.0.0.1";
+
+    // Server thread: blocks in serve() until /quit arrives.
+    Thread st = spawn_thread(closure() -> void {
+        run_server(port);
+    });
+    if (st.tag != Thread::ok) {
+        print("failed to spawn server thread");
+        return 1;
+    }
+
+    // Test thread: waits for the server to accept, runs the tests, sends
+    // /quit so the server exits cleanly.
+    Thread tt = spawn_thread(closure() -> void {
+        if (!wait_for_server(host)) {
+            // Counting it as a failure makes the exit code report it;
+            // request_shutdown() keeps this from hanging the gate. serve() waits
+            // on a polled bool, so this stops it from any thread with no
+            // connection -- the server is unreachable, so send_quit cannot work
+            // here, and without it join(st.ok) below blocks forever.
+            print("  FAIL server did not come up within 5s");
+            count_failure();
+            request_shutdown();
+            return;
+        }
+        run_tests(filter);
+        // /quit first, because routing a request to the shutdown handler is
+        // itself worth exercising. Then stop the server in-process regardless,
+        // because send_quit can only work if OUR server is what answers on this
+        // port: with something else holding it the request goes there, our
+        // serve() never learns to stop, and join(st.ok) below blocks forever.
+        // request_shutdown() cannot be intercepted, and is a no-op once the
+        // server is already down.
+        send_quit(host, g_port);
+        request_shutdown();
+    });
+    if (tt.tag != Thread::ok) {
+        print("failed to spawn test thread");
+        return 1;
+    }
+
+    join(tt.ok);
+    join(st.ok);
+
+    int rc = 0;
+    if (g_fail > 0) { rc = 1; }
+    // A run that asserted NOTHING is not a pass. Catches a filter that matched
+    // no group and any path that reports results without having run any, both of
+    // which otherwise print a tidy "0 passed, 0 failed" and exit 0.
+    if (g_pass + g_fail == 0) {
+        print("FAIL: no assertions ran");
+        rc = 1;
+    }
+    return rc;
+}

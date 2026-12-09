@@ -1,0 +1,521 @@
+// drop_temps -- an owned TEMPORARY dies at the end of the FULL EXPRESSION that
+// built it, however that expression is spelled.
+//
+// Every check is an ALLOCATION BALANCE across one call: the live-allocation
+// count before must equal the count after. A leaked temporary produces a clean
+// run -- right answers, no crash, no diagnostic -- and shows up only as a number
+// that grows.
+//
+// Dropping a temporary at the enclosing LEXICAL scope's end is right only when
+// the expression runs exactly as often as the scope does:
+//
+//   - a loop CONDITION re-runs per iteration while the scope ends once, so the
+//     slot is rebuilt N times and freed once (N-1 leaked);
+//   - a loop ADVANCE has the same shape;
+//   - a TERNARY arm does not dominate the scope end, so the drop is refused
+//     outright and the temporary is never freed at all;
+//   - a SHORT-CIRCUIT right-hand side is a region with two exits, not one.
+//
+// The shapes that must KEEP working are each a way a fix can free something
+// still owned: a transfer into a variable, an NRVO'd return, a value read after
+// the branch that made it, and a body-scoped local that must be freed per
+// iteration rather than once. A double free there is louder than a leak: the
+// tracker reports it and the process dies.
+import array;
+import string;
+import result;
+import testkit;
+
+// Longer than the 13-char SSO buffer, so it is a real heap allocation the
+// tracker can see. An SSO string would balance trivially and prove nothing.
+function mk() -> string { return "long enough to be heap allocated"; }
+
+function one(string s) -> size_t { return len(s); }
+
+// --- the leaking shapes -------------------------------------------------
+
+// A for-each's temporary source lives as long as the LOOP, not to the end of the enclosing
+// block, so a buffer of owned elements or a coroutine is measured after the loop, inside the
+// function.
+function two_strings() -> string<2> {
+    string<2> b;
+    b[0] = mk();
+    b[1] = mk();
+    return b;
+}
+coroutine count_up(int n) -> int { int i = 0; while (i < n) { yield i; ++i; } }
+function case_foreach_buffer_source() -> int {
+    u64 before = alloc_live_count();
+    size_t n = 0;
+    for two_strings() : s { n += len(s); }
+    return int(alloc_live_count() - before) * 1000 + int(n);
+}
+function case_foreach_coroutine_source() -> int {
+    u64 before = alloc_live_count();
+    int sum = 0;
+    for count_up(4) : v { sum += v; }
+    return int(alloc_live_count() - before) * 1000 + sum;
+}
+
+// An owning value of register size (an Array's one pointer). A string is carried by address
+// and lives in a slot; this lives in a register, the other path a temporary takes.
+function mk_arr() -> int[] { int[] r; push(r, 1); push(r, 2); return r; }
+
+// The same loop condition with a register-carried temporary: dropped once at the loop
+// statement's end, it would leak every trip but one.
+function case_while_cond_reg() -> int {
+    int i = 0;
+    while (len(mk_arr()) > 0 && i < 5) { ++i; }
+    return i;
+}
+
+// An `if` condition is a full expression of its own: what it builds is gone before either
+// branch runs (as loop conditions, C++ and Rust do it), not at the end of the enclosing
+// block (a string) or of the `if` (a register-carried value).
+function case_if_cond_str() -> int {
+    u64 before = alloc_live_count();
+    int inside = -1;
+    if (len(mk()) > 0) { inside = int(alloc_live_count() - before); }
+    return inside;
+}
+// A condition whose macro DECLARES a variable: `try_get` copies its subject into a local of
+// its block expression, which opens no scope of its own. Removing the condition's scope
+// because it holds no temporary would take the variable with it, and the copy would never
+// be dropped.
+enum Box8 { Full(int[]), Empty };
+function case_if_cond_declares() -> int {
+    Box8 b = Box8::Full(mk_arr());
+    int[] got;
+    int n = 0;
+    if (try_get(b.Full, &got)) { n = int(len(got)); }
+    return n;
+}
+function case_if_cond_reg() -> int {
+    u64 before = alloc_live_count();
+    int inside = -1;
+    if (len(mk_arr()) == 0) { inside = 100; } else { inside = int(alloc_live_count() - before); }
+    return inside;
+}
+
+function case_while_cond() -> int {
+    int i = 0;
+    while (len(mk()) > 0 && i < 5) { ++i; }
+    return i;
+}
+
+function case_until_cond() -> int {
+    int i = 0;
+    until (len(mk()) == 0 || i >= 5) { ++i; }
+    return i;
+}
+
+function case_dowhile_cond() -> int {
+    int i = 0;
+    do { ++i; } while (len(mk()) > 0 && i < 5);
+    return i;
+}
+
+function case_for_cond() -> int {
+    int n = 0;
+    for (int i = 0; i < 5 && len(mk()) > 0; ++i) { ++n; }
+    return n;
+}
+
+// The advance runs once per iteration too, and is a separate emission site from
+// the condition -- a fix that only reaches conditions leaves this one leaking.
+function case_for_advance() -> int {
+    int n = 0;
+    for (int i = 0; i < 5; i += int(len(mk())) / 32) { ++n; }
+    return n;
+}
+
+function case_ternary(bool c) -> size_t {
+    return c ? one(mk()) : one(mk());
+}
+
+// A buffer literal of owned elements in a TERNARY arm, in a loop body: an owned temporary whose
+// zero-init genBufferLiteral put where the literal was built, in the arm, which does not
+// dominate the body scope's end. Drop elaboration refused the drop, and every trip leaked the
+// arm's elements (uge's `json_obj({...})` in a ternary, in a passive bot's loop over requests).
+function joined2(const string<2> parts) -> size_t { return len(parts[0]) + len(parts[1]); }
+function case_buffer_literal_in_ternary_loop(bool c) -> size_t {
+    size_t n = 0;
+    for 0..3 : i {
+        n += c ? joined2([mk(), mk()]) : joined2([mk(), string("x")]);
+    }
+    return n;
+}
+
+function case_and_rhs(bool c) -> bool {
+    return c && len(mk()) > 0;
+}
+
+function case_or_rhs(bool c) -> bool {
+    return c || len(mk()) > 0;
+}
+
+// --- the shapes that must KEEP working ----------------------------------
+
+function case_stmt() -> int {
+    mk();
+    return 0;
+}
+
+// The temporary is TRANSFERRED into `s`, not dropped at the end of the
+// initializer. Freeing it there is a double free, not a leak.
+function case_vardecl() -> size_t {
+    string s = mk();
+    return len(s);
+}
+
+function case_nrvo() -> size_t {
+    string s = mk();
+    return len(s);
+}
+
+// The ternary's own RESULT outlives the arm that produced it. This is the case
+// the arm-local fix must not touch: it is read at the merge.
+function case_ternary_result(bool c) -> size_t {
+    string s = c ? mk() : mk();
+    return len(s);
+}
+
+// A body-scoped local is already dropped per iteration, by the body's own
+// scope. It is here so a change to loop emission cannot quietly move that drop
+// out of the loop.
+function case_loop_body() -> int {
+    int n = 0;
+    for 0..5 : i {
+        string s = mk();
+        n += int(len(s));
+    }
+    return n;
+}
+
+// A temporary inside a nested loop's condition, where the outer loop makes the
+// whole region re-run. One drop per construction still has to hold.
+function case_nested() -> int {
+    int n = 0;
+    for 0..3 : i {
+        int j = 0;
+        while (len(mk()) > 0 && j < 3) { ++j; }
+        n += j;
+    }
+    return n;
+}
+
+// --- a range-for source built from a temporary ------------------------------
+//
+// THE OPPOSITE FAILURE: freed too EARLY. The loop's source binds once to a hidden local,
+// and `mk()` is a temporary inside that binding; dying at the end of the binding would free
+// it before the body reads the views `split` made into it. The full statement is the `for`
+// (reference ch07, Temporary Lifetime), so the temporary must live as long as the loop.
+// The byte sum reads every view; the early return checks the drop still happens on a path
+// that leaves the loop. `numbers()` is the register-carried variant (an `int[]` is one
+// pointer), which takes a different path to its drop than the string's slot.
+function case_foreach_view_source() -> int {
+    int sum = 0;
+    for split(mk(), ' ') : word {
+        for 0..int(len(word)) : i { sum += word[i]; }
+    }
+    return sum;
+}
+
+function case_foreach_view_source_return() -> int {
+    for split(mk(), ' ') : word {
+        if (len(word) == size_t(6)) { return word[0]; }
+    }
+    return -1;
+}
+
+function numbers() -> int[] {
+    int[] xs;
+    for 1..5 : i { xs.push(int(i)); }
+    return xs;
+}
+
+function doubled(int[] xs) -> int[] {
+    int[] out;
+    for xs : x { out.push(x * 2); }
+    return out;
+}
+
+function case_foreach_reg_source() -> int {
+    int sum = 0;
+    for doubled(numbers()) : x { sum += x; }
+    return sum;
+}
+
+function case_foreach_reg_source_return() -> int {
+    for doubled(numbers()) : x {
+        if (x == 4) { return x; }
+    }
+    return -1;
+}
+
+// --- a temporary in a condition whose branch returns, after an inlined call -----
+//
+// `len(local)` inlined first leaves control flow ahead of the temporary, so the `return`'s
+// block lands ABOVE the block defining the temporary in layout order. A drop elaboration
+// scanning in layout order misses IRGen's own drop of the temporary on that path and frees it
+// a second time at the scope exit.
+function three() -> string[] {
+    string[] out;
+    out.push(mk());
+    out.push(mk());
+    out.push(mk());
+    return out;
+}
+
+// Two arguments each built by Array's converting ctor from a buffer literal. A constant makes
+// no temp, so the first argument's owned-slot marker is still there when the second literal's
+// element stores run; taking it as their own would leave the first argument's Array undropped.
+function sum2(int[] a, int[] b) -> int {
+    int t = 0;
+    for a : e { t += *e; }
+    for b : e { t += *e; }
+    return t;
+}
+function case_two_converted_args() -> int { return sum2([1, 2, 3], [4, 5]); }
+
+function case_cond_return_after_inline(size_t want) -> int {
+    u8[] local;
+    for 0..want : i { local.push(u8(0)); }
+    if (local.len() != three().len()) { return 0; }
+    return 1;
+}
+
+// A FIELD read from a call's temporary, assigned (not declared). The member access BORROWS
+// the temporary; a store that took the call's owned slot (`h = mk().h`) would consume the
+// whole struct's slot, whose arrays would then never be freed.
+struct FieldSrc { int[] a; int h; string name; }
+function field_src() -> FieldSrc {
+    FieldSrc f;
+    f.a.push(1);
+    f.h = 5;
+    f.name = "a name long enough to leave SSO";
+    return f;
+}
+function case_field_of_temp() -> int {
+    int h = 0;
+    h = field_src().h;
+    h += field_src().h;
+    return h;
+}
+// A cleanup field taken the same way: deep-copied, while its temporary still dies.
+function case_cleanup_field_of_temp() -> size_t {
+    string s;
+    s = field_src().name;
+    s += field_src().name;
+    return s.len();
+}
+
+// --- harness ------------------------------------------------------------
+
+// Reads the counter on both sides of one call and reports the DELTA. The label
+// is built by the caller before the first read, so the string it allocates
+// cannot land inside the measured window.
+// --- an owned call result used DIRECTLY as an enum payload ------------------
+//
+// A DOUBLE FREE rather than a leak. `Array<T>` is a thin pointer, so a <= 8-byte
+// call return gets no slot and drop elaboration tracks it by its RESULT REGISTER.
+// Moving the value into the enum without telling drop elaboration drops the
+// register's allocation at scope exit while the enum's own destructor frees the
+// same pointer.
+//
+// `via_local` is the control: a named local is not an owned expression, so it
+// takes the CLONE path and the two values really are separate.
+struct Item { int v; };
+using IR = Result<string, Array<Item>>;
+
+function items() -> Item[] {
+    Item[] xs;
+    Item a; a.v = 1; xs.push(a);
+    return xs;
+}
+
+function case_payload_from_call() -> size_t {
+    IR r = IR::ok(items());
+    return r.ok.len();
+}
+
+function case_payload_via_local() -> size_t {
+    Item[] xs = items();
+    IR r = IR::ok(xs);
+    return r.ok.len();
+}
+
+// A backtick literal's string is a temporary of its STATEMENT: gone before the next one runs.
+// Measured inside the function, since a string held to the end of the block balances across
+// the call. Its expansion is a block expression ending in its own local, which must not take
+// the enclosing block's scope.
+function case_interpolation_stmt() -> int {
+    u64 before = alloc_live_count();
+    one(`{mk()} and then some`);
+    u64 after = alloc_live_count();
+    return int(after - before);
+}
+
+// A closure literal passed by value is a temporary of its statement too, not of the
+// enclosing block.
+function apply_k(closure(int) -> int f, int x) -> int { return f(x); }
+function case_closure_stmt() -> int {
+    int k = 5;
+    u64 before = alloc_live_count();
+    int r = apply_k(closure(int x) -> int { return x + k; }, 1);
+    u64 after = alloc_live_count();
+    return int(after - before) * 100 + r;
+}
+
+// ... and one bound to a variable is that variable's, not the statement's.
+function case_interpolation_bound() -> size_t {
+    string s = `{mk()} and then some`;
+    string t = mk();
+    return len(s) + len(t);
+}
+
+function balanced(string label, u64 before, u64 after) -> int {
+    return eq_u64(label, after, before);
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // Warm every case once before measuring. A first call can allocate for
+    // reasons that have nothing to do with the temporary (JIT entry, a module's
+    // lazy state), and that one-time cost would read as a leak.
+    case_while_cond();
+    case_until_cond();
+    case_dowhile_cond();
+    case_for_cond();
+    case_for_advance();
+    case_ternary(true);
+    case_ternary(false);
+    case_and_rhs(true);
+    case_or_rhs(false);
+    case_stmt();
+    case_vardecl();
+    case_nrvo();
+    case_ternary_result(true);
+    case_loop_body();
+    case_nested();
+    case_payload_from_call();
+    case_payload_via_local();
+    case_foreach_view_source();
+    case_foreach_view_source_return();
+    case_foreach_reg_source();
+    case_foreach_reg_source_return();
+    case_field_of_temp();
+    case_cleanup_field_of_temp();
+    case_two_converted_args();
+    case_buffer_literal_in_ternary_loop(true);
+    case_buffer_literal_in_ternary_loop(false);
+
+    u64 bBlT = alloc_live_count(); case_buffer_literal_in_ternary_loop(true);  u64 aBlT = alloc_live_count();
+    u64 bBlF = alloc_live_count(); case_buffer_literal_in_ternary_loop(false); u64 aBlF = alloc_live_count();
+    u64 bF = alloc_live_count(); case_field_of_temp();          u64 aF = alloc_live_count();
+    u64 bG = alloc_live_count(); case_cleanup_field_of_temp();  u64 aG = alloc_live_count();
+    u64 b0 = alloc_live_count(); case_while_cond();     u64 a0 = alloc_live_count();
+    u64 b1 = alloc_live_count(); case_until_cond();     u64 a1 = alloc_live_count();
+    u64 b2 = alloc_live_count(); case_dowhile_cond();   u64 a2 = alloc_live_count();
+    u64 b3 = alloc_live_count(); case_for_cond();       u64 a3 = alloc_live_count();
+    u64 b4 = alloc_live_count(); case_for_advance();    u64 a4 = alloc_live_count();
+    u64 b5 = alloc_live_count(); case_ternary(true);    u64 a5 = alloc_live_count();
+    u64 b6 = alloc_live_count(); case_ternary(false);   u64 a6 = alloc_live_count();
+    u64 b7 = alloc_live_count(); case_and_rhs(true);    u64 a7 = alloc_live_count();
+    u64 b8 = alloc_live_count(); case_or_rhs(false);    u64 a8 = alloc_live_count();
+    u64 b9 = alloc_live_count(); case_stmt();           u64 a9 = alloc_live_count();
+    u64 b10 = alloc_live_count(); case_vardecl();          u64 a10 = alloc_live_count();
+    u64 b11 = alloc_live_count(); case_nrvo();             u64 a11 = alloc_live_count();
+    u64 b12 = alloc_live_count(); case_ternary_result(true); u64 a12 = alloc_live_count();
+    u64 b13 = alloc_live_count(); case_loop_body();        u64 a13 = alloc_live_count();
+    u64 b14 = alloc_live_count(); case_nested();           u64 a14 = alloc_live_count();
+    u64 b15 = alloc_live_count(); case_payload_from_call(); u64 a15 = alloc_live_count();
+    u64 b16 = alloc_live_count(); case_payload_via_local(); u64 a16 = alloc_live_count();
+    u64 b17 = alloc_live_count(); case_foreach_view_source();        u64 a17 = alloc_live_count();
+    u64 b18 = alloc_live_count(); case_foreach_view_source_return(); u64 a18 = alloc_live_count();
+    u64 b19 = alloc_live_count(); case_foreach_reg_source();         u64 a19 = alloc_live_count();
+    u64 b20 = alloc_live_count(); case_foreach_reg_source_return();  u64 a20 = alloc_live_count();
+    u64 b21 = alloc_live_count(); case_cond_return_after_inline(1);  u64 a21 = alloc_live_count();
+    u64 b22 = alloc_live_count(); case_cond_return_after_inline(3);  u64 a22 = alloc_live_count();
+    u64 b23 = alloc_live_count(); case_two_converted_args();         u64 a23 = alloc_live_count();
+
+    fails += balanced("while condition", b0, a0);
+    fails += balanced("until condition", b1, a1);
+    fails += balanced("do-while condition", b2, a2);
+    fails += balanced("for condition", b3, a3);
+    fails += balanced("for advance", b4, a4);
+    fails += balanced("ternary, then-arm", b5, a5);
+    fails += balanced("ternary, else-arm", b6, a6);
+    fails += balanced("&& right-hand side", b7, a7);
+    fails += balanced("|| right-hand side", b8, a8);
+    fails += balanced("expression statement", b9, a9);
+    fails += balanced("transfer into a variable", b10, a10);
+    fails += balanced("NRVO'd return", b11, a11);
+    fails += balanced("ternary result outlives the arm", b12, a12);
+    fails += balanced("loop-body local", b13, a13);
+    fails += balanced("condition inside a nested loop", b14, a14);
+    // A DOUBLE FREE, not a leak: the failure kills the process here rather
+    // than returning an unbalanced count.
+    fails += balanced("enum payload straight from a call", b15, a15);
+    fails += balanced("enum payload through a local", b16, a16);
+    fails += balanced("range-for source over a temporary", b17, a17);
+    fails += balanced("... left by a return", b18, a18);
+    fails += balanced("register-carried range-for source temporary", b19, a19);
+    fails += balanced("... left by a return", b20, a20);
+    // The same double free, on the returning branch.
+    fails += balanced("condition temporary, its branch returning", b21, a21);
+    fails += balanced("... and falling through", b22, a22);
+    fails += balanced("two converted arguments", b23, a23);
+    fails += balanced("a buffer literal in a ternary arm, in a loop: then-arm", bBlT, aBlT);
+    fails += balanced("... else-arm", bBlF, aBlF);
+    fails += eq_z("and its arms' values", case_buffer_literal_in_ternary_loop(true) * 1000 + case_buffer_literal_in_ternary_loop(false), 192 * 1000 + 99);
+
+    // The values are asserted too, so a fix that balances the count by breaking
+    // the program cannot pass. A use-after-free reads freed bytes, and these are
+    // the reads that would see them.
+    fails += eq_i("while condition still terminates", case_while_cond(), 5);
+    fails += eq_z("ternary still returns its arm's value", case_ternary(true), 32);
+    fails += eq_z("transfer still yields the value", case_vardecl(), 32);
+    fails += eq_z("ternary result still readable", case_ternary_result(false), 32);
+    fails += eq_i("loop-body local still counted", case_loop_body(), 160);
+    fails += eq_z("enum payload from a call is readable", case_payload_from_call(), 1);
+    fails += eq_z("and so is one built through a local", case_payload_via_local(), 1);
+    fails += eq_i("range-for views into a temporary read live bytes", case_foreach_view_source(), 2855);
+    fails += eq_i("... and on the early-return path", case_foreach_view_source_return(), 'e');
+    fails += eq_i("range-for over a register-carried temporary's result", case_foreach_reg_source(), 20);
+    fails += eq_i("... and on the early-return path", case_foreach_reg_source_return(), 4);
+    fails += ok("the condition still decides", case_cond_return_after_inline(1) == 0
+                                               && case_cond_return_after_inline(3) == 1);
+    fails += balanced("a field of a call temporary, assigned", bF, aF);
+    fails += balanced("a cleanup field of a call temporary, assigned", bG, aG);
+    fails += eq_i("the field's value", case_field_of_temp(), 10);
+    fails += eq_z("the cleanup field's value", case_cleanup_field_of_temp(), 62);
+
+    case_interpolation_bound();
+    fails += eq_i("an interpolation passed by value dies with its statement", case_interpolation_stmt(), 0);
+    u64 bH = alloc_live_count(); size_t nH = case_interpolation_bound(); u64 aH = alloc_live_count();
+    fails += balanced("an interpolation bound to a variable", bH, aH);
+    fails += eq_z("... and keeps its value", nH, 78);   // 32 + 14, and 32
+    case_closure_stmt();
+    fails += eq_i("a closure literal passed by value dies with its statement (and returns 6)",
+                  case_closure_stmt(), 6);
+    case_while_cond_reg();
+    u64 bR = alloc_live_count(); int nR = case_while_cond_reg(); u64 aR = alloc_live_count();
+    fails += balanced("while condition, register-carried", bR, aR);
+    fails += eq_i("... and the loop ran", nR, 5);
+    fails += eq_i("an if condition's string is gone in the branch", case_if_cond_str(), 0);
+    fails += eq_i("an if condition's register value is gone in the else branch", case_if_cond_reg(), 0);
+    case_if_cond_declares();
+    u64 bD = alloc_live_count(); int nD = case_if_cond_declares(); u64 aD = alloc_live_count();
+    fails += balanced("an if condition whose macro declares a variable", bD, aD);
+    fails += eq_i("... and reads it", nD, 2);
+    case_foreach_buffer_source();
+    case_foreach_coroutine_source();
+    fails += eq_i("a for-each's temporary buffer is gone after the loop (64 chars read)",
+                  case_foreach_buffer_source(), 64);
+    fails += eq_i("a for-each's coroutine is gone after the loop (0+1+2+3)",
+                  case_foreach_coroutine_source(), 6);
+
+    return fails;
+}

@@ -1,0 +1,78 @@
+// Smoke test for per-actor `tid` in streamed Chrome tracing
+// output. Spawns two worker actors, each producing zones;
+// verifies that the resulting JSON has events with non-zero
+// `tid` values (the actor handle) for worker-produced zones
+// and tid=0 for main-produced zones.
+//
+// In `chrome://tracing` or Perfetto this separates main and
+// the worker actors onto distinct timeline rows.
+import profile;
+import fs;
+
+actor worker(int n) receives int {
+    int kick = receive();
+    for 0..n : i {
+        ProfileZone z = string("worker_iter");
+    }
+}
+
+function main() -> int {
+    profile_init_streaming(clone(string("trace/profile_actors.json")));
+
+    {
+        ProfileZone z = string("main_zone");
+    }
+
+    actor<worker>* w1 = spawn(worker, 3);
+    actor<worker>* w2 = spawn(worker, 2);
+    send(w1, 1);
+    send(w2, 1);
+    wait_for_actor(w1, 60000);
+    wait_for_actor(w2, 60000);
+    sleep_ms(100);   // let FinalFlush land
+
+    profile_report();
+    profile_shutdown();
+
+    FsResult<string> content = read_text("trace/profile_actors.json");
+    if (content.tag == FsResult<string>::error) {
+        print(`FAIL: read_text error: {content.error}`);
+        return 1;
+    }
+    string s = content.ok;
+
+    // Count events with tid:0 vs tid:non-zero. Each event in
+    // the JSON ends with `"tid":<value>}`. Scan for `"tid":`
+    // occurrences and inspect the following character.
+    size_t tid0_count = 0;
+    size_t nonzero_count = 0;
+    string needle = "\"tid\":";
+    size_t needle_len = len(needle);
+    for 0..len(s) : i {
+        if (i + needle_len + 1 > len(s)) { continue; }
+        if (substr(s, i, needle_len) != needle) { continue; }
+        // Found `"tid":`. Check the next two chars: `0}` means
+        // tid=0; anything else (digit + more digits) means
+        // non-zero.
+        string after = substr(s, i + needle_len, 2);
+        if (after == string("0}")) {
+            ++tid0_count;
+        } else {
+            ++nonzero_count;
+        }
+    }
+
+    print(`tid0_events={int(tid0_count)} nonzero_tid_events={int(nonzero_count)}`);
+
+    if (tid0_count != 1) {
+        print(`FAIL: expected 1 tid=0 event (main_zone), got {int(tid0_count)}`);
+        return 1;
+    }
+    if (nonzero_count != 5) {
+        print(`FAIL: expected 5 non-zero tid events (worker zones), got {int(nonzero_count)}`);
+        return 1;
+    }
+    print("OK: main_zone has tid=0, worker zones have non-zero tid");
+    print("ALL PASS");
+    return 0;
+}

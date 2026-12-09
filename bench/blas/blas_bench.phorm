@@ -1,0 +1,1767 @@
+// blas_bench.phorm -- the numerics core against OpenBLAS in one process. Driven by
+// blas_bench_driver.phorm, which pins it and runs the rounds; it can also be run alone.
+//
+//   --check   compare every routine that has an OpenBLAS counterpart, over lengths and
+//             strides; exit with the number of mismatches. Reductions agree to their error
+//             bound, not bit for bit: the two libraries sum in different orders. Indices,
+//             copies and scalings agree exactly.
+//   (none)    time each cell: `BENCHRESULT <engine>.<op>.<n> <us>`, the minimum over
+//             samples of the time per call. Engines: phorm, openblas, and `roof`, which
+//             measures the bandwidth this working set gets, the ceiling a bandwidth-bound
+//             routine is judged against. One roof per traffic shape, because writing costs
+//             traffic a read does not: `roof.read1` and `roof.read2` sum one or two u64
+//             arrays (integer adds reassociate, so they vectorize freely), `roof.copy` is
+//             a = x, `roof.triad` STREAM's a = x + 3 y, and `roof.update2` (a += 3 x) and
+//             `roof.update1` the in-place shape of scal and ger: the faster of a = -a and
+//             a += c s (s a block in L1, the same traffic), and roof.read2f the faster of
+//             the integer stream and dsdot's widening loop. Each has a float twin
+//             (`roof.read1f` ...) over float arrays of the same count, which a float
+//             routine is judged against: half the bytes, so another cache level.
+//
+// OpenBLAS runs single-threaded: a kernel here runs on its caller's thread, so that
+// is the comparison.
+//
+// Run (bench/ on the module path for kernel_macro):
+//   PHORM_MODULES_PATH="scripts/modules;bench" PHORM_JIT=1 phorm -O2 bench/blas/blas_bench.phorm
+import std;
+import rng;
+import kernel_macro;
+import blas;
+import blas_testkit;
+import banded;   // the band section's gbmv
+import lu;       // the lu section's getrf / getrs
+import openblas;
+
+struct Cell {
+    i64 n;
+    i64 dim;     // a matrix cell's side (gemv); n is then its element count
+    double* x;
+    double* y;
+    double* a;
+    float* xf;
+    float* yf;
+    float* af;
+    u64* w1;
+    u64* w2;
+    u32* w1f;    // read1f / read2f: the float twins' integer arrays
+    u32* w2f;
+    u64* wd;     // the paced roofs' written array, and its float twin's
+    u32* wdf;
+    double* small;   // SMALL elements, an L1-resident operand (roof.update1's second kernel)
+    float* smallf;
+    double* band;    // the band section: BAND_DIAGS diagonals of n, diagonal-major (banded's)
+    double* bandl;   // the same band in LAPACK's column-major AB, for cblas_dgbmv
+    double* lu;      // the lu section: A's factors (getrs, trsm), dim x dim
+    double* bw;      // the right-hand sides a solve overwrites, copied from x each call
+    float* bwf;
+    i64* piv;        // our 0-based pivots, and LAPACK's 1-based ones for LAPACKE_
+    int* piv32;
+    double* work;    // our routines' workspace, given up front as a caller in a loop would
+    float* workf;
+    i64 lwork;
+    // Keep the timed calls live. Their value depends on how many calls the time-based
+    // warm-up made, so they print as SINK, never CHECKSUM: ab compares CHECKSUMs exactly.
+    double sink;
+    u64 isink;
+}
+
+const i64 SMALL = 256;
+
+// One function a cell: `phorm.<op>` and `openblas.<op>` each time one call.
+function phorm_ddot(Cell* c) -> void { c.sink += ddot(c.n, c.x, 1, c.y, 1); }
+function openblas_ddot(Cell* c) -> void { c.sink += cblas_ddot(int(c.n), c.x, 1, c.y, 1); }
+function phorm_sdot(Cell* c) -> void { c.sink += double(sdot(c.n, c.xf, 1, c.yf, 1)); }
+function openblas_sdot(Cell* c) -> void { c.sink += double(cblas_sdot(int(c.n), c.xf, 1, c.yf, 1)); }
+function phorm_dsdot(Cell* c) -> void { c.sink += dsdot(c.n, c.xf, 1, c.yf, 1); }
+function openblas_dsdot(Cell* c) -> void { c.sink += cblas_dsdot(int(c.n), c.xf, 1, c.yf, 1); }
+function phorm_dnrm2(Cell* c) -> void { c.sink += dnrm2(c.n, c.x, 1); }
+function openblas_dnrm2(Cell* c) -> void { c.sink += cblas_dnrm2(int(c.n), c.x, 1); }
+function phorm_snrm2(Cell* c) -> void { c.sink += double(snrm2(c.n, c.xf, 1)); }
+function openblas_snrm2(Cell* c) -> void { c.sink += double(cblas_snrm2(int(c.n), c.xf, 1)); }
+function phorm_dasum(Cell* c) -> void { c.sink += dasum(c.n, c.x, 1); }
+function openblas_dasum(Cell* c) -> void { c.sink += cblas_dasum(int(c.n), c.x, 1); }
+function phorm_sasum(Cell* c) -> void { c.sink += double(sasum(c.n, c.xf, 1)); }
+function openblas_sasum(Cell* c) -> void { c.sink += double(cblas_sasum(int(c.n), c.xf, 1)); }
+function phorm_dsum(Cell* c) -> void { c.sink += dsum(c.n, c.x, 1); }
+function openblas_dsum(Cell* c) -> void { c.sink += cblas_dsum(int(c.n), c.x, 1); }
+function phorm_ssum(Cell* c) -> void { c.sink += double(ssum(c.n, c.xf, 1)); }
+function openblas_ssum(Cell* c) -> void { c.sink += double(cblas_ssum(int(c.n), c.xf, 1)); }
+function phorm_idamax(Cell* c) -> void { c.isink += u64(idamax(c.n, c.x, 1)); }
+function openblas_idamax(Cell* c) -> void { c.isink += u64(cblas_idamax(int(c.n), c.x, 1)); }
+function phorm_isamax(Cell* c) -> void { c.isink += u64(isamax(c.n, c.xf, 1)); }
+function openblas_isamax(Cell* c) -> void { c.isink += u64(cblas_isamax(int(c.n), c.xf, 1)); }
+function phorm_dmax(Cell* c) -> void { c.sink += dmax(c.n, c.x, 1); }
+function openblas_dmax(Cell* c) -> void { const int n = int(c.n); const int one = 1; c.sink += dmax_(&n, c.x, &one); }
+function phorm_smax(Cell* c) -> void { c.sink += double(smax(c.n, c.xf, 1)); }
+function openblas_smax(Cell* c) -> void { const int n = int(c.n); const int one = 1; c.sink += double(smax_(&n, c.xf, &one)); }
+// The writers alternate the sign of alpha so repeated calls keep the values bounded.
+function phorm_daxpy(Cell* c) -> void { daxpy(c.n, 1.0e-3, c.x, 1, c.a, 1); }
+function openblas_daxpy(Cell* c) -> void { cblas_daxpy(int(c.n), 1.0e-3, c.x, 1, c.a, 1); }
+function phorm_saxpy(Cell* c) -> void { saxpy(c.n, float(1.0e-3), c.xf, 1, c.af, 1); }
+function openblas_saxpy(Cell* c) -> void { cblas_saxpy(int(c.n), float(1.0e-3), c.xf, 1, c.af, 1); }
+// alpha = -1: OpenBLAS returns at once for alpha == 1, and -1 keeps repeated calls bounded.
+function phorm_dscal(Cell* c) -> void { dscal(c.n, -1.0, c.a, 1); }
+function openblas_dscal(Cell* c) -> void { cblas_dscal(int(c.n), -1.0, c.a, 1); }
+function phorm_sscal(Cell* c) -> void { sscal(c.n, float(-1.0), c.af, 1); }
+function openblas_sscal(Cell* c) -> void { cblas_sscal(int(c.n), float(-1.0), c.af, 1); }
+function phorm_dcopy(Cell* c) -> void { dcopy(c.n, c.x, 1, c.a, 1); }
+function openblas_dcopy(Cell* c) -> void { cblas_dcopy(int(c.n), c.x, 1, c.a, 1); }
+function phorm_scopy(Cell* c) -> void { scopy(c.n, c.xf, 1, c.af, 1); }
+function openblas_scopy(Cell* c) -> void { cblas_scopy(int(c.n), c.xf, 1, c.af, 1); }
+function phorm_dvmul(Cell* c) -> void { dvmul(c.n, c.x, 1, c.y, 1, c.a, 1); }
+function phorm_svmul(Cell* c) -> void { svmul(c.n, c.xf, 1, c.yf, 1, c.af, 1); }
+function phorm_dsnrm2(Cell* c) -> void { c.sink += dsnrm2(c.n, c.xf, 1); }
+function phorm_dsasum(Cell* c) -> void { c.sink += dsasum(c.n, c.xf, 1); }
+function phorm_dssum(Cell* c) -> void { c.sink += dssum(c.n, c.xf, 1); }
+
+// ---- plain loops ------------------------------------------------------------------------
+// Each routine as written from its definition: one accumulator, the natural loop order, unit
+// stride, no lane buffers and no #asm. What the vectorizer makes of the obvious code, timed in
+// the same cell as the shipped kernel (`plain.<op>` beside `phorm.<op>`). A reduction kept in
+// one accumulator cannot be reordered (the order is the program's), so it stays a chain of
+// dependent adds; a loop with no carried value is the vectorizer's to pack. Pointer parameters
+// and #noinline, as a library routine is called: the shipped kernels see their operands the
+// same way. gemm comes in two orders: `dgemm` the dot-product definition (i, j, k),
+// `dgemm_ikj` the row update.
+#noinline function<T> textbook_dot(i64 n, const T* x, const T* y) -> T {
+    T s;
+    for 0..n : i { s += x[i] * y[i]; }
+    return s;
+}
+#noinline function<T> textbook_asum(i64 n, const T* x) -> T {
+    T s;
+    for 0..n : i { s += fabs(x[i]); }
+    return s;
+}
+#noinline function<T> textbook_sum(i64 n, const T* x) -> T {
+    T s;
+    for 0..n : i { s += x[i]; }
+    return s;
+}
+#noinline function<T> textbook_iamax(i64 n, const T* x) -> i64 {
+    i64 best = 0;
+    T m = fabs(x[0]);
+    for 1..n : i {
+        const T v = fabs(x[i]);
+        if (v > m) {
+            m = v;
+            best = i;
+        }
+    }
+    return best;
+}
+#noinline function<T> textbook_axpy(i64 n, T alpha, const T* x, T* y) -> void {
+    for 0..n : i { y[i] += alpha * x[i]; }
+}
+#noinline function<T> textbook_scal(i64 n, T alpha, T* x) -> void {
+    for 0..n : i { x[i] *= alpha; }
+}
+#noinline function<T> textbook_copy(i64 n, const T* x, T* y) -> void {
+    for 0..n : i { y[i] = x[i]; }
+}
+#noinline function<T> textbook_vmul(i64 n, const T* x, const T* y, T* z) -> void {
+    for 0..n : i { z[i] = x[i] * y[i]; }
+}
+// Row-major d x d: y = A x (a dot per row), y = A^T x (a row update per row of A), A += alpha x y^T.
+#noinline function<T> textbook_gemv_n(i64 d, const T* a, const T* x, T* y) -> void {
+    for 0..d : i {
+        T s;
+        for 0..d : j { s += a[i * d + j] * x[j]; }
+        y[i] = s;
+    }
+}
+#noinline function<T> textbook_gemv_t(i64 d, const T* a, const T* x, T* y) -> void {
+    for 0..d : j { y[j] = T(0.0); }
+    for 0..d : i {
+        const T xi = x[i];
+        for 0..d : j { y[j] += a[i * d + j] * xi; }
+    }
+}
+#noinline function<T> textbook_ger(i64 d, T alpha, const T* x, const T* y, T* a) -> void {
+    for 0..d : i {
+        const T xi = alpha * x[i];
+        for 0..d : j { a[i * d + j] += xi * y[j]; }
+    }
+}
+// Row-major d x d, C = A B: the definition, and the row-update order.
+#noinline function<T> textbook_gemm(i64 d, const T* a, const T* b, T* c) -> void {
+    for 0..d : i {
+        for 0..d : j {
+            T s;
+            for 0..d : k { s += a[i * d + k] * b[k * d + j]; }
+            c[i * d + j] = s;
+        }
+    }
+}
+#noinline function<T> textbook_gemm_ikj(i64 d, const T* a, const T* b, T* c) -> void {
+    for 0..d : i {
+        for 0..d : j { c[i * d + j] = T(0.0); }
+        for 0..d : k {
+            const T aik = a[i * d + k];
+            for 0..d : j { c[i * d + j] += aik * b[k * d + j]; }
+        }
+    }
+}
+
+function plain_ddot(Cell* c) -> void { c.sink += textbook_dot(c.n, c.x, c.y); }
+function plain_sdot(Cell* c) -> void { c.sink += double(textbook_dot(c.n, c.xf, c.yf)); }
+function plain_dasum(Cell* c) -> void { c.sink += textbook_asum(c.n, c.x); }
+function plain_dsum(Cell* c) -> void { c.sink += textbook_sum(c.n, c.x); }
+function plain_idamax(Cell* c) -> void { c.isink += u64(textbook_iamax(c.n, c.x)); }
+function plain_daxpy(Cell* c) -> void { textbook_axpy(c.n, 1.0e-3, c.x, c.a); }
+function plain_saxpy(Cell* c) -> void { textbook_axpy(c.n, float(1.0e-3), c.xf, c.af); }
+function plain_dscal(Cell* c) -> void { textbook_scal(c.n, -1.0, c.a); }
+function plain_dcopy(Cell* c) -> void { textbook_copy(c.n, c.x, c.a); }
+function plain_dvmul(Cell* c) -> void { textbook_vmul(c.n, c.x, c.y, c.a); }
+function plain_dgemv_n(Cell* c) -> void {
+    textbook_gemv_n(c.dim, c.a, c.x, c.y);
+    c.sink += c.y[0];
+}
+function plain_sgemv_n(Cell* c) -> void {
+    textbook_gemv_n(c.dim, c.af, c.xf, c.yf);
+    c.sink += double(c.yf[0]);
+}
+function plain_dgemv_t(Cell* c) -> void {
+    textbook_gemv_t(c.dim, c.a, c.x, c.y);
+    c.sink += c.y[0];
+}
+function plain_sgemv_t(Cell* c) -> void {
+    textbook_gemv_t(c.dim, c.af, c.xf, c.yf);
+    c.sink += double(c.yf[0]);
+}
+function plain_dger(Cell* c) -> void {
+    textbook_ger(c.dim, 1.0e-9, c.x, c.y, c.a);
+    c.sink += c.a[0];
+}
+function plain_dgemm(Cell* c) -> void {
+    textbook_gemm(c.dim, c.a, c.x, c.y);
+    c.sink += c.y[0];
+}
+function plain_dgemm_ikj(Cell* c) -> void {
+    textbook_gemm_ikj(c.dim, c.a, c.x, c.y);
+    c.sink += c.y[0];
+}
+function plain_sgemm_ikj(Cell* c) -> void {
+    textbook_gemm_ikj(c.dim, c.af, c.xf, c.yf);
+    c.sink += double(c.yf[0]);
+}
+// A batch: c.n products of side c.dim, one after another, each a call of the textbook routine.
+function plain_dgemm_batch(Cell* c) -> void {
+    const i64 d = c.dim;
+    for 0..c.n : q { textbook_gemm_ikj(d, c.a +@ q * d * d, c.x +@ q * d * d, c.y +@ q * d * d); }
+    c.sink += c.y[0];
+}
+function plain_sgemm_batch(Cell* c) -> void {
+    const i64 d = c.dim;
+    for 0..c.n : q { textbook_gemm_ikj(d, c.af +@ q * d * d, c.xf +@ q * d * d, c.yf +@ q * d * d); }
+    c.sink += double(c.yf[0]);
+}
+
+function roof_read1(Cell* c) -> void {
+    u64 s = 0;
+    for 0..c.n : i { s += c.w1[i]; }
+    c.isink += s;
+}
+function roof_read2(Cell* c) -> void {
+    u64 s = 0;
+    for 0..c.n : i { s += c.w1[i] + c.w2[i]; }
+    c.isink += s;
+}
+function roof_copy(Cell* c) -> void {
+    for 0..c.n : i { c.a[i] = c.x[i]; }
+}
+function roof_triad(Cell* c) -> void {
+    for 0..c.n : i { c.a[i] = c.x[i] + 3.0 * c.y[i]; }
+}
+// gbmv's traffic with nothing else: the band's five diagonals and x read, y updated in place,
+// one map loop (64 bytes an element), the shape banded's gbmv moves at kl = ku = 2.
+function roof_band5(Cell* c) -> void {
+    const double* a = c.band;
+    const i64 n = c.n;
+    for 0..n : i {
+        c.y[i] = c.y[i] + a[i] + a[n + i] + a[2 * n + i] + a[3 * n + i] + a[4 * n + i] + c.x[i];
+    }
+}
+// In place, as axpy and scal write the array they read: no write-allocate traffic, which
+// the copy and triad roofs (a separate destination) pay.
+function roof_update2(Cell* c) -> void {
+    for 0..c.n : i { c.a[i] = c.a[i] + 3.0 * c.x[i]; }
+}
+function roof_update1(Cell* c) -> void {
+    for 0..c.n : i { c.a[i] = 0.0 - c.a[i]; }
+}
+// The in-place update with an operand in L1 (a block of `small`, ger's and a row-wise axpy's
+// shape): the same traffic as a = -a, and measured 12% faster at L2, so
+// roof.update1 is the faster of the two.
+function roof_update1_l1(Cell* c) -> void {
+    const i64 blocks = c.n / SMALL;
+    for 0..blocks : b {
+        double* p = c.a +@ b * SMALL;
+        for 0..SMALL : j { p[j] = p[j] + 1.0e-12 * c.small[j]; }
+    }
+    for blocks * SMALL..c.n : i { c.a[i] = c.a[i] + 1.0e-12 * c.small[i - blocks * SMALL]; }
+}
+// The same roofs over float arrays of the same element count: a float routine moves half the
+// bytes, so its working set sits a cache level lower than the double one's at the same n.
+function roof_read1f(Cell* c) -> void {
+    u32 s = 0;
+    for 0..c.n : i { s += c.w1f[i]; }
+    c.isink += s;
+}
+function roof_read2f(Cell* c) -> void {
+    u32 s = 0;
+    for 0..c.n : i { s += c.w1f[i] + c.w2f[i]; }
+    c.isink += s;
+}
+// Two float streams widened, multiplied and added (dsdot's loop, the library's own): faster
+// at DRAM under the driver's turbo cap than the integer stream, so
+// roof.read2f is the faster of the two.
+function roof_read2f_fp(Cell* c) -> void { c.sink += dsdot(c.n, c.xf, 1, c.yf, 1); }
+function roof_copyf(Cell* c) -> void {
+    for 0..c.n : i { c.af[i] = c.xf[i]; }
+}
+function roof_triadf(Cell* c) -> void {
+    for 0..c.n : i { c.af[i] = c.xf[i] + float(3.0) * c.yf[i]; }
+}
+function roof_update2f(Cell* c) -> void {
+    for 0..c.n : i { c.af[i] = c.af[i] + float(3.0) * c.xf[i]; }
+}
+function roof_update1f(Cell* c) -> void {
+    for 0..c.n : i { c.af[i] = float(0.0) - c.af[i]; }
+}
+function roof_update1f_l1(Cell* c) -> void {
+    const i64 blocks = c.n / SMALL;
+    for 0..blocks : b {
+        float* p = c.af +@ b * SMALL;
+        for 0..SMALL : j { p[j] = p[j] + float(1.0e-12) * c.smallf[j]; }
+    }
+    for blocks * SMALL..c.n : i { c.af[i] = c.af[i] + float(1.0e-12) * c.smallf[i - blocks * SMALL]; }
+}
+
+// ---- paced roofs ------------------------------------------------------------------------
+// Each roof shape again as a byte kernel whose loads are paced: three independent
+// register-only adds after each one, the traffic unchanged. On a Cougar Cove core, under
+// the turbo cap, a read or in-place update stream that issues its demand misses back to
+// back gets 5-14% less DRAM bandwidth than a paced one; on a Golden Cove it gains nothing,
+// and at L2 pacing only costs. Copy and triad gain on neither, so only the read and
+// in-place update shapes have one. So each roof is the fastest of
+// its kernels and the paced one, on the machine measuring. They work on the integer arrays
+// (w1, w2, wd): integer adds over double data would leave the rows after them NaNs and
+// denormals. The tail past the last 64 bytes is a byte loop.
+u8 g_paced_sink;
+
+function paced_read1(const u8* a, i64 bytes) -> void {
+    const i64 main = bytes - bytes % 64;
+    if (main > 0) {
+        #asm in(rax, a), in(rcx, main), clobber(r8, xmm0, xmm2, xmm3, xmm8, xmm9, xmm10, xmm12)
+        {
+            XOR r8, r8;
+            VPXOR xmm0, xmm0, xmm0;
+            paced_read1_loop:
+            VMOVDQU ymm2, [rax + r8 + 0];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VPADDD ymm0, ymm0, ymm2;
+            VMOVDQU ymm2, [rax + r8 + 32];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VPADDD ymm0, ymm0, ymm2;
+            ADD r8, 64;
+            CMP r8, rcx;
+            JL paced_read1_loop;
+            VZEROUPPER;
+        }
+    }
+    u8 acc = 0;
+    for main..bytes : i { acc += a[i]; }
+    g_paced_sink += acc;
+}
+
+function paced_read2(const u8* a, const u8* b, i64 bytes) -> void {
+    const i64 main = bytes - bytes % 64;
+    if (main > 0) {
+        #asm in(rax, a), in(rdx, b), in(rcx, main), clobber(r8, xmm0, xmm2, xmm3, xmm8, xmm9, xmm10, xmm12)
+        {
+            XOR r8, r8;
+            VPXOR xmm0, xmm0, xmm0;
+            paced_read2_loop:
+            VMOVDQU ymm2, [rax + r8 + 0];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VMOVDQU ymm3, [rdx + r8 + 0];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VPADDD ymm2, ymm2, ymm3;
+            VPADDD ymm0, ymm0, ymm2;
+            VMOVDQU ymm2, [rax + r8 + 32];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VMOVDQU ymm3, [rdx + r8 + 32];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VPADDD ymm2, ymm2, ymm3;
+            VPADDD ymm0, ymm0, ymm2;
+            ADD r8, 64;
+            CMP r8, rcx;
+            JL paced_read2_loop;
+            VZEROUPPER;
+        }
+    }
+    u8 acc = 0;
+    for main..bytes : i { acc += a[i] + b[i]; }
+    g_paced_sink += acc;
+}
+
+function paced_update2(u8* d, const u8* a, i64 bytes) -> void {
+    const i64 main = bytes - bytes % 64;
+    if (main > 0) {
+        #asm in(r9, d), in(rax, a), in(rcx, main), clobber(r8, xmm0, xmm2, xmm3, xmm8, xmm9, xmm10, xmm12)
+        {
+            XOR r8, r8;
+            VPXOR xmm0, xmm0, xmm0;
+            paced_update2_loop:
+            VMOVDQU ymm2, [r9 + r8 + 0];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VMOVDQU ymm3, [rax + r8 + 0];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VPADDD ymm2, ymm2, ymm3;
+            VMOVDQU [r9 + r8 + 0], ymm2;
+            VMOVDQU ymm2, [r9 + r8 + 32];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VMOVDQU ymm3, [rax + r8 + 32];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VPADDD ymm2, ymm2, ymm3;
+            VMOVDQU [r9 + r8 + 32], ymm2;
+            ADD r8, 64;
+            CMP r8, rcx;
+            JL paced_update2_loop;
+            VZEROUPPER;
+        }
+    }
+    for main..bytes : i { d[i] = d[i] + a[i]; }
+}
+
+function paced_update1(u8* d, i64 bytes) -> void {
+    const i64 main = bytes - bytes % 64;
+    if (main > 0) {
+        #asm in(r9, d), in(rcx, main), clobber(r8, xmm0, xmm2, xmm3, xmm8, xmm9, xmm10, xmm12)
+        {
+            XOR r8, r8;
+            VPXOR xmm0, xmm0, xmm0;
+            paced_update1_loop:
+            VMOVDQU ymm2, [r9 + r8 + 0];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VPADDD ymm2, ymm2, ymm12;
+            VMOVDQU [r9 + r8 + 0], ymm2;
+            VMOVDQU ymm2, [r9 + r8 + 32];
+            VPADDD ymm8, ymm8, ymm12;
+            VPADDD ymm9, ymm9, ymm12;
+            VPADDD ymm10, ymm10, ymm12;
+            VPADDD ymm2, ymm2, ymm12;
+            VMOVDQU [r9 + r8 + 32], ymm2;
+            ADD r8, 64;
+            CMP r8, rcx;
+            JL paced_update1_loop;
+            VZEROUPPER;
+        }
+    }
+    for main..bytes : i { d[i] = d[i] + 1; }
+}
+
+function paced_read1_d(Cell* c) -> void { paced_read1(c.w1, c.n * 8); }
+function paced_read1_f(Cell* c) -> void { paced_read1(c.w1f, c.n * 4); }
+function paced_read2_d(Cell* c) -> void { paced_read2(c.w1, c.w2, c.n * 8); }
+function paced_read2_f(Cell* c) -> void { paced_read2(c.w1f, c.w2f, c.n * 4); }
+function paced_update2_d(Cell* c) -> void { paced_update2(c.wd, c.w1, c.n * 8); }
+function paced_update2_f(Cell* c) -> void { paced_update2(c.wdf, c.w1f, c.n * 4); }
+function paced_update1_d(Cell* c) -> void { paced_update1(c.wd, c.n * 8); }
+function paced_update1_f(Cell* c) -> void { paced_update1(c.wdf, c.n * 4); }
+
+// The fastest time per call over `samples` samples of `calls` calls each, after the
+// harness's warm-up. Every call is preceded by bench_clobber, so nothing about the cell
+// can be hoisted out of the timed loop.
+function min_us_per_call(function_ptr(Cell*) -> void f, Cell* c, i64 calls, i64 samples) -> double {
+    u64 w = timer_start();
+    while (timer_elapsed_us(w) < bench_warmup_us()) {
+        bench_clobber(c);
+        f(c);
+    }
+    double best = 1.0e18;
+    for 0..samples : k {
+        u64 t = timer_start();
+        for 0..calls : j {
+            bench_clobber(c);
+            f(c);
+        }
+        double us = timer_elapsed_us(t) / calls;
+        if (us < best) { best = us; }
+    }
+    return best;
+}
+
+// sum |term_i| of a reduction (0 dot, 1 asum or sum, 2 sum of squares), the bound's scale.
+function magnitude_of(int kind, i64 n, double* x, i64 incx, double* y, i64 incy) -> double {
+    double s = 0.0;
+    for 0..n : i {
+        const double a = x[at(i, n, incx)];
+        if (kind == 0) { s += absd(a * y[at(i, n, incy)]); }
+        if (kind == 1) { s += absd(a); }
+        if (kind == 2) { s += a * a; }
+    }
+    return s;
+}
+
+// Two orders of one reduction differ by at most twice one order's bound.
+function agree(string what, double ours, double ref, double bound, int* fails) -> void {
+    if (absd(ours - ref) > bound) {
+        print(`[FAIL] {what}: phorm {ours}, openblas {ref}, bound {bound}`);
+        *fails += 1;
+    }
+}
+
+function check() -> int {
+    int fails = 0;
+    Rng r = Rng(20261017);
+    i64[] lengths = [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 33, 64, 1000, 1025, 100003];
+    i64[] incs = [1, 2, 3, -1, -3];
+    i64 checked = 0;
+    // Each binder is copied into a value: a cast or an interpolation of a binder reads its
+    // ADDRESS (it is the element's pointer).
+    for lengths : each_n {
+        const i64 n = each_n;
+        for incs : each_inc {
+            const i64 inc = each_inc;
+            const i64 m = vector_extent(n, inc) + 1;
+            double* x = alloc(m * 8);
+            double* y = alloc(m * 8);
+            double* a = alloc(m * 8);
+            double* b = alloc(m * 8);
+            float* xf = alloc(m * 4);
+            float* yf = alloc(m * 4);
+            float* af = alloc(m * 4);
+            float* bf = alloc(m * 4);
+            fill_random(&r, x, m);
+            fill_random(&r, y, m);
+            for 0..m : i {
+                xf[i] = float(x[i]);
+                yf[i] = float(y[i]);
+            }
+            double* xd = alloc(m * 8);   // the float data in double, for the float bounds
+            double* yd = alloc(m * 8);
+            for 0..m : i {
+                xd[i] = double(xf[i]);
+                yd[i] = double(yf[i]);
+            }
+            const string tag = `n={n} inc={inc}`;
+            const int ni = int(n);
+            const int ii = int(inc);
+            const double gd = 2.0 * (gamma(n, U_D) + U_D);
+            const double gf = 2.0 * (gamma(n, U_F) + U_F);
+            agree(`ddot {tag}`, ddot(n, x, inc, y, inc), cblas_ddot(ni, x, ii, y, ii),
+                  gd * magnitude_of(0, n, x, inc, y, inc), &fails);
+            agree(`sdot {tag}`, double(sdot(n, xf, inc, yf, inc)), double(cblas_sdot(ni, xf, ii, yf, ii)),
+                  gf * magnitude_of(0, n, xd, inc, yd, inc), &fails);
+            // dsdot against the exact value (float products are exact in double; compensated
+            // sum), each library to its own bound: ours sums those products in double, while
+            // OpenBLAS's unit-stride kernel rounds each product to float first (measured: n >= 33
+            // differed by more than a double bound), one float rounding a product more.
+            {
+                double ex = 0.0;
+                double cc = 0.0;
+                for 0..n : i {
+                    const double p = xd[at(i, n, inc)] * yd[at(i, n, inc)];
+                    const double t = ex + (p - cc);
+                    cc = (t - ex) - (p - cc);
+                    ex = t;
+                }
+                const double mag = magnitude_of(0, n, xd, inc, yd, inc);
+                agree(`dsdot {tag} (phorm vs exact)`, dsdot(n, xf, inc, yf, inc), ex, gd * mag, &fails);
+                agree(`dsdot {tag} (openblas vs exact)`, cblas_dsdot(ni, xf, ii, yf, ii), ex, (gd + 2.0 * U_F) * mag, &fails);
+            }
+            const double nd = sqrt(magnitude_of(2, n, x, inc, x, inc));
+            agree(`dnrm2 {tag}`, dnrm2(n, x, inc), cblas_dnrm2(ni, x, ii), (gd + 4.0 * U_D) * nd, &fails);
+            const double nf = sqrt(magnitude_of(2, n, xd, inc, xd, inc));
+            agree(`snrm2 {tag}`, double(snrm2(n, xf, inc)), double(cblas_snrm2(ni, xf, ii)), 4.0 * U_F * nf + gd * nf,
+                  &fails);
+            // axpy and copy at this stride: exact up to axpy's one rounding (either may fuse).
+            for 0..m : i {
+                a[i] = y[i];
+                b[i] = y[i];
+                af[i] = yf[i];
+                bf[i] = yf[i];
+            }
+            daxpy(n, 0.7, x, inc, a, inc);
+            cblas_daxpy(ni, 0.7, x, ii, b, ii);
+            saxpy(n, float(0.7), xf, inc, af, inc);
+            cblas_saxpy(ni, float(0.7), xf, ii, bf, ii);
+            for 0..m : i {
+                if (absd(a[i] - b[i]) > 4.0 * U_D * (absd(y[i]) + absd(0.7 * x[i]))) {
+                    print(`[FAIL] daxpy {tag} element {i}: phorm {a[i]}, openblas {b[i]}`);
+                    ++fails;
+                    break;
+                }
+            }
+            for 0..m : i {
+                if (absd(double(af[i]) - double(bf[i])) > 4.0 * U_F * (absd(yd[i]) + absd(0.7 * xd[i]))) {
+                    print(`[FAIL] saxpy {tag} element {i}: phorm {af[i]}, openblas {bf[i]}`);
+                    ++fails;
+                    break;
+                }
+            }
+            dcopy(n, x, inc, a, inc);
+            cblas_dcopy(ni, x, ii, b, ii);
+            scopy(n, xf, inc, af, inc);
+            cblas_scopy(ni, xf, ii, bf, ii);
+            for 0..m : i {
+                if (a[i] != b[i] || af[i] != bf[i]) {
+                    print(`[FAIL] dcopy/scopy {tag} element {i}`);
+                    ++fails;
+                    break;
+                }
+            }
+            // swap exactly; rot and rotm (flags 0 and -1) within two operations' rounding a
+            // result (either library may fuse), each pair element against its own magnitude.
+            {
+                double[] px;
+                double[] py;
+                double[] ox;
+                double[] oy;
+                for 0..m : i {
+                    push(px, x[i]);
+                    push(py, y[i]);
+                    push(ox, x[i]);
+                    push(oy, y[i]);
+                }
+                dswap(n, &px[0], inc, &py[0], inc);
+                cblas_dswap(ni, &ox[0], ii, &oy[0], ii);
+                for 0..m : i {
+                    if (px[i] != ox[i] || py[i] != oy[i]) {
+                        print(`[FAIL] dswap {tag} element {i}`);
+                        ++fails;
+                        break;
+                    }
+                }
+                double<5> h0;
+                h0[0] = 0.0;
+                h0[2] = -0.31;
+                h0[3] = 0.47;
+                double<5> hm;
+                hm[0] = -1.0;
+                hm[1] = 0.8;
+                hm[2] = -0.6;
+                hm[3] = 0.6;
+                hm[4] = 0.8;
+                for 0..3 : form {
+                    for 0..m : i {
+                        px[i] = x[i];
+                        py[i] = y[i];
+                        ox[i] = x[i];
+                        oy[i] = y[i];
+                    }
+                    if (form == 0) {
+                        drot(n, &px[0], inc, &py[0], inc, 0.8, 0.6);
+                        cblas_drot(ni, &ox[0], ii, &oy[0], ii, 0.8, 0.6);
+                    } else if (form == 1) {
+                        drotm(n, &px[0], inc, &py[0], inc, &h0[0]);
+                        cblas_drotm(ni, &ox[0], ii, &oy[0], ii, &h0[0]);
+                    } else {
+                        drotm(n, &px[0], inc, &py[0], inc, &hm[0]);
+                        cblas_drotm(ni, &ox[0], ii, &oy[0], ii, &hm[0]);
+                    }
+                    const string which = form == 0 ? "drot" : (form == 1 ? "drotm flag 0" : "drotm flag -1");
+                    for 0..m : i {
+                        const double scale = absd(x[i]) + absd(y[i]);
+                        if (absd(px[i] - ox[i]) > 4.0 * U_D * scale || absd(py[i] - oy[i]) > 4.0 * U_D * scale) {
+                            print(`[FAIL] {which} {tag} element {i}: phorm {px[i]} {py[i]}, openblas {ox[i]} {oy[i]}`);
+                            ++fails;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (inc > 0) {   // asum, sum, iamax and scal take inc <= 0 as nothing to do
+                agree(`dasum {tag}`, dasum(n, x, inc), cblas_dasum(ni, x, ii), gd * magnitude_of(1, n, x, inc, x, inc),
+                      &fails);
+                agree(`sasum {tag}`, double(sasum(n, xf, inc)), double(cblas_sasum(ni, xf, ii)),
+                      gf * magnitude_of(1, n, xd, inc, xd, inc), &fails);
+                agree(`dsum {tag}`, dsum(n, x, inc), cblas_dsum(ni, x, ii), gd * magnitude_of(1, n, x, inc, x, inc),
+                      &fails);
+                agree(`ssum {tag}`, double(ssum(n, xf, inc)), double(cblas_ssum(ni, xf, ii)),
+                      gf * magnitude_of(1, n, xd, inc, xd, inc), &fails);
+                if (idamax(n, x, inc) != i64(cblas_idamax(ni, x, ii)) ||
+                    isamax(n, xf, inc) != i64(cblas_isamax(ni, xf, ii))) {
+                    print(`[FAIL] idamax/isamax {tag}: phorm {idamax(n, x, inc)}, openblas {cblas_idamax(ni, x, ii)}`);
+                    ++fails;
+                }
+                // max is exact: the same element either way (a negative increment is left
+                // out because the reference kernel walks it backwards from x itself).
+                if (dmax(n, x, inc) != dmax_(&ni, x, &ii) || smax(n, xf, inc) != smax_(&ni, xf, &ii)) {
+                    print(`[FAIL] dmax/smax {tag}: phorm {dmax(n, x, inc)}, openblas {dmax_(&ni, x, &ii)}`);
+                    ++fails;
+                }
+                dcopy(m, x, 1, a, 1);
+                dcopy(m, x, 1, b, 1);
+                dscal(n, 0.3, a, inc);
+                cblas_dscal(ni, 0.3, b, ii);
+                scopy(m, xf, 1, af, 1);
+                scopy(m, xf, 1, bf, 1);
+                sscal(n, float(0.3), af, inc);
+                cblas_sscal(ni, float(0.3), bf, ii);
+                for 0..m : i {
+                    if (a[i] != b[i] || af[i] != bf[i]) {
+                        print(`[FAIL] dscal/sscal {tag} element {i}`);
+                        ++fails;
+                        break;
+                    }
+                }
+            }
+            checked += 1;
+            free(x); free(y); free(a); free(b); free(xf); free(yf); free(af); free(bf); free(xd); free(yd);
+        }
+    }
+    const i64 shapes = check_gemv(&fails);
+    const i64 gers = check_ger(&fails);
+    const i64 gemms = check_gemm(&fails);
+    const i64 plains = check_plain(&fails);
+    print(`check: 22 routines over {checked} (length, stride) cases, gemv over {shapes}, ger over {gers} and gemm over {gemms} cases against OpenBLAS, the plain loops over {plains} cases against blas, {fails} mismatch(es)`);
+    return fails;
+}
+
+// The cells a run times: the section argument's `:CELL,CELL...` (engine.op names, as
+// BENCHRESULT prints them) and `@SIZE,SIZE...`, each empty for all. An A/B times what it is
+// deciding: the whole lu section is ~25 s a run, one cell at three sizes a few seconds.
+struct CellFilter {
+    string[] cells;
+    i64[] sizes;
+    bool[] cellSeen;
+    bool[] sizeSeen;
+};
+CellFilter g_filter;
+
+// Whether size n is timed; noted as matched when it is.
+function size_wanted(i64 n) -> bool {
+    if (len(g_filter.sizes) == 0) { return true; }
+    for 0..int(len(g_filter.sizes)) : i {
+        if (g_filter.sizes[i] == n) {
+            g_filter.sizeSeen[i] = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the cell `name` at size n is timed; noted as matched when it is.
+function wanted(const string name, i64 n) -> bool {
+    if (!size_wanted(n)) { return false; }
+    if (len(g_filter.cells) == 0) { return true; }
+    for 0..int(len(g_filter.cells)) : i {
+        if (g_filter.cells[i] == name) {
+            g_filter.cellSeen[i] = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// `SECTION[:CELL,CELL...][@SIZE,SIZE...]` into the section (returned) and g_filter; "" when a
+// size is not a number.
+function parse_filter(const string arg) -> string {
+    string_view[] at = split(arg, '@');
+    if (len(at) > 1) {
+        string_view[] ns = split(at[1], ',');
+        for ns : s {
+            int v = 0;
+            if (!parse_int(string(*s), &v) || v <= 0) { return string(""); }
+            push(g_filter.sizes, i64(v));
+            push(g_filter.sizeSeen, false);
+        }
+    }
+    string_view[] colon = split(at[0], ':');
+    if (len(colon) > 1) {
+        string_view[] cs = split(colon[1], ',');
+        for cs : s {
+            push(g_filter.cells, string(*s));
+            push(g_filter.cellSeen, false);
+        }
+    }
+    return string(colon[0]);
+}
+
+// A cell or size the filter named and no row matched: a misspelt name would otherwise leave an
+// A/B with nothing in it. Returns how many.
+function filter_misses() -> int {
+    int misses = 0;
+    for 0..int(len(g_filter.cells)) : i {
+        if (!g_filter.cellSeen[i]) {
+            print(`blas_bench: no cell '{g_filter.cells[i]}' in this section`);
+            ++misses;
+        }
+    }
+    for 0..int(len(g_filter.sizes)) : i {
+        if (!g_filter.sizeSeen[i]) {
+            print(`blas_bench: no size {g_filter.sizes[i]} in this section`);
+            ++misses;
+        }
+    }
+    return misses;
+}
+
+// A cell over vectors of n doubles: x and y allocated, the rest for its section to add.
+function vector_cell(i64 n) -> Cell {
+    Cell c;
+    c.n = n;
+    c.x = alloc(n * 8);
+    c.y = alloc(n * 8);
+    return c;
+}
+
+// One timed row: the cell under `name`, ours beside OpenBLAS's when it has one.
+function row(string name, i64 n, function_ptr(Cell*) -> void f, Cell* c, i64 calls, i64 samples) -> void {
+    if (!wanted(name, n)) { return; }
+    print(`BENCHRESULT {name}.{n} {min_us_per_call(f, c, calls, samples)} us`);
+}
+// One roof row: the fastest of the kernels of its traffic, since a roof is the best this
+// working set is known to get.
+using RoofFn = function_ptr(Cell*) -> void;
+function row_best(string name, i64 n, RoofFn[] const fs, Cell* c, i64 calls, i64 samples) -> void {
+    if (!wanted(name, n)) { return; }
+    double best = 1.0e18;
+    for fs : f {
+        const double us = min_us_per_call(*f, c, calls, samples);
+        if (us < best) { best = us; }
+    }
+    print(`BENCHRESULT {name}.{n} {best} us`);
+}
+// The roof of a shape (read1 read2 copy triad update2 update1) in one precision: its
+// kernels, and the paced one where pacing helps (not copy or triad).
+function roof_row(string shape, bool fl, i64 n, Cell* c, i64 calls, i64 samples) -> void {
+    RoofFn[] fs;
+    if (shape == "read1") {
+        push(fs, fl ? roof_read1f : roof_read1);
+        push(fs, fl ? paced_read1_f : paced_read1_d);
+    } else if (shape == "read2") {
+        push(fs, fl ? roof_read2f : roof_read2);
+        if (fl) { push(fs, roof_read2f_fp); }
+        push(fs, fl ? paced_read2_f : paced_read2_d);
+    } else if (shape == "copy") {
+        push(fs, fl ? roof_copyf : roof_copy);
+    } else if (shape == "triad") {
+        push(fs, fl ? roof_triadf : roof_triad);
+    } else if (shape == "update2") {
+        push(fs, fl ? roof_update2f : roof_update2);
+        push(fs, fl ? paced_update2_f : paced_update2_d);
+    } else if (shape == "update1") {
+        push(fs, fl ? roof_update1f : roof_update1);
+        push(fs, fl ? roof_update1f_l1 : roof_update1_l1);
+        push(fs, fl ? paced_update1_f : paced_update1_d);
+    } else if (shape == "band5" && !fl) {
+        push(fs, roof_band5);
+    } else {
+        panic(`blas_bench: no roof shape '{shape}'`);
+    }
+    row_best(`roof.{shape}{fl ? "f" : ""}`, n, fs, c, calls, samples);
+}
+// The integer arrays the paced roofs write (`wd`), double- and float-sized.
+function alloc_paced(Cell* c) -> void {
+    c.wd = alloc(c.n * 8);
+    c.wdf = alloc(c.n * 4);
+    for 0..c.n : i {
+        c.wd[i] = u64(i);
+        c.wdf[i] = u32(i);
+    }
+}
+// The L1 operand roof.update1's second kernel reads.
+function alloc_small(Cell* c, Rng* r) -> void {
+    c.small = alloc(SMALL * 8);
+    c.smallf = alloc(SMALL * 4);
+    fill_random(r, c.small, SMALL);
+    float_pair(c.small, c.smallf, SMALL);
+}
+
+// ---- gemv: y = A x and y = A^T x, A dim x dim row-major (a matrix cell: `dim` its side, `n`
+// its element count, which the bandwidth and the read1 roof are over) ----------------------
+function phorm_dgemv_n(Cell* c) -> void {
+    dgemv(Layout::RowMajor, Transpose::NoTrans, c.dim, c.dim, 1.0, c.a, c.dim, c.x, 1, 0.0, c.y, 1);
+    c.sink += c.y[0];
+}
+function openblas_dgemv_n(Cell* c) -> void {
+    const int d = int(c.dim);
+    cblas_dgemv(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, d, d, 1.0, c.a, d, c.x, 1, 0.0, c.y, 1);
+    c.sink += c.y[0];
+}
+function phorm_dgemv_t(Cell* c) -> void {
+    dgemv(Layout::RowMajor, Transpose::Trans, c.dim, c.dim, 1.0, c.a, c.dim, c.x, 1, 0.0, c.y, 1);
+    c.sink += c.y[0];
+}
+function openblas_dgemv_t(Cell* c) -> void {
+    const int d = int(c.dim);
+    cblas_dgemv(CBLAS_ROW_MAJOR, CBLAS_TRANS, d, d, 1.0, c.a, d, c.x, 1, 0.0, c.y, 1);
+    c.sink += c.y[0];
+}
+function phorm_sgemv_n(Cell* c) -> void {
+    sgemv(Layout::RowMajor, Transpose::NoTrans, c.dim, c.dim, float(1.0), c.af, c.dim, c.xf, 1, float(0.0), c.yf, 1);
+    c.sink += double(c.yf[0]);
+}
+function openblas_sgemv_n(Cell* c) -> void {
+    const int d = int(c.dim);
+    cblas_sgemv(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, d, d, float(1.0), c.af, d, c.xf, 1, float(0.0), c.yf, 1);
+    c.sink += double(c.yf[0]);
+}
+function phorm_sgemv_t(Cell* c) -> void {
+    sgemv(Layout::RowMajor, Transpose::Trans, c.dim, c.dim, float(1.0), c.af, c.dim, c.xf, 1, float(0.0), c.yf, 1);
+    c.sink += double(c.yf[0]);
+}
+function openblas_sgemv_t(Cell* c) -> void {
+    const int d = int(c.dim);
+    cblas_sgemv(CBLAS_ROW_MAJOR, CBLAS_TRANS, d, d, float(1.0), c.af, d, c.xf, 1, float(0.0), c.yf, 1);
+    c.sink += double(c.yf[0]);
+}
+// ger: A += alpha x y^T, alpha small so the repeated calls leave A near where it began.
+function phorm_dger(Cell* c) -> void {
+    dger(Layout::RowMajor, c.dim, c.dim, 1.0e-9, c.x, 1, c.y, 1, c.a, c.dim);
+    c.sink += c.a[0];
+}
+function openblas_dger(Cell* c) -> void {
+    const int d = int(c.dim);
+    cblas_dger(CBLAS_ROW_MAJOR, d, d, 1.0e-9, c.x, 1, c.y, 1, c.a, d);
+    c.sink += c.a[0];
+}
+function phorm_sger(Cell* c) -> void {
+    sger(Layout::RowMajor, c.dim, c.dim, float(1.0e-9), c.xf, 1, c.yf, 1, c.af, c.dim);
+    c.sink += double(c.af[0]);
+}
+function openblas_sger(Cell* c) -> void {
+    const int d = int(c.dim);
+    cblas_sger(CBLAS_ROW_MAJOR, d, d, float(1.0e-9), c.xf, 1, c.yf, 1, c.af, d);
+    c.sink += double(c.af[0]);
+}
+
+// gemv against cblas_?gemv: both layouts, both transposes, strides and a padded lda; each y
+// element within twice one order's bound of the other library's (each library sums a row in
+// its own order).
+function check_gemv(int* fails) -> i64 {
+    Rng r = Rng(99);
+    i64 checked = 0;
+    MatShape[] shapes = matrix_shapes([1, 7, 64, 100], 5);
+    for shapes : s {
+        TestMat mat = TestMat(&r, *s);
+        VecCase[] vcases = vector_cases(*s, [Transpose::NoTrans, Transpose::Trans], [1, 2, -1]);
+        for vcases : v {
+            TestVecs vecs = TestVecs(&r, v.span);   // y in: vecs.y / yf; out: y / yo, yf / yfo
+            double* y = alloc(v.span * 8);
+            double* yo = alloc(v.span * 8);
+            float* yf = alloc(v.span * 4);
+            float* yfo = alloc(v.span * 4);
+            for 0..v.span : i {
+                y[i] = vecs.y[i];
+                yo[i] = vecs.y[i];
+                yf[i] = vecs.yf[i];
+                yfo[i] = vecs.yf[i];
+            }
+            const int cl = s.row ? CBLAS_ROW_MAJOR : CBLAS_COL_MAJOR;
+            const int ct = v.t ? CBLAS_TRANS : CBLAS_NO_TRANS;
+            const int im = int(s.m);
+            const int in_ = int(s.n);
+            const int ilda = int(s.lda);
+            const int iinc = int(v.inc);
+            dgemv(s.layout, v.trans, s.m, s.n, 0.7, mat.a, s.lda, vecs.x, v.inc, -0.4, y, v.inc);
+            cblas_dgemv(cl, ct, im, in_, 0.7, mat.a, ilda, vecs.x, iinc, -0.4, yo, iinc);
+            sgemv(s.layout, v.trans, s.m, s.n, float(0.7), mat.af, s.lda, vecs.xf, v.inc, float(-0.4), yf, v.inc);
+            cblas_sgemv(cl, ct, im, in_, float(0.7), mat.af, ilda, vecs.xf, iinc, float(-0.4), yfo, iinc);
+            for 0..v.ylen : k {
+                double mag = 0.0;
+                for 0..v.xlen : c {
+                    const double e = v.t ? a_at(mat.a, s.layout, s.lda, c, k) : a_at(mat.a, s.layout, s.lda, k, c);
+                    mag += absd(e * vecs.x[at(c, v.xlen, v.inc)]);
+                }
+                const i64 yk = at(k, v.ylen, v.inc);
+                const double scale = 0.7 * mag + 0.4 * absd(vecs.y[yk]);
+                const string tag = `gemv {s.row ? "row" : "col"} {v.t ? "T" : "N"} m={s.m} n={s.n} inc={v.inc} y[{k}]`;
+                agree(`d{tag}`, y[yk], yo[yk], 2.0 * (gamma(v.xlen + 2, U_D) + U_D) * scale, fails);
+                agree(`s{tag}`, double(yf[yk]), double(yfo[yk]), 2.0 * (gamma(v.xlen + 2, U_F) + U_F) * scale, fails);
+            }
+            checked += 1;
+            free(y); free(yo); free(yf); free(yfo);
+        }
+    }
+    return checked;
+}
+
+// ger against cblas_?ger: both layouts, strides and a padded lda; each element of A within
+// the bound of its one product and add (the two libraries round the same two operations).
+function check_ger(int* fails) -> i64 {
+    Rng r = Rng(98);
+    i64 checked = 0;
+    MatShape[] shapes = matrix_shapes([1, 7, 64, 100], 5);
+    for shapes : s {
+        TestMat mat = TestMat(&r, *s);   // A in: mat.a / af; out: a / ao, af / afo
+        double* a = alloc(mat.size * 8);
+        double* ao = alloc(mat.size * 8);
+        float* af = alloc(mat.size * 4);
+        float* afo = alloc(mat.size * 4);
+        VecCase[] vcases = vector_cases(*s, [Transpose::NoTrans], [1, 2, -1]);
+        for vcases : v {
+            TestVecs vecs = TestVecs(&r, v.span);
+            for 0..mat.size : i {
+                a[i] = mat.a[i];
+                ao[i] = mat.a[i];
+                af[i] = mat.af[i];
+                afo[i] = mat.af[i];
+            }
+            const int cl = s.row ? CBLAS_ROW_MAJOR : CBLAS_COL_MAJOR;
+            const int iinc = int(v.inc);
+            dger(s.layout, s.m, s.n, -0.6, vecs.x, v.inc, vecs.y, v.inc, a, s.lda);
+            cblas_dger(cl, int(s.m), int(s.n), -0.6, vecs.x, iinc, vecs.y, iinc, ao, int(s.lda));
+            sger(s.layout, s.m, s.n, float(-0.6), vecs.xf, v.inc, vecs.yf, v.inc, af, s.lda);
+            cblas_sger(cl, int(s.m), int(s.n), float(-0.6), vecs.xf, iinc, vecs.yf, iinc, afo, int(s.lda));
+            for 0..mat.size : idx {
+                const double scale = absd(mat.a[idx]) + absd(ger_term(*s, idx, -0.6, vecs.x, vecs.y, v.inc));
+                const string tag = `ger {s.row ? "row" : "col"} m={s.m} n={s.n} inc={v.inc} a[{idx}]`;
+                agree(`d{tag}`, a[idx], ao[idx], 2.0 * gamma(3, U_D) * scale, fails);
+                agree(`s{tag}`, double(af[idx]), double(afo[idx]), 2.0 * gamma(3, U_F) * scale, fails);
+            }
+            checked += 1;
+        }
+        free(a); free(ao); free(af); free(afo);
+    }
+    return checked;
+}
+
+// gemm against cblas_?gemm: both layouts, all four transpose pairs, padded leading
+// dimensions, and shapes from one tile to several blocks (MC 72, KC 256); each element of C
+// within twice one order's bound of the other library's (each sums a dot in its own order).
+// Every plain routine against the shipped one on the same data (entries in [-1, 1]): a sum to
+// twice one order's bound (both orders round), a map to one rounding of its terms (an FMA in
+// one and not the other), the rest exactly.
+function agree_elems(string what, const double* ours, const double* ref, i64 n, double bound, int* fails) -> void {
+    for 0..n : i { agree(`{what} [{i}]`, ours[i], ref[i], bound, fails); }
+}
+function check_plain(int* fails) -> i64 {
+    Rng r = Rng(20261019);
+    i64 checked = 0;
+    i64[] lengths = [1, 2, 7, 16, 17, 1000, 1025];
+    for lengths : each_n {
+        const i64 n = each_n;
+        double* x = alloc(n * 8);
+        double* y = alloc(n * 8);
+        double* a = alloc(n * 8);
+        double* p = alloc(n * 8);
+        double* q = alloc(n * 8);
+        float* xf = alloc(n * 4);
+        float* yf = alloc(n * 4);
+        double* xd = alloc(n * 8);
+        double* yd = alloc(n * 8);
+        fill_random(&r, x, n);
+        fill_random(&r, y, n);
+        fill_random(&r, a, n);
+        for 0..n : i {
+            xf[i] = float(x[i]);
+            yf[i] = float(y[i]);
+            xd[i] = double(xf[i]);
+            yd[i] = double(yf[i]);
+        }
+        const string tag = `n={n}`;
+        const double gd = 2.0 * (gamma(n, U_D) + U_D);
+        const double gf = 2.0 * (gamma(n, U_F) + U_F);
+        agree(`plain ddot {tag}`, textbook_dot(n, x, y), ddot(n, x, 1, y, 1), gd * magnitude_of(0, n, x, 1, y, 1), fails);
+        agree(`plain sdot {tag}`, double(textbook_dot(n, xf, yf)), double(sdot(n, xf, 1, yf, 1)),
+              gf * magnitude_of(0, n, xd, 1, yd, 1), fails);
+        agree(`plain dasum {tag}`, textbook_asum(n, x), dasum(n, x, 1), gd * magnitude_of(1, n, x, 1, x, 1), fails);
+        agree(`plain dsum {tag}`, textbook_sum(n, x), dsum(n, x, 1), gd * magnitude_of(1, n, x, 1, x, 1), fails);
+        agree(`plain idamax {tag}`, double(textbook_iamax(n, x)), double(idamax(n, x, 1)), 0.0, fails);
+        for 0..n : i {
+            p[i] = a[i];
+            q[i] = a[i];
+        }
+        textbook_axpy(n, 0.37, x, p);
+        daxpy(n, 0.37, x, 1, q, 1);
+        agree_elems(`plain daxpy {tag}`, p, q, n, 4.0 * U_D, fails);
+        textbook_scal(n, -0.5, p);
+        dscal(n, -0.5, q, 1);
+        agree_elems(`plain dscal {tag}`, p, q, n, 4.0 * U_D, fails);
+        textbook_copy(n, x, p);
+        textbook_vmul(n, x, y, q);
+        agree_elems(`plain dcopy {tag}`, p, x, n, 0.0, fails);
+        dvmul(n, x, 1, y, 1, p, 1);
+        agree_elems(`plain dvmul {tag}`, q, p, n, 0.0, fails);
+        free(x); free(y); free(a); free(p); free(q); free(xf); free(yf); free(xd); free(yd);
+        checked += 1;
+    }
+    // Square row-major matrices: a sum of d terms each at most 1 in size.
+    i64[] sides = [1, 3, 8, 17, 33];
+    for sides : each_d {
+        const i64 d = each_d;
+        double* a = alloc(d * d * 8);
+        double* b = alloc(d * d * 8);
+        double* p = alloc(d * d * 8);
+        double* q = alloc(d * d * 8);
+        double* x = alloc(d * 8);
+        double* y = alloc(d * 8);
+        fill_random(&r, a, d * d);
+        fill_random(&r, b, d * d);
+        fill_random(&r, x, d);
+        fill_random(&r, y, d);
+        const string tag = `d={d}`;
+        const double bound = 2.0 * (gamma(d, U_D) + U_D) * double(d);
+        textbook_gemv_n(d, a, x, p);
+        dgemv(Layout::RowMajor, Transpose::NoTrans, d, d, 1.0, a, d, x, 1, 0.0, q, 1);
+        agree_elems(`plain dgemv_n {tag}`, p, q, d, bound, fails);
+        textbook_gemv_t(d, a, x, p);
+        dgemv(Layout::RowMajor, Transpose::Trans, d, d, 1.0, a, d, x, 1, 0.0, q, 1);
+        agree_elems(`plain dgemv_t {tag}`, p, q, d, bound, fails);
+        textbook_gemm(d, a, b, p);
+        dgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, d, d, d, 1.0, a, d, b, d, 0.0, q, d, null, 0);
+        agree_elems(`plain dgemm {tag}`, p, q, d * d, bound, fails);
+        textbook_gemm_ikj(d, a, b, p);
+        agree_elems(`plain dgemm_ikj {tag}`, p, q, d * d, bound, fails);
+        for 0..d * d : i { q[i] = p[i]; }
+        textbook_ger(d, 0.37, x, y, p);
+        dger(Layout::RowMajor, d, d, 0.37, x, 1, y, 1, q, d);
+        agree_elems(`plain dger {tag}`, p, q, d * d, 4.0 * double(d) * U_D, fails);
+        free(a); free(b); free(p); free(q); free(x); free(y);
+        checked += 1;
+    }
+    return checked;
+}
+
+function check_gemm(int* fails) -> i64 {
+    Rng r = Rng(97);
+    i64 checked = 0;
+    Layout[] layouts = [Layout::RowMajor, Layout::ColMajor];
+    Transpose[] transes = [Transpose::NoTrans, Transpose::Trans];
+    i64[] dims = [1, 7, 64, 100];
+    i64[] big = [257, 300, 513];   // m, n, k past every block but NC
+    for layouts : layout {
+        for transes : tra {
+            for transes : trb {
+                i64 shapes = 0;
+                for 0..len(dims) * len(dims) * len(dims) + 1 : q {
+                    const bool last = q == len(dims) * len(dims) * len(dims);
+                    const i64 m = last ? big[0] : dims[q % len(dims)];
+                    const i64 n = last ? big[1] : dims[q / len(dims) % len(dims)];
+                    const i64 k = last ? big[2] : dims[q / (len(dims) * len(dims))];
+                    const bool ta = *tra != Transpose::NoTrans;
+                    const bool tb = *trb != Transpose::NoTrans;
+                    GemmShapes g = GemmShapes(*layout, ta, tb, m, n, k);
+                    TestMat ma = TestMat(&r, g.sa);
+                    TestMat mb = TestMat(&r, g.sb);
+                    TestMat mc = TestMat(&r, g.sc);   // C in: mc.a / af; out: c / co, cf / cfo
+                    double* c = alloc(mc.size * 8);
+                    double* co = alloc(mc.size * 8);
+                    float* cf = alloc(mc.size * 4);
+                    float* cfo = alloc(mc.size * 4);
+                    for 0..mc.size : x {
+                        c[x] = mc.a[x];
+                        co[x] = mc.a[x];
+                        cf[x] = mc.af[x];
+                        cfo[x] = mc.af[x];
+                    }
+                    const int cl = *layout == Layout::RowMajor ? CBLAS_ROW_MAJOR : CBLAS_COL_MAJOR;
+                    const int cta = ta ? CBLAS_TRANS : CBLAS_NO_TRANS;
+                    const int ctb = tb ? CBLAS_TRANS : CBLAS_NO_TRANS;
+                    dgemm(*layout, *tra, *trb, m, n, k, 0.7, ma.a, g.sa.lda, mb.a, g.sb.lda, -0.4, c, g.sc.lda, null, 0);
+                    cblas_dgemm(cl, cta, ctb, int(m), int(n), int(k), 0.7, ma.a, int(g.sa.lda), mb.a, int(g.sb.lda),
+                                -0.4, co, int(g.sc.lda));
+                    sgemm(*layout, *tra, *trb, m, n, k, float(0.7), ma.af, g.sa.lda, mb.af, g.sb.lda, float(-0.4), cf,
+                          g.sc.lda, null, 0);
+                    cblas_sgemm(cl, cta, ctb, int(m), int(n), int(k), float(0.7), ma.af, int(g.sa.lda), mb.af,
+                                int(g.sb.lda), float(-0.4), cfo, int(g.sc.lda));
+                    for 0..mc.size : idx {
+                        i64 i = 0;
+                        i64 j = 0;
+                        const string tag = `gemm {*layout == Layout::RowMajor ? "row" : "col"} {ta ? "T" : "N"}{tb ? "T" : "N"} m={m} n={n} k={k} c[{idx}]`;
+                        if (!elem_of(g.sc, idx, &i, &j)) {
+                            agree(`d{tag} (padding)`, c[idx], co[idx], 0.0, fails);
+                            agree(`s{tag} (padding)`, double(cf[idx]), double(cfo[idx]), 0.0, fails);
+                            continue;
+                        }
+                        const GemmRef ref = gemm_ref(*layout, ta, tb, k, 0.7, ma.a, g.sa.lda, mb.a, g.sb.lda,
+                                                     -0.4, mc.a[idx], i, j);
+                        agree(`d{tag}`, c[idx], co[idx], gemm_bound(k, U_D, ref.scale), fails);
+                        agree(`s{tag}`, double(cf[idx]), double(cfo[idx]), gemm_bound(k, U_F, ref.scale), fails);
+                    }
+                    free(c);
+                    free(co);
+                    free(cf);
+                    free(cfo);
+                    shapes += 1;
+                }
+                checked += shapes;
+            }
+        }
+    }
+    return checked;
+}
+
+function measure_level2() -> void {
+    Rng r = Rng(11);
+    i64[] sides = [32, 256, 2048];
+    for sides : each_d {
+        const i64 d = each_d;
+        if (!size_wanted(d)) { continue; }
+        Cell c;
+        c.dim = d;
+        c.n = d * d;
+        c.a = alloc(c.n * 8);
+        c.af = alloc(c.n * 4);
+        c.w1 = alloc(c.n * 8);
+        c.w1f = alloc(c.n * 4);
+        c.x = alloc(d * 8);
+        c.y = alloc(d * 8);
+        c.xf = alloc(d * 4);
+        c.yf = alloc(d * 4);
+        alloc_small(&c, &r);
+        alloc_paced(&c);
+        fill_random(&r, c.a, c.n);
+        fill_random(&r, c.x, d);
+        fill_random(&r, c.y, d);
+        for 0..c.n : i {
+            c.af[i] = float(c.a[i]);
+            c.w1[i] = r.next();
+            c.w1f[i] = u32(c.w1[i] & 0xFFFFFFFF);
+        }
+        for 0..d : i {
+            c.xf[i] = float(c.x[i]);
+            c.yf[i] = float(c.y[i]);
+        }
+        const i64 calls = c.n >= 200000 ? 1 : 200000 / c.n;
+        const i64 samples = c.n >= 1000000 ? 5 : 15;
+        row("phorm.dgemv_n", c.n, phorm_dgemv_n, &c, calls, samples);
+        row("openblas.dgemv_n", c.n, openblas_dgemv_n, &c, calls, samples);
+        row("phorm.dgemv_t", c.n, phorm_dgemv_t, &c, calls, samples);
+        row("openblas.dgemv_t", c.n, openblas_dgemv_t, &c, calls, samples);
+        row("phorm.sgemv_n", c.n, phorm_sgemv_n, &c, calls, samples);
+        row("openblas.sgemv_n", c.n, openblas_sgemv_n, &c, calls, samples);
+        row("phorm.sgemv_t", c.n, phorm_sgemv_t, &c, calls, samples);
+        row("openblas.sgemv_t", c.n, openblas_sgemv_t, &c, calls, samples);
+        row("plain.dgemv_n", c.n, plain_dgemv_n, &c, calls, samples);
+        row("plain.dgemv_t", c.n, plain_dgemv_t, &c, calls, samples);
+        row("plain.sgemv_n", c.n, plain_sgemv_n, &c, calls, samples);
+        row("plain.sgemv_t", c.n, plain_sgemv_t, &c, calls, samples);
+        roof_row("read1", false, c.n, &c, calls, samples);
+        roof_row("read1", true, c.n, &c, calls, samples);
+        // ger last: it writes A (gemv's y = A x reads it), and needs y's own values.
+        fill_random(&r, c.y, d);
+        for 0..d : i { c.yf[i] = float(c.y[i]); }
+        row("phorm.dger", c.n, phorm_dger, &c, calls, samples);
+        row("openblas.dger", c.n, openblas_dger, &c, calls, samples);
+        row("phorm.sger", c.n, phorm_sger, &c, calls, samples);
+        row("openblas.sger", c.n, openblas_sger, &c, calls, samples);
+        row("plain.dger", c.n, plain_dger, &c, calls, samples);
+        roof_row("update1", false, c.n, &c, calls, samples);
+        roof_row("update1", true, c.n, &c, calls, samples);
+        print(`SINK sink.level2.{d} {c.sink}`);
+        free(c.a); free(c.af); free(c.w1); free(c.x); free(c.y); free(c.xf); free(c.yf); free(c.small); free(c.smallf); free(c.w1f);
+        free(c.wd); free(c.wdf);
+    }
+}
+
+// Level 3: C = A B over d x d, row-major, each matrix its own buffer. Compute-bound, so a
+// row has no roof: the driver reports GFLOP/s (2 d^3 per call) beside OpenBLAS's.
+function phorm_dgemm(Cell* c) -> void {
+    const i64 d = c.dim;
+    dgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, d, d, d, 1.0, c.a, d, c.x, d, 0.0, c.y, d,
+          null, 0);
+    c.sink += c.y[0];
+}
+function openblas_dgemm(Cell* c) -> void {
+    const int d = int(c.dim);
+    cblas_dgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS, d, d, d, 1.0, c.a, d, c.x, d, 0.0, c.y, d);
+    c.sink += c.y[0];
+}
+function phorm_sgemm(Cell* c) -> void {
+    const i64 d = c.dim;
+    sgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, d, d, d, float(1.0), c.af, d, c.xf, d, float(0.0),
+          c.yf, d, null, 0);
+    c.sink += double(c.yf[0]);
+}
+function openblas_sgemm(Cell* c) -> void {
+    const int d = int(c.dim);
+    cblas_sgemm(CBLAS_ROW_MAJOR, CBLAS_NO_TRANS, CBLAS_NO_TRANS, d, d, d, float(1.0), c.af, d, c.xf, d, float(0.0),
+                c.yf, d);
+    c.sink += double(c.yf[0]);
+}
+
+// The FMA peak this core reaches: twelve independent accumulator chains (enough to cover two
+// FMA ports at a 4-cycle latency), register-only, c.n iterations of 12 FMAs. Its row's n is
+// the flop count, so the driver reads GFLOP/s off it directly.
+function roof_fma_d(Cell* c) -> void {
+    const i64 iters = c.n;
+    #asm in(rsi, iters), clobber(xmm0, xmm1, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14,
+                                 xmm15)
+    {
+        VXORPD ymm0, ymm0, ymm0;
+        VXORPD ymm1, ymm1, ymm1;
+        fmad_loop:
+        VFMADD231PD ymm4, ymm0, ymm1;
+        VFMADD231PD ymm5, ymm0, ymm1;
+        VFMADD231PD ymm6, ymm0, ymm1;
+        VFMADD231PD ymm7, ymm0, ymm1;
+        VFMADD231PD ymm8, ymm0, ymm1;
+        VFMADD231PD ymm9, ymm0, ymm1;
+        VFMADD231PD ymm10, ymm0, ymm1;
+        VFMADD231PD ymm11, ymm0, ymm1;
+        VFMADD231PD ymm12, ymm0, ymm1;
+        VFMADD231PD ymm13, ymm0, ymm1;
+        VFMADD231PD ymm14, ymm0, ymm1;
+        VFMADD231PD ymm15, ymm0, ymm1;
+        DEC rsi;
+        JNE fmad_loop;
+        VZEROUPPER;
+    }
+}
+
+// Many small products, per matrix: c.dim the side, c.n the batch, each matrix packed after
+// the last (stride d^2).
+function phorm_dgemm_batch(Cell* c) -> void {
+    const i64 d = c.dim;
+    dgemm_batch_strided(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, d, d, d, 1.0, c.a, d, d * d, c.x, d,
+                        d * d, 0.0, c.y, d, d * d, c.n);
+    c.sink += c.y[0];
+}
+// No OpenBLAS row: the pinned 0.3.34 declares ?gemm_batch_strided in cblas.h but does not
+// export it, and its group form ?gemm_batch rejects a valid call (it reaches xerbla with
+// order, transposes, dimensions and pointers verified correct on entry under cdb, then
+// faults in xerbla). On AVX2 machines its batch is a naive loop anyway:
+// the gate is the FMA peak. The same products through the packed dgemm, one call each: what a caller without a batch
+// entry does.
+function phorm_dgemm_loop(Cell* c) -> void {
+    const i64 d = c.dim;
+    for 0..c.n : q {
+        dgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, d, d, d, 1.0, c.a +@ q * d * d, d,
+              c.x +@ q * d * d, d, 0.0, c.y +@ q * d * d, d, null, 0);
+    }
+    c.sink += c.y[0];
+}
+function phorm_sgemm_batch(Cell* c) -> void {
+    const i64 d = c.dim;
+    sgemm_batch_strided(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, d, d, d, float(1.0), c.af, d, d * d,
+                        c.xf, d, d * d, float(0.0), c.yf, d, d * d, c.n);
+    c.sink += double(c.yf[0]);
+}
+
+// A batch row: the time of one call over the whole batch, reported per matrix.
+function row_per_matrix(string name, i64 d, function_ptr(Cell*) -> void f, Cell* c, i64 calls, i64 samples) -> void {
+    if (!wanted(name, d)) { return; }
+    print(`BENCHRESULT {name}.{d} {min_us_per_call(f, c, calls, samples) / double(c.n)} us`);
+}
+
+// The batch rows at each side: a RESIDENT batch (about 1 MB of f64 operands, so L2 holds it
+// and the row measures the kernels against the FMA peak), timed over calls enough for about
+// 4 Mflop a sample. A batch past the caches is bandwidth-bound by its intensity (2 d^3 flops
+// over 3 d^2 elements: at 4^3, 128 flops per 384 bytes), not the kernels' rate: that is the
+// `stream` row, 4^3 over 12 MB, read against roof.triad.
+function measure_batch() -> void {
+    Rng r = Rng(17);
+    Cell peak;
+    peak.n = 1000000;
+    // 12 FMAs of 4 doubles, 2 flops each, a loop iteration.
+    row("roof.fma_d", 96 * peak.n, roof_fma_d, &peak, 1, 7);
+    i64[] sides = [4, 8, 16, 32, 64];
+    for sides : each_d {
+        const i64 d = each_d;
+        if (!size_wanted(d)) { continue; }
+        Cell c;
+        c.dim = d;
+        c.n = 1048576 / (24 * d * d) > 0 ? 1048576 / (24 * d * d) : 1;
+        const i64 flops = 2 * d * d * d * c.n;
+        const i64 calls = flops >= 4000000 ? 1 : 4000000 / flops;
+        const i64 elems = c.n * d * d;
+        c.a = alloc(elems * 8);
+        c.x = alloc(elems * 8);
+        c.y = alloc(elems * 8);
+        c.af = alloc(elems * 4);
+        c.xf = alloc(elems * 4);
+        c.yf = alloc(elems * 4);
+        fill_random(&r, c.a, elems);
+        fill_random(&r, c.x, elems);
+        for 0..elems : i {
+            c.af[i] = float(c.a[i]);
+            c.xf[i] = float(c.x[i]);
+        }
+        row_per_matrix("phorm.dgemm_batch", d, phorm_dgemm_batch, &c, calls, 9);
+        row_per_matrix("phorm.dgemm_loop", d, phorm_dgemm_loop, &c, calls, 9);
+        row_per_matrix("phorm.sgemm_batch", d, phorm_sgemm_batch, &c, calls, 9);
+        row_per_matrix("plain.dgemm_batch", d, plain_dgemm_batch, &c, calls, 9);
+        row_per_matrix("plain.sgemm_batch", d, plain_sgemm_batch, &c, calls, 9);
+        print(`SINK sink.batch.{d} {c.sink}`);
+        free(c.a); free(c.x); free(c.y); free(c.af); free(c.xf); free(c.yf);
+    }
+    // Streaming: 4^3 over 12 MB, and the triad roof at the same element count per stream.
+    Cell s;
+    s.dim = 4;
+    s.n = 32768;
+    s.a = alloc(s.n * 16 * 8);
+    s.x = alloc(s.n * 16 * 8);
+    s.y = alloc(s.n * 16 * 8);
+    fill_random(&r, s.a, s.n * 16);
+    fill_random(&r, s.x, s.n * 16);
+    if (wanted(string("phorm.dgemm_stream"), 4)) {
+        print(`BENCHRESULT phorm.dgemm_stream.4 {min_us_per_call(phorm_dgemm_batch, &s, 1, 9) / double(s.n)} us`);
+    }
+    print(`SINK sink.stream {s.sink}`);
+    free(s.a); free(s.x); free(s.y);
+    Cell t;
+    t.n = 32768 * 16;
+    t.a = alloc(t.n * 8);
+    t.x = alloc(t.n * 8);
+    t.y = alloc(t.n * 8);
+    fill_random(&r, t.x, t.n);
+    fill_random(&r, t.y, t.n);
+    row("roof.triad", t.n, roof_triad, &t, 1, 9);
+    free(t.a); free(t.x); free(t.y);
+}
+
+function measure_level3() -> void {
+    Rng r = Rng(13);
+    i64[] sides = [256, 512, 1024, 2048];
+    for sides : each_d {
+        const i64 d = each_d;
+        if (!size_wanted(d)) { continue; }
+        Cell c;
+        c.dim = d;
+        c.n = d;
+        c.a = alloc(d * d * 8);
+        c.x = alloc(d * d * 8);
+        c.y = alloc(d * d * 8);
+        c.af = alloc(d * d * 4);
+        c.xf = alloc(d * d * 4);
+        c.yf = alloc(d * d * 4);
+        fill_random(&r, c.a, d * d);
+        fill_random(&r, c.x, d * d);
+        for 0..d * d : i {
+            c.af[i] = float(c.a[i]);
+            c.xf[i] = float(c.x[i]);
+        }
+        // About 50 ms of work a sample at any side.
+        const i64 flops = 2 * d * d * d;
+        const i64 calls = flops >= 1000000000 ? 1 : 1000000000 / flops;
+        const i64 samples = d >= 2048 ? 3 : 7;
+        row("phorm.dgemm", d, phorm_dgemm, &c, calls, samples);
+        row("openblas.dgemm", d, openblas_dgemm, &c, calls, samples);
+        row("phorm.sgemm", d, phorm_sgemm, &c, calls, samples);
+        row("openblas.sgemm", d, openblas_sgemm, &c, calls, samples);
+        // The textbook orders, about 0.2 Gflop a sample, three samples: they run at a few
+        // GFLOP/s, so the shipped rows' budget would take minutes. The dot-product order walks
+        // B by column, past the caches beyond 512.
+        const i64 plain_calls = flops >= 200000000 ? 1 : 200000000 / flops;
+        if (d <= 512) { row("plain.dgemm", d, plain_dgemm, &c, plain_calls, 3); }
+        if (d <= 1024) {
+            row("plain.dgemm_ikj", d, plain_dgemm_ikj, &c, plain_calls, 3);
+            row("plain.sgemm_ikj", d, plain_sgemm_ikj, &c, plain_calls, 3);
+        }
+        print(`SINK sink.level3.{d} {c.sink}`);
+        free(c.a); free(c.x); free(c.y); free(c.af); free(c.xf); free(c.yf);
+    }
+}
+
+// ---- band: banded's gbmv against cblas_dgbmv, kl = ku = 2, and roof.band5 ----------------
+const i64 BAND_KL = 2;
+const i64 BAND_KU = 2;
+const i64 BAND_DIAGS = BAND_KL + BAND_KU + 1;
+// beta = 1 (no scaling pass) and a small alpha keep repeated calls bounded.
+function phorm_dgbmv_n(Cell* c) -> void {
+    dgbmv(Transpose::NoTrans, c.n, BAND_KL, BAND_KU, 1.0e-3, c.band, c.n, c.x, 1, 1.0, c.y, 1);
+    c.sink += c.y[0];
+}
+function openblas_dgbmv_n(Cell* c) -> void {
+    cblas_dgbmv(CBLAS_COL_MAJOR, CBLAS_NO_TRANS, int(c.n), int(c.n), int(BAND_KL), int(BAND_KU), 1.0e-3, c.bandl,
+                int(BAND_DIAGS), c.x, 1, 1.0, c.y, 1);
+    c.sink += c.y[0];
+}
+function phorm_dgbmv_t(Cell* c) -> void {
+    dgbmv(Transpose::Trans, c.n, BAND_KL, BAND_KU, 1.0e-3, c.band, c.n, c.x, 1, 1.0, c.y, 1);
+    c.sink += c.y[0];
+}
+function openblas_dgbmv_t(Cell* c) -> void {
+    cblas_dgbmv(CBLAS_COL_MAJOR, CBLAS_TRANS, int(c.n), int(c.n), int(BAND_KL), int(BAND_KU), 1.0e-3, c.bandl,
+                int(BAND_DIAGS), c.x, 1, 1.0, c.y, 1);
+    c.sink += c.y[0];
+}
+function measure_band() -> void {
+    Rng r = Rng(13);
+    i64[] sizes = [10000, 1000000, 3000000];
+    for sizes : each_n {
+        const i64 n = each_n;
+        if (!size_wanted(n)) { continue; }
+        Cell c = vector_cell(n);
+        c.band = alloc(BAND_DIAGS * n * 8);
+        c.bandl = alloc(BAND_DIAGS * n * 8);
+        fill_random(&r, c.x, n);
+        fill_random(&r, c.y, n);
+        fill_random(&r, c.band, BAND_DIAGS * n);
+        // A(i, j) = band[(ku - (j - i)) n + i] is AB(ku + i - j, j) at bandl[(ku + i - j) + j BAND_DIAGS].
+        for 0..BAND_DIAGS : row {
+            const i64 d = BAND_KU - row;
+            for 0..n : i {
+                const i64 j = i + d;
+                if (j >= 0 && j < n) { c.bandl[(BAND_KU + i - j) + j * BAND_DIAGS] = c.band[row * n + i]; }
+            }
+        }
+        const i64 calls = n >= 200000 ? 1 : 200000 / n;
+        const i64 samples = n >= 1000000 ? 9 : 15;
+        row("phorm.dgbmv_n", n, phorm_dgbmv_n, &c, calls, samples);
+        row("openblas.dgbmv_n", n, openblas_dgbmv_n, &c, calls, samples);
+        row("phorm.dgbmv_t", n, phorm_dgbmv_t, &c, calls, samples);
+        row("openblas.dgbmv_t", n, openblas_dgbmv_t, &c, calls, samples);
+        roof_row("band5", false, n, &c, calls, samples);
+        print(`SINK sink.band.{n} {c.sink}`);
+        free(c.x); free(c.y); free(c.band); free(c.bandl);
+    }
+}
+
+// ---- lu: lu's getrf / getrs and blas's trsm against LAPACKE_ / cblas_ -------------------------
+// A getrf call factors a fresh copy of A (a into y), in both engines alike: the copy is d^2
+// against the factorization's 2/3 d^3 flops. getrs and trsm overwrite a copy of x (into bw), d
+// right-hand sides, with our factors (LAPACKE_ gets the same factors and 1-based pivots), so the
+// two solve the same systems. Column-major unless the name says row: LAPACKE's row-major entry
+// transposes into column-major and back, which a row-major C caller pays.
+function phorm_dgetrf(Cell* c) -> void {
+    dcopy(c.dim * c.dim, c.a, 1, c.y, 1);
+    c.sink += double(position_of(dgetrf(Layout::ColMajor, c.dim, c.dim, c.y, c.dim, c.piv, c.work, c.lwork))) + c.y[0];
+}
+function openblas_dgetrf(Cell* c) -> void {
+    dcopy(c.dim * c.dim, c.a, 1, c.y, 1);
+    c.sink += double(LAPACKE_dgetrf(LAPACK_COL_MAJOR, int(c.dim), int(c.dim), c.y, int(c.dim), c.piv32)) + c.y[0];
+}
+function phorm_dgetrf_row(Cell* c) -> void {
+    dcopy(c.dim * c.dim, c.a, 1, c.y, 1);
+    c.sink += double(position_of(dgetrf(Layout::RowMajor, c.dim, c.dim, c.y, c.dim, c.piv, c.work, c.lwork))) + c.y[0];
+}
+function openblas_dgetrf_row(Cell* c) -> void {
+    dcopy(c.dim * c.dim, c.a, 1, c.y, 1);
+    c.sink += double(LAPACKE_dgetrf(LAPACK_ROW_MAJOR, int(c.dim), int(c.dim), c.y, int(c.dim), c.piv32)) + c.y[0];
+}
+function phorm_sgetrf(Cell* c) -> void {
+    scopy(c.dim * c.dim, c.af, 1, c.yf, 1);
+    c.sink += double(position_of(sgetrf(Layout::ColMajor, c.dim, c.dim, c.yf, c.dim, c.piv, c.workf, c.lwork))) + c.yf[0];
+}
+function openblas_sgetrf(Cell* c) -> void {
+    scopy(c.dim * c.dim, c.af, 1, c.yf, 1);
+    c.sink += double(LAPACKE_sgetrf(LAPACK_COL_MAJOR, int(c.dim), int(c.dim), c.yf, int(c.dim), c.piv32)) + c.yf[0];
+}
+function phorm_dgetrs(Cell* c) -> void {
+    dcopy(c.dim * c.dim, c.x, 1, c.bw, 1);
+    c.sink += double(position_of(dgetrs(Layout::ColMajor, Transpose::NoTrans, c.dim, c.dim, c.lu, c.dim, c.piv, c.bw,
+                                        c.dim, c.work, c.lwork))) + c.bw[0];
+}
+function openblas_dgetrs(Cell* c) -> void {
+    dcopy(c.dim * c.dim, c.x, 1, c.bw, 1);
+    c.sink += double(LAPACKE_dgetrs(LAPACK_COL_MAJOR, 'N', int(c.dim), int(c.dim), c.lu, int(c.dim), c.piv32, c.bw,
+                                    int(c.dim))) + c.bw[0];
+}
+function phorm_dtrsm(Cell* c) -> void {
+    dcopy(c.dim * c.dim, c.x, 1, c.bw, 1);
+    c.sink += double(position_of(dtrsm(Layout::ColMajor, Side::Left, Uplo::Lower, Transpose::NoTrans, UnitDiag::Unit,
+                                       c.dim, c.dim, 1.0, c.lu, c.dim, c.bw, c.dim, c.work, c.lwork))) + c.bw[0];
+}
+function openblas_dtrsm(Cell* c) -> void {
+    dcopy(c.dim * c.dim, c.x, 1, c.bw, 1);
+    cblas_dtrsm(CBLAS_COL_MAJOR, CBLAS_LEFT, CBLAS_LOWER, CBLAS_NO_TRANS, CBLAS_UNIT, int(c.dim), int(c.dim), 1.0, c.lu,
+                int(c.dim), c.bw, int(c.dim));
+    c.sink += c.bw[0];
+}
+// Calls a sample of `f` needs to take about `target_us`, from one timed call after a warm one:
+// the lu rows run from 2 to 20 GFLOP/s, so a flop budget sized for gemm's rate would make the
+// small ones take seconds a sample.
+function calls_for(function_ptr(Cell*) -> void f, Cell* c, double target_us) -> i64 {
+    bench_clobber(c);
+    f(c);
+    const u64 t = timer_start();
+    f(c);
+    const double us = timer_elapsed_us(t);
+    return us >= target_us ? 1 : i64(target_us / maxv(us, 0.01));
+}
+function lu_row(string name, i64 d, function_ptr(Cell*) -> void f, Cell* c, i64 samples) -> void {
+    if (!wanted(name, d)) { return; }   // before calls_for, which runs the cell twice
+    row(name, d, f, c, calls_for(f, c, 50000.0), samples);
+}
+function measure_lu() -> void {
+    Rng r = Rng(17);
+    i64[] sides = [32, 64, 128, 256, 512, 1024];
+    for sides : each_d {
+        const i64 d = each_d;
+        if (!size_wanted(d)) { continue; }
+        const i64 cells = d * d;
+        Cell c;
+        c.dim = d;
+        c.n = d;
+        c.a = alloc(cells * 8);
+        c.x = alloc(cells * 8);
+        c.y = alloc(cells * 8);
+        c.lu = alloc(cells * 8);
+        c.bw = alloc(cells * 8);
+        c.af = alloc(cells * 4);
+        c.yf = alloc(cells * 4);
+        c.piv = alloc(d * 8);
+        c.piv32 = alloc(d * 4);
+        fill_random(&r, c.a, cells);
+        fill_random(&r, c.x, cells);
+        for 0..cells : i { c.af[i] = float(c.a[i]); }
+        c.lwork = maxv(maxv(dgesv_work_size(Layout::ColMajor, d, d), dgetrf_work_size(Layout::RowMajor, d, d)),
+                       sgetrf_work_size(Layout::ColMajor, d, d));
+        c.work = alloc(maxv(c.lwork, i64(1)) * 8);
+        c.workf = alloc(maxv(c.lwork, i64(1)) * 4);
+        // the factors the solves use, and LAPACK's 1-based pivots for them
+        dcopy(cells, c.a, 1, c.lu, 1);
+        c.sink += double(position_of(dgetrf(Layout::ColMajor, d, d, c.lu, d, c.piv, c.work, c.lwork)));
+        for 0..d : i { c.piv32[i] = int(c.piv[i]) + 1; }
+        const i64 samples = d >= 1024 ? 3 : 7;
+        lu_row("phorm.dgetrf", d, phorm_dgetrf, &c, samples);
+        lu_row("openblas.dgetrf", d, openblas_dgetrf, &c, samples);
+        lu_row("phorm.dgetrf_row", d, phorm_dgetrf_row, &c, samples);
+        lu_row("openblas.dgetrf_row", d, openblas_dgetrf_row, &c, samples);
+        lu_row("phorm.sgetrf", d, phorm_sgetrf, &c, samples);
+        lu_row("openblas.sgetrf", d, openblas_sgetrf, &c, samples);
+        lu_row("phorm.dgetrs", d, phorm_dgetrs, &c, samples);
+        lu_row("openblas.dgetrs", d, openblas_dgetrs, &c, samples);
+        lu_row("phorm.dtrsm", d, phorm_dtrsm, &c, samples);
+        lu_row("openblas.dtrsm", d, openblas_dtrsm, &c, samples);
+        print(`SINK sink.lu.{d} {c.sink}`);
+        free(c.a); free(c.x); free(c.y); free(c.lu); free(c.bw); free(c.af); free(c.yf); free(c.piv); free(c.piv32);
+        free(c.work); free(c.workf);
+    }
+}
+
+function measure() -> void {
+    Rng r = Rng(7);
+    i64[] sizes = [1000, 100000, 10000000];
+    for sizes : each_n {
+        const i64 n = each_n;
+        if (!size_wanted(n)) { continue; }
+        Cell c = vector_cell(n);
+        c.a = alloc(n * 8);
+        c.xf = alloc(n * 4);
+        c.yf = alloc(n * 4);
+        c.af = alloc(n * 4);
+        c.w1 = alloc(n * 8);
+        c.w2 = alloc(n * 8);
+        c.w1f = alloc(n * 4);
+        c.w2f = alloc(n * 4);
+        alloc_small(&c, &r);
+        alloc_paced(&c);
+        fill_random(&r, c.x, n);
+        fill_random(&r, c.y, n);
+        fill_random(&r, c.a, n);
+        for 0..n : i {
+            c.xf[i] = float(c.x[i]);
+            c.yf[i] = float(c.y[i]);
+            c.af[i] = float(c.a[i]);
+            c.w1[i] = r.next();
+            c.w2[i] = r.next();
+            c.w1f[i] = u32(c.w1[i] & 0xFFFFFFFF);
+            c.w2f[i] = u32(c.w2[i] & 0xFFFFFFFF);
+        }
+        const i64 calls = n >= 200000 ? 1 : 200000 / n;
+        const i64 samples = n >= 10000000 ? 5 : 15;
+        row("phorm.ddot", n, phorm_ddot, &c, calls, samples);
+        row("openblas.ddot", n, openblas_ddot, &c, calls, samples);
+        row("phorm.sdot", n, phorm_sdot, &c, calls, samples);
+        row("openblas.sdot", n, openblas_sdot, &c, calls, samples);
+        row("phorm.dsdot", n, phorm_dsdot, &c, calls, samples);
+        row("openblas.dsdot", n, openblas_dsdot, &c, calls, samples);
+        row("phorm.dnrm2", n, phorm_dnrm2, &c, calls, samples);
+        row("openblas.dnrm2", n, openblas_dnrm2, &c, calls, samples);
+        row("phorm.snrm2", n, phorm_snrm2, &c, calls, samples);
+        row("openblas.snrm2", n, openblas_snrm2, &c, calls, samples);
+        row("phorm.dsnrm2", n, phorm_dsnrm2, &c, calls, samples);
+        row("phorm.dasum", n, phorm_dasum, &c, calls, samples);
+        row("openblas.dasum", n, openblas_dasum, &c, calls, samples);
+        row("phorm.sasum", n, phorm_sasum, &c, calls, samples);
+        row("openblas.sasum", n, openblas_sasum, &c, calls, samples);
+        row("phorm.dsasum", n, phorm_dsasum, &c, calls, samples);
+        row("phorm.dsum", n, phorm_dsum, &c, calls, samples);
+        row("openblas.dsum", n, openblas_dsum, &c, calls, samples);
+        row("phorm.ssum", n, phorm_ssum, &c, calls, samples);
+        row("openblas.ssum", n, openblas_ssum, &c, calls, samples);
+        row("phorm.dssum", n, phorm_dssum, &c, calls, samples);
+        row("phorm.idamax", n, phorm_idamax, &c, calls, samples);
+        row("openblas.idamax", n, openblas_idamax, &c, calls, samples);
+        row("phorm.isamax", n, phorm_isamax, &c, calls, samples);
+        row("openblas.isamax", n, openblas_isamax, &c, calls, samples);
+        row("phorm.dmax", n, phorm_dmax, &c, calls, samples);
+        row("openblas.dmax", n, openblas_dmax, &c, calls, samples);
+        row("phorm.smax", n, phorm_smax, &c, calls, samples);
+        row("openblas.smax", n, openblas_smax, &c, calls, samples);
+        row("phorm.daxpy", n, phorm_daxpy, &c, calls, samples);
+        row("openblas.daxpy", n, openblas_daxpy, &c, calls, samples);
+        row("phorm.saxpy", n, phorm_saxpy, &c, calls, samples);
+        row("openblas.saxpy", n, openblas_saxpy, &c, calls, samples);
+        row("phorm.dscal", n, phorm_dscal, &c, calls, samples);
+        row("openblas.dscal", n, openblas_dscal, &c, calls, samples);
+        row("phorm.sscal", n, phorm_sscal, &c, calls, samples);
+        row("openblas.sscal", n, openblas_sscal, &c, calls, samples);
+        row("phorm.dcopy", n, phorm_dcopy, &c, calls, samples);
+        row("openblas.dcopy", n, openblas_dcopy, &c, calls, samples);
+        row("phorm.scopy", n, phorm_scopy, &c, calls, samples);
+        row("openblas.scopy", n, openblas_scopy, &c, calls, samples);
+        row("phorm.dvmul", n, phorm_dvmul, &c, calls, samples);
+        row("phorm.svmul", n, phorm_svmul, &c, calls, samples);
+        row("plain.ddot", n, plain_ddot, &c, calls, samples);
+        row("plain.sdot", n, plain_sdot, &c, calls, samples);
+        row("plain.dasum", n, plain_dasum, &c, calls, samples);
+        row("plain.dsum", n, plain_dsum, &c, calls, samples);
+        row("plain.idamax", n, plain_idamax, &c, calls, samples);
+        row("plain.daxpy", n, plain_daxpy, &c, calls, samples);
+        row("plain.saxpy", n, plain_saxpy, &c, calls, samples);
+        row("plain.dscal", n, plain_dscal, &c, calls, samples);
+        row("plain.dcopy", n, plain_dcopy, &c, calls, samples);
+        row("plain.dvmul", n, plain_dvmul, &c, calls, samples);
+        string[] shapes = ["read1", "read2", "copy", "triad", "update2", "update1"];
+        for shapes : sh {
+            roof_row(*sh, false, n, &c, calls, samples);
+            roof_row(*sh, true, n, &c, calls, samples);
+        }
+        print(`SINK sink.{n} {c.sink} {c.isink}`);
+        free(c.x); free(c.y); free(c.a); free(c.xf); free(c.yf); free(c.af); free(c.w1); free(c.w2);
+        free(c.small); free(c.smallf); free(c.w1f); free(c.w2f); free(c.wd); free(c.wdf);
+    }
+}
+
+function main(int argc, char** argv) -> int {
+    openblas_set_num_threads(1);
+    print(`openblas: {openblas_get_config()}`);
+    // --only SECTION[:CELL,CELL...][@SIZE,SIZE...]: one section (level1 | level2 | level3 | batch |
+    // band | lu, empty for all), and of it only the cells and sizes named (g_filter), e.g.
+    // `lu:phorm.dgetrf_row,phorm.dgetrf@32,64,128`. Also as the first argument alone, which is how
+    // bench/ab.phorm's --kernels hands a harness its filter.
+    string spec;
+    if (argc == 2 && argv[1][0] != '-') { spec = string(argv[1]); }
+    for 1..argc : i {
+        if (string(argv[i]) == "--check") { return check(); }
+        if (string(argv[i]) == "--only" && i + 1 < argc) { spec = string(argv[i + 1]); }
+    }
+    const string only = parse_filter(spec);
+    if (!empty(only) && only != "level1" && only != "level2" && only != "level3" && only != "batch" &&
+        only != "band" && only != "lu") {
+        print(`blas_bench: the section is level1, level2, level3, batch, band or lu, not '{spec}'`);
+        return 1;
+    }
+    if (empty(only) && !empty(spec) && data(spec)[0] != ':' && data(spec)[0] != '@') {
+        print(`blas_bench: a size in '{spec}' is not a positive integer`);
+        return 1;
+    }
+    if (empty(only) || only == "level1") { measure(); }
+    if (empty(only) || only == "level2") { measure_level2(); }
+    if (empty(only) || only == "level3") { measure_level3(); }
+    if (empty(only) || only == "batch") { measure_batch(); }
+    if (empty(only) || only == "band") { measure_band(); }
+    if (empty(only) || only == "lu") { measure_lu(); }
+    return filter_misses();
+}

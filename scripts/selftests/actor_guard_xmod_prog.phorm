@@ -1,0 +1,10 @@
+// actor_guard_xmod_selftest's program: an actor reaching gx_mid, so the charging builds run.
+import std;
+import guardx_mid_mod;
+int got = 0;
+actor a_mid(int n) { got = gx_mid(n); }
+function main() -> int {
+    actor<a_mid>* a = spawn(a_mid, 1000);
+    while (alive(a)) { }
+    return got > 0 ? 0 : 1;
+}

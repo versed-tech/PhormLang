@@ -1,0 +1,551 @@
+// Tabs -- a bar of labelled children, one visible at a time.
+//
+// Row 0 is the tab bar; the rest
+// belongs to the ACTIVE child. Inactive tabs are not painted at all -- that is
+// the whole point of tabs, and it is also why a tab can hold an expensive
+// subtree without costing anything while hidden.
+//
+// Here that falls out of the contract instead of being arranged: an inactive
+// child gets an EMPTY rect from `child_rect`, so the walker paints nothing for
+// it and, because `rects` is paint output, it takes no clicks either.
+//
+// No `ChildType`: Tabs adopts arbitrary children, which is what makes a drop
+// onto it a merge rather than a split.
+//
+// ---------------------------------------------------------------------------
+// EACH CHILD OWNS ITS OWN NAME, and the walker forwards it.
+//
+// Laying out the bar needs each title, and a container cannot REACH its
+// children: widget modules are imported by the unit that generates the enum, so
+// `tabs` cannot name `Widget`, hold the tree, or resolve a child index. But the
+// WALKER can name everything, so it collects each child's `label()` and hands
+// the set to `arrange` as `ChildInfo[]`. The information arrives as data instead
+// of being fetched, and no title array has to be kept in step with `children`.
+//
+// Note this is NOT the same as making `Tab` a widget, which does not work: a
+// tab occupies two DISJOINT regions -- its title in the bar
+// and its content below -- and the contract gives one rect per child. Giving a
+// Tab the union makes overlapping rects; making it the bar item alone puts its
+// content outside its own rect, which breaks the nesting hit-testing depends on.
+// The title lives on the CONTENT widget instead, where a log pane knows its own
+// name and still occupies exactly one region.
+// ---------------------------------------------------------------------------
+import ui;
+import ui_core;
+import array;
+import string;
+
+export struct State {
+    int[] children;
+    int active;
+
+    // Where each title landed, in pixels, parallel to `children`. ARRANGE
+    // output, read by both the hit test and the paint.
+    //
+    // The bar is TEXT, so a title's position is only known to the loop that lays
+    // the titles out -- a hit test cannot recover it from the labels without
+    // re-running that loop and agreeing with it about every separator. Recording
+    // it is what makes a click on a tab, and a drag of one, a question the
+    // widget can answer.
+    Rect[] titleRect;
+
+    // The labels `arrange` was given, kept for `paint`. The walker forwards them
+    // from each child's `label()`, and paint runs after arrange -- so rather than
+    // asking twice for the same thing, arrange keeps what it was handed.
+    string[] barLabels;
+
+    // A STYLE NAME PER TAB, for a bar that has to say something about a tab you
+    // are not looking at -- the case this exists for is a background conversation
+    // that just received a message. A NAME, not a colour: the pack decides what
+    // "a tab wanting attention" looks like, the same way every other style in this
+    // kit is resolved at paint.
+    //
+    // KEYED BY CHILD NODE, NOT BY POSITION, and the two arrays below are that map.
+    // A tab's index is not stable -- `adopt` inserts at an arbitrary position and
+    // `remove_child` shifts everything after it -- so a parallel array indexed by
+    // position would quietly re-attach a mark to the neighbouring tab the first
+    // time either happened. That is the stored-child-index hazard the widget
+    // forest exists to avoid, and it is worth two arrays and a scan over at most a
+    // handful of tabs to be rid of it.
+    //
+    // Absent means "no mark", which is the overwhelming majority, so an unmarked
+    // bar stores nothing at all.
+    int[] styledChild;
+    string[] styleName;
+
+    // The bar height arrange resolved, so the active child's region is known.
+    // It is the pane inset plus the whole tab button, so the child's offset
+    // accounts for both without anyone downstream knowing they exist.
+    i32 barH;
+
+    // The PANE's own small inset: the gap between the card's edge and the tab
+    // strip. Outside the tabs, and the only one of the two that moves the strip
+    // as a whole.
+    i32 barPadTop;
+
+    // The TAB BUTTON's internal vertical padding: the air between the label and
+    // the edge of its own highlight. Inside the tab, which is what makes the
+    // highlight read as a button around the text rather than a box cropped to
+    // it. Arrange resolves both and paint reads them, for the same reason
+    // `barH` is here -- two places have to agree about where the text row is.
+    i32 tabPadY;
+
+    // Per tab, from ChildInfo: whether it shows a close x, and where the x is (empty for
+    // none). Arrange writes both; paint and the press read them.
+    bool[] barClosable;
+    Rect[] closeRect;
+    // The child whose x was pressed, until the app takes it; -1 for none. The bar does not
+    // close it: what closing means (a file, or a conversation) is the app's.
+    int closeAsked;
+};
+
+export function State() -> State {
+    State result;
+    result.closeAsked = -1;
+    result.active = 0;
+    result.barH = 0;
+    result.barPadTop = 0;
+    result.tabPadY = 0;
+    return result;
+}
+
+// No title parameter: the child owns its name and exports `label()`. Adding a
+// tab is adding a child.
+// A TAB STRIP IS A PLACE, on the same terms as a status bar.
+//
+//   - There is no colour inversion here -- an inactive label is `muted` on the
+//     card it shows through to, 5.16, exactly what muted scores anywhere else on
+//     a card. So this context ships with NO pack entry using it. A context is a
+//     vocabulary a pack MAY use, not a promise that the default one does.
+//   - The `control` style is shared by this widget and `confirm`, since both are
+//     padding around a line of text inside a control, so a pack that can write
+//     `control@confirm` must be able to say the same thing about a tab button.
+//
+// The name matches the MODULE, as every other widget's does (`log`, `input`,
+// `tree`, `diff`, `doc`, `palette`, `confirm`, `status`). The strip's padding
+// style is `tabbar`, which is a style name rather than a place -- worth the small
+// near-collision to keep one rule for context names.
+export function contexts(State* d) -> string[] {
+    string[] out;
+    out.push(string("tabs"));
+    return out;
+}
+
+export function add_tab(State* d, int node) -> void {
+    d.children.push(node);
+}
+
+// --- per-tab marks -----------------------------------------------------------
+//
+// THE WIDGET DOES NOT DECIDE WHEN A TAB IS INTERESTING. It is told, and it draws
+// what it was told. "New message in a conversation you are not looking at" is a
+// fact about conversations, which this widget knows nothing about -- the same
+// division that keeps `transcript` out of `uiw/`.
+
+// The style name marking `child`, or empty when it carries none.
+export function tab_style(State* d, int child) -> string {
+    for 0..len(d.styledChild) : i {
+        if (d.styledChild[i] == child) { return d.styleName[i]; }
+    }
+    return "";
+}
+
+// Mark `child` with a style name; an EMPTY name clears the mark. Clearing removes
+// the entry rather than storing a blank, so "no mark" has exactly one
+// representation and the scan above stays short.
+export function set_tab_style(State* d, int child, string name) -> void {
+    for 0..len(d.styledChild) : i {
+        if (d.styledChild[i] == child) {
+            if (name.len() == 0) {
+                erase(d.styledChild, i);
+                erase(d.styleName, i);
+            } else {
+                d.styleName[i] = name;
+            }
+            return;
+        }
+    }
+    if (name.len() == 0) { return; }
+    d.styledChild.push(child);
+    d.styleName.push(name);
+}
+
+// CLAMPS rather than ignoring an out-of-range index: a caller asking for a tab
+// past the end wants the last one, and silently doing nothing leaves the bar
+// showing something the caller does not think is selected.
+export function set_active(State* d, int i) -> void {
+    int n = int(d.children.len());
+    if (n <= 0) { d.active = 0; return; }
+    if (i < 0) { i = 0; }
+    if (i >= n) { i = n - 1; }
+    d.active = i;
+}
+
+// The tab whose title covers this point, or -1. Reads paint output, so a tab
+// that scrolled off the end of a narrow bar cannot be hit.
+export function hit_title(State* d, i32 x, i32 y) -> int {
+    for 0..len(d.titleRect) : i {
+        Rect q = d.titleRect[i];
+        if (q.w <= 0 || q.h <= 0) { continue; }
+        if (x >= q.x && y >= q.y && x < q.x + q.w && y < q.y + q.h) { return int(i); }
+    }
+    return -1;
+}
+
+export function adopt(State* d, int child, int pos) -> void {
+    int n = int(d.children.len());
+    if (pos < 0 || pos > n) { pos = n; }
+    d.children.insert(pos, child);
+    // THE ARRIVING TAB BECOMES THE VISIBLE ONE, and that is not a nicety.
+    // `adopt` is a node MOVING here -- a drag released on this bar, or a merge
+    // command -- and a merge whose result the user cannot see is
+    // indistinguishable from one that did nothing: the tab is in the bar, the
+    // bar still shows what it showed before, and the pane appears to have
+    // swallowed it. Setting it also fixes the index in passing, since inserting
+    // at or before `active` shifts which child that index names.
+    //
+    // `add_tab` deliberately does NOT do this: it composes a bar at startup, so
+    // building a three-tab pane still opens on the first rather than the last.
+    // Arriving and being listed are different events.
+    d.active = pos;
+}
+
+export function remove_child(State* d, int child) -> void {
+    for 0..len(d.children) : i {
+        if (d.children[i] == child) {
+            erase(d.children, i);
+            break;
+        }
+    }
+    // The mark goes with the tab. Node ids are handed out afresh, so a stale entry
+    // would eventually attach someone else's mark to a new tab.
+    set_tab_style(d, child, "");
+    if (d.active >= int(d.children.len())) { d.active = int(d.children.len()) - 1; }
+    if (d.active < 0) { d.active = 0; }
+}
+
+// Empty Tabs is degenerate: say so and let the parent deal with it. The collapse
+// cascade is this answer repeated up the tree.
+export function child_removed(State* d, int child) -> WidgetCmd {
+    if (d.children.len() == 0) { return cmd_remove_self(); }
+    return cmd_ignore();
+}
+
+// The bar layout: how wide each title's block is, and where it lands.
+//
+// Here rather than in `paint` because it IS layout -- it decides the bar's
+// height, which is what is left for the active child, and the title rects the
+// hit test reads. Paint then draws it. The labels come from the walker, which
+// collected each child's `label()`.
+//
+// Column arithmetic mirrors the paint below exactly: a leading space, the
+// title, a trailing space, then one plain separator column. Those two loops
+// have to agree about every column, which is why the paint reads `titleRect`
+// rather than recomputing positions.
+// ONE PAGE: its width, and enough to show its title. Several pages: none, since a bar holding
+// several is sized for none of them -- which is what makes a merged pane fill again.
+export function width_from_children(UiCore* c, State* d, ChildInfo[] kids) -> i32 {
+    if (kids.len() != 1 || kids[0].w <= 0) { return 0; }
+    // The same columns arrange gives the title: the label, a space each side, and the x.
+    size_t cols = kids[0].label.len() + 2 + (kids[0].closable ? 2 : 0);
+    i32 title = style_of(c, "tabbar").padding.top
+              + i32(cols) * text_metrics(c, "default").charW;
+    return kids[0].w > title ? kids[0].w : title;
+}
+
+export function arrange(UiCore* c, State* d, Rect rpx, ChildInfo[] kids) -> Rect[] {
+    Rect[] out;
+    size_t n = d.children.len();
+
+    // The bar's line and character, from the face its labels are set in.
+    TextMetrics tm = text_metrics(c, "default");
+    i32 rowH = tm.lineH;
+
+    // TWO paddings, and they are different things.
+    //
+    // `padPane` is the PANE's: a small gap between the card's edge and the tab
+    // strip, so the strip is not welded to the corner. It moves the whole bar.
+    //
+    // `padTabY` is the TAB BUTTON's, and it lives INSIDE the tab: the air
+    // between the label and the edge of its own highlight. That is what makes
+    // the highlight read as a button wrapped around the text rather than a box
+    // cropped to it, and it is the one that matters -- padding the strip alone
+    // just moves a tight box further down.
+    //
+    // Both AUTO-derive from the CELL HEIGHT rather than fixed pixel counts,
+    // because both are spacing around a line of TEXT and have to grow with the
+    // type. A constant that looks right at font 18 is a hairline at 40 and a
+    // chasm at 9, and this kit changes font size at runtime (`font.bigger` /
+    // `font.smaller`), so the wrong version is visibly wrong within one
+    // keystroke.
+    //
+    // BOTH ARE STYLE PADDING, and a Length carries the scaling natively: the pack says
+    // `0.34rem`, `rem` is the root font size, and the value scales with the type on
+    // its own -- and a pack can pin a pixel count instead without the widget
+    // needing a second code path for it.
+    i32 padPane = style_of(c, "tabbar").padding.top;
+    i32 padTabY = style_of(c, "control").padding.top;
+    d.barPadTop = padPane;
+    d.tabPadY = padTabY;
+    i32 barH = padPane + rowH + padTabY * 2;
+    d.barH = barH;
+    i32 cw = tm.charW;
+
+    d.titleRect.clear();
+    d.closeRect.clear();
+    d.barLabels.clear();
+    d.barClosable.clear();
+    for 0..kids.len() : i {
+        d.barLabels.push(kids[i].label);
+        d.barClosable.push(kids[i].closable);
+    }
+    if (n == 0) { return out; }
+
+    // Columns measured from INSIDE the pane inset, since that is where the
+    // strip starts.
+    i32 barW = rpx.w - padPane;
+    if (barW < cw) { barW = rpx.w; }
+    i32 cols = barW / cw;
+    i32 x = 0;
+    for (size_t i = 0; i < n; ++i) {
+        i32 x0 = x;
+        i32 want = 2;
+        if (i < d.barLabels.len()) { want += i32(d.barLabels[i].len()); }
+        // A CLOSABLE TAB IS TWO COLUMNS WIDER: the x and a column after it.
+        bool closable = i < d.barClosable.len() && d.barClosable[i];
+        i32 full = closable ? want + 2 : want;
+        want = full;
+        if (x + want > cols) { want = cols - x; }
+        if (want < 0) { want = 0; }
+        x += want;
+        // The x only when the whole title fits: a cut title has nowhere honest to put it.
+        if (closable && want == full) {
+            d.closeRect.push(Rect(rpx.x + padPane + (x - 2) * cw, rpx.y + padPane,
+                                  2 * cw, rowH + padTabY * 2));
+        } else {
+            d.closeRect.push(Rect(0, 0, 0, 0));
+        }
+        // The clickable span is the title and its own two spaces -- the reversed
+        // block, which is what a person sees as "the tab". The separator column
+        // is deliberately outside it, so a click in the gap between two tabs
+        // selects neither rather than whichever one happened to own the column.
+        // The whole BUTTON: the text row grown by the tab's internal padding,
+        // sitting below the pane's inset. This one rect is both the click
+        // target and the active tab's highlight, which is what a button is --
+        // its padding is part of it, so clicking the air beside the label
+        // selects the tab, and the highlight wraps the label instead of
+        // cropping to it.
+        d.titleRect.push(Rect(rpx.x + padPane + x0 * cw, rpx.y + padPane,
+                              (x - x0) * cw, rowH + padTabY * 2));
+        // One plain column between tabs so adjacent reversed titles do not merge
+        // into one block.
+        x += 1;
+        if (x > cols) { x = cols; }
+    }
+
+    // The active child gets everything below the bar; every other child gets an
+    // EMPTY rect and is therefore neither painted nor clickable.
+    for (size_t i = 0; i < n; ++i) {
+        if (int(i) != d.active || rpx.h <= barH) {
+            out.push(Rect(0, 0, 0, 0));
+        } else {
+            out.push(Rect(rpx.x, rpx.y + barH, rpx.w, rpx.h - barH));
+        }
+    }
+    return out;
+}
+
+export function paint(UiCore* c, State* d, Rect rpx, bool focused) -> void {
+    size_t n = d.children.len();
+    if (n == 0) { return; }
+
+    // The BAR is this widget's own text, one line of it. The child is LAID OUT by
+    // this widget, not rendered by it, so it gets a pixel rect and paints itself.
+    // The TEXT ROW only. Both paddings are empty space around the glyphs, so the
+    // glyph row sits inside the pane inset AND the tab's own padding.
+    i32 rowH = d.barH - d.barPadTop - d.tabPadY * 2;
+    if (rowH < 1) { rowH = d.barH; }
+    i32 barW = rpx.w - d.barPadTop;
+    if (barW < 1) { barW = rpx.w; }
+    i32 textY = rpx.y + d.barPadTop + d.tabPadY;
+
+    // THE ACTIVE TAB'S FILL IS CHROME, SO IT IS DECOR AND NOT A CELL BACKGROUND.
+    //
+    // A cell background is a RECTANGLE by construction, so the first tab, when
+    // active, would paint a square block over exactly the quarter-circle the card
+    // had rounded: the pane would come out square at the top left while its other
+    // three corners stayed round.
+    //
+    // In decor it is ONE rounded quad instead of a background write per cell
+    // across the tab's width, it carries the card's radius so the corner IS the
+    // card's arc (top-left and top-right alike), and it costs no layout -- the
+    // column arithmetic and `titleRect` are untouched.
+    //
+    // Emitted BEFORE the text, because decor is drawn in emission order and the
+    // label has to sit on top of its own highlight.
+    //
+    // The radius MATCHES the card's rather than being smaller: on rects that
+    // share a corner, a larger radius curves further inward, so the card's own
+    // value is the tightest one that cannot poke outside the arc beneath it.
+    if (d.active >= 0 && d.active < int(d.titleRect.len())) {
+        Rect hi = d.titleRect[size_t(d.active)];
+        if (hi.w > 0 && hi.h > 0) {
+            // ONE OWNER FOR THE HIGHLIGHT: `panel` carries both its colour and
+            // its radius, so a pack can round the active tab without rounding
+            // every pane.
+            ResolvedStyle pn = style_of(c, "panel");
+            decor_fill(&c.decor, hi, pn.bg, 0, pn.cornerRadius.tl);
+        }
+    }
+
+    if (barW <= 0 || rowH <= 0) { return; }
+
+    // THE ACTIVE TAB IS NOT REVERSE VIDEO. Reverse swaps the surface's own
+    // foreground and background, so the selected tab would come out as a hard
+    // near-white block -- the loudest mark on the screen sitting on a label, not
+    // on content -- and it would fight the card underneath, because an opaque
+    // block is the one thing a surface cannot show through.
+    //
+    // Selected is said twice instead, quietly: full-strength text where the
+    // others are muted, on the panel fill -- one step ABOVE the card, so the
+    // tab reads as a raised part of the pane rather than a hole punched in it.
+    // Two signals because either alone is weak at a glance, and because the
+    // brightness alone still works if a theme sets the two fills equal.
+    //
+    // The bar is left TRANSPARENT rather than filled: the card behind it is
+    // what a tab should sit on, and filling here would hide the card exactly
+    // where its top edge and corners are. The active tab's own fill obeys that
+    // too: it is decor (above).
+    // The active title asserts NO colour -- it resolves to whatever the surface
+    // uses -- which is what the root style means, so it reads from `default`
+    // rather than from a token named DEFAULT.
+    for (size_t i = 0; i < n; ++i) {
+        if (i >= d.titleRect.len()) { break; }
+        Rect tr = d.titleRect[i];
+        if (tr.w <= 0) { continue; }
+        // NO background, for either state. The active tab's fill is decor, so the
+        // card (and the highlight) show through -- which is the whole reason a
+        // surface can be rounded at all.
+        string styleName = int(i) == d.active ? string("default") : string("muted");
+        // A MARK OUTRANKS BOTH, because it is the one thing on this bar that is
+        // news. Active-versus-idle says where you are, which you already know;
+        // a mark says where something happened while you were elsewhere. Its style
+        // brings its own colour and weight.
+        //
+        // It is not suppressed on the active tab. Whoever set it decides when it
+        // is answered -- a bar that silently cleared the mark under the cursor
+        // would make "mark it, then raise it" behave differently from "raise it,
+        // then mark it", for reasons invisible from the caller's side.
+        string mark = tab_style(d, d.children[i]);
+        if (mark.len() > 0) { styleName = mark; }
+        string title;
+        if (i < d.barLabels.len()) { title = d.barLabels[i]; }
+        // Drawn INTO the title rect `arrange` computed -- the click target and the
+        // highlight -- so the label and the rect around it cannot disagree.
+        put_line_text(c, tr.x, textY, tr.w, string(" ") + title + string(" "), styleName,
+                      COLOR_DEFAULT);
+        // THE CLOSE x, muted: it is chrome on the title, not part of the name. ASCII for
+        // the atlas reason the tree gives for its markers.
+        if (i < d.closeRect.len() && d.closeRect[i].w > 0) {
+            Rect cr = d.closeRect[i];
+            put_line_text(c, cr.x, textY, cr.w, "x", "muted", COLOR_DEFAULT);
+        }
+    }
+}
+
+// The child whose close x was pressed, once: -1 when none was since the last take.
+export function take_close_request(State* d) -> int {
+    int asked = d.closeAsked;
+    d.closeAsked = -1;
+    return asked;
+}
+
+// Which tab's close x is under a point, or -1.
+function hit_close(State* d, i32 x, i32 y) -> int {
+    for 0..len(d.closeRect) : i {
+        Rect r = d.closeRect[i];
+        if (r.w > 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h) { return int(i); }
+    }
+    return -1;
+}
+
+// A pane IS its tab bar plus the child under it, so this is the widget that
+// knows where a pane's edges are -- and therefore the one that can say the card
+// goes here. Its parent Pane forwards layout to a stack and never learns its own
+// rect, which is exactly why the declaration is not there.
+export function surface(State* d) -> bool { return true; }
+
+// A drop near the CENTRE of this pane is a merge: take the node as-is. Tabs
+// declares no ChildType, so nothing wraps it -- that absence is the whole
+// difference between this and a split, using the same AdoptChild command.
+//
+// Near an edge it answers Ignore and lets the event keep rising, because the
+// widget that lays panes out is the one that can turn an edge into a split, and
+// it is nowhere near here. This widget does not know what a split is, and does
+// not know a PaneStack exists.
+export function drop(State* d, Rect r, int dragged, int x, int y) -> WidgetCmd {
+    // THE BAR ITSELF IS A MERGE TARGET, and it has to be one explicitly.
+    //
+    // The centre test below asks for the middle fifth of this widget's rect,
+    // and that rect spans the bar AND the page under it -- so the title row,
+    // sitting at the very TOP, is never within it. Dropping a tab onto a tab
+    // bar, the plainest "put it here" gesture there is, would therefore fall
+    // through to the container and come back as a SPLIT: a pane dragged out
+    // could not be dragged back.
+    //
+    // Asked of `titleRect`, which the paint just wrote, rather than derived
+    // from `r`: the titles are laid out one column at a time and only that loop
+    // knows where they landed, which is the same reason hit-testing a title
+    // reads it. A drop ON a title inserts THERE, so the bar can also be
+    // reordered by dragging within it.
+    int at = hit_title(d, x, y);
+    if (at >= 0) { return cmd_adopt(dragged, at); }
+    // The empty stretch of bar to the right of the last title is still bar.
+    if (d.barH > 0 && y >= r.y && y < r.y + d.barH
+        && x >= r.x && x < r.x + r.w) {
+        return cmd_adopt(dragged, int(d.children.len()));
+    }
+    if (!drop_is_merge(r, x, y)) { return cmd_ignore(); }
+    return cmd_adopt(dragged, int(d.children.len()));
+}
+
+// A press on a title selects that tab, immediately. Selecting on press rather
+// than release is what makes a click feel instant; if the press turns into a
+// drag, it then moves a tab the user can already see.
+export function mouse_press(State* d, Rect r, i32 x, i32 y) -> WidgetCmd {
+    // The x asks to close its tab, and does not select it.
+    int closing = hit_close(d, x, y);
+    if (closing >= 0 && closing < int(d.children.len())) {
+        d.closeAsked = d.children[size_t(closing)];
+        return cmd_consumed();
+    }
+    int which = hit_title(d, x, y);
+    if (which < 0) { return cmd_ignore(); }
+    set_active(d, which);
+    return cmd_consumed();
+}
+
+// The child a press on a title would drag out. Returning the CHILD NODE rather
+// than a tab index is what lets the driver stay generic: once it knows which
+// node is moving, the drop is the ordinary bubble, so dragging needs no command
+// vocabulary of its own.
+export function drag_handle(State* d, Rect r, i32 x, i32 y) -> int {
+    if (hit_close(d, x, y) >= 0) { return -1; }
+    int which = hit_title(d, x, y);
+    if (which < 0 || which >= int(d.children.len())) { return -1; }
+    return d.children[which];
+}
+
+export function children(State* d) -> int[] { return clone(d.children); }
+
+// Only the ACTIVE tab, for traversal. `children` above still reports every tab,
+// and the difference is the point: containment has to see a hidden tab (dropping
+// a pane into one would build the same cycle as dropping it into a visible one),
+// while focus must never enter it.
+export function visible_children(State* d) -> int[] {
+    int[] out;
+    if (d.active >= 0 && d.active < int(d.children.len())) {
+        out.push(d.children[d.active]);
+    }
+    return out;
+}

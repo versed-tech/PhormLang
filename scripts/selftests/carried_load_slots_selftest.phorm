@@ -1,0 +1,40 @@
+// Regression: LoopCarriedLoad carried one stack buffer's store into ANOTHER buffer's load.
+// An address through `lea v, [slot]` names its object by frame slot with an empty base, so
+// two different stack buffers compared equal on the base alone. At -O2, `b[i] = a[i-1] +
+// src[i]` then read b's previous store as a[i-1]: 1476 instead of 1125, both engines.
+// stack_prefix is the same loop on ONE buffer, where the promotion is correct and must stay.
+import testkit;
+
+function stack_prefix(int n) -> int {
+    int<64> dst;
+    int<64> src;
+    for (int k = 0; k < 64; ++k) { src[k] = k; }
+    dst[0] = src[0] + 1;
+    int i = 1;
+    while (i < n) {
+        dst[i] = dst[i - 1] + src[i];
+        ++i;
+    }
+    return dst[n - 1];
+}
+
+function two_slots(int n) -> int {
+    int<64> a;
+    int<64> b;
+    int<64> src;
+    for (int k = 0; k < 64; ++k) { a[k] = 1000 + k; src[k] = k; }
+    b[0] = 0;
+    int i = 1;
+    while (i < n) {
+        b[i] = a[i - 1] + src[i];
+        ++i;
+    }
+    return b[n - 1];
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("one stack buffer: carried prefix (1 + sum 1..63)", stack_prefix(64), 2017);
+    fails += eq_i("two stack buffers: a[62] + src[63], not b's own store", two_slots(64), 1125);
+    return fails;
+}

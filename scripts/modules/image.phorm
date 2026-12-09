@@ -1,0 +1,160 @@
+// image.phorm -- colours and images in ordinary memory: Color, and Image (RGBA bytes, top row
+// first) with what is done to one on the CPU (made, cropped, mirrored, copied onto another, read
+// a pixel at a time, saved as PPM). No GL and no window: the PNG and GIF codecs, the GL kit, and a
+// headless browser's screenshots (cdp) all hand images back as this one type, and a program that
+// only reads or writes images does not load a graphics stack to get it.
+//
+// Moved out of gl_kit (2026-12-03), where it began as the kit's capture type; what touches the
+// framebuffer (`screenshot(Window*)`, `pixel(Window*, ...)`) stays there.
+
+import std;
+
+export struct Color { float r; float g; float b; float a; };
+
+// The constructors take DOUBLE, not float, and narrow once here. A literal is a double, so a
+// float parameter would put `float(0.5)` at every call site, and these are called with literals
+// constantly. Narrowing is explicit in Phorm, so this is the one place it belongs.
+export function Color(double r, double g, double b, double a) -> Color {
+    Color c;
+    c.r = float(r); c.g = float(g); c.b = float(b); c.a = float(a);
+    return c;
+}
+
+// The 0-255 CHANNEL form, beside the packed one below. Both exist because both
+// are how colours are actually written: a theme file packs them into one hex
+// word, while code that has computed a channel holds four separate numbers and
+// would otherwise pack them only to have them unpacked again.
+export function rgba(int r, int g, int b, int a) -> Color {
+    Color c;
+    c.r = float(r) / 255.0;
+    c.g = float(g) / 255.0;
+    c.b = float(b) / 255.0;
+    c.a = float(a) / 255.0;
+    return c;
+}
+
+// 0xRRGGBBAA, the way a theme file writes a colour, so `ui_config` themes are
+// read straight through without a channel shuffle.
+export function rgba(u32 hex) -> Color {
+    Color c;
+    c.r = float((hex >> 24) & 255) / 255.0;
+    c.g = float((hex >> 16) & 255) / 255.0;
+    c.b = float((hex >> 8)  & 255) / 255.0;
+    c.a = float(hex & 255) / 255.0;
+    return c;
+}
+
+// =============================================================================
+// Images
+// =============================================================================
+//
+// Pixels in ordinary memory, RGBA, top row first. Needs no destructor: the only
+// owning field is an Array, which the compiler already cleans up -- adding one
+// would be the kind of manual release this module exists to avoid.
+
+export struct Image {
+    u8[] pixels;
+    int width;
+    int height;
+};
+
+export function image(int width, int height, Color c) -> Image {
+    Image img;
+    img.width = width;
+    img.height = height;
+    u8 r = u8(c.r * 255.0);
+    u8 g = u8(c.g * 255.0);
+    u8 b = u8(c.b * 255.0);
+    u8 a = u8(c.a * 255.0);
+    reserve(img.pixels, width * height * 4);
+    for 0..(width * height) : i {
+        push(img.pixels, r); push(img.pixels, g);
+        push(img.pixels, b); push(img.pixels, a);
+    }
+    return img;
+}
+
+// A sub-rectangle as a new image. Clamped rather than checked, because a crop
+// that runs off the edge is a layout bug in the caller and returning a smaller
+// image is more useful than refusing.
+export function crop(const Image* src, int x, int y, int w, int h) -> Image {
+    if (x < 0) { x = 0; }
+    if (y < 0) { y = 0; }
+    if (x + w > src.width) { w = src.width - x; }
+    if (y + h > src.height) { h = src.height - y; }
+    Image out;
+    out.width = w;
+    out.height = h;
+    if (w <= 0 || h <= 0) { return out; }
+    // Row at a time, for the same reason as the flip in screenshot: a per-byte
+    // push loop is fine under the JIT and unusable under the interpreter.
+    resize(out.pixels, w * h * 4);
+    size_t rowBytes = w * 4;
+    for 0..h : row {
+        // Not `from`/`to`: `from` is the keyword that opens an extern block.
+        const u8* srcRow = begin(src.pixels) +@ (((y + row) * src.width + x) * 4);
+        u8* dstRow = begin(out.pixels) +@ (row * rowBytes);
+        memcpy(dstRow, srcRow, rowBytes);
+    }
+    return out;
+}
+
+// `src` mirrored left to right.
+export function flip_h(const Image* src) -> Image {
+    Image out;
+    out.width = src.width;
+    out.height = src.height;
+    resize(out.pixels, src.width * src.height * 4);
+    for 0..src.height : y {
+        for 0..src.width : x {
+            size_t a = size_t((y * src.width + x) * 4);
+            size_t b = size_t((y * src.width + (src.width - 1 - x)) * 4);
+            for 0..4 : k { out.pixels[b + k] = src.pixels[a + k]; }
+        }
+    }
+    return out;
+}
+
+// `src` copied onto `dst` with its top-left at (x, y), every pixel replaced (no blending); what
+// falls outside `dst` is dropped.
+export function blit(Image* dst, const Image* src, int x, int y) -> void {
+    for 0..src.height : sy {
+        int dy = y + sy;
+        if (dy < 0 || dy >= dst.height) { continue; }
+        for 0..src.width : sx {
+            int dx = x + sx;
+            if (dx < 0 || dx >= dst.width) { continue; }
+            size_t a = size_t((sy * src.width + sx) * 4);
+            size_t b = size_t((dy * dst.width + dx) * 4);
+            for 0..4 : k { dst.pixels[b + k] = src.pixels[a + k]; }
+        }
+    }
+}
+
+// Written as binary PPM (P6): lossless, and it needs NO dependency. PNG would be
+// the obvious choice and is deliberately not done here -- it needs a zlib stream
+// for IDAT plus a CRC32 per chunk (`gzip` makes gzip containers, not zlib ones).
+export function save_ppm(const Image* img, const string path) -> bool {
+    string out;
+    append(out, `P6\n{img.width} {img.height}\n255\n`);
+    for 0..(img.width * img.height) : i {
+        append(out, char(img.pixels[i * 4]));
+        append(out, char(img.pixels[i * 4 + 1]));
+        append(out, char(img.pixels[i * 4 + 2]));
+    }
+    FsResult<bool> r = write_text(path, out);
+    return r.tag != Result<string, bool>::error;
+}
+
+// The colour at one pixel of an image, so a caller can assert on a capture with
+// the same type it drew with.
+export function pixel(const Image* img, int x, int y) -> Color {
+    Color c;
+    if (x < 0 || y < 0 || x >= img.width || y >= img.height) { return c; }
+    size_t at = (y * img.width + x) * 4;
+    c.r = float(img.pixels[at]) / 255.0;
+    c.g = float(img.pixels[at + 1]) / 255.0;
+    c.b = float(img.pixels[at + 2]) / 255.0;
+    c.a = float(img.pixels[at + 3]) / 255.0;
+    return c;
+}

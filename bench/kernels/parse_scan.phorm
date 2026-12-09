@@ -1,0 +1,102 @@
+// Text scans -- bench tool input (pure module, no imports).
+//
+// Three byte scans over the same 256 KiB text, read once per call so the branch
+// predictor cannot learn it.
+// The text is mostly ASCII letters, with commas, newlines and some multi-byte
+// UTF-8 sequences, valid and not, mixed in.
+
+// csv_split_count: count CSV fields per line. Hypothesis: a two-way byte classification whose
+// arms update different counters.
+export function csv_split_count(u8* text, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int fields = 1;
+        int lines = 0;
+        i64 sum = 0;
+        int i = 0;
+        while (i < n) {
+            int c = text[i];
+            if (c == 44) {
+                ++fields;
+            } else if (c == 10) {
+                sum += i64(fields * (lines % 7 + 1));
+                fields = 1;
+                ++lines;
+            }
+            ++i;
+        }
+        acc += sum + lines + t;
+        ++t;
+    }
+    return acc;
+}
+
+// line_hash: an FNV-1a hash per line. Hypothesis: an inner loop with a data-dependent early
+// exit (the newline) nested in the outer scan.
+export function line_hash(u8* text, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        i64 sum = t;
+        int i = 0;
+        while (i < n) {
+            u32 h = 2166136261;
+            while (i < n && text[i] != 10) {
+                h = (h ^ u32(text[i])) * u32(16777619);
+                ++i;
+            }
+            sum += h;
+            ++i;
+        }
+        acc += sum;
+        ++t;
+    }
+    return acc;
+}
+
+// utf8_validate_ascii: UTF-8 validation with an ASCII fast path (lead-byte ranges and continuation
+// bytes; no overlong or surrogate checks). Hypothesis: the fast path's one compare
+// per byte and how the rare multi-byte arm is laid out around it.
+export function utf8_validate_ascii(u8* text, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int valid = 0;
+        int bad = 0;
+        int i = 0;
+        while (i < n) {
+            int c = text[i];
+            if (c < 128) {
+                ++valid;
+                ++i;
+            } else {
+                int need = 0;
+                if (c >= 194 && c <= 223) { need = 1; }
+                else if (c >= 224 && c <= 239) { need = 2; }
+                else if (c >= 240 && c <= 244) { need = 3; }
+                if (need == 0 || i + need >= n) {
+                    ++bad;
+                    ++i;
+                } else {
+                    int ok = 1;
+                    int k = 1;
+                    while (k <= need) {
+                        if ((text[i + k] & 192) != 128) { ok = 0; }
+                        ++k;
+                    }
+                    if (ok == 1) {
+                        ++valid;
+                        i += need + 1;
+                    } else {
+                        ++bad;
+                        ++i;
+                    }
+                }
+            }
+        }
+        acc += i64(valid) * 3 + bad + t;
+        ++t;
+    }
+    return acc;
+}

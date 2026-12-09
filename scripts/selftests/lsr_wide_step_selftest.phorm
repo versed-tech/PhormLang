@@ -1,0 +1,34 @@
+// Self-test: a loop-strength-reduced IV whose constant step does not fit a sign-extended
+// imm32. x86 ADD/SUB/IMUL take an imm32 that the CPU sign-extends; a step of 2^32 must be
+// materialized in a register: `add r13, 4294967296` encodes as `add r13, 0`, and every
+// iteration sees the same value (JIT only -- the interpreter adds 64 bits).
+import testkit;
+
+// Out of line, so the reduced value is consumed per iteration rather than folded away.
+#noinline function high_half(u64 v) -> u64 {
+    return v >> 32;
+}
+
+#noinline function wide_step_sum(int n) -> u64 {
+    u64 acc = 0;
+    for 0..n : i { acc += high_half(u64(i) * 4294967296); }
+    return acc;
+}
+
+// A negative wide step, and one that is a multiply rather than an add.
+#noinline function wide_neg_step_sum(int n) -> u64 {
+    u64 acc = 0;
+    for 0..n : i { acc += high_half(u64(0) - u64(i) * 8589934592); }
+    return acc;
+}
+
+function main() -> int {
+    int fails = 0;
+    // high_half(i * 2^32) == i, so the sum over 0..99 is 4950.
+    fails += eq_i("IV step 2^32", int(wide_step_sum(100)), 4950);
+    // 0 - i*2^33 has high half 2^32 - 2i for i >= 1 (and 0 for i == 0).
+    u64 want = 0;
+    for 1..10 : i { want += u64(4294967296) - u64(2 * i); }
+    fails += eq_i("IV step -2^33 (high bits)", int(wide_neg_step_sum(10) - want), 0);
+    return fails;
+}

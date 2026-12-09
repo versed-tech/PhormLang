@@ -1,0 +1,59 @@
+import array;
+import string;
+
+// Minimal repro for the multi-worker spawn/die crash seen in
+// server_demo.phorm. Spawns N short-lived actors in a tight loop and
+// waits for them to finish. Run with PHORM_WORKERS=4 PHORM_JIT=1.
+
+actor _worker(int id) {
+    // Do a trivial amount of work and exit.
+    int x = id * 2;
+    int y = x + 1;
+}
+
+function main(int argc, char** argv) -> int {
+    string[] args;
+    for (int i = 0; i < argc; ++i) { push(args, string(argv[i])); }
+    int n = 20000;
+    if (len(args) > 1) {
+        int parsed = 0;
+        size_t i = 0;
+        string s = args[1];
+        while (i < len(s)) {
+            parsed = parsed * 10 + int(charAt(s, i)) - int('0');
+            ++i;
+        }
+        n = parsed;
+    }
+
+    print(`Spawning {n} short-lived actors...`);
+
+    actor<_worker>*[] handles;
+    reserve(handles, n);
+
+    int i = 0;
+    while (i < n) {
+        actor<_worker>* a = spawn(_worker, i);
+        push(handles, a);
+        ++i;
+    }
+
+    // Wait for all to die.
+    int alive_count = 1;
+    int waits = 0;
+    while (alive_count > 0 && waits < 500) {
+        alive_count = 0;
+        size_t j = 0;
+        while (j < len(handles)) {
+            if (alive(handles[j])) { ++alive_count; }
+            ++j;
+        }
+        if (alive_count > 0) {
+            sleep_ms(10);
+            ++waits;
+        }
+    }
+
+    print(`Done. alive_count={alive_count} waits={waits}`);
+    return alive_count == 0 ? 0 : 1;
+}

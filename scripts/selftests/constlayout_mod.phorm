@@ -1,0 +1,18 @@
+// array_from_const_enum_selftest's module: a recursive enum (sized late, its payloads hold it)
+// and a function taking it const, so this module's interface names `const CNode` -- the shape of
+// json's JsonValue and its `contains(const JsonValue v, ...)`.
+import string;
+import array;
+import umap;
+
+export enum CNode {
+    Leaf(int),
+    Kids(CNode[]),
+    Named(umap<string, CNode>)
+};
+
+export function cn_leaf(int n) -> CNode { return CNode::Leaf(n); }
+
+export function cn_is_leaf(const CNode v) -> bool {
+    return v.tag == CNode::Leaf;
+}

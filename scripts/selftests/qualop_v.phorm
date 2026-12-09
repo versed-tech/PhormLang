@@ -1,0 +1,2 @@
+// qualified_operator_selftest: the type qualop_a / qualop_b / qualop_m all overload.
+export struct QV { int n; };

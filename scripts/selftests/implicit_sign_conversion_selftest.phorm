@@ -1,0 +1,31 @@
+// implicit_sign_conversion_selftest.phorm -- an implicit integer conversion that changes signedness
+// into a type narrower than 64 bits converts the value as the explicit cast does. It used to keep the
+// source's register form: `u8 b = s[i]` of a char 200 held -56 sign-extended, so `table[b]` read 56
+// bytes before the table (regex's `u8 b = u8(pat[pos])`, its conversion removed). Each value is read
+// at full width, where the two forms differ.
+import testkit;
+
+#noinline function byte_of(char* s, size_t i) -> u64 { u8 b = s[i]; u64 w = b; return w; }
+#noinline function index_by(char* s, size_t i, u8* table) -> int { u8 b = s[i]; return table[b]; }
+#noinline function char_of(u8 v) -> i64 { char c = v; i64 w = c; return w; }
+#noinline function u32_of(int v) -> u64 { u32 u = v; u64 w = u; return w; }
+#noinline function int_of(u32 v) -> i64 { int i = v; i64 w = i; return w; }
+#noinline function u16_of(i16 v) -> u64 { u16 u = v; u64 w = u; return w; }
+#noinline function u32_of_i8(i8 v) -> u64 { u32 u = v; u64 w = u; return w; }
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+    char<2> s;
+    s[0] = char(200);
+    u8<256> table;
+    table[200] = 7;
+    fails += eq_z("u8 from a char 200, read as a u64", byte_of(&s[0], 0), 200);
+    fails += eq_i("u8 from a char 200, as an index", index_by(&s[0], 0, &table[0]), 7);
+    fails += eq_i("char from a u8 200, read as an i64", int(char_of(200)), -56);
+    fails += eq_z("u32 from an int -1, read as a u64", u32_of(-1), 4294967295);
+    fails += eq_i("int from a u32 0xFFFFFFFF, read as an i64", int(int_of(4294967295)), -1);
+    fails += eq_z("u16 from an i16 -1, read as a u64", u16_of(-1), 65535);
+    fails += eq_z("u32 from an i8 -1, read as a u64", u32_of_i8(-1), 4294967295);
+    return fails;
+}

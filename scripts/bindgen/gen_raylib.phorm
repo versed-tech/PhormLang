@@ -1,0 +1,51 @@
+// gen_raylib.phorm -- bindgen driver for official raylib.h
+//
+// Invoke from the repo root:
+//   phorm scripts/bindgen/gen_raylib.phorm              # write the shipped module
+//   phorm scripts/bindgen/gen_raylib.phorm --out trace  # write elsewhere, to diff first
+//
+// Writes the SHIPPED module: scripts/modules/raylib.phorm
+//
+// This is the single source of truth. Hand-written additions belong in
+// scripts/modules/raylib_ext.phorm.
+//
+// Regeneration is LOSSLESS: `library_posix` and `library_comment` express the
+// platform-conditional `#from` block, generated_bindings_selftest checks this
+// file against a fresh run, and `--out` exists so a doubtful run can be diffed
+// without touching the shipped module.
+//
+// The options live in the `bindgen_specs` module, shared with that gate.
+
+import bindgen_specs;
+import bindgen;
+import result;
+import string;
+import array;
+import fs;
+import args;
+import optional;
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(&specs, str_opt("out", 'o',
+        "write the generated module into this directory instead of scripts/modules"));
+
+    ArgsResult<ArgResult> pr = parse_args_strict(args_view(argc, argv), specs);
+    if (pr.tag == ArgsResult<ArgResult>::error) {
+        print(`{pr.error}`);
+        print(format_help("gen_raylib", specs));
+        return 2;
+    }
+
+    BindgenOptions opts = raylib_bindgen_options();
+    opts = redirect_output(opts, get_str_or(&pr.ok, "out", ""));
+
+    Result<string, bool> r = generate_bindings(opts);
+    if (r.tag == Result<string, bool>::error) {
+        print(`bindgen failed: {r.error}`);
+        return 1;
+    }
+    print(`wrote {opts.output}`);
+    print("hand-written extras: scripts/modules/raylib_ext.phorm");
+    return 0;
+}

@@ -1,0 +1,39 @@
+// Numerics test: dual -- forward-mode derivatives. Each rule against its
+// closed form, a generic function differentiated through the same code that
+// evaluates it, and the value unchanged by carrying a derivative.
+import math;
+import dual;
+import testkit;
+
+// One function, generic over its number type.
+function<N> f(N x) -> N {
+    return exp(x * x) / (1.0 + x) - sqrt(x) * log(x + 2.0);
+}
+
+function close(double a, double b) -> bool { return fabs(a - b) <= 1.0e-14 * (1.0 + fabs(b)); }
+
+function main() -> int {
+    int fails = 0;
+    double x0 = 0.7;
+    Dual x = Dual(x0, 1.0);
+
+    fails += ok("product rule", close((x * x).d, 2.0 * x0));
+    fails += ok("quotient rule", close((1.0 / x).d, -1.0 / (x0 * x0)));
+    fails += ok("exp", close(exp(x).d, exp(x0)));
+    fails += ok("log", close(log(x).d, 1.0 / x0));
+    fails += ok("sqrt", close(sqrt(x).d, 0.5 / sqrt(x0)));
+    fails += ok("a constant has no derivative", Dual(3.0).d == 0.0);
+
+    // f'(x) = exp(x^2) (2x (1 + x) - 1) / (1 + x)^2 - log(x + 2) / (2 sqrt x) - sqrt x / (x + 2)
+    double want = exp(x0 * x0) * (2.0 * x0 * (1.0 + x0) - 1.0) / ((1.0 + x0) * (1.0 + x0))
+                - log(x0 + 2.0) / (2.0 * sqrt(x0)) - sqrt(x0) / (x0 + 2.0);
+    Dual fx = f<Dual>(x);
+    fails += ok("a generic function's derivative", close(fx.d, want));
+    fails += ok("the value is the double instantiation's, bit for bit", fx.v == f<double>(x0));
+
+    Dual acc = Dual(1.0, 0.0);
+    acc *= x;
+    acc += x;
+    fails += ok("compound assignment", close(acc.v, 2.0 * x0) && close(acc.d, 2.0));
+    return fails;
+}

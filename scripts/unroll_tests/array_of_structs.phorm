@@ -1,0 +1,9 @@
+import string;
+struct Pt { int x; int y; }
+function main() -> int {
+    Pt<4> ps = noinit;
+    for 0..4 : i { ps[i].x = int(i); ps[i].y = int(i) + 10; }
+    int s = 0;
+    for 0..4 : i { s = s + ps[i].x * ps[i].y; }
+    print(`r={s}`); return 0;
+}

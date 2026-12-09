@@ -1,0 +1,21 @@
+// diff_lines.phorm -- which lines of a file an edit added, for a tool that reports only on new code
+// (tools/dup_detect.phorm, tools/lint.phorm, as the edit hook runs them).
+import array;
+import string;
+import git;
+import unidiff;
+
+// The line numbers `git diff HEAD` adds to `path` (relative to `root`), marked in `added` (index =
+// line number). False when git could not say: the caller then treats every line as new.
+export function git_added_lines(const string root, const string path, bool[]* added) -> bool {
+    u8[] raw;
+    string why;
+    if (!run_git("git", root, ["diff", "-U0", "HEAD", "--", path], &raw, &why)) { return false; }
+    for classify(bytes_to_string(&raw)) : u {
+        if (u.kind != LINE_ADDED || u.newNo <= 0) { continue; }
+        const size_t n = u.newNo;
+        while (len(added) <= n) { added.push(false); }
+        added[n] = true;
+    }
+    return true;
+}

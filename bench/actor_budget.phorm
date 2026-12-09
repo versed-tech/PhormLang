@@ -1,0 +1,112 @@
+// bench/actor_budget.phorm -- what the actor reduction budget (`actor-reduction-budget`) buys and
+// costs. Run under bench/ab.phorm with PHORM_WORKERS=1 and the budget per config, e.g.
+//
+//   phorm bench/ab.phorm --rounds 8 --target bench/actor_budget.phorm \
+//       b2000:PHORM_ACTOR_REDUCTION_BUDGET=2000,PHORM_WORKERS=1 \
+//       b10000:PHORM_ACTOR_REDUCTION_BUDGET=10000,PHORM_WORKERS=1
+//
+// Throughput: an actor computing fib(32) (charged at each call-cycle entry) and one running a long
+// loop (charged at the loop head) -- a bigger budget preempts them less often.
+// Latency: on one worker, a hog actor spins while a ticker actor timestamps its own loop; every gap
+// in the ticker's timestamps is a quantum the hog held the worker, so the mean gap is how long
+// another actor waits -- what a bigger budget costs.
+
+import std;
+import profile;
+
+function fib(int n) -> int {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+int g_fib = 0;
+int g_fib_pre = 0;
+actor fib_actor() receives int {
+    int n = receive();
+    g_fib = fib(n);
+    g_fib_pre = actor_preemption_count(self());
+}
+
+int g_loop = 0;
+int g_loop_pre = 0;
+actor loop_actor() receives int {
+    int n = receive();
+    int s = 0;
+    for (int i = 0; i < n; ++i) { s += (i ^ (i >> 3)) & 7; }
+    g_loop = s;
+    g_loop_pre = actor_preemption_count(self());
+}
+
+int g_hog_done = 0;
+actor hog() receives int {
+    int n = receive();
+    int s = 0;
+    for (int i = 0; i < n; ++i) { s += (i ^ (i >> 3)) & 7; }
+    g_hog_done = s + 1;
+}
+
+double g_gap_sum = 0.0;
+int g_gaps = 0;
+double g_gap_max = 0.0;
+actor ticker() receives int {
+    int _ = receive();
+    i64 t0 = timer_start();
+    double last = 0.0;
+    int seen = actor_preemption_count(self());
+    while (g_hog_done == 0) {
+        double now = timer_elapsed_us(t0);
+        // A lap during which the ticker was preempted is exactly one of the hog's turns on the
+        // worker. Counted by the switch itself, not a gap threshold: the threshold this replaced
+        // (0.25 us) sat above the turns inline charging gives at budget 10000 (~0.2 us) and
+        // averaged ordinary laps instead.
+        const int pre = actor_preemption_count(self());
+        if (pre != seen) {
+            const double gap = now - last;
+            g_gap_sum += gap;
+            ++g_gaps;
+            if (gap > g_gap_max) { g_gap_max = gap; }
+            seen = pre;
+        }
+        last = now;
+    }
+}
+
+function wall_of_fib() -> double {
+    i64 t = timer_start();
+    actor<fib_actor>* a = spawn(fib_actor);
+    send(a, 32);
+    // Blocking, not spinning: ab.phorm pins to one core, which main's spin would share with the
+    // worker (measured: 9x the time and 12-40% spread).
+    wait_for_actor(a, -1);
+    return timer_elapsed_us(t);
+}
+
+function wall_of_loop() -> double {
+    i64 t = timer_start();
+    actor<loop_actor>* a = spawn(loop_actor);
+    send(a, 50000000);
+    wait_for_actor(a, -1);
+    return timer_elapsed_us(t);
+}
+
+function hog_quantum() -> double {
+    actor<ticker>* t = spawn(ticker);
+    actor<hog>* h = spawn(hog);
+    send(t, 0);
+    send(h, 20000000);
+    wait_for_actor(h, -1);
+    wait_for_actor(t, -1);
+    return g_gaps > 0 ? g_gap_sum / double(g_gaps) : 0.0;
+}
+
+function main() -> int {
+    double fib_us = wall_of_fib();
+    double loop_us = wall_of_loop();
+    double quantum_us = hog_quantum();
+    print(`BENCHRESULT fib_actor {fib_us} us`);
+    print(`BENCHRESULT loop_actor {loop_us} us`);
+    print(`BENCHRESULT hog_quantum {quantum_us} us`);
+    print(`# fib={g_fib} preemptions={g_fib_pre}; loop={g_loop} preemptions={g_loop_pre}; ` +
+          `hog gaps={g_gaps} max={g_gap_max} us`);
+    return 0;
+}

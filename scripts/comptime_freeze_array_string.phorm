@@ -1,0 +1,25 @@
+// Spec repro -- comptime value materialization.
+// Acceptance: `Array<string>` returned from `#run` is correct via the
+// per-element copy-ctor path (each element string's data.heap.ptr is a
+// typed store -> class-1 provenance; no value scan). Expected: 0.
+import array;
+import string;
+
+function build() -> string[] {
+    string[] a;
+    push(a, "alpha");
+    push(a, "bravo charlie delta echo foxtrot golf hotel");  // heap elem
+    push(a, "india");
+    return a;
+}
+
+string[] G = #run { return build(); };
+
+function main() -> int {
+    if (len(G) != 3)                                  return 1;
+    if (G[0] != "alpha")                                      return 2;
+    if (G[1] != "bravo charlie delta echo foxtrot golf hotel") return 3;
+    if (G[2] != "india")                                      return 4;
+    print(`comptime_freeze_array_string ok: {len(G)} elems`);
+    return 0;
+}

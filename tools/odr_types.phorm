@@ -1,0 +1,385 @@
+// tools/odr_types.phorm -- a type, or a link-once function, defined in two of the project's C++
+// files.
+//
+// Two `struct UseSite` definitions in two .cpp files compile, LINK, and miscompile: each file is
+// valid alone, a struct emits no symbol, and the inline code instantiated over it (its member
+// functions, `std::vector<UseSite>`'s) is COMDAT, so the linker keeps one copy and discards the
+// other without a word -- one file then runs code laid out for the other's struct. No diagnostic
+// is required and MSVC/clang give none. A plain FUNCTION twin needs no check: two definitions of
+// one signature are a duplicate-symbol link error. A LINK-ONCE function -- `inline`,
+// `constexpr` / `consteval`, a template -- is COMDAT too, so two of one name and signature with
+// different bodies keep one body silently, and those are checked like types (keyed by name and
+// parameter types, so overloads stay apart; `static` ones are internal and skipped).
+//
+// So: every file-scope struct / class / union / enum DEFINITION, keyed by its namespace-qualified
+// name, and every link-once function definition, and a key defined in two different files is
+// reported. File scope = every enclosing
+// brace is a named namespace or an `extern "C"` block; a type nested in another type or a
+// function body has its own scope, and an anonymous namespace's has internal linkage, so
+// neither can clash. Not definitions: a forward declaration, a specialization (`Name<...>`), an
+// out-of-class `Outer::Inner`, a template parameter.
+//
+// Two modes:
+//   (default)   the whole tree: every duplicated name, each definition at file:line.
+//   --file F    only the names F defines. What the edit hook runs.
+// Both exit 2 when a duplicate is found, 0 otherwise.
+//
+// Run from the repository root:
+//   phorm -O2 tools/odr_types.phorm [--file F]
+import std;
+import args;
+import git;
+import bindgen_lex;
+
+// The C++ sources linked into the project's binaries.
+function indexed(string f) -> bool {
+    string[] dirs = ["inphorm/", "platphorm/", "objphorm/", "cophorm/", "transphorm/", "prephorm/",
+                     "stubphorm/", "conphorm/", "phorm/"];
+    string ext = extension(f);
+    if (ext != ".cpp" && ext != ".h" && ext != ".hpp") { return false; }
+    if (f == "conphorm/catch.hpp") { return false; }   // vendored Catch2, its own namespace
+    for dirs : d { if (starts_with(f, d)) { return true; } }
+    return false;
+}
+
+struct TypeDef {
+    string name;   // namespace-qualified
+    string kind;   // struct / class / union / enum
+    string path;
+    int line;
+};
+
+// One brace the scan is inside: whether names declared there are at file scope (a named
+// namespace or an extern "C" block), and the namespace name it adds to a qualified name.
+struct Scope {
+    bool fileScope;
+    string ns;
+};
+
+function is_ident(CToken* t, char* text) -> bool {
+    return t.kind == CTokKind::Ident && t.text == text;
+}
+
+// `tok[i]` an opening `(`: the index just past its matching `)`.
+function skip_parens(CToken[]* tok, size_t i) -> size_t {
+    int depth = 0;
+    while (i < len(*tok)) {
+        const CTokKind k = (*tok)[i].kind;
+        if (k == CTokKind::LParen) { ++depth; }
+        if (k == CTokKind::RParen) { --depth; if (depth == 0) { return i + 1; } }
+        ++i;
+    }
+    return i;
+}
+
+// The type definition a struct / class / union / enum keyword at `tok[i]` starts, appended to
+// `out` when it is one.
+function take_type_def(CToken[]* tok, size_t i, string path, Scope[]* scopes, TypeDef[]* out) -> void {
+    CToken* kw = &(*tok)[i];
+    size_t j = i + 1;
+    if (kw.text == "enum" && j < len(*tok) && (is_ident(&(*tok)[j], "class") || is_ident(&(*tok)[j], "struct"))) {
+        ++j;
+    }
+    // Attributes before the name: alignas(16), __declspec(...), [[...]].
+    while (j < len(*tok)) {
+        CToken* a = &(*tok)[j];
+        if ((is_ident(a, "alignas") || is_ident(a, "__declspec") || is_ident(a, "__attribute__")) &&
+            j + 1 < len(*tok) && (*tok)[j + 1].kind == CTokKind::LParen) {
+            j = skip_parens(tok, j + 1);
+            continue;
+        }
+        if (a.kind == CTokKind::LBracket && j + 1 < len(*tok) && (*tok)[j + 1].kind == CTokKind::LBracket) {
+            while (j < len(*tok) && (*tok)[j].kind != CTokKind::RBracket) { ++j; }
+            j += 2;   // ]]
+            continue;
+        }
+        break;
+    }
+    if (j >= len(*tok) || (*tok)[j].kind != CTokKind::Ident) { return; }   // anonymous
+    CToken* name = &(*tok)[j];
+    ++j;
+    if (j < len(*tok) && is_ident(&(*tok)[j], "final")) { ++j; }
+    if (j >= len(*tok)) { return; }
+    const CTokKind next = (*tok)[j].kind;
+    if (next == CTokKind::Lt) { return; }   // a specialization
+    if (next == CTokKind::Colon) {
+        // `Outer::Inner` defines a nested type elsewhere; `: base` / `: underlying` precedes a
+        // body unless a `;` (an opaque enum declaration) comes first.
+        if (j + 1 < len(*tok) && (*tok)[j + 1].kind == CTokKind::Colon) { return; }
+        while (j < len(*tok) && (*tok)[j].kind != CTokKind::LBrace && (*tok)[j].kind != CTokKind::Semi) { ++j; }
+        if (j >= len(*tok) || (*tok)[j].kind != CTokKind::LBrace) { return; }
+    } else if (next != CTokKind::LBrace) {
+        return;
+    }
+    string q;
+    for *scopes : s {
+        if (len(s.ns) > 0) { q += s.ns; q += "::"; }
+    }
+    q += name.text;
+    out.push(TypeDef{q, kw.text, path, name.line});
+}
+
+// One parameter's type, from its tokens [from, to): the default value (from `=`) and the
+// name (a trailing identifier after at least one type token, not after `::`) dropped, so
+// `const Foo& a = x` and `const Foo& b` key alike.
+function param_types(CToken[]* tok, size_t from, size_t to) -> string {
+    size_t end = from;
+    while (end < to && (*tok)[end].kind != CTokKind::Eq) { ++end; }
+    if (end - from >= 2 && (*tok)[end - 1].kind == CTokKind::Ident &&
+        (*tok)[end - 2].kind != CTokKind::Colon) {
+        end = end - 1;
+    }
+    string s;
+    size_t k = from;
+    while (k < end) {
+        const bool colon = (*tok)[k].kind == CTokKind::Colon;
+        const bool afterColon = k > from && (*tok)[k - 1].kind == CTokKind::Colon;
+        if (len(s) > 0 && !colon && !afterColon) { s += " "; }
+        s += (*tok)[k].text;
+        ++k;
+    }
+    return s;
+}
+
+// The parameter list between `tok[open]` `(` and `tok[close]` `)`, as its types joined by
+// ", " -- what tells overloads apart. Commas inside (), [], <> belong to a parameter.
+function param_signature(CToken[]* tok, size_t open, size_t close) -> string {
+    string sig;
+    int depth = 0;
+    size_t start = open + 1;
+    size_t j = open + 1;
+    while (j <= close) {
+        const CTokKind k = (*tok)[j].kind;
+        if (k == CTokKind::LParen || k == CTokKind::LBracket || k == CTokKind::Lt) { ++depth; }
+        if (k == CTokKind::RParen || k == CTokKind::RBracket || k == CTokKind::Gt) { --depth; }
+        if (k == CTokKind::Shr) { depth -= 2; }
+        if (j == close || (k == CTokKind::Comma && depth == 0)) {
+            if (j > start) {
+                if (len(sig) > 0) { sig += ", "; }
+                sig += param_types(tok, start, j);
+            }
+            start = j + 1;
+        }
+        ++j;
+    }
+    return sig;
+}
+
+// A file-scope FUNCTION definition whose `(` is `tok[i]`, appended to `out` when it is
+// emitted once per file and merged by the linker without a word: `inline`, `constexpr` /
+// `consteval` (implicitly inline), or a template. The same silent COMDAT case as a type --
+// two such definitions of one name and signature keep ONE body -- where a plain function
+// twin is a duplicate-symbol link error and needs no check. `static` (internal) is skipped.
+// `stmtStart` is the first token of the declaration, where the specifiers sit.
+function take_link_once_fn(CToken[]* tok, size_t i, size_t stmtStart, string path, Scope[]* scopes,
+                           TypeDef[]* out) -> void {
+    if (i == 0 || (*tok)[i - 1].kind != CTokKind::Ident) { return; }
+    CToken* name = &(*tok)[i - 1];
+    string[] notNames = ["if", "while", "for", "switch", "return", "sizeof", "decltype", "alignas",
+                         "alignof", "__declspec", "__attribute__", "static_assert", "defined",
+                         "noexcept", "throw", "catch", "operator"];
+    for notNames : nn { if (name.text == nn) { return; } }
+    bool linkOnce = false;
+    bool internal = false;
+    size_t k = stmtStart;
+    while (k + 1 < i) {
+        CToken* s = &(*tok)[k];
+        if (s.kind == CTokKind::Eq) { return; }   // an initializer, not a definition
+        if (s.kind == CTokKind::Ident) {
+            if (s.text == "inline" || s.text == "constexpr" || s.text == "consteval" ||
+                s.text == "template") {
+                linkOnce = true;
+            }
+            if (s.text == "static") { internal = true; }
+        }
+        ++k;
+    }
+    if (!linkOnce || internal) { return; }
+    const size_t close = skip_parens(tok, i) - 1;
+    // Past the parameters: qualifiers, a trailing return type, a ctor's init list -- up to the
+    // body `{`, or a `;` / `=` that makes it a declaration.
+    size_t j = close + 1;
+    while (j < len(*tok)) {
+        const CTokKind kj = (*tok)[j].kind;
+        if (kj == CTokKind::LBrace || kj == CTokKind::Semi || kj == CTokKind::Eq) { break; }
+        if (kj == CTokKind::LParen) { j = skip_parens(tok, j); continue; }
+        ++j;
+    }
+    if (j >= len(*tok) || (*tok)[j].kind != CTokKind::LBrace) { return; }
+    // `A::B::f`: the class qualifiers an out-of-class definition carries.
+    string qual;
+    size_t q = i - 1;
+    while (q >= 3 && (*tok)[q - 1].kind == CTokKind::Colon && (*tok)[q - 2].kind == CTokKind::Colon &&
+           (*tok)[q - 3].kind == CTokKind::Ident) {
+        qual = (*tok)[q - 3].text + "::" + qual;
+        q -= 3;
+    }
+    string full;
+    for *scopes : s {
+        if (len(s.ns) > 0) { full += s.ns; full += "::"; }
+    }
+    full += qual;
+    full += name.text;
+    full += "(" + param_signature(tok, i, close) + ")";
+    out.push(TypeDef{full, "inline function", path, name.line});
+}
+
+// Every file-scope type definition in `src`, and every link-once function definition.
+function collect_defs(string path, string src, TypeDef[]* out, string* why) -> bool {
+    Result<string, LexResult> lr = lex_c(src);
+    if (lr.tag == Result<string, LexResult>::error) {
+        *why = `{path}: {lr.error}`;
+        return false;
+    }
+    CToken[] tok;
+    for lr.ok.tokens : t {
+        if (!tok_is_comment(t.kind)) { tok.push(t); }
+    }
+    Scope[] scopes;
+    // What the next `{` opens, set by the tokens before it.
+    bool pendingNs = false;
+    bool pendingFileScope = false;
+    string pendingName;
+    bool atFileScope = true;
+    // The first token of the current file-scope declaration; a preprocessor line is none.
+    size_t stmtStart = 0;
+    int directiveLine = -1;
+    for 0..len(tok) : i {
+        CToken* t = &tok[i];
+        if (t.kind == CTokKind::Hash && atFileScope) { directiveLine = t.line; }
+        if (t.line == directiveLine) { stmtStart = i + 1; continue; }
+        if (t.kind == CTokKind::LBrace) {
+            const bool fs = atFileScope && pendingNs && pendingFileScope;
+            scopes.push(Scope{fs, pendingNs ? pendingName : string()});
+            pendingNs = false;
+            pendingName = string();
+            atFileScope = fs;
+            if (fs) { stmtStart = i + 1; }
+            continue;
+        }
+        if (t.kind == CTokKind::RBrace) {
+            if (len(scopes) > 0) { scopes.pop(); }
+            atFileScope = true;
+            for scopes : s { if (!s.fileScope) { atFileScope = false; } }
+            if (atFileScope) { stmtStart = i + 1; }
+            continue;
+        }
+        if (t.kind == CTokKind::Semi) {
+            pendingNs = false;
+            pendingName = string();
+            if (atFileScope) { stmtStart = i + 1; }
+            continue;
+        }
+        if (t.kind == CTokKind::LParen && atFileScope) {
+            take_link_once_fn(&tok, i, stmtStart, path, &scopes, out);
+            continue;
+        }
+        if (t.kind != CTokKind::Ident) { continue; }
+        if (t.text == "namespace") {
+            // `namespace a::b {` names a file-scope namespace; `namespace {` is anonymous
+            // (internal linkage); `namespace a = b;` is an alias, ended by its `;`.
+            pendingNs = true;
+            pendingFileScope = false;
+            size_t j = i + 1;
+            string nm;
+            while (j < len(tok) && (tok[j].kind == CTokKind::Ident || tok[j].kind == CTokKind::Colon)) {
+                nm += tok[j].text;
+                ++j;
+            }
+            pendingName = nm;
+            pendingFileScope = len(nm) > 0;
+            continue;
+        }
+        if (t.text == "extern" && i + 2 < len(tok) && tok[i + 1].kind == CTokKind::StrLit &&
+            tok[i + 2].kind == CTokKind::LBrace) {
+            pendingNs = true;   // extern "C" { ... }: transparent, adds no name
+            pendingFileScope = true;
+            pendingName = string();
+            continue;
+        }
+        if (!atFileScope) { continue; }
+        if (t.text == "struct" || t.text == "class" || t.text == "union" || t.text == "enum") {
+            // `enum class X` is the enum's; `class T` in a template parameter list is no
+            // definition and falls out at its name's `,` / `>`.
+            if (i > 0 && is_ident(&tok[i - 1], "enum")) { continue; }
+            take_type_def(&tok, i, path, &scopes, out);
+        }
+    }
+    return true;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("file", 'f', "report only the names this file defines"));
+    push(specs, flag("list", 'l', "print every definition found, path:line kind name"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("odr_types", specs));
+        return 1;
+    }
+    ArgResult opts = parsed.ok;
+    if (get_flag(&opts, "help")) { print(format_help("odr_types", specs)); return 0; }
+    const string root = cwd();
+
+    string[] tracked;
+    string why;
+    if (!git_tracked_files(root, &tracked, &why)) { print(`odr_types: {why}`); return 1; }
+
+    // --file: the file to report on, read even when git does not track it yet.
+    string target;
+    Optional<string_view> fopt = get_str(&opts, "file");
+    if (fopt.tag == Optional<string_view>::value) {
+        target = repo_relative(root, fopt.value);
+        if (!indexed(target)) { return 0; }   // not a source this tool reads
+        bool targetTracked = false;
+        for tracked : f { if (f == target) { targetTracked = true; } }
+        if (!targetTracked) { tracked.push(target); }
+    }
+
+    TypeDef[] defs;
+    int files = 0;
+    for tracked : f {
+        if (!indexed(f)) { continue; }
+        FsResult<string> rt = read_text(join(root, f));
+        if (rt.tag == FsResult<string>::error) { continue; }
+        ++files;
+        if (!collect_defs(f, rt.ok, &defs, &why)) { print(`odr_types: {why}`); return 1; }
+    }
+    sort(defs, lambda(const TypeDef a, const TypeDef b) -> bool {
+        if (a.name != b.name) { return a.name < b.name; }
+        if (a.path != b.path) { return a.path < b.path; }
+        return a.line < b.line;
+    });
+    if (get_flag(&opts, "list")) {
+        for defs : d { print(`{d.path}:{d.line} {d.kind} {d.name}`); }
+    }
+
+    int twins = 0;
+    size_t g = 0;
+    while (g < len(defs)) {
+        size_t e = g + 1;
+        while (e < len(defs) && defs[e].name == defs[g].name) { ++e; }
+        bool distinct = false;
+        bool hasTarget = len(target) == 0;
+        for g..e : k {
+            if (defs[k].path != defs[g].path) { distinct = true; }
+            if (defs[k].path == target) { hasTarget = true; }
+        }
+        if (distinct && hasTarget) {
+            ++twins;
+            string at;
+            for g..e : k {
+                if (len(at) > 0) { at += ", "; }
+                at += `{defs[k].path}:{defs[k].line}`;
+            }
+            print(`{defs[g].kind} {defs[g].name}: {at}`);
+        }
+        g = e;
+    }
+    if (len(target) == 0) {
+        print(`odr_types: {twins} name(s) defined in more than one file, over {len(defs)} definition(s) in {files} file(s)`);
+    }
+    return twins > 0 ? 2 : 0;
+}

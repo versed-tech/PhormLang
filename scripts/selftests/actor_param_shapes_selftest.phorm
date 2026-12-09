@@ -1,0 +1,108 @@
+// actor_param_shapes_selftest.phorm -- an actor receives every parameter as it was sent, whatever
+// its shape: structs of every size class, FP scalars, a small all-float struct, owning values
+// moved in, and more parameters than there are argument registers. Spawn once packed each
+// argument into an integer word and the body read its parameters by the platform convention, so
+// on SysV every struct over 8 bytes misread (and the parameters after it shifted), and a double
+// read as 0 on both ABIs.
+import string;
+import array;
+import atomic;
+import testkit;
+
+struct Big { i64<20> words; };
+struct Link24 { i64 a; i64 b; i64 c; };
+struct Pair16 { i64 a; i64 b; };
+struct Three { u8 a; u8 b; u8 c; };
+struct F2 { float x; float y; };
+struct D2 { double x; double y; };
+
+int g_five = 5;
+int g_seven = 7;
+i64 g_bad = 0;
+
+function check(bool cond) -> void {
+    if (!cond) { atomic_fetch_add_at(&g_bad, 1); }
+}
+
+actor two_ptrs(int* p, int* q) receives int { check(*p == 5 && *q == 7); }
+actor link_only(Link24 l) receives int { check(l.a == 1 && l.b == 2 && l.c == 3); }
+actor ptr_link(int* p, Link24 l) receives int { check(*p == 5 && l.a == 1 && l.c == 3); }
+actor link_ptr(Link24 l, int* q) receives int { check(l.a == 1 && l.c == 3 && *q == 7); }
+actor pair_between(int* p, Pair16 m, int* q) receives int {
+    check(*p == 5 && m.a == 1 && m.b == 2 && *q == 7);
+}
+actor big_ptr(Big big, int* p) receives int { check(big.words[3] == 9 && *p == 5); }
+actor table_shape(Big big, int* p, Link24 l, int* q) receives int {
+    check(big.words[3] == 9 && *p == 5 && l.b == 2 && q ==@ null);
+}
+actor small_struct(Three t, int n) receives int { check(t.a == 1 && t.b == 2 && t.c == 3 && n == 4); }
+actor fp_scalars(double d, int n, float f) receives int { check(d == 2.5 && n == 3 && f == 1.5); }
+actor fp_structs(F2 f, D2 d, int n) receives int {
+    check(f.x == 1.5 && f.y == 2.5 && d.x == 3.5 && d.y == 4.5 && n == 6);
+}
+actor owning(string s, int[] xs, Link24 l) receives int {
+    check(s == "moved into the actor" && len(xs) == 3 && xs[2] == 30 && l.c == 3);
+}
+actor many(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, int k, int l,
+           int m, double x) receives int {
+    check(a + b + c + d + e + f + g + h + i + j + k + l + m == 91 && x == 0.5);
+}
+
+function main() -> int {
+    int fails = 0;
+    Link24 l;
+    l.a = 1;
+    l.b = 2;
+    l.c = 3;
+    Pair16 m;
+    m.a = 1;
+    m.b = 2;
+    Big big;
+    big.words[3] = 9;
+    Three t;
+    t.a = 1;
+    t.b = 2;
+    t.c = 3;
+    F2 f;
+    f.x = 1.5;
+    f.y = 2.5;
+    D2 d;
+    d.x = 3.5;
+    d.y = 4.5;
+    int* none = null;
+
+    wait_for_actor(spawn(two_ptrs, &g_five, &g_seven), 5000);
+    wait_for_actor(spawn(link_only, l), 5000);
+    wait_for_actor(spawn(ptr_link, &g_five, l), 5000);
+    wait_for_actor(spawn(link_ptr, l, &g_seven), 5000);
+    wait_for_actor(spawn(pair_between, &g_five, m, &g_seven), 5000);
+    wait_for_actor(spawn(big_ptr, big, &g_five), 5000);
+    wait_for_actor(spawn(table_shape, big, &g_five, l, none), 5000);
+    wait_for_actor(spawn(small_struct, t, 4), 5000);
+    wait_for_actor(spawn(fp_scalars, 2.5, 3, f.x), 5000);
+    wait_for_actor(spawn(fp_structs, f, d, 6), 5000);
+    {
+        string s = "moved into the actor";
+        int[] xs;
+        xs.push(10);
+        xs.push(20);
+        xs.push(30);
+        wait_for_actor(spawn(owning, move(s), move(xs), l), 5000);
+    }
+    wait_for_actor(spawn(many, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0.5), 5000);
+    fails += ok(`every actor received its parameters as sent ({g_bad} wrong)`, g_bad == 0);
+
+    // The arguments outlive the spawner's frame: spawned from a function that returns before
+    // the actor runs.
+    g_bad = 0;
+    actor<table_shape>* late = spawn_late(big, l);
+    wait_for_actor(late, 5000);
+    fails += ok(`an actor whose spawner returned first received its struct arguments`, g_bad == 0);
+    return fails;
+}
+
+function spawn_late(Big big, Link24 l) -> actor<table_shape>* {
+    Big copy = big;
+    Link24 lc = l;
+    return spawn(table_shape, copy, &g_five, lc, null);
+}

@@ -1,0 +1,126 @@
+// Self-test: the odbc module's database-independent surface.
+//
+// It exists mainly so the gate COMPILES odbc at all: nothing else imports it,
+// so a compile error in the module would otherwise go unseen.
+//
+// Connecting needs a DSN no gate machine has, so what is checked here is the
+// Params builder (every typed setter and the Cell it produces), the timezone
+// contract the binder depends on, and the buffer it binds a text parameter from. The FFI is never called, so no driver is
+// needed and odbc32.dll is never loaded.
+import macro;
+import datetime;
+import odbc;
+import testkit;
+
+// The binder writes a zoned value as the wall time in the CONNECTION's offset,
+// because SQL_TYPE_TIMESTAMP carries no zone; the reader tags the naive
+// timestamp it gets back with that same offset. This reproduces both halves and
+// asserts they are inverses, which is the property that makes a value survive a
+// write/read cycle. Falsified by dropping either conversion.
+function tz_roundtrips(int callerOff, int connOff) -> bool {
+    DateTimeTz src = datetime_tz(2026, 3, 15, 8, 30, 45, callerOff);
+    src.dt.time.nanos = 123456789;
+
+    DateTime wire = to_datetime_tz(to_instant(src), connOff).dt;   // write side
+    DateTimeTz back = with_offset(wire, connOff);                  // read side
+
+    Instant a = to_instant(src);
+    Instant b = to_instant(back);
+    return a.secs == b.secs && a.nanos == b.nanos;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- Params: one typed setter per Cell variant a caller can bind ---
+    Params p = Params();
+    fails += eq_i("empty param_count", param_count(p), 0);
+
+    add_int(&p, 42);
+    add_double(&p, 2.5);
+    add_text(&p, "hello");
+    add_bool(&p, true);
+    add_date(&p, date(2026, 3, 15));
+    add_time(&p, time(8, 30, 45));
+    add_timestamp(&p, datetime(2026, 3, 15, 8, 30, 45));
+    add_timestamp_tz(&p, datetime_tz(2026, 3, 15, 8, 30, 45, 330));
+    add_null(&p);
+    add_i64(&p, 9000000000007);
+    u8[] bytes;
+    bytes.push(u8(0));
+    bytes.push(u8(255));
+    add_bytes(&p, bytes);
+    fails += eq_i("param_count after adds", param_count(p), 11);
+
+    // Tag per slot, in the order added. A setter pushing the wrong variant
+    // would otherwise only surface as a bind failure against a live database.
+    fails += ok("slot 0 Int",         p.values[0].tag == Cell::Int);
+    fails += ok("slot 1 Double",      p.values[1].tag == Cell::Double);
+    fails += ok("slot 2 Text",        p.values[2].tag == Cell::Text);
+    fails += ok("slot 3 Bool",        p.values[3].tag == Cell::Bool);
+    fails += ok("slot 4 Date",        p.values[4].tag == Cell::Date);
+    fails += ok("slot 5 Time",        p.values[5].tag == Cell::Time);
+    fails += ok("slot 6 Timestamp",   p.values[6].tag == Cell::Timestamp);
+    fails += ok("slot 7 TimestampTz", p.values[7].tag == Cell::TimestampTz);
+    fails += ok("slot 8 Null",        p.values[8].tag == Cell::Null);
+    fails += ok("slot 9 I64",         p.values[9].tag == Cell::I64);
+    fails += ok("slot 10 Bytes",      p.values[10].tag == Cell::Bytes);
+    fails += ok("I64 payload past 2^31", p.values[9].I64 == 9000000000007);
+    fails += ok("Bytes payload", len(p.values[10].Bytes) == 2 && p.values[10].Bytes[1] == u8(255));
+
+    // Payloads survive the push.
+    fails += eq_i("Int payload", p.values[0].Int, 42);
+    fails += eq_s("Text payload", p.values[2].Text, "hello");
+    fails += eq_i("TimestampTz offset", p.values[7].TimestampTz.offset_min, 330);
+    fails += eq_i("TimestampTz hour", p.values[7].TimestampTz.dt.time.hour, 8);
+
+    // The generic setter, which is the path a read-then-rebind takes.
+    Params g = Params();
+    add(&g, Cell::TimestampTz(datetime_tz(2026, 1, 2, 3, 4, 5, -480)));
+    fails += eq_i("generic add count", param_count(g), 1);
+    fails += ok("generic add tag", g.values[0].tag == Cell::TimestampTz);
+
+    // --- The timezone contract the binder relies on ---
+    fails += ok("tz roundtrip +05:30 -> -08:00", tz_roundtrips(330, -480));
+    fails += ok("tz roundtrip -08:00 -> +05:30", tz_roundtrips(-480, 330));
+    fails += ok("tz roundtrip UTC -> UTC",       tz_roundtrips(0, 0));
+    fails += ok("tz roundtrip same offset",      tz_roundtrips(60, 60));
+
+    // Same offset on both sides must leave the wall time untouched -- the
+    // common case, and the one a spurious extra shift would break.
+    DateTimeTz same = datetime_tz(2026, 3, 15, 8, 30, 45, 60);
+    DateTime wire = to_datetime_tz(to_instant(same), 60).dt;
+    fails += eq_i("same-offset hour unshifted", wire.time.hour, 8);
+    fails += eq_i("same-offset minute unshifted", wire.time.minute, 30);
+
+    // --- A text parameter's buffer: its value and a terminator, UTF-16 on Windows (where the
+    // driver would turn SQL_C_CHAR into the ANSI code page), its bytes elsewhere. An empty string
+    // has no buffer of its own (data() is null), so copying its terminator from it faulted. ---
+    string empty;
+    size_t none_bytes = 99;
+    u8* none = _text_param_buf(empty, &none_bytes);
+    fails += ok("empty text: a buffer of just the terminator", none !=@ null && none[0] == 0 && none_bytes == 0);
+    free(none);
+    size_t hi_bytes = 0;
+    u8* hi = _text_param_buf("hi", &hi_bytes);
+    size_t dash_bytes = 0;
+    u8* dash = _text_param_buf("a—b", &dash_bytes);
+#if (PLATFORM == "Windows")
+    fails += ok("text: its UTF-16, then the terminator", hi_bytes == 4 && hi[0] == 'h' && hi[1] == 0 && hi[2] == 'i' && hi[3] == 0 &&
+        hi[4] == 0 && hi[5] == 0);
+    fails += ok("an em dash: one UTF-16 unit, 0x2014", dash_bytes == 6 && dash[2] == 0x14 && dash[3] == 0x20);
+#else
+    fails += ok("text: its bytes, then the terminator", hi_bytes == 2 && hi[0] == 'h' && hi[1] == 'i' && hi[2] == 0);
+    fails += ok("an em dash: its three UTF-8 bytes", dash_bytes == 5 && dash[1] == 0xE2 && dash[2] == 0x80 && dash[3] == 0x94);
+#endif
+    free(hi);
+    free(dash);
+
+    // --- An execute's return code. SQL_NO_DATA (100) is how a driver answers an UPDATE or
+    // DELETE that matched no row: a success with a row count of 0, which exec refused. ---
+    fails += ok("an execute: success and success with info succeed", _executed(0) && _executed(1));
+    fails += ok("an UPDATE matching no row (SQL_NO_DATA) succeeds", _executed(100));
+    fails += ok("an error, or a statement needing data, does not", !_executed(-1) && !_executed(99));
+
+    return fails;
+}

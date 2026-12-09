@@ -1,0 +1,646 @@
+// algorithm.phorm — Array/buffer algorithms (sort, search, etc.)
+// Sort uses ipnsort: pattern-detecting quicksort with heapsort fallback.
+// All sort internals use T::element_type for container-generic operation. Every element
+// write is memory's `store_at`, which stores a pointer element with `=@`.
+import memory;
+
+// ============================================================================
+// Swap (element swap by index)
+// ============================================================================
+
+export function<T> swap(T arr, size_t i, size_t j) -> void {
+    T::element_type* pi = begin(arr) +@ i;
+    T::element_type* pj = begin(arr) +@ j;
+    T::element_type tmp = *pi;
+    store_at(pi, *pj);
+    store_at(pj, tmp);
+}
+
+// ============================================================================
+// Reverse
+// ============================================================================
+
+export function<T> reverse(T arr) -> void {
+    size_t n = len(arr);
+    if (n < 2) { return; }
+    size_t lo = 0;
+    size_t hi = n - 1;
+    while (lo < hi) {
+        swap(arr, lo, hi);
+        ++lo;
+        --hi;
+    }
+}
+
+// ============================================================================
+// Is Sorted
+// ============================================================================
+
+export function<T> is_sorted(T arr) -> bool {
+    size_t n = len(arr);
+    if (n < 2) { return true; }
+    size_t i = 1;
+    while (i < n) {
+        T::element_type a = arr[i];
+        T::element_type b = arr[i - 1];
+        if (a < b) { return false; }
+        ++i;
+    }
+    return true;
+}
+
+// ============================================================================
+// Sort Internals (comparator version — all helpers use C less)
+// ============================================================================
+
+const size_t _INSERTION_THRESHOLD = 20;
+
+export function<T, C> _insertion_sort_c(T arr, size_t lo, size_t hi, C less) -> void {
+    if (hi - lo < 2) { return; }
+    size_t i = lo + 1;
+    while (i < hi) {
+        size_t j = i;
+        T::element_type key = arr[j];
+        while (j > lo) {
+            T::element_type prev = arr[j - 1];
+            if (less(key, prev)) {
+                store_at(begin(arr) +@ j, prev);
+                --j;
+            } else {
+                break;
+            }
+        }
+        store_at(begin(arr) +@ j, key);
+        ++i;
+    }
+}
+
+export function<T, C> _sift_down_c(T arr, size_t lo, size_t node, size_t hi, C less) -> void {
+    size_t child = 2 * (node - lo) + 1 + lo;
+    while (child < hi) {
+        if (child + 1 < hi) {
+            T::element_type lc = arr[child];
+            T::element_type rc = arr[child + 1];
+            if (less(lc, rc)) {
+                ++child;
+            }
+        }
+        T::element_type p = arr[node];
+        T::element_type c = arr[child];
+        if (!less(p, c)) { break; }
+        swap(arr, node, child);
+        node = child;
+        child = 2 * (node - lo) + 1 + lo;
+    }
+}
+
+// Range-aware hole walk -- the same shape as `_heap_adjust_c` in the heap
+// section, but over [lo, hi) because introsort's fallback runs on subranges.
+// Indices are computed RELATIVE to `lo` and converted on each access.
+//
+// Ignores `val` on the way down: it walks the hole to the bottom at ONE
+// comparison per level (which child is larger) and only then sifts `val` back
+// up. `_sift_down_c` compares the moved element against both children at every
+// level instead, i.e. two per level.
+export function<T, C> _sift_hole_c(T arr, size_t lo, size_t node, size_t hi,
+                                   T::element_type val, C less) -> void {
+    size_t n = hi - lo;
+    size_t top = node - lo;
+    size_t hole = top;
+    size_t second = top;
+
+    while (second < (n - 1) / 2) {
+        second = 2 * (second + 1);
+        T::element_type ra = arr[lo + second];
+        T::element_type la = arr[lo + second - 1];
+        if (less(ra, la)) { --second; }
+        store_at(begin(arr) +@ (lo + hole), arr[lo + second]);
+        hole = second;
+    }
+    // Even-length range: one node has a left child and no right one, which the
+    // loop above (needing both) stops short of.
+    if ((n & 1) == 0 && second == (n - 2) / 2) {
+        second = 2 * (second + 1);
+        store_at(begin(arr) +@ (lo + hole), arr[lo + second - 1]);
+        hole = second - 1;
+    }
+
+    while (hole > top) {
+        size_t parent = (hole - 1) / 2;
+        T::element_type p = arr[lo + parent];
+        if (!less(p, val)) { break; }
+        store_at(begin(arr) +@ (lo + hole), p);
+        hole = parent;
+    }
+    store_at(begin(arr) +@ (lo + hole), val);
+}
+
+// Introsort's adversarial fallback. Uses the HOLE WALK rather than the naive
+// sift-down (`bench/micro/heap_bench.phorm`): 13-23% faster with a cheap
+// comparator (n = 10k / 100k / 500k) and ~10% with an expensive one.
+//
+// `_sift_down_c` is unused here; it stays as the clearer statement of the
+// invariant.
+export function<T, C> _heapsort_c(T arr, size_t lo, size_t hi, C less) -> void {
+    size_t n = hi - lo;
+    if (n < 2) { return; }
+    size_t i = lo + n / 2;
+    while (i > lo) {
+        --i;
+        T::element_type v = arr[i];
+        _sift_hole_c(arr, lo, i, hi, v, less);
+    }
+    size_t end = hi;
+    while (end > lo + 1) {
+        --end;
+        // Lift the last element out, move the max into its slot, re-heapify the
+        // prefix around the lifted value -- pop_heap's shape.
+        T::element_type v = arr[end];
+        T::element_type mx = arr[lo];
+        store_at(begin(arr) +@ end, mx);
+        _sift_hole_c(arr, lo, lo, end, v, less);
+    }
+}
+
+export function<T, C> _median3_c(T arr, size_t a, size_t b, size_t c, C less) -> size_t {
+    T::element_type va = arr[a];
+    T::element_type vb = arr[b];
+    T::element_type vc = arr[c];
+    if (less(va, vb)) {
+        if (less(vb, vc)) { return b; }
+        else if (less(va, vc)) { return c; }
+        else { return a; }
+    } else {
+        if (less(va, vc)) { return a; }
+        else if (less(vb, vc)) { return c; }
+        else { return b; }
+    }
+}
+
+export function<T, C> _pseudo_median_c(T arr, size_t lo, size_t hi, C less) -> size_t {
+    size_t n = hi - lo;
+    size_t n8 = n / 8;
+    size_t last = hi - 1;
+    size_t a = lo;
+    size_t b = lo + 4 * n8;
+    size_t c = last - 2 * n8;
+    if (n >= 64) {
+        a = _median3_c(arr, a, a + n8, a + 2 * n8, less);
+        b = _median3_c(arr, b, b + n8, b + 2 * n8, less);
+        c = _median3_c(arr, c, c + n8, last, less);
+    }
+    return _median3_c(arr, a, b, c, less);
+}
+
+export function<T, C> _partition_c(T arr, size_t lo, size_t hi, size_t pivot_idx, C less) -> size_t {
+    swap(arr, lo, pivot_idx);
+    size_t left = lo + 1;
+    size_t right = hi;
+    while (true) {
+        while (left < right) {
+            T::element_type lv = arr[left];
+            T::element_type pv = arr[lo];
+            if (!less(lv, pv)) { break; }
+            ++left;
+        }
+        while (left < right) {
+            --right;
+            T::element_type rv = arr[right];
+            T::element_type pv = arr[lo];
+            if (!less(pv, rv)) {
+                ++right;
+                break;
+            }
+        }
+        if (left >= right) { break; }
+        --right;
+        swap(arr, left, right);
+        ++left;
+    }
+    size_t pivot_final = left - 1;
+    swap(arr, lo, pivot_final);
+    return pivot_final;
+}
+
+export function<T, C> _partition_equal_c(T arr, size_t lo, size_t hi, size_t pivot_idx, C less) -> size_t {
+    swap(arr, lo, pivot_idx);
+    size_t left = lo + 1;
+    size_t right = hi;
+    while (true) {
+        while (left < right) {
+            T::element_type pv = arr[lo];
+            T::element_type lv = arr[left];
+            if (less(pv, lv)) { break; }
+            ++left;
+        }
+        while (left < right) {
+            --right;
+            T::element_type pv = arr[lo];
+            T::element_type rv = arr[right];
+            if (!less(pv, rv)) {
+                ++right;
+                break;
+            }
+        }
+        if (left >= right) { break; }
+        --right;
+        swap(arr, left, right);
+        ++left;
+    }
+    size_t pivot_final = left - 1;
+    swap(arr, lo, pivot_final);
+    return pivot_final;
+}
+
+export function<T, C> _find_run_c(T arr, size_t lo, size_t hi, C less) -> size_t {
+    if (hi - lo < 2) { return hi - lo; }
+    size_t run = lo + 1;
+    T::element_type first_ = arr[run];
+    T::element_type prev = arr[lo];
+    if (less(first_, prev)) {
+        while (run < hi) {
+            T::element_type a = arr[run];
+            T::element_type b = arr[run - 1];
+            if (!less(a, b)) { break; }
+            ++run;
+        }
+        size_t a = lo;
+        size_t b = run - 1;
+        while (a < b) {
+            swap(arr, a, b);
+            ++a;
+            --b;
+        }
+    } else {
+        while (run < hi) {
+            T::element_type a = arr[run];
+            T::element_type b = arr[run - 1];
+            if (less(a, b)) { break; }
+            ++run;
+        }
+    }
+    return run - lo;
+}
+
+export function<T, C> _quicksort_c(T arr, size_t lo, size_t hi, int limit, bool has_ancestor, T::element_type ancestor_pivot, C less) -> void {
+    while (true) {
+        size_t n = hi - lo;
+        if (n <= _INSERTION_THRESHOLD) {
+            _insertion_sort_c(arr, lo, hi, less);
+            return;
+        }
+        if (limit == 0) {
+            _heapsort_c(arr, lo, hi, less);
+            return;
+        }
+        --limit;
+
+        size_t pivot_idx = _pseudo_median_c(arr, lo, hi, less);
+
+        if (has_ancestor) {
+            T::element_type pv = arr[pivot_idx];
+            if (!less(ancestor_pivot, pv)) {
+                if (!less(pv, ancestor_pivot)) {
+                    size_t eq_end = _partition_equal_c(arr, lo, hi, pivot_idx, less);
+                    lo = eq_end + 1;
+                    has_ancestor = false;
+                    continue;
+                }
+            }
+        }
+
+        size_t pivot_pos = _partition_c(arr, lo, hi, pivot_idx, less);
+        size_t left_len = pivot_pos - lo;
+        size_t right_len = hi - pivot_pos - 1;
+
+        T::element_type pval = arr[pivot_pos];
+        if (left_len <= right_len) {
+            _quicksort_c(arr, lo, pivot_pos, limit, has_ancestor, ancestor_pivot, less);
+            lo = pivot_pos + 1;
+            has_ancestor = true;
+            store_at(&ancestor_pivot, pval);
+        } else {
+            _quicksort_c(arr, pivot_pos + 1, hi, limit, true, pval, less);
+            hi = pivot_pos;
+        }
+    }
+}
+
+// ============================================================================
+// Sort — Public API
+// ============================================================================
+
+// Sort with custom comparator
+export function<T, C> sort(T arr, C less) -> void {
+    size_t n = len(arr);
+    if (n < 2) { return; }
+    size_t run_len = _find_run_c(arr, 0, n, less);
+    if (run_len == n) { return; }
+    int limit = 0;
+    size_t k = n;
+    while (k > 1) { k >>= 1; ++limit; }
+    limit *= 2;
+    T::element_type dummy = arr[0];
+    _quicksort_c(arr, 0, n, limit, false, dummy, less);
+}
+
+// Sort with default < operator
+export function<T> sort(T arr) -> void {
+    sort(arr, lambda(const T::element_type a, const T::element_type b) -> bool { return a < b; });
+}
+
+// ============================================================================
+// Binary Search (requires sorted array)
+// ============================================================================
+
+export function<T> binary_search(T arr, T::element_type target) -> int {
+    size_t lo = 0;
+    size_t hi = len(arr);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        T::element_type v = arr[mid];
+        if (v < target) {
+            lo = mid + 1;
+        } else if (target < v) {
+            hi = mid;
+        } else {
+            return int(mid);
+        }
+    }
+    return -1;
+}
+
+export function<T> lower_bound(T arr, T::element_type target) -> size_t {
+    size_t lo = 0;
+    size_t hi = len(arr);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        T::element_type v = arr[mid];
+        if (v < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+export function<T> upper_bound(T arr, T::element_type target) -> size_t {
+    size_t lo = 0;
+    size_t hi = len(arr);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        T::element_type v = arr[mid];
+        if (target < v) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return lo;
+}
+
+// ============================================================================
+// Index Of
+// ============================================================================
+
+export function<T> index_of(T arr, T::element_type target) -> int {
+    size_t n = len(arr);
+    size_t i = 0;
+    while (i < n) {
+        T::element_type v = arr[i];
+        if (!(v < target)) {
+            if (!(target < v)) {
+                return int(i);
+            }
+        }
+        ++i;
+    }
+    return -1;
+}
+
+// ============================================================================
+// Min / Max
+// ============================================================================
+
+export function<T> min_element(T arr) -> T::element_type {
+    size_t n = len(arr);
+    T::element_type best = arr[0];
+    size_t i = 1;
+    while (i < n) {
+        T::element_type v = arr[i];
+        if (v < best) { best = v; }
+        ++i;
+    }
+    return best;
+}
+
+export function<T> max_element(T arr) -> T::element_type {
+    size_t n = len(arr);
+    T::element_type best = arr[0];
+    size_t i = 1;
+    while (i < n) {
+        T::element_type v = arr[i];
+        if (best < v) { best = v; }
+        ++i;
+    }
+    return best;
+}
+
+// `v` limited to [lo, hi] (lo <= hi), by `<` alone as C++'s std::clamp is.
+export function<T> clamp(T v, T lo, T hi) -> T {
+    if (v < lo) { return lo; }
+    if (hi < v) { return hi; }
+    return v;
+}
+
+// ============================================================================
+// Unique (remove consecutive duplicates in-place, returns new length)
+// ============================================================================
+
+export function<T> unique(T arr) -> size_t {
+    size_t n = len(arr);
+    if (n < 2) { return n; }
+    size_t write = 1;
+    size_t read = 1;
+    while (read < n) {
+        T::element_type a = arr[read];
+        T::element_type b = arr[write - 1];
+        if (a < b || b < a) {
+            store_at(begin(arr) +@ write, a);
+            ++write;
+        }
+        ++read;
+    }
+    return write;
+}
+
+// ============================================================================
+// Heap Operations
+// ============================================================================
+//
+// A binary MAX-heap laid over an existing array: the element at `i` has children
+// at `2i+1` / `2i+2` and parent at `(i-1)/2`, so the tree is implied by
+// arithmetic with no nodes and no allocation. The heap IS the array, which is
+// why these live here rather than in a `heap<T>` container.
+//
+// The single invariant is that every element is >= both of its children --
+// nothing about left versus right, or about siblings. Far cheaper to maintain
+// than sorted, it keeps index 0 the maximum across insert and remove for log n
+// work each.
+//
+// These do NOT resize the array. `pop_heap` moves the maximum to the END and
+// re-heapifies what is left, so the caller does `pop_heap(a, ...); pop(a);`,
+// and popping n times in place sorts the array ascending (`sort_heap`).
+
+// Sift `val` UP from `hole` toward `top`, moving parents down into the hole as
+// it rises. Shared by push_heap and the tail of _heap_adjust_c.
+//
+// Takes `val` by value rather than reading it from the array because the caller
+// has already lifted it out: the slot it came from is about to be overwritten by
+// the element moving down into it.
+export function<T, C> _heap_sift_up_c(T arr, size_t hole, size_t top, T::element_type val, C less) -> void {
+    while (hole > top) {
+        // Guarded by `hole > top`, so hole >= 1 and this cannot underflow.
+        size_t parent = (hole - 1) / 2;
+        T::element_type p = arr[parent];
+        if (!less(p, val)) { break; }
+        store_at(begin(arr) +@ hole, p);
+        hole = parent;
+    }
+    store_at(begin(arr) +@ hole, val);
+}
+
+// Re-establish the heap property for `val` placed at `hole`, over the range
+// [0, n). REQUIRES n >= 1.
+//
+// This is libstdc++'s `__adjust_heap` shape, and it is NOT the obvious
+// sift-down. The obvious one compares the moved element against both children at
+// every level: TWO comparisons per level. This ignores the moved element
+// entirely, walks the HOLE all the way to the bottom at ONE comparison per level
+// (only "which child is larger"), and then sifts `val` back up from there. The
+// moved element came from the bottom of the heap, so it usually belongs near the
+// bottom and the sift-up terminates almost immediately.
+//
+// That roughly halves the comparison count, which matters more here than in C++:
+// a Phorm comparator is frequently a closure, so a comparison is an indirect
+// call rather than an inlined integer compare.
+export function<T, C> _heap_adjust_c(T arr, size_t hole, size_t n, T::element_type val, C less) -> void {
+    size_t top = hole;
+    size_t second = hole;
+    // Descend to the larger child while a RIGHT child exists.
+    while (second < (n - 1) / 2) {
+        second = 2 * (second + 1);
+        T::element_type a = arr[second];
+        T::element_type b = arr[second - 1];
+        if (less(a, b)) { --second; }
+        store_at(begin(arr) +@ hole, arr[second]);
+        hole = second;
+    }
+    // An EVEN-length heap has one node with a left child and no right one, so
+    // the loop above (which needs both) stops one level short of it. Drop
+    // through that last single-child level by hand.
+    if ((n & 1) == 0 && second == (n - 2) / 2) {
+        second = 2 * (second + 1);
+        store_at(begin(arr) +@ hole, arr[second - 1]);
+        hole = second - 1;
+    }
+    _heap_sift_up_c(arr, hole, top, val, less);
+}
+
+// pop_heap over the PREFIX [0, n) rather than the whole array -- the form
+// sort_heap needs, since it shrinks the heap while leaving the popped maxima
+// behind it.
+export function<T, C> _pop_heap_n_c(T arr, size_t n, C less) -> void {
+    if (n < 2) { return; }
+    // Lift the last element out, move the maximum into the slot it vacated, and
+    // re-heapify the remaining [0, n-1) around the lifted value.
+    T::element_type val = arr[n - 1];
+    T::element_type maxv = arr[0];
+    store_at(begin(arr) +@ (n - 1), maxv);
+    _heap_adjust_c(arr, 0, n - 1, val, less);
+}
+
+// Rearrange an arbitrary array into heap order, O(n).
+//
+// FLOYD'S CONSTRUCTION, not n repeated pushes. Adding n elements one at a time
+// costs n log n; starting at the last node that HAS a child, `(n-2)/2`, and
+// sifting down from each index back to 0 is LINEAR -- sift-down cost is bounded
+// by a node's HEIGHT, and a binary tree is mostly leaves (half the nodes have
+// height 0, a quarter height 1, and the series converges).
+export function<T, C> make_heap(T arr, C less) -> void {
+    size_t n = len(arr);
+    if (n < 2) { return; }
+    size_t i = (n - 2) / 2 + 1;
+    while (i > 0) {
+        --i;
+        T::element_type val = arr[i];
+        _heap_adjust_c(arr, i, n, val, less);
+    }
+}
+
+// The last element was just appended; sift it up into place. O(log n).
+export function<T, C> push_heap(T arr, C less) -> void {
+    size_t n = len(arr);
+    if (n < 2) { return; }
+    size_t hole = n - 1;
+    T::element_type val = arr[hole];
+    _heap_sift_up_c(arr, hole, 0, val, less);
+}
+
+// Move the maximum to the END and re-heapify the rest. O(log n). Does NOT shrink
+// the array -- follow with `pop(arr)` to remove the element it parked there.
+export function<T, C> pop_heap(T arr, C less) -> void {
+    _pop_heap_n_c(arr, len(arr), less);
+}
+
+// Repeatedly pop, leaving the array sorted ASCENDING in place. O(n log n).
+// This is heapsort; `sort` uses its own introsort and only falls back to a
+// heapsort on adversarial input, so this is for callers who already hold a heap.
+export function<T, C> sort_heap(T arr, C less) -> void {
+    size_t n = len(arr);
+    while (n > 1) {
+        _pop_heap_n_c(arr, n, less);
+        --n;
+    }
+}
+
+// Check the invariant. O(n). For tests and assertions.
+export function<T, C> is_heap(T arr, C less) -> bool {
+    size_t n = len(arr);
+    size_t child = 1;
+    while (child < n) {
+        size_t parent = (child - 1) / 2;
+        T::element_type p = arr[parent];
+        T::element_type c = arr[child];
+        if (less(p, c)) { return false; }
+        ++child;
+    }
+    return true;
+}
+
+// Default-comparator overloads, mirroring `sort`'s pair exactly: one convention
+// per module, no second spelling.
+export function<T> make_heap(T arr) -> void {
+    make_heap(arr, lambda(T::element_type a, T::element_type b) -> bool { return a < b; });
+}
+
+export function<T> push_heap(T arr) -> void {
+    push_heap(arr, lambda(T::element_type a, T::element_type b) -> bool { return a < b; });
+}
+
+export function<T> pop_heap(T arr) -> void {
+    pop_heap(arr, lambda(T::element_type a, T::element_type b) -> bool { return a < b; });
+}
+
+export function<T> sort_heap(T arr) -> void {
+    sort_heap(arr, lambda(T::element_type a, T::element_type b) -> bool { return a < b; });
+}
+
+export function<T> is_heap(T arr) -> bool {
+    return is_heap(arr, lambda(T::element_type a, T::element_type b) -> bool { return a < b; });
+}
+
+// ============================================================================
+// Parallel Algorithms — see thread module (parallel, parallel_reduce, parallel_filter)
+// ============================================================================

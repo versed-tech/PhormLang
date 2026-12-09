@@ -1,0 +1,441 @@
+// Self-test: array module (Array<T>) -- runtime behaviour and values of the
+// intrinsics. Compiler-artifact checks (IR-shape "generates a load", clone
+// emitted/omitted, debug bounds APIs) are in conphorm.
+import array;
+import algorithm;
+import memory;   // clone<T>
+import string;
+import testkit;  // eq_i / eq_z / ok assertion helpers
+
+struct Box { int[] x; };
+
+// A copy constructor that takes a MUTABLE source: an Array of it must still compile, every one of
+// its constructors being instantiated, and Array(T*, n) copies it through that constructor.
+struct MutCopied { int v; string name; };
+function MutCopied(MutCopied* src) -> MutCopied {
+    MutCopied r;
+    r.v = src.v + 1;
+    r.name = src.name;
+    return r;
+}
+
+function make_ints() -> int[] { return [1, 2, 3]; }
+
+function sum_arr(int[] a) -> int {
+    int s = 0;
+    for a : const v { s += v; }   // container-for with read-only const binder
+    return s;
+}
+
+// Modify through an array parameter: a by-value array is borrowed (passed by address), so
+// the caller sees the writes.
+function bump(int[] a) -> void {
+    for 0..int(len(a)) : i { a[i] = a[i] + 1; }
+}
+
+function dbl(int x) -> int { return x * 2; }
+
+// A const BUFFER global assigned to an Array field: Array's converting ctor takes `const T<N>`
+// (const elements), the global is a const buffer -- two spellings of one read-only buffer.
+// Matched as different, the assignment would copy-construct an Array FROM THE BUFFER'S BYTES
+// (its capacity read from two elements: an absurd allocation). unicode_gc_data's tables are this.
+const u32<3> CONST_TABLE = [173, 173, 7];
+struct Tables { u32[] t; };
+// A global array literal of constants, and a local one: read-only data the ctor copies.
+u32[] LIT_TABLE = [5, 6, 7, 8];
+
+function main() -> int {
+    int fails = 0;
+
+    // --- index / assignment / len / front / back ---
+    int[] a = [10, 20, 30];
+    fails += eq_z("len", len(a), 3);
+    fails += eq_i("a[0]", a[0], 10);
+    fails += eq_i("a[2]", a[2], 30);
+    fails += eq_i("front", front(a), 10);
+    fails += eq_i("back", back(a), 30);
+    a[1] = 99;
+    fails += eq_i("assign a[1]", a[1], 99);
+    int[] empty;
+    fails += eq_z("empty len", len(empty), 0);
+    fails += ok("empty() true", empty(empty));
+
+    // --- THE NEVER-ALLOCATED ARRAY -------------------------------------------
+    //
+    // A declared `T[]` has a NULL block until something forces an allocation.
+    // `len` and `capacity` both answer 0 for that, so the rest of the module is
+    // entitled to assume "null means empty" -- and every operation has to hold
+    // that up, including the ones that never allocate: `resize(a, 0)` must not
+    // write the length through `ptr - 8`, `pop` must not underflow `sz - 1`, and
+    // `erase(a, 0)` must not read through null. The checks above all push first,
+    // so none of them takes this path.
+    {
+        int[] z;
+        fails += eq_z("resize(null, 0) is a no-op", resize(z, size_t(0)), 0);
+        fails += eq_z("and leaves it empty", len(z), 0);
+        reserve(z, size_t(0));
+        fails += eq_z("reserve(null, 0) allocates nothing", capacity(z), 0);
+        clear(z);
+        fails += eq_z("clear(null) is fine", len(z), 0);
+        fails += ok("find on null is NPOS", find(z, 3) == NPOS);
+        fails += ok("contains on null is false", !contains(z, 3));
+        int[] other;
+        concat(z, other);
+        fails += eq_z("concat of two nulls stays empty", len(z), 0);
+        int[] cl = clone(z);
+        fails += eq_z("clone of null is empty", len(cl), 0);
+        // ...and it still WORKS afterwards. A guard that quietly left the array
+        // in a broken state would pass every check above.
+        push(z, 42);
+        fails += eq_z("and it still accepts a push", len(z), 1);
+        fails += eq_i("with the right value", z[0], 42);
+    }
+    {
+        // Growing straight from a null block, which is the other half: the
+        // guard must not swallow a real resize.
+        int[] z;
+        fails += eq_z("resize(null, 3) returns old size 0", resize(z, size_t(3)), 0);
+        fails += eq_z("and grows", len(z), 3);
+        fails += eq_i("zero-filled", z[0] + z[1] + z[2], 0);
+        fails += eq_z("then back to empty", resize(z, size_t(0)), 3);
+        fails += eq_z("really empty", len(z), 0);
+    }
+
+    // --- push / pop (grow, return value, realloc preservation) ---
+    int[] p;
+    fails += eq_z("push returns size", push(p, 5), 1);
+    push(p, 6); push(p, 7);
+    fails += eq_z("len after push", len(p), 3);
+    for 100..200 : i { push(p, int(i)); }   // force multiple reallocs
+    fails += eq_z("len after mass push", len(p), 103);
+    fails += eq_i("realloc preserved [0]", p[0], 5);
+    fails += eq_i("realloc preserved [3]", p[3], 100);
+    fails += eq_i("realloc preserved back", back(p), 199);
+    fails += eq_i("pop returns last", pop(p), 199);
+    fails += eq_z("len after pop", len(p), 102);
+
+    // --- capacity / reserve (impl contract: min 4, doubling) ---
+    int[] cap = Array<int>();
+    fails += eq_z("empty capacity", capacity(cap), 4);
+    push(cap, 1); push(cap, 2); push(cap, 3); push(cap, 4);
+    fails += eq_z("cap at 4", capacity(cap), 4);
+    push(cap, 5);                              // realloc 4 -> 8
+    fails += eq_z("cap after realloc", capacity(cap), 8);
+    int[] rsv;
+    fails += eq_z("reserve returns cap", reserve(rsv, 100), 100);
+    fails += eq_z("reserve raised cap", capacity(rsv), 100);
+    reserve(rsv, 50);                          // smaller: no-op
+    fails += eq_z("reserve smaller no-op", capacity(rsv), 100);
+    int[] rsv2 = [10, 20, 30];
+    reserve(rsv2, 1000);
+    fails += eq_i("reserve preserves", rsv2[0] + rsv2[1] + rsv2[2], 60);
+
+    // --- clear (empties, returns old size, keeps capacity) ---
+    int[] cl = [1, 2, 3, 4, 5];
+    fails += eq_z("clear returns old size", clear(cl), 5);
+    fails += eq_z("clear empties", len(cl), 0);
+    push(cl, 42);
+    fails += eq_i("push after clear", cl[0], 42);
+
+    // --- insert (position, shift, return, empty) ---
+    int[] ins = [20, 30];
+    fails += eq_z("insert returns size", insert(ins, 0, 10), 3);  // [10,20,30]
+    fails += eq_i("insert at 0", ins[0] * 100 + ins[1] * 10 + ins[2], 1230);
+    insert(ins, 1, 15);                        // [10,15,20,30]
+    fails += eq_i("insert at mid", ins[1], 15);
+    int[] ins2;
+    insert(ins2, 0, 7);
+    fails += eq_i("insert into empty", ins2[0], 7);
+
+    // --- erase (returns element, shifts, decreases) ---
+    int[] er = [10, 20, 30];
+    fails += eq_i("erase returns elem", erase(er, 1), 20);
+    fails += eq_i("erase shifted", er[0] * 10 + er[1], 130);   // [10,30]
+    fails += eq_z("erase decreased len", len(er), 2);
+
+    // --- resize (grow zero-fills, shrink, returns old size) ---
+    int[] rz = [10, 20, 30];
+    fails += eq_z("resize returns old size", resize(rz, 6), 3);
+    fails += eq_z("resize grew", len(rz), 6);
+    fails += eq_i("resize preserved", rz[0] + rz[1] + rz[2], 60);
+    fails += eq_i("resize zero-fills", rz[3] + rz[4] + rz[5], 0);
+    resize(rz, 2);
+    fails += eq_z("resize shrank", len(rz), 2);
+
+    // --- find / contains (index, first occurrence, NPOS sentinel) ---
+    int[] fnd = [5, 10, 5, 10, 5];
+    fails += eq_z("find existing", find(fnd, 10), 1);
+    fails += eq_z("find first occurrence", find(fnd, 5), 0);
+    fails += ok("find missing -> NPOS", find(fnd, 99) == NPOS);
+    fails += ok("find empty -> NPOS", find(empty, 1) == NPOS);
+    fails += ok("contains true", contains(fnd, 10));
+    fails += ok("contains false", !contains(fnd, 99));
+    fails += ok("contains empty false", !contains(empty, 1));
+
+    // --- concat (length, order, empties, originals unchanged) ---
+    int[] ca = [1, 2, 3];
+    int[] cb = [4, 5];
+    int[] cc = concat(ca, cb);
+    fails += eq_z("concat len", len(cc), 5);
+    fails += eq_i("concat order", cc[0] * 10000 + cc[2] * 100 + cc[4], 10305);
+    fails += eq_i("concat leaves originals", int(len(ca)) * 10 + int(len(cb)), 32);
+
+    // --- clone (independent deep copy, same size) ---
+    int[] o = [10, 20, 30];
+    int[] cp = clone(o);
+    cp[0] = 999;
+    fails += eq_i("clone independent", o[0], 10);
+    fails += eq_z("clone same size", len(cp), 3);
+
+    // --- begin / end iterators ---
+    int[] it = [42, 100, 200];
+    int* bp = begin(it);
+    fails += eq_i("begin data ptr", *bp, 42);
+    fails += eq_z("end - begin == len", end(it) -@ begin(it), len(it));
+
+    // --- algorithm sort + complex kernels ---
+    int[] srt = [3, 1, 2];
+    sort(srt);
+    fails += eq_i("sort", srt[0] * 100 + srt[1] * 10 + srt[2], 123);
+    // in-place reverse
+    int[] rev = [1, 2, 3, 4, 5];
+    int lo = 0; int hi = 4;
+    while (lo < hi) { int t = rev[lo]; rev[lo] = rev[hi]; rev[hi] = t; ++lo; --hi; }
+    fails += eq_i("reverse", rev[0] * 10 + rev[4], 51);
+    // filter positives into a fresh array
+    int[] src = [-2, 5, -1, 8, 0, 3];
+    int[] pos;
+    for src : const v { if (v > 0) { push(pos, v); } }
+    fails += eq_i("filter positive", sum_arr(pos), 16);   // 5+8+3
+
+    // --- an array parameter, borrowed by address ---
+    int[] param = [1, 2, 3];
+    fails += eq_i("sum via param", sum_arr(param), 6);
+    bump(param);
+    fails += eq_i("modify via param", sum_arr(param), 9);  // each +1
+
+    // --- edge values: negatives, large, zeros ---
+    int[] neg = [-5, -10, 15];
+    fails += eq_i("negatives", sum_arr(neg), 0);
+    int[] big = [1000000, 2000000, 3000000];
+    fails += eq_i("large values", sum_arr(big), 6000000);
+    int[] zed = [0, 0, 0];
+    fails += eq_i("zeros", sum_arr(zed), 0);
+
+    // --- string arrays ---
+    string[] words;
+    push(words, string("a"));
+    push(words, string("longest"));
+    push(words, string("bb"));
+    fails += eq_z("string[] len", len(words), 3);
+    fails += ok("string[] index", words[1] == "longest");
+    string best = words[0];
+    for words : const w { if (len(w) > len(best)) { best = w; } }
+    fails += ok("string[] find longest", best == "longest");
+    // non-SSO elements: strings past the 13-char SSO boundary live on the heap.
+    string[] longs;
+    push(longs, string("this is a long string that exceeds SSO"));  // 38
+    push(longs, string("another very long string for testing purposes"));  // 45
+    push(longs, string("short"));                                    // 5
+    fails += eq_z("non-SSO string[] len sum", len(longs[0]) + len(longs[1]) + len(longs[2]), 88);
+    // Built from a pointer and a count, the array owns COPIES of the elements: it shared each
+    // string's heap buffer with the source (a memcpy), and the scope's end freed it twice.
+    {
+        string<2> src;
+        src[0] = "a source string well past the inline size";
+        src[1] = "and a second one, long enough for the heap";
+        string[] taken = Array<string>(&src[0], 2);
+        push_back(&taken[0], '!');
+        fails += ok("Array(T*, n) copies: the source is unchanged", src[0] == "a source string well past the inline size");
+        fails += ok("Array(T*, n) copies: the copy is its own", taken[0] == "a source string well past the inline size!");
+    }
+    {
+        MutCopied<1> src;
+        src[0].v = 7;
+        src[0].name = "copied through a mutable-source constructor";
+        MutCopied[] taken = Array<MutCopied>(&src[0], 1);
+        fails += eq_i("Array(T*, n) copies through T(T* src)", taken[0].v, 8);
+        fails += ok("Array(T*, n): the copy's string is its own", taken[0].name == src[0].name);
+    }
+
+    // --- computed / indirect indexing ---
+    int[] ix = [5, 10, 15];
+    int[] sel = [0, 1, 2];
+    fails += eq_i("indirect index a[b[i]]", ix[sel[1]], 10);   // ix[1]
+    int[] matrix = [1, 2, 3, 4, 5, 6];                        // 2x3 row-major
+    int mrow = 1; int mcol = 2; int mcols = 3;
+    fails += eq_i("2D flat index r*cols+c", matrix[mrow * mcols + mcol], 6);  // matrix[1][2]
+
+    // --- register pressure: many scalars live alongside array elements ---
+    int r1 = 1; int r2 = 2; int r3 = 3; int r4 = 4;
+    int r5 = 5; int r6 = 6; int r7 = 7; int r8 = 8;
+    int[] pr = [10, 20, 30];
+    fails += eq_i("many locals + array elems",
+                 r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + pr[0] + pr[1] + pr[2], 96);
+    // array elements preserved across an intervening call
+    int pac0 = pr[0];
+    int pacMid = dbl(pr[1]);          // 40
+    int pac2 = pr[2];
+    fails += eq_i("array preserved across call", pac0 + pacMid + pac2, 80);  // 10+40+30
+
+    // --- regression: struct field <- Array<T> fn / local / ctor-call ---
+    Box b1;
+    b1.x = make_ints();
+    fails += eq_z("struct field from fn", len(b1.x), 3);
+    int[] mid = make_ints();
+    b1.x = mid;
+    fails += eq_i("struct field via local", b1.x[1], 2);
+    int[] reassign = [1, 2];
+    reassign = Array<int>();                    // ctor-call into existing lvalue
+    fails += eq_z("ctor-call into lvalue", len(reassign), 0);
+    Box b2;
+    b2.x = [99];
+    b2.x = Array<int>();                         // ctor-call into struct field
+    fails += eq_z("ctor-call into field", len(b2.x), 0);
+
+    // --- at(), ==, range erase/insert, shrink_to_fit -------------------------
+    //
+    // The out-of-range PANIC is deliberately not asserted here: `panic` aborts
+    // the process, so a test that triggered it would take the suite with it.
+    int[] q = [10, 20, 30, 40, 50];
+    fails += eq_i("at() in range", *at(q, size_t(2)), 30);
+
+    int[] q2 = [10, 20, 30, 40, 50];
+    int[] q3 = [10, 20, 30, 40];
+    fails += ok("== is true for equal contents", q == q2);
+    fails += ok("== is false on a length difference", !(q == q3));
+    fails += ok("!= is the negation", q != q3);
+    // The element's OWN == must be used, or two string arrays holding equal
+    // text but different heap blocks would compare unequal.
+    string[] s1; push(s1, string("a")); push(s1, string("bb"));
+    string[] s2; push(s2, string("a")); push(s2, string("bb"));
+    fails += ok("== compares ELEMENTS, not bytes", s1 == s2);
+
+    int[] cut = [0, 1, 2, 3, 4];
+    erase_range(cut, size_t(1), size_t(3));
+    fails += eq_z("erase_range length", len(cut), 2);
+    fails += eq_i("erase_range kept the head", cut[0], 0);
+    fails += eq_i("erase_range kept the tail", cut[1], 4);
+    // Clamped, not rejected: "from here to the end" is the common call.
+    int[] er2 = [0, 1, 2];
+    erase_range(er2, size_t(1), size_t(99));
+    fails += eq_z("erase_range clamps past the end", len(er2), 1);
+
+    int[] ir = [9, 8];
+    int[] spliced = [1, 2, 3];
+    insert_range(ir, size_t(1), spliced);
+    fails += eq_z("insert_range length", len(ir), 5);
+    fails += eq_i("insert_range spliced at the index", ir[1], 1);
+    fails += eq_i("insert_range kept what followed", ir[4], 8);
+
+    int[] sh;
+    reserve(sh, size_t(100));
+    push(sh, 7);
+    shrink_to_fit(sh);
+    fails += eq_z("shrink_to_fit drops spare capacity", capacity(sh), 1);
+    fails += eq_i("shrink_to_fit keeps the contents", sh[0], 7);
+    // Empty shrinks to nothing at all, and must stay usable afterwards.
+    int[] sh2;
+    reserve(sh2, size_t(64));
+    shrink_to_fit(sh2);
+    fails += eq_z("shrink_to_fit on empty releases the block", capacity(sh2), 0);
+    push(sh2, 5);
+    fails += eq_i("still usable after release", sh2[0], 5);
+
+    // --- clear() then refill, with elements that OWN memory ---------------
+    //
+    // `clear` must zero the slots it destroys, as `pop` and `erase` do:
+    // `push`'s `*slot = val` lowers to save-old-to-scratch, copy-construct into
+    // the slot, destruct the scratch -- so a slot left holding already-freed bits
+    // is freed again by the first push back. Only elements with a destructor
+    // reach this; for `int`, `needs_cleanup` is false and neither the destroy
+    // loop nor the zeroing runs.
+    int[][] nest;
+    for 0..3 : i {
+        int[] row;
+        push(row, int(i));
+        push(nest, row);
+    }
+    fails += eq_z("nested filled", len(nest), 3);
+    clear(nest);
+    fails += eq_z("nested cleared", len(nest), 0);
+    for 0..3 : i {
+        int[] row;
+        push(row, int(i) + 10);
+        push(nest, row);
+    }
+    fails += eq_z("nested refilled", len(nest), 3);
+    fails += eq_i("refilled rows hold the new values", nest[0][0], 10);
+    fails += eq_i("and the last one too", nest[2][0], 12);
+
+    // The same shape one level down, because a string is the element type most
+    // programs actually clear and refill.
+    string[] ss;
+    push(ss, string("alpha"));
+    push(ss, string("beta"));
+    clear(ss);
+    push(ss, string("gamma"));
+    fails += eq_z("string array refilled", len(ss), 1);
+    fails += eq_s("with the new content", ss[0], "gamma");
+
+    // resize() DOWN is clear() over a sub-range and needs the same: shrink, then
+    // push into a slot still holding freed bits, and push's
+    // destruct-the-old-scratch frees them again.
+    int[][] rows;
+    for 0..4 : i {
+        int[] row;
+        push(row, int(i));
+        push(rows, row);
+    }
+    resize(rows, size_t(2));
+    fails += eq_z("resize shrank", len(rows), 2);
+    int[] extra;
+    push(extra, 99);
+    push(rows, extra);
+    fails += eq_z("push after shrink", len(rows), 3);
+    fails += eq_i("into a slot that was properly vacated", rows[2][0], 99);
+    fails += eq_i("without disturbing what survived", rows[0][0], 0);
+
+    // erase_range must ask the same question for its destroy loop and its wipe:
+    // a narrower predicate for the wipe leaves slots destroyed and still holding
+    // the freed bits.
+    string[] names;
+    for 0..4 : i { push(names, `e{i}`); }
+    erase_range(names, size_t(1), size_t(2));
+    fails += eq_z("erase_range removed two", len(names), 2);
+    push(names, string("tail"));
+    fails += eq_z("push after erase_range", len(names), 3);
+    fails += eq_s("lands correctly", names[2], "tail");
+
+    // --- growth policy ---
+    //
+    // Doubling from ARRAY_MIN_CAP = 4, chosen on measurement: 1.5x was slower on
+    // every workload and used 17% more peak memory where arrays stay alive, on a
+    // size-class allocator that never coalesces the freed blocks the smaller
+    // factor is supposed to reuse.
+    //
+    // Capacity being a power of two is the cheap observable consequence and
+    // breaks under any other factor (1.5x gives 6, 9, 13, 19, ...), so a change
+    // to the growth rule cannot land silently.
+    i64[] g;
+    fails += eq_z("an empty array holds no capacity", capacity(g), 0);
+    push(g, 1);
+    fails += eq_z("the first push allocates ARRAY_MIN_CAP", capacity(g), 4);
+    for 0..200 : i { push(g, i); }
+    size_t gcap = capacity(g);
+    fails += eq_z("201 elements doubles to exactly 256", gcap, 256);
+    fails += ok("capacity is a power of two", (gcap & (gcap - 1)) == 0);
+    fails += ok("and never more than 2x the length", gcap < 2 * len(g));
+
+    Tables tb;
+    tb.t = CONST_TABLE;
+    fails += eq_z("a const buffer assigned to an Array field converts", len(tb.t), 3);
+    fails += ok("with its elements", tb.t[0] == u32(173) && tb.t[2] == u32(7));
+    fails += ok("a global literal is its elements", len(LIT_TABLE) == 4 && LIT_TABLE[3] == u32(8));
+    u32[] loc = [9, 10, 11];
+    loc[0] = 1;   // the local's own copy: the read-only data it came from stays as it was
+    u32[] again = [9, 10, 11];
+    fails += ok("a local literal is its own copy", loc[0] == u32(1) && again[0] == u32(9));
+
+    return fails;
+}

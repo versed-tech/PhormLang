@@ -1,0 +1,255 @@
+// Self-test: the `Mutex` and `CondVar` value types.
+//
+// Both are the platform's OWN primitive reached by FFI -- SRWLOCK /
+// CONDITION_VARIABLE on Windows, pthread_mutex_t / pthread_cond_t on Linux --
+// with zero compiler intrinsics. Separate claims are checked, because they fail
+// in completely different ways:
+//
+//   1. LAYOUT -- size AND alignment must match what the platform's own header
+//      says: the storage is opaque bytes handed to the OS, so an undersized
+//      struct lets the OS write past it and an under-aligned one is undefined
+//      behaviour on the first lock. Both corrupt silently.
+//   2. SEMANTICS -- lock / unlock / try_lock, and LockGuard's scope-exit
+//      release. Single-threaded, so a wrong answer is deterministic.
+//   3. MUTUAL EXCLUSION -- the claim the type exists for, and the only one that
+//      needs more than one thread. Guarded by a NON-atomic counter on purpose:
+//      a lock that does not actually exclude loses increments here, while an
+//      atomic counter would pass even with the lock removed entirely.
+//
+// The sweep runs this under interp AND JIT x -O0/-O2.
+import string;
+import thread;
+import testkit;
+
+const int NW  = 8;
+const int PER = 20000;
+
+// Alignment probe. There is no `alignof<T>()` intrinsic, so alignment is
+// measured the way the compiler reveals it: put a 1-byte field in front and see
+// how far the following member is pushed. If Mutex were align-1 (the trap when
+// storage is declared `u8<N>` -- a buffer inherits its ELEMENT alignment, and
+// u8 is align-1) this struct would be exactly 1 byte larger than Mutex.
+struct AlignProbe {
+    u8    pad;
+    Mutex m;
+};
+
+struct CvAlignProbe {
+    u8      pad;
+    CondVar c;
+};
+
+#if (PLATFORM == "Windows")
+// SRWLOCK: one pointer-sized word. CONDITION_VARIABLE likewise.
+const size_t EXPECT_MUTEX_SIZE = 8;
+const size_t EXPECT_PROBE_SIZE = 16;      // 1 + 7 pad + 8
+const size_t EXPECT_CV_SIZE    = 8;
+const size_t EXPECT_CV_PROBE   = 16;      // 1 + 7 pad + 8
+#else
+// glibc x86-64: measured pthread_mutex_t size=40 align=8,
+//                        pthread_cond_t  size=48 align=8.
+const size_t EXPECT_MUTEX_SIZE = 40;
+const size_t EXPECT_PROBE_SIZE = 48;      // 1 + 7 pad + 40
+const size_t EXPECT_CV_SIZE    = 48;
+const size_t EXPECT_CV_PROBE   = 56;      // 1 + 7 pad + 48
+#endif
+
+function t_layout() -> int {
+    int f = 0;
+
+    f += eq_z("Mutex is the platform's lock size", sizeof<Mutex>(), EXPECT_MUTEX_SIZE);
+
+    // Alignment, via the padding the compiler inserts. A failure here means the
+    // storage type lost its 8-byte alignment -- check that it is `u64`-based and
+    // not `u8<N>`.
+    f += eq_z("Mutex is at least 8-aligned", sizeof<AlignProbe>(), EXPECT_PROBE_SIZE);
+
+    // A zero-initialised Mutex must be a usable, UNLOCKED lock: both platforms'
+    // initialisers are entirely zero bytes, which is what lets the type have no
+    // create call. If this ever fails, the "no create, no destroy" property is
+    // gone and the API has to grow an init.
+    { Mutex fresh;
+      f += ok("zero-init Mutex is unlocked", try_lock(&fresh));
+      unlock(&fresh); }
+
+    // CondVar carries the same two hazards: the OS writes into these bytes and
+    // a parked waiter is registered against this exact address.
+    f += eq_z("CondVar is the platform's condvar size", sizeof<CondVar>(), EXPECT_CV_SIZE);
+    f += eq_z("CondVar is at least 8-aligned", sizeof<CvAlignProbe>(), EXPECT_CV_PROBE);
+
+    return f;
+}
+
+function t_semantics() -> int {
+    int f = 0;
+
+    { Mutex m;
+      lock(&m);
+      f += ok("try_lock fails while held", !try_lock(&m));
+      unlock(&m);
+      f += ok("try_lock succeeds once released", try_lock(&m));
+      unlock(&m); }
+
+    // Auto-ref: the callee takes `Mutex*` and the call site passes an lvalue.
+    { Mutex m;
+      lock(m);
+      f += ok("auto-ref supplies the & at the call site", !try_lock(m));
+      unlock(m); }
+
+    // LockGuard releases at scope exit.
+    { Mutex m;
+      { LockGuard g = &m; }
+      f += ok("LockGuard released at scope end", try_lock(&m));
+      unlock(&m); }
+
+    // ... and holds for the duration of the scope, not just at its edges.
+    { Mutex m;
+      { LockGuard g = &m;
+        f += ok("LockGuard holds inside the scope", !try_lock(&m)); }
+      f += ok("LockGuard released after that scope", try_lock(&m));
+      unlock(&m); }
+
+    // A `with` block over an identifier. `with LockGuard(&m)` does NOT parse --
+    // `with` takes direct identifiers only, which is a general restriction, not
+    // something about LockGuard.
+    { Mutex m;
+      { LockGuard g = &m;
+        with g { } }
+      f += ok("with-block over a LockGuard identifier", try_lock(&m));
+      unlock(&m); }
+
+    return f;
+}
+
+// The claim the type exists for. A NON-atomic counter is deliberate: if the
+// lock does not exclude, increments are lost and the total comes up short. With
+// an atomic counter this test would pass even with no lock at all.
+function t_mutual_exclusion() -> int {
+    Mutex m;
+    i64 counter = 0;
+    Mutex* mp = &m;
+    i64* cp = &counter;
+
+    i64<16> handles;
+    int w = 0;
+    while (w < NW) {
+        // Pointers are captured, not the Mutex or the counter: closures capture
+        // BY VALUE, so capturing `m` or `counter` directly would give each
+        // worker its own copy and the test would silently pass on nothing.
+        closure() -> void worker = closure() -> void {
+            int j = 0;
+            while (j < PER) {
+                LockGuard g = mp;
+                *cp = *cp + 1;
+                ++j;
+            }
+        };
+        Thread th = spawn_thread(worker);
+        if (th.tag == Thread::ok) { handles[w] = th.ok; }
+        ++w;
+    }
+    w = 0;
+    while (w < NW) { join(handles[w]); ++w; }
+
+    i64 expected = i64(NW) * i64(PER);
+    int f = ok("contended LockGuard loses no increments", counter == expected);
+    unless (counter == expected) {
+        print(`  got={counter} expected={expected} lost={expected - counter}`);
+    }
+    return f;
+}
+
+// CondVar: the handoff. A waiter parks on `cv` while holding `m`; main then
+// takes `m` -- which it can only get if wait() genuinely RELEASED it -- and
+// publishes the predicate before notifying. The predicate is a plain i64 read
+// under the lock, not an atomic: reading it correctly is itself evidence the
+// lock was handed over rather than merely appearing to be.
+//
+// A wait() that failed to release, or a notify that never landed, shows up as
+// the runner's per-test timeout rather than a wrong number, which the sweep caps.
+function t_condvar_handoff() -> int {
+    Mutex   m;
+    CondVar cv;
+    i64 ready = 0;
+    i64 seen  = 0;
+    Mutex*   mp     = &m;
+    CondVar* cvp    = &cv;
+    i64*     readyp = &ready;
+    i64*     seenp  = &seen;
+
+    closure() -> void waiter = closure() -> void {
+        LockGuard g = mp;
+        while (*readyp == i64(0)) {
+            wait(cvp, mp);
+        }
+        *seenp = *readyp;
+    };
+    Thread th = spawn_thread(waiter);
+
+    // Let the waiter reach the park. Not needed for correctness -- the
+    // predicate loop is right in either order -- but without it the waiter can
+    // take the already-true fast path and never exercise a real wakeup.
+    sleep_ms(50);
+    {
+        LockGuard g = mp;
+        *readyp = 7;
+        notify_one(cvp);
+    }
+    if (th.tag == Thread::ok) { join(th.ok); }
+
+    return ok("waiter woke and saw the published value", seen == i64(7));
+}
+
+// notify_all must wake EVERY waiter. With notify_one in its place the other
+// waiters stay parked and the join runs to the runner's cap, so this separates
+// broadcast from signal instead of assuming the FFI picked the right symbol.
+function t_condvar_broadcast() -> int {
+    Mutex   m;
+    CondVar cv;
+    i64 go     = 0;
+    i64 awake  = 0;
+    Mutex*   mp     = &m;
+    CondVar* cvp    = &cv;
+    i64*     gop    = &go;
+    i64*     awakep = &awake;
+
+    i64<16> handles;
+    int w = 0;
+    while (w < NW) {
+        closure() -> void waiter = closure() -> void {
+            LockGuard g = mp;
+            while (*gop == i64(0)) {
+                wait(cvp, mp);
+            }
+            *awakep = *awakep + 1;      // under the lock, so a plain += is fine
+        };
+        Thread th = spawn_thread(waiter);
+        if (th.tag == Thread::ok) { handles[w] = th.ok; }
+        ++w;
+    }
+
+    sleep_ms(50);
+    {
+        LockGuard g = mp;
+        *gop = 1;
+        notify_all(cvp);
+    }
+    w = 0;
+    while (w < NW) { join(handles[w]); ++w; }
+
+    int f = ok("notify_all woke every waiter", awake == i64(NW));
+    unless (awake == i64(NW)) {
+        print(`  awake={awake} expected={NW}`);
+    }
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_layout();
+    fails += t_semantics();
+    fails += t_mutual_exclusion();
+    fails += t_condvar_handoff();
+    fails += t_condvar_broadcast();
+    return fails;
+}

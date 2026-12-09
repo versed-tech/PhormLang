@@ -1,0 +1,78 @@
+// Self-test: a 9..16-byte aggregate returned BY VALUE keeps BOTH halves.
+//
+// SysV returns such an aggregate in the register PAIR RAX:RDX (or XMM0:XMM1
+// when both eightbytes are SSE). Win64 returns anything over 8 bytes through a
+// hidden pointer, so the pair only exists on SysV.
+//
+// If nothing declares RDX live at `ret` (X86_RET's implicit-use mask), peephole's
+// dead-MOV sweep deletes the `mov rdx, <hi>` that IRGen emits for the second
+// eightbyte, and the returned struct carries whatever RDX held -- e.g. the length
+// argument of the memcpy that just copied it, so `string_view("hello")` reports
+// length 16 instead of 5, at -O1 and above.
+//
+// Runs on both platforms: inert on Win64, load-bearing on SysV.
+
+import string;
+import testkit;
+
+struct Pair2 {
+    char* ptr;
+    size_t length;
+};
+
+function Pair2(char* p, size_t n) -> Pair2 {
+    Pair2 r;
+    r.ptr =@ p;
+    r.length = n;
+    return r;
+}
+
+struct TwoInts {
+    i64 a;
+    i64 b;
+};
+
+function TwoInts(i64 x, i64 y) -> TwoInts {
+    TwoInts r;
+    r.a = x;
+    r.b = y;
+    return r;
+}
+
+// Both eightbytes SSE: returned in XMM0:XMM1 on SysV, the FP twin of the case
+// above.
+struct TwoDoubles {
+    double x;
+    double y;
+};
+
+function TwoDoubles(double a, double b) -> TwoDoubles {
+    TwoDoubles r;
+    r.x = a;
+    r.y = b;
+    return r;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // The SECOND field is the one at risk -- the first travels in RAX.
+    Pair2 p = Pair2("hello", size_t(5));
+    fails += eq_z("mixed pair: high eightbyte survives", p.length, 5);
+    fails += ok("mixed pair: low eightbyte survives", p.ptr !=@ null);
+
+    TwoInts t = TwoInts(11, 22);
+    fails += eq_i("int pair: low eightbyte",  int(t.a), 11);
+    fails += eq_i("int pair: high eightbyte", int(t.b), 22);
+
+    TwoDoubles d = TwoDoubles(1.5, 2.5);
+    fails += eq_f("double pair: low eightbyte",  d.x, 1.5, 0.0001);
+    fails += eq_f("double pair: high eightbyte", d.y, 2.5, 0.0001);
+
+    // Through a second call, so the value is returned and then re-returned --
+    // the shape a constructor used by another constructor has.
+    TwoInts t2 = TwoInts(t.b, t.a);
+    fails += eq_i("re-returned pair keeps both", int(t2.a) * 100 + int(t2.b), 2211);
+
+    return fails;
+}

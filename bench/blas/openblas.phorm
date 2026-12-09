@@ -1,0 +1,150 @@
+// openblas -- the reference BLAS the numerics library is checked and measured against.
+// Bench-only: the library itself never links it.
+//
+// The pinned build: OpenBLAS 0.3.34's official x64 release (32-bit integer arguments,
+// standard cblas_* names): on Windows libopenblas.dll is found on PATH (add the
+// release's bin directory to PATH); Ubuntu's libopenblas-dev on Linux. A machine
+// without it fails to load this module rather than skipping, so a missing
+// baseline is never read as a result.
+export #from #if (PLATFORM == "Windows") "libopenblas.dll" #else "libopenblas.so.0" #endif {
+    extern function cblas_ddot(int n, const double* x, int incx, const double* y, int incy) -> double;
+    extern function cblas_sdot(int n, const float* x, int incx, const float* y, int incy) -> float;
+    extern function cblas_dsdot(int n, const float* x, int incx, const float* y, int incy) -> double;
+    extern function cblas_dnrm2(int n, const double* x, int incx) -> double;
+    extern function cblas_snrm2(int n, const float* x, int incx) -> float;
+    extern function cblas_dasum(int n, const double* x, int incx) -> double;
+    extern function cblas_sasum(int n, const float* x, int incx) -> float;
+    extern function cblas_dsum(int n, const double* x, int incx) -> double;
+    extern function cblas_ssum(int n, const float* x, int incx) -> float;
+    extern function cblas_idamax(int n, const double* x, int incx) -> size_t;
+    extern function cblas_isamax(int n, const float* x, int incx) -> size_t;
+    extern function cblas_dgemv(int layout, int trans, int m, int n, double alpha, const double* a, int lda,
+                                const double* x, int incx, double beta, double* y, int incy) -> void;
+    extern function cblas_sgemv(int layout, int trans, int m, int n, float alpha, const float* a, int lda,
+                                const float* x, int incx, float beta, float* y, int incy) -> void;
+    extern function cblas_dger(int layout, int m, int n, double alpha, const double* x, int incx, const double* y,
+                               int incy, double* a, int lda) -> void;
+    extern function cblas_sger(int layout, int m, int n, float alpha, const float* x, int incx, const float* y,
+                               int incy, float* a, int lda) -> void;
+    extern function cblas_dgemm(int layout, int transa, int transb, int m, int n, int k, double alpha,
+                                const double* a, int lda, const double* b, int ldb, double beta, double* c,
+                                int ldc) -> void;
+    extern function cblas_sgemm(int layout, int transa, int transb, int m, int n, int k, float alpha,
+                                const float* a, int lda, const float* b, int ldb, float beta, float* c,
+                                int ldc) -> void;
+    // The value max has no cblas name: the Fortran entry, arguments by address.
+    extern function dmax_(const int* n, const double* x, const int* incx) -> double;
+    extern function smax_(const int* n, const float* x, const int* incx) -> float;
+    extern function cblas_daxpy(int n, double alpha, const double* x, int incx, double* y, int incy) -> void;
+    extern function cblas_saxpy(int n, float alpha, const float* x, int incx, float* y, int incy) -> void;
+    extern function cblas_dscal(int n, double alpha, double* x, int incx) -> void;
+    extern function cblas_sscal(int n, float alpha, float* x, int incx) -> void;
+    extern function cblas_dcopy(int n, const double* x, int incx, double* y, int incy) -> void;
+    extern function cblas_scopy(int n, const float* x, int incx, float* y, int incy) -> void;
+    extern function openblas_get_config() -> char*;
+    extern function openblas_set_num_threads(int n) -> void;
+    extern function cblas_drot(int n, double* x, int incx, double* y, int incy, double c, double s) -> void;
+    extern function cblas_srot(int n, float* x, int incx, float* y, int incy, float c, float s) -> void;
+    extern function cblas_dswap(int n, double* x, int incx, double* y, int incy) -> void;
+    extern function cblas_drotm(int n, double* x, int incx, double* y, int incy, const double* p) -> void;
+    extern function cblas_srotm(int n, float* x, int incx, float* y, int incy, const float* p) -> void;
+    extern function cblas_sswap(int n, float* x, int incx, float* y, int incy) -> void;
+    // LAPACKE (the same DLL): the SVD references for eigen. `stat` is DGESVJ's WORK(1:6).
+    extern function LAPACKE_dgesvj(int layout, char joba, char jobu, char jobv, int m, int n, double* a, int lda,
+                                   double* sva, int mv, double* v, int ldv, double* stat) -> int;
+    extern function LAPACKE_sgesvj(int layout, char joba, char jobu, char jobv, int m, int n, float* a, int lda,
+                                   float* sva, int mv, float* v, int ldv, float* stat) -> int;
+    extern function LAPACKE_dgesvd(int layout, char jobu, char jobvt, int m, int n, double* a, int lda, double* s,
+                                   double* u, int ldu, double* vt, int ldvt, double* superb) -> int;
+    extern function LAPACKE_sgesvd(int layout, char jobu, char jobvt, int m, int n, float* a, int lda, float* s,
+                                   float* u, int ldu, float* vt, int ldvt, float* superb) -> int;
+    extern function LAPACKE_dgesdd(int layout, char jobz, int m, int n, double* a, int lda, double* s, double* u,
+                                   int ldu, double* vt, int ldvt) -> int;
+    extern function LAPACKE_sgesdd(int layout, char jobz, int m, int n, float* a, int lda, float* s, float* u,
+                                   int ldu, float* vt, int ldvt) -> int;
+    // the Householder layer ?gesdd builds on
+    extern function LAPACKE_dgeqrf(int layout, int m, int n, double* a, int lda, double* tau) -> int;
+    extern function LAPACKE_dgelqf(int layout, int m, int n, double* a, int lda, double* tau) -> int;
+    extern function LAPACKE_dorgqr(int layout, int m, int n, int k, double* a, int lda, const double* tau) -> int;
+    extern function LAPACKE_dorglq(int layout, int m, int n, int k, double* a, int lda, const double* tau) -> int;
+    extern function LAPACKE_dormqr(int layout, char side, char trans, int m, int n, int k, const double* a, int lda,
+                                   const double* tau, double* c, int ldc) -> int;
+    extern function LAPACKE_dormlq(int layout, char side, char trans, int m, int n, int k, const double* a, int lda,
+                                   const double* tau, double* c, int ldc) -> int;
+    extern function LAPACKE_dgebrd(int layout, int m, int n, double* a, int lda, double* d, double* e, double* tauq,
+                                   double* taup) -> int;
+    extern function LAPACKE_dormbr(int layout, char vect, char side, char trans, int m, int n, int k, const double* a,
+                                   int lda, const double* tau, double* c, int ldc) -> int;
+    // the bidiagonal SVD; the auxiliaries have no LAPACKE form, so their Fortran entries,
+    // every argument by address and a character's length trailing
+    extern function LAPACKE_dbdsqr(int layout, char uplo, int n, int ncvt, int nru, int ncc, double* d, double* e,
+                                   double* vt, int ldvt, double* u, int ldu, double* c, int ldc) -> int;
+    // divide and conquer; q / iq are COMPQ = 'P''s compact form, unused for 'N' / 'I'
+    extern function LAPACKE_dbdsdc(int layout, char uplo, char compq, int n, double* d, double* e, double* u, int ldu,
+                                   double* vt, int ldvt, double* q, int* iq) -> int;
+    extern function LAPACKE_sbdsdc(int layout, char uplo, char compq, int n, float* d, float* e, float* u, int ldu,
+                                   float* vt, int ldvt, float* q, int* iq) -> int;
+    extern function dlas2_(const double* f, const double* g, const double* h, double* ssmin, double* ssmax) -> void;
+    extern function dlasv2_(const double* f, const double* g, const double* h, double* ssmin, double* ssmax,
+                            double* snr, double* csr, double* snl, double* csl) -> void;
+    // the blocked factorizations' pieces: a panel, its block reflector's T, its application
+    extern function dgelq2_(const int* m, const int* n, double* a, const int* lda, double* tau, double* work,
+                            int* info) -> void;
+    extern function dgeqr2_(const int* m, const int* n, double* a, const int* lda, double* tau, double* work,
+                            int* info) -> void;
+    extern function dlarft_(const char* direct, const char* storev, const int* n, const int* k, const double* v,
+                            const int* ldv, const double* tau, double* t, const int* ldt, size_t direct_len,
+                            size_t storev_len) -> void;
+    extern function dlarfb_(const char* side, const char* trans, const char* direct, const char* storev, const int* m,
+                            const int* n, const int* k, const double* v, const int* ldv, const double* t,
+                            const int* ldt, double* c, const int* ldc, double* work, const int* ldwork,
+                            size_t side_len, size_t trans_len, size_t direct_len, size_t storev_len) -> void;
+    extern function dlasdq_(const char* uplo, const int* sqre, const int* n, const int* ncvt, const int* nru,
+                            const int* ncc, double* d, double* e, double* vt, const int* ldvt, double* u,
+                            const int* ldu, double* c, const int* ldc, double* work, int* info, size_t uplo_len) -> void;
+    extern function LAPACKE_dsteqr(int layout, char compz, int n, double* d, double* e, double* z, int ldz) -> int;
+    extern function LAPACKE_dsyev(int layout, char jobz, char uplo, int n, double* a, int lda, double* w) -> int;
+    // banded: LAPACK's column-major band AB, AB(ku + i - j, j) = A(i, j)
+    extern function LAPACKE_dgtsv(int layout, int n, int nrhs, double* dl, double* d, double* du, double* b,
+                                  int ldb) -> int;
+    extern function LAPACKE_dptsv(int layout, int n, int nrhs, double* d, double* e, double* b, int ldb) -> int;
+    extern function LAPACKE_dgbsv(int layout, int n, int kl, int ku, int nrhs, double* ab, int ldab, int* ipiv,
+                                  double* b, int ldb) -> int;
+    extern function LAPACKE_dgbtrs(int layout, char trans, int n, int kl, int ku, int nrhs, const double* ab, int ldab,
+                                   const int* ipiv, double* b, int ldb) -> int;
+    extern function LAPACKE_dpbsv(int layout, char uplo, int n, int kd, int nrhs, double* ab, int ldab, double* b,
+                                  int ldb) -> int;
+    extern function cblas_dtrmm(int order, int side, int uplo, int transa, int diag, int m, int n, double alpha,
+                                const double* a, int lda, double* b, int ldb) -> void;
+    extern function cblas_dgbmv(int order, int trans, int m, int n, int kl, int ku, double alpha, const double* a,
+                                int lda, const double* x, int incx, double beta, double* y, int incy) -> void;
+    extern function cblas_dsbmv(int order, int uplo, int n, int k, double alpha, const double* a, int lda,
+                                const double* x, int incx, double beta, double* y, int incy) -> void;
+    // dense LU and the triangular solve under it; ipiv 1-based, LAPACK's
+    extern function LAPACKE_dgetrf(int layout, int m, int n, double* a, int lda, int* ipiv) -> int;
+    extern function LAPACKE_sgetrf(int layout, int m, int n, float* a, int lda, int* ipiv) -> int;
+    extern function LAPACKE_dgetrs(int layout, char trans, int n, int nrhs, const double* a, int lda, const int* ipiv,
+                                   double* b, int ldb) -> int;
+    extern function LAPACKE_sgetrs(int layout, char trans, int n, int nrhs, const float* a, int lda, const int* ipiv,
+                                   float* b, int ldb) -> int;
+    extern function cblas_dtrsm(int order, int side, int uplo, int transa, int diag, int m, int n, double alpha,
+                                const double* a, int lda, double* b, int ldb) -> void;
+    extern function cblas_strsm(int order, int side, int uplo, int transa, int diag, int m, int n, float alpha,
+                                const float* a, int lda, float* b, int ldb) -> void;
+}
+
+// LAPACKE's matrix layouts (lapacke.h): the same codes as CBLAS's.
+export const int LAPACK_ROW_MAJOR = 101;
+export const int LAPACK_COL_MAJOR = 102;
+
+// CBLAS's enum codes (cblas.h): CBLAS_ORDER and CBLAS_TRANSPOSE.
+export const int CBLAS_ROW_MAJOR = 101;
+export const int CBLAS_COL_MAJOR = 102;
+export const int CBLAS_NO_TRANS = 111;
+export const int CBLAS_TRANS = 112;
+export const int CBLAS_UPPER = 121;   // CBLAS_UPLO
+export const int CBLAS_LOWER = 122;
+export const int CBLAS_NON_UNIT = 131;   // CBLAS_DIAG
+export const int CBLAS_UNIT = 132;
+export const int CBLAS_LEFT = 141;       // CBLAS_SIDE
+export const int CBLAS_RIGHT = 142;

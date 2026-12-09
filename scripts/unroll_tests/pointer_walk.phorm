@@ -1,0 +1,9 @@
+import string;
+function main() -> int {
+    int<8> a = noinit;
+    for 0..8 : i { a[i] = int(i) + 1; }
+    int* p = &a[0];
+    int s = 0;
+    for 0..8 : i { s = s + *p; p +=@ 1; }
+    print(`r={s}`); return 0;
+}

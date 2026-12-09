@@ -1,0 +1,115 @@
+// exercise_umap.phorm -- the ONE Phorm umap exerciser body, the twin of exercise_umap.hpp.
+//
+// THE RUNGS ARE KEY/VALUE PAIRS, which is what this container adds to the corpus. The other
+// four vary one element type (or, for bitset, N); a map has two independent type parameters
+// and the interesting axis is their COMBINATION -- a scalar value, a trivial aggregate and an
+// owning value all behave differently in the bucket array, and the key type independently
+// selects a `hash` overload.
+//
+// K IS RESTRICTED TO INTEGER TYPES, a property of the port rather than of the container: the
+// C++ hash.hpp has no string overload, so a string key cannot be exercised on both sides.
+//
+// THE SEQUENCE IS BUILT TO BE PREDICTABLE IN CLOSED FORM. Every term folded into `acc` is a
+// length, a flag or a count -- never a bucket-array capacity, which is a growth-policy
+// artifact, and never anything address-derived. With N = 64 the body must return
+//
+//     exercise_umap(k0, v1, v2) == 396
+//
+// for EVERY K and V, derived in README.md. Two runs agreeing proves the two ports match each
+// other; only the predicted value proves either is right.
+//
+// Kept in lockstep with exercise_umap.hpp: same operations, same order.
+import umap;
+import array;
+
+// 64 entries is enough to force several growths (min capacity 16, 75% load factor) and so to
+// exercise rehash and Robin Hood displacement, while staying small enough to count by hand.
+export const size_t UMAP_N = 64;
+// Offset of the absent key from k0. Outside 0..UMAP_N-1, and ODD so the even-key removal pass
+// below leaves it in place.
+//
+// DECLARED `int`, NOT `size_t`, so that `k0 + UMAP_ABSENT` stays in K. A size_t offset makes
+// the sum size_t for every narrower K, and assigning that back to K is a narrowing the
+// compiler correctly refuses ("Cannot implicitly narrow 'size_t' to 'int'"). An int widens
+// toward K instead, which works for both rungs' key types.
+export const int UMAP_ABSENT = 1001;
+
+// TAKES A KEY EXEMPLAR `k0` RATHER THAN NAMING K EXPLICITLY, matching `exercise` and
+// `exercise_deque`, which take value exemplars for the same reason: it keeps K deducible from
+// the argument list. The exemplar also fixes where the key range starts.
+//
+// The exemplar is kept for that consistency, not out of necessity. With it K IS inferrable,
+// so explicit type arguments are neither needed nor accepted here -- `parser.cpp`'s gate admits explicit
+// args only where they are the sole possible spelling.
+//
+// KEYS ADVANCE A K-TYPED COUNTER instead of casting an index. `K(i)` does not compile -- a
+// generic type parameter is not usable as a cast target, and the error appears only when the
+// body is SPECIALIZED, so a `--norun` compile of this module reports nothing. Adding an
+// integer literal keeps the counter in K, because literals are size-polymorphic.
+export function<K, V> exercise_umap(K k0, V v1, V v2) -> size_t {
+    size_t acc = 0;
+
+    umap<K, V> m;
+    acc += len(m);                                  // 0
+    if (empty(m)) { acc += 1; }                     // +1
+
+    K key = k0;
+    for 0..UMAP_N : i {
+        set(m, key, v1);
+        key = key + 1;
+    }
+    acc += len(m);                                  // +64
+
+    K absent = k0 + UMAP_ABSENT;
+    if (contains(m, k0)) { acc += 1; }              // +1
+    if (!contains(m, absent)) { acc += 1; }         // +1
+
+    // Overwrite an existing key: the count must NOT move.
+    set(m, k0, v2);
+    acc += len(m);                                  // +64
+
+    V out;
+    if (try_get(m, k0, &out)) { acc += 1; }         // +1
+    if (!try_get(m, absent, &out)) { acc += 1; }    // +1
+
+    // `get` on a miss INSERTS a default, which is the documented STL-like behaviour and the
+    // reason try_get exists for query-only access.
+    V* g = get(m, absent);
+    acc += len(m);                                  // +65
+
+    // Remove every even key. Backward-shift deletion has to keep every surviving probe path
+    // intact, which the reads after this depend on.
+    // The COUNTED loop matches the twin's `for (size_t i = 0; i < UMAP_N; i += 2)`. The
+    // separate K-typed counter does NOT, and cannot: the twin derives its key as
+    // `static_cast<K>(k0 + static_cast<K>(i))` where `K(i)` does not compile here (see the
+    // note above the signature), so the carried counter stays.
+    size_t removed = 0;
+    K rkey = k0;
+    for (size_t i = 0; i < UMAP_N; i += 2) {
+        if (remove(m, rkey)) { removed += 1; }
+        rkey = rkey + 2;
+    }
+    acc += removed;                                 // +32
+    acc += len(m);                                  // +33
+
+    acc += len(keys(m));                            // +33
+    acc += len(values(m));                          // +33
+
+    umap<K, V> cp = m;                              // deep copy, layout preserved
+    acc += len(cp);                                 // +33
+
+    size_t seen = 0;
+    UMapIter<K, V> it = begin(m);
+    UMapIter<K, V> stop = end(m);
+    while (it != stop) {
+        seen += 1;
+        advance(&it);
+    }
+    acc += seen;                                    // +33
+
+    clear(m);
+    if (empty(m)) { acc += 1; }                     // +1
+    acc += len(m);                                  // +0
+
+    return acc;                                     // 396
+}

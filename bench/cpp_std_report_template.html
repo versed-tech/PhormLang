@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<!--
+  cpp_std_report_template.html -- the presentation half of bench/cpp_std_compile.phorm.
+
+  The driver splices its results JSON over the placeholder in the script block below (via
+  pipeline.splice_into_template) and writes bench/cpp_std_report.html. Self-contained by
+  design: inline CSS and JS, no CDN, no build step, so a report still opens years later.
+
+  Do NOT spell the placeholder token anywhere above the data slot: the splice takes the
+  first occurrence, and a mention in this comment would receive the payload instead. The
+  splice rejects a template containing two, so this is enforced rather than remembered.
+
+  WHY LOG-LOG AND NOT A GANTT. A Gantt answers "when did each job run", which is the wrong
+  question here. This
+  ladder's finding is a GROWTH SHAPE, and on log-log axes a power law is a straight line
+  whose SLOPE is the exponent: linear growth is slope 1, quadratic is slope 2, and the eye
+  reads the difference directly. A linear-axis plot of the same data shows only that bigger
+  inputs take longer, which nobody doubted. The slope-1 guide is drawn so "is this line
+  steeper than linear" needs no arithmetic.
+-->
+<meta charset="utf-8">
+<title>Element-type compile ladder</title>
+<style>
+  :root {
+    --bg: #fbfaf8; --panel: #ffffff; --ink: #1c1b19; --dim: #6b6862;
+    --rule: #ddd9d2; --grid: #ece8e1; --warn-bg: #fdf6e3; --warn-ink: #6b5320;
+    --phorm: #1f5fa9; --gcc: #c2621a; --clang: #2e7d57;
+  }
+  :root:not([data-theme="light"]) { }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #16171a; --panel: #1e2024; --ink: #e8e6e1; --dim: #9b9791;
+      --rule: #33363c; --grid: #292c31; --warn-bg: #2a2418; --warn-ink: #d7c48a;
+      --phorm: #6ca8e8; --gcc: #e8996a; --clang: #6cc79b;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #16171a; --panel: #1e2024; --ink: #e8e6e1; --dim: #9b9791;
+    --rule: #33363c; --grid: #292c31; --warn-bg: #2a2418; --warn-ink: #d7c48a;
+    --phorm: #6ca8e8; --gcc: #e8996a; --clang: #6cc79b;
+  }
+  body {
+    margin: 0; padding-block: 32px; padding-left: 20px; padding-right: 20px;
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.55 ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1000px; margin: 0 auto; }
+  h1 { font-size: 1.45rem; margin: 0 0 4px; letter-spacing: -0.01em; text-wrap: balance; }
+  .sub { color: var(--dim); margin: 0 0 24px; }
+  .panel {
+    background: var(--panel); border: 1px solid var(--rule); border-radius: 8px;
+    padding: 18px; margin-bottom: 22px;
+  }
+  h2 { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.09em;
+       color: var(--dim); margin: 0 0 14px; font-weight: 600; }
+  .wrap { overflow-x: auto; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
+  th, td { padding: 5px 11px; text-align: right; border-bottom: 1px solid var(--grid);
+           white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { color: var(--dim); font-weight: 600; border-bottom: 1px solid var(--rule); }
+  tbody tr:last-child td { border-bottom: none; }
+  .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px;
+            margin-right: 7px; vertical-align: baseline; }
+  .shape { font-size: 12px; color: var(--dim); }
+  .bad { color: var(--gcc); font-weight: 600; }
+  .note { background: var(--warn-bg); color: var(--warn-ink); border-radius: 6px;
+          padding: 13px 15px; font-size: 13.5px; margin-bottom: 22px; }
+  .note p { margin: 0 0 8px; } .note p:last-child { margin: 0; }
+  .note b { font-weight: 650; }
+  svg { display: block; max-width: 100%; height: auto; }
+  .axis { font-size: 11px; fill: var(--dim); }
+  code { font: 12.5px ui-monospace, "Cascadia Code", Consolas, monospace; }
+</style>
+
+<main>
+  <h1>Element-type compile ladder</h1>
+  <p class="sub" id="sub"></p>
+  <div class="note" id="method"></div>
+  <div class="panel">
+    <h2>Marginal compile time vs element-type count (log-log)</h2>
+    <div class="wrap" id="chart"></div>
+  </div>
+  <div class="panel">
+    <h2>Fitted growth exponent</h2>
+    <div class="wrap" id="fit"></div>
+  </div>
+  <div class="panel">
+    <h2>Marginal milliseconds per rung (total minus the rung-0 floor)</h2>
+    <div class="wrap" id="cells"></div>
+  </div>
+</main>
+
+<script>
+const DATA = __DATA__;
+
+const COLOR = { phorm: 'var(--phorm)', gcc: 'var(--gcc)', clang: 'var(--clang)' };
+const DASH  = { '-O0': '', '-O1': '5,3', '-O2': '2,3' };
+const round1 = v => Math.round(v * 10) / 10;
+const round2 = v => Math.round(v * 100) / 100;
+const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+// Only rungs > 0 with a positive marginal are plottable: rung 0 is the floor being
+// subtracted, and a non-positive marginal means the cell failed or sat under the noise.
+const pts = c => c.cells.filter(d => d.rung > 0 && d.marginal_ms > 0)
+                        .map(d => ({ x: d.rung, y: d.marginal_ms }));
+const rungs = DATA.rungs.filter(n => n > 0);
+
+document.getElementById('sub').textContent =
+  `axis: ${DATA.axis} - ${DATA.configs.length} configs, rungs ${rungs.join(', ')}`
+  + ` - phorm compile pool ${DATA.phorm_parallel ? 'ON' : 'off (serial)'}`;
+
+document.getElementById('method').innerHTML =
+  `<p><b>Read the slope, not the height.</b> A single compile-time comparison is almost
+   entirely fixed cost (process startup, module load or header parse). A fixed cost that is
+   equal at every rung cancels out of a log-log slope rather than being subtracted from it,
+   so the slope survives noise that would flip a single point. Slope 1 is linear growth,
+   which is the correct answer for instantiation cost; steeper is a defect.</p>
+   <p><b>Two caveats this table cannot fix.</b> Phorm's <code>-O2</code> pass set is not
+   clang's <code>-O2</code> pass set, so comparing those rows compares a shared flag
+   <i>name</i>, not a shared amount of optimization; the <code>-O0</code> rows are the
+   honest comparison. And phorm's compile pool is
+   ${DATA.phorm_parallel ? '<b>ON here</b>, which credits it for parallelism no single-threaded C++ TU gets'
+                         : 'off here, so every column is single-threaded'}.</p>`;
+
+function chart() {
+  const W = 860, H = 400, L = 62, R = 186, T = 14, B = 44;
+  const all = DATA.configs.flatMap(pts);
+  if (!all.length) { document.getElementById('chart').textContent = 'no plottable points'; return; }
+  const xs = all.map(p => p.x), ys = all.map(p => p.y);
+  const lx0 = Math.log10(Math.min(...xs)), lx1 = Math.log10(Math.max(...xs));
+  // Pad the y range by a tenth of a decade so markers do not sit on the frame.
+  const ly0 = Math.log10(Math.min(...ys)) - 0.1, ly1 = Math.log10(Math.max(...ys)) + 0.1;
+  const sx = v => L + (lx1 === lx0 ? 0.5 : (Math.log10(v) - lx0) / (lx1 - lx0)) * (W - L - R);
+  const sy = v => T + (1 - (Math.log10(v) - ly0) / (ly1 - ly0)) * (H - T - B);
+
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="log-log chart of marginal compile time against element-type count">`;
+  // y grid at each power of ten in range
+  for (let e = Math.floor(ly0); e <= Math.ceil(ly1); e++) {
+    const v = Math.pow(10, e);
+    if (Math.log10(v) < ly0 || Math.log10(v) > ly1) continue;
+    s += `<line x1="${L}" x2="${W - R}" y1="${sy(v).toFixed(1)}" y2="${sy(v).toFixed(1)}" stroke="var(--grid)"/>`
+       + `<text class="axis" x="${L - 8}" y="${(sy(v) + 4).toFixed(1)}" text-anchor="end">${v} ms</text>`;
+  }
+  for (const n of rungs) {
+    s += `<line x1="${sx(n).toFixed(1)}" x2="${sx(n).toFixed(1)}" y1="${T}" y2="${H - B}" stroke="var(--grid)"/>`
+       + `<text class="axis" x="${sx(n).toFixed(1)}" y="${H - B + 17}" text-anchor="middle">${n}</text>`;
+  }
+  s += `<text class="axis" x="${(L + W - R) / 2}" y="${H - 6}" text-anchor="middle">element types (log)</text>`;
+
+  // Slope-1 reference through the leftmost point of the first config, so "steeper than
+  // linear" is a visual comparison rather than an arithmetic one.
+  const ref = pts(DATA.configs[0]);
+  if (ref.length) {
+    const x0 = ref[0].x, y0 = ref[0].y, x1 = Math.max(...xs);
+    s += `<line x1="${sx(x0).toFixed(1)}" y1="${sy(y0).toFixed(1)}" x2="${sx(x1).toFixed(1)}"`
+       + ` y2="${sy(y0 * (x1 / x0)).toFixed(1)}" stroke="var(--dim)" stroke-dasharray="1,4"/>`
+       + `<text class="axis" x="${(sx(x1) - 4).toFixed(1)}" y="${(sy(y0 * (x1 / x0)) - 6).toFixed(1)}" text-anchor="end">slope 1 (linear)</text>`;
+  }
+
+  let row = 0;
+  for (const c of DATA.configs) {
+    const p = pts(c);
+    if (!p.length) continue;
+    const col = COLOR[c.kind] || 'var(--ink)';
+    const d = p.map(q => `${sx(q.x).toFixed(1)},${sy(q.y).toFixed(1)}`).join(' ');
+    s += `<polyline points="${d}" fill="none" stroke="${col}" stroke-width="1.9"`
+       + ` stroke-dasharray="${DASH[c.olevel] || ''}" stroke-linejoin="round"/>`;
+    for (const q of p) {
+      s += `<circle cx="${sx(q.x).toFixed(1)}" cy="${sy(q.y).toFixed(1)}" r="2.6" fill="${col}"/>`;
+    }
+    const ly = T + 12 + row * 17;
+    s += `<line x1="${W - R + 10}" x2="${W - R + 34}" y1="${ly}" y2="${ly}" stroke="${col}"`
+       + ` stroke-width="1.9" stroke-dasharray="${DASH[c.olevel] || ''}"/>`
+       + `<text class="axis" x="${W - R + 40}" y="${ly + 4}">${esc(c.name)}  n^${round2(c.exponent)}</text>`;
+    row++;
+  }
+  document.getElementById('chart').innerHTML = s + '</svg>';
+}
+
+function fitTable() {
+  let h = '<table><thead><tr><th>config</th><th>floor ms</th><th>exponent</th><th>shape</th></tr></thead><tbody>';
+  for (const c of DATA.configs) {
+    const bad = /QUADRATIC|WORSE|NOISY/.test(c.shape) ? ' class="bad"' : ' class="shape"';
+    h += `<tr><td><span class="swatch" style="background:${COLOR[c.kind] || 'var(--ink)'}"></span>${esc(c.name)}</td>`
+       + `<td>${round1(c.floor_ms)}</td><td>n^${round2(c.exponent)}</td><td${bad}>${esc(c.shape)}</td></tr>`;
+  }
+  document.getElementById('fit').innerHTML = h + '</tbody></table>';
+}
+
+function cellTable() {
+  let h = '<table><thead><tr><th>config</th>';
+  for (const n of rungs) h += `<th>n=${n}</th>`;
+  h += '</tr></thead><tbody>';
+  for (const c of DATA.configs) {
+    h += `<tr><td><span class="swatch" style="background:${COLOR[c.kind] || 'var(--ink)'}"></span>${esc(c.name)}</td>`;
+    for (const n of rungs) {
+      const d = c.cells.find(x => x.rung === n);
+      // A trailing '!' marks a cell whose cross-round spread is too wide to trust on its
+      // own -- the same 5% rule the terminal table uses.
+      const flag = d && d.cov_pct > 5 ? '!' : '';
+      h += `<td>${d ? round1(d.marginal_ms) + flag : '-'}</td>`;
+    }
+    h += '</tr>';
+  }
+  document.getElementById('cells').innerHTML = h + '</tbody></table>';
+}
+
+chart(); fitTable(); cellTable();
+</script>

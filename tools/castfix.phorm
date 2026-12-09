@@ -1,0 +1,208 @@
+// castfix -- removes the casts the compiler reports as noise ("'T(...)' converts a 'X' to 'T'
+// where it becomes one by itself" / "to its own type" / an operand "which the operator widens
+// it to by itself") from the repository's tracked .phorm.
+//
+//   phorm -O2 tools/castfix.phorm --plan OUT [--only PATH] [--exclude PATH]...   (dry run)
+//   phorm -O2 tools/castfix.phorm --apply [--plan OUT] [--only PATH] [--exclude PATH]...
+//
+// Run from the repository root with scripts/modules and scripts/selftests on PHORM_MODULES_PATH.
+// The plan lists every edit (with the node kinds that decided it), every skip and why, every
+// file that does not compile here (left alone), and each changed line before and after. A cast
+// inside another is skipped as overlapping: run --apply again until a pass changes nothing.
+// EXCLUDE a file whose subject is the cast itself (a test of explicit conversions), and probe
+// directories whose shapes are under test (scripts/unroll_tests/): there the warning is right
+// about the language and wrong about the file. The 2026-11-19 run excluded cast_widen,
+// type_casting, converting_ctor_init, integral and unsigned_overflow selftests and
+// scripts/unroll_tests/. Check a run with tools/borrow_sweep.phorm before and after: every exit
+// code and every other diagnostic the same.
+//
+// The files, the in-process compile, the plan and the edits' application are sitefix's; this
+// tool is its finder. The sites are the compiler's own warnings and the parser's own nodes: the flagged node must be
+// a cast (a CastExpr, or a one-argument constructor call) spanning exactly the warning's range,
+// written `T(` ... `)` with T the name the warning gives. Its argument's text is what lies
+// between, and the nodes decide the edit: `T(e)` becomes `e` when e is one operand (a name, a
+// call, an index, a member, a literal, another cast) or the cast is an argument, an element, an
+// initializer, an assignment's right side, a return value or a statement -- and the text around
+// it confirms that, since the parser records some parent links loosely; otherwise `(e)`. A
+// cast whose value is used as a receiver, an indexed base or a callee is left alone.
+import std;
+import args;
+import ast;
+import compiler;
+import parsing;
+import sitefix;
+
+struct Site {
+    size_t at;       // byte offset of `T(`
+    size_t past;     // just past its `)`
+    string name;
+    string inner;    // the argument's text
+    string kind;     // "operand", "context", "paren"
+    string nodes;    // the cast's, its argument's and its parent's node kinds, for the plan
+    int line;
+    int col;
+};
+
+function is_noise(const string msg) -> bool {
+    return contains(msg, "where it becomes one by itself") || contains(msg, "to its own type") ||
+           contains(msg, "which the operator widens it to by itself");
+}
+
+// The cast's one argument: a CastExpr's operand, a one-argument constructor call's argument.
+function argument_of(const NodeBody* b) -> int {
+    if (b.tag == NodeBody::CastExpr) { return b.CastExpr.operand; }
+    if (b.tag == NodeBody::Call && b.Call.is_constructor_call && len(b.Call.args) == 1) { return b.Call.args[0]; }
+    return -1;
+}
+
+// One operand: nothing around it can bind into it.
+function is_operand(const NodeBody* b) -> bool {
+    switch (b.tag) {
+        case NodeBody::Literal, NodeBody::CharLiteral, NodeBody::StringLiteral, NodeBody::NullLiteral,
+             NodeBody::BufferLiteral, NodeBody::StructLiteral, NodeBody::Identifier, NodeBody::Call,
+             NodeBody::Index, NodeBody::MemberAccess, NodeBody::EnumVariantExpr, NodeBody::CastExpr,
+             NodeBody::SelfExpr:
+            return true;
+        default:
+            return false;
+    }
+    return false;
+}
+
+function is_assignment(string_view op) -> bool {
+    return op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" || op == "&=" ||
+           op == "|=" || op == "^=" || op == "<<=" || op == ">>=";
+}
+
+// How the cast `n` sits in its parent: "safe" where precedence cannot reach it, "used" where its
+// value is a receiver, an indexed base or a callee, else "operand".
+function placement(const AstBundle* a, int n) -> string {
+    const int p = a.nodes[n].parent_idx;
+    if (p < 0) { return "safe"; }
+    const NodeBody* b = &a.nodes[p].body;
+    switch (b.tag) {
+        case NodeBody::Call:
+            return b.Call.callee == n ? "used" : "safe";
+        case NodeBody::MemberAccess:
+            return "used";
+        case NodeBody::Index:
+            return b.Index.array_node == n ? "used" : "safe";
+        case NodeBody::Binary:
+            return is_assignment(b.Binary.lexeme) && b.Binary.right == n ? "safe" : "operand";
+        case NodeBody::VarDecl, NodeBody::GlobalVarDecl, NodeBody::ReturnStmt, NodeBody::ExprStmt,
+             NodeBody::BufferLiteral, NodeBody::StructLiteral:
+            return "safe";
+        default:
+            return "operand";
+    }
+    return "operand";
+}
+
+// The last non-space character before `at` (and the one before it in `prev2`), '\0' at the start.
+function char_before(const string s, size_t at, char* prev2) -> char {
+    size_t i = at;
+    while (i > 0 && is_space(s[i - 1])) { --i; }
+    *prev2 = i > 1 ? s[i - 2] : '\0';
+    return i > 0 ? s[i - 1] : '\0';
+}
+
+// Whether the text confirms the parse's "safe": the cast stands between delimiters no operator
+// can reach across -- `= ( , [ {` or `return` before it (an `=` that is not `==`, `<=`, `>=` or
+// `!=`), `) , ] ; }` after it. A parent link the parser records loosely (a ternary's branch
+// gives its statement) then still gets its parentheses.
+function delimited(const string s, size_t at, size_t past) -> bool {
+    char p2 = '\0';
+    const char p = char_before(s, at, &p2);
+    bool left = p == '(' || p == ',' || p == '[' || p == '{' || (p == '=' && p2 != '=' && p2 != '!' && p2 != '<' && p2 != '>');
+    if (!left && p == 'n') {
+        size_t i = at;
+        while (i > 0 && is_space(s[i - 1])) { --i; }
+        left = i >= 6 && substr(s, i - 6, 6) == "return" && (i == 6 || !is_ident_continue(s[i - 7]));
+    }
+    size_t j = past;
+    while (j < len(s) && is_space(s[j])) { ++j; }
+    const char n = j < len(s) ? s[j] : '\0';
+    return left && (n == ')' || n == ',' || n == ']' || n == ';' || n == '}');
+}
+
+// The site the warning `d` names in `src`, checked against the parse; a reason in `why` when
+// the warning does not land exactly on a cast written `name(...)`.
+function site_of(const string src, const size_t[] starts, const AstBundle* a, const Diagnostic d, Site* out, string* why) -> bool {
+    const size_t dots = find(d.message, "(...)'");
+    if (len(d.message) < 2 || d.message[0] != '\'' || dots == NPOS) {
+        *why = "the message names no cast";
+        return false;
+    }
+    out.name = substr(d.message, 1, dots - 1);
+    out.line = d.start_line;
+    out.col = d.start_col;
+    if (d.start_line < 1 || d.start_line > len(starts) || d.end_line < 1 || d.end_line > len(starts)) {
+        *why = "the range is outside this file";
+        return false;
+    }
+    out.at = starts[d.start_line - 1] + size_t(d.start_col - 1);
+    out.past = starts[d.end_line - 1] + size_t(d.end_col - 1);
+    int node = -1;
+    for a.nodes : n, i {
+        if (n.start.line == d.start_line && n.start.col == d.start_col && n.end_.line == d.end_line &&
+            n.end_.col == d.end_col && argument_of(&n.body) >= 0) {
+            node = int(i);
+        }
+    }
+    if (node < 0) {
+        *why = "no cast node spans the warning's range";
+        return false;
+    }
+    const string head = out.name + "(";
+    if (out.past > len(src) || out.at + len(head) >= out.past || substr(src, out.at, len(head)) != head ||
+        src[out.past - 1] != ')') {
+        *why = "the source there is not written `name(...)`";
+        return false;
+    }
+    const string where = placement(a, node);
+    if (where == "used") {
+        *why = "the cast's value is used, not converted";
+        return false;
+    }
+    out.inner = substr(src, out.at + len(head), out.past - 1 - out.at - len(head));
+    const int arg = argument_of(&a.nodes[node].body);
+    const int parent = a.nodes[node].parent_idx;
+    out.nodes = `cast {node}:{i64(a.nodes[node].body.tag)} arg {arg}:{i64(a.nodes[arg].body.tag)} parent {parent}:{parent < 0 ? -1 : i64(a.nodes[parent].body.tag)}`;
+    if (is_operand(&a.nodes[arg].body)) {
+        out.kind = "operand";
+    } else if (where == "safe" && delimited(src, out.at, out.past)) {
+        out.kind = "context";
+    } else {
+        out.kind = "paren";
+    }
+    return true;
+}
+
+// The finder: a cast edit for each noise warning that lands on one, a skip for each that does
+// not.
+function cast_sites(const string path, const string src, const CompileResult* r, const string[] values, Edit[]* edits,
+                    string* report) -> void {
+    const size_t[] starts = line_starts(src);
+    for r.diagnostics : d {
+        if (!is_noise(d.message)) {
+            continue;
+        }
+        Site st;
+        string why;
+        if (!site_of(src, starts, &r.ast, *d, &st, &why)) {
+            *report << `SKIP {path}:{d.start_line}:{d.start_col}: {why} ({d.message})\n`;
+            continue;
+        }
+        Edit e;
+        e.at = st.at;
+        e.past = st.past;
+        e.repl = st.kind == "paren" ? "(" + st.inner + ")" : st.inner;
+        e.kind = st.kind;
+        e.note = `{st.name} [{st.nodes}]`;
+        e.line = st.line;
+        e.col = st.col;
+        push(*edits, e);
+    }
+}
+
+function main(int argc, char** argv) -> int { return sitefix_main("castfix", argc, argv, "", "", cast_sites); }

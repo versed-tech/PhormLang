@@ -1,0 +1,90 @@
+// bench/phase_diff.phorm — structural IR diff between two pipeline phases.
+//
+// Usage:
+//   phorm bench/phase_diff.phorm <file.phorm> [phaseA=0] [phaseB=8]
+//
+// Dumps the compiled code (`dump-code=asm`, `dump-phase`) at phaseA and phaseB (see phase_trace.phorm for the
+// 0..8 phase scale: 0 = baseline, 1 ConstProp, 2 CopyProp, 3 CSE,
+// 4 StrengthReduce, 5 DCE, 6 LICM, 7 TCO, 8 Peephole), splits into
+// per-function sections, and prints a unified line diff for every function
+// that changed. Where phase_trace gives mnemonic-count deltas ("CSE: -3
+// mov"), this shows the actual instructions a pass added/removed.
+
+import io;
+import string;
+import array;
+import result;
+import os;          // parse_int
+
+import analyze;     // FuncSection, split_sections, code_dump
+import textdiff;    // split_lines, diff_lines, render_unified, diff_counts, diff_has_changes
+
+// Index of the section named `name`, or -1 if absent.
+function find_section(FuncSection[] secs, string_view name) -> int {
+    int i = 0;
+    for secs: s {
+        if (compare(s.name, name) == 0) { return i; }
+        ++i;
+    }
+    return -1;
+}
+
+// Diff every function's IR between phaseA and phaseB; only changed
+// functions are emitted (with a per-function -removed/+added header).
+export function format_phase_diff(string path, int phaseA, int phaseB) -> string {
+    Result<string, string> dumpA = code_dump(path, "asm", false, phaseA, true);
+    Result<string, string> dumpB = code_dump(path, "asm", false, phaseB, true);
+    if (dumpA.tag == Result<string, string>::error) { return dumpA.error; }
+    if (dumpB.tag == Result<string, string>::error) { return dumpB.error; }
+
+    FuncSection[] secA = split_sections(view(dumpA.ok));
+    FuncSection[] secB = split_sections(view(dumpB.ok));
+
+    string out = "";
+    int changed = 0;
+    for secB: sb {
+        string_view[] lb = split_lines(sb.body);
+        int ai = find_section(secA, sb.name);
+        if (ai >= 0) {
+            string_view[] la = split_lines(secA[ai].body);
+            DiffOp[] ops = diff_lines(la, lb);
+            if (diff_has_changes(ops)) {
+                ++changed;
+                int rem = 0;
+                int add = 0;
+                diff_counts(ops, &rem, &add);
+                append(out, "; ===== ");
+                append(out, sb.name);
+                append(out, ` =====  (-{rem} +{add})`);
+                append(out, "\n");
+                append(out, render_unified(ops));
+                append(out, "\n");
+            }
+        } else {
+            ++changed;
+            append(out, `; +++ new function {sb.name} +++\n`);
+        }
+    }
+    if (changed == 0) {
+        append(out, `(no IR changes between phase {phaseA} and phase {phaseB})\n`);
+    }
+    return out;
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc < 2) {
+        print("usage: phorm bench/phase_diff.phorm <file.phorm> [phaseA=0] [phaseB=8]\n");
+        return 1;
+    }
+    string path = argv[1];
+    int phaseA = 0;
+    int phaseB = 8;
+    if ((argc >= 3 && !parse_int(argv[2], &phaseA)) || (argc >= 4 && !parse_int(argv[3], &phaseB))) {
+        print("phase_diff: a phase is a whole number");
+        return 1;
+    }
+
+    print(`=== IR phase diff: {path}  (phase {phaseA} -> {phaseB}) ===\n`);
+    print(format_phase_diff(path, phaseA, phaseB));
+    return 0;
+}

@@ -1,0 +1,27 @@
+// generic_callshapes_mod -- helper module for generics_selftest's IMPORTED-generic cases.
+//
+// These have to live in a module rather than in the self-test file: the parser treats a
+// generic declared in the CALLING file differently from an imported one, and every bug this
+// guards was on the imported path only. A local copy of each would pass while the real case
+// failed, which is how the gap survived.
+
+// A type param that the parameters cannot infer: K appears nowhere in the argument list, so
+// explicit type arguments are the ONLY way to call this at all.
+export function<K, V> gcs_uninferrable(V v) -> int { return int(sizeof<K>()) * 100 + int(v); }
+
+// Fully inferrable, so explicit type arguments are REDUNDANT here -- and must still be
+// accepted, as they are in every other language with explicit type arguments.
+export function<A, B> gcs_both(A a, B b) -> int { return int(a) * 100 + int(b); }
+
+// Casting to a type PARAMETER inside a generic body. The target becomes concrete only at
+// specialization, the same situation a scoped type alias is in.
+export function<T> gcs_cast(size_t i) -> int { return int(T(i)); }
+
+// A type param reachable only through a parameter's GENERIC ARGUMENT, not directly. Still
+// inferrable, and the deduction has to see through the wrapper.
+export struct<T> GcsBox { T v; };
+export function<T> gcs_nested(GcsBox<T> b) -> int { return int(b.v); }
+
+// A generic alias an importer names in an alias of its own (`using<T> X = GcsIntEither<T>;`).
+export enum<E, T> GcsEither : u8 { left(E), right(T) };
+export using<T> GcsIntEither = GcsEither<int, T>;

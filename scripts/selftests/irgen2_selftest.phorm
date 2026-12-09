@@ -1,0 +1,74 @@
+// Self-test: ternary / if-expression / short-circuit evaluation. Covers ternary
+// (true/false/nested/in-arithmetic), if-expressions, logical AND/OR truth tables,
+// short-circuit (prevents / performs the RHS side effect), nested + mixed AND/OR, comparisons
+// as operands, AND in a while condition, `!` with AND, and multi-call chains.
+import array;
+import testkit;
+
+function incTrue(int[] c) -> bool { c[0] = c[0] + 1; return true; }
+function incFalse(int[] c) -> bool { c[0] = c[0] + 1; return false; }
+function fa(int[] c) -> bool { c[0] = c[0] + 1; return true; }
+function fb(int[] c) -> bool { c[0] = c[0] + 10; return false; }
+function fc(int[] c) -> bool { c[0] = c[0] + 100; return true; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- ternary / if-expression ---
+    fails += eq_i("ternary true branch", 5 > 3 ? 100 : 200, 100);
+    fails += eq_i("ternary false branch", 5 < 3 ? 100 : 200, 200);
+    fails += eq_i("if-expression true branch", if (10 > 5) { 42 } else { 99 }, 42);
+    fails += eq_i("if-expression false branch", if (10 < 5) { 42 } else { 99 }, 99);
+    int na = 5;
+    fails += eq_i("nested ternary", na > 10 ? 1 : (na > 3 ? 2 : 3), 2);
+    int ta = 10; int tb = 20;
+    fails += eq_i("ternary in arithmetic", (ta > tb ? ta : tb) + 5, 25);
+
+    // --- logical AND/OR truth tables ---
+    fails += eq_i("AND both true", (true && true) ? 1 : 0, 1);
+    fails += eq_i("AND left false", (false && true) ? 1 : 0, 0);
+    fails += eq_i("AND right false", (true && false) ? 1 : 0, 0);
+    fails += eq_i("AND both false", (false && false) ? 1 : 0, 0);
+    fails += eq_i("OR both false", (false || false) ? 1 : 0, 0);
+    fails += eq_i("OR left true", (true || false) ? 1 : 0, 1);
+    fails += eq_i("OR right true", (false || true) ? 1 : 0, 1);
+    fails += eq_i("OR both true", (true || true) ? 1 : 0, 1);
+
+    // --- short-circuit side effects ---
+    int[] c1 = [0];
+    if (false && incTrue(c1)) { }
+    fails += eq_i("AND short-circuit prevents side effect", c1[0], 0);
+    int[] c2 = [0];
+    if (true || incFalse(c2)) { }
+    fails += eq_i("OR short-circuit prevents side effect", c2[0], 0);
+    int[] c3 = [0];
+    if (true && incTrue(c3)) { }
+    fails += eq_i("AND evaluates both when first is true", c3[0], 1);
+    int[] c4 = [0];
+    if (false || incTrue(c4)) { }
+    fails += eq_i("OR evaluates both when first is false", c4[0], 1);
+
+    // --- nested / mixed / comparisons ---
+    fails += eq_i("nested AND", (true && true && true) ? 1 : 0, 1);
+    fails += eq_i("nested OR", (false || false || true) ? 1 : 0, 1);
+    fails += eq_i("mixed AND/OR", ((true && false) || true) ? 1 : 0, 1);
+    int cx = 5; int cy = 10;
+    fails += eq_i("AND with comparison", (cx < cy && cy > 5) ? 1 : 0, 1);
+    fails += eq_i("OR with comparison", (cx > cy || cy > 5) ? 1 : 0, 1);
+
+    // --- AND in while / NOT with AND ---
+    int wx = 0;
+    while (wx < 5 && true) { ++wx; }
+    fails += eq_i("AND/OR in while condition", wx, 5);
+    fails += eq_i("NOT with AND", (!false && true) ? 1 : 0, 1);
+
+    // --- multi-call chains ---
+    int[] ca = [0];
+    if ((fa(ca) && fb(ca)) || fc(ca)) { }
+    fails += eq_i("complex nested short-circuit", ca[0], 111);
+    int[] cb = [0];
+    if (fa(cb) || (fb(cb) && fc(cb))) { }
+    fails += eq_i("short-circuit avoids call chain", cb[0], 1);
+
+    return fails;
+}

@@ -1,0 +1,56 @@
+// Regression: the reduction charge is passed to `__check_preempt` as a CALL
+// argument. A module's compiled body is cached in a .pmod, so that argument has
+// to round-trip through serialization -- if it did not, module-compiled actors
+// would charge whatever the deserialized instruction happened to carry while
+// script-compiled ones kept working. That split reads as a module bug rather
+// than an accounting bug.
+//
+// Nothing else covers this: actor_monitor_mod's actors are loop-free, so they
+// emit no preemption check at all.
+//
+// The probe actor lives in an IMPORTED module; the same loop run from a
+// SCRIPT-compiled actor is the control. Both must report the same count, and
+// both must be the value the flat-100 model predicts (limit / 20). Comparing
+// the two is what makes this a round-trip test rather than a restatement of
+// the model -- a dropped argument would move only the module side.
+
+import string;
+import actor_preempt_mod;
+import testkit;
+
+int sc_iterations = 0;
+int sc_preemptions = 0;
+
+actor sc_busy(int limit) {
+    while (sc_iterations < limit) {
+        ++sc_iterations;
+    }
+    sc_preemptions = actor_preemption_count(self());
+}
+
+function run_script_probe(int limit) -> int {
+    sc_iterations = 0;
+    sc_preemptions = 0;
+    actor<sc_busy>* a = spawn(sc_busy, limit);
+    while (alive(a)) { }
+    if (sc_iterations != limit) { return -1; }
+    return sc_preemptions;
+}
+
+function main() -> int {
+    int limit = 20000;
+    int fromModule = run_preempt_probe(limit);
+    int fromScript = run_script_probe(limit);
+
+    // Deliberately NOT asserting an absolute count. The charge is the loop's
+    // body cost, so an exact number would pin this test to the instruction
+    // count of two loops it does not own, and any codegen change would break it
+    // for reasons that have nothing to do with serialization. What this test is
+    // FOR is that the module side and the script side agree -- a dropped
+    // argument would move only the module side.
+    int rc = 0;
+    rc = rc + ok("module-compiled actor preempts at all", fromModule > 0);
+    rc = rc + eq_i("module and script charge identically (pmod round-trip intact)",
+                   fromScript, fromModule);
+    return rc;
+}

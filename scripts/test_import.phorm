@@ -1,0 +1,7 @@
+// test_import.phorm — imports ONLY mod2, uses Box<int> directly
+import mod2;
+
+function main() -> int {
+    Box<int> b = Box<int>{100};
+    return func2(5) + get(&b);
+}

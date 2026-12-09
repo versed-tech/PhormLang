@@ -1,0 +1,228 @@
+// Self-test: loop versioning on a no-wrap predicate.
+// A loop whose `int` index sums may wrap is cloned behind one check that they do not, and
+// the clone computes them at 64 bits. Each kernel below records `i64(sum)` -- the very
+// sign extension the pass rewrites -- so a wrapped index is observable without being
+// dereferenced. Every kernel runs on windows where the check PASSES (the 64-bit copy
+// runs) and where it FAILS (an index or the IV leaves int32 and the original must run);
+// main's expectation is an i64 model with explicit 32-bit wrap.
+//   scaled:   pack_bytes' `i * 4`
+//   rowcol:   interchange's `i*n + j`, the row product invariant in the inner loop; one
+//             call mixes rows that pass and a row that fails -- versioned at the OUTER
+//             loop, so the check covers every row at once
+//   tilebound: tiled_unroll4's inner bound, computed in the outer loop's body, which the
+//             hoisted check recomputes ahead of it
+//   down:     a descending `i*3 + c`
+//   stepwrap: a bottom-tested loop whose IV itself wraps between two in-range ends
+// loop-version is on by default; under `--flag loop-version=0` the answers are the same.
+import string;
+import testkit;
+
+#noinline function scaled(i64* out, int first, int n) -> int {
+    int k = 0;
+    int i = first;
+    while (i < n) {
+        out[k] = i64(i * 4);
+        ++k;
+        ++i;
+    }
+    return k;
+}
+
+#noinline function rowcol(i64* out, int rows, int n, int m) -> int {
+    int k = 0;
+    for 0..rows : i {
+        for 0..m : j {
+            out[k] = i64(i * n + j);
+            ++k;
+        }
+    }
+    return k;
+}
+
+// tiled_unroll4's shape: the inner bound is computed in the outer loop's body, invariant
+// there, so the hoisted check has to recompute it ahead of the outer loop.
+#noinline function tilebound(i64* out, int rows, int n, int j0, int jend) -> int {
+    int k = 0;
+    for 0..rows : i {
+        int jstop = j0 + ((jend - j0) / 4) * 4;
+        int j = j0;
+        while (j < jstop) {
+            out[k] = i64(i * n + j);
+            ++k;
+            ++j;
+        }
+    }
+    return k;
+}
+
+#noinline function down(i64* out, int first, int last, int c) -> int {
+    int k = 0;
+    int i = first;
+    while (i > last) {
+        out[k] = i64(i * 3 + c);
+        ++k;
+        --i;
+    }
+    return k;
+}
+
+// The ends of the IV's range keep `i + c` in int32, but i wraps past INT_MAX between them
+// and lands where `i + c` does not fit. Only the check on the IV's own step catches it.
+#noinline function stepwrap(i64* out, int first, int bound, int c) -> int {
+    int k = 0;
+    int i = first;
+    do {
+        out[k] = i64(i + c);
+        ++k;
+        i += 268435456;
+    } while (i < bound);
+    return k;
+}
+
+// ---- the model -------------------------------------------------------------
+
+function wrap32(i64 x) -> i64 { return int(x); }
+
+function mix(u64 h, i64 v) -> u64 { return h * u64(1000003) + u64(v); }
+
+function hash_out(i64* out, int k) -> u64 {
+    u64 h = 17;
+    for 0..k : t { h = mix(h, out[t]); }
+    return h;
+}
+
+function want_scaled(int first, int n, int* count) -> u64 {
+    u64 h = 17;
+    int k = 0;
+    i64 i = first;
+    while (i < i64(n)) {
+        h = mix(h, wrap32(i * i64(4)));
+        ++k;
+        ++i;
+    }
+    *count = k;
+    return h;
+}
+
+function want_rowcol(int rows, int n, int m, int* count) -> u64 {
+    u64 h = 17;
+    int k = 0;
+    for 0..rows : i {
+        for 0..m : j {
+            h = mix(h, wrap32(i64(i) * i64(n) + j));
+            ++k;
+        }
+    }
+    *count = k;
+    return h;
+}
+
+function want_tilebound(int rows, int n, int j0, int jend, int* count) -> u64 {
+    u64 h = 17;
+    int k = 0;
+    i64 jstop = j0 + ((i64(jend) - i64(j0)) / i64(4)) * i64(4);
+    for 0..rows : i {
+        i64 j = j0;
+        while (j < jstop) {
+            h = mix(h, wrap32(i64(i) * i64(n) + j));
+            ++k;
+            ++j;
+        }
+    }
+    *count = k;
+    return h;
+}
+
+function want_down(int first, int last, int c, int* count) -> u64 {
+    u64 h = 17;
+    int k = 0;
+    i64 i = first;
+    while (i > i64(last)) {
+        h = mix(h, wrap32(i * i64(3) + c));
+        ++k;
+        --i;
+    }
+    *count = k;
+    return h;
+}
+
+function want_stepwrap(int first, int bound, int c, int* count) -> u64 {
+    u64 h = 17;
+    int k = 0;
+    i64 i = first;
+    while (true) {
+        h = mix(h, wrap32(i + c));
+        ++k;
+        i = wrap32(i + i64(268435456));
+        if (i >= i64(bound)) { break; }
+    }
+    *count = k;
+    return h;
+}
+
+// ---- the checks --------------------------------------------------------------
+
+function check(string label, int got, u64 gotHash, int want, u64 wantHash) -> int {
+    int f = eq_i(label + " count", got, want);
+    f += eq_u64(label + " values", gotHash, wantHash);
+    return f;
+}
+
+function main() -> int {
+    i64* out = alloc(size_t(4096) * 8);
+    int fails = 0;
+    int want = 0;
+    u64 wh = 0;
+    int k = 0;
+
+    // Passes: indices 0..3996.
+    wh = want_scaled(0, 1000, &want);
+    k = scaled(out, 0, 1000);
+    fails += check("scaled passes", k, hash_out(out, k), want, wh);
+    // Fails: i*4 crosses INT_MAX at i = 2^29, so five of the ten indices are negative.
+    wh = want_scaled(536870907, 536870917, &want);
+    k = scaled(out, 536870907, 536870917);
+    fails += check("scaled wraps", k, hash_out(out, k), want, wh);
+    // Every remainder length an unrolled copy can leave, on the passing side.
+    for 0..18 : len {
+        wh = want_scaled(100, 100 + int(len), &want);
+        k = scaled(out, 100, 100 + int(len));
+        fails += check(`scaled len {len}`, k, hash_out(out, k), want, wh);
+    }
+
+    wh = want_rowcol(3, 1000, 37, &want);
+    k = rowcol(out, 3, 1000, 37);
+    fails += check("rowcol passes", k, hash_out(out, k), want, wh);
+    // Row 0 passes; row 1's `n + j` crosses INT_MAX at j = 4: one call, both copies.
+    wh = want_rowcol(2, 2147483644, 7, &want);
+    k = rowcol(out, 2, 2147483644, 7);
+    fails += check("rowcol row 1 wraps", k, hash_out(out, k), want, wh);
+
+    wh = want_tilebound(3, 1000, 2, 31, &want);
+    k = tilebound(out, 3, 1000, 2, 31);
+    fails += check("tilebound passes", k, hash_out(out, k), want, wh);
+    // jstop = 36; row 1's `n + j` crosses INT_MAX at j = 31.
+    wh = want_tilebound(2, 2147483616, 0, 37, &want);
+    k = tilebound(out, 2, 2147483616, 0, 37);
+    fails += check("tilebound row 1 wraps", k, hash_out(out, k), want, wh);
+
+    wh = want_down(100, -50, 7, &want);
+    k = down(out, 100, -50, 7);
+    fails += check("down passes", k, hash_out(out, k), want, wh);
+    // i*3 + c falls below INT_MIN at i = -715827883.
+    wh = want_down(-715827880, -715827890, -5, &want);
+    k = down(out, -715827880, -715827890, -5);
+    fails += check("down wraps", k, hash_out(out, k), want, wh);
+
+    wh = want_stepwrap(5, 1500000000, 7, &want);
+    k = stepwrap(out, 5, 1500000000, 7);
+    fails += check("stepwrap passes", k, hash_out(out, k), want, wh);
+    // first = INT_MAX - 20 and bound - 1 = -1 keep i + c in range, but i wraps to
+    // INT_MIN + 2^28 - 21, where i - 2^29 is below INT_MIN.
+    wh = want_stepwrap(2147483627, 0, -536870912, &want);
+    k = stepwrap(out, 2147483627, 0, -536870912);
+    fails += check("stepwrap IV wraps", k, hash_out(out, k), want, wh);
+
+    free(out);
+    return fails;
+}

@@ -1,0 +1,672 @@
+// ui_kit -- the API of the STANDARD widget set, written once.
+//
+// Without it every application on this kit hand-writes the same forwarders:
+// reach a node's state with the generated `as_<kind>`, null-check it, call the
+// widget module's own function.
+//
+// WHY EVERY FUNCTION HERE IS GENERIC. These take the widget tree, and the tree
+// TYPE is generated into the application (`using struct WidgetTree = #graft
+// ui_widget_tree();`), so no module can name it. A GENERIC never names the type
+// and its body resolves at the INSTANTIATION site, where every generated name --
+// `as_logview`, `widget_kind`, `tree_ancestor_of_kind` -- exists.
+//
+// NAMING WIDGET KINDS HERE IS FINE. The generator must stay kind-agnostic or the
+// open widget set stops being open, but that is an argument about THE GENERATOR,
+// which still names no kind, not about a module sitting above the generated tree.
+//
+// SO WHAT THIS IS, PRECISELY: a convenience layer over the STANDARD widget set,
+// not "the kit". It imports the modules in `scripts/modules/uiw` and is useless
+// to an application with different widgets -- which simply does not import it,
+// and writes its own forwarders. The widget set stays open; what is not
+// duplicated is the part every application shares.
+//
+// NOT HERE: anything about an application's CONTENT. Building a file listing,
+// styling a transcript row, composing a status bar -- those name the same widgets
+// and are nobody else's business.
+import std;
+import ui;
+import ui_core;
+
+// The widget directory beside this module, found through the module path (where this module
+// itself was found), so an application compiled from its own repository finds it too.
+#module_dir "uiw";
+import logview;
+import status;
+import input;
+import palette;
+import confirm;
+import stack;
+import tabs;
+import tree;
+import diff;
+import doc;
+import approve;
+import whichkey;
+
+// --- constructing the standard widgets -----------------------------------------
+//
+// THE GENERATOR ALREADY EMITS `add_<kind>(t, State)`, one per widget module, and
+// that is the open half: a new widget module gets its constructor free because
+// the shape is uniform. What it cannot emit is the ERGONOMIC form, because the
+// widgets disagree about what making one means -- a log takes a capacity, a
+// palette a prompt, a stack an axis, most take nothing -- and no single emitted
+// signature covers that.
+//
+// So the argument-shaping lives here, where naming the standard widgets is
+// already the premise. An app with its own widget uses the generated form.
+
+// --- what a lookup answers ----------------------------------------------------
+//
+// WHICH NODE, WHEN THERE MIGHT NOT BE ONE.
+//
+// Not a `-1`: a sentinel is a check the caller has to remember, the compiler is
+// happy either way, so a forgotten one becomes an index of -1 handed to something
+// that reads it as a node, and the failure surfaces somewhere else entirely.
+//
+// A `Result` makes the absence a value that has to be opened, and the postfix `!`
+// makes opening it cheap wherever the caller is itself fallible -- which is what
+// the structural commands are. The error string names the lookup that failed, so a caller that does surface one has
+// something worth reading.
+//
+// NAMED ALIASES rather than the postfix type sugar, because that sugar is a TYPE
+// and cannot carry a variant: writing the suffix form in front of `::error(...)`
+// does not parse, while `BoolResult::error(...)` does. The error type is `string`
+// either way, which is what every other fallible thing in this kit answers with.
+export using NodeResult = Result<string, int>;
+export using BoolResult = Result<string, bool>;
+
+export function<T> add_stack(T* t, u8 axis) -> int {
+    stack.State s = stack.State();
+    s.axis = axis;
+    return tree_add(t, Widget::stack(s));
+}
+
+export function<T> add_status(T* t, string text) -> int {
+    status.State s = status.State();
+    status.set_text(&s, text);
+    return tree_add(t, Widget::status(s));
+}
+
+export function<T> add_log(T* t, size_t cap) -> int {
+    return tree_add(t, Widget::logview(logview.State(cap)));
+}
+
+export function<T> add_palette(T* t, string prompt) -> int {
+    palette.State p = palette.State();
+    p.prompt = prompt;
+    return tree_add(t, Widget::palette(p));
+}
+
+export function<T> add_input(T* t) -> int {
+    return tree_add(t, Widget::input(input.State()));
+}
+
+export function<T> add_whichkey(T* t) -> int {
+    return tree_add(t, Widget::whichkey(whichkey.State()));
+}
+
+export function<T> add_tabs(T* t) -> int {
+    return tree_add(t, Widget::tabs(tabs.State()));
+}
+
+// THE ROOT CONTAINER FOR A SPLITTABLE LAYOUT. There is no `add_pane` beside it on
+// purpose: a Pane is never built by hand but produced by `tree_fit`, which wraps a
+// node in whatever the container's ChildType demands -- which is the same path a
+// split takes, so a layout built here and one grown by splitting cannot differ.
+export function<T> add_pstack(T* t) -> int {
+    return tree_add(t, Widget::pstack(pstack.State()));
+}
+
+export function<T> add_confirm(T* t) -> int {
+    return tree_add(t, Widget::confirm(confirm.State()));
+}
+
+export function<T> add_tree(T* t) -> int {
+    return tree_add(t, Widget::tree(tree.State()));
+}
+
+export function<T> add_diff(T* t) -> int {
+    return tree_add(t, Widget::diff(diff.State()));
+}
+
+export function<T> add_doc(T* t) -> int {
+    return tree_add(t, Widget::doc(doc.State()));
+}
+
+export function<T> add_approve(T* t) -> int {
+    return tree_add(t, Widget::approve(approve.State()));
+}
+
+// --- stack children ---------------------------------------------------------
+
+// A SIZED child is fixed; only basis 0 means "share what is left".
+//
+// Not "not a positive number means flexible": `STACK_CONTENT` is -1, so a
+// content-sized child would land on the flex arm and a status bar would grow to
+// fill the window instead of being one row.
+//
+// The rule: a child that says how big it is, either with a number or by
+// measuring, is fixed at that. Weight is for the ones that
+// did not say.
+export function<T> add_child(T* t, int parent, int child, int basis) -> void {
+    stack.State* s = as_stack(&t.nodes, parent);
+    if (s ==@ null) { return; }
+    bool sized = basis > 0 || basis == STACK_CONTENT;
+    stack.add_child(s, child, basis, sized ? 0 : 1);
+    t.parent[size_t(child)] = parent;
+}
+
+export function<T> add_child_flex(T* t, int parent, int child,
+                                  int basis, int weight) -> void {
+    stack.State* s = as_stack(&t.nodes, parent);
+    if (s ==@ null) { return; }
+    stack.add_child(s, child, basis, weight);
+    t.parent[size_t(child)] = parent;
+}
+
+export function<T> stack_set_limits(T* t, int parent, int child,
+                                    int minSize, int maxSize) -> void {
+    stack.State* s = as_stack(&t.nodes, parent);
+    if (s ==@ null) { return; }
+    int at = stack.index_of(s, child);
+    if (at >= 0) { stack.set_bounds(s, at, minSize, maxSize); }
+}
+
+export function<T> stack_set_basis(T* t, int parent, int child, int basis) -> void {
+    stack.State* s = as_stack(&t.nodes, parent);
+    if (s ==@ null) { return; }
+    int at = stack.index_of(s, child);
+    if (at >= 0) { stack.set_basis(s, at, basis); }
+}
+
+export function<T> stack_set_gap_style(T* t, int idx, string gapStyle) -> void {
+    stack.State* s = as_stack(&t.nodes, idx);
+    if (s !=@ null) { s.gapStyle = gapStyle; }
+}
+
+export function<T> stack_set_divider(T* t, int idx, bool on) -> void {
+    stack.State* s = as_stack(&t.nodes, idx);
+    if (s !=@ null) { s.divider = on; }
+}
+
+// --- tabs -------------------------------------------------------------------
+
+// The title lives on the CHILD, as its label, so this names whichever kind of
+// widget it was handed.
+export function<T> add_tab(T* t, int tabsIdx, int child, string title) -> void {
+    tabs.State* d = as_tabs(&t.nodes, tabsIdx);
+    if (d ==@ null) { return; }
+    widget_set_name(&t.nodes[size_t(child)], title);
+    tabs.add_tab(d, child);
+    t.parent[size_t(child)] = tabsIdx;
+    // A PAGE IS CONTENT, and it is marked so HERE rather than by each app.
+    //
+    // `set_content_subtree` documents itself as something "an app calls once on
+    // each tab page it builds", and an app that forgets loses a session: a page
+    // holding any container -- a transcript over a prompt, say -- has a plain stack
+    // inside it, and a plain stack answers SplitChild for any drop outside its
+    // middle fifth. A plain stack declares no ChildType, so `tree_fit` wraps
+    // nothing, and a tab dropped anywhere in a neighbouring pane's body is spliced
+    // into THAT page's column as a bare sibling of its transcript: no Pane, no
+    // Tabs, no bar. Nothing to grab, so nothing to drag back.
+    //
+    // The gesture that triggers it is missing the tab strip, which is most of the
+    // pane, and every symptom of it reads as something else -- the pane "moved
+    // underneath" (a vertical split of that column) and "the header disappeared"
+    // (there is no bar because there is no Tabs).
+    //
+    // Doing it at the choke point means the rule does not depend on every app
+    // remembering it. An app that genuinely wants a workspace nested in a
+    // page can mark it back with `set_content_subtree(t, node, false)`.
+    set_content_subtree(t, child, true);
+}
+
+// THE GENERIC FUNCTIONS BELOW BUILD THEIR MESSAGES WITH `<<`, NOT BACKTICKS. A generic
+// body is instantiated in each APPLICATION's compile, so a backtick in it runs the
+// comptime interpreter there, once per site, in every app that uses the kit: these
+// twelve cost an app about 216 ms of compile. `<<` is plain operator calls.
+// The messages two functions share are non-generic, compiled once here; EXPORTED
+// because an instantiation sees only the module's exports.
+export function _kit_not_a_bar(int idx) -> string {
+    string m;
+    m << "node " << idx << " is not a tab bar";
+    return m;
+}
+
+export function _kit_no_container(int pane) -> string {
+    string m;
+    m << "pane " << pane << " has no container";
+    return m;
+}
+
+export function<T> tabs_active(T* t, int idx) -> NodeResult {
+    tabs.State* d = as_tabs(&t.nodes, idx);
+    if (d ==@ null) { return NodeResult::error(_kit_not_a_bar(idx)); }
+    return NodeResult::ok(d.active);
+}
+
+// Mark a tab with a style name, or clear it with an empty one. The CHILD node
+// identifies the tab, matching `add_tab` and `remove_child` -- an index would name
+// a different tab after anything was inserted or removed.
+export function<T> tabs_set_tab_style(T* t, int idx, int child, string name) -> void {
+    tabs.State* d = as_tabs(&t.nodes, idx);
+    if (d !=@ null) { tabs.set_tab_style(d, child, name); }
+}
+
+export function<T> tabs_tab_style(T* t, int idx, int child) -> string {
+    tabs.State* d = as_tabs(&t.nodes, idx);
+    if (d ==@ null) { return string(""); }
+    return tabs.tab_style(d, child);
+}
+
+export function<T> tabs_next(T* t, int idx) -> void {
+    tabs.State* d = as_tabs(&t.nodes, idx);
+    if (d ==@ null) { return; }
+    int n = int(len(d.children));
+    if (n <= 0) { return; }
+    tabs.set_active(d, (d.active + 1) % n);
+}
+
+export function<T> tabs_count(T* t, int idx) -> int {
+    tabs.State* d = as_tabs(&t.nodes, idx);
+    if (d ==@ null) { return 0; }
+    return int(len(d.children));
+}
+
+export function<T> tabs_child(T* t, int idx, int which) -> NodeResult {
+    tabs.State* d = as_tabs(&t.nodes, idx);
+    if (d ==@ null) { return NodeResult::error(_kit_not_a_bar(idx)); }
+    if (which < 0 || which >= int(len(d.children))) {
+        string m;
+        return NodeResult::error(m << "tab bar " << idx << " has no tab " << which);
+    }
+    return NodeResult::ok(d.children[size_t(which)]);
+}
+
+export function<T> tabs_index_of(T* t, int idx, int child) -> NodeResult {
+    tabs.State* d = as_tabs(&t.nodes, idx);
+    if (d ==@ null) { return NodeResult::error(_kit_not_a_bar(idx)); }
+    for 0..len(d.children) : i {
+        if (d.children[i] == child) { return NodeResult::ok(int(i)); }
+    }
+    string m;
+    return NodeResult::error(m << "node " << child << " is not a tab of bar " << idx);
+}
+
+export function<T> tabs_set_active(T* t, int idx, int which) -> void {
+    tabs.State* d = as_tabs(&t.nodes, idx);
+    if (d !=@ null) { tabs.set_active(d, which); }
+}
+
+// --- finding things in the tree ----------------------------------------------
+
+// The kind-agnostic ancestor walk, with the kind named here -- which is exactly
+// the division this file exists to make: the generated walk knows no kinds, and
+// naming one is the caller's job rather than the generator's.
+// THE SENTINEL STOPS HERE. `tree_ancestor_of_kind` is generated and answers -1,
+// which is right for machine-written tree internals; this is the boundary where the
+// kit's own API starts, and it is the API applications hold.
+export function<T> find_owning_tabs(T* t, int node) -> NodeResult {
+    int found = tree_ancestor_of_kind(t, node, string("tabs"));
+    if (found < 0) {
+        string m;
+        return NodeResult::error(m << "no tab bar above node " << node);
+    }
+    return NodeResult::ok(found);
+}
+
+export function<T> find_pane(T* t, int node) -> NodeResult {
+    int found = tree_ancestor_of_kind(t, node, string("pane"));
+    if (found < 0) {
+        string m;
+        return NodeResult::error(m << "no pane above node " << node);
+    }
+    return NodeResult::ok(found);
+}
+
+// The first tab bar at or under `node`.
+//
+// It DESCENDS rather than reading one level, because the slot beside a pane is
+// not always a pane: split twice and the sibling is a nested split holding two
+// of them. Reading `children[0]` there hands back a pane, and adopting a page
+// into a pane wraps it in a second bar side by side with the first instead of
+// merging into the existing one.
+//
+// The recursion checks the TAG rather than propagating with `!`: a child that holds
+// no bar is the ordinary case here, not a failure to pass upward -- the search
+// simply moves to the next one.
+export function<T> first_bar(T* t, int node) -> NodeResult {
+    if (node < 0 || node >= int(len(t.nodes))) {
+        string m;
+        return NodeResult::error(m << "node " << node << " is out of range");
+    }
+    if (widget_kind(&t.nodes[size_t(node)]) == string("tabs")) {
+        return NodeResult::ok(node);
+    }
+    int[] kids = widget_children(&t.nodes[size_t(node)]);
+    for 0..len(kids) : i {
+        NodeResult found = first_bar(t, kids[i]);
+        if (found.tag == NodeResult::ok) { return found; }
+    }
+    string m;
+    return NodeResult::error(m << "no tab bar at or under node " << node);
+}
+
+// --- structural commands ------------------------------------------------------
+//
+// SPLITTING AND MERGING, ISSUED AS THE SAME COMMANDS THE DRAG ISSUES. A drop
+// returns a `WidgetCmd` the tree layer executes; these hand the executor the same
+// values by hand, so there is no second implementation of "split" to keep in
+// agreement with the first -- and the one nothing asserts is the one that drifts.
+//
+// THEY LIVE IN THE KIT because every app with panes needs them: a feature
+// reachable only by dragging is an accessibility failure rather than a
+// limitation.
+
+// Detach the focused pane's ACTIVE tab into a new pane beside it.
+//
+// `SplitChild` rather than `AdoptChild` because THE AXIS IS THE POINT: adopting
+// inserts into the container's existing axis, so "split down" and "split right"
+// would produce identical structure. The executor fits the moved page to the
+// container's ChildType, so it arrives wrapped in a Pane holding a Tabs -- with a
+// bar of its own, which is what leaves it something to grab to drag back.
+//
+// THE LAST TAB IS REFUSED: detaching it would empty the bar and put the pane
+// exactly where it already was. Checked BEFORE anything moves, so a refusal leaves
+// the tree unchanged rather than half-done.
+// A RESULT AND `!` THROUGHOUT: every step here is a lookup that can legitimately
+// find nothing, and `!` turns each into no guard clause at all, so what is left
+// reads as the sequence it is.
+export function<T> split_active_tab(T* t, u8 axis) -> BoolResult {
+    int bar = find_owning_tabs(t, t.focus)!;
+    if (tabs_count(t, bar) < 2) {
+        return BoolResult::error(string("a pane with one tab is already where it would go"));
+    }
+    int page = tabs_child(t, bar, tabs_active(t, bar)!)!;
+    int pane = find_pane(t, bar)!;
+    int container = tree_parent(t, pane);
+    if (container < 0) { return BoolResult::error(_kit_no_container(pane)); }
+    int at = child_index(t, container, pane)!;
+    tree_apply(t, container, cmd_split(page, at, axis, false));
+    return BoolResult::ok(true);
+}
+
+// Fold the focused pane's active tab into a neighbouring pane's bar.
+//
+// NO TARGET, because a keybinding cannot name a node: the neighbour in the parent
+// container is the only one a command can pick without asking. Prefers the
+// following sibling and falls back to the preceding, so the last pane is not
+// stranded with nothing to merge into.
+//
+// `AdoptChild` on the destination BAR: a bar declares no ChildType, so the page
+// arrives as a tab rather than being wrapped again. The emptied source bar and the
+// pane around it are removed by the executor's `RemoveSelf` cascade, which is why
+// no pruning is written here.
+export function<T> merge_pane_into_sibling(T* t) -> BoolResult {
+    int bar = find_owning_tabs(t, t.focus)!;
+    int page = tabs_child(t, bar, tabs_active(t, bar)!)!;
+    int pane = find_pane(t, bar)!;
+    int container = tree_parent(t, pane);
+    if (container < 0) { return BoolResult::error(_kit_no_container(pane)); }
+    int[] kids = widget_children(&t.nodes[size_t(container)]);
+    int at = child_index(t, container, pane)!;
+    if (len(kids) < 2) {
+        return BoolResult::error(string("there is no neighbouring pane to merge into"));
+    }
+    int other = at + 1 < int(len(kids)) ? kids[size_t(at + 1)] : kids[size_t(at - 1)];
+    int dstBar = first_bar(t, other)!;
+    if (dstBar == bar) { return BoolResult::error(string("the neighbour is this same bar")); }
+    if (tree_is_descendant(t, page, dstBar)) {
+        return BoolResult::error(string("a pane cannot be merged into itself"));
+    }
+    tree_apply(t, dstBar, cmd_adopt(page, tabs_count(t, dstBar)));
+    return BoolResult::ok(true);
+}
+
+// Take `page` out of its bar. The node stays, unparented, for the app to reuse; an emptied bar
+// and the pane around it go through the executor's cascade, as after a merge.
+export function<T> close_tab(T* t, int page) -> BoolResult {
+    int bar = find_owning_tabs(t, page)!;
+    widget_remove_child(&t.nodes[size_t(bar)], page);
+    t.parent[size_t(page)] = -1;
+    tree_cascade_removed(t, bar, page);
+    return BoolResult::ok(true);
+}
+
+// Every tab bar on screen, in layout order. The panes are what a person sees as
+// "the panes", and a bar is the one node per pane that is reliably there --
+// nested splits mean a pane's sibling is not always a pane, so the bars are
+// collected by descending rather than by reading one level.
+export function<T> collect_bars(T* t, int node, int[]* out) -> void {
+    if (node < 0 || node >= int(len(t.nodes))) { return; }
+    if (widget_kind(&t.nodes[size_t(node)]) == string("tabs")) {
+        push(*out, node);
+        return;                  // a bar's children are pages, not more bars
+    }
+    int[] kids = widget_children(&t.nodes[size_t(node)]);
+    for 0..len(kids) : i { collect_bars(t, kids[i], out); }
+}
+
+export function<T> child_index(T* t, int parent, int child) -> NodeResult {
+    int[] kids = widget_children(&t.nodes[size_t(parent)]);
+    for 0..len(kids) : i {
+        if (kids[i] == child) { return NodeResult::ok(int(i)); }
+    }
+    string m;
+    return NodeResult::error(m << "node " << child << " is not a child of " << parent);
+}
+
+// --- the per-widget forwarders ------------------------------------------------
+//
+// Each is the same three lines: reach the state, null-check, forward. Mechanical
+// enough to look like noise, which is why every app would write its own copy.
+// The null check is the part worth having in one place: a caller that asks the
+// wrong question gets the documented no-op rather than a reinterpreted payload.
+
+export function<T> set_status_spans(T* t, int idx, Span[] text) -> void {
+    status.State* s = as_status(&t.nodes, idx);
+    if (s !=@ null) { status.set_spans(s, text); }
+}
+
+export function<T> set_status_text(T* t, int idx, string text) -> void {
+    status.State* s = as_status(&t.nodes, idx);
+    if (s !=@ null) { status.set_text(s, text); }
+}
+
+export function<T> log_append(T* t, int idx, string line) -> void {
+    logview.State* l = as_logview(&t.nodes, idx);
+    if (l !=@ null) { logview.append(l, line); }
+}
+
+export function<T> log_append_spans(T* t, int idx, Span[] line) -> void {
+    logview.State* l = as_logview(&t.nodes, idx);
+    if (l !=@ null) { logview.append_spans(l, line); }
+}
+
+export function<T> log_clear(T* t, int idx) -> void {
+    logview.State* l = as_logview(&t.nodes, idx);
+    if (l !=@ null) { logview.clear_lines(l); }
+}
+
+// Mark a log as a pane of STATIC text rather than a live one. A written-once
+// pane is read from the top; only a pane with newest lines arriving wants the
+// bottom pin.
+export function<T> log_static(T* t, int idx) -> void {
+    logview.State* l = as_logview(&t.nodes, idx);
+    if (l !=@ null) { logview.set_anchor_top(l, true); }
+}
+
+// Paint a log pane under an extra context, which is how it gets type of its own: a pack
+// qualifies the root with the context (`default@theme-sample` with a size or a family).
+export function<T> log_set_context(T* t, int idx, string ctx) -> void {
+    logview.State* l = as_logview(&t.nodes, idx);
+    if (l !=@ null) { logview.set_context(l, ctx); }
+}
+
+export function<T> log_selecting(T* t, int idx) -> bool {
+    logview.State* l = as_logview(&t.nodes, idx);
+    if (l ==@ null) { return false; }
+    return l.selecting;
+}
+
+export function<T> log_selection(T* t, int idx) -> string {
+    logview.State* l = as_logview(&t.nodes, idx);
+    if (l ==@ null) { return string(""); }
+    return logview.selection(l);
+}
+
+export function<T> log_selection_count(T* t, int idx) -> int {
+    logview.State* l = as_logview(&t.nodes, idx);
+    if (l ==@ null) { return 0; }
+    return logview.selection_count(l);
+}
+
+export function<T> input_text(T* t, int idx) -> string {
+    input.State* d = as_input(&t.nodes, idx);
+    if (d ==@ null) { return string(""); }
+    return d.text;
+}
+
+export function<T> input_clear(T* t, int idx) -> void {
+    input.State* d = as_input(&t.nodes, idx);
+    if (d !=@ null) { input.clear_text(d); }
+}
+
+export function<T> input_set_style(T* t, int idx, string styleName) -> void {
+    input.State* d = as_input(&t.nodes, idx);
+    if (d !=@ null) { input.set_style(d, styleName); }
+}
+
+export function<T> palette_set_items_spans(T* t, int idx, Span[][] items,
+                                           string[] hints, int[] ids) -> void {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p !=@ null) { palette.set_items_spans(p, items, hints, ids); }
+}
+
+export function<T> palette_selected(T* t, int idx) -> int {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p ==@ null) { return -1; }
+    return palette.selected(p);
+}
+
+// Enter, POLLED. A trapping overlay swallows every key its widget ignores, so an app on
+// `app_run` never sees a modal palette's Enter in `app_key`; the widget records it and
+// the app collects it on the next frame, exactly as `confirm_answered` works.
+export function<T> palette_answered(T* t, int idx) -> bool {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p ==@ null) { return false; }
+    return palette.answered(p);
+}
+
+// Answered AND cleared, with the chosen id: a flag the caller has to remember to reset is
+// a flag that fires on the next frame too.
+// Draw no header line; the caret follows the selected row instead. For a picker
+// whose filter is also a value the caller renders into a row.
+export function<T> palette_set_inline_filter(T* t, int idx, bool on) -> void {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p !=@ null) { palette.set_inline_filter(p, on); }
+}
+
+// A line centred between the filter and the list. Empty removes it. Spans, so a
+// key name inside it can be bold while the prose around it stays muted.
+export function<T> palette_set_hint(T* t, int idx, Span[] h) -> void {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p !=@ null) { palette.set_hint(p, h); }
+}
+
+// --- whichkey -----------------------------------------------------------------
+//
+// The hint rows are the APP'S to compose, as the palette's items are: turning a
+// `Continuation` into a `whichkey.Hint` needs `ui_cmd`, and a widget module may
+// not import it.
+
+export function<T> whichkey_set_entries(T* t, int idx, whichkey.Hint[] e) -> void {
+    whichkey.State* w = as_whichkey(&t.nodes, idx);
+    if (w !=@ null) { whichkey.set_entries(w, e); }
+}
+
+export function<T> whichkey_set_footer(T* t, int idx, Span[] f) -> void {
+    whichkey.State* w = as_whichkey(&t.nodes, idx);
+    if (w !=@ null) { whichkey.set_footer(w, f); }
+}
+
+// Feed the held modifiers and the time; answers whether the popup should be up.
+// The caller supplies `now` so the timing stays testable without a clock.
+export function<T> whichkey_tick(T* t, int idx, u8 mods, double now,
+                                 float delay) -> bool {
+    whichkey.State* w = as_whichkey(&t.nodes, idx);
+    if (w ==@ null) { return false; }
+    return whichkey.tick(w, mods, now, delay);
+}
+
+// A real keystroke landed: the hold is spent until the modifier set changes.
+export function<T> whichkey_note_key(T* t, int idx) -> void {
+    whichkey.State* w = as_whichkey(&t.nodes, idx);
+    if (w !=@ null) { whichkey.note_key(w); }
+}
+
+// The height the popup wants at width `w`, so a caller placing it as an overlay
+// can size the rect. Asks the widget rather than re-deriving the row count, for
+// the reason `status.measure` gives: two answers to one question drift.
+export function<T> whichkey_height(T* t, int idx, i32 w) -> i32 {
+    whichkey.State* s = as_whichkey(&t.nodes, idx);
+    if (s ==@ null) { return 0; }
+    return whichkey.measure(&t.core, s, Rect(0, 0, w, 0)).h;
+}
+
+// Both dimensions, for a caller placing it as an overlay: the popup should be
+// the size of what it says, not the size of the window it floats over.
+export function<T> whichkey_extent(T* t, int idx, i32 maxW) -> Extent {
+    whichkey.State* s = as_whichkey(&t.nodes, idx);
+    if (s ==@ null) { return Extent(0, 0); }
+    return whichkey.extent(&t.core, s, maxW);
+}
+
+export function<T> whichkey_visible(T* t, int idx) -> bool {
+    whichkey.State* w = as_whichkey(&t.nodes, idx);
+    if (w ==@ null) { return false; }
+    return whichkey.visible(w);
+}
+
+// The modifiers the pending answer carried, for a caller that means something by
+// them -- opening a session in a tab on Enter and in a pane on Shift+Enter, say.
+// Read it before `palette_take_answer`.
+export function<T> palette_answer_mods(T* t, int idx) -> u8 {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p ==@ null) { return MOD_NONE; }
+    return palette.answer_mods(p);
+}
+
+export function<T> palette_take_answer(T* t, int idx) -> int {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p ==@ null) { return -1; }
+    return palette.take_answer(p);
+}
+
+export function<T> palette_filter(T* t, int idx) -> string {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p ==@ null) { return string(""); }
+    return p.filter;
+}
+
+export function<T> palette_reset(T* t, int idx) -> void {
+    palette.State* p = as_palette(&t.nodes, idx);
+    if (p !=@ null) { palette.reset(p); }
+}
+
+export function<T> confirm_ask(T* t, int idx, string title, string message) -> void {
+    confirm.State* d = as_confirm(&t.nodes, idx);
+    if (d !=@ null) { confirm.set_question(d, title, message); }
+}
+
+export function<T> confirm_answered(T* t, int idx) -> bool {
+    confirm.State* d = as_confirm(&t.nodes, idx);
+    if (d ==@ null) { return false; }
+    return confirm.answered(d);
+}
+
+export function<T> confirm_accepted(T* t, int idx) -> bool {
+    confirm.State* d = as_confirm(&t.nodes, idx);
+    if (d ==@ null) { return false; }
+    return confirm.accepted(d);
+}

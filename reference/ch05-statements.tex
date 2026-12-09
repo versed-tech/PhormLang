@@ -1,0 +1,610 @@
+% Chapter 5: Statements
+
+\chapter{Statements}
+\label{ch:statements}
+
+Statements control program flow and declare entities. This chapter describes all
+statement forms in Phorm.
+
+\section{Expression Statements}
+
+Expression statements evaluate an expression and discard the result:
+
+\begin{lstlisting}
+x = 42;             // Assignment statement
+function_call();    // Function call statement
+x++;                // Increment statement
+\end{lstlisting}
+
+Expression statements must be followed by a semicolon.
+
+\section{Declaration Statements}
+
+\subsection{Variable Declarations}
+
+Variable declarations introduce named variables:
+
+\begin{lstlisting}
+int x;              // Declaration without initialization
+int y = 42;         // Declaration with initialization
+auto z = 3.14;      // Type inference
+\end{lstlisting}
+
+\textbf{Syntax:}
+\begin{verbatim}
+type identifier;
+type identifier = expression;
+auto identifier = expression;
+\end{verbatim}
+
+\subsection{Const Variables}
+
+Constant variables are immutable:
+
+\begin{lstlisting}
+const int MAX = 100;
+const float PI = 3.14159;
+// MAX = 200;  // Error: cannot modify const
+\end{lstlisting}
+
+\subsection{Multiple Declarations}
+
+Multiple variables can be declared in one statement:
+
+\begin{lstlisting}
+int x = 10, y = 20, z = 30;
+\end{lstlisting}
+
+\subsection{Global Variable Declarations}
+
+Top-level variable declarations (outside any function) create global variables:
+
+\begin{lstlisting}
+// Initialized global (.data section)
+int globalCounter = 0;
+
+// Constant global (.rodata section)
+const int MAX_SIZE = 1024;
+
+// Uninitialized global (.bss section - zero-initialized)
+int uninitCounter;
+
+// Constexpr arithmetic evaluated at compile time
+int computed = 10 + 5 * 2;
+
+function main() -> int {
+    globalCounter = globalCounter + 1;
+    return globalCounter;
+}
+\end{lstlisting}
+
+\textbf{Key Features:}
+\begin{itemize}
+    \item \textbf{Implicit syntax}: No keyword needed---top-level declarations are globals
+    \item \textbf{Constexpr evaluation}: Initializers with literals and arithmetic are evaluated at compile time
+    \item \textbf{Zero-initialization}: Uninitialized globals are automatically zero-filled
+    \item \textbf{Const modifier}: \texttt{const} creates read-only globals
+    \item \textbf{Multi-function access}: Globals accessible from any function
+    \item \textbf{Local shadowing}: Local variables shadow globals with the same name
+    \item \textbf{Pointer operations}: \texttt{\&globalVar} returns address in global memory
+\end{itemize}
+
+\textbf{Memory Layout:}
+\begin{itemize}
+    \item Fixed base address with compile-time offsets (JIT-ready)
+    \item Primitives stored inline with proper alignment
+    \item Alignment is \texttt{min(size, 8)} bytes
+\end{itemize}
+
+Example with multiple functions accessing a global:
+
+\begin{lstlisting}
+int counter = 0;
+
+function increment() -> void {
+    counter = counter + 1;
+}
+
+function main() -> int {
+    increment();
+    increment();
+    increment();
+    return counter;  // Returns 3
+}
+\end{lstlisting}
+
+\section{Block Statements}
+
+Blocks group statements and create scopes:
+
+\begin{lstlisting}
+{
+    int x = 10;
+    {
+        int y = 20;  // Inner scope
+        print(x, y);
+    }
+    // y not accessible here
+}
+// x not accessible here
+\end{lstlisting}
+
+Blocks are delimited by braces \texttt{\{} \texttt{\}}.
+
+\section{Control Flow Statements}
+
+\subsection{If Statements}
+
+Conditional execution based on boolean expression:
+
+\begin{lstlisting}
+if (condition) {
+    // Executed if condition is true
+}
+
+if (condition) {
+    // True branch
+} else {
+    // False branch
+}
+
+if (condition1) {
+    // Branch 1
+} else if (condition2) {
+    // Branch 2
+} else {
+    // Default branch
+}
+\end{lstlisting}
+
+\subsection{Unless Statements}
+
+Inverted conditional (executed when condition is false):
+
+\begin{lstlisting}
+unless (condition) {
+    // Executed if condition is false
+}
+
+unless (error) {
+    process_data();
+}
+// Equivalent to: if (!error) { process_data(); }
+\end{lstlisting}
+
+\subsection{While Loops}
+
+Repeated execution while condition is true:
+
+\begin{lstlisting}
+while (condition) {
+    // Loop body
+}
+\end{lstlisting}
+
+Example:
+\begin{lstlisting}
+int i = 0;
+while (i < 10) {
+    print(i);
+    i++;
+}
+\end{lstlisting}
+
+\subsection{Until Loops}
+
+Repeated execution until condition becomes true:
+
+\begin{lstlisting}
+until (condition) {
+    // Loop body
+}
+\end{lstlisting}
+
+Equivalent to \texttt{while (!condition)}.
+
+\subsection{Do-While Loops}
+
+Execute body once, then repeat while condition is true:
+
+\begin{lstlisting}
+do {
+    // Loop body (always executed at least once)
+} while (condition);
+\end{lstlisting}
+
+\subsection{Do-Until Loops}
+
+Execute body once, then repeat until condition becomes true:
+
+\begin{lstlisting}
+do {
+    // Loop body
+} until (condition);
+\end{lstlisting}
+
+\subsection{For Loops}
+
+For loops come in several forms:
+
+\subsubsection{C-Style For Loop}
+
+\begin{lstlisting}
+for (initialization; condition; increment) {
+    // Loop body
+}
+\end{lstlisting}
+
+Example:
+\begin{lstlisting}
+for (int i = 0; i < 10; i++) {
+    print(i);
+}
+\end{lstlisting}
+
+\subsubsection{Range-Based For Loop}
+
+Iterate over a numeric range:
+
+\begin{lstlisting}
+for start..end: variable {
+    // Loop body
+}
+
+for start..=end: variable {
+    // Inclusive range
+}
+\end{lstlisting}
+
+Examples:
+\begin{lstlisting}
+for 0..10: i {
+    print(i);       // Prints 0 to 9
+}
+
+for 0..=10: i {
+    print(i);       // Prints 0 to 10 (inclusive)
+}
+\end{lstlisting}
+
+\subsubsection{Container For Loop}
+
+Iterate over array elements:
+
+\begin{lstlisting}
+for container: element {
+    // Use element (mutable access by default)
+}
+
+for container: element, index {
+    // Use element and index
+}
+
+for container: const element {
+    // Read-only element access
+}
+\end{lstlisting}
+
+Examples:
+\begin{lstlisting}
+int[] numbers = [10, 20, 30];
+
+for numbers: n {
+    print(n);
+    n = n * 2;      // Allowed (mutable by default)
+}
+
+for numbers: n, i {
+    print(i, n);    // Print index and value
+}
+
+for numbers: const n {
+    print(n);
+    // n = 0;       // Error: cannot modify const
+}
+\end{lstlisting}
+
+The \texttt{const} modifier uses \texttt{const\_begin()} and \texttt{const\_end()}
+internally, returning \texttt{(const T)*} pointers that prevent modification.
+
+\section{Jump Statements}
+
+\subsection{Return Statements}
+
+Return from a function with optional value:
+
+\begin{lstlisting}
+return;             // Return from void function
+return expression;  // Return value
+\end{lstlisting}
+
+Examples:
+\begin{lstlisting}
+function get_value() -> int {
+    return 42;
+}
+
+function print_message(string msg) -> void {
+    print(msg);
+    return;  // Optional in void functions
+}
+\end{lstlisting}
+
+\subsection{Break Statements}
+
+Exit from the innermost loop:
+
+\begin{lstlisting}
+while (true) {
+    if (condition) {
+        break;      // Exit loop
+    }
+}
+\end{lstlisting}
+
+Break with value (returns value from loop):
+\begin{lstlisting}
+int result = while (true) {
+    if (found) {
+        break value;
+    }
+};
+\end{lstlisting}
+
+\subsection{Continue Statements}
+
+Skip to next iteration of loop:
+
+\begin{lstlisting}
+for 0..10: i {
+    if (i % 2 == 0) {
+        continue;   // Skip even numbers
+    }
+    print(i);       // Only odd numbers printed
+}
+\end{lstlisting}
+
+\subsection{Labeled Break and Continue}
+
+Jump statements can target specific loops using labels (planned):
+
+\begin{lstlisting}
+outer: for 0..10: i {
+    for 0..10: j {
+        if (condition) {
+            break outer;    // Exit outer loop
+        }
+    }
+}
+\end{lstlisting}
+
+\section{Function Declarations}
+
+Function declarations define named functions:
+
+\begin{lstlisting}
+function name(parameters) -> return_type {
+    // Function body
+}
+\end{lstlisting}
+
+\subsection{Function Syntax}
+
+\begin{lstlisting}
+function add(int a, int b) -> int {
+    return a + b;
+}
+
+function print_message(string msg) -> void {
+    print(msg);
+}
+
+function no_params() -> int {
+    return 42;
+}
+\end{lstlisting}
+
+\subsection{Function Parameters}
+
+Parameters are passed by value:
+
+\begin{lstlisting}
+function modify(int x) -> void {
+    x = 100;        // Modifies local copy
+}
+
+int val = 10;
+modify(val);
+// val is still 10
+\end{lstlisting}
+
+Pointer parameters enable modification:
+
+\begin{lstlisting}
+function modify_ptr(int* p) -> void {
+    *p = 100;       // Modifies original
+}
+
+int val = 10;
+modify_ptr(&val);
+// val is now 100
+\end{lstlisting}
+
+\section{Struct Declarations}
+
+Struct declarations define composite types:
+
+\begin{lstlisting}
+struct Point {
+    int x;
+    int y;
+}
+
+struct Rectangle {
+    Point top_left;
+    Point bottom_right;
+    int color;
+}
+\end{lstlisting}
+
+Struct declarations end with a semicolon or can be followed by variable declarations.
+
+\section{Enum Declarations}
+
+Enum declarations define discriminated unions (tagged unions) with optional payloads:
+
+\begin{lstlisting}
+// Simple enum with explicit tag type
+enum Color : u8 {
+    Red,
+    Green,
+    Blue
+}
+
+// Enum with payload variants
+enum Option : u8 {
+    Some(int),
+    None
+}
+
+// Mixed variants (some with payloads, some without)
+enum Result : u8 {
+    Ok(int),
+    Error(string),
+    Pending
+}
+\end{lstlisting}
+
+\subsection{Tag Type}
+
+The tag type annotation (e.g., \texttt{:u8}) specifies the underlying integer type for the discriminant. Supported types are \texttt{u8}, \texttt{u16}, \texttt{u32}, and \texttt{u64}. If omitted, it defaults to \texttt{u8}.
+
+\subsection{Variant Tag Values}
+
+Variant tags are assigned sequentially in \textbf{declaration order}:
+\begin{itemize}
+    \item First declared variant = tag 0
+    \item Second declared variant = tag 1
+    \item And so on...
+\end{itemize}
+
+This ordering is guaranteed and allows reliable tag comparisons:
+
+\begin{lstlisting}
+enum Shape : u8 {
+    Rect(RectGeom),     // tag 0
+    Circle(CircleGeom), // tag 1
+    Triangle(TriGeom)   // tag 2
+}
+
+Shape s = Shape::Rect(RectGeom{60, 40});
+if (s.tag == Shape::Rect) {  // Compares against tag 0
+    // Handle rectangle
+}
+\end{lstlisting}
+
+See Chapter 3 (Types) for complete enum type semantics and Chapter 7 (Memory) for enum storage details.
+
+\section{With Statements}
+
+With statements create a scope for implicit member access:
+
+\begin{lstlisting}
+struct Particle {
+    float x;
+    float y;
+    float velocity_x;
+    float velocity_y;
+}
+
+Particle p = Particle{0.0, 0.0, 1.0, 1.0};
+
+with p {
+    .x += .velocity_x * dt;
+    .y += .velocity_y * dt;
+}
+\end{lstlisting}
+
+Inside the with block, \texttt{.field} accesses fields of the object without
+repeating the object name.
+
+\subsection{With Statement Scoping}
+
+\begin{lstlisting}
+with obj1 {
+    .field1 = 10;
+    with obj2 {
+        .field2 = 20;   // obj2.field2
+        // .field1 still refers to obj1.field1
+    }
+}
+\end{lstlisting}
+
+\section{Empty Statement}
+
+A semicolon by itself is an empty statement:
+
+\begin{lstlisting}
+;   // Empty statement
+\end{lstlisting}
+
+This is occasionally useful in loop headers:
+\begin{lstlisting}
+while (condition);  // Loop with empty body
+\end{lstlisting}
+
+\section{Statement Examples}
+
+\subsection{Factorial Function}
+
+\begin{lstlisting}
+function factorial(int n) -> int {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * factorial(n - 1);
+}
+\end{lstlisting}
+
+\subsection{Array Sum}
+
+\begin{lstlisting}
+function sum_array(int[] arr) -> int {
+    int total = 0;
+    for arr: element {
+        total += element;
+    }
+    return total;
+}
+\end{lstlisting}
+
+\subsection{Find Maximum}
+
+\begin{lstlisting}
+function find_max(int[] arr) -> int {
+    if (len(arr) == 0) {
+        return 0;
+    }
+
+    int max = arr[0];
+    for 1..len(arr): i {
+        if (arr[i] > max) {
+            max = arr[i];
+        }
+    }
+    return max;
+}
+\end{lstlisting}
+
+\subsection{Complex Control Flow}
+
+\begin{lstlisting}
+function search(int[] arr, int target) -> int {
+    for 0..len(arr): i {
+        if (arr[i] == target) {
+            return i;   // Found
+        }
+    }
+    return -1;          // Not found
+}
+\end{lstlisting}

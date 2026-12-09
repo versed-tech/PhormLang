@@ -1,0 +1,153 @@
+// Self-test: partial unrolling of count-down loops (loop_unroll.cpp, step -1).
+// A count-down loop keeps its constant at the bound (`while (k > 0)`) and its runtime
+// value at the start, so the unrolled loop's guard bound is `n - (U-1)*step`, its
+// copies index `k + j*step`, and its remainder runs DOWN. Every trip count from 0 up
+// to past any unroll factor is checked, so a remainder of every length is exercised,
+// against an up-counting reference over the same elements.
+import array;
+import string;
+import testkit;
+
+// Single-block body, constant bound 0, exclusive test.
+function down_sum(int* a, int n) -> int {
+    int s = 0;
+    int k = n;
+    while (k > 0) {
+        s = s + a[k - 1] * k;
+        --k;
+    }
+    return s;
+}
+
+// Inclusive test against a nonzero constant bound: k runs n..3.
+function down_sum_ge3(int* a, int n) -> int {
+    int s = 0;
+    int k = n;
+    while (k >= 3) {
+        s = s + a[k] - k;
+        --k;
+    }
+    return s;
+}
+
+// Runtime bound, counting down to it.
+function down_to(int* a, int hi, int lo) -> int {
+    int s = 0;
+    int k = hi;
+    while (k > lo) {
+        s = s * 3 + a[k];
+        --k;
+    }
+    return s;
+}
+
+// A body that branches and rejoins: the multi-block (region clone) unroller.
+function down_branchy(int* a, int n) -> int {
+    int s = 0;
+    int k = n;
+    while (k > 0) {
+        if (a[k - 1] % 3 == 0) { s = s + k; } else { s = s - a[k - 1]; }
+        --k;
+    }
+    return s;
+}
+
+// A 64-bit IV.
+function down_sum64(i64* a, i64 n) -> i64 {
+    i64 s = 0;
+    i64 k = n;
+    while (k > i64(0)) {
+        s = s + a[k - i64(1)] * k;
+        --k;
+    }
+    return s;
+}
+
+// Counting UP from a NEGATIVE index (recur.tre_walk's shape once TRE makes it a loop).
+// The 32-bit IV cannot be widened without a no-wrap proof, so each unrolled copy's
+// address must keep sign-extending `lo + k`; rewritten onto the narrow phi, which a
+// 32-bit add zero-extends, it segfaults for lo = -100.
+function bump_range(int* p, int lo, int hi) -> void {
+    int i = lo;
+    while (i < hi) {
+        p[i] = p[i] + 1;
+        ++i;
+    }
+}
+
+// The references count UP over the same elements, so they share no loop shape with
+// the functions under test.
+function ref_down_sum(int* a, int n) -> int {
+    int s = 0;
+    for (int k = 1; k <= n; ++k) { s = s + a[k - 1] * k; }
+    return s;
+}
+function ref_down_sum_ge3(int* a, int n) -> int {
+    int s = 0;
+    for (int k = 3; k <= n; ++k) { s = s + a[k] - k; }
+    return s;
+}
+// Horner order matters here, so this one walks the same indices top down by offset.
+function ref_down_to(int* a, int hi, int lo) -> int {
+    int s = 0;
+    for (int j = 0; j < hi - lo; ++j) { s = s * 3 + a[hi - j]; }
+    return s;
+}
+function ref_down_branchy(int* a, int n) -> int {
+    int s = 0;
+    for (int k = 1; k <= n; ++k) {
+        if (a[k - 1] % 3 == 0) { s = s + k; } else { s = s - a[k - 1]; }
+    }
+    return s;
+}
+function ref_down_sum64(i64* a, i64 n) -> i64 {
+    i64 s = 0;
+    for (i64 k = 1; k <= n; ++k) { s = s + a[k - i64(1)] * k; }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    int[] a;
+    i64[] b;
+    for 0..64 : i {
+        push(a, int((i * 37 + 11) % 101) - 50);
+        push(b, i64((i * 53 + 7) % 97) - i64(40));
+    }
+    int* p = begin(a);
+    i64* q = begin(b);
+    for 0..40 : t {
+        int n = int(t);
+        fails += eq_u64(`down_sum({n})`, i64(down_sum(p, n)), i64(ref_down_sum(p, n)));
+        fails += eq_u64(`down_sum_ge3({n})`, i64(down_sum_ge3(p, n)),
+                        i64(ref_down_sum_ge3(p, n)));
+        fails += eq_u64(`down_to({n}, 2)`, i64(down_to(p, n, 2)), i64(ref_down_to(p, n, 2)));
+        fails += eq_u64(`down_to({n}, -1)`, i64(down_to(p +@ 1, n, -1)),
+                        i64(ref_down_to(p +@ 1, n, -1)));
+        fails += eq_u64(`down_branchy({n})`, i64(down_branchy(p, n)),
+                        i64(ref_down_branchy(p, n)));
+        fails += eq_u64(`down_sum64({n})`, down_sum64(q, n),
+                        ref_down_sum64(q, n));
+    }
+    // A negative start: no iteration at all.
+    fails += eq_u64("down_sum(-5)", i64(down_sum(p, -5)), i64(0));
+    fails += eq_u64("down_sum64(-5)", down_sum64(q, i64(-5)), i64(0));
+    // Negative starts across every remainder length, into a zeroed window around the
+    // middle of a buffer: exactly [lo, hi) must read 1 afterwards.
+    int[] w;
+    for 0..512 : i { push(w, 0); }
+    int* mid = begin(w) +@ 256;
+    for (int lo = -200; lo <= 0; lo += 17) {
+        for (int len = 0; len <= 20; ++len) {
+            for 0..512 : i { w[i] = 0; }
+            bump_range(mid, lo, lo + len);
+            int bad = 0;
+            for (int i = -256; i < 256; ++i) {
+                const int want = (i >= lo && i < lo + len) ? 1 : 0;
+                if (mid[i] != want) { ++bad; }
+            }
+            fails += eq_u64(`bump_range({lo}, {lo + len})`, i64(bad), i64(0));
+        }
+    }
+    return fails;
+}

@@ -1,0 +1,44 @@
+// Helper module for asm_segment_xmod_selftest: #asm segment-override operands inside
+// a MODULE function, which reach the program through the .pmod. The #asm payload
+// serializer wrote scale and disp but not the segment, so a served `gs:[0x30]` ran as
+// a read of linear address 0x30 -- an access violation, JIT and interpreter alike.
+// Each platform's segment SELF-slot holds the segment base, so two addressing shapes
+// must read the same non-zero value.
+export function segment_self_matches() -> int {
+    u64 direct  = 0;
+    u64 indexed = 0;
+    u64 slot    = 0;
+    #if (PLATFORM == "Windows")
+        slot = 6;                      // gs:[0x30] is the TEB self-pointer; 0x30 / 8
+        #asm out(rax, direct) { mov rax, gs:[0x30]; }
+        #asm in(rcx, slot), out(rax, indexed) { mov rax, gs:[0 + rcx*8]; }
+    #else
+        slot = 0;                      // fs:[0] holds the thread pointer
+        #asm out(rax, direct) { mov rax, fs:[0]; }
+        #asm in(rcx, slot), out(rax, indexed) { mov rax, fs:[0 + rcx*8]; }
+    #endif
+    if (direct == 0) { return 1; }          // segment base never added
+    if (indexed != direct) { return 2; }    // no-base + index*scale wrong
+    return 0;
+}
+
+// The same two reads through the OTHER transport: an inline body travels as AST and its
+// #asm is lowered again in the importer. The AST serializer dropped the segment and the
+// no-base flag, so both reads came back as `[0x30]` / `[rax + rcx*8]`.
+export #inline function segment_self_matches_inline() -> int {
+    u64 direct  = 0;
+    u64 indexed = 0;
+    u64 slot    = 0;
+    #if (PLATFORM == "Windows")
+        slot = 6;
+        #asm out(rax, direct) { mov rax, gs:[0x30]; }
+        #asm in(rcx, slot), out(rax, indexed) { mov rax, gs:[0 + rcx*8]; }
+    #else
+        slot = 0;
+        #asm out(rax, direct) { mov rax, fs:[0]; }
+        #asm in(rcx, slot), out(rax, indexed) { mov rax, fs:[0 + rcx*8]; }
+    #endif
+    if (direct == 0) { return 1; }
+    if (indexed != direct) { return 2; }
+    return 0;
+}

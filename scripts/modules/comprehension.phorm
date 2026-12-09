@@ -1,0 +1,242 @@
+// comprehension.phorm — list comprehensions as a `[` #literal handler.
+//
+// `[yieldExpr for gen0 for gen1 ... [if cond]]` desugars to a block expression
+// that builds an Array<T> via push:
+//
+//   { auto __comp_result;
+//     for gen0 { for gen1 { ... if (cond) push(__comp_result, yieldExpr); } }
+//     __comp_result }
+//
+// The compiler knows nothing about comprehensions. This handler re-splits the
+// bracket body on top-level, word-bounded `for` / `if` keywords (depth- and
+// string-aware, exactly like the {} map sigil) and re-emits the loops
+// VERBATIM — a generator segment `src : bind[, idx]` is already what
+// `for … { }` parses, so there is no `:`-splitting. The result var is a bare
+// `auto __comp_result;` whose type flows from the binding context (see
+// checkBlockExpr); an empty `[]` literal would be rejected by the parser, which
+// is exactly why the desugar can't use one.
+//
+// During buffer-first `[` dispatch the parser routes a bracket body here only
+// after the primitive buffer-literal parse failed. A body with no top-level
+// `for` therefore isn't a comprehension at all (e.g. a malformed buffer like
+// `[1, 2 3]`) — the handler returns `compile_error("…")` and the parser pairs
+// that with the buffer-parse error.
+
+import string;
+
+// alnum or '_' — an identifier-continuation byte. Used for word-boundary tests
+// so `for`/`if` keywords don't match inside `form`, `gif`, `before`, etc.
+function _lc_ident_char(char c) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Is keyword `kw` (length kwlen) present at body[i], at a word boundary?
+function _lc_kw_at(string body, size_t i, char* kw, size_t kwlen) -> bool {
+    size_t n = len(body);
+    if (i + kwlen > n) { return false; }
+    for (size_t k = 0; k < kwlen; ++k) {
+        if (charAt(body, i + k) != kw[k]) { return false; }
+    }
+    // boundary before
+    if (i > 0 && _lc_ident_char(charAt(body, i - 1))) { return false; }
+    // boundary after
+    if (i + kwlen < n && _lc_ident_char(charAt(body, i + kwlen))) { return false; }
+    return true;
+}
+
+// Scan `body` from `from`, tracking () [] {} nesting and string/char/backtick
+// literals (with `\` escapes), and return the index of the next TOP-LEVEL,
+// word-bounded `kw` (length kwlen) — or NPOS if none. Mirrors the {} scanner.
+function _lc_find_top_kw(string body, size_t start, char* kw, size_t kwlen) -> size_t {
+    size_t n = len(body);
+    int depth = 0;
+    size_t i = start;
+    while (i < n) {
+        char c = charAt(body, i);
+        if (c == '"' || c == '\'' || c == '`') {
+            char q = c;
+            ++i;
+            while (i < n) {
+                char d = charAt(body, i);
+                if (d == '\\') { i += 2; }
+                else { bool stop = (d == q); ++i; if (stop) { break; } }
+            }
+        } else if (c == '(' || c == '[' || c == '{') {
+            ++depth; ++i;
+        } else if (c == ')' || c == ']' || c == '}') {
+            --depth; ++i;
+        } else if (depth == 0 && _lc_kw_at(body, i, kw, kwlen)) {
+            return i;
+        } else {
+            ++i;
+        }
+    }
+    return NPOS;
+}
+
+// Find the top-level `:` that separates a generator's SOURCE from its binder,
+// tracking ()/[]/{} nesting and string/char/backtick literals, and skipping
+// `::` scope resolution. Returns NPOS when the generator has no top-level `:`.
+// Mirrors _lc_find_top_kw's scanner.
+function _lc_find_top_colon(string g) -> size_t {
+    size_t n = len(g);
+    int depth = 0;
+    size_t i = 0;
+    while (i < n) {
+        char c = charAt(g, i);
+        if (c == '"' || c == '\'' || c == '`') {
+            char q = c;
+            ++i;
+            while (i < n) {
+                char d = charAt(g, i);
+                if (d == '\\') { i += 2; }
+                else { bool stop = (d == q); ++i; if (stop) { break; } }
+            }
+        } else if (c == '(' || c == '[' || c == '{') {
+            ++depth; ++i;
+        } else if (c == ')' || c == ']' || c == '}') {
+            --depth; ++i;
+        } else if (depth == 0 && c == ':') {
+            // Skip `::` (scope resolution) -- either colon of the pair, so a
+            // source like `Foo::items() : x` is split at the lone ` : `.
+            bool partOfScope = (i + 1 < n && charAt(g, i + 1) == ':')
+                            || (i > 0 && charAt(g, i - 1) == ':');
+            if (partOfScope) { ++i; }
+            else { return i; }
+        } else {
+            ++i;
+        }
+    }
+    return NPOS;
+}
+
+// Compose a generator error, quoting the offending generator so the message
+// points at the user's source rather than the desugared for-loop.
+function _lc_gen_error(string g, char* detail) -> string {
+    string m = "list comprehension: ";
+    append(&m, detail);
+    append(&m, " in generator 'for ");
+    append(&m, trim(g));
+    append(&m, "'");
+    return m;
+}
+
+// Validate one generator segment `SOURCE : binder`. The comprehension emits it
+// VERBATIM into `for <g> { }`, so the for-loop parser is the real arbiter -- but
+// a non-identifier binder makes it report against the GENERATED text (wrong
+// location) plus a generic "#graft: invalid Syntax handle" tail. Catching the
+// bad binder here yields one comprehension-specific message instead. A valid
+// binder mirrors the for-loop grammar `[const] (ident | _ | '(' pat ')') [, ident]`:
+// it is made only of identifier words (never digit-led -- that is a number),
+// whitespace, ',' and parens. Any other character (a '.', an operator, a string
+// or numeric literal) means the slot is not a binder. Returns "" when ok.
+function _lc_check_gen(string g) -> string {
+    size_t colon = _lc_find_top_colon(g);
+    if (colon == NPOS) {
+        return _lc_gen_error(g, "missing ':' (a generator is 'SOURCE : NAME')");
+    }
+    string binder = trim(substr(g, colon + 1, len(g) - (colon + 1)));
+    size_t bn = len(binder);
+    if (bn == 0) {
+        return _lc_gen_error(g, "missing loop variable after ':'");
+    }
+    size_t i = 0;
+    while (i < bn) {
+        char c = charAt(binder, i);
+        if (c == ' ' || c == '\t' || c == ',' || c == '(' || c == ')') {
+            ++i;
+        } else if (c >= '0' && c <= '9') {
+            return _lc_gen_error(g,
+                "the loop variable after ':' must be a plain identifier, not a number");
+        } else if (_lc_ident_char(c)) {
+            while (i < bn && _lc_ident_char(charAt(binder, i))) { ++i; }
+        } else {
+            return _lc_gen_error(g,
+                "the loop variable after ':' must be a plain identifier");
+        }
+    }
+    return "";
+}
+
+// The lowering behind the no-prefix `[` handler.
+function _lc_lower(char* body_c, char* suffix_c) -> Syntax {
+    string body = body_c;
+    size_t n = len(body);
+
+    // First top-level `for` splits the yieldExpr expression from the generators.
+    size_t firstFor = _lc_find_top_kw(body, 0, "for", 3);
+    if (firstFor == NPOS) {
+        return compile_error("not a list comprehension (no 'for')");
+    }
+    string yieldExpr = trim(substr(body, 0, firstFor));
+    if (empty(yieldExpr)) {
+        return compile_error("list comprehension: missing yieldExpr expression before 'for'");
+    }
+
+    // Collect generator segments: the text between consecutive top-level `for`s.
+    string[] gens;
+    size_t segStart = firstFor + 3;
+    while (true) {
+        size_t nextFor = _lc_find_top_kw(body, segStart, "for", 3);
+        size_t segEnd = (nextFor == NPOS) ? n : nextFor;
+        push(gens, substr(body, segStart, segEnd - segStart));
+        if (nextFor == NPOS) { break; }
+        segStart = nextFor + 3;
+    }
+
+    // An optional `if <cond>` filter lives at the top level of the LAST
+    // generator segment (after its binding).
+    string filter = "";
+    size_t lastIdx = len(gens) - 1;
+    string lastGen = gens[lastIdx];
+    size_t ifPos = _lc_find_top_kw(lastGen, 0, "if", 2);
+    if (ifPos != NPOS) {
+        filter = trim(substr(lastGen, ifPos + 2, len(lastGen) - (ifPos + 2)));
+        gens[lastIdx] = substr(lastGen, 0, ifPos);
+    }
+
+    // Reject a non-identifier binder up front so the user gets a
+    // comprehension-specific message, rather than the for-loop parser firing
+    // against the desugared `for … { }` text at a synthetic location (see
+    // _lc_check_gen).
+    for gens : gv {
+        string prob = _lc_check_gen(gv);
+        if (!empty(prob)) { return compile_error(data(&prob)); }
+    }
+
+    // Emit the block expression.
+    string out = "{ auto __comp_result; ";
+    for gens : g {
+        append(&out, "for ");
+        append(&out, trim(g));
+        append(&out, " { ");
+    }
+    if (!empty(filter)) {
+        append(&out, "if (");
+        append(&out, filter);
+        append(&out, ") ");
+    }
+    append(&out, "push(__comp_result, ");
+    append(&out, yieldExpr);
+    append(&out, "); ");
+    for gens : g2 { append(&out, "} "); }
+    append(&out, "__comp_result }");
+
+    // The handler is a text rewrite over the body's SOURCE BYTES. Its output
+    // is parsed once here at comptime and returned as a Syntax handle, so the
+    // use-site skips a second lex+parse. The generated block is a block
+    // expression (trailing `__comp_result` is the value), so `parse_expr` is
+    // the right entry: `parse_stmt` would parse it as a statement-context
+    // BLOCK, with no trailing value.
+    return parse_expr(data(&out));
+}
+
+// The no-prefix `[` handler. The parser's buffer-first bracket dispatch tries
+// the primitive buffer literal first and routes the raw bracket body here only
+// when that fails (e.g. it hit `for`). A body with no top-level `for` isn't a
+// comprehension — `_lc_lower` returns a `compile_error(...)` sentinel, which
+// the dispatch surfaces alongside the buffer-parse error.
+#literal [] lambda (char* body_c, char* suffix_c) -> Syntax {
+    return _lc_lower(body_c, suffix_c);
+}

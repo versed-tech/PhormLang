@@ -1,0 +1,364 @@
+// Self-test: bindgen — lex/pp/parse/emit golden + corner cases + min_gl loader.
+import bindgen;
+import bindgen_lex;
+import result;
+import string;
+import testkit;
+
+function count_sub(string s, string sub) -> int {
+    int n = 0;
+    size_t i = 0;
+    size_t nlen = len(sub);
+    if (nlen == 0) { return 0; }
+    while (true) {
+        size_t p = find(s, sub, i);
+        if (p == NPOS) { break; }
+        n = n + 1;
+        i = p + nlen;
+    }
+    return n;
+}
+
+function before(string s, string a, string b) -> bool {
+    size_t ia = find(s, a);
+    size_t ib = find(s, b);
+    return ia != NPOS && ib != NPOS && ia < ib;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- lex comments as tokens ---
+    Result<string, LexResult> lr = lex_c("/* block */\nint x; // line\n");
+    fails += ok("lex ok", lr.tag == Result<string, LexResult>::ok);
+    if (lr.tag == Result<string, LexResult>::ok) {
+        bool saw_block = false;
+        bool saw_line = false;
+        for (size_t i = 0; i < len(lr.ok.tokens); ++i) {
+            if (lr.ok.tokens[i].kind == CTokKind::BlockComment) { saw_block = true; }
+            if (lr.ok.tokens[i].kind == CTokKind::LineComment) { saw_line = true; }
+        }
+        fails += ok("lex block comment", saw_block);
+        fails += ok("lex line comment", saw_line);
+    }
+
+    // --- C++ raw strings: one StrLit, nothing inside lexed, line count kept ---
+    string raw_lit = "R\"x(a \"q\" )\" b\n{ })x\"";
+    Result<string, LexResult> rl = lex_c("auto s = " + raw_lit + "; int y;\nauto t = u8R\"(})\";\n");
+    fails += ok("lex raw ok", rl.tag == Result<string, LexResult>::ok);
+    if (rl.tag == Result<string, LexResult>::ok) {
+        int strs = 0;
+        int braces = 0;
+        bool whole = false;
+        int y_line = 0;
+        bool u8_after = false;
+        CToken[]* ts = &rl.ok.tokens;
+        for (size_t i = 0; i < len(*ts); ++i) {
+            CToken* t = &(*ts)[i];
+            if (t.kind == CTokKind::StrLit) {
+                ++strs;
+                if (t.text == raw_lit) { whole = true; }
+                if (t.text == "u8R\"(})\"" && i + 1 < len(*ts) && (*ts)[i + 1].kind == CTokKind::Semi) {
+                    u8_after = true;
+                }
+            }
+            if (t.kind == CTokKind::LBrace || t.kind == CTokKind::RBrace) { ++braces; }
+            if (t.kind == CTokKind::Ident && t.text == "y") { y_line = t.line; }
+        }
+        fails += eq_i("raw string literals", strs, 2);
+        fails += ok("raw string text whole", whole);
+        fails += eq_i("raw string braces not lexed", braces, 0);
+        fails += eq_i("line after raw string", y_line, 2);
+        fails += ok("u8R raw string then ;", u8_after);
+    }
+
+    // --- simple.h golden emit ---
+    BindgenOptions opts = BindgenOptions();
+    push(&opts.headers, "scripts/bindgen/testdata/simple.h");
+    opts.library = "simple";
+    opts.preserve_comments = true;
+    opts.header = "// simple header banner";
+    opts.footer = "// simple footer";
+    Result<string, string> tr = generate_bindings_text(opts);
+    fails += ok("simple.h generate", tr.tag == Result<string, string>::ok);
+    if (tr.tag == Result<string, string>::ok) {
+        string out = tr.ok;
+        fails += ok("Point struct", contains(out, "export struct Point"));
+        fails += ok("field x comment", contains(out, "x component") || contains(out, "// x"));
+        fails += ok("Point comment", contains(out, "Point") && contains(out, "2D"));
+        fails += eq_i("Matrix float fields", count_sub(out, "float m"), 16);
+        fails += ok("Matrix m0..m15",
+            contains(out, "float m0") && contains(out, "float m15") &&
+            contains(out, "float m4") && contains(out, "float m12"));
+        fails += ok("Origin after Point", before(out, "export struct Point", "using Origin"));
+        fails += ok("Rgba before LIGHTGRAY", before(out, "export struct Rgba", "LIGHTGRAY"));
+        fails += ok("LIGHTGRAY Color const", contains(out, "export const Rgba LIGHTGRAY = Rgba{200, 200, 200, 255}"));
+        fails += ok("MAX_ITEMS const", contains(out, "export const int MAX_ITEMS = 64"));
+        fails += ok("FLAG_ON hex const", contains(out, "FLAG_ON") && contains(out, "0x1"));
+        fails += ok("RED const", contains(out, "export const int RED = 1"));
+        fails += ok("unsigned char → u8", contains(out, "u8 r"));
+        fails += ok("SimpleCallback typedef", contains(out, "using SimpleCallback"));
+        fails += ok("function_ptr callback", contains(out, "function_ptr"));
+        fails += ok("void* → u8* in callback", contains(out, "u8*") || contains(out, "function_ptr(int, u8*)"));
+        fails += ok("simple_init extern", contains(out, "simple_init"));
+        fails += ok("#from simple", contains(out, `#from "simple"`));
+        // Published: a plain `#from` kept the externs private to the generated module, so no
+        // program importing it could call one.
+        fails += ok("externs exported", contains(out, `export #from "simple"`));
+        fails += ok("init comment", contains(out, "Initialize"));
+        fails += ok("header banner", contains(out, "simple header banner"));
+        fails += ok("footer", contains(out, "simple footer"));
+        if (fails > 0) { print(out); }
+    } else {
+        print(`simple.h error: {tr.error}`);
+    }
+
+    // --- simple.h: emit_function_ptr_exports + comments off ---
+    BindgenOptions opts2 = BindgenOptions();
+    push(&opts2.headers, "scripts/bindgen/testdata/simple.h");
+    opts2.library = "simple";
+    opts2.emit_function_ptr_exports = true;
+    opts2.preserve_comments = false;
+    Result<string, string> tr2 = generate_bindings_text(opts2);
+    fails += ok("simple.h fp-export generate", tr2.tag == Result<string, string>::ok);
+    if (tr2.tag == Result<string, string>::ok) {
+        string out2 = tr2.ok;
+        fails += ok("as _simple_init", contains(out2, "as _simple_init"));
+        fails += ok("fp export binding", contains(out2, "simple_init = _simple_init"));
+        fails += ok("comments cleared", !contains(out2, "x component") && !contains(out2, "Initialize"));
+    } else {
+        print(`simple.h fp-export error: {tr2.error}`);
+    }
+
+    // --- ordering.h: declaration order and enum expressions ---
+    // Both failures here are SILENT: one produces a file that cannot compile,
+    // the other a file that compiles with wrong constants.
+    BindgenOptions oopts = BindgenOptions();
+    push(&oopts.headers, "scripts/bindgen/testdata/ordering.h");
+    oopts.library = "ordering";
+    Result<string, string> otr = generate_bindings_text(oopts);
+    fails += ok("ordering.h generate", otr.tag == Result<string, string>::ok);
+    if (otr.tag == Result<string, string>::ok) {
+        string oo = otr.ok;
+
+        // An alias must precede the struct whose FIELD names it. Emitting all
+        // structs first put it a thousand lines below its use in raylib.
+        fails += ok("alias declared", contains(oo, "export using InnerAlias = Inner;"));
+        fails += ok("alias precedes the struct that uses it",
+                    before(oo, "export using InnerAlias", "export struct Outer"));
+        // ...and the struct it aliases still precedes the alias.
+        fails += ok("target struct precedes its alias",
+                    before(oo, "export struct Inner", "export using InnerAlias"));
+
+        // An opaque forward declaration is a distinct type, never a self-alias.
+        fails += ok("opaque is a struct", contains(oo, "export struct OpaqueThing"));
+        // Precise: comments are preserved into the output, so a loose grep can
+        // match the fixture's own prose instead of its code.
+        fails += ok("no circular alias", !contains(oo, "export using OpaqueThing"));
+        fails += ok("opaque precedes its user",
+                    before(oo, "export struct OpaqueThing", "export struct Holder"));
+
+        // Expression initializers survive whole.
+        fails += ok("or expression kept", contains(oo, "FLAG_AB = FLAG_A | FLAG_B"));
+        fails += ok("shift expression kept", contains(oo, "FLAG_HIGH = 1 << 8"));
+        fails += ok("parenthesised expression kept", contains(oo, "FLAG_PAREN = ( 1 << 2 )"));
+
+        // The count is the real assertion: a `FLAG_A | FLAG_B` that consumed only
+        // `FLAG_A` would leave `| FLAG_B` in the stream and make the next
+        // identifier ANOTHER enumerator, shifting every later value.
+        fails += eq_i("no phantom enumerators", count_sub(oo, "export const int FLAG_"), 7);
+        fails += ok("plain values still auto-increment",
+                    contains(oo, "FLAG_NONE = 0") && contains(oo, "FLAG_B = 2"));
+
+        // After a non-decimal initializer the running counter does not know what
+        // C would assign: `FLAG_PAREN = (1 << 2), FLAG_AFTER` is 5 in C, and
+        // emitting the counter (6) still compiles. `PREV + 1` is right whatever
+        // PREV evaluated to.
+        fails += ok("implicit after an expression is PREV + 1",
+                    contains(oo, "FLAG_AFTER = FLAG_PAREN + 1"));
+        fails += ok("no stale counter value", !contains(oo, "FLAG_AFTER = 6"));
+    } else {
+        print(`ordering.h error: {otr.error}`);
+    }
+
+    // --- corners.h: pp / strip / multi-decl / types / conditionals ---
+    BindgenOptions copts = BindgenOptions();
+    push(&copts.headers, "scripts/bindgen/testdata/corners.h");
+    push(&copts.include_paths, "scripts/bindgen/testdata");
+    push(&copts.defines, "FEATURE");
+    push(&copts.ignore_attrs, "MYAPI");
+    copts.library = "corners";
+    copts.preserve_comments = true;
+    Result<string, string> ctr = generate_bindings_text(copts);
+    fails += ok("corners.h generate", ctr.tag == Result<string, string>::ok);
+    if (ctr.tag == Result<string, string>::ok) {
+        string cout = ctr.ok;
+
+        // #include
+        fails += ok("include IncPoint", contains(cout, "export struct IncPoint"));
+        fails += ok("include INC_MAGIC", contains(cout, "export const int INC_MAGIC = 42"));
+
+        // multi-declarators + trailing comment
+        fails += ok("Mat2 fields a..d",
+            contains(cout, "float a") && contains(cout, "float b") &&
+            contains(cout, "float c") && contains(cout, "float d"));
+        fails += eq_i("Mat2 field lines",
+            count_sub(cout, "float a") + count_sub(cout, "float b") +
+            count_sub(cout, "float c") + count_sub(cout, "float d"), 4);
+        fails += ok("Mat2 trailing comment", contains(cout, "first row") && contains(cout, "second row"));
+
+        // pointer multi-declarators (`int *left, *right` — not int** on the second)
+        fails += ok("PtrPair int* left", contains(cout, "int* left"));
+        fails += ok("PtrPair int* right", contains(cout, "int* right"));
+        fails += ok("PtrPair not int**", !contains(cout, "int**"));
+
+        // bitfield stripped, neighbors kept
+        fails += ok("Flags value kept", contains(cout, "int value"));
+        fails += ok("Flags more kept", contains(cout, "int more"));
+        fails += ok("Flags bits stripped", !contains(cout, "bits"));
+
+        // union stripped
+        fails += ok("Blob union stripped", !contains(cout, "Blob") && !contains(cout, "union"));
+
+        // emit order: struct before alias
+        fails += ok("Mat2 before Mat2Alias", before(cout, "export struct Mat2", "using Mat2Alias"));
+
+        // compound literals
+        fails += ok("CORNER_GRAY CLITERAL",
+            contains(cout, "export const Rgba4 CORNER_GRAY = Rgba4{128, 128, 128, 255}"));
+        fails += ok("CORNER_WHITE bare compound",
+            contains(cout, "export const Rgba4 CORNER_WHITE = Rgba4{255, 255, 255, 255}"));
+
+        // Arity and element kind are NOT fixed: a matcher requiring exactly four
+        // IntLits would silently drop each of these.
+        fails += ok("3 elements, floats",
+            contains(cout, "export const Vec3f CORNER_UP = Vec3f{0.0f, 1.0f, 0.0f}"));
+        fails += ok("2 elements, negative",
+            contains(cout, "export const Pair2 CORNER_SPAN = Pair2{- 5, 12}"));
+        // Elements are captured as source text, so an expression survives.
+        fails += ok("expression elements",
+            contains(cout, "CORNER_SHIFTED = Pair2{1 << 3, CORNER_FLAG}"));
+
+        // C99 designators map onto the structs module's `.{ name: value }`,
+        // which takes FIELD NAMES and so needs no field order -- the struct may
+        // not even be parsed yet when the macro is seen. Omitted fields
+        // zero-init, matching C's partial-initializer semantics, with no zero
+        // literal to synthesise and no aggregate field to refuse on.
+        fails += ok("designated initializer",
+            contains(cout, "CORNER_NAMED = .{r: 10, g: 20, b: 30, a: 40}"));
+        fails += ok("partial designated",
+            contains(cout, "CORNER_PARTIAL = .{hi: 7}"));
+        // ...and that form is a #literal handler, so the import must appear.
+        fails += ok("structs import emitted", contains(cout, "import structs;"));
+
+        // MIXED positional and designated has no clean mapping and must be
+        // refused rather than guessed at.
+        fails += ok("mixed initializer refused", !contains(cout, "CORNER_MIXED"));
+        fails += ok("u8 fields on Rgba4", contains(cout, "u8 r") && contains(cout, "u8 a"));
+
+        // numeric defines + private / function-like stripped
+        fails += ok("CORNER_FLAG", contains(cout, "CORNER_FLAG") && contains(cout, "0x10"));
+        fails += ok("CORNER_PI float", contains(cout, "CORNER_PI") && contains(cout, "3.14"));
+        fails += ok("_PRIVATE_MAX skipped", !contains(cout, "_PRIVATE_MAX"));
+        fails += ok("function-like MAX stripped", !contains(cout, "export const") || !contains(cout, " MAX "));
+        fails += ok("MAX not a const name", !contains(cout, "const int MAX") && !contains(cout, "const float MAX"));
+
+        // enums
+        fails += ok("MODE_A explicit", contains(cout, "export const int MODE_A = 1"));
+        fails += ok("MODE_B implicit after 1", contains(cout, "export const int MODE_B = 2"));
+        fails += ok("MODE_C explicit", contains(cout, "export const int MODE_C = 8"));
+        fails += ok("CornerStatus ST_OK", contains(cout, "ST_OK"));
+
+        // types / param name `code` / void*
+        fails += ok("corner_set present", contains(cout, "corner_set"));
+        fails += ok("param name code", contains(cout, "int code"));
+        fails += ok("void* → u8*", contains(cout, "u8* user") || contains(cout, "u8*"));
+        fails += ok("const char* → char*", contains(cout, "char* name") || contains(cout, "char*"));
+
+        // ignore_attrs MYAPI
+        fails += ok("MYAPI ignored fn", contains(cout, "corner_attr_fn"));
+        fails += ok("MYAPI not in output", !contains(cout, "MYAPI"));
+
+        // conditionals (FEATURE defined via opts.defines)
+        fails += ok("#ifdef FEATURE keep", contains(cout, "corner_feature_on"));
+        fails += ok("#ifdef FEATURE else drop", !contains(cout, "corner_feature_off"));
+        fails += ok("#if defined(FEATURE)", contains(cout, "corner_defined_on"));
+        fails += ok("#if defined(MISSING) drop", !contains(cout, "corner_defined_off"));
+        fails += ok("#ifndef MISSING keep", contains(cout, "corner_ifndef_keep"));
+
+        // unfiltered pub/dbg/lib present
+        fails += ok("pub_draw", contains(cout, "pub_draw"));
+        fails += ok("dbg_trace", contains(cout, "dbg_trace"));
+        fails += ok("lib_init", contains(cout, "lib_init"));
+
+        if (fails > 0) { print(cout); }
+    } else {
+        print(`corners.h error: {ctr.error}`);
+    }
+
+    // --- corners.h filters: allow / deny / prefix_strip ---
+    BindgenOptions fopts = BindgenOptions();
+    push(&fopts.headers, "scripts/bindgen/testdata/corners.h");
+    push(&fopts.include_paths, "scripts/bindgen/testdata");
+    push(&fopts.defines, "FEATURE");
+    push(&fopts.ignore_attrs, "MYAPI");
+    push(&fopts.allow_prefixes, "pub_");
+    push(&fopts.allow_prefixes, "lib_");
+    push(&fopts.deny_prefixes, "dbg_");
+    push(&fopts.prefix_strip, "lib_");
+    fopts.library = "corners";
+    Result<string, string> ftr = generate_bindings_text(fopts);
+    fails += ok("corners filter generate", ftr.tag == Result<string, string>::ok);
+    if (ftr.tag == Result<string, string>::ok) {
+        string fout = ftr.ok;
+        fails += ok("allow pub_draw", contains(fout, "pub_draw"));
+        fails += ok("deny dbg_trace", !contains(fout, "dbg_trace"));
+        fails += ok("strip lib_ → init", contains(fout, "init") && !contains(fout, "lib_init"));
+        fails += ok("disallow corner_set", !contains(fout, "corner_set"));
+        if (!contains(fout, "pub_draw")) { print(fout); }
+    } else {
+        print(`corners filter error: {ftr.error}`);
+    }
+
+    // --- min_gl PFN + loader ---
+    BindgenOptions gopts = BindgenOptions();
+    push(&gopts.headers, "scripts/bindgen/testdata/glad/min_gl.h");
+    gopts.loader_module_import = "gl_bindings";
+    Result<string, string> gtr = generate_bindings_text(gopts);
+    fails += ok("min_gl generate", gtr.tag == Result<string, string>::ok);
+    if (gtr.tag == Result<string, string>::ok) {
+        string gout = gtr.ok;
+        fails += ok("GLenum using", contains(gout, "using GLenum"));
+        fails += ok("GLenum after? (alias ok)", contains(gout, "GLenum"));
+        fails += ok("GL_TRIANGLES", contains(gout, "GL_TRIANGLES"));
+        fails += ok("GL_COLOR_BUFFER_BIT hex", contains(gout, "0x00004000") || contains(gout, "GL_COLOR_BUFFER_BIT"));
+        fails += ok("PFNGLCLEARPROC", contains(gout, "PFNGLCLEARPROC"));
+        fails += ok("PFN is function_ptr", contains(gout, "using PFNGLCLEARPROC = function_ptr"));
+        // `#define glClear glad_glClear` in the header renames the global, so
+        // the emitted name is the one a consumer writes -- and the prefixed
+        // spelling must be GONE, not merely accompanied.
+        fails += ok("glClear global", contains(gout, "glClear = null"));
+        fails += ok("glad_ prefix not emitted", !contains(gout, "glad_"));
+        fails += ok("APIENTRY noise gone", !contains(gout, "APIENTRY"));
+        if (!contains(gout, "PFNGLCLEARPROC")) { print(gout); }
+    } else {
+        print(`min_gl error: {gtr.error}`);
+    }
+
+    Result<string, string> ltr = generate_loader_text(gopts);
+    fails += ok("loader generate", ltr.tag == Result<string, string>::ok);
+    if (ltr.tag == Result<string, string>::ok) {
+        string lout = ltr.ok;
+        fails += ok("load_bindings", contains(lout, "load_bindings"));
+        fails += ok("get_proc glClear", contains(lout, `get_proc("glClear")`));
+        fails += ok("loader assigns the aliased name", contains(lout, "glClear = PFNGLCLEARPROC("));
+        fails += ok("no glad_ anywhere in loader", !contains(lout, "glad_"));
+        fails += ok("import gl_bindings", contains(lout, "import gl_bindings"));
+        fails += ok("null check", contains(lout, "ok = false"));
+        if (!contains(lout, "glClear")) { print(lout); }
+    } else {
+        print(`loader error: {ltr.error}`);
+    }
+
+    return fails;
+}

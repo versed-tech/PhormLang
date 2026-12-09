@@ -1,0 +1,21 @@
+// forward_decl_mod.phorm -- test-support module for forward_decl_selftest.phorm: a
+// cycle closed by a forward declaration, exported and used from another module. The
+// forward declaration itself is not exported (export goes on the definition), so the
+// importer sees ordinary types.
+
+struct FdNode;
+
+export struct FdEdge {
+    FdNode* to;
+    int weight;
+};
+
+export struct FdNode {
+    FdEdge out;
+    int id;
+};
+
+// a -> b -> a, weights 3 and 4: the walk from a crosses both edges.
+export function fd_cycle_weight(FdNode* a) -> int {
+    return a.out.weight + a.out.to.out.weight;
+}

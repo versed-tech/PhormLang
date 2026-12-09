@@ -1,0 +1,30 @@
+// loopback_server.phorm -- the webserver a networked selftest talks to: its routes
+// served on 127.0.0.1 from a thread of its own, on a port the OS picks (port 0),
+// so two runs on one machine never reach each other's server.
+import array;
+import webserver;
+import thread;
+
+// Starts the server and waits up to 5 seconds for it to listen. `*port` is the
+// port it took, or 0 when it did not come up (it is then shut down and joined).
+// The caller checks the thread's tag and the port, and ends the server with
+// request_shutdown() and join().
+export function serve_loopback(Route[] routes, int* port) -> Thread {
+    *port = 0;
+    // Taken outside the closure, which captures everything by value: the server
+    // stores the port through this pointer, into the caller's int.
+    int* bound_out = port;
+    Thread srv = spawn_thread(closure() -> void {
+        ServerConfig cfg;
+        cfg.port = 0;
+        cfg.bind_address = "127.0.0.1";
+        cfg.bound_port =@ bound_out;
+        serve(cfg, routes);
+    });
+    if (srv.tag != Thread::ok) { return srv; }
+    if (wait_for_bound_port(port, 5000) == 0) {
+        request_shutdown();
+        join(srv.ok);
+    }
+    return srv;
+}

@@ -1,0 +1,71 @@
+// Self-test: parallel accumulators (Ssa::ParallelAcc).
+//
+// At -O2 an unrolled integer reduction (+ ^ | & *) alternates between independent
+// accumulators, each starting at the operation's identity, combined on the loop's exit
+// edge. Every reduction below is checked against a value computed without a loop of the
+// same shape, at every length 0..40 (so every remainder of the unrolled loop, and loops
+// too short to enter it) and at 1000, in 32 and 64 bits, with a non-identity start so a
+// lost initial value shows. `r_running` reads the accumulator inside the loop and must
+// stay serial; it is checked the same way.
+import string;
+import testkit;
+
+#noinline function r_add32(int* a, i64 n) -> int { int s = 7; for 0..n : i { s += a[i]; } return s; }
+#noinline function r_add64(i64* a, i64 n) -> i64 { i64 s = 7; for 0..n : i { s += a[i]; } return s; }
+#noinline function r_xor64(i64* a, i64 n) -> i64 { i64 s = 5; for 0..n : i { s ^= a[i]; } return s; }
+#noinline function r_or64(i64* a, i64 n) -> i64 { i64 s = 0; for 0..n : i { s |= a[i]; } return s; }
+#noinline function r_and64(i64* a, i64 n) -> i64 { i64 s = i64(-1); for 0..n : i { s &= a[i]; } return s; }
+#noinline function r_mul32(int* a, i64 n) -> int { int s = 3; for 0..n : i { s *= a[i]; } return s; }
+// The running value is stored every iteration: a second reader, so one serial chain.
+#noinline function r_running(int* a, int* out, i64 n) -> int {
+    int s = 0;
+    for 0..n : i { s += a[i]; out[i] = s; }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    int wrong = 0;
+    i64 big = 1000;
+    int* a = alloc(size_t(big) * 4);
+    i64* b = alloc(size_t(big) * 8);
+    int* out = alloc(size_t(big) * 4);
+    for 0..big : i {
+        a[i] = int(i * 3 + 1);
+        b[i] = (i * 2654435761) ^ (i << 7);
+    }
+    for 0..42 : k {
+        i64 n = k <= 40 ? i64(k) : big;
+        int add32 = 7;
+        i64 add64 = 7;
+        i64 xr = 5;
+        i64 orr = 0;
+        i64 andr = i64(-1);
+        int mul = 3;
+        // The references: a while loop over a pointer, not a counted reduction of the
+        // same shape (the pass needs a header phi updated by one op per iteration).
+        i64 i = n;
+        while (i > 0) {
+            i -= 1;
+            add32 = add32 + a[i];
+            add64 = add64 + a[i];
+            xr = xr ^ b[i];
+            orr = orr | b[i];
+            andr = andr & b[i];
+            mul = mul * a[i];
+        }
+        i64* b64 = alloc(size_t(big) * 8);
+        for 0..big : j { b64[j] = a[j]; }
+        if (r_add32(a, n) != add32) { wrong += 1; print(`add32 n={n}`); }
+        if (r_add64(b64, n) != add64) { wrong += 1; print(`add64 n={n}`); }
+        if (r_xor64(b, n) != xr) { wrong += 1; print(`xor64 n={n}`); }
+        if (r_or64(b, n) != orr) { wrong += 1; print(`or64 n={n}`); }
+        if (r_and64(b, n) != andr) { wrong += 1; print(`and64 n={n}`); }
+        if (r_mul32(a, n) != mul) { wrong += 1; print(`mul32 n={n}`); }
+        if (r_running(a, out, n) != add32 - 7) { wrong += 1; print(`running n={n}`); }
+        free(b64);
+    }
+    fails += eq_i("reductions that differ from the reference", wrong, 0);
+    free(a); free(b); free(out);
+    return fails;
+}

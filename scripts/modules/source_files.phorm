@@ -1,0 +1,38 @@
+// source_files -- which of the repository's tracked files are its own source, for the tools that
+// read the tree as a whole (dup_detect, for one).
+import string;
+import array;
+import fs;
+
+// A tracked file the project wrote and maintains: C++ or Phorm under one of its directories, not
+// generated, not vendored and not test input.
+export function is_project_source(const string f) -> bool {
+    string[] dirs = ["inphorm/", "platphorm/", "objphorm/", "cophorm/", "transphorm/", "prephorm/",
+                     "stubphorm/", "conphorm/", "phorm/", "scripts/", "tools/", "bench/"];
+    string ext = extension(f);
+    if (ext != ".cpp" && ext != ".h" && ext != ".hpp" && ext != ".phorm") { return false; }
+    if (ends_with(f, ".gen.cpp")) { return false; }   // generated: its generator owns the text
+    // regex_native is frozen as the reference `regex` is measured against: `regex` is that
+    // engine minus its `#asm`, so the two match by design.
+    if (f == "scripts/modules/regex_native.phorm") { return false; }
+    if (f == "conphorm/catch.hpp") { return false; }   // vendored Catch2
+    if (find(f, "/testdata/") != NPOS) { return false; }   // a tool's or test's input, not its code
+    for dirs : d { if (starts_with(f, d)) { return true; } }
+    return false;
+}
+
+// A generated file says so in its first lines ("do not edit", "DO NOT HAND-EDIT"); its rows
+// repeat by construction and its generator is the code.
+export function is_generated(const string text) -> bool {
+    size_t line = 0;
+    size_t at = 0;
+    while (line < 5 && at < len(text)) {
+        size_t end = find(text, '\n', at);
+        if (end == NPOS) { end = len(text); }
+        const string l = to_lower(substr(text, at, end - at));
+        if (find(l, "do not edit") != NPOS || find(l, "do not hand-edit") != NPOS) { return true; }
+        at = end + 1;
+        ++line;
+    }
+    return false;
+}

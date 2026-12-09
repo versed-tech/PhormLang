@@ -1,0 +1,1041 @@
+// Elementwise exp and log over buffers -- bench tool input. math's kernels (table-driven,
+// vectorized) against the C libraries' (bench/kernels/cpp/math_fn.cpp).
+//
+// Each pass shifts its input by a pass-dependent step, so no compiler may treat the passes as
+// one. The checksum rounds every result of the last pass to 1/16: two libraries differ in a
+// last bit on a few inputs, and that must not read as a checksum mismatch -- a result within an
+// ulp of a sixteenth's half-way point is ~1e-10 likely per element.
+
+import math;
+import math_data;   // the tables and fits the #asm references read (exp_f64_asm)
+
+#inline function sixteenths(double v) -> i64 { return i64(floor(v * 16.0 + 0.5)); }
+
+// The *_asm kernels: math's exp and log over a buffer written by hand in AVX2 + FMA -- the
+// targets the compiled kernels are measured against. Each is the same algorithm bit for bit
+// (the reduction, the tables or none, the fit, the roundings), four doubles or eight floats a
+// vector. A vector with a lane the fast path does not cover (outside its window) ends the #asm
+// loop at it; the driver does that vector with math's function and resumes (libmvec's shape).
+// Constants are 32-byte rows of `c`, held in registers or read as memory operands; the tables'
+// addresses are qwords of `c` as well, so every loop has one signature.
+
+#inline function expc_row(u64* c, i64 row, u64 bits) -> void { for 0..i64(4) : l { c[row + l] = bits; } }
+
+// A table's address into qword q of `c`.
+#inline function table_at(u64* c, i64 q, const u8* table) -> void {
+    u8* slot = &c[q];
+    const u8** p = slot;
+    p[0] =@ table;
+}
+
+// A row of eight floats with bits `bits`.
+#inline function frow(u64* c, i64 row, u32 bits) -> void { expc_row(c, row, (u64(bits) << 32) | bits); }
+
+// The pass's shift d into row 0: four doubles, or eight floats.
+#inline function shift_row(u64* c, double d) -> void { expc_row(c, 0, bit_cast<u64>(d)); }
+#inline function shift_row(u64* c, float d) -> void { frow(c, 0, bit_cast<u32>(d)); }
+
+// y = f(x + d) for each of `iters` passes, d the pass's step: `run` over whole vectors, f for
+// a vector it stopped at and for the tail. A vector is 32 bytes of T.
+function<T> asm_passes(const T* x, T* y, int n, int iters, u64* c,
+                       function_ptr(const T*, T*, i64, i64, u64*) -> i64 run, function_ptr(T) -> T f) -> i64 {
+    const i64 lanes = i64(32 / sizeof<T>());
+    const i64 nv = i64(n) & ~(lanes - 1);
+    for 0..iters : t {
+        const T d = T(t) * T(0.0009765625);
+        shift_row(c, d);
+        i64 i = 0;
+        while (i < nv) {
+            i = run(x, y, i, nv, c);
+            if (i < nv) {
+                for 0..lanes : l { y[i + l] = f(x[i + l] + d); }
+                i += lanes;
+            }
+        }
+        for nv..i64(n) : k { y[k] = f(x[k] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+function exp_d(double v) -> double { return exp(v); }
+function exp_s(float v) -> float { return exp_free(v); }   // exp_f32_asm's form, the table-free one
+function log_d(double v) -> double { return log(v); }
+function log_s(float v) -> float { return log_free(v); }   // log_f32_asm's form, the table-free one
+
+const i64 EXPC_D = 0;          // the pass's shift d (written per pass)
+const i64 EXPC_NINV = 4;       // 128 / ln 2
+const i64 EXPC_SHIFT = 8;      // 1.5 * 2^52
+const i64 EXPC_WBASE = 12;     // the fast window's base: bits(z) - this = b - 983040
+const i64 EXPC_WMASK = 16;     // ~(2^17 - 1): bits(z) - WBASE inside the window iff these are clear
+const i64 EXPC_J = 20;         // 127
+const i64 EXPC_NHI = 24;       // -ln 2 / 128, hi
+const i64 EXPC_NLO = 28;       // -ln 2 / 128, lo
+const i64 EXPC_Q = 32;         // Q[3], Q[2], Q[1], Q[0], a row each
+const i64 EXPC_TAB = 48;       // SBITS's address, TAIL's
+export const i64 EXPC_SIZE = 52;
+
+export function exp_consts(u64* c) -> void {
+    table_at(c, EXPC_TAB, EXP_SBITS.begin());
+    table_at(c, EXPC_TAB + 1, EXP_TAIL.begin());
+    expc_row(c, EXPC_NINV, bit_cast<u64>(EXP_N_INV_LN2));
+    expc_row(c, EXPC_SHIFT, bit_cast<u64>(6755399441055744.0));
+    expc_row(c, EXPC_WBASE, u64(0x4337FFFFFFF00000) + u64(983040));
+    expc_row(c, EXPC_WMASK, ~(u64(131072) - 1));
+    expc_row(c, EXPC_J, 127);
+    expc_row(c, EXPC_NHI, bit_cast<u64>(-EXP_LN2_N_HI));
+    expc_row(c, EXPC_NLO, bit_cast<u64>(-EXP_LN2_N_LO));
+    for 0..i64(4) : q { expc_row(c, EXPC_Q + 4 * q, bit_cast<u64>(EXP_Q[3 - q])); }
+}
+
+// y[i] = exp(x[i] + d) for whole vectors from `i` while i < n4: where it stopped, n4 or the
+// start of the first vector with a rare lane.
+#noinline function exp4_run(const double* x, double* y, i64 i, i64 n4, u64* c) -> i64 {
+    i64 stop = 0;
+    #asm out(rax, stop), in(rsi, x), in(rdi, y), in(rdx, i), in(rcx, n4), in(r8, c),
+         clobber(r9, r10, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm10, xmm11, xmm12, xmm13,
+                 xmm14, xmm15)
+    {
+        MOV rax, rdx;
+        MOV r9, [r8 + 384];
+        MOV r10, [r8 + 392];
+        VBROADCASTSD ymm15, [r8 + 0];
+        VBROADCASTSD ymm14, [r8 + 32];
+        VBROADCASTSD ymm13, [r8 + 64];
+        VBROADCASTSD ymm12, [r8 + 96];
+        VBROADCASTSD ymm11, [r8 + 128];
+        VBROADCASTSD ymm10, [r8 + 160];
+        VPCMPEQD ymm8, ymm8, ymm8;
+        CMP rax, rcx;
+        JGE exp4_done;
+    exp4_loop:
+        VMOVUPD ymm0, [rsi + rax*8];
+        VADDPD ymm0, ymm0, ymm15;
+        VMOVAPD ymm1, ymm13;
+        VFMADD231PD ymm1, ymm0, ymm14;
+        VSUBPD ymm2, ymm1, ymm13;
+        VFMADD231PD ymm0, ymm2, [r8 + 192];
+        VFMADD231PD ymm0, ymm2, [r8 + 224];
+        VPSUBQ ymm2, ymm1, ymm12;
+        VPTEST ymm2, ymm11;
+        JNE exp4_done;
+        VPAND ymm3, ymm1, ymm10;
+        VPSLLQ ymm1, ymm1, 45;
+        VMOVDQA ymm4, ymm8;
+        VPXOR ymm5, ymm5, ymm5;
+        VGATHERQPD ymm5, [r9 + ymm3*8], ymm4;
+        VPADDQ ymm1, ymm5, ymm1;
+        VMOVDQA ymm4, ymm8;
+        VPXOR ymm6, ymm6, ymm6;
+        VGATHERQPD ymm6, [r10 + ymm3*8], ymm4;
+        VMOVUPD ymm7, [r8 + 256];
+        VFMADD213PD ymm7, ymm0, [r8 + 288];
+        VFMADD213PD ymm7, ymm0, [r8 + 320];
+        VFMADD213PD ymm7, ymm0, [r8 + 352];
+        VMULPD ymm4, ymm0, ymm0;
+        VFMADD213PD ymm7, ymm4, ymm0;
+        VADDPD ymm7, ymm7, ymm6;
+        VFMADD213PD ymm7, ymm1, ymm1;
+        VMOVUPD [rdi + rax*8], ymm7;
+        ADD rax, 4;
+        CMP rax, rcx;
+        JL exp4_loop;
+    exp4_done:
+        VZEROUPPER;
+    }
+    return stop;
+}
+
+export function exp_f64_asm(const double* x, double* y, int n, int iters) -> i64 {
+    u64<EXPC_SIZE> c;
+    exp_consts(c.begin());
+    return asm_passes(x, y, n, iters, c.begin(), exp4_run, exp_d);
+}
+
+// exp_f32_asm: math's exp_free, in float, eight lanes a vector, no table. Rows of eight floats.
+const i64 EXPFC_SHIFT = 4;      // 1.5 * 2^23
+const i64 EXPFC_INV = 8;        // 1 / ln 2
+const i64 EXPFC_WBASE = 12;     // the window's base: bits(z) - this below 128 iff k in [-64, 63]
+const i64 EXPFC_WMASK = 16;     // ~127
+const i64 EXPFC_ONE = 20;       // 1.0's bits: 2^k's are (bits(z) << 23) plus these
+const i64 EXPFC_NHI = 24;       // -ln 2, hi
+const i64 EXPFC_NLO = 28;       // -ln 2, lo
+const i64 EXPFC_Q = 32;         // Q[4] .. Q[0], a row each
+const i64 EXPFC_SIZE = 52;
+
+function expf_consts(u64* c) -> void {
+    frow(c, EXPFC_SHIFT, bit_cast<u32>(12582912.0f));
+    frow(c, EXPFC_INV, bit_cast<u32>(EXPF_INV_LN2));
+    frow(c, EXPFC_WBASE, 0x4B3FFFC0);
+    frow(c, EXPFC_WMASK, ~u32(127));
+    frow(c, EXPFC_ONE, 0x3F800000);
+    frow(c, EXPFC_NHI, bit_cast<u32>(-LN2F_HI));
+    frow(c, EXPFC_NLO, bit_cast<u32>(-LN2F_LO));
+    for 0..i64(5) : q { frow(c, EXPFC_Q + 4 * q, bit_cast<u32>(EXPF_Q[4 - q])); }
+}
+
+// y[i] = exp(x[i] + d) for whole vectors of eight from `i` while i < n8: where it stopped.
+#noinline function exp8f_run(const float* x, float* y, i64 i, i64 n8, u64* c) -> i64 {
+    i64 stop = 0;
+    #asm out(rax, stop), in(rsi, x), in(rdi, y), in(rdx, i), in(rcx, n8), in(r8, c),
+         clobber(xmm0, xmm1, xmm2, xmm4, xmm7, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15)
+    {
+        MOV rax, rdx;
+        VMOVUPS ymm15, [r8 + 0];
+        VMOVUPS ymm14, [r8 + 32];
+        VMOVUPS ymm13, [r8 + 64];
+        VMOVUPS ymm12, [r8 + 96];
+        VMOVUPS ymm11, [r8 + 128];
+        VMOVUPS ymm10, [r8 + 160];
+        CMP rax, rcx;
+        JGE exp8f_done;
+    exp8f_loop:
+        VMOVUPS ymm0, [rsi + rax*4];
+        VADDPS ymm0, ymm0, ymm15;
+        VMOVAPS ymm1, ymm14;
+        VFMADD231PS ymm1, ymm0, ymm13;
+        VSUBPS ymm2, ymm1, ymm14;
+        VFMADD231PS ymm0, ymm2, [r8 + 192];
+        VFMADD231PS ymm0, ymm2, [r8 + 224];
+        VPSUBD ymm2, ymm1, ymm12;
+        VPTEST ymm2, ymm11;
+        JNE exp8f_done;
+        VPSLLD ymm1, ymm1, 23;
+        VPADDD ymm1, ymm1, ymm10;
+        VMOVUPS ymm7, [r8 + 256];
+        VFMADD213PS ymm7, ymm0, [r8 + 288];
+        VFMADD213PS ymm7, ymm0, [r8 + 320];
+        VFMADD213PS ymm7, ymm0, [r8 + 352];
+        VFMADD213PS ymm7, ymm0, [r8 + 384];
+        VMULPS ymm4, ymm0, ymm0;
+        VFMADD213PS ymm7, ymm4, ymm0;
+        VFMADD213PS ymm7, ymm1, ymm1;
+        VMOVUPS [rdi + rax*4], ymm7;
+        ADD rax, 8;
+        CMP rax, rcx;
+        JL exp8f_loop;
+    exp8f_done:
+        VZEROUPPER;
+    }
+    return stop;
+}
+
+export function exp_f32_asm(const float* x, float* y, int n, int iters) -> i64 {
+    u64<EXPFC_SIZE> c;
+    expf_consts(c.begin());
+    return asm_passes(x, y, n, iters, c.begin(), exp8f_run, exp_s);
+}
+
+// exp_f32_t8_asm: math's exp_t8, in float on its 8-entry tables, each read with one vpermd
+// from memory. Rows of eight floats, the two tables' addresses after them.
+const i64 EXPF8C_SHIFT = 4;     // 1.5 * 2^23
+const i64 EXPF8C_INV = 8;       // 8 / ln 2
+const i64 EXPF8C_WBASE = 12;    // the window's base: bits(z) - this below 1024 iff k in [-512, 511]
+const i64 EXPF8C_WMASK = 16;    // ~1023
+const i64 EXPF8C_NHI = 20;      // -ln 2 / 8, hi
+const i64 EXPF8C_NLO = 24;      // -ln 2 / 8, lo
+const i64 EXPF8C_Q = 28;        // Q[2] .. Q[0], a row each
+const i64 EXPF8C_TAB = 40;      // EXPF8_SBITS's address, EXPF8_TAIL's
+const i64 EXPF8C_SIZE = 44;
+
+function expf8_consts(u64* c) -> void {
+    frow(c, EXPF8C_SHIFT, bit_cast<u32>(12582912.0f));
+    frow(c, EXPF8C_INV, bit_cast<u32>(EXPF8_INV_LN2));
+    frow(c, EXPF8C_WBASE, 0x4B3FFE00);
+    frow(c, EXPF8C_WMASK, ~u32(1023));
+    frow(c, EXPF8C_NHI, bit_cast<u32>(-LN2F8_HI));
+    frow(c, EXPF8C_NLO, bit_cast<u32>(-LN2F8_LO));
+    for 0..i64(3) : q { frow(c, EXPF8C_Q + 4 * q, bit_cast<u32>(EXPF8_Q[2 - q])); }
+    table_at(c, EXPF8C_TAB, EXPF8_SBITS.begin());
+    table_at(c, EXPF8C_TAB + 1, EXPF8_TAIL.begin());
+}
+
+#noinline function exp8f_t8_run(const float* x, float* y, i64 i, i64 n8, u64* c) -> i64 {
+    i64 stop = 0;
+    #asm out(rax, stop), in(rsi, x), in(rdi, y), in(rdx, i), in(rcx, n8), in(r8, c),
+         clobber(r9, r10, xmm0, xmm1, xmm2, xmm3, xmm4, xmm7, xmm11, xmm12, xmm13, xmm14, xmm15)
+    {
+        MOV rax, rdx;
+        MOV r9, [r8 + 320];
+        MOV r10, [r8 + 328];
+        VMOVUPS ymm15, [r8 + 0];
+        VMOVUPS ymm14, [r8 + 32];
+        VMOVUPS ymm13, [r8 + 64];
+        VMOVUPS ymm12, [r8 + 96];
+        VMOVUPS ymm11, [r8 + 128];
+        CMP rax, rcx;
+        JGE exp8t_done;
+    exp8t_loop:
+        VMOVUPS ymm0, [rsi + rax*4];
+        VADDPS ymm0, ymm0, ymm15;
+        VMOVAPS ymm1, ymm14;
+        VFMADD231PS ymm1, ymm0, ymm13;
+        VSUBPS ymm2, ymm1, ymm14;
+        VFMADD231PS ymm0, ymm2, [r8 + 160];
+        VFMADD231PS ymm0, ymm2, [r8 + 192];
+        VPSUBD ymm2, ymm1, ymm12;
+        VPTEST ymm2, ymm11;
+        JNE exp8t_done;
+        VPERMD ymm3, ymm1, [r9 + 0];
+        VPSLLD ymm4, ymm1, 20;
+        VPADDD ymm3, ymm3, ymm4;
+        VPERMD ymm4, ymm1, [r10 + 0];
+        VADDPS ymm4, ymm4, ymm0;
+        VMOVUPS ymm7, [r8 + 224];
+        VFMADD213PS ymm7, ymm0, [r8 + 256];
+        VFMADD213PS ymm7, ymm0, [r8 + 288];
+        VMULPS ymm2, ymm0, ymm0;
+        VFMADD213PS ymm7, ymm2, ymm4;
+        VFMADD213PS ymm7, ymm3, ymm3;
+        VMOVUPS [rdi + rax*4], ymm7;
+        ADD rax, 8;
+        CMP rax, rcx;
+        JL exp8t_loop;
+    exp8t_done:
+        VZEROUPPER;
+    }
+    return stop;
+}
+
+function exp_t8_s(float v) -> float { return exp_t8(v); }
+
+export function exp_f32_t8_asm(const float* x, float* y, int n, int iters) -> i64 {
+    u64<EXPF8C_SIZE> c;
+    expf8_consts(c.begin());
+    return asm_passes(x, y, n, iters, c.begin(), exp8f_t8_run, exp_t8_s);
+}
+
+// log_f64_asm: math's log the same way, against log_f64. A lane that is not a positive normal
+// double ends the loop. Constants are rows of `c`, as for exp.
+const i64 LOGC_D = 0;          // the pass's shift d (written per pass)
+const i64 LOGC_WBASE = 4;      // the fast window's base, 2^61: u - this below 2^62 iff x is inside it
+const i64 LOGC_WMASK = 8;      // ~(2^62 - 1): u - WBASE inside the window iff these are clear
+const i64 LOGC_OFF = 12;       // the reduction's offset
+const i64 LOGC_I = 16;         // 127
+const i64 LOGC_TOP = 20;       // the top 12 bits
+const i64 LOGC_KX = 24;        // (t >> 52) ^ this is ((t >> 52) ^ 0x800) | 0x433...: k's double plus a shifter
+const i64 LOGC_KS = 28;        // that shifter, 2^52 + 2^11
+const i64 LOGC_M1 = 32;        // -1
+const i64 LOGC_LN2HI = 36;
+const i64 LOGC_LN2LO = 40;
+const i64 LOGC_MHALF = 44;     // -1/2
+const i64 LOGC_P = 48;         // P[4] .. P[0], a row each
+const i64 LOGC_TAB = 68;       // INVC's address, LOGC's
+const i64 LOGC_SIZE = 72;
+
+function log_consts(u64* c) -> void {
+    table_at(c, LOGC_TAB, LOG_INVC.begin());
+    table_at(c, LOGC_TAB + 1, LOG_LOGC.begin());
+    expc_row(c, LOGC_WBASE, 0x2000000000000000);
+    expc_row(c, LOGC_WMASK, 0xC000000000000000);
+    expc_row(c, LOGC_OFF, 0x3FE6900900000000);
+    expc_row(c, LOGC_I, 127);
+    expc_row(c, LOGC_TOP, 0xFFF0000000000000);
+    expc_row(c, LOGC_KX, 0x4330000000000800);
+    expc_row(c, LOGC_KS, bit_cast<u64>(4503599627372544.0));
+    expc_row(c, LOGC_M1, bit_cast<u64>(-1.0));
+    expc_row(c, LOGC_LN2HI, bit_cast<u64>(LOG_LN2_HI));
+    expc_row(c, LOGC_LN2LO, bit_cast<u64>(LOG_LN2_LO));
+    expc_row(c, LOGC_MHALF, bit_cast<u64>(-0.5));
+    for 0..i64(5) : q { expc_row(c, LOGC_P + 4 * q, bit_cast<u64>(LOG_P[4 - q])); }
+}
+
+// y[i] = log(x[i] + d) for whole vectors from `i` while i < n4: where it stopped, n4 or the
+// start of the first vector with a rare lane.
+#noinline function log4_run(const double* x, double* y, i64 i, i64 n4, u64* c) -> i64 {
+    i64 stop = 0;
+    #asm out(rax, stop), in(rsi, x), in(rdi, y), in(rdx, i), in(rcx, n4), in(r8, c),
+         clobber(r9, r10, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11,
+                 xmm13, xmm14, xmm15)
+    {
+        MOV rax, rdx;
+        MOV r9, [r8 + 544];
+        MOV r10, [r8 + 552];
+        VBROADCASTSD ymm15, [r8 + 0];
+        VBROADCASTSD ymm14, [r8 + 32];
+        VBROADCASTSD ymm13, [r8 + 64];
+        VBROADCASTSD ymm11, [r8 + 96];
+        VBROADCASTSD ymm10, [r8 + 128];
+        VBROADCASTSD ymm9, [r8 + 160];
+        VPCMPEQD ymm8, ymm8, ymm8;
+        CMP rax, rcx;
+        JGE log4_done;
+    log4_loop:
+        VMOVUPD ymm0, [rsi + rax*8];
+        VADDPD ymm0, ymm0, ymm15;
+        VPSUBQ ymm1, ymm0, ymm14;
+        VPTEST ymm1, ymm13;
+        JNE log4_done;
+        VPSUBQ ymm1, ymm0, ymm11;
+        VPSRLQ ymm2, ymm1, 45;
+        VPAND ymm2, ymm2, ymm10;
+        VPAND ymm3, ymm1, ymm9;
+        VPSUBQ ymm3, ymm0, ymm3;
+        VPSRLQ ymm1, ymm1, 52;
+        VPXOR ymm1, ymm1, [r8 + 192];
+        VSUBPD ymm1, ymm1, [r8 + 224];
+        VMOVDQA ymm7, ymm8;
+        VPXOR ymm4, ymm4, ymm4;
+        VGATHERQPD ymm4, [r9 + ymm2*8], ymm7;
+        VMOVDQA ymm7, ymm8;
+        VPXOR ymm5, ymm5, ymm5;
+        VGATHERQPD ymm5, [r10 + ymm2*8], ymm7;
+        VFMADD213PD ymm4, ymm3, [r8 + 256];
+        VMULPD ymm3, ymm1, [r8 + 288];
+        VADDPD ymm7, ymm3, ymm5;
+        VSUBPD ymm3, ymm3, ymm7;
+        VADDPD ymm3, ymm3, ymm5;
+        VADDPD ymm5, ymm7, ymm4;
+        VSUBPD ymm7, ymm7, ymm5;
+        VADDPD ymm7, ymm7, ymm4;
+        VADDPD ymm3, ymm3, ymm7;
+        VFMADD132PD ymm1, ymm3, [r8 + 320];
+        VMOVUPD ymm6, [r8 + 384];
+        VFMADD213PD ymm6, ymm4, [r8 + 416];
+        VFMADD213PD ymm6, ymm4, [r8 + 448];
+        VFMADD213PD ymm6, ymm4, [r8 + 480];
+        VFMADD213PD ymm6, ymm4, [r8 + 512];
+        VFMADD213PD ymm6, ymm4, [r8 + 352];
+        VMULPD ymm7, ymm4, ymm4;
+        VMULPD ymm7, ymm7, ymm6;
+        VADDPD ymm1, ymm1, ymm7;
+        VADDPD ymm5, ymm5, ymm1;
+        VMOVUPD [rdi + rax*8], ymm5;
+        ADD rax, 4;
+        CMP rax, rcx;
+        JL log4_loop;
+    log4_done:
+        VZEROUPPER;
+    }
+    return stop;
+}
+
+export function log_f64_asm(const double* x, double* y, int n, int iters) -> i64 {
+    u64<LOGC_SIZE> c;
+    log_consts(c.begin());
+    return asm_passes(x, y, n, iters, c.begin(), log4_run, log_d);
+}
+
+// log_f32_asm: math's log_free, in float, eight lanes a vector, no table. Rows of eight floats.
+const i64 LOGFC_WBASE = 4;      // the window's base, 2^29: u - this below 2^30 iff x is inside it
+const i64 LOGFC_WMASK = 8;      // ~(2^30 - 1)
+const i64 LOGFC_OFF = 12;       // the float nearest sqrt 1/2
+const i64 LOGFC_KX = 16;        // (t >> 23) ^ this is k's float plus a shifter
+const i64 LOGFC_NKS = 20;       // minus that shifter, 2^23 + 2^8
+const i64 LOGFC_TOP = 24;       // the top 9 bits
+const i64 LOGFC_M1 = 28;        // -1
+const i64 LOGFC_MHALF = 32;     // -1/2
+const i64 LOGFC_LO = 36;        // ln 2, lo
+const i64 LOGFC_HI = 40;        // ln 2, hi
+const i64 LOGFC_P = 44;         // P[7] .. P[0], a row each
+const i64 LOGFC_SIZE = 76;
+
+// The rows every f32 log reference shares, its reduction's offset `off`.
+function logf_rows(u64* c, u32 off) -> void {
+    frow(c, LOGFC_WBASE, 0x20000000);
+    frow(c, LOGFC_WMASK, 0xC0000000);
+    frow(c, LOGFC_OFF, off);
+    frow(c, LOGFC_KX, 0x4B000100);
+    frow(c, LOGFC_NKS, bit_cast<u32>(-8388864.0f));
+    frow(c, LOGFC_TOP, 0xFF800000);
+    frow(c, LOGFC_M1, bit_cast<u32>(-1.0f));
+    frow(c, LOGFC_MHALF, bit_cast<u32>(-0.5f));
+    frow(c, LOGFC_LO, bit_cast<u32>(LN2F_LO));
+    frow(c, LOGFC_HI, bit_cast<u32>(LN2F_HI));
+}
+
+function logf_consts(u64* c) -> void {
+    logf_rows(c, 0x3F3504F3);
+    for 0..i64(8) : q { frow(c, LOGFC_P + 4 * q, bit_cast<u32>(LOGF_P[7 - q])); }
+}
+
+// y[i] = log(x[i] + d) for whole vectors of eight from `i` while i < n8: where it stopped.
+#noinline function log8f_run(const float* x, float* y, i64 i, i64 n8, u64* c) -> i64 {
+    i64 stop = 0;
+    #asm out(rax, stop), in(rsi, x), in(rdi, y), in(rdx, i), in(rcx, n8), in(r8, c),
+         clobber(xmm0, xmm1, xmm2, xmm3, xmm6, xmm7, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15)
+    {
+        MOV rax, rdx;
+        VMOVUPS ymm15, [r8 + 0];
+        VMOVUPS ymm14, [r8 + 32];
+        VMOVUPS ymm13, [r8 + 64];
+        VMOVUPS ymm12, [r8 + 96];
+        VMOVUPS ymm11, [r8 + 128];
+        VMOVUPS ymm10, [r8 + 160];
+        VMOVUPS ymm9, [r8 + 192];
+        CMP rax, rcx;
+        JGE log8f_done;
+    log8f_loop:
+        VMOVUPS ymm0, [rsi + rax*4];
+        VADDPS ymm0, ymm0, ymm15;
+        VPSUBD ymm1, ymm0, ymm14;
+        VPTEST ymm1, ymm13;
+        JNE log8f_done;
+        VPSUBD ymm1, ymm0, ymm12;
+        VPSRLD ymm2, ymm1, 23;
+        VPXOR ymm2, ymm2, ymm11;
+        VADDPS ymm2, ymm2, ymm10;
+        VPAND ymm3, ymm1, ymm9;
+        VPSUBD ymm3, ymm0, ymm3;
+        VADDPS ymm3, ymm3, [r8 + 224];
+        VMOVUPS ymm6, [r8 + 352];
+        VFMADD213PS ymm6, ymm3, [r8 + 384];
+        VFMADD213PS ymm6, ymm3, [r8 + 416];
+        VFMADD213PS ymm6, ymm3, [r8 + 448];
+        VFMADD213PS ymm6, ymm3, [r8 + 480];
+        VFMADD213PS ymm6, ymm3, [r8 + 512];
+        VFMADD213PS ymm6, ymm3, [r8 + 544];
+        VFMADD213PS ymm6, ymm3, [r8 + 576];
+        VFMADD213PS ymm6, ymm3, [r8 + 256];
+        VMULPS ymm7, ymm3, ymm3;
+        VFMADD213PS ymm6, ymm7, ymm3;
+        VFMADD231PS ymm6, ymm2, [r8 + 288];
+        VFMADD231PS ymm6, ymm2, [r8 + 320];
+        VMOVUPS [rdi + rax*4], ymm6;
+        ADD rax, 8;
+        CMP rax, rcx;
+        JL log8f_loop;
+    log8f_done:
+        VZEROUPPER;
+    }
+    return stop;
+}
+
+export function log_f32_asm(const float* x, float* y, int n, int iters) -> i64 {
+    u64<LOGFC_SIZE> c;
+    logf_consts(c.begin());
+    return asm_passes(x, y, n, iters, c.begin(), log8f_run, log_s);
+}
+
+// log_f32_t8_asm: math's log_t8, in float on its 8-entry tables, each read with one vpermd
+// from memory. log_f32_asm's rows, with log_t8's offset and P, and the tables' addresses.
+const i64 LOGF8C_P = 44;        // P[3] .. P[0], a row each
+const i64 LOGF8C_TAB = 60;      // LOGF8_INVC's address, LOGF8_LOGC's
+const i64 LOGF8C_SIZE = 64;
+
+function logf8_consts(u64* c) -> void {
+    logf_rows(c, 0x3F380000);
+    for 0..i64(4) : q { frow(c, LOGF8C_P + 4 * q, bit_cast<u32>(LOGF8_P[3 - q])); }
+    table_at(c, LOGF8C_TAB, LOGF8_INVC.begin());
+    table_at(c, LOGF8C_TAB + 1, LOGF8_LOGC.begin());
+}
+
+#noinline function log8f_t8_run(const float* x, float* y, i64 i, i64 n8, u64* c) -> i64 {
+    i64 stop = 0;
+    #asm out(rax, stop), in(rsi, x), in(rdi, y), in(rdx, i), in(rcx, n8), in(r8, c),
+         clobber(r9, r10, xmm0, xmm1, xmm2, xmm3, xmm4, xmm6, xmm7, xmm9, xmm10, xmm11, xmm12, xmm13,
+                 xmm14, xmm15)
+    {
+        MOV rax, rdx;
+        MOV r9, [r8 + 480];
+        MOV r10, [r8 + 488];
+        VMOVUPS ymm15, [r8 + 0];
+        VMOVUPS ymm14, [r8 + 32];
+        VMOVUPS ymm13, [r8 + 64];
+        VMOVUPS ymm12, [r8 + 96];
+        VMOVUPS ymm11, [r8 + 128];
+        VMOVUPS ymm10, [r8 + 160];
+        VMOVUPS ymm9, [r8 + 192];
+        CMP rax, rcx;
+        JGE log8t_done;
+    log8t_loop:
+        VMOVUPS ymm0, [rsi + rax*4];
+        VADDPS ymm0, ymm0, ymm15;
+        VPSUBD ymm1, ymm0, ymm14;
+        VPTEST ymm1, ymm13;
+        JNE log8t_done;
+        VPSUBD ymm1, ymm0, ymm12;
+        VPSRLD ymm2, ymm1, 23;
+        VPXOR ymm2, ymm2, ymm11;
+        VADDPS ymm2, ymm2, ymm10;
+        VPAND ymm3, ymm1, ymm9;
+        VPSUBD ymm3, ymm0, ymm3;
+        VPSRLD ymm1, ymm1, 20;
+        VPERMD ymm4, ymm1, [r9 + 0];
+        VFMADD213PS ymm3, ymm4, [r8 + 224];
+        VMOVUPS ymm6, [r8 + 352];
+        VFMADD213PS ymm6, ymm3, [r8 + 384];
+        VFMADD213PS ymm6, ymm3, [r8 + 416];
+        VFMADD213PS ymm6, ymm3, [r8 + 448];
+        VFMADD213PS ymm6, ymm3, [r8 + 256];
+        VMULPS ymm7, ymm3, ymm3;
+        VFMADD213PS ymm6, ymm7, ymm3;
+        VFMADD231PS ymm6, ymm2, [r8 + 288];
+        VPERMD ymm4, ymm1, [r10 + 0];
+        VADDPS ymm6, ymm4, ymm6;
+        VFMADD231PS ymm6, ymm2, [r8 + 320];
+        VMOVUPS [rdi + rax*4], ymm6;
+        ADD rax, 8;
+        CMP rax, rcx;
+        JL log8t_loop;
+    log8t_done:
+        VZEROUPPER;
+    }
+    return stop;
+}
+
+function log_t8_s(float v) -> float { return log_t8(v); }
+
+export function log_f32_t8_asm(const float* x, float* y, int n, int iters) -> i64 {
+    u64<LOGF8C_SIZE> c;
+    logf8_consts(c.begin());
+    return asm_passes(x, y, n, iters, c.begin(), log8f_t8_run, log_t8_s);
+}
+
+// sin_f64_asm / cos_f64_asm: math's sin and cos the same way, against sin_f64 / cos_f64 -- the
+// reduction on pi/128 (trig_reduce_128), sin_k_add on k + OFFI and k + OFFJ mod 256 (sin 0 and 64,
+// cos 64 and 128), four gathers. A lane past the medium reduction (trig_huge) ends the loop; sin's
+// tiny lanes (x itself) are a blend, by a threshold cos sets to 0 so that it never picks.
+const i64 TRIGC_D = 0;         // the pass's shift d (written per pass)
+const i64 TRIGC_INV = 4;       // 64 / (pi/2)
+const i64 TRIGC_SHIFT = 8;     // 1.5 * 2^52
+const i64 TRIGC_P1 = 12;       // pi/128 as p1 + p2 + p3
+const i64 TRIGC_P2 = 16;
+const i64 TRIGC_P3 = 20;
+const i64 TRIGC_ABS = 24;      // ~sign
+const i64 TRIGC_HUGE = 28;     // |x|'s bits past this: trig_huge
+const i64 TRIGC_TINY = 32;     // |x|'s bits below this: x itself (sin), 0 (cos)
+const i64 TRIGC_OFFI = 36;     // the two table offsets
+const i64 TRIGC_OFFJ = 40;
+const i64 TRIGC_IDX = 44;      // 255
+const i64 TRIGC_S = 48;        // SIN_T7, SIN_T5, SIN_T3, a row each
+const i64 TRIGC_C = 60;        // COS_T8, COS_T6, COS_T4
+const i64 TRIGC_MHALF = 72;    // -1/2
+const i64 TRIGC_ONE = 76;
+const i64 TRIGC_TAB = 80;      // SIN_K_HI's address, SIN_K_LO's
+const i64 TRIGC_SIZE = 82;
+
+function trig_consts(u64* c, u64 offi, u64 tiny) -> void {
+    table_at(c, TRIGC_TAB, SIN_K_HI.begin());
+    table_at(c, TRIGC_TAB + 1, SIN_K_LO.begin());
+    expc_row(c, TRIGC_INV, bit_cast<u64>(TRIG_INV_PIO2 * 64.0));
+    expc_row(c, TRIGC_SHIFT, bit_cast<u64>(6755399441055744.0));
+    expc_row(c, TRIGC_P1, bit_cast<u64>(PIO2_1 * 0.015625));
+    expc_row(c, TRIGC_P2, bit_cast<u64>(PIO2_2 * 0.015625));
+    expc_row(c, TRIGC_P3, bit_cast<u64>(PIO2_3 * 0.015625));
+    expc_row(c, TRIGC_ABS, 0x7FFFFFFFFFFFFFFF);
+    expc_row(c, TRIGC_HUGE, u64(0x4130000000000000) - 1);
+    expc_row(c, TRIGC_TINY, tiny);
+    expc_row(c, TRIGC_OFFI, offi);
+    expc_row(c, TRIGC_OFFJ, offi + 64);
+    expc_row(c, TRIGC_IDX, 255);
+    expc_row(c, TRIGC_S, bit_cast<u64>(SIN_T7));
+    expc_row(c, TRIGC_S + 4, bit_cast<u64>(SIN_T5));
+    expc_row(c, TRIGC_S + 8, bit_cast<u64>(SIN_T3));
+    expc_row(c, TRIGC_C, bit_cast<u64>(COS_T8));
+    expc_row(c, TRIGC_C + 4, bit_cast<u64>(COS_T6));
+    expc_row(c, TRIGC_C + 8, bit_cast<u64>(COS_T4));
+    expc_row(c, TRIGC_MHALF, bit_cast<u64>(-0.5));
+    expc_row(c, TRIGC_ONE, bit_cast<u64>(1.0));
+}
+
+// y[i] = sin or cos (x[i] + d), by c's offsets, for whole vectors from `i` while i < n4: where it
+// stopped, n4 or the start of the first vector with a huge lane. Each step is sin_k_add's
+// operation for operation (-(a + b) for -a - b, the same in every rounding).
+#noinline function trig4_run(const double* x, double* y, i64 i, i64 n4, u64* c) -> i64 {
+    i64 stop = 0;
+    #asm out(rax, stop), in(rsi, x), in(rdi, y), in(rdx, i), in(rcx, n4), in(r8, c),
+         clobber(r9, r10, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12,
+                 xmm13, xmm14, xmm15)
+    {
+        MOV rax, rdx;
+        MOV r9, [r8 + 640];
+        MOV r10, [r8 + 648];
+        VBROADCASTSD ymm15, [r8 + 0];
+        VBROADCASTSD ymm14, [r8 + 32];
+        VBROADCASTSD ymm13, [r8 + 64];
+        VBROADCASTSD ymm12, [r8 + 192];
+        VBROADCASTSD ymm11, [r8 + 224];
+        VBROADCASTSD ymm10, [r8 + 352];
+        VPCMPEQD ymm9, ymm9, ymm9;
+        CMP rax, rcx;
+        JGE trig4_done;
+    trig4_loop:
+        VMOVUPD ymm0, [rsi + rax*8];
+        VADDPD ymm0, ymm0, ymm15;
+        VANDPD ymm1, ymm0, ymm12;
+        VPCMPGTQ ymm2, ymm1, ymm11;
+        VPTEST ymm2, ymm2;
+        JNE trig4_done;
+        VMOVAPD ymm2, ymm13;
+        VFMADD231PD ymm2, ymm0, ymm14;
+        VSUBPD ymm3, ymm2, ymm13;
+        VMOVAPD ymm4, ymm0;
+        VFNMADD231PD ymm4, ymm3, [r8 + 96];
+        VMULPD ymm5, ymm3, [r8 + 128];
+        VMOVAPD ymm6, ymm5;
+        VFMSUB231PD ymm6, ymm3, [r8 + 128];
+        VSUBPD ymm7, ymm4, ymm5;
+        VSUBPD ymm8, ymm7, ymm4;
+        VSUBPD ymm1, ymm7, ymm8;
+        VSUBPD ymm1, ymm4, ymm1;
+        VADDPD ymm4, ymm5, ymm8;
+        VSUBPD ymm1, ymm1, ymm4;
+        VFMADD231PD ymm6, ymm3, [r8 + 160];
+        VSUBPD ymm1, ymm1, ymm6;
+        VPADDQ ymm3, ymm2, [r8 + 288];
+        VPAND ymm3, ymm3, ymm10;
+        VPADDQ ymm2, ymm2, [r8 + 320];
+        VPAND ymm2, ymm2, ymm10;
+        VMULPD ymm4, ymm7, ymm7;
+        VMOVUPD ymm5, [r8 + 384];
+        VFMADD213PD ymm5, ymm4, [r8 + 416];
+        VFMADD213PD ymm5, ymm4, [r8 + 448];
+        VMOVUPD ymm6, [r8 + 576];
+        VFMADD213PD ymm6, ymm4, [r8 + 608];
+        VMULPD ymm6, ymm6, ymm1;
+        VMULPD ymm8, ymm7, ymm4;
+        VFMADD231PD ymm6, ymm8, ymm5;
+        VMOVUPD ymm5, [r8 + 480];
+        VFMADD213PD ymm5, ymm4, [r8 + 512];
+        VFMADD213PD ymm5, ymm4, [r8 + 544];
+        VMULPD ymm8, ymm7, ymm1;
+        VFMSUB231PD ymm8, ymm4, [r8 + 576];
+        VMULPD ymm4, ymm4, ymm4;
+        VFMADD231PD ymm8, ymm4, ymm5;
+        VMOVDQA ymm4, ymm9;
+        VPXOR ymm1, ymm1, ymm1;
+        VGATHERQPD ymm1, [r10 + ymm2*8], ymm4;
+        VMOVDQA ymm4, ymm9;
+        VPXOR ymm5, ymm5, ymm5;
+        VGATHERQPD ymm5, [r10 + ymm3*8], ymm4;
+        VFMADD231PD ymm5, ymm1, ymm7;
+        VMOVDQA ymm4, ymm9;
+        VPXOR ymm1, ymm1, ymm1;
+        VGATHERQPD ymm1, [r9 + ymm2*8], ymm4;
+        VFMADD231PD ymm5, ymm1, ymm6;
+        VMOVDQA ymm4, ymm9;
+        VPXOR ymm6, ymm6, ymm6;
+        VGATHERQPD ymm6, [r9 + ymm3*8], ymm4;
+        VFMADD231PD ymm5, ymm6, ymm8;
+        VMULPD ymm2, ymm1, ymm7;
+        VMOVAPD ymm3, ymm2;
+        VFMSUB231PD ymm3, ymm1, ymm7;
+        VADDPD ymm5, ymm5, ymm3;
+        VADDPD ymm1, ymm6, ymm2;
+        VSUBPD ymm6, ymm6, ymm1;
+        VADDPD ymm6, ymm6, ymm2;
+        VADDPD ymm6, ymm6, ymm5;
+        VADDPD ymm1, ymm1, ymm6;
+        VANDPD ymm2, ymm0, ymm12;
+        VMOVUPD ymm3, [r8 + 256];
+        VPCMPGTQ ymm3, ymm3, ymm2;
+        VBLENDVPD ymm1, ymm1, ymm0, ymm3;
+        VMOVUPD [rdi + rax*8], ymm1;
+        ADD rax, 4;
+        CMP rax, rcx;
+        JL trig4_loop;
+    trig4_done:
+        VZEROUPPER;
+    }
+    return stop;
+}
+
+function sin_d(double v) -> double { return sin(v); }
+function cos_d(double v) -> double { return cos(v); }
+
+export function sin_f64_asm(const double* x, double* y, int n, int iters) -> i64 {
+    u64<TRIGC_SIZE> c;
+    trig_consts(c.begin(), 0, 0x3E50000000000000);
+    return asm_passes(x, y, n, iters, c.begin(), trig4_run, sin_d);
+}
+export function cos_f64_asm(const double* x, double* y, int n, int iters) -> i64 {
+    u64<TRIGC_SIZE> c;
+    trig_consts(c.begin(), 64, 0);
+    return asm_passes(x, y, n, iters, c.begin(), trig4_run, cos_d);
+}
+
+export function exp_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const double d = double(t) * 0.0009765625;
+        for 0..n : i { y[i] = exp(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function exp_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = exp(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function log_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const double d = double(t) * 0.0009765625;
+        for 0..n : i { y[i] = log(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+// The CRT replacements, each against the C library's function in
+// its C++ twin (math_fn.cpp), the same inputs bit for bit: x in [-10, 10) (asin / acos a tenth
+// of it, inside [-1, 1]), the log inputs for log10 and pow's base, x / 3.33 for pow's exponent,
+// and atan2's second argument 1.5 - x / 10 (both signs of both).
+function fn_checksum(const double* y, int n) -> i64 {
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+export function sin_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = sin(x[i] + d); } }
+    return fn_checksum(y, n);
+}
+export function cos_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = cos(x[i] + d); } }
+    return fn_checksum(y, n);
+}
+export function tan_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = tan(x[i] + d); } }
+    return fn_checksum(y, n);
+}
+export function atan_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = atan(x[i] + d); } }
+    return fn_checksum(y, n);
+}
+export function asin_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = asin((x[i] + d) * 0.0995); } }
+    return fn_checksum(y, n);
+}
+export function acos_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = acos((x[i] + d) * 0.0995); } }
+    return fn_checksum(y, n);
+}
+export function atan2_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const double d = double(t) * 0.0009765625;
+        for 0..n : i { y[i] = atan2(x[i] + d, 1.5 - x[i] * 0.1); }
+    }
+    return fn_checksum(y, n);
+}
+export function sinh_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = sinh(x[i] + d); } }
+    return fn_checksum(y, n);
+}
+export function cosh_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = cosh(x[i] + d); } }
+    return fn_checksum(y, n);
+}
+export function tanh_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = tanh(x[i] + d); } }
+    return fn_checksum(y, n);
+}
+export function expm1_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = expm1(x[i] + d); } }
+    return fn_checksum(y, n);
+}
+// log1p on (-0.9, 0.92): softplus's range, both sides of log's buckets beside 1.
+export function log1p_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = log1p((x[i] + d) * 0.09); } }
+    return fn_checksum(y, n);
+}
+// erf on [-5, 5): the table's whole range, little of it saturated at 1.
+export function erf_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = erf((x[i] + d) * 0.5); } }
+    return fn_checksum(y, n);
+}
+export function erfc_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = erfc((x[i] + d) * 0.5 + 1.0); } }
+    return fn_checksum(y, n);
+}
+export function log10_f64(const double* lx, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = log10(lx[i] + d); } }
+    return fn_checksum(y, n);
+}
+export function fmod_f64(const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t { const double d = double(t) * 0.0009765625; for 0..n : i { y[i] = fmod(x[i] + d, 0.7183); } }
+    return fn_checksum(y, n);
+}
+export function pow_f64(const double* lx, const double* x, double* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const double d = double(t) * 0.0009765625;
+        for 0..n : i { y[i] = pow(lx[i] + d, x[i] * 0.3); }
+    }
+    return fn_checksum(y, n);
+}
+
+// The f32 forms of the same kernels, on the inputs rounded to float.
+function fn_checksum_f(const float* y, int n) -> i64 {
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+export function sin_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = sin(x[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function cos_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = cos(x[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function tan_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = tan(x[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function atan_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = atan(x[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function asin_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = asin((x[i] + d) * 0.0995f); } }
+    return fn_checksum_f(y, n);
+}
+export function acos_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = acos((x[i] + d) * 0.0995f); } }
+    return fn_checksum_f(y, n);
+}
+export function atan2_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = atan2(x[i] + d, 1.5f - x[i] * 0.1f); }
+    }
+    return fn_checksum_f(y, n);
+}
+export function sinh_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = sinh(x[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function cosh_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = cosh(x[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function tanh_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = tanh(x[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function expm1_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = expm1(x[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function log1p_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = log1p((x[i] + d) * 0.09f); } }
+    return fn_checksum_f(y, n);
+}
+export function erf_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = erf((x[i] + d) * 0.5f); } }
+    return fn_checksum_f(y, n);
+}
+// erfc on [-4, 6): from 2 down to ~2e-17, the subtraction side and the tail.
+export function erfc_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = erfc((x[i] + d) * 0.5f + 1.0f); } }
+    return fn_checksum_f(y, n);
+}
+export function log10_f32(const float* lx, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = log10(lx[i] + d); } }
+    return fn_checksum_f(y, n);
+}
+export function fmod_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t { const float d = float(t) * 0.0009765625f; for 0..n : i { y[i] = fmod(x[i] + d, 0.7183f); } }
+    return fn_checksum_f(y, n);
+}
+// pow_f64's exponent x * 0.3 makes results to 1515^3 ~ 3.5e9, where a float's ulp is 256: a last-
+// bit difference between two correct implementations moves the checksum's sixteenths by 4096.
+// x * 0.03 keeps every result in [0.11, 9], where the sixteenths read no last bit.
+export function pow_f32(const float* lx, const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = pow(lx[i] + d, x[i] * 0.03f); }
+    }
+    return fn_checksum_f(y, n);
+}
+
+export function log_f32(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = log(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+// The f32 forms' alternatives (math: exp_t8 / log_t8 on an 8-entry table, exp_d128 / log_d128
+// in double on the 128-entry tables), on the same rows.
+// The table-free forms exp_f32_asm / log_f32_asm reproduce (exp_f32 / log_f32 follow MATH_F32).
+export function exp_f32_free(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = exp_free(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function log_f32_free(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = log_free(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function exp_f32_t8(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = exp_t8(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function log_f32_t8(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = log_t8(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function exp_f32_t128(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = exp_t128(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function log_f32_t128(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = log_t128(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function exp_f32_d128(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = exp_d128(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}
+
+export function log_f32_d128(const float* x, float* y, int n, int iters) -> i64 {
+    for 0..iters : t {
+        const float d = float(t) * 0.0009765625f;
+        for 0..n : i { y[i] = log_d128(x[i] + d); }
+    }
+    i64 acc = 0;
+    for 0..n : i { acc += sixteenths(y[i]); }
+    return acc;
+}

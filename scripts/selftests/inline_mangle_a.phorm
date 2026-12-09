@@ -1,0 +1,20 @@
+// Half of a pair reproducing an inline-expansion defect. See inline_mangle_b.
+//
+// Nothing here is unusual on its own: a struct called `State` and a one-line
+// setter over it. What matters is that module B has BOTH of those too, under
+// the same names, which is ordinary in a widget/plugin kit where every module
+// is the same shape.
+
+export struct State {
+    u8 v;
+};
+
+export function State() -> State {
+    State result;
+    return result;
+}
+
+// A ONE-LINER, deliberately: the bug only appears when both this and B's
+// same-named forward are small enough to be auto-inlined, so a body the
+// inliner would decline to expand does not exercise it.
+export function poke(State* s, u8 x) -> void { s.v = x; }

@@ -1,0 +1,4 @@
+# Every output under trace/ (logs, dumps, claims) stays untracked; only this file is
+# committed, so the directory exists in every checkout and worktree.
+*
+!.gitignore

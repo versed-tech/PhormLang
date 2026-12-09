@@ -1,0 +1,58 @@
+// actor_charging_warm_selftest.phorm -- a module's charging versions, compiled once and then read
+// back from its charging image, carry the lambdas inside them. An actor calls a module function
+// that sorts (algorithm's sort, whose specialization has a lambda) and one with a lambda of its
+// own. The first compile builds the module's charging versions and writes them to its .actor.pmod;
+// the second consumes that image. A lambda inside a charging version was named from its encloser
+// with the `$actor` suffix spelled `_actor` (`sort_Array_i64__actor_lambda_L395_C15`), so the
+// image's publisher, which takes only charging names, left it out, and the warm compile failed:
+// "lower_func_id_imm32 : target ... not in dispatch table".
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_program(const string dir) -> void {
+    must(write_text(join(dir, "cw_mod.phorm"), "import array;
+import algorithm;
+export function cw_smallest(i64[] v) -> i64 {
+    sort(v);
+    return v[0];
+}
+export function cw_scaled(i64 x) -> i64 {
+    auto twice = lambda(i64 a) -> i64 { return a * 2; };
+    return twice(x) + 1;
+}
+"));
+    must(write_text(join(dir, "cw_main.phorm"), "import array;
+import cw_mod;
+i64 g_out = 0;
+actor cw_worker() receives int {
+    const int n = receive();
+    i64[] v = [n, 3, 1, 2];
+    g_out = cw_smallest(v) * 100 + cw_scaled(n);
+}
+function main() -> int {
+    actor<cw_worker>* a = spawn(cw_worker);
+    send(a, 9);
+    while (alive(a)) { }
+    return g_out == 119 ? 0 : 1;
+}
+"));
+}
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    const string dir = scratch_dir("actor_charging_warm");
+    write_program(dir);
+    const string program = join(dir, "cw_main.phorm");
+    const PhormRun cold = run_phorm(["-O2", program]);
+    fails += ok(`the first compile, building the charging versions, runs and main returns 0 ({cold.exitCode}: {cold.err})`,
+                cold.ran && cold.exitCode == 0);
+    const PhormRun warm = run_phorm(["-O2", program]);
+    fails += ok(`the second, reading them from the charging image, runs and main returns 0 ({warm.exitCode}: {warm.err})`,
+                warm.ran && warm.exitCode == 0);
+    must(remove_all(dir));
+    return fails;
+}

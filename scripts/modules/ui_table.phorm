@@ -1,0 +1,322 @@
+// ui_table -- box-drawn tables as PLAIN LINES.
+//
+// A list built as `  {title}   [{key}]   {id}` with literal spacing is a layout
+// composed for one column count and clipped at every other, so changing the font
+// size loses the right-hand end of every row. Columns are the actual answer, and a column needs a width, which needs a measure.
+//
+// STRINGS IN, STRINGS OUT. This module never touches a display list, a Rect or the
+// theme -- it takes cells and hands back rendered lines, which the caller
+// log_appends like any other text. That is what makes it testable without a
+// window, and it is why it lives beside `ui` rather than inside a widget.
+//
+// The glyphs are built from CODEPOINTS rather than written literally: source in
+// this repo is pure ASCII, so a box-drawing character cannot appear in it.
+import std;
+import encoding;
+
+export struct Table {
+    string[] headers;
+    string[][] rows;
+    // How hard each column resists being shaved. Empty means all equal.
+    i32[] weights;
+    // What fills a cell's unused width. Empty means spaces. See table_leader.
+    string leader;
+};
+
+export function Table() -> Table {
+    Table t;
+    return t;
+}
+
+export function table_columns(Table* t, string[] headers) -> void {
+    t.headers = headers;
+}
+
+// WHICH COLUMN GIVES UP ITS WIDTH FIRST, when they cannot all be satisfied.
+//
+// Higher resists longer. The fitting shaves the LOWEST weight still above the
+// floor, so a column marked 1 is emptied to its minimum before one marked 3
+// loses a single character.
+//
+// Needed because "shave the widest" -- a good rule in general, since it spends
+// the loss where there is the most slack -- degenerates when one column is
+// ALWAYS the widest. In a command table that is the description, holding whole
+// sentences beside a 12-column chord and an 18-column id, so it would absorb the
+// entire shortfall every time and truncate while the developer-facing id sat at
+// full width beside it.
+//
+// Short arrays are fine: a column past the end of this list weighs 1.
+export function table_weights(Table* t, i32[] weights) -> void {
+    t.weights = weights;
+}
+
+function col_weight(Table* t, size_t i) -> i32 {
+    if (i < t.weights.len()) { return t.weights[i]; }
+    return 1;
+}
+
+// WHAT FILLS THE GAP BETWEEN A CELL AND ITS COLUMN EDGE. Empty (the default)
+// means spaces.
+//
+// A wide table asks the eye to travel a long way from a short entry to the
+// column beside it, and across blank space there is nothing to travel ALONG:
+// the reader has to hold a horizontal line by memory and lands a row out. A
+// leader is the printed answer to that, and the reason a book's contents page
+// has dotted lines rather than trusting the gap.
+//
+// Any single-column glyph: "." for the classic look, "-" for a stronger rule,
+// or a middle dot / bullet built with `append_codepoint` when a full stop
+// is too heavy. All of those are in ui_gl's seeded atlas already -- ASCII and
+// Latin-1 for the first three, 0x2010..0x2027 for the bullet -- so none costs a
+// reload, and one that is not seeded still renders a frame later.
+//
+// Passed as a STRING rather than a char so a multi-byte glyph works. The width
+// arithmetic here counts COLUMNS, and one of these is one column however many
+// bytes it takes.
+export function table_leader(Table* t, string ch) -> void {
+    t.leader = ch;
+}
+
+export function table_row(Table* t, string[] cells) -> void {
+    t.rows.push(cells);
+}
+
+// One box-drawing glyph, by codepoint.
+function bx(int cp) -> string {
+    string s;
+    append_codepoint(&s, cp);
+    return s;
+}
+
+// Cut or pad a cell to exactly `w` COLUMNS.
+//
+// Byte length is the character count here because cell content is ASCII; the
+// box glyphs are three bytes each but they are separators this function never
+// sees, so the arithmetic below stays in columns throughout.
+// The minimum gap worth filling with a leader.
+//
+// Below this the run is one or two glyphs, which reads as a speck of dirt
+// rather than as a line to follow -- and a lone dot after a word looks like a
+// typo. A gap this short does not need help being crossed anyway, so it stays
+// blank and only the wide gaps, the ones that actually lose the eye, get drawn.
+const i32 _MIN_LEADER_RUN = 4;
+
+function fit_cell(string s, i32 w, string leader) -> string {
+    if (w <= 0) { return ""; }
+    i32 have = i32(s.len());
+    if (have == w) { return s; }
+    if (have > w) {
+        // Truncated with a trailing dot so a cut reads as a cut rather than as
+        // a word that happens to end oddly.
+        if (w <= 1) { return substr(s, 0, w); }
+        string cut = substr(s, 0, size_t(w - 1));
+        append(cut, string("."));
+        return cut;
+    }
+    string out = s;
+    i32 pad = w - have;
+    if (leader.len() == 0 || pad < _MIN_LEADER_RUN) {
+        for 0..pad : i { append(out, string(" ")); }
+        return out;
+    }
+    // A SPACE BEFORE THE RUN, so the leader never touches the word -- otherwise
+    // "Quit...." reads as part of the entry rather than as a rule leading away
+    // from it. The matching space on the other end comes from `data_row`, which
+    // already pads both sides of every cell.
+    append(out, string(" "));
+    for 0..(pad - 1) : i { append(out, leader); }
+    return out;
+}
+
+// A horizontal rule: left corner, a run per column, a tee between, right corner.
+function rule(string l, string mid, string r, string h, i32[] w) -> string {
+    string out = l;
+    for 0..len(w) : i {
+        // One extra cell of run either side of the content, matching the space
+        // a data row puts around its cell.
+        for 0..(w[i] + 2) : k { append(out, h); }
+        if (i + 1 < w.len()) { append(out, mid); } else { append(out, r); }
+    }
+    return out;
+}
+
+function data_row(string v, string[] cells, i32[] w, string leader) -> string {
+    string out = v;
+    for 0..len(w) : i {
+        string cell = "";
+        if (i < cells.len()) { cell = cells[i]; }
+        // THE LAST COLUMN'S PADDING LEADS NOWHERE, so it stays blank. A leader
+        // is a guide from one cell to the next; a run of dots that ends at the
+        // table's own edge points at nothing and is only decoration.
+        string pad = leader;
+        if (i + 1 >= w.len()) { pad = ""; }
+        append(out, string(" "));
+        append(out, fit_cell(cell, w[i], pad));
+        append(out, string(" "));
+        append(out, v);
+    }
+    return out;
+}
+
+// Total COLUMNS a table of these widths occupies: each column is a separator, a
+// space, its content and a space, and one closing separator at the end.
+function total_width(i32[] w) -> i32 {
+    i32 t = 1;
+    for 0..len(w) : i { t += w[i] + 3; }
+    return t;
+}
+
+// Render to at most `maxWidth` columns.
+//
+// Columns are sized to their widest cell, then the WIDEST is shaved one column
+// at a time until the whole thing fits. Shrinking the widest rather than
+// scaling everything keeps the narrow columns -- a key chord, a short id --
+// intact and legible, and spends the loss where there is the most slack.
+//
+// A floor of 4 stops the loop turning a column into punctuation; past that the
+// table is simply wider than the space and the caller's own clipping takes
+// over, which is the honest failure.
+// Below this a column stops being information and becomes punctuation. Three
+// columns of "Com. Ctr. app." is not a denser table, it is an unreadable one.
+const i32 _MIN_COL = 8;
+
+export function table_render(Table* t, i32 maxWidth) -> string[] {
+    string[] out;
+    size_t ncols = t.headers.len();
+    if (ncols == 0) { return out; }
+
+    // DROP COLUMNS BEFORE SQUEEZING THEM PAST LEGIBILITY.
+    //
+    // Fitting by shrinking alone turns a narrow pane into a table of initials:
+    // every column present, none of them readable. The honest answer to "this
+    // does not fit" is to show fewer columns properly.
+    //
+    // WHICH one goes is decided by WEIGHT, not by position, so the drop rule and
+    // the shave rule read the caller's intent from one place.
+    //
+    // `keep` is therefore a list of column INDICES rather than a count: once
+    // the choice stops being "the last one", a prefix can no longer express it.
+    size_t[] keep;
+    for 0..ncols : i { keep.push(i); }
+
+    i32[] w;
+    i32[] natural;
+    while (true) {
+        w.clear();
+        natural.clear();
+        for keep : c { w.push(i32(t.headers[c].len())); }
+        for t.rows : row {
+            for 0..keep.len() : i {
+                size_t c = keep[i];
+                if (c < row.len()) {
+                    i32 l = i32(row[c].len());
+                    if (l > w[i]) { w[i] = l; }
+                }
+            }
+        }
+        // What each column WANTS, kept beside what it is being given. The
+        // difference is how the floor test below knows a column is truncating
+        // rather than merely narrow.
+        for w : x { natural.push(x); }
+        // LOWEST WEIGHT FIRST, widest within a tier.
+        //
+        // The second half does the work whenever weights are equal: it spends the
+        // loss where there is the most slack, leaving a short column such as a key
+        // chord intact. With every weight at the default this loop is plain "shave
+        // the widest".
+        //
+        // The first half is what stops one column absorbing everything. A column
+        // at its floor is skipped rather than ending the loop: ending there would,
+        // with weights, stop as soon as the least important column was spent and
+        // leave the table overflowing while the others still had slack.
+        while (total_width(w) > maxWidth) {
+            bool found = false;
+            size_t pick = 0;
+            for 0..len(keep) : i {
+                if (w[i] <= _MIN_COL) { continue; }
+                if (!found) { pick = i; found = true; continue; }
+                i32 wi = col_weight(t, keep[i]);
+                i32 wp = col_weight(t, keep[pick]);
+                if (wi < wp || (wi == wp && w[i] > w[pick])) { pick = i; }
+            }
+            // Everything is at the floor: no further shaving is possible, and
+            // the column drop below is what happens next.
+            if (!found) { break; }
+            w[pick] -= 1;
+        }
+
+        // WHICH COLUMN TO GIVE UP, if any. Lowest weight, rightmost to break a
+        // tie -- so a caller that sets no weights at all drops trailing columns
+        // first.
+        bool doomed = false;
+        size_t victim = 0;
+        for 0..len(keep) : i {
+            if (!doomed) { victim = i; doomed = true; continue; }
+            i32 wi = col_weight(t, keep[i]);
+            i32 wv = col_weight(t, keep[victim]);
+            if (wi <= wv) { victim = i; }
+        }
+
+        if (total_width(w) > maxWidth) {
+            // Too wide even with everything at the floor: something must go.
+            if (keep.len() <= 1) { break; }
+            erase(keep, victim);
+            continue;
+        }
+
+        // IT FITS -- BUT A COLUMN PINNED AT THE FLOOR AND STILL CUTTING IS NOT
+        // CARRYING INFORMATION, so it is dropped and its space given back.
+        //
+        // This is the same judgement `_MIN_COL` already makes one step further
+        // down, applied where it actually bites. In a command table an 8-column
+        // id renders `view.sp.` for BOTH "Split pane right" and
+        // "Split pane down": present, aligned, and unable to tell two rows
+        // apart. Two columns that are true beat three where one lies, and the
+        // width it releases is what lets the neighbouring sentence finish.
+        //
+        // Only the LOWEST-WEIGHT such column, and only while another remains --
+        // a table is never dropped down to nothing, and a column the caller
+        // marked important is never discarded for being narrow.
+        if (keep.len() > 1 && w[victim] <= _MIN_COL && natural[victim] > w[victim]) {
+            erase(keep, victim);
+            continue;
+        }
+        break;
+    }
+
+    string h  = bx(0x2500);
+    string v  = bx(0x2502);
+    string tl = bx(0x250C);
+    string tm = bx(0x252C);
+    string tr = bx(0x2510);
+    string ml = bx(0x251C);
+    string mm = bx(0x253C);
+    string mr = bx(0x2524);
+    string bl = bx(0x2514);
+    string bm = bx(0x2534);
+    string br = bx(0x2518);
+
+    // PROJECTED THROUGH `keep`, because the surviving columns are no longer
+    // guaranteed to be a prefix. Building the narrowed header and rows here
+    // means `rule` and `data_row` keep working on a plain parallel array and
+    // never learn that dropping happened.
+    string[] hdr;
+    for keep : c { hdr.push(t.headers[c]); }
+
+    out.push(rule(tl, tm, tr, h, w));
+    // NO LEADER ON THE HEADER. It names the columns rather than carrying an
+    // entry across to them, so there is nothing to lead to -- and dotting it
+    // would blur the one line whose job is to sit still and label the rest.
+    out.push(data_row(v, hdr, w, ""));
+    out.push(rule(ml, mm, mr, h, w));
+    for t.rows : row {
+        string[] cells;
+        for keep : c {
+            if (c < row.len()) { cells.push(row[c]); }
+            else { cells.push(string("")); }
+        }
+        out.push(data_row(v, cells, w, t.leader));
+    }
+    out.push(rule(bl, bm, br, h, w));
+    return out;
+}

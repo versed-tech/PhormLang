@@ -1,0 +1,8 @@
+import string;
+function main() -> int {
+    int<16> m = noinit;
+    for 0..4 : i { for 0..4 : j { m[int(i) * 4 + int(j)] = int(i) * 4 + int(j); } }
+    int s = 0;
+    for 0..4 : i { for 0..4 : j { s = s + m[int(i) * 4 + int(j)]; } }
+    print(`r={s}`); return 0;
+}

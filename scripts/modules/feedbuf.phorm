@@ -1,0 +1,95 @@
+// feedbuf -- an append-only byte buffer with a read cursor, compacted amortized.
+//
+// The shape an incremental decoder needs: bytes arrive in whatever sizes a socket or a
+// pipe chose, a frame spans an arbitrary number of them, and the decoder consumes a prefix
+// and keeps the tail. Erasing the consumed bytes from the front is QUADRATIC: a megabyte
+// body delivered in 1 KB reads copies the remainder a thousand times. So the cursor moves
+// and the buffer is compacted only when the dead prefix has earned the copy.
+//
+// WHAT IT DELIBERATELY DOES NOT OWN: the SPLIT RULE. The consumers disagree about what
+// ends a frame and they are all correct -- SSE accepts CRLF, LF and a bare CR; chunked
+// HTTP wants CRLF exactly; MCP's stdio framing splits on LF and nothing else, because a
+// raw CR is legal JSON whitespace and treating it as a terminator would cut a frame in
+// half. A buffer that decided that for them would be wrong for two of the three.
+import std;
+
+export struct FeedBuf {
+    string buf;
+    // Read cursor INTO `buf`, not an erase point. Everything before it is consumed and
+    // waiting to be reclaimed; everything from it on is live.
+    size_t pos;
+};
+
+export function FeedBuf() -> FeedBuf {
+    FeedBuf result;
+    return result;
+}
+
+// WHEN THE DEAD PREFIX HAS EARNED THE COPY: 4 KB of it, or half the buffer. The first
+// bounds the waste on a long-lived stream that consumes slowly; the second keeps the copy
+// proportional to what it reclaims, so compaction stays amortized O(1) per byte.
+const size_t _COMPACT_BYTES = 4096;
+
+// Called from `feed` rather than from the take path, so the cost lands once per READ
+// instead of once per frame -- a read that delivers ten frames compacts once.
+function _compact(FeedBuf* b) -> void {
+    if (b.pos == 0) { return; }
+    if (b.pos < _COMPACT_BYTES && b.pos * 2 < len(b.buf)) { return; }
+    b.buf = substr(b.buf, b.pos, len(b.buf) - b.pos);
+    b.pos = 0;
+}
+
+export function feed(FeedBuf* b, const string bytes) -> void {
+    if (len(bytes) == 0) { return; }
+    _compact(b);
+    append(&b.buf, bytes);
+}
+
+// How many live bytes are waiting. NOT `len(b.buf)`, which counts the dead prefix too;
+// getting it wrong reads as a decoder that thinks it has more input than it does.
+export function pending(FeedBuf* b) -> size_t { return len(b.buf) - b.pos; }
+
+export function is_empty(FeedBuf* b) -> bool { return b.pos >= len(b.buf); }
+
+// The live bytes, copied out. For a caller that needs the tail as a value rather than a
+// window -- a stream that ended mid-frame reporting what it never finished, say.
+export function rest(FeedBuf* b) -> string {
+    if (is_empty(b)) { return string(); }
+    return substr(b.buf, b.pos, pending(b));
+}
+
+// Find `needle` at or after the cursor. NPOS when absent. Returns an index into `buf`,
+// in the same coordinates as `pos`, because a decoder that has to translate between two
+// origins will eventually forget to.
+export function find_from(FeedBuf* b, const string needle) -> size_t {
+    return find(b.buf, needle, b.pos);
+}
+
+export function byte_at(FeedBuf* b, size_t at) -> char { return charAt(b.buf, at); }
+
+// Take `[pos, end)` and move the cursor to `next`. TWO indices, not one, because a
+// terminator is consumed but not returned and its width varies -- CRLF is two bytes, LF
+// is one. The caller that found the terminator is the only one that knows which it was.
+export function take_through(FeedBuf* b, size_t end, size_t next) -> string {
+    string out;
+    if (end > b.pos) { out = substr(b.buf, b.pos, end - b.pos); }
+    b.pos = next;
+    return out;
+}
+
+// Take exactly `n` live bytes, or nothing at all when fewer are present. An all-or-
+// nothing take is what a length-prefixed frame wants: a partial one would advance the
+// cursor past bytes the caller could not use and cannot put back.
+export function take_exact(FeedBuf* b, size_t n, string* out) -> bool {
+    if (pending(b) < n) { return false; }
+    *out = substr(b.buf, b.pos, n);
+    b.pos += n;
+    return true;
+}
+
+// Drop the live bytes and reset. For a connection being torn down, where what is buffered
+// is no longer about to be parsed.
+export function clear(FeedBuf* b) -> void {
+    b.buf = string();
+    b.pos = 0;
+}

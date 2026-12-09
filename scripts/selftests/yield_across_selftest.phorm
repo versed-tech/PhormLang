@@ -1,0 +1,50 @@
+// Regression: a CORO_YIELD must be visible to MemorySSA. If it is neither a use nor a
+// clobber, at -O2 StoreToLoad forwards a store across a yield, load CSE merges loads on
+// either side of one, and a load in a loop that yields is treated as invariant. While
+// a coroutine is suspended its RESUMER runs and may write anything it can reach.
+import testkit;
+
+int g = 0;
+
+coroutine forwarded() -> int {
+    g = 1;
+    yield 0;
+    yield g;
+}
+
+coroutine reloaded() -> int {
+    int a = g;
+    yield a;
+    yield g;
+}
+
+coroutine looped() -> int {
+    while (true) {
+        yield g;
+    }
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+
+    auto c1 = forwarded();
+    resume(c1);
+    g = 5;
+    fails += eq_i("a store is not forwarded across a yield", resume(c1).Value, 5);
+
+    g = 7;
+    auto c2 = reloaded();
+    resume(c2);
+    g = 8;
+    fails += eq_i("a load is not merged across a yield", resume(c2).Value, 8);
+
+    g = 1;
+    auto c3 = looped();
+    int a = resume(c3).Value;
+    g = 2;
+    int b = resume(c3).Value;
+    fails += eq_i("first loop yield", a, 1);
+    fails += eq_i("a load in a yielding loop is re-read", b, 2);
+    return fails;
+}

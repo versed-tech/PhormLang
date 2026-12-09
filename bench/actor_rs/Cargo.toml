@@ -1,0 +1,19 @@
+[package]
+name = "actor_rs"
+version = "0.1.0"
+edition = "2021"
+
+# Deliberately minimal. The point of comparison is the SCHEDULER, so anything
+# that would let a crate do the interesting part is out.
+[dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+
+# A fair opponent. Building the Rust side at defaults would be a strawman: the
+# Phorm side is measured at -O2 with a real optimizer behind it, so this gets
+# LTO and a single codegen unit. panic=abort keeps unwinding tables out of the
+# task-size measurement.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

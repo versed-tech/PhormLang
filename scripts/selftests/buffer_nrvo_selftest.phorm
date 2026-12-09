@@ -1,0 +1,87 @@
+// A buffer local that is the single value returned is built in the destination
+// (NRVO): a function's hidden return slot, an inline expansion's result slot, and a
+// block expression's destination. These check the values, including the shapes that must NOT be
+// aliased (two different locals returned, a parameter returned, a local reading its
+// own storage), and that nothing owned leaks or is freed twice (the runner's ledger).
+import array;
+import testkit;
+
+#inline function mk4(int base) -> u8<4> {
+    u8<4> r;
+    for (int k = 0; k < 4; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+#inline function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+#inline function pick4(bool c, int a, int b) -> u8<4> {
+    u8<4> r = mk4(a);
+    if (c) { r = mk4(b); }
+    return r;
+}
+function mk16(int base) -> u8<16> {
+    u8<16> r;
+    for (int k = 0; k < 16; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+function mk2(int a, int b) -> int[]<2> {
+    int[]<2> r;
+    push(r[0], a);
+    push(r[1], b);
+    return r;
+}
+function two(bool c) -> u8<16> {
+    u8<16> x = mk16(1);
+    u8<16> y = mk16(100);
+    if (c) { return x; }
+    return y;
+}
+function passthru(u8<16> p) -> u8<16> { return p; }
+function selfref(int n) -> u8<16> {
+    u8<16> r = mk16(n);
+    r[0] = r[15];
+    return r;
+}
+function sum4(u8<4> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 4; ++k) { s += b[k]; }
+    return s;
+}
+function sum16(u8<16> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 16; ++k) { s += b[k]; }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    // inline expansion
+    u8<4> a = mk4(1);
+    fails += eq_i("inline u8<4> into a local", sum4(a), 10);
+    fails += eq_i("inline u8<4> as an argument", sum4(mk4(5)), 26);
+    int[]<1> o = mk1(3, 4);
+    fails += eq_i("inline int[]<1>", o[0][0] + o[0][1], 7);
+    fails += eq_i("inline int[]<1> temporary", mk1(5, 6)[0][1], 6);
+    fails += eq_i("inline reassigned local", sum4(pick4(true, 1, 9)), 42);
+    // function level: the returned local IS the hidden return slot
+    fails += eq_i("function u8<16>", sum16(mk16(0)), 120);
+    int[]<2> of = mk2(7, 8);
+    fails += eq_i("function int[]<2>", of[0][0] + of[1][0], 15);
+    // block expression
+    u8<16> b = { u8<16> t = mk16(1); t[0] = 50; t };
+    fails += eq_i("block u8<16>", sum16(b), 185);
+    int[]<2> ob = { int[]<2> t = mk2(3, 4); push(t[0], 5); t };
+    fails += eq_i("block int[]<2>", ob[0][0] + ob[0][1] + ob[1][0], 12);
+    // must not alias
+    fails += eq_i("two locals, first", sum16(two(true)), 136);
+    fails += eq_i("two locals, second", sum16(two(false)), 1720);
+    u8<16> src = mk16(5);
+    u8<16> cp = passthru(src);
+    src[0] = 0;
+    fails += eq_i("returned parameter is a copy", cp[0], 5);
+    fails += eq_i("self-referencing local", selfref(2)[0], 17);
+    return fails;
+}

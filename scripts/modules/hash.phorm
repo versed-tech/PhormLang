@@ -1,0 +1,85 @@
+// hash.phorm -- integer hashing for the hash containers.
+//
+// Ordinary functions rather than a compiler intrinsic: a function inlines to the
+// bare arithmetic, where an intrinsic is a real `call` through the JIT's dispatch
+// table for a single multiply (26.6 ms against 5.27 ms over 20M iterations at -O2).
+//
+// The mix is splitmix64, not a bare multiply by the golden ratio. Fibonacci
+// hashing is correct only if the CONSUMER reads the HIGH bits, because the low
+// bits of a product never depend on the high bits of the inputs. `umap` masks the
+// LOW bits, so `(v*K) mod 2^k` would depend only on `v mod 2^k` -- a permutation,
+// not a mix -- and keys differing only above the mask would all collide (1024
+// keys of the form `i * 2^20` on ONE home bucket of 1024). splitmix64 avalanches
+// -- every input bit reaches every output bit -- so masking the low bits is safe,
+// the same property `absl::Hash` relies on to let SwissTable take H1 from the low
+// end.
+
+export const u64 HASH_GOLDEN = 0x9E3779B97F4A7C15;
+
+// hash_mix -- splitmix64's finalizer, the reference integer mixer: add the
+// golden-ratio increment, then two xor-shift/multiply rounds and a final
+// xor-shift. Exported in its own right so a user-defined `hash` for a struct
+// can finalize its own combination rather than inventing one.
+export function hash_mix(u64 v) -> size_t {
+    u64 z = v + HASH_GOLDEN;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+// mix64 -- 64x64 -> 128 multiply, folded to lo ^ hi. wyhash's workhorse, and
+// the primitive the string hash is built on (string.phorm `_hash_bytes`).
+// One widening multiply, RDX:RAX = RAX * b (it was four 32x32 multiplies while
+// #asm could not spell `mul r`).
+export function mix64(u64 a, u64 b) -> u64 {
+    u64 r = 0;
+    #asm out(rax, r), in(rax, a), in(rcx, b) {
+        MUL rcx;
+        XOR rax, rdx;
+    }
+    return r;
+}
+
+// One overload per integer type, all forwarding to the same mix.
+//
+// These are not redundant with a single `hash(u64)` plus implicit widening.
+// HASHABLE is DERIVED from the registration of a `hash` whose parameter is that
+// exact type; widening happens at the CALL site and registers nothing, so with
+// only `hash(u64)` declared, `int` and `size_t` and `char` never earn the trait
+// and `umap<int,V>` fails its own `#assert(hasTrait<K>("HASHABLE"))`.
+//
+// Each forwards, so they all inline to the identical code.
+export function hash(u64 v) -> size_t { return hash_mix(v); }
+export function hash(u32 v) -> size_t { return hash_mix(v); }
+export function hash(u16 v) -> size_t { return hash_mix(v); }
+export function hash(u8 v) -> size_t { return hash_mix(v); }
+export function hash(i64 v) -> size_t { return hash_mix(v); }
+export function hash(i32 v) -> size_t { return hash_mix(v); }
+export function hash(i16 v) -> size_t { return hash_mix(v); }
+export function hash(i8 v) -> size_t { return hash_mix(v); }
+export function hash(int v) -> size_t { return hash_mix(v); }
+export function hash(size_t v) -> size_t { return hash_mix(v); }
+export function hash(char v) -> size_t { return hash_mix(v); }
+
+// bool needs the ternary: it does not widen implicitly to an integer.
+export function hash(bool b) -> size_t { return hash_mix(b ? 1 : 0); }
+
+// Deliberately NO hash(float) / hash(double). A float hash has to decide what
+// -0.0 and NaN mean before it can be correct, and nothing here does. Because
+// HASHABLE is derived rather than asserted, omitting them is what makes
+// `umap<double,V>` fail at the user's declaration with "umap key type must be
+// hashable" instead of inside umap's body. Adding a considered float hash here
+// is all it would take to make double a valid key.
+
+// hash_nonzero -- reserve 0 as the "empty bucket" marker.
+//
+// The open-addressing containers store a bucket's hash inline and read 0 as
+// "never occupied", so a real hash of 0 has to be moved out of the way. Not
+// `hash(key) | 1`: that forces every hash ODD, and since the home bucket is
+// `h & (cap - 1)`, only HALF the table could ever be a home position. Nudging
+// the single colliding value costs one hash value instead of a whole bit of the
+// index.
+export function hash_nonzero(size_t h) -> size_t {
+    if (h == 0) { return 1; }
+    return h;
+}

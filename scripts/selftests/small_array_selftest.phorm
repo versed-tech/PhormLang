@@ -1,0 +1,213 @@
+// Self-test: small_array module.
+//
+// The type exists to AVOID AN ALLOCATION for collections that are almost always
+// tiny, so the central assertions are about allocation, not values: nothing is
+// allocated at or below N, something is at N+1, and the elements survive the
+// move across that boundary intact.
+//
+// The second thing worth pinning is ownership across the spill. The two
+// representations are OVERLAID in a union, and a union carries no tag, so the
+// compiler correctly destroys neither arm -- the type's own destructor is the
+// only thing that knows which is live. That makes both a missed destroy (leak)
+// and a doubled one (double free) reachable from the same tag bit, so the leak
+// tests below cover the inline arm, the spilled arm, and the crossing.
+import small_array;
+import array;
+import memory;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // --- inline: no allocation at all up to N ---
+    {
+        small_array<int, 8> sa;
+        fails += ok("a fresh small_array is inline", is_inline(&sa));
+        fails += eq_z("and its capacity is N", capacity(&sa), 8);
+        fails += eq_z("and it is empty", len(&sa), 0);
+        // The two snapshots must bracket ONLY the fill: every testkit assertion
+        // allocates its own message string, so an assertion between them counts
+        // as a container allocation.
+        size_t base = alloc_live_count();
+        for 0..8 : i { int* s = push_empty(&sa); *s = int(i) + 1; }
+        size_t after_fill = alloc_live_count();
+        fails += eq_z("filled to N", len(&sa), 8);
+        fails += ok("still inline at exactly N", is_inline(&sa));
+        fails += eq_z("and allocated NOTHING", after_fill, base);
+        fails += eq_i("first element", *at(&sa, 0), 1);
+        fails += eq_i("last inline element", *at(&sa, 7), 8);
+    }
+
+    // --- the spill: N+1 allocates, and the elements come with it ---
+    {
+        small_array<int, 8> sa;
+        for 0..8 : i { int* s = push_empty(&sa); *s = int(i) + 1; }
+        size_t before_spill = alloc_live_count();
+        push(&sa, 9);
+        size_t after_spill = alloc_live_count();
+        fails += ok("element N+1 spills to the heap", !is_inline(&sa));
+        fails += ok("and that allocated", after_spill > before_spill);
+        fails += eq_z("length is N+1", len(&sa), 9);
+        fails += ok("capacity grew past N", capacity(&sa) > 8);
+
+        int bad = 0;
+        for 0..8 : i { if (*at(&sa, i) != int(i) + 1) { bad += 1; } }
+        fails += eq_i("every pre-spill element survived the move", bad, 0);
+        fails += eq_i("and the new one is there", *at(&sa, 8), 9);
+    }
+
+    // --- contiguity, which is what this buys over stable_array ---
+    {
+        small_array<int, 4> sa;
+        for 0..50 : i { push(&sa, int(i)); }
+        int bad = 0;
+        for 0..49 : i {
+            if (at(&sa, i + 1) !=@ (at(&sa, i) +@ 1)) { bad += 1; }
+        }
+        fails += eq_i("elements are one contiguous run", bad, 0);
+        fails += ok("and data() points at the first", data(&sa) ==@ at(&sa, 0));
+    }
+
+    // --- many spills keep the values right ---
+    {
+        small_array<int, 2> sa;
+        for 0..2000 : i { push(&sa, int(i) * 7); }
+        fails += eq_z("length after many spills", len(&sa), 2000);
+        int bad = 0;
+        for 0..2000 : i { if (*at(&sa, i) != int(i) * 7) { bad += 1; } }
+        fails += eq_i("every one of 2000 elements is correct", bad, 0);
+        fails += eq_i("operator [] agrees with at", sa[999], *at(&sa, 999));
+    }
+
+    // --- N = 0: legal, always heap ---
+    {
+        small_array<int, 0> sa;
+        fails += eq_z("N=0 capacity starts at 0", capacity(&sa), 0);
+        for 0..20 : i { push(&sa, int(i)); }
+        fails += ok("N=0 spills immediately", !is_inline(&sa));
+        fails += eq_z("N=0 length", len(&sa), 20);
+        fails += eq_i("N=0 index 19", *at(&sa, 19), 19);
+    }
+
+    // --- distinct N are distinct TYPES ---
+    fails += ok("small_array<int,4> and <int,64> have different sizes",
+                sizeof<small_array<int, 4>>() != sizeof<small_array<int, 64>>());
+
+    // --- the overlay is real ---
+    // 16 bytes of inline buffer overlaid with an 8-byte Array<T> handle, plus
+    // the tag byte, padded to 24. Side by side -- `T* heap` and `size_t
+    // heap_cap` ALONGSIDE the buffer -- it measures 40. The number is asserted,
+    // not an inequality: nothing else here would notice the 16 bytes.
+    fails += eq_z("small_array<int,4> is the overlaid size, not the sum",
+                  sizeof<small_array<int, 4>>(), 24);
+    fails += eq_z("the union arm is sized by N", sizeof<small_array<int, 8>>(), 40);
+    // The heap arm is a thin Array<T>, so a union whose inline arm is SMALLER
+    // than the handle is sized by the handle instead.
+    fails += eq_z("a sub-handle inline arm is sized by the handle",
+                  sizeof<small_array<u8, 4>>(), 16);
+
+    // --- the inline count shares a byte with the tag, so N tops out at 127 ---
+    {
+        small_array<u8, 127> sa;
+        for 0..127 : i { push(&sa, u8(i)); }
+        fails += eq_z("filled to the maximum inline N", len(&sa), 127);
+        fails += ok("and 127 is still inline", is_inline(&sa));
+        fails += eq_i("last inline element at the boundary", *at(&sa, 126), 126);
+        // 128 would collide with the tag bit if the count were not moved into
+        // the Array header on spill.
+        push(&sa, u8(200));
+        fails += ok("128 spills", !is_inline(&sa));
+        fails += eq_z("and the spilled count is not truncated by the tag byte",
+                      len(&sa), 128);
+        fails += eq_i("element 126 survived", *at(&sa, 126), 126);
+        fails += eq_i("element 127 is the new one", *at(&sa, 127), 200);
+    }
+
+    // --- pop and clear ---
+    {
+        small_array<int, 4> sa;
+        for 0..10 : i { push(&sa, int(i)); }
+        pop(&sa);
+        fails += eq_z("pop shortens", len(&sa), 9);
+        fails += eq_i("and back is the new last", *back(&sa), 8);
+        clear(&sa);
+        fails += ok("clear empties", empty(&sa));
+        push(&sa, 42);
+        fails += eq_i("refill after clear", *front(&sa), 42);
+    }
+
+    // --- managed elements, INLINE ONLY: destroyed exactly once ---
+    // The inline elements are destroyed by the destructor's inline branch, and
+    // by nothing else: a union arm gets no compiler field cleanup, because with
+    // no tag the compiler cannot know which arm is live. Miss that branch and
+    // this leaks 6 strings.
+    {
+        size_t base = alloc_live_count();
+        {
+            small_array<string, 8> sa;
+            for 0..6 : i {
+                string* s = push_empty(&sa);
+                *s = "a moderately long string that will not fit in SSO storage";
+            }
+            fails += ok("inline string small_array never allocated a block",
+                        is_inline(&sa));
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("inline managed elements are freed exactly once", after, base);
+    }
+
+    // --- managed elements ACROSS A SPILL: destroyed exactly once ---
+    // The spill bit-moves the elements and flips the tag, so the destructor must
+    // then take the heap branch and ONLY the heap branch. Reading the tag wrong
+    // here destroys the same strings twice (the inline bytes are stale copies of
+    // what the heap now owns) or not at all.
+    {
+        size_t base = alloc_live_count();
+        {
+            small_array<string, 4> sa;
+            for 0..40 : i {
+                string* s = push_empty(&sa);
+                *s = "another string comfortably past the SSO boundary here";
+            }
+            fails += ok("string small_array spilled", !is_inline(&sa));
+            fails += eq_z("spilled string length", len(&sa), 40);
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("managed elements across a spill are freed exactly once",
+                      after, base);
+    }
+
+    // --- copy construction is a DEEP copy, inline and spilled ---
+    {
+        size_t base = alloc_live_count();
+        {
+            small_array<string, 4> src;
+            for 0..3 : i { string* s = push_empty(&src); *s = "inline copy source string past SSO"; }
+            small_array<string, 4> cp = src;
+            fails += eq_z("inline copy has the same length", len(&cp), 3);
+            fails += ok("and both are still inline", is_inline(&cp) && is_inline(&src));
+            fails += ok("and the copy's storage is its own",
+                        at(&cp, 0) !=@ at(&src, 0));
+            fails += eq_z("copied element matches", len(*at(&cp, 0)), len(*at(&src, 0)));
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("an inline copy frees exactly what it owned", after, base);
+    }
+    {
+        size_t base = alloc_live_count();
+        {
+            small_array<string, 2> src;
+            for 0..20 : i { string* s = push_empty(&src); *s = "spilled copy source string past SSO"; }
+            small_array<string, 2> cp = src;
+            fails += eq_z("spilled copy has the same length", len(&cp), 20);
+            fails += ok("and does not share the heap block",
+                        at(&cp, 0) !=@ at(&src, 0));
+            fails += eq_z("copied element matches", len(*at(&cp, 19)), len(*at(&src, 19)));
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("a spilled copy frees exactly what it owned", after, base);
+    }
+
+    return fails;
+}

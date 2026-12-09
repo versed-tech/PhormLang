@@ -1,0 +1,93 @@
+// Numerics test: pca -- symmetric_eigen against eigensystems worked by hand ([2 1; 1 2]: 3 and
+// 1; an indefinite [0 1; 1 0]: 1 and -1), the sign convention, the refusals (not square, not
+// symmetric); on a 26 x 26 covariance of smooth data like daily forward-bucket changes, values
+// descending, A v = lambda v and orthonormal vectors; scores with mean zero and variance the
+// eigenvalue; vector_similarity whatever the sign and 0 for orthogonal vectors.
+import result;
+import string;
+import math;
+import matrix;
+import stats;
+import pca;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    Result<string, Eigensystem> e = symmetric_eigen(matrix_base<double>(2, 2, [2.0, 1.0, 1.0, 2.0]));
+    const double h = sqrt(0.5);
+    fails += ok("2 x 2 ok", e.tag == Result<string, Eigensystem>::ok);
+    fails += ok("eigenvalues largest first", fabs(e.ok.values[0] - 3.0) < 1e-15 && fabs(e.ok.values[1] - 1.0) < 1e-15);
+    fails += ok("first eigenvector", fabs(*at(e.ok.vectors, 0, 0) - h) < 1e-15 && fabs(*at(e.ok.vectors, 1, 0) - h) < 1e-15);
+    fails += ok("second eigenvector, opposite entries", fabs(fabs(*at(e.ok.vectors, 0, 1)) - h) < 1e-15 &&
+                fabs(*at(e.ok.vectors, 0, 1) + *at(e.ok.vectors, 1, 1)) < 1e-15);
+    Result<string, Eigensystem> f = symmetric_eigen(matrix_base<double>(2, 2, [0.0, 1.0, 1.0, 0.0]));
+    fails += ok("a negative eigenvalue", f.tag == Result<string, Eigensystem>::ok && fabs(f.ok.values[0] - 1.0) < 1e-15 &&
+                fabs(f.ok.values[1] + 1.0) < 1e-15);
+    fails += ok("not square refused", symmetric_eigen(matrix_base<double>(1, 2, [1.0, 2.0])).tag == Result<string, Eigensystem>::error);
+    fails += ok("not symmetric refused",
+                symmetric_eigen(matrix_base<double>(2, 2, [1.0, 2.0, 3.0, 4.0])).tag == Result<string, Eigensystem>::error);
+
+    // 63 x 26 data, smooth across its columns as forward changes are.
+    const i64 days = 63;
+    const i64 buckets = 26;
+    matrix d = matrix_base<double>(days, buckets);
+    for 0..days : t {
+        const double level = sin(0.37 * double(t)) + 0.3 * cos(1.9 * double(t));
+        const double slope = cos(0.71 * double(t));
+        const double bend = sin(2.3 * double(t) + 0.4);
+        for 0..buckets : k {
+            const double u = double(k) / double(buckets - 1);
+            *at(d, t, k) = level + slope * (u - 0.5) + 0.2 * bend * (u - 0.5) * (u - 0.5) + 0.01 * sin(double(t * buckets + k));
+        }
+    }
+    Result<string, matrix> cov = covariance(d);
+    Result<string, Eigensystem> g = symmetric_eigen(cov.ok);
+    fails += ok("26 x 26 ok", g.tag == Result<string, Eigensystem>::ok);
+    double res = 0.0;
+    double orth = 0.0;
+    bool descending = true;
+    for 0..buckets : k {
+        if (k > 0 && g.ok.values[k] > g.ok.values[k - 1]) { descending = false; }
+        for 0..buckets : i {
+            double av = 0.0;
+            for 0..buckets : j { av += *at(cov.ok, i, j) * *at(g.ok.vectors, j, k); }
+            res = fmax(res, fabs(av - g.ok.values[k] * *at(g.ok.vectors, i, k)));
+        }
+        for 0..buckets : q {
+            double dot = 0.0;
+            for 0..buckets : i { dot += *at(g.ok.vectors, i, k) * *at(g.ok.vectors, i, q); }
+            orth = fmax(orth, fabs(dot - (k == q ? 1.0 : 0.0)));
+        }
+    }
+    fails += ok("26 x 26: values descending", descending);
+    fails += ok("26 x 26: A v = lambda v", res <= 1e-13 * g.ok.values[0]);
+    fails += ok("26 x 26: vectors orthonormal", orth <= 1e-13);
+    fails += ok("26 x 26: the level factor's loadings positive", *at(g.ok.vectors, 0, 0) > 0.0 && *at(g.ok.vectors, buckets - 1, 0) > 0.0);
+
+    // Scores: each column's mean zero, its variance the eigenvalue.
+    Result<string, matrix> s = scores(d, g.ok.vectors);
+    double worst = 0.0;
+    for 0..3 : k {
+        double mean = 0.0;
+        double var = 0.0;
+        for 0..days : t { mean += *at(s.ok, t, k); }
+        mean /= double(days);
+        for 0..days : t { var += (*at(s.ok, t, k) - mean) * (*at(s.ok, t, k) - mean); }
+        var /= double(days - 1);
+        worst = fmax(worst, fmax(fabs(mean), fabs(var - g.ok.values[k]) / g.ok.values[k]));
+    }
+    fails += ok("scores: mean zero, variance the eigenvalue", worst <= 1e-12);
+    fails += ok("scores of the wrong shape refused",
+                scores(d, matrix_base<double>(2, 2, [1.0, 0.0, 0.0, 1.0])).tag == Result<string, matrix>::error);
+
+    matrix neg = g.ok.vectors;
+    for 0..buckets : i { *at(neg, i, 1) = -*at(neg, i, 1); }
+    Result<string, double[]> same = vector_similarity(g.ok.vectors, neg);
+    fails += ok("similarity whatever the sign", fabs(same.ok[0] - 1.0) < 1e-14 && fabs(same.ok[1] - 1.0) < 1e-14);
+    Result<string, double[]> cross = vector_similarity(matrix_base<double>(2, 1, [1.0, 0.0]), matrix_base<double>(2, 1, [0.0, 1.0]));
+    fails += ok("orthogonal vectors 0", cross.ok[0] == 0.0);
+
+    if (fails == 0) { print("[OK] pca"); }
+    return fails;
+}

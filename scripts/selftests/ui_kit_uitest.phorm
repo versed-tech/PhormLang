@@ -1,0 +1,240 @@
+// Self-test: `ui_kit`, the layer an application actually builds on.
+//
+// `uiw_uitest` covers the WIDGETS and carries its own preamble wrappers -- its
+// `add_tab` is a second copy of this module's -- so a rule that lives in the
+// kit's `add_tab` is invisible there. This file imports the kit and calls the
+// real thing.
+//
+// THE PANE CHAIN is what it starts with: pstack > pane > tabs, the arrangement
+// `split_active_tab` grows and a drag rearranges.
+import std;
+import testkit;
+import ui;
+import ui_core;
+import ui_style;
+import ui_pack;
+import ui_kit;
+import ui_widget_gen;
+
+#module_dir "scripts/modules/uiw";
+
+using enum Widget = #graft ui_widget_enum("scripts/modules/uiw");
+using struct WidgetTree = #graft ui_widget_tree();
+#graft ui_widget_dispatch("scripts/modules/uiw");
+
+// The bar this page is a TAB OF, or -1.
+//
+// The IMMEDIATE parent. "Is there a Tabs anywhere above it" answers yes to the
+// bug: a page spliced into ANOTHER page's column is still somewhere under that
+// pane's bar, several levels down, while having no tab and no title of its own.
+function bar_of_page(WidgetTree* t, int n) -> int {
+    if (n < 0) { return -1; }
+    int p = t.parent[size_t(n)];
+    if (p < 0) { return -1; }
+    if (t.nodes[size_t(p)].tag != Widget::tabs) { return -1; }
+    return p;
+}
+
+// Which way a PaneStack lays its children out. Read rather than inferred from
+// rects: two panes can be stacked and still share a left edge, so the rects agree
+// with the axis without establishing it.
+function pstack_axis(WidgetTree* t, int n) -> u8 {
+    if (n < 0) { return 255; }
+    pstack.State* p = as_pstack(&t.nodes, n);
+    if (p ==@ null) { return 254; }
+    return p.layout.axis;
+}
+
+// Who would claim a drop at this point: `tree_bubble`'s walk without the apply,
+// so a whole region can be asked about without rebuilding the tree per point.
+function claimer_at(WidgetTree* t, int dragged, int x, int y) -> int {
+    int n = tree_hit(t, t.root, x, y);
+    while (n >= 0) {
+        if (tree_is_descendant(t, dragged, n)) { n = t.parent[size_t(n)]; continue; }
+        if (n < int(len(t.acceptsDrop)) && !t.acceptsDrop[n]) {
+            n = t.parent[size_t(n)];
+            continue;
+        }
+        WidgetCmd c = widget_drop(&t.nodes[size_t(n)], t.rects[size_t(n)], dragged, x, y);
+        if (c.tag != WidgetCmd::Ignore) { return n; }
+        n = t.parent[size_t(n)];
+    }
+    return -1;
+}
+
+// A SESSION'S PAGE IS A COLUMN -- a transcript with a prompt under it -- which is
+// what `open_session` builds and what makes this bug reachable. A bare leaf page
+// has nothing in the bubble path to claim a drop, so a test using one cannot see
+// it.
+function add_session_page(WidgetTree* t) -> int {
+    int col = add_stack(t, AXIS_VERTICAL);
+    add_child_flex(t, col, add_doc(t), 0, 1);
+    add_child_flex(t, col, add_input(t), STACK_CONTENT, 0);
+    return col;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- a tab dropped ANYWHERE stays inside the pane system ------------------
+    //
+    // Dragging a tab toward another pane's bar and MISSING it must not splice the
+    // page into that pane's own column: no Pane, no Tabs, no bar -- and therefore
+    // nothing left to grab and drag back.
+    //
+    // SWEPT, NOT SAMPLED: the failure lives in a REGION, most of the pane's body.
+    // Asked of every point: whatever claims a drop must either DECLARE A
+    // ChildType, so the tree layer wraps the page back into a Pane holding a Tabs,
+    // or BE a bar, which is a merge into one that exists. Anything else drops the
+    // page out of the pane system silently.
+    {
+        WidgetTree t = WidgetTree();
+        t.core.cellW = 1;
+        t.core.cellH = 1;
+        // Measured on the lattice: this file asserts layout, not type.
+        install_cell_text_service(&t.core);
+        t.core.fontPx = 1;
+
+        int shell = add_stack(&t, AXIS_VERTICAL);
+        int panes = add_pstack(&t);
+        int bar = add_tabs(&t);
+        tree_attach(&t, panes, tree_fit(&t, panes, bar), 0);
+        add_child_flex(&t, shell, panes, 0, 1);
+
+        int one = add_session_page(&t);
+        int two = add_session_page(&t);
+        add_tab(&t, bar, one, "one");
+        add_tab(&t, bar, two, "two");
+
+        t.root = shell;
+        t.focus = one;
+        tree_paint(&t, Rect(0, 0, 80, 24));
+
+        BoolResult sp = split_active_tab(&t, AXIS_HORIZONTAL);
+        fails += ok("the split succeeded", sp.tag == BoolResult::ok);
+        tree_paint(&t, Rect(0, 0, 80, 24));
+        fails += ok("and both pages have a bar",
+                    bar_of_page(&t, one) >= 0 && bar_of_page(&t, two) >= 0);
+
+        Rect area = t.rects[size_t(panes)];
+        int escapes = 0;
+        for 0..size_t(area.h) : yi {
+            for 0..size_t(area.w) : xi {
+                int n = claimer_at(&t, one, area.x + int(xi), area.y + int(yi));
+                if (n < 0) { continue; }
+                bool wraps = widget_child_type(&t.nodes[size_t(n)]) >= 0;
+                bool isBar = t.nodes[size_t(n)].tag == Widget::tabs;
+                if (!wraps && !isBar) { ++escapes; }
+            }
+        }
+        fails += eq_i("no point in the pane area drops a page out of the pane system",
+                      escapes, 0);
+
+        // AND APPLIED, because the sweep asks about the command and this asks about
+        // the result: drop low in the other pane, well clear of its bar, and the
+        // page must still have a bar of its own.
+        Rect other = t.rects[size_t(bar_of_page(&t, two))];
+        tree_drop(&t, t.root, one, other.x + other.w / 4, other.y + other.h - 2);
+        tree_paint(&t, Rect(0, 0, 80, 24));
+        fails += ok("a missed drop leaves the page under a bar",
+                    bar_of_page(&t, one) >= 0);
+    }
+
+    // --- the merge back, which is the gesture that was being attempted ---------
+    {
+        WidgetTree t = WidgetTree();
+        t.core.cellW = 1;
+        t.core.cellH = 1;
+        // Measured on the lattice: this file asserts layout, not type.
+        install_cell_text_service(&t.core);
+        t.core.fontPx = 1;
+
+        int shell = add_stack(&t, AXIS_VERTICAL);
+        int panes = add_pstack(&t);
+        int bar = add_tabs(&t);
+        tree_attach(&t, panes, tree_fit(&t, panes, bar), 0);
+        add_child_flex(&t, shell, panes, 0, 1);
+
+        int one = add_session_page(&t);
+        int two = add_session_page(&t);
+        add_tab(&t, bar, one, "one");
+        add_tab(&t, bar, two, "two");
+        t.root = shell;
+        t.focus = one;
+        tree_paint(&t, Rect(0, 0, 80, 24));
+
+        // Checked rather than propagated: `main` returns an int, so there is no
+        // enum for `!` to propagate into.
+        fails += ok("the split succeeded",
+                    split_active_tab(&t, AXIS_HORIZONTAL).tag == BoolResult::ok);
+        tree_paint(&t, Rect(0, 0, 80, 24));
+        int splitBar = bar_of_page(&t, one);
+        fails += ok("the split put the page in a bar of its own", splitBar >= 0);
+        fails += ok("which is not the one it came from", splitBar != bar_of_page(&t, two));
+
+        // ON the other pane's title row: the plainest "put it here" there is.
+        Rect dst = t.rects[size_t(bar_of_page(&t, two))];
+        tree_drop(&t, t.root, one, dst.x + 1, dst.y);
+        tree_paint(&t, Rect(0, 0, 80, 24));
+        fails += ok("a drop on the bar merges the two back into one",
+                    bar_of_page(&t, one) == bar_of_page(&t, two));
+    }
+
+    // --- dragging ACROSS the pane axis stacks, dragging ALONG it reorders ------
+    //
+    // A drag near the TOP or BOTTOM edge -- "put this one under that one" -- must
+    // stack the panes, not put them side by side again. The two assertions are
+    // the same drop at two edges: a handler that ignores the axis passes one and
+    // fails the other.
+    {
+        WidgetTree t = WidgetTree();
+        t.core.cellW = 1;
+        t.core.cellH = 1;
+        // Measured on the lattice: this file asserts layout, not type.
+        install_cell_text_service(&t.core);
+        t.core.fontPx = 1;
+
+        int shell = add_stack(&t, AXIS_VERTICAL);
+        int panes = add_pstack(&t);
+        int bar = add_tabs(&t);
+        tree_attach(&t, panes, tree_fit(&t, panes, bar), 0);
+        add_child_flex(&t, shell, panes, 0, 1);
+
+        int one = add_session_page(&t);
+        int two = add_session_page(&t);
+        add_tab(&t, bar, one, "one");
+        add_tab(&t, bar, two, "two");
+        t.root = shell;
+        t.focus = one;
+        tree_paint(&t, Rect(0, 0, 80, 24));
+        fails += ok("the split succeeded",
+                    split_active_tab(&t, AXIS_HORIZONTAL).tag == BoolResult::ok);
+        tree_paint(&t, Rect(0, 0, 80, 24));
+
+        // The pane that stayed, and the container both panes sit in.
+        int stayed = tree_parent(&t, bar_of_page(&t, two));
+        int row = tree_parent(&t, stayed);
+        Rect sr = t.rects[size_t(stayed)];
+
+        // ACROSS: near its BOTTOM edge means "stack me under this one".
+        tree_drop(&t, t.root, one, sr.x + sr.w / 2, sr.y + sr.h - 1);
+        tree_paint(&t, Rect(0, 0, 80, 24));
+        int movedPane = tree_parent(&t, bar_of_page(&t, one));
+        int pairing = tree_parent(&t, movedPane);
+        fails += ok("a drop across the axis keeps the page a tab of its own bar",
+                    bar_of_page(&t, one) >= 0);
+        fails += ok("and the two panes now share a container",
+                    pairing == tree_parent(&t, stayed) && pairing >= 0);
+        fails += eq_i("laid out on the OTHER axis, so they are stacked",
+                      pstack_axis(&t, pairing), AXIS_VERTICAL);
+        fails += ok("which is a new container, not the row they came from",
+                    pairing != row);
+
+        // The moved pane is UNDER the one it was dropped on, not over it.
+        fails += ok("and it sits below the pane it was dropped on",
+                    t.rects[size_t(movedPane)].y > t.rects[size_t(stayed)].y);
+    }
+
+    // No result line here: testkit's #on_exit prints it.
+    return fails;
+}

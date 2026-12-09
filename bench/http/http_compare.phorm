@@ -1,0 +1,366 @@
+// =============================================================================
+// http_compare.phorm -- Phorm's web stack raced against Node, Flask and FastAPI.
+//
+// Same routes, same response bodies, one load generator, hardened the way
+// bench/native.phorm is hardened: powercfg clock pin, affinity mask on every
+// server child, warm-up before timing, INTERLEAVED rounds (a round drives every
+// server before the next round starts, so machine drift hits all columns
+// equally instead of landing on whichever ran last), min-within-round, trimmed
+// mean across rounds, CoV% per column, and a verdict that is only believed when
+// it exceeds the noise.
+//
+// Table shape: columns = servers, rows = endpoints, baseline column = phorm.
+//
+// The load generator is Phorm (httpload.phorm), not a Python client. That
+// matters: a CPython thread-pool client tops out well below what these servers
+// can serve, so racing them against it measures the client. Contrast
+// loopback_ceiling.phorm, which measures the host's own loopback ceiling.
+//
+// PARITY, stated rather than assumed -- all four serve byte-identical bodies:
+//   GET /            -> "<h1>Welcome to Phorm!</h1><p>A web server written in Phorm.</p>"
+//   GET /hello?name= -> "Hello, <name>!"
+//   GET /api/users   -> ["alice","bob","charlie"]
+// Known differences: server_demo runs use(cors) + use(compression) and Node
+// sets the CORS header, while Flask/FastAPI set neither. Compression never
+// fires -- the client sends no Accept-Encoding -- so the residual difference is
+// one response header on two of the four. Everything else is matched.
+//
+// Adding a stack is one entry in build_servers(): label, argv, port, and any env. Nothing else needs
+// to change; the table grows a column.
+//
+// Usage:
+//   phorm bench/http/http_compare.phorm [--servers a,b] [--rounds N]
+//        [--requests N] [--concurrency N] [--keepalive 0|1] [--affinity HEX]
+//
+// Requires on PATH / installed: node, python with flask + fastapi + uvicorn.
+// A server that fails to start is reported and skipped, not silently zero.
+// =============================================================================
+
+import io;
+import string;
+import array;
+import optional;
+import result;
+import process;
+import umap;
+import oset;
+import args;
+import pipeline;
+import httpload;
+
+string ROOT;
+string PHORM_EXE;
+string DEFAULT_MODS;
+
+// The Python on PATH: on Windows the `py` launcher (a bare `python` there is often the Store's
+// stub, which runs nothing), elsewhere python3.
+#if (PLATFORM == "Windows")
+const char* DEFAULT_PYTHON = "py";
+#else
+const char* DEFAULT_PYTHON = "python3";
+#endif
+
+struct ServerSpec {
+    string   label;
+    string   exe;
+    string[] argv_rest;
+    int      port;
+    bool     needs_phorm_env;   // Phorm children need modules path + JIT
+    int      workers;           // PHORM_WORKERS for Phorm children
+};
+
+function ServerSpec(string label, string exe, string[] argv_rest, int port,
+                    bool needs_phorm_env) -> ServerSpec {
+    ServerSpec s;
+    s.label = label;
+    s.exe = exe;
+    s.argv_rest = argv_rest;
+    s.port = port;
+    s.needs_phorm_env = needs_phorm_env;
+    s.workers = 8;
+    return s;
+}
+
+struct Endpoint { string tag; string path; };
+
+function Endpoint(string tag, string path) -> Endpoint {
+    Endpoint e;
+    e.tag = tag;
+    e.path = path;
+    return e;
+}
+
+function rust_exe(string name) -> string {
+    return ROOT + "/bench/http/rust_servers/target/release/" + name + ".exe";
+}
+
+// cargo build --release, mirroring bench/actor_vs_tokio.phorm.
+function build_rust() -> bool {
+    print("[http_compare] building the Rust servers (cargo build --release)...");
+    string[] argv = ["cargo", "build", "--release"];
+    RunOpts o = RunOpts();
+    o.cwd = _win(ROOT + "/bench/http/rust_servers");
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok) {
+        print("[http_compare] cargo not found or failed to start.");
+        return false;
+    }
+    if (r.ok.exit_code != 0) {
+        print(`[http_compare] cargo build failed (exit {r.ok.exit_code}).`);
+        // A common cause: MSYS's /usr/bin/link shadowing
+        // MSVC link.exe, which only happens when the driver was launched from
+        // a bash shell. Say so rather than leaving a bare exit code.
+        print("[http_compare]   if this says link.exe failed, run the driver from");
+        print("[http_compare]   PowerShell (the VS environment), or pass --skip-build.");
+        string e = bytes_to_string(&r.ok.stderr);
+        if (!empty(e)) { print(e); }
+        return false;
+    }
+    return true;
+}
+
+// Distinct ports per stack: servers run one at a time, but a just-killed
+// listener can leave the port in TIME_WAIT and make the next start flaky.
+//
+// `workers` sets every stack's parallelism: PHORM_WORKERS for the Phorm servers,
+// tokio's worker_threads, node `cluster` workers, and uvicorn worker processes for
+// FastAPI and Flask (served as WSGI by uvicorn, not by Flask's development server).
+// The thread-per-connection pair (phorm-min-thr, rust-std) runs a thread per
+// client connection, `--concurrency` of them, which is `workers` by default.
+function build_servers(string python_exe, int workers) -> ServerSpec[] {
+    ServerSpec[] all;
+
+    string[] phorm_args = ["-O2", ROOT + "/scripts/server_demo.phorm"];
+    ServerSpec ph = ServerSpec("phorm", PHORM_EXE, phorm_args, 9091, true);
+    ph.workers = workers;
+    push(all, ph);
+
+    // Hand-rolled Phorm, the like-for-like opponent for the Rust/Node rows:
+    // same three-branch match on raw sockets, no framework. phorm-min is
+    // actors (<-> rust-tokio), phorm-min-thr is thread-per-connection
+    // (<-> rust-std). Without these, the Rust rows would be compared against
+    // server_demo's routing + middleware, and framework overhead would read as
+    // a language result.
+    string[] pmin_args = ["-O2", ROOT + "/bench/http/phorm_min_server.phorm", "9106", "0"];
+    ServerSpec pmin = ServerSpec("phorm-min", PHORM_EXE, pmin_args, 9106, true);
+    pmin.workers = workers;
+    push(all, pmin);
+
+    string[] pmint_args = ["-O2", ROOT + "/bench/http/phorm_min_server.phorm", "9107", "1"];
+    ServerSpec pmint = ServerSpec("phorm-min-thr", PHORM_EXE, pmint_args, 9107, true);
+    pmint.workers = workers;
+    push(all, pmint);
+
+    string[] rstd_args = ["9104"];
+    push(all, ServerSpec("rust-std", rust_exe("rust_std_server"), rstd_args, 9104, false));
+
+    string[] rtok_args = ["9105", to_string(workers)];
+    push(all, ServerSpec("rust-tokio", rust_exe("rust_tokio_server"), rtok_args, 9105, false));
+
+    string[] node_args = [ROOT + "/bench/http/node_bench_mw.js", "9101", to_string(workers)];
+    push(all, ServerSpec("node", "node", node_args, 9101, false));
+
+    string[] flask_args = [ROOT + "/bench/http/flask_bench_server.py", "9102", to_string(workers)];
+    push(all, ServerSpec("flask", python_exe, flask_args, 9102, false));
+
+    string[] fastapi_args = [ROOT + "/bench/http/fastapi_bench_server.py", "9103", to_string(workers)];
+    push(all, ServerSpec("fastapi", python_exe, fastapi_args, 9103, false));
+
+    return all;
+}
+
+function start_server(const ServerSpec* spec, string mask_hex) -> ProcResult<Process> {
+    string[] argv;
+    push(argv, spec.exe);
+    for spec.argv_rest : a { push(argv, a); }
+
+    RunOpts opts = RunOpts();
+    opts.affinity_mask = parse_hex_u64(mask_hex);
+    // Swallow the child's chatter: uvicorn and node both write banners, and a
+    // full pipe would block the server mid-benchmark.
+    opts.stdout_mode = Stdio::Null;
+    opts.stderr_mode = Stdio::Null;
+    // node and uvicorn run their workers as child processes, which a plain kill of
+    // the parent would leave running, holding the port.
+    opts.kill_tree = true;
+    if (spec.needs_phorm_env) {
+        opts.env_keys = ["PHORM_MODULES_PATH", "PHORM_JIT", "PHORM_WORKERS"];
+        opts.env_vals = [DEFAULT_MODS, "1", to_string(spec.workers)];
+    }
+    return start(&argv, opts);
+}
+
+function main(int argc, char** argv) -> int {
+    ROOT = _derive_root_abs(argv[0], 3);
+    PHORM_EXE = phorm_exe_of(ROOT);
+    DEFAULT_MODS = ROOT + "/bench/kernels;" + ROOT + "/bench;" + ROOT + "/scripts/modules";
+
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("rounds", char(0),
+        "measured rounds per server (interleaved)"), "5"));
+    push(specs, with_default(int_opt("requests", char(0),
+        "requests per endpoint per round"), "2000"));
+    push(specs, with_default(int_opt("concurrency", char(0),
+        "client connections"), "8"));
+    push(specs, with_default(int_opt("keepalive", char(0),
+        "1 = reuse a connection per worker, 0 = connect per request"), "1"));
+    push(specs, with_default(str_opt("affinity", char(0),
+        "CPU affinity mask (hex) for server children; 0 = inherit"), "0"));
+    push(specs, str_opt("servers", char(0),
+        "comma-separated subset of: phorm,rust-std,rust-tokio,node,flask,fastapi (default all)"));
+    push(specs, with_default(int_opt("workers", char(0),
+        "server threads where the stack has a knob: PHORM_WORKERS and tokio worker_threads (default = concurrency)"), "0"));
+    push(specs, flag("skip-build", char(0),
+        "do not run cargo build for the Rust servers"));
+    push(specs, with_default(str_opt("python", char(0),
+        "python interpreter for the flask/fastapi servers"),
+        DEFAULT_PYTHON));
+
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/http/http_compare: {parsed.error}`);
+        print(format_usage(string_view("bench/http/http_compare.phorm"), specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+
+    int rounds      = get_int_or(r, string_view("rounds"), 5);
+    int requests    = get_int_or(r, string_view("requests"), 2000);
+    int concurrency = get_int_or(r, string_view("concurrency"), 8);
+    int keepalive   = get_int_or(r, string_view("keepalive"), 1);
+    string mask_hex = string(get_str_or(r, string_view("affinity"), string_view("0")));
+    string want     = string(get_str_or(r, string_view("servers"), string_view("")));
+    string python_exe = string(get_str_or(r, string_view("python"), string_view(DEFAULT_PYTHON)));
+
+    int workers = get_int_or(r, string_view("workers"), 0);
+    if (workers <= 0) { workers = concurrency; }
+
+    ServerSpec[] all = build_servers(python_exe, workers);
+    ServerSpec[] servers;
+    if (empty(want)) {
+        for all : s { push(servers, s); }
+    } else {
+        string[] names = split_csv(want);
+        // Preserve build_servers order so phorm stays the baseline column.
+        for all : s {
+            for names : n { if (n == s.label) { push(servers, s); break; } }
+        }
+    }
+    if (empty(servers)) {
+        print("[http_compare] no servers selected");
+        return 1;
+    }
+
+    // Build the Rust side only if it is actually in the run.
+    bool wants_rust = false;
+    for servers : s {
+        if (s.label == "rust-std" || s.label == "rust-tokio") { wants_rust = true; }
+    }
+    if (wants_rust && !get_flag(r, string_view("skip-build"))) {
+        if (!build_rust()) { return 1; }
+    }
+
+    Endpoint[] endpoints;
+    push(endpoints, Endpoint("home", "/"));
+    push(endpoints, Endpoint("hello", "/hello?name=Phorm"));
+    push(endpoints, Endpoint("users", "/api/users"));
+
+    string host = "127.0.0.1";
+
+    string saved = powercfg_pin(parse_hex_u64(mask_hex));
+    print(`[http_compare] clock pinned, affinity={mask_hex}, rounds={rounds}, servers={int(len(servers))}`);
+    print(`[http_compare] {requests} requests/endpoint, concurrency {concurrency}, keepalive={keepalive}`);
+
+    umap<string, double[]> data;
+    oset<string> all_tags;
+    string[] labels;
+    for servers : s { push(labels, s.label); }
+
+    for 0..rounds : round {
+        print(`[http_compare] round {round + 1}/{rounds}`);
+        for servers : spec {
+            ProcResult<Process> pr = start_server(spec, mask_hex);
+            if (pr.tag != ProcResult<Process>::ok) {
+                print(`[http_compare]   {spec.label}: FAILED TO START ({spec.exe})`);
+                continue;
+            }
+            Process proc = pr.ok;
+
+            // uvicorn and flask take a moment to bind; give them a real window
+            // rather than declaring a slow starter dead.
+            if (!wait_for_server(host, spec.port, 15000)) {
+                print(`[http_compare]   {spec.label}: never accepted on port {spec.port}`);
+                kill(&proc);
+                continue;
+            }
+
+            // Warm-up, untimed: JIT for Phorm, and first-request lazy setup for
+            // every other stack. Timing it would charge each server for work
+            // that a real deployment pays once.
+            LoadResult warm = http_load(host, spec.port, "/", 200, concurrency, keepalive, 5000);
+
+            string[] pairs;
+            for endpoints : ep {
+                LoadResult lr = http_load(host, spec.port, ep.path, requests,
+                                          concurrency, keepalive, 5000);
+                if (lr.ok <= 0) {
+                    print(`[http_compare]   {spec.label} {ep.tag}: 0/{requests} succeeded`);
+                    continue;
+                }
+                if (lr.ok < requests) {
+                    print(`[http_compare]   {spec.label} {ep.tag}: only {lr.ok}/{requests} succeeded`);
+                }
+                double us_per_req = (lr.elapsed_ms * 1000.0) / double(lr.ok);
+                push(pairs, ep.tag);
+                push(pairs, to_string(us_per_req));
+            }
+            if (!empty(pairs)) { record_round(&data, &all_tags, spec.label, pairs); }
+
+            kill(&proc);
+            // Let the listener drop before the next stack binds its own port.
+            sleep_ms(200);
+        }
+    }
+
+    powercfg_restore(saved);
+
+    render_table(&data, &all_tags, labels);
+
+    // us/req is what the reduction wants (lower is better); req/s is what a
+    // reader of an HTTP benchmark expects. Print both rather than making
+    // anyone invert a table in their head.
+    print("");
+    print("Throughput (req/s, from the same trimmed means):");
+    print("");
+    string header = "endpoint      ";
+    for labels : l { header += pad_left(l, 15); }
+    print(header);
+    string[] tag_list;
+    for all_tags : t { push(tag_list, t); }
+    sort(tag_list);
+    for tag_list : tag {
+        string row = pad_right(tag, 14);
+        for labels : l {
+            string key = tag + string("#") + l;
+            string cell = "-";
+            if (contains(&data, key)) {
+                double us = trimmed_mean(*get(&data, key));
+                if (us > 0.0) { cell = to_fixed(1000000.0 / us, 0); }
+            }
+            row += pad_left(cell, 15);
+        }
+        print(row);
+    }
+    print("");
+    print("Every stack answers the same request with the same bytes, and the load");
+    print("client is Phorm, so the generator is not the bottleneck. Read a delta only");
+    print("when the verdict column above calls it (|delta| must exceed both CoVs).");
+    print("");
+    print(`Parallelism is matched: {workers} workers for every stack (Phorm, tokio, node`);
+    print("cluster, uvicorn processes for fastapi and flask); phorm-min-thr and rust-std");
+    print("run a thread per connection.");
+    print("The Rust rows are hand-rolled HTTP; server_demo is a routing + middleware");
+    print("framework, so that pair is a runtime comparison, not framework parity.");
+    return 0;
+}

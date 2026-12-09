@@ -1,0 +1,478 @@
+// LogView -- a scrolling, selectable ring of styled lines.
+//
+// The mutators take `State*` rather than copying the node out of the enum and
+// storing it back, where every write-back is a chance to drop the store.
+//
+// A leaf: no children.
+import ui;
+import ui_core;
+import array;
+import string;
+
+// Scrollback with a viewport. `scroll` counts lines from the BOTTOM: 0 is
+// pinned to the newest line, which is what a log should do when it grows while
+// you are not looking at it.
+export struct State {
+    // What this pane calls itself. A tab bar draws it, via the walker forwarding
+    // `label()` -- rather than an entry in a parallel array on Tabs that would
+    // have to be kept in step with the child list.
+    string name;
+
+    // Spans, not strings: a line is a sequence of styled runs, so a timestamp
+    // can be muted while the message beside it is an error. The text is DERIVED
+    // (span_text) wherever selection or copy needs it, rather than kept
+    // alongside as a parallel array -- two stores of the same thing are two
+    // things that can disagree.
+    Span[][] lines;
+    int scroll;
+    size_t cap;      // oldest lines are dropped past this
+
+    // Rows the last paint had available. A scroll clamp needs it -- you can
+    // only scroll back by the lines that do NOT fit -- and height is only known
+    // at paint time, not when the key arrives.
+    int viewRows;
+
+    // Line-based selection, as a MODE rather than a modifier. Lines, not
+    // characters: a log is read and copied by the line, and a character-level
+    // model needs a cursor column, wrapping rules and hit-testing by measured
+    // position that a log deliberately does without.
+    bool selecting;
+    int selAnchor;    // line index where selection started
+    int selCursor;    // line index the user has moved to
+
+    // This pane is a DOCUMENT, not a live log. Two consequences, and they are
+    // the same intent at two content sizes: text that does not fill the pane
+    // sits at the top rather than the bottom, and text that OVERFLOWS rests
+    // showing its first lines rather than its last. A help list whose heading
+    // has scrolled off before anyone touched it is as wrong as one floating at
+    // the bottom of a blank pane; both are the live-log convention applied to
+    // something that is not a live log.
+    //
+    // AN EXTRA CONTEXT this pane paints under, empty for none. It is how a pane says
+    // "bigger type" or "this family": a pack qualifies the root with it
+    // (`default@theme-sample` with a size), every style in the pane is seeded from
+    // that root, and the lines lay out in whatever face the result names.
+    //
+    // On the widget rather than derived from anything, because "this pane is bigger
+    // type" is a property of the pane, not of its content or its size.
+    string ctx;
+    // The pitch the last paint spaced its rows by, for `interactive`, which counts
+    // rows without painting.
+    i32 lineH;
+    // ...and the advance, which is the scrollbar's width.
+    i32 charW;
+    // The scrollbar, while it is held.
+    ScrollDrag bar;
+
+    // Defaults to false -- the behaviour this widget was written for.
+    bool anchorTop;
+    // Whether the resting scroll has been placed for the CURRENT content.
+    // Cleared when the lines are replaced, so a rebuilt document returns to its
+    // top; not touched by scrolling, so a reader who scrolled away stays there.
+    bool anchored;
+};
+
+export function State() -> State {
+    State result;
+    result.scroll = 0;
+    result.cap = 1000;
+    return result;
+}
+
+export function State(size_t cap) -> State {
+    State result;
+    result.scroll = 0;
+    result.cap = cap;
+    return result;
+}
+
+// You can only scroll back by the lines that do NOT fit.
+export function max_scroll(State* l) -> int {
+    int visible = l.viewRows;
+    if (visible < 1) { visible = 1; }
+    int m = int(l.lines.len()) - visible;
+    if (m < 0) { m = 0; }
+    return m;
+}
+
+export function append_spans(State* l, Span[] line) -> void {
+    l.lines.push(line);
+    // Bound the scrollback. Dropping from the front keeps the newest, which is
+    // what a log wants; an unbounded one is a slow leak in a program designed to
+    // run all day.
+    int evicted = 0;
+    while (l.lines.len() > l.cap) { erase(l.lines, 0); ++evicted; }
+
+    // A log that GROWS while the user is reading it must not drag their view
+    // along. `scroll` counts back from the newest, so appending a line moves the
+    // bottom of the window forward by one and the user silently ends up looking
+    // at different lines; with a tick-driven log that is a continuous crawl.
+    // Compensate by scrolling back one, which pins the same LINES in place.
+    //
+    // Eviction needs the same +1, not a -1: when the cap is saturated the total
+    // does not change, but every line shifts down one index, so the
+    // bottom-relative offset has to grow to stay on the same content.
+    //
+    // scroll == 0 means "following the newest", the one case where moving with
+    // the log is exactly what the user wants.
+    if (l.scroll > 0) {
+        int m = max_scroll(l);
+        l.scroll += 1;
+        if (l.scroll > m) { l.scroll = m; }
+    }
+
+    // Selection anchors are INDICES, and eviction shifted them. Without this the
+    // selection silently slides onto lines the user never chose -- selecting
+    // [A4,A5] and receiving one line would yield [A5,NEW]. If it has been entirely
+    // evicted there is nothing left to hold, so drop out of selection mode
+    // rather than clamp onto an arbitrary surviving line.
+    if (l.selecting && evicted > 0) {
+        l.selAnchor -= evicted;
+        l.selCursor -= evicted;
+        if (l.selAnchor < 0 && l.selCursor < 0) {
+            l.selecting = false;
+        } else {
+            if (l.selAnchor < 0) { l.selAnchor = 0; }
+            if (l.selCursor < 0) { l.selCursor = 0; }
+        }
+    }
+}
+
+// Plain text, default styling. Forwards rather than duplicating the eviction and
+// scroll bookkeeping, which is the part that has to stay identical between the
+// two entry points.
+export function append(State* l, string line) -> void {
+    Span[] one;
+    one.push(Span(line));
+    append_spans(l, one);
+}
+
+export function paint(UiCore* c, State* l, Rect r, bool focused) -> void {
+    // ONE LINE PER ROW, at the pitch of this pane's text -- resolved under the pane's
+    // contexts, which the walker pushed, so a pane in bigger type spaces its rows to
+    // match and counts fewer of them.
+    TextMetrics tm = text_metrics(c, "default");
+    l.lineH = tm.lineH;
+    l.charW = tm.charW;
+    i32 rows = r.h / tm.lineH;
+
+    // The viewport height is only known here, and the scroll clamp needs it.
+    l.viewRows = rows;
+
+    // A document rests at its FIRST line. `scroll` counts back from the newest,
+    // so the top is `max_scroll` -- which needs the height, and the height is
+    // only known here. Done once per content rather than every frame, or a
+    // reader could never scroll a document at all.
+    if (l.anchorTop && !l.anchored) {
+        l.anchored = true;
+        l.scroll = max_scroll(l);
+    }
+
+    // ...and CLAMP here too, not only on a key. A resize changes what fits with
+    // no key pressed, so a window that grew would otherwise paint past the top
+    // and leave blank rows under a log that plainly has content.
+    int m = max_scroll(l);
+    if (l.scroll > m) { l.scroll = m; }
+    if (l.scroll < 0) { l.scroll = 0; }
+
+    int total = int(l.lines.len());
+    if (r.w > 0) { _paint_lines(c, l, r, tm, rows, total); }
+
+    // The scrollbar is an OVERLAY, and only while scrolled -- and emitted AFTER the
+    // lines, because the display list is the z-order and it sits on top of them. A
+    // permanent bar in a pane that cannot scroll is an instrument reporting on
+    // something that does not happen, and at scroll==0 -- the resting state a log
+    // spends nearly all its time in -- there is nothing to report either.
+    // Translucent because it sits ON the text rather than beside it, so a line long
+    // enough to reach the edge shows through instead of being pushed aside for a bar
+    // that is usually not there.
+    if (l.scroll > 0 && r.w >= 1) {
+        // ONE STYLE OWNS THE WHOLE SCROLLBAR: colour, width and translucency, so
+        // "the bar sits ON the text rather than beside it" is a decision a pack can
+        // soften or drop.
+        ResolvedStyle sb = style_of(c, "scrollbar");
+        // A PIXEL strip down the right edge, one character wide; the thumb itself is
+        // the style's width, centred in the strip by the surface, so the strip is a
+        // placement hint rather than a reserved column.
+        paint_scrollbar(&c.decor, scrollbar_strip(r, tm.charW, AXIS_VERTICAL),
+                        sb.fg, total, rows, l.scroll, sb.outlineWidth.top,
+                        AXIS_VERTICAL);
+    }
+}
+
+function _paint_lines(UiCore* c, State* l, Rect r, TextMetrics tm, i32 rows,
+                      int total) -> void {
+    // scroll counts back from the newest line, so the last visible line is
+    // total-1-scroll and we walk upward from there.
+    int last = total - 1 - l.scroll;
+    // WHERE SHORT CONTENT SITS -- and there is no single right answer, which is
+    // why it is a field rather than a decision made here.
+    //
+    // The walk goes upward from the newest line, so the row it starts on is the
+    // row the newest line occupies. At `r.h - 1` that is always the bottom, and
+    // for a LIVE log that is what you want: the newest line stays in one place
+    // as the log fills, so the eye does not have to track it. Chat windows do
+    // the same thing for the same reason.
+    //
+    // It is wrong for a pane of STATIC text. A help list of nineteen lines in a
+    // thirty-five row pane floats at the bottom under a block of blank rows and
+    // reads as a pane that failed to draw -- and nothing about a fixed help list
+    // benefits from a convention designed for content that arrives over time.
+    //
+    // Once content fills the pane the two anchors are identical, so this only
+    // ever decides the short case.
+    i32 startRow = rows - 1;
+    if (l.anchorTop && total < int(rows)) { startRow = i32(total) - 1; }
+    for (i32 row = startRow; row >= 0; --row) {
+        // Not decoration: without this the index walks off the front of the
+        // array and the line read is garbage.
+        if (last < 0) { break; }
+        i32 y = r.y + row * tm.lineH;
+        // A selected line gets a BACKGROUND, not reverse video. A line can be
+        // themed, so inverting it makes the selection's background whatever colour that
+        // line's text happened to be -- so a selection spanning an error and an
+        // info line is two different colours, and reads as two selections. A
+        // constant background keeps the band continuous and leaves each line's
+        // own colour intact.
+        u32 lineBg = COLOR_DEFAULT;
+        if (l.selecting) {
+            int lo = l.selAnchor;
+            int hi = l.selCursor;
+            if (lo > hi) { int sw = lo; lo = hi; hi = sw; }
+            if (last >= lo && last <= hi) {
+                lineBg = style_of(c, "selection").bg;
+                // Full width, not just the text: a highlight that stops at the
+                // last character makes a selection of ragged lines hard to read
+                // as one block.
+                decor_bg(&c.decor, Rect(r.x, y, r.w, tm.lineH), lineBg);
+            }
+        }
+        // The selection is carried entirely by lineBg, so each span keeps exactly
+        // the styling it asked for. A log line does not wrap: it is clipped at the
+        // pane's edge.
+        put_text_in(c, Rect(r.x, y, r.w, tm.lineH), y, l.lines[size_t(last)],
+                    TEXT_NO_WRAP, 0.0, lineBg);
+        --last;
+    }
+}
+
+// Scrolling and selection.
+//
+// The widget owns the ends (Home/End) rather than leaving them to a caller,
+// whose alternative is to send Up ten thousand times and trust the clamp.
+export function key(State* l, KeyEvent k) -> WidgetCmd {
+    // You can only scroll back by the lines that do NOT fit. `viewRows` is 0
+    // until the first paint; treat that as "nothing fits yet" rather than
+    // guessing, so a short log cannot scroll its newest lines off the bottom of a
+    // tall window -- which looks like "scrolling is broken" because lines vanish
+    // instead of the view moving.
+    int visible = l.viewRows;
+    if (visible < 1) { visible = 1; }
+    int m = max_scroll(l);
+    int total = int(l.lines.len());
+
+    // 'v' toggles selection mode, anchored on the newest VISIBLE line so the
+    // selection starts where the user is looking rather than at some off-screen
+    // index.
+    // UNMODIFIED `v`. Ctrl+V is a paste on its way somewhere else, and toggling a
+    // selection as it passes through is the same defect `is_text_key` names.
+    if (is_text_key(k) && k.ch == u32(u8('v'))) {
+        if (l.selecting) {
+            l.selecting = false;
+        } else if (total > 0) {
+            int start = total - 1 - l.scroll;
+            if (start < 0) { start = 0; }
+            if (start >= total) { start = total - 1; }
+            l.selecting = true;
+            l.selAnchor = start;
+            l.selCursor = start;
+        }
+        return cmd_consumed();
+    }
+    // Esc cancels, which is the only way out that does not also copy.
+    if (l.selecting && k.code == KeyCode::Esc()) {
+        l.selecting = false;
+        return cmd_consumed();
+    }
+
+    if (l.selecting) {
+        // In selection mode the arrows EXTEND rather than scroll. The view
+        // follows the cursor so an extended selection cannot run off-screen.
+        bool used = false;
+        if (k.code == KeyCode::Up())            { l.selCursor -= 1; used = true; }
+        else if (k.code == KeyCode::Down())     { l.selCursor += 1; used = true; }
+        else if (k.code == KeyCode::PageUp())   { l.selCursor -= 10; used = true; }
+        else if (k.code == KeyCode::PageDown()) { l.selCursor += 10; used = true; }
+        // Extend to the ends. Here the cursor is a LINE INDEX, so Home is 0 and
+        // End is the last line -- the opposite sense to `scroll` below, because
+        // this counts forward from the oldest rather than back from the newest.
+        else if (k.code == KeyCode::Home())     { l.selCursor = 0; used = true; }
+        else if (k.code == KeyCode::End())      { l.selCursor = total - 1; used = true; }
+        if (l.selCursor < 0) { l.selCursor = 0; }
+        if (total > 0 && l.selCursor >= total) { l.selCursor = total - 1; }
+
+        if (used && total > 0) {
+            // Scroll so selCursor stays inside the viewport. scroll counts back
+            // from the newest, so the visible window is
+            // [total-visible-scroll, total-1-scroll].
+            int bottom = total - 1 - l.scroll;
+            int top = bottom - visible + 1;
+            if (l.selCursor > bottom) { l.scroll = total - 1 - l.selCursor; }
+            else if (l.selCursor < top) { l.scroll = total - visible - l.selCursor; }
+            if (l.scroll < 0) { l.scroll = 0; }
+            if (l.scroll > m) { l.scroll = m; }
+        }
+        if (used) { return cmd_consumed(); }
+        return cmd_ignore();
+    }
+
+    bool used = false;
+    if (k.code == KeyCode::Up())            { l.scroll += 1;  used = true; }
+    else if (k.code == KeyCode::Down())     { l.scroll -= 1;  used = true; }
+    else if (k.code == KeyCode::PageUp())   { l.scroll += 10; used = true; }
+    else if (k.code == KeyCode::PageDown()) { l.scroll -= 10; used = true; }
+    // Jump to the ends. `scroll` counts BACK from the newest line, so the oldest
+    // line is maxScroll away and the newest is 0 -- the pair reads backwards,
+    // which is why they are spelled out rather than left to a reader to derive.
+    else if (k.code == KeyCode::Home())     { l.scroll = m; used = true; }
+    else if (k.code == KeyCode::End())      { l.scroll = 0; used = true; }
+    if (l.scroll < 0) { l.scroll = 0; }
+    if (l.scroll > m) { l.scroll = m; }
+    if (used) { return cmd_consumed(); }
+    return cmd_ignore();
+}
+
+// A log always holds focus, even with nothing to scroll -- the cursor sitting
+// in an empty log is legitimate, and tying this to scrollability would drop it
+// out of the Tab cycle and add it back the moment a line arrived.
+export function focusable(State* l) -> bool { return true; }
+
+// INTERACTIVE is the narrower question, and drives the ring rather than the
+// cycle: is there anything to DO here right now.
+//
+// Rows, not pixels: "can this scroll" is a question about lines against visible
+// lines, so the pixel rect has to become a row count first -- comparing a line
+// count against a pixel height would call every pane scrollable.
+//
+// "Or already scrolled" matters because a log shrunk after being scrolled must
+// not lose its focus ring while it is still showing a scrolled view.
+export function interactive(UiCore* c, State* l, Rect r) -> bool {
+    // The SAME pitch the paint used. Counting rows at the root line while painting in
+    // larger type would call a pane scrollable that is not, and the focus ring would
+    // flicker on a pane nothing can scroll. Before the first paint there is no pitch
+    // of the pane's own, and the root line is the one it paints at unless told
+    // otherwise.
+    i32 pitch = l.lineH > 0 ? l.lineH : c.cellH;
+    if (pitch < 1) { pitch = 1; }
+    return (int(l.lines.len()) > int(r.h / pitch)) || (l.scroll > 0);
+}
+
+// The wheel scrolls, in whole lines, positive being back into history --
+// the direction `scroll` counts. Returns Consumed only when the position
+// actually moved, so a notch at the end of the scrollback can fall through to
+// whatever else might want it.
+// THE SCROLLBAR, when it is shown (only while scrolled). The scroll counts back from the
+// newest line, so the shared helper's from-the-top answer is turned round on the way in and out.
+function _bar(State* l, Rect r, i32 x, i32 y, bool dragging) -> bool {
+    if (l.charW < 1) { return false; }
+    int total = int(l.lines.len());
+    int m = max_scroll(l);
+    int top = m - l.scroll;
+    Rect strip = scrollbar_strip(r, l.charW, AXIS_VERTICAL);
+    bool hit = dragging
+             ? scroll_drag(&l.bar, strip, total, l.viewRows, &top, x, y, AXIS_VERTICAL)
+             : scroll_press(&l.bar, strip, total, l.viewRows, &top, x, y, AXIS_VERTICAL);
+    if (hit) { l.scroll = m - top; }
+    return hit;
+}
+
+export function mouse_press(State* l, Rect r, i32 x, i32 y) -> WidgetCmd {
+    l.bar.active = false;
+    if (l.scroll <= 0 || !_bar(l, r, x, y, false)) { return cmd_ignore(); }
+    return cmd_consumed();
+}
+
+export function mouse_drag(State* l, Rect r, i32 x, i32 y) -> WidgetCmd {
+    if (!_bar(l, r, x, y, true)) { return cmd_ignore(); }
+    return cmd_consumed();
+}
+
+export function wheel(State* l, int lines) -> WidgetCmd {
+    int before = l.scroll;
+    l.scroll += lines;
+    int m = max_scroll(l);
+    if (l.scroll < 0) { l.scroll = 0; }
+    if (l.scroll > m) { l.scroll = m; }
+    if (l.scroll == before) { return cmd_ignore(); }
+    return cmd_consumed();
+}
+
+// The selected lines, top-to-bottom, newline-joined. Empty when not selecting.
+//
+// Normalised: the anchor may be BELOW the cursor, so a caller always gets
+// reading order regardless of which way the selection was dragged. Derived from
+// the spans -- what goes on a clipboard is the TEXT, without the styling that
+// decided how it looked.
+export function selection(State* l) -> string {
+    string out;
+    if (!l.selecting) { return out; }
+    int total = int(l.lines.len());
+    if (total == 0) { return out; }
+    int lo = l.selAnchor;
+    int hi = l.selCursor;
+    if (lo > hi) { int sw = lo; lo = hi; hi = sw; }
+    if (lo < 0) { lo = 0; }
+    if (hi >= total) { hi = total - 1; }
+    for (int i = lo; i <= hi; ++i) {
+        if (i > lo) { append(out, "\n"); }
+        append(out, span_text(l.lines[size_t(i)]));
+    }
+    return out;
+}
+
+// How many lines are selected (0 when not selecting). For a status line.
+export function selection_count(State* l) -> int {
+    if (!l.selecting) { return 0; }
+    int lo = l.selAnchor;
+    int hi = l.selCursor;
+    if (lo > hi) { int sw = lo; lo = hi; hi = sw; }
+    return hi - lo + 1;
+}
+
+// Drop every line and reset the view. Selection mode is cleared too: a selection
+// anchored at indices that no longer exist is the eviction bug in a sharper
+// form.
+// Static text reads from the top; a live log pins its newest line to the
+// bottom. Set once when the pane is built -- it describes what the pane IS, not
+// something that changes as content arrives.
+export function set_anchor_top(State* l, bool on) -> void { l.anchorTop = on; }
+
+// Paint this pane under an extra context -- which is how it gets its own type. Set once
+// when the pane is built, like `set_anchor_top`: it describes what the pane IS.
+export function set_context(State* l, string ctx) -> void { l.ctx = ctx; }
+
+export function clear_lines(State* l) -> void {
+    l.lines.clear();
+    l.scroll = 0;
+    // The content this pane's resting position was placed for is gone, so a
+    // document re-anchors to the top of whatever replaces it. Without this a
+    // rebuilt help list -- the font size changed, say -- would come back
+    // scrolled to its last line.
+    l.anchored = false;
+    l.selecting = false;
+    l.selAnchor = 0;
+    l.selCursor = 0;
+}
+
+export function contexts(State* l) -> string[] {
+    string[] out;
+    out.push(string("log"));
+    if (l.ctx.len() > 0) { out.push(l.ctx); }
+    return out;
+}
+
+export function label(State* l) -> string { return l.name; }
+
+export function set_name(State* l, string name) -> void { l.name = name; }
+
+// A leaf: neither `children` nor `arrange`, both defaulted by the generator.

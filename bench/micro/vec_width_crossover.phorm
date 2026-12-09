@@ -1,0 +1,145 @@
+// vec_width_crossover -- where a 512-bit vector loop starts beating a 256-bit one.
+//
+// Times seven loop shapes per call, for trip counts n across the range a per-loop width
+// choice has to split: a map (daxpy, f64), an FP dot product (f64,
+// a sum under fp-reassociate), an integer sum (i64), a dword map (i32 add), and three predicated
+// ones: an FP select, an i32 arm's store, an i32 compare count. The trip count
+// is a run-time argument, as most loops' is. Run it on a v4 host as an A/B of the width:
+//
+//   phorm bench/ab.phorm --rounds 8 --target bench/micro/vec_width_crossover.phorm \
+//       w256:PHORM_ISA=v4,PHORM_VECTOR_WIDTH=256,PHORM_FP_REASSOCIATE=1 \
+//       w512:PHORM_ISA=v4,PHORM_VECTOR_WIDTH=512,PHORM_FP_REASSOCIATE=1
+//
+// Each call's inputs change (`r` feeds them) and its result is summed, so no call can be
+// hoisted or dropped. Reported as ns per call.
+//
+// `rotate` (ab.phorm's `--kernels rotate`): each call reads and writes one of 16 buffers in turn,
+// written 16 calls earlier, and nothing is written just before it. The default writes an element
+// right before each call, and a vector load of it cannot forward from that store while a scalar
+// one can: at short trips that measures the forwarding, whichever remainder runs (P4a step 4's
+// masked tail). The shapes and rows are the same.
+import std;
+
+#noinline function daxpy(double* y, const double* x, double a, int n) -> void {
+    for 0..n : i { y[i] = y[i] + a * x[i]; }
+}
+
+#noinline function ddot(const double* x, const double* y, int n) -> double {
+    double s = 0.0;
+    for 0..n : i { s = s + x[i] * y[i]; }
+    return s;
+}
+
+#noinline function isum(const i64* x, int n) -> i64 {
+    i64 s = 0;
+    for 0..n : i { s = s + x[i]; }
+    return s;
+}
+
+#noinline function iadd(int* z, const int* x, const int* y, int n) -> void {
+    for 0..n : i { z[i] = x[i] + y[i]; }
+}
+
+// The predicated shapes (P4b: k masks at 512, vector masks at 256): an if-converted FP select,
+// an integer arm's store under its lanes, and a compare's truth summed.
+#noinline function fsel(double* y, const double* x, int n) -> void {
+    for 0..n : i { y[i] = x[i] > 1.5 ? x[i] * 2.0 : y[i] - 1.0; }
+}
+
+#noinline function iarm(int* z, const int* x, const int* y, int n) -> void {
+    for 0..n : i { if (x[i] > 8) { z[i] = x[i] * 3 + y[i]; } }
+}
+
+#noinline function icnt(const int* x, const int* y, int n) -> int {
+    int c = 0;
+    for 0..n : i { c += x[i] == y[i] ? 1 : 0; }
+    return c;
+}
+
+function main(int argc, char** argv) -> int {
+    const bool rotate = argc > 1 && string(argv[1]) == "rotate";
+    const int cap = 4096;
+    // A call's buffer in `rotate`: the call number's low 4 bits, 256 elements apart.
+    const int span = rotate ? 256 : 0;
+    double* x = alloc(size_t(cap) * 8);
+    double* y = alloc(size_t(cap) * 8);
+    i64* q = alloc(size_t(cap) * 8);
+    int* u = alloc(size_t(cap) * 4);
+    int* v = alloc(size_t(cap) * 4);
+    int* w = alloc(size_t(cap) * 4);
+    for 0..cap : k {
+        x[k] = double(k % 13) * 0.25;
+        y[k] = double(k % 7) * 0.5;
+        q[k] = k % 11;
+        u[k] = k % 17;
+        v[k] = k % 5;
+    }
+    int[] ns = rotate ? [4, 8, 12, 16, 24, 32, 40, 48, 64, 96, 128, 192, 256]
+                      : [4, 8, 12, 16, 24, 32, 40, 48, 64, 96, 128, 192, 256, 512, 1024, 4096];
+    i64 isink = 0;
+    double dsink = 0.0;
+    for 0..len(ns) : k {
+        const int n = ns[k];
+        // About 2^24 elements per shape and size, so each row runs a few milliseconds.
+        const int reps = 16777216 / n;
+        i64 t = timer_start();
+        for (int r = 0; r < reps; ++r) {
+            const int b = (r & 15) * span;
+            daxpy(&y[b], &x[b], double(r & 3) * 0.125, n);
+            if (!rotate) { dsink += y[r % n]; }
+        }
+        dsink += y[1];
+        print(`BENCHRESULT daxpy_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+        t = timer_start();
+        for (int r = 0; r < reps; ++r) {
+            const int b = (r & 15) * span;
+            if (!rotate) { x[r % n] = double(r & 7); }
+            dsink += ddot(&x[b], &y[b], n);
+        }
+        print(`BENCHRESULT ddot_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+        t = timer_start();
+        for (int r = 0; r < reps; ++r) {
+            const int b = (r & 15) * span;
+            if (!rotate) { q[r % n] = r & 15; }
+            isink += isum(&q[b], n);
+        }
+        print(`BENCHRESULT isum_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+        t = timer_start();
+        for (int r = 0; r < reps; ++r) {
+            const int b = (r & 15) * span;
+            if (!rotate) { u[r % n] = r & 31; }
+            iadd(&w[b], &u[b], &v[b], n);
+            if (!rotate) { isink += w[r % n]; }
+        }
+        isink += w[1];
+        print(`BENCHRESULT iadd_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+        t = timer_start();
+        for (int r = 0; r < reps; ++r) {
+            const int b = (r & 15) * span;
+            if (!rotate) { x[r % n] = double(r & 3); }
+            fsel(&y[b], &x[b], n);
+            if (!rotate) { dsink += y[r % n]; }
+        }
+        dsink += y[1];
+        print(`BENCHRESULT fsel_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+        t = timer_start();
+        for (int r = 0; r < reps; ++r) {
+            const int b = (r & 15) * span;
+            if (!rotate) { u[r % n] = r & 31; }
+            iarm(&w[b], &u[b], &v[b], n);
+            if (!rotate) { isink += w[r % n]; }
+        }
+        isink += w[1];
+        print(`BENCHRESULT iarm_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+        t = timer_start();
+        for (int r = 0; r < reps; ++r) {
+            const int b = (r & 15) * span;
+            if (!rotate) { u[r % n] = r & 7; }
+            isink += icnt(&u[b], &v[b], n);
+        }
+        print(`BENCHRESULT icnt_n{n} {timer_elapsed_ms(t) * 1000000.0 / double(reps)} ns`);
+    }
+    print(`sink {isink} {dsink}`);
+    free(x); free(y); free(q); free(u); free(v); free(w);
+    return 0;
+}

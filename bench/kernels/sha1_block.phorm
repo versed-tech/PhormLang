@@ -1,0 +1,45 @@
+// SHA-1 _block kernel — bench tool input.
+//
+// This file is consumed BY the bench tool: `phorm --flag dump-code=asm` prints
+// its code as a run compiles it, and that per-function listing is what the bench
+// tool analyzes.
+//
+// Conventions for bench kernels:
+//   - Self-contained: no `import` statements. The bench driver compiles
+//     each kernel in isolation so the dump shows ONLY the kernel's
+//     functions, with no module noise.
+//   - Target function named `_block` (this kernel's hot loop) OR
+//     `_kernel`.
+//   - May include helper functions (`_rotl` here) — those appear in
+//     the dump too but the report's "primary kernel" view is the target.
+//
+// The explicit moving-pointer byte load (so codegen doesn't pay shl+add
+// per iter for &w[0]+i*4) and the array-indexed expansion loop (a
+// benchmark target for induction-variable strength reduction) are both
+// deliberate.
+
+function _rotl(u32 x, int n) -> u32 { return (x << n) | (x >> (32 - n)); }
+
+export function _block(u32* h, u8* p) -> void {
+    u32<80> w = noinit;  // scratch: every cell written before read
+    u32* wp = &w[0];
+    u8*  bp = p;
+    for 0..16: i {
+        *wp = (u32(*bp)        << 24) | (u32(*(bp +@ 1)) << 16)
+            | (u32(*(bp +@ 2)) <<  8) |  u32(*(bp +@ 3));
+        wp +=@ 1;
+        bp +=@ 4;
+    }
+    for 16..80: i { w[i] = _rotl(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1); }
+    u32 a = h[0]; u32 b = h[1]; u32 c = h[2]; u32 d = h[3]; u32 e = h[4];
+    for 0..80: i {
+        u32 f; u32 k;
+        if (i < 20)      { f = (b & c) ^ ((~b) & d); k = 0x5A827999; }
+        else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1; }
+        else if (i < 60) { f = (b & c) ^ (b & d) ^ (c & d); k = 0x8F1BBCDC; }
+        else             { f = b ^ c ^ d;            k = 0xCA62C1D6; }
+        u32 t = _rotl(a, 5) + f + e + k + w[i];
+        e = d; d = c; c = _rotl(b, 30); b = a; a = t;
+    }
+    h[0] = h[0]+a; h[1] = h[1]+b; h[2] = h[2]+c; h[3] = h[3]+d; h[4] = h[4]+e;
+}

@@ -1,0 +1,27 @@
+// Regression: a function generated in the MIDDLE of another function's inline expansion
+// must not inherit that expansion. `push(holder[0], mk(1)[0])` inlines `push`, which needs
+// Array<int>'s copy ctor, specialized there and then; unless IRGen's saved context includes
+// the open inline expansions, the copy ctor's own `return` statements are lowered as
+// returns from the inlined `push` (its result register, its exit), and the function runs
+// off the end of a block: an IRGen error (the fall-off guard), or a copy from a garbage
+// address at run time.
+import array;
+import testkit;
+
+function mk(int a) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], a + 1);
+    return r;
+}
+
+function main() -> int {
+    int fails = 0;
+    int[][]<1> holder;
+    push(holder[0], mk(1)[0]);
+    push(holder[0], mk(5)[0]);
+    fails += eq_i("two Arrays pushed", int(len(holder[0])), 2);
+    fails += eq_i("first copy's elements", holder[0][0][0] + holder[0][0][1], 1 + 2);
+    fails += eq_i("second copy's elements", holder[0][1][0] + holder[0][1][1], 5 + 6);
+    return fails;
+}

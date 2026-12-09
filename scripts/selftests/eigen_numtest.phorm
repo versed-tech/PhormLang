@@ -1,0 +1,524 @@
+// eigen_numtest.phorm -- the dense SVD and its users against references that need no
+// outside library. The LAPACK comparison is bench/blas/eigen_check.phorm.
+//
+//   * ?gesvj on matrices built as Q1 diag(s) Q2^T from random plane rotations, so the singular
+//     values are known exactly: each within c n eps max(s); A = U diag(sva) V^T to c n eps ||A||;
+//     U and V orthonormal; sva sorted, nonnegative. Both layouts, a padded lda, f64 and f32,
+//     shapes from 1 x 1 to 64 x 64 (eight KBL tiles, so the off-diagonal tiles and the
+//     look-ahead run). JOBU None (A returns U diag(sva)), JOBV Apply (V0 V), Controlled.
+//   * a zero matrix, a zero column, a repeated column (rank n - 1), one column;
+//   * the argument positions LAPACKE names;
+//   * placement: the same A at another offset gives the same bits;
+//   * Procrustes: B = A R0 recovers R0; R is orthogonal with noise added;
+//   * cosine similarity against the definition, both layouts, a zero row.
+import std;
+import rng;
+import blas;
+import eigen;
+import blas_testkit;   // absd, position_of
+import testkit;
+
+function eps_d() -> double { return bit_cast<double>(u64(0x3CB0000000000000)); }   // 2^-52
+function eps_f() -> double { return bit_cast<double>(u64(0x3E80000000000000)); }   // 2^-23
+function layout_of(size_t i) -> Layout { return i == 0 ? Layout::ColMajor : Layout::RowMajor; }
+
+// A column-major m x n matrix in double, the reference side.
+struct Mat {
+    i64 m;
+    i64 n;
+    double[] v;
+}
+function Mat(i64 m, i64 n) -> Mat {
+    Mat r;
+    r.m = m;
+    r.n = n;
+    for 0..m * n : i { push(r.v, 0.0); }
+    return r;
+}
+function at(Mat* a, i64 i, i64 j) -> double* { return &a.v[j * a.m + i]; }
+
+// k random plane rotations applied to the columns of q (q stays orthogonal).
+function rotate_cols(Rng* g, Mat* q, int k) -> void {
+    if (q.n < 2) { return; }
+    for 0..k : t {
+        const i64 p = next_int(g, 0, int(q.n) - 1);
+        i64 r = next_int(g, 0, int(q.n) - 2);
+        if (r >= p) { r += 1; }
+        const double th = (next_double(g) - 0.5) * 6.0;
+        const double c = cos(th);
+        const double s = sin(th);
+        for 0..q.m : i {
+            const double a = *at(q, i, p);
+            const double b = *at(q, i, r);
+            *at(q, i, p) = c * a - s * b;
+            *at(q, i, r) = s * a + c * b;
+        }
+    }
+}
+function orthonormal(Rng* g, i64 m, i64 n) -> Mat {
+    Mat q = Mat(m, m);
+    for 0..m : i { *at(&q, i, i) = 1.0; }
+    rotate_cols(g, &q, int(4 * m + 8));
+    Mat r = Mat(m, n);
+    for 0..m : i { for 0..n : j { *at(&r, i, j) = *at(&q, i, j); } }
+    return r;
+}
+
+// A = Q1[:, :n] diag(s) Q2^T with s sorted descending.
+function planted(Rng* g, i64 m, i64 n, double* s, double top, double floor) -> Mat {
+    Mat q1 = orthonormal(g, m, n);
+    Mat q2 = orthonormal(g, n, n);
+    for 0..n : k { s[k] = top * (floor + (1.0 - floor) * (1.0 - double(k) / double(n > 1 ? n : 1))); }
+    Mat a = Mat(m, n);
+    for 0..m : i {
+        for 0..n : j {
+            double t = 0.0;
+            for 0..n : k { t += *at(&q1, i, k) * s[k] * *at(&q2, j, k); }
+            *at(&a, i, j) = t;
+        }
+    }
+    return a;
+}
+
+// The matrix into a layout with leading dimension ld, in T.
+function<T> store(Mat* a, Layout l, i64 ld, T* out) -> void {
+    for 0..a.m : i {
+        for 0..a.n : j {
+            const i64 idx = l == Layout::ColMajor ? j * ld + i : i * ld + j;
+            out[idx] = T(*at(a, i, j));
+        }
+    }
+}
+function<T> load(const T* p, Layout l, i64 ld, i64 i, i64 j) -> double {
+    return double(l == Layout::ColMajor ? p[j * ld + i] : p[i * ld + j]);
+}
+
+function svd(double* a, Layout l, SvdU ju, SvdV jv, i64 m, i64 n, i64 lda, double* sva, i64 mv, double* v, i64 ldv,
+             double* w, i64 lw) -> BlasResult {
+    return dgesvj(l, SvdA::General, ju, jv, m, n, a, lda, sva, mv, v, ldv, w, lw);
+}
+function svd(float* a, Layout l, SvdU ju, SvdV jv, i64 m, i64 n, i64 lda, float* sva, i64 mv, float* v, i64 ldv,
+             float* w, i64 lw) -> BlasResult {
+    return sgesvj(l, SvdA::General, ju, jv, m, n, a, lda, sva, mv, v, ldv, w, lw);
+}
+
+// One planted case in one precision and layout: values, reconstruction, orthogonality, order.
+function<T> planted_case(Rng* g, i64 m, i64 n, Layout l, i64 pad, double eps, string tag) -> int {
+    double[] s;
+    for 0..n : k { push(s, 0.0); }
+    Mat a = planted(g, m, n, &s[0], 3.0, 0.05);
+    const i64 lda = (l == Layout::ColMajor ? m : n) + pad;
+    const i64 rows = l == Layout::ColMajor ? n : m;
+    T[] buf;
+    for 0..lda * rows + 1 : i { push(buf, T(0)); }
+    store(&a, l, lda, &buf[0]);
+    T[] sva;
+    T[] v;
+    T[] w;
+    for 0..n : i { push(sva, T(0)); }
+    for 0..n * n : i { push(v, T(0)); }
+    for 0..gesvj_work_size(m, n) : i { push(w, T(0)); }
+    BlasResult r = svd(&buf[0], l, SvdU::Vectors, SvdV::Vectors, m, n, lda, &sva[0], 0, &v[0], n, &w[0],
+                       i64(len(w)));
+    int f = ok(tag + " ok", r.tag == BlasResult::ok);
+    if (f != 0) { return f; }
+    const double bound = 64.0 * double(n + 2) * eps * 3.0;
+    double worst_s = 0.0;
+    bool sorted = true;
+    for 0..n : k {
+        worst_s = maxd(worst_s, absd(double(sva[k]) * double(w[0]) - s[k]));
+        if (k > 0 && sva[k] > sva[k - 1]) { sorted = false; }
+        if (sva[k] < T(0)) { sorted = false; }
+    }
+    f += ok(tag + " values", worst_s <= bound);
+    f += ok(tag + " sorted", sorted);
+    double worst_r = 0.0;
+    for 0..m : i {
+        for 0..n : j {
+            double t = 0.0;
+            for 0..n : k { t += load(&buf[0], l, lda, i, k) * double(sva[k]) * load(&v[0], l, n, j, k); }
+            worst_r = maxd(worst_r, absd(t - *at(&a, i, j)));
+        }
+    }
+    f += ok(tag + " residual", worst_r <= bound);
+    double worst_u = 0.0;
+    double worst_v = 0.0;
+    for 0..n : p {
+        for 0..n : q {
+            double du = 0.0;
+            double dv = 0.0;
+            for 0..m : i { du += load(&buf[0], l, lda, i, p) * load(&buf[0], l, lda, i, q); }
+            for 0..n : i { dv += load(&v[0], l, n, i, p) * load(&v[0], l, n, i, q); }
+            const double want = p == q ? 1.0 : 0.0;
+            worst_u = maxd(worst_u, absd(du - want));
+            worst_v = maxd(worst_v, absd(dv - want));
+        }
+    }
+    f += ok(tag + " U orthonormal", worst_u <= 64.0 * double(m) * eps);
+    f += ok(tag + " V orthonormal", worst_v <= 64.0 * double(n) * eps);
+    // the padding untouched
+    if (pad > 0) {
+        bool clean = true;
+        for 0..rows : c {
+            for 0..pad : e { if (buf[c * lda + (lda - pad) + e] != T(0)) { clean = false; } }
+        }
+        f += ok(tag + " padding", clean);
+    }
+    if (f != 0) {
+        print(`  {tag}: values {worst_s} residual {worst_r} U {worst_u} V {worst_v} bound {bound}`);
+    }
+    return f;
+}
+function maxd(double a, double b) -> double { return a > b ? a : b; }
+
+function planted_cases() -> int {
+    Rng g;
+    seed(&g, 20261021);
+    int f = 0;
+    i64[] ms = [1, 5, 4, 7, 9, 17, 30, 64, 40];
+    i64[] ns = [1, 1, 4, 4, 9, 16, 17, 64, 33];
+    for 0..len(ms) : c {
+        for 0..2 : li {
+            const Layout l = layout_of(li);
+            for 0..2 : pi {
+                const i64 pad = i64(pi) * 3;
+                const string tag = `{ms[c]}x{ns[c]} {l == Layout::ColMajor ? "col" : "row"} pad {pad}`;
+                f += planted_case<double>(&g, ms[c], ns[c], l, pad, eps_d(), "d " + tag);
+                f += planted_case<float>(&g, ms[c], ns[c], l, pad, eps_f(), "s " + tag);
+            }
+        }
+    }
+    return f;
+}
+
+// JOBU None: A returns U diag(sva) (unnormalized). JOBV Apply: V0 V for a given V0.
+// Controlled: CTOL in work[0], refused at <= 1.
+function job_cases() -> int {
+    Rng g;
+    seed(&g, 7);
+    int f = 0;
+    double<6> s;
+    Mat a = planted(&g, 8, 6, &s[0], 2.0, 0.1);
+    double<48> b;
+    double<48> b2;
+    store(&a, Layout::ColMajor, 8, &b[0]);
+    store(&a, Layout::ColMajor, 8, &b2[0]);
+    double<6> sva;
+    double<6> sva2;
+    double<36> v;
+    double<36> v0;
+    double<14> w;
+    BlasResult r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::None, SvdV::None, 8, 6, &b[0], 8, &sva[0], 0, &v[0],
+                          6, &w[0], 14);
+    f += ok("jobu None ok", r.tag == BlasResult::ok);
+    // each column of A now has norm sva[k] (U scaled)
+    double worst = 0.0;
+    for 0..6 : k {
+        double nk = 0.0;
+        for 0..8 : i { nk += b[k * 8 + i] * b[k * 8 + i]; }
+        worst = maxd(worst, absd(sqrt(nk) - sva[k]));
+        worst = maxd(worst, absd(sva[k] - s[k]));
+    }
+    f += ok("jobu None columns scaled by sva", worst <= 1e-13);
+    // Apply: V0 = a permutation-like orthogonal matrix; result is V0 V
+    for 0..36 : i { v0[i] = 0.0; }
+    for 0..6 : i { v0[i * 6 + (5 - i)] = 1.0; }   // column-major: v0[col * 6 + row]
+    double<36> vv;
+    for 0..36 : i { vv[i] = v0[i]; }
+    r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Apply, 8, 6, &b2[0], 8, &sva2[0], 6, &vv[0], 6,
+               &w[0], 14);
+    f += ok("jobv Apply ok", r.tag == BlasResult::ok);
+    double<48> b3;
+    double<36> vref;
+    store(&a, Layout::ColMajor, 8, &b3[0]);
+    double<6> sva3;
+    r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 8, 6, &b3[0], 8, &sva3[0], 0, &vref[0], 6,
+               &w[0], 14);
+    double wa = 0.0;
+    for 0..6 : i {
+        for 0..6 : j {
+            double t = 0.0;
+            for 0..6 : k { t += v0[k * 6 + i] * vref[j * 6 + k]; }
+            wa = maxd(wa, absd(t - vv[j * 6 + i]));
+        }
+    }
+    f += ok("jobv Apply gives V0 V", wa <= 1e-13);
+    // Controlled with CTOL = m (looser): still a decomposition
+    double<48> b4;
+    store(&a, Layout::ColMajor, 8, &b4[0]);
+    w[0] = 8.0;
+    r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Controlled, SvdV::None, 8, 6, &b4[0], 8, &sva[0], 0, &v[0], 6,
+               &w[0], 14);
+    f += ok("Controlled ok", r.tag == BlasResult::ok);
+    w[0] = 1.0;
+    r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Controlled, SvdV::None, 8, 6, &b4[0], 8, &sva[0], 0, &v[0], 6,
+               &w[0], 14);
+    f += eq_i("Controlled CTOL <= 1 refused at 13", position_of(r), 13);
+    return f;
+}
+
+// A 6 x 6 column-major c k^T, k = (1, ..., 6) -- or, with `rows`, its transpose -- so a single
+// singular value |c| |k|, the rest zero. DGESVJ itself does not stop early on such a matrix:
+// the rounding residue in the null space keeps re-rotating, and LAPACKE_dgesvj returns INFO 29
+// at the sweep limit on this very input (measured), its values right. So the result
+// may be ok or no_convergence -- both are a decomposition (SolveError's contract) -- and what
+// is checked is the values.
+function exact_rank_one(bool rows) -> int {
+    const i64 n = 6;
+    double<6> c;
+    c[0] = 1.0;
+    c[1] = -2.0;
+    c[2] = 3.0;
+    c[3] = 0.5;
+    c[4] = 4.0;
+    c[5] = -1.0;
+    double<36> a;
+    double cc = 0.0;
+    double kk = 0.0;
+    for 0..n : i {
+        cc += c[i] * c[i];
+        kk += double((i + 1) * (i + 1));
+        for 0..n : j { a[j * n + i] = rows ? double(i + 1) * c[j] : c[i] * double(j + 1); }
+    }
+    const double top = sqrt(cc * kk);
+    double<6> s;
+    double<36> v;
+    double<12> w;
+    const BlasResult r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, n, n, &a[0], n, &s[0],
+                                0, &v[0], n, &w[0], 12);
+    const string tag = rows ? "exact rank 1, rows" : "exact rank 1, columns";
+    const bool stopped = r.tag == BlasResult::ok ||
+                         (r.tag == BlasResult::error && r.error.tag == SolveError::no_convergence);
+    int f = ok(`{tag}: ok or the sweep limit`, stopped);
+    f += ok(`{tag}: the value`, absd(s[0] * w[0] - top) <= 1e-14 * top);
+    bool rest = true;
+    for 1..n : i { rest = rest && absd(s[i] * w[0]) <= 1e-14 * top; }
+    f += ok(`{tag}: the rest ~0`, rest);
+    return f;
+}
+
+function special_cases() -> int {
+    int f = 0;
+    double<12> w;
+    double<4> sva;
+    double<16> v;
+    // zero matrix: U = I's columns, sva 0, rank 0
+    double<16> z;
+    BlasResult r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 4, 4, &z[0], 4, &sva[0], 0,
+                          &v[0], 4, &w[0], 12);
+    f += ok("zero ok", r.tag == BlasResult::ok);
+    f += ok("zero: U identity", z[0] == 1.0 && z[5] == 1.0 && z[1] == 0.0 && z[15] == 1.0);
+    f += ok("zero: values 0, rank 0", sva[0] == 0.0 && sva[3] == 0.0 && w[1] == 0.0);
+    // a repeated column: rank 3
+    double<16> rep;
+    for 0..4 : i {
+        rep[0 * 4 + i] = double(i + 1);
+        rep[1 * 4 + i] = double(i * i) - 2.0;
+        rep[2 * 4 + i] = double(i + 1);
+        rep[3 * 4 + i] = 1.0;
+    }
+    r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 4, 4, &rep[0], 4, &sva[0], 0, &v[0], 4,
+               &w[0], 12);
+    f += ok("repeated column ok", r.tag == BlasResult::ok);
+    f += ok("repeated column: last value ~0", absd(sva[3]) <= 1e-14 * sva[0]);
+    // a zero column among nonzero ones
+    double<12> zc;
+    zc[0] = 2.0;
+    zc[1] = 1.0;
+    zc[8 + 2] = 4.0;   // column 2 orthogonal to column 0, so the values are 4, sqrt(5), 0
+    double<3> s3;
+    double<9> v3;
+    r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 4, 3, &zc[0], 4, &s3[0], 0, &v3[0], 3,
+               &w[0], 12);
+    f += ok("zero column ok", r.tag == BlasResult::ok);
+    f += ok("zero column values", absd(s3[0] - 4.0) <= 1e-15 && absd(s3[1] - sqrt(5.0)) <= 1e-15 && s3[2] == 0.0);
+    f += eq_i("zero column rank", int(w[1]), 2);
+    // EXACTLY rank 1, the columns (then the rows) multiples of one vector
+    f += exact_rank_one(false);
+    f += exact_rank_one(true);
+    // one column: its norm, U its direction
+    double<3> one;
+    one[0] = 3.0;
+    one[1] = 4.0;
+    double<1> s1;
+    double<1> v1;
+    r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 3, 1, &one[0], 3, &s1[0], 0, &v1[0], 1,
+               &w[0], 12);
+    f += ok("one column", r.tag == BlasResult::ok && absd(s1[0] * w[0] - 5.0) <= 1e-15 && absd(one[1] - 0.8) <= 1e-15
+                          && v1[0] == 1.0);
+    return f;
+}
+
+function position_cases() -> int {
+    int f = 0;
+    double<16> a;
+    double<4> s;
+    double<16> v;
+    double<12> w;
+    f += eq_i("m < 0", position_of(dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, -1, 0, &a[0], 1,
+                                          &s[0], 0, &v[0], 1, &w[0], 12)), 5);
+    f += eq_i("n > m", position_of(dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 2, 3, &a[0], 2,
+                                          &s[0], 0, &v[0], 3, &w[0], 12)), 6);
+    f += eq_i("lda", position_of(dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 4, 4, &a[0], 3,
+                                        &s[0], 0, &v[0], 4, &w[0], 12)), 8);
+    f += eq_i("lda row-major", position_of(dgesvj(Layout::RowMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 4, 3,
+                                                  &a[0], 2, &s[0], 0, &v[0], 3, &w[0], 12)), 8);
+    f += eq_i("mv < 0", position_of(dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Apply, 4, 4, &a[0], 4,
+                                           &s[0], -1, &v[0], 4, &w[0], 12)), 10);
+    f += eq_i("ldv", position_of(dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 4, 4, &a[0], 4,
+                                        &s[0], 0, &v[0], 3, &w[0], 12)), 12);
+    f += eq_i("work null", position_of(dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 4, 4, &a[0],
+                                              4, &s[0], 0, &v[0], 4, null, 12)), 13);
+    f += eq_i("lwork", position_of(dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 4, 4, &a[0], 4,
+                                          &s[0], 0, &v[0], 4, &w[0], 7)), 14);
+    return f;
+}
+
+// The same A at a different offset gives the same bits.
+function placement_cases() -> int {
+    Rng g;
+    seed(&g, 99);
+    double<10> s;
+    Mat a = planted(&g, 12, 10, &s[0], 1.0, 0.01);
+    double[] first;
+    int f = 0;
+    for 0..4 : off {
+        double[] buf;
+        for 0..120 + 8 : i { push(buf, 0.0); }
+        store(&a, Layout::ColMajor, 12, &buf[off]);
+        double<10> sva;
+        double<100> v;
+        double<22> w;
+        BlasResult r = dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, 12, 10, &buf[off], 12,
+                              &sva[0], 0, &v[0], 10, &w[0], 22);
+        f += ok(`placement {off} ok`, r.tag == BlasResult::ok);
+        if (off == 0) {
+            for 0..10 : k { push(first, sva[k]); }
+        } else {
+            bool same = true;
+            for 0..10 : k { if (f64_bits(first[k]) != f64_bits(sva[k])) { same = false; } }
+            f += ok(`placement {off} bits`, same);
+        }
+    }
+    return f;
+}
+
+// Procrustes: B = A R0 gives R0; with noise, R is still orthogonal.
+function procrustes_cases() -> int {
+    Rng g;
+    seed(&g, 11);
+    int f = 0;
+    for 0..2 : li {
+        const Layout l = layout_of(li);
+        const i64 m = 20;
+        const i64 d = 6;
+        Mat a = Mat(m, d);
+        for 0..m : i { for 0..d : j { *at(&a, i, j) = next_double(&g) - 0.5; } }
+        Mat r0 = orthonormal(&g, d, d);
+        Mat b = Mat(m, d);
+        for 0..m : i {
+            for 0..d : j {
+                double t = 0.0;
+                for 0..d : k { t += *at(&a, i, k) * *at(&r0, k, j); }
+                *at(&b, i, j) = t;
+            }
+        }
+        double[] pa;
+        double[] pb;
+        for 0..m * d : i {
+            push(pa, 0.0);
+            push(pb, 0.0);
+        }
+        const i64 ld = l == Layout::ColMajor ? m : d;
+        store(&a, l, ld, &pa[0]);
+        store(&b, l, ld, &pb[0]);
+        double<36> r;
+        double[] w;
+        for 0..procrustes_work_size(m, d) : i { push(w, 0.0); }
+        BlasResult res = dprocrustes(l, m, d, &pa[0], ld, &pb[0], ld, &r[0], d, &w[0], i64(len(w)));
+        const string tag = l == Layout::ColMajor ? "col" : "row";
+        f += ok("procrustes ok " + tag, res.tag == BlasResult::ok);
+        double worst = 0.0;
+        for 0..d : i { for 0..d : j { worst = maxd(worst, absd(load(&r[0], l, d, i, j) - *at(&r0, i, j))); } }
+        f += ok("procrustes recovers R0 " + tag, worst <= 1e-13);
+        // with no workspace (allocates): the same bits
+        double<36> r2;
+        res = dprocrustes(l, m, d, &pa[0], ld, &pb[0], ld, &r2[0], d, null, 0);
+        bool same = res.tag == BlasResult::ok;
+        for 0..36 : i { if (f64_bits(r[i]) != f64_bits(r2[i])) { same = false; } }
+        f += ok("procrustes work null same bits " + tag, same);
+        // noise: R orthogonal
+        for 0..m * d : i { pb[i] += (next_double(&g) - 0.5) * 0.1; }
+        res = dprocrustes(l, m, d, &pa[0], ld, &pb[0], ld, &r[0], d, &w[0], i64(len(w)));
+        double orth = 0.0;
+        for 0..d : p {
+            for 0..d : q {
+                double t = 0.0;
+                for 0..d : k { t += load(&r[0], l, d, k, p) * load(&r[0], l, d, k, q); }
+                orth = maxd(orth, absd(t - (p == q ? 1.0 : 0.0)));
+            }
+        }
+        f += ok("procrustes with noise orthogonal " + tag, res.tag == BlasResult::ok && orth <= 1e-13);
+    }
+    return f;
+}
+
+// Cosine similarity against the definition, a zero row giving 0.
+function cosine_cases() -> int {
+    Rng g;
+    seed(&g, 5);
+    int f = 0;
+    const i64 n = 7;
+    const i64 k = 5;
+    const i64 d = 9;
+    for 0..2 : li {
+        const Layout l = layout_of(li);
+        double[] x;
+        double[] y;
+        for 0..n * d : i { push(x, next_double(&g) - 0.5); }
+        for 0..k * d : i { push(y, next_double(&g) - 0.5); }
+        const i64 ldx = l == Layout::ColMajor ? n : d;
+        const i64 ldy = l == Layout::ColMajor ? k : d;
+        // row 2 of X zero
+        for 0..d : j { x[l == Layout::ColMajor ? j * ldx + 2 : 2 * ldx + j] = 0.0; }
+        const i64 lds = l == Layout::ColMajor ? n : k;
+        double<35> s;
+        double[] w;
+        for 0..cosine_similarity_work_size(n, k, d) : i { push(w, 0.0); }
+        BlasResult r = dcosine_similarity(l, n, k, d, &x[0], ldx, &y[0], ldy, &s[0], lds, &w[0], i64(len(w)));
+        const string tag = l == Layout::ColMajor ? "col" : "row";
+        f += ok("cosine ok " + tag, r.tag == BlasResult::ok);
+        double worst = 0.0;
+        for 0..n : i {
+            for 0..k : j {
+                double dot = 0.0;
+                double nx = 0.0;
+                double ny = 0.0;
+                for 0..d : t {
+                    const double a = load(&x[0], l, ldx, i, t);
+                    const double b = load(&y[0], l, ldy, j, t);
+                    dot += a * b;
+                    nx += a * a;
+                    ny += b * b;
+                }
+                const double want = nx == 0.0 || ny == 0.0 ? 0.0 : dot / sqrt(nx * ny);
+                worst = maxd(worst, absd(load(&s[0], l, lds, i, j) - want));
+            }
+        }
+        f += ok("cosine values " + tag, worst <= 1e-14);
+    }
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += planted_cases();
+    fails += job_cases();
+    fails += special_cases();
+    fails += position_cases();
+    fails += placement_cases();
+    fails += procrustes_cases();
+    fails += cosine_cases();
+    if (fails == 0) { print("[OK] eigen"); }
+    return fails;
+}

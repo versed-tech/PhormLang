@@ -1,0 +1,140 @@
+// PaneStack -- the root container, whose children are always Panes.
+//
+// Like Pane it owns no layout code: it
+// holds a `stack.State` and forwards. Its two contributions are a `ChildType`
+// and a `drop` handler.
+//
+// It is the widget that LAYS PANES OUT, so it is the only one that knows where
+// between them a drop landed -- which is why the split decision belongs here and
+// not in the child being dropped near. Nothing below names a split, an axis, or
+// a Tabs: it answers `AdoptChild(node, i)` and the ChildType chain does the
+// rest, wrapping the node in a Pane which wraps it in a Tabs.
+import ui;
+import ui_core;
+import array;
+import stack;
+import pane;
+
+export struct State {
+    stack.State layout;
+    using ChildType = pane.State;
+};
+
+export function State() -> .State {
+    .State result;
+    result.layout = stack.State();
+    // Panes sit side by side.
+    result.layout.axis = AXIS_HORIZONTAL;
+    // A fitted pane takes at most this much of the row. Set here rather than by the app,
+    // because a split builds its nested PaneStacks with this constructor.
+    result.layout.fitMaxPct = 40;
+    return result;
+}
+
+export function paint(UiCore* c, .State* s, Rect r, bool focused) -> void {
+    stack.paint(c, &s.layout, r, focused);
+}
+
+export function children(.State* s) -> int[] { return stack.children(&s.layout); }
+
+export function arrange(UiCore* c, .State* s, Rect r, ChildInfo[] kids) -> Rect[] {
+    return stack.arrange(c, &s.layout, r, kids);
+}
+
+export function width_from_children(UiCore* c, .State* s, ChildInfo[] kids) -> i32 {
+    return stack.width_from_children(c, &s.layout, kids);
+}
+
+// A PANE FITS ITS WIDTH when it reports one -- a tab bar holding one listing does, a bar
+// holding several pages or a conversation does not -- and fills otherwise (STACK_FIT). Width
+// only: panes stacked vertically keep sharing the height, since a conversation reports its
+// content's height and would otherwise shrink to it.
+function fit_or_fill(.State* s, int at) -> void {
+    if (s.layout.axis == AXIS_HORIZONTAL) { stack.set_fit(&s.layout, at); }
+    else { stack.set_flexible(&s.layout, at); }
+}
+
+export function adopt(.State* s, int child, int pos) -> void {
+    stack.adopt(&s.layout, child, pos);
+    int at = stack.index_of(&s.layout, child);
+    if (at >= 0) { fit_or_fill(s, at); }
+}
+
+// The most a fitted pane may take, as a percentage of the row; 0 for no cap.
+export function set_fit_max_pct(.State* s, int pct) -> void {
+    stack.set_fit_max_pct(&s.layout, pct);
+}
+
+export function remove_child(.State* s, int child) -> void {
+    stack.remove_child(&s.layout, child);
+}
+
+// Answering `SplitChild` needs this: the command carries a PER-DROP axis, and a
+// container that cannot be told its axis would silently lay the pair out
+// whichever way it already faced. `drop` below still answers AdoptChild -- this
+// is for a split issued directly, which is how an application offers "split
+// down" as a command when the pointer alone cannot say which axis was meant.
+export function set_axis(.State* s, u8 axis) -> void {
+    stack.set_axis(&s.layout, axis);
+    for 0..stack.child_count(&s.layout) : i { fit_or_fill(s, i); }
+}
+
+// The ROOT EXEMPTION's other half. A single-child PaneStack does NOT collapse --
+// it keeps the container and hides the decoration, as i3 does. Collapsing would
+// cost accounting on every removal for no benefit, and the root has nowhere to
+// collapse to.
+//
+// AN EMPTY ONE GOES, as an emptied stack does: it has nothing to wrap, and left in a split
+// it keeps its share of the space and draws nothing there (a tab dragged out of a split's
+// lone pane would leave half the window black). The root is safe: the cascade stops at a
+// node with no parent.
+export function child_removed(.State* s, int child) -> WidgetCmd {
+    if (stack.child_count(&s.layout) == 0) { return cmd_remove_self(); }
+    return cmd_ignore();
+}
+
+// A drop near the boundary between two children means "put it there". Reads the
+// slots the last paint resolved, so it agrees with what the user actually sees
+// rather than recomputing a layout that might differ.
+//
+// A drop in the MIDDLE of a child is not ours: answer Ignore and let it reach
+// whatever is under it. That is what makes the same gesture a split at an edge
+// and a merge over a tab bar, with neither widget knowing about the other.
+export function drop(.State* s, Rect r, int dragged, int x, int y) -> WidgetCmd {
+    // ADOPTS where a bare stack would SPLIT, and the difference is the
+    // ChildType. A PaneStack's structure IS the chain -- adopting wraps the node
+    // in a Pane which wraps it in a Tabs -- so asking for a nested split as well
+    // would double-wrap it.
+    //
+    // The edge/centre test itself is shared with `stack`, so the two cannot
+    // disagree about where a slot's centre ends; only what they do with the
+    // answer differs.
+    u8 axis = AXIS_HORIZONTAL;
+    bool before = true;
+    int at = stack.drop_target(&s.layout, r, x, y, &axis, &before);
+    if (at < 0) {
+        if (stack.child_count(&s.layout) == 0) { return cmd_adopt(dragged, 0); }
+        return cmd_ignore();
+    }
+    // ALONG our axis the gesture is "put it HERE in the row", and adopting is
+    // right: the slot order is the arrangement, and a split would nest a
+    // container to express what an index already says.
+    //
+    // ACROSS it the gesture is "stack it AGAINST this pane", and adopting cannot
+    // say that -- it would drop the one thing the pointer was expressing and put
+    // the pane beside its neighbour again. `drop_axis` has already worked out
+    // which one this is, from the edge the pointer was nearest.
+    //
+    // A NESTED SPLIT IS THE RIGHT STRUCTURE for the second case, not a special
+    // one: SplitChild builds a container OF OUR OWN KIND carrying that axis, so
+    // the pair is laid out by a PaneStack like every other pair, and `tree_fit`
+    // wraps the arriving page back into a Pane holding a Tabs -- a bar of its
+    // own, which is what makes it draggable again afterwards.
+    //
+    // It does not double-wrap: `tree_fit` returns a node unchanged when it is already the required type,
+    // so a Pane arriving into a PaneStack is not wrapped a second time.
+    if (axis == s.layout.axis) {
+        return cmd_adopt(dragged, before ? at : at + 1);
+    }
+    return cmd_split(dragged, at, axis, before);
+}

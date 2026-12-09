@@ -1,0 +1,7 @@
+// modtest_userB.phorm — also imports genA, uses same Box<int> specialization
+
+import modtest_genA;
+
+export function double_box(int x) -> Box<int> {
+    return wrap(x * 2);
+}

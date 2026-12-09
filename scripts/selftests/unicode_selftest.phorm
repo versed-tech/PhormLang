@@ -1,0 +1,842 @@
+// unicode_selftest.phorm -- the unicode module: UTF-8, codepoint sets, UTF-8
+// sequences, General_Category, Script, binary properties, Age, case. Oracles are
+// Unicode's own definitions (the maximal-subpart example of Table 3-8, the UCD's
+// totals, its documented mappings) and exhaustive enumeration, not this module's code.
+//
+// COMPILED ONLY: exhaustive enumeration over the codepoint space; the interpreter configs
+// took 34 s a stage and checked nothing the compiled ones do not.
+// selftest-configs: jit-O0 jit-O2
+import array;
+import string;
+import result;
+import os;
+import testkit;
+import unicode_utf8;
+import unicode;
+import unicode_break_cases;
+import unicode_norm_cases;
+
+// THE EXHAUSTIVE SWEEPS ARE SAMPLED WHEN INTERPRETED. Run in full they cost under a second
+// JIT-compiled and ~30 s per interpreted config. The interpreted configs test the
+// interpreter, which the same checks on a sample still exercise; the Unicode answer is
+// checked in full by the JIT configs. The driver selects the engine by PHORM_JIT, so that
+// is what decides; main prints which ran.
+bool g_full_sweep = true;
+
+// Codepoints a sampled sweep visits one by one: every width and surrogate edge, with
+// margin. Between them it steps by 97.
+const u32<8> _WINDOWS = [0x0, 0x8FF, 0xD700, 0xE0FF, 0xFF00, 0x100FF, 0x10FF00, 0x10FFFF];
+
+// The codepoint after `cp` in a sweep (past MAX_SCALAR when done).
+function _next_cp(u32 cp) -> u32 {
+    if (g_full_sweep) { return cp + 1; }
+    for 0..4 : w {
+        if (cp >= _WINDOWS[2 * w] && cp < _WINDOWS[2 * w + 1]) { return cp + 1; }
+        if (cp < _WINDOWS[2 * w]) {
+            u32 stride = cp + 97;
+            return stride < _WINDOWS[2 * w] ? stride : _WINDOWS[2 * w];
+        }
+    }
+    return cp + 1;
+}
+
+// The codepoints a sampled sweep visits, as a set (all of them in a full sweep).
+function _sweep_set() -> CodepointSet {
+    if (g_full_sweep) { return CodepointSet(0, MAX_SCALAR); }
+    // Built as ranges directly, extending the last one while the sweep visits neighbours:
+    // a union per codepoint is quadratic over the ~12k the sample visits.
+    CodepointSet s;
+    for (u32 cp = 0; cp <= MAX_SCALAR; cp = _next_cp(cp)) {
+        size_t n = len(s.ranges);
+        if (n > 0 && s.ranges[n - 1] + 1 == cp) {
+            s.ranges[n - 1] = cp;
+        } else {
+            push(s.ranges, cp);
+            push(s.ranges, cp);
+        }
+    }
+    return s;
+}
+
+// The bytes that change how a UTF-8 sequence parses: ASCII, continuation edges, each lead
+// class and its restricted second-byte ranges, never-valid bytes.
+const u8<20> _EDGE_BYTES = [0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC2,
+                            0xDF, 0xE0, 0xE2, 0xED, 0xEF, 0xF0, 0xF4, 0xF5, 0xFF];
+
+// The byte values a sweep pairs with a full 0..255 range: all 256 in a full sweep, the
+// edge bytes in a sampled one.
+function _sweep_bytes() -> u8[] {
+    u8[] out;
+    if (g_full_sweep) {
+        for 0..256 : b { push(out, u8(b)); }
+        return out;
+    }
+    for _EDGE_BYTES : e { push(out, *e); }
+    return out;
+}
+
+function _decode_all(u8* p, size_t n) -> u32[] {
+    u32[] out;
+    size_t pos = 0;
+    while (pos < n) {
+        DecodedChar c = utf8_decode(p, n, pos);
+        push(out, c.cp);
+        pos += c.len;
+    }
+    return out;
+}
+
+function _valid_bytes(u8* p, size_t n) -> bool { return utf8_valid(p, n); }
+
+function _test_utf8() -> int {
+    int fails = 0;
+    // Unicode 3.9, Table 3-8: each maximal ill-formed subpart is one U+FFFD.
+    u8<13> t38 = [0x61, 0xF1, 0x80, 0x80, 0xE1, 0x80, 0xC2, 0x62, 0x80, 0x63, 0x80, 0xBF, 0x64];
+    u32[] got = _decode_all(&t38[0], 13);
+    u32[] want = [0x61, 0xFFFD, 0xFFFD, 0xFFFD, 0x62, 0xFFFD, 0x63, 0xFFFD, 0xFFFD, 0x64];
+    bool same = len(got) == len(want);
+    if (same) { for want : w, i { if (got[i] != w) { same = false; } } }
+    fails += ok("Table 3-8 maximal subparts decode to the standard's U+FFFD count", same);
+
+    // Every scalar value round-trips, forwards and backwards.
+    bool round = true;
+    u8<4> buf;
+    for (u32 cp = 0; cp <= MAX_SCALAR; cp = _next_cp(cp)) {
+        if (!is_scalar(cp)) { continue; }
+        u32 n = utf8_encode(cp, &buf[0]);
+        DecodedChar f = utf8_decode(&buf[0], n, 0);
+        DecodedChar b = utf8_decode_before(&buf[0], n, n);
+        if (n != utf8_width(cp) || !f.valid || f.cp != cp || f.len != n || !b.valid || b.cp != cp) {
+            round = false;
+        }
+    }
+    fails += ok("every scalar encodes and decodes back, both directions", round);
+
+    u8<2> overlong = [0xC0, 0x80];
+    u8<3> surrogate = [0xED, 0xA0, 0x80];
+    u8<4> too_big = [0xF4, 0x90, 0x80, 0x80];
+    u8<3> overlong3 = [0xE0, 0x80, 0x80];
+    fails += eq_b("C0 80 (overlong) is ill-formed", _valid_bytes(&overlong[0], 2), false);
+    fails += eq_b("ED A0 80 (a surrogate) is ill-formed", _valid_bytes(&surrogate[0], 3), false);
+    fails += eq_b("F4 90 80 80 (past U+10FFFF) is ill-formed", _valid_bytes(&too_big[0], 4), false);
+    fails += eq_b("E0 80 80 (overlong) is ill-formed", _valid_bytes(&overlong3[0], 3), false);
+    string hello = "héllo 世界";
+    fails += eq_b("mixed-width text is well-formed", utf8_valid(data(hello), len(hello)), true);
+    fails += eq_z("mixed-width text counts its scalars", utf8_count(data(hello), len(hello)), 8);
+    return fails;
+}
+
+function _test_sets() -> int {
+    int fails = 0;
+    CodepointSet a = CodepointSet(10, 20) | CodepointSet(30, 40);
+    CodepointSet b = CodepointSet(15, 35);
+    fails += ok("a | b", (a | b) == CodepointSet(10, 40));
+    fails += ok("a & b", (a & b) == (CodepointSet(15, 20) | CodepointSet(30, 35)));
+    fails += ok("a - b", (a - b) == (CodepointSet(10, 14) | CodepointSet(36, 40)));
+    fails += ok("a ^ b", (a ^ b) == (CodepointSet(10, 14) | CodepointSet(21, 29) | CodepointSet(36, 40)));
+    fails += ok("adjacent ranges merge", (CodepointSet(1, 5) | CodepointSet(6, 9)) == CodepointSet(1, 9));
+    fails += ok("negate twice is the identity", negate(negate(a)) == a);
+    fails += ok("De Morgan", negate(a | b) == (negate(a) & negate(b)));
+    fails += eq_u64("negate covers every codepoint", codepoint_count(negate(a)) + codepoint_count(a), 0x110000);
+    fails += ok("contains", contains(a, 10) && contains(a, 35) && !contains(a, 25) && !contains(a, 41));
+    return fails;
+}
+
+// Every byte string the sequences accept decodes to a scalar of the set, and they
+// accept exactly as many strings as the set has scalars: so the sequences are the
+// set's UTF-8 form exactly, with no overlap and nothing missing.
+function _sequences_exact(CodepointSet s) -> bool {
+    Utf8Sequence[] seqs = utf8_sequences(s);
+    u64 accepted = 0;
+    bool all_members = true;
+    u8<4> b;
+    for seqs : q {
+        u32 n = q.len;
+        for q.lo[0]..=q.hi[0] : b0 {
+            b[0] = b0;
+            u32 lo1 = n > 1 ? q.lo[1] : 0;
+            u32 hi1 = n > 1 ? q.hi[1] : 0;
+            for lo1..=hi1 : b1 {
+                b[1] = u8(b1);
+                u32 lo2 = n > 2 ? q.lo[2] : 0;
+                u32 hi2 = n > 2 ? q.hi[2] : 0;
+                for lo2..=hi2 : b2 {
+                    b[2] = u8(b2);
+                    u32 lo3 = n > 3 ? q.lo[3] : 0;
+                    u32 hi3 = n > 3 ? q.hi[3] : 0;
+                    for lo3..=hi3 : b3 {
+                        b[3] = u8(b3);
+                        DecodedChar c = utf8_decode(&b[0], n, 0);
+                        if (!c.valid || c.len != n || !contains(s, c.cp)) { all_members = false; }
+                        ++accepted;
+                    }
+                }
+            }
+        }
+    }
+    u64 scalars = codepoint_count(s - CodepointSet(0xD800, 0xDFFF));
+    return all_members && accepted == scalars;
+}
+
+// A General_Category set / value by name; a lookup error fails the test loudly (.ok panics).
+function _set(string_view name) -> CodepointSet { return general_category_set(name).ok; }
+function _val(string_view name) -> u8 { return general_category_value(name).ok; }
+
+function _test_sequences() -> int {
+    int fails = 0;
+    CodepointSet all = CodepointSet(0, MAX_SCALAR);
+    fails += eq_z("all of Unicode is nine sequences (regex-syntax utf8.rs)", len(utf8_sequences(all)), 9);
+    CodepointSet swept = _sweep_set();
+    fails += ok("all of Unicode: sequences exact", _sequences_exact(swept));
+    CodepointSet edges = CodepointSet(0x7E, 0x81) | CodepointSet(0x7FF, 0x800) | CodepointSet(0xD7FF, 0xE000)
+                       | CodepointSet(0xFFFF, 0x10000) | CodepointSet(0x10FFFF, 0x10FFFF);
+    fails += ok("width and surrogate edges: sequences exact", _sequences_exact(edges));
+    fails += ok("General_Category L: sequences exact", _sequences_exact(_set("L") & swept));
+    return fails;
+}
+
+function _gc(u32 cp) -> string { return general_category_name(general_category(cp)); }
+
+function _test_general_category() -> int {
+    int fails = 0;
+    fails += eq_z("30 General_Category values", general_category_count(), 30);
+    fails += eq_s("A is Lu", _gc('A'), "Lu");
+    fails += eq_s("a is Ll", _gc('a'), "Ll");
+    fails += eq_s("U+0430 CYRILLIC SMALL A is Ll", _gc(0x0430), "Ll");
+    fails += eq_s("U+4E00 is Lo", _gc(0x4E00), "Lo");
+    fails += eq_s("1 is Nd", _gc('1'), "Nd");
+    fails += eq_s("space is Zs", _gc(' '), "Zs");
+    fails += eq_s("U+D800 is Cs", _gc(0xD800), "Cs");
+    fails += eq_s("U+E000 is Co", _gc(0xE000), "Co");
+    fails += eq_s("U+10FFFF is Cn", _gc(0x10FFFF), "Cn");
+    fails += eq_s("long name", general_category_long_name(general_category('A')), "Uppercase_Letter");
+    // The UCD's totals (DerivedGeneralCategory.txt, 17.0.0).
+    fails += eq_u64("Lu has 1886 codepoints", codepoint_count(_set("Lu")), 1886);
+    fails += eq_u64("Cn has 814730 codepoints", codepoint_count(_set("Cn")), 814730);
+    CodepointSet letters = _set("L");
+    u64 sum = 0;
+    for ["Lu", "Ll", "Lt", "Lm", "Lo"] : v { sum += codepoint_count(_set(v)); }
+    fails += eq_u64("grouping L is its five values", codepoint_count(letters), sum);
+    fails += ok("L has a and U+4E00 but not 1", contains(letters, 'a') && contains(letters, 0x4E00) && !contains(letters, '1'));
+    fails += ok("LC is Lu | Ll | Lt", _set("LC") == (_set("Lu") | _set("Ll") | _set("Lt")));
+    u8 lu = _val("Lu");
+    fails += ok("loose names", _val("uppercase letter") == lu && _val("isLu") == lu
+        && _val("UPPERCASE-LETTER") == lu);
+    fails += ok("an unknown name is an error",
+        general_category_value("Lx").tag == Result<string, u8>::error);
+    return fails;
+}
+
+// Every per-value total the UCD files state is checked when the tables are built (a
+// mismatch fails the compile), so these test the lookups and what holds ACROSS values.
+
+function _sc(u32 cp) -> string { return script_name(script(cp)); }
+
+function _test_scripts() -> int {
+    int fails = 0;
+    fails += eq_s("A is Latn", _sc('A'), "Latn");
+    fails += eq_s("U+0430 is Cyrl", _sc(0x0430), "Cyrl");
+    fails += eq_s("U+4E00 is Hani", _sc(0x4E00), "Hani");
+    fails += eq_s("U+0378 (unassigned) is Zzzz", _sc(0x0378), "Zzzz");
+    fails += eq_s("long name", script_long_name(script('A')), "Latin");
+    // U+00B7 MIDDLE DOT is Common by Script, and Latin and Greek (among others) by
+    // Script_Extensions.
+    CodepointSet latin = script_set("Latin").ok;
+    CodepointSet latinx = script_extensions_set("latn").ok;
+    fails += ok("middle dot: Zyyy, in Latin's extensions only",
+        _sc(0xB7) == "Zyyy" && !contains(latin, 0xB7) && contains(latinx, 0xB7)
+        && contains(script_extensions_set("Greek").ok, 0xB7));
+    fails += ok("a Latin letter is in both Latin sets", contains(latin, 'a') && contains(latinx, 'a'));
+    fails += ok("an unknown script is an error", script_value("Klingon").tag == Result<string, u8>::error);
+    return fails;
+}
+
+function _test_binary_properties() -> int {
+    int fails = 0;
+    CodepointSet ws = binary_property_set("White_Space").ok;
+    fails += eq_u64("25 White_Space codepoints", codepoint_count(ws), 25);
+    fails += ok("space, tab and U+3000 are White_Space, 'a' is not",
+        contains(ws, ' ') && contains(ws, '\t') && contains(ws, 0x3000) && !contains(ws, 'a'));
+    fails += ok("loose and alias names", binary_property_set("WSpace").ok == ws
+        && binary_property_set("white space").ok == ws && binary_property_set("space").ok == ws);
+    CodepointSet alpha = binary_property_set("Alphabetic").ok;
+    fails += ok("Alphabetic has a and U+4E00 but not 1",
+        contains(alpha, 'a') && contains(alpha, 0x4E00) && !contains(alpha, '1'));
+    fails += ok("U+1F600 is Emoji and Extended_Pictographic",
+        contains(binary_property_set("Emoji").ok, 0x1F600)
+        && contains(binary_property_set("ExtPict").ok, 0x1F600));
+    fails += ok("an unknown property is an error",
+        binary_property_set("Sparkly").tag == Result<string, CodepointSet>::error);
+    return fails;
+}
+
+function _test_age() -> int {
+    int fails = 0;
+    fails += eq_s("A is 1.1", age_name(age('A')), "1.1");
+    fails += eq_s("U+20AC EURO SIGN is 2.1", age_name(age(0x20AC)), "2.1");
+    fails += eq_s("U+0378 is NA", age_name(age(0x0378)), "NA");
+    CodepointSet v11 = age_set("1.1").ok;
+    CodepointSet v60 = age_set("V6_0").ok;
+    fails += ok("assigned by 1.1 is within assigned by 6.0", (v11 - v60) == CodepointSet(1, 0));
+    // Assigned by the newest version (17.0, the vendored UCD's), plus unassigned, is
+    // every codepoint.
+    CodepointSet newest = age_set("17.0").ok;
+    fails += eq_u64("assigned + NA covers the codespace",
+        codepoint_count(newest | age_set("NA").ok), 0x110000);
+    return fails;
+}
+
+// Does `got` hold exactly a, then b (b = 0 for a single codepoint)?
+function _cps(u32[] got, u32 a, u32 b) -> bool {
+    if (b == 0) { return len(got) == 1 && got[0] == a; }
+    return len(got) == 2 && got[0] == a && got[1] == b;
+}
+
+function _test_case() -> int {
+    int fails = 0;
+    fails += ok("A <-> a", simple_lowercase('A') == 'a' && simple_uppercase('a') == 'A');
+    fails += ok("a codepoint without a mapping maps to itself", simple_lowercase('1') == '1');
+    fails += ok("titlecase of U+01C6 is U+01C5", simple_titlecase(0x01C6) == 0x01C5);
+    fails += ok("titlecase defaults to uppercase", simple_titlecase('a') == 'A');
+    fails += ok("U+00DF has no simple uppercase; its full one is SS",
+        simple_uppercase(0xDF) == 0xDF && _cps(full_uppercase(0xDF), 'S', 'S'));
+    fails += ok("U+0130 lowercases to i + U+0307 (full)", _cps(full_lowercase(0x0130), 'i', 0x0307));
+    fails += ok("a full mapping without a SpecialCasing entry is the simple one",
+        _cps(full_lowercase('A'), 'a', 0));
+    fails += ok("KELVIN SIGN folds to k", simple_case_fold(0x212A) == 'k');
+    fails += ok("U+1E9E folds to U+00DF (simple) and ss (full)",
+        simple_case_fold(0x1E9E) == 0xDF && _cps(full_case_fold(0x1E9E), 's', 's'));
+    return fails;
+}
+
+function _test_case_fold_set() -> int {
+    int fails = 0;
+    CodepointSet k = case_fold_simple(CodepointSet('k', 'k'));
+    fails += ok("k folds to {K, k, KELVIN SIGN}",
+        codepoint_count(k) == 3 && contains(k, 'K') && contains(k, 0x212A));
+    CodepointSet upper = case_fold_simple(CodepointSet('A', 'Z'));
+    fails += ok("A-Z gains a-z, U+017F LONG S and U+212A",
+        contains(upper, 'a') && contains(upper, 'z') && contains(upper, 0x017F)
+        && contains(upper, 0x212A) && !contains(upper, '0'));
+    CodepointSet sigma = case_fold_simple(CodepointSet(0x03C3, 0x03C3));
+    fails += ok("sigma gains capital and final sigma",
+        contains(sigma, 0x03A3) && contains(sigma, 0x03C2) && codepoint_count(sigma) == 3);
+    fails += ok("folding is idempotent", case_fold_simple(upper) == upper);
+    CodepointSet digits = CodepointSet('0', '9');
+    fails += ok("a set without cased letters is unchanged", case_fold_simple(digits) == digits);
+    // Every codepoint of the closure folds to the fold of some member: closing L adds no
+    // codepoint outside the class of a letter.
+    CodepointSet letters = general_category_set("L").ok;
+    CodepointSet closed = case_fold_simple(letters);
+    bool sound = true;
+    for 0..range_count(closed) : r {
+        for closed.ranges[2 * r]..=closed.ranges[2 * r + 1] : cp {
+            if (contains(letters, cp)) { continue; }
+            if (!contains(letters, simple_case_fold(cp))) { sound = false; }
+        }
+    }
+    fails += ok("closing L adds only codepoints whose fold is a letter", sound);
+    return fails;
+}
+
+function _test_utf16() -> int {
+    int fails = 0;
+    u16<2> u;
+    fails += ok("BMP encodes to one unit", utf16_encode(0xE9, &u[0]) == 1 && u[0] == 0xE9);
+    fails += ok("U+1F600 encodes to D83D DE00",
+        utf16_encode(0x1F600, &u[0]) == 2 && u[0] == 0xD83D && u[1] == 0xDE00);
+    DecodedChar pair = utf16_decode(&u[0], 2, 0);
+    fails += ok("the pair decodes back", pair.valid && pair.cp == 0x1F600 && pair.len == 2);
+    // Every scalar round-trips; a lone surrogate of either kind is an error of one unit.
+    bool all = true;
+    for (u32 cp = 0; cp <= MAX_SCALAR; cp = _next_cp(cp)) {
+        if (!is_scalar(cp)) { continue; }
+        u32 n = utf16_encode(cp, &u[0]);
+        DecodedChar c = utf16_decode(&u[0], n, 0);
+        if (!c.valid || c.cp != cp || c.len != n) { all = false; }
+    }
+    fails += ok("every scalar round-trips through UTF-16", all);
+    u16<2> bad;
+    bad[0] = 0xDC00;
+    bad[1] = 0x41;
+    DecodedChar lo = utf16_decode(&bad[0], 2, 0);
+    bad[0] = 0xD800;
+    DecodedChar hi = utf16_decode(&bad[0], 2, 0);
+    DecodedChar cut = utf16_decode(&bad[0], 1, 0);
+    fails += ok("lone surrogates are one-unit errors",
+        !lo.valid && lo.len == 1 && !hi.valid && hi.len == 1 && !cut.valid && cut.len == 1);
+    return fails;
+}
+
+function _test_streaming() -> int {
+    int fails = 0;
+    // The streaming validator, fed one byte at a time and in one chunk, agrees with
+    // utf8_valid on every 1- and 2-byte string (all ill-formedness classes appear).
+    bool agree = true;
+    u8<2> b;
+    u8[] second = _sweep_bytes();
+    for 0..256 : x {
+        for second : y {
+            b[0] = u8(x);
+            b[1] = *y;
+            bool whole = utf8_valid(&b[0], 2);
+            Utf8State a;
+            utf8_feed(&a, b[0]);
+            utf8_feed(&a, b[1]);
+            Utf8State c;
+            utf8_feed_chunk(&c, &b[0], 2);
+            if ((a.state == 0) != whole || (c.state == 0) != whole) { agree = false; }
+        }
+    }
+    fails += ok("byte-at-a-time, chunked and whole validation agree", agree);
+    return fails;
+}
+
+function _test_perl_classes() -> int {
+    int fails = 0;
+    // \w: letters of any script, every mark, decimal digits, connector punctuation, ZWJ.
+    fails += ok("\\w: A _ 0 U+0416 U+0663 U+0301 U+200D",
+        is_word('A') && is_word('_') && is_word('0') && is_word(0x416) && is_word(0x663)
+        && is_word(0x301) && is_word(0x200D));
+    fails += ok("not \\w: , space U+00B2", !is_word(',') && !is_word(' ') && !is_word(0xB2));
+    // is_word answers below U+0800 from a bitmap: it must agree with the set, across its edge.
+    CodepointSet ws = word_set();
+    int wbad = 0;
+    for 0..0x900 : cp {
+        if (is_word(u32(cp)) != contains(ws, u32(cp))) { ++wbad; }
+    }
+    fails += eq_i("is_word agrees with word_set through U+08FF", wbad, 0);
+    // \d is Decimal_Number only: U+00B2 SUPERSCRIPT TWO is No, not Nd.
+    fails += ok("\\d: 7 U+0663 U+FF10, not U+00B2 or a",
+        is_digit('7') && is_digit(0x663) && is_digit(0xFF10) && !is_digit(0xB2) && !is_digit('a'));
+    // \s is White_Space: U+200B ZERO WIDTH SPACE is not.
+    fails += ok("\\s: space tab U+00A0 U+2028 U+3000, not U+200B",
+        is_space(' ') && is_space('\t') && is_space(0xA0) && is_space(0x2028) && is_space(0x3000)
+        && !is_space(0x200B));
+    fails += ok("the sets are the predicates' sets",
+        digit_set() == general_category_set("Nd").ok
+        && space_set() == binary_property_set("White_Space").ok
+        && contains(word_set(), 0x200D) && !contains(word_set(), ','));
+    return fails;
+}
+
+function _test_property_set() -> int {
+    int fails = 0;
+    // A bare script name is Script_Extensions: U+00B7 MIDDLE DOT is Greek there, Common as a Script.
+    CodepointSet greek = property_set("Greek").ok;
+    CodepointSet greek_sc = property_set("sc", "Greek").ok;
+    fails += ok("\\p{Greek} is scx: has U+00B7, which sc=Greek lacks",
+        contains(greek, 0xB7) && !contains(greek_sc, 0xB7) && (greek_sc - greek) == CodepointSet());
+    fails += ok("cf, sc, lc are General_Category values",
+        property_set("cf").ok == general_category_set("Cf").ok
+        && property_set("sc").ok == general_category_set("Sc").ok
+        && property_set("lc").ok == general_category_set("LC").ok);
+    fails += ok("Any, Assigned, ASCII",
+        codepoint_count(property_set("Any").ok) == 0x110000
+        && property_set("Assigned").ok == negate(general_category_set("Cn").ok)
+        && property_set("ascii").ok == CodepointSet(0, 0x7F));
+    fails += ok("bare binary property and gc value",
+        property_set("WSpace").ok == binary_property_set("White_Space").ok
+        && property_set("Uppercase_Letter").ok == general_category_set("Lu").ok);
+    fails += ok("name=value: gc, scx, age",
+        property_set("General_Category", "L").ok == general_category_set("L").ok
+        && property_set("scx", "Grek").ok == greek
+        && property_set("age", "17.0").ok == age_set("17.0").ok);
+    fails += ok("binary=Yes / No",
+        property_set("Alphabetic", "No").ok == negate(binary_property_set("Alphabetic").ok)
+        && property_set("Alpha", "T").ok == binary_property_set("Alphabetic").ok
+        && property_set("Alphabetic", "maybe").tag == Result<string, CodepointSet>::error);
+    Result<string, CodepointSet> typo = property_set("Greeek");
+    fails += ok("a near miss names the nearest",
+        typo.tag == Result<string, CodepointSet>::error && contains(typo.error, "did you mean 'Greek'"));
+    Result<string, CodepointSet> far = property_set("zzzzzzzz");
+    Result<string, CodepointSet> badprop = property_set("Scrpt", "Greek");
+    fails += ok("a far miss names none; a property-name typo names the property",
+        far.tag == Result<string, CodepointSet>::error && !contains(far.error, "did you mean")
+        && contains(badprop.error, "did you mean 'Script'"));
+    return fails;
+}
+
+// A list of byte positions as text ("0 1 2 4").
+function _positions(size_t[]* v) -> string {
+    string out;
+    for v : p, i {
+        if (i > 0) { out << " "; }
+        out << to_string(*p);
+    }
+    return out;
+}
+
+// Every case of one test file, through every form of the API: boundaries(), and
+// is_boundary / prev_boundary at each byte. The first failure is printed with its trace.
+function _check_cases(const Array<BreakCase>* cases, Segmentation kind, string_view what) -> int {
+    size_t bad = 0;
+    for 0..len(*cases) : ci {
+        const BreakCase* c = at(*cases, ci);
+        string s;
+        size_t[] want;
+        for 0..len(c.cps) : i {
+            if (*at(c.breaks, i)) { push(want, len(s)); }
+            append_codepoint(&s, *at(c.cps, i));
+        }
+        if (*at(c.breaks, len(c.cps))) { push(want, len(s)); }
+        size_t[] got = boundaries(kind, s);
+        bool same = len(got) == len(want);
+        if (same) { for want : w, i { if (got[i] != *w) { same = false; } } }
+        // is_boundary agrees at every byte, and walking back meets the same positions.
+        size_t k = 0;
+        for 0..=len(s) : pos {
+            bool expected = k < len(want) && want[k] == pos;
+            if (expected) { ++k; }
+            if (is_boundary(kind, s, pos) != expected) { same = false; }
+        }
+        size_t back = len(want);
+        size_t p = len(s);
+        while (p > 0 && back > 0) {
+            p = prev_boundary(kind, s, p);
+            --back;
+            if (back == 0 || want[back - 1] != p) { same = false; }
+        }
+        if (!same) {
+            if (bad == 0) {
+                string cps;
+                for 0..len(c.cps) : i { cps << to_hex(*at(c.cps, i)) << " "; }
+                print(`  first {what} failure: {cps}`);
+                print(`    want {_positions(&want)} got {_positions(&got)}`);
+                print(`    {c.rules}`);
+            }
+            ++bad;
+        }
+    }
+    return ok(`{what}: all {len(*cases)} cases of the UCD's own test file`, bad == 0);
+}
+
+function _test_segmentation() -> int {
+    int fails = 0;
+    fails += _check_cases(&GRAPHEME_CASES, Segmentation::grapheme, "GraphemeBreakTest");
+    fails += _check_cases(&WORD_CASES, Segmentation::word, "WordBreakTest");
+    fails += _check_cases(&SENTENCE_CASES, Segmentation::sentence, "SentenceBreakTest");
+    // A malformed byte is a grapheme of its own; a cursor never lands inside a character.
+    string bad = "a";
+    push_back(&bad, char(0xFF));
+    append_codepoint(&bad, 0x301);
+    size_t[] got = boundaries(Segmentation::grapheme, bad);
+    fails += ok("an ill-formed byte is its own grapheme; positions inside a character are not boundaries",
+        _positions(&got) == "0 1 2 4" && !is_boundary(Segmentation::grapheme, string("é"), 1));
+    return fails;
+}
+
+// Column k (0..4) of NormalizationTest line `line`, as UTF-8.
+function _norm_col(const NormCases* n, size_t line, size_t k) -> string {
+    string s;
+    for *at(n.start, 5 * line + k)..*at(n.start, 5 * line + k + 1) : i { append_codepoint(&s, *at(n.cps, i)); }
+    return s;
+}
+
+function _test_normalization() -> int {
+    int fails = 0;
+    const NormCases* n = &NORM_CASES;
+    size_t lines = len(n.part);
+    // UAX #15's conformance conditions, for every line (every 97th when interpreted):
+    //   NFC:  c2 == toNFC(c1) == toNFC(c2) == toNFC(c3);  c4 == toNFC(c4) == toNFC(c5)
+    //   NFD:  c3 == toNFD(c1) == toNFD(c2) == toNFD(c3);  c5 == toNFD(c4) == toNFD(c5)
+    //   NFKC: c4 == toNFKC(c1..c5);   NFKD: c5 == toNFKD(c1..c5)
+    // and is_nfc holds for the NFC and NFKC results.
+    size_t bad = 0;
+    size_t checked = 0;
+    for (size_t l = 0; l < lines; l = g_full_sweep ? l + 1 : l + 97) {
+        ++checked;
+        string c1 = _norm_col(n, l, 0);
+        string c2 = _norm_col(n, l, 1);
+        string c3 = _norm_col(n, l, 2);
+        string c4 = _norm_col(n, l, 3);
+        string c5 = _norm_col(n, l, 4);
+        bool good =
+            normalize(Normalization::nfc, c1) == c2 && normalize(Normalization::nfc, c2) == c2
+            && normalize(Normalization::nfc, c3) == c2 && normalize(Normalization::nfc, c4) == c4
+            && normalize(Normalization::nfc, c5) == c4
+            && normalize(Normalization::nfd, c1) == c3 && normalize(Normalization::nfd, c2) == c3
+            && normalize(Normalization::nfd, c3) == c3 && normalize(Normalization::nfd, c4) == c5
+            && normalize(Normalization::nfd, c5) == c5
+            && normalize(Normalization::nfkc, c1) == c4 && normalize(Normalization::nfkc, c2) == c4
+            && normalize(Normalization::nfkc, c3) == c4 && normalize(Normalization::nfkc, c4) == c4
+            && normalize(Normalization::nfkc, c5) == c4
+            && normalize(Normalization::nfkd, c1) == c5 && normalize(Normalization::nfkd, c2) == c5
+            && normalize(Normalization::nfkd, c3) == c5 && normalize(Normalization::nfkd, c4) == c5
+            && normalize(Normalization::nfkd, c5) == c5
+            && is_nfc(c2) && is_nfc(c4);
+        if (!good) {
+            if (bad == 0) {
+                string cps;
+                for *at(n.start, 5 * l)..*at(n.start, 5 * l + 1) : i { cps << to_hex(*at(n.cps, i)) << " "; }
+                print(`  first NormalizationTest failure: line {l} (part {int(*at(n.part, l))}), c1 = {cps}`);
+            }
+            ++bad;
+        }
+    }
+    fails += ok(`NormalizationTest: {checked} of {lines} lines meet every condition`, bad == 0);
+    // Part 1's rule for what it does not list: such a codepoint normalizes to itself. Checked
+    // as ONE string per form, each codepoint behind a space: U+0020 is a starter no primary
+    // composite begins or ends with, so nothing composes or reorders across it, and each
+    // codepoint is still judged alone -- four normalizations, not four per codepoint.
+    string all;
+    for (u32 cp = 0; cp <= MAX_SCALAR; cp = _next_cp(cp)) {
+        if (!is_scalar(cp)) { continue; }
+        size_t lo = 0;
+        size_t hi = len(n.part1);
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (*at(n.part1, mid) < cp) { lo = mid + 1; } else { hi = mid; }
+        }
+        if (lo < len(n.part1) && *at(n.part1, lo) == cp) { continue; }
+        push_back(&all, ' ');
+        append_codepoint(&all, cp);
+    }
+    fails += ok("every codepoint Part 1 does not list is unchanged by all four forms",
+        normalize(Normalization::nfc, all) == all && normalize(Normalization::nfd, all) == all
+        && normalize(Normalization::nfkc, all) == all && normalize(Normalization::nfkd, all) == all);
+    string bad_utf8;
+    push_back(&bad_utf8, 'e');
+    push_back(&bad_utf8, char(0xFF));
+    fails += ok("equals_ignore_case: full folding and canonical equivalence",
+        equals_ignore_case("Straße", "STRASSE")
+        && equals_ignore_case("É", _utf8_of([0x65, 0x301]))
+        && equals_ignore_case("ΟΔΟΣ", "οδος")
+        && !equals_ignore_case("e", _utf8_of([0x65, 0x301])));
+    fails += ok("is_nfc: ASCII yes, e + U+0301 no, ill-formed no; normalizing keeps the bad byte",
+        is_nfc("plain") && !is_nfc(_utf8_of([0x65, 0x301])) && !is_nfc(bad_utf8)
+        && normalize(Normalization::nfc, bad_utf8) == bad_utf8);
+    return fails;
+}
+
+// Every case of LineBreakTest.txt (every 13th when interpreted): line_breaks gives exactly
+// the file's break opportunities after the start, the end included.
+function _test_line_breaks() -> int {
+    int fails = 0;
+    const Array<BreakCase>* cases = &LINE_CASES;
+    size_t bad = 0;
+    size_t checked = 0;
+    for (size_t ci = 0; ci < len(*cases); ci = g_full_sweep ? ci + 1 : ci + 13) {
+        ++checked;
+        const BreakCase* c = at(*cases, ci);
+        string s;
+        size_t[] want;
+        for 0..len(c.cps) : i {
+            if (i > 0 && *at(c.breaks, i)) { push(want, len(s)); }
+            append_codepoint(&s, *at(c.cps, i));
+        }
+        if (*at(c.breaks, len(c.cps))) { push(want, len(s)); }
+        size_t[] got;
+        for line_breaks(s) : b { push(got, b.pos); }
+        if (_positions(&got) != _positions(&want)) {
+            if (bad == 0) {
+                string cps;
+                for 0..len(c.cps) : i { cps << to_hex(*at(c.cps, i)) << " "; }
+                print(`  first LineBreakTest failure: {cps}`);
+                print(`    want {_positions(&want)} got {_positions(&got)}`);
+                print(`    {c.rules}`);
+            }
+            ++bad;
+        }
+    }
+    fails += ok(`LineBreakTest: {checked} of {len(*cases)} cases`, bad == 0);
+    string text = "one two\nthree";
+    LineBreak[] lb = line_breaks(text);
+    fails += ok("a space allows a break, a newline forces one, the end is mandatory",
+        len(lb) == 3 && lb[0].pos == 4 && !lb[0].mandatory && lb[1].pos == 8 && lb[1].mandatory
+        && lb[2].pos == len(text) && lb[2].mandatory);
+    return fails;
+}
+
+function _width(string_view text) -> size_t { return display_width(text, AmbiguousWidth::narrow); }
+
+function _test_display_width() -> int {
+    int fails = 0;
+    AmbiguousWidth n = AmbiguousWidth::narrow;
+    fails += ok("codepoints: a 1, 世 2, U+3000 2, U+0301 0, U+200B 0, ± 1 narrow / 2 wide",
+        display_width('a', n) == 1 && display_width(0x4E16, n) == 2 && display_width(0x3000, n) == 2
+        && display_width(0x301, n) == 0 && display_width(0x200B, n) == 0
+        && display_width(0xB1, n) == 1 && display_width(0xB1, AmbiguousWidth::wide) == 2);
+    fails += ok("text: héllo with a combining accent is 5, 世界 4, Hangul 가 and its jamo 2",
+        display_width(_utf8_of([0x68, 0x65, 0x301, 0x6C, 0x6C, 0x6F]), n) == 5
+        && _width("世界") == 4 && _width("가") == 2
+        && display_width(_utf8_of([0x1100, 0x1161]), n) == 2);
+    fails += ok("emoji: 👍 2, ❤ 1 but ❤️ 2, ❤ + VS15 1, a ZWJ family 2, a flag 2",
+        _width("👍") == 2 && display_width(_utf8_of([0x2764]), n) == 1
+        && display_width(_utf8_of([0x2764, 0xFE0F]), n) == 2
+        && display_width(_utf8_of([0x1F44D, 0xFE0E]), n) == 1
+        && display_width(_utf8_of([0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467]), n) == 2
+        && display_width(_utf8_of([0x1F1EF, 0x1F1F5]), n) == 2);
+    string bad;
+    push_back(&bad, 'a');
+    push_back(&bad, char(0xFF));
+    fails += ok("an ill-formed byte takes one column", display_width(bad, n) == 2);
+    return fails;
+}
+
+// UTF-8 of a codepoint list.
+function _utf8_of(u32[] cps) -> string {
+    string s;
+    for cps : cp { append_codepoint(&s, *cp); }
+    return s;
+}
+
+function _test_string_case() -> int {
+    int fails = 0;
+    // Literal text, so the lexer's UTF-8 is checked too: "ß" must be the two bytes C3 9F.
+    fails += ok("a literal \"ß\" is U+00DF", string("ß") == _utf8_of([0xDF]));
+    string strasse = "Straße";
+    fails += eq_s("uppercase: ß becomes SS", uppercase(strasse), "STRASSE");
+    fails += ok("case_fold: Straße and STRASSE fold alike",
+        case_fold(strasse) == case_fold("STRASSE") && case_fold(strasse) == "strasse");
+    // Σ is final (ς) after a cased letter with no cased letter following, medial (σ)
+    // otherwise -- a lone Σ has no cased letter before it.
+    fails += ok("lowercase: Σ medial, final, alone, before punctuation",
+        lowercase("ΣΑΣ") == "σας" && lowercase("ΟΔΟΣ") == "οδος"
+        && lowercase("Σ") == "σ" && lowercase("ΑΣ.") == "ας.");
+    fails += ok("lowercase: İ is i + U+0307", lowercase("İ") == _utf8_of([0x69, 0x307]));
+    // Titlecase per word: the first cased letter titlecased (ǆ's titlecase is ǅ, not Ǆ),
+    // the rest lowercased with final sigma, and what precedes it left alone.
+    fails += ok("titlecase: words, the ǆ digraph, final sigma, a leading quote",
+        titlecase("hello wORLD") == "Hello World" && titlecase("ǆemal") == "ǅemal"
+        && titlecase("ΟΔΟΣ ΣΑΣ") == "Οδος Σας" && titlecase("'tis") == "'Tis");
+    string bad;
+    push_back(&bad, 'A');
+    push_back(&bad, char(0xFF));
+    push_back(&bad, 'B');
+    string bad_lower;
+    push_back(&bad_lower, 'a');
+    push_back(&bad_lower, char(0xFF));
+    push_back(&bad_lower, 'b');
+    fails += ok("ill-formed bytes pass through", lowercase(bad) == bad_lower);
+    return fails;
+}
+
+// Do forward steps, backward steps, floor and decode_before agree on p[0..n]? The
+// forward walk defines the boundaries; every other view must find the same ones.
+function _boundaries_agree(u8* p, size_t n) -> bool {
+    bool<8> at;
+    for 0..=n : i { at[i] = false; }
+    size_t q = 0;
+    at[0] = true;
+    while (q < n) {
+        size_t next = utf8_next_boundary(p, n, q);
+        if (next <= q || next > n) { return false; }
+        q = next;
+        at[q] = true;
+    }
+    size_t last = 0;
+    for 0..=n : pos {
+        if (at[pos]) {
+            if (pos > 0) {
+                if (utf8_prev_boundary(p, n, pos) != last) { return false; }
+                if (size_t(utf8_decode_before(p, n, pos).len) != pos - last) { return false; }
+            }
+            last = pos;
+        }
+        if (pos < n && utf8_floor_boundary(p, n, pos) != last) { return false; }
+    }
+    return utf8_floor_boundary(p, n, n) == n;
+}
+
+function _test_boundaries() -> int {
+    int fails = 0;
+    u8<8> b;
+    // Every 2-byte string, and every 3-byte string whose outer bytes are edge bytes
+    // (_EDGE_BYTES; the middle byte sampled too when interpreted).
+    u8[] middle = _sweep_bytes();
+    bool all = true;
+    for 0..256 : x {
+        for middle : y {
+            b[0] = u8(x);
+            b[1] = *y;
+            if (!_boundaries_agree(&b[0], 2)) { all = false; }
+        }
+    }
+    fails += ok("boundaries agree on every 2-byte string", all);
+    all = true;
+    for _EDGE_BYTES : x {
+        for middle : y {
+            for _EDGE_BYTES : z {
+                b[0] = *x;
+                b[1] = *y;
+                b[2] = *z;
+                if (!_boundaries_agree(&b[0], 3)) { all = false; }
+            }
+        }
+    }
+    fails += ok("and on 3-byte strings around every lead class", all);
+    // Maximal subparts of 2 and 3 bytes are one unit each way: E2 82 | A, and
+    // F0 9F 98 | A, then stray continuation bytes, one unit each.
+    b[0] = 0xE2;
+    b[1] = 0x82;
+    b[2] = 0x41;
+    fails += ok("E2 82 A: one error of 2, then A",
+        utf8_prev_boundary(&b[0], 3, 2) == 0 && utf8_decode_before(&b[0], 3, 2).len == 2
+        && utf8_floor_boundary(&b[0], 3, 1) == 0);
+    b[0] = 0xF0;
+    b[1] = 0x9F;
+    b[2] = 0x98;
+    b[3] = 0x41;
+    b[4] = 0x80;
+    b[5] = 0x80;
+    fails += ok("F0 9F 98 A 80 80: units of 3, 1, 1, 1",
+        _boundaries_agree(&b[0], 6) && utf8_next_boundary(&b[0], 6, 0) == 3
+        && utf8_prev_boundary(&b[0], 6, 6) == 5 && utf8_floor_boundary(&b[0], 6, 2) == 0);
+    return fails;
+}
+
+function _test_string_helpers() -> int {
+    int fails = 0;
+    string s;
+    append_codepoint(&s, 'a');
+    append_codepoint(&s, 0xE9);
+    append_codepoint(&s, 0x1F600);
+    fails += eq_z("a + U+00E9 + U+1F600 is 7 bytes", len(s), 7);
+    fails += eq_z("and 3 scalars", utf8_count(s), 3);
+    DecodedChar e = decode_at(s, 1);
+    fails += ok("decode_at reads U+00E9", e.valid && e.cp == 0xE9 && e.len == 2);
+    DecodedChar last = decode_before(s, len(s));
+    fails += ok("decode_before reads U+1F600", last.valid && last.cp == 0x1F600 && last.len == 4);
+    fails += ok("prev_codepoint_start steps back whole characters",
+        prev_codepoint_start(s, 7) == 3 && prev_codepoint_start(s, 3) == 1
+        && prev_codepoint_start(s, 1) == 0 && prev_codepoint_start(s, 0) == 0);
+    fails += ok("next_codepoint_start and codepoint_start",
+        next_codepoint_start(s, 1) == 3 && next_codepoint_start(s, 3) == 7
+        && next_codepoint_start(s, 7) == 7 && codepoint_start(s, 2) == 1
+        && codepoint_start(s, 6) == 3 && codepoint_start(s, 7) == 7);
+    string cut;
+    push_back(&cut, char(0xC3));   // a two-byte lead with nothing after it
+    fails += ok("utf8_valid(string)", utf8_valid(s) && !utf8_valid(cut));
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(125);
+    char* jit = getenv("PHORM_JIT");
+    g_full_sweep = jit ==@ null || string(jit) != "0";   // the JIT is the default
+    print(g_full_sweep ? "unicode: exhaustive sweeps in full (JIT)"
+                       : "unicode: exhaustive sweeps sampled at every edge (interpreted)");
+    int fails = 0;
+    fails += _test_utf8();
+    fails += _test_sets();
+    fails += _test_sequences();
+    fails += _test_general_category();
+    fails += _test_scripts();
+    fails += _test_binary_properties();
+    fails += _test_age();
+    fails += _test_case();
+    fails += _test_case_fold_set();
+    fails += _test_perl_classes();
+    fails += _test_property_set();
+    fails += _test_string_case();
+    fails += _test_segmentation();
+    fails += _test_normalization();
+    fails += _test_display_width();
+    fails += _test_line_breaks();
+    fails += _test_utf16();
+    fails += _test_streaming();
+    fails += _test_boundaries();
+    fails += _test_string_helpers();
+    return fails;
+}

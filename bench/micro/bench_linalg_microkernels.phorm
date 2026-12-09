@@ -1,0 +1,173 @@
+import string;
+
+// Linear-algebra accumulator microkernel RUNTIME benchmark (pure Phorm).
+//
+// The runtime counterpart to the static `[simd]` BENCH and to
+// tools/linalg_microkernels_ref.c (the scalar C reference).
+//
+// Each kernel keeps N `double` accumulators LOOP-CARRIED across the
+// hot loop via a DISTINCT per-accumulator recurrence:
+//
+//     a_i = a_i * C_i + x ,   x = double(k) ,   C_i = 0.50 + i*0.01
+//
+// The distinct C_i make every accumulator follow a different
+// trajectory, so no compiler can prove them equal and CSE/collapse
+// them (the degeneracy of an `a_i += x` form, which gcc folds to a
+// single accumulator). It is a genuine loop-carried scalar
+// dependency per accumulator (a_i depends on its own previous value),
+// i.e. exactly the N-live-values-across-the-loop register pressure a
+// register-blocked GEMM/IIR inner kernel produces — and a
+// data-dependent 5e6-iteration FP recurrence is not closed-formed,
+// strength-reduced, or reduction-vectorized by any compiler, so it
+// isolates REGISTER ALLOCATION with no `volatile` (which would force
+// memory residency and destroy the measurement).
+//
+// kern4's constants are the first 4 of kern8's, etc. — identical
+// prefixes so a given a_i is the same workload at every N. The .c
+// reference uses the exact same constants/recurrence.
+//
+// Compare allocators by toggling the compiler env, same script:
+//   SSA graph-colouring (default): phorm.exe                       <this>
+//   legacy linear-scan (-O0 only): PHORM_SSA_REGALLOC=0 phorm.exe  <this>
+// Run under the JIT (the default) for the meaningful measure. Only the kernel
+// loop is timed; the print is outside it. ITERS is
+// tunable.
+
+const int ITERS = 5000000;
+
+function kern4(int n) -> double {
+    double a0 = 0.0; double a1 = 0.0; double a2 = 0.0; double a3 = 0.0;
+    for (int k = 0; k < n; ++k) {
+        double x = k;
+        a0 = a0*0.50 + x; a1 = a1*0.51 + x;
+        a2 = a2*0.52 + x; a3 = a3*0.53 + x;
+    }
+    return a0 + a1 + a2 + a3;
+}
+
+function kern8(int n) -> double {
+    double a0 = 0.0; double a1 = 0.0; double a2 = 0.0; double a3 = 0.0;
+    double a4 = 0.0; double a5 = 0.0; double a6 = 0.0; double a7 = 0.0;
+    for (int k = 0; k < n; ++k) {
+        double x = k;
+        a0 = a0*0.50 + x; a1 = a1*0.51 + x; a2 = a2*0.52 + x;
+        a3 = a3*0.53 + x; a4 = a4*0.54 + x; a5 = a5*0.55 + x;
+        a6 = a6*0.56 + x; a7 = a7*0.57 + x;
+    }
+    return a0+a1+a2+a3+a4+a5+a6+a7;
+}
+
+function kern12(int n) -> double {
+    double a0=0.0; double a1=0.0; double a2=0.0; double a3=0.0;
+    double a4=0.0; double a5=0.0; double a6=0.0; double a7=0.0;
+    double a8=0.0; double a9=0.0; double a10=0.0; double a11=0.0;
+    for (int k = 0; k < n; ++k) {
+        double x = k;
+        a0=a0*0.50+x; a1=a1*0.51+x; a2=a2*0.52+x; a3=a3*0.53+x;
+        a4=a4*0.54+x; a5=a5*0.55+x; a6=a6*0.56+x; a7=a7*0.57+x;
+        a8=a8*0.58+x; a9=a9*0.59+x; a10=a10*0.60+x; a11=a11*0.61+x;
+    }
+    return a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11;
+}
+
+function kern16(int n) -> double {
+    double a0=0.0; double a1=0.0; double a2=0.0; double a3=0.0;
+    double a4=0.0; double a5=0.0; double a6=0.0; double a7=0.0;
+    double a8=0.0; double a9=0.0; double a10=0.0; double a11=0.0;
+    double a12=0.0; double a13=0.0; double a14=0.0; double a15=0.0;
+    for (int k = 0; k < n; ++k) {
+        double x = k;
+        a0=a0*0.50+x; a1=a1*0.51+x; a2=a2*0.52+x; a3=a3*0.53+x;
+        a4=a4*0.54+x; a5=a5*0.55+x; a6=a6*0.56+x; a7=a7*0.57+x;
+        a8=a8*0.58+x; a9=a9*0.59+x; a10=a10*0.60+x; a11=a11*0.61+x;
+        a12=a12*0.62+x; a13=a13*0.63+x; a14=a14*0.64+x; a15=a15*0.65+x;
+    }
+    return a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15;
+}
+
+function kern24(int n) -> double {
+    double a0=0.0; double a1=0.0; double a2=0.0; double a3=0.0;
+    double a4=0.0; double a5=0.0; double a6=0.0; double a7=0.0;
+    double a8=0.0; double a9=0.0; double a10=0.0; double a11=0.0;
+    double a12=0.0; double a13=0.0; double a14=0.0; double a15=0.0;
+    double a16=0.0; double a17=0.0; double a18=0.0; double a19=0.0;
+    double a20=0.0; double a21=0.0; double a22=0.0; double a23=0.0;
+    for (int k = 0; k < n; ++k) {
+        double x = k;
+        a0=a0*0.50+x; a1=a1*0.51+x; a2=a2*0.52+x; a3=a3*0.53+x;
+        a4=a4*0.54+x; a5=a5*0.55+x; a6=a6*0.56+x; a7=a7*0.57+x;
+        a8=a8*0.58+x; a9=a9*0.59+x; a10=a10*0.60+x; a11=a11*0.61+x;
+        a12=a12*0.62+x; a13=a13*0.63+x; a14=a14*0.64+x; a15=a15*0.65+x;
+        a16=a16*0.66+x; a17=a17*0.67+x; a18=a18*0.68+x; a19=a19*0.69+x;
+        a20=a20*0.70+x; a21=a21*0.71+x; a22=a22*0.72+x; a23=a23*0.73+x;
+    }
+    return a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11
+         + a12+a13+a14+a15+a16+a17+a18+a19+a20+a21+a22+a23;
+}
+
+function kern32(int n) -> double {
+    double a0=0.0; double a1=0.0; double a2=0.0; double a3=0.0;
+    double a4=0.0; double a5=0.0; double a6=0.0; double a7=0.0;
+    double a8=0.0; double a9=0.0; double a10=0.0; double a11=0.0;
+    double a12=0.0; double a13=0.0; double a14=0.0; double a15=0.0;
+    double a16=0.0; double a17=0.0; double a18=0.0; double a19=0.0;
+    double a20=0.0; double a21=0.0; double a22=0.0; double a23=0.0;
+    double a24=0.0; double a25=0.0; double a26=0.0; double a27=0.0;
+    double a28=0.0; double a29=0.0; double a30=0.0; double a31=0.0;
+    for (int k = 0; k < n; ++k) {
+        double x = k;
+        a0=a0*0.50+x; a1=a1*0.51+x; a2=a2*0.52+x; a3=a3*0.53+x;
+        a4=a4*0.54+x; a5=a5*0.55+x; a6=a6*0.56+x; a7=a7*0.57+x;
+        a8=a8*0.58+x; a9=a9*0.59+x; a10=a10*0.60+x; a11=a11*0.61+x;
+        a12=a12*0.62+x; a13=a13*0.63+x; a14=a14*0.64+x; a15=a15*0.65+x;
+        a16=a16*0.66+x; a17=a17*0.67+x; a18=a18*0.68+x; a19=a19*0.69+x;
+        a20=a20*0.70+x; a21=a21*0.71+x; a22=a22*0.72+x; a23=a23*0.73+x;
+        a24=a24*0.74+x; a25=a25*0.75+x; a26=a26*0.76+x; a27=a27*0.77+x;
+        a28=a28*0.78+x; a29=a29*0.79+x; a30=a30*0.80+x; a31=a31*0.81+x;
+    }
+    return a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15
+         + a16+a17+a18+a19+a20+a21+a22+a23+a24+a25+a26+a27+a28+a29
+         + a30+a31;
+}
+
+function main() -> int {
+    print(`linalg microkernel runtime bench  (ITERS={ITERS})`);
+
+    i64 t = timer_start();
+    double r4 = kern4(ITERS);
+    double us4 = timer_elapsed_us(t);
+    print(`  4-acc : {us4} us   (sum {r4})`);
+    print(`BENCHRESULT linalg.acc4 {us4} us`);
+
+    t = timer_start();
+    double r8 = kern8(ITERS);
+    double us8 = timer_elapsed_us(t);
+    print(`  8-acc : {us8} us   (sum {r8})`);
+    print(`BENCHRESULT linalg.acc8 {us8} us`);
+
+    t = timer_start();
+    double r12 = kern12(ITERS);
+    double us12 = timer_elapsed_us(t);
+    print(` 12-acc : {us12} us   (sum {r12})`);
+    print(`BENCHRESULT linalg.acc12 {us12} us`);
+
+    t = timer_start();
+    double r16 = kern16(ITERS);
+    double us16 = timer_elapsed_us(t);
+    print(` 16-acc : {us16} us   (sum {r16})`);
+    print(`BENCHRESULT linalg.acc16 {us16} us`);
+
+    t = timer_start();
+    double r24 = kern24(ITERS);
+    double us24 = timer_elapsed_us(t);
+    print(` 24-acc : {us24} us   (sum {r24})`);
+    print(`BENCHRESULT linalg.acc24 {us24} us`);
+
+    t = timer_start();
+    double r32 = kern32(ITERS);
+    double us32 = timer_elapsed_us(t);
+    print(` 32-acc : {us32} us   (sum {r32})`);
+    print(`BENCHRESULT linalg.acc32 {us32} us`);
+
+    return 0;
+}

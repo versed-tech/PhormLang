@@ -1,0 +1,1371 @@
+% Chapter 4: Expressions
+
+\chapter{Expressions}
+\label{ch:expressions}
+
+Expressions compute values. This chapter describes all expression forms in Phorm,
+their semantics, and evaluation rules.
+
+\section{Primary Expressions}
+
+Primary expressions are the building blocks of more complex expressions.
+
+\subsection{Literals}
+
+Literal expressions represent constant values:
+
+\begin{lstlisting}
+42              // Integer literal
+3.14            // Floating-point literal
+'x'             // Character literal
+"hello"         // String literal
+true            // Boolean literal
+false           // Boolean literal
+null            // Null pointer literal
+\end{lstlisting}
+
+\subsection{Identifiers}
+
+Identifiers refer to declared variables, functions, or other entities:
+
+\begin{lstlisting}
+x               // Variable reference
+counter
+calculate_sum
+\end{lstlisting}
+
+\subsection{Parenthesized Expressions}
+
+Parentheses group expressions and override precedence:
+
+\begin{lstlisting}
+(a + b) * c     // Evaluate a + b first
+(x)             // Same as x
+\end{lstlisting}
+
+\subsection{Cast Expressions}
+
+Cast expressions convert values between types using function call syntax:
+
+\begin{lstlisting}
+TypeName(expression)
+\end{lstlisting}
+
+\subsubsection{Numeric Casts}
+
+Where \texttt{TypeName} is any numeric type (\texttt{int}, \texttt{i8}, \texttt{i16},
+\texttt{i32}, \texttt{i64}, \texttt{u8}, \texttt{u16}, \texttt{u32}, \texttt{u64},
+\texttt{f32}, \texttt{f64}, \texttt{float}, \texttt{double}).
+
+\begin{lstlisting}
+int(3.14)       // Float to int: 3
+f64(42)         // Int to float: 42.0
+i8(1000)        // Int narrowing: -24 (with sign extension)
+u8(-1)          // Signed to unsigned: 255
+f32(3.14159)    // f64 to f32 (default literal type is f64)
+\end{lstlisting}
+
+\subsubsection{Pointer Casts}
+
+Pointer-to-pointer casts use the same syntax with a pointer type:
+
+\begin{lstlisting}
+PointerType*(expression)
+\end{lstlisting}
+
+Where \texttt{PointerType*} is any pointer type. This reinterprets the pointer
+without changing the underlying address:
+
+\begin{lstlisting}
+u8* raw = alloc(sizeof<int>());
+int* ip = int*(raw);     // Cast u8* to int*
+u8* back = u8*(ip);      // Cast int* back to u8*
+\end{lstlisting}
+
+The \texttt{u8*} type acts as a generic pointer (like C's \texttt{void*}) and
+implicitly converts to/from any \texttt{T*} when passed as function arguments.
+
+\subsubsection{Pointer-to-Integer Casts}
+\label{sec:pointer-to-integer-casts}
+
+A pointer casts to an integer of \emph{pointer width} (\texttt{size\_t},
+\texttt{u64}, \texttt{i64}), yielding its \textbf{address}. Alignment checks,
+pointer hashing and tagged pointers need this:
+
+\begin{lstlisting}
+bool aligned = size_t(p) % sizeof<T>() == 0;
+\end{lstlisting}
+
+A narrower target is a compile error, since it would truncate the address.
+The reverse, integer to pointer, is also an error: a fabricated integer carries
+no provenance. Reach a computed address with pointer arithmetic
+(\texttt{base +@ n}), which derives from a pointer the compiler can still see.
+
+\textbf{A cast takes the pointer, not what it points to.} Arithmetic and
+comparison auto-dereference (\texttt{x + 1} reads the value), but a numeric
+cast of a pointer is the address cast above. This matters most for a for-each
+element, which is a pointer into the container and otherwise reads as the
+element itself. Spell the value with an explicit dereference:
+
+\begin{lstlisting}
+int[] xs = [7, 9];
+for xs : x {
+    total += x;          // 7, then 9 -- auto-deref
+    wide  += i64(*x);    // 7, then 9 -- the value, widened
+    addr  += size_t(x);  // the ELEMENT'S ADDRESS, not its value
+    // u32(x) is a compile error (an address does not fit 32 bits);
+    // u32(*x) is the value.
+}
+\end{lstlisting}
+
+Type: The target type specified in the cast.
+
+Cast expressions are syntactically similar to function calls but are recognized
+by the parser when the identifier is a type name. See
+Chapter~\ref{ch:types} for detailed conversion semantics.
+
+\section{Unary Expressions}
+
+Unary expressions apply operators to single operands.
+
+\subsection{Arithmetic Negation}
+
+\begin{lstlisting}
+-x              // Negate value of x
+-42             // Negative literal
+\end{lstlisting}
+
+Type: Same as operand (must be numeric).
+
+\subsection{Logical NOT}
+
+\begin{lstlisting}
+!flag           // Logical negation
+!(a && b)       // Negate compound condition
+\end{lstlisting}
+
+Type: \texttt{bool}.
+
+\subsection{Bitwise NOT}
+
+\begin{lstlisting}
+~bits           // Bitwise complement
+~0              // All bits set
+\end{lstlisting}
+
+Type: Same as operand (must be integral).
+
+\subsection{Address-Of}
+
+\begin{lstlisting}
+&x              // Address of variable x
+&arr[i]         // Address of array element
+&obj.field      // Address of struct field
+\end{lstlisting}
+
+Type: \texttt{T*} where operand has type \texttt{T}.
+
+\subsection{Dereference}
+
+\begin{lstlisting}
+*ptr            // Dereference pointer
+*(&x)           // Equivalent to x
+\end{lstlisting}
+
+Type: \texttt{T} where pointer has type \texttt{T*}.
+
+\subsection{Prefix Increment/Decrement}
+
+\begin{lstlisting}
+++x             // Pre-increment: increment then return new value
+--y             // Pre-decrement: decrement then return new value
+\end{lstlisting}
+
+Type: Same as operand (must be numeric).
+
+Pointer variants (see Section~\ref{sec:pointer-arithmetic}):
+\begin{lstlisting}
+++@ptr          // Increment pointer by sizeof(T)
+--@ptr          // Decrement pointer by sizeof(T)
+\end{lstlisting}
+
+\section{Postfix Expressions}
+
+Postfix expressions apply operators after the operand.
+
+\subsection{Postfix Increment/Decrement}
+
+\begin{lstlisting}
+x++             // Post-increment: return old value then increment
+y--             // Post-decrement: return old value then decrement
+\end{lstlisting}
+
+Type: Same as operand (must be numeric).
+
+Pointer variants:
+\begin{lstlisting}
+ptr@++          // Increment pointer (return old value)
+ptr@--          // Decrement pointer (return old value)
+\end{lstlisting}
+
+\subsection{Function Calls}
+
+\begin{lstlisting}
+function()              // Call with no arguments
+function(arg1)          // Call with one argument
+function(arg1, arg2)    // Call with multiple arguments
+\end{lstlisting}
+
+Type: Return type of the function.
+
+\begin{lstlisting}
+int sum(int a, int b) -> int {
+    return a + b;
+}
+
+int result = sum(10, 20);  // result = 30
+\end{lstlisting}
+
+\subsection{Uniform Function Call Syntax (UFCS)}
+\label{sec:ufcs}
+
+Any function call \texttt{f(x, args...)} can be written as \texttt{x.f(args...)}:
+
+\begin{lstlisting}
+int[] arr = [1, 2, 3];
+
+// These are equivalent:
+len(arr)              // Traditional call
+arr.len()             // UFCS
+
+push(arr, 4)          // Traditional
+arr.push(4)           // UFCS
+
+// UFCS enables chaining:
+string s = "  Hello World  ";
+print(s.trim().to_lower());   // trim(s), then to_lower(result)
+\end{lstlisting}
+
+The compiler rewrites \texttt{x.f(args)} to \texttt{f(x, args)} during type
+checking. Overload resolution, auto-ref, and generic specialization all work
+unchanged. Plain member access (\texttt{p.x}) is unaffected --- UFCS only
+applies when the dot-expression is followed by a call.
+
+\textbf{Priority:} Module-qualified calls (\texttt{math.sin(x)}) take precedence
+over UFCS. If \texttt{math} is an imported module, \texttt{math.sin(x)} calls
+\texttt{sin} from the \texttt{math} module, not \texttt{sin(math, x)}.
+
+\subsection{Array Indexing}
+
+\begin{lstlisting}
+arr[i]          // Access element at index i
+arr[0]          // First element
+arr[len(arr)-1] // Last element
+\end{lstlisting}
+
+Type: Element type of the array.
+
+\begin{lstlisting}
+int[] numbers = [10, 20, 30];
+int second = numbers[1];    // second = 20
+\end{lstlisting}
+
+\subsection{Error Propagation Operator}
+\label{sec:error-propagation}
+
+The \texttt{!} operator provides concise error propagation for result-style enums.
+When applied to an enum value, it either unwraps the success payload or returns
+early with the error.
+
+\begin{lstlisting}
+expr!           // Unwrap success or propagate error
+\end{lstlisting}
+
+Type: The success variant's payload type.
+
+\subsubsection{Requirements}
+
+The \texttt{!} operator requires:
+\begin{enumerate}
+    \item The operand must be an enum with \texttt{error} as its first variant
+    \item The enclosing function must return an enum with \texttt{error} as first variant
+    \item The error payload types must match between operand and return type
+\end{enumerate}
+
+\subsubsection{Semantics}
+
+\begin{lstlisting}
+enum Result : u8 { error(string), ok(int) };
+
+function readFile(string path) -> Result {
+    // Returns Result::error("...") or Result::ok(bytes)
+}
+
+function processFile(string path) -> Result {
+    int bytes = readFile(path)!;  // Early return on error
+    return Result::ok(bytes * 2);
+}
+\end{lstlisting}
+
+The expression \texttt{readFile(path)!} is equivalent to:
+\begin{lstlisting}
+{
+    Result __tmp = readFile(path);
+    if (__tmp.tag == Result::error) {
+        return Result::error(__tmp.error);  // Propagate error
+    }
+    __tmp.ok  // Unwrap success payload
+}
+\end{lstlisting}
+
+\subsubsection{When not to return a Result}
+
+\texttt{Result} is for a failure the \emph{caller} could act on. A violated internal
+invariant is not that: there is nothing sensible to hand back, and the caller has no
+decision to make. For those, call \texttt{panic(string)} --- it takes a message and does
+not return.
+
+Phorm has no exceptions, so these two are the whole vocabulary; there is no \texttt{throw}
+to reach for and none is planned (see Appendix~\ref{app:keywords}).
+
+\subsubsection{Chaining}
+
+Multiple \texttt{!} operators can be chained:
+
+\begin{lstlisting}
+function pipeline() -> Result {
+    int a = step1()!;
+    int b = step2(a)!;
+    int c = step3(b)!;
+    return Result::ok(c);
+}
+\end{lstlisting}
+
+If any step returns an error, the function returns immediately with that error.
+
+\subsubsection{Expression Context}
+
+The \texttt{!} operator returns the unwrapped value, allowing use in expressions:
+
+\begin{lstlisting}
+int doubled = getValue()! * 2;
+process(getData()! + offset);
+\end{lstlisting}
+
+\subsection{Member Access}
+
+\begin{lstlisting}
+obj.field       // Access struct field
+obj.method      // Access method (planned)
+\end{lstlisting}
+
+Type: Type of the field.
+
+\begin{lstlisting}
+struct Point { int x; int y; }
+Point p = Point{5, 10};
+int x_coord = p.x;  // x_coord = 5
+\end{lstlisting}
+
+Chained member access:
+\begin{lstlisting}
+obj.field1.field2.field3
+\end{lstlisting}
+
+\section{Binary Expressions}
+
+Binary expressions combine two operands with an operator.
+
+\subsection{Arithmetic Operators}
+
+\begin{lstlisting}
+a + b           // Addition
+a - b           // Subtraction
+a * b           // Multiplication
+a / b           // Division
+a % b           // Modulo (integral types only)
+\end{lstlisting}
+
+Type: Numeric type compatible with both operands.
+
+\subsection{Comparison Operators}
+
+\begin{lstlisting}
+a == b          // Equal to
+a != b          // Not equal to
+a < b           // Less than
+a <= b          // Less than or equal
+a > b           // Greater than
+a >= b          // Greater than or equal
+\end{lstlisting}
+
+Type: \texttt{bool}.
+
+\subsection{Logical Operators}
+
+\begin{lstlisting}
+a && b          // Logical AND (short-circuit)
+a || b          // Logical OR (short-circuit)
+\end{lstlisting}
+
+Type: \texttt{bool}.
+
+Short-circuit evaluation:
+\begin{itemize}
+    \item \texttt{a \&\& b} --- If \texttt{a} is false, \texttt{b} is not evaluated
+    \item \texttt{a || b} --- If \texttt{a} is true, \texttt{b} is not evaluated
+\end{itemize}
+
+\subsection{Bitwise Operators}
+
+\begin{lstlisting}
+a & b           // Bitwise AND
+a | b           // Bitwise OR
+a ^ b           // Bitwise XOR
+a << b          // Left shift
+a >> b          // Right shift
+\end{lstlisting}
+
+Type: Integral type compatible with both operands.
+
+\subsection{Pointer Arithmetic}
+\label{sec:pointer-arithmetic}
+
+Explicit pointer arithmetic uses the \texttt{@} suffix:
+
+\begin{lstlisting}
+ptr +@ n        // Pointer offset: ptr + (n * sizeof(T))
+ptr -@ n        // Pointer offset: ptr - (n * sizeof(T))
+\end{lstlisting}
+
+Type: Same pointer type as \texttt{ptr}.
+
+Auto-dereferencing for value operations:
+\begin{lstlisting}
+int* p = &x;
+int val = p + 5;    // Equivalent to: *p + 5 (auto-deref)
+int* q = p +@ 5;    // Pointer arithmetic (explicit)
+\end{lstlisting}
+
+\subsection{Pointer Comparison Operators}
+\label{sec:pointer-comparison}
+
+Explicit pointer comparison uses the \texttt{@} suffix to compare addresses
+directly, without auto-dereferencing:
+
+\begin{lstlisting}
+ptr1 ==@ ptr2       // True if pointers point to same address
+ptr1 !=@ ptr2       // True if pointers point to different addresses
+ptr1 <@ ptr2        // True if ptr1 address < ptr2 address
+ptr1 <=@ ptr2       // True if ptr1 address <= ptr2 address
+ptr1 >@ ptr2        // True if ptr1 address > ptr2 address
+ptr1 >=@ ptr2       // True if ptr1 address >= ptr2 address
+\end{lstlisting}
+
+Type: \texttt{bool}.
+
+Without the \texttt{@} suffix, comparisons auto-dereference:
+\begin{lstlisting}
+int* p = &x;
+int* q = &y;
+
+// Value comparison (auto-deref)
+bool val_eq = p == q;       // Compares *p == *q
+
+// Address comparison (explicit)
+bool addr_eq = p ==@ q;     // Compares addresses
+\end{lstlisting}
+
+Pointer comparisons are useful for iterator bounds checking:
+\begin{lstlisting}
+int* iter = begin(arr);
+int* last = end(arr);
+
+while (iter <@ last) {
+    print(*iter);
+    ++@iter;
+}
+\end{lstlisting}
+
+\subsection{Regex Match Operators}
+\label{sec:regex-match}
+
+The regex match operators test strings against regular expression patterns. They, the
+\texttt{/pattern/flags} literals and the \texttt{Re}, \texttt{ReGlobal} and \texttt{CaptureSet}
+types all come from the \texttt{regex} module, which a program imports explicitly
+(\texttt{import regex;}); see the regular-expressions section of Chapter~3.
+
+\subsubsection{Match Binding Operator (\texttt{=\textasciitilde})}
+
+\texttt{=\textasciitilde} tests whether a \texttt{string} or \texttt{char*} matches a pattern.
+With an \texttt{Re} it returns \texttt{bool}; with an \texttt{ReGlobal} (the \texttt{g} flag) it
+returns every match, a \texttt{CaptureSet}.
+
+\begin{lstlisting}
+string s = "hello world";
+
+if (s =~ /hello/) {
+    print("Match found!");
+}
+
+Re pattern = /world/;
+if (s =~ pattern) {
+    print("World found!");
+}
+
+if (s =~ /HELLO/i) {
+    print("Case-insensitive match!");
+}
+
+CaptureSet words = s =~ /\w+/g;   // two matches
+\end{lstlisting}
+
+\paragraph{Captures}
+
+Capture groups are read through \texttt{find}, which returns the first match as a
+\texttt{CaptureSet} of at most one:
+
+\begin{lstlisting}
+string s = "John Smith";
+
+CaptureSet m = find(&s, /(\w+) (\w+)/);
+
+if (count(&m) == 1) {
+    Captures c = at(&m, 0);
+    print(group(&c, 0).value);  // "John Smith" (full match)
+    print(group(&c, 1).value);  // "John" (first capture)
+    print(group(&c, 2).value);  // "Smith" (second capture)
+}
+\end{lstlisting}
+
+\texttt{group} returns a \texttt{string\_view?}: a view into the subject, or empty for a group
+that did not take part in the match. Group~0 is the full match; groups 1, 2, \ldots{} are the
+numbered capture groups. The views are valid while the subject is.
+
+\paragraph{No Match}
+
+When the pattern does not match, the set is empty:
+
+\begin{lstlisting}
+CaptureSet m = find(&s, /(xyz)/);
+if (count(&m) == 0) {
+    print("No match found");
+}
+\end{lstlisting}
+
+\subsubsection{Negated Match Operator (\texttt{!\textasciitilde})}
+
+The \texttt{!\textasciitilde} operator tests if a string does NOT match a pattern:
+
+\begin{lstlisting}
+string s = "hello world";
+
+if (s !~ /goodbye/) {
+    print("No goodbye found");  // This prints
+}
+
+if (s !~ /hello/) {
+    // This does NOT print
+}
+\end{lstlisting}
+
+Type: \texttt{bool} (returns true if pattern does NOT match).
+
+\subsubsection{Substitution}
+
+There is no substitution operator: \texttt{replace} and \texttt{replace\_all} return a new
+\texttt{string}, and \texttt{\$1}, \texttt{\$2}, \ldots{} in the replacement refer to groups:
+
+\begin{lstlisting}
+string s = "hello hello";
+
+string r1 = replace(&s, /hello/, "world");      // "world hello"
+string r2 = replace_all(&s, /hello/, "world");  // "world world"
+string swap = replace("foo bar", /(\w+) (\w+)/, "$2 $1");  // "bar foo"
+\end{lstlisting}
+
+\subsubsection{Precedence}
+
+The regex operators have the relational operators' precedence (above equality):
+
+\begin{lstlisting}
+// Parsed as: (s =~ /pattern/) && flag
+if (s =~ /pattern/ && flag) { }
+
+// Parentheses for clarity
+if ((s =~ /a/) && (s !~ /b/)) { }
+\end{lstlisting}
+
+\section{Assignment Expressions}
+
+Assignment stores a value in a variable or memory location.
+
+\subsection{Simple Assignment}
+
+\begin{lstlisting}
+x = 42;         // Assign value to variable
+arr[i] = 10;    // Assign to array element
+obj.field = 5;  // Assign to struct field
+*ptr = 100;     // Assign through pointer
+\end{lstlisting}
+
+Type: Type of the left-hand side.
+
+\subsection{Compound Assignment}
+
+\begin{lstlisting}
+x += 5;         // Equivalent to: x = x + 5
+x -= 3;         // Equivalent to: x = x - 3
+x *= 2;         // Equivalent to: x = x * 2
+x /= 4;         // Equivalent to: x = x / 4
+x %= 3;         // Equivalent to: x = x % 3
+\end{lstlisting}
+
+Pointer compound assignment uses the \texttt{@}-suffixed forms to
+rebind the pointer (slot store), distinct from value-copy via
+auto-deref. Plain \texttt{=} on a pointer lvalue auto-dereferences
+both sides (\texttt{*lhs = *rhs}); \texttt{=@} writes the pointer
+value into the lvalue's slot. See Chapter~7's \emph{Pointer
+Assignment} section for the full uniform rule across lvalue shapes.
+
+\begin{lstlisting}
+ptr =@ other;   // Rebind ptr to other's target
+ptr +=@ 1;      // Equivalent to: ptr =@ ptr +@ 1
+ptr -=@ 2;      // Equivalent to: ptr =@ ptr -@ 2
+\end{lstlisting}
+
+\section{Array Literals}
+
+Array literals create arrays with specified elements:
+
+\begin{lstlisting}
+[1, 2, 3]               // int[] with 3 elements
+[1.0, 2.0, 3.0]         // float[] with 3 elements
+["a", "b", "c"]         // string[] with 3 elements
+[1, 2, 3,]              // Trailing comma allowed
+[]                      // Empty array (type inferred)
+\end{lstlisting}
+
+Type: \texttt{T[]} where \texttt{T} is the element type. Trailing commas are permitted.
+
+\subsection{Nested Arrays}
+
+\begin{lstlisting}
+[[1, 2], [3, 4], [5, 6]]    // int[][] (array of arrays)
+\end{lstlisting}
+
+\section{List Comprehensions}
+\label{sec:comprehensions}
+
+List comprehensions provide a concise syntax for creating arrays by transforming
+and filtering existing sequences. They are pure syntax sugar that desugars to
+regular for-loops during parsing.
+
+\subsection{Syntax}
+
+\textbf{General form:}
+\begin{lstlisting}
+[expression for source: pattern if condition]
+\end{lstlisting}
+
+\textbf{Components:}
+\begin{itemize}
+    \item \texttt{expression} --- Output expression evaluated for each element
+    \item \texttt{source} --- Source array or range expression
+    \item \texttt{pattern} --- Element binding (optionally with index)
+    \item \texttt{if condition} --- Optional filter condition
+\end{itemize}
+
+\subsection{Basic Mapping}
+
+Transform each element of an array:
+
+\begin{lstlisting}
+int[] numbers = [1, 2, 3, 4, 5];
+int[] squared = [x * x for numbers: x];
+// Result: [1, 4, 9, 16, 25]
+\end{lstlisting}
+
+\subsection{Filtering}
+
+Select elements that match a condition:
+
+\begin{lstlisting}
+int[] numbers = [1, 2, 3, 4, 5, 6];
+int[] evens = [x for numbers: x if x % 2 == 0];
+// Result: [2, 4, 6]
+\end{lstlisting}
+
+\subsection{Mapping and Filtering}
+
+Combine transformation and filtering:
+
+\begin{lstlisting}
+int[] numbers = [1, 2, 3, 4, 5];
+int[] result = [x * x for numbers: x if x > 2];
+// Result: [9, 16, 25]
+\end{lstlisting}
+
+\subsection{Range Comprehensions}
+
+Generate arrays from numeric ranges:
+
+\begin{lstlisting}
+// Exclusive range (0..n)
+int[] range = [i for 0..10: i];
+// Result: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+// Inclusive range (0..=n)
+int[] inclusive = [i for 0..=10: i];
+// Result: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+// Transform range elements
+int[] doubled = [i * 2 for 0..5: i];
+// Result: [0, 2, 4, 6, 8]
+\end{lstlisting}
+
+\subsection{Index Binding}
+
+Access element index during iteration:
+
+\begin{lstlisting}
+int[] numbers = [10, 20, 30];
+int[] indexed = [x + i for numbers: x, i];
+// Result: [10, 21, 32]
+\end{lstlisting}
+
+\subsection{Multiple Generators (Nested Iteration)}
+
+Iterate over multiple sources (Cartesian product):
+
+\begin{lstlisting}
+int[] xs = [1, 2];
+int[] ys = [10, 20];
+int[] products = [x * y for xs: x for ys: y];
+// Result: [10, 20, 20, 40]
+// Iteration order: (1,10), (1,20), (2,10), (2,20)
+\end{lstlisting}
+
+\subsection{Nested Comprehensions}
+
+Create multi-dimensional arrays:
+
+\begin{lstlisting}
+// 2D array
+int[][] matrix = [[i + j for 0..3: j] for 0..3: i];
+// Result: [[0,1,2], [1,2,3], [2,3,4]]
+
+// 3D array
+int[][][] cube = [
+    [[i+j+k for 0..2: k] for 0..2: j]
+    for 0..2: i
+];
+\end{lstlisting}
+
+\subsection{Complex Expressions}
+
+Comprehensions support arbitrary expressions:
+
+\begin{lstlisting}
+// Function calls
+function double(int x) -> int { return x * 2; }
+int[] doubled = [double(x) for numbers: x];
+
+// Boolean expressions
+int[] numbers = [1, 5, 3, 9, 2];
+bool[] above_five = [x > 5 for numbers: x];
+
+// Compound conditions
+int[] result = [x for numbers: x if x > 3 && x < 8];
+\end{lstlisting}
+
+\subsection{Desugaring}
+
+List comprehensions are syntactic sugar that desugar to for-loops:
+
+\textbf{User writes:}
+\begin{lstlisting}
+int[] squared = [x * x for numbers: x if x > 0];
+\end{lstlisting}
+
+\textbf{Parser produces:}
+\begin{lstlisting}
+int[] squared = {
+    auto __comp_result_0 = [];
+    for numbers: x {
+        if (x > 0) {
+            push(&__comp_result_0, x * x);
+        }
+    }
+    __comp_result_0
+};
+\end{lstlisting}
+
+Note that \texttt{push} takes its first argument by pointer (\texttt{Array<T>*}),
+so the desugared code uses \texttt{\&\_\_comp\_result\_0} to pass the address of
+the accumulator array.
+
+When the source expression is an rvalue (not a simple identifier), the parser
+binds it to a temporary variable \texttt{\_\_comp\_src\_N} for lifetime safety,
+ensuring the source outlives the iteration:
+
+\begin{lstlisting}
+// User writes:
+int[] doubled = [x * 2 for getNumbers(): x];
+
+// Parser produces:
+int[] doubled = {
+    auto __comp_result_0 = [];
+    auto __comp_src_0 = getNumbers();
+    for __comp_src_0: x {
+        push(&__comp_result_0, x * 2);
+    }
+    __comp_result_0
+};
+\end{lstlisting}
+
+This desugaring ensures:
+\begin{itemize}
+    \item Zero runtime overhead (same IR as hand-written loops)
+    \item Type checking works automatically
+    \item Escape analysis optimizes storage locations
+    \item Memory management is automatic
+    \item Rvalue sources are kept alive for the duration of the loop
+\end{itemize}
+
+\subsection{Performance}
+
+Comprehensions compile to identical code as equivalent for-loops:
+\begin{itemize}
+    \item Same IR instructions
+    \item Same memory allocations
+    \item Same execution time
+    \item Benefits from escape analysis (virtual registers when possible)
+\end{itemize}
+
+No performance penalty for using comprehensions over manual loops.
+
+\section{Buffer Literals}
+
+Buffer literals create fixed-size, stack-allocated arrays using square brackets:
+
+\begin{lstlisting}
+auto nums = [1, 2, 3];           // int<3>, type inferred
+auto coords = [1.0, 2.0, 3.0];   // double<3>
+int<5> buf = [10, 20];           // Partial init, rest zero
+\end{lstlisting}
+
+A buffer literal is the primitive fixed-size form (\texttt{T<N>}). When the context
+calls for a dynamic \texttt{Array<T>}, the converting constructor \texttt{Array<T>(T<N>)}
+lifts the same literal onto the heap. The element type and count are inferred from the
+literal elements:
+
+\begin{lstlisting}
+auto a = [1, 2, 3];   // int<3> - stack-allocated fixed buffer (no array target)
+int[] b = [1, 2, 3];  // int[]  - lifted to a heap-allocated dynamic array
+\end{lstlisting}
+
+\section{Struct Literals}
+
+Struct literals create struct instances with field values:
+
+\begin{lstlisting}
+Point{10, 20}           // Positional field initialization
+Rectangle{Point{0,0}, Point{100,100}}  // Nested structs
+\end{lstlisting}
+
+Type: The struct type being initialized.
+
+\subsection{Struct Literal Syntax}
+
+\begin{lstlisting}
+struct TypeName {
+    Type1 field1;
+    Type2 field2;
+}
+
+TypeName{value1, value2}    // Create instance
+\end{lstlisting}
+
+Field values must match the declaration order.
+
+\section{Map Literals}
+
+Map literals create hash map instances with key-value pairs:
+
+\begin{lstlisting}
+{1: 100, 2: 200, 3: 300}        // Map from int to int
+{"alice": 30, "bob": 25}        // Map from string to int
+\end{lstlisting}
+
+Type: \texttt{umap<K,V>} where \texttt{K} is the key type and \texttt{V} is the value type.
+
+\subsection{Map Literal Syntax}
+
+Map literals use brace syntax with colon-separated key-value pairs:
+
+\begin{lstlisting}
+{key1: value1, key2: value2, ...}
+\end{lstlisting}
+
+The types are inferred from the literal contents:
+
+\begin{lstlisting}
+umap<int, int> counts = {1: 100, 2: 200};      // Explicit type
+umap<string, float> scores = {"alice": 95.5};  // Explicit type
+umap<int, int> m = {1: 100, 2: 200,};         // Trailing comma allowed
+\end{lstlisting}
+
+\subsection{Empty Maps}
+
+There is no empty-brace map literal: \texttt{\{\}} parses as an empty block
+expression (which produces no value), not an empty map. Create an empty map with
+default construction:
+
+\begin{lstlisting}
+umap<int, int> empty;                // Empty map (default-constructed)
+\end{lstlisting}
+
+\subsection{Brace Expression Disambiguation}
+
+Map literals and block expressions both use braces. The parser disambiguates
+\emph{structurally}: it first attempts to parse the body as a block expression,
+and only if that parse fails does the brace expression route to the \texttt{pair} module's
+\texttt{\{\}} literal handler (part of \texttt{std}), which reads the body as map entries. There is no
+brace set literal --- sets are built from buffer literals (\texttt{<...>}).
+
+\begin{lstlisting}
+// Map literal: routes to the {} sigil once the block parse fails
+auto m = {1: 100};          // umap<int, int>
+
+// Block expression: statements or a bare expression (attempted first)
+int x = { 5 + 10 };         // Block returning 15
+int y = { int a = 5; a };   // Block with statement
+int z = {42};               // Block returning 42
+
+// Sets use buffer literals, not braces
+uset<int> s = <1, 2, 3>;    // uset<int>
+uset<int> one = <42>;       // Single-element set (no trailing comma needed)
+\end{lstlisting}
+
+\subsection{Map Operations}
+
+Maps support various operations through the \texttt{umap} module's functions and index syntax:
+
+\begin{lstlisting}
+umap<int, string> m = {1: "one", 2: "two"};
+
+// Read operations
+string val = get(m, 1);         // val = "one"
+string v = m[1];                // Index syntax for get
+bool found = contains(m, 2);    // found = true
+int count = len(m);             // count = 2
+
+// Write operations
+set(m, 3, "three");             // Insert new entry
+m[4] = "four";                  // Index syntax for set
+remove(m, 1);                   // Delete entry
+clear(m);                       // Remove all entries
+\end{lstlisting}
+
+\section{Set Construction}
+
+Sets have no brace literal. They are constructed from buffer literals
+(\texttt{<...>}); a set's converting constructor lifts the buffer's elements into
+the set:
+
+\begin{lstlisting}
+<1, 2, 3>                   // buffer literal -> uset<int> via converting ctor
+<"apple", "banana">         // -> uset<string>
+<42>                        // single-element set (no trailing comma needed)
+\end{lstlisting}
+
+\subsection{Set Construction Syntax}
+
+The default set type is \texttt{uset<T>} (hash set). To create an ordered set,
+declare the variable with an explicit \texttt{oset<T>} type:
+
+\begin{lstlisting}
+uset<int> hs = <3, 1, 2>;    // Hash set (unordered)
+oset<int> os = <3, 1, 2>;    // Ordered set (sorted iteration)
+uset<int> empty;             // Empty set (default-constructed)
+\end{lstlisting}
+
+Element types must be hashable (for \texttt{uset}) or orderable (for \texttt{oset}).
+
+\subsection{Set as Global Initializer}
+
+Buffer literals can initialize set-typed global variables:
+
+\begin{lstlisting}
+uset<int> PRIMES = <2, 3, 5, 7, 11>;
+oset<string> NAMES = <"alice", "bob", "charlie">;
+
+function main() -> int {
+    if (contains(PRIMES, 7)) {
+        print("7 is prime");
+    }
+    return 0;
+}
+\end{lstlisting}
+
+\section{Block Expressions}
+\label{sec:block-expressions}
+
+Block expressions allow blocks to be used as values in expression contexts.
+The value of a block expression is the value of its last expression.
+
+\subsection{Block Expression Syntax}
+
+\begin{lstlisting}
+{
+    statement;
+    statement;
+    expression    // No semicolon - this is the result
+}
+\end{lstlisting}
+
+Type: The type of the final expression.
+
+\subsection{Basic Block Expressions}
+
+\begin{lstlisting}
+// Simple block returning a value
+int x = {
+    5 + 10
+};  // x = 15
+
+// Multiple statements with final expression
+int result = {
+    int a = 5;
+    int b = 10;
+    a + b
+};  // result = 15
+\end{lstlisting}
+
+\subsection{Scoped Temporaries}
+
+Block expressions create a new scope, allowing temporary variables without
+polluting the outer scope:
+
+\begin{lstlisting}
+int value = {
+    int temp = getData();
+    temp * 2 + 100
+};  // temp is not visible here
+\end{lstlisting}
+
+\subsection{Nested Block Expressions}
+
+Blocks can be nested:
+
+\begin{lstlisting}
+int x = {
+    int inner = {
+        int a = 5;
+        a * 2
+    };
+    inner + 10
+};  // x = 20
+\end{lstlisting}
+
+\subsection{Block Expressions in Complex Contexts}
+
+Block expressions work in array literals, struct literals, and function arguments:
+
+\begin{lstlisting}
+// In array literal
+int[] arr = [1, { int tmp = 2; tmp * 3 }, 7];  // [1, 6, 7]
+
+// In function call
+print({ int x = 5; x * x });  // Prints: 25
+\end{lstlisting}
+
+\subsection{Block Expression Rules}
+
+\begin{itemize}
+    \item The last expression determines the block's value and type
+    \item \texttt{return} is NOT allowed in block expressions (only in functions)
+    \item Empty blocks have type \texttt{void} and cannot be used where a value is required
+    \item Blocks ending with a statement (not expression) have type \texttt{void}
+    \item Semicolons on the final expression are allowed (cleaner syntax)
+\end{itemize}
+
+\textbf{Invalid block expressions:}
+\begin{lstlisting}
+int x = { };                    // Error: empty block is void
+int y = { int z = 5; };         // Error: ends with statement
+int w = { return 42; };         // Error: return not allowed
+\end{lstlisting}
+
+\section{Conditional Expressions}
+\label{sec:conditional-expressions}
+
+Conditional expressions allow branching within expression contexts, returning
+different values based on a condition.
+
+\subsection{If-Expressions}
+
+If-expressions evaluate one of two branches based on a boolean condition:
+
+\begin{lstlisting}
+if (condition) { then_value } else { else_value }
+\end{lstlisting}
+
+Type: The common type of both branches (must be compatible).
+
+\begin{lstlisting}
+int x = if (flag) { 1 } else { 2 };
+int y = if (n > 0) { n * 2 } else { 0 };
+\end{lstlisting}
+
+\subsubsection{Requirements}
+
+\begin{itemize}
+    \item The condition must evaluate to \texttt{bool}
+    \item Both branches must be block expressions
+    \item Both branches must have compatible types
+    \item The \texttt{else} branch is required (no optional else)
+\end{itemize}
+
+\subsubsection{Else-If Chains}
+
+If-expressions can be chained with else-if:
+
+\begin{lstlisting}
+int result = if (n == 1) { 10 }
+             else if (n == 2) { 20 }
+             else if (n == 3) { 30 }
+             else { 0 };
+\end{lstlisting}
+
+Each else-if is syntactic sugar for a nested if-expression in the else branch.
+
+\subsubsection{Semantics}
+
+Only one branch is evaluated:
+
+\begin{lstlisting}
+int x = if (true) {
+    print("evaluated");
+    1
+} else {
+    print("not evaluated");  // Never runs
+    2
+};
+\end{lstlisting}
+
+\subsection{Ternary Operator}
+
+The ternary operator \texttt{? :} provides a concise syntax for conditional expressions:
+
+\begin{lstlisting}
+condition ? then_value : else_value
+\end{lstlisting}
+
+Type: The common type of both branches.
+
+\begin{lstlisting}
+int x = flag ? 1 : 2;
+int max = a > b ? a : b;
+string msg = count == 1 ? "item" : "items";
+\end{lstlisting}
+
+\subsubsection{Desugaring}
+
+The ternary operator is syntactic sugar that desugars to an if-expression:
+
+\textbf{User writes:}
+\begin{lstlisting}
+int x = a > b ? a : b;
+\end{lstlisting}
+
+\textbf{Parser produces:}
+\begin{lstlisting}
+int x = if (a > b) { a } else { b };
+\end{lstlisting}
+
+\subsubsection{Nesting and Associativity}
+
+The ternary operator is right-associative:
+
+\begin{lstlisting}
+// Right-associative: a ? b : c ? d : e  ==  a ? b : (c ? d : e)
+int x = false ? 1 : true ? 2 : 3;  // x = 2
+
+// Equivalent to:
+int x = false ? 1 : (true ? 2 : 3);
+\end{lstlisting}
+
+\subsubsection{Precedence}
+
+The ternary operator has low precedence (between logical OR and assignment):
+
+\begin{lstlisting}
+// Parsed as: (a && b) ? c : d
+int x = a && b ? c : d;
+
+// Parentheses for clarity with assignment
+int y = (flag ? a : b) + 10;
+\end{lstlisting}
+
+\subsection{Comparison: If-Expression vs. Ternary}
+
+Both forms are equivalent; choose based on readability:
+
+\begin{lstlisting}
+// Ternary - concise for simple expressions
+int max = a > b ? a : b;
+
+// If-expression - clearer for complex logic
+int result = if (validate(x)) {
+    int temp = process(x);
+    temp * 2
+} else {
+    getDefault()
+};
+\end{lstlisting}
+
+\section{Lambda Expressions}
+
+Lambda expressions define anonymous functions:
+
+\begin{lstlisting}
+lambda (int x, int y) -> int {
+    return x + y;
+}
+\end{lstlisting}
+
+Type: Function type based on parameters and return type.
+
+\subsection{Lambda Syntax}
+
+\begin{lstlisting}
+lambda (params) -> return_type {
+    // body
+}
+\end{lstlisting}
+
+\subsection{Lambda Usage}
+
+\begin{lstlisting}
+auto add = lambda (int a, int b) -> int {
+    return a + b;
+};
+
+int result = add(10, 20);   // result = 30
+\end{lstlisting}
+
+\section{Operator Precedence}
+
+Operators are evaluated according to precedence (highest to lowest):
+
+\begin{enumerate}
+    \item Postfix: \texttt{()} \texttt{[]} \texttt{.} \texttt{++} \texttt{-{}-} \texttt{!}
+    \item Prefix: \texttt{!} \texttt{\~{}} \texttt{-} \texttt{\&} \texttt{*} \texttt{++} \texttt{-{}-}
+    \item Multiplicative: \texttt{*} \texttt{/} \texttt{\%}
+    \item Additive: \texttt{+} \texttt{-}
+    \item Shift: \texttt{<<} \texttt{>>}
+    \item Relational: \texttt{<} \texttt{<=} \texttt{>} \texttt{>=}
+    \item Equality: \texttt{==} \texttt{!=}
+    \item Bitwise AND: \texttt{\&}
+    \item Bitwise XOR: \texttt{\^{}}
+    \item Bitwise OR: \texttt{|}
+    \item Logical AND: \texttt{\&\&}
+    \item Logical OR: \texttt{||}
+    \item Ternary: \texttt{?:} (right-associative)
+    \item Assignment: \texttt{=} \texttt{+=} \texttt{-=} etc.
+\end{enumerate}
+
+See Appendix~\ref{app:operators} for complete precedence table.
+
+\section{Evaluation Order}
+
+\subsection{Left-to-Right Evaluation}
+
+Operands are generally evaluated left-to-right:
+
+\begin{lstlisting}
+f() + g() + h()     // f(), then g(), then h()
+\end{lstlisting}
+
+\subsection{Short-Circuit Evaluation}
+
+Logical operators use short-circuit evaluation:
+
+\begin{lstlisting}
+false && expensive_check()  // expensive_check() not called
+true || expensive_check()   // expensive_check() not called
+\end{lstlisting}
+
+\subsection{Sequence Points}
+
+Assignment creates a sequence point:
+
+\begin{lstlisting}
+x = (y = 5) + 1;    // y assigned before addition
+\end{lstlisting}
+
+\section{Type Checking}
+
+All expressions are type-checked at compile time:
+
+\begin{itemize}
+    \item Operands must have compatible types
+    \item Function arguments must match parameter types
+    \item Array indices must be integral
+    \item Assignment requires compatible types
+\end{itemize}
+
+Type errors are reported by the compiler:
+
+\begin{lstlisting}
+int x = "hello";        // Error: incompatible types
+int* p = 42;            // Error: int cannot convert to int*
+arr["index"];           // Error: index must be int
+\end{lstlisting}
+
+\section{Expression Examples}
+
+\subsection{Arithmetic}
+
+\begin{lstlisting}
+int a = 10, b = 20, c = 30;
+int result = a + b * c - 5;     // result = 605
+float ratio = a / b;             // ratio = 0.5
+\end{lstlisting}
+
+\subsection{Conditionals}
+
+\begin{lstlisting}
+bool is_valid = (x > 0) && (x < 100);
+bool is_special = (flag1 || flag2) && !flag3;
+\end{lstlisting}
+
+\subsection{Array Operations}
+
+\begin{lstlisting}
+int[] arr = [1, 2, 3, 4, 5];
+int sum = arr[0] + arr[1] + arr[2];
+arr[3] = arr[4] * 2;
+\end{lstlisting}
+
+\subsection{Struct Operations}
+
+\begin{lstlisting}
+Point p = Point{10, 20};
+int distance = p.x * p.x + p.y * p.y;
+p.x += 5;
+\end{lstlisting}
+
+\subsection{Pointer Operations}
+
+\begin{lstlisting}
+int x = 42;
+int* p = &x;
+int val = *p;           // val = 42
+*p = 100;               // x now 100
+
+int* q = p +@ 1;        // Pointer arithmetic
+int deref_val = p + 5;  // Auto-deref: *p + 5 = 105
+\end{lstlisting}

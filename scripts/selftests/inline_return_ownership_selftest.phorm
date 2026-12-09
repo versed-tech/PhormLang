@@ -1,0 +1,90 @@
+// Self-test: who owns a value an INLINED body returns, and where its locals live.
+// Each case forces the expansion with #inline so it runs whatever the auto-inline
+// heuristics decide; inline-lifecycle (auto-inlining constructors and bodies with
+// constructed locals) reaches the same paths without the directive.
+import string;
+import array;
+import result;
+import testkit;
+
+// --- a returned local with a user destructor is MOVED, not zeroed -----------------
+// An inline return that zeroed the body's local would still run its drop's user
+// destructor on the zeroed bytes (a log of "c1c2d0d0d2").
+string g_log;
+struct CD { int id; };
+destructor CD { g_log += `d{this.id}`; }
+#inline function mk_cd(int id) -> CD {
+    CD r;
+    r.id = id;
+    g_log += `c{id}`;
+    return r;
+}
+
+// --- a temporary in the RETURN EXPRESSION is not the returned value -------------
+// `mkres().tag == ...` returns a bool. The temporary the comparison reads was
+// consumed as if it were the result, which left its heap string with no owner.
+#noinline function mkres() -> Result<string, int> {
+    return Result<string, int>::error(string("a message long enough to live on the heap"));
+}
+#inline function is_error_result() -> bool {
+    return mkres().tag == Result<string, int>::error;
+}
+
+// --- the caller's NRVO local is the caller's, never an inlined body's --------------
+// Named-return matching is by NAME: the inlined body's own `out` was built straight
+// into the caller's return slot, over the caller's `out`.
+#inline function inner_out() -> string {
+    string out = "B";
+    out += "C";
+    return out;
+}
+function outer_after() -> string {
+    string out = "A";
+    out += inner_out();
+    return out;
+}
+function outer_before() -> string {
+    string in = inner_out();
+    string out = "A";
+    out += in;
+    return out;
+}
+
+// --- a by-value parameter whose address is taken in ONE arm ----------------------
+// The parameter was given its stack slot at the first address-taking use, so the arm
+// that did not run left the other arm reading a slot nothing filled.
+#noinline function frame_of(u8[] p, int tag) -> u8[] {
+    u8[] f;
+    push(&f, u8(tag));
+    for 0..len(p) : i { push(&f, p[i]); }
+    return f;
+}
+#inline function frame_either(bool alt, u8[] payload) -> u8[] {
+    if (alt) {
+        return frame_of(payload, 2);
+    }
+    return frame_of(payload, 1);
+}
+
+function main() -> int {
+    int fails = 0;
+
+    g_log = "";
+    { CD o = mk_cd(1); o = mk_cd(2); }
+    fails += eq_s("returned local is moved: ctor/dtor log", g_log, "c1c2d1d2");
+
+    fails += eq_b("return-expression temporary is dropped", is_error_result(), true);
+
+    fails += eq_s("caller's NRVO local, inlined body after it", outer_after(), "ABC");
+    fails += eq_s("caller's NRVO local, inlined body before it", outer_before(), "ABC");
+
+    string msg = "a text message long enough to live on the heap, 0123456789";
+    u8[] f1 = frame_either(false, Array<u8>(data(msg), len(msg)));
+    fails += eq_z("address-taken parameter, untaken arm: length", len(f1), len(msg) + 1);
+    fails += eq_i("address-taken parameter, untaken arm: tag", f1[0], 1);
+    u8[] f2 = frame_either(true, Array<u8>(data(msg), len(msg)));
+    fails += eq_i("address-taken parameter, taken arm: tag", f2[0], 2);
+    fails += eq_i("address-taken parameter, taken arm: payload", f2[1], charAt(msg, 0));
+
+    return fails;
+}

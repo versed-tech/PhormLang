@@ -1,0 +1,352 @@
+// =============================================================================
+// csv.phorm — CSV parser, DOM, and serializer (RFC 4180)
+//
+// Built on parsing.phorm for SIMD-ready scanning primitives.
+// File I/O via fs.phorm (read_csv / write_csv).
+// =============================================================================
+
+import parsing;
+import fs;
+import array;
+import string;
+import result;
+import optional;
+import umap;
+
+// =============================================================================
+// Types
+// =============================================================================
+
+export struct CsvConfig {
+    char delimiter;
+    char quote;
+    bool has_header;
+    bool trim_fields;
+    bool skip_empty;
+};
+
+function CsvConfig() -> CsvConfig {
+    CsvConfig result;
+    result.delimiter = ',';
+    result.quote = '"';
+    result.has_header = true;
+    result.trim_fields = false;
+    result.skip_empty = false;
+    return result;
+}
+
+export struct CsvTable {
+    string[] header;
+    string[][] rows;
+    umap<string, size_t> col_map;
+};
+
+export using<T> CsvResult = Result<string, T>;
+
+// =============================================================================
+// Internal: Helpers
+// =============================================================================
+
+// Skip UTF-8 BOM (EF BB BF) if present
+function _csv_skip_bom(ParseState* ps) -> void {
+    if (remaining(ps) >= 3) {
+        if (u8(peek(ps)) == u8(0xEF) &&
+            u8(peek_at(ps, 1)) == u8(0xBB) &&
+            u8(peek_at(ps, 2)) == u8(0xBF)) {
+            advance_by(ps, 3);
+        }
+    }
+}
+
+// Consume line ending (\r\n, \n, or \r). Returns true if consumed.
+function _csv_skip_eol(ParseState* ps) -> bool {
+    if (at_end(ps)) { return false; }
+    char c = peek(ps);
+    if (c == '\r') {
+        advance(ps);
+        if (!at_end(ps) && peek(ps) == '\n') { advance(ps); }
+        return true;
+    }
+    if (c == '\n') {
+        advance(ps);
+        return true;
+    }
+    return false;
+}
+
+// Parse a quoted field. Caller verified peek == quote char.
+function _parse_quoted(ParseState* ps, CsvConfig* cfg) -> CsvResult<string> {
+    advance(ps);  // skip opening quote
+    string result;
+
+    while (!at_end(ps)) {
+        size_t n = _raw_find_char(ps.input.ptr +@ ps.pos, remaining(ps), cfg.quote);
+        if (n == remaining(ps)) {
+            return CsvResult<string>::error(parse_error(ps, "unterminated quoted field"));
+        }
+        if (n > 0) {
+            append(&result, subview(ps.input, ps.pos, n));
+            advance_by(ps, n);
+        }
+        advance(ps);  // skip the quote
+
+        // Doubled quote = escaped; anything else = end of field
+        if (at_end(ps) || peek(ps) != cfg.quote) { break; }
+        push_back(&result, cfg.quote);
+        advance(ps);
+    }
+
+    if (cfg.trim_fields) { result = trim(result); }
+    return CsvResult<string>::ok(result);
+}
+
+// Parse an unquoted field. Scans to next delimiter or line ending.
+function _parse_unquoted(ParseState* ps, CsvConfig* cfg) -> string {
+    char<3> stops;
+    stops[0] = cfg.delimiter;
+    stops[1] = '\r';
+    stops[2] = '\n';
+    size_t start = ps.pos;
+    size_t n = _raw_find_any(ps.input.ptr +@ ps.pos, remaining(ps), begin(stops), 3);
+    string_view sv = subview(ps.input, start, n);
+    advance_by(ps, n);
+    if (cfg.trim_fields) { sv = trim(sv); }
+    return to_string(sv);
+}
+
+// Parse one row of fields. Consumes the trailing line ending.
+function _parse_row(ParseState* ps, CsvConfig* cfg) -> CsvResult<string[]> {
+    string[] fields;
+
+    while (true) {
+        string field;
+        if (!at_end(ps) && peek(ps) == cfg.quote) {
+            field = _parse_quoted(ps, cfg)!;
+        } else {
+            field = _parse_unquoted(ps, cfg);
+        }
+        push(fields, move(field));
+
+        if (at_end(ps) || peek(ps) != cfg.delimiter) { break; }
+        advance(ps);  // consume delimiter
+    }
+
+    _csv_skip_eol(ps);
+    return CsvResult<string[]>::ok(fields);
+}
+
+// Build column name -> index map from header
+function _build_col_map(CsvTable* t) -> void {
+    int i = 0;
+    while (i < int(len(t.header))) {
+        set(t.col_map, t.header[i], i);
+        ++i;
+    }
+}
+
+// Check if a field needs quoting for serialization
+function _needs_quoting(string s, char delim, char quote) -> bool {
+    int i = 0;
+    while (i < int(len(s))) {
+        char c = charAt(s, i);
+        if (c == delim || c == quote || c == '\r' || c == '\n') { return true; }
+        ++i;
+    }
+    return false;
+}
+
+// Quote a field: surround with quote char, double any internal quotes
+function _quote_field(string s, char quote) -> string {
+    string result;
+    push_back(&result, quote);
+    int i = 0;
+    while (i < int(len(s))) {
+        char c = charAt(s, i);
+        if (c == quote) { push_back(&result, quote); }
+        push_back(&result, c);
+        ++i;
+    }
+    push_back(&result, quote);
+    return result;
+}
+
+// Serialize one row to a string
+function _serialize_row(string[] fields, char delim, char quote) -> string {
+    string result;
+    int i = 0;
+    while (i < int(len(fields))) {
+        if (i > 0) { push_back(&result, delim); }
+        if (_needs_quoting(fields[i], delim, quote)) {
+            append(&result, _quote_field(fields[i], quote));
+        } else {
+            append(&result, fields[i]);
+        }
+        ++i;
+    }
+    return result;
+}
+
+// =============================================================================
+// Public API: Construction
+// =============================================================================
+
+export function csv_config() -> CsvConfig {
+    return CsvConfig();
+}
+
+export function csv_table(string[] header, string[][] rows) -> CsvTable {
+    CsvTable t;
+    t.header = header;
+    t.rows = rows;
+    _build_col_map(&t);
+    return t;
+}
+
+// =============================================================================
+// Public API: Parsing
+// =============================================================================
+
+export function csv_parse(const string input, CsvConfig cfg) -> CsvResult<CsvTable> {
+    ParseState ps = input;
+    _csv_skip_bom(&ps);
+
+    CsvTable table;
+    int expected_cols = -1;
+
+    // Pre-size table.rows from a SIMD newline count. csv has one row per
+    // newline (LF or CRLF -- both contain exactly one \n). The estimate
+    // is an upper bound : embedded \n in quoted fields would double-count,
+    // and the header row + a trailing blank line each take one. Over-
+    // reservation is harmless (vector capacity, not size). Matches the
+    // pattern in json.phorm's _parse_array. Skips the SIMD call for tiny
+    // inputs where the per-call overhead dominates the saved push growths.
+    if (len(input) > 256) {
+        size_t lf_estimate = simd_count_byte(
+            data(input), len(input), '\n');
+        if (lf_estimate > 0) {
+            reserve(&table.rows, lf_estimate);
+        }
+    }
+
+    // Parse header row
+    if (cfg.has_header && !at_end(&ps)) {
+        table.header = _parse_row(&ps, &cfg)!;
+        expected_cols = int(len(table.header));
+        _build_col_map(&table);
+    }
+
+    // Parse data rows
+    while (!at_end(&ps)) {
+        // Skip blank lines if configured
+        if (cfg.skip_empty) {
+            while (!at_end(&ps) && (peek(&ps) == '\r' || peek(&ps) == '\n')) {
+                _csv_skip_eol(&ps);
+            }
+            if (at_end(&ps)) { break; }
+        }
+
+        string[] fields = _parse_row(&ps, &cfg)!;
+
+        // Trailing blank line (single empty field at EOF) — discard
+        if (at_end(&ps) && len(fields) == 1 && empty(fields[0])) {
+            break;
+        }
+
+        // Column count validation
+        if (expected_cols < 0) {
+            expected_cols = int(len(fields));
+        } else if (int(len(fields)) != expected_cols) {
+            return CsvResult<CsvTable>::error(
+                parse_error(&ps, `expected {expected_cols} fields, got {int(len(fields))}`)
+            );
+        }
+
+        push(table.rows, move(fields));
+    }
+
+    return CsvResult<CsvTable>::ok(table);
+}
+
+export function csv_parse(const string input) -> CsvResult<CsvTable> {
+    CsvConfig cfg = CsvConfig();
+    return csv_parse(input, cfg);
+}
+
+// =============================================================================
+// Public API: Accessors
+// =============================================================================
+
+export function get(const CsvTable* t, int row, int col) -> Optional<string> {
+    if (row < 0 || row >= len(t.rows)) { return Optional<string>::none(); }
+    string[] r = t.rows[row];
+    if (col < 0 || col >= len(r)) { return Optional<string>::none(); }
+    return Optional<string>::value(r[col]);
+}
+
+export function get(const CsvTable* t, int row, const string col) -> Optional<string> {
+    size_t idx;
+    if (!try_get(t.col_map, col, &idx)) { return Optional<string>::none(); }
+    return get(t, row, int(idx));
+}
+
+export function column_index(const CsvTable* t, const string name) -> Optional<size_t> {
+    size_t idx;
+    if (try_get(t.col_map, name, &idx)) {
+        return Optional<size_t>::value(idx);
+    }
+    return Optional<size_t>::none();
+}
+
+// =============================================================================
+// Public API: Serialization
+// =============================================================================
+
+export function stringify(CsvTable t, CsvConfig cfg) -> string {
+    string result;
+
+    // Header
+    if (!empty(t.header)) {
+        append(&result, _serialize_row(t.header, cfg.delimiter, cfg.quote));
+        push_back(&result, '\n');
+    }
+
+    // Data rows
+    int i = 0;
+    while (i < int(len(t.rows))) {
+        append(&result, _serialize_row(t.rows[i], cfg.delimiter, cfg.quote));
+        push_back(&result, '\n');
+        ++i;
+    }
+
+    return result;
+}
+
+export function stringify(CsvTable t) -> string {
+    CsvConfig cfg = CsvConfig();
+    return stringify(t, cfg);
+}
+
+// =============================================================================
+// Public API: File I/O
+// =============================================================================
+
+export function read_csv(const string path, CsvConfig cfg) -> CsvResult<CsvTable> {
+    string content = read_text(path)!;
+    return csv_parse(content, cfg);
+}
+
+export function read_csv(const string path) -> CsvResult<CsvTable> {
+    CsvConfig cfg = CsvConfig();
+    return read_csv(path, cfg);
+}
+
+export function write_csv(const string path, CsvTable t, CsvConfig cfg) -> CsvResult<bool> {
+    string content = stringify(t, cfg);
+    write_text(path, content)!;
+    return CsvResult<bool>::ok(true);
+}
+
+export function write_csv(const string path, CsvTable t) -> CsvResult<bool> {
+    CsvConfig cfg = CsvConfig();
+    return write_csv(path, t, cfg);
+}

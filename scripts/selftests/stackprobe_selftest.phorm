@@ -1,0 +1,104 @@
+// Self-test: large stack frames on freshly-spawned threads.
+//
+// A thread stack is RESERVED address space that the OS commits lazily. At the
+// edge of the committed part sits a guard page: writing it faults, the OS
+// commits more stack, moves the guard down, and execution continues. That is
+// the ONLY way a thread stack grows, and it works solely because the guard page
+// is actually written.
+//
+// A function whose frame exceeds one page does a single `sub rsp, N`, stepping
+// the pointer PAST the guard page in one hop. The first write then lands in
+// reserved-but-uncommitted memory with no guard on it, so the OS sees a wild
+// write rather than stack growth and kills the process with no diagnostic.
+// Production compilers emit a page-walk for exactly this (MSVC's __chkstk;
+// GCC/Clang inline under -fstack-clash-protection, after CVE-2017-1000364);
+// the JIT emits its own in jit_emitter_self.cpp::emit_stack_probes.
+//
+// Why THREADS and not just a big local: the main thread has usually committed
+// enough stack already that the skip lands in live memory and nothing happens.
+// The bug only shows on a thread whose stack is still mostly uncommitted, so a
+// single-threaded check would pass while the defect was fully present.
+import array;
+import string;
+import thread;
+import testkit;
+
+// > 4 KB, so the prologue must probe. Deliberately not a round number of pages:
+// the frame's lowest byte then sits in a page the 4096-stride steps past, which
+// the probe has to cover explicitly.
+function big_frame_sum(int seed) -> int {
+    u8<16400> buf;
+    u8* p = begin(buf);
+    memset(p, seed & 255, 16400);
+    // Touch both ends: the first byte is within the first page (reached even
+    // without a probe) while the last is several pages down, which is the byte
+    // an unprobed frame never legally reaches.
+    return int(p[0]) + int(p[16399]);
+}
+
+function t_big_frame_on_threads() -> int {
+    int fails = 0;
+
+    // Main thread first: cheap, and isolates a plain miscompile from the
+    // guard-page issue if this ever regresses.
+    fails += eq_i("big frame on main thread", big_frame_sum(7), 14);
+
+    int n = 32;
+    int[] results;
+    resize(results, n);
+    int* rp = begin(results);
+
+    parallel(n, closure(i64 wi) -> void {
+        rp[int(wi)] = big_frame_sum(int(wi));
+    });
+
+    int bad = 0;
+    for 0..n : i {
+        int expect = (i & 255) * 2;
+        if (results[i] != expect) { ++bad; }
+    }
+    fails += eq_i("big frame on 32 fresh threads", bad, 0);
+    return fails;
+}
+
+// Nested large frames: the guard has to keep moving down as the chain deepens,
+// so each level probes its own frame rather than relying on the caller's.
+function nested_b(int d) -> int {
+    u8<9000> buf;
+    u8* p = begin(buf);
+    memset(p, d & 255, 9000);
+    return p[8999];
+}
+
+function nested_a(int d) -> int {
+    u8<9000> buf;
+    u8* p = begin(buf);
+    memset(p, d & 255, 9000);
+    return p[8999] + nested_b(d);
+}
+
+function t_nested_big_frames() -> int {
+    int fails = 0;
+    int n = 16;
+    int[] results;
+    resize(results, n);
+    int* rp = begin(results);
+
+    parallel(n, closure(i64 wi) -> void {
+        rp[int(wi)] = nested_a(int(wi));
+    });
+
+    int bad = 0;
+    for 0..n : i {
+        if (results[i] != (i & 255) * 2) { ++bad; }
+    }
+    fails += eq_i("nested big frames on threads", bad, 0);
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_big_frame_on_threads();
+    fails += t_nested_big_frames();
+    return fails;
+}

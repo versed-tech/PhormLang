@@ -1,0 +1,106 @@
+// SSA loop rotation (transphorm/cfg/transforms/loop_rotate_ssa.h).
+//
+// Each `rot_*` function is a `while (true)` loop whose exit test sits at the top of its
+// body -- the header once SimplifyCfg merges the IRGen jump block into it -- which
+// rotation copies into the preheader as the entry guard. Each `ref_*` twin computes the
+// header's value through a `#noinline` call, which the block copier refuses, so the twin
+// keeps its top test and is the reference. They must agree at every trip count from
+// zero: the shapes are the ones the SSA repair has to get right -- a header value read
+// after the loop, an exit also reached by a `break` from the body, and a rotated loop
+// nested in another.
+import testkit;
+
+#noinline function twice_plus1(int r) -> int { return r * 2 + 1; }
+
+// heapsort's `_sift_down` shape, with the header's value read after the loop.
+function rot_tail(int n) -> int {
+    int r = 0;
+    int s = 0;
+    int last = 0;
+    while (true) {
+        const int c = r * 2 + 1;
+        last = c;
+        if (c >= n) { break; }
+        s = s + c * 3;
+        r = c;
+    }
+    return s * 1000 + last;
+}
+function ref_tail(int n) -> int {
+    int r = 0;
+    int s = 0;
+    int last = 0;
+    while (true) {
+        const int c = twice_plus1(r);
+        last = c;
+        if (c >= n) { break; }
+        s = s + c * 3;
+        r = c;
+    }
+    return s * 1000 + last;
+}
+
+// The exit is also reached from inside the body, with a different value.
+function rot_break(int n) -> int {
+    int i = 0;
+    int s = 0;
+    while (true) {
+        const int c = i * 2 + 1;
+        if (c >= n) { s = s + 100000; break; }
+        if (s > 400) { s = s - c; break; }
+        s = s + c;
+        ++i;
+    }
+    return s;
+}
+function ref_break(int n) -> int {
+    int i = 0;
+    int s = 0;
+    while (true) {
+        const int c = twice_plus1(i);
+        if (c >= n) { s = s + 100000; break; }
+        if (s > 400) { s = s - c; break; }
+        s = s + c;
+        ++i;
+    }
+    return s;
+}
+
+// A rotated loop inside a counted one.
+function rot_nested(int n) -> int {
+    int t = 0;
+    for 0..n : k {
+        int r = k;
+        while (true) {
+            const int c = r * 2 + 1;
+            if (c >= n * 4) { t = t + r; break; }
+            t = t ^ c;
+            r = c;
+        }
+    }
+    return t;
+}
+function ref_nested(int n) -> int {
+    int t = 0;
+    for 0..n : k {
+        int r = k;
+        while (true) {
+            const int c = twice_plus1(r);
+            if (c >= n * 4) { t = t + r; break; }
+            t = t ^ c;
+            r = c;
+        }
+    }
+    return t;
+}
+
+function main() -> int {
+    int fails = 0;
+    for 0..40 : n {
+        const int k = int(n);
+        fails += eq_i(`tail n={k}`,   rot_tail(k),   ref_tail(k));
+        fails += eq_i(`break n={k}`,  rot_break(k),  ref_break(k));
+        fails += eq_i(`nested n={k}`, rot_nested(k), ref_nested(k));
+    }
+    return fails;
+}

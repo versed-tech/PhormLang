@@ -1,0 +1,15 @@
+function pressure(int n) -> double {
+    double a0 = 0.0;
+    double a1 = 0.0;
+    double a2 = 0.0;
+    double a3 = 0.0;
+    for 0..n : i {
+        double x = i;
+        a0 += x * 1.0;
+        a1 += x * 2.0;
+        a2 += x * 3.0;
+        a3 += x * 4.0;
+    }
+    return a0 + a1 + a2 + a3;
+}
+function main() -> int { return int(pressure(10)); }

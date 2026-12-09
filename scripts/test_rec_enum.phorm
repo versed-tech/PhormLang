@@ -1,0 +1,36 @@
+import array;
+import string;
+import umap;
+
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(int),
+    Float(double),
+    Str(string),
+    Arr(JsonValue[]),
+    Obj(umap<string, JsonValue>)
+};
+
+function main() -> int {
+    JsonValue n = JsonValue::Null();
+    print(`null tag: {n.tag}`);
+
+    JsonValue i = JsonValue::Int(42);
+    print(`int tag: {i.tag}, val: {i.Int}`);
+
+    JsonValue s = JsonValue::Str("hello");
+    print(`str tag: {s.tag}, val: {s.Str}`);
+
+    JsonValue a = JsonValue::Arr([i, n]);
+    print(`arr tag: {a.tag}, len: {len(a.Arr)}`);
+
+    umap<string, JsonValue> obj;
+    set(obj, "name", JsonValue::Str("world"));
+    set(obj, "value", JsonValue::Int(99));
+    JsonValue o = JsonValue::Obj(obj);
+    print(`obj tag: {o.tag}, keys: {len(o.Obj)}`);
+
+    print("All recursive enum tests passed");
+    return 0;
+}

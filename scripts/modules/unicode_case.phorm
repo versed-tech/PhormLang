@@ -1,0 +1,20 @@
+// ============================================================================
+// unicode_case.phorm -- case mapping and case folding, from the UCD
+// ============================================================================
+//
+// Simple (one codepoint to one) and full (one to several) case mappings and
+// case folding, from UnicodeData.txt, SpecialCasing.txt and CaseFolding.txt, built by
+// tools/unicode_gen (see unicode_ucd) into unicode_case_data. Programs use them
+// through the `unicode` module.
+//
+// A full mapping is the SpecialCasing (or CaseFolding status F) entry where one
+// exists and the simple mapping otherwise, so the full tables hold only those
+// entries. Conditional SpecialCasing entries (Final_Sigma, language-tailored
+// rules) and CaseFolding's Turkic status T are not here: Final_Sigma needs the
+// surrounding text and the tailorings a locale, both outside these tables.
+
+import std;
+import unicode_ucd;
+import unicode_case_data;
+
+export const CaseTables CASE = case_tables();

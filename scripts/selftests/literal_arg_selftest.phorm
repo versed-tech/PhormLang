@@ -1,0 +1,59 @@
+// Self-test: an argument built only from literals (`1.0 / 60.0`) takes a numeric parameter's
+// type as a lone literal does, also for a function imported from another module. The module's
+// function was refused ("argument types (double)") while the same function in the calling file
+// was accepted through its callable-value binding.
+import testkit;
+import literal_arg_mod;
+
+// A generic overload of the same arity, which the other arguments rule out, leaves the literal's
+// slot without an agreed type before the arguments are typed; once they are, the overloads they
+// allow decide it (phosphor's `sprite(..., tint, 0.0)` beside a generic atlas `sprite`).
+struct LitBox { int n; float f; u16 w; };
+struct LitOther { int m; };
+function lit_putf(LitBox* b, int k, float f) -> void { b.n += k; b.f = f; }
+function<Id> lit_putf(LitBox* b, const LitOther* o, Id id) -> void { b.n += 100; }
+function lit_putw(LitBox* b, int k, u16 w) -> void { b.n += k; b.w = w; }
+function<Id> lit_putw(LitBox* b, const LitOther* o, Id id) -> void { b.n += 100; }
+
+// A declaration converting a literal expression through a struct's one numeric constructor:
+// the literal takes the constructor's parameter type, as it does as an explicit call's
+// argument (phosphor's `GameClock clock = 1.0 / 60.0;`, which the redundant-conversion
+// warning suggests for `GameClock(1.0 / 60.0)`).
+struct LitTick { float dt; };
+function LitTick(float dt) -> LitTick {
+    LitTick t;
+    t.dt = dt;
+    return t;
+}
+struct LitPort { int n; };
+function LitPort(u16 n) -> LitPort {
+    LitPort p;
+    p.n = n;
+    return p;
+}
+
+function main() -> int {
+    int fails = 0;
+    LitTick tick = 1.0 / 60.0;
+    fails += eq_f("a literal quotient through a float converting constructor", tick.dt,
+                  float(1.0 / 60.0), 1e-9);
+    LitPort port = 60000 + 5;
+    fails += eq_i("a literal sum through a u16 converting constructor", port.n, 60005);
+    LitBox box;
+    int k = 2;
+    lit_putf(&box, k, 0.25);
+    fails += eq_f("a float literal beside a same-arity generic the other arguments rule out", box.f, 0.25, 0.0);
+    lit_putf(&box, k, -0.5 * 3.0);
+    fails += eq_f("a literal expression there too", box.f, -1.5, 0.0);
+    lit_putw(&box, k, 60000);
+    fails += eq_i("a u16 literal there", box.w, 60000);
+    LitOther other;
+    lit_putf(&box, &other, 7);
+    fails += eq_i("the generic still takes its own literal by deduction", box.n, 106);
+    fails += eq_f("literal quotient as an imported float argument",
+                  lit_scale(1.0 / 60.0), double(float(1.0 / 60.0) * 2.0), 1e-7);
+    fails += eq_f("signed literal product as an imported float argument",
+                  lit_scale(-0.5 * 3.0), -3.0, 1e-7);
+    fails += ok("literal sum as an imported u16 argument", lit_width(60000 + 5000) == 65001);
+    return fails;
+}

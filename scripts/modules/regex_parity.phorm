@@ -1,0 +1,288 @@
+// =============================================================================
+// regex_parity.phorm -- `regex` against `regex_native`, exactly
+// =============================================================================
+//
+// `regex` is regex_native with its #asm blocks rewritten as plain Phorm, block
+// for block. A rewrite that is correct changes nothing a caller can observe, so
+// the oracle is regex_native itself, compared EXACTLY: compile success, and for
+// find / find_all / count_matches the whole result -- match count, the offset
+// stride, and every group's start and end in every match. This is stricter than
+// the PCRE2 differ (regex_conformance), which tolerates the documented
+// automata-vs-backtracker capture differences; here there is nothing to tolerate.
+//
+// Two callers: scripts/selftests/regex_parity_selftest.phorm (the conformance
+// corpus plus synthesized inputs, so the sweep runs it in every config) and the
+// bench's `--mode parity` (the local bench corpora).
+//
+// The two are not the same program: `regex` defaults to Unicode mode, so it is compiled
+// with `(?-u)` here, which is regex_native's byte semantics, keeping the comparison like
+// for like. And regex_native is FROZEN with defects regex does not have, so a divergence
+// is settled by PCRE2: when regex's match spans are PCRE2's, it is a NATIVE DEFECT --
+// counted and reported, not a failure. Any other divergence fails.
+
+import regex_native;
+import regex;
+import re;                  // PCRE2, the tie-break when the two engines disagree
+import regex_conformance;   // the .dat corpus loader
+
+// One pattern compiled by both engines. `ok` false when both rejected it.
+export struct ParityPair {
+    bool ok;
+    regex_native.Re native;
+    regex.Re rgx;
+}
+
+// Compile `pattern` with both engines into `out`. "" when they agree on whether
+// it compiles, else what differed.
+export function parity_compile(string pattern, string flags, ParityPair* out) -> string {
+    Result<regex_native.RegexError, regex_native.Re> nc = regex_native.re_compile(pattern, flags);
+    Result<regex.RegexError, regex.Re> xc = regex.re_compile("(?-u)" + pattern, flags);
+    bool nok = nc.tag == Result<regex_native.RegexError, regex_native.Re>::ok;
+    bool xok = xc.tag == Result<regex.RegexError, regex.Re>::ok;
+    if (nok != xok) { return `compile: native ok={nok}, regex ok={xok}`; }
+    out.ok = nok;
+    if (nok) {
+        out.native = nc.ok;
+        out.rgx = xc.ok;
+    }
+    return "";
+}
+
+// "" when both engines' results agree, else what differed.
+function _diff_sets(string what, regex_native.CaptureSet* n, regex.CaptureSet* x) -> string {
+    if (n.count != x.count) { return `{what}: native {n.count} matches, regex {x.count}`; }
+    if (n.stride != x.stride) { return `{what}: native stride {n.stride}, regex {x.stride}`; }
+    size_t total = n.count * n.stride;
+    for 0..total : k {
+        if (n.offsets[k] != x.offsets[k]) {
+            size_t m = k / n.stride;
+            size_t slot = k - m * n.stride;
+            return `{what}: match {m} slot {slot}: native {n.offsets[k]}, regex {x.offsets[k]}`;
+        }
+    }
+    return "";
+}
+
+// Run a compiled pair over `subject`. "" when the engines agree.
+export function parity_run(ParityPair* p, string subject) -> string {
+    if (!p.ok) { return ""; }
+    regex_native.CaptureSet nall = find_all(&subject, p.native);
+    regex.CaptureSet xall = find_all(&subject, p.rgx);
+    string d = _diff_sets("find_all", &nall, &xall);
+    if (len(d) > 0) { return d; }
+
+    regex_native.CaptureSet nfirst = find(&subject, p.native);
+    regex.CaptureSet xfirst = find(&subject, p.rgx);
+    d = _diff_sets("find", &nfirst, &xfirst);
+    if (len(d) > 0) { return d; }
+
+    int ncount = count_matches(&subject, p.native);
+    int xcount = count_matches(&subject, p.rgx);
+    if (ncount != xcount) { return `count_matches: native {ncount}, regex {xcount}`; }
+    return "";
+}
+
+// Whether regex's whole-match spans over `subject` are PCRE2's (byte mode): the
+// divergence from regex_native is then native's.
+export function regex_matches_pcre2(ParityPair* p, string pattern, string flags, string subject) -> bool {
+    re.Re pc = re.Re(data(pattern), data(flags));
+    if (pc.compiled ==@ null) { return false; }
+    Array<re.ReMatch> pm = find_all(&subject, pc);
+    regex.CaptureSet xall = find_all(&subject, p.rgx);
+    if (len(pm) != xall.count) { return false; }
+    for 0..len(pm) : i {
+        if (pm[i].start != xall.offsets[i * xall.stride] || pm[i].end != xall.offsets[i * xall.stride + 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The outcome of one case.
+export enum ParityOutcome { agree, native_defect, diverge }
+
+// Classify a run whose engines may disagree; `d` is parity_run's report.
+export function parity_classify(ParityPair* p, string pattern, string flags, string subject,
+                                string d) -> ParityOutcome {
+    if (len(d) == 0) { return ParityOutcome::agree; }
+    if (p.ok && regex_matches_pcre2(p, pattern, flags, subject)) { return ParityOutcome::native_defect; }
+    return ParityOutcome::diverge;
+}
+
+// One (pattern, flags, subject) case. "" when the engines agree or the divergence is a
+// native defect (see the header), else what differed.
+export function parity_case(string pattern, string flags, string subject) -> string {
+    ParityPair p;
+    string d = parity_compile(pattern, flags, &p);
+    if (len(d) > 0) { return d; }
+    d = parity_run(&p, subject);
+    if (parity_classify(&p, pattern, flags, subject, d) == ParityOutcome::diverge) { return d; }
+    return "";
+}
+
+// =============================================================================
+// The length and offset sweep
+//
+// The rewritten blocks are byte scans whose hand-written forms take 16/32/64 bytes
+// at a time, and a rewrite goes wrong at the edges: a needle straddling a chunk, a
+// tail shorter than a chunk, a haystack shorter than the needle. So each pattern
+// runs over haystacks of the given lengths, alone and with its needle at each of
+// the given offsets that fits plus flush against the end, on a filler where
+// classes match constantly and on one where nothing matches. The caller picks the
+// lengths: a short list the interpreter can afford in the selftest, a long one in
+// the bench.
+// =============================================================================
+
+export struct SweepPattern {
+    string pattern;
+    string flags;
+    string needle;    // a subject fragment the pattern matches
+}
+
+function _sp(string pattern, string flags, string needle) -> SweepPattern {
+    SweepPattern s;
+    s.pattern = pattern;
+    s.flags = flags;
+    s.needle = needle;
+    return s;
+}
+
+// One per fast path the rewritten blocks sit on, plus the bench bank.
+export function sweep_patterns() -> SweepPattern[] {
+    SweepPattern[] ps;
+    push(&ps, _sp("q", "", "q"));                                   // single byte
+    push(&ps, _sp("ab", "", "ab"));                                 // 2-byte literal
+    push(&ps, _sp("the", "", "the"));                               // short literal
+    push(&ps, _sp("needle", "", "needle"));
+    push(&ps, _sp("a_much_longer_needle_literal_0123456789", "",   // longer than a vector
+                  "a_much_longer_needle_literal_0123456789"));
+    push(&ps, _sp("the", "i", "ThE"));                              // case-insensitive
+    push(&ps, _sp("warning", "i", "WaRnInG"));
+    push(&ps, _sp("x+", "", "xxx"));
+    push(&ps, _sp("[A-Za-z]+", "", "Hello"));                       // class
+    push(&ps, _sp("https?://[^ ]+", "", "http://a.b/c"));           // rare-byte prefilter
+    push(&ps, _sp("\\d+-\\d+", "", "12-345"));
+    push(&ps, _sp("z[a-c]+q", "", "zabcq"));
+    push(&ps, _sp("error|warning|fatal", "", "fatal"));             // multi-literal
+    push(&ps, _sp("foo|bar", "", "bar"));
+    push(&ps, _sp(".*foo.*bar", "", "xfooybar"));
+    push(&ps, _sp(".*foo.*bar", "s", "xfoo\nybar"));
+    push(&ps, _sp("^error", "m", "\nerror"));
+    push(&ps, _sp("(\\w+)-(\\w+)", "", "ab-cd"));                   // captures
+    push(&ps, _sp("/api/v([0-9]+)/([a-z]+)/([0-9]+)", "", "/api/v1/users/42"));
+    push(&ps, _sp("\"([A-Z]+) (/api/[^ ]+) HTTP/1\\.1\" (5[0-9][0-9])", "",
+                  "\"GET /api/x HTTP/1.1\" 503"));
+    push(&ps, _sp("([0-9.]+) [^ ]+ ([^ ]+) \\[([^\\]]+)\\] \"([A-Z]+) (/api/v[0-9]+/[a-z]+/[0-9]+)", "",
+                  "1.2.3.4 - u [d] \"GET /api/v1/x/2"));
+    return ps;
+}
+
+// Deterministic filler of length n, from a fixed-seed LCG so a failure names a
+// haystack anyone can rebuild. `dense`: letters, digits, spaces, newlines and
+// punctuation. Otherwise a byte no pattern matches.
+function _filler(u64* state, size_t n, bool dense) -> string {
+    string alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ 0123456789 .-/\n";
+    string s;
+    for 0..n : i {
+        if (dense) {
+            *state = *state * 6364136223846793005 + 1442695040888963407;
+            s += charAt(alphabet, size_t((*state >> 33) % u64(len(alphabet))));
+        } else {
+            s += '~';
+        }
+    }
+    return s;
+}
+
+// `base` with `needle` written over it at `at`; the caller keeps it in bounds.
+function _place(string base, string needle, size_t at) -> string {
+    string s = base;
+    for 0..len(needle) : k { data(&s)[at + k] = charAt(needle, k); }
+    return s;
+}
+
+export struct SweepStats {
+    int cases;
+    int fails;
+    int native_defects;   // divergences PCRE2 settles in regex's favour
+    bool listed;      // parity_corpus only: the corpus could be read
+}
+
+// Count one case's outcome into `st`, printing a failure (up to `max_reports`) and the
+// first native defect of each kind of case.
+function _tally(SweepStats* st, ParityOutcome o, int max_reports, string what, string d) {
+    if (o == ParityOutcome::native_defect) {
+        if (st.native_defects == 0) { print(`[NOTE] regex_native defect (PCRE2 agrees with regex): {what}: {d}`); }
+        ++st.native_defects;
+        return;
+    }
+    if (o != ParityOutcome::diverge) { return; }
+    ++st.fails;
+    if (st.fails <= max_reports) { print(`[FAIL] {what}: {d}`); }
+}
+
+// Every case of the conformance corpus at `corpus` (a .dat file or a directory of
+// them), printing up to `max_reports` divergences.
+export function parity_corpus(string corpus, int max_reports) -> SweepStats {
+    SweepStats st;
+    string[] files;
+    st.listed = corpus_files(corpus, &files);
+    for files : path {
+        CorpusCase[] cases;
+        corpus_file_cases(path, &cases);
+        for 0..len(cases) : i {
+            ++st.cases;
+            ParityPair p;
+            string d = parity_compile(cases[i].pattern, cases[i].flags, &p);
+            ParityOutcome o = ParityOutcome::diverge;
+            if (len(d) == 0) {
+                d = parity_run(&p, cases[i].input);
+                o = parity_classify(&p, cases[i].pattern, cases[i].flags, cases[i].input, d);
+            }
+            _tally(&st, o, max_reports, `{path} /{cases[i].pattern}/{cases[i].flags} on "{cases[i].input}"`, d);
+        }
+    }
+    return st;
+}
+
+// Run the sweep, printing up to `max_reports` divergences.
+export function parity_sweep(size_t[] lengths, size_t[] marks, int max_reports) -> SweepStats {
+    SweepStats st;
+    u64 state = 20261007;
+    SweepPattern[] ps = sweep_patterns();
+    for ps : sp {
+        ParityPair pair;
+        string cd = parity_compile(sp.pattern, sp.flags, &pair);
+        if (len(cd) > 0) {
+            ++st.fails;
+            print(`[FAIL] sweep /{sp.pattern}/{sp.flags}: {cd}`);
+            continue;
+        }
+        for 0..2 : fill {
+            bool dense = fill == 0;
+            for lengths : n {
+                string base = _filler(&state, n, dense);
+                size_t[] ats;
+                size_t nl = len(sp.needle);
+                if (nl <= n) {
+                    for marks : m { if (m + nl <= n) { push(&ats, m); } }
+                    push(&ats, n - nl);
+                }
+                for 0..len(ats) + 1 : k {
+                    string hay = base;
+                    string where = "filler only";
+                    if (k > 0) {
+                        hay = _place(base, sp.needle, ats[k - 1]);
+                        where = `needle at {ats[k - 1]}`;
+                    }
+                    ++st.cases;
+                    string d = parity_run(&pair, hay);
+                    ParityOutcome o = parity_classify(&pair, sp.pattern, sp.flags, hay, d);
+                    _tally(&st, o, max_reports,
+                           `sweep /{sp.pattern}/{sp.flags} length {n} {dense ? "dense" : "sparse"}, {where}`, d);
+                }
+            }
+        }
+    }
+    return st;
+}

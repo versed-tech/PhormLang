@@ -1,0 +1,184 @@
+// Control-flow kernels -- bench tool input (pure module, no imports).
+//
+// The corpus's other branchy kernels are branchy INCIDENTALLY: qsort's
+// partition, hmap's probe, strfind's mismatch. Each is dominated by something
+// else (the swap, the hash, the byte compare), so none of them isolates what
+// the compiler does with the control flow itself. These three are about the
+// branch and nothing else.
+//
+//   binary_search   a data-dependent DIAMOND per step, ~log2(n) of them, with
+//                   the branch genuinely unpredictable -- the case for
+//                   if-conversion / cmov, and the reason the trip count is
+//                   fixed while the path is not.
+//   state_machine   a 4-state transition table driven by input bytes. The
+//                   branch target depends on a value carried from the previous
+//                   iteration, which is what jump-threading across blocks has
+//                   to reason about.
+//   interp_dispatch a tiny opcode switch over a 4-register file: switch
+//                   lowering (jump table vs compare chain) with a
+//                   loop-carried dispatch, the shape every bytecode
+//                   interpreter is.
+//   switch_const    eight dense cases whose arms only pick a constant, over
+//                   random opcodes: a table load (gcc and clang's switch
+//                   conversion) against a compare chain that mispredicts.
+//   switch_work     eight dense cases that each do different work on a carried
+//                   value: no table of constants, so a jump table (one indirect
+//                   branch) against a chain of up to seven compares.
+//
+// THE OPCODE SET IS DELIBERATELY TINY. A large switch measures the jump table
+// and the I-cache; four ops keeps it measuring the dispatch. Same reason the
+// state machine has four states and not forty.
+//
+// All three are sized to stay in L1: this is a codegen bench, not a cache bench.
+
+// Data-dependent diamond, fixed trip count, unpredictable path.
+export function binary_search(int* a, int n, int* keys, int nk, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int k = 0;
+        while (k < nk) {
+            int lo = 0;
+            int hi = n - 1;
+            int found = -1;
+            while (lo <= hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (a[mid] == keys[k]) { found = mid; break; }
+                if (a[mid] < keys[k]) { lo = mid + 1; } else { hi = mid - 1; }
+            }
+            acc += found;
+            ++k;
+        }
+        ++t;
+    }
+    return acc;
+}
+
+// The next state depends on the current one AND the input byte, so the branch
+// target is carried across the iteration.
+export function state_machine(u8* input, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int st = 0;
+        int count = 0;
+        int i = 0;
+        while (i < n) {
+            int c = input[i];
+            if (st == 0) {
+                if (c < 64) { st = 1; } else { st = 2; }
+            } else if (st == 1) {
+                if (c < 128) { st = 2; } else { st = 3; ++count; }
+            } else if (st == 2) {
+                if (c < 192) { st = 3; } else { st = 0; ++count; }
+            } else {
+                if (c < 32) { st = 0; } else { st = 1; }
+            }
+            ++i;
+        }
+        acc += count;
+        ++t;
+    }
+    return acc;
+}
+
+// Four opcodes over a four-register file. `prog` holds packed (op, dst, src)
+// triples, so the dispatch is loop-carried and the operands are data.
+export function interp_dispatch(u8* prog, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int r0 = t;
+        int r1 = 1;
+        int r2 = 2;
+        int r3 = 3;
+        int i = 0;
+        while (i + 2 < n) {
+            int op = prog[i] & 3;
+            int d = prog[i + 1] & 3;
+            int sidx = prog[i + 2] & 3;
+            int sv = 0;
+            if (sidx == 0) { sv = r0; }
+            else if (sidx == 1) { sv = r1; }
+            else if (sidx == 2) { sv = r2; }
+            else { sv = r3; }
+            int res = 0;
+            switch (op) {
+            case 0: res = sv + 1;
+            case 1: res = sv - 1;
+            case 2: res = sv ^ 85;
+            default: res = sv + sv;
+            }
+            if (d == 0) { r0 = res; }
+            else if (d == 1) { r1 = res; }
+            else if (d == 2) { r2 = res; }
+            else { r3 = res; }
+            i += 3;
+        }
+        acc += i64(r0 + r1 + r2 + r3);
+        ++t;
+    }
+    return acc;
+}
+
+// Eight dense cases, each a constant, and every opcode is one of them: with half the
+// opcodes on the default, the range check in front of a table mispredicts as often as a
+// chain does (2.7 ns an element in all four columns) and the row measures that.
+export function switch_const(u8* prog, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int sum = t;
+        int i = 0;
+        while (i < n) {
+            int op = prog[i] & 7;
+            int v = 0;
+            switch (op) {
+            case 0: v = 11;
+            case 1: v = 23;
+            case 2: v = 37;
+            case 3: v = 41;
+            case 4: v = 59;
+            case 5: v = 61;
+            case 6: v = 73;
+            case 7: v = 89;
+            default: v = 3;
+            }
+            sum += v;
+            ++i;
+        }
+        acc += sum;
+        ++t;
+    }
+    return acc;
+}
+
+// Eight dense cases, each a different step on the carried value `r`; the byte's low three
+// bits are the opcode and its high five the operand.
+export function switch_work(u8* prog, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int r = t;
+        int i = 0;
+        while (i < n) {
+            int b = prog[i];
+            int op = b & 7;
+            int v = b >> 3;
+            switch (op) {
+            case 0: r += v;
+            case 1: r -= v;
+            case 2: r ^= v;
+            case 3: r += r >> 3;
+            case 4: r = r * 3 + 1;
+            case 5: r |= v;
+            case 6: r = (r << 1) ^ v;
+            default: r = v - r;
+            }
+            ++i;
+        }
+        acc += r;
+        ++t;
+    }
+    return acc;
+}

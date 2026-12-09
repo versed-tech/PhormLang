@@ -1,0 +1,38 @@
+// unicode_break_cases.phorm -- the UCD's own segmentation test cases, for unicode_selftest.
+//
+// A module rather than #run blocks in the test itself: a script is compiled on every run,
+// so parsing the three test files there cost ~3.5 s per run; a module's pmod keeps the
+// parsed cases, and only a cold compile pays.
+
+import std;
+import unicode_ucd;
+
+// One line of a *BreakTest.txt: the codepoints, whether each position (before codepoint i,
+// and after the last) is a boundary, and the line's rule trace.
+export struct BreakCase {
+    u32[] cps;
+    bool[] breaks;
+    string rules;
+}
+
+function _break_cases(string_view rel) -> BreakCase[] {
+    BreakCase[] out;
+    for ucd_lines(rel) : line {
+        BreakCase c;
+        for split(line.fields[0], ' ') : tok {
+            if (empty(tok)) { continue; }
+            if (tok == "÷") { push(c.breaks, true); }
+            else if (tok == "×") { push(c.breaks, false); }
+            else { push(c.cps, parse_codepoint(tok)); }
+        }
+        if (len(c.breaks) != len(c.cps) + 1) { panic(`{rel}: a line with a mark missing: {line.fields[0]}`); }
+        c.rules = line.comment;
+        push(out, move(c));
+    }
+    return out;
+}
+
+export const BreakCase[] GRAPHEME_CASES = #run { return _break_cases("auxiliary/GraphemeBreakTest.txt"); };
+export const BreakCase[] WORD_CASES = #run { return _break_cases("auxiliary/WordBreakTest.txt"); };
+export const BreakCase[] SENTENCE_CASES = #run { return _break_cases("auxiliary/SentenceBreakTest.txt"); };
+export const BreakCase[] LINE_CASES = #run { return _break_cases("auxiliary/LineBreakTest.txt"); };

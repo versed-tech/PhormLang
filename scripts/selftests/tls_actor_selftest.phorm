@@ -1,0 +1,44 @@
+// tls_actor_selftest.phorm -- an HTTPS request from inside an actor. Inside an actor the runtime
+// creates sockets non-blocking (so the fiber can park on I/O), and OpenSSL on such a socket
+// answers SSL_ERROR_WANT_READ / WANT_WRITE until the peer's next record arrives; a handshake's
+// first call always does. tls.phorm took that for failure, so every HTTPS request from an actor
+// failed with "SSL_connect failed" while the same request from the main thread worked (flywheel's
+// webfetch runs its tools in an actor, 2026-12-07).
+//
+// NEEDS THE NETWORK, and has no local substitute: the client verifies the peer's certificate,
+// so a local server with a self-signed one fails for a reason of its own. So the same URL is
+// fetched from the main thread first, and when that fails too the machine is offline and the
+// check is skipped rather than failed -- what is tested is the DIFFERENCE between the two.
+//
+// spawn<128>: a TLS handshake overflows the default 16 KB fiber stack (measured: the actor dies
+// with StackOverflow).
+import std;
+import webclient;
+import testkit;
+
+const string URL = "https://example.com/";
+
+string g_answer = "";
+
+actor fetcher() receives int {
+    int unused = receive();
+    HttpResult<HttpResponse> h = http_get(URL);
+    g_answer = h.tag == HttpResult<HttpResponse>::ok ? `status {h.ok.status}` : `error: {h.error}`;
+}
+
+function main() -> int {
+    expect_checks(1);
+    int fails = 0;
+    HttpResult<HttpResponse> direct = http_get(URL);
+    if (direct.tag != HttpResult<HttpResponse>::ok) {
+        print(`  (offline? the main thread could not fetch {URL} either: {direct.error})`);
+        fails += ok("(skipped: no network)", true);
+        return fails;
+    }
+    actor<fetcher>* a = spawn<128>(fetcher);
+    send(a, 1);
+    while (alive(a)) { }
+    fails += ok(`an HTTPS request from an actor succeeds as it does from the main thread ({g_answer})`,
+                starts_with(g_answer, "status "));
+    return fails;
+}

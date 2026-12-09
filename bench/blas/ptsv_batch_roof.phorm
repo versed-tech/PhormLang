@@ -1,0 +1,225 @@
+// bench/blas/ptsv_batch_roof.phorm -- banded's batched ptsv against the two ceilings it can hit,
+// in one pinned process, each the minimum over its reps:
+//
+//   kernel    dptsv_batch, m systems of n, its inputs restored before every rep (outside the zone);
+//   divider   the kernel's divides alone, (2n - 1) m of them as vdivpd ymm, from registers: eight
+//             independent chains, enough to keep the divider issuing whatever its latency;
+//   memory    the kernel's two sweeps with every load and store kept and its arithmetic made
+//             adds (no divide, no multiply): its traffic over its working set, nothing else;
+//   three     the same for the three-sweep structure before the fusion;
+//   clock     a dependent `add rax, rax` chain, one cycle an add on every core, so each time
+//             also reads in cycles (the bench clock is turbo-capped, so GHz is not the CPU's).
+//
+// The kernel can be no faster than the slower of divider and memory; that time over the
+// kernel's is its fraction of the maximum this machine allows it.
+//
+// Run, pinned (the CPU lock held, one core):
+//   PHORM_MODULES_PATH="bench/kernels;bench;scripts/modules" PHORM_JIT=1 \
+//     cmd //c "start /b /wait /affinity 4 x64\\Release\\phorm.exe -O2 bench/blas/ptsv_batch_roof.phorm"
+import array;
+import banded;
+import blas;
+import kernel_macro;   // bench_clobber, zone_min_us
+import pipeline;       // powercfg_pin / powercfg_restore
+import profile;
+import string;
+
+const i64 N = 1024;
+const i64 M = 256;
+const int REPS = 25;
+
+struct Cell {
+    double* d0; double* e0; double* b0;   // the inputs, kept
+    double* d; double* e; double* b;      // what each rep solves in place
+    i64* info;
+    double* c;                            // the divider's constants: a row of numerators, a divisor
+    double sink;
+}
+
+function restore(Cell* c) -> void {
+    for 0..N * M : k {
+        c.d[k] = c.d0[k];
+        c.e[k] = c.e0[k];
+        c.b[k] = c.b0[k];
+    }
+}
+
+function kernel(Cell* c) -> void {
+    const BlasResult r = dptsv_batch(N, M, c.d, c.e, c.b, c.info);
+    c.sink += c.b[0] + (r.tag == BlasResult::ok ? 0.0 : 1.0);
+}
+
+// The back substitution's traffic over systems s0 .. s1: the last row, then bottom-up.
+#inline function back_sweep(Cell* c, i64 s0, i64 s1) -> void {
+    double* bl = c.b +@ (N - 1) * M;
+    const double* dl = c.d +@ (N - 1) * M;
+    for s0..s1 : s { bl[s] = bl[s] + dl[s]; }
+    for 0..N - 1 : q {
+        const i64 i = N - 2 - q;
+        double* bi = c.b +@ i * M;
+        const double* bn = c.b +@ (i + 1) * M;
+        const double* di = c.d +@ i * M;
+        const double* ei = c.e +@ i * M;
+        for s0..s1 : s { bi[s] = bi[s] + di[s] + bn[s] + ei[s]; }
+    }
+}
+
+// Elimination step i's traffic, and with `fused` the forward substitution's step i + 1 in the
+// same loop (b_{i+1} from b_i and e_i), as banded's top-down sweep has it.
+#inline function eliminate_row(Cell* c, i64 i, bool fused) -> void {
+    const double* di = c.d +@ i * M;
+    double* dn = c.d +@ (i + 1) * M;
+    double* ei = c.e +@ i * M;
+    const double* bi = c.b +@ i * M;
+    double* bn = c.b +@ (i + 1) * M;
+    for 0..M : s {
+        ei[s] = ei[s] + di[s];
+        dn[s] = dn[s] + ei[s];
+        if (fused) { bn[s] = bn[s] + bi[s] + ei[s]; }
+    }
+}
+
+// The kernel's two sweeps, the same loads and stores, adds for the arithmetic.
+#noinline function memory_fused(Cell* c) -> void {
+    for 0..N - 1 : i { eliminate_row(c, i, true); }
+    back_sweep(c, 0, M);
+}
+function memory(Cell* c) -> void {
+    memory_fused(c);
+    c.sink += c.b[0];
+}
+
+// The batch's earlier structure, three sweeps (the forward substitution apart): its traffic
+// with adds, kept to show what the fusion took away.
+#noinline function memory_passes(Cell* c) -> void {
+    for 0..N - 1 : i { eliminate_row(c, i, false); }
+    for 1..N : i {
+        double* bi = c.b +@ i * M;
+        const double* bp = c.b +@ (i - 1) * M;
+        const double* ep = c.e +@ (i - 1) * M;
+        for 0..M : s { bi[s] = bi[s] + bp[s] + ep[s]; }
+    }
+    back_sweep(c, 0, M);
+}
+function memory_three(Cell* c) -> void {
+    memory_passes(c);
+    c.sink += c.b[0];
+}
+
+// `iters` rounds of eight independent vdivpd ymm (32 doubles a round), numerators from c[0..4),
+// the divisor c[4] broadcast; returns a lane of the results.
+#noinline function divides(const double* c, int iters) -> double {
+    double out = 0.0;
+    #asm out(xmm0, out), in(rsi, c), in(ecx, iters),
+         clobber(xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8)
+    {
+        VMOVUPD ymm0, [rsi + 0];
+        VMOVUPD ymm1, [rsi + 0];
+        VMOVUPD ymm2, [rsi + 0];
+        VMOVUPD ymm3, [rsi + 0];
+        VMOVUPD ymm4, [rsi + 0];
+        VMOVUPD ymm5, [rsi + 0];
+        VMOVUPD ymm6, [rsi + 0];
+        VMOVUPD ymm7, [rsi + 0];
+        VBROADCASTSD ymm8, [rsi + 32];
+    div_loop:
+        VDIVPD ymm0, ymm0, ymm8;
+        VDIVPD ymm1, ymm1, ymm8;
+        VDIVPD ymm2, ymm2, ymm8;
+        VDIVPD ymm3, ymm3, ymm8;
+        VDIVPD ymm4, ymm4, ymm8;
+        VDIVPD ymm5, ymm5, ymm8;
+        VDIVPD ymm6, ymm6, ymm8;
+        VDIVPD ymm7, ymm7, ymm8;
+        DEC ecx;
+        JNE div_loop;
+        VADDPD ymm0, ymm0, ymm7;
+        VZEROUPPER;
+    }
+    return out;
+}
+// The kernel's divides: (n - 1) m in the elimination, m for the last row, (n - 1) m in the back
+// substitution -- four a vdivpd, eight vdivpd a round.
+function divide_rounds() -> int { return int((2 * N - 1) * M / 4 / 8); }
+function divider(Cell* c) -> void { c.sink += divides(c.c, divide_rounds()); }
+
+// `n` rounds of eight dependent adds.
+#noinline function add_chain(int n) -> i64 {
+    i64 result = i64(1);
+    #asm out(rax, result), in(ecx, n) {
+        MOV eax, 1;
+    add_loop:
+        ADD rax, rax;
+        ADD rax, rax;
+        ADD rax, rax;
+        ADD rax, rax;
+        ADD rax, rax;
+        ADD rax, rax;
+        ADD rax, rax;
+        ADD rax, rax;
+        DEC ecx;
+        JNE add_loop;
+    }
+    return result;
+}
+const int ADD_ROUNDS = 2000000;
+
+function main() -> int {
+    Cell c;
+    const size_t bytes = size_t(N * M) * 8;
+    c.d0 =@ alloc(bytes); c.e0 =@ alloc(bytes); c.b0 =@ alloc(bytes);
+    c.d =@ alloc(bytes); c.e =@ alloc(bytes); c.b =@ alloc(bytes);
+    c.info =@ alloc(size_t(M) * 8);
+    c.c =@ alloc(64);
+    u64 lcg = u64(0x9E3779B97F4A7C15);
+    for 0..N * M : k {
+        lcg = lcg * u64(6364136223846793005) + u64(1442695040888963407);
+        const double u = double(lcg >> 11) * (1.0 / 9007199254740992.0);
+        c.d0[k] = 4.0 + u;
+        c.e0[k] = 0.5 * u - 0.25;
+        c.b0[k] = u - 0.5;
+    }
+    for 0..4 : l { c.c[l] = 1.0 + double(l); }
+    c.c[4] = 1.0000001;
+    c.sink = 0.0;
+
+    const string pin = powercfg_pin(u64(0));   // pinned by its launch command (start /affinity): no mask here
+    i64 isink = i64(0);
+    for 0..REPS : r {
+        restore(&c);
+        bench_clobber(u8*(&c));
+        { ProfileZone z = ProfileZone("kernel"); kernel(&c); }
+        restore(&c);
+        bench_clobber(u8*(&c));
+        { ProfileZone z = ProfileZone("memory"); memory(&c); }
+        restore(&c);
+        bench_clobber(u8*(&c));
+        { ProfileZone z = ProfileZone("three"); memory_three(&c); }
+        bench_clobber(u8*(&c));
+        { ProfileZone z = ProfileZone("divider"); divider(&c); }
+        bench_clobber(u8*(&c));
+        { ProfileZone z = ProfileZone("clock"); isink += add_chain(ADD_ROUNDS); }
+    }
+    powercfg_restore(pin);
+
+    ZoneStat[] zs = profile_zones();
+    bool found = false;
+    const double tk = zone_min_us(zs, "kernel", &found);
+    const double tm = zone_min_us(zs, "memory", &found);
+    const double td = zone_min_us(zs, "divider", &found);
+    const double tc = zone_min_us(zs, "clock", &found);
+    const double t3 = zone_min_us(zs, "three", &found);
+    const double ghz = double(ADD_ROUNDS) * 8.0 / tc / 1000.0;   // adds a ns: cycles a ns
+    const double elems = double(N * M);
+    const double bound = tm > td ? tm : td;
+    print(`batched ptsv, {M} systems x {N} (min of {REPS} reps; clock {ghz} GHz under the bench cap)`);
+    print(`  kernel   {tk} us  {tk * 1000.0 * ghz / elems} cycles an element`);
+    print(`  divider  {td} us  {td * 1000.0 * ghz / elems} cycles an element  ({td * 1000.0 * ghz / double(divide_rounds() * 8)} cycles a vdivpd ymm)`);
+    // Accesses an element: 8 in the fused top-down sweep (d_i, e_i, d_i+1, b_i, b_i+1 read; e_i,
+    // d_i+1, b_i+1 written), 5 in the back substitution; the three sweeps' 5 + 4 + 5.
+    print(`  memory   {tm} us  {tm * 1000.0 * ghz / elems} cycles an element  ({double(N * M) * 8.0 * 13.0 / tm / 1000.0} GB/s at 13 accesses an element)`);
+    print(`  three sweeps {t3} us  ({double(N * M) * 8.0 * 14.0 / t3 / 1000.0} GB/s at 14 accesses an element: the structure before the fusion)`);
+    print(`  bound    {tm > td ? "memory" : "divider"}: the kernel at {100.0 * bound / tk}% of it`);
+    print(`SINK {c.sink} {isink & i64(1)}`);
+    return 0;
+}

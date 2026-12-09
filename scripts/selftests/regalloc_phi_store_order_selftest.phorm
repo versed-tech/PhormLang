@@ -1,0 +1,75 @@
+// Self-test: a loop carrying more values than there are registers, entered through a
+// preheader that reloads its live-ins AND stores slot-routed phi arguments. The phi
+// lowering placed those stores after the spiller's reloads at the block's end, holding
+// both sets live at once: 18 GPRs where the spiller had budgeted 15, and -O2 failed
+// "could not be assigned a register ... SATURATED". Eight Freeverb-style damped combs,
+// fully unrolled inside a two-pass loop, are the shape that found it.
+//
+// The expected sum is this program's -O0 result, which never hit the failure.
+import std;
+import testkit;
+
+struct Buf {
+    float[] l;
+    float[] r;
+    i64 n;
+    int rate;
+    bool loop;
+};
+
+function passes(const Buf* b) -> int { return b.loop ? 2 : 1; }
+
+function combs(Buf* b, float room, float damp) -> void {
+    i64<8> combLen;
+    combLen[0] = 1116; combLen[1] = 1188; combLen[2] = 1277; combLen[3] = 1356;
+    combLen[4] = 1422; combLen[5] = 1491; combLen[6] = 1557; combLen[7] = 1617;
+    double scale = double(b.rate) / 44100.0;
+    i64<8> off; i64<8> len; i64<8> pos;
+    i64 tot = 0;
+    for 0..8 : k {
+        len[k] = i64(double(combLen[k]) * scale);
+        off[k] = tot;
+        pos[k] = 0;
+        tot += len[k];
+    }
+    float[] line;
+    resize(line, size_t(tot));
+    float<8> store;
+    float fb = room * 0.28 + 0.7;
+    float d1 = damp * 0.4;
+    float d2 = 1.0 - d1;
+    int np = passes(b);
+    for 0..np : pass {
+        for 0..b.n : i {
+            float input = (b.l[i] + b.r[i]) * 0.015;
+            float acc = 0.0;
+            for 0..8 : k {
+                i64 at = off[k] + pos[k];
+                float y = line[at];
+                store[k] = y * d2 + store[k] * d1;
+                line[at] = input + store[k] * fb;
+                ++pos[k];
+                if (pos[k] >= len[k]) { pos[k] = 0; }
+                acc += y;
+            }
+            b.l[i] = acc;
+        }
+    }
+}
+
+function main() -> int {
+    int fails = 0;
+    Buf b;
+    b.n = 4800;
+    b.rate = 48000;
+    b.loop = true;
+    resize(b.l, size_t(b.n));
+    resize(b.r, size_t(b.n));
+    b.l[0] = 1.0;
+    b.r[0] = 0.5;
+    combs(&b, 0.8, 0.4);
+    double sum = 0.0;
+    for 0..b.n : i { sum += double(b.l[i]) * double(int(i % 7) + 1); }
+    fails += eq_f("combs output sum (the -O0 value)", sum, 2.37889, 1e-4);
+    return fails;
+}

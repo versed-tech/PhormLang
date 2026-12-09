@@ -1,0 +1,115 @@
+// Self-test: a non-copyable type must remain USABLE, not merely rejected.
+//
+// The negative half (every copy site produces a diagnostic) lives in
+// conphorm/test_noncopyable.cpp. Here: a type whose copy ctor is deleted can
+// still be constructed, borrowed, mutated through a pointer, held as a struct
+// field and as a buffer element, and destroyed exactly once -- deletion changes
+// which constructors exist, and getting that wrong shows up as a missed or
+// doubled destructor rather than as a compile error.
+import testkit;
+
+int g_drops;
+
+struct Handle { int fd; }
+
+// Copying is forbidden; the type is built and moved only.
+function Handle(Handle* src) -> Handle = delete;
+
+function Handle(int fd) -> Handle {
+    Handle result;
+    result.fd = fd;
+    return result;              // NRVO: writes into the caller's slot, no copy
+}
+
+destructor Handle { ++g_drops; }
+
+struct Box { Handle h; }
+
+// A PINNED type. The relocating containers reject it; a fixed buffer does not.
+struct Pin { int v; }
+#addTrait Pin "PINNED";
+
+function pin_bump(Pin* p) -> void { p.v += 1; }
+
+function read_fd(Handle* h) -> int { return h.fd; }
+function bump(Handle* h) -> void { h.fd += 10; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- construct in place, borrow, mutate through the pointer ---
+    {
+        Handle a = 7;
+        fails += eq_i("borrow reads the value", read_fd(a), 7);
+        bump(a);
+        fails += eq_i("mutation through T* is visible", a.fd, 17);
+    }
+
+    // --- destroyed exactly once at scope exit ---
+    g_drops = 0;
+    {
+        Handle a = 1;
+        fails += eq_i("no drop before scope exit", g_drops, 0);
+    }
+    fails += eq_i("dropped exactly once", g_drops, 1);
+
+    // --- assigning an rvalue is a move, so the old value still drops once ---
+    g_drops = 0;
+    {
+        Handle a = 1;
+        a = 2;                // move-assign: drops the old, adopts the new
+        fails += eq_i("rvalue assign kept the new value", a.fd, 2);
+    }
+    fails += eq_i("move-assign drops old + new exactly twice", g_drops, 2);
+
+    // Overwriting a value drops the OLD one, and a zero-initialized value counts
+    // as a value: under universal initialization `Handle a;` is a live Handle
+    // whose destructor runs. So zero-init-then-assign drops twice, exactly like
+    // ctor-init-then-assign. Established here for the identifier destination so
+    // the field / element counts below are read against the language's
+    // convention.
+    g_drops = 0;
+    {
+        Handle a;
+        a = 5;
+    }
+    fails += eq_i("zero-init then assign drops old + new", g_drops, 2);
+
+    // --- held as a struct field ---
+    g_drops = 0;
+    {
+        Box b;                          // b.h zero-initialized
+        b.h = 5;              // drops the zeroed h, adopts the temp
+        fails += eq_i("field reads back", b.h.fd, 5);
+        bump(b.h);
+        fails += eq_i("field mutates through T*", b.h.fd, 15);
+    }
+    fails += eq_i("field: overwritten zero + scope exit", g_drops, 2);
+
+    // --- a PINNED type in a fixed buffer still runs ---
+    // The relocating containers reject it (see conphorm's [pinned] cases), but a
+    // fixed buffer never moves, and it is the shape an atomic ring needs.
+    {
+        Pin<3> ring;
+        ring[0].v = 7;
+        ring[2].v = 9;
+        pin_bump(ring[0]);
+        fails += eq_i("pinned buffer element mutates through T*", ring[0].v, 8);
+        fails += eq_i("pinned buffer keeps distinct slots", ring[2].v, 9);
+    }
+
+    // --- held in a fixed buffer (no realloc, so no relocation) ---
+    g_drops = 0;
+    {
+        Handle<3> buf;                  // 3 zero-initialized elements
+        buf[0] = 1;
+        buf[1] = 2;
+        buf[2] = 3;
+        int sum = 0;
+        for 0..3 : i { sum += buf[i].fd; }
+        fails += eq_i("buffer elements read back", sum, 6);
+    }
+    fails += eq_i("buffer: 3 overwritten zeros + 3 at scope exit", g_drops, 6);
+
+    return fails;
+}

@@ -1,0 +1,92 @@
+// Self-test: checkpoint -- a long run's state on disk (the checkpoint module). An atomic write leaves the file whole and no .tmp behind; a checkpoint reads back as
+// written and is refused as another program's; doubles keep their exact values through JSON; and a
+// downhill simplex search stopped halfway, saved, read back from its text and continued asks for
+// exactly the points the uninterrupted search asks for, to the end.
+import array;
+import result;
+import string;
+import optional;
+import json;
+import fs;
+import checkpoint;
+import downhill_simplex;
+import test_env;    // scratch_dir
+import testkit;
+
+// Rosenbrock's valley, the minimum 0 at (1, 1).
+function rosen(const double[] x) -> double {
+    const double a = 1.0 - x[0];
+    const double b = x[1] - x[0] * x[0];
+    return a * a + 100.0 * b * b;
+}
+
+function fresh() -> Simplex {
+    return simplex_start([-1.2, 1.0], [0.3, 0.3], [-3.0, -3.0], [3.0, 3.0]);
+}
+
+// `n` steps of `s` on Rosenbrock's function, each point asked for appended to `asked`.
+function steps(Simplex* s, int n, double[][]* asked) -> void {
+    for 0..n : _ {
+        const double[] p = simplex_next(s);
+        push(*asked, p);
+        simplex_take(s, rosen(p));
+    }
+}
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+    const string dir = scratch_dir("checkpoint_test");
+    const string path = join(dir, "run.json");
+
+    must(write_atomically(path, "one"));
+    must(write_atomically(path, "two"));
+    fails += ok("an atomic write replaces the file whole and leaves no .tmp behind",
+                must(read_text(path)) == "two" && !exists(join(dir, "run.json.tmp")));
+
+    JsonObject st;
+    set(st, "stage", json_int(3));
+    set(st, "name", json_str("small band"));
+    must(checkpoint_save(path, "tool_a/1", json_obj(st)));
+    const Result<string, JsonValue> back = checkpoint_load(path, "tool_a/1");
+    fails += ok("a checkpoint reads back as written",
+                back.tag == Result<string, JsonValue>::ok && as_int_or(back.ok["stage"], 0) == 3 && as_string_or(back.ok["name"], "") == "small band");
+    const Result<string, JsonValue> other = checkpoint_load(path, "tool_b/1");
+    fails += ok("and is refused as another program's, saying whose it is",
+                other.tag == Result<string, JsonValue>::error && contains(other.error, "tool_a/1"));
+
+    const double[] awkward = [0.1, 1.0 / 3.0, 1.0e-300, -2.5e17, 6.02214076e23, 3.0];
+    const Optional<double[]> read = floats_of(must(json_parse(stringify(json_floats(awkward)))));
+    bool exact = read.tag == Optional<double[]>::value && len(read.value) == len(awkward);
+    if (exact) {
+        for awkward : x, i { exact = exact && read.value[i] == *x; }
+    }
+    fails += ok("doubles keep their exact values through JSON text", exact);
+
+    // The uninterrupted search, 400 evaluations; then one stopped after 137 (mid-reflection or
+    // mid-shrink, wherever that lands), saved to a checkpoint file, read back and continued.
+    Simplex whole = fresh();
+    double[][] asked_whole;
+    steps(&whole, 400, &asked_whole);
+    Simplex first = fresh();
+    double[][] asked;
+    steps(&first, 137, &asked);
+    must(checkpoint_save(path, "simplex_test/1", simplex_json(&first)));
+    Simplex resumed = must(simplex_of_json(must(checkpoint_load(path, "simplex_test/1"))));
+    steps(&resumed, 400 - 137, &asked);
+    bool same = len(asked) == len(asked_whole);
+    for asked_whole : p, i {
+        if (!same) { break; }
+        for p : v, j { same = same && asked[i][j] == *v; }
+    }
+    fails += ok("a search stopped at 137, saved and resumed asks for the uninterrupted one's points, to the 400th", same);
+    double fa = 0.0;
+    double fb = 0.0;
+    simplex_best(&whole, &fa);
+    simplex_best(&resumed, &fb);
+    fails += ok("and ends at the same best, near Rosenbrock's minimum", fa == fb && fa < 1.0e-6);
+    fails += eq_s("a progress line's minutes, just begun", minutes_since(timer_start()), "0.0");
+
+    must(remove_all(dir));
+    return fails;
+}

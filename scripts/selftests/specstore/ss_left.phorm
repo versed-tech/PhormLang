@@ -1,0 +1,19 @@
+// Spec-store coverage fixture: one of two sibling builders. ss_left and ss_right
+// instantiate the SAME specializations (homed in ss_box), so under parallel compile
+// they race to fill each entry: one fills, the other loses the claim or consumes.
+import std;
+import ss_box;
+
+export function left_total() -> int {
+    Box<int>[] bs;
+    for (int i = 0; i < len(BOX_SEEDS); ++i) push(bs, box_make(BOX_SEEDS[i], "l"));
+    Box<string> named = box_make(string("left"), "n");
+    Box<string> copy = named;
+    Tag t = Tag{"left", 1};
+    Tag u = t;
+    // Box<i64>'s box_sum is also built by ss_comptime's #run, as a keyed job: arriving
+    // while that build is in flight, this module waits for it and takes its copy.
+    Box<i64>[] wide;
+    push(wide, box_make(i64(1), "w"));
+    return box_sum(&bs) + int(len(box_get(&copy))) + u.id + int(box_sum(&wide));
+}

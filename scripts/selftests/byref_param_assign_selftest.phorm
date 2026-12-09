@@ -1,0 +1,50 @@
+// Regression: assigning to a by-reference parameter of 8 bytes. An owning parameter is
+// passed by reference and its mutations reach the caller (reference ch06, "Pass by
+// Reference"). A store that goes THROUGH the parameter's pointer only above 8 bytes sends
+// an `int[]` or `int[]<1>` parameter down the register arm, replacing the address with the
+// new value: the `int[]` callee then reads its own handle as an address (a crash), and the
+// `int[]<1>` caller is left with an emptied buffer.
+import array;
+import testkit;
+
+function sumA(int[] v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v); ++k) { s += v[k]; }
+    return s;
+}
+function reassignA(int[] v) -> int {
+    int[] n;
+    push(n, 40);
+    push(n, 2);
+    v = n;
+    return sumA(v);
+}
+
+function mk(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+function reassignB(int[]<1> v) -> int {
+    v = mk(40, 2);
+    return total(v);
+}
+
+function main() -> int {
+    int fails = 0;
+    int[] a;
+    push(a, 7);
+    push(a, 8);
+    fails += eq_i("int[] parameter after assignment", reassignA(a), 42);
+    fails += eq_i("int[] caller sees the assignment", sumA(a), 42);
+    int[]<1> b = mk(7, 8);
+    fails += eq_i("int[]<1> parameter after assignment", reassignB(b), 42);
+    fails += eq_i("int[]<1> caller sees the assignment", total(b), 42);
+    return fails;
+}

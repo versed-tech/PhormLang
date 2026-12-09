@@ -1,0 +1,30 @@
+// actor_drop_preempt_selftest's actor-less module: with no actor of its own, the only `$actor`
+// versions of its functions are its charging build's, so a drop inside one is that build's alone.
+import string;
+import array;
+
+export struct QItem { string s; int n; }
+export struct QBag { QItem[] items; }
+
+export function q_fill(QBag* b, int n) -> void {
+    for 0..n : i {
+        QItem it;
+        it.s = "an item long enough for the heap";
+        it.n = i;
+        push(&b.items, it);
+    }
+}
+
+// The bag lives here, so a caller never holds (and never drops) a QBag of its own: its only drop
+// is q_drop_held's, in this module's charging build. A caller that dropped one too would build its
+// own glue version, whose drop of Array<QItem> stays plain there -- that compile does not hold the
+// template destructor's declaration (actor_preempt_variants, Stage 4: deterministic).
+QBag q_held;
+
+export function q_fill_held(int n) -> void { q_fill(&q_held, n); }
+
+// Takes the bag over and drops it here. Not inlined: inlined into the caller, the drop would be
+// the caller's.
+export #noinline function q_drop_held() -> void {
+    QBag mine = move(q_held);
+}

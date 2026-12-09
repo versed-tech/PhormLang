@@ -1,0 +1,42 @@
+// Regression: a coroutine FUNCTION with a parameter of an 8-byte owning handle type
+// (`int[]`). A cleanup type arrives by POINTER (passByPointer), but the coroutine's
+// environment stores a register-carried value by VALUE; a wrapper storing the pointer
+// itself makes the body read the caller's ADDRESS as the Array header -- a variable
+// argument crashes, a temporary yields garbage and double-frees. `string` (24 bytes,
+// address-carried) is the control.
+import array;
+import testkit;
+
+function mkA(int a, int b) -> int[] {
+    int[] r;
+    push(r, a);
+    push(r, b);
+    return r;
+}
+
+coroutine genA(int[] a) -> int {
+    for (size_t k = 0; k < len(a); ++k) { yield a[k]; }
+}
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+
+    int[] v = mkA(2, 3);
+    int s1 = 0;
+    for genA(move(v)) : y { s1 += y; }
+    fails += eq_i("Array variable as coroutine param", s1, 5);
+
+    int s2 = 0;
+    for genA(mkA(4, 5)) : y { s2 += y; }
+    fails += eq_i("Array temporary as coroutine param", s2, 9);
+
+    // resumed later, after other allocations could reuse freed memory
+    auto g = genA(mkA(6, 7));
+    int[] junk = mkA(99, 99);
+    int s3 = 0;
+    int y3;
+    while (try_get(resume(g).Value, &y3)) { s3 += y3; }
+    fails += eq_i("coroutine resumed after other allocations", s3, 13);
+    return fails;
+}

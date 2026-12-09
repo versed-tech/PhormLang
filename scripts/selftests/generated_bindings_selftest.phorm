@@ -1,0 +1,137 @@
+// Self-test: the checked-in generated bindings are what bindgen produces NOW.
+//
+// scripts/modules/gl_bindings.phorm and gl_load.phorm are GENERATED files that
+// are also committed, so nothing forces the two to agree. A bindgen change can
+// alter what it would emit while the committed copy -- the one every consumer
+// actually imports -- keeps saying the old thing. Nothing else in the gate reads
+// the generator, so that drift is invisible until someone regenerates months
+// later and gets a diff they cannot explain.
+//
+// This regenerates IN MEMORY (the _text entry points, so the gate never writes
+// to the repo) and compares. A mismatch means: run
+//   phorm scripts/bindgen/gen_opengl.phorm
+// from the repo root and commit the result.
+//
+// Options come from the `gl_bindgen_spec` module, the same one the generator
+// uses, so this cannot check a different configuration than the one that wrote
+// the files.
+
+import bindgen;
+import bindgen_specs;
+import result;
+import string;
+import array;
+import fs;
+import testkit;
+
+// Report the FIRST divergence with its line number and both sides. "The files
+// differ" on a 300-line generated file is a search, not a diagnosis.
+function report_first_diff(string label, string got, string want) -> void {
+    string_view[] g = split(got, '\n');
+    string_view[] w = split(want, '\n');
+    size_t n = len(g);
+    if (len(w) < n) { n = len(w); }
+    for (size_t i = 0; i < n; ++i) {
+        if (g[i] != w[i]) {
+            print(`{label}: first difference at line {i + 1}`);
+            print(`  committed: {w[i]}`);
+            print(`  generated: {g[i]}`);
+            return;
+        }
+    }
+    print(`{label}: identical for {n} lines, then lengths differ -- committed {len(w)} lines, generated {len(g)} lines`);
+}
+
+// Returns whether the committed file is current. The RESULT MUST GO THROUGH
+// testkit's ok(), which owns the pass/fail counter the harness reports: a count
+// returned into a local `fails` would print the whole diff and still say [ok].
+function file_matches(string label, string driver, string path, string generated) -> bool {
+    FsResult<string> r = read_text(path);
+    if (r.tag == Result<string, string>::error) {
+        print(`{label}: cannot read {path}: {r.error}`);
+        return false;
+    }
+    // Normalize line endings before comparing: the generator emits "\n", but a
+    // checkout can materialize the committed file with CRLF, and that difference
+    // is not drift in what bindgen produces.
+    string committed = replace_all(r.ok, "\r\n", "\n");
+    string fresh = replace_all(generated, "\r\n", "\n");
+    if (committed == fresh) { return true; }
+    print(`{label}: {path} is STALE -- re-run: {driver}`);
+    report_first_diff(label, fresh, committed);
+    return false;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // Every generated module, from the same registry the drivers use. raylib can
+    // be in this list because its regeneration is lossless: a `from` block that
+    // needed hand-patching would make "regenerate and compare" a demand to
+    // destroy that edit.
+    GenSpec[] specs = all_gen_specs();
+    for (size_t i = 0; i < len(specs); ++i) {
+        GenSpec* s = &specs[i];
+        Result<string, string> tr = generate_bindings_text(s.opts);
+        fails += ok(`{s.name}: bindings generate`, tr.tag == Result<string, string>::ok);
+        if (tr.tag == Result<string, string>::ok) {
+            fails += ok(`{s.name}: {s.opts.output} is current`,
+                        file_matches(s.name, s.driver, s.opts.output, tr.ok));
+        } else {
+            print(`{s.name} bindings error: {tr.error}`);
+        }
+        if (len(s.opts.loader_output) == 0) { continue; }
+        Result<string, string> lr = generate_loader_text(s.opts);
+        fails += ok(`{s.name}: loader generate`, lr.tag == Result<string, string>::ok);
+        if (lr.tag == Result<string, string>::ok) {
+            fails += ok(`{s.name}: {s.opts.loader_output} is current`,
+                        file_matches(s.name, s.driver, s.opts.loader_output, lr.ok));
+        } else {
+            print(`{s.name} loader error: {lr.error}`);
+        }
+    }
+
+    BindgenOptions opts = gl_bindgen_options();
+
+    Result<string, string> btr = generate_bindings_text(opts);
+    if (btr.tag == Result<string, string>::ok) {
+        string b = btr.ok;
+        // Decisions worth locking down, so a regression is named rather than
+        // showing up as an unexplained line-N diff.
+        //
+        // The GLAD prefix is a C workaround for a C collision (<GL/gl.h> already
+        // declares glClear), and Phorm has neither that header nor the implicit
+        // link, so the emitted name is the one a consumer writes.
+        fails += ok("no glad_ prefix survives", !contains(b, "glad_"));
+        fails += ok("glClear bound under its own name", contains(b, "PFNGLCLEARPROC glClear = null"));
+        // GLsizeiptr is `long long`: the width keywords must be counted, not
+        // overwritten, or it comes out u32 -- and glBufferData's size is an ABI
+        // position, so 32 bits there is a wrong call, not a cosmetic wrong type.
+        fails += ok("GLsizeiptr is 64-bit", contains(b, "using GLsizeiptr = i64"));
+        fails += ok("GLintptr is 64-bit", contains(b, "using GLintptr = i64"));
+        fails += ok("GLshort is 16-bit", contains(b, "using GLshort = i16"));
+        // The modern half is the point of binding at all: none of these are
+        // exported by opengl32.dll.
+        fails += ok("modern GL present",
+            contains(b, "glCreateShader") && contains(b, "glGenVertexArrays") &&
+            contains(b, "glGenFramebuffers") && contains(b, "glUniformMatrix4fv"));
+    } else {
+        print(`gl bindings error: {btr.error}`);
+    }
+
+    Result<string, string> ltr = generate_loader_text(opts);
+    if (ltr.tag == Result<string, string>::ok) {
+        string l = ltr.ok;
+        // The loader must test the ADDRESS. `T(addr)` is a registering cast that
+        // yields a funcId, so a null check on the bound pointer is never true and
+        // would report success for every entry point not found.
+        fails += ok("loader null-checks the address", contains(l, "if (_addr ==@ null)"));
+        fails += ok("loader does not null-check the bound pointer",
+                    !contains(l, "if (glClear == null)"));
+        fails += ok("loader binds after the check", contains(l, "glClear = PFNGLCLEARPROC(_addr)"));
+    } else {
+        print(`gl loader error: {ltr.error}`);
+    }
+
+    return fails;
+}

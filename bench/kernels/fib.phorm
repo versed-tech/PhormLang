@@ -1,0 +1,39 @@
+// Fibonacci kernel suite — exercises recursion + tail-call codegen.
+// Two variants: classic tree recursion (exponential time, dense in
+// call-site emission) and iterative (linear time, single loop).
+//
+// The bench tool compares aggregated counts across both variants on
+// each compiler — for Phorm vs gcc/clang/msvc, the rec/iter delta
+// surfaces how each compiler lowers a recursive vs an iterative form
+// of the same arithmetic.
+
+// Classic tree-recursive fib. Stresses prologue/epilogue, frame
+// setup, and the call/ret pair.
+//
+// It is NOT an upper bound on call overhead. No compiler SIBCALLs it
+// (two recursive sites in the same expression), but clang applies
+// ACCUMULATOR tail-recursion elimination and turns the second call into
+// a loop -- `acc += fib(n-1); n -= 2; loop`, legal because integer + is
+// associative and commutative. Verified in clang 22.1.0 asm.
+// So this kernel measures our recursion against clang's HALF-looped
+// version, and the gap is the transform, not the call sequence.
+export function fib_rec(int n) -> int {
+    if (n < 2) { return n; }
+    return fib_rec(n - 1) + fib_rec(n - 2);
+}
+
+// Iterative fib. Tight while-loop, two integer accumulators,
+// constant-extra-work-per-iteration. Tests the simplest possible
+// scalar codegen quality.
+export function fib_iter(int n) -> int {
+    int a = 0;
+    int b = 1;
+    int i = 0;
+    while (i < n) {
+        int t = a + b;
+        a = b;
+        b = t;
+        ++i;
+    }
+    return a;
+}

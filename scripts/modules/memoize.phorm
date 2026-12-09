@@ -1,0 +1,149 @@
+// memoize.phorm — `@memoize` decorator
+//
+// Caches function results by argument key. Single-argument functions
+// use their argument type directly as the umap key. Multi-argument
+// functions synthesize a key struct with `hash` + `operator ==` so
+// the resulting type satisfies umap's HASHABLE trait requirement.
+//
+// Usage:
+//
+//   import memoize;
+//
+//   @memoize
+//   function fib(int n) -> int {
+//       if (n < 2) return n;
+//       return fib(n - 1) + fib(n - 2);
+//   }
+//
+//   @memoize
+//   function lookup(int id, string scope) -> string { ... }
+//
+// What the handler emits for `function f(T1 x, T2 y) -> R`:
+//
+//   function _f_impl(T1 x, T2 y) -> R { /* original body */ }
+//   struct _f_key { T1 x; T2 y; }
+//   function hash(_f_key k) -> size_t {
+//       size_t h = 0;
+//       h = h * 31 + hash(k.x);
+//       h = h * 31 + hash(k.y);
+//       return h;
+//   }
+//   operator == (_f_key a, _f_key b) -> bool { return a.x == b.x && a.y == b.y; }
+//   umap<_f_key, R> f_cache;
+//   function f(T1 x, T2 y) -> R {
+//       _f_key key = _f_key{x, y};
+//       if (contains(f_cache, key)) { return get(f_cache, key); }
+//       R result = _f_impl(x, y);
+//       set(f_cache, key, result);
+//       return result;
+//   }
+//
+// Limitations:
+//   * Each argument type must be hashable (primitive / string / a
+//     struct with `hash` + `operator ==` defined). Otherwise the
+//     synthesized `hash(_f_key)` won't compile.
+//   * Argument and return types must be valid umap K/V types.
+//   * The wrapped function must have at least one parameter — there's
+//     no key to cache by otherwise. @memoize on a zero-arg function
+//     would be a global memoized cell; not implemented here. Emits
+//     a clear compile_error in that case.
+//   * The cache is process-global and never evicted. Suitable for
+//     compile-time-bounded keysets; not for unbounded inputs.
+
+import macro;
+import umap;
+import string;
+
+export function memoize(Syntax fn) -> Syntax {
+    string orig = fn.name();
+    string impl = `_{orig}_impl`;
+    Syntax renamed = fn.rename(impl);
+    string rtype = fn.return_type().name();
+    size_t n = fn.param_count();
+
+    if (n == 0) {
+        return compile_error("@memoize: needs at least one parameter");
+    }
+
+    // Single-arg fast path: use the param type directly as the key.
+    if (n == 1) {
+        string pname = fn.param_name(0);
+        string ptype = fn.param_type(0).name();
+        // Cache decl built structurally: `#ptype` / `#rtype` at type
+        // position and `#cache_name_c` at name position. Wrapper is
+        // a full function decl spliced as a single `#wrapper_c;` at
+        // stmt position (parse_stmt at apply time).
+        char* ptype_c = data(&ptype);
+        char* rtype_c = data(&rtype);
+        string cache_name = `{orig}_cache`;
+        char*  cache_name_c = data(&cache_name);
+        string wrapper_src = `function {orig}({ptype} {pname}) -> {rtype} {{
+            if (contains({orig}_cache, {pname})) {{
+                return get({orig}_cache, {pname});
+            }}
+            {rtype} result = {impl}({pname});
+            set({orig}_cache, {pname}, result);
+            return result;
+        }}`;
+        char* wrapper_c = data(&wrapper_src);
+        return quote {
+            $renamed;
+            umap<#ptype_c, #rtype_c> #cache_name_c;
+            #wrapper_c;
+        };
+    }
+
+    // Multi-arg: synthesize a key struct + hash + operator ==.
+    string keyTy = `_{orig}_key`;
+    string fields = "";
+    string ctor_args = "";
+    string call_args = "";
+    string eq_body = "";
+    string hash_body = "    size_t h = 0;\n";
+    for (size_t i = 0; i < n; ++i) {
+        string pn = fn.param_name(i);
+        string pt = fn.param_type(i).name();
+        append(&fields, `        {pt} {pn};\n`);
+        if (i > 0) {
+            append(&ctor_args, ", ");
+            append(&call_args, ", ");
+            append(&eq_body, " && ");
+        }
+        append(&ctor_args, `{pt} {pn}`);
+        append(&call_args, pn);
+        append(&eq_body, `a.{pn} == b.{pn}`);
+        append(&hash_body, `    h = h * 31 + hash(k.{pn});\n`);
+    }
+    append(&hash_body, "    return h;\n");
+
+    string key_struct = `struct {keyTy} {{
+{fields}    }`;
+    string hash_fn = `function hash({keyTy} k) -> size_t {{
+{hash_body}}`;
+    string eq_op = `operator == ({keyTy} a, {keyTy} b) -> bool {{ return {eq_body}; }}`;
+    string cache_decl_src = `umap<{keyTy}, {rtype}> {orig}_cache;`;
+    string wrapper_src = `function {orig}({ctor_args}) -> {rtype} {{
+        {keyTy} key = {keyTy}{{{call_args}}};
+        if (contains({orig}_cache, key)) {{
+            return get({orig}_cache, key);
+        }}
+        {rtype} result = {impl}({call_args});
+        set({orig}_cache, key, result);
+        return result;
+    }}`;
+
+    // Bundle the five synthesized decls via the `#@xs;` stmt-list
+    // splice. Each element is parse_stmt'd individually at apply
+    // time; a malformed entry's diagnostic points at the specific
+    // source string, not the assembled blob.
+    char*[] stmts;
+    push(&stmts, data(&key_struct));
+    push(&stmts, data(&hash_fn));
+    push(&stmts, data(&eq_op));
+    push(&stmts, data(&cache_decl_src));
+    push(&stmts, data(&wrapper_src));
+    return quote {
+        $renamed;
+        #@stmts;
+    };
+}

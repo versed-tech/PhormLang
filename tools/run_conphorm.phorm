@@ -1,0 +1,1132 @@
+// tools/run_conphorm.phorm -- the gate's conphorm LEGS: THE table of them, and the one runner.
+//
+// THIS FILE IS THE AUTHORITY on what the conphorm stage exercises, on Windows and on Linux.
+// The gates call it, selecting legs with --only; none of them carries a leg of its own. A leg added here runs in every gate
+// whose host has its x86-64 level (the v4 legs need AVX-512; elsewhere they are skipped, counted
+// in the verdict line's `skipped=`).
+//
+// Two kinds of leg. A FULL leg runs the whole suite under a configs/*.conf. A TARGETED leg
+// runs one tag's `[.]`-hidden cases with a flag forced in its environment: a case that needs a
+// flag setting other than the default is such a case, never one that sets the flag itself
+// (FlagOverride) inside the full suite. A flag that changes compiled output keys its own pmod
+// variant, so an override inside a full-suite case compiles every module the case imports
+// again, in every full leg that reaches it; a targeted leg builds that variant once. An
+// on-vs-off comparison is two cases, each half checking its own process against the expected
+// value (loop-delete-on / -off, [vec-differential]).
+//
+// The legs are independent processes, so they run at once: measured 368s of serial legs
+// finishing in 75-80s (4.6-4.9x) on a 16-thread host.
+//
+// THE WORKER COUNT IS THE ONLY REAL LEVER, and 7 is the number to use. Measured on
+// a 16-thread host, wall for all 14 legs:
+//
+//    4 workers x 4 threads   135.0s
+//    7 workers x 2 threads    71.1s
+//    7 workers x 1 thread     75.1s
+//   14 workers x 1 thread     81.4s
+//
+// Seven was the number of FULL-SUITE legs (the targeted ones are 1-25 cases). Below it the big
+// legs queue into waves, which is why 4 workers costs nearly double. The two -O2 legs now run
+// as two shards each, nine full legs, and seven workers stay (Marc, 2026-11-06): the two legacy
+// legs start when the first shard ends (about 120 s), and the stage ended at 212 s against 238 s
+// unsharded. Above it every
+// leg is starved: PHORM_PARALLEL_THREADS is not a child's only thread pool -- the
+// actor runtime sizes its own from hardware_concurrency/2 -- so 14 children can want
+// ~112 runtime threads whatever the compile pool is set to.
+//
+// TWO COMPILE THREADS PER LEG. A few cases compile whole modules from source under the
+// JIT -O2 legs' verify=1 (regex's "batch scan holds its broadcasts" case alone: 27.3 s
+// solo at 1 thread, 8.4 s at 8), and those legs set the stage's wall. Measured on a
+// 16-thread host, all 14 legs, 1,638 cases each:
+//    7 workers x 1 thread    153.4s  (jit-o2 150.6s, the regex case 32.2s)
+//    7 workers x 2 threads   101.2s  (jit-o2 100.5s, the regex case 15.5s)
+// Every full-suite leg got faster, from 6% (legacy-o0) to 34% (jit-o2).
+//
+// Read `wall`, not the speedup figure, when comparing shapes. The summed per-leg
+// time GROWS as legs are starved (489s at 7x2 against 1082s at 14x1), so dividing by
+// it flattered the worst configuration with the biggest number.
+//
+// This relies on conphorm's `testTempDir()` being per-process: legs sharing fixture
+// directories would delete a directory another is mid-test in, and "recompiling a
+// module with changed content" would observe a DIFFERENT process's recompile.
+//
+// Usage:  phorm tools/run_conphorm.phorm [--only LEG]... [--tests FILTER]
+//                                        [--workers N] [--threads N] [--timeout-ms N]
+//                                        [--conphorm PATH] [--trace DIR] [--stem PREFIX]
+//                                        [--watchdog-ms N] [--prewarm] [--list]
+//         Run from the repository root (the legs' configs/ paths are relative to it).
+//         PHORM_MODULES_PATH must point at scripts/modules.
+import std;
+import process;
+import thread;
+import os;
+import fs;
+import args;
+import datetime;
+import module_prewarm;
+import phorm_build;   // tree_program: the tree's conphorm per platform
+
+// What a leg runs. A selection (--only) names a leg, one of its aliases, or `full` /
+// `targeted` for every leg of that kind.
+enum LegKind : u8 { Full, Targeted }
+
+// ---- read-only after setup: every worker reads these, none writes them -------
+// The leg table, as parallel arrays rather than an array of structs: a worker
+// closure cannot capture an Array for WRITING (capture is by value and Array<T>
+// has a copy constructor, so writes would land in the closure's own copy), and
+// globals sidestep capture entirely. Reads of shared globals are safe; the
+// per-leg RESULTS below are written through pointers for the same reason.
+string[] g_name;     // the leg's name, which --only selects and the report prints
+string[] g_alias;    // the other names the gates have selected it by, comma-separated, or ""
+// The leg's artifact stem. The Windows gate's verifier and allocator sweeps grep every
+// trace\test_release_*.log, and the Linux gate's every gate_linux_*.log: a leg writing
+// anywhere else would leave those sweeps with nothing to read, which does not fail -- it
+// reports "clean across all configs", a false pass.
+string[] g_slug;
+string[] g_config;   // configs/*.conf, or "" for a leg that runs without one
+string[] g_opt;      // "-O2" or ""
+string[] g_tag;      // Catch2 filter, or "" for the whole suite
+string[] g_envk;     // extra env var names, comma-separated, or ""
+string[] g_envv;     // matching values, comma-separated, or ""
+int[]    g_warm;     // WARM_*: how the leg treats the module cache, below
+LegKind[] g_kind;
+// A long full leg runs as `g_shards` legs under one name (--only selects them together), shard
+// `g_shard` selecting its part of the suite by g_tag (SHARD_FILTERS). 1 and 0 for an unsharded leg.
+int[]    g_shard;
+int[]    g_shards;
+// The x86-64 level the leg's host must have (3, or 4 for a leg whose JIT runs AVX-512 code): on a
+// lower host the leg is skipped, and says so (host_level).
+int[]    g_host_level;
+// A WARM leg's cold twin: the leg runs after every cold leg, loading the pmods its twin compiled
+// (the twin's own epoch stamp as PHORM_RECOMPILE_SINCE), so a module built at its target is also
+// read back from its pmod. -1 for any other leg.
+int[]    g_cold_of;
+
+// THE PRE-WARM. A verified leg trusts only pmods newer than its recompile epoch, which is
+// its own start unless told otherwise, so each of the seven verified full-suite legs
+// would compile every module it imports cold, under the verifier. Instead the driver writes
+// one epoch stamp, compiles every module the tests import once per module set under the
+// verifier (phorm, whose pmods conphorm shares: setCompilerHashExecutable), and hands
+// every leg the stamp as PHORM_RECOMPILE_SINCE, so the legs load those pmods.
+//
+// A module SET is one pmod fingerprint: `jit` and `track-allocs` are RuntimeOnly, so `jit`
+// loads the pmods `nojit` pre-warms, and `legacy-jit-o0` those of `legacy-o0`; neither is
+// pre-warmed itself. The test snippets each case compiles are not pmods; the legs still
+// verify them.
+//
+// OPT-IN (--prewarm), because it saves CPU and not wall. Measured on one binary, all
+// 14 legs: with it, 17.3 s of pre-warm + 84.1 s of legs (494 s
+// summed); without, 97.8 s of legs (548 s summed). The legs load the pre-warmed pmods
+// (jit-o2's library recompiles 77 -> 5), but without it the seven legs already compile
+// their modules in parallel, and the pre-warm moves that work up front in series. A leg's
+// wall is its own cases. On a second machine the stage went 134.9 s -> 140.5 s.
+const int WARM_SHARED   = 1;   // loads pmods newer than the driver's epoch stamp
+const int WARM_PREWARM  = 2;   // WARM_SHARED, and its module set is pre-warmed
+
+string g_conphorm = "";
+string g_phorm    = "";   // the phorm beside g_conphorm: the pre-warm compiler
+string g_epoch    = "";   // the epoch stamp, written before the pre-warm
+string g_trace    = "";   // where every artifact goes: <trace>/<stem><slug>.{xml,log}
+// Artifact stem, so a SECOND gate can use this driver without writing over the
+// first one's evidence. `test_release_` is what the Windows gate reads back and
+// what its verifier sweep greps, so it stays the default; the Windows ASan gate passes
+// `test_asan_` because its own sweep greps that and because an ASan finding landing
+// in a release-named log would be attributed to the wrong gate -- or overwritten by
+// whichever ran last, which is the failure mode that loses an intermittent bug.
+// The Linux gate passes `gate_linux_`.
+string g_stem     = "test_release_";
+string g_modules  = "";
+string g_tests    = "";   // --tests: the filter every FULL leg runs instead of the suite
+int    g_threads   = 2;        // PHORM_PARALLEL_THREADS handed to each child
+// PHORM_WATCHDOG_MS for each leg (--watchdog-ms), or 0 for none. Handed to the legs and not
+// set in this driver's environment: the watchdog is petted from conphorm's per-case hook
+// and from nothing else, so in a plain phorm process (this one) it is a kill at N ms.
+int    g_watchdog_ms = 0;
+// Above 180 s: every gate pays the cold regex/unicode #run tables, and JIT -O2 legs can reach
+// 164-178 s, so a 180 s kill would land on healthy legs mid-run. Lower it once those tables stop
+// being built at compile time.
+int    g_timeout_ms = 360000;
+
+function add_leg(LegKind kind, string name, string alias, string slug, string config, string opt,
+                 string tag, string envk, string envv, int warm) -> void {
+    push(g_kind, kind);
+    push(g_name, name);
+    push(g_alias, alias);
+    push(g_slug, slug);
+    push(g_config, config);
+    push(g_opt, opt);
+    push(g_tag, tag);
+    push(g_envk, envk);
+    push(g_envv, envv);
+    push(g_warm, warm);
+    push(g_shard, 0);
+    push(g_shards, 1);
+    push(g_host_level, 3);
+    push(g_cold_of, -1);
+}
+
+// How a sharded leg divides the suite: by FILE, since the vendored Catch2 (2.13) has no
+// --shard-count; under -# each case carries its file's tag. test_loop_vectorize.cpp is about half
+// an -O2 leg on its own (98 s of jit-o2's 217 s on the HP), so it is one shard and every other file
+// the second, which a new test file therefore joins. `~[.]` in both: naming a tag, or negating
+// one, selects the hidden cases too, and a full leg runs none.
+const char*<2> SHARD_FILTERS = ["[#test_loop_vectorize]~[.]", "~[#test_loop_vectorize]~[.]"];
+
+// A full leg run as one leg per SHARD_FILTERS entry, so the stage's wall is not one long leg's.
+// The first shard pre-warms the leg's module set and the others load it.
+function add_sharded_leg(string name, string alias, string slug, string config, string opt) -> void {
+    const int shards = int(len(SHARD_FILTERS));
+    for 0..shards : k {
+        add_leg(LegKind::Full, name, alias, `{slug}_{k + 1}of{shards}`, config, opt,
+                SHARD_FILTERS[k], "", "", k == 0 ? WARM_PREWARM : WARM_SHARED);
+        const size_t last = len(g_shard) - 1;
+        g_shard[last] = k;
+        g_shards[last] = shards;
+    }
+}
+
+// jit-o2 at x86-64-v4 with `bits`-bit vectors: a sharded leg under
+// configs/v4-<bits>-jit-o2.conf whose JIT runs AVX-512 code, so it needs a v4 host.
+function add_v4_leg(int bits) -> void {
+    const size_t first = len(g_name);
+    add_sharded_leg(`v4-{bits}-jit-o2`, `v4-{bits},v4`, `v4_{bits}_jit_o2`, `configs/v4-{bits}-jit-o2.conf`, "-O2");
+    for first..len(g_name) : i { g_host_level[i] = 4; }
+}
+
+// A warm twin for every v4 leg, appended after every other leg: the same cases under the same
+// config, loading the pmods its cold twin compiled. Selected with it (the twin's name and aliases).
+function add_warm_twins() -> void {
+    const size_t n = len(g_name);
+    for 0..n : i {
+        if (g_host_level[i] < 4) { continue; }
+        add_leg(LegKind::Full, g_name[i] + string("-warm"), g_name[i] + string(",") + g_alias[i],
+                g_slug[i] + string("_warm"), g_config[i], g_opt[i], g_tag[i], "", "", WARM_SHARED);
+        const size_t last = len(g_name) - 1;
+        g_shard[last] = g_shard[i];
+        g_shards[last] = g_shards[i];
+        g_host_level[last] = g_host_level[i];
+        g_cold_of[last] = int(i);
+    }
+}
+
+// The epoch stamp a cold leg writes before it starts, which its warm twin hands its children.
+function cold_epoch(int i) -> string {
+    return join(g_trace, g_stem + g_slug[i] + string(".epoch"));
+}
+
+// Whether leg `i` has a warm twin, so writes its epoch stamp.
+function has_warm_twin(int i) -> bool {
+    for 0..len(g_cold_of) : k { if (g_cold_of[k] == i) { return true; } }
+    return false;
+}
+
+// This host's x86-64 level, as the compiler beside conphorm detects it (`--flag dump-cpu=1`:
+// "x86-64 level: vN"), or -1 when it cannot say.
+function host_level() -> int {
+    string[] argv = [g_phorm, string("--flag"), string("dump-cpu=1")];
+    ProcResult<ProcessResult> r = run(&argv, RunOpts());
+    if (r.tag != Result<string, ProcessResult>::ok) { return -1; }
+    string out = bytes_to_string(&r.ok.stdout);
+    const int lv = int_after(out, "x86-64 level: v");
+    return lv;
+}
+
+// The leg as the report names it: its name, and its shard when it has one.
+function leg_label(int i) -> string {
+    if (g_shards[i] <= 1) return g_name[i];
+    return `{g_name[i]} [{g_shard[i] + 1}/{g_shards[i]}]`;
+}
+
+// THE LEGS.
+//
+// THE FULL-SUITE LEGS COME FIRST, deliberately. Work items are claimed by
+// an atomic counter in ascending order, so the expensive legs (~50s, 1281 cases
+// each) are picked up while every worker is idle and the targeted legs
+// (1-25 cases each) fill the tail. Ordered the other way, a worker could still be
+// starting a 50s leg after the others had finished.
+//
+// The aliases are the names the Windows gate (o2, framefull, legacy, legacy-jit) and the
+// Linux gate (jito2, framed, legacyjit, looprotate, ...) selected legs by before this table
+// was theirs, so a remembered command line still selects the same leg.
+function build_legs() -> void {
+    add_leg(LegKind::Full, "nojit",         "",                     "nojit",        "configs/nojit.conf",         "",    "", "", "", WARM_PREWARM);
+    add_leg(LegKind::Full, "jit",           "",                     "jit",          "configs/jit.conf",           "",    "", "", "", WARM_SHARED);
+    // The two -O2 legs are the longest (about 220 s of cases each on the HP, the others 120-170 s),
+    // so each runs as two shards and the stage's wall is not theirs.
+    add_sharded_leg("jit-o2", "o2,jito2", "jit_o2", "configs/jit-o2.conf", "-O2");
+    add_leg(LegKind::Full, "noinline",      "",                     "noinline",     "configs/noinline.conf",      "",    "", "", "", WARM_PREWARM);
+    // omit-fp is opt-aware: -O1/-O2 default to FRAMELESS, so jit-o2 covers frame-pointer
+    // omission and this leg forces the other frame model: FRAMED at -O2, which no other leg
+    // reaches (-O0 is framed but unoptimized). Live on Linux too: framed codegen at -O2 and
+    // the framed arm of the .eh_frame writer are not Windows-specific, only the SEH unwinder.
+    add_sharded_leg("framed-jit-o2", "framefull,framed", "framefull_o2", "configs/framed-jit-o2.conf", "-O2");
+    // Every call through the dispatch table: direct-or-table is decided at emit time, after the
+    // callers' allocation, so the table path's scratch and the masks counting it run only here.
+    add_sharded_leg("ndc-jit-o2", "ndc,nodirectcall", "ndc_o2", "configs/ndc-jit-o2.conf", "-O2");
+    // ssa-regalloc is a ModuleOutput flag, so the legacy pmods are keyed apart from the SSA
+    // ones; these two legs are also where the linear-scan allocator runs the whole suite.
+    add_leg(LegKind::Full, "legacy-o0",     "legacy",               "legacy",       "configs/legacy-o0.conf",     "",    "", "", "", WARM_PREWARM);
+    add_leg(LegKind::Full, "legacy-jit-o0", "legacy-jit,legacyjit", "legacy_jit",   "configs/legacy-jit-o0.conf", "",    "", "", "", WARM_SHARED);
+    // x86-64-v4 at both vector widths, on a host that runs it (beast); skipped elsewhere.
+    add_v4_leg(256);
+    add_v4_leg(512);
+
+    // The targeted legs carry no config file (so leg_opts runs them interpreted, jit=0);
+    // each forces one knob and selects the
+    // `[.]`-hidden cases that assert against it. A knob read once into a static can only be
+    // observed this way: a process that read the other value first keeps it.
+    targeted("loop-rotate",     "looprotate", "", "PHORM_LOOP_ROTATE", "1");
+    targeted("actor-stack-off", "stackoff",   "", "PHORM_ACTOR_STACK_CHECK", "0");
+    // No env var: a JIT-off run always publishes a trampoline dispatch table, so
+    // conphorm's default engine IS the trampoline path. This leg is separate only
+    // because its cases are hidden and nothing else selects them. Its tag is not its name.
+    add_leg(LegKind::Targeted, "trampoline", "tramparity,trampoline-arity", "trampoline_arity", "", "",
+            "[trampoline-arity]", "", "", WARM_SHARED);
+    // -O2 because both passes need loop rotation. loop-delete's counts also need full-unroll
+    // OFF: a constant-trip loop is otherwise unrolled away, taking the structure they inspect.
+    targeted("loop-delete-on",  "loopdelon",   "-O2", "PHORM_LOOP_DELETE,PHORM_FULL_UNROLL", "1,0");
+    targeted("loop-delete-off", "loopdeloff",  "-O2", "PHORM_LOOP_DELETE,PHORM_FULL_UNROLL", "0,0");
+    targeted("full-unroll-on",  "unrollon",    "-O2", "PHORM_FULL_UNROLL", "1");
+    targeted("full-unroll-off", "unrolloff",   "-O2", "PHORM_FULL_UNROLL", "0");
+    // The if-conversion slot ahead of the early jump threading, off by default: its shapes
+    // are only reachable with the flag latched on in the process.
+    targeted("ifconv-early",    "ifconvearly", "-O2", "PHORM_IFCONV_BEFORE_THREAD", "1");
+    // The scalar loops' register shapes, which the default vectorized build never reaches, and
+    // the [vec-differential] cases' scalar half: every other leg runs them vectorized, this one
+    // scalar, each against the result the case records.
+    add_leg(LegKind::Targeted, "loop-vectorize-off", "loopvecoff", "loop_vectorize_off", "", "-O2",
+            "[loop-vectorize-off],[vec-differential]", "PHORM_LOOP_VECTORIZE", "0", WARM_SHARED);
+    // FP sums reassociated per lane (opt-in): the sums it widens, interleave groups read flat,
+    // the gathers that feed a sum.
+    targeted("fp-reassociate-on",           "", "-O2", "PHORM_FP_REASSOCIATE", "1");
+    // Store-to-load forwarding off, so the vectorizer sees the reloads it reuses.
+    targeted("skip-store-to-load-on",       "", "-O2", "PHORM_SKIP_STORE_TO_LOAD", "1");
+    // Load CSE off: the pinned-seat colouring case's shape survives only without it.
+    targeted("skip-load-cse-on",            "", "-O2", "PHORM_SKIP_LOAD_CSE", "1");
+    // No preemption check anywhere, the program's own actor code included.
+    targeted("actor-module-charging-off",   "", "-O2", "PHORM_ACTOR_MODULE_CHARGING", "0");
+    // A frame buffer's lanes keep their values with slot promotion off.
+    targeted("licm-promote-slots-off",      "", "-O2", "PHORM_LICM_PROMOTE_SLOTS", "0");
+    // A carried reduction's exit tree computes the same bits without the lane repack.
+    targeted("slp-lane-repack-off",         "", "-O2", "PHORM_SLP_LANE_REPACK", "0");
+    // A select's global-load arm not if-converted, so a constant's load would show.
+    targeted("ifconv-global-loads-off",     "", "-O2", "PHORM_IFCONV_GLOBAL_LOADS", "0");
+    // Without per-callee clobber masks the spill-around-IDIV wrap is what keeps the values.
+    targeted("ipa-clobber-off",             "", "",    "PHORM_IPA_CLOBBER", "0");
+    // Nothing hoisted, so a loop rebuilds an invariant's bits in its body.
+    targeted("licm-hoist-budget-zero",      "", "-O2", "PHORM_LICM_HOIST_GPR_BUDGET,PHORM_LICM_HOIST_XMM_BUDGET", "0,0");
+    // Every branched-over arm merged in the straight line.
+    targeted("loop-vectorize-arm-skip-zero","", "-O2", "PHORM_LOOP_VECTORIZE_ARM_SKIP", "0");
+    // Last, so they run after every cold leg has written its pmods (main's second phase).
+    add_warm_twins();
+}
+
+// A targeted leg whose tag is its own name and whose artifact stem is that name with '_'.
+function targeted(string name, string alias, string opt, string envk, string envv) -> void {
+    string slug = name;
+    for 0..len(slug) : k { if (data(slug)[k] == '-') { data(slug)[k] = '_'; } }
+    add_leg(LegKind::Targeted, name, alias, slug, "", opt, `[{name}]`, envk, envv, WARM_SHARED);
+}
+
+// Whether `want` selects leg `i`: its name, an alias, or its kind's group name.
+function selects(int i, string_view want) -> bool {
+    if (g_name[i] == want) { return true; }
+    if (want == "full") { return g_kind[i] == LegKind::Full; }
+    if (want == "targeted") { return g_kind[i] == LegKind::Targeted; }
+    if (len(g_alias[i]) == 0) { return false; }
+    for split(g_alias[i], ',') : a { if (a == want) { return true; } }
+    return false;
+}
+
+// Where leg `i` writes its artifacts. One definition each, because the worker writes
+// them and the gate reads them back, and two spellings of the same path is a bug
+// that surfaces only as "no XML at ..." -- or, for the log, as a verifier sweep that
+// silently finds nothing.
+function leg_xml(int i) -> string {
+    return join(g_trace, g_stem + g_slug[i] + string(".xml"));
+}
+
+function leg_log(int i) -> string {
+    return join(g_trace, g_stem + g_slug[i] + string(".log"));
+}
+
+// What leg `i` runs: its own tag, or, for a full leg under --tests, that filter.
+function leg_filter(int i) -> string {
+    if (g_kind[i] == LegKind::Full) {
+        // A shard's own filter, unless --tests narrows the leg (it then runs whole, as shard 1).
+        if (g_shards[i] > 1 && len(g_tests) == 0) { return g_tag[i]; }
+        return g_tests;
+    }
+    return g_tag[i];
+}
+
+// What a worker hands back. INTS ONLY, deliberately: these are written through a
+// pointer into a shared array, which a string cannot be. The human-readable reason
+// for a failure is recovered from the XML after the join by leg_failure_detail.
+struct LegOutcome {
+    int  ended;      // LEG_RAN, LEG_NOT_STARTED or LEG_KILLED_AT_CAP
+    int  exit_code;
+    int  failures;
+    int  cases;      // successful CASES per the XML; 0 is a failure, see run_leg
+};
+
+// How a leg's process ended. A leg killed at the timeout cap leaves a truncated XML
+// exactly as a crash does, and reporting it as "CRASHED mid-run" in the case it was
+// running would read as that case hanging.
+const int LEG_RAN = 0;
+const int LEG_NOT_STARTED = 1;
+const int LEG_KILLED_AT_CAP = 2;
+
+// The integer that follows `needle` in `body`, or -1. Used for Catch2's
+// OverallResultsCases counts.
+function int_after(string_view body, string_view needle) -> int {
+    size_t at = find(body, needle, size_t(0));
+    if (at == NPOS) { return -1; }
+    size_t s = at + len(needle);
+    size_t e = s;
+    while (e < len(body) && charAt(body, e) >= '0' && charAt(body, e) <= '9') { ++e; }
+    if (e == s) { return -1; }
+    int v = 0;
+    if (!parse_int(subview(body, s, e - s), &v)) { return -1; }
+    return v;
+}
+
+// Leg `i`'s child environment, for the leg itself and for its pre-warm compile, which must
+// see the same configuration to build the pmods the leg will look for.
+function leg_opts(int i) -> RunOpts {
+    RunOpts o = RunOpts();   // both streams captured
+    // The child inherits this driver's environment and these entries override it
+    // (`env_replace = false`; process_env_inherit_selftest holds it). Each entry
+    // states part of the leg's configuration:
+    //   PHORM_MODULES_PATH      -- without it `umap` is not a TYPE, so `umap<K,V>`
+    //                              parses as a COMPARISON and tests fail to PARSE.
+    //   PHORM_PARALLEL_THREADS  -- the whole point: a small pool per child so N
+    //                              children do not ask for N x hw/2 threads.
+    //   PHORM_CONFIG            -- the leg's configuration, when it has one.
+    //   PHORM_ISA=v3            -- a leg needing only a v3 host runs v3 code: isa=auto is the
+    //                              host's level, so on a v4 host (beast) it would duplicate the
+    //                              v4 legs and leave v3 ungated there. Below a config file's own
+    //                              isa= (the v4 legs'), and not over a PHORM_ISA the driver's
+    //                              shell set.
+    //   the temp directory      -- process::push_temp_env, under the platform's names.
+    // Note what is NOT here: PHORM_OMIT_FP and the knobs of OTHER legs. A leg's knobs live
+    // only in its own child's list, never in this driver's environment, so a leg cannot
+    // inherit another leg's flag. A PHORM_* set in the shell that launched this driver DOES
+    // reach every leg (below its config file).
+    string[] keys = ["PHORM_MODULES_PATH", "PHORM_PARALLEL_THREADS"];
+    string[] vals = [g_modules, to_string(g_threads)];
+    if (len(g_config[i]) > 0) {
+        push(keys, string("PHORM_CONFIG"));
+        push(vals, join(cwd(), g_config[i]));
+    } else {
+        // A targeted leg has no config file to name its engine, so it is named here: the
+        // interpreter, which these legs were written against (the trampoline leg needs it).
+        push(keys, string("PHORM_JIT"));
+        push(vals, string("0"));
+    }
+    if (g_host_level[i] == 3 && len(getenv_or("PHORM_ISA", "")) == 0) {
+        push(keys, string("PHORM_ISA"));
+        push(vals, string("v3"));
+    }
+    if (len(g_envk[i]) > 0) {
+        string_view[] ek = split(g_envk[i], ',');
+        string_view[] ev = split(g_envv[i], ',');
+        for 0..len(ek) : k {
+            push(keys, string(ek[k]));
+            push(vals, string(ev[k]));
+        }
+    }
+    //   PHORM_RECOMPILE_SINCE   -- the shared epoch (see WARM_*), so a verified leg loads the
+    //                              pre-warmed pmods. Ignored by a leg with no verifier set.
+    //                              A warm twin with no shared epoch (no --prewarm, none from the
+    //                              gate's environment) takes its cold twin's own stamp, so it
+    //                              loads what that leg compiled rather than compiling it again.
+    if (len(g_epoch) > 0) {   // empty without --prewarm: each leg's epoch is its own start
+        push(keys, string("PHORM_RECOMPILE_SINCE"));
+        push(vals, g_epoch);
+    } else if (g_cold_of[i] >= 0 && len(getenv_or("PHORM_RECOMPILE_SINCE", "")) == 0) {
+        push(keys, string("PHORM_RECOMPILE_SINCE"));
+        push(vals, cold_epoch(g_cold_of[i]));
+    }
+    if (g_watchdog_ms > 0) {
+        push(keys, string("PHORM_WATCHDOG_MS"));
+        push(vals, to_string(g_watchdog_ms));
+    }
+    o.env_keys = keys;
+    o.env_vals = vals;
+    push_temp_env(&o);
+    o.timeout_ms = g_timeout_ms;
+    return o;
+}
+
+// Run one leg to completion. Returns what the XML and the exit code together say,
+// because neither alone is enough: a crashed leg can leave a green-looking partial
+// XML, and a leg that fails an assertion still exits non-zero.
+function run_leg(int i, string xml_path) -> LegOutcome {
+    LegOutcome res;
+    string[] argv = [g_conphorm];
+    if (len(g_opt[i]) > 0) { push(argv, g_opt[i]); }
+    string filter = leg_filter(i);
+    if (len(filter) > 0) { push(argv, filter); }
+    push(argv, string("-r"));
+    push(argv, string("xml"));
+    push(argv, string("-o"));
+    push(argv, xml_path);
+    // Per-case durationInSeconds in the XML: what a slow leg spends its time on.
+    push(argv, string("-d"));
+    push(argv, string("yes"));
+    // A shard's filter names test files: Catch2 2.x tags each case with its file under -#.
+    if (g_shards[i] > 1 && len(g_tests) == 0) { push(argv, string("-#")); }
+
+    RunOpts o = leg_opts(i);
+    i64 t = timer_start();
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        // run() kills the child and returns an error both when it cannot start it and
+        // when the cap expires; the elapsed time is what tells the two apart.
+        res.ended = LEG_NOT_STARTED;
+        if (int(timer_elapsed_ms(t)) >= g_timeout_ms) { res.ended = LEG_KILLED_AT_CAP; }
+        res.exit_code = -1;   // reported as a failure; leg_failure_detail says why
+        res.failures = 1;
+        // The log is written on this path too: the alert scan and the verifier sweep
+        // read it, and a leg that wrote none would hand them the PREVIOUS run's log.
+        must(write_text(leg_log(i), string("run_conphorm: the leg's process did not finish: ")
+                               + r.error + string("\n")));
+        return res;
+    }
+    res.ended = LEG_RAN;
+    res.exit_code = r.ok.exit_code;
+
+    // The child's output goes to the leg's log file, which is NOT optional
+    // bookkeeping: the gates' verifier sweeps grep every leg log for [VERIFY] findings,
+    // and a sweep with no logs to read prints "clean across all configs" -- a false pass
+    // rather than an error.
+    must(write_text(leg_log(i), bytes_to_string(&r.ok.stdout) + bytes_to_string(&r.ok.stderr)));
+
+    // Catch2's XML is the authority on counts; the exit code is the authority on
+    // whether the process finished. A missing XML with a zero exit code would be a
+    // silent pass, so an unreadable file counts as a failure.
+    FsResult<string> xml = read_text(xml_path);
+    if (xml.tag != Result<string, string>::ok) {
+        res.failures = 1;
+        return res;
+    }
+    string body = xml.ok;
+    if (contains(body, "success=\"false\"")) { res.failures = 1; }
+
+    // A leg that ran NOTHING must not read as a pass. Catch2 exits 0 when a filter
+    // matches no test, so a mistyped tag or a case that stopped being selected would
+    // otherwise be invisible -- the per-leg report prints the case count for
+    // exactly this reason.
+    res.cases = int_after(body, "OverallResultsCases successes=\"");
+    if (res.cases <= 0) { res.failures = 1; }
+    return res;
+}
+
+// Walk back from a `success="false"` to the enclosing `<TestCase name="...">` and
+// return that name. Catch2 nests sections, so the nearest PRECEDING TestCase is the
+// one that failed.
+function case_tag() -> string { return "<TestCase name=\""; }
+
+// The name of the `<TestCase>` element starting at `tagPos`. One extractor, because
+// the two searches below differ only in WHICH tag they pick.
+function case_name_at(string_view body, size_t tagPos) -> string {
+    if (tagPos == NPOS) { return "(unnamed case)"; }
+    size_t s = tagPos + len(case_tag());
+    size_t e = find(body, "\"", s);
+    if (e == NPOS) { return "(unnamed case)"; }
+    return xml_text(subview(body, s, e - s));
+}
+
+function first_failing_name(string_view body, size_t at) -> string {
+    size_t best = NPOS;
+    size_t pos = find(body, case_tag(), size_t(0));
+    while (pos != NPOS && pos < at) {
+        best = pos;
+        pos = find(body, case_tag(), pos + size_t(1));
+    }
+    return case_name_at(body, best);
+}
+
+// The LAST case the process opened. On a crash that is the one it was executing: a
+// killed process never writes the closing element, so the final opening tag is the
+// only record of where it got to.
+function last_started_case(string_view body) -> string {
+    size_t best = NPOS;
+    size_t pos = find(body, case_tag(), size_t(0));
+    while (pos != NPOS) {
+        best = pos;
+        pos = find(body, case_tag(), pos + size_t(1));
+    }
+    return case_name_at(body, best);
+}
+
+// ---- Catch2's XML, read for a failing case -------------------------------------------------
+// Only the elements a failure report needs, by scanning: the reporter's output is regular
+// (no CDATA, attributes in double quotes, text escaped as the five predefined entities).
+
+// The five predefined entities, and the character each stands for, position for position.
+const string[] XML_ENTITIES = ["lt", "gt", "amp", "quot", "apos"];
+const char* XML_ENTITY_CHARS = "<>&\"'";
+
+// XML text with its entities decoded and its whitespace runs collapsed to one space.
+function xml_text(string_view raw) -> string {
+    string out;
+    size_t i = 0;
+    bool space = false;
+    while (i < len(raw)) {
+        char c = charAt(raw, i);
+        if (c == '&') {
+            size_t semi = find(raw, ";", i);
+            if (semi != NPOS && semi - i <= 6) {
+                string_view ent = subview(raw, i + 1, semi - i - 1);
+                char d = 0;
+                for 0..len(XML_ENTITIES) : k { if (ent == XML_ENTITIES[k]) { d = XML_ENTITY_CHARS[k]; } }
+                if (d != 0) {
+                    if (space && len(out) > 0) { push_back(&out, ' '); }
+                    space = false;
+                    push_back(&out, d);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            space = true;
+        } else {
+            if (space && len(out) > 0) { push_back(&out, ' '); }
+            space = false;
+            push_back(&out, c);
+        }
+        ++i;
+    }
+    return out;
+}
+
+// The value of attribute `name` in the start tag that begins at `at`, or "".
+function attr_at(string_view body, size_t at, string_view name) -> string {
+    size_t close = find(body, ">", at);
+    if (close == NPOS) { return ""; }
+    string_view tag = subview(body, at, close - at);
+    string key = string(" ") + string(name) + string("=\"");
+    size_t k = find(tag, key, size_t(0));
+    if (k == NPOS) { return ""; }
+    size_t s = k + len(key);
+    size_t e = find(tag, "\"", s);
+    if (e == NPOS) { return ""; }
+    return xml_text(subview(tag, s, e - s));
+}
+
+// The text of the first `<elem>` element at or after `from` and before `to`, or "".
+function child_text(string_view body, size_t from, size_t to, string_view elem) -> string {
+    string open = string("<") + string(elem) + string(">");
+    size_t s = find(body, open, from);
+    if (s == NPOS || s >= to) { return ""; }
+    s += len(open);
+    size_t e = find(body, string("</") + string(elem) + string(">"), s);
+    if (e == NPOS || e > to) { return ""; }
+    return xml_text(subview(body, s, e - s));
+}
+
+// Every `<elem>...</elem>` text inside [from, to), printed one per line under `label`.
+// StdOut / StdErr are kept line by line, the rest collapsed into one.
+function print_children(string_view body, size_t from, size_t to, string_view elem, string_view label,
+                        bool by_line) -> void {
+    string open = string("<") + string(elem);
+    string close = string("</") + string(elem) + string(">");
+    size_t pos = find(body, open, from);
+    while (pos != NPOS && pos < to) {
+        size_t gt = find(body, ">", pos);
+        size_t end = find(body, close, pos);
+        if (gt == NPOS || end == NPOS || end > to) { return; }
+        string_view inner = subview(body, gt + 1, end - gt - 1);
+        if (by_line) {
+            for split(inner, '\n') : ln {
+                string t = xml_text(ln);
+                if (len(t) > 0) { print(`        {label}: {t}`); }
+            }
+        } else {
+            string t = xml_text(inner);
+            if (len(t) > 0) { print(`        {label}: {t}`); }
+        }
+        pos = find(body, open, end + len(close));
+    }
+}
+
+// Every failing case of a complete report: where it is, each failed assertion with its
+// expansion, and what the case said (INFO, WARN, FAIL and exception text, its own stdout
+// and stderr). The assertion is the point: a bare test name says a thing broke, the expanded
+// expression says what the values actually were, which for a test that encodes its diagnosis
+// into a return value is the whole answer without a reproduction. Catch2 captures a case's
+// own output into the report rather than the console log, so a diagnostic the test PRINTS
+// to explain itself is invisible unless it is pulled out here.
+function print_failed_cases(string_view body) -> void {
+    size_t pos = find(body, case_tag(), size_t(0));
+    while (pos != NPOS) {
+        size_t next = find(body, case_tag(), pos + size_t(1));
+        size_t end = next == NPOS ? len(body) : next;
+        size_t verdict = find(body, "<OverallResult success=\"false\"", pos);
+        if (verdict != NPOS && verdict < end) {
+            print(`      FAILED: {case_name_at(body, pos)}`);
+            string file = attr_at(body, pos, "filename");
+            if (len(file) > 0) { print(`        at {file}:{attr_at(body, pos, "line")}`); }
+            size_t e = find(body, "<Expression success=\"false\"", pos);
+            while (e != NPOS && e < end) {
+                size_t eend = find(body, "</Expression>", e);
+                if (eend == NPOS || eend > end) { break; }
+                print(`        {attr_at(body, e, "type")}( {child_text(body, e, eend, "Original")} )`);
+                print(`          expanded: {child_text(body, e, eend, "Expanded")}`);
+                string efile = attr_at(body, e, "filename");
+                if (len(efile) > 0) { print(`          at {efile}:{attr_at(body, e, "line")}`); }
+                e = find(body, "<Expression success=\"false\"", eend);
+            }
+            print_children(body, pos, end, "Info", "INFO", false);
+            print_children(body, pos, end, "Warning", "WARN", false);
+            print_children(body, pos, end, "Failure", "FAILURE", false);
+            print_children(body, pos, end, "Exception", "EXCEPTION", false);
+            print_children(body, pos, end, "FatalErrorCondition", "FATAL", false);
+            print_children(body, pos, end, "StdOut", "stdout", true);
+            print_children(body, pos, end, "StdErr", "stderr", true);
+        }
+        pos = next;
+    }
+}
+
+// Archive a failing leg's evidence under <trace>/failed/<leg>-<stamp>.{xml,log,why}. The
+// per-leg paths are FIXED, so the next gate run overwrites them, and for an intermittent
+// failure that destroys the only evidence there was. Reports what was ACTUALLY saved: a
+// crash before any output leaves no files, and claiming to have archived them sends the
+// next reader hunting for nothing. Failing legs only, so a green run writes nothing.
+function archive_leg_evidence(int i, string why) -> void {
+    string dir = join(g_trace, "failed");
+    must(mkdir(dir));
+    // The slug, not the name: the shards of a leg share a name, and two failing in one second
+    // would write over each other's evidence.
+    string base = join(dir, g_slug[i] + string("-") + format(to_local(now()), "%Y%m%d-%H%M%S"));
+    string saved = "";
+    FsResult<bool> x = copy(leg_xml(i), base + string(".xml"));
+    if (x.tag == Result<string, bool>::ok) { saved += "xml"; }
+    FsResult<bool> l = copy(leg_log(i), base + string(".log"));
+    if (l.tag == Result<string, bool>::ok) { saved += len(saved) > 0 ? ",log" : "log"; }
+    FsResult<bool> w = write_text(base + string(".why"), why + string("\n"));
+    if (w.tag == Result<string, bool>::ok) { saved += len(saved) > 0 ? ",why" : "why"; }
+    if (len(saved) > 0) {
+        print(`      evidence archived: {base}.{{{saved}}}`);
+    } else {
+        print(`      (could not archive evidence for {leg_label(i)} under {dir})`);
+    }
+}
+
+// Allocator alerts, which the pass/fail count cannot see: a leaked or double-freed
+// block leaves every assertion green, so without this nothing in the report mentions
+// it. Runs for PASSING legs too -- that is the whole case (a green leg can strand a
+// 64 KB coroutine stack).
+//
+// Prints the LINES, not just a count -- a bare number says something happened
+// without saying what.
+function report_alerts(int i) -> void {
+    FsResult<string> log = read_text(leg_log(i));
+    if (log.tag != Result<string, string>::ok) { return; }
+    string[] hits;
+    string_view[] lines = split(log.ok, '\n');
+    for 0..len(lines) : k {
+        string_view ln = trim(lines[k]);   // also drops the CR of a CRLF line
+        if (contains(ln, "[LEAK]") || contains(ln, "[TRACK_ALLOCS]")) {
+            push(hits, string(ln));
+        }
+    }
+    if (len(hits) == 0) { return; }
+    print(`        allocator alerts: {len(hits)} (see {leg_log(i)})`);
+    // First ten: a leg leaking in a loop would otherwise bury every other leg's line.
+    size_t shown = len(hits);
+    if (shown > 10) { shown = 10; }
+    for 0..shown : k { print(`          {hits[k]}`); }
+}
+
+// Why leg `i` is being reported as failed. Read from the file after the join rather
+// than carried out of the worker.
+//
+// THE EXIT CODE DECIDES WHICH QUESTION TO ASK. A leg that DIED (legRc != 0) leaves a
+// TRUNCATED xml, and a truncated xml can still contain an earlier `success="false"` --
+// Catch2 records one for a deliberately failing expression inside a test that passes
+// overall -- so reporting the first such entry would blame a case that completed
+// successfully long before the crash. When the
+// process died the only thing the xml knows is which case was OPEN, so report that
+// plus the code, and say it crashed rather than implying an assertion failed.
+function leg_failure_detail(int i, int legRc, int ended) -> string {
+    if (ended == LEG_NOT_STARTED) {
+        return string("did not start or did not finish -- see ") + leg_log(i);
+    }
+    string path = leg_xml(i);
+    FsResult<string> xml = read_text(path);
+    if (xml.tag != Result<string, string>::ok) {
+        return string("no XML at ") + path;
+    }
+    string body = xml.ok;
+    if (ended == LEG_KILLED_AT_CAP) {
+        // Each finished case closes with one <OverallResult>: the count says how far the
+        // leg got, which is what separates a slow leg from a hung case.
+        size_t done = 0;
+        size_t pos = find(body, "<OverallResult success=", size_t(0));
+        while (pos != NPOS) {
+            ++done;
+            pos = find(body, "<OverallResult success=", pos + size_t(1));
+        }
+        return `KILLED at the {g_timeout_ms / 1000} s cap, not a crash: {done} cases finished, `
+             + `'{last_started_case(body)}' running`;
+    }
+    // A NONZERO rc IS NOT A DEATH BY ITSELF: Catch2 exits with its failure count, so a
+    // leg with two failed assertions exits 2 and writes a COMPLETE report. Calling that a
+    // crash named whichever case happened to be last in the file. The closing tag is what
+    // separates the two.
+    bool complete = find(body, "</Catch>", size_t(0)) != NPOS;
+    if (legRc != 0 && !complete) {
+        return `died (rc={legRc}) inside '{last_started_case(body)}'`;
+    }
+    // A CASE's own verdict, not the first failing expression: those can sit inside a
+    // case that passed overall.
+    size_t at = find(body, "<OverallResult success=\"false\"", size_t(0));
+    if (at == NPOS && legRc != 0) {
+        return `exited rc={legRc} with a complete report and no failing case -- see {path}`;
+    }
+    if (at == NPOS) {
+        // rc was 0 and nothing failed, so the verdict came from the case COUNT being
+        // zero -- a filter that matched nothing, which Catch2 exits 0 for.
+        return string("no cases ran (a filter that selects nothing) -- see ") + path;
+    }
+    return first_failing_name(body, at);
+}
+
+// The failing cases' detail, for a leg whose report is complete. A truncated one has
+// only the case that was open, which leg_failure_detail already names.
+function report_failed_cases(int i) -> void {
+    FsResult<string> xml = read_text(leg_xml(i));
+    if (xml.tag != Result<string, string>::ok) { return; }
+    if (find(xml.ok, "</Catch>", size_t(0)) == NPOS) { return; }
+    print_failed_cases(xml.ok);
+}
+
+// Where leg `i`'s pre-warm writes its output. Stem-prefixed like the legs' logs, so the
+// gates' verifier sweeps read a finding made here too.
+function prewarm_log(int i) -> string {
+    return join(g_trace, g_stem + string("prewarm_") + g_slug[i] + string(".log"));
+}
+
+// Compile (not run) `script` under leg `i`'s configuration. Returns the exit code, -1 when
+// the process did not finish.
+function run_prewarm(int i, string script) -> int {
+    string[] argv = [g_phorm];
+    if (len(g_opt[i]) > 0) { push(argv, g_opt[i]); }
+    push(argv, string("--norun"));
+    push(argv, script);
+    ProcResult<ProcessResult> r = run(&argv, leg_opts(i));
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        must(write_text(prewarm_log(i), string("run_conphorm: the pre-warm did not finish: ") + r.error + string("\n")));
+        return -1;
+    }
+    must(write_text(prewarm_log(i), bytes_to_string(&r.ok.stdout) + bytes_to_string(&r.ok.stderr)));
+    return r.ok.exit_code;
+}
+
+// The WARM_PREWARM leg whose module set leg `i` loads: itself, or for a leg that shares
+// one (`jit` loads nojit's, `legacy-jit-o0` legacy-o0's: the same pmod fingerprint), the
+// full leg with its opt level and a config differing only in RuntimeOnly flags. -1 if none.
+function prewarm_source(int i) -> int {
+    if (g_warm[i] == WARM_PREWARM) { return i; }
+    if (g_shard[i] > 0) { return leg_named(g_name[i]); }   // its first shard
+    if (g_name[i] == "jit") { return leg_named("nojit"); }
+    if (g_name[i] == "legacy-jit-o0") { return leg_named("legacy-o0"); }
+    return -1;
+}
+
+function leg_named(string_view name) -> int {
+    for 0..len(g_name) : i { if (g_name[i] == name) { return int(i); } }
+    return -1;
+}
+
+// Write the epoch stamp, then pre-warm the module set of every selected leg that has one,
+// at once. A pre-warm that fails leaves its modules to the legs, which compile them as
+// before; the run goes on, but says so.
+function prewarm_modules(int workers, const bool[] selected) -> bool {
+    // write_text truncates an existing file, which is what moves its mtime to now.
+    g_epoch = join(g_trace, g_stem + string("epoch"));
+    FsResult<bool> stamped = write_text(g_epoch, "");
+    if (stamped.tag != Result<string, bool>::ok) {
+        print(`run_conphorm: cannot write the recompile epoch {g_epoch}: {stamped.error}`);
+        return false;
+    }
+    string script = prewarm_program_for_dir(join(cwd(), "conphorm"), ".cpp",
+                                            join(g_trace, g_stem + string("prewarm.phorm")));
+    if (len(script) == 0) {
+        print("run_conphorm: cannot list conphorm/ for the pre-warm's imports");
+        return false;
+    }
+
+    bool[] want;
+    resize(want, len(g_name));
+    for 0..len(g_name) : i {
+        if (!selected[i]) { continue; }
+        int src = prewarm_source(int(i));
+        if (src >= 0) { want[size_t(src)] = true; }
+    }
+    int[] warm;
+    for 0..len(want) : i { if (want[i]) { push(warm, int(i)); } }
+    int nw = int(len(warm));
+    if (nw == 0) { return true; }
+    int[] rc;  resize(rc, size_t(nw));
+    int* rc_p = &rc[0];
+    int* warm_p = &warm[0];
+    i64 t0 = timer_start();
+    parallel(nw, workers, closure(i64 wi) -> void {
+        int k = int(wi);
+        *(rc_p +@ k) = run_prewarm(*(warm_p +@ k), script);
+    });
+    string names = "";
+    for 0..nw : k {
+        if (k > 0) { names += ", "; }
+        names += g_name[warm[k]];
+        if (rc[k] != 0) {
+            print(`  pmod pre-warm FAILED for {g_name[warm[k]]} (rc {rc[k]}) -- see {prewarm_log(warm[k])}`);
+        }
+    }
+    print(`  pmod pre-warm ({names}): {int(timer_elapsed_ms(t0))} ms`);
+    return true;
+}
+
+// The executable suffix of this platform's binaries.
+function exe_suffix() -> string {
+    #if (PLATFORM == "Windows")
+    return ".exe";
+    #else
+    return "";
+    #endif
+}
+
+function print_legs() -> void {
+    for 0..int(len(g_name)) : i {
+        string kind = g_kind[i] == LegKind::Full ? string("full    ") : string("targeted");
+        string alias = len(g_alias[i]) > 0 ? `  (also {g_alias[i]})` : string("");
+        string what = len(g_config[i]) > 0 ? g_config[i] : g_tag[i];
+        if (len(g_envk[i]) > 0) { what += ` {g_envk[i]}={g_envv[i]}`; }
+        print(`  {kind} {leg_label(i)}{alias}: {g_opt[i]} {what}`);
+    }
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = [
+        repeatable(str_opt("only", 0,
+            "run only this leg (a name, an alias, `full` or `targeted`); repeat for several (default: every leg)")),
+        with_default(str_opt("tests", 0,
+            "a Catch2 filter each selected FULL leg runs instead of the whole suite; a filter selecting nothing fails"), ""),
+        with_default(int_opt("workers", 0,
+            "concurrent legs (default 7; 1 runs them one at a time)"), "7"),
+        with_default(int_opt("threads", 0,
+            "PHORM_PARALLEL_THREADS handed to each leg (default 2)"), "2"),
+        with_default(str_opt("conphorm", 0,
+            "conphorm to run (default: the cwd tree's, x64/Release on Windows, its Linux build elsewhere)"), ""),
+        with_default(str_opt("trace", 0,
+            "directory for every artifact (default trace under the cwd)"), ""),
+        with_default(str_opt("stem", 0,
+            "trace artifact prefix (default test_release_)"), "test_release_"),
+        with_default(int_opt("timeout-ms", 0, "per-leg timeout"), "0"),
+        with_default(int_opt("watchdog-ms", 0,
+            "PHORM_WATCHDOG_MS for each leg: conphorm's hang watchdog, which aborts a wedged leg (default: none)"), "0"),
+        flag("prewarm", 0,
+            "pre-warm each verified module set once and share the epoch: less CPU, not less wall (see THE PRE-WARM)"),
+        flag("list", 0, "print the leg table and exit")
+    ];
+    ArgsResult<ArgResult> pa = parse_args_strict(args_view(argc, argv), specs);
+    if (pa.tag != Result<string, ArgResult>::ok) {
+        print(`run_conphorm: {pa.error}`);
+        print(format_usage("run_conphorm", specs));
+        return 2;
+    }
+    ArgResult opts = pa.ok;
+    build_legs();
+    int n = int(len(g_name));
+    if (get_flag(&opts, "list")) {
+        print_legs();
+        return 0;
+    }
+
+    // THE SELECTION. A name that selects no leg is an ERROR: ignored, `--only banana` would
+    // run nothing and pass.
+    bool[] selected;
+    resize(selected, size_t(n));
+    bool[] named;   // selected by its name or an alias, not by default or a group
+    resize(named, size_t(n));
+    string_view[] only = get_all(&opts, "only");
+    for 0..n : i { selected[i] = len(only) == 0; }
+    for only : want {
+        bool any = false;
+        for 0..n : i {
+            if (selects(i, want)) {
+                selected[i] = true;
+                any = true;
+                if (want != "full" && want != "targeted") { named[i] = true; }
+            }
+        }
+        if (!any) {
+            print(`run_conphorm: --only {want} names no leg; the legs are:`);
+            print_legs();
+            return 2;
+        }
+    }
+    g_tests = get_str_or(&opts, "tests", "");
+    // Under --tests a sharded leg runs whole, as its first shard alone: a filter selects a few
+    // cases, a shard of those can select none, and a leg that runs no case fails.
+    int[] legs;
+    for 0..n : i {
+        if (selected[i] && (len(g_tests) == 0 || g_shard[i] == 0)) { push(legs, i); }
+    }
+    int m = int(len(legs));
+
+    int workers = get_int_or(&opts, "workers", 7);
+    if (workers < 1) { workers = 1; }
+    g_threads = get_int_or(&opts, "threads", g_threads);
+    if (g_threads < 1) { g_threads = 1; }
+    int tmo = get_int_or(&opts, "timeout-ms", 0);
+    if (tmo > 0) { g_timeout_ms = tmo; }
+    g_watchdog_ms = get_int_or(&opts, "watchdog-ms", 0);
+
+    g_stem = get_str_or(&opts, "stem", "test_release_");
+    if (len(g_stem) == 0) { g_stem = "test_release_"; }
+    g_trace = get_str_or(&opts, "trace", "");
+    if (len(g_trace) == 0) { g_trace = join(cwd(), "trace"); }
+    must(mkdir(g_trace));
+    g_conphorm = get_str_or(&opts, "conphorm", "");
+    // ABSOLUTE: a relative path is resolved by the CHILD, not by us, and the
+    // failure then surfaces as "cannot spawn" with no hint as to which path failed.
+    if (len(g_conphorm) == 0) {
+        g_conphorm = tree_program(cwd(), "conphorm");
+    }
+    const bool prewarm = get_flag(&opts, "prewarm");
+    // conphorm keys its pmods by this executable, so it is the one that has to build them.
+    g_phorm = join(parent(g_conphorm), string("phorm") + exe_suffix());
+    if (prewarm && !exists(g_phorm)) {
+        print(`run_conphorm: no {g_phorm} beside {g_conphorm} to pre-warm the modules with`);
+        return 2;
+    }
+    // getenv_or, not `string(getenv(...))`: the char* ctor calls strlen, so an
+    // UNSET variable segfaults inside string@char* rather than yielding "".
+    g_modules = getenv_or("PHORM_MODULES_PATH", "");
+    if (len(g_modules) == 0) {
+        print("run_conphorm: PHORM_MODULES_PATH is not set");
+        return 2;
+    }
+
+    // THE HOST. A leg whose JIT runs code above this host's x86-64 level (the v4 legs on a v3
+    // host) cannot run here: it is SKIPPED, with a line saying so and the count in the verdict,
+    // never reported as a pass. Asked for by name it is an error instead, as `--only banana` is.
+    int skipped = 0;
+    bool needsLevel = false;
+    for 0..m : k { if (g_host_level[legs[k]] > 3) { needsLevel = true; } }
+    if (needsLevel) {
+        const int hl = host_level();
+        if (hl < 0) {
+            print(`run_conphorm: {g_phorm} --flag dump-cpu=1 did not say this host's x86-64 level`);
+            return 2;
+        }
+        int[] kept;
+        for 0..m : k {
+            const int i = legs[k];
+            if (g_host_level[i] <= hl) { push(kept, i); continue; }
+            if (named[i]) {
+                print(`run_conphorm: --only selects {leg_label(i)}, which needs an x86-64-v{g_host_level[i]} host; this one is v{hl}`);
+                return 2;
+            }
+            print(`  [skip] {leg_label(i)}: needs an x86-64-v{g_host_level[i]} host, this one is v{hl}`);
+            selected[i] = false;
+            ++skipped;
+        }
+        legs = kept;
+        m = int(len(legs));
+    }
+    // The warm twins run in a second phase, after every cold leg (the table lists them last).
+    int m1 = 0;
+    for 0..m : k { if (g_cold_of[legs[k]] < 0) { ++m1; } }
+
+    // Results are written THROUGH POINTERS. A closure captures by value, and
+    // Array<T> has a copy constructor, so writing into a captured array would
+    // update the closure's private copy and the caller would read zeroes. Same
+    // pattern as scripts/monte_carlo_pi.phorm's disjoint worker writes.
+    int[] rc;       resize(rc, size_t(m));
+    int[] fails;    resize(fails, size_t(m));
+    int[] wall;     resize(wall, size_t(m));
+    int[] cases;    resize(cases, size_t(m));
+    int[] ended;    resize(ended, size_t(m));
+    int* rc_p = &rc[0];
+    int* fails_p = &fails[0];
+    int* wall_p = &wall[0];
+    int* cases_p = &cases[0];
+    int* ended_p = &ended[0];
+    int* legs_p = &legs[0];
+
+    print(`=== conphorm legs: {m} legs, {workers} workers x {g_threads} compile threads ===`);
+    if (prewarm && !prewarm_modules(workers, selected)) { return 2; }
+
+    i64 t0 = timer_start();
+    // Phase 0 the cold legs, legs[0, m1); phase 1 the warm twins, legs[m1, m).
+    for 0..2 : phase {
+        const int from = phase == 0 ? 0 : m1;
+        const int count = phase == 0 ? m1 : m - m1;
+        if (count == 0) { continue; }
+        parallel(count, workers, closure(i64 wi) -> void {
+            int k = from + int(wi);
+            int i = *(legs_p +@ k);
+            // Before it starts: the stamp its warm twin loads this leg's pmods by.
+            if (has_warm_twin(i)) { must(write_text(cold_epoch(i), "")); }
+            i64 t = timer_start();
+            LegOutcome r = run_leg(i, leg_xml(i));
+            *(wall_p +@ k) = int(timer_elapsed_ms(t));
+            *(rc_p +@ k) = r.exit_code;
+            *(fails_p +@ k) = r.failures;
+            *(cases_p +@ k) = r.cases;
+            *(ended_p +@ k) = r.ended;
+        });
+    }
+    int total_ms = int(timer_elapsed_ms(t0));
+
+    // REPORTED AFTER THE JOIN, from this thread, in leg order. Printing from inside
+    // the workers would tear lines apart: `print` is not atomic across threads.
+    // Ordering by leg index also makes two runs diffable, which
+    // interleaved completion order never is. The cost is no progress output during
+    // the run -- acceptable at ~75s, and the alternative was output that could not be
+    // trusted to be whole.
+    int failed = 0;
+    int summed = 0;
+    for 0..m : k {
+        int i = legs[k];
+        summed += wall[k];
+        bool bad = fails[k] > 0 || rc[k] != 0;
+        if (bad) { ++failed; }
+        string verdict = "ok";
+        if (bad) { verdict = "FAIL"; }
+        // The failing case name is recovered HERE rather than carried out of the
+        // worker: a string cannot be written through a pointer into a shared array
+        // the way the ints above are, and re-reading one XML per failing leg is
+        // cheaper than the machinery to hand a string across the join.
+        string detail = "";
+        if (bad) { detail = leg_failure_detail(i, rc[k], ended[k]); }
+        print(`  [{verdict}] {leg_label(i)}  {cases[k]} cases  {wall[k]}ms  rc={rc[k]}  {detail}`);
+        if (bad) { report_failed_cases(i); }
+        // Under the leg's own line, and NOT gated on `bad`: an allocator alert is
+        // exactly what a green leg hides.
+        report_alerts(i);
+        // AFTER the lines above, so the archive path is printed under the leg it
+        // belongs to.
+        if (bad) { archive_leg_evidence(i, detail); }
+    }
+    print("");
+    // TENTHS: these are integers, and `summed / total` truncates the one number the
+    // line exists to report.
+    int sp10 = 0;
+    if (total_ms > 0) { sp10 = (summed * 10) / total_ms; }
+    print(`conphorm: {failed} failed of {m} legs` + (skipped > 0 ? ` ({skipped} skipped: this host's level)` : string("")));
+    print(`  wall {total_ms} ms, summed per-leg {summed} ms, speedup {sp10 / 10}.{sp10 % 10}x`);
+    // The machine-readable verdict, with its denominator, and the legs this host could not run.
+    string verdict = failed == 0 && m > 0 ? string("PASS") : string("FAIL");
+    print(`GATE-RESULT: conphorm verdict={verdict} attempted={m} failed={failed} skipped={skipped}`);
+    if (failed > 0 || m == 0) { return 1; }
+    return 0;
+}

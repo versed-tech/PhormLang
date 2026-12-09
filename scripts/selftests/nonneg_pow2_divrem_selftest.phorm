@@ -1,0 +1,130 @@
+// Self-test: signed division and remainder by a power of two. For a value that is never
+// negative they are a shift and a mask; for one that can be, the quotient rounds toward zero
+// and the remainder takes the dividend's sign, which a bare shift or mask gets wrong (-5 % 8
+// is -5, not 3; -5 / 4 is -1, not -2). The compiler drops the rounding where it can prove
+// the value non-negative AT THE WIDTH OF THE OPERATION, so each case here is one side of
+// that proof: counters from zero, counters from a negative start, a counter stepping down
+// to zero and one stepping past it, a parameter, and the case that looks non-negative and
+// is not: a 64-bit counter read as an int past 2^31.
+// Expected values come from divisions done by repeated subtraction.
+import testkit;
+
+#noinline function mod_counter(int n) -> i64 {
+    i64 s = 0;
+    for 0..n : i { s += i64(i % 8); }
+    return s;
+}
+#noinline function div_counter(int n) -> i64 {
+    i64 s = 0;
+    for 0..n : i { s += i64(i / 4); }
+    return s;
+}
+#noinline function mod_counter64(i64 n) -> i64 {
+    i64 s = 0;
+    for 0..n : i { s += i % 16; }
+    return s;
+}
+#noinline function mod_from(int lo, int hi) -> i64 {
+    i64 s = 0;
+    for (int i = lo; i < hi; ++i) { s += i64(i % 8); }
+    return s;
+}
+#noinline function div_from(int lo, int hi) -> i64 {
+    i64 s = 0;
+    for (int i = lo; i < hi; ++i) { s += i64(i / 4); }
+    return s;
+}
+#noinline function mod_down(int from, int to) -> i64 {
+    i64 s = 0;
+    for (int i = from; i >= to; --i) { s += i64(i % 4); }
+    return s;
+}
+#noinline function mod_any(int x) -> int { return x % 8; }
+#noinline function div_any(int x) -> int { return x / 8; }
+// The index of a ring: a remainder used as an address.
+#noinline function ring_sum(const int* ring, int n) -> i64 {
+    i64 s = 0;
+    for 0..n : i { s += ring[i % 16]; }
+    return s;
+}
+// A 64-bit counter, non-negative throughout, whose int reading is negative past 2^31.
+#noinline function narrowed_mod(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for from..to : i { const int v = int(i); s += i64(v % 8); }
+    return s;
+}
+#noinline function narrowed_mod_lit() -> i64 {
+    i64 s = 0;
+    for i64(2147483644)..i64(2147483652) : i { const int v = int(i); s += i64(v % 8); }
+    return s;
+}
+#noinline function narrowed_div(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for from..to : i { const int v = int(i); s += i64(v / 4); }
+    return s;
+}
+
+// x / d and x % d for d > 0, by subtraction: toward zero, the remainder with x's sign.
+function slow_div(i64 x, i64 d) -> i64 {
+    i64 a = x < 0 ? -x : x;
+    i64 q = 0;
+    while (a >= d) { a -= d; ++q; }
+    return x < 0 ? -q : q;
+}
+function slow_mod(i64 x, i64 d) -> i64 { return x - slow_div(x, d) * d; }
+
+function main() -> int {
+    int fails = 0;
+
+    i64 want = 0;
+    for 0..53 : i { want += slow_mod(i, 8); }
+    fails += eq_i64("a counter from zero, % 8", mod_counter(53), want);
+    want = 0;
+    for 0..53 : i { want += slow_div(i, 4); }
+    fails += eq_i64("a counter from zero, / 4", div_counter(53), want);
+    want = 0;
+    for 0..70 : i { want += slow_mod(i, 16); }
+    fails += eq_i64("a 64-bit counter from zero, % 16", mod_counter64(70), want);
+    fails += eq_i64("no trips", mod_counter(0) + div_counter(0) + mod_counter64(0), 0);
+
+    want = 0;
+    for (i64 i = -29; i < 31; ++i) { want += slow_mod(i, 8); }
+    fails += eq_i64("a counter from a negative start, % 8", mod_from(-29, 31), want);
+    want = 0;
+    for (i64 i = -29; i < 31; ++i) { want += slow_div(i, 4); }
+    fails += eq_i64("a counter from a negative start, / 4", div_from(-29, 31), want);
+    want = 0;
+    for (i64 i = 0; i < 31; ++i) { want += slow_mod(i, 8); }
+    fails += eq_i64("the same function from zero", mod_from(0, 31), want);
+
+    want = 0;
+    for (i64 i = 21; i >= 0; --i) { want += slow_mod(i, 4); }
+    fails += eq_i64("a counter stepping down to zero, % 4", mod_down(21, 0), want);
+    want = 0;
+    for (i64 i = 21; i >= -9; --i) { want += slow_mod(i, 4); }
+    fails += eq_i64("a counter stepping down past zero, % 4", mod_down(21, -9), want);
+
+    int wrong = 0;
+    for (int x = -40; x <= 40; ++x) {
+        if (mod_any(x) != int(slow_mod(x, 8))) { ++wrong; }
+        if (div_any(x) != int(slow_div(x, 8))) { ++wrong; }
+    }
+    fails += eq_i("a parameter of either sign, % 8 and / 8", wrong, 0);
+    fails += eq_i("the least int % 8", mod_any(-2147483647 - 1), 0);
+    fails += eq_i("the least int / 8", div_any(-2147483647 - 1), -268435456);
+
+    int<16> ring;
+    for 0..16 : i { ring[i] = int(i) * 7 + 1; }
+    want = 0;
+    for 0..100 : i { want += slow_mod(i, 16) * 7 + 1; }
+    fails += eq_i64("a ring indexed by a counter's remainder", ring_sum(&ring[0], 100), want);
+
+    // As ints: 2147483644..2147483647, then -2147483648..-2147483645.
+    // % 8: 4 5 6 7, then 0 -7 -6 -5.
+    fails += eq_i64("an int read of a 64-bit counter across 2^31, % 8", narrowed_mod(2147483644, 2147483652), 4);
+    fails += eq_i64("the same with literal bounds", narrowed_mod_lit(), 4);
+    // / 4: 536870911 four times, then -536870912 and -536870911 three times.
+    fails += eq_i64("an int read of a 64-bit counter across 2^31, / 4", narrowed_div(2147483644, 2147483652),
+                    536870911 * 4 - 536870912 - 536870911 * 3);
+    return fails;
+}

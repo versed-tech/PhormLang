@@ -1,0 +1,44 @@
+// gen_opengl.phorm -- bindgen driver for the checked-in GL header.
+//
+// Invoke from the repo root:
+//   phorm scripts/bindgen/gen_opengl.phorm              # write the shipped modules
+//   phorm scripts/bindgen/gen_opengl.phorm --out trace  # write elsewhere, to diff first
+//
+// Writes scripts/modules/gl_bindings.phorm and gl_load.phorm.
+//
+// The options live in the `bindgen_specs` module, shared with the gate that
+// checks these files are current. Change generation THERE, then re-run this and
+// commit the result, or generated_bindings_selftest will fail.
+
+import bindgen_specs;
+import bindgen;
+import result;
+import string;
+import array;
+import args;
+import optional;
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(&specs, str_opt("out", 'o',
+        "write generated files into this directory instead of scripts/modules"));
+
+    ArgsResult<ArgResult> pr = parse_args_strict(args_view(argc, argv), specs);
+    if (pr.tag == ArgsResult<ArgResult>::error) {
+        print(`{pr.error}`);
+        print(format_help("gen_opengl", specs));
+        return 2;
+    }
+
+    BindgenOptions opts = gl_bindgen_options();
+    opts = redirect_output(opts, get_str_or(&pr.ok, "out", ""));
+
+    Result<string, bool> r = generate_bindings(opts);
+    if (r.tag == Result<string, bool>::error) {
+        print(`bindgen failed: {r.error}`);
+        return 1;
+    }
+    print(`wrote {opts.output}`);
+    print(`wrote {opts.loader_output}`);
+    return 0;
+}

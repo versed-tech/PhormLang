@@ -1,0 +1,98 @@
+// Self-test: extern FFI + overflow-arg calling convention. Covers
+// `#from "<dll>" { extern function ... }` calls (ucrtbase strlen/strcmp/strncmp/
+// sqrt/pow, msvcrt variadic _snprintf) and Phorm functions with 5-8 stack-overflow
+// args (int/double/mixed, in loops, nested, call-result-as-arg,
+// and which specific overflow slot is returned).
+import testkit;
+
+// The Win32 CRT (ucrtbase/msvcrt) does not exist on Linux; name the platform's
+// C/math library per OS. The Phorm-visible names (incl. `_snprintf`) stay the
+// same so the test body below is platform-agnostic.
+#if (PLATFORM == "Windows")
+#from "ucrtbase" {
+    extern function strlen(char* s) -> size_t;
+    extern function strcmp(char* a, char* b) -> int;
+    extern function strncmp(char* a, char* b, size_t n) -> int;
+    extern function sqrt(double x) -> double;
+    extern function pow(double base, double exp) -> double;
+}
+#from "msvcrt" {
+    extern function _snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int;
+}
+#else
+#from "libc.so.6" {
+    extern function strlen(char* s) -> size_t;
+    extern function strcmp(char* a, char* b) -> int;
+    extern function strncmp(char* a, char* b, size_t n) -> int;
+    extern function snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf;
+}
+#from "libm.so.6" {
+    extern function sqrt(double x) -> double;
+    extern function pow(double base, double exp) -> double;
+}
+#endif
+
+function add5(int a, int b, int c, int d, int e) -> int { return a + b + c + d + e; }
+function add6(int a, int b, int c, int d, int e, int f) -> int { return a + b + c + d + e + f; }
+function add7(int a, int b, int c, int d, int e, int f, int g) -> int { return a + b + c + d + e + f + g; }
+function add8(int a, int b, int c, int d, int e, int f, int g, int h) -> int { return a + b + c + d + e + f + g + h; }
+function compute(int a, int b, int c, int d, size_t e) -> int { return a + b + c + d + int(e); }
+function sum5(int a, int b, int c, int d, int e) -> int { return a + b + c + d + e; }
+function pickFifth(int a, int b, int c, int d, int e) -> int { return e; }
+function pickSixth(int a, int b, int c, int d, int e, int f) -> int { return f; }
+function lastTwo(int a, int b, int c, int d, int e, int f, int g, int h) -> int { return g * 10 + h; }
+function identity(int x) -> int { return x; }
+function addDoubles(double a, double b, double c, double d, double e) -> int { return int(a + b + c + d + e); }
+function mixed5(int a, double b, int c, double d, int e) -> int { return a + int(b) + c + int(d) + e; }
+function mixed6(int a, double b, int c, double d, int e, double f) -> int { return a + int(b) + c + int(d) + e + int(f); }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- basic extern calls (register-only) ---
+    fails += eq_i("extern strlen", int(strlen("hello")), 5);
+    fails += ok("extern strcmp", strcmp("abc", "abc") == 0 && strcmp("abc", "def") < 0 && strcmp("def", "abc") > 0);
+    fails += ok("extern strncmp", strncmp("hello", "help", 3) == 0 && strncmp("hello", "help", 4) != 0);
+    char<64> buf;
+    fails += eq_i("extern _snprintf (variadic)", _snprintf(char*(&buf), 64, "%d", 42), 2);
+
+    // --- overflow int args (5-8) ---
+    fails += eq_i("5 int args", add5(1, 2, 3, 4, 5), 15);
+    fails += eq_i("6 int args", add6(1, 2, 3, 4, 5, 6), 21);
+    fails += eq_i("7 int args", add7(1, 2, 3, 4, 5, 6, 7), 28);
+    fails += eq_i("8 int args", add8(1, 2, 3, 4, 5, 6, 7, 8), 36);
+
+    // --- overflow args in loops (alignment-pad leak regression) ---
+    int t5 = 0; int i5 = 0;
+    while (i5 < 1000) { t5 += add5(1, 2, 3, 4, 5); ++i5; }
+    fails += eq_i("5 args in loop", t5, 15000);
+    int t6 = 0; int i6 = 0;
+    while (i6 < 1000) { t6 += add6(1, 2, 3, 4, 5, 6); ++i6; }
+    fails += eq_i("6 args in loop", t6, 21000);
+
+    // --- mixed / negative / return-slot ---
+    fails += eq_i("mixed int and size_t", compute(10, 20, 30, 40, 50), 150);
+    fails += eq_i("5 args with negatives", sum5(100, -20, 30, -40, 50), 120);
+    fails += eq_i("5th arg is return value", pickFifth(1, 2, 3, 4, 42), 42);
+    fails += eq_i("6th arg is return value", pickSixth(1, 2, 3, 4, 5, 99), 99);
+    fails += eq_i("7th and 8th arg values", lastTwo(0, 0, 0, 0, 0, 0, 7, 8), 78);
+
+    // --- nested / call-result-as-overflow-arg ---
+    int nx = add5(1, 2, 3, 4, 5); int ny = add5(10, 20, 30, 40, 50);
+    fails += eq_i("nested 5-arg calls", add5(nx, ny, 0, 0, 0), 165);
+    fails += eq_i("call result as overflow arg", add5(1, 2, 3, 4, identity(100)), 110);
+
+    // --- extern double args (XMM) ---
+    fails += eq_i("extern sqrt", int(sqrt(25.0)), 5);
+    fails += eq_i("extern pow", int(pow(2.0, 10.0)), 1024);
+
+    // --- overflow double / mixed args ---
+    fails += eq_i("5 double args", addDoubles(1.0, 2.0, 3.0, 4.0, 5.0), 15);
+    int td = 0; int id = 0;
+    while (id < 1000) { td += addDoubles(1.0, 2.0, 3.0, 4.0, 5.0); ++id; }
+    fails += eq_i("5 doubles in loop", td, 15000);
+    fails += eq_i("mixed int/double 5 args", mixed5(1, 2.0, 3, 4.0, 5), 15);
+    fails += eq_i("mixed int/double 6 args", mixed6(1, 2.0, 3, 4.0, 5, 6.0), 21);
+
+    return fails;
+}

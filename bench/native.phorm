@@ -1,0 +1,758 @@
+// bench/native.phorm — local native codegen comparison driver.
+//
+// Goal: REAL runtime beside the static instruction-count columns. Uses the `process` module to (1) compile the C++ bench kernels +
+// the native harness (bench/kernels/cpp/harness.cpp) with each local compiler
+// into a self-contained binary, then (2) run it and collect its BENCHRESULT /
+// CHECKSUM lines (same format bench/harness.phorm emits).
+//
+// Separate-TU compile (each kernel .cpp is its own translation unit) keeps the
+// kernel codegen identical to a standalone compile and prevents the harness from folding the
+// hot calls. Local compilers: clang++ (LLVM), g++ (GCC, MinGW-w64 UCRT) and
+// cl.exe (MSVC). Each column is skipped if its compiler is absent, so a machine
+// without one still gets a table.
+//
+// gcc is worth its column rather than being redundant with clang: the two
+// disagree on real transforms. GCC eliminates the recursion in
+// `tre_horner` (a + m*f(n-1)) via its two-accumulator tail-recursion form,
+// where clang leaves the call standing.
+//
+// `--rounds N` triggers the hardened pipeline. Without it the driver just builds + does a
+// single unhardened sanity run for a checksum parity check.
+//
+// `--kernels a,b` restricts the run to those kernels on BOTH sides, so this is
+// also the tool for "how consistent is clang/msvc on kernel X" -- it drives all
+// three columns through the one shared measurement engine (pipeline's clock pin,
+// affinity pin, interleaved rounds, min-within-round, trimmed mean, CoV), which
+// is what makes the columns comparable at all. Do NOT hand-roll a separate
+// runner for a single compiler: it will not be pinned the same way and its
+// numbers will not line up with the table. Example:
+//
+//   phorm bench/native.phorm --rounds 30 --kernels strfind
+//   -> strfind  phorm 74842.7  clang 49845.8  msvc 74557.9
+//               CoV 0.363 / 0.285 / 0.297   clang:-33.4% WIN
+//
+// The two harnesses spell a few kernels differently (C++ `fib`/`matmul` vs
+// Phorm `fib_rec`/`matmul_naive`); see the --kernels help for the full list.
+
+import process;
+import string;
+import array;
+import optional;
+import umap;
+import oset;
+import fs;
+import args;       // strict CLI parsing (shared with bench/ab.phorm)
+import native_cc;  // cc_flags -- the ONE definition of the reference compilers
+import pipeline;
+import baseline;    // machine_id -- results are not portable across machines
+import results_db;  // --db: append this run to a SQLite results database
+
+// Repo root. Must be ABSOLUTE: the native compilers run with cwd=OUTDIR, so a
+// relative ROOT would not resolve the kernel source paths. By DEFAULT main
+// auto-derives it from argv[0] (= <ROOT>/bench/native.phorm), so just running
+// `phorm bench/native.phorm` from a worktree root benches THAT worktree -- no
+// `--root` needed, even for a feature-branch checkout. `--root <abs-path>` is an
+// optional override only for driving a worktree OTHER than the one this script
+// lives in; every source/exe path + the phorm.exe the driver spawns is built
+// from ROOT. It starts empty: when argv[0] is relative AND cwd() is unavailable
+// and no --root is given, main stops with an error.
+string ROOT = "";
+string OUTDIR = "";   // set in main from ROOT after the argv[0] derive (or --root) from ROOT in main after the argv[0] derive (or --root)
+
+// --rebuild: ignore the staleness stamps and recompile the twins regardless.
+// The escape hatch for anything the stamp key cannot see (see _stamp_text).
+bool FORCE_REBUILD = false;
+
+// --kernels filter: comma-separated kernel names, empty = all. Both harnesses
+// already accept a filter, just in different shapes -- harness.phorm reads a
+// single comma-separated argv[1], the C++ harness (kernels/cpp/harness.cpp)
+// matches one argv entry per name -- so run_cfg adapts per config. Isolating a
+// kernel matters for more than speed: the shared harness process runs every
+// kernel in sequence, so cross-kernel cache/predictor state is a real confound
+// when you are chasing one kernel's variance.
+string BENCH_KERNELS = "";
+
+// `_parent_dir` and `_derive_root_abs` both come from the imported `pipeline`
+// module (a per-script copy is how a tool ends up resolving the WRONG worktree).
+
+// The translation units: the harness + the header-free kernel files. This list
+// IS the staleness gate's dependency set (see _stamp_text) -- the twins include
+// only system headers, so nothing outside it can change what they compile to.
+function cpp_files() -> string[] {
+    string[] f;
+    string base = ROOT + "/bench/kernels/cpp/";
+    push(f, base + "harness.cpp");
+    push(f, base + "fib.cpp");
+    push(f, base + "recur.cpp");
+    push(f, base + "matmul.cpp");
+    push(f, base + "sha1_block.cpp");
+    push(f, base + "int_alu_mix.cpp");
+    push(f, base + "inline_leaves.cpp");
+    push(f, base + "call_overhead.cpp");
+    push(f, base + "callpress.cpp");
+    push(f, base + "callpress_norec.cpp");
+    push(f, base + "single_call.cpp");
+    push(f, base + "shuffle.cpp");
+    push(f, base + "nested.cpp");
+    push(f, base + "sort.cpp");
+    push(f, base + "hmap.cpp");
+    push(f, base + "hmap_u.cpp");
+    push(f, base + "strfind.cpp");
+    push(f, base + "strfind_invariant.cpp");
+    push(f, base + "array1d.cpp");
+    push(f, base + "loop_algebra.cpp");
+    push(f, base + "indirect_mem.cpp");
+    push(f, base + "byte_scan.cpp");
+    push(f, base + "mem_shapes.cpp");
+    push(f, base + "branch_shapes.cpp");
+    push(f, base + "bytes_peep.cpp");
+    push(f, base + "parse_lite.cpp");
+    push(f, base + "sort_adjacent.cpp");
+    push(f, base + "filter_compact.cpp");
+    push(f, base + "select_arith.cpp");
+    push(f, base + "polybench_lite.cpp");
+    push(f, base + "linalg_lite.cpp");
+    push(f, base + "vec_modes.cpp");
+    push(f, base + "matmul_arr.cpp");
+    push(f, base + "iv_shapes.cpp");
+    push(f, base + "mem_loops.cpp");
+    push(f, base + "spmv.cpp");
+    push(f, base + "band_solve.cpp");
+    push(f, base + "math_fn.cpp");
+    push(f, base + "call_shapes.cpp");
+    push(f, base + "int_idioms.cpp");
+    push(f, base + "parse_scan.cpp");
+    push(f, base + "sort_more.cpp");
+    push(f, base + "negative_controls.cpp");
+    return f;
+}
+
+function run_opts() -> RunOpts {
+    RunOpts o = RunOpts();
+    o.cwd = OUTDIR;               // objs + exe land here; trace/ is output-only
+    return o;
+}
+
+// STALENESS GATE. What a build system would do, done here because there isn't
+// one: native.phorm shells straight to the compilers, and a compiler has no
+// notion of "already up to date" -- `clang++ -O2 a.cpp b.cpp -o out.exe`
+// compiles and links what it was handed, every time.
+//
+// Worth ~3.5s per repeat run (the whole build phase drops from ~5s to ~0.43s),
+// modest against the measurement itself, so this is a convenience, NOT the thing
+// that makes the bench affordable.
+//
+// KEYED ON CONTENT, NOT MTIMES. A git checkout or a worktree switch rewrites
+// mtimes without changing a byte, and a repo worked in several worktrees at
+// once would make an mtime gate rebuild constantly and teach everyone to
+// ignore it. Hashing 16 small files costs single-digit ms.
+//
+// The file list is the COMPLETE dependency set: the twins include only system
+// headers, and the cross-TU wiring is hand-written `extern` declarations in
+// harness.cpp. There is no local header to chase, which is also the reason a
+// real build system would buy nothing here beyond what these few lines do.
+//
+// The compiler VERSION and the vectorize MODE are in the key too, because each
+// changes the binary without changing a source byte: a toolchain upgrade, and
+// --vectorize respectively.
+//
+// EVERY UNCERTAINTY REBUILDS -- unreadable twin, missing or unparsable stamp,
+// absent exe. The two errors are not symmetric: a rebuild you did not need is
+// an annoyance, while silently benching a stale binary is a false measurement,
+// which is the failure this bench exists to avoid.
+//
+// Deliberately human-readable, one line per input, so diffing two stamps answers
+// "why did it rebuild?" without instrumenting anything.
+function _stamp_text(string ver, bool vectorize) -> string {
+    string files = file_stamp_lines(cpp_files());
+    if (empty(files)) { return ""; }
+    string s;
+    s << "mode=" << (vectorize ? "vectorize" : "scalar") << "\n";
+    s << "compiler=" << ver << "\n";
+    s << files;
+    return s;
+}
+
+// Compile + link one binary. `style` is "clang", "gcc" or "msvc": it picks the
+// option syntax (-O2/-o vs MSVC /O2 /Fe:) AND the vectorizer-off spelling, which
+// is NOT shared between the two unix-style compilers -- gcc REJECTS clang's
+// `-fno-vectorize` outright ("unrecognized command-line option"), so a single
+// gcc_style bool cannot serve both.
+//
+// `vectorize` keeps the auto-vectorizer on (the -O2 default); otherwise it is
+// disabled for a scalar codegen-quality comparison against Phorm, whose own
+// vectorizers build_phorm turns off in the same mode.
+//
+// `ver` is this compiler's version line, part of the stamp key above. It is
+// passed in rather than probed here because the caller already has it, and each
+// probe is a process spawn.
+function compile(string name, string exe, string style, bool vectorize, string ver) -> bool {
+    string out = string("bench_") + name + ".exe";
+    string exe_path = OUTDIR + string("/") + out;
+    string stamp_path = OUTDIR + string("/") + name + ".stamp";
+    string want = _stamp_text(ver, vectorize);
+    if (!FORCE_REBUILD && stamp_current(exe_path, stamp_path, want)) {
+        print(`[native]   {name} up to date, skipped (--rebuild forces)`);
+        return true;
+    }
+    string[] argv;
+    push(argv, exe);
+    string[] files = cpp_files();
+    // Code-affecting flags come from bench/native_cc.phorm, the single
+    // definition shared with disasm.phorm and codegen_compare. Only the pieces
+    // that legitimately differ per tool -- sources, output naming -- stay here.
+    for cc_flags(style, vectorize) : cf { push(argv, cf); }
+    if (style != "msvc") {
+        for files : c { push(argv, c); }
+        push(argv, string("-o"));
+        push(argv, out);
+    } else {
+        for files : c { push(argv, c); }
+        push(argv, string("/Fe:") + out);
+    }
+    print(`[native] compiling {name} ({exe}) ...`);
+    ProcResult<ProcessResult> r = run(argv, run_opts());
+    if (r.tag == Result<string, ProcessResult>::error) {
+        print(`[native]   start failed: {r.error}`);
+        return false;
+    }
+    ProcessResult pr = r.ok;
+    if (pr.exit_code != 0) {
+        print(`[native]   {name} compile FAILED (exit {pr.exit_code}):`);
+        print(bytes_to_string(pr.stderr));
+        print(bytes_to_string(pr.stdout));
+        return false;
+    }
+    print(`[native]   {name} -> {OUTDIR}/{out}`);
+    // Only after a SUCCESSFUL build: a failed compile must not be recorded as
+    // current, or the next run would skip it and measure whatever exe survived.
+    if (!empty(want)) { must(write_text(stamp_path, want)); }
+    return true;
+}
+
+// Builds bench/harness.phorm ahead of time (`phorm --aot`) into OUTDIR/bench_phorm.exe,
+// the Phorm column's binary. Compiled once per bench run rather than once per round, so
+// a round measures the kernels and not a JIT compile of the whole harness. Always
+// rebuilt: its inputs are the compiler and every module the harness imports, which no
+// stamp here could key on, and a build costs under two seconds. Scalar mode turns off every
+// pass that manufactures vector code, as the C columns' flags do (cc_flags): a vectorized
+// Phorm column against scalar C measured the vectorizer, not the code.
+function build_phorm(bool vectorize) -> bool {
+    string out = OUTDIR + "/bench_phorm.exe";
+    string[] argv = [phorm_exe_of(ROOT), "-O2", "--aot"];
+    if (!vectorize) { for phorm_scalar_flags() : f { push(argv, f); } }
+    push(argv, _win(ROOT + "/bench/harness.phorm"));
+    push(argv, string("-o"));
+    push(argv, _win(out));
+    RunOpts o = run_opts();
+    // env_keys augments (does NOT replace) the inherited parent env -- so a
+    // codegen flag set in the driver's shell (e.g. PHORM_FULL_UNROLL=1)
+    // already reaches this compile; only MODULES_PATH is pinned.
+    o.env_keys = ["PHORM_MODULES_PATH"];
+    o.env_vals = [_win(ROOT + "/bench/kernels") + ";" + _win(ROOT + "/bench") + ";" + _win(ROOT + "/scripts/modules")];
+    print(`[native] building phorm (phorm --aot) ...`);
+    ProcResult<ProcessResult> r = run(argv, o);
+    if (r.tag == Result<string, ProcessResult>::error) {
+        print(`[native]   start failed: {r.error}`);
+        return false;
+    }
+    ProcessResult pr = r.ok;
+    if (pr.exit_code != 0) {
+        print(`[native]   phorm build FAILED (exit {pr.exit_code}):`);
+        print(bytes_to_string(pr.stderr));
+        print(bytes_to_string(pr.stdout));
+        return false;
+    }
+    print(`[native]   phorm -> {out}`);
+    return true;
+}
+
+// Does this mnemonic operate on a PACKED vector? Deliberately restricted to
+// arithmetic that only a vectorizer emits. `movdqu`/`movaps` are excluded --
+// the CRT uses them for plain 16-byte block copies -- and so is `pxor`, which
+// is the standard register-zeroing idiom in scalar code.
+function _is_packed_simd(string_view mn) -> bool {
+    string[] packed = ["paddb", "paddw", "paddd", "paddq",
+                       "psubb", "psubw", "psubd", "psubq",
+                       "pmullw", "pmulld", "pmuludq",
+                       "addps", "addpd", "subps", "subpd",
+                       "mulps", "mulpd", "divps", "divpd",
+                       "maxps", "maxpd", "minps", "minpd"];
+    for packed : p {
+        if (mn == p) { return true; }
+        // AVX spelling of the same operation.
+        if (len(mn) > 1 && mn[0] == 'v' && substr(mn, 1, len(mn) - 1) == p) { return true; }
+    }
+    return false;
+}
+
+// Which functions in `exe` contain packed-SIMD arithmetic? This is the GROUND
+// TRUTH behind the scalar-mode claim, and it exists because that claim is not
+// enforceable for MSVC by any flag.
+//
+// clang and gcc take a real switch (`-fno-vectorize` / `-fno-tree-vectorize`)
+// that holds whatever the source looks like. MSVC has none, so the bench passes
+// /DPHORM_NOVEC and depends on the kernel carrying `#pragma loop(no_vector)`.
+// That pragma annotates a LOOP in the source -- it cannot reach a loop the
+// compiler MANUFACTURES. Every kernel in recur.cpp is written as recursion and
+// has no loop to annotate, so MSVC builds one via tail-recursion elimination
+// and vectorizes it downstream of the pragma: `tre_walk` comes out as
+// `movdqu`+`paddd`, 16 ints per iteration, while phorm/clang/gcc run scalar.
+// Reported as a comparable column, that reads 5.5x "behind" on a kernel where
+// the real scalar reference is 2.7x away.
+// Reads the OBJECT files, not the linked exe: dumpbin renders an exe as bare
+// addresses (no symbol names), so there is nothing to attribute a packed
+// instruction TO. The objs still carry `?tre_walk@@YAXPEAHHH@Z (...)` headers.
+function packed_simd_functions(string obj) -> oset<string> {
+    oset<string> hits;
+    string[] argv = ["dumpbin", "/disasm:nobytes", "/nologo", obj];
+    ProcResult<ProcessResult> r = run(argv, run_opts());
+    if (r.tag == Result<string, ProcessResult>::error) {
+        // Say so. A silent empty result here is indistinguishable from "scalar
+        // mode held", which is the exact false reassurance this check exists to
+        // remove.
+        print(`[native]   scalar-mode check: dumpbin failed to start ({r.error}) -- msvc columns UNVERIFIED`);
+        return hits;
+    }
+    ProcessResult pr = r.ok;
+    if (pr.exit_code != 0) {
+        print(`[native]   scalar-mode check: dumpbin exit {pr.exit_code} on {obj} -- msvc columns UNVERIFIED`);
+        return hits;
+    }
+
+    string text = bytes_to_string(&pr.stdout);
+    string cur = "";
+    string_view[] lines = split(text, '\n');
+    for lines : ln {
+        // dumpbin heads each function with `<symbol> (<demangled>):`, then
+        // indents its instructions -- so an unindented line starts a function.
+        if (len(ln) > 0 && ln[0] != ' ' && find(ln, "):") != NPOS) {
+            cur = ln;
+            continue;
+        }
+        if (empty(cur)) { continue; }
+        // `  <addr>: <mnemonic> <operands>` -- take the token after the colon.
+        size_t c = find(ln, ": ");
+        if (c == NPOS) { continue; }
+        string_view rest = substr(ln, c + 2, len(ln) - (c + 2));
+        size_t sp = find(rest, " ");
+        string_view mn = (sp == NPOS) ? rest : substr(rest, 0, sp);
+        if (_is_packed_simd(mn)) { add(hits, cur); cur = ""; }
+    }
+    return hits;
+}
+
+// Run a built binary and echo its BENCHRESULT/CHECKSUM lines.
+function run_binary(string name) -> bool {
+    string[] argv;
+    push(argv, OUTDIR + string("/bench_") + name + ".exe");  // abs path: CreateProcess won't search cwd
+    ProcResult<ProcessResult> r = run(argv, run_opts());
+    if (r.tag == Result<string, ProcessResult>::error) {
+        print(`[native]   run failed: {r.error}`);
+        return false;
+    }
+    ProcessResult pr = r.ok;
+    print(`===== {name} =====`);
+    print(bytes_to_string(pr.stdout));
+    return pr.exit_code == 0;
+}
+
+// ============================================================================
+// Hardened pipeline
+// ============================================================================
+// Triggered by `--rounds N`. Clears pmods, builds natives, pins the CPU
+// clock, runs `rounds` interleaved rounds × {phorm, clang, msvc}, each
+// invocation affinity-pinned through pipeline's run_pinned_ex for stable
+// per-process timing, harvests `BENCHRESULT tag us` lines into an
+// in-memory tag→config→round-mins table, restores the clock, and prints
+// the two-level (within-round MIN ; across-round TRIMMED MEAN + CoV)
+// summary.
+
+// pmod dirs to clear at the top of a hardened run. Local-only specialisation
+// of pipeline.clear_pmods_in.
+function clear_pmods() -> void {
+    clear_pmods_in([
+        ROOT + "/scripts",
+        ROOT + "/bench",
+        ROOT + "/bench/kernels"
+    ]);
+}
+
+// One pinned invocation of a config's harness. Returns the WHOLE outcome --
+// stdout (the `BENCHRESULT <tag> <us>` and `CHECKSUM <tag> <val>` lines), the
+// exit code, and stderr.
+//
+// The exit code and stderr are kept because dropping them is how a config that
+// never ran reads as a config that ran and scored zero. `phorm.exe` prints a
+// COMPILE ERROR to stderr and exits non-zero; harvesting only stdout would turn
+// that into an empty result list, an empty row, and a `0` in the table -- while
+// the parity check below still says OK, because it skips a tag the phorm side
+// did not report. A broken kernel module would then produce a clean-looking
+// run with one suspicious column, which is worse than a crash.
+function run_one_round_ex(string cfg, string mask_hex) -> RunOutcome {
+    string[] argv;
+    RunOpts opts = RunOpts();   // stdout/stderr Capture by default
+    opts.affinity_mask = parse_hex_u64(mask_hex);
+    if (cfg == "phorm") {
+        argv = [_win(OUTDIR + "/bench_phorm.exe")];
+        // harness.phorm takes the whole comma-separated list as argv[1].
+        if (!empty(BENCH_KERNELS)) { push(argv, BENCH_KERNELS); }
+    } else {
+        argv = [_win(OUTDIR + "/bench_" + cfg + ".exe")];
+        // kernels/cpp/harness.cpp matches argv entries one name at a time.
+        for split_csv(BENCH_KERNELS) : k { push(argv, k); }
+    }
+    return run_pinned_ex(argv, opts);
+}
+
+// Just the captured stdout, for the callers that have already established the
+// config runs (every round after the warm-up).
+function run_one_round_text(string cfg, string mask_hex) -> string {
+    return run_one_round_ex(cfg, mask_hex).out;
+}
+
+// Timing half of a round. The raw text is kept separate because the same
+// output also carries the CHECKSUM lines the parity check needs.
+function run_one_round(string cfg, string mask_hex) -> string[] {
+    return harvest_benchresults(run_one_round_text(cfg, mask_hex));
+}
+
+// Full hardened pipeline. Returns 0 on success.
+function run_hardened_pipeline(int rounds, string mask_hex, bool vectorize,
+                               string db_path) -> int {
+    string mode_label = vectorize ? "VECTORIZED" : "scalar";
+    print(`[bench_native] clearing cached pmods (prelude + kernels)`);
+    clear_pmods();
+
+    print(`[bench_native] mode={mode_label}  building native binaries ...`);
+    // OUTDIR is the compilers' cwd (objs + exe land here); create it so a fresh
+    // checkout doesn't fail CreateProcess with error 267 (invalid directory).
+    must(mkdir(OUTDIR));
+    bool ok_clang = compile("clang", "clang++", "clang", vectorize, compiler_version("clang++"));
+    bool ok_gcc   = compile("gcc",   "g++",     "gcc",   vectorize, compiler_version("g++"));
+    bool ok_msvc  = compile("msvc",  "cl",      "msvc",  vectorize, compiler_version("cl"));
+    // BAIL if ANY twin failed to build, not only if all three did.
+    //
+    // Aborting only when nothing compiled would let one broken twin silently
+    // DROP that column: `cfgs` below is built from these flags, and
+    // a run missing gcc looks exactly like a run where gcc was not asked for.
+    // Every comparison in the table is against the other engines, so a missing
+    // column does not read as an error, it reads as a narrower bench -- and a
+    // recorded run then enters results.db with a column that was never
+    // measured. A compiler that cannot build the corpus is a broken bench, not
+    // a smaller one.
+    if (!ok_clang || !ok_gcc || !ok_msvc) {
+        print(`[bench_native] twin build FAILED (clang={ok_clang} gcc={ok_gcc} msvc={ok_msvc}) -- aborting`);
+        return 1;
+    }
+    if (!build_phorm(vectorize)) {
+        print(`[bench_native] phorm build FAILED -- aborting`);
+        return 1;
+    }
+
+    string saved = powercfg_pin(parse_hex_u64(mask_hex));
+    print(`[bench_native] clock pinned (turbo capped), affinity={mask_hex}, rounds={rounds}, mode={mode_label}`);
+
+    string[] cfgs = ["phorm"];
+    if (ok_clang) { push(cfgs, "clang"); }
+    if (ok_gcc)   { push(cfgs, "gcc"); }
+    if (ok_msvc)  { push(cfgs, "msvc"); }
+
+    // Flat data store : key is `tag#cfg`, value is round-mins. Avoids the
+    // nested `umap<umap<>>` instantiation Phorm chokes on.
+    umap<string, double[]> data;
+    oset<string> all_tags;
+
+    // Warm-up doubles as the correctness gate. Every harness prints
+    // `CHECKSUM <tag> <val>`; if phorm and a native compiler disagree on what
+    // a kernel COMPUTED, one of them is miscompiling it and comparing their
+    // times is meaningless. Checked here rather than per-round because
+    // checksums are deterministic -- re-reading them 30 times adds nothing.
+    //
+    // A miscompiled tre_horner returning 1001 instead of 7270704165121213225
+    // (no loop-carried multiply) runs ~2x FASTER and reads as a 1.9x win over
+    // gcc.
+    print(`[bench_native] warm-up + checksum parity`);
+    umap<string, string> ck;
+    oset<string> ck_tags;
+    oset<string> ck_cfgs;      // configs that actually produced checksums
+    for cfgs : c {
+        RunOutcome ro = run_one_round_ex(c, mask_hex);
+        string[] cks = harvest_checksums(ro.out);
+        // BAIL when an engine did not build or did not report. A config that
+        // never ran is not a slow config, and every downstream statistic --
+        // the trimmed mean, the CoV, the verdict, the recorded run -- would be
+        // computed over a column that does not exist. `phorm` reaches here with
+        // a compile error in a kernel module; the C++ columns reach it when
+        // their twin failed to build or the exe is missing.
+        if (ro.exit_code != 0 || empty(cks)) {
+            print(`[bench_native] {c}: NO RESULTS (exit {ro.exit_code}, {len(cks)} checksums) -- ABORTING`);
+            if (!empty(ro.err)) {
+                print(`[bench_native] ---- {c} stderr ----`);
+                print(ro.err);
+            }
+            powercfg_restore(saved);
+            return 1;
+        }
+        add(&ck_cfgs, c);
+        size_t i = 0;
+        while (i + 1 < len(cks)) {
+            set(&ck, cks[i] + string("#") + c, cks[i + 1]);
+            add(&ck_tags, cks[i]);
+            i += 2;
+        }
+    }
+
+    int ck_bad = 0;
+    int ck_unpaired = 0;
+    for ck_tags : tag {
+        string pkey = tag + string("#phorm");
+        // A tag the PHORM side never reported is not comparable, and staying
+        // quiet about it would print `parity OK (3 kernels)` for three kernels
+        // whose phorm column is empty: the count is of tags SEEN, and every one
+        // of them can be C++-only. Name them instead -- either the
+        // kernel is missing from bench/harness.phorm's report list, or the two
+        // harnesses spell it differently.
+        if (!contains(&ck, pkey)) {
+            print(`[bench_native] {tag}: no phorm checksum -- not compared`);
+            ++ck_unpaired;
+            continue;
+        }
+        string pv = *get(&ck, pkey);
+        for cfgs : c {
+            if (c == "phorm") { continue; }
+            string key = tag + string("#") + c;
+            // A kernel the two harnesses spell differently is simply absent
+            // on one side; that is a naming gap, not a mismatch.
+            if (!contains(&ck, key)) { continue; }
+            string nv = *get(&ck, key);
+            if (nv != pv) {
+                print(`[bench_native] CHECKSUM MISMATCH {tag}: phorm={pv} {c}={nv}`);
+                ++ck_bad;
+            }
+        }
+    }
+    if (ck_bad == 0) {
+        // Report the COMPARED count, not the count of tags seen.
+        print(`[bench_native] checksum parity OK ({len(ck_tags) - ck_unpaired} kernels compared, {ck_unpaired} unpaired)`);
+    } else {
+        print(`[bench_native] {ck_bad} CHECKSUM MISMATCH(ES) -- those kernels' timings are meaningless`);
+    }
+
+    for 1..rounds + 1 : r {
+        print(`[bench_native] round {r}/{rounds}`);
+        for cfgs : c {
+            string[] pairs = run_one_round(c, mask_hex);
+            record_round(&data, &all_tags, c, pairs);
+        }
+    }
+
+    powercfg_restore(saved);
+    print(`[bench_native] clock restored`);
+
+    // Scalar mode is a CLAIM for MSVC (no flag enforces it) -- verify it against
+    // the emitted code before the table presents those numbers as comparable.
+    // Done after the rounds so every harvested tag is known: a function is
+    // matched to a tag by name, which is how `?tre_walk@@YAXPEAHHH@Z` lands on
+    // the `tre_walk` row. Only MSVC needs checking; clang and gcc take a real
+    // switch that holds regardless of what the source looks like.
+    if (!vectorize && ok_msvc) {
+        oset<string> vec_fns;
+        string[] vec_where;
+        for cpp_files() : src {
+            // trace/native/<stem>.obj -- cl runs with cwd=OUTDIR, so that is
+            // where each translation unit's object landed.
+            string_view[] parts = split(src, '/');
+            string stem = parts[len(parts) - 1];
+            size_t dot = find(stem, ".cpp");
+            if (dot == NPOS) { continue; }
+            string obj = OUTDIR + string("/") + substr(stem, 0, dot) + ".obj";
+            if (!file_exists(obj)) { continue; }
+            for packed_simd_functions(obj) : fn {
+                add(vec_fns, fn);
+                push(vec_where, substr(stem, 0, dot) + ".obj: " + fn);
+            }
+        }
+        // Attribute a vectorized FUNCTION to a bench tag by name -- `tre_walk`
+        // lands on the `tre_walk` row via `?tre_walk@@YAXPEAHHH@Z`.
+        int flagged = 0;
+        oset<string> attributed;
+        for all_tags : tag {
+            for vec_fns : fn {
+                if (find(fn, tag) != NPOS) {
+                    note_incomparable_cell(tag, "msvc", "vectorized");
+                    add(attributed, fn);
+                    ++flagged;
+                    break;
+                }
+            }
+        }
+        if (flagged > 0) {
+            print(`[bench_native] scalar-mode check: msvc vectorized {flagged} kernel(s) anyway -- flagged 'v', verdict withheld`);
+        }
+        // Name-matching cannot reach a helper the kernel calls under a generic
+        // name (`?bench@@YA_JH@Z` in call_overhead.obj is one), so those would
+        // vanish from the report while still distorting their row. Print them
+        // instead of pretending the attributed set is the whole story.
+        for vec_where : w {
+            bool seen = false;
+            for attributed : a { if (find(w, a) != NPOS) { seen = true; break; } }
+            if (!seen) {
+                print(`[bench_native]   NOTE: packed SIMD in {w} -- could not attribute to a kernel row; that row's msvc column may also be vectorized`);
+            }
+        }
+    }
+
+    // Rows where MSVC relies on signed overflow being UNDEFINED. Not detectable from
+    // the object the way packed SIMD is, so listed, each one verified by reading the
+    // listing: these 32-bit-index loops address every unrolled copy off one sext as
+    // `[base+idx*8+8k]`, i.e. sext(x + k) == sext(x) + k, which a wrapping integer may
+    // not assume. Proof it is the whole gap: matmul_tiled64 (64-bit indices, no overflow
+    // question) puts all four compilers within 2%. MSVC has no -fwrapv, and c2 19.51
+    // rejects the undocumented -d2UndefIntOverflow- (C1007).
+    string[] msvcUndefOverflow = ["matmul_tiled", "matmul_tiled_unroll4"];
+    for msvcUndefOverflow : tag {
+        if (contains(all_tags, tag)) { note_incomparable_cell(tag, "msvc", "undef-overflow"); }
+    }
+
+    render_table(&data, &all_tags, cfgs);
+
+    // Recorded after the table and never able to change the exit status: the
+    // numbers are the product, the database is a by-product.
+    if (!empty(db_path)) {
+        RunMeta meta = git_meta();
+        meta.tool = "native";
+        // record_machine, not machine_id: it returns the same id AND writes
+        // the machine's description beside it, so the id stored here resolves to a
+        // description of the box rather than being an opaque token.
+        meta.machine = record_machine();
+        meta.rounds = rounds;
+        meta.opt_level = 2;
+        meta.jit = false;   // the phorm column is the --aot build
+        // MEASURED, not assumed -- powercfg_pin needs admin and reports whether
+        // the cap actually held. A run stored as pinned when it was not enters
+        // the history looking comparable to one that was.
+        meta.clock_pinned = !turbo_uncapped();
+        meta.notes = mode_label;
+
+        // Per-column context. For an A/B a column is distinguished by a flag;
+        // here it is distinguished by WHICH COMPILER BUILT IT, which is the same
+        // question and belongs in the same table. Without it a gcc row from
+        // today and one from after a toolchain upgrade are indistinguishable.
+        string[] ov_cols;
+        string[] ov_keys;
+        string[] ov_vals;
+        for cfgs : c {
+            if (c == "phorm") { continue; }   // the phorm column's identity is the SHA
+            string exe = (c == "clang") ? string("clang++")
+                       : (c == "gcc")   ? string("g++") : string("cl");
+            string ver = compiler_version(exe);
+            if (empty(ver)) { continue; }
+            push(ov_cols, c);
+            push(ov_keys, string("compiler"));
+            push(ov_vals, ver);
+        }
+        // The SAME binary the rounds measured (ROOT is this worktree, derived
+        // from argv[0]) -- reading flag defaults out of a different build is how
+        // a recorded default stops describing the code that produced the numbers.
+        record_table(db_path, &meta, phorm_exe_of(ROOT),
+                     &data, ov_cols, ov_keys, ov_vals);
+    }
+
+    // A checksum mismatch outranks any timing verdict: it means a kernel is
+    // miscompiled on one side, so the run reported numbers for code that did
+    // not do the work. Fail even when every timing looked fine -- especially
+    // then, since a deleted computation reads as a speedup.
+    if (ck_bad > 0) { return 1; }
+    return 0;
+}
+
+function main(int argc, char** argv) -> int {
+    // Modes :
+    //   --build               : compile native binaries and stop
+    //   --rounds N            : full hardened pipeline (pmod clear, build,
+    //                           clock pin, N×interleaved rounds, trim-mean
+    //                           summary).
+    //   --affinity HEX        : CPU mask for the round runs (default 4)
+    //   --db PATH             : append this run to a SQLite results database
+    //   --vectorize           : keep auto-vec ON in clang/msvc
+    //   (no flag)             : build + single unhardened sanity run
+    ArgSpec[] specs;
+    push(specs, flag("build", 0, "compile the native binaries and stop"));
+    push(specs, flag("vectorize", 0, "keep auto-vectorization ON in clang/msvc"));
+    push(specs, with_default(int_opt("rounds", 0,
+        "hardened pipeline: N interleaved measured rounds (0 = build + single sanity run)"), "0"));
+    push(specs, str_opt("kernels", 0,
+        "comma-separated kernel names, default all. Applied to BOTH harnesses, so one kernel can be compared phorm-vs-clang-vs-msvc in isolation (the shared harness runs every kernel in one process, and that cross-kernel cache/predictor state is a confound when chasing one kernel's variance). NOTE the two harnesses do not use identical names: shared = inline_leaves call_overhead callpress callpress_norec hmap_mixed hmap_u_mixed int_alu_mix nested_ct nested_fp nested_rt qsort_int sha1 shuffle strfind strfind_deep prefix_sum saxpy dot triangular_nest poly_eval_iter iter_sum_n iter_gcd gather_sum scatter_add histogram_u8 matmul_naive matmul_interchange matmul_inter_unroll4 matmul_tiled matmul_tiled64 matmul_tiled_unroll4; C++-only spellings = fib, matmul (the whole matmul group), single_call; Phorm-only = fib_iter, fib_rec, matmul_tiled_probe. A name unknown to one side yields no row there (shown as 0 with an n/a verdict), so to compare fib across all three pass BOTH: --kernels fib,fib_rec"));
+    push(specs, with_default(str_opt("affinity", 0, "CPU affinity mask, hex"), "4"));
+    push(specs, str_opt("root", 0, "absolute worktree root (default: derived from argv[0])"));
+    push(specs, str_opt("db", 0,
+        "SQLite results database to append this run to. Defaults to <root>/bench/results.db -- recording is ON by default, because a measurement you have to remember to save is one you mostly do not. Stores the PER-ROUND minima rather than only the trimmed mean, plus the commit, the tracked-dirty flag, the measured clock-pin state, and each C++ column's compiler version. A write failure is reported and never fails the run."));
+    push(specs, flag("no-db", 0,
+        "do not record this run. For a throwaway A/B under non-default flags, whose numbers would only pollute the series."));
+    push(specs, flag("rebuild", 0,
+        "recompile the C++ twins even when their stamp says they are current. The stamp keys on twin CONTENT, compiler version and vectorize mode; pass this when something outside that set changed."));
+
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/native: {parsed.error}`);
+        print(format_usage("bench/native.phorm", specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+    bool build_only = get_flag(r, "build");
+    bool vectorize = get_flag(r, "vectorize");
+    int rounds = get_int_or(r, "rounds", 0);
+    BENCH_KERNELS = get_str_or(r, "kernels", "");
+    string mask_hex = get_str_or(r, "affinity", "4");
+    string root_flag = get_str_or(r, "root", "");
+    bool root_from_flag = !empty(root_flag);
+    if (root_from_flag) { ROOT = root_flag; }
+    // Explicit --db only; the DEFAULT is filled in below, after ROOT is final,
+    // so a sibling worktree records into its own database rather than another's.
+    string db_flag = get_str_or(r, "db", "");
+    bool no_db = get_flag(r, "no-db");
+    FORCE_REBUILD = get_flag(r, "rebuild");
+    // Default the root to THIS worktree (derived from argv[0]) instead of the
+    // compiled-in path, so a sibling worktree measures its own binary.
+    // Errors out when argv[0] is relative, cwd() is unavailable and no --root was given.
+    if (!root_from_flag) {
+        string derived = _derive_root_abs(argv[0], 2);
+        if (!empty(derived)) {
+            ROOT = derived;
+        } else {
+            print(`[native] ERROR: argv[0] is relative -- cannot derive an absolute repository root.`);
+            print(`[native]   Pass --root <abs-path> (or run via an absolute path to native.phorm).`);
+            return 1;
+        }
+    }
+    OUTDIR = ROOT + "/trace/native";   // keep OUTDIR under the (possibly overridden) root
+
+    // Recording is ON by default, to the worktree's own database. `*.db` is
+    // gitignored, so this is a stable per-worktree location that never enters a
+    // commit. `--no-db` opts out for a throwaway run.
+    string db_path = "";
+    if (!no_db) {
+        db_path = empty(db_flag) ? (ROOT + "/bench/results.db") : db_flag;
+    }
+    // State which worktree/binary is under measurement -- the silent-wrong-binary
+    // footgun (a sibling worktree measuring another's binary) is the exact thing this prints away.
+    print(`[native] ROOT={ROOT}`);
+    print(`[native]   phorm={phorm_exe_of(ROOT)}`);
+    if (rounds > 0) { return run_hardened_pipeline(rounds, mask_hex, vectorize, db_path); }
+
+    // Legacy paths : just build or build-and-run-once.
+    print(vectorize ? "[native] mode: VECTORIZED (clang+gcc+msvc -O2)"
+                    : "[native] mode: scalar (clang -fno-vectorize, gcc -fno-tree-vectorize, msvc /DPHORM_NOVEC)");
+    bool ok_clang = compile("clang", "clang++", "clang", vectorize, compiler_version("clang++"));
+    bool ok_gcc   = compile("gcc",   "g++",     "gcc",   vectorize, compiler_version("g++"));
+    bool ok_msvc  = compile("msvc",  "cl",      "msvc",  vectorize, compiler_version("cl"));
+    if (!build_only) {
+        if (ok_clang) { run_binary("clang"); }
+        if (ok_gcc)   { run_binary("gcc"); }
+        if (ok_msvc)  { run_binary("msvc"); }
+    }
+    if (!ok_clang && !ok_gcc && !ok_msvc) { print("[native] no compiler succeeded"); return 1; }
+    return 0;
+}

@@ -1,0 +1,410 @@
+// Self-test: ALIAS PARITY -- every spelling of a primitive must compile to the
+// same behavior as its canonical fixed-size twin.
+//
+// Every primitive has an alias family whose members have identical size and
+// flags but a DISTINCT TypeInfo* and a DISTINCT name:
+//
+//     i8/char   i16/short   i32/int/long   i64/longlong
+//     u8/uchar  u16/ushort  u32/uint/ulong u64/ulonglong/size_t
+//     f32/float f64/double
+//
+// `const T` is a further wrapper whose name is the interned string "const int",
+// matching nothing. So any compiler site that classifies a type by NAME or by
+// POINTER IDENTITY against one member is one alias away from being wrong, and
+// wrong silently -- including a private copy of a predicate that the canonical
+// helper's fix never reaches. Here such a site shows as a value mismatch; a
+// mis-loaded vreg that is dead in every source-reachable shape changes no value
+// and needs an emit-level assertion instead, which is out of scope.
+//
+// The operation battery is written ONCE as a generic and instantiated per
+// spelling, so the compiler specializes it per type and any per-type divergence
+// shows up as a differing checksum. Each family asserts:
+//
+//   (a) the CANONICAL member against a hand-computed constant  -> correctness
+//   (b) every alias against the canonical member               -> parity
+//
+// (a) matters because parity alone would pass if every member of a family were
+// broken the same way.
+//
+// Widths are asserted, not assumed: a family is only comparable if its members
+// are the same size. If a platform re-pairs `long`, the size assertions fail
+// loudly instead of the parity assertions failing mysteriously.
+//
+// Macro `$` lift parity lives in macro_selftest (t_int_fill_spellings), next to
+// its FP counterpart t_fp_fills.
+import testkit;
+
+// ============================================================================
+// Operation batteries (generic: one body, specialized per spelling)
+// ============================================================================
+
+// Signed: every comparison against zero, plus widening (which must
+// SIGN-extend). Bug #5 flipped the comparisons; a broken widening shows in the
+// arithmetic term.
+function<T> sig_ops(T v) -> i64 {
+    i64 acc = 0;
+    if (v < 0)  { acc += 1; }
+    if (v <= 0) { acc += 2; }
+    if (v > 0)  { acc += 4; }
+    if (v >= 0) { acc += 8; }
+    if (v == 0) { acc += 16; }
+    if (v != 0) { acc += 32; }
+    i64 w = v;
+    acc += w * 1000;
+    return acc;
+}
+
+// Unsigned: comparisons only. A high-bit value read as signed compares
+// negative, which the > / >= terms detect. Widening is exercised separately so
+// the 8-byte family (where u64 -> i64 is not a widening) can opt out.
+function<T> uns_ops(T v) -> i64 {
+    i64 acc = 0;
+    if (v > 0)  { acc += 1; }
+    if (v > 1)  { acc += 2; }
+    if (v >= 1) { acc += 4; }
+    if (v == 0) { acc += 8; }
+    if (v != 0) { acc += 16; }
+    return acc;
+}
+
+// Unsigned widening must ZERO-extend.
+function<T> uns_widen(T v) -> i64 {
+    i64 w = v;
+    return w;
+}
+
+// Floating point: the same comparison battery. Bugs #1 and #2 both live here.
+function<T> fp_ops(T v) -> double {
+    double acc = 0.0;
+    if (v < 0.0)  { acc += 1.0; }
+    if (v <= 0.0) { acc += 2.0; }
+    if (v > 0.0)  { acc += 4.0; }
+    if (v >= 0.0) { acc += 8.0; }
+    if (v == 0.0) { acc += 16.0; }
+    if (v != 0.0) { acc += 32.0; }
+    double w = v;
+    acc += w * 1000.0;
+    return acc;
+}
+
+// Win64 passes the first four arguments in registers; the 5th onward come off
+// the stack. That is a separate lowering path (bug #4's home), so it needs its
+// own coverage -- `e` and `f` are the stack-resident ones.
+function<T> sig_stack6(T a, T b, T c, T d, T e, T f) -> i64 {
+    i64 acc = 0;
+    if (e < 0) { acc += 1; }
+    if (f < 0) { acc += 2; }
+    i64 we = e;
+    i64 wf = f;
+    acc += (we * 100) + wf;
+    return acc;
+}
+
+function<T> fp_stack6(T a, T b, T c, T d, T e, T f) -> double {
+    double acc = 0.0;
+    if (e < 0.0) { acc += 1.0; }
+    if (f < 0.0) { acc += 2.0; }
+    double we = e;
+    double wf = f;
+    acc += (we * 100.0) + wf;
+    return acc;
+}
+
+// Storage shapes: a value that round-trips through a struct field or an array
+// element goes through different load/store paths than a bare local.
+struct<T> Box { T v; }
+
+function<T> sig_field(T v) -> i64 {
+    Box<T> b;
+    b.v = v;
+    i64 acc = 0;
+    if (b.v < 0) { acc += 1; }
+    i64 w = b.v;
+    return acc + (w * 1000);
+}
+
+function<T> sig_elem(T v) -> i64 {
+    T[] xs;
+    push(xs, v);
+    i64 acc = 0;
+    if (xs[0] < 0) { acc += 1; }
+    i64 w = xs[0];
+    return acc + (w * 1000);
+}
+
+// ============================================================================
+// Width pairing -- the precondition for every parity assertion below
+// ============================================================================
+function t_widths() -> int {
+    int f = 0;
+    f += eq_z("sizeof char == sizeof i8",         sizeof<char>(),      sizeof<i8>());
+    f += eq_z("sizeof short == sizeof i16",       sizeof<short>(),     sizeof<i16>());
+    f += eq_z("sizeof int == sizeof i32",         sizeof<int>(),       sizeof<i32>());
+    // `long` is the HOST's long -- type_registry.cpp registers it with
+    // `sizeof(long)`, so it follows the platform data model, not a fixed width:
+    // 4 bytes on Windows (LLP64), 8 on Linux/macOS (LP64). The parity claim is
+    // "long aliases whichever fixed-width type matches its size", which holds on
+    // both; only WHICH type that is differs.
+#if (PLATFORM == "Windows")
+    f += eq_z("sizeof long == sizeof i32",        sizeof<long>(),      sizeof<i32>());
+    f += eq_z("sizeof ulong == sizeof u32",       sizeof<ulong>(),     sizeof<u32>());
+#else
+    f += eq_z("sizeof long == sizeof i64 (LP64)", sizeof<long>(),      sizeof<i64>());
+    f += eq_z("sizeof ulong == sizeof u64 (LP64)",sizeof<ulong>(),     sizeof<u64>());
+#endif
+    f += eq_z("sizeof longlong == sizeof i64",    sizeof<longlong>(),  sizeof<i64>());
+    f += eq_z("sizeof uchar == sizeof u8",        sizeof<uchar>(),     sizeof<u8>());
+    f += eq_z("sizeof ushort == sizeof u16",      sizeof<ushort>(),    sizeof<u16>());
+    f += eq_z("sizeof uint == sizeof u32",        sizeof<uint>(),      sizeof<u32>());
+    f += eq_z("sizeof ulonglong == sizeof u64",   sizeof<ulonglong>(), sizeof<u64>());
+    f += eq_z("sizeof size_t == sizeof u64",      sizeof<size_t>(),    sizeof<u64>());
+    f += eq_z("sizeof float == sizeof f32",       sizeof<float>(),     sizeof<f32>());
+    f += eq_z("sizeof double == sizeof f64",      sizeof<double>(),    sizeof<f64>());
+    return f;
+}
+
+// ============================================================================
+// Signed families
+// ============================================================================
+// v = -1  -> (1 + 2 + 32) + (-1 * 1000) = 35 - 1000 = -965
+// v = 42  -> (4 + 8 + 32) + (42 * 1000) = 44 + 42000 = 42044
+function t_signed() -> int {
+    int f = 0;
+
+    // --- 1 byte: i8 / char ---
+    i8 n_i8 = -1;      char n_char = -1;
+    i8 p_i8 = 42;      char p_char = 42;
+    i64 ref_n = sig_ops(n_i8);
+    i64 ref_p = sig_ops(p_i8);
+    f += eq_i("i8 neg battery",  int(ref_n), -965);
+    f += eq_i("i8 pos battery",  int(ref_p), 42044);
+    f += ok("char == i8 (neg)", sig_ops(n_char) == ref_n);
+    f += ok("char == i8 (pos)", sig_ops(p_char) == ref_p);
+
+    // --- 2 bytes: i16 / short ---
+    i16 n_i16 = -1;    short n_short = -1;
+    i16 p_i16 = 42;    short p_short = 42;
+    ref_n = sig_ops(n_i16);
+    ref_p = sig_ops(p_i16);
+    f += eq_i("i16 neg battery", int(ref_n), -965);
+    f += eq_i("i16 pos battery", int(ref_p), 42044);
+    f += ok("short == i16 (neg)", sig_ops(n_short) == ref_n);
+    f += ok("short == i16 (pos)", sig_ops(p_short) == ref_p);
+
+    // --- 4 bytes: i32 / int / long ---
+    i32 n_i32 = -1;    int n_int = -1;    long n_long = -1;
+    i32 p_i32 = 42;    int p_int = 42;    long p_long = 42;
+    ref_n = sig_ops(n_i32);
+    ref_p = sig_ops(p_i32);
+    f += eq_i("i32 neg battery", int(ref_n), -965);
+    f += eq_i("i32 pos battery", int(ref_p), 42044);
+    f += ok("int == i32 (neg)",  sig_ops(n_int)  == ref_n);
+    f += ok("int == i32 (pos)",  sig_ops(p_int)  == ref_p);
+    f += ok("long == i32 (neg)", sig_ops(n_long) == ref_n);
+    f += ok("long == i32 (pos)", sig_ops(p_long) == ref_p);
+
+    // --- 8 bytes: i64 / longlong ---
+    i64 n_i64 = -1;    longlong n_ll = -1;
+    i64 p_i64 = 42;    longlong p_ll = 42;
+    ref_n = sig_ops(n_i64);
+    ref_p = sig_ops(p_i64);
+    f += eq_i("i64 neg battery", int(ref_n), -965);
+    f += eq_i("i64 pos battery", int(ref_p), 42044);
+    f += ok("longlong == i64 (neg)", sig_ops(n_ll) == ref_n);
+    f += ok("longlong == i64 (pos)", sig_ops(p_ll) == ref_p);
+
+    return f;
+}
+
+// ============================================================================
+// Unsigned families -- a high-bit value must NOT read as negative
+// ============================================================================
+// max -> 1 + 2 + 4 + 16 = 23     (read as signed -1 it would be 16)
+// 0   -> 8
+function t_unsigned() -> int {
+    int f = 0;
+
+    u8 m_u8 = 255;         uchar m_uchar = 255;
+    u8 z_u8 = 0;           uchar z_uchar = 0;
+    i64 ref_m = uns_ops(m_u8);
+    i64 ref_z = uns_ops(z_u8);
+    f += eq_i("u8 max battery",  int(ref_m), 23);
+    f += eq_i("u8 zero battery", int(ref_z), 8);
+    f += ok("uchar == u8 (max)",  uns_ops(m_uchar) == ref_m);
+    f += ok("uchar == u8 (zero)", uns_ops(z_uchar) == ref_z);
+    f += eq_i("u8 max zero-extends",    int(uns_widen(m_u8)),    255);
+    f += eq_i("uchar max zero-extends", int(uns_widen(m_uchar)), 255);
+
+    u16 m_u16 = 65535;     ushort m_ushort = 65535;
+    ref_m = uns_ops(m_u16);
+    f += eq_i("u16 max battery", int(ref_m), 23);
+    f += ok("ushort == u16 (max)", uns_ops(m_ushort) == ref_m);
+    f += eq_i("u16 max zero-extends",    int(uns_widen(m_u16)),    65535);
+    f += eq_i("ushort max zero-extends", int(uns_widen(m_ushort)), 65535);
+
+    u32 m_u32 = 4294967295;  uint m_uint = 4294967295;  ulong m_ulong = 4294967295;
+    ref_m = uns_ops(m_u32);
+    f += eq_i("u32 max battery", int(ref_m), 23);
+    f += ok("uint == u32 (max)",  uns_ops(m_uint)  == ref_m);
+    f += ok("ulong == u32 (max)", uns_ops(m_ulong) == ref_m);
+    f += ok("u32 max zero-extends",   uns_widen(m_u32)   == 4294967295);
+    f += ok("uint max zero-extends",  uns_widen(m_uint)  == 4294967295);
+    f += ok("ulong max zero-extends", uns_widen(m_ulong) == 4294967295);
+
+    // 8-byte: comparisons only (u64 -> i64 is not a widening).
+    u64 m_u64 = 18446744073709551615;
+    ulonglong m_ull = 18446744073709551615;
+    size_t m_sz = 18446744073709551615;
+    ref_m = uns_ops(m_u64);
+    f += eq_i("u64 max battery", int(ref_m), 23);
+    f += ok("ulonglong == u64 (max)", uns_ops(m_ull) == ref_m);
+    f += ok("size_t == u64 (max)",    uns_ops(m_sz)  == ref_m);
+
+    return f;
+}
+
+// ============================================================================
+// Floating point families
+// ============================================================================
+// v = -1.5 -> (1 + 2 + 32) + (-1.5 * 1000) = 35 - 1500 = -1465
+// v =  2.5 -> (4 + 8 + 32) + ( 2.5 * 1000) = 44 + 2500 =  2544
+function t_fp() -> int {
+    int f = 0;
+
+    f32 n_f32 = -1.5f;   float n_float = -1.5f;
+    f32 p_f32 = 2.5f;    float p_float = 2.5f;
+    double ref_n = fp_ops(n_f32);
+    double ref_p = fp_ops(p_f32);
+    f += eq_f("f32 neg battery", ref_n, -1465.0, 0.0001);
+    f += eq_f("f32 pos battery", ref_p,  2544.0, 0.0001);
+    f += eq_f("float == f32 (neg)", fp_ops(n_float), ref_n, 0.0001);
+    f += eq_f("float == f32 (pos)", fp_ops(p_float), ref_p, 0.0001);
+
+    f64 n_f64 = -1.5;    double n_double = -1.5;
+    f64 p_f64 = 2.5;     double p_double = 2.5;
+    ref_n = fp_ops(n_f64);
+    ref_p = fp_ops(p_f64);
+    f += eq_f("f64 neg battery", ref_n, -1465.0, 0.0001);
+    f += eq_f("f64 pos battery", ref_p,  2544.0, 0.0001);
+    f += eq_f("double == f64 (neg)", fp_ops(n_double), ref_n, 0.0001);
+    f += eq_f("double == f64 (pos)", fp_ops(p_double), ref_p, 0.0001);
+
+    return f;
+}
+
+// ============================================================================
+// Stack-resident parameters (5th and 6th) -- a separate lowering path
+// ============================================================================
+// e = -3, f = 7 -> 1 + (-3 * 100) + 7 = 1 - 300 + 7 = -292
+// e = -1.5, f = 2.5 -> 1.0 + (-1.5 * 100) + 2.5 = 1 - 150 + 2.5 = -146.5
+function t_stack_params() -> int {
+    int f = 0;
+
+    i32 a32 = 1; i32 b32 = 2; i32 c32 = 3; i32 d32 = 4; i32 e32 = -3; i32 f32v = 7;
+    int ai = 1;  int bi = 2;  int ci = 3;  int di = 4;  int ei = -3;  int fi = 7;
+    long al = 1; long bl = 2; long cl = 3; long dl = 4; long el = -3; long fl = 7;
+    i64 ref = sig_stack6(a32, b32, c32, d32, e32, f32v);
+    f += eq_i("i32 stack-param battery", int(ref), -292);
+    f += ok("int stack-param == i32",  sig_stack6(ai, bi, ci, di, ei, fi) == ref);
+    f += ok("long stack-param == i32", sig_stack6(al, bl, cl, dl, el, fl) == ref);
+
+    i64 a64 = 1; i64 b64 = 2; i64 c64 = 3; i64 d64 = 4; i64 e64 = -3; i64 f64v = 7;
+    longlong all = 1; longlong bll = 2; longlong cll = 3;
+    longlong dll = 4; longlong ell = -3; longlong fll = 7;
+    ref = sig_stack6(a64, b64, c64, d64, e64, f64v);
+    f += eq_i("i64 stack-param battery", int(ref), -292);
+    f += ok("longlong stack-param == i64", sig_stack6(all, bll, cll, dll, ell, fll) == ref);
+
+    // The FP stack-parameter path is bug #4's exact shape.
+    f32 fa = 1.0f; f32 fb = 2.0f; f32 fc = 3.0f;
+    f32 fd = 4.0f; f32 fe = -1.5f; f32 ff = 2.5f;
+    float ga = 1.0f; float gb = 2.0f; float gc = 3.0f;
+    float gd = 4.0f; float ge = -1.5f; float gf = 2.5f;
+    double refd = fp_stack6(fa, fb, fc, fd, fe, ff);
+    f += eq_f("f32 stack-param battery", refd, -146.5, 0.0001);
+    f += eq_f("float stack-param == f32", fp_stack6(ga, gb, gc, gd, ge, gf), refd, 0.0001);
+
+    f64 da = 1.0; f64 db = 2.0; f64 dc = 3.0;
+    f64 dd = 4.0; f64 de = -1.5; f64 df = 2.5;
+    double ea = 1.0; double eb = 2.0; double ec = 3.0;
+    double ed = 4.0; double ee = -1.5; double ef = 2.5;
+    refd = fp_stack6(da, db, dc, dd, de, df);
+    f += eq_f("f64 stack-param battery", refd, -146.5, 0.0001);
+    f += eq_f("double stack-param == f64", fp_stack6(ea, eb, ec, ed, ee, ef), refd, 0.0001);
+
+    return f;
+}
+
+// ============================================================================
+// Storage shapes -- struct field and array element load/store paths
+// ============================================================================
+// v = -1 -> 1 + (-1 * 1000) = -999
+function t_storage() -> int {
+    int f = 0;
+
+    i32 v32 = -1;  int vint = -1;  long vlong = -1;
+    i64 ref = sig_field(v32);
+    f += eq_i("i32 struct-field battery", int(ref), -999);
+    f += ok("int struct-field == i32",  sig_field(vint)  == ref);
+    f += ok("long struct-field == i32", sig_field(vlong) == ref);
+
+    ref = sig_elem(v32);
+    f += eq_i("i32 array-elem battery", int(ref), -999);
+    f += ok("int array-elem == i32",  sig_elem(vint)  == ref);
+    f += ok("long array-elem == i32", sig_elem(vlong) == ref);
+
+    i64 v64 = -1;  longlong vll = -1;
+    ref = sig_field(v64);
+    f += eq_i("i64 struct-field battery", int(ref), -999);
+    f += ok("longlong struct-field == i64", sig_field(vll) == ref);
+
+    ref = sig_elem(v64);
+    f += eq_i("i64 array-elem battery", int(ref), -999);
+    f += ok("longlong array-elem == i64", sig_elem(vll) == ref);
+
+    return f;
+}
+
+// ============================================================================
+// const wrappers -- registerConst interns the name "const int", matching
+// nothing, so a name-based classifier gets every const type wrong.
+// ============================================================================
+function t_const() -> int {
+    int f = 0;
+
+    const i32 c_i32 = -1;
+    const int c_int = -1;
+    const long c_long = -1;
+    f += ok("const i32 compares signed",  c_i32  < 1);
+    f += ok("const int compares signed",  c_int  < 1);
+    f += ok("const long compares signed", c_long < 1);
+
+    const i64 c_i64 = -1;
+    const longlong c_ll = -1;
+    f += ok("const i64 compares signed",      c_i64 < 1);
+    f += ok("const longlong compares signed", c_ll  < 1);
+
+    const f64 c_f64 = -1.5;
+    const double c_double = -1.5;
+    f += ok("const f64 compares as FP",    c_f64    < 0.0);
+    f += ok("const double compares as FP", c_double < 0.0);
+
+    const u32 c_u32 = 4294967295;
+    const uint c_uint = 4294967295;
+    f += ok("const u32 compares unsigned",  c_u32  > 1);
+    f += ok("const uint compares unsigned", c_uint > 1);
+
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_widths();
+    fails += t_signed();
+    fails += t_unsigned();
+    fails += t_fp();
+    fails += t_stack_params();
+    fails += t_storage();
+    fails += t_const();
+    return fails;
+}

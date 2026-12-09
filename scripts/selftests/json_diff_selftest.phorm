@@ -1,0 +1,322 @@
+// json_diff_selftest.phorm -- the rewritten json held to json_ref, json.phorm as it was before
+// its fast-parser rewrite. For every input both parse: they accept and refuse
+// the same texts, and for an accepted one write the same bytes (stringify, and pretty in both key
+// orders), for a refused one give the same error text. The inputs: generated documents (nested
+// objects and arrays, keys repeated and past the index threshold, escapes, raw UTF-8, numbers at
+// the i64 and double edges, whitespace between every token), each mutated four ways (cut short, a
+// byte replaced, inserted, deleted); the generated documents again with duplicate keys refused;
+// JSONTestSuite (conphorm/json_test_suite); and the writer alone on values built directly --
+// edge and random doubles (NaN and infinities included), random integers, and strings holding
+// every byte value. Each comparison is one check that names its first mismatch.
+import string;
+import array;
+import result;
+import fs;
+import rng;
+import json;
+import json_ref;
+import testkit;
+import unicode_utf8;
+
+// The second intended difference from json_ref (the first is too_deep's): json writes each
+// ill-formed UTF-8 subpart of a string as �, where json_ref copied the bytes through and so
+// wrote a text that is not JSON (2026-12-04). json_ref's output with that substitution made is
+// what json must write: json_ref writes ill-formed bytes only inside strings, and nothing else
+// it writes is outside ASCII, so substituting over the whole text is exact.
+function as_json_writes(const string ref) -> string {
+    string out;
+    const u8* p = u8*(data(ref));
+    const size_t n = len(ref);
+    size_t i = 0;
+    while (i < n) {
+        const DecodedChar c = utf8_decode(p, n, i);
+        if (c.valid) {
+            for 0..c.len : k { out += char(p[i + k]); }
+        } else {
+            out += "\\ufffd";
+        }
+        i += c.len;
+    }
+    return out;
+}
+
+const string SUITE = "conphorm/json_test_suite";
+const int DOCS = 300;
+
+// The first disagreement of one kind, and how many there were.
+struct Diff {
+    size_t count;
+    string input;
+    string got;
+    string want;
+};
+
+function note(Diff* d, const string input, const string got, const string want) -> void {
+    if (d.count == 0) {
+        d.input = input;
+        d.got = got;
+        d.want = want;
+    }
+    d.count += 1;
+}
+
+function report(const string label, const Diff d, size_t compared) -> int {
+    string l;
+    l << label << " (" << compared << " compared, " << d.count << " differ)";
+    if (d.count == 0) { return ok(l, true); }
+    print(`    first input: {d.input}`);
+    return eq_s(l, d.got, d.want);
+}
+
+struct Diffs {
+    Diff accept;
+    Diff write;
+    Diff by_key;
+    Diff insertion;
+    Diff error;
+    size_t compared;
+    size_t deep;   // texts nested past JSON_MAX_DEPTH: json alone, which must refuse them
+};
+
+function verdict(bool accepted) -> string { return accepted ? "accepted" : "refused"; }
+
+// How deeply `text`'s brackets nest, strings skipped.
+function nesting(const string text) -> int {
+    int depth = 0;
+    int deepest = 0;
+    bool in_string = false;
+    for 0..i64(len(text)) : i {
+        const char c = text[i];
+        if (in_string) {
+            if (c == '\\') { i += 1; }
+            else if (c == '"') { in_string = false; }
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '[' || c == '{') {
+            depth += 1;
+            if (depth > deepest) { deepest = depth; }
+        } else if (c == ']' || c == '}') {
+            depth -= 1;
+        }
+    }
+    return deepest;
+}
+
+// The one intended difference from json_ref: json refuses nesting past JSON_MAX_DEPTH, where
+// json_ref recursed until the stack overflowed. Such a text is json's alone to read.
+function too_deep(Diffs* d, const string text, const json.JsonParseOptions o) -> bool {
+    if (nesting(text) <= json.JSON_MAX_DEPTH) { return false; }
+    const Result<string, json.JsonValue> a = json.json_parse(text, o);
+    d.deep += 1;
+    if (a.tag == Result<string, json.JsonValue>::ok) { note(&d.accept, text, "accepted", "refused: too deep"); }
+    return true;
+}
+
+function compare(Diffs* d, const string text, const json.JsonParseOptions o, const json_ref.JsonParseOptions ro) -> void {
+    if (too_deep(d, text, o)) { return; }
+    const Result<string, json.JsonValue> a = json.json_parse(text, o);
+    const Result<string, json_ref.JsonValue> b = json_ref.json_parse(text, ro);
+    const bool a_ok = a.tag == Result<string, json.JsonValue>::ok;
+    const bool b_ok = b.tag == Result<string, json_ref.JsonValue>::ok;
+    d.compared += 1;
+    if (a_ok != b_ok) {
+        note(&d.accept, text, verdict(a_ok), verdict(b_ok));
+        return;
+    }
+    if (!a_ok) {
+        if (a.error != b.error) { note(&d.error, text, a.error, b.error); }
+        return;
+    }
+    const string sa = json.stringify(a.ok);
+    const string sb = as_json_writes(json_ref.stringify(b.ok));
+    if (sa != sb) { note(&d.write, text, sa, sb); }
+    const string ka = json.pretty(a.ok, 2);
+    const string kb = as_json_writes(json_ref.pretty(b.ok, 2));
+    if (ka != kb) { note(&d.by_key, text, ka, kb); }
+    const string ia = json.pretty(a.ok, 2, json.JsonKeyOrder::insertion);
+    const string ib = as_json_writes(json_ref.pretty(b.ok, 2, json_ref.JsonKeyOrder::insertion));
+    if (ia != ib) { note(&d.insertion, text, ia, ib); }
+}
+
+function pick(Rng* r, const string[] from) -> string { return from[r.next_below(len(from))]; }
+
+function ws(Rng* r) -> string {
+    if (r.next_int(0, 3) != 0) { return ""; }
+    return pick(r, [" ", "\n", "\t", "\r\n  ", "  "]);
+}
+
+function gen_string(Rng* r, string* out) -> void {
+    *out << "\"";
+    const int pieces = r.next_int(0, 5);
+    for 0..pieces : i {
+        switch (r.next_int(0, 9)) {
+        case 0: *out << pick(r, ["\\n", "\\t", "\\\"", "\\\\", "\\/", "\\b", "\\f", "\\r"]);
+        case 1: *out << pick(r, ["\\u00e9", "\\u0001", "\\u001F", "\\u4e2d", "\\uD83D\\uDE00", "\\u0000", "\\uFFFF"]);
+        case 2: *out << pick(r, ["straße", "中文", "é", "😀"]);
+        case 3: *out << "a longer run of plain text, past the inline size";
+        default: *out << pick(r, ["a", "id", "name", "x1", "value", "k", "Zz"]);
+        }
+    }
+    *out << "\"";
+}
+
+function gen_number(Rng* r, string* out) -> void {
+    switch (r.next_int(0, 6)) {
+    case 0:
+        *out << pick(r, ["9223372036854775807", "-9223372036854775808", "9223372036854775808",
+                         "-9223372036854775809", "1234567890123456789", "12345678901234567890", "-0", "0"]);
+    case 1:
+        *out << pick(r, ["1.7976931348623157e308", "4.9e-324", "2.2250738585072014e-308", "1e309", "-1e-400",
+                         "0.1", "0.30000000000000004", "123456789012345678901234567890", "1E+2", "2.5e-3",
+                         "-0.0", "1.0", "100", "1e2", "9007199254740993"]);
+    case 2:
+        *out << r.next_int(-1000000, 1000000);
+    default:
+        if (r.next_int(0, 1) == 1) { *out << "-"; }
+        *out << r.next_int(0, 99999);
+        if (r.next_int(0, 1) == 1) { *out << "." << r.next_int(0, 999999); }
+        if (r.next_int(0, 2) == 0) { *out << pick(r, ["e", "E", "e+", "e-", "E-"]) << r.next_int(0, 30); }
+    }
+}
+
+function gen_value(Rng* r, int depth, string* out) -> void {
+    const int kind = depth >= 4 ? r.next_int(2, 6) : r.next_int(0, 6);
+    if (kind == 0) {
+        *out << "{" << ws(r);
+        const int n = r.next_int(0, 8) == 0 ? r.next_int(15, 24) : r.next_int(0, 5);
+        for 0..n : i {
+            if (i > 0) { *out << ws(r) << "," << ws(r); }
+            if (r.next_int(0, 3) == 0) {
+                gen_string(r, out);
+            } else {
+                *out << "\"k" << r.next_int(0, 30) << "\"";
+            }
+            *out << ws(r) << ":" << ws(r);
+            gen_value(r, depth + 1, out);
+        }
+        *out << ws(r) << "}";
+    } else if (kind == 1) {
+        *out << "[" << ws(r);
+        const int n = r.next_int(0, 6);
+        for 0..n : i {
+            if (i > 0) { *out << ws(r) << "," << ws(r); }
+            gen_value(r, depth + 1, out);
+        }
+        *out << ws(r) << "]";
+    } else if (kind == 2 || kind == 3) {
+        gen_number(r, out);
+    } else if (kind == 4) {
+        gen_string(r, out);
+    } else {
+        *out << pick(r, ["true", "false", "null"]);
+    }
+}
+
+// `text` cut short, a byte replaced, a byte inserted, a byte deleted.
+function mutations(Rng* r, const string text) -> string[] {
+    string[] out;
+    const size_t n = len(text);
+    if (n == 0) { return out; }
+    const string[] bytes = ["{", "}", "[", "]", ":", ",", "\"", "\\", " ", "0", "-", ".", "e", "x", "\u{1}"];
+    const size_t at = r.next_below(n);
+    push(out, substr(text, 0, at));
+    string replaced = substr(text, 0, at);
+    replaced << pick(r, bytes) << substr(text, at + 1, n - at - 1);
+    push(out, move(replaced));
+    string inserted = substr(text, 0, at);
+    inserted << pick(r, bytes) << substr(text, at, n - at);
+    push(out, move(inserted));
+    string deleted = substr(text, 0, at);
+    deleted << substr(text, at + 1, n - at - 1);
+    push(out, move(deleted));
+    return out;
+}
+
+function suite_texts() -> string[] {
+    string[] out;
+    FsResult<Array<DirEntry>> ls = list_dir(SUITE);
+    if (ls.tag != FsResult<Array<DirEntry>>::ok) { panic(`json_diff_selftest: cannot list {SUITE}`); }
+    for ls.ok : e {
+        if (!e.is_file || !ends_with(e.name, string(".json"))) { continue; }
+        push(out, must(read_text(e.path)));
+    }
+    return out;
+}
+
+// The writer alone, on values no parse produces: every double class, integers, every byte.
+function writer_checks(Rng* r) -> int {
+    Diff d;
+    size_t compared = 0;
+    double[] doubles = [0.0, -0.0, 0.1, 1.0, -1.0, 1e15, 1e16, 1e17, 1e21, 1e22, 1e-7, 123456.789, 5e-324,
+                        2.2250738585072014e-308, 1.7976931348623157e308, 0.30000000000000004, 9007199254740993.0];
+    push(doubles, f64_from_bits(0x7FF0000000000000));
+    push(doubles, f64_from_bits(0xFFF0000000000000));
+    push(doubles, f64_from_bits(0x7FF8000000000000));
+    for 0..2000 : i { push(doubles, f64_from_bits(r.next())); }
+    for 0..2000 : i { push(doubles, r.next_double() * 1000.0); }
+    for doubles : x {
+        const string a = json.stringify(json.json_float(*x));
+        const string b = json_ref.stringify(json_ref.json_float(*x));
+        compared += 1;
+        if (a != b) { note(&d, to_string(f64_bits(*x)), a, b); }
+    }
+    for 0..1000 : i {
+        const i64 v = r.next();
+        const string a = json.stringify(json.json_int(v));
+        const string b = json_ref.stringify(json_ref.json_int(v));
+        compared += 1;
+        if (a != b) { note(&d, a, a, b); }
+    }
+    for 0..300 : i {
+        string s;
+        const int n = r.next_int(0, 40);
+        for 0..n : k { s += char(r.next_int(1, 255)); }
+        if (i < 256 && i > 0) { s += char(i); }
+        const string a = json.stringify(json.json_str(s));
+        const string b = as_json_writes(json_ref.stringify(json_ref.json_str(s)));
+        compared += 1;
+        if (a != b) { note(&d, s, a, b); }
+    }
+    return report("the writer on built values: doubles, integers, every byte", d, compared);
+}
+
+function main() -> int {
+    expect_checks(12);
+    int fails = 0;
+    Rng r;
+    r.seed(20261122);
+    json.JsonParseOptions plain;
+    json_ref.JsonParseOptions ref_plain;
+    json.JsonParseOptions strict;
+    strict.refuse_duplicate_keys = true;
+    json_ref.JsonParseOptions ref_strict;
+    ref_strict.refuse_duplicate_keys = true;
+
+    Diffs gen;
+    Diffs strict_d;
+    for 0..DOCS : i {
+        string text = ws(&r);
+        gen_value(&r, 0, &text);
+        text << ws(&r);
+        compare(&gen, text, plain, ref_plain);
+        compare(&strict_d, text, strict, ref_strict);
+        for mutations(&r, text) : m { compare(&gen, *m, plain, ref_plain); }
+    }
+    fails += report("generated and mutated: accepted and refused alike", gen.accept, gen.compared);
+    fails += report("generated and mutated: the same stringify", gen.write, gen.compared);
+    fails += report("generated and mutated: the same pretty, by key", gen.by_key, gen.compared);
+    fails += report("generated and mutated: the same pretty, insertion order", gen.insertion, gen.compared);
+    fails += report("generated and mutated: the same error text", gen.error, gen.compared);
+    fails += report("duplicate keys refused: accepted, refused and erred alike", strict_d.accept, strict_d.compared);
+
+    Diffs suite;
+    for suite_texts() : t { compare(&suite, *t, plain, ref_plain); }
+    fails += ok("JSONTestSuite found", suite.compared > 300);
+    fails += ok("JSONTestSuite's deepest files read by json alone (2)", suite.deep == 2);
+    fails += report("JSONTestSuite: accepted and refused alike", suite.accept, suite.compared);
+    fails += report("JSONTestSuite: the same stringify", suite.write, suite.compared);
+    fails += report("JSONTestSuite: the same error text", suite.error, suite.compared);
+
+    fails += writer_checks(&r);
+    return fails;
+}

@@ -1,0 +1,78 @@
+// check_unicode_tables.phorm -- do the table modules hand programs exactly what the
+// builders build?
+//
+//   phorm -O2 --flag jit=1 tools/unicode_gen/check_unicode_tables.phorm
+//
+// For each area, renders (ucd_render) the table its module holds -- loaded from the
+// generated unicode_<area>_data -- and the table its builder makes from the UCD now, and
+// fails on any difference. One rendering for both, so a field the loader drops or
+// misplaces shows as a differing line. gen_unicode_tables.phorm --check covers the other
+// half: that the files on disk are what the builders render.
+
+import std;
+import unicode_ucd;
+import ucd_render;
+import ucd_build_gc;
+import ucd_build_age;
+import ucd_build_props;
+import ucd_build_script;
+import ucd_build_case;
+import ucd_build_norm;
+import ucd_build_segment;
+import ucd_build_linebreak;
+import ucd_build_width;
+import unicode_gc;
+import unicode_age;
+import unicode_props;
+import unicode_script;
+import unicode_case;
+import unicode_norm;
+import unicode_segment;
+import unicode_linebreak;
+import unicode_width;
+import ucd_build_derived;
+import unicode_derived;
+
+// The first line where two renderings differ, for the report.
+function _first_difference(string_view a, string_view b) -> string {
+    string_view[] la = split(a, '\n');
+    string_view[] lb = split(b, '\n');
+    for 0..len(la) : i {
+        if (i >= len(lb)) { return `line {i + 1}: the loaded table ends here`; }
+        if (la[i] != lb[i]) { return `line {i + 1}: loaded "{la[i]}", built "{lb[i]}"`; }
+    }
+    return `line {len(la) + 1}: the built table goes on`;
+}
+
+function _compare(string_view area, string loaded, string built) -> int {
+    if (loaded == built) {
+        print(`ok    {area}  ({to_string(len(built))} bytes)`);
+        return 0;
+    }
+    print(`DIFF  {area}  {_first_difference(loaded, built)}`);
+    return 1;
+}
+
+function main() -> int {
+    int bad = 0;
+    { GcTables b = build_gc(); bad += _compare("gc", render_gc(&GC), render_gc(&b)); }
+    { AgeTables b = build_age(); bad += _compare("age", render_age(&AGE), render_age(&b)); }
+    { BinaryTables b = build_props(); bad += _compare("props", render_props(&BINARY), render_props(&b)); }
+    { ScriptTables b = build_script(); bad += _compare("script", render_script(&SCRIPTS), render_script(&b)); }
+    { CaseTables b = build_case(); bad += _compare("case", render_case(&CASE), render_case(&b)); }
+    { NormTables b = build_norm(); bad += _compare("norm", render_norm(&NORM), render_norm(&b)); }
+    { SegmentTables b = build_segment(); bad += _compare("segment", render_segment(&SEGMENT), render_segment(&b)); }
+    { LineBreakTables b = build_linebreak(); bad += _compare("linebreak", render_linebreak(&LINEBREAK), render_linebreak(&b)); }
+    { StageTable b = build_width(); bad += _compare("width", render_width(&WIDTH), render_width(&b)); }
+    // The derived sets only: the module's other contents are literals (WORD_LOW, GC_ND, the
+    // value-index structs) that no loader assembles, so gen --check covers them in full.
+    {
+        GcTables gc = build_gc();
+        BinaryTables props = build_props();
+        SegmentTables seg = build_segment();
+        LineBreakTables lb = build_linebreak();
+        DerivedTables b = build_derived(&gc, &props, &seg, &lb);
+        bad += _compare("derived", render_derived_sets(&DERIVED), render_derived_sets(&b.sets));
+    }
+    return bad;
+}

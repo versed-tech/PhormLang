@@ -1,0 +1,962 @@
+// ============================================================================
+// tools/run_selftests.phorm -- the module self-tests, FANNED OUT over the cores.
+// ============================================================================
+//
+// Same job as tools/run_selftests.bat: run every scripts/selftests/*.phorm across
+// the config matrix (interpreter / JIT x -O0 / -O2) and report pass/fail. The
+// difference is that this one runs N tests at once.
+//
+// WHY THE BAT CANNOT BE PARALLELISED IN PLACE, which is the reason this exists as
+// a separate driver rather than a flag on that one:
+//   * it selects the config with a process-global `set PHORM_JIT=1`, so two
+//     concurrent runs would fight over one environment;
+//   * it captures each run through ONE shared scratch file, and the bat's own
+//     comment already records what that costs -- two worktrees sharing a %TEMP%
+//     path produced "dozens of bogus failures in BOTH runs";
+//   * cmd has no job pool and no reliable way to collect a child's exit code from
+//     `start /b`.
+// The process module answers all three: per-child `env_keys`/`env_vals` instead of
+// a global `set`, stdout captured IN MEMORY instead of a shared file, and an exit
+// code returned as a value. It also adds `timeout_ms`, so a hung test becomes a
+// failure instead of a wedged stage -- something the bat cannot do at all.
+//
+// WORK ITEM = ONE TEST, ALL FOUR CONFIGS, not one (test, config) pair. Two
+// reasons, and the second is the load-bearing one: it keeps the per-test report
+// shape the bat produces, and it stops a test racing ITSELF. `fs`, `fs_watch_*`,
+// `process` and `mutex` touch real filesystem and OS resources, and four
+// concurrent copies of one test are far likelier to collide than four different
+// tests.
+//
+// THE PMOD PRE-WARM IS NOT OPTIONAL. Cold, every worker would compile `std`
+// concurrently. That is SAFE -- a pmod is published by writing a temp name
+// uniquified with the pid and renaming over it -- but it is N times the work on
+// the single most expensive item in the run. So one test is run serially at each
+// opt level first. Two runs cover all four configs: opt level changes module
+// output and so gets its own pmods, while PHORM_JIT does not.
+//
+// RESULTS GO IN PER-TEST SLOTS, one writer each. Globals are NOT synchronised
+// between actors (two actors incrementing one global lose ~88% of the updates
+// with no diagnostic), so the one shared value is the
+// next position in the schedule, taken with an atomic fetch-add (st_worker): each
+// test is taken by exactly one worker, which writes only its slots, and main reads
+// them after every worker has finished. Output therefore comes out in test order
+// with no sorting, which also makes the log diffable run to run. The schedule is
+// longest first, by the times the last sweep recorded (schedule_order).
+//
+// Usage:  phorm tools/run_selftests.phorm [--workers N] [--threads N]
+//                                         [--set core|ui|numerics|all]... [--cold] [--glob PAT] [--aot]
+//         PHORM_MODULES_PATH must point at scripts/modules (as for the bat).
+//
+// `--set` repeats, a test running when its set is any of those named. It DEFAULTS TO
+// core, matching what the gate runs (it takes the UI kit only under --with-ui). The default has to agree with the gate's or
+// this driver silently measures a different suite than the one being gated: with
+// `all` it reports 472 runs against the gate's 432, and the 40 extra are the UI
+// framework, which is an APPLICATION built on Phorm rather than part of it.
+//
+// `numerics` (`*_numtest.phorm`) is the numerics library (blas, banded, eigen,
+// iterative, rng), a library built on the language: run when that library changes, not
+// with every gate (in the gate it costs ~95 s per self-test pass).
+import std;
+import process;
+import fs;
+import args;
+import module_prewarm;
+import phorm_build;   // tree_program: the tree's compiler per platform
+
+// ---- read-only after setup: every worker reads these, none writes them -----
+string[] g_paths;
+string[] g_names;
+string   g_phorm;
+// 7, measured: this suite's core set runs in 24.0s at 7 workers against 42.4s at 4
+// (5.9x vs 3.4x fan-out over the same 141-146s of summed per-test time), 0 failed
+// either way. Same count the conphorm driver settled on, for the same reason -- a
+// work item here is a whole child process, so more of them in flight wins even
+// though each child's own compile pool then gets less of the machine.
+size_t   g_workers = 7;
+int      g_timeout_ms = 300000;
+// --cold : no pmod from before this sweep is used; every module is compiled from SOURCE
+// once per opt level, by the first child that needs it, and later children load that
+// build (the recompile epoch, g_epoch_stamp). WITHOUT it this sweep is entirely WARM --
+// the pre-warm below builds the pmods once per opt level from whatever cache exists --
+// so the source-compile path is never exercised, and a miscompile that appears only
+// there is invisible to this sweep AND to the gate that runs it.
+//
+// A module miscompiled only from source leaves the warm sweep at 0 failed of 492 on
+// the same binary. Only the first child to import a module runs its source path;
+// every module still gets one per opt level.
+bool     g_cold = false;
+// --aot : run each test as an AHEAD-OF-TIME IMAGE instead,
+// built at -O0 and at -O2 and executed -- two configs per test, since an image is always
+// native code. Same selection, workers, verdict and report as the ordinary sweep.
+bool     g_aot = false;
+// --config (repeatable): which of the four ordinary configs each test runs. Default all;
+// one config alone is how its cost is timed (a JIT -O2 sweep under ASan), and how a sweep
+// spends its time only where a question lives.
+struct SweepCfg {
+    string name;    // the --config spelling, e.g. "jit-O2"
+    string label;   // the failure report's, e.g. "jit -O2"
+    string slug;    // --keep-output's file part, e.g. "jit_O2"
+    bool   jit;
+    string opt;
+};
+SweepCfg[] g_cfgs;
+
+// The four ordinary configs, in the order a test runs them.
+function known_cfgs() -> SweepCfg[] {
+    return [SweepCfg{"interp-O0", "interp -O0", "interp_O0", false, "-O0"},
+            SweepCfg{"interp-O2", "interp -O2", "interp_O2", false, "-O2"},
+            SweepCfg{"jit-O0", "jit -O0", "jit_O0", true, "-O0"},
+            SweepCfg{"jit-O2", "jit -O2", "jit_O2", true, "-O2"}];
+}
+
+// A TEST MAY DECLARE ITS CONFIGS: a line `// selftest-configs: jit-O2` (names as --config
+// spells them, separated by spaces or commas) in its source. For a test whose result does
+// not depend on the engine or the opt level -- program_determinism compares the dumps of
+// child compiles, so its own config only decides how fast the comparison runs, and four
+// copies measured nothing a single one did not (60 s of a 168 s sweep). The
+// configs it runs are those it declares AND this sweep selected, as a mask over g_cfgs; a
+// test without the line runs every selected config. An unknown name is an error.
+// A TEST MAY RUN ALONE: a line `// selftest-exclusive` in its source holds it out of the shared
+// phase, and it runs after every worker has finished, with nothing else of the sweep's running.
+// For a test whose oracle is wall-clock or scheduling: actor_wake's 30 ms / 5 ms deadlines, and
+// iterative's unsynchronized team, whose sweep count is how long a worker ran alone. Under the
+// shared phase the machine is oversubscribed (16 burners: actor_wake fails every run), and a
+// deadline measures the load, not the scheduler.
+function declares_exclusive(string text) -> bool { return find(text, "// selftest-exclusive", 0) != NPOS; }
+
+function declared_cfg_mask(string path) -> Result<string, size_t> {
+    size_t all = (1 << len(g_cfgs)) - 1;
+    FsResult<string> text = read_text(path);
+    if (text.tag != Result<string, string>::ok) {
+        return Result<string, size_t>::error(`cannot read {path}: {text.error}`);
+    }
+    string marker = "// selftest-configs:";
+    size_t at = find(text.ok, marker, 0);
+    if (at == NPOS) { return Result<string, size_t>::ok(all); }
+    size_t from = at + len(marker);
+    size_t eol = find(text.ok, '\n', from);
+    if (eol == NPOS) { eol = len(text.ok); }
+    SweepCfg[] known = known_cfgs();
+    size_t mask = 0;
+    bool named = false;
+    for split(substr(text.ok, from, eol - from), ' ') : word {
+        for split(word, ',') : raw {
+            string_view nm = trim(raw);
+            if (empty(nm)) { continue; }
+            named = true;
+            bool isKnown = false;
+            for known : k { if (k.name == nm) { isKnown = true; } }
+            if (!isKnown) {
+                return Result<string, size_t>::error(`{path}: selftest-configs names '{nm}', not one of interp-O0, interp-O2, jit-O0, jit-O2`);
+            }
+            for g_cfgs : c, i { if (c.name == nm) { mask |= 1 << i; } }
+        }
+    }
+    if (!named) { return Result<string, size_t>::error(`{path}: selftest-configs names no config`); }
+    return Result<string, size_t>::ok(mask);
+}
+
+function cfg_count(size_t mask) -> size_t {
+    size_t n = 0;
+    for 0..len(g_cfgs) : c { if (((mask >> c) & 1) != 0) { ++n; } }
+    return n;
+}
+// The sweep's recompile epoch: a file written once before the first child starts, whose
+// mtime every child compares a pmod against (PHORM_RECOMPILE_SINCE). Under --cold or
+// PHORM_VERIFY a pmod older than it is stale and one newer was built during THIS sweep,
+// under the same flags -- so the first child to need a module compiles it and every later
+// child loads that build. Without it each child would take its own start as the epoch and
+// recompile its whole import stack: 536 builds of `string` per sweep.
+string   g_epoch_stamp;
+// PHORM_PARALLEL_THREADS handed to each child. ONE by default, matching
+// `run_conphorm.phorm`: N children each taking hardware_concurrency/2 is how a 16-core
+// box ends up running 96 threads for 8 processes.
+size_t   g_threads = 1;
+
+// The configs each test runs, a mask over g_cfgs (declared_cfg_mask). Read-only after setup.
+size_t[] g_cfg_mask;
+// Whether each test runs alone, after the shared phase (declares_exclusive). Read-only after setup.
+bool[]   g_exclusive;
+// The order workers take tests in, longest first (schedule_order). Read-only after setup.
+size_t[] g_order;
+// The next position in g_order to take: the one value the workers share, and only through
+// atomic_fetch_add_at.
+size_t   g_next = 0;
+
+// ---- one slot per TEST, written by exactly one worker -----------------------
+string[] g_report;
+size_t[] g_fail;
+i64[]    g_wall_us;
+string[] g_cfg_ms;
+
+// ---- one slot per WORKER, written by that worker only -----------------------
+int[]    g_done;
+
+struct CfgRun {
+    int    exit_code;
+    string out;
+    bool   spawned;
+    i64    ms;
+};
+
+// A child's options: its configuration passed in ITS environment, never set in ours --
+// that is what makes concurrent workers possible at all. Every child this driver starts
+// takes these: a test run, an image build, and the image itself.
+function child_opts(bool jit) -> RunOpts {
+    RunOpts o = RunOpts();   // both streams captured; the env below overrides the inherited one
+    // PHORM_JIT: "1" the JIT (the default), "0" the interpreter. Passed explicitly
+    // either way, so the child's config is stated rather than inherited from
+    // whatever launched this driver.
+    // PHORM_MODULES_PATH is passed EXPLICITLY rather than left to inheritance.
+    // Without it the child cannot find `umap`, which means `umap` is not a TYPE,
+    // which means `umap<string, X>` parses as a COMPARISON -- "Expected ';', got
+    // ','" from a line that is perfectly valid. That is the std-type-name hazard
+    // (a type name claims that word everywhere, and the parser has no variable
+    // scopes), and it surfaces as a parse error in the TEST rather than as a
+    // missing-module error, so it is worth not depending on inheritance for.
+    // THE CHILD INHERITS THIS DRIVER'S ENVIRONMENT, and `env_keys` OVERRIDE it
+    // (`env_replace = false`: the process module merges on Windows and setenv's over the
+    // forked environ on POSIX); process_env_inherit_selftest holds it: a child given one
+    // env_key still sees an unlisted parent variable. That inheritance is what lets a
+    // gate's environment reach this stage -- and it also means a stray PHORM_* in the
+    // launching shell reaches every child. The list below therefore STATES each child's
+    // configuration rather than supplying all of it:
+    //   PHORM_MODULES_PATH -- without it `umap` is not a TYPE, so `umap<string, X>`
+    //                         parses as a COMPARISON and the test fails to parse.
+    //   PHORM_DUMP_ALLOCS  -- the leak gate reads the ledger it prints.
+    //   PHORM_JIT          -- the config under test.
+    //   TEMP / TMP         -- fs::temp_dir() reads them and returns "" without.
+    //   GATE_PHORM_BIN     -- a test that SPAWNS a phorm binary has to be handed the
+    //                         one under test; guessing a path would
+    //                         exercise a DIFFERENT binary, and the ASan sweep is
+    //                         exactly the run where that silently proves nothing.
+    //                         Published from `g_phorm`, which is the binary THIS driver
+    //                         chose, so the two cannot disagree. `run_selftests.sh`
+    //                         takes it as an input and `run_selftests.bat` republishes
+    //                         its own choice, so all three runners agree on the name.
+    //   PHORM_PARALLEL_THREADS -- ONE compile thread per child, so N children do not
+    //                         ask for N x hw/2 between them, as run_conphorm.phorm
+    //                         does: the pool default is hardware_concurrency/2
+    //                         participants PER PROCESS (work_stealing_pool.cpp), so 8
+    //                         concurrent `phorm` processes on a 16-core box would run
+    //                         96 OS threads, a 6x oversubscription.
+    //
+    //                         IT ALSO MAKES THE RUN COMPARABLE. Oversubscription
+    //                         preempts compile threads at arbitrary points, which is
+    //                         the worst possible backdrop for an intermittent that
+    //                         looks like a cross-process ordering bug: every run has a
+    //                         different interleaving and nothing is reproducible.
+    // bench/ab.phorm does the same thing for the same reason.
+    string[] keys = ["PHORM_JIT", "PHORM_DUMP_ALLOCS", "PHORM_MODULES_PATH",
+                     "GATE_PHORM_BIN", "PHORM_PARALLEL_THREADS"];
+    string[] vals;
+    push(vals, jit ? "1" : "0");
+    push(vals, "1");
+    push(vals, getenv_or("PHORM_MODULES_PATH", ""));
+    // Positional: this must be the FOURTH push, to line up with `GATE_PHORM_BIN`.
+    push(vals, g_phorm);
+    // FIFTH, lining up with PHORM_PARALLEL_THREADS. The list is positional, so a new
+    // entry goes at the END of both or the pairing silently shifts.
+    push(vals, to_string(g_threads));
+    //   PHORM_VERIFY -- the parent's own value. Inheritance would carry it too; it is
+    //                   listed so a gate stage's verifier setting is part of the stated
+    //                   child configuration, since a verifier that silently ran in the
+    //                   DRIVER only would read as "the verifier found nothing".
+    //
+    // Appended to BOTH lists together, and only AFTER the fixed five above have
+    // been paired: the fifth `vals` push completes the positional prefix, so a
+    // conditional entry added before it would shift PHORM_PARALLEL_THREADS onto
+    // the wrong key.
+    string verifyVal = getenv_or("PHORM_VERIFY", "");
+    if (!empty(verifyVal)) {
+        push(keys, "PHORM_VERIFY");
+        push(vals, verifyVal);
+    }
+    //   PHORM_FORCE_RECOMPILE -- --cold only: set for the children, not this driver, so
+    //                            the driver's own compile stays warm. Appended to BOTH
+    //                            lists together, so it cannot disturb the alignment above.
+    if (g_cold) {
+        push(keys, "PHORM_FORCE_RECOMPILE");
+        push(vals, "1");
+    }
+    //   PHORM_RECOMPILE_SINCE -- the sweep's recompile epoch (see g_epoch_stamp). Under
+    //                            PHORM_VERIFY or --cold a child treats a pmod as stale only
+    //                            if it predates this stamp, so each module is compiled (and
+    //                            verified) once per opt level for the whole sweep instead of
+    //                            once per child. Ignored by a child with neither set.
+    push(keys, "PHORM_RECOMPILE_SINCE");
+    push(vals, g_epoch_stamp);
+    //   PHORM_WATCHDOG_MS -- armed just UNDER the per-run timeout, so a hung test prints
+    //                        its run thread's and every other thread's stack before the
+    //                        timeout kills it (process.run keeps a timed-out child's
+    //                        output, and the report shows its tail). Nothing pets the
+    //                        watchdog in a plain `phorm`, so it is a deadline, not a
+    //                        progress check -- which is why it sits under the timeout and
+    //                        never in the driver itself (the Linux gate unsets it there).
+    //                        A test that passes takes seconds against a 300 s timeout.
+    // The margin is the time the dump has to finish: symbolizing the stacks takes hundreds
+    // of milliseconds, and a tenth of a short --timeout-ms would kill the child mid-dump.
+    if (g_timeout_ms > 0) {
+        int margin = g_timeout_ms / 2;
+        if (margin > 10000) { margin = 10000; }
+        push(keys, "PHORM_WATCHDOG_MS");
+        push(vals, to_string(g_timeout_ms - margin));
+    }
+    //   PATH -- --aot only: an image finds its `#from` libraries as any executable does,
+    //           and the ones a test uses (sqlite3, pcre2, zlib) sit beside phorm, where a
+    //           JIT run finds them. That directory goes first.
+    if (g_aot) {
+        #if (PLATFORM == "Windows")
+        string sep = ";";
+        #else
+        string sep = ":";
+        #endif
+        push(keys, "PATH");
+        push(vals, parent(g_phorm) + sep + getenv_or("PATH", ""));
+    }
+    o.env_keys = keys;
+    o.env_vals = vals;
+    // The temp directory, stated rather than left to inheritance (process::push_temp_env).
+    push_temp_env(&o);
+    o.timeout_ms = g_timeout_ms;
+    return o;
+}
+
+// --keep-output DIR: every child's output, passing ones included, as DIR/<test>.<config>.log.
+// The sweep otherwise keeps only a failing run's output, so a question about what the
+// passing ones did (which modules each child compiled, under `--flag recompile-reason`)
+// had no record to read.
+string g_keep_dir = "";
+
+function keep_output(string name, string slug, CfgRun* r) -> void {
+    if (len(g_keep_dir) == 0) { return; }
+    must(write_text(join(g_keep_dir, name + "." + slug + ".log"), r.out));
+}
+
+// A failing run's WHOLE output, as <dir>/<test>.<config>.log, where <dir> is --keep-output's
+// or trace/selftest_failures. The report keeps only the end, which can cut a failure down to
+// the last of the names it listed. Returns what the report says.
+string g_fail_dir = "";
+
+function failure_log(string name, string slug, CfgRun* r) -> string {
+    string path = join(g_fail_dir, name + "." + slug + ".log");
+    FsResult<bool> w = write_text(path, r.out);
+    if (w.tag != Result<string, bool>::ok) { return `(cannot write the whole output to {path}: {w.error})`; }
+    return `whole output: {path}`;
+}
+
+// Run one child to completion.
+function run_child(string[] argv, RunOpts o) -> CfgRun {
+    CfgRun res;
+    i64 t0 = timer_start();
+    ProcResult<ProcessResult> r = run(&argv, o);
+    res.ms = i64(timer_elapsed_us(t0)) / 1000;
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        // Not only a failed spawn: a TIMEOUT lands here too, and reporting both as "cannot
+        // spawn" sent a slow cold ASan pre-warm off to look for a wrong path.
+        res.spawned = false;
+        res.exit_code = -1;
+        res.out = r.error;
+        return res;
+    }
+    res.spawned = true;
+    res.exit_code = r.ok.exit_code;
+    res.out = bytes_to_string(&r.ok.stdout) + bytes_to_string(&r.ok.stderr);
+    return res;
+}
+
+// THE PRE-WARM SCRIPT: one program importing every module the selected tests import from the
+// module path, so the pre-warm builds each of them once per opt level before any worker
+// starts. Warming only the first test's imports would leave the rest to the workers, and seven
+// children starting together on a cold module each build it: 147 extra module builds on a cold
+// core sweep. module_prewarm says which lines count.
+function prewarm_script() -> string {
+    return prewarm_program(g_paths, join(temp_dir(), "phorm_selftests_prewarm.phorm"));
+}
+
+// The pre-warm compile at `opt`: the whole compile pool (-1, hardware_concurrency/2), since
+// nothing else runs yet. PHORM_PARALLEL_THREADS is child_opts' FIFTH positional entry.
+function run_prewarm(string script, string opt) -> CfgRun {
+    RunOpts o = child_opts(false);
+    o.env_vals[4] = "-1";
+    string[] argv = [g_phorm, opt, script];
+    return run_child(argv, o);
+}
+
+// Run one (test, config) through phorm.
+function run_cfg(string script, bool jit, string opt) -> CfgRun {
+    string[] argv = [g_phorm, opt, script];
+    return run_child(argv, child_opts(jit));
+}
+
+// Run one test as an AOT image at `opt`: build it with `phorm --aot`, then run the exe. The
+// image sits BESIDE ITS SCRIPT (`<test>.O2[.exe]`): a test that finds its files relative to
+// the running program (`parent(args()[0])`) is handed the script by a JIT run, and placing
+// the exe there keeps that answer the same. The exe and its object are removed afterwards.
+// A failed build is reported as the build's output.
+function aot_cfg(string script, string opt) -> CfgRun {
+    #if (PLATFORM == "Windows")
+    string exe_ext = ".exe";
+    string obj_ext = ".obj";
+    #else
+    string exe_ext = "";
+    string obj_ext = ".o";
+    #endif
+    // "-O2" -> "<dir>/<test>.O2"
+    string base = join(parent(script), stem(script) + "." + substr(opt, 1, len(opt) - 1));
+    string exe = base + exe_ext;
+    string[] build = [g_phorm, opt, "--aot", "-o", exe, script];
+    CfgRun built = run_child(build, child_opts(false));
+    if (!built.spawned || built.exit_code != 0) {
+        built.out = "the image did not build:\n" + built.out;
+        if (built.exit_code == 0) { built.exit_code = 1; }
+        // The build may have failed before writing it. One file: remove, not the recursive
+        // remove_all, which would leave this worker actor's stack without a static bound.
+        if (exists(base + obj_ext)) { must(remove(base + obj_ext)); }
+        return built;
+    }
+    string[] image = [exe];
+    CfgRun ran = run_child(image, child_opts(false));
+    // Build + run, comparable to a JIT config's time, which includes its compile.
+    ran.ms += built.ms;
+    must(remove(exe));
+    must(remove(base + obj_ext));
+    return ran;
+}
+
+// Shell-style match of a whole file name: `*` is any run, `?` any one character.
+// Backtracks only to the most recent `*`, which is enough because a later `*`
+// subsumes every choice an earlier one could make.
+function glob_match(string name, string pattern) -> bool {
+    size_t n = 0;
+    size_t p = 0;
+    size_t star = NPOS;
+    size_t resume = 0;
+    while (n < len(name)) {
+        if (p < len(pattern) && (pattern[p] == '?' || pattern[p] == name[n])) {
+            ++n;
+            ++p;
+        } else if (p < len(pattern) && pattern[p] == '*') {
+            star = p;
+            resume = n;
+            ++p;
+        } else if (star != NPOS) {
+            p = star + 1;
+            ++resume;
+            n = resume;
+        } else {
+            return false;
+        }
+    }
+    while (p < len(pattern) && pattern[p] == '*') { ++p; }
+    return p == len(pattern);
+}
+
+// The whole verdict for one (test, config), mirroring the bat's three checks so a
+// migrated test keeps the same coverage: the test's own [FAIL], a compiler
+// `error:`, a non-zero exit, and the allocator ledger. The leak check is the one
+// most easily lost -- a leaking test still reports every value correctly.
+//
+// Returns WHY, not whether: "" for a pass, else the exit code and every output line that
+// tripped a check. The log shows this reason, so it can never disagree with the verdict.
+// A test's own failure line: testkit's `[FAIL] ...`, or the bare `FAIL <name>: ...` /
+// `FAIL: ...` the web tests print (http_conformance, http_stream, websocket, ws_client,
+// monitor_by_id). Matching only the bracketed form would report such a failure as a bare
+// "exit code 1", never showing the one line saying which check failed.
+function is_fail_line(string_view line) -> bool {
+    if (find(line, "[FAIL]") != NPOS) { return true; }
+    string_view t = trim(line);
+    return starts_with(t, "FAIL ") || starts_with(t, "FAIL:");
+}
+
+function cfg_failure(CfgRun* r) -> string {
+    if (!r.spawned) { return `the child did not run to completion: {r.out}\n`; }
+    string why = "";
+    if (r.exit_code != 0) { why += `exit code {r.exit_code}\n`; }
+    size_t shown = 0;
+    string_view[] lines = split(r.out, '\n');
+    for lines : line {
+        string l = line;
+        // A clobber-verifier finding fails the run. The verifier exits 0 and the test
+        // still prints its own [ok], so without this a finding is invisible here --
+        // and this stage is the only place the std modules' runtime paths get compiled
+        // at all four configs, so it is the only place some of them can be caught.
+        // A clean run prints "[ALLOC] live=0 allocations"; anything else outlived
+        // __phorm_fini. Matched by EXCLUDING the clean line rather than by a numeric
+        // pattern, so live=10 cannot slip past a "[1-9]" style test.
+        // A run with the tracker off says so ("[ALLOC] not tracked"): the leak gate asked for
+        // a ledger and got none, which is a failure, never a clean run.
+        bool leak = (contains(l, "[ALLOC] live=") && !contains(l, "live=0 allocations")) || contains(l, "[ALLOC] not tracked");
+        if (is_fail_line(line) || contains(l, "error:") || contains(l, "[VERIFY]") || leak) {
+            if (shown < 20) { why += l; why += "\n"; }
+            ++shown;
+        }
+    }
+    if (shown > 20) { why += `... and {shown - 20} more such lines\n`; }
+    return why;
+}
+
+// One (test, config) verdict into the work item's tally: the first failure keeps its config,
+// its reason, and the END of its output -- where a run that died stopped. A crash keeps its
+// whole report instead (from `[CRASH]`: the fault, the Phorm stack, every thread), which the
+// tail cut to its last thread's frames: a one-in-a-thousand crash then named no function.
+function note_cfg(CfgRun* r, string name, string slug, string label, size_t* fails, string* firstbad) -> void {
+    string why = cfg_failure(r);
+    if (empty(why)) { return; }
+    ++fails;
+    string whole = failure_log(name, slug, r);
+    if (!empty(firstbad)) { return; }
+    size_t n = len(r.out);
+    size_t crash = find(r.out, "[CRASH]");
+    if (crash != NPOS) {
+        size_t upto = n - crash > 20000 ? crash + 20000 : n;
+        firstbad = `config {label}\n{why}  {whole}\n  ---- crash report ----\n{substr(r.out, crash, upto - crash)}`;
+        return;
+    }
+    size_t from = n > 600 ? n - 600 : 0;
+    firstbad = `config {label}\n{why}  {whole}\n  ---- last output ----\n{substr(r.out, from, n - from)}`;
+}
+
+// Pull the test's own report line out of its output, so a passing test shows what
+// it measured rather than just its file name.
+function report_line(string out, string fallback) -> string {
+    size_t at = find(out, "[ok]");
+    if (at == NPOS) { return `  [ok]   {fallback}`; }
+    size_t end = find(out, "\n", at);
+    if (end == NPOS) { end = len(out); }
+    // The child writes its stdout in TEXT mode, so the line ends "\r\n" and slicing
+    // to the "\n" keeps the CR. The caller appends `  wall=...` to this string, and
+    // that CR returned the cursor to column 0 first -- every test took two lines in
+    // the gate log instead of one.
+    if (end > at && charAt(out, end - 1) == '\r') { --end; }
+    return substr(out, at, end - at);
+}
+
+// Test k, every config it runs, into its slots.
+function run_test(size_t k) -> void {
+    string script = g_paths[k];
+    string name = g_names[k];
+    size_t fails = 0;
+    string rep = "";
+    i64 t0 = timer_start();
+    // The configs run SEQUENTIALLY inside one work item. See the header:
+    // this is what keeps a test from racing itself.
+    string firstbad = "";
+    string o2_out = "";
+    if (g_aot) {
+        CfgRun a = aot_cfg(script, "-O0");
+        note_cfg(&a, name, "image_O0", "image -O0", &fails, &firstbad);
+        CfgRun b = aot_cfg(script, "-O2");
+        note_cfg(&b, name, "image_O2", "image -O2", &fails, &firstbad);
+        o2_out = b.out;
+        g_cfg_ms[k] = `(image O0 {a.ms} / O2 {b.ms})`;
+    } else {
+        // The report line comes from the interp -O2 run when it ran (the test's own
+        // line), else from the last config run.
+        string ms = "";
+        bool fromInterpO2 = false;
+        for 0..len(g_cfgs) : c {
+            if (((g_cfg_mask[k] >> c) & 1) == 0) { continue; }
+            SweepCfg* sc = &g_cfgs[c];
+            CfgRun r = run_cfg(script, sc.jit, sc.opt);
+            note_cfg(&r, name, sc.slug, sc.label, &fails, &firstbad);
+            keep_output(name, sc.slug, &r);
+            if (!fromInterpO2) { o2_out = r.out; }
+            if (sc.name == "interp-O2") { fromInterpO2 = true; }
+            if (!empty(ms)) { ms += ", "; }
+            ms += `{sc.label} {r.ms}`;
+        }
+        g_cfg_ms[k] = `({ms})`;
+    }
+    i64 us = i64(timer_elapsed_us(t0));
+    // On success the test's OWN report line; on failure what note_cfg kept,
+    // because a count cannot distinguish "the test failed" from "the child never
+    // ran" and those need opposite fixes. The bat does the same by `type`ing its
+    // scratch file on failure.
+    if (fails > 0) { rep = firstbad; } else { rep = report_line(o2_out, name); }
+    g_report[k] = rep;
+    g_fail[k] = fails;
+    g_wall_us[k] = us;
+}
+
+// The shared tests: each worker takes the next test in g_order when it is free; the exclusive
+// ones wait for main. A fixed stride (worker id takes id, id + N, ...) would leave whichever
+// worker drew the long tests running alone at the end: 282 s modelled for a gate's 284 tests on
+// 7 workers, against 184 s taken longest first.
+actor st_worker(size_t id) {
+    while (true) {
+        size_t j = atomic_fetch_add_at(&g_next, size_t(1));
+        if (j >= len(g_order)) { break; }
+        size_t k = g_order[j];
+        if (!g_exclusive[k]) { run_test(k); }
+    }
+    g_done[id] = 1;
+}
+
+// Where each test's wall time from earlier sweeps is kept, `name<TAB>ms` a line, under trace/
+// so no two checkouts share one. It orders the next sweep; nothing else reads it.
+function durations_path() -> string { return join("trace", "selftest_durations.tsv"); }
+
+// The recorded times, or none when the file is missing or a line does not parse.
+function read_durations() -> umap<string, int> {
+    umap<string, int> d;
+    FsResult<string> text = read_text(durations_path());
+    if (text.tag != Result<string, string>::ok) { return d; }
+    for split(text.ok, '\n') : line {
+        string_view[] f = split(*line, '\t');
+        int ms = 0;
+        if (len(f) == 2 && parse_int(f[1], &ms)) { set(d, string(f[0]), ms); }
+    }
+    return d;
+}
+
+// This sweep's times over the recorded ones: a test it did not run keeps its old entry.
+function write_durations(umap<string, int>* d) -> void {
+    for 0..len(g_names) : i { set(*d, g_names[i], int(g_wall_us[i] / 1000)); }
+    string out;
+    for *d : name, ms { out += `{*name}\t{*ms}\n`; }
+    FsResult<bool> w = write_text(durations_path(), out);
+    if (w.tag != Result<string, bool>::ok) { print(`run_selftests: cannot record durations: {w.error}`); }
+}
+
+struct Scheduled {
+    size_t k;
+    bool   known;
+    int    ms;
+};
+
+// Longest first, by each test's last recorded time; a test with none goes first, as the most
+// likely to be long (it is new, or the file is). Ties keep the listing's order.
+function schedule_order(umap<string, int>* d) -> size_t[] {
+    Scheduled[] s;
+    for 0..len(g_names) : i {
+        Scheduled e;
+        e.k = i;
+        e.known = contains(*d, g_names[i]);
+        e.ms = e.known ? *get(*d, g_names[i]) : 0;
+        s.push(e);
+    }
+    sort(s, lambda(const Scheduled a, const Scheduled b) -> bool {
+        if (a.known != b.known) { return !a.known; }
+        if (a.ms != b.ms) { return a.ms > b.ms; }
+        return a.k < b.k;
+    });
+    size_t[] order;
+    for s : e { order.push(e.k); }
+    return order;
+}
+
+// The machine-readable verdict: the last line of a run,
+// stating its denominator, so "ran nothing" can never read as "passed".
+function print_gate_result(size_t attempted, size_t failed) -> void {
+    string verdict = failed == 0 && attempted > 0 ? "PASS" : "FAIL";
+    print(`GATE-RESULT: selftests verdict={verdict} attempted={attempted} failed={failed}`);
+}
+
+// The local CPU lock (tools/cpu_lock.ps1, on Linux tools/cpu_lock.sh: the same flags and
+// rules), an unpinned slot. Its owner is THIS process, so it is held for the whole sweep and
+// freed when the process exits: no release to miss on an early return. Under a gate the
+// caller already holds one and this is granted at once, as part of that run.
+function take_cpu_lock(char* arg0) -> bool {
+    #if (PLATFORM == "Windows")
+    string[] argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                     join(parent(arg0), "cpu_lock.ps1")];
+    #else
+    string[] argv = ["bash", join(parent(arg0), "cpu_lock.sh")];
+    #endif
+    push(argv, string("-Acquire"));
+    push(argv, string("unpinned"));
+    push(argv, string("-What"));
+    push(argv, `run_selftests ({cwd()})`);
+    RunOpts o = RunOpts();
+    o.stdout_mode = Stdio::Inherit;
+    o.stderr_mode = Stdio::Inherit;
+    ProcResult<ProcessResult> r = run(&argv, o);
+    return r.tag == Result<string, ProcessResult>::ok && r.ok.exit_code == 0;
+}
+
+// The set a test file belongs to, by its `_<set>test.phorm` suffix.
+function test_set(const string* name) -> const char* {
+    if (contains(name, "_uitest.phorm")) { return "ui"; }
+    if (contains(name, "_numtest.phorm")) { return "numerics"; }
+    return "core";
+}
+
+function wants_set(const Array<string_view>* sets, const char* set) -> bool {
+    for sets : s {
+        if (s == set || s == "all") { return true; }
+    }
+    return false;
+}
+
+function main(int argc, char** argv) -> int {
+    // The `args` module owns option parsing, and it is worth naming what that buys
+    // here rather than hand-rolling an argv loop: `with_choices` makes an
+    // out-of-range `--set` IMPOSSIBLE (the hand-rolled loop let an unknown name
+    // fall through both filters below and silently run the WIDEST set -- a typo
+    // ran the whole UI kit), `int_opt` validates the numbers, and
+    // `parse_args_strict` REFUSES an unknown option instead of ignoring it.
+    ArgSpec[] specs = [
+        with_default(int_opt("workers", 0,
+            "concurrent test processes (default 7)"), "0"),
+        repeatable(with_choices(str_opt("set", 0,
+            "which suite; repeat for several (default: core, as the gate): core = the language, ui = the UI application kit, numerics = the numerics library"),
+            ["core", "ui", "numerics", "all"])),
+        with_default(str_opt("phorm", 0,
+            "phorm to test (default: the cwd tree's, x64/Release on Windows, its Linux build elsewhere)"), ""),
+        with_default(int_opt("timeout-ms", 0,
+            "per-run timeout"), "0"),
+        with_default(int_opt("threads", 0,
+            "PHORM_PARALLEL_THREADS handed to each child (default 1)"), "1"),
+        flag("cold", 0,
+            "compile every run from SOURCE instead of reusing cached pmods"),
+        with_default(str_opt("glob", 0,
+            "only test files whose NAME matches this pattern (* and ?), within the set"), ""),
+        flag("aot", 0,
+            "run each test as an ahead-of-time image (phorm --aot) at -O0 and -O2 instead"),
+        repeatable(with_choices(str_opt("config", 0,
+            "run only this config; repeat for several (default: all four)"),
+            ["interp-O0", "interp-O2", "jit-O0", "jit-O2"])),
+        with_default(str_opt("keep-output", 0,
+            "write every child's output, passing ones too, to DIR/<test>.<config>.log"), "")
+    ];
+    ArgsResult<ArgResult> pa = parse_args_strict(args_view(argc, argv), specs);
+    if (pa.tag != Result<string, ArgResult>::ok) {
+        print(`run_selftests: {pa.error}`);
+        print(format_usage("run_selftests", specs));
+        return 2;
+    }
+    ArgResult opts = pa.ok;
+    string_view[] sets = get_all(&opts, "set");
+    if (empty(sets)) { push(sets, "core"); }
+    g_phorm = get_str_or(&opts, "phorm", "");
+    int w = get_int_or(&opts, "workers", 0);
+    if (w > 0) { g_workers = w; }
+    int tmo = get_int_or(&opts, "timeout-ms", 0);
+    if (tmo > 0) { g_timeout_ms = tmo; }
+    int threads = get_int_or(&opts, "threads", 1);
+    if (threads > 0) { g_threads = threads; }
+    g_cold = get_flag(&opts, "cold");
+    g_keep_dir = get_str_or(&opts, "keep-output", "");
+    if (len(g_keep_dir) > 0) { must(mkdir(g_keep_dir)); }
+    if (len(g_keep_dir) > 0) {
+        g_fail_dir = g_keep_dir;
+    } else {
+        must(mkdir("trace"));
+        g_fail_dir = join("trace", "selftest_failures");
+        must(mkdir(g_fail_dir));
+    }
+    g_aot = get_flag(&opts, "aot");
+    SweepCfg[] known = known_cfgs();
+    // The choices are checked by args, so every name here is one of `known`. Kept in
+    // `known`'s order whatever order they were given in.
+    string_view[] want = get_all(&opts, "config");
+    if (empty(want)) {
+        g_cfgs = known;
+    } else {
+        if (g_aot) {
+            print("run_selftests: --config selects among the ordinary configs; --aot has its own two");
+            return 2;
+        }
+        for 0..len(known) : c {
+            bool picked = false;
+            for 0..len(want) : w { if (want[w] == known[c].name) { picked = true; } }
+            if (picked) { push(g_cfgs, known[c]); }
+        }
+    }
+    size_t configs = g_aot ? 2 : len(g_cfgs);
+    string glob = get_str_or(&opts, "glob", "");
+    // ABSOLUTE, via fs::cwd(). A relative "x64/Release/phorm.exe" is resolved by
+    // the CHILD rather than by us, and it did not resolve -- so the failure landed
+    // as "cannot spawn", which says nothing about the cause. Joining cwd here means
+    // the path this driver reports is the path it actually tried. Off Windows the
+    // tree's Linux build (phorm_build).
+    if (len(g_phorm) == 0) { g_phorm = tree_program(cwd(), "phorm"); }
+    if (!take_cpu_lock(argv[0])) {
+        print("run_selftests: could not take the local CPU lock (tools/cpu_lock.ps1)");
+        return 2;
+    }
+
+    FsResult<Array<DirEntry>> ls = list_dir("scripts/selftests");
+    if (ls.tag != Result<string, Array<DirEntry>>::ok) {
+        print("run_selftests: cannot list scripts/selftests");
+        return 2;
+    }
+    Array<DirEntry> entries = ls.ok;
+    for entries : e {
+        if (!e.is_file) { continue; }
+        if (!contains(e.name, "_selftest.phorm") && !contains(e.name, "_uitest.phorm")
+            && !contains(e.name, "_numtest.phorm")) { continue; }
+        // A test joins its set by what it is CALLED, matching the full
+        // `_<set>test.phorm` suffix. Never a bare substring: `contains(e.name, "ui")`
+        // would drop `builder_selftest` out of the set the gate runs.
+        if (!wants_set(&sets, test_set(e.name))) { continue; }
+        if (len(glob) > 0 && !glob_match(e.name, glob)) { continue; }
+        // An image sweep has its own two configs; a declaration names ordinary ones.
+        size_t mask = (1 << len(g_cfgs)) - 1;
+        if (!g_aot) {
+            Result<string, size_t> declared = declared_cfg_mask(e.path);
+            if (declared.tag != Result<string, size_t>::ok) {
+                print(`run_selftests: {declared.error}`);
+                return 2;
+            }
+            mask = declared.ok;
+            if (mask == 0) {
+                print(`  not run: {e.name} (its selftest-configs are all outside this sweep's --config)`);
+                continue;
+            }
+        }
+        FsResult<string> src = read_text(e.path);
+        if (src.tag != Result<string, string>::ok) {
+            print(`run_selftests: cannot read {e.path}: {src.error}`);
+            return 2;
+        }
+        push(g_paths, e.path);
+        push(g_names, e.name);
+        push(g_cfg_mask, mask);
+        push(g_exclusive, declares_exclusive(src.ok));
+    }
+    size_t n = len(g_paths);
+    if (n == 0) {
+        print("run_selftests: no tests matched");
+        print_gate_result(0, 0);
+        return 2;
+    }
+
+    resize(g_report, n);
+    resize(g_fail, n);
+    resize(g_wall_us, n);
+    resize(g_cfg_ms, n);
+    resize(g_done, g_workers);
+    umap<string, int> durations = read_durations();
+    g_order = schedule_order(&durations);
+
+    string mode = g_cold ? ", COLD (each module compiled from source once per opt level)" : "";
+    if (g_aot) { mode += ", as AOT images (-O0, -O2)"; }
+
+    // The recompile epoch, written BEFORE the first child (the pre-warm included), so every
+    // pmod a child of this sweep writes is newer than it. write_text truncates an existing
+    // file, which is what moves its mtime to now.
+    g_epoch_stamp = join(temp_dir(), g_cold ? "phorm_selftests_cold.epoch" : "phorm_selftests.epoch");
+    FsResult<bool> stamped = write_text(g_epoch_stamp, "");
+    if (stamped.tag != Result<string, bool>::ok) {
+        print(`run_selftests: cannot write the recompile epoch {g_epoch_stamp}: {stamped.error}`);
+        return 2;
+    }
+    // The thread count is in the banner for the same reason `run_conphorm` puts it there:
+    // a run's concurrency is part of what it measured, and a log that omits it cannot be
+    // compared with another.
+    size_t planned = 0;
+    for g_cfg_mask : m { planned += g_aot ? configs : cfg_count(m); }
+    print(`=== Phorm module self-tests, {g_workers} workers x {g_threads} compile threads, {n} tests x {configs} configs ({planned} runs){mode} ===`);
+
+    // PRE-WARM, serially, one run per OPT LEVEL. See the header: without this every
+    // worker compiles std at once -- safe, but N times the work on the most
+    // expensive item in the run.
+    //
+    // Under --cold the pre-warm IS the from-source compile: it runs after the epoch
+    // stamp, so its pmods are newer than the epoch and every later child loads them.
+    {
+        i64 tw = timer_start();
+        string warm = prewarm_script();
+        // Only the opt levels a selected config compiles at (AOT builds at both). A level
+        // nobody runs is left as a passing no-run.
+        bool needO0 = g_aot;
+        bool needO2 = g_aot;
+        for 0..len(g_cfgs) : c {
+            if (g_cfgs[c].opt == "-O0") { needO0 = true; } else { needO2 = true; }
+        }
+        CfgRun w0;
+        w0.spawned = true;
+        if (needO0) { w0 = run_prewarm(warm, "-O0"); keep_output("prewarm", "interp_O0", &w0); }
+        CfgRun w2;
+        w2.spawned = true;
+        if (needO2) { w2 = run_prewarm(warm, "-O2"); keep_output("prewarm", "interp_O2", &w2); }
+        if (!w0.spawned || !w2.spawned) {
+            print(`run_selftests: the pmod pre-warm did not complete under {g_phorm}: {!w0.spawned ? w0.out : w2.out}`);
+            return 2;
+        }
+        // A pre-warm that did not compile leaves its modules to the workers again; the
+        // sweep still runs, but the reason has to be visible.
+        if (w0.exit_code != 0 || w2.exit_code != 0) {
+            print(`  pmod pre-warm FAILED (rc {w0.exit_code} / {w2.exit_code}) -- {warm}:`);
+            print(w0.exit_code != 0 ? w0.out : w2.out);
+        }
+        print(`  pmod pre-warm: {i64(timer_elapsed_us(tw)) / 1000} ms`);
+    }
+
+    i64 t0 = timer_start();
+    // SPAWNED WITH 128 KB, because every one of these workers runs `CreateProcess` on its
+    // own fiber: `st_worker` shells out to phorm.exe once per test per config. The default
+    // 16 KB is not close to enough -- `CreateProcessInternalW`'s frame ALONE is ~9,300
+    // bytes of MAX_PATH-sized buffers, and the guard page lands ~16,100 bytes in, so the
+    // run dies with a bare segfault right after the pre-warm line and before any test
+    // reports. It only shows up under JIT, because the interpreter keeps Phorm frames in
+    // its own structures while JIT-compiled frames sit on the fiber stack.
+    //
+    // Same cause and same fix as `webserver`'s `_connection`; 128 KB is this codebase's
+    // settled budget for a Win32-calling actor.
+    //
+    // The size is stated here rather than left to the default because a fiber-stack overflow
+    // here can bypass every detection layer (the proactive RSP check is emitted only at loop
+    // heads in the ACTOR BODY, never in callees like these, and the vectored handler cannot run
+    // when the overflow leaves it no stack). The process just disappears, with no crash report,
+    // no minidump and no [FAIL] line, which reads as a test-runner bug rather than a stack
+    // size. Measured at --workers 2: 16 KB dies, 32 KB and up complete every run.
+    for 0..g_workers : w { spawn<128>(st_worker, w); }
+    // Poll for completion. Each worker owns g_done[id], so this reads slots with a
+    // single writer each.
+    bool all_done = false;
+    while (!all_done) {
+        sleep_ms(5);
+        all_done = true;
+        for 0..g_workers : w {
+            if (g_done[w] == 0) { all_done = false; }
+        }
+    }
+    // Then each exclusive test, alone (declares_exclusive).
+    for 0..n : i {
+        if (!g_exclusive[i]) { continue; }
+        print(`  exclusive, run alone: {g_names[i]}`);
+        run_test(i);
+    }
+    i64 wall_us = i64(timer_elapsed_us(t0));
+    write_durations(&durations);
+
+    size_t failed = 0;
+    size_t runs = 0;
+    i64 sum_us = 0;
+    for 0..n : i {
+        string rep = g_report[i];
+        i64 us = g_wall_us[i];
+        sum_us += us;
+        size_t ran = g_aot ? configs : cfg_count(g_cfg_mask[i]);
+        runs += ran;
+        if (g_fail[i] > 0) {
+            print(`  [FAIL] {g_names[i]}  ({g_fail[i]} of {ran} configs)`);
+            // Every failed test prints why its first failing config failed (note_cfg
+            // bounds it). A count alone cannot distinguish "the test failed" from "the
+            // child never ran", and those need opposite fixes; and a second failure
+            // left unreported cannot be diagnosed from the log once it does not repeat.
+            print("  ---- first failing config ----");
+            print(rep);
+            print("  ---- end ----");
+            failed += g_fail[i];
+        } else {
+            print(`{rep}  wall={us / 1000}ms {g_cfg_ms[i]}`);
+        }
+    }
+    print("");
+    // sum / wall is the speedup actually achieved. It is bounded by the LONGEST
+    // single test, because a work item is never split across workers -- so a
+    // 7-second `fs` sets the floor no matter how many cores are free.
+    print(`Self-tests: {failed} failed of {runs} runs`);
+    // TENTHS, because these are integers: a plain `sum_us / wall_us` truncates,
+    // and the one number this line exists to report is the one it loses -- a real
+    // 1.5x fan-out printed "1x", which reads as "the parallelism does nothing".
+    i64 sp10 = wall_us > 0 ? (sum_us * 10) / wall_us : 0;
+    print(`  wall {wall_us / 1000} ms, summed per-test {sum_us / 1000} ms, speedup {sp10 / 10}.{sp10 % 10}x`);
+    print_gate_result(runs, failed);
+    if (failed > 0) { return 1; }
+    return 0;
+}

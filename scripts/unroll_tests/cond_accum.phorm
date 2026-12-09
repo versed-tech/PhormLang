@@ -1,0 +1,2 @@
+import string;
+function main() -> int { int s=0; for 0..10 : i { if (int(i) % 2 == 0) { s = s + int(i); } } print(`r={s}`); return 0; }

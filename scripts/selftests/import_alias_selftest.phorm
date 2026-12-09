@@ -1,0 +1,21 @@
+// `import M as A`: every way of reaching a module's member through its alias. The alias
+// must not be handed to the module store as a module name ("Cannot find module 'm'"),
+// used as the module a qualified call filters by, or declared as the qualifier of the
+// module's globals -- which IRGen, knowing modules only by name, cannot resolve.
+import math;
+import testkit;
+import math as m;
+import alias_dep_mod;
+
+function main() -> int {
+    int fails = 0;
+    double s = m.sin(0.0);   // a function, called
+    fails += eq_i("function called through the alias", int(s * 1000.0), 0);
+    // The same, taken as a value: math has a scalar and an array `cos`, so the binding's type
+    // says which.
+    function_ptr(double) -> double f = m.cos;
+    fails += eq_i("function as a value through the alias", int(f(0.0) * 1000.0), 1000);
+    fails += eq_i("constant through the alias", int(m.PI * 1000.0), 3141);
+    fails += eq_i("a module that imports under an alias", int(alias_dep_cos0() * 1000.0), 1000);
+    return fails;
+}

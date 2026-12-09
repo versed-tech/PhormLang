@@ -1,0 +1,2920 @@
+// The widget tree on the GL surface, driven by a command registry with a
+// VS-Code-style palette.
+//
+//   phorm.exe --flag modules-path=<repo>\scripts\modules --flag jit=1 \
+//             <repo>\scripts\ui_gl_demo.phorm
+//
+// Opens a window, so unlike the terminal demo it does not care what launched
+// it -- no console, no pipe check, no raw mode.
+//
+// Widget construction, layout, painting and key handling are independent of
+// the surface; only enter/poll/present differ. That is the surface swap working:
+// the cell buffer is the contract and the widget kit never learned which
+// backend it draws to.
+//
+// Absent here, unlike on the terminal path: escape
+// sequence decoding, capability negotiation, the pending-wrap erase hazard,
+// SGR attributes a terminal may ignore, and the Ctrl+I/Tab family of
+// collisions. Ctrl+Shift+P works because the window says so.
+
+import std;
+import fs;
+import ui;
+import ui_pack;
+import ui_style;
+import ui_core;
+import ui_widget_gen;
+import ui_cmd;
+import ui_gl;
+import ui_app;
+import ui_kit;
+import ui_config;
+import ui_table;
+import unidiff;
+
+// The widget set, and the tree generated from it.
+//
+// APPLICATION-OWNED, which is the point: the enum is generated in ONE unit, so
+// every `#module_dir` feeding it has to be in that unit. An app wanting a widget
+// the kit never heard of drops a module in a directory and names that directory
+// here -- the kit ships widgets and a generator, not a fixed tree.
+#module_dir "scripts/modules/uiw";
+
+using enum Widget = #graft ui_widget_enum("scripts/modules/uiw");
+using struct WidgetTree = #graft ui_widget_tree();
+#graft ui_widget_dispatch("scripts/modules/uiw");
+
+// ---------------------------------------------------------------------------
+// The accessor preamble: the kit's names, over the generated tree.
+//
+// It lives here rather than in a shared module because a module cannot export
+// the TYPE -- `using struct X = #graft ...` registers a name in the unit that
+// writes it. (An `export using` alias, including a function_ptr alias, does
+// cross a module boundary; whether the GRAFT case is genuinely different is
+// untested.) The widget wrappers are in `ui_kit`, generic over the tree, and
+// `add_<kind>(t, state)` comes from the generator itself -- which keeps the
+// widget SET open while the API over the standard set is not retyped per app.
+// ---------------------------------------------------------------------------
+
+// One line of the demo's diff, for the reason `_tree_row` exists: this is a list
+// of DATA, and the less machinery around it the more obvious that is. Unhighlighted:
+// the kit draws the band, and colouring the code is an application's.
+function _diff_row(int node, string text, u8 kind) -> void {
+    diff.State* d = as_diff(&_tree.nodes, node);
+    if (d !=@ null) { diff.add_line(d, text, kind); }
+}
+
+// One row of the demo's file listing. A helper because the alternative is
+// `as_tree(...)` spelled out at every row, and this is a list of DATA -- the
+// clearer that reads, the more obvious it is that only the data is made up.
+function _tree_row(int node, string name, i32 depth, bool isDir, u8 vcs) -> void {
+    tree.State* t = as_tree(&_tree.nodes, node);
+    if (t ==@ null) { return; }
+    int idx = tree.add(t, name, depth, isDir);
+    tree.set_vcs(t, idx, vcs);
+}
+
+function tree_pane_set_name(WidgetTree* wt, int node, string name) -> void {
+    tree.State* t = as_tree(&wt.nodes, node);
+    if (t !=@ null) { tree.set_name(t, name); }
+}
+
+function diff_pane_set_name(WidgetTree* wt, int node, string name) -> void {
+    diff.State* d = as_diff(&wt.nodes, node);
+    if (d !=@ null) { diff.set_name(d, name); }
+}
+
+function _diff_file(int node, string path) -> void {
+    diff.State* d = as_diff(&_tree.nodes, node);
+    if (d !=@ null) { diff.add_file(d, path); }
+}
+
+function doc_pane_set_name(WidgetTree* wt, int node, string name) -> void {
+    doc.State* d = as_doc(&wt.nodes, node);
+    if (d !=@ null) { doc.set_name(d, name); }
+}
+
+function _doc_prose(int node, string text) -> void {
+    doc.State* d = as_doc(&_tree.nodes, node);
+    if (d !=@ null) { doc.add_prose(d, text); }
+}
+
+// A code block in a DOC, unhighlighted: `doc` takes spans for an application that has a
+// highlighter, and the kit has none.
+function _doc_code(int node, string text) -> void {
+    doc.State* d = as_doc(&_tree.nodes, node);
+    if (d !=@ null) { doc.add_code(d, text); }
+}
+
+function _doc_heading(int node, string text) -> void {
+    doc.State* d = as_doc(&_tree.nodes, node);
+    if (d !=@ null) { doc.add_heading(d, text); }
+}
+
+function handle_node_key(WidgetTree* t, int idx, KeyEvent k) -> bool {
+    if (idx < 0 || idx >= int(len(t.nodes))) { return false; }
+    return widget_key(&t.nodes[size_t(idx)], k).tag != WidgetCmd::Ignore;
+}
+
+function focus_next(WidgetTree* t) -> void { tree_focus_next(t); }
+// QUALIFIED, because `ui_gl` reaches `gl_kit` and both define a `Rect`: the
+// LAYOUT one a widget is given, and the DRAW one a quad is placed at. Every use
+// in this file is the layout rect.
+function paint_tree_at(WidgetTree* t, ui.Rect r) -> void { tree_paint(t, r); }
+// One window's worth: the caller has already begun the frame, so this paints just
+// the root that window shows. The single-window wrapper above stays for the
+// scene-composition paths, which have one window by construction.
+function paint_tree_at_root(WidgetTree* t, int root, ui.Rect r) -> void {
+    tree_paint_root(t, root, r);
+}
+
+// The gap between the two halves of a split is the `split` STYLE, and it is not
+// decoration: a stack with NO gap has no splitter, because there would be nowhere
+// to grab that is not already a click on a child, and widening the band into the
+// children would steal their clicks. So a pack setting it to zero takes away the
+// ability to resize a split -- which is a real consequence and the reason this is
+// written down beside the name rather than left as a number in the pack.
+
+// ---------------------------------------------------------------------------
+// Structural surgery: split and merge
+//
+// These name widget kinds -- "the Tabs owning this node", "wrap it in a Tabs" --
+// which is why they live in the APPLICATION and not in the kit. The generator
+// must stay kind-agnostic or the open widget set stops being open; the unit
+// that generates the tree is the one allowed to know what is in it.
+// ---------------------------------------------------------------------------
+
+// Chrome on every container, applied after a layout change.
+//
+// A container the tree layer just built carries its type's DEFAULT metrics, and
+// a stack with no gap has no splitter -- there would be nowhere to grab that is
+// not already a click on a child. So without this a split is created and is
+// immediately not resizable, which reads as the splitter being broken rather
+// than absent. Gap is app chrome, so setting it is the app's job; the kit is
+// right not to guess.
+function _style_splits(WidgetTree* t, int node) -> void {
+    if (node < 0 || node >= int(len(t.nodes))) { return; }
+    pstack.State* ps = as_pstack(&t.nodes, node);
+    if (ps !=@ null) {
+        // The GAP is the separator, and a line drawn down the middle of it is
+        // the same statement made twice. Splitters still drag from the gap --
+        // that is `splitter_at`, which measures the gap and never needed the
+        // line to find it.
+        ps.layout.gapStyle = "split";
+        ps.layout.divider = false;
+    }
+    int[] kids = widget_children(&t.nodes[size_t(node)]);
+    for 0..len(kids) : i { _style_splits(t, kids[i]); }
+}
+
+// THE KEYBOARD PATH FOR SPLIT AND MERGE MOVED TO `ui_kit`, as `split_active_tab`
+// and `merge_pane_into_sibling`. They were written here and the harness wants them
+// verbatim, which is the point at which an application's helper turns out to be a
+// kit function that had only been called once. Their reasoning went with them.
+
+// State lives in globals so command functions can reach it without threading a
+// context pointer through a demo. A real app passes its own struct as the
+// opaque ctx that ui_cmd carries for exactly this purpose.
+WidgetTree _tree;
+Registry _reg;
+UiConfig _cfg;
+// THE SURFACE, owned by the app rather than hidden inside `ui_gl` as three
+// file-level globals. A global HERE is the same convenience the tree and the
+// registry already take -- a demo whose command functions cannot thread a
+// context -- but it is the application's global rather than the module's,
+// which is the difference that matters: the module can be handed a different
+// one.
+// ONE OS WINDOW SHOWING ONE ROOT of the shared tree. A tab dragged out becomes
+// another of these, and nothing about the tree moves -- a root is just a
+// parentless node, so a detach is a reparent and every node index stays put.
+//
+// `AppWindow` AND THE LIST LIVE IN `ui_app`, along with everything a second
+// application would otherwise copy: the config read, the default face, window
+// open, the handler set, and the teardown order. What is left here is what is
+// actually about the demo.
+//
+// THE PAIRING WITH A ROOT STAYS IN THAT STRUCT rather than in the tree, because
+// the tree layer must not learn that an OS window exists.
+
+// The window the user is working in: the one whose subtree holds focus, falling
+// back to the first. Commands act on THIS one, because a font-size change or an
+// effects toggle belongs to the window being looked at rather than to whichever
+// opened first.
+//
+// IT STAYS IN THE APP, and that is the whole reason `ui_app` does not own this
+// one: the question "which window is the user working in" is answered by
+// `focus_root`, a GENERATED function, so a module cannot ask it. Everything it
+// needs about the window LIST it gets through `ui_app`'s accessors.
+//
+// SELF-INITIALIZING, which is what lets the 61 call sites ignore ordering: the
+// first window is needed before it is opened (the font is chosen before there is
+// a context to rasterize into), so asking for the active window creates window 0
+// if there is none. `app_main_window` does that half.
+function _aw() -> AppWindow* {
+    AppWindow* first = app_main_window();
+    // `focus_root`, not a parent walk: with a modal open, focus is on a
+    // parentless overlay node and the walk answers that node -- matching no
+    // window, so this fell through to the primary window even when the modal had
+    // been raised over a different one.
+    int owner = focus_root(&_tree);
+    if (owner >= 0) {
+        for 0..app_window_count() : i {
+            AppWindow* cand = app_window_at(i);
+            if (cand.root == owner) { return cand; }
+        }
+    }
+    return first;
+}
+
+// The surface of the active window. Spelled short because it stands at every one
+// of those sixty-one sites.
+function _w() -> GlWindow* { return &_aw().gw; }
+
+// THE APP'S DEFAULT FACE is `ui_app.app_font_paths`, which takes the config
+// rather than reading a global. Face 0 does not go through `add_app_faces` -- it
+// is the surface's own face, set by `gl_set_font` -- but it carries the SAME
+// cross-window requirement: a window opened without naming a font loads no face,
+// `haveRegular` stays false, and it paints every background with not one
+// character of text on it. Both open paths go through one function there.
+
+// EVERY WINDOW REGISTERS THE SAME FACES IN THE SAME ORDER, and that is a
+// CORRECTNESS requirement rather than tidiness.
+//
+// `gl_add_face` appends to `w.surface.extraFaces` and returns an INDEX INTO THAT
+// LIST -- a per-window number. The tree is shared, so a face id a widget stores
+// (`_sansFace`, or the log pane's big face) is resolved against whichever window is
+// painting. Register a different set, or the same set in a different order, and a
+// widget's stored id silently selects the WRONG face in the second window.
+//
+// One function called by every window makes the lists identical by construction,
+// so there is no invariant left to violate. It is also the seam where a
+// process-wide (face, size)-keyed store belongs: the atlases are per window today,
+// so two windows rasterize the same glyphs twice.
+//
+// Returns the big face's id, which only the primary window uses -- the log pane is
+// one widget in the shared tree and is styled once.
+// Have the extra faces been rasterized yet? See ensure_app_faces.
+bool _facesReady = false;
+i32 _bigFace = i32(0);
+
+// The two extra faces, rasterized ON FIRST USE rather than at startup.
+//
+// `gl_add_face` rasterizes a face's whole glyph set (439 in the current seed),
+// and this adds TWO -- the theme pane's larger mono and the sans the prose run
+// needs. Measured at startup: 2177 ms interpreted, 42 ms under JIT, all of it on
+// glyphs for two panes the user has not looked at yet.
+//
+// Both consumers are gated below, so a session that never opens the theme tab and
+// never sees the prose never pays for either face.
+function ensure_app_faces() -> void {
+    if (_facesReady) { return; }
+    _facesReady = true;             // set FIRST: the work below must not re-enter
+    _mark("faces: begin");
+    _bigFace = add_app_faces(_aw());
+    _mark("faces: rasterized");
+    // THE THEME PANE IN BIGGER TYPE, said as a context the demo's sheet sizes
+    // (`default@theme-sample`) -- only once the face it will resolve to has loaded.
+    if (_bigFace > 0) {
+        log_set_context(&_tree, _theme, string("theme-sample"));
+    }
+    if (!_typeFacesSet) {
+        _typeFacesSet = true;
+        apply_type_faces();
+    }
+}
+
+function add_app_faces(AppWindow* aw) -> i32 {
+    string bigRegular;
+    string bigBold;
+    app_font_paths(&_cfg, &bigRegular, &bigBold);
+    i32 big = gl_add_face(&aw.gw, bigRegular, bigBold, _cfg.font.size * 7 / 5);
+
+    // A SANS face, for the proportional run.
+    //
+    // It has to be a proportional family to demonstrate anything: rendering a
+    // MONOSPACE face through the run path produces exactly the lattice, since
+    // every glyph has the same advance. That is not a bug and it is worth
+    // knowing -- the two paths agree on mono by construction, and they only
+    // diverge on a family where an 'i' is narrower than a 'W'.
+    // The paths come from `app_sans_paths` rather than being written here, so the
+    // proportional half of the pair is configurable exactly like the mono half. A face
+    // comparison that can only move the mono cannot judge a pairing at all.
+    string sansRegular;
+    string sansBold;
+    app_sans_paths(&_cfg, &sansRegular, &sansBold);
+    i32 sans = gl_add_face(&aw.gw, sansRegular, sansBold, _cfg.font.size);
+
+    // THE IDS MUST AGREE ACROSS WINDOWS, so a later window checks rather than
+    // assumes. Identical construction should make this unreachable; it is written
+    // because what it guards against is a wrong GLYPH in one window, which is far
+    // harder to trace back to this cause than a line in the log.
+    if (_sansFace != 0 && sans != _sansFace) {
+        log_append(&_tree, _log,
+                   `[face] id disagrees across windows: {sans} vs {_sansFace}`);
+    }
+    _sansFace = sans;
+
+    // THE TYPE TAB'S FACES, registered HERE and not where the panes are built, because of
+    // the invariant this function exists for: every window registers the same faces in the
+    // same order, and a face id is an index into that per-window list. Registering these
+    // anywhere else would make the ids disagree between the main window and a detached one,
+    // and the type panes would then draw in whatever face happened to land on that index.
+    resize(&_typeFaceIds, len(_typeRegular));
+    for 0..len(_typeRegular) : i {
+        _typeFaceIds[i] = gl_add_face(&aw.gw, _typeRegular[i], _typeBold[i],
+                                      _cfg.font.size);
+    }
+    return big;
+}
+
+function _type_add(string label, string regular, string bold) -> void {
+    push(_typeLabels, label);
+    push(_typeRegular, regular);
+    push(_typeBold, bold);
+}
+
+// What every pane shows.
+//
+// FULL-WIDTH LINES, because the panes are STACKED and each one owns the whole width. Side
+// by side they would get about twenty-five columns each, forcing the specimen into
+// fragments; stacking also puts the same glyph at the same x in
+// every pane, so a difference in width or weight lines up vertically instead of having to
+// be carried across the screen by eye.
+//
+// The content is not an alphabet. An alphabet is what every foundry specimen already
+// shows, and it answers nothing about a face in a UI. These are the characters that
+// actually decide a code face, taken from Input's own list of the ones it drew alternates
+// for -- the confusable pairs, the brackets, and the symbols a type designer is most
+// likely to treat as an afterthought.
+function specimen_lines() -> string[] {
+    string[] ls;
+    push(ls, string("0O o 1lI | i j  8B 5S 2Z  rn m  {} [] () <>  @ # $ % & * \\ /  -- -> => != =="));
+    push(ls, string("fn parse(s, &n) { if x <= 0 { ret *p + i; } }   // 0.5 + 1e-9"));
+    push(ls, box_rule_line());
+    return ls;
+}
+
+// A row of BOX DRAWING, built from codepoints because this file is ASCII.
+//
+// It earns its place over a prose line because it is the one thing that turned out to
+// DISQUALIFY a face rather than merely characterise it: the kit's table widget rules its
+// columns with these, and every face distributed through Google Fonts is subset to Latin
+// and renders them as tofu, which neither the metrics nor a specimen sheet shows. A pane that
+// shows boxes here is a face the help tab cannot use.
+function box_rule_line() -> string {
+    string s;
+    int[] cps;
+    push(cps, 0x250C); push(cps, 0x2500); push(cps, 0x252C); push(cps, 0x2500);
+    push(cps, 0x2510); push(cps, 0x2502); push(cps, 0x251C); push(cps, 0x253C);
+    push(cps, 0x2524); push(cps, 0x2514); push(cps, 0x2534); push(cps, 0x2518);
+    for cps : cp {
+        append_codepoint(&s, *cp);
+        s += ' ';
+    }
+    s += string("  tables rule with these");
+    return s;
+}
+
+// OPT-IN, and measured: `UI_TYPE_TAB=1`, or any run whose scene is GT.
+//
+// The tab registers five faces beyond the two the app itself uses, and `gl_add_face`
+// rasterizes a face's whole glyph set. Built unconditionally it costs 178 ms on the FIRST
+// FRAME (measured under `--define=STARTUP_TRACE=1`), a blank window for a quarter second before
+// anything is painted. Iosevka is most of it: it ships complete rather than subset, which
+// is exactly why it was chosen, and 10.8 MB of glyphs is 10.8 MB to rasterize.
+//
+// READ ONCE AND THE SAME IN EVERY WINDOW, which the cross-window face-id invariant
+// requires: an env var cannot change while the process runs, so every window registers the
+// same faces in the same order whichever way this lands.
+function type_tab_wanted() -> bool {
+    if (getenv("UI_TYPE_TAB") !=@ null) { return true; }
+    return scene_id() == string("GT");
+}
+
+// The type tab: one pane per candidate, the same lines in each.
+function build_type_page() -> void {
+    if (!type_tab_wanted()) { return; }
+    char* fontsEnv = getenv("UI_FONTS_DIR");
+    if (fontsEnv ==@ null) {
+        panic("the type tab needs UI_FONTS_DIR to name the directory holding the candidate font files (Iosevka, JetBrainsMono, IBMPlexMono)");
+    }
+    string fonts = fontsEnv;
+    // The platform's fallback mono FIRST (Consolas, DejaVu Sans Mono on Linux), because it is
+    // what the app ships today and a comparison needs the thing being replaced in the same
+    // frame as the replacements.
+    #if (PLATFORM == "Windows")
+    _type_add("Consolas 400",
+              "C:/Windows/Fonts/consola.ttf", "C:/Windows/Fonts/consolab.ttf");
+    #else
+    _type_add("DejaVu Sans Mono 400",
+              "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf");
+    #endif
+    // IOSEVKA, at two weights. It is the only face in the set that carries box drawing --
+    // it ships complete rather than subset to Latin, which is why its file is 10.8MB against
+    // 57KB for the Google Fonts cuts -- and the narrowest, at 0.5em per character where the
+    // others are 0.6em, which is about 20% more columns in the same window. The light pane
+    // beside it is the halo claim made testable on the leading candidate.
+    _type_add("Iosevka Light",
+              fonts + string("/Iosevka-Light.ttf"), fonts + string("/Iosevka-Regular.ttf"));
+    _type_add("Iosevka Regular",
+              fonts + string("/Iosevka-Regular.ttf"), fonts + string("/Iosevka-Bold.ttf"));
+    _type_add("JetBrains 400",
+              fonts + string("/JetBrainsMono-400.ttf"), fonts + string("/JetBrainsMono-700.ttf"));
+    _type_add("Plex Mono 400",
+              fonts + string("/IBMPlexMono-400.ttf"), fonts + string("/IBMPlexMono-700.ttf"));
+
+    // VERTICAL. Side by side made every pane narrow AND put the same glyph at a different
+    // x in each one, so comparing a letterform meant carrying it across the screen. Stacked,
+    // the panes share an x origin and the eye reads straight down one column of the same
+    // character -- which is the comparison being asked for.
+    _typeRow = add_stack(&_tree, AXIS_VERTICAL);
+    string[] lines = specimen_lines();
+    for 0..len(_typeLabels) : i {
+        int p = add_log(&_tree, 64);
+        set_padding_style(&_tree, p, "pane");
+        log_static(&_tree, p);
+        // NO BLANK AFTER THE LABEL: five stacked panes leave about four rows each, and the
+        // spacer cost exactly the last specimen line.
+        log_append_spans(&_tree, p, styled_line(_typeLabels[i], "accent"));
+        for lines : line { log_append(&_tree, p, line); }
+        add_child(&_tree, _typeRow, p, 0);
+        push(_typePanes, p);
+    }
+}
+
+// Point each specimen pane at its face. Separate from registration because the panes are
+// the MAIN window's, while registration happens for every window.
+//
+// Each candidate is a FAMILY named `type-<i>` and each pane a CONTEXT of the same name,
+// with a rule seeding that context's root from the family -- so the pane's text lays out
+// in the candidate exactly as any style names a family.
+function apply_type_faces() -> void {
+    string rules = "{\"styles\":{";
+    for 0..len(_typePanes) : i {
+        string name = `type-{i}`;
+        if (i > 0) { rules += ","; }
+        rules += "\"default@" + name + "\":{\"family\":\"" + name + "\"}";
+    }
+    rules += "}}";
+    PackProblems tp;
+    StyleTable typeStyles = parse_styles(rules, &tp);
+    if (problem_count(&tp) != 0) {
+        print("ui_gl_demo: the type-tab rules are malformed:");
+        for 0..len(tp.messages) : k { print(`  {tp.messages[k]}`); }
+    }
+    style_merge_over(&_tree.core.styles, &typeStyles, Origin::App);
+
+    for 0..len(_typePanes) : i {
+        if (i >= len(_typeFaceIds)) { break; }
+        i32 fid = _typeFaceIds[i];
+        // A FACE THAT DID NOT LOAD IS SAID SO, not left silently drawing the default: a
+        // pane labelled "JetBrains 400" rendering Consolas is a comparison that lies, and
+        // the missing file is the likeliest thing to go wrong here.
+        if (fid == i32(0)) {
+            log_append(&_tree, _typePanes[i], string(""));
+            log_append(&_tree, _typePanes[i], string("(face did not load)"));
+            continue;
+        }
+        string name = `type-{i}`;
+        gl_add_family(name, _typeRegular[i], _typeBold[i]);
+        log_set_context(&_tree, _typePanes[i], name);
+    }
+}
+
+// The slot allocator is `ui_app.app_add_window`. A slot is explicitly claimed
+// there: one handed out but not yet given a subtree reads `root < 0` exactly
+// like a closed one.
+
+// WINDOW DETACH: move a subtree into an OS window of its own.
+//
+// Distinct from the TAB DETACH above it, which unlinks and re-adopts inside one
+// tree. The tree half here is the SAME unlink, though:
+// `RemoveSelf` leaves the node with no parent, which is precisely what a root is,
+// and prunes the emptied bar and pane through the cascade it already runs. Nothing
+// is renumbered and no node moves, which is why widget States holding child
+// indices survive this untouched.
+//
+// THE WINDOW IS OPENED BEFORE THE TREE IS TOUCHED. Unlinking first and failing to
+// open would leave the subtree parented to nothing and shown by no window --
+// reachable from neither the keyboard nor the mouse, with the user's content in it.
+// Opening first means a failure costs a dead slot and nothing else.
+function detach_to_window(int node) -> bool {
+    if (node < 0 || node >= int(len(_tree.nodes))) { return false; }
+    // Already parentless: it IS a window's root, so there is nothing to detach.
+    if (tree_parent(&_tree, node) < 0) { return false; }
+    // Refuse to strip the primary window down to nothing. A main window showing an
+    // empty forest has no bar to drag anything back into, so the gesture would be
+    // one-way.
+    if (node == _tree.root) { return false; }
+
+    AppWindow* nw = app_add_window();
+    string title = "detached";
+    // Half the source window, which reads as a torn-off piece rather than a second
+    // application, and is bounded below by the config's own minimum.
+    int wpx = _cfg.window.width / 2;
+    int hpx = _cfg.window.height / 2;
+    if (wpx < _cfg.window.minWidth) { wpx = _cfg.window.minWidth; }
+    if (hpx < _cfg.window.minHeight) { hpx = _cfg.window.minHeight; }
+    // TIMED IN THREE PARTS, to show which one costs. The window
+    // and its context are the OS's price and unavoidable -- though FACE 0 IS
+    // RASTERIZED INSIDE THAT NUMBER, since `gl_enter_px` loads whatever font was
+    // named before it, so the first part is not purely the OS's; the FACES
+    // number below counts the EXTRA faces only. They are ours, and
+    // they are rasterized per window today because a face id is an index into
+    // `w.surface.extraFaces`. If that dominates, the (face, size)-keyed store the
+    // share group already makes possible is worth building; if it does not, saying
+    // so with a number is worth more than the guess it replaces.
+    // ONE CALL, and the sequence inside it is the point. The default face
+    // has to be NAMED BEFORE THE WINDOW EXISTS -- `gl_set_font` stores the paths
+    // and returns when there is no context yet, so the enter does the single
+    // rasterize -- and the window's handlers have to be installed and its frame
+    // recomputed afterwards. A window with no regular path loads no face, and a
+    // surface with no atlas draws every background and no glyph; `app_open_extra`
+    // owns the whole order, so the detach path cannot drift from the startup path.
+    u64 tEnter = timer_start();
+    if (!app_open_extra(&_cfg, nw, title, wpx, hpx)) {
+        app_release_window(nw);
+        return false;
+    }
+    double usEnter = timer_elapsed_us(tEnter);
+
+    // The same faces in the same order as every other window -- see add_app_faces
+    // for why that is a correctness requirement and not tidiness.
+    u64 tFaces = timer_start();
+    add_app_faces(nw);
+    double usFaces = timer_elapsed_us(tFaces);
+
+    u64 tShaders = timer_start();
+    gl_effects_init(&nw.gw);
+    gl_chrome_init(&nw.gw);
+    double usShaders = timer_elapsed_us(tShaders);
+    print(`[detach] window+context {int(usEnter / 1000.0)}ms  faces {int(usFaces / 1000.0)}ms  shaders {int(usShaders / 1000.0)}ms`);
+
+    tree_apply(&_tree, node, cmd_remove_self());
+    nw.root = node;
+    nw.savedFocus = node;
+    _tree.focus = node;
+    log_append(&_tree, _log, string("[window] detached into its own window"));
+    return true;
+}
+
+// A DRAG THAT CROSSED INTO ANOTHER WINDOW CONTINUES THERE, which is what desktop
+// applications do and what makes precise placement free: the tab is appended to the
+// destination's bar and the drag stays live, so the ordinary intra-window drop --
+// which resolves by hit-testing coordinates -- does the final positioning on
+// release. Nothing here needs to know about insert indices.
+//
+// The node is APPENDED rather than inserted at the pointer. Where it ends up is the
+// release's business, and until then the user is still moving it.
+function transfer_drag_into(AppWindow* dst) -> bool {
+    int node = _tree.dragNode;
+    if (node < 0 || dst.root < 0) { return false; }
+    // Nothing over there that can hold a tab.
+    int dstBar = first_bar(&_tree, dst.root) ?? -1;
+    if (dstBar < 0) { return false; }
+    // Refuse to parent a node into its own subtree, the same guard the pane merge
+    // makes: it would detach the tree from its root and lose everything under it.
+    if (tree_is_descendant(&_tree, node, dstBar)) { return false; }
+
+    tree_apply(&_tree, dstBar, cmd_adopt(node, tabs_count(&_tree, dstBar)));
+
+    // THE DRAG SURVIVES, re-expressed in the destination's frame. dragX/dragY are
+    // client coordinates, so carrying the source window's numbers across would put
+    // the preview -- and the drop that reads the same fields -- at a position in
+    // this window that the pointer is not at.
+    _tree.dragFrom = dstBar;
+    _tree.dragRoot = dst.root;
+    _tree.dragX = gl_cursor_client_x(&dst.gw);
+    _tree.dragY = gl_cursor_client_y(&dst.gw);
+    _tree.focus = node;
+    dst.savedFocus = node;
+    return true;
+}
+
+// A WINDOW WHOSE ROOT IS NO LONGER A ROOT HAS NOTHING LEFT TO SHOW. Dragging a
+// detached window's only content into another window parents that node elsewhere,
+// so the window is left pointing at a node that now belongs to someone else --
+// visible as a frame drawing another window's subtree twice. Closing on that
+// condition is one test rather than bookkeeping at every place content can move.
+function close_emptied_windows() -> void {
+    for 0..app_window_count() : i {
+        AppWindow* aw = app_window_at(i);
+        if (aw.root < 0) { continue; }
+        if (i == size_t(0)) { continue; }        // the main window is the app's life
+        if (tree_parent(&_tree, aw.root) < 0) { continue; }   // still a root: fine
+        gl_chrome_shutdown(&aw.gw);
+        gl_effects_shutdown(&aw.gw);
+        gl_leave(&aw.gw);
+        // RELEASED, not just rooted at -1: the slot is free for the next detach,
+        // and `ui_app` is the only thing that can know that -- "handed out, no
+        // subtree yet" looks identical from outside.
+        app_release_window(aw);
+    }
+}
+
+// The other direction: fold a detached window's subtree back into the main
+// window's tab bar and close the window.
+//
+// Called when the user closes a detached window as well as when they drag its
+// content back, because the content must not be lost either way -- a closed window
+// whose subtree stayed parentless would take the user's work off screen with no way
+// to reach it.
+function reattach_to_main(AppWindow* aw) -> void {
+    if (aw.root < 0) { return; }
+    int node = aw.root;
+    // The slot stops claiming the subtree BEFORE the tree changes, so nothing can
+    // observe a window and a bar both owning it.
+    aw.root = -1;
+    aw.savedFocus = -1;
+    if (node >= 0 && _tabs >= 0) {
+        tree_apply(&_tree, _tabs, cmd_adopt(node, tabs_count(&_tree, _tabs)));
+        _tree.focus = node;
+    }
+    gl_chrome_shutdown(&aw.gw);
+    gl_effects_shutdown(&aw.gw);
+    gl_leave(&aw.gw);
+    log_append(&_tree, _log, string("[window] reattached to the main window"));
+}
+
+int _log = -1;
+int _input = -1;
+int _tabs = -1;
+// The WORKSPACE -- the pstack every pane lives in. No longer the root: the
+// shell below wraps it between the status row and the prompt. Held so the box
+// model can name it; the surgery finds its container by walking up, never
+// through this.
+int _rootSplit = -1;
+// The shell, and the actual root: status over workspace over prompt. Held for
+// the same reason `_rootSplit` is -- the margin against the window edge goes
+// here, because this is what touches it.
+int _shell = -1;
+// The sans face the proportional run is drawn in, or 0 if it would not load.
+i32 _sansFace = i32(0);
+// THE TYPE TAB: one pane per candidate face, the
+// same specimen lines in each, side by side in one frame.
+//
+// SIDE BY SIDE AND NOT ONE SHOT EACH, because that is the comparison a face decision
+// actually needs. Five screenshots of five runs differ in window size, column count and
+// scroll position as well as in the face, and the eye cannot hold the first against the
+// fifth. One frame removes every variable except the letterforms.
+//
+// A logview per face is what makes it possible at all: `log_set_context` is per PANE, so the
+// panes can disagree about the face while agreeing about everything else.
+int _typeRow = -1;
+int[] _typePanes;
+string[] _typeLabels;
+string[] _typeRegular;
+string[] _typeBold;
+i32[] _typeFaceIds;
+bool _typeFacesSet = false;
+
+int _help = -1;
+int _helpSide = -1;
+// The help TAB's page -- the horizontal stack, not the log inside it. The
+// startup split moves a PAGE, and the page is what the bar holds.
+int _helpCol = -1;
+int _theme = -1;
+// The file listing pane (`tree`), on static rows.
+int _files = -1;
+// The diff pane (`diff`), on a static hunk.
+int _changes = -1;
+// The REVIEW page: the diff above, an approval strip under it. The strip is a
+// sibling in a stack rather than something the diff draws, which is what lets both stay
+// on screen -- a modal over the diff would cover the thing being judged.
+int _review = -1;
+int _approve = -1;
+// The document pane (`doc`), carrying the code block the horizontal scroll is for.
+int _notes = -1;
+int _palette = -1;
+int _confirm = -1;
+bool _running = true;
+string _note;
+
+// Vertical padding on the input row. Named because it is needed TWICE and the
+// two uses must agree: once as padding, once added to the row's basis so the
+// padding does not eat the only line of text it has.
+const i32 _INPUT_PAD_Y = 2;
+
+function key_name(KeyEvent k) -> string {
+    string s;
+    if (has_ctrl(k))  { append(s, "Ctrl+"); }
+    if (has_alt(k))   { append(s, "Alt+"); }
+    if (has_shift(k)) { append(s, "Shift+"); }
+    if (k.code == KeyCode::Char())      { append(s, char(k.ch)); return s; }
+    if (k.code == KeyCode::Enter())     { append(s, "Enter"); return s; }
+    if (k.code == KeyCode::Tab())       { append(s, "Tab"); return s; }
+    if (k.code == KeyCode::Esc())       { append(s, "Esc"); return s; }
+    if (k.code == KeyCode::Backspace()) { append(s, "Backspace"); return s; }
+    if (k.code == KeyCode::Up())        { append(s, "Up"); return s; }
+    if (k.code == KeyCode::Down())      { append(s, "Down"); return s; }
+    if (k.code == KeyCode::Left())      { append(s, "Left"); return s; }
+    if (k.code == KeyCode::Right())     { append(s, "Right"); return s; }
+    if (k.code == KeyCode::PageUp())    { append(s, "PageUp"); return s; }
+    if (k.code == KeyCode::PageDown())  { append(s, "PageDown"); return s; }
+    if (k.code == KeyCode::Home())      { append(s, "Home"); return s; }
+    if (k.code == KeyCode::End())       { append(s, "End"); return s; }
+    if (k.code == KeyCode::F5())        { append(s, "F5"); return s; }
+    append(s, "?");
+    return s;
+}
+
+// --- commands ---------------------------------------------------------------
+//
+// Global actions. None of them ask what has focus, which is the point: "clear
+// the log" has to work from the palette while the cursor is in the input.
+
+function cmd_quit(u8* c) -> void { _running = false; }
+
+function cmd_palette(u8* c) -> void {
+    palette_reset(&_tree, _palette);
+    open_modal(&_tree, _palette);
+}
+
+// The approval stand-in. Opened at an EXPLICIT rect rather than the default
+// three-quarters of the viewport: a question is small, and a dialog sized like
+// a picker reads as one.
+function cmd_approve(u8* c) -> void {
+    // Short enough to fit the box: `confirm` deliberately does not wrap (the
+    // logview already owns text layout and half an implementation of it here
+    // would disagree with that one), so the CALLER owns fitting its question.
+    confirm_ask(&_tree, _confirm, string("Approve this action?"),
+                string("Overwrite scripts/shaders/ui_fx.frag"));
+    Size sz = gl_size(_w());
+    i32 w = sz.cols * _tree.core.cellW;
+    i32 h = sz.rows * _tree.core.cellH;
+    i32 dw = _tree.core.cellW * 52;
+    // EIGHT rows: header band (3, title centred in it), gap, message, gap,
+    // answers, gap. The dialog owns its rhythm and the caller has to give it
+    // the room: any fewer rows and something collides.
+    i32 dh = _tree.core.cellH * 8;
+    if (dw > w - _tree.core.cellW * 4) { dw = w - _tree.core.cellW * 4; }
+    open_overlay_at(&_tree, _confirm, true,
+                    centered_rect(ui.Rect(0, 0, w, h), dw, dh));
+}
+
+function cmd_log_clear(u8* c) -> void {
+    log_clear(&_tree, _log);
+    _note = "log cleared";
+}
+
+function cmd_log_top(u8* c) -> void {
+    handle_node_key(&_tree, _log, KeyEvent(KeyCode::Home(), u8(0)));
+    _note = "jumped to the top";
+}
+
+function cmd_log_bottom(u8* c) -> void {
+    handle_node_key(&_tree, _log, KeyEvent(KeyCode::End(), u8(0)));
+    _note = "jumped to the newest";
+}
+
+// Ctrl+Tab switches tabs IN THE BAR YOU ARE IN, which is not necessarily the
+// one the app happened to build at startup.
+//
+// `_tabs` is that startup bar: merge two panes together and the tree layer
+// builds a NEW Tabs to hold them, so driving `_tabs` would switch a bar the user
+// is not looking at, and `focus_next` is the whole of what Tab does. Either
+// would make the key look like it does nothing. `find_owning_tabs` is the
+// ancestor walk the split and merge commands already use for the same question.
+//
+// `ensure_focus_visible` rather than `focus_next`: activating a tab HIDES
+// whatever the bar was showing, so focus can be left stranded in a subtree that
+// is no longer traversed -- invisible until you type and nothing happens. That
+// is a repair, not a move, and it is what the layout-change path already does.
+function cmd_tab_next(u8* c) -> void {
+    // Reported, not swallowed: a command that silently does nothing reads as
+    // broken rather than as inapplicable. The message comes from the lookup,
+    // rather than being written again here where it could describe a different
+    // failure than the one that happened.
+    NodeResult owning = find_owning_tabs(&_tree, _tree.focus);
+    if (owning.tag != NodeResult::ok) {
+        _note = owning.error;
+        return;
+    }
+    int bar = owning.ok;
+    tabs_next(&_tree, bar);
+    ensure_focus_visible(&_tree);
+}
+
+function cmd_focus_next(u8* c) -> void { focus_next(&_tree); }
+
+// --- layout: split and merge -------------------------------------------------
+//
+// The same two operations the mouse performs by dragging a tab title onto
+// another pane. Both paths run the SAME functions, so the drag cannot drift
+// from the command: what a drop does is what the palette entry does.
+//
+// A refusal is REPORTED rather than swallowed. Detaching the only tab in a bar
+// would empty it and put the pane exactly where it already was, so the
+// operation declines -- and a command that silently does nothing is
+// indistinguishable to the user from one that is broken.
+
+// A split or merge can hide the node that had focus -- a merge makes the moved
+// tab active, so whatever was showing in the destination bar is now behind it.
+// Focus stranded in a subtree that is no longer traversed is invisible until
+// you type and nothing happens.
+function _after_layout_change() -> void {
+    ensure_focus_visible(&_tree);
+    // A container the tree layer just built carries its type's defaults, so the
+    // gap that makes it resizable has to be put back on.
+    _style_splits(&_tree, _tree.root);
+}
+
+// Detach a NAMED page, rather than whatever happens to be active.
+//
+// `split_active_tab` reads the focused pane's active tab, which is exactly
+// right for a keystroke and useless for building a starting layout -- the
+// caller there knows which page it means. This sets the two pieces of state
+// that function reads and then calls it, rather than reimplementing the split:
+// a second implementation is a second thing to keep in agreement, and the one
+// nothing asserts is the one that drifts.
+function detach_page(int page, int leaf, u8 axis) -> bool {
+    int at = tabs_index_of(&_tree, _tabs, page) ?? -1;
+    if (at < 0) { return false; }
+    tabs.State* d = as_tabs(&_tree.nodes, _tabs);
+    if (d ==@ null) { return false; }
+    tabs.set_active(d, at);
+    _tree.focus = leaf;
+    return split_active_tab(&_tree, axis) ?? false;
+}
+
+// Give a node a SHARE of its container, so a split is not automatically an even
+// one.
+//
+// `stack.adopt` inserts every child with weight 1. That is the right default for
+// a generic pane stack and the wrong one for a shell: it makes every pane
+// equally important, and equal thirds is a layout with no opinion. The eye reads
+// three equal rectangles as three equal things, which is precisely what a
+// hierarchy pass exists to stop: the layout wants a transcript HERO with
+// review beside it.
+//
+// Reaches into `layout` the way `_style_splits` does and for the same reason: a
+// PaneStack IS a stack plus a ChildType, so its flex parameters are the stack's.
+// A splitter drag still wins -- dragging zeroes the weight and pins the basis,
+// which is how an explicit boundary beats a default.
+function weigh(WidgetTree* t, int node, int weight) -> bool {
+    int container = tree_parent(t, node);
+    if (container < 0) { return false; }
+    pstack.State* ps = as_pstack(&t.nodes, container);
+    if (ps ==@ null) { return false; }
+    int at = child_index(t, container, node) ?? -1;
+    if (at < 0 || at >= int(len(ps.layout.items))) { return false; }
+    // Through the module's own setter rather than into its item list: the setter
+    // bounds-checks, and how a stack stores a child's weight is its own business.
+    stack.set_weight(&ps.layout, at, weight);
+    return true;
+}
+
+// THE APP OPENS ALREADY SPLIT.
+//
+// Opened as one pane holding one tab, a first look would show a single flat
+// rectangle: no gap, no divider, no splitter, no second bar, and a card filling
+// the window has nothing to be raised above. Every structural thing the kit does
+// would be one keystroke away and invisible, which for a demo is the same as
+// absent.
+//
+// Built by RUNNING the split operation twice rather than by assembling the
+// panes directly, for the reason `tree_fit` is used for the first bar: the
+// starting tree is then the shape the operations actually produce. A hand-built
+// layout that merely resembled it would be the one place the demo disagreed
+// with itself, and it would disagree silently.
+function startup_layout() -> void {
+    // Help to the right, full height, then theme below main -- so both axes are
+    // represented and the nested container is visible rather than implied.
+    detach_page(_helpCol, _help, AXIS_HORIZONTAL);
+    detach_page(_theme, _theme, AXIS_VERTICAL);
+    _tree.focus = _log;
+    ensure_focus_visible(&_tree);
+    _style_splits(&_tree, _tree.root);
+
+    // AND THE TRANSCRIPT GETS THE ROOM, in both containers it sits in: twice
+    // the theme pane below it, and its whole column twice the review column
+    // beside it. Nine parts of the window instead of a quarter.
+    //
+    // Two calls rather than one because the transcript is nested two deep after
+    // the startup splits -- the first weighs the PANE against the theme pane in
+    // the vertical container, the second weighs that whole container against
+    // help in the horizontal one. Weighing only the pane would make the
+    // transcript dominate a column that was still a third of the window, which
+    // is the half-fix that looks like it did nothing.
+    int bar = find_owning_tabs(&_tree, _log) ?? -1;
+    int mainPane = bar >= 0 ? (find_pane(&_tree, bar) ?? -1) : -1;
+    if (mainPane >= 0) {
+        weigh(&_tree, mainPane, 2);
+        weigh(&_tree, tree_parent(&_tree, mainPane), 2);
+    }
+
+    // AND SAY WHICH TAB THE DEMO OPENS ON, rather than inheriting whatever the
+    // startup detaches left selected.
+    //
+    // `detach_page` sets the active index as a step in moving a page out, so the
+    // bar's selection afterwards is a residue of the last detach and not a
+    // decision. The transcript is the hero of this frame; it should be chosen
+    // out loud.
+    if (bar >= 0) {
+        int mainAt = tabs_index_of(&_tree, bar, _log) ?? -1;
+        tabs.State* d = as_tabs(&_tree.nodes, bar);
+        if (d !=@ null && mainAt >= 0) { tabs.set_active(d, mainAt); }
+    }
+}
+
+function cmd_split_right(u8* c) -> void {
+    // THE TAG, NOT A PREFIX `!`. On a Result the postfix `!` is the PROPAGATE
+    // operator, so `!split_active_tab(...)` reads as "unwrap or return the error"
+    // -- in a void command, which cannot. The two spellings look identical and
+    // mean opposite things.
+    //
+    // The refusal's own words are logged, rather than a guess written here
+    // that could name a different reason than the one that occurred.
+    BoolResult split = split_active_tab(&_tree, AXIS_HORIZONTAL);
+    if (split.tag != BoolResult::ok) {
+        log_append(&_tree, _log, `[split] {split.error}`);
+        return;
+    }
+    log_append(&_tree, _log, string("[split] pane detached to the right"));
+    _after_layout_change();
+}
+
+function cmd_split_down(u8* c) -> void {
+    BoolResult split = split_active_tab(&_tree, AXIS_VERTICAL);
+    if (split.tag != BoolResult::ok) {
+        log_append(&_tree, _log, `[split] {split.error}`);
+        return;
+    }
+    log_append(&_tree, _log, string("[split] pane detached below"));
+    _after_layout_change();
+}
+
+// WINDOW detach, on a binding as well as on the drag. Not merely for testing: a
+// gesture that exists only as a drag cannot be reached from the keyboard at all,
+// and the same command is what a test can drive deterministically -- a synthesized
+// drag would have to move a real cursor across real windows.
+function cmd_detach_window(u8* c) -> void {
+    NodeResult owning = find_owning_tabs(&_tree, _tree.focus);
+    if (owning.tag != NodeResult::ok) {
+        log_append(&_tree, _log, `[window] {owning.error}`);
+        return;
+    }
+    int bar = owning.ok;
+    int page = tabs_child(&_tree, bar, tabs_active(&_tree, bar) ?? -1) ?? -1;
+    if (page < 0 || !detach_to_window(page)) {
+        log_append(&_tree, _log, string("[window] nothing to detach"));
+        return;
+    }
+    _after_layout_change();
+}
+
+// And back, for the window the focus is in. A detached window can also be closed,
+// which folds it back the same way -- this is the deliberate version of that.
+function cmd_reattach_window(u8* c) -> void {
+    AppWindow* aw = _aw();
+    if (aw.root < 0 || aw.root == _tree.root) {
+        log_append(&_tree, _log, string("[window] the main window cannot reattach"));
+        return;
+    }
+    reattach_to_main(aw);
+    _after_layout_change();
+}
+
+function cmd_merge_pane(u8* c) -> void {
+    BoolResult merged = merge_pane_into_sibling(&_tree);
+    if (merged.tag != BoolResult::ok) {
+        log_append(&_tree, _log, `[merge] {merged.error}`);
+        return;
+    }
+    log_append(&_tree, _log, string("[merge] pane folded into its neighbour"));
+    _after_layout_change();
+}
+
+// --- effects ----------------------------------------------------------------
+//
+// Only reachable on this surface. A terminal never calls them, which is why
+// they live in the surface module and not in the widget kit.
+
+// --- shader hot-reload -------------------------------------------------------
+//
+// The motivating case for the file watcher: edit the post-process shader in an
+// editor and watch the window change without restarting.
+//
+// The DIRECTORY is watched, never the file, because saving is write-temp-then-
+// rename in most editors and a watch bound to the file's inode goes deaf on
+// exactly that. Debounced, because one save is
+// several raw events and compiling a shader three times per keystroke-batch is
+// visible.
+//
+// Polled from the frame loop rather than parked in an actor: OpenGL is
+// thread-affine, so the reload has to happen on the thread that owns the
+// context, and this loop is already running once per vsync. That is the case
+// `drain` exists for.
+const char* _SHADER_NAME = "ui_fx.frag";
+
+fs.Watcher _shaderWatch;
+bool _shaderWatching = false;
+
+// ANCHORED TO THE SCRIPT, not to the process working directory. A relative path
+// handed to `write_text` resolves against the CWD, so a literal
+// "scripts/shaders" would land in the repo only when the demo is launched from
+// the repo root -- started from anywhere else it would silently create a SECOND
+// shader file beside wherever you were, watch that one, and leave edits to the
+// real one doing nothing at all.
+//
+// `args()[0]` is the script path as the user typed it, so deriving from it
+// gives the property that matters: if the script path resolved, this one does
+// too, whatever the cwd was.
+function shader_dir() -> string {
+    string[] a = args();
+    string base = "";
+    if (len(a) > 0) { base = parent(a[0]); }
+    // No directory part means the script was named bare, so it and the shaders
+    // both sit in the cwd.
+    if (len(base) == 0) { return "shaders"; }
+    return join(base, "shaders");
+}
+
+function shader_path() -> string {
+    return join(shader_dir(), _SHADER_NAME);
+}
+
+// Begin watching the shader directory. `onlyIfPresent` is the STARTUP call:
+// it starts a watch for a file that already exists but does not create one, so
+// launching the demo never leaves a shaders directory behind for someone who
+// never asked to edit anything.
+function shader_watch_start(bool onlyIfPresent) -> void {
+    if (_shaderWatching) { return; }
+    if (onlyIfPresent && !exists(shader_path())) { return; }
+
+    FsResult<fs.Watcher> r = watch_dir(shader_dir());
+    if (r.tag == FsResult<fs.Watcher>::error) {
+        log_append(&_tree, _log, `[shader] cannot watch {shader_dir()}: {r.error}`);
+        return;
+    }
+    _shaderWatch = move(r.ok);
+    watch_debounce(&_shaderWatch, 150.0);
+    _shaderWatching = true;
+    log_append(&_tree, _log, `[shader] watching {shader_path()} -- saves reload live`);
+    // Editing a shader that is not being USED is silently pointless: with
+    // effects off, gl_present draws straight to the screen and never binds it,
+    // so every save would reload correctly and change nothing on screen.
+    if (!gl_effects_enabled(_w())) {
+        log_append(&_tree, _log,
+                   string("[shader] NOTE: effects are OFF, so nothing on screen "
+                          "goes through this shader -- ctrl+shift+e to enable"));
+    }
+}
+
+// Write the BUILT-IN source out so there is something to edit, then start
+// watching. Deliberately does not overwrite an existing file -- that file is
+// the user's edits, and a "start editing" command that discarded them would be
+// the one thing it must never do.
+function cmd_fx_edit(u8* c) -> void {
+    string path = shader_path();
+    if (!exists(path)) {
+        must(mkdir(shader_dir()));   // creates parents; a no-op if it exists
+        FsResult<bool> w = write_text(path, gl_effects_source());
+        if (w.tag == FsResult<bool>::error) {
+            _note = `could not write {path}: {w.error}`;
+            log_append(&_tree, _log, `[shader] could not write {path}: {w.error}`);
+            return;
+        }
+    }
+    shader_watch_start(false);
+    _note = `editing {path} -- saves reload live`;
+}
+
+// Called once per frame. Cheap when nothing changed: a drain with no events is
+// a zero-timeout wait on an event that is not signalled.
+function shader_poll() -> void {
+    if (!_shaderWatching) { return; }
+    FsResult<Array<fs.FileEvent>> r = drain(&_shaderWatch);
+    if (r.tag == FsResult<Array<fs.FileEvent>>::error) { return; }
+    bool changed = false;
+    for r.ok : e {
+        if (e.name == string(_SHADER_NAME)) { changed = true; }
+    }
+    if (!changed) { return; }
+
+    FsResult<string> src = read_text(shader_path());
+    if (src.tag == FsResult<string>::error) {
+        // A save can be observed mid-rename, when the name exists but the read
+        // loses the race. Not an error worth reporting: the next save reloads.
+        return;
+    }
+    string err = gl_effects_reload_source(_w(), src.ok);
+    // BOTH outcomes go to the LOG, not only to `_note`. The note is a transient
+    // status string the next action overwrites, and a failed compile keeps the
+    // previous shader on screen -- so a typo in the file is indistinguishable
+    // from "the hot reload is not working", which is exactly the wrong
+    // conclusion to lead someone to while they are editing a shader. The log
+    // persists and scrolls, so the reason is still there when they look.
+    if (len(err) > 0) {
+        _note = `shader: {err}`;
+        log_append(&_tree, _log, `[shader] REJECTED -- {err}`);
+        log_append(&_tree, _log,
+                   string("[shader] the previous shader is still running"));
+    } else {
+        _note = "shader reloaded";
+        log_append(&_tree, _log, string("[shader] reloaded"));
+    }
+}
+
+function cmd_fx_toggle(u8* c) -> void {
+    gl_effects_toggle(_w());
+    if (gl_effects_enabled(_w())) { _note = "effects on"; }
+    else { _note = "effects off"; }
+}
+
+function cmd_fx_wave(u8* c) -> void {
+    if (gl_effects_wave_on(_w())) {
+        gl_effects_set_wave(_w(), false, 0.0);
+        _note = "wave off";
+    } else {
+        gl_effects_set_wave(_w(), true, 3.0);
+        _note = "wave on -- per-glyph pixel offsets inside a fixed grid";
+    }
+}
+
+// BY NAME, one knob at a time. These were one positional call each, which is
+// the shape that made a fifth uniform a signature change for every caller --
+// and which could not have named a uniform from a hot-reloaded shader at all.
+function cmd_fx_crt(u8* c) -> void {
+    gl_effects_set(_w(), "uScanline", 0.25);
+    gl_effects_set(_w(), "uGlow", 0.5);
+    gl_effects_set(_w(), "uVignette", 0.8);
+    gl_effects_set(_w(), "uAberration", 1.5);
+    _note = "heavy CRT";
+}
+
+function cmd_fx_subtle(u8* c) -> void {
+    gl_effects_set(_w(), "uScanline", 0.05);
+    gl_effects_set(_w(), "uGlow", 0.2);
+    gl_effects_set(_w(), "uVignette", 0.3);
+    gl_effects_set(_w(), "uAberration", 0.0);
+    _note = "subtle";
+}
+
+// --- font -------------------------------------------------------------------
+//
+// A size change re-rasterizes the face and changes the cell metrics, so the
+// core has to be told -- the same requirement a window resize already has. The
+// loop notices by comparing gl_size() each pass.
+
+function cmd_font_bigger(u8* c) -> void {
+    if (gl_set_font_size(_w(), gl_font_size(_w()) + 2)) {
+        _note = `font {gl_font_size(_w())}px  cell {gl_cell_w(_w())}x{gl_cell_h(_w())}`;
+    }
+}
+
+function cmd_font_smaller(u8* c) -> void {
+    if (gl_set_font_size(_w(), gl_font_size(_w()) - 2)) {
+        _note = `font {gl_font_size(_w())}px  cell {gl_cell_w(_w())}x{gl_cell_h(_w())}`;
+    }
+}
+
+// --- a simulated run ----------------------------------------------------------
+//
+// THE CUE IS A CONTEXT, NOT A COLOUR. `run-active` goes on as an app-level context
+// and every style in the pack may answer to it; nothing here paints anything
+// special, and no widget learns that runs exist.
+//
+// Run metadata is rendered inline and muted ("Worked for 1m 15s"), with no badge,
+// spinner or progress bar.
+//
+// The numbers are FIXED rather than ticking, because a golden of a live counter
+// compares against nothing.
+bool _runActive = false;
+
+function cmd_run_toggle(u8* c) -> void {
+    _runActive = !_runActive;
+    core_set_context(&_tree.core, "run-active", _runActive);
+    if (_runActive) {
+        log_append_spans(&_tree, _log,
+                         styled_line("Running build.phorm -- 12s . 1.2k tokens",
+                                     "runmeta"));
+        _note = "run started";
+    } else {
+        log_append_spans(&_tree, _log,
+                         styled_line("Worked for 1m 15s . 3.4k tokens",
+                                     "runmeta"));
+        _note = "run finished";
+    }
+}
+
+function cmd_say_hello(u8* c) -> void {
+    log_append(&_tree, _log, string("[palette] hello from a command with no binding"));
+    _note = "ran a palette-only command";
+}
+
+// The one SCOPED command, to show that scope gates availability rather than
+// delivery: it vanishes from the palette when the log is not selecting.
+function scope_selecting(u8* c) -> bool {
+    return log_selecting(&_tree, _log);
+}
+
+function cmd_copy_selection(u8* c) -> void {
+    // The widget owns the selection MODEL and hands back text; the surface
+    // owns the clipboard. Same split the terminal demo uses.
+    int n = log_selection_count(&_tree, _log);
+    if (gl_clipboard_set(_w(), log_selection(&_tree, _log))) {
+        _note = `copied {n} line(s)`;
+    } else {
+        _note = "copy failed";
+    }
+}
+
+function cmd_paste(u8* c) -> void {
+    string t = gl_clipboard_get(_w());
+    if (len(t) == 0) { _note = "clipboard is empty"; return; }
+    // One log line per clipboard line, so a multi-line paste stays readable.
+    string_view[] lines = split(t, 10);
+    for (size_t i = 0; i < len(lines); ++i) {
+        string one = lines[i];
+        // Strip a trailing CR from CRLF text.
+        if (len(one) > 0 && charAt(one, len(one) - 1) == char(13)) {
+            one = substr(one, 0, len(one) - 1);
+        }
+        if (len(one) > 0) { log_append(&_tree, _log, `[paste] {one}`); }
+    }
+    _note = `pasted {len(lines)} line(s)`;
+}
+
+// --- generated help ---------------------------------------------------------
+//
+// Built FROM the registry, so it cannot drift.
+// How many COLUMNS the help pane currently has.
+//
+// From the pane's own painted rect, not from the window: the pane is one child
+// of a split whose size the user can drag, so the window's width answers a
+// different question. Zero before the first paint, which is why there is a
+// floor.
+function help_cols() -> i32 {
+    if (_help < 0 || _help >= int(len(_tree.rects))) { return 60; }
+    i32 cw = _tree.core.cellW;
+    if (cw < 1) { cw = 1; }
+    i32 cols = _tree.rects[size_t(_help)].w / cw;
+    if (cols < 16) { return 60; }
+    // ONE COLUMN BACK for the scrollbar. A logview whose content overflows
+    // draws a thumb at its right edge, and a table sized to the full width then
+    // loses its closing border to it -- visible only once the content was long
+    // enough to scroll, which is exactly when the table is worth reading.
+    return cols - 1;
+}
+
+function rebuild_help() -> void {
+    i32 cols = help_cols();
+    log_clear(&_tree, _help);
+    log_append(&_tree, _help, string("Commands (generated from the registry)"));
+    log_append(&_tree, _help, string(""));
+
+    // A TABLE, not three columns of hand-spaced text.
+    //
+    // Literal spacing (`  {title}   [{key}]   {id}`) is a layout composed for
+    // one column count and clipped at every other, so a font change would
+    // silently lose the right-hand end of every row. ui_table
+    // measures the content, sizes each column to it, and shaves to fit whatever
+    // the pane currently is -- which is what "reflow" has to mean when the
+    // width is not known until the pane is painted.
+    Table t = Table();
+    string[] heads;
+    push(heads, string("Command"));
+    push(heads, string("Key"));
+    push(heads, string("Id"));
+    table_columns(&t, heads);
+
+    // WHAT THIS TABLE CAN AFFORD TO LOSE, which the widths alone get wrong.
+    //
+    // `Command` is always the widest column -- it holds whole sentences beside
+    // a 12-column chord and an 18-column id -- so "shave the widest" would put
+    // the entire shortfall on it every time: the one column a reader is
+    // actually here for, giving way to the one they are not.
+    //
+    // So the id goes first. Truncating an id costs nothing a truncated sentence
+    // does not cost more of, and it is already the column the drop rule
+    // discards when things get truly narrow -- this just makes the shave agree
+    // with the drop instead of pulling against it.
+    //
+    // Command and Key are level, so between them the original widest-first rule
+    // applies, which keeps the chord readable: it has far less slack, so it is
+    // rarely the widest and rarely chosen.
+    i32[] weights;
+    push(weights, 3);   // Command
+    push(weights, 3);   // Key
+    push(weights, 1);   // Id
+    table_weights(&t, weights);
+
+    // A LEADER, because this table is wide and its first column is ragged.
+    //
+    // "Quit" is four characters and its chord sits forty columns away, with
+    // nothing in between to travel along -- the eye has to hold a horizontal
+    // line unaided and lands a row out. The dots are the same device a contents
+    // page uses, for the same reason.
+    //
+    // A MIDDLE DOT rather than a full stop: at this row density a column of
+    // periods sits on the baseline and reads as a dotted underline under the
+    // text, while a centred dot floats in the gap and stays clearly separate
+    // from the words on either side. Built from its codepoint because source
+    // here is ASCII, and it is in the seeded atlas already (Latin-1), so it
+    // costs no font reload.
+    string leader;
+    append_codepoint(&leader, 0x00B7);
+    table_leader(&t, leader);
+
+    for (size_t i = 0; i < command_count(&_reg); ++i) {
+        string b = format_binding(_reg.commands[i].binding);
+        if (len(b) == 0) { b = "palette"; }
+        string[] row;
+        push(row, _reg.commands[i].title);
+        push(row, b);
+        push(row, _reg.commands[i].id);
+        table_row(&t, row);
+    }
+
+    string[] lines = table_render(&t, cols);
+    for lines : ln { log_append(&_tree, _help, ln); }
+
+    // The side pane. A separate widget in a horizontal stack rather than more
+    // lines in the same log, which is the point of the split: two things that
+    // scroll independently and are read side by side.
+    log_clear(&_tree, _helpSide);
+    log_append_spans(&_tree, _helpSide, styled_line("Beyond a terminal", "accent"));
+    log_append(&_tree, _helpSide, string(""));
+    log_append(&_tree, _helpSide, string("Chords a TERMINAL"));
+    log_append(&_tree, _helpSide, string("cannot deliver:"));
+    log_append(&_tree, _helpSide, string("  Ctrl+Tab"));
+    log_append(&_tree, _helpSide, string("  Shift+Enter"));
+    log_append(&_tree, _helpSide, string("  Ctrl+Shift+P"));
+    log_append(&_tree, _helpSide, string(""));
+    log_append(&_tree, _helpSide, string("Also: truecolor,"));
+    log_append(&_tree, _helpSide, string("Unicode, rounded"));
+    log_append(&_tree, _helpSide, string("panels, real bold."));
+}
+
+// --- the theme, shown rather than described ---------------------------------
+//
+// Every token in its own colour, every style in its own style, in a pane of its
+// own: a palette is a set of colours that have to work TOGETHER, and they can
+// only be judged side by side.
+//
+// Built from the token table rather than written out, so a token added to the
+// kit appears here without anyone remembering to come back.
+function rebuild_theme() -> void {
+    log_clear(&_tree, _theme);
+    log_append_spans(&_tree, _theme, styled_line("Roles", "accent"));
+    log_append(&_tree, _theme, string(""));
+
+    string[] names;
+    push(names, string("default"));  push(names, string("muted"));
+    push(names, string("accent"));   push(names, string("error"));
+    push(names, string("warn"));     push(names, string("success"));
+    push(names, string("info"));
+    for 0..len(names) : i {
+        Span[] row;
+        // The NAME in its own colour, so the label and the sample are the same
+        // pixels -- a swatch beside a label lets the two disagree.
+        //
+        // THE NAME IS THE STYLE, so the list above is free to be ordered for
+        // readability: nothing couples a display list to an enum's values.
+        push(row, Span(`  {names[i]}`, names[i]));
+        log_append_spans(&_tree, _theme, row);
+    }
+
+    log_append(&_tree, _theme, string(""));
+    log_append_spans(&_tree, _theme, styled_line("Styles", "accent"));
+    log_append(&_tree, _theme, string(""));
+    Span[] st;
+    // Each attribute is a STYLE, not a bit on the span: `strong` is the default pack's
+    // emphasis, and the two samples are this demo's own names (see `demo-dim` beside
+    // the syntax sheet), so a pack restyles every one of them.
+    push(st, Span(string("  normal "), string("default")));
+    push(st, Span(string("bold "), string("strong")));
+    push(st, Span(string("dim "), string("demo-dim")));
+    push(st, Span(string("underline"), string("demo-underline")));
+    log_append_spans(&_tree, _theme, st);
+    // Bold is a SEPARATE rasterized face, not the same glyphs drawn twice with
+    // an offset -- which is the smear a terminal resorts to because it cannot
+    // do better. Worth saying next to the sample, because the difference is
+    // the entire reason the surface loads two faces.
+    log_append_spans(&_tree, _theme,
+                     styled_line("  (bold is a real second face)", "muted"));
+
+    log_append(&_tree, _theme, string(""));
+    log_append_spans(&_tree, _theme, styled_line("Surfaces", "accent"));
+    log_append(&_tree, _theme, string(""));
+    log_append_spans(&_tree, _theme,
+                     styled_line("  window < surface < panel", "default"));
+    log_append_spans(&_tree, _theme,
+                     styled_line("  each a step lighter; the card", "muted"));
+    log_append_spans(&_tree, _theme,
+                     styled_line("  under this pane is the middle", "muted"));
+    log_append_spans(&_tree, _theme,
+                     styled_line("  one. Ctrl+Shift+P raises a", "muted"));
+    log_append_spans(&_tree, _theme,
+                     styled_line("  panel above it, with the", "muted"));
+    log_append_spans(&_tree, _theme,
+                     styled_line("  shadow that only a modal", "muted"));
+    log_append_spans(&_tree, _theme,
+                     styled_line("  has room to cast.", "muted"));
+
+    log_append(&_tree, _theme, string(""));
+    log_append_spans(&_tree, _theme, styled_line("Text", "accent"));
+    log_append(&_tree, _theme, string(""));
+    // Codepoints rather than literals: source here is pure ASCII by project
+    // rule, so the encode call IS the idiom and not a workaround.
+    string uni;
+    append(uni, "  ");
+    for 0x250C..0x2510 : cp { append_codepoint(&uni, u32(cp)); }
+    append(uni, " ");
+    append_codepoint(&uni, 0x2192);
+    append(uni, " ");
+    append_codepoint(&uni, 0x2588);
+    append(uni, " caf");
+    append_codepoint(&uni, 0xE9);
+    append(uni, " na");
+    append_codepoint(&uni, 0xEF);
+    append(uni, "ve");
+    log_append(&_tree, _theme, uni);
+    string cjk;
+    append(cjk, "  wide: ");
+    append_codepoint(&cjk, 0x6F22);           // han
+    append_codepoint(&cjk, 0x5B57);           // zi
+    append(cjk, " (two columns each)");
+    log_append(&_tree, _theme, cjk);
+}
+
+// Refresh the palette rows from the registry. Called every frame: the list is
+// short, and always-correct beats a dirty flag nobody remembers to set.
+function refresh_palette() -> void {
+    string filter = palette_filter(&_tree, _palette);
+    int[] hits = palette_matches(&_reg, filter, null);
+    Span[][] items;
+    string[] hints;
+    int[] ids;
+    for (size_t i = 0; i < len(hits); ++i) {
+        size_t ci = hits[i];
+        push(items, _highlight(_reg.commands[ci].title, filter));
+        push(hints, format_binding(_reg.commands[ci].binding));
+        push(ids, hits[i]);
+    }
+    palette_set_items_spans(&_tree, _palette, items, hints, ids);
+}
+
+// Split a title into runs, emboldening the characters the filter matched.
+//
+// The positions come from ui_cmd's own matcher, so what is emboldened is
+// exactly what earned the row its place in the ranking.
+//
+// BOLD RATHER THAN A COLOUR: the palette hands its rows to a widget that knows nothing about matching, so the
+// highlight has to be a signal the widget cannot accidentally overwrite. Weight
+// is the only axis it never touches -- it sets no styles of its own on a row,
+// while colour is a theme token it legitimately could.
+//
+// Built HERE rather than inside the palette because the widget kit and ui_cmd
+// are siblings -- neither imports the other, and the palette knowing what a
+// fuzzy score is would be the end of that.
+function _highlight(string title, string filter) -> Span[] {
+    Span[] out;
+    if (len(filter) == 0) {
+        push(out, Span(title));
+        return out;
+    }
+
+    int[] hit = fuzzy_positions(title, filter);
+    if (len(hit) == 0) {
+        push(out, Span(title));
+        return out;
+    }
+
+    // Walk the title once, flushing a run whenever the matched/unmatched state
+    // flips. Adjacent matches stay a single span rather than one per character.
+    size_t h = 0;
+    string run;
+    bool runBold = false;
+    for (size_t i = 0; i < len(title); ++i) {
+        bool isHit = (h < len(hit) && size_t(hit[h]) == i);
+        if (isHit) { ++h; }
+        if (len(run) > 0 && isHit != runBold) {
+            push(out, Span(run, runBold ? string("strong") : string("default")));
+            run = "";
+        }
+        runBold = isHit;
+        append(run, charAt(title, i));
+    }
+    if (len(run) > 0) {
+        push(out, Span(run, runBold ? string("strong") : string("default")));
+    }
+    return out;
+}
+
+// Colour the input by whether it names a command.
+//
+// A leading '/' is the user reaching for one, so the field answers as they
+// type rather than making them press Enter to be told there is no such thing.
+// This is the case `input.State`'s single style exists for: the role belongs to
+// the whole entry, not to a run inside it.
+function refresh_input_role() -> void {
+    string line = input_text(&_tree, _input);
+    if (len(line) < 2 || charAt(line, 0) != '/') {
+        input_set_style(&_tree, _input, string("default"));
+        return;
+    }
+    int[] hits = palette_matches(&_reg, substr(line, 1), null);
+    if (len(hits) > 0) { input_set_style(&_tree, _input, string("success")); }
+    else                { input_set_style(&_tree, _input, string("error")); }
+}
+
+// UI_CONFIG wins so a run can point at a scratch file without editing anything
+// in the working directory; otherwise the app looks for ui.json where it was
+// started.
+//
+// Deliberately NOT named PHORM_UI_CONFIG: the PHORM_ prefix is the compiler's
+// flag namespace, and it rejects any PHORM_* variable it does not recognise, so
+// an app that borrowed the prefix would refuse to start.
+// One-span line in a given style. Most log lines are a single role, so this is
+// what the span API looks like in practice; the multi-span form is for a line
+// that genuinely mixes them.
+function styled_line(string text, string styleName) -> Span[] {
+    Span[] out;
+    push(out, Span(text, styleName));
+    return out;
+}
+
+// `config_path` is `ui_app.app_config_path`, with the UI_CONFIG override and the
+// beside-the-script resolution.
+
+// Where to drop a captured frame, or empty for "run normally". Read once at
+// startup rather than per frame: an env var cannot change while the process
+// runs, and reading it in the loop would put a getenv on the frame path to
+// answer a question that was already settled.
+string _shotPath;
+
+function shot_path() -> string {
+    char* fromEnv = getenv("UI_SHOT");
+    if (fromEnv !=@ null) { return fromEnv; }
+    return "";
+}
+
+// Which GOLDEN SCENE to compose before capturing, or empty for "whatever the
+// app opened as".
+//
+// A scene exists so a look change can be judged against the SAME frame every
+// time. "Regen the shots and compare" is only meaningful if the shots are of
+// something fixed; a screenshot of whatever state the demo happened to be in
+// compares against nothing.
+string _shotScene;
+
+// Has the capture been REQUESTED yet? Separate from `gl_shot_pending`, which
+// answers "requested and not yet served" and therefore reads false both before
+// the ask and after the write. Telling those apart is what lets the loop wait
+// for a condition before asking instead of asking on a fixed frame.
+bool _shotAsked;
+
+// The same, for the transcript. `_traceWritten` is separate because the loop must
+// NOT stop when the transcript lands -- it keeps asking for focus so a focusable
+// session still gets its picture -- so "served" has to be remembered rather than
+// acted on once.
+bool _traceAsked;
+bool _traceWritten;
+
+// Frames to wait for the window to become foreground before giving up on a
+// capture. Generous, because the cost of waiting is a few frames and the cost of
+// being wrong is a golden set that compares against nothing; and a bound at all
+// because a locked session or a headless runner never grants focus, and a
+// harness that hangs there is worse than one that reports why it produced
+// nothing. 8 frames is the earliest a capture may be taken (see the loop), so
+// this is roughly two seconds past that at 60Hz.
+const int SHOT_FOCUS_DEADLINE = 128;
+
+function scene_id() -> string {
+    char* fromEnv = getenv("UI_SCENE");
+    if (fromEnv !=@ null) { return fromEnv; }
+    return "";
+}
+
+// Drive a registered command the way a keystroke would, by id. The scenes go
+// through the SAME registry the user does rather than calling the cmd_
+// functions directly, so a scene cannot drift into composing a state no
+// keypress can actually reach.
+function run_cmd_by_id(string id) -> bool {
+    int i = find_command(&_reg, id);
+    if (i < 0) { return false; }
+    return run_command(&_reg, i, null);
+}
+
+// And the same for a raw key, down the precedence chain the real loop uses.
+function send_chord(string spec) -> void {
+    KeyEvent k = parse_chord(spec);
+    if (dispatch_key(&_reg, k, null)) { return; }
+    handle_key(&_tree, k);
+}
+
+// Compose one golden scene. Returns false for an id that cannot be produced,
+// which the caller REPORTS rather than quietly shooting the idle frame -- a
+// golden that silently captured the wrong scene is worse than a missing one,
+// because it would be compared against for months.
+function setup_scene(string id) -> bool {
+    // G0: the demo as it opens -- 3-pane split, nothing focused unusually.
+    // G6 is the same frame under a crt config, which is the RUNNER's job (a
+    // different UI_CONFIG), not a different composition.
+    if (id == string("G0") || id == string("G6")) { return true; }
+
+    // GT: the type tab -- every candidate face in one frame. Not in the G matrix and
+    // deliberately not added to it: the goldens gate a LOOK that is supposed to hold still,
+    // and this page exists to be looked at while a face is being chosen. Shooting it as a
+    // golden would freeze a decision that has not been made.
+    if (id == string("GT")) {
+        if (_typeRow < 0) { return false; }
+        NodeResult at = tabs_index_of(&_tree, _tabs, _typeRow);
+        if (at.tag != NodeResult::ok) { return false; }
+        tabs_set_active(&_tree, _tabs, at.ok);
+        _tree.focus = _typeRow;
+        return true;
+    }
+
+    // GD: the document page -- prose and a code block in one pane, which is the only
+    // frame where the content column is visible at all. Every G-scene shows logs, tables
+    // or the token ladder, so a change to how prose is measured could not be judged
+    // against any of them.
+    if (id == string("GD")) {
+        if (_notes < 0) { return false; }
+        NodeResult at = tabs_index_of(&_tree, _tabs, _notes);
+        if (at.tag != NodeResult::ok) { return false; }
+        tabs_set_active(&_tree, _tabs, at.ok);
+        _tree.focus = _notes;
+        return true;
+    }
+
+    // G1: the theme/token pane, which is where the ladder and every role are
+    // visible side by side.
+    if (id == string("G1")) {
+        _tree.focus = _theme;
+        return true;
+    }
+
+    // G2: the command palette, the kit's one overlay -- what is judged here is
+    // the hierarchy between a floating layer and the cards under it.
+    if (id == string("G2")) { return run_cmd_by_id("app.palette"); }
+
+    // G4: dense content.
+    //
+    // Focusing the log and jumping to the bottom would reproduce G0 exactly:
+    // `startup_layout` focuses the log, and a bottom-anchored log is already at
+    // the bottom. A golden that duplicates another gates nothing while looking
+    // like coverage (`setup_scene` returning false guards a scene that cannot be
+    // composed, not one that composes the wrong frame).
+    //
+    // MORE LINES CANNOT MAKE IT DENSER. The pane shows the last N and there are
+    // already thirty; the visible frame is identical at thirty or three hundred.
+    // Density has to come from the CELL: at a smaller font every pane carries
+    // half again as many rows, which is the frame to judge for banding and
+    // glare. The filler goes up to match, so the denser pane is
+    // still full rather than showing its own top edge.
+    if (id == string("G4")) {
+        for (int i = 31; i <= 90; ++i) {
+            log_append(&_tree, _log, `line {i} -- filler so the log actually scrolls`);
+        }
+        // Two steps, not one: one step is within the noise of a font-size
+        // change and the frame still reads as G0 with slightly smaller text.
+        run_cmd_by_id("font.smaller");
+        run_cmd_by_id("font.smaller");
+        _tree.focus = _log;
+        return run_cmd_by_id("log.bottom");
+    }
+
+    // G5: selection AND focus in one frame, which is the point -- the pass
+    // criterion is that a selection keeps its foreground and a focus ring is
+    // visible without shouting. 'v' is what starts a selection in a logview.
+    if (id == string("G5")) {
+        _tree.focus = _log;
+        send_chord("v");
+        return true;
+    }
+
+    // G3: the approval dialog, a genuinely different frame from G2's palette: a
+    // small centred box asking a question, against a picker filling three
+    // quarters of the viewport.
+    if (id == string("G3")) { return run_cmd_by_id("demo.approve"); }
+
+    // The STREAMING shot -- the frame while a tool is running.
+    //
+    // A LETTERED ID rather than G10, because this is not a tenth scene of the G
+    // matrix: that matrix is about elevation, density and overlay hierarchy,
+    // and this is about one CUE. Numbering it G10 would imply it gates the same
+    // things the others do.
+    //
+    // What it has to show is the pair: the metadata line reading as an accent while
+    // the run is live, and everything else in the frame unchanged -- because the
+    // claim is that a cue costs one style and no widget knows about it. Judged
+    // against G0, which is the same frame with no run.
+    if (id == string("P5")) { return run_cmd_by_id("demo.run"); }
+
+    // G7: a tab moved into its own window, and then folded back.
+    //
+    // A SCENE RATHER THAN A UNIT TEST because the thing worth checking is that
+    // the MAIN window is coherent afterwards: the pane the tab came out of is
+    // gone, the split it left has collapsed, and the frame is one a person would
+    // accept. That is a picture, not an assertion.
+    //
+    // It goes out and comes back inside one scene deliberately -- state and focus
+    // have to survive BOTH directions, and a shot of the main window
+    // after a round trip is exactly the frame that fails if either direction
+    // loses something. The detached window's own frame is not shot: the shot
+    // mechanism captures one window, and a picture of the piece that was moved
+    // tells you less than a picture of what it was moved out of.
+    // G8: the file tree, which is a scene rather than a check because what needs
+    // judging is whether VCS colour reads as STATE at a glance without turning
+    // the pane into a christmas tree -- a picture is the only way to see that.
+    // G9: the diff, and what needs judging is whether the bands read as SHAPES
+    // when scrolling past, without the page turning into stripes. A run of added
+    // lines beside a run of removed ones is the frame that answers it; one
+    // changed line would not.
+    // G10: a document with a code block, scrolled sideways. It is shot MID-SCROLL
+    // rather than at rest, because at rest it is indistinguishable from a block
+    // that simply fits -- what needs judging is that the code moved and the prose
+    // did not, and only one frame shows both at once.
+    if (id == string("G10")) {
+        if (_notes < 0) { return false; }
+        _tree.focus = _notes;
+        int nat = tabs_index_of(&_tree, _tabs, _notes) ?? -1;
+        if (nat < 0) { return false; }
+        tabs.State* nd = as_tabs(&_tree.nodes, _tabs);
+        if (nd ==@ null) { return false; }
+        tabs.set_active(nd, nat);
+        // The pane has to have been PAINTED before a key can clamp against its
+        // width, so the scroll is applied as an offset directly rather than by
+        // sending Right twenty times into a widget that does not know how wide it
+        // is yet. The keys are covered by the widget tests.
+        doc.State* nds = as_doc(&_tree.nodes, _notes);
+        if (nds ==@ null) { return false; }
+        nds.scrollX = 24;
+        return true;
+    }
+
+    if (id == string("G9")) {
+        if (_changes < 0 || _review < 0) { return false; }
+        // FOCUS THE DIFF, but look the TAB up by the review stack: the page is the pair,
+        // and asking for the diff's own tab index finds nothing. Getting this
+        // wrong is silent -- `setup_scene` returns false and the shot is simply not
+        // written -- which is why the two are named separately here.
+        _tree.focus = _changes;
+        int dat = tabs_index_of(&_tree, _tabs, _review) ?? -1;
+        if (dat < 0) { return false; }
+        tabs.State* dd = as_tabs(&_tree.nodes, _tabs);
+        if (dd ==@ null) { return false; }
+        tabs.set_active(dd, dat);
+        return true;
+    }
+
+    // G13: the APPROVAL STRIP with focus on it. The same page as G9, judged for a
+    // different thing: G9 asks whether the diff bands read as shapes, this asks whether
+    // the way to answer is findable and whether the armed answer is obvious -- the gate
+    // is "approve/deny reachable by keyboard", and focus is what makes that visible.
+    //
+    // Deliberately the SAME page rather than a stripped-down one: the question the strip
+    // asks is about the diff above it, and a shot of the strip alone would drop the
+    // context that makes the raised-not-scrimmed decision judgeable.
+    if (id == string("G13")) {
+        if (_approve < 0 || _review < 0) { return false; }
+        _tree.focus = _approve;
+        int aat = tabs_index_of(&_tree, _tabs, _review) ?? -1;
+        if (aat < 0) { return false; }
+        tabs.State* ad = as_tabs(&_tree.nodes, _tabs);
+        if (ad ==@ null) { return false; }
+        tabs.set_active(ad, aat);
+        return true;
+    }
+
+    if (id == string("G8")) {
+        if (_files < 0) { return false; }
+        _tree.focus = _files;
+        int at = tabs_index_of(&_tree, _tabs, _files) ?? -1;
+        if (at < 0) { return false; }
+        tabs.State* d = as_tabs(&_tree.nodes, _tabs);
+        if (d ==@ null) { return false; }
+        tabs.set_active(d, at);
+        return true;
+    }
+
+    if (id == string("G7")) {
+        if (!run_cmd_by_id("window.detach")) { return false; }
+        // A SECOND WINDOW THAT ACTUALLY OWNS A SUBTREE, which counting slots
+        // cannot tell you: a failed open leaves its slot behind, so a window
+        // COUNT of 2 passes on exactly the failure this has to catch. Only a
+        // successful open sets `root`.
+        bool opened = false;
+        for 0..app_window_count() : i {
+            if (i > size_t(0) && app_window_at(i).root >= 0) { opened = true; }
+        }
+        if (!opened) { return false; }
+        // Focus is in the detached window now, which is what makes the reattach
+        // command apply to it -- `_aw()` follows focus.
+        return run_cmd_by_id("window.reattach");
+    }
+
+    return false;
+}
+
+// A missing file is not an error: UiConfig() already carries the defaults, so
+// "no config" and "empty config" are the same state and nothing downstream
+// needs a special case for either.
+//
+// Loading is kept separate from applying because the two cannot happen at the
+// same moment: the font has to be chosen before the window exists, while a
+// problem can only be REPORTED once there is a log to report it into.
+// THE CONFIG READ is in `ui_app`: `app_themes_dir`, the file half of pack
+// resolution, and `app_load_config`. All three are what any app does before it
+// has a window, and none of them touches the widget tree.
+//
+// The read is TWO PASSES: a pack sets `theme` / `chrome` / `effects` and so does
+// the config, so a pack applied AFTER parsing would override the reader's own keys.
+
+// Startup timeline, compile-time gated. A blank window before the first frame is
+// invisible to every other instrument here -- the goldens shoot a FRAME, so
+// whatever happens before one exists is off the end of what they can see -- and
+// the phases are far enough apart that a coarse mark per phase localises a
+// regression in one run.
+//
+// ONE GATED FUNCTION rather than `#if` around each call site: twelve `#if`/`#endif`
+// pairs around twelve one-line probes is more scaffolding than probe, and the
+// empty body costs nothing at the call. Off by default; turn on with
+// `--define=STARTUP_TRACE=1`.
+size_t _t_main = 0;
+
+#if (#defined(STARTUP_TRACE))
+function _mark(char* phase) -> void {
+    eprint(`[startup] {phase} {int(i64(timer_elapsed_ms(_t_main)))} ms\n`);
+}
+#else
+function _mark(char* phase) -> void { }
+#endif
+
+function main() -> int {
+    _t_main = timer_start();
+    // Ask for a real coding face before the window exists: the paths are
+    // remembered and rasterized once there is a GL context. A path that will
+    // not load leaves the built-in bitmap font in place rather than failing.
+    _cfg = app_load_config();
+    _mark("config loaded");
+    _shotPath = shot_path();
+    _shotScene = scene_id();
+    _mark("shot env read");
+
+    // ONE CALL FOR THE WHOLE OPENING SEQUENCE, and the sequence is the
+    // reason it is one call rather than five lines here: the face has to be named
+    // BEFORE the window exists so the enter does a single rasterize, every
+    // dimension has to come from the config so the window does not change size
+    // when the font does, and the handlers have to be installed and the frame
+    // recomputed afterwards. Both open paths go through it, so the detach path
+    // cannot drift.
+    if (!app_open_main(&_cfg)) {
+        print("could not open a window");
+        return 1;
+    }
+
+    _mark("window open");
+    Size size = gl_size(_w());
+
+    _tree = WidgetTree();
+    app_install_text(&_tree.core, &_cfg);
+    // THE CONFIG'S COLOURS GO ON THE STYLE TABLE. The tree already carries the
+    // baked defaults; a config's edits are appended after them, so the cascade lets
+    // the later entry win and a `"theme"` section overrides a pack without needing a
+    // precedence rule of its own.
+    //
+    // ONE ASSIGNMENT: a config's entire influence on appearance arrives through the
+    // style table.
+    // AT Origin::User: this table came from the end user's `ui.json`, so it outranks
+    // the kit's baked pack (seeded at Origin::Kit) and is in turn outranked by
+    // anything this app declares at Origin::App.
+    style_merge_over(&_tree.core.styles, &_cfg.styleOverrides, Origin::User);
+
+    // THE ATTRIBUTE SAMPLES in the Styles section, at Origin::App: the layer above the
+    // user's `ui.json`, so a user can still retint them. Attributes live on styles, not
+    // on spans, so showing "dim" and "underline" means naming a style that has them.
+    // Demo names rather than kit ones: nothing in the kit wants a bare dim or
+    // underline style, and adding them only to be shown would put two unused names in
+    // every pack.
+    {
+        PackProblems dp;
+        StyleTable demoStyles = parse_styles(
+            "{\"styles\":{"
+              "\"demo-dim\":{\"dim\":true},"
+              "\"demo-underline\":{\"underline\":true},"
+              "\"demo-chord\":{\"fg\":\"#56C0D6\",\"bold\":true},"
+              // The prose line: muted, set in the proportional family. A CONTEXT
+              // rather than a new name, so it keeps whatever `muted` is.
+              "\"muted@demo-prose\":{\"family\":\"sans\"},"
+              // The theme pane's larger type: every style in it is seeded from this
+              // root, so each role keeps its colour and gains the size.
+              "\"default@theme-sample\":{\"size\":\"1.4rem\"}"
+            "}}", &dp);
+        if (problem_count(&dp) != 0) {
+            print("ui_gl_demo: the attribute sample sheet is malformed:");
+            for 0..len(dp.messages) : i { print(`  {dp.messages[i]}`); }
+        }
+        style_merge_over(&_tree.core.styles, &demoStyles, Origin::App);
+    }
+
+    _tabs = add_tabs(&_tree);
+
+
+    int status  = add_status(&_tree, string("ready"));
+    _log   = add_log(&_tree, 1000);
+    _input = add_input(&_tree);
+    i32 colPx = gl_cell_w(_w());
+
+    // The transcript is the "main" page ITSELF; the status bar and the prompt
+    // are in the shell below, and a vertical stack around a single child would be
+    // a wrapper that exists only to have existed. A LEAF page is already the shape the theme tab uses,
+    // so this is the tree agreeing with itself rather than a new case.
+    //
+    // Zero so the first frame always rebuilds: at setup the pane has no rect
+    // yet, so whatever help_cols() answered then was a guess.
+    i32 lastHelpCols = 0;
+
+    // STACKED, not side by side, because the COMMAND TABLE wants width.
+    //
+    // Split sideways the notes would take a third of the pane and hold a minimum
+    // on top of that, leaving the table ~30 columns -- enough to truncate every
+    // title and, at a larger font, to drop a column entirely. Stacked, the
+    // table gets the full pane and the notes sit under it, where being narrow
+    // costs them nothing: they are three short paragraphs. The two are still
+    // independently scrollable, which was the point of splitting them at all.
+    //
+    // A wide table beside narrow prose is the general shape here, not a fact
+    // about one window size.
+    _mark("pages: help");
+    int helpCol = add_stack(&_tree, AXIS_VERTICAL);
+    _helpCol = helpCol;
+    stack_set_gap_style(&_tree, helpCol, "shell");
+    // FROM THE PACK, not hardcoded false.
+    //
+    // The gap alone is the separator by default -- the two cards either side
+    // already have their own fill to be read against the window -- but that is
+    // the DEFAULT rather than the only option. `layout.dividers` turns the
+    // hairlines on for a pack that wants them, and `chrome.dividerThickness`
+    // says how heavy they are.
+    stack_set_divider(&_tree, helpCol, _cfg.layout.dividers);
+    _help = add_log(&_tree, 200);
+    _helpSide = add_log(&_tree, 200);
+    add_child_flex(&_tree, helpCol, _help, 0, 2);
+    add_child_flex(&_tree, helpCol, _helpSide, 0, 1);
+    // The notes are unreadable below about this width, so hold the pane open
+    // and let the command list give up the space instead. Without a minimum a
+    // narrow window silently shreds the side pane into one word per line.
+    stack_set_limits(&_tree, helpCol, _helpSide, 20 * colPx, 34 * colPx);
+
+    _mark("pages: theme");
+    _theme = add_log(&_tree, 200);
+    set_padding_style(&_tree, _theme, "pane");
+    log_static(&_tree, _theme);
+    log_static(&_tree, _help);
+    log_static(&_tree, _helpSide);
+
+    // A FILE TREE, on static content.
+    //
+    // Dummy rows rather than a directory walk, for the same reason the log and the
+    // help table are made up: this demo exists to show what the kit DRAWS, and a
+    // real walk would make the frame depend on whatever happens to be on the disk
+    // -- which is also what would make a golden of it worthless. The listing is
+    // chosen to exercise every state the widget can render, including one of each
+    // VCS colour and a folder nested deeply enough to show the indent.
+    _mark("pages: files");
+    _files = add_tree(&_tree);
+    set_padding_style(&_tree, _files, "pane");
+    tree_pane_set_name(&_tree, _files, "files");
+    _tree_row(_files, "scripts", 0, true, tree.VCS_NONE);
+    _tree_row(_files, "modules", 1, true, tree.VCS_MODIFIED);
+    _tree_row(_files, "ui.phorm", 2, false, tree.VCS_MODIFIED);
+    _tree_row(_files, "ui_gl.phorm", 2, false, tree.VCS_NONE);
+    _tree_row(_files, "gl_kit.phorm", 2, false, tree.VCS_ADDED);
+    _tree_row(_files, "uiw", 2, true, tree.VCS_NONE);
+    _tree_row(_files, "tree.phorm", 3, false, tree.VCS_ADDED);
+    _tree_row(_files, "logview.phorm", 3, false, tree.VCS_NONE);
+    _tree_row(_files, "ui_gl_demo.phorm", 1, false, tree.VCS_MODIFIED);
+    _tree_row(_files, "docs", 0, true, tree.VCS_NONE);
+    _tree_row(_files, "ui_surface_and_text.md", 1, false, tree.VCS_CONFLICT);
+    _tree_row(_files, "trace", 0, true, tree.VCS_IGNORED);
+    _tree_row(_files, "gl_smoke.png", 1, false, tree.VCS_IGNORED);
+    _tree_row(_files, "notes.txt", 0, false, tree.VCS_UNTRACKED);
+
+    // A DIFF, on static content, showing that the band is the signal. The hunk is chosen to put a run of added
+    // lines next to a run of removed ones, because a single changed line does not
+    // show whether the bands read as SHAPES -- which is the whole claim.
+    _mark("pages: changes");
+    _changes = add_diff(&_tree);
+    set_padding_style(&_tree, _changes, "pane");
+    diff_pane_set_name(&_tree, _changes, "changes");
+    _diff_file(_changes, "scripts/modules/uiw/tree.phorm");
+    _diff_row(_changes, "export function paint(UiCore* c, State* t,", unidiff.LINE_CONTEXT);
+    _diff_row(_changes, "                     Rect rpx, bool focused) {", unidiff.LINE_CONTEXT);
+    _diff_row(_changes, "    i32 gi = grid_acquire(c, rpx);", unidiff.LINE_REMOVED);
+    _diff_row(_changes, "    decor_grid(&c.decor, rpx, gi);", unidiff.LINE_REMOVED);
+    _diff_row(_changes, "    i32 gi = grid_acquire_face(c, rpx, t.face);", unidiff.LINE_ADDED);
+    _diff_row(_changes, "    decor_grid_face(&c.decor, rpx, gi, t.face);", unidiff.LINE_ADDED);
+    _diff_row(_changes, "    t.viewRows = int(r.h);", unidiff.LINE_CONTEXT);
+    _diff_row(_changes, "", unidiff.LINE_CONTEXT);
+    _diff_row(_changes, "    for 0..r.h : row {", unidiff.LINE_CONTEXT);
+    _diff_row(_changes, "        int item = t.visible[size_t(vi)];", unidiff.LINE_ADDED);
+    _diff_row(_changes, "        put_str(buf, col, row, it.name);", unidiff.LINE_REMOVED);
+    _diff_row(_changes, "        put_str_col(buf, col, row, it.name,", unidiff.LINE_ADDED);
+    _diff_row(_changes, "                    theme_fg(th, tok), rowBg);", unidiff.LINE_ADDED);
+    _diff_row(_changes, "    }", unidiff.LINE_CONTEXT);
+
+    // THE APPROVAL STRIP, under the diff it is asking about: the reader answers while
+    // still looking at the change, which a
+    // modal cannot do because it covers the one thing they need.
+    //
+    // The DIFF takes the flexible share and the strip is CONTENT-sized, so the strip
+    // grows if its prompt wraps and the diff absorbs the difference -- and the way to
+    // answer never gets pushed off the bottom.
+    _review = add_stack(&_tree, AXIS_VERTICAL);
+    _approve = add_approve(&_tree);
+    {
+        approve.State* ap = as_approve(&_tree.nodes, _approve);
+        if (ap !=@ null) {
+            approve.set_prompt(ap, "Apply this change to tree.phorm?");
+            approve.set_name(ap, "approve");
+        }
+    }
+    add_child(&_tree, _review, _changes, 0);
+    add_child(&_tree, _review, _approve, STACK_CONTENT);
+
+    // A DOCUMENT WITH A CODE BLOCK, which is the pane the horizontal scroll exists
+    // for. The code line is deliberately WIDER THAN THE PANE: a block that fitted
+    // would show the feature as an absence, and the whole question was what happens
+    // to the part you cannot see.
+    _mark("pages: notes");
+    _notes = add_doc(&_tree);
+    set_padding_style(&_tree, _notes, "pane");
+    doc_pane_set_name(&_tree, _notes, "notes");
+    _doc_heading(_notes, "Blocks");
+    _doc_prose(_notes, 
+        "A document is a list of BLOCKS, not a buffer of lines. Prose wraps to "
+        "whatever width the pane happens to be, and rewraps when it changes -- "
+        "which is why the reading position is a block plus a percentage rather "
+        "than a row offset.");
+    _doc_heading(_notes, "Code does not wrap");
+    _doc_prose(_notes, 
+        "So it scrolls sideways instead. Left and Right move it; the paragraphs "
+        "stay where they are, because a wrapped paragraph has nothing to reveal.");
+    _doc_code(_notes, 
+        "// The block is drawn ONCE at its natural width, then the window is copied.\n"
+        "function draw_block(Buffer* buf, UiCore* c, Rect r, Block b, i32 top, State* d) -> void {\n"
+        "    switch (b) {\n"
+        "        case Block::Code(cb): {\n"
+        "            i32 contentCols = max_code_cols(d);\n"
+        "            for 0..len(lines) : i {\n"
+        "                put_spans_range(&d.hscratch, 0, i32(i), cb.spans,\n"
+        "                                cb.lineStart[i], cb.lineStart[i + 1], c,\n"
+        "                                codeBg, contentCols);\n"
+        "            }\n"
+        "            blit(buf, r.x, r.y + row, &d.hscratch, Rect(d.scrollX, i32(i), avail, 1));\n"
+        "        }\n"
+        "    }\n"
+        "}");
+
+    build_type_page();
+
+    add_tab(&_tree, _tabs, _log, string("main"));
+    add_tab(&_tree, _tabs, helpCol, string("help"));
+    add_tab(&_tree, _tabs, _theme, string("theme"));
+    add_tab(&_tree, _tabs, _files, string("files"));
+    // The TAB holds the review STACK, not the bare diff: the page is the pair.
+    add_tab(&_tree, _tabs, _review, string("changes"));
+    add_tab(&_tree, _tabs, _notes, string("notes"));
+    if (_typeRow >= 0) { add_tab(&_tree, _tabs, _typeRow, string("type")); }
+
+    // THE ROOT IS A PaneStack, not the tab bar itself, and both halves of that
+    // matter.
+    //
+    // A split puts the new pane where the target was, so the target has to sit
+    // in a container -- with the bar as root there is no slot to take over and
+    // the first split silently refuses. And it is a `pstack` rather than a bare
+    // `stack` because of its `ChildType`: a node arriving in a pstack is wrapped
+    // in a Pane holding a Tabs, so it lands with a BAR. A bare pane has no title
+    // and therefore nothing to grab, which would make a split a one-way door.
+    //
+    // `tree_fit` is what applies that chain, so the initial bar is fitted the
+    // same way a dropped one is rather than being attached directly -- the
+    // starting tree is then the shape the operations produce, not a special
+    // case that happens to look similar.
+    _rootSplit = tree_add(&_tree, Widget::pstack(pstack.State()));
+    int firstPane = tree_fit(&_tree, _rootSplit, _tabs);
+    tree_attach(&_tree, _rootSplit, firstPane, 0);
+
+    // THE SHELL: a status row over the workspace over the prompt, each spanning
+    // the WINDOW. As children of the transcript column, the status bar and the
+    // prompt would be as wide as whichever pane the transcript happens to occupy
+    // and would move when it is split or merged.
+    //
+    // That is wrong in the way that matters for a hierarchy pass: session meta
+    // and the prompt describe the SESSION, not one pane. Nesting them in a pane
+    // says they belong to it, and the eye reads it that way -- splitting the
+    // transcript in half would take the status bar with it and leave the right
+    // pane looking like a different application.
+    //
+    // The workspace is the only flexible child. Everything the split and merge
+    // commands do still happens INSIDE it, so hoisting these two costs the
+    // layout nothing: `_rootSplit` is still the pstack every pane lives in, it
+    // just is not the root.
+    //
+    // THE ONE-ROW PANES SIZE THEMSELVES, so the app need not know two things that
+    // are not its business: that these widgets are one row tall, and that a padded
+    // border-box pane must be sized for its own padding or its content box comes
+    // out SHORTER than a cell -- zero rows, and a text widget with zero rows
+    // draws nothing at all.
+    //
+    // `STACK_CONTENT` asks the child instead. `status` and `input` answer the
+    // measure pass with one cell height, the walker adds their padding back, and
+    // the whole thing recomputes every frame in the layer that knows.
+    _shell = add_stack(&_tree, AXIS_VERTICAL);
+    // The same gap the panes use, so the status strip and the prompt read as
+    // sitting ON the window rather than being glued to the cards -- the window
+    // ground showing through is what separates the three bands. A divider line
+    // would be that statement made twice, which is `_style_splits`' argument.
+    stack_set_gap_style(&_tree, _shell, "shell");
+    add_child(&_tree, _shell, status, STACK_CONTENT);
+    add_child(&_tree, _shell, _rootSplit, 0);
+    add_child(&_tree, _shell, _input, STACK_CONTENT);
+
+    _tree.root = _shell;
+    // AND THE MAIN WINDOW IS WHAT SHOWS IT. `_tree.root` stays the primary root
+    // for everything that has only ever had one window; the pairing of a root with
+    // an OS window is the app's, because the tree layer must not know one exists.
+    _mark("shell built");
+    _aw().root = _shell;
+    _tree.focus = _log;
+    _aw().savedFocus = _tree.focus;
+    _style_splits(&_tree, _tree.root);
+
+    // EACH TAB'S PAGE IS CONTENT, NOT WORKSPACE.
+    //
+    // Both pages are Stacks, and a Stack answers a drop with a split -- which is
+    // right for a Stack laying out PANES and wrong for one laying out this app's
+    // status bar, log and input. Without this, dragging a tab onto the middle of
+    // another tab's content would drop it in among them: no bar over it, so no
+    // title, so the tab would vanish from the bar while its content stayed on
+    // screen. The kit cannot tell the two uses apart without naming widget
+    // kinds; the app built them and can.
+    // The transcript page is a LEAF, so there is nothing to drop in among
+    // and nothing to mark -- same as the theme page, which never needed it.
+    _mark("splits styled");
+    set_content_subtree(&_tree, helpCol, true);
+
+    // The box model, which is the app's call and not the framework's.
+    //
+    // A margin on the ROOT because a window edge is a hard boundary for more
+    // than layout: chrome drawn flush against it is half outside, and the
+    // post-process pass cannot sample a neighbour that does not exist (the
+    // focus ring's edge renders GREEN instead of cyan when the aberration's blue
+    // tap falls off the texture). A few pixels of margin is what removes it.
+    set_margin_style(&_tree, _shell, "shell");
+    // Padding on the panes that draw a ring, so the ring has somewhere to be
+    // that is not on top of the first and last column of text. From the config.
+    set_padding_style(&_tree, _log, "pane");
+    set_padding_style(&_tree, _help, "pane");
+    set_padding_style(&_tree, _helpSide, "pane");
+    // The input keeps its own vertical padding, which is added to its BASIS
+    // above -- the two must agree or the padding eats the only line of text it
+    // has, which is the box-model trap this file already documents.
+    // The input keeps its OWN vertical inset (one line has no room to give) but
+    // the same horizontal one as a pane, so it stays aligned with everything
+    // above it however a pack sets the sides.
+    //
+    // THAT IS A STYLE (`inputpad`), so the asymmetry is one line of pack text a
+    // themer can see and change.
+    set_padding_style(&_tree, _input, "inputpad");
+
+    _palette = add_palette(&_tree, string("> "));
+    // Built once and reused. A dialog is a node like any other, so creating one
+    // per question would grow the tree for the life of the process.
+    _confirm = add_confirm(&_tree);
+
+    _reg = Registry();
+    _mark("before commands");
+    _mark("cmd#1 before");
+    add_command(&_reg, "app.palette", "Show all commands",
+                "ctrl+shift+p", null, cmd_palette);
+    _mark("cmd#1 after");
+    add_command(&_reg, "app.quit", "Quit",
+                "ctrl+q", null, cmd_quit);
+    _mark("cmd#2 after");
+    add_command(&_reg, "view.focusNext", "Focus next pane",
+                "tab", null, cmd_focus_next);
+    add_command(&_reg, "view.nextTab", "Switch tab",
+                "ctrl+tab", null, cmd_tab_next);
+    add_command(&_reg, "view.splitRight", "Split pane right",
+                "ctrl+shift+h", null, cmd_split_right);
+    add_command(&_reg, "view.splitDown", "Split pane down",
+                "ctrl+shift+j", null, cmd_split_down);
+    add_command(&_reg, "view.mergePane", "Merge pane into neighbour",
+                "ctrl+shift+m", null, cmd_merge_pane);
+    add_command(&_reg, "window.detach", "Move this tab to its own window",
+                "ctrl+shift+n", null, cmd_detach_window);
+    add_command(&_reg, "window.reattach", "Fold this window back",
+                "ctrl+shift+b", null, cmd_reattach_window);
+    add_command(&_reg, "log.clear", "Clear log",
+                "ctrl+k ctrl+c", null, cmd_log_clear);
+    add_command(&_reg, "log.top", "Jump to oldest line",
+                "ctrl+home", null, cmd_log_top);
+    add_command(&_reg, "log.bottom", "Jump to newest line",
+                "ctrl+end", null, cmd_log_bottom);
+    add_command(&_reg, "log.copySelection", "Copy selected lines",
+                "ctrl+c", scope_selecting, cmd_copy_selection);
+    add_command(&_reg, "log.paste", "Paste clipboard into the log",
+                "ctrl+v", null, cmd_paste);
+    add_command(&_reg, "demo.hello", "Say hello",
+                "", null, cmd_say_hello);
+    add_command(&_reg, "demo.run", "Toggle a simulated run",
+                "", null, cmd_run_toggle);
+    add_command(&_reg, "demo.approve", "Ask for approval (modal)",
+                "ctrl+shift+a", null, cmd_approve);
+    add_command(&_reg, "fx.toggle", "Toggle visual effects",
+                "ctrl+shift+e", null, cmd_fx_toggle);
+    add_command(&_reg, "fx.wave", "Toggle glyph wave",
+                "ctrl+shift+w", null, cmd_fx_wave);
+    add_command(&_reg, "fx.editShader",
+                "Edit the post-process shader (live reload on save)",
+                "", null, cmd_fx_edit);
+    add_command(&_reg, "fx.crt", "Effects: heavy CRT",
+                "", null, cmd_fx_crt);
+    add_command(&_reg, "fx.subtle", "Effects: subtle",
+                "", null, cmd_fx_subtle);
+    add_command(&_reg, "font.bigger", "Increase font size",
+                "ctrl+=", null, cmd_font_bigger);
+    add_command(&_reg, "font.smaller", "Decrease font size",
+                "ctrl+-", null, cmd_font_smaller);
+
+    // Applied only once EVERY command is registered: an unknown action id is
+    // the commonest thing to get wrong in a config, and it is only detectable
+    // against the complete registry. This also has to precede rebuild_help(),
+    // which reads each command's binding to build the help pane -- rebinding
+    // afterwards would leave the pane advertising the defaults.
+    _mark("commands registered");
+    string[] cfgIssues = apply_bindings(&_reg, &_cfg);
+    _mark("bindings applied");
+    // The extra faces are NOT rasterized here any more -- see ensure_app_faces.
+
+    // A driver that refuses the shader must not take the UI with it: the grid
+    // still draws, just without the post-process pass.
+    // A SECOND FACE, larger, and the theme pane lettered in it.
+    //
+    // Two sizes render crisp in one frame: the same family at 1.4x, registered
+    // on the surface and the kit in one call so their indices cannot drift, then
+    // named by one pane. Every other pane keeps face 0 and is untouched.
+    //
+    // Registered AFTER the window is open, because rasterizing an atlas needs a
+    // GL context. A face that will not load returns 0 and the pane quietly
+    // stays at the default size.
+    _mark("app faces deferred");
+
+    _mark("commands done");
+    if (!gl_effects_init(_w())) {
+        log_append(&_tree, _log, string("[fx] shader would not compile -- running without effects"));
+    }
+    _mark("fx shader compiled");
+
+    // Chrome is a SEPARATE shader from the effects chain and fails separately:
+    // effects are a whole-screen filter anyone might turn off, while chrome is
+    // how every box in the UI is drawn. Losing one should not cost the other,
+    // and losing chrome falls back to raylib's tessellated rounded rects rather
+    // than to nothing.
+    if (!gl_chrome_init(_w())) {
+        log_append(&_tree, _log, string("[fx] chrome shader would not compile -- boxes drawn without it"));
+    }
+    _mark("chrome shader compiled");
+
+    // Safe to call even when the shader did not compile: these only record
+    // uniform values, and the post-process pass that would read them is
+    // skipped entirely. gl_effects_enabled() already accounts for that, so
+    // gating the toggle on it keeps "disabled in config" from flipping a
+    // surface that was never running effects in the first place.
+    // EVERY KNOB THE CONFIG CARRIES, by name. A pack that named a uniform this
+    // demo has never heard of reaches the shader through here unchanged, which
+    // is the whole reason both sides became lists.
+    _mark("commands registered");
+    for 0..len(_cfg.effects.knobs) : i {
+        gl_effects_set(_w(), _cfg.effects.knobs[i].name,
+                       _cfg.effects.knobs[i].value);
+    }
+    _mark("fx knobs");
+
+    // If the shader file is already there, WATCH IT FROM STARTUP. The watch
+    // lives in this process, so requiring the command every run meant that
+    // after the first session -- file present, everything looking ready --
+    // edits silently did nothing until you remembered to run it again. The
+    // file existing IS the statement that you are editing it.
+    shader_watch_start(true);
+    _mark("shader watch");
+    gl_effects_set_wave(_w(), _cfg.effects.waveAmp > float(0.0),
+                        _cfg.effects.waveAmp);
+    if (!_cfg.effects.enabled && gl_effects_enabled(_w())) {
+        gl_effects_toggle(_w());
+    }
+
+    rebuild_help();
+    _mark("help built");
+    rebuild_theme();
+    _mark("theme built");
+
+    // Enough to overflow the pane and give the scrollbar something to report,
+    // and no more: more would scroll everything worth looking at off the top.
+    for (int i = 1; i <= 30; ++i) {
+        log_append(&_tree, _log, `line {i} -- filler so the log actually scrolls`);
+    }
+    _mark("log filler");
+    log_append(&_tree, _log, string("Ctrl+Shift+P for the command palette"));
+
+    // The unicode and token samples are in the theme pane, not here: this log is
+    // the SESSION log -- splits, shader reloads, pastes, config problems -- and
+    // seeded showpiece content would push actual output off the top. Each pane
+    // has one job, which is also what makes the three of them worth showing
+    // side by side.
+
+    // Drained last so they are what the user is actually looking at, rather
+    // than scrolled off the top by the filler above. A config problem never
+    // aborts the run: the affected setting keeps its default and says so, which
+    // is the only way a typo in one binding stays a typo in one binding.
+    // Both places on purpose. The log is for the session you are in; stdout is
+    // for the launch, and a config problem is a LAUNCH diagnostic -- it has to
+    // survive the window failing to open, and it has to be greppable by
+    // whatever started the app. Neither channel alone covers both.
+    for _cfg.problems : p {
+        log_append_spans(&_tree, _log, styled_line(`[config] {p}`, "error"));
+        print(`[config] {p}`);
+    }
+    for cfgIssues : p {
+        log_append_spans(&_tree, _log, styled_line(`[config] {p}`, "error"));
+        print(`[config] {p}`);
+    }
+
+    // AFTER the content, not before. The split is a tree operation and does not
+    // care, but a config problem reported into a log that is about to be moved
+    // to another pane is a diagnostic in a place nobody is looking -- and the
+    // ordering that avoids that is worth keeping deliberate rather than
+    // incidental.
+    startup_layout();
+    _mark("layout");
+
+    string lastKey = "-";
+    int frames = 0;
+
+    // CLOSING THE MAIN WINDOW QUITS, and a detached one only closes itself. That
+    // is the ordinary desktop convention and it keeps the exit condition to one
+    // question; a detached window that the user closes is torn down inside the
+    // loop, where it can also hand its subtree back.
+    _mark("first frame");
+    while (_running && !gl_should_close(&app_window_at(0).gw)) {
+        // THE THEME PANE'S face, rasterized the first frame its tab is actually
+        // the active one. Tested here rather than hooked onto the tab commands
+        // because there are several ways to become active -- a key, the palette, a
+        // scene, a mouse click -- and the frame loop is the one place they all
+        // arrive at. A bool test per frame once the faces exist.
+        if (!_facesReady && _theme >= 0) {
+            NodeResult active = tabs_active(&_tree, _tabs);
+            NodeResult theme = tabs_index_of(&_tree, _tabs, _theme);
+            if (active.tag == NodeResult::ok && theme.tag == NodeResult::ok
+                && active.ok == theme.ok) {
+                ensure_app_faces();
+            }
+        }
+        // Before input: a shader saved since the last frame should be live for
+        // the frame the user is about to see, not the one after. ONCE a frame
+        // rather than per window -- it is a file check, and what it reloads is
+        // shared by every window in the share group.
+        shader_poll();
+
+        // INPUT, PER WINDOW.
+        //
+        // `gl_poll` pumps the whole THREAD queue, so one call already delivers
+        // every window's messages to their procedures -- but it RETURNS only the
+        // window it was asked about, because each window has its own queues. So
+        // every window has to be asked, or a detached window's keystrokes
+        // sit in its queue forever while the messages that filled it were
+        // dispatched by the first window's poll.
+        for 0..app_window_count() : wi {
+            AppWindow* aw = app_window_at(wi);
+            if (aw.root < 0) { continue; }   // a slot whose window has been closed
+
+            // A DETACHED WINDOW THE USER CLOSED GIVES ITS CONTENT BACK rather than
+            // taking it off screen. Its subtree is parented to nothing, so a window
+            // that simply went away would leave the user's work unreachable from
+            // both the keyboard and the mouse. The main window closing is the exit
+            // condition instead, tested by the loop above.
+            if (wi > size_t(0) && gl_should_close(&aw.gw)) {
+                reattach_to_main(aw);
+                continue;
+            }
+
+            // OS FOCUS DRIVES TREE FOCUS. The tree keeps ONE live focus because
+            // the OS gives keyboard focus to one window at a time -- so when the
+            // user activates a different window, focus has to move into THAT
+            // window's subtree, or the next keystroke acts on the window they just
+            // left. This is what `savedFocus` exists for: focus survives both
+            // directions.
+            // `focus_root`, and this is the site the helper was written for. A
+            // parent walk from a MODAL's node answers the node itself, so this
+            // test would always be true while the palette or the approval dialog
+            // holds focus -- and the clause would pull focus straight back out of
+            // it, every frame, leaving the overlay painted and deaf to the keyboard.
+            if (gl_window_focused(&aw.gw)
+                && focus_root(&_tree) != aw.root
+                && aw.savedFocus >= 0) {
+                _tree.focus = aw.savedFocus;
+            }
+
+            // The render target is sized in PIXELS, so a WINDOW resize
+            // invalidates it -- without this the frame resamples from a stale
+            // texture and the whole UI stretches.
+            if (gl_resized(&aw.gw)) { gl_effects_resize(&aw.gw); }
+
+            // Repeat speed is APP policy, not a surface setting: ui_gl has no idea
+            // what has focus. A log scrolls by lines and wants to feel continuous;
+            // each palette step is a discrete choice and should land deliberately,
+            // so at the log's rate the options blur past.
+            //
+            // Set per frame from the modal state rather than hooked to open/close:
+            // Esc closes the palette inside handle_key, so a hook would need
+            // unwinding from two places and could drift out of sync.
+            if (modal_open(&_tree)) {
+                gl_set_key_repeat(&aw.gw, _cfg.repeat.delay, _cfg.repeat.modalInterval);
+            } else {
+                gl_set_key_repeat(&aw.gw, _cfg.repeat.delay, _cfg.repeat.interval);
+            }
+
+        KeyEvent[] keys = gl_poll(&aw.gw);
+        for (size_t i = 0; i < len(keys); ++i) {
+            KeyEvent k = keys[i];
+            lastKey = key_name(k);
+
+            // Precedence chain: modal, then bindings, then the focused widget,
+            // then the app. Each layer only sees what the one above declined.
+            if (modal_open(&_tree)) {
+                // WHICH modal, not "the modal". Reading palette_selected() on
+                // any Enter would make a second dialog close itself and run
+                // whatever the palette's cursor happened to be sitting on. Same
+                // shape as Ctrl+Tab and the startup tab bar: a name resolved
+                // once must not be used as if it meant "the current one".
+                int top = trapping_overlay(&_tree);
+                if (top == _palette && k.code == KeyCode::Enter()) {
+                    int id = palette_selected(&_tree, _palette);
+                    close_modal(&_tree);
+                    if (id >= 0) { run_command(&_reg, id, null); }
+                    continue;
+                }
+                handle_key(&_tree, k);
+                // A dialog OWNS its answer and the app owns what happens next,
+                // so the result is polled here rather than delivered through a
+                // callback the widget would have to hold.
+                if (top == _confirm && confirm_answered(&_tree, _confirm)) {
+                    bool yes = confirm_accepted(&_tree, _confirm);
+                    close_modal(&_tree);
+                    if (yes) { log_append(&_tree, _log, string("[approve] accepted")); }
+                    else     { log_append(&_tree, _log, string("[approve] denied")); }
+                }
+                continue;
+            }
+            if (dispatch_key(&_reg, k, null)) { continue; }
+            if (handle_key(&_tree, k)) { continue; }
+            if (k.code == KeyCode::Enter()) {
+                string line = input_text(&_tree, _input);
+                if (len(line) > 0) {
+                    log_append(&_tree, _log, `> {line}`);
+                    input_clear(&_tree, _input);
+                }
+            }
+        }
+
+        // MOUSE, after the keys and before the paint that its hit tests read.
+        //
+        // Rects are written DURING paint and cleared at the top of each one, so
+        // a hit test resolves against what was drawn LAST frame -- which is
+        // what the user was actually looking at when they pressed. Testing
+        // against a layout computed after the event would answer about a frame
+        // they never saw.
+        //
+        // Every event goes to `handle_mouse` unconditionally: a drag in flight
+        // OWNS the pointer and is checked before hit-testing, so routing a
+        // release by position would hand it to the drop target -- the one node
+        // that must not treat it as a click. Under a trapping overlay the same
+        // call swallows clicks outside the panel rather than dismissing it,
+        // since Esc is the documented way out and a stray click would discard
+        // whatever had been typed.
+        MouseEvent[] mice = gl_poll_mouse(&aw.gw);
+        for 0..len(mice) : i {
+            // A DRAG THAT ENDED OUTSIDE EVERY WINDOW OF THIS APP BECOMES A WINDOW.
+            //
+            // Tested BEFORE handle_mouse, because that consumes the release and
+            // resolves the drop against whatever is under the cursor -- by which
+            // point the drag is over and there is nothing left to reinterpret.
+            //
+            // The POLICY is the app's, which is why it is written here and not in
+            // ui_gl: the kit reports where the pointer was, and an app that wanted
+            // a drag-out to mean "close the tab" would read the same answer.
+            if (mice[i].kind == MOUSE_RELEASE && _tree.dragging
+                && _tree.dragNode >= 0 && !gl_cursor_over_any(&aw.gw)) {
+                int dragged = _tree.dragNode;
+                // Reset FIRST: detaching moves the node, and a drag still holding
+                // it would leave the preview chasing a node that changed parents
+                // underneath it.
+                drag_reset(&_tree);
+                if (detach_to_window(dragged)) { continue; }
+                // A refused detach still ends the drag -- the button is up, so
+                // there is nothing to continue -- and the node stays where it was.
+                continue;
+            }
+            // THE WINDOW THE EVENT CAME FROM. Its coordinates are this window's
+            // client coordinates, and every window's rects live in one table
+            // anchored at its own origin -- so without naming the window here, a
+            // click resolves against whichever node happens to be smallest and
+            // deepest at that position in ANY window.
+            handle_mouse(&_tree, aw.root, mice[i]);
+        }
+
+            // Remember where focus is for when the user comes back to this
+            // window. Written AFTER this window's own input, so a click that moved
+            // focus within it is what gets remembered.
+            // `focus_root` again, for the write side of the same pairing: without
+            // it a modal's focus is never saved as belonging to any window, so
+            // returning to this window after dismissing one would restore a stale node.
+            if (focus_root(&_tree) == aw.root) {
+                aw.savedFocus = _tree.focus;
+            }
+        }
+
+        // A LIVE DRAG THAT HAS CROSSED INTO ANOTHER WINDOW MOVES THERE.
+        //
+        // Asked ONCE A FRAME from the OS cursor position, deliberately NOT from a
+        // mouse event. gl_kit sets no capture, so Win32 delivers motion to whichever
+        // window the cursor is over -- which means WHICH window's poll reports the
+        // move is a detail of message routing this must not depend on. Asking where
+        // the cursor actually is gives the same answer either way, so there is no
+        // assumption here to be wrong about.
+        if (_tree.dragging && _tree.dragNode >= 0) {
+            for 0..app_window_count() : ti {
+                AppWindow* tw = app_window_at(ti);
+                if (tw.root < 0 || tw.root == _tree.dragRoot) { continue; }
+                if (!gl_cursor_over(&tw.gw)) { continue; }
+                if (transfer_drag_into(tw)) { close_emptied_windows(); }
+                break;
+            }
+        }
+
+        // A DRAG WHOSE RELEASE THIS APPLICATION WILL NEVER RECEIVE.
+        //
+        // The MOUSE_RELEASE branch above is the ordinary end of a drag, and it is
+        // unreachable for the one gesture that most needs it. Win32 delivers the
+        // button-up to the window under the cursor, so a tab dragged onto the
+        // desktop and let go there sends WM_LBUTTONUP to the desktop: no release
+        // is latched, `dragging` stays true, and the detach never fires.
+        //
+        // The motion half of this is solved by asking the OS once a
+        // frame rather than trusting message routing (see the transfer above).
+        // This is the same answer for the button, from the same authority, and
+        // deliberately NOT SetCapture: capture would route the target window's
+        // events to the source for the whole drag, which is exactly what the
+        // cross-window transfer needs not to happen.
+        //
+        // A BUTTON-UP OVER ONE OF OUR OWN WINDOWS IS LEFT ALONE. That window's
+        // queue really did get the message, so the ordinary path will run next
+        // frame and resolve the drop against the node under the cursor. The one
+        // case this must not do is steal that drop and turn it into a detach.
+        // `gl_cursor_over_any` asks about EVERY window this kit owns, so the window
+        // it is called on does not select anything -- any live one answers the
+        // same. The first is taken purely because the question needs a receiver.
+        if (_tree.dragging && _tree.dragNode >= 0 && app_window_count() > 0
+            && gl_drag_button_released(0)
+            && !gl_cursor_over_any(&app_window_at(0).gw)) {
+            int dragged = _tree.dragNode;
+            // Reset FIRST, as the release branch does and for the same reason:
+            // detaching reparents the node, and a drag still holding it would
+            // leave the preview chasing a node that moved underneath it.
+            drag_reset(&_tree);
+            detach_to_window(dragged);
+        }
+
+        ++frames;
+
+        // UI_SHOT=<path>: draw a few frames, capture one, quit.
+        //
+        // Because "does this look right" is otherwise a question only a person
+        // at the window can answer, which makes every appearance change a thing
+        // shipped unverified and judged afterwards. A frame on disk can be
+        // looked at by whoever made the change, before anyone else has to.
+        //
+        // Waits for frame 8 rather than shooting the first: the window manager
+        // has not necessarily finished sizing the window on frame 1, and a
+        // capture mid-resize is a picture of a layout that never existed.
+        // Compose the scene BEFORE the capture frame, with frames to spare: a
+        // palette that opened on the same frame it was shot would be captured
+        // mid-layout.
+        if (_shotScene.len() > 0 && frames == 4) {
+            if (!setup_scene(_shotScene)) {
+                print(`[scene] cannot compose "{_shotScene}" -- no shot written`);
+                _running = false;
+            }
+        }
+
+        // ASK once the window is FOCUSED, and never before frame 8. The picture
+        // is taken inside `gl_present`, at the one moment the frame is readable --
+        // drawn and not yet swapped. Asking and quitting in the same breath would
+        // tear the loop down before the present that honours it, so the loop runs
+        // until the request has been served.
+        //
+        // FOCUS IS PART OF THE FRAME, which is why it gates the capture. The
+        // status bar reports it out loud as `win=yes` / `win=no`, so a shot taken
+        // before the window became foreground is a different -- and equally
+        // correct -- picture of a different state. `no` is one character shorter
+        // than `yes`, so it also shifts the whole rest of that line by a cell. A
+        // harness that shoots whichever focus state it happens to catch produces
+        // two different right answers and no way to tell them apart.
+        //
+        // A window that never takes focus WRITES NOTHING and says so. Shooting
+        // anyway would put the nondeterminism straight back, silently, into the
+        // one artifact whose entire value is being comparable.
+        if (_shotPath.len() > 0 && !_shotAsked && frames >= 8) {
+            if (gl_window_focused(_w())) {
+                // The focus state AT CAPTURE, beside the transcript. Kept because
+                // the one thing the frame cannot show is why focus is where it is:
+                // the status bar names the focused node, and everything that
+                // decides it -- the overlay stack, each window's saved node, the
+                // roots -- is invisible in a picture. Under the trace define only,
+                // so it costs a compile-time gate and not a frame.
+                #if (#defined(UI_FRAME_TRACE))
+                AppWindow* dw = _aw();
+                string dbg;
+                dbg << "[focus] focus=" << _tree.focus
+                    << " focus_root=" << focus_root(&_tree)
+                    << " trap=" << trapping_overlay(&_tree)
+                    << " overlays=" << overlay_count(&_tree)
+                    << " palette=" << _palette
+                    << " confirm=" << _confirm
+                    << " treeRoot=" << _tree.root
+                    << " awRoot=" << dw.root
+                    << " saved=" << dw.savedFocus
+                    << " frames=" << frames;
+                print(dbg);
+                #endif
+                gl_screenshot(_w(), _shotPath);
+                _shotAsked = true;
+            } else {
+                if (!_traceAsked) {
+                    // NO PICTURE IS NOT NO ANSWER. Reading pixels back needs a
+                    // frame the compositor actually showed, which is what focus
+                    // buys; the paint CALLS happened regardless, so the transcript
+                    // is still available -- and it is the artifact that says WHAT
+                    // changed where an image says how many pixels did.
+                    //
+                    // TAKEN AT THIS FRAME, not at the focus deadline, so that the
+                    // transcript describes the same FRAME the shot would have. A
+                    // capture taken 120 frames later is only comparable if nothing
+                    // in the scene moves in between, which is a property no scene
+                    // owes anyone -- and pinning the frame is what stops anything from
+                    // silently turning a golden diff into a wall of noise.
+                    //
+                    // Overwritten if focus does arrive: `gl_screenshot` asks for
+                    // both artifacts, so the pair still describes a single frame.
+                    string tracePath = _shotPath;
+                    tracePath << ".trace.txt";
+                    gl_frame_trace(_w(), tracePath);
+                    _traceAsked = true;
+                }
+                if (frames % 8 == 0) {
+                    // ASK, repeatedly, rather than waiting to be given it. A script
+                    // -launched process usually does not own the foreground, and
+                    // Windows refuses the request in that state -- but it stops
+                    // refusing once the foreground-lock timeout lapses, so a request
+                    // repeated while waiting is what converts "never focused" into
+                    // "focused a few frames later". Every eighth frame, because this
+                    // is a plea to the window manager and not a loop to spin on.
+                    gl_take_focus(_w());
+                }
+            }
+            if (!_shotAsked && frames >= SHOT_FOCUS_DEADLINE) {
+                string why;
+                why << "[scene] window never took focus by frame " << frames
+                    << " -- transcript only, written at the first capture frame";
+                print(why);
+                _running = false;
+            }
+        }
+        if (_shotAsked && !gl_shot_pending(_w())) {
+            string done;
+            done << "[shot] " << _shotPath << "  renderer=" << gl_renderer(_w());
+            print(done);
+            _running = false;
+        }
+        // Reported when written, and DELIBERATELY DOES NOT STOP THE LOOP: the
+        // transcript is taken at the first capture frame, so stopping here would
+        // end the run before focus could arrive and a focusable session would never
+        // get its picture. The deadline above owns giving up.
+        if (_traceAsked && !_traceWritten && !gl_trace_pending(_w())) {
+            string done;
+            done << "[trace] " << _shotPath << ".trace.txt";
+            print(done);
+            _traceWritten = true;
+        }
+
+        refresh_palette();
+        refresh_input_role();
+
+        // "input" is an ANSWER here, not a fallback: falling back to it would make
+        // focus landing anywhere this chain has not been told about -- the theme
+        // pane, the side notes, the approval dialog -- read as a confident wrong
+        // name. An unknown node says so instead, WITH its INDEX: "unknown" and
+        // "which one" are two different facts, the tree is keyed by the index,
+        // and `?31` is directly actionable where a bare `?` names nothing.
+        string who;
+        who << "?" << _tree.focus;
+        if (_tree.focus == _log) { who = "log"; }
+        else if (_tree.focus == _input) { who = "input"; }
+        else if (_tree.focus == _help) { who = "help"; }
+        else if (_tree.focus == _helpSide) { who = "notes"; }
+        else if (_tree.focus == _theme) { who = "theme"; }
+        else if (_tree.focus == _palette) { who = "palette"; }
+        else if (_tree.focus == _confirm) { who = "approve"; }
+
+        string hint = "Ctrl+Shift+P: commands   Ctrl+Q: quit";
+        // A half-typed chord sequence must be visible, or a leader feels
+        // broken rather than deliberate.
+        bool pendingChord = pending_count(&_reg) > 0;
+        if (pendingChord) { hint = pending_name(&_reg); }
+
+        // Rebuild on any change to the GRID, not just to the window: a font
+        // size change alters the cell metrics, so the same window now holds a
+        // different number of cells. Comparing the reported size covers both
+        // causes with one test.
+        //
+        // Checked HERE, immediately before painting, rather than at the top of
+        // the loop: a font size change happens during key handling, which is
+        // after the top, so a check up there would leave one frame drawn against
+        // stale cell metrics.
+        // Only the reported size is tracked. There is no app-level buffer
+        // to rebuild: each widget's grid is resized by the pool when its own
+        // rect changes, so a resize costs nothing here.
+        size = gl_size(_w());
+
+        // Roles rather than one flat string. A half-typed chord and a
+        // transient note are the two things on this bar worth noticing, and
+        // they say so instead of relying on the reader to spot them in the
+        // middle of a line of telemetry.
+        Span[] bar;
+        // The active tab OF THE BAR YOU ARE IN, for the reason Ctrl+Tab
+        // works that way: `_tabs` is the startup bar, and after a merge builds
+        // a new one it is a widget the user is no longer looking at. Telemetry
+        // that quietly names the wrong thing is worse than telemetry that is
+        // absent.
+        // The fallback IS the default here, which is what `??` is for.
+        int focusBar = find_owning_tabs(&_tree, _tree.focus) ?? _tabs;
+        // WINDOW focus and the modifier mask, beside the widget focus.
+        //
+        // Because "no key registers" cannot otherwise be told apart from the
+        // outside: an unfocused window receives no key events at
+        // all, while a stranded modifier makes them arrive as chords nobody
+        // pressed. Those have different fixes and the same symptom, and a
+        // keyboard-driven harness that cannot say which is which makes the user
+        // the instrument. `win=no` while typing is the first, a `mods=` that
+        // will not return to 0 is the second.
+        string win = "yes";
+        if (!gl_window_focused(_w())) { win = "no"; }
+        // alt=k<n>c<n>a<n> -- THREE views of the Alt key, because they disagree
+        // and the disagreement is the bug.
+        //   k = GetKeyState, what gl_mods now trusts (and what GLFW uses)
+        //   c = raylib's cached IsKeyDown, fed by a callback a modal loop starves
+        //   a = GetAsyncKeyState, kept only as a witness (it misleads)
+        // All three at 0 with nothing held is the healthy reading.
+        int alt = gl_alt_state(_w());
+        int activeTab = tabs_active(&_tree, focusBar) ?? -1;
+        push(bar, Span(`[{activeTab}] {size.cols}x{size.rows} focus={who} win={win} mods={int(gl_mods())} alt=k{alt & 1}c{(alt >> 1) & 1}a{(alt >> 2) & 1} key={lastKey}  `));
+        // ACCENT ONLY FOR THE PENDING CHORD, not the idle hint.
+        //
+        // The colour is for the half-typed chord, which genuinely wants to be
+        // noticed; a permanent, never-changing line of chrome must not take the
+        // one colour the idle frame rations ("at most one saturated accent").
+        //
+        // Muting it costs nothing -- nobody reads a fixed hint twice -- and it
+        // makes the pending chord LOUDER by leaving it the only accent on the
+        // bar, which is what that colour was for.
+        if (len(hint) > 0) {
+            if (pendingChord) { push(bar, Span(hint, string("demo-chord"))); }
+            else              { push(bar, Span(hint, string("muted"))); }
+        }
+        if (len(_note) > 0) { push(bar, Span(`   -- {_note}`, string("warn"))); }
+        set_status_spans(&_tree, status, bar);
+
+        // The viewport is PIXELS. Metrics go on the tree each frame because a
+        // font size change moves them, and the text widgets derive their own
+        // lattice from them.
+        //
+        // No buffer here: each text widget paints into its own grid
+        // and the display list says where it goes, so the app hands the surface
+        // a list and the pool it refers to.
+        _tree.core.cellW = gl_cell_w(_w());
+        _tree.core.cellH = gl_cell_h(_w());
+        _tree.core.fontPx = gl_font_size(_w());
+
+        // THE ROW BASES ARE NOT RE-SET HERE. A weight-0 child in a stack is
+        // FROZEN AT ITS BASIS, so a fixed pixel basis would leave `status` and
+        // the input SHORTER THAN A CELL after the font grows -- zero rows, and
+        // the row vanishes. Both widgets answer the MEASURE pass and take a
+        // `STACK_CONTENT` basis, so the height is recomputed every frame by the
+        // thing that knows it, and a new one-row widget gets the same behaviour
+        // without anyone editing this loop.
+        // THE HELP TABLE, rebuilt whenever the pane's COLUMN COUNT changes.
+        //
+        // Keyed on the width rather than on the font because the width is what
+        // the table is actually composed against, and three different things
+        // move it: the font (bigger cells, fewer columns), a window resize, and
+        // a splitter drag. Watching the font would have caught one of those.
+        //
+        // It also covers the first frame, which the setup call could not: rects
+        // are paint OUTPUT, so at startup the pane's width is still zero and
+        // help_cols() can only return its fallback.
+        i32 nowCols = help_cols();
+        if (nowCols != lastHelpCols) {
+            lastHelpCols = nowCols;
+            rebuild_help();
+        }
+        // THE RECT TABLE IS CLEARED ONCE, HERE, for the whole frame -- it is
+        // indexed by node across every window's subtree, so clearing it per window
+        // would wipe the rects of the windows already painted and leave them dead
+        // to the mouse, since a hit test reads exactly this table.
+        tree_begin_frame(&_tree);
+
+        // PAINT AND PRESENT, PER WINDOW. Each window has its own GL context, so
+        // its context must be current before anything is drawn for it; and the
+        // display list is reset inside `tree_paint_root`, so each window builds
+        // and presents its own rather than inheriting the previous one's draws.
+        for 0..app_window_count() : wi {
+            AppWindow* pw = app_window_at(wi);
+            if (pw.root < 0) { continue; }
+            gl_make_current(&pw.gw);
+            Size wsz = gl_size(&pw.gw);
+            paint_tree_at_root(&_tree, pw.root,
+                               ui.Rect(0, 0, wsz.cols * _tree.core.cellW,
+                                       wsz.rows * _tree.core.cellH));
+
+            // PROPORTIONAL PROSE, on the second painting path.
+            //
+            // Emitted after the tree rather than by a widget, because no widget
+            // wants it yet -- `doc` is the consumer, and it decides per BLOCK.
+            // Appended to the same display list, so this frame contains both paths
+            // and the cell path is visibly untouched by the run beside it.
+            //
+            // The width is MEASURED, not counted: on this path an 'i' takes less
+            // room than a 'W', which is the whole difference from the lattice.
+            //
+            // MAIN WINDOW ONLY: it is a showcase of the run path, not chrome that
+            // every window owes the user, and stamping it across the bottom of a
+            // detached window would be noise in whatever the user dragged out.
+            if (wi == size_t(0)) {
+                string prose = 
+                    "Proportional prose: measured advances, no column lattice. "
+                    "Illiterate wilfulness vs WAVY MMMM.";
+                // FIRST USE of the sans face, so this is where it gets rasterized.
+                // A bool test per frame; the work happens once.
+                ensure_app_faces();
+                i32 rx = _tree.core.cellW * 2;
+                i32 ry = wsz.rows * _tree.core.cellH - _tree.core.cellH * 2;
+                Span[] line;
+                line.push(Span(prose, string("muted")));
+                string[] ctx;
+                ctx.push(string("demo-prose"));
+                ctx_push(&_tree.core, ctx);
+                put_text(&_tree.core,
+                         ui.Rect(rx, ry, wsz.cols * _tree.core.cellW - rx, _tree.core.cellH),
+                         line);
+                ctx_pop(&_tree.core, 1);
+            }
+
+            ResolvedStyle ground = style_of(&_tree.core, "window");
+
+            // THE SYSTEM CAPTION, FROM THE SAME PACK. Every window, not just
+            // the main one: a detached window wearing the stock light grey title
+            // bar beside a themed one is worse than neither having it.
+            //
+            // EVERY FRAME, and that is not laziness. The theme pane swaps packs at
+            // runtime, so the caption has to follow, and `set_caption_style`
+            // already compares against what it last sent -- so this costs four
+            // word comparisons on the frames where nothing changed, and needs no
+            // invalidation rule of its own that could drift from the real one.
+            //
+            // The BORDER is `panel`'s fg rather than the window's: fg is the
+            // TEXT colour, and a near-white line around the window would be the
+            // loudest thing on screen. `panel` fg is what this pack already
+            // draws outlines in, so the window edge matches the panels inside it.
+            ResolvedStyle edge = style_of(&_tree.core, "panel");
+            gl_set_caption(&pw.gw, ground.bg, ground.fg, edge.fg,
+                           corner_max(ground.cornerRadius));
+
+            gl_present(&pw.gw, ground.fg, ground.bg, &_tree.core.decor,
+                       &_tree.core.textLines);
+        }
+    }
+
+    // THE TEARDOWN ORDER is `ui_app.app_shutdown`: the shared faces released
+    // first while a context is still current, then every window newest-first,
+    // each made current before its own GL objects are deleted.
+    gl_draw_stats();
+    app_shutdown();
+    print(`left cleanly after {frames} frames.`);
+    return 0;
+}

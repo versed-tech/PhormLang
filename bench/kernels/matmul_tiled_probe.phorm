@@ -1,0 +1,174 @@
+// bench/kernels/matmul_tiled_probe.phorm - full matmul_tiled workload where
+// the inner 32-wide j-loop is a hand-written #asm block. Uses Win64 ABI arg
+// regs (RCX=B_col, RDX=C_col, XMM2=a) so no marshal MOVs are needed either
+// via CC or inlined.
+
+// Fully-unrolled 32-wide FMA. Clang-shape (v1/v3 from matmul_probe).
+export function inner_fma_32(double* B_col, double* C_col, double a) -> void {
+    #asm in(rcx, B_col), in(rdx, C_col), in(xmm2, a),
+         clobber(xmm1)
+    {
+        MOVSD  xmm1, [rcx + 0];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 0];
+        MOVSD  [rdx + 0], xmm1;
+        MOVSD  xmm1, [rcx + 8];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 8];
+        MOVSD  [rdx + 8], xmm1;
+        MOVSD  xmm1, [rcx + 16];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 16];
+        MOVSD  [rdx + 16], xmm1;
+        MOVSD  xmm1, [rcx + 24];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 24];
+        MOVSD  [rdx + 24], xmm1;
+        MOVSD  xmm1, [rcx + 32];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 32];
+        MOVSD  [rdx + 32], xmm1;
+        MOVSD  xmm1, [rcx + 40];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 40];
+        MOVSD  [rdx + 40], xmm1;
+        MOVSD  xmm1, [rcx + 48];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 48];
+        MOVSD  [rdx + 48], xmm1;
+        MOVSD  xmm1, [rcx + 56];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 56];
+        MOVSD  [rdx + 56], xmm1;
+        MOVSD  xmm1, [rcx + 64];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 64];
+        MOVSD  [rdx + 64], xmm1;
+        MOVSD  xmm1, [rcx + 72];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 72];
+        MOVSD  [rdx + 72], xmm1;
+        MOVSD  xmm1, [rcx + 80];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 80];
+        MOVSD  [rdx + 80], xmm1;
+        MOVSD  xmm1, [rcx + 88];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 88];
+        MOVSD  [rdx + 88], xmm1;
+        MOVSD  xmm1, [rcx + 96];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 96];
+        MOVSD  [rdx + 96], xmm1;
+        MOVSD  xmm1, [rcx + 104];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 104];
+        MOVSD  [rdx + 104], xmm1;
+        MOVSD  xmm1, [rcx + 112];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 112];
+        MOVSD  [rdx + 112], xmm1;
+        MOVSD  xmm1, [rcx + 120];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 120];
+        MOVSD  [rdx + 120], xmm1;
+        MOVSD  xmm1, [rcx + 128];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 128];
+        MOVSD  [rdx + 128], xmm1;
+        MOVSD  xmm1, [rcx + 136];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 136];
+        MOVSD  [rdx + 136], xmm1;
+        MOVSD  xmm1, [rcx + 144];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 144];
+        MOVSD  [rdx + 144], xmm1;
+        MOVSD  xmm1, [rcx + 152];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 152];
+        MOVSD  [rdx + 152], xmm1;
+        MOVSD  xmm1, [rcx + 160];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 160];
+        MOVSD  [rdx + 160], xmm1;
+        MOVSD  xmm1, [rcx + 168];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 168];
+        MOVSD  [rdx + 168], xmm1;
+        MOVSD  xmm1, [rcx + 176];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 176];
+        MOVSD  [rdx + 176], xmm1;
+        MOVSD  xmm1, [rcx + 184];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 184];
+        MOVSD  [rdx + 184], xmm1;
+        MOVSD  xmm1, [rcx + 192];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 192];
+        MOVSD  [rdx + 192], xmm1;
+        MOVSD  xmm1, [rcx + 200];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 200];
+        MOVSD  [rdx + 200], xmm1;
+        MOVSD  xmm1, [rcx + 208];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 208];
+        MOVSD  [rdx + 208], xmm1;
+        MOVSD  xmm1, [rcx + 216];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 216];
+        MOVSD  [rdx + 216], xmm1;
+        MOVSD  xmm1, [rcx + 224];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 224];
+        MOVSD  [rdx + 224], xmm1;
+        MOVSD  xmm1, [rcx + 232];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 232];
+        MOVSD  [rdx + 232], xmm1;
+        MOVSD  xmm1, [rcx + 240];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 240];
+        MOVSD  [rdx + 240], xmm1;
+        MOVSD  xmm1, [rcx + 248];
+        MULSD  xmm1, xmm2;
+        ADDSD  xmm1, [rdx + 248];
+        MOVSD  [rdx + 248], xmm1;
+    }
+}
+
+// Same tile structure as bench/kernels/matmul.phorm's `tiled`. Inner j-loop
+// replaced with the 32-wide inner_fma_32 above. Assumes n % Bsize == 0 so
+// tile edges never need clipping (setup uses n=512, Bsize=32).
+export function tiled_probe(double* A, double* B, double* C, int n, int Bsize) -> void {
+    int B_size = Bsize;
+    int i0 = 0;
+    while (i0 < n) {
+        int j0 = 0;
+        while (j0 < n) {
+            int k0 = 0;
+            while (k0 < n) {
+                int i_end = i0 + B_size; if (i_end > n) { i_end = n; }
+                int j_end = j0 + B_size; if (j_end > n) { j_end = n; }
+                int k_end = k0 + B_size; if (k_end > n) { k_end = n; }
+                int i = i0;
+                while (i < i_end) {
+                    int k = k0;
+                    while (k < k_end) {
+                        double a = *(A +@ (i*n + k));
+                        double* B_col = B +@ (k*n + j0);
+                        double* C_col = C +@ (i*n + j0);
+                        inner_fma_32(B_col, C_col, a);
+                        ++k;
+                    }
+                    ++i;
+                }
+                k0 += B_size;
+            }
+            j0 += B_size;
+        }
+        i0 += B_size;
+    }
+}

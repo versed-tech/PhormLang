@@ -1,0 +1,61 @@
+// Loop-invariant code hoisted into a GUARDED preheader must still run on the
+// path INTO the loop.
+//
+// A ROTATED loop's preheader ends `[cmp][jcc header][jmp exit]`. A hoist site
+// that finds its insertion point by "step back over the last instruction" inserts
+// BETWEEN the two jumps, so the hoisted definition runs only when the guard SKIPS
+// the loop and the body reads an uninitialised register.
+// `insertPosBeforeTerminators` in cfg_edit.h is the single answer for licm and
+// hoistInvariantComputeChains, and it also steps back over the compare so a
+// hoisted ADD/IMUL cannot clobber the flags the guard's Jcc reads.
+//
+// TRE + `PHORM_TRE_ROTATE` makes rotated loops common, so the functions below are
+// tail recursions with loop-invariant constants in the body. They must agree with
+// an iterative reference at EVERY optimization level: -O2 can mask the failure
+// that -O0 and -O1 show.
+import testkit;
+
+// The two-accumulator shape: `a + m*f(n-1)`. Both `3` and `5` are loop-invariant
+// materializations inside the loop TRE builds, which is exactly what gets hoisted.
+function horner(int n) -> u64 {
+    if (n == 0) { return 1; }
+    return u64(3) + u64(5) * horner(n - 1);
+}
+
+// A tail call with an accumulator PARAMETER, and an invariant multiply in the step so the
+// hoist has something to move here too.
+function scaled_sum(int n, u64 acc) -> u64 {
+    if (n == 0) { return acc; }
+    return scaled_sum(n - 1, acc + u64(7) * u64(n));
+}
+
+// Multiplicative accumulator -- wraps u64 well before the last iteration, which
+// is the point: the closed/iterative agreement has to hold through the wrap.
+function fact_like(int n) -> u64 {
+    if (n == 0) { return 1; }
+    return n * fact_like(n - 1);
+}
+
+function main() -> int {
+    int fails = 0;
+
+    u64 want_h = 1;
+    u64 want_s = 0;
+    u64 want_f = 1;
+    for 0..24 : i {
+        fails += eq_u64("horner", horner(int(i)), want_h);
+        fails += eq_u64("scaled_sum", scaled_sum(int(i), 0), want_s);
+        fails += eq_u64("fact_like", fact_like(int(i)), want_f);
+        want_h = u64(3) + u64(5) * want_h;
+        // scaled_sum counts DOWN from n, so the reference adds the new top term.
+        want_s = want_s + u64(7) * u64(i + 1);
+        want_f = want_f * u64(i + 1);
+    }
+
+    // The guard's own path: n == 0 skips the loop entirely, which is the edge the
+    // rotation introduces and the only input where the two loop shapes differ.
+    fails += eq_u64("horner(0) skips the loop", horner(0), 1);
+    fails += eq_u64("fact_like(0) skips the loop", fact_like(0), 1);
+
+    return fails;
+}

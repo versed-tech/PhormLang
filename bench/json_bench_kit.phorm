@@ -1,0 +1,83 @@
+// json_bench_kit.phorm -- what bench/json/json_bench.phorm and json_ablate.phorm share: the corpus
+// directory, the round and rep rule (json_native.cpp times the same way), a table column, and the
+// pinned run -- the parent takes the pin (the CPU lock, the clock capped) and runs the measurement
+// in a child of itself on one core, as ab.phorm runs its arms (PHORM_JIT=1, PHORM_TRACK_ALLOCS=0).
+import string;
+import array;
+import result;
+import args;
+import fs;
+import process;
+import pipeline;
+
+export const string JSON_CORPUS = "bench/corpora/json";
+export const int JSON_ROUNDS = 20;
+
+// Reps a round so a round is about 2 ms of yyjson's work.
+export function json_reps_for(size_t bytes) -> int {
+    size_t r = 2000000 / (bytes > 0 ? bytes : 1) / 100;
+    if (r < 1) { r = 1; }
+    if (r > 200) { r = 200; }
+    return int(r);
+}
+
+export function keep_lowest(double* best, double d) -> void {
+    if (d < *best) { *best = d; }
+}
+
+// A number column: always one space before it, so a wide value never runs into its neighbour.
+export function col(double x, size_t places, size_t width) -> string {
+    string s = " ";
+    s << pad_left(to_fixed(x, places), width);
+    return s;
+}
+
+// A corpus file's text; panics naming the builder when it is missing.
+export function corpus_text(const string name) -> string {
+    Result<string, string> t = read_text(join(JSON_CORPUS, name));
+    if (t.tag != Result<string, string>::ok) {
+        panic(`{name} is missing; run bench/json/json_corpus.phorm first`);
+    }
+    return move(t.ok);
+}
+
+// The options every pinned json bench takes.
+export function pinned_specs() -> ArgSpec[] {
+    return [
+        str_opt("affinity", 'a', "the CPU mask (hex) the measurement runs on (default 4, CPU 2)"),
+        flag("worker", 'w', "internal: measure, on the core and pin the parent set"),
+        int_opt("capped", 'c', "internal: whether the parent capped the clock")
+    ];
+}
+
+export function pinned_mask(const ArgResult* r) -> string { return r.get_str_or("affinity", "4"); }
+
+export function is_worker(const ArgResult* r) -> bool { return r.get_flag("worker"); }
+
+export function worker_capped(const ArgResult* r) -> bool { return r.get_int_or("capped", 0) == 1; }
+
+export function capped_text(bool capped) -> char* { return capped ? "pinned, clock capped" : "clock NOT capped"; }
+
+// The parent's half: the pin taken, `script` run as a worker on `mask`'s core with `extra` after
+// its own options, the pin released.
+export function run_pinned(const string script, const string mask, const string[] extra) -> int {
+    const string pin = powercfg_pin(parse_hex_u64(mask));
+    string[] argv = [executable_path(), "-O2", script, "--worker", "--affinity", mask, "--capped",
+                     turbo_uncapped() ? "0" : "1"];
+    for extra : e { push(argv, *e); }
+    RunOpts o = RunOpts();
+    o.affinity_mask = parse_hex_u64(mask);
+    o.stdout_mode = Stdio::Inherit;
+    o.stderr_mode = Stdio::Inherit;
+    push(o.env_keys, string("PHORM_JIT"));
+    push(o.env_vals, string("1"));
+    push(o.env_keys, string("PHORM_TRACK_ALLOCS"));
+    push(o.env_vals, string("0"));
+    ProcResult<ProcessResult> r = run(&argv, o);
+    powercfg_restore(pin);
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        print(`{script}: the worker did not start: {r.error}`);
+        return 1;
+    }
+    return r.ok.exit_code;
+}

@@ -1,0 +1,96 @@
+// ink_compare -- how much ink each face lays down in the same band of the same scene.
+//
+// The question it exists for: Input's claim that finely-grained weights let a designer
+// "counteract the halo effect of light type on a dark background", i.e. that a dark
+// instrument should step DOWN a weight. Stepping down is only a lever if one step is PERCEPTIBLE at the size we set, and
+// two screenshots that look alike do not settle that -- a downscaled view hides exactly the
+// difference in question.
+//
+// So this counts. Coverage is the fraction of the band that is inked; mean delta is how far
+// the inked pixels sit from the background. A weight step should move coverage; if it does
+// not move it measurably, the ramp is finer than our rasterizer resolves at this size and
+// the lever is not there to pull.
+//
+// Usage: phorm scripts/ink_compare.phorm <shot.png> [more.png ...] [-- x0 x1 y0 y1]
+
+import std;
+import png;
+import inkmetrics;
+import image;
+
+struct Shot {
+    string name;
+    Ink ink;
+};
+
+// Two decimals of a percentage: a weight step moves coverage by a fraction of 1%.
+function fmt_pct(double v) -> string {
+    return to_fixed(v * 100.0, 2) + "%";
+}
+
+function base_name(string path) -> string {
+    size_t slash = NPOS;
+    for 0..len(path) : i {
+        if (path[i] == '/' || path[i] == '\\') { slash = i; }
+    }
+    string n = slash == NPOS ? path : substr(path, slash + size_t(1));
+    return ends_with(n, string(".png")) ? substr(n, 0, len(n) - size_t(4)) : n;
+}
+
+function main(int argc, char** argv) -> int {
+    string[] files;
+    int[] box;
+    bool inBox = false;
+    for 1..argc : i {
+        string a = argv[i];
+        if (a == string("--")) { inBox = true; continue; }
+        if (inBox) {
+            int v = 0;
+            if (parse_int(a, &v)) { push(box, v); }
+            continue;
+        }
+        push(files, a);
+    }
+    if (len(files) == 0) {
+        print("usage: ink_compare <shot.png> [more.png ...] [-- x0 x1 y0 y1]");
+        return 2;
+    }
+
+    Shot[] shots;
+    for files : path {
+        Image img;
+        if (!load_png(path, &img)) {
+            print(`could not load {path}`);
+            continue;
+        }
+        // THE WHOLE FRAME BY DEFAULT, because chrome and fills are identical across the
+        // shots being compared -- only the glyphs move, so whole-frame coverage is already
+        // attributable. A band is for when that stops being true.
+        Band b = len(box) >= 4
+            ? Band(box[size_t(0)], box[size_t(1)], box[size_t(2)], box[size_t(3)])
+            : Band(0, img.width, 0, img.height);
+        band_clamp(&b, &img);
+
+        Shot s;
+        s.name = base_name(path);
+        s.ink = measure_ink(&img, &b);
+        push(shots, s);
+    }
+    if (len(shots) == 0) { return 1; }
+
+    print(`{len(shots)} shots, {shots[size_t(0)].ink.pixels} px per band`);
+    print("");
+    print(`{pad_right("shot", 26)}{pad_left("coverage", 10)}{pad_left("mean-delta", 12)}{pad_left("vs first", 12)}`);
+    print(repeat("-", 60));
+
+    double base = shots[size_t(0)].ink.coverage;
+    for shots : s {
+        // Relative to the FIRST shot, because the absolute coverage of a UI frame is
+        // dominated by how much text the scene holds and means little on its own. What the
+        // weight question needs is the ratio between two frames of the SAME scene.
+        double rel = base > 0.0 ? (s.ink.coverage / base - 1.0) * 100.0 : 0.0;
+        string relCell = rel >= 0.0 ? `+{to_fixed(rel, 2)}%` : `{to_fixed(rel, 2)}%`;
+        print(`{pad_right(s.name, 26)}{pad_left(fmt_pct(s.ink.coverage), 10)}{pad_left(to_fixed(s.ink.meanDelta, 2), 12)}{pad_left(relCell, 12)}`);
+    }
+    return 0;
+}

@@ -1,0 +1,95 @@
+// Self-test: the fields of a small struct that arrives in ONE register (returned by value).
+// Each field is a slice of that register, and the bytes beside it are the next field's, so a
+// read of one must cut them off, widened or compared as its own type. A read that copies the
+// register and trusts its upper bytes gives the right answer only where a 32-bit move clears
+// them: `u64(w.lo) * 3` took `w.hi` into the product under the interpreter at -O2. Every
+// expected value is worked out from the arguments, no struct involved.
+import testkit;
+
+struct Words { u32 lo; u32 hi; }
+struct Packed { u16 a; i16 b; i32 c; }
+struct Bytes { u8 b0; i8 b1; u8 b2; i8 b3; u32 rest; }
+
+#noinline function words(u32 k) -> Words { Words w; w.lo = k; w.hi = ~k; return w; }
+#noinline function packed(int k) -> Packed { Packed p; p.a = u16(k & 65535); p.b = i16(-k); p.c = k * 1000; return p; }
+#noinline function bytes(int k) -> Bytes {
+    Bytes b;
+    b.b0 = u8(k & 255);
+    b.b1 = i8(-(k & 127));
+    b.b2 = u8((k * 3) & 255);
+    b.b3 = i8(-1);
+    b.rest = u32(k) * 7;
+    return b;
+}
+
+// The low field widened and scaled beside the high one.
+#noinline function scaled_low(u32 k) -> u64 {
+    Words w = words(k);
+    return u64(w.lo) * 3 + w.hi;
+}
+
+// A field compared as its own type, with the other field's bits above it.
+#noinline function low_is(u32 k, u32 want) -> int {
+    Words w = words(k);
+    if (w.lo == want) { return 1; }
+    return 0;
+}
+
+#noinline function high_minus_low(u32 k) -> i64 {
+    Words w = words(k);
+    return i64(w.hi) - i64(w.lo);
+}
+
+// Arithmetic at the field's own width, then widened.
+#noinline function low_plus_one(u32 k) -> u64 {
+    Words w = words(k);
+    u32 n = w.lo + 1;
+    return n;
+}
+
+#noinline function packed_sum(int k) -> i64 {
+    Packed p = packed(k);
+    return p.a + i64(p.b) * 100000 + p.c;
+}
+
+#noinline function byte_mix(int k) -> i64 {
+    Bytes b = bytes(k);
+    return b.b0 + i64(b.b1) * 1000 + i64(b.b2) * 1000000 + i64(b.b3) * 1000000000 + b.rest;
+}
+
+// A field as an index.
+#noinline function pick(int k, int* table) -> int {
+    Packed p = packed(k);
+    return table[p.a];
+}
+
+function main() -> int {
+    int fails = 0;
+
+    fails += eq_u64("low * 3 + high, low zero", scaled_low(0), 4294967295);
+    fails += eq_u64("low * 3 + high", scaled_low(5), 15 + 4294967290);
+    // 4000000000 * 3 + 294967295
+    fails += eq_u64("low * 3 + high, a large low", scaled_low(4000000000), 12294967295);
+
+    fails += eq_i("a low field compared", low_is(7, 7), 1);
+    fails += eq_i("a low field compared, unequal", low_is(7, 8), 0);
+    fails += eq_i("a low field of zero compared", low_is(0, 0), 1);
+
+    // ~5 - 5 = 4294967290 - 5
+    fails += eq_i64("high - low", high_minus_low(5), 4294967285);
+    fails += eq_u64("low + 1 at its own width", low_plus_one(41), 42);
+    fails += eq_u64("low + 1 wrapping at its own width", low_plus_one(4294967295), 0);
+
+    // 7 + (-7) * 100000 + 7000
+    fails += eq_i64("three packed fields", packed_sum(7), 7 - 700000 + 7000);
+    // 65534 + 2 * 100000 - 2000  (a = 0xFFFE, b = 2, c = -2000)
+    fails += eq_i64("three packed fields, a negative source", packed_sum(-2), 65534 + 200000 - 2000);
+
+    // k = 100: b0 100, b1 -100, b2 44 (300 & 255), b3 -1, rest 700
+    fails += eq_i64("five fields in a register", byte_mix(100), 100 - 100000 + 44000000 - 1000000000 + 700);
+
+    int<16> table;
+    for 0..16 : i { table[i] = int(i) * 11; }
+    fails += eq_i("a field as an index", pick(9, &table[0]), 99);
+    return fails;
+}

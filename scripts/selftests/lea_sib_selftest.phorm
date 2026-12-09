@@ -1,0 +1,46 @@
+// Regression: the scaled-LEA strength reduction must survive a .pmod round trip.
+//
+// `x*3|5|9` is rewritten to `lea rd,[x + x*2|4|8]`, whose index register and
+// scale live in the instruction's rs2 + scale fields. The .pmod serializer
+// picks its wire encoding from the op's operand shape, so a shape that omits
+// rs2 and scale brings every imported scaled LEA back with its SIB half missing
+// (`lea r8,[rdx+rdx*2]` -> `lea r8,[rdx]`).
+//
+// Nothing in std emits a SIB-carrying LEA. The structural guard is in conphorm
+// ("operand_shape: declared operands survive the .pmod round-trip",
+// test_instr_table.cpp), but it cannot catch a shape that UNDER-declares its
+// operands, hence this behavioral test: a MODULE-compiled result against a
+// script-compiled reference.
+import testkit;
+import lea_sib_mod;
+
+function main() -> int {
+    int fails = 0;
+
+    // Direct scaled multiplies, both covered widths.
+    fails += ok("lea_mul3(7) == 21", lea_mul3(7) == u64(21));
+    fails += ok("lea_mul5(7) == 35", lea_mul5(7) == u64(35));
+    fails += ok("lea_mul9(7) == 63", lea_mul9(7) == u64(63));
+    fails += eq_i("lea_mul5_i32(-3) == -15", lea_mul5_i32(-3), -15);
+
+    // Negative and zero: `lea` computes the same two's-complement result as
+    // `imul` here, so a decayed SIB shows up as a plain wrong value.
+    fails += ok("lea_mul3(0) == 0", lea_mul3(0) == u64(0));
+    fails += eq_i("lea_mul5_i32(0) == 0", lea_mul5_i32(0), 0);
+
+    // The accumulator shape. The reference is computed HERE, in the script,
+    // where nothing round-trips through a .pmod, so only a serialization defect
+    // can make the two disagree. Depth 64 wraps u64 many times over, which the
+    // closed accumulator form must reproduce bit for bit.
+    u64 want = 1;
+    for 0..64 : i { want = u64(3) + u64(5) * want; }
+    fails += ok("lea_horner(64) matches script-compiled reference",
+                lea_horner(64) == want);
+
+    // The degenerate value the bug produced, pinned explicitly so a
+    // regression reads as "m_acc stuck at 1" rather than an opaque mismatch.
+    fails += ok("lea_horner(64) is not the m_acc==1 degenerate",
+                lea_horner(64) != u64(193));
+
+    return fails;
+}

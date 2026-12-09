@@ -1,0 +1,72 @@
+// Regression: json's work in an actor is preemptible. json's two top-level #asserts pipelined its
+// bodies before its charging build, which then made no version at all, and JsonObject's copy
+// constructor and destructor, served into that build from json's own, got none either: every
+// stringify, parse, copy and drop of a JsonValue in an actor ran plain, with no preemption check
+// anywhere below it. uge's poker service hung under it (2026-11-30): a SpinLock waiter spinning
+// in that plain code held its worker from the preempted holder.
+//
+// Each probe does one large piece of json work in an actor and reads its preemptions.
+import string;
+import array;
+import json;
+import testkit;
+
+i64 g_stringify_preemptions = -1;
+i64 g_parse_preemptions = -1;
+i64 g_copy_preemptions = -1;
+i64 g_drop_preemptions = -1;
+
+function big_object(int n) -> JsonValue {
+    JsonObject members;
+    for 0..n : i { set(&members, `k{i}`, json_int(i64(i))); }
+    return json_obj(members);
+}
+
+actor stringify_probe(int n) {
+    const JsonValue v = big_object(n);
+    const i64 before = i64(actor_preemption_count(self()));
+    const string text = stringify(v);
+    g_stringify_preemptions = len(text) == 0 ? -2 : i64(actor_preemption_count(self())) - before;
+}
+
+actor parse_probe(int n) {
+    const string text = stringify(big_object(n));
+    const i64 before = i64(actor_preemption_count(self()));
+    const JsonResult<JsonValue> v = json_parse(text);
+    g_parse_preemptions = v.tag != JsonResult<JsonValue>::ok ? -2 : i64(actor_preemption_count(self())) - before;
+}
+
+actor copy_probe(int n) {
+    const JsonValue v = big_object(n);
+    JsonValue[] copies;
+    const i64 before = i64(actor_preemption_count(self()));
+    push(&copies, v);   // JsonValue's copy glue, then JsonObject's copy constructor
+    g_copy_preemptions = i64(actor_preemption_count(self())) - before;
+}
+
+actor drop_probe(int n) {
+    i64 before = 0;
+    {
+        JsonValue v = big_object(n);
+        before = i64(actor_preemption_count(self()));
+    }   // JsonValue's drop glue, then JsonObject's destructor
+    g_drop_preemptions = i64(actor_preemption_count(self())) - before;
+}
+
+function main() -> int {
+    const int n = 20000;
+    actor<stringify_probe>* s = spawn(stringify_probe, n);
+    while (alive(s)) { }
+    actor<parse_probe>* p = spawn(parse_probe, n);
+    while (alive(p)) { }
+    actor<copy_probe>* c = spawn(copy_probe, n);
+    while (alive(c)) { }
+    actor<drop_probe>* d = spawn(drop_probe, n);
+    while (alive(d)) { }
+    int rc = 0;
+    rc += ok(`stringify in an actor preempts ({g_stringify_preemptions} times)`, g_stringify_preemptions > 0);
+    rc += ok(`json_parse in an actor preempts ({g_parse_preemptions} times)`, g_parse_preemptions > 0);
+    rc += ok(`copying a JsonValue in an actor preempts ({g_copy_preemptions} times)`, g_copy_preemptions > 0);
+    rc += ok(`dropping a JsonValue in an actor preempts ({g_drop_preemptions} times)`, g_drop_preemptions > 0);
+    return rc;
+}

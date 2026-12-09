@@ -1,0 +1,24 @@
+// fnptr_alias_selftest's module: aliases of function pointers whose signatures name a
+// module-defined type. Such an alias was dropped on import, because the loader rebuilt it by
+// name and a function pointer type has none.
+import std;
+export using TextSource = function_ptr() -> string;
+export using TextSink = function_ptr(string) -> int;
+export using Count = function_ptr() -> int;
+
+// An alias of a module's own struct, and of void: id 0 in the format is void itself, not "no
+// type". (An alias cannot precede its target: the parser resolves the target where it stands.)
+export struct LaterBox {
+    int n;
+};
+export using Later = LaterBox;
+export using Nothing = void;
+
+export function hello_text() -> string { return "hello"; }
+export function text_len(string s) -> int { return int(s.len()); }
+export function make_later(int n) -> Later {
+    Later b;
+    b.n = n;
+    return b;
+}
+export function do_nothing() -> Nothing { }

@@ -1,0 +1,191 @@
+// span<T> -- a non-owning view of contiguous elements: a pointer and a length.
+//
+// `string_view` covers non-owning STRING parameters; this is the equivalent for
+// arrays, so a function that reads an `int[]` without owning it need not take the
+// container by value or a raw pointer plus a length. Its API deliberately mirrors `string_view`'s so the two are learnable as one idea.
+//
+// LLVM's ArrayRef doc comment is the design, and its warning is worth repeating
+// here rather than paraphrasing:
+//
+//     "This class does not own the underlying data ... For this reason, it is
+//      not in general safe to store an ArrayRef."
+//
+// Nim makes that a rule rather than a warning -- its `openarray` "can only be
+// used for parameters" -- which is the ideal Phorm cannot express yet. Until a
+// parameter-only attribute exists, the rule lives here, as it does in LLVM: a
+// span is for passing DOWN, not for storing in a struct or returning from a
+// function that owns the storage.
+//
+// ONE TYPE, NOT TWO. C++ needs `span<const T>` because `const std::span<T>`
+// only stops you reassigning the span and its `data()` still permits writes.
+// Here `const span<T>` IS the read-only view because of the API, not the type:
+// const is shallow, as in C++, but every reader taking a const span hands back a
+// `const T*` or a copy, and the writable `data` / `[]` take a mutable span, which
+// a const one cannot bind.
+//
+// ITS OWN MODULE, not part of `array`, and the reason is the point of the type.
+// A span views ANY contiguous run of `T` -- a `T<N>` stack buffer, a raw
+// allocated block, a pointer handed back across FFI -- and `Array<T>` is merely
+// one thing that can produce one. Living in `array.phorm` (where `string_view`
+// sits relative to `string`) would frame it as "a view OF an Array", which is
+// narrower than what it does. The dependency runs one way, span -> array, for
+// the converting constructor below; `array` does not import span.
+import array;
+
+export struct<T> span {
+    using element_type = T;
+    T* ptr;
+    size_t length;
+};
+
+// --- Constructors ---
+
+export function<T> span() -> span<T> {
+    span<T> result;
+    result.ptr =@ null;
+    return result;
+}
+
+export function<T> span(const span<T>* src) -> span<T> {
+    span<T> result;
+    result.ptr =@ src.ptr;
+    result.length = src.length;
+    return result;
+}
+
+// The explicit form. `n` is taken on trust -- this is the raw-pointer escape
+// hatch, and nothing here can check it.
+export function<T> span(T* p, size_t n) -> span<T> {
+    span<T> result;
+    result.ptr =@ p;
+    result.length = n;
+    return result;
+}
+
+// From an owning Array<T>. NOT implicit from a TEMPORARY: the view would
+// outlive the array and Phorm's auto-deref hides the dangle at the use site.
+// LLVM hit this hard enough to delete ArrayRef's rvalue-vector constructor.
+export function<T> span(Array<T> a) -> span<T> {
+    span<T> result;
+    result.ptr =@ a.ptr;
+    result.length = len(a);
+    return result;
+}
+
+// From a fixed-size stack buffer `T<N>`, so reading one without copying needs
+// no raw pointer and length passed by hand.
+//
+// Takes `T<N>*`, NOT `T<N>` by value, and that is the whole correctness of it: a
+// by-value buffer parameter would be the CALLEE's copy, so the returned span
+// would point into a frame that is gone the moment it returns -- the same dangle
+// as viewing a temporary, just harder to see. Auto-ref supplies the `&`, so call
+// sites still read `span<int>(buf)`.
+//
+// `N` is a non-type (value) parameter inferred from the buffer, the same shape
+// as `Array<T>`'s converting constructor.
+export function<T, size_t N> span(T<N>* buf) -> span<T> {
+    span<T> result;
+    result.ptr =@ T*(buf);
+    result.length = N;
+    return result;
+}
+
+// --- Core accessors ---
+//
+// These take `const span<T>`, which is what lets them serve BOTH a const and a
+// non-const span: adding const to an argument is implicit, dropping it is not.
+// An accessor taking a plain `span<T>` would be uncallable on a const one.
+
+// POINTER RECEIVERS, and the reason is the emitted code rather than taste. A
+// `span<T>` is 16 bytes and needs no cleanup, so `passByPointer` sends it by value
+// through a PRIVATE STACK SLOT: every call memcpys 16 bytes and then reloads
+// `ptr` out of the copy. Inlining does not remove it -- the traverse loop, which
+// unrolls 4x, carried four `mem_copy ... 16 bytes` plus four reloads, one per
+// element. A cleanup type would already be borrowed, and a type of 8 bytes or
+// less would travel in a register; 16-byte-and-cleanup-free is precisely the
+// case that pays for a pointer.
+//
+// Auto-ref keeps callers unchanged: `len(sp)` on an lvalue still compiles.
+export function<T> len(const span<T>* sp) -> size_t {
+    return sp.length;
+}
+
+export function<T> empty(const span<T>* sp) -> bool {
+    return sp.length == 0;
+}
+
+export function<T> at(const span<T>* sp, size_t i) -> T {
+    return sp.ptr[i];
+}
+
+export function<T> front(const span<T>* sp) -> T {
+    return sp.ptr[0];
+}
+
+export function<T> back(const span<T>* sp) -> T {
+    return sp.ptr[sp.length - 1];
+}
+
+// `data` deliberately takes a NON-const span and returns a writable `T*`.
+// Handing a mutable pointer out of a `const span<T>` would launder the const
+// away, which is the one thing this design exists to prevent.
+export function<T> data(span<T>* sp) -> T* {
+    return sp.ptr;
+}
+
+// The first element and one past the last, as an Array's: what a for-each and the `algorithm`
+// module's in-place routines (sort over a pointer run) walk. Non-const, as `data` is.
+export function<T> begin(span<T>* sp) -> T* {
+    return sp.ptr;
+}
+export function<T> end(span<T>* sp) -> T* {
+    return sp.ptr +@ sp.length;
+}
+
+// Element access as an LVALUE, so `sp[i] = x` writes through the view. Returns
+// `T*` and lets auto-deref do the rest, exactly as `operator [](string_view)`
+// returns `char*`. Non-const, so a `const span<T>` cannot reach it -- reads on a
+// const span go through `at`.
+export operator<T> [] (span<T>* sp, size_t i) -> T* {
+    return sp.ptr +@ i;
+}
+
+// --- Slicing (zero-copy) ---
+//
+// Mirrors string_view's substr: out-of-range start yields an empty view rather
+// than an error, and a length is clamped to what remains.
+//
+// NON-const, and that is the const model deciding rather than an oversight. A
+// sub-view ALIASES the same storage, so producing a mutable `span<T>` from a
+// `const span<T>` would launder the const away -- and the compiler says so: from
+// inside a const parameter `sp.ptr` is a `const T*`, and `out.ptr =@ sp.ptr` is
+// rejected as "no matching overload for '=@' with int* and const int*".
+//
+// So a const span can be READ (len / empty / at / front / back, all
+// value-returning) but cannot yield a pointer or a sub-view. "A sub-view of
+// read-only elements" would need an element-const view (`span<const T>`), which
+// this design does not have; this is the call site that would want it.
+export function<T> subspan(span<T> sp, size_t start) -> span<T> {
+    span<T> out;
+    if (start >= sp.length) {
+        out.ptr =@ null;
+        out.length = 0;
+        return out;
+    }
+    out.ptr =@ sp.ptr +@ start;
+    out.length = sp.length - start;
+    return out;
+}
+
+export function<T> subspan(span<T> sp, size_t start, size_t n) -> span<T> {
+    span<T> out;
+    if (start >= sp.length) {
+        out.ptr =@ null;
+        out.length = 0;
+        return out;
+    }
+    if (start + n > sp.length) { n = sp.length - start; }
+    out.ptr =@ sp.ptr +@ start;
+    out.length = n;
+    return out;
+}

@@ -1,0 +1,104 @@
+// check_cbrt -- math's cbrt against the exact root.
+//
+//   phorm -O2 tools/check_cbrt.phorm [--samples N]
+//
+// FLOAT, EXHAUSTIVE: every positive finite float x (the sign is copied, so the negatives are the
+// same), its cbrt f must lie strictly between the cubes of the two midpoints around f:
+// lo^3 < x < hi^3, lo and hi halfway to f's neighbours. A midpoint has 25 significant bits, so its
+// cube has at most 75 and is exact in dd (106); the comparison is exact. No float is a midpoint's
+// cube (that cube's last bit is set 75 bits down), so there are no ties.
+//
+// DOUBLE, SAMPLED: N doubles of random sign-free bits over every exponent, subnormals included,
+// each result's error in ulps against dd's cbrt; the largest is reported (math promises < 1 ulp,
+// and the method gives ~0.5).
+import std;
+import args;
+import dd;
+import math;
+
+function float_ulp_neighbours(float f, double* lo, double* hi) -> void {
+    const u32 b = bit_cast<u32>(f);
+    const double fd = f;
+    const double below = bit_cast<float>(b - 1);
+    const double above = bit_cast<float>(b + 1);
+    *lo = (fd + below) * 0.5;
+    *hi = (fd + above) * 0.5;
+}
+
+function cube(double v) -> dd {
+    const dd d = v;
+    return d * d * d;
+}
+
+// Every positive finite float; the count of wrongly rounded results.
+function check_floats() -> i64 {
+    i64 wrong = 0;
+    for 1..0x7f800000 : i {
+        const u32 b = u32(i);
+        const float x = bit_cast<float>(b);
+        const float f = cbrt(x);
+        double lo = 0.0;
+        double hi = 0.0;
+        float_ulp_neighbours(f, &lo, &hi);
+        const dd xd = double(x);
+        if (!(cube(lo) < xd && xd < cube(hi))) {
+            if (wrong < 10) { print(`  float {to_precision(xd.hi, 9)}: cbrt gave {to_precision(lo + (hi - lo) * 0.5, 9)}`); }
+            wrong += 1;
+        }
+        if ((b & 0x0fffffff) == 0) { print(`  floats to 0x{to_hex(b)}: {wrong} wrong so far`); }
+    }
+    return wrong;
+}
+
+// xorshift64*: the sample's bits, reproducible from the seed.
+function next_bits(u64* s) -> u64 {
+    u64 x = *s;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    *s = x;
+    return x * 2685821657736338717;
+}
+
+// The largest error in ulps over `n` random positive finite doubles.
+function check_doubles(i64 n) -> double {
+    u64 seed = 0x9e3779b97f4a7c15;
+    double worst = 0.0;
+    double worst_x = 0.0;
+    for 0..n : i {
+        const u64 b = next_bits(&seed) & 0x7fffffffffffffff;
+        if (b >= 0x7ff0000000000000 || b == 0) continue;
+        const double x = bit_cast<double>(b);
+        const double r = cbrt(x);
+        // A dd's low word underflows for a tiny x, so its root is taken of x 2^300 and scaled
+        // back by 2^-100, both exact; the root itself is far from underflow.
+        const bool tiny = x < 1e-200;
+        const double up = bit_cast<double>(u64(1023 + 300) << 52);
+        const double down = bit_cast<double>(u64(1023 - 100) << 52);
+        const dd exact = tiny ? cbrt(dd(x * up)) * dd(down) : cbrt(dd(x));
+        const double ulp = bit_cast<double>(bit_cast<u64>(r) + 1) - r;
+        const double err = __fabs(to_double((dd(r) - exact) / ulp));
+        if (err > worst) {
+            worst = err;
+            worst_x = x;
+        }
+    }
+    print(`  worst at x = {to_precision(worst_x, 17)}`);
+    return worst;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("samples", 'n', "random doubles to check"), "20000000"));
+    ArgsResult<ArgResult> pr = parse_args(args_view(argc, argv), specs);
+    if (pr.tag != ArgsResult<ArgResult>::ok) {
+        print(`argument error: {pr.error}`);
+        return 2;
+    }
+    ArgResult a = pr.ok;
+    const double worst = check_doubles(get_int_or(&a, "samples", 20000000));
+    print(`double: worst error {to_precision(worst, 6)} ulp`);
+    const i64 wrong = check_floats();
+    print(`float: {wrong} of 2139095039 positive finite floats wrongly rounded`);
+    return (wrong == 0 && worst < 1.0) ? 0 : 1;
+}

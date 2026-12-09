@@ -1,0 +1,83 @@
+// run_bitset_tu.phorm -- EXECUTION timing for the ported bitset, matched against
+// run_bitset_tu.cpp. The bitset twin of run_tu.phorm, same contract and protocol.
+//
+// Separate from bitset_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `bitset` and nothing else, or its number is mostly fixed cost.
+// This one imports std freely: nothing here affects the timed region.
+//
+// THE WORKLOADS DIFFER FROM THE OTHER THREE CONTAINERS, because a bitset has no elements to
+// walk. Its characteristic hot loops are the WORD SCAN and the membership probe, so those
+// are what this measures; a `traverse` row would be meaningless here.
+//
+//   lifecycle -- the two exercisers in a loop. Allocation-dominated for the growing half,
+//                and the two sides do NOT share an allocator, so NOT a codegen row.
+//
+//   scan      -- walk every member with find_first/find_next. THE codegen row for this
+//                container, and the reason to reach for it over a hash set: both sides walk
+//                WORDS, so a zero word skips 64 absentees with one compare and a non-zero
+//                one resolves to its lowest member with a single TZCNT. This row is
+//                therefore a direct test of whether Phorm's ctz lowering and the loop around
+//                it match what gcc/clang emit from std::countr_zero.
+//
+//   probe     -- `contains` across the whole index range, hits and misses interleaved. The
+//                branch-heavy counterpart to the scan: one shift, one mask, one test per
+//                probe, with no scanning at all.
+//
+// THE SET IS DELIBERATELY SPARSE (every 7th bit). A dense set makes the scan degenerate to
+// "every word is non-zero" and never exercises the skip path, which is the whole point of
+// the representation; an empty one never exercises the resolve path.
+//
+// Kept in lockstep with run_bitset_tu.cpp: same shape, same workloads, same order.
+import std;
+import exercise_bitset;
+import tu_iters;
+
+// 4096 bits = 64 words, matching run_tu's TRAVERSE_LEN so the scan covers a comparable span.
+const size_t BITS = 4096;
+const size_t STRIDE = 7;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle = iters_for(&iters, "lifecycle");
+    size_t n_scan      = iters_for(&iters, "scan");
+    size_t n_probe     = iters_for(&iters, "probe");
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it {
+        acc += exercise_bitset<128>();
+        acc += exercise_bitset_dyn();
+    }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed region on purpose: these rows exist to exclude allocation.
+    bitset b;
+    reserve_bits(&b, BITS);
+    for (size_t k = 0; k < BITS; k += STRIDE) { add(&b, k); }
+
+    size_t sum = 0;
+    auto t1 = timer_start();
+    for 0..n_scan : it {
+        size_t i = find_first(&b);
+        while (i != BITSET_NPOS) {
+            sum += i;
+            i = find_next(&b, i);
+        }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    size_t hits = 0;
+    auto t2 = timer_start();
+    for 0..n_probe : it {
+        for 0..BITS : i { if (contains(&b, i)) { hits += 1; } }
+    }
+    double usC = timer_elapsed_us(t2);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT scan {usB}`);
+    print(`BENCHRESULT probe {usC}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM scan {sum}`);
+    print(`CHECKSUM probe {hits}`);
+    return 0;
+}

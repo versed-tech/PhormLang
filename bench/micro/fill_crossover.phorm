@@ -1,0 +1,43 @@
+// fill_crossover -- where `rep stos` starts beating the unrolled store loop.
+//
+// Times one strided fill of n ints, per call, for n across the range where the
+// loop-idiom pass's size threshold (fill-idiom-min-elems) has to sit. Run it as an A/B
+// of that threshold -- huge (every fill stays a loop) against 1 (every fill is rep stos):
+//
+//   phorm bench/ab.phorm --rounds 8 --target bench/micro/fill_crossover.phorm \
+//       loop:PHORM_FILL_IDIOM_MIN_ELEMS=1000000000 rep:PHORM_FILL_IDIOM_MIN_ELEMS=1
+//
+// Measured (pinned, 8 rounds, ns per call, loop / rep): n=32 9.5 / 22.4,
+// n=64 18.6 / 22.3, n=96 27.4 / 21.9, n=128 36.4 / 25.5, n=4096 1164 / 153. rep stos
+// is a flat ~22 ns to ~128 elements; the crossover is ~77 elements.
+//
+// The value changes per call and one element is read back, so neither the fill nor
+// its result can be hoisted or dropped. Reported as ns per call.
+import std;
+
+function fill(int* dst, int n, int v) -> void {
+    int i = 0;
+    while (i < n) { dst[i] = v; ++i; }
+}
+
+function main() -> int {
+    int* buf = alloc(size_t(8192) * 4);
+    int[] ns = [4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 4096];
+    i64 sink = 0;
+    for 0..len(ns) : k {
+        const int n = ns[k];
+        // About 2^24 elements stored per size, so each row runs a few milliseconds.
+        const int reps = 16777216 / n;
+        i64 start = timer_start();
+        for (int r = 0; r < reps; ++r) {
+            fill(buf, n, r);
+            sink += buf[r % n];
+        }
+        const double ms = timer_elapsed_ms(start);
+        const double ns_per = ms * 1000000.0 / double(reps);
+        print(`BENCHRESULT fill_n{n} {ns_per} ns`);
+    }
+    print(`sink {sink}`);
+    free(buf);
+    return 0;
+}

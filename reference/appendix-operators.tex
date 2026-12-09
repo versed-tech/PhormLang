@@ -1,0 +1,938 @@
+% Appendix B: Operator Reference
+
+\chapter{Operator Reference}
+\label{app:operators}
+
+This appendix provides a complete reference of all operators in Phorm, including
+precedence, associativity, and usage.
+
+\section{Operator Precedence Table}
+
+The following table lists all operators from highest to lowest precedence:
+
+\begin{longtable}{clllp{5cm}}
+\toprule
+\textbf{Level} & \textbf{Operator} & \textbf{Type} & \textbf{Assoc} & \textbf{Description} \\
+\midrule
+\endhead
+
+14 & \texttt{()} & Postfix & Left & Function call \\
+   & \texttt{[]} & Postfix & Left & Array subscript \\
+   & \texttt{.} & Postfix & Left & Member access \\
+   & \texttt{++} & Postfix & Left & Post-increment \\
+   & \texttt{-{}-} & Postfix & Left & Post-decrement \\
+   & \texttt{@++} & Postfix & Left & Pointer post-increment \\
+   & \texttt{@-{}-} & Postfix & Left & Pointer post-decrement \\
+   & \texttt{!} & Postfix & Left & Error propagation (try-unwrap) \\
+\midrule
+
+13 & \texttt{++} & Prefix & Right & Pre-increment \\
+   & \texttt{-{}-} & Prefix & Right & Pre-decrement \\
+   & \texttt{++@} & Prefix & Right & Pointer pre-increment \\
+   & \texttt{-{}-@} & Prefix & Right & Pointer pre-decrement \\
+   & \texttt{-} & Prefix & Right & Unary negation \\
+   & \texttt{!} & Prefix & Right & Logical NOT \\
+   & \texttt{\~{}} & Prefix & Right & Bitwise NOT \\
+   & \texttt{\&} & Prefix & Right & Address-of \\
+   & \texttt{*} & Prefix & Right & Dereference \\
+\midrule
+
+12 & \texttt{*} & Binary & Left & Multiplication \\
+   & \texttt{/} & Binary & Left & Division \\
+   & \texttt{\%} & Binary & Left & Modulo \\
+\midrule
+
+11 & \texttt{+} & Binary & Left & Addition \\
+   & \texttt{-} & Binary & Left & Subtraction \\
+   & \texttt{+@} & Binary & Left & Pointer addition \\
+   & \texttt{-@} & Binary & Left & Pointer subtraction \\
+\midrule
+
+10 & \texttt{<<} & Binary & Left & Left shift \\
+   & \texttt{>>} & Binary & Left & Right shift \\
+\midrule
+
+9 & \texttt{<} & Binary & Left & Less than \\
+  & \texttt{<=} & Binary & Left & Less than or equal \\
+  & \texttt{>} & Binary & Left & Greater than \\
+  & \texttt{>=} & Binary & Left & Greater than or equal \\
+  & \texttt{=\textasciitilde} & Binary & Left & Regex match \\
+  & \texttt{!\textasciitilde} & Binary & Left & Regex negated match \\
+\midrule
+
+8 & \texttt{==} & Binary & Left & Equal to \\
+  & \texttt{!=} & Binary & Left & Not equal to \\
+  & \texttt{==@} & Binary & Left & Pointer equal to \\
+  & \texttt{!=@} & Binary & Left & Pointer not equal to \\
+  & \texttt{<@} & Binary & Left & Pointer less than \\
+  & \texttt{<=@} & Binary & Left & Pointer less or equal \\
+  & \texttt{>@} & Binary & Left & Pointer greater than \\
+  & \texttt{>=@} & Binary & Left & Pointer greater or equal \\
+\midrule
+
+7 & \texttt{\&} & Binary & Left & Bitwise AND \\
+\midrule
+
+6 & \texttt{\^{}} & Binary & Left & Bitwise XOR \\
+\midrule
+
+5 & \texttt{|} & Binary & Left & Bitwise OR \\
+\midrule
+
+4 & \texttt{\&\&} & Binary & Left & Logical AND \\
+\midrule
+
+3 & \texttt{||} & Binary & Left & Logical OR \\
+\midrule
+
+2 & \texttt{=} & Binary & Right & Assignment (auto-derefs through pointer lvalues; see Ch.~7) \\
+  & \texttt{+=} & Binary & Right & Add-assign \\
+  & \texttt{-=} & Binary & Right & Subtract-assign \\
+  & \texttt{*=} & Binary & Right & Multiply-assign \\
+  & \texttt{/=} & Binary & Right & Divide-assign \\
+  & \texttt{\%=} & Binary & Right & Modulo-assign \\
+  & \texttt{=@} & Binary & Right & Pointer rebind (slot store, no auto-deref) \\
+  & \texttt{+=@} & Binary & Right & Pointer add-assign (rebind \texttt{lhs =@ lhs +@ rhs}) \\
+  & \texttt{-=@} & Binary & Right & Pointer subtract-assign \\
+
+\bottomrule
+\caption{Complete operator precedence table}
+\end{longtable}
+
+\section{Operator Categories}
+
+\subsection{Arithmetic Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Arity} & \textbf{Description} \\
+\midrule
+\texttt{+} & Binary & Addition of numeric values \\
+\texttt{-} & Binary & Subtraction of numeric values \\
+\texttt{*} & Binary & Multiplication of numeric values \\
+\texttt{/} & Binary & Division of numeric values \\
+\texttt{\%} & Binary & Modulo (remainder) of integer values \\
+\texttt{-} & Unary & Negation of numeric value \\
+\bottomrule
+\end{tabular}
+\caption{Arithmetic operators}
+\end{table}
+
+\textbf{Type requirements:}
+\begin{itemize}
+    \item Binary operators: Both operands must be numeric
+    \item Modulo: Both operands must be integral
+    \item Result type: Matches operand type (with implicit conversions)
+\end{itemize}
+
+\subsection{Comparison Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Result} & \textbf{Description} \\
+\midrule
+\texttt{==} & \texttt{bool} & Test equality \\
+\texttt{!=} & \texttt{bool} & Test inequality \\
+\texttt{<} & \texttt{bool} & Test less than \\
+\texttt{<=} & \texttt{bool} & Test less than or equal \\
+\texttt{>} & \texttt{bool} & Test greater than \\
+\texttt{>=} & \texttt{bool} & Test greater than or equal \\
+\bottomrule
+\end{tabular}
+\caption{Comparison operators}
+\end{table}
+
+\textbf{Type requirements:}
+\begin{itemize}
+    \item Operands must have compatible types
+    \item Built-in comparisons exist for integral and floating-point types (all six
+          operators), for enums without payloads (all six, ordered by declaration order,
+          which also fixes their tag values), and for function pointers (\texttt{==} and
+          \texttt{!=} only, comparing identity)
+    \item Any other type --- a struct, a buffer, an enum with payloads --- needs a
+          user-defined operator; comparing it without one is a compile error
+    \item \texttt{==} and the other comparisons auto-dereference pointers and compare
+          the values they point to; comparing the addresses themselves is
+          \texttt{==@}, \texttt{<@} and the rest of the pointer operators
+    \item Result is always \texttt{bool}
+\end{itemize}
+
+\subsection{Logical Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Eval} & \textbf{Description} \\
+\midrule
+\texttt{\&\&} & Short-circuit & Logical AND (both operands true) \\
+\texttt{||} & Short-circuit & Logical OR (at least one operand true) \\
+\texttt{!} & Eager & Logical NOT (negation) \\
+\bottomrule
+\end{tabular}
+\caption{Logical operators}
+\end{table}
+
+\textbf{Short-circuit evaluation:}
+\begin{itemize}
+    \item \texttt{a \&\& b} --- If \texttt{a} is false, \texttt{b} is not evaluated
+    \item \texttt{a || b} --- If \texttt{a} is true, \texttt{b} is not evaluated
+\end{itemize}
+
+\subsection{Bitwise Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Arity} & \textbf{Description} \\
+\midrule
+\texttt{\&} & Binary & Bitwise AND \\
+\texttt{|} & Binary & Bitwise OR \\
+\texttt{\^{}} & Binary & Bitwise XOR (exclusive OR) \\
+\texttt{\~{}} & Unary & Bitwise NOT (complement) \\
+\texttt{<<} & Binary & Left shift \\
+\texttt{>>} & Binary & Right shift (arithmetic) \\
+\bottomrule
+\end{tabular}
+\caption{Bitwise operators}
+\end{table}
+
+\textbf{Type requirements:}
+\begin{itemize}
+    \item Operands must be integral types
+    \item Shift amount must be integral
+    \item Result type matches operand type
+\end{itemize}
+
+\subsection{Assignment Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lp{10cm}}
+\toprule
+\textbf{Operator} & \textbf{Description} \\
+\midrule
+\texttt{=} & Simple assignment. When the LHS has type \texttt{T*}, auto-derefs uniformly across every lvalue shape: \texttt{*lhs = *rhs} (or \texttt{*lhs = rhs} when RHS is \texttt{T}). Use \texttt{=@} for pointer rebind. \\
+\texttt{+=} & Add and assign (\texttt{a += b} $\equiv$ \texttt{a = a + b}) \\
+\texttt{-=} & Subtract and assign \\
+\texttt{*=} & Multiply and assign \\
+\texttt{/=} & Divide and assign \\
+\texttt{\%=} & Modulo and assign \\
+\texttt{=@} & Pointer rebind (slot store). Writes the RHS pointer value into the LHS slot without auto-deref, regardless of lvalue shape. \\
+\texttt{+=@} & Pointer add-assign ($\equiv$ \texttt{p =@ p +@ n}) \\
+\texttt{-=@} & Pointer subtract-assign \\
+\bottomrule
+\end{tabular}
+\caption{Assignment operators}
+\end{table}
+
+\textbf{Properties:}
+\begin{itemize}
+    \item Right-associative
+    \item Result is the assigned value
+    \item Left operand must be an lvalue
+\end{itemize}
+
+\subsection{Pointer Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Type} & \textbf{Description} \\
+\midrule
+\texttt{\&} & Unary & Address-of (get pointer to variable) \\
+\texttt{*} & Unary & Dereference (access value through pointer) \\
+\texttt{+@} & Binary & Pointer addition (offset by elements) \\
+\texttt{-@} & Binary & Pointer subtraction (offset by elements) \\
+\texttt{=@} & Binary & Pointer rebind / slot store (no auto-deref) \\
+\texttt{+=@} & Binary & Pointer increment-assign \\
+\texttt{-=@} & Binary & Pointer decrement-assign \\
+\texttt{++@} & Unary & Pointer pre-increment \\
+\texttt{-{}-@} & Unary & Pointer pre-decrement \\
+\texttt{@++} & Unary & Pointer post-increment \\
+\texttt{@-{}-} & Unary & Pointer post-decrement \\
+\texttt{==@} & Binary & Pointer equality (address comparison) \\
+\texttt{!=@} & Binary & Pointer inequality (address comparison) \\
+\texttt{<@} & Binary & Pointer less than (address comparison) \\
+\texttt{<=@} & Binary & Pointer less or equal (address comparison) \\
+\texttt{>@} & Binary & Pointer greater than (address comparison) \\
+\texttt{>=@} & Binary & Pointer greater or equal (address comparison) \\
+\bottomrule
+\end{tabular}
+\caption{Pointer operators}
+\end{table}
+
+\textbf{Pointer arithmetic scaling:}
+\begin{lstlisting}
+int* p = &arr[0];
+p +@ 3      // Adds 3 * sizeof(int) = 12 bytes
+
+float* q = &farr[0];
+q +@ 3      // Adds 3 * sizeof(float) = 12 bytes
+\end{lstlisting}
+
+\subsection{Increment and Decrement}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Position} & \textbf{Behavior} \\
+\midrule
+\texttt{++} & Prefix & Increment then return new value \\
+\texttt{-{}-} & Prefix & Decrement then return new value \\
+\texttt{++} & Postfix & Return old value then increment \\
+\texttt{-{}-} & Postfix & Return old value then decrement \\
+\texttt{++@} & Prefix & Pointer increment then return \\
+\texttt{-{}-@} & Prefix & Pointer decrement then return \\
+\texttt{@++} & Postfix & Return then pointer increment \\
+\texttt{@-{}-} & Postfix & Return then pointer decrement \\
+\bottomrule
+\end{tabular}
+\caption{Increment and decrement operators}
+\end{table}
+
+\subsection{Access Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Syntax} & \textbf{Description} \\
+\midrule
+\texttt{()} & \texttt{func(args)} & Function call \\
+\texttt{[]} & \texttt{arr[index]} & Array element access \\
+\texttt{.} & \texttt{obj.field} & Struct member access \\
+\bottomrule
+\end{tabular}
+\caption{Access operators}
+\end{table}
+
+\subsection{Error Propagation Operator}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Syntax} & \textbf{Description} \\
+\midrule
+\texttt{!} & \texttt{expr!} & Unwrap success or propagate error \\
+\bottomrule
+\end{tabular}
+\caption{Error propagation operator}
+\end{table}
+
+The \texttt{!} operator provides concise error handling for result-style enums:
+
+\begin{lstlisting}
+enum Result : u8 { error(string), ok(int) };
+
+function parse(string s) -> Result { /* ... */ }
+
+function process(string input) -> Result {
+    int value = parse(input)!;  // Unwrap or return error
+    return Result::ok(value * 2);
+}
+\end{lstlisting}
+
+\textbf{Requirements:}
+\begin{itemize}
+    \item Operand must be an enum with \texttt{error} as first variant
+    \item Enclosing function must return an enum with \texttt{error} as first variant
+    \item Error payload types must match
+\end{itemize}
+
+\textbf{Semantics:}
+\begin{itemize}
+    \item If operand is the error variant: constructs and returns the error immediately
+    \item If operand is a success variant: evaluates to the success payload
+\end{itemize}
+
+See Section~\ref{sec:error-propagation} for detailed documentation.
+
+\subsection{Regex Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{8cm}}
+\toprule
+\textbf{Operator} & \textbf{Result} & \textbf{Description} \\
+\midrule
+\texttt{=\textasciitilde} & \texttt{bool} / \texttt{CaptureSet} & Regex match: \texttt{bool} with
+    an \texttt{Re}, every match with an \texttt{ReGlobal} (a \texttt{g} literal) \\
+\texttt{!\textasciitilde} & \texttt{bool} & Regex negated match (true if no match) \\
+\bottomrule
+\end{tabular}
+\caption{Regex operators}
+\end{table}
+
+Both operators are the \texttt{regex} module's (\texttt{import regex;}). The left operand is a
+\texttt{string} or \texttt{char*}, the right an \texttt{Re} or \texttt{ReGlobal}, a literal or a
+variable. There is no substitution operator: \texttt{replace} and \texttt{replace\_all} are
+functions (Chapter~3).
+
+\begin{lstlisting}
+if (input =~ /pattern/) { }                // Re: bool
+CaptureSet words = input =~ /\w+/g;        // ReGlobal: every match
+string fixed = replace_all(&input, /\s+/, " ");
+\end{lstlisting}
+
+\section{Auto-Dereferencing}
+
+Pointers automatically dereference for value operations:
+
+\begin{lstlisting}
+int x = 10;
+int* p = &x;
+
+// Value operations (auto-dereference)
+int val = p + 5;        // Equivalent to: *p + 5 = 15
+bool test = p > 5;      // Equivalent to: *p > 5 = true
+int result = p * 2;     // Equivalent to: *p * 2 = 20
+
+// Pointer operations (explicit)
+int* q = p +@ 1;        // Pointer arithmetic (no dereference)
+\end{lstlisting}
+
+\textbf{Rules:}
+\begin{itemize}
+    \item Value operators (\texttt{+}, \texttt{-}, \texttt{*}, \texttt{/}, \texttt{<}, etc.) auto-dereference
+    \item Pointer operators (with \texttt{@}) do NOT dereference
+    \item Assignment requires explicit dereference: \texttt{*p = value}
+\end{itemize}
+
+\section{Operator Overloading}
+
+Operators can have multiple definitions for different type combinations. Built-in
+operators are defined for primitive types, while users can define operators for
+custom struct types.
+
+\subsection{Built-in Overloads}
+
+The compiler provides operator overloads for all built-in types:
+
+\begin{lstlisting}
+// Integer addition
+int + int -> int
+
+// Float addition
+float + float -> float
+
+// Pointer addition (auto-dereference)
+int* + int -> int       // (*p) + n
+
+// Pointer arithmetic: the offset is i64, so any integer type
+// converts to it (a narrow one by its own signedness)
+int* +@ i64 -> int*     // p + (n * sizeof(int))
+int* -@ i64 -> int*     // p - (n * sizeof(int))
+int* -@ int* -> i64     // element count between the two
+\end{lstlisting}
+
+\subsection{User-Defined Operators}
+
+Users can define operators for custom types using the \texttt{operator} keyword:
+
+\begin{lstlisting}
+struct Vector { int x; int y; };
+
+// Infix operator (binary): 2 parameters
+operator + (Vector a, Vector b) -> Vector {
+    return Vector{a.x + b.x, a.y + b.y};
+}
+
+// Prefix operator (unary): 1 parameter
+operator - (Vector v) -> Vector {
+    return Vector{-v.x, -v.y};
+}
+
+function main() -> int {
+    Vector v1 = Vector{1, 2};
+    Vector v2 = Vector{3, 4};
+    Vector sum = v1 + v2;    // Calls operator+(v1, v2)
+    Vector neg = -sum;        // Calls operator-(sum)
+    return sum.x + neg.x;     // 4 + (-4) = 0
+}
+\end{lstlisting}
+
+\textbf{Rules for user-defined operators:}
+\begin{itemize}
+    \item The operator lexeme must be a valid built-in operator or registered via
+        \texttt{\#operator} (see Section~\ref{sec:custom-operators})
+    \item Arity determines fixity: 1 parameter = prefix, 2 parameters = infix
+    \item At least one parameter must be a user-defined type (struct)
+    \item Operators use existing precedence and associativity rules
+    \item User-defined operators are implemented as function calls
+\end{itemize}
+
+\textbf{Common operator overloads:}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{6cm}}
+\toprule
+\textbf{Operator} & \textbf{Arity} & \textbf{Typical Use} \\
+\midrule
+\texttt{+} & Binary & Addition, concatenation \\
+\texttt{-} & Binary & Subtraction, difference \\
+\texttt{-} & Unary & Negation \\
+\texttt{*} & Binary & Multiplication, scaling \\
+\texttt{==} & Binary & Equality comparison \\
+\texttt{!=} & Binary & Inequality comparison \\
+\texttt{<} & Binary & Less-than ordering \\
+\texttt{[]} & Index & Subscript access (2+ params) \\
+\texttt{()} & Index & Functor call (1+ params) \\
+\bottomrule
+\end{tabular}
+\caption{Common user-defined operators}
+\end{table}
+
+\subsection{Subscript Operator (\texttt{operator[]})}
+\label{sec:subscript-operator}
+
+The subscript operator enables array-style indexing on user-defined types.
+The first parameter is the receiver (the struct being subscripted), and
+subsequent parameters are the index arguments.
+
+\begin{lstlisting}
+struct Vec3 { double x; double y; double z; };
+
+operator [] (Vec3 v, int i) -> double* {
+    if (i == 0) { return &v.x; }
+    if (i == 1) { return &v.y; }
+    return &v.z;
+}
+
+function main() -> int {
+    Vec3 v = Vec3{1.0, 2.0, 3.0};
+
+    // Read via subscript (auto-dereferences the returned pointer)
+    double a = v[0];    // 1.0
+    double b = v[1];    // 2.0
+
+    // Write via subscript (assigns through the returned pointer)
+    v[0] = 10.0;
+    v[2] = 30.0;
+
+    return 0;
+}
+\end{lstlisting}
+
+\textbf{Return type convention}: \texttt{operator[]} should return \texttt{T*}
+(a pointer to the element type). The compiler automatically dereferences the
+pointer in read contexts, matching \texttt{Array<T>} indexing behavior. In write
+contexts (\texttt{v[i] = expr}), the pointer is used as the assignment target.
+This single return type supports both reads and writes.
+
+\textbf{Multi-index subscript}: The subscript operator supports multiple index
+arguments, enabling matrix or tensor-like access:
+
+\begin{lstlisting}
+struct Mat2 {
+    double m00; double m01;
+    double m10; double m11;
+};
+
+operator [] (Mat2 m, int row, int col) -> double* {
+    if (row == 0) {
+        if (col == 0) { return &m.m00; }
+        return &m.m01;
+    }
+    if (col == 0) { return &m.m10; }
+    return &m.m11;
+}
+
+function main() -> int {
+    Mat2 m = Mat2{1.0, 2.0, 3.0, 4.0};
+    double trace = m[0, 0] + m[1, 1];    // 1.0 + 4.0 = 5.0
+
+    m[0, 1] = 99.0;   // Write to off-diagonal element
+    return 0;
+}
+\end{lstlisting}
+
+\textbf{Rules for \texttt{operator[]}:}
+\begin{itemize}
+    \item Minimum 2 parameters (receiver + at least one index)
+    \item The first parameter is the receiver struct (passed by borrowed pointer
+        at the calling convention level)
+    \item Additional parameters are the index arguments
+    \item Return type should be \texttt{T*} for read/write support
+\end{itemize}
+
+\subsection{Call Operator (\texttt{operator()})}
+\label{sec:call-operator}
+
+The call operator makes a struct callable like a function (functor pattern).
+The first parameter is the receiver, and subsequent parameters are the call
+arguments.
+
+\begin{lstlisting}
+struct Adder { int offset; };
+
+operator () (Adder a, int x) -> int {
+    return a.offset + x;
+}
+
+function main() -> int {
+    Adder add5 = Adder{5};
+    int r1 = add5(10);   // 15
+    int r2 = add5(20);   // 25
+
+    Adder add100 = Adder{100};
+    int r3 = add100(7);  // 107
+    return r1 + r2 + r3; // 147
+}
+\end{lstlisting}
+
+\textbf{Multi-argument call:}
+
+\begin{lstlisting}
+struct LinComb { int a; int b; };
+
+operator () (LinComb lc, int x, int y) -> int {
+    return lc.a * x + lc.b * y;
+}
+
+function main() -> int {
+    LinComb lc = LinComb{2, 3};
+    return lc(4, 5);   // 2*4 + 3*5 = 23
+}
+\end{lstlisting}
+
+\textbf{Rules for \texttt{operator()}:}
+\begin{itemize}
+    \item Minimum 1 parameter (the receiver struct)
+    \item The first parameter determines which struct type is callable
+    \item Any return type is valid
+    \item The compiler resolves \texttt{struct\_instance(args)} to \texttt{operator()}
+        when the identifier has a struct type with a matching \texttt{operator()}
+\end{itemize}
+
+\subsection{Overload Resolution}
+\label{sec:overload-resolution}
+
+When an operator is used, the compiler resolves the overload based on operand types:
+
+\begin{enumerate}
+    \item \textbf{Exact match}: Look up by mangled name (\texttt{op@type1@type2})
+    \item \textbf{Generic specialization}: If no exact match, try to specialize
+        a generic operator template (see Section~\ref{sec:generic-operators})
+    \item \textbf{Compatibility matching}: Fall back to implicit type conversions
+        (e.g., \texttt{int} $\to$ \texttt{double})
+\end{enumerate}
+
+Candidates come from the modules visible at the use. If two of them define the same
+signature, the use is ambiguous: step 1 does not pick one, and step 2 is skipped, so a
+generic operator can never be chosen in place of reporting the clash. The use picks one
+by qualifying the operator with its module, \texttt{a m.+ b}, which resolves in that
+module only and never falls back to the built-in operator (see
+Section~\ref{sec:qualified-operators}).
+
+\begin{lstlisting}
+struct Complex { int real; int imag; };
+
+operator * (Complex a, Complex b) -> Complex {
+    return Complex{
+        a.real * b.real - a.imag * b.imag,
+        a.real * b.imag + a.imag * b.real
+    };
+}
+
+operator * (Complex c, int scalar) -> Complex {
+    return Complex{c.real * scalar, c.imag * scalar};
+}
+
+Complex c = Complex{2, 3};
+Complex d = Complex{4, 5};
+Complex e = c * d;          // Uses (Complex, Complex) overload
+Complex f = c * 2;          // Uses (Complex, int) overload
+\end{lstlisting}
+
+\subsection{Custom Operators (\texttt{\#operator} Directive)}
+\label{sec:custom-operators}
+
+The \texttt{\#operator} directive defines entirely new operator lexemes at parse
+time, enabling DSL-like syntax extensions. Newly defined operators are
+immediately available to the lexer and parser---no restart is needed.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+#operator "lexeme", fixity, precedence, associativity
+\end{lstlisting}
+
+\begin{itemize}
+    \item \textbf{lexeme}: String literal --- the operator's symbol (1--3 characters)
+    \item \textbf{fixity}: \texttt{prefix}, \texttt{infix}, or \texttt{postfix}
+    \item \textbf{precedence}: Integer (1--15, using the existing precedence scale)
+    \item \textbf{associativity}: \texttt{left} or \texttt{right}
+\end{itemize}
+
+\textbf{Example --- Null-coalescing operator:}
+
+\begin{lstlisting}
+#operator "??", infix, 3, right
+
+operator ?? (int a, int b) -> int {
+    if (a != 0) { return a; }
+    return b;
+}
+
+function main() -> int {
+    int a = 0;
+    int b = 42;
+    return a ?? b;    // returns 42 (a is zero, falls through to b)
+}
+\end{lstlisting}
+
+\textbf{Example --- Right-associative chaining:}
+
+\begin{lstlisting}
+#operator "??", infix, 3, right
+
+operator ?? (int a, int b) -> int {
+    if (a != 0) { return a; }
+    return b;
+}
+
+function main() -> int {
+    int a = 0;
+    int b = 0;
+    int c = 99;
+    return a ?? b ?? c;  // right-associative: a ?? (b ?? c) = 99
+}
+\end{lstlisting}
+
+\textbf{Example --- Custom prefix operator:}
+
+\begin{lstlisting}
+#operator "!!", prefix, 13, right
+
+struct Flags { int bits; };
+
+operator !! (Flags f) -> Flags {
+    return Flags{f.bits ^ 255};
+}
+
+function main() -> int {
+    Flags f = Flags{170};
+    Flags inv = !!f;      // bits XOR 255 = 85
+    return inv.bits;       // 85
+}
+\end{lstlisting}
+
+\textbf{Example --- Precedence ordering:}
+
+\begin{lstlisting}
+#operator "<+>", infix, 11, left   // Same as addition (level 11)
+#operator "<*>", infix, 12, left   // Same as multiplication (level 12)
+
+operator <+> (int a, int b) -> int { return a + b; }
+operator <*> (int a, int b) -> int { return a * b; }
+
+function main() -> int {
+    return 2 <+> 3 <*> 4;  // Parsed as 2 <+> (3 <*> 4) = 2 + 12 = 14
+}
+\end{lstlisting}
+
+\textbf{Rules:}
+\begin{itemize}
+    \item The lexeme must not already be registered (duplicate is an error)
+    \item Fixity must be \texttt{prefix}, \texttt{infix}, or \texttt{postfix}
+        (not INDEX --- use \texttt{operator[]} / \texttt{operator()} for delimited operators)
+    \item The lexer uses longest-match tokenization, so \texttt{??} does not
+        conflict with a hypothetical \texttt{?} operator
+    \item Custom operators follow the same overload resolution rules as built-in
+        operators
+\end{itemize}
+
+\subsection{Generic Operators}
+\label{sec:generic-operators}
+
+Operators can be parameterized with type parameters, just like generic functions.
+A generic operator is declared with angle brackets after the \texttt{operator}
+keyword and is specialized (monomorphized) for each concrete type used at call
+sites.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+operator<T> lexeme (params using T) -> return_type {
+    // body
+}
+\end{lstlisting}
+
+\textbf{Example --- Generic null-coalescing:}
+
+\begin{lstlisting}
+#operator "??", infix, 3, right
+
+operator<T> ?? (T lhs, T rhs) -> T {
+    if (lhs != 0) { return lhs; }
+    return rhs;
+}
+
+function main() -> int {
+    int a = 0;
+    int b = 3;
+    int ri = a ?? b;         // Specializes operator??<int>, returns 3
+
+    double x = 0.0;
+    double y = 1.5;
+    double rd = x ?? y;      // Specializes operator??<double>, returns 1.5
+
+    return ri + int(rd * 10.0);  // 3 + 15 = 18
+}
+\end{lstlisting}
+
+\textbf{Multiple specializations} are generated independently. Each concrete
+type produces a separate compiled function, cached by the tuple of type
+arguments:
+
+\begin{lstlisting}
+operator<T> ?? (T a, T b) -> T { ... }
+
+int    r1 = 0 ?? 42;       // Generates ??@int@int
+double r2 = 0.0 ?? 1.5;    // Generates ??@double@double
+int    r3 = 0 ?? 99;       // Reuses cached ??@int@int
+\end{lstlisting}
+
+\textbf{Type inference} works the same as for generic functions: the compiler
+infers type parameters from the concrete operand types at each use site.
+
+\textbf{Overload resolution with generics}: When an operator is used, the
+compiler first looks for an exact (non-generic) match. If none is found, it
+attempts to specialize a generic operator template. If that also fails, it
+falls back to compatibility matching with implicit conversions (see
+Section~\ref{sec:overload-resolution}).
+
+\subsection{Type Traits from Operators}
+
+Defining certain operators on a struct type automatically sets type trait flags:
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Definition} & \textbf{Flag Set} & \textbf{Effect} \\
+\midrule
+\texttt{operator <(T, T) -> bool} & \texttt{ORDERED} & Type can be compared with \texttt{<} \\
+\texttt{operator ==(T, T) -> bool} & \texttt{EQUATABLE} & Type can be compared with \texttt{==} \\
+Both \texttt{operator ==} and \texttt{hash(T)} & \texttt{HASHABLE} & Type can be used as map key \\
+\bottomrule
+\end{tabular}
+\caption{Type traits set by operator/function definitions}
+\end{table}
+
+Example: Making a struct usable as a HashMap key:
+
+\begin{lstlisting}
+struct Point { int x; int y; }
+
+// Sets EQUATABLE flag
+operator == (Point a, Point b) -> bool {
+    return a.x == b.x && a.y == b.y;
+}
+
+// Combined with ==, sets HASHABLE flag
+function hash(Point p) -> size_t {
+    return hash(p.x) ^ (hash(p.y) * 31);
+}
+
+// Now Point can be used as a map key
+umap<Point, string> labels;
+\end{lstlisting}
+
+\section{Operator Examples}
+
+\subsection{Arithmetic}
+
+\begin{lstlisting}
+int a = 10, b = 20;
+int sum = a + b;            // 30
+int diff = a - b;           // -10
+int prod = a * b;           // 200
+int quot = b / a;           // 2
+int rem = b % a;            // 0
+int neg = -a;               // -10
+\end{lstlisting}
+
+\subsection{Comparisons}
+
+\begin{lstlisting}
+bool eq = (a == b);         // false
+bool ne = (a != b);         // true
+bool lt = (a < b);          // true
+bool le = (a <= b);         // true
+bool gt = (a > b);          // false
+bool ge = (a >= b);         // false
+\end{lstlisting}
+
+\subsection{Logical}
+
+\begin{lstlisting}
+bool and_result = (a > 0) && (b > 0);   // true
+bool or_result = (a < 0) || (b > 0);    // true
+bool not_result = !(a > 0);             // false
+\end{lstlisting}
+
+\subsection{Bitwise}
+
+\begin{lstlisting}
+int x = 0b1100;             // 12
+int y = 0b1010;             // 10
+int and_bits = x & y;       // 0b1000 = 8
+int or_bits = x | y;        // 0b1110 = 14
+int xor_bits = x ^ y;       // 0b0110 = 6
+int not_bits = ~x;          // Bitwise complement
+int left = x << 2;          // 0b110000 = 48
+int right = x >> 2;         // 0b0011 = 3
+\end{lstlisting}
+
+\subsection{Pointers}
+
+\begin{lstlisting}
+int arr[5] = {10, 20, 30, 40, 50};
+int* p = &arr[0];
+
+int val1 = p + 0;           // *p + 0 = 10 (auto-deref)
+int* p2 = p +@ 2;           // p + 2*8 bytes
+int val2 = *p2;             // 30
+
+++@p;                       // p now points to arr[1]
+int val3 = *p;              // 20
+\end{lstlisting}
+
+\subsection{Regex}
+
+\begin{lstlisting}
+// import regex;
+string text = "user@example.com";
+Re email = /(\w+)@(\w+\.\w+)/i;
+
+// Match binding
+bool found = text =~ email;         // true
+
+// Negated match
+bool notFound = text !~ /invalid/;  // true
+
+// Match with captures
+CaptureSet m = find(&text, /(\w+)@(\w+)/);
+Captures c = at(&m, 0);
+string_view user = group(&c, 1).value;     // "user"
+string_view domain = group(&c, 2).value;   // "example"
+
+// Named captures, in a replacement
+string swapped = replace(&text, /(?<user>\w+)@(?<host>\w+)/, "${host}:${user}");
+                                    // "example:user.com"
+
+// Substitution
+string result = replace(&text, /@/, " at ");          // "user at example.com"
+
+// Global substitution
+string clean = replace_all("a  b   c", /\s+/, " ");   // "a b c"
+\end{lstlisting}

@@ -1,0 +1,53 @@
+// literal_compare_selftest.phorm -- comparing a char pointer with a string literal is warned.
+// `p ==@ "abc"` compares addresses, and where a literal is stored is unspecified: the same text
+// can be at two addresses. `p == "abc"` reads both pointers as what they point to and compares
+// first characters. Neither compares the text. A comparison with no literal is not this warning
+// (two pointers compared by address can be an identity check), nor is one on `string`, whose `==`
+// compares the text.
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+// The program, one comparison per line from line 4: the first three are warned.
+const char* PROGRAM = "import string;
+function same(const char* p, char* q, const string s) -> int {
+    int n = 0;
+    if (p ==@ \"abc\") { ++n; }
+    if (\"abc\" !=@ q) { ++n; }
+    if (p == \"abc\") { ++n; }
+    if (p ==@ q) { ++n; }
+    if (s == \"abc\") { ++n; }
+    return n;
+}
+function main() -> int {
+    char<4> b;
+    return same(\"abc\", &b[0], \"abc\") > 0 ? 0 : 1;
+}
+";
+
+function warned_at(const PhormRun* r, int line) -> bool {
+    return contains(r.err, `literal_compare.phorm:{line}:`);
+}
+
+function main() -> int {
+    expect_checks(8);
+    int fails = 0;
+    const string dir = scratch_dir("literal_compare");
+    const string path = join(dir, "literal_compare.phorm");
+    must(write_text(path, PROGRAM));
+    const PhormRun r = run_phorm(["-O2", path]);
+    fails += ok(`the program compiles and runs ({r.exitCode}: {r.err})`, r.ran && r.exitCode == 0);
+    fails += ok("`p ==@ \"abc\"` is warned as an address comparison",
+                warned_at(&r, 4) && contains(r.err, "'==@' compares the address of a 'const char*'"));
+    fails += ok("`\"abc\" !=@ q` is warned, the literal on the left", warned_at(&r, 5));
+    fails += ok("`p == \"abc\"` is warned as a first-character comparison",
+                warned_at(&r, 6) && contains(r.err, "compares their first characters"));
+    fails += ok("each once", contains(r.err, "3 warnings generated."));
+    fails += ok("`p ==@ q`, no literal, is not warned", !warned_at(&r, 7));
+    fails += ok("`s == \"abc\"` on a string is not warned", !warned_at(&r, 8));
+    fails += ok("nothing else is warned", !contains(r.err, "with two pointers"));
+    must(remove_all(dir));
+    return fails;
+}

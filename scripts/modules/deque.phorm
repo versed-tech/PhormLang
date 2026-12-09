@@ -1,0 +1,396 @@
+// deque.phorm -- double-ended queue with STABLE ELEMENT REFERENCES.
+//
+// The guarantee is C++ [deque.modifiers]/1:
+//
+//     "An insertion at either end of the deque invalidates all the iterators to
+//      the deque, but has no effect on the validity of references to elements of
+//      the deque."
+//
+// That guarantee, not the queue shape, is why this type exists. `Array<T>`
+// cannot give it: `_grow_uninit` reallocs, so every held `T*` dangles the moment
+// it grows. Auto-deref makes holding a `T*` into a container read exactly like
+// holding a value, so the dangle carries no syntactic warning at the use site.
+//
+// SHAPE: equal-size blocks plus a MAP of block pointers. The doubling-shelf shape
+// `pool<T>` uses is the better structure for append-only work, but it has no
+// clean push_front.
+//
+// RELATIONSHIP TO pool<T>: both give permanent element addresses. `pool` is
+// append-and-index only, so it can use a shelf array that is never reallocated;
+// `deque` adds both ends and erasure at the ends, and pays a map for it. Reach
+// for `pool` unless you need push_front.
+//
+// PINNED TYPES LIVE HERE TOO. Elements never move, so `atomic<T>` and `Mutex` --
+// which `Array<T>` refuses via `is_relocatable<T>()` because growth reallocs --
+// are legal elements. The MAP reallocates, but it holds pointers, not elements.
+import array;
+import memory;
+
+// libc++'s block shape: a ~4 KB block with a floor of 16 elements. libstdc++'s
+// 512-BYTE block gives a 64-byte element only 8 slots; MSVC caps at 16 elements
+// and collapses to ONE element per block above 8 bytes, which is one heap
+// allocation per element for a 16-byte pair.
+//
+// Written as a literal rather than a module constant for the same reason
+// `pool`'s slab size is: this is reached from a specialized destructor, and a
+// module global referenced from a generic specialized through the ctor/dtor path
+// does not resolve there.
+export function<T> _deque_block_cap() -> size_t {
+    if (sizeof<T>() >= 256) { return 16; }
+    size_t per = 4096 / sizeof<T>();
+    if (per < 16) { return 16; }
+    return per;
+}
+
+// Initial map slots, and where the first block sits in it. Centred so the first
+// push_front costs no map work, mirroring libstdc++ starting `_M_start` at
+// `map + (map_size - num_nodes) / 2`.
+export const size_t DEQUE_INITIAL_MAP = 8;
+
+export struct<T> deque {
+    using element_type = T;
+    // Block pointers. Slots outside the live range are null. This is a managed
+    // FIELD, so the compiler's field cleanup frees the map's own storage; the
+    // destructor below frees the BLOCKS, which nothing else knows about.
+    Array<T*> map;
+    size_t first_block;   // index in `map` of the block holding element 0
+    size_t first_slot;    // offset within that block of element 0
+    size_t count;         // live elements
+};
+
+// --- internal addressing ---
+//
+// Element `i` sits at linear position `first_slot + i` counted from the start of
+// `first_block`, so its block is `first_block + linear / B` and its slot is
+// `linear % B`. Every block is exactly B elements, which is what makes this two
+// divisions rather than a search.
+
+export function<T> _deque_init(deque<T>* d) -> void {
+    if (len(d.map) > 0) { return; }
+    resize(d.map, DEQUE_INITIAL_MAP);        // zero-filled: all slots null
+    d.first_block = DEQUE_INITIAL_MAP / 2;
+    d.first_slot = 0;
+    d.count = 0;
+}
+
+// How many map slots the live elements currently span. At least one, because an
+// empty deque still owns the block its next element will go into.
+export function<T> _deque_used_blocks(const deque<T>* d) -> size_t {
+    size_t B = _deque_block_cap<T>();
+    size_t linear_end = d.first_slot + d.count;
+    if (linear_end == 0) { return 1; }
+    return (linear_end + B - 1) / B;
+}
+
+// libstdc++'s `_M_reallocate_map`, both halves.
+//
+// Re-centring is required: a queue that pushes back and pops front walks
+// steadily up the map, so with growth alone it reallocates forever while using a
+// bounded number of blocks. Re-centring slides the live range back to the middle
+// of a map that already has room, and only a map genuinely too small is grown.
+export function<T> _deque_reallocate_map(deque<T>* d, size_t nodes_to_add, bool add_at_front) -> void {
+    size_t map_size = len(d.map);
+    size_t old_num = _deque_used_blocks(d);
+    size_t new_num = old_num + nodes_to_add;
+    size_t new_first = 0;
+
+    if (map_size > 2 * new_num) {
+        // Room already: slide the live range back to centre.
+        new_first = (map_size - new_num) / 2;
+        if (add_at_front) { new_first += nodes_to_add; }
+        if (new_first < d.first_block) {
+            for 0..old_num : k {
+                d.map[new_first + k] =@ d.map[d.first_block + k];
+            }
+        } else if (new_first > d.first_block) {
+            // Backwards, so a forward-overlapping range does not clobber itself.
+            for 0..old_num : k {
+                size_t r = old_num - 1 - k;
+                d.map[new_first + r] =@ d.map[d.first_block + r];
+            }
+        }
+        // Null the slots the range no longer occupies, so a stale block pointer
+        // is never freed twice by the destructor.
+        for 0..old_num : k {
+            size_t old_i = d.first_block + k;
+            if (old_i < new_first || old_i >= new_first + old_num) {
+                d.map[old_i] =@ null;
+            }
+        }
+        d.first_block = new_first;
+        return;
+    }
+
+    // Genuinely too small: libstdc++'s growth formula.
+    size_t bump = map_size;
+    if (nodes_to_add > bump) { bump = nodes_to_add; }
+    size_t new_map_size = map_size + bump + 2;
+
+    Array<T*> nm;
+    resize(nm, new_map_size);                 // zero-filled
+    new_first = (new_map_size - new_num) / 2;
+    if (add_at_front) { new_first += nodes_to_add; }
+    for 0..old_num : k {
+        nm[new_first + k] =@ d.map[d.first_block + k];
+    }
+    // swap, not assign: assigning would deep-copy the new map and then drop it.
+    // After the swap `nm` holds the OLD map and frees it at scope exit -- which
+    // frees only the pointer array, never the blocks it used to point at.
+    swap(&d.map, &nm);
+    d.first_block = new_first;
+}
+
+// --- construction / teardown ---
+
+export function<T> deque() -> deque<T> {
+    deque<T> result;      // zero-initialized: empty map, no elements
+    return result;
+}
+
+destructor<T> deque<T> {
+    // Destroy the LIVE elements, then free every block.
+    //
+    // The map itself is NOT freed here: it is an ordinary managed field, so the
+    // compiler's field-recursion cleanup handles it after this body runs. Doing
+    // it here as well would free the same storage twice.
+    size_t B = _deque_block_cap<T>();
+    size_t remaining = this.count;
+    size_t linear = this.first_slot;
+    while (remaining > 0) {
+        size_t bi = this.first_block + linear / B;
+        size_t slot = linear % B;
+        size_t here = B - slot;
+        if (here > remaining) { here = remaining; }
+        destroy_range(this.map[bi] +@ slot, here);
+        linear += here;
+        remaining -= here;
+    }
+
+    size_t nslots = len(this.map);
+    for 0..nslots : i {
+        T* blk = this.map[i];
+        if (blk !=@ null) {
+            free(blk);
+            // A repeat drop must be a NULL-drop.
+            this.map[i] =@ null;
+        }
+    }
+    this.count = 0;
+}
+
+// --- queries ---
+
+export function<T> len(const deque<T>* d) -> size_t {
+    return d.count;
+}
+
+export function<T> empty(const deque<T>* d) -> bool {
+    return d.count == 0;
+}
+
+// --- element access ---
+//
+// Returns `T*`: the pointer IS the product of this type, and auto-deref keeps
+// `at(d, i).field` reading like a value.
+export function<T> at(deque<T>* d, size_t i) -> T* {
+    // `panic`, not `#assert`: `#assert` is COMPILE-time, so `#assert(false, ...)`
+    // in a runtime branch fires unconditionally when the function is
+    // instantiated rather than when the index is bad. Same contract and the same
+    // reasoning as `array`'s `at`: no exceptions, and no sensible in-band value
+    // (a null `T*` just moves the crash to the caller's next line).
+    if (i >= d.count) { panic("deque at: index out of range"); }
+    size_t B = _deque_block_cap<T>();
+    size_t linear = d.first_slot + i;
+    return d.map[d.first_block + linear / B] +@ (linear % B);
+}
+
+export operator<T> [] (deque<T>* d, size_t i) -> T* {
+    return at(d, i);
+}
+
+export function<T> front(deque<T>* d) -> T* {
+    return at(d, 0);
+}
+
+export function<T> back(deque<T>* d) -> T* {
+    return at(d, d.count - 1);
+}
+
+// --- const readers ---
+//
+// Only the pointer-returning readers need the const/mutable pair; `len` and
+// `empty` return values and take a const receiver in their single definition,
+// since adding const to an argument is implicit.
+
+export function<T> at(const deque<T>* d, size_t i) -> const T* {
+    if (i >= d.count) { panic("deque at: index out of range"); }
+    size_t B = _deque_block_cap<T>();
+    size_t linear = d.first_slot + i;
+    return d.map[d.first_block + linear / B] +@ (linear % B);
+}
+
+export operator<T> [] (const deque<T>* d, size_t i) -> const T* {
+    return at(d, i);
+}
+
+export function<T> front(const deque<T>* d) -> const T* {
+    return at(d, 0);
+}
+
+export function<T> back(const deque<T>* d) -> const T* {
+    return at(d, d.count - 1);
+}
+
+// --- internal: make sure a map slot holds a block ---
+
+export function<T> _deque_ensure_block(deque<T>* d, size_t bi) -> void {
+    if (d.map[bi] !=@ null) { return; }
+    size_t B = _deque_block_cap<T>();
+    u8* raw = alloc(B * sizeof<T>());
+    memset(raw, 0, B * sizeof<T>());
+    d.map[bi] =@ T*(raw);
+}
+
+// --- append / prepend ---
+//
+// Both CONSTRUCT IN PLACE, returning a `T*` to zeroed storage the caller fills,
+// for the reason `pool_add` does: `Array<T>`'s push is copy-construct plus
+// destruct-scratch, a sequencing that can double-free or leak, and there is
+// nothing to sequence if the value is never copied. It also lets a deque hold a
+// type that cannot be copied at all.
+
+export function<T> push_back(deque<T>* d) -> T* {
+    _deque_init(d);
+    size_t B = _deque_block_cap<T>();
+    size_t linear = d.first_slot + d.count;
+    size_t bi = d.first_block + linear / B;
+    if (bi >= len(d.map)) {
+        _deque_reallocate_map(d, 1, false);
+        bi = d.first_block + linear / B;      // first_block moved
+    }
+    _deque_ensure_block(d, bi);
+    ++d.count;
+    return d.map[bi] +@ (linear % B);
+}
+
+export function<T> push_front(deque<T>* d) -> T* {
+    _deque_init(d);
+    size_t B = _deque_block_cap<T>();
+    // An empty deque has no element to sit before, so the first push_front is a
+    // push_back. Without this the deque would walk one block backwards per
+    // empty-then-push_front cycle for no reason.
+    if (d.count == 0) {
+        return push_back(d);
+    }
+    if (d.first_slot == 0) {
+        if (d.first_block == 0) {
+            _deque_reallocate_map(d, 1, true);
+        }
+        d.first_block -= 1;
+        d.first_slot = B - 1;
+    } else {
+        d.first_slot -= 1;
+    }
+    _deque_ensure_block(d, d.first_block);
+    ++d.count;
+    return d.map[d.first_block] +@ d.first_slot;
+}
+
+// Convenience for plain values. Thin wrappers, NOT the primary API: they take T
+// by value, so they are unavailable to exactly the noncopyable and pinned types
+// the in-place forms exist to serve.
+export function<T> push_back(deque<T>* d, const T val) -> T* {
+    T* slot = push_back(d);
+    *slot = val;
+    return slot;
+}
+
+export function<T> push_front(deque<T>* d, const T val) -> T* {
+    T* slot = push_front(d);
+    *slot = val;
+    return slot;
+}
+
+// --- removal at the ends ---
+//
+// A vacated slot is destroyed AND zeroed: it stays addressable and will be
+// written again, and leaving freed bits in a slot that a later push hands back
+// means that push's first write runs assignment's destroy-the-old-value half
+// over an already-freed handle.
+//
+// NO SHRINK-ON-POP: blocks stay allocated, so a queue that drains and refills
+// does not thrash. `compact()` is the explicit opt-in.
+
+export function<T> pop_front(deque<T>* d) -> void {
+    if (d.count == 0) { return; }
+    size_t B = _deque_block_cap<T>();
+    destroy_and_clear_range(at(d, 0), 1);
+    ++d.first_slot;
+    if (d.first_slot == B) {
+        // The block just emptied. FREE IT, as libstdc++'s `_M_pop_front_aux`
+        // does, despite no shrink-on-pop: a drained block sits BEHIND
+        // `first_block`, outside the live range that `_deque_used_blocks`
+        // reports, so the next map re-centring nulls its slot and leaks it.
+        // Keeping such blocks reachable instead would mean a bounded queue
+        // growing memory forever.
+        //
+        // The MAP is not shrunk here; releasing map slots is still the explicit
+        // `compact()`.
+        free(d.map[d.first_block]);
+        d.map[d.first_block] =@ null;
+        d.first_slot = 0;
+        d.first_block += 1;
+    }
+    --d.count;
+}
+
+export function<T> pop_back(deque<T>* d) -> void {
+    if (d.count == 0) { return; }
+    size_t B = _deque_block_cap<T>();
+    size_t linear = d.first_slot + d.count - 1;
+    destroy_and_clear_range(at(d, d.count - 1), 1);
+    --d.count;
+    // Symmetric to pop_front: if the element removed was the FIRST in its block,
+    // that block now holds nothing and would otherwise be stranded past the live
+    // range the same way.
+    if (linear % B == 0) {
+        size_t bi = d.first_block + linear / B;
+        if (d.map[bi] !=@ null) {
+            free(d.map[bi]);
+            d.map[bi] =@ null;
+        }
+    }
+}
+
+// --- bulk ---
+
+export function<T> clear(deque<T>* d) -> void {
+    while (d.count > 0) { pop_back(d); }
+}
+
+// Release blocks the live range no longer covers, and shrink the map around it.
+// Explicit, mirroring `shrink_to_fit` on `Array<T>`, because a deque used as a
+// queue would otherwise thrash on every drain.
+export function<T> compact(deque<T>* d) -> void {
+    size_t nslots = len(d.map);
+    if (nslots == 0) { return; }
+    size_t used = _deque_used_blocks(d);
+
+    for 0..nslots : i {
+        if (i < d.first_block || i >= d.first_block + used) {
+            T* blk = d.map[i];
+            if (blk !=@ null) {
+                free(blk);
+                d.map[i] =@ null;
+            }
+        }
+    }
+
+    Array<T*> nm;
+    resize(nm, used);
+    for 0..used : k {
+        nm[k] =@ d.map[d.first_block + k];
+    }
+    swap(&d.map, &nm);
+    d.first_block = 0;
+}

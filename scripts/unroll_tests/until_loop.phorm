@@ -1,0 +1,7 @@
+// `until (cond)` loop (= while !cond). r=45.
+import string;
+function main() -> int {
+    int s = 0; int i = 0;
+    until (i >= 10) { s += i; ++i; }
+    print(`r={s}`); return 0;
+}

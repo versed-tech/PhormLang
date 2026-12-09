@@ -1,0 +1,74 @@
+// scripts/so.phorm -- Stack Overflow from the shell, via the stackexchange module.
+//
+//   phorm scripts/so.phorm search "<query>" [count]
+//   phorm scripts/so.phorm answers <question-id> [count]
+//   phorm scripts/so.phorm question <question-id>
+//
+// `search` lists score / id / title / link, highest-voted first. `answers` and
+// `question` print bodies as plain text (tags stripped, entities decoded), so an
+// answer's asm listing is still readable in a terminal.
+//
+// Anonymous quota is 300 requests/day per IP; the remainder is printed after
+// each call so you notice before it runs out mid-investigation.
+
+import std;
+import stackexchange;
+
+// os::parse_int is out-param style; wrap it so call sites read as expressions.
+function as_int(string s, int fallback) -> int {
+    int v = 0;
+    return parse_int(s, &v) ? v : fallback;
+}
+
+function usage() -> void {
+    print("usage:");
+    print("  so.phorm search   \"<query>\" [count]");
+    print("  so.phorm answers  <question-id> [count]");
+    print("  so.phorm question <question-id>");
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc < 3) { usage(); return 1; }
+    string cmd = argv[1];
+    string arg = argv[2];
+    int count = (argc >= 4) ? as_int(argv[3], 5) : 5;
+
+    if (cmd == "search") {
+        SoResult<SoQuestion[]> r = so_search(arg, count);
+        if (r.tag == SoResult<SoQuestion[]>::error) {
+            print(`search failed: {r.error}`);
+            return 1;
+        }
+        SoQuestion[] qs = r.ok;
+        if (empty(qs)) { print("(no results)"); }
+        for qs : q {
+            print(`[{q.score}] #{q.question_id}  {q.answer_count} answers{q.is_answered ? " (answered)" : ""}`);
+            print(`    {q.title}`);
+            print(`    {q.link}`);
+        }
+    } else if (cmd == "answers") {
+        SoResult<SoAnswer[]> r = so_answers(as_int(arg, 0), count);
+        if (r.tag == SoResult<SoAnswer[]>::error) {
+            print(`answers failed: {r.error}`);
+            return 1;
+        }
+        for r.ok : a {
+            print(`===== answer #{a.answer_id}  score {a.score}{a.is_accepted ? "  ACCEPTED" : ""} =====`);
+            print(a.body);
+            print("");
+        }
+    } else if (cmd == "question") {
+        SoResult<string> r = so_question_body(as_int(arg, 0));
+        if (r.tag == SoResult<string>::error) {
+            print(`question failed: {r.error}`);
+            return 1;
+        }
+        print(r.ok);
+    } else {
+        usage();
+        return 1;
+    }
+
+    print(`[quota remaining: {so_quota_remaining()}]`);
+    return 0;
+}

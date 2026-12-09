@@ -1,0 +1,258 @@
+// Self-test: the wide scan.
+//
+// At -O2 `find` and `count` are memmem's shape: a 32-byte window mask, then a walk of
+// its candidates. ScanLoopSplit makes the window cycle its own loop, and WideScan runs
+// it eight windows per iteration with one test, walking a hit's windows through ONE
+// copy of the candidate path: `find`'s candidate path returns, `count`'s carries a
+// value back to the scan. Both are checked against a naive search, at every needle
+// length that changes the shape (1: first and last byte are one; 2; 4; 9: wider than
+// a decoy's gap), over lengths that end in every part of a 256-byte group, with
+// decoys (first and last byte right, middle wrong) in several windows of one group,
+// and a run where every window holds a hit, so the walk resumes eight times a group.
+//
+// `main`'s own loops are part of the test: a header phi taking a value that is also
+// used after its loop is the shape a spiller can let go with no store (PHORM_VERIFY
+// spill-slot-value; the interpreter at -O2 then reads the 0xCC poison).
+import testkit;
+
+function verify(u8* src, size_t pos, u8* needle, size_t m) -> bool {
+    for 1..m : j { if (src[pos + j] != needle[j]) { return false; } }
+    return true;
+}
+
+#noinline function find(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    if (m > n) { return n; }
+    size_t last = n - m;
+    u8 first = needle[0];
+    u8 lastb = needle[m - 1];
+    size_t i = 0;
+    while (i + 31 <= last) {
+        size_t mask = 0;
+        for 0..32 : k {
+            u8 a = src[i + k];
+            u8 b = src[i + k + m - 1];
+            if (a == first && b == lastb) { mask |= size_t(1) << k; }
+        }
+        while (mask != 0) {
+            size_t pos = i + simd_bsf(mask);
+            if (verify(src, pos, needle, m)) { return pos; }
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    while (i <= last) {
+        if (src[i] == first && src[i + m - 1] == lastb && verify(src, i, needle, m)) { return i; }
+        ++i;
+    }
+    return n;
+}
+
+#noinline function count(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    if (m > n) { return 0; }
+    size_t last = n - m;
+    u8 first = needle[0];
+    u8 lastb = needle[m - 1];
+    size_t hits = 0;
+    size_t i = 0;
+    while (i + 31 <= last) {
+        size_t mask = 0;
+        for 0..32 : k {
+            u8 a = src[i + k];
+            u8 b = src[i + k + m - 1];
+            if (a == first && b == lastb) { mask |= size_t(1) << k; }
+        }
+        while (mask != 0) {
+            size_t pos = i + simd_bsf(mask);
+            if (verify(src, pos, needle, m)) { ++hits; }
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    while (i <= last) {
+        if (src[i] == first && src[i + m - 1] == lastb && verify(src, i, needle, m)) { ++hits; }
+        ++i;
+    }
+    return hits;
+}
+
+// regex's `_batch_region` shape: the candidate path STORES each hit and computes the next
+// position itself (past the hit, so hits never overlap), the `mask == 0` edge steps by 32
+// in its own block. No candidate loop is possible (the path has an effect), so the wide
+// loop hands each hit to the scalar loop, which runs U clean windows before W resumes.
+#noinline function collect(u8* src, size_t n, u8* needle, size_t m, size_t* out, size_t cap) -> size_t {
+    if (m > n) { return 0; }
+    size_t last = n - m;
+    u8 first = needle[0];
+    u8 lastb = needle[m - 1];
+    size_t got = 0;
+    size_t cur = 0;
+    size_t skip = 0;   // candidates before it start inside the last hit
+    while (cur + 31 <= last) {
+        size_t mask = 0;
+        for 0..32 : k {
+            u8 a = src[cur + k];
+            u8 b = src[cur + k + m - 1];
+            if (a == first && b == lastb) { mask |= size_t(1) << k; }
+        }
+        if (mask == 0) { cur += 32; continue; }
+        size_t next = cur + 32;
+        while (mask != 0) {
+            size_t pos = cur + simd_bsf(mask);
+            mask &= mask - 1;
+            if (pos >= skip && verify(src, pos, needle, m)) {
+                out[got] = pos;
+                ++got;
+                if (got >= cap) { return got; }
+                skip = pos + m;
+                if (skip > next) { next = skip; }
+            }
+        }
+        cur = next;
+    }
+    while (cur <= last) {
+        if (src[cur] == first && src[cur + m - 1] == lastb && verify(src, cur, needle, m)) {
+            out[got] = cur;
+            ++got;
+            if (got >= cap) { return got; }
+            cur += m;
+        } else {
+            ++cur;
+        }
+    }
+    return got;
+}
+
+// 0 when `collect` and `naive_collect` report the same hits, else 1.
+function collect_differs(u8* src, size_t n, u8* needle, size_t m, size_t* a, size_t* b, size_t cap) -> int {
+    size_t ga = collect(src, n, needle, m, a, cap);
+    size_t gb = naive_collect(src, n, needle, m, b, cap);
+    if (ga != gb) { return 1; }
+    for 0..ga : k { if (a[k] != b[k]) { return 1; } }
+    return 0;
+}
+
+// Non-overlapping hits from the left, as `collect` reports them.
+#noinline function naive_collect(u8* src, size_t n, u8* needle, size_t m, size_t* out, size_t cap) -> size_t {
+    if (m > n) { return 0; }
+    size_t got = 0;
+    size_t i = 0;
+    while (i + m <= n) {
+        if (src[i] == needle[0] && verify(src, i, needle, m)) {
+            out[got] = i;
+            ++got;
+            if (got >= cap) { return got; }
+            i += m;
+        } else {
+            ++i;
+        }
+    }
+    return got;
+}
+
+// The references share no loop shape with the functions under test. They inline: the
+// register pressure that adds is part of the spiller hazard above.
+function naive_find(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    if (m > n) { return n; }
+    for 0..(n - m + 1) : i { if (src[i] == needle[0] && verify(src, i, needle, m)) { return i; } }
+    return n;
+}
+
+function naive_count(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    if (m > n) { return 0; }
+    size_t c = 0;
+    for 0..(n - m + 1) : i { if (src[i] == needle[0] && verify(src, i, needle, m)) { ++c; } }
+    return c;
+}
+
+// The needle is "xyz..." of length m, closed by its first byte; the background is
+// 'a'..'d', so the needle never occurs by chance.
+function put_needle(u8* p, size_t m) -> void {
+    for 0..m : j { p[j] = u8(120 + (j % 3)); }
+    p[m - 1] = 120;
+}
+
+// The needle "xyzx" over lengths and positions, with decoys. Kept as this one body:
+// its fill loop's header phi takes `rep`, which is read again after the loop, and
+// under this function's pressure a spiller that lets that value go at the header
+// with no store makes the loop's exit reload a slot nothing wrote.
+#noinline function sweep_xyzx(u8* src, u8* needle) -> int {
+    needle[0] = 120; needle[1] = 121; needle[2] = 122; needle[3] = 120;
+    int bad = 0;
+    for 0..3 : rep {
+        for (size_t n = 0; n < 700; n += 13) {
+            for 0..n : j { src[j] = u8(97 + ((j * 7 + rep) & 3)); }
+            for (size_t d = 3; d + 4 <= n; d += 41) { src[d] = 120; src[d + 3] = 120; }
+            size_t at = (n * 5 + rep * 77) % (n + 1);
+            if (at + 4 <= n) {
+                src[at] = 120; src[at + 1] = 121; src[at + 2] = 122; src[at + 3] = 120;
+            }
+            if (find(src, n, needle, 4) != naive_find(src, n, needle, 4)) { bad += 1; }
+            if (count(src, n, needle, 4) != naive_count(src, n, needle, 4)) { bad += 1; }
+        }
+    }
+    return bad;
+}
+
+function main() -> int {
+    int fails = 0;
+    size_t cap = 3000;
+    u8* src = alloc(cap);
+    u8* needle = alloc(16);
+    size_t* hitsA = alloc(4096 * 8);
+    size_t* hitsB = alloc(4096 * 8);
+    int wrongFind = 0;
+    int wrongCount = 0;
+    int wrongCollect = 0;
+    for 0..4 : li {
+        size_t m = li == 0 ? 1 : li == 1 ? 2 : li == 2 ? 4 : 9;
+        put_needle(needle, m);
+        for 0..3 : rep {
+            for (size_t n = 0; n < 700; n += 13) {
+                for 0..n : j { src[j] = u8(97 + ((j * 7 + rep) & 3)); }
+                // Decoys: the first and last bytes right, the middle wrong.
+                if (m >= 3) {
+                    for (size_t d = 3; d + m <= n; d += 41) { src[d] = 120; src[d + m - 1] = 120; }
+                }
+                size_t at = (n * 5 + rep * 77) % (n + 1);
+                if (at + m <= n) { put_needle(src +@ at, m); }
+                if (find(src, n, needle, m) != naive_find(src, n, needle, m)) { ++wrongFind; }
+                if (count(src, n, needle, m) != naive_count(src, n, needle, m)) { ++wrongCount; }
+                wrongCollect += collect_differs(src, n, needle, m, hitsA, hitsB, 4096);
+                wrongCollect += collect_differs(src, n, needle, m, hitsA, hitsB, 2);
+            }
+        }
+    }
+    fails += eq_z("collect disagrees with the naive collector", wrongCollect, 0);
+    fails += eq_z("find disagrees with the naive search", wrongFind, 0);
+    fails += eq_z("count disagrees with the naive count", wrongCount, 0);
+    fails += eq_z("xyzx sweep disagrees with the naive search", sweep_xyzx(src, needle), 0);
+
+    // Every window holds a hit, so the candidate walk resumes eight times per group.
+    put_needle(needle, 4);
+    for 0..cap : j { src[j] = 97; }
+    for (size_t h = 5; h + 4 <= 2048; h += 29) { put_needle(src +@ h, 4); }
+    fails += eq_z("count with a hit in every window", count(src, 2048, needle, 4), 71);
+    fails += eq_z("find with a hit in every window", find(src, 2048, needle, 4), 5);
+    fails += eq_z("collect with a hit in every window",
+                  collect_differs(src, 2048, needle, 4, hitsA, hitsB, 4096), 0);
+    fails += eq_z("collect finds every hit", collect(src, 2048, needle, 4, hitsA, 4096), 71);
+    // Dense, as `the` over prose: a hit every few bytes, overlapping candidates included
+    // ("xyx" both ends and begins one).
+    put_needle(needle, 3);
+    for 0..cap : j {                                  // "xyxaa" repeated: a hit every 5 bytes
+        size_t r = j % 5;
+        src[j] = u8(r == 0 || r == 2 ? 120 : (r == 1 ? 121 : 97));
+    }
+    fails += eq_z("collect, dense hits", collect_differs(src, 2500, needle, 3, hitsA, hitsB, 4096), 0);
+    fails += eq_z("collect, dense hits, capped", collect_differs(src, 2500, needle, 3, hitsA, hitsB, 37), 0);
+    free(hitsA);
+    free(hitsB);
+    // A lone hit in the scalar tail: last = 1000, and the last whole window starts at 960.
+    put_needle(needle, 4);
+    for 0..cap : j { src[j] = 98; }
+    put_needle(src +@ 1000, 4);
+    fails += eq_z("find in the tail", find(src, 1004, needle, 4), 1000);
+    free(needle);
+    free(src);
+    return fails;
+}

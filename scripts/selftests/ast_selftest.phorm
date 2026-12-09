@@ -1,0 +1,260 @@
+// Self-test: AST serialization round-trip + parser crash-free-ness.
+//
+// Each source string is compiled with `_compile`, then the resulting blob is
+// fed through `deserialize_ast_blob` (the `ast` module). A clean run means no
+// parse errors surfaced as a crash, no deserialization mismatch, no double-free
+// at bundle destruction. The valid sources exercise every NodeKind; the
+// malformed sources are LSP-style "mid-edit" inputs (missing tokens) that the
+// compiler MUST NOT crash on -- it produces diagnostics and still deserializes.
+//
+// Quiet on success; the testkit #on_exit hook prints the per-file result line.
+import ast;
+import testkit;
+
+function _strlen_cstr(char* s) -> size_t {
+    size_t n = 0;
+    while (s[n] != char(0)) { ++n; }
+    return n;
+}
+
+// Compile + deserialize one source. Returns true if the bundle round-tripped
+// cleanly (compile produced *something*, deserialize didn't crash/leak). Broken
+// inputs are expected to still compile — the compiler must be crash-free on
+// syntax errors for the LSP use case.
+function run_one(char* src, int idx) -> bool {
+    size_t n = _strlen_cstr(src);
+    size_t blob_size = _compile(src, n);
+    if (blob_size == 0) {
+        print(`[FAIL] ast script {idx}: compile produced an empty blob\n`);
+        return false;
+    }
+    u8* blob = _compile_ast_data();
+    size_t real_size = _compile_ast_size();
+    AstBundle bundle = deserialize_ast_blob(blob, real_size);
+    // Touch the deserialized bundle so a mismatch/UAF trips here, not silently.
+    if (len(bundle.top_level) == 0 && len(bundle.nodes) == 0) {
+        // Empty is legal (e.g. the empty-input source); nothing to assert.
+    }
+    return true;
+}
+
+function main() -> int {
+    char*[] scripts = [
+        // 0: primitives, literals, binary/unary, identifier, call, return
+        "function add(int a, int b) -> int { return a + b; } function main() -> int { int x = 42; char c = 'a'; bool b = !true; int y = -x; return add(x, y); }",
+
+        // 1: null literal, pointer, cast, index, member access
+        "struct Point { int x; int y; } function main() -> int { int* p = null; int[] a = [1, 2, 3]; Point pt = Point{10, 20}; int v = a[0]; return pt.x + v + int(a[1]); }",
+
+        // 2: string literal, buffer literal
+        "function main() -> int { string s = \"hello\"; int<4> buf = [1, 2, 3, 4]; return buf[0]; }",
+
+        // 3: map/set literals
+        "function main() -> int { umap<int, int> m = {1: 10, 2: 20}; uset<int> s = [1, 2, 3]; return 0; }",
+
+        // 4: prefix/suffix inc-dec, member access assignment
+        "struct P { int x; } function main() -> int { P p; p.x = 5; ++p.x; p.x++; return p.x; }",
+
+        // 5: lambda, closure
+        "function main() -> int { auto l = lambda(int x) -> int { return x + 1; }; auto c = closure() -> int { return 42; }; return l(10) + c(); }",
+
+        // 6: control flow: if, while, do, for (range), foreach, switch, break, continue, fallthrough
+        "function main() -> int { int sum = 0; for 0..10: i { if (i == 5) { continue; } sum += i; } int i = 0; while (i < 3) { ++i; } do { --i; } while (i > 0); int[] a = [1, 2]; for a: x { sum += x; } switch (sum) { case 0: fallthrough; case 1: return 1; default: return sum; } }",
+
+        // 7: if-expression, block-expression
+        "function main() -> int { int x = 5; int y = if (x > 0) { 1 } else { -1 }; int z = { int t = y * 2; t + 1 }; return z; }",
+
+        // 8: enum decl, enum variant expr (no payload + with payload)
+        "enum Color { Red, Green, Blue } enum Opt { Some(int), None } function main() -> int { Color c = Color::Red; Opt o = Opt::Some(42); if (o.tag == Opt::Some) { return o.Some; } return 0; }",
+
+        // 9: generator + yield
+        "coroutine count() -> int { yield 1; yield 2; yield 3; } function main() -> int { int sum = 0; for count(): x { sum += x; } return sum; }",
+
+        // 10: coroutine literal
+        "function main() -> int { auto co = coroutine() -> int { return 7; }; return 0; }",
+
+        // 11: actors: actor decl, spawn, send, receive, self
+        "actor echo() receives int { while (alive()) { int msg = receive(); if (msg == -1) { break; } } } function main() -> int { actor<int> a = spawn(echo); send(a, 42); send(a, -1); return 0; }",
+
+        // 12: move, with, struct with owning field
+        "struct Box { int[] items; } function main() -> int { Box b; push(b.items, 1); Box b2 = move(b); int n = 0; with b2.items: a { n = int(len(a)); } return n; }",
+
+        // 13: extern (module system), import
+        "from \"ucrtbase\" { extern function strlen(char* s) -> size_t; } function main() -> int { return int(strlen(\"hi\")); }",
+
+        // 14: export, global var decl, threadlocal global var decl.
+        // The threadlocal is here because GLOBAL_VAR_DECL's blob layout grew a
+        // field for it, and the C++ writer and the Phorm reader in
+        // scripts/modules/ast.phorm are two hand-maintained lists that must
+        // agree byte for byte.
+        "int g = 100; threadlocal int tg; export function getter() -> int { return g + tg; } function main() -> int { return getter(); }",
+
+        // 15: comptime if, #assert, #run
+        "function main() -> int { #assert(true); int x = #run { 1 + 2 }; #if int == int return x; #else return 0; #endif }",
+
+        // 16: comptime switch
+        "function pick() -> int { #switch (int) { case int: return 1; default: return 0; } } function main() -> int { return pick(); }",
+
+        // 17: regex literal + substitution
+        "function main() -> int { regex r = /foo.*bar/i; regex r2 = s/old/new/g; return 0; }",
+
+        // 18: struct literal with field-by-position, generic struct
+        "struct<T> Pair { T a; T b; } function main() -> int { Pair<int> p = Pair<int>{3, 4}; return p.a + p.b; }",
+
+        // 19: suffix inc on index access, nested calls
+        "function main() -> int { int[] a = [10, 20, 30]; a[0]++; return a[0] + int(len(a)); }",
+
+        // 20: logical ops, ternary-ish via if-expr, bitwise
+        "function main() -> int { int x = 5; bool b = x > 0 && x < 10; int y = (x | 2) & 7; int z = if (b) { y } else { 0 }; return z; }",
+
+        // ====================================================================
+        // Malformed scripts — the compiler MUST NOT crash on these. They're
+        // LSP-style "mid-edit" inputs where various required tokens are
+        // missing. Each should produce diagnostics and still deserialize.
+        // ====================================================================
+
+        // 21: function body missing '{' entirely
+        "function main() -> int return 0; }",
+        // 22: missing ';' after return expression
+        "function main() -> int { return 42 }",
+        // 23: unclosed block (EOF mid-function)
+        "function main() -> int { int x = 5;",
+        // 24: with-stmt with bogus binding syntax (historical crash case)
+        "struct Box { int[] items; } function main() -> int { Box b; with b.items: a { return int(len(a)); } }",
+        // 25: if without condition
+        "function main() -> int { if { return 1; } return 0; }",
+        // 26: while without condition
+        "function main() -> int { while { return 1; } return 0; }",
+        // 27: assignment with missing RHS
+        "function main() -> int { int x = ; return x; }",
+        // 28: binary operator with no right operand
+        "function main() -> int { int x = 1 + ; return x; }",
+        // 29: switch with no scrutinee
+        "function main() -> int { switch () { case 1: return 1; } return 0; }",
+        // 30: assert with no expression
+        "function main() -> int { #assert(); return 0; }",
+        // 31: garbled tokens before the first valid decl
+        "!!! garbage $$$ function main() -> int { return 0; }",
+        // 32: unterminated string literal (lexer-level)
+        "function main() -> int { string s = \"unclosed; return 0; }",
+        // 33: deeply nested unclosed expressions
+        "function main() -> int { return ((((1 + 2 + 3; }",
+
+        // ====================================================================
+        // One malformed script per parse helper. Each intentionally breaks
+        // exactly the production named in the comment.
+        // ====================================================================
+
+        // 34: parseVarDecl — missing type
+        "function main() -> int { x = 5; return x; }",
+        // 35: parseVarDecl — no name
+        "function main() -> int { int = 5; return 0; }",
+        // 36: parseFunctionDecl — missing name
+        "function () -> int { return 0; } function main() -> int { return 0; }",
+        // 37: parseFunctionDecl — missing return type
+        "function main() { return 0; }",
+        // 38: parseFunctionDecl — missing body
+        "function main() -> int function other() -> int { return 0; }",
+        // 39: parseStructDecl — missing '{'
+        "struct Box int x; }; function main() -> int { return 0; }",
+        // 40: parseStructDecl — missing '}'
+        "struct Box { int x; function main() -> int { return 0; }",
+        // 41: parseStructDecl — missing field type
+        "struct Box { x; int y; }; function main() -> int { return 0; }",
+        // 42: parseEnumDecl — missing variants
+        "enum E { }; function main() -> int { return 0; }",
+        // 43: parseEnumDecl — missing '{'
+        "enum E Red, Green }; function main() -> int { return 0; }",
+        // 44: parseArrayLiteral — unclosed
+        "function main() -> int { int[] a = [1, 2, 3; return 0; }",
+        // 45: parseArrayLiteral — trailing comma then garbage
+        "function main() -> int { int[] a = [1, 2, ,]; return 0; }",
+        // 46: stray '<' in expression position (angle buffer-literal syntax removed)
+        "function main() -> int { int<3> b = <1, 2, 3; return 0; }",
+        // 47: parseStructLiteral — unclosed
+        "struct P { int x; int y; }; function main() -> int { P p = P{1, 2; return 0; }",
+        // 48: {} map sigil — missing value
+        "function main() -> int { umap<int, int> m = {1: }; return 0; }",
+        // 49: parseLambdaLiteral — missing body
+        "function main() -> int { auto l = lambda() -> int; return 0; }",
+        // 50: parseClosureLiteral — malformed params
+        "function main() -> int { auto c = closure(, int x) -> int { return x; }; return 0; }",
+        // 51: parseIfExpr — missing else branch
+        "function main() -> int { int x = if (true) { 1 }; return x; }",
+        // 52: parseIfStmt — missing then block
+        "function main() -> int { if (true); return 0; }",
+        // 53: parseWhileStmt — missing body
+        "function main() -> int { while (true); return 0; }",
+        // 54: parseForStmt (C-style) — missing init
+        "function main() -> int { for (; true; ) { break; } return 0; }",
+        // 55: parseRangeForStmt — missing binding
+        "function main() -> int { for 0..5 { return 0; } return 0; }",
+        // 56: parseForeachStmt — missing body
+        "function main() -> int { int[] a = [1]; for a: x; return 0; }",
+        // 57: parseSwitchStmt — case with no colon
+        "function main() -> int { int x = 1; switch (x) { case 1 return 1; default: return 0; } }",
+        // 58: parseReturnStmt — return alone at top level (nonsensical)
+        "return 0;",
+        // 59: parseImportDecl — missing module name
+        "import ; function main() -> int { return 0; }",
+        // 60: parseExternDecl — missing library
+        "from { extern function foo() -> int; } function main() -> int { return 0; }",
+        // 61: parseFromBlock — missing closing brace
+        "from \"lib\" { extern function foo() -> int; function main() -> int { return 0; }",
+        // 62: parseComptimeIf — missing #endif
+        "function pick() -> int { #if int == int { return 1; } } function main() -> int { return pick(); }",
+        // 63: parseActorFunctionDecl — missing body
+        "actor echo() function main() -> int { return 0; }",
+        // 64: parseCoroutineFunctionDecl — missing yield type
+        "coroutine count() { yield 1; } function main() -> int { return 0; }",
+        // 65: parseCoroutineFunctionDecl — missing body
+        "coroutine count() -> int; function main() -> int { return 0; }",
+        // 66: parseOperatorDecl — missing body
+        "struct P { int x; }; operator + (P a, P b) -> int; function main() -> int { return 0; }",
+        // 67: parseConstructorDecl — missing self
+        "struct P { int x; }; constructor(int x) { } function main() -> int { return 0; }",
+        // 68: parseDestructorDecl — bad signature
+        "struct P { int x; }; destructor(P p) { } function main() -> int { return 0; }",
+        // 69: parseGlobalVarDecl — missing semicolon
+        "int g = 5 function main() -> int { return g; }",
+        // 70: parseComprehension — missing `in`-style source
+        "function main() -> int { int[] a = [x for x]; return 0; }",
+        // 71: empty input
+        "",
+
+        // --- #asm (72-75) ------------------------------------------------
+        //
+        // The blob has no NodeBody::AsmBlock variant, so the reader only
+        // consumes bytes to keep the cursor aligned -- which means a field it
+        // fails to consume is INVISIBLE in the asm node itself and instead
+        // corrupts every node after it. Each source below therefore ends with a
+        // second function, so a desync shows up as a crash or a short bundle
+        // rather than passing quietly.
+        //
+        // Exercised here: the `locals` section, the per-constraint byteCount,
+        // the per-instruction isLabelDef / hasLockPrefix / writeMask /
+        // zeroMasking bytes, and LABEL operands.
+
+        // 72: bare block, no constraints -- plus a following decl
+        "function f() -> void { #asm { MOV rax, 1; } } function after() -> int { return 7; }",
+
+        // 73: constraints with value exprs, a local slot, and MEM + IMM operands
+        "function f(int* p) -> int { int r; #asm out(eax, r), in(rcx, p) { local i64 t; MOV [t], rcx; MOV rax, [rcx + 8]; MOV rax, 42; } return r; } function after() -> int { return 7; }",
+
+        // 74: a block-local label definition and a LABEL operand referencing it
+        "function f() -> int { int y = 0; #asm out(eax, y) { MOV eax, 1; JMP done; MOV eax, 999; done: ADD eax, 0; } return y; } function after() -> int { return 7; }",
+
+        // 75: the LOCK prefix bit, and a memwrite constraint carrying byteCount
+        "function f(i64* p) -> i64 { i64 one = 1; #asm out(rax, one), in(rax, one), in(rcx, p), memwrite(p, 8) { LOCK XADD [rcx], rax; } return one; } function after() -> int { return 7; }",
+
+        // 76: zmm and k registers, and a zeroing write mask on the destination
+        "function f() -> void { #asm clobber(zmm17, k2) { VPADDD zmm17{k2}{z}, zmm17, zmm17; } } function after() -> int { return 7; }"
+    ];
+
+    int total = int(len(scripts));
+    int fails = 0;
+    for 0..total: i {
+        fails += ok(`script {i} round-trips`, run_one(scripts[i], i));
+    }
+    return fails;
+}

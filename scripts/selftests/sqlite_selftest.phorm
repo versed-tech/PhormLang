@@ -1,0 +1,301 @@
+// sqlite module self-test.
+//
+// Two behaviours that only show up under use rather than under reading:
+//
+//   1. FOREIGN KEYS. SQLite defaults the pragma OFF and it is PER CONNECTION,
+//      so a declared REFERENCES enforces nothing and ON DELETE CASCADE deletes
+//      nothing unless the module turns it on wherever it opens a handle.
+//   2. `open` RETURNS A COPY. `open` ends in `SqliteResult<Db>::ok(db)`, and
+//      Db's copy constructor deliberately opens a SEPARATE connection -- so the
+//      connection a caller holds is the copy ctor's, not `open`'s. Every
+//      per-connection property has to be established there, and a test that
+//      only exercised the value `open` built internally would prove nothing.
+//
+// Both are pinned below; removing the copy-ctor call fails the FK cases.
+import testkit;
+import test_env;
+import sqlite;
+import db_testkit;
+import fs;
+import string;
+
+// A LOCAL copy, not a by-value parameter.
+//
+// `Db dup = *src` invokes the copy constructor; a `Db` PARAMETER does not.
+// Phorm passes a type with a destructor BY POINTER (Windows x64 ABI rule, and
+// the same for hasDestructor types generally), so `function f(Db copy)` receives
+// an address and shares the caller's connection, and would prove nothing.
+function orphan_rejected_through_copy(Db* src) -> bool {
+    Db dup = *src;
+    SqliteResult<int> r = exec(&dup, "INSERT INTO child VALUES(9999)");
+    return r.tag == SqliteResult<int>::error;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // A copy of a Db never opened is not opened: it opened sqlite3_open(""), a temporary
+    // database, for every copy of a struct holding an unused Db, and
+    // in a host without sqlite3.dll that call ended the process.
+    {
+        Db never;
+        Db dup = never;
+        fails += ok("a copy of an unopened Db is unopened", dup.handle ==@ null);
+    }
+
+    // ---- basic surface: exec / prepare / bind / step / query / get -------
+    {
+        SqliteResult<Db> od = open(":memory:");
+        fails += ok("open(:memory:) succeeds", od.tag == SqliteResult<Db>::ok);
+        if (od.tag == SqliteResult<Db>::ok) {
+            Db db = od.ok;
+            fails += ok("create table", exec(&db, "CREATE TABLE t(a INTEGER, b TEXT, c REAL)").tag
+                                        == SqliteResult<int>::ok);
+
+            SqliteResult<Stmt> oi = prepare(&db, "INSERT INTO t VALUES(?,?,?)");
+            fails += ok("prepare insert", oi.tag == SqliteResult<Stmt>::ok);
+            if (oi.tag == SqliteResult<Stmt>::ok) {
+                Stmt ins = oi.ok;
+                // A quote in a BOUND value must survive: bound, never
+                // interpolated. If this ever regresses to string-building SQL
+                // the apostrophe is where it shows first.
+                fails += ok("step insert",
+                            step_with(ins, [bind_int(ins, 1, 42), bind_text(ins, 2, "O'Malley"),
+                                            bind_double(ins, 3, 1.5)]).tag == SqliteResult<bool>::ok);
+                finalize(ins);
+            }
+
+            // A BIND THE STATEMENT HAS NO PLACE FOR IS AN ERROR, never a NULL written where a
+            // value belonged: SQLite answers SQLITE_RANGE and the bind says so.
+            SqliteResult<Stmt> or = prepare(db, "INSERT INTO t VALUES(?,?,?)");
+            if (or.tag == SqliteResult<Stmt>::ok) {
+                Stmt r = or.ok;
+                SqliteResult<bool> past = bind_int(r, 4, 1);
+                fails += ok("a bind past the statement's parameters is refused",
+                            past.tag == SqliteResult<bool>::error
+                            && contains(past.error, "binding parameter 4"));
+                SqliteResult<bool> skipped = step_with(r, [bind_int(r, 1, 1), bind_int(r, 9, 2)]);
+                fails += ok("and the statement does not run", skipped.tag == SqliteResult<bool>::error);
+                finalize(r);
+            }
+
+            // TEXT IS BOUND AND READ BY LENGTH: a NUL byte inside it survives both ways, and a
+            // view binds only the bytes it covers.
+            SqliteResult<Stmt> on = prepare(db, "SELECT ?1, length(CAST(?1 AS BLOB)), ?2");
+            if (on.tag == SqliteResult<Stmt>::ok) {
+                Stmt nq = on.ok;
+                string withNul = string("ab\0cd", 5);
+                string_view part = substr(string_view("left|right"), 0, 4);
+                bound(bind_text(nq, 1, withNul));
+                bound(bind_text(nq, 2, part));
+                fails += ok("a select with bound text steps", next(nq).tag == SqliteResult<bool>::ok);
+                fails += eq_i("a NUL inside bound text reaches SQLite", get_int(nq, 1), 5);
+                fails += eq_z("and comes back whole", len(get_text(nq, 0)), 5);
+                fails += eq_s("a view binds only its own bytes", get_text(nq, 2), "left");
+                finalize(nq);
+            }
+
+            // A BLOB ROUND-TRIPS byte for byte, zero bytes included, and an empty one is an empty
+            // blob, not NULL.
+            SqliteResult<Stmt> ob = prepare(db, "SELECT ?1, typeof(?1), ?2 IS NULL, typeof(?2), length(?2)");
+            if (ob.tag == SqliteResult<Stmt>::ok) {
+                Stmt bq = ob.ok;
+                u8[] bytes = [1, 0, 255, 7, 0];
+                u8[] none;
+                bound(bind_blob(bq, 1, &bytes));
+                bound(bind_blob(bq, 2, &none));
+                fails += ok("a select with bound blobs steps", next(bq).tag == SqliteResult<bool>::ok);
+                const u8[] back = get_blob(bq, 0);
+                bool same = len(back) == len(bytes);
+                for bytes : b, i {
+                    if (same && back[i] != *b) { same = false; }
+                }
+                fails += ok("a blob comes back byte for byte", same);
+                fails += eq_s("a bound blob is a blob", get_text(bq, 1), "blob");
+                fails += eq_i("an empty blob is not NULL", get_int(bq, 2), 0);
+                fails += eq_s("and is a blob", get_text(bq, 3), "blob");
+                fails += eq_i("of length 0", get_int(bq, 4), 0);
+                finalize(bq);
+            }
+
+            // EMPTY TEXT IS '', NOT NULL: an empty string may carry a null pointer, which
+            // SQLite would otherwise read as NULL.
+            SqliteResult<Stmt> oe = prepare(db, "SELECT ?1 IS NULL, ?2 IS NULL, length(?1)");
+            if (oe.tag == SqliteResult<Stmt>::ok) {
+                Stmt eq = oe.ok;
+                string empty;
+                bound(bind_text(eq, 1, empty));
+                bound(bind_text(eq, 2, string_view(empty)));
+                fails += ok("a select with empty text steps", next(eq).tag == SqliteResult<bool>::ok);
+                fails += eq_i("an empty string binds as text", get_int(eq, 0), 0);
+                fails += eq_i("so does an empty view", get_int(eq, 1), 0);
+                finalize(eq);
+            }
+
+            // A FAILED STEP IS AN ERROR FROM `next`, never `false`: a read loop that ended on
+            // `false` would look like it had simply run out of rows.
+            must(exec(db, "CREATE TABLE u(x INTEGER UNIQUE)"));
+            must(exec(db, "INSERT INTO u VALUES(1)"));
+            SqliteResult<Stmt> ou = prepare(db, "INSERT INTO u VALUES(1)");
+            if (ou.tag == SqliteResult<Stmt>::ok) {
+                Stmt uq = ou.ok;
+                fails += ok("a failing step is an error from next, not the end of the rows",
+                            next(uq).tag == SqliteResult<bool>::error);
+                finalize(uq);
+            }
+
+            SqliteResult<Stmt> oq = query(&db, "SELECT a, b, c FROM t");
+            fails += ok("query", oq.tag == SqliteResult<Stmt>::ok);
+            if (oq.tag == SqliteResult<Stmt>::ok) {
+                Stmt q = oq.ok;
+                int rows = 0;
+                while (row(q)) {
+                    ++rows;
+                    fails += eq_i("column int", get_int(&q, 0), 42);
+                    fails += eq_s("column text (quote survived binding)",
+                                  get_text(&q, 1), "O'Malley");
+                    fails += eq_f("column real", get_double(&q, 2), 1.5, 0.0);
+                }
+                fails += eq_i("row count", rows, 1);
+                finalize(&q);
+            }
+            close(&db);
+        }
+    }
+
+    // ---- foreign keys, on the connection the caller actually holds -------
+    //
+    // A FILE database, not ":memory:": a copy of an in-memory Db is a fresh
+    // EMPTY database (documented in the module), so only a file lets the
+    // original and the copy see one schema -- which is the whole point here.
+    {
+        string path = scratch_file("sqlite_selftest_fk.db");
+        must(remove_all(path));   // a stale file would carry a previous run's schema
+
+        {   // the open connections end here, before the file is removed
+            SqliteResult<Db> od = open(path);
+            fails += ok("open(file) succeeds", od.tag == SqliteResult<Db>::ok);
+            if (od.tag == SqliteResult<Db>::ok) {
+                Db db = od.ok;
+                must(exec(&db, "CREATE TABLE parent(id INTEGER PRIMARY KEY)"));
+                must(exec(&db, "CREATE TABLE child(pid INTEGER, "
+                          "FOREIGN KEY(pid) REFERENCES parent(id) ON DELETE CASCADE)"));
+                must(exec(&db, "INSERT INTO parent VALUES(1)"));
+
+                SqliteResult<int> bad = exec(&db, "INSERT INTO child VALUES(9999)");
+                fails += ok("orphan rejected (caller's connection)",
+                            bad.tag == SqliteResult<int>::error);
+                fails += ok("orphan rejected through a COPIED Db",
+                            orphan_rejected_through_copy(db));
+
+                // Enforcement, not a connection that simply fails everything.
+                fails += ok("valid child accepted",
+                            exec(&db, "INSERT INTO child VALUES(1)").tag == SqliteResult<int>::ok);
+
+                // CASCADE is pragma-gated too: without foreign_keys the parent goes
+                // and the child is left behind.
+                must(exec(&db, "DELETE FROM parent WHERE id=1"));
+                SqliteResult<Stmt> oc = query(&db, "SELECT COUNT(*) FROM child");
+                if (oc.tag == SqliteResult<Stmt>::ok) {
+                    Stmt q = oc.ok;
+                    int n = -1;
+                    if (row(q)) { n = get_int(q, 0); }
+                    finalize(&q);
+                    fails += eq_i("cascade removed the child", n, 0);
+                }
+                close(&db);
+            }
+        }   // `od` and every Db copy closed: the file can go
+        must(remove(path));
+    }
+
+    // ---- the documented copy semantics, pinned so a "fix" is deliberate --
+    //
+    // A copy of a ":memory:" Db is a FRESH EMPTY database, because the copy ctor
+    // reconnects by path and ":memory:" names a new private database each time.
+    // This is intended (it mirrors odbc.phorm) and it is a sharp edge: it is why
+    // a schema must be created on the connection the caller holds. Pinned so
+    // that changing it is a decision rather than an accident.
+    {
+        SqliteResult<Db> od = open(":memory:");
+        if (od.tag == SqliteResult<Db>::ok) {
+            Db db = od.ok;
+            must(exec(&db, "CREATE TABLE only_here(x INTEGER)"));
+            fails += ok("table exists on this connection",
+                        query(&db, "SELECT COUNT(*) FROM only_here").tag
+                        == SqliteResult<Stmt>::ok);
+            fails += ok("a :memory: COPY is a separate, empty database",
+                        !copy_sees_table(db));
+            close(&db);
+        }
+    }
+
+    // ---- sql_proto's surface: a parameter list, columns by name, transactions ----
+    //
+    // A bool binds as 0/1 and a date as its ISO text, the storage SQLite has; a list longer
+    // than the statement is the bind error, and the statement does not step.
+    {
+        SqliteResult<Db> od = open(":memory:");
+        if (od.tag == SqliteResult<Db>::ok) {
+            Db db = od.ok;
+            must(exec(&db, "CREATE TABLE p(id INTEGER, name TEXT, flag INTEGER, d TEXT, v REAL, n TEXT)"));
+            SqliteResult<Stmt> oi = prepare(&db, "INSERT INTO p VALUES(?,?,?,?,?,?)");
+            if (oi.tag == SqliteResult<Stmt>::ok) {
+                Stmt ins = oi.ok;
+                fails += ok("execute binds a whole list",
+                            execute(&ins, sqlp[7, "O'Malley", true, date(2026, 3, 15), 2.5, null]).tag
+                            == SqliteResult<bool>::ok);
+                reset(&ins);
+                SqliteResult<bool> over = execute(&ins, sqlp[1, 2, 3, 4, 5, 6, 7]);
+                fails += ok("a list longer than the statement is refused",
+                            over.tag == SqliteResult<bool>::error && contains(over.error, "binding parameter 7"));
+                finalize(&ins);
+            }
+            SqliteResult<Stmt> oq = query(&db, "SELECT id, name, flag, d, v, n FROM p");
+            if (oq.tag == SqliteResult<Stmt>::ok) {
+                Stmt q = oq.ok;
+                int rows = 0;
+                while (row(q)) {
+                    ++rows;
+                    fails += eq_i("id by name", get_int(&q, "id"), 7);
+                    fails += eq_s("text by name", get_text(&q, "name"), "O'Malley");
+                    fails += eq_i("a bool is stored as 1", get_int(&q, "flag"), 1);
+                    fails += eq_s("a date is stored as its ISO text", get_text(&q, "d"), "2026-03-15");
+                    fails += ok("null by name", is_null(&q, "n"));
+                    Cell c = get_cell(&q, "v");
+                    fails += ok("get_cell is sql_proto's Cell", c.tag == Cell::Double && c.Double == 2.5);
+                    fails += eq_i("find_col", find_col(&q, "flag"), 2);
+                    fails += eq_i("find_col of no column", find_col(&q, "nope"), -1);
+                }
+                fails += eq_i("only the list that bound was written", rows, 1);
+                finalize(&q);
+            }
+
+            fails += ok("begin", begin_transaction(&db).tag == SqliteResult<bool>::ok);
+            must(exec(&db, "INSERT INTO p(id) VALUES(8)"));
+            fails += ok("rollback", rollback(&db).tag == SqliteResult<bool>::ok);
+            must(begin_transaction(&db));
+            must(exec(&db, "INSERT INTO p(id) VALUES(9)"));
+            fails += ok("commit", commit(&db).tag == SqliteResult<bool>::ok);
+            SqliteResult<Stmt> oc = query(&db, "SELECT COUNT(*), SUM(id) FROM p");
+            if (oc.tag == SqliteResult<Stmt>::ok) {
+                Stmt c = oc.ok;
+                if (row(c)) {
+                    fails += eq_i("the rolled-back row is gone, the committed one kept", get_int(&c, 0), 2);
+                    fails += eq_i("ids 7 and 9", get_int(&c, 1), 16);
+                }
+                finalize(&c);
+            }
+            close(&db);
+        }
+    }
+
+    return fails;
+}
+
+// `Db dup = *src` copy-constructs a second connection (see the note on
+// orphan_rejected_through_copy for why a by-value PARAMETER would not).
+function copy_sees_table(Db* src) -> bool {
+    Db dup = *src;
+    return query(&dup, "SELECT COUNT(*) FROM only_here").tag == SqliteResult<Stmt>::ok;
+}

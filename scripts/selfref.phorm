@@ -1,0 +1,19 @@
+// Non-generic self-referencing struct
+export struct Node {
+    int val;
+    Node* next;
+};
+
+export function next_node(Node* n) -> Node* {
+    return n.next;
+}
+
+// Generic self-referencing struct
+export struct<T> NodeGen {
+    T val;
+    NodeGen<T>* next;
+};
+
+export function<T> next_gen(NodeGen<T>* n) -> NodeGen<T>* {
+    return n.next;
+}

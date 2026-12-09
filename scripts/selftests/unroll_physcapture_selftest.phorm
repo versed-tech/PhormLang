@@ -1,0 +1,51 @@
+// A value returned in REGISTERS and captured after the call must be read once PER
+// unrolled iteration, not once for the whole loop.
+//
+// Under SysV a 9..16-byte aggregate comes back in RAX:RDX, and IRGen captures it with
+// `COPY v, rax` / `COPY v, rdx` after the CALL. Their only operand is a physreg, never
+// in the unroller's vreg dependency set, so classing them loop-invariant would emit
+// them once, AHEAD of every copy, and each iteration would pass a struct built from
+// stale registers. Win64 returns the same struct through a hidden pointer, so there
+// the shape never arises and this passes trivially.
+//
+// `KeyEvent` is 12 bytes, two eightbytes. `#noinline` keeps the by-value call a real
+// call; the constant trip count is what lets the loop fully unroll.
+import ui;
+import testkit;
+
+int g_right = 0;
+
+#noinline function on_key(int* cursor, KeyEvent k) -> void {
+    if (k.code == KeyCode::Right()) { g_right += 1; *cursor = *cursor + 1; }
+}
+
+// The payload in each EIGHTBYTE separately: `ch` travels in the first (RAX), `mods`
+// alone in the second (RDX), so a stale register of either kind is caught.
+#noinline function sum_ch(int* total, KeyEvent k) -> void {
+    *total = *total + int(k.ch);
+}
+
+#noinline function sum_mods(int* total, KeyEvent k) -> void {
+    *total = *total + k.mods;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    int cursor = 0;
+    on_key(&cursor, KeyEvent(KeyCode::Right(), u32(0)));
+    for (int i = 0; i < 19; ++i) { on_key(&cursor, KeyEvent(KeyCode::Right(), u32(0))); }
+    fails += eq_i("every unrolled call receives its own struct", g_right, 20);
+    fails += eq_i("and the callee acted on each", cursor, 20);
+
+    int total = 0;
+    for (int i = 0; i < 8; ++i) { sum_ch(&total, KeyEvent(KeyCode::Char(), u32(i + 1))); }
+    fails += eq_i("a per-iteration first eightbyte (RAX) reaches each call", total, 36);
+
+    int mods = 0;
+    for (int i = 0; i < 8; ++i) {
+        sum_mods(&mods, KeyEvent(KeyCode::Char(), u32(0), u8(i + 1)));
+    }
+    fails += eq_i("a per-iteration second eightbyte (RDX) reaches each call", mods, 36);
+    return fails;
+}

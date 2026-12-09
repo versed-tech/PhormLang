@@ -1,0 +1,234 @@
+// colour -- colour-space conversions: RGB to and from YCbCr, the sRGB transfer function, HSV
+// and CIELAB, f64 and f32.
+//
+// A colour is three consecutive values, n colours 3 n of them, so a buffer form is
+// `f(n, src, dst)` over that layout (blas's pointer shape; src and dst may be the same buffer).
+// The sRGB transfer is per value. RGB components, Y, Cb, Cr, S and V are in [0, 1]; H is a
+// fraction of a turn, [0, 1); L* is in [0, 100] and a*, b* roughly [-128, 127].
+//
+// The definitions:
+//   YCbCr  ITU-R BT.601 luma at full range (JFIF): Y = 0.299 R + 0.587 G + 0.114 B,
+//          Cb = 0.5 + (B - Y) / 1.772, Cr = 0.5 + (R - Y) / 1.402.
+//   sRGB   IEC 61966-2-1's transfer: linear c / 12.92 to 0.04045, ((c + 0.055) / 1.055)^2.4 above.
+//   HSV    hexcone: V the largest component, S its chroma over V, H by the sextant.
+//   CIELAB from sRGB through linear RGB and CIE XYZ: the matrix derived from the sRGB primaries
+//          and the D65 white point (xy), its inverse to the same precision, and the white the
+//          matrix's row sums, so white is L* = 100, a* = b* = 0 and a round trip closes.
+import math;   // pow, cbrt, floor
+
+// ---- YCbCr --------------------------------------------------------------------------------
+
+#inline function<T> ycbcr_of(const T* c, T* o) -> void {
+    const T y = T(0.299) * c[0] + T(0.587) * c[1] + T(0.114) * c[2];
+    const T b = T(0.5) + (c[2] - y) / T(1.772);
+    const T r = T(0.5) + (c[0] - y) / T(1.402);
+    o[0] = y;
+    o[1] = b;
+    o[2] = r;
+}
+#inline function<T> rgb_of_ycbcr(const T* c, T* o) -> void {
+    const T r = c[0] + T(1.402) * (c[2] - T(0.5));
+    const T b = c[0] + T(1.772) * (c[1] - T(0.5));
+    const T g = (c[0] - T(0.299) * r - T(0.114) * b) / T(0.587);
+    o[0] = r;
+    o[1] = g;
+    o[2] = b;
+}
+
+// ---- the sRGB transfer function ------------------------------------------------------------
+
+#inline function<T> linear_of(T c) -> T {
+    return c <= T(0.04045) ? c / T(12.92) : pow((c + T(0.055)) / T(1.055), T(2.4));
+}
+#inline function<T> srgb_of(T l) -> T {
+    return l <= T(0.0031308) ? T(12.92) * l : T(1.055) * pow(l, T(1.0) / T(2.4)) - T(0.055);
+}
+
+// ---- HSV ----------------------------------------------------------------------------------
+
+#inline function<T> hsv_of(const T* c, T* o) -> void {
+    const T hi = c[0] > c[1] ? c[0] : c[1];
+    const T lo = c[0] < c[1] ? c[0] : c[1];
+    const T v = hi > c[2] ? hi : c[2];
+    const T chroma = v - (lo < c[2] ? lo : c[2]);
+    T h = T(0);
+    if (chroma > T(0)) {
+        if (v == c[0]) {
+            h = (c[1] - c[2]) / chroma;
+            if (h < T(0)) { h += T(6); }
+        } else if (v == c[1]) {
+            h = (c[2] - c[0]) / chroma + T(2);
+        } else {
+            h = (c[0] - c[1]) / chroma + T(4);
+        }
+        h /= T(6);
+    }
+    o[0] = h;
+    o[1] = v > T(0) ? chroma / v : T(0);
+    o[2] = v;
+}
+#inline function<T> rgb_of_hsv(const T* c, T* o) -> void {
+    const T h6 = c[0] * T(6);
+    const T sector = floor(h6);
+    const T f = h6 - sector;
+    const T v = c[2];
+    const T p = v * (T(1) - c[1]);
+    const T q = v * (T(1) - c[1] * f);
+    const T t = v * (T(1) - c[1] * (T(1) - f));
+    int i = int(sector) % 6;
+    if (i < 0) { i += 6; }
+    T r = v;
+    T g = t;
+    T b = p;
+    if (i == 1) { r = q; g = v; b = p; }
+    else if (i == 2) { r = p; g = v; b = t; }
+    else if (i == 3) { r = p; g = q; b = v; }
+    else if (i == 4) { r = t; g = p; b = v; }
+    else if (i == 5) { r = v; g = p; b = q; }
+    o[0] = r;
+    o[1] = g;
+    o[2] = b;
+}
+
+// ---- CIELAB -------------------------------------------------------------------------------
+
+// Linear sRGB to XYZ (from the primaries and D65's xy, 21 digits), its inverse, and the white:
+// exported, so a model built from the conversion's stages uses the same numbers.
+export const double<9> SRGB_TO_XYZ = [0.412390799265959481289, 0.357584339383877963729, 0.180480788401834287505,
+                               0.21263900587151035754, 0.715168678767755927459, 0.0721923153607337150019,
+                               0.0193308187155918506854, 0.11919477979462598791, 0.950532152249660580858];
+export const double<9> XYZ_TO_SRGB = [3.24096994190452134377, -1.53738317757009345794, -0.498610760293003283657,
+                               -0.969243636280879826129, 1.87596750150772066772, 0.041555057407175612476,
+                               0.0556300796969936084589, -0.203976958888976564349, 1.05697151424287856072];
+export const double WHITE_X = 0.950455927051671732523;
+export const double WHITE_Z = 1.08905775075987841945;   // WHITE_Y is 1
+
+// CIE's f, cbrt above (6/29)^3 and its tangent line below; and its inverse.
+#inline function<T> lab_f(T t) -> T {
+    return t > T(0.00885645167903563081717) ? cbrt(t) : t * T(7.78703703703703703704) + T(0.137931034482758620690);
+}
+#inline function<T> lab_f_inv(T f) -> T {
+    return f > T(0.206896551724137931034) ? f * f * f : (f - T(0.137931034482758620690)) * T(0.128418549346016646849);
+}
+
+#inline function<T> lab_of(const T* c, T* o) -> void {
+    const T r = linear_of(c[0]);
+    const T g = linear_of(c[1]);
+    const T b = linear_of(c[2]);
+    const T x = T(SRGB_TO_XYZ[0]) * r + T(SRGB_TO_XYZ[1]) * g + T(SRGB_TO_XYZ[2]) * b;
+    const T y = T(SRGB_TO_XYZ[3]) * r + T(SRGB_TO_XYZ[4]) * g + T(SRGB_TO_XYZ[5]) * b;
+    const T z = T(SRGB_TO_XYZ[6]) * r + T(SRGB_TO_XYZ[7]) * g + T(SRGB_TO_XYZ[8]) * b;
+    const T fx = lab_f(x / T(WHITE_X));
+    const T fy = lab_f(y);
+    const T fz = lab_f(z / T(WHITE_Z));
+    o[0] = T(116) * fy - T(16);
+    o[1] = T(500) * (fx - fy);
+    o[2] = T(200) * (fy - fz);
+}
+#inline function<T> rgb_of_lab(const T* c, T* o) -> void {
+    const T fy = (c[0] + T(16)) / T(116);
+    const T x = T(WHITE_X) * lab_f_inv(fy + c[1] / T(500));
+    const T y = lab_f_inv(fy);
+    const T z = T(WHITE_Z) * lab_f_inv(fy - c[2] / T(200));
+    o[0] = srgb_of(T(XYZ_TO_SRGB[0]) * x + T(XYZ_TO_SRGB[1]) * y + T(XYZ_TO_SRGB[2]) * z);
+    o[1] = srgb_of(T(XYZ_TO_SRGB[3]) * x + T(XYZ_TO_SRGB[4]) * y + T(XYZ_TO_SRGB[5]) * z);
+    o[2] = srgb_of(T(XYZ_TO_SRGB[6]) * x + T(XYZ_TO_SRGB[7]) * y + T(XYZ_TO_SRGB[8]) * z);
+}
+
+// ---- the buffer forms ---------------------------------------------------------------------
+
+// Each colour read before any of its components is written, so src and dst may be one buffer.
+#inline function<T> each_colour(i64 n, const T* src, T* dst, function_ptr(const T*, T*) -> void f) -> void {
+    for 0..n : i {
+        T<3> c;
+        c[0] = src[3 * i];
+        c[1] = src[3 * i + 1];
+        c[2] = src[3 * i + 2];
+        f(&c[0], dst +@ 3 * i);
+    }
+}
+
+export function rgb_to_ycbcr(i64 n, const double* src, double* dst) -> void { each_colour(n, src, dst, ycbcr_of<double>); }
+export function rgb_to_ycbcr(i64 n, const float* src, float* dst) -> void { each_colour(n, src, dst, ycbcr_of<float>); }
+export function ycbcr_to_rgb(i64 n, const double* src, double* dst) -> void { each_colour(n, src, dst, rgb_of_ycbcr<double>); }
+export function ycbcr_to_rgb(i64 n, const float* src, float* dst) -> void { each_colour(n, src, dst, rgb_of_ycbcr<float>); }
+export function rgb_to_hsv(i64 n, const double* src, double* dst) -> void { each_colour(n, src, dst, hsv_of<double>); }
+export function rgb_to_hsv(i64 n, const float* src, float* dst) -> void { each_colour(n, src, dst, hsv_of<float>); }
+export function hsv_to_rgb(i64 n, const double* src, double* dst) -> void { each_colour(n, src, dst, rgb_of_hsv<double>); }
+export function hsv_to_rgb(i64 n, const float* src, float* dst) -> void { each_colour(n, src, dst, rgb_of_hsv<float>); }
+export function rgb_to_lab(i64 n, const double* src, double* dst) -> void { each_colour(n, src, dst, lab_of<double>); }
+export function rgb_to_lab(i64 n, const float* src, float* dst) -> void { each_colour(n, src, dst, lab_of<float>); }
+export function lab_to_rgb(i64 n, const double* src, double* dst) -> void { each_colour(n, src, dst, rgb_of_lab<double>); }
+export function lab_to_rgb(i64 n, const float* src, float* dst) -> void { each_colour(n, src, dst, rgb_of_lab<float>); }
+
+// The decode's derivative, and CIELAB's f and its derivative: the stages a model built from
+// these conversions differentiates. f' is continuous at the join,
+// (6/29)^3, where the tangent line's slope 7.787 is the cube root's.
+#inline function<T> linear_deriv_of(T c) -> T {
+    return c <= T(0.04045) ? T(1.0) / T(12.92) : T(2.4) / T(1.055) * pow((c + T(0.055)) / T(1.055), T(1.4));
+}
+// The encode's derivative: 12.92 on the linear segment, (1.055 / 2.4) l^(1/2.4 - 1) above it.
+#inline function<T> srgb_deriv_of(T l) -> T {
+    return l <= T(0.0031308) ? T(12.92) : T(1.055) / T(2.4) * pow(l, T(1.0) / T(2.4) - T(1.0));
+}
+#inline function<T> lab_f_deriv(T t) -> T {
+    if (!(t > T(0.00885645167903563081717))) { return T(7.78703703703703703704); }
+    const T r = cbrt(t);
+    return T(1.0) / (T(3) * r * r);
+}
+
+// HSV's Jacobian, d(H, S, V) / d(R, G, B) as three rows of three: the derivative on the region
+// hsv_of puts the colour in, its largest and smallest components (a, lo) chosen as hsv_of chooses
+// them, so a tie takes the side hsv_of takes. In the sextant with largest a, 6H is
+// (c_p - c_q) / C plus a constant, p and q the components after a in R, G, B order and C the
+// chroma, so 6 dH = (dc_p - dc_q) / C - (c_p - c_q) (dc_a - dc_lo) / C^2; S = 1 - c_lo / V; V = c_a.
+// Where the chroma is 0, H is the constant 0 (its row 0), and where V is 0 so is S's.
+#inline function<T> hsv_jacobian_of(const T* c, T* o) -> void {
+    const i64 a = c[0] >= c[1] && c[0] >= c[2] ? 0 : (c[1] >= c[2] ? 1 : 2);
+    const i64 li = c[0] < c[1] ? 0 : 1;
+    const i64 lo = c[li] < c[2] ? li : 2;
+    const T v = c[a];
+    const T chroma = v - c[lo];
+    for 0..9 : k { o[k] = T(0); }
+    if (chroma > T(0)) {
+        const i64 p = (a + 1) % 3;
+        const i64 q = (a + 2) % 3;
+        const T k = T(1) / (T(6) * chroma);
+        const T d = (c[p] - c[q]) / (T(6) * chroma * chroma);
+        o[p] = k;
+        o[q] = -k;
+        o[a] = -d;
+        o[lo] += d;   // lo is p or q
+    }
+    if (v > T(0)) {
+        o[3 + a] = c[lo] / (v * v);
+        o[3 + lo] = T(-1) / v;
+    }
+    o[6 + a] = T(1);
+}
+#inline function<T> each_hsv_jacobian(i64 n, const T* src, T* dst) -> void {
+    for 0..n : i {
+        T<3> c;
+        c[0] = src[3 * i];
+        c[1] = src[3 * i + 1];
+        c[2] = src[3 * i + 2];
+        hsv_jacobian_of(&c[0], dst +@ 9 * i);
+    }
+}
+// n colours' Jacobians, 9 values each (H's row, then S's, then V's); dst is its own buffer.
+export function rgb_to_hsv_jacobian(i64 n, const double* src, double* dst) -> void { each_hsv_jacobian(n, src, dst); }
+export function rgb_to_hsv_jacobian(i64 n, const float* src, float* dst) -> void { each_hsv_jacobian(n, src, dst); }
+
+// The sRGB transfer, per value: n values, not n colours.
+export function srgb_to_linear(i64 n, const double* src, double* dst) -> void { for 0..n : i { dst[i] = linear_of(src[i]); } }
+export function srgb_to_linear(i64 n, const float* src, float* dst) -> void { for 0..n : i { dst[i] = linear_of(src[i]); } }
+export function linear_to_srgb(i64 n, const double* src, double* dst) -> void { for 0..n : i { dst[i] = srgb_of(src[i]); } }
+export function linear_to_srgb(i64 n, const float* src, float* dst) -> void { for 0..n : i { dst[i] = srgb_of(src[i]); } }
+export function srgb_to_linear_deriv(i64 n, const double* src, double* dst) -> void { for 0..n : i { dst[i] = linear_deriv_of(src[i]); } }
+export function srgb_to_linear_deriv(i64 n, const float* src, float* dst) -> void { for 0..n : i { dst[i] = linear_deriv_of(src[i]); } }
+export function linear_to_srgb_deriv(i64 n, const double* src, double* dst) -> void { for 0..n : i { dst[i] = srgb_deriv_of(src[i]); } }
+export function linear_to_srgb_deriv(i64 n, const float* src, float* dst) -> void { for 0..n : i { dst[i] = srgb_deriv_of(src[i]); } }
+export function cielab_f(i64 n, const double* src, double* dst) -> void { for 0..n : i { dst[i] = lab_f(src[i]); } }
+export function cielab_f(i64 n, const float* src, float* dst) -> void { for 0..n : i { dst[i] = lab_f(src[i]); } }
+export function cielab_f_deriv(i64 n, const double* src, double* dst) -> void { for 0..n : i { dst[i] = lab_f_deriv(src[i]); } }
+export function cielab_f_deriv(i64 n, const float* src, float* dst) -> void { for 0..n : i { dst[i] = lab_f_deriv(src[i]); } }

@@ -1,0 +1,233 @@
+// borrow_facts_selftest.phorm -- each function's borrow facts, inferred from its body:
+// what its result points into and which parameter it stores through which, in terms of
+// its parameters. `--flag dump-borrow-facts` prints them as
+// `[borrow] name: result=[...] stores=[...]`, where `oN` is the caller's object bound to
+// parameter N, `tN` what its value points at directly, `dN` what those hold (transitively), and
+// `?` marks an assumption (an extern on the way). ` frees=[...]` follows when the function may
+// free or move the storage of a parameter's object (Level 3: `push`, `+=`, an assignment).
+//
+// A module and a program, compiled twice: cold, then with the module loaded from its pmod. The
+// program's facts must come out the same both times -- the second time the module's facts
+// arrive through the pmod.
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_sources(string dir) -> void {
+    must(write_text(join(dir, "bf_mod.phorm"),
+        "import std;\n"
+        "export struct BfHolder { string_view v; };\n"
+        "export function bf_keep(string_view s) -> string_view { return s; }\n"
+        "export function bf_static() -> char* { return \"lit\"; }\n"
+        "export #noinline function bf_put(string_view[]* out, string_view v) -> void { push(out, v); }\n"
+        "export function bf_hold(BfHolder* h, string_view s) -> void { h.v = s; }\n"
+        "export #noinline function bf_grow_arr(int[]* a) -> void { push(a, 2); }\n"
+        "export struct BfTwo { int[] a; int[] b; };\n"
+        "export #noinline function bf_grow_b(BfTwo* s) -> void { push(s.b, 2); }\n"
+        "export #noinline function bf_first_b(BfTwo* s) -> int* { return at(s.b, 0); }\n"));
+    // Refused only when bf_first_b's result names part b, which warm comes from the pmod.
+    must(write_text(join(dir, "bf_dangle.phorm"),
+        "import std;\n"
+        "import bf_mod;\n"
+        "function main() -> int {\n"
+        "    BfTwo two;\n"
+        "    push(two.b, 5);\n"
+        "    int* p = bf_first_b(&two);\n"
+        "    for (int i = 0; i < 100; ++i) { bf_grow_b(&two); }\n"
+        "    return *p - 5;\n"
+        "}\n"));
+    must(write_text(join(dir, "bf_main.phorm"),
+        "import std;\n"
+        "import bf_mod;\n"
+        "#from #if (PLATFORM == \"Windows\") \"ucrtbase\" #else \"libc.so.6\" #endif {\n"
+        "    extern function strchr(char* s, int c) -> char* as bf_strchr;\n"
+        "}\n"
+        "function bf_wrap(string_view s) -> string_view { return bf_keep(s); }\n"
+        "function bf_wrap_put(string_view[]* o, string_view v) -> void { bf_put(o, v); }\n"
+        "function bf_hold_get(BfHolder* h, string_view s) -> string_view { bf_hold(h, s); return h.v; }\n"
+        "function bf_ra(string_view s, int n) -> string_view { if (n == 0) { return s; } return bf_rb(s, n - 1); }\n"
+        "function bf_rb(string_view s, int n) -> string_view { return bf_ra(s, n); }\n"
+        "function bf_fwd(string_view s) -> string_view { return bf_later(s); }\n"
+        "function bf_later(string_view s) -> string_view { return s; }\n"
+        "function bf_first(string_view[] parts) -> string_view {\n"
+        "    string_view k;\n"
+        "    for parts : p { k = p; }\n"
+        "    return k;\n"
+        "}\n"
+        "function bf_split(string s) -> string_view[] { return split(s, ','); }\n"
+        "function bf_ext(char* s) -> char* { return bf_strchr(s, 47); }\n"
+        "function bf_len(string_view s) -> size_t { return s.length; }\n"
+        "function bf_lit() -> char* { return bf_static(); }\n"
+        "function bf_open(char* p) -> u8* { return _file_open(p, \"rb\"); }\n"
+        "function bf_grow(u8* p) -> u8* { return realloc(p, 16); }\n"
+        "function bf_push(int[]* a) -> void { push(a, 1); }\n"
+        "function bf_append(string* s) -> void { s += \"x\"; }\n"
+        "function bf_assign(string* s) -> void { s = string(\"new\"); }\n"
+        "function bf_read(int[]* a) -> int { return a[0]; }\n"
+        "function bf_wrap_grow(int[]* a) -> void { bf_grow_arr(a); }\n"
+        "function bf_elem(string[]* a) -> void { a[0] += \"x\"; }\n"
+        "function bf_part(BfTwo* s) -> void { push(s.a, 1); }\n"
+        "function bf_wrap_b(BfTwo* s) -> void { bf_grow_b(s); }\n"
+        "struct BfRow { string s; int n; };\n"
+        "struct BfRun { int[] x; BfRow row; };\n"
+        "function bf_row(BfRun* r) -> BfRow { return r.row; }\n"
+        "struct BfViewRow { string s; string_view v; };\n"
+        "struct BfViewRun { int[] x; BfViewRow row; };\n"
+        "function bf_view_row(BfViewRun* r) -> BfViewRow { return r.row; }\n"
+        "function main() -> int {\n"
+        "    string_view[] got;\n"
+        "    bf_wrap_put(&got, bf_wrap(string_view(\"a,b\")));\n"
+        "    BfHolder h;\n"
+        "    int n = int(len(bf_hold_get(&h, bf_ra(string_view(\"xy\"), 2))));\n"
+        "    n += int(len(bf_first(bf_split(string(\"p,q\")))));\n"
+        "    n += int(bf_len(bf_fwd(string_view(\"abc\"))));\n"
+        "    char* t = bf_ext(\"a/b\");\n"
+        "    if (t ==@ null) { n += 100; }\n"
+        "    if (bf_lit() ==@ null) { n += 100; }\n"
+        "    int[] ai;\n"
+        "    bf_push(&ai);\n"
+        "    bf_wrap_grow(&ai);\n"
+        "    n += bf_read(&ai) - 1;\n"
+        "    string sx = string(\"a\");\n"
+        "    bf_append(&sx);\n"
+        "    bf_assign(&sx);\n"
+        "    string[] sa;\n"
+        "    push(sa, sx);\n"
+        "    bf_elem(&sa);\n"
+        "    BfTwo two;\n"
+        "    bf_part(&two);\n"
+        "    bf_wrap_b(&two);\n"
+        "    BfRun run;\n"
+        "    run.row.s = string(\"ab\");\n"
+        "    n += int(len(bf_row(&run).s)) - 2;\n"
+        "    BfViewRun vrun;\n"
+        "    vrun.row.v = string_view(\"abc\");\n"
+        "    n += int(len(bf_view_row(&vrun).v)) - 3;\n"
+        "    return n + int(len(got)) - 7;\n"
+        "}\n"));
+}
+
+// The `[borrow] name: ...` line for `name`, or "" when there is none.
+function facts_of(string err, string name) -> string {
+    string want = string("[borrow] ") + name + ": ";
+    size_t start = 0;
+    while (start < len(err)) {
+        size_t end = find(err, string("\n"), start);
+        if (end == NPOS) { end = len(err); }
+        string line = substr(err, start, end - start);
+        start = end + 1;
+        if (len(line) > size_t(0) && line[len(line) - size_t(1)] == '\r') {
+            line = substr(line, 0, len(line) - size_t(1));
+        }
+        if (starts_with(line, want)) { return substr(line, len(want)); }
+    }
+    return string();
+}
+
+function check_program(string label, string err) -> int {
+    int fails = 0;
+    fails += eq_s(label + ": a returned parameter", facts_of(err, "bf_wrap"),
+                  "result=[t0] stores=[]");
+    // Into the array `o` points at, what `v` points at -- and `push` may move that array's storage.
+    fails += eq_s(label + ": a store through a pointer parameter", facts_of(err, "bf_wrap_put"),
+                  "result=[] stores=[t0<t1] frees=[t0]");
+    // The field held what h's deep objects are (d0) until `s` was stored over it (t1).
+    fails += eq_s(label + ": a value stored, then read back", facts_of(err, "bf_hold_get"),
+                  "result=[d0 t1] stores=[t0<t1]");
+    fails += eq_s(label + ": recursion settles", facts_of(err, "bf_ra"),
+                  "result=[t0] stores=[]");
+    fails += eq_s(label + ": recursion settles, the other side", facts_of(err, "bf_rb"),
+                  "result=[t0] stores=[]");
+    fails += eq_s(label + ": a forward call", facts_of(err, "bf_fwd"),
+                  "result=[t0] stores=[]");
+    // Into what the elements view (t0 of an owning parameter), never the array itself (o0).
+    fails += eq_s(label + ": an element copied out of the array, not the array",
+                  facts_of(err, "bf_first"), "result=[t0] stores=[]");
+    fails += eq_s(label + ": split's result points into the string object",
+                  facts_of(err, "bf_split"), "result=[o0] stores=[]");
+    // Into the characters `s` points at; a char holds no pointer, so there is no deeper end.
+    fails += eq_s(label + ": an extern is an assumption", facts_of(err, "bf_ext"),
+                  "result=[t0?] stores=[]");
+    fails += eq_s(label + ": no pointer in the result", facts_of(err, "bf_len"),
+                  "result=[] stores=[]");
+    fails += eq_s(label + ": a literal points into nothing", facts_of(err, "bf_lit"),
+                  "result=[] stores=[]");
+    // A builtin's pointer is fresh or an opaque handle, except realloc's: the block it was given.
+    fails += eq_s(label + ": a builtin's handle points into nothing", facts_of(err, "bf_open"),
+                  "result=[] stores=[]");
+    fails += eq_s(label + ": realloc returns the block it was given", facts_of(err, "bf_grow"),
+                  "result=[t0] stores=[]");
+    // Level 3: the parameter's own object, its storage freed or moved -- by realloc deep in
+    // `push`, by the string's `+=`, by an assignment over the whole value, through a callee.
+    fails += eq_s(label + ": push may move the array's storage", facts_of(err, "bf_push"),
+                  "result=[] stores=[] frees=[t0]");
+    fails += eq_s(label + ": += may move the string's storage", facts_of(err, "bf_append"),
+                  "result=[] stores=[] frees=[t0]");
+    fails += eq_s(label + ": an assignment frees the old value's storage", facts_of(err, "bf_assign"),
+                  "result=[] stores=[] frees=[t0]");
+    fails += eq_s(label + ": a read frees nothing", facts_of(err, "bf_read"),
+                  "result=[] stores=[]");
+    fails += eq_s(label + ": through an imported callee", facts_of(err, "bf_wrap_grow"),
+                  "result=[] stores=[] frees=[t0]");
+    // An element is a part of the array's object, not the object: not tracked.
+    fails += eq_s(label + ": a change to an element is not the array's", facts_of(err, "bf_elem"),
+                  "result=[] stores=[]");
+    // A FIELD of the parameter's struct: the fact names the part.
+    fails += eq_s(label + ": a part of the parameter", facts_of(err, "bf_part"),
+                  "result=[] stores=[] frees=[t0.a]");
+    fails += eq_s(label + ": a part, through an imported callee", facts_of(err, "bf_wrap_b"),
+                  "result=[] stores=[] frees=[t0.b]");
+    // A struct copied out of the parameter's object: its string is the copy's own storage, so a
+    // struct of a string and numbers points into nothing; one holding a view still points where
+    // the view does.
+    fails += eq_s(label + ": a copied struct of a string points into nothing", facts_of(err, "bf_row"),
+                  "result=[] stores=[]");
+    fails += eq_s(label + ": a copied struct keeps its view's target", facts_of(err, "bf_view_row"),
+                  "result=[d0] stores=[]");
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(56);
+    int fails = 0;
+    string dir = scratch_dir("borrow_facts");
+    write_sources(dir);
+    string program = join(dir, "bf_main.phorm");
+    string[] args = [string("-O2"), string("--flag"), string("dump-borrow-facts=1"), program];
+
+    PhormRun cold = run_phorm(args);
+    fails += ok("the cold compile runs, and main returns 0", cold.ran && cold.exitCode == 0);
+    if (cold.exitCode != 0) { print(`cold: exit {cold.exitCode}\n{cold.err}`); }
+    fails += eq_s("the module's own facts: a returned parameter", facts_of(cold.err, "bf_keep"),
+                  "result=[t0] stores=[]");
+    fails += eq_s("the module's own facts: a store into a field", facts_of(cold.err, "bf_hold"),
+                  "result=[] stores=[t0<t1]");
+    fails += eq_s("the module's own facts: a store through a callee", facts_of(cold.err, "bf_put"),
+                  "result=[] stores=[t0<t1] frees=[t0]");
+    fails += eq_s("the module's own facts: a callee that may move the storage",
+                  facts_of(cold.err, "bf_grow_arr"), "result=[] stores=[] frees=[t0]");
+    fails += eq_s("the module's own facts: a callee that changes a part",
+                  facts_of(cold.err, "bf_grow_b"), "result=[] stores=[] frees=[t0.b]");
+    fails += eq_s("the module's own facts: a result into a part",
+                  facts_of(cold.err, "bf_first_b"), "result=[t0.b] stores=[]");
+    fails += check_program("cold", cold.err);
+
+    PhormRun warm = run_phorm(args);
+    fails += ok("the warm compile runs, and main returns 0", warm.ran && warm.exitCode == 0);
+    // An inline body travels as AST and is inferred again by its importer; bf_put is not
+    // inline, so warm its facts can only have come from the pmod.
+    fails += eq_s("the module is loaded, not compiled", facts_of(warm.err, "bf_put"), string());
+    fails += check_program("warm", warm.err);
+
+    // bf_mod is warm now: bf_first_b's part can only have come from the pmod.
+    PhormRun dangle = run_phorm([string("-O2"), join(dir, "bf_dangle.phorm")]);
+    fails += ok("a result's part survives the pmod: the dangling read is refused",
+                dangle.ran && dangle.exitCode != 0 &&
+                contains(dangle.err, string("points into the storage of `two.b`")));
+    if (dangle.exitCode == 0) { print(`dangle: exit 0\n{dangle.err}`); }
+
+    must(remove_all(dir));
+    return fails;
+}

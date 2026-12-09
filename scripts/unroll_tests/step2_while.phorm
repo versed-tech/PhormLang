@@ -1,0 +1,2 @@
+import string;
+function main() -> int { int s=0; int i=0; while (i < 20) { s = s + i; i = i + 2; } print(`r={s}`); return 0; }

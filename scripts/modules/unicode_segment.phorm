@@ -1,0 +1,16 @@
+// ============================================================================
+// unicode_segment.phorm -- the properties UAX #29 segmentation reads, from the UCD
+// ============================================================================
+//
+// Grapheme_Cluster_Break, Word_Break and Sentence_Break (auxiliary/*BreakProperty.txt),
+// Indic_Conjunct_Break (DerivedCoreProperties.txt) and Extended_Pictographic
+// (emoji/emoji-data.txt), each a two-stage codepoint -> value table checked against the
+// totals its file states, built by tools/unicode_gen (see unicode_ucd) into
+// unicode_segment_data. Programs use them through the `unicode` module's segmentation
+// functions.
+
+import std;
+import unicode_ucd;
+import unicode_segment_data;
+
+export const SegmentTables SEGMENT = segment_tables();

@@ -1,0 +1,22 @@
+import string;
+// actor_preempt_owned_selftest's leaf: a long loop in a module the actor's module imports.
+int xl_sink = 0;
+export #noinline function xl_spin(int n) -> int {
+    for (int i = 0; i < n; ++i) { xl_sink += i ^ n; }
+    return xl_sink;
+}
+// A coroutine another module's actor iterates (actor_coroutine_selftest).
+export coroutine xl_counts(int n) -> int {
+    for (int i = 0; i < n; ++i) { yield i; }
+}
+
+// A struct whose copy constructor is synthesized: its module's charging build makes no version of
+// it (synthesized members are built after the versions are made), so a stub naming it resolves to
+// it plain where the program links.
+export struct XLBox { string name; int v; }
+export function xl_box(int v) -> XLBox {
+    XLBox b;
+    b.name = "a box name long enough for the heap";
+    b.v = v;
+    return b;
+}

@@ -1,0 +1,62 @@
+// Self-test: a store to a struct's array field and a read of the same element through a
+// folded index (`stack[d-1]` reaches the alias layer as `[d*8 + 8]`, whose constant
+// offset lands on the field BEFORE the array). Bounding that read by the field the offset
+// names, an 8-byte scalar, would let DSE call the stores to stack[0] unread and delete them
+// (memory_ssa.cpp boundIndexedAccess). Every result is checked against a value computed
+// without the struct.
+import string;
+import oset;
+import testkit;
+
+struct Walker {
+    int* node;
+    size_t pos;
+    int*<20> stack;
+    size_t<20> indices;
+    size_t depth;
+}
+
+// Push one entry, then read it back through `depth - 1`, inside a loop so the read and the
+// store sit in different blocks.
+function push_pop(int* base, int rounds) -> i64 {
+    i64 s = 0;
+    for 0..rounds : r {
+        Walker w;
+        w.depth = 0;
+        w.stack[w.depth] =@ base;
+        w.indices[w.depth] = r;
+        w.depth += 1;
+        while (w.depth > 0) {
+            int* p = w.stack[w.depth - 1];
+            s += i64(*p) + i64(w.indices[w.depth - 1]);
+            w.depth -= 1;
+        }
+    }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    int v = 7;
+    for 0..3 : t {
+        int rounds = 10 + int(t) * 5;
+        i64 want = 0;
+        for 0..rounds : r { want += i64(7) + i64(r); }
+        fails += eq_u64(`push_pop({rounds})`, push_pop(&v, rounds), want);
+    }
+
+    // The realistic shape: an ordered-set walk nested in a loop.
+    oset<int> s;
+    for 0..64 : i { add(s, int((i * 23) % 64)); }
+    size_t walked = 0;
+    for 0..2 : it {
+        OSetIter<int> itr = begin(s);
+        OSetIter<int> stop = end(s);
+        while (itr != stop) {
+            walked += elem(itr);
+            advance(&itr);
+        }
+    }
+    fails += eq_u64("oset walk x2", walked, 4032);
+    return fails;
+}

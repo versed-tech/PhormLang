@@ -1,0 +1,23 @@
+// General_Category from extracted/DerivedGeneralCategory.txt and the gc lines of
+// PropertyValueAliases.txt. Run by gen_unicode_tables.phorm; see unicode_ucd.
+
+import std;
+import unicode_ucd;
+
+export function build_gc() -> GcTables {
+    GcTables t;
+    t.values = property_values("gc");
+    t.groups = property_groupings("gc");
+    u16[] vals;
+    resize(vals, CODEPOINT_LIMIT);
+    u16 unassigned = value_index(&t.values, "Cn");
+    for vals : v { v = unassigned; }
+    for ucd_rows("extracted/DerivedGeneralCategory.txt") : row {
+        u16 v = value_index(&t.values, row.fields[0]);
+        for row.lo..=row.hi : cp { vals[cp] = v; }
+    }
+    t.ranges = ranges_by_value(vals, len(t.values));
+    verify_totals("extracted/DerivedGeneralCategory.txt", &t.ranges, &t.values, 1);
+    t.lookup = two_stage(vals);
+    return t;
+}

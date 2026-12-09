@@ -1,0 +1,77 @@
+// gunion_mod.phorm -- test-support module for GENERIC UNIONS.
+//
+// Exists so `generic_union_selftest.phorm` can exercise the cross-module path:
+// a generic union declared here, specialized there, which forces the whole
+// .pmod round trip (template serialize, deserialize, specialize on the far
+// side), which an in-file test does not reach -- `genericTypeArgs` has to be
+// serialized, for one.
+//
+// A union is an ENUM WITH NO TAG, so all of this rides the enum machinery.
+
+import thin_array;   // the `heap(ThinArray<T>)` arm below
+
+// Type parameter only.
+export union<T> XU {
+    one(T),
+    pair_of(i64)
+};
+
+// Non-type parameter as well: the shape `string` uses, an inline buffer arm
+// overlaid with a heap handle arm. This is the case worth covering precisely
+// because it is the one the language's most-used type is built from.
+export union<T, size_t N> XBuf {
+    small(T<N>),
+    heap(ThinArray<T>)
+};
+
+// Wrapping a generic union in a generic struct, tag kept by hand -- which is
+// what a union is FOR, and precisely what `string` does with `stringData`.
+export struct<T, size_t N> XHolder {
+    XBuf<T, N> data;
+    u8 is_small;
+    size_t count;
+};
+
+// A union with a MANAGED arm forces its owner to declare a destructor, and that
+// is a rule rather than a wart: the union has no tag, so nothing but the owner
+// can know which arm is live, and auto-destroying either would be a guess.
+// `string` is exactly this shape -- `stringData` holds `heap(ThinArray<char>)` and
+// `destructor string` decides from its own SSO bit.
+destructor<T, size_t N> XHolder<T, N> {
+    if (this.is_small == u8(0)) {
+        destroy(&this.data.heap);
+    }
+}
+
+// A CONSTRUCTOR, not a plain factory: a zero-argument generic function cannot be
+// called, because Phorm infers type arguments from the arguments and has no
+// explicit `f<int, 8>()` call syntax. Naming it after the type routes it through
+// the constructor path, where `XHolder<int, 8>()` supplies the arguments.
+export function<T, size_t N> XHolder() -> XHolder<T, N> {
+    XHolder<T, N> h;
+    h.is_small = 1;
+    return h;
+}
+
+// Reads the inline arm. The caller is responsible for knowing that arm is live;
+// nothing here can check, because there is no tag.
+export function<T, size_t N> xholder_small_at(XHolder<T, N>* h, size_t i) -> T* {
+    return T*(&h.data.small) +@ i;
+}
+
+// ENUM twin of the exact shape above, so a module-side failure shows whether it
+// is about UNIONS or about reaching a generic aggregate's payload through a
+// generic struct field from an exported generic function.
+export enum<T, size_t N> XEBuf {
+    small(T<N>),
+    big(i64)
+};
+
+export struct<T, size_t N> XEHolder {
+    XEBuf<T, N> data;
+    size_t count;
+};
+
+export function<T, size_t N> xeholder_small_at(XEHolder<T, N>* h, size_t i) -> T* {
+    return T*(&h.data.small) +@ i;
+}

@@ -1,0 +1,20 @@
+// export_from_selftest: a module that PUBLISHES one C function with `export #from` and
+// keeps another private with a plain `#from`.
+#if (PLATFORM == "Windows")
+export #from "ucrtbase" {
+    extern function strlen(char* s) -> size_t as exfrom_strlen;
+}
+#from "ucrtbase" {
+    extern function abs(int x) -> int as _exfrom_abs;
+}
+#else
+export #from "libc.so.6" {
+    extern function strlen(char* s) -> size_t as exfrom_strlen;
+}
+#from "libc.so.6" {
+    extern function abs(int x) -> int as _exfrom_abs;
+}
+#endif
+
+// The private one is still this module's to use.
+export function exfrom_magnitude(int x) -> int { return _exfrom_abs(x); }

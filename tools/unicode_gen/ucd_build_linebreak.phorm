@@ -1,0 +1,65 @@
+// What UAX #14 line breaking reads, from LineBreak.txt, EastAsianWidth.txt,
+// extracted/DerivedGeneralCategory.txt and emoji/emoji-data.txt. Each codepoint gets its
+// Line_Break class RESOLVED per LB1 -- AI, SG, XX and SA (other than its Mn / Mc) are AL,
+// SA's Mn / Mc are CM, CJ is NS -- and the flags the rules test beside the class. Run by
+// gen_unicode_tables.phorm; see unicode_ucd and unicode_linebreak.
+
+import std;
+import unicode_ucd;
+
+export function build_linebreak() -> LineBreakTables {
+    LineBreakTables t;
+    t.values = property_values("lb");
+    u16[] cls;
+    resize(cls, CODEPOINT_LIMIT);
+    u16 xx = value_index(&t.values, "XX");
+    for cls : v { v = xx; }
+    for ucd_rows("LineBreak.txt") : row {
+        u16 v = value_index(&t.values, row.fields[0]);
+        for row.lo..=row.hi : cp { cls[cp] = v; }
+    }
+    u16[] flags;
+    resize(flags, CODEPOINT_LIMIT);
+    bool[] mark;   // gc Mn or Mc, for SA's resolution
+    resize(mark, CODEPOINT_LIMIT);
+    for ucd_rows("extracted/DerivedGeneralCategory.txt") : row {
+        string_view gc = row.fields[0];
+        for row.lo..=row.hi : cp {
+            if (gc == "Pi") { flags[cp] |= LB_PI; }
+            if (gc == "Pf") { flags[cp] |= LB_PF; }
+            if (gc == "Mn" || gc == "Mc") { mark[cp] = true; }
+        }
+    }
+    bool[] unassigned;
+    resize(unassigned, CODEPOINT_LIMIT);
+    for ucd_rows("extracted/DerivedGeneralCategory.txt") : row {
+        if (row.fields[0] != "Cn") { continue; }
+        for row.lo..=row.hi : cp { unassigned[cp] = true; }
+    }
+    for ucd_rows("emoji/emoji-data.txt") : row {
+        if (row.fields[0] != "Extended_Pictographic") { continue; }
+        for row.lo..=row.hi : cp { if (unassigned[cp]) { flags[cp] |= LB_EXTPICT_UNASSIGNED; } }
+    }
+    for ucd_rows("EastAsianWidth.txt") : row {
+        string_view ea = row.fields[0];
+        if (ea != "F" && ea != "W" && ea != "H") { continue; }
+        for row.lo..=row.hi : cp { flags[cp] |= LB_EAST_ASIAN; }
+    }
+    // LB1.
+    u16 al = value_index(&t.values, "AL");
+    u16 cm = value_index(&t.values, "CM");
+    u16 ns = value_index(&t.values, "NS");
+    u16 ai = value_index(&t.values, "AI");
+    u16 sg = value_index(&t.values, "SG");
+    u16 sa = value_index(&t.values, "SA");
+    u16 cj = value_index(&t.values, "CJ");
+    for 0..CODEPOINT_LIMIT : cp {
+        u16 v = cls[cp];
+        if (v == ai || v == sg || v == xx) { cls[cp] = al; }
+        else if (v == sa) { cls[cp] = mark[cp] ? cm : al; }
+        else if (v == cj) { cls[cp] = ns; }
+    }
+    t.cls = two_stage(cls);
+    t.flags = two_stage(flags);
+    return t;
+}

@@ -1,0 +1,72 @@
+// Byte-shuffling idioms -- bench tool input (pure module, no imports).
+//
+// Each kernel spells a byte rearrangement out as shifts, masks and ors, the way
+// portable C does, and asks whether the compiler recognises the single
+// instruction it denotes. sha1 contains a byte swap too, but buried in a hash;
+// these isolate the idiom so its row moves only when the recognizer does.
+//
+//   bswap_buffer   reverse the bytes of each u32       -- BSwapRecognize: bswap
+//   pack_bytes     four bytes -> one little-endian u32 -- shift/or: one 32-bit load
+//   unpack_bytes   one u32 -> four bytes                -- the inverse: one 32-bit store
+//
+// Every outer iteration xors the counter in, so no two passes compute the same
+// thing and the call cannot be hoisted out of the timer.
+
+// SWAP: bswap from shifts and masks.
+export function bswap_buffer(u32* dst, u32* src, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        u32 k = t;
+        int i = 0;
+        while (i < n) {
+            u32 v = src[i] ^ k;
+            dst[i] = (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24);
+            ++i;
+        }
+        acc += dst[t % n];
+        ++t;
+    }
+    return acc;
+}
+
+// PACK: bytes 4i..4i+3 assembled little-endian, which is exactly a u32 load.
+export function pack_bytes(u32* dst, u8* src, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        u32 k = t;
+        int i = 0;
+        while (i < n) {
+            u8* p = src +@ (i * 4);
+            u32 v = u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24);
+            dst[i] = v ^ k;
+            ++i;
+        }
+        acc += dst[t % n];
+        ++t;
+    }
+    return acc;
+}
+
+// UNPACK: a u32 split little-endian into bytes 4i..4i+3, which is exactly a u32 store.
+export function unpack_bytes(u8* dst, u32* src, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        u32 k = t;
+        int i = 0;
+        while (i < n) {
+            u32 v = src[i] ^ k;
+            u8* p = dst +@ (i * 4);
+            p[0] = u8(v);
+            p[1] = u8(v >> 8);
+            p[2] = u8(v >> 16);
+            p[3] = u8(v >> 24);
+            ++i;
+        }
+        acc += dst[t % (n * 4)];
+        ++t;
+    }
+    return acc;
+}

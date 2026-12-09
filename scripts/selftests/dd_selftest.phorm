@@ -1,0 +1,72 @@
+// Self-test: dd (double-double). The error-free transformations are exact; exp, exp2 and
+// log agree with mpmath's (math_ref.phorm, tools/gen_math_ref.py) to 2^-104 relative, two
+// bits short of the format's ~106, and cos to 2^-104 absolutely; division and ldexp round-trip.
+
+import string;
+import math;
+import dd;
+import math_ref;
+import testkit;
+
+// |got - want| / |want| as a double, want given as its (hi, lo) bits.
+function rel_err(dd got, u64 hi, u64 lo) -> double {
+    const dd want = dd(bit_cast<double>(hi), bit_cast<double>(lo));
+    const dd d = got - want;
+    return fabs(to_double(d)) / fabs(to_double(want));
+}
+
+// The largest relative error of `f` over rows of (input bits, hi bits, lo bits).
+function worst(function_ptr(dd) -> dd f, const u64* ref, i64 rows) -> double {
+    double w = 0.0;
+    for 0..rows : i {
+        const double e = rel_err(f(dd(bit_cast<double>(ref[3 * i]))), ref[3 * i + 1], ref[3 * i + 2]);
+        if (e > w) { w = e; }
+    }
+    return w;
+}
+
+#noinline function f_exp(dd x) -> dd { return exp(x); }
+#noinline function f_exp2(dd x) -> dd { return exp2(x); }
+#noinline function f_log(dd x) -> dd { return log(x); }
+#noinline function f_cos(dd x) -> dd { return cos(x); }
+
+// The largest ABSOLUTE error of `f` over the rows: cos's reduction rounds relative to |x|, so
+// near a zero of cos the relative error measures the reduction, not the series.
+function worst_abs(function_ptr(dd) -> dd f, const u64* ref, i64 rows) -> double {
+    double w = 0.0;
+    for 0..rows : i {
+        const dd want = dd(bit_cast<double>(ref[3 * i + 1]), bit_cast<double>(ref[3 * i + 2]));
+        const double e = fabs(to_double(f(dd(bit_cast<double>(ref[3 * i]))) - want));
+        if (e > w) { w = e; }
+    }
+    return w;
+}
+
+function main() -> int {
+    int f = 0;
+    const double bound = 4.930380657631324e-32;   // 2^-104
+
+    const dd s = two_sum(1.0, 1.0e-20);
+    f += ok("two_sum keeps what a double sum rounds away", s.hi == 1.0 && s.lo == 1.0e-20);
+    // (1 + 2^-30)^2 = 1 + 2^-29 + 2^-60: the double product drops the 2^-60, two_prod keeps it.
+    const double e30 = 9.313225746154785e-10;   // 2^-30
+    const dd p = two_prod(1.0 + e30, 1.0 + e30);
+    f += ok("two_prod is exact", p.hi == 1.0 + 2.0 * e30 && p.lo == e30 * e30);
+
+    const dd third = dd(1.0) / dd(3.0);
+    f += ok("division: (1 / 3) * 3 is 1 to dd precision", fabs(to_double(third * 3.0 - dd(1.0))) < 1.0e-31);
+    // Scaled down and back, each part exact: the round trip is the value, both halves.
+    f += ok("ldexp scales exactly", ldexp(ldexp(third, -900), 900) == third && ldexp(ldexp(third, 1000), -1000) == third);
+
+    const double we = worst(f_exp, &DD_EXP_REF[0], DD_EXP_REF_ROWS);
+    const double w2 = worst(f_exp2, &DD_EXP2_REF[0], DD_EXP2_REF_ROWS);
+    const double wl = worst(f_log, &DD_LOG_REF[0], DD_LOG_REF_ROWS);
+    print(`  dd exp {we}, exp2 {w2}, log {wl} (max relative error; bound {bound})`);
+    f += ok("dd exp within 2^-104", we <= bound);
+    f += ok("dd exp2 within 2^-104", w2 <= bound);
+    f += ok("dd log within 2^-104", wl <= bound);
+    const double wc = worst_abs(f_cos, &DD_COS_REF[0], DD_COS_REF_ROWS);
+    print(`  dd cos {wc} (max absolute error over [-2 pi, 2 pi]; bound {bound})`);
+    f += ok("dd cos within 2^-104 absolutely", wc <= bound);
+    return f;
+}

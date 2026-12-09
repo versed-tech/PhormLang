@@ -1,0 +1,637 @@
+// ws_client.phorm — client-side WebSocket: TCP (or TLS) connect →
+// HTTP/1.1 upgrade → masked frame send + unmasked frame recv loop →
+// graceful Close. Layered on websocket.phorm (shared protocol
+// primitives, direction-aware parser, mask-aware builder) and on
+// tls.phorm for `wss://`.
+//
+// Quickstart:
+//
+//     WsClient c = WsClient();             // caller owns the handle; constructed, not
+//                                          // `WsClient c;` (that only zero-fills it: its parser
+//                                          // left in server mode, its key generator unseeded)
+//     WsClientConfig cfg;
+//     cfg.pmd_enabled = true;
+//     cfg.use_tls      = false;            // true → wss://
+//     WsClientResult res = ws_client_connect(&c, "127.0.0.1", 9001,
+//                                            "/runCase?case=1&agent=phorm",
+//                                            cfg);
+//     if (res.tag == WsClientResult::error) { print(res.error); return -1; }
+//
+//     // Echo loop — receive a message, send the same payload back.
+//     bool done = false;
+//     while (!done) {
+//         WsEvent ev = ws_client_recv(&c);
+//         switch (ev.tag) {
+//         case WsEvent::Text:
+//             ws_client_send_text(&c, ev.Text);
+//         case WsEvent::Binary:
+//             ws_client_send_binary(&c, ev.Binary);
+//         case WsEvent::Close:
+//             ws_client_close(&c, ev.Close.code, "");
+//             done = true;
+//         case WsEvent::Disconnected:
+//             ws_client_close(&c, 1000, "");
+//             done = true;
+//         case WsEvent::Error:
+//             ws_client_close(&c, 1002, "");
+//             done = true;
+//         }
+//     }
+//     // c's destructor tears down the transport at scope exit if
+//     // ws_client_close wasn't called.
+//
+// ws_client_connect takes the WsClient by pointer (out-param) rather
+// than returning it: a WsClient may own a TlsConnection, which is
+// move-only (no copy ctor), so returning a WsClient by value would
+// either fail to compile or leave the returned copy aliasing an
+// SSL handle that the consumed local's cleanup frees. The handle
+// stays put on the caller's stack; we mutate it in place.
+
+import string;
+import io;
+import array;
+import unicode_utf8;
+import http_proto;
+import pmd;
+import rng;
+import encoding;
+import tls;
+import http_transport;
+import websocket;
+
+// =============================================================================
+// Types
+// =============================================================================
+
+// Per-connection state. Owns the transport (a raw TCP socket when
+// `use_tls` is false, otherwise a TlsConnection holding the SSL handle
+// + the underlying socket) and the WsParser. `rng` is the source of
+// per-frame random masks (RFC 6455 §5.3 requires masks to be
+// unpredictable to the server). `pmd_active` is true iff the server's
+// 101 response confirmed `permessage-deflate`.
+//
+// The handle is never copied — ws_client_connect mutates it in place
+// via an out-param — so there's no copy ctor. The destructor tears the
+// transport down (close the socket / let TlsConnection's field-
+// recursive cleanup free the SSL context) when it goes out of scope,
+// unless ws_client_close already did it.
+export struct WsClient {
+    // The byte pipe, TLS or plain: `http_transport`'s, shared with the
+    // streaming HTTP client rather than kept as a second copy here.
+    Transport tp;
+    WsParser parser;
+    Rng rng;
+    bool pmd_active;
+    // The LZ77 window (in bits, 8..15) the send-side deflater must use,
+    // set from a `client_max_window_bits=N` parameter in the server's
+    // 101 response (RFC 7692 §7.1.2.2). 15 = the default 32 KiB window
+    // when the server didn't constrain it.
+    int deflate_window_bits;
+    bool closed;
+    // RFC 6455 §5.5.2 ping/pong liveness, ticked from ws_client_recv's
+    // timed read (no background thread). Disabled by default unless the
+    // WsClientConfig says otherwise; never active on the TLS transport
+    // (tls_read has no timed variant).
+    WsKeepalive ka;
+};
+
+function WsClient() -> WsClient {
+    WsClient result;
+    // Under zero-init, sock/use_tls/closed/pmd_active default to 0/false.
+    // TlsConnection is move-only — leave it zero-init (its destructor
+    // null-checks).
+    // Construct a fresh WsParser (its ctor sets the 32 MiB frame/message
+    // caps), flipped to client mode. Writing client_mode = true alone
+    // would leave max_frame_bytes etc. zeroed → recv path would reject
+    // the first tiny frame as "1009 message too big".
+    result.parser = WsParser();
+    result.parser.client_mode = true;
+    result.deflate_window_bits = 15;
+    // Keepalive starts disabled; ws_client_connect arms it from the
+    // WsClientConfig once the upgrade succeeds.
+    result.ka = WsKeepalive();
+    // Seed from a free-running cycle counter — autobahn is local-only
+    // so we don't need cryptographic-grade randomness; just per-process
+    // variation so two clients in the same binary don't collide.
+    seed(&result.rng, timer_start());
+    return result;
+}
+
+destructor WsClient {
+    if (!this.closed) {
+        transport_teardown(&this.tp);
+        this.closed = true;
+    }
+    // TlsConnection's ctx/cred sub-fields free the SSL context via
+    // field-recursive cleanup after this body returns.
+}
+
+// Client connect config. `pmd_enabled` advertises `permessage-deflate`
+// in the upgrade request (the server may decline). `use_tls` selects
+// wss:// — the connect goes through tls.phorm's tls_connect and every
+// read/write through tls_read/tls_write. `idle_ping_ms`/`pong_timeout_ms`
+// set the keepalive cadence (RFC 6455 §5.5.2): every `idle_ping_ms` of
+// read-silence ws_client_recv Pings the server, and fails the connection
+// if no Pong arrives within `pong_timeout_ms`. `idle_ping_ms == 0`
+// disables keepalive; it's also inactive on the TLS transport (no timed
+// read). Defaults match ws_server (30 s ping / 10 s pong watchdog) —
+// since the timers only count *read-idle* time, an active transfer never
+// triggers a spurious ping.
+export struct WsClientConfig {
+    bool pmd_enabled;
+    bool use_tls;
+    int  idle_ping_ms;
+    int  pong_timeout_ms;
+    // More request headers for the upgrade, each "Name: value" without its CRLF (an
+    // `Authorization: Bearer KEY` a server authenticates by: a key belongs in a header, not in the
+    // path's query, which proxies and logs keep).
+    string[] headers;
+};
+
+function WsClientConfig() -> WsClientConfig {
+    WsClientConfig result;
+    result.idle_ping_ms = 30000;
+    result.pong_timeout_ms = 10000;
+    return result;
+}
+
+// Override the keepalive cadence before connecting (idle_ping_ms == 0
+// disables it). Symmetry with ws_server's ws_set_keepalive.
+export function ws_client_set_keepalive(WsClientConfig* c, int idle_ping_ms, int pong_timeout_ms) -> void {
+    c.idle_ping_ms = idle_ping_ms;
+    c.pong_timeout_ms = pong_timeout_ms;
+}
+
+// ws_client_connect outcome. `ok` = the WsClient out-param is now a
+// live connection. `error` = TCP/TLS failure, malformed 101 response,
+// accept-key mismatch, or the server rejected the upgrade — the
+// WsClient is left in its constructed-but-unconnected state and need
+// not be ws_client_close'd.
+export enum WsClientResult {
+    ok,
+    error(string),
+};
+
+// ws_client_recv returns a WsEvent (defined in websocket.phorm, shared
+// with the server's on_event callback). Text/Binary carry the full
+// reassembled (and PMD-inflated, if compressed) message. Close carries
+// the peer's close code + reason (or 1005/"" if the peer sent an empty
+// close) and means the connection is already torn down. Disconnected =
+// transport EOF without a Close frame. Error = local protocol-validation
+// failure (we've already sent the reciprocal Close and torn down).
+
+// =============================================================================
+// Transport abstraction — plain TCP vs TLS
+// =============================================================================
+
+// The transport is `http_transport`'s: `transport_tx` / `transport_rx` /
+// `RxOutcome` / `transport_teardown` over `c.tp`, shared with the streaming
+// HTTP client, which needs exactly the same four things. Frames are u8[] end
+// to end; the upgrade-request string converts at the one call site that has one.
+
+// =============================================================================
+// Handshake — HTTP/1.1 GET → 101 Switching Protocols
+// =============================================================================
+
+// 16 random bytes, base64-encoded — RFC 6455 §4.1 / §11.3.1.
+function _ws_client_gen_key(Rng* rng) -> string {
+    string raw;
+    size_t k = 0;
+    while (k < 16) {
+        u64 n = next(rng);
+        // Take low byte; rng.next is a u64 so we get 8 fresh bits.
+        push_back(&raw, char(u8(n & 0xFF)));
+        ++k;
+    }
+    return base64_encode(raw);
+}
+
+// Build the GET-with-Upgrade request. Sec-WebSocket-Version=13 is
+// fixed (RFC 6455 §4.1). Extensions header is added iff PMD is
+// requested; `headers` (WsClientConfig's) follow, each on its own line.
+export function ws_client_upgrade_request(const string host, int port, const string path,
+                                          const string key, bool pmd_enabled, const string[] headers) -> string {
+    string req;
+    append(&req, "GET ");
+    append(&req, path);
+    append(&req, " HTTP/1.1\r\n");
+    append(&req, "Host: ");
+    append(&req, host);
+    append(&req, ":");
+    append(&req, to_string(port));
+    append(&req, "\r\n");
+    append(&req, "Upgrade: websocket\r\n");
+    append(&req, "Connection: Upgrade\r\n");
+    append(&req, "Sec-WebSocket-Key: ");
+    append(&req, key);
+    append(&req, "\r\n");
+    append(&req, "Sec-WebSocket-Version: 13\r\n");
+    if (pmd_enabled) {
+        // Offer the union of the useful PMD knobs:
+        //   client_no_context_takeover  — we reset our deflater per
+        //       message (pmd_deflate is one-shot), so signalling this
+        //       costs nothing and satisfies servers that require it.
+        //   client_max_window_bits      — bare (no value): "tell me
+        //       the window to use, 8..15". Lets the server pick a
+        //       smaller window (RFC 7692 §7.1.2.2); we honour the
+        //       returned `client_max_window_bits=N` in pmd_deflate_w.
+        //   server_no_context_takeover  — ask the server to reset its
+        //       deflater per message so our stateless one-shot inflate
+        //       is always sufficient.
+        append(&req, "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; client_max_window_bits; server_no_context_takeover\r\n");
+    }
+    for headers : h {
+        // A header carrying its own line break would smuggle a second one in: refused.
+        if (contains(*h, "\r") || contains(*h, "\n")) { panic("ws_client: a request header holds a line break"); }
+        append(&req, *h);
+        append(&req, "\r\n");
+    }
+    append(&req, "\r\n");
+    return req;
+}
+
+// `read_until_headers_end` and `header_from_block` are `http_transport`'s too.
+// The header read goes with the transport: stopping at the terminator WITHOUT discarding what was read past
+// it is the property both a WebSocket upgrade and a streaming HTTP response
+// depend on, and it cannot be written without knowing how the pipe reads.
+
+// Connect, perform the upgrade, and leave `c` as a live connection on
+// success. On any failure `c` is left constructed-but-not-connected
+// (no ws_client_close needed) and an error string is returned.
+export function ws_client_connect(WsClient* c, const string host, int port, const string path,
+                                  WsClientConfig cfg) -> WsClientResult {
+    TransportResult<bool> tc = transport_connect(&c.tp, host, port, cfg.use_tls);
+    if (tc.tag == TransportResult<bool>::error) {
+        return WsClientResult::error(tc.error);
+    }
+
+    string key = _ws_client_gen_key(&c.rng);
+    string req = ws_client_upgrade_request(host, port, path, key, cfg.pmd_enabled, cfg.headers);
+    if (!transport_tx(&c.tp, Array<u8>(data(req), len(req)))) {
+        transport_teardown(&c.tp);
+        c.closed = true;
+        return WsClientResult::error("failed to send upgrade request");
+    }
+
+    string resp = read_until_headers_end(&c.tp, 64 * 1024);
+    if (len(resp) == 0) {
+        transport_teardown(&c.tp);
+        c.closed = true;
+        return WsClientResult::error("server closed before sending response");
+    }
+
+    // Split at the header-terminating \r\n\r\n. Anything after may be
+    // part of the first frame (server pipelined data alongside the 101).
+    size_t hdr_end = find(resp, string("\r\n\r\n"));
+    if (hdr_end == NPOS) {
+        transport_teardown(&c.tp);
+        c.closed = true;
+        return WsClientResult::error("malformed response (no header terminator)");
+    }
+    string headers = substr(resp, 0, hdr_end);
+    string trailing = substr(resp, hdr_end + 4, len(resp) - hdr_end - 4);
+
+    // Status line is the first \r\n-terminated record.
+    size_t status_eol = find(headers, string("\r\n"));
+    string status_line = status_eol == NPOS
+        ? headers
+        : substr(headers, 0, status_eol);
+    if (find(status_line, "101") == NPOS) {
+        transport_teardown(&c.tp);
+        c.closed = true;
+        return WsClientResult::error(`upgrade rejected: {status_line}`);
+    }
+
+    // Verify Sec-WebSocket-Accept = base64(SHA1(key + GUID)).
+    string expected = compute_accept_key(key);
+    string got = header_from_block(headers,"Sec-WebSocket-Accept");
+    if (got != expected) {
+        transport_teardown(&c.tp);
+        c.closed = true;
+        return WsClientResult::error(`accept-key mismatch: got '{got}', expected '{expected}'`);
+    }
+
+    // Detect PMD activation from the response Extensions header, and
+    // pick up any `client_max_window_bits=N` the server set — we MUST
+    // then deflate with an ≤N-bit window or the server's inflate fails.
+    string ext = header_from_block(headers,"Sec-WebSocket-Extensions");
+    if (cfg.pmd_enabled && find(ext, "permessage-deflate") != NPOS) {
+        c.pmd_active = true;
+        c.parser.pmd_active = true;
+        string mwb_key = "client_max_window_bits=";
+        size_t mwb = find(ext, mwb_key);
+        if (mwb != NPOS) {
+            size_t vstart = mwb + len(mwb_key);
+            int v = 0;
+            size_t k = vstart;
+            while (k < len(ext)) {
+                u8 ch = charAt(ext, k);
+                if (ch < u8('0') || ch > u8('9')) { break; }
+                v = v * 10 + int(ch - u8('0'));
+                ++k;
+            }
+            if (v >= 8 && v <= 15) { c.deflate_window_bits = v; }
+        }
+    }
+
+    // Feed any trailing bytes (frames the server piggy-backed onto the
+    // 101) into the parser so the first recv sees them.
+    if (len(trailing) > 0) {
+        append(&c.parser.buf, trailing);
+    }
+
+    // Arm keepalive — but only on the plain transport (the TLS path's
+    // tls_read can't take a deadline, so ws_keepalive_next stays inert
+    // there because ws_client_recv never asks for it on a TLS socket).
+    ws_keepalive_arm(&c.ka, c.tp.use_tls ? 0 : cfg.idle_ping_ms, cfg.pong_timeout_ms);
+
+    return WsClientResult::ok();
+}
+
+// =============================================================================
+// Send
+// =============================================================================
+
+// Per-frame random mask. RFC 6455 §5.3: mask MUST be unpredictable;
+// 0 is a degenerate value (no XOR happens) so re-roll if the rng
+// happens to land on it.
+function _ws_client_mask(Rng* rng) -> u32 {
+    u64 v = next(rng);
+    u32 m = u32(v) | (u32(v >> 32));
+    if (m == 0) { m = 0x11111111; }
+    return m;
+}
+
+// Abort the connection with a Close carrying `code` (RFC 6455 §7.4 /
+// §5.5.1): send the Close frame, tear the transport down, mark the
+// client closed, and surface the failure to the caller as
+// WsEvent::Error(msg). Mirrors the server-side close path so the peer
+// (and Autobahn) sees the spec-mandated status code — 1002 for protocol
+// violations, 1007 for invalid payload data (bad UTF-8, bad compressed
+// data) — instead of whatever blanket code the caller would otherwise
+// pick. Idempotent against a later ws_client_close().
+function _ws_client_fail(WsClient* c, u16 code, string msg) -> WsEvent {
+    if (!c.closed) {
+        u32 m = _ws_client_mask(&c.rng);
+        transport_tx(&c.tp, ws_build_close(code, "", m));
+        transport_teardown(&c.tp);
+        c.closed = true;
+    }
+    return WsEvent::Error(msg);
+}
+
+export function ws_client_send_text(WsClient* c, const string msg) -> bool {
+    // Text is a string at the API edge; the wire wants its UTF-8 bytes.
+    return _ws_client_send_data(c, 0x1, string_to_bytes(msg));
+}
+
+export function ws_client_send_binary(WsClient* c, u8[] msg) -> bool {
+    return _ws_client_send_data(c, 0x2, msg);
+}
+
+function _ws_client_send_data(WsClient* c, u8 opcode, u8[] payload) -> bool {
+    if (c.closed) { return false; }
+    u32 mask = _ws_client_mask(&c.rng);
+    if (c.pmd_active) {
+        auto deflated = pmd_deflate_w(payload, c.deflate_window_bits);
+        if (deflated.tag == PmdResult<u8[]>::ok) {
+            return transport_tx(&c.tp, ws_build_frame_ex(opcode, deflated.ok, true, mask));
+        }
+        // deflate failed — fall through and send uncompressed.
+    }
+    return transport_tx(&c.tp, ws_build_frame_ex(opcode, payload, false, mask));
+}
+
+// =============================================================================
+// Recv
+// =============================================================================
+//
+// Drives the parser to one Text/Binary message (reassembling fragments
+// and inflating compressed payloads) or to a control event. Auto-pongs
+// inbound Pings transparently. Handles the close handshake itself —
+// validates the peer's Close (RFC 6455 §5.5.1 / §7.4), sends the
+// reciprocal Close (1002 for malformed/invalid code, 1007 for bad-UTF-8
+// reason, the peer's code otherwise), and tears down — and on a parse
+// violation sends Close with the violation code, then tears down.
+
+export function ws_client_recv(WsClient* c) -> WsEvent {
+    bool timed_out = false;
+    return _ws_client_recv(c, 0, &timed_out);
+}
+
+// As ws_client_recv, but waiting at most `timeout_ms` for the next event: none when nothing
+// complete arrived in time. The connection stays open and a partly received message is kept, so
+// the next call carries on where this one stopped. The plain transport only: a TLS read takes no
+// deadline (http_transport's RxOutcome), so over wss:// this waits as ws_client_recv does.
+export function ws_client_recv_within(WsClient* c, int timeout_ms) -> Optional<WsEvent> {
+    bool timed_out = false;
+    WsEvent ev = _ws_client_recv(c, timeout_ms > 0 ? timeout_ms : 1, &timed_out);
+    if (timed_out) {
+        Optional<WsEvent> none;
+        return none;
+    }
+    return Optional<WsEvent>::value(ev);
+}
+
+// The receive loop, with a caller's limit of `timeout_ms` (0 = none). Out of time, it sets
+// `*timed_out` and returns Disconnected, which neither public caller passes on.
+function _ws_client_recv(WsClient* c, int timeout_ms, bool* timed_out) -> WsEvent {
+    u64 t0 = timer_start();
+    while (true) {
+        // First, try to consume any already-buffered bytes. If we
+        // pipelined frames onto the 101 (or got multiple in one read)
+        // this returns immediately without a new transport call.
+        bool need_more = false;
+        while (!need_more) {
+            ParseResult pr = ws_try_parse_frame(&c.parser);
+            if (pr.tag == ParseResult::Need) {
+                need_more = true;
+            } else if (pr.tag == ParseResult::Violation) {
+                // Parser flagged a framing/UTF-8 violation — reply with the
+                // exact code it computed (1002, 1007, 1009, …) and tear down.
+                u16 vcode = pr.Violation.code;
+                return _ws_client_fail(c, vcode, `protocol violation {vcode}: {pr.Violation.why}`);
+            } else {
+                u8 op = pr.Frame.opcode;
+                if (op == 0x9) {
+                    // Ping — auto-Pong (server expects this transparently).
+                    u32 m = _ws_client_mask(&c.rng);
+                    transport_tx(&c.tp, ws_build_frame(0xA, pr.Frame.payload, m));
+                    // Loop back to look for the next frame.
+                } else if (op == 0xA) {
+                    // Pong — the keepalive watchdog was already cleared by
+                    // ws_keepalive_on_rx when these bytes arrived (any
+                    // inbound frame is proof-of-life). Surface it for the
+                    // rare caller that wants it.
+                    return WsEvent::Pong(pr.Frame.payload);
+                } else if (op == 0x8) {
+                    // Close — validate the peer's payload per RFC 6455
+                    // §5.5.1 / §7.4, send the appropriate reciprocal
+                    // Close, then tear down. The WsCloseInfo we return
+                    // reflects the validated code (1002 for a
+                    // malformed/invalid-code Close, 1007 for a bad-UTF-8
+                    // reason, the peer's code otherwise); the caller
+                    // treats Close as "we're done".
+                    size_t plen = len(pr.Frame.payload);
+                    WsCloseInfo info = WsCloseInfo();        // info.code defaults to 1005
+                    bool empty_reply = false;
+                    u16 reply_code = 1000;
+                    if (plen == 0) {
+                        empty_reply = true;  // no code on the wire → reply empty
+                    } else if (plen == 1) {
+                        reply_code = 1002;  // 1-byte payload is malformed
+                        info.code = 1002;
+                    } else {
+                        u8 cb0 = pr.Frame.payload[0];
+                        u8 cb1 = pr.Frame.payload[1];
+                        // Mirrors ws_server's close-code decode exactly; see the
+                        // note there. `u16(cb0)` is load-bearing (a shift count
+                        // is range-checked against the left operand's width), and
+                        // the outer u16 is the real narrowing.
+                        u16 code = u16((u16(cb0) << 8) | cb1);
+                        if (!ws_valid_close_code(code)) {
+                            reply_code = 1002;
+                            info.code = 1002;
+                        } else if (plen > 2) {
+                            string reason = string(char*(begin(pr.Frame.payload)) +@ 2,
+                                                   plen - 2);
+                            if (!utf8_valid(reason)) {
+                                reply_code = 1007;
+                                info.code = 1007;
+                            } else {
+                                reply_code = code;
+                                info.code = code;
+                                info.reason = reason;
+                            }
+                        } else {
+                            reply_code = code;
+                            info.code = code;
+                        }
+                    }
+                    u32 m = _ws_client_mask(&c.rng);
+                    u8[] out = empty_reply
+                        ? ws_build_frame(0x8, Array<u8>(), m)
+                        : ws_build_close(reply_code, "", m);
+                    transport_tx(&c.tp, out);
+                    transport_teardown(&c.tp);
+                    c.closed = true;
+                    return WsEvent::Close(info);
+                } else if (op == 0x1 || op == 0x2 || op == 0x0) {
+                    // Data frame; reassemble into a u8[].
+                    bool is_continuation = (op == 0x0);
+                    if (is_continuation && !c.parser.in_message) {
+                        return _ws_client_fail(c, 1002, "continuation without active message");
+                    }
+                    if (!is_continuation && c.parser.in_message) {
+                        return _ws_client_fail(c, 1002, "new message mid-fragmentation");
+                    }
+                    if (!is_continuation) {
+                        c.parser.message_opcode = op;
+                        c.parser.message_payload = Array<u8>();
+                        c.parser.in_message = true;
+                    }
+                    append(c.parser.message_payload, begin(pr.Frame.payload), len(pr.Frame.payload));
+                    if (pr.Frame.fin) {
+                        u8 mop = c.parser.message_opcode;
+                        // PMD inflate if this message had RSV1 set; the
+                        // assembled bytes are then the inflated payload.
+                        if (c.parser.cur_message_compressed) {
+                            auto inflated = pmd_inflate(c.parser.message_payload);
+                            if (inflated.tag == PmdResult<u8[]>::error) {
+                                return _ws_client_fail(c, 1007, `inflate failed: {inflated.error}`);
+                            }
+                            c.parser.message_payload = inflated.ok;
+                            c.parser.utf8.state = 0;
+                        }
+                        // Text validity: for compressed messages the
+                        // streaming validator never ran (deflate != UTF-8)
+                        // so re-check end-to-end; for uncompressed, a
+                        // non-zero DFA state at FIN = truncated multibyte.
+                        bool text_bad = false;
+                        if (mop == 0x1) {
+                            if (c.parser.cur_message_compressed) {
+                                text_bad = !utf8_valid(begin(c.parser.message_payload),
+                                                       len(c.parser.message_payload));
+                            } else {
+                                text_bad = (c.parser.utf8.state != 0);
+                            }
+                        }
+                        if (text_bad) {
+                            return _ws_client_fail(c, 1007, "truncated utf8");
+                        }
+                        // Snapshot the assembled bytes, reset parser state,
+                        // then produce the event — Text → string, Binary →
+                        // u8[]. (The snapshot copy is the spot a future
+                        // move-into-variant optimization would reclaim.)
+                        u8[] msg = c.parser.message_payload;
+                        c.parser.in_message = false;
+                        c.parser.message_payload = Array<u8>();
+                        c.parser.utf8.state = 0;
+                        c.parser.cur_message_compressed = false;
+                        if (mop == 0x1) {
+                            return WsEvent::Text(string(begin(msg), len(msg)));
+                        }
+                        return WsEvent::Binary(msg);
+                    }
+                    // FIN=0: more fragments expected; loop back into
+                    // the parser to pick up the next.
+                }
+            }
+        }
+
+        // Need more bytes from the transport. With keepalive armed, the
+        // read is bounded by the current deadline (idle-ping interval, or
+        // the pong watchdog if a Ping is outstanding); on expiry we send
+        // a Ping, or — if a Ping is already unanswered — fail the
+        // connection (RFC 6455 §5.5.2). With keepalive off (incl. the
+        // TLS transport) ws_keepalive_next returns 0 → a plain blocking
+        // read.
+        int rx_tmo_ms = ws_keepalive_next(&c.ka);
+        if (rx_tmo_ms == -2) {
+            return _ws_client_fail(c, 1002, "keepalive: pong timeout");
+        }
+        if (rx_tmo_ms == -1) {
+            u32 m = _ws_client_mask(&c.rng);
+            transport_tx(&c.tp, ws_build_frame(0x9, Array<u8>(), m));
+            ws_keepalive_pinged(&c.ka);
+            continue;   // recompute the deadline (now the pong watchdog) and read
+        }
+        // The caller's limit, where it comes before the keepalive's next deadline.
+        if (timeout_ms > 0) {
+            const i64 left = i64(timeout_ms) - i64(timer_elapsed_ms(t0));
+            if (left <= 0) {
+                *timed_out = true;
+                return WsEvent::Disconnected();
+            }
+            if (rx_tmo_ms == 0 || left < i64(rx_tmo_ms)) { rx_tmo_ms = int(left); }
+        }
+        auto rx = transport_rx(&c.tp, rx_tmo_ms);
+        if (rx.tag == RxOutcome::timeout) {
+            continue;   // deadline hit with no data — loop back to ping / fail / the caller's limit
+        }
+        if (rx.tag == RxOutcome::closed) {
+            return WsEvent::Disconnected();
+        }
+        ws_keepalive_on_rx(&c.ka);
+        append(&c.parser.buf, rx.bytes);
+    }
+    // unreachable
+    return WsEvent::Disconnected();
+}
+
+// =============================================================================
+// Close
+// =============================================================================
+
+// Send a Close frame and tear down the transport. Idempotent — once
+// closed, repeat calls are no-ops. Doesn't wait for the peer's
+// reciprocal Close (the caller's recv loop should be drained or about
+// to be torn down anyway). The WsClient's destructor calls this path's
+// teardown half if it wasn't already done.
+export function ws_client_close(WsClient* c, u16 code, string reason) -> void {
+    if (c.closed) { return; }
+    u32 mask = _ws_client_mask(&c.rng);
+    transport_tx(&c.tp, ws_build_close(code, reason, mask));
+    transport_teardown(&c.tp);
+    c.closed = true;
+}

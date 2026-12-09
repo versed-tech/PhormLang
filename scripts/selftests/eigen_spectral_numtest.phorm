@@ -1,0 +1,346 @@
+// eigen_spectral_numtest.phorm -- the symmetric tridiagonal eigensolver, power iteration and
+// Lanczos against references that need no outside library. The dense-eigensolver
+// comparison (LAPACKE_dsyev / dstev) is bench/blas/eigen_check.phorm.
+//
+//   * ?steqr on the tridiagonal with 2 on the diagonal and -1 beside it, whose eigenvalues are
+//     2 - 2 cos(k pi / (n + 1)), and on Wilkinson's W21+ (close pairs); with Identity the
+//     eigenvectors are orthonormal and T z = lambda z; Vectors applies a given Q;
+//   * operators A = Q diag(lambda) Q^T with the spectrum planted, applied through dgemv:
+//     power iteration finds the dominant eigenvalue (positive and negative ones);
+//     Lanczos's extreme Ritz values converge to the extreme eigenvalues, each bound is the true
+//     residual ||A x - theta x||, and an operator with three distinct eigenvalues stops at three
+//     steps (an invariant Krylov space);
+//   * ?syev on planted A (a repeated eigenvalue, negative ones), both layouts and triangles,
+//     the other triangle junk: the values against the spectrum, A v = w v, V orthonormal, the
+//     values-only call agreeing; f32; tiny and huge A (DSYEV's scaling);
+//   * the argument positions.
+import std;
+import rng;
+import blas;
+import linop;
+import eigen;
+import blas_testkit;   // absd, position_of, DenseSym
+import testkit;
+
+function maxd(double a, double b) -> double { return a > b ? a : b; }
+const double PI = 3.14159265358979323846;
+
+// ---- steqr ---------------------------------------------------------------------
+
+function steqr_cases() -> int {
+    int f = 0;
+    i64[] ns = [1, 2, 3, 10, 57];
+    for 0..len(ns) : c { f += second_difference(ns[c]); }
+    f += wilkinson21();
+    return f;
+}
+
+function second_difference(i64 n) -> int {
+    double[] d;
+    double[] e;
+    for 0..n : i { push(d, 2.0); }
+    for 0..n : i { push(e, -1.0); }
+    double[] z;
+    for 0..n * n : i { push(z, 0.0); }
+    double[] w;
+    for 0..steqr_work_size(CompZ::Identity, n) : i { push(w, 0.0); }
+    BlasResult r = dsteqr(Layout::ColMajor, CompZ::Identity, n, &d[0], &e[0], &z[0], n, &w[0], i64(len(w)));
+    int f = ok(`steqr n={n} ok`, r.tag == BlasResult::ok);
+    double worst = 0.0;
+    for 0..n : k {
+        const double want = 2.0 - 2.0 * cos(double(k + 1) * PI / double(n + 1));   // ascending in k
+        worst = maxd(worst, absd(d[k] - want));
+    }
+    f += ok(`steqr n={n} values ascending, within 4 n eps`, worst <= 4.0 * double(n) * 2.3e-16 * 4.0);
+    // T z_k = d_k z_k and Z^T Z = I
+    double res = 0.0;
+    double orth = 0.0;
+    for 0..n : k {
+        for 0..n : i {
+            double tz = 2.0 * z[k * n + i];
+            if (i > 0) { tz -= z[k * n + i - 1]; }
+            if (i + 1 < n) { tz -= z[k * n + i + 1]; }
+            res = maxd(res, absd(tz - d[k] * z[k * n + i]));
+        }
+        for 0..n : j {
+            double t = 0.0;
+            for 0..n : i { t += z[k * n + i] * z[j * n + i]; }
+            orth = maxd(orth, absd(t - (j == k ? 1.0 : 0.0)));
+        }
+    }
+    f += ok(`steqr n={n} T z = lambda z`, res <= 32.0 * double(n) * 2.3e-16);
+    f += ok(`steqr n={n} Z orthonormal`, orth <= 32.0 * double(n) * 2.3e-16);
+    if (f != 0) { print(`  steqr n={n}: values {worst} residual {res} orth {orth}`); }
+    return f;
+}
+
+// W21+: diagonal |10 - i| for i = 0..20, off-diagonal 1; its top two eigenvalues differ by
+// 7.1e-14 (numpy.linalg.eigvalsh: 10.746194182903393, 10.746194182903322).
+function wilkinson21() -> int {
+    double<21> d;
+    double<21> e;
+    for 0..21 : i {
+        d[i] = absd(10.0 - double(i));
+        e[i] = 1.0;
+    }
+    double<1> z;
+    double<1> w;
+    BlasResult r = dsteqr(Layout::ColMajor, CompZ::None, 21, &d[0], &e[0], &z[0], 1, &w[0], 1);
+    int f = ok("steqr W21+ ok", r.tag == BlasResult::ok);
+    f += ok("steqr W21+ top pair", absd(d[20] - 10.746194182903393) <= 1e-13 && absd(d[19] - 10.746194182903322) <= 1e-13);
+    double tr = 0.0;
+    for 0..21 : i { tr += d[i]; }
+    f += ok("steqr W21+ trace", absd(tr - 110.0) <= 1e-12);
+    return f;
+}
+
+// ---- planted symmetric operators -------------------------------------------------------
+
+// Q from random plane rotations of the identity, A = Q diag(lambda) Q^T.
+function planted_sym(Rng* g, i64 n, const double* spectrum) -> DenseSym {
+    double[] q;
+    for 0..n * n : i { push(q, 0.0); }
+    for 0..n : i { q[i * n + i] = 1.0; }
+    for 0..4 * n + 8 : t {
+        if (n < 2) { break; }
+        const i64 p = next_int(g, 0, int(n) - 1);
+        i64 r = next_int(g, 0, int(n) - 2);
+        if (r >= p) { r += 1; }
+        const double th = (next_double(g) - 0.5) * 6.0;
+        drot(n, &q[p * n], 1, &q[r * n], 1, cos(th), sin(th));
+    }
+    DenseSym m;
+    m.n = n;
+    for 0..n * n : i { push(m.a, 0.0); }
+    for 0..n : i {
+        for 0..n : j {
+            double t = 0.0;
+            for 0..n : k { t += q[k * n + i] * spectrum[k] * q[k * n + j]; }
+            m.a[j * n + i] = t;
+        }
+    }
+    return m;
+}
+
+function power_cases() -> int {
+    Rng g;
+    seed(&g, 31);
+    int f = 0;
+    const i64 n = 40;
+    double[] lam;
+    for 0..n : i { push(lam, 1.0 + double(i) / double(n)); }
+    lam[n - 1] = 5.0;     // dominant, well separated
+    DenseSym m = planted_sym(&g, n, &lam[0]);
+    LinOpD op = dense_sym_op(&m);
+    double[] x;
+    for 0..n : i { push(x, next_double(&g) - 0.5); }
+    double eig = 0.0;
+    double<40> w;
+    BlasResult r = dpower_iteration(op, &x[0], 500, 1e-12, &eig, &w[0], 40);
+    f += ok("power ok", r.tag == BlasResult::ok);
+    f += ok("power dominant eigenvalue", absd(eig - 5.0) <= 1e-11);
+    // negative dominant: lambda = -6
+    lam[n - 1] = -6.0;
+    DenseSym mn = planted_sym(&g, n, &lam[0]);
+    LinOpD opn = dense_sym_op(&mn);
+    for 0..n : i { x[i] = next_double(&g) - 0.5; }
+    r = dpower_iteration(opn, &x[0], 500, 1e-12, &eig, &w[0], 40);
+    f += ok("power negative dominant", r.tag == BlasResult::ok && absd(eig + 6.0) <= 1e-11);
+    // too few iterations: no_convergence, the estimate still returned
+    lam[n - 1] = 2.1;
+    DenseSym ms = planted_sym(&g, n, &lam[0]);
+    LinOpD ops = dense_sym_op(&ms);
+    for 0..n : i { x[i] = next_double(&g) - 0.5; }
+    r = dpower_iteration(ops, &x[0], 3, 1e-14, &eig, &w[0], 40);
+    f += ok("power no_convergence", r.tag == BlasResult::error && r.error.tag == SolveError::no_convergence);
+    return f;
+}
+
+function lanczos_cases() -> int {
+    Rng g;
+    seed(&g, 77);
+    int f = 0;
+    const i64 n = 120;
+    double[] lam;
+    for 0..n : i { push(lam, 0.5 + 3.0 * double(i) / double(n)); }
+    lam[0] = 0.01;        // the bottom end, separated
+    lam[n - 1] = 9.0;     // the top end, separated
+    DenseSym m = planted_sym(&g, n, &lam[0]);
+    LinOpD op = dense_sym_op(&m);
+    double[] v0;
+    for 0..n : i { push(v0, next_double(&g) - 0.5); }
+    const i64 k = 40;
+    double[] theta;
+    double[] bound;
+    for 0..k : i {
+        push(theta, 0.0);
+        push(bound, 0.0);
+    }
+    double[] ritz;
+    for 0..n * k : i { push(ritz, 0.0); }
+    double[] w;
+    for 0..lanczos_work_size(n, k) : i { push(w, 0.0); }
+    BlasResult r = dlanczos(op, &v0[0], k, &theta[0], &bound[0], &ritz[0], n, &w[0], i64(len(w)));
+    f += ok("lanczos ok", r.tag == BlasResult::ok);
+    const i64 steps = r.tag == BlasResult::ok ? i64(r.ok) : 0;
+    f += eq_i64("lanczos steps", steps, k);
+    f += ok("lanczos top Ritz value", absd(theta[k - 1] - 9.0) <= 1e-10);
+    f += ok("lanczos bottom Ritz value", absd(theta[0] - 0.01) <= 1e-10);
+    // each bound is the true residual of its Ritz pair
+    double worst = 0.0;
+    double[] ax;
+    for 0..n : i { push(ax, 0.0); }
+    for 0..k : j {
+        apply_dense_sym(&m, &ritz[j * n], &ax[0]);
+        double rr = 0.0;
+        for 0..n : i {
+            const double d = ax[i] - theta[j] * ritz[j * n + i];
+            rr += d * d;
+        }
+        worst = maxd(worst, absd(sqrt(rr) - bound[j]));
+    }
+    f += ok("lanczos bounds are the residuals", worst <= 1e-10);
+    // three distinct eigenvalues: the Krylov space is invariant at three steps
+    for 0..n : i { lam[i] = i % 3 == 0 ? 1.0 : (i % 3 == 1 ? 2.0 : 4.0); }
+    DenseSym m3 = planted_sym(&g, n, &lam[0]);
+    LinOpD op3 = dense_sym_op(&m3);
+    r = dlanczos(op3, &v0[0], 10, &theta[0], &bound[0], null, 0, null, 0);
+    f += ok("lanczos invariant space ok", r.tag == BlasResult::ok);
+    f += eq_i("lanczos stops at 3 steps", r.tag == BlasResult::ok ? r.ok : -1, 3);
+    f += ok("lanczos the three eigenvalues",
+            absd(theta[0] - 1.0) <= 1e-12 && absd(theta[1] - 2.0) <= 1e-12 && absd(theta[2] - 4.0) <= 1e-12);
+    return f;
+}
+
+// ---- syev ----------------------------------------------------------------------
+
+// A planted symmetric A (a repeated pair among its eigenvalues, negatives too) through ?syev
+// in a layout and triangle, the other triangle filled with junk it must not read; the values
+// against the spectrum, A v = w v, V orthonormal, and the values-only call's values.
+function<T> syev_case(Rng* g, i64 n, Layout l, Uplo u, double scale, string tag) -> int {
+    int f = 0;
+    const double eps = 2.0 * double(eps_of(T(0)));
+    double[] spectrum;
+    for 0..n : k { push(spectrum, scale * (double(k) - 0.4 * double(n)) * 0.7); }
+    if (n >= 4) { spectrum[2] = spectrum[1]; }
+    DenseSym m = planted_sym(g, n, &spectrum[0]);
+    const i64 lda = n + 1;
+    const i64 lwork = syev_work_size(n);
+    T[] a;
+    for 0..lda * n : i { push(a, T(1.0e30)); }
+    const bool rm = l == Layout::RowMajor;
+    for 0..n : i {
+        for 0..n : j {
+            const bool stored = u == Uplo::Lower ? i >= j : i <= j;
+            if (stored) { a[rm ? i * lda + j : i + j * lda] = T(m.a[j * n + i]); }
+        }
+    }
+    T[] a0 = a;
+    T[] w;
+    for 0..n : i { push(w, T(0)); }
+    T[] work;
+    for 0..lwork : i { push(work, T(0)); }
+    f += ok("syev ok " + tag, vsyev(l, Jobz::Vectors, u, n, &a[0], lda, &w[0], &work[0], lwork).tag == BlasResult::ok);
+    double[] want = spectrum;
+    sort(want);
+    double big = 1e-300;
+    for want : x { big = maxd(big, absd(*x)); }
+    const double tol = 30.0 * double(n) * eps * big;
+    double worst = 0.0;
+    bool ascending = true;
+    for 0..n : k {
+        worst = maxd(worst, absd(double(w[k]) - want[k]));
+        if (k > 0 && w[k] < w[k - 1]) { ascending = false; }
+    }
+    f += ok("syev values " + tag, worst <= tol);
+    f += ok("syev ascending " + tag, ascending);
+    // A v_k = w_k v_k and V^T V = I, against the planted A in double.
+    double res = 0.0;
+    double orth = 0.0;
+    for 0..n : k {
+        for 0..n : i {
+            double av = 0.0;
+            for 0..n : j { av += m.a[j * n + i] * double(a[rm ? j * lda + k : j + k * lda]); }
+            res = maxd(res, absd(av - double(w[k]) * double(a[rm ? i * lda + k : i + k * lda])));
+        }
+        for 0..n : q {
+            double d = 0.0;
+            for 0..n : i { d += double(a[rm ? i * lda + k : i + k * lda]) * double(a[rm ? i * lda + q : i + q * lda]); }
+            orth = maxd(orth, absd(d - (k == q ? 1.0 : 0.0)));
+        }
+    }
+    f += ok("syev A v = w v " + tag, res <= tol);
+    f += ok("syev V orthonormal " + tag, orth <= 30.0 * double(n) * eps);
+    T[] w2;
+    for 0..n : i { push(w2, T(0)); }
+    f += ok("syev values only ok " + tag, vsyev(l, Jobz::None, u, n, &a0[0], lda, &w2[0], &work[0], lwork).tag == BlasResult::ok);
+    double gap = 0.0;
+    for 0..n : k { gap = maxd(gap, absd(double(w2[k]) - double(w[k]))); }
+    f += ok("syev values only agree " + tag, gap <= tol);
+    return f;
+}
+
+function syev_cases() -> int {
+    int f = 0;
+    Rng g;
+    i64[] ns = [1, 2, 3, 10, 40];
+    for ns : n {
+        f += syev_case<double>(&g, *n, Layout::ColMajor, Uplo::Lower, 1.0, `n {*n} col lower`);
+        f += syev_case<double>(&g, *n, Layout::ColMajor, Uplo::Upper, 1.0, `n {*n} col upper`);
+        f += syev_case<double>(&g, *n, Layout::RowMajor, Uplo::Lower, 1.0, `n {*n} row lower`);
+        f += syev_case<double>(&g, *n, Layout::RowMajor, Uplo::Upper, 1.0, `n {*n} row upper`);
+    }
+    f += syev_case<float>(&g, 10, Layout::ColMajor, Uplo::Lower, 1.0, "float n 10 col lower");
+    f += syev_case<float>(&g, 10, Layout::RowMajor, Uplo::Upper, 1.0, "float n 10 row upper");
+    // DSYEV's scaling: a tiny and a huge matrix keep their relative accuracy.
+    f += syev_case<double>(&g, 10, Layout::ColMajor, Uplo::Lower, 1.0e-200, "tiny");
+    f += syev_case<double>(&g, 10, Layout::ColMajor, Uplo::Lower, 1.0e200, "huge");
+    return f;
+}
+
+function position_cases() -> int {
+    int f = 0;
+    double<16> sa;
+    double<4> sw;
+    double<64> swk;
+    f += eq_i("syev n < 0", position_of(dsyev(Layout::ColMajor, Jobz::Vectors, Uplo::Lower, -1, &sa[0], 1, &sw[0], &swk[0], 64)), 4);
+    f += eq_i("syev lda", position_of(dsyev(Layout::ColMajor, Jobz::Vectors, Uplo::Lower, 4, &sa[0], 3, &sw[0], &swk[0], 64)), 6);
+    f += eq_i("syev lwork", position_of(dsyev(Layout::ColMajor, Jobz::Vectors, Uplo::Lower, 4, &sa[0], 4, &sw[0], &swk[0], 8)), 9);
+    double<4> d;
+    double<4> e;
+    double<16> z;
+    double<8> w;
+    f += eq_i("steqr n < 0", position_of(dsteqr(Layout::ColMajor, CompZ::None, -1, &d[0], &e[0], &z[0], 1, &w[0], 8)), 3);
+    f += eq_i("steqr ldz", position_of(dsteqr(Layout::ColMajor, CompZ::Identity, 4, &d[0], &e[0], &z[0], 3, &w[0], 8)), 7);
+    f += eq_i("steqr lwork", position_of(dsteqr(Layout::ColMajor, CompZ::Identity, 4, &d[0], &e[0], &z[0], 4, &w[0], 5)), 9);
+    DenseSym m;
+    m.n = 4;
+    for 0..16 : i { push(m.a, i % 5 == 0 ? 1.0 : 0.0); }
+    LinOpD op = dense_sym_op(&m);
+    double<4> x;
+    double eig = 0.0;
+    f += eq_i("power x zero", position_of(dpower_iteration(op, &x[0], 10, 1e-8, &eig, &w[0], 8)), 2);
+    x[0] = 1.0;
+    f += eq_i("power maxit", position_of(dpower_iteration(op, &x[0], 0, 1e-8, &eig, &w[0], 8)), 3);
+    f += eq_i("power tol", position_of(dpower_iteration(op, &x[0], 10, 0.0, &eig, &w[0], 8)), 4);
+    f += eq_i("power lwork", position_of(dpower_iteration(op, &x[0], 10, 1e-8, &eig, &w[0], 2)), 7);
+    double<4> th;
+    double<4> bd;
+    f += eq_i("lanczos k", position_of(dlanczos(op, &x[0], 5, &th[0], &bd[0], null, 0, null, 0)), 3);
+    f += eq_i("lanczos ldr", position_of(dlanczos(op, &x[0], 2, &th[0], &bd[0], &z[0], 3, null, 0)), 7);
+    f += eq_i("lanczos lwork", position_of(dlanczos(op, &x[0], 2, &th[0], &bd[0], null, 0, &w[0], 8)), 9);
+    double<4> zero;
+    f += eq_i("lanczos v0 zero", position_of(dlanczos(op, &zero[0], 2, &th[0], &bd[0], null, 0, null, 0)), 2);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += steqr_cases();
+    fails += power_cases();
+    fails += lanczos_cases();
+    fails += syev_cases();
+    fails += position_cases();
+    if (fails == 0) { print("[OK] eigen_spectral"); }
+    return fails;
+}

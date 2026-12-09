@@ -1,0 +1,164 @@
+// Self-test: datetime module — calendar known-answers (leap years, month/year
+// lengths, day-of-year). Convention-free (no weekday numbering assumptions).
+import datetime;
+import string;
+import result;
+import testkit;  // shared eq_* / ok assertion helpers
+
+// The instant whose LOCAL wall clock reads exactly this.
+//
+// THE FIXTURES HAVE TO BE LOCAL, because `format_relative` renders local -- a
+// user-facing "when" is the reader's own clock. Building them with `to_instant`,
+// which reads its argument as UTC, makes every case drift by the machine's offset,
+// and the day-boundary cases cross a day: a test that passes in one timezone and
+// fails in another.
+//
+// The offset is read AT that moment rather than assumed, so this works wherever the
+// gate runs. The dates chosen are clear of a DST transition, where the offset
+// before and after differ and no single answer is right.
+function at_local(int y, int mo, int d, int h, int mi) -> Instant {
+    Instant naive = to_instant(datetime(y, mo, d, h, mi, 0));
+    i64 offset = naive.secs - to_instant(to_local(naive)).secs;
+    Instant out;
+    out.secs = naive.secs + offset;
+    out.nanos = 0;
+    return out;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // Leap-year rule: /4 yes, /100 no, /400 yes.
+    fails += eq_b("leap 2000", is_leap_year(2000), true);
+    fails += eq_b("leap 1900", is_leap_year(1900), false);
+    fails += eq_b("leap 2024", is_leap_year(2024), true);
+    fails += eq_b("leap 2023", is_leap_year(2023), false);
+
+    fails += eq_i("days_in_month 2024-02", days_in_month(2024, 2), 29);
+    fails += eq_i("days_in_month 2023-02", days_in_month(2023, 2), 28);
+    fails += eq_i("days_in_month 2024-01", days_in_month(2024, 1), 31);
+    fails += eq_i("days_in_month 2024-04", days_in_month(2024, 4), 30);
+
+    fails += eq_i("days_in_year 2024", days_in_year(2024), 366);
+    fails += eq_i("days_in_year 2023", days_in_year(2023), 365);
+
+    // day_of_year: Jan 1 = 1 ; Mar 1 = 31 + Feb + 1 (leap 29, common 28).
+    fails += eq_i("doy 2024-01-01", day_of_year(date(2024, 1, 1)), 1);
+    fails += eq_i("doy 2024-03-01", day_of_year(date(2024, 3, 1)), 61);
+    fails += eq_i("doy 2023-03-01", day_of_year(date(2023, 3, 1)), 60);
+
+    // format_relative: CALENDAR DAYS, NOT ELAPSED SECONDS, which is the whole
+    // reason it exists. Each case below is a boundary the elapsed-time version
+    // gets wrong, so they are the cases worth pinning rather than a sample.
+    //
+    // 2026-09-17 was a Thursday, which the weekday cases depend on.
+    {
+        Instant now = at_local(2026, 9, 17, 12, 0);
+
+        // Seconds, not minutes: the boundary is 60s, and 11:59 against 12:00 sits
+        // exactly ON it rather than under it.
+        Instant moments;
+        moments.secs = now.secs - i64(30);
+        moments.nanos = 0;
+        fails += eq_s("under a minute is 'just now'",
+                      format_relative(moments, now), "just now");
+        // AND THE BOUNDARY ITSELF, which is the line the rule actually draws.
+        Instant aMinute;
+        aMinute.secs = now.secs - i64(60);
+        aMinute.nanos = 0;
+        fails += eq_s("a full minute is not", format_relative(aMinute, now), "11:59");
+        // SAME DAY IS A WALL-CLOCK TIME, not "4 hours ago": the phrase goes stale
+        // on screen and the time does not.
+        fails += eq_s("earlier today is the time",
+                      format_relative(at_local(2026, 9, 17, 8, 5), now),
+                      "08:05");
+        // TWENTY MINUTES ELAPSED, AND STILL YESTERDAY. This is the case an
+        // elapsed-seconds rule calls "just now", and it is why the comparison is
+        // on rata_die.
+        fails += eq_s("just after midnight, the day before is 'yesterday'",
+                      format_relative(at_local(2026, 9, 16, 23, 50),
+                                      at_local(2026, 9, 17, 0, 10)),
+                      "yesterday");
+        fails += eq_s("the day before is 'yesterday'",
+                      format_relative(at_local(2026, 9, 16, 9, 0), now),
+                      "yesterday");
+        fails += eq_s("earlier in the week is the weekday",
+                      format_relative(at_local(2026, 9, 14, 9, 0), now),
+                      "Monday");
+        // SIX DAYS IS STILL A WEEKDAY, seven is not -- naming a weekday a week ago
+        // is ambiguous with the one coming up.
+        fails += eq_s("six days back is still a weekday",
+                      format_relative(at_local(2026, 9, 11, 9, 0), now),
+                      "Friday");
+        fails += eq_s("a week back is a date",
+                      format_relative(at_local(2026, 9, 10, 9, 0), now),
+                      "2026-09-10");
+        // A CLOCK THAT WENT FORWARD still has to render something true. A copied
+        // tree or a skewed clock is a real thing, and "in 3 days" would read as a
+        // bug in whatever is being listed.
+        fails += eq_s("a future stamp shows its date",
+                      format_relative(at_local(2026, 9, 20, 9, 0), now),
+                      "2026-09-20");
+    }
+
+    // HTTP dates: RFC 9110 5.6.7's own example in all three forms, which a recipient MUST
+    // accept, is one instant.
+    {
+        Instant at;
+        fails += ok("IMF-fixdate", parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT", 2026, &at)
+                                   && at.secs == i64(784111777));
+        fails += ok("RFC 850", parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT", 2026, &at)
+                               && at.secs == i64(784111777));
+        fails += ok("asctime", parse_http_date("Sun Nov  6 08:49:37 1994", 2026, &at)
+                               && at.secs == i64(784111777));
+        // A TWO-DIGIT YEAR is this century's unless that is over 50 years ahead.
+        fails += ok("a near two-digit year is this century's",
+                    parse_http_date("Monday, 05-Oct-26 00:00:00 GMT", 2026, &at)
+                    && at.secs == to_instant(datetime(2026, 10, 5, 0, 0, 0)).secs);
+        fails += ok("not a date", !parse_http_date("soon", 2026, &at));
+        fails += ok("not a weekday", !parse_http_date("Fun, 06 Nov 1994 08:49:37 GMT", 2026, &at));
+        fails += ok("not a day February has",
+                    !parse_http_date("Thu, 31 Feb 1994 08:49:37 GMT", 2026, &at));
+        fails += ok("not an hour", !parse_http_date("Sun, 06 Nov 1994 24:00:00 GMT", 2026, &at));
+        fails += ok("not GMT", !parse_http_date("Sun, 06 Nov 1994 08:49:37 PST", 2026, &at));
+    }
+
+    // --- now(): below the second ---
+    // Two readings 20 ms apart differ by about that: with whole seconds (time()), as now() was,
+    // they differ by 0 or 1000 ms.
+    {
+        const Instant a = now();
+        sleep_ms(20);
+        const Instant b = now();
+        const i64 ms = (b.secs - a.secs) * 1000 + (b.nanos - a.nanos) / 1000000;
+        fails += ok("now's nanoseconds in range", a.nanos >= 0 && a.nanos < 1000000000 && b.nanos >= 0 && b.nanos < 1000000000);
+        if (ms < 10 || ms > 500) { print(`  20 ms apart, now() read {ms} ms apart`); }
+        fails += ok("now() 20 ms apart reads 10 to 500 ms apart", ms >= 10 && ms <= 500);
+    }
+
+    // --- parse_date: format's directives read back ---
+    {
+        fails += eq_s("ISO", parsed("2024-03-15", "%Y-%m-%d"), "2024-03-15");
+        fails += eq_s("month/day/year", parsed("10/27/2026", "%m/%d/%Y"), "2026-10-27");
+        fails += eq_s("a one-digit month and day", parsed("1/5/2026", "%m/%d/%Y"), "2026-01-05");
+        fails += eq_s("a month's name", parsed("October 27, 2026", "%B %d, %Y"), "2026-10-27");
+        fails += eq_s("a month's short name", parsed("Feb 29 2024", "%b %d %Y"), "2024-02-29");
+        fails += eq_s("a percent sign", parsed("2024%01%02", "%Y%%%m%%%d"), "2024-01-02");
+        fails += eq_s("format read back", parsed(format(date(2026, 1, 5), "%Y%m%d"), "%Y%m%d"), "2026-01-05");
+        fails += eq_s("not a day February has", parsed("2023-02-29", "%Y-%m-%d"), "error");
+        fails += eq_s("not a month", parsed("2024-13-01", "%Y-%m-%d"), "error");
+        fails += eq_s("text past the date", parsed("2024-03-15x", "%Y-%m-%d"), "error");
+        fails += eq_s("a year of two digits", parsed("24-03-15", "%Y-%m-%d"), "error");
+        fails += eq_s("not a month's name", parsed("Octob 27, 2026", "%B %d, %Y"), "error");
+        fails += eq_s("an unknown directive", parsed("2024", "%Q"), "error");
+        fails += eq_s("no day in the format", parsed("2024-03", "%Y-%m"), "error");
+    }
+
+    return fails;
+}
+
+// parse_date's date, or "error".
+function parsed(string_view text, const char* fmt) -> string {
+    Result<string, Date> r = parse_date(text, fmt);
+    return r.tag == Result<string, Date>::ok ? `{r.ok}` : string("error");
+}

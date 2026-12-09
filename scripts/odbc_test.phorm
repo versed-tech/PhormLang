@@ -1,0 +1,91 @@
+import odbc;
+import datetime;
+import dotenv;
+
+function run(const string connection) -> OdbcResult<int> {
+    DbState db = open(connection)!;
+
+    Stmt q = query(&db, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'instrument' ORDER BY table_name")!;
+
+    print("Tables in instrument schema:");
+    while (next(&q)!) {
+        print(`  {get_text(&q, 0)}`);
+    }
+
+    // Server timezone offset (queried at connection time)
+    print(`Server TZ offset: {db.tz_offset_min} min`);
+
+    // Test datetime: SELECT current_date, current_timestamp
+    Stmt dq = query(&db, "SELECT CURRENT_DATE AS d, CURRENT_TIMESTAMP AS ts")!;
+    if (next(&dq)!) {
+        Date d = get_date(&dq, 0);
+        print(`Date: {d} (weekday: {weekday_name(d)})`);
+
+        DateTimeTz ts = get_timestamp_tz(&dq, 1);
+        print(`TimestampTz: {ts}`);
+    }
+
+    // Test nullable datetime via output parameter overloads
+    Stmt nq = query(&db, "SELECT NULL::date AS nd, NULL::timestamp AS nts, DATE '2025-03-25' AS d2")!;
+    if (next(&nq)!) {
+        Date nd;
+        if (get_date(&nq, 0, &nd)) {
+            print(`Nullable date: {nd}`);
+        } else {
+            print("Nullable date: NULL (correct)");
+        }
+
+        DateTimeTz nts;
+        if (get_timestamp_tz(&nq, 1, &nts)) {
+            print(`Nullable timestamp: {nts}`);
+        } else {
+            print("Nullable timestamp: NULL (correct)");
+        }
+
+        Date d2;
+        if (get_date(&nq, 2, &d2)) {
+            print(`Non-null date: {d2}`);
+        } else {
+            print("Non-null date: NULL (BUG!)");
+        }
+    }
+
+    // Test Cell enum with datetime payloads
+    Stmt cq = query(&db, "SELECT DATE '2024-12-25', TIMESTAMP '2024-12-25 08:00:00'")!;
+    if (next(&cq)!) {
+        Cell c1 = cell(&cq, 0);
+        if (c1.tag == Cell::Date) {
+            print(`Cell Date: {c1.Date}`);
+        }
+        Cell c2 = cell(&cq, 1);
+        if (c2.tag == Cell::TimestampTz) {
+            print(`Cell TimestampTz: {c2.TimestampTz}`);
+        }
+    }
+
+    close(&db);
+    return OdbcResult<int>::ok(0);
+}
+
+// The connection string: the argument, else ODBC_CONNECTION from the environment or a .env file.
+function connection(int argc, char** argv) -> Result<string, string> {
+    if (argc == 2) { return Result<string, string>::ok(string(argv[1])); }
+    const DotEnv env = dotenv_load(".env")!;
+    return dotenv_get(env, "ODBC_CONNECTION");
+}
+
+function main(int argc, char** argv) -> int {
+    const Result<string, string> conn = connection(argc, argv);
+    if (conn.tag == Result<string, string>::error) {
+        print(conn.error);
+        print("usage: odbc_test.phorm [\"Driver={PostgreSQL ANSI};Server=...;Database=...;Uid=...;Pwd=...;\"]");
+        print("  or ODBC_CONNECTION=... in the environment or in .env");
+        return 2;
+    }
+    OdbcResult<int> res = run(conn.ok);
+    if (res.tag == OdbcResult<int>::error) {
+        print(`Error: {res.error}`);
+        return 1;
+    }
+    return res.ok;
+}

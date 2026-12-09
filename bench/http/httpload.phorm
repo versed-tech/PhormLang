@@ -1,0 +1,208 @@
+// =============================================================================
+// httpload.phorm -- the shared HTTP load generator for bench/http drivers.
+//
+// Shared so in_process_bench and http_compare drive load through ONE client.
+// A per-driver copy is how two benchmarks end up reporting numbers that are not
+// comparable: a different response reader, a different keep-alive shape, or a
+// different warmup silently changes what "req/s" means.
+//
+// It is deliberately Phorm rather than a Python client. At these rates the
+// generator itself is the experiment's bottleneck risk: a CPython thread-pool
+// client cannot push six figures of req/s, so racing servers against it measures
+// the client. This one can (see loopback_ceiling.phorm).
+//
+// Modules resolve from the importing file's own directory, so any driver in
+// bench/http/ can `import httpload;`.
+// =============================================================================
+
+import std;
+import thread;
+
+export struct LoadResult {
+    int    ok;           // responses that arrived with a 200 status
+    int    attempted;
+    double elapsed_ms;
+};
+
+// Read one full HTTP response: headers, then Content-Length bytes of body.
+// Returns true when the status line carries 200. Servers under comparison
+// return different bodies and lengths, so the reader has to be length-driven
+// rather than assuming a fixed size.
+// As read_response, but also reports whether the connection may be reused.
+// Servers differ: Node and FastAPI honour keep-alive, Flask/Werkzeug answers
+// `Connection: close` to every request. A client that assumes reuse writes its
+// next request into a closed socket and then blocks until the recv timeout, so a
+// close-only server appears to "hang". Detecting it lets keep-alive mode degrade to reconnect-per-request
+// for such a server instead of stalling.
+export function read_response_ex(Socket sock, u8* buf, size_t buf_size,
+                                 bool* reusable) -> bool {
+    reusable = true;
+    size_t total = 0;
+
+    while (true) {
+        SocketRW rd = io_read(sock, buf +@ total, buf_size - total);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { reusable = false; return false; }
+        total += rd.bytes;
+
+        string_view raw = string_view(buf, total);
+
+        size_t hdr_end = find(raw, "\r\n\r\n");
+        if (hdr_end == NPOS) { continue; }
+
+        // Header block is complete. HTTP header NAMES are case-insensitive
+        // (RFC 9110) and servers differ: Node sends "Content-Length", uvicorn
+        // sends "content-length". Fold once and match lowercase throughout --
+        // lowercasing preserves length, so offsets computed here still index
+        // the original buffer.
+        //
+        // Getting this wrong is not a missed header, it desynchronises the
+        // connection: a case-sensitive search misses the length, the body is
+        // left unread in the socket, and the NEXT response then begins
+        // mid-stream. Against uvicorn every other keep-alive response fails,
+        // while close-mode is perfect.
+        string head_lc = to_lower(substr(raw, 0, hdr_end));
+        if (find(head_lc, "connection: close") != NPOS) { reusable = false; }
+
+        // Case-folded search; offsets are valid in `raw` because to_lower is
+        // length-preserving. A chunked response has no Content-Length -- treat
+        // it as unframed and stop reusing the connection rather than guessing.
+        size_t cl_pos = find(head_lc, "content-length: ");
+        if (cl_pos == NPOS) { reusable = false; break; }
+
+        size_t cl_start = cl_pos + 16;
+        size_t cl_end = find(raw, "\r\n", cl_start);
+        if (cl_end == NPOS) { reusable = false; break; }
+
+        int cl = 0;
+        size_t k = cl_start;
+        while (k < cl_end) {
+            char d = charAt(raw, k);
+            if (d < '0' || d > '9') { break; }
+            cl = cl * 10 + int(d) - int('0');
+            ++k;
+        }
+
+        size_t body_start = hdr_end + 4;
+        while (total - body_start < cl) {
+            SocketRW rd2 = io_read(sock, buf +@ total, buf_size - total);
+            if (rd2.tag == SocketRW::error || rd2.bytes <= 0) { break; }
+            total += rd2.bytes;
+        }
+        break;
+    }
+
+    if (total < 12) { return false; }
+    return memcmp(buf +@ 9, "200", 3) == 0;
+}
+
+// Reuse-agnostic form, for callers that open a connection per request.
+export function read_response(Socket sock, u8* buf, size_t buf_size) -> bool {
+    bool reusable = true;
+    return read_response_ex(sock, buf, buf_size, &reusable);
+}
+
+// Poll connect() until the server accepts. Caps the wait so a server that never
+// comes up fails loudly instead of hanging the driver.
+export function wait_for_server(string host, int port, int max_ms) -> bool {
+    int waited = 0;
+    while (waited < max_ms) {
+        Socket s = connect(host, port);
+        if (s.tag == Socket::handle) {
+            close_socket(s);
+            return true;
+        }
+        sleep_ms(10);
+        waited += 10;
+    }
+    return false;
+}
+
+// Drive `total` requests for `path` across `concurrency` connections and return
+// the wall time. keepalive != 0 reuses one connection per worker and sends
+// Connection: close only on its last request; otherwise every request opens a
+// fresh connection (which measures accept/connect as much as the handler).
+export function http_load(string host, int port, string path, int total,
+                          int concurrency, int keepalive, int timeout_ms) -> LoadResult {
+    LoadResult res;
+    res.attempted = total;
+
+    string req_close = `GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n`;
+    string req_ka    = `GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n`;
+    char* close_ptr = data(req_close);
+    size_t close_len = len(req_close);
+    char* ka_ptr = data(req_ka);
+    size_t ka_len = len(req_ka);
+
+    int base = total / concurrency;
+    int extra = total - base * concurrency;
+
+    int[] counts;
+    resize(counts, concurrency);
+    for 0..concurrency : ci { counts[ci] = (ci < extra) ? (base + 1) : base; }
+    int* cp = begin(counts);
+
+    int[] results;
+    resize(results, concurrency);
+    int* rp = begin(results);
+
+    bool use_ka = keepalive != 0;
+    size_t t0 = timer_start();
+
+    parallel(concurrency, closure(i64 wi) -> void {
+        int worker = int(wi);
+        int my_count = cp[worker];
+        if (my_count <= 0) { return; }
+
+        // On the stack: the JIT probes large frames, so a 16 KB frame is safe,
+        // and there is no per-worker malloc/free on the load path.
+        u8<16384> buf;
+        u8* bp = begin(buf);
+        int ok = 0;
+
+        if (use_ka) {
+            Socket sock = connect(host, port);
+            if (sock.tag == Socket::error) { return; }
+            set_linger_zero(sock);
+            if (timeout_ms > 0) { set_recv_timeout(sock, timeout_ms); }
+            int last = my_count - 1;
+            for 0..my_count : i {
+                if (i < last) { io_write_all(sock, ka_ptr, ka_len); }
+                else { io_write_all(sock, close_ptr, close_len); }
+                bool reusable = true;
+                if (read_response_ex(sock, bp, 16384, &reusable)) { ++ok; }
+                else { reusable = false; }
+                // A close-only server (Flask/Werkzeug answers every request
+                // with Connection: close) would otherwise get the next request
+                // written into a dead socket, and the read would block until
+                // the recv timeout -- a stall that reads as a hang rather than
+                // as "this server does not do keep-alive".
+                if (!reusable && i < last) {
+                    close_socket(sock);
+                    sock = connect(host, port);
+                    if (sock.tag == Socket::error) { break; }
+                    set_linger_zero(sock);
+                    if (timeout_ms > 0) { set_recv_timeout(sock, timeout_ms); }
+                }
+            }
+            close_socket(sock);
+        } else {
+            for 0..my_count : i {
+                Socket sock = connect(host, port);
+                if (sock.tag == Socket::handle) {
+                    set_linger_zero(sock);
+                    if (timeout_ms > 0) { set_recv_timeout(sock, timeout_ms); }
+                    io_write_all(sock, close_ptr, close_len);
+                    if (read_response(sock, bp, 16384)) { ++ok; }
+                    close_socket(sock);
+                }
+            }
+        }
+        rp[worker] = ok;
+    });
+
+    res.elapsed_ms = timer_elapsed_ms(t0);
+    int ok_total = 0;
+    for 0..concurrency : w { ok_total += results[w]; }
+    res.ok = ok_total;
+    return res;
+}

@@ -1,0 +1,51 @@
+// http_transport_selftest.phorm -- a transport closes only a socket it holds, once.
+//
+// On Linux a socket is a file descriptor, 0 included, and a closed one's number is handed to the
+// next socket opened. A transport torn down a second time, or never connected (a zeroed one's
+// `sock` is 0), used to close that number again: whatever socket held it by then was closed
+// under its owner, which read "Bad file descriptor" (uge's server test, every client but one).
+import string;
+import io;
+import http_transport;
+import testkit;
+
+// What a read with a short deadline gives on `s`: its byte count, or -1 when the socket failed.
+function read_count(Socket s) -> int {
+    u8<16> buf;
+    const SocketRW rw = io_read_tmo(s, begin(buf), 16, 500);
+    return rw.tag == SocketRW::bytes ? rw.bytes : -1;
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    // A port the OS chooses: a fixed one can be any other process's (on Linux one in
+    // 32768-60999 can be a connection's local port).
+    Socket server = listen(0);
+    if (server.tag == Socket::error) { return ok(`listen: {server.error}`, false); }
+    const int port = local_port(server);
+
+    Transport t = Transport();
+    fails += ok("a transport connects", transport_connect(&t, "127.0.0.1", port, false).tag == TransportResult<bool>::ok);
+    Socket first = accept(server);
+    transport_teardown(&t);
+
+    // A new socket, which on Linux takes the number the teardown just freed.
+    Socket later = connect("127.0.0.1", port);
+    Socket peer = accept(server);
+    fails += ok("a second socket connects", later.tag == Socket::handle && peer.tag == Socket::handle);
+
+    transport_teardown(&t);   // torn down again: must not close `later`
+    Transport never;
+    transport_teardown(&never);   // never connected: must not close descriptor 0, or `later`
+
+    u8<2> hi = [104, 105];
+    io_write(peer, begin(hi), 2);
+    fails += eq_i("the second socket still reads, after a second teardown and an unconnected one", read_count(later), 2);
+    fails += ok("a torn-down transport holds no socket", !t.open && !never.open);
+    close_socket(later);
+    close_socket(peer);
+    close_socket(first);
+    close_socket(server);
+    return fails;
+}

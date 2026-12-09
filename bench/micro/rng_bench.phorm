@@ -1,0 +1,87 @@
+// rng_bench.phorm — Benchmark: Phorm rng vs Python random
+//
+// Run:
+//   phorm bench/micro/rng_bench.phorm              (JIT)
+//   PHORM_JIT=0 phorm bench/micro/rng_bench.phorm  (interpreter)
+//   python bench/rng_bench.py             (Python comparison)
+
+import rng;
+import math;
+import string;   // backtick interpolation in the report lines
+
+function bench_raw(Rng* r, int n) -> u64 {
+    u64 sum = 0;
+    for 0..n : i {
+        sum += r.next();
+    }
+    return sum;
+}
+
+function bench_double(Rng* r, int n) -> double {
+    double sum = 0.0;
+    for 0..n : i {
+        sum += r.next_double();
+    }
+    return sum;
+}
+
+function bench_normal(Rng* r, int n) -> double {
+    double sum = 0.0;
+    for 0..n : i {
+        sum += r.next_normal();
+    }
+    return sum;
+}
+
+function bench_int_range(Rng* r, int n) -> int {
+    int sum = 0;
+    for 0..n : i {
+        sum += r.next_int(1, 100);
+    }
+    return sum;
+}
+
+function main() -> int {
+    int N = 10000000;
+
+    print(`RNG Benchmark: {N} iterations each`);
+    print(`---`);
+
+    Rng r = u64(42);
+
+    // 1. Raw u64 generation
+    u64 t0 = timer_start();
+    u64 raw_sum = bench_raw(&r, N);
+    double t_raw = timer_elapsed_ms(t0);
+    print(`raw u64:      {t_raw} ms  ({double(N) / t_raw * 1000.0} ops/sec)`);
+    print(`BENCHRESULT rng_bench.raw_u64 {t_raw} ms`);
+
+    // 2. Uniform double [0,1)
+    r.seed(42);
+    t0 = timer_start();
+    double dbl_sum = bench_double(&r, N);
+    double t_dbl = timer_elapsed_ms(t0);
+    print(`next_double:  {t_dbl} ms  ({double(N) / t_dbl * 1000.0} ops/sec)`);
+    print(`BENCHRESULT rng_bench.next_double {t_dbl} ms`);
+
+    // 3. Uniform int [1,100]
+    r.seed(42);
+    t0 = timer_start();
+    int int_sum = bench_int_range(&r, N);
+    double t_int = timer_elapsed_ms(t0);
+    print(`next_int:     {t_int} ms  ({double(N) / t_int * 1000.0} ops/sec)`);
+    print(`BENCHRESULT rng_bench.next_int {t_int} ms`);
+
+    // 4. Normal distribution (Marsaglia polar, calls sqrt+log)
+    r.seed(42);
+    t0 = timer_start();
+    double norm_sum = bench_normal(&r, N);
+    double t_norm = timer_elapsed_ms(t0);
+    print(`next_normal:  {t_norm} ms  ({double(N) / t_norm * 1000.0} ops/sec)`);
+    print(`BENCHRESULT rng_bench.next_normal {t_norm} ms`);
+
+    print(`---`);
+    print(`Checksums: raw={raw_sum} dbl={dbl_sum} int={int_sum} norm={norm_sum}`);
+
+    return 0;
+}

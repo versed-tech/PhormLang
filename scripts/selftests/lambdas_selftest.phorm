@@ -1,0 +1,60 @@
+// Self-test: lambdas + function pointers. Covers basic creation/call, immediate
+// invocation, storage in an explicit function_ptr type, passing as an argument,
+// void return via pointer, no-parameter lambdas, multiple + nested lambdas,
+// control-flow / loop bodies, the global function-pointer table (indexed indirect call), and a
+// function_ptr struct field called directly (not UFCS-rewritten).
+import array;
+import testkit;
+
+using Fp = function_ptr(int) -> int;
+function h0(int x) -> int { return x + 100; }
+function h1(int x) -> int { return x + 200; }
+Fp[] g_table = [h0, h1];
+
+function applyFp(function_ptr(int, int) -> int f, int x, int y) -> int { return f(x, y); }
+
+struct Wrap { function_ptr(int) -> int fn; };
+function double_it(int x) -> int { return x * 2; }
+function call_via_ptr(Wrap* w, int x) -> int { return w.fn(x); }
+
+function main() -> int {
+    int fails = 0;
+
+    auto add = lambda(int a, int b) -> int { return a + b; };
+    fails += eq_i("basic creation and call", add(3, 4), 7);
+    fails += eq_i("immediate invocation", lambda(int x) -> int { return x * 2; }(21), 42);
+    function_ptr(int, int) -> int op = lambda(int a, int b) -> int { return a - b; };
+    fails += eq_i("stored in explicit function_ptr type", op(10, 3), 7);
+    fails += eq_i("passed as function argument", applyFp(lambda(int a, int b) -> int { return a * b; }, 6, 7), 42);
+
+    // --- global function-pointer table, indexed indirect call ---
+    Fp h = g_table[0];
+    fails += eq_i("function_ptr global table indexed indirect call", h(5) + g_table[1](5), 310);
+
+    // --- void return via pointer ---
+    int vx = 0;
+    auto increment = lambda(int* p) -> void { *p = *p + 42; };
+    increment(&vx);
+    fails += eq_i("void return type lambda", vx, 42);
+
+    // --- no params / multiple / nested / control flow / loop ---
+    auto getFortyTwo = lambda() -> int { return 42; };
+    fails += eq_i("no parameters", getFortyTwo(), 42);
+    auto ladd = lambda(int a, int b) -> int { return a + b; };
+    auto lmul = lambda(int a, int b) -> int { return a * b; };
+    fails += eq_i("multiple lambdas in same function", ladd(lmul(3, 4), lmul(5, 6)), 42);
+    auto double2 = lambda(int x) -> int { return x * 2; };
+    auto triple = lambda(int x) -> int { return x * 3; };
+    fails += eq_i("nested lambda calls", double2(triple(7)), 42);
+    auto labs = lambda(int x) -> int { if (x < 0) { return -x; } return x; };
+    fails += eq_i("control flow in body", labs(-42), 42);
+    auto lsum = lambda(int n) -> int { int total = 0; for 1..=n: i { total += i; } return total; };
+    fails += eq_i("loop in body", lsum(9) - 3, 42);
+
+    // --- function_ptr struct field, direct call (not UFCS-rewritten) ---
+    Wrap w;
+    w.fn = double_it;
+    fails += eq_i("function_ptr struct field direct call", w.fn(21) + call_via_ptr(&w, 10), 62);
+
+    return fails;
+}

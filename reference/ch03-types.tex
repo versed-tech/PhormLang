@@ -1,0 +1,1805 @@
+% Chapter 3: Types and Type System
+
+\chapter{Types and Type System}
+\label{ch:types}
+
+Phorm uses a static type system where all types are determined at compile time.
+This chapter describes the type system, including primitive types, composite types,
+and type operations.
+
+\section{Type System Overview}
+
+The Phorm type system provides:
+
+\begin{itemize}
+    \item \textbf{Static typing} --- All types resolved at compile time
+    \item \textbf{Type inference} --- Automatic type deduction with \texttt{auto}
+    \item \textbf{Structural typing} --- Types compared by structure, not name
+    \item \textbf{Type safety} --- Strong compile-time type checking
+    \item \textbf{Type interning} --- Types are canonicalized (pointer equality)
+\end{itemize}
+
+\section{Primitive Types}
+
+Primitive types represent basic values.
+
+\subsection{Integer Types}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Type} & \textbf{Size} & \textbf{Range} \\
+\midrule
+\texttt{int} & 32 bits & $-2^{31}$ to $2^{31}-1$ \\
+\texttt{char} & 8 bits & 0 to 255 (ASCII) \\
+\texttt{size\_t} & 64 bits & 0 to $2^{64}-1$ \\
+\bottomrule
+\end{tabular}
+\caption{C-style integer types}
+\end{table}
+
+All integer types are signed except \texttt{char} and \texttt{size\_t}.
+
+\subsubsection{Fixed-Size Integer Types}
+
+Phorm provides fixed-size integer types for precise control over memory layout
+and numeric range:
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llll}
+\toprule
+\textbf{Type} & \textbf{Size} & \textbf{Signed} & \textbf{Range} \\
+\midrule
+\texttt{i8} & 8 bits & Yes & $-128$ to $127$ \\
+\texttt{i16} & 16 bits & Yes & $-32768$ to $32767$ \\
+\texttt{i32} & 32 bits & Yes & $-2^{31}$ to $2^{31}-1$ \\
+\texttt{i64} & 64 bits & Yes & $-2^{63}$ to $2^{63}-1$ \\
+\texttt{u8} & 8 bits & No & $0$ to $255$ \\
+\texttt{u16} & 16 bits & No & $0$ to $65535$ \\
+\texttt{u32} & 32 bits & No & $0$ to $2^{32}-1$ \\
+\texttt{u64} & 64 bits & No & $0$ to $2^{64}-1$ \\
+\bottomrule
+\end{tabular}
+\caption{Fixed-size integer types}
+\end{table}
+
+\begin{lstlisting}
+i8 small = -10;
+u16 port = 8080;
+i32 count = 1000000;
+u64 bigId = 0xFFFFFFFFFFFFFFFF;
+\end{lstlisting}
+
+\subsection{Floating-Point Types}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Type} & \textbf{Size} & \textbf{Precision} \\
+\midrule
+\texttt{float} / \texttt{f32} & 32 bits & IEEE 754 single precision \\
+\texttt{double} / \texttt{f64} & 64 bits & IEEE 754 double precision \\
+\bottomrule
+\end{tabular}
+\caption{Floating-point types}
+\end{table}
+
+The fixed-size aliases \texttt{f32} and \texttt{f64} are equivalent to \texttt{float} and \texttt{double} respectively.
+
+\subsection{Boolean Type}
+
+The \texttt{bool} type represents boolean values:
+
+\begin{itemize}
+    \item \texttt{true} --- Represented as 1
+    \item \texttt{false} --- Represented as 0
+\end{itemize}
+
+\subsection{String Type}
+
+The \texttt{string} type is a 16-byte struct defined by the \texttt{string} module, which \texttt{import std;} brings in (as does \texttt{import string;}). It uses Small String Optimization (SSO): strings up to 14 characters are stored inline (no heap allocation). Longer strings use a heap-allocated \texttt{Array<char>} buffer.
+
+\begin{lstlisting}
+string message = "Hello, World!";
+string empty = "";
+\end{lstlisting}
+
+\textbf{String literals} (e.g., \texttt{"hello"}) have type \texttt{char*}, not \texttt{string}. They are 8-byte pointers to null-terminated read-only data in \texttt{.rodata}. The \texttt{string} module provides a \textbf{converting constructor} \texttt{function string(char*) -> string} that enables implicit \texttt{char*} to \texttt{string} conversion:
+
+\begin{lstlisting}
+string s = "hello";        // char* -> string (via converting constructor)
+auto p = "hello";          // p is char* (no conversion)
+char* raw = "hello";       // explicit char* variable
+print("hello");            // print(char*) overload, no conversion needed
+\end{lstlisting}
+
+The module also provides \texttt{string\_view}, a 16-byte non-owning view (\texttt{char* + size\_t}) for zero-copy string inspection.
+
+\subsubsection{String Operations}
+
+All string operations are provided by the \texttt{string} module as free functions and operators.
+UFCS allows method-like syntax: \texttt{s.len()} is equivalent to \texttt{len(s)}
+(see Section~\ref{sec:ufcs}).
+
+\begin{lstlisting}
+string s = "Hello";
+
+// Query functions
+size_t length = len(s);         // 5
+bool isEmpty = empty(s);        // false
+char c = charAt(s, 0);          // 'H'
+
+// Transform functions
+string combined = concat(s, " World");  // "Hello World"
+string sub = substr(s, 0, 3);           // "Hel"
+size_t pos = find(s, "llo");            // 2 (NPOS if not found)
+
+// Operators
+string greeting = s + "!";      // "Hello!"
+bool eq = (s == "Hello");       // true
+bool lt = (s < "World");        // true (lexicographic)
+\end{lstlisting}
+
+\subsection{Regular Expressions}
+
+Regular expressions are not built into the language: the \texttt{regex} module provides them,
+written in Phorm. Its engine does not backtrack, so a search takes time linear in the text, and
+it is Unicode-aware by default (\texttt{.}, classes and \texttt{\textbackslash b} work on code
+points of UTF-8 text). The module is not part of \texttt{std}; a program imports it explicitly:
+
+\begin{lstlisting}
+import std;
+import regex;
+\end{lstlisting}
+
+The \texttt{re} module binds PCRE2 (Perl Compatible Regular Expressions) instead, for a program
+that wants PCRE2 itself; it is also the reference \texttt{regex} is tested against. Its literal
+is \texttt{re\_/pattern/flags} and its types are its own (\texttt{Re}, \texttt{ReGlobal},
+\texttt{ReMatch}), so a program importing both qualifies the type names
+(\texttt{regex.Re}, \texttt{re.Re}).
+
+\subsubsection{Regex Literals}
+
+A regex literal is a \texttt{\#literal} sigil the \texttt{regex} module defines: the bare
+\texttt{/pattern/flags}, where a \texttt{/} cannot be division (in operand position), or
+\texttt{re/pattern/flags}, which a pattern starting with \texttt{/} or \texttt{*} needs, since
+\texttt{//} and \texttt{/*} open comments. The pattern is checked when the program is compiled:
+a malformed one is a compile error at the literal. The literal is an \texttt{Re}, or with the
+\texttt{g} flag an \texttt{ReGlobal}.
+
+\begin{lstlisting}
+Re hello = /hello/;                // simple pattern
+Re email = /\w+@\w+\.\w+/;         // character classes and escapes
+Re caseless = /pattern/i;          // case-insensitive
+Re spelled = re/colou?r/;          // the prefixed form
+Re star = re/\*+/;                 // a pattern that starts with * needs it
+ReGlobal every = /\d+/g;           // all matches
+\end{lstlisting}
+
+A pattern known only at run time is compiled by \texttt{re\_compile} (or
+\texttt{re\_compile\_global}), which returns the error rather than stopping the program;
+\texttt{to\_string} renders a \texttt{RegexError}:
+
+\begin{lstlisting}
+Result<RegexError, Re> built = re_compile("(\\d+)-(\\d+)", "");
+if (built.tag == Result<RegexError, Re>::error) {
+    print(`bad pattern: {to_string(built.error)}`);
+    return 1;
+}
+Re range = built.ok;
+\end{lstlisting}
+
+\subsubsection{Regex Flags}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Flag} & \textbf{Description} \\
+\midrule
+\texttt{i} & Case-insensitive matching \\
+\texttt{m} & Multiline mode (\texttt{\^{}} and \texttt{\$} match line boundaries) \\
+\texttt{s} & Dotall mode (\texttt{.} matches newlines) \\
+\texttt{x} & Extended mode (whitespace ignored, comments allowed) \\
+\texttt{u} & Unicode mode, the default; accepted so a PCRE2 flag string works.
+             \texttt{(?-u)} in the pattern turns it off \\
+\texttt{g} & Global: the literal is an \texttt{ReGlobal}, which matches every occurrence \\
+\bottomrule
+\end{tabular}
+\caption{Regex flags}
+\end{table}
+
+\subsubsection{Match Operators}
+
+\texttt{=\textasciitilde} tests whether a \texttt{string} or \texttt{char*} matches an
+\texttt{Re}, and \texttt{!\textasciitilde} whether it does not. With an \texttt{ReGlobal},
+\texttt{=\textasciitilde} returns every match as a \texttt{CaptureSet}.
+
+\begin{lstlisting}
+string s = "hello world";
+
+if (s =~ /hello/) {
+    print("Found hello!");
+}
+if (s =~ /HELLO/i) {
+    print("Found (case-insensitive)!");
+}
+if (s !~ /goodbye/) {
+    print("No goodbye found");   // This prints
+}
+CaptureSet words = s =~ /\w+/g;    // two matches
+\end{lstlisting}
+
+\subsubsection{Functions}
+
+\begin{lstlisting}
+bool m = match(&s, /wor/);                    // like =~
+CaptureSet first = find(&s, /o(\w)/);         // the first match and its groups
+Match? where = find_match(&s, /o/);           // the first match's bounds only
+CaptureSet all = find_all(&s, /o/);           // every match
+int n = count_matches(&s, /o/);               // how many, without the groups
+Array<string_view> parts = split(&s, /\s+/);  // the text between matches
+string one = replace(&s, /o/, "0");           // "hell0 world"
+string each = replace_all(&s, /o/, "0");      // "hell0 w0rld"
+\end{lstlisting}
+
+In a replacement, \texttt{\$n} and \texttt{\$\{n\}} insert group \emph{n}, \texttt{\$\{name\}}
+a named group, \texttt{\$\&} the whole match and \texttt{\$\$} a \texttt{\$}, as in PCRE2. A
+group that did not take part in the match inserts nothing. Any other \texttt{\$}, or a group
+the pattern does not have, stops the program with a message naming the replacement.
+
+\begin{lstlisting}
+string date = "2026-12-08";
+string dmy = replace(&date, /(\d+)-(\d+)-(\d+)/, "$3/$2/$1");   // "08/12/2026"
+string y = replace(&date, /(?<year>\d{4})/, "${year}!");        // "2026!-12-08"
+string tagged = replace_all(&date, /\d+/, "<$&>");             // "<2026>-<12>-<08>"
+\end{lstlisting}
+
+\subsection{Captures}
+
+A search's matches come back as a \texttt{CaptureSet}: \texttt{find} gives at most one,
+\texttt{find\_all} and \texttt{=\textasciitilde} with an \texttt{ReGlobal} every one.
+\texttt{count(\&cs)} is how many; \texttt{at(\&cs, i)} is match \emph{i} as a
+\texttt{Captures}, whose \texttt{start} and \texttt{end} are the whole match's byte offsets;
+and \texttt{group(\&c, g)} is group \emph{g} as a \texttt{string\_view?}, empty for a group
+that did not take part in the match. Group~0 is the whole match; groups 1, 2, \ldots{} are
+numbered in the order their parentheses open. A \texttt{CaptureSet} is iterable.
+
+\begin{lstlisting}
+string addr = "user@example.com";
+CaptureSet found = find(&addr, /(\w+)@(\w+)\.(\w+)/);
+if (count(&found) == 1) {
+    Captures c = at(&found, 0);
+    print(`Full match: {group(&c, 0).value}`);   // "user@example.com"
+    print(`User: {group(&c, 1).value}`);         // "user"
+    print(`Domain: {group(&c, 2).value}`);       // "example"
+}
+
+string log = "a1 b22 c333";
+for find_all(&log, /[a-z](\d+)/) : c {
+    print(`{c.start}..{c.end}: {group(&c, 1).value}`);   // 0..2: 1, 3..6: 22, 7..11: 333
+}
+\end{lstlisting}
+
+The views point into the subject, not into copies: a \texttt{CaptureSet} and its groups are
+valid while the string searched is.
+
+\subsection{Void Type}
+
+The \texttt{void} type represents the absence of a value. It is used as:
+
+\begin{itemize}
+    \item Return type for functions that don't return a value
+    \item Base type for generic pointers (\texttt{void*})
+\end{itemize}
+
+\begin{lstlisting}
+function print_message(string msg) -> void {
+    print(msg);
+    // No return statement needed
+}
+\end{lstlisting}
+
+\section{Pointer Types}
+
+Pointer types represent memory addresses.
+
+\subsection{Pointer Declaration}
+
+Pointers are declared using the \texttt{*} suffix:
+
+\begin{lstlisting}
+int* p;         // Pointer to int
+float* q;       // Pointer to float
+void* generic;  // Generic pointer
+\end{lstlisting}
+
+\subsection{Pointer Operations}
+
+\begin{lstlisting}
+int x = 42;
+int* p = &x;    // Address-of operator
+int val = *p;   // Dereference operator (val = 42)
+\end{lstlisting}
+
+\subsection{Auto-Dereferencing}
+
+Phorm automatically dereferences pointers for value operations:
+
+\begin{lstlisting}
+int* p = &x;
+int result = p + 5;     // Equivalent to: *p + 5
+\end{lstlisting}
+
+Explicit pointer arithmetic requires the \texttt{@} suffix (see Section~\ref{sec:pointer-arithmetic}).
+
+\subsection{Null Pointers}
+
+The \texttt{null} literal represents a null pointer with context-sensitive typing:
+
+\begin{lstlisting}
+int* p = null;          // null typed as int*
+if (p == null) { }      // null typed from p's type
+void* generic = null;   // null typed as void*
+\end{lstlisting}
+
+\subsection{Generic Pointers (u8*)}
+
+The \texttt{u8*} type (pointer-to-unsigned-byte) serves as Phorm's generic pointer,
+equivalent to C's \texttt{void*}:
+
+\begin{itemize}
+    \item Implicitly converts to/from any typed pointer \texttt{T*} in function arguments
+    \item Used by low-level memory intrinsics (\texttt{alloc}, \texttt{free}, \texttt{memcpy}, etc.)
+    \item Explicit casts use \texttt{Type*(expr)} syntax
+\end{itemize}
+
+\begin{lstlisting}
+u8* raw = alloc(sizeof<int>());   // Generic allocation
+int* ip = int*(raw);              // Cast to typed pointer
+free(ip);                         // Implicit int* -> u8*
+\end{lstlisting}
+
+\subsection{Pointer Type Casts}
+
+Explicit pointer casts convert between pointer types using \texttt{Type*(expr)} syntax:
+
+\begin{lstlisting}
+int* ip = int*(raw_ptr);    // Cast to int*
+u8* bp = u8*(typed_ptr);    // Cast to u8* (byte pointer)
+double* dp = double*(bp);   // Cast to double*
+\end{lstlisting}
+
+Only pointer-to-pointer casts are allowed. The cast is a no-op at the machine level---it
+reinterprets the address without changing the underlying value.
+
+\section{Rvalue Reference Types}
+
+Rvalue reference types (\texttt{T\&\&}) represent values whose ownership can be
+transferred. They are used in parameter declarations for move constructors and
+move-aware functions:
+
+\begin{lstlisting}
+// Move constructor (function whose name is the type and whose
+// single parameter is `T&&`)
+function<T> Array(Array<T>&& src) -> Array<T> { ... }
+
+// Move-aware function
+function<T> push(Array<T> arr, T&& val) -> size_t { ... }
+\end{lstlisting}
+
+\texttt{T\&\&} parameters are passed by address (like borrowed \texttt{T}) but the
+callee owns the data at that address. The \texttt{move()} expression produces a
+\texttt{T\&\&} type, enabling overload resolution to pick the move-aware overload
+over the copy overload. See Chapter~\ref{ch:memory} for details on move semantics.
+A type with no cleanup (a POD) is never given up: any POD value binds its
+\texttt{T\&\&} as a copy (one step worse than binding \texttt{T}, so a by-value overload
+beside it still wins), and \texttt{move()} of a POD is a plain copy. So one generic
+\texttt{function<T> f(T\&\& v)} serves an \texttt{int} and a \texttt{string}.
+
+Ownership transfers only when the target actually takes it---a \texttt{T\&\&}
+parameter, or a variable initializer whose move/copy constructor consumes the
+source. When the target is an ordinary \emph{borrowed} parameter (the default for
+any \texttt{needsCleanup} type \texttt{T}, where the callee reads through the
+address and the caller retains ownership), \texttt{move()} degrades to a plain
+borrow: the source is still marked moved-from for use-after-move checking, but the
+caller keeps ownership and runs the destructor at the end of its own scope. A
+borrowing callee never owns---and therefore never drops---the value, so
+\texttt{f(move(x))} into a borrowed parameter is equivalent to \texttt{f(x)} for
+ownership purposes.
+
+\texttt{T\&\&} cannot be used as a variable type---only in parameter declarations.
+\texttt{T} values cannot implicitly convert to \texttt{T\&\&}; the \texttt{move()}
+keyword is required. A variable declared \texttt{auto} and initialized with
+\texttt{move(x)} is an owned \texttt{T}, not a \texttt{T\&\&}: \texttt{auto} drops
+the reference.
+
+Inside the function, a named \texttt{T\&\&} parameter is an lvalue of type
+\texttt{T}. Calls and operators resolve on it exactly as on any \texttt{T}
+(\texttt{len(s)} for \texttt{string\&\& s} is \texttt{len(string)}); reading it,
+writing it and taking its address work on the value the callee owns. Passing it on
+is a copy---rejected for a non-copyable \texttt{T}---unless it is moved again:
+
+\begin{lstlisting}
+function keep(string&& s) -> int { return int(len(s)); }        // s is a string
+function pass(string&& s) -> int { return keep(move(s)); }      // ownership moves on
+\end{lstlisting}
+
+\section{Array Types}
+
+Arrays represent contiguous sequences of elements. The array type is provided by
+the \texttt{array} module (part of \texttt{std}) as a generic struct \texttt{Array<T>}. The syntax \texttt{T[]} is
+syntactic sugar for \texttt{Array<T>}.
+
+\subsection{Array Declaration}
+
+Arrays are declared using the \texttt{[]} suffix, which is equivalent to the
+explicit generic form \texttt{Array<T>}:
+
+\begin{lstlisting}
+int[] numbers;             // equivalent to Array<int>
+float[] values;            // equivalent to Array<float>
+Point[] points;            // equivalent to Array<Point>
+\end{lstlisting}
+
+\subsection{Array Literals}
+
+Arrays can be initialized with literals:
+
+\begin{lstlisting}
+int[] nums = [1, 2, 3, 4, 5];
+string[] names = ["Alice", "Bob", "Charlie"];
+\end{lstlisting}
+
+\subsection{Array Memory Layout}
+
+An \texttt{Array<T>} is a 24-byte struct holding its length and capacity beside
+the pointer to its elements:
+
+\begin{verbatim}
+Array<T>:  [T* ptr (8)] [size_t length (8)] [size_t capacity (8)]
+                |
+                v
+Heap:      [elem0] [elem1] ...    (ptr is the allocation itself)
+\end{verbatim}
+
+\begin{itemize}
+    \item A zero-initialized array is the empty array: null \texttt{ptr}, no allocation.
+    \item \texttt{ptr} is the allocation, so the elements start at the allocator's
+          64-byte boundary, which a vector loop over them can rely on.
+    \item \texttt{len} and \texttt{capacity} read a field, without touching the heap.
+\end{itemize}
+
+\texttt{string} and \texttt{small\_array} keep an 8-byte heap arm instead: the
+\texttt{thin\_array} module's \texttt{ThinArray<T>}, a single pointer with the
+length and capacity in a 16-byte header before the elements.
+
+\subsection{Array Operations}
+
+\begin{lstlisting}
+int[] arr = [10, 20, 30, 40];
+
+// Indexing
+int first = arr[0];     // first = 10
+arr[1] = 25;            // Modify element
+\end{lstlisting}
+
+\subsubsection{Query Functions}
+
+These functions are provided by the \texttt{array} module. Note that \texttt{len()} and
+\texttt{capacity()} return \texttt{size\_t}, not \texttt{int}.
+
+\begin{lstlisting}
+int[] arr = [10, 20, 30, 40];
+
+size_t length = len(arr);       // 4
+size_t cap = capacity(arr);     // >= 4
+bool isEmpty = empty(arr);      // false
+
+int f = front(arr);             // 10 (first element)
+int b = back(arr);              // 40 (last element)
+
+int* start = begin(arr);        // Pointer to first element
+int* finish = end(arr);         // Pointer past last element
+
+bool has30 = contains(arr, 30); // true
+size_t idx = find(arr, 30);     // 2 (index of element, or NPOS if not found)
+\end{lstlisting}
+
+\subsubsection{Reading an Array through a const receiver}
+
+A \texttt{const} array is readable through the same names, following the C++
+shape: a const receiver yields a \emph{const} pointer.
+
+\begin{lstlisting}
+function total(const Array<int> a) -> int {   // or: int[] const a
+    int sum = 0;
+    for 0..len(a) : i { sum += a[i]; }        // a[i] -> const int*
+    return sum;
+}
+\end{lstlisting}
+
+How many definitions that costs follows one rule. A reader returning a
+\emph{value} takes a const receiver in a \textbf{single} definition, because
+adding \texttt{const} to an argument is implicit and a mutable receiver binds to
+it: \texttt{len}, \texttt{capacity}, \texttt{empty}, \texttt{contains},
+\texttt{find}. Only a reader handing back a \emph{pointer into} the container
+needs both forms, because only there does the return type differ:
+\texttt{at}, \texttt{operator []}, \texttt{front}, \texttt{back}.
+
+\textbf{\texttt{const int[]} is the read-only array.} \texttt{[]} is a type
+suffix the \texttt{array} module defines, and a type suffix applies before
+anything else in the type, a leading \texttt{const} included, so
+\texttt{const int[]}, \texttt{int[] const} and \texttt{const Array<int>} are one
+type. A fixed buffer follows C instead: a const buffer is a buffer of const
+elements, so \texttt{const int<4>} is \texttt{(const int)<4>}.
+
+A const container has a const \texttt{begin}/\texttt{end} pair returning
+\texttt{const T*}: nothing is written through one, but the pointer itself
+rebinds and advances, so a plain for-each over a const container binds each
+element as \texttt{const T*}.
+
+\texttt{find()} returns \texttt{size\_t}. When the element is not found, it
+returns the sentinel value \texttt{NPOS} (maximum \texttt{size\_t}), not
+\texttt{-1}.
+
+\subsubsection{Mutating Functions}
+
+Mutating functions take \texttt{Array<T>*} (a pointer to the array) because they
+modify the array in place. The compiler's auto-ref feature inserts \texttt{\&}
+automatically when you pass an lvalue:
+
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+
+// Add/remove elements (auto-ref inserts & for you)
+push(&arr, 40);                 // arr = [10, 20, 30, 40]
+int last = pop(&arr);           // last = 40, arr = [10, 20, 30]
+
+insert(&arr, 1, 15);            // arr = [10, 15, 20, 30]
+erase(&arr, 1);                 // arr = [10, 20, 30]
+
+// Capacity management
+reserve(&arr, 100);             // Pre-allocate space
+resize(&arr, 5);                // arr = [10, 20, 30, 0, 0]
+clear(&arr);                    // arr = [] (keeps capacity)
+
+// Concatenation (non-mutating, returns new array)
+int[] a = [1, 2];
+int[] b = [3, 4];
+int[] c = concat(a, b);         // c = [1, 2, 3, 4]
+\end{lstlisting}
+
+\subsection{Array Iteration}
+
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+
+// Element iteration
+for arr: elem {
+    print(elem);
+}
+
+// With index
+for arr: elem, idx {
+    print(idx, elem);
+}
+
+// Const iteration (read-only)
+for arr: const elem {
+    print(elem);       // OK
+    // elem = 0;       // Error: cannot assign to const
+}
+\end{lstlisting}
+
+\section{Buffer Types}
+
+Buffers are fixed-size, stack-allocated arrays. Unlike dynamic arrays (\texttt{Array<T>},
+which are heap-allocated), buffers store elements inline on the stack with a
+compile-time-known element count. Angled brackets are used consistently for
+compile-time entities throughout the language.
+
+\subsection{Buffer Declaration}
+
+Buffer types are declared by appending \texttt{<N>} to an element type:
+
+\begin{lstlisting}
+int<5> nums;                     // 5 ints on the stack, zero-initialized
+double<3> coords = [1.0, 2.0, 3.0]; // Initialized with buffer literal
+int<4> data = [10, 20, 30, 40]; // Initialized with buffer literal
+\end{lstlisting}
+
+\subsection{Buffer Literals}
+
+Buffer literals use square brackets \texttt{[expr, ...]} and support type inference:
+
+\begin{lstlisting}
+auto buf = [1, 2, 3];           // Inferred as int<3>
+auto coords = [1.0, 2.0, 3.0]; // Inferred as double<3>
+int<5> partial = [1, 2];        // Remaining elements zero-initialized
+\end{lstlisting}
+
+\subsection{Buffer Memory Layout}
+
+Buffers are value types stored inline on the stack frame:
+
+\begin{lstlisting}
+// Stack layout for int<3> buf:
+//   [RBP + offset + 0]:  element 0  (4 bytes)
+//   [RBP + offset + 4]:  element 1  (4 bytes)
+//   [RBP + offset + 8]:  element 2  (4 bytes)
+// Total: 3 * sizeof(int) = 12 bytes
+// Variable register holds address of element 0 (LEA)
+\end{lstlisting}
+
+There is no metadata header (no capacity or size fields). The length is known statically from the type.
+
+\subsection{Buffer Operations}
+
+Buffers support indexing, iteration, and a subset of array operations:
+
+\begin{lstlisting}
+int<4> buf = [10, 20, 30, 40];
+int x = buf[2];                  // Indexing: 30
+buf[0] = 99;                     // Element assignment
+int n = int(len(buf));           // Length: 4 (compile-time constant)
+bool e = empty(buf);             // Always false for N > 0
+
+for buf : val {                  // For-each iteration
+    print(`{val}`);
+}
+
+bool found = contains(buf, 30); // Linear search
+size_t idx = find(buf, 20);     // Returns index or -1
+\end{lstlisting}
+
+Dynamic sizing operations (\texttt{push}, \texttt{pop}, \texttt{clear}, \texttt{resize}, etc.)
+are not available on buffers since their size is fixed at compile time.
+
+\paragraph{Index range.} An index into a \texttt{T<N>} buffer must lie in
+\texttt{[0, N)}. Indexing outside that range is \emph{undefined behaviour}, as in C
+and C++: the program is not required to read or write the element's neighbours, and
+the compiler assumes every buffer access stays inside its buffer. A buffer that is a
+struct field therefore never aliases the struct's other fields through its index,
+which is what lets those fields be kept in registers while the buffer is written.
+Debug builds check the range.
+
+\subsection{Buffers vs Arrays}
+
+\begin{itemize}
+\item \textbf{Arrays} (\texttt{int[]}) are heap-allocated with dynamic size. They support \texttt{push}, \texttt{pop}, and resizing.
+\item \textbf{Buffers} (\texttt{int<N>}) are stack-allocated with fixed size. They have zero allocation overhead and are passed by pointer like structs.
+\end{itemize}
+
+\section{Map Types}
+
+Maps (hash maps) are key-value containers with O(1) average lookup time.
+Maps are provided by the \texttt{umap} module (part of \texttt{std}) as generic structs
+(\texttt{umap<K,V>}), not built-in compiler types.
+
+\subsection{Map Declaration}
+
+Maps are declared using parameterized type syntax specifying key and value types:
+
+\begin{lstlisting}
+umap<int, int> counts;           // Map from int to int
+umap<int, string> names;         // Map from int to string
+umap<string, float> scores;      // Map from string to float
+\end{lstlisting}
+
+\subsection{Map Literals}
+
+Maps are initialized with brace literals containing key-value pairs:
+
+\begin{lstlisting}
+umap<int, int> m = {1: 100, 2: 200, 3: 300};
+umap<string, int> ages = {"alice": 30, "bob": 25};
+umap<int, int> empty;            // Empty map (default-constructed; {} is a block expr)
+\end{lstlisting}
+
+With \texttt{auto}, the type is inferred from the literal:
+
+\begin{lstlisting}
+auto m = {1: 100, 2: 200};      // Inferred as umap<int, int>
+auto s = {"key": "value"};      // Inferred as umap<string, string>
+\end{lstlisting}
+
+\subsection{Map Operations}
+
+\begin{lstlisting}
+umap<int, string> m = {1: "one", 2: "two"};
+
+// Access and modify
+string val = get(m, 1);         // val = "one"
+set(m, 3, "three");             // Insert new entry
+m[4] = "four";                  // Index syntax for set
+string v = m[1];                // Index syntax for get
+
+// Query
+bool found = contains(m, 2);    // found = true
+int count = len(m);             // count = 4
+bool isEmpty = empty(m);        // false
+
+// Modification
+remove(m, 1);                   // Delete entry
+clear(m);                       // Remove all entries
+\end{lstlisting}
+
+\subsection{Map Iteration}
+
+Iterate over map entries using for-each syntax:
+
+\begin{lstlisting}
+umap<int, string> m = {1: "a", 2: "b", 3: "c"};
+
+for m: key, val {
+    print(key);
+    print(val);
+}
+\end{lstlisting}
+
+Note: Index binding is not supported for map iteration (unlike arrays).
+
+\subsection{Map Implementation}
+
+Maps are implemented as generic structs using open addressing with Robin Hood
+probing. The internal layout (bucket arrays, load factor, etc.) is an
+implementation detail of the module and may change between versions.
+See \texttt{scripts/modules/umap.phorm} for the current implementation.
+
+\section{Ordered Map Types (BTree)}
+
+Ordered maps (\texttt{omap<K,V>}) are key-value containers that maintain keys in
+sorted order, providing O(log n) operations. Like \texttt{umap}, ordered maps are
+generic structs, from the \texttt{omap} module (part of \texttt{std}). Use \texttt{omap} when you need
+ordered iteration or range queries.
+
+\subsection{BTree Declaration}
+
+BTrees are declared using parameterized type syntax:
+
+\begin{lstlisting}
+omap<int, string> orderedNames;     // Ordered map from int to string
+omap<string, int> sortedCounts;     // Ordered map from string to int
+\end{lstlisting}
+
+\subsection{BTree Literals}
+
+BTrees use the same literal syntax as maps, with type inference from the declaration:
+
+\begin{lstlisting}
+omap<int, string> tree = {1: "one", 3: "three", 2: "two"};
+// Keys stored in sorted order: 1, 2, 3
+\end{lstlisting}
+
+\subsection{BTree Operations}
+
+BTrees support the same basic operations as maps:
+
+\begin{lstlisting}
+omap<int, string> t = {1: "one", 2: "two"};
+
+// Access and modify
+string val = get(t, 1);             // val = "one"
+set(t, 3, "three");                 // Insert new entry
+t[4] = "four";                      // Index syntax for set
+string v = t[1];                    // Index syntax for get
+
+// Query
+bool found = contains(t, 2);        // found = true
+int count = len(t);                 // count = 4
+
+// Modification
+remove(t, 1);                       // Delete entry
+clear(t);                           // Remove all entries
+\end{lstlisting}
+
+\subsection{Range Operations}
+
+BTrees provide range query operations not available on hash maps:
+
+\begin{lstlisting}
+omap<int, string> t = {10: "a", 20: "b", 30: "c", 40: "d"};
+
+// lower_bound: first key >= given key
+auto it = lower_bound(t, 25);       // Points to key 30
+
+// upper_bound: first key > given key
+auto it2 = upper_bound(t, 20);      // Points to key 30
+\end{lstlisting}
+
+\subsection{BTree Iteration}
+
+Iteration visits entries in key order:
+
+\begin{lstlisting}
+omap<int, string> t = {3: "c", 1: "a", 2: "b"};
+
+for t: key, val {
+    print(`{key} {val}`);
+}
+// Output (in sorted order):
+// 1 a
+// 2 b
+// 3 c
+\end{lstlisting}
+
+\subsection{Ordered Key Types}
+
+BTree keys must support ordering. The following types can be used:
+
+\begin{itemize}
+    \item All numeric types (\texttt{int}, \texttt{float}, \texttt{double}, etc.)
+    \item \texttt{bool}, \texttt{char}, \texttt{string}
+    \item User-defined struct types with \texttt{operator <} defined
+\end{itemize}
+
+\subsubsection{User-Defined Ordered Types}
+
+User-defined struct types can be used as BTree keys by defining:
+
+\begin{lstlisting}
+struct Point { int x; int y; }
+
+operator < (Point a, Point b) -> bool {
+    if (a.x != b.x) return a.x < b.x;
+    return a.y < b.y;
+}
+
+function main() -> int {
+    omap<Point, string> labels;
+    set(labels, Point{1, 2}, "first");
+    set(labels, Point{0, 5}, "second");
+
+    // Iteration visits in Point order
+    for labels: key, val {
+        print(`{key.x} {key.y} {val}`);
+    }
+    // Output: 0 5 second, then 1 2 first
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{Ordered Map Implementation}
+
+Ordered maps are implemented as a B-tree (order 10) using
+generic structs. The \texttt{omap<K,V>} struct contains a root pointer and
+a count field. Nodes store up to 9 keys with child pointers for internal
+nodes. See \texttt{scripts/modules/omap.phorm} for the current implementation.
+
+\subsection{Map vs BTree Comparison}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operation} & \textbf{umap<K,V>} & \textbf{omap<K,V>} \\
+\midrule
+Lookup & O(1) average & O(log n) \\
+Insert & O(1) average & O(log n) \\
+Delete & O(1) average & O(log n) \\
+Iteration order & Undefined & Sorted by key \\
+Range queries & Not supported & lower\_bound, upper\_bound \\
+Key requirement & HASHABLE & ORDERED \\
+\bottomrule
+\end{tabular}
+\caption{Map vs BTree comparison}
+\end{table}
+
+\section{Set Types}
+
+Sets are unordered or ordered collections of unique elements. Phorm provides two set types:
+\begin{itemize}
+    \item \texttt{uset<T>} --- Hash set with O(1) average operations
+    \item \texttt{oset<T>} --- Ordered set with O(log n) operations, maintains sorted order
+\end{itemize}
+
+\subsection{Hash Set (uset)}
+
+Hash sets use a hash table for O(1) average-case operations:
+
+\begin{lstlisting}
+uset<int> numbers = <10, 20, 30>;   // Buffer literal, lifted into the set
+uset<string> names = <"alice", "bob">;
+
+// Or build incrementally
+uset<int> empty;                    // Empty hash set (default-constructed)
+add(empty, 10);                     // Returns true (newly inserted)
+add(empty, 10);                     // Returns false (duplicate)
+
+// Querying
+bool found = contains(numbers, 10);  // true
+int count = len(numbers);            // 3
+
+// Removal
+remove(numbers, 10);            // Returns true (removed)
+clear(numbers);                 // Remove all elements
+\end{lstlisting}
+
+Hash set elements must be hashable (define \texttt{operator ==} and \texttt{function hash}).
+
+\subsection{Ordered Set (oset)}
+
+Ordered sets use a B-tree for O(log n) operations with sorted iteration:
+
+\begin{lstlisting}
+oset<int> sortedNumbers = <30, 10, 20>;  // Buffer literal, lifted into the set
+
+// Iteration is in sorted order
+for sortedNumbers: elem {
+    print(elem);                // Prints: 10, 20, 30
+}
+
+// Range queries - returns iterator
+auto lb = lower_bound(sortedNumbers, 15);  // Iterator at 20
+auto ub = upper_bound(sortedNumbers, 20);  // Iterator at 30
+\end{lstlisting}
+
+Ordered set elements must be orderable (define \texttt{operator <}).
+
+\subsection{Set Iteration}
+
+Both set types support for-each iteration:
+
+\begin{lstlisting}
+uset<int> hs = <1, 2, 3>;
+
+int sum = 0;
+for hs: elem {
+    sum = sum + elem;
+}
+// sum = 6 (order undefined for uset)
+
+oset<int> s = <30, 10, 20>;
+
+for s: elem {
+    print(elem);    // Prints in order: 10, 20, 30
+}
+\end{lstlisting}
+
+\subsection{Set with Struct Elements}
+
+Custom struct types can be used as set elements:
+
+\begin{lstlisting}
+struct Point { int x; int y; }
+
+// For uset: define hash and equality
+function hash(Point p) -> size_t {
+    return hash(p.x) ^ (hash(p.y) * 31);
+}
+operator == (Point a, Point b) -> bool {
+    return a.x == b.x && a.y == b.y;
+}
+
+uset<Point> points;
+add(points, Point{1, 2});
+add(points, Point{3, 4});
+add(points, Point{1, 2});       // Duplicate, not added
+// len(points) == 2
+
+// For set: define ordering
+operator < (Point a, Point b) -> bool {
+    if (a.x != b.x) { return a.x < b.x; }
+    return a.y < b.y;
+}
+
+oset<Point> orderedPoints;
+add(orderedPoints, Point{2, 0});
+add(orderedPoints, Point{1, 1});
+// Iteration yields: Point{1,1}, Point{2,0}
+\end{lstlisting}
+
+\subsection{uset vs oset Comparison}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+Operation & uset<T> & oset<T> \\
+\midrule
+Add & O(1) average & O(log n) \\
+Contains & O(1) average & O(log n) \\
+Remove & O(1) average & O(log n) \\
+Iteration order & Undefined & Sorted \\
+Range queries & Not supported & lower\_bound, upper\_bound \\
+Element requirement & HASHABLE & ORDERED \\
+\bottomrule
+\end{tabular}
+\caption{uset vs oset comparison}
+\end{table}
+
+\section{Struct Types}
+
+Structs are user-defined composite types with named fields.
+
+\subsection{Struct Declaration}
+
+\begin{lstlisting}
+struct Point {
+    int x;
+    int y;
+}
+
+struct Rectangle {
+    Point top_left;
+    Point bottom_right;
+}
+\end{lstlisting}
+
+\subsection{Scoped Type Aliases}
+
+Structs can define scoped type aliases using \texttt{using} declarations inside the body.
+These aliases are resolved at compile time and are accessible via the \texttt{::} operator.
+
+\begin{lstlisting}
+struct<T> Container {
+    using element_type = T;
+    T* data;
+    size_t count;
+};
+
+// Access via concrete specialization:
+Container<int>::element_type x = 42;  // x is int
+
+// Access via type parameter in generic code:
+function<T> first(T c) -> T::element_type {
+    return c.data[0];
+}
+\end{lstlisting}
+
+Scoped aliases are automatically defined on built-in container types:
+\begin{itemize}
+  \item \texttt{Array<T>} defines \texttt{element\_type = T}
+  \item Buffer types (\texttt{T<N>}) define \texttt{element\_type = T}
+  \item Pointer types (\texttt{T*}) define \texttt{element\_type = T}
+\end{itemize}
+
+This enables fully generic algorithms that work across all container types:
+\begin{lstlisting}
+function<T, C> sort(T arr, C less) -> void {
+    T::element_type a = arr[i];   // element type extracted from container
+    T::element_type* p = begin(arr) +@ i;  // pointer to element
+    // ...
+}
+\end{lstlisting}
+
+\subsection{Struct Literals}
+
+Structs are initialized with positional field values:
+
+\begin{lstlisting}
+Point p = Point{10, 20};
+Rectangle r = Rectangle{Point{0, 0}, Point{100, 100}};
+\end{lstlisting}
+
+\subsection{Field Access}
+
+Fields are accessed using the \texttt{.} operator:
+
+\begin{lstlisting}
+Point p = Point{5, 10};
+int x_coord = p.x;      // x_coord = 5
+p.y = 15;               // Modify field
+\end{lstlisting}
+
+\subsection{Nested Field Access}
+
+Field access chains for nested structs:
+
+\begin{lstlisting}
+Rectangle r = Rectangle{Point{0, 0}, Point{10, 10}};
+int x = r.bottom_right.x;   // x = 10
+\end{lstlisting}
+
+\subsection{Struct Memory Layout}
+
+Struct fields are laid out sequentially with alignment:
+
+\begin{lstlisting}
+struct Example {
+    char a;      // Offset 0, size 1
+    int b;       // Offset 8, size 8 (aligned to 8 bytes)
+    float c;     // Offset 16, size 4
+}
+// Total size: 24 bytes (with alignment)
+\end{lstlisting}
+
+\subsection{Constructors and Destructors}
+
+Structs can have user-defined constructors and destructors. A constructor
+is a regular function whose name matches the struct and whose return
+type is the struct; a destructor is a slim block declared with
+\texttt{destructor T \{ ... \}}. See Chapter~\ref{ch:functions} for
+the full description --- this subsection sketches the surface.
+
+\subsubsection{Constructor}
+
+A constructor is a function with the same name as the struct,
+returning the struct, that builds the value as a local and returns it:
+
+\begin{lstlisting}
+struct Resource {
+    int handle;
+    int[] data;
+};
+
+function Resource() -> Resource {
+    Resource r;
+    r.data = [0, 0, 0, 0];
+    r.handle = 1;
+    return r;
+}
+
+function main() -> int {
+    Resource r = Resource();   // explicit call to default constructor
+    return r.handle;           // Returns 1
+}
+\end{lstlisting}
+
+\textbf{Bare \texttt{Resource r;}} would be pure zero-init --- it would
+\emph{not} invoke the constructor. To run the constructor, the
+declaration must explicitly call it (\texttt{= Resource()} or
+\texttt{= Resource(args)}).
+
+\subsubsection{Parameterized and Overloaded Constructors}
+
+Multiple constructors with different signatures are supported, the
+same way ordinary function overloads are:
+
+\begin{lstlisting}
+struct Point { int x; int y; };
+
+function Point(int x, int y) -> Point {
+    Point r; r.x = x; r.y = y; return r;
+}
+
+function Point(int val) -> Point {
+    Point r; r.x = val; r.y = val; return r;
+}
+
+function main() -> int {
+    Point a = Point(3, 7);  // Explicit 2-arg constructor
+    Point b = 5;            // Converting constructor (implicit)
+    Point z;                // Pure zero-init: (0, 0); no constructor call
+    return a.x + b.y + z.x; // 3 + 5 + 0 = 8
+}
+\end{lstlisting}
+
+\textbf{Explicit constructor call}: \texttt{Type(args...)} is just a
+plain function call returning \texttt{Type}. NRVO + the hidden-return-
+pointer ABI lower it to construct directly into the caller's slot
+when possible (no copy).
+
+\textbf{Converting constructor}: a single-parameter constructor whose
+parameter is not \texttt{T*} or \texttt{T\&\&} enables implicit
+initialization (\texttt{Point p = 5;} calls \texttt{function Point(int)
+-> Point}).
+
+\subsubsection{Destructor}
+
+A destructor is declared as \texttt{destructor T \{ body \}} (no
+parameter list, no \texttt{-> void} annotation). The value receiver is
+the implicit \texttt{this}. It runs automatically when a struct variable
+goes out of scope, before the built-in field cleanup:
+
+\begin{lstlisting}
+int g_freed = 0;
+
+struct Handle {
+    int id;
+};
+
+destructor Handle {
+    if (this.id != 0) {        // zero-safe: skip on all-zero bytes
+        g_freed = g_freed + 1;
+    }
+}
+
+function main() -> int {
+    {
+        Handle h = Handle(42);
+    }   // Destructor called here (scope exit)
+    return g_freed;  // Returns 1
+}
+\end{lstlisting}
+
+\textbf{Zero-safe-destructor contract.} Every destructor must be a safe
+no-op on all-zero bytes; the compiler enforces this at build time via
+\texttt{\#run}-wrapped validation. Types that genuinely cannot be
+zero-initialized opt out via the \texttt{NEEDS\_INIT} trait. See
+Chapter~\ref{ch:memory} for details.
+
+\subsubsection{Lifecycle Rules}
+
+\begin{itemize}
+    \item \textbf{Bare declaration}: \texttt{T x;} is pure zero-init,
+    no constructor invoked. Forbidden for \texttt{NEEDS\_INIT} types.
+    \item \textbf{Initialized declaration}: \texttt{T x = T(args);}
+    invokes the matching constructor.
+    \item \textbf{Reassignment}: Destructor runs on the old value,
+    then the new value is stored.
+    \item \textbf{Scope exit}: Destructor runs when the variable goes
+    out of scope.
+    \item \textbf{Function return}: Local variables are destroyed
+    after the return value is captured but before the caller resumes.
+    \item \textbf{Cleanup ordering}: Destructors run in reverse
+    declaration order (LIFO).
+\end{itemize}
+
+\subsubsection{Structs with Both Constructor and Destructor}
+
+\begin{lstlisting}
+int g_alive = 0;
+
+struct Tracked {
+    int id;
+};
+
+function Tracked(int id) -> Tracked {
+    Tracked r; r.id = id;
+    g_alive = g_alive + 1;
+    return r;
+}
+
+destructor Tracked {
+    if (this.id != 0) {        // zero-safe
+        g_alive = g_alive - 1;
+    }
+}
+
+function main() -> int {
+    Tracked a = Tracked(1);   // g_alive = 1
+    Tracked b = Tracked(2);   // g_alive = 2
+    return g_alive;           // Returns 2
+}                             // Destructors: g_alive = 0
+\end{lstlisting}
+
+\section{Enum Types}
+
+Phorm supports discriminated union enums (also known as tagged unions or algebraic data types). Enums can have variants with optional payloads, enabling type-safe handling of alternative values.
+
+\subsection{Simple Enum Declaration}
+
+Simple enums without payloads define named integer constants:
+
+\begin{lstlisting}
+enum Color : u8 {
+    Red,
+    Green,
+    Blue
+}
+\end{lstlisting}
+
+The tag type (e.g., \texttt{u8}, \texttt{u16}, \texttt{u32}, \texttt{u64}) specifies the underlying integer type. If omitted, it defaults to \texttt{u8}.
+
+Variant tag values are assigned in \textbf{declaration order}: the first variant has tag 0, second has tag 1, and so on. This ordering is guaranteed regardless of payload sizes.
+
+\subsection{Enums with Payloads}
+
+Variants can carry payload data of any type:
+
+\begin{lstlisting}
+enum Option : u8 {
+    Some(int),
+    None
+}
+
+enum Result : u8 {
+    Ok(int),
+    Error(string)
+}
+\end{lstlisting}
+
+\subsection{Enum Construction}
+
+Variants are constructed using qualified names:
+
+\begin{lstlisting}
+Color c = Color::Red;
+Option opt = Option::Some(42);
+Option none = Option::None;
+Result res = Result::Error("not found");
+\end{lstlisting}
+
+\subsection{Tag Access and Comparison}
+
+The \texttt{.tag} member returns the variant tag for comparison:
+
+\begin{lstlisting}
+Option opt = Option::Some(42);
+
+if (opt.tag == Option::Some) {
+    // Handle Some case
+}
+
+if (opt.tag == Option::None) {
+    // Handle None case
+}
+\end{lstlisting}
+
+\subsection{Payload Access}
+
+Payloads are accessed using the variant name as a member. This is a \textbf{runtime-checked} operation: reading the payload of a variant the value does not hold stops the program with an error, in every execution mode:
+
+\begin{lstlisting}
+Option opt = Option::Some(42);
+
+if (opt.tag == Option::Some) {
+    int value = opt.Some;  // Safe: we checked the tag
+    print("Got:", value);
+}
+
+// RUNTIME ERROR if tag doesn't match:
+// int bad = opt.Some;  // Stops the program if opt is None
+\end{lstlisting}
+
+\subsection{Destructuring in Switch}
+
+The preferred way to handle enum variants is destructuring in a switch
+statement, which binds the payload directly:
+
+\begin{lstlisting}
+switch (opt) {
+    case Option::Some(value):
+        print(`Got: {value}`);
+    case Option::None:
+        print("Nothing");
+}
+\end{lstlisting}
+
+See Chapter~\ref{ch:control-flow}, Section ``Enum Destructuring'' for full details.
+
+\subsection{Safe Payload Extraction with try\_get}
+
+The \texttt{try\_get} intrinsic safely extracts a payload, returning a boolean indicating success:
+
+\begin{lstlisting}
+enum Result : u8 { Ok(int), Error(string) }
+
+Result res = Result::Error("failed");
+int value;
+string msg;
+
+if (try_get(res.Ok, &value)) {
+    print("Success:", value);
+} else if (try_get(res.Error, &msg)) {
+    print("Error:", msg);
+}
+\end{lstlisting}
+
+The \texttt{try\_get} function:
+\begin{itemize}
+    \item Returns \texttt{true} if the variant matches, and assigns the payload to the target
+    \item Returns \texttt{false} if the variant doesn't match, leaving the target unchanged
+    \item Takes two arguments: \texttt{enumVar.VariantName} and \texttt{\&target}
+\end{itemize}
+
+\subsection{Memory Layout}
+
+Enum memory layout depends on whether any variant has a payload:
+
+\begin{itemize}
+    \item \textbf{Simple enums} (no payloads): Size equals tag type size (1, 2, 4, or 8 bytes)
+    \item \textbf{Enums with payloads}: Tag, then the largest payload directly after it, with
+          no padding between them. A total of 8 bytes or less is rounded up to the next power
+          of two (1, 2, 4 or 8), so a small enum fits one register; a larger one is exactly
+          tag plus payload. The enum is aligned to its tag type
+\end{itemize}
+
+\begin{lstlisting}
+// Simple enum: 1 byte
+enum Color : u8 { Red, Green, Blue }
+
+// Enum with payload: 8 bytes (1 + 4, rounded up to 8)
+enum Option : u8 { Some(int), None }
+
+// Enum with payload: 9 bytes (1 + 8; payload at offset 1)
+enum OptionD : u8 { Some(double), None }
+\end{lstlisting}
+
+\subsection{Recursive Types}
+
+Both enums and structs can reference their own type through containers, enabling
+recursive data structures without manual pointer indirection:
+
+\begin{lstlisting}
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(int),
+    Str(string),
+    Arr(JsonValue[]),              // Array of self
+    Obj(umap<string, JsonValue>)   // Map with self as value
+};
+
+struct TreeNode {
+    int value;
+    TreeNode[] children;    // Array of self
+};
+\end{lstlisting}
+
+This works because container types like \texttt{Array<T>} and \texttt{umap<K,V>}
+store their elements behind pointers---their own size is fixed regardless of
+\texttt{T}'s size. The compiler uses \emph{deferred type finalization}: when a
+generic container is specialized with an incomplete type, any dependent type whose
+layout requires the incomplete type's size (e.g., \texttt{UMapBucket<string, JsonValue>}
+which stores \texttt{JsonValue} inline as a field) is queued for re-finalization.
+Once the incomplete type is fully defined and its size is known, all deferred
+types are re-finalized with correct layout.
+
+This is notably more flexible than C++, where incomplete types cannot appear as
+inline value fields in template specializations---C++ would require
+\texttt{std::unique\_ptr<JsonValue>} or \texttt{JsonValue*} for the recursive
+case, forcing explicit heap indirection on the user. In Phorm, the indirection
+is handled transparently by the container.
+
+\section{Function Types}
+
+Functions have types based on their signature.
+
+\subsection{Function Pointer Types}
+
+Function pointers are declared with parameter and return types:
+
+\begin{lstlisting}
+// Function pointer type: (int, int) -> int
+function add(int a, int b) -> int {
+    return a + b;
+}
+
+// A function's name is its function-pointer value (`&add` is an error)
+auto func_ptr = add;
+\end{lstlisting}
+
+\subsection{Lambda Types}
+
+Lambda expressions have function types:
+
+\begin{lstlisting}
+// Lambda type: (int, int) -> int
+auto add = lambda (int x, int y) -> int {
+    return x + y;
+};
+\end{lstlisting}
+
+\section{Type Inference}
+
+The \texttt{auto} keyword enables automatic type deduction:
+
+\begin{lstlisting}
+auto x = 42;           // x: int
+auto y = 3.14;         // y: double
+auto s = "hello";      // s: char*
+auto arr = [1, 2, 3];  // arr: int[]
+\end{lstlisting}
+
+Type inference uses the type of the initializer expression.
+
+\section{Type Conversions}
+
+Phorm supports both implicit and explicit numeric type conversions with a
+focus on safety: implicit conversions only allow \emph{widening} (lossless),
+while \emph{narrowing} (potentially lossy) requires explicit casts.
+
+\subsection{Contextual Literal Type Inference}
+
+Numeric literals automatically infer their type from context, eliminating
+the need for explicit casts in common cases:
+
+\begin{lstlisting}
+i64 x = 5;          // 5 infers as i64 (not int)
+i16 y = 100;        // 100 infers as i16
+f32 pi = 3.14159;   // 3.14159 infers as f32 (not f64)
+i8 neg = -10;       // -10 infers as i8
+\end{lstlisting}
+
+This inference propagates through unary operators:
+
+\begin{lstlisting}
+i8 small = -128;    // Literal 128 infers as i8, then negated
+\end{lstlisting}
+
+\subsection{Implicit Widening Conversions}
+
+Phorm automatically performs \emph{widening} conversions when assigning,
+passing arguments, or returning values. Widening preserves the value exactly
+(or approximately for integer-to-float):
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{From} & \textbf{To (widening allowed)} \\
+\midrule
+\texttt{i8} & \texttt{i16}, \texttt{i32}, \texttt{i64}, \texttt{f32}, \texttt{f64} \\
+\texttt{i16} & \texttt{i32}, \texttt{i64}, \texttt{f32}, \texttt{f64} \\
+\texttt{i32} & \texttt{i64}, \texttt{f32}, \texttt{f64} \\
+\texttt{i64} & \texttt{f32}, \texttt{f64} \\
+\texttt{u8} & \texttt{u16}, \texttt{u32}, \texttt{u64}, \texttt{f32}, \texttt{f64} \\
+\texttt{u16} & \texttt{u32}, \texttt{u64}, \texttt{f32}, \texttt{f64} \\
+\texttt{u32} & \texttt{u64}, \texttt{f32}, \texttt{f64} \\
+\texttt{f32} & \texttt{f64} \\
+\bottomrule
+\end{tabular}
+\caption{Implicit widening conversions}
+\end{table}
+
+\begin{lstlisting}
+i32 small = 100;
+i64 big = small;        // OK: i32 -> i64 widening
+
+f32 x = 3.5;
+f64 y = x;              // OK: f32 -> f64 widening
+
+int n = 42;
+f64 d = n;              // OK: int -> f64 widening
+\end{lstlisting}
+
+Widening also applies to function arguments and return values:
+
+\begin{lstlisting}
+function takeI64(i64 x) -> i64 { return x * 2; }
+
+i32 val = 21;
+i64 result = takeI64(val);  // OK: i32 argument widens to i64
+\end{lstlisting}
+
+\subsection{Implicit Narrowing Rejection}
+
+Phorm rejects implicit \emph{narrowing} conversions at compile time,
+preventing accidental data loss:
+
+\begin{lstlisting}
+i64 big = 1000;
+i8 small = big;         // ERROR: Cannot implicitly narrow 'i64' to 'i8'
+
+f64 precise = 3.14159;
+f32 approx = precise;   // ERROR: Cannot implicitly narrow 'f64' to 'f32'
+
+f64 pi = 3.14;
+int truncated = pi;     // ERROR: Cannot implicitly narrow 'f64' to 'int'
+\end{lstlisting}
+
+The compiler error message suggests using an explicit cast:
+\begin{verbatim}
+error: Cannot implicitly narrow 'i64' to 'i8'. Use explicit cast: i8(value)
+\end{verbatim}
+
+\subsection{Explicit Cast Syntax}
+
+Explicit casts use Python-style function call syntax with the type name:
+
+\begin{lstlisting}
+TypeName(expression)
+\end{lstlisting}
+
+Cast expressions work with all numeric types:
+
+\begin{lstlisting}
+// Integer to integer (truncation/sign change)
+i64 big = 300;
+i8 small = i8(big);     // Truncates to 44 (300 mod 256)
+
+int x = -5;
+u8 byte = u8(x);        // Wraps to 251
+
+// Float to integer (truncation)
+f64 pi = 3.14159;
+int rounded = int(pi);  // Truncates to 3
+
+// Integer to float
+int n = 42;
+f64 d = f64(n);         // Converts to 42.0
+
+// Float to float (precision change)
+f64 precise = 3.14159265358979;
+f32 approx = f32(precise);  // Loses precision
+\end{lstlisting}
+
+\subsubsection{Cast Behavior}
+
+\begin{itemize}
+    \item \textbf{Integer $\to$ smaller integer}: Truncates (keeps low bits), sign-extends if target is signed
+    \item \textbf{Float $\to$ integer}: Truncates toward zero
+    \item \textbf{Integer $\to$ float}: Converts value (may lose precision for large integers)
+    \item \textbf{Float $\to$ smaller float}: Rounds to target precision
+\end{itemize}
+
+\begin{lstlisting}
+// Sign extension for signed targets
+i64 big = 1000;
+i8 s = i8(big);         // 1000 & 0xFF = 232 -> sign-extended to -24
+
+// Truncation toward zero for float -> int
+int a = int(3.7);       // 3
+int b = int(-3.7);      // -3
+\end{lstlisting}
+
+\subsubsection{Chained Casts}
+
+Casts can be chained for multi-step conversions:
+
+\begin{lstlisting}
+i64 x = 1000;
+i8 y = i8(i16(x));      // First to i16, then to i8
+\end{lstlisting}
+
+\subsection{String Literal Conversion (\texorpdfstring{\texttt{char*} $\leftrightarrow$ \texttt{string}}{char* <-> string})}
+
+String literals have type \texttt{char*} (8-byte pointer to read-only data). The \texttt{string} module's \textbf{converting constructor} \texttt{function string(char*) -> string} enables implicit conversion:
+
+\begin{itemize}
+    \item \textbf{\texttt{char*} $\to$ \texttt{string}}: Automatic when assigning to a \texttt{string} variable, passing to a function expecting \texttt{string}, or in string interpolation. The converting constructor creates a new \texttt{string} from the pointed-to data.
+\end{itemize}
+
+\begin{lstlisting}
+string s = "hello";           // char* -> string (implicit)
+char* p = "hello";            // char* stays as char* (no conversion)
+
+function greet(string name) -> void { print(`Hi {name}!`); }
+greet("World");               // char* -> string at call site
+
+// Generic type inference uses actual type:
+function<T> id(T x) -> T { return x; }
+auto a = id("hello");        // T = char*, returns char*
+string b = id("hello");      // T = char*, return char* -> string
+\end{lstlisting}
+
+\textbf{Note:} In generic functions, string literals infer the type parameter as \texttt{char*}, not \texttt{string}. To test \texttt{T == string} in compile-time type dispatch, pass an explicit \texttt{string} variable.
+
+\section{Const Qualification}
+
+The \texttt{const} keyword marks types as immutable, following C-style positioning rules.
+
+\subsection{Basic Const}
+
+For simple types, \texttt{const} makes the value immutable:
+
+\begin{lstlisting}
+const int MAX_SIZE = 100;
+const float PI = 3.14159;
+
+// MAX_SIZE = 200;  // Error: cannot modify const
+\end{lstlisting}
+
+\subsection{Const Position for Compound Types}
+
+Following C semantics, \texttt{const} applies to what's immediately to its \emph{left}.
+If nothing is to its left, it applies to what's immediately to its right.
+
+\begin{lstlisting}
+// Pointers
+const int* p;     // Pointer to const int (can reassign p, can't modify *p)
+int* const p;     // Const pointer to int (can't reassign p, can modify *p)
+const int* const p; // Const pointer to const int
+
+// Arrays: the [] suffix applies first, so both spellings are const Array<int>
+const int[] arr;  // Const array (can't reassign arr, can't modify arr[i])
+int[] const arr;  // The same type
+
+// Buffers: a const buffer is a buffer of const elements, as in C
+const int<4> buf; // (const int)<4>: can't modify buf[i]
+\end{lstlisting}
+
+\section{Type Compatibility}
+
+\subsection{Type Equality}
+
+Types are considered equal if they have the same structure:
+
+\begin{itemize}
+    \item Same primitive type
+    \item Same pointer base type
+    \item Same array element type
+    \item Structurally identical struct types
+\end{itemize}
+
+\subsection{Type Properties}
+
+Types have queryable properties:
+
+\begin{itemize}
+    \item \texttt{isNumeric()} --- Integer or floating-point
+    \item \texttt{isIntegral()} --- Integer type
+    \item \texttt{isPointer()} --- Pointer type
+    \item \texttt{isArray()} --- Array type
+    \item \texttt{isCallable()} --- Function or lambda type
+\end{itemize}
+
+\section{Generic Containers}
+
+All containers in Phorm are generic structs that modules define (\texttt{array},
+\texttt{umap}, \texttt{omap}, \texttt{uset}, \texttt{oset}, \ldots; \texttt{import std;} brings
+them all in).
+Arrays use \texttt{Array<T>} (with \texttt{T[]} as syntactic sugar).
+Maps and sets use \texttt{umap<K,V>}, \texttt{omap<K,V>}, \texttt{uset<T>},
+and \texttt{oset<T>}:
+
+\begin{lstlisting}
+// Arrays (the array module's Array<T>)
+int[] numbers = [1, 2, 3];
+Point[] points = [Point{0,0}, Point{1,1}];
+
+// Maps and sets (generic structs of their modules)
+umap<string, int> ages;
+omap<int, string> sorted_names;
+uset<int> unique_ids;
+oset<string> sorted_names;
+\end{lstlisting}
+
+Container type parameters are checked at compile time.
+
+\section{User-Defined Generic Types}
+\label{sec:user-generic-types}
+
+In addition to the containers above, users can define generic structs and enums
+with type parameters:
+
+\begin{lstlisting}
+struct<T> Box { T value; };
+struct<K, V> Pair { K first; V second; };
+
+enum<T> Option { None, Some(T) };
+enum<T, E> Result { Ok(T), Err(E) };
+\end{lstlisting}
+
+Generic types are compiled via monomorphization: each unique set of type
+arguments produces a separate concrete type. For example, \texttt{Box<int>} and
+\texttt{Box<string>} are distinct types with different memory layouts.
+
+Instantiation requires explicit type arguments:
+
+\begin{lstlisting}
+Box<int> a = Box<int>{42};
+Box<string> b = Box<string>{"hello"};
+Option<int> x = Option<int>::Some(10);
+Option<int> y = Option<int>::None;
+\end{lstlisting}
+
+See Chapter~\ref{ch:comptime}, Section~\ref{sec:generic-types} for full
+details on generic type parameters, constructors, destructors, and module
+export.
+
+\section{Type System Implementation}
+
+\subsection{Type Registry}
+
+All types are interned in a global registry for efficient comparison:
+
+\begin{itemize}
+    \item Types with identical structure share the same representation
+    \item Type equality is pointer comparison (O(1))
+    \item No duplicate type representations
+\end{itemize}
+
+\subsection{Type Sizes}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Type} & \textbf{Size (bytes)} \\
+\midrule
+\texttt{int} & 8 \\
+\texttt{float} & 4 \\
+\texttt{double} & 8 \\
+\texttt{char} & 1 \\
+\texttt{bool} & 1 \\
+\texttt{size\_t} & 8 \\
+\texttt{T*} (any pointer) & 8 \\
+\texttt{string} & 16 \\
+\texttt{Re} (\texttt{re} module) & 40 (compiled pattern, pattern and flags text) \\
+\texttt{T[]} / \texttt{Array<T>} & 24 (pointer, length, capacity) \\
+\texttt{umap<K,V>} & 32 \\
+\texttt{omap<K,V>} & 16 \\
+\texttt{struct} & Sum of field sizes (with alignment) \\
+\texttt{enum} (simple) & Tag size (1, 2, 4, or 8) \\
+\texttt{enum} (with payload) & Tag + max payload (rounded to a power of two when $\leq$ 8) \\
+\bottomrule
+\end{tabular}
+\caption{Type sizes}
+\end{table}

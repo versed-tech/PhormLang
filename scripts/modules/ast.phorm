@@ -1,0 +1,1819 @@
+// =============================================================================
+// ast.phorm — Phorm-side AST for the binary blob produced by `_compile`.
+// =============================================================================
+//
+// This module mirrors the C++ AST (`transphorm/ast.h`) and decodes the binary
+// blob emitted by LspAstWriter in `transphorm/lsp_intrinsics.cpp`. It is the
+// dependency of `compiler.phorm`, which wraps `_compile` and drains the
+// intrinsic-side accessors into a typed `CompileResult`.
+//
+// ## Design
+//
+// - The AST is a **flat array** (`Node[]`). Child references are **indices**
+//   into that array, never pointers. Top-level statements live at the front;
+//   descendant nodes follow in depth-first order. Parent indices are tracked
+//   via `parent_idx` (-1 for top-level), computed during the walk.
+// - Types are decoded up front into `TypeRef[]`. Node fields carrying a type
+//   reference store an **index** into `types[]`, or -1 for null / no type.
+// - Strings referenced by nodes are decoded into `Strng` values at emission
+//   time. The blob's strings section is only used during deserialization.
+// - The binary format matches `Node::serialize` in `ast_ser_des.cpp` with
+//   `includeEndPosition = true` — so each node header is
+//   `{u8 kind, i32 line, i32 col, i32 endLine, i32 endCol}` and the payload
+//   matches the per-kind switch.
+//
+// ## Blob layout (produced by `_compile`)
+//
+//   { u32 strings_size, strings_buf,
+//     u32 types_size,   types_buf,
+//     u32 ast_size,     ast_buf }
+//
+//   strings_buf: packed { u32 len, utf8 bytes }* records. Referenced by byte
+//                offset from the start of strings_buf.
+//   types_buf:   packed type records. Each record:
+//                  u8  kind
+//                  u32 name_off
+//                  u32 module_off
+//                  u32 base_off        (UINT32_MAX = null)
+//                  u32 size
+//                  u32 alignment
+//                  u8  tag_size
+//                  u32 field_count
+//                  FieldEntry[field_count]:
+//                    u32 name_off
+//                    u32 type_off
+//                    u32 offset
+//                References between types are byte offsets into types_buf.
+//   ast_buf:     starts with `u32 statement_count`, then `statement_count`
+//                nodes serialized via `Node::serialize`. Trees are nested
+//                inline — we flatten while decoding.
+// =============================================================================
+
+import array;
+import macro;    // TYPE_*: the TypeInfo::Kind values a TypeRef's kind holds
+import string;
+import umap;
+
+// =============================================================================
+// Binary read helpers (private)
+// =============================================================================
+// All reads are little-endian. `pos` is advanced to just past the read.
+
+// Cursor-advancing reads. `p` is a pointer-to-pointer: the helper reads
+// through `*p`, then advances `*p` past the bytes it consumed. Callers thread
+// the same cursor through a sequence of reads without tracking offsets by
+// hand; Phorm's auto-ref inserts the `&` at call sites so you just write
+// `_read_u32(&cursor)` with `cursor` as a `u8*` local.
+
+function _read_u8(u8** p) -> u8 {
+    u8 v = **p;
+    ++@(*p);
+    return v;
+}
+
+export function _read_u32(u8** p) -> int {
+    // Little-endian 4-byte load. x86-64 is little-endian and Phorm `int` is
+    // 32 bits, so a straight memcpy is endian-correct and lets the backend
+    // emit a single load. UINT32_MAX comes back as -1 in signed view —
+    // that's the null sentinel we use throughout the file.
+    int v = 0;
+    memcpy(&v, *p, 4);
+    *p +=@ 4;
+    return v;
+}
+
+// Random access: read a {u32 len, bytes} record at a given byte offset into
+// strings_buf and return a string_view pointing directly at those bytes.
+// The view is non-owning — the caller must keep strings_buf alive (AstBundle
+// owns a copy of the whole blob for exactly this reason; see `blob` field).
+function _read_string_at(u8* strings_buf, size_t off) -> string_view {
+    u8* cursor = &strings_buf[off];
+    int raw_len = _read_u32(&cursor);
+    if (raw_len < 0) {
+        return string_view();
+    }
+    size_t n = raw_len;
+    char* start = cursor;   // cursor now points just past the u32 length
+    return string_view(start, n);
+}
+
+// Read a string reference stored inline in a sequential stream: the stream
+// holds a u32 offset into strings_buf; UINT32_MAX (= -1 signed) means the
+// original ISymbol was empty, so we return an empty view.
+function _read_string_ref(u8** p, u8* strings_buf) -> string_view {
+    int off = _read_u32(p);
+    if (off < 0) {
+        return string_view();
+    }
+    return _read_string_at(strings_buf, off);
+}
+
+// =============================================================================
+// Position struct
+// =============================================================================
+
+export struct Position {
+    int line;        // 1-based, matches Phorm source coordinates
+    int col;         // 1-based
+}
+
+// =============================================================================
+// Type references
+// =============================================================================
+// TypeRef is an eagerly-decoded TypeInfo. `base_idx` and `fields[].type_idx`
+// are indices into the `types[]` array in `AstBundle` — or -1 for null. The
+// blob stores them as indices already, so the single-pass decoder below
+// (_decode_types) copies them as they are.
+
+export struct TypeField {
+    string_view name;        // field name (empty for function-ptr/lambda/closure slots)
+    int type_idx;       // -1 if null
+    int offset;         // struct byte offset, enum tag value, or 0
+}
+
+export struct TypeRef {
+    int kind;           // TypeInfo::Kind: one of macro's TYPE_* (TYPE_POINTER, ...)
+    string_view name;
+    string_view module;      // defining module (empty for builtins or script-local)
+    int base_idx;       // index into types[], or -1
+    int size;
+    int alignment;
+    int tag_size;       // enums; 0 otherwise
+    TypeField[] fields; // struct fields / enum variants / function slots
+}
+
+// =============================================================================
+// Per-kind Node data (one struct per NodeKind)
+// =============================================================================
+// Each data struct mirrors the matching `*Data` struct in ast.h, with:
+//   - child Node references → `int` indices into `Node[]` (-1 for null)
+//   - TypeInfo references → `int` indices into `TypeRef[]` (-1 for null)
+//   - ISymbol fields → `string`
+//   - vectors of children → `int[]` of indices
+//
+// Fields appear in the same order as the C++ serialization in
+// `ast_ser_des.cpp`. Keep these in lockstep with the C++ switch.
+
+// --- Expressions -----------------------------------------------------------
+
+export struct LiteralData {
+    string_view value;
+    int type_idx;
+}
+
+export struct CharLiteralData {
+    string_view value;
+}
+
+export struct StringLiteralData {
+    string_view value;
+}
+
+export struct NullLiteralData {
+    int type_idx;
+}
+
+export struct BufferLiteralData {
+    int[] elements;
+    int inferred_type_idx;
+}
+
+export struct StructLiteralData {
+    string_view type_name;
+    string_view module;
+    int[] field_values;
+    int inferred_type_idx;
+}
+
+export struct IdentifierData {
+    string_view name;
+    string_view module;          // qualifier for module.global access
+    int inferred_type_idx;
+    bool is_function_ref;
+    int[] explicit_type_args;   // type indices; e.g. sort<int> → [int's type_idx]
+}
+
+export struct UnaryData {
+    string_view lexeme;          // operator symbol
+    int operand;            // node index
+    int inferred_type_idx;
+    // WHICH SIDE THE OPERATOR WAS WRITTEN ON. `!` is declared on both -- prefix is
+    // logical NOT, postfix is error propagation -- so the tree has to carry the
+    // position or the two are indistinguishable.
+    bool postfix;
+    // `x mod.! ` / `.-x`: resolved in that module only (see OperatorQualifier, ast.h).
+    bool qualified;
+    string_view qualifier_module;
+}
+
+export struct BinaryData {
+    string_view lexeme;
+    int left;
+    int right;
+    int inferred_type_idx;
+    // `x mod.+ y` / `x .+ y`: resolved in that module only (see OperatorQualifier, ast.h).
+    bool qualified;
+    string_view qualifier_module;
+}
+
+export struct PrefixIncDecData {
+    string_view op;
+    int operand;
+    int inferred_type_idx;
+}
+
+export struct SuffixIncDecData {
+    string_view op;
+    int operand;
+    int inferred_type_idx;
+}
+
+export struct CallData {
+    int callee;
+    int[] args;
+    int inferred_type_idx;
+    bool is_constructor_call;
+    int constructed_type_idx;
+    // `Module.func(args)` -- which module qualified the callee, recorded by the type
+    // checker because its rewrite flattens the MEMBER_ACCESS away. Empty when the call
+    // was not module-qualified. THIS READER MIRRORS THE C++ WRITER FIELD FOR FIELD: a
+    // field added there and not here desynchronises the stream and the next node is read
+    // from the middle of this one, which surfaces as a crash rather than a mismatch.
+    string_view module_qualifier;
+}
+
+export struct IndexData {
+    int array_node;
+    int[] indices;
+    int inferred_type_idx;
+}
+
+export struct MemberAccessData {
+    int object;
+    string_view member;
+    int inferred_type_idx;
+}
+
+export struct LambdaData {
+    string_view[] names;         // parameter names
+    int type_idx;           // lambda type (function-ptr-like)
+    int body;               // block node index
+}
+
+export struct ClosureData {
+    string_view[] param_names;
+    int type_idx;
+    int body;
+    string_view[] captured_names;
+    int[] captured_types;   // parallel to captured_names
+}
+
+export struct CoroutineLiteralData {
+    string_view[] param_names;
+    int type_idx;
+    int yield_type_idx;
+    int message_type_idx;
+    int body;
+    string_view[] captured_names;
+    int[] captured_types;
+}
+
+export struct BlockExprData {
+    int[] statements;
+    int result_type_idx;
+}
+
+export struct EnumVariantExprData {
+    string_view enum_name;
+    string_view variant_name;
+    string_view module;
+    int payload;            // -1 if no payload
+    int inferred_type_idx;
+    int enum_type_idx;      // the enum the variant names; -1 until resolved
+    bool empty_construct;   // true for Enum::Variant() — explicit construction
+}
+
+export struct CastExprData {
+    int target_type_idx;
+    int operand;
+    int inferred_type_idx;
+}
+
+export struct IfExprData {
+    int condition;
+    int then_branch;
+    int else_branch;
+    int result_type_idx;
+}
+
+// --- Statements ------------------------------------------------------------
+
+export struct ExprStmtData {
+    int expr;
+}
+
+export struct VarDeclData {
+    int type_idx;
+    string_view name;
+    bool is_const;
+    bool no_init;           // `= noinit` — opt out of zero-init (WIRE PARITY: C++ VarDeclData::noInit)
+    bool extend_temporaries; // initializer temporaries live to the block's end (WIRE PARITY: C++ VarDeclData::extendTemporaries)
+    int init;               // -1 if no initializer
+}
+
+// Scoped type alias inside a struct body (using element_type = T;), or inside one
+// arm of a struct-body `#if`.
+export struct StructDeclAlias {
+    string_view name;
+    int type_idx;
+}
+
+export struct BlockData {
+    int[] statements;
+    // Non-empty only when this block is the arm of a struct-body `#if`, which is
+    // the one place a scoped `using` is accepted inside a comptime block.
+    StructDeclAlias[] type_aliases;
+}
+
+export struct FunctionDeclData {
+    string_view name;
+    int type_idx;
+    string_view[] param_names;
+    int body;
+    bool is_operator;
+    int fixity;             // Fixity enum value (0=PREFIX, 1=INFIX, 2=POSTFIX)
+    string_view[] type_params;
+    string_view[] value_params;     // NTTP: value (non-type) template params; matches C++ ast_ser_des order
+    bool is_inline;
+    bool no_inline;                 // `#noinline`; matches C++ ast_ser_des order
+    bool no_discard;                // `#nodiscard`; matches C++ ast_ser_des order
+    bool is_deleted;                // declared `= delete`; body is absent
+}
+
+// One variant record inside an enum declaration.
+export struct EnumVariant {
+    string_view name;
+    int payload_type_idx;   // -1 for payload-less variants (Red in Color)
+}
+
+export struct EnumDeclData {
+    string_view name;
+    int tag_type_idx;
+    EnumVariant[] variants;
+    string_view[] type_params;
+}
+
+// Field descriptor inside a struct declaration. Flattened view —
+// each entry corresponds to one child FIELD_DECL node owned by the
+// struct decl. `offset` is not transmitted (the runtime
+// recomputes it deterministically from field-type sizes), so the
+// LSP-facing field metadata is just name + type.
+export struct StructDeclField {
+    string_view name;
+    int type_idx;
+}
+
+export struct StructDeclData {
+    string_view name;
+    // Flattened name+type view, derived at read time from child FIELD_DECL
+    // node bodies. Same order as `field_decl_idx` below.
+    StructDeclField[] fields;
+    // Child FIELD_DECL node indices, one per field. AST-level tooling
+    // that wants source positions or splice info follows these into the
+    // bundle's node array.
+    int[] field_decl_idx;
+    string_view[] type_params;
+    StructDeclAlias[] type_aliases;
+    // Optional struct-name splice carrier child (-1 absent).
+    int name_expr;
+}
+
+// Field declaration as a first-class AST node. Carries the field's
+// name + type. The C++ side also tracks two optional splice carriers:
+// `nameExpr` for `$name`-at-field-name-position and `typeExpr`
+// for `$T`-at-field-type-position. Both are transmitted
+// via optional node slots and exposed here as child node indices —
+// splice inspection from Phorm-side LSP can follow them if needed.
+export struct FieldDeclData {
+    string_view name;
+    int type_idx;
+    int name_expr;       // -1 if no nameExpr splice child
+    int type_expr;       // -1 if no typeExpr splice child
+}
+
+export struct ReturnStmtData {
+    int value;              // -1 for `return;`
+}
+
+export struct IfStmtData {
+    int condition;
+    int then_branch;
+    int else_branch;        // -1 if no else
+}
+
+export struct WhileStmtData {
+    int condition;
+    int body;
+}
+
+export struct DoStmtData {
+    int condition;
+    int body;
+}
+
+export struct ForStmtData {
+    int init;               // -1 allowed
+    int condition;          // -1 allowed (defaults to true)
+    int increment;          // -1 allowed
+    int body;
+}
+
+export struct RangeForStmtData {
+    int start;
+    int end_;               // `end` is a reserved enough token in some contexts
+    bool inclusive;         // true for ..=
+    string_view var_name;
+    int loop_var_type;      // type index — follows end's type, drives loop var
+    int body;
+}
+
+export struct BreakStmtData {
+    string_view label;           // empty if no label
+    int value;              // -1 if no value
+}
+
+export struct ContinueStmtData {
+    string_view label;
+}
+
+export struct WithStmtData {
+    int object;
+    int body;
+}
+
+export struct ForEachStmtData {
+    int source;
+    string_view element_name;
+    string_view index_name;
+    bool has_index;
+    bool is_const;
+    int body;
+    int inferred_entry_type_idx;
+}
+
+export struct ExternDeclData {
+    string_view name;            // original DLL symbol
+    string_view alias;           // local binding (empty = use name)
+    int type_idx;
+    string_view library_path;
+    bool is_variadic;
+}
+
+// A single case clause inside a switch statement.
+export struct CaseClause {
+    bool is_default;
+    bool has_fallthrough;
+    int[] values;           // expression node indices; empty for default
+    int[] body;             // statement node indices
+}
+
+export struct SwitchStmtData {
+    int expr;
+    CaseClause[] cases;
+}
+
+// FALLTHROUGH_STMT has no fields — represented by a unit variant in NodeBody.
+
+export struct CoroutineFunctionDeclData {
+    string_view name;
+    int type_idx;
+    int yield_type_idx;
+    int message_type_idx;
+    string_view[] param_names;
+    int body;
+}
+
+export struct YieldStmtData {
+    int value;              // -1 for `yield;`
+}
+
+export struct GlobalVarDeclData {
+    int type_idx;
+    string_view name;
+    bool is_const;
+    bool is_threadlocal;    // one instance per OS thread
+    int init;               // -1 for zero-init
+}
+
+// --- Actor nodes -----------------------------------------------------------
+
+export struct ActorFunctionDeclData {
+    string_view name;
+    int type_idx;
+    int message_type_idx;
+    string_view[] param_names;
+    int body;
+}
+
+export struct SpawnExprData {
+    int actor_expr;
+    int[] args;
+    int inferred_type_idx;
+    int stack_size_kb;      // per-spawn fiber stack KB (`spawn<N>(...)`); 0 = default
+}
+
+export struct SelfExprData {
+    int inferred_type_idx;
+}
+
+export struct MoveExprData {
+    int value;
+    int inferred_type_idx;
+}
+
+// --- Module system ---------------------------------------------------------
+
+export struct ImportDeclData {
+    string_view module_path;
+    string_view alias;           // empty if no alias
+}
+
+export struct ExportDeclData {
+    int declaration;        // child node index
+}
+
+// --- Compile-time evaluation -----------------------------------------------
+
+export struct RunExprData {
+    int body;
+    int inferred_type_idx;
+}
+
+export struct AssertDirectiveData {
+    int condition;
+    string_view message;         // empty if no message provided
+}
+
+export struct CallerReturnStmtData {
+    int value;              // -1 for bare #return;
+}
+
+export struct ComptimeIfData {
+    int condition;
+    int then_branch;
+    int else_branch;        // -1 if none
+}
+
+export struct ComptimeSwitchData {
+    int expr;
+    CaseClause[] cases;
+}
+
+// `#typesuffix T <suffix-tokens> = <rhs-type>;` — user-registerable postfix
+// type pattern (mirrors C++ TypeSuffixDeclData).
+export struct TypeSuffixDeclData {
+    string_view binder_name;          // e.g. "T"
+    string_view[] suffix_tokens;      // e.g. ["!"] or ["=>"]
+    int rhs_type_idx;                 // TypeInfo index in the bundle (RHS with binder as TYPE_PARAM)
+    string_view module_name;          // defining module
+}
+
+// =============================================================================
+// Node body variant (one per NodeKind)
+// =============================================================================
+// Variant names mirror NodeKind in C++ ast.h. Unit variants (no payload) are
+// used for kinds that carry no per-kind fields beyond the shared start/end
+// already present on `Node` itself.
+
+export enum NodeBody {
+    Literal(LiteralData),
+    CharLiteral(CharLiteralData),
+    StringLiteral(StringLiteralData),
+    NullLiteral(NullLiteralData),
+    BufferLiteral(BufferLiteralData),
+    StructLiteral(StructLiteralData),
+    Identifier(IdentifierData),
+    Unary(UnaryData),
+    Binary(BinaryData),
+    PrefixIncDec(PrefixIncDecData),
+    SuffixIncDec(SuffixIncDecData),
+    Call(CallData),
+    Index(IndexData),
+    MemberAccess(MemberAccessData),
+    Lambda(LambdaData),
+    Closure(ClosureData),
+    CoroutineLiteral(CoroutineLiteralData),
+    BlockExpr(BlockExprData),
+    EnumVariantExpr(EnumVariantExprData),
+    CastExpr(CastExprData),
+    IfExpr(IfExprData),
+    ExprStmt(ExprStmtData),
+    VarDecl(VarDeclData),
+    Block(BlockData),
+    FunctionDecl(FunctionDeclData),
+    EnumDecl(EnumDeclData),
+    StructDecl(StructDeclData),
+    ReturnStmt(ReturnStmtData),
+    IfStmt(IfStmtData),
+    WhileStmt(WhileStmtData),
+    DoStmt(DoStmtData),
+    ForStmt(ForStmtData),
+    RangeForStmt(RangeForStmtData),
+    BreakStmt(BreakStmtData),
+    ContinueStmt(ContinueStmtData),
+    WithStmt(WithStmtData),
+    ForEachStmt(ForEachStmtData),
+    ExternDecl(ExternDeclData),
+    SwitchStmt(SwitchStmtData),
+    FallthroughStmt,                    // unit variant
+    CoroutineFunctionDecl(CoroutineFunctionDeclData),
+    YieldStmt(YieldStmtData),
+    GlobalVarDecl(GlobalVarDeclData),
+    ActorFunctionDecl(ActorFunctionDeclData),
+    SpawnExpr(SpawnExprData),
+    SelfExpr(SelfExprData),
+    MoveExpr(MoveExprData),
+    ImportDecl(ImportDeclData),
+    ExportDecl(ExportDeclData),
+    RunExpr(RunExprData),
+    AssertDirective(AssertDirectiveData),
+    CallerReturnStmt(CallerReturnStmtData),
+    ComptimeIf(ComptimeIfData),
+    ComptimeSwitch(ComptimeSwitchData),
+    TypeSuffixDecl(TypeSuffixDeclData),
+    FieldDecl(FieldDeclData)
+};
+
+// =============================================================================
+// Node — flat-array element
+// =============================================================================
+// `parent_idx` is -1 for top-level statements; otherwise it's the index of
+// the enclosing node. `start`/`end` are 1-based line/col coordinates matching
+// the original source. `body` carries the per-kind payload.
+
+export struct Node {
+    int parent_idx;
+    Position start;
+    Position end_;          // `end` is not usable as a field name everywhere
+    NodeBody body;
+}
+
+// =============================================================================
+// AstBundle — return value of the deserializer
+// =============================================================================
+// All indices in `top_level` and inside `nodes[].body` reference positions in
+// `nodes[]`. All type indices inside `nodes[]` and inside `types[]` reference
+// positions in `types[]`. -1 is the null sentinel throughout.
+
+// ResolutionKind (type_checker.h), by its values: what a Resolution's `kind` holds.
+export const int RES_NONE         = 0;
+export const int RES_FUNCTION     = 1;
+export const int RES_STRUCT       = 2;
+export const int RES_ENUM         = 3;
+export const int RES_ENUM_VARIANT = 4;
+export const int RES_LOCAL        = 5;
+export const int RES_PARAMETER    = 6;
+export const int RES_FIELD        = 7;
+export const int RES_GLOBAL       = 8;
+export const int RES_TYPE         = 9;   // built-in or imported type referred to by name
+
+// Per-node LSP resolution. `kind` is one of the RES_* above.
+// `decl_module` and `type_name` are interned name views; both empty for
+// RES_NONE entries (which exist as placeholders so resolutions[i] stays
+// in lockstep with nodes[i]).
+export struct Resolution {
+    int         kind;
+    string_view decl_module;
+    string_view type_name;
+}
+
+// UFCS candidate. One entry per (callable, first-param-type) pair. The
+// completion path queries `ufcs_by_type[type_idx]` to enumerate candidates.
+export struct UfcsEntry {
+    int         first_param_type_idx;   // index into AstBundle.types[]; -1 if none
+    string_view func_name;
+    string_view decl_module;
+}
+
+export struct AstBundle {
+    // Owned copy of the full binary blob produced by `_compile`. All the
+    // `string_view` fields stored inside `nodes` and `types` point into this
+    // buffer, so the bundle is self-contained: as long as the AstBundle is
+    // alive, every view in it is valid. The C++ thread-local blob is free
+    // to be overwritten by the next `_compile` call the moment we finish
+    // copying it here.
+    u8[] blob;
+    Node[] nodes;
+    int[] top_level;        // indices of the Program's statements (order preserved)
+    TypeRef[] types;
+
+    // LSP-only payload — empty when the blob came from `_compile`. The two
+    // arrays are populated by `_compile_with_lsp`. `resolutions` is parallel
+    // to `nodes` (resolutions[i] describes nodes[i]); `ufcs_entries` is a
+    // flat candidate list with `ufcs_by_type` providing typeIdx → entry-
+    // indices reverse-lookup built at deserialize time.
+    Resolution[]      resolutions;
+    UfcsEntry[]       ufcs_entries;
+    umap<int, int[]>  ufcs_by_type;
+}
+
+// =============================================================================
+// Type decoder
+// =============================================================================
+// Single linear pass: the types section is `{u32 count, record×count}` where
+// record N lives at index N in the returned TypeRef[] array. Refs between
+// types (stored on the C++ side as indices) are stored here as indices too —
+// no offset-to-index map, no two-pass resolution. Forward references work
+// because we pre-resolve count and the array is populated in order; by the
+// time any Phorm consumer indexes into types[], every slot is populated.
+
+export function _decode_types(u8* types_buf, size_t types_size, u8* strings_buf) -> TypeRef[] {
+    TypeRef[] types;
+    if (types_size < 4) {
+        return types;
+    }
+    u8* cursor = types_buf;
+    int count = _read_u32(&cursor);
+    for 0..count: i {
+        TypeRef t;
+        t.kind      = _read_u8(&cursor);
+        int name_off   = _read_u32(&cursor);
+        int module_off = _read_u32(&cursor);
+        t.base_idx  = _read_u32(&cursor);
+        t.size      = _read_u32(&cursor);
+        t.alignment = _read_u32(&cursor);
+        t.tag_size  = _read_u8(&cursor);
+        int field_count = _read_u32(&cursor);
+        t.name   = name_off   < 0 ? string_view() : _read_string_at(strings_buf, name_off);
+        t.module = module_off < 0 ? string_view() : _read_string_at(strings_buf, module_off);
+        for 0..field_count: fi {
+            TypeField tf;
+            int f_name_off = _read_u32(&cursor);
+            tf.type_idx    = _read_u32(&cursor);
+            tf.offset      = _read_u32(&cursor);
+            tf.name        = f_name_off < 0 ? string_view() : _read_string_at(strings_buf, f_name_off);
+            push(&t.fields, tf);
+        }
+        push(&types, t);
+    }
+    return types;
+}
+
+// =============================================================================
+// AST decoder
+// =============================================================================
+// `_read_node` is the workhorse. It peels `{kind, start_line, start_col,
+// end_line, end_col}`, reserves a slot in `bundle.nodes`, recursively reads
+// the payload (recursion appends more nodes to the array), then stores the
+// finished Node at the reserved slot. Returns the slot index.
+//
+// Everything here runs off a single `u8** p` cursor threaded through the
+// helpers. Each helper advances `*p` past the bytes it consumed.
+
+// Read a {u8 present, Node...} — returns -1 if absent, else the node's index.
+function _read_node_opt(u8** p, u8* strings_buf,
+                        AstBundle* bundle, int parent_idx) -> int {
+    u8 present = _read_u8(p);
+    if (present == u8(0)) {
+        return -1;
+    }
+    return _read_node(p, strings_buf, bundle, parent_idx);
+}
+
+// Read a {u32 count, Node×count} vector — returns an array of node indices.
+function _read_node_vec(u8** p, u8* strings_buf,
+                        AstBundle* bundle, int parent_idx) -> int[] {
+    int count = _read_u32(p);
+    int[] out;
+    for 0..count: i {
+        push(&out, _read_node(p, strings_buf, bundle, parent_idx));
+    }
+    return out;
+}
+
+// Read a {u32 count, string_ref×count} vector.
+function _read_string_ref_vec(u8** p, u8* strings_buf) -> string_view[] {
+    int count = _read_u32(p);
+    string_view[] out;
+    for 0..count: i {
+        push(&out, _read_string_ref(p, strings_buf));
+    }
+    return out;
+}
+
+// Read a scoped-alias vector: {u32 count, (string_ref, u32 type_idx)×count}. Mirrors
+// `writeAliasVec` in ast_ser_des.cpp; STRUCT_DECL and BLOCK both carry one.
+function _read_alias_vec(u8** p, u8* strings_buf) -> StructDeclAlias[] {
+    int count = _read_u32(p);
+    StructDeclAlias[] out;
+    for 0..count: i {
+        StructDeclAlias a;
+        a.name     = _read_string_ref(p, strings_buf);
+        a.type_idx = _read_u32(p);
+        push(&out, a);
+    }
+    return out;
+}
+
+// Read a {u32 count, u32×count} vector of type-array indices.
+function _read_type_idx_vec(u8** p) -> int[] {
+    int count = _read_u32(p);
+    int[] out;
+    for 0..count: i {
+        push(&out, _read_u32(p));
+    }
+    return out;
+}
+
+function _rn_case_0(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // LITERAL
+        LiteralData d;
+        d.value    = _read_string_ref(p, strings_buf);
+        d.type_idx = _read_u32(p);
+        return NodeBody::Literal(d);
+}
+
+function _rn_case_1(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // CHAR_LITERAL
+        CharLiteralData d;
+        d.value = _read_string_ref(p, strings_buf);
+        return NodeBody::CharLiteral(d);
+}
+
+function _rn_case_2(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // STRING_LITERAL
+        StringLiteralData d;
+        d.value = _read_string_ref(p, strings_buf);
+        return NodeBody::StringLiteral(d);
+}
+
+function _rn_case_3(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // NULL_LITERAL
+        NullLiteralData d;
+        d.type_idx = _read_u32(p);
+        return NodeBody::NullLiteral(d);
+}
+
+function _rn_case_4(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // BUFFER_LITERAL
+        BufferLiteralData d;
+        d.elements         = _read_node_vec(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::BufferLiteral(d);
+}
+
+function _rn_case_5(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // STRUCT_LITERAL
+        StructLiteralData d;
+        d.type_name   = _read_string_ref(p, strings_buf);
+        d.module      = _read_string_ref(p, strings_buf);
+        d.field_values = _read_node_vec(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::StructLiteral(d);
+}
+
+function _rn_case_6(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // IDENTIFIER
+        IdentifierData d;
+        d.name              = _read_string_ref(p, strings_buf);
+        d.module            = _read_string_ref(p, strings_buf);
+        d.inferred_type_idx = _read_u32(p);
+        d.is_function_ref   = _read_u8(p) != u8(0);
+        int numTypeArgs = _read_u8(p);
+        for 0..numTypeArgs: i {
+            push(&d.explicit_type_args, _read_u32(p));
+        }
+        return NodeBody::Identifier(d);
+}
+
+function _rn_case_7(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // UNARY
+        UnaryData d;
+        d.lexeme            = _read_string_ref(p, strings_buf);
+        d.operand           = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        // IN THE SAME ORDER THE WRITER EMITS IT. This reader mirrors
+        // `ast_ser_des.cpp` field for field, so a field added there and not here
+        // does not read as a missing value -- it SHIFTS THE WHOLE STREAM, and the
+        // next node is parsed out of the middle of this one, which surfaces as a
+        // crash inside `_read_u32` with nothing naming the node that grew.
+        d.postfix           = _read_u8(p) != u8(0);
+        d.qualified         = _read_u8(p) != u8(0);
+        d.qualifier_module  = _read_string_ref(p, strings_buf);
+        return NodeBody::Unary(d);
+}
+
+function _rn_case_8(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // BINARY
+        BinaryData d;
+        d.lexeme            = _read_string_ref(p, strings_buf);
+        d.left              = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.right             = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        d.qualified         = _read_u8(p) != u8(0);
+        d.qualifier_module  = _read_string_ref(p, strings_buf);
+        return NodeBody::Binary(d);
+}
+
+function _rn_case_9(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // PREFIX_INC_DEC
+        PrefixIncDecData d;
+        d.op                = _read_string_ref(p, strings_buf);
+        d.operand           = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::PrefixIncDec(d);
+}
+
+function _rn_case_10(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // SUFFIX_INC_DEC
+        SuffixIncDecData d;
+        d.op                = _read_string_ref(p, strings_buf);
+        d.operand           = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::SuffixIncDec(d);
+}
+
+function _rn_case_11(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // CALL
+        CallData d;
+        d.callee              = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.args                = _read_node_vec(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx   = _read_u32(p);
+        d.is_constructor_call = _read_u8(p) != u8(0);
+        d.constructed_type_idx = _read_u32(p);
+        d.module_qualifier    = _read_string_ref(p, strings_buf);
+        return NodeBody::Call(d);
+}
+
+function _rn_case_12(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // INDEX
+        IndexData d;
+        d.array_node        = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.indices           = _read_node_vec(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::Index(d);
+}
+
+function _rn_case_13(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // MEMBER_ACCESS
+        MemberAccessData d;
+        d.object            = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.member            = _read_string_ref(p, strings_buf);
+        d.inferred_type_idx = _read_u32(p);
+        // Member-name splice carrier.
+        int _member_expr_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::MemberAccess(d);
+}
+
+function _rn_case_14(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // LAMBDA
+        LambdaData d;
+        d.names    = _read_string_ref_vec(p, strings_buf);
+        d.type_idx = _read_u32(p);
+        d.body     = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::Lambda(d);
+}
+
+function _rn_case_15(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // CLOSURE
+        ClosureData d;
+        d.param_names     = _read_string_ref_vec(p, strings_buf);
+        d.type_idx        = _read_u32(p);
+        d.body            = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.captured_names  = _read_string_ref_vec(p, strings_buf);
+        d.captured_types  = _read_type_idx_vec(p);
+        return NodeBody::Closure(d);
+}
+
+function _rn_case_16(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // COROUTINE_LITERAL
+        CoroutineLiteralData d;
+        d.param_names      = _read_string_ref_vec(p, strings_buf);
+        d.type_idx         = _read_u32(p);
+        d.yield_type_idx   = _read_u32(p);
+        d.message_type_idx = _read_u32(p);
+        d.body             = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.captured_names   = _read_string_ref_vec(p, strings_buf);
+        d.captured_types   = _read_type_idx_vec(p);
+        return NodeBody::CoroutineLiteral(d);
+}
+
+function _rn_case_17(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // BLOCK_EXPR
+        BlockExprData d;
+        d.statements      = _read_node_vec(p, strings_buf, bundle, my_idx);
+        d.result_type_idx = _read_u32(p);
+        return NodeBody::BlockExpr(d);
+}
+
+function _rn_case_18(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // ENUM_VARIANT_EXPR
+        EnumVariantExprData d;
+        d.enum_name         = _read_string_ref(p, strings_buf);
+        d.variant_name      = _read_string_ref(p, strings_buf);
+        d.module            = _read_string_ref(p, strings_buf);
+        d.payload           = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        d.enum_type_idx     = _read_u32(p);
+        d.empty_construct   = _read_u8(p) != u8(0);
+        return NodeBody::EnumVariantExpr(d);
+}
+
+function _rn_case_19(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // CAST_EXPR
+        CastExprData d;
+        d.target_type_idx   = _read_u32(p);
+        d.operand           = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::CastExpr(d);
+}
+
+function _rn_case_20(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // IF_EXPR
+        IfExprData d;
+        d.condition       = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.then_branch     = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.else_branch     = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.result_type_idx = _read_u32(p);
+        return NodeBody::IfExpr(d);
+}
+
+function _rn_case_21(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // EXPR_STMT
+        ExprStmtData d;
+        d.expr = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::ExprStmt(d);
+}
+
+function _rn_case_22(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // VAR_DECL
+        VarDeclData d;
+        d.type_idx = _read_u32(p);
+        d.name     = _read_string_ref(p, strings_buf);
+        d.is_const = _read_u8(p) != u8(0);
+        d.no_init  = _read_u8(p) != u8(0);   // WIRE PARITY: C++ writes noInit after isConst
+        d.extend_temporaries = _read_u8(p) != u8(0);   // WIRE PARITY: then extendTemporaries
+        d.init     = _read_node_opt(p, strings_buf, bundle, my_idx);
+        // Splice carriers: nameExpr + typeExpr.
+        int _name_expr_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        int _type_expr_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::VarDecl(d);
+}
+
+function _rn_case_23(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // BLOCK
+        BlockData d;
+        d.statements   = _read_node_vec(p, strings_buf, bundle, my_idx);
+        d.type_aliases = _read_alias_vec(p, strings_buf);
+        return NodeBody::Block(d);
+}
+
+function _rn_case_24(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // FUNCTION_DECL
+        FunctionDeclData d;
+        d.name        = _read_string_ref(p, strings_buf);
+        d.type_idx    = _read_u32(p);
+        d.param_names = _read_string_ref_vec(p, strings_buf);
+        d.body        = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.is_operator = _read_u8(p) != u8(0);
+        d.fixity      = _read_u8(p);
+        d.type_params  = _read_string_ref_vec(p, strings_buf);
+        d.value_params = _read_string_ref_vec(p, strings_buf);   // NTTP — matches C++ writer order
+        d.is_inline    = _read_u8(p) != u8(0);
+        // ast_ser_des.cpp writes this format; a field added there desyncs every node
+        // after it here.
+        d.no_inline    = _read_u8(p) != u8(0);
+        d.no_discard   = _read_u8(p) != u8(0);
+        d.is_deleted   = _read_u8(p) != u8(0);   // `= delete`: body above is null
+        // Splice carriers (# sigil).
+        int _name_expr_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        size_t _pec = _read_u32(p);
+        for (size_t _pei = 0; _pei < _pec; ++_pei) {
+            int _pe_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        }
+        return NodeBody::FunctionDecl(d);
+}
+
+function _rn_case_37(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // EXTERN_DECL
+        ExternDeclData d;
+        d.name         = _read_string_ref(p, strings_buf);
+        d.alias        = _read_string_ref(p, strings_buf);
+        d.type_idx     = _read_u32(p);
+        d.library_path = _read_string_ref(p, strings_buf);
+        d.is_variadic  = _read_u8(p) != u8(0);
+        return NodeBody::ExternDecl(d);
+}
+
+function _rn_case_25(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // ENUM_DECL
+        EnumDeclData d;
+        d.name         = _read_string_ref(p, strings_buf);
+        d.tag_type_idx = _read_u32(p);
+        int var_count  = _read_u32(p);
+        for 0..var_count: i {
+            EnumVariant v;
+            v.name             = _read_string_ref(p, strings_buf);
+            v.payload_type_idx = _read_u32(p);
+            push(&d.variants, v);
+        }
+        d.type_params = _read_string_ref_vec(p, strings_buf);
+        return NodeBody::EnumDecl(d);
+}
+
+function _rn_case_26(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // STRUCT_DECL
+        StructDeclData d;
+        d.name   = _read_string_ref(p, strings_buf);
+        // Field decls -- child FIELD_DECL nodes. Each child
+        // node's body is a FieldDecl; we
+        // flatten name+type into d.fields for LSP convenience.
+        d.field_decl_idx = _read_node_vec(p, strings_buf, bundle, my_idx);
+        int fdc = int(len(d.field_decl_idx));
+        for 0..fdc: i {
+            int child_idx = d.field_decl_idx[i];
+            if (child_idx >= 0) {
+                NodeBody child_body = bundle.nodes[child_idx].body;
+                if (child_body.tag == NodeBody::FieldDecl) {
+                    FieldDeclData fdd = child_body.FieldDecl;
+                    StructDeclField f;
+                    f.name     = fdd.name;
+                    f.type_idx = fdd.type_idx;
+                    push(&d.fields, f);
+                }
+            }
+        }
+        d.type_params   = _read_string_ref_vec(p, strings_buf);
+        d.type_aliases  = _read_alias_vec(p, strings_buf);
+        // Optional struct-name splice carrier (-1 absent).
+        d.name_expr = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::StructDecl(d);
+}
+
+function _rn_case_27(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // RETURN_STMT
+        ReturnStmtData d;
+        d.value = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::ReturnStmt(d);
+}
+
+function _rn_case_28(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // IF_STMT
+        IfStmtData d;
+        d.condition   = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.then_branch = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.else_branch = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::IfStmt(d);
+}
+
+function _rn_case_29(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // WHILE_STMT
+        WhileStmtData d;
+        d.condition = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.body      = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::WhileStmt(d);
+}
+
+function _rn_case_30(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // DO_STMT
+        DoStmtData d;
+        d.condition = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.body      = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::DoStmt(d);
+}
+
+function _rn_case_31(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // FOR_STMT
+        ForStmtData d;
+        d.init      = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.condition = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.increment = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.body      = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::ForStmt(d);
+}
+
+function _rn_case_32(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // RANGE_FOR_STMT
+        RangeForStmtData d;
+        d.start         = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.end_          = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inclusive     = _read_u8(p) != u8(0);
+        d.var_name      = _read_string_ref(p, strings_buf);
+        d.loop_var_type = _read_u32(p);
+        d.body          = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::RangeForStmt(d);
+}
+
+function _rn_case_33(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // BREAK_STMT
+        BreakStmtData d;
+        d.label = _read_string_ref(p, strings_buf);
+        d.value = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::BreakStmt(d);
+}
+
+function _rn_case_34(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // CONTINUE_STMT
+        ContinueStmtData d;
+        d.label = _read_string_ref(p, strings_buf);
+        return NodeBody::ContinueStmt(d);
+}
+
+function _rn_case_35(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // WITH_STMT
+        WithStmtData d;
+        d.object = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.body   = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::WithStmt(d);
+}
+
+function _rn_case_36(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // FOREACH_STMT
+        ForEachStmtData d;
+        d.source       = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.element_name = _read_string_ref(p, strings_buf);
+        d.index_name   = _read_string_ref(p, strings_buf);
+        d.has_index    = _read_u8(p) != u8(0);
+        d.is_const     = _read_u8(p) != u8(0);
+        d.body         = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_entry_type_idx = _read_u32(p);
+        return NodeBody::ForEachStmt(d);
+}
+
+function _rn_case_38(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // SWITCH_STMT
+        SwitchStmtData d;
+        d.expr = _read_node_opt(p, strings_buf, bundle, my_idx);
+        int cc = _read_u32(p);
+        for 0..cc: i {
+            CaseClause c;
+            c.is_default      = _read_u8(p) != u8(0);
+            c.has_fallthrough = _read_u8(p) != u8(0);
+            c.values = _read_node_vec(p, strings_buf, bundle, my_idx);
+            c.body   = _read_node_vec(p, strings_buf, bundle, my_idx);
+            push(&d.cases, c);
+        }
+        return NodeBody::SwitchStmt(d);
+}
+
+function _rn_case_39(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // FALLTHROUGH_STMT — no fields
+        return NodeBody::FallthroughStmt();
+}
+
+function _rn_case_40(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // COROUTINE_FUNCTION_DECL
+        CoroutineFunctionDeclData d;
+        d.name             = _read_string_ref(p, strings_buf);
+        d.type_idx         = _read_u32(p);
+        d.yield_type_idx   = _read_u32(p);
+        d.message_type_idx = _read_u32(p);
+        d.param_names      = _read_string_ref_vec(p, strings_buf);
+        d.body             = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::CoroutineFunctionDecl(d);
+}
+
+function _rn_case_41(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // YIELD_STMT
+        YieldStmtData d;
+        d.value = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::YieldStmt(d);
+}
+
+function _rn_case_42(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // GLOBAL_VAR_DECL
+        GlobalVarDeclData d;
+        d.type_idx = _read_u32(p);
+        d.name     = _read_string_ref(p, strings_buf);
+        d.is_const = _read_u8(p) != u8(0);
+        // Field order must track ast_ser_des.cpp's writer EXACTLY: a reader one
+        // field behind walks off into the next node's bytes and dies inside
+        // _read_u32's memcpy, far from the cause.
+        d.is_threadlocal = _read_u8(p) != u8(0);
+        d.init     = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::GlobalVarDecl(d);
+}
+
+function _rn_case_43(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // ACTOR_FUNCTION_DECL
+        ActorFunctionDeclData d;
+        d.name             = _read_string_ref(p, strings_buf);
+        d.type_idx         = _read_u32(p);
+        d.message_type_idx = _read_u32(p);
+        d.param_names      = _read_string_ref_vec(p, strings_buf);
+        d.body             = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::ActorFunctionDecl(d);
+}
+
+function _rn_case_44(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // SPAWN_EXPR
+        SpawnExprData d;
+        d.actor_expr        = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.args              = _read_node_vec(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        d.stack_size_kb     = _read_u32(p);  // C++ writes writeI32(stackSizeKB) last
+        return NodeBody::SpawnExpr(d);
+}
+
+function _rn_case_45(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // SELF_EXPR
+        SelfExprData d;
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::SelfExpr(d);
+}
+
+function _rn_case_46(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // MOVE_EXPR
+        MoveExprData d;
+        d.value             = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::MoveExpr(d);
+}
+
+function _rn_case_47(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // IMPORT_DECL
+        ImportDeclData d;
+        d.module_path = _read_string_ref(p, strings_buf);
+        d.alias       = _read_string_ref(p, strings_buf);
+        return NodeBody::ImportDecl(d);
+}
+
+function _rn_case_48(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // EXPORT_DECL
+        ExportDeclData d;
+        d.declaration = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::ExportDecl(d);
+}
+
+function _rn_case_49(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // RUN_EXPR
+        RunExprData d;
+        d.body              = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.inferred_type_idx = _read_u32(p);
+        return NodeBody::RunExpr(d);
+}
+
+function _rn_case_50(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // ASSERT_DIRECTIVE
+        AssertDirectiveData d;
+        d.condition = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.message   = _read_string_ref(p, strings_buf);
+        return NodeBody::AssertDirective(d);
+}
+
+function _rn_case_51(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // CALLER_RETURN_STMT (aliased to RETURN_STMT payload)
+        CallerReturnStmtData d;
+        d.value = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::CallerReturnStmt(d);
+}
+
+function _rn_case_52(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // COMPTIME_IF
+        ComptimeIfData d;
+        d.condition   = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.then_branch = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.else_branch = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::ComptimeIf(d);
+}
+
+function _rn_case_53(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // COMPTIME_SWITCH
+        ComptimeSwitchData d;
+        d.expr = _read_node_opt(p, strings_buf, bundle, my_idx);
+        int cc = _read_u32(p);
+        for 0..cc: i {
+            CaseClause c;
+            c.is_default      = _read_u8(p) != u8(0);
+            c.has_fallthrough = _read_u8(p) != u8(0);
+            c.values = _read_node_vec(p, strings_buf, bundle, my_idx);
+            c.body   = _read_node_vec(p, strings_buf, bundle, my_idx);
+            push(&d.cases, c);
+        }
+        return NodeBody::ComptimeSwitch(d);
+}
+
+function _rn_case_54(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // TYPESUFFIX_DECL (matches C++ NodeKind order)
+        TypeSuffixDeclData d;
+        d.binder_name    = _read_string_ref(p, strings_buf);
+        d.suffix_tokens  = _read_string_ref_vec(p, strings_buf);
+        d.rhs_type_idx   = _read_u32(p);
+        d.module_name    = _read_string_ref(p, strings_buf);
+        return NodeBody::TypeSuffixDecl(d);
+}
+
+function _rn_case_55(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // QUOTE_EXPR
+        int _child_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        // The fills travel with the body (the writer's QUOTE_EXPR case): the fill nodes,
+        // the list-splice flags and the modes, each under its own count, then
+        // splicesCollected. Reading the body alone would leave the cursor short, so the
+        // next field read would land in the fill bytes.
+        int _fill_count = _read_u32(p);
+        for 0.._fill_count : _fi {
+            int _fill_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        }
+        int _list_count = _read_u32(p);
+        for 0.._list_count : _li { u8 _is_list = _read_u8(p); }
+        int _mode_count = _read_u32(p);
+        for 0.._mode_count : _mi { u8 _mode = _read_u8(p); }
+        u8 _collected = _read_u8(p);
+        return NodeBody::FallthroughStmt();
+}
+
+function _rn_case_56(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // SPLICE_EXPR
+        int _slot = _read_u32(p);
+        int _mode = _read_u8(p);
+        int _child_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::FallthroughStmt();
+}
+
+function _rn_case_57(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // SPLICE_LIST_EXPR
+        int _slot = _read_u32(p);
+        int _mode = _read_u8(p);
+        int _child_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::FallthroughStmt();
+}
+
+function _rn_case_58(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // GRAFT_DIRECTIVE
+        int _child_idx = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::FallthroughStmt();
+}
+
+function _rn_case_59(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // TYPE_REF — payload is a single u32 type reference
+        int _type_idx = _read_u32(p);
+        return NodeBody::FallthroughStmt();
+}
+
+function _rn_case_60(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // FIELD_DECL — name + type + optional nameExpr + optional typeExpr child
+        FieldDeclData d;
+        d.name      = _read_string_ref(p, strings_buf);
+        d.type_idx  = _read_u32(p);
+        d.name_expr = _read_node_opt(p, strings_buf, bundle, my_idx);
+        d.type_expr = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::FieldDecl(d);
+}
+
+function _rn_case_61(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // TYPE_APPLY -- generic application carrier.
+        // Consume bytes to keep the stream in sync; surfaces as
+        // FallthroughStmt for now (LSP doesn't introspect type
+        // applications yet).
+        string_view _tname = _read_string_ref(p, strings_buf);
+        string_view _tmod  = _read_string_ref(p, strings_buf);
+        int[] _args = _read_node_vec(p, strings_buf, bundle, my_idx);
+        return NodeBody::FallthroughStmt();
+}
+
+function _rn_case_62(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // DECORATOR_DECL — `@<expr> <decl>` wrapper.
+        // Consume bytes; LSP surfaces as FallthroughStmt until a
+        // dedicated body variant is needed.
+        int _dexpr = _read_node_opt(p, strings_buf, bundle, my_idx);
+        int _ddecl = _read_node_opt(p, strings_buf, bundle, my_idx);
+        return NodeBody::FallthroughStmt();
+}
+
+// An #asm operand's kind as the writer serializes it: AsmOperandKind in C++ ast.h, in its order.
+enum AsmOperandKind : u8 { Reg, Imm, Mem, Label }
+
+function _rn_case_63(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // ASM_BLOCK — `#asm [mode] out/in/clobber(...) { instr; ... }`.
+    // Payload must match transphorm/ast_ser_des.cpp EXACTLY. There is no
+    // dedicated NodeBody::AsmBlock variant yet, so this reads purely to keep the
+    // cursor aligned and surfaces a FallthroughStmt placeholder -- which means a
+    // missed field is invisible here and corrupts every node AFTER this one.
+    //
+    // When you add a field to the ASM_BLOCK writer, add it here in the same
+    // position. The `ast` selftest covers this (search "asm" there).
+    // Framing check. The writer prefixes the payload with its byte length
+    // (ast_ser_des.cpp, ASM_BLOCK). Compared against the actual cursor advance
+    // at the end of this function, so a field the writer gains and this reader
+    // does not is caught HERE -- naming the delta -- instead of silently
+    // desyncing the cursor and corrupting every node that follows.
+    //
+    // A length rather than a content checksum on purpose: both sides would hash
+    // the same bytes and agree while still disagreeing about what those bytes
+    // MEAN. Only the framing catches a layout change.
+    int _expect_bytes = _read_u32(p);
+    u8* _payload_start = *p;
+
+    int _mode = _read_u8(p);
+
+    // Stack locals (`local i64 slot;`). The writer emits these BEFORE the
+    // constraints.
+    int _ln = _read_u32(p);
+    for 0.._ln : _i {
+        string_view _lname = _read_string_ref(p, strings_buf);
+        string_view _ltype = _read_string_ref(p, strings_buf);
+    }
+
+    int _cn = _read_u32(p);
+    for 0.._cn : _i {
+        int _ck   = _read_u8(p);
+        int _crc  = _read_u8(p);
+        int _cidx = _read_u8(p);
+        int _cw   = _read_u8(p);
+        string_view _crn = _read_string_ref(p, strings_buf);
+        int _cv = _read_node_opt(p, strings_buf, bundle, my_idx);
+        // byteCount rides on every constraint (0 for the register kinds), so
+        // it is a fixed part of the shape, not a MemRead/MemWrite-only field.
+        u32 _bclo = _read_u32(p);
+        u32 _bchi = _read_u32(p);
+    }
+
+    int _in = _read_u32(p);
+    for 0.._in : _i {
+        string_view _omn = _read_string_ref(p, strings_buf);
+        int _il = _read_u32(p);
+        int _ic = _read_u32(p);
+        int _ild = _read_u8(p);    // isLabelDef -- `label:` marker
+        int _ilk = _read_u8(p);    // hasLockPrefix -- the LOCK bit
+        int _iwm = _read_u8(p);    // writeMask -- `dst{kN}`'s N, 0xFF (-1) for none
+        int _izm = _read_u8(p);    // zeroMasking -- `{z}`
+        int _opc = _read_u32(p);
+        for 0.._opc : _k {
+            u8 _okind = _read_u8(p);
+            if (_okind == u8(AsmOperandKind::Reg)) {
+                int _orc  = _read_u8(p);
+                int _oidx = _read_u8(p);
+                int _ow   = _read_u8(p);
+                string_view _orn = _read_string_ref(p, strings_buf);
+            } else if (_okind == u8(AsmOperandKind::Imm)) {   // an i64, split lo/hi
+                u32 _lo = _read_u32(p);
+                u32 _hi = _read_u32(p);
+            } else if (_okind == u8(AsmOperandKind::Mem)) {
+                int _brc  = _read_u8(p);
+                int _bidx = _read_u8(p);
+                int _bw   = _read_u8(p);
+                string_view _brn = _read_string_ref(p, strings_buf);
+                int _hix = _read_u8(p);
+                if (_hix != 0) {
+                    int _irc  = _read_u8(p);
+                    int _iidx = _read_u8(p);
+                    int _iw   = _read_u8(p);
+                    string_view _irn = _read_string_ref(p, strings_buf);
+                }
+                int _msc  = _read_u8(p);
+                u32 _mdisp = _read_u32(p);
+                string_view _mlocal = _read_string_ref(p, strings_buf);
+                int _mw = _read_u8(p);
+                int _mseg = _read_u8(p);    // segOverride -- 0x64 fs:, 0x65 gs:, 0 none
+                int _mhb  = _read_u8(p);    // hasBase -- 0 for `[disp + idx*scale]`
+            } else {                      // AsmOperandKind::Label -- a jump target inside the block
+                string_view _olbl = _read_string_ref(p, strings_buf);
+            }
+        }
+    }
+
+    // Framing check: did this reader consume exactly what the writer wrote?
+    // Catches a drift that leaves the cursor in the wrong place, which would
+    // otherwise corrupt every node after this one without reporting anything.
+    //
+    // A drift severe enough to send the reads off into garbage can still fault
+    // before reaching here -- guarding against that would mean re-encoding each
+    // field's size in this reader, which is a second copy of the layout and so
+    // a second thing to drift. The authoritative check is the one in
+    // ast_ser_des.cpp, which fires deterministically the moment the C++ writer
+    // and reader disagree; this is the backstop for the Phorm side.
+    size_t _consumed = size_t(*p) - size_t(_payload_start);
+    if (_consumed != size_t(_expect_bytes)) {
+        // `<<`, not interpolation: one backtick pulls the sigil handler into
+        // this module's front end and costs ~26ms of comptime per compile.
+        string _m;
+        _m << "ast: ASM_BLOCK reader consumed " << _consumed
+           << " bytes but the writer wrote " << _expect_bytes
+           << " -- _rn_case_63 in scripts/modules/ast.phorm and the ASM_BLOCK case in"
+           << " transphorm/ast_ser_des.cpp must gain the same fields in the same order";
+        panic(_m);
+    }
+
+    return NodeBody::FallthroughStmt();
+}
+function _rn_case_64(u8** p, u8* strings_buf, AstBundle* bundle, int my_idx) -> NodeBody { // ERROR_NODE — no payload beyond kind + position
+    return NodeBody::FallthroughStmt();
+}
+
+// Dispatch map for _read_node : a function-pointer table indexed by node kind.
+// Each kind's payload reader is a small _rn_case_<N> function, so _read_node is
+// a header read + one indexed indirect call. Keeping per-function IR small (a
+// per-kind switch inlines to ~4000 instrs) cuts register-allocation cost and
+// keeps one giant function from capping parallel compilation.
+using RnHandler = function_ptr(u8**, u8*, AstBundle*, int) -> NodeBody;
+// DELIBERATELY AN OWNING `Array`, NOT A BUFFER.
+//
+// `RnHandler<65>` would save 536 bytes plus an indirection, but this heap-owning
+// global is a canary for comptime teardown: a comptime child interpreter must
+// run the __phorm_fini that reclaims the globals its runInit constructed
+// (releaseComptimeChild, transphorm/irgen_runtime.cpp). If that teardown
+// regresses, every value-returning #run leaks this global and
+// comptime_selftest's retained-allocation count jumps. Convert it only
+// alongside another owning module global that keeps the signal.
+RnHandler[] _rn_handlers = [
+    _rn_case_0,
+    _rn_case_1,
+    _rn_case_2,
+    _rn_case_3,
+    _rn_case_4,
+    _rn_case_5,
+    _rn_case_6,
+    _rn_case_7,
+    _rn_case_8,
+    _rn_case_9,
+    _rn_case_10,
+    _rn_case_11,
+    _rn_case_12,
+    _rn_case_13,
+    _rn_case_14,
+    _rn_case_15,
+    _rn_case_16,
+    _rn_case_17,
+    _rn_case_18,
+    _rn_case_19,
+    _rn_case_20,
+    _rn_case_21,
+    _rn_case_22,
+    _rn_case_23,
+    _rn_case_24,
+    _rn_case_25,
+    _rn_case_26,
+    _rn_case_27,
+    _rn_case_28,
+    _rn_case_29,
+    _rn_case_30,
+    _rn_case_31,
+    _rn_case_32,
+    _rn_case_33,
+    _rn_case_34,
+    _rn_case_35,
+    _rn_case_36,
+    _rn_case_37,
+    _rn_case_38,
+    _rn_case_39,
+    _rn_case_40,
+    _rn_case_41,
+    _rn_case_42,
+    _rn_case_43,
+    _rn_case_44,
+    _rn_case_45,
+    _rn_case_46,
+    _rn_case_47,
+    _rn_case_48,
+    _rn_case_49,
+    _rn_case_50,
+    _rn_case_51,
+    _rn_case_52,
+    _rn_case_53,
+    _rn_case_54,
+    _rn_case_55,
+    _rn_case_56,
+    _rn_case_57,
+    _rn_case_58,
+    _rn_case_59,
+    _rn_case_60,
+    _rn_case_61,
+    _rn_case_62,
+    _rn_case_63,
+    _rn_case_64,
+];
+
+export function _read_node(u8** p, u8* strings_buf,
+                    AstBundle* bundle, int parent_idx) -> int {
+    // Header
+    int kind = _read_u8(p);
+    int line      = _read_u32(p);
+    int col       = _read_u32(p);
+    int end_line  = _read_u32(p);
+    int end_col   = _read_u32(p);
+
+    // Reserve this node's slot so recursive children can see the parent
+    // index. We'll fill in `body` after the payload is read.
+    int my_idx = int(len(bundle.nodes));
+    Node placeholder;
+    placeholder.parent_idx = parent_idx;
+    placeholder.start.line = line;
+    placeholder.start.col  = col;
+    placeholder.end_.line  = end_line;
+    placeholder.end_.col   = end_col;
+    placeholder.body = NodeBody::FallthroughStmt(); // throwaway stand-in until body fills in
+    push(&bundle.nodes, placeholder);
+
+    NodeBody body;
+    // 65: the handlers run _rn_case_0 .. _rn_case_64, so 65 is one past the end.
+    // A NodeKind added without a matching _rn_case gets the placeholder rather
+    // than calling through whatever follows the table.
+    if (kind >= 0 && kind < 65) {
+        body = _rn_handlers[kind](p, strings_buf, bundle, my_idx);
+    } else {
+        body = NodeBody::FallthroughStmt();
+    }
+
+    // Finalize the node at its reserved slot.
+    bundle.nodes[my_idx].body = body;
+    return my_idx;
+}
+
+// =============================================================================
+// Top-level entry point
+// =============================================================================
+
+// Read the top-level `{u32 section_size, section_bytes}` prefix and advance
+// the cursor past it. Returns the start pointer of the section's data and
+// writes the section size through `out_size`.
+export function _read_section(u8** p, size_t* out_size) -> u8* {
+    int raw = _read_u32(p);
+    size_t sz = raw < 0 ? 0 : raw;
+    u8* start = *p;
+    *p +=@ int(sz);
+    *out_size = sz;
+    return start;
+}
+
+// Main entry: decode a full `_compile`-produced blob into an `AstBundle`.
+// `blob_size` is the total number of valid bytes in `blob`. Returns an
+// AstBundle whose `nodes` array is empty if the blob is empty (e.g., when
+// `_compile` returned 0 for a hard parse failure).
+// Parse the bytes already sitting in `bundle.blob` and populate the rest
+// of the bundle's fields (`types`, `top_level`, `nodes`, `resolutions`,
+// `ufcs_entries`, `ufcs_by_type`). The string_views produced by this pass
+// point into `bundle.blob` — the SAME `Array<u8>` that we read from — so
+// callers must NOT swap or move the blob after calling this.
+//
+// Shared with the AstBundle copy constructor, which deep-copies bytes from
+// src.blob into dst.blob, then re-runs this parse to produce string_views
+// pointing into dst.blob's bytes rather than the source's.
+function _deserialize_into_bundle(AstBundle* bundle) -> void {
+    size_t blob_size = len(bundle.blob);
+    if (blob_size < 12) { return; }
+
+    u8* cursor = &bundle.blob[0];
+
+    size_t strings_size;
+    u8* strings_buf = _read_section(&cursor, &strings_size);
+    size_t types_size;
+    u8* types_buf   = _read_section(&cursor, &types_size);
+    size_t ast_size;
+    u8* ast_buf     = _read_section(&cursor, &ast_size);
+
+    // Decode types first — type refs inside nodes are already the final
+    // indices into `bundle.types` (no offset-to-index map needed).
+    bundle.types = _decode_types(types_buf, types_size, strings_buf);
+
+    // Walk the AST. The ast section starts with u32 statement count, then
+    // that many top-level nodes in source order.
+    if (ast_size < 4) { return; }
+    u8* ast_cursor = ast_buf;
+    int stmt_count = _read_u32(&ast_cursor);
+    for 0..stmt_count: i {
+        int idx = _read_node(&ast_cursor, strings_buf, bundle, -1);
+        push(&bundle.top_level, idx);
+    }
+
+    // LSP-only sections: resolutions (parallel to nodes) and UFCS index.
+    // Both are present in every blob produced by `_compile_with_lsp`;
+    // `_compile` writes them as zero-length so the format stays uniform.
+    // Track consumed bytes manually — `cursor` is a u8* and Phorm doesn't
+    // allow pointer→int casts, so we keep a parallel offset that the four
+    // top-level `_read_section` calls also advance.
+    size_t consumed = 12 + strings_size + types_size + ast_size;
+    if (consumed + 4 <= blob_size) {
+        size_t res_size;
+        u8* res_buf = _read_section(&cursor, &res_size);
+        consumed += 4 + res_size;
+        if (res_size >= 4) {
+            u8* rp = res_buf;
+            int n = _read_u32(&rp);
+            for 0..n: i {
+                Resolution r;
+                r.kind        = _read_u32(&rp);
+                r.decl_module = _read_string_ref(&rp, strings_buf);
+                r.type_name   = _read_string_ref(&rp, strings_buf);
+                push(&bundle.resolutions, r);
+            }
+        }
+    }
+    if (consumed + 4 <= blob_size) {
+        size_t ufcs_size;
+        u8* ufcs_buf = _read_section(&cursor, &ufcs_size);
+        consumed += 4 + ufcs_size;
+        if (ufcs_size >= 4) {
+            u8* up = ufcs_buf;
+            int n = _read_u32(&up);
+            for 0..n: i {
+                UfcsEntry u;
+                int raw_type = _read_u32(&up);
+                u.first_param_type_idx = raw_type < 0 ? -1 : raw_type;
+                u.func_name   = _read_string_ref(&up, strings_buf);
+                u.decl_module = _read_string_ref(&up, strings_buf);
+                int entry_idx = int(len(bundle.ufcs_entries));
+                push(&bundle.ufcs_entries, u);
+                if (u.first_param_type_idx >= 0) {
+                    if (contains(bundle.ufcs_by_type, u.first_param_type_idx)) {
+                        push(get(bundle.ufcs_by_type, u.first_param_type_idx), entry_idx);
+                    } else {
+                        int[] arr;
+                        push(&arr, entry_idx);
+                        set(bundle.ufcs_by_type, u.first_param_type_idx, arr);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export function deserialize_ast_blob(u8* blob, size_t blob_size) -> AstBundle {
+    AstBundle bundle;
+
+    if (blob ==@ null)            { return bundle; }
+    if (blob_size < 12)   { return bundle; }   // too small for 3 u32 headers
+
+    // Copy the input into our own storage so every string_view we hand out
+    // points into memory whose lifetime is tied to AstBundle, not to the
+    // C++ thread-local that originally produced the blob. The thread-local
+    // can be overwritten by the next `_compile` call the moment we return.
+    resize(bundle.blob, blob_size);
+    memcpy(&bundle.blob[0], blob, blob_size);
+
+    _deserialize_into_bundle(&bundle);
+    return bundle;
+}
+
+// =============================================================================
+// AstBundle copy + move constructors
+// =============================================================================
+// AstBundle owns its `blob` and holds string_views inside `nodes`/`types`/
+// `resolutions`/`ufcs_entries` that point into that blob. A naive bitwise
+// or per-field copy preserves the source's pointers in the copied views,
+// which dangle as soon as the source's blob is freed.
+//
+// Move ctor: bit-copy fields and zero the source so its destructor sees a
+// null `Array.ptr` and skips the free. The destination owns the original
+// bytes; existing string_views stay valid because nothing was reallocated.
+//
+// Copy ctor: deep-copy the bytes into `dst.blob` (a fresh heap block),
+// then re-parse those bytes via `_deserialize_into_bundle` so the new
+// nodes/types/etc. carry string_views pointing into `dst.blob` rather
+// than the source's blob. Costs the same as one extra deserialize pass
+// — same big-O as the original parse — but avoids the field-by-field
+// pointer-rebasing walk that would otherwise have to enumerate every
+// string_view inside every NodeBody variant.
+
+function AstBundle(AstBundle&& src) -> AstBundle {
+    AstBundle result;
+    memcpy(&result, &src, sizeof<AstBundle>());
+    memset(&src, 0, sizeof<AstBundle>());
+    return result;
+}
+
+function AstBundle(const AstBundle* src) -> AstBundle {
+    // Zero-init result, then deep-copy via Array<u8>'s copy constructor on
+    // blob and let _deserialize_into_bundle re-parse result.blob into the
+    // rest of result's fields — every string_view it produces points into
+    // result.blob, so the copy is fully self-contained.
+    AstBundle result;
+    result.blob = src.blob;
+    _deserialize_into_bundle(&result);
+    return result;
+}

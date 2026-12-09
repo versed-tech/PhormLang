@@ -1,0 +1,136 @@
+// Self-test: gif -- GIFs built with gif_test_files' dictionary LZW encoder, decoded back: a still
+// image, codes growing to 12 bits and the table refilled after a clear (an image of 20000
+// pixels in 256 colours), an interlaced image, a local colour table, frames composited through
+// transparency and each disposal method, the loop count and delays, and files refused.
+// (The decoder was also checked pixel for pixel against PIL on PixelLab exports, 26 frames.)
+import string;
+import array;
+import result;
+import gl_kit;
+import gif;
+import gif_test_files;
+import testkit;
+import image;
+
+function rgba_at(const Image* img, int x, int y) -> u32 {
+    size_t p = size_t((y * img.width + x) * 4);
+    u32 r = img.pixels[p];
+    u32 g = img.pixels[p + 1];
+    u32 b = img.pixels[p + 2];
+    u32 a = img.pixels[p + 3];
+    return (r << 24) | (g << 16) | (b << 8) | a;
+}
+
+// Whether every pixel of `img` is palette colour px[i].
+function matches(const Image* img, const u8[] px) -> bool {
+    for 0..len(px) : i {
+        if (rgba_at(img, int(i) % img.width, int(i) / img.width) != gif_test_colour(px[i])) { return false; }
+    }
+    return true;
+}
+
+function decoded(const u8[] bytes) -> Gif {
+    Result<string, Gif> r = gif_decode(&bytes);
+    if (r.tag == Result<string, Gif>::error) {
+        print(`  decode: {r.error}`);
+        Gif none;
+        return none;
+    }
+    return r.ok;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- a still image ---
+    u8[] still = [0, 1, 2, 3, 3, 2, 1, 0, 1, 1, 1, 1];
+    GifTestFrame[] one;
+    one.push(gif_test_frame(0, 0, 4, 3, still));
+    Gif s = decoded(gif_test_bytes(4, 3, 4, -1, one));
+    fails += ok("a still image is one frame", len(s.frames) == 1 && s.width == 4 && s.height == 3);
+    fails += ok("its pixels are its colours", matches(&s.frames[0].image, still));
+    fails += eq_i("no NETSCAPE block: loops -1", s.loops, -1);
+
+    // --- codes to 12 bits, and a clear when the table fills ---
+    u8[] big;
+    for 0..20000 : i { big.push(u8((i * 7 + i / 13) % 256)); }
+    GifTestFrame[] bf;
+    bf.push(gif_test_frame(0, 0, 200, 100, big));
+    Gif b = decoded(gif_test_bytes(200, 100, 256, -1, bf));
+    fails += ok("20000 pixels in 256 colours, codes to 12 bits and a refill", len(b.frames) == 1
+                && matches(&b.frames[0].image, big));
+
+    // --- interlaced ---
+    u8[] rows;
+    for 0..10 : y {
+        for 0..3 : x { rows.push(u8(y % 4)); }
+    }
+    u8[] stored;   // rows written in interlace order: 0, 8, 4, 2, 6, 1, 3, 5, 7, 9
+    int<10> order = [0, 8, 4, 2, 6, 1, 3, 5, 7, 9];
+    for 0..10 : k {
+        for 0..3 : x { stored.push(rows[order[k] * 3 + x]); }
+    }
+    GifTestFrame il = gif_test_frame(0, 0, 3, 10, stored);
+    il.interlaced = true;
+    GifTestFrame[] ilf;
+    ilf.push(il);
+    Gif ig = decoded(gif_test_bytes(3, 10, 4, -1, ilf));
+    fails += ok("an interlaced image's rows land in their places", matches(&ig.frames[0].image, rows));
+
+    // --- a local colour table (the global colours reversed) ---
+    u8[] lp = [0, 1];
+    GifTestFrame lf = gif_test_frame(0, 0, 2, 1, lp);
+    lf.localColours = 4;
+    GifTestFrame[] lff;
+    lff.push(lf);
+    Gif lg = decoded(gif_test_bytes(2, 1, 4, -1, lff));
+    fails += ok("a local table's colours are used", rgba_at(&lg.frames[0].image, 0, 0) == gif_test_colour(3)
+                && rgba_at(&lg.frames[0].image, 1, 0) == gif_test_colour(2));
+
+    // --- frames composited: transparency and disposal ---
+    // A 4x2 canvas. Frame 0 fills it with colour 1 (disposal 1: keep). Frame 1 draws a 2x1 rect
+    // at (1, 0) with colour 2, its second pixel transparent (index 3), disposal 3: restore.
+    // Frame 2 draws colour 0 at (0, 1), disposal 2: clear. Frame 3 draws nothing visible.
+    GifTestFrame[] anim;
+    u8[] fill = [1, 1, 1, 1, 1, 1, 1, 1];
+    GifTestFrame f0 = gif_test_frame(0, 0, 4, 2, fill);
+    f0.disposal = 1;
+    f0.delay = 5;
+    anim.push(f0);
+    u8[] patch = [2, 3];
+    GifTestFrame f1 = gif_test_frame(1, 0, 2, 1, patch);
+    f1.disposal = 3;
+    f1.transparent = 3;
+    f1.delay = 12;
+    anim.push(f1);
+    u8[] dot = [0];
+    GifTestFrame f2 = gif_test_frame(0, 1, 1, 1, dot);
+    f2.disposal = 2;
+    anim.push(f2);
+    u8[] clear1 = [3];
+    GifTestFrame f3 = gif_test_frame(3, 1, 1, 1, clear1);
+    f3.transparent = 3;
+    anim.push(f3);
+    Gif a = decoded(gif_test_bytes(4, 2, 4, 0, anim));
+    fails += eq_z("four frames", len(a.frames), 4);
+    fails += eq_i("loops forever", a.loops, 0);
+    fails += ok("delays in milliseconds", a.frames[0].delayMs == 50 && a.frames[1].delayMs == 120);
+    fails += ok("frame 1 draws over frame 0", rgba_at(&a.frames[1].image, 1, 0) == gif_test_colour(2));
+    fails += ok("its transparent pixel shows frame 0", rgba_at(&a.frames[1].image, 2, 0) == gif_test_colour(1));
+    fails += ok("disposal 3 restores: frame 2 no longer shows frame 1",
+                rgba_at(&a.frames[2].image, 1, 0) == gif_test_colour(1));
+    fails += ok("frame 2 draws its dot", rgba_at(&a.frames[2].image, 0, 1) == gif_test_colour(0));
+    fails += ok("disposal 2 clears it to transparent for frame 3", (rgba_at(&a.frames[3].image, 0, 1) & 0xFF) == 0);
+    fails += ok("and leaves the rest", rgba_at(&a.frames[3].image, 1, 1) == gif_test_colour(1));
+
+    // --- refused ---
+    u8[] notGif = [1, 2, 3, 4, 5, 6, 7, 8];
+    Result<string, Gif> r1 = gif_decode(&notGif);
+    fails += has_s("not a GIF", r1.error, "not a GIF");
+    u8[] cut = gif_test_bytes(4, 3, 4, -1, one);
+    u8[] header;
+    for 0..13 : i { header.push(cut[i]); }
+    Result<string, Gif> r2 = gif_decode(&header);
+    fails += has_s("a header with no frames", r2.error, "no frames");
+    return fails;
+}

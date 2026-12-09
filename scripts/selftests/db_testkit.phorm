@@ -1,0 +1,18 @@
+// db_testkit -- reading a database from a test's `main`, which returns an int and so has no
+// `!` to propagate a query's failure with. Un-suffixed, so the sweep never runs it as a test.
+import std;
+import sqlite;
+
+// The next row, or false at the end. A FAILED STEP IS THE HARNESS BROKEN, not a finding, so it
+// panics with SQLite's reason -- never `false`, which would read as "no rows" and let an
+// assertion about a count pass for the wrong reason.
+export function row(Stmt* s) -> bool {
+    SqliteResult<bool> r = s.next();
+    if (r.tag != SqliteResult<bool>::ok) { panic(`db_testkit: a query failed: {r.error}`); }
+    return r.ok;
+}
+
+// A bind in a test, on the same terms.
+export function bound(SqliteResult<bool> r) -> void {
+    if (r.tag != SqliteResult<bool>::ok) { panic(`db_testkit: a bind failed: {r.error}`); }
+}

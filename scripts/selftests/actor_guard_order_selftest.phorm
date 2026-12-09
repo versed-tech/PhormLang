@@ -1,0 +1,44 @@
+// An actor's suspend guards must come from its callees' PIPELINED bodies, whatever the
+// clobber-mask flag says. actor_guard_order_prog.phorm's actor holds a string across a call
+// to `tiny`, whose 3-trip loop is predicted to charge and is unrolled: its emitted body holds no
+// preempt check, so the call needs no `__actor_set_suspend` pair. The backend's flood runs
+// callees before callers only when it is ordered; ordered under ipa-clobber alone, with the
+// flag off the actor read the pre-flood prediction and bracketed the call anyway.
+import string;
+import umap;
+import testkit;
+import test_env;
+import determinism_kit;
+
+function guards_in(const string what, string ipa) -> int {
+    PhormRun r = dump_of("actor_guard_order_prog.phorm",
+                         [string("--flag"), string("force-recompile=1"),
+                          string("--flag"), `ipa-clobber={ipa}`]);
+    if (!r.ran || r.exitCode != 0) {
+        print(`{what}: the dump did not compile (exit {r.exitCode}) {r.error}`);
+        return -1;
+    }
+    umap<string, string> fns = functions_of(r.out);
+    string body;
+    if (!try_get(fns, string("a_hold"), &body)) {
+        print(`{what}: no a_hold in the dump`);
+        return -1;
+    }
+    int n = 0;
+    size_t at = find(body, "__actor_set_suspend", size_t(0));
+    while (at != NPOS) {
+        ++n;
+        at = find(body, "__actor_set_suspend", at + size_t(1));
+    }
+    return n;
+}
+
+function main() -> int {
+    expect_checks(2);
+    int ordered = guards_in("ipa-clobber=1", "1");
+    int plain = guards_in("ipa-clobber=0", "0");
+    int fails = 0;
+    fails += ok("the actor's guards were counted", ordered >= 0 && plain >= 0);
+    fails += eq_i("the clobber-mask flag does not change the actor's suspend guards", plain, ordered);
+    return fails;
+}

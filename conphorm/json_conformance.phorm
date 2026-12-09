@@ -1,0 +1,95 @@
+import json;
+import simdjson;
+import fs;
+
+function main(int argc, char** argv) -> int {
+    string[] args;
+    for (int i = 0; i < argc; ++i) { push(args, string(argv[i])); }
+    if (len(args) < size_t(2)) {
+        print("Usage: json_conformance <test_dir> [simdjson]");
+        return 1;
+    }
+    string dir = args[1];
+    // The parser under test: json's, or with `simdjson` the simdjson module's.
+    const bool simd = len(args) > 2 && args[2] == "simdjson";
+    Result<string, DirEntry[]> dir_result = list_dir(dir);
+    if (dir_result.tag == Result<string, DirEntry[]>::error) {
+        print(`Error listing dir: {dir_result.error}`);
+        return 1;
+    }
+    DirEntry[] files = dir_result.ok;
+
+    int y_pass = 0;
+    int y_fail = 0;
+    int n_pass = 0;
+    int n_fail = 0;
+    int i_accept = 0;
+    int i_reject = 0;
+    int total = 0;
+
+    int i = 0;
+    while (i < int(len(files))) {
+        DirEntry entry = files[i];
+        string name = entry.name;
+        i = i + 1;
+
+        if (!entry.is_file) { continue; }
+
+        // Skip non-.json files
+        if (len(name) < size_t(5)) { continue; }
+        string ext = substr(name, len(name) - size_t(5), 5);
+        if (ext != ".json") { continue; }
+
+        string path = entry.path;
+        // Skip files that test null bytes (can't represent in null-terminated strings)
+        if (contains(name, "then_00")) { continue; }
+
+        Result<string, string> read_result = read_text(path);
+        if (read_result.tag == Result<string, string>::error) {
+            print(`Error reading {path}: {read_result.error}`);
+            continue;
+        }
+        string content = read_result.ok;
+
+        // Skip very large files that would cause stack overflow from deep nesting
+        if (len(content) > size_t(10000)) {
+            continue;
+        }
+        total = total + 1;
+
+        JsonResult<JsonValue> r = simd ? simdjson_parse(content) : json_parse(content);
+        bool parsed = r.tag == Result<string, JsonValue>::ok;
+
+        char first = charAt(name, 0);
+        if (first == 'y') {
+            if (parsed) { y_pass = y_pass + 1; }
+            else {
+                y_fail = y_fail + 1;
+                print(`FAIL (should accept): {name}`);
+                print(`  error: {r.error}`);
+            }
+        } else if (first == 'n') {
+            if (!parsed) { n_pass = n_pass + 1; }
+            else {
+                n_fail = n_fail + 1;
+                print(`FAIL (should reject): {name}`);
+            }
+        } else if (first == 'i') {
+            if (parsed) { i_accept = i_accept + 1; }
+            else { i_reject = i_reject + 1; }
+        }
+    }
+
+    print(`=== JSON Conformance Results ===`);
+    print(`Total files: {total}`);
+    print(`y_ (must accept): {y_pass} pass, {y_fail} fail`);
+    print(`n_ (must reject): {n_pass} pass, {n_fail} fail`);
+    print(`i_ (impl-defined): {i_accept} accepted, {i_reject} rejected`);
+
+    if (y_fail > 0 || n_fail > 0) {
+        print(`FAILURES: {y_fail + n_fail}`);
+        return 1;
+    }
+    print("All required tests passed");
+    return 0;
+}

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Imported by MSBuild into EVERY project under this directory, so a setting here holds for the
+  whole build.
+
+  The STATIC C/C++ runtime (/MT, /MTd for Debug) everywhere. An AOT image links platphorm,
+  and with the DLL runtime (/MD, MSBuild's default) every image
+  imported VCRUNTIME140.dll, VCRUNTIME140_1.dll and MSVCP140.dll: the Visual C++
+  redistributable, which a clean Windows install does not have. The whole build switches rather
+  than a second static copy of platphorm: one configuration, and phorm.exe stops needing the
+  redistributable too. A Phorm program's `#from "ucrtbase"` imports share no state with it
+  (only stateless functions and getenv, which both read the same environment).
+-->
+<Project>
+  <!--
+    Release+Opt's whole-program code generation (Directory.Build.targets) runs in the compiler
+    back end at link time, and the 32-bit-hosted toolset MSBuild picks by default runs out of
+    address space on conphorm (C1002 "out of heap space in pass 2", 2026-12-08). The 64-bit-hosted
+    one has no such limit.
+  -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release+Opt'">
+    <PreferredToolArchitecture>x64</PreferredToolArchitecture>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)' == 'Debug'">
+    <ClCompile>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)' != 'Debug'">
+    <ClCompile>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <!--
+    NOMINMAX for every file: <windows.h> otherwise defines min and max as macros, which break
+    std::min and std::max. Set here once (CMake sets it for MinGW) rather than by each file that
+    includes <windows.h>.
+  -->
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

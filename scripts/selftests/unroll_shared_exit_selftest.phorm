@@ -1,0 +1,63 @@
+// Self-test: loops unrolled in one round that leave through ONE exit block. Unswitching a
+// loop over a local small_array's inline/heap test makes exactly that shape: each version is
+// unrolled, and each fixes up the shared exit phi. A fixup that restates the other loop's
+// edge at its pre-unroll value puts the first copy's sum back, dropping the last U-1
+// elements of the final iteration (cfg_edit.h PhiFixup::keepEdges). Sums are checked
+// against the closed form, through `[]` and through the range-checked `at`. The array is a
+// LOCAL on purpose: through a pointer parameter the arm test is not unswitched.
+import array;
+import small_array;
+import string;
+import testkit;
+
+function sum_index(size_t n) -> size_t {
+    small_array<int, 4> sa;
+    for 0..n : i { push(&sa, int(i)); }
+    size_t s = 0;
+    for 0..n : i { s += sa[i]; }
+    return s;
+}
+
+function sum_at(size_t n) -> size_t {
+    small_array<int, 4> sa;
+    for 0..n : i { push(&sa, int(i)); }
+    size_t s = 0;
+    for 0..n : i { s += *at(&sa, i); }
+    return s;
+}
+
+// A constant trip that the unroll factor divides: the exact-trip path, no remainder.
+function sum_index_4096() -> size_t {
+    small_array<int, 4> sa;
+    for 0..4096 : i { push(&sa, int(i)); }
+    size_t s = 0;
+    for 0..4096 : i { s += sa[i]; }
+    return s;
+}
+
+function sum_at_4096() -> size_t {
+    small_array<int, 4> sa;
+    for 0..4096 : i { push(&sa, int(i)); }
+    size_t s = 0;
+    for 0..4096 : i { s += *at(&sa, i); }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    size_t full = size_t(4096) * 4095 / 2;
+    fails += eq_u64("sum_index_4096", sum_index_4096(), full);
+    fails += eq_u64("sum_at_4096", sum_at_4096(), full);
+    // 4 stays on the inline arm; the rest spill, with and without a remainder.
+    size_t[] sizes;
+    push(sizes, 4);
+    push(sizes, 4097);
+    push(sizes, 1003);
+    for 0..len(sizes) : k {
+        size_t n = sizes[k];
+        size_t want = n * (n - 1) / 2;
+        fails += eq_u64(`sum_index({n})`, sum_index(n), want);
+        fails += eq_u64(`sum_at({n})`, sum_at(n), want);
+    }
+    return fails;
+}

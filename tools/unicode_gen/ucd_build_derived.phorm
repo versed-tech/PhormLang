@@ -1,0 +1,89 @@
+// What `unicode` derives from the tables rather than reads from the UCD: the \w, \s and
+// case-context sets, \w's bitmap below U+0800, Decimal_Number's value index, and the
+// segmentation and line-break value indices its rules compare against. Computed here,
+// once, from the tables the other builders have just built, through unicode_core -- the
+// same lookups `unicode` itself answers queries with -- so no `#run` in `unicode` derives
+// them at every cold compile. Run by gen_unicode_tables.phorm; rendered by ucd_render.
+
+import std;
+import unicode_ucd;
+import unicode_core;
+
+// A struct of value indices: field `fields[i]` holds `values[i]`, the index of a value
+// name in one property's value list. Rendered as the struct and a function returning it.
+export struct ValueIndices {
+    string type;       // the struct's name ("GcbValues")
+    string fn;         // the function that returns it ("gcb_values")
+    string[] fields;
+    u16[] values;
+}
+
+export struct DerivedTables {
+    DerivedSets sets;
+    u64[] word_low;        // the \w bits of U+0000..U+07FF, 64 to a word
+    u8 gc_nd;              // Decimal_Number's General_Category value index
+    ValueIndices[] indices;
+}
+
+// `pairs` is field, value name, field, value name, ...: each field gets that name's
+// index in `values` (value_index panics on a name the list lacks).
+function _indices(string_view type, string_view fn, string[][]* values, string[]* pairs) -> ValueIndices {
+    ValueIndices v;
+    v.type = type;
+    v.fn = fn;
+    for 0..len(pairs) / 2 : i {
+        push(v.fields, (*pairs)[2 * i]);
+        push(v.values, value_index(values, (*pairs)[2 * i + 1]));
+    }
+    return v;
+}
+
+export function build_derived(GcTables* gc, BinaryTables* props, SegmentTables* seg,
+                              LineBreakTables* lb) -> DerivedTables {
+    DerivedTables t;
+    // \w per UTS #18 Annex C: Alphabetic, every Mark, Decimal_Number, Connector_Punctuation
+    // and Join_Control.
+    t.sets.word = known(binary_set_in(props, "Alphabetic")) | known(gc_set_in(gc, "M"))
+        | known(gc_set_in(gc, "Nd")) | known(gc_set_in(gc, "Pc"))
+        | known(binary_set_in(props, "Join_Control"));
+    t.sets.space = known(binary_set_in(props, "White_Space"));
+    t.sets.cased = known(binary_set_in(props, "Cased"));
+    t.sets.case_ignorable = known(binary_set_in(props, "Case_Ignorable"));
+    t.sets.emoji = known(binary_set_in(props, "Emoji"));
+
+    resize(t.word_low, 32);
+    for 0..2048 : cp {
+        if (contains(t.sets.word, u32(cp))) { t.word_low[cp >> 6] |= u64(1) << u64(cp & 63); }
+    }
+    Result<string, u8> nd = gc_value_in(gc, "Nd");
+    if (nd.tag == Result<string, u8>::error) { panic(nd.error); }
+    t.gc_nd = nd.ok;
+
+    string[] gcb = ["control", "CN", "cr", "CR", "lf", "LF", "l", "L", "v", "V", "lv", "LV",
+                    "lvt", "LVT", "t", "T", "extend", "EX", "zwj", "ZWJ", "spacing", "SM",
+                    "prepend", "PP", "ri", "RI"];
+    push(t.indices, _indices("GcbValues", "gcb_values", &seg.gcb.values, &gcb));
+    string[] incb = ["linker", "Linker", "consonant", "Consonant", "extend", "Extend"];
+    push(t.indices, _indices("IncbValues", "incb_values", &seg.incb.values, &incb));
+    string[] wb = ["cr", "CR", "lf", "LF", "newline", "NL", "zwj", "ZWJ", "wseg", "WSegSpace",
+                   "extend", "Extend", "format", "FO", "aletter", "LE", "hebrew", "HL",
+                   "midletter", "ML", "midnumlet", "MB", "squote", "SQ", "dquote", "DQ",
+                   "midnum", "MN", "numeric", "NU", "katakana", "KA", "extendnumlet", "EX",
+                   "ri", "RI", "other", "XX"];
+    push(t.indices, _indices("WbValues", "wb_values", &seg.wb.values, &wb));
+    string[] sb = ["cr", "CR", "lf", "LF", "sep", "SE", "extend", "EX", "format", "FO",
+                   "aterm", "AT", "sterm", "ST", "close", "CL", "sp", "SP", "numeric", "NU",
+                   "upper", "UP", "lower", "LO", "oletter", "LE", "scontinue", "SC",
+                   "other", "XX"];
+    push(t.indices, _indices("SbValues", "sb_values", &seg.sb.values, &sb));
+    string[] lbp = ["al", "AL", "ak", "AK", "ap", "AP", "as_", "AS", "b2", "B2", "ba", "BA",
+                    "bb", "BB", "bk", "BK", "cb", "CB", "cl", "CL", "cm", "CM", "cp", "CP",
+                    "cr", "CR", "eb", "EB", "em", "EM", "ex", "EX", "gl", "GL", "h2", "H2",
+                    "h3", "H3", "hh", "HH", "hl", "HL", "hy", "HY", "id", "ID", "in_", "IN",
+                    "is_", "IS", "jl", "JL", "jt", "JT", "jv", "JV", "lf", "LF", "nl", "NL",
+                    "ns", "NS", "nu", "NU", "op", "OP", "po", "PO", "pr", "PR", "qu", "QU",
+                    "ri", "RI", "sp", "SP", "sy", "SY", "vf", "VF", "vi", "VI", "wj", "WJ",
+                    "zw", "ZW", "zwj", "ZWJ"];
+    push(t.indices, _indices("LbValues", "lb_values", &lb.values, &lbp));
+    return t;
+}

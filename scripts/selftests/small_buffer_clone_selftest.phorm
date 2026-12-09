@@ -1,0 +1,33 @@
+// Regression: reassigning an owning buffer of <= 8 bytes. The assignment clones a borrowed
+// right-hand side through its copy constructor; a clone that decides by `size <= 8` to
+// hand back the copy's CONTENTS makes the store use them as the address to copy from.
+// `int[]<1>` (one 8-byte Array) then crashes in every configuration.
+import array;
+import testkit;
+
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    int[]<1> a;
+    push(a[0], 5);
+    int[]<1> b;
+    push(b[0], 9);
+    b = a;
+    push(a[0], 1);
+    fails += eq_i("reassigned copy", total(b), 5);
+    fails += eq_i("source keeps its own push", total(a), 6);
+
+    b = b;
+    fails += eq_i("self-assignment", total(b), 5);
+
+    auto f = closure () -> int { return total(a); };
+    push(a[0], 100);
+    fails += eq_i("closure captured a copy", f(), 6);
+    return fails;
+}

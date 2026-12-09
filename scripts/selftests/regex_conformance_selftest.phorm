@@ -1,0 +1,55 @@
+// Self-test: the `regex` engine against PCRE2 as an oracle, over the whole Fowler
+// corpus.
+//
+// The same check is runnable by hand as `bench/regex/regex_bench.phorm --mode
+// correctness`, but a driver run by hand is not a gate: a miscompile (an `#asm`
+// input pin's register reused between marshal and block) can sit live through
+// green gates that never run it. So the differ lives in `regex_conformance` and
+// this is the sweep's caller of it.
+//
+// It asserts ZERO FAILs, not a pass count. A pass count would have to be updated
+// whenever a corpus file gains a line, and the day someone updates it by pasting
+// the new number is the day it stops asserting anything. `engine_gap` is also
+// held at zero: it means PCRE2 compiled a pattern the regex engine rejected,
+// which is a feature gap rather than a match divergence, but the corpus is
+// currently free of them and a NEW one is a regression in reach even though it is
+// not a wrong answer.
+//
+// `skipped` is deliberately NOT pinned. It counts patterns PCRE2 itself rejects,
+// so it is a property of the oracle's dialect, not of our engine.
+//
+// COMPILED ONLY: the whole corpus against PCRE2, through a high-performance engine; the
+// interpreter configs took 14 s a stage and checked nothing the compiled ones do not.
+// selftest-configs: jit-O0 jit-O2
+import string;
+import fs;
+import regex_conformance;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    DiffStats st;
+    bool listed = run_corpus("bench/regex/corpus", false, &st);
+    fails += eq_b("the corpus directory was readable", listed, true);
+    if (!listed) {
+        print("  [FAIL] regex_conformance: no corpus -- run bench/fetch_corpora.phorm");
+        return fails;
+    }
+
+    // THE CORPUS MUST NOT BE EMPTY. Every other assertion here passes trivially
+    // against zero cases, which is exactly what a moved corpus directory or a
+    // renamed extension would produce: a silent green. The floor is well under
+    // the current count (470) so ordinary corpus edits never touch it, and well
+    // over zero so a vanished corpus cannot read as success.
+    fails += eq_b("the corpus produced a meaningful number of cases",
+                  total_cases(&st) > 300, true);
+
+    fails += eq_i("regex-vs-PCRE2 divergences", st.failed, 0);
+    fails += eq_i("patterns regex rejected that PCRE2 accepted", st.engine_gap, 0);
+
+    if (fails == 0) {
+        print(`  [ok]   regex_conformance ({total_cases(&st)} cases, {st.passed} pass, {st.skipped} no-oracle)`);
+    }
+    return fails;
+}

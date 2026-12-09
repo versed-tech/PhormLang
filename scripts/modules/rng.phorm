@@ -1,0 +1,464 @@
+// rng.phorm — Random number generation module
+//
+// Core: Rng struct holds xoshiro256** state. Functions mutate via pointer (UFCS).
+//
+// Usage:
+//   import rng;
+//   Rng r = Rng(12345);
+//   int die = r.next_int(1, 6);
+//   double d = r.next_double();
+//   double n = r.next_normal();
+
+import math;
+
+// ============================================================================
+// Rng struct — xoshiro256** state
+// ============================================================================
+
+export struct Rng {
+    u64 s0;
+    u64 s1;
+    u64 s2;
+    u64 s3;
+    double cached_normal;
+    bool has_cached;
+};
+
+// ============================================================================
+// SplitMix64 — seed expansion
+// ============================================================================
+
+function splitmix(u64 z) -> u64 {
+    z += u64(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)) * u64(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * u64(0x94D049BB133111EB);
+    return z ^ (z >> 31);
+}
+
+// ============================================================================
+// Constructor — seed from u64
+// ============================================================================
+
+function Rng(u64 seed) -> Rng {
+    Rng result;
+    result.s0 = splitmix(seed);
+    result.s1 = splitmix(result.s0);
+    result.s2 = splitmix(result.s1);
+    result.s3 = splitmix(result.s2);
+    return result;
+}
+
+// ============================================================================
+// Core: raw u64 output (xoshiro256** step)
+// ============================================================================
+
+export function next(Rng* r) -> u64 {
+    u64 r1 = r.s1 * 5;
+    u64 result = ((r1 << 7) | (r1 >> 57)) * 9;
+    u64 t = r.s1 << 17;
+
+    r.s2 = r.s2 ^ r.s0;
+    r.s3 = r.s3 ^ r.s1;
+    r.s1 = r.s1 ^ r.s2;
+    r.s0 = r.s0 ^ r.s3;
+    r.s2 = r.s2 ^ t;
+    r.s3 = (r.s3 << 45) | (r.s3 >> 19);
+
+    return result;
+}
+
+// ============================================================================
+// Reseed
+// ============================================================================
+
+export function seed(Rng* r, u64 s) -> void {
+    r.s0 = splitmix(s);
+    r.s1 = splitmix(r.s0);
+    r.s2 = splitmix(r.s1);
+    r.s3 = splitmix(r.s2);
+    r.has_cached = false;
+}
+
+// ============================================================================
+// Typed variates
+// ============================================================================
+
+// Uniform double in [0.0, 1.0)
+export function next_double(Rng* r) -> double {
+    u64 raw = r.next();
+    return double(raw >> 11) * 1.1102230246251565e-16;
+}
+
+// Uniform float in [0.0, 1.0)
+export function next_float(Rng* r) -> float {
+    u64 raw = r.next();
+    return float(raw >> 40) / 16777216.0f;
+}
+
+// Uniform int in [lo, hi] (inclusive)
+export function next_int(Rng* r, int lo, int hi) -> int {
+    u64 raw = r.next();
+    int range = hi - lo + 1;
+    return lo + int(raw % range);
+}
+
+// Uniform in [0, n), without next_int's modulo bias: a draw below 2^64 mod n is rejected,
+// so the draws kept cover each residue equally often. n == 0 divides by zero.
+export function next_below(Rng* r, u64 n) -> u64 {
+    const u64 reject = (u64(0) - n) % n;
+    u64 raw = r.next();
+    while (raw < reject) { raw = r.next(); }
+    return raw % n;
+}
+
+// The n entries of p in a uniformly random order (Fisher-Yates).
+export function shuffle(Rng* r, i64 n, i64* p) -> void {
+    for (i64 i = n - 1; i > 0; --i) {
+        const i64 j = i64(r.next_below(u64(i + 1)));
+        const i64 t = p[i];
+        p[i] = p[j];
+        p[j] = t;
+    }
+}
+
+// Boolean with probability p
+export function next_bool(Rng* r, double p) -> bool {
+    return r.next_double() < p;
+}
+
+// Standard normal (Marsaglia polar method with caching)
+export function next_normal(Rng* r) -> double {
+    if (r.has_cached) {
+        r.has_cached = false;
+        return r.cached_normal;
+    }
+
+    double u = 0.0;
+    double v = 0.0;
+    double sq = 0.0;
+    do {
+        u = 2.0 * r.next_double() - 1.0;
+        v = 2.0 * r.next_double() - 1.0;
+        sq = u * u + v * v;
+    } until (sq < 1.0 && sq > 0.0);
+
+    double mul = math.sqrt(-2.0 * math.log(sq) / sq);
+    r.cached_normal = v * mul;
+    r.has_cached = true;
+    return u * mul;
+}
+
+// ============================================================================
+// Independent streams: jump and long_jump
+// ============================================================================
+//
+// xoshiro256's state update is linear over GF(2), s' = M s, and a jump applies J(M) for the
+// polynomial whose bits are these words (bit i the coefficient of x^i): x^(2^128) mod p for
+// JUMP_POLY, x^(2^192) mod p for LONG_JUMP_POLY, p the characteristic polynomial of M -- so J(M) = M^(2^e). Each
+// is unique, so they equal the words Vigna publishes; rng_numtest derives them from the generator
+// alone (p by Berlekamp-Massey on 512 output bits, then e squarings mod p) and compares. 2^128
+// steps apart, 2^64 streams of 2^128 draws; long_jump spaces 2^64 groups of those.
+export const u64<4> JUMP_POLY = [u64(0x180ec6d33cfd0aba), u64(0xd5a61266f0c9392c), u64(0xa9582618e03fc9aa), u64(0x39abdc4529b1661c)];
+export const u64<4> LONG_JUMP_POLY = [u64(0x76e15d3efefdcbbf), u64(0xc5004e441c522fb3), u64(0x77710069854ee241), u64(0x39109bb02acbe635)];
+
+function jump_by(Rng* r, const u64* poly) -> void {
+    u64 a = 0;
+    u64 b = 0;
+    u64 c = 0;
+    u64 d = 0;
+    for 0..4 : w {
+        for 0..64 : bit {
+            if (((poly[w] >> u64(bit)) & u64(1)) != u64(0)) {
+                a = a ^ r.s0;
+                b = b ^ r.s1;
+                c = c ^ r.s2;
+                d = d ^ r.s3;
+            }
+            r.next();
+        }
+    }
+    r.s0 = a;
+    r.s1 = b;
+    r.s2 = c;
+    r.s3 = d;
+    r.has_cached = false;
+}
+
+// Advance 2^128 draws.
+export function jump(Rng* r) -> void { jump_by(r, &JUMP_POLY[0]); }
+// Advance 2^192 draws.
+export function long_jump(Rng* r) -> void { jump_by(r, &LONG_JUMP_POLY[0]); }
+
+// Stream k of a seed: the seed, then k jumps -- one per actor, each 2^128 draws from the next, the
+// same k giving the same stream on every run.
+export function stream(Rng* r, u64 s, i64 k) -> void {
+    r.seed(s);
+    for 0..k : i { r.jump(); }
+}
+
+// ============================================================================
+// Buffer fills: y[0 .. n), f64 and f32
+// ============================================================================
+//
+// One generator's recurrence is sequential, so a fill draws from RNG_LANES generators stepped
+// together (Julia's bulk `rand!`): each fill forks them from the Rng, lane j's state four
+// splitmix'd draws, so the Rng advances 4 * RNG_LANES draws whatever n is, and draw k of the
+// fill is lane k % RNG_LANES's draw k / RNG_LANES -- not the sequence next() would give, but
+// fixed by the state alone: a fill of n is the first n values of every longer fill from that
+// state. The draws go a chunk at a time into a buffer on the stack and a second loop, which the
+// vectorizer widens, turns them into values. f64: one u64 a double (its top 53 bits, as
+// next_double), two a normal pair (Box-Muller in double, 8.57 sigma the largest). f32, eight
+// floats a vector: two floats a draw, each 32-bit half (the low first) its own value -- a
+// uniform its top 24 bits; a normal pair one draw, Box-Muller in float, u1 from the low half's
+// top 31 bits plus a half (2^-32 the least, so 6.66 sigma; 24 bits would stop at 5.77) and u2
+// from the high half's top 24.
+const i64 FILL_CHUNK = 256;
+export const i64 RNG_LANES = 8;
+const double TWO_PI = 6.283185307179586;
+const float TWO_PI_F = 6.2831855f;
+
+// RNG_LANES xoshiro256** states, lane j's words s0[j] .. s3[j], stepped together by lanes_draw.
+export struct RngLanes {
+    u64<8> s0;
+    u64<8> s1;
+    u64<8> s2;
+    u64<8> s3;
+};
+
+// The lanes a fill draws from, forked from r: lane j's words are splitmix of r's next four draws.
+export #inline function lanes_fork(Rng* r, RngLanes* L) -> void {
+    for (i64 j = 0; j < RNG_LANES; ++j) {
+        L.s0[j] = splitmix(r.next());
+        L.s1[j] = splitmix(r.next());
+        L.s2[j] = splitmix(r.next());
+        L.s3[j] = splitmix(r.next());
+    }
+}
+
+// Uniform on [0, 1): a u64's top 53 bits as a double (next_double's), a u32's top 24 as a float.
+#inline function u01d(u64 b) -> double { return double(b >> u64(11)) * 1.1102230246251565e-16; }
+#inline function u01f(u32 b) -> float { return float(b >> u32(8)) * 5.9604644775390625e-08f; }
+
+// raw[k] = lane k % RNG_LANES's next draw (next()'s xoshiro256** step), m rounded up to whole
+// steps of the lanes.
+export #inline function lanes_draw(RngLanes* L, u64* raw, i64 m) -> void {
+    for (i64 k = 0; k < m; k += RNG_LANES) {
+        for (i64 j = 0; j < RNG_LANES; ++j) {
+            const u64 a = L.s0[j];
+            const u64 b = L.s1[j];
+            const u64 c = L.s2[j] ^ a;
+            const u64 d = L.s3[j] ^ b;
+            const u64 b5 = b * u64(5);
+            raw[k + j] = ((b5 << u64(7)) | (b5 >> u64(57))) * u64(9);
+            L.s1[j] = b ^ c;
+            L.s0[j] = a ^ d;
+            L.s2[j] = c ^ (b << u64(17));
+            L.s3[j] = (d << u64(45)) | (d >> u64(19));
+        }
+    }
+}
+#inline function chunk_of(i64 n, i64 base) -> i64 { return n - base < FILL_CHUNK ? n - base : FILL_CHUNK; }
+
+// lo + (hi - lo) u, u on [0, 1): [lo, hi) but where rounding meets hi.
+#inline function fill_uniform_t(Rng* r, i64 n, double* y, double lo, double hi) -> void {
+    u64<256> raw;
+    RngLanes L;
+    r.lanes_fork(&L);
+    const double w = hi - lo;
+    for (i64 base = 0; base < n; base += FILL_CHUNK) {
+        const i64 m = chunk_of(n, base);
+        lanes_draw(&L, &raw[0], m);
+        for 0..m : k { y[base + k] = fma(u01d(raw[k]), w, lo); }
+    }
+}
+#inline function fill_uniform_t(Rng* r, i64 n, float* y, float lo, float hi) -> void {
+    u64<256> raw;
+    RngLanes L;
+    r.lanes_fork(&L);
+    const u32* h = u32*(&raw[0]);
+    const float w = hi - lo;
+    for (i64 base = 0; base < n; base += FILL_CHUNK) {
+        const i64 m = chunk_of(n, base);
+        lanes_draw(&L, &raw[0], (m + 1) / 2);
+        for 0..m : k { y[base + k] = fma(u01f(h[k]), w, lo); }
+    }
+}
+export function fill_uniform(Rng* r, i64 n, double* y, double lo, double hi) -> void { fill_uniform_t(r, n, y, lo, hi); }
+export function fill_uniform(Rng* r, i64 n, float* y, float lo, float hi) -> void { fill_uniform_t(r, n, y, lo, hi); }
+export function fill_uniform(Rng* r, i64 n, double* y) -> void { r.fill_uniform(n, y, 0.0, 1.0); }
+export function fill_uniform(Rng* r, i64 n, float* y) -> void { r.fill_uniform(n, y, 0.0f, 1.0f); }
+
+// Box-Muller: the pair sqrt(-2 log u1) (cos 2 pi u2, sin 2 pi u2), times sd plus mean, u1 in
+// (0, 1] (the +1 or the half keeps log finite), u2 in [0, 1). f64 on two draws; f32 in float on
+// one, the low half u1 and the high half u2. An odd n's last value is a pair's cosine half.
+#inline function bm_rho(u64 a) -> double { return sqrt(-2.0 * log(double((a >> u64(11)) + u64(1)) * 1.1102230246251565e-16)); }
+#inline function bm_rho_f(u32 a) -> float { return sqrt(-2.0f * log((float(a >> u32(1)) + 0.5f) * 4.656612873077393e-10f)); }
+#inline function fill_normal_t(Rng* r, i64 n, double* y, double mean, double sd) -> void {
+    u64<256> raw;
+    RngLanes L;
+    r.lanes_fork(&L);
+    for (i64 base = 0; base < n; base += FILL_CHUNK) {
+        const i64 m = chunk_of(n, base);
+        lanes_draw(&L, &raw[0], 2 * ((m + 1) / 2));
+        for 0..m / 2 : p {
+            const double rho = bm_rho(raw[2 * p]);
+            const double t = TWO_PI * u01d(raw[2 * p + 1]);
+            y[base + 2 * p] = fma(rho * cos(t), sd, mean);
+            y[base + 2 * p + 1] = fma(rho * sin(t), sd, mean);
+        }
+        if (m % 2 == 1) { y[base + m - 1] = fma(bm_rho(raw[m - 1]) * cos(TWO_PI * u01d(raw[m])), sd, mean); }
+    }
+}
+#inline function fill_normal_t(Rng* r, i64 n, float* y, float mean, float sd) -> void {
+    u64<256> raw;
+    RngLanes L;
+    r.lanes_fork(&L);
+    const u32* h = u32*(&raw[0]);
+    for (i64 base = 0; base < n; base += FILL_CHUNK) {
+        const i64 m = chunk_of(n, base);
+        lanes_draw(&L, &raw[0], (m + 1) / 2);
+        for 0..m / 2 : p {
+            const float rho = bm_rho_f(h[2 * p]);
+            const float t = TWO_PI_F * u01f(h[2 * p + 1]);
+            y[base + 2 * p] = fma(rho * cos(t), sd, mean);
+            y[base + 2 * p + 1] = fma(rho * sin(t), sd, mean);
+        }
+        if (m % 2 == 1) { y[base + m - 1] = fma(bm_rho_f(h[m - 1]) * cos(TWO_PI_F * u01f(h[m])), sd, mean); }
+    }
+}
+export function fill_normal(Rng* r, i64 n, double* y, double mean, double sd) -> void { fill_normal_t(r, n, y, mean, sd); }
+export function fill_normal(Rng* r, i64 n, float* y, float mean, float sd) -> void { fill_normal_t(r, n, y, mean, sd); }
+export function fill_normal(Rng* r, i64 n, double* y) -> void { r.fill_normal(n, y, 0.0, 1.0); }
+export function fill_normal(Rng* r, i64 n, float* y) -> void { r.fill_normal(n, y, 0.0f, 1.0f); }
+
+// ============================================================================
+// Width-scaled initialization: w[0 .. fan_in * fan_out)
+// ============================================================================
+//
+// PyTorch's torch.nn.init conventions, normals untruncated: Glorot (xavier_*) uniform on +-sqrt(6
+// / (fan_in + fan_out)), normal sd sqrt(2 / (fan_in + fan_out)); He (kaiming_*, ReLU's gain, fan_in
+// mode) +-sqrt(6 / fan_in), sd sqrt(2 / fan_in); LeCun (gain 1) +-sqrt(3 / fan_in), sd sqrt(1 /
+// fan_in).
+// Uniform on +-sqrt(v / d), normal with sd sqrt(v / d), over n weights. Through the exported
+// fills, not their #inline bodies: the vector loop is the fill's either way, and inlining it
+// here copied a whole vectorized fill into each of the twelve initializers (a normal one was
+// ~3,500 IR instructions, 25k of rng's 32k). bench/vec_probe.phorm checks both still vectorize.
+#inline function<T> init_uniform(Rng* r, i64 n, T* w, double v, i64 d) -> void {
+    const T a = T(sqrt(v / double(d)));
+    r.fill_uniform(n, w, -a, a);
+}
+#inline function<T> init_normal(Rng* r, i64 n, T* w, double v, i64 d) -> void { r.fill_normal(n, w, T(0.0), T(sqrt(v / double(d)))); }
+
+export function glorot_uniform(Rng* r, i64 fan_in, i64 fan_out, double* w) -> void { init_uniform(r, fan_in * fan_out, w, 6.0, fan_in + fan_out); }
+export function glorot_uniform(Rng* r, i64 fan_in, i64 fan_out, float* w) -> void { init_uniform(r, fan_in * fan_out, w, 6.0, fan_in + fan_out); }
+export function glorot_normal(Rng* r, i64 fan_in, i64 fan_out, double* w) -> void { init_normal(r, fan_in * fan_out, w, 2.0, fan_in + fan_out); }
+export function glorot_normal(Rng* r, i64 fan_in, i64 fan_out, float* w) -> void { init_normal(r, fan_in * fan_out, w, 2.0, fan_in + fan_out); }
+export function he_uniform(Rng* r, i64 fan_in, i64 fan_out, double* w) -> void { init_uniform(r, fan_in * fan_out, w, 6.0, fan_in); }
+export function he_uniform(Rng* r, i64 fan_in, i64 fan_out, float* w) -> void { init_uniform(r, fan_in * fan_out, w, 6.0, fan_in); }
+export function he_normal(Rng* r, i64 fan_in, i64 fan_out, double* w) -> void { init_normal(r, fan_in * fan_out, w, 2.0, fan_in); }
+export function he_normal(Rng* r, i64 fan_in, i64 fan_out, float* w) -> void { init_normal(r, fan_in * fan_out, w, 2.0, fan_in); }
+export function lecun_uniform(Rng* r, i64 fan_in, i64 fan_out, double* w) -> void { init_uniform(r, fan_in * fan_out, w, 3.0, fan_in); }
+export function lecun_uniform(Rng* r, i64 fan_in, i64 fan_out, float* w) -> void { init_uniform(r, fan_in * fan_out, w, 3.0, fan_in); }
+export function lecun_normal(Rng* r, i64 fan_in, i64 fan_out, double* w) -> void { init_normal(r, fan_in * fan_out, w, 1.0, fan_in); }
+export function lecun_normal(Rng* r, i64 fan_in, i64 fan_out, float* w) -> void { init_normal(r, fan_in * fan_out, w, 1.0, fan_in); }
+
+// ============================================================================
+// Mt19937 -- the Mersenne Twister (Matsumoto and Nishimura, 1998)
+// ============================================================================
+//
+// For reproducing a stream another system draws from it: C++'s std::mt19937 (seeded by
+// init_genrand, Mt19937(seed)), and Python's random module and numpy's RandomState (seeded by
+// init_by_array; mt19937_python is random.seed(int)'s key). python_randbelow and python_shuffle
+// are Python's own algorithms on it, so a Phorm port draws what the Python drew. For new work Rng
+// (xoshiro256**) is the generator.
+
+export struct Mt19937 {
+    u32<624> s;         // the state
+    i64 i;              // the next word to temper; 624: regenerate first
+}
+
+// init_genrand: std::mt19937(seed).
+export function Mt19937(u32 seed) -> Mt19937 {
+    Mt19937 m;
+    m.s[0] = seed;
+    for i64(1)..624 : i { m.s[i] = 1812433253 * (m.s[i - 1] ^ (m.s[i - 1] >> 30)) + u32(i); }
+    m.i = 624;
+    return m;
+}
+
+// init_by_array over the n words of `key`.
+export function mt19937_by_array(const u32* key, i64 n) -> Mt19937 {
+    if (n < 1) { panic("mt19937_by_array: an empty key"); }
+    Mt19937 m = 19650218;
+    i64 i = 1;
+    i64 j = 0;
+    for 0..(n > 624 ? n : 624) : _ {
+        m.s[i] = (m.s[i] ^ ((m.s[i - 1] ^ (m.s[i - 1] >> 30)) * 1664525)) + key[j] + u32(j);
+        ++i;
+        ++j;
+        if (i >= 624) {
+            m.s[0] = m.s[623];
+            i = 1;
+        }
+        if (j >= n) { j = 0; }
+    }
+    for 0..623 : _ {
+        m.s[i] = (m.s[i] ^ ((m.s[i - 1] ^ (m.s[i - 1] >> 30)) * 1566083941)) - u32(i);
+        ++i;
+        if (i >= 624) {
+            m.s[0] = m.s[623];
+            i = 1;
+        }
+    }
+    m.s[0] = 2147483648;
+    return m;
+}
+
+// Python's random.seed(seed) for a non-negative int: init_by_array over its 32-bit words, the low
+// word first (0 is the one word 0).
+export function mt19937_python(u64 seed) -> Mt19937 {
+    const u32<2> key = [u32(seed & 4294967295), u32(seed >> 32)];
+    return mt19937_by_array(&key[0], seed >> 32 == 0 ? 1 : 2);
+}
+
+// The next tempered 32-bit output.
+export function next_u32(Mt19937* m) -> u32 {
+    if (m.i >= 624) {
+        for i64(0)..624 : k {
+            const u32 y = (m.s[k] & 2147483648) | (m.s[(k + 1) % 624] & 2147483647);
+            u32 v = m.s[(k + 397) % 624] ^ (y >> 1);
+            if ((y & 1) != 0) { v ^= 2567483615; }
+            m.s[k] = v;
+        }
+        m.i = 0;
+    }
+    u32 y = m.s[m.i];
+    ++m.i;
+    y ^= y >> 11;
+    y ^= (y << 7) & 2636928640;
+    y ^= (y << 15) & 4022730752;
+    y ^= y >> 18;
+    return y;
+}
+
+// Python's random._randbelow(n) for 1 <= n < 2^32: n.bit_length() bits a draw (the output's top
+// bits, getrandbits), redrawn until below n.
+export function python_randbelow(Mt19937* m, u64 n) -> u64 {
+    if (n == 0 || n >> 32 != 0) { panic("python_randbelow: n must be in 1 .. 2^32 - 1"); }
+    u64 k = 0;
+    while ((u64(1) << k) <= n) { ++k; }
+    u64 r = next_u32(m) >> (32 - k);
+    while (r >= n) { r = next_u32(m) >> (32 - k); }
+    return r;
+}
+
+// Python's random.shuffle of p[0 .. n): for i from n - 1 down to 1, swap p[i] with p[randbelow(i + 1)].
+export function python_shuffle(Mt19937* m, i64 n, i64* p) -> void {
+    for 1..n : t {
+        const i64 i = n - t;
+        const i64 j = python_randbelow(m, i + 1);
+        const i64 tmp = p[i];
+        p[i] = p[j];
+        p[j] = tmp;
+    }
+}

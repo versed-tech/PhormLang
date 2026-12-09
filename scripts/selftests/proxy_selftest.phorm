@@ -1,0 +1,157 @@
+// proxy_selftest.phorm -- which route a connection takes, and the two ways through a proxy.
+//
+// The routing half is pure (proxy_route over settings written here). The connection half runs a
+// fake proxy on a loopback port, in a thread: webclient reaches it through HTTP_PROXY as a user's
+// program would, with a plain http:// request sent to the proxy whole (absolute URL and
+// Proxy-Authorization), and a transport tunnels through it with CONNECT. The targets are
+// `.invalid` names, which only the proxy ever sees.
+import string;
+import array;
+import io;
+import os;
+import thread;
+import proxy;
+import http_proto;
+import http_transport;
+import webclient;
+import testkit;
+
+function route_of(const ProxySettings* s, bool secure, const string host) -> string {
+    const ProxyResult<ProxyRoute> r = proxy_route(s, secure, host);
+    if (r.tag == ProxyResult<ProxyRoute>::error) { return `error: {r.error}`; }
+    if (empty(r.ok.host)) { return "direct"; }
+    return `{r.ok.host}:{r.ok.port} {r.ok.authorization}`;
+}
+
+function routing_checks() -> int {
+    int fails = 0;
+    ProxySettings s;
+    fails += eq_s("no proxy configured: direct", route_of(&s, true, "example.com"), "direct");
+
+    s.https = "http://proxy.corp:3128/";
+    fails += eq_s("https:// takes the https proxy", route_of(&s, true, "Example.COM"), "proxy.corp:3128 ");
+    fails += eq_s("http:// does not take the https proxy", route_of(&s, false, "example.com"), "direct");
+    fails += eq_s("loopback is direct", route_of(&s, true, "127.0.0.1"), "direct");
+    fails += eq_s("localhost is direct", route_of(&s, true, "localhost"), "direct");
+
+    s.http = "proxy.corp";
+    fails += eq_s("a proxy without a port is on 80", route_of(&s, false, "example.com"), "proxy.corp:80 ");
+    s.http = "http://user:p%40ss+x@proxy.corp:8080";
+    fails += eq_s("credentials become Proxy-Authorization, percent-decoded ('+' kept)",
+                  route_of(&s, false, "example.com"), "proxy.corp:8080 Basic dXNlcjpwQHNzK3g=");
+    s.http = "socks5://proxy.corp:1080";
+    fails += has_s("a socks proxy is refused by name", route_of(&s, false, "example.com"), "only http:// proxies");
+    s.http = "proxy.corp:99999";
+    fails += has_s("a bad port is refused", route_of(&s, false, "example.com"), "invalid port");
+
+    s.no_proxy = ".example.com, internal:8080";
+    fails += eq_s("NO_PROXY: a subdomain", route_of(&s, true, "api.example.com"), "direct");
+    fails += eq_s("NO_PROXY: the domain itself", route_of(&s, true, "example.com"), "direct");
+    fails += eq_s("NO_PROXY: a host with a port", route_of(&s, true, "internal"), "direct");
+    fails += eq_s("NO_PROXY: a name ending alike is not a subdomain", route_of(&s, true, "notexample.com"), "proxy.corp:3128 ");
+    s.no_proxy = "*";
+    fails += eq_s("NO_PROXY=*: everything direct", route_of(&s, true, "example.com"), "direct");
+
+    s.no_proxy = "<local>;*.corp.net;10.*";
+    fails += eq_s("ProxyOverride <local>: a name without a dot", route_of(&s, true, "intranet"), "direct");
+    fails += eq_s("ProxyOverride wildcard: a domain", route_of(&s, true, "a.corp.net"), "direct");
+    fails += eq_s("ProxyOverride wildcard: an address range", route_of(&s, true, "10.1.2.3"), "direct");
+    fails += eq_s("ProxyOverride: anything else is proxied", route_of(&s, true, "example.com"), "proxy.corp:3128 ");
+    return fails;
+}
+
+function read_head(Socket c) -> string {
+    string head;
+    u8<1024> buf;
+    while (find(head, "\r\n\r\n") == NPOS) {
+        const SocketRW rd = io_read(c, buf);
+        if (rd.tag != SocketRW::bytes || rd.bytes <= 0) { return head; }
+        head << string(begin(buf), rd.bytes);
+    }
+    return head;
+}
+
+function send_text(Socket c, const string text) -> void {
+    io_write_all(c, data(text), len(text));
+}
+
+// The fake proxy: answers `count` connections, one at a time. A plain request is answered with
+// its own request line and Proxy-Authorization as the body; a CONNECT is refused for a target
+// named refused.invalid, else accepted and then echoes one read back through the tunnel.
+function serve_proxy(Socket listener, int count) -> void {
+    for 0..count : n {
+        Socket c = accept(listener);
+        if (c.tag != Socket::handle) { return; }
+        const string head = read_head(c);
+        const string line = substr(head, 0, find(head, "\r\n"));
+        if (starts_with(head, "CONNECT refused.invalid")) {
+            send_text(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        } else if (starts_with(head, "CONNECT ")) {
+            send_text(c, "HTTP/1.1 200 Connection established\r\n\r\n");
+            u8<256> buf;
+            const SocketRW rd = io_read(c, buf);
+            if (rd.tag == SocketRW::bytes && rd.bytes > 0) {
+                string echoed = `{line}|{header_from_block(head, "Proxy-Authorization")}|`;
+                echoed << string(begin(buf), rd.bytes);
+                send_text(c, echoed);
+            }
+        } else {
+            const string body = `{line}|{header_from_block(head, "Proxy-Authorization")}`;
+            string reply = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ";
+            reply << to_string(int(len(body))) << "\r\n\r\n" << body;
+            send_text(c, reply);
+        }
+        close_socket(c);
+    }
+}
+
+function connection_checks() -> int {
+    int fails = 0;
+    Socket listener = listen(0);
+    if (listener.tag == Socket::error) { return ok(`listen: {listener.error}`, false); }
+    const int port = local_port(listener);
+    const string proxy_url = `http://user:pw@127.0.0.1:{port}`;
+    setenv("HTTP_PROXY", data(proxy_url));
+    setenv("HTTPS_PROXY", data(proxy_url));
+    setenv("NO_PROXY", "");
+    setenv("http_proxy", data(proxy_url));
+    setenv("https_proxy", data(proxy_url));
+    setenv("no_proxy", "");
+
+    Thread srv = spawn_thread(closure() -> void { serve_proxy(listener, 3); });
+    if (srv.tag != Thread::ok) { return ok(`spawn: {srv.error}`, false); }
+
+    const HttpResult<HttpResponse> got = http_get("http://example.invalid:8080/page?q=1");
+    fails += ok("a plain request through the proxy is answered", got.tag == HttpResult<HttpResponse>::ok);
+    if (got.tag == HttpResult<HttpResponse>::ok) {
+        fails += eq_s("it went to the proxy whole, with the proxy's credentials", got.ok.body,
+                      "GET http://example.invalid:8080/page?q=1 HTTP/1.1|Basic dXNlcjpwdw==");
+    }
+
+    Transport t = Transport();
+    const TransportResult<bool> tunnel = transport_connect(&t, "example.invalid", 7, false);
+    fails += ok("a transport tunnels through the proxy", tunnel.tag == TransportResult<bool>::ok);
+    if (tunnel.tag == TransportResult<bool>::ok) {
+        transport_tx(&t, Array<u8>(data("ping"), 4));
+        const RxOutcome rx = transport_rx(&t, 5000);
+        fails += eq_s("the tunnel carries bytes both ways, after CONNECT with credentials",
+                      rx.tag == RxOutcome::bytes ? rx.bytes : string("(nothing)"),
+                      "CONNECT example.invalid:7 HTTP/1.1|Basic dXNlcjpwdw==|ping");
+    }
+    transport_teardown(&t);
+
+    Transport refused = Transport();
+    const TransportResult<bool> no = transport_connect(&refused, "refused.invalid", 443, false);
+    fails += has_s("a refused CONNECT is an error naming the proxy's answer",
+                   no.tag == TransportResult<bool>::error ? no.error : string("(connected)"), "403 Forbidden");
+    transport_teardown(&refused);
+
+    join(srv.ok);
+    close_socket(listener);
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(23);
+    return routing_checks() + connection_checks();
+}

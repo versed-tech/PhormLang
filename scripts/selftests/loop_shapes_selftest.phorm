@@ -1,0 +1,129 @@
+// Self-test: loop SHAPES beyond the plain counted `for` (for_loops_selftest
+// covers those). Focus = the shapes LOOP ROTATION actually transforms and that
+// create multi-exit / phi.split structure: the while / do / until family, and
+// especially COMPOUND-condition (`a && b`, `a || b`) loops with data-dependent
+// exits (the strfind class). Runs interp/JIT x -O0/-O2, so -O2 exercises the
+// rotated shape and -O0 the baseline.
+import array;
+import string;
+import testkit;
+
+// ---- while / do / until family --------------------------------------------
+function w_count(int n) -> int { int s = 0; int i = 0; while (i < n) { s += i; ++i; } return s; }
+function w_down(int n)  -> int { int s = 0; int i = n; while (i > 0) { s += i; --i; } return s; }
+function w_do(int n)    -> int { int s = 0; int i = 0; do { s += i; ++i; } while (i < n); return s; }
+function w_until(int n) -> int { int s = 0; int i = 0; until (i >= n) { s += i; ++i; } return s; }
+function w_do_until(int n) -> int { int s = 0; int i = 0; do { s += i; ++i; } until (i >= n); return s; }
+function w_inf(int n)   -> int { int s = 0; int i = 0; while (true) { if (i >= n) { break; } s += i; ++i; } return s; }
+function w_cont(int n)  -> int { int s = 0; int i = 0; while (i < n) { ++i; if (i % 2 == 0) { continue; } s += i; } return s; }
+
+// ---- compound-condition loops (multi-exit -- the rotation-critical shape) ---
+// exits when i hits 5 (via `go`) OR i reaches n, whichever first.
+function w_and(int n) -> int {
+    int s = 0; int i = 0; bool go = true;
+    while (i < n && go) { s += i; ++i; if (i == 5) { go = false; } }
+    return s;
+}
+// continues while EITHER bound holds (i<5 or i<n).
+function w_or(int n) -> int {
+    int s = 0; int i = 0;
+    while (i < 5 || i < n) { s += i; ++i; }
+    return s;
+}
+// triple compound: min-binding is i<8.
+function w_and3(int n) -> int {
+    int s = 0; int i = 0;
+    while (i < n && i < 8 && s < 100) { s += i; ++i; }
+    return s;
+}
+
+// ---- data-dependent exit + short-circuit (the strfind class) ---------------
+// Linear search: must SHORT-CIRCUIT so a[i] is NOT read when i == n.
+function w_search(int[] a, int n, int target) -> int {
+    int i = 0;
+    while (i < n && a[i] != target) { ++i; }
+    return i;   // index of first `target`, or n if absent
+}
+// Naive substring search: nested compound-condition loop (the exact strfind
+// shape rotation splits into peeled guard + phi.split landing pads).
+function w_find(int[] hay, int hn, int[] need, int nn) -> int {
+    for 0..hn - nn + 1 : i {
+        int j = 0;
+        while (j < nn && hay[i + j] == need[j]) { ++j; }
+        if (j == nn) { return i; }
+    }
+    return -1;
+}
+
+// Nested while whose INNER condition short-circuits on a STRING index, with the
+// string arriving as a PARAMETER. Distinct from w_find above, which indexes an
+// `int[]`: `s[i]` expands to an inlined SSO select (test the flag byte, then take
+// either the heap pointer or the address of the inline buffer), so the region
+// rotation sees is NOT a flat chain of exit tests. Its and-chain detector therefore
+// declines -- `andHead=0` -- and it takes the FULL-CLONE guard path, duplicating all
+// seven blocks. The hazard is the string's data pointer lost inside the rotated copy
+// (a fault at `cmp byte [base + i]` with the base register zero, -O2 only).
+//
+// The outer loop deliberately never advances `i` itself: its only progress comes from
+// the inner loop, which is what forces the rotated member to carry the string.
+function w_scan_runs(string s) -> size_t {
+    size_t n = len(s);
+    size_t i = 0;
+    size_t runs = 0;
+    while (i < n) {
+        char c = s[i];
+        while (i < n && s[i] == c) { i += 1; }
+        runs += 1;
+    }
+    return runs;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // while / do / until family
+    fails += eq_i("while count up",   w_count(10), 45);
+    fails += eq_i("while count down",  w_down(10),  55);
+    fails += eq_i("do-while",          w_do(10),    45);
+    fails += eq_i("do-while runs once (n=0)", w_do(0), 0);
+    fails += eq_i("until",             w_until(10), 45);
+    fails += eq_i("do-until",          w_do_until(10), 45);
+    fails += eq_i("do-until runs once (n=0)", w_do_until(0), 0);
+    fails += eq_i("while(true)+break",  w_inf(10),   45);
+    fails += eq_i("while+continue",     w_cont(10),  25);
+
+    // compound conditions
+    fails += eq_i("while a&&b (go-bound)",  w_and(10), 10);
+    fails += eq_i("while a&&b (n-bound)",   w_and(3),   3);
+    fails += eq_i("while a||b (either)",    w_or(3),   10);   // i<5 keeps it going: 0+1+2+3+4
+    fails += eq_i("while a||b (n>5)",       w_or(8),   28);   // i<8: 0..7
+    fails += eq_i("while a&&b&&c",          w_and3(10), 28);  // i<8: 0..7
+
+    // data-dependent exit + short-circuit
+    int[] a = [5, 3, 7, 9, 2];
+    fails += eq_i("search found",       w_search(a, 5, 7), 2);
+    fails += eq_i("search absent (short-circuit at i==n)", w_search(a, 5, 99), 5);
+    int[] a2 = [1, 1, 1];
+    fails += eq_i("search first match", w_search(a2, 3, 1), 0);
+
+    int[] hay = [1, 2, 3, 1, 2, 3, 1];
+    int[] need = [3, 1, 2];
+    fails += eq_i("substring found",  w_find(hay, 7, need, 3), 2);
+    int[] need2 = [9, 9];
+    fails += eq_i("substring absent", w_find(hay, 7, need2, 2), -1);
+    int[] need3 = [1];
+    fails += eq_i("substring len-1 first", w_find(hay, 7, need3, 1), 0);
+
+    // Nested while over a STRING parameter -- the full-clone rotation path. The counts
+    // are ordinary run counts; getting them without a crash is the assertion.
+    fails += eq_z("string runs: aaabbc",  w_scan_runs("aaabbc"), 3);
+    fails += eq_z("string runs: single",  w_scan_runs("x"),       1);
+    fails += eq_z("string runs: empty",   w_scan_runs(""),        0);
+    fails += eq_z("string runs: no repeats", w_scan_runs("abcdef"), 6);
+    // Long enough to leave the SSO inline buffer for the heap, which takes the OTHER
+    // arm of the select the rotated copy duplicates.
+    fails += eq_z("string runs: heap-backed",
+                  w_scan_runs("aaaaaaaaaabbbbbbbbbbccccccccccdddddddddd"), 4);
+
+    return fails;
+}

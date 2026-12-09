@@ -1,0 +1,116 @@
+// Self-test: coroutine yield behaviour. Covers `coroutine name(...) -> T { yield ... }`,
+// resume/try_get consumption, ExecutableResult Done tag on exhaustion, multiple
+// live instances, for-each iteration (+ break), yield types
+// (int/double/float/string), parameterized range/step/fib/powers, empty +
+// conditional bodies, and dead().
+import string;
+import testkit;
+
+coroutine simpleG() -> int { yield 1; yield 2; yield 3; }
+coroutine rangeG(int start, int end) -> int { int i = start; while (i < end) { yield i; ++i; } }
+coroutine oneG() -> int { yield 42; }
+coroutine oneShort() -> int { yield 1; }
+coroutine doublesG() -> double { yield 1.5; yield 2.5; yield 3.0; }
+coroutine rangeStep(int start, int end, int step) -> int { int i = start; while (i < end) { yield i; i += step; } }
+coroutine fibG(int count) -> int { int a = 0; int b = 1; int i = 0; while (i < count) { yield a; int t = a + b; a = b; b = t; ++i; } }
+coroutine emptyG() -> int { }
+coroutine conditionalYield(bool shouldYield) -> int { if (shouldYield) { yield 100; } }
+coroutine scaleRange(float start, float step, int count) -> float { float v = start; int i = 0; while (i < count) { yield v; v += step; ++i; } }
+coroutine powersG(double base, int count) -> double { double v = 1.0; int i = 0; while (i < count) { yield v; v *= base; ++i; } }
+coroutine wordsG() -> string { yield "hello"; yield "world"; yield "test"; }
+
+// A coroutine WITH a message type is iterable too: iterating is a property of
+// yielding, not of the absence of `receives`. It simply never receives.
+coroutine echoRange(int end) -> int receives int { int i = 0; while (i < end) { yield i; ++i; } }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- basic yield + resume/try_get ---
+    auto g1 = simpleG();
+    int s1 = 0; int v1;
+    while (try_get(resume(g1).Value, &v1)) { s1 += v1; }
+    fails += eq_i("simple coroutine yields summed", s1, 6);
+
+    auto g2 = rangeG(0, 5);
+    int s2 = 0; int v2;
+    while (try_get(resume(g2).Value, &v2)) { s2 += v2; }
+    fails += eq_i("range coroutine with parameters", s2, 10);
+
+    // --- Done tag on exhaustion ---
+    auto g3 = oneG();
+    int val3 = 0;
+    try_get(resume(g3).Value, &val3);
+    auto r3 = resume(g3);
+    fails += eq_i("resume returns Done when exhausted", (r3.tag == ExecutableResult<int>::Done) ? val3 : -1, 42);
+
+    // --- multiple live instances ---
+    auto ga = rangeG(0, 3); auto gb = rangeG(10, 13);
+    int sm = 0; int vm;
+    while (try_get(resume(ga).Value, &vm)) { sm += vm; }
+    while (try_get(resume(gb).Value, &vm)) { sm += vm; }
+    fails += eq_i("multiple coroutines in same function", sm, 36);
+
+    // --- for-each iteration (+ break) ---
+    int sfe = 0;
+    for rangeG(1, 5): val { sfe += val; }
+    fails += eq_i("coroutine for-each iteration", sfe, 10);
+    int sbr = 0;
+    for rangeG(1, 100): val { if (val > 5) { break; } sbr += val; }
+    fails += eq_i("coroutine for-each with break", sbr, 15);
+
+    // A `coroutine<T, M>` in a for-each is resumed and consumed like any other.
+    int sre = 0;
+    for echoRange(5): val { sre += val; }
+    fails += eq_i("for-each over a coroutine with a message type", sre, 10);
+
+    // --- yield types ---
+    auto gd = doublesG();
+    double sd = 0.0; double vd;
+    while (try_get(resume(gd).Value, &vd)) { sd += vd; }
+    fails += ok("coroutine yields double values", sd > 6.9 && sd < 7.1);
+
+    // --- loop patterns ---
+    auto gs = rangeStep(0, 10, 2);
+    int ss = 0; int vs;
+    while (try_get(resume(gs).Value, &vs)) { ss += vs; }
+    fails += eq_i("range with step logic", ss, 20);
+    auto gf = fibG(7);
+    int sfib = 0; int vfib;
+    while (try_get(resume(gf).Value, &vfib)) { sfib += vfib; }
+    fails += eq_i("fibonacci coroutine", sfib, 20);
+
+    // --- empty + conditional ---
+    auto ge = emptyG();
+    fails += ok("empty coroutine returns done", resume(ge).tag == ExecutableResult<int>::Done);
+    auto gc1 = conditionalYield(true); auto gc2 = conditionalYield(false);
+    int sc = 0; int vc;
+    if (try_get(resume(gc1).Value, &vc)) { sc += vc; }
+    if (try_get(resume(gc2).Value, &vc)) { sc += vc; }
+    fails += eq_i("conditional yield", sc, 100);
+
+    // --- float / double / string yields ---
+    auto gsr = scaleRange(1.0f, 0.5f, 3);
+    float sfl = 0.0f; float vfl;
+    while (try_get(resume(gsr).Value, &vfl)) { sfl += vfl; }
+    fails += ok("float parameter multi-resume", sfl == 4.5f);
+    auto gp = powersG(2.0, 4);
+    double sp = 0.0; double vp;
+    while (try_get(resume(gp).Value, &vp)) { sp += vp; }
+    fails += ok("double parameter multi-resume", sp == 15.0);
+    auto gw = wordsG();
+    int tl = 0; string vw;
+    while (try_get(resume(gw).Value, &vw)) { tl += int(len(vw)); }
+    fails += eq_i("coroutine yields string values", tl, 14);
+
+    // --- dead() / status queries on a coroutine that only yields ---
+    auto god = oneShort();
+    resume(god); resume(god);
+    fails += ok("dead() after exhaustion", dead(god));
+    auto gst = rangeG(0, 3);
+    resume(gst);
+    fails += ok("status/suspended/running on a yield-only coroutine",
+                suspended(gst) && !running(gst) && !dead(gst) && status(gst) == 2);
+
+    return fails;
+}

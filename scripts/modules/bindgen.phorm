@@ -1,0 +1,250 @@
+// bindgen.phorm — public C header → Phorm FFI binder API
+
+import bindgen_lex;
+import bindgen_pp;
+import bindgen_parse;
+import bindgen_emit;
+import string;
+import array;
+import result;
+import fs;
+
+export struct BindgenOptions {
+    string[] headers;
+    string[] include_paths;
+    string[] defines;
+    string   library;              // used when real externs exist
+    // A cross-platform shared library has two names, and the generated `#from`
+    // block has to say both or the module only works on one platform. Setting
+    // this emits the conditional form:
+    //   #from #if (PLATFORM == "Windows") "raylib.dll" #else "libraylib.so" #endif
+    // Empty means a single name, the plain `#from "x"`.
+    string   library_posix;        // non-Windows name; empty = not split
+    // Comment emitted directly above the `#from` block. Packaging facts belong
+    // with the library name -- where a .so has to be installed, whether the
+    // distro even has one -- and without this they can only be hand-added after
+    // generation, which makes regenerating destroy them.
+    string   library_comment;
+    string   output;               // bindings .phorm path
+    string   loader_output;        // loader .phorm path (empty = skip loader)
+    bool     preserve_comments;    // default true
+    string[] prefix_strip;
+    string[] allow_prefixes;
+    string[] deny_prefixes;
+    string   header;
+    string   footer;
+    string[] ignore_attrs;
+    string   loader_get_proc_type; // default: function_ptr(char*) -> u8*
+    string   loader_module_import; // module name for `import X` in loader
+    bool     emit_function_ptr_exports;
+};
+
+function BindgenOptions() -> BindgenOptions {
+    BindgenOptions o;
+    o.preserve_comments = true;
+    o.emit_function_ptr_exports = false;
+    o.loader_get_proc_type = "function_ptr(char*) -> u8*";
+    return o;
+}
+
+function name_allowed(string name, BindgenOptions* opts) -> bool {
+    if (len(opts.deny_prefixes) > 0) {
+        for (size_t i = 0; i < len(opts.deny_prefixes); ++i) {
+            if (starts_with(name, opts.deny_prefixes[i])) { return false; }
+        }
+    }
+    if (len(opts.allow_prefixes) == 0) { return true; }
+    for (size_t i = 0; i < len(opts.allow_prefixes); ++i) {
+        if (starts_with(name, opts.allow_prefixes[i])) { return true; }
+    }
+    return false;
+}
+
+function strip_prefixes(string name, string[] strips) -> string {
+    for (size_t i = 0; i < len(strips); ++i) {
+        string p = strips[i];
+        if (len(p) > 0 && starts_with(name, p)) {
+            return substr(name, len(p));
+        }
+    }
+    return name;
+}
+
+function clear_comments(BindIR* ir) -> void {
+    for (size_t i = 0; i < len(ir.structs); ++i) {
+        ir.structs[i].leading_comment = "";
+        for (size_t f = 0; f < len(ir.structs[i].fields); ++f) {
+            ir.structs[i].fields[f].trailing_comment = "";
+        }
+    }
+    for (size_t i = 0; i < len(ir.enums); ++i) { ir.enums[i].leading_comment = ""; }
+    for (size_t i = 0; i < len(ir.consts); ++i) { ir.consts[i].leading_comment = ""; }
+    for (size_t i = 0; i < len(ir.funcs); ++i) { ir.funcs[i].leading_comment = ""; }
+    for (size_t i = 0; i < len(ir.typedefs); ++i) { ir.typedefs[i].leading_comment = ""; }
+    for (size_t i = 0; i < len(ir.globals); ++i) { ir.globals[i].leading_comment = ""; }
+}
+
+function filter_ir(BindIR* ir, BindgenOptions* opts) -> void {
+    if (len(opts.allow_prefixes) == 0 && len(opts.deny_prefixes) == 0 &&
+        len(opts.prefix_strip) == 0) {
+        return;
+    }
+    // Filter consts / funcs / globals / typedefs by name; structs/enums keep
+    // when name allowed (or unnamed).
+    BindConst[] consts2;
+    for (size_t i = 0; i < len(ir.consts); ++i) {
+        if (name_allowed(ir.consts[i].name, opts)) {
+            BindConst k = ir.consts[i];
+            k.name = strip_prefixes(k.name, opts.prefix_strip);
+            push(&consts2, k);
+        }
+    }
+    ir.consts = consts2;
+
+    BindFunc[] funcs2;
+    for (size_t i = 0; i < len(ir.funcs); ++i) {
+        if (name_allowed(ir.funcs[i].name, opts)) {
+            BindFunc f = ir.funcs[i];
+            f.name = strip_prefixes(f.name, opts.prefix_strip);
+            push(&funcs2, f);
+        }
+    }
+    ir.funcs = funcs2;
+
+    BindGlobal[] globals2;
+    for (size_t i = 0; i < len(ir.globals); ++i) {
+        if (name_allowed(ir.globals[i].name, opts)) {
+            BindGlobal g = ir.globals[i];
+            g.name = strip_prefixes(g.name, opts.prefix_strip);
+            push(&globals2, g);
+        }
+    }
+    ir.globals = globals2;
+
+    BindTypedef[] tds2;
+    for (size_t i = 0; i < len(ir.typedefs); ++i) {
+        if (name_allowed(ir.typedefs[i].name, opts)) {
+            BindTypedef td = ir.typedefs[i];
+            td.name = strip_prefixes(td.name, opts.prefix_strip);
+            push(&tds2, td);
+        }
+    }
+    ir.typedefs = tds2;
+}
+
+export function parse_headers_to_ir(BindgenOptions* opts) -> Result<string, BindIR> {
+    if (len(opts.headers) == 0) {
+        return Result<string, BindIR>::error("no headers");
+    }
+    PpOptions pp;
+    for (size_t i = 0; i < len(opts.include_paths); ++i) {
+        push(&pp.include_paths, opts.include_paths[i]);
+    }
+    for (size_t i = 0; i < len(opts.defines); ++i) {
+        push(&pp.defines, opts.defines[i]);
+    }
+
+    BindIR merged;
+    for (size_t h = 0; h < len(opts.headers); ++h) {
+        Result<string, PpOutput> pr = preprocess_file(opts.headers[h], &pp);
+        if (pr.tag == Result<string, PpOutput>::error) {
+            return Result<string, BindIR>::error(pr.error);
+        }
+        Result<string, BindIR> ir = parse_decls(&pr.ok.tokens, opts.ignore_attrs, pr.ok.int_defines,
+                                               pr.ok.alias_defines, pr.ok.compound_lits);
+        if (ir.tag == Result<string, BindIR>::error) {
+            return Result<string, BindIR>::error(ir.error);
+        }
+        for (size_t i = 0; i < len(ir.ok.structs); ++i) { push(&merged.structs, ir.ok.structs[i]); }
+        for (size_t i = 0; i < len(ir.ok.enums); ++i) { push(&merged.enums, ir.ok.enums[i]); }
+        for (size_t i = 0; i < len(ir.ok.consts); ++i) { push(&merged.consts, ir.ok.consts[i]); }
+        for (size_t i = 0; i < len(ir.ok.funcs); ++i) { push(&merged.funcs, ir.ok.funcs[i]); }
+        for (size_t i = 0; i < len(ir.ok.typedefs); ++i) { push(&merged.typedefs, ir.ok.typedefs[i]); }
+        for (size_t i = 0; i < len(ir.ok.globals); ++i) { push(&merged.globals, ir.ok.globals[i]); }
+        for (size_t i = 0; i < len(ir.ok.strip_log); ++i) { push(&merged.strip_log, ir.ok.strip_log[i]); }
+        for (size_t i = 0; i < len(pr.ok.strip_log); ++i) { push(&merged.strip_log, pr.ok.strip_log[i]); }
+        // Scalar flags need merging too. This loop copies each BindIR field BY
+        // HAND, so anything added to BindIR and not listed here is silently
+        // dropped when the IR crosses this boundary.
+        if (ir.ok.needs_structs) { merged.needs_structs = true; }
+    }
+
+    if (!opts.preserve_comments) { clear_comments(&merged); }
+    filter_ir(&merged, opts);
+    return Result<string, BindIR>::ok(merged);
+}
+
+// The emitter takes its own options struct, so the two entry points below cannot
+// hand it different subsets of the same BindgenOptions -- which is how the
+// writing path and the in-memory path would drift apart, and the in-memory path
+// is what the generated-file gate compares against.
+function to_emit_options(BindgenOptions* opts) -> EmitOptions {
+    EmitOptions e = EmitOptions();
+    e.library = opts.library;
+    e.library_posix = opts.library_posix;
+    e.library_comment = opts.library_comment;
+    e.header = opts.header;
+    e.footer = opts.footer;
+    e.emit_function_ptr_exports = opts.emit_function_ptr_exports;
+    return e;
+}
+
+export function generate_bindings(BindgenOptions opts) -> Result<string, bool> {
+    Result<string, BindIR> ir = parse_headers_to_ir(&opts);
+    if (ir.tag == Result<string, BindIR>::error) {
+        return Result<string, bool>::error(ir.error);
+    }
+
+    EmitOptions eopts = to_emit_options(&opts);
+    string bindings = emit_bindings(&ir.ok, &eopts);
+    if (len(opts.output) > 0) {
+        FsResult<bool> wr = write_text(opts.output, bindings);
+        if (wr.tag == Result<string, bool>::error) {
+            return Result<string, bool>::error(`write {opts.output}: {wr.error}`);
+        }
+    }
+
+    if (len(opts.loader_output) > 0) {
+        string mod = opts.loader_module_import;
+        if (len(mod) == 0) {
+            // derive from output basename without .phorm
+            mod = opts.output;
+            size_t slash = rfind(mod, "/");
+            size_t slash2 = rfind(mod, "\\");
+            size_t cut = slash;
+            if (slash2 != NPOS && (cut == NPOS || slash2 > cut)) { cut = slash2; }
+            if (cut != NPOS) { mod = substr(mod, cut + 1); }
+            if (ends_with(mod, ".phorm")) {
+                mod = substr(mod, 0, len(mod) - 6);
+            }
+        }
+        string loader = emit_loader(&ir.ok, mod, opts.loader_get_proc_type);
+        FsResult<bool> wr2 = write_text(opts.loader_output, loader);
+        if (wr2.tag == Result<string, bool>::error) {
+            return Result<string, bool>::error(`write {opts.loader_output}: {wr2.error}`);
+        }
+    }
+    return Result<string, bool>::ok(true);
+}
+
+// In-memory path for tests / drivers that want the text without writing.
+export function generate_bindings_text(BindgenOptions opts) -> Result<string, string> {
+    Result<string, BindIR> ir = parse_headers_to_ir(&opts);
+    if (ir.tag == Result<string, BindIR>::error) {
+        return Result<string, string>::error(ir.error);
+    }
+    EmitOptions eopts = to_emit_options(&opts);
+    string bindings = emit_bindings(&ir.ok, &eopts);
+    return Result<string, string>::ok(bindings);
+}
+
+export function generate_loader_text(BindgenOptions opts) -> Result<string, string> {
+    Result<string, BindIR> ir = parse_headers_to_ir(&opts);
+    if (ir.tag == Result<string, BindIR>::error) {
+        return Result<string, string>::error(ir.error);
+    }
+    string mod = opts.loader_module_import;
+    if (len(mod) == 0) { mod = "gl_bindings"; }
+    string loader = emit_loader(&ir.ok, mod, opts.loader_get_proc_type);
+    return Result<string, string>::ok(loader);
+}

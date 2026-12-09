@@ -1,0 +1,295 @@
+// Form -- rows of named values, each of one kind, edited in place.
+//
+// Generic, like `palette`: the caller builds the rows and polls what the user did, and nothing
+// here knows what a value means or where it is kept.
+//
+// A leaf: no children.
+import ui;
+import ui_core;
+import array;
+import string;
+import text_edit;
+
+export const u8 FORM_GROUP  = 0;   // a heading over the rows indented under it
+export const u8 FORM_MAP    = 1;   // a heading whose entries the user can add to
+export const u8 FORM_TEXT   = 2;
+export const u8 FORM_NUMBER = 3;
+export const u8 FORM_BOOL   = 4;
+export const u8 FORM_CHOICE = 5;   // Left/Right step through the caller's choices
+export const u8 FORM_SECRET = 6;   // never drawn; editing starts empty
+
+export struct Row {
+    string label;
+    string value;      // as drawn; ignored for a secret
+    i32 depth;
+    u8 kind;
+    bool unset;        // no value: drawn muted, `value` is a placeholder
+    bool removable;    // Delete removes the row (an entry of a map)
+    string help;       // shown under the rows while this one is selected
+    string problem;    // why the value is wrong; '' when it is not
+};
+
+export function Row(string label, string value, i32 depth, u8 kind) -> Row {
+    Row r;
+    r.label = label;
+    r.value = value;
+    r.depth = depth;
+    r.kind = kind;
+    return r;
+}
+
+// What the user did, for the caller to apply.
+export const u8 FORM_COMMIT = 1;   // `text` is the edited value
+export const u8 FORM_TOGGLE = 2;
+export const u8 FORM_STEP   = 3;   // `delta` is +1 or -1
+export const u8 FORM_ADD    = 4;   // `text` is the new entry's name, under the map row
+export const u8 FORM_REMOVE = 5;
+export const u8 FORM_CLEAR  = 6;   // unset the value
+
+export struct Answer {
+    u8 what;
+    int row;
+    string text;
+    int delta;
+};
+
+export struct State {
+    string title;
+    Row[] rows;
+    int cursor;
+    int scroll;
+    bool editing;
+    string edit;
+    int editAt;        // byte index in `edit`
+    int editAnchor;    // the selection's other end; == editAt when none
+    bool answered;
+    Answer answer;
+    string name;
+};
+
+export function State() -> State {
+    State result;
+    return result;
+}
+
+export function set_title(State* f, string title) -> void { f.title = title; }
+
+// Replace the rows, keeping the cursor on the same index so an edit does not lose the place.
+export function set_rows(State* f, Row[] rows) -> void {
+    f.rows = rows;
+    int n = int(f.rows.len());
+    if (f.cursor >= n) { f.cursor = n - 1; }
+    if (f.cursor < 0) { f.cursor = 0; }
+}
+
+export function selected(State* f) -> int { return f.cursor; }
+
+export function answered(State* f) -> bool { return f.answered; }
+
+// The pending answer, cleared in the same call so it cannot be applied twice.
+export function take_answer(State* f) -> Answer {
+    Answer none;
+    if (!f.answered) { return none; }
+    f.answered = false;
+    return f.answer;
+}
+
+export function editing(State* f) -> bool { return f.editing; }
+
+export function label(State* f) -> string { return f.name; }
+export function set_name(State* f, string n) -> void { f.name = n; }
+export function focusable(State* f) -> bool { return true; }
+export function interactive(UiCore* c, State* f, Rect r) -> bool { return true; }
+
+export function contexts(State* f) -> string[] {
+    string[] out;
+    out.push(string("form"));
+    return out;
+}
+
+function answer(State* f, u8 what, string text, int delta) -> WidgetCmd {
+    f.answer.what = what;
+    f.answer.row = f.cursor;
+    f.answer.text = text;
+    f.answer.delta = delta;
+    f.answered = true;
+    return cmd_consumed();
+}
+
+function begin_edit(State* f, string start) -> WidgetCmd {
+    f.editing = true;
+    f.edit = start;
+    f.editAt = int(start.len());
+    f.editAnchor = f.editAt;
+    return cmd_consumed();
+}
+
+// The field's keys are `text_edit`'s, as the prompt's are; Esc and Enter end the edit.
+function edit_key(State* f, KeyEvent k) -> WidgetCmd {
+    if (te_key(&f.edit, &f.editAt, &f.editAnchor, false, k).tag != WidgetCmd::Ignore) {
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Esc()) {
+        f.editing = false;
+        return cmd_consumed();
+    }
+    if (k.code == KeyCode::Enter()) {
+        f.editing = false;
+        u8 what = f.rows[size_t(f.cursor)].kind == FORM_MAP ? FORM_ADD : FORM_COMMIT;
+        return answer(f, what, f.edit, 0);
+    }
+    // Every other key is the field's while it is being edited.
+    return cmd_consumed();
+}
+
+// Pasted text goes into the field being edited, on one line; outside an edit there is nowhere
+// for it to go.
+export function paste(State* f, string text) -> WidgetCmd {
+    if (!f.editing) { return cmd_ignore(); }
+    string clean;
+    for 0..text.len() : i {
+        char c = text[i];
+        if (c != '\r' && c != '\n') { clean << c; }
+    }
+    te_insert(&f.edit, &f.editAt, &f.editAnchor, clean);
+    return cmd_consumed();
+}
+
+// The selection in the field being edited, removed when cutting. A secret's is not given out.
+export function copy(State* f, bool cut) -> string {
+    if (!f.editing || !te_has_selection(f.editAt, f.editAnchor)) { return ""; }
+    if (f.rows[size_t(f.cursor)].kind == FORM_SECRET) { return ""; }
+    string out = te_selection(&f.edit, f.editAt, f.editAnchor);
+    if (cut) { te_delete_selection(&f.edit, &f.editAt, &f.editAnchor); }
+    return out;
+}
+
+// Esc is NOT consumed outside an edit, so a modal form closes the way every overlay does.
+export function key(State* f, KeyEvent k) -> WidgetCmd {
+    int n = int(f.rows.len());
+    if (n == 0) { return cmd_ignore(); }
+    if (f.editing) { return edit_key(f, k); }
+    Row* r = &f.rows[size_t(f.cursor)];
+    if (k.code == KeyCode::Up()) { if (f.cursor > 0) { f.cursor -= 1; } return cmd_consumed(); }
+    if (k.code == KeyCode::Down()) { if (f.cursor + 1 < n) { f.cursor += 1; } return cmd_consumed(); }
+    if (k.code == KeyCode::PageUp()) { f.cursor = f.cursor > 10 ? f.cursor - 10 : 0; return cmd_consumed(); }
+    if (k.code == KeyCode::PageDown()) { f.cursor = f.cursor + 10 < n ? f.cursor + 10 : n - 1; return cmd_consumed(); }
+    if (k.code == KeyCode::Home()) { f.cursor = 0; return cmd_consumed(); }
+    if (k.code == KeyCode::End()) { f.cursor = n - 1; return cmd_consumed(); }
+    bool space = k.code == KeyCode::Char() && k.ch == u32(' ');
+    if (k.code == KeyCode::Enter() || space) {
+        if (r.kind == FORM_BOOL) { return answer(f, FORM_TOGGLE, "", 0); }
+        if (r.kind == FORM_CHOICE) { return answer(f, FORM_STEP, "", 1); }
+        if (space) { return cmd_consumed(); }
+        if (r.kind == FORM_MAP || r.kind == FORM_SECRET) { return begin_edit(f, ""); }
+        if (r.kind == FORM_TEXT || r.kind == FORM_NUMBER) { return begin_edit(f, r.unset ? string("") : r.value); }
+        return cmd_consumed();
+    }
+    if (r.kind == FORM_CHOICE && k.code == KeyCode::Left()) { return answer(f, FORM_STEP, "", -1); }
+    if (r.kind == FORM_CHOICE && k.code == KeyCode::Right()) { return answer(f, FORM_STEP, "", 1); }
+    if (k.code == KeyCode::Delete()) {
+        if (r.removable) { return answer(f, FORM_REMOVE, "", 0); }
+        if (r.kind != FORM_GROUP && r.kind != FORM_MAP && !r.unset) { return answer(f, FORM_CLEAR, "", 0); }
+        return cmd_consumed();
+    }
+    return cmd_ignore();
+}
+
+function stars(size_t n) -> string {
+    string out;
+    for 0..n : i { out << '*'; }
+    return out;
+}
+
+// The value column as drawn: a secret is never shown, an unset value is the placeholder.
+function shown_value(Row* r) -> string {
+    if (r.kind == FORM_GROUP || r.kind == FORM_MAP) { return r.value; }
+    if (r.kind == FORM_SECRET) { return r.unset ? r.value : string("********"); }
+    return r.value;
+}
+
+export function paint(UiCore* c, State* f, Rect rpx, bool focused) -> void {
+    TextMetrics tm = text_metrics(c, "default");
+    i32 ch = tm.lineH;
+    i32 cw = tm.charW;
+    if (rpx.h < ch * 4) { return; }
+
+    put_line_text(c, rpx.x, rpx.y, rpx.w, f.title, "strong", COLOR_DEFAULT);
+
+    // Help and problem for the selected row, at the bottom: two lines kept free for them.
+    i32 listY = rpx.y + 2 * ch;
+    i32 footY = rpx.y + rpx.h - 2 * ch;
+    ResolvedStyle lr = style_of(c, "listrow");
+    i32 pitch = ch + lr.padding.top + lr.padding.bottom;
+    i32 rows = (footY - ch / 2 - listY) / pitch;
+    if (rows < 1) { return; }
+    int n = int(f.rows.len());
+    if (f.cursor < f.scroll) { f.scroll = f.cursor; }
+    if (f.cursor >= f.scroll + int(rows)) { f.scroll = f.cursor - int(rows) + 1; }
+    if (f.scroll < 0) { f.scroll = 0; }
+
+    // One value column for every row, after the widest indented label.
+    i32 labelW = 0;
+    for f.rows : r {
+        i32 w = (r.depth * 2 + i32(r.label.len()) + 2) * cw;
+        if (w > labelW) { labelW = w; }
+    }
+    if (labelW > rpx.w / 2) { labelW = rpx.w / 2; }
+    i32 padL = lr.padding.left;
+
+    for (i32 row = 0; row < rows; ++row) {
+        int i = f.scroll + int(row);
+        if (i >= n) { break; }
+        Row* r = &f.rows[size_t(i)];
+        i32 y0 = listY + row * pitch;
+        if (i == f.cursor) {
+            ResolvedStyle sel = style_of(c, "selection");
+            decor_fill(&c.decor, Rect(rpx.x, y0, rpx.w, pitch), sel.bg, 0, sel.cornerRadius.tl);
+        }
+        i32 y = y0 + lr.padding.top;
+        i32 x = rpx.x + padL + r.depth * 2 * cw;
+        bool heading = r.kind == FORM_GROUP || r.kind == FORM_MAP;
+        put_line_text(c, x, y, labelW - (x - rpx.x), r.label,
+                      heading ? string("heading") : string("default"), COLOR_DEFAULT);
+        i32 vx = rpx.x + padL + labelW;
+        i32 vw = rpx.x + rpx.w - vx;
+        if (f.editing && i == f.cursor) {
+            string text = r.kind == FORM_SECRET ? stars(f.edit.len()) : f.edit;
+            // The selection under the text; a secret's stars are one per byte, so offsets agree.
+            if (f.editAt != f.editAnchor) {
+                int lo = f.editAt < f.editAnchor ? f.editAt : f.editAnchor;
+                int hi = f.editAt < f.editAnchor ? f.editAnchor : f.editAt;
+                Span[] a;
+                a.push(Span(substr(text, 0, lo), string("strong")));
+                Span[] b;
+                b.push(Span(substr(text, 0, hi), string("strong")));
+                i32 xa = vx + i32(text_width(c, a) + 0.5);
+                i32 xb = vx + i32(text_width(c, b) + 0.5);
+                decor_fill(&c.decor, Rect(xa, y, xb - xa, ch), style_of(c, "selection").bg, 0, 0);
+            }
+            put_line_text(c, vx, y, vw, text, "strong", COLOR_DEFAULT);
+            Span[] head;
+            head.push(Span(substr(text, 0, f.editAt), string("strong")));
+            i32 cx = vx + i32(text_width(c, head) + 0.5);
+            string[] ctx;
+            ctx.push(string("input-cursor"));
+            ctx_push(c, ctx);
+            put_line_text(c, cx, y, rpx.x + rpx.w - cx, " ", "default", COLOR_DEFAULT);
+            ctx_pop(c, 1);
+            continue;
+        }
+        string style = r.problem.len() > 0 ? string("error")
+                     : (r.unset || heading ? string("muted") : string("default"));
+        put_line_text(c, vx, y, vw, shown_value(r), style, COLOR_DEFAULT);
+    }
+
+    if (f.cursor >= 0 && f.cursor < n) {
+        Row* r = &f.rows[size_t(f.cursor)];
+        if (r.problem.len() > 0) {
+            put_line_text(c, rpx.x, footY, rpx.w, r.problem, "error", COLOR_DEFAULT);
+        }
+        put_line_text(c, rpx.x, footY + ch, rpx.w, r.help, "muted", COLOR_DEFAULT);
+    }
+}
+
+// A leaf: neither `children` nor `arrange`, both defaulted by the generator.

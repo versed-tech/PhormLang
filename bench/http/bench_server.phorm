@@ -1,0 +1,59 @@
+import string;
+import io;
+
+// Minimal HTTP server for benchmarking — no middleware, no modules, static response.
+
+// Pre-built response (76 bytes)
+const string RESPONSE = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!";
+
+actor connection(int clientSock) {
+    Socket client = Socket::handle(clientSock);
+    u8<4096> buf;
+    const char* resp_ptr = data(RESPONSE);
+    size_t resp_len = len(RESPONSE);
+
+    while (true) {
+        // Read until we have a full request (ends with \r\n\r\n)
+        SocketRW rd = io_read(client, begin(buf), 4096);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { break; }
+
+        io_write_all(client, resp_ptr, resp_len);
+    }
+    close_socket(client);
+}
+
+actor acceptor(int listenSock) {
+    while (true) {
+        Socket client = accept(Socket::handle(listenSock));
+        if (client.tag == Socket::handle) {
+            spawn(connection, client.handle);
+        }
+    }
+}
+
+function main() -> int {
+    int port = 9091;
+    Socket sock = listen(port);
+    if (sock.tag == Socket::error) {
+        print(`Failed to listen: {sock.error}`);
+        return 1;
+    }
+    print(`Listening on http://127.0.0.1:{port}/`);
+
+    bool shutdown = false;
+    bool* sp = &shutdown;
+    on_signal(Signal::INT, closure() -> void { *sp = true; });
+    on_signal(Signal::TERM, closure() -> void { *sp = true; });
+
+    spawn(acceptor, sock.handle);
+    // Auto-shutdown after 5 minutes so atexit handlers run eventually
+    // without blocking manual benchmarks in between.
+    int ticks = 0;
+    while (!shutdown && ticks < 6000) {
+        sleep_ms(50);
+        ++ticks;
+    }
+    print("Shutting down...");
+    close_socket(sock);
+    return 0;
+}

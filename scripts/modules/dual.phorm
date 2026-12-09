@@ -1,0 +1,58 @@
+// dual -- dual numbers: a value and its derivative in one direction, carried
+// through arithmetic by the chain rule (forward-mode differentiation). Code
+// written generically over its number type, instantiated at double to
+// compute and at Dual to differentiate, gets exact derivatives from the one
+// implementation: one pass per direction, nothing differenced.
+
+import math;
+
+export struct Dual {
+    double v;
+    double d;
+};
+
+export function Dual(double v) -> Dual {
+    Dual x;
+    x.v = v;
+    return x;
+}
+
+export function Dual(double v, double d) -> Dual {
+    Dual x;
+    x.v = v;
+    x.d = d;
+    return x;
+}
+
+export operator + (Dual a, Dual b) -> Dual { return Dual(a.v + b.v, a.d + b.d); }
+export operator + (Dual a, double b) -> Dual { return Dual(a.v + b, a.d); }
+export operator + (double a, Dual b) -> Dual { return Dual(a + b.v, b.d); }
+export operator - (Dual a, Dual b) -> Dual { return Dual(a.v - b.v, a.d - b.d); }
+export operator - (Dual a, double b) -> Dual { return Dual(a.v - b, a.d); }
+export operator - (double a, Dual b) -> Dual { return Dual(a - b.v, -b.d); }
+export operator - (Dual a) -> Dual { return Dual(-a.v, -a.d); }
+export operator * (Dual a, Dual b) -> Dual { return Dual(a.v * b.v, a.d * b.v + a.v * b.d); }
+export operator * (Dual a, double b) -> Dual { return Dual(a.v * b, a.d * b); }
+export operator * (double a, Dual b) -> Dual { return Dual(a * b.v, a * b.d); }
+export operator / (Dual a, Dual b) -> Dual { return Dual(a.v / b.v, (a.d * b.v - a.v * b.d) / (b.v * b.v)); }
+export operator / (Dual a, double b) -> Dual { return Dual(a.v / b, a.d / b); }
+export operator / (double a, Dual b) -> Dual { return Dual(a / b.v, -a * b.d / (b.v * b.v)); }
+
+export operator += (Dual* a, Dual b) -> void { a.v += b.v; a.d += b.d; }
+export operator *= (Dual* a, Dual b) -> void { a.d = a.d * b.v + a.v * b.d; a.v *= b.v; }
+
+export function exp(Dual a) -> Dual {
+    double e = exp(a.v);
+    return Dual(e, e * a.d);
+}
+
+export function log(Dual a) -> Dual { return Dual(log(a.v), a.d / a.v); }
+
+export function sqrt(Dual a) -> Dual {
+    double s = sqrt(a.v);
+    return Dual(s, a.d / (2.0 * s));
+}
+
+// The value of either number type, for code generic over it.
+export function value_of(Dual a) -> double { return a.v; }
+export function value_of(double a) -> double { return a; }

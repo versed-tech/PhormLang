@@ -1,0 +1,173 @@
+// unidiff -- reading a unified diff a line at a time.
+//
+// ONE CLASSIFICATION for every reader of a patch -- the `diff` pane and the transcript's diff
+// blocks -- so two views of one patch cannot disagree about which line was added. Pure: no UI,
+// no files.
+//
+// Inside a hunk the header's counts decide what is content, so a removed line that happens to
+// read `--- x` stays a removed line. Outside one, a line's first character decides, which is
+// what lets a loose model-written ```diff (no `@@` lines) read sensibly.
+import std;
+import textdiff;
+
+// A line's role. CONTEXT is the majority in any real diff, so it is 0.
+export const u8 LINE_CONTEXT = u8(0);
+export const u8 LINE_ADDED   = u8(1);
+export const u8 LINE_REMOVED = u8(2);
+// A file header or a hunk header: structure rather than content.
+export const u8 LINE_HEADER  = u8(3);
+
+export struct UniLine {
+    u8 kind;
+    // The file the line belongs to, as its headers name it; '' before any header does.
+    string path;
+    // Which hunk the line is in, from 0; -1 outside every hunk.
+    i32 hunk;
+    // A hunk header, as opposed to a file header (both are LINE_HEADER).
+    bool hunkHeader;
+    // The line's number in the old and in the new file, from its hunk header; 0 where the line
+    // is not in that file (an added line has no old number) or no hunk says.
+    i32 oldNo;
+    i32 newNo;
+};
+
+// The number a gutter shows for a line: the old file's for a removed line, the new file's
+// otherwise; 0 for none.
+export function gutter_number(UniLine* u) -> i32 {
+    return u.kind == LINE_REMOVED ? u.oldNo : u.newNo;
+}
+
+// The style whose background bands a line of this kind, or '' for none: a diff is a BAND on
+// the changed lines (see the `diff` pane), and every view of one draws the same band.
+export function band_style(u8 kind) -> string {
+    if (kind == LINE_ADDED)   { return "added"; }
+    if (kind == LINE_REMOVED) { return "removed"; }
+    return "";
+}
+
+// Is this text a patch as git writes it? Its first non-blank line says so, and only git's own
+// header counts: this is what lets shell output be drawn as a diff without guessing.
+export function is_git_diff(string text) -> bool {
+    size_t i = 0;
+    while (i < text.len() && (text[i] == '\n' || text[i] == '\r' || text[i] == ' ')) { ++i; }
+    return starts_with(substr(text, i), "diff --git ");
+}
+
+function _header_prefix(string_view line) -> bool {
+    return starts_with(line, "diff --git ") || starts_with(line, "index ")
+        || starts_with(line, "--- ") || starts_with(line, "+++ ")
+        || starts_with(line, "new file mode") || starts_with(line, "deleted file mode")
+        || starts_with(line, "old mode") || starts_with(line, "new mode")
+        || starts_with(line, "similarity index") || starts_with(line, "dissimilarity index")
+        || starts_with(line, "rename from") || starts_with(line, "rename to")
+        || starts_with(line, "copy from") || starts_with(line, "copy to")
+        || starts_with(line, "Binary files");
+}
+
+// `a/x` and `b/x` are git's prefixes for the two sides; the path is `x`.
+function _side_path(string_view spec) -> string {
+    string s = trim(spec);
+    if (s == "/dev/null") { return ""; }
+    if (starts_with(s, "a/") || starts_with(s, "b/")) { return substr(s, 2); }
+    return s;
+}
+
+// The start of a hunk header range ("12,3" or "12"): the part before the comma.
+function _range_start(string_view range) -> int {
+    size_t comma = find(range, ',');
+    string digits = comma == NPOS ? range : substr(range, 0, comma);
+    int n = 0;
+    if (!parse_int(digits, &n)) { return 0; }
+    return n;
+}
+
+// A count from a hunk header range ("12,3" or "12"): the part after the comma, 1 when absent.
+function _range_count(string_view range) -> int {
+    size_t comma = find(range, ',');
+    if (comma == NPOS) { return 1; }
+    int n = 0;
+    string digits = substr(range, comma + 1);
+    if (!parse_int(digits, &n)) { return 0; }
+    return n;
+}
+
+// One UniLine per line of `text`, as `textdiff.split_lines` splits it.
+export function classify(string text) -> UniLine[] {
+    UniLine[] out;
+    string path;
+    i32 hunk = -1;
+    int oldLeft = 0;
+    int newLeft = 0;
+    i32 oldAt = 0;      // the next old / new line number inside the current hunk
+    i32 newAt = 0;
+    for split_lines(view(text)) : lp {
+        string_view line = lp;
+        UniLine u;
+        u.hunk = -1;
+        bool inHunk = oldLeft > 0 || newLeft > 0;
+        if (inHunk && line.len() > 0 && line[0] == '\\') {
+            u.kind = LINE_HEADER;               // "\ No newline at end of file"
+        } else if (inHunk) {
+            char c = line.len() > 0 ? line[0] : ' ';
+            if (c == '+') {
+                u.kind = LINE_ADDED;
+                u.newNo = newAt;
+                ++newAt;
+                --newLeft;
+            } else if (c == '-') {
+                u.kind = LINE_REMOVED;
+                u.oldNo = oldAt;
+                ++oldAt;
+                --oldLeft;
+            } else {
+                u.kind = LINE_CONTEXT;
+                u.oldNo = oldAt;
+                u.newNo = newAt;
+                ++oldAt;
+                ++newAt;
+                --oldLeft;
+                --newLeft;
+            }
+            u.hunk = hunk;
+        } else if (starts_with(line, "@@")) {
+            u.kind = LINE_HEADER;
+            u.hunkHeader = true;
+            ++hunk;
+            // "@@ -a,b +c,d @@": the counts say how many lines are content.
+            string_view rest = substr(line, 2);
+            size_t minus = find(rest, '-');
+            size_t plus = find(rest, '+');
+            if (minus != NPOS && plus != NPOS && plus > minus) {
+                string_view oldRange = trim(substr(rest, minus + 1, plus - minus - 1));
+                size_t close = find(rest, ' ', plus);
+                string_view newRange = substr(rest, plus + 1, close == NPOS ? rest.len() - plus - 1
+                                                                            : close - plus - 1);
+                oldLeft = _range_count(oldRange);
+                newLeft = _range_count(newRange);
+                oldAt = _range_start(oldRange);
+                newAt = _range_start(newRange);
+            }
+            u.hunk = hunk;
+        } else if (_header_prefix(line)) {
+            u.kind = LINE_HEADER;
+            if (starts_with(line, "diff --git ")) {
+                size_t b = rfind(line, " b/");
+                if (b != NPOS) { path = _side_path(substr(line, b + 1)); }
+            } else if (starts_with(line, "+++ ")) {
+                string p = _side_path(substr(line, 4));
+                if (p.len() > 0) { path = p; }
+            } else if (starts_with(line, "--- ") && path.len() == 0) {
+                path = _side_path(substr(line, 4));
+            }
+        } else if (line.len() > 0 && line[0] == '+') {
+            u.kind = LINE_ADDED;
+        } else if (line.len() > 0 && line[0] == '-') {
+            u.kind = LINE_REMOVED;
+        } else {
+            u.kind = LINE_CONTEXT;
+        }
+        u.path = path;
+        out.push(u);
+    }
+    return out;
+}

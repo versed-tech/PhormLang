@@ -1,0 +1,11 @@
+// modtest_userA.phorm — imports genA, uses Box<int>
+
+import modtest_genA;
+
+export function make_box(int x) -> Box<int> {
+    return wrap(x);
+}
+
+export function get_val(Box<int> b) -> int {
+    return unwrap(b);
+}

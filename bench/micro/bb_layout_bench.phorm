@@ -1,0 +1,112 @@
+import string;
+
+// Runtime A/B driver for the basic-block layout pass.
+// Times the two motivating kernels -- tiled matmul (where greedy layout
+// regresses) and the SHA-1 round loop (where it wins) -- so the three layouts
+//   off:            (default, no PHORM_BB_LAYOUT)
+//   greedy:         PHORM_BB_LAYOUT=greedy
+//   greedy + LBH:   PHORM_BB_LAYOUT=greedy PHORM_BP_LOOP=1
+// can be compared head-to-head under the JIT.
+//
+// Self-contained (no kernel import) so it runs in the minimal module env.
+
+// --- tiled matmul (mirror of bench/kernels/matmul.phorm::tiled) -------------
+function tiled(double* A, double* B, double* C, int n, int Bsize) -> void {
+    int B_size = Bsize;
+    int i0 = 0;
+    while (i0 < n) {
+        int j0 = 0;
+        while (j0 < n) {
+            int k0 = 0;
+            while (k0 < n) {
+                int i_end = i0 + B_size; if (i_end > n) { i_end = n; }
+                int j_end = j0 + B_size; if (j_end > n) { j_end = n; }
+                int k_end = k0 + B_size; if (k_end > n) { k_end = n; }
+                int i = i0;
+                while (i < i_end) {
+                    int k = k0;
+                    while (k < k_end) {
+                        double a = *(A +@ (i*n + k));
+                        int j = j0;
+                        while (j < j_end) {
+                            *(C +@ (i*n + j)) = *(C +@ (i*n + j)) + a * *(B +@ (k*n + j));
+                            ++j;
+                        }
+                        ++k;
+                    }
+                    ++i;
+                }
+                k0 += B_size;
+            }
+            j0 += B_size;
+        }
+        i0 += B_size;
+    }
+}
+
+// --- SHA-1 core (round loop with the branchy K/F selection) -----------------
+function rotl(u32 x, u32 c) -> u32 { return (x << c) | (x >> (32 - c)); }
+
+function sha1_block(u32* h, u32* w) -> void {
+    u32 a = h[0]; u32 b = h[1]; u32 c = h[2]; u32 d = h[3]; u32 e = h[4];
+    int t = 16;
+    while (t < 80) {
+        w[t] = rotl(w[t-3] ^ w[t-8] ^ w[t-14] ^ w[t-16], 1);
+        ++t;
+    }
+    t = 0;
+    while (t < 80) {
+        u32 f; u32 k;
+        if (t < 20)      { f = (b & c) | ((~b) & d);        k = 1518500249; }
+        else if (t < 40) { f = b ^ c ^ d;                   k = 1859775393; }
+        else if (t < 60) { f = (b & c) | (b & d) | (c & d); k = 2400959708; }
+        else             { f = b ^ c ^ d;                   k = 3395469782; }
+        u32 tmp = rotl(a, 5) + f + e + k + w[t];
+        e = d; d = c; c = rotl(b, 30); b = a; a = tmp;
+        ++t;
+    }
+    h[0] = h[0] + a; h[1] = h[1] + b; h[2] = h[2] + c; h[3] = h[3] + d; h[4] = h[4] + e;
+}
+
+function main() -> int {
+    // --- matmul tiled ---
+    int n = 96;
+    int B = 32;
+    double* A = alloc(n*n * 8);
+    double* MB = alloc(n*n * 8);
+    double* C = alloc(n*n * 8);
+    for (int i = 0; i < n*n; ++i) {
+        *(A +@ i) = double(i % 7);
+        *(MB +@ i) = double(i % 5);
+        *(C +@ i) = 0.0;
+    }
+    int mm_iters = 60;
+    u64 t0 = timer_start();
+    double checksum = 0.0;
+    for (int it = 0; it < mm_iters; ++it) {
+        for (int z = 0; z < n*n; ++z) { *(C +@ z) = 0.0; }
+        tiled(A, MB, C, n, B);
+        checksum += *(C +@ (n*n - 1));
+    }
+    double mm_us = timer_elapsed_us(t0);
+    print(`matmul tiled: {mm_us} us   (checksum {checksum})`);
+    free(A); free(MB); free(C);
+
+    // --- sha1 ---
+    u32* h = alloc(5 * 4);
+    u32* w = alloc(80 * 4);
+    int sha_iters = 200000;
+    u64 t1 = timer_start();
+    u32 acc = 0;
+    for (int it = 0; it < sha_iters; ++it) {
+        h[0] = 1732584193; h[1] = 4023233417; h[2] = 2562383102;
+        h[3] = 271733878;  h[4] = 3285377520;
+        for (int j = 0; j < 16; ++j) { w[j] = u32(it + j * 2654435761); }
+        sha1_block(h, w);
+        acc ^= h[0];
+    }
+    double sha_us = timer_elapsed_us(t1);
+    print(`sha1: {sha_us} us   (acc {acc})`);
+    free(h); free(w);
+    return 0;
+}

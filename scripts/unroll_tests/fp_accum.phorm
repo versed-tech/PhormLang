@@ -1,0 +1,8 @@
+import string;
+function main() -> int {
+    double<8> a;
+    for 0..8 : i { a[i] = double(int(i)) + 0.5; }
+    double s = 0.0;
+    for 0..8 : i { s = s + a[i] * 2.0; }
+    print(`r={s}`); return 0;
+}

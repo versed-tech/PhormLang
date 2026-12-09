@@ -1,0 +1,112 @@
+// Loop peeling to eliminate compares (transphorm/cfg/transforms/loop_peel.h).
+//
+// Each `peel_*` function has a guard comparing the loop's IV against a CONSTANT, whose
+// outcome is fixed after the first k iterations -- the shape loop-peel takes off the front
+// and then folds in the loop that remains. Each `ref_*` twin compares against a PARAMETER
+// holding the same value, which peeling cannot read as a constant, so it keeps the guard --
+// and is `#noinline`, since inlined at a literal call site the parameter IS a constant and
+// the reference gets peeled too.
+// They must agree at EVERY trip count, including the ones shorter than the peel: a loop
+// that runs zero or one iteration exits from inside the peeled copy, and the merge of its
+// live-outs is exactly what that tests.
+import testkit;
+
+// triangular_nest's shape: false only at i == 0, the constant on the LEFT.
+function peel_gt0(int n) -> int {
+    int s = 0;
+    for 0..n : i { if (0 < i) { s = s + i * 3; } else { s = s - 7; } }
+    return s;
+}
+#noinline function ref_gt0(int n, int z) -> int {
+    int s = 0;
+    for 0..n : i { if (z < i) { s = s + i * 3; } else { s = s - 7; } }
+    return s;
+}
+
+// Fixed after TWO iterations.
+function peel_ge2(int n) -> int {
+    int s = 1;
+    for 0..n : i { if (i >= 2) { s = s * 3 + i; } else { s = s + 100; } }
+    return s;
+}
+#noinline function ref_ge2(int n, int two) -> int {
+    int s = 1;
+    for 0..n : i { if (i >= two) { s = s * 3 + i; } else { s = s + 100; } }
+    return s;
+}
+
+// The other direction: TRUE first, then false for good.
+function peel_lt3(int n) -> int {
+    int s = 0;
+    for 0..n : i { if (i < 3) { s = s + 11; } s = s + i; }
+    return s;
+}
+#noinline function ref_lt3(int n, int three) -> int {
+    int s = 0;
+    for 0..n : i { if (i < three) { s = s + 11; } s = s + i; }
+    return s;
+}
+
+// Equality: true at exactly one iteration.
+function peel_eq1(int n) -> int {
+    int s = 5;
+    for 0..n : i { if (i == 1) { s = s * 7; } else { s = s + i; } }
+    return s;
+}
+#noinline function ref_eq1(int n, int one) -> int {
+    int s = 5;
+    for 0..n : i { if (i == one) { s = s * 7; } else { s = s + i; } }
+    return s;
+}
+
+// A DESCENDING IV.
+function peel_down(int n) -> int {
+    int s = 0;
+    int i = 9;
+    while (i > n) {
+        if (i < 8) { s = s + i; } else { s = s - 2 * i; }
+        --i;
+    }
+    return s;
+}
+#noinline function ref_down(int n, int eight) -> int {
+    int s = 0;
+    int i = 9;
+    while (i > n) {
+        if (i < eight) { s = s + i; } else { s = s - 2 * i; }
+        --i;
+    }
+    return s;
+}
+
+// The guard's arm LEAVES the loop: the peeled copy can exit through it.
+function peel_exit(int n) -> int {
+    int s = 0;
+    for 0..n : i {
+        if (i >= 1) { s = s + i; } else { s = s + 1000; }
+        if (s > 2000) { break; }
+    }
+    return s;
+}
+#noinline function ref_exit(int n, int one) -> int {
+    int s = 0;
+    for 0..n : i {
+        if (i >= one) { s = s + i; } else { s = s + 1000; }
+        if (s > 2000) { break; }
+    }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    for 0..13 : n {
+        const int k = int(n);
+        fails += eq_i(`gt0 n={k}`,  peel_gt0(k),  ref_gt0(k, 0));
+        fails += eq_i(`ge2 n={k}`,  peel_ge2(k),  ref_ge2(k, 2));
+        fails += eq_i(`lt3 n={k}`,  peel_lt3(k),  ref_lt3(k, 3));
+        fails += eq_i(`eq1 n={k}`,  peel_eq1(k),  ref_eq1(k, 1));
+        fails += eq_i(`down n={k}`, peel_down(k), ref_down(k, 8));
+        fails += eq_i(`exit n={k}`, peel_exit(k), ref_exit(k, 1));
+    }
+    return fails;
+}

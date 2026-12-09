@@ -1,0 +1,53 @@
+// os_random.phorm -- bytes from the operating system's cryptographically secure generator.
+//
+// Its own module rather than `os`: `os` is imported by `string` and so by nearly everything, and
+// this needs `result`, whose `T!` type suffix may be registered only once per program; through
+// `os` every program would load it, refusing any that registers its own `!`.
+
+import string;
+import array;
+import result;
+
+#if (PLATFORM == "Windows")
+#from "bcrypt" {
+    // NTSTATUS BCryptGenRandom(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG): 0 is success.
+    extern function BCryptGenRandom(u8* algorithm, u8* buffer, u32 count, u32 flags) -> i32 as _bcrypt_gen_random;
+}
+#else
+#from "libc.so.6" {
+    // ssize_t getrandom(void*, size_t, unsigned int): the bytes written, or -1.
+    extern function getrandom(u8* buffer, size_t count, u32 flags) -> i64 as _c_getrandom;
+}
+#endif
+
+// `n` bytes from the operating system's cryptographically secure generator: BCryptGenRandom
+// with the system-preferred RNG on Windows, getrandom(2) on Linux. For anything an attacker
+// must not predict -- salts, session tokens, a game's seed. Not `rng`: that is a seeded
+// xoshiro, reproducible by design and so predictable from its output.
+//
+// Both calls can fill less than asked in one go (Windows takes a 32-bit count; getrandom may
+// return short), so this loops until all `n` are written. An error is the call's refusal; a
+// caller treats it as fatal for whatever needed the bytes, never as a reason to fall back.
+export function os_random_bytes(size_t n) -> Result<string, u8[]> {
+    u8[] out;
+    resize(out, n);
+    size_t done = 0;
+    while (done < n) {
+        #if (PLATFORM == "Windows")
+        const size_t left = n - done;
+        const size_t chunk = left > 1073741824 ? 1073741824 : left;
+        const i32 status = _bcrypt_gen_random(null, &out[done], u32(chunk), 2);   // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        if (status != 0) {
+            string m;
+            m << "BCryptGenRandom failed (NTSTATUS " << status << ")";
+            return Result<string, u8[]>::error(m);
+        }
+        done += chunk;
+        #else
+        const i64 got = _c_getrandom(&out[done], n - done, 0);
+        if (got <= 0) { return Result<string, u8[]>::error("getrandom failed"); }
+        done += size_t(got);
+        #endif
+    }
+    return Result<string, u8[]>::ok(out);
+}

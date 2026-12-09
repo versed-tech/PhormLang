@@ -1,0 +1,441 @@
+// lapack_concurrency_numtest.phorm -- the concurrency test beyond blas (blas_concurrency
+// covers that): every routine from 8 actors at once, 4 runs each, on buffers of their own at 8
+// alignments, must give the single call's bits (the harness is concurrency_kit). Math's
+// vector exp / log / tanh, the RNG fills, the spectral
+// routines (steqr, power iteration, Lanczos), the SVDs and what they are built from (gesvj,
+// Procrustes, cosine similarity, QR / LQ and the bidiagonal reduction, bdsqr with and without
+// vectors, bdsdc, gesdd every JOBZ), the banded solvers, and the dense LU (getrf, getrs, gesv,
+// blas's trsm under them). f32 through its own buffer forms, fills, gesvj, bdsqr and gesdd, which
+// run the f32 Householder and bidiagonal routines. The iterative solvers are run from actors in
+// iterative_numtest. (The activations and softmax were here until they moved to cacotopos, whose
+// numerics they are, 2026-11-16.)
+//
+// COMPILED ONLY: the cases are real factorizations, at sizes the interpreter takes minutes over.
+// selftest-configs: jit-O0 jit-O2
+import math_array;     // exp, log, tanh over a buffer
+import rng;
+import blas;
+import linop;          // LinOpD
+import eigen;
+import householder;
+import bidiag;
+import svd;
+import banded;
+import lu;
+import blas_testkit;   // DenseSym, dense_sym_op, must_ok
+import concurrency_kit;
+import testkit;
+
+function arena_buf(ConcArena* a, i64 n, double z) -> double* { return doubles(a, n); }
+function arena_buf(ConcArena* a, i64 n, float z) -> float* { return floats(a, n); }
+function<T> random_buf(ConcArena* a, Rng* g, i64 n, T lo, T hi) -> T* {
+    T* p = arena_buf(a, n, lo);
+    fill_uniform(g, n, p, lo, hi);
+    return p;
+}
+// a routine's value among the outputs (must_ok: an error is the case's own mistake)
+function put_result(double* out, i64* at, const BlasResult r) -> void {
+    put(out, at, must_ok(r, `the call before output {*at}`));
+}
+
+const i64 NA = 4099;   // the buffer forms' length
+
+// ---- math's buffer forms ----------------------------------------------------------------
+
+function<T> buffer_forms_all(ConcArena* a, double* out, T z) -> i64 {
+    Rng g = Rng(7);
+    T* x = random_buf(a, &g, NA, T(-6), T(6));
+    T* p = random_buf(a, &g, NA, T(0.01), T(9));
+    T* y = arena_buf(a, NA, z);
+    i64 at = 0;
+    exp(NA, x, y);             put(out, &at, NA, y);
+    log(NA, p, y);             put(out, &at, NA, y);
+    tanh(NA, x, y);            put(out, &at, NA, y);
+    return at;
+}
+function buffer_forms_d(ConcArena* a, double* out) -> i64 { return buffer_forms_all(a, out, 0.0); }
+function buffer_forms_s(ConcArena* a, double* out) -> i64 { return buffer_forms_all(a, out, float(0)); }
+
+// ---- the fills, from a stream of the case's own -----------------------------------------
+
+function rng_fills(ConcArena* a, double* out) -> i64 {
+    Rng g = 99;
+    const i64 n = 3001;
+    double* d = doubles(a, n);
+    float* f = floats(a, n);
+    i64 at = 0;
+    fill_uniform(&g, n, d, -2.0, 3.0);
+    put(out, &at, n, d);
+    fill_normal(&g, n, d, 0.5, 2.0);
+    put(out, &at, n, d);
+    fill_uniform(&g, n, f, float(-2), 3);
+    put(out, &at, n, f);
+    fill_normal(&g, n, f, float(0.5), float(2));
+    put(out, &at, n, f);
+    return at;
+}
+
+// ---- the spectral routines ------------------------------------------------------------
+
+const i64 NS = 120;   // the symmetric operator's order
+
+// A symmetric NS x NS matrix from the case's stream, with one dominant eigenvalue (near 20, the
+// rest within about 6) so power iteration converges in few steps.
+function dense_sym(Rng* g) -> DenseSym {
+    DenseSym m;
+    m.n = NS;
+    for 0..NS * NS : k { push(m.a, 0.0); }
+    for 0..NS : j {
+        for 0..j + 1 : i {
+            const double v = next_double(g) - 0.5;
+            m.a[i + j * NS] = v;
+            m.a[j + i * NS] = v;
+        }
+    }
+    m.a[0] = 20.0;
+    return m;
+}
+
+function spectral(ConcArena* a, double* out) -> i64 {
+    Rng g = 11;
+    i64 at = 0;
+    // steqr: a 200 tridiagonal's values, and its vectors from the identity
+    const i64 n = 200;
+    double* d = random_buf(a, &g, n, -1.0, 1.0);
+    double* e = random_buf(a, &g, n, -1.0, 1.0);
+    double* z = doubles(a, n * n);
+    const i64 sw = steqr_work_size(CompZ::Identity, n);
+    double* w = doubles(a, sw);
+    put_result(out, &at, dsteqr(Layout::ColMajor, CompZ::Identity, n, d, e, z, n, w, sw));
+    put(out, &at, n, d);
+    put(out, &at, n * n, z);
+    // power iteration and Lanczos on a dense symmetric operator
+    DenseSym m = dense_sym(&g);
+    const LinOpD op = dense_sym_op(&m);
+    double* x = random_buf(a, &g, NS, -1.0, 1.0);
+    double eig = 0.0;
+    const i64 pw = power_iteration_work_size(NS);
+    double* pwork = doubles(a, pw);
+    put_result(out, &at, dpower_iteration(op, x, 500, 1e-10, &eig, pwork, pw));
+    put(out, &at, eig);
+    put(out, &at, NS, x);
+    const i64 k = 12;
+    double* v0 = random_buf(a, &g, NS, -1.0, 1.0);
+    double* theta = doubles(a, k);
+    double* bound = doubles(a, k);
+    double* ritz = doubles(a, NS * k);
+    const i64 lw = lanczos_work_size(NS, k);
+    double* lwork = doubles(a, lw);
+    put_result(out, &at, dlanczos(op, v0, k, theta, bound, ritz, NS, lwork, lw));
+    put(out, &at, k, theta);
+    put(out, &at, k, bound);
+    put(out, &at, NS * k, ritz);
+    return at;
+}
+
+// ---- one-sided Jacobi, Procrustes, cosine similarity -------------------------------------
+
+function<T> jacobi_svd(ConcArena* a, double* out, T z) -> i64 {
+    Rng g = Rng(23);
+    const i64 m = 150;
+    const i64 n = 60;
+    T* x = random_buf(a, &g, m * n, T(-1), T(1));
+    T* sva = arena_buf(a, n, z);
+    T* v = arena_buf(a, n * n, z);
+    const i64 ws = gesvj_work_size(m, n);
+    T* w = arena_buf(a, ws, z);
+    i64 at = 0;
+    put_result(out, &at, gesvj_v(m, n, x, sva, v, w, ws));
+    put(out, &at, n, sva);
+    put(out, &at, m * n, x);
+    put(out, &at, n * n, v);
+    return at;
+}
+function gesvj_v(i64 m, i64 n, double* x, double* sva, double* v, double* w, i64 ws) -> BlasResult {
+    return dgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, m, n, x, m, sva, 0, v, n, w, ws);
+}
+function gesvj_v(i64 m, i64 n, float* x, float* sva, float* v, float* w, i64 ws) -> BlasResult {
+    return sgesvj(Layout::ColMajor, SvdA::General, SvdU::Vectors, SvdV::Vectors, m, n, x, m, sva, 0, v, n, w, ws);
+}
+function jacobi_d(ConcArena* a, double* out) -> i64 { return jacobi_svd(a, out, 0.0); }
+function jacobi_s(ConcArena* a, double* out) -> i64 { return jacobi_svd(a, out, float(0)); }
+
+function procrustes_cosine(ConcArena* a, double* out) -> i64 {
+    Rng g = 29;
+    i64 at = 0;
+    const i64 m = 100;
+    const i64 d = 8;
+    double* pa = random_buf(a, &g, m * d, -1.0, 1.0);
+    double* pb = random_buf(a, &g, m * d, -1.0, 1.0);
+    double* r = doubles(a, d * d);
+    const i64 pw = procrustes_work_size(m, d);
+    double* pwork = doubles(a, pw);
+    put_result(out, &at, dprocrustes(Layout::ColMajor, m, d, pa, m, pb, m, r, d, pwork, pw));
+    put(out, &at, d * d, r);
+    const i64 n = 40;
+    const i64 k = 30;
+    const i64 dim = 16;
+    double* x = random_buf(a, &g, n * dim, -1.0, 1.0);
+    double* y = random_buf(a, &g, k * dim, -1.0, 1.0);
+    double* s = doubles(a, n * k);
+    const i64 cw = cosine_similarity_work_size(n, k, dim);
+    double* cwork = doubles(a, cw);
+    put_result(out, &at, dcosine_similarity(Layout::RowMajor, n, k, dim, x, dim, y, dim, s, k, cwork, cw));
+    put(out, &at, n * k, s);
+    return at;
+}
+
+// ---- QR / LQ, the bidiagonal reduction and its back-transforms ----------------------------
+
+function householder_all(ConcArena* a, double* out) -> i64 {
+    Rng g = 31;
+    const i64 m = 130;
+    const i64 n = 90;
+    double* a0 = random_buf(a, &g, m * n, -1.0, 1.0);
+    double* c0 = random_buf(a, &g, m * 20, -1.0, 1.0);
+    double* q = doubles(a, m * n);
+    double* tau = doubles(a, n);
+    double* c = doubles(a, m * 20);
+    i64 at = 0;
+    dcopy(m * n, a0, 1, q, 1);
+    put_result(out, &at, dgeqrf(Layout::ColMajor, m, n, q, m, tau, null, 0));
+    put(out, &at, m * n, q);
+    put(out, &at, n, tau);
+    dcopy(m * 20, c0, 1, c, 1);
+    put_result(out, &at, dormqr(Layout::ColMajor, Side::Left, Transpose::Trans, m, 20, n, q, m, tau, c, m, null, 0));
+    put(out, &at, m * 20, c);
+    put_result(out, &at, dorgqr(Layout::ColMajor, m, n, n, q, m, tau, null, 0));
+    put(out, &at, m * n, q);
+    // LQ of the same values read as n x m
+    dcopy(m * n, a0, 1, q, 1);
+    put_result(out, &at, dgelqf(Layout::ColMajor, n, m, q, n, tau, null, 0));
+    put(out, &at, m * n, q);
+    put_result(out, &at, dorglq(Layout::ColMajor, n, m, n, q, n, tau, null, 0));
+    put(out, &at, m * n, q);
+    // the bidiagonal reduction, and Q applied back
+    double* d = doubles(a, n);
+    double* e = doubles(a, n);
+    double* tauq = doubles(a, n);
+    double* taup = doubles(a, n);
+    dcopy(m * n, a0, 1, q, 1);
+    put_result(out, &at, dgebrd(Layout::ColMajor, m, n, q, m, d, e, tauq, taup, null, 0));
+    put(out, &at, n, d);
+    put(out, &at, n - 1, e);
+    put(out, &at, m * n, q);
+    dcopy(m * 20, c0, 1, c, 1);
+    put_result(out, &at, dormbr(Layout::ColMajor, BrVect::Q, Side::Left, Transpose::NoTrans, m, 20, n, q, m, tauq, c, m,
+                                null, 0));
+    put(out, &at, m * 20, c);
+    return at;
+}
+
+// ---- the bidiagonal SVDs: bdsqr (dqds without vectors), bdsdc --------------------------------
+
+function<T> bidiag_all(ConcArena* a, double* out, T z) -> i64 {
+    Rng g = Rng(37);
+    const i64 n = 300;
+    T* d0 = random_buf(a, &g, n, T(-1), T(1));
+    T* e0 = random_buf(a, &g, n, T(-1), T(1));
+    T* d = arena_buf(a, n, z);
+    T* e = arena_buf(a, n, z);
+    T* u = arena_buf(a, n * n, z);
+    T* vt = arena_buf(a, n * n, z);
+    i64 at = 0;
+    // the values alone: dqds
+    vcopy(n, d0, 1, d, 1);
+    vcopy(n, e0, 1, e, 1);
+    put_result(out, &at, bdsqr_v(n, 0, d, e, vt, u));
+    put(out, &at, n, d);
+    // with vectors, from the identity: the QR iteration
+    vcopy(n, d0, 1, d, 1);
+    vcopy(n, e0, 1, e, 1);
+    for 0..n * n : k { u[k] = z; vt[k] = z; }
+    for 0..n : i { u[i + i * n] = T(1); vt[i + i * n] = T(1); }
+    put_result(out, &at, bdsqr_v(n, n, d, e, vt, u));
+    put(out, &at, n, d);
+    put(out, &at, n * n, u);
+    put(out, &at, n * n, vt);
+    // divide and conquer, values and vectors
+    vcopy(n, d0, 1, d, 1);
+    vcopy(n, e0, 1, e, 1);
+    put_result(out, &at, bdsdc_v(n, true, d, e, u, vt));
+    put(out, &at, n, d);
+    put(out, &at, n * n, u);
+    put(out, &at, n * n, vt);
+    vcopy(n, d0, 1, d, 1);
+    vcopy(n, e0, 1, e, 1);
+    put_result(out, &at, bdsdc_v(n, false, d, e, u, vt));
+    put(out, &at, n, d);
+    return at;
+}
+function bdsqr_v(i64 n, i64 nv, double* d, double* e, double* vt, double* u) -> BlasResult {
+    return dbdsqr(Layout::ColMajor, Uplo::Upper, n, nv, nv, 0, d, e, vt, n, u, n, vt, 1, null, 0);
+}
+function bdsqr_v(i64 n, i64 nv, float* d, float* e, float* vt, float* u) -> BlasResult {
+    return sbdsqr(Layout::ColMajor, Uplo::Upper, n, nv, nv, 0, d, e, vt, n, u, n, vt, 1, null, 0);
+}
+function bdsdc_v(i64 n, bool vectors, double* d, double* e, double* u, double* vt) -> BlasResult {
+    return dbdsdc(Layout::ColMajor, Uplo::Upper, vectors, n, d, e, u, n, vt, n, null, 0, null);
+}
+function bdsdc_v(i64 n, bool vectors, float* d, float* e, float* u, float* vt) -> BlasResult {
+    return sbdsdc(Layout::ColMajor, Uplo::Upper, vectors, n, d, e, u, n, vt, n, null, 0, null);
+}
+function bidiag_d(ConcArena* a, double* out) -> i64 { return bidiag_all(a, out, 0.0); }
+function bidiag_s(ConcArena* a, double* out) -> i64 { return bidiag_all(a, out, float(0)); }
+
+// ---- gesdd, every JOBZ (tall: QR first past the crossover) ---------------------------------
+
+function<T> gesdd_all(ConcArena* a, double* out, T z) -> i64 {
+    Rng g = Rng(41);
+    const i64 m = 240;
+    const i64 n = 100;
+    T* a0 = random_buf(a, &g, m * n, T(-1), T(1));
+    T* x = arena_buf(a, m * n, z);
+    T* s = arena_buf(a, n, z);
+    T* u = arena_buf(a, m * m, z);
+    T* vt = arena_buf(a, n * n, z);
+    i64 at = 0;
+    for [SvdJobz::All, SvdJobz::Some, SvdJobz::Overwrite, SvdJobz::None] : jobz {
+        vcopy(m * n, a0, 1, x, 1);
+        const bool all = *jobz == SvdJobz::All;
+        put_result(out, &at, gesdd_v(*jobz, m, n, x, s, u, vt));
+        put(out, &at, n, s);
+        if (*jobz != SvdJobz::None) {
+            put(out, &at, (all ? m : n) * m, *jobz == SvdJobz::Overwrite ? x : u);
+            put(out, &at, n * n, vt);
+        }
+    }
+    return at;
+}
+function gesdd_v(SvdJobz jobz, i64 m, i64 n, double* x, double* s, double* u, double* vt) -> BlasResult {
+    return dgesdd(Layout::ColMajor, jobz, m, n, x, m, s, u, m, vt, n, null, 0, null);
+}
+function gesdd_v(SvdJobz jobz, i64 m, i64 n, float* x, float* s, float* u, float* vt) -> BlasResult {
+    return sgesdd(Layout::ColMajor, jobz, m, n, x, m, s, u, m, vt, n, null, 0, null);
+}
+function gesdd_d(ConcArena* a, double* out) -> i64 { return gesdd_all(a, out, 0.0); }
+function gesdd_s(ConcArena* a, double* out) -> i64 { return gesdd_all(a, out, float(0)); }
+
+// ---- the banded and tridiagonal routines --------------------------------------------------
+
+const i64 NB = 500;
+
+function banded_all(ConcArena* a, double* out) -> i64 {
+    Rng g = 53;
+    i64 at = 0;
+    const i64 ldd = NB + 3;
+    const i64 kl = 3;
+    const i64 ku = 2;
+    // a general band in factoring storage (2 kl + ku + 1 diagonals, the highest kl + ku), the
+    // diagonal (row kl + ku) outweighing its row
+    const i64 rows = 2 * kl + ku + 1;
+    double* ab0 = random_buf(a, &g, rows * ldd, -1.0, 1.0);
+    for 0..NB : i { ab0[(kl + ku) * ldd + i] = 8.0 + double(i % 5); }
+    double* x = random_buf(a, &g, NB * 3, -1.0, 1.0);
+    double* y = doubles(a, NB * 3);
+    // gbmv over the band from diagonal ku down, both ways
+    put_result(out, &at, dgbmv(Transpose::NoTrans, NB, kl, ku, 0.75, ab0 +@ kl * ldd, ldd, x, 1, 0.0, y, 1));
+    put(out, &at, NB, y);
+    put_result(out, &at, dgbmv(Transpose::Trans, NB, kl, ku, 0.75, ab0 +@ kl * ldd, ldd, x, 1, 0.0, y, 1));
+    put(out, &at, NB, y);
+    // gbsv: factor and solve three right-hand sides
+    double* ab = doubles(a, rows * ldd);
+    dcopy(rows * ldd, ab0, 1, ab, 1);
+    i64* ipiv = i64s(a, NB);
+    dcopy(NB * 3, x, 1, y, 1);
+    put_result(out, &at, dgbsv(Layout::ColMajor, NB, kl, ku, 3, ab, ldd, ipiv, y, NB));
+    put(out, &at, NB * 3, y);
+    // a symmetric band (upper, kd = 4): sbmv and pbsv
+    const i64 kd = 4;
+    double* sb = random_buf(a, &g, (kd + 1) * ldd, -1.0, 1.0);
+    for 0..NB : i { sb[kd * ldd + i] = 12.0 + double(i % 3); }
+    put_result(out, &at, dsbmv(Uplo::Upper, NB, kd, 1.25, sb, ldd, x, 1, 0.0, y, 1));
+    put(out, &at, NB, y);
+    dcopy(NB * 3, x, 1, y, 1);
+    put_result(out, &at, dpbsv(Layout::ColMajor, Uplo::Upper, NB, kd, 3, sb, ldd, y, NB));
+    put(out, &at, NB * 3, y);
+    // tridiagonal: gtsv, ptsv, and a batch of ptsv systems
+    double* dl = random_buf(a, &g, NB, -1.0, 1.0);
+    double* du = random_buf(a, &g, NB, -1.0, 1.0);
+    double* dd = random_buf(a, &g, NB, 4.0, 6.0);
+    double* pe = random_buf(a, &g, NB, -1.0, 1.0);
+    dcopy(NB * 3, x, 1, y, 1);
+    put_result(out, &at, dgtsv(Layout::ColMajor, NB, 3, dl, dd, du, y, NB));
+    put(out, &at, NB * 3, y);
+    double* pd = random_buf(a, &g, NB, 4.0, 6.0);
+    dcopy(NB * 3, x, 1, y, 1);
+    put_result(out, &at, dptsv(Layout::ColMajor, NB, 3, pd, pe, y, NB));
+    put(out, &at, NB * 3, y);
+    const i64 bn = 50;
+    const i64 bm = 30;
+    double* bd = random_buf(a, &g, bn * bm, 4.0, 6.0);
+    double* be = random_buf(a, &g, bn * bm, -1.0, 1.0);
+    double* bx = random_buf(a, &g, bn * bm, -1.0, 1.0);
+    i64* info = i64s(a, bm);
+    put_result(out, &at, dptsv_batch(bn, bm, bd, be, bx, info));
+    put(out, &at, bn * bm, bx);
+    return at;
+}
+
+// ---- lu, and blas's trsm under it -------------------------------------------------------
+
+const i64 NL = 150;   // past getrf's 64-column panel and trsm's 64-order split
+const i64 NR = 70;    // right-hand sides, past trsm's split too
+
+function lu_all(ConcArena* a, double* out) -> i64 {
+    Rng g = 61;
+    i64 at = 0;
+    const i64 lda = NL + 1;
+    double* a0 = random_buf(a, &g, NL * lda, -1.0, 1.0);
+    double* b0 = random_buf(a, &g, NL * NR, -1.0, 1.0);
+    // getrf, row-major, in a workspace from the arena; then getrs both ways in it
+    double* f = doubles(a, NL * lda);
+    dcopy(NL * lda, a0, 1, f, 1);
+    i64* ipiv = i64s(a, NL);
+    const i64 lwork = dgesv_work_size(Layout::RowMajor, NL, NR);
+    double* work = doubles(a, lwork);
+    put_result(out, &at, dgetrf(Layout::RowMajor, NL, NL, f, lda, ipiv, work, lwork));
+    put(out, &at, NL * lda, f);
+    for 0..NL : i { put(out, &at, ipiv[i]); }
+    double* x = doubles(a, NL * NR);
+    for 0..2 : t {
+        dcopy(NL * NR, b0, 1, x, 1);
+        put_result(out, &at, dgetrs(Layout::RowMajor, t == 0 ? Transpose::NoTrans : Transpose::Trans, NL, NR, f, lda,
+                                    ipiv, x, NR, work, lwork));
+        put(out, &at, NL * NR, x);
+    }
+    // gesv column-major, allocating its own workspace
+    dcopy(NL * lda, a0, 1, f, 1);
+    dcopy(NL * NR, b0, 1, x, 1);
+    put_result(out, &at, dgesv(Layout::ColMajor, NL, NR, f, lda, ipiv, x, NL, null, 0));
+    put(out, &at, NL * NR, x);
+    // f32
+    float* fs = floats(a, NL * lda);
+    float* xs = floats(a, NL * NR);
+    for 0..NL * lda : i { fs[i] = float(a0[i]); }
+    for 0..NL * NR : i { xs[i] = float(b0[i]); }
+    put_result(out, &at, sgesv(Layout::RowMajor, NL, NR, fs, lda, ipiv, xs, NR, null, 0));
+    put(out, &at, NL * NR, xs);
+    return at;
+}
+
+function main() -> int {
+    ConcCase[] cases;
+    push(cases, ConcCase("exp / log / tanh f64", buffer_forms_d, 3 * NA));
+    push(cases, ConcCase("exp / log / tanh f32", buffer_forms_s, 3 * NA));
+    push(cases, ConcCase("rng fills", rng_fills, 4 * 3001));
+    push(cases, ConcCase("steqr / power iteration / lanczos", spectral, 200 * 202 + NS * 14 + 40));
+    push(cases, ConcCase("gesvj f64", jacobi_d, 150 * 60 + 60 * 61 + 2));
+    push(cases, ConcCase("gesvj f32", jacobi_s, 150 * 60 + 60 * 61 + 2));
+    push(cases, ConcCase("procrustes / cosine similarity", procrustes_cosine, 64 + 1200 + 4));
+    push(cases, ConcCase("geqrf / orgqr / ormqr / gelqf / orglq / gebrd / ormbr", householder_all, 6 * 130 * 90 + 3 * 2600 + 400));
+    push(cases, ConcCase("bdsqr (dqds, QR) / bdsdc f64", bidiag_d, 4 * 300 * 300 + 1220));
+    push(cases, ConcCase("bdsqr (dqds, QR) / bdsdc f32", bidiag_s, 4 * 300 * 300 + 1220));
+    push(cases, ConcCase("gesdd all / some / overwrite / none f64", gesdd_d, 240 * 240 + 2 * 240 * 100 + 3 * 100 * 100 + 420));
+    push(cases, ConcCase("gesdd all / some / overwrite / none f32", gesdd_s, 240 * 240 + 2 * 240 * 100 + 3 * 100 * 100 + 420));
+    push(cases, ConcCase("gbmv / gbsv / sbmv / pbsv / gtsv / ptsv / ptsv_batch", banded_all, 15 * NB + 1500 + 20));
+    push(cases, ConcCase("getrf / getrs / gesv / trsm f64 and f32", lu_all, NL * (NL + 1) + NL + 4 * NL * NR + 8));
+    const int fails = conc_check(cases, 8, 4);
+    if (fails == 0) { print("[OK] lapack_concurrency"); }
+    return fails;
+}

@@ -1,0 +1,6 @@
+// qualified_operator_selftest: the second module defining every operator form on QV.
+import qualop_v;
+export operator + (QV a, QV b) -> int { return 2; }
+export operator - (QV a) -> int { return 20; }
+export operator += (QV* a, QV b) -> void { a.n += 200; }
+export operator postfix ! (QV a) -> int { return 8; }

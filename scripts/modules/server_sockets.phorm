@@ -1,0 +1,97 @@
+// server_sockets -- the web server's table of open client sockets, shared by its connection actors
+// (webserver._connection) and the WebSocket actors they hand a socket to (ws_server.ws_connection),
+// which cannot import the web server (it imports them).
+//
+// Each socket is in the table from its accept until its owner releases it, marked busy while a
+// connection handles a request. Shutdown closes the idle ones (a connection waiting in a read)
+// and leaves a busy one to finish its response, see the flag and close itself: closing every
+// socket cut the response in flight, so the request that asked for the shutdown read an empty
+// reply.
+//
+// A socket is CLOSED BY EXACTLY ONE of them: its owner, when release_client_socket finds it still
+// in the table, or shutdown, which takes it out of the table as it closes it. A handle closed
+// twice is a bug that lands on a stranger: Windows reuses socket handle numbers at once, so the
+// second close kills whatever socket now has the number (the next server's listening socket, a
+// client's connection in the same process). The WebSocket actor once closed its socket without
+// taking it out of the table, so shutdown closed the stale number again, and closed it a second
+// time after shutdown had (uge_server_test's restart: the next server's listening socket refused
+// connections, and new client sockets were "not a socket").
+//
+// Every connection actor writes the table, from any worker, so it is under a SpinLock: a holder
+// preempted at one of these loops' heads, with the other connections blocking every worker in an
+// OS lock's wait, is a hang (thread.phorm's SpinLock section).
+import io;       // Socket, close_socket
+import thread;   // SpinLock / SpinGuard
+
+const int MAX_CLIENT_SOCKETS = 1024;
+
+int<1024> _active_sockets;
+bool<1024> _socket_busy;
+int _active_count = 0;
+SpinLock _sockets_lock;
+
+// `sock` in the table, idle. False when the table is full: the caller closes it and serves nothing.
+export function track_client_socket(int sock) -> bool {
+    SpinGuard g = &_sockets_lock;
+    if (_active_count >= MAX_CLIENT_SOCKETS) { return false; }
+    _active_sockets[_active_count] = sock;
+    _socket_busy[_active_count] = false;
+    ++_active_count;
+    return true;
+}
+
+// The table's row `i` dropped (the last row moved into it). Under the lock.
+function _drop_row(int i) -> void {
+    _active_sockets[i] = _active_sockets[_active_count - 1];
+    _socket_busy[i] = _socket_busy[_active_count - 1];
+    --_active_count;
+}
+
+// `sock` marked busy or idle. False when shutdown has already closed it (it is no longer in the
+// table): its owner then stops, and does not close it.
+export function mark_client_socket(int sock, bool busy) -> bool {
+    SpinGuard g = &_sockets_lock;
+    for 0.._active_count : i {
+        if (_active_sockets[i] == sock) {
+            _socket_busy[i] = busy;
+            return true;
+        }
+    }
+    return false;
+}
+
+// `sock` taken out of the table by its owner, which then closes it: true. False when shutdown
+// already closed it (and took it out): the owner must not close it again.
+export function release_client_socket(int sock) -> bool {
+    SpinGuard g = &_sockets_lock;
+    for 0.._active_count : i {
+        if (_active_sockets[i] == sock) {
+            _drop_row(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+// How many client sockets are in the table: what a test reads to see each released as its
+// connection ends (ws_client_selftest).
+export function client_socket_count() -> int {
+    SpinGuard g = &_sockets_lock;
+    return _active_count;
+}
+
+// Every idle client socket (and, with `busy_too`, every busy one) closed and taken out of the
+// table, so its owner does not close it again.
+export function close_client_sockets(bool busy_too) -> void {
+    SpinGuard g = &_sockets_lock;
+    int i = 0;
+    while (i < _active_count) {
+        if (_socket_busy[i] && !busy_too) {
+            ++i;
+            continue;
+        }
+        socket_trace("by-shutdown", _active_sockets[i]);
+        close_socket(Socket::handle(_active_sockets[i]));
+        _drop_row(i);
+    }
+}

@@ -1,0 +1,220 @@
+// Self-test: json_derive -- each library type read and written, structs and enums by @json
+// (nested, in arrays, optional, generic, exported from another module), defaults kept for
+// missing keys, unknown keys refused (strict) or listed (lenient), notes skipped, and every
+// problem naming its path.
+import string;
+import array;
+import umap;
+import result;
+import json;
+import json_derive;
+import derive;
+import testkit;
+import json_derive_mod;
+
+@json
+enum Mode : u8 { once, loop, pingpong }
+
+@json @equatable
+struct Cell {
+    int a;
+    string s;
+};
+
+function Cell() -> Cell {
+    Cell c;
+    c.a = 5;
+    c.s = "five";
+    return c;
+}
+
+@json
+struct Sheet {
+    float width;
+    double scale;
+    bool on;
+    u8 small;
+    i64 big;
+    size_t count;
+    Mode mode;
+    Cell cell;
+    Cell[] cells;
+    int? maybe;
+    int<3> trio;
+    umap<string, int> tally;
+    JsonValue extra;
+};
+
+// A key that cannot be a field name (`void`), one written in another convention, and a field
+// that is not part of the JSON.
+@json("voidCol=void, frameMs = frame_ms, skip:notes")
+struct Renamed {
+    int voidCol;
+    int frameMs;
+    int plain;
+    string[] notes;
+};
+
+// Keys a file must hold.
+@json("required:name, required:size")
+struct Needed {
+    string name;
+    int size;
+    int extra;
+};
+
+@json
+struct<T> Box {
+    T v;
+    int n;
+};
+
+// A Sheet read leniently from `text`, its problems in `*problems`.
+function lenient(const string text, Sheet* out, string[]* problems) -> bool {
+    JsonRead r = JsonRead(JsonMode::lenient, "comment");
+    bool clean = json_decode(text, out, &r);
+    *problems = r.problems;
+    return clean;
+}
+
+// The first problem a strict read of `text` into a T reports.
+function<T> strict_problem_of(const string text) -> string {
+    switch (json_decode<T>(text)) {
+        case Result<string, T>::ok(_): return "(none)";
+        case Result<string, T>::error(e): return e;
+    }
+}
+
+function strict_problem(const string text) -> string { return strict_problem_of<Sheet>(text); }
+
+// A T read strictly from `text`, or T's default with the problem printed.
+function<T> decoded(const string text) -> T {
+    switch (json_decode<T>(text)) {
+        case Result<string, T>::ok(v): return v;
+        case Result<string, T>::error(e):
+            print(e);
+            T fallback;
+            return fallback;
+    }
+}
+
+function has(const string[] problems, const string want) -> bool {
+    for problems : p { if (*p == want) { return true; } }
+    return false;
+}
+
+function main() -> int {
+    expect_checks(54);
+    int fails = 0;
+
+    // --- every type, read ---
+    string full = "{\"width\": 2.5, \"scale\": 3, \"on\": true, \"small\": 200, "
+                  "\"big\": 9007199254740993, \"count\": 7, \"mode\": \"pingpong\", "
+                  "\"cell\": {\"a\": 1, \"s\": \"one\"}, \"cells\": [{\"a\": 2}, {\"s\": \"x\"}], "
+                  "\"maybe\": 9, \"trio\": [1, 2, 3], \"tally\": {\"x\": 4, \"y\": 5}, "
+                  "\"extra\": [1, \"two\"]}";
+    Sheet sh;
+    string[] problems;
+    fails += ok("a full sheet reads cleanly", lenient(full, &sh, &problems));
+    fails += eq_f("float", sh.width, 2.5, 0.0);
+    fails += eq_f("double from a whole number", sh.scale, 3.0, 0.0);
+    fails += ok("bool", sh.on);
+    fails += eq_i("u8", sh.small, 200);
+    // 2^53 + 1: no double holds it, so this reads (and the round trip below writes) exactly
+    fails += eq_i64("i64 past a double's integers", sh.big, 9007199254740993);
+    fails += eq_z("size_t", sh.count, 7);
+    fails += ok("enum by name", sh.mode == Mode::pingpong);
+    fails += eq_s("nested struct", sh.cell.s, "one");
+    fails += eq_z("array of structs", len(sh.cells), 2);
+    fails += eq_s("a missing key keeps the element's default", sh.cells[0].s, "five");
+    fails += eq_i("... in each element", sh.cells[1].a, 5);
+    fails += eq_i("optional present", sh.maybe ?? -1, 9);
+    fails += eq_i("fixed buffer", sh.trio[0] + sh.trio[1] + sh.trio[2], 6);
+    fails += eq_i("map", *get(sh.tally, "y"), 5);
+    fails += eq_z("raw JsonValue", len(sh.extra), 2);
+
+    // --- defaults ---
+    Sheet partial;
+    partial.width = 9.0;
+    partial.cell.a = 6;
+    fails += ok("a partial sheet reads cleanly", lenient("{\"on\": true}", &partial, &problems));
+    fails += eq_f("a missing key keeps the value read into", partial.width, 9.0, 0.0);
+    fails += eq_i("... a nested struct too", partial.cell.a, 6);
+    Sheet fresh = decoded<Sheet>("{\"on\": true}");
+    fails += eq_i("a decoded value starts from its default constructor", fresh.cell.a, 0);
+    Cell made = decoded<Cell>("{}");
+    fails += eq_i("... which a struct with one runs", made.a, 5);
+    fails += ok("a missing optional is none", (partial.maybe ?? -1) == -1);
+    Sheet nulled;
+    lenient("{\"maybe\": null}", &nulled, &problems);
+    fails += ok("null is none", (nulled.maybe ?? -1) == -1);
+
+    // --- problems name their path ---
+    fails += eq_s("wrong type", strict_problem("{\"width\": \"wide\"}"), "width: expected a number");
+    fails += eq_s("out of range", strict_problem("{\"small\": 300}"), "small: out of range for u8");
+    fails += eq_s("not whole", strict_problem("{\"count\": 2.5}"), "count: expected a whole number");
+    fails += eq_s("three levels deep", strict_problem("{\"cells\": [{}, {\"a\": \"no\"}]}"),
+                  "cells[1].a: expected a number");
+    fails += eq_s("buffer length", strict_problem("{\"trio\": [1, 2]}"),
+                  "trio: expected 3 elements, found 2");
+    fails += eq_s("unknown variant", strict_problem("{\"mode\": \"twice\"}"),
+                  "mode: \"twice\" is not one of once, loop, pingpong");
+    fails += eq_s("not an object", strict_problem("[1]"), "expected an object");
+    string bad = strict_problem("{");
+    fails += ok("bad JSON is refused with the parser's error", bad != "(none)" && len(bad) > 0);
+
+    // --- unknown keys ---
+    fails += eq_s("strict refuses an unknown key", strict_problem("{\"wat\": 1, \"width\": 1}"),
+                  "wat: unknown field");
+    Sheet loose;
+    bool clean = lenient("{\"wat\": 1, \"cell\": {\"zz\": 2, \"a\": 3}, \"width\": \"x\", "
+                         "\"small\": 4, \"comment\": \"a note\", \"comment2\": \"another\"}",
+                         &loose, &problems);
+    fails += ok("lenient reports problems", !clean);
+    fails += eq_z("lenient lists every problem, notes skipped", len(problems), 3);
+    fails += ok("... the unknown top-level key", has(problems, "wat: unknown field"));
+    fails += ok("... the unknown nested key", has(problems, "cell.zz: unknown field"));
+    fails += ok("... the wrong type", has(problems, "width: expected a number"));
+    fails += eq_i("lenient still reads the good fields", loose.small, 4);
+    fails += eq_i("... nested ones too", loose.cell.a, 3);
+
+    // --- writing, and the round trip ---
+    Sheet back;
+    fails += ok("what was written reads back cleanly", lenient(json_encode(sh), &back, &problems));
+    fails += ok("the round trip keeps the nested struct", back.cell == sh.cell);
+    fails += eq_i64("... and the wide integer", back.big, sh.big);
+    fails += ok("... and the enum", back.mode == Mode::pingpong);
+
+    // --- renamed keys ---
+    Renamed rn = decoded<Renamed>("{\"void\": 3, \"frame_ms\": 40, \"plain\": 1}");
+    fails += eq_i("a field read under its renamed key", rn.voidCol * 100 + rn.frameMs + rn.plain, 341);
+    Renamed rb = decoded<Renamed>(json_encode(rn));
+    fails += eq_i("... and written under it", rb.voidCol * 100 + rb.frameMs, 340);
+    push(rn.notes, "kept out");
+    fails += ok("a skipped field is not written", !contains(json_encode(rn), "notes"));
+    fails += eq_s("... nor read", strict_problem_of<Renamed>("{\"notes\": []}"), "notes: unknown field");
+    switch (json_decode<Renamed>("{\"voidCol\": 1}")) {
+        case Result<string, Renamed>::ok(_): fails += ok("the field's own name is not its key", false);
+        case Result<string, Renamed>::error(e): fails += eq_s("the field's own name is not its key", e, "voidCol: unknown field");
+    }
+
+    // --- required keys ---
+    fails += eq_s("a missing required key is refused", strict_problem_of<Needed>("{\"name\": \"a\"}"),
+                  "size: required");
+    fails += eq_s("present, it reads", strict_problem_of<Needed>("{\"name\": \"a\", \"size\": 2}"), "(none)");
+    Needed nd;
+    JsonRead nr = JsonRead(JsonMode::lenient, "");
+    json_decode("{\"extra\": 1}", &nd, &nr);
+    fails += eq_z("lenient lists each missing key", len(nr.problems), 2);
+
+    // --- generic structs ---
+    Box<string> bs = decoded<Box<string>>("{\"v\": \"hi\", \"n\": 2}");
+    Box<Cell> bc = decoded<Box<Cell>>("{\"v\": {\"a\": 8}, \"n\": 3}");
+    fails += eq_s("a generic struct at one type", bs.v, "hi");
+    fails += eq_i("... and at another", bc.v.a + bc.n, 11);
+
+    // --- a type exported from another module ---
+    Swatch sw = decoded<Swatch>("{\"name\": \"ink\", \"shade\": \"dark\", \"alpha\": 0.5}");
+    fails += ok("an imported @json struct reads", sw.name == "ink" && sw.shade == Shade::dark);
+    return fails;
+}

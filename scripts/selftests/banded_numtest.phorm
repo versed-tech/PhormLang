@@ -1,0 +1,676 @@
+// banded: the band products and the banded / tridiagonal solvers.
+// Each solve is checked by LAPACK's test ratio ||B - A X||_1 / (||A||_1 ||X||_1 n eps) and
+// against a dense reference (the band expanded, naive Gaussian elimination with partial
+// pivoting); the products against the dense product. Entries outside the matrix and LU's fill
+// diagonals start as NaN, so a routine that reads padding, or uses the fill before zeroing it,
+// fails. Pivoting at every step, singular and non-positive-definite inputs at a known index,
+// the batched solve against each system solved alone (bit for bit), argument positions, f32.
+import std;
+import rng;
+import blas;
+import banded;
+import blas_testkit;   // position_of
+import testkit;
+
+const double RATIO_MAX = 30.0;   // LAPACK's test threshold
+
+function nan_value() -> double {
+    double z = 0.0;
+    return z / z;
+}
+function uniform(Rng* g) -> double { return 2.0 * next_double(g) - 1.0; }
+
+// A dense n x n, row-major, zero outside kl below and ku above the diagonal: the references
+// loop over the band only (the rest adds zeros), which keeps the interpreter's run short.
+struct Dense {
+    i64 n;
+    i64 kl;
+    i64 ku;
+    double[] a;
+}
+function Dense(i64 n, i64 kl, i64 ku) -> Dense {
+    Dense m;
+    m.n = n;
+    m.kl = kl;
+    m.ku = ku;
+    for 0..n * n : k { push(m.a, 0.0); }
+    return m;
+}
+function dget(const Dense* m, i64 i, i64 j) -> double { return m.a[i * m.n + j]; }
+// Row i's columns that can be nonzero, [*lo, *hi); trans: column i's rows.
+function band_cols(const Dense* m, bool trans, i64 i, i64* lo, i64* hi) -> void {
+    const i64 below = trans ? m.ku : m.kl;
+    const i64 above = trans ? m.kl : m.ku;
+    *lo = i - below > 0 ? i - below : 0;
+    *hi = i + above + 1 < m.n ? i + above + 1 : m.n;
+}
+
+// A general band, kl below and ku above, in factoring storage (top = kl + ku, so gbmv's view of
+// it is the same array from diagonal ku down), and its dense form.
+struct Band {
+    i64 n;
+    i64 kl;
+    i64 ku;
+    i64 ldd;
+    double[] ab;
+    Dense full;
+}
+function band_index(i64 top, i64 ldd, i64 i, i64 j) -> i64 { return (top - (j - i)) * ldd + i; }
+// Random entries; `dominant` makes the diagonal outweigh its row (no pivoting needed, well
+// conditioned); `swap_every` makes each column's first subdiagonal the largest, so every step
+// swaps.
+function Band(Rng* g, i64 n, i64 kl, i64 ku, bool dominant, bool swap_every) -> Band {
+    Band b;
+    b.n = n;
+    b.kl = kl;
+    b.ku = ku;
+    b.ldd = n + 3;
+    const i64 rows = 2 * kl + ku + 1;
+    for 0..rows * b.ldd : k { push(b.ab, nan_value()); }
+    b.full = Dense(n, kl, ku);
+    for 0..n : i {
+        const i64 lo = i - kl > 0 ? i - kl : 0;
+        const i64 hi = i + ku < n - 1 ? i + ku : n - 1;
+        for lo..hi + 1 : j {
+            double v = uniform(g);
+            if (dominant && i == j) { v = v + 2.0 * double(kl + ku + 1); }
+            if (swap_every && i == j + 1) { v = 10.0 + next_double(g); }
+            b.ab[band_index(kl + ku, b.ldd, i, j)] = v;
+            b.full.a[i * n + j] = v;
+        }
+    }
+    return b;
+}
+// The band from diagonal ku down, as gbmv reads it (top = ku).
+function gb_view(const Band* b) -> const double* { return &b.ab[b.kl * b.ldd]; }
+
+// x solved from A x = b by naive partial pivoting (the first largest entry), on copies. Only
+// the band can be nonzero: rows j .. j + kl below a pivot, U reaching kl + ku past it.
+function dense_solve(const Dense* m, const double* rhs) -> double[] {
+    const i64 n = m.n;
+    double[] a;
+    double[] x;
+    for 0..n * n : k { push(a, m.a[k]); }
+    for 0..n : i { push(x, rhs[i]); }
+    for 0..n : j {
+        const i64 rows = j + m.kl + 1 < n ? j + m.kl + 1 : n;
+        const i64 cols = j + m.kl + m.ku + 1 < n ? j + m.kl + m.ku + 1 : n;
+        i64 p = j;
+        for j + 1..rows : i { if (absd(a[i * n + j]) > absd(a[p * n + j])) { p = i; } }
+        if (p != j) {
+            for j..cols : c {
+                const double t = a[j * n + c];
+                a[j * n + c] = a[p * n + c];
+                a[p * n + c] = t;
+            }
+            const double t = x[j];
+            x[j] = x[p];
+            x[p] = t;
+        }
+        for j + 1..rows : i {
+            const double f = a[i * n + j] / a[j * n + j];
+            for j..cols : c { a[i * n + c] = a[i * n + c] - f * a[j * n + c]; }
+            x[i] = x[i] - f * x[j];
+        }
+    }
+    for 0..n : q {
+        const i64 i = n - 1 - q;
+        double s = x[i];
+        for i + 1..(i + m.kl + m.ku + 1 < n ? i + m.kl + m.ku + 1 : n) : c { s = s - a[i * n + c] * x[c]; }
+        x[i] = s / a[i * n + i];
+    }
+    return x;
+}
+
+// LAPACK's ratio for column c of an n x nrhs X against B (both `rs` / `cs` strided), op(A) A
+// or A^T: ||b - op(A) x||_1 / (||A||_1 ||x||_1 n eps).
+function ratio(const Dense* m, bool trans, const double* x, const double* b, i64 rs, i64 cs, i64 c, double eps) -> double {
+    const i64 n = m.n;
+    double anorm = 0.0;
+    i64 lo = 0;
+    i64 hi = 0;
+    for 0..n : j {
+        double s = 0.0;
+        band_cols(m, !trans, j, &lo, &hi);   // column j of op(A)
+        for lo..hi : i { s += absd(trans ? dget(m, j, i) : dget(m, i, j)); }
+        if (s > anorm) { anorm = s; }
+    }
+    double rnorm = 0.0;
+    double xnorm = 0.0;
+    for 0..n : i {
+        double s = b[i * rs + c * cs];
+        band_cols(m, trans, i, &lo, &hi);
+        for lo..hi : j { s -= (trans ? dget(m, j, i) : dget(m, i, j)) * x[j * rs + c * cs]; }
+        rnorm += absd(s);
+        xnorm += absd(x[i * rs + c * cs]);
+    }
+    if (anorm == 0.0 || xnorm == 0.0) { return rnorm == 0.0 ? 0.0 : 1e300; }
+    return rnorm / (anorm * xnorm * double(n) * eps);
+}
+
+// An n x nrhs right-hand side of random entries in `layout`, ldb padded by 2.
+struct Rhs {
+    Layout layout;
+    i64 n;
+    i64 nrhs;
+    i64 ldb;
+    i64 rs;
+    i64 cs;
+    double[] b;
+}
+function Rhs(Rng* g, Layout layout, i64 n, i64 nrhs) -> Rhs {
+    Rhs r;
+    r.layout = layout;
+    r.n = n;
+    r.nrhs = nrhs;
+    r.ldb = (layout == Layout::ColMajor ? n : nrhs) + 2;
+    r.rs = layout == Layout::ColMajor ? 1 : r.ldb;
+    r.cs = layout == Layout::ColMajor ? r.ldb : 1;
+    const i64 rows = layout == Layout::ColMajor ? nrhs : n;
+    for 0..rows * r.ldb : k { push(r.b, uniform(g)); }
+    return r;
+}
+function copy_of(double[] const v) -> double[] {
+    double[] c;
+    for v : each { push(c, each); }
+    return c;
+}
+
+// Every column's ratio below the threshold, and (dense_check) the first column within tol of
+// the dense solve.
+function solve_ok(const string what, const Dense* m, bool trans, const Rhs* r, const double* x,
+                  const BlasResult res, bool dense_check, double tol) -> int {
+    int f = 0;
+    f += ok(`{what} ok`, res.tag == BlasResult::ok);
+    double worst = 0.0;
+    for 0..r.nrhs : c {
+        const double q = ratio(m, trans, x, &r.b[0], r.rs, r.cs, c, 1.1102230246251565e-16);
+        if (q > worst) { worst = q; }
+    }
+    f += ok(`{what}: test ratio {worst}`, worst < RATIO_MAX);
+    if (dense_check && !trans && r.nrhs > 0) {
+        double[] col;
+        for 0..r.n : i { push(col, r.b[i * r.rs]); }
+        double[] ref = dense_solve(m, &col[0]);
+        double e = 0.0;
+        double s = 0.0;
+        for 0..r.n : i {
+            e += absd(x[i * r.rs] - ref[i]);
+            s += absd(ref[i]);
+        }
+        f += ok(`{what}: the dense solve to {e / s}`, e <= tol * s);
+    }
+    return f;
+}
+
+// ---- gbtrf / gbtrs / gbsv ---------------------------------------------------------------
+
+function gb_cases(Rng* g) -> int {
+    int f = 0;
+    i64[] ns = [1, 2, 7, 40, 200];
+    i64[] kls = [0, 1, 2, 5];
+    i64[] kus = [0, 1, 3];
+    Layout[] layouts = [Layout::ColMajor, Layout::RowMajor];
+    for ns : n {
+        for kls : kl {
+            for kus : ku {
+                for 0..2 : piv {
+                    if (piv == 1 && kl == 0) { continue; }
+                    Band b = Band(g, n, kl, ku, piv == 0, piv == 1);
+                    const Layout layout = layouts[(n + kl + ku) % 2];
+                    const i64 nrhs = n % 3 + 1;
+                    Rhs r = Rhs(g, layout, n, nrhs);
+                    double[] x = copy_of(r.b);
+                    i64[] ipiv;
+                    for 0..n : i { push(ipiv, -1); }
+                    double[] lu = copy_of(b.ab);
+                    const string what = `gbsv n {n} kl {kl} ku {ku}{piv == 1 ? " swap every step" : ""}`;
+                    BlasResult res = dgbsv(layout, n, kl, ku, nrhs, &lu[0], b.ldd, &ipiv[0], &x[0], r.ldb);
+                    f += solve_ok(what, &b.full, false, &r, &x[0], res, true, 1e-10);
+                    // kl = 1: row j + 1 is untouched before step j, so its 10 + u always wins. (Wider,
+                    // an earlier step's update can shrink it.)
+                    if (piv == 1 && kl == 1 && n > 1) {
+                        bool all = true;
+                        for 0..n - 1 : j { all = all && ipiv[j] == j + 1; }
+                        f += ok(`{what}: every step swapped`, all);
+                    }
+                    // the transposed solve on the same factors
+                    double[] xt = copy_of(r.b);
+                    BlasResult rt = dgbtrs(layout, Transpose::Trans, n, kl, ku, nrhs, &lu[0], b.ldd, &ipiv[0], &xt[0],
+                                           r.ldb);
+                    f += solve_ok(`{what} trans`, &b.full, true, &r, &xt[0], rt, false, 0.0);
+                }
+            }
+        }
+    }
+    // Singular: column 3 (0-based 2) of a tridiagonal band all zero -- singular(3), U(3, 3) == 0.
+    Band s = Band(g, 6, 1, 1, true, false);
+    for 0..6 : i {
+        if (i >= 1 && i <= 3) {
+            s.ab[band_index(2, s.ldd, i, 2)] = 0.0;
+            s.full.a[i * 6 + 2] = 0.0;
+        }
+    }
+    i64[] sp;
+    for 0..6 : i { push(sp, 0); }
+    BlasResult sr = dgbtrf(6, 1, 1, &s.ab[0], s.ldd, &sp[0]);
+    f += ok("gbtrf singular: singular(3)",
+            sr.tag == BlasResult::error && sr.error.tag == SolveError::singular && sr.error.singular == 3);
+    return f;
+}
+
+// ---- gbmv / sbmv -------------------------------------------------------------------------
+
+// y0 copied, then y = alpha op(A) x + beta y by the dense product, at x / y strides.
+function dense_gbmv(const Dense* m, bool trans, double alpha, const double* x, i64 incx, double beta, double* y,
+                    i64 incy) -> void {
+    const i64 n = m.n;
+    const i64 x0 = incx > 0 ? 0 : (1 - n) * incx;
+    const i64 y0 = incy > 0 ? 0 : (1 - n) * incy;
+    double[] t;
+    i64 lo = 0;
+    i64 hi = 0;
+    for 0..n : i {
+        double s = 0.0;
+        band_cols(m, trans, i, &lo, &hi);
+        for lo..hi : j { s += (trans ? dget(m, j, i) : dget(m, i, j)) * x[x0 + j * incx]; }
+        push(t, s);
+    }
+    for 0..n : i {
+        const double old = beta == 0.0 ? 0.0 : beta * y[y0 + i * incy];
+        y[y0 + i * incy] = alpha * t[i] + old;
+    }
+}
+
+function close_vec(i64 n, const double* a, const double* b, i64 inc, double tol) -> bool {
+    const i64 span = 1 + (n - 1) * (inc < 0 ? 0 - inc : inc);
+    for 0..span : k {
+        if (!(absd(a[k] - b[k]) <= tol * (1.0 + absd(b[k])))) { return false; }
+    }
+    return true;
+}
+
+function product_cases(Rng* g) -> int {
+    int f = 0;
+    i64[] ns = [1, 5, 33, 1500, 2100];   // past one 1024-row block, and two
+    i64[] incs = [1, 2, -3];
+    for ns : n {
+        for 0..3 : shape {
+            const i64 kl = shape == 0 ? 0 : (shape == 1 ? 1 : 4);
+            const i64 ku = shape == 0 ? 2 : (shape == 1 ? 1 : 0);
+            Band b = Band(g, n, kl, ku, false, false);
+            for 0..2 : tr {
+                const bool trans = tr == 1;
+                for incs : incx {
+                    const i64 incy = incx == 2 ? -1 : 1;
+                    const i64 sx = 1 + (n - 1) * (incx < 0 ? 0 - incx : incx);
+                    const i64 sy = 1 + (n - 1) * (incy < 0 ? 0 - incy : incy);
+                    double[] x;
+                    double[] y;
+                    for 0..sx : k { push(x, uniform(g)); }
+                    for 0..sy : k { push(y, uniform(g)); }
+                    double[] yr = copy_of(y);
+                    BlasResult res = dgbmv(trans ? Transpose::Trans : Transpose::NoTrans, n, kl, ku, 0.75, gb_view(&b), b.ldd,
+                                           &x[0], incx, -0.5, &y[0], incy);
+                    dense_gbmv(&b.full, trans, 0.75, &x[0], incx, -0.5, &yr[0], incy);
+                    f += ok(`gbmv n {n} kl {kl} ku {ku} {trans ? "T" : "N"} incx {incx} incy {incy}`,
+                            res.tag == BlasResult::ok && close_vec(n, &y[0], &yr[0], incy, 1e-13));
+                }
+            }
+        }
+    }
+    // beta = 0 writes y without reading it: a NaN there does not survive.
+    Band b = Band(g, 9, 1, 2, false, false);
+    double[] x;
+    double[] y;
+    double[] yr;
+    for 0..9 : k { push(x, uniform(g)); push(y, nan_value()); push(yr, 0.0); }
+    BlasResult r0 = dgbmv(Transpose::NoTrans, 9, 1, 2, 1.0, gb_view(&b), b.ldd, &x[0], 1, 0.0, &y[0], 1);
+    dense_gbmv(&b.full, false, 1.0, &x[0], 1, 0.0, &yr[0], 1);
+    f += ok("gbmv beta 0: a NaN y does not survive", r0.tag == BlasResult::ok && close_vec(9, &y[0], &yr[0], 1, 1e-14));
+    // sbmv: the same symmetric matrix from either triangle.
+    i64[] sns = [1, 6, 1100];
+    i64[] kds = [0, 1, 3];
+    for sns : n {
+        for kds : kd {
+            Dense m = Dense(n, *kd, *kd);
+            const i64 ldd = n + 1;
+            double[] up;
+            double[] lo;
+            for 0..(kd + 1) * ldd : k { push(up, nan_value()); push(lo, nan_value()); }
+            for 0..n : i {
+                for i..(i + kd < n - 1 ? i + kd : n - 1) + 1 : j {
+                    const double v = uniform(g);
+                    m.a[i * n + j] = v;
+                    m.a[j * n + i] = v;
+                    up[band_index(kd, ldd, i, j)] = v;
+                    lo[band_index(0, ldd, j, i)] = v;
+                }
+            }
+            double[] x2;
+            double[] y0;
+            for 0..n : k { push(x2, uniform(g)); push(y0, uniform(g)); }
+            double[] yr2 = copy_of(y0);
+            dense_gbmv(&m, false, 1.25, &x2[0], 1, 2.0, &yr2[0], 1);
+            for 0..2 : which {
+                double[] yy = copy_of(y0);
+                const bool upper = which == 0;
+                BlasResult rs = dsbmv(upper ? Uplo::Upper : Uplo::Lower, n, kd, 1.25, upper ? &up[0] : &lo[0], ldd, &x2[0], 1,
+                                      2.0, &yy[0], 1);
+                f += ok(`sbmv n {n} kd {kd} {upper ? "upper" : "lower"}`,
+                        rs.tag == BlasResult::ok && close_vec(n, &yy[0], &yr2[0], 1, 1e-13));
+            }
+        }
+    }
+    return f;
+}
+
+// ---- tridiagonal ---------------------------------------------------------------------------
+
+function tri_dense(i64 n, const double* dl, const double* d, const double* du) -> Dense {
+    Dense m = Dense(n, 1, 1);
+    for 0..n : i {
+        m.a[i * n + i] = d[i];
+        if (i + 1 < n) {
+            m.a[(i + 1) * n + i] = dl[i];
+            m.a[i * n + i + 1] = du[i];
+        }
+    }
+    return m;
+}
+
+function gtsv_cases(Rng* g) -> int {
+    int f = 0;
+    i64[] ns = [1, 2, 3, 10, 500];
+    for ns : n {
+        for 0..3 : kind {
+            // 0 random; 1 swaps (|dl| > |d|): the sub- and superdiagonal both near 2, the diagonal
+            // near 0.1 -- a large subdiagonal alone makes A^-1 grow like |dl / d|^n, and x
+            // overflow; 2 diagonally dominant (no swaps)
+            double[] dl;
+            double[] d;
+            double[] du;
+            for 0..n : i {
+                push(d, kind == 2 ? 4.0 + uniform(g) : (kind == 1 ? 0.1 * uniform(g) : uniform(g)));
+                if (i + 1 < n) {
+                    push(dl, kind == 1 ? 2.0 + next_double(g) : uniform(g));
+                    push(du, kind == 1 ? 2.0 + next_double(g) : uniform(g));
+                }
+            }
+            if (n == 1) { push(dl, 0.0); push(du, 0.0); }
+            Dense m = tri_dense(n, &dl[0], &d[0], &du[0]);
+            const Layout layout = kind == 1 ? Layout::RowMajor : Layout::ColMajor;
+            Rhs r = Rhs(g, layout, n, kind + 1);
+            double[] x = copy_of(r.b);
+            BlasResult res = dgtsv(layout, n, kind + 1, &dl[0], &d[0], &du[0], &x[0], r.ldb);
+            f += solve_ok(`gtsv n {n} kind {kind}`, &m, false, &r, &x[0], res, true, 1e-9);
+        }
+    }
+    // Singular: d and dl both zero at step 3 -> singular(3).
+    double[] sdl = [1.0, 1.0, 0.0, 1.0];
+    double[] sd = [3.0, 3.0, 0.0, 3.0, 3.0];
+    double[] sdu = [1.0, 1.0, 1.0, 1.0];
+    double[] sb = [1.0, 1.0, 1.0, 1.0, 1.0];
+    // after two steps d[2] = 0 - dl[1] du[1] / d[1] ... set so the third pivot is exactly zero:
+    // with dl[1] = 0 the elimination leaves d[2] as given.
+    sdl[1] = 0.0;
+    BlasResult sr = dgtsv(Layout::ColMajor, 5, 1, &sdl[0], &sd[0], &sdu[0], &sb[0], 5);
+    f += ok("gtsv singular: singular(3)",
+            sr.tag == BlasResult::error && sr.error.tag == SolveError::singular && sr.error.singular == 3);
+    return f;
+}
+
+// An SPD tridiagonal: d_i in [2, 3), e_i in [-1, 1).
+struct Spd {
+    i64 n;
+    double[] d;
+    double[] e;
+}
+function Spd(Rng* g, i64 n) -> Spd {
+    Spd s;
+    s.n = n;
+    for 0..n : i {
+        push(s.d, 2.0 + next_double(g));
+        if (i + 1 < n) { push(s.e, uniform(g)); }
+    }
+    if (n <= 1) { push(s.e, 0.0); }
+    return s;
+}
+
+function ptsv_cases(Rng* g) -> int {
+    int f = 0;
+    i64[] ns = [1, 2, 9, 1000];
+    for ns : n {
+        Spd s = Spd(g, n);
+        Dense m = tri_dense(n, &s.e[0], &s.d[0], &s.e[0]);
+        for 0..2 : li {
+            const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+            Rhs r = Rhs(g, layout, n, 2);
+            double[] x = copy_of(r.b);
+            double[] d = copy_of(s.d);
+            double[] e = copy_of(s.e);
+            BlasResult res = dptsv(layout, n, 2, &d[0], &e[0], &x[0], r.ldb);
+            f += solve_ok(`ptsv n {n} {li == 0 ? "col" : "row"}`, &m, false, &r, &x[0], res, true, 1e-12);
+        }
+    }
+    // Not positive definite at 4: D(4) <= 0.
+    Spd bad = Spd(g, 6);
+    bad.d[3] = -1.0;
+    double<6> bb;
+    BlasResult br = dptsv(Layout::ColMajor, 6, 1, &bad.d[0], &bad.e[0], &bb[0], 6);
+    f += ok("ptsv not positive definite at 4",
+            br.tag == BlasResult::error && br.error.tag == SolveError::not_positive_definite &&
+                br.error.not_positive_definite == 4);
+    // The batch: each system exactly ptsv's bits, one system failing at pivot 2 -- 37 systems of
+    // 50, and 21 long ones of 2048 (the vector loop's main part and a tail of five).
+    f += batch_case(g, 50, 37, 4);
+    f += batch_case(g, 2048, 21, 17);
+    return f;
+}
+
+// m systems of n in one dptsv_batch, system `bad` (0-based) not positive definite at pivot 2.
+function batch_case(Rng* g, i64 n, i64 msys, i64 bad) -> int {
+    int f = 0;
+    const string what = `ptsv_batch {msys} x {n}`;
+    double[] bd;
+    double[] be;
+    double[] bx;
+    for 0..n * msys : k { push(bd, 0.0); push(be, 0.0); push(bx, 0.0); }
+    Spd[] sys;
+    double[][] rhs;
+    for 0..msys : s {
+        Spd one = Spd(g, n);
+        if (s == bad) { one.d[1] = -2.0; }
+        double[] b1;
+        for 0..n : i {
+            push(b1, uniform(g));
+            bd[i * msys + s] = one.d[i];
+            be[i * msys + s] = i + 1 < n ? one.e[i] : 0.0;
+            bx[i * msys + s] = b1[i];
+        }
+        push(sys, one);
+        push(rhs, b1);
+    }
+    i64[] info;
+    for 0..msys : s { push(info, -7); }
+    BlasResult rb = dptsv_batch(n, msys, &bd[0], &be[0], &bx[0], &info[0]);
+    f += ok(`{what}: not_positive_definite({bad + 1}), the failing system's`,
+            rb.tag == BlasResult::error && rb.error.tag == SolveError::not_positive_definite &&
+                rb.error.not_positive_definite == int(bad + 1));
+    bool same = true;
+    bool infos = true;
+    for 0..msys : s {
+        double[] d = copy_of(sys[s].d);
+        double[] e = copy_of(sys[s].e);
+        double[] x = copy_of(rhs[s]);
+        BlasResult r1 = dptsv(Layout::ColMajor, n, 1, &d[0], &e[0], &x[0], n);
+        if (s == bad) {
+            infos = infos && info[s] == 2 && r1.tag == BlasResult::error;
+            continue;
+        }
+        infos = infos && info[s] == 0 && r1.tag == BlasResult::ok;
+        for 0..n : i { same = same && bit_cast<u64>(bx[i * msys + s]) == bit_cast<u64>(x[i]); }
+    }
+    f += ok(`{what}: every system that factors has ptsv's bits`, same);
+    f += ok(`{what}: info per system`, infos);
+    return f;
+}
+
+// ---- pbtrf / pbtrs / pbsv ------------------------------------------------------------------
+
+function pb_cases(Rng* g) -> int {
+    int f = 0;
+    i64[] ns = [1, 4, 30, 300];
+    i64[] kds = [0, 1, 2, 6];
+    for ns : n {
+        for kds : kd {
+            // SPD by diagonal dominance: off-diagonals in [-1, 1), the diagonal 2 kd + 1 + [0, 1).
+            Dense m = Dense(n, *kd, *kd);
+            const i64 ldd = n + 2;
+            double[] up;
+            double[] lo;
+            for 0..(kd + 1) * ldd : k { push(up, nan_value()); push(lo, nan_value()); }
+            for 0..n : i {
+                for i..(i + kd < n - 1 ? i + kd : n - 1) + 1 : j {
+                    const double v = i == j ? 2.0 * double(*kd) + 1.0 + next_double(g) : uniform(g);
+                    m.a[i * n + j] = v;
+                    m.a[j * n + i] = v;
+                    up[band_index(kd, ldd, i, j)] = v;
+                    lo[band_index(0, ldd, j, i)] = v;
+                }
+            }
+            for 0..2 : which {
+                const bool upper = which == 0;
+                const Layout layout = upper ? Layout::ColMajor : Layout::RowMajor;
+                Rhs r = Rhs(g, layout, n, 2);
+                double[] x = copy_of(r.b);
+                double[] ab = upper ? copy_of(up) : copy_of(lo);
+                BlasResult res = dpbsv(layout, upper ? Uplo::Upper : Uplo::Lower, n, kd, 2, &ab[0], ldd, &x[0], r.ldb);
+                f += solve_ok(`pbsv n {n} kd {kd} {upper ? "upper" : "lower"}`, &m, false, &r, &x[0], res, true, 1e-11);
+            }
+        }
+    }
+    // Not positive definite: the leading minor of order 3 of [2 1 . .; 1 2 2 .; . 2 1 .; ...].
+    const i64 ldd = 5;
+    double[] ab;
+    for 0..2 * ldd : k { push(ab, 0.0); }
+    double<5> dg = [2.0, 2.0, 1.0, 2.0, 2.0];
+    double<4> of = [1.0, 2.0, 0.0, 0.0];
+    for 0..5 : i { ab[band_index(1, ldd, i, i)] = dg[i]; }
+    for 0..4 : i { ab[band_index(1, ldd, i, i + 1)] = of[i]; }
+    BlasResult nr = dpbtrf(Uplo::Upper, 5, 1, &ab[0], ldd);
+    f += ok("pbtrf not positive definite at 3",
+            nr.tag == BlasResult::error && nr.error.tag == SolveError::not_positive_definite &&
+                nr.error.not_positive_definite == 3);
+    return f;
+}
+
+// ---- f32 -----------------------------------------------------------------------------------
+
+function f32_cases(Rng* g) -> int {
+    int f = 0;
+    const i64 n = 64;
+    // gbsv in float on a dominant band, against the f64 solve of the same rounded data.
+    Band b = Band(g, n, 2, 3, true, false);
+    float[] lu;
+    double[] lud;
+    for 0..len(b.ab) : k {
+        push(lu, float(b.ab[k]));
+        push(lud, double(float(b.ab[k])));
+    }
+    float[] xf;
+    double[] xd;
+    for 0..n : i {
+        const float v = float(uniform(g));
+        push(xf, v);
+        push(xd, double(v));
+    }
+    i64[] pf;
+    i64[] pd;
+    for 0..n : i { push(pf, 0); push(pd, 0); }
+    BlasResult rf = sgbsv(Layout::ColMajor, n, 2, 3, 1, &lu[0], b.ldd, &pf[0], &xf[0], n);
+    BlasResult rd = dgbsv(Layout::ColMajor, n, 2, 3, 1, &lud[0], b.ldd, &pd[0], &xd[0], n);
+    double e = 0.0;
+    double s = 0.0;
+    for 0..n : i { e += absd(double(xf[i]) - xd[i]); s += absd(xd[i]); }
+    f += ok(`sgbsv against dgbsv to {e / s}`, rf.tag == BlasResult::ok && rd.tag == BlasResult::ok && e <= 1e-5 * s);
+    // sptsv and sptsv_batch: the batch's lanes give sptsv's bits.
+    const i64 msys = 9;
+    float[] bd;
+    float[] be;
+    float[] bx;
+    float[] d1;
+    float[] e1;
+    float[] x1;
+    for 0..n : i {
+        for 0..msys : sy {
+            push(bd, float(2.0 + next_double(g)));
+            push(be, float(uniform(g)));
+            push(bx, float(uniform(g)));
+        }
+    }
+    for 0..n : i { push(d1, bd[i * msys + 3]); push(e1, be[i * msys + 3]); push(x1, bx[i * msys + 3]); }
+    i64[] info;
+    for 0..msys : sy { push(info, 0); }
+    BlasResult r1 = sptsv(Layout::ColMajor, n, 1, &d1[0], &e1[0], &x1[0], n);
+    BlasResult rb = sptsv_batch(n, msys, &bd[0], &be[0], &bx[0], &info[0]);
+    bool same = r1.tag == BlasResult::ok && rb.tag == BlasResult::ok;
+    for 0..n : i { same = same && bit_cast<u32>(bx[i * msys + 3]) == bit_cast<u32>(x1[i]); }
+    f += ok("sptsv_batch lane 3: sptsv's bits", same);
+    return f;
+}
+
+// ---- argument positions --------------------------------------------------------------------
+
+function position_cases() -> int {
+    int f = 0;
+    double<16> a;
+    double<4> x;
+    double<4> y;
+    i64<4> ip;
+    const Layout col = Layout::ColMajor;
+    const Transpose nt = Transpose::NoTrans;
+    f += eq_i("gbmv n", position_of(dgbmv(nt, -1, 0, 0, 1.0, &a[0], 1, &x[0], 1, 0.0, &y[0], 1)), 2);
+    f += eq_i("gbmv kl", position_of(dgbmv(nt, 2, -1, 0, 1.0, &a[0], 2, &x[0], 1, 0.0, &y[0], 1)), 3);
+    f += eq_i("gbmv ku", position_of(dgbmv(nt, 2, 0, -1, 1.0, &a[0], 2, &x[0], 1, 0.0, &y[0], 1)), 4);
+    f += eq_i("gbmv ldd", position_of(dgbmv(nt, 3, 0, 0, 1.0, &a[0], 2, &x[0], 1, 0.0, &y[0], 1)), 7);
+    f += eq_i("gbmv incx", position_of(dgbmv(nt, 2, 0, 0, 1.0, &a[0], 2, &x[0], 0, 0.0, &y[0], 1)), 9);
+    f += eq_i("gbmv incy", position_of(dgbmv(nt, 2, 0, 0, 1.0, &a[0], 2, &x[0], 1, 0.0, &y[0], 0)), 12);
+    f += eq_i("sbmv kd", position_of(dsbmv(Uplo::Upper, 2, -1, 1.0, &a[0], 2, &x[0], 1, 0.0, &y[0], 1)), 3);
+    f += eq_i("sbmv ldd", position_of(dsbmv(Uplo::Upper, 3, 0, 1.0, &a[0], 2, &x[0], 1, 0.0, &y[0], 1)), 6);
+    f += eq_i("gtsv n", position_of(dgtsv(col, -1, 1, &a[0], &x[0], &y[0], &a[4], 1)), 2);
+    f += eq_i("gtsv nrhs", position_of(dgtsv(col, 2, -1, &a[0], &x[0], &y[0], &a[4], 2)), 3);
+    f += eq_i("gtsv ldb col", position_of(dgtsv(col, 3, 1, &a[0], &x[0], &y[0], &a[4], 2)), 8);
+    f += eq_i("gtsv ldb row", position_of(dgtsv(Layout::RowMajor, 3, 2, &a[0], &x[0], &y[0], &a[4], 1)), 8);
+    f += eq_i("pttrf n", position_of(dpttrf(-1, &x[0], &y[0])), 1);
+    f += eq_i("pttrs ldb", position_of(dpttrs(col, 3, 1, &x[0], &y[0], &a[0], 2)), 7);
+    f += eq_i("ptsv nrhs", position_of(dptsv(col, 2, -1, &x[0], &y[0], &a[0], 2)), 3);
+    f += eq_i("ptsv_batch m", position_of(dptsv_batch(2, -1, &a[0], &x[0], &y[0], &ip[0])), 2);
+    f += eq_i("gbtrf kl", position_of(dgbtrf(2, -1, 0, &a[0], 2, &ip[0])), 2);
+    f += eq_i("gbtrf ldd", position_of(dgbtrf(3, 0, 0, &a[0], 2, &ip[0])), 5);
+    f += eq_i("gbtrs kl before nrhs", position_of(dgbtrs(col, nt, 2, -1, 0, -1, &a[0], 2, &ip[0], &x[0], 2)), 4);
+    f += eq_i("gbtrs nrhs", position_of(dgbtrs(col, nt, 2, 0, 0, -1, &a[0], 2, &ip[0], &x[0], 2)), 6);
+    f += eq_i("gbtrs ldd", position_of(dgbtrs(col, nt, 3, 0, 0, 1, &a[0], 2, &ip[0], &x[0], 3)), 8);
+    f += eq_i("gbtrs ldb", position_of(dgbtrs(col, nt, 3, 0, 0, 1, &a[0], 3, &ip[0], &x[0], 2)), 11);
+    f += eq_i("gbsv ku", position_of(dgbsv(col, 2, 0, -1, 1, &a[0], 2, &ip[0], &x[0], 2)), 4);
+    f += eq_i("gbsv ldb", position_of(dgbsv(col, 3, 0, 0, 1, &a[0], 3, &ip[0], &x[0], 2)), 10);
+    f += eq_i("pbtrf kd", position_of(dpbtrf(Uplo::Lower, 2, -1, &a[0], 2)), 3);
+    f += eq_i("pbtrs nrhs", position_of(dpbtrs(col, Uplo::Lower, 2, 0, -1, &a[0], 2, &x[0], 2)), 5);
+    f += eq_i("pbsv ldd", position_of(dpbsv(col, Uplo::Upper, 3, 0, 1, &a[0], 2, &x[0], 3)), 7);
+    f += eq_i("pbsv ldb", position_of(dpbsv(col, Uplo::Upper, 3, 0, 1, &a[0], 3, &x[0], 2)), 9);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    Rng g = 1103;
+    fails += gb_cases(&g);
+    fails += product_cases(&g);
+    fails += gtsv_cases(&g);
+    fails += ptsv_cases(&g);
+    fails += pb_cases(&g);
+    fails += f32_cases(&g);
+    fails += position_cases();
+    if (fails == 0) { print("[OK] banded"); }
+    return fails;
+}

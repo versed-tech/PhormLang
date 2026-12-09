@@ -1,0 +1,54 @@
+// Regression: yielding an owning TEMPORARY of 8 bytes or less (`yield mk()` for an
+// int[]). A yield hands ownership to the consumer, and at this size it passes the value,
+// so the coroutine has to give up its own claim first -- for a temporary as for a named
+// local. A temporary still owned by the coroutine is dropped at its scope end, which runs
+// when the coroutine is resumed past the yield, while the consumer still holds the value.
+// Resumed once and abandoned, it looks fine.
+import array;
+import testkit;
+
+function mk(int a, int b) -> int[] {
+    int[] r;
+    push(r, a);
+    push(r, b);
+    return r;
+}
+function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+
+coroutine arrays() -> int[] {
+    yield mk(1, 2);
+    yield mk(3, 4);
+}
+coroutine buffers() -> int[]<1> {
+    yield mk1(1, 2);
+    yield mk1(3, 4);
+}
+
+function main() -> int {
+    int fails = 0;
+    auto c = arrays();
+    auto r1 = resume(c);
+    auto r2 = resume(c);
+    auto r3 = resume(c);
+    fails += eq_i("resumed past the first yield: first value", r1.Value[1], 2);
+    fails += eq_i("  second value", r2.Value[1], 4);
+
+    int s = 0;
+    for arrays() : a { s += a[0] + a[1]; }
+    fails += eq_i("for-each over int[] temporaries", s, 10);
+
+    int b = 0;
+    for buffers() : v { b += total(v); }
+    fails += eq_i("for-each over int[]<1> temporaries", b, 10);
+    return fails;
+}

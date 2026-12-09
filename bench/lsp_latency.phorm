@@ -1,0 +1,213 @@
+// lsp_latency -- how quickly the language server answers an editor, interpreted against compiled
+// just in time: the requests VS Code sends, over the server's stdin and stdout, timed in each
+// configuration, the configurations alternating round by round; the best round of each.
+//
+//   phorm -O2 bench/lsp_latency.phorm [--phorm EXE] [--file F] [--rounds N]
+//
+// Run from the checkout's root with PHORM_MODULES_PATH naming scripts/modules: the server's lsp
+// module and the file's imports are found there. F (default scripts/modules/lsp.phorm, a large
+// real file) is opened, hovered on its first call of `json_arr(`, completed after its first
+// `bundle.`, and its semantic tokens asked for. Each step, in milliseconds:
+//
+//   start     initialize sent, its answer received: the process starts and loads the lsp module
+//   diagnose  didOpen sent, the file's diagnostics received: the file compiled and checked
+//   hover, complete, tokens   the request sent, its answer received
+//
+// The lsp module's compiled form is cached after the first run, so `start` is a warm start.
+
+import std;
+import args;
+import process;
+import lsp_client;
+import json;
+
+const string SERVER_PROGRAM = "import lsp; function main() -> int { return run_stdio(); }";
+const string DOC_URI = "file:///lsp_latency.phorm";
+
+struct Config {
+    string label;
+    string[] flags;   // before -e
+}
+
+// A running server and the bytes read from it that no frame has taken yet.
+struct Server {
+    Process proc;
+    string pending;
+}
+
+function start_server(const string phorm, const Config* c) -> Result<string, Server> {
+    string[] argv = [phorm];
+    for c.flags : f { push(argv, *f); }
+    push(argv, "-e");
+    push(argv, SERVER_PROGRAM);
+    RunOpts opts = RunOpts();
+    opts.stdin_mode = Stdio::Pipe;
+    opts.stdout_mode = Stdio::Pipe;
+    opts.stderr_mode = Stdio::Null;   // the server logs every frame there
+    const ProcResult<Process> p = start(&argv, opts);
+    if (p.tag == ProcResult<Process>::error) { return Result<string, Server>::error(p.error); }
+    Server s;
+    s.proc = p.ok;
+    return Result<string, Server>::ok(s);
+}
+
+function send_to(Server* s, const string body) -> void {
+    string framed = frame(body);
+    must(write(&s.proc, data(framed), len(framed)));
+}
+
+// The next frame's body: what `pending` holds once a whole frame has arrived, reading more as
+// needed. "" at the end of the server's output.
+function next_frame(Server* s) -> string {
+    u8<65536> chunk;
+    while (true) {
+        const size_t header_end = find(s.pending, "\r\n\r\n");
+        if (header_end != NPOS) {
+            int announced = -1;
+            for split(substr(s.pending, 0, header_end), '\n') : line {
+                const int n = header_content_length(trim(line));
+                if (n >= 0) { announced = n; }
+            }
+            if (announced < 0) { panic("the server sent a frame without a Content-Length"); }
+            const size_t body_len = announced;
+            const size_t body_start = header_end + 4;
+            if (len(s.pending) >= body_start + body_len) {
+                const string body = substr(s.pending, body_start, body_len);
+                s.pending = substr(s.pending, body_start + body_len,
+                                   len(s.pending) - body_start - body_len);
+                return body;
+            }
+        }
+        const ProcResult<size_t> got = read_some(&s.proc, Stream::Stdout, begin(chunk), 65536);
+        if (got.tag == ProcResult<size_t>::error || got.ok == 0) { return ""; }
+        append(&s.pending, begin(chunk), got.ok);
+    }
+}
+
+// Reads frames until the answer to request `id` (or, with id < 0, the notification `method`).
+function await_answer(Server* s, int id, const string method) -> void {
+    while (true) {
+        const string body = next_frame(s);
+        if (empty(body)) { panic(`the server ended before answering {id < 0 ? method : to_string(id)}`); }
+        const JsonResult<JsonValue> p = json_parse(body);
+        if (p.tag == JsonResult<JsonValue>::error) { panic(`the server sent unparsable JSON: {p.error}`); }
+        if (id >= 0 && contains(p.ok, "id") && as_int_or(p.ok["id"], -1) == i64(id)) { return; }
+        if (id < 0 && contains(p.ok, "method") && as_string_or(p.ok["method"], "") == method) { return; }
+    }
+}
+
+// The (line, character) of the first occurrence of `text` in `source`, `offset` characters in.
+function position_of(const string source, const string text, size_t offset, int* line, int* character) -> void {
+    const size_t at = find(source, text);
+    if (at == NPOS) { panic(`the file has no "{text}"`); }
+    *line = 0;
+    size_t line_start = 0;
+    for 0..i64(at) : i {
+        if (source[i] == '\n') { *line += 1; line_start = size_t(i) + 1; }
+    }
+    *character = int(at + offset - line_start);
+}
+
+// One session in one configuration: each step's time, in the order of STEPS.
+const string[] STEPS = ["start", "diagnose", "hover", "complete", "tokens"];
+
+function session(const string phorm, const Config* c, const string source) -> double[] {
+    int hover_line = 0;
+    int hover_char = 0;
+    position_of(source, "json_arr(", 1, &hover_line, &hover_char);
+    int dot_line = 0;
+    int dot_char = 0;
+    position_of(source, "bundle.", 7, &dot_line, &dot_char);
+
+    double[] ms;
+    u64 t = timer_start();
+    Server s = must(start_server(phorm, c));
+    send_to(&s,build_initialize());
+    await_answer(&s,1, "");
+    push(ms, timer_elapsed_us(t) / 1000.0);
+
+    t = timer_start();
+    send_to(&s,build_did_open(DOC_URI, source));
+    await_answer(&s,-1, "textDocument/publishDiagnostics");
+    push(ms, timer_elapsed_us(t) / 1000.0);
+
+    t = timer_start();
+    send_to(&s,build_hover(DOC_URI, 2, hover_line, hover_char));
+    await_answer(&s,2, "");
+    push(ms, timer_elapsed_us(t) / 1000.0);
+
+    t = timer_start();
+    send_to(&s,build_completion_msg(DOC_URI, 3, dot_line, dot_char, "."));
+    await_answer(&s,3, "");
+    push(ms, timer_elapsed_us(t) / 1000.0);
+
+    t = timer_start();
+    send_to(&s,build_semantic_tokens(DOC_URI, 4));
+    await_answer(&s,4, "");
+    push(ms, timer_elapsed_us(t) / 1000.0);
+
+    send_to(&s,build_shutdown(5));
+    await_answer(&s,5, "");
+    send_to(&s,build_exit());
+    close_stdin(&s.proc);
+    must(wait(&s.proc));
+    return ms;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("phorm", 'p', "the phorm executable (default: x64/Release/phorm.exe)"));
+    push(specs, str_opt("file", 'f', "the file to open (default: scripts/modules/lsp.phorm)"));
+    push(specs, int_opt("rounds", 'r', "rounds per configuration (default 5)"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("lsp_latency", specs));
+        return 2;
+    }
+    if (get_flag(&parsed.ok, "help")) { print(format_help("lsp_latency", specs)); return 0; }
+    const string phorm = get_str_or(&parsed.ok, "phorm", "x64/Release/phorm.exe");
+    const string file = get_str_or(&parsed.ok, "file", "scripts/modules/lsp.phorm");
+    const int rounds = get_int_or(&parsed.ok, "rounds", 5);
+    const string source = must(read_text(file));
+
+    Config[] configs;
+    Config interp;
+    interp.label = "interpreted";
+    push(interp.flags, "--flag");
+    push(interp.flags, "jit=0");
+    push(configs, interp);
+    Config jit;
+    jit.label = "jit";
+    push(jit.flags, "--flag");
+    push(jit.flags, "jit=1");
+    push(configs, jit);
+
+    double[][] best;   // [config][step]
+    for configs : c {
+        double[] none;
+        for STEPS : st { push(none, -1.0); }
+        push(best, none);
+    }
+    for 0..rounds : r {
+        for 0..i64(len(configs)) : ci {
+            const double[] ms = session(phorm, &configs[ci], source);
+            for 0..i64(len(STEPS)) : si {
+                if (best[ci][si] < 0.0 || ms[si] < best[ci][si]) { best[ci][si] = ms[si]; }
+            }
+            print(`round {r + 1} {configs[ci].label}: {ms[0]} / {ms[1]} / {ms[2]} / {ms[3]} / {ms[4]} ms`);
+        }
+    }
+
+    print(`\n{file}, best of {rounds} rounds, ms:`);
+    string head = "            ";
+    for STEPS : st { head << `{*st}  `; }
+    print(head);
+    for 0..i64(len(configs)) : ci {
+        string row = `{configs[ci].label}: `;
+        for 0..i64(len(STEPS)) : si { row << `{best[ci][si]}  `; }
+        print(row);
+    }
+    return 0;
+}

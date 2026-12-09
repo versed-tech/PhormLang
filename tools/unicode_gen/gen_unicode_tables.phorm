@@ -1,0 +1,90 @@
+// gen_unicode_tables.phorm -- write the Unicode table modules from the vendored UCD.
+//
+//   phorm -O2 --flag jit=1 tools/unicode_gen/gen_unicode_tables.phorm [--check]
+//
+// Runs each area's builder (ucd_build_<area>.phorm) over the UCD text files and writes
+// scripts/modules/unicode_<area>_data.phorm beside unicode_ucd: the tables as constant
+// buffers, which the table module (unicode_<area>) loads. Building them in a `#run` would
+// cost every cold compile of `unicode` ~18 s of interpreted parsing; here it runs once,
+// natively, when the UCD changes. `--check` writes nothing: it builds,
+// renders, and fails if any file on disk differs. check_unicode_tables.phorm checks the
+// other half, that the modules hand programs exactly what was built. The `derived` area is
+// `unicode`'s own derivations (ucd_build_derived), computed from the gc, props, segment and
+// linebreak tables.
+//
+// Imports no table module, so it runs when the generated files are missing or stale.
+
+import std;
+import fs;
+import unicode_ucd;
+import ucd_render;
+import ucd_build_gc;
+import ucd_build_age;
+import ucd_build_props;
+import ucd_build_script;
+import ucd_build_case;
+import ucd_build_norm;
+import ucd_build_segment;
+import ucd_build_linebreak;
+import ucd_build_width;
+import ucd_build_derived;
+
+function _render(string area) -> string {
+    if (area == "gc") { GcTables t = build_gc(); return render_gc(&t); }
+    if (area == "age") { AgeTables t = build_age(); return render_age(&t); }
+    if (area == "props") { BinaryTables t = build_props(); return render_props(&t); }
+    if (area == "script") { ScriptTables t = build_script(); return render_script(&t); }
+    if (area == "case") { CaseTables t = build_case(); return render_case(&t); }
+    if (area == "norm") { NormTables t = build_norm(); return render_norm(&t); }
+    if (area == "segment") { SegmentTables t = build_segment(); return render_segment(&t); }
+    if (area == "linebreak") { LineBreakTables t = build_linebreak(); return render_linebreak(&t); }
+    if (area == "width") { StageTable t = build_width(); return render_width(&t); }
+    if (area == "derived") {
+        GcTables gc = build_gc();
+        BinaryTables props = build_props();
+        SegmentTables seg = build_segment();
+        LineBreakTables lb = build_linebreak();
+        DerivedTables t = build_derived(&gc, &props, &seg, &lb);
+        return render_derived(&t);
+    }
+    panic(`gen_unicode_tables: no builder for area '{area}'`);
+    return "";
+}
+
+function main(int argc, char** argv) -> int {
+    bool check = false;
+    for 1..argc : i {
+        if (string(argv[i]) == "--check") { check = true; }
+        else {
+            print(`gen_unicode_tables: unknown argument '{argv[i]}' (the only option is --check)`);
+            return 2;
+        }
+    }
+    string[] areas = ["gc", "age", "props", "script", "case", "norm", "segment", "linebreak", "width",
+                      "derived"];
+    string dir = ucd_module_dir();
+    int stale = 0;
+    for areas : area {
+        u64 t0 = timer_start();
+        string text = _render(*area);
+        string path = join(dir, `unicode_{*area}_data.phorm`);
+        double ms = timer_elapsed_us(t0) / 1000.0;
+        if (check) {
+            FsResult<string> have = read_text(path);
+            if (have.tag == FsResult<string>::error || have.ok != text) {
+                print(`STALE {path} (regenerate: phorm -O2 --flag jit=1 tools/unicode_gen/gen_unicode_tables.phorm)`);
+                ++stale;
+            } else {
+                print(`ok    {path}  ({to_string(len(text))} bytes, built in {to_string(ms)} ms)`);
+            }
+            continue;
+        }
+        FsResult<bool> w = write_text(path, text);
+        if (w.tag == FsResult<bool>::error) {
+            print(`gen_unicode_tables: cannot write {path}: {w.error}`);
+            return 1;
+        }
+        print(`wrote {path}  ({to_string(len(text))} bytes, built in {to_string(ms)} ms)`);
+    }
+    return stale;
+}

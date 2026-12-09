@@ -1,0 +1,47 @@
+// A charging version's call into ANOTHER module's charging version that suspends must be a
+// guarded suspend point. guardx_mid_mod.gx_mid holds an owned string across a call to
+// guardx_leaf_mod.gx_spin, whose charging version holds preempt checks. gx_mid's charging version
+// is built in guardx_mid_mod's charging build, which holds guardx_leaf_mod's interface, not its
+// charging bodies: read through the callee's (absent) body, the call looked non-suspending and got
+// no `__coro_set_suspend` pair, so an actor preempted inside gx_spin sat at an unguarded suspend
+// point with the string live.
+import string;
+import umap;
+import testkit;
+import test_env;
+import determinism_kit;
+
+// The dump's raw text of function `name` (functions_of normalizes away the `; ...` comment that
+// names a call's target).
+function raw_body(const string dump, const string name) -> string {
+    string banner = `; ===== {name} =====`;
+    size_t start = find(dump, banner, size_t(0));
+    if (start == NPOS) { return ""; }
+    start += len(banner);
+    size_t end = find(dump, "; =====", start);
+    if (end == NPOS) { end = len(dump); }
+    return substr(dump, start, end - start);
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    PhormRun r = dump_of("actor_guard_xmod_prog.phorm",
+                         [string("--flag"), string("force-recompile=1"),
+                          string("--flag"), string("dump-code-imports=1")]);
+    fails += ok("the program compiled", r.ran && r.exitCode == 0);
+    umap<string, string> fns = functions_of(r.out);
+    string body;
+    fails += ok("gx_mid's charging version is in the dump",
+                try_get(fns, string("guardx_mid_mod.gx_mid@int$actor"), &body));
+    fails += ok("it calls gx_spin's charging version",
+                contains(raw_body(r.out, "guardx_mid_mod.gx_mid@int$actor"), string("sig=gx_spin@int$actor")));
+    int guards = 0;
+    size_t at = find(body, "__coro_set_suspend", size_t(0));
+    while (at != NPOS) {
+        ++guards;
+        at = find(body, "__coro_set_suspend", at + size_t(1));
+    }
+    fails += ok(`the call is a guarded suspend point ({guards} __coro_set_suspend references)`, guards >= 2);
+    return fails;
+}

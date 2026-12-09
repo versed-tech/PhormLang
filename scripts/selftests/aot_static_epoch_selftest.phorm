@@ -1,0 +1,66 @@
+// A prebuilt static library under a force-recompile flag. verify=1, force-recompile and the
+// other ForcesRecompile flags treat every pmod built before the process's recompile epoch as
+// stale -- and a static library's pmod is pinned, never recompiled, so without an exemption
+// every program built against a library in a LATER process would be refused. The library is
+// exempt from the epoch; its source-hash check still applies, so an edited library is refused.
+//
+// Separate processes on purpose: the epoch is fixed when a process starts, so a library built in
+// the same process as its program is always newer than it (conphorm's in-process
+// static-library tests cannot see this).
+import array;
+import string;
+import result;
+import fs;
+import process;
+import testkit;
+import test_env;
+
+function main() -> int {
+    int fails = 0;
+    fails += ok("GATE_PHORM_BIN is published by the runner", phorm_bin().len() > 0);
+
+    string dir = scratch_dir("aot_static_epoch");
+    string lib = join(dir, "slmod.phorm");
+    string prog = join(dir, "slmain.phorm");
+    must(write_text(lib, "export function sl_val() -> int { return 7; }\n"));
+    must(write_text(prog, "import slmod;\nfunction main() -> int { return sl_val() - 7; }\n"));
+#if (PLATFORM == "Windows")
+    string archive = join(dir, "slmod.lib");
+    string exe = join(dir, "slmain.exe");
+#else
+    string archive = join(dir, string("libslmod.a"));
+    string exe = join(dir, string("slmain"));
+#endif
+
+    string[] buildLib = ["--aot-static", lib, "-o", archive];
+    PhormRun built = run_phorm(buildLib);
+    fails += eq_i("the library builds", built.exitCode, 0);
+    if (built.exitCode != 0) { print(built.out + built.err); }
+
+    // A LATER process, under verify=1: the library predates its epoch.
+    string[] buildProg = ["--flag", "verify=1", "--aot", prog, "-o", exe];
+    PhormRun linked = run_phorm(buildProg);
+    fails += eq_i("a program builds against it under verify=1", linked.exitCode, 0);
+    fails += ok("not refused for the epoch",
+                !contains(linked.out + linked.err, string("predates the recompile epoch")));
+    if (linked.exitCode != 0) { print(linked.out + linked.err); }
+
+    RunOpts o = RunOpts();
+    o.timeout_ms = 30000;
+    string[] runExe = [exe];
+    ProcResult<ProcessResult> ran = run(&runExe, o);
+    fails += ok("the program runs", ran.tag == Result<string, ProcessResult>::ok);
+    if (ran.tag == Result<string, ProcessResult>::ok) {
+        fails += eq_i("and returns sl_val() - 7", ran.ok.exit_code, 0);
+    }
+
+    // The source-hash check still applies: an edited library is refused, not recompiled.
+    must(write_text(lib, "export function sl_val() -> int { return 8; }\n"));
+    PhormRun stale = run_phorm(buildProg);
+    fails += ok("an edited library is refused", stale.exitCode != 0);
+    fails += ok("for its source, not the epoch",
+                contains(stale.out + stale.err, string("source hash")));
+
+    must(remove_all(dir));
+    return fails;
+}

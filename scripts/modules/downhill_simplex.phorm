@@ -1,0 +1,365 @@
+// downhill_simplex -- minimisation without derivatives by the downhill simplex method (Nelder and
+// Mead, "A simplex method for function minimization", The Computer Journal 7, 1965; Numerical
+// Recipes' "amoeba"): minimise f(x) given f alone, for a function that is noisy, piecewise
+// constant, or has no gradient to give.
+//
+// Written from the method as Lagarias, Reeds, Wright and Wright state it ("Convergence properties
+// of the Nelder-Mead simplex method in low dimensions", SIAM J. Optim. 9, 1998), with their
+// coefficients: reflection 1, expansion 2, contraction 1/2, shrink 1/2. The n + 1 points are kept
+// ordered by f (a new point goes after the points of equal f, so ties keep their age). Each step
+// reflects the worst point through the centroid of the others, r = c + (c - w):
+//   f(r) < f(best)                 try the expansion e = c + 2 (c - w), keep the better of e and r
+//   f(r) < f(second worst)         keep r
+//   f(r) < f(worst)                the outside contraction c + (r - c) / 2, kept if no worse than r
+//   otherwise                      the inside contraction c + (w - c) / 2, kept if better than w
+// and when a contraction is not kept, every point but the best moves halfway to it (a shrink).
+//
+// Bounds: given `lower` and `upper` (each of x's length; both empty for none), every point is
+// clamped into the box, so a minimum on its edge is reached on the edge.
+//
+// Two ways in. `downhill_simplex(value, x, &options)` minimises a closure as quasi_newton does:
+//   value(const double[] x, double* f) -> Result<string, bool>
+// a caller's error coming back unchanged. And the machine it runs on, `Simplex`, asked for the
+// point to evaluate next (`simplex_next`) and told its value (`simplex_take`): for a caller that
+// evaluates many simplices' points together (one expensive run measuring several functions at
+// once) or on its own schedule. The machine's whole state saves and restores exactly
+// (`simplex_json`, `simplex_of_json`), so a long search checkpoints as it goes and resumes where it
+// was stopped (the checkpoint module).
+//
+// Stops, as SimplexReport.stop says: the values' spread over the simplex,
+// 2 |f_worst - f_best| / (|f_worst| + |f_best| + 1e-300), under value_tolerance; the simplex's
+// size, the largest distance of a point from the best in any coordinate, under step_tolerance;
+// or max_evaluations.
+// Deterministic: the points depend on f and the arguments alone.
+import array;
+import result;
+import math;
+import string;
+import optional;
+import json;        // simplex_json, simplex_of_json: a search's checkpoint
+
+export struct SimplexOptions {
+    double step;                // the starting simplex: x, and x moved by `step` along each axis
+    int max_evaluations;
+    double value_tolerance;     // the values' relative spread under this ends it
+    double step_tolerance;      // the simplex's size under this ends it
+    double[] lower;             // the box, each of x's length; both empty for none
+    double[] upper;
+};
+
+export function SimplexOptions() -> SimplexOptions {
+    SimplexOptions o;
+    o.step = 0.1;
+    o.max_evaluations = 2000;
+    o.value_tolerance = 1.0e-10;
+    o.step_tolerance = 1.0e-10;
+    return o;
+}
+
+export enum SimplexStop : u8 { value, step, evaluations };
+
+export struct SimplexReport {
+    int evaluations;
+    double value;               // f at the x returned
+    SimplexStop stop;
+};
+
+// What the simplex is evaluating: its first points, a reflection, an expansion, a contraction
+// (outside or inside), or its points again after a shrink.
+export enum SimplexPhase : u8 { start, reflect, expand, contract_outside, contract_inside, shrink };
+
+export struct Simplex {
+    double[][] pts;             // n + 1 points, ordered by f once begun
+    double[] f;
+    SimplexPhase phase;
+    size_t k;                   // start, shrink: the point being evaluated
+    double[] centroid;          // of all but the worst
+    double[] r;                 // the reflection
+    double fr;
+    double[] trial;             // the point asked for
+    double[] lower;
+    double[] upper;
+    int evaluations;
+};
+
+function clamped(const Simplex* s, double[] x) -> void {
+    if (s.lower.empty()) { return; }
+    for 0..x.len() : j { x[j] = fmin(fmax(x[j], s.lower[j]), s.upper[j]); }
+}
+
+// c + t (y - c), clamped into the box.
+function along(const Simplex* s, const double[] c, const double[] y, double t) -> double[] {
+    double[] out;
+    for 0..c.len() : j { out.push(c[j] + t * (y[j] - c[j])); }
+    clamped(s, out);
+    return out;
+}
+
+// A simplex from `x`: x, and x moved by step[j] along axis j (back the other way when the box's
+// top is closer than the step), each clamped into the box [lower, upper] (both empty for none).
+export function simplex_start(const double[] x, const double[] step, const double[] lower, const double[] upper) -> Simplex {
+    Simplex s;
+    s.lower = lower;
+    s.upper = upper;
+    double[] x0 = x;
+    clamped(&s, x0);
+    s.pts.push(x0);
+    for 0..x.len() : j {
+        double[] y = x0;
+        y[j] = x0[j] + step[j];
+        if (!lower.empty() && y[j] > upper[j]) { y[j] = x0[j] - step[j]; }
+        clamped(&s, y);
+        s.pts.push(y);
+    }
+    resize(s.f, s.pts.len());
+    s.phase = SimplexPhase::start;
+    s.k = 0;
+    return s;
+}
+
+// Point `i` moved to its place by f, after the points of equal f.
+function settle(Simplex* s, size_t i) -> void {
+    size_t at = i;
+    while (at > 0 && s.f[at - 1] > s.f[at]) {
+        const double fv = s.f[at - 1];
+        s.f[at - 1] = s.f[at];
+        s.f[at] = fv;
+        const double[] p = s.pts[at - 1];
+        s.pts[at - 1] = s.pts[at];
+        s.pts[at] = p;
+        --at;
+    }
+}
+
+// The worst point replaced by `p`, its value `v`, kept in order.
+function replace_worst(Simplex* s, const double[] p, double v) -> void {
+    const size_t n = s.pts.len() - 1;
+    s.pts[n] = p;
+    s.f[n] = v;
+    settle(s, n);
+}
+
+function order_all(Simplex* s) -> void {
+    for 1..s.f.len() : i { settle(s, i); }
+}
+
+function reflect(Simplex* s) -> void {
+    const size_t n = s.pts.len() - 1;
+    clear(s.centroid);
+    for 0..s.pts[0].len() : j {
+        double sum = 0.0;
+        for 0..n : i { sum += s.pts[i][j]; }
+        s.centroid.push(sum / double(n));
+    }
+    s.r = along(s, s.centroid, s.pts[n], -1.0);
+    s.trial = s.r;
+    s.phase = SimplexPhase::reflect;
+}
+
+// The point to evaluate next.
+export function simplex_next(const Simplex* s) -> double[] {
+    if (s.phase == SimplexPhase::start) { return s.pts[s.k]; }
+    return s.trial;
+}
+
+// The value `v` of the point simplex_next gave.
+export function simplex_take(Simplex* s, double v) -> void {
+    ++s.evaluations;
+    const size_t n = s.pts.len() - 1;
+    switch (s.phase) {
+    case SimplexPhase::start:
+        s.f[s.k] = v;
+        ++s.k;
+        if (s.k > n) {
+            order_all(s);
+            reflect(s);
+        }
+    case SimplexPhase::reflect:
+        s.fr = v;
+        if (v < s.f[0]) {
+            s.trial = along(s, s.centroid, s.pts[n], -2.0);
+            s.phase = SimplexPhase::expand;
+        } else if (v < s.f[n - 1]) {
+            replace_worst(s, s.r, v);
+            reflect(s);
+        } else if (v < s.f[n]) {
+            s.trial = along(s, s.centroid, s.r, 0.5);
+            s.phase = SimplexPhase::contract_outside;
+        } else {
+            s.trial = along(s, s.centroid, s.pts[n], 0.5);
+            s.phase = SimplexPhase::contract_inside;
+        }
+    case SimplexPhase::expand:
+        if (v < s.fr) {
+            replace_worst(s, s.trial, v);
+        } else {
+            replace_worst(s, s.r, s.fr);
+        }
+        reflect(s);
+    case SimplexPhase::contract_outside, SimplexPhase::contract_inside:
+        const bool kept = s.phase == SimplexPhase::contract_outside ? v <= s.fr : v < s.f[n];
+        if (kept) {
+            replace_worst(s, s.trial, v);
+            reflect(s);
+        } else {
+            for 1..n + 1 : i { s.pts[i] = along(s, s.pts[0], s.pts[i], 0.5); }
+            s.k = 1;
+            s.trial = s.pts[1];
+            s.phase = SimplexPhase::shrink;
+        }
+    case SimplexPhase::shrink:
+        s.f[s.k] = v;
+        ++s.k;
+        if (s.k > n) {
+            order_all(s);
+            reflect(s);
+        } else {
+            s.trial = s.pts[s.k];
+        }
+    }
+}
+
+// The best point evaluated so far, and its value in *f.
+export function simplex_best(const Simplex* s, double* f) -> double[] {
+    const size_t known = s.phase == SimplexPhase::start ? s.k : s.f.len();
+    size_t b = 0;
+    for 0..known : i {
+        if (s.f[i] < s.f[b]) { b = i; }
+    }
+    *f = s.f[b];
+    return s.pts[b];
+}
+
+function phase_name(SimplexPhase p) -> const char* {
+    switch (p) {
+        case SimplexPhase::start: return "start";
+        case SimplexPhase::reflect: return "reflect";
+        case SimplexPhase::expand: return "expand";
+        case SimplexPhase::contract_outside: return "contract_outside";
+        case SimplexPhase::contract_inside: return "contract_inside";
+        case SimplexPhase::shrink: return "shrink";
+    }
+}
+
+function phase_named(const string name) -> Result<string, SimplexPhase> {
+    const SimplexPhase<6> all = [SimplexPhase::start, SimplexPhase::reflect, SimplexPhase::expand,
+                                 SimplexPhase::contract_outside, SimplexPhase::contract_inside, SimplexPhase::shrink];
+    for all : p {
+        if (name == phase_name(*p)) { return Result<string, SimplexPhase>::ok(*p); }
+    }
+    string m;
+    m << "no simplex phase '" << name << "'";
+    return Result<string, SimplexPhase>::error(m);
+}
+
+function points_json(const double[][] pts) -> JsonValue {
+    JsonValue[] out;
+    for pts : p { out.push(json_floats(*p)); }
+    return json_arr(out);
+}
+
+// The simplex's whole state, for a checkpoint (the checkpoint module): simplex_of_json rebuilds
+// it exactly (every double at its shortest exact text), so a
+// search stopped and resumed asks for the very point it would have asked for next.
+export function simplex_json(const Simplex* s) -> JsonValue {
+    JsonObject o;
+    set(o, "pts", points_json(s.pts));
+    set(o, "f", json_floats(s.f));
+    set(o, "phase", json_str(phase_name(s.phase)));
+    set(o, "k", json_int(i64(s.k)));
+    set(o, "centroid", json_floats(s.centroid));
+    set(o, "r", json_floats(s.r));
+    set(o, "fr", json_float(s.fr));
+    set(o, "trial", json_floats(s.trial));
+    set(o, "lower", json_floats(s.lower));
+    set(o, "upper", json_floats(s.upper));
+    set(o, "evaluations", json_int(i64(s.evaluations)));
+    return json_obj(o);
+}
+
+function floats_field(const JsonValue v, const char* name) -> Result<string, Array<double>> {
+    const Optional<double[]> xs = floats_of(v[string(name)]);
+    if (xs.tag != Optional<double[]>::value) {
+        string m;
+        m << "a simplex's " << name << " is not an array of numbers";
+        return Result<string, Array<double>>::error(m);
+    }
+    return Result<string, Array<double>>::ok(xs.value);
+}
+
+export function simplex_of_json(const JsonValue v) -> Result<string, Simplex> {
+    Simplex s;
+    const Optional<JsonValue[]> pts = as_array(v["pts"]);
+    if (pts.tag != Optional<JsonValue[]>::value) { return Result<string, Simplex>::error("a simplex's pts is not an array"); }
+    for pts.value : p {
+        const Optional<double[]> xs = floats_of(*p);
+        if (xs.tag != Optional<double[]>::value) { return Result<string, Simplex>::error("a simplex's point is not an array of numbers"); }
+        s.pts.push(xs.value);
+    }
+    s.f = floats_field(v, "f")!;
+    s.phase = phase_named(as_string_or(v["phase"], ""))!;
+    s.k = size_t(as_int_or(v["k"], 0));
+    s.centroid = floats_field(v, "centroid")!;
+    s.r = floats_field(v, "r")!;
+    s.fr = as_float_or(v["fr"], 0.0);
+    s.trial = floats_field(v, "trial")!;
+    s.lower = floats_field(v, "lower")!;
+    s.upper = floats_field(v, "upper")!;
+    s.evaluations = int(as_int_or(v["evaluations"], 0));
+    if (s.pts.len() < 2 || s.f.len() != s.pts.len() || s.k > s.pts.len()) {
+        return Result<string, Simplex>::error("a simplex's points, values and position disagree");
+    }
+    return Result<string, Simplex>::ok(s);
+}
+
+// Whether the simplex, begun, has closed by the options' tolerances: its stop, or false.
+function converged(const Simplex* s, const SimplexOptions* o, SimplexStop* stop) -> bool {
+    if (s.phase == SimplexPhase::start || s.phase == SimplexPhase::shrink) { return false; }
+    const size_t n = s.pts.len() - 1;
+    const double spread = 2.0 * fabs(s.f[n] - s.f[0]) / (fabs(s.f[n]) + fabs(s.f[0]) + 1.0e-300);
+    if (spread < o.value_tolerance) {
+        *stop = SimplexStop::value;
+        return true;
+    }
+    double size = 0.0;
+    for 1..n + 1 : i {
+        for 0..s.pts[0].len() : j { size = fmax(size, fabs(s.pts[i][j] - s.pts[0][j])); }
+    }
+    if (size < o.step_tolerance) {
+        *stop = SimplexStop::step;
+        return true;
+    }
+    return false;
+}
+
+// Minimises f from x, which holds the minimiser found on return.
+export function<F> downhill_simplex(F value, double[] x, const SimplexOptions* o) -> Result<string, SimplexReport> {
+    if (o.lower.len() != o.upper.len() || (!o.lower.empty() && o.lower.len() != x.len())) {
+        return Result<string, SimplexReport>::error("downhill_simplex: the bounds are not x's length");
+    }
+    double[] steps;
+    for 0..x.len() : _ { steps.push(o.step); }
+    Simplex s = simplex_start(x, steps, o.lower, o.upper);
+    SimplexReport rep;
+    rep.stop = SimplexStop::evaluations;
+    // Declared once: the value closure is handed its address.
+    double f = 0.0;
+    while (rep.evaluations < o.max_evaluations) {
+        const double[] p = simplex_next(&s);
+        value(p, &f)!;
+        // A NaN is no value to order by (an infinity is: the worst).
+        if (f != f) { return Result<string, SimplexReport>::error("downhill_simplex: the function is not a number"); }
+        simplex_take(&s, f);
+        ++rep.evaluations;
+        SimplexStop stop = SimplexStop::evaluations;
+        if (converged(&s, o, &stop)) {
+            rep.stop = stop;
+            break;
+        }
+    }
+    double best_f = 0.0;
+    const double[] at = simplex_best(&s, &best_f);
+    for 0..x.len() : j { x[j] = at[j]; }
+    rep.value = best_f;
+    return Result<string, SimplexReport>::ok(rep);
+}

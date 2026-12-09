@@ -1,0 +1,406 @@
+// Self-test: rng's streams, buffer fills and width-scaled init.
+// The jump words derived from the generator alone (jump_polys), and the jumps against states
+// computed from its matrix power (M^(2^128) and M^(2^192) by squaring); the fills
+// reproducible and statistically sound on 2^20 draws, each bound at 5 sigma of its estimator (fixed
+// seeds, so the outcome is fixed too); the init's bounds and variances.
+//
+// COMPILED ONLY: the statistics are 2^20-element loops, 22-30 s a run interpreted under VERIFY,
+// near the sweep's per-run bound; interpreted they repeat the same arithmetic. rng_selftest (core)
+// covers the module in every config.
+// selftest-configs: jit-O0 jit-O2
+import rng;
+import math;
+import memory;
+import string;
+import testkit;
+
+function state_is(Rng* r, u64 a, u64 b, u64 c, u64 d) -> bool { return r.s0 == a && r.s1 == b && r.s2 == c && r.s3 == d; }
+
+// Berlekamp-Massey over GF(2): the shortest recurrence generating s[0 .. n), c[0] = 1 and
+// s[k] = xor of c[i] s[k - i] over i in 1..L. c has n + 1 slots; returns L.
+function berlekamp_massey(const u8* s, i64 n, u8* c) -> i64 {
+    u8<513> b;
+    u8<513> t;
+    for 0..n + 1 : i {
+        c[i] = 0;
+        b[i] = 0;
+    }
+    c[0] = 1;
+    b[0] = 1;
+    i64 l = 0;
+    i64 m = -1;
+    for 0..n : k {
+        u8 d = s[k];
+        for 1..l + 1 : i { d ^= c[i] & s[k - i]; }
+        if (d != 0) {
+            for 0..n + 1 : i { t[i] = c[i]; }
+            for 0..n + 1 - (k - m) : i { c[i + k - m] ^= b[i]; }
+            if (2 * l <= k) {
+                l = k + 1 - l;
+                m = k;
+                for 0..n + 1 : i { b[i] = t[i]; }
+            }
+        }
+    }
+    return l;
+}
+
+// q = q^2 mod p over GF(2), q of degree below 256, p monic of degree 256 (a coefficient a slot).
+function square_mod(u8* q, const u8* p) -> void {
+    u8<511> w;
+    for 0..511 : i { w[i] = 0; }
+    for 0..256 : i { w[2 * i] = q[i]; }
+    for (i64 k = 510; k >= 256; --k) {
+        if (w[k] != 0) {
+            for 0..i64(257) : j { w[k - 256 + j] ^= p[j]; }
+        }
+    }
+    for 0..256 : i { q[i] = w[i]; }
+}
+
+// x^(2^e) mod p as rng's jump words, bit i of the four the coefficient of x^i.
+function jump_words_of(const u8* p, i64 e, u64* words) -> void {
+    u8<256> q;
+    for 0..256 : i { q[i] = 0; }
+    q[1] = 1;
+    for 0..e : r { square_mod(&q[0], p); }
+    for 0..4 : w {
+        words[w] = 0;
+        for 0..64 : bit { words[w] |= u64(q[64 * w + bit]) << u64(bit); }
+    }
+}
+
+// The jump words derived from the generator alone: s0's low bit over 512 steps is a linear
+// functional of M^k s, so its minimal recurrence has M's characteristic polynomial p when its
+// length is 256, the state's size; then x^(2^128) and x^(2^192) mod p.
+function jump_polys() -> int {
+    int f = 0;
+    Rng r;
+    seed(&r, 12345);
+    u8<512> s;
+    for 0..512 : k {
+        s[k] = u8(r.s0 & 1);
+        r.next();
+    }
+    u8<513> c;
+    const i64 l = berlekamp_massey(&s[0], 512, &c[0]);
+    f += ok("the low bit's recurrence has the state's length, 256", l == 256);
+    u8<257> p;
+    for 0..257 : j { p[j] = c[256 - j]; }
+    u64<4> got;
+    jump_words_of(&p[0], 128, &got[0]);
+    bool same = true;
+    for 0..4 : w { same = same && got[w] == JUMP_POLY[w]; }
+    f += ok("JUMP_POLY is x^(2^128) mod the characteristic polynomial", same);
+    jump_words_of(&p[0], 192, &got[0]);
+    same = true;
+    for 0..4 : w { same = same && got[w] == LONG_JUMP_POLY[w]; }
+    f += ok("LONG_JUMP_POLY is x^(2^192) mod the characteristic polynomial", same);
+    return f;
+}
+
+function jumps() -> int {
+    int f = 0;
+    Rng r;
+    seed(&r, 12345);
+    f += ok("seed 12345's state", state_is(&r, 0x22118258a9d111a0, 0x040d6020823fbd3f, 0xa9fb86aff8ee1b6d,
+                                         0x2b50fa6de868a494));
+    jump(&r);
+    f += ok("jump is M^(2^128)", state_is(&r, 0x74d4bd64b634fa21, 0x9c6282989d56fcc2, 0xb620105d17031edc,
+                                        0x71bea1d7f17c0364));
+    seed(&r, 12345);
+    long_jump(&r);
+    f += ok("long_jump is M^(2^192)", state_is(&r, 0x9d7ce802fe3ddb12, 0xf84f51ddb5f4033e, 0x35257f4aea6acbb5,
+                                             0x855e8dc814621d9b));
+    Rng s;
+    stream(&s, 12345, 1);
+    f += ok("stream(seed, 1) is the seed jumped once", state_is(&s, 0x74d4bd64b634fa21, 0x9c6282989d56fcc2,
+                                                              0xb620105d17031edc, 0x71bea1d7f17c0364));
+    return f;
+}
+
+// Mean, variance, skewness and excess kurtosis of y[0 .. n), in double.
+struct Moments { double mean; double var; double skew; double kurt; }
+function<T> moments(i64 n, const T* y) -> Moments {
+    double s = 0.0;
+    for 0..n : i { s += double(y[i]); }
+    Moments m;
+    m.mean = s / double(n);
+    double m2 = 0.0;
+    double m3 = 0.0;
+    double m4 = 0.0;
+    for 0..n : i {
+        const double d = double(y[i]) - m.mean;
+        m2 += d * d;
+        m3 += d * d * d;
+        m4 += d * d * d * d;
+    }
+    m2 /= double(n);
+    m3 /= double(n);
+    m4 /= double(n);
+    m.var = m2;
+    m.skew = m3 / (m2 * sqrt(m2));
+    m.kurt = m4 / (m2 * m2) - 3.0;
+    return m;
+}
+
+function within(const string what, double got, double want, double sigma) -> int {
+    return ok(`{what}: {got} within 5 sigma ({5.0 * sigma}) of {want}`, fabs(got - want) <= 5.0 * sigma);
+}
+
+// Uniform on [0, 1): in range, mean 1/2, variance 1/12, a 64-bin chi-square below its 5-sigma
+// bound (63 degrees of freedom: mean 63, sd sqrt(126)).
+function<T> uniform_checks(const char* p, i64 n, T* y) -> int {
+    int f = 0;
+    bool inr = true;
+    i64<64> bins;
+    for 0..64 : b { bins[b] = 0; }
+    for 0..n : i {
+        const double v = double(y[i]);
+        if (v < 0.0 || v >= 1.0) { inr = false; }
+        bins[i64(v * 64.0)] += 1;
+    }
+    f += ok(`uniform {p}: every value in [0, 1)`, inr);
+    const Moments m = moments(n, y);
+    const double dn = double(n);
+    f += within(`uniform {p} mean`, m.mean, 0.5, sqrt(1.0 / 12.0 / dn));
+    f += within(`uniform {p} variance`, m.var, 1.0 / 12.0, sqrt(1.0 / 180.0 / dn));
+    double chi = 0.0;
+    const double e = dn / 64.0;
+    for 0..64 : b { chi += (double(bins[b]) - e) * (double(bins[b]) - e) / e; }
+    f += ok(`uniform {p} chi-square over 64 bins: {chi} below 119`, chi < 63.0 + 5.0 * sqrt(126.0));
+    return f;
+}
+
+// Standard normal: mean 0, variance 1, skewness 0, excess kurtosis 0, P(|z| > 3) = 0.0026998.
+function<T> normal_checks(const char* p, i64 n, T* y) -> int {
+    int f = 0;
+    const Moments m = moments(n, y);
+    const double dn = double(n);
+    f += within(`normal {p} mean`, m.mean, 0.0, 1.0 / sqrt(dn));
+    f += within(`normal {p} variance`, m.var, 1.0, sqrt(2.0 / dn));
+    f += within(`normal {p} skewness`, m.skew, 0.0, sqrt(6.0 / dn));
+    f += within(`normal {p} excess kurtosis`, m.kurt, 0.0, sqrt(24.0 / dn));
+    i64 tail = 0;
+    bool finite = true;
+    for 0..n : i {
+        const double v = double(y[i]);
+        if (v != v || v - v != 0.0) { finite = false; }
+        if (fabs(v) > 3.0) { tail += 1; }
+    }
+    const double pt = 0.0026997960632601866;
+    f += ok(`normal {p}: every value finite`, finite);
+    f += within(`normal {p} P(|z| > 3)`, double(tail) / dn, pt, sqrt(pt * (1.0 - pt) / dn));
+    return f;
+}
+
+function fills() -> int {
+    int f = 0;
+    const i64 n = i64(1) << 20;
+    double* y = alloc(size_t(n) * 8);
+    float* yf = alloc(size_t(n) * 4);
+    Rng r;
+    seed(&r, 2026);
+    fill_uniform(&r, n, y);
+    f += uniform_checks("f64", n, y);
+    // Neighbours come from different lanes: their correlation within 5 / sqrt(n) of 0.
+    double c = 0.0;
+    for 0..n - 1 : i { c += (y[i] - 0.5) * (y[i + 1] - 0.5); }
+    f += within("uniform f64 lag-1 correlation (adjacent lanes)", c / double(n - 1) * 12.0, 0.0, 1.0 / sqrt(double(n - 1)));
+    fill_uniform(&r, n, yf);
+    f += uniform_checks("f32", n, yf);
+    fill_normal(&r, n, y);
+    f += normal_checks("f64", n, y);
+    fill_normal(&r, n, yf);
+    f += normal_checks("f32", n, yf);
+    // A mean and sd: z sd + mean.
+    fill_normal(&r, n, y, 3.0, 2.0);
+    const Moments m = moments(n, y);
+    f += within("normal(3, 2) mean", m.mean, 3.0, 2.0 / sqrt(double(n)));
+    f += within("normal(3, 2) variance", m.var, 4.0, 4.0 * sqrt(2.0 / double(n)));
+    free(y);
+    free(yf);
+    return f;
+}
+
+// The same seed, the same bits: an odd n spanning chunks (a pair's half at the end).
+function reproducible() -> int {
+    const i64 n = 777;
+    double* a = alloc(size_t(n) * 8);
+    double* b = alloc(size_t(n) * 8);
+    float* af = alloc(size_t(n) * 4);
+    float* bf = alloc(size_t(n) * 4);
+    Rng r1;
+    Rng r2;
+    seed(&r1, 99);
+    seed(&r2, 99);
+    fill_normal(&r1, n, a);
+    fill_normal(&r2, n, b);
+    fill_uniform(&r1, n, af);
+    fill_uniform(&r2, n, bf);
+    i64 diff = 0;
+    for 0..n : i {
+        if (bit_cast<u64>(a[i]) != bit_cast<u64>(b[i])) { diff += 1; }
+        if (bit_cast<u32>(af[i]) != bit_cast<u32>(bf[i])) { diff += 1; }
+    }
+    free(a);
+    free(b);
+    free(af);
+    free(bf);
+    return eq_i("the same seed fills the same bits (odd n across chunks)", int(diff), 0);
+}
+
+// The lanes a fill from `src` forks, each as an Rng whose next() is that lane's draws.
+function forked_lanes(Rng* src, Rng* lane) -> void {
+    RngLanes M;
+    src.lanes_fork(&M);
+    for 0..RNG_LANES : j {
+        lane[j].s0 = M.s0[j];
+        lane[j].s1 = M.s1[j];
+        lane[j].s2 = M.s2[j];
+        lane[j].s3 = M.s3[j];
+    }
+}
+
+// A fill's contract: value k is lane k % RNG_LANES's draw k / RNG_LANES, the lanes forked from
+// the Rng, which advances 4 * RNG_LANES draws; a shorter fill is a longer one's prefix.
+function lane_contract() -> int {
+    int f = 0;
+    const i64 n = 777;
+    double* y = alloc(size_t(n) * 8);
+    double* z = alloc(size_t(n) * 8);
+    Rng r;
+    seed(&r, 11);
+    Rng qf = r;
+    fill_uniform(&r, n, y);
+    Rng<8> lane;
+    forked_lanes(&qf, &lane[0]);
+    i64 diff = 0;
+    for 0..n : k { if (bit_cast<u64>(y[k]) != bit_cast<u64>(lane[k % RNG_LANES].next_double())) { diff += 1; } }
+    f += eq_i("a uniform fill is the lanes' next_double, interleaved", int(diff), 0);
+    f += ok("a fill advances the Rng by the fork's draws", state_is(&r, qf.s0, qf.s1, qf.s2, qf.s3));
+    Rng a;
+    Rng b;
+    seed(&a, 12);
+    seed(&b, 12);
+    fill_normal(&a, n, y);
+    fill_normal(&b, 301, z);
+    diff = 0;
+    for 0..301 : k { if (bit_cast<u64>(y[k]) != bit_cast<u64>(z[k])) { diff += 1; } }
+    f += eq_i("a normal fill of 301 is the fill of 777's prefix", int(diff), 0);
+    free(y);
+    free(z);
+    return f;
+}
+
+// One-element oracles of the f32 fills: a 32-bit half's float uniform, and Box-Muller in float on
+// one draw (u1 the low half's top 31 bits plus a half, u2 the high half's top 24).
+#noinline function o_u01f(u32 h) -> float { return float(h >> u32(8)) * 5.9604644775390625e-08f; }
+#noinline function o_rhof(u32 h) -> float { return sqrt(-2.0f * log((float(h >> u32(1)) + 0.5f) * 4.656612873077393e-10f)); }
+
+// The f32 contract: two floats a draw, draw j the forked lanes' j % RNG_LANES, its low half first.
+function lane_contract_f32() -> int {
+    int f = 0;
+    const i64 n = 777;
+    float* y = alloc(size_t(n) * 4);
+    float* z = alloc(size_t(n) * 4);
+    Rng r;
+    seed(&r, 21);
+    Rng q = r;
+    fill_uniform(&r, n, y);
+    Rng r2;
+    seed(&r2, 22);
+    Rng q2 = r2;
+    fill_normal(&r2, n, z);
+    i64 du = 0;
+    i64 dn = 0;
+    for 0..2 : which {
+        Rng src = which == 0 ? q : q2;
+        Rng<8> lane;
+        forked_lanes(&src, &lane[0]);
+        for 0..(n + 1) / 2 : j {
+            const u64 d = lane[j % RNG_LANES].next();
+            const u32 lo = u32(d & u64(0xFFFFFFFF));
+            const u32 hi = u32(d >> u64(32));
+            if (which == 0) {
+                if (bit_cast<u32>(y[2 * j]) != bit_cast<u32>(o_u01f(lo))) { du += 1; }
+                if (2 * j + 1 < n && bit_cast<u32>(y[2 * j + 1]) != bit_cast<u32>(o_u01f(hi))) { du += 1; }
+            } else {
+                const float t = 6.2831855f * o_u01f(hi);
+                if (bit_cast<u32>(z[2 * j]) != bit_cast<u32>(fma(o_rhof(lo) * cos(t), 1.0f, 0.0f))) { dn += 1; }
+                if (2 * j + 1 < n && bit_cast<u32>(z[2 * j + 1]) != bit_cast<u32>(fma(o_rhof(lo) * sin(t), 1.0f, 0.0f))) { dn += 1; }
+            }
+        }
+    }
+    f += eq_i("an f32 uniform fill is the lanes' 32-bit halves, two a draw", int(du), 0);
+    f += eq_i("an f32 normal fill is float Box-Muller on one draw a pair", int(dn), 0);
+    // The tail: a u1 of 2^-32 (the low half 0) is the largest radius, sqrt(64 ln 2) = 6.66.
+    f += ok("the f32 normal's largest radius is 6.66 sigma", fabs(double(o_rhof(0)) - 6.6604) < 0.001 &&
+                                                              o_rhof(0xFFFFFFFF) == 0.0f);
+    free(y);
+    free(z);
+    return f;
+}
+
+// Streams 0 and 1 of one seed: their uniforms' correlation within 5 / sqrt(n) of 0.
+function streams() -> int {
+    const i64 n = i64(1) << 16;
+    double* a = alloc(size_t(n) * 8);
+    double* b = alloc(size_t(n) * 8);
+    Rng r0;
+    Rng r1;
+    stream(&r0, 42, 0);
+    stream(&r1, 42, 1);
+    fill_uniform(&r0, n, a);
+    fill_uniform(&r1, n, b);
+    double c = 0.0;
+    for 0..n : i { c += (a[i] - 0.5) * (b[i] - 0.5); }
+    const double rho = c / double(n) * 12.0;
+    free(a);
+    free(b);
+    return within("streams 0 and 1: correlation", rho, 0.0, 1.0 / sqrt(double(n)));
+}
+
+// Width-scaled init: every weight within its bound, the variance the scheme's (a^2 / 3 uniform,
+// sd^2 normal) within 5 sigma.
+function init_checks() -> int {
+    int f = 0;
+    const i64 fi = 300;
+    const i64 fo = 200;
+    const i64 n = fi * fo;
+    double* w = alloc(size_t(n) * 8);
+    float* wf = alloc(size_t(n) * 4);
+    Rng r;
+    seed(&r, 5);
+    glorot_uniform(&r, fi, fo, w);
+    const double a = sqrt(6.0 / 500.0);
+    bool inb = true;
+    for 0..n : i { if (fabs(w[i]) > a) { inb = false; } }
+    f += ok("glorot_uniform within +-sqrt(6 / (fan_in + fan_out))", inb);
+    f += within("glorot_uniform variance", moments(n, w).var, a * a / 3.0, a * a * sqrt(1.0 / 45.0 / double(n)));
+    he_normal(&r, fi, fo, w);
+    f += within("he_normal variance", moments(n, w).var, 2.0 / 300.0, 2.0 / 300.0 * sqrt(2.0 / double(n)));
+    lecun_uniform(&r, fi, fo, wf);
+    const double la = sqrt(3.0 / 300.0);
+    bool lin = true;
+    for 0..n : i { if (fabs(double(wf[i])) > double(float(la))) { lin = false; } }
+    f += ok("lecun_uniform f32 within +-sqrt(3 / fan_in)", lin);
+    glorot_normal(&r, fi, fo, wf);
+    f += within("glorot_normal f32 variance", moments(n, wf).var, 2.0 / 500.0, 2.0 / 500.0 * sqrt(2.0 / double(n)));
+    free(w);
+    free(wf);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += jump_polys();
+    fails += jumps();
+    fails += reproducible();
+    fails += lane_contract();
+    fails += lane_contract_f32();
+    fails += streams();
+    fails += fills();
+    fails += init_checks();
+    return fails;
+}

@@ -1,0 +1,15 @@
+// spawn_imported_actor_selftest's module (not a test itself: no suffix the runner
+// collects). Two actors a program spawns through the import, both finishing on their own.
+import std;
+
+export int g_nullary_ran = 0;
+export int g_param_got = 0;
+
+export actor spawn_imp_nullary() receives int {
+    g_nullary_ran = 1;
+}
+
+export actor spawn_imp_param(int base) receives int {
+    int n = receive();
+    g_param_got = base + n;
+}

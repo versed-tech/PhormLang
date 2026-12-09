@@ -1,0 +1,95 @@
+// Self-test: a tree recursion `v + f(left) + f(right)` whose tail call self-inlining leaves
+// as a call, so tail recursion elimination turns the right spine into a loop while the left
+// call is still expanded (irgen_exprs.cpp treTailSelfCall). Every sum is checked against an
+// iterative walk with an explicit stack. The overlapping shape `f(n-1) + f(n-2)` keeps both
+// calls expanded and is checked as the control.
+import string;
+import testkit;
+
+function tree_sum(int* left, int* right, int* val, int node, int bias) -> i64 {
+    if (node < 0) { return 0; }
+    return i64(val[node] + bias) + tree_sum(left, right, val, left[node], bias) +
+           tree_sum(left, right, val, right[node], bias);
+}
+
+// Fewer parameters (all in registers), and the bias folded into the node value.
+function tree_sum3(int* kids, int* val, int node) -> int {
+    if (node < 0) { return 0; }
+    return val[node] + tree_sum3(kids, val, kids[2 * node]) +
+           tree_sum3(kids, val, kids[2 * node + 1]);
+}
+
+function fib_rec(int n) -> int {
+    if (n < 2) { return n; }
+    return fib_rec(n - 1) + fib_rec(n - 2);
+}
+
+function xs_next(int* x) -> int {
+    x ^= (x << 13);
+    x ^= (x >> 17);
+    x ^= (x << 5);
+    return x & 2147483647;
+}
+
+function walk_sum(int* left, int* right, int* val, int n, int bias) -> i64 {
+    int* stack = alloc(n * 4);
+    int sp = 1;
+    stack[0] = 0;
+    i64 s = 0;
+    while (sp > 0) {
+        --sp;
+        int o = stack[sp];
+        s += i64(val[o] + bias);
+        if (left[o] >= 0) { stack[sp] = left[o]; ++sp; }
+        if (right[o] >= 0) { stack[sp] = right[o]; ++sp; }
+    }
+    free(stack);
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    int n = 3000;
+    int* l = alloc(n * 4);
+    int* r = alloc(n * 4);
+    int* v = alloc(n * 4);
+    int* kids = alloc(n * 8);
+    int x = 173205080;
+    for 0..n : i {
+        v[i] = xs_next(&x) % 1000;
+        l[i] = -1;
+        r[i] = -1;
+    }
+    for 1..n : i {
+        int key = v[i];
+        int cur = 0;
+        bool placed = false;
+        while (!placed) {
+            if (key < v[cur]) {
+                if (l[cur] < 0) { l[cur] = i; placed = true; } else { cur = l[cur]; }
+            } else {
+                if (r[cur] < 0) { r[cur] = i; placed = true; } else { cur = r[cur]; }
+            }
+        }
+    }
+    for 0..n : i { kids[2 * i] = l[i]; kids[2 * i + 1] = r[i]; }
+
+    for 0..4 : b {
+        int bias = int(b) * 3;
+        fails += eq_u64(`tree_sum(bias={bias})`, tree_sum(l, r, v, 0, bias),
+                        walk_sum(l, r, v, n, bias));
+    }
+    fails += eq_u64("tree_sum3", i64(tree_sum3(kids, v, 0)),
+                    walk_sum(l, r, v, n, 0));
+    // A right-only chain: the whole tree is the tail spine.
+    for 0..n : i { l[i] = -1; r[i] = i + 1 < n ? i + 1 : -1; }
+    fails += eq_u64("tree_sum(chain)", tree_sum(l, r, v, 0, 1),
+                    walk_sum(l, r, v, n, 1));
+
+    int a = 0;
+    int c = 1;
+    for 0..25 : unused { int t = a + c; a = c; c = t; }
+    fails += eq_u64("fib_rec(25)", i64(fib_rec(25)), i64(a));
+    free(l); free(r); free(v); free(kids);
+    return fails;
+}

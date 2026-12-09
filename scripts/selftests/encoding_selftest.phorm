@@ -1,0 +1,63 @@
+// Self-test: encoding module (base64 / hex known-answer vectors; the UTF-16 and
+// Latin-1 conversions and wstring, whose UTF-8 and UTF-16 come from unicode_utf8).
+import encoding;
+import string;
+import wstring;
+import testkit;  // shared eq_* / ok assertion helpers
+
+// "a", U+00E9, U+1F600: one, two and four UTF-8 bytes; one, one and two UTF-16 units.
+function _mixed() -> string {
+    string s;
+    append_codepoint(&s, 'a');
+    append_codepoint(&s, 0xE9);
+    append_codepoint(&s, 0x1F600);
+    return s;
+}
+
+// Little-endian UTF-16 bytes from code units.
+function _le(u16[] units) -> string {
+    string out;
+    for units : u {
+        push_back(&out, char(u & 255));
+        push_back(&out, char(u >> 8));
+    }
+    return out;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_s("base64 Man", base64_encode("Man"), "TWFu");
+    fails += eq_s("base64 hello", base64_encode("hello"), "aGVsbG8=");
+    fails += eq_s("base64 empty", base64_encode(""), "");
+    fails += eq_s("hex abc", hex_encode("abc"), "616263");
+
+    string mixed = _mixed();
+    string wide = utf8_to_utf16(mixed);
+    fails += eq_s("UTF-16LE of a, U+00E9, U+1F600", hex_encode(wide), "6100e9003dd800de");
+    EncodingResult<string> back = utf16_to_utf8(wide);
+    fails += ok("and back", back.tag == EncodingResult<string>::ok && back.ok == mixed);
+    u16[] lone;
+    push(lone, 0x41);
+    push(lone, 0xDC00);
+    fails += ok("an unpaired surrogate is an error",
+        utf16_to_utf8(_le(lone)).tag == EncodingResult<string>::error);
+    string bad;
+    push_back(&bad, 'x');
+    push_back(&bad, char(0xFF));
+    fails += eq_s("ill-formed UTF-8 becomes U+FFFD", hex_encode(utf8_to_utf16(bad)), "7800fdff");
+
+    string latin;
+    push_back(&latin, 'c');
+    push_back(&latin, char(0xE9));
+    string latin_utf8 = latin1_to_utf8(latin);
+    fails += eq_s("Latin-1 to UTF-8", hex_encode(latin_utf8), "63c3a9");
+    EncodingResult<string> latin_back = utf8_to_latin1(latin_utf8);
+    fails += ok("and back", latin_back.tag == EncodingResult<string>::ok && latin_back.ok == latin);
+    fails += ok("U+1F600 is out of Latin-1 range",
+        utf8_to_latin1(mixed).tag == EncodingResult<string>::error);
+
+    wstring ws = mixed;
+    fails += eq_z("wstring holds 4 UTF-16 units", len(ws), 4);
+    fails += ok("and converts back", to_string(ws) == mixed);
+    return fails;
+}

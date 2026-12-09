@@ -1,0 +1,683 @@
+import array;
+import string;
+import kernel_macro;   // bench_clobber
+
+// Array layout micro-benchmark. Compares three dynamic-array memory layouts
+// implemented in pure Phorm so the only difference between variants is the
+// metadata placement.
+//
+//   V1 — Thin pointer.   struct { T* ptr; }                (8 B)
+//        Length & capacity live in 16 bytes of shadow data immediately
+//        before *ptr. Matches the current `array.phorm`.
+//
+//   V2 — Hybrid.         struct { T* ptr; size_t length; }  (16 B)
+//        Length is a struct field (cheap read, no shadow indirection).
+//        Capacity stays as 8 bytes of shadow at ptr-8.
+//
+//   V3 — Fat struct.     struct { T* ptr; size_t length;
+//                                  size_t capacity; }      (24 B)
+//        All metadata in the struct, no shadow data — `ptr` points at the
+//        first element directly.
+//
+// Each variant provides the same small API under the same names (alen, apush,
+// apop, areserve, acontains), so every workload is written ONCE, generic over
+// the array type, and the three columns run the same source.
+//
+// HARDENED: every timed region
+// opens with bench_clobber on its input and feeds its result into __sink, which
+// is printed, so no workload is dead code or hoisted out of its timer; each row
+// runs REPS passes over the three variants with the starting variant rotating,
+// so drift within a pass lands on each one equally, and reports the min per
+// variant as a BENCHRESULT line. Run it under bench/ab.phorm for the clock pin,
+// affinity, code-layout salts and the across-process trimmed mean:
+//
+//   phorm bench/ab.phorm --target bench/micro/array_bench.phorm base:
+//
+// A run outside ab.phorm prints the same table from one process, one layout.
+
+// =============================================================================
+// V1 — Thin pointer (shadow length + capacity at negative offsets)
+// =============================================================================
+
+struct<T> ArrayV1 {
+    using element_type = T;
+    T* ptr;  // metadata: capacity @ ptr-16, length @ ptr-8 (both size_t)
+};
+
+const size_t V1_MIN_CAP = 4;
+
+function<T> alen(const ArrayV1<T>* a) -> size_t {
+    if (a.ptr ==@ null) { return 0; }
+    return *size_t*(u8*(a.ptr) -@ 8);
+}
+
+function<T> acap(const ArrayV1<T>* a) -> size_t {
+    if (a.ptr ==@ null) { return 0; }
+    return *size_t*(u8*(a.ptr) -@ 16);
+}
+
+function<T> v1_set_len(ArrayV1<T>* a, size_t n) -> void {
+    *size_t*(u8*(a.ptr) -@ 8) = n;
+}
+
+function<T> agrow(ArrayV1<T>* a, size_t min_cap) -> void {
+    size_t cur = acap(a);
+    if (min_cap <= cur) { return; }
+    size_t new_cap = cur * 2;
+    if (new_cap < min_cap) { new_cap = min_cap; }
+    if (new_cap < V1_MIN_CAP) { new_cap = V1_MIN_CAP; }
+    size_t sz = alen(a);
+    size_t old_bytes = 0;
+    u8* old_block = null;
+    if (a.ptr !=@ null) {
+        old_block =@ u8*(a.ptr) -@ 16;
+        old_bytes = 16 + cur * sizeof<T>();
+    }
+    size_t bytes = 16 + new_cap * sizeof<T>();
+    u8* new_block = realloc(old_block, bytes);
+    if (bytes > old_bytes) { memset(new_block +@ old_bytes, 0, bytes - old_bytes); }
+    *size_t*(new_block) = new_cap;
+    *size_t*(new_block +@ 8) = sz;
+    a.ptr =@ T*(new_block +@ 16);
+}
+
+function<T> ArrayV1() -> ArrayV1<T> {
+    ArrayV1<T> result;
+    size_t bytes = 16 + V1_MIN_CAP * sizeof<T>();
+    u8* block = alloc(bytes);
+    *size_t*(block) = V1_MIN_CAP;
+    *size_t*(block +@ 8) = 0;
+    result.ptr =@ T*(block +@ 16);
+    return result;
+}
+
+function<T> ArrayV1(const ArrayV1<T>* src) -> ArrayV1<T> {
+    ArrayV1<T> result;
+    if (src.ptr ==@ null) { return result; }
+    size_t cap = acap(src);
+    size_t sz = alen(src);
+    u8* block = alloc(16 + cap * sizeof<T>());
+    *size_t*(block) = cap;              // capacity @ +0
+    *size_t*(block +@ 8) = sz;          // length   @ +8
+    result.ptr =@ T*(block +@ 16);
+    #if (has_copy_constructor<T>() || needs_cleanup<T>())
+    for (size_t i = 0; i < sz; ++i) {
+        *(result.ptr +@ i) = *(src.ptr +@ i);
+    }
+    #else
+    memcpy(result.ptr, src.ptr, sz * sizeof<T>());
+    #endif
+    return result;
+}
+
+destructor<T> ArrayV1<T> {
+    if (this.ptr !=@ null) {
+        #if (needs_cleanup<T>())
+        size_t sz = alen(this);
+        for (size_t i = 0; i < sz; ++i) {
+            destroy(this.ptr +@ i);
+        }
+        #endif
+        free(u8*(this.ptr) -@ 16);   // -@ is element-scaled: cast to u8* so the
+    }                                // offset is the 16-byte header, not
+}                                    // 16*sizeof(T).
+
+function<T> apush(ArrayV1<T>* a, const T val) -> void {
+    size_t sz = alen(a);
+    agrow(a, sz + 1);
+    #if (is_pointer<T>())
+        *(a.ptr +@ sz) =@ val;
+    #else
+        *(a.ptr +@ sz) = val;
+    #endif
+    v1_set_len(a, sz + 1);
+}
+
+function<T> apop(ArrayV1<T>* a) -> T {
+    size_t sz = alen(a);
+    T val = *(a.ptr +@ (sz - 1));
+    v1_set_len(a, sz - 1);
+    return val;
+}
+
+function<T> areserve(ArrayV1<T>* a, size_t cap) -> void {
+    agrow(a, cap);
+}
+
+function<T> acontains(const ArrayV1<T>* a, const T val) -> bool {
+    size_t n = alen(a);
+    for (size_t i = 0; i < n; ++i) {
+        if (*(a.ptr +@ i) == val) { return true; }
+    }
+    return false;
+}
+
+// =============================================================================
+// V2 — Hybrid (length in the struct, capacity in an 8-byte shadow)
+// =============================================================================
+
+struct<T> ArrayV2 {
+    using element_type = T;
+    T* ptr;          // capacity @ ptr-8 (size_t)
+    size_t length;
+};
+
+const size_t V2_MIN_CAP = 4;
+
+function<T> alen(const ArrayV2<T>* a) -> size_t { return a.length; }
+
+function<T> acap(const ArrayV2<T>* a) -> size_t {
+    if (a.ptr ==@ null) { return 0; }
+    return *size_t*(u8*(a.ptr) -@ 8);
+}
+
+function<T> agrow(ArrayV2<T>* a, size_t min_cap) -> void {
+    size_t cur = acap(a);
+    if (min_cap <= cur) { return; }
+    size_t new_cap = cur * 2;
+    if (new_cap < min_cap) { new_cap = min_cap; }
+    if (new_cap < V2_MIN_CAP) { new_cap = V2_MIN_CAP; }
+    size_t old_bytes = 0;
+    u8* old_block = null;
+    if (a.ptr !=@ null) {
+        old_block =@ u8*(a.ptr) -@ 8;
+        old_bytes = 8 + cur * sizeof<T>();
+    }
+    size_t bytes = 8 + new_cap * sizeof<T>();
+    u8* new_block = realloc(old_block, bytes);
+    if (bytes > old_bytes) { memset(new_block +@ old_bytes, 0, bytes - old_bytes); }
+    *size_t*(new_block) = new_cap;
+    a.ptr =@ T*(new_block +@ 8);
+}
+
+function<T> ArrayV2() -> ArrayV2<T> {
+    ArrayV2<T> result;
+    size_t bytes = 8 + V2_MIN_CAP * sizeof<T>();
+    u8* block = alloc(bytes);
+    *size_t*(block) = V2_MIN_CAP;
+    result.ptr =@ T*(block +@ 8);
+    return result;
+}
+
+function<T> ArrayV2(const ArrayV2<T>* src) -> ArrayV2<T> {
+    ArrayV2<T> result;
+    if (src.ptr ==@ null) { return result; }
+    size_t cap = acap(src);
+    size_t sz = src.length;
+    u8* block = alloc(8 + cap * sizeof<T>());
+    *size_t*(block) = cap;              // capacity @ +0
+    result.ptr =@ T*(block +@ 8);
+    result.length = sz;
+    #if (has_copy_constructor<T>() || needs_cleanup<T>())
+    for (size_t i = 0; i < sz; ++i) {
+        *(result.ptr +@ i) = *(src.ptr +@ i);
+    }
+    #else
+    memcpy(result.ptr, src.ptr, sz * sizeof<T>());
+    #endif
+    return result;
+}
+
+destructor<T> ArrayV2<T> {
+    if (this.ptr !=@ null) {
+        #if (needs_cleanup<T>())
+        for (size_t i = 0; i < this.length; ++i) {
+            destroy(this.ptr +@ i);
+        }
+        #endif
+        free(u8*(this.ptr) -@ 8);    // element-scaled -@: cast to u8* so the
+    }                                // offset is 8 BYTES, not 8*sizeof(T).
+}
+
+function<T> apush(ArrayV2<T>* a, const T val) -> void {
+    agrow(a, a.length + 1);
+    #if (is_pointer<T>())
+        *(a.ptr +@ a.length) =@ val;
+    #else
+        *(a.ptr +@ a.length) = val;
+    #endif
+    ++a.length;
+}
+
+function<T> apop(ArrayV2<T>* a) -> T {
+    --a.length;
+    return *(a.ptr +@ a.length);
+}
+
+function<T> areserve(ArrayV2<T>* a, size_t cap) -> void {
+    agrow(a, cap);
+}
+
+function<T> acontains(const ArrayV2<T>* a, const T val) -> bool {
+    for (size_t i = 0; i < a.length; ++i) {
+        if (*(a.ptr +@ i) == val) { return true; }
+    }
+    return false;
+}
+
+// =============================================================================
+// V3 — Fat struct (all metadata in the struct, no shadow)
+// =============================================================================
+
+struct<T> ArrayV3 {
+    using element_type = T;
+    T* ptr;
+    size_t length;
+    size_t capacity;
+};
+
+const size_t V3_MIN_CAP = 4;
+
+function<T> alen(const ArrayV3<T>* a) -> size_t { return a.length; }
+
+function<T> agrow(ArrayV3<T>* a, size_t min_cap) -> void {
+    if (min_cap <= a.capacity) { return; }
+    size_t new_cap = a.capacity * 2;
+    if (new_cap < min_cap) { new_cap = min_cap; }
+    if (new_cap < V3_MIN_CAP) { new_cap = V3_MIN_CAP; }
+    size_t old_bytes = a.capacity * sizeof<T>();   // 0 when ptr is null
+    size_t bytes = new_cap * sizeof<T>();
+    u8* new_block = realloc(a.ptr, bytes);
+    if (bytes > old_bytes) { memset(new_block +@ old_bytes, 0, bytes - old_bytes); }
+    a.ptr =@ T*(new_block);
+    a.capacity = new_cap;
+}
+
+function<T> ArrayV3() -> ArrayV3<T> {
+    ArrayV3<T> result;
+    size_t bytes = V3_MIN_CAP * sizeof<T>();
+    result.ptr =@ T*(alloc(bytes));
+    result.capacity = V3_MIN_CAP;
+    return result;
+}
+
+function<T> ArrayV3(const ArrayV3<T>* src) -> ArrayV3<T> {
+    ArrayV3<T> result;
+    if (src.ptr ==@ null) { return result; }
+    size_t sz = src.length;
+    u8* block = alloc(src.capacity * sizeof<T>());
+    result.ptr =@ T*(block);
+    result.length = sz;
+    result.capacity = src.capacity;
+    #if (has_copy_constructor<T>() || needs_cleanup<T>())
+    for (size_t i = 0; i < sz; ++i) {
+        *(result.ptr +@ i) = *(src.ptr +@ i);
+    }
+    #else
+    memcpy(result.ptr, src.ptr, sz * sizeof<T>());
+    #endif
+    return result;
+}
+
+destructor<T> ArrayV3<T> {
+    if (this.ptr !=@ null) {
+        #if (needs_cleanup<T>())
+        for (size_t i = 0; i < this.length; ++i) {
+            destroy(this.ptr +@ i);
+        }
+        #endif
+        free(this.ptr);
+    }
+}
+
+function<T> apush(ArrayV3<T>* a, const T val) -> void {
+    agrow(a, a.length + 1);
+    #if (is_pointer<T>())
+        *(a.ptr +@ a.length) =@ val;
+    #else
+        *(a.ptr +@ a.length) = val;
+    #endif
+    ++a.length;
+}
+
+function<T> apop(ArrayV3<T>* a) -> T {
+    --a.length;
+    return *(a.ptr +@ a.length);
+}
+
+function<T> areserve(ArrayV3<T>* a, size_t cap) -> void {
+    agrow(a, cap);
+}
+
+function<T> acontains(const ArrayV3<T>* a, const T val) -> bool {
+    for (size_t i = 0; i < a.length; ++i) {
+        if (*(a.ptr +@ i) == val) { return true; }
+    }
+    return false;
+}
+
+// =============================================================================
+// Workloads — each generic over the array type A (or M, an array of MapEntry).
+// int payloads keep the per-element cost small enough that layout-induced
+// overhead dominates the measurement.
+// =============================================================================
+
+// Every workload's result lands here and is printed at the end, so no timed loop is dead code.
+i64 __sink = 0;
+
+// Passes scaled inversely with N so the total work per workload stays ~constant.
+function reps_for(int N) -> int {
+    int reps = 1000000 / N;
+    if (reps < 1) { reps = 1; }
+    return reps;
+}
+
+function<A> filled(int N) -> A {
+    A a;
+    areserve(&a, N);
+    for 0..N : i { apush(&a, i); }
+    return a;
+}
+
+function<A> w_push_grow(int N) -> double {
+    A a;
+    i64 t = timer_start();
+    for 0..N : i { apush(&a, i); }
+    bench_clobber(u8*(&a));
+    return timer_elapsed_us(t);
+}
+
+function<A> w_push_reserved(int N) -> double {
+    A a;
+    areserve(&a, N);
+    i64 t = timer_start();
+    for 0..N : i { apush(&a, i); }
+    bench_clobber(u8*(&a));
+    return timer_elapsed_us(t);
+}
+
+// Drain a built array: each pop reads and decrements the length, and the popped
+// value is summed so the loop cannot fold into one subtraction.
+function<A> w_pop_all(int N) -> double {
+    A a = filled<A>(N);
+    i64 t = timer_start();
+    bench_clobber(u8*(&a));
+    for 0..N : i { __sink += apop(&a); }
+    return timer_elapsed_us(t);
+}
+
+// Sequential read with the length fetched once per pass, the same shape in every
+// variant (`for 0..len(a)`'s): V1 loads it at ptr-8, V2/V3 read a struct field.
+function<A> w_seq_read(int N) -> double {
+    A a = filled<A>(N);
+    const int reps = reps_for(N);
+    i64 t = timer_start();
+    bench_clobber(u8*(&a));
+    int s = 0;
+    for 0..reps : r {
+        const size_t n = alen(&a);
+        for (size_t i = 0; i < n; ++i) { s += *(a.ptr +@ i); }
+    }
+    __sink += s;
+    return timer_elapsed_us(t);
+}
+
+// Random access with a bounds check against the live length. The index sequence
+// is a deterministic LCG, so every variant touches the same elements in order.
+function<A> w_random_read(int N) -> double {
+    A a = filled<A>(N);
+    const int reps = reps_for(N);
+    i64 t = timer_start();
+    bench_clobber(u8*(&a));
+    int s = 0;
+    int idx = 1;
+    const int n = int(alen(&a));
+    for 0..reps * N : r {
+        idx = (idx * 1103515245 + 12345) & 2147483647;
+        const int j = idx % n;
+        if (j < alen(&a)) { s += *(a.ptr +@ j); }
+    }
+    __sink += s;
+    return timer_elapsed_us(t);
+}
+
+// Write-heavy workload — lookup-table style update.
+function<A> w_write_all(int N) -> double {
+    A a = filled<A>(N);
+    const int reps = reps_for(N);
+    i64 t = timer_start();
+    bench_clobber(u8*(&a));
+    for 0..reps : r {
+        const size_t n = alen(&a);
+        for (size_t i = 0; i < n; ++i) { *(a.ptr +@ i) = int(i) * r; }
+    }
+    bench_clobber(u8*(&a));
+    return timer_elapsed_us(t);
+}
+
+// Function-call passing: the array is handed BY VALUE to a callee kept out of
+// line, as real code writes it. A by-value parameter of a type needing cleanup
+// is a borrow (passed by address), so V1 pays address -> ptr -> ptr-8 for the
+// length where V2/V3 pay address -> length.
+#noinline function<A> sum_one(const A a) -> int {
+    int s = 0;
+    const size_t n = alen(&a);
+    for (size_t i = 0; i < n; ++i) { s += *(a.ptr +@ i); }
+    return s;
+}
+
+function<A> w_funcall(int N) -> double {
+    A a = filled<A>(N);
+    const int reps = reps_for(N);
+    i64 t = timer_start();
+    bench_clobber(u8*(&a));
+    int s = 0;
+    for 0..reps : r { s += sum_one<A>(a); }
+    __sink += s;
+    return timer_elapsed_us(t);
+}
+
+// Stack simulation — push BATCH, pop BATCH/2, repeat. Exercises the grow path
+// repeatedly without reaching steady-state size, so realloc cost (and the
+// overhead per push of recomputing capacity) dominate.
+function<A> w_stack_sim(int N) -> double {
+    const int batch = 64;
+    int rounds = N / batch;
+    if (rounds < 1) { rounds = 1; }
+    A a;
+    i64 t = timer_start();
+    for 0..rounds : r {
+        for 0..batch : i { apush(&a, r * batch + i); }
+        for 0..(batch / 2) : i { __sink += apop(&a); }
+    }
+    bench_clobber(u8*(&a));
+    return timer_elapsed_us(t);
+}
+
+// Build + multi-search — fill once, then 100 linear searches for odd keys (the
+// elements are even), so each one scans the whole array: len() + element load
+// per iteration.
+function<A> w_build_search(int N) -> double {
+    A a;
+    for 0..N : i { apush(&a, i * 2); }
+    i64 t = timer_start();
+    bench_clobber(u8*(&a));
+    int found = 0;
+    const int searches = 100;
+    for 0..searches : k {
+        if (acontains(&a, k * 7 + 1)) { ++found; }
+    }
+    __sink += found;
+    return timer_elapsed_us(t);
+}
+
+// =============================================================================
+// Map-style workload — bucket array with linear probing
+//
+// Real maps (umap, omap) keep their bucket array as a struct field and probe
+// it for each insert/lookup. The hot path is element-by-index access, NOT
+// `for i in 0..len(arr)`, and the capacity is hoisted into a local at op start,
+// so V1's shadow load does not fire on every probe step. Two rows:
+//
+//   1. insert + lookup with the probe loop inlined at the call site;
+//   2. lookup through an out-of-line helper taking the bucket array by value
+//      (a borrow), the shape a map API built on a helper has.
+//
+// Load factor 0.5 (CAP = the power of two at or above 2*N), `key * 31` hash
+// mixing, sentinel key -1 for an empty slot. Identical probe sequences across
+// variants, so any timing delta is layout, not algorithm.
+// =============================================================================
+
+struct MapEntry {
+    int key;    // -1 sentinel = empty slot
+    int value;
+};
+
+// A power of two, so `& (CAP-1)` is mod-CAP and the linear probe visits every
+// slot; otherwise a probe can fall through without finding an empty entry and
+// run full-CAP iterations per insert.
+function map_cap(int N) -> int {
+    int cap = 4;
+    while (cap < N * 2) { cap *= 2; }
+    return cap;
+}
+
+function<M> map_built(int N, int cap) -> M {
+    M b;
+    areserve(&b, cap);
+    MapEntry empty;
+    empty.key = -1;
+    empty.value = 0;
+    for 0..cap : i { apush(&b, empty); }
+    for 0..N : k {
+        const int h = (k * 31) & (cap - 1);
+        for 0..cap : probe {
+            MapEntry* e = b.ptr +@ ((h + probe) & (cap - 1));
+            if (e.key == -1 || e.key == k) {
+                e.key = k;
+                e.value = k * 2;
+                break;
+            }
+        }
+    }
+    return b;
+}
+
+function<M> map_find(const M* b, int cap, int key) -> int {
+    const int h = (key * 31) & (cap - 1);
+    for 0..cap : probe {
+        const MapEntry* e = b.ptr +@ ((h + probe) & (cap - 1));
+        if (e.key == -1) { return 0; }
+        if (e.key == key) { return e.value; }
+    }
+    return 0;
+}
+
+#noinline function<M> map_find_call(const M b, int cap, int key) -> int {
+    return map_find<M>(&b, cap, key);
+}
+
+// Times the build's inserts and then the lookups, both inline.
+function<M> w_map_insert_lookup(int N) -> double {
+    const int cap = map_cap(N);
+    i64 t = timer_start();
+    M b = map_built<M>(N, cap);
+    bench_clobber(u8*(&b));
+    int sum = 0;
+    for 0..N : k { sum += map_find<M>(&b, cap, k); }
+    __sink += sum;
+    return timer_elapsed_us(t);
+}
+
+// Times only the lookups, each through the out-of-line helper.
+function<M> w_map_lookup_call(int N) -> double {
+    const int cap = map_cap(N);
+    M b = map_built<M>(N, cap);
+    i64 t = timer_start();
+    bench_clobber(u8*(&b));
+    int sum = 0;
+    for 0..N : k { sum += map_find_call<M>(b, cap, k); }
+    __sink += sum;
+    return timer_elapsed_us(t);
+}
+
+// =============================================================================
+// Driver
+// =============================================================================
+
+enum Work {
+    PushGrow, PushReserved, PopAll, SeqRead, RandomRead, WriteAll, Funcall, StackSim, BuildSearch,
+    MapInsertLookup, MapLookupCall
+};
+
+function<A, M> run_work(Work w, int N) -> double {
+    if (w == Work::PushGrow) { return w_push_grow<A>(N); }
+    if (w == Work::PushReserved) { return w_push_reserved<A>(N); }
+    if (w == Work::PopAll) { return w_pop_all<A>(N); }
+    if (w == Work::SeqRead) { return w_seq_read<A>(N); }
+    if (w == Work::RandomRead) { return w_random_read<A>(N); }
+    if (w == Work::WriteAll) { return w_write_all<A>(N); }
+    if (w == Work::Funcall) { return w_funcall<A>(N); }
+    if (w == Work::StackSim) { return w_stack_sim<A>(N); }
+    if (w == Work::BuildSearch) { return w_build_search<A>(N); }
+    if (w == Work::MapInsertLookup) { return w_map_insert_lookup<M>(N); }
+    if (w == Work::MapLookupCall) { return w_map_lookup_call<M>(N); }
+    panic("array_bench: a Work with no workload");
+    return 0.0;
+}
+
+function fmt_us(double us) -> string {
+    return pad_right(`{us} us`, 14);
+}
+
+// Passes over the three variants per row; the min per variant is this process's figure.
+const int REPS = 7;
+const int VARIANTS = 3;
+
+function row(string label, string key, Work w, int N) -> void {
+    double<3> best;
+    for 0..VARIANTS : v { best[v] = 1e18; }
+    for 0..REPS : rep {
+        for 0..VARIANTS : k {
+            const int v = (rep + k) % VARIANTS;
+            double t = 0.0;
+            if (v == 0) {
+                t = run_work<ArrayV1<int>, ArrayV1<MapEntry>>(w, N);
+            } else if (v == 1) {
+                t = run_work<ArrayV2<int>, ArrayV2<MapEntry>>(w, N);
+            } else {
+                t = run_work<ArrayV3<int>, ArrayV3<MapEntry>>(w, N);
+            }
+            if (t < best[v]) { best[v] = t; }
+        }
+    }
+    print(`  {pad_right(label, 20)} V1={fmt_us(best[0])} V2={fmt_us(best[1])} V3={fmt_us(best[2])} (V2/V1={best[1] / best[0]}x V3/V1={best[2] / best[0]}x)`);
+    print(`BENCHRESULT array_bench.{key}_n{N}.v1 {best[0]} us`);
+    print(`BENCHRESULT array_bench.{key}_n{N}.v2 {best[1]} us`);
+    print(`BENCHRESULT array_bench.{key}_n{N}.v3 {best[2]} us`);
+}
+
+function run_at_size(int N) -> void {
+    print("");
+    print(`-------- N = {N} --------`);
+    row("push (grow)", "push_grow", Work::PushGrow, N);
+    row("push (reserved)", "push_reserved", Work::PushReserved, N);
+    row("pop all", "pop_all", Work::PopAll, N);
+    row("seq read", "seq_read", Work::SeqRead, N);
+    row("random read", "random_read", Work::RandomRead, N);
+    row("write all", "write_all", Work::WriteAll, N);
+    row("funcall (sum)", "funcall", Work::Funcall, N);
+    row("stack sim", "stack_sim", Work::StackSim, N);
+    row("build + 100 search", "build_search", Work::BuildSearch, N);
+    row("map insert+lookup", "map_insert_lookup", Work::MapInsertLookup, N);
+    row("map lookup (call)", "map_lookup_call", Work::MapLookupCall, N);
+}
+
+function main() -> int {
+    print("============================================");
+    print("  Array Layout Benchmark");
+    print("    V1 = thin pointer (cap@-16, len@-8)");
+    print("    V2 = ptr + length (cap@-8 shadow)");
+    print("    V3 = ptr + length + capacity (no shadow)");
+    print("============================================");
+
+    run_at_size(100);     // small — call/passing overhead dominant
+    run_at_size(10000);   // medium — element work dominant, layout still visible
+    run_at_size(1000000); // large — cache-resident vs not, write traffic visible
+
+    print("");
+    print("  Lower is better. V2/V1 and V3/V1 < 1 means the");
+    print("  alternative layout is faster than V1 on that row.");
+    print(`sink {__sink}`);
+    return 0;
+}

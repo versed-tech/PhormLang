@@ -1,0 +1,5 @@
+# LaTeX build output
+*.aux
+*.out
+*.toc
+*.pdf

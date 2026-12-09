@@ -1,0 +1,1407 @@
+// eigen -- the dense SVD and its users, and the symmetric eigenvalue routines, of the
+// numerics library: ?gesvj, ?procrustes,
+// ?cosine_similarity; ?steqr, ?syev (dense symmetric), ?power_iteration and ?lanczos on a
+// linop operator.
+//
+// ?GESVJ is a port of LAPACK's DGESVJ (Z. Drmac and K. Veselic, lapack-netlib/SRC/dgesvj.f):
+// the one-sided Jacobi SVD of an m x n A, m >= n, A = U diag(sva) V^T. LAPACKE's argument
+// order (the layout first) and LAPACK's meanings, with the workspace an argument.
+// What is the same as LAPACK's: the initial scaling against overflow and the move of the
+// spectrum off the underflow threshold, de Rijk's pivoting, the row-cyclic sweep over KBL x KBL
+// tiles of pivot pairs with one tile of look-ahead (what keeps a sweep in cache at large n),
+// the rotation formulas (Rutishauser's, with Drmac's small-angle form and the modified
+// Gram-Schmidt step where an angle would underflow) applied as Anda and Park's FAST SCALED
+// rotations (?rotm's two FMAs an element pair, or two axpys, the cosines kept as column scales
+// in work[0..n), DGESVJ's case split keeping them bounded), the norm refreshes after
+// cancellation, the stopping tests, the sort, and WORK's six outputs. A plain rotation would
+// be two products and two FMAs a pair element; a fast one is two FMAs.
+// What differs, and why:
+//   * Norms through ?nrm2 alone. LAPACK switches to DLASSQ off the [sqrt(sfmin), sqrt(big)]
+//     range because "some BLAS implementations compute DNRM2 as DSQRT(DDOT)"; blas.dnrm2 is
+//     Blue's scaled algorithm and snrm2 sums in double, so neither can overflow or underflow
+//     where the norm is representable. Only the initial scaling, where the norm itself may not
+//     be representable, keeps the (scale, sum of squares) form.
+//   * JOBA = Upper / Lower is accepted and computed as General. In LAPACK it tells the routine
+//     the other triangle holds zeros, used only for a pre-pass at n > 64 (DGSVJ0 / DGSVJ1 on
+//     quasi-blocks); the decomposition is the same.
+//   * In an off-diagonal tile's Gram-Schmidt step that changes column p, the running norm of p
+//     is updated with SVA(p); DGESVJ updates SVA(p) only, and its end-of-row SVA(p) = AAPP then
+//     restores the old norm.
+//   * WORK is required, not optional: WORK(1) returns the scale the singular values are
+//     factored by when they would over- or underflow, which a caller cannot do without.
+//   * JOBU None: A returns exactly U diag(sva) for the sva returned. DGESVJ leaves A as it
+//     iterated it -- scaled by its internal factor (about sqrt(big / n) / max norm for an
+//     ordinary matrix) and by the fast rotations' column factors -- so its output there is
+//     not U diag(sva) times any one constant (measured against LAPACKE_dgesvj).
+// Deterministic: every choice depends on the values, never on placement or time.
+//
+// LAPACK is Copyright (c) 1992-2023 The University of Tennessee and The University of
+// Tennessee Research Foundation; (c) 2000-2023 The University of California Berkeley;
+// (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
+// license in lapack-netlib/LICENSE.
+import math;     // sqrt, fabs
+import memory;   // bit_cast
+import result;   // BlasResult
+import string;   // bad_argument's message
+import blas;
+import lapack_aux;   // lascl, lapy2, signed_like, lartg
+import householder;  // larfg, org2r: ?syev's reduction to tridiagonal form
+import linop;    // the operators power iteration and Lanczos take
+
+// ---- the two precisions ----------------------------------------------------------
+// The machine constants (eps_of, sfmin_of, big_of), maxv / minv and the precision overloads
+// (vgemm, vrotm) are blas's, shared with householder and bidiag.
+function minz(i64 a, i64 b) -> i64 { return a < b ? a : b; }
+
+// The (scale, sum of squares) form of a column's norm, LAPACK's DLASSQ: norm = scale *
+// sqrt(sumsq) with the largest |x_i| as the scale, so neither part overflows even where the
+// norm does. Only the initial scaling uses it.
+function<T> ssq(i64 n, const T* x, i64 inc, T* scale, T* sumsq) -> void {
+    T amax = T(0);
+    for 0..n : i {
+        const T ax = fabs(x[i * inc]);
+        if (ax > amax || ax != ax) { amax = ax; }
+    }
+    *scale = amax;
+    *sumsq = T(1);
+    if (amax == T(0) || amax != amax || amax - amax != T(0)) { return; }
+    T s = T(0);
+    for 0..n : i {
+        const T r = x[i * inc] / amax;
+        s += r * r;
+    }
+    *sumsq = s;
+}
+
+// ---- ?gesvj ----------------------------------------------------------------------
+
+// DGESVJ's JOBA, JOBU and JOBV.
+//   SvdA: the structure of A (General; Upper / Lower: the other triangle is zero, see above).
+//   SvdU: Vectors -- U's columns returned in A, orthogonal to sqrt(m) * eps; Controlled -- the
+//     same to CTOL * eps, CTOL > 1 given in work[0]; None -- A returns U scaled by the
+//     singular values, iterated only to m * eps.
+//   SvdV: Vectors -- V returned (n x n); Apply -- the rotations applied to the mv x n matrix
+//     given in V; None -- V not referenced.
+export enum SvdA { General, Upper, Lower };
+export enum SvdU { Vectors, Controlled, None };
+export enum SvdV { Vectors, Apply, None };
+
+// LAPACK's LWORK minimum: max(6, m + n), or 1 for an empty A.
+export function gesvj_work_size(i64 m, i64 n) -> i64 {
+    if (m == 0 || n == 0) { return 1; }
+    return m + n > 6 ? m + n : 6;
+}
+
+// LAPACK's tuning parameters, as DGESVJ sets them: sweeps, the band of early sweeps that may
+// skip a row, the tile, the skips that end a row or a tile early, the look-ahead.
+const int NSWEEP = 30;
+const i64 KBL_MAX = 8;
+const i64 ROWSKIP_MAX = 5;
+const i64 LKAHEAD = 1;
+
+// The sweep's state: what DGESVJ keeps in locals across the p and q loops.
+struct<T> Sweep {
+    T mxaapq;    // the largest |cos| seen this sweep
+    T mxsinj;    // the largest |sin| of a rotation this sweep
+    i64 notrot;  // consecutive pairs found orthogonal
+    i64 iswrot;  // rotations this sweep
+}
+
+// The constants a sweep reads.
+struct<T> Svj {
+    i64 m;
+    i64 n;
+    VecView<T> a;
+    VecView<T> v;
+    i64 mvl;
+    bool rsvec;
+    T* dsc;       // the fast rotations' column scales, work[0 .. n): column p of A (and of V)
+                  // is its stored column times dsc[p] (DGESVJ's WORK(1:N))
+    T* scratch;   // one column, work[n .. n + m)
+    T tol;
+    T small;
+    T big;
+    T sfmin;
+    T rooteps;
+    T bigtheta;
+}
+
+// |cos| of the angle between columns p and q, by the safe Gram computation: the dot product
+// divided by the norms in an order that cannot overflow, through a scaled copy of the larger
+// column when even that would. `rotok` says a rotation is safe to form (else the modified
+// Gram-Schmidt step): within the diagonal tile p is the larger (it was pivoted), off it either
+// may be.
+function<T> gram(Svj<T>* s, i64 p, i64 q, T aapp, T aaqq, bool diagonal, bool* rotok) -> T {
+    T* cp = vec_of(s.a, p);
+    T* cq = vec_of(s.a, q);
+    const i64 m = s.m;
+    const i64 inc = s.a.inc;
+    const T dp = s.dsc[p];
+    const T dq = s.dsc[q];
+    if (aaqq >= T(1)) {
+        if (diagonal || aapp >= aaqq) {
+            *rotok = s.small * aapp <= aaqq;
+        } else {
+            *rotok = s.small * aaqq <= aapp;
+        }
+        if (aapp < s.big / aaqq) { return (vdot(m, cp, inc, cq, inc) * dp * dq / aaqq) / aapp; }
+        vcopy(m, cp, inc, s.scratch, 1);
+        lascl(m, s.scratch, 1, aapp, dp);
+        return vdot(m, s.scratch, 1, cq, inc) * dq / aaqq;
+    }
+    if (diagonal || aapp >= aaqq) {
+        *rotok = aapp <= aaqq / s.small;
+    } else {
+        *rotok = aaqq <= aapp / s.small;
+    }
+    if (aapp > s.small / aaqq) { return (vdot(m, cp, inc, cq, inc) * dp * dq / aaqq) / aapp; }
+    vcopy(m, cq, inc, s.scratch, 1);
+    lascl(m, s.scratch, 1, aaqq, dq);
+    return vdot(m, s.scratch, 1, cp, inc) * dp / aapp;
+}
+
+// The fast rotation (x, y) <- (x + h12 y, h21 x + y) of a column pair of A and of V: DROTM's
+// flag 0, DGESVJ's FASTR(3) = h21 and FASTR(4) = h12.
+function<T> fast_rot(Svj<T>* s, i64 p, i64 q, T h21, T h12) -> void {
+    T<5> h;
+    h[0] = T(0);
+    h[2] = h21;
+    h[3] = h12;
+    vrotm(s.m, vec_of(s.a, p), s.a.inc, vec_of(s.a, q), s.a.inc, &h[0]);
+    if (s.rsvec) { vrotm(s.mvl, vec_of(s.v, p), s.v.inc, vec_of(s.v, q), s.v.inc, &h[0]); }
+}
+// x += a y, then y += b x with the new x: DGESVJ's two axpys in one pass over the pair. Each
+// element takes the same two operations in the same order, so the values are the axpys'; the
+// pass is what changes (vectorized, the second pass over the pair cost more than the halved
+// arithmetic saved).
+function<T> shear_pair(i64 n, T* x, T* y, i64 inc, T a, T b) -> void {
+    #if (#defined(BLAS_LEVEL1_OPENBLAS))
+    // DGESVJ's own two axpys, through blas.vaxpy to OpenBLAS's kernel (blas.phorm, vdot).
+    vaxpy(n, a, y, inc, x, inc);
+    vaxpy(n, b, x, inc, y, inc);
+    return;
+    #endif
+    if (inc == 1) {
+        // Eight of x's stores, then the same eight of y's (an f64 cache line each): this core
+        // commits two stores a cycle only to one line, and a one-element body alternates
+        // between the columns' lines.
+        // The columns are distinct (two of one matrix), so the order is the source's to choose.
+        i64 i = 0;
+        while (i + 8 <= n) {
+            T<8> xs;
+            for 0..i64(8) : k { xs[k] = x[i + k] + a * y[i + k]; }
+            for 0..i64(8) : k { x[i + k] = xs[k]; }
+            for 0..i64(8) : k { y[i + k] = y[i + k] + b * xs[k]; }
+            i += 8;
+        }
+        while (i < n) {
+            const T xi = x[i] + a * y[i];
+            x[i] = xi;
+            y[i] = y[i] + b * xi;
+            ++i;
+        }
+        return;
+    }
+    T* px = x;
+    T* py = y;
+    for 0..n : i {
+        const T xi = *px + a * *py;
+        *px = xi;
+        *py = *py + b * xi;
+        px +=@ inc;
+        py +=@ inc;
+    }
+}
+// Column `x` += a column `y`, then `y` += b the new `x`, of A and of V.
+function<T> pair_shear(Svj<T>* s, i64 x, i64 y, T a, T b) -> void {
+    shear_pair(s.m, vec_of(s.a, x), vec_of(s.a, y), s.a.inc, a, b);
+    if (s.rsvec) { shear_pair(s.mvl, vec_of(s.v, x), vec_of(s.v, y), s.v.inc, a, b); }
+}
+
+// One Jacobi rotation of columns p and q (and of V's), given cos aapq and the norms: the new
+// norm of q into sva[q], of p into *aapp. `flip` is the off-diagonal tile's case where q is the
+// larger column (DGESVJ: IF( AAQQ.GT.AAPP0 ) THETA = -THETA, THSIGN = -THSIGN).
+function<T> rotate(Svj<T>* s, Sweep<T>* w, T* sva, i64 p, i64 q, T aapq, T aaqq, T* aapp, bool flip) -> void {
+    const T aqoap = aaqq / *aapp;
+    const T apoaq = *aapp / aaqq;
+    T theta = T(-0.5) * fabs(aqoap - apoaq) / aapq;
+    if (flip) { theta = -theta; }
+    T* d = s.dsc;
+    if (fabs(theta) > s.bigtheta) {
+        // the angle is below sqrt(eps): t = tan, cos = 1 to working precision; the scales stay
+        const T t = T(0.5) / theta;
+        fast_rot(s, p, q, t * d[p] / d[q], -t * d[q] / d[p]);
+        sva[q] = aaqq * sqrt(maxv(T(0), T(1) + t * apoaq * aapq));
+        *aapp = *aapp * sqrt(maxv(T(0), T(1) - t * aqoap * aapq));
+        w.mxsinj = maxv(w.mxsinj, fabs(t));
+        return;
+    }
+    T thsign = aapq >= T(0) ? T(-1) : T(1);
+    if (flip) { thsign = -thsign; }
+    const T t = T(1) / (theta + thsign * sqrt(T(1) + theta * theta));
+    const T cs = sqrt(T(1) / (T(1) + t * t));
+    const T sn = t * cs;
+    w.mxsinj = maxv(w.mxsinj, fabs(sn));
+    sva[q] = aaqq * sqrt(maxv(T(0), T(1) + t * apoaq * aapq));
+    *aapp = *aapp * sqrt(maxv(T(0), T(1) - t * aqoap * aapq));
+    // The rotation [cs -sn; sn cs] as cs times a fast rotation, the cs folded into the scales:
+    // DROTM when both scales are at least 1, else two axpys arranged so that the scale that
+    // shrinks is the larger one -- DGESVJ's case split, which keeps every scale bounded.
+    const T ratio_pq = d[p] / d[q];
+    const T ratio_qp = d[q] / d[p];
+    if (d[p] >= T(1) && d[q] >= T(1)) {
+        fast_rot(s, p, q, t * ratio_pq, -t * ratio_qp);
+        d[p] = d[p] * cs;
+        d[q] = d[q] * cs;
+    } else if (d[p] >= T(1) || (d[q] < T(1) && d[p] >= d[q])) {
+        // p += (-t q / p) q, then q += (cs sn p / q) p
+        pair_shear(s, p, q, -t * ratio_qp, cs * sn * ratio_pq);
+        d[p] = d[p] * cs;
+        d[q] = d[q] / cs;
+    } else {
+        // q += (t p / q) p, then p += (-cs sn q / p) q
+        pair_shear(s, q, p, t * ratio_pq, -cs * sn * ratio_qp);
+        d[p] = d[p] / cs;
+        d[q] = d[q] * cs;
+    }
+}
+
+// The modified Gram-Schmidt step where a rotation's angle would underflow: the smaller column
+// `lo` loses its component along the larger `hi`, both as unit vectors, and its norm becomes
+// norm * sqrt(1 - cos^2). V is not changed (DGESVJ: the perturbation is below the column's
+// tiny norm). Returns lo's new norm.
+function<T> gram_schmidt(Svj<T>* s, Sweep<T>* w, i64 hi, i64 lo, T nhi, T nlo, T aapq) -> T {
+    const i64 m = s.m;
+    T* chi = vec_of(s.a, hi);
+    T* clo = vec_of(s.a, lo);
+    vcopy(m, chi, s.a.inc, s.scratch, 1);
+    lascl(m, s.scratch, 1, nhi, T(1));
+    lascl(m, clo, s.a.inc, nlo, T(1));
+    vaxpy(m, -aapq * s.dsc[hi] / s.dsc[lo], s.scratch, 1, clo, s.a.inc);
+    lascl(m, clo, s.a.inc, T(1), nlo);
+    w.mxsinj = maxv(w.mxsinj, s.sfmin);
+    return nlo * sqrt(maxv(T(0), T(1) - aapq * aapq));
+}
+
+function<T> norm_of(Svj<T>* s, i64 p) -> T { return vnrm2(s.m, vec_of(s.a, p), s.a.inc) * s.dsc[p]; }
+
+// De Rijk's pivot: the column of largest norm among p..n-1 moved to p.
+function<T> pivot(Svj<T>* s, T* sva, i64 p) -> void {
+    const i64 q = viamax(s.n - p, sva +@ p, 1) + p;
+    if (p == q) { return; }
+    vswap(s.m, vec_of(s.a, p), s.a.inc, vec_of(s.a, q), s.a.inc);
+    if (s.rsvec) { vswap(s.mvl, vec_of(s.v, p), s.v.inc, vec_of(s.v, q), s.v.inc); }
+    const T t = sva[p];
+    sva[p] = sva[q];
+    sva[q] = t;
+    const T dt = s.dsc[p];
+    s.dsc[p] = s.dsc[q];
+    s.dsc[q] = dt;
+}
+
+// One sweep over the pairs inside tile ibr (and its look-ahead tile), DGESVJ's loop 1002.
+function<T> diagonal_tile(Svj<T>* s, Sweep<T>* w, T* sva, i64 ibr, i64 nbl, i64 kbl, i64 rowskip, int sweep,
+                          int swband) -> void {
+    const i64 n = s.n;
+    i64 igl = ibr * kbl;
+    const i64 passes = minz(LKAHEAD, nbl - 1 - ibr) + 1;
+    for 0..passes : ir1 {
+        igl += ir1 * kbl;
+        const i64 pend = minz(igl + kbl, n - 1);
+        for igl..pend : p {
+            pivot(s, sva, p);
+            T aapp = sva[p];
+            if (ir1 == 0) {
+                // the pivot's norm refreshed explicitly, once a sweep
+                sva[p] = norm_of(s, p);
+                aapp = sva[p];
+            }
+            if (aapp > T(0)) {
+                i64 pskipped = 0;
+                const i64 qend = minz(igl + kbl, n);
+                for p + 1..qend : q {
+                    const T aaqq = sva[q];
+                    if (aaqq > T(0)) {
+                        const T aapp0 = aapp;
+                        bool rotok = false;
+                        const T aapq = gram(s, p, q, aapp, aaqq, true, &rotok);
+                        w.mxaapq = maxv(w.mxaapq, fabs(aapq));
+                        if (fabs(aapq) > s.tol) {
+                            if (ir1 == 0) {
+                                w.notrot = 0;
+                                pskipped = 0;
+                                w.iswrot += 1;
+                            }
+                            if (rotok) {
+                                rotate(s, w, sva, p, q, aapq, aaqq, &aapp, false);
+                            } else {
+                                sva[q] = gram_schmidt(s, w, p, q, aapp, aaqq, aapq);
+                            }
+                            // cancellation in an updated norm: recompute it
+                            if ((sva[q] / aaqq) * (sva[q] / aaqq) <= s.rooteps) { sva[q] = norm_of(s, q); }
+                            if (aapp / aapp0 <= s.rooteps) {
+                                aapp = norm_of(s, p);
+                                sva[p] = aapp;
+                            }
+                        } else {
+                            // already numerically orthogonal
+                            if (ir1 == 0) { w.notrot += 1; }
+                            pskipped += 1;
+                        }
+                    } else {
+                        // q is a zero column
+                        if (ir1 == 0) { w.notrot += 1; }
+                        pskipped += 1;
+                    }
+                    if (sweep <= swband && pskipped > rowskip) {
+                        if (ir1 == 0) { aapp = -aapp; }
+                        w.notrot = 0;
+                        break;
+                    }
+                }
+                sva[p] = aapp;
+            } else {
+                sva[p] = aapp;
+                if (ir1 == 0 && aapp == T(0)) { w.notrot += minz(igl + kbl, n) - p - 1; }
+            }
+        }
+    }
+}
+
+// The rows a skip marked (a negated norm) restored, DGESVJ's loop 2012.
+function<T> restore_signs(T* sva, i64 from, i64 to) -> void {
+    for from..to : p { sva[p] = fabs(sva[p]); }
+}
+
+// The pairs between tile ibr and each later tile jbc, DGESVJ's loop 2010. An early sweep that
+// finds a whole tile orthogonal leaves the rest of this row of tiles.
+function<T> off_diagonal_tiles(Svj<T>* s, Sweep<T>* w, T* sva, i64 ibr, i64 nbl, i64 kbl, i64 rowskip,
+                               i64 blskip, int sweep, int swband) -> void {
+    const i64 n = s.n;
+    const i64 igl = ibr * kbl;
+    for ibr + 1..nbl : jbc {
+        const i64 jgl = jbc * kbl;
+        i64 ijblsk = 0;
+        const i64 pend = minz(igl + kbl, n);
+        for igl..pend : p {
+            T aapp = sva[p];
+            if (aapp > T(0)) {
+                i64 pskipped = 0;
+                const i64 qend = minz(jgl + kbl, n);
+                for jgl..qend : q {
+                    const T aaqq = sva[q];
+                    if (aaqq > T(0)) {
+                        const T aapp0 = aapp;
+                        bool rotok = false;
+                        const T aapq = gram(s, p, q, aapp, aaqq, false, &rotok);
+                        w.mxaapq = maxv(w.mxaapq, fabs(aapq));
+                        if (fabs(aapq) > s.tol) {
+                            w.notrot = 0;
+                            pskipped = 0;
+                            w.iswrot += 1;
+                            if (rotok) {
+                                rotate(s, w, sva, p, q, aapq, aaqq, &aapp, aaqq > aapp0);
+                            } else if (aapp > aaqq) {
+                                sva[q] = gram_schmidt(s, w, p, q, aapp, aaqq, aapq);
+                            } else {
+                                aapp = gram_schmidt(s, w, q, p, aaqq, aapp, aapq);
+                                sva[p] = aapp;
+                            }
+                            if ((sva[q] / aaqq) * (sva[q] / aaqq) <= s.rooteps) { sva[q] = norm_of(s, q); }
+                            if ((aapp / aapp0) * (aapp / aapp0) <= s.rooteps) {
+                                aapp = norm_of(s, p);
+                                sva[p] = aapp;
+                            }
+                        } else {
+                            w.notrot += 1;
+                            pskipped += 1;
+                            ijblsk += 1;
+                        }
+                    } else {
+                        w.notrot += 1;
+                        pskipped += 1;
+                        ijblsk += 1;
+                    }
+                    if (sweep <= swband && ijblsk >= blskip) {
+                        // the whole tile is orthogonal: leave this row of tiles
+                        sva[p] = aapp;
+                        w.notrot = 0;
+                        restore_signs(sva, igl, pend);
+                        return;
+                    }
+                    if (sweep <= swband && pskipped > rowskip) {
+                        aapp = -aapp;
+                        w.notrot = 0;
+                        break;
+                    }
+                }
+                sva[p] = aapp;
+            } else {
+                if (aapp == T(0)) { w.notrot += minz(jgl + kbl, n) - jgl; }
+                if (aapp < T(0)) { w.notrot = 0; }
+            }
+        }
+    }
+    restore_signs(sva, igl, minz(igl + kbl, n));
+}
+
+// U's columns, V or the scaled U set for a zero A (LAPACK's DLASET: ones on the diagonal).
+function<T> set_identity(VecView<T> c, i64 rows, i64 cols) -> void {
+    for 0..cols : j {
+        T* cj = vec_of(c, j);
+        for 0..rows : i { cj[i * c.inc] = i == j ? T(1) : T(0); }
+    }
+}
+
+function<T> stats(T* work, T skl, i64 n4, i64 n2, int sweeps, T mxaapq, T mxsinj) -> void {
+    work[0] = skl;
+    work[1] = T(n4);
+    work[2] = T(n2);
+    work[3] = T(sweeps);
+    work[4] = mxaapq;
+    work[5] = mxsinj;
+}
+
+#inline function<T> gesvj(Layout layout, SvdA joba, SvdU jobu, SvdV jobv, i64 m, i64 n, T* a, i64 lda, T* sva,
+                          i64 mv, T* v, i64 ldv, T* work, i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    const bool lsvec = jobu == SvdU::Vectors;
+    const bool uctol = jobu == SvdU::Controlled;
+    const bool vvec = jobv == SvdV::Vectors;
+    const bool applv = jobv == SvdV::Apply;
+    if (m < 0) { return bad_argument(5, "m < 0"); }
+    if (n < 0 || n > m) { return bad_argument(6, "n < 0 or n > m"); }
+    if (lda < maxv(i64(1), row ? n : m)) { return bad_argument(8, "lda < max(1, a stored row or column)"); }
+    if (mv < 0) { return bad_argument(10, "mv < 0"); }
+    if (vvec && ldv < maxv(i64(1), n)) { return bad_argument(12, "ldv < max(1, n)"); }
+    if (applv && ldv < maxv(i64(1), row ? n : mv)) { return bad_argument(12, "ldv < max(1, a stored row or column of V)"); }
+    if (work ==@ null) { return bad_argument(13, "work is required: work[0] returns the singular values' scale"); }
+    if (lwork < gesvj_work_size(m, n)) { return bad_argument(14, "lwork below gesvj_work_size(m, n)"); }
+    if (m == 0 || n == 0) { return BlasResult::ok(0); }
+
+    const T eps = eps_of(T(0));
+    const T sfmin = sfmin_of(T(0));
+    const T big = big_of(T(0));
+    T ctol = T(m);
+    if (uctol) {
+        if (work[0] <= T(1)) { return bad_argument(13, "work[0] (CTOL) <= 1"); }
+        ctol = work[0];
+    } else if (lsvec || vvec || applv) {
+        ctol = sqrt(T(m));
+    }
+    if (T(m) * eps >= T(1)) { return bad_argument(5, "m * eps >= 1"); }
+
+    Svj<T> s;
+    s.m = m;
+    s.n = n;
+    s.a = VecView(a, row, lda);
+    s.v = VecView(v, row, ldv);
+    s.rsvec = vvec || applv;
+    s.mvl = applv ? mv : n;
+    // CTOL was read out of work[0] above, so the scales may start there.
+    s.dsc =@ work;
+    for 0..n : p { work[p] = T(1); }
+    s.scratch =@ work +@ n;
+    s.tol = ctol * eps;
+    s.small = sfmin / eps;
+    s.big = big;
+    s.sfmin = sfmin;
+    s.rooteps = sqrt(eps);
+    s.bigtheta = T(1) / s.rooteps;
+    const T roottol = sqrt(s.tol);
+    if (vvec) { set_identity(s.v, n, n); }
+
+    // The column norms, A scaled by 1/sqrt(m n) if a norm (or sqrt(n) times the largest)
+    // would overflow; an infinite entry is an invalid A (DGESVJ's INFO = -6).
+    T skl = T(1) / sqrt(T(m) * T(n));
+    bool noscale = true;
+    bool goscale = true;
+    for 0..n : p {
+        T aapp = T(0);
+        T aaqq = T(1);
+        ssq(m, vec_of(s.a, p), s.a.inc, &aapp, &aaqq);
+        if (aapp > big) { return bad_argument(7, "an infinite entry in A"); }
+        aaqq = sqrt(aaqq);
+        T tbig = big;
+        if (aaqq > T(1)) { tbig = big / aaqq; }
+        if (aapp < tbig && noscale) {
+            sva[p] = aapp * aaqq;
+        } else {
+            noscale = false;
+            sva[p] = aapp * (aaqq * skl);
+            if (goscale) {
+                goscale = false;
+                for 0..p : q { sva[q] = sva[q] * skl; }
+            }
+        }
+    }
+    if (noscale) { skl = T(1); }
+
+    T aapp = T(0);
+    T aaqq = big;
+    for 0..n : p {
+        if (sva[p] != T(0)) { aaqq = minv(aaqq, sva[p]); }
+        aapp = maxv(aapp, sva[p]);
+    }
+    if (aapp == T(0)) {
+        // a zero A: U is the identity's first n columns, every singular value 0
+        if (lsvec) { set_identity(s.a, m, n); }
+        stats(work, T(1), 0, 0, 0, T(0), T(0));
+        return BlasResult::ok(0);
+    }
+    if (n == 1) {
+        if (lsvec) { lascl(m, vec_of(s.a, 0), s.a.inc, sva[0], skl); }
+        stats(work, T(1) / skl, sva[0] >= sfmin ? 1 : 0, 0, 0, T(0), T(0));
+        return BlasResult::ok(0);
+    }
+
+    // Move the spectrum off the underflow threshold and away from overflow in the rotations.
+    const T sn = sqrt(sfmin / eps);
+    T temp1 = sqrt(big / T(n));
+    if (aapp <= sn || aaqq >= temp1 || (sn <= aaqq && aapp <= temp1)) {
+        temp1 = minv(big, temp1 / aapp);
+    } else if (aaqq <= sn && aapp <= temp1) {
+        temp1 = minv(sn / aaqq, big / (aapp * sqrt(T(n))));
+    } else if (aaqq >= sn && aapp >= temp1) {
+        temp1 = maxv(sn / aaqq, temp1 / aapp);
+    } else if (aaqq <= sn && aapp >= temp1) {
+        temp1 = minv(sn / aaqq, big / (sqrt(T(n)) * aapp));
+    } else {
+        temp1 = T(1);
+    }
+    if (temp1 != T(1)) { lascl(n, sva, 1, T(1), temp1); }
+    skl = temp1 * skl;
+    if (skl != T(1)) {
+        for 0..n : p { lascl(m, vec_of(s.a, p), s.a.inc, T(1), skl); }
+        skl = T(1) / skl;
+    }
+
+    // Row-cyclic Jacobi with de Rijk's pivoting, over KBL x KBL tiles of pivot pairs.
+    const i64 emptsw = (n * (n - 1)) / 2;
+    int swband = 3;
+    const i64 kbl = minz(KBL_MAX, n);
+    i64 nbl = n / kbl;
+    if (nbl * kbl != n) { nbl += 1; }
+    const i64 blskip = kbl * kbl;
+    const i64 rowskip = minz(ROWSKIP_MAX, kbl);
+    Sweep<T> w;
+    int sweep = 1;
+    bool converged = false;
+    while (sweep <= NSWEEP && !converged) {
+        w.mxaapq = T(0);
+        w.mxsinj = T(0);
+        w.iswrot = 0;
+        w.notrot = 0;
+        for 0..nbl : ibr {
+            diagonal_tile(&s, &w, sva, ibr, nbl, kbl, rowskip, sweep, swband);
+            off_diagonal_tiles(&s, &w, sva, ibr, nbl, kbl, rowskip, blskip, sweep, swband);
+        }
+        sva[n - 1] = norm_of(&s, n - 1);
+        if (sweep < swband && (w.mxaapq <= roottol || w.iswrot <= n)) { swband = sweep; }
+        if (sweep > swband + 1 && w.mxaapq < sqrt(T(n)) * s.tol && T(n) * w.mxaapq * w.mxsinj < s.tol) {
+            converged = true;
+        }
+        if (w.notrot >= emptsw) { converged = true; }
+        if (!converged) { sweep += 1; }
+    }
+
+    // Sort descending; count the nonzero values (n4) and those above the underflow threshold (n2).
+    i64 n2 = 0;
+    i64 n4 = 0;
+    for 0..n : p {
+        if (p < n - 1) { pivot(&s, sva, p); }
+        if (sva[p] != T(0)) {
+            n4 += 1;
+            if (sva[p] * skl > sfmin) { n2 += 1; }
+        }
+    }
+    // The scales assembled: U's columns are the stored ones times dsc[p] / sva[p]; V's (Apply)
+    // the stored ones times dsc[p], or (Vectors) normalized, which absorbs the scale; JOBU
+    // None's A the stored columns times dsc[p], so A = U diag(sva).
+    if (lsvec || uctol) {
+        for 0..n2 : p {
+            T r = T(1);
+            if (sva[p] > T(0)) { r = T(1) / sva[p]; }
+            vscal(m, s.dsc[p] * r, vec_of(s.a, p), s.a.inc);
+        }
+    } else {
+        for 0..n : p { vscal(m, s.dsc[p], vec_of(s.a, p), s.a.inc); }
+    }
+    if (applv) {
+        for 0..n : p { vscal(mv, s.dsc[p], vec_of(s.v, p), s.v.inc); }
+    } else if (vvec) {
+        for 0..n : p { vscal(n, T(1) / vnrm2(n, vec_of(s.v, p), s.v.inc), vec_of(s.v, p), s.v.inc); }
+    }
+    // Undo the scaling where the values allow it; else they stay factored as skl * sva.
+    bool unscale = false;
+    if (skl > T(1)) {
+        if (sva[0] < big / skl) { unscale = true; }
+    } else if (skl < T(1)) {
+        if (sva[maxv(n2, i64(1)) - 1] > sfmin / skl) { unscale = true; }
+    }
+    if (unscale) {
+        for 0..n : p { sva[p] = skl * sva[p]; }
+        // JOBU None returns U diag(sva): its columns carry the same factor as the values.
+        if (!lsvec && !uctol) {
+            for 0..n : p { lascl(m, vec_of(s.a, p), s.a.inc, T(1), skl); }
+        }
+        skl = T(1);
+    }
+    stats(work, skl, n4, n2, converged ? sweep : NSWEEP + 1, w.mxaapq, w.mxsinj);
+    if (!converged) { return BlasResult::error(SolveError::no_convergence(NSWEEP - 1)); }
+    return BlasResult::ok(0);
+}
+
+export function dgesvj(Layout layout, SvdA joba, SvdU jobu, SvdV jobv, i64 m, i64 n, double* a, i64 lda,
+                       double* sva, i64 mv, double* v, i64 ldv, double* work, i64 lwork) -> BlasResult {
+    return gesvj<double>(layout, joba, jobu, jobv, m, n, a, lda, sva, mv, v, ldv, work, lwork);
+}
+export function sgesvj(Layout layout, SvdA joba, SvdU jobu, SvdV jobv, i64 m, i64 n, float* a, i64 lda,
+                       float* sva, i64 mv, float* v, i64 ldv, float* work, i64 lwork) -> BlasResult {
+    return gesvj<float>(layout, joba, jobu, jobv, m, n, a, lda, sva, mv, v, ldv, work, lwork);
+}
+
+// ---- orthogonal Procrustes ---------------------------------------------------------
+
+// The orthogonal R (d x d) minimizing ||A R - B||_F for A, B m x d (Schoenemann 1966): with
+// M = A^T B = U S V^T, R = U V^T. A reflection is allowed, as in the orthogonal problem; the
+// residual is the caller's ||A R - B||_F.
+// Workspace: M and V (d x d each), the singular values, ?gesvj's and the two gemms'.
+export function procrustes_work_size(i64 m, i64 d) -> i64 {
+    return procrustes_parts(m, d, 0.0).total;
+}
+export function procrustes_work_size_f(i64 m, i64 d) -> i64 {
+    return procrustes_parts(m, d, float(0)).total;
+}
+
+struct ProcrustesParts {
+    i64 mat;     // one d x d matrix
+    i64 svd;     // ?gesvj's work
+    i64 gemm;    // the larger of the two gemms' work
+    i64 total;
+}
+function<T> procrustes_parts(i64 m, i64 d, T z) -> ProcrustesParts {
+    ProcrustesParts p;
+    p.mat = d * d;
+    p.svd = gesvj_work_size(d, d);
+    const i64 g1 = vgemm_work(z, Layout::RowMajor, Transpose::Trans, Transpose::NoTrans, d, d, m);
+    const i64 g2 = vgemm_work(z, Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, d, d, d);
+    p.gemm = g1 > g2 ? g1 : g2;
+    p.total = 2 * p.mat + d + p.svd + p.gemm;
+    return p;
+}
+
+// LAPACKE-style positions: layout 1, m 2, d 3, a 4, lda 5, b 6, ldb 7, r 8, ldr 9, work 10,
+// lwork 11. `singular(rank)` where M has rank below d: R is then not unique.
+#inline function<T> procrustes(Layout layout, i64 m, i64 d, const T* a, i64 lda, const T* b, i64 ldb, T* r,
+                               i64 ldr, T* work, i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    if (d < 0 || d > m) { return bad_argument(3, "d < 0 or d > m"); }
+    if (lda < maxv(i64(1), row ? d : m)) { return bad_argument(5, "lda < max(1, a stored row or column)"); }
+    if (ldb < maxv(i64(1), row ? d : m)) { return bad_argument(7, "ldb < max(1, a stored row or column)"); }
+    if (ldr < maxv(i64(1), d)) { return bad_argument(9, "ldr < max(1, d)"); }
+    const ProcrustesParts parts = procrustes_parts(m, d, T(0));
+    if (work !=@ null && lwork < parts.total) { return bad_argument(11, "lwork below the work size"); }
+    if (d == 0) { return BlasResult::ok(0); }
+    Workspace<T> ws = Workspace(work, parts.total);
+    T* w = ws.p;
+    T* mm = w;
+    T* vv = w +@ parts.mat;
+    T* sv = vv +@ parts.mat;
+    T* svdw = sv +@ d;
+    T* gw = svdw +@ parts.svd;
+    // M = A^T B, d x d, in the caller's layout with ld d
+    BlasResult res = vgemm(layout, Transpose::Trans, Transpose::NoTrans, d, d, m, T(1), a, lda, b, ldb, T(0), mm, d,
+                           gw, parts.gemm);
+    if (res.tag == BlasResult::ok) {
+        res = gesvj<T>(layout, SvdA::General, SvdU::Vectors, SvdV::Vectors, d, d, mm, d, sv, 0, vv, d, svdw,
+                       parts.svd);
+    }
+    if (res.tag == BlasResult::ok) {
+        const i64 rank = i64(svdw[2]);
+        if (rank < d) {
+            res = BlasResult::error(SolveError::singular(int(rank)));
+        } else {
+            // R = U V^T
+            res = vgemm(layout, Transpose::NoTrans, Transpose::Trans, d, d, d, T(1), mm, d, vv, d, T(0), r, ldr, gw,
+                        parts.gemm);
+        }
+    }
+    return res;
+}
+export function dprocrustes(Layout layout, i64 m, i64 d, const double* a, i64 lda, const double* b, i64 ldb,
+                            double* r, i64 ldr, double* work, i64 lwork) -> BlasResult {
+    return procrustes<double>(layout, m, d, a, lda, b, ldb, r, ldr, work, lwork);
+}
+export function sprocrustes(Layout layout, i64 m, i64 d, const float* a, i64 lda, const float* b, i64 ldb,
+                            float* r, i64 ldr, float* work, i64 lwork) -> BlasResult {
+    return procrustes<float>(layout, m, d, a, lda, b, ldb, r, ldr, work, lwork);
+}
+
+// ---- cosine similarity -------------------------------------------------------------
+
+// S (n x k) with S_ij = cos(x_i, y_j) for the rows of X (n x d) and Y (k x d): the rows
+// normalized into the workspace, then one gemm. A zero row has no direction: its row (or
+// column) of S is 0, as scikit-learn's cosine_similarity gives. X and Y may be the same
+// matrix. Workspace: the normalized rows, (n + k) d, plus the gemm's, which is n x k x d
+// row-major and k x n x d column-major (S^T): the larger of the two, as the size has no layout.
+export function cosine_similarity_work_size(i64 n, i64 k, i64 d) -> i64 {
+    return (n + k) * d + maxv(dgemm_work_size(Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, n, k, d),
+                              dgemm_work_size(Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, k, n, d));
+}
+export function cosine_similarity_work_size_f(i64 n, i64 k, i64 d) -> i64 {
+    return (n + k) * d + maxv(sgemm_work_size(Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, n, k, d),
+                              sgemm_work_size(Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, k, n, d));
+}
+
+// Row i of X (stored in `layout`, leading dimension ldx) copied, unit length, to out[0..d).
+function<T> unit_row(Layout layout, i64 d, const T* x, i64 ldx, i64 i, T* out) -> void {
+    const bool row = layout == Layout::RowMajor;
+    const T* src = row ? x +@ i * ldx : x +@ i;
+    const i64 inc = row ? 1 : ldx;
+    vcopy(d, src, inc, out, 1);
+    const T nrm = vnrm2(d, out, 1);
+    if (nrm > T(0)) { vscal(d, T(1) / nrm, out, 1); }
+}
+
+// Positions: layout 1, n 2, k 3, d 4, x 5, ldx 6, y 7, ldy 8, s 9, lds 10, work 11, lwork 12.
+#inline function<T> cosine_similarity(Layout layout, i64 n, i64 k, i64 d, const T* x, i64 ldx, const T* y, i64 ldy,
+                                      T* s, i64 lds, T* work, i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (n < 0) { return bad_argument(2, "n < 0"); }
+    if (k < 0) { return bad_argument(3, "k < 0"); }
+    if (d < 0) { return bad_argument(4, "d < 0"); }
+    if (ldx < maxv(i64(1), row ? d : n)) { return bad_argument(6, "ldx < max(1, a stored row or column)"); }
+    if (ldy < maxv(i64(1), row ? d : k)) { return bad_argument(8, "ldy < max(1, a stored row or column)"); }
+    if (lds < maxv(i64(1), row ? k : n)) { return bad_argument(10, "lds < max(1, a stored row or column)"); }
+    const i64 gneed = row ? vgemm_work(T(0), Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, n, k, d)
+                          : vgemm_work(T(0), Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, k, n, d);
+    const i64 need = (n + k) * d + gneed;
+    if (work !=@ null && lwork < need) { return bad_argument(12, "lwork below the work size"); }
+    if (n == 0 || k == 0) { return BlasResult::ok(0); }
+    Workspace<T> ws = Workspace(work, need);
+    T* xn = ws.p;
+    T* yn = xn +@ n * d;
+    for 0..n : i { unit_row(layout, d, x, ldx, i, xn +@ i * d); }
+    for 0..k : j { unit_row(layout, d, y, ldy, j, yn +@ j * d); }
+    // Row-major S = Xn Yn^T; column-major S is the row-major S^T = Yn Xn^T.
+    BlasResult res = row
+        ? vgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, n, k, d, T(1), xn, d, yn, d, T(0), s, lds,
+                yn +@ k * d, gneed)
+        : vgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::Trans, k, n, d, T(1), yn, d, xn, d, T(0), s, lds,
+                yn +@ k * d, gneed);
+    return res;
+}
+export function dcosine_similarity(Layout layout, i64 n, i64 k, i64 d, const double* x, i64 ldx, const double* y,
+                                   i64 ldy, double* s, i64 lds, double* work, i64 lwork) -> BlasResult {
+    return cosine_similarity<double>(layout, n, k, d, x, ldx, y, ldy, s, lds, work, lwork);
+}
+export function scosine_similarity(Layout layout, i64 n, i64 k, i64 d, const float* x, i64 ldx, const float* y,
+                                   i64 ldy, float* s, i64 lds, float* work, i64 lwork) -> BlasResult {
+    return cosine_similarity<float>(layout, n, k, d, x, ldx, y, ldy, s, lds, work, lwork);
+}
+// ---- the symmetric tridiagonal eigensolver -----------------------------------------
+
+// ?STEQR (lapack-netlib/SRC/dsteqr.f): the eigenvalues, and optionally eigenvectors, of the
+// symmetric tridiagonal T with diagonal d[0..n) and off-diagonal e[0..n-1), by implicit QL or
+// QR with an implicit shift, whichever the block's ends favour; the block split where an
+// off-diagonal is negligible; each block scaled into range first. Eigenvalues return ascending
+// in d. A plain port: the same tests, shifts, rotations (DLARTG as LAPACK 3.10's safe form),
+// order of operations and ascending sort.
+//   CompZ None: values only. Identity: z returns T's eigenvectors. Vectors: z holds an
+//   orthogonal Q on entry (A = Q T Q^T) and returns A's eigenvectors, Q times T's.
+export enum CompZ { None, Vectors, Identity };
+
+export function steqr_work_size(CompZ compz, i64 n) -> i64 {
+    if (compz == CompZ::None || n <= 1) { return 1; }
+    return 2 * (n - 1);
+}
+
+// lapy2, signed_like (Fortran's SIGN) and lartg are lapack_aux's.
+
+// The eigensystem of [a b; b c] (DLAEV2): rt1 the larger in absolute value, rt2 the other,
+// (cs1, sn1) the unit eigenvector of rt1. DLAE2's values are the same computation.
+function<T> laev2(T a, T b, T c, T* rt1, T* rt2, T* cs1, T* sn1) -> void {
+    const T sm = a + c;
+    const T df = a - c;
+    const T adf = fabs(df);
+    const T tb = b + b;
+    const T ab = fabs(tb);
+    T acmx = c;
+    T acmn = a;
+    if (fabs(a) > fabs(c)) {
+        acmx = a;
+        acmn = c;
+    }
+    T rt = ab * sqrt(T(2));
+    if (adf > ab) {
+        rt = adf * sqrt(T(1) + (ab / adf) * (ab / adf));
+    } else if (adf < ab) {
+        rt = ab * sqrt(T(1) + (adf / ab) * (adf / ab));
+    }
+    int sgn1 = 1;
+    if (sm < T(0)) {
+        *rt1 = T(0.5) * (sm - rt);
+        sgn1 = -1;
+        *rt2 = (acmx / *rt1) * acmn - (b / *rt1) * b;
+    } else if (sm > T(0)) {
+        *rt1 = T(0.5) * (sm + rt);
+        *rt2 = (acmx / *rt1) * acmn - (b / *rt1) * b;
+    } else {
+        *rt1 = T(0.5) * rt;
+        *rt2 = T(-0.5) * rt;
+    }
+    int sgn2 = 1;
+    T cs = df + rt;
+    if (df < T(0)) {
+        cs = df - rt;
+        sgn2 = -1;
+    }
+    if (fabs(cs) > ab) {
+        const T ct = -tb / cs;
+        *sn1 = T(1) / sqrt(T(1) + ct * ct);
+        *cs1 = ct * *sn1;
+    } else if (ab == T(0)) {
+        *cs1 = T(1);
+        *sn1 = T(0);
+    } else {
+        const T tn = -cs / tb;
+        *cs1 = T(1) / sqrt(T(1) + tn * tn);
+        *sn1 = tn * *cs1;
+    }
+    if (sgn1 == sgn2) {
+        const T tn = *cs1;
+        *cs1 = -*sn1;
+        *sn1 = tn;
+    }
+}
+
+// max |d|, |e| over a block (DLANST('M')); NaN if any is.
+function<T> lanst_max(i64 nd, const T* d, const T* e) -> T {
+    T m = T(0);
+    for 0..nd : i {
+        const T a = fabs(d[i]);
+        if (a > m || a != a) { m = a; }
+    }
+    for 0..nd - 1 : i {
+        const T a = fabs(e[i]);
+        if (a > m || a != a) { m = a; }
+    }
+    return m;
+}
+
+// LAPACKE's positions: layout 1, compz 2, n 3, d 4, e 5, z 6, ldz 7, work 8, lwork 9.
+#inline function<T> steqr(Layout layout, CompZ compz, i64 n, T* d, T* e, T* z, i64 ldz, T* work,
+                          i64 lwork) -> BlasResult {
+    const bool vecs = compz != CompZ::None;
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (ldz < 1 || (vecs && ldz < n)) { return bad_argument(7, "ldz < max(1, n)"); }
+    if (vecs && (work ==@ null || lwork < steqr_work_size(compz, n))) {
+        return bad_argument(9, "lwork below steqr_work_size(compz, n)");
+    }
+    if (n == 0) { return BlasResult::ok(0); }
+    VecView<T> zc = VecView(z, layout == Layout::RowMajor, ldz);
+    if (n == 1) {
+        if (compz == CompZ::Identity) { z[0] = T(1); }
+        return BlasResult::ok(0);
+    }
+    const T eps = eps_of(T(0));
+    const T eps2 = eps * eps;
+    const T safmin = sfmin_of(T(0));
+    const T safmax = T(1) / safmin;
+    const T ssfmax = sqrt(safmax) / T(3);
+    const T ssfmin = sqrt(safmin) / eps2;
+    if (compz == CompZ::Identity) { set_identity(zc, n, n); }
+    T* wc = work;
+    T* ws = work +@ (n - 1);
+    const i64 nmaxit = n * 30;
+    i64 jtot = 0;
+    i64 l1 = 0;
+    while (l1 < n) {
+        if (l1 > 0) { e[l1 - 1] = T(0); }
+        // the block [l1, m]: up to the first negligible off-diagonal
+        i64 m = n - 1;
+        for l1..n - 1 : mm {
+            const T tst = fabs(e[mm]);
+            if (tst == T(0)) {
+                m = mm;
+                break;
+            }
+            if (tst <= (sqrt(fabs(d[mm])) * sqrt(fabs(d[mm + 1]))) * eps) {
+                e[mm] = T(0);
+                m = mm;
+                break;
+            }
+        }
+        i64 l = l1;
+        const i64 lsv = l;
+        i64 lend = m;
+        const i64 lendsv = lend;
+        l1 = m + 1;
+        if (lend == l) { continue; }
+        const T anorm = lanst_max(lend - l + 1, d +@ l, e +@ l);
+        int iscale = 0;
+        if (anorm == T(0)) { continue; }
+        if (anorm > ssfmax) {
+            iscale = 1;
+            lascl(lend - l + 1, d +@ l, 1, anorm, ssfmax);
+            lascl(lend - l, e +@ l, 1, anorm, ssfmax);
+        } else if (anorm < ssfmin) {
+            iscale = 2;
+            lascl(lend - l + 1, d +@ l, 1, anorm, ssfmin);
+            lascl(lend - l, e +@ l, 1, anorm, ssfmin);
+        }
+        // QL when the block's bottom is the larger end, QR when its top is
+        if (fabs(d[lend]) < fabs(d[l])) {
+            lend = lsv;
+            l = lendsv;
+        }
+        if (lend > l) {
+            bool going = true;
+            while (going) {
+                i64 mq = lend;
+                for l..lend : mm {
+                    const T tst = fabs(e[mm]) * fabs(e[mm]);
+                    if (tst <= (eps2 * fabs(d[mm])) * fabs(d[mm + 1]) + safmin) {
+                        mq = mm;
+                        break;
+                    }
+                }
+                if (mq < lend) { e[mq] = T(0); }
+                T p = d[l];
+                if (mq == l) {
+                    // an eigenvalue found
+                    d[l] = p;
+                    l += 1;
+                    going = l <= lend;
+                } else if (mq == l + 1) {
+                    T rt1 = T(0);
+                    T rt2 = T(0);
+                    T c = T(0);
+                    T s = T(0);
+                    laev2(d[l], e[l], d[l + 1], &rt1, &rt2, &c, &s);
+                    if (vecs) {
+                        wc[l] = c;
+                        ws[l] = s;
+                        lasr(zc, n, l, 2, wc +@ l, ws +@ l, false);
+                    }
+                    d[l] = rt1;
+                    d[l + 1] = rt2;
+                    e[l] = T(0);
+                    l += 2;
+                    going = l <= lend;
+                } else if (jtot == nmaxit) {
+                    going = false;
+                } else {
+                    jtot += 1;
+                    T g = (d[l + 1] - p) / (T(2) * e[l]);
+                    T r = lapy2(g, T(1));
+                    g = d[mq] - p + (e[l] / (g + signed_like(r, g)));
+                    T s = T(1);
+                    T c = T(1);
+                    p = T(0);
+                    for 0..mq - l : t {
+                        const i64 i = mq - 1 - i64(t);
+                        const T f = s * e[i];
+                        const T b = c * e[i];
+                        lartg(g, f, &c, &s, &r);
+                        if (i != mq - 1) { e[i + 1] = r; }
+                        g = d[i + 1] - p;
+                        r = (d[i] - g) * s + T(2) * c * b;
+                        p = s * r;
+                        d[i + 1] = g + p;
+                        g = c * r - b;
+                        if (vecs) {
+                            wc[i] = c;
+                            ws[i] = -s;
+                        }
+                    }
+                    if (vecs) { lasr(zc, n, l, mq - l + 1, wc +@ l, ws +@ l, false); }
+                    d[l] = d[l] - p;
+                    e[l] = g;
+                }
+            }
+        } else {
+            bool going = true;
+            while (going) {
+                i64 mq = lend;
+                for 0..l - lend : t {
+                    const i64 mm = l - i64(t);
+                    const T tst = fabs(e[mm - 1]) * fabs(e[mm - 1]);
+                    if (tst <= (eps2 * fabs(d[mm])) * fabs(d[mm - 1]) + safmin) {
+                        mq = mm;
+                        break;
+                    }
+                }
+                if (mq > lend) { e[mq - 1] = T(0); }
+                T p = d[l];
+                if (mq == l) {
+                    d[l] = p;
+                    l -= 1;
+                    going = l >= lend;
+                } else if (mq == l - 1) {
+                    T rt1 = T(0);
+                    T rt2 = T(0);
+                    T c = T(0);
+                    T s = T(0);
+                    laev2(d[l - 1], e[l - 1], d[l], &rt1, &rt2, &c, &s);
+                    if (vecs) {
+                        wc[mq] = c;
+                        ws[mq] = s;
+                        lasr(zc, n, l - 1, 2, wc +@ mq, ws +@ mq, true);
+                    }
+                    d[l - 1] = rt1;
+                    d[l] = rt2;
+                    e[l - 1] = T(0);
+                    l -= 2;
+                    going = l >= lend;
+                } else if (jtot == nmaxit) {
+                    going = false;
+                } else {
+                    jtot += 1;
+                    T g = (d[l - 1] - p) / (T(2) * e[l - 1]);
+                    T r = lapy2(g, T(1));
+                    g = d[mq] - p + (e[l - 1] / (g + signed_like(r, g)));
+                    T s = T(1);
+                    T c = T(1);
+                    p = T(0);
+                    for mq..l : i {
+                        const T f = s * e[i];
+                        const T b = c * e[i];
+                        lartg(g, f, &c, &s, &r);
+                        if (i != mq) { e[i - 1] = r; }
+                        g = d[i] - p;
+                        r = (d[i + 1] - g) * s + T(2) * c * b;
+                        p = s * r;
+                        d[i] = g + p;
+                        g = c * r - b;
+                        if (vecs) {
+                            wc[i] = c;
+                            ws[i] = s;
+                        }
+                    }
+                    if (vecs) { lasr(zc, n, mq, l - mq + 1, wc +@ mq, ws +@ mq, true); }
+                    d[l] = d[l] - p;
+                    e[l - 1] = g;
+                }
+            }
+        }
+        // the block's scaling undone
+        if (iscale == 1) {
+            lascl(lendsv - lsv + 1, d +@ lsv, 1, ssfmax, anorm);
+            lascl(lendsv - lsv, e +@ lsv, 1, ssfmax, anorm);
+        } else if (iscale == 2) {
+            lascl(lendsv - lsv + 1, d +@ lsv, 1, ssfmin, anorm);
+            lascl(lendsv - lsv, e +@ lsv, 1, ssfmin, anorm);
+        }
+        // Out of iterations: unconverged if an off-diagonal is left. (DSTEQR returns INFO = 0
+        // unsorted when none is; the remaining blocks are then 1 x 1, so this sorts instead.)
+        if (jtot >= nmaxit) {
+            int unconverged = 0;
+            for 0..n - 1 : i { if (e[i] != T(0)) { unconverged += 1; } }
+            if (unconverged > 0) { return BlasResult::error(SolveError::no_convergence(unconverged)); }
+        }
+    }
+    // ascending; a selection sort when vectors move with the values (fewest swaps)
+    for 0..n - 1 : t {
+        const i64 i = i64(t);
+        i64 k = i;
+        T p = d[i];
+        for i + 1..n : j {
+            if (d[j] < p) {
+                k = j;
+                p = d[j];
+            }
+        }
+        if (k != i) {
+            d[k] = d[i];
+            d[i] = p;
+            if (vecs) { vswap(n, vec_of(zc, i), zc.inc, vec_of(zc, k), zc.inc); }
+        }
+    }
+    return BlasResult::ok(0);
+}
+export function dsteqr(Layout layout, CompZ compz, i64 n, double* d, double* e, double* z, i64 ldz, double* work,
+                       i64 lwork) -> BlasResult {
+    return steqr<double>(layout, compz, n, d, e, z, ldz, work, lwork);
+}
+export function ssteqr(Layout layout, CompZ compz, i64 n, float* d, float* e, float* z, i64 ldz, float* work,
+                       i64 lwork) -> BlasResult {
+    return steqr<float>(layout, compz, n, d, e, z, ldz, work, lwork);
+}
+
+// ---- the dense symmetric eigensolver ----------------------------------------------
+
+// ?SYEV (lapack-netlib/SRC/dsyev.f): every eigenvalue of a symmetric A, ascending in w, and
+// with Jobz Vectors the orthonormal eigenvectors over A, w[k]'s in column k. As DSYEV: A
+// scaled into [sqrt(smlnum), sqrt(bignum)] when its largest element is outside it, reduced to
+// a tridiagonal T = Q^T A Q by Householder reflectors (DSYTD2, the lower triangle's form),
+// Q formed from them (DORGTR: the reflectors shifted a column right, then DORG2R on the
+// trailing block), and T's eigensystem by ?steqr on Q; the values scaled back.
+// What differs, and why:
+//   * The reduction runs on a full symmetric copy in the workspace, column-major: the core has
+//     no ?symv or ?syr2, so DSYTD2's x = tau A v is a ?gemv and its rank-2 update
+//     A -= v w^T + w v^T two ?ger. The copy is also what lets either layout and either `uplo`
+//     share one path: A's stored triangle is read into it, the other triangle never.
+//   * Unblocked throughout: DSYTRD's blocked panel (DLATRD) starts at n = 32 in LAPACK; a
+//     consumer that needs large n measures against it first.
+export enum Jobz { None, Vectors };
+
+export function syev_work_size(i64 n) -> i64 {
+    if (n <= 0) { return 1; }
+    // the copy, e, tau and the product vector, then org2r's or steqr's scratch
+    return n * n + 3 * n + maxv(n, 2 * (n - 1));
+}
+
+// A's (i, j) in either layout.
+function<T> elem(T* a, i64 lda, bool rowmajor, i64 i, i64 j) -> T* { return a +@ (rowmajor ? i * lda + j : i + j * lda); }
+
+function<T> syev(Layout layout, Jobz jobz, Uplo uplo, i64 n, T* a, i64 lda, T* w, T* work, i64 lwork) -> BlasResult {
+    if (n < 0) { return bad_argument(4, "n < 0"); }
+    if (lda < maxv(i64(1), n)) { return bad_argument(6, "lda < max(1, n)"); }
+    if (work ==@ null || lwork < syev_work_size(n)) { return bad_argument(9, "lwork below syev_work_size(n)"); }
+    if (n == 0) { return BlasResult::ok(0); }
+    const bool vecs = jobz == Jobz::Vectors;
+    const bool rowmajor = layout == Layout::RowMajor;
+    T* c = work;                    // the full copy, column-major, n x n
+    T* e = c +@ n * n;
+    T* tau = e +@ n;
+    T* y = tau +@ n;
+    T* scratch = y +@ n;
+    const i64 lscratch = lwork - (n * n + 3 * n);
+    // The stored triangle, both ways into the copy. Upper in one layout is lower in the other.
+    const bool lower = (uplo == Uplo::Lower) != rowmajor;
+    for 0..n : j {
+        for j..n : i {
+            const T v = lower ? *elem(a, lda, false, i, j) : *elem(a, lda, false, j, i);
+            c[i + j * n] = v;
+            c[j + i * n] = v;
+        }
+    }
+    // DSYEV's scaling: the largest magnitude into [rmin, rmax].
+    const T eps = T(2) * eps_of(T(0));
+    const T smlnum = sfmin_of(T(0)) / eps;
+    const T rmin = sqrt(smlnum);
+    const T rmax = sqrt(T(1) / smlnum);
+    T anrm = T(0);
+    for 0..n * n : k {
+        const T x = fabs(c[k]);
+        if (x > anrm || x != x) { anrm = x; }
+    }
+    T sigma = T(1);
+    if (anrm > T(0) && anrm < rmin) { sigma = rmin / anrm; }
+    if (anrm > rmax) { sigma = rmax / anrm; }
+    if (sigma != T(1)) { lascl_matrix(n, n, c, n, T(1), sigma); }
+    if (n == 1) {
+        w[0] = c[0] / sigma;
+        if (vecs) { *elem(a, lda, rowmajor, 0, 0) = T(1); }
+        return BlasResult::ok(0);
+    }
+    // DSYTD2, lower: H(i) = I - tau v v^T, v = (0, .., 0, 1, c(i+2.., i)), takes column i's
+    // entries below the subdiagonal to zero.
+    for 0..n - 1 : i {
+        const i64 m = n - i - 1;
+        T* v = c +@ (i + 1 + i * n);
+        T* a22 = c +@ (i + 1 + (i + 1) * n);
+        const T taui = larfg(m, v, c +@ (minv(i + 2, n - 1) + i * n), 1);
+        e[i] = *v;
+        if (taui != T(0)) {
+            *v = T(1);
+            must(vgemv(Layout::ColMajor, Transpose::NoTrans, m, m, taui, a22, n, v, 1, T(0), y, 1));
+            const T alpha = T(-0.5) * taui * vdot(m, y, 1, v, 1);
+            vaxpy(m, alpha, v, 1, y, 1);
+            must(vger(Layout::ColMajor, m, m, T(-1), v, 1, y, 1, a22, n));
+            must(vger(Layout::ColMajor, m, m, T(-1), y, 1, v, 1, a22, n));
+            *v = e[i];
+        }
+        w[i] = c[i + i * n];
+        tau[i] = taui;
+    }
+    w[n - 1] = c[(n - 1) + (n - 1) * n];
+    BlasResult r = BlasResult::ok(0);
+    if (vecs) {
+        // DORGTR, lower: each reflector's tail a column right (column j from j - 1), the first
+        // row and column the identity's, then DORG2R on the trailing n - 1 square.
+        for (i64 j = n - 1; j >= 1; --j) {
+            for 0..j : i { c[i + j * n] = T(0); }
+            for j + 1..n : i { c[i + j * n] = c[i + (j - 1) * n]; }
+        }
+        c[0] = T(1);
+        for 1..n : i { c[i] = T(0); }
+        org2r(n - 1, n - 1, n - 1, c +@ (1 + n), n, tau, scratch);
+        r = steqr(Layout::ColMajor, CompZ::Vectors, n, w, e, c, n, scratch, lscratch);
+        for 0..n : k {
+            for 0..n : i { *elem(a, lda, rowmajor, i, k) = c[i + k * n]; }
+        }
+    } else {
+        r = steqr(Layout::ColMajor, CompZ::None, n, w, e, c, n, scratch, lscratch);
+    }
+    if (sigma != T(1)) { vscal(n, T(1) / sigma, w, 1); }
+    return r;
+}
+
+export function dsyev(Layout layout, Jobz jobz, Uplo uplo, i64 n, double* a, i64 lda, double* w, double* work,
+                      i64 lwork) -> BlasResult {
+    return syev<double>(layout, jobz, uplo, n, a, lda, w, work, lwork);
+}
+export function ssyev(Layout layout, Jobz jobz, Uplo uplo, i64 n, float* a, i64 lda, float* w, float* work,
+                      i64 lwork) -> BlasResult {
+    return syev<float>(layout, jobz, uplo, n, a, lda, w, work, lwork);
+}
+// ?syev by precision (blas's v-overloads' reason).
+export function vsyev(Layout layout, Jobz jobz, Uplo uplo, i64 n, double* a, i64 lda, double* w, double* work,
+                      i64 lwork) -> BlasResult {
+    return dsyev(layout, jobz, uplo, n, a, lda, w, work, lwork);
+}
+export function vsyev(Layout layout, Jobz jobz, Uplo uplo, i64 n, float* a, i64 lda, float* w, float* work,
+                      i64 lwork) -> BlasResult {
+    return ssyev(layout, jobz, uplo, n, a, lda, w, work, lwork);
+}
+
+// ---- power iteration and Lanczos on an operator ------------------------------------
+
+// The dominant eigenpair of a SYMMETRIC operator by power iteration: x_{k+1} = A x_k / ||A x_k||,
+// lambda the Rayleigh quotient x^T A x, stopped when the residual ||A x - lambda x|| is within
+// tol |lambda|. x is the start on entry (any nonzero vector) and the eigenvector estimate on
+// exit. ok(iterations); no_convergence(maxit) with lambda and x the last estimates.
+// Positions: op 1, x 2, maxit 3, tol 4, eig 5, work 6, lwork 7. Workspace: n.
+export function power_iteration_work_size(i64 n) -> i64 { return n > 1 ? n : 1; }
+
+#inline function<T, O> power_iteration(O op, T* x, i64 maxit, T tol, T* eig, T* work, i64 lwork) -> BlasResult {
+    const i64 n = op.n;
+    if (n < 1) { return bad_argument(1, "the operator's n < 1"); }
+    if (maxit < 1) { return bad_argument(3, "maxit < 1"); }
+    if (!(tol > T(0))) { return bad_argument(4, "tol <= 0"); }
+    if (work !=@ null && lwork < power_iteration_work_size(n)) { return bad_argument(7, "lwork below the work size"); }
+    const T nx = vnrm2(n, x, 1);
+    if (nx == T(0)) { return bad_argument(2, "x is zero"); }
+    Workspace<T> ws = Workspace(work, n);
+    T* y = ws.p;
+    vscal(n, T(1) / nx, x, 1);
+    T lam = T(0);
+    BlasResult res = BlasResult::error(SolveError::no_convergence(int(maxit)));
+    for 1..maxit + 1 : it {
+        apply_op(op, x, y);
+        lam = vdot(n, x, 1, y, 1);
+        T rr = T(0);
+        for 0..n : i {
+            const T r = y[i] - lam * x[i];
+            rr += r * r;
+        }
+        const T ny = vnrm2(n, y, 1);
+        if (ny == T(0)) {
+            // x is in the null space: an exact eigenvalue 0, x its vector
+            lam = T(0);
+            res = BlasResult::ok(int(it));
+            break;
+        }
+        vcopy(n, y, 1, x, 1);
+        vscal(n, T(1) / ny, x, 1);
+        if (sqrt(rr) <= tol * fabs(lam)) {
+            res = BlasResult::ok(int(it));
+            break;
+        }
+    }
+    *eig = lam;
+    return res;
+}
+export function dpower_iteration(LinOpD op, double* x, i64 maxit, double tol, double* eig, double* work,
+                                 i64 lwork) -> BlasResult {
+    return power_iteration<double, LinOpD>(op, x, maxit, tol, eig, work, lwork);
+}
+export function spower_iteration(LinOpS op, float* x, i64 maxit, float tol, float* eig, float* work,
+                                 i64 lwork) -> BlasResult {
+    return power_iteration<float, LinOpS>(op, x, maxit, tol, eig, work, lwork);
+}
+
+// k steps of Lanczos on a SYMMETRIC operator from v0, with full reorthogonalization (classical
+// Gram-Schmidt twice against every basis vector, through gemv), and the Ritz values of the
+// k x k tridiagonal T = Q^T A Q by ?steqr: theta ascending, so theta[0] and theta[steps - 1]
+// bound the spectrum from inside (the condition number and the spread), and
+// bound[i] = |beta_k s_{k,i}| = ||A x_i - theta_i x_i|| for the Ritz pair. With `ritz` non-null
+// the Ritz vectors X = Q S go there (n x steps, column-major, leading dimension ldr).
+// Stops early where the Krylov space is invariant (beta below n eps ||T||): ok(steps), the
+// number of Ritz values written.
+// Positions: op 1, v0 2, k 3, theta 4, bound 5, ritz 6, ldr 7, work 8, lwork 9.
+// (the basis, w, four k-vectors, T's eigenvectors, steqr's work, and the Ritz-vector gemm's)
+function<T> lanczos_need(i64 n, i64 k, T z) -> i64 {
+    return n * k + n + 4 * k + k * k + steqr_work_size(CompZ::Identity, k) +
+           vgemm_work(z, Layout::ColMajor, Transpose::NoTrans, Transpose::NoTrans, n, k, k);
+}
+export function lanczos_work_size(i64 n, i64 k) -> i64 { return lanczos_need(n, k, 0.0); }
+export function lanczos_work_size_f(i64 n, i64 k) -> i64 { return lanczos_need(n, k, float(0)); }
+
+#inline function<T, O> lanczos(O op, const T* v0, i64 k, T* theta, T* bound, T* ritz, i64 ldr, T* work,
+                               i64 lwork) -> BlasResult {
+    const i64 n = op.n;
+    if (n < 1) { return bad_argument(1, "the operator's n < 1"); }
+    if (k < 1 || k > n) { return bad_argument(3, "k < 1 or k > n"); }
+    if (ritz !=@ null && ldr < n) { return bad_argument(7, "ldr < n"); }
+    const i64 need = lanczos_need(n, k, T(0));
+    if (work !=@ null && lwork < need) { return bad_argument(9, "lwork below lanczos_work_size(n, k)"); }
+    const T nv = vnrm2(n, v0, 1);
+    if (nv == T(0)) { return bad_argument(2, "v0 is zero"); }
+    Workspace<T> ws = Workspace(work, need);
+    T* q = ws.p;                // n x k, column j the basis vector q_j
+    T* w = q +@ n * k;          // n
+    T* h = w +@ n;              // k: one Gram-Schmidt pass's coefficients
+    T* alpha = h +@ k;          // k
+    T* beta = alpha +@ k;       // k
+    T* off = beta +@ k;         // k: T's off-diagonal for steqr (it overwrites)
+    T* s = off +@ k;            // k x k: T's eigenvectors
+    T* sw = s +@ k * k;         // steqr's work
+    T* gw = sw +@ steqr_work_size(CompZ::Identity, k);   // the Ritz-vector gemm's
+    vcopy(n, v0, 1, q, 1);
+    vscal(n, T(1) / nv, q, 1);
+    const T eps = eps_of(T(0));
+    T tnorm = T(0);
+    i64 steps = 0;
+    for 0..k : jt {
+        const i64 j = i64(jt);
+        T* qj = q +@ j * n;
+        apply_op(op, qj, w);
+        // w -= Q h twice (CGS2), against q_0 .. q_j; alpha_j = q_j^T A q_j is the q_j part
+        T aj = T(0);
+        for 0..2 : pass {
+            must(vgemv(Layout::ColMajor, Transpose::Trans, n, j + 1, T(1), q, n, w, 1, T(0), h, 1));
+            must(vgemv(Layout::ColMajor, Transpose::NoTrans, n, j + 1, T(-1), q, n, h, 1, T(1), w, 1));
+            aj += h[j];
+        }
+        alpha[j] = aj;
+        beta[j] = vnrm2(n, w, 1);
+        tnorm = maxv(tnorm, fabs(aj) + beta[j] + (j > 0 ? beta[j - 1] : T(0)));
+        steps = j + 1;
+        if (beta[j] <= T(n) * eps * tnorm) {
+            beta[j] = T(0);
+            break;
+        }
+        if (j + 1 < k) {
+            vcopy(n, w, 1, q +@ (j + 1) * n, 1);
+            vscal(n, T(1) / beta[j], q +@ (j + 1) * n, 1);
+        }
+    }
+    vcopy(steps, alpha, 1, theta, 1);
+    if (steps > 1) { vcopy(steps - 1, beta, 1, off, 1); }
+    BlasResult res = steqr<T>(Layout::ColMajor, CompZ::Identity, steps, theta, off, s, steps, sw,
+                              steqr_work_size(CompZ::Identity, steps));
+    if (res.tag == BlasResult::ok) {
+        const T bk = beta[steps - 1];
+        for 0..steps : i { bound[i] = fabs(bk * s[i * steps + (steps - 1)]); }
+        if (ritz !=@ null) {
+            res = vgemm(Layout::ColMajor, Transpose::NoTrans, Transpose::NoTrans, n, steps, steps, T(1), q, n, s,
+                        steps, T(0), ritz, ldr, gw,
+                        vgemm_work(T(0), Layout::ColMajor, Transpose::NoTrans, Transpose::NoTrans, n, steps, steps));
+        }
+    }
+    if (res.tag != BlasResult::ok) { return res; }
+    return BlasResult::ok(int(steps));
+}
+export function dlanczos(LinOpD op, const double* v0, i64 k, double* theta, double* bound, double* ritz, i64 ldr,
+                         double* work, i64 lwork) -> BlasResult {
+    return lanczos<double, LinOpD>(op, v0, k, theta, bound, ritz, ldr, work, lwork);
+}
+export function slanczos(LinOpS op, const float* v0, i64 k, float* theta, float* bound, float* ritz, i64 ldr,
+                         float* work, i64 lwork) -> BlasResult {
+    return lanczos<float, LinOpS>(op, v0, k, theta, bound, ritz, ldr, work, lwork);
+}

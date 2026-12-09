@@ -1,0 +1,96 @@
+// Self-test: shifts whose count is a register, at every width, against the same shift done
+// a bit at a time (doubling for a left shift, halving for a right one), so that no shift
+// instruction is on the expected side. The 4- and 8-byte ones compile to the BMI2 forms
+// (shlx / shrx / sarx), which take the count in any register and keep their source; the
+// 1- and 2-byte ones stay shifts by cl. A shift that read the wrong register for its count,
+// or lost its source because the result was put there, shows here as a wrong value.
+import testkit;
+
+#noinline function shl64(u64 x, u64 n) -> u64 { return x << n; }
+#noinline function shr64(u64 x, u64 n) -> u64 { return x >> n; }
+#noinline function sar64(i64 x, i64 n) -> i64 { return x >> n; }
+#noinline function shl32(u32 x, u32 n) -> u32 { return x << n; }
+#noinline function shr32(u32 x, u32 n) -> u32 { return x >> n; }
+#noinline function sar32(int x, int n) -> int { return x >> n; }
+#noinline function shl16(u16 x, u16 n) -> u16 { return x << n; }
+#noinline function shr8(u8 x, u8 n) -> u8 { return x >> n; }
+
+// The source read again after two shifts of it, and the count in the last argument register.
+#noinline function both(u64 x, u64 a, u64 b, u64 n) -> u64 { return (x >> n) + (x << n) + a * b + x; }
+
+// The count is the first argument: where a shift by cl wants it, and where the value is not.
+#noinline function count_first(u64 n, u64 x) -> u64 { return (x << n) ^ (x >> n); }
+
+// A shift whose count is itself a shift's result.
+#noinline function nested(u64 x, u64 n) -> u64 { return x >> (n >> 1); }
+
+// A constant shifted by a variable, in a loop: the constant stays loaded across the trips.
+#noinline function table_sum(const u8* p, int n) -> u64 {
+    u64 s = 0;
+    for 0..n : i { s += (u64(0x1122334455667788) >> (u64(p[i] & 7) * 8)) & 255; }
+    return s;
+}
+
+function slow_shl(u64 x, u64 n) -> u64 { u64 r = x; for 0..n : _ { r = r + r; } return r; }
+function slow_shr(u64 x, u64 n) -> u64 { u64 r = x; for 0..n : _ { r = r / 2; } return r; }
+// An arithmetic shift right of a negative value is the one's complement of the logical
+// shift of its one's complement.
+function slow_sar(i64 x, u64 n) -> i64 {
+    if (x >= 0) { return i64(slow_shr(x, n)); }
+    return -1 - i64(slow_shr(u64(-1 - x), n));
+}
+
+function main() -> int {
+    int wrong64 = 0;
+    int wrong32 = 0;
+    u64 v = 0x9E3779B97F4A7C15;
+    for 0..64 : n {
+        v = v * 6364136223846793005 + 1442695040888963407;
+        if (shl64(v, n) != slow_shl(v, n)) { ++wrong64; }
+        if (shr64(v, n) != slow_shr(v, n)) { ++wrong64; }
+        if (sar64(i64(v), i64(n)) != slow_sar(i64(v), n)) { ++wrong64; }
+        if (both(v, 3, 5, n) != slow_shr(v, n) + slow_shl(v, n) + 15 + v) { ++wrong64; }
+        if (count_first(n, v) != (slow_shl(v, n) ^ slow_shr(v, n))) { ++wrong64; }
+        if (nested(v, n) != slow_shr(v, n / 2)) { ++wrong64; }
+    }
+    for 0..32 : n {
+        v = v * 6364136223846793005 + 1442695040888963407;
+        const u32 w = u32(v >> 32);
+        if (shl32(w, u32(n)) != u32(slow_shl(w, n) & 0xFFFFFFFF)) { ++wrong32; }
+        if (shr32(w, u32(n)) != u32(slow_shr(w, n))) { ++wrong32; }
+        const int si = int(w);
+        if (i64(sar32(si, int(n))) != slow_sar(si, n)) { ++wrong32; }
+    }
+    int wrong_narrow = 0;
+    for 0..16 : n {
+        if (shl16(0xBEEF, u16(n)) != u16(slow_shl(0xBEEF, n) & 0xFFFF)) { ++wrong_narrow; }
+    }
+    for 0..8 : n {
+        if (shr8(0xA5, u8(n)) != u8(slow_shr(0xA5, n))) { ++wrong_narrow; }
+    }
+
+    int fails = 0;
+    fails += eq_i("64-bit shifts at every count", wrong64, 0);
+    fails += eq_i("32-bit shifts at every count", wrong32, 0);
+    fails += eq_i("16- and 8-bit shifts at every count", wrong_narrow, 0);
+
+    // A count past the width is taken modulo the register form's own: 64 at 8 bytes, 32 at 4.
+    fails += eq_u64("a 64-bit shift by 64 is a shift by 0", shl64(5, 64), 5);
+    fails += eq_u64("a 64-bit shift by 65 is a shift by 1", shr64(8, 65), 4);
+    fails += eq_u64("a 32-bit shift by 32 is a shift by 0", shl32(5, 32), 5);
+    fails += eq_u64("a 32-bit shift by 33 is a shift by 1", shr32(8, 33), 4);
+    fails += eq_i("a 32-bit arithmetic shift by 31 keeps the sign", sar32(-2147483647 - 1, 31), -1);
+    fails += eq_i64("a 64-bit arithmetic shift by 63 keeps the sign", sar64(-9223372036854775807 - 1, 63), -1);
+
+    u8<16> idx;
+    for 0..16 : i { idx[i] = u8(i * 5 + 3); }
+    // The bytes of 0x1122334455667788 from the low end.
+    u64<8> bytes;
+    bytes[0] = 0x88; bytes[1] = 0x77; bytes[2] = 0x66; bytes[3] = 0x55;
+    bytes[4] = 0x44; bytes[5] = 0x33; bytes[6] = 0x22; bytes[7] = 0x11;
+    u64 want_sum = 0;
+    for 0..16 : i { want_sum += bytes[(i * 5 + 3) & 7]; }
+    fails += eq_u64("a constant shifted by a byte of each element", table_sum(&idx[0], 16), want_sum);
+    fails += eq_u64("the same over no elements", table_sum(&idx[0], 0), 0);
+    return fails;
+}

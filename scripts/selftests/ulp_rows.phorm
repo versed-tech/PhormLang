@@ -1,0 +1,66 @@
+// ulp_rows -- a function against correctly rounded reference rows (math_ref.phorm's and
+// activation_ref.phorm's shape: input bits, result bits), shared by the math and activations
+// self-tests.
+import memory;    // alloc, free, bit_cast
+import string;
+import testkit;   // eq_i, ok
+
+// A float's bits B as a position on one number line, so that the distance between two
+// positions is the count of values between them, across binades and through zero.
+export function<B> ordered(B b) -> i64 {
+    const B sign = B(1) << B(sizeof<B>() * 8 - 1);
+    const i64 m = i64(b & (sign - B(1)));
+    return (b & sign) != B(0) ? -m : m;
+}
+export function<T, B> ulps(T got, B want) -> i64 {
+    const i64 a = ordered(bit_cast<B>(got));
+    const i64 b = ordered(want);
+    return a > b ? a - b : b - a;
+}
+
+function<T> no_scale(T x) -> T { return T(0.0); }
+
+// check where the result is a sum of terms that cancel (a derivative's zero, as silu' at -1.278):
+// there no ulp bound is reachable without extended precision -- the condition number is infinite --
+// so a row also passes if its error is within `tol` of `scale(x)`, the terms' summed magnitude.
+// The report counts those rows apart. check is this with no such rows.
+export function<T, B> check_scaled(const B* ref, i64 rows, const char* name, i64 bound, T tol,
+                                   function_ptr(T) -> T scale, function_ptr(T) -> T elem,
+                                   function_ptr(i64, const T*, T*) -> void bulk) -> int {
+    T* x = alloc(rows * i64(sizeof<T>()));
+    T* y = alloc(rows * i64(sizeof<T>()));
+    for 0..rows : i { x[i] = bit_cast<T>(ref[2 * i]); }
+    bulk(rows, x, y);
+    i64 worst = 0;
+    i64 at = 0;
+    i64 split = 0;
+    i64 off = 0;
+    i64 scaled = 0;
+    for 0..rows : i {
+        const T s = elem(x[i]);
+        if (bit_cast<B>(s) != bit_cast<B>(y[i])) { split += 1; }
+        const i64 u = ulps<T, B>(s, ref[2 * i + 1]);
+        if (u != 0) { off += 1; }
+        const T err = s - bit_cast<T>(ref[2 * i + 1]);
+        if (u > bound && (err < T(0.0) ? -err : err) <= tol * scale(x[i])) {
+            scaled += 1;
+            continue;
+        }
+        if (u > worst) { worst = u; at = i; }
+    }
+    const string near = scaled > 0 ? ` ({scaled} more within {tol} of the terms' size)` : string("");
+    print(`  {name}: {off} of {rows} not correctly rounded, max {worst} ulp at x = {x[at]}{near}`);
+    free(x);
+    free(y);
+    int f = 0;
+    f += eq_i(`{name}: the buffer form gives the element form's bits`, int(split), 0);
+    f += ok(`{name}: within {bound} ulp of correctly rounded`, worst <= bound);
+    return f;
+}
+
+// A function over `rows` rows of (input bits, correctly rounded result bits): the largest
+// ulp distance within `bound`, and the buffer form giving the element form's bits.
+export function<T, B> check(const B* ref, i64 rows, const char* name, i64 bound, function_ptr(T) -> T elem,
+                            function_ptr(i64, const T*, T*) -> void bulk) -> int {
+    return check_scaled<T, B>(ref, rows, name, bound, T(0.0), no_scale<T>, elem, bulk);
+}

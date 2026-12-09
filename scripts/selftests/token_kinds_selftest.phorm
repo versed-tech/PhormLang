@@ -1,0 +1,61 @@
+// token_kinds_selftest.phorm -- compiler's TOKEN_* are the lexer's Token::Type values. A token's
+// kind reaches Phorm as the C++ enum's ordinal, which moves when a token type is added before it;
+// lsp's bare ordinals had drifted (32 read as DOT is SCOPE, so every member completion came back
+// empty, and ranges and directives were mis-highlighted). One token of each kind lsp reads,
+// lexed, and checked against its constant.
+import string;
+import compiler;
+import testkit;
+
+const char* SOURCE = "import string;
+#if (1 == 1)
+function f(int* p) -> int {
+    int a = 1 + 2;
+    char c = 'c';
+    double d = 1.5;
+    float g = 1.5f;
+    for 0..3 : i { a += i; }
+    for 0..=3 : j { a += j; }
+    ++a;
+    ++@p;
+    string s = \"s\";
+    string t = `x`;
+    return a.b::c;
+}
+#endif
+";
+
+// Whether some token with this text has this kind (a text such as `c` lexes as both an
+// identifier and a char literal here).
+function has_token(const CompileResult* r, const char* text, int kind) -> bool {
+    for r.tokens : t {
+        if (t.kind == kind && t.text == text) { return true; }
+    }
+    return false;
+}
+
+function main() -> int {
+    expect_checks(19);
+    int fails = 0;
+    CompileResult r = compile(SOURCE);
+    fails += ok("KEYWORD", has_token(&r, "function", TOKEN_KEYWORD));
+    fails += ok("IDENTIFIER", has_token(&r, "a", TOKEN_IDENTIFIER));
+    fails += ok("INT_LITERAL", has_token(&r, "1", TOKEN_INT_LITERAL));
+    fails += ok("FLOAT_LITERAL", has_token(&r, "1.5f", TOKEN_FLOAT_LITERAL));
+    fails += ok("DOUBLE_LITERAL", has_token(&r, "1.5", TOKEN_DOUBLE_LITERAL));
+    fails += ok("CHAR_LITERAL", has_token(&r, "c", TOKEN_CHAR_LITERAL));
+    fails += ok("STRING_LITERAL", has_token(&r, "s", TOKEN_STRING_LITERAL));
+    fails += ok("OPERATOR", has_token(&r, "+", TOKEN_OPERATOR));
+    fails += ok("INCREMENT", has_token(&r, "++", TOKEN_INCREMENT));
+    fails += ok("POINTER_INC_PREFIX", has_token(&r, "++@", TOKEN_POINTER_INC_PREFIX));
+    fails += ok("SEMICOLON", has_token(&r, ";", TOKEN_SEMICOLON));
+    fails += ok("LBRACE", has_token(&r, "{", TOKEN_LBRACE));
+    fails += ok("ARROW", has_token(&r, "->", TOKEN_ARROW));
+    fails += ok("SCOPE", has_token(&r, "::", TOKEN_SCOPE));
+    fails += ok("DOT", has_token(&r, ".", TOKEN_DOT));
+    fails += ok("RANGE", has_token(&r, "..", TOKEN_RANGE));
+    fails += ok("RANGE_INCLUSIVE", has_token(&r, "..=", TOKEN_RANGE_INCLUSIVE));
+    fails += ok("SIGIL_LITERAL", has_token(&r, "", TOKEN_SIGIL_LITERAL));
+    fails += ok("DIRECTIVE", has_token(&r, "if", TOKEN_DIRECTIVE));
+    return fails;
+}

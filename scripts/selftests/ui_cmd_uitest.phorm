@@ -1,0 +1,401 @@
+// Command registry, binding syntax, chord sequences and palette filtering.
+// Pure, so it gates headless with no surface at all.
+
+import std;
+import ui;
+import ui_cmd;
+import testkit;   // eq_i / eq_s / ok, and the result line via #on_exit
+
+// Test context: a counter each command bumps, so "did it run" is observable
+// without a widget tree.
+struct Ctx {
+    int quits;
+    int clears;
+    int saves;
+    bool logFocused;
+};
+
+function Ctx() -> Ctx { Ctx result; return result; }
+
+Ctx _ctx;
+
+function on_quit(u8* c) -> void  { _ctx.quits += 1; }
+function on_clear(u8* c) -> void { _ctx.clears += 1; }
+function on_save(u8* c) -> void  { _ctx.saves += 1; }
+
+function scope_log(u8* c) -> bool { return _ctx.logFocused; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- binding syntax ----------------------------------------------------
+    {
+        KeyEvent k = parse_chord("ctrl+p");
+        fails += ok("ctrl+p is a chord", is_chord(k, 'p', MOD_CTRL));
+
+        KeyEvent u = parse_chord("CTRL+P");
+        fails += ok("case insensitive", is_chord(u, 'p', MOD_CTRL));
+
+        KeyEvent s = parse_chord("ctrl+shift+f5");
+        fails += ok("ctrl+shift+f5", s.code == KeyCode::F5() && has_ctrl(s) && has_shift(s));
+
+        KeyEvent sp = parse_chord("space");
+        fails += ok("space", sp.code == KeyCode::Char() && sp.ch == u8(' '));
+
+        KeyEvent pg = parse_chord("alt+pagedown");
+        fails += ok("alt+pagedown", pg.code == KeyCode::PageDown() && has_alt(pg));
+
+        // A typo must be inert, never bound to something arbitrary.
+        fails += ok("bad modifier is Unknown",
+                    parse_chord("hyper+p").code == KeyCode::Unknown());
+        fails += ok("bad key is Unknown",
+                    parse_chord("ctrl+nosuchkey").code == KeyCode::Unknown());
+        fails += eq_i("a bad step voids the binding",
+                      int(len(parse_binding("ctrl+k ctrl+nope"))), 0);
+
+        // '+' is both the separator and a key. "ctrl++" is Ctrl plus the PLUS
+        // key; "ctrl+" is a trailing separator with no key and must VOID rather
+        // than quietly drop its modifier -- both chop to an empty key, so
+        // telling them apart is the whole job.
+        fails += ok("ctrl++ is the plus key",
+                    is_chord(parse_chord("ctrl++"), '+', MOD_CTRL));
+        fails += ok("bare + is the plus key",
+                    is_chord(parse_chord("+"), '+', MOD_NONE));
+        fails += ok("trailing separator is malformed",
+                    parse_chord("ctrl+").code == KeyCode::Unknown());
+        fails += ok("empty is malformed",
+                    parse_chord("").code == KeyCode::Unknown());
+
+        // Punctuation and digits, which is what the zoom bindings need.
+        fails += ok("ctrl+= parses", is_chord(parse_chord("ctrl+="), '=', MOD_CTRL));
+        fails += ok("ctrl+- parses", is_chord(parse_chord("ctrl+-"), '-', MOD_CTRL));
+        fails += ok("ctrl+7 parses", is_chord(parse_chord("ctrl+7"), '7', MOD_CTRL));
+
+        // split keeps empty fields, so doubled spaces between steps are
+        // whitespace rather than a malformed step.
+        fails += eq_i("doubled spaces still parse",
+                      int(len(parse_binding("ctrl+k  ctrl+s"))), 2);
+    }
+
+    // Sequences, and the round trip that keeps displayed shortcuts honest.
+    {
+        KeyEvent[] seq = parse_binding("ctrl+k ctrl+s");
+        fails += eq_i("two steps", int(len(seq)), 2);
+        fails += eq_s("round trip", format_binding(seq), "Ctrl+K Ctrl+S");
+        fails += eq_s("single round trip",
+                      format_binding(parse_binding("ctrl+shift+p")),
+                      "Ctrl+Shift+P");
+        fails += eq_i("empty binding is legal, and empty",
+                      int(len(parse_binding(""))), 0);
+    }
+
+    // --- dispatch ----------------------------------------------------------
+    {
+        _ctx = Ctx();
+        _ctx.logFocused = true;
+        Registry r = Registry();
+        add_command(&r, "app.quit", "Quit", "ctrl+q", null, on_quit);
+        add_command(&r, "log.clear", "Clear log", "ctrl+k ctrl+c",
+                    scope_log, on_clear);
+        add_command(&r, "file.save", "Save file", "ctrl+k ctrl+s",
+                    null, on_save);
+        // Palette-only: no binding at all.
+        add_command(&r, "app.about", "About", "", null, on_quit);
+
+        // A plain chord fires immediately.
+        fails += ok("ctrl+q consumed", dispatch_key(&r, parse_chord("ctrl+q"), null));
+        fails += eq_i("quit ran", _ctx.quits, 1);
+
+        // An unbound key is NOT consumed, so the app can still act on it.
+        fails += ok("unbound key falls through",
+                    !dispatch_key(&r, parse_chord("ctrl+j"), null));
+
+        // A sequence: the prefix is consumed and remembered, then completed.
+        fails += ok("prefix consumed", dispatch_key(&r, parse_chord("ctrl+k"), null));
+        fails += eq_i("prefix pending", int(pending_count(&r)), 1);
+        fails += eq_s("pending shown", pending_name(&r), "Ctrl+K ...");
+        fails += eq_i("nothing ran yet", _ctx.saves, 0);
+        fails += ok("sequence completed", dispatch_key(&r, parse_chord("ctrl+s"), null));
+        fails += eq_i("save ran", _ctx.saves, 1);
+        fails += eq_i("pending cleared", int(pending_count(&r)), 0);
+
+        // The other branch of the same prefix.
+        dispatch_key(&r, parse_chord("ctrl+k"), null);
+        dispatch_key(&r, parse_chord("ctrl+c"), null);
+        fails += eq_i("clear ran", _ctx.clears, 1);
+
+        // A mistyped sequence must not arm the next keystroke.
+        dispatch_key(&r, parse_chord("ctrl+k"), null);
+        fails += ok("bad completion not consumed",
+                    !dispatch_key(&r, parse_chord("ctrl+z"), null));
+        fails += eq_i("pending dropped", int(pending_count(&r)), 0);
+        dispatch_key(&r, parse_chord("ctrl+s"), null);
+        fails += eq_i("ctrl+s alone did not save", _ctx.saves, 1);
+    }
+
+    // --- scope decides AVAILABILITY, not who gets the key -------------------
+    {
+        _ctx = Ctx();
+        _ctx.logFocused = false;
+        Registry r = Registry();
+        add_command(&r, "log.clear", "Clear log", "ctrl+l",
+                    scope_log, on_clear);
+
+        // Out of scope: the key is not consumed, so it stays available to the
+        // app rather than being swallowed by a command that cannot run.
+        fails += ok("out of scope does not consume",
+                    !dispatch_key(&r, parse_chord("ctrl+l"), null));
+        fails += eq_i("did not run", _ctx.clears, 0);
+
+        _ctx.logFocused = true;
+        fails += ok("in scope consumes", dispatch_key(&r, parse_chord("ctrl+l"), null));
+        fails += eq_i("ran", _ctx.clears, 1);
+    }
+
+    // One chord claimed twice IN ONE KEYMAP is refused at registration. Scope
+    // predicates cannot settle it: you cannot ask a predicate whether it could
+    // ever be true at the same time as another, so two live commands would
+    // resolve silently by registration order. Naming the keymap turns the
+    // question into a string comparison.
+    {
+        Registry r = Registry();
+        fails += ok("the first claim on a binding succeeds",
+                    add_command(&r, "log.clear", "Clear log",
+                                "ctrl+l", scope_log, on_clear));
+        fails += ok("the second is refused",
+                    add_command(&r, "file.save", "Save file",
+                                "ctrl+l", null, on_save) == false);
+        fails += eq_i("and nothing was registered for it", int(command_count(&r)), 1);
+
+        // An empty binding is palette-only and collides with nothing: any
+        // number of commands may be reachable by name alone.
+        fails += ok("palette-only commands never collide",
+                    add_command(&r, "a.x", "A", "", null, on_save));
+        fails += ok("however many there are",
+                    add_command(&r, "b.y", "B", "", null, on_save));
+    }
+
+    // The same intent, expressed as two keymaps.
+    // Ctrl+L means one thing with the log focused and another without, and
+    // which one wins is the ORDER of the active stack rather than a race
+    // between predicates.
+    {
+        _ctx = Ctx();
+        Registry r = Registry();
+        fails += ok("log.clear registers in the log keymap",
+                    add_command_in(&r, "log.clear", "Clear log",
+                                   "ctrl+l", "log", null, on_clear));
+        fails += ok("file.save registers in global",
+                    add_command_in(&r, "file.save", "Save file",
+                                   "ctrl+l", "global", null, on_save));
+
+        // Log focused: the inner keymap shadows the outer one.
+        string[] inLog;
+        push(inLog, string("log"));
+        push(inLog, string("global"));
+        fails += ok("the chord is consumed in the log context",
+                    dispatch_key_in(&r, parse_chord("ctrl+l"), null, inLog));
+        fails += eq_i("the inner keymap won", _ctx.clears, 1);
+        fails += eq_i("and the outer one did not run", _ctx.saves, 0);
+
+        // Nothing focused: only global is live, so the same key does the other
+        // thing. No predicate was consulted to decide it.
+        string[] bare;
+        push(bare, string("global"));
+        fails += ok("the same chord is consumed with only global live",
+                    dispatch_key_in(&r, parse_chord("ctrl+l"), null, bare));
+        fails += eq_i("the outer command ran", _ctx.saves, 1);
+        fails += eq_i("and the inner one did not run again", _ctx.clears, 1);
+
+        // A keymap nothing activated is simply never searched.
+        string[] other;
+        push(other, string("input"));
+        fails += ok("an unrelated stack matches nothing",
+                    dispatch_key_in(&r, parse_chord("ctrl+l"), null, other) == false);
+    }
+
+    // --- palette -----------------------------------------------------------
+    {
+        _ctx = Ctx();
+        _ctx.logFocused = true;
+        Registry r = Registry();
+        add_command(&r, "log.clear", "Clear log", "", null, on_clear);
+        add_command(&r, "file.save", "Save file", "", null, on_save);
+        add_command(&r, "app.quit", "Quit", "", null, on_quit);
+
+        int[] all = palette_matches(&r, "", null);
+        fails += eq_i("empty filter lists all", int(len(all)), 3);
+
+        int[] hits = palette_matches(&r, "save", null);
+        fails += ok("save matches", len(hits) >= 1);
+        fails += eq_i("save is first", hits[0], find_command(&r, "file.save"));
+
+        // Subsequence, not substring: "lc" reaches "log.clear".
+        int[] sub = palette_matches(&r, "lc", null);
+        fails += ok("subsequence matches", len(sub) >= 1);
+        fails += eq_i("lc finds log.clear", sub[0], find_command(&r, "log.clear"));
+
+        fails += eq_i("no match is empty", int(len(palette_matches(&r, "zzz", null))), 0);
+        fails += ok("no-match scores -1", fuzzy_score("log.clear", "zzz") < 0);
+
+        // A word-start match outranks a buried one -- that bias is what makes
+        // an initialism find the command a substring search would rank last.
+        fails += ok("word start outranks buried",
+                    fuzzy_score("log.clear", "l")
+                    > fuzzy_score("xxlxx", "l"));
+
+        // Running by index honours scope.
+        _ctx.logFocused = true;
+        fails += ok("run by index", run_command(&r, find_command(&r, "app.quit"), null));
+        fails += eq_i("it ran", _ctx.quits, 1);
+        fails += eq_i("missing id is -1", find_command(&r, "nope"), -1);
+    }
+
+    // --- fuzzy_positions -----------------------------------------------------
+    {
+        // Positions index the HAYSTACK and come back in order.
+        int[] p = fuzzy_positions("log.clear", "lc");
+        fails += eq_i("two chars, two positions", int(len(p)), 2);
+        fails += eq_i("first l is at 0", p[0], 0);
+        fails += ok("second position is later", p[1] > p[0]);
+        fails += ok("position names a matching char",
+                    charAt("log.clear", p[1]) == 'c');
+    }
+    {
+        // Matching is case-insensitive, and the positions still index the
+        // ORIGINAL string rather than a lowercased copy.
+        int[] p = fuzzy_positions("Log.Clear", "lc");
+        fails += eq_i("case-insensitive match", int(len(p)), 2);
+        fails += ok("position indexes the original",
+                    charAt("Log.Clear", p[1]) == 'C');
+    }
+    {
+        // A failed match returns NOTHING, not the prefix it managed. Handing
+        // back a partial walk would highlight a row that was filtered out.
+        int[] p = fuzzy_positions("log.clear", "lzz");
+        fails += eq_i("no match yields no positions", int(len(p)), 0);
+        fails += ok("and the score agrees",
+                    fuzzy_score("log.clear", "lzz") < 0);
+    }
+    {
+        // An empty filter matches everything with no highlight to draw.
+        fails += eq_i("empty filter, no positions",
+                      int(len(fuzzy_positions("log.clear", ""))), 0);
+    }
+    {
+        // The two must agree, because they are meant to be one walk: every
+        // position a highlight draws has to be a character the score counted.
+        string hay = "view.focusNext";
+        string needle = "fnx";
+        int[] p = fuzzy_positions(hay, needle);
+        fails += ok("score and positions agree on matching",
+                    (fuzzy_score(hay, needle) >= 0) == (len(p) > 0));
+        fails += eq_i("one position per needle char", int(len(p)), int(len(needle)));
+    }
+
+    // ---- continuations: what can I press next ----------------------------
+    {
+        // Held-modifier prefix. Holding Ctrl lists the Ctrl bindings and
+        // NOTHING else -- adding Shift replaces the list rather than extending
+        // it, which is the whole reason the filter is an exact mods match.
+        Registry r = Registry();
+        add_command_in(&r, "file.save", "Save file", "ctrl+s", "global", null, on_save);
+        add_command_in(&r, "log.clear", "Clear log", "ctrl+shift+l", "global",
+                       null, on_clear);
+        add_command_in(&r, "app.quit", "Quit", "alt+q", "global", null, on_quit);
+
+        string[] g;
+        push(g, "global");
+        KeyEvent[] none;
+
+        Continuation[] ctrl = continuations(&r, null, g, none, MOD_CTRL);
+        fails += eq_i("holding Ctrl lists only the Ctrl bindings", int(len(ctrl)), 1);
+        fails += eq_s("and names the command", ctrl[0].label, "Save file");
+        fails += ok("a leaf is not a prefix", !ctrl[0].isPrefix);
+
+        Continuation[] cs = continuations(&r, null, g, none, MOD_CTRL | MOD_SHIFT);
+        fails += eq_i("adding Shift REPLACES the list", int(len(cs)), 1);
+        fails += eq_s("with the Ctrl+Shift binding", cs[0].label, "Clear log");
+
+        Continuation[] all = continuations(&r, null, g, none, MOD_NONE);
+        fails += eq_i("MOD_NONE filters nothing", int(len(all)), 3);
+    }
+    {
+        // Chord-sequence prefix -- the same query, the other source. After
+        // Ctrl+X the continuations are the second steps, and the FIRST step is
+        // reported as a prefix rather than a runnable command.
+        Registry r = Registry();
+        add_command_in(&r, "file.save", "Save file", "ctrl+x s", "global",
+                       null, on_save);
+        add_command_in(&r, "file.quit", "Quit", "ctrl+x q", "global",
+                       null, on_quit);
+
+        string[] g;
+        push(g, "global");
+        KeyEvent[] none;
+
+        Continuation[] top = continuations(&r, null, g, none, MOD_CTRL);
+        fails += eq_i("two commands under one first step collapse to one entry",
+                      int(len(top)), 1);
+        fails += ok("and it is marked a prefix", top[0].isPrefix);
+        fails += eq_i("carrying how many it hides", top[0].count, 2);
+
+        KeyEvent[] pending;
+        push(pending, parse_chord("ctrl+x"));
+        Continuation[] next = continuations(&r, null, g, pending, MOD_NONE);
+        fails += eq_i("after Ctrl+X both second steps are offered",
+                      int(len(next)), 2);
+        fails += ok("and they are leaves", !next[0].isPrefix && !next[1].isPrefix);
+    }
+    {
+        // THE ONE MOST LIKELY TO BE WRONG. A key bound in an inner context
+        // shadows the outer one, so the hint must name the command that would
+        // actually fire -- and a key bound ONLY in the outer context is still
+        // reachable, so it must still be listed. Getting this wrong by
+        // stopping at the first keymap that answers hides the second binding.
+        Registry r = Registry();
+        add_command_in(&r, "log.clear", "Clear log", "ctrl+l", "log", null, on_clear);
+        add_command_in(&r, "file.save", "Save file", "ctrl+l", "global", null, on_save);
+        add_command_in(&r, "app.quit", "Quit", "ctrl+q", "global", null, on_quit);
+
+        string[] inLog;
+        push(inLog, "log");
+        push(inLog, "global");
+        KeyEvent[] none;
+        Continuation[] c = continuations(&r, null, inLog, none, MOD_CTRL);
+
+        fails += eq_i("both keys are listed, not just the inner keymap's",
+                      int(len(c)), 2);
+        int atL = -1;
+        for (size_t i = 0; i < len(c); ++i) {
+            if (c[i].key.ch == u8('l')) { atL = int(i); }
+        }
+        fails += ok("Ctrl+L is present", atL >= 0);
+        if (atL >= 0) {
+            fails += eq_s("and shows the INNER command, the one that fires",
+                          c[size_t(atL)].label, "Clear log");
+            fails += ok("a shadowed key is not a group", !c[size_t(atL)].isPrefix);
+        }
+    }
+    {
+        // Availability is the same predicate dispatch uses, so an unavailable
+        // command is not advertised.
+        _ctx = Ctx();
+        _ctx.logFocused = false;
+        Registry r = Registry();
+        add_command_in(&r, "log.clear", "Clear log", "ctrl+l", "global",
+                       scope_log, on_clear);
+        string[] g;
+        push(g, "global");
+        KeyEvent[] none;
+        fails += eq_i("an unavailable command is not offered",
+                      int(len(continuations(&r, null, g, none, MOD_CTRL))), 0);
+        _ctx.logFocused = true;
+        fails += eq_i("and is offered once it is available",
+                      int(len(continuations(&r, null, g, none, MOD_CTRL))), 1);
+    }
+
+    // No result line here: testkit's #on_exit prints it, covering every return
+    // path rather than just this one.
+    return fails;
+}

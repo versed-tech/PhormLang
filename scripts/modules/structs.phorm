@@ -1,0 +1,154 @@
+// structs.phorm — Zig-style `.{ name: val, ... }` anonymous struct literal.
+//
+// Part of `std` (`import std;`).
+//
+// Usage:
+//
+//   struct RunOpts { string cwd; int timeout_ms; bool capture; }
+//   function RunOpts() -> RunOpts {
+//       RunOpts r;
+//       r.timeout_ms = -1;
+//       return r;
+//   }
+//
+//   RunOpts opts = .{ cwd: "/tmp", capture: true };
+//
+// expands to (at expansion time):
+//
+//   RunOpts opts = {
+//       auto __init_tmp = RunOpts();      // explicit default ctor
+//       __init_tmp.cwd = "/tmp";          // each named field overridden
+//       __init_tmp.capture = true;
+//       __init_tmp                        // block-expression value
+//   };
+//
+// The handler queries `expected_type()` for the surrounding context type
+// (assignment target, etc.). The empty form `.{}` expands to a plain
+// `TypeName()` default-ctor call.
+//
+// Composes with universal zero-init: `T()` is an explicit ctor invocation,
+// not a magic default-runs-on-T-x;-declaration path. Fields the literal
+// doesn't override take whatever the default ctor (or, if there isn't
+// one, zero-init via the universal initializer) gives them.
+
+import string;
+import macro;
+
+// Scan `body` from `start`, tracking () [] {} nesting and string/char/
+// backtick literals (with `\` escapes), and return the index of the next
+// top-level `target` byte — or NPOS if none. Same shape as the
+// comprehension sigil's `_lc_find_top_kw` minus the keyword bytes.
+// Takes a string_view so callers don't have to materialize a string just
+// to scan it (slices off the parser-side body buffer suffice).
+function _init_find_top_byte(string_view body, size_t start, char target) -> size_t {
+    size_t n = len(body);
+    int depth = 0;
+    size_t i = start;
+    while (i < n) {
+        char c = charAt(body, i);
+        if (c == '"' || c == '\'' || c == '`') {
+            char q = c;
+            ++i;
+            while (i < n) {
+                char d = charAt(body, i);
+                if (d == '\\') { i += 2; }
+                else { bool stop = (d == q); ++i; if (stop) { break; } }
+            }
+        } else if (c == '(' || c == '[' || c == '{') {
+            ++depth; ++i;
+        } else if (c == ')' || c == ']' || c == '}') {
+            --depth; ++i;
+        } else if (depth == 0 && c == target) {
+            return i;
+        } else {
+            ++i;
+        }
+    }
+    return NPOS;
+}
+
+// The `.{}` handler. Body parses as a comma-separated list of `name: expr`
+// entries; an empty body emits just the default-ctor call.
+//
+// Read-only views walk the parser-supplied char* body without copying it
+// — the only `string` allocation on the happy path is the `out`
+// accumulator that builds the expansion source. Each substr / trim on a
+// string_view stays a view, so name / value extraction is allocation-
+// free.
+#literal . {} lambda (char* body_c, char* suffix_c) -> Syntax {
+    Syntax ctx = expected_type();
+    if (!is_valid(ctx)) {
+        return compile_error("`.{...}` requires a context type (assignment target, function param, etc.) and none is available here");
+    }
+    // _type_name returns a char* into the ISymbol pool — used directly
+    // as the # sigil's fill (char* expected).
+    char* type_name = _type_name(ctx);
+
+    // Build the block-expression structurally via quote:
+    //   {
+    //     auto __init_tmp = T();        // if T has a default ctor
+    //     // or:
+    //     T __init_tmp;                  // else (universal zero-init)
+    //     __init_tmp.f1 = v1;            // one per entry
+    //     ...
+    //     __init_tmp
+    //   }
+    // The # sigil takes a char*/string value and re-enters the parser at
+    // apply-time at the splice's grammatical position (parse_expr at
+    // expression positions, parse_type at type positions, ident at
+    // name positions — including the new member-name slot `.#field`).
+    Syntax[] stmts;
+    if (has_trait(ctx, "HAS_DEFAULT_CTOR")) {
+        push(&stmts, quote { auto __init_tmp = #type_name(); });
+    } else {
+        push(&stmts, quote { #type_name __init_tmp; });
+    }
+
+    auto body = trim(string_view(body_c));
+    size_t n = len(body);
+    if (n > 0) {
+        // Walk top-level comma-separated entries. Each entry must be
+        // `name: expr`; we scan for the first top-level `:` to split.
+        size_t segStart = 0;
+        while (segStart <= n) {
+            size_t comma = _init_find_top_byte(body, segStart, ',');
+            size_t segEnd = (comma == NPOS) ? n : comma;
+            auto seg = trim(substr(body, segStart, segEnd - segStart));
+            if (!empty(seg)) {
+                size_t colon = _init_find_top_byte(seg, 0, ':');
+                if (colon == NPOS) {
+                    string msg; msg << "`.{...}`: entry \"" << seg << "\" is not name: value";
+                    return compile_error(data(&msg));
+                }
+                auto fname = trim(substr(seg, 0, colon));
+                auto fval = trim(substr(seg, colon + 1, len(seg) - (colon + 1)));
+                if (empty(fname)) {
+                    return compile_error("`.{...}`: empty field name before `:`");
+                }
+                if (empty(fval)) {
+                    string msg; msg << "`.{...}`: empty value for field \"" << fname << "\"";
+                    return compile_error(data(&msg));
+                }
+                // Per-entry: __init_tmp.<fname> = <fval>;
+                // Convert fname/fval (string_view slices into body_c) to
+                // char* for the # sigil. The substrate re-enters the
+                // parser at apply-time at each splice position
+                // (#fname_c → ident; #fval_c → parse_expr).
+                string fname_s = fname;
+                string fval_s  = fval;
+                char*  fname_c = data(&fname_s);
+                char*  fval_c  = data(&fval_s);
+                push(&stmts, quote {
+                    __init_tmp.#fname_c = #fval_c;
+                });
+            }
+            if (comma == NPOS) { break; }
+            segStart = comma + 1;
+        }
+    }
+
+    return quote {
+        $@stmts;
+        __init_tmp
+    };
+}

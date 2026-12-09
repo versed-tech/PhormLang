@@ -1,0 +1,194 @@
+// blas_concurrency_numtest.phorm -- the concurrency test for blas: every routine from 8
+// actors at once, 4 runs each, on buffers of their own at 8 alignments, must give the single
+// call's bits (the harness is concurrency_kit). Level 1 (the
+// reductions, the vector updates, rotations), gemv, ger, trmv, trmm (every side, triangle,
+// transpose and diagonal), gemm through the small-matrix path and the packed one (its
+// workspace the caller's), and gemm_batch_strided; f64 and f32.
+//
+// COMPILED ONLY: the packed gemm and trmm cases take the interpreter tens of seconds.
+// selftest-configs: jit-O0 jit-O2
+import rng;
+import blas;
+import blas_testkit;   // must_ok
+import concurrency_kit;
+import testkit;
+
+// n values in [-1, 1) from the case's own seed, in a buffer of the arena.
+function<T> random_buf(ConcArena* a, Rng* g, i64 n, T z) -> T* {
+    T* p = arena_buf(a, n, z);
+    fill_uniform(g, n, p, T(-1), T(1));
+    return p;
+}
+function arena_buf(ConcArena* a, i64 n, double z) -> double* { return doubles(a, n); }
+function arena_buf(ConcArena* a, i64 n, float z) -> float* { return floats(a, n); }
+
+const i64 N1 = 5003;   // Level 1's length: odd, past every unrolled and vector body
+
+// The reductions and the vector updates, unit and strided.
+function<T> level1(ConcArena* a, double* out, T z) -> i64 {
+    Rng g = Rng(1729);
+    T* x = random_buf(a, &g, N1, z);
+    T* y = random_buf(a, &g, N1, z);
+    i64 at = 0;
+    put(out, &at, double(vdot(N1, x, 1, y, 1)));
+    put(out, &at, double(vdot(N1 / 3, x, 3, y, -2)));
+    put(out, &at, double(vnrm2(N1, x, 1)));
+    put(out, &at, double(viamax(N1, x, 1)));
+    T* w = arena_buf(a, N1, z);
+    vcopy(N1, y, 1, w, 1);
+    vaxpy(N1, T(0.7), x, 1, w, 1);
+    vscal(N1, T(-0.3), w, 1);
+    put(out, &at, N1, w);
+    T* u = arena_buf(a, N1, z);
+    T* v = arena_buf(a, N1, z);
+    vcopy(N1, x, 1, u, 1);
+    vcopy(N1, y, 1, v, 1);
+    vrot(N1, u, 1, v, 1, T(0.6), T(0.8));
+    put(out, &at, N1, u);
+    put(out, &at, N1, v);
+    T<5> param;
+    param[0] = T(-1);
+    param[1] = T(0.5);
+    param[2] = T(-0.25);
+    param[3] = T(0.75);
+    param[4] = T(1.5);
+    vrotm(N1 / 2, u, 2, v, 2, &param[0]);
+    vswap(N1 / 2, u, 2, v, 1);
+    put(out, &at, N1, u);
+    put(out, &at, N1, v);
+    return at;
+}
+function level1_d(ConcArena* a, double* out) -> i64 { return level1(a, out, 0.0); }
+function level1_s(ConcArena* a, double* out) -> i64 { return level1(a, out, float(0)); }
+
+// The reductions only the plain names have: asum, sum, max, the mixed `ds` forms, vmul.
+function level1_named(ConcArena* a, double* out) -> i64 {
+    Rng g = 17;
+    double* x = random_buf(a, &g, N1, 0.0);
+    double* y = random_buf(a, &g, N1, 0.0);
+    float* xf = random_buf(a, &g, N1, float(0));
+    float* yf = random_buf(a, &g, N1, float(0));
+    i64 at = 0;
+    put(out, &at, dasum(N1, x, 1));
+    put(out, &at, sasum(N1, xf, 1));
+    put(out, &at, dsum(N1, x, 1));
+    put(out, &at, ssum(N1, xf, 1));
+    put(out, &at, dmax(N1, x, 1));
+    put(out, &at, smax(N1, xf, 1));
+    put(out, &at, dsdot(N1, xf, 1, yf, 1));
+    put(out, &at, dsnrm2(N1, xf, 1));
+    put(out, &at, dsasum(N1, xf, 1));
+    put(out, &at, dssum(N1, xf, 1));
+    put(out, &at, isamax(N1, xf, 1));
+    double* z = doubles(a, N1);
+    dvmul(N1, x, 1, y, 1, z, 1);
+    put(out, &at, N1, z);
+    return at;
+}
+
+// gemv both ways, ger, and trmv every way, over a 50 x 100 matrix (row-major) and its 50 x 50
+// leading square (column-major).
+function<T> level2(ConcArena* a, double* out, T z) -> i64 {
+    Rng g = Rng(31);
+    T* m = random_buf(a, &g, 5000, z);
+    T* x = random_buf(a, &g, 150, z);
+    i64 at = 0;
+    T* y = arena_buf(a, 150, z);
+    must_ok(vgemv(Layout::RowMajor, Transpose::NoTrans, 50, 100, T(1), m, 100, x, 1, T(0), y, 1), "gemv N");
+    must_ok(vgemv(Layout::RowMajor, Transpose::Trans, 50, 100, T(1), m, 100, x, 1, T(0), y +@ 50, 1), "gemv T");
+    put(out, &at, 150, y);
+    T* r = arena_buf(a, 5000, z);
+    vcopy(5000, m, 1, r, 1);
+    must_ok(vger(Layout::RowMajor, 50, 100, T(0.7), x, 1, x +@ 50, 1, r, 100), "ger");
+    put(out, &at, 5000, r);
+    T* v = arena_buf(a, 50, z);
+    for 0..8 : k {
+        vcopy(50, x, 1, v, 1);
+        must_ok(vtrmv(Layout::ColMajor, (k & 1) != 0 ? Uplo::Lower : Uplo::Upper,
+                      (k & 2) != 0 ? Transpose::Trans : Transpose::NoTrans, (k & 4) != 0 ? UnitDiag::Unit : UnitDiag::NonUnit,
+                      50, m, 50, v, 1), "trmv");
+        put(out, &at, 50, v);
+    }
+    return at;
+}
+function level2_d(ConcArena* a, double* out) -> i64 { return level2(a, out, 0.0); }
+function level2_s(ConcArena* a, double* out) -> i64 { return level2(a, out, float(0)); }
+
+// trmm, all sixteen ways, B 70 x 40 against a 70- or 40-square A: past the right side's register
+// block at both precisions, with a remainder.
+function<T> trmm_all(ConcArena* a, double* out, T z) -> i64 {
+    Rng g = Rng(43);
+    T* m = random_buf(a, &g, 4900, z);
+    T* b0 = random_buf(a, &g, 2800, z);
+    T* b = arena_buf(a, 2800, z);
+    i64 at = 0;
+    for 0..16 : k {
+        const bool left = (k & 8) != 0;
+        vcopy(2800, b0, 1, b, 1);
+        must_ok(vtrmm(Layout::ColMajor, left ? Side::Left : Side::Right, (k & 1) != 0 ? Uplo::Lower : Uplo::Upper,
+                      (k & 2) != 0 ? Transpose::Trans : Transpose::NoTrans, (k & 4) != 0 ? UnitDiag::Unit : UnitDiag::NonUnit,
+                      70, 40, T(0.75), m, left ? 70 : 40, b, 70), "trmm");
+        put(out, &at, 2800, b);
+    }
+    return at;
+}
+function trmm_d(ConcArena* a, double* out) -> i64 { return trmm_all(a, out, 0.0); }
+function trmm_s(ConcArena* a, double* out) -> i64 { return trmm_all(a, out, float(0)); }
+
+// gemm: a small product (the unpacked path), a packed one large enough to block in every loop
+// with the caller's workspace, every transpose of it, and a strided batch.
+function<T> level3(ConcArena* a, double* out, T z) -> i64 {
+    Rng g = Rng(59);
+    T* x = random_buf(a, &g, 300 * 300, z);
+    T* y = random_buf(a, &g, 300 * 300, z);
+    i64 at = 0;
+    T* c = arena_buf(a, 300 * 300, z);
+    must_ok(vgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, 70, 50, 70, T(0.7), x, 70, y, 50, T(0), c, 50,
+                  null, 0), "gemm small");
+    put(out, &at, 3500, c);
+    for 0..4 : k {
+        const Transpose ta = (k & 1) != 0 ? Transpose::Trans : Transpose::NoTrans;
+        const Transpose tb = (k & 2) != 0 ? Transpose::Trans : Transpose::NoTrans;
+        const i64 ws = vgemm_work(Layout::ColMajor, ta, tb, 270, 290, 300, z);
+        T* work = arena_buf(a, ws, z);
+        must_ok(vgemm(Layout::ColMajor, ta, tb, 270, 290, 300, T(1), x, 300, y, 300, T(0), c, 300, work, ws), "gemm packed");
+        for 0..290 : j { put(out, &at, 270, c +@ j * 300); }
+    }
+    must_ok(vgemm_batch(5, x, y, c, z), "gemm_batch_strided");
+    put(out, &at, 5 * 12 * 9, c);
+    return at;
+}
+function level3_d(ConcArena* a, double* out) -> i64 { return level3(a, out, 0.0); }
+function level3_s(ConcArena* a, double* out) -> i64 { return level3(a, out, float(0)); }
+
+// gemm_batch_strided of `count` 12 x 9 x 7 products, packed back to back.
+function vgemm_batch(i64 count, const double* x, const double* y, double* c, double z) -> BlasResult {
+    return dgemm_batch_strided(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, 12, 9, 7, 1.0, x, 7, 84, y, 9, 63,
+                               0.0, c, 9, 108, count);
+}
+function vgemm_batch(i64 count, const float* x, const float* y, float* c, float z) -> BlasResult {
+    return sgemm_batch_strided(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, 12, 9, 7, 1, x, 7, 84, y, 9,
+                               63, 0, c, 9, 108, count);
+}
+function vgemm_work(Layout l, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, double z) -> i64 {
+    return dgemm_work_size(l, ta, tb, m, n, k);
+}
+function vgemm_work(Layout l, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, float z) -> i64 {
+    return sgemm_work_size(l, ta, tb, m, n, k);
+}
+
+function main() -> int {
+    ConcCase[] cases;
+    push(cases, ConcCase("level 1 f64", level1_d, 7 * N1));
+    push(cases, ConcCase("level 1 f32", level1_s, 7 * N1));
+    push(cases, ConcCase("level 1 asum / sum / max / ds / vmul", level1_named, N1 + 16));
+    push(cases, ConcCase("gemv / ger / trmv f64", level2_d, 5600));
+    push(cases, ConcCase("gemv / ger / trmv f32", level2_s, 5600));
+    push(cases, ConcCase("trmm f64", trmm_d, 16 * 2800));
+    push(cases, ConcCase("trmm f32", trmm_s, 16 * 2800));
+    push(cases, ConcCase("gemm / gemm_batch_strided f64", level3_d, 3500 + 4 * 270 * 290 + 540));
+    push(cases, ConcCase("gemm / gemm_batch_strided f32", level3_s, 3500 + 4 * 270 * 290 + 540));
+    const int fails = conc_check(cases, 8, 4);
+    if (fails == 0) { print("[OK] blas_concurrency"); }
+    return fails;
+}

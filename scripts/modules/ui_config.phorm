@@ -1,0 +1,1245 @@
+// ui_config -- JSON configuration for the UI kit.
+//
+// PURE: text in, config out. No file I/O, so it gates headlessly like the rest
+// of the kit; the caller reads the file.
+//
+// COMMENTS: JSON has none, so a key whose name BEGINS with "comment" is
+// accepted and ignored wherever an object appears. A prefix rather than the
+// exact word because one note per object is a real limit -- the theme section
+// has to explain both the colour format and the depth ladder, and jamming two
+// unrelated sentences together to fit one key makes the documentation worse.
+// "comment2" / "comment_colors" / "commentary" all read as what they are.
+//
+// With an exact match a second note would not be ignored, it would be REPORTED -- "theme.comment2: unknown
+// token" -- so writing documentation in the documentation file would produce
+// an error message. A binding may be a bare string or an object carrying a note,
+// so verbosity is only paid where a note is wanted:
+//
+//   {
+//     "comment": "PhormLang UI",
+//     "keys": {
+//       "comment": "action id -> key spec; null unbinds a default",
+//       "app.palette": "ctrl+shift+p",
+//       "log.clear":   { "key": "ctrl+k ctrl+c", "comment": "two-step chord" },
+//       "log.paste":   null
+//     },
+//     "repeat":  { "delay": 0.35, "interval": 0.03, "modalInterval": 0.07 },
+//     "whichKey": { "delay": 0.5, "enabled": true },
+//     "font":    { "path": "C:/Windows/Fonts/consola.ttf", "size": 18 },
+//     "effects": { "profile": "reading", "glow": 0.2 }
+//   }
+//
+// `effects.profile` names a complete preset -- "off" (the default), "reading"
+// or "crt" -- and the other keys in that object override whatever it set, so
+// the line above is "the reading look, but glow a little harder". Spelling the
+// five values out one by one still works and is what a profile expands to.
+//
+// `null` unbinds. That recovers the one thing lost without real comments --
+// disabling a binding by commenting it out -- and is useful anyway, since
+// add_command ships defaults a user may want gone rather than remapped.
+//
+// EVERY problem is collected, never just the first: a config with three typos
+// should report three. And problems are the point of this module. A binding
+// that goes nowhere is INERT, not loud -- a mistyped action id binds nothing, a
+// mistyped key spec parses to nothing, and both look exactly like an
+// unimplemented feature.
+
+import std;
+import json;
+import json_derive;
+import ui;
+import ui_style;
+import ui_cmd;
+
+export struct KeyBinding {
+    string action;
+    string spec;     // empty when `unbind` is set
+    // Which KEYMAP the binding belongs to. Empty means "leave the command where
+    // it was registered", which is what almost every binding wants: a command
+    // declares its own context, and a config that had to repeat it would be one
+    // more thing to get out of step.
+    //
+    // Set it to MOVE a binding between keymaps -- making a global key apply only
+    // while an input has focus, say. That is a rebinding decision like any
+    // other, so it belongs here beside the key rather than in the program.
+    string context;
+    bool unbind;
+};
+
+// The four sections that are plain fields (repeat, whichKey, font, window) are read by @json
+// (json_derive): a key is named once, in its struct, and an unknown one is reported.
+@json
+export struct RepeatConfig {
+    float delay;
+    float interval;
+    // A picker and a log want different speeds for a real reason: a log scrolls
+    // by LINES and should feel continuous, while each palette step is a
+    // discrete choice that has to land deliberately.
+    float modalInterval;
+};
+
+// The hold-a-modifier hint popup (which-key).
+//
+// THE DELAY IS THE FEATURE, not a detail. Showing instantly makes the popup
+// flash on every ordinary Ctrl+S, which is worse than not having it: it should
+// appear only when you HESITATE, which is exactly when you do not know the
+// answer. Seconds, like `repeat.delay` -- two time units in one config file is
+// a trap nobody needs.
+//
+// `enabled` exists because this is a discoverability aid, and
+// someone who knows the bindings wants it off without setting the delay to
+// something absurd to fake it.
+@json
+export struct WhichKeyConfig {
+    float delay;
+    bool enabled;
+};
+
+@json
+export struct FontConfig {
+    string path;
+    string boldPath;
+    // THE PROPORTIONAL HALF of the pair, for prose runs. Empty means the
+    // platform default the app picks.
+    //
+    // Configurable because the mono alone is not the typographic decision: a
+    // pairing (one family spanning sans and mono, or the x-height compensation
+    // between two that do not) cannot be evaluated at all while the sans is fixed
+    // and only the mono moves.
+    string sansPath;
+    string sansBoldPath;
+    int size;
+};
+
+// The window as the OS sees it. Sized in PIXELS, because the framework's
+// coordinate system is pixels and a cell lattice is one widget's internal
+// layout -- so the window's size does not depend on the font.
+@json
+export struct WindowConfig {
+    int width;
+    int height;
+    // Enforced by the surface so a drag cannot shrink the window to a size
+    // where the layout has nowhere to put anything. Not a comfort setting: a
+    // pane whose content box goes to zero rows draws NOTHING, silently.
+    int minWidth;
+    int minHeight;
+    string title;
+    int targetFps;
+    bool resizable;
+};
+
+// The layout section. Its spacing keys (`gap`, `rootMargin`, `pad`) are style
+// overrides -- `shell`'s gap and margin, `pane`'s padding -- because box-model
+// spacing is a style property, as in CSS: a second table here would let a pack
+// set a card's radius and not the inset inside it.
+export struct LayoutConfig {
+    // DIVIDER LINES BETWEEN PANES, or negative space instead.
+    //
+    // `chrome.dividerThickness` says how THICK a divider is; this says whether
+    // one is drawn at all, so a pack can enable a line it styles rather than
+    // that living on each Stack as app state.
+    //
+    // Default false: negative space separates panes. Turning it on is how a pack
+    // asks for the hairlines Cursor and VS Code both draw.
+    bool dividers;
+};
+
+// One post-process knob as a config carries it: the SHADER'S uniform name and
+// the value. The `u` prefix is part of the name here as it is in the shader, so
+// what a pack writes and what `GetShaderLocation` is handed are the same string
+// and nothing has to translate between them.
+export struct FxKnob {
+    string name;
+    float value;
+};
+
+export function FxKnob(string name, float value) -> FxKnob {
+    FxKnob result;
+    result.name = name;
+    result.value = value;
+    return result;
+}
+
+export struct EffectsConfig {
+    bool enabled;
+    // A LIST, matching `ui_gl`'s, so the set of expressible effects is not
+    // fixed by this struct: a user who hot-reloads a shader declaring
+    // `uCurvature` can write a value for it. Any `effects.<key>` that is not a structural key becomes a knob here and
+    // is handed to the surface by name.
+    FxKnob[] knobs;
+    float waveAmp;
+    // Which named preset these values came from, kept so a caller can say what
+    // look is running (a golden shot is per profile) and so a round trip does
+    // not lose the name. Individual keys may have overridden the preset since,
+    // which is why this is the PROVENANCE of the values and not a second
+    // source of truth for them: everything that draws reads the fields.
+    string profile;
+};
+
+export struct UiConfig {
+    KeyBinding[] keys;
+    RepeatConfig repeat;
+    WhichKeyConfig whichKey;
+    FontConfig font;
+    EffectsConfig effects;
+    WindowConfig window;
+    LayoutConfig layout;
+    // EVERYTHING A FILE SAYS ABOUT APPEARANCE, in one table.
+    //
+    // Colours from the `theme` section and geometry from `chrome` / `focus` both
+    // land here, so a config cannot restyle half of a card.
+    //
+    // OVERRIDES, NOT A COMPLETE TABLE. A complete copy has to restate every value it does not mean to change, so it
+    // silently pins them all; these are only the entries the file mentioned,
+    // appended after the pack's. Equal specificity, later position, so the
+    // cascade lets them win with no precedence rule of their own -- and anything
+    // the file did not mention still comes from the pack.
+    StyleTable styleOverrides;
+
+    // Which THEME PACK the file asked for, and whether a BUILT-IN answered.
+    //
+    // Both are here because resolving a pack takes two parties: this module
+    // knows the built-ins and stays pure, while only the app can look in
+    // `themes/` for a file of that name. So parse_config applies a built-in if
+    // one matches and records the request either way; the app then applies a
+    // file pack over the top if it finds one, and reports an unknown name only
+    // once BOTH have failed. Reporting it here would flag every file-supplied
+    // pack as a typo.
+    string themePack;
+    bool themePackBuiltin;
+    string[] problems;
+};
+
+// A named FX preset, complete: every field set, nothing inherited. `profile`
+// in the config picks one and the individual keys override whatever it set, so
+// "the reading look but with a stronger glow" is two lines rather than six.
+//
+// The post-process chain is FOUR INDEPENDENT uniforms -- scanline, glow,
+// vignette, aberration. `off` and `crt` below differ ONLY in `enabled`: `off`
+// keeps the retro VALUES rather than zeroing them, so toggling effects on from a
+// default config lands on the retro look rather than an identity pass that
+// appears to do nothing.
+//
+// A profile carries `enabled` itself because the alternative -- a profile that
+// sets values plus a separate switch that turns them on -- makes the ordinary
+// request ("I want the reading look") two settings that are free to disagree.
+//
+// `known` reports whether the name was one we have. An unknown name is the
+// caller's to report, since only the caller knows where it was written.
+// Set a knob by name, adding it if the list does not have one. The one place
+// that decides "same name means same knob", so a profile overriding a baseline
+// value and a config line overriding a profile go through identical code.
+export function effects_set_knob(EffectsConfig* e, string name, float value) -> void {
+    for 0..len(e.knobs) : i {
+        if (e.knobs[i].name == name) { e.knobs[i].value = value; return; }
+    }
+    e.knobs.push(FxKnob(name, value));
+}
+
+// What a knob is set to, or `dflt` if nothing named it.
+export function effects_knob(EffectsConfig* e, string name, float dflt) -> float {
+    for 0..len(e.knobs) : i {
+        if (e.knobs[i].name == name) { return e.knobs[i].value; }
+    }
+    return dflt;
+}
+
+export function effects_profile(string name, bool* known) -> EffectsConfig {
+    EffectsConfig e;
+    known = true;
+    e.profile = name;
+
+    // The retro preset, and the baseline every other profile is a departure
+    // from.
+    e.enabled = false;
+    e.knobs.push(FxKnob(string("uScanline"), float(0.10)));
+    e.knobs.push(FxKnob(string("uGlow"), float(0.35)));
+    e.knobs.push(FxKnob(string("uVignette"), float(0.45)));
+    e.knobs.push(FxKnob(string("uAberration"), float(0.6)));
+    e.waveAmp = 0.0;
+
+    if (name == string("off")) { return e; }
+
+    if (name == string("crt")) {
+        e.enabled = true;
+        return e;
+    }
+
+    if (name == string("reading")) {
+        // The two terms that are at war with the text go to ZERO, and that is
+        // the entire point of this profile: aberration 0.6 splits every glyph
+        // into red and blue fringes, and a scanline rides over the type at any
+        // font size. Both destroy exactly the sub-pixel detail the SDF chrome
+        // shader exists to produce.
+        //
+        // Glow and vignette survive because neither touches glyph EDGES: a
+        // vignette darkens the window's corners and a low glow lifts what is
+        // already bright. What is left is atmosphere plus a little bloom over
+        // chrome that stays sharp.
+        //
+        // The two surviving numbers are deliberately low and unmeasured: a
+        // starting point to look at, which is why the default profile is `off`.
+        e.enabled = true;
+        effects_set_knob(&e, "uScanline", 0.0);
+        effects_set_knob(&e, "uAberration", 0.0);
+        effects_set_knob(&e, "uGlow", 0.10);
+        effects_set_knob(&e, "uVignette", 0.15);
+        return e;
+    }
+
+    known = false;
+    e.profile = "off";
+    return e;
+}
+
+// A named THEME PACK: the whole of what a reader perceives as "the skin",
+// applied in one word.
+//
+// Packs are the primary customization surface -- if two users disagree only on
+// taste they should differ by which pack is selected, not by patching modules.
+// A pack owns exactly three things: role COLOURS, the chrome geometry that
+// changes the LOOK, and the FX profile. It does not own the layout tree, which
+// panes exist, keybindings, or the font -- those are the app's or the reader's,
+// not the skin's.
+//
+// Built-in packs are CODE, exactly as `effects_profile` is. `ui_config` is PURE
+// -- text in, config out, no file I/O, which is what lets it gate headlessly --
+// so a file pack (`themes/<name>.json`) is read by the app and handed over as
+// text (`parse_config_with_pack`).
+//
+// Applied BEFORE the file's own sections, so a pack is a starting point and the
+// reader's `theme` / `chrome` / `effects` keys are tweaks ON TOP.
+export function ui_pack_apply(UiConfig* c, string name, bool* known) -> void {
+    known = true;
+
+    // quiet-dark IS the kit's default look, and naming it is the point: a thing
+    // you can select by name is a thing you can switch away from and back to.
+    if (name == string("quiet-dark")) {
+        // NOTHING TO OVERRIDE. `BASE_STYLES` is quiet-dark -- it is baked from
+        // `default_pack()`, which IS this pack's text -- so selecting it by name
+        // means "take the defaults and add nothing": an empty override table. Restating the values here would be a
+        // second copy of the pack, free to drift from the one the build parses.
+        //
+        // CLEARED rather than left alone, because a pack is a STARTING POINT: a
+        // config that names a pack after setting theme keys has said "start from
+        // this pack", and leaving earlier overrides in place would make the pack
+        // a no-op layered under them. The file's own sections are applied after
+        // this and win, which is the ordering the section comment describes.
+        c.styleOverrides = StyleTable();
+        bool fxKnown = false;
+        c.effects = effects_profile("off", &fxKnown);
+        return;
+    }
+
+    // The same tokens with the retro chain on. Deliberately NOT a second colour
+    // table: the CRT look is an FX profile over quiet-dark, and duplicating the
+    // ladder here would let the two drift apart.
+    if (name == string("crt-dark")) {
+        c.styleOverrides = StyleTable();
+        bool fxKnown = false;
+        c.effects = effects_profile("crt", &fxKnown);
+        return;
+    }
+
+    // quiet-light is deliberately absent: it needs a second COMPLETE colour
+    // table rather than a dark ladder with a few entries flipped, and no such
+    // table exists yet.
+    known = false;
+}
+
+// Defaults live here, so a missing config file is not a special case -- it is
+// simply no overrides.
+export function UiConfig() -> UiConfig {
+    UiConfig c;
+    c.repeat.delay = 0.35;
+    c.repeat.interval = 0.03;
+    c.repeat.modalInterval = 0.07;
+    // 0.5s follows folke/which-key.nvim; Emacs which-key uses ~1.0s. Long
+    // enough that an ordinary chord never flashes it, short enough that
+    // hesitating gets an answer.
+    c.whichKey.delay = 0.5;
+    c.whichKey.enabled = true;
+    c.font.size = 18;
+
+    // --- window -------------------------------------------------------------
+    // 1280x800: a comfortable size on a modern display, and in pixels, so it
+    // does NOT move when the font size changes.
+    c.window.width = 1280;
+    c.window.height = 800;
+    // Below roughly this, the demo's input row plus its padding starves and
+    // draws nothing. Cheap to enforce, and the failure it prevents is silent.
+    c.window.minWidth = 480;
+    c.window.minHeight = 320;
+    c.window.title = "Phorm UI";
+    c.window.targetFps = 60;
+    c.window.resizable = true;
+
+    // --- layout ---------------------------------------------------------------
+    // The spacing values are the pack's (`pane`, `shell`; the reasoning is above
+    // `default_pack()`). Only the divider SWITCH is here, and it is not a value: it says whether a split is
+    // drawn at all, which `divider` -- a style a pack can already colour and
+    // thicken -- cannot say for itself.
+    c.layout.dividers = false;
+
+    // Chrome geometry is NOT set here: `styleOverrides` starts EMPTY, so an
+    // unmentioned value is one the pack answers, and there are no two sets of
+    // "default chrome" free to drift.
+
+    // OFF BY DEFAULT. The retro look is at war with the text under it (the
+    // reasoning is on `effects_profile`), so it stays opt-in.
+    //
+    // `reading` is deliberately NOT the default either: a look ships behind a
+    // shot a human accepted, not behind an assertion that it is better.
+    bool fxKnown = false;
+    c.effects = effects_profile("off", &fxKnown);
+    // The default pack IS the default look, named so it can be switched away
+    // from and back to.
+    c.themePack = "quiet-dark";
+    c.themePackBuiltin = true;
+    return c;
+}
+
+// JSON writes 18 as an Int and 0.35 as a Float, and a config should accept
+// either wherever a number is wanted -- requiring "18.0" for a font size would
+// be a gratuitous trap.
+function _num(JsonValue v, bool* ok) -> double {
+    ok = true;
+    if (is_int(v)) { return as_int_or(v, 0); }
+    if (is_float(v)) { return as_float_or(v, 0.0); }
+    ok = false;
+    return 0.0;
+}
+
+// Role names as they appear in a config's `theme` section, mapped to the style
+// each one names. Deliberately the ROLE words rather than colour words: a theme
+// that says `"error": "#F06464"` still reads correctly after someone decides
+// errors should be orange.
+//
+// THE LIST IS CLOSED, and that is the point of the function rather than
+// passing the key straight through. A style table accepts any name, so an
+// unchecked passthrough would turn `"eror": "#F06464"` into a definition of a
+// style nothing asks for: no diagnostic, no effect, and nothing to find. The one
+// name that is not its own style is `surface`, which is what a config calls the
+// style the kit calls `card`.
+function _style_by_name(string name, bool* known) -> string {
+    known = true;
+    if (name == string("default")) { return "default"; }
+    if (name == string("muted"))   { return "muted"; }
+    if (name == string("accent"))  { return "accent"; }
+    if (name == string("error"))   { return "error"; }
+    if (name == string("warn"))    { return "warn"; }
+    if (name == string("success")) { return "success"; }
+    if (name == string("info"))    { return "info"; }
+    if (name == string("selection")) { return "selection"; }
+    if (name == string("status"))    { return "status"; }
+    if (name == string("panel"))     { return "panel"; }
+    if (name == string("surface"))   { return "card"; }
+    if (name == string("window"))    { return "window"; }
+    known = false;
+    return "default";
+}
+
+function _problem(UiConfig* c, string where, string what) -> void {
+    c.problems.push(`{where}: {what}`);
+}
+
+// Is this key documentation rather than a setting? One predicate rather than
+// the same comparison written at each of the four places a key is validated:
+// the whole hazard is that those four drift, and one of them ends up rejecting
+// a note the others accept.
+function _is_comment(string key) -> bool {
+    return starts_with(key, string("comment"));
+}
+
+// A section object, or a note that it was the wrong shape. Missing is fine --
+// it just means no overrides for that section.
+// Every section a parser knows, recorded BY THE ACT OF READING IT.
+//
+// A hand-written list of names beside the readers would mean adding a section
+// in two places: forget the reader and a valid section is silently ignored,
+// forget the list and a valid section is reported as unknown. `_section` is the
+// one funnel every section goes through, so it is where the set is learned --
+// and `_note_section` covers the two that are not objects and so cannot
+// come through here.
+function _note_section(string[]* seen, string name) -> void {
+    push(*seen, name);
+}
+
+function _known_section(string[] seen, string name) -> bool {
+    for seen : s { if (s == name) { return true; } }
+    return false;
+}
+
+// Report every root key no parser asked for. Runs AFTER the readers, which is
+// what lets `seen` be the answer rather than a second copy of it.
+// `prefix` keeps a pack's problems namespaced as `pack.<key>`, which is how a
+// reader tells "this file's own section is wrong" from "the pack it named is".
+function _report_unknown_sections(JsonObject root, string[] seen,
+                                  UiConfig* c, string prefix, string what) -> void {
+    string[] rootKeys = keys(root);
+    for rootKeys : k {
+        if (_is_comment(k)) { continue; }
+        if (_known_section(seen, k)) { continue; }
+        _problem(c, prefix + k, what);
+    }
+}
+
+function _section(JsonObject root, string name, UiConfig* c,
+                  bool* found, string[]* seen) -> JsonObject {
+    JsonObject empty;
+    _note_section(seen, name);
+    found = false;
+    if (!root.contains(name)) { return empty; }
+    JsonValue v = get(root, name);
+    if (!is_object(v)) {
+        _problem(c, name, "expected an object");
+        return empty;
+    }
+    found = true;
+    return v.Obj;
+}
+
+// A section that is a plain struct, read into `*out` over what it holds; each problem
+// collected with its path (`font.size: expected a number`), `comment*` keys skipped. False
+// when the file has no such section. A non-object is reported as `_section` reports it.
+function<T> _struct_section(JsonObject root, string name, T* out, UiConfig* c,
+                            string[]* seen) -> bool {
+    _note_section(seen, name);
+    if (!root.contains(name)) { return false; }
+    JsonRead r = JsonRead(JsonMode::lenient, "comment");
+    json_enter(&r, name);
+    json_read(*get(root, name), out, &r);
+    for r.problems : p { c.problems.push(*p); }
+    return true;
+}
+
+function _read_num(JsonObject obj, string key, string section,
+                   UiConfig* c, double dflt) -> double {
+    if (!obj.contains(key)) { return dflt; }
+    bool ok = false;
+    double d = _num(get(obj, key), &ok);
+    if (!ok) {
+        _problem(c, `{section}.{key}`, "expected a number");
+        return dflt;
+    }
+    return d;
+}
+
+// PADDING, IN CSS'S SHORTHAND. A bare number, or an array of one to four:
+//
+//   "pad": 8                 all four sides
+//   "pad": [8]               same
+//   "pad": [6, 10]           vertical, horizontal
+//   "pad": [6, 10, 4]        top, horizontal, bottom
+//   "pad": [6, 10, 4, 12]    top, right, bottom, left
+//
+// Same order and meaning as CSS, which `Edges` already implements -- a reader
+// who knows `padding: 6px 10px` needs no second rule here. Accepting a bare
+// number as well as `[n]` because requiring brackets for the overwhelmingly
+// common "same on every side" case would be a gratuitous trap, the same
+// judgement `_num` makes about accepting an int where a float is wanted.
+//
+// A wrong ARITY is reported rather than guessed at: 5 values has no CSS meaning,
+// so silently taking the first four would invent an intent the author did not
+// express.
+// `parsed` SAYS WHETHER THE FILE SUPPLIED A USABLE VALUE, and it is not
+// redundant with the returned Edges.
+//
+// These keys emit style OVERRIDES, and a reported failure returns `dflt`, which a
+// caller writing overrides would then store -- pinning a value the reader never
+// asked for and silencing the pack underneath, which is precisely the failure the
+// override model exists to avoid.
+//
+// All three callers (layout.pad, chrome.controlPad, chrome.barPad) need the same
+// answer, which is why it is a parameter here rather than a problem-count probe
+// repeated at each of them.
+function _read_edges(JsonObject obj, string key, string section,
+                     UiConfig* c, Edges dflt, bool* parsed) -> Edges {
+    parsed = false;
+    if (!obj.contains(key)) { return dflt; }
+    JsonValue v = get(obj, key);
+
+    bool ok = false;
+    double one = _num(v, &ok);
+    if (ok) { parsed = true; return i32(one); }
+
+    // `as_array` IS the test, so it is not preceded by an `is_array` -- the two
+    // read the same tag and asking twice invites them to disagree.
+    JsonValue[]? maybe = as_array(v);
+    if (maybe.tag == Optional<JsonValue[]>::none) {
+        _problem(c, `{section}.{key}`, "expected a number or an array of 1 to 4 numbers");
+        return dflt;
+    }
+    JsonValue[] a = maybe.value;
+    size_t n = a.len();
+    if (n < 1 || n > 4) {
+        _problem(c, `{section}.{key}`, `expected 1 to 4 numbers, got {n}`);
+        return dflt;
+    }
+
+    i32[] nums;
+    for 0..n : i {
+        bool numOk = false;
+        double d = _num(a[i], &numOk);
+        if (!numOk) {
+            _problem(c, `{section}.{key}`, `element {i} is not a number`);
+            return dflt;
+        }
+        nums.push(i32(d));
+    }
+
+    parsed = true;
+    if (n == 1) { return nums[0]; }
+    if (n == 2) { return Edges(nums[0], nums[1]); }
+    if (n == 3) { return Edges(nums[0], nums[1], nums[2]); }
+    return Edges(nums[0], nums[1], nums[2], nums[3]);
+}
+
+// Any side negative. Kept as a pair of helpers rather than four comparisons at
+// the call site, because the validation reads once per Edges field and there is
+// more than one of them.
+function _edges_negative(Edges e) -> bool {
+    return e.top < 0 || e.right < 0 || e.bottom < 0 || e.left < 0;
+}
+
+// Any side below `floor`.
+function _edges_below(Edges e, i32 floor) -> bool {
+    return e.top < floor || e.right < floor || e.bottom < floor || e.left < floor;
+}
+
+function _edges_clamp0(Edges e) -> Edges {
+    Edges out = e;
+    if (out.top < 0)    { out.top = 0; }
+    if (out.right < 0)  { out.right = 0; }
+    if (out.bottom < 0) { out.bottom = 0; }
+    if (out.left < 0)   { out.left = 0; }
+    return out;
+}
+
+function _read_bool(JsonObject obj, string key, string section,
+                    UiConfig* c, bool dflt) -> bool {
+    if (!obj.contains(key)) { return dflt; }
+    JsonValue v = get(obj, key);
+    if (!is_bool(v)) {
+        _problem(c, `{section}.{key}`, "expected true or false");
+        return dflt;
+    }
+    return as_bool_or(v, dflt);
+}
+
+function _read_str(JsonObject obj, string key, string section,
+                   UiConfig* c, string dflt) -> string {
+    if (!obj.contains(key)) { return dflt; }
+    JsonValue v = get(obj, key);
+    if (!is_string(v)) {
+        _problem(c, `{section}.{key}`, "expected a string");
+        return dflt;
+    }
+    return as_string_or(v, dflt);
+}
+
+// The four LOOK sections, each applied from an already-extracted object.
+//
+// Factored out of parse_config so a THEME PACK FILE can apply exactly the same
+// keys, parsed by exactly the same code. A pack that went through a second
+// parser would be a second place for "#RRGGBB or #RRGGBBAA" and the token names
+// to drift, and the drift would show up as a pack that half-works.
+
+// A config key spells the uniform WITHOUT the shader's `u` prefix: `glow` is
+// `uGlow`, `curvature` is `uCurvature`. Mechanical, so a user who adds a
+// uniform to their own shader knows what to write without being told.
+//
+// Deriving rather than mapping is the point: a lookup table would need editing
+// for a uniform this module has never heard of.
+function _uniform_name(string key) -> string {
+    if (key.len() == 0) { return key; }
+    string out = "u";
+    append(out, to_upper(substr(key, 0, 1)));
+    append(out, substr(key, 1));
+    return out;
+}
+
+function _apply_effects(JsonObject fx, UiConfig* c) -> void {
+    // THE STRUCTURAL KEYS, and everything else is a knob.
+    //
+    // Only the three keys that mean something to THIS module are structural;
+    // any other name is a uniform, and the surface decides whether the running
+    // shader has a slot for it, so a uniform from a hot-reloaded shader can be
+    // written.
+    //
+    // What is lost is the typo report: a misspelled `"vignetting"` is an inert
+    // knob rather than a diagnostic.
+    // It is the same trade the shader makes -- a uniform nothing declares is
+    // silently unused -- and the alternative is a list that can only ever
+    // describe the shaders we shipped.
+
+    // The PROFILE lands FIRST and the individual keys below override it.
+    // Reading it after them would silently discard every explicit value,
+    // which is the one ordering that produces a file that looks like it
+    // says something and does not.
+    if (fx.contains(string("profile"))) {
+        string pname = _read_str(fx, "profile", "effects", c,
+                                 c.effects.profile);
+        bool pknown = false;
+        EffectsConfig preset = effects_profile(pname, &pknown);
+        if (pknown) {
+            c.effects = preset;
+        } else {
+            _problem(c, "effects.profile",
+                     `unknown profile "{pname}": expected "off", "reading" or "crt"`);
+        }
+    }
+
+    c.effects.enabled = _read_bool(fx, "enabled", "effects", c,
+                                   c.effects.enabled);
+    c.effects.waveAmp = float(_read_num(fx, "waveAmp", "effects", c,
+                                        c.effects.waveAmp));
+
+    // EVERY OTHER KEY IS A KNOB. The loop can carry a name this module has never
+    // seen, which is what a user's own shader needs.
+    string[] fxKeys = keys(fx);
+    for (size_t i = 0; i < fxKeys.len(); ++i) {
+        string k = fxKeys[i];
+        if (_is_comment(k)) { continue; }
+        if (k == string("profile") || k == string("enabled")
+            || k == string("waveAmp")) { continue; }
+        string uname = _uniform_name(k);
+        float have = effects_knob(&c.effects, uname, 0.0);
+        effects_set_knob(&c.effects, uname,
+                         float(_read_num(fx, k, "effects", c, have)));
+    }
+}
+
+// EVERY KEY BECOMES A STYLE OVERRIDE, so `chrome.cardRadius` and `theme.surface`
+// land in the same table and a pack cannot be overridden in one half of a card
+// but not the other.
+//
+// A KEY THAT IS ABSENT WRITES NOTHING: restating a value in the override table
+// PINS it and stops a pack underneath from having a say. `_has_num` is the guard.
+// One pixel-valued key, and whether the file mentioned it at all.
+//
+// `section` is a parameter because `layout` needs the identical read and only the
+// PROBLEM LABEL differs; hardcoding "chrome" here would mean a second copy
+// of five lines whose only job is to report the right section name.
+function _px_key(JsonObject sec, string key, string section,
+                 UiConfig* c, bool* present) -> i32 {
+    present = sec.contains(key) && !is_null(get(sec, key));
+    if (!present) { return 0; }
+    return i32(_read_num(sec, key, section, c, 0));
+}
+
+function _chrome_px(JsonObject ch, string key, UiConfig* c,
+                    bool* present) -> i32 {
+    return _px_key(ch, key, "chrome", c, present);
+}
+
+// One edges-valued key, written to a named style's padding if the file gave a
+// usable one. Three keys have this exact shape -- `chrome.controlPad` ->
+// `control`, `chrome.barPad` -> `tabbar`, `layout.pad` -> `pane` -- so one
+// function, not three places for the reject-vs-clamp rule to drift.
+//
+// A REJECTED VALUE WRITES NOTHING, which is the rule every section follows: the
+// pack's value stays, where clamping would silently pin a repair the
+// reader never asked for. Both failure modes go the same way -- unparseable
+// (already reported by `_read_edges`) and negative (reported here).
+function _edges_override(JsonObject sec, string key, string section,
+                         string styleName, UiConfig* c) -> void {
+    if (!sec.contains(key) || is_null(get(sec, key))) { return; }
+    bool parsed = false;
+    Edges e = _read_edges(sec, key, section, c, 0, &parsed);
+    if (!parsed) { return; }
+    if (_edges_below(e, 0)) {
+        _problem(c, `{section}.{key}`, "a padding cannot be negative");
+        return;
+    }
+    style_override_padding(&c.styleOverrides, styleName, e);
+}
+
+function _apply_chrome(JsonObject ch, UiConfig* c) -> void {
+    bool got = false;
+
+    // `pad` is the gap between a modal's content and its edge, which is the
+    // card's padding -- a modal is a raised card.
+    i32 v = _chrome_px(ch, "pad", c, &got);
+    if (got) { style_override_padding(&c.styleOverrides, "card", v); }
+
+    v = _chrome_px(ch, "shadow", c, &got);
+    if (got) { style_override_shadow(&c.styleOverrides, "card", v); }
+
+    v = _chrome_px(ch, "scrollbar", c, &got);
+    if (got) {
+        // A zero-width scrollbar is invisible, which reads as "the feature is
+        // broken" rather than "you set it to zero".
+        if (v < 1) {
+            _problem(c, "chrome.scrollbar", "must be >= 1, using 6");
+            v = 6;
+        }
+        style_override_outline(&c.styleOverrides, "scrollbar", v);
+    }
+
+    v = _chrome_px(ch, "panelRadius", c, &got);
+    if (got) { style_override_radius(&c.styleOverrides, "panel", v); }
+    v = _chrome_px(ch, "panelThickness", c, &got);
+    if (got) { style_override_outline(&c.styleOverrides, "panel", v); }
+    v = _chrome_px(ch, "dividerThickness", c, &got);
+    if (got) { style_override_outline(&c.styleOverrides, "divider", v); }
+    v = _chrome_px(ch, "cardRadius", c, &got);
+    if (got) { style_override_radius(&c.styleOverrides, "card", v); }
+    // 0 by default: a card is separated by its fill and the gap, so the
+    // stroke is opt in. This is the knob for a pack that disagrees.
+    v = _chrome_px(ch, "cardThickness", c, &got);
+    if (got) { style_override_outline(&c.styleOverrides, "card", v); }
+
+    // NO "AUTO" SENTINEL: the pack says `0.25rem` and it scales on its own, so a
+    // config that states a number here means that number, and one that says
+    // nothing leaves the scaling default alone.
+    _edges_override(ch, "controlPad", "chrome", "control", c);
+    _edges_override(ch, "barPad", "chrome", "tabbar", c);
+}
+
+function _apply_focus(JsonObject fc, UiConfig* c) -> void {
+    bool got = fc.contains(string("radius")) && !is_null(get(fc, string("radius")));
+    if (got) {
+        style_override_radius(&c.styleOverrides, "focus",
+                              i32(_read_num(fc, "radius", "focus", c, 0)));
+    }
+    // Exposed alongside radius because it is the knob that decides whether
+    // the ring sits on the content or clear of it -- 0 is flush inside,
+    // negative pulls it in, positive pushes it out and may clip against a
+    // window edge. Thickness, colour and dash are still unexposed.
+    got = fc.contains(string("offset")) && !is_null(get(fc, string("offset")));
+    if (got) {
+        style_override_offset(&c.styleOverrides, "focus",
+                              i32(_read_num(fc, "offset", "focus", c, 0)));
+    }
+}
+
+function _apply_theme(JsonObject th, UiConfig* c) -> void {
+    string[] names = keys(th);
+    for (size_t i = 0; i < names.len(); ++i) {
+        string name = names[i];
+        if (_is_comment(name)) { continue; }
+
+        bool known = false;
+        string sname = _style_by_name(name, &known);
+        if (!known) {
+            _problem(c, `theme.{name}`, "unknown role");
+            continue;
+        }
+
+        JsonValue v = get(th, name);
+        // null means "leave this role alone", matching what null means in
+        // `keys`: drop your own override, not "set it to nothing".
+        if (is_null(v)) { continue; }
+
+        // A bare string is the foreground, which is what nearly every role
+        // wants. The object form exists for the roles that paint -- a
+        // selection is a background with no opinion about text colour --
+        // and mirrors the string-or-object shape `keys` already uses.
+        if (is_string(v)) {
+            bool okColor = false;
+            u32 col = parse_color(as_string_or(v, ""), &okColor);
+            if (!okColor) {
+                _problem(c, `theme.{name}`, "expected #RRGGBB or #RRGGBBAA");
+                continue;
+            }
+            style_override_fg(&c.styleOverrides, sname, col);
+            continue;
+        }
+
+        if (!is_object(v)) {
+            _problem(c, `theme.{name}`,
+                     "expected a \"#RRGGBB\" string or {\"fg\":..,\"bg\":..}");
+            continue;
+        }
+
+        JsonObject o = v.Obj;
+        string[] parts = keys(o);
+        for (size_t j = 0; j < parts.len(); ++j) {
+            string part = parts[j];
+            if (_is_comment(part)) { continue; }
+            if (part != string("fg") && part != string("bg")) {
+                _problem(c, `theme.{name}.{part}`, "expected \"fg\" or \"bg\"");
+                continue;
+            }
+            JsonValue pv = get(o, part);
+            if (is_null(pv)) { continue; }
+            if (!is_string(pv)) {
+                _problem(c, `theme.{name}.{part}`, "expected a \"#RRGGBB\" string");
+                continue;
+            }
+            bool okPart = false;
+            u32 pc = parse_color(as_string_or(pv, ""), &okPart);
+            if (!okPart) {
+                _problem(c, `theme.{name}.{part}`, "expected #RRGGBB or #RRGGBBAA");
+                continue;
+            }
+            if (part == string("fg")) { style_override_fg(&c.styleOverrides, sname, pc); }
+            else                      { style_override_bg(&c.styleOverrides, sname, pc); }
+        }
+    }
+}
+
+// Apply a THEME PACK's text onto a config. PURE, like everything else here:
+// the caller reads `themes/<name>.json` and hands over the bytes.
+//
+// A pack file is a config file cut down to the look sections -- `theme`,
+// `chrome`, `focus`, `effects` -- so it is parsed by the very functions the
+// main config uses, and a key means the same thing in both places by
+// construction rather than by two implementations agreeing.
+//
+// Anything else in the file is REPORTED rather than ignored: a pack carrying
+// `keys` or `window` is someone expecting a pack to do a thing packs do not do
+// (layout, panes and bindings are the app's, not the skin's), and
+// silence there would let them keep believing it.
+export function parse_pack(string text, UiConfig* c) -> void {
+    JsonResult<JsonValue> r = json_parse(text);
+    if (r.tag == JsonResult<JsonValue>::error) {
+        _problem(c, "pack", r.error);
+        return;
+    }
+    if (!is_object(r.ok)) {
+        _problem(c, "pack", "top level must be an object");
+        return;
+    }
+    JsonObject root = r.ok.Obj;
+
+    bool have = false;
+    string[] seen;
+    // A pack carries a `name` it does not read here; noting it keeps it out of
+    // the unknown-section report without a second list to maintain.
+    _note_section(&seen, "name");
+
+    JsonObject fx = _section(root, "effects", c, &have, &seen);
+    if (have) { _apply_effects(fx, c); }
+    JsonObject ch = _section(root, "chrome", c, &have, &seen);
+    if (have) { _apply_chrome(ch, c); }
+    JsonObject fc = _section(root, "focus", c, &have, &seen);
+    if (have) { _apply_focus(fc, c); }
+    JsonObject th = _section(root, "theme", c, &have, &seen);
+    if (have) { _apply_theme(th, c); }
+
+    _report_unknown_sections(root, seen, c, "pack.",
+                             "not a pack section: a pack sets theme, chrome, "
+                             "focus and effects only");
+}
+
+// Parse a config with a PACK FILE's text slotted into the one place it can
+// correctly go: after the built-in pack, before the file's own sections.
+//
+// The app cannot simply apply a pack after parse_config returns. A pack sets
+// `theme` / `chrome` / `effects`, and so does the config -- so applying the
+// pack last makes it override the reader's explicit keys, which is backwards:
+// the reader's keys are tweaks on top of the pack.
+//
+// Two entry points rather than one with a default argument, because this
+// language has no default arguments and a sentinel empty string would make
+// "no pack" and "an empty pack file" the same state.
+export function parse_config_with_pack(string text, string packText) -> UiConfig {
+    UiConfig fresh = UiConfig();
+    return _parse_config(text, packText, true, &fresh);
+}
+
+export function parse_config(string text) -> UiConfig {
+    UiConfig fresh = UiConfig();
+    return _parse_config(text, "", false, &fresh);
+}
+
+// The same two, applied OVER an existing config instead of over the defaults.
+//
+// LAYERING IS WHAT "ABSENT" ALREADY MEANS. A config starts from defaults and each
+// section overrides only the keys it names, so a key nobody wrote keeps what was
+// there -- which is exactly a merge, provided the starting point is the lower layer
+// rather than the defaults. That is the whole difference between these and the pair
+// above, and it is why there is no separate merge function to drift from the parser:
+// a second implementation would have to know which of forty keys were "set".
+//
+// The caller that needs it is a per-workspace config sitting over a per-user one.
+export function parse_config_with_pack_over(string text, string packText,
+                                            UiConfig* base) -> UiConfig {
+    return _parse_config(text, packText, true, base);
+}
+
+export function parse_config_over(string text, UiConfig* base) -> UiConfig {
+    return _parse_config(text, "", false, base);
+}
+
+function _parse_config(string text, string packText, bool havePack,
+                       UiConfig* base) -> UiConfig {
+    UiConfig c = *base;
+
+    JsonResult<JsonValue> r = json_parse(text);
+    if (r.tag == JsonResult<JsonValue>::error) {
+        _problem(&c, "json", r.error);
+        return c;
+    }
+    if (!is_object(r.ok)) {
+        _problem(&c, "json", "top level must be an object");
+        return c;
+    }
+    JsonObject root = r.ok.Obj;
+
+    bool have = false;
+    // An unrecognised SECTION is reported ("keybindings" instead of "keys" is
+    // otherwise a silent no-op, and the user is left believing the file works),
+    // but the set of recognised ones is LEARNED from the readers below rather
+    // than restated here -- see `_note_section`. The report is therefore at the
+    // END of this function, after every reader has had its say.
+    string[] seen;
+
+    // --- themePack ----------------------------------------------------------
+    //
+    // FIRST, before any section below, because a pack is a STARTING POINT and
+    // the file's own `theme` / `chrome` / `effects` keys are tweaks on top of
+    // it. Applying it afterwards would silently discard them -- the same
+    // ordering `effects.profile` avoids.
+    //
+    // An unknown name is NOT reported here: only the app can look in `themes/`
+    // for a file by that name, so the request is recorded and the app decides.
+    // A STRING, not an object, so it cannot come through `_section`; noted by
+    // hand at the one place that reads it.
+    _note_section(&seen, "themePack");
+    if (root.contains(string("themePack"))) {
+        string want = _read_str(root, "themePack", "config", &c,
+                                c.themePack);
+        bool packKnown = false;
+        ui_pack_apply(&c, want, &packKnown);
+        c.themePack = want;
+        c.themePackBuiltin = packKnown;
+    }
+
+    // The FILE pack lands here: over the built-in of the same name (a file
+    // wins), and still BEFORE the sections below, so the reader's own keys stay
+    // the last word.
+    if (havePack) { parse_pack(packText, &c); }
+
+    // --- keys --------------------------------------------------------------
+    JsonObject ks = _section(root, "keys", &c, &have, &seen);
+    if (have) {
+        string[] actions = keys(ks);
+        for (size_t i = 0; i < actions.len(); ++i) {
+            string action = actions[i];
+            if (_is_comment(action)) { continue; }
+            JsonValue v = get(ks, action);
+
+            KeyBinding b;
+            b.action = action;
+
+            if (is_null(v)) {
+                b.unbind = true;
+                c.keys.push(b);
+                continue;
+            }
+
+            string spec;
+            if (is_string(v)) {
+                spec = as_string_or(v, "");
+            } else if (is_object(v)) {
+                JsonObject o = v.Obj;
+                if (!o.contains(string("key"))) {
+                    _problem(&c, `keys.{action}`, "object form needs a \"key\"");
+                    continue;
+                }
+                JsonValue kv = get(o, string("key"));
+                if (is_null(kv)) {
+                    b.unbind = true;
+                    c.keys.push(b);
+                    continue;
+                }
+                if (!is_string(kv)) {
+                    _problem(&c, `keys.{action}.key`, "expected a string");
+                    continue;
+                }
+                spec = as_string_or(kv, "");
+
+                // Optional: move the binding into a different keymap. Reported
+                // rather than ignored if it is the wrong type, for the reason
+                // this whole module exists -- a binding that goes nowhere is
+                // inert, and inert looks exactly like unimplemented.
+                if (o.contains(string("context"))) {
+                    JsonValue cv = get(o, string("context"));
+                    if (!is_string(cv)) {
+                        _problem(&c, `keys.{action}.context`, "expected a string");
+                        continue;
+                    }
+                    b.context = as_string_or(cv, "");
+                    if (b.context.len() == 0) {
+                        _problem(&c, `keys.{action}.context`, "must not be empty");
+                        continue;
+                    }
+                }
+            } else {
+                _problem(&c, `keys.{action}`,
+                         "expected a key string, an object with \"key\", or null");
+                continue;
+            }
+
+            // Reject a spec that cannot bind, HERE, where the file and line are
+            // still in hand. parse_binding voids the whole binding on a bad
+            // step, so accepting it would produce a command bound to nothing at
+            // all -- indistinguishable from an unimplemented feature.
+            if (spec.len() == 0) {
+                _problem(&c, `keys.{action}`, "empty key spec (use null to unbind)");
+                continue;
+            }
+            if (parse_binding(spec).len() == 0) {
+                _problem(&c, `keys.{action}`, `not a valid key spec: "{spec}"`);
+                continue;
+            }
+            b.spec = spec;
+            c.keys.push(b);
+        }
+    }
+
+    // --- repeat ------------------------------------------------------------
+    _struct_section(root, "repeat", &c.repeat, &c, &seen);
+
+    // --- whichKey ------------------------------------------------------------
+    float keptDelay = c.whichKey.delay;
+    if (_struct_section(root, "whichKey", &c.whichKey, &c, &seen)) {
+        // A negative delay is not "show immediately", it is a typo. Clamping
+        // silently would hand back a popup that flashes on every chord and no
+        // hint as to why, so it is reported like any other bad value.
+        if (c.whichKey.delay < 0.0) {
+            _problem(&c, "whichKey.delay", "must not be negative");
+            c.whichKey.delay = keptDelay;
+        }
+    }
+
+    // --- font --------------------------------------------------------------
+    if (_struct_section(root, "font", &c.font, &c, &seen)) {
+        // gl_set_font_size refuses outside this band; say so at CONFIG time
+        // rather than silently keeping the old size at apply time.
+        if (c.font.size < 6 || c.font.size > 200) {
+            _problem(&c, "font.size", `out of range 6..200: {c.font.size}`);
+            c.font.size = 18;
+        }
+    }
+
+    // --- effects -----------------------------------------------------------
+    JsonObject fx = _section(root, "effects", &c, &have, &seen);
+    if (have) { _apply_effects(fx, &c); }
+
+    // --- window --------------------------------------------------------------
+    if (_struct_section(root, "window", &c.window, &c, &seen)) {
+        // Reported at CONFIG time rather than left to produce a window nobody
+        // can use. A zero or negative size is the typo that turns into "the app
+        // starts and nothing is visible".
+        if (c.window.width < 160 || c.window.height < 120) {
+            _problem(&c, "window",
+                     `size too small: {c.window.width}x{c.window.height}, using 1280x800`);
+            c.window.width = 1280;
+            c.window.height = 800;
+        }
+        if (c.window.targetFps < 1 || c.window.targetFps > 1000) {
+            _problem(&c, "window.targetFps",
+                     `out of range 1..1000: {c.window.targetFps}`);
+            c.window.targetFps = 60;
+        }
+    }
+
+    // --- layout --------------------------------------------------------------
+    //
+    // THE SPACING KEYS EMIT STYLE OVERRIDES, like `chrome` and `theme`.
+    // `gap`, `rootMargin` and `pad` are box-model spacing, which is a style
+    // property in CSS and here -- `pad` lands on `pane`'s padding, `gap` and
+    // `rootMargin` on `shell`'s gap and margin.
+    //
+    // `dividers` STAYS a plain config field. It is a structural choice about
+    // whether a split is drawn at all, not a value: `divider` is already a style
+    // a pack can colour and thicken, and this says whether there is one to style.
+    //
+    // Absent keys write nothing, for the reason `chrome` does: an override table
+    // records what the file SAID, and restating a value pins it and silences the
+    // pack underneath.
+    JsonObject ly = _section(root, "layout", &c, &have, &seen);
+    if (have) {
+        c.layout.dividers = _read_bool(ly, "dividers", "layout", &c,
+                                       c.layout.dividers);
+
+        // Negative spacing is not a stylistic choice here -- padding is
+        // subtracted from the content box, so a negative value grows the content
+        // past its own pane and it overdraws its neighbour. Reported and IGNORED
+        // rather than clamped to 0, the rule every section follows: a rejected
+        // value leaves the pack's in place, and clamping would silently pin a 0.
+        bool got = false;
+        i32 g = _px_key(ly, "gap", "layout", &c, &got);
+        if (got) {
+            if (g < 0) { _problem(&c, "layout.gap", "negative spacing"); }
+            else { style_override_gap(&c.styleOverrides, "shell", g); }
+        }
+        i32 rm = _px_key(ly, "rootMargin", "layout", &c, &got);
+        if (got) {
+            if (rm < 0) { _problem(&c, "layout.rootMargin", "negative spacing"); }
+            else { style_override_margin(&c.styleOverrides, "shell", rm); }
+        }
+        _edges_override(ly, "pad", "layout", "pane", &c);
+    }
+
+    // --- chrome ---------------------------------------------------------------
+    //
+    // Chrome geometry. The focus ring has its own section, `focus`, below.
+    JsonObject ch = _section(root, "chrome", &c, &have, &seen);
+    if (have) { _apply_chrome(ch, &c); }
+
+    // --- focus ---------------------------------------------------------------
+    //
+    // The focus ring's geometry. Radius and offset for now: thickness, colour,
+    // sides and dash patterns are all expressible in OutlineStyle and none has
+    // been asked for, so they stay out of the file until they are. Adding one
+    // is a line here, which is the reason for the struct.
+    JsonObject fc = _section(root, "focus", &c, &have, &seen);
+    if (have) { _apply_focus(fc, &c); }
+
+    // --- theme ---------------------------------------------------------------
+    JsonObject th = _section(root, "theme", &c, &have, &seen);
+    if (have) { _apply_theme(th, &c); }
+
+    // LAST, because `seen` is only complete once every reader above has run.
+    // No prefix: these are the config's own sections, and a pack's carry
+    // `pack.` so the two cannot be confused in a problem list.
+    _report_unknown_sections(root, seen, &c, "", "unknown section");
+
+    return c;
+}
+
+// Apply the key overrides to a registry.
+//
+// Separate from parsing because it needs the REGISTRY: only the registry knows
+// which action ids exist. An id that matches nothing is the commonest config
+// typo and the least visible, so it is reported rather than ignored.
+//
+// Returns the problems found here; the caller decides whether to show or fail.
+export function apply_bindings(Registry* reg, UiConfig* cfg) -> string[] {
+    string[] problems;
+    for (size_t i = 0; i < cfg.keys.len(); ++i) {
+        KeyBinding b = cfg.keys[i];
+        int idx = find_command(reg, b.action);
+        if (idx < 0) {
+            problems.push(`keys.{b.action}: no such command`);
+            continue;
+        }
+        if (b.unbind) {
+            KeyEvent[] none;
+            reg.commands[size_t(idx)].binding = none;
+        } else {
+            reg.commands[size_t(idx)].binding = parse_binding(b.spec);
+        }
+    }
+
+    // Two commands on one chord: the earlier registration wins every time and
+    // the later one silently never fires. Report it -- a shortcut that does the
+    // wrong thing is worse than one that does nothing.
+    for (size_t i = 0; i < reg.commands.len(); ++i) {
+        if (reg.commands[i].binding.len() == 0) { continue; }
+        for (size_t j = i + 1; j < reg.commands.len(); ++j) {
+            if (reg.commands[j].binding.len() == 0) { continue; }
+            if (format_binding(reg.commands[i].binding)
+                == format_binding(reg.commands[j].binding)) {
+                problems.push(
+                    `{reg.commands[j].id}: same binding as {reg.commands[i].id} ({format_binding(reg.commands[i].binding)}); the first wins`);
+            }
+        }
+    }
+    return problems;
+}

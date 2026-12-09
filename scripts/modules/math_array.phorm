@@ -1,0 +1,128 @@
+// math_array: math's functions over a buffer, y[i] = f(x[i]) (or r[i] = f(x[i], y[i])) for i in
+// [0, n): loops the vectorizer widens, each over math's #inline scalar of the same name.
+//
+// A module of its own, which std does not import: math was ~75k IR instructions and std compiles
+// every function of every module it imports, while these hundred forms are a loop any caller can
+// write and vectorizes the same way (bench/vec_probe.phorm checks both the forms and such a loop).
+// `import math_array;` for the buffer forms; math itself keeps every scalar.
+
+import math;
+
+export function pow(i64 n, const double* x, const double* y, double* r) -> void { for 0..n : i { r[i] = pow(x[i], y[i]); } }
+export function expm1(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = expm1(x[i]); } }
+export function sinh(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = sinh(x[i]); } }
+export function cosh(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = cosh(x[i]); } }
+export function tanh(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = tanh(x[i]); } }
+export function log10(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log10(x[i]); } }
+export function log10_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log10_fast(x[i]); } }
+export function log10_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log10_acc(x[i]); } }
+export function log10_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log10_exact(x[i]); } }
+export function sin_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sin_fast(x[i]); } }
+export function tan_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tan_fast(x[i]); } }
+export function tan_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tan_acc(x[i]); } }
+export function cos_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cos_fast(x[i]); } }
+export function sin_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sin_acc(x[i]); } }
+export function cos_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cos_acc(x[i]); } }
+export function exp_t8(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = exp_t8(x[i]); } }
+export function log_t8(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log_t8(x[i]); } }
+export function exp_t128(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = exp_t128(x[i]); } }
+export function log_t128(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log_t128(x[i]); } }
+export function exp_d128(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = exp_d128(x[i]); } }
+export function log_d128(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log_d128(x[i]); } }
+export function exp(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = exp(x[i]); } }
+export function exp(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = exp(x[i]); } }
+export function log(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = log(x[i]); } }
+export function log(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log(x[i]); } }
+export function log10(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = log10(x[i]); } }
+export function log1p(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = log1p(x[i]); } }
+export function log1p(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log1p(x[i]); } }
+export function log1p_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log1p_fast(x[i]); } }
+export function log1p_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log1p_acc(x[i]); } }
+export function log1p_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log1p_exact(x[i]); } }
+export function erf(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = erf(x[i]); } }
+export function erf_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = erf_exact(x[i]); } }
+export function erfc(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = erfc(x[i]); } }
+export function erfc_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = erfc_exact(x[i]); } }
+export function erf(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = erf(x[i]); } }
+export function erf_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = erf_fast(x[i]); } }
+export function erfc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = erfc(x[i]); } }
+export function erfc_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = erfc_fast(x[i]); } }
+export function tan(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = tan(x[i]); } }
+export function tan(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tan(x[i]); } }
+export function atan(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = atan(x[i]); } }
+export function atan2(i64 n, const float* y, const float* x, float* r) -> void { for 0..n : i { r[i] = atan2(y[i], x[i]); } }
+export function atan2_fast(i64 n, const float* y, const float* x, float* r) -> void {
+    for 0..n : i { r[i] = atan2_fast(y[i], x[i]); }
+}
+export function atan2_acc(i64 n, const float* y, const float* x, float* r) -> void {
+    for 0..n : i { r[i] = atan2_acc(y[i], x[i]); }
+}
+export function atan2_exact(i64 n, const float* y, const float* x, float* r) -> void {
+    for 0..n : i { r[i] = atan2_exact(y[i], x[i]); }
+}
+export function expm1(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = expm1(x[i]); } }
+export function expm1_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = expm1_fast(x[i]); } }
+export function expm1_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = expm1_acc(x[i]); } }
+export function expm1_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = expm1_exact(x[i]); } }
+export function sinh(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sinh(x[i]); } }
+export function sinh_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sinh_fast(x[i]); } }
+export function sinh_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sinh_acc(x[i]); } }
+export function sinh_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sinh_exact(x[i]); } }
+export function cosh(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cosh(x[i]); } }
+export function cosh_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cosh_fast(x[i]); } }
+export function cosh_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cosh_acc(x[i]); } }
+export function cosh_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cosh_exact(x[i]); } }
+export function tanh(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tanh(x[i]); } }
+export function tanh_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tanh_fast(x[i]); } }
+export function tanh_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tanh_acc(x[i]); } }
+export function tanh_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tanh_exact(x[i]); } }
+export function pow(i64 n, const float* x, const float* y, float* r) -> void { for 0..n : i { r[i] = pow(x[i], y[i]); } }
+export function pow_fast(i64 n, const float* x, const float* y, float* r) -> void {
+    for 0..n : i { r[i] = pow_fast(x[i], y[i]); }
+}
+export function pow_acc(i64 n, const float* x, const float* y, float* r) -> void {
+    for 0..n : i { r[i] = pow_acc(x[i], y[i]); }
+}
+export function pow_exact(i64 n, const float* x, const float* y, float* r) -> void {
+    for 0..n : i { r[i] = pow_exact(x[i], y[i]); }
+}
+export function atan_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = atan_fast(x[i]); } }
+export function atan_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = atan_acc(x[i]); } }
+export function asin(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = asin(x[i]); } }
+export function acos(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = acos(x[i]); } }
+export function atan(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = atan(x[i]); } }
+export function atan_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = atan_exact(x[i]); } }
+export function asin(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = asin(x[i]); } }
+export function acos(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = acos(x[i]); } }
+export function asin_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = asin_exact(x[i]); } }
+export function acos_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = acos_exact(x[i]); } }
+export function asin_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = asin_fast(x[i]); } }
+export function acos_fast(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = acos_fast(x[i]); } }
+export function asin_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = asin_acc(x[i]); } }
+export function acos_acc(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = acos_acc(x[i]); } }
+export function atan2(i64 n, const double* y, const double* x, double* r) -> void {
+    for 0..n : i { r[i] = atan2(y[i], x[i]); }
+}
+export function sin(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = sin(x[i]); } }
+export function cos(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = cos(x[i]); } }
+export function sin_fast(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = sin_fast(x[i]); } }
+export function cos_fast(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = cos_fast(x[i]); } }
+export function tan_fast(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = tan_fast(x[i]); } }
+export function sin_acc(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = sin_acc(x[i]); } }
+export function cos_acc(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = cos_acc(x[i]); } }
+export function tan_acc(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = tan_acc(x[i]); } }
+export function atan2_fast(i64 n, const double* y, const double* x, double* r) -> void {
+    for 0..n : i { r[i] = atan2_fast(y[i], x[i]); }
+}
+export function atan2_acc(i64 n, const double* y, const double* x, double* r) -> void {
+    for 0..n : i { r[i] = atan2_acc(y[i], x[i]); }
+}
+export function sin(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sin(x[i]); } }
+export function cos(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cos(x[i]); } }
+export function sin_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = sin_exact(x[i]); } }
+export function tan_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = tan_exact(x[i]); } }
+export function cos_exact(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cos_exact(x[i]); } }
+export function fmod(i64 n, const double* x, const double* y, double* r) -> void { for 0..n : i { r[i] = fmod(x[i], y[i]); } }
+export function fmod(i64 n, const float* x, const float* y, float* r) -> void { for 0..n : i { r[i] = fmod(x[i], y[i]); } }
+export function cbrt(i64 n, const double* x, double* y) -> void { for 0..n : i { y[i] = cbrt(x[i]); } }
+export function cbrt(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = cbrt(x[i]); } }

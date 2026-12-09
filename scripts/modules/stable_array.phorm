@@ -1,0 +1,277 @@
+// stable_array.phorm -- append-only storage with PERMANENT element addresses.
+//
+// The product is one guarantee: a `T*` handed out by `push_empty` stays valid
+// for the life of the container, through any number of later appends. Nothing
+// here ever moves an element.
+//
+// NAMED FOR THE GUARANTEE, and deliberately as the counterpart to `Array<T>`,
+// because choosing between the two IS the decision this type exists to offer.
+// `Array<T>`'s `_grow_uninit` reallocs, so every held `T*` dangles the moment it
+// grows. Three of the compiler's `std::deque` uses exist only for this property.
+//
+// It matters MORE in Phorm than in C++: auto-deref makes holding a `T*` into a
+// container read exactly like holding a value, so the dangle carries no
+// syntactic warning at the use site.
+//
+// NOT `pool` OR `arena`:
+//   - `pool` is an ordinary variable name (thread pool, connection pool, a pool
+//     of leftover space). A std type claims that word for every program, so
+//     `int pool = leftover;` would make `if (pool < 0)` parse as a generic type
+//     argument list.
+//   - "arena" is used three times on the C++ side (`BumpArena`, `SyntaxArena`,
+//     `FreezeArena`), and in every one it means an UNTYPED BYTE arena that
+//     explicitly does not run destructors; one name would cover two opposite
+//     contracts.
+//
+// SHAPE: Zig's `SegmentedList` -- an inline segment followed by geometrically
+// doubling heap shelves. Doubling is what makes the shelf COUNT logarithmic:
+// about 20 shelves hold a million elements and 64 hold more than an address
+// space, so the shelf-pointer array is a fixed inline buffer that is never
+// reallocated and never needs re-centring. There is no map to maintain, which is
+// the whole reason to prefer this over a C++ deque's equal blocks plus a map.
+//
+// WHAT IT GIVES UP, deliberately: append and index ONLY. No
+// erase, no push_front, no reordering. That restriction IS the guarantee -- it is
+// what makes every pointer permanent. Code that needs to remove from stable
+// storage wants generational handles (Odin's `handle_map`, Rust's `slotmap`),
+// deferred; code that needs push_front wants `deque<T>`.
+//
+// PINNED TYPES LIVE HERE. `Array<T>` asserts `is_relocatable<T>()` because growth
+// reallocs, so `atomic<T>` and `Mutex` -- both PINNED -- cannot be array elements
+// at all. This container never moves an element, so it carries no such assert and
+// is the one those types CAN go in. Not a side effect: it falls out of the same
+// property the type exists for.
+import memory;
+import bits;
+
+// Dynamic shelf 0 targets LLVM `BumpPtrAllocator`'s 4096-byte first slab,
+// floored at one element so a type larger than a slab still
+// works.
+export const size_t STABLE_ARRAY_SLAB_BYTES = 4096;
+
+export struct<T, size_t PREALLOC> stable_array {
+    using element_type = T;
+    // The inline segment: the first PREALLOC elements live
+    // in the container itself, so one that never exceeds them performs ZERO
+    // allocations. `stable_array<T, 0>` is legal and starts at the heap shelves.
+    T<PREALLOC> inline_seg;
+    // Shelf base pointers, null until allocated. A shelf COUNT, not an element
+    // count: shelf `s` holds `s0 << s` elements, so 64 exhausts a 64-bit index
+    // space no matter how small `s0` is. Fixed and inline precisely so it is
+    // never reallocated, which is the point of the doubling shape.
+    u8*<64> shelves;
+    size_t count;                    // live elements, inline segment included
+};
+
+// --- internal shelf math ---
+//
+// Element `i` with `i < PREALLOC` is inline. Beyond that, with `j = i - PREALLOC`
+// and dynamic shelf `s` holding `s0 << s`, shelves 0..s-1 together hold
+// `s0 * (2^s - 1)`, so `j` sits in shelf `floor(log2(j/s0 + 1))`. `s0` is a power
+// of two, so the division is a shift.
+
+// Dynamic shelf-0 capacity for T: the largest power of two fitting in a
+// 4096-byte slab. ROUNDED DOWN, not up -- rounding up overshoots the slab budget
+// for any T whose size is not a power of two (a 24-byte T gives 170, and
+// next_pow2 would make that 256 elements = 6144 bytes). Floored at 1.
+//
+// Deliberately independent of PREALLOC, which keeps the shelf math identical for
+// every PREALLOC instead of making shelf 0 a function of the inline segment.
+export function<T> _stable_shelf0_cap() -> size_t {
+    // 4096 is STABLE_ARRAY_SLAB_BYTES, written as a literal deliberately. This
+    // function is reached from the DESTRUCTOR's specialization, and a module
+    // global referenced from a generic specialized through that path does not
+    // resolve ("unresolved variable ... not a local, parameter, capture, or
+    // global"). The same global works fine from an ordinary generic function, so
+    // this is a gap in how the ctor/dtor specialization path carries a
+    // template's dependency globals, not a rule about generics. The exported
+    // constant above stays the documented value.
+    size_t per_slab = 4096 / sizeof<T>();
+    if (per_slab <= 1) { return 1; }
+    return u64(1) << ilog2(per_slab);
+}
+
+// --- construction / teardown ---
+
+export function<T, size_t PREALLOC> stable_array() -> stable_array<T, PREALLOC> {
+    stable_array<T, PREALLOC> result;   // zero-initialized: no shelves, no elements
+    return result;
+}
+
+destructor<T, size_t PREALLOC> stable_array<T, PREALLOC> {
+    // Destroy the LIVE PREFIX only. A shelf is allocated whole but is only
+    // partly filled at the end, and running cleanup over the unused tail would
+    // destroy zeroed slots -- harmless for a plain T, a free(null) or worse for a
+    // managed one. `destroy_range` is the shared helper and carries the
+    // needs_cleanup<T>() gate (NOT has_destructor<T>(), which misses composites
+    // whose fields own storage), so the loop vanishes for a T owning nothing.
+    //
+    // THE INLINE SEGMENT IS NOT DESTROYED HERE. `inline_seg` is an ordinary
+    // managed field of this struct, so the compiler's own field-recursion
+    // cleanup destroys it after this body runs (the glue calls the user
+    // destructor FIRST, then built-in field cleanup). Doing it here as well
+    // destroys those elements twice -- measured on a container of 10 tracked
+    // elements with PREALLOC 4: 14 destructor calls instead of 10, then a crash.
+    // Only the heap shelves are this destructor's business; nothing else knows
+    // they exist.
+    size_t remaining = this.count;
+    if (remaining > PREALLOC) { remaining -= PREALLOC; } else { remaining = 0; }
+
+    size_t s0 = _stable_shelf0_cap<T>();
+    size_t s = 0;
+    while (s < 64) {
+        if (this.shelves[s] ==@ null) { break; }
+        size_t cap = s0 << s;
+        size_t live = cap;
+        if (remaining < cap) { live = remaining; }
+        destroy_range(T*(this.shelves[s]), live);
+        remaining -= live;
+        free(this.shelves[s]);
+        // A repeat drop must be a NULL-drop: the loop breaks on the first null
+        // shelf, so clearing each pointer as it is freed is what makes a second
+        // drop a no-op rather than a double free.
+        this.shelves[s] =@ null;
+        ++s;
+    }
+    this.count = 0;
+}
+
+// --- queries ---
+
+export function<T, size_t PREALLOC> len(const stable_array<T, PREALLOC>* sa) -> size_t {
+    return sa.count;
+}
+
+export function<T, size_t PREALLOC> empty(const stable_array<T, PREALLOC>* sa) -> bool {
+    return sa.count == 0;
+}
+
+// How many elements fit before it touches the heap.
+export function<T, size_t PREALLOC> inline_capacity(const stable_array<T, PREALLOC>* sa) -> size_t {
+    return PREALLOC;
+}
+
+// --- element access ---
+//
+// Returns `T*`, not `T`, and that IS the interface: the pointer is the product.
+// Auto-deref means `at(sa, i).field` still reads like a value.
+export function<T, size_t PREALLOC> at(stable_array<T, PREALLOC>* sa, size_t i) -> T* {
+    // ALWAYS checked, matching `array`'s `at`: the check being part of the
+    // contract is the whole difference between `at` and `operator []`. `panic`
+    // rather than `#assert`, which is COMPILE-time and would either fire on
+    // instantiation or do nothing; and rather than a null return, which only
+    // moves the crash to the caller's next line.
+    if (i >= sa.count) { panic("stable_array at: index out of range"); }
+    if (i < PREALLOC) {
+        return T*(&sa.inline_seg) +@ i;
+    }
+    size_t j = i - PREALLOC;
+    size_t s0 = _stable_shelf0_cap<T>();
+    size_t s = ilog2((j / s0) + 1);
+    size_t box = j + s0 - (s0 << s);
+    return T*(sa.shelves[s]) +@ box;
+}
+
+export operator<T, size_t PREALLOC> [] (stable_array<T, PREALLOC>* sa, size_t i) -> T* {
+    return at(sa, i);
+}
+
+// --- const readers ---
+//
+// Only the pointer-returning readers need the const/mutable pair; `len`,
+// `empty` and `inline_capacity` return values and already take a const receiver
+// in their single definition.
+
+export function<T, size_t PREALLOC> at(const stable_array<T, PREALLOC>* sa, size_t i) -> const T* {
+    if (i >= sa.count) { panic("stable_array at: index out of range"); }
+    if (i < PREALLOC) {
+        return T*(&sa.inline_seg) +@ i;
+    }
+    size_t j = i - PREALLOC;
+    size_t s0 = _stable_shelf0_cap<T>();
+    size_t s = ilog2((j / s0) + 1);
+    size_t box = j + s0 - (s0 << s);
+    return T*(sa.shelves[s]) +@ box;
+}
+
+export operator<T, size_t PREALLOC> [] (const stable_array<T, PREALLOC>* sa, size_t i) -> const T* {
+    return at(sa, i);
+}
+
+// --- append ---
+//
+// `push_empty` / `push`, the same pair `array` exports and with the same
+// meaning, so the two types are learnable as one idea and swapping between them
+// is a type change rather than a rewrite.
+//
+// CONSTRUCT IN PLACE: `push_empty` returns a `T*` to zeroed storage for the
+// caller to fill, rather than taking a `T` to copy. `Array<T>`'s `push` does
+// copy-construct + destruct-scratch, a sequencing that double-frees or leaks when
+// it goes wrong; there is nothing to sequence if the value is never copied. It is also what lets this hold a type
+// that cannot be copied at all.
+export function<T, size_t PREALLOC> push_empty(stable_array<T, PREALLOC>* sa) -> T* {
+    size_t i = sa.count;
+    ++sa.count;
+    if (i < PREALLOC) {
+        // Inline storage is already zeroed by the container's own zero-init, and
+        // nothing ever un-zeroes it: a slot is written once and never vacated.
+        return T*(&sa.inline_seg) +@ i;
+    }
+    size_t j = i - PREALLOC;
+    size_t s0 = _stable_shelf0_cap<T>();
+    size_t s = ilog2((j / s0) + 1);
+    size_t box = j + s0 - (s0 << s);
+    if (sa.shelves[s] ==@ null) {
+        size_t cap = s0 << s;
+        u8* block = alloc(cap * sizeof<T>());
+        memset(block, 0, cap * sizeof<T>());
+        sa.shelves[s] =@ block;
+    }
+    return T*(sa.shelves[s]) +@ box;
+}
+
+// Convenience for the plain-value case. A thin wrapper over `push_empty` rather
+// than a second implementation, and NOT the primary API: it takes T by value, so
+// it is unavailable to exactly the noncopyable and pinned types the in-place form
+// exists to serve.
+export function<T, size_t PREALLOC> push(stable_array<T, PREALLOC>* sa, const T val) -> T* {
+    T* slot = push_empty(sa);
+    *slot = val;
+    return slot;
+}
+
+// --- bulk teardown without destroying the container ---
+//
+// LLVM's `SpecificBumpPtrAllocator::DestroyAll` behaviour:
+// run element cleanup and reset to empty, KEEPING the shelves allocated so it
+// refills without re-allocating. Slots are destroyed AND zeroed because they stay
+// addressable and will be written again -- leaving freed bits in a slot that
+// `push_empty` later hands back means the caller's first write runs assignment's
+// destroy-the-old-value half over an already-freed handle.
+//
+// Every pointer previously handed out is INVALID after this. That does not
+// weaken the type's guarantee, which is about growth; this is an explicit reset
+// the caller asked for.
+export function<T, size_t PREALLOC> clear(stable_array<T, PREALLOC>* sa) -> void {
+    size_t remaining = sa.count;
+    size_t inline_live = PREALLOC;
+    if (remaining < PREALLOC) { inline_live = remaining; }
+    if (inline_live > 0) {
+        destroy_and_clear_range(T*(&sa.inline_seg), inline_live);
+        remaining -= inline_live;
+    }
+
+    size_t s0 = _stable_shelf0_cap<T>();
+    size_t s = 0;
+    while (s < 64) {
+        if (sa.shelves[s] ==@ null) { break; }
+        if (remaining == 0) { break; }
+        size_t cap = s0 << s;
+        size_t live = cap;
+        if (remaining < cap) { live = remaining; }
+        destroy_and_clear_range(T*(sa.shelves[s]), live);
+        remaining -= live;
+        ++s;
+    }
+    sa.count = 0;
+}

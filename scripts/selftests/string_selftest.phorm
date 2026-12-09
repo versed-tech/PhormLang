@@ -1,0 +1,432 @@
+// Self-test: string module -- construction, len/empty, params, charAt, concat,
+// substr, find, the six comparisons, and the interpolation / f-string regressions.
+import string;
+import umap;      // for the string* auto-deref interpolation regression
+import optional;  // a const view into Optional<string>
+import testkit;
+
+function slen(string s) -> size_t { return len(s); }
+function two_lens(string a, string b) -> size_t { return len(a) + len(b); }
+function greet(string name) -> string { return concat("Hi ", name); }
+
+// f-string at a `return` position with other returns before AND after it
+// (genReturn direct-return-slot regression: the f-string block-expr must NOT
+// reuse the return slot for its `auto __fs = string("")` local).
+function tag(int v) -> string {
+    if (v == 1) { return "a"; }
+    if (v == 2) { return "b"; }
+    if (v == 3) { return `"{v}"`; }
+    return "?";
+}
+
+// A user type with a `to_string`, to exercise the GENERIC `<<` / `append<T>`
+// (a struct the string module knows nothing about -- the whole point of the
+// template surface over enumerated typed overloads).
+struct Pt { int x; int y; };
+function to_string(Pt p) -> string {
+    string s;
+    s << "(" << p.x << "," << p.y << ")";   // nested generic `<<`
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- construction / len / empty ---
+    string h = "hello world";
+    fails += eq_z("literal len", len(h), 11);
+    fails += eq_s("literal value", h, "hello world");
+    string uninit;
+    fails += eq_z("uninitialized is empty len", len(uninit), 0);
+    fails += ok("uninitialized empty()", empty(uninit));
+    string es = "";
+    fails += ok("empty literal empty()", empty(es));
+    fails += ok("non-empty !empty()", !empty(h));
+
+    // --- reassign / assign-from-variable ---
+    string r = "first";
+    r = "second";
+    fails += eq_s("reassign", r, "second");
+    string src = "copyme";
+    string dst = src;
+    fails += eq_s("assign from variable", dst, "copyme");
+
+    // --- params: value, literal arg, multiple, returning a string ---
+    fails += eq_z("string param len", slen("abcd"), 4);
+    fails += eq_z("two string params", two_lens("ab", "cde"), 5);
+    fails += eq_s("literal arg + return", greet("Sam"), "Hi Sam");
+
+    // --- string in conditions / loops ---
+    string cond = "yes";
+    int taken = 0;
+    if (cond == "yes") { taken = 1; }
+    fails += eq_i("string in if condition", taken, 1);
+    string acc = "";
+    for 0..3 : i { acc = concat(acc, "ab"); }
+    fails += eq_z("built in a loop", len(acc), 6);
+
+    // --- `+=` takes all three right-hand sides ---
+    // The `char` arm exists because readers expect `out += c` to work. Asserted
+    // per-overload rather than once, so a regression names WHICH arm broke; the char arm
+    // is checked for the CHARACTER, not its numeric value, which is the one way this
+    // could go quietly wrong.
+    string pe = "ab";
+    pe += string("cd");
+    fails += eq_s("+= a string", pe, "abcd");
+    pe += "ef";
+    fails += eq_s("+= a char* literal", pe, "abcdef");
+    pe += 'g';
+    fails += eq_s("+= a char appends the character", pe, "abcdefg");
+    string onlyChar = "";
+    onlyChar += '7';
+    fails += eq_z("+= a char grows by one", len(onlyChar), 1);
+    fails += eq_i("+= a char is not its number", charAt(onlyChar, 0), '7');
+    // `+` agrees with `+=`, and does not disturb its left operand.
+    string base = "xy";
+    string plusChar = base + 'z';
+    fails += eq_s("+ a char", plusChar, "xyz");
+    fails += eq_s("+ a char leaves the original alone", base, "xy");
+
+    // --- register pressure: many string locals + preserved across a call ---
+    string a1 = "aa"; string a2 = "bbb"; string a3 = "c"; string a4 = "dddd";
+    fails += eq_z("many string locals", len(a1) + len(a2) + len(a3) + len(a4), 10);
+    string before = "keep";
+    size_t viaCall = slen("scratch");   // intervening call
+    fails += eq_s("string preserved across call", before, "keep");
+
+    // --- content variety: long, special chars, digits ---
+    string long_s = "the quick brown fox jumps over the lazy dog again and again";
+    fails += eq_z("long string len", len(long_s), 59);
+    fails += eq_s("special chars", "a!b,c.d?", "a!b,c.d?");
+    fails += eq_s("digits", "12345", "12345");
+
+    // --- charAt ---
+    string ch = "Hello";
+    fails += eq_i("charAt first", charAt(ch, 0), 'H');
+    fails += eq_i("charAt middle", charAt(ch, 2), 'l');
+    fails += eq_i("charAt last", charAt(ch, 4), 'o');
+    size_t ci = 3;
+    fails += eq_i("charAt variable index", charAt("ABCDE", ci), 'D');
+
+    // --- concat: intrinsic, + operator, empty operand, chained ---
+    fails += eq_s("concat intrinsic", concat("Hello", "World"), "HelloWorld");
+    string ca = "Hello"; string cb = "World";
+    fails += eq_s("concat + operator", ca + cb, "HelloWorld");
+    fails += eq_z("concat with empty", len(ca + ""), 5);
+    fails += eq_s("concat chained", string("A") + "BB" + "CCC", "ABBCCC");
+
+    // --- substr: from start, from middle, to-end, single char ---
+    string hw = "Hello World";
+    fails += eq_s("substr from start", substr(hw, 0, 5), "Hello");
+    fails += eq_s("substr from middle", substr(hw, 6, 5), "World");
+    fails += eq_s("substr to end (no length)", substr(hw, 6), "World");
+    fails += eq_i("substr single char", charAt(substr("Hello", 1, 1), 0), 'e');
+
+    // --- find: existing, at start, missing (NPOS), single char (first hit) ---
+    fails += eq_z("find existing", find(hw, "World"), 6);
+    fails += eq_z("find at start", find(hw, "Hello"), 0);
+    fails += ok("find missing -> NPOS", find(hw, "xyz") == NPOS);
+    fails += eq_z("find single char (first)", find("Hello", "l"), 2);
+
+    // --- comparisons: == != < > <= >= plus edges ---
+    // String-literal operators are char* (pointer ops); a `string` operand
+    // makes `<`/`==`/... invoke the string module's lexicographic comparison.
+    fails += ok("equal identical", string("Hello") == "Hello");
+    fails += ok("not-equal different", string("Hello") != "World");
+    fails += ok("less than", string("apple") < "banana");
+    fails += ok("greater than", string("banana") > "apple");
+    fails += ok("less-or-equal (equal)", string("abc") <= "abc");
+    fails += ok("greater-or-equal (greater)", string("abd") >= "abc");
+    fails += ok("non-empty > empty", string("Hello") > "");
+    fails += ok("case sensitive (Hello != hello)", string("Hello") != "hello");
+    fails += ok("uppercase < lowercase (ASCII)", string("A") < "a");
+
+    // --- interpolation / view regressions ---
+    // nested subview in to_string: subview's temp slot must not shadow the var.
+    string input = "hello";
+    string_view sv = view(input);
+    string sub3 = to_string(subview(sv, 0, 3));
+    fails += eq_s("nested subview to_string", sub3, "hel");
+    // interpolation of a string* (umap value binder) must auto-deref, not print
+    // the raw pointer.
+    umap<string, string> m;
+    set(m, "k", "alpha");
+    int matches = 0;
+    for m: k, v { string formatted = `{v}`; if (formatted == "alpha") { ++matches; } }
+    fails += eq_i("interpolation auto-derefs string*", matches, 1);
+    // f-string return in a mid-function if with returns before and after.
+    fails += eq_s("f-string mid-function return", tag(3), "\"3\"");
+
+    // --- string builder: `<<` / append / `+=` return the buffer & chain in order ---
+    // (macro-free alternative to backtick f-strings; `<<` is left-associative so
+    // the pieces land in source order into ONE buffer.)
+    {
+        string s;
+        s << "read " << 42 << ": " << "err" << ' ' << true;
+        fails += eq_s("<< chain mixed types", s, "read 42: err true");
+    }
+    {
+        string s;
+        s.append("a").append(1).append("b").append(size_t(2));   // UFCS append chain
+        fails += eq_s("append UFCS chain returns buffer", s, "a1b2");
+    }
+    {
+        string s;
+        s += "x";
+        s += "y";                                                // += per-statement
+        fails += eq_s("+= appends in order", s, "xy");
+    }
+    {
+        Pt p; p.x = 3; p.y = 4;
+        string s;
+        s << "pt=" << p << " done";                              // generic `<<` over a user type
+        fails += eq_s("<< user type via to_string", s, "pt=(3,4) done");
+    }
+
+    {
+        // string_view chop_left / chop_right (tsoding-style consume-in-place).
+        string_view csv = "hello world";
+        string_view ch = chop_left(csv, 5);                      // auto-ref &csv
+        fails += eq_s("chop_left head", ch, "hello");
+        fails += eq_s("chop_left rest", csv, " world");
+        string_view csv2 = "hello world";
+        string_view ct = chop_right(csv2, 5);
+        fails += eq_s("chop_right tail", ct, "world");
+        fails += eq_s("chop_right rest", csv2, "hello ");
+        string_view csv3 = "ab";                    // over-length clamps
+        fails += eq_s("chop_left clamp", chop_left(csv3, 99), "ab");
+        fails += eq_z("chop_left clamp empties", csv3.length, 0);
+
+        // delimiter overloads (chop_by_delim): tokenize on a char.
+        string_view path = "a/b/c";
+        fails += eq_s("chop_left delim 1", chop_left(path, '/'), "a");
+        fails += eq_s("chop_left delim 2", chop_left(path, '/'), "b");
+        fails += eq_s("chop_left delim tail", path, "c");           // no more '/'
+        string_view dotted = "x.y.z";
+        fails += eq_s("chop_right delim", chop_right(dotted, '.'), "z");
+        fails += eq_s("chop_right delim rest", dotted, "x.y");
+    }
+
+    // --- adjacent string-literal concatenation ---
+    //
+    // `"ab" "cd"` is the single literal `"abcd"`, joined at parse time as in C.
+    // It is not a runtime concat: the pieces never exist separately, so there is
+    // no allocation and the result is one rodata entry. The point is being able
+    // to break a long literal across source lines.
+    {
+        fails += eq_s("two adjacent literals", "ab" "cd", "abcd");
+        fails += eq_s("three adjacent literals", "a" "b" "c", "abc");
+
+        // The reason the feature exists: a long literal split over lines.
+        char* wrapped = "the quick brown fox "
+                        "jumps over "
+                        "the lazy dog";
+        fails += eq_s("literal split across source lines", wrapped,
+                      "the quick brown fox jumps over the lazy dog");
+
+        // Escapes are resolved per piece and survive the join -- the join must
+        // not re-scan the merged text and mangle a backslash at a seam.
+        fails += eq_s("escapes across the seam", "a\tb" "\nc", "a\tb\nc");
+        fails += eq_s("backslash at the seam", "x\\" "y", "x\\y");
+
+        // Empty pieces contribute nothing but must not terminate the run.
+        fails += eq_s("empty piece in the middle", "a" "" "b", "ab");
+
+        // A single literal is untouched, and the joined result behaves as one
+        // value everywhere a literal does.
+        fails += eq_z("joined literal length", len(string("12345" "678")), 8);
+        fails += ok("joined literal compares equal to the one-piece form",
+                    string("abcd") == string("ab" "cd"));
+
+        // Only PLAIN literals join. A backtick interpolation is a different
+        // token that lowers to a block expression producing a `string`, so it
+        // never merges with an adjacent `char*` literal.
+        int n = 7;
+        fails += eq_s("backtick beside a literal stays separate",
+                      `v={n}`, "v=7");
+    }
+
+    // --- string_view with a char* needle ---
+    // These overloads must exist. Without them the call still COMPILES and
+    // silently gives a wrong answer: a char* argument reaches a `char`
+    // parameter by pointer auto-deref (cost 2), which beats the converting-ctor
+    // lift to string_view (cost 5), so find(view, "XY") would resolve to
+    // find(string_view, char) and match 'X' alone. Multi-char needles whose
+    // first byte also occurs earlier are the probe.
+    {
+        string_view sv = "abXqrXYz";
+        fails += eq_i("find(view, char* multi-char)", int(find(sv, "XY")), 5);
+        fails += eq_i("find(view, char*) matches string overload",
+                      int(find(sv, "XY")), int(find(string("abXqrXYz"), "XY")));
+        fails += eq_b("find(view, char*) absent needle", find(sv, "Qz") == NPOS, true);
+        fails += eq_i("find(view, char*, start)", int(find(sv, "X", 3)), 5);
+
+        string_view hv = "HTTP/1.1 200 OK\r\nA: b\r\n\r\nBODY";
+        fails += eq_i("find(view, CRLFCRLF)", int(find(hv, "\r\n\r\n")), 21);
+
+        fails += eq_b("contains(view, char*)", contains(sv, "qrX"), true);
+        fails += eq_b("contains(view, char*) absent", contains(sv, "qX"), false);
+        fails += eq_b("starts_with(view, char*)", starts_with(sv, "abX"), true);
+        fails += eq_b("ends_with(view, char*)", ends_with(sv, "XYz"), true);
+    }
+
+    // --- terminal colour codes come off ------------------------------------
+    //
+    // A harness that captures another program's output gets its escape sequences too,
+    // and they travel into tables, logs and model prompts.
+    {
+        // No `string(char)` ctor exists; `+=` takes a char, which is the spelling.
+        string esc;
+        esc += char(27);
+        fails += eq_s("a colour run is removed, the text is not",
+                      strip_ansi(esc + "[1;31merror" + esc + "[0m: oops"), "error: oops");
+        fails += eq_s("plain text is untouched", strip_ansi("no codes here"), "no codes here");
+        fails += eq_s("an empty string survives", strip_ansi(""), "");
+        // Any CSI ends at its first byte in @-~, so this handles more than colour.
+        fails += eq_s("a non-colour CSI goes too", strip_ansi(esc + "[2Jcleared"), "cleared");
+        // A lone ESC is data, not the start of a sequence: guessing would eat real text.
+        fails += eq_s("a lone ESC is left alone", strip_ansi(esc + "x"), esc + "x");
+        fails += eq_s("an unterminated sequence consumes the rest rather than emitting junk",
+                      strip_ansi("a" + esc + "[1;31"), "a");
+    }
+
+    // --- the value-producing paths give the memory back ---------------------
+    //
+    // Asserted with `alloc_live_count` rather than by checking results, because
+    // a leak is invisible to a result check. Every string here is long enough to
+    // be heap-allocated; an SSO string owns nothing and would exercise none of it.
+    //
+    // NOTHING may allocate inside a measured window, so the assertion comes
+    // afterwards: an `eq_z` in there interpolates a message that is still live
+    // when the count is taken, and an empty scope then reads +1.
+    u64 sBefore = alloc_live_count();
+    {
+        string s = "payload-one-padded-well-past-any-inline-storage";
+        string t = "payload-two-padded-well-past-any-inline-storage";
+        s = t;                                    // assign over a live string
+        for 0..20 : i { append(&s, t); }          // repeated regrow
+        string c = concat(s, t);
+        string sub = substr(c, 3, 20);
+        string up = to_upper(sub);
+        string tr = trim(up);
+        string rv = reverse(tr);
+        insert(&s, size_t(2), t);
+        erase(&s, size_t(1), size_t(5));
+        replace(&s, 0, 3, t);
+        clear(&s);
+        append(&s, t);
+        reserve(&s, size_t(500));
+        shrink_to_fit(&s);
+        string ra = replace_all(t, "a", "QQ");
+        string rp = repeat(t, 4);
+        string cl = clone(t);
+        string cp = string(&t);
+    }
+    // The delta is taken on its OWN statement. Inlining `alloc_live_count()` as
+    // an argument to `eq_z` measures one allocation too many: the assertion's
+    // own message is converted to a `string` during argument evaluation, and
+    // that conversion lands inside the window.
+    size_t sLeaked = size_t(alloc_live_count() - sBefore);
+    fails += eq_z("string operations leak nothing", sLeaked, 0);
+
+    // --- column formatting: interpolation has no width or precision spec ---
+    fails += eq_s("pad_left", pad_left("ab", 5), "   ab");
+    fails += eq_s("pad_left leaves a wider value whole", pad_left("abcdef", 3), "abcdef");
+    fails += eq_s("pad_right", pad_right("ab", 5), "ab   ");
+    string padSrc = "xyz";
+    fails += eq_s("pad_right of a string", pad_right(padSrc, 4), "xyz ");
+    fails += eq_s("to_fixed rounds", to_fixed(3.14159265, 4), "3.1416");
+    fails += eq_s("to_fixed 0 decimals", to_fixed(7.25, 0), "7");
+    fails += eq_s("to_fixed never goes scientific", to_fixed(4845400.0, 1), "4845400.0");
+    fails += eq_s("to_fixed negative", to_fixed(-0.0625, 2), "-0.06");
+    fails += eq_s("to_precision 17 digits round-trips", to_precision(0.1, 17), "0.10000000000000001");
+    fails += eq_s("to_precision rounds", to_precision(3.14159265, 3), "3.14");
+    fails += eq_s("to_precision drops trailing zeros", to_precision(0.5, 17), "0.5");
+    fails += eq_s("to_precision goes scientific", to_precision(1.0e-7, 3), "1e-07");
+    fails += eq_s("to_precision 0 digits is 1", to_precision(7.25, 0), "7");
+    fails += eq_s("a padded column in an interpolation",
+                  `[{pad_left(to_fixed(1.5, 1), 6)}]`, "[   1.5]");
+
+    // A const char* is the whole string, not its first character: with only char* overloads
+    // it could not bind them and decayed to the char one.
+    const char* cs = "f64";
+    fails += eq_s("a const char* in an interpolation", `[{cs}]`, "[f64]");
+    string viaShift;
+    viaShift << cs;
+    append(&viaShift, cs);
+    fails += eq_s("a const char* through << and append", viaShift, "f64f64");
+    fails += eq_s("to_string of a const char*", to_string(cs), "f64");
+    string eqs = "f64";
+    fails += ok("a string equals a const char*", eqs == cs && !(eqs != cs));
+    fails += eq_z("find of a const char*", find(eqs, cs), 0);
+    fails += eq_z("a view of a const char*", len(string_view(cs)), 3);
+
+    // A CONST view converts to a string as a mutable one does: a string_view needs no
+    // cleanup, so its copy may drop the const. IRGen must find the converting constructor
+    // for these three that the checker accepts.
+    {
+        const string_view[] words = split(string_view("ab cd"), ' ');
+        const string first = words[0];
+        string second;
+        second = words[1];
+        const string? held = Optional<string>::value(words[1]);
+        fails += eq_s("a string from a const view", first, "ab");
+        fails += eq_s("a const view assigned to a string", second, "cd");
+        fails += eq_s("a const view into Optional<string>", held ?? string(""), "cd");
+    }
+
+    // join: the inverse of split, with a string or a character between the parts.
+    {
+        const string line = "a,,b,";
+        fails += eq_s("join(split(s, d), d) is s", join(split(line, ','), ','), line);
+        const string[] names = ["ann", "bob", "carol"];
+        fails += eq_s("strings joined by a string", join(names, ", "), "ann, bob, carol");
+        string[] none;
+        fails += eq_s("no parts: empty", join(none, ", "), "");
+        const string[] one = ["solo"];
+        fails += eq_s("one part: no separator", join(one, '-'), "solo");
+    }
+
+    // to_string_exact: 17 significant digits, which parse back to the same double.
+    fails += eq_s("to_string_exact 0.1", to_string_exact(0.1), "0.10000000000000001");
+    fails += eq_s("to_string_exact 1", to_string_exact(1.0), "1");
+    fails += eq_s("to_string_exact 1/3", to_string_exact(1.0 / 3.0), "0.33333333333333331");
+    fails += eq_s("to_string_exact -2.5", to_string_exact(-2.5), "-2.5");
+    fails += eq_s("to_string_exact 1e-7, a two-digit exponent", to_string_exact(0.0000001), "9.9999999999999995e-08");
+
+    // An unsigned value prints unsigned at its top bit: u64 bound the i64 overload and u32 the
+    // int one, so each printed negative there.
+    const u64 top64 = u64(0) - u64(1);
+    const u32 top32 = 4000000000;
+    fails += eq_s("to_string of u64 max", to_string(top64), "18446744073709551615");
+    fails += eq_s("u64 max in an interpolation", `{top64}`, "18446744073709551615");
+    fails += eq_s("to_string of a u32 past 2^31", to_string(top32), "4000000000");
+    fails += eq_s("a u32 past 2^31 in an interpolation", `{top32}`, "4000000000");
+
+    // A backtick literal builds a string, which holds a NUL like any other byte: `\0` is one
+    // byte of the text, not its end. Each text run was appended as a char*, which ends there.
+    const string mid = `a\0b`;
+    fails += eq_z("a `\\0` inside a backtick literal is one byte of it", len(mid), 3);
+    fails += eq_i("the NUL itself", charAt(mid, 1), 0);
+    fails += eq_i("and the text after it", charAt(mid, 2), 'b');
+    const string edges = `\0x\0\0`;
+    fails += eq_z("at the start, the end and twice in a row", len(edges), 4);
+    fails += eq_i("the byte between them", charAt(edges, 1), 'x');
+    const int k = 7;
+    const string around = `k\0{k}\0`;
+    fails += eq_z("beside an interpolation", len(around), 4);
+    fails += eq_i("the interpolated value after the NUL", charAt(around, 2), '7');
+
+    // A zeroed string (a plain declaration, a zeroed slot) given a few bytes keeps them inline:
+    // it had reserved heap storage for them, an allocation per short string appended to.
+    string zeroed;
+    append(&zeroed, "abc", 3);
+    fails += ok("a zeroed string appended to stays inline", is_sso(zeroed));
+    fails += eq_s("and holds what was appended", zeroed, "abc");
+    string grown;
+    append(&grown, "0123456789abcdefghij", 20);
+    fails += ok("past the inline size it moves to the heap", !is_sso(grown));
+    fails += eq_s("with every byte", grown, "0123456789abcdefghij");
+
+    return fails;
+}

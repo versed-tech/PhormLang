@@ -1,0 +1,27 @@
+// `T()` of a specialization a module default-constructs, seen from its importer.
+//
+// The synthesized default constructor of `Handle<TagA>` is mangled `Handle$TagA@void`
+// (the type arguments keep it apart from `Handle<TagB>`'s). A module's internal function
+// entry was named by its mangled name up to the first '@', so the importer filed this one
+// under `Handle$TagA` instead of `Handle`, out of `findConstructor`'s reach: checking the
+// module's bodies here then reported "no matching constructor" for every `HA()`. The
+// backtick literal matters: its expansion runs the comptime interpreter, which serves the
+// module's compiled bodies and registers their callees from those entries.
+import std;
+import generic_default_ctor_mod;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+    // FIRST, before any call into the module: the expansion has to serve the module's
+    // bodies before the checker reaches one that default-constructs.
+    string title = `{len("generic_default_ctor")}`;
+    Holder h;
+    h.a.v = 7;
+    h.b.v = 9;
+    holder_reset(&h);
+    fails += ok(`both specializations reset to zero ({h.a.v}, {h.b.v})`,
+                is_null(h.a) && is_null(h.b));
+    fails += ok("a default-constructed handle passed to an extern", holder_probe(&h) == 0);
+    return fails;
+}

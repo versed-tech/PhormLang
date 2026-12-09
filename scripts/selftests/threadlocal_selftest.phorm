@@ -1,0 +1,207 @@
+// Self-test: `threadlocal` storage.
+//
+// A `threadlocal` global has one instance per OS THREAD, in that thread's TLS
+// block, reached through the TCB slot rather than the shared globals buffer.
+// Three claims, which fail in completely different ways:
+//
+//   1. BASIC -- it behaves like a global on one thread. If this breaks, the
+//      TLS_ADDR lowering or the block allocation is wrong outright.
+//   2. ISOLATION -- the claim the feature exists for, and the only one needing
+//      more than one thread. Guarded by a NON-atomic counter on purpose: if the
+//      storage were secretly shared, the unsynchronised increments would race
+//      and no worker would see its own exact count.
+//   3. NO-HOIST -- the address must be re-read at every access. An actor fiber
+//      can yield and resume on a DIFFERENT worker, so a TLS address cached
+//      across a call points into the previous worker's block. TLS_ADDR is
+//      registered impure to keep LICM / AvailableExprs / DCE off it; this
+//      exercises the shape that would break if that column were ever flipped.
+//
+// The sweep runs this under interp AND JIT x -O0/-O2, which is what makes the
+// no-hoist case meaningful -- the optimizer only gets a chance at -O2.
+import thread;
+import string;
+import atomic;
+import testkit;
+
+const int NW  = 4;
+const int PER = 20000;
+
+threadlocal int mine;
+threadlocal i64 wide;
+
+function t_basic() -> int {
+    int f = 0;
+
+    // Zero-initialized, like every other global under the universal-init model.
+    f += eq_i("threadlocal starts zeroed", mine, 0);
+
+    mine = 41;
+    mine = mine + 1;
+    f += eq_i("threadlocal reads back what was written", mine, 42);
+
+    // A second threadlocal of a different width gets its own slot -- catches a
+    // layout bug that would have them overlap.
+    wide = i64(1) << i64(40);
+    f += ok("second threadlocal is a distinct slot", mine == 42 && wide == (i64(1) << i64(40)));
+
+    mine = 0;
+    wide = 0;
+    return f;
+}
+
+// Each worker bumps ITS OWN instance PER iteration and must observe exactly its
+// own count. One shared instance would both lose increments to the race and
+// leave the main thread's instance non-zero.
+function t_isolation() -> int {
+    atomic<i64> wrong;
+    atomic<i64>* wrong_p = &wrong;
+
+    i64<16> handles;
+    int w = 0;
+    while (w < NW) {
+        closure() -> void worker = closure() -> void {
+            int j = 0;
+            while (j < PER) { mine = mine + 1; ++j; }
+            if (mine != PER) { fetch_add(wrong_p, 1); }
+        };
+        Thread th = spawn_thread(worker);
+        if (th.tag == Thread::ok) { handles[w] = th.ok; }
+        ++w;
+    }
+    w = 0;
+    while (w < NW) { join(handles[w]); ++w; }
+
+    int f = 0;
+    f += eq_i("every worker saw exactly its own count", int(load(wrong_p)), 0);
+    // The spawning thread has its own instance, untouched by any worker.
+    f += eq_i("main's instance is untouched by workers", mine, 0);
+    return f;
+}
+
+// Reading a threadlocal on either side of a CALL. The address must be
+// materialized again after the call rather than reused: hoisting it is exactly
+// the failure the impure descriptor prevents, and it is silent when the call
+// happens not to migrate the fiber.
+function _opaque(int x) -> int { return x + 1; }
+
+function t_no_hoist() -> int {
+    mine = 5;
+    int total = 0;
+    int i = 0;
+    while (i < 8) {
+        total = total + mine;      // read
+        int bump = _opaque(i);     // call, may suspend in the general case
+        mine = mine + bump;        // write through a re-materialized address
+        ++i;
+    }
+    // mine: 5, +1, +2, ... +8  ->  5 + 36 = 41
+    // total accumulates mine BEFORE each bump: 5,6,8,11,15,20,26,33 = 124
+    int f = 0;
+    f += eq_i("threadlocal survives a loop with calls", mine, 41);
+    f += eq_i("each iteration read the current value", total, 124);
+    mine = 0;
+    return f;
+}
+
+// A threadlocal of a cleanup-needing type is destroyed at THREAD exit by
+// the per-module `__tls_dtor`. Counted, not inferred: the destructor bumps an
+// atomic, so "did it run" is a number. An absence-of-crash check would pass
+// with the teardown missing entirely, and the allocation tracker does not
+// report leaks at exit in this configuration -- verified, not assumed.
+atomic<i64> dtor_runs;
+
+struct Tracked { int v; };
+destructor Tracked { fetch_add(&dtor_runs, 1); }
+
+threadlocal Tracked tracked;
+
+// Touched through a FUNCTION so no closure capture is involved. (A closure
+// does not capture a threadlocal -- verified -- but going through a function
+// makes the test independent of that, and independent of it ever changing.)
+function _touch_tracked() -> void { tracked.v = 1; }
+
+function t_thread_exit_dtor() -> int {
+    // Reset first: __tls_dtor runs for EVERY thread that was given a block,
+    // over EVERY slot in it, including slots that thread never touched (safe:
+    // any owning value can be destroyed while still all-zero). So the threads
+    // t_isolation spawned above have
+    // already bumped this counter, and a fixed expected total would be a
+    // hidden dependency on test order.
+    store(&dtor_runs, i64(0));
+
+    i64<16> handles;
+    int w = 0;
+    while (w < NW) {
+        closure() -> void c = closure() -> void { _touch_tracked(); };
+        Thread th = spawn_thread(c);
+        if (th.tag == Thread::ok) { handles[w] = th.ok; }
+        ++w;
+    }
+    w = 0;
+    while (w < NW) { join(handles[w]); ++w; }
+
+    int f = eq_i("__tls_dtor ran once per thread", int(load(&dtor_runs)), NW);
+    unless (int(load(&dtor_runs)) == NW) {
+        print(`  ran={load(&dtor_runs)} expected={NW}`);
+    }
+    return f;
+}
+
+// A threadlocal WITH an initializer is constructed lazily, on first touch
+// of each thread, behind a per-thread guard. Two claims, both counted:
+//   - exactly once per thread, however many times it is touched;
+//   - the guard is per VARIABLE, so touching one does not construct another.
+atomic<i64> lazy_a_init;
+atomic<i64> lazy_b_init;
+
+function _mk_a() -> int { fetch_add(&lazy_a_init, 1); return 7; }
+function _mk_b() -> int { fetch_add(&lazy_b_init, 1); return 9; }
+
+threadlocal int lazy_a = _mk_a();
+threadlocal int lazy_b = _mk_b();
+
+// Read through functions so the closure never captures the threadlocal.
+function _read_a() -> int { return lazy_a; }
+function _read_b() -> int { return lazy_b; }
+
+function t_lazy_init() -> int {
+    int f = 0;
+    store(&lazy_a_init, i64(0));
+    store(&lazy_b_init, i64(0));
+
+    // Main touches `lazy_a` twice; one construction.
+    f += eq_i("lazy threadlocal has its initialized value", _read_a(), 7);
+    f += eq_i("re-reading does not reconstruct", _read_a(), 7);
+    f += eq_i("initializer ran once on this thread", int(load(&lazy_a_init)), 1);
+    // Never touched, so never constructed -- the guard is per variable.
+    f += eq_i("touching one does not construct another", int(load(&lazy_b_init)), 0);
+
+    // Each worker constructs its OWN instance, exactly once, despite two reads.
+    i64<16> handles;
+    int w = 0;
+    while (w < NW) {
+        closure() -> void c = closure() -> void {
+            if (_read_a() != 7) { return; }
+            if (_read_a() != 7) { return; }
+        };
+        Thread th = spawn_thread(c);
+        if (th.tag == Thread::ok) { handles[w] = th.ok; }
+        ++w;
+    }
+    w = 0;
+    while (w < NW) { join(handles[w]); ++w; }
+
+    f += eq_i("initializer ran once more per thread",
+              int(load(&lazy_a_init)), NW + 1);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_basic();
+    fails += t_isolation();
+    fails += t_no_hoist();
+    fails += t_thread_exit_dtor();
+    fails += t_lazy_init();
+    return fails;
+}

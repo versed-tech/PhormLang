@@ -1,0 +1,492 @@
+// bench/relax/relax_check.phorm -- the relaxation team against hypre, in the same process.
+// One problem, one stopping rule, both sides:
+//
+//   the 2D Poisson problem on an m x m grid (blas_testkit's: a random solution xs, b = A xs),
+//   from x = 0, stopping when the TRUE relative residual ||b - A x|| / ||b|| meets tol,
+//   measured after every sweep;
+//
+// and per method the sweeps taken, the residual reached, the error against xs and the wall
+// time. hypre (bench/relax/hypre.phorm) runs one hypre_BoomerAMGRelax sweep per call, its
+// threads set through the OpenMP runtime it links. What each method is:
+//
+//   hypre 0  Jacobi: threads split the rows; a barrier ends the sweep
+//   hypre 3  hybrid GS: Gauss-Seidel within each thread's rows, the sweep's starting u for the
+//            columns outside them (block Jacobi across threads); one thread = forward GS
+//   hypre 5  "chaotic" GS: in place, a thread reads its neighbours' rows as they stand, but
+//            the sweep is one parallel-for, so a barrier still ends every sweep
+//   hypre 6  hybrid symmetric GS: type 3 forward, then backward
+//   mkl      oneMKL's inspector-executor symmetric GS (bench/relax/mkl.phorm,
+//            mkl_sparse_d_symgs after the symgs hint and optimize; Intel's HPCG kernel): one
+//            forward and one backward sweep a call, its residual through mkl_sparse_d_mv; its
+//            threads through MKL_Set_Num_Threads (it may change algorithm with more than one)
+//   ours     relax (serial); RelaxTeam synchronized (the serial sweep exactly, barriers per
+//            stage); RelaxTeam unsynchronized (no barrier at all: workers drift by any number
+//            of sweeps, asynchronous relaxation). All on linop.CsrOp, instantiated for it; one
+//            serial row runs the same CsrOp as a BlockOp (linop.block_op_of): dynamic dispatch alone.
+//            Multicolour Gauss-Seidel (iterative.multicolour_schedule, the checkerboard here):
+//            each colour relaxed in place, a synchronized team splitting each colour's rows, so
+//            every thread count gives the serial bits -- the parallel Gauss-Seidel that is
+//            deterministic, against hypre 3 and 5, which are not.
+//
+// Point relaxation on every side (one unknown a block for ours). Ours run first, then hypre's,
+// then MKL's: both OpenMP runtimes keep their workers spinning after a parallel region, which
+// would take cores from the actors. Pinned (pipeline.powercfg_pin: the CPU lock, turbo off);
+// each method's best of `rounds`.
+//
+// Usage (holding the pinned CPU lock: tools\cpu_lock.ps1 -Acquire pinned):
+//   PHORM_MODULES_PATH="bench/relax;bench;scripts/modules" \
+//     phorm -O2 --flag jit=1 bench/relax/relax_check.phorm [m] [tol] [rounds] [threads,...]
+import array;
+import blas;
+import blas_testkit;   // Poisson, PoissonBlocks, block_op
+import hypre;
+import iterative;
+import linop;
+import mkl;
+import os;             // parse_int, parse_double
+import pipeline;       // powercfg_pin / powercfg_restore: the clock pin every bench driver takes
+import rng;
+import string;
+
+const i64 MAXIT = 200000;
+
+struct Row {
+    string method;
+    int threads;
+    i64 sweeps;      // -1: did not converge within MAXIT
+    double resid;
+    double err;      // ||x - xs|| / ||xs||
+    double ms;
+}
+
+function rel_err(i64 n, const double* x, const double* xs) -> double {
+    double e = 0.0;
+    double s = 0.0;
+    for 0..n : i {
+        const double d = x[i] - xs[i];
+        e += d * d;
+        s += xs[i] * xs[i];
+    }
+    return sqrt(e / s);
+}
+
+function sweeps_of(BlasResult r) -> i64 { return r.tag == BlasResult::ok ? i64(r.ok) : -1; }
+
+// ---- ours ----------------------------------------------------------------------------------
+
+RelaxTeam<double, CsrOpD>* g_team;
+actor team_worker(int id) { relax_worker(g_team, id); }
+
+// One of our solves: the matrix as CSR, one row a block (what hypre relaxes), x = 0, and its row
+// of the table.
+struct OursRun {
+    PoissonCsr a;
+    double[] x;
+    Row row;
+    u64 t;
+}
+function ours_start(Poisson* p, string method, int threads) -> OursRun {
+    OursRun o;
+    o.a = PoissonCsr(p.grid.m);
+    for 0..p.grid.m * p.grid.m : i { push(o.x, 0.0); }
+    o.row.method = method;
+    o.row.threads = threads;
+    o.t = timer_start();
+    return o;
+}
+function ours_end(OursRun* o, Poisson* p, BlasResult r) -> Row {
+    o.row.ms = timer_elapsed_us(o.t) / 1000.0;
+    o.row.sweeps = sweeps_of(r);
+    o.row.err = rel_err(p.grid.m * p.grid.m, &o.x[0], &p.xs[0]);
+    return o.row;
+}
+
+// The CsrOp operator (static dispatch: relax instantiated for it), or, `dynamic`, the same CsrOp
+// as a BlockOp (drelax, its functions through pointers: the cost of dynamic dispatch alone).
+function ours_serial(Poisson* p, const Schedule* s, string method, double tol, bool dynamic) -> Row {
+    OursRun o = ours_start(p, method, 1);
+    const CsrOpD op = csr_op(&o.a);
+    BlasResult r = dynamic
+        ? drelax(block_op_of(&op, &o.a.offset[0]), s, 1.0, &p.b[0], &o.x[0], MAXIT, tol, &o.row.resid, null, 0)
+        : relax(op, s, 1.0, &p.b[0], &o.x[0], MAXIT, tol, &o.row.resid, null, 0);
+    return ours_end(&o, p, r);
+}
+
+function ours_team(Poisson* p, const Schedule* s, RelaxMode mode, string method, int workers, double tol) -> Row {
+    OursRun o = ours_start(p, method, workers);
+    RelaxTeam<double, CsrOpD> team;
+    BlasResult r = relax_team(&team, csr_op(&o.a), s, 1.0, &p.b[0], &o.x[0], MAXIT, tol, workers, mode, null, 0);
+    if (r.tag == BlasResult::ok) {
+        g_team =@ &team;
+        actor<team_worker>*<16> live;
+        for 0..workers : a { live[a] =@ spawn(team_worker, a); }
+        for 0..workers : a { wait_for_actor(live[a], 600000); }   // blocks: no core taken from the team
+        r = relax_finish(&team, &o.row.resid);
+    }
+    return ours_end(&o, p, r);
+}
+
+// ---- hypre ---------------------------------------------------------------------------------
+
+struct Hypre {
+    i64 n;
+    u8* ij_a;
+    u8* a;        // HYPRE_ParCSRMatrix
+    u8* ij_f;
+    u8* f;
+    u8* ij_u;
+    u8* u;
+    u8* ij_r;
+    u8* r;
+    u8* ij_v;
+    u8* v;        // Vtemp
+    u8* ij_z;
+    u8* z;        // Ztemp
+    int[] idx;    // 0 .. n-1, for setting and reading whole vectors
+}
+
+function hy(int code, char* what) -> void {
+    if (code != 0) { panic(string("hypre: ") + what + " returned " + to_string(code)); }
+}
+
+function hypre_vector(i64 n, u8** ij, u8** par) -> void {
+    hy(HYPRE_IJVectorCreate(HYPRE_COMM_WORLD, 0, int(n) - 1, ij), "IJVectorCreate");
+    hy(HYPRE_IJVectorSetObjectType(*ij, HYPRE_PARCSR), "IJVectorSetObjectType");
+    hy(HYPRE_IJVectorInitialize(*ij), "IJVectorInitialize");
+    hy(HYPRE_IJVectorAssemble(*ij), "IJVectorAssemble");
+    hy(HYPRE_IJVectorGetObject(*ij, par), "IJVectorGetObject");
+}
+
+// The Poisson matrix in hypre's IJ form -- the same CSR arrays ours relax (PoissonCsr) -- and its
+// vectors (f = b, the rest zero).
+function hypre_setup(Poisson* p) -> Hypre {
+    const i64 n = p.grid.m * p.grid.m;
+    PoissonCsr a = PoissonCsr(p.grid.m);
+    Hypre h;
+    h.n = n;
+    for 0..n : i { push(h.idx, int(i)); }
+    hy(HYPRE_IJMatrixCreate(HYPRE_COMM_WORLD, 0, int(n) - 1, 0, int(n) - 1, &h.ij_a), "IJMatrixCreate");
+    hy(HYPRE_IJMatrixSetObjectType(h.ij_a, HYPRE_PARCSR), "IJMatrixSetObjectType");
+    hy(HYPRE_IJMatrixInitialize(h.ij_a), "IJMatrixInitialize");
+    int[] ncols;
+    int[] cols;
+    for 0..n : k { push(ncols, int(a.rowptr[k + 1] - a.rowptr[k])); }
+    for 0..len(a.col) : e { push(cols, int(a.col[e])); }
+    hy(HYPRE_IJMatrixSetValues(h.ij_a, int(n), &ncols[0], &h.idx[0], &cols[0], &a.val[0]), "IJMatrixSetValues");
+    hy(HYPRE_IJMatrixAssemble(h.ij_a), "IJMatrixAssemble");
+    hy(HYPRE_IJMatrixGetObject(h.ij_a, &h.a), "IJMatrixGetObject");
+    hypre_vector(n, &h.ij_f, &h.f);
+    hy(HYPRE_IJVectorSetValues(h.ij_f, int(n), &h.idx[0], &p.b[0]), "IJVectorSetValues f");
+    hypre_vector(n, &h.ij_u, &h.u);
+    hypre_vector(n, &h.ij_r, &h.r);
+    hypre_vector(n, &h.ij_v, &h.v);
+    hypre_vector(n, &h.ij_z, &h.z);
+    return h;
+}
+
+function hypre_teardown(Hypre* h) -> void {
+    hy(HYPRE_IJMatrixDestroy(h.ij_a), "IJMatrixDestroy");
+    hy(HYPRE_IJVectorDestroy(h.ij_f), "IJVectorDestroy f");
+    hy(HYPRE_IJVectorDestroy(h.ij_u), "IJVectorDestroy u");
+    hy(HYPRE_IJVectorDestroy(h.ij_r), "IJVectorDestroy r");
+    hy(HYPRE_IJVectorDestroy(h.ij_v), "IJVectorDestroy v");
+    hy(HYPRE_IJVectorDestroy(h.ij_z), "IJVectorDestroy z");
+}
+
+// ---- oneMKL --------------------------------------------------------------------------------
+
+// The same matrix for MKL: PoissonCsr's arrays with each row's columns sorted (PoissonCsr keeps
+// the diagonal first), the conventional CSR order. The handle reads these arrays; they live here.
+struct Mkl {
+    i64 n;
+    i64[] rowptr;
+    i64[] col;
+    double[] val;
+    u8* a;
+    MatrixDescr descr;
+}
+
+function mk(int status, char* what) -> void {
+    if (status != 0) {
+        string m;
+        m << "mkl " << what << " failed: sparse_status " << status;
+        panic(m);
+    }
+}
+
+function mkl_setup(Poisson* p) -> Mkl {
+    Mkl k;
+    PoissonCsr a = PoissonCsr(p.grid.m);
+    k.n = a.n;
+    for 0..a.n + 1 : i { push(k.rowptr, a.rowptr[i]); }
+    for 0..a.n : i {
+        const i64 lo = a.rowptr[i];
+        const i64 hi = a.rowptr[i + 1];
+        for lo..hi : e {
+            // insert entry e into the row so far, keeping its columns ascending (five a row)
+            push(k.col, a.col[e]);
+            push(k.val, a.val[e]);
+            i64 j = i64(len(k.col)) - 1;
+            while (j > lo && k.col[j - 1] > k.col[j]) {
+                const i64 tc = k.col[j];
+                k.col[j] = k.col[j - 1];
+                k.col[j - 1] = tc;
+                const double tv = k.val[j];
+                k.val[j] = k.val[j - 1];
+                k.val[j - 1] = tv;
+                --j;
+            }
+        }
+    }
+    k.a =@ null;
+    mk(mkl_sparse_d_create_csr_64(&k.a, SPARSE_INDEX_BASE_ZERO, k.n, k.n, &k.rowptr[0], &k.rowptr[1], &k.col[0],
+                                  &k.val[0]), "create_csr");
+    k.descr.type = SPARSE_MATRIX_TYPE_SYMMETRIC;
+    k.descr.mode = SPARSE_FILL_MODE_LOWER;
+    k.descr.diag = SPARSE_DIAG_NON_UNIT;
+    mk(mkl_sparse_set_symgs_hint_64(k.a, SPARSE_OPERATION_NON_TRANSPOSE, k.descr, MAXIT), "set_symgs_hint");
+    mk(mkl_sparse_optimize_64(k.a), "optimize");
+    return k;
+}
+
+function mkl_teardown(Mkl* k) -> void { mk(mkl_sparse_destroy_64(k.a), "destroy"); }
+
+// ||b - A x|| / ||b||, A x through MKL's own product (r = b, then r -= A x).
+function mkl_residual(Mkl* k, const double* b, const double* x, double* r, double nb) -> double {
+    vcopy(k.n, b, 1, r, 1);
+    mk(mkl_sparse_d_mv_64(SPARSE_OPERATION_NON_TRANSPOSE, -1.0, k.a, k.descr, x, 1.0, r), "mv");
+    return vnrm2(k.n, r, 1) / nb;
+}
+
+// MKL's symmetric Gauss-Seidel from x = 0 until the true residual meets tol, on `threads`.
+function mkl_solve(Mkl* k, Poisson* p, string method, int threads, double tol) -> Row {
+    MKL_Set_Num_Threads(threads);
+    double[] x;
+    double[] r;
+    for 0..k.n : i {
+        push(x, 0.0);
+        push(r, 0.0);
+    }
+    const double nb = vnrm2(k.n, &p.b[0], 1);
+    Row row;
+    row.method = method;
+    row.threads = threads;
+    row.sweeps = -1;
+    u64 t = timer_start();
+    row.resid = mkl_residual(k, &p.b[0], &x[0], &r[0], nb);
+    for 1..MAXIT + 1 : it {
+        mk(mkl_sparse_d_symgs_64(SPARSE_OPERATION_NON_TRANSPOSE, k.a, k.descr, 1.0, &p.b[0], &x[0]), "symgs");
+        row.resid = mkl_residual(k, &p.b[0], &x[0], &r[0], nb);
+        if (row.resid <= tol) {
+            row.sweeps = it;
+            break;
+        }
+    }
+    row.ms = timer_elapsed_us(t) / 1000.0;
+    row.err = rel_err(k.n, &x[0], &p.xs[0]);
+    return row;
+}
+
+// ||f - A u|| / ||f||, into r.
+function hypre_residual(Hypre* h, double nb) -> double {
+    hy(HYPRE_ParVectorCopy(h.f, h.r), "ParVectorCopy");
+    hy(HYPRE_ParCSRMatrixMatvec(-1.0, h.a, h.u, 1.0, h.r), "ParCSRMatrixMatvec");
+    double rr = 0.0;
+    hy(HYPRE_ParVectorInnerProd(h.r, h.r, &rr), "ParVectorInnerProd");
+    return sqrt(rr) / nb;
+}
+
+// A solve's two parts timed apart, serial: `sweeps` sweeps of `s` (hypre: `relax_type`) with no
+// test between them, then `sweeps` residuals of the x they left -- each side's sweep and stopping
+// test, so a gap in the full solve can be put on one or the other. Ours: relax at tol = 0 (exactly
+// maxit sweeps).
+function split_timing(Hypre* h, Poisson* p, const Schedule* s, int relax_type, char* name, i64 sweeps) -> void {
+    omp_set_num_threads(1);
+    double[] x;
+    for 0..h.n : i { push(x, 0.0); }
+    hy(HYPRE_IJVectorSetValues(h.ij_u, int(h.n), &h.idx[0], &x[0]), "IJVectorSetValues u");
+    u64 t = timer_start();
+    for 0..sweeps : k {
+        hy(hypre_BoomerAMGRelax(h.a, h.f, null, relax_type, 0, 1.0, 1.0, null, h.u, h.v, h.z), "BoomerAMGRelax");
+    }
+    const double hs = timer_elapsed_us(t) / 1000.0;
+    const double nb = vnrm2(h.n, &p.b[0], 1);
+    double sink = 0.0;
+    t = timer_start();
+    for 0..sweeps : k { sink += hypre_residual(h, nb); }
+    const double hr = timer_elapsed_us(t) / 1000.0;
+    OursRun o = ours_start(p, "split", 1);
+    double resid = 0.0;
+    t = timer_start();
+    BlasResult r = relax(csr_op(&o.a), s, 1.0, &p.b[0], &o.x[0], sweeps, 0.0, &resid, null, 0);
+    const double os = timer_elapsed_us(t) / 1000.0;
+    string l;
+    l << "split, " << sweeps << " " << name << " sweeps: hypre sweeps " << hs << " ms, residuals " << hr
+      << " ms; ours sweeps " << os << " ms (" << sink << ", " << sweeps_of(r) << ")";
+    print(l);
+}
+
+function hypre_solve(Hypre* h, Poisson* p, int relax_type, string method, int threads, double tol) -> Row {
+    omp_set_num_threads(threads);
+    double[] x;
+    for 0..h.n : i { push(x, 0.0); }
+    hy(HYPRE_IJVectorSetValues(h.ij_u, int(h.n), &h.idx[0], &x[0]), "IJVectorSetValues u");
+    const double nb = vnrm2(h.n, &p.b[0], 1);
+    Row row;
+    row.method = method;
+    row.threads = threads;
+    row.sweeps = -1;
+    u64 t = timer_start();
+    row.resid = hypre_residual(h, nb);
+    for 1..MAXIT + 1 : it {
+        hy(hypre_BoomerAMGRelax(h.a, h.f, null, relax_type, 0, 1.0, 1.0, null, h.u, h.v, h.z), "BoomerAMGRelax");
+        row.resid = hypre_residual(h, nb);
+        if (row.resid <= tol) {
+            row.sweeps = i64(it);
+            break;
+        }
+    }
+    row.ms = timer_elapsed_us(t) / 1000.0;
+    hy(HYPRE_IJVectorGetValues(h.ij_u, int(h.n), &h.idx[0], &x[0]), "IJVectorGetValues u");
+    row.err = rel_err(h.n, &x[0], &p.xs[0]);
+    return row;
+}
+
+// ---- the table -------------------------------------------------------------------------------
+
+// Append v to the line as a column `w` characters wide.
+function<V> cell(string* line, V v, size_t w) -> void {
+    const size_t start = len(*line);
+    *line << v;
+    while (len(*line) < start + w) { *line << ' '; }
+}
+
+const size_t METHOD_WIDTH = 42;   // the longest method name and a gap
+
+function print_row(const Row* r) -> void {
+    string line;
+    cell(&line, r.method, METHOD_WIDTH);
+    cell(&line, r.threads, 9);
+    if (r.sweeps < 0) { cell(&line, "no conv", 10); } else { cell(&line, r.sweeps, 10); }
+    cell(&line, r.resid, 14);
+    cell(&line, r.err, 14);
+    line << r.ms;
+    print(line);
+}
+
+// Keep the faster of two runs of one method (its sweeps and residual are the newer run's).
+function keep_best(Row* best, Row r, bool first) -> void {
+    const double ms = first ? r.ms : (r.ms < best.ms ? r.ms : best.ms);
+    *best = r;
+    best.ms = ms;
+}
+
+// Every method at thread count w, one run each, into rows[at ..].
+function round_at(Poisson* p, Hypre* h, Mkl* mkl, const Schedule* jac, const Schedule* gs, const Schedule* sgs,
+                  const Schedule* mc, int w, double tol, Row[]* rows, i64 at, bool first) -> i64 {
+    i64 k = at;
+    if (w == 1) {
+        keep_best(&(*rows)[k], ours_serial(p, jac, "ours jacobi (serial)", tol, false), first);
+        ++k;
+        keep_best(&(*rows)[k], ours_serial(p, gs, "ours gauss-seidel (serial)", tol, false), first);
+        ++k;
+        keep_best(&(*rows)[k], ours_serial(p, mc, "ours multicolour gauss-seidel (serial)", tol, false), first);
+        ++k;
+        keep_best(&(*rows)[k], ours_serial(p, gs, "ours gauss-seidel (serial, BlockOp)", tol, true), first);
+        ++k;
+        keep_best(&(*rows)[k], ours_serial(p, sgs, "ours symmetric gauss-seidel (serial)", tol, false), first);
+        ++k;
+    } else {
+        keep_best(&(*rows)[k], ours_team(p, jac, RelaxMode::synchronized, "ours jacobi team sync", w, tol), first);
+        ++k;
+        keep_best(&(*rows)[k], ours_team(p, jac, RelaxMode::unsynchronized, "ours jacobi team unsync", w, tol),
+                  first);
+        ++k;
+        keep_best(&(*rows)[k], ours_team(p, gs, RelaxMode::unsynchronized, "ours gauss-seidel team unsync", w, tol),
+                  first);
+        ++k;
+        keep_best(&(*rows)[k],
+                  ours_team(p, mc, RelaxMode::synchronized, "ours multicolour gauss-seidel team sync", w, tol), first);
+        ++k;
+        keep_best(&(*rows)[k],
+                  ours_team(p, sgs, RelaxMode::unsynchronized, "ours symmetric gauss-seidel team unsync", w, tol),
+                  first);
+        ++k;
+    }
+    keep_best(&(*rows)[k], hypre_solve(h, p, HYPRE_RELAX_JACOBI, "hypre 0 jacobi", w, tol), first); ++k;
+    keep_best(&(*rows)[k], hypre_solve(h, p, HYPRE_RELAX_HYBRID_GS, "hypre 3 hybrid gauss-seidel", w, tol), first);
+    ++k;
+    keep_best(&(*rows)[k], hypre_solve(h, p, HYPRE_RELAX_CHAOTIC, "hypre 5 chaotic gauss-seidel", w, tol), first);
+    ++k;
+    keep_best(&(*rows)[k], hypre_solve(h, p, HYPRE_RELAX_HYBRID_SSOR, "hypre 6 hybrid symmetric gauss-seidel", w, tol),
+              first);
+    ++k;
+    keep_best(&(*rows)[k], mkl_solve(mkl, p, "mkl symmetric gauss-seidel", w, tol), first);
+    ++k;
+    return k;
+}
+
+// Usage: relax_check.phorm [m] [tol] [rounds] [threads,...]. Each round runs every method once,
+// interleaved; the table keeps each method's fastest round. The clock is pinned for the run.
+function main(int argc, char** argv) -> int {
+    int m = 64;
+    if (argc > 1 && !parse_int(string(argv[1]), &m)) { panic("relax_check: m must be an integer"); }
+    double tol = 1e-8;
+    if (argc > 2 && !parse_double(string(argv[2]), &tol)) { panic("relax_check: tol must be a number"); }
+    int rounds = 1;
+    if (argc > 3 && !parse_int(string(argv[3]), &rounds)) { panic("relax_check: rounds must be an integer"); }
+    int[] counts;
+    if (argc > 4) {
+        for split(string(argv[4]), ',') : part {
+            int w = 0;
+            if (!parse_int(string(part), &w) || w < 1 || w > 16) { panic("relax_check: threads are 1 .. 16"); }
+            push(counts, w);
+        }
+    } else {
+        counts = [1, 4, 8];
+    }
+    Rng g = Rng(7);
+    Poisson p = Poisson(&g, i64(m));
+    const i64 nb = i64(m) * i64(m);
+    Schedule jac = jacobi_schedule(nb);
+    Schedule gs = gauss_seidel_schedule(nb);
+    Schedule sgs = symmetric_gauss_seidel_schedule(nb);
+    PoissonCsr pc = PoissonCsr(i64(m));
+    const CsrOpD cop = csr_op(&pc);
+    Schedule mc = multicolour_schedule(&cop);
+
+    const string pinToken = powercfg_pin(u64(0));   // pins no CPUs: off Windows, the clock stays uncapped
+    hy(HYPRE_Initialize(), "Initialize");
+    Hypre h = hypre_setup(&p);
+    Mkl mkl = mkl_setup(&p);
+    Row[] rows;
+    for 0..len(counts) * 12 : i { Row r; push(rows, r); }   // at most 12 methods a count; trimmed below
+    for 0..rounds : round {
+        i64 at = 0;
+        for counts : w { at = round_at(&p, &h, &mkl, &jac, &gs, &sgs, &mc, w, tol, &rows, at, round == 0); }
+        resize(rows, size_t(at));
+    }
+    for 0..rounds : round {
+        split_timing(&h, &p, &gs, HYPRE_RELAX_HYBRID_GS, "Gauss-Seidel", 1902);
+        split_timing(&h, &p, &jac, HYPRE_RELAX_JACOBI, "Jacobi", 11580);
+    }
+    mkl_teardown(&mkl);
+    hypre_teardown(&h);
+    hy(HYPRE_Finalize(), "Finalize");
+    powercfg_restore(pinToken);
+
+    string title;
+    title << "2D Poisson " << m << " x " << m << " (" << nb << " unknowns), point relaxation on CSR, from x = 0 "
+          << "to a true relative residual of " << tol << "; best of " << rounds << " round(s)";
+    print(title);
+    string head;
+    cell(&head, "method", METHOD_WIDTH);
+    cell(&head, "threads", 9);
+    cell(&head, "sweeps", 10);
+    cell(&head, "residual", 14);
+    cell(&head, "error", 14);
+    head << "ms";
+    print(head);
+    for rows : r { print_row(r); }
+    return 0;
+}

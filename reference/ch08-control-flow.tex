@@ -1,0 +1,939 @@
+% Chapter 8: Control Flow
+
+\chapter{Control Flow}
+\label{ch:control-flow}
+
+This chapter provides detailed coverage of Phorm's control flow constructs,
+including conditionals, loops, and jump statements.
+
+\section{Conditional Execution}
+
+\subsection{If-Else Statements}
+
+The \texttt{if} statement executes code conditionally based on a boolean expression:
+
+\begin{lstlisting}
+if (condition) {
+    // Executed if condition is true
+}
+\end{lstlisting}
+
+With else branch:
+
+\begin{lstlisting}
+if (condition) {
+    // True branch
+} else {
+    // False branch
+}
+\end{lstlisting}
+
+\subsection{If-Else Chains}
+
+Multiple conditions can be tested in sequence:
+
+\begin{lstlisting}
+if (x < 0) {
+    print("Negative");
+} else if (x == 0) {
+    print("Zero");
+} else {
+    print("Positive");
+}
+\end{lstlisting}
+
+\subsection{Unless Statements}
+
+The \texttt{unless} statement is equivalent to \texttt{if (!condition)}:
+
+\begin{lstlisting}
+unless (error) {
+    process_data();
+}
+// Equivalent to: if (!error) { process_data(); }
+\end{lstlisting}
+
+\subsection{Condition Expressions}
+
+Any expression that evaluates to \texttt{bool} can be used as a condition:
+
+\begin{lstlisting}
+if (x > 0 && x < 100) { }
+if (ptr != null) { }
+if (len(arr) > 0) { }
+\end{lstlisting}
+
+\section{Switch Statements}
+
+The \texttt{switch} statement provides multi-way branching based on integral values.
+Phorm uses \textbf{break-by-default} semantics: cases do not fall through unless
+explicitly requested with the \texttt{fallthrough} keyword.
+
+\subsection{Basic Switch Syntax}
+
+\begin{lstlisting}
+switch (expression) {
+    case value1:
+        // Statements for value1
+    case value2:
+        // Statements for value2
+    default:
+        // Statements if no case matches
+}
+\end{lstlisting}
+
+Example:
+\begin{lstlisting}
+function day_name(int day) -> string {
+    switch (day) {
+        case 1:
+            return "Monday";
+        case 2:
+            return "Tuesday";
+        case 3:
+            return "Wednesday";
+        case 4:
+            return "Thursday";
+        case 5:
+            return "Friday";
+        case 6:
+            return "Saturday";
+        case 7:
+            return "Sunday";
+        default:
+            return "Invalid";
+    }
+}
+\end{lstlisting}
+
+\subsection{Multiple Case Values}
+
+Multiple values can share the same case body using comma-separated values:
+
+\begin{lstlisting}
+switch (day) {
+    case 1, 2, 3, 4, 5:
+        return "Weekday";
+    case 6, 7:
+        return "Weekend";
+    default:
+        return "Invalid";
+}
+\end{lstlisting}
+
+\subsection{Explicit Fallthrough}
+
+Unlike C/C++, cases do not fall through by default. Use the \texttt{fallthrough}
+keyword to explicitly fall through to the next case:
+
+\begin{lstlisting}
+switch (x) {
+    case 1:
+        print("One");
+        fallthrough;    // Continue to case 2
+    case 2:
+        print("One or Two");
+        fallthrough;    // Continue to case 3
+    case 3:
+        print("One, Two, or Three");
+    default:
+        print("Done");
+}
+\end{lstlisting}
+
+The \texttt{fallthrough} statement must be the last statement in a case body.
+
+\subsection{Valid Switch Types}
+
+Switch expressions must be of integral type:
+
+\begin{itemize}
+    \item \texttt{int}, \texttt{char}, \texttt{size\_t} (and other integer types)
+    \item Enum types
+\end{itemize}
+
+Floating-point types (\texttt{float}, \texttt{double}) are not allowed.
+
+\begin{lstlisting}
+// Valid: char switch
+switch (c) {
+    case 'a':
+        return 1;
+    case 'b':
+        return 2;
+}
+
+// Valid: enum switch
+enum Color { Red, Green, Blue }
+switch (color) {
+    case Color::Red:
+        return 0xFF0000;
+    case Color::Green:
+        return 0x00FF00;
+    case Color::Blue:
+        return 0x0000FF;
+}
+\end{lstlisting}
+
+\subsection{Default Case}
+
+The \texttt{default} case handles all values not explicitly matched:
+
+\begin{lstlisting}
+switch (x) {
+    case 1:
+        return "One";
+    case 2:
+        return "Two";
+    default:
+        return "Other";
+}
+\end{lstlisting}
+
+If no default case is provided and no case matches, execution continues
+after the switch statement without executing any case body.
+
+\subsection{Exhaustive Enum Switching}
+
+When switching on an enum type, the compiler performs exhaustiveness checking
+to ensure all variants are handled. If any variants are missing and no default
+case is provided, a compile-time error is generated.
+
+\begin{lstlisting}
+enum Color { Red, Green, Blue };
+
+// Compile error: missing 'Blue' variant
+switch (color) {
+    case Color::Red:
+        return 0xFF0000;
+    case Color::Green:
+        return 0x00FF00;
+    // Error: Switch on enum 'Color' is not exhaustive.
+    // Missing variants: 'Blue'. Add a default case or handle all variants.
+}
+\end{lstlisting}
+
+To fix this, either handle all variants explicitly:
+
+\begin{lstlisting}
+switch (color) {
+    case Color::Red:
+        return 0xFF0000;
+    case Color::Green:
+        return 0x00FF00;
+    case Color::Blue:
+        return 0x0000FF;
+}
+\end{lstlisting}
+
+Variants that share a behavior share a case, with their labels separated by
+commas:
+
+\begin{lstlisting}
+switch (color) {
+    case Color::Red:
+        return 0xFF0000;
+    case Color::Green, Color::Blue:
+        return 0x000000;
+}
+\end{lstlisting}
+
+A \texttt{default} case also satisfies the check, but it does so for every
+variant, including ones added to the enum later. Listing the variants keeps the
+check working: when a new variant is added, the compiler reports every switch
+that does not handle it, forcing explicit consideration of how to handle it. A
+\texttt{default} case silently absorbs the new variant instead.
+
+The check applies to enums with payloads in the same way, and counts every label
+in a combined case, with or without a payload binding (see the next section).
+
+\subsection{Enum Destructuring}
+
+When switching on an enum value (not \texttt{.tag}), case labels can bind the
+variant's payload to a variable:
+
+\begin{lstlisting}
+enum Result : u8 { error(int), ok(int) };
+
+function process(Result r) -> int {
+    switch (r) {
+        case Result::ok(value):
+            return value * 2;
+        case Result::error(code):
+            print(`Error: {code}`);
+            return -1;
+    }
+    return 0;
+}
+\end{lstlisting}
+
+The syntax \texttt{case Enum::Variant(name)} matches the variant's tag and
+binds the payload to \texttt{name} in the case body. Binding is optional: a
+label without parentheses, \texttt{case Enum::Variant:}, matches the variant's
+tag and binds nothing. This is the form for variants without a payload, and for
+variants whose payload the case does not use:
+
+\begin{lstlisting}
+enum Value { none, number(int), text(string) };
+
+switch (v) {
+    case Value::none:         return 0;        // No payload
+    case Value::number(n):    return n;        // int payload bound to n
+    case Value::text(s):      return s.len();  // string payload bound to s
+}
+\end{lstlisting}
+
+Outside a case label, a bare \texttt{Value::none} is still the variant's tag
+constant (Chapter~\ref{ch:types}); constructing the value takes
+\texttt{Value::none()}. In a case label the two spellings are equivalent, and
+\texttt{case Value::none():} is accepted.
+
+Multiple values per case are supported, and each label may or may not bind:
+
+\begin{lstlisting}
+switch (v) {
+    case Value::number(n), Value::text(s):
+        return 1;  // Matched either variant
+    case Value::none:
+        return 0;
+}
+
+switch (shape) {
+    case Shape::circle(c):
+        return c.radius;
+    case Shape::rect, Shape::triangle, Shape::ellipse:
+        return 0.0;  // Payload not needed
+}
+\end{lstlisting}
+
+\textbf{A binding is the payload in place.} The name a label binds is the
+subject's own payload, not a copy of it. Writing through the binding writes the
+subject:
+
+\begin{lstlisting}
+switch (s.shape) {
+    case Shape::circle(c):
+        c.radius = radius;          // Updates s.shape's payload
+    case Shape::polygon(p):
+        p.rotation = rotation;
+    case Shape::rect, Shape::triangle, Shape::ellipse: {}
+}
+\end{lstlisting}
+
+It follows that a binding has the subject's constness: switching on a
+\texttt{const} value binds \texttt{const} payloads, and assigning through one is
+a compile error. When the subject is a temporary (a call result, for example),
+the binding is that temporary's payload: it reads as usual, and a write through
+it changes nothing outside the switch.
+
+\textbf{Backward compatibility:} The existing tag-based syntax
+\texttt{switch (v.tag) \{ case Enum::Variant: ... \}} continues to work
+unchanged.
+
+\subsection{Switch vs If-Else}
+
+Use switch when:
+\begin{itemize}
+    \item Testing a single value against multiple constants
+    \item All cases are mutually exclusive
+    \item Values are known at compile time
+\end{itemize}
+
+Use if-else when:
+\begin{itemize}
+    \item Testing ranges or complex conditions
+    \item Conditions involve multiple variables
+    \item Conditions are computed at runtime
+\end{itemize}
+
+\section{Loop Constructs}
+
+\subsection{While Loops}
+
+Execute code repeatedly while condition is true:
+
+\begin{lstlisting}
+while (condition) {
+    // Loop body
+}
+\end{lstlisting}
+
+Example:
+\begin{lstlisting}
+int i = 0;
+while (i < 10) {
+    print(i);
+    i++;
+}
+\end{lstlisting}
+
+\subsection{Until Loops}
+
+Execute code repeatedly until condition becomes true:
+
+\begin{lstlisting}
+until (condition) {
+    // Loop body
+}
+\end{lstlisting}
+
+Equivalent to \texttt{while (!condition)}.
+
+Example:
+\begin{lstlisting}
+int i = 0;
+until (i >= 10) {
+    print(i);
+    i++;
+}
+\end{lstlisting}
+
+\subsection{Do-While Loops}
+
+Execute body once, then repeat while condition is true:
+
+\begin{lstlisting}
+do {
+    // Loop body (always executed at least once)
+} while (condition);
+\end{lstlisting}
+
+Example:
+\begin{lstlisting}
+int i = 0;
+do {
+    print(i);
+    i++;
+} while (i < 10);
+\end{lstlisting}
+
+\subsection{Do-Until Loops}
+
+Execute body once, then repeat until condition becomes true:
+
+\begin{lstlisting}
+do {
+    // Loop body
+} until (condition);
+\end{lstlisting}
+
+\subsection{C-Style For Loops}
+
+Traditional for loop with initialization, condition, and increment:
+
+\begin{lstlisting}
+for (initialization; condition; increment) {
+    // Loop body
+}
+\end{lstlisting}
+
+Example:
+\begin{lstlisting}
+for (int i = 0; i < 10; i++) {
+    print(i);
+}
+\end{lstlisting}
+
+Multiple statements in header:
+\begin{lstlisting}
+for (int i = 0, j = 10; i < j; i++, j--) {
+    print(i, j);
+}
+\end{lstlisting}
+
+\subsection{Range-Based For Loops}
+
+Iterate over a numeric range:
+
+\begin{lstlisting}
+// Exclusive end
+for 0..10: i {
+    // i ranges from 0 to 9
+}
+
+// Inclusive end
+for 0..=10: i {
+    // i ranges from 0 to 10
+}
+\end{lstlisting}
+
+Variable ranges:
+\begin{lstlisting}
+int start = 5;
+int end = 15;
+for start..end: i {
+    print(i);
+}
+\end{lstlisting}
+
+Descending ranges:
+\begin{lstlisting}
+for 10..0: i {
+    // i counts down from 10 to 1
+}
+\end{lstlisting}
+
+\paragraph{Loop variable type.} The loop variable's type is chosen
+from the bounds by these rules, in order:
+\begin{itemize}
+  \item Both bounds are literals --- \texttt{size\_t} (indexing
+        default; \texttt{for 0..10 : i} gives \texttt{size\_t i}).
+  \item Exactly one bound is a variable --- that variable's type
+        (\texttt{for 0..int\_n : i} gives \texttt{int i};
+        \texttt{for size\_t\_a..10 : i} gives \texttt{size\_t i}).
+  \item Both bounds are variables --- the larger of the two integer
+        types; ties keep the end's type.
+\end{itemize}
+The other bound widens to the chosen type implicitly under Phorm's
+no-widening-casts rule. \texttt{for 0..len(arr) : i} is the canonical
+indexing idiom because \texttt{len} returns \texttt{size\_t}.
+
+Both bounds must be integral.
+
+\subsection{Container For Loops}
+
+Iterate over array elements:
+
+\begin{lstlisting}
+int[] numbers = [10, 20, 30, 40];
+
+// Iterate elements only (mutable by default)
+for numbers: n {
+    print(n);
+    n = n * 2;  // Can modify elements
+}
+
+// Iterate with index
+for numbers: n, i {
+    print(i, n);
+}
+
+// Read-only iteration
+for numbers: const n {
+    print(n);
+    // n = 0;   // Error: cannot modify const
+}
+\end{lstlisting}
+
+\subsubsection{Consuming Loops}
+
+\texttt{for move(v): x} is a \emph{consuming} loop. It takes ownership of the container
+(\texttt{v} is moved-from afterwards, and using it is an error), \emph{moves} each element
+into \texttt{x} instead of binding a reference to it, and destroys the container, together
+with whatever the body did not take, when the loop ends. An early \texttt{break} is safe:
+the elements not yet reached are destroyed with the container. The index form
+\texttt{for move(v): x, i} works as usual.
+
+\begin{lstlisting}
+string[] names = load_names();
+string kept;
+for move(names): s {
+    if (starts_with(s, "a")) { kept = move(s); break; }   // s owns its element
+}
+// names is gone; the elements the loop did not keep were destroyed with it
+\end{lstlisting}
+
+It is the way to drain a container of values that cannot be copied. A consuming loop needs a
+sequence container (one iterated by pointer, like an array); for any other container,
+\texttt{for move(\ldots)} is an error rather than a silent copy.
+
+\subsection{Container For Loops}
+
+The \texttt{std} containers (\texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset}) support
+for-each loops via the \emph{iterator protocol} (see Section~\ref{sec:iterator-protocol}).
+The compiler automatically resolves \texttt{begin}, \texttt{end}, \texttt{advance}, and
+accessor functions for any type that implements the protocol.
+
+\textbf{Key-value containers} (maps) require two bindings:
+
+\begin{lstlisting}
+umap<int, int> m;
+set(m, 1, 10); set(m, 2, 20); set(m, 3, 30);
+
+for m: k, v {
+    print(`{*k} -> {*v}`);  // k points to the key (const), v to the value
+}
+
+omap<int, int> bm;
+set(bm, 3, 30); set(bm, 1, 10);
+
+for bm: k, v {              // omap iterates in sorted key order
+    print(`{*k} -> {*v}`);
+}
+\end{lstlisting}
+
+\textbf{Element containers} (sets) use a single binding:
+
+\begin{lstlisting}
+uset<int> s;
+add(s, 100); add(s, 200); add(s, 300);
+
+for s: elem {
+    print(`{elem}`);
+}
+
+oset<int> bs;
+add(bs, 30); add(bs, 10); add(bs, 20);
+
+for bs: elem {               // oset iterates in sorted order
+    print(`{elem}`);
+}
+\end{lstlisting}
+
+The for-each loop desugars to calls to the iterator protocol functions. For a key-value
+container, \texttt{for m: k, v \{ body \}} is equivalent to:
+
+\begin{lstlisting}
+UMapIter<K,V> it = begin(m);
+UMapIter<K,V> e = end(m);
+while (it != e) {
+    const K* k = key(&it);
+    V* v = value(&it);
+    // body
+    advance(&it);
+}
+\end{lstlisting}
+
+Both bindings point into the map, so nothing is copied per iteration (as C++'s
+\texttt{auto\& [k, v]} and Rust's \texttt{(\&K, \&V)}). The key is \texttt{const}:
+changing it in place would break the map's hashing or order. A set's binding is the
+same: \texttt{elem(\&it)} is a \texttt{const T*} to the set's own element. A pointer is read
+through where a value is wanted (\texttt{\{k\}} in a string, \texttt{string s = k;}),
+and written \texttt{*k} where a function takes the key by value.
+
+\subsubsection{Const Containers}
+
+A \texttt{const} container iterates the same way, and stays read-only through the
+loop. Each \texttt{std} container has a const \texttt{begin}/\texttt{end} pair that a
+const source resolves: an array's returns \texttt{const T*}, and each map and set
+returns its own const iterator (\texttt{UMapConstIter}, \texttt{OMapConstIter},
+\texttt{USetConstIter}, \texttt{OSetConstIter}), the counterpart of C++'s
+\texttt{const\_iterator}. So an array element binds as \texttt{const T*} and a map's
+value as \texttt{const V*}; keys and set elements are copies, as before.
+
+\begin{lstlisting}
+function total(const omap<string, int> m) -> int {
+    int s = 0;
+    for m: k, v {
+        s += *v;
+        // *v = 0;   // Error: cannot assign through a const V*
+    }
+    return s;
+}
+
+function sum(int[] const xs) -> int {   // const Array<int>
+    int s = 0;
+    for xs: x { s += x; }
+    return s;
+}
+\end{lstlisting}
+
+A user container supports const iteration by providing a \texttt{begin}/\texttt{end}
+overload on a \texttt{const} receiver that returns a read-only iterator. A for-each over
+a const value of a type that lacks one is a compile error, never a silent mutable walk.
+
+Note that an element binding is a pointer into the container. It reads as the element
+in arithmetic and comparisons, but a numeric cast of it yields its address; write
+\texttt{T(*x)} for the value (Section~\ref{sec:pointer-to-integer-casts}).
+
+\section{Jump Statements}
+
+\subsection{Break Statement}
+
+Exit from the innermost enclosing loop:
+
+\begin{lstlisting}
+while (true) {
+    if (condition) {
+        break;  // Exit loop
+    }
+}
+\end{lstlisting}
+
+Break in nested loops:
+\begin{lstlisting}
+for 0..10: i {
+    for 0..10: j {
+        if (i * j > 50) {
+            break;  // Exits inner loop only
+        }
+    }
+}
+\end{lstlisting}
+
+\subsection{Break with Value}
+
+Return a value from a loop expression:
+
+\begin{lstlisting}
+int result = while (true) {
+    if (found) {
+        break value;
+    }
+};
+\end{lstlisting}
+
+\subsection{Continue Statement}
+
+Skip to the next iteration of the loop:
+
+\begin{lstlisting}
+for 0..10: i {
+    if (i % 2 == 0) {
+        continue;   // Skip even numbers
+    }
+    print(i);       // Only prints odd numbers
+}
+\end{lstlisting}
+
+Continue in nested loops:
+\begin{lstlisting}
+for 0..5: i {
+    for 0..5: j {
+        if (j == i) {
+            continue;   // Skip when j == i
+        }
+        print(i, j);
+    }
+}
+\end{lstlisting}
+
+\subsection{Return Statement}
+
+Exit from a function with optional value:
+
+\begin{lstlisting}
+function find(int[] arr, int target) -> int {
+    for 0..len(arr): i {
+        if (arr[i] == target) {
+            return i;   // Early return
+        }
+    }
+    return -1;          // Not found
+}
+\end{lstlisting}
+
+\subsection{Labeled Breaks and Continues (Planned)}
+
+Target specific loops using labels:
+
+\begin{lstlisting}
+outer: for 0..10: i {
+    for 0..10: j {
+        if (condition) {
+            break outer;    // Exit outer loop
+        }
+        if (other_condition) {
+            continue outer; // Next iteration of outer
+        }
+    }
+}
+\end{lstlisting}
+
+\section{Control Flow Patterns}
+
+\subsection{Early Return}
+
+Exit function early when condition is met:
+
+\begin{lstlisting}
+function process(int* ptr) -> void {
+    if (ptr == null) {
+        return;  // Early exit
+    }
+    // Process data
+    *ptr = 42;
+}
+\end{lstlisting}
+
+\subsection{Loop with Sentinel}
+
+Search until sentinel value found:
+
+\begin{lstlisting}
+function find_sentinel(int[] arr, int sentinel) -> int {
+    int i = 0;
+    while (arr[i] != sentinel) {
+        i++;
+    }
+    return i;
+}
+\end{lstlisting}
+
+\subsection{Infinite Loops}
+
+Loops that continue until explicitly broken:
+
+\begin{lstlisting}
+while (true) {
+    if (should_exit()) {
+        break;
+    }
+    process_data();
+}
+\end{lstlisting}
+
+\subsection{Nested Loop Breaking}
+
+Search in 2D array:
+
+\begin{lstlisting}
+function find_in_2d(int[][] grid, int target) -> bool {
+    for 0..len(grid): i {
+        for 0..len(grid[i]): j {
+            if (grid[i][j] == target) {
+                return true;  // Exit both loops
+            }
+        }
+    }
+    return false;
+}
+\end{lstlisting}
+
+\subsection{Loop Accumulation}
+
+Compute sum or other aggregate:
+
+\begin{lstlisting}
+function sum_array(int[] arr) -> int {
+    int total = 0;
+    for arr: element {
+        total += element;
+    }
+    return total;
+}
+\end{lstlisting}
+
+\subsection{Loop Filtering}
+
+Skip unwanted elements:
+
+\begin{lstlisting}
+function sum_positive(int[] arr) -> int {
+    int total = 0;
+    for arr: element {
+        if (element <= 0) {
+            continue;  // Skip non-positive
+        }
+        total += element;
+    }
+    return total;
+}
+\end{lstlisting}
+
+\section{Control Flow Examples}
+
+\subsection{Binary Search}
+
+\begin{lstlisting}
+function binary_search(int[] arr, int target) -> int {
+    int left = 0;
+    int right = len(arr) - 1;
+
+    while (left <= right) {
+        int mid = (left + right) / 2;
+
+        if (arr[mid] == target) {
+            return mid;
+        } else if (arr[mid] < target) {
+            left = mid + 1;
+        } else {
+            right = mid - 1;
+        }
+    }
+    return -1;  // Not found
+}
+\end{lstlisting}
+
+\subsection{Prime Number Check}
+
+\begin{lstlisting}
+function is_prime(int n) -> bool {
+    if (n <= 1) {
+        return false;
+    }
+
+    int i = 2;
+    while (i * i <= n) {
+        if (n % i == 0) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+\end{lstlisting}
+
+\subsection{Matrix Transpose}
+
+\begin{lstlisting}
+function transpose(int[][] matrix) -> int[][] {
+    int rows = len(matrix);
+    int cols = len(matrix[0]);
+    int[][] result = [];  // Allocate result matrix
+
+    for 0..cols: i {
+        for 0..rows: j {
+            result[i][j] = matrix[j][i];
+        }
+    }
+    return result;
+}
+\end{lstlisting}
+
+\subsection{Bubble Sort}
+
+\begin{lstlisting}
+function bubble_sort(int[] arr) -> void {
+    int n = len(arr);
+
+    for 0..n: i {
+        for 0..(n-i-1): j {
+            if (arr[j] > arr[j+1]) {
+                // Swap
+                int temp = arr[j];
+                arr[j] = arr[j+1];
+                arr[j+1] = temp;
+            }
+        }
+    }
+}
+\end{lstlisting}
+
+\section{Performance Considerations}
+
+\subsection{Loop Optimization}
+
+The compiler optimizes loops through:
+
+\begin{itemize}
+    \item Loop unrolling (for small, fixed iterations)
+    \item Strength reduction (replace expensive operations)
+    \item Loop-invariant code motion (hoist constant expressions)
+\end{itemize}
+
+\subsection{Branch Prediction}
+
+Modern CPUs predict branch directions. For best performance:
+
+\begin{itemize}
+    \item Keep loops predictable (constant bounds when possible)
+    \item Avoid deeply nested conditionals in hot loops
+    \item Consider loop restructuring for better branch prediction
+\end{itemize}
+
+\subsection{Early Exit Optimization}
+
+Early returns and breaks reduce unnecessary work:
+
+\begin{lstlisting}
+// Optimized: early exit
+function find(int[] arr, int target) -> int {
+    for arr: elem, i {
+        if (elem == target) {
+            return i;  // Exit immediately
+        }
+    }
+    return -1;
+}
+\end{lstlisting}

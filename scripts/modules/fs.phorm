@@ -1,0 +1,1568 @@
+// ============================================================================
+// fs.phorm — Filesystem operations
+// ============================================================================
+//
+// High-level filesystem API built on Win32 FFI.
+// Uses Result<string, T> with postfix ! for error propagation.
+//
+// Usage:
+//
+//   import fs;
+//
+//   // Read/write whole files
+//   string text = read_text("config.txt")!;
+//   write_text("output.txt", text)!;
+//
+//   // List directory
+//   Array<DirEntry> entries = list_dir("src")!;
+//   for entries : entry {
+//       print(`{entry.name} is_dir={entry.is_dir}`);
+//   }
+//
+//   // Recursive walk
+//   Array<DirEntry> all = walk("src")!;
+//
+//   // Path manipulation (pure, no I/O)
+//   string p = join(["dir", "sub", "file.txt"]);  // "dir/sub/file.txt"
+//   string d = parent("dir/file.txt");             // "dir"
+//   string n = filename("dir/file.txt");           // "file.txt"
+//   string s = stem("dir/file.txt");               // "file"
+//   string e = extension("dir/file.txt");          // ".txt"
+
+import array;
+import string;
+import result;
+import datetime;
+import io;
+import os;      // getenv, for temp_dir()
+import encoding; // utf16_to_utf8, for the UTF-16 names ReadDirectoryChangesW returns
+
+export using<T> FsResult = Result<string, T>;
+
+// ============================================================================
+// FFI — Win32 filesystem
+// ============================================================================
+
+// Shared buffer-layout contract. On Windows this IS the WIN32_FIND_DATAA head
+// (dwFileAttributes u32 at 0, cFileName char[260] at 44). On POSIX the wrappers
+// below fill the SAME 320-byte layout, so list_dir / walk are platform-agnostic.
+const int WIN32_FIND_DATA_SIZE = 320;
+const int WIN32_FIND_FILENAME_OFFSET = 44;
+const int FILE_ATTRIBUTE_DIRECTORY = 16;
+const int FILE_ATTRIBUTE_READONLY  = 1;
+const int INVALID_HANDLE = -1;
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    // Every path is an LPCSTR: read-only, so a `const string`'s data reaches it.
+    extern function FindFirstFileA(const char* pattern, void* findData) -> i64 as _FindFirstFile;
+    extern function FindNextFileA(i64 handle, void* findData) -> int as _FindNextFile;
+    extern function FindClose(i64 handle) -> int as _FindClose;
+    extern function CreateDirectoryA(const char* path, void* secAttr) -> int as _CreateDirectory;
+    extern function RemoveDirectoryA(const char* path) -> int as _RemoveDirectory;
+    extern function DeleteFileA(const char* path) -> int as _DeleteFile;
+    extern function CopyFileA(const char* src, const char* dst, int failIfExists) -> int as _CopyFile;
+    extern function MoveFileExA(const char* src, const char* dst, int flags) -> int as _MoveFileEx;
+    extern function GetFileAttributesA(const char* path) -> int as _GetFileAttributes;
+    extern function SetFileAttributesA(const char* path, u32 attrs) -> int as _SetFileAttributes;
+    // nBufferLength=0 returns the required size (incl. NUL); otherwise the
+    // count of chars written (excl. NUL), or 0 on failure.
+    extern function GetCurrentDirectoryA(u32 nBufferLength, char* lpBuffer) -> u32 as _GetCurrentDirectory;
+    // The path of the module `hModule` (null: the process's executable); the count of chars
+    // written (excl. NUL), nSize when the buffer was too small.
+    extern function GetModuleFileNameA(void* hModule, char* lpFilename, u32 nSize) -> u32 as _GetModuleFileName;
+
+    // Directory watching. The directory is opened OVERLAPPED so the read can be issued once and checked without
+    // blocking; `drain` polls the event with a zero timeout.
+    extern function CreateFileA(const char* path, u32 access, u32 share, void* sa,
+                                u32 disposition, u32 flags, i64 tmpl) -> i64 as _CreateFile;
+    extern function CreateEventA(void* sa, int manualReset, int initialState,
+                                 char* name) -> i64 as _CreateEvent;
+    extern function ReadDirectoryChangesW(i64 h, u8* buf, u32 bufLen, int subtree,
+                                          u32 filter, u32* bytesReturned, u8* overlapped,
+                                          void* completion) -> int as _ReadDirectoryChanges;
+    extern function GetOverlappedResult(i64 h, u8* overlapped, u32* bytes,
+                                        int wait) -> int as _GetOverlappedResult;
+    extern function WaitForSingleObject(i64 h, u32 ms) -> u32 as _WaitForSingleObject;
+    extern function CloseHandle(i64 h) -> int as _CloseHandle;
+    // CancelIoEx, NOT CancelIo: `CancelIo` cancels only the I/O issued BY THE
+    // CALLING THREAD, and an actor migrates between worker threads, so the
+    // thread closing a watch is routinely not the one that armed it. See
+    // watch_close.
+    extern function CancelIoEx(i64 h, u8* overlapped) -> int as _CancelIoEx;
+}
+#else
+// POSIX (libc). The Win32 FFI names are re-implemented as thin wrappers so every
+// higher-level function stays platform-agnostic. Pointer handles ride as i64
+// (DIR* / dirent* returned straight into RAX). glibc layouts used below:
+//   struct stat:   st_mode is a u32 at byte offset 24 (S_IFMT 0xF000, S_IFDIR 0x4000).
+//   struct dirent: d_type u8 at offset 18, d_name (inline) at offset 19 (DT_DIR = 4).
+#from "libc.so.6" {
+    extern function getcwd(char* buf, size_t size) -> char* as _getcwd;
+    extern function readlink(const char* path, char* buf, size_t size) -> i64 as _c_readlink;
+    // Paths are `const char*` in libc: read-only, so a `const string`'s data reaches them.
+    extern function opendir(const char* name) -> i64 as _c_opendir;
+    extern function readdir(i64 dirp) -> u8* as _c_readdir;
+    extern function closedir(i64 dirp) -> int as _c_closedir;
+    extern function mkdir(const char* path, u32 mode) -> int as _c_mkdir;
+    extern function rmdir(const char* path) -> int as _c_rmdir;
+    extern function unlink(const char* path) -> int as _c_unlink;
+    extern function rename(const char* oldp, const char* newp) -> int as _c_rename;
+    extern function stat(const char* path, void* buf) -> int as _c_stat;
+    extern function chmod(const char* path, u32 mode) -> int as _c_chmod;
+    extern function access(const char* path, int mode) -> int as _c_access;
+    extern function strlen(const char* s) -> size_t as _c_fs_strlen;
+    extern function open(const char* path, int flags, u32 mode) -> int as _c_open;
+    extern function read(int fd, void* buf, size_t n) -> i64 as _c_read;
+    extern function write(int fd, void* buf, size_t n) -> i64 as _c_write;
+    extern function close(int fd) -> int as _c_close;
+
+    // Directory watching. IN_NONBLOCK on the inotify fd is what makes `drain` non-blocking: read() then returns -1
+    // with EAGAIN instead of parking, so no poll/select is needed.
+    extern function inotify_init1(int flags) -> int as _c_inotify_init1;
+    extern function inotify_add_watch(int fd, const char* path, u32 mask) -> int as _c_inotify_add;
+    extern function inotify_rm_watch(int fd, int wd) -> int as _c_inotify_rm;
+}
+
+// Fill the shared 320-byte findData buffer from a filename + directory flag.
+function _fs_fill_find(void* findData, char* name, bool isDir) -> void {
+    memset(findData, 0, WIN32_FIND_DATA_SIZE);
+    u32* attrp = findData;
+    *attrp = isDir ? u32(FILE_ATTRIBUTE_DIRECTORY) : u32(0);
+    char* dst = char*(u8*(findData) +@ WIN32_FIND_FILENAME_OFFSET);
+    size_t n = _c_fs_strlen(name);
+    memcpy(dst, name, n + 1);
+}
+
+// Read one directory entry into findData; return false at end-of-directory.
+// readdir returns the dirent* directly (as u8*); the DIR* handle stays an i64
+// that is only ever passed back to readdir/closedir, never dereferenced.
+function _fs_read_into(i64 dirp, void* findData) -> bool {
+    u8* de = _c_readdir(dirp);
+    if (de ==@ null) { return false; }
+    u8 dtype = *(de +@ 18);
+    char* dname = char*(de +@ 19);
+    _fs_fill_find(findData, dname, dtype == u8(4));   // DT_DIR
+    return true;
+}
+
+// `path`'s st_mode, or false when it cannot be stat'ed.
+function _stat_mode(const char* path, u32* mode) -> bool {
+    u8<160> st;   // glibc struct stat is 144 bytes on x86-64
+    if (_c_stat(path, begin(st)) != 0) { return false; }
+    *mode = *(u32*(begin(st) +@ 24));
+    return true;
+}
+
+function _GetFileAttributes(const char* path) -> int {
+    u32 mode = 0;
+    if (!_stat_mode(path, &mode)) { return -1; }
+    int attr = 0;
+    if ((mode & u32(0xF000)) == u32(0x4000)) { attr = attr | FILE_ATTRIBUTE_DIRECTORY; }
+    if (_c_access(path, 2) != 0) { attr = attr | FILE_ATTRIBUTE_READONLY; }   // W_OK = 2
+    return attr;
+}
+
+// unlink does not ask about the file's own write bit, so there is nothing to clear.
+function _SetFileAttributes(const char* path, u32 attrs) -> int { return 1; }
+
+function _FindFirstFile(const char* pattern, void* findData) -> i64 {
+    // Higher-level code always passes join(dir, "*"); recover the directory by
+    // stripping the trailing "*" then a trailing "/" (but keep a bare "/" root).
+    string p = pattern;
+    size_t n = len(p);
+    if (n >= size_t(1) && charAt(p, n - 1) == '*') { p = substr(p, 0, n - 1); }
+    n = len(p);
+    if (n > size_t(1) && charAt(p, n - 1) == '/') { p = substr(p, 0, n - 1); }
+    if (len(p) == 0) { p = "."; }
+    i64 dirp = _c_opendir(data(p));
+    if (dirp == 0) { return INVALID_HANDLE; }
+    if (!_fs_read_into(dirp, findData)) {
+        _c_closedir(dirp);
+        return INVALID_HANDLE;
+    }
+    return dirp;
+}
+
+function _FindNextFile(i64 handle, void* findData) -> int {
+    if (_fs_read_into(handle, findData)) { return 1; }
+    return 0;
+}
+
+function _FindClose(i64 handle) -> int {
+    return _c_closedir(handle);
+}
+
+function _CreateDirectory(const char* path, void* secAttr) -> int {
+    if (_c_mkdir(path, 511) == 0) { return 1; }   // 0777
+    return 0;
+}
+
+function _RemoveDirectory(const char* path) -> int {
+    if (_c_rmdir(path) == 0) { return 1; }
+    return 0;
+}
+
+function _DeleteFile(const char* path) -> int {
+    if (_c_unlink(path) == 0) { return 1; }
+    return 0;
+}
+
+function _MoveFileEx(const char* src, const char* dst, int flags) -> int {
+    if (_c_rename(src, dst) == 0) { return 1; }
+    return 0;
+}
+
+// The copy takes the source's permission bits, as CopyFile takes its attributes: a copied
+// executable stays executable.
+function _CopyFile(const char* src, const char* dst, int failIfExists) -> int {
+    u32 mode = 0;
+    if (!_stat_mode(src, &mode)) { return 0; }
+    int fin = _c_open(src, 0, 0);            // O_RDONLY
+    if (fin < 0) { return 0; }
+    int fout = _c_open(dst, 577, 420);       // O_WRONLY|O_CREAT|O_TRUNC, 0644
+    if (fout < 0) { _c_close(fin); return 0; }
+    u8* buf = alloc(65536);
+    i64 nread = _c_read(fin, buf, 65536);
+    while (nread > 0) {
+        _c_write(fout, buf, nread);
+        nread = _c_read(fin, buf, 65536);
+    }
+    free(buf);
+    _c_close(fin);
+    _c_close(fout);
+    return _c_chmod(dst, mode & u32(0xFFF)) == 0 ? 1 : 0;
+}
+#endif
+
+// ============================================================================
+// Public Types
+// ============================================================================
+
+export struct DirEntry {
+    string name;
+    string path;
+    bool is_file;
+    bool is_dir;
+};
+
+export struct FileInfo {
+    i64 size;
+    bool is_file;
+    bool is_dir;
+    bool is_readonly;
+};
+
+// ============================================================================
+// Path manipulation (pure string operations, no I/O)
+// ============================================================================
+
+// Join path segments with /
+export function join(string[] parts) -> string {
+    string result_;
+    size_t i = 0;
+    while (i < len(parts)) {
+        string part = parts[i];
+        if (len(part) > 0) {
+            if (len(result_) > 0) {
+                char last = charAt(result_, len(result_) - 1);
+                if (last != '/' && last != '\\') {
+                    append(&result_, "/");
+                }
+            }
+            append(&result_, part);
+        }
+        ++i;
+    }
+    return result_;
+}
+
+export function join(char*[] parts) -> string {
+    string result_;
+    size_t i = 0;
+    while (i < len(parts)) {
+        string part = parts[i];
+        if (len(part) > 0) {
+            if (len(result_) > 0) {
+                char last = charAt(result_, len(result_) - 1);
+                if (last != '/' && last != '\\') {
+                    append(&result_, "/");
+                }
+            }
+            append(&result_, part);
+        }
+        ++i;
+    }
+    return result_;
+}
+
+// Two-arg convenience
+export function join(const string a, const string b) -> string {
+    return join([a, b]);
+}
+
+// Get the parent directory
+export function parent(const string path) -> string {
+    size_t sep = find_last_of(path, "/\\");
+    if (sep == NPOS) { return ""; }
+    if (sep == 0) { return "/"; }
+    return substr(path, 0, sep);
+}
+
+// Get the filename (last component)
+export function filename(const string path) -> string {
+    size_t sep = find_last_of(path, "/\\");
+    if (sep == NPOS) { return path; }
+    return substr(path, sep + 1, len(path) - sep - 1);
+}
+
+// Get the file stem (filename without extension)
+export function stem(const string path) -> string {
+    string name = filename(path);
+    size_t dot = find_last_of(name, ".");
+    if (dot == NPOS || dot == 0) { return name; }
+    return substr(name, 0, dot);
+}
+
+// Get the file extension (including dot)
+export function extension(const string path) -> string {
+    string name = filename(path);
+    size_t dot = find_last_of(name, ".");
+    if (dot == NPOS || dot == 0) { return ""; }
+    return substr(name, dot, len(name) - dot);
+}
+
+// Replace the extension
+export function with_extension(const string path, const string ext) -> string {
+    string dir = parent(path);
+    string base = stem(path);
+    string new_name = base;
+    if (len(ext) > 0) {
+        if (charAt(ext, 0) != '.') {
+            append(&new_name, ".");
+        }
+        append(&new_name, ext);
+    }
+    if (len(dir) == 0) { return new_name; }
+    return join(dir, new_name);
+}
+
+// Check if a path is absolute
+export function is_absolute(const string path) -> bool {
+    if (len(path) == 0) { return false; }
+    char c = charAt(path, 0);
+    if (c == '/' || c == '\\') { return true; }
+    // Windows drive letter: C:\ or C:/
+    if (len(path) >= 3 && charAt(path, 1) == ':') {
+        char c2 = charAt(path, 2);
+        if (c2 == '/' || c2 == '\\') { return true; }
+    }
+    return false;
+}
+
+// Current working directory, as an absolute path with '/' separators (no
+// trailing slash except a drive root like "C:/"). Returns "" on failure.
+export function cwd() -> string {
+#if (PLATFORM == "Windows")
+    // Ask for the required length first, then fill exactly. GetCurrentDirectoryA
+    // with a 0 buffer returns the size INCLUDING the NUL terminator.
+    u32 need = _GetCurrentDirectory(0, null);
+    if (need == 0) { return ""; }
+    char* buf = alloc(need);
+    u32 wrote = _GetCurrentDirectory(need, buf);          // wrote = chars EXCL. NUL
+    string result_ = (wrote == 0) ? string("") : string(buf, size_t(wrote));
+    free(buf);
+#else
+    size_t cap = 4096;
+    char* buf = alloc(cap);
+    char* got = _getcwd(buf, cap);
+    string result_ = (got ==@ null) ? string("") : string(buf);
+    free(buf);
+#endif
+    // Normalize backslashes to '/' so callers get one separator convention.
+    for 0..int(len(result_)) : i { if (data(result_)[i] == '\\') { data(result_)[i] = '/'; } }
+    return result_;
+}
+
+// The running executable's absolute path, '/'-separated, or "" when the OS does not say: under
+// phorm.exe, the compiler's, which is how a tool run from another repository finds files of the
+// tree that built it (PhormLang's bench pipeline, its tools/cpu_lock.ps1).
+export function executable_path() -> string {
+    size_t cap = 4096;
+    char* buf = alloc(cap);
+#if (PLATFORM == "Windows")
+    const u32 wrote = _GetModuleFileName(null, buf, u32(cap));
+    string result_ = (wrote == 0 || size_t(wrote) >= cap) ? string("") : string(buf, size_t(wrote));
+#else
+    const i64 wrote = _c_readlink("/proc/self/exe", buf, cap);
+    string result_ = (wrote <= 0 || size_t(wrote) >= cap) ? string("") : string(buf, size_t(wrote));
+#endif
+    free(buf);
+    for 0..int(len(result_)) : i { if (data(result_)[i] == '\\') { data(result_)[i] = '/'; } }
+    return result_;
+}
+
+// Directory for temporary files, as an absolute path with '/' separators and
+// no trailing slash. Same convention as cwd() above, so join() composes with
+// either without doubling a separator.
+//
+// The environment variable that carries this is NOT portable, which is the
+// whole reason this lives in the module: Windows sets TEMP (and TMP), POSIX
+// conventionally sets TMPDIR but very often leaves it unset, where /tmp is the
+// guaranteed fallback. Reading "TEMP" directly is a Windows-only program --
+// getenv answers null on Linux and the null flows into whatever consumes it.
+export function temp_dir() -> string {
+#if (PLATFORM == "Windows")
+    char* e = getenv("TEMP");
+    if (e ==@ null) { e =@ getenv("TMP"); }
+    if (e ==@ null) { return ""; }
+    string result_ = e;
+#else
+    char* e = getenv("TMPDIR");
+    string result_ = (e ==@ null) ? string("/tmp") : string(e);
+#endif
+    for 0..int(len(result_)) : i { if (data(result_)[i] == '\\') { data(result_)[i] = '/'; } }
+    // TMPDIR is commonly exported WITH a trailing slash; drop it so the result
+    // matches cwd()'s convention. Keep a lone "/" (a root is not a stray
+    // separator).
+    while (len(result_) > 1 && charAt(result_, len(result_) - 1) == '/') {
+        result_ = substr(result_, 0, len(result_) - 1);
+    }
+    return result_;
+}
+
+// ============================================================================
+// File read/write (whole file convenience)
+// ============================================================================
+
+export function read_text(const string path) -> FsResult<string> {
+    if (!file_exists(data(path))) {
+        string m; m << "file not found: " << path;
+        return FsResult<string>::error(m);
+    }
+    File f = file_open(data(path), "rb");
+    if (f.tag == File::error) {
+        return FsResult<string>::error(f.error);
+    }
+    int sz = _file_size(f.handle);
+    if (sz <= 0) {
+        file_close(f);
+        if (sz == 0) { return FsResult<string>::ok(string("")); }
+        return FsResult<string>::error(string("failed to get file size"));
+    }
+    u8* buf = alloc(sz + 1);
+    FileRW rw = file_read(f, buf, sz);
+    file_close(f);
+    if (rw.tag == FileRW::error) {
+        free(buf);
+        return FsResult<string>::error(rw.error);
+    }
+    // The bytes read, by length: a file may hold NULs, and string(char*) would stop at the
+    // first.
+    string result_ = string(buf, size_t(rw.bytes));
+    free(buf);
+    return FsResult<string>::ok(result_);
+}
+
+// A list file's entries: its lines, trimmed, without the blank ones and `#` comments.
+export function read_list(const string path) -> FsResult<string[]> {
+    const string text = read_text(path)!;
+    string[] out;
+    for split(text, '\n') : line {
+        const string_view t = trim(line);
+        if (len(t) == 0 || t[0] == '#') { continue; }
+        push(out, string(t));
+    }
+    return FsResult<string[]>::ok(out);
+}
+
+// Does '/'-separated `path` match glob `pat`? `**` matches anything, `*` anything but '/', any
+// other character itself.
+export function glob_match(string_view pat, string_view path) -> bool {
+    if (len(pat) == 0) { return len(path) == 0; }
+    if (pat[0] == '*') {
+        const bool deep = len(pat) > 1 && pat[1] == '*';
+        const string_view rest = substr(pat, deep ? 2 : 1);
+        for 0..len(path) + 1 : i {
+            if (glob_match(rest, substr(path, i))) { return true; }
+            if (i < len(path) && !deep && path[i] == '/') { return false; }
+        }
+        return false;
+    }
+    return len(path) > 0 && pat[0] == path[0] && glob_match(substr(pat, 1), substr(path, 1));
+}
+
+export function write_text(const string path, const string content) -> FsResult<bool> {
+    File f = file_open(data(path), "wb");
+    if (f.tag == File::error) {
+        return FsResult<bool>::error(f.error);
+    }
+    FileRW rw = file_write(f, data(content), len(content));
+    file_close(f);
+    if (rw.tag == FileRW::error) {
+        return FsResult<bool>::error(rw.error);
+    }
+    return FsResult<bool>::ok(true);
+}
+
+export function append_text(const string path, const string content) -> FsResult<bool> {
+    File f = file_open(data(path), "ab");
+    if (f.tag == File::error) {
+        return FsResult<bool>::error(f.error);
+    }
+    FileRW rw = file_write(f, data(content), len(content));
+    file_close(f);
+    if (rw.tag == FileRW::error) {
+        return FsResult<bool>::error(rw.error);
+    }
+    return FsResult<bool>::ok(true);
+}
+
+// Read a file's full contents as a byte array. Use this for binary
+// content (images, archives); `string` is the wrong type for
+// non-textual data.
+export function read_bytes(const string path) -> FsResult<u8[]> {
+    if (!file_exists(data(path))) {
+        string m; m << "file not found: " << path;
+        return FsResult<u8[]>::error(m);
+    }
+    File f = file_open(data(path), "rb");
+    if (f.tag == File::error) {
+        return FsResult<u8[]>::error(f.error);
+    }
+    size_t sz = file_size(f);
+    u8[] out;
+    if (sz == 0) { file_close(f); return FsResult<u8[]>::ok(out); }
+    resize(out, sz);
+    // Drive file_read in a loop — short reads are legal even on local
+    // disks (e.g. when the underlying handle is a pipe redirected from
+    // elsewhere) and silently dropping the tail would surface as a
+    // confusing "data shorter than file_size" much later.
+    size_t total = 0;
+    while (total < sz) {
+        FileRW rw = file_read(f, &out[total], sz - total);
+        if (rw.tag == FileRW::error) {
+            file_close(f);
+            return FsResult<u8[]>::error(rw.error);
+        }
+        if (rw.bytes <= 0) { break; }
+        total += rw.bytes;
+    }
+    file_close(f);
+    if (total != sz) {
+        resize(out, total);
+    }
+    return FsResult<u8[]>::ok(out);
+}
+
+// Write a byte array to a file, creating or truncating. Mirror of
+// read_bytes — the binary counterpart of write_text. Pass-by-pointer
+// to avoid copying the (potentially large) byte array on the call.
+export function write_bytes(const string path, u8[]* data_) -> FsResult<bool> {
+    File f = file_open(data(path), "wb");
+    if (f.tag == File::error) {
+        return FsResult<bool>::error(f.error);
+    }
+    size_t n = len(*data_);
+    if (n > 0) {
+        FileRW rw = file_write(f, &(*data_)[0], n);
+        if (rw.tag == FileRW::error) {
+            file_close(f);
+            return FsResult<bool>::error(rw.error);
+        }
+    }
+    file_close(f);
+    return FsResult<bool>::ok(true);
+}
+
+// ============================================================================
+// Metadata
+// ============================================================================
+
+export function exists(const string path) -> bool {
+    return _GetFileAttributes(data(path)) != -1;
+}
+
+export function is_dir(const string path) -> bool {
+    int attr = _GetFileAttributes(data(path));
+    if (attr == -1) { return false; }
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+export function is_file(const string path) -> bool {
+    int attr = _GetFileAttributes(data(path));
+    if (attr == -1) { return false; }
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+export function stat(const string path) -> FsResult<FileInfo> {
+    int attr = _GetFileAttributes(data(path));
+    if (attr == -1) {
+        string m; m << "path not found: " << path;
+        return FsResult<FileInfo>::error(m);
+    }
+    FileInfo info;
+    info.is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    info.is_file = !info.is_dir;
+    info.is_readonly = (attr & FILE_ATTRIBUTE_READONLY) != 0;
+    if (info.is_file) {
+        File f = file_open(data(path), "rb");
+        if (f.tag == File::handle) {
+            info.size = _file_size(f.handle);
+            file_close(f);
+        } else {
+            info.size = 0;
+        }
+    } else {
+        info.size = 0;
+    }
+    return FsResult<FileInfo>::ok(info);
+}
+
+// ============================================================================
+// Directory listing
+// ============================================================================
+
+export function list_dir(const string path) -> FsResult<Array<DirEntry>> {
+    string pattern = join(path, "*");
+    u8<320> findData;
+    memset(begin(findData), 0, 320);
+    i64 handle = _FindFirstFile(data(pattern), begin(findData));
+    if (handle == i64(INVALID_HANDLE)) {
+        string m; m << "cannot list directory: " << path;
+        return FsResult<Array<DirEntry>>::error(m);
+    }
+
+    Array<DirEntry> entries;
+    bool more = true;
+    while (more) {
+        int attr = *int*(begin(findData));
+        char* namePtr = begin(findData) +@ WIN32_FIND_FILENAME_OFFSET;
+        string name = namePtr;
+
+        // Skip . and ..
+        if (name != "." && name != "..") {
+            DirEntry entry;
+            entry.name = name;
+            entry.path = join(path, name);
+            entry.is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            entry.is_file = !entry.is_dir;
+            push(entries, entry);
+        }
+
+        memset(begin(findData), 0, 320);
+        int rc = _FindNextFile(handle, begin(findData));
+        if (rc == 0) { more = false; }
+    }
+    _FindClose(handle);
+
+    return FsResult<Array<DirEntry>>::ok(entries);
+}
+
+// ============================================================================
+// Recursive walk
+// ============================================================================
+
+function _walk_recursive(const string path, Array<DirEntry>* results) -> void {
+    string pattern = join(path, "*");
+    u8<320> findData;
+    memset(begin(findData), 0, 320);
+    i64 handle = _FindFirstFile(data(pattern), begin(findData));
+    if (handle == i64(INVALID_HANDLE)) { return; }
+
+    bool more = true;
+    while (more) {
+        int attr = *int*(begin(findData));
+        char* namePtr = begin(findData) +@ WIN32_FIND_FILENAME_OFFSET;
+        string name = namePtr;
+
+        if (name != "." && name != "..") {
+            DirEntry entry;
+            entry.name = name;
+            entry.path = join(path, name);
+            entry.is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            entry.is_file = !entry.is_dir;
+            push(*results, entry);
+
+            if (entry.is_dir) {
+                _walk_recursive(entry.path, results);
+            }
+        }
+
+        memset(begin(findData), 0, 320);
+        int rc = _FindNextFile(handle, begin(findData));
+        if (rc == 0) { more = false; }
+    }
+    _FindClose(handle);
+}
+
+export function walk(const string path) -> FsResult<Array<DirEntry>> {
+    if (!is_dir(path)) {
+        string m; m << "not a directory: " << path;
+        return FsResult<Array<DirEntry>>::error(m);
+    }
+    Array<DirEntry> results;
+    _walk_recursive(path, &results);
+    return FsResult<Array<DirEntry>>::ok(results);
+}
+
+// ============================================================================
+// Create / Remove
+// ============================================================================
+
+// Create directory (and parents if needed)
+export function mkdir(const string path) -> FsResult<bool> {
+    if (is_dir(path)) { return FsResult<bool>::ok(true); }
+    string p = parent(path);
+    if (len(p) > 0 && !is_dir(p)) {
+        FsResult<bool> pr = mkdir(p);
+        if (pr.tag == FsResult<bool>::error) { return pr; }
+    }
+    int rc = _CreateDirectory(data(path), null);
+    if (rc == 0) {
+        string m; m << "failed to create directory: " << path;
+        return FsResult<bool>::error(m);
+    }
+    return FsResult<bool>::ok(true);
+}
+
+// Remove a file
+export function remove(const string path) -> FsResult<bool> {
+    int rc = _DeleteFile(data(path));
+    if (rc == 0) {
+        string m; m << "failed to remove: " << path;
+        return FsResult<bool>::error(m);
+    }
+    return FsResult<bool>::ok(true);
+}
+
+// Remove a directory (must be empty)
+export function rmdir(const string path) -> FsResult<bool> {
+    int rc = _RemoveDirectory(data(path));
+    if (rc == 0) {
+        string m; m << "failed to remove directory: " << path;
+        return FsResult<bool>::error(m);
+    }
+    return FsResult<bool>::ok(true);
+}
+
+// Remove a file, READ-ONLY OR NOT: what `remove_all` means by "all". Windows refuses to delete
+// a read-only file, and git's object files are read-only, so a repository could not be removed.
+function _remove_forced(const string path) -> FsResult<bool> {
+    FsResult<bool> r = remove(path);
+    if (r.tag == FsResult<bool>::ok) { return r; }
+    int attr = _GetFileAttributes(data(path));
+    if (attr == -1 || (attr & FILE_ATTRIBUTE_READONLY) == 0) { return r; }
+    int cleared = attr & ~FILE_ATTRIBUTE_READONLY;
+    if (_SetFileAttributes(data(path), u32(cleared == 0 ? 128 : cleared)) == 0) { return r; }   // 128: NORMAL
+    return remove(path);
+}
+
+// Remove a directory and all its contents. What is not there is already removed: no error, as
+// `rm -rf` and std::filesystem::remove_all, so cleaning up before a run needs no check first.
+export function remove_all(const string path) -> FsResult<bool> {
+    if (!exists(path)) { return FsResult<bool>::ok(true); }
+    if (!is_dir(path)) { return _remove_forced(path); }
+    Array<DirEntry> entries = list_dir(path)!;
+    size_t i = 0;
+    while (i < len(entries)) {
+        DirEntry e = entries[i];
+        if (e.is_dir) {
+            remove_all(e.path)!;
+        } else {
+            _remove_forced(e.path)!;
+        }
+        ++i;
+    }
+    return rmdir(path);
+}
+
+// ============================================================================
+// Copy / Move
+// ============================================================================
+
+export function copy(const string src, const string dst) -> FsResult<bool> {
+    int rc = _CopyFile(data(src), data(dst), 0);
+    if (rc == 0) {
+        string m; m << "failed to copy " << src << " to " << dst;
+        return FsResult<bool>::error(m);
+    }
+    return FsResult<bool>::ok(true);
+}
+
+export function rename(const string src, const string dst) -> FsResult<bool> {
+    int rc = _MoveFileEx(data(src), data(dst), 1);
+    if (rc == 0) {
+        string m; m << "failed to move " << src << " to " << dst;
+        return FsResult<bool>::error(m);
+    }
+    return FsResult<bool>::ok(true);
+}
+
+// ============================================================================
+// Directory watching
+// ============================================================================
+//
+// THE DIRECTORY IS THE PRIMITIVE; watching one
+// file is a name comparison the caller makes. That is forced rather than
+// preferred: Windows has no per-file API, and the Linux/macOS ones that look
+// like they do bind the INODE, so the write-temp-then-rename that editors and
+// compilers use to save leaves such a watch pointed at an unreachable inode --
+// no error, no events, deaf on the commonest way a file changes.
+//
+// `drain` is the delivery primitive: it returns what has accumulated and never
+// blocks, so it drops into a loop the caller already owns. WAITING IS THE
+// CALLER'S EXISTING WAIT -- a frame loop has vsync, an actor has
+// `receive(&m, tmo)`. Do NOT pace a drain loop inside an actor with `sleep_ms`:
+// that is a `WaitForSingleObject(..., INFINITE)` on the calling thread, so it
+// blocks the WORKER rather than parking the fiber, and takes a slice of the
+// actor pool out of service. `receive` with a timeout parks properly.
+//
+// Raw events are noisy -- one save is several records on every platform -- so
+// `watch_debounce(&w, ms)` coalesces per name within a window. It is off by
+// default because coalescing LOSES events, and how much a caller can afford to
+// lose is not something this module can know.
+
+export enum FileChange : u8 { appeared, modified, vanished, overflow }
+
+export struct FileEvent {
+    FileChange kind;
+    // Relative to the watched directory, so a single-file caller compares it
+    // directly against a name rather than reassembling a path.
+    string name;
+    // Milliseconds since the watch was opened, not a wall clock. Debouncing
+    // only ever asks "how long since this name last changed", and a monotonic
+    // origin cannot be dragged backwards by a clock adjustment mid-window.
+    double at_ms;
+};
+
+export function FileEvent(FileChange kind, string name) -> FileEvent {
+    FileEvent result;
+    result.kind = kind;
+    result.name = name;
+    return result;
+}
+
+// A watch. RAII: the destructor closes the handles and frees the buffers, so a
+// watcher cannot be leaked by forgetting to close one.
+//
+// ZERO MEANS CLOSED. A move in this language is a BYTE-STEAL -- memcpy the
+// aggregate, then `memset(&src, 0, sizeof(T))` -- and the moved-from source is
+// still destroyed, so the closed sentinel has to be the value a zeroed struct
+// already holds. INVALID_HANDLE (-1) as the sentinel would walk a moved-from
+// watcher straight past its own guard into `CloseHandle(0)`.
+// `PHORM_VALIDATE_DTORS=1` is what catches that class.
+//
+// Windows never returns 0 as a valid handle -- CreateFile reports failure as
+// INVALID_HANDLE_VALUE, not NULL -- so 0 is unambiguous here.
+export struct Watcher {
+    i64 dir;        // directory handle (Windows) / inotify fd biased by 1 (Linux), 0 when closed
+    i64 evt;        // Windows: manual-reset event. Linux: the watch descriptor. 0 when none
+    u8* buf;        // heap: the platform's event records land here
+    u8* ov;         // heap: OVERLAPPED, 32 bytes, hEvent at +24 (Windows only)
+    bool armed;     // a read is in flight and has not been collected (Windows only)
+    // Parked mode: `ov` is a scheduler token from _io_park_prepare rather than
+    // this module's own OVERLAPPED, and events are collected by watch_wait
+    // instead of drain. A handle joins exactly one completion port, so the two
+    // modes are mutually exclusive per watcher and the choice is made at open.
+    bool parked;
+
+    // Debounce state. `window` of 0 means OFF, and that is the default a
+    // zero-initialised Watcher already has -- so an app that never asks for
+    // debouncing gets the raw stream and pays nothing for the machinery.
+    double window;      // coalescing window in ms
+    u64 epoch;          // timer origin; at_ms is measured from here
+    FileEvent[] held;   // events waiting out their window, newest kind per name
+};
+
+// Copying would duplicate the handles and close them twice. Moving is fine and
+// is what carries the watcher out of `watch_dir` through the FsResult.
+function Watcher(Watcher* src) -> Watcher = delete;
+
+#if (PLATFORM == "Windows")
+
+const u32 _FS_FILE_LIST_DIRECTORY = u32(1);
+const u32 _FS_SHARE_ALL           = u32(7);           // READ | WRITE | DELETE
+const u32 _FS_OPEN_EXISTING       = u32(3);
+// BACKUP_SEMANTICS is what makes CreateFile open a DIRECTORY at all; without
+// it the call fails on a directory path with ERROR_ACCESS_DENIED.
+const u32 _FS_FLAG_BACKUP_SEM     = u32(0x02000000);
+const u32 _FS_FLAG_OVERLAPPED     = u32(0x40000000);
+// FILE_NAME | DIR_NAME | SIZE | LAST_WRITE. Name covers create/delete/rename,
+// which is what the rename-over save produces; SIZE and LAST_WRITE cover
+// in-place writes.
+const u32 _FS_NOTIFY_FILTER       = u32(0x1B);
+const u32 _FS_WAIT_OBJECT_0       = u32(0);
+const int _FS_WATCH_BUF_BYTES     = 65536;
+const int _FS_OVERLAPPED_BYTES    = 32;
+const int _FS_OV_EVENT_OFF        = 24;
+
+// FILE_NOTIFY_INFORMATION: NextEntryOffset u32 @0, Action u32 @4,
+// FileNameLength u32 @8 (BYTES, not characters), FileName WCHAR[] @12.
+const int _FS_FNI_ACTION_OFF   = 4;
+const int _FS_FNI_NAMELEN_OFF  = 8;
+const int _FS_FNI_NAME_OFF     = 12;
+
+const u32 _FS_ACTION_ADDED            = u32(1);
+const u32 _FS_ACTION_REMOVED          = u32(2);
+const u32 _FS_ACTION_MODIFIED         = u32(3);
+const u32 _FS_ACTION_RENAMED_OLD_NAME = u32(4);
+const u32 _FS_ACTION_RENAMED_NEW_NAME = u32(5);
+
+function _fs_read_u32(u8* p, int off) -> u32 {
+    u32* q = u32*(p +@ off);
+    return *q;
+}
+
+// Issue the overlapped read. Called once at open and again after every
+// collected batch: ReadDirectoryChangesW reports only what happened while a
+// read was outstanding, so a gap between collecting and re-arming is a window
+// in which changes are missed.
+function _fs_arm(Watcher* w) -> bool {
+    u32 got = 0;
+    int rc = _ReadDirectoryChanges(w.dir, w.buf, _FS_WATCH_BUF_BYTES, 0,
+                                   _FS_NOTIFY_FILTER, &got, w.ov, null);
+    w.armed = rc != 0;
+    return w.armed;
+}
+
+export function watch_dir(string path) -> FsResult<Watcher> {
+    // Zero-initialised: every field already means "nothing held", so an early
+    // return needs no cleanup and the destructor on this local is a no-op.
+    Watcher w;
+
+    if (!is_dir(path)) {
+        string m; m << "not a directory: " << path;
+        return FsResult<Watcher>::error(m);
+    }
+
+    i64 h = _CreateFile(data(path), _FS_FILE_LIST_DIRECTORY, _FS_SHARE_ALL, null,
+                        _FS_OPEN_EXISTING,
+                        _FS_FLAG_BACKUP_SEM | _FS_FLAG_OVERLAPPED, 0);
+    // CreateFile signals failure with INVALID_HANDLE_VALUE; normalise it to the
+    // struct's own closed sentinel rather than storing -1 anywhere.
+    if (h == i64(INVALID_HANDLE)) {
+        string m; m << "cannot open directory for watching: " << path;
+        return FsResult<Watcher>::error(m);
+    }
+    w.dir = h;
+
+    // Manual reset: the event stays signalled until the batch is collected, so
+    // a drain that runs twice before re-arming still sees it.
+    w.evt = _CreateEvent(null, 1, 0, null);
+    if (w.evt == 0) {
+        watch_close(&w);
+        return FsResult<Watcher>::error(string("cannot create watch event"));
+    }
+
+    // Both buffers are HEAP, not struct fields: the read is asynchronous and
+    // the kernel writes into them after this function returns, so they must not
+    // live anywhere that copies or moves.
+    w.buf =@ alloc(_FS_WATCH_BUF_BYTES);
+    w.ov  =@ alloc(_FS_OVERLAPPED_BYTES);
+    memset(w.ov, 0, _FS_OVERLAPPED_BYTES);
+    i64* ovEvent = i64*(w.ov +@ _FS_OV_EVENT_OFF);
+    *ovEvent = w.evt;
+
+    if (!_fs_arm(&w)) {
+        watch_close(&w);
+        string m; m << "failed to start watching: " << path;
+        return FsResult<Watcher>::error(m);
+    }
+    // Timer origin for `at_ms`. Set only on success, so a failed open leaves a
+    // zeroed watcher whose destructor has nothing to do.
+    w.epoch = timer_start();
+    // MOVE, not copy: the copy ctor is deleted, and this hands the handles to
+    // the caller's Result. The byte-steal zeroes `w`, so the destructor that
+    // runs on it at scope exit finds nothing to close.
+    return FsResult<Watcher>::ok(move(w));
+}
+
+// Close early. The destructor calls this too, so it must be idempotent and it
+// must be safe on a ZEROED watcher -- a moved-from one is exactly that.
+export function watch_close(Watcher* w) -> void {
+    if (w.dir != 0) {
+        // CANCEL, THEN WAIT FOR THE CANCELLATION, THEN FREE. An armed read has
+        // handed the kernel `buf` and `ov` to write into; both are heap, and
+        // freeing them while that write can still land corrupts the allocator's
+        // free list. The symptom is not a fault at the free but a crash later in
+        // an unrelated thread's teardown.
+        //
+        // `CancelIoEx`, not `CancelIo`: `CancelIo` cancels only I/O ISSUED BY THE
+        // CALLING THREAD, and an actor migrates between workers, so the closing
+        // thread is usually not the arming one and the cancel would do nothing.
+        //
+        // The wait is needed because cancellation is itself asynchronous and the
+        // buffers must stay live until the request COMPLETES.
+        // `GetOverlappedResult` returns FALSE with ERROR_OPERATION_ABORTED here
+        // -- the expected outcome, not an error. The pairing is forced: with
+        // `CancelIo`, a cancel that cancelled nothing would leave this wait
+        // blocking until some real change arrives -- a hang instead of a crash.
+        //
+        // PARKED MODE DOES NOT WAIT HERE, and must not: its handle is bound to
+        // the scheduler's completion port, so the completion goes THERE and the
+        // OVERLAPPED carries no event for this wait to be woken by -- it would
+        // never return, hanging the worker inside the close. `_io_park_release`
+        // below cancels and defers the free until the kernel is finished with
+        // the OVERLAPPED, the same guarantee this wait provides for the polling
+        // mode.
+        if (w.parked) {
+            // BEFORE _CloseHandle: the release cancels on this handle, and a
+            // cancel against a closed one does nothing.
+            if (w.ov !=@ null) { _io_park_release(w.ov); w.ov =@ null; }
+            w.armed = false;
+        } else if (w.armed) {
+            u32 discarded = 0;
+            _CancelIoEx(w.dir, w.ov);
+            _GetOverlappedResult(w.dir, w.ov, &discarded, 1);
+            w.armed = false;
+        }
+        _CloseHandle(w.dir);
+        w.dir = 0;
+    }
+    if (w.evt != 0) { _CloseHandle(w.evt); w.evt = 0; }
+    // free(null) is defined, but the guards keep the zero case free of calls.
+    if (w.buf !=@ null) { free(w.buf); w.buf =@ null; }
+    // A parked watcher's `ov` belongs to the scheduler, not to this module:
+    // it came from _io_park_prepare and free()ing it would hand the allocator
+    // a pointer it never issued.
+    if (w.ov !=@ null) {
+        if (w.parked) { _io_park_release(w.ov); } else { free(w.ov); }
+        w.ov =@ null;
+    }
+    w.parked = false;
+    w.armed = false;
+    // Anything still inside its debounce window dies with the watch. Holding it
+    // would let a reopened watcher deliver events from a previous one.
+    clear(w.held);
+    w.epoch = 0;
+}
+
+// Decode the FILE_NOTIFY_INFORMATION chain the kernel wrote into `w.buf`.
+// Factored out because the polling and the PARKED path differ only in how they
+// come to have bytes; a second copy of this is a second place for the
+// padded-length and rename-pair rules to drift.
+function _fs_parse_records(Watcher* w, u32 bytes) -> FileEvent[] {
+    FileEvent[] out;
+
+    // ZERO BYTES MEANS THE KERNEL BUFFER OVERFLOWED and the changes were
+    // discarded, not that nothing happened. Reporting it as an empty batch
+    // would claim success while losing events, so it surfaces as `overflow`
+    // and the caller re-checks whatever it cares about.
+    if (bytes == u32(0)) {
+        push(out, FileEvent(FileChange::overflow(), string("")));
+        return out;
+    }
+
+    int off = 0;
+    while (true) {
+        u8* rec = w.buf +@ off;
+        u32 next    = _fs_read_u32(rec, 0);
+        u32 action  = _fs_read_u32(rec, _FS_FNI_ACTION_OFF);
+        u32 nameLen = _fs_read_u32(rec, _FS_FNI_NAMELEN_OFF);
+
+        // The name is UTF-16 and NOT null-terminated; FileNameLength is in
+        // bytes, so it is the length that bounds it, not a scan for a NUL.
+        string wide = string(char*(rec +@ _FS_FNI_NAME_OFF), size_t(nameLen));
+        EncodingResult<string> conv = utf16_to_utf8(wide);
+        string name = "";
+        if (conv.tag == EncodingResult<string>::ok) { name = conv.ok; }
+
+        FileChange kind = FileChange::modified();
+        if (action == _FS_ACTION_ADDED) { kind = FileChange::appeared(); }
+        else if (action == _FS_ACTION_REMOVED) { kind = FileChange::vanished(); }
+        else if (action == _FS_ACTION_MODIFIED) { kind = FileChange::modified(); }
+        // A rename is reported as two records. The name that went away VANISHED
+        // and the name that arrived APPEARED -- which is exactly how the
+        // atomic-save case reads: `foo.tmp` renamed over `foo` produces
+        // RENAMED_NEW_NAME for `foo`, so a caller watching `foo` sees it.
+        else if (action == _FS_ACTION_RENAMED_OLD_NAME) { kind = FileChange::vanished(); }
+        else if (action == _FS_ACTION_RENAMED_NEW_NAME) { kind = FileChange::appeared(); }
+
+        push(out, FileEvent(kind, name));
+
+        if (next == u32(0)) { break; }
+        off += int(next);
+        if (off >= _FS_WATCH_BUF_BYTES) { break; }
+    }
+    return out;
+}
+
+function _fs_read_raw(Watcher* w) -> FsResult<Array<FileEvent>> {
+    FileEvent[] out;
+    if (w.dir == 0) {
+        return FsResult<Array<FileEvent>>::error(string("watcher is closed"));
+    }
+    if (w.parked) {
+        return FsResult<Array<FileEvent>>::error(
+            string("this watcher is in parked mode -- use watch_wait, not drain"));
+    }
+    if (!w.armed) {
+        if (!_fs_arm(w)) {
+            return FsResult<Array<FileEvent>>::error(string("failed to re-arm watch"));
+        }
+    }
+
+    // Zero timeout: this is the whole point of drain. Nothing signalled means
+    // nothing has changed, which is the common case and must be cheap.
+    if (_WaitForSingleObject(w.evt, 0) != _FS_WAIT_OBJECT_0) {
+        return FsResult<Array<FileEvent>>::ok(out);
+    }
+
+    u32 bytes = 0;
+    int rc = _GetOverlappedResult(w.dir, w.ov, &bytes, 0);
+    w.armed = false;
+    if (rc == 0) {
+        _fs_arm(w);
+        return FsResult<Array<FileEvent>>::error(string("watch read failed"));
+    }
+    out = _fs_parse_records(w, bytes);
+    _fs_arm(w);
+    return FsResult<Array<FileEvent>>::ok(out);
+}
+
+// PARKED MODE. The directory watching stays
+// here: the runtime hands out an OVERLAPPED wired to the scheduler and parks
+// the actor on it, and this module issues its own ReadDirectoryChangesW against
+// it exactly as the polling path does. The runtime never learns what the I/O is.
+export function watch_dir_parked(string path) -> FsResult<Watcher> {
+    FsResult<Watcher> r = watch_dir(path);
+    if (r.tag == FsResult<Watcher>::error) { return r; }
+    Watcher* w = &r.ok;
+
+    // Drop the polling machinery and re-open the read against a scheduler-bound
+    // OVERLAPPED. A handle joins exactly one completion port and its
+    // completions then go THERE rather than to the event, so the two modes
+    // cannot share a watcher -- which is why this is a separate constructor
+    // rather than a flag on `drain`.
+    if (w.armed) {
+        u32 discarded = 0;
+        _CancelIoEx(w.dir, w.ov);
+        _GetOverlappedResult(w.dir, w.ov, &discarded, 1);
+        w.armed = false;
+    }
+    if (w.evt != 0) { _CloseHandle(w.evt); w.evt = 0; }
+    if (w.ov !=@ null) { free(w.ov); w.ov =@ null; }
+
+    w.ov =@ _io_park_prepare(w.dir);
+    if (w.ov ==@ null) {
+        return FsResult<Watcher>::error(string("cannot bind watch to the scheduler"));
+    }
+    w.parked = true;
+    if (!_fs_arm(w)) {
+        return FsResult<Watcher>::error(string("failed to start parked watch"));
+    }
+    return r;
+}
+
+// Park the calling actor until the directory changes, or `timeout_ms` passes.
+// A timeout is reported as an EMPTY batch rather than an error: nothing having
+// happened is the ordinary outcome of a bounded wait, and making the caller
+// distinguish it from a failure at every call site would be noise.
+export function watch_wait(Watcher* w, int timeout_ms) -> FsResult<Array<FileEvent>> {
+    FileEvent[] empty;
+    if (w.dir == 0) {
+        return FsResult<Array<FileEvent>>::error(string("watcher is closed"));
+    }
+    if (!w.parked) {
+        return FsResult<Array<FileEvent>>::error(
+            string("this watcher is in polling mode -- use drain, not watch_wait"));
+    }
+    if (!w.armed) {
+        if (!_fs_arm(w)) {
+            return FsResult<Array<FileEvent>>::error(string("failed to re-arm watch"));
+        }
+    }
+
+    int n = _io_park_wait(w.ov, timeout_ms);
+    if (n == IO_PARK_TIMEOUT) { return FsResult<Array<FileEvent>>::ok(empty); }
+    if (n < 0) {
+        return FsResult<Array<FileEvent>>::error(string("watch_wait failed: ") + io_park_failure(n));
+    }
+    w.armed = false;
+    FileEvent[] out = _fs_parse_records(w, n);
+    _fs_arm(w);
+    return FsResult<Array<FileEvent>>::ok(out);
+}
+
+#elseif (PLATFORM == "MacOS")
+
+// STUB, DELIBERATELY: FSEvents is not inotify with different names. It is
+// CFRunLoop-callback-driven with no drainable fd, needs a CoreFoundation
+// interop surface that exists nowhere in this tree, and coalesces by design, so
+// an implementation written without a Mac to run it on would invent a framework
+// binding, a threading model and an event mapping, none of them checkable.
+//
+// An implementer needs `FSEventStreamCreate` +
+// `FSEventStreamSetDispatchQueue` (a dispatch queue rather than a CFRunLoop is
+// the shape that fits `drain`), the `kFSEventStreamEventFlagItem*` flags that
+// separate created / modified / removed, and must check whether
+// `kFSEventStreamCreateFlagFileEvents` gives per-file granularity on the target
+// OS version. `kqueue`/`EVFILT_VNODE` is the WRONG API here -- it binds the
+// inode, so it goes deaf on the rename-over save this whole design exists to
+// survive -- and it is the one that looks most like the Linux path.
+//
+// This stub makes the watcher legible on macOS; it does NOT make `fs` portable
+// to it. Every other section of this module falls into the
+// `#else` arm, which is glibc-specific (`libc.so.6`) -- so on a Mac the rest of
+// `fs` fails at load with a missing library, not here. Anyone enabling this
+// platform is porting the module, not filling in one function.
+//
+// Nothing SELECTS this arm on a Windows or Linux build, so it is code no
+// compiler ever sees and it will rot silently. Type-check it after any
+// change to the watcher's shared surface -- signatures, `Watcher`, `FileEvent`:
+//
+//   phorm.exe --define=PLATFORM=MacOS --norun <any script importing fs>
+//
+// which must exit 0. It cannot RUN there (the `libc.so.6` bound above), so a
+// clean type-check is the whole of what is checkable from here.
+export function watch_dir(string path) -> FsResult<Watcher> {
+    return FsResult<Watcher>::error(
+        string("fs: directory watching is not implemented on macOS -- needs FSEvents"));
+}
+
+// Empty because `watch_dir` above never returns a live watcher here, so there
+// is nothing this could be closing. The destructor still calls it, and the
+// held-event array is still cleaned up by the field cleanup that follows.
+export function watch_close(Watcher* w) -> void { }
+
+function _fs_read_raw(Watcher* w) -> FsResult<Array<FileEvent>> {
+    return FsResult<Array<FileEvent>>::error(
+        string("fs: directory watching is not implemented on macOS"));
+}
+
+#else
+
+// Linux: inotify.
+//
+// THE WATCH IS ON THE DIRECTORY, never on the file, which is the whole reason
+// this API is shaped the way it is. `inotify_add_watch` accepts a file path and
+// binds the INODE, so a watch on a file survives the write-temp-then-rename
+// save pointed at an inode nothing can reach -- silently, with no error and no
+// events. Watching the parent and reading names out of the events is what
+// survives it, and is also what Windows forces, so both platforms end up with
+// the same semantics rather than two subtly different ones.
+
+const int _FS_IN_NONBLOCK = 2048;      // O_NONBLOCK, 04000 octal
+const int _FS_EAGAIN      = 11;
+
+// IN_CREATE | IN_DELETE | IN_MODIFY | IN_MOVED_FROM | IN_MOVED_TO.
+// MOVED_TO is the rename-over arrival; without it the atomic save is invisible.
+const u32 _FS_IN_MASK = u32(0x100) | u32(0x200) | u32(0x2) | u32(0x40) | u32(0x80);
+
+const u32 _FS_IN_MODIFY     = u32(0x2);
+const u32 _FS_IN_CREATE     = u32(0x100);
+const u32 _FS_IN_DELETE     = u32(0x200);
+const u32 _FS_IN_MOVED_FROM = u32(0x40);
+const u32 _FS_IN_MOVED_TO   = u32(0x80);
+const u32 _FS_IN_Q_OVERFLOW = u32(0x4000);
+
+// struct inotify_event: wd i32 @0, mask u32 @4, cookie u32 @8, len u32 @12,
+// name char[] @16 (NUL-terminated AND padded to `len` bytes; len can exceed the
+// string). The header is 16 bytes and the record is header + len.
+const int _FS_IE_MASK_OFF = 4;
+const int _FS_IE_LEN_OFF  = 12;
+const int _FS_IE_NAME_OFF = 16;
+const int _FS_IE_HDR      = 16;
+
+const int _FS_WATCH_BUF_BYTES = 65536;
+
+function _fs_read_u32(u8* p, int off) -> u32 {
+    u32* q = u32*(p +@ off);
+    return *q;
+}
+
+export function watch_dir(string path) -> FsResult<Watcher> {
+    Watcher w;
+
+    if (!is_dir(path)) {
+        string m; m << "not a directory: " << path;
+        return FsResult<Watcher>::error(m);
+    }
+
+    int fd = _c_inotify_init1(_FS_IN_NONBLOCK);
+    if (fd < 0) {
+        return FsResult<Watcher>::error(string("inotify_init1 failed"));
+    }
+    // fd 0 is a legal descriptor but would collide with the struct's "closed"
+    // sentinel, so store it biased by one and unbias on use. Cheaper than a
+    // second `open` flag field.
+    w.dir = fd + 1;
+
+    int wd = _c_inotify_add(fd, data(path), _FS_IN_MASK);
+    if (wd < 0) {
+        watch_close(&w);
+        string m; m << "cannot watch directory: " << path;
+        return FsResult<Watcher>::error(m);
+    }
+    // Watch descriptors start at 1, so 0 stays free as "none".
+    w.evt = wd;
+    w.buf =@ alloc(_FS_WATCH_BUF_BYTES);
+    w.armed = true;
+    // Timer origin for `at_ms`. Set only on success, so a failed open leaves a
+    // zeroed watcher whose destructor has nothing to do.
+    w.epoch = timer_start();
+    return FsResult<Watcher>::ok(move(w));
+}
+
+export function watch_close(Watcher* w) -> void {
+    if (w.dir != 0) {
+        int fd = int(w.dir - 1);
+        if (w.evt != 0) { _c_inotify_rm(fd, int(w.evt)); w.evt = 0; }
+        _c_close(fd);
+        w.dir = 0;
+    }
+    if (w.buf !=@ null) { free(w.buf); w.buf =@ null; }
+    if (w.ov !=@ null) { free(w.ov); w.ov =@ null; }
+    w.armed = false;
+    // Anything still inside its debounce window dies with the watch. Holding it
+    // would let a reopened watcher deliver events from a previous one.
+    clear(w.held);
+    w.epoch = 0;
+}
+
+function _fs_read_raw(Watcher* w) -> FsResult<Array<FileEvent>> {
+    FileEvent[] out;
+    if (w.dir == 0) {
+        return FsResult<Array<FileEvent>>::error(string("watcher is closed"));
+    }
+    int fd = int(w.dir - 1);
+
+    // Non-blocking: EAGAIN means "nothing queued", which is the common case and
+    // is NOT an error. Any other negative is.
+    i64 n = _c_read(fd, w.buf, _FS_WATCH_BUF_BYTES);
+    if (n <= 0) {
+        return FsResult<Array<FileEvent>>::ok(out);
+    }
+
+    int off = 0;
+    int total = int(n);
+    while (off + _FS_IE_HDR <= total) {
+        u8* rec = w.buf +@ off;
+        u32 mask = _fs_read_u32(rec, _FS_IE_MASK_OFF);
+        u32 nlen = _fs_read_u32(rec, _FS_IE_LEN_OFF);
+
+        // IN_Q_OVERFLOW carries no name and means the kernel DISCARDED events.
+        // Surfacing it is the difference between "nothing changed" and "you
+        // have missed something".
+        if ((mask & _FS_IN_Q_OVERFLOW) != u32(0)) {
+            push(out, FileEvent(FileChange::overflow(), string("")));
+        } else if (nlen > u32(0)) {
+            // `len` is the PADDED field width, not the string length: the name
+            // is NUL-terminated inside it. Taking `len` as the length would
+            // append the padding to every name.
+            char* nm = char*(rec +@ _FS_IE_NAME_OFF);
+            string name = string(nm, _c_fs_strlen(nm));
+
+            FileChange kind = FileChange::modified();
+            if ((mask & _FS_IN_CREATE) != u32(0)) { kind = FileChange::appeared(); }
+            else if ((mask & _FS_IN_MOVED_TO) != u32(0)) { kind = FileChange::appeared(); }
+            else if ((mask & _FS_IN_DELETE) != u32(0)) { kind = FileChange::vanished(); }
+            else if ((mask & _FS_IN_MOVED_FROM) != u32(0)) { kind = FileChange::vanished(); }
+            else if ((mask & _FS_IN_MODIFY) != u32(0)) { kind = FileChange::modified(); }
+
+            push(out, FileEvent(kind, name));
+        }
+
+        off += _FS_IE_HDR + int(nlen);
+    }
+    return FsResult<Array<FileEvent>>::ok(out);
+}
+
+// --- parked watching (POSIX) ------------------------------------------------
+//
+// The Win32 arm needs a separate CONSTRUCTOR because a handle joins exactly one
+// completion port: switching to parked mode there means cancelling the in-flight
+// overlapped read and re-opening against the scheduler's. An inotify fd has no
+// such affinity -- it is pollable exactly as `watch_dir` already made it -- so
+// the parked constructor here differs only in setting the flag.
+//
+// The flag still earns its keep: it is what makes `drain` and `watch_wait`
+// refuse each other, so a program that mixes the two modes fails the same way
+// on both platforms instead of quietly working on this one.
+export function watch_dir_parked(string path) -> FsResult<Watcher> {
+    FsResult<Watcher> r = watch_dir(path);
+    if (r.tag == FsResult<Watcher>::error) { return r; }
+    r.ok.parked = true;
+    return r;
+}
+
+// Park the calling actor until the watch has something, then deliver through
+// the SAME path `drain` uses -- `_fs_read_raw` plus the shared debounce -- so
+// the two modes cannot disagree about what an event is.
+export function watch_wait(Watcher* w, int timeout_ms) -> FsResult<Array<FileEvent>> {
+    if (!w.parked) {
+        return FsResult<Array<FileEvent>>::error(
+            string("this watcher is in polling mode -- use drain, not watch_wait"));
+    }
+    if (w.dir == 0) {
+        return FsResult<Array<FileEvent>>::error(string("watcher is closed"));
+    }
+
+    // `dir` holds the inotify fd biased by one (fd 0 is legal and would collide
+    // with the closed sentinel).
+    i64 fd = w.dir - 1;
+    u8* tok = _io_park_prepare(fd);
+    if (tok ==@ null) {
+        return FsResult<Array<FileEvent>>::error(
+            string("cannot bind the watch to the scheduler"));
+    }
+
+    int n = _io_park_wait(tok, timeout_ms);
+    if (n == IO_PARK_TIMEOUT) {
+        // Deadline with nothing readable. NOT an error: a quiet directory is
+        // the ordinary case, and the caller loops.
+        FileEvent[] none;
+        return FsResult<Array<FileEvent>>::ok(none);
+    }
+    if (n < 0) {
+        return FsResult<Array<FileEvent>>::error(string("watch_wait failed: ") + io_park_failure(n));
+    }
+
+    // Readable. `drain` is the shared delivery point, and it is safe for a
+    // parked watcher HERE: the mode check that makes drain refuse one lives in
+    // the Win32 `_fs_read_raw`, because there the two modes genuinely read
+    // through different handles. On POSIX both read the same inotify fd.
+    return drain(w);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------
+// Debounce, and the one `drain` every platform shares
+// ---------------------------------------------------------------------------
+
+// Coalesce events for the same name that arrive within `ms` of each other.
+//
+// EXPLICIT, and 0 (the default a zero-initialised Watcher already has) means
+// off. One save produces several records on every platform -- a write, an
+// attribute touch, a close -- so raw events are noisy; but coalescing is LOSSY,
+// and a watcher that silently dropped events would be indistinguishable from
+// one that missed them. The caller says how much it wants to lose.
+export function watch_debounce(Watcher* w, double ms) -> void {
+    w.window = ms > 0.0 ? ms : 0.0;
+}
+
+// The single delivery point. Platform code only ever produces RAW records;
+// everything a caller sees goes through here, so debouncing cannot drift
+// between Windows and Linux by being implemented twice.
+export function drain(Watcher* w) -> FsResult<Array<FileEvent>> {
+    FsResult<Array<FileEvent>> raw = _fs_read_raw(w);
+    if (raw.tag == FsResult<Array<FileEvent>>::error) { return raw; }
+
+    // Borrow the payload rather than extracting it: stamping the arrival time
+    // in place lets the undebounced path hand `raw` straight back.
+    double now = w.epoch != 0 ? timer_elapsed_ms(w.epoch) : 0.0;
+    FileEvent[]* fresh = &raw.ok;
+    for 0..len(*fresh) : i { (*fresh)[i].at_ms = now; }
+
+    if (w.window <= 0.0) { return raw; }
+
+    // Fold each new event into the held set, keyed by NAME. The newest kind
+    // wins and the timer restarts: a file still being written should not be
+    // reported until it stops changing, which is the entire point.
+    //
+    // `overflow` carries no name and is NEVER held: it says events were already
+    // lost, and delaying that makes a caller act on a stale view for longer.
+    FileEvent[] out;
+    for *fresh : e {
+        if (e.kind.tag == FileChange::overflow) { push(out, e); continue; }
+        bool merged = false;
+        for 0..len(w.held) : h {
+            if (w.held[h].name == e.name) {
+                w.held[h].kind = e.kind;
+                w.held[h].at_ms = e.at_ms;
+                merged = true;
+            }
+        }
+        if (!merged) { push(w.held, e); }
+    }
+
+    // Release whatever has been quiet for a full window.
+    //
+    // ONE PASS, THEN ONE ERASE. The obvious form -- walk the array erasing each
+    // released entry where it sits -- is O(n^2), because every single-element
+    // `erase` memmoves the whole tail down. That is the wrong shape for a drain
+    // called once per frame, where a burst can leave a lot held at once.
+    //
+    // The released entries are NOT contiguous (each name has its own timer), so
+    // this partitions instead: survivors are compacted to the front as we go,
+    // and the spent tail goes in a single `erase_range`. `keep != i` guards the
+    // self-assignment for the common case where nothing has been released yet.
+    size_t n = len(w.held);
+    size_t keep = 0;
+    for 0..n : i {
+        if (now - w.held[i].at_ms >= w.window) {
+            push(out, w.held[i]);
+        } else {
+            if (keep != i) { w.held[keep] = w.held[i]; }
+            ++keep;
+        }
+    }
+    // Destroys [keep, n) -- both the released entries and the now-duplicated
+    // originals of the survivors, each of which was a deep copy, so nothing is
+    // freed twice.
+    erase_range(w.held, keep, n - keep);
+    return FsResult<Array<FileEvent>>::ok(out);
+}
+
+// Drain once and hand each event to `fn`. SUGAR OVER `drain`, called from the
+// loop the caller already owns: it starts no thread and never blocks.
+//
+// This is an ordinary Phorm call. The watch loop is Phorm calling the platform
+// APIs through FFI, so nothing calls back from C++ into Phorm and no
+// synthesized thunk is involved -- that is `monitor()`'s constraint, where the
+// C++ death path must re-enter Phorm, and it does not apply here. Because `fn`
+// runs on the CALLER'S OWN THREAD it may do real work (reload the shader,
+// reparse the config) rather than only handing off to somewhere safer.
+//
+// In a frame loop:
+//     watch_pump(&w, closure(FileEvent e) -> void { reload(e.name); });
+//
+// In an actor, pace the loop with `receive(&m, tmo)` and NOT with `sleep_ms`:
+// the timeout parks on a WaitSet and frees the worker, while `sleep_ms` is a
+// `WaitForSingleObject(..., INFINITE)` that blocks the worker thread itself and
+// takes a slice of the actor pool out of service for the duration.
+export function watch_pump(Watcher* w, closure(FileEvent) -> void fn)
+        -> FsResult<int> {
+    FsResult<Array<FileEvent>> r = drain(w);
+    if (r.tag == FsResult<Array<FileEvent>>::error) {
+        return FsResult<int>::error(r.error);
+    }
+    int n = 0;
+    for r.ok : e { fn(e); n += 1; }
+    return FsResult<int>::ok(n);
+}
+
+// The single-file case. Watching one file is a name comparison against a
+// directory watch; it lives here so
+// every caller does not rewrite the same `if` around its own drain.
+//
+// `overflow` is delivered THROUGH the filter even though it carries no name:
+// it means events were dropped, so the one file this caller cares about may
+// have changed without a record. Filtering it out by name would turn "you have
+// missed something" into silence, which is the failure the event exists to
+// prevent.
+export function watch_pump_file(Watcher* w, string name,
+                                closure(FileEvent) -> void fn) -> FsResult<int> {
+    FsResult<Array<FileEvent>> r = drain(w);
+    if (r.tag == FsResult<Array<FileEvent>>::error) {
+        return FsResult<int>::error(r.error);
+    }
+    int n = 0;
+    for r.ok : e {
+        if (e.name == name || e.kind.tag == FileChange::overflow) {
+            fn(e);
+            n += 1;
+        }
+    }
+    return FsResult<int>::ok(n);
+}
+
+// Declared after the platform arms so every arm's `watch_close` is in scope.
+//
+// ZERO-TOLERANT BY CONSTRUCTION: `watch_close` guards every field against its
+// zero value, so this is a no-op on a zeroed instance. That is the case the
+// language actually generates -- a moved-from watcher, and the `{ Watcher _v; }`
+// probe `PHORM_VALIDATE_DTORS=1` compiles for every destructor.
+destructor Watcher { watch_close(this); }

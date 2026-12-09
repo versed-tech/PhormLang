@@ -1,0 +1,34 @@
+// os_random_bytes (os_random): bytes from the operating system's secure generator. The right count,
+// none asked for gives none, two draws differ, and a large draw (several of the generator's
+// calls' worth on Linux) uses every byte value.
+import string;
+import array;
+import result;
+import os_random;
+import testkit;
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    Result<string, u8[]> a = os_random_bytes(32);
+    Result<string, u8[]> b = os_random_bytes(32);
+    fails += ok("32 bytes asked, 32 given, twice", a.tag == Result<string, u8[]>::ok && b.tag == Result<string, u8[]>::ok &&
+        len(a.ok) == 32 && len(b.ok) == 32);
+    bool same = true;
+    for 0..32 : i { if (a.ok[i] != b.ok[i]) { same = false; } }
+    fails += ok("two draws differ", !same);
+    Result<string, u8[]> none = os_random_bytes(0);
+    fails += ok("none asked, none given", none.tag == Result<string, u8[]>::ok && len(none.ok) == 0);
+    Result<string, u8[]> big = os_random_bytes(100000);
+    bool[] seen;
+    resize(seen, 256);
+    int distinct = 0;
+    if (big.tag == Result<string, u8[]>::ok && len(big.ok) == 100000) {
+        for 0..100000 : i {
+            const size_t v = big.ok[i];
+            if (!seen[v]) { seen[v] = true; ++distinct; }
+        }
+    }
+    fails += eq_i("100000 bytes use all 256 values", distinct, 256);
+    return fails;
+}

@@ -1,0 +1,1247 @@
+// ============================================================================
+// Tests for the Belady spiller.
+// ============================================================================
+//
+// `BeladySpiller` walks blocks in RPO maintaining a
+// register-set W; on pressure overflow evicts the value with the
+// largest next-use distance, emitting SPILL/RELOAD.
+//
+// What we check:
+//   1. Low-pressure code: budget k large enough → no spills emitted.
+//   2. Forced pressure: budget k=2 on code with > 2 live virtuals →
+//      spills happen.
+//   3. Eviction policy: when we must evict, the chosen victim is the
+//      one with the largest next-use distance (not the smallest).
+//   4. Spill round-trips: every RELOADed vreg was previously SPILLed
+//      at least once (we don't reload from a slot that was never written).
+//   5. Side-effects of running the transform are observable via
+//      numSpills() / numReloads() / maxSlotUsed().
+//
+// The transform operates on PRE-pipeline IR.
+
+#include <inphorm/x64_regs.h>
+
+#include <transphorm/frame_slot.h>
+#include <transphorm/ir_access.h>
+#include <transphorm/op_registry.h>
+#include <transphorm/phorm_runtime.h>
+
+#include <transphorm/cfg/analyses/next_use_distance.h>
+#include <transphorm/cfg/analyses/ssa_liveness.h>
+#include <transphorm/cfg/analysis.h>
+#include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/cfg_access.h>
+#include <transphorm/cfg/transforms/belady_spill.h>
+#include <transphorm/cfg/transforms/prune_dead_phis.h>
+#include <transphorm/cfg/transforms/slot_color.h>
+#include <transphorm/cfg/transforms/spill_in_place.h>
+
+#include <conphorm/catch.hpp>
+#include <conphorm/tools.h>
+
+#include <algorithm>
+#include <set>
+#include <string>
+#include <unordered_map>
+
+// Build CFG, run SSA construction + dead-phi pruning, return CFG ready
+// for spilling — mirrors the production pre-Belady pipeline (SSA
+// construction → ... → PruneDeadPhis → BeladySpiller). Without pruning,
+// cyclic dead phis make SsaLivenessAnalysis over-count (the dead names
+// "use" each other), so the spiller can't reduce phantom pressure.
+static std::unique_ptr<CFG> pruneDeadPhis(Runtime& rt, std::unique_ptr<CFG> cfg) {
+    if (!cfg) return nullptr;
+    AnalysisManager am(rt.callables);
+    PruneDeadPhis prune;
+    prune.run(*cfg, am);
+    return cfg;
+}
+
+static std::unique_ptr<CFG> buildPrunedSsaCfg(Runtime& rt, const char* source) {
+    return pruneDeadPhis(rt, buildSsaCfg(rt, source));
+}
+
+
+// Count SPILL and RELOAD instructions across a CFG.
+struct SpillReloadCount {
+    size_t spills = 0;
+    size_t reloads = 0;
+};
+
+// "spills=N reloads=M", for a failing check's INFO.
+static std::string spillCounts(const BeladySpiller& spiller) {
+    return "spills=" + std::to_string(spiller.numSpills()) +
+           " reloads=" + std::to_string(spiller.numReloads());
+}
+
+static SpillReloadCount countSpillReloads(const CFG& cfg) {
+    SpillReloadCount c;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable) continue;
+        for (auto& instr : blk->irBlock->instructions) {
+            if (instr.op == OpRegistry::SPILL) ++c.spills;
+            else if (instr.op == OpRegistry::RELOAD) ++c.reloads;
+        }
+    }
+    return c;
+}
+
+// A scalar double whose only use is a call argument holds a register
+// below 16, as the colourer and this spiller read it. At allocation a call's xmmArgMask is
+// still 0 (RegRewrite and CC lowering set it), so the argument is read by its own class. Under
+// SysV, where an argument is passed in its register with no marshal copy, string.to_precision's
+// double parameter took xmm16 and its spill around the calls was a MOVSD with no EVEX form.
+TEST_CASE("vecValuesBelow16: a call's scalar argument counts before its xmmArgMask is set",
+          "[ssa][belady][evex]") {
+    Runtime rt;
+    auto fn = intFunction(rt, "scalar_arg", {});
+    const VReg x = fn->mintXmm(8);
+    const VReg wide = fn->mintVector(32);
+    const VReg g = fn->mintGpr(8, false);
+    Instruction call;
+    call.op = OpRegistry::CALL;
+    call.callArgs = {g, x, wide};
+    call.xmmArgMask = 0;
+    VRegList below16;
+    InstrAccess::vecValuesBelow16(call, *fn, below16);
+    CHECK(std::find(below16.begin(), below16.end(), x) != below16.end());
+    CHECK(std::find(below16.begin(), below16.end(), g) == below16.end());      // a GPR
+    CHECK(std::find(below16.begin(), below16.end(), wide) == below16.end());   // a ymm may use 16..31
+}
+
+// ============================================================================
+// 1. Low-pressure: large budget → no spills
+// ============================================================================
+
+TEST_CASE("BeladySpill: high budget produces no spills",
+          "[ssa][belady]") {
+    Runtime rt;
+    auto cfg = buildPrunedSsaCfg(rt, kStraightLineMain);
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k=*/14);
+    bool changed = spiller.run(*cfg, am);
+
+    CHECK(spiller.numSpills() == 0);
+    CHECK(spiller.numReloads() == 0);
+    CHECK(spiller.maxSlotUsed() == -1);
+    CHECK_FALSE(changed);
+
+    auto c = countSpillReloads(*cfg);
+    CHECK(c.spills == 0);
+    CHECK(c.reloads == 0);
+}
+
+// ============================================================================
+// 2. Forced pressure: tiny k → spills emitted
+// ============================================================================
+
+TEST_CASE("BeladySpill: tiny budget forces spills on a wide use chain",
+          "[ssa][belady]") {
+    Runtime rt;
+    // Many virtuals live across each addition. With k=1 the spiller
+    // must repeatedly spill and reload. The values derive from `argc`
+    // (a parameter) so they are NOT rematerializable — a pure-constant
+    // chain would be recomputed at use, not spilled (see the dedicated
+    // remat test below).
+    auto cfg = buildPrunedSsaCfg(rt, sumOfLocalsMain(5, true).c_str());
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k=*/1);
+    bool changed = spiller.run(*cfg, am);
+
+    INFO("k=1 should force spilling on this long live chain "
+         "but the spiller produced 0 spills");
+    CHECK(spiller.numSpills() > 0);
+    CHECK(spiller.numReloads() > 0);
+    CHECK(changed);
+
+    auto c = countSpillReloads(*cfg);
+    // Entry-live-in spills (argc here) are DEFERRED to
+    // cc_lowering and don't appear as SPILL ops in the IR. They're
+    // still counted in `numSpills()` (a spill decision was made).
+    CHECK(c.spills + spiller.numEntryLiveInDeferred() == spiller.numSpills());
+    CHECK(c.reloads == spiller.numReloads());
+}
+
+// ============================================================================
+// 2b. Rematerialization: a value whose def is a constant chain is RECOMPUTED
+//     at each use under pressure, not spilled — so it emits NO SPILL/RELOAD
+//     and consumes NO stack slot, while the recompute count is positive.
+//     (remat.h; LLVM InlineSpiller; Briggs/Cooper/Torczon PLDI'92.)
+// ============================================================================
+
+TEST_CASE("BeladySpill: constants rematerialize instead of spilling",
+          "[ssa][belady][remat]") {
+    Runtime rt;
+    // Identical shape to the tiny-budget spill test above, but with pure
+    // CONSTANT initializers. A non-rematerializable chain spills under k=1;
+    // these recompute at each use instead.
+    auto cfg = buildPrunedSsaCfg(rt, sumOfLocalsMain(5, false).c_str());
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k=*/1);
+    spiller.run(*cfg, am);
+
+    INFO("constants under k=1 should rematerialize: spills="
+         << spiller.numSpills() << " reloads=" << spiller.numReloads()
+         << " remats=" << spiller.numRemats());
+    CHECK(spiller.numRemats() > 0);
+    CHECK(spiller.numSpills() == 0);
+    CHECK(spiller.numReloads() == 0);
+    CHECK(spiller.maxSlotUsed() == -1);  // no stack slot allocated
+}
+
+// ============================================================================
+// 3. Spill / reload round-trip: every reload reads from a slot that
+//    was previously spilled.
+// ============================================================================
+
+TEST_CASE("BeladySpill: every RELOAD has a prior SPILL of the same slot",
+          "[ssa][belady]") {
+    Runtime rt;
+    // argc-derived (non-rematerializable) so the values actually spill;
+    // pure constants would be recomputed at use and emit no SPILL/RELOAD.
+    auto cfg = buildPrunedSsaCfg(rt, sumOfLocalsMain(4, true).c_str());
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k=*/1);
+    spiller.run(*cfg, am);
+
+    // For each reachable block in linear order, walk instructions and
+    // track which slots have been written. Every RELOAD's slot must
+    // have been written by an earlier SPILL on some path. (This isn't
+    // a strict path-sensitive check — we approximate with whole-CFG
+    // ordering, which is enough for non-loop CFGs. The simple test
+    // sources here are straight-line so this approximation is exact.)
+    //
+    // Entry-live-in spills (argc here) have NO SPILL op in the
+    // IR — cc_lowering emits the slot store directly from the incoming
+    // paramReg. For the dominance check, those slots are written at
+    // the top of entry, so we pre-seed `writtenSlots` with anything
+    // belady_spill deferred to cc_lowering. Look up the slot via
+    // Function::spilledParamSlots (which the rename callback populated
+    // for every deferred param), and decode its index.
+    std::set<int32_t> writtenSlots;
+    for (const auto& [vreg, fsId] : cfg->function->spilledParamSlots) {
+        (void)vreg;
+        if (frameSlotKind(fsId) == FrameSlotKind::Spill) {
+            writtenSlots.insert(static_cast<int32_t>(frameSlotIndex(fsId)));
+        }
+    }
+    for (auto& blk : cfg->blocks) {
+        if (!blk->reachable) continue;
+        for (const auto& instr : blk->irBlock->instructions) {
+            if (instr.op == OpRegistry::SPILL) {
+                writtenSlots.insert(instr.spillSlot());
+            } else if (instr.op == OpRegistry::RELOAD) {
+                INFO("RELOAD slot " << instr.spillSlot()
+                     << " has no prior SPILL");
+                CHECK(writtenSlots.count(instr.spillSlot()) > 0);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. Eviction prefers farthest-next-use
+//
+//    With k=2 and a use-chain like:
+//      v1 = ...; v2 = ...; v3 = ...
+//      use(v1)            // <-- v3 has farthest next-use here
+//      use(v3)
+//      use(v2)
+//    when v3 is defined and pressure spikes, the eviction victim
+//    should be v3 (because at that point v3 is used last). We can't
+//    easily inspect WHICH vreg got evicted from a Phorm-source
+//    fixture, but we can pin a structural property: the spiller
+//    doesn't spam excessive reloads beyond the optimal lower bound.
+//
+//    Optimal Belady on a perfectly-formed pressure curve produces
+//    one reload per "deferred" value's first use. We check: total
+//    spills ≤ totalreloads (every spill must be paired with at least
+//    one reload, otherwise the spill was wasted), and reloads ≥ spills
+//    (every spilled value gets read back at least once or the spill
+//    was dead).
+// ============================================================================
+
+TEST_CASE("BeladySpill: spill / reload counts are balanced",
+          "[ssa][belady]") {
+    Runtime rt;
+    // argc-derived (non-rematerializable) so the values actually spill.
+    auto cfg = buildPrunedSsaCfg(rt, sumOfLocalsMain(6, true).c_str());
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k=*/2);
+    spiller.run(*cfg, am);
+
+    INFO(spillCounts(spiller));
+    CHECK(spiller.numSpills() > 0);
+    CHECK(spiller.numReloads() > 0);
+    // reloads >= spills: every spill should be read back at least once,
+    // or it was a waste (spilled value died before any subsequent use).
+    // The Belady transform may emit dead spills in edge cases (e.g. if
+    // a value becomes dead immediately after being spilled), but for a
+    // straight-line use chain with all values eventually consumed,
+    // we expect the relation to hold.
+    CHECK(spiller.numReloads() >= spiller.numSpills());
+}
+
+// ============================================================================
+// Per-class spilling: GPR and XMM tracked independently.
+//
+// We construct a function that mixes int and float operations so the
+// IR has both GPR virtuals (int temps) and XMM virtuals (float temps).
+// With a tiny GPR budget but generous XMM budget, only GPR-class
+// spills should fire — and vice versa.
+// ============================================================================
+
+TEST_CASE("BeladySpill: per-class budgets are independent",
+          "[ssa][belady][per-class]") {
+    Runtime rt;
+    // argc-derived ints and floats (non-rematerializable) so both classes
+    // actually spill under a tight budget; pure constants would be
+    // recomputed at use and emit no SPILL/RELOAD in either class.
+    static const char* const kMixedClassMain = R"(
+        function main(int argc, char** argv) -> int {
+            int a = argc + 1;
+            int b = argc + 2;
+            int c = argc + 3;
+            int d = argc + 4;
+            double fa = double(argc) + 1.5;
+            double fb = double(argc) + 2.5;
+            double fc = double(argc) + 3.5;
+            double fd = double(argc) + 4.5;
+            double fr = fa + fb + fc + fd;
+            return a + b + c + d + int(fr);
+        }
+    )";
+    auto cfg = buildPrunedSsaCfg(rt, kMixedClassMain);
+    REQUIRE(cfg);
+
+    // Tiny GPR budget, generous XMM: only GPR spills should fire.
+    {
+        AnalysisManager am(rt.callables);
+        BeladySpiller spiller(/*k_gpr=*/1, /*k_xmm=*/14, x64::kNumMaskColors);
+        spiller.run(*cfg, am);
+        INFO("k_gpr=1 k_xmm=14: gpr_spills=" << spiller.numSpillsGpr()
+             << " xmm_spills=" << spiller.numSpillsXmm()
+             << " gpr_reloads=" << spiller.numReloadsGpr()
+             << " xmm_reloads=" << spiller.numReloadsXmm());
+        // Tight GPR → at least one GPR spill.
+        CHECK(spiller.numSpillsGpr() > 0);
+        // Loose XMM → no XMM spills.
+        CHECK(spiller.numSpillsXmm() == 0);
+        CHECK(spiller.numReloadsXmm() == 0);
+    }
+
+    // Rebuild on a fresh Runtime -- the spiller mutates the CFG in-place.
+    Runtime rt2;
+    auto cfg2 = buildPrunedSsaCfg(rt2, kMixedClassMain);
+    REQUIRE(cfg2);
+
+    // Generous GPR, tiny XMM: only XMM spills should fire (if the
+    // front-end actually emits XMM virtuals; if not, this is vacuous).
+    {
+        AnalysisManager am(rt2.callables);
+        BeladySpiller spiller(/*k_gpr=*/14, /*k_xmm=*/1, x64::kNumMaskColors);
+        spiller.run(*cfg2, am);
+        INFO("k_gpr=14 k_xmm=1: gpr_spills=" << spiller.numSpillsGpr()
+             << " xmm_spills=" << spiller.numSpillsXmm());
+        // GPR loose → no GPR spills.
+        CHECK(spiller.numSpillsGpr() == 0);
+        CHECK(spiller.numReloadsGpr() == 0);
+    }
+}
+
+// ============================================================================
+// 6. Loop pressure: BeladySpiller's nextUseIn-ordered Wstart trimming
+//    naturally prefers keeping loop-internal values over post-loop
+//    transit-through values (they have smaller nextUse at the loop
+//    header). Verify the spiller terminates and emits a finite number
+//    of spills on a loop CFG.
+// ============================================================================
+
+TEST_CASE("BeladySpill: loop CFG terminates with finite spills",
+          "[ssa][belady]") {
+    Runtime rt;
+    auto cfg = buildPrunedSsaCfg(rt, kSumLoopMain);
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k=*/2);
+    spiller.run(*cfg, am);
+
+    // Termination + finite spills are the property we check. The exact
+    // count is implementation-defined; we just want a sanity bound.
+    INFO(spillCounts(spiller));
+    CHECK(spiller.numSpills() < 1000);
+    CHECK(spiller.numReloads() < 1000);
+}
+
+// ============================================================================
+// Post-spill k-feasibility -- the spiller's own pressure tracking must
+// NEVER exceed the per-class budget during its walk. (Post-spill IR isn't
+// strict SSA, so re-running SsaLivenessAnalysis over-counts. The spiller's
+// `maxPressureGpr/Xmm` records the actual register-resident pressure,
+// which is the real invariant chordal coloring needs.)
+// ============================================================================
+
+TEST_CASE("BeladySpill: max pressure stays within budget",
+          "[ssa][belady][k-feasible]") {
+    Runtime rt;
+    auto cfg = buildPrunedSsaCfg(rt, sumOfLocalsMain(6, false).c_str());
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k_gpr=*/2, /*k_xmm=*/14, x64::kNumMaskColors);
+    spiller.run(*cfg, am);
+
+    INFO("maxPressureGpr=" << spiller.maxPressureGpr()
+         << " maxPressureXmm=" << spiller.maxPressureXmm());
+    CHECK(spiller.maxPressureGpr() <= 2);
+    CHECK(spiller.maxPressureXmm() <= 14);
+}
+
+// Tighter budget: spiller's invariant must STILL hold.
+TEST_CASE("BeladySpill: tight budget — pressure invariant holds",
+          "[ssa][belady][k-feasible]") {
+    Runtime rt;
+    auto cfg = buildPrunedSsaCfg(rt, sumOfLocalsMain(4, false).c_str());
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k_gpr=*/1, /*k_xmm=*/14, x64::kNumMaskColors);
+    spiller.run(*cfg, am);
+
+    INFO("maxPressureGpr=" << spiller.maxPressureGpr()
+         << " maxPressureXmm=" << spiller.maxPressureXmm());
+    CHECK(spiller.maxPressureGpr() <= 1);
+    CHECK(spiller.maxPressureXmm() <= 14);
+}
+
+// ============================================================================
+// Pressure microkernels (linalg-shaped, FP accumulators).
+//
+// Build a function with `n_acc` independently-updated FP accumulators
+// kept live across a 0..n loop. Mirrors test_pressure_bench.cpp's
+// helper but runs through the SSA path (generateTestIR -> SSA ->
+// BeladySpiller) instead of the legacy linear-scan pipeline.
+// (XMM has 14 usable registers -- XMM0..XMM13 with XMM14/XMM15 reserved
+// as scratch.)
+// ============================================================================
+
+// Build CFG for the `pressure` function specifically, run SSA, return
+// the harness-ready CFG. We target `pressure` (not main) because main
+// is a thin wrapper.
+static std::unique_ptr<CFG> buildPressureCfg(Runtime& rt, int n_acc) {
+    auto src = pressureKernelSource(n_acc);
+    return pruneDeadPhis(rt, constructSsa(rt, buildCFGForFunction(rt, src.c_str(), "pressure")));
+}
+
+// Run BeladySpiller on `n_acc` pressure CFG with budgets (k_gpr,
+// k_xmm) and return total XMM-class spill count.
+struct BeladyRunCounts {
+    uint32_t spillsGpr = 0;
+    uint32_t spillsXmm = 0;
+    uint32_t reloadsGpr = 0;
+    uint32_t reloadsXmm = 0;
+    uint32_t maxPressureGpr = 0;
+    uint32_t maxPressureXmm = 0;
+};
+
+static BeladyRunCounts runPressure(Runtime& rt, int n_acc,
+                           uint32_t k_gpr, uint32_t k_xmm) {
+    BeladyRunCounts r;
+    auto cfg = buildPressureCfg(rt, n_acc);
+    if (!cfg) return r;
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(k_gpr, k_xmm, x64::kNumMaskColors);
+    spiller.run(*cfg, am);
+    r.spillsGpr = spiller.numSpillsGpr();
+    r.spillsXmm = spiller.numSpillsXmm();
+    r.reloadsGpr = spiller.numReloadsGpr();
+    r.reloadsXmm = spiller.numReloadsXmm();
+    r.maxPressureGpr = spiller.maxPressureGpr();
+    r.maxPressureXmm = spiller.maxPressureXmm();
+    return r;
+}
+
+// The invariant: regardless of accumulator count, the spiller must
+// produce IR whose register-resident pressure stays within the budget.
+// Specific spill counts need the full pipeline (CC-lowering AFTER
+// allocation), and even then they're sensitive to front-end choices
+// like literal materialization that turn each FP constant into its own
+// virtual. The tests here verify the spiller's correctness invariant
+// on increasingly stressful inputs.
+
+TEST_CASE("BeladySpill: 4-acc microkernel — pressure within budget",
+          "[ssa][belady][microkernel]") {
+    Runtime rt;
+    auto r = runPressure(rt, /*n_acc=*/4, /*k_gpr=*/14, /*k_xmm=*/14);
+    INFO("4acc: gpr_spills=" << r.spillsGpr
+         << " xmm_spills=" << r.spillsXmm
+         << " maxPressureXmm=" << r.maxPressureXmm);
+    CHECK(r.maxPressureGpr <= 14);
+    CHECK(r.maxPressureXmm <= 14);
+}
+
+TEST_CASE("BeladySpill: 8-acc microkernel — pressure within budget",
+          "[ssa][belady][microkernel]") {
+    Runtime rt;
+    auto r = runPressure(rt, /*n_acc=*/8, /*k_gpr=*/14, /*k_xmm=*/14);
+    INFO("8acc: gpr_spills=" << r.spillsGpr
+         << " xmm_spills=" << r.spillsXmm
+         << " maxPressureXmm=" << r.maxPressureXmm);
+    CHECK(r.maxPressureGpr <= 14);
+    CHECK(r.maxPressureXmm <= 14);
+}
+
+TEST_CASE("BeladySpill: 12-acc microkernel — pressure within budget",
+          "[ssa][belady][microkernel]") {
+    Runtime rt;
+    auto r = runPressure(rt, /*n_acc=*/12, /*k_gpr=*/14, /*k_xmm=*/14);
+    INFO("12acc: gpr_spills=" << r.spillsGpr
+         << " xmm_spills=" << r.spillsXmm
+         << " maxPressureXmm=" << r.maxPressureXmm);
+    CHECK(r.maxPressureGpr <= 14);
+    CHECK(r.maxPressureXmm <= 14);
+}
+
+TEST_CASE("BeladySpill: 16-acc microkernel — pressure within budget",
+          "[ssa][belady][microkernel]") {
+    Runtime rt;
+    auto r = runPressure(rt, /*n_acc=*/16, /*k_gpr=*/14, /*k_xmm=*/14);
+    INFO("16acc: gpr_spills=" << r.spillsGpr
+         << " xmm_spills=" << r.spillsXmm
+         << " xmm_reloads=" << r.reloadsXmm
+         << " maxPressureXmm=" << r.maxPressureXmm);
+    CHECK(r.maxPressureGpr <= 14);
+    CHECK(r.maxPressureXmm <= 14);
+    // At least one spill expected at this density — verifies the
+    // spiller engages, doesn't silently over-pressurize.
+    CHECK(r.spillsXmm > 0);
+}
+
+// 32-acc: TypeChecker::checkExpr recurses through the left-deep
+// `a0 + a1 + ... + a31` AST. The conphorm linker is configured with
+// a 16 MiB stack reserve (StackReserveSize in conphorm.vcxproj) so
+// the deep recursion + ASan's per-frame instrumentation fits.
+
+TEST_CASE("BeladySpill: 32-acc microkernel — pressure within budget",
+          "[ssa][belady][microkernel]") {
+    Runtime rt;
+    auto r = runPressure(rt, /*n_acc=*/32, /*k_gpr=*/14, /*k_xmm=*/14);
+    INFO("32acc: gpr_spills=" << r.spillsGpr
+         << " xmm_spills=" << r.spillsXmm
+         << " maxPressureXmm=" << r.maxPressureXmm);
+    CHECK(r.maxPressureGpr <= 14);
+    CHECK(r.maxPressureXmm <= 14);
+    CHECK(r.spillsXmm > 0);
+}
+
+// ============================================================================
+// 5. maxSlotUsed reflects the number of distinct vregs that got spilled.
+// ============================================================================
+
+TEST_CASE("BeladySpill: maxSlotUsed grows with distinct spilled vregs",
+          "[ssa][belady]") {
+    Runtime rt;
+    auto cfg = buildPrunedSsaCfg(rt, sumOfLocalsMain(4, false).c_str());
+    REQUIRE(cfg);
+
+    AnalysisManager am(rt.callables);
+    BeladySpiller spiller(/*k=*/1);
+    spiller.run(*cfg, am);
+
+    if (spiller.numSpills() > 0) {
+        // At least one slot got assigned.
+        CHECK(spiller.maxSlotUsed() >= 0);
+        // Slot IDs are consecutive starting from 0; max ≤ numSpills - 1
+        // since each spill of a NEW vreg gets a fresh slot, but a
+        // re-spill of the same vreg reuses its slot.
+        CHECK(static_cast<uint32_t>(spiller.maxSlotUsed()) + 1
+              <= spiller.numSpills() + spiller.numReloads());
+    }
+}
+
+// ============================================================================
+// In-place SSA spill primitive (spillVregInPlace)
+// ============================================================================
+//
+// The convergence lever of the iterated spill/recolor net:
+// split ONE vreg's live range to memory in place -- STORE after its
+// def, a fresh RELOAD before each use -- so its register-pressure
+// contribution collapses to ~1. Strict SSA preserved (v: one def;
+// each reload temp: single-def/single-use). Scope: non-phi uses;
+// a phi-operand vreg is rejected (caller picks another victim).
+
+// Per-vreg def/use census over non-PHI instructions, plus the set of
+// vregs that appear as a phi operand (edge values).
+struct VRegCensus {
+    std::unordered_map<VReg, int> defs;
+    std::unordered_map<VReg, int> uses;
+    std::set<VReg> phiOperands;
+};
+
+VRegCensus censusVRegs(const CFG& cfg) {
+    VRegCensus c;
+    std::vector<VReg> u;
+    for (auto& blk : cfg.blocks) {
+        if (!blk->reachable) continue;
+        for (auto& in : blk->irBlock->instructions) {
+            if (in.op == OpRegistry::PHI) {
+                for (VReg a : in.callArgs)
+                    if (x64::isVirtualReg(a)) c.phiOperands.insert(a);
+                continue;
+            }
+            VReg d = InstrAccess::getDef(in);
+            if (x64::isVirtualReg(d)) c.defs[d]++;
+            u.clear();
+            InstrAccess::getUses(in, u);
+            for (VReg x : u)
+                if (x64::isVirtualReg(x)) c.uses[x]++;
+        }
+    }
+    return c;
+}
+
+TEST_CASE("SpillInPlace: STORE-after-def + RELOAD-at-each-use, "
+          "strict SSA preserved", "[ssa][spill]") {
+    Runtime rt;
+    auto cfg = buildPrunedSsaCfg(rt, R"(
+        function main() -> int {
+            int a = 7;
+            int b = a + 1;
+            int c = a + 2;
+            int d = a + 3;
+            return b + c + d;
+        }
+    )");
+    REQUIRE(cfg);
+
+    // Pick `a`: a virtual vreg with exactly one def, ≥3 non-phi uses,
+    // never a phi operand (straight-line code ⇒ no phis anyway).
+    VRegCensus pre = censusVRegs(*cfg);
+    VReg v = NO_REG;
+    int vUses = 0;
+    for (auto& [reg, dc] : pre.defs) {
+        if (dc != 1) continue;
+        if (pre.phiOperands.count(reg)) continue;
+        auto it = pre.uses.find(reg);
+        if (it != pre.uses.end() && it->second >= 3) {
+            v = reg;
+            vUses = it->second;
+            break;
+        }
+    }
+    REQUIRE(v != NO_REG);
+    REQUIRE(vUses == 3);
+
+    const uint32_t maxBefore = computeMaxVReg(*cfg);
+    VRegMinter minter(*cfg);
+    uint32_t numReloads = 0;
+    bool ok = spillVregInPlace(*cfg, v,/*slot=*/0, minter, numReloads);
+
+    REQUIRE(ok);
+    CHECK(numReloads == 3);  // one reload per using instruction
+
+    // Exactly one SPILL of v (its store-after-def), three RELOADs from
+    // the same slot; v is now read ONLY by that SPILL.
+    int spillOfV = 0, reloads = 0, otherReadsOfV = 0;
+    std::set<VReg> reloadDsts;
+    std::vector<VReg> uu;
+    for (auto& blk : cfg->blocks) {
+        if (!blk->reachable) continue;
+        for (auto& in : blk->irBlock->instructions) {
+            if (in.op == OpRegistry::SPILL) {
+                CHECK(in.spillSlot() == 0);
+                if (in.rs1 == v) ++spillOfV;
+                continue;
+            }
+            if (in.op == OpRegistry::RELOAD) {
+                CHECK(in.spillSlot() == 0);
+                ++reloads;
+                reloadDsts.insert(in.rd);
+                continue;
+            }
+            uu.clear();
+            InstrAccess::getUses(in, uu);
+            for (VReg x : uu)
+                if (x == v) ++otherReadsOfV;
+        }
+    }
+    CHECK(spillOfV == 1);
+    CHECK(reloads == 3);
+    CHECK(otherReadsOfV == 0);                 // v escaped to memory
+    CHECK(reloadDsts.size() == 3);             // each reload a fresh temp
+    for (VReg t : reloadDsts) {
+        // `>=`, not `>`: computeMaxVReg returns max+1, i.e. the first FREE id, so
+        // `maxBefore` itself is fresh: VRegMinter seeds from firstFreshVReg and hands
+        // that name out.
+        CHECK(t.num() >= maxBefore);                // freshly minted
+    }
+    // v keeps its single original def (strict SSA): exactly one
+    // non-RELOAD instruction still defines v.
+    VRegCensus post = censusVRegs(*cfg);
+    CHECK(post.defs[v] == 1);
+}
+
+// A join whose phi takes one constant per arm.
+static const char* const kPhiJoinMain = R"(
+        function main() -> int {
+            int n = 5;
+            int x = 0;
+            if (n > 2) { x = 10; } else { x = 20; }
+            return x + 1;
+        }
+    )";
+
+TEST_CASE("SpillInPlace: spills a phi-operand vreg at the "
+          "predecessor edge (S23.1b)", "[ssa][spill]") {
+    Runtime rt;
+    auto cfg = buildPrunedSsaCfg(rt, kPhiJoinMain);
+    REQUIRE(cfg);
+
+    VRegCensus pre = censusVRegs(*cfg);
+    REQUIRE(!pre.phiOperands.empty());     // the join produced a phi
+    // Pick a phi operand that is NOT itself a phi result (phi operands
+    // are spillable; phi-result vregs are rejected -- next test).
+    VReg phiOp = NO_REG;
+    for (VReg cand : pre.phiOperands) {
+        bool isPhiResult = false;
+        for (auto& blk : cfg->blocks) {
+            if (!blk->reachable) continue;
+            for (auto& in : blk->irBlock->instructions)
+                if (in.op == OpRegistry::PHI && in.rd == cand)
+                    isPhiResult = true;
+        }
+        if (!isPhiResult) { phiOp = cand; break; }
+    }
+    REQUIRE(phiOp != NO_REG);
+
+    const uint32_t maxBefore = computeMaxVReg(*cfg);
+    VRegMinter minter(*cfg);
+    uint32_t numReloads = 0;
+    bool ok = spillVregInPlace(*cfg, phiOp,/*slot=*/0, minter,
+                               numReloads);
+
+    REQUIRE(ok);                            // phi operand IS spillable
+    CHECK(numReloads >= 1);                 // ≥1 edge reload inserted
+
+    // The phi callArg that was `phiOp` is now a fresh edge temp; the
+    // operand no longer appears as ANY phi argument.
+    int phiOpStillArg = 0, reloadsToFresh = 0;
+    bool defStillSpilled = false;
+    for (auto& blk : cfg->blocks) {
+        if (!blk->reachable) continue;
+        for (auto& in : blk->irBlock->instructions) {
+            if (in.op == OpRegistry::PHI) {
+                for (VReg a : in.callArgs)
+                    if (a == phiOp) ++phiOpStillArg;
+            } else if (in.op == OpRegistry::RELOAD) {
+                CHECK(in.spillSlot() == 0);
+                // `>=`: maxBefore is computeMaxVReg's max+1, the first FREE id --
+                // see the note at the sibling check above.
+                if (in.rd.num() >= maxBefore) ++reloadsToFresh;
+            } else if (in.op == OpRegistry::SPILL && in.rs1 == phiOp) {
+                defStillSpilled = true;     // store-after-def emitted
+            }
+        }
+    }
+    CHECK(phiOpStillArg == 0);              // rewritten off the phi
+    CHECK(reloadsToFresh >= 1);
+    CHECK(defStillSpilled);
+}
+
+TEST_CASE("SpillInPlace: rejects a phi-RESULT vreg "
+          "(SpilledPhiLower's domain)", "[ssa][spill]") {
+    Runtime rt;
+    auto cfg = buildPrunedSsaCfg(rt, kPhiJoinMain);
+    REQUIRE(cfg);
+
+    // A vreg defined by a PHI = a (potentially) spilled phi -- out of
+    // scope here (SpilledPhiLower owns it).
+    VReg phiResult = NO_REG;
+    for (auto& blk : cfg->blocks) {
+        if (!blk->reachable) continue;
+        for (auto& in : blk->irBlock->instructions)
+            if (in.op == OpRegistry::PHI && x64::isVirtualReg(in.rd)) {
+                phiResult = in.rd;
+                break;
+            }
+        if (phiResult != NO_REG) break;
+    }
+    REQUIRE(phiResult != NO_REG);
+
+    size_t instrsBefore = 0;
+    for (auto& blk : cfg->blocks)
+        if (blk->reachable)
+            instrsBefore += blk->irBlock->instructions.size();
+
+    VRegMinter minter(*cfg);
+    uint32_t numReloads = 99;
+    bool ok = spillVregInPlace(*cfg, phiResult, /*slot=*/0, minter,
+                               numReloads);
+
+    CHECK_FALSE(ok);                        // phi-result ⇒ rejected
+    CHECK(numReloads == 0);
+
+    size_t instrsAfter = 0;
+    for (auto& blk : cfg->blocks)
+        if (blk->reachable)
+            instrsAfter += blk->irBlock->instructions.size();
+    CHECK(instrsAfter == instrsBefore);     // NO mutation
+}
+
+// ---------------------------------------------------------------------------
+// Two induction variables must not land in one spill slot
+// ---------------------------------------------------------------------------
+//
+// PhiSlotClass gives a phi and its sources ONE slot, which is sound only while
+// every value sharing that slot is pairwise non-interfering. It is a
+// union-find, so admitting a source merges two whole CLASSES: a check that
+// compares only the two values NAMED at that union lets whatever else is
+// already in either class ride along unexamined, and sharing is not transitive.
+// Two independent induction variables in one loop can reach the same class
+// exactly that way and be handed one slot, so the loop advances it by BOTH
+// strides and every element after the first is addressed wrongly.
+//
+// The shape: ONE loop indexing TWO arrays by the same variable, with enough
+// live values in the body to force spilling. `rows[i].found` reads false for
+// every i > 0, so a summary table prints its first row and silently drops the
+// rest -- exit code 0, no diagnostic. PHORM_VERIFY reports it as
+// reconstruct-wrong-reaching.
+TEST_CASE("BeladySpill: two induction variables do not share a spill slot",
+          "[belady][spill][regalloc][exec]") {
+    Strng source = R"(
+        import std;
+
+        struct Measure { size_t instrs; size_t stack; string[] idiom; }
+
+        struct Row {
+            bool found;
+            Measure whole;
+            bool has_hot;
+            string tag;
+            Measure hot;
+        }
+
+        function build(size_t n) -> Row {
+            Row r;
+            r.found = true;
+            r.has_hot = true;
+            r.tag = `tag{n}`;
+            r.whole.instrs = n;
+            push(r.whole.idiom, string("mov"));
+            r.hot = r.whole;
+            return r;
+        }
+
+        function total(string[] labels, Row[] rows) -> size_t {
+            size_t sum = 0;
+            for 0..len(rows) : i {
+                if (!rows[i].found || !rows[i].has_hot) { continue; }
+                string warn;
+                if (rows[i].whole.stack > 0 && rows[i].hot.stack == 0) {
+                    warn = string("x");
+                }
+                string a = `{rows[i].hot.instrs}`;
+                string b = `{rows[i].whole.instrs}`;
+                string c = `{rows[i].whole.stack}`;
+                string line = `{labels[i]} {a} {b} {c}   {rows[i].tag}{warn}`;
+                sum += len(line);
+            }
+            return sum;
+        }
+
+        function main() -> int {
+            string[] labels;
+            Row[] rows;
+            push(labels, string("aa"));    push(rows, build(1));
+            push(labels, string("bbb"));   push(rows, build(2));
+            push(labels, string("cccc"));  push(rows, build(3));
+            return int(total(labels, rows));
+        }
+    )";
+
+    auto result = Runtime().run(source, g_testOptLevel);
+    REQUIRE(result.has_value());
+    // Rows measure 15 + 16 + 17. The body is sized to actually SPILL: the
+    // several live interpolated strings are what put two address induction
+    // variables in slots at once, and a lighter loop does not reproduce. With
+    // the slot shared this reads 15 (first row only) at -O0 and 303 (garbage)
+    // at -O1/-O2, against 48 at every level, on both allocators and both
+    // engines.
+    CHECK(result.value() == 48);
+}
+
+// A SPILL whose slot is never reloaded is still a STORE, so slot coloring must
+// not give it the colour of a slot live across it. Co-liveness alone gives the
+// dead slot no edges; both take colour 0 and the dead store overwrites the live
+// value (a spilled pointer read back as 0xCC poison).
+TEST_CASE("SlotColor: a never-reloaded spill does not share a live slot",
+          "[regalloc][slotcolor]") {
+    Runtime rt;
+    auto cfg = buildCFGForMain(rt, "function main() -> int { return 0; }");
+    REQUIRE(cfg);
+    auto& ins = cfg->entry->irBlock->instructions;
+    ins.clear();
+    ins.push_back(Instr::spill(physGpr(x64::RBX), 10));   // live across
+    ins.push_back(Instr::spill(physGpr(x64::RDX), 11));   // never reloaded
+    ins.push_back(Instr::reload(physGpr(x64::RBX), 10));
+    ins.push_back(Instr::ret());
+    cfg->rebuildEdges();
+    AnalysisManager am(rt.callables);
+    colorSpillSlots(*cfg, am);
+    CHECK(ins[0].spillSlot() != ins[1].spillSlot());
+    CHECK(ins[0].spillSlot() == ins[2].spillSlot());
+}
+
+// The O0 pipeline over `source`'s function `fn` raises no PHORM_VERIFY violation; the
+// report is the failure's INFO.
+static void requireVerifiesAtO0(const char* source, const char* fn) {
+    Runtime rt;
+    auto cfg = buildCFGForFunction(rt, source, fn);
+    REQUIRE(cfg);
+    REQUIRE(cfg->function);
+    requirePipelineVerifies(rt, *cfg, OptLevel::O0);
+}
+
+// ttf's glyph flag decode, reduced. `push` inside the repeat loop is a hot callsite, so
+// push -> _grow -> _grow_uninit expand there and their realloc/memset calls spill `p`.
+// An address fold then reads `rep = src[p]` (after `++p`) as `src[p_old + 1]`, keeping the
+// loop phi `p_old` live into the repeat branch past `p_old + 1`'s def. If SpilledPhiLower
+// sinks the back-edge store of `p_old + 1` into the phi's slot up to that def -- before the
+// branch -- the branch reloads `p_old` and gets `p_old + 1`: the repeat count comes from
+// the wrong byte, and every rasterized glyph draws as empty stems.
+static const char* kHotPushGrowDecode = R"(
+    import std;
+
+    #noinline function decode(u8[] src, int numPts) -> u8[] {
+        u8[] flags;
+        size_t p = 0;
+        while (int(len(flags)) < numPts) {
+            u8 fl = src[p];
+            ++p;
+            push(flags, fl);
+            if ((fl & u8(0x08)) != u8(0)) {
+                u32 rep = u32(src[p]);
+                ++p;
+                for 0..rep : k {
+                    if (int(len(flags)) >= numPts) { break; }
+                    push(flags, fl);
+                }
+            }
+        }
+        return flags;
+    }
+
+    function main() -> int {
+        u8[] src;
+        push(src, u8(0x01));
+        push(src, u8(0x09)); push(src, u8(20));
+        push(src, u8(0x21));
+        push(src, u8(0x0B)); push(src, u8(30));
+        u8[] got = decode(src, 54);
+        int bad = 0;
+        for 0..len(got) : i {
+            u8 want = i == size_t(0) ? u8(0x01)
+                    : i <= size_t(21) ? u8(0x09)
+                    : i == size_t(22) ? u8(0x21) : u8(0x0B);
+            if (got[i] != want) { ++bad; }
+        }
+        return bad * 1000 + int(len(got));
+    }
+)";
+
+TEST_CASE("SpilledPhiLower: a sunk phi-slot store does not overwrite a value read off the edge",
+          "[regalloc][spill][exec][regression]") {
+    auto result = Runtime().run(kHotPushGrowDecode, g_testOptLevel);
+    REQUIRE(result.has_value());
+    // 54 flags, none wrong. The sunk store gives 31054 at -O0: 34 copies of 0x09 where 21 belong
+    // (the repeat count read from the 0x21 byte), then the stream out of step.
+    CHECK(result.value() == 54);
+}
+
+// The same shape under PHORM_VERIFY, which says WHERE rather than only that the answer is
+// wrong: `spill-slot-value` asks every RELOAD whether its slot is guaranteed to hold the
+// value it names. No other check notices: the slot-overlap check compares abstract slots
+// and this is one slot shared by a phi-congruence class, and the reconstruction-equivalence
+// check takes a reload's value on trust. -O0 because that is
+// where the fold and the hot expansions line up to reproduce it.
+TEST_CASE("SpilledPhiLower: PHORM_VERIFY finds no reload of an overwritten spill slot",
+          "[regalloc][spill][verify][regression]") {
+    if (g_testOptLevel != OptLevel::O0) return;
+    requireVerifiesAtO0(kHotPushGrowDecode, "decode");
+}
+
+// The UI kit's doc.ensure_measured, reduced: the same shape and the same finding. Jump
+// threading turns `oneBlock`'s && chain into two spilled phis sharing one slot -- one per
+// arm of the `if` that tests it -- and one threaded block reaches them along two exits: v1
+// through `or.scrhs` (both of its out-edges) and v2 straight to the second phi. Sinking both
+// stores to their defs in that block, v2's after v1's, makes the path through `or.scrhs`
+// arrive holding v2: each sink judged alone misses the other, as a sunk store is invisible to
+// the liveness the other's check reads. Here v1 and v2 are both `false`, which is why the
+// program still computes the right value; the verifier sees the slot hold the wrong name.
+static const char* kThreadedSpilledPhis = R"(
+    import std;
+
+    struct Rect { i32 x; i32 y; i32 w; i32 h; };
+    struct Core { i32 fontPx; int stylesRev; };
+    struct Doc {
+        int[] blocks;
+        i32[] widths;
+        i32[] heights;
+        i32[] tops;
+        i32 codeW;
+        i32 contentH;
+        i32 measuredW;
+        i32 measuredFont;
+        int measuredStyles;
+        int measuredRev;
+        int rev;
+        int dirtyBlock;
+        bool dirtyAll;
+        i32 anchor;
+    };
+
+    function code_width(Core* c, Doc* d, size_t bi) -> i32 { return i32(d.blocks[bi]) * c.fontPx; }
+    function block_height(Core* c, Doc* d, size_t bi, i32 width) -> i32 {
+        return i32(d.blocks[bi]) * c.fontPx / (width < 1 ? 1 : width) + 1;
+    }
+    function content_rect(Core* c, Doc* d, Rect pane) -> Rect {
+        Rect r = pane;
+        r.w = pane.w - d.codeW;
+        return r;
+    }
+    function restore_anchor(Doc* d) -> void { d.anchor = d.contentH; }
+
+    function ensure(Core* c, Doc* d, Rect pane) -> Rect {
+        bool typeMoved = d.measuredFont != c.fontPx || d.measuredStyles != c.stylesRev;
+        bool contentMoved = d.measuredRev != d.rev;
+        bool oneBlock = !d.dirtyAll && !typeMoved && d.dirtyBlock >= 0
+                        && size_t(d.dirtyBlock) < d.blocks.len()
+                        && d.widths.len() == d.blocks.len();
+        if (typeMoved || contentMoved) {
+            if (oneBlock) {
+                size_t bi = size_t(d.dirtyBlock);
+                d.widths[bi] = code_width(c, d, bi);
+            } else {
+                d.widths.clear();
+                for 0..len(d.blocks) : bi { d.widths.push(code_width(c, d, bi)); }
+            }
+            d.codeW = 0;
+            for d.widths : wp {
+                i32 w = wp;
+                if (w > d.codeW) { d.codeW = w; }
+            }
+        }
+        Rect cr = content_rect(c, d, pane);
+        i32 width = cr.w < 1 ? 1 : cr.w;
+        if (d.measuredW == width && !contentMoved && !typeMoved) { return cr; }
+        bool reflow = d.measuredW > 0 && (d.measuredW != width || typeMoved) && !contentMoved;
+        if (oneBlock && d.measuredW == width && d.heights.len() == d.blocks.len()
+            && d.tops.len() == d.blocks.len()) {
+            size_t bi = size_t(d.dirtyBlock);
+            i32 h = block_height(c, d, bi, width);
+            i32 delta = h - d.heights[bi];
+            if (delta != 0) {
+                d.heights[bi] = h;
+                for (size_t k = bi + 1; k < d.tops.len(); ++k) { d.tops[k] = d.tops[k] + delta; }
+                d.contentH = d.contentH + delta;
+            }
+            d.measuredRev = d.rev;
+            d.dirtyBlock = -1;
+            return cr;
+        }
+        d.heights.clear();
+        d.tops.clear();
+        i32 y = 0;
+        for 0..len(d.blocks) : bi {
+            i32 h = block_height(c, d, bi, width);
+            d.heights.push(h);
+            d.tops.push(y);
+            y += h;
+        }
+        d.contentH = y;
+        d.measuredW = width;
+        d.measuredRev = d.rev;
+        d.measuredFont = c.fontPx;
+        d.measuredStyles = c.stylesRev;
+        d.dirtyBlock = -1;
+        d.dirtyAll = false;
+        if (reflow) { restore_anchor(d); }
+        return cr;
+    }
+
+    function main() -> int {
+        Core c;
+        c.fontPx = 16;
+        Doc d;
+        d.dirtyAll = true;
+        for 0..5 : i { d.blocks.push(int(i) + 1); }
+        Rect pane;
+        pane.w = 400;
+        pane.h = 300;
+        Rect r = ensure(&c, &d, pane);
+        d.blocks[2] = 9;
+        d.rev = d.rev + 1;
+        d.dirtyBlock = 2;
+        Rect r2 = ensure(&c, &d, pane);
+        return int(d.contentH) * 100 + int(r2.w % 100);
+    }
+)";
+
+TEST_CASE("SpilledPhiLower: a store sunk ahead of a sibling edge's need does not clobber it",
+          "[regalloc][spill][verify][regression]") {
+    if (g_testOptLevel != OptLevel::O0) return;
+    requireVerifiesAtO0(kThreadedSpilledPhis, "ensure");
+}
+
+// blas's dgemm, column-major, against a naive product. Its front selects `pa = row ? a : b;
+// pb = row ? b : a`: both phis spilled, `a` spilled at entry into pa's slot class, so the
+// else edge both stores `b` into that slot (for pa) and reloads `a` from it (for pb). Run in
+// action order -- pa's store first -- pb would read `b` (-O0; PHORM_VERIFY's
+// spill-slot-value). One edge is one parallel copy: every read first. Small
+// integers, so every product is exact; 7 x 5 x 3 leaves edge tiles both ways.
+TEST_CASE("SpilledPhiLower: one edge's phi copies read before they write (column-major dgemm)",
+          "[regalloc][spill][exec][regression]") {
+    auto result = Runtime().run(R"(
+        import std;
+        import blas;
+        function check(Layout layout, i64 m, i64 n, i64 k) -> int {
+            const bool col = layout == Layout::ColMajor;
+            double* a = alloc(m * k * 8);
+            double* b = alloc(k * n * 8);
+            double* c = alloc(m * n * 8);
+            for 0..m : i { for 0..k : p { a[col ? p * m + i : i * k + p] = double((i * 3 + p) % 5 - 2); } }
+            for 0..k : p { for 0..n : j { b[col ? j * k + p : p * n + j] = double((p * 2 + j) % 7 - 3); } }
+            for 0..m : i { for 0..n : j { c[col ? j * m + i : i * n + j] = double(i - j); } }
+            const i64 lda = col ? m : k;
+            const i64 ldb = col ? k : n;
+            const i64 ldc = col ? m : n;
+            const BlasResult res = dgemm(layout, Transpose::NoTrans, Transpose::NoTrans, m, n, k, 2.0, a, lda,
+                                         b, ldb, -1.0, c, ldc, null, 0);
+            int bad = res.tag == BlasResult::ok ? 0 : 1000;
+            for 0..m : i {
+                for 0..n : j {
+                    double s = 0.0;
+                    for 0..k : p { s += a[col ? p * m + i : i * k + p] * b[col ? j * k + p : p * n + j]; }
+                    if (c[col ? j * m + i : i * n + j] != 2.0 * s - double(i - j)) { ++bad; }
+                }
+            }
+            free(a); free(b); free(c);
+            return bad;
+        }
+        function main() -> int {
+            return check(Layout::ColMajor, 7, 5, 3) + check(Layout::RowMajor, 7, 5, 3)
+                 + check(Layout::ColMajor, 13, 9, 4);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);
+}
+
+// cacotopos's gpt.phorm attention backward, reduced. At -O2 the dq / dk loop is versioned
+// against overlap and vectorized, and the vector loop's pointer IV takes the row pointer as
+// its start. Belady holds that pointer in memory by then (released at the enclosing loop's
+// header), so the IV phi is a memory phi, and its entry edge reads the pointer through a ring
+// of reconstruction phis merging the pointer's names, all in the pointer's own slot.
+// SpilledPhiLower stored that ring's register into the IV's slot, keeping the pointer's
+// register live from its def through the loop nest, a range Belady never budgeted: 16 live
+// at the overlap check and "register allocation failed ... SATURATED". It now copies the
+// pointer's slot into the IV's on that edge. Small integers and a scale of 1/2 (four-wide
+// heads), so the sum is exact.
+TEST_CASE("SpilledPhiLower: a memory phi fed by a phi of values in another slot copies the slot",
+          "[regalloc][spill][exec][regression]") {
+    auto result = Runtime().run(R"(
+        import array;
+        import math;
+        struct Cfg {
+            i64 ctx;
+            i64 d;
+            i64 heads;
+        }
+        struct Cache {
+            double[] qkv;
+            double[] att;
+        }
+        function attend_back(const Cfg* c, const Cache* lc, i64 batch, const double* dy, double* dqkv) -> void {
+            const i64 t = c.ctx;
+            const i64 d = c.d;
+            const i64 hd = d / c.heads;
+            const double scale = 1.0 / sqrt(double(hd));
+            double[] dp;
+            resize(dp, t);
+            for 0..(batch * t * 3 * d) : i { dqkv[i] = 0.0; }
+            for 0..batch : b {
+                for 0..c.heads : hh {
+                    for 0..t : i {
+                        const double* row = &lc.att[((b * c.heads + hh) * t + i) * t];
+                        const double* go = dy +@ ((b * t + i) * d + hh * hd);
+                        double dot = 0.0;
+                        for 0..(i + 1) : u {
+                            const double* v = &lc.qkv[(b * t + u) * 3 * d + 2 * d + hh * hd];
+                            double* dv = dqkv +@ ((b * t + u) * 3 * d + 2 * d + hh * hd);
+                            double s = 0.0;
+                            for 0..hd : e {
+                                s += go[e] * v[e];
+                                dv[e] += row[u] * go[e];
+                            }
+                            dp[u] = s;
+                            dot += row[u] * s;
+                        }
+                        const double* q = &lc.qkv[(b * t + i) * 3 * d + hh * hd];
+                        double* dq = dqkv +@ ((b * t + i) * 3 * d + hh * hd);
+                        for 0..(i + 1) : u {
+                            const double ds = row[u] * (dp[u] - dot) * scale;
+                            const double* k = &lc.qkv[(b * t + u) * 3 * d + d + hh * hd];
+                            double* dk = dqkv +@ ((b * t + u) * 3 * d + d + hh * hd);
+                            for 0..hd : e {
+                                dq[e] += ds * k[e];
+                                dk[e] += ds * q[e];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        function main() -> int {
+            Cfg c;
+            c.ctx = 4;
+            c.d = 8;
+            c.heads = 2;
+            Cache lc;
+            resize(lc.qkv, 2 * 4 * 24);
+            resize(lc.att, 2 * 2 * 4 * 4);
+            for lc.qkv : x, i { *x = double(i % 7); }
+            for lc.att : x, i { *x = double(i % 5); }
+            double[] dy;
+            resize(dy, 2 * 4 * 8);
+            for dy : x, i { *x = double(i % 3); }
+            double[] dqkv;
+            resize(dqkv, 2 * 4 * 24);
+            attend_back(&c, &lc, 2, &dy[0], &dqkv[0]);
+            double s = 0.0;
+            for dqkv : x { s += *x; }
+            return int(s);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == -44093);
+}
+
+TEST_CASE("SpilledPhiLower: threaded spilled phis compute the right layout",
+          "[regalloc][spill][exec][regression]") {
+    auto result = Runtime().run(kThreadedSpilledPhis, g_testOptLevel);
+    REQUIRE(result.has_value());
+    // Five one-line blocks re-measured after the widest grows to 144: contentH 5, and the
+    // content column 400 - 144 = 256 wide.
+    CHECK(result.value() == 556);
+}

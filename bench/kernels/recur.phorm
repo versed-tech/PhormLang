@@ -1,0 +1,107 @@
+// Recursion-shape kernel suite -- pure module, no imports.
+//
+// Covers the self-recursion forms a tail-recursion-elimination pass must
+// decide about, so the bench
+// measures each one against clang/msvc rather than reasoning about it.
+// Verdicts below verified against clang 22.1.0: compile the C++ twin with
+// `clang++ -O2 -fno-vectorize -fno-slp-vectorize -S` and count `call`s.
+//
+// POSITIVE shapes -- a correct TRE turns these into loops:
+//   tre_sum     plain tail recursion, accumulator PARAMETER
+//   tre_gcd     Euclid, the archetypal real tail recursion
+//   tre_fact    multiplicative accumulator  n * f(n-1)
+//   tre_horner  affine accumulator  a + m*f(n-1)   <- clang REFUSES this one
+//   tre_walk    void self tail call (qsort's shape, isolated from partitioning)
+//   tre_sub     f(n-1) - f(n-2), the SIGNED accumulator. Not a negative
+//               control: subtraction is "not associative/commutative, no
+//               identity" -- true of naive REASSOCIATION, and not what this
+//               transform needs. It is the
+//               canonical `a + m*f()` with a = f(n-1) and m = -1, so carrying
+//               the sign is the whole of it; gcc agrees and its m_acc
+//               alternates (`imul eax,r13d ; neg r13d`). It ARRIVES as
+//               `sub ; neg`, which is why it reads as un-transformable until
+//               the walk tracks which side of the subtraction the running value
+//               is on. One call REMAINS -- the non-tail arm -- as in gcc.
+//
+// NEGATIVE controls -- a correct TRE must LEAVE THESE ALONE:
+//   tre_fp      float accumulator: FP + is not associative, so reassociating
+//               changes the RESULT. This kernel's checksum is the guard --
+//               if we ever wrongly apply the integer reasoning to doubles,
+//               the bench fails rather than silently returning a new number.
+//   tre_escape  the address of a local reaches the recursive call.
+//
+// Depths are deliberately modest: without TRE these really do push one frame
+// per level, and a kernel that stack-overflows measures nothing.
+
+// ---- POSITIVE ---------------------------------------------------------------
+
+// Plain tail recursion carrying its accumulator as a parameter. The simplest
+// thing a TRE must get right, and the shape most hand-written numeric
+// reductions take.
+export function tre_sum(int n, int acc) -> int {
+    if (n == 0) { return acc; }
+    return tre_sum(n - 1, acc + n);
+}
+
+// Euclid's GCD -- tail recursive, genuinely numerical, and the canonical
+// example in every TRE paper.
+export function tre_gcd(int a, int b) -> int {
+    if (b == 0) { return a; }
+    return tre_gcd(b, a % b);
+}
+
+// Multiplicative accumulator. Integer `*` is associative and commutative
+// under Phorm's defined-wrap semantics, so this is transformable without
+// the overflow reasoning a C compiler needs.
+//
+// u64, NOT int: at this depth the product wraps, and while that is DEFINED
+// in Phorm it is UB in C++ -- an `int` version would have the two sides
+// running different programs, so the comparison would be meaningless.
+// Unsigned wrap is defined in both.
+export function tre_fact(int n) -> u64 {
+    if (n <= 1) { return 1; }
+    return n * tre_fact(n - 1);
+}
+
+// Affine accumulator: a + m*f(n-1), i.e. Horner evaluation of a polynomial
+// with constant coefficients. GCC's two-accumulator form (a_acc + x*m_acc)
+// handles this; LLVM's single-identity form does NOT -- clang leaves the
+// call in place. The one shape here where we can beat clang outright.
+// u64 for the same reason as tre_fact.
+export function tre_horner(int n) -> u64 {
+    if (n == 0) { return 1; }
+    return u64(3) + u64(5) * tre_horner(n - 1);
+}
+
+// Void self tail call over an array -- qsort's recursion shape with the
+// partitioning removed, so the measurement is frame churn and nothing else.
+export function tre_walk(int* p, int lo, int hi) -> void {
+    if (lo >= hi) { return; }
+    p[lo] = p[lo] + 1;
+    tre_walk(p, lo + 1, hi);
+}
+
+// ---- NEGATIVE CONTROLS ------------------------------------------------------
+
+// Floating-point additive accumulator. MUST NOT be reassociated: FP addition
+// is not associative, so a TRE that treats `+` as associative here changes
+// the computed value. Both clang and gcc refuse without fast-math.
+export function tre_fp(int n) -> double {
+    if (n < 2) { return 1.0; }
+    return tre_fp(n - 1) + tre_fp(n - 2);
+}
+
+// Subtraction: no identity, not commutative. Must stay recursive.
+export function tre_sub(int n) -> int {
+    if (n < 2) { return n; }
+    return tre_sub(n - 1) - tre_sub(n - 2);
+}
+
+// The address of a local reaches the recursive call, so the frame cannot be
+// reused -- the callee may still be reading our slot. Must stay recursive.
+export function tre_escape(int n, int* out) -> int {
+    int local = n;
+    if (n == 0) { return 0; }
+    out[0] = local;
+    return tre_escape(n - 1, &local);
+}

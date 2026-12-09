@@ -1,0 +1,37 @@
+// Helper module for copyctor_serve_selftest -- the CONSUMER half. Neither of
+// this pair is a *_selftest, so the runner never runs them directly; they are
+// resolved via `import` from the selftest's directory, like testkit.
+//
+// The split is the point. A type imported into a module being compiled FROM
+// SOURCE carries its HAS_COPY_CTOR trait while the cached copyCtor POINTER is
+// still null (the ci has not been served into that Runtime yet). A consumer
+// reading the pointer raw concludes the type has no copy constructor and lowers
+// `arr[i] = T(...)` as an eight-byte store plus a DROP of the loaded value,
+// handing a destructor that expects a pointer the struct's first eight bytes.
+//
+// So the assignment has to live HERE, inside a module, one import away from the
+// type: in the PROGRAM the registry has the pointer populated and the bug is
+// invisible.
+//
+// COLDNESS: the defect only appears on the run that compiles this module from
+// source. Nothing else imports these two modules, so the selftest process is
+// always their first compiler -- and the selftest sweep runs right after a
+// build, which invalidates every .pmod. The first of the sweep's four
+// configurations is therefore always the cold one.
+import array;
+import copyctor_serve_type_mod;
+
+export struct Pool {
+    Owner[] slots;
+};
+
+// Grow the pool. Separate from the assignment below so the test can tell a
+// broken overwrite from a broken append.
+export function pool_push(Pool* p, i32 a, i32 b) -> void {
+    push(p.slots, Owner(a, b));
+}
+
+// THE assignment: overwrite a live element through the array's operator[].
+export function pool_set(Pool* p, int i, i32 a, i32 b) -> void {
+    p.slots[i] = Owner(a, b);
+}

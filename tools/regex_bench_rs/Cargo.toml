@@ -1,0 +1,18 @@
+[package]
+name = "regex_bench_rs"
+version = "0.1.0"
+edition = "2021"
+
+# rust-regex throughput harness -- mirrors bench/regex/regex_bench.phorm --mode perf
+# EXACTLY (same 10 patterns x 4 corpora x iteration counts, same op:
+# materialize every match per iteration) so native (from the Phorm bench) can be
+# compared 3-way against rust-regex and PCRE2. Byte-oriented (regex::bytes) to
+# match native's byte semantics and avoid UTF-8 validation on the corpora.
+[dependencies]
+regex = { version = "1", features = ["logging"] }
+regex-automata = "0.4"
+memchr = "2"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3

@@ -1,0 +1,49 @@
+// Self-test: tail recursion elimination on a function whose FIRST statement is a loop.
+//
+// TRE moves the entry block's body, terminator included, into its new loop header
+// (tail_recursion.cpp). The loop header that followed the entry then has the NEW header as
+// its predecessor, and its phis must take the entry edge's value on that edge. Phis that
+// keep their old argument order against the rebuilt predecessor list read the back-edge
+// value first and the ENTRY value after: garbage sums and, for the loops below that count
+// down, no progress at all -- a TIMEOUT on this test is this defect. Inlining a loop into a
+// function's opening statement produces the same shape.
+import testkit;
+
+function sum_then_recurse(int n, int acc) -> int {
+    int i = 0;
+    while (i < n) {
+        acc += i;
+        ++i;
+    }
+    if (n == 0) { return acc; }
+    return sum_then_recurse(n - 1, acc);
+}
+
+// The loop's result is the recursion's argument, so a wrong entry value changes the path.
+function halve_count(int n, int steps) -> int {
+    int k = n;
+    int bits = 0;
+    while (k > 1) {
+        k = k / 2;
+        ++bits;
+    }
+    if (n <= 1) { return steps; }
+    return halve_count(n - bits, steps + 1);
+}
+
+function nested_first(int n, int acc) -> int {
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < i; ++j) { acc += j; }
+    }
+    if (n == 0) { return acc; }
+    return nested_first(n - 1, acc);
+}
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+    fails += eq_i("a loop before the tail call", sum_then_recurse(10, 0), 165);
+    fails += eq_i("the loop feeds the recursion's argument", halve_count(100, 0), 22);
+    fails += eq_i("a nested loop before the tail call", nested_first(6, 0), 35);
+    return fails;
+}

@@ -1,0 +1,197 @@
+// bench/phase_trace.phorm — per-pass IR-attribution report.
+//
+// Compiles a kernel's source 8 times, once per optimization-level
+// snapshot (phase 0..LAST_OPT_PHASE), and diffs adjacent runs to attribute
+// "ConstProp killed N movs" / "LICM hoisted M lea" per pass.
+//
+// Phase scale (`--flag dump-phase`, phaseLadderConfig in phorm_runtime.cpp):
+//   0 = baseline (mandatory passes only, no opt loop)
+//   1 = + ConstProp
+//   2 = + CopyProp
+//   3 = + CSE
+//   4 = + StrengthReduce
+//   5 = + DCE
+//   6 = + LICM
+//   7 = + TCO
+//   8 = + Peephole (full O2 set)
+//
+// Each phase enables every pass at levels ≤ itself (monotonic), so
+// phase N's counts include everything from phase N-1 plus pass N's
+// effect. The diff `counts[N] - counts[N-1]` is therefore pass N's
+// attribution.
+//
+// Output shape (per kernel):
+//   Phase trace — kernel <name>
+//   ============================
+//     ConstProp:      -3 mov, -2 lea       (net codegen change after this pass)
+//     CopyProp:       (no change)
+//     ...
+//   Final: <metric snapshot>
+
+import array;
+import string;
+import result;
+
+import analyze;
+import report;
+
+// =============================================================================
+// Pass names (index = phase index, [0] is unused since phase 0 is baseline)
+// =============================================================================
+
+// The last opt-trace phase (Peephole). Must match phaseLadderConfig in
+// transphorm/phorm_runtime.cpp -- bump together.
+const int LAST_OPT_PHASE = 8;
+
+function pass_name(int phase) -> string_view {
+    if (phase == 1) { return "ConstProp"; }
+    if (phase == 2) { return "CopyProp"; }
+    if (phase == 3) { return "CSE"; }
+    if (phase == 4) { return "StrengthReduce"; }
+    if (phase == 5) { return "DCE"; }
+    if (phase == 6) { return "LICM"; }
+    if (phase == 7) { return "TCO"; }
+    if (phase == 8) { return "Peephole"; }
+    return "(baseline)";
+}
+
+// Count mnemonics across every user function in a phase's asm dump.
+function count_phase(string path, int phase) -> MnemonicCounts {
+    MnemonicCounts total;
+    Result<string, string> d = code_dump(path, "asm", false, phase, true);
+    if (d.tag == Result<string, string>::error) {
+        print(`phase {phase} dump failed:`);
+        print(d.error);
+        return total;
+    }
+    FuncSection[] sections = split_sections(view(d.ok));
+    for sections: s {
+        MnemonicCounts c = analyze_section(s);
+        total.lines += c.lines;
+        total.rol += c.rol;
+        total.ror += c.ror;
+        total.shl += c.shl;
+        total.shr += c.shr;
+        total.sar += c.sar;
+        total.mov += c.mov;
+        total.movzx += c.movzx;
+        total.lea += c.lea;
+        total.alu += c.alu;
+        total.add += c.add;
+        total.sub += c.sub;
+        total.and_ += c.and_;
+        total.or_ += c.or_;
+        total.xor_ += c.xor_;
+        total.not_ += c.not_;
+        total.cmp += c.cmp;
+        total.test += c.test;
+        total.jcc += c.jcc;
+        total.jmp += c.jmp;
+        total.call += c.call;
+        total.push += c.push;
+        total.pop += c.pop;
+        total.load += c.load;
+        total.store += c.store;
+    }
+    return total;
+}
+
+// Format the per-pass delta line. Reports only metrics that changed;
+// emits "(no change)" when every count matches the prior phase. Uses
+// short mnemonic names so the report stays one line per pass.
+function format_pass_delta(string_view name, MnemonicCounts cur, MnemonicCounts prev) -> string {
+    string out = "  ";
+    append(out, pad_right(`{name}:`, 16));
+    int changes = 0;
+    string body = "";
+    int dlines = cur.lines - prev.lines;
+    int dmov   = cur.mov   - prev.mov;
+    int dlea   = cur.lea   - prev.lea;
+    int dalu   = cur.alu   - prev.alu;
+    int dshl   = cur.shl   - prev.shl;
+    int dshr   = cur.shr   - prev.shr;
+    int drol   = cur.rol   - prev.rol;
+    int dcmp   = cur.cmp   - prev.cmp;
+    int djcc   = cur.jcc   - prev.jcc;
+    int djmp   = cur.jmp   - prev.jmp;
+    int dload  = cur.load  - prev.load;
+    int dstore = cur.store - prev.store;
+
+    if (dlines != 0) { append_delta(body, "lines", dlines); ++changes; }
+    if (dmov   != 0) { append_delta(body, "mov",   dmov);   ++changes; }
+    if (dlea   != 0) { append_delta(body, "lea",   dlea);   ++changes; }
+    if (dalu   != 0) { append_delta(body, "alu",   dalu);   ++changes; }
+    if (dshl   != 0) { append_delta(body, "shl",   dshl);   ++changes; }
+    if (dshr   != 0) { append_delta(body, "shr",   dshr);   ++changes; }
+    if (drol   != 0) { append_delta(body, "rol",   drol);   ++changes; }
+    if (dcmp   != 0) { append_delta(body, "cmp",   dcmp);   ++changes; }
+    if (djcc   != 0) { append_delta(body, "jcc",   djcc);   ++changes; }
+    if (djmp   != 0) { append_delta(body, "jmp",   djmp);   ++changes; }
+    if (dload  != 0) { append_delta(body, "load",  dload);  ++changes; }
+    if (dstore != 0) { append_delta(body, "store", dstore); ++changes; }
+
+    if (changes == 0) {
+        append(out, "(no change)\n");
+    } else {
+        append(out, body);
+        append(out, "\n");
+    }
+    return out;
+}
+
+function append_delta(string out, string_view name, int d) -> void {
+    if (!empty(out)) { append(out, ", "); }
+    char sign = (d > 0) ? '+' : ' ';   // ' ' before -N is fine; the - is in to_string
+    append(out, `{sign}{to_string(d)} {name}`);
+}
+
+// =============================================================================
+// Public entry point
+// =============================================================================
+
+export function format_phase_trace(string kernel_name, string path) -> string {
+    string out = "";
+    append(out, "Phase trace — kernel ");
+    append(out, kernel_name);
+    append(out, "\n========================");
+    int npad = int(len(kernel_name));
+    int i = 0;
+    while (i < npad) { append(out, "="); ++i; }
+    append(out, "\n");
+
+    // Snapshot every phase 0..LAST_OPT_PHASE up front so the per-pass diff is
+    // just a subtraction. The compilations are heavy but the user opted in
+    // via --phase-trace.
+    MnemonicCounts[] snaps;
+    int p = 0;
+    while (p <= LAST_OPT_PHASE) {
+        push(snaps, count_phase(path, p));
+        ++p;
+    }
+
+    // Per-pass delta rows (phase N vs N-1).
+    int phase = 1;
+    while (phase <= LAST_OPT_PHASE) {
+        append(out, format_pass_delta(pass_name(phase), snaps[phase], snaps[phase - 1]));
+        ++phase;
+    }
+
+    // Cumulative baseline→final snapshot so the user sees the
+    // absolute starting and ending state, not just deltas.
+    MnemonicCounts base = snaps[0];
+    MnemonicCounts final = snaps[LAST_OPT_PHASE];
+    append(out, "\n  baseline lines=");
+    append(out, to_string(base.lines));
+    append(out, "  mov=");
+    append(out, to_string(base.mov));
+    append(out, "  alu=");
+    append(out, to_string(base.alu));
+    append(out, "\n  final    lines=");
+    append(out, to_string(final.lines));
+    append(out, "  mov=");
+    append(out, to_string(final.mov));
+    append(out, "  alu=");
+    append(out, to_string(final.alu));
+    append(out, "\n");
+    return out;
+}

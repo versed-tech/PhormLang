@@ -1,0 +1,204 @@
+// contrast -- WCAG relative luminance and contrast ratios for the UI packs.
+//
+//   phorm tools/contrast.phorm                      the default pack's own pairings
+//   phorm tools/contrast.phorm "#8C94A6" "#181A22"  one pair
+//   phorm tools/contrast.phorm --match "#8C94A6" "#20232C" "#181A22"
+//                                                   find the colour on the third
+//                                                   ground matching the first
+//                                                   pair's ratio
+//
+// The comment above `default_pack()` in ui_pack.phorm cites contrast ratios for
+// nearly every colour, and those numbers decide the palette; this recomputes them
+// in one command, so a ratio can be checked when a colour moves (including the
+// cross terms when two values change at once). `--match` chooses a colour to hit
+// a TARGET ratio, the calculation a themer actually wants.
+//
+// The formula is WCAG 2.x, which is what the numbers in the pack were computed
+// against: linearize each channel, weight 0.2126 / 0.7152 / 0.0722, and take
+// (lighter + 0.05) / (darker + 0.05).
+//
+// `match_on`'s loop reads `double(int(chan_r(src)))` from a loop-INVARIANT colour,
+// which lowers to an in-place self-widen (`movx vN, vN`) fed by a copy -- a shape
+// LICM must hoist whole. It is kept as written.
+import std;
+import math;
+import ui;          // parse_color, color_r/g/b
+
+// One channel, sRGB 0..255 -> linear 0..1.
+function _linear(u8 v) -> double {
+    double c = double(int(v)) / 255.0;
+    if (c <= 0.03928) { return c / 12.92; }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+export function luminance(u32 col) -> double {
+    return 0.2126 * _linear(color_r(col))
+         + 0.7152 * _linear(color_g(col))
+         + 0.0722 * _linear(color_b(col));
+}
+
+export function contrast(u32 a, u32 b) -> double {
+    double la = luminance(a);
+    double lb = luminance(b);
+    double hi = la > lb ? la : lb;
+    double lo = la > lb ? lb : la;
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+// Two decimals, which is the precision the pack's comments are written to and
+// enough to compare against them.
+function f2(double v) -> string {
+    double scaled = v * 100.0;
+    if (scaled < 0.0) { scaled -= 0.5; } else { scaled += 0.5; }
+    int h = int(scaled);
+    int whole = h / 100;
+    int frac = h % 100;
+    if (frac < 0) { frac = -frac; }
+    string out;
+    out << whole << ".";
+    if (frac < 10) { out << "0"; }
+    out << frac;
+    return out;
+}
+
+function hex(u32 c) -> string {
+    char* d = "0123456789ABCDEF";
+    string out;
+    out << "#";
+    out << d[int((color_r(c) >> u8(4)) & u8(15))] << d[int(color_r(c) & u8(15))];
+    out << d[int((color_g(c) >> u8(4)) & u8(15))] << d[int(color_g(c) & u8(15))];
+    out << d[int((color_b(c) >> u8(4)) & u8(15))] << d[int(color_b(c) & u8(15))];
+    return out;
+}
+
+// WCAG's thresholds, named rather than left as bare numbers: 4.5 for body text,
+// 3.0 for large text and for non-text such as a focus ring's stroke.
+function verdict(double r) -> string {
+    if (r >= 7.0) { return "AAA"; }
+    if (r >= 4.5) { return "AA  (body text)"; }
+    if (r >= 3.0) { return "AA large / non-text only"; }
+    return "BELOW every threshold";
+}
+
+function report(string label, u32 fg, u32 bg) -> void {
+    string out;
+    out << "  " << label << "  " << hex(fg) << " on " << hex(bg)
+        << "   " << f2(contrast(fg, bg)) << "  " << verdict(contrast(fg, bg));
+    print(out);
+}
+
+function parse(string s, bool* ok) -> u32 {
+    u32 c = parse_color(s, ok);
+    if (!ok) {
+        string why;
+        why << "not a colour: " << s << " (expected #RRGGBB or #RRGGBBAA)";
+        print(why);
+    }
+    return c;
+}
+
+// The colour on `ground` whose contrast against it is closest to `target`.
+//
+// A SEARCH RATHER THAN ALGEBRA, and deliberately: inverting the luminance formula
+// gives a target luminance, but a luminance does not determine a COLOUR -- the
+// answer has to stay on the hue the palette already chose. So the source colour is
+// scaled toward black and toward white and the best step kept, which preserves the
+// hue by construction. 1/512 steps is finer than 8-bit output can express, so the
+// result is exact to the rounding.
+function match_on(u32 src, double target, u32 ground) -> u32 {
+    u32 best = src;
+    double bestErr = 1000000.0;
+    for 0..1024 : i {
+        // -1..+1: negative darkens toward black, positive lightens toward white.
+        double t = (double(int(i)) / 512.0) - 1.0;
+        double rr = int(color_r(src));
+        double gg = int(color_g(src));
+        double bb = int(color_b(src));
+        if (t < 0.0) {
+            double k = 1.0 + t;
+            rr = rr * k; gg = gg * k; bb = bb * k;
+        } else {
+            rr = rr + (255.0 - rr) * t;
+            gg = gg + (255.0 - gg) * t;
+            bb = bb + (255.0 - bb) * t;
+        }
+        u32 cand = color_rgb(u8(int(rr + 0.5)), u8(int(gg + 0.5)), u8(int(bb + 0.5)));
+        double err = contrast(cand, ground) - target;
+        if (err < 0.0) { err = -err; }
+        if (err < bestErr) { bestErr = err; best = cand; }
+    }
+    return best;
+}
+
+function main(int argc, char** argv) -> int {
+    bool ok = false;
+
+    if (argc >= 5 && string(argv[1]) == string("--match")) {
+        // Not `from`: that is the FFI block's keyword.
+        u32 src = parse(argv[2], &ok);    if (!ok) { return 2; }
+        u32 onGround = parse(argv[3], &ok); if (!ok) { return 2; }
+        u32 onto = parse(argv[4], &ok);   if (!ok) { return 2; }
+        double target = contrast(src, onGround);
+        u32 got = match_on(src, target, onto);
+        string out;
+        out << hex(src) << " on " << hex(onGround) << " scores " << f2(target) << "\n"
+            << "the same ratio on " << hex(onto) << " wants " << hex(got)
+            << "  (" << f2(contrast(got, onto)) << ")";
+        print(out);
+        return 0;
+    }
+
+    if (argc >= 3) {
+        u32 fg = parse(argv[1], &ok);  if (!ok) { return 2; }
+        u32 bg = parse(argv[2], &ok);  if (!ok) { return 2; }
+        report("pair", fg, bg);
+        return 0;
+    }
+
+    // THE DEFAULT PACK'S OWN PAIRINGS, so `contrast` with no arguments answers
+    // "is the shipped palette still legible" in one command. The pairings are the
+    // ones that actually occur on screen -- text on the surface it is drawn on --
+    // not every combination of two colours in the table.
+    u32 window  = parse_color("#101116", &ok);
+    u32 card    = parse_color("#20232C", &ok);
+    u32 panel   = parse_color("#2C303C", &ok);
+    u32 statusB = parse_color("#181A22", &ok);
+    u32 sel     = parse_color("#30374C", &ok);
+    u32 deflt   = parse_color("#E0E4EE", &ok);
+    u32 muted   = parse_color("#8C94A6", &ok);
+    u32 statusF = parse_color("#969EB0", &ok);
+    u32 accent  = parse_color("#56C0D6", &ok);
+    u32 error   = parse_color("#F07178", &ok);
+    u32 warn    = parse_color("#E4B260", &ok);
+    u32 success = parse_color("#8CCE82", &ok);
+    u32 info    = parse_color("#7AA2F7", &ok);
+
+    print(string("default text:"));
+    report("on window ", deflt, window);
+    report("on card   ", deflt, card);
+    report("on panel  ", deflt, panel);
+
+    print(string("\nmuted -- the role the 4.5 threshold is FOR (timestamps, line numbers, chords):"));
+    report("on window ", muted, window);
+    report("on card   ", muted, card);
+    report("on panel  ", muted, panel);
+    report("on status ", muted, statusB);
+    report("on select ", muted, sel);
+
+    print(string("\nthe status bar's own text:"));
+    report("on status ", statusF, statusB);
+
+    print(string("\naccents, on the card they most often sit on:"));
+    report("accent    ", accent, card);
+    report("error     ", error, card);
+    report("warn      ", warn, card);
+    report("success   ", success, card);
+    report("info      ", info, card);
+
+    print(string("\nthe surface ladder, as ratios between adjacent steps."));
+    print(string("Depth is the only thing separating them, so the steps have to be EVEN:"));
+    report("card/window", card, window);
+    report("panel/card ", panel, card);
+    report("status/wind", statusB, window);
+    return 0;
+}

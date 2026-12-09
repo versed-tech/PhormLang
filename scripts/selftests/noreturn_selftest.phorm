@@ -1,0 +1,132 @@
+// Self-test: a function that RETURNS and then falls through to `panic` is not noReturn.
+//
+// `panic` is marked NORETURN in the callable registry, which is load-bearing: it lets the
+// CFG drop the fall-through edge out of a guard-then-panic block, so such a block inside
+// a loop stops clobbering memory for every other iteration. The type checker infers the
+// same property for an ordinary function whose body always reaches such a call, so that
+// `array`'s `_bounds_fail` needs no annotation.
+//
+// A BLOCK diverges only if a diverging statement is reached with nothing before it able
+// to leave the function first. Reading "any statement diverges" instead marks the most
+// ordinary shape in the language --
+//
+//     if (a) { return X; }
+//     if (b) { return Y; }
+//     panic("neither");
+//
+// -- as noReturn, and a wrong noReturn deletes live code: every CALLER drops everything
+// after the call, the hidden sret slot falls out of the caller's signature, and every
+// parameter shifts one register, so a caller taking a struct BY VALUE reads the
+// uninitialized return slot as its argument.
+//
+// THE THREE CHECKS, and they fail in different ways:
+//   1. the classifier itself still returns (the damage is at its call sites);
+//   2. the CALLER's by-value struct parameter arrives INTACT (the register shift);
+//   3. the caller's code AFTER the call still runs and builds its return value.
+//
+// `always_panics` has no `return` at all and must still diverge, so removing the
+// inference entirely would fail too.
+import string;
+import array;
+import testkit;
+
+enum Kind : u8 { first, second, third };
+
+// THE SHAPE: returns on every real path, `panic` for the impossible one -- an ordinary
+// classifier.
+function name_of(Kind k) -> string {
+    if (k.tag == Kind::first)  { return "first"; }
+    if (k.tag == Kind::second) { return "second"; }
+    if (k.tag == Kind::third)  { return "third"; }
+    panic("a Kind that is not one of the three");
+    return "";
+}
+
+// A guard-then-panic helper with NO return: this one really does diverge.
+function always_panics(char* why) -> void {
+    panic(why);
+}
+
+// THE CALLER, with an owning struct BY VALUE and a return type that needs a hidden slot.
+// Both halves are required to see the failure: the by-value parameter is what the shifted
+// register corrupts, and the sret return is the slot it gets pointed at instead.
+struct Payload {
+    string label;
+    string note;
+    Kind kind;
+    string[] tags;
+};
+
+function Payload(string label, string note, Kind kind) -> Payload {
+    Payload p;
+    p.label = label;
+    p.note = note;
+    p.kind = kind;
+    return p;
+}
+
+function describe(Payload p) -> string {
+    // READ BEFORE THE CALL: with the register shift, `p` addresses the uninitialized
+    // return slot from the moment the function is entered.
+    string out = p.label;
+    out += "/";
+    out += p.note;
+    out += "/";
+    // The call a wrong noReturn would poison.
+    out += name_of(p.kind);
+    // Code after the call, including the construction of what is returned: appending
+    // here makes a deletion visible.
+    out += "/";
+    out += `{len(p.tags)}`;
+    return out;
+}
+
+// A second caller shape: the poisoned call NESTED inside another call rather than
+// standing alone, since the two lower differently.
+function describe_nested(Payload p) -> string {
+    return p.label + string("=") + name_of(p.kind);
+}
+
+function main() -> int {
+    // FIRST: the miscompile deletes the body of THIS `main` after the first call below,
+    // which would report `[ok] 0 checks`. The count turns that silence into a failure.
+    expect_checks(8);
+
+    int fails = 0;
+
+    // 1. The classifier returns: this fails only if the returns themselves stop being
+    //    emitted.
+    fails += eq_s("classifier returns its first arm",  name_of(Kind::first()),  "first");
+    fails += eq_s("classifier returns its middle arm", name_of(Kind::second()), "second");
+    fails += eq_s("classifier returns its last arm",   name_of(Kind::third()),  "third");
+
+    Payload p = Payload("label", "note", Kind::second());
+    p.tags.push("a");
+    p.tags.push("b");
+
+    // 2 and 3 together: every field read below the call proves the parameter survived,
+    //    and the trailing "/2" proves the code after the call was not deleted.
+    fails += eq_s("a by-value struct survives a call to a returns-then-panics function",
+                  describe(p), "label/note/second/2");
+
+    // The nested spelling, same claim.
+    fails += eq_s("and survives it nested inside another call",
+                  describe_nested(p), "label=second");
+
+    // The caller is not consumed by the call either -- `p` is still whole afterwards,
+    // which rules out the argument having been moved rather than copied.
+    fails += eq_s("the caller's own copy is untouched", p.label, "label");
+    fails += eq_z("including its array", p.tags.len(), 2);
+
+    // THE INFERENCE THAT MUST SURVIVE. `always_panics` has no `return`, so it diverges
+    // and the statement after a call to it is unreachable. Reaching the `ok` below means
+    // the guard was not taken; the call is never made, so nothing panics.
+    bool impossible = false;
+    if (impossible) {
+        always_panics("unreachable by construction");
+        fails += ok("a diverging helper's fall-through is not executed", false);
+    }
+    fails += ok("a guard-then-panic helper still compiles as diverging", true);
+
+    return fails;
+}

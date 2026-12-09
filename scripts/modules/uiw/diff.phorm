@@ -1,0 +1,300 @@
+// Diff -- changed lines under a coloured summary.
+//
+// A diff is a BACKGROUND BAND on the changed lines, not `+`/`-` colouring of the
+// glyphs.
+//
+// WHY THE BAND AND NOT THE GLYPHS: a band is scannable at a distance and survives
+// the eye moving fast down a file, because it changes the shape of the page. Glyph
+// colour has to be read a character at a time, and it competes with syntax colour
+// for the same channel -- the one thing a diff of CODE cannot afford.
+//
+// The leading `+`/`-` is still drawn, MUTED, because it survives a copy-paste and
+// a screenshot into a bug report where the background does not. It marks the line;
+// it is not what colours it.
+import ui;
+import ui_core;
+import array;
+import string;
+import unidiff;
+import textdiff;
+
+// A line's role is `unidiff`'s LINE_* -- one set of kinds for this pane and for the transcript's
+// diff blocks. A file path or a hunk header is structure, never counted in the summary.
+
+export struct Line {
+    string text;
+    u8 kind;
+    // The line's syntax spans, or empty for an unhighlighted line. ONE array and
+    // no per-line offsets, because a diff Line IS one line -- `doc`'s code block
+    // needs the offsets only because it holds many.
+    //
+    // THE WIDGET STILL DOES NOT HIGHLIGHT. It takes spans already classified,
+    // exactly as `doc` does and for the same reasons: no grammar, no `fs`, and
+    // testable against hand-built spans.
+    Span[] spans;
+};
+
+export struct State {
+    // What this pane calls itself; a tab bar draws it through `label()`.
+    string name;
+    Line[] lines;
+    int scroll;
+    int viewRows;
+};
+
+export function State() -> State {
+    State result;
+    result.scroll = 0;
+    result.viewRows = 0;
+    return result;
+}
+
+export function add_line(State* d, string text, u8 kind) -> void {
+    Line l;
+    l.text = text;
+    l.kind = kind;
+    d.lines.push(move(l));
+}
+
+// The highlighted form. `spans` classifies `text`; the line's KIND is
+// unchanged by it and vice versa.
+//
+// That independence is the whole point of this widget's design and is why
+// highlighting can be added to it at all: state lives in the background BAND and
+// syntax in the glyph colour, so the two never contend for a channel. Paint passes
+// the band as the spans' background, which means a token style carrying its own
+// background cannot punch a hole in the band -- the band wins, every time, and a
+// line's state stays readable at a distance whatever its syntax.
+export function add_line_spans(State* d, string text, u8 kind, Span[] spans) -> void {
+    Line l;
+    l.text = text;
+    l.kind = kind;
+    l.spans = spans;
+    d.lines.push(move(l));
+}
+
+// A file path, which reads as a heading rather than as content. Separate entry
+// point so a caller never has to remember which constant means "not a line of the
+// file", and so a diff of several files is one pane rather than several.
+export function add_file(State* d, string path) -> void {
+    add_line(d, path, LINE_HEADER);
+}
+
+// A whole unified diff, read by `unidiff`: content lines lose their sign (the gutter draws it),
+// headers are kept whole.
+export function add_patch(State* d, string text) -> void {
+    unidiff.UniLine[] kinds = unidiff.classify(text);
+    string_view[] lines = textdiff.split_lines(view(text));
+    for 0..len(kinds) : i {
+        string line = lines[i];
+        bool signed_ = kinds[i].kind != LINE_HEADER && line.len() > 0
+                       && (line[0] == '+' || line[0] == '-' || line[0] == ' ');
+        add_line(d, signed_ ? substr(line, 1) : line, kinds[i].kind);
+    }
+}
+
+export function clear_lines(State* d) -> void {
+    d.lines.clear();
+    d.scroll = 0;
+}
+
+export function line_count(State* d) -> int { return int(d.lines.len()); }
+
+// --- the summary -------------------------------------------------------------
+
+// DERIVED, NOT STORED, and that is the same choice logview makes about the text of
+// a line: two stores of one fact are two things that can disagree, and the one
+// nothing asserts is the one that drifts. A counter maintained in `add_line` would
+// be right until the day a second mutator arrives and forgets it.
+//
+// The cost is a walk per frame over a pane's worth of lines, which is nothing
+// against a paint that touches every cell of that pane anyway.
+export function added_count(State* d) -> int {
+    int n = 0;
+    for 0..len(d.lines) : i {
+        if (d.lines[i].kind == LINE_ADDED) { ++n; }
+    }
+    return n;
+}
+
+export function removed_count(State* d) -> int {
+    int n = 0;
+    for 0..len(d.lines) : i {
+        if (d.lines[i].kind == LINE_REMOVED) { ++n; }
+    }
+    return n;
+}
+
+// --- painting ----------------------------------------------------------------
+
+// You can only scroll by the lines that do NOT fit. The header row is part of the
+// pane rather than floating above it, so it scrolls with the content -- a frozen
+// header would cost a row on a pane that is often short, and a diff is read from
+// the top anyway.
+export function max_scroll(State* d) -> int {
+    int visible = d.viewRows;
+    if (visible < 1) { visible = 1; }
+    int m = int(d.lines.len()) - visible;
+    if (m < 0) { m = 0; }
+    return m;
+}
+
+// HOW DARK THE BAND IS. Low enough that text keeps its own contrast against it,
+// high enough that a run of changed lines has a different shape from the code
+// around it: subtle rather than saturated.
+const u8 _BAND_ALPHA = u8(56);
+
+// The band for a line, or COLOR_DEFAULT for one that has none.
+//
+// A STYLE OF ITS OWN, not derived from success/error: the style model has no way
+// to express one value in terms of another, so `added` and `removed` are
+// independent names. A pack that retints success therefore does not retint the
+// diff; in exchange it can make a band stronger, drop it, or tint it differently
+// from the status text. The DEFAULT matches success/error at _BAND_ALPHA, and
+// ui_pack_uitest pins it.
+function _band(UiCore* c, u8 kind) -> u32 {
+    string band = unidiff.band_style(kind);
+    if (band.len() == 0) { return COLOR_DEFAULT; }
+    return style_of(c, band).bg;
+}
+
+// The gutter glyph. A space for context, so every line's text starts in the same
+// column whether or not it changed -- a diff whose context lines were shifted one
+// left would be unreadable as code.
+function _marker(u8 kind) -> u32 {
+    if (kind == LINE_ADDED)   { return '+'; }
+    if (kind == LINE_REMOVED) { return '-'; }
+    return ' ';
+}
+
+export function paint(UiCore* c, State* d, Rect rpx, bool focused) -> void {
+    TextMetrics tm = text_metrics(c, "default");
+    i32 cw = tm.charW;
+    // One diff line per ROW of the pane's line; `rpx` places them.
+    Rect r = Rect(0, 0, rpx.w / cw, rpx.h / tm.lineH);
+
+    d.viewRows = r.h;
+    if (r.w <= 0 || r.h <= 0) { return; }
+    i32 right = rpx.x + rpx.w;
+
+    // Clamp here as well as on a key: a resize changes what fits with nothing
+    // pressed, and a pane that grew would otherwise paint past the end.
+    int m = max_scroll(d);
+    if (d.scroll > m) { d.scroll = m; }
+    if (d.scroll < 0) { d.scroll = 0; }
+
+    int total = int(d.lines.len());
+    for 0..r.h : row {
+        int li = d.scroll + int(row);
+        if (li >= total) { break; }
+        Line* l = &d.lines[size_t(li)];
+
+        // THE BAND SPANS THE FULL WIDTH, which is the whole point of it: a fill
+        // that stopped at the last character would make a block of changed lines a
+        // ragged shape instead of a rectangle, and the rectangle is what the eye
+        // catches when scrolling past.
+        i32 y = rpx.y + row * tm.lineH;
+        u32 bg = _band(c, l.kind);
+        if (bg != COLOR_DEFAULT) { decor_bg(&c.decor, Rect(rpx.x, y, rpx.w, tm.lineH), bg); }
+
+        if (l.kind == LINE_HEADER) {
+            // A path is CHROME, not a line of the file: muted, and bold by the
+            // `diff-header` root context, with the summary for the whole pane beside
+            // it. It carries no band, because a header banded like a change would
+            // read as one.
+            string[] ctx;
+            ctx.push(string("diff-header"));
+            ctx_push(c, ctx);
+            i32 used = put_line_text(c, rpx.x, y, rpx.w, l.text, "muted",
+                                     COLOR_DEFAULT);
+            ctx_pop(c, 1);
+            _paint_summary(c, d, y, rpx.x + used + cw * 2, right);
+            continue;
+        }
+
+        string mark;
+        push_back(&mark, char(_marker(l.kind)));
+        put_line_text(c, rpx.x, y, cw, mark, "muted", bg);
+        // The text starts one past the gutter and is NOT coloured by its kind --
+        // the band already said what happened to this line, and colouring the
+        // glyphs as well would spend the channel syntax highlighting needs.
+        //
+        // That channel is spent, deliberately, by the caller's spans. The band is
+        // passed as the background either way, so the two channels stay separate:
+        // kind decides `bg`, syntax decides the foreground, and neither reads the
+        // other. A line with no spans keeps the flat default foreground.
+        if (l.spans.len() > 0) {
+            put_line(c, rpx.x + cw, y, rpx.w - cw, l.spans, bg);
+        } else {
+            put_line_text(c, rpx.x + cw, y, rpx.w - cw, l.text, "default", bg);
+        }
+    }
+
+    if (d.scroll > 0 && r.w >= 1) {
+        // One style for the instrument, as in logview, tree, palette and doc.
+        ResolvedStyle sb = style_of(c, "scrollbar");
+        i32 strip = cw;
+        paint_scrollbar(&c.decor, Rect(rpx.x + rpx.w - strip, rpx.y, strip, rpx.h),
+                        sb.fg, total, r.h, d.scroll, sb.outlineWidth.top,
+                        AXIS_VERTICAL);
+    }
+}
+
+// `+46` GREEN AND `-30` RED, which is the kit's whole accent policy in one line:
+// quantities and status carry colour and nothing else does. The COUNT is coloured
+// rather than a label beside it, because the number is the thing being read.
+function _paint_summary(UiCore* c, State* d, i32 y, i32 x, i32 right) -> void {
+    if (x >= right) { return; }
+    i32 gap = text_metrics(c, "default").charW;
+    i32 used = put_line_text(c, x, y, right - x, `+{added_count(d)}`, "success",
+                             COLOR_DEFAULT);
+    x += used + gap;
+    if (x >= right) { return; }
+    put_line_text(c, x, y, right - x, `-{removed_count(d)}`, "error", COLOR_DEFAULT);
+}
+
+// --- input -------------------------------------------------------------------
+
+export function key(State* d, KeyEvent k) -> WidgetCmd {
+    int page = d.viewRows > 1 ? d.viewRows - 1 : 1;
+    int m = max_scroll(d);
+
+    if (k.code == KeyCode::Up())       { --d.scroll; }
+    else if (k.code == KeyCode::Down()) { ++d.scroll; }
+    else if (k.code == KeyCode::PageUp())   { d.scroll -= page; }
+    else if (k.code == KeyCode::PageDown()) { d.scroll += page; }
+    else if (k.code == KeyCode::Home())     { d.scroll = 0; }
+    else if (k.code == KeyCode::End())      { d.scroll = m; }
+    else { return cmd_ignore(); }
+
+    if (d.scroll > m) { d.scroll = m; }
+    if (d.scroll < 0) { d.scroll = 0; }
+    return cmd_consumed();
+}
+
+export function wheel(State* d, int lines) -> WidgetCmd {
+    d.scroll -= lines;
+    int m = max_scroll(d);
+    if (d.scroll > m) { d.scroll = m; }
+    if (d.scroll < 0) { d.scroll = 0; }
+    return cmd_consumed();
+}
+
+// --- the contract ------------------------------------------------------------
+
+export function focusable(State* d) -> bool { return true; }
+
+// Interactive once there is anything to scroll. A diff that fits its pane has
+// nothing for the pointer to do, which is the same test logview makes.
+export function interactive(UiCore* c, State* d, Rect r) -> bool {
+    return max_scroll(d) > 0;
+}
+
+export function label(State* d) -> string { return d.name; }
+export function set_name(State* d, string name) -> void { d.name = name; }
+
+export function contexts(State* d) -> string[] {
+    string[] out;
+    out.push(string("diff"));
+    return out;
+}

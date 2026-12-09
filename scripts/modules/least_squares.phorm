@@ -1,0 +1,167 @@
+// least_squares -- nonlinear least squares by trust-region Levenberg-Marquardt:
+// minimise |r(x)|^2 over x, given r and its Jacobian J.
+//
+// Each step minimises the linear model |J s + r|^2 + damping |D s|^2 by
+// Householder QR of [J; sqrt(damping) D] (householder's dgeqrf and dormqr,
+// then a back substitution), so the normal equations J^T J are never formed:
+// a problem whose rows are scaled unevenly keeps its conditioning. D is
+// MINPACK's column scaling (lmder: each column's norm, never shrinking, 1 for
+// a column that is zero when first seen). A step is kept when the cost falls;
+// the damping then shrinks as far as the linear model predicted the fall
+// (Nielsen's update, 1999), and grows by a doubling factor when it rose.
+//
+// The residuals and the Jacobian are closures:
+//   residuals(const double[] x, double[] r) -> Result<string, bool>   r = r(x), its length fixed
+//   jacobian(const double[] x, double[] jac) -> Result<string, bool>  jac = J(x), column-major,
+//                                                                     rows = r's length
+// A caller's error comes back unchanged. The last residuals call is at the x
+// returned, so a caller whose model holds state ends at the solution.
+// Deterministic: every sum's order depends on the shapes alone.
+
+import array;
+import result;
+import math;
+import string;
+import blas;
+import householder;
+
+export struct LmOptions {
+    int max_iterations;
+    double cost_tolerance;      // stop when a kept step lowers the cost by at most this, relative
+    double initial_damping;
+};
+
+export function LmOptions() -> LmOptions {
+    LmOptions o;
+    o.max_iterations = 200;
+    o.cost_tolerance = 0.000000000000001;
+    o.initial_damping = 0.001;
+    return o;
+}
+
+export struct LmReport {
+    int iterations;
+    double cost;                // |r(x)|^2 at the x returned
+};
+
+function squared_norm(const double[] v) -> double {
+    double s = 0.0;
+    for v : x { s += *x * *x; }
+    return s;
+}
+
+// The step minimising |J step + r|^2 + damping |D step|^2.
+function lm_step(const double[] jac, size_t rows, size_t n, const double[] r, const double[] diag, double damping,
+                 double[] step) -> Result<string, bool> {
+    i64 big = i64(rows + n);
+    double[] a;
+    resize(a, size_t(big) * n);
+    for 0..n : k {
+        for 0..rows : i { a[k * size_t(big) + i] = jac[k * rows + i]; }
+        a[k * size_t(big) + rows + k] = sqrt(damping) * diag[k];
+    }
+    double[] b;
+    resize(b, size_t(big));
+    for 0..rows : i { b[i] = -r[i]; }
+    double[] tau;
+    resize(tau, n);
+    i64 lwork = maxv(geqrf_work_size(big, i64(n)), ormqr_work_size(Side::Left, big, 1));
+    double[] work;
+    resize(work, size_t(lwork));
+    switch (dgeqrf(Layout::ColMajor, big, i64(n), begin(a), big, begin(tau), begin(work), lwork)) {
+        case Result<SolveError, int>::ok(x): {}
+        case Result<SolveError, int>::error(e): return Result<string, bool>::error(`the step's QR: {to_string(e)}`);
+    }
+    switch (dormqr(Layout::ColMajor, Side::Left, Transpose::Trans, big, 1, i64(n), begin(a), big, begin(tau), begin(b), big,
+                   begin(work), lwork)) {
+        case Result<SolveError, int>::ok(x): {}
+        case Result<SolveError, int>::error(e): return Result<string, bool>::error(`the step's QR: {to_string(e)}`);
+    }
+    resize(step, n);
+    for 0..n : j {
+        size_t k = n - 1 - j;
+        double s = b[k];
+        for k + 1..n : c { s -= a[c * size_t(big) + k] * step[c]; }
+        double pivot = a[k * size_t(big) + k];
+        if (pivot == 0.0) { return Result<string, bool>::error("the damped least-squares system is singular"); }
+        step[k] = s / pivot;
+    }
+    return Result<string, bool>::ok(true);
+}
+
+// |r + J step|^2: the linear model's cost at the step.
+function model_cost(const double[] jac, size_t rows, size_t n, const double[] r, const double[] step) -> double {
+    double s = 0.0;
+    for 0..rows : i {
+        double v = r[i];
+        for 0..n : k { v += jac[k * rows + i] * step[k]; }
+        s += v * v;
+    }
+    return s;
+}
+
+function update_diag(const double[] jac, size_t rows, size_t n, double[] diag) -> void {
+    for 0..n : k {
+        double s = 0.0;
+        for 0..rows : i { s += jac[k * rows + i] * jac[k * rows + i]; }
+        double norm = sqrt(s);
+        if (diag[k] == 0.0) { diag[k] = norm == 0.0 ? 1.0 : norm; }
+        else if (norm > diag[k]) { diag[k] = norm; }
+    }
+}
+
+// Fits x in place from its starting values.
+export function<R, J> levenberg_marquardt(R residuals, J jacobian, double[] x, const LmOptions* o) -> Result<string, LmReport> {
+    size_t n = x.len();
+    double[] r;
+    residuals(x, r)!;
+    size_t rows = r.len();
+    double f = squared_norm(r);
+    double[] jac;
+    resize(jac, rows * n);
+    jacobian(x, jac)!;
+    double[] diag;
+    resize(diag, n);
+    update_diag(jac, rows, n, diag);
+    double damping = o.initial_damping;
+    double nu = 2.0;
+    double[] step;
+    double[] trial;
+    double[] r_trial;
+    int it = 0;
+    while (it < o.max_iterations) {
+        ++it;
+        lm_step(jac, rows, n, r, diag, damping, step)!;
+        clear(trial);
+        for 0..n : k { push(trial, x[k] + step[k]); }
+        clear(r_trial);
+        residuals(trial, r_trial)!;
+        if (r_trial.len() != rows) { return Result<string, LmReport>::error(`{r_trial.len()} residuals where there were {rows}`); }
+        double f_trial = squared_norm(r_trial);
+        double predicted = f - model_cost(jac, rows, n, r, step);
+        double rho = predicted > 0.0 ? (f - f_trial) / predicted : -1.0;
+        if (rho > 0.0) {
+            double drop = f - f_trial;
+            for 0..n : k { x[k] = trial[k]; }
+            r = r_trial;
+            f = f_trial;
+            if (drop <= o.cost_tolerance * f || f == 0.0) { break; }
+            jacobian(x, jac)!;
+            update_diag(jac, rows, n, diag);
+            double q = 2.0 * rho - 1.0;
+            damping *= maxv(1.0 / 3.0, 1.0 - q * q * q);
+            nu = 2.0;
+        } else {
+            damping *= nu;
+            nu *= 2.0;
+            if (damping > 1.0e16) { break; }
+        }
+    }
+    // The last call at the x returned (a rejected trial was evaluated after it).
+    clear(r);
+    residuals(x, r)!;
+    LmReport report;
+    report.iterations = it;
+    report.cost = squared_norm(r);
+    return Result<string, LmReport>::ok(report);
+}

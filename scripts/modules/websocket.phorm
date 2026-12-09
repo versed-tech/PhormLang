@@ -1,0 +1,672 @@
+// websocket.phorm — RFC 6455 WebSocket protocol primitives shared by
+// both server (ws_server.phorm) and client (ws_client.phorm) layers.
+//
+// Exposes:
+//   - compute_accept_key — SHA-1+base64 handshake helper.
+//   - WsFrame / ParseResult / WsParser + ws_try_parse_frame — direction-
+//     aware frame parser. `WsParser.client_mode=false` (default) is
+//     server mode: requires the MASK bit and unmasks payloads with the
+//     mask key. `client_mode=true` rejects masked frames (RFC 6455 §5.1:
+//     server→client frames MUST NOT be masked).
+//   - ws_build_frame / ws_build_frame_ex — mask-aware writer. Pass
+//     `mask=0` for server-side (no MASK bit, payload unaltered). Pass
+//     a non-zero mask key for client-side; the MASK bit is set and the
+//     payload is XORed with the mask before framing.
+//   - ws_build_close — Close-frame writer with the same mask param.
+//   - ws_valid_close_code — RFC 6455 §7.4.1 wire-legal close codes.
+//   - WsCloseInfo — payload of the close callback.
+//
+// Server-only API (callbacks, config, broadcast, the connection actor)
+// lives in ws_server.phorm. Client-only API (handshake, recv/send,
+// random masking) lives in ws_client.phorm.
+
+import string;
+import sha1;
+import encoding;
+import array;
+import unicode_utf8;
+
+// RFC 6455 §1.3 GUID. Servers concatenate this to the client's
+// `Sec-WebSocket-Key`, SHA-1 the result, base64-encode, and return
+// the encoded digest as `Sec-WebSocket-Accept`. The string is a
+// fixed protocol constant — the spec quotes the exact characters,
+// no encoding, no whitespace.
+const string _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+// Compute the value the server must place in the
+// `Sec-WebSocket-Accept` response header given the client's
+// `Sec-WebSocket-Key` request header.
+//
+// Reference test vector from RFC 6455 §1.3:
+//   client_key = "dGhlIHNhbXBsZSBub25jZQ=="
+//   accept_key = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+//
+// Caller is responsible for trimming any surrounding whitespace
+// from the header value before calling — this function does no
+// header-syntax tolerance.
+export function compute_accept_key(string client_key) -> string {
+    string concat_ = client_key;
+    append(&concat_, _WS_GUID);
+    Sha1Digest digest = sha1(concat_);
+    // Sha1Digest's bytes are raw (not text); wrap them as a
+    // string of 20 raw octets so base64_encode can process them.
+    // base64_encode walks the string by byte, so non-UTF-8 raw
+    // bytes are fine here.
+    string raw_digest = string(&digest.bytes[0], 20);
+    return base64_encode(raw_digest);
+}
+
+// =============================================================================
+// Frame parsing — RFC 6455 §5
+// =============================================================================
+
+// One parsed frame, payload already unmasked. `mask` is the masking key as
+// the network bytes packed big-endian into a u32 (i.e. byte 0 is in the
+// high 8 bits). `masked` is whether the wire frame had the MASK bit set.
+// `payload` is the raw frame bytes — Text-vs-Binary is the opcode's job,
+// not the payload type's, and the wire is bytes regardless.
+export struct WsFrame {
+    bool fin;
+    u8   opcode;
+    bool masked;
+    u32  mask;
+    u8[] payload;
+};
+
+// ws_try_parse_frame outcome. Need = caller should read more bytes from
+// the socket and call again. Frame = one complete frame consumed (bytes
+// drained from the parser's buffer). Violation(code) = RFC 6455
+// protocol violation; the caller must send a Close frame carrying
+// `code` and then close the socket.
+// A frame the parser refused: the close code to send (1002 protocol, 1007 bad UTF-8, 1009 too big)
+// and the rule it broke, for whoever reports the failure.
+export struct WsViolation {
+    u16 code;
+    const char* why;
+};
+
+export function WsViolation(u16 code, const char* why) -> WsViolation {
+    WsViolation v;
+    v.code = code;
+    v.why =@ why;
+    return v;
+}
+
+export enum ParseResult {
+    Need,
+    Frame(WsFrame),
+    Violation(WsViolation),
+};
+
+// WsCloseInfo — payload delivered to the close callback. Holds the
+// peer's Close-frame code + reason (or the synthetic 1005 when the
+// peer sent no payload). Shared because both server callbacks and
+// client recv consume it.
+export struct WsCloseInfo {
+    u16 code;
+    string reason;
+};
+
+function WsCloseInfo() -> WsCloseInfo {
+    WsCloseInfo result;
+    result.code = 1005;  // RFC 6455 §7.1.5 "no status code"
+    return result;
+}
+
+function WsCloseInfo(const WsCloseInfo* src) -> WsCloseInfo {
+    WsCloseInfo result;
+    result.code = src.code;
+    result.reason = src.reason;
+    return result;
+}
+
+// WsKeepalive — RFC 6455 §5.5.2 ping/pong liveness, as a small piece of
+// state owned by whoever runs the read loop (the WebSocket client's
+// WsClient, the server's ws_connection actor). The owner ticks it from
+// its read loop — no background thread:
+//   - `ws_keepalive_arm` once the connection is live;
+//   - `ws_keepalive_next` before each read to decide how long to wait,
+//     whether to send a Ping now, or whether the Pong watchdog expired
+//     and the connection must be failed;
+//   - `ws_keepalive_pinged` right after sending that Ping;
+//   - `ws_keepalive_on_rx` whenever transport bytes arrive — resets the
+//     idle timer AND clears the Pong watchdog (every production WS stack
+//     treats any inbound frame as proof-of-life, not just a Pong).
+// `idle_ping_ms == 0` disables pinging entirely; `pong_timeout_ms == 0`
+// pings but never enforces a reply ("ping and forget" — keeps NAT
+// entries warm without dropping a slow-but-alive peer).
+export struct WsKeepalive {
+    int  idle_ping_ms;      // 0 = disabled
+    int  pong_timeout_ms;   // 0 = ping but don't enforce a Pong
+    i64  t0;                // timer_start() ref; "now" = timer_elapsed_ms(t0)
+    i64  last_rx_ms;        // when the last inbound byte arrived
+    bool awaiting_pong;
+    i64  ping_sent_ms;
+};
+
+function WsKeepalive() -> WsKeepalive {
+    WsKeepalive result;
+    return result;
+}
+
+// Start the clock. Call once the connection is established. idle == 0
+// leaves keepalive disabled.
+export function ws_keepalive_arm(WsKeepalive* k, int idle_ping_ms, int pong_timeout_ms) -> void {
+    k.idle_ping_ms = idle_ping_ms;
+    k.pong_timeout_ms = pong_timeout_ms;
+    k.t0 = timer_start();
+    k.last_rx_ms = 0;
+    k.awaiting_pong = false;
+    k.ping_sent_ms = 0;
+}
+
+// Transport bytes just arrived: reset the idle timer and clear the Pong
+// watchdog (any inbound frame is proof-of-life — Cowboy, tungstenite,
+// ws, etc. all do this; RFC 6455 §5.5.3 only mandates a Pong, but
+// every framework is more lenient).
+export function ws_keepalive_on_rx(WsKeepalive* k) -> void {
+    if (k.idle_ping_ms > 0) { k.last_rx_ms = i64(timer_elapsed_ms(k.t0)); }
+    k.awaiting_pong = false;
+}
+
+// Record that a keepalive Ping was just sent.
+export function ws_keepalive_pinged(WsKeepalive* k) -> void {
+    k.awaiting_pong = true;
+    k.ping_sent_ms = i64(timer_elapsed_ms(k.t0));
+}
+
+// Decide what the read loop should do next:
+//   0   → no deadline — block on the read indefinitely (keepalive
+//         disabled, or we're "ping-and-forget" awaiting a Pong with no
+//         pong_timeout_ms)
+//   >0  → wait at most this many ms for transport bytes
+//   -1  → send a keepalive Ping now (then call ws_keepalive_pinged)
+//   -2  → the outstanding Ping is unanswered past pong_timeout_ms —
+//         fail the connection
+export function ws_keepalive_next(WsKeepalive* k) -> int {
+    if (k.idle_ping_ms <= 0) { return 0; }
+    i64 now = i64(timer_elapsed_ms(k.t0));
+    if (k.awaiting_pong) {
+        if (k.pong_timeout_ms <= 0) { return 0; }   // ping-and-forget
+        i64 deadline = k.ping_sent_ms + k.pong_timeout_ms;
+        if (now >= deadline) { return -2; }
+        int wait = int(deadline - now);
+        return wait > 0 ? wait : 1;
+    }
+    i64 deadline = k.last_rx_ms + k.idle_ping_ms;
+    if (now >= deadline) { return -1; }
+    int wait = int(deadline - now);
+    return wait > 0 ? wait : 1;
+}
+
+// One WebSocket-level event, a tagged union over the things a handler
+// cares about. Used two ways:
+//   - server (ws_server.phorm): WsCallbacks.on_event — a single
+//     callback alternative to the six per-event slots; the framework
+//     calls it with WsEvent::Text(msg) etc. instead of on_text(msg).
+//     A handler that wants the actor model just does
+//     `send(my_actor, ev)` from inside on_event — it knows its own
+//     actor's type, so no framework-side type erasure is needed.
+//   - client (ws_client.phorm): ws_client_recv returns a WsEvent;
+//     Disconnected = transport EOF without a Close frame.
+// (The server side never produces Disconnected — it just exits the
+// read loop on EOF — so that variant only shows up client-side.)
+// Text carries the validated UTF-8 message as a `string`; Binary carries
+// the raw message bytes as a `u8[]`. The distinction is RFC 6455 §5.6:
+// a Text receiver MUST reject the message (close 1007) if it isn't valid
+// UTF-8, a Binary receiver applies no such constraint — so the two are
+// genuinely different types here, not just a tag. (The parser's
+// reassembly buffer is a `u8[]` either way; the Text edge converts to
+// `string` after the UTF-8 check, which the streaming validator already
+// did over the wire bytes.)
+export enum WsEvent {
+    Text(string),
+    Binary(u8[]),
+    Ping(u8[]),
+    Pong(u8[]),
+    Close(WsCloseInfo),
+    Error(string),
+    Disconnected,
+};
+
+// Per-connection parser state. `buf` accumulates bytes from the socket
+// across reads (a single recv may deliver less than a full frame, or
+// more than one frame). `in_message`/`message_opcode`/`message_payload`
+// reassemble a fragmented message across multiple frames; `message_payload`
+// is a raw `u8[]` (binary messages are bytes, and a text message's bytes
+// only become a `string` at the dispatch edge after the UTF-8 check).
+// `utf8` streams Höhrmann's DFA over text payload bytes as they arrive
+// so invalid UTF-8 rejects on the offending byte rather than after the
+// whole message has been buffered. `max_frame_bytes` and
+// `max_message_bytes` cap memory exposure from a malicious peer.
+//
+// `client_mode` flips the mask-bit expectation: false (server) requires
+// the MASK bit on every inbound frame and unmasks the payload; true
+// (client) requires the MASK bit to be absent and treats the payload
+// as-is (RFC 6455 §5.1).
+export struct WsParser {
+    string buf;
+    bool   in_message;
+    u8     message_opcode;
+    u8[]   message_payload;
+    Utf8State utf8;
+    size_t max_frame_bytes;
+    size_t max_message_bytes;
+
+    // In-flight frame state — set once the current frame's header has
+    // been parsed (cur_active=true), reset to false once the full
+    // frame is extracted and returned. While cur_active is true,
+    // ws_try_parse_frame can stream-validate UTF-8 over partial-payload
+    // bytes as they arrive in the next read, instead of waiting for
+    // the whole frame. That's what lets Autobahn 6.4.3 / 6.4.4 (chops
+    // of a single text frame containing invalid UTF-8) close at 1007
+    // on the bad chop instead of after the full frame buffers — the
+    // distinction the strict spec reading wants and the difference
+    // between OK and NON-STRICT in the report.
+    bool   cur_active;
+    bool   cur_fin;
+    u8     cur_opcode;
+    u32    cur_mask;
+    size_t cur_header_size;       // bytes of header (incl. extended length, mask)
+    size_t cur_payload_len;       // total payload bytes expected in this frame
+    size_t cur_payload_validated; // payload bytes already streamed through utf8_feed
+
+    // permessage-deflate negotiation result, set once at connection
+    // start. When true, the parser tolerates RSV1=1 on data frames and
+    // tracks per-message compression in `cur_message_compressed`; the
+    // FIN handler runs the message through pmd_inflate before
+    // delivering it to the user callback.
+    bool   pmd_active;
+
+    // Per-message compression flag. Per RFC 7692 §7.2.3.1 the RSV1 bit
+    // is meaningful only on the first frame of a fragmented message
+    // (Text/Binary, opcode != Continuation). Captured there and held
+    // for the whole message; cleared at FIN after the inflate step.
+    // Continuation frames MUST NOT set RSV1, and control frames MUST
+    // NOT either — both are rejected as 1002 in the parser.
+    bool   cur_message_compressed;
+
+    // Direction flag. false = server mode (require MASK bit, unmask
+    // payloads). true = client mode (reject masked frames). Default
+    // is server mode; ws_client_connect flips it to true.
+    bool   client_mode;
+};
+
+function WsParser() -> WsParser {
+    WsParser result;
+    // 32 MiB caps — Autobahn 9.1.6 / 9.2.6 send a single 16 MiB frame
+    // and expect the server to either echo or close 1009. Echoing is
+    // the typical behaviour for an echo server; an 8 MiB cap would
+    // force the 1009 path, which Autobahn marks FAILED because the
+    // case waits for an echo before noticing the close.
+    result.max_frame_bytes   = 32 * 1024 * 1024;
+    result.max_message_bytes = 32 * 1024 * 1024;
+    return result;
+}
+
+function _ws_u8(string buf, size_t i) -> u8 {
+    return charAt(buf, i);
+}
+
+function _ws_u16be(string buf, size_t i) -> u16 {
+    u16 hi = _ws_u8(buf, i);
+    u16 lo = _ws_u8(buf, i + 1);
+    return u16((hi << 8) | lo);
+}
+
+function _ws_u64be(string buf, size_t i) -> u64 {
+    u64 v = 0;
+    size_t k = 0;
+    while (k < 8) {
+        v = (v << 8) | _ws_u8(buf, i + k);
+        ++k;
+    }
+    return v;
+}
+
+// Drop the first `n` bytes from buf in place. Used after a frame has
+// been consumed so the parser can keep looking for the next one.
+function _ws_drain(string* buf, size_t n) -> void {
+    if (n >= len(*buf)) {
+        *buf = "";
+        return;
+    }
+    *buf = substr(*buf, n, len(*buf) - n);
+}
+
+// XOR a 4-byte mask over the payload in place. `mask` is the 4 bytes
+// packed big-endian into a u32 (high byte = mask byte 0). RFC 6455 §5.3
+// defines the unmask as `transformed[i] = original[i] ^ mask[i mod 4]`.
+// Also used to APPLY the mask on the encode path (XOR is its own inverse).
+//
+// Backed by simd_xor_repeating_key — SSE2 4-byte broadcast + xor loop,
+// 5.6x faster than the byte-at-a-time scalar on tiny frames (16 B) and
+// 25-28x on 1KB+ payloads. WS frame masking is mandatory on every
+// client→server frame so this is on the hot path.
+function _ws_unmask(u8[]* payload, u32 mask) -> void {
+    u8<4> m;
+    m[0] = u8(mask >> 24);
+    m[1] = u8(mask >> 16);
+    m[2] = u8(mask >> 8);
+    m[3] = u8(mask);
+    simd_xor_repeating_key(begin(*payload), len(*payload), begin(m), 4);
+}
+
+// True for control opcodes (0x8 Close, 0x9 Ping, 0xA Pong). Non-control
+// data opcodes are 0x0 (Continuation), 0x1 (Text), 0x2 (Binary).
+function _ws_is_control(u8 opcode) -> bool {
+    return (opcode & 0x08) != 0;
+}
+
+// Returns true if `opcode` is one of the reserved values 0x3..0x7 or
+// 0xB..0xF — RFC 6455 §5.2 "non-control / control reserved" — which a
+// conforming peer must close with 1002.
+function _ws_reserved_opcode(u8 opcode) -> bool {
+    if (opcode == 0) { return false; }
+    if (opcode == 1) { return false; }
+    if (opcode == 2) { return false; }
+    if (opcode == 0x8) { return false; }
+    if (opcode == 0x9) { return false; }
+    if (opcode == 0xA) { return false; }
+    return true;
+}
+
+// Try to consume one frame from p.buf. See ParseResult above.
+// Implements the protocol checks a single frame can express:
+// RSV/opcode/control-size/control-FIN/MASK-required → 1002, and
+// frame-size cap → 1009. The cross-frame conditions (Continuation
+// without active fragment, Text+invalid UTF-8, etc.) need state across
+// frames, which the WsParser fields above carry.
+// Two-phase incremental parser:
+//   Phase 1 (cur_active=false): try to parse the frame's header (incl.
+//     extended length + mask). On success, cache the header fields and
+//     mark cur_active. Then fall through to phase 2.
+//   Phase 2 (cur_active=true): stream-validate any newly-arrived payload
+//     bytes against UTF-8 (when this frame is text-bearing). On bad UTF-8
+//     return Violation 1007 immediately — without waiting for the full
+//     frame. When the full payload has arrived, extract + return Frame
+//     and reset cur_active. Otherwise return Need.
+export function ws_try_parse_frame(WsParser* p) -> ParseResult {
+    // -------------------------------------------------------------------
+    // Phase 1: parse header if we haven't yet.
+    // -------------------------------------------------------------------
+    if (!p.cur_active) {
+        if (len(p.buf) < 2) { return ParseResult::Need(); }
+
+        u8 b0 = _ws_u8(p.buf, 0);
+        u8 b1 = _ws_u8(p.buf, 1);
+
+        bool fin    = (b0 & 0x80) != 0;
+        bool rsv1   = (b0 & 0x40) != 0;
+        u8   rsv23  =  b0 & 0x30;
+        u8   opcode =  b0 & 0x0F;
+        bool masked = (b1 & 0x80) != 0;
+        u8   base   =  b1 & 0x7F;
+
+        // RSV2/RSV3 are never valid (no supported extension uses them).
+        if (rsv23 != 0)                                { return ParseResult::Violation(WsViolation(1002, "RSV2 or RSV3 set")); }
+        // RSV1 is valid only when permessage-deflate is negotiated AND
+        // only on the first frame of a data message (per RFC 7692 §6.1):
+        // never on a continuation frame, never on a control frame.
+        bool is_first_data_frame = (opcode == 0x1 || opcode == 0x2);
+        if (rsv1) {
+            if (!p.pmd_active)            { return ParseResult::Violation(WsViolation(1002, "RSV1 (compressed) without permessage-deflate negotiated")); }
+            if (!is_first_data_frame)     { return ParseResult::Violation(WsViolation(1002, "RSV1 on a continuation or control frame")); }
+        }
+        if (_ws_reserved_opcode(opcode))                   { return ParseResult::Violation(WsViolation(1002, "a reserved opcode")); }
+        if (_ws_is_control(opcode) && !fin)                { return ParseResult::Violation(WsViolation(1002, "a fragmented control frame")); }
+        if (_ws_is_control(opcode) && base > 125)      { return ParseResult::Violation(WsViolation(1002, "a control frame over 125 bytes")); }
+        // Direction-aware mask check (RFC 6455 §5.1):
+        //   Server reading client→server frames: MUST be masked.
+        //   Client reading server→client frames: MUST NOT be masked.
+        if (p.client_mode) {
+            if (masked)  { return ParseResult::Violation(WsViolation(1002, "a masked frame from the server")); }
+        } else {
+            if (!masked) { return ParseResult::Violation(WsViolation(1002, "an unmasked frame from the client")); }
+        }
+
+        size_t header_size = 2;
+        size_t payload_len = 0;
+        if (base < 126) {
+            payload_len = base;
+        } else if (base == 126) {
+            if (len(p.buf) < header_size + 2) { return ParseResult::Need(); }
+            payload_len = _ws_u16be(p.buf, header_size);
+            header_size += 2;
+        } else {
+            // base == 127 — 8-byte length follows. Most-significant bit must
+            // be 0 per RFC 6455 §5.2.
+            if (len(p.buf) < header_size + 8) { return ParseResult::Need(); }
+            u64 plen64 = _ws_u64be(p.buf, header_size);
+            // u64(1), NOT 1: this cast CHANGES MEANING and is not noise. A bare
+            // literal is an int, so `1 << 63` is a 32-bit shift by 63 -- the
+            // compiler rejects it outright, which is the good case; silently
+            // wrapping would have been the bad one.
+            if ((plen64 & (u64(1) << 63)) != 0) {
+                return ParseResult::Violation(WsViolation(1002, "a 64-bit length with its top bit set"));
+            }
+            payload_len = plen64;
+            header_size += 8;
+        }
+
+        if (payload_len > p.max_frame_bytes) {
+            return ParseResult::Violation(WsViolation(1009, "a frame over the size limit"));
+        }
+
+        // Mask key (server-mode only; client-mode rejected masked
+        // frames above, so masked==false here).
+        u32 mask = 0;
+        if (masked) {
+            if (len(p.buf) < header_size + 4) { return ParseResult::Need(); }
+            mask = u32(_ws_u8(p.buf, header_size)) << 24;
+            mask |= (u32(_ws_u8(p.buf, header_size + 1)) << 16);
+            mask |= (u32(_ws_u8(p.buf, header_size + 2)) << 8);
+            mask |=  u32(_ws_u8(p.buf, header_size + 3));
+            header_size += 4;
+        }
+
+        // Cache the parsed header and mark the frame in-flight. The
+        // first new-text-frame branch resets parser.utf8 so streaming
+        // validation starts from a clean DFA state; for continuation
+        // frames we keep the existing state so a multibyte sequence
+        // straddling a fragment boundary still validates correctly.
+        p.cur_active = true;
+        p.cur_fin = fin;
+        p.cur_opcode = opcode;
+        p.cur_mask = mask;
+        p.cur_header_size = header_size;
+        p.cur_payload_len = payload_len;
+        p.cur_payload_validated = 0;
+
+        if (opcode == 0x1 && !p.in_message) {
+            p.utf8.state = 0;
+        }
+
+        // Capture the per-message compressed flag. RSV1 is meaningful
+        // only on the first frame of a data message (already validated
+        // above); the flag rides along through any continuation frames
+        // until the FIN handler inflates the assembled bytes.
+        if (is_first_data_frame && !p.in_message) {
+            p.cur_message_compressed = rsv1;
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Phase 2a: stream-validate UTF-8 over any newly-arrived payload
+    // bytes. Active for text frames (opcode 0x1) and continuation
+    // frames of an in-progress text message.
+    // -------------------------------------------------------------------
+    bool is_text_payload = (p.cur_opcode == 0x1) ||
+                            (p.cur_opcode == 0x0 && p.in_message &&
+                             p.message_opcode == 0x1);
+    // Streaming UTF-8 validation runs over the as-wire bytes — for a
+    // compressed message those bytes are deflate, not UTF-8. Defer
+    // validation to the FIN handler, which runs it after the inflate
+    // step on the decoded text.
+    if (is_text_payload && p.cur_message_compressed) { is_text_payload = false; }
+    if (is_text_payload) {
+        size_t bytes_in_buf      = len(p.buf);
+        size_t payload_start     = p.cur_header_size;
+        size_t payload_avail_buf = bytes_in_buf > payload_start
+            ? bytes_in_buf - payload_start
+            : 0;
+        size_t payload_avail = payload_avail_buf < p.cur_payload_len
+            ? payload_avail_buf
+            : p.cur_payload_len;
+
+        size_t i = p.cur_payload_validated;
+        while (i < payload_avail) {
+            u8 raw = _ws_u8(p.buf, payload_start + i);
+            // Demask byte: mask key is 4 bytes, applied modulo position.
+            // Most-significant byte of mask covers payload byte 0. For
+            // client-mode (no mask) cur_mask=0, so demasked = raw.
+            u8 shift = u8(8 * (3 - (i & 3)));
+            u8 mb    = u8((p.cur_mask >> shift) & 0xFF);
+            u8 demasked = raw ^ mb;
+            u32 r = utf8_feed(&p.utf8, demasked);
+            if (r == 12) {
+                // Reset frame state so the violation isn't held against
+                // any future call (caller is about to close anyway).
+                p.cur_active = false;
+                return ParseResult::Violation(WsViolation(1007, "text that is not UTF-8"));
+            }
+            ++i;
+        }
+        p.cur_payload_validated = i;
+    }
+
+    // -------------------------------------------------------------------
+    // Phase 2b: have we received the whole payload yet?
+    // -------------------------------------------------------------------
+    size_t total = p.cur_header_size + p.cur_payload_len;
+    if (len(p.buf) < total) { return ParseResult::Need(); }
+
+    // -------------------------------------------------------------------
+    // Phase 3: extract the complete frame, reset in-flight state.
+    // -------------------------------------------------------------------
+    // Copy the payload bytes straight out of the (string) socket buffer
+    // into a u8[], with no intermediate substr-string. One copy.
+    u8[] payload = Array<u8>(data(p.buf) +@ p.cur_header_size, p.cur_payload_len);
+    if (p.cur_mask != 0) {
+        _ws_unmask(&payload, p.cur_mask);
+    }
+    _ws_drain(&p.buf, total);
+
+    WsFrame f;
+    f.fin     = p.cur_fin;
+    f.opcode  = p.cur_opcode;
+    f.masked  = (p.cur_mask != 0);
+    f.mask    = p.cur_mask;
+    f.payload = payload;
+
+    p.cur_active = false;
+    return ParseResult::Frame(f);
+}
+
+// =============================================================================
+// Frame writing — mask-aware (RFC 6455 §5.3)
+// =============================================================================
+//
+// `mask=0` means write an unmasked frame (server→client direction).
+// Any non-zero mask sets the MASK bit and XORs the payload with the
+// mask key before framing (client→server direction). The mask key is
+// packed big-endian into a u32 (high byte = mask byte 0).
+
+// One-shot frame writer. opcode is the 4-bit value; FIN is always set
+// (no fragmentation on send). `mask` selects direction (see above).
+// Returns the framed bytes ready for io_write_all.
+export function ws_build_frame(u8 opcode, u8[] payload, u32 mask) -> u8[] {
+    return ws_build_frame_ex(opcode, payload, false, mask);
+}
+
+// Same as ws_build_frame but lets the caller set the RSV1 bit. Used
+// by the permessage-deflate send paths to mark a frame as carrying a
+// deflate-compressed payload. RSV1 is only valid on the *first* frame
+// of a data message — we don't fragment on send, so every frame is
+// also the last.
+export function ws_build_frame_ex(u8 opcode, u8[] payload, bool rsv1, u32 mask) -> u8[] {
+    u8[] out;
+    // ONE cast, at the point where narrowing actually happens. A binary op
+    // promotes to int even when both sides are u8, so the result of
+    // `0x80 | (opcode & 0x0F)` is an int no matter how the literals are
+    // spelled -- casting them individually would move the cast away from the
+    // conversion it is really for.
+    u8 b0 = u8(0x80 | (opcode & 0x0F));
+    if (rsv1) { b0 |= 0x40; }
+    push(out, b0);
+
+    bool use_mask = (mask != 0);
+    size_t plen = len(payload);
+    u8 mask_bit = use_mask ? 0x80 : 0;
+    if (plen < 126) {
+        push(out, mask_bit | u8(plen));
+    } else if (plen <= 0xFFFF) {
+        // u8(...) IS REQUIRED, and not for the usual "narrowing is explicit"
+        // reason alone: `mask_bit | 126` is an int expression, and whether it
+        // resolves against `push(Array<u8>, u8)` depends on that specialization
+        // having ALREADY been instantiated earlier in the module. It is here
+        // (the `push(out, b0)` above does it), so the bare form compiles -- but
+        // it is compiling by accident, and anything that perturbs instantiation
+        // order breaks it.
+        push(out, u8(mask_bit | 126));
+        push(out, u8(plen >> 8));
+        push(out, u8(plen));
+    } else {
+        push(out, u8(mask_bit | 127));
+        size_t k = 0;
+        while (k < 8) {
+            size_t shift = (7 - k) * 8;
+            push(out, u8(plen >> shift));
+            ++k;
+        }
+    }
+
+    if (use_mask) {
+        // Emit the 4-byte mask key, then the masked payload.
+        push(out, u8(mask >> 24));
+        push(out, u8(mask >> 16));
+        push(out, u8(mask >> 8));
+        push(out, u8(mask));
+        // Mask into a temp and append (the input is by-value — mutating
+        // it would corrupt the caller's buffer; for u8[] by-value is a
+        // shared thin pointer, so the deep copy here is required).
+        u8[] masked = payload;
+        _ws_unmask(&masked, mask);
+        append(out, begin(masked), len(masked));
+    } else {
+        append(out, begin(payload), len(payload));
+    }
+    return out;
+}
+
+// Build a Close (opcode 0x8) frame carrying a 2-byte big-endian close
+// code and an optional UTF-8 reason. Pass reason="" for "code only".
+// `mask` selects direction (server passes 0; client passes its random
+// mask key).
+export function ws_build_close(u16 code, string reason, u32 mask) -> u8[] {
+    u8[] body;
+    push(body, u8(code >> 8));
+    push(body, u8(code));
+    append(body, data(reason), len(reason));
+    return ws_build_frame(0x8, body, mask);
+}
+
+// True if `code` is a valid Close status code that may legitimately
+// appear on the wire from a peer. Rejects:
+//   - 0..999     reserved for non-WS uses (RFC 6455 §7.4.1).
+//   - 1004       reserved (no current meaning).
+//   - 1005       MUST NOT appear on the wire (used by libraries to
+//                signal "no code received"; §7.4.1).
+//   - 1006       MUST NOT appear on the wire (abnormal close marker).
+//   - 1015       MUST NOT appear on the wire (TLS handshake failure).
+//   - 1016..2999 reserved for future protocol/extension use.
+//   - >= 5000    out of allocated space.
+// Valid: 1000-1003, 1007-1014, 3000-4999.
+export function ws_valid_close_code(u16 code) -> bool {
+    if (code < 1000) { return false; }
+    if (code == 1004 || code == 1005 || code == 1006 ||
+        code == 1015) { return false; }
+    if (code >= 1016 && code <= 2999) { return false; }
+    if (code >= 5000) { return false; }
+    return true;
+}

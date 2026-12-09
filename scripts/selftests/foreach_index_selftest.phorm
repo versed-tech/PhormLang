@@ -1,0 +1,59 @@
+// Self-test: a for-each's `, i` counter counts 0, 1, 2, ... on every iteration path
+// (array, fixed buffer, iterator struct, coroutine), read plainly and through its
+// address. On the iterator-struct path (oset / uset) a counter set to 0 inside the
+// BODY reads 0 every iteration, and its increment can skip silently when the counter
+// is not register-homed. One declaration and one increment serve all four.
+import array;
+import oset;
+import testkit;
+
+function peek(size_t* p) -> size_t { return *p; }
+
+coroutine three() -> int {
+    yield 1;
+    yield 2;
+    yield 3;
+}
+
+function main() -> int {
+    expect_checks(8);
+    int fails = 0;
+    int[] arr;
+    push(arr, 5);
+    push(arr, 6);
+    push(arr, 7);
+    int<3> buf;
+    oset<int> set;
+    add(set, 5);
+    add(set, 6);
+    add(set, 7);
+
+    size_t a = 0;
+    for arr : x, i { a += i; }
+    fails += eq_i("array index", int(a), 3);
+    size_t aa = 0;
+    for arr : x, i { aa += peek(&i); }
+    fails += eq_i("array index through its address", int(aa), 3);
+
+    size_t b = 0;
+    for buf : x, i { b += i; }
+    fails += eq_i("buffer index", int(b), 3);
+    size_t ba = 0;
+    for buf : x, i { ba += peek(&i); }
+    fails += eq_i("buffer index through its address", int(ba), 3);
+
+    size_t s = 0;
+    for set : x, i { s += i; }
+    fails += eq_i("oset index", int(s), 3);
+    size_t sa = 0;
+    for set : x, i { sa += peek(&i); }
+    fails += eq_i("oset index through its address", int(sa), 3);
+
+    size_t c = 0;
+    for three() : y, i { c += i; }
+    fails += eq_i("coroutine index", int(c), 3);
+    size_t ca = 0;
+    for three() : y, i { ca += peek(&i); }
+    fails += eq_i("coroutine index through its address", int(ca), 3);
+    return fails;
+}

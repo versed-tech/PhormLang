@@ -1,0 +1,19 @@
+// Self-test: a specialization whose body needs itself is built once. Array<Tree>'s copy
+// constructor, for a Tree holding an Array<Tree>, built on demand (spec_self_copy_mod), asked for
+// itself while being built and was built twice, which the module writer refused. Compiling the
+// fixture at all is the check; the copies are checked to be deep.
+import string;
+import testkit;
+import spec_self_copy_mod;
+
+function main() -> int {
+    int fails = 0;
+    Table a;
+    add(&a, "x", 1);
+    grow(&a, "x", 2);
+    const Table b = a;
+    grow(&a, "x", 3);
+    fails += eq_i("the original grew", kids_of(&a, "x"), 2);
+    fails += eq_i("the copy is its own", kids_of(&b, "x"), 1);
+    return fails;
+}

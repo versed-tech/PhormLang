@@ -1,0 +1,113 @@
+// Self-test: a temporary is destroyed at the end of its full statement, newest first --
+// the C++ rule (clang ExprWithCleanups, gcc CLEANUP_POINT_EXPR), however the callee returns:
+// a named local, or a struct literal (which also makes the callee inlinable).
+import string;
+import result;
+import testkit;
+
+string g_log;
+
+struct Tag { int id; };
+destructor Tag { g_log += `~{this.id}`; }
+
+// A temporary held in a frame slot rather than a register: over 8 bytes.
+struct Wide { int id; i64 pad; };
+destructor Wide { g_log += `w{this.id}`; }
+
+function local_tag(int id) -> Tag { Tag t; t.id = id; return t; }
+function literal_tag(int id) -> Tag { return Tag{id}; }
+#inline function inline_tag(int id) -> Tag { return Tag{id}; }
+#noinline function called_tag(int id) -> Tag { return Tag{id}; }
+function wide(int id) -> Wide { return Wide{id, 0}; }
+
+function expr_stmt_local() -> string {
+    g_log = "";
+    g_log += `={local_tag(4).id + local_tag(5).id}`;
+    g_log += ";";
+    return g_log;
+}
+
+function decl_local() -> string {
+    g_log = "";
+    int s = local_tag(4).id + local_tag(5).id;
+    g_log += `={s}`;
+    return g_log;
+}
+
+function decl_literal() -> string {
+    g_log = "";
+    int s = literal_tag(4).id + literal_tag(5).id;
+    g_log += `={s}`;
+    return g_log;
+}
+
+function decl_inline() -> string {
+    g_log = "";
+    int s = inline_tag(4).id + inline_tag(5).id;
+    g_log += `={s}`;
+    return g_log;
+}
+
+function decl_called() -> string {
+    g_log = "";
+    int s = called_tag(4).id + called_tag(5).id;
+    g_log += `={s}`;
+    return g_log;
+}
+
+function decl_wide() -> string {
+    g_log = "";
+    int s = wide(4).id + wide(5).id;
+    g_log += `={s}`;
+    return g_log;
+}
+
+// The variable outlives the statement; only the temporaries die with it.
+function decl_keeps_variable() -> string {
+    g_log = "";
+    {
+        Tag kept = local_tag(1);
+        int s = literal_tag(2).id;
+        g_log += `={s}`;
+    }
+    return g_log;
+}
+
+// A buffer literal copying an lvalue string is the statement's only owned temporary: its scope
+// must still end, or the copy leaks (the runner's ledger reports it).
+function buffer_literal_copy() -> int {
+    string s = "a string long enough to own a heap buffer, 0123456789";
+    string[] v = [s];
+    return int(len(v));
+}
+
+#noinline function fails(bool f) -> Result<string, int> {
+    if (f) { return Result<string, int>::error(string("no")); }
+    return Result<string, int>::ok(7);
+}
+
+// Leaving the statement early (`!` returns the error) still destroys its temporaries.
+function early_exit(bool f) -> Result<string, int> {
+    int v = literal_tag(3).id + fails(f)!;
+    return Result<string, int>::ok(v);
+}
+
+function main() -> int {
+    int fails_ = 0;
+    fails_ += eq_s("expression statement, callee returns a local", expr_stmt_local(), "~5~4=9;");
+    fails_ += eq_s("declaration, callee returns a local", decl_local(), "~5~4=9");
+    fails_ += eq_s("declaration, callee returns a literal", decl_literal(), "~5~4=9");
+    fails_ += eq_s("declaration, callee inlined", decl_inline(), "~5~4=9");
+    fails_ += eq_s("declaration, callee called", decl_called(), "~5~4=9");
+    fails_ += eq_s("declaration, temporary held in a slot", decl_wide(), "w5w4=9");
+    fails_ += eq_s("the declared variable outlives its statement", decl_keeps_variable(), "~2=2~1");
+    fails_ += eq_i("a buffer literal's copied element", buffer_literal_copy(), 1);
+
+    g_log = "";
+    Result<string, int> r = early_exit(true);
+    fails_ += eq_s("an early exit destroys the statement's temporaries", g_log, "~3");
+    g_log = "";
+    Result<string, int> k = early_exit(false);
+    fails_ += eq_s("the normal exit destroys them once", g_log, "~3");
+    return fails_;
+}

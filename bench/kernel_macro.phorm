@@ -1,0 +1,114 @@
+// bench/kernel_macro.phorm — the `@kernel` decorator.
+//
+// Generates the per-kernel harness boilerplate (NOT main — the harness lists
+// which kernels to run). Applied to a `run` function that takes the kernel's
+// State*; given the names of the setup / per-rep-prep / checksum functions, it
+// emits a uniform `_<name>_bench(int reps) -> i64` that:
+//   - calls setup() once (State by value; `auto` so we don't need its type),
+//   - warms up: the same prep + call, untimed, for bench_warmup_us() (at least once),
+//   - per rep: bench_clobber(&st), optional prep(&st), then the timed call under a ProfileZone
+//     named <name> (so profile_zones() yields one raw sample per rep),
+//   - returns checksum(&st) for the caller to verify.
+//
+// Usage (in bench/kernel_harness.phorm, where MatmulState/matmul_setup/... are in scope):
+//
+//   @kernel("matmul_tiled", "matmul_setup", "matmul_zero_c", "matmul_checksum")
+//   function run_matmul_tiled(MatmulState* s) -> void {
+//       tiled(s.A, s.B, s.C, s.n, s.Bsize);
+//   }
+//   // -> also defines `_matmul_tiled_bench(int reps) -> i64`.
+//
+// Pass "" for prep when the kernel needs no per-rep reset.
+
+import macro;
+import string;
+import profile;
+
+// Timed single calls per kernel per process (kernels/cpp/harness.cpp's REPS).
+// A function, not an exported const: an imported literal const reads zero.
+export function bench_reps() -> int { return 5; }
+
+// Untimed calls before the timed ones, for at least this long (and at least one call):
+// kernels/cpp/harness.cpp's WARMUP_US. The core can start a kernel below its clock and
+// ramp up mid-measurement -- a register-only add chain timed beside abs_diff_sum slowed in
+// exactly the calls the kernel did -- and over 24 processes the kernel settled after
+// 68..1460 us of running (23 of them within 600). Five ~12 us calls ended inside that in
+// ~40% of processes. 3 ms is twice the worst seen.
+export function bench_warmup_us() -> double { return 3000.0; }
+
+// Fastest raw sample of zone `name` (level 1 of the two-level statistic; the
+// driver takes the trimmed mean across processes). `found` is false when the
+// zone never ran.
+export function zone_min_us(const ZoneStat[] zs, const string name, bool* found) -> double {
+    double best = 1e18;
+    found = false;
+    for zs : z {
+        if (zone_name(z) == name) {   // ZoneStat carries an interned name_id, not a name string
+            if (z.self_us < best) { best = z.self_us; }
+            found = true;
+        }
+    }
+    return best;
+}
+
+export function report_min(ZoneStat[] zs, string name) -> void {
+    bool found = false;
+    double best = zone_min_us(zs, name, &found);
+    if (found) { print(`BENCHRESULT {name} {best} us`); }
+}
+
+// The harness's `volatile` (kernels/cpp/harness.cpp reads its inputs through
+// volatile globals): once per rep the state's address goes to a call that WRITES
+// memory, so the compiler must assume the state changed and re-read the kernel's
+// inputs. Without it `run` inlines, `st` never escapes, and a CONST kernel
+// (`cp_run(s.iters, s.n)`) is CsePureCalls-merged across the unrolled reps --
+// every rep after the first times an empty zone and the min reads 0 us.
+u8* g_bench_escape;
+export #noinline function bench_clobber(u8* p) -> void { g_bench_escape =@ p; }
+
+// Whether `name` is in the comma-separated kernel list `filter` (the harness's argv[1]); an
+// empty list holds every kernel. Comma-bound both sides, so only a whole name matches ("mat"
+// is not "matmul_naive").
+export function _want(const string filter, const string name) -> bool {
+    if (empty(filter)) { return true; }
+    return find(`,{filter},`, `,{name},`) != NPOS;
+}
+
+export function kernel(Syntax fn, string kname, string setup,
+                       string prep, string checksum) -> Syntax {
+    if (!fn.is_function()) {
+        return compile_error("@kernel: must decorate a function");
+    }
+    string run = fn.name();
+
+    // Optional per-rep prep line (e.g. zero the matmul C buffer).
+    string prepline;
+    if (!empty(prep)) {
+        prepline = `        {prep}(&st);
+`;
+    }
+
+    // The generated bench adapter. `{{`/`}}` are literal braces; no nested
+    // backticks (keeps the generator simple). setup/checksum/State are resolved
+    // in the scope where this expands (bench/kernel_harness.phorm).
+    string src = `function _{kname}_bench(int reps) -> i64 {{
+    auto st = {setup}();
+    u64 __w = timer_start();
+    while (true) {{
+        bench_clobber(&st);
+{prepline}        {run}(&st);
+        if (timer_elapsed_us(__w) >= bench_warmup_us()) {{ break; }}
+    }}
+    for 0..reps : __r {{
+        bench_clobber(&st);
+{prepline}        {{ ProfileZone __z = "{kname}"; {run}(&st); }}
+    }}
+    return {checksum}(&st);
+}}`;
+
+    char* src_c = data(&src);
+    return quote {
+        $fn;
+        #src_c;
+    };
+}

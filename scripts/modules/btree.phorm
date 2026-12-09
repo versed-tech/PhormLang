@@ -1,0 +1,574 @@
+// btree -- the B-tree of order 10 behind every ordered container (`oset`, `omap`), written
+// ONCE: the search, the lookup, insertion with its splits, deletion with its borrows and
+// merges, clone and teardown, and the in-order walk for both iterators of each container.
+// The containers differ only in what a node carries beside its keys, so the tree cannot
+// differ between them.
+//
+// A NODE is a struct with `num_keys`, `is_leaf`, `keys<_BT_MAX_KEYS>` and
+// `children<_BT_ORDER>`. What a slot holds beyond its key is the container's business, so
+// every function here that creates, moves, stores or destroys a slot calls an overload the
+// container defines on its own node type (found through the node's module):
+//
+//     _bt_new_node(like) -> N        a zeroed node of the same type as `like` (may be null)
+//     _bt_move_slot(dst, di, src, si) copy slot `si` of `src` over slot `di` of `dst`
+//     _bt_store(node, i, key, val)   write a new entry into slot `i`
+//     _bt_update(node, i, val)       the key is already present: replace its value
+//     _bt_retire(node, lo, hi)       destroy and zero slots [lo, hi)
+//     _bt_release(node, lo, hi)      destroy slots [lo, hi) of a node about to be freed
+//
+// oset's entry is its key alone: it passes the key as its own value, and its value hooks
+// ignore it.
+//
+// THE RETIRE RULE. Every slot movement here is an ASSIGNMENT, which copy-constructs and
+// leaves the source owning its original. Whenever `num_keys` then shrinks past those slots,
+// nothing can reach them again -- `_bt_free_subtree` walks `k < num_keys` -- so the strays
+// leak. That happens at every split, every borrow, every merge and every leaf delete, which
+// is why each of those sites retires what it strands BEFORE the count drops (each site
+// independently, checked by the oset and omap self-tests' `alloc_live_count`). The zeroing is not decoration: the next insert ASSIGNS into a retired slot, and
+// an assignment destroys the old contents first, so stale bits would be freed twice.
+//
+// Mirrored by bench/cpp_std/btree.hpp for the C++ twins: a cross-language row is only a row
+// while the two implementations match.
+
+export const size_t _BT_ORDER = 10;
+export const size_t _BT_MAX_KEYS = 9;
+export const size_t _BT_MIN_KEYS = 4;
+
+// --- Search and lookup ---
+
+// Binary search: index of the first key >= `key`.
+export function<N, K> _bt_search(const N* node, const K key) -> size_t {
+    size_t lo = 0;
+    size_t hi = node.num_keys;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (node.keys[mid] < key) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// The node under `root` holding `key`, with the key's index there in `pos`; null when the
+// tree has no such key.
+export function<N, K> _bt_find(N root, const K key, size_t* pos) -> N {
+    auto node = root;
+    while (node !=@ null) {
+        size_t p = _bt_search(node, key);
+        if (p < node.num_keys && node.keys[p] == key) {
+            pos = p;
+            return node;
+        }
+        if (node.is_leaf != 0) { break; }
+        node =@ node.children[p];
+    }
+    node =@ null;
+    return node;
+}
+
+// --- Insertion ---
+
+// Split the full child `ci` of `parent`: keys[4] is promoted into `parent` and keys[5..8]
+// go to a new sibling.
+export function<N> _bt_split_child(N parent, size_t ci) -> void {
+    auto child = parent.children[ci];
+    auto sibling = _bt_new_node(child);
+    sibling.is_leaf = child.is_leaf;
+    sibling.num_keys = _BT_MIN_KEYS;
+    size_t i = 0;
+    while (i < _BT_MIN_KEYS) {
+        _bt_move_slot(sibling, i, child, i + 5);
+        ++i;
+    }
+    if (child.is_leaf == 0) {
+        i = 0;
+        while (i <= _BT_MIN_KEYS) {
+            sibling.children[i] =@ child.children[i + 5];
+            ++i;
+        }
+    }
+    child.num_keys = _BT_MIN_KEYS;
+    size_t j = parent.num_keys;
+    while (j > ci) {
+        parent.children[j + 1] =@ parent.children[j];
+        --j;
+    }
+    parent.children[ci + 1] =@ sibling;
+    j = parent.num_keys;
+    while (j > ci) {
+        _bt_move_slot(parent, j, parent, j - 1);
+        --j;
+    }
+    _bt_move_slot(parent, ci, child, _BT_MIN_KEYS);
+    parent.num_keys = parent.num_keys + 1;
+
+    // `child` kept slots [0, 4); slot 4 was promoted and [5, 9) copied to the sibling, so it
+    // still owns all five originals while its count says 4 -- without this, a container of
+    // managed keys would leak on the ORDINARY INSERT path, simply by growing past one node.
+    // After the promotion, which reads slot 4.
+    _bt_retire(child, _BT_MIN_KEYS, _BT_MAX_KEYS);
+}
+
+// Insert into a node known not to be full. True when the key was new; a present key has its
+// value replaced instead.
+export function<N, K, X> _bt_insert_nonfull(N node, const K key, const X val) -> bool {
+    size_t pos = _bt_search(node, key);
+    if (pos < node.num_keys && node.keys[pos] == key) {
+        _bt_update(node, pos, val);
+        return false;
+    }
+    if (node.is_leaf != 0) {
+        size_t i = node.num_keys;
+        while (i > pos) {
+            _bt_move_slot(node, i, node, i - 1);
+            --i;
+        }
+        _bt_store(node, pos, key, val);
+        node.num_keys = node.num_keys + 1;
+        return true;
+    }
+    auto child = node.children[pos];
+    if (child.num_keys == _BT_MAX_KEYS) {
+        _bt_split_child(node, pos);
+        if (node.keys[pos] == key) {
+            _bt_update(node, pos, val);
+            return false;
+        }
+        if (node.keys[pos] < key) {   // `<` and `==` are the key contract, not `>`
+            ++pos;
+        }
+        child =@ node.children[pos];
+    }
+    return _bt_insert_nonfull(child, key, val);
+}
+
+// `add` / `set`: insert under `root`, which grows a level when it is full; returns the root,
+// with `added` true when the key was new.
+export function<N, K, X> _bt_insert(N root, const K key, const X val, bool* added) -> N {
+    if (root ==@ null) {
+        N fresh = _bt_new_node(root);
+        fresh.is_leaf = 1;
+        _bt_store(fresh, 0, key, val);
+        fresh.num_keys = 1;
+        added = true;
+        return fresh;
+    }
+    N top = root;
+    if (root.num_keys == _BT_MAX_KEYS) {
+        top =@ _bt_new_node(root);
+        top.is_leaf = 0;
+        top.children[0] =@ root;
+        _bt_split_child(top, 0);
+    }
+    added = _bt_insert_nonfull(top, key, val);
+    return top;
+}
+
+// --- Deletion ---
+
+// Borrow a slot from the left sibling of child `idx`.
+export function<N> _bt_borrow_prev(N parent, size_t idx) -> void {
+    auto child = parent.children[idx];
+    auto left = parent.children[idx - 1];
+    size_t i = child.num_keys;
+    while (i > 0) {
+        _bt_move_slot(child, i, child, i - 1);
+        --i;
+    }
+    if (child.is_leaf == 0) {
+        i = child.num_keys + 1;
+        while (i > 0) {
+            child.children[i] =@ child.children[i - 1];
+            --i;
+        }
+    }
+    _bt_move_slot(child, 0, parent, idx - 1);
+    _bt_move_slot(parent, idx - 1, left, left.num_keys - 1);
+    if (child.is_leaf == 0) {
+        child.children[0] =@ left.children[left.num_keys];
+    }
+    child.num_keys = child.num_keys + 1;
+    // `left` gave its last entry to the parent by COPY and still owns the original.
+    _bt_retire(left, left.num_keys - 1, left.num_keys);
+    left.num_keys = left.num_keys - 1;
+}
+
+// Borrow a slot from the right sibling of child `idx`.
+export function<N> _bt_borrow_next(N parent, size_t idx) -> void {
+    auto child = parent.children[idx];
+    auto right = parent.children[idx + 1];
+    _bt_move_slot(child, child.num_keys, parent, idx);
+    _bt_move_slot(parent, idx, right, 0);
+    size_t i = 0;
+    while (i < right.num_keys - 1) {
+        _bt_move_slot(right, i, right, i + 1);
+        ++i;
+    }
+    if (child.is_leaf == 0) {
+        child.children[child.num_keys + 1] =@ right.children[0];
+        i = 0;
+        while (i < right.num_keys) {
+            right.children[i] =@ right.children[i + 1];
+            ++i;
+        }
+    }
+    child.num_keys = child.num_keys + 1;
+    // The shift-left left a duplicate of the final entry in the slot the count now drops.
+    _bt_retire(right, right.num_keys - 1, right.num_keys);
+    right.num_keys = right.num_keys - 1;
+}
+
+// Merge children `idx` and `idx + 1`, pulling the separator `parent` slot `idx` down.
+export function<N> _bt_merge(N parent, size_t idx) -> void {
+    auto left = parent.children[idx];
+    auto right = parent.children[idx + 1];
+    _bt_move_slot(left, left.num_keys, parent, idx);
+    size_t i = 0;
+    while (i < right.num_keys) {
+        _bt_move_slot(left, left.num_keys + 1 + i, right, i);
+        ++i;
+    }
+    if (left.is_leaf == 0) {
+        i = 0;
+        while (i <= right.num_keys) {
+            left.children[left.num_keys + 1 + i] =@ right.children[i];
+            ++i;
+        }
+    }
+    left.num_keys = left.num_keys + 1 + right.num_keys;
+    i = idx;
+    while (i < parent.num_keys - 1) {
+        _bt_move_slot(parent, i, parent, i + 1);
+        parent.children[i + 1] =@ parent.children[i + 2];
+        ++i;
+    }
+    // The separator that moved into `left` leaves a duplicate in the parent's last slot.
+    _bt_retire(parent, parent.num_keys - 1, parent.num_keys);
+    parent.num_keys = parent.num_keys - 1;
+
+    // `right`'s entries were COPIED into `left`, so `right` still owns every original, and a
+    // raw `free` releases the node's memory and nothing else. Destroy them first -- and not
+    // through `_bt_free_subtree`, which would also recurse into the children just
+    // re-parented into `left`.
+    _bt_release(right, 0, right.num_keys);
+    free(right);
+}
+
+// Ensure child `idx` has more than the minimum before descending into it.
+export function<N> _bt_fill_child(N parent, size_t idx) -> void {
+    if (idx > 0) {
+        auto left = parent.children[idx - 1];
+        if (left.num_keys > _BT_MIN_KEYS) {
+            _bt_borrow_prev(parent, idx);
+            return;
+        }
+    }
+    if (idx < parent.num_keys) {
+        auto right = parent.children[idx + 1];
+        if (right.num_keys > _BT_MIN_KEYS) {
+            _bt_borrow_next(parent, idx);
+            return;
+        }
+    }
+    if (idx < parent.num_keys) {
+        _bt_merge(parent, idx);
+    } else {
+        _bt_merge(parent, idx - 1);
+    }
+}
+
+// Delete `key` from the subtree under `node`. True when it was found and removed.
+export function<N, K> _bt_delete_from(N node, const K key) -> bool {
+    size_t pos = _bt_search(node, key);
+    if (pos < node.num_keys && node.keys[pos] == key) {
+        if (node.is_leaf != 0) {
+            size_t i = pos;
+            while (i < node.num_keys - 1) {
+                _bt_move_slot(node, i, node, i + 1);
+                ++i;
+            }
+            // The shift destroys the removed entry by assigning over it, but strands a
+            // duplicate in the last slot -- and strands the entry itself when it WAS the
+            // last, because then the loop never runs.
+            _bt_retire(node, node.num_keys - 1, node.num_keys);
+            node.num_keys = node.num_keys - 1;
+            return true;
+        }
+        // Internal: replace with the predecessor or the successor, then delete that.
+        auto left_child = node.children[pos];
+        auto right_child = node.children[pos + 1];
+        if (left_child.num_keys > _BT_MIN_KEYS) {
+            auto cur = left_child;
+            while (cur.is_leaf == 0) {
+                cur =@ cur.children[cur.num_keys];
+            }
+            K pred_key = cur.keys[cur.num_keys - 1];
+            _bt_move_slot(node, pos, cur, cur.num_keys - 1);
+            return _bt_delete_from(left_child, pred_key);
+        }
+        if (right_child.num_keys > _BT_MIN_KEYS) {
+            auto cur = right_child;
+            while (cur.is_leaf == 0) {
+                cur =@ cur.children[0];
+            }
+            K succ_key = cur.keys[0];
+            _bt_move_slot(node, pos, cur, 0);
+            return _bt_delete_from(right_child, succ_key);
+        }
+        _bt_merge(node, pos);
+        return _bt_delete_from(left_child, key);
+    }
+    if (node.is_leaf != 0) { return false; }
+    auto child = node.children[pos];
+    if (child.num_keys <= _BT_MIN_KEYS) {
+        _bt_fill_child(node, pos);
+        // A merge can leave `pos` one past the end.
+        if (pos > node.num_keys) {
+            pos = node.num_keys;
+        }
+        child =@ node.children[pos];
+    }
+    return _bt_delete_from(child, key);
+}
+
+// `remove`: delete `key` under `root`, which loses a level when it empties; returns the root,
+// with `removed` true when the key was found.
+export function<N, K> _bt_remove(N root, const K key, bool* removed) -> N {
+    removed = false;
+    if (root ==@ null) { return root; }
+    if (!_bt_delete_from(root, key)) { return root; }
+    removed = true;
+    if (root.num_keys != 0) { return root; }
+    N next = root;
+    if (root.is_leaf != 0) {
+        next =@ null;
+    } else {
+        next =@ root.children[0];
+    }
+    free(root);
+    return next;
+}
+
+// --- Clone and teardown ---
+
+// Deep copy of the subtree under `node`.
+export function<N> _bt_clone_subtree(N node) -> N {
+    if (node ==@ null) { return node; }
+    N copy = _bt_new_node(node);
+    copy.is_leaf = node.is_leaf;
+    copy.num_keys = node.num_keys;
+    size_t i = 0;
+    while (i < node.num_keys) {
+        _bt_move_slot(copy, i, node, i);
+        ++i;
+    }
+    if (node.is_leaf == 0) {
+        i = 0;
+        while (i <= node.num_keys) {
+            copy.children[i] =@ _bt_clone_subtree(node.children[i]);
+            ++i;
+        }
+    }
+    return copy;
+}
+
+// Free the subtree under `node`, destroying every entry it holds.
+export function<N> _bt_free_subtree(N node) -> void {
+    if (node ==@ null) { return; }
+    if (node.is_leaf == 0) {
+        for (size_t i = 0; i <= node.num_keys; ++i) {
+            _bt_free_subtree(node.children[i]);
+        }
+    }
+    _bt_release(node, 0, node.num_keys);
+    free(node);
+}
+
+// --- The in-order walk ---
+//
+// The iterator `I` has:
+//
+//     node, pos          -- THE CURRENT POSITION, held denormalised (the hot pair)
+//     stack<20>, indices -- the ancestor path, for the slow path
+//     depth
+//
+// WHY THE HOT PAIR. Reading the position out of `stack[depth-1]` / `indices[depth-1]` costs
+// THREE loads per element, every one indexed by a runtime depth, and `==` would have to walk
+// the struct. abseil's `btree_iterator` is `{node, position}` with NO stack at all -- the
+// ancestry lives in the nodes as parent pointers -- and its `increment` fast path is two
+// statements over exactly this pair. This keeps the stack (so insert/erase rebalancing is
+// untouched) and takes abseil's hot pair, which is where the per-element cost is.
+//
+// THE INVARIANT, and it has ONE writer (`_bt_iter_sync`): while `depth > 0`,
+// `node == stack[depth-1]`; `pos` equals `indices[depth-1]` EXCEPT between a fast-path step
+// and the next slow-path call, because the fast path deliberately bumps `pos` alone and
+// `_bt_advance_slow` reconciles on entry. `node == null` is end().
+
+// TWO SCALAR COMPARES over the hot pair, which is all a position is: (node, index in node).
+// abseil's is the same test -- `node_ == other.node_ && position_ == other.position_`.
+// Reading `depth` from both sides and then indexing both buffers makes the end test alone
+// ~15 instructions per walk step; measured, folding it is worth 3-10% of the walk. end() is `node == null`, so two ends compare equal and an end never equals a
+// live position.
+export function<I> _bt_iter_eq(const I* a, const I* b) -> bool {
+    return a.node ==@ b.node && a.pos == b.pos;
+}
+
+// THE ONE WRITER of the hot pair, so the invariant cannot be maintained at three producers
+// and missed at the fourth. Every function that leaves the stack in a new state ends by
+// calling this; the fast path in `_bt_advance` is the sole exception and says so.
+export function<I> _bt_iter_sync(I* it) -> void {
+    if (it.depth == 0) {
+        it.node =@ null;
+        it.pos = 0;
+        return;
+    }
+    size_t d = it.depth - 1;
+    it.node =@ it.stack[d];
+    it.pos = it.indices[d];
+}
+
+// `begin`'s body: the root and its leftmost descendants down to a leaf. Generic over the
+// iterator and the node pointer, which is `const` exactly when the iterator is the const one.
+// The descent is written in place, as in the C++ twin, where clang lays out the walk loop
+// after an inlined `begin` worse when the descent is behind a helper (btree.hpp).
+//
+// The containers construct the iterator `= noinit`: it is the hot pair plus two buffers sized
+// for the tallest tree, so the universal zero-init is a ~340-byte `mem_zero` at every
+// construction, and nothing reads past `depth` -- `==` reads only the hot pair, every stack
+// access indexes below `depth`, and the walk reads only entries it or `begin` wrote. All-POD,
+// so no heap storage goes untracked. What it buys is concentrated in a loop CONDITION:
+// `while (itr != end(m))` constructs inside the condition, so the fill would run once per
+// WALK STEP (measured: `oset.walk_cond` at 6.13x gcc without it, while omap with it sat at
+// 1.07x).
+export function<I, N> _bt_begin(I* it, N root) -> void {
+    it.depth = 0;
+    if (root ==@ null) {
+        _bt_iter_sync(it);
+        return;
+    }
+    auto node = root;
+    while (true) {
+        it.stack[it.depth] =@ node;
+        it.indices[it.depth] = 0;
+        it.depth = it.depth + 1;
+        if (node.is_leaf != 0) { break; }
+        node =@ node.children[0];
+    }
+    _bt_iter_sync(it);
+}
+
+// The sentinel: `node == null`, depth 0.
+export function<I> _bt_end(I* it) -> void {
+    it.depth = 0;
+    it.node =@ null;
+    it.pos = 0;
+}
+
+// THE WALK STEP, fast path split from slow path. Every step of a full traversal but a few is
+// "still inside this leaf, bump the index": descending into a right subtree happens once per
+// internal key, popping up once per exhausted leaf. As ONE function this is 25 statements,
+// over every inline budget, so every step would pay a call to reach an increment. The split
+// is abseil's `increment` / `increment_slow` shape, so the fast path is small enough to
+// expand at a hot callsite. Admission is priced under `inline-hot-stmt-ceiling`, so check
+// PHORM_INLINE_DEBUG still reports `-> hot-only` after any edit here; the count is what the
+// analyzer says, not what the source looks like. if/else rather than an early `return`,
+// which counts one statement more.
+//
+// IT READS THE HOT PAIR AND WRITES ONLY `pos`: `indices[depth-1]` is left STALE on purpose and
+// `_bt_advance_slow` reconciles it on entry, so the common case does no stack traffic at all.
+export function<I> _bt_advance(I* it) -> void {
+    auto node = it.node;
+    size_t idx = it.pos + 1;
+    if (node.is_leaf != 0 && idx < node.num_keys) {
+        it.pos = idx;
+    } else {
+        _bt_advance_slow(it);
+    }
+}
+
+// RECONCILE, WALK, RE-ESTABLISH -- all in ONE function. A wrapper doing the reconcile/sync
+// around an untouched walk costs a SECOND CALL on every slow step, which measured ~8% SLOWER
+// overall, more than the hot pair saves. So the sync is written at each exit instead: four
+// sites, held together by the oset and omap self-tests.
+//
+// No `#inline`, on purpose. gcc and clang expand this body into every walk with or without
+// the C++ twin's `inline`: it is admitted on speedup, the moves through `it` vanishing once
+// the caller's iterator is scalarized. The auto-inliner prices it the same way and reaches
+// the same decision, so a directive would only restate it.
+export function<I> _bt_advance_slow(I* it) -> void {
+    size_t d = it.depth - 1;
+    it.indices[d] = it.pos;
+    auto node = it.stack[d];
+    size_t idx = it.pos;
+    if (node.is_leaf == 0) {
+        it.indices[d] = idx + 1;
+        auto child = node.children[idx + 1];
+        while (true) {
+            it.stack[it.depth] =@ child;
+            it.indices[it.depth] = 0;
+            it.depth = it.depth + 1;
+            if (child.is_leaf != 0) { break; }
+            child =@ child.children[0];
+        }
+        it.node =@ child;
+        it.pos = 0;
+        return;
+    }
+    ++idx;
+    if (idx < node.num_keys) {
+        it.indices[d] = idx;
+        it.pos = idx;
+        return;
+    }
+    it.depth = it.depth - 1;
+    while (it.depth > 0) {
+        d = it.depth - 1;
+        node =@ it.stack[d];
+        idx = it.indices[d];
+        if (idx < node.num_keys) {
+            it.node =@ node;
+            it.pos = idx;
+            return;
+        }
+        it.depth = it.depth - 1;
+    }
+    it.node =@ null;
+    it.pos = 0;
+}
+
+// `lower_bound`'s body: the first position whose key is >= `search`, or end(). An exact match
+// at an internal node IS the lower bound, so the descent stops there; landing past the end of
+// a leaf pops up to the next valid position.
+export function<I, N, K> _bt_lower_bound(I* it, N root, const K search) -> void {
+    it.depth = 0;
+    if (root ==@ null) {
+        _bt_iter_sync(it);
+        return;
+    }
+    auto node = root;
+    while (true) {
+        size_t pos = _bt_search(node, search);
+        it.stack[it.depth] =@ node;
+        it.indices[it.depth] = pos;
+        it.depth = it.depth + 1;
+        if (node.is_leaf != 0) { break; }
+        if (pos < node.num_keys && node.keys[pos] == search) { break; }
+        node =@ node.children[pos];
+    }
+    size_t d = it.depth - 1;
+    if (it.indices[d] >= it.stack[d].num_keys && it.stack[d].is_leaf != 0) {
+        it.depth = it.depth - 1;
+        while (it.depth > 0 && it.indices[it.depth - 1] >= it.stack[it.depth - 1].num_keys) {
+            it.depth = it.depth - 1;
+        }
+    }
+    _bt_iter_sync(it);
+}
+
+// `upper_bound`'s step after `lower_bound`: past an exact match.
+export function<I, K> _bt_skip_equal(I* it, const K search) -> void {
+    if (it.node ==@ null) { return; }
+    if (it.pos < it.node.num_keys && it.node.keys[it.pos] == search) { _bt_advance(it); }
+}

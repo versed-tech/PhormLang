@@ -1,0 +1,128 @@
+// Self-test for `#run` value materialization across the RETURN CONVENTIONS.
+//
+// WHY A MATRIX. `__phorm_init` advertises a global's address as the destination for
+// a size>8 initializer, and a synthesized `__run_N` wrapper that inherits that vreg
+// hands it to a call as the hidden return pointer. A virtual vreg then fails the
+// compile (`strict-ssa-undef`); a physical one memcpys the result to whatever that
+// register holds. So the axes are SIZE (does it use the hidden return pointer),
+// DESTRUCTOR (does it need cleanup) and GLOBAL vs LOCAL (is there an advertised
+// destination to inherit). Every cell is asserted by VALUE, because the
+// physical-register face corrupts rather than fails.
+//
+// Three globals of the same size run back to back on purpose: the failure depends
+// on enough registers ahead of a cell being spoken for.
+import array;
+import string;
+import testkit;
+
+struct Own8   { int a; int b; }
+destructor Own8 { }
+
+struct Plain8 { int a; int b; }
+
+struct Own16  { int a; int b; int c; int d; }
+destructor Own16 { }
+
+struct Plain16 { int a; int b; int c; int d; }
+
+struct Own24  { int a; int b; int c; int d; int e; int f; }
+destructor Own24 { }
+
+struct Plain24 { int a; int b; int c; int d; int e; int f; }
+
+struct Inner { string tag; int n; }
+struct Outer { Inner head; string name; int[] nums; }
+
+function mk_own8()    -> Own8    { Own8 v;    v.a = 11; v.b = 12; return v; }
+function mk_plain8()  -> Plain8  { Plain8 v;  v.a = 21; v.b = 22; return v; }
+function mk_own16()   -> Own16   { Own16 v;   v.a = 31; v.d = 34; return v; }
+function mk_plain16() -> Plain16 { Plain16 v; v.a = 41; v.d = 44; return v; }
+function mk_own24()   -> Own24   { Own24 v;   v.a = 51; v.f = 56; return v; }
+function mk_plain24() -> Plain24 { Plain24 v; v.a = 61; v.f = 66; return v; }
+
+function mk_outer() -> Outer {
+    Outer o;
+    o.head.tag = "a tag long enough to be heap-allocated, not inline SSO";
+    o.head.n = 77;
+    o.name = "outer";
+    push(&o.nums, 1);
+    push(&o.nums, 2);
+    push(&o.nums, 3);
+    return o;
+}
+
+function mk_heap_string() -> string {
+    return "the quick brown fox jumps over the lazy dog";
+}
+
+// GLOBALS. This is the half that broke: a local `#run` has no advertised
+// destination to inherit, so every cell below passed throughout.
+Own8    G_OWN8    = #run { return mk_own8(); };
+Plain8  G_PLAIN8  = #run { return mk_plain8(); };
+Own16   G_OWN16A  = #run { return mk_own16(); };
+Own16   G_OWN16B  = #run { return mk_own16(); };
+Own16   G_OWN16C  = #run { return mk_own16(); };
+Plain16 G_PLAIN16 = #run { return mk_plain16(); };
+Own24   G_OWN24   = #run { return mk_own24(); };
+Plain24 G_PLAIN24A = #run { return mk_plain24(); };
+Plain24 G_PLAIN24B = #run { return mk_plain24(); };
+Plain24 G_PLAIN24C = #run { return mk_plain24(); };
+Outer   G_OUTER   = #run { return mk_outer(); };
+string  G_STR     = #run { return mk_heap_string(); };
+
+function main() -> int {
+    int fails = 0;
+
+    // --- globals, by size x destructor -----------------------------------------
+    fails += eq_i("global Own8.a",     G_OWN8.a,     11);
+    fails += eq_i("global Own8.b",     G_OWN8.b,     12);
+    fails += eq_i("global Plain8.a",   G_PLAIN8.a,   21);
+    fails += eq_i("global Own16.a",    G_OWN16A.a,   31);
+    fails += eq_i("global Own16.d",    G_OWN16A.d,   34);
+    fails += eq_i("global Own16 2nd",  G_OWN16B.d,   34);
+    fails += eq_i("global Own16 3rd",  G_OWN16C.a,   31);
+    fails += eq_i("global Plain16.d",  G_PLAIN16.d,  44);
+    fails += eq_i("global Own24.a",    G_OWN24.a,    51);
+    fails += eq_i("global Own24.f",    G_OWN24.f,    56);
+    fails += eq_i("global Plain24.a",  G_PLAIN24A.a, 61);
+    fails += eq_i("global Plain24 2nd", G_PLAIN24B.f, 66);
+    fails += eq_i("global Plain24 3rd", G_PLAIN24C.a, 61);
+
+    // --- a global whose value owns heap through two levels ---------------------
+    fails += eq_s("global Outer.head.tag", G_OUTER.head.tag,
+                  "a tag long enough to be heap-allocated, not inline SSO");
+    fails += eq_i("global Outer.head.n",   G_OUTER.head.n, 77);
+    fails += eq_s("global Outer.name",     G_OUTER.name,   "outer");
+    fails += eq_z("global Outer.nums len", len(G_OUTER.nums), 3);
+    fails += eq_i("global Outer.nums[2]",  G_OUTER.nums[2], 3);
+    fails += eq_s("global heap string",    G_STR,
+                  "the quick brown fox jumps over the lazy dog");
+
+    // --- the same matrix as LOCALS, which is the control ----------------------
+    //
+    // These share every code path with the globals above EXCEPT the advertised
+    // destination, so a failure here and not above means the bug moved rather
+    // than went away.
+    Own8    l_own8    = #run { return mk_own8(); };
+    Plain8  l_plain8  = #run { return mk_plain8(); };
+    Own16   l_own16   = #run { return mk_own16(); };
+    Plain16 l_plain16 = #run { return mk_plain16(); };
+    Own24   l_own24   = #run { return mk_own24(); };
+    Plain24 l_plain24 = #run { return mk_plain24(); };
+    Outer   l_outer   = #run { return mk_outer(); };
+    string  l_str     = #run { return mk_heap_string(); };
+
+    fails += eq_i("local Own8.b",      l_own8.b,    12);
+    fails += eq_i("local Plain8.a",    l_plain8.a,  21);
+    fails += eq_i("local Own16.d",     l_own16.d,   34);
+    fails += eq_i("local Plain16.d",   l_plain16.d, 44);
+    fails += eq_i("local Own24.f",     l_own24.f,   56);
+    fails += eq_i("local Plain24.a",   l_plain24.a, 61);
+    fails += eq_i("local Outer.head.n", l_outer.head.n, 77);
+    fails += eq_z("local Outer.nums len", len(l_outer.nums), 3);
+    fails += eq_s("local heap string", l_str,
+                  "the quick brown fox jumps over the lazy dog");
+
+    if (fails == 0) { print("  [ok]   comptime_freeze"); }
+    return fails;
+}

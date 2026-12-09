@@ -1,0 +1,30 @@
+import tls;
+
+function run() -> TlsResult<int> {
+    TlsConnection conn = tls_connect("httpbin.org", 443)!;
+
+    string req = "GET /get HTTP/1.1\r\nHost: httpbin.org\r\nConnection: close\r\n\r\n";
+    tls_write(&conn, Array<u8>(data(req), len(req)))!;
+
+    string resp = tls_read(&conn)!;
+    if (len(resp) > 0) {
+        size_t hdr_end = find(resp, "\r\n\r\n");
+        if (hdr_end != NPOS) {
+            string status = substr(resp, 0, find(resp, "\r\n"));
+            print(status);
+        }
+    } else {
+        return TlsResult<int>::error(string("empty response"));
+    }
+
+    return TlsResult<int>::ok(0);
+}
+
+function main() -> int {
+    TlsResult<int> r = run();
+    if (r.tag == TlsResult<int>::error) {
+        print(r.error);
+        return 1;
+    }
+    return 0;
+}

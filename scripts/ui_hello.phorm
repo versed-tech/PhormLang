@@ -1,0 +1,100 @@
+// The smallest real application on this kit: a window, a log pane, a status
+// line, and a key that quits.
+//
+// IT EXISTS TO BE A SECOND APPLICATION: one that opens a window and runs a
+// frame loop with no scaffolding copied from `ui_gl_demo`, so what an app NEEDS
+// and what the demo happens to DO can be told apart.
+//
+// It doubles as the worked example, so read it as the order any app does things
+// in: declare a widget set, read a config, open a window, build a tree, run.
+import std;
+import ui;
+import ui_core;
+import ui_style;
+import ui_gl;
+import ui_app;
+import ui_app_run;
+import ui_kit;
+import ui_config;
+import ui_widget_gen;
+
+// THE WIDGET SET IS THE APPLICATION'S, which is the point of the plugin
+// generator: the kit does not get to freeze it. These grafts mint the `Widget`
+// enum, the `WidgetTree` type and its whole API from whatever modules are in
+// that directory -- which is also why the frame loop had to be generic, since
+// none of those names exist in a module.
+#module_dir "scripts/modules/uiw";
+using enum Widget = #graft ui_widget_enum("scripts/modules/uiw");
+using struct WidgetTree = #graft ui_widget_tree();
+#graft ui_widget_dispatch("scripts/modules/uiw");
+
+WidgetTree _tree;
+UiConfig _cfg;
+int _log = -1;
+int _status = -1;
+
+// NO WIDGET WRAPPERS HERE: `ui_kit` holds them, generic over the tree, and
+// `add_<kind>` comes from the generator itself.
+
+// --- the two functions `app_run` requires --------------------------------------
+
+// A key the widgets declined: the loop runs the modal and the focused widget
+// first, so anything arriving here is genuinely the application's.
+function app_key(WidgetTree* t, KeyEvent k) -> bool {
+    if (is_chord(k, 'q', MOD_CTRL)) { gl_request_close(&app_window_at(0).gw); return true; }
+    if (k.code == KeyCode::Tab()) { tree_focus_next(t); return true; }
+    return false;
+}
+
+// Once per frame, before the frame is measured or painted. A status line is the
+// canonical thing to do here: composed from state that settled during input, so
+// it describes the frame the user is about to see rather than the last one.
+function app_frame(WidgetTree* t) -> void {
+    Span[] bar;
+    push(bar, Span(`focus={t.focus}  `));
+    push(bar, Span(string("Ctrl+Q quit   Tab next pane"), string("muted")));
+    set_status_spans(t, _status, bar);
+}
+
+function main() -> int {
+    _cfg = app_load_config();
+    // The app names itself unless the user's config already did. Every other
+    // window setting is left exactly as configured -- this is the one thing an
+    // app knows better than its own ui.json default.
+    if (_cfg.window.title == string("Phorm UI")) { _cfg.window.title = "ui_hello"; }
+    if (!app_open_main(&_cfg)) {
+        print("ui_hello: could not open a window");
+        return 1;
+    }
+
+    _tree = WidgetTree();
+    style_merge_over(&_tree.core.styles, &_cfg.styleOverrides, Origin::User);
+
+    // THE ERGONOMIC CONSTRUCTORS come from `ui_kit`, which names the standard
+    // widgets so an app does not have to build a state to make one. An app with
+    // its own widget uses the generator's uniform `add_<kind>(t, state)` instead.
+    int col = add_stack(&_tree, AXIS_VERTICAL);
+    _log = add_log(&_tree, 200);
+    _status = add_status(&_tree, string("ready"));
+
+    add_child_flex(&_tree, col, _log, 0, 1);
+    add_child_flex(&_tree, col, _status, STACK_CONTENT, 0);
+    _tree.root = col;
+    _tree.focus = _log;
+
+    // THE WINDOW IS TOLD WHICH ROOT IT SHOWS. That pairing is the one thing
+    // `ui_app` cannot do for an app: a root is a tree node, and the tree is
+    // generated into this unit.
+    AppWindow* w = app_main_window();
+    w.root = col;
+    w.savedFocus = _log;
+
+    log_append(&_tree, _log, string("ui_hello -- the smallest app on this kit."));
+    log_append(&_tree, _log, string("Everything above main() is this app's own."));
+    log_append(&_tree, _log, string("The window, the frame loop and the teardown are not."));
+
+    int frames = app_run(&_tree, &_cfg);
+    app_shutdown();
+    print(`ui_hello: left cleanly after {frames} frames.`);
+    return 0;
+}

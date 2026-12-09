@@ -1,0 +1,119 @@
+// sysinfo — machine facts (CPU model, thread count, OS) and a stable id.
+//
+// Each platform publishes its hardware differently, so every entry point is
+// selected at compile time (`#if (PLATFORM == …)` guards whole declarations;
+// it is not usable as a statement with a PLATFORM condition, and there is no
+// top-level `#elseif`, hence the nesting below):
+//
+//   Windows  CIM via powershell   Win32_Processor.Name / .NumberOfLogicalProcessors
+//   Linux    /proc/cpuinfo        first `model name` line, count of `processor`
+//   macOS    sysctl               machdep.cpu.brand_string, hw.ncpu
+//
+// Windows' PROCESSOR_IDENTIFIER environment variable was the cheap alternative,
+// but it reports only family/model/stepping ("Intel64 Family 6 Model 204
+// Stepping 2"), so distinct SKUs collide. CIM returns the brand string
+// ("Intel(R) Core(TM) Ultra X7 358H"), which matches what the other two
+// platforms report and is what a human recognises. (`wmic` would be lighter than
+// powershell but is absent from current Windows builds.)
+//
+// Cost: one process spawn on Windows/macOS, one file read on Linux. Call it
+// once and keep the result rather than putting it on a hot path.
+
+import string;
+import array;
+import fs;
+import process;
+
+// Raw text describing the CPU, in whatever form the platform reports it.
+// Shape differs per platform BY DESIGN -- callers wanting a stable token across
+// runs should use machine_id(); this is for display and for hashing.
+#if (PLATFORM == "Windows")
+// `systeminfo` is the richest source -- it reports the machine model and RAM,
+// which CIM's Win32_Processor does not, and both matter when judging whether two
+// sets of timings are comparable. Two caveats drove the shape below:
+//
+//   * MOST OF ITS OUTPUT IS VOLATILE. Of its ~74 lines, `System Boot Time`,
+//     `Available Physical Memory` and the `Virtual Memory:` figures all change
+//     between invocations -- hashing the raw text would mint a NEW id every
+//     single call. Only the stable hardware/OS lines are selected.
+//   * It costs ~2.4 s (measured), against ~1 s for a CIM query. Acceptable
+//     because this runs once per recorded snapshot, never on a hot path.
+//
+// Lines are matched by prefix and joined in a fixed order so the result does not
+// depend on systeminfo's own ordering. `Host Name` and the domain/user lines are
+// skipped: they name a box and a person, not the hardware.
+export function cpu_info() -> string {
+    string[] argv = ["systeminfo"];
+    RunOpts o = RunOpts();
+    ProcResult<ProcessResult> r = run(argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok || r.ok.exit_code != 0) { return ""; }
+    string all = string(begin(r.ok.stdout), len(r.ok.stdout));
+
+    string[] wanted = ["System Manufacturer:", "System Model:", "System Type:",
+                       "Processor(s):", "Total Physical Memory:", "OS Version:"];
+    string s;
+    for wanted : key {
+        size_t at = find(all, key);
+        if (at == NPOS) { continue; }
+        size_t eol = find(all, '\n', at);
+        if (eol == NPOS) { eol = len(all); }
+        if (len(s) > 0) { s += string("|"); }
+        s += trim(substr(all, at, eol - at));
+    }
+    return s;
+}
+export function os_name() -> string { return "Windows"; }
+#else
+#if (PLATFORM == "Linux")
+// Only the `model name` line and the core count: /proc/cpuinfo also carries a
+// live `cpu MHz` per core, and folding that in would change the answer every
+// time the governor moved the clock.
+export function cpu_info() -> string {
+    string s;
+    FsResult<string> ci = read_text("/proc/cpuinfo");
+    if (ci.tag == FsResult<string>::ok) {
+        size_t at = find(ci.ok, "model name");
+        if (at != NPOS) {
+            size_t eol = find(ci.ok, '\n', at);
+            if (eol == NPOS) { eol = len(ci.ok); }
+            s = trim(substr(ci.ok, at, eol - at));
+        }
+        int cores = 0;
+        size_t p = find(ci.ok, "processor");
+        while (p != NPOS) { ++cores; p = find(ci.ok, "processor", p + 1); }
+        s += string("|") + to_string(cores);
+    }
+    return s;
+}
+export function os_name() -> string { return string("Linux"); }
+#else
+export function cpu_info() -> string {
+    string[] argv = ["/usr/sbin/sysctl", "-n",
+                     "machdep.cpu.brand_string", "hw.ncpu"];
+    RunOpts o = RunOpts();
+    ProcResult<ProcessResult> r = run(argv, o);
+    if (r.tag == ProcResult<ProcessResult>::ok && r.ok.exit_code == 0) {
+        return trim(string(begin(r.ok.stdout), len(r.ok.stdout)));
+    }
+    return string("");
+}
+export function os_name() -> string { return string("macOS"); }
+#endif
+#endif
+
+// A short, stable token identifying this machine: hash(cpu_info | os_name).
+//
+// Hashed rather than stored verbatim so a recorded value can be COMMITTED
+// without carrying identifying detail, and so it is one token to compare.
+// Hostname and username are never consulted -- they name a person and a box,
+// not the hardware, and a rename would change the id of the same machine.
+//
+// What it does NOT capture, deliberately: power plan, thermal state, memory,
+// background load. Those move timings without changing the id, so treat this as
+// PROVENANCE ("which machine produced these numbers") rather than proof that
+// two measurements are comparable.
+export function machine_id() -> string {
+    string s = cpu_info();
+    s += string("|") + os_name();
+    return to_string(hash(s));
+}

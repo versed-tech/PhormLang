@@ -1,0 +1,243 @@
+// =============================================================================
+// sse.phorm -- Server-Sent Events (WHATWG HTML, "server-sent events"), both
+// directions.
+//
+// WHY A MODULE AND NOT TWO HALVES. The wire format is one thing: `field: value`
+// lines, a blank line dispatching an event. A writer and a reader written apart
+// drift, and SSE drift is the quiet kind -- an event that never dispatches
+// because the blank line was spelled differently.
+//
+// IT PRODUCES AND CONSUMES STRINGS, so it needs neither `webserver` nor a
+// writer type: the server side is `stream_send(w, sse_event(...))`, which is
+// why there is no dependency here in that direction. `sse_read` is the one
+// convenience that does reach for `webclient`, because pumping the transport is
+// the thing every caller would otherwise write identically.
+//
+// EVENT BOUNDARIES HAVE NOTHING TO DO WITH CHUNK BOUNDARIES. A chunk can split
+// an event down the middle and one chunk can carry ten, which is exactly why
+// the decoder below buffers and the one underneath it emits partial chunks.
+// =============================================================================
+
+import string;
+import array;
+import result;
+import feedbuf;
+import http_proto;
+import webclient;
+
+// A dispatched event. `event` is "message" when the stream did not name one,
+// which is the spec's default rather than an empty string -- a caller switching
+// on the name should not have to know that.
+export struct SseEvent {
+    string event;
+    string data;
+    string id;
+    int retry;      // -1 when the stream has not set one
+};
+
+export enum SseOutcome {
+    event(SseEvent),
+    need,               // no complete event buffered; feed more
+    done,
+    error(string),
+};
+
+export struct SseParser {
+    // STORAGE AND COMPACTION ARE `feedbuf`'s; THE SPLIT RULE BELOW IS OURS: one copy of
+    // the compaction heuristic, so two cannot drift apart. The parser still indexes `fb.buf` and rewinds `fb.pos` directly -- reading a field is not a layering
+    // violation, and SSE's three legal terminators are exactly what a shared buffer must
+    // not decide.
+    FeedBuf fb;
+    // Carried ACROSS events, per spec: `id:` and `retry:` set stream-level
+    // state that later events inherit until it changes.
+    string lastId;
+    int retry;
+    bool done;
+};
+
+export function SseParser() -> SseParser {
+    SseParser result;
+    result.retry = -1;
+    return result;
+}
+
+export function sse_feed(SseParser* p, string bytes) -> void {
+    feed(&p.fb, bytes);
+}
+
+// One line, or NPOS-signalled incompleteness.
+//
+// THREE TERMINATORS ARE LEGAL -- CRLF, LF and bare CR -- and a reader that
+// handles only the first works against every server until it meets one that
+// does not. `outEnd` is where the line's text stops, `outNext` where the next
+// line starts, so the caller never has to know which terminator it was.
+function _line(SseParser* p, size_t* outEnd, size_t* outNext) -> bool {
+    size_t i = p.fb.pos;
+    while (i < len(p.fb.buf)) {
+        char c = charAt(p.fb.buf, i);
+        if (c == '\n') { outEnd = i; outNext = i + 1; return true; }
+        if (c == '\r') {
+            // A bare CR at the very end of the buffer is AMBIGUOUS: the LF of a
+            // CRLF may simply not have arrived. Treating it as a terminator now
+            // would split one line into two the moment the feed is chopped
+            // there, so it waits.
+            if (i + 1 >= len(p.fb.buf)) { return false; }
+            outEnd = i;
+            outNext = charAt(p.fb.buf, i + 1) == '\n' ? i + 2 : i + 1;
+            return true;
+        }
+        ++i;
+    }
+    return false;
+}
+
+// Pull the next event. `need` when the buffer holds no complete one.
+export function sse_next(SseParser* p) -> SseOutcome {
+    if (p.done) { return SseOutcome::done(); }
+
+    // Accumulated across the lines of ONE event.
+    string data;
+    bool haveData = false;
+    string name;
+    // Where this event started, so an incomplete tail can be rewound and
+    // re-parsed once more bytes arrive rather than half-consumed.
+    size_t start = p.fb.pos;
+
+    while (true) {
+        size_t end = 0;
+        size_t next = 0;
+        if (!_line(p, &end, &next)) {
+            p.fb.pos = start;       // rewind: the event is not complete
+            return SseOutcome::need();
+        }
+        size_t lineLen = end - p.fb.pos;
+        size_t at = p.fb.pos;
+        p.fb.pos = next;
+
+        // Blank line: dispatch.
+        if (lineLen == 0) {
+            if (!haveData) {
+                // Per spec an event with no data buffer is NOT dispatched --
+                // this is how a comment-only keep-alive passes through without
+                // waking the caller. Start a fresh event rather than returning.
+                start = p.fb.pos;
+                name = "";
+                continue;
+            }
+            SseEvent e;
+            e.event = len(name) > 0 ? name : string("message");
+            e.data = data;
+            e.id = p.lastId;
+            e.retry = p.retry;
+            return SseOutcome::event(e);
+        }
+
+        // ':' first means a comment. Servers send these purely to keep an idle
+        // connection from being reaped, so they are consumed silently.
+        if (charAt(p.fb.buf, at) == ':') { continue; }
+
+        // `field: value`, with ONE optional space after the colon stripped. A
+        // line with no colon at all is a field with an empty value.
+        size_t colon = NPOS;
+        for at..end : k {
+            if (charAt(p.fb.buf, k) == ':') { colon = k; break; }
+        }
+        string field;
+        string value;
+        if (colon == NPOS) {
+            field = substr(p.fb.buf, at, lineLen);
+        } else {
+            field = substr(p.fb.buf, at, colon - at);
+            size_t vs = colon + 1;
+            if (vs < end && charAt(p.fb.buf, vs) == ' ') { ++vs; }
+            value = substr(p.fb.buf, vs, end - vs);
+        }
+
+        if (field == "data") {
+            // Multiple data lines join with LF, and the join goes BETWEEN them,
+            // so a single line carries no trailing newline.
+            if (haveData) { data << "\n"; }
+            data << value;
+            haveData = true;
+        } else if (field == "event") {
+            name = value;
+        } else if (field == "id") {
+            // The spec ignores an id containing NUL; nothing else is filtered.
+            if (find(value, char(0)) == NPOS) { p.lastId = value; }
+        } else if (field == "retry") {
+            bool digits = len(value) > 0;
+            for 0..len(value) : k {
+                char c = charAt(value, k);
+                if (c < '0' || c > '9') { digits = false; break; }
+            }
+            if (digits) {
+                int v = 0;
+                for 0..len(value) : k { v = v * 10 + (int(charAt(value, k)) - int('0')); }
+                p.retry = v;
+            }
+        }
+        // Any other field name is ignored, which is what the spec requires --
+        // it is the forward-compatibility hook, not an error.
+    }
+}
+
+// Pull the next event, reading from the transport when the buffer is short.
+// Blocks; never returns `need`. The division mirrors `chunk_next` vs
+// `http_stream_next`: the parser is pure and cannot read, this owns the stream.
+export function sse_read(SseParser* p, HttpStream* st) -> SseOutcome {
+    while (true) {
+        SseOutcome o = sse_next(p);
+        if (o.tag != SseOutcome::need) { return o; }
+
+        StreamChunk c = http_stream_next(st);
+        if (c.tag == StreamChunk::data) { sse_feed(p, c.data); continue; }
+        p.done = true;
+        if (c.tag == StreamChunk::error) { return SseOutcome::error(c.error); }
+        // The body ended. Anything still buffered was never terminated by a
+        // blank line, so it is an incomplete event and is dropped rather than
+        // delivered half-formed.
+        return SseOutcome::done();
+    }
+}
+
+// --- the writing half --------------------------------------------------------
+
+// Render one event. `data` is split on LF into the `data:` lines the format
+// requires -- a caller passing a multi-line payload gets a valid event rather
+// than one that silently terminates early at the embedded newline, which is the
+// classic way to inject a spurious event boundary.
+export function sse_event(string name, string data) -> string {
+    string out;
+    if (len(name) > 0) { out << "event: " << name << "\n"; }
+    size_t at = 0;
+    while (true) {
+        size_t nl = find(data, '\n', at);
+        if (nl == NPOS) {
+            out << "data: " << substr(data, at, len(data) - at) << "\n";
+            break;
+        }
+        out << "data: " << substr(data, at, nl - at) << "\n";
+        at = nl + 1;
+    }
+    out << "\n";     // the blank line IS the dispatch
+    return out;
+}
+
+export function sse_event(string data) -> string {
+    return sse_event("", data);
+}
+
+// A comment line. Its only job is to put bytes on an idle connection so proxies
+// and load balancers do not reap it; a reader consumes it without dispatching.
+export function sse_comment(string text) -> string {
+    string out;
+    out << ": " << text << "\n\n";
+    return out;
+}
+
+// Set the stream's reconnection hint, in milliseconds.
+export function sse_retry(int ms) -> string {
+    string out;
+    out << "retry: " << ms << "\n\n";
+    return out;
+}

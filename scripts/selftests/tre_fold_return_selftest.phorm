@@ -1,0 +1,65 @@
+// Self-test: tail recursion elimination through a folded return block
+// (tail_recursion.cpp foldReturnsIntoSelfCallPreds, LLVM's FoldReturnIntoUncondBranch).
+// Each function's self call reaches its return through a merge -- the inlined `if` of
+// a mutually recursive partner, or the function's own `if` -- so TRE only sees a tail
+// call once that return is folded into the call's block. Every result is checked
+// against an iterative reference.
+import string;
+import fs;
+import testkit;
+
+// Mutual recursion: is_odd inlines into is_even, leaving is_even's self call behind
+// the inlined merge.
+function is_even(int n) -> int {
+    if (n == 0) { return 1; }
+    return is_odd(n - 1);
+}
+function is_odd(int n) -> int {
+    if (n == 0) { return 0; }
+    return is_even(n - 1);
+}
+
+// The self call's result joins a constant at the function's own merge.
+function sum_to(int n, int acc) -> int {
+    int r = 0;
+    if (n == 0) { r = acc; } else { r = sum_to(n - 1, acc + n); }
+    return r;
+}
+
+// The accumulator form `n * f(n - 1)` through a merge (wrapping int arithmetic).
+function fact_wrap(int n) -> int {
+    int r = 0;
+    if (n <= 1) { r = 1; } else { r = n * fact_wrap(n - 1); }
+    return r;
+}
+
+// A return block several arms reach: two constants and the self call, so the
+// return is copied for the call's edge rather than merged.
+function walk(int n, int k) -> int {
+    int r = 0;
+    if (n < 0) {
+        r = -1;
+    } else if (n == 0) {
+        r = k;
+    } else {
+        r = walk(n - 2, k + 1);
+    }
+    return r;
+}
+
+function main() -> int {
+    int fails = 0;
+    for 0..6 : t {
+        int n = 2000 + int(t);
+        fails += eq_u64(`is_even({n})`, i64(is_even(n)), i64(n % 2 == 0 ? 1 : 0));
+    }
+    int s = 0;
+    for 0..2001 : i { s = s + int(i); }
+    fails += eq_u64("sum_to(2000)", i64(sum_to(2000, 0)), i64(s));
+    int f = 1;
+    for 2..21 : i { f = f * int(i); }
+    fails += eq_u64("fact_wrap(20)", i64(fact_wrap(20)), i64(f));
+    fails += eq_u64("walk(2000)", i64(walk(2000, 0)), i64(1000));
+    fails += eq_u64("walk(1999)", i64(walk(1999, 0)), i64(-1));
+    return fails;
+}

@@ -1,0 +1,9 @@
+// qualified_operator_selftest: one of two modules defining every operator form on QV,
+// clashing with qualop_b's. qualop_sum_a is inlined into importers, so its qualified
+// operator travels in a serialized body and is re-checked there.
+import qualop_v;
+export operator + (QV a, QV b) -> int { return 1; }
+export operator - (QV a) -> int { return 10; }
+export operator += (QV* a, QV b) -> void { a.n += 100; }
+export operator postfix ! (QV a) -> int { return 7; }
+export function qualop_sum_a(QV x, QV y) -> int { return x qualop_a.+ y; }

@@ -1,0 +1,693 @@
+// ui_pack -- the style pack FORMAT: text in, a StyleTable out.
+//
+// SEPARATE FROM ui_style ON PURPOSE. `ui_style` is types and the resolution rule
+// and imports nothing but `ui`; the format is a different concern with a JSON
+// dependency, and keeping it out means the resolver can be tested -- and used --
+// without dragging a parser in behind it.
+//
+// THE DEFAULTS ARE A PACK, PARSED AT COMPILE TIME. `BASE_STYLES` below is this
+// parser run over `DEFAULT_PACK` inside a `#run`, so the default look is written
+// in the same format a user's pack is, and the format is PROVABLY SUFFICIENT to
+// express it -- it does. That is what browsers get by shipping html.css and
+// parsing it with the ordinary engine; baking it goes one better, because a
+// malformed default is then a BUILD failure rather than something tests have to
+// catch.
+import std;
+import ui;
+import ui_style;
+import json;
+
+// --- the format --------------------------------------------------------------
+//
+//   "styles": {
+//     "muted":         { "fg": "#808080" },
+//     "muted@status":  { "fg": "#606060" },
+//     "card":          { "bg": "#101318", "cornerRadius": "6px" },
+//     "heading":       { "fg": "#7dd3fc", "bold": true, "size": "1.5rem" }
+//   }
+//
+// A key is `name` or `name@qualifier[,qualifier...]`. The qualifier set is
+// UNORDERED -- `a@x,y` and `a@y,x` are the same style -- because matching is
+// subset containment and the active set carries the only order that matters.
+//
+// A length is a number with a unit suffix: "4px", "1.5rem", "0.5em", "1ch" (the
+// cell advance width, as in CSS -- what a horizontal pad measured in characters
+// wants, and the only unit that can say it). An edge or
+// corner quad is either one length (all four), a two-element array, or a
+// four-element array, which is CSS's 1/2/4 shorthand.
+
+// Everything that went wrong while parsing, with the key it went wrong at. A pack
+// reports ALL its problems rather than the first: a config with three typos should
+// take one round trip to fix, not three.
+export struct PackProblems {
+    string[] messages;
+};
+
+function _problem(PackProblems* p, string where, string what) -> void {
+    p.messages.push(`styles.{where}: {what}`);
+}
+
+export function problem_count(PackProblems* p) -> int { return int(p.messages.len()); }
+
+// --- scalars -----------------------------------------------------------------
+
+// "4px" / "1.5rem" / "0.5em" / "1ch". The unit is REQUIRED: a bare number would have to
+// mean pixels by convention, and a convention is exactly what a reader has to
+// remember. `em` is rejected on `size` later, by style_check, which is where the
+// property is known.
+function _parse_length(string s, bool* ok) -> Length {
+    ok = false;
+    size_t n = s.len();
+    if (n < 3) { return Length::Px(0); }
+
+    string unit = "";
+    size_t numEnd = n;
+    if (n > 3 && substr(s, n - 3) == string("rem")) {
+        unit = "rem";
+        numEnd = n - 3;
+    } else if (substr(s, n - 2) == string("px")) {
+        unit = "px";
+        numEnd = n - 2;
+    } else if (substr(s, n - 2) == string("em")) {
+        unit = "em";
+        numEnd = n - 2;
+    } else if (substr(s, n - 2) == string("ch")) {
+        unit = "ch";
+        numEnd = n - 2;
+    } else {
+        return Length::Px(0);
+    }
+
+    string num = substr(s, 0, numEnd);
+    if (num.len() == 0) { return Length::Px(0); }
+    // Hand-rolled rather than a library parse because the accepted shape is
+    // deliberately narrow: an optional sign, digits, an optional single dot,
+    // digits. Anything else is a typo worth reporting rather than coercing.
+    bool neg = false;
+    size_t i = 0;
+    if (charAt(num, 0) == '-') { neg = true; i = 1; }
+    else if (charAt(num, 0) == '+') { i = 1; }
+    double whole = 0.0;
+    bool sawDigit = false;
+    while (i < num.len() && charAt(num, i) != '.') {
+        char c = charAt(num, i);
+        if (c < '0' || c > '9') { return Length::Px(0); }
+        whole = whole * 10.0 + double(int(u8(c) - u8('0')));
+        sawDigit = true;
+        ++i;
+    }
+    double frac = 0.0;
+    double scale = 1.0;
+    if (i < num.len() && charAt(num, i) == '.') {
+        ++i;
+        while (i < num.len()) {
+            char c = charAt(num, i);
+            if (c < '0' || c > '9') { return Length::Px(0); }
+            scale = scale * 10.0;
+            frac = frac + double(int(u8(c) - u8('0'))) / scale;
+            sawDigit = true;
+            ++i;
+        }
+    }
+    if (!sawDigit) { return Length::Px(0); }
+    double v = whole + frac;
+    if (neg) { v = -v; }
+
+    ok = true;
+    if (unit == string("px")) { return Length::Px(i32(v)); }
+    if (unit == string("em")) { return Length::Em(float(v)); }
+    if (unit == string("ch")) { return Length::Ch(float(v)); }
+    return Length::Rem(float(v));
+}
+
+// A quad is one length, or a 2- or 4-element array of them. Shared between edges
+// and corners because the SHAPE is identical; only what the two-element form means
+// differs, and that is decided by the caller building the enum.
+function _parse_quad(JsonValue v, bool* ok, LengthQuad* out4, LengthPair* out2,
+                     Length* out1) -> int {
+    ok = false;
+    if (is_string(v)) {
+        bool lok = false;
+        Length l = _parse_length(as_string_or(v, ""), &lok);
+        if (!lok) { return 0; }
+        out1 = l;
+        ok = true;
+        return 1;
+    }
+    if (!is_array(v)) { return 0; }
+    // Through the enum payload, which is how `ui_config` reads JSON too: a
+    // JsonValue IS its container, so `.Arr` and `.Obj` hand back a real Array and
+    // umap rather than needing accessors of their own.
+    JsonValue[] items = v.Arr;
+    size_t n = items.len();
+    if (n != 2 && n != 4) { return 0; }
+    Length[] parts;
+    for 0..n : i {
+        bool lok = false;
+        Length l = _parse_length(as_string_or(items[i], ""), &lok);
+        if (!lok) { return 0; }
+        parts.push(l);
+    }
+    if (n == 2) {
+        out2.a = parts[0];
+        out2.b = parts[1];
+        ok = true;
+        return 2;
+    }
+    out4.top = parts[0];
+    out4.right = parts[1];
+    out4.bottom = parts[2];
+    out4.left = parts[3];
+    ok = true;
+    return 4;
+}
+
+// --- the key -----------------------------------------------------------------
+
+// `name@a,b` -> name plus an unordered qualifier set. A bare name yields an empty
+// set, which is the general answer.
+export function split_key(string key, string[]* quals) -> string {
+    size_t at = find(key, '@', 0);
+    if (at == NPOS) { return key; }
+    string name = substr(key, 0, at);
+    string rest = substr(key, at + 1);
+    size_t start = 0;
+    while (start <= rest.len()) {
+        size_t comma = find(rest, ',', start);
+        string one = comma == NPOS ? substr(rest, start)
+                                   : substr(rest, start, comma - start);
+        if (one.len() > 0) { quals.push(trim(one)); }
+        if (comma == NPOS) { break; }
+        start = comma + 1;
+    }
+    return name;
+}
+
+// --- one style ---------------------------------------------------------------
+
+function _parse_style(string key, JsonValue obj, PackProblems* probs) -> Style {
+    string[] quals;
+    string name = split_key(key, &quals);
+    Style s = name;
+    s.qualifiers = move(quals);
+
+    if (!is_object(obj)) {
+        _problem(probs, key, "expected an object of properties");
+        return s;
+    }
+
+    JsonObject fields = obj.Obj;
+    string[] props = keys(fields);
+    for 0..len(props) : i {
+        string p = props[i];
+        JsonValue v = get(fields, p);
+
+        if (p == string("fg") || p == string("bg")) {
+            bool cok = false;
+            u32 col = parse_color(as_string_or(v, ""), &cok);
+            if (!cok) {
+                _problem(probs, `{key}.{p}`, "expected \"#RRGGBB\" or \"#RRGGBBAA\"");
+                continue;
+            }
+            if (p == string("fg")) { style_put(&s, PropVal::Fg(col)); }
+            else { style_put(&s, PropVal::Bg(col)); }
+            continue;
+        }
+
+        if (p == string("bold") || p == string("italic") || p == string("dim")
+            || p == string("reverse") || p == string("underline")) {
+            if (!is_bool(v)) {
+                _problem(probs, `{key}.{p}`, "expected true or false");
+                continue;
+            }
+            bool b = as_bool_or(v, false);
+            if (p == string("bold"))         { style_put(&s, PropVal::Bold(b)); }
+            else if (p == string("italic"))  { style_put(&s, PropVal::Italic(b)); }
+            else if (p == string("dim"))     { style_put(&s, PropVal::Dim(b)); }
+            else if (p == string("reverse")) { style_put(&s, PropVal::Reverse(b)); }
+            else                             { style_put(&s, PropVal::Underline(b)); }
+            continue;
+        }
+
+        // THE FIRST ENUMERATED-WORD PROPERTY. Every other one is a colour, a
+        // length, or a flag; an axis is a choice between named alternatives, so it
+        // reads as a string against a CLOSED set and anything else is reported
+        // rather than guessed at. `"row"` and `"column"` are CSS's own
+        // `flex-direction` words, so a pack author already knows them -- the
+        // reverse variants are absent because the kit has two axes, not four, and
+        // accepting a word it would then ignore is the silent failure the report
+        // exists to prevent.
+        if (p == string("axis")) {
+            string w = as_string_or(v, "");
+            if (w == string("row")) {
+                style_put(&s, PropVal::Axis(AXIS_HORIZONTAL));
+            } else if (w == string("column")) {
+                style_put(&s, PropVal::Axis(AXIS_VERTICAL));
+            } else {
+                _problem(probs, `{key}.{p}`, "expected \"row\" or \"column\"");
+            }
+            continue;
+        }
+
+        if (p == string("family")) {
+            if (!is_string(v)) {
+                _problem(probs, `{key}.{p}`, "expected a family name");
+                continue;
+            }
+            style_put(&s, PropVal::Family(as_string_or(v, "")));
+            continue;
+        }
+
+        if (p == string("size") || p == string("outlineOffset") || p == string("shadow")
+            || p == string("gap") || p == string("basis")) {
+            bool lok = false;
+            Length l = _parse_length(as_string_or(v, ""), &lok);
+            if (!lok) {
+                _problem(probs, `{key}.{p}`, "expected a length such as \"4px\" or \"1.5rem\"");
+                continue;
+            }
+            if (p == string("size"))               { style_put(&s, PropVal::Size(l)); }
+            else if (p == string("outlineOffset")) { style_put(&s, PropVal::OutlineOffset(l)); }
+            else if (p == string("gap"))           { style_put(&s, PropVal::Gap(l)); }
+            // `basis` IS A LENGTH so it reads with the rest: `"basis": "2rem"` scales
+            // with the UI where a pixel count typed once would not. `weight` is the
+            // other half of the pair and is a plain number, below.
+            else if (p == string("basis"))         { style_put(&s, PropVal::Basis(l)); }
+            else                                   { style_put(&s, PropVal::Shadow(l)); }
+            continue;
+        }
+
+        // A UNITLESS SHARE, so it is the first numeric-valued property rather than a
+        // length or a flag. Rejected when negative: `arrange` treats weight <= 0 as
+        // FROZEN, so a negative would silently mean "fixed" instead of being an
+        // out-of-range share, and a config author would get a pinned child with no
+        // diagnostic.
+        if (p == string("weight")) {
+            if (!is_number(v)) {
+                _problem(probs, `{key}.{p}`, "expected a number");
+                continue;
+            }
+            int w = int(as_int_or(v, 0));
+            if (w < 0) {
+                _problem(probs, `{key}.{p}`, "must be zero or more");
+                continue;
+            }
+            style_put(&s, PropVal::Weight(w));
+            continue;
+        }
+
+        if (p == string("cornerRadius") || p == string("outlineWidth")
+            || p == string("padding") || p == string("margin")) {
+            bool qok = false;
+            LengthQuad q4;
+            LengthPair q2;
+            Length q1 = Length::Px(0);
+            int form = _parse_quad(v, &qok, &q4, &q2, &q1);
+            if (!qok) {
+                _problem(probs, `{key}.{p}`,
+                         "expected a length, or an array of 2 or 4 lengths");
+                continue;
+            }
+            if (p == string("cornerRadius")) {
+                // The two-value form is the two DIAGONALS here, which is why
+                // corners are a different type from edges despite the same shape.
+                CornerLengths c = CornerLengths::All(q1);
+                if (form == 2) { c = CornerLengths::Diagonal(q2); }
+                else if (form == 4) { c = CornerLengths::Each(q4); }
+                style_put(&s, PropVal::CornerRadius(c));
+            } else {
+                EdgeLengths e = EdgeLengths::All(q1);
+                if (form == 2) { e = EdgeLengths::Axis(q2); }
+                else if (form == 4) { e = EdgeLengths::Each(q4); }
+                if (p == string("outlineWidth")) { style_put(&s, PropVal::OutlineWidth(e)); }
+                else if (p == string("margin"))  { style_put(&s, PropVal::Margin(e)); }
+                else                             { style_put(&s, PropVal::Padding(e)); }
+            }
+            continue;
+        }
+
+        // AN UNKNOWN PROPERTY IS AN ERROR, unlike an unknown style NAME, which is
+        // just a definition. The set of properties is closed by what the painter
+        // can act on, so a name outside it is a typo or a wish -- and reporting it
+        // is the whole reason the defaults are parsed at build time.
+        _problem(probs, `{key}.{p}`, "unknown property");
+    }
+
+    string bad = style_check(&s);
+    if (bad.len() > 0) { _problem(probs, key, bad); }
+    return s;
+}
+
+// --- the pack ----------------------------------------------------------------
+
+// --- the defaults, written in the format ---------------------------------------
+//
+// Writing the defaults in the pack format makes the format's sufficiency
+// executable rather than asserted: if the property set could not express the
+// default look, the set would be missing something.
+//
+// `panel` and `card` carry geometry as well as colour, which is the point of the
+// model; `focus`, `divider` and `scrollbar` are geometry only.
+//
+// `#00000000` IS COLOR_DEFAULT (0), which reads as "this role asserts no colour"
+// and resolves against the surface. It is what `default` means, and what
+// `selection` uses deliberately -- selecting a line changes its BACKGROUND and
+// leaves the text whatever colour its own role gave it, which is the entire
+// improvement over reverse video.
+//
+// JSON HAS NO COMMENTS, so the reasoning for the values is in this comment rather
+// than beside them. That is a real cost of the format: html.css can explain itself
+// inline and this cannot.
+// `default@input,focused` makes a focused input bold as a STYLE, so a pack can drop
+// the weight, or swap it for a colour, without touching the widget. It qualifies the ROOT, so everything a
+// focused input draws -- prompt and text, each in its own colour -- is seeded bold.
+// `default@input-cursor` is the block cursor the same way: the character under the
+// caret is drawn again under that context, reversed in whatever colours it has.
+//
+// The pack is built from adjacent string literals, which concatenate at parse
+// time. A `//` line between two of them is dropped by the lexer, so the comments
+// inside the literal below do not break the concatenation.
+//
+// A FUNCTION RATHER THAN A GLOBAL, and that is forced rather than stylistic: a
+// global's initializer runs in `__phorm_init` at RUNTIME, so a `#run` reading one
+// during the compile reads a null pointer and dies inside strlen. A function body
+// is available to the comptime interpreter like any other.
+//
+// =============================================================================
+// WHY THESE COLOURS. None of it is taste; each number below was arrived at by
+// measurement or by comparison with other editors, and the reasoning is what
+// stops a value already rejected from coming back.
+//
+// `default` IS TRANSPARENT (#00000000), not a grey. "No role" has to keep meaning
+// "whatever the surface uses", or every unstyled character starts asserting a
+// colour and a light pack becomes impossible.
+//
+// THE ACCENTS ARE NOT THE ANSI 16. On a dark surface those brights are fully
+// saturated at full value -- the combination a screen renders as glare -- so
+// error/warn/success/info would compete with the text instead of labelling it. Each is
+// dialled back in saturation and kept at a value that reads on the card.
+//
+// MUTED HAS TO STAY READABLE, and this is the value with the most measurement
+// behind it. Terminal bright-black, around rgb(85,85,85), is roughly 2:1 against
+// the window, below every legibility threshold there is, for the role that
+// carries timestamps, line numbers and key chords -- small text, which is the
+// case the threshold exists for. (126,134,152) scores 4.30 on the card (under the
+// 4.5 WCAG asks of body text) and 3.61 on a panel. #8C94A6 scores 5.16 / 4.33 / 6.20 on card / panel / window, still less
+// than half `default`'s 12.33 so it still reads as secondary.
+//
+// THE THREE SURFACE GREYS ARE A LADDER -- window, card, panel, each a step
+// lighter. Depth is the only thing separating them, so the steps have to be EVEN:
+// a card 4 units above the window and a panel 20 above the card reads as one flat
+// thing and one floating thing, not as three layers.
+//
+// A CARD'S BORDER is much closer to its own fill than a panel's is. A card is
+// separated from the window by its FILL; a border as strong as a modal's would
+// draw a hard box around every pane and give the screen a grid of outlines to
+// read before any content. (Its width is 0 by default for the same reason.)
+//
+// THE STATUS BAR IS NOT A WHITE BAND: a full-width rgb(220,220,220) strip (the
+// card's colours reversed) is the brightest thing on a dark screen, so the eye
+// lands on the least important row in the window. It is a quiet dark bar, one
+// step BELOW the card, with muted text.
+//
+// `muted@status` IS A CONTEXT-VARYING STYLE, and it corrects a real inversion.
+//
+// MEASURED, with `tools/contrast.phorm`: plain `muted` scores 5.16 on a card and
+// 5.71 on the status bar. The bar's ground is DARKER than a card's -- it is a step
+// below it on the ladder -- so the same grey has MORE contrast there, and the
+// role that means "recedes" would be the loudest version of itself on the one
+// row meant to recede furthest. Only a context can say "this, but on that
+// surface".
+//
+// #858C9E is the value that scores 5.16 on #181A22 -- the SAME ratio muted has on
+// a card, so "as recessive as muted is elsewhere" is a number rather than a
+// judgement. `tools/contrast.phorm --match "#8C94A6" "#20232C" "#181A22"` prints
+// it, and the search keeps the hue by scaling toward black rather than solving for
+// a luminance, so the bar stays in the same palette.
+//
+// SELECTION LEAVES THE FOREGROUND ALONE (fg #00000000). That is the entire
+// improvement over reverse video: text keeps whatever colour its own role gave it
+// and sits on a constant background, instead of every selected line taking a
+// different background depending on what colour its text happened to be.
+//
+// SELECTION'S BACKGROUND IS QUIET, on comparison and a contrast measurement.
+// Cursor (37,37,37), VS Code (44,45,46) and Visual Studio (53,53,53) lift their
+// selection by 13-19 levels NEUTRALLY and spend their colour elsewhere. A loud
+// selection such as (46,68,106) -- a lift of +14/+33/+62 off the card, a
+// luminance ratio of 1.61 -- puts muted text at 2.67, unreadable by any
+// standard, on exactly the rows a reader is looking at. It is 3.88 here.
+//
+// Still TINTED rather than neutral: Zed (+16 blue) and Sublime (+17) are both
+// strongly tinted, so the hue is shared with them rather than a deviation. What
+// is dropped is the LOUDNESS -- a ratio of 1.33, where the references sit.
+//
+// THE WINDOW GROUND AND THE DEFAULT TEXT are the `window` style, so swapping a
+// pack alone changes them too.
+//
+// -----------------------------------------------------------------------------
+// AND WHY THESE SIZES.
+//
+// The radii, padding and shadow are tuned TOGETHER with the layout spacing in
+// `UiConfig`, not independently, and the shadow is thrown far enough to lift the
+// card off the ground without looking pasted on.
+//
+// THE RADIUS IS 6px. Twelve rounds a one-line row (a selection band, the entry
+// row) nearly into a pill, which reads as a toy rather than a
+// tool; the editors this kit is measured against round small chrome by 4-6px.
+//
+// FOCUS IS 4px WHERE A CARD IS 6, and the two-pixel difference is deliberate.
+// The ring is drawn on the SAME rect the card is, so a ring rounded 2 over a card
+// rounded 6 is two different rectangles in the same place and the corners are
+// exactly where that shows. Two INSIDE it, because a ring sits within the shape
+// it marks; matching the radius exactly makes it read as a thickening of the
+// border rather than as a ring around it.
+//
+// `card` HAS NO STROKE (outlineWidth 0). A card is separated from the window by
+// its fill and from its neighbours by the gap -- negative space is the separator.
+// Stroking one as well gives the screen a grid of outlines to read before any
+// content, and the cost is paid on every pane at once, which is exactly when a
+// layout starts to look cluttered rather than composed. The knob exists for a
+// pack that disagrees.
+//
+// `pane` AND `shell` are generous: insets counted in characters (root margin 3,
+// padding 2x4) read as cramped in pixels, and text sitting 2px from a panel edge
+// is the single thing that most makes a UI look unfinished. The vertical inset is
+// smaller than the horizontal ON PURPOSE -- a line of text already carries leading
+// above and below it, so equal insets look bottom-heavy -- which is exactly what
+// CSS's two-value form is for.
+//
+// `pane` is a pane's own content inset: the air between the card's edge and its
+// text. The card is drawn on the BORDER box and the text on the content box, so a
+// node's padding IS the card's inner air -- the same quantity `card.padding` means
+// for a modal. They are separate NAMES here rather than one, deliberately: a
+// pane's padding shrinks its content inward while a modal's grows its chrome
+// outward, so they are the same idea through opposite mechanics, and unifying the
+// numbers is a look decision made by reading two lines.
+//
+// `inputpad` is the single-line entry row: the SAME horizontal inset as a pane so
+// it stays aligned with the text above it. Its vertical inset is in `rem` so it
+// grows with the type: at 2px the focus ring sits on the glyphs, which is the
+// cramped-field look of an unstyled form. It is a name so the whole inset is the
+// pack's, not half of it a constant in the app.
+//
+// `shell` is the root: its `margin` is the window inset (`layout.rootMargin` in a
+// config) and its `gap` is the space between panes. `gap` is the boundary case --
+// breathing room between cards is close to pure look -- and it is the pack's.
+//
+// STILL NOT HERE: flex `basis`, `weight` and `axis`. The line is AUTHOR versus
+// PACK, not visual versus structural -- `stack` is a flexbox and CSS does treat
+// `flex-grow` as style, but a pack reweighting panes would be rewriting the app's
+// information hierarchy rather than restyling it.
+//
+// `tabbar` AND `control` PADDING IS IN `rem`/`ch`, NOT PIXELS, and that is the
+// one place a unit choice carries an argument. Both are spacing around a line of
+// TEXT and have to grow with the type: a constant that looks right at font 18 is
+// a hairline at 40 and a chasm at 9, and this kit changes font size at runtime.
+// `rem` is the cell height and `ch` the cell advance, so they track it. The unit
+// says it directly, and a pack that wants a fixed pixel count can simply write
+// one.
+// =============================================================================
+export function default_pack() -> char* {
+    return
+    "{\"styles\":{"
+      // THE ROOT SETS THE FAMILY every other style inherits: monospace, today's look,
+      // written down so a pack can move prose to "sans" with one line.
+      "\"default\":{\"fg\":\"#00000000\",\"bg\":\"#00000000\",\"family\":\"mono\"},"
+      "\"muted\":{\"fg\":\"#8C94A6\"},"
+      "\"muted@status\":{\"fg\":\"#858C9E\"},"
+      "\"default@input,focused\":{\"bold\":true},"
+      "\"default@input-cursor\":{\"reverse\":true},"
+      // THE ARMED ANSWER of a question (an approval, a confirm) is FILLED with the accent, not
+      // just bolded: the selection fill alone sat a shade off the panel and the answer that
+      // Enter would give was hard to find.
+      "\"selection@armed\":{\"bold\":true,\"fg\":\"#101116\",\"bg\":\"#56C0D6\"},"
+      "\"default@tree-dir\":{\"bold\":true},"
+      "\"default@diff-header\":{\"bold\":true},"
+      "\"accent\":{\"fg\":\"#56C0D6\"},"
+      // EMPHASIS IS A NAME. A span has no attribute bits, so "this word is bold" is a
+      // style the pack can restyle -- the key names in a hint line, say. Weight only:
+      // it keeps the colour it is drawn in.
+      "\"strong\":{\"bold\":true},"
+      // A document's heading. Its own name rather than `accent` plus a bold flag at the
+      // call site, so a pack can give headings a size or a family of their own.
+      "\"heading\":{\"fg\":\"#56C0D6\",\"bold\":true},"
+      // RENDERED MARKDOWN: the classes `markdown.render` emits. Emphasis
+      // is italic (a sheared face, `ui_gl`); strike is dim until the text path has a strike.
+      "\"md.h1\":{\"fg\":\"#56C0D6\",\"bold\":true,\"size\":\"1.3rem\"},"
+      "\"md.h2\":{\"fg\":\"#56C0D6\",\"bold\":true,\"size\":\"1.15rem\"},"
+      "\"md.h3\":{\"fg\":\"#56C0D6\",\"bold\":true},"
+      "\"md.em\":{\"italic\":true},"
+      "\"md.code\":{\"fg\":\"#8CCE82\",\"bg\":\"#2A2F3A\"},"
+      "\"md.strike\":{\"dim\":true},"
+      "\"md.link\":{\"fg\":\"#56C0D6\",\"underline\":true},"
+      "\"md.url\":{\"fg\":\"#6C7486\"},"
+      "\"md.marker\":{\"fg\":\"#56C0D6\"},"
+      "\"md.quote\":{\"fg\":\"#8C94A6\"},"
+      "\"md.rule\":{\"fg\":\"#5C647A\"},"
+      "\"md.th\":{\"bold\":true},"
+      "\"md.table\":{\"fg\":\"#3A4152\"},"
+      "\"whichkey.key\":{\"bold\":true},"
+      "\"error\":{\"fg\":\"#F07178\"},"
+      "\"warn\":{\"fg\":\"#E4B260\"},"
+      "\"success\":{\"fg\":\"#8CCE82\"},"
+      "\"info\":{\"fg\":\"#7AA2F7\"},"
+      "\"selection\":{\"fg\":\"#00000000\",\"bg\":\"#30374C\","
+                     "\"cornerRadius\":\"6px\"},"
+      "\"status\":{\"fg\":\"#969EB0\",\"bg\":\"#181A22\"},"
+      "\"panel\":{\"fg\":\"#5C647A\",\"bg\":\"#2C303C\","
+                 "\"cornerRadius\":\"6px\",\"outlineWidth\":\"2px\"},"
+      "\"card\":{\"fg\":\"#363A4A\",\"bg\":\"#20232C\","
+                "\"cornerRadius\":\"6px\",\"outlineWidth\":\"0px\","
+                "\"shadow\":\"8px\",\"padding\":\"10px\"},"
+      // THE PANE HOLDING THE KEYBOARD, said with the FILL rather than a stroke.
+      //
+      // A stroke was the obvious answer and is the wrong one here, by this pack's
+      // own argument for leaving cards unoutlined: negative space is the separator,
+      // the fill already lifts a card off the window, and an outline is a third
+      // statement of the same thing. It is also the channel the active TAB uses, so
+      // "nearer" means one thing across the kit.
+      //
+      // One step lighter, which is all it needs: with a single pane nothing is
+      // being distinguished, and with two the eye only has to answer which of them
+      // is lifted. Contrast is left to the conversation text, so the other pane is
+      // not dimmed to make this point.
+      "\"card@focus-within\":{\"bg\":\"#262A35\"},"
+      // THE GROUND, and also the SYSTEM CAPTION: its bg fills the title
+      // bar and its fg draws the title, so a pack that restyles the window
+      // restyles the frame around it with no second declaration.
+      //
+      // The radius is declared rather than left silent BECAUSE SILENCE IS NOT
+      // NEUTRAL here. It resolves through the root seed to 0, which the caption
+      // reads as "square this window" -- and Windows 11 rounds by default, so an
+      // absent line would quietly take rounding AWAY. 8px is the shape Windows
+      // already uses; writing it down makes the existing look the pack's, and
+      // therefore overridable.
+      "\"window\":{\"fg\":\"#E0E4EE\",\"bg\":\"#101116\","
+                  "\"cornerRadius\":\"8px\"},"
+      "\"added\":{\"bg\":\"#8CCE8238\"},"
+      "\"removed\":{\"bg\":\"#F0717838\"},"
+      "\"focus\":{\"cornerRadius\":\"4px\",\"outlineWidth\":\"2px\"},"
+      "\"divider\":{\"fg\":\"#5C647A\",\"cornerRadius\":\"0px\",\"outlineWidth\":\"2px\"},"
+      "\"scrollbar\":{\"fg\":\"#8C94A6AA\",\"outlineWidth\":\"6px\"},"
+      "\"tabbar\":{\"padding\":\"0.34rem\"},"
+      "\"control\":{\"padding\":[\"0.34rem\",\"1ch\"]},"
+      "\"pane\":{\"padding\":[\"8px\",\"14px\"]},"
+      "\"inputpad\":{\"padding\":[\"0.4rem\",\"14px\"]},"
+      // A list row's inset (the palette's results): vertical air round each row so
+      // a selection band is not the height of its glyphs, and a one-cell side inset.
+      "\"listrow\":{\"padding\":[\"0.25rem\",\"1ch\"]},"
+      "\"shell\":{\"margin\":\"8px\",\"gap\":\"8px\"},"
+      "\"split\":{\"gap\":\"8px\"},"
+      // RUN METADATA. Quieter than body text, because that is what it is: inline and
+      // muted, with no badge, no spinner and no progress bar.
+      //
+      // The @run-active variant is the ONLY thing that changes while a tool runs, and
+      // it spends the accent budget deliberately: at most one saturated accent in the
+      // idle frame, and a run-active cue is one of the two things (with focus) the
+      // budget names as allowed to be it. When the run ends the qualifier stops
+      // applying and the line goes back to muted on its own -- no second state to
+      // clear, which is the whole reason a cue is a CONTEXT and not a colour.
+      "\"runmeta\":{\"fg\":\"#6C7486\"},"
+      "\"runmeta@run-active\":{\"fg\":\"#56C0D6\"}"
+    "}}";
+}
+
+// A MALFORMED DEFAULT IS A BUILD FAILURE, which is the reason to bake rather than
+// parse at startup. Browsers ship html.css and parse it with the ordinary engine;
+// doing it at compile time goes one better, because a typo in the defaults stops
+// the build instead of becoming something tests have to notice.
+function _bake_defaults() -> StyleTable {
+    PackProblems p;
+    StyleTable t = parse_styles(default_pack(), &p);
+    if (problem_count(&p) != 0) {
+        string why = "ui_pack: DEFAULT_PACK is malformed:";
+        for 0..len(p.messages) : i {
+            why += string("\n  ");
+            why += p.messages[i];
+        }
+        panic(why);
+    }
+    return t;
+}
+
+// Parsed by the ordinary parser, at BUILD time. The format is therefore provably
+// sufficient to express the default look -- it does express it -- and a pack author
+// can read exactly what they are overriding.
+export StyleTable BASE_STYLES = #run { return _bake_defaults(); };
+
+export function parse_styles(string text, PackProblems* probs) -> StyleTable {
+    StyleTable t = StyleTable();
+    JsonResult<JsonValue> r = json_parse(text);
+    if (r.tag == JsonResult<JsonValue>::error) {
+        probs.messages.push(`styles: {r.error}`);
+        return t;
+    }
+    JsonValue root = r.ok;
+    if (!is_object(root)) {
+        probs.messages.push(string("styles: expected an object at the top level"));
+        return t;
+    }
+    JsonObject top = root.Obj;
+    if (!top.contains(string("styles"))) {
+        probs.messages.push(string("styles: expected a \"styles\" object"));
+        return t;
+    }
+    JsonValue styles = get(top, string("styles"));
+    if (!is_object(styles)) {
+        probs.messages.push(string("styles: expected a \"styles\" object"));
+        return t;
+    }
+    JsonObject byName = styles.Obj;
+    string[] names = keys(byName);
+    for 0..len(names) : i {
+        style_add(&t, _parse_style(names[i], get(byName, names[i]), probs));
+    }
+    return t;
+}
+
+// --- the application's own sheet ---------------------------------------------
+
+// Adopt an APPLICATION's styles, at `Origin::App`, on top of whatever the table
+// already holds. The third writer named in the cascade: the kit bakes `BASE_STYLES`
+// at `Origin::Kit`, an end user's `ui.json` is adopted at `Origin::User`, and this
+// is how the program itself says something both of them are outranked by.
+//
+// SAME FORMAT AS THE KIT'S OWN PACK, deliberately. An app's sheet is not a lesser
+// kind of pack -- it is the same text, parsed by the same parser, reporting the same
+// problems -- so anything the kit can express about its default look, an application
+// can express about its own. That is the property that makes "ship an opinion a user
+// config cannot clobber" a normal thing to write rather than a special mechanism.
+//
+// THE ORIGIN IS NOT A PARAMETER, which is the whole point of the function. An app
+// can already reach `style_merge_over` and pass an origin, so this exists to make
+// the correct one unmissable: a sheet declared through here cannot accidentally
+// arrive at `Origin::User` and be silently overridable by a config file, which is
+// the failure the caller would never see.
+//
+// Problems are REPORTED, not thrown, and the styles that did parse are still
+// adopted -- matching `parse_styles`, and for its reason: one bad key should cost
+// its own line, not the sheet.
+export function pack_declare(StyleTable* dst, string text, PackProblems* probs) -> void {
+    StyleTable mine = parse_styles(text, probs);
+    style_merge_over(dst, &mine, Origin::App);
+}

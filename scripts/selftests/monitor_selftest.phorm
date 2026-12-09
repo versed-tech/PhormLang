@@ -1,0 +1,74 @@
+// monitor() end-to-end.
+//
+// Spawn a worker that dies after one message. From inside a supervisor
+// actor, install a monitor with a closure that captures the supervisor's
+// own handle and forwards a Down message on death. The supervisor
+// receives that message and checks it.
+//
+// It CHECKS rather than prints: printing whatever ref came back without
+// comparing it to the one install returned would pass a wrong payload
+// silently. Every property moves a counter that reaches the exit code.
+//
+// Failure modes, deliberately: a WRONG ref prints [FAIL] and exits 1; a
+// notification that never arrives parks the supervisor in receive() and is
+// caught by the harness's per-run timeout rather than by this file.
+
+import string;
+
+// Written once by the supervisor, read by main after that actor is confirmed
+// dead -- not the unsynchronised-globals hazard.
+i64 g_installed_ref = 0;
+i64 g_down_ref      = -1;
+
+enum SupMsg {
+    Down(i64),    // payload: monitor ref of the dying worker
+    Done
+}
+
+actor worker() receives int {
+    int x = receive();
+    // returns naturally -> ExitReason::Normal
+}
+
+actor supervisor() receives SupMsg {
+    actor<worker>* w = spawn(worker);
+    actor<supervisor>* me = self();
+
+    i64 ref = monitor(w, closure(i64 r, ExitReason er, char* msg, size_t msg_len) -> void {
+        send(me, SupMsg::Down(r));
+    });
+    g_installed_ref = ref;
+
+    send(w, 42);
+
+    SupMsg m = receive();
+    switch (m.tag) {
+        case SupMsg::Down: {
+            g_down_ref = m.Down;
+        }
+        case SupMsg::Done: {
+            print("[FAIL] supervisor got Done, expected Down");
+        }
+    }
+}
+
+function main() -> int {
+    actor<supervisor>* s = spawn(supervisor);
+    bool died = wait_for_actor(s, 5000);
+    if (!died) {
+        print("[FAIL] supervisor did not finish within 5s");
+        return 1;
+    }
+    if (g_installed_ref <= 0) {
+        print("[FAIL] monitor() returned no ref");
+        return 1;
+    }
+    // The load-bearing check: the ref the closure was handed must be the ref
+    // install returned. Byte-equality of "a Down arrived" alone passes on a
+    // notification carrying the wrong monitor entirely.
+    if (g_down_ref != g_installed_ref) {
+        print(`[FAIL] Down ref {int(g_down_ref)} != installed ref {int(g_installed_ref)}`);
+        return 1;
+    }
+    return 0;
+}

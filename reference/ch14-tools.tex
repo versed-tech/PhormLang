@@ -1,0 +1,161 @@
+% Chapter 14: Installation and Tools
+
+\chapter{Installation and Tools}
+\label{ch:tools}
+
+This chapter covers what surrounds the language: installing a release, how \texttt{phorm} finds
+and caches modules, editor support, and generating bindings for a C library. The command line
+itself is in Chapter~\ref{ch:introduction}, section ``Running Phorm Programs''.
+
+\section{Installation}
+\label{sec:installation}
+
+A release is one archive per platform (\texttt{phorm-VERSION-windows-x64.zip},
+\texttt{phorm-VERSION-linux-x64.tar.gz}) holding one directory:
+
+\begin{tabular}{ll}
+\texttt{phorm/bin/} & \texttt{phorm} itself, the libraries an ahead-of-time build links
+(Chapter~\ref{ch:aot}), \\
+ & and on Windows the DLLs some modules load \\
+\texttt{phorm/lib/} & the library modules: \texttt{std} and everything else that ships \\
+\texttt{phorm/doc/} & this reference, as a PDF \\
+\texttt{phorm/editors/} & \texttt{phorm.vsix}, the Visual Studio Code extension \\
+\texttt{phorm/LICENSE}, \texttt{LICENSES/} & the licences, and \texttt{THIRD\_PARTY\_NOTICES.md} \\
+\end{tabular}
+
+Unpack it anywhere and put \texttt{phorm/bin} on the \texttt{PATH}; nothing else is needed.
+\texttt{phorm} finds its library from its own location (\texttt{../lib}, symbolic links
+resolved), so the directory can be moved as a whole. \texttt{phorm -{}-version} prints the
+version.
+
+\section{Finding Modules}
+\label{sec:module-lookup}
+
+An \texttt{import name;} looks for \texttt{name.phorm} (or a compiled \texttt{name.pmod}) in
+three places: the directory of the file that imports it, the working directory, and the module
+search path. The search path is \texttt{PHORM\_MODULES\_PATH} when it is set, a list of
+directories separated by \texttt{;} on every platform; otherwise the \texttt{lib} directory
+beside \texttt{phorm}'s \texttt{bin}.
+
+\texttt{PHORM\_MODULES\_PATH} \emph{replaces} the default rather than adding to it, so a program
+that uses its own module directory as well as the installed library names both:
+
+\begin{lstlisting}[language=bash]
+PHORM_MODULES_PATH="C:\phorm\lib;C:\work\mymodules" phorm main.phorm
+\end{lstlisting}
+
+A module found in more than one of these places is an error that lists every copy, rather than a
+silent choice of one: two copies of a module are almost always an old one left behind.
+
+\subsection{Compiled modules}
+
+The first import of a module compiles it and writes the result, a \texttt{.pmod}, for the next
+run to load. The file's name carries the optimization level and any flag that changes generated
+code (\texttt{O2.json.pmod}), so builds under different settings never overwrite one another, and a
+\texttt{.pmod} older than its source, its imports or the compiler is compiled again. Nothing ever
+needs deleting by hand.
+
+A \texttt{.pmod} is written beside its source when that directory is writable. When it is not, as
+for an installed library, it goes to a per-user cache instead:
+\texttt{\%LOCALAPPDATA\%\textbackslash phorm\textbackslash cache} on Windows,
+\texttt{\$XDG\_CACHE\_HOME/phorm} (by default \texttt{\textasciitilde/.cache/phorm}) on Linux,
+one subdirectory per source directory. The flag \texttt{module-cache-dir} names another location.
+
+\texttt{phorm -c module.phorm} compiles a module without running anything (Chapter~\ref{ch:introduction}).
+
+\section{Editor Support}
+\label{sec:editors}
+
+Phorm has a language server, the \texttt{lsp} module, which speaks the Language Server Protocol:
+errors as you type, hover, go to definition (into imported modules too), find references,
+rename, completion, signature help, the outline, workspace symbols and semantic highlighting.
+\texttt{phorm} runs it:
+
+\begin{lstlisting}[language=bash]
+phorm -e "import lsp; function main() -> int { return run_stdio(); }"
+\end{lstlisting}
+
+It talks over its standard input and output, as editors expect; \texttt{run\_tcp(port)} in place
+of \texttt{run\_stdio()} serves one connection on the loopback interface instead. Its own code is
+compiled just in time, as every program's is by default; interpreted (\texttt{-{}-flag jit=0}),
+it answers hovers about 5 times and semantic tokens about 100 times more slowly (on a
+3,200-line file, semantic tokens in 1.07~s instead of 11~ms; best of 8 rounds on one laptop
+core, \texttt{bench/lsp\_latency.phorm}).
+
+\subsection{Visual Studio Code}
+
+The release's \texttt{editors/phorm.vsix} is the extension:
+
+\begin{lstlisting}[language=bash]
+code --install-extension phorm/editors/phorm.vsix
+\end{lstlisting}
+
+It starts the server with the command above. If \texttt{phorm} is not on the \texttt{PATH},
+set \texttt{phorm.serverPath} to it. Its settings, troubleshooting, and building it from source
+are in \texttt{tools/vscode-phorm/README.md} in the source repository.
+
+\subsection{Other editors}
+
+Any editor with an LSP client can use the server: configure it to run the command above for
+\texttt{.phorm} files.
+
+\section{Bindings for C Libraries: \texttt{bindgen}}
+\label{sec:bindgen}
+
+Chapter~\ref{ch:advanced} describes \texttt{\#from} blocks, which declare a shared library's
+functions by hand. For a library with a header of any size, the \texttt{bindgen} module writes
+that module instead, from the header: its structs, enums, constants, typedefs and functions, with
+their comments.
+
+\begin{lstlisting}
+import std;
+import bindgen;
+
+function main() -> int {
+    BindgenOptions opts = BindgenOptions();
+    push(opts.headers, "mathlib.h");
+    opts.library = "mathlib.dll";
+    opts.output = "mathlib.phorm";
+    const Result<string, bool> r = generate_bindings(opts);
+    if (r.tag == Result<string, bool>::error) { print(`bindgen failed: {r.error}`); return 1; }
+    return 0;
+}
+\end{lstlisting}
+
+For this header:
+
+\begin{lstlisting}[language=C]
+/* A small C library. */
+typedef struct { double x; double y; } Vec2;
+
+/* Length of a vector. */
+double vec2_length(Vec2 v);
+int clamp_int(int v, int lo, int hi);
+\end{lstlisting}
+
+it writes a module a program can import and call:
+
+\begin{lstlisting}
+// Generated by bindgen -- do not edit by hand.
+
+// A small C library.
+export struct Vec2 {
+    double x;
+    double y;
+};
+
+export #from "mathlib.dll" {
+    // Length of a vector.
+    extern function vec2_length(Vec2 v) -> double;
+    extern function clamp_int(int v, int lo, int hi) -> int;
+}
+\end{lstlisting}
+
+Further options of \texttt{BindgenOptions}: \texttt{include\_paths} and \texttt{defines} for the
+header's preprocessing; \texttt{library\_posix}, the library's name on Linux, which makes the
+\texttt{\#from} choose by platform; \texttt{allow\_prefixes} / \texttt{deny\_prefixes} to select
+declarations by name and \texttt{prefix\_strip} to shorten them; \texttt{header} and
+\texttt{footer}, text placed around the output; and \texttt{loader\_output}, a second module that
+loads every function through a lookup function at run time, as OpenGL's
+\texttt{GetProcAddress}-style loaders need. A generated module is regenerated rather than edited:
+hand-written additions belong in a module of their own that imports it.

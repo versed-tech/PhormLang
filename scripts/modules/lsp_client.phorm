@@ -1,0 +1,165 @@
+// lsp_client -- the editor's side of the Language Server Protocol, for programs that drive the
+// `lsp` module's server: its self-test (over a socket) and bench/lsp_latency.phorm (over a
+// process's stdin and stdout). The messages an editor sends, and the framing; reading a frame is
+// the transport's, through header_content_length.
+
+import string;
+import json;
+import os;        // parse_int
+
+// One message framed for the wire: `Content-Length: N\r\n\r\n` and exactly N bytes of body.
+export function frame(const string body) -> string {
+    string framed = `Content-Length: {len(body)}\r\n\r\n`;
+    append(&framed, body);
+    return framed;
+}
+
+// The length a header line announces, the line without its "\r\n"; -1 for any other header.
+export function header_content_length(const string line) -> int {
+    if (!starts_with(line, "Content-Length: ")) { return -1; }
+    const string num = substr(line, 16, len(line) - 16);
+    int v = 0;
+    if (!parse_int(num, &v)) { panic(`the server sent a Content-Length that is not a number: "{num}"`); }
+    return v;
+}
+
+// The JSON-RPC envelope every message carries.
+export function rpc_envelope(const string method) -> umap<string, JsonValue> {
+    umap<string, JsonValue> o;
+    set(o, "jsonrpc", json_str("2.0"));
+    set(o, "method",  json_str(method));
+    return o;
+}
+
+// A request: the envelope, its id, and its params.
+export function rpc_request(int id, const string method, umap<string, JsonValue> params) -> string {
+    umap<string, JsonValue> o = rpc_envelope(method);
+    set(o, "id",     json_int(id));
+    set(o, "params", json_obj(params));
+    return stringify(json_obj(o));
+}
+
+// A notification: the envelope and its params, no id.
+export function rpc_notification(const string method, umap<string, JsonValue> params) -> string {
+    umap<string, JsonValue> o = rpc_envelope(method);
+    set(o, "params", json_obj(params));
+    return stringify(json_obj(o));
+}
+
+// TextDocumentIdentifier params: {"textDocument": {"uri": uri}}.
+export function doc_params(const string uri) -> umap<string, JsonValue> {
+    umap<string, JsonValue> td;
+    set(td, "uri", json_str(uri));
+    umap<string, JsonValue> params;
+    set(params, "textDocument", json_obj(td));
+    return params;
+}
+
+// TextDocumentPositionParams: the document and a position in it.
+export function position_params(const string uri, int line, int character) -> umap<string, JsonValue> {
+    umap<string, JsonValue> params = doc_params(uri);
+    umap<string, JsonValue> pos;
+    set(pos, "line",      json_int(line));
+    set(pos, "character", json_int(character));
+    set(params, "position", json_obj(pos));
+    return params;
+}
+
+export function build_initialize() -> string {
+    umap<string, JsonValue> params;
+    set(params, "processId", json_null());
+    set(params, "rootUri",   json_null());
+    return rpc_request(1, "initialize", params);
+}
+
+export function build_did_open(const string uri, const string text) -> string {
+    umap<string, JsonValue> td;
+    set(td, "uri",        json_str(uri));
+    set(td, "languageId", json_str("phorm"));
+    set(td, "version",    json_int(1));
+    set(td, "text",       json_str(text));
+    umap<string, JsonValue> params;
+    set(params, "textDocument", json_obj(td));
+    return rpc_notification("textDocument/didOpen", params);
+}
+
+export function build_document_symbol(const string uri, int id) -> string {
+    return rpc_request(id, "textDocument/documentSymbol", doc_params(uri));
+}
+
+export function build_hover(const string uri, int id, int line, int character) -> string {
+    return rpc_request(id, "textDocument/hover", position_params(uri, line, character));
+}
+
+export function build_semantic_tokens(const string uri, int id) -> string {
+    return rpc_request(id, "textDocument/semanticTokens/full", doc_params(uri));
+}
+
+export function build_definition(const string uri, int id, int line, int character) -> string {
+    return rpc_request(id, "textDocument/definition", position_params(uri, line, character));
+}
+
+export function build_signature_help_msg(const string uri, int id, int line, int character) -> string {
+    return rpc_request(id, "textDocument/signatureHelp", position_params(uri, line, character));
+}
+
+export function build_completion_msg(const string uri, int id, int line, int character,
+                                     const string trigger) -> string {
+    umap<string, JsonValue> ctx;
+    if (!empty(trigger)) {
+        set(ctx, "triggerKind",      json_int(2));   // TriggerCharacter
+        set(ctx, "triggerCharacter", json_str(trigger));
+    } else {
+        set(ctx, "triggerKind",      json_int(1));   // Invoked
+    }
+    umap<string, JsonValue> params = position_params(uri, line, character);
+    set(params, "context", json_obj(ctx));
+    return rpc_request(id, "textDocument/completion", params);
+}
+
+export function build_references_msg(const string uri, int id, int line, int character,
+                                     bool include_decl) -> string {
+    umap<string, JsonValue> ctx;
+    set(ctx, "includeDeclaration", json_bool(include_decl));
+    umap<string, JsonValue> params = position_params(uri, line, character);
+    set(params, "context", json_obj(ctx));
+    return rpc_request(id, "textDocument/references", params);
+}
+
+export function build_workspace_symbol_msg(int id, const string query) -> string {
+    umap<string, JsonValue> params;
+    set(params, "query", json_str(query));
+    return rpc_request(id, "workspace/symbol", params);
+}
+
+// Notification (no id): the editor reports that a watched file changed on disk. The server
+// clears its imports cache and checks open buffers again.
+export function build_did_change_watched_files_msg(const string changed_uri) -> string {
+    umap<string, JsonValue> change;
+    set(change, "uri",  json_str(changed_uri));
+    set(change, "type", json_int(2));   // 2 = Changed (1=Created, 3=Deleted)
+    JsonValue[] changes;
+    push(changes, json_obj(change));
+    umap<string, JsonValue> params;
+    set(params, "changes", json_arr(changes));
+    return rpc_notification("workspace/didChangeWatchedFiles", params);
+}
+
+export function build_rename_msg(const string uri, int id, int line, int character,
+                                 const string new_name) -> string {
+    umap<string, JsonValue> params = position_params(uri, line, character);
+    set(params, "newName", json_str(new_name));
+    return rpc_request(id, "textDocument/rename", params);
+}
+
+// The end of a session: `shutdown` (a request, answered), then `exit` (a notification), after
+// which the server's run loop returns. Neither has params.
+export function build_shutdown(int id) -> string {
+    umap<string, JsonValue> o = rpc_envelope("shutdown");
+    set(o, "id", json_int(id));
+    return stringify(json_obj(o));
+}
+
+export function build_exit() -> string {
+    return stringify(json_obj(rpc_envelope("exit")));
+}

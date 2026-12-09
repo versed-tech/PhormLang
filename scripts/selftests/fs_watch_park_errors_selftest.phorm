@@ -1,0 +1,65 @@
+// A failed parked wait names the RIGHT reason.
+//
+// The runtime gives "not an actor" its own code (io's IO_PARK_NOT_AN_ACTOR), distinct
+// from a failed submit, and io_park_failure names each case -- so a watch whose
+// directory was deleted under a parked ACTOR does not report "parked watching requires
+// an actor".
+
+import fs;
+import string;
+import testkit;
+import test_env;
+
+string g_actorError;
+bool g_actorReported = false;
+
+actor deletes_its_directory(string dir) receives int {
+    FsResult<fs.Watcher> wr = watch_dir_parked(dir);
+    if (wr.tag == FsResult<fs.Watcher>::error) {
+        g_actorError = string("open failed: ") + wr.error;
+        g_actorReported = true;
+        return;
+    }
+    fs.Watcher* w = &wr.ok;
+    must(rmdir(dir));
+    for (int i = 0; i < 5; ++i) {
+        FsResult<Array<fs.FileEvent>> r = watch_wait(w, 100);
+        if (r.tag == FsResult<Array<fs.FileEvent>>::error) {
+            g_actorError = r.error;
+            g_actorReported = true;
+            return;
+        }
+    }
+}
+
+function main() -> int {
+    int fails = 0;
+    string dir = scratch_dir("fs_park_errors");
+
+    // Outside an actor: the usage mistake, named as one.
+    FsResult<fs.Watcher> wr = watch_dir_parked(dir);
+    fails += ok("a parked watch opens outside an actor", wr.tag == FsResult<fs.Watcher>::ok);
+    if (wr.tag == FsResult<fs.Watcher>::ok) {
+        FsResult<Array<fs.FileEvent>> r = watch_wait(&wr.ok, 50);
+        string msg = r.tag == FsResult<Array<fs.FileEvent>>::error ? r.error : string("");
+        fails += ok("waiting outside an actor fails", r.tag == FsResult<Array<fs.FileEvent>>::error);
+        fails += ok("and says it requires an actor", contains(msg, string("requires an actor")));
+        if (!contains(msg, string("requires an actor"))) { print(`  got: {msg}`); }
+    }
+
+    // Inside an actor, the watched directory deleted under the wait: whatever the platform
+    // reports, it is not "requires an actor" -- the caller IS one.
+    actor<deletes_its_directory>* a = spawn(deletes_its_directory, string(data(dir)));
+    while (alive(a)) { }
+    fails += ok("a parked actor's failure does not blame the missing actor",
+                !contains(g_actorError, string("requires an actor")));
+#if (PLATFORM == "Windows")
+    // Windows fails the pending ReadDirectoryChangesW (access denied): an OS error, named.
+    fails += ok("a deleted watched directory is reported as an OS error",
+                g_actorReported && contains(g_actorError, string("OS error")));
+#endif
+    if (contains(g_actorError, string("requires an actor"))) { print(`  got: {g_actorError}`); }
+
+    must(remove_all(dir));
+    return fails;
+}

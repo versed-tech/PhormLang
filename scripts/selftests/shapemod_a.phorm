@@ -1,0 +1,38 @@
+// Fixture A for module_type_names_selftest. Exports a payload enum named `Shape`, as
+// shapemod_b does with DIFFERENT variants: each module's own `Shape` must mean its own type,
+// in its own body, in a program that imports both.
+import std;
+
+export enum Shape { circle(int), square(int) };
+
+// Same alias name as shapemod_b's, different target: each module's alias is its own.
+using Handle = int;
+
+export function sa_handle() -> int {
+    Handle h = 41;
+    return h + 1;                                   // 42
+}
+
+// A lambda over this module's Shape: `lambda(Shape)->int` must not be the same type
+// as shapemod_b's.
+export function sa_lambda() -> int {
+    auto side = lambda(Shape s) -> int { int v; if (try_get(s.square, &v)) { return v; } return 0; };
+    return side(Shape::square(9));                  // 9
+}
+
+export function sa_probe() -> int {
+    Shape s = Shape::square(7);
+    int r = 0;
+    int v;
+    if (try_get(s.square, &v)) { r += v; }          // 7: __enum_tag_check on A's Shape
+    if (try_get(s.circle, &v)) { r += 1000; }
+    Shape<2> arr;                                   // a buffer of A's Shape
+    arr[0] = Shape::circle(1);
+    arr[1] = Shape::square(30);
+    Shape* p = &arr[0];
+    Shape* q = p +@ 1;                              // pointer operators on A's Shape*
+    if (q !=@ p) { r += 10; }                       // 17
+    Shape t = *q;
+    if (try_get(t.square, &v)) { r += v; }          // 47
+    return r;
+}

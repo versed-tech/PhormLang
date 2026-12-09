@@ -1,0 +1,75 @@
+// The driver-free half of sql_proto. No sqlite3.dll and no odbc32.dll.
+import datetime;
+import sql_proto;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    Params p = Params();
+    fails += eq_i("empty param_count", param_count(p), 0);
+    add_int(&p, 42);
+    add_double(&p, 2.5);
+    add_text(&p, "hello");
+    add_bool(&p, true);
+    add_date(&p, date(2026, 3, 15));
+    add_time(&p, time(8, 30, 45));
+    add_timestamp(&p, datetime(2026, 3, 15, 8, 30, 45));
+    add_timestamp_tz(&p, datetime_tz(2026, 3, 15, 8, 30, 45, 330));
+    add_null(&p);
+    fails += eq_i("param_count after adds", param_count(p), 9);
+    fails += ok("slot 0 Int", p.values[0].tag == Cell::Int);
+    fails += ok("slot 3 Bool", p.values[3].tag == Cell::Bool);
+    fails += ok("slot 8 Null", p.values[8].tag == Cell::Null);
+
+    SqlResult<bool> ok_bind = SqlResult<bool>::ok(true);
+    SqlResult<bool> bad_bind = SqlResult<bool>::error("binding parameter 2 failed");
+    fails += eq_s("no bind failure", first_error([ok_bind]), "");
+    fails += eq_s("first bind failure", first_error([ok_bind, bad_bind]), "binding parameter 2 failed");
+
+    ResultSet rs;
+    Column col;
+    col.name = "rate";
+    col.col_type = ColType::Float;
+    push(rs.columns, col);
+    set(rs.col_index, "rate", 0);
+    Row one;
+    push(one.cells, Cell::Double(1.5));
+    push(rs.rows, one);
+    fails += eq_i("one column", col_count(rs), 1);
+    fails += eq_i("one row", row_count(rs), 1);
+    fails += eq_i("rate column", find_col(rs, "rate"), 0);
+    fails += ok("missing name", find_col(rs, "nope") < 0);
+    Cell got = cell(rs, 0, "rate");
+    fails += ok("cell by name", got.tag == Cell::Double && got.Double == 1.5);
+
+    // The literal splices each element into to_cell. `null` is the handler's
+    // word, emitted as Cell::Null(). A variable proves the call runs on the
+    // value, rather than the handler baking a Cell.
+    int n = 7;
+    string name = "xyz";
+    Cell[] cells = sqlp[1, "abc", null, n, name, 1.5, true, date(2026, 3, 15)];
+    fails += eq_i("sqlp literal count", int(len(cells)), 8);
+    fails += ok("literal int", cells[0].tag == Cell::Int && cells[0].Int == 1);
+    fails += eq_s("literal text", cells[1].Text, "abc");
+    fails += ok("literal null", cells[2].tag == Cell::Null);
+    fails += ok("literal variable", cells[3].tag == Cell::Int && cells[3].Int == 7);
+    fails += eq_s("literal string variable", cells[4].Text, "xyz");
+    fails += ok("literal double", cells[5].tag == Cell::Double && cells[5].Double == 1.5);
+    fails += ok("literal bool", cells[6].tag == Cell::Bool && cells[6].Bool);
+    fails += ok("literal date", cells[7].tag == Cell::Date && cells[7].Date == date(2026, 3, 15));
+
+    Cell[] none = sqlp[];
+    fails += eq_i("empty sqlp literal", int(len(none)), 0);
+    Cell[] trailed = sqlp[1,];
+    fails += eq_i("trailing comma", int(len(trailed)), 1);
+    Cell[] nested = sqlp[string("a,b")];
+    fails += eq_s("comma inside a call stays one element", nested[0].Text, "a,b");
+
+    // A query string named `sql` indexes as a string where this module is visible: the literal's
+    // first spelling, `sql[...]`, took engram's `sql[i]` for a parameter list.
+    string sql = "ab";
+    fails += ok("a variable named sql indexes", sql[1] == 'b');
+
+    return fails;
+}

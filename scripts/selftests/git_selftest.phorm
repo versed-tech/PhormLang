@@ -1,0 +1,111 @@
+// git: the porcelain v2 parser on fixed bytes, then a snapshot of a scratch repository, on the
+// worker as the shell takes it.
+import array;
+import string;
+import fs;
+import process;
+import atomic;
+import git;
+import testkit;
+import test_env;
+
+// Records joined by NUL, as `-z` writes them.
+function z(string[] recs) -> u8[] {
+    u8[] out;
+    for recs : r {
+        for 0..r.len() : i { out.push(u8(r[i])); }
+        out.push(u8(0));
+    }
+    return out;
+}
+
+function has(GitSnapshot* s, string path, GitMark mark) -> bool {
+    for s.entries : e { if (e.path == path) { return e.mark.tag == mark.tag; } }
+    return false;
+}
+
+function sh(string dir, string[] argv) -> bool {
+    RunOpts o = RunOpts();
+    o.cwd = dir;
+    o.stdin_mode = Stdio::Null;
+    ProcResult<ProcessResult> r = run(&argv, o);
+    return r.tag == ProcResult<ProcessResult>::ok && r.ok.exit_code == 0;
+}
+
+GitRequest g_req;
+
+function main() -> int {
+    expect_checks(21);
+    int fails = 0;
+
+    // --- the parser ------------------------------------------------------------------------
+    string[] recs;
+    recs.push("# branch.oid 0123");
+    recs.push("# branch.head trunk");
+    recs.push("# branch.upstream origin/trunk");
+    recs.push("# branch.ab +3 -1");
+    recs.push("1 .M N... 100644 100644 100644 aaa aaa src/a b.txt");
+    recs.push("1 A. N... 000000 100644 100644 000 bbb new.txt");
+    recs.push("2 R. N... 100644 100644 100644 ccc ccc R100 moved.txt");
+    recs.push("old.txt");
+    recs.push("u UU N... 100644 100644 100644 100644 d1 d2 d3 clash.txt");
+    recs.push("? scratch/");
+    recs.push("! build/out.o");
+    u8[] bytes = z(recs);
+    GitSnapshot s;
+    git_parse_status(&bytes, &s);
+    fails += eq_s("the branch", s.branch, "trunk");
+    fails += ok("ahead and behind", s.ahead == 3 && s.behind == 1);
+    fails += eq_z("one entry per path, the rename's source skipped", len(s.entries), 6);
+    fails += ok("a path with a space is whole", has(&s, "src/a b.txt", GitMark::Modified()));
+    fails += ok("added in the index", has(&s, "new.txt", GitMark::Added()));
+    fails += ok("a rename is a change to its new path", has(&s, "moved.txt", GitMark::Modified()));
+    fails += ok("a conflict", has(&s, "clash.txt", GitMark::Conflict()));
+    fails += ok("an untracked directory, once", has(&s, "scratch/", GitMark::Untracked()));
+    fails += ok("ignored", has(&s, "build/out.o", GitMark::Ignored()));
+    fails += eq_i("ignored files are not changes", changed_count(&s), 5);
+
+    // --- a real repository -------------------------------------------------------------------
+    string repo = scratch_dir("git_selftest_repo");
+    GitSnapshot missing = git_snapshot(join(repo, "no_such_dir"));
+    fails += ok("a directory git cannot use is not present, with why",
+                !missing.present && missing.why.len() > 0);
+    GitSnapshot noGit = git_snapshot_with("phorm-no-such-git", repo);
+    fails += ok("no git installed is an answer, not a failure",
+                !noGit.present && contains(noGit.why, "could not be run"));
+    if (noGit.present || !contains(noGit.why, "could not be run")) { print(`  why: {noGit.why}`); }
+    bool built = sh(repo, ["git", "init", "-q", "-b", "main"]);
+    must(write_text(join(repo, "kept.txt"), "one\n"));
+    must(write_text(join(repo, ".gitignore"), "*.log\n"));
+    built = built && sh(repo, ["git", "add", "."]);
+    built = built && sh(repo, ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                               "commit", "-q", "-m", "first"]);
+    fails += ok("the scratch repository was made", built);
+    must(write_text(join(repo, "kept.txt"), "two\n"));
+    must(write_text(join(repo, "fresh.txt"), "new\n"));
+    must(write_text(join(repo, "noise.log"), "x\n"));
+
+    GitRequest* req = &g_req;
+    git_start(req, repo);
+    u64 t0 = timer_start();
+    while (git_state(req) != GIT_DONE && timer_elapsed_ms(t0) < 20000.0) { sleep_ms(10); }
+    fails += ok("the worker finishes", git_state(req) == GIT_DONE);
+    GitSnapshot live = git_take(req);
+    fails += ok("present, on main", live.present && live.branch == "main");
+    if (!live.present) { print(`  why: {live.why}`); }
+    fails += ok("the edit", has(&live, "kept.txt", GitMark::Modified()));
+    bool fresh = has(&live, "fresh.txt", GitMark::Untracked());
+    fails += ok("the new file", fresh);
+    if (!fresh) { for live.entries : e { print(`  [{e.path}]`); } }
+    fails += ok("the ignored one", has(&live, "noise.log", GitMark::Ignored()));
+    fails += eq_s("asked at the top, no prefix", live.prefix, "");
+    must(mkdir(join(repo, "sub")));
+    must(write_text(join(join(repo, "sub"), "x.txt"), "x\n"));
+    GitSnapshot below = git_snapshot(join(repo, "sub"));
+    fails += eq_s("asked from below, the prefix names where", below.prefix, "sub/");
+    // A repository's object files are read-only; `remove_all` takes them anyway.
+    FsResult<bool> gone = remove_all(repo);
+    fails += ok("the repository is removed, read-only objects and all",
+                gone.tag == FsResult<bool>::ok && !exists(repo));
+    return fails;
+}

@@ -1,0 +1,363 @@
+// ui_table -- box-drawn tables as plain lines.
+//
+// Pure strings in, strings out, so all of it gates headlessly: no window, no
+// display list, no theme.
+//
+// The behaviour worth pinning is the FITTING: a layout composed for one column
+// count must not be clipped at every other.
+import std;
+import ui_table;
+import testkit;
+
+// Does any line contain this text?
+function any_line(string[] lines, string needle) -> bool {
+    for lines : ln { if (contains(ln, needle)) { return true; } }
+    return false;
+}
+
+// The widest line, in CHARACTERS -- not bytes. A box glyph is three bytes of
+// UTF-8 and one column, so byte length would over-report every bordered line by
+// the number of separators in it, which is exactly the arithmetic the module
+// has to get right.
+function widest(string[] lines) -> i32 {
+    i32 w = 0;
+    for lines : ln {
+        i32 n = i32(utf8_count(ln));
+        if (n > w) { w = n; }
+    }
+    return w;
+}
+
+function two_col() -> Table {
+    Table t = Table();
+    string[] heads;
+    push(heads, string("Command"));
+    push(heads, string("Key"));
+    table_columns(&t, heads);
+
+    string[] r1;
+    push(r1, string("Show all commands"));
+    push(r1, string("Ctrl+Shift+P"));
+    table_row(&t, r1);
+
+    string[] r2;
+    push(r2, string("Quit"));
+    push(r2, string("Ctrl+Q"));
+    table_row(&t, r2);
+    return t;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- shape -------------------------------------------------------------
+    {
+        Table t = two_col();
+        string[] out = table_render(&t, 80);
+        // top rule, header, mid rule, two rows, bottom rule
+        fails += eq_i("a two-row table is six lines", int(len(out)), 6);
+        fails += ok("the header is present", any_line(out, "Command"));
+        fails += ok("and so are the rows", any_line(out, "Show all commands"));
+        fails += ok("keys land in their own column", any_line(out, "Ctrl+Shift+P"));
+    }
+    {
+        // No columns is not an error, it is an empty table.
+        Table t = Table();
+        string[] out = table_render(&t, 80);
+        fails += eq_i("no columns renders nothing", int(len(out)), 0);
+    }
+
+    // --- fitting -----------------------------------------------------------
+    {
+        // Given room, every line is the SAME width -- a table whose rules and
+        // rows disagreed would look like a broken box rather than a table.
+        Table t = two_col();
+        string[] out = table_render(&t, 80);
+        i32 w = widest(out);
+        for out : ln {
+            fails += eq_i("every line is the table's width", int(utf8_count(ln)), w);
+        }
+        fails += ok("and it is no wider than asked", w <= i32(80));
+    }
+    {
+        // Squeezed: still within budget, and the content is cut rather than the
+        // line being allowed to overflow.
+        Table t = two_col();
+        string[] out = table_render(&t, 30);
+        fails += ok("a narrow table still fits", widest(out) <= i32(30));
+        fails += ok("and says where it cut", any_line(out, "."));
+    }
+    {
+        // THE COLUMN DROP. Three columns cannot be legible in 24 characters, so
+        // the trailing one goes rather than every column becoming initials --
+        // which is why the caller orders its columns by importance.
+        Table t = Table();
+        string[] heads;
+        push(heads, string("Command"));
+        push(heads, string("Key"));
+        push(heads, string("Id"));
+        table_columns(&t, heads);
+        string[] row;
+        push(row, string("Show all commands"));
+        push(row, string("Ctrl+Shift+P"));
+        push(row, string("app.palette"));
+        table_row(&t, row);
+
+        string[] wide = table_render(&t, 80);
+        fails += ok("given room, the id column is there", any_line(wide, "Id"));
+
+        string[] narrow = table_render(&t, 24);
+        fails += ok("squeezed, it fits", widest(narrow) <= i32(24));
+        fails += ok("by dropping the last column", !any_line(narrow, "app.palette"));
+        fails += ok("and keeping the first", any_line(narrow, "Comm"));
+    }
+    {
+        // A width nothing can satisfy: the table stops shrinking rather than
+        // looping or emitting negative-width rows.
+        Table t = two_col();
+        string[] out = table_render(&t, 4);
+        fails += ok("an impossible width still returns lines", len(out) > size_t(0));
+    }
+
+    // --- weights: WHICH column gives up its width -------------------------
+    //
+    // "Shave the widest" degenerates when one column is always the widest. In
+    // the demo's command table that is `Command`, so it absorbed the whole
+    // shortfall and truncated while the developer-facing id kept full width
+    // beside it. Weights let the caller say which column can afford the loss.
+    {
+        // A long first column against a short-but-not-tiny second, sized so
+        // exactly one of them must give.
+        Table t = Table();
+        string[] heads;
+        push(heads, string("Command"));
+        push(heads, string("Id"));
+        table_columns(&t, heads);
+        string[] row;
+        push(row, string("Edit the post-process shader"));
+        push(row, string("fx.editShader"));
+        table_row(&t, row);
+
+        // 43 IS CHOSEN, and the exact number matters. Natural width is 48
+        // (1 + 28+3 + 13+3); flooring the id at 8 recovers 5 and lands at 43.
+        // Shaving stops the instant the table fits, so at 44 the id rests at 9,
+        // above the floor, and the drop rule correctly declines to fire.
+        //
+        // UNWEIGHTED: `Command` is the widest, so it is what gets cut.
+        string[] plain = table_render(&t, 43);
+        fails += ok("unweighted, the long column is cut",
+                    !any_line(plain, "post-process shader"));
+        fails += ok("and the id survives intact", any_line(plain, "fx.editShader"));
+
+        // WEIGHTED: the id is marked cheap, so it gives way first and the
+        // sentence comes through untouched.
+        i32[] weights;
+        push(weights, 3);   // Command
+        push(weights, 1);   // Id
+        table_weights(&t, weights);
+        string[] w = table_render(&t, 43);
+        fails += ok("weighted, the sentence survives",
+                    any_line(w, "post-process shader"));
+        fails += ok("and the cheap column is what gave way",
+                    !any_line(w, "fx.editShader"));
+        fails += ok("still within budget", widest(w) <= i32(43));
+
+        // DROPPED, NOT FLOORED, and the header is how you tell.
+        //
+        // Squeezing the id to its 8-column minimum also removes "fx.editShader"
+        // from the output, so the check above passes either way. But a floored
+        // column is still drawn, and an 8-wide id can render `view.sp.` for two
+        // DIFFERENT commands. A column that cannot distinguish its rows goes
+        // entirely and its width returns to the column that can use it.
+        fails += ok("the column is gone, not squeezed to initials",
+                    !any_line(w, "Id"));
+    }
+    {
+        // EQUAL WEIGHTS ARE THE UNWEIGHTED RULE EXACTLY. A caller that sets none,
+        // or sets them all the same, must see byte-identical output.
+        Table a = two_col();
+        string[] noWeights = table_render(&a, 30);
+
+        Table b = two_col();
+        i32[] flat;
+        push(flat, 2);
+        push(flat, 2);
+        table_weights(&b, flat);
+        string[] equal = table_render(&b, 30);
+
+        fails += eq_i("same line count", int(len(equal)), int(len(noWeights)));
+        bool same = true;
+        for 0..len(noWeights) : i {
+            if (i >= len(equal) || equal[i] != noWeights[i]) { same = false; }
+        }
+        fails += ok("equal weights change nothing", same);
+    }
+    {
+        // A SHORT WEIGHT LIST is not an error: columns past its end weigh 1.
+        // Otherwise adding a column would silently re-rank every other one.
+        Table t = Table();
+        string[] heads;
+        push(heads, string("Command"));
+        push(heads, string("Id"));
+        table_columns(&t, heads);
+        string[] row;
+        push(row, string("Edit the post-process shader"));
+        push(row, string("fx.editShader"));
+        table_row(&t, row);
+
+        i32[] one;
+        push(one, 3);       // Command only; Id falls back to 1
+        table_weights(&t, one);
+        string[] out = table_render(&t, 43);
+        fails += ok("a short weight list still protects the named column",
+                    any_line(out, "post-process shader"));
+        fails += ok("and still fits", widest(out) <= i32(43));
+    }
+    {
+        // THE FLOOR STILL WINS. Once the cheap column is spent, the expensive
+        // one has to give too rather than the table overflowing -- the shave
+        // loop must skip a floored column, not stop at it.
+        Table t = Table();
+        string[] heads;
+        push(heads, string("Command"));
+        push(heads, string("Id"));
+        table_columns(&t, heads);
+        string[] row;
+        push(row, string("Edit the post-process shader (live reload on save)"));
+        push(row, string("fx.editShader"));
+        table_row(&t, row);
+        i32[] weights;
+        push(weights, 9);
+        push(weights, 1);
+        table_weights(&t, weights);
+
+        string[] out = table_render(&t, 26);
+        fails += ok("a protected column still yields at the floor",
+                    widest(out) <= i32(26));
+    }
+
+    // --- leaders: something to trace along ---------------------------------
+    //
+    // A wide table asks the eye to travel from a short entry to the column
+    // beside it across blank space, with nothing to travel ALONG, and the
+    // reader lands a row out. A leader fills that gap the way a contents page
+    // does. Off by default, so every existing caller is unaffected.
+    {
+        Table t = two_col();
+        string[] plain = table_render(&t, 80);
+        fails += ok("no leader by default", !any_line(plain, ".."));
+
+        table_leader(&t, ".");
+        string[] led = table_render(&t, 80);
+        fails += ok("with one set, the gap is filled", any_line(led, ".."));
+        fails += eq_i("and the table is the same size", int(len(led)), int(len(plain)));
+
+        // Width is unchanged: a leader replaces spaces, it does not add
+        // columns. Cheap to assert and it would catch an off-by-one in the
+        // "one space then pad-1 leaders" split.
+        fails += eq_i("leaders do not change the width",
+                      widest(led), widest(plain));
+    }
+    {
+        // THE SPACE BEFORE THE RUN. Without it "Quit......" reads as part of
+        // the entry rather than as a rule leading away from it.
+        Table t = two_col();
+        table_leader(&t, ".");
+        string[] out = table_render(&t, 80);
+        fails += ok("a leader never touches the word",
+                    !any_line(out, "Quit."));
+        fails += ok("it starts one space out", any_line(out, "Quit .."));
+    }
+    {
+        // THE HEADER IS NOT DOTTED. It labels the columns rather than carrying
+        // an entry across to them, and dotting it blurs the one line whose job
+        // is to sit still.
+        Table t = two_col();
+        table_leader(&t, ".");
+        string[] out = table_render(&t, 80);
+        fails += ok("the header stays clean", !contains(out[1], string("..")));
+    }
+    {
+        // THE LAST COLUMN LEADS NOWHERE, so it is not filled: a run of dots
+        // ending at the table's own edge points at nothing.
+        //
+        // Checked on the ROW rather than by counting: the last column here is
+        // "Key", whose longest value sets the width, so the shorter values are
+        // the ones that would show a run. Ctrl+Q is 6 against Ctrl+Shift+P's
+        // 12, which is a gap wide enough to fill if the rule were wrong.
+        Table t = two_col();
+        table_leader(&t, ".");
+        string[] out = table_render(&t, 80);
+        bool trailing = false;
+        for out : ln { if (contains(ln, string("Ctrl+Q ."))) { trailing = true; } }
+        fails += ok("the last column is left blank", !trailing);
+    }
+    {
+        // A SHORT GAP IS LEFT ALONE. Below the minimum run the dots are a
+        // speck rather than a line, and a lone one after a word looks like a
+        // typo -- so a nearly-full cell stays clean.
+        Table t = Table();
+        string[] heads;
+        push(heads, string("A"));
+        push(heads, string("B"));
+        table_columns(&t, heads);
+        string[] r1;
+        push(r1, string("abcdefgh"));   // sets the column width
+        push(r1, string("x"));
+        table_row(&t, r1);
+        string[] r2;
+        push(r2, string("abcdefg"));    // one short: a single-column gap
+        push(r2, string("y"));
+        table_row(&t, r2);
+        table_leader(&t, ".");
+
+        string[] out = table_render(&t, 40);
+        fails += ok("a one-column gap gets no leader",
+                    !any_line(out, "abcdefg ."));
+    }
+    {
+        // A MULTI-BYTE LEADER IS ONE COLUMN. The width arithmetic counts
+        // columns, not bytes, so a middle dot must not make the row wider than
+        // an ASCII one -- which is the whole reason the leader is a string.
+        Table a = two_col();
+        table_leader(&a, ".");
+        string[] ascii = table_render(&a, 80);
+
+        Table b = two_col();
+        string mid;
+        append_codepoint(&mid, 0x00B7);
+        table_leader(&b, mid);
+        string[] wide = table_render(&b, 80);
+
+        fails += eq_i("a middle dot occupies the same columns",
+                      widest(wide), widest(ascii));
+
+        // COMPARED AGAINST THE ASCII RUN: utf8_count(row) < len(row) passes
+        // whatever the leader is, because the box separators are already
+        // multi-byte. The two rows must occupy the SAME number of columns while
+        // the middle-dot one takes MORE BYTES.
+        //
+        // ROW 4, NOT ROW 3: row 3's content set the column width, so it has no
+        // padding and no leader. Row 4 is "Quit" in a 17-column field, thirteen
+        // columns of gap.
+        fails += eq_i("same columns as the ascii run",
+                      int(utf8_count(wide[4])), int(utf8_count(ascii[4])));
+        fails += ok("but more bytes, so the glyph really is multi-byte",
+                    len(wide[4]) > len(ascii[4]));
+    }
+
+    // --- the glyphs are real box drawing -----------------------------------
+    {
+        // Not ASCII '-' and '|'. The module builds them from codepoints because
+        // source here is pure ASCII, so this is also the check that the
+        // encoding round trip works.
+        Table t = two_col();
+        string[] out = table_render(&t, 80);
+        string top = out[0];
+        fails += ok("the top rule is box drawing, not dashes",
+                    !contains(top, string("-")) && utf8_count(top) < len(top));
+    }
+
+    // No result line here: testkit's #on_exit prints it.
+    return fails;
+}

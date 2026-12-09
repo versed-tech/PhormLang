@@ -1,0 +1,7 @@
+// Triple compound `while (a && b && c)` -- min-binding i<8. r=0+..+7=28.
+import string;
+function main() -> int {
+    int s = 0; int i = 0;
+    while (i < 20 && i < 8 && s < 100) { s += i; ++i; }
+    print(`r={s}`); return 0;
+}

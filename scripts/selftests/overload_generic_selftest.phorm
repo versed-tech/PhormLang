@@ -1,0 +1,100 @@
+// Self-test: a concrete overload and a generic template of the same shape.
+//
+//   - TIE ON AUTO-REF: both need the same auto-ref for their first argument. The
+//     generic candidate is scored like any candidate (not at a flat cost 0), so a
+//     concrete overload wins the tie (else string's `escape_cstr` runs the generic
+//     append<char*>).
+//   - NAME CLASH: `tag<int>` mangles to the concrete `tag(Foo*, int)`'s params-only
+//     name. The specialization takes the type-arg-prefixed name; reusing that
+//     callable as if it were an import stub would queue the template's body onto
+//     the concrete overload.
+//   - ADDING CONST IS NOT A CONVERSION A GENERIC WINS ON. A `char*` (every string literal)
+//     into a concrete `const char*` parameter costs 1 against the generic's exact 0, so the
+//     generic took string's `append(s, "lit")`, building a temporary string; the cost only
+//     exists to order two CONCRETE overloads (`T*` before `const T*`, so `*(out +@ n) = c` on
+//     a `char*` stays a write through a mutable pointer). A generic still wins a real
+//     conversion (a widening).
+//   - OPERATORS RANK AS CALLS DO. They took any generic that specialized ahead of every
+//     concrete operator that was not an exact signature match; now one ranking decides both.
+import testkit;
+
+struct Foo { int v; };
+struct Acc { int n; };
+struct Box { int v; };
+
+function pick(Foo* f, char* s) -> int { return 1; }
+function<T> pick(Foo* f, T x) -> int { return 2; }
+
+function tag(Foo* f, int x) -> int { return 10; }
+function<T> tag(Foo* f, T x) -> int { return 20; }
+
+function reads(Foo* f, const char* s) -> int { return 1; }
+function<T> reads(Foo* f, T x) -> int { return 2; }
+
+function widens(Foo* f, i64 x) -> int { return 1; }
+function<T> widens(Foo* f, T x) -> int { return 2; }
+
+function half(char* p) -> int { return 1; }
+function half(const char* p) -> int { return 2; }
+
+function<T> gen_half(T* p) -> int { return 1; }
+function<T> gen_half(const T* p) -> int { return 2; }
+
+function only_const(const Foo* f) -> int { return 1; }
+function<T> only_const(T x) -> int { return 2; }
+
+operator << (Acc* a, const char* s) -> Acc* {
+    a.n += 1;
+    return a;
+}
+operator<T> << (Acc* a, T x) -> Acc* {
+    a.n += 100;
+    return a;
+}
+
+operator + (const Box a, const Box b) -> int { return 1; }
+operator<T> + (T a, T b) -> int { return 2; }
+
+operator - (Box a, i64 b) -> int { return 1; }
+operator<T> - (Box a, T b) -> int { return 2; }
+
+function main() -> int {
+    expect_checks(18);
+    int fails = 0;
+    Foo foo = Foo{7};
+
+    fails += eq_i("concrete overload wins an auto-ref tie", pick(foo, "x"), 1);
+    fails += eq_i("generic still chosen where it is the only match", pick(foo, 3.5), 2);
+
+    fails += eq_i("explicit instantiation runs the template", tag<int>(&foo, 5), 20);
+    fails += eq_i("concrete overload keeps its own body", tag(&foo, 5), 10);
+
+    const char* fixed = "c";
+    char* writable = "m";
+    fails += eq_i("a literal takes the concrete const char* overload", reads(&foo, "lit"), 1);
+    fails += eq_i("so does a const char*", reads(&foo, fixed), 1);
+    fails += eq_i("and a char*", reads(&foo, writable), 1);
+    const int narrow = 5;
+    fails += eq_i("a generic still wins a widening", widens(&foo, narrow), 2);
+
+    fails += eq_i("a mutable pointer takes the mutable half of a concrete pair", half(writable), 1);
+    fails += eq_i("a const pointer the const half", half(fixed), 2);
+    // The const half minted first, then the mutable call: it must not reuse it.
+    fails += eq_i("a generic pair's const half for a const pointer", gen_half(fixed), 2);
+    fails += eq_i("and its mutable half for a mutable one", gen_half(writable), 1);
+    fails += eq_i("and for a mutable value auto-ref'd (stable_array's at)", gen_half(foo), 1);
+    fails += eq_i("a concrete overload that does not fit leaves the generic", only_const(3), 2);
+
+    char<4> buf = ['a', 'b', 'c', 0];
+    char* out = &buf[0];
+    *(out +@ 1) = 'x';
+    fails += eq_i("a write through char* +@ n stays a write", int(buf[1]), int('x'));
+
+    Acc acc = Acc{0};
+    acc << "lit";
+    fails += eq_i("a concrete operator taking const char* wins over a generic one", acc.n, 1);
+    const Box b = Box{1};
+    fails += eq_i("a concrete operator taking const values wins over a generic one", b + b, 1);
+    fails += eq_i("a generic operator still wins a widening", b - narrow, 2);
+    return fails;
+}

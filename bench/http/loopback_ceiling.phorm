@@ -1,0 +1,409 @@
+// =============================================================================
+// loopback_ceiling.phorm -- what is the FASTEST this machine can round-trip a
+// request over loopback, with zero application work?
+//
+// Why this exists: `in_process_bench` req/s is loopback-IOCP-bound, not
+// compiler-bound. Its ceiling is a property of the host OS/network stack and
+// differs by machine, so numbers measured on another computer cannot be
+// compared against a local run. Without a direct
+// measurement of that ceiling, every HTTP number is uninterpretable: you cannot
+// tell "the code got slower" from "the host caps us here".
+//
+// This bench is `in_process_bench` with the application deleted. It keeps the
+// EXACT same I/O topology -- actor acceptor, one connection actor per socket,
+// `parallel()` client threads, keep-alive, same concurrency -- but the server
+// does nothing except echo the bytes back. No parse, no umap, no string build,
+// no middleware, no routing. So:
+//
+//     loopback_ceiling req/s      = the host's IOCP round-trip ceiling
+//     in_process_bench req/s      = ceiling minus the Phorm request path
+//     ratio of the two            = how much headroom the code actually has
+//
+// Each request drives the same ~4 async socket ops as the HTTP bench (server
+// io_read + io_write, client io_write + io_read), so `us/round-trip` here is
+// directly comparable to the HTTP bench's.
+//
+// Usage:
+//   PHORM_WORKERS=8 PHORM_JIT=1 phorm.exe -O2 loopback_ceiling.phorm
+//       [requests] [concurrency] [msg_size] [timeout_ms]
+//
+// Sweep PHORM_WORKERS the same way as in_process_bench to see whether the
+// ceiling itself scales with workers or is a flat host limit.
+// =============================================================================
+
+import std;
+import thread;
+import args;
+
+// =============================================================================
+// Server side -- raw echo, zero application work
+// =============================================================================
+
+// The echo body, shared by BOTH server modes so the actor/thread comparison
+// differs only in the concurrency model and not by a line of I/O code.
+//
+// Note this is the same `io_read` / `io_write_all` in both cases: outside an
+// actor those dispatch to IoBackend::syncRead / syncWrite (runtime_io.cpp
+// branches on g_currentActorState), which is exactly what a blocking C++ echo
+// server calls. So the delta between the two modes is the actor + IOCP
+// machinery itself -- park, completion dispatch, fiber switch, worker wake --
+// and nothing else.
+function echo_loop(int clientSock, bool* shutdown) -> void {
+    Socket sock = Socket::handle(clientSock);
+    u8<4096> buf;
+    u8* bp = begin(buf);
+
+    while (!*shutdown) {
+        SocketRW rd = io_read(sock, bp, 4096);
+        // Peer closed (bytes == 0) or errored: the client is done with this
+        // connection. Echo exactly what arrived, so a split TCP segment still
+        // round-trips correctly -- the client accumulates until it has the
+        // full message.
+        if (rd.tag != SocketRW::bytes) { break; }
+        if (rd.bytes <= 0) { break; }
+        io_write_all(sock, bp, rd.bytes);
+    }
+
+    close_socket(sock);
+}
+
+// One actor per connection, mirroring webserver's `_connection`. 16 KB of
+// fiber stack is plentiful here: unlike the real server there is no middleware
+// chain and no inline header vectors, just a read buffer.
+actor _echo(int clientSock, bool* shutdown) {
+    echo_loop(clientSock, shutdown);
+}
+
+actor _acceptor(int listenSock, bool* shutdown) {
+    while (!*shutdown) {
+        Socket client = accept(Socket::handle(listenSock));
+        if (*shutdown) { break; }
+        if (client.tag == Socket::handle) {
+            spawn<16>(_echo, client.handle, shutdown);
+        }
+    }
+}
+
+function run_actor_server(int port, bool* shutdown) -> void {
+    Socket ls = listen(port);
+    if (ls.tag == Socket::error) {
+        print(`server: listen failed: {ls.error}`);
+        return;
+    }
+    actor<_acceptor>* acc = spawn(_acceptor, ls.handle, shutdown);
+    // Bounded like webserver's own shutdown: if the acceptor is wedged we want
+    // the bench to exit and say so, not hang.
+    wait_for_actor(acc, 5000);
+    close_socket(ls);
+}
+
+// Threads mode: the SAME echo_loop, one OS thread per connection, blocking
+// accept. This is the baseline the actor mode is measured against -- the
+// conphorm C++ sync echo server (conphorm/test_io_backend.cpp, part 1) has
+// this exact shape, but as a correctness test with no throughput loop.
+function run_thread_server(int port, bool* shutdown) -> void {
+    Socket ls = listen(port);
+    if (ls.tag == Socket::error) {
+        print(`server: listen failed: {ls.error}`);
+        return;
+    }
+
+    Thread[] conns;
+    while (!*shutdown) {
+        Socket client = accept(ls);
+        if (*shutdown) { break; }
+        if (client.tag == Socket::handle) {
+            int cs = client.handle;
+            Thread t = spawn_thread(closure() -> void {
+                echo_loop(cs, shutdown);
+            });
+            if (t.tag == Thread::ok) { push(conns, t); }
+        }
+    }
+
+    // Each connection thread exits when its client closes; join so the socket
+    // teardown is complete before the process reports.
+    for conns : t { join(t.ok); }
+    close_socket(ls);
+}
+
+// =============================================================================
+// Poll mode: async I/O on plain OS threads -- IOCP WITHOUT fibers or the actor
+// scheduler.
+//
+// The middle row between actors and threads. "Actors" bundles
+// two things: async I/O (IOCP) and the fiber/scheduler layer that parks an actor
+// on a pending op and resumes it on completion. Blocking threads have neither.
+// This mode has the first and not the second: the same io_read_async /
+// io_write_async / io_poll the actor runtime uses, driven by an explicit
+// per-connection state machine on ordinary threads. So
+//
+//   poll  vs  threads  = the cost/benefit of async I/O itself
+//   actors vs poll     = the cost of the fiber + scheduler layer
+//
+// Poller threads are matched to the actor worker count by the caller, so the
+// comparison is thread-count matched.
+// =============================================================================
+
+struct Conn { int sock; u8* buf; };
+
+// Connections are established once at the start of a run and then only read, so
+// a linear scan under a mutex costs nothing at these counts and avoids a
+// concurrent-map dependency in a benchmark.
+function _conn_buf(Conn[]* conns, Mutex* mu, int sock) -> u8* {
+    u8* found = null;
+    lock(mu);
+    // =@ rebinds the pointer slot; plain `=` would copy-assign THROUGH found,
+    // which is null here.
+    for conns: c { if (c.sock == sock) { found =@ c.buf; break; } }
+    unlock(mu);
+    return found;
+}
+
+function run_poll_server(int port, bool* shutdown, int pollers) -> void {
+    Socket ls = listen(port);
+    if (ls.tag == Socket::error) {
+        print(`server: listen failed: {ls.error}`);
+        return;
+    }
+
+    Conn[] conns;
+    Conn[]* connsp = &conns;
+    Mutex mu;
+    Mutex* mup = &mu;
+
+    Thread[] pool;
+    for 0..pollers: _p {
+        Thread t = spawn_thread(closure() -> void {
+            while (!*shutdown) {
+                // Every poller drains the shared IOCP, exactly as the actor
+                // worker pool does -- the difference is what happens with a
+                // completion, not how it is retrieved.
+                IoCompletion[] comps = io_poll(50);
+                for comps: comp {
+                    if (comp.tag == IoCompletion::Read) {
+                        IoRWResult r = comp.Read;
+                        if (r.bytesTransferred <= 0) { continue; }   // peer closed
+                        u8* b = _conn_buf(connsp, mup, r.socket);
+                        if (b !=@ null) {
+                            io_write_async(r.socket, b, r.bytesTransferred);
+                        }
+                    } else if (comp.tag == IoCompletion::Write) {
+                        IoRWResult r = comp.Write;
+                        u8* b = _conn_buf(connsp, mup, r.socket);
+                        if (b !=@ null) { io_read_async(r.socket, b, 4096); }
+                    }
+                    // Read/Write errors and Close end that connection; the
+                    // client is finished with it and drops it.
+                }
+            }
+        });
+        if (t.tag == Thread::ok) { push(pool, t); }
+    }
+
+    // Accept stays blocking: it is once per connection, not on the hot path.
+    // The accepted socket is IOCP-bound by the runtime, so async ops work on it.
+    while (!*shutdown) {
+        Socket client = accept(ls);
+        if (*shutdown) { break; }
+        if (client.tag == Socket::handle) {
+            u8* b = alloc(4096);
+            lock(mup);
+            push(connsp, Conn{client.handle, b});
+            unlock(mup);
+            io_read_async(client.handle, b, 4096);   // prime the state machine
+        }
+    }
+
+    for pool: t { join(t.ok); }
+    lock(mup);
+    for conns: c { close_socket(Socket::handle(c.sock)); free(c.buf); }
+    unlock(mup);
+    close_socket(ls);
+}
+
+// =============================================================================
+// Client side
+// =============================================================================
+
+// Read exactly `want` bytes. The server echoes byte-for-byte, so a short read
+// just means the segment was split; keep accumulating.
+function read_exact(Socket sock, u8* buf, size_t want) -> bool {
+    size_t total = 0;
+    while (total < want) {
+        SocketRW rd = io_read(sock, buf +@ total, want - total);
+        if (rd.tag != SocketRW::bytes) { return false; }
+        if (rd.bytes <= 0) { return false; }
+        total += rd.bytes;
+    }
+    return true;
+}
+
+// Poll connect() until the acceptor is up. Caps total wait at 5s so a broken
+// build fails loudly instead of hanging.
+function wait_for_server(string host, int port) -> bool {
+    int tries = 0;
+    while (tries < 500) {
+        Socket s = connect(host, port);
+        if (s.tag == Socket::handle) {
+            close_socket(s);
+            return true;
+        }
+        sleep_ms(10);
+        ++tries;
+    }
+    return false;
+}
+
+// Set the shutdown flag, then poke the listen socket so the acceptor wakes out
+// of its blocking accept() and observes it. Same shape as the HTTP bench's
+// /quit, minus the HTTP.
+function send_quit(string host, int port, bool* shutdown) -> void {
+    *shutdown = true;
+    Socket s = connect(host, port);
+    if (s.tag == Socket::handle) { close_socket(s); }
+}
+
+function run_bench(string host, int port, int total, int concurrency,
+                   int msg_size, int timeout_ms, string tag) -> void {
+    if (!wait_for_server(host, port)) {
+        print("server did not come up in time");
+        return;
+    }
+
+    u8[] payload;
+    resize(payload, msg_size);
+    for 0..msg_size : i { payload[i] = u8(65 + i % 26); }
+    u8* req_ptr = begin(payload);
+    size_t req_len = msg_size;
+
+    // Warmup: one round-trip so the JIT compiles the echo path before timing.
+    Socket ws = connect(host, port);
+    if (ws.tag != Socket::handle) {
+        print(`Cannot connect to {host}:{port}`);
+        return;
+    }
+    if (timeout_ms > 0) { set_recv_timeout(ws, timeout_ms); }
+    u8<8192> warmup_buf;
+    io_write_all(ws, req_ptr, req_len);
+    read_exact(ws, begin(warmup_buf), req_len);
+    close_socket(ws);
+
+    print(`Measuring loopback ceiling against {host}:{port} ({msg_size} B echo)`);
+
+    int base = total / concurrency;
+    int extra = total - base * concurrency;
+
+    int[] counts;
+    resize(counts, concurrency);
+    for 0..concurrency : ci { counts[ci] = (ci < extra) ? (base + 1) : base; }
+    int* cp = begin(counts);
+
+    int[] results;
+    resize(results, concurrency);
+    int* rp = begin(results);
+
+    size_t t0 = timer_start();
+
+    parallel(concurrency, closure(i64 wi) -> void {
+        int worker = int(wi);
+        int my_count = cp[worker];
+        if (my_count <= 0) { return; }
+
+        Socket sock = connect(host, port);
+        if (sock.tag == Socket::error) { return; }
+        set_linger_zero(sock);
+        if (timeout_ms > 0) { set_recv_timeout(sock, timeout_ms); }
+
+        u8<8192> buf;
+        u8* bp = begin(buf);
+        int ok = 0;
+        for 0..my_count : i {
+            io_write_all(sock, req_ptr, req_len);
+            if (read_exact(sock, bp, req_len)) { ++ok; }
+        }
+        close_socket(sock);
+        rp[worker] = ok;
+    });
+
+    double elapsed_ms = timer_elapsed_ms(t0);
+
+    int ok_total = 0;
+    for 0..concurrency : w { ok_total += results[w]; }
+
+    double rps = double(ok_total) / (elapsed_ms / 1000.0);
+    // Aggregate us per request (wall / requests). Per-connection latency is this
+    // times the concurrency. Each request drives ~4 async socket ops (server
+    // read+write, client write+read), so dividing by 4 gives the per-IOCP-op
+    // cost.
+    double us_per_req = (elapsed_ms * 1000.0) / double(ok_total);
+    double us_per_op = us_per_req / 4.0;
+    print(`{ok_total}/{total}, {to_fixed(elapsed_ms, 0)}ms ({to_fixed(rps, 0)} req/s, {to_fixed(us_per_req, 2)} us/req aggregate, {to_fixed(us_per_op, 2)} us/op) [{tag}, {concurrency} conns]`);
+    // Machine-readable for bench/http/http_sweep.phorm's harvest. us/req, not
+    // req/s: pipeline's reduction takes the MIN within a round and _verdict
+    // scores lower as better, so the metric has to be latency-shaped.
+    print(`BENCHRESULT {tag} {us_per_req}`);
+    // The TIMED window, so the driver can subtract it from this process's total
+    // wall time and get startup + compilation. It has to be derived that way:
+    // module compilation happens BEFORE main runs, so no timer inside this
+    // program can see it -- only the parent's clock spans it.
+    print(`BENCHRESULT {tag}_loadms {elapsed_ms}`);
+}
+
+// =============================================================================
+// Main
+// =============================================================================
+
+function main(int argc, char** argv) -> int {
+    int port = 9092;   // not 9091: lets this run alongside in_process_bench
+    int total = arg_int_or(argc, argv, 1, 64000);
+    int concurrency = arg_int_or(argc, argv, 2, 8);
+    int msg_size = arg_int_or(argc, argv, 3, 64);
+    int timeout_ms = arg_int_or(argc, argv, 4, 5000);
+    // argv[5] selects the server's concurrency model. All three run the same
+    // client and echo the same bytes; they differ only in how the server waits.
+    //   0 = actors + IOCP        (async I/O + fibers + scheduler)
+    //   1 = thread per connection (blocking sockets, neither)
+    //   2 = poll on plain threads (async I/O, no fibers/scheduler)
+    // 1 vs 2 isolates async I/O; 2 vs 0 isolates the fiber/scheduler layer.
+    int mode = arg_int_or(argc, argv, 5, 0);
+    // argv[6]: poller threads for mode 2. Match this to PHORM_WORKERS so the
+    // comparison against actors is thread-count matched; defaults to the
+    // connection count, which is what thread mode uses.
+    int pollers = arg_int_or(argc, argv, 6, concurrency);
+    if (pollers < 1) { pollers = 1; }
+
+    if (msg_size < 1) { msg_size = 1; }
+    if (msg_size > 4096) { msg_size = 4096; }   // must fit the echo read buffer
+
+    string host = "127.0.0.1";
+    string tag = "ceiling";
+    if (mode == 1) { tag = "ceiling_threads"; }
+    else if (mode == 2) { tag = "ceiling_poll"; }
+    bool shutdown = false;
+    bool* shutdown_ptr = &shutdown;
+
+    Thread st = spawn_thread(closure() -> void {
+        if (mode == 1) { run_thread_server(port, shutdown_ptr); }
+        else if (mode == 2) { run_poll_server(port, shutdown_ptr, pollers); }
+        else { run_actor_server(port, shutdown_ptr); }
+    });
+    if (st.tag != Thread::ok) {
+        print("failed to spawn server thread");
+        return 1;
+    }
+
+    Thread bt = spawn_thread(closure() -> void {
+        run_bench(host, port, total, concurrency, msg_size, timeout_ms, tag);
+        send_quit(host, port, shutdown_ptr);
+    });
+    if (bt.tag != Thread::ok) {
+        print("failed to spawn bench thread");
+        return 1;
+    }
+
+    join(bt.ok);
+    join(st.ok);
+    print("Server stopped.");
+    return 0;
+}

@@ -1,0 +1,17 @@
+// Self-test: sha1 module vs FIPS 180-4 known-answer vectors.
+// Convention: main() returns the number of failed checks (0 = all pass).
+import sha1;
+import string;
+import testkit;  // shared eq_* / ok assertion helpers
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_s("sha1 empty", sha1_hex(sha1("")),
+                 "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    fails += eq_s("sha1 abc", sha1_hex(sha1("abc")),
+                 "a9993e364706816aba3e25717850c26c9cd0d89d");
+    fails += eq_s("sha1 two-block",
+                 sha1_hex(sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+                 "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    return fails;
+}

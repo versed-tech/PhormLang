@@ -1,0 +1,21 @@
+// `spawn` of an IMPORTED actor. A checker that takes an actor's function type only from the
+// local scope, where an imported actor is not declared, leaves IRGen dereferencing a null
+// type. Covers a nullary actor, one with a parameter, and the explicit stack size.
+import testkit;
+import spawn_import_mod;
+
+function main() -> int {
+    int fails = 0;
+
+    actor<spawn_imp_nullary>* a = spawn(spawn_imp_nullary);
+    fails += ok("nullary imported actor spawned", a !=@ null);
+    wait_for_actor(a, 5000);
+    fails += eq_i("nullary imported actor ran", g_nullary_ran, 1);
+
+    actor<spawn_imp_param>* b = spawn<64>(spawn_imp_param, 40);
+    fails += ok("imported actor with a parameter spawned", b !=@ null);
+    send(b, 2);
+    wait_for_actor(b, 5000);
+    fails += eq_i("its parameter and message arrived", g_param_got, 42);
+    return fails;
+}

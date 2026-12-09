@@ -1,0 +1,64 @@
+// Sorting kernels beside qsort -- bench tool input (pure module, no imports).
+//
+// `sort` already has a recursive Lomuto quicksort. These are the two shapes it
+// does not cover.
+//
+//   insertion_sort  many small blocks, each sorted in place -- a tight inner
+//                   shift loop with a data-dependent exit, run on short arrays
+//                   where its trip count is small and unpredictable
+//   heapsort_iter   iterative heapsort -- the sift-down CFG: two children
+//                   compared, a branch on which is larger, a loop that leaves
+//                   when the heap property holds. No recursion at all.
+//
+// Both sort in place, so the harness restores the input before every rep.
+
+// insertion_sort: each block of `blk` elements sorted on its own.
+export function insertion_sort(int* a, int n, int blk) -> void {
+    int base = 0;
+    while (base < n) {
+        int i = base + 1;
+        while (i < base + blk) {
+            int key = a[i];
+            int j = i - 1;
+            while (j >= base && a[j] > key) {
+                a[j + 1] = a[j];
+                --j;
+            }
+            a[j + 1] = key;
+            ++i;
+        }
+        base += blk;
+    }
+}
+
+// Restore the heap property below `root` within a[0..n).
+function _sift_down(int* a, int root, int n) -> void {
+    int r = root;
+    while (true) {
+        int child = r * 2 + 1;
+        if (child >= n) { return; }
+        if (child + 1 < n && a[child + 1] > a[child]) { ++child; }
+        if (a[r] >= a[child]) { return; }
+        int tmp = a[r];
+        a[r] = a[child];
+        a[child] = tmp;
+        r = child;
+    }
+}
+
+// heapsort_iter: heapify bottom-up, then repeatedly move the max to the end and re-sift.
+export function heapsort_iter(int* a, int n) -> void {
+    int start = n / 2 - 1;
+    while (start >= 0) {
+        _sift_down(a, start, n);
+        --start;
+    }
+    int end = n - 1;
+    while (end > 0) {
+        int tmp = a[0];
+        a[0] = a[end];
+        a[end] = tmp;
+        _sift_down(a, 0, end);
+        --end;
+    }
+}

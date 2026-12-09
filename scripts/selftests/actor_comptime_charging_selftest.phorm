@@ -1,0 +1,44 @@
+// Regression: a module whose top-level #assert (or #run, #insert) runs code at compile time has
+// its bodies pipelined by that evaluation, before its charging build; the build renamed only
+// unpipelined bodies, so such a module had no charging version, and every call actor code made
+// into it ran plain: no preemption check at its loops. json has two #asserts, and uge's poker
+// service hung with every worker spinning in a SpinLock's plain lock(), reached through json's
+// stringify, while the holder, preempted, waited for a worker (2026-11-30).
+//
+// The probe calls the imported module's loop from an actor; the same loop in a SCRIPT-compiled
+// function is the control. Both must preempt.
+import string;
+import testkit;
+import actor_comptime_charging_mod;
+
+i64 g_module_preemptions = -1;
+i64 g_script_preemptions = -1;
+
+function script_spin(int n) -> i64 {
+    i64 acc = 0;
+    for 0..n : i { acc += i64(i) % 7; }
+    return acc;
+}
+
+actor module_probe(int n) {
+    const i64 acc = cc_spin(n);
+    g_module_preemptions = acc < 0 ? -2 : i64(actor_preemption_count(self()));
+}
+
+actor script_probe(int n) {
+    const i64 acc = script_spin(n);
+    g_script_preemptions = acc < 0 ? -2 : i64(actor_preemption_count(self()));
+}
+
+function main() -> int {
+    const int n = 200000;
+    actor<module_probe>* m = spawn(module_probe, n);
+    while (alive(m)) { }
+    actor<script_probe>* s = spawn(script_probe, n);
+    while (alive(s)) { }
+    int rc = 0;
+    rc += ok("the control: a script-compiled loop called from an actor preempts", g_script_preemptions > 0);
+    rc += ok(`a loop in a module with a top-level #assert, called from an actor, preempts ({g_module_preemptions} times)`,
+             g_module_preemptions > 0);
+    return rc;
+}

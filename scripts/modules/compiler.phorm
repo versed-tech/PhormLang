@@ -1,0 +1,295 @@
+// =============================================================================
+// compiler.phorm — typed wrapper around the `_compile` intrinsic family.
+// =============================================================================
+//
+// `_compile(source, len)` runs lex+parse+typecheck once and stashes its
+// output in three thread-local pools accessed through separate intrinsic
+// families:
+//
+//   _compile_diag_*   — diagnostics
+//   _compile_token_*  — fresh-lexed tokens
+//   _compile_ast_*    — packed binary AST blob (decoded by ast.phorm)
+//
+// Every subsequent `_compile` call clobbers all three pools. So a caller
+// has to drain them in one shot before doing anything else that might
+// re-enter the compiler. This module owns that draining: one call to
+// `compile(source)` returns a self-contained `CompileResult` that holds
+// owned copies of the diagnostics, tokens, and AST. Callers can stash it,
+// pass it to actors, or compile something else without losing what they
+// just produced.
+
+import array;
+import string;
+import ast;
+
+// =============================================================================
+// Diagnostic — one compiler error / warning / note
+// =============================================================================
+// Severity follows the intrinsic convention: 0=error, 1=warning, 2=note.
+// `start_*` is always populated; `end_*` may be 0 if the underlying
+// SourceLocation only captured a point. Consumers that need a visible
+// range (LSP squiggles) widen by one column when end == 0.
+
+export struct Diagnostic {
+    int    severity;
+    int    start_line;
+    int    start_col;
+    int    end_line;
+    int    end_col;
+    string message;
+}
+
+// =============================================================================
+// Token — one entry from a fresh lex of the source
+// =============================================================================
+// `kind` is a Token::Type enum value (defined C++-side). `end_line`/`end_col`
+// are the lexer's best-effort approximation: start + lexeme length on the
+// same line. Multi-line tokens (block strings) aren't tracked precisely.
+
+// Token::Type (lexer.h), every one, by its value: what a Token's `kind` holds. A value moves when
+// a token type is added before it, and lsp's bare numbers had drifted (32 read as DOT is SCOPE,
+// so every member completion came back empty), so compile_at_selftest lexes one token of each
+// kind lsp reads and checks its kind against these.
+export const int TOKEN_KEYWORD            = 0;
+export const int TOKEN_IDENTIFIER         = 1;
+export const int TOKEN_INT_LITERAL        = 2;
+export const int TOKEN_FLOAT_LITERAL      = 3;
+export const int TOKEN_DOUBLE_LITERAL     = 4;
+export const int TOKEN_CHAR_LITERAL       = 5;
+export const int TOKEN_STRING_LITERAL     = 6;
+export const int TOKEN_PLUS               = 7;
+export const int TOKEN_MINUS              = 8;
+export const int TOKEN_MULTIPLY           = 9;
+export const int TOKEN_DIVIDE             = 10;
+export const int TOKEN_ASSIGN             = 11;
+export const int TOKEN_OPERATOR           = 12;   // a user-defined operator (~>, **, ...)
+export const int TOKEN_INCREMENT          = 13;
+export const int TOKEN_DECREMENT          = 14;
+export const int TOKEN_AT                 = 15;   // @
+export const int TOKEN_POINTER_INC_PREFIX = 16;   // ++@
+export const int TOKEN_POINTER_INC_SUFFIX = 17;   // @++
+export const int TOKEN_POINTER_DEC_PREFIX = 18;   // --@
+export const int TOKEN_POINTER_DEC_SUFFIX = 19;   // @--
+export const int TOKEN_DOLLAR             = 20;   // $
+export const int TOKEN_DOLLAR_AT          = 21;   // $@
+export const int TOKEN_COLON              = 22;
+export const int TOKEN_SEMICOLON          = 23;
+export const int TOKEN_LPAREN             = 24;
+export const int TOKEN_RPAREN             = 25;
+export const int TOKEN_COMMA              = 26;
+export const int TOKEN_LBRACE             = 27;
+export const int TOKEN_RBRACE             = 28;
+export const int TOKEN_LSQUARE            = 29;
+export const int TOKEN_RSQUARE            = 30;
+export const int TOKEN_ARROW              = 31;   // ->
+export const int TOKEN_SCOPE              = 32;   // ::
+export const int TOKEN_ARRAY_BRACKETS     = 33;   // []
+export const int TOKEN_DOT                = 34;   // .
+export const int TOKEN_POINTER_DECL       = 35;
+export const int TOKEN_RVALUEREF_DECL     = 36;   // && in a type
+export const int TOKEN_TYPE_LT            = 37;   // < in a type
+export const int TOKEN_TYPE_GT            = 38;   // > in a type
+export const int TOKEN_RANGE              = 39;   // ..
+export const int TOKEN_RANGE_INCLUSIVE    = 40;   // ..=
+export const int TOKEN_ELLIPSIS           = 41;   // ...
+export const int TOKEN_SIGIL_LITERAL      = 42;   // [prefix] OPEN body CLOSE [suffix]
+export const int TOKEN_DIRECTIVE          = 43;   // #run, #if, ...
+export const int TOKEN_HASH_AT_IDENT      = 44;   // #@xs
+export const int TOKEN_END_OF_FILE        = 45;
+export const int TOKEN_ERROR              = 46;
+
+export struct Token {
+    int    kind;     // Token::Type: one of the TOKEN_* above
+    int    start_line;
+    int    start_col;
+    int    end_line;
+    int    end_col;
+    string text;
+}
+
+// =============================================================================
+// CompileResult — everything `_compile` produced in one struct
+// =============================================================================
+// `ast` is the same `AstBundle` that `ast.phorm::deserialize_ast_blob`
+// returns: an owned copy of the AST blob plus a flat node array and decoded
+// type table. Empty `ast.nodes` means `_compile` produced no AST (hard
+// parse failure before any node was formed) — diagnostics will explain.
+
+export struct CompileResult {
+    Diagnostic[] diagnostics;
+    Token[]      tokens;
+    AstBundle    ast;
+}
+
+// =============================================================================
+// compile — single entry point
+// =============================================================================
+// Returns a CompileResult whose lifetime is independent of any later
+// `_compile` call. Internally:
+//
+//   1. Run `_compile(source, len)` — lex+parse+typecheck.
+//   2. Drain diagnostic accessors into a Phorm Diagnostic[].
+//   3. Drain token accessors into a Phorm Token[].
+//   4. Copy the AST blob through `deserialize_ast_blob`, which clones the
+//      bytes into the bundle so the thread-local blob can be overwritten.
+//
+// All in one shot — the result is safe to keep across other compilations.
+
+export function compile(const string source) -> CompileResult {
+    _compile(data(source), len(source));
+    return _drain_compile_state();
+}
+
+// `compile` of the source of the file at `path`: diagnostics name the file, and its imports
+// resolve as a run of that file resolves them (its directory on the module path).
+export function compile_at(const string source, const string path) -> CompileResult {
+    _compile_at(data(source), len(source), data(path), len(path));
+    return _drain_compile_state();
+}
+
+// Same as `compile`, but additionally populates the AST blob's resolution
+// and UFCS sections so the caller can answer LSP queries (hover kind
+// classification, completion, dotted-call candidates) without re-parsing.
+// The non-LSP `compile` path stays cheap; LSP collection is opt-in.
+//
+// For an editing buffer (a script the user is typing), call without a
+// module name — the buffer's own `import` statements are precompiled into
+// the store before type-check, so imported symbols resolve. Its own decls
+// stay script-local (no module provenance).
+export function compile_with_lsp(string source) -> CompileResult {
+    _compile_with_lsp(data(source), len(source), null, 0);
+    return _drain_compile_state();
+}
+
+// Compile a known module's source — i.e. you've resolved a module name
+// to a file via `resolve_module` and read the file via `fs::read_text`,
+// and you want a full AST bundle for cross-reference. Pass the module
+// name so the parser stamps this source's decls with that module as their
+// provenance (rather than leaving them script-local as the buffer path
+// does), which is what cross-module goto-def / hover match against. Used
+// by the LSP's `_ensure_import_loaded` to lazily build per-module
+// AstBundles.
+export function compile_module_with_lsp(string source, string module_name)
+    -> CompileResult
+{
+    _compile_with_lsp(data(source), len(source),
+                      data(module_name), len(module_name));
+    return _drain_compile_state();
+}
+
+// Keeps the compiler's module store alive while it is in scope. Each compile
+// otherwise builds the imported modules' compile state and frees it when it
+// returns, which is right for a one-off compile and wasteful for a caller that
+// compiles over and over: measured on a UI-sized import set, the first compile
+// took 194 ms and each one after it 57 ms while the store was kept. A server
+// (the LSP) holds one for its lifetime; the store is freed when it drops.
+//
+//     CompileSession session = CompileSession();
+//     ... compile(a); compile(b); ...
+//
+// No copy constructor on purpose: a copy would close the session twice.
+export struct CompileSession {
+    u8* handle;
+}
+
+export function CompileSession() -> CompileSession {
+    CompileSession result;
+    result.handle =@ _compile_session_open();
+    return result;
+}
+
+destructor CompileSession { _compile_session_close(this.handle); }
+
+// Drain the thread-local compile state populated by `_compile` /
+// `_compile_with_lsp` into a self-contained CompileResult — the C++
+// buffers are free to be overwritten by the next compile after this
+// returns. Both entry points share this drain code; the only difference
+// is which intrinsic ran the pipeline.
+function _drain_compile_state() -> CompileResult {
+    CompileResult r;
+
+    // --- Diagnostics ---
+    size_t ndiag = _compile_diag_count();
+    reserve(r.diagnostics, ndiag);
+    for 0..int(ndiag): i {
+        size_t idx = i;
+        Diagnostic d;
+        d.severity   = _compile_diag_severity(idx);
+        d.start_line = _compile_diag_start_line(idx);
+        d.start_col  = _compile_diag_start_col(idx);
+        d.end_line   = _compile_diag_end_line(idx);
+        d.end_col    = _compile_diag_end_col(idx);
+        d.message    = _compile_diag_message(idx);
+        push(&r.diagnostics, d);
+    }
+
+    // --- Tokens ---
+    size_t ntok = _compile_token_count();
+    reserve(r.tokens, ntok);
+    for 0..int(ntok): i {
+        size_t idx = i;
+        Token t;
+        t.kind       = _compile_token_kind(idx);
+        t.start_line = _compile_token_start_line(idx);
+        t.start_col  = _compile_token_start_col(idx);
+        t.end_line   = _compile_token_end_line(idx);
+        t.end_col    = _compile_token_end_col(idx);
+        t.text       = _compile_token_text(idx);
+        push(&r.tokens, t);
+    }
+
+    // --- AST blob ---
+    // deserialize_ast_blob copies the bytes into AstBundle.blob, so the
+    // thread-local C++ buffer is free to be overwritten after this point.
+    u8*    blob = _compile_ast_data();
+    size_t blob_size = _compile_ast_size();
+    r.ast = deserialize_ast_blob(blob, blob_size);
+
+    return r;
+}
+
+// =============================================================================
+// Verifier lab
+// =============================================================================
+// A program's CODE is not dumped from here: `phorm --flag dump-code=ir|asm|bytes
+// <file>` prints it from the compile a run does (bench/analyze.phorm's code_dump
+// runs it for the bench tools).
+
+// Compile `source` with the PHORM_VERIFY invariant checks active and return
+// the violation report — "VERIFY OK\n" when clean, else one line per
+// (stage, function, location, invariant) violation. The Phorm-hosted lab's
+// correctness oracle: a report that isn't "VERIFY OK" is a real miscompile.
+//
+// Default is the production -O2 path (IRGen at O2 + O2 pipeline) so the
+// verifier sees the SAME allocation as the real `-O2` binary — required to
+// catch -O2-only miscompiles (e.g. a dropped param-preservation copy under
+// register pressure). Use `verify(source, phase)` to verify at a specific
+// pipeline phase (phase >= 0 keeps IRGen at the runtime default).
+export function verify(string source) -> string {
+    return verify(source, -1);
+}
+
+export function verify(string source, int phase) -> string {
+    char* buf = _compile_verify(data(source), len(source), phase);
+    string result;
+    adopt(result, buf);
+    return result;
+}
+
+// =============================================================================
+// Pipeline timings -- module-compilation profiling
+// =============================================================================
+// `Runtime::timings` accumulates per-stage wall time (Parse, TypeCheck,
+// IRGen, CFG Pipeline, JIT, Execute) across every compile the process runs.
+// `print_timings()` dumps the breakdown to stderr; `reset_timings()` zeros
+// the counters so a single compile can be timed in isolation:
+//
+//     reset_timings();
+//     compile(big_source);
+//     print_timings();
+//
+// Both run native under JIT (registered in registerIntrinsicAddrs), so they
+// don't perturb the very timings they report by trampolining.
+
+export function print_timings() -> void { _print_timings(); }
+export function reset_timings() -> void { _reset_timings(); }

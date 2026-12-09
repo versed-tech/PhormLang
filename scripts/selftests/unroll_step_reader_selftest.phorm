@@ -1,0 +1,71 @@
+// Self-test: loops whose body reads the IV step's own result. SSA CSE merges `a[k - 1]`'s
+// index with `--k`, so the step sits before the work that reads it; the unroller then gives
+// the readers their own copy of the step and moves the step, with the copies that carry it
+// to the back edge, after the work (loop_unroll.cpp sinkHeaderIvStep). A copy left behind
+// would carry the early value into the next iteration; a reader left on the moved step
+// would read it scaled by the unroll factor. Sums are checked against direct loops that
+// index with the IV itself, and the IV's exit value is read after the loop.
+import array;
+import string;
+import testkit;
+
+function countdown(int* a, int n) -> int {
+    int s = 0;
+    int k = n;
+    while (k > 0) {
+        s = s + a[k - 1] * k;
+        --k;
+    }
+    return s;
+}
+
+// The stepped IV is also live after the loop (k is 0 there, or n when n <= 0).
+function countdown_exit(int* a, int n) -> int {
+    int s = 0;
+    int k = n;
+    while (k > 0) {
+        s = s + a[k - 1] * k;
+        --k;
+    }
+    return s + k * 1000;
+}
+
+// Upward: the work reads `i + 1` before `i` advances to it.
+function upward_next(int* a, int n) -> int {
+    int s = 0;
+    int i = 0;
+    while (i < n) {
+        int j = i + 1;
+        s = s + a[i] * j;
+        i = j;
+    }
+    return s + i * 1000;
+}
+
+function reference(int* a, int n) -> int {
+    int s = 0;
+    for 0..n : t { s = s + a[t] * (t + 1); }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    int* a = alloc(64 * 4);
+    for 0..64 : t { a[t] = int(t) * 3 - 50; }
+    int[] ns;
+    push(ns, 0); push(ns, 1); push(ns, 3); push(ns, 4); push(ns, 7); push(ns, 8);
+    push(ns, 9); push(ns, 63); push(ns, 64); push(ns, -2);
+    for 0..len(ns) : q {
+        int n = ns[q];
+        int m = n > 0 ? n : 0;
+        int want = reference(a, m);
+        fails += eq_u64(`countdown({n})`, i64(countdown(a, n)), i64(want));
+        int kexit = n > 0 ? 0 : n;
+        fails += eq_u64(`countdown_exit({n})`, i64(countdown_exit(a, n)),
+                        i64(want + kexit * 1000));
+        fails += eq_u64(`upward_next({n})`, i64(upward_next(a, n)),
+                        i64(want + m * 1000));
+    }
+    free(a);
+    return fails;
+}

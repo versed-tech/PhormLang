@@ -1,0 +1,867 @@
+// include_dag -- rank C++ headers and #include edges by the recompiles they cause.
+//
+//   phorm -O2 tools/include_dag.phorm [--days N] [--top N] [--compile-commands PATH]
+//   phorm -O2 tools/include_dag.phorm --check-tracking Release [--apply]   (see check_tracking)
+//   (from the repo root)
+//
+// An edit to a header recompiles every translation unit that reaches it. The part
+// worth removing is an include EDGE that drags a header into units that never use it:
+// cfg/pipeline.h -> transforms/strength_reduce.h turned a one-line edit of the latter
+// from 5 recompiles into ~105.
+//
+// The graph comes from the build itself: each .vcxproj's ClCompile list (the units)
+// and AdditionalIncludeDirectories (how a quoted include resolves).
+//
+//   HEADERS  fan-in (units reaching it) x churn (commits in the window) = recompiles.
+//   EDGES    for header -> header A -> B, the units that reach B ONLY through it,
+//            x churn(B): what cutting that one edge would have saved.
+//
+// It ranks where to look; whether an edge CAN go is the compiler's question
+// (clang-include-cleaner / include-what-you-use). Conditional includes count as
+// present, as `make depend` counts them; <system> includes are not followed. An
+// include that resolves nowhere is listed, not dropped: a missing edge would
+// under-report exactly the costs this exists to find.
+
+import std;
+import args;
+import json;
+import process;
+import git;
+
+// '\' -> '/', lower-cased (the filesystem is case-insensitive, and two spellings of
+// one header must be one node), with `.` and `..` resolved.
+function norm_path(string p) -> string {
+    string[] st;
+    for split(to_lower(replace_all(p, "\\", "/")), '/') : part {
+        string seg = part;
+        if (empty(seg) || seg == ".") { continue; }
+        if (seg == ".." && !empty(st) && back(st) != "..") { pop(st); continue; }
+        push(st, seg);
+    }
+    string out;
+    for st : seg, i {
+        if (i > 0) { out << "/"; }
+        out << seg;
+    }
+    return out;
+}
+
+// The text between every `open` and the next `close` in `text`.
+function between_all(string text, string open, string close) -> string[] {
+    string[] out;
+    size_t from = 0;
+    for (;;) {
+        size_t a = find(text, open, from);
+        if (a == NPOS) { break; }
+        size_t start = a + len(open);
+        size_t b = find(text, close, start);
+        if (b == NPOS) { break; }
+        push(out, substr(text, start, b - start));
+        from = b + len(close);
+    }
+    return out;
+}
+
+struct Project {
+    string name;         // the .vcxproj's stem: MSBuild's tracker directory is <name>.tlog
+    string dir;          // normalized, absolute
+    string[] incdirs;    // normalized, absolute, in search order
+    string[] defines;    // the Release|x64 PreprocessorDefinitions
+    string[] sources;    // the ClCompile translation units
+}
+
+// The project's settings for the configuration we build and gate: Release, whose groups
+// Release+Opt shares (its own settings are in Directory.Build.targets). Per-file
+// ClCompile overrides are not read.
+const char* kConfig = "('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'";
+
+function load_project(string root, string vcxproj) -> Project {
+    Project p;
+    p.name = stem(vcxproj);
+    p.dir = parent(norm_path(vcxproj));
+    FsResult<string> rt = read_text(vcxproj);
+    if (rt.tag == FsResult<string>::error) { panic(`cannot read {vcxproj}: {rt.error}`); }
+    string text = rt.ok;
+
+    string group;
+    for between_all(text, "<ItemDefinitionGroup Condition=\"", "</ItemDefinitionGroup>") : g {
+        if (starts_with(g, kConfig)) { group = g; }
+    }
+    if (empty(group)) { panic(`{vcxproj} has no Release|x64 ItemDefinitionGroup`); }
+
+    for between_all(group, "<PreprocessorDefinitions>", "</PreprocessorDefinitions>") : set_ {
+        for split(set_, ';') : item {
+            string d = trim(string(item));
+            if (!empty(d) && !starts_with(d, "%(")) { push(p.defines, d); }
+        }
+    }
+    for between_all(group, "<AdditionalIncludeDirectories>", "</AdditionalIncludeDirectories>") : set_ {
+        string expanded = replace_all(replace_all(set_, "$(SolutionDir)", root + "/"),
+                                      "$(ProjectDir)", p.dir + "/");
+        for split(expanded, ';') : item {
+            string d = trim(string(item));
+            if (empty(d) || starts_with(d, "%(")) { continue; }
+            if (contains(d, "$(")) { panic(`unexpanded macro in {vcxproj}: {d}`); }
+            string nd = norm_path(d);
+            if (!contains(p.incdirs, nd)) { push(p.incdirs, nd); }
+        }
+    }
+    for between_all(text, "<ClCompile Include=\"", "\"") : src {
+        push(p.sources, norm_path(join(p.dir, src)));
+    }
+    return p;
+}
+
+// A compile_commands.json for every translation unit, in clang-cl form, so clang tools
+// (clang-include-cleaner) see the build's own Release|x64 command lines.
+function write_compile_commands(Project[]* projects, string path) -> void {
+    JsonValue[] entries;
+    for projects : p {
+        for p.sources : src {
+            JsonValue[] argv;
+            push(argv, json_str("clang-cl"));
+            push(argv, json_str("/std:c++20"));
+            push(argv, json_str("/EHsc"));
+            for p.defines : d { push(argv, json_str("-D" + d)); }
+            for p.incdirs : d { push(argv, json_str("-I" + d)); }
+            push(argv, json_str("/c"));
+            push(argv, json_str(src));
+            umap<string, JsonValue> e;
+            set(e, "directory", json_str(p.dir));
+            set(e, "file", json_str(src));
+            set(e, "arguments", json_arr(argv));
+            push(entries, json_obj(e));
+        }
+    }
+    FsResult<bool> w = write_text(path, stringify(json_arr(entries)));
+    if (w.tag == FsResult<bool>::error) { panic(`cannot write {path}: {w.error}`); }
+}
+
+// One `#include` line: its target, whether it was `<...>` or `"..."`, and the
+// directive exactly as written up to the closing delimiter (what a rewrite replaces).
+struct IncludeRef {
+    bool angled;
+    string target;
+    string token;
+}
+
+// The include on `line`, or false for anything else.
+function parse_include(string_view line, IncludeRef* out) -> bool {
+    string t = trim(string(line));
+    if (!starts_with(t, "#")) { return false; }
+    string rest = trim(substr(t, 1, len(t) - 1));
+    if (!starts_with(rest, "include")) { return false; }
+    size_t q = find(t, '"');
+    size_t lt = find(t, '<');
+    bool angled = lt != NPOS && (q == NPOS || lt < q);
+    size_t a = angled ? lt : q;
+    if (a == NPOS) { return false; }
+    size_t b = find(t, angled ? '>' : '"', a + 1);
+    if (b == NPOS) { return false; }
+    out.angled = angled;
+    out.target = substr(t, a + 1, b - a - 1);
+    out.token = substr(t, 0, b + 1);
+    return true;
+}
+
+// Where `inc`, included from a file in `here` owned by project `proj`, resolves -- the
+// compiler's search: a quoted include tries the including file's directory first, then
+// both forms the project's include directories in order. "" when nothing matches.
+function resolve_include(IncludeRef* inc, string here, int proj, Project[]* projects) -> string {
+    if (!inc.angled) {
+        string c = norm_path(join(here, inc.target));
+        if (is_file(c)) { return c; }
+    }
+    if (proj >= 0) {
+        for projects[proj].incdirs : d {
+            string c = norm_path(join(d, inc.target));
+            if (is_file(c)) { return c; }
+        }
+    }
+    return "";
+}
+
+struct Graph {
+    string[] paths;            // node -> normalized path
+    umap<string, int> ids;     // normalized path -> node
+    bool[] is_tu;
+    int[] owner;               // node -> project index, -1 if none
+    int[] efrom;
+    int[] eto;
+    int[] off;                 // CSR: out-edges of v are adj[off[v] .. off[v+1])
+    int[] adj;
+    int[] eid;                 // CSR slot -> edge index
+}
+
+function node_of(Graph* g, string path, int owner) -> int {
+    int id = 0;
+    if (try_get(g.ids, path, &id)) { return id; }
+    id = int(len(g.paths));
+    push(g.paths, path);
+    set(g.ids, path, id);
+    push(g.is_tu, false);
+    push(g.owner, owner);
+    return id;
+}
+
+// The project whose directory holds `path`, or -1.
+function owning_project(Project[]* projects, string path) -> int {
+    int best = -1;
+    size_t bestLen = 0;
+    for projects : p, i {
+        string d = p.dir + "/";
+        if (starts_with(path, d) && len(d) > bestLen) { best = int(i); bestLen = len(d); }
+    }
+    return best;
+}
+
+function build_csr(Graph* g) -> void {
+    size_t n = len(g.paths);
+    resize(g.off, n + 1);
+    for g.off : o { o = 0; }
+    for g.efrom : f { g.off[f + 1] += 1; }
+    for 0..n : v { g.off[v + 1] += g.off[v]; }
+    int[] fill = g.off;
+    resize(g.adj, len(g.efrom));
+    resize(g.eid, len(g.efrom));
+    for g.efrom : f, e {
+        g.adj[fill[f]] = g.eto[e];
+        g.eid[fill[f]] = int(e);
+        fill[f] += 1;
+    }
+}
+
+// Mark everything `start` reaches with `stamp`, never crossing edge `skip` (-1: none).
+function reach(Graph* g, int start, int stamp, int skip, int[]* mark, int[]* stack) -> void {
+    clear(stack);
+    push(stack, start);
+    mark[start] = stamp;
+    while (!empty(stack)) {
+        int v = pop(stack);
+        for (int k = g.off[v]; k < g.off[v + 1]; ++k) {
+            if (g.eid[k] == skip) { continue; }
+            int w = g.adj[k];
+            if (mark[w] != stamp) { mark[w] = stamp; push(stack, w); }
+        }
+    }
+}
+
+// `p` relative to the repository root, for printing.
+function rel(string root, string p) -> string {
+    return substr(p, len(root) + 1, len(p) - len(root) - 1);
+}
+
+// Every file git tracks, as a path from the root in its on-disk case. False (and a message
+// printed) when git cannot be run or fails.
+function tracked_files(string[]* out) -> bool {
+    string why;
+    if (!git_tracked_files(cwd(), out, &why)) { print(`git ls-files failed: {why}`); return false; }
+    return true;
+}
+
+// The rewrite of every include in every TRACKED C/C++ source (reachable from a unit or
+// not) that resolves to a file in the repository: one line per include,
+//     <file>\t<the directive as written>\t#include <path/from/root>
+// with the path in the file's on-disk case (from git, since norm_path lower-cases and
+// the Linux build is case-sensitive). Run while the projects still list their old
+// include directories: each include is resolved the way the build resolves it today.
+// An include resolving nowhere is listed on stdout and left alone.
+function write_rooted_plan(string root, Project[]* projects, string path) -> int {
+    string[] tracked;
+    if (!tracked_files(&tracked)) { return 1; }
+
+    umap<string, string> trueCase;     // normalized absolute path -> path from root as tracked
+    string[] sources;
+    for tracked : f {
+        set(trueCase, norm_path(join(root, f)), f);
+        string ext = extension(f);
+        if (ext == ".h" || ext == ".hpp" || ext == ".cpp" || ext == ".inc" || ext == ".def") {
+            push(sources, f);
+        }
+    }
+
+    string out;
+    string unresolved;
+    int rewrites = 0;
+    int files = 0;
+    for sources : f {
+        string abs = norm_path(join(root, f));
+        FsResult<string> rt = read_text(abs);
+        if (rt.tag == FsResult<string>::error) { unresolved << "  " << f << " (unreadable)\n"; continue; }
+        string here = parent(abs);
+        int proj = owning_project(projects, abs);
+        bool any = false;
+        for split(rt.ok, '\n') : line {
+            IncludeRef inc;
+            if (!parse_include(line, &inc)) { continue; }
+            string hit = resolve_include(&inc, here, proj, projects);
+            if (empty(hit)) {
+                if (!inc.angled) { unresolved << "  " << f << ": " << inc.token << "\n"; }
+                continue;
+            }
+            string rooted;
+            if (!try_get(trueCase, hit, &rooted)) {
+                unresolved << "  " << f << ": " << inc.token << " -> " << rel(root, hit) << " (not tracked)\n";
+                continue;
+            }
+            if (inc.angled && inc.target == rooted) { continue; }   // already rooted
+            out << f << "\t" << inc.token << "\t#include <" << rooted << ">\n";
+            ++rewrites;
+            any = true;
+        }
+        if (any) { ++files; }
+    }
+    FsResult<bool> w = write_text(path, out);
+    if (w.tag == FsResult<bool>::error) { print(`cannot write {path}: {w.error}`); return 1; }
+    string summary;
+    summary << "rooted plan: " << rewrites << " includes in " << files << " files -> " << path;
+    print(summary);
+    if (!empty(unresolved)) {
+        print("left alone (resolve to nothing in the repository):");
+        print(unresolved);
+    }
+    return 0;
+}
+
+// ---- --sort-includes: one order for every include block ----
+//
+// Group order: the file's own header; inphorm, platphorm, objphorm, cophorm; transphorm,
+// then transphorm/cfg; the other project directories; then standard / system headers.
+// Alphabetical within a project group, one blank line between groups. System headers keep
+// their ORIGINAL relative order: unlike ours they are not all self-contained (Windows'
+// <winsock2.h> must precede <windows.h>, and <mswsock.h> both), so sorting them breaks
+// the build, while a project header that breaks when sorted is a bug worth seeing.
+//
+// Only the leading section of a file is touched -- blank, comment and preprocessor lines
+// up to the first line of code -- so an `#include` written inside a string literal or a
+// function body is never moved. Within it, only a RUN of consecutive include lines
+// (blank lines between them allowed) is reordered: a comment, an #if or any other
+// directive ends the run, which keeps conditional includes inside their conditionals and
+// a comment above its include. Lines move whole, trailing comments included; an exact
+// duplicate include is dropped. Line endings are preserved.
+
+struct SortedInclude { int group; string key; size_t index; string text; }
+
+function include_group(string target, string own) -> int {
+    if (!empty(own) && target == own) { return 0; }
+    if (starts_with(target, "inphorm/")) { return 1; }
+    if (starts_with(target, "platphorm/")) { return 2; }
+    if (starts_with(target, "objphorm/")) { return 3; }
+    if (starts_with(target, "cophorm/")) { return 4; }
+    if (starts_with(target, "transphorm/cfg/")) { return 6; }
+    if (starts_with(target, "transphorm/")) { return 5; }
+    if (starts_with(target, "prephorm/") || starts_with(target, "stubphorm/") ||
+        starts_with(target, "conphorm/") || starts_with(target, "phorm/")) { return 7; }
+    return 8;
+}
+
+// `lines[a, b)` is a run of include and blank lines; append it to `out` sorted.
+function emit_sorted_run(string_view[]* lines, size_t a, size_t b, string own, string[]* out) -> void {
+    SortedInclude[] incs;
+    uset<string> seen;
+    for (size_t i = a; i < b; ++i) {
+        IncludeRef inc;
+        if (!parse_include(lines[i], &inc)) { continue; }   // a blank line
+        string ident;
+        ident << (inc.angled ? "<" : "\"") << inc.target;
+        if (!add(seen, ident)) { continue; }   // an exact duplicate
+        push(incs, SortedInclude{include_group(inc.target, own), to_lower(inc.target), i, string(lines[i])});
+    }
+    sort(incs, lambda(const SortedInclude x, const SortedInclude y) -> bool {
+        if (x.group != y.group) { return x.group < y.group; }
+        if (x.group != 8 && x.key != y.key) { return x.key < y.key; }   // 8: system, as written
+        return x.index < y.index;
+    });
+    for incs : s, k {
+        if (k > 0 && incs[k - 1].group != s.group) { push(out, ""); }
+        push(out, s.text);
+    }
+}
+
+// The distinct includes of `lines`, sorted: what a reorder must leave unchanged.
+function include_set(string_view[]* lines) -> string[] {
+    uset<string> seen;
+    string[] out;
+    for lines : line {
+        IncludeRef inc;
+        if (!parse_include(line, &inc)) { continue; }
+        string ident;
+        ident << (inc.angled ? "<" : "\"") << inc.target;
+        if (!add(seen, ident)) { continue; }
+        push(out, ident);
+    }
+    sort(out);
+    return out;
+}
+
+// `f`'s text with its include blocks sorted, written with CRLF line endings when `crlf`.
+// `changed` says whether anything moved.
+function sort_file_includes(string f, string text, bool crlf, bool* changed) -> string {
+    const bool endsNl = ends_with(text, "\n");
+    string_view[] raw = split(text, '\n');
+    string_view[] lines;
+    for raw : r, i {
+        if (endsNl && i + 1 == len(raw)) { break; }   // the empty tail after the last newline
+        push(lines, ends_with(r, "\r") ? substr(r, 0, len(r) - 1) : r);
+    }
+    string own;
+    if (ends_with(f, ".cpp")) { own << substr(f, 0, len(f) - 4) << ".h"; }
+
+    string[] out;
+    size_t n = len(lines);
+    size_t i = 0;
+    bool inBlock = false;
+    while (i < n) {
+        string_view t = trim(lines[i]);
+        if (inBlock) {
+            push(out, string(lines[i]));
+            if (find(t, "*/") != NPOS) { inBlock = false; }
+            ++i;
+            continue;
+        }
+        if (empty(t) || starts_with(t, "//")) { push(out, string(lines[i])); ++i; continue; }
+        if (starts_with(t, "/*")) {
+            push(out, string(lines[i]));
+            if (find(t, "*/") == NPOS) { inBlock = true; }
+            ++i;
+            continue;
+        }
+        if (!starts_with(t, "#")) { break; }                  // first line of code
+        IncludeRef probe;
+        if (!parse_include(lines[i], &probe)) { push(out, string(lines[i])); ++i; continue; }
+        // A run: include lines, with blank lines allowed between them.
+        size_t end = i;
+        size_t j = i;
+        while (j < n) {
+            IncludeRef inc;
+            if (parse_include(lines[j], &inc)) { end = j + 1; ++j; continue; }
+            if (empty(trim(lines[j]))) { ++j; continue; }
+            break;
+        }
+        emit_sorted_run(&lines, i, end, own, &out);
+        i = end;
+    }
+    for (; i < n; ++i) { push(out, string(lines[i])); }
+
+    bool moved = len(out) != n;
+    for out : o, k {
+        if (!moved && o != string(lines[k])) { moved = true; }
+    }
+    changed = moved;
+    string eol = crlf ? "\r\n" : "\n";
+    string result;
+    for out : o, k {
+        if (k > 0) { result << eol; }
+        result << o;
+    }
+    if (endsNl) { result << eol; }
+    return result;
+}
+
+// A file's text as committed at HEAD (git's normalized LF form), or false.
+function head_text(string f, string* out) -> bool {
+    string spec;
+    spec << "HEAD:" << f;
+    string[] cmd = ["git", "show", spec];
+    RunOpts ropts = .{};
+    ProcResult<ProcessResult> pr = run(&cmd, ropts);
+    if (pr.tag == ProcResult<ProcessResult>::error) { return false; }
+    ProcessResult res = pr.ok;
+    if (res.exit_code != 0) { return false; }
+    out = string(begin(res.stdout), len(res.stdout));
+    return true;
+}
+
+// Sort the include blocks of every tracked C/C++ source under the project directories.
+// Reports what would change; writes only with `apply`. After writing, every file is read
+// back and must hold exactly the includes it held before. `fromHead` sorts each file's
+// COMMITTED text instead of its working copy (keeping the working copy's line endings):
+// the way to recompute a sort over a tree this tool already rewrote.
+function run_sort_includes(string root, bool apply, bool fromHead) -> int {
+    string[] tracked;
+    if (!tracked_files(&tracked)) { return 1; }
+    string[] dirs = ["inphorm/", "platphorm/", "objphorm/", "cophorm/", "transphorm/",
+                     "prephorm/", "stubphorm/", "conphorm/", "phorm/"];
+    int scanned = 0;
+    int reordered = 0;
+    string failures;
+    for tracked : f {
+        string ext = extension(f);
+        if (ext != ".h" && ext != ".hpp" && ext != ".cpp") { continue; }
+        if (ends_with(f, ".gen.cpp")) { continue; }           // generated: the generator owns its text
+        bool inProject = false;
+        for dirs : d { if (starts_with(f, d)) { inProject = true; } }
+        if (!inProject) { continue; }
+        ++scanned;
+        string path = join(root, f);
+        FsResult<string> rt = read_text(path);
+        if (rt.tag == FsResult<string>::error) { failures << "  " << f << ": unreadable: " << rt.error << "\n"; continue; }
+        const bool crlf = find(rt.ok, "\r\n") != NPOS;
+        string source = rt.ok;
+        if (fromHead && !head_text(f, &source)) { failures << "  " << f << ": not readable at HEAD\n"; continue; }
+        bool moved = false;
+        string sorted = sort_file_includes(f, source, crlf, &moved);
+        if (sorted == rt.ok) { continue; }
+        string_view[] before = split(source, '\n');
+        string_view[] after = split(sorted, '\n');
+        string[] setBefore = include_set(&before);
+        string[] setAfter = include_set(&after);
+        bool same = len(setBefore) == len(setAfter);
+        for setBefore : s, k { if (same && s != setAfter[k]) { same = false; } }
+        if (!same) { failures << "  " << f << ": the reorder would change its include set\n"; continue; }
+        ++reordered;
+        if (!apply) { print(`would reorder: {f}`); continue; }
+        FsResult<bool> w = write_text(path, sorted);
+        if (w.tag == FsResult<bool>::error) { failures << "  " << f << ": cannot write: " << w.error << "\n"; continue; }
+        FsResult<string> back = read_text(path);
+        if (back.tag == FsResult<string>::error || back.ok != sorted) {
+            failures << "  " << f << ": read back differs from what was written\n";
+        }
+    }
+    string summary;
+    summary << (apply ? "reordered " : "would reorder ") << reordered << " of " << scanned << " files";
+    print(summary);
+    if (!empty(failures)) {
+        print("FAILED:");
+        print(failures);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- --check-tracking: MSBuild's record of each unit's headers, against its source ----
+//
+// MSBuild recompiles an object when a file in its record is newer than it: the files cl.exe
+// READ compiling the unit, which Tracker.exe logs to <project>/x64/<config>/<name>.tlog/
+// CL.read.1.tlog. A record cut short leaves an object no later header edit rebuilds. On
+// 2026-12-03 builds that failed on broken headers left four transphorm units' records ending
+// a few includes in; the next day their objects still had InstrCore's old layout, and one
+// wrote a flag into the field the new layout put there. A unit's record must name every
+// project header its source includes outside an #if. A unit whose record does not is listed,
+// and with --apply its object is deleted, so the build that follows compiles it and writes a
+// whole record. The Windows build scripts run this before MSBuild.
+
+// The tracker log at `path` as text, or false when there is none. The read logs are UTF-16LE
+// behind a byte-order mark; Cl.items.tlog is plain text.
+function read_tlog(string path, string* out) -> bool {
+    FsResult<string> rt = read_text(path);
+    if (rt.tag == FsResult<string>::error) { return false; }
+    if (len(rt.ok) < 2 || u8(charAt(rt.ok, 0)) != 0xFF || u8(charAt(rt.ok, 1)) != 0xFE) {
+        out = rt.ok;
+        return true;
+    }
+    EncodingResult<string> u = utf16_to_utf8(rt.ok);
+    if (u.tag == EncodingResult<string>::error) { panic(`{path}: not UTF-16: {u.error}`); }
+    out = u.ok;
+    return true;
+}
+
+// `raw` trimmed, without the byte-order mark the first line of a log starts with.
+function tlog_line(string_view raw) -> string {
+    string l = trim(string(raw));
+    size_t s = 0;
+    while (s < len(l) && u8(charAt(l, s)) >= 128) { ++s; }
+    return substr(l, s, len(l) - s);
+}
+
+// Every unit a CL.read.1.tlog has a record of, and each `unit\theader` pair its records hold
+// (normalized paths).
+function tlog_pairs(string text, uset<string>* units, uset<string>* pairs) -> void {
+    string[] current;
+    for split(text, '\n') : raw {
+        string line = tlog_line(raw);
+        if (empty(line)) { continue; }
+        if (starts_with(line, "^")) {   // a record's units, `|`-separated
+            clear(current);
+            for split(substr(line, 1, len(line) - 1), '|') : u {
+                string unit = norm_path(u);
+                push(current, unit);
+                add(units, unit);
+            }
+            continue;
+        }
+        string file = norm_path(line);
+        for current : unit {
+            string pair;
+            pair << unit << "\t" << file;
+            add(pairs, pair);
+        }
+    }
+}
+
+// The object each unit compiles to, from Cl.items.tlog's `source;object` lines: the object's
+// path as written, by the source's normalized path.
+function tlog_objects(string text) -> umap<string, string> {
+    umap<string, string> out;
+    for split(text, '\n') : raw {
+        string line = tlog_line(raw);
+        size_t sep = find(line, ';');
+        if (sep == NPOS) { continue; }
+        set(out, norm_path(substr(line, 0, sep)), substr(line, sep + 1, len(line) - sep - 1));
+    }
+    return out;
+}
+
+// The first project header `src` includes outside an #if whose `unit\theader` pair is not in
+// `pairs`, or "" when its record names them all.
+function first_unrecorded(string src, int proj, Project[]* projects, uset<string>* pairs) -> string {
+    FsResult<string> rt = read_text(src);
+    if (rt.tag == FsResult<string>::error) { return ""; }   // MSBuild cannot compile it either
+    int depth = 0;
+    for split(rt.ok, '\n') : line {
+        string t = trim(string(line));
+        if (starts_with(t, "#if")) { ++depth; continue; }   // #if, #ifdef, #ifndef
+        if (starts_with(t, "#endif")) { --depth; continue; }
+        IncludeRef inc;
+        if (depth != 0 || !parse_include(line, &inc)) { continue; }
+        string hit = resolve_include(&inc, parent(src), proj, projects);
+        if (empty(hit)) { continue; }   // a system header
+        string pair;
+        pair << src << "\t" << hit;
+        if (!contains(pairs, pair)) { return hit; }
+    }
+    return "";
+}
+
+// The units of `config` whose record is cut short, listed (their objects deleted when
+// `apply`); 0 when none, 1 when an object could not be deleted.
+function check_tracking(string root, Project[]* projects, string config, bool apply) -> int {
+    int units = 0;
+    int cut = 0;
+    for projects : p, pi {
+        string tdir;
+        tdir << p.dir << "/x64/" << config << "/" << p.name << ".tlog";
+        string readLog;
+        if (!read_tlog(tdir + "/CL.read.1.tlog", &readLog)) { continue; }   // not built in `config`
+        string itemsLog;
+        if (!read_tlog(tdir + "/Cl.items.tlog", &itemsLog)) { panic(`{tdir}: a read log and no Cl.items.tlog`); }
+        uset<string> recorded;
+        uset<string> pairs;
+        tlog_pairs(readLog, &recorded, &pairs);
+        umap<string, string> objectOf = tlog_objects(itemsLog);
+        for p.sources : src {
+            if (!contains(recorded, src)) { continue; }   // no record: MSBuild compiles it anyway
+            ++units;
+            string missing = first_unrecorded(src, int(pi), projects, &pairs);
+            if (empty(missing)) { continue; }
+            ++cut;
+            string m;
+            m << "tracking: " << rel(root, src) << ": its record lacks " << rel(root, missing);
+            string obj;
+            if (!try_get(objectOf, src, &obj)) { panic(`{src}: a record and no object in Cl.items.tlog`); }
+            if (apply) {
+                FsResult<bool> r = remove(obj);
+                if (r.tag == FsResult<bool>::error && exists(obj)) {
+                    print(m);
+                    print(`tracking: cannot delete {obj}: {r.error}`);
+                    return 1;
+                }
+                m << "; deleted its object";
+            }
+            print(m);
+        }
+    }
+    string summary;
+    summary << "tracking (" << config << "): " << cut << " of " << units << " units with a cut-short record";
+    if (apply && cut > 0) { summary << ", their objects deleted"; }
+    print(summary);
+    return 0;
+}
+
+struct HeaderRow { int node; int fanin; int churn; int direct; }
+struct EdgeRow { int edge; int units; int churn; }
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("days", 'd', "churn window in days"), "90"));
+    push(specs, with_default(int_opt("top", 't', "rows per table"), "25"));
+    push(specs, str_opt("compile-commands", 'c', "also write a clang-cl compile_commands.json here"));
+    push(specs, str_opt("rooted-plan", 'r', "write the quoted -> rooted <dir/file.h> include rewrite for every tracked source, and exit"));
+    push(specs, flag("sort-includes", 's', "sort every source's include blocks into the project order (dry run), and exit"));
+    push(specs, str_opt("check-tracking", 'k', "list the units of this configuration (Release, Release+ASan) whose MSBuild tracker record lacks a header they include, and exit"));
+    push(specs, flag("apply", 'a', "with --sort-includes: write the files; with --check-tracking: delete those units' objects"));
+    push(specs, flag("from-head", 'f', "with --sort-includes: sort each file's committed text, not its working copy"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("include_dag", specs));
+        return 2;
+    }
+    ArgResult opts_ = parsed.ok;
+    if (get_flag(&opts_, "help")) { print(format_help("include_dag", specs)); return 0; }
+    int days = get_int_or(&opts_, "days", 90);
+    int top = get_int_or(&opts_, "top", 25);
+    string root = norm_path(cwd());
+    if (get_flag(&opts_, "sort-includes")) {
+        return run_sort_includes(root, get_flag(&opts_, "apply"), get_flag(&opts_, "from-head"));
+    }
+
+    // ---- the build's description ----
+    Project[] projects;
+    FsResult<Array<DirEntry>> ls = list_dir(root);
+    if (ls.tag == FsResult<Array<DirEntry>>::error) { print(`cannot list {root}: {ls.error}`); return 1; }
+    for ls.ok : dir {
+        if (!dir.is_dir) { continue; }
+        FsResult<Array<DirEntry>> sub = list_dir(dir.path);
+        if (sub.tag == FsResult<Array<DirEntry>>::error) { continue; }
+        for sub.ok : f {
+            if (f.is_file && ends_with(f.name, ".vcxproj")) { push(projects, load_project(root, f.path)); }
+        }
+    }
+    if (empty(projects)) { print("no .vcxproj found -- run from the repository root"); return 1; }
+    string tracking = to_string(get_str_or(&opts_, "check-tracking", ""));
+    if (!empty(tracking)) { return check_tracking(root, &projects, tracking, get_flag(&opts_, "apply")); }
+    string ccdb = to_string(get_str_or(&opts_, "compile-commands", ""));
+    if (!empty(ccdb)) { write_compile_commands(&projects, ccdb); }
+    string plan = to_string(get_str_or(&opts_, "rooted-plan", ""));
+    if (!empty(plan)) { return write_rooted_plan(root, &projects, plan); }
+
+    // ---- the include graph, breadth-first from every translation unit ----
+    Graph g;
+    int[] queue;
+    for projects : p, pi {
+        for p.sources : src {
+            int id = node_of(&g, src, int(pi));
+            if (!g.is_tu[id]) { g.is_tu[id] = true; push(queue, id); }
+        }
+    }
+    string[] unresolved;
+    for (size_t head = 0; head < len(queue); ++head) {
+        int v = queue[head];
+        FsResult<string> rt = read_text(g.paths[v]);
+        if (rt.tag == FsResult<string>::error) {
+            string m;
+            m << rel(root, g.paths[v]) << " (listed, unreadable: " << rt.error << ")";
+            push(unresolved, m);
+            continue;
+        }
+        string here = parent(g.paths[v]);
+        int proj = g.owner[v];
+        for split(rt.ok, '\n') : line {
+            IncludeRef inc;
+            if (!parse_include(line, &inc)) { continue; }
+            string hit = resolve_include(&inc, here, proj, &projects);
+            if (empty(hit)) {
+                // An angle include found in no project directory is a system header.
+                if (inc.angled) { continue; }
+                string m;
+                m << rel(root, g.paths[v]) << ": " << inc.token;
+                push(unresolved, m);
+                continue;
+            }
+            bool fresh = !contains(g.ids, hit);
+            int w = node_of(&g, hit, proj >= 0 ? proj : owning_project(&projects, hit));
+            push(g.efrom, v);
+            push(g.eto, w);
+            if (fresh) { push(queue, w); }
+        }
+    }
+    build_csr(&g);
+    size_t n = len(g.paths);
+
+    // ---- churn: commits touching each file in the window ----
+    int[] churn;
+    resize(churn, n);
+    string[] cmd = ["git", "log", `--since={days}.days`, "--name-only", "--format="];
+    RunOpts ropts = .{};
+    ProcResult<ProcessResult> pr = run(&cmd, ropts);
+    if (pr.tag == ProcResult<ProcessResult>::error) { print(`git log failed to start: {pr.error}`); return 1; }
+    ProcessResult res = pr.ok;
+    if (res.exit_code != 0) { print(`git log exited {res.exit_code}`); return 1; }
+    for split(string(begin(res.stdout), len(res.stdout)), '\n') : changed {
+        string f = trim(string(changed));
+        if (empty(f)) { continue; }
+        int id = 0;
+        if (try_get(g.ids, norm_path(join(root, f)), &id)) { churn[id] += 1; }
+    }
+
+    // ---- header fan-in ----
+    int[] tus;
+    for g.is_tu : t, v { if (t) { push(tus, int(v)); } }
+    int[] mark;
+    resize(mark, n);
+    int[] stack;
+    int[] fanin;
+    resize(fanin, n);
+    int stamp = 0;
+    for tus : t {
+        ++stamp;
+        reach(&g, t, stamp, -1, &mark, &stack);
+        for mark : m, v { if (m == stamp && !g.is_tu[v]) { fanin[v] += 1; } }
+    }
+    int[] direct;
+    resize(direct, n);
+    for g.eto : w { direct[w] += 1; }
+
+    HeaderRow[] hrows;
+    for fanin : fi, v {
+        if (fi == 0) { continue; }
+        HeaderRow r;
+        r.node = int(v); r.fanin = fi; r.churn = churn[v]; r.direct = direct[v];
+        push(hrows, r);
+    }
+    sort(hrows, lambda(const HeaderRow a, const HeaderRow b) -> bool {
+        return a.fanin * a.churn > b.fanin * b.churn
+            || (a.fanin * a.churn == b.fanin * b.churn && a.fanin > b.fanin);
+    });
+
+    string out;
+    out << "include_dag: " << len(projects) << " projects, " << len(tus) << " translation units, "
+        << n - len(tus) << " headers, " << len(g.efrom) << " include edges; churn = commits in the last "
+        << days << " days\n\nHEADERS by recompiles caused (fan-in x churn)\n"
+        << "  recompiles\tfan-in\tchurn\tdirect\theader\n";
+    for hrows : r, i {
+        if (int(i) >= top) { break; }
+        out << "  " << r.fanin * r.churn << "\t" << r.fanin << "\t" << r.churn << "\t" << r.direct
+            << "\t" << rel(root, g.paths[r.node]) << "\n";
+    }
+
+    // ---- edge savings: units that reach B only through A -> B ----
+    // Only header -> header edges into a header that changed, and only the top
+    // candidates by fanin(A) x churn(B) -- the most they could save -- pay for the
+    // per-unit walk.
+    EdgeRow[] cands;
+    for g.efrom : a, e {
+        int b = g.eto[e];
+        if (g.is_tu[a] || churn[b] == 0) { continue; }
+        EdgeRow r;
+        r.edge = int(e); r.units = fanin[a]; r.churn = churn[b];
+        push(cands, r);
+    }
+    sort(cands, lambda(const EdgeRow x, const EdgeRow y) -> bool { return x.units * x.churn > y.units * y.churn; });
+    EdgeRow[] erows;
+    for cands : c, ci {
+        if (int(ci) >= top * 4) { break; }
+        int a = g.efrom[c.edge];
+        int b = g.eto[c.edge];
+        int saved = 0;
+        for tus : t {
+            ++stamp;
+            reach(&g, t, stamp, -1, &mark, &stack);
+            if (mark[a] != stamp) { continue; }       // this unit never sees the edge
+            ++stamp;
+            reach(&g, t, stamp, c.edge, &mark, &stack);
+            if (mark[b] != stamp) { ++saved; }
+        }
+        if (saved == 0) { continue; }
+        EdgeRow r;
+        r.edge = c.edge; r.units = saved; r.churn = c.churn;
+        push(erows, r);
+    }
+    sort(erows, lambda(const EdgeRow x, const EdgeRow y) -> bool { return x.units * x.churn > y.units * y.churn; });
+    out << "\nEDGES by recompiles they alone cause (units reaching B only via A x churn(B))\n"
+        << "  recompiles\tunits\tchurn\tedge\n";
+    for erows : r, i {
+        if (int(i) >= top) { break; }
+        out << "  " << r.units * r.churn << "\t" << r.units << "\t" << r.churn << "\t"
+            << rel(root, g.paths[g.efrom[r.edge]]) << " -> " << rel(root, g.paths[g.eto[r.edge]]) << "\n";
+    }
+
+    if (!empty(unresolved)) {
+        out << "\nUNRESOLVED quoted includes (" << len(unresolved) << ") -- edges missing from the graph:\n";
+        for unresolved : u { out << "  " << u << "\n"; }
+    }
+    print(out);
+    return 0;
+}

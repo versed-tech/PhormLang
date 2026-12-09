@@ -1,0 +1,79 @@
+// json_schema: the subset is enforced at load, a document is checked against it with a path
+// on every problem, and the schema can be walked by key.
+import array;
+import string;
+import json;
+import json_schema;
+import testkit;
+
+const string SCHEMA = "{\"type\":\"object\",\"additionalProperties\":false,"
+    "\"patternProperties\":{\"^comment\":{}},"
+    "\"required\":[\"providers\"],"
+    "\"properties\":{"
+    "\"default\":{\"type\":\"string\",\"description\":\"which provider\"},"
+    "\"providers\":{\"type\":\"object\",\"additionalProperties\":{"
+    "\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"baseUrl\"],"
+    "\"properties\":{\"baseUrl\":{\"type\":\"string\"},"
+    "\"apiKey\":{\"type\":\"string\",\"format\":\"password\"},"
+    "\"rpm\":{\"type\":\"integer\",\"minimum\":1},"
+    "\"mode\":{\"enum\":[\"fast\",\"slow\"]},"
+    "\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}}}";
+
+function problems_of(JsonValue schema, string doc) -> string[] {
+    return validate(schema, json_parse(doc).ok);
+}
+
+function has(string[] ps, string text) -> bool {
+    for ps : p { if (p == text) { return true; } }
+    return false;
+}
+
+function show(string[] ps) -> void { for ps : p { print(`    {p}`); } }
+
+function main() -> int {
+    expect_checks(17);
+    int fails = 0;
+
+    SchemaResult bad = schema_parse("{\"$ref\":\"#/x\"}", "s.json");
+    fails += ok("an unsupported keyword is refused at load",
+                bad.tag == SchemaResult::error && contains(bad.error, "unsupported keyword \"$ref\""));
+    SchemaResult pat = schema_parse("{\"patternProperties\":{\"^a.*b\":{}}}", "s.json");
+    fails += ok("a pattern other than ^prefix is refused",
+                pat.tag == SchemaResult::error && contains(pat.error, "only ^prefix is"));
+    SchemaResult typ = schema_parse("{\"type\":[\"string\",\"null\"]}", "s.json");
+    fails += ok("a list of types is refused", typ.tag == SchemaResult::error);
+
+    SchemaResult loaded = schema_parse(SCHEMA, "providers.schema.json");
+    fails += ok("the providers schema loads", loaded.tag == SchemaResult::ok);
+    if (loaded.tag != SchemaResult::ok) { print(`  {loaded.error}`); return fails + 1; }
+    JsonValue s = loaded.ok;
+
+    string[] good = problems_of(s, "{\"comment\":\"x\",\"default\":\"g\",\"providers\":{\"g\":"
+                                   "{\"baseUrl\":\"https://x\",\"apiKey\":\"k\",\"rpm\":10,"
+                                   "\"mode\":\"fast\",\"tags\":[\"a\"]}}}");
+    fails += eq_z("a conforming document has no problems", len(good), 0);
+    show(good);
+
+    string[] ps = problems_of(s, "{\"defualt\":\"g\",\"providers\":{\"g\":{\"apiKey\":5,"
+                                 "\"rpm\":0,\"mode\":\"medium\",\"tags\":[\"a\",3]}}}");
+    fails += ok("a misspelt key is named", has(ps, "the file: unknown key \"defualt\""));
+    fails += ok("a missing required key, with its path", has(ps, "providers.g: \"baseUrl\" is required"));
+    fails += ok("a wrong type, with its path", has(ps, "providers.g.apiKey: must be a string"));
+    fails += ok("below the minimum", has(ps, "providers.g.rpm: must be at least 1"));
+    fails += ok("outside the enum", has(ps, "providers.g.mode: must be one of \"fast\", \"slow\""));
+    fails += ok("a list item, with its index", has(ps, "providers.g.tags[1]: must be a string"));
+    fails += eq_z("and nothing else", len(ps), 6);
+    show(ps);
+
+    string[] missing = problems_of(s, "{}");
+    fails += ok("a required top-level key", has(missing, "the file: \"providers\" is required"));
+
+    JsonValue provs = child_schema(s, "providers");
+    fails += ok("a map is recognised", is_map(provs));
+    JsonValue one = child_schema(provs, "anything");
+    fails += ok("a map entry's schema is the shared one", schema_type(one) == "object");
+    fails += ok("a key is a secret", is_secret(child_schema(one, "apiKey"))
+                                     && !is_secret(child_schema(one, "baseUrl")));
+    fails += ok("an unknown key has no schema", is_null(child_schema(one, "nope")));
+    return fails;
+}

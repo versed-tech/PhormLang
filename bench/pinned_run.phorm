@@ -1,0 +1,48 @@
+// pinned_run.phorm -- run one command with this machine's CPU to itself (the local-CPU lock's
+// pinned slot: tools/cpu_lock.ps1 on Windows, tools/cpu_lock.sh elsewhere) and the clock pinned
+// (pipeline.powercfg_pin), then restore both. For measurement drivers that are not Phorm
+// programs: everything the command starts is part of the run and nests under its lock.
+//
+//   phorm -O2 bench/pinned_run.phorm [--cpus HEX] <exe> [args...]
+//
+// --cpus HEX runs the command on those CPUs only (a mask, as ab.phorm's --affinity) and pins
+// their clock: on Windows the power scheme caps the whole machine either way; elsewhere the
+// cap is per CPU (tools/phorm_cpu_cap.sh), so without --cpus the clock is left uncapped and
+// the run says so through pipeline's turbo report.
+//
+// From the repo root, with bench/ on PHORM_MODULES_PATH. The command's output passes through;
+// the exit code is the command's.
+import std;
+import process;
+import pipeline;
+
+function main(int argc, char** argv) -> int {
+    int first = 1;
+    u64 cpus = 0;
+    if (argc > 2 && string(argv[1]) == "--cpus") {
+        cpus = parse_hex_u64(argv[2]);
+        if (cpus == 0) {
+            print(`pinned_run: --cpus wants a non-zero hex CPU mask, got '{string(argv[2])}'`);
+            return 2;
+        }
+        first = 3;
+    }
+    if (argc <= first) {
+        print("usage: phorm -O2 bench/pinned_run.phorm [--cpus HEX] <exe> [args...]");
+        return 2;
+    }
+    string[] cmd;
+    for first..argc : i { push(cmd, string(argv[i])); }
+    const string token = powercfg_pin(cpus);
+    RunOpts o = RunOpts();
+    o.stdout_mode = Stdio::Inherit;
+    o.stderr_mode = Stdio::Inherit;
+    o.affinity_mask = cpus;
+    ProcResult<ProcessResult> r = run(&cmd, o);
+    powercfg_restore(token);
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        print(`pinned_run: could not start {cmd[0]}: {r.error}`);
+        return 1;
+    }
+    return r.ok.exit_code;
+}

@@ -1,0 +1,172 @@
+// Monte Carlo Pi Estimation — Actor vs Parallel Comparison
+//
+// Two approaches to the same problem:
+// 1. Actor fan-out/fan-in: N worker actors send results to a collector
+// 2. parallel(): thread pool with disjoint buffer writes
+//
+// Run:  PHORM_JIT=1 PHORM_WORKERS=4 phorm scripts/monte_carlo_pi.phorm
+// Args: [samples] [workers]  (default: 10000000, 4)
+
+import std;
+import rng;
+import thread;
+
+
+// ============================================================================
+// Actor-based approach
+// ============================================================================
+
+int g_actor_hits = 0;
+
+actor collector(int num_workers) receives int {
+    int total_hits = 0;
+    int received = 0;
+    while (received < num_workers) {
+        total_hits += receive();
+        ++received;
+    }
+    g_actor_hits = total_hits;
+}
+
+actor worker(int samples, int seed, actor<collector>* dest) {
+    Rng r = u64(seed);
+    int hits = 0;
+    int i = 0;
+    while (i < samples) {
+        double x = next_double(&r);
+        double y = next_double(&r);
+        if (x * x + y * y <= 1.0) {
+            ++hits;
+        }
+        ++i;
+    }
+    send(dest, hits);
+}
+
+function run_actors(int total_samples, int num_workers) -> double {
+    int per_worker = total_samples / num_workers;
+    g_actor_hits = 0;
+
+    actor<collector>* c = spawn(collector, num_workers);
+
+    int i = 0;
+    while (i < num_workers) {
+        spawn(worker, per_worker, i * 1000003 + 1, c);
+        ++i;
+    }
+
+    while (alive(c)) { sleep_ms(1); }
+
+    return 4.0 * double(g_actor_hits) / double(total_samples);
+}
+
+// ============================================================================
+// Parallel-based approach
+// ============================================================================
+
+function run_parallel(int total_samples, int num_workers) -> double {
+    int per_worker = total_samples / num_workers;
+    int<16> hits;  // One slot per worker (max 16 workers)
+
+    // Zero the buffer
+    int i = 0;
+    while (i < num_workers) {
+        hits[i] = 0;
+        ++i;
+    }
+
+    int* hits_ptr = &hits[0];
+    int pw = per_worker;
+
+    parallel(num_workers, closure(i64 wi) -> void {
+        int worker_id = int(wi);
+        Rng r = u64(worker_id * 1000003 + 1);
+        int h = 0;
+        int j = 0;
+        while (j < pw) {
+            double x = next_double(&r);
+            double y = next_double(&r);
+            if (x * x + y * y <= 1.0) {
+                ++h;
+            }
+            ++j;
+        }
+        *(hits_ptr +@ worker_id) = h;
+    });
+
+    int total_hits = 0;
+    i = 0;
+    while (i < num_workers) {
+        total_hits += hits[i];
+        ++i;
+    }
+
+    return 4.0 * double(total_hits) / double(total_samples);
+}
+
+// ============================================================================
+// Main — run both and compare
+// ============================================================================
+
+function main(int argc, char** argv) -> int {
+    string[] args;
+    for (int i = 0; i < argc; ++i) { push(args, string(argv[i])); }
+    int total_samples = 10000000;
+    int num_workers = 4;
+
+    if (len(args) > 1) {
+        int s = 0;
+        string arg = args[1];
+        size_t ci = 0;
+        while (ci < len(arg)) {
+            char c = charAt(arg, ci);
+            if (c >= '0' && c <= '9') {
+                s = s * 10 + int(c) - int('0');
+            }
+            ++ci;
+        }
+        if (s > 0) { total_samples = s; }
+    }
+    if (len(args) > 2) {
+        int w = 0;
+        string arg = args[2];
+        size_t ci = 0;
+        while (ci < len(arg)) {
+            char c = charAt(arg, ci);
+            if (c >= '0' && c <= '9') {
+                w = w * 10 + int(c) - int('0');
+            }
+            ++ci;
+        }
+        if (w > 0) { num_workers = w; }
+    }
+
+    print(`Monte Carlo Pi — {total_samples} samples, {num_workers} workers`);
+    print("");
+
+    // Actor approach
+    size_t t1 = timer_start();
+    double pi_actors = run_actors(total_samples, num_workers);
+    double ms_actors = timer_elapsed_ms(t1);
+    print(`Actors:   pi = {pi_actors}, time = {ms_actors} ms`);
+
+    // Parallel approach
+    size_t t2 = timer_start();
+    double pi_parallel = run_parallel(total_samples, num_workers);
+    double ms_parallel = timer_elapsed_ms(t2);
+    print(`Parallel: pi = {pi_parallel}, time = {ms_parallel} ms`);
+
+    // Comparison
+    print("");
+    if (ms_actors > 0.0 && ms_parallel > 0.0) {
+        if (ms_actors < ms_parallel) {
+            double ratio = ms_parallel / ms_actors;
+            print(`Actors is {ratio}x faster`);
+        } else {
+            double ratio = ms_actors / ms_parallel;
+            print(`Parallel is {ratio}x faster`);
+        }
+    }
+
+    return 0;
+}

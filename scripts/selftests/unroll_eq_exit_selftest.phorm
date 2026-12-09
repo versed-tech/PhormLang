@@ -1,0 +1,173 @@
+// Self-test: loops whose latch leaves on `iv' == c` with a power-of-two step, unrolled gcc's
+// way (eq_exit_unroll.h): a prologue of ((init - c) >> log2|s|) mod U iterations, then U
+// copies of which only the last keeps `iv' == c`. The count is exact only when the step
+// divides init - c; otherwise that exit never fires and the count only picks where the
+// copies start, so every shape here is driven through both cases, through every residue
+// mod 8, and from starts that leave through another exit before the counted one could fire.
+// Each answer is checked against a reference written as an ordered loop the pass leaves
+// alone. The counted test is written last, returning, so it lands in the latch.
+import string;
+import testkit;
+
+// x == 1 leaves odd, x - 2 == 0 leaves even: is_even after TRE.
+function even_loop(int n) -> int {
+    if (n == 0) { return 1; }
+    int x = n;
+    while (true) {
+        if (x == 1) { return 0; }
+        x = x - 2;
+        if (x == 0) { return 1; }
+    }
+    return -1;
+}
+
+// A third exit below `lo`: a negative start never reaches 0 or 1 before it.
+function even_floor(int n, int lo) -> int {
+    if (n == 0) { return 1; }
+    int x = n;
+    while (true) {
+        if (x == 1) { return 0; }
+        if (x < lo) { return 7; }
+        x = x - 2;
+        if (x == 0) { return 1; }
+    }
+    return -1;
+}
+
+// An accumulator read on both exits, step 4: only starts divisible by 4 reach 0.
+function sum_down4(int n) -> int {
+    int s = 0;
+    int x = n;
+    if (x == 0) { return 0; }
+    while (true) {
+        s = s + x * 3;
+        if (x < -64) { return s * 1000 + 9; }
+        x = x - 4;
+        if (x == 0) { return s; }
+    }
+    return -1;
+}
+
+// Upward by 4 to a constant.
+function up_to(int n) -> int {
+    int s = 0;
+    int x = n;
+    if (x == 64) { return 0; }
+    while (true) {
+        s = s + 1;
+        if (x > 1000) { return -s; }
+        x = x + 4;
+        if (x == 64) { return s; }
+    }
+    return -1;
+}
+
+// Unit step: the count is always exact.
+function count_down1(int n) -> int {
+    int s = 0;
+    int k = n;
+    if (k == 0) { return 0; }
+    while (true) {
+        s = s + k;
+        if (k < -50) { return -1; }
+        k = k - 1;
+        if (k == 0) { return s; }
+    }
+    return -2;
+}
+
+function wide_down(i64 n) -> i64 {
+    i64 s = 0;
+    i64 x = n;
+    if (x == i64(0)) { return 0; }
+    while (true) {
+        s = s + x;
+        if (x < i64(-40)) { return i64(-7); }
+        x = x - i64(2);
+        if (x == i64(0)) { return s; }
+    }
+    return i64(-1);
+}
+
+// References: ordered loops (a counted latch) the equality-exit pass does not take.
+function ref_even_floor(int n, int lo) -> int {
+    if (n == 0) { return 1; }
+    int x = n;
+    for (int k = 0; k < 100000; ++k) {
+        if (x == 1) { return 0; }
+        if (x < lo) { return 7; }
+        x = x - 2;
+        if (x == 0) { return 1; }
+    }
+    return -1;
+}
+
+function ref_sum_down4(int n) -> int {
+    int s = 0;
+    int x = n;
+    if (x == 0) { return 0; }
+    for (int k = 0; k < 100000; ++k) {
+        s = s + x * 3;
+        if (x < -64) { return s * 1000 + 9; }
+        x = x - 4;
+        if (x == 0) { return s; }
+    }
+    return -1;
+}
+
+function ref_up_to(int n) -> int {
+    int s = 0;
+    int x = n;
+    if (x == 64) { return 0; }
+    for (int k = 0; k < 100000; ++k) {
+        s = s + 1;
+        if (x > 1000) { return -s; }
+        x = x + 4;
+        if (x == 64) { return s; }
+    }
+    return -1;
+}
+
+function ref_count_down1(int n) -> int {
+    int s = 0;
+    int k = n;
+    if (k == 0) { return 0; }
+    for (int g = 0; g < 100000; ++g) {
+        s = s + k;
+        if (k < -50) { return -1; }
+        k = k - 1;
+        if (k == 0) { return s; }
+    }
+    return -2;
+}
+
+function ref_wide_down(i64 n) -> i64 {
+    i64 s = 0;
+    i64 x = n;
+    if (x == i64(0)) { return 0; }
+    for (int g = 0; g < 100000; ++g) {
+        s = s + x;
+        if (x < i64(-40)) { return i64(-7); }
+        x = x - i64(2);
+        if (x == i64(0)) { return s; }
+    }
+    return i64(-1);
+}
+
+function main() -> int {
+    int fails = 0;
+    // The shapes with a second, ordered exit first: a wrong count makes them answer wrong.
+    // even_loop has no other exit, so a wrong count spins it through the whole type.
+    for (int n = -40; n < 120; ++n) {
+        fails += eq_u64(`even_floor({n})`, even_floor(n, -20), ref_even_floor(n, -20));
+        fails += eq_u64(`sum_down4({n})`, i64(sum_down4(n)), i64(ref_sum_down4(n)));
+        fails += eq_u64(`up_to({n})`, i64(up_to(n)), i64(ref_up_to(n)));
+        fails += eq_u64(`count_down1({n})`, i64(count_down1(n)), i64(ref_count_down1(n)));
+        fails += eq_u64(`wide_down({n})`, wide_down(n), ref_wide_down(n));
+    }
+    if (fails != 0) { return fails; }
+    for (int n = 0; n < 200; ++n) {
+        fails += eq_u64(`even_loop({n})`, even_loop(n), u64(n % 2 == 0 ? 1 : 0));
+    }
+    return fails;
+}

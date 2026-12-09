@@ -1,0 +1,557 @@
+// umap.phorm — Robin Hood hash map
+
+import array;
+import hash;    // `hash` for the key + `hash_nonzero` for the empty-bucket marker
+import memory;  // `swap<T>` used by `_um_grow` to take ownership of the old bucket buffer
+import pair;    // Pair<K,V> — the map-literal sigil `{...}` lowers to a buffer of Pairs
+
+// =============================================================================
+// umap<K,V> — Robin Hood Hash Map
+// Open addressing with Robin Hood hashing, backward-shift deletion.
+// Uses Array<UMapBucket<K,V>> for storage — Array handles all memory.
+// =============================================================================
+
+export struct<K,V> UMapBucket {
+    size_t hash;
+    K key;
+    V value;
+};
+
+export struct<K,V> umap {
+    Array<UMapBucket<K,V>> buckets;
+    size_t count;
+};
+
+// Default constructor: init empty map
+function<K,V> umap() -> umap<K,V> {
+    #assert(hasTrait<K>("HASHABLE"), "umap key type must be hashable");
+    umap<K,V> result;
+    return result;
+}
+
+// Copy constructor: deep-copy from source.
+// Preserves exact bucket layout via memcpy (hash probing depends on
+// slot positions), then deep-copies managed K/V fields so the copy
+// owns independent heap data.
+function<K,V> umap(const umap<K,V>* src) -> umap<K,V> {
+    #assert(hasTrait<K>("HASHABLE"), "umap key type must be hashable");
+    umap<K,V> result;
+    result.count = src.count;
+    size_t sz = len(src.buckets);
+    size_t cap = capacity(src.buckets);
+    if (src.buckets.ptr !=@ null) {
+        size_t elem_size = sizeof<UMapBucket<K,V>>();
+        // A zero-filled block of the same capacity, which Array's own primitives make.
+        reserve(result.buckets, cap);
+        UMapBucket<K,V>* new_ptr = result.buckets.ptr;
+        if (sz > 0) {
+            memcpy(new_ptr, src.buckets.ptr, sz * elem_size);
+            #if (needs_cleanup<K>() || needs_cleanup<V>())
+            for (size_t i = 0; i < sz; ++i) {
+                if ((new_ptr +@ i).hash != 0) {
+                    #if (needs_cleanup<K>())
+                    memset(&(new_ptr +@ i).key, 0, sizeof<K>());
+                    (new_ptr +@ i).key = (src.buckets.ptr +@ i).key;
+                    #endif
+                    #if (needs_cleanup<V>())
+                    memset(&(new_ptr +@ i).value, 0, sizeof<V>());
+                    (new_ptr +@ i).value = (src.buckets.ptr +@ i).value;
+                    #endif
+                }
+            }
+            #endif
+        }
+        _set_size(result.buckets, sz);
+    }
+    return result;
+}
+
+// Converting constructor: lift a buffer of Pairs into a umap. The map-literal
+// sigil `{k:v, …}` (pair.phorm) lowers to `<makePair(k,v), …>`, a buffer of
+// Pair<K2,V2>; this ctor inserts each entry, converting key/value to the
+// declared K/V at the `set()` call boundary (K2→K1, V2→V1 via the normal
+// implicit conversions — numeric widening, char*→string, …). Independent
+// type params (K1,V1 from the constructed umap, K2,V2 from the entry buffer)
+// so heterogeneous-but-convertible entry types are accepted.
+function<K1,V1,K2,V2,size_t N> umap(Pair<K2,V2><N> entries) -> umap<K1,V1> {
+    umap<K1,V1> result;
+    for (size_t i = 0; i < N; ++i) {
+        set(result, entries[i].first, entries[i].second);   // K2->K1, V2->V1 at the call boundary
+    }
+    return result;
+}
+
+// No explicit destructor needed — field-recursive cleanup destroys the Array<UMapBucket<K,V>> field
+
+// --- Constants ---
+export const size_t _UM_MIN_CAP = 16;
+export const size_t _UM_LF_NUM = 3;    // load factor numerator
+export const size_t _UM_LF_DEN = 4;    // load factor denominator (3/4 = 75%)
+
+// --- Internal: compute DIB (distance to initial bucket) ---
+export function _um_dib(size_t idx, size_t h, size_t cap) -> size_t {
+    size_t home = h & (cap - 1);
+    if (idx >= home) { return idx - home; }
+    return cap + idx - home;
+}
+
+// --- Internal: find slot for key (returns index) ---
+// If key found: index of matching bucket (state OCCUPIED).
+// If not found: index of first empty bucket on probe path.
+// Const receiver: this is a pure lookup, and `contains` / `try_get` reach it
+// from a const map. A mutable caller (`set`, `remove`) binds here unchanged,
+// since adding const to an argument is implicit.
+export function<K,V> _um_find(const umap<K,V> m, const K key) -> size_t {
+    size_t cap = len(m.buckets);
+    if (cap == 0) { return 0; }
+    size_t h = hash_nonzero(hash(key));
+    size_t idx = h & (cap - 1);
+    while (true) {
+        size_t bh = (m.buckets.ptr +@ idx).hash;
+        if (bh == 0) { return idx; }
+        if (bh == h && (m.buckets.ptr +@ idx).key == key) { return idx; }
+        idx = (idx + 1) & (cap - 1);
+    }
+    return idx;
+}
+
+// --- Internal: Robin Hood insert (assumes capacity available) ---
+// Insert an entry by RELOCATING it, never copying it.
+//
+// `key` / `value` are IN-OUT: this takes ownership of what they point at and
+// leaves them ZEROED. Callers must pass storage they own and are done with --
+// `set`'s own by-value parameters, or a bucket in a table being torn down. A
+// zeroed managed value destructs to nothing (a zeroed `string` has info == 0 and
+// a null heap pointer, and its destructor guards on that), so the caller's
+// ordinary teardown stays correct with nothing to track.
+//
+// WHY RELOCATION. Taking K and V BY VALUE and copying again into the carry
+// locals would cost every rehashed entry two copy-constructions and two
+// destructions -- for a heap string two mallocs, two length-proportional memcpys
+// and two frees, spent relocating data that `_um_grow` discards microseconds
+// later. Growth rehashes EVERY entry at EVERY doubling: built that way, a
+// 50k-entry map ran 925,449 allocations (18 per insert) against 101,653 (2 per
+// insert) for a pre-sized one, 24x slower on insert once keys passed the 14-char
+// SSO boundary.
+//
+// `swap` is exactly the right primitive and not merely a convenient one: Robin
+// Hood displacement IS a swap -- the carried entry and the slot exchange places,
+// and neither is duplicated. A byte swap rebinds a pointer and moves a value with
+// the same instruction, so no is_pointer<K> / <V> branch (`=@` vs `=`) is needed.
+//
+// One consequence worth knowing: `swap` asserts `is_relocatable<T>()`, so a
+// PINNED key or value type is rejected at compile time -- a rehash relocates
+// every entry regardless, so a pinned type could never be safe here.
+// Relocate `src` into `dst`: move the bytes, then zero the source so its owner's
+// teardown is a no-op.
+//
+// Cheaper than `swap` -- one copy plus one zero, against a three-way copy -- and
+// valid wherever the destination is already EMPTY, which covers the carry-in at
+// entry and the empty-slot placement. That is every insert that does not
+// displace, i.e. the common case. `swap` stays for displacement, which genuinely
+// exchanges two live entries.
+//
+// Both memcpy and memset take a sizeof<T>() constant, so IRGen folds them to
+// inline MEM_COPY / MEM_ZERO rather than calls.
+export function<T> _um_move(T* dst, T* src) -> void {
+    memcpy(u8*(dst), u8*(src), sizeof<T>());
+    memset(u8*(src), 0, sizeof<T>());
+}
+
+export function<K,V> _um_insert_entry(umap<K,V> m, size_t h, K* key, V* value) -> void {
+    size_t cap = len(m.buckets);
+    size_t idx = h & (cap - 1);
+    size_t cur_dib = 0;
+    // The entry being carried. Zero-initialized, then filled by relocation from
+    // the caller's storage -- no copy construction anywhere in this function.
+    size_t cur_h = h;
+    K cur_k;
+    V cur_v;
+    _um_move(&cur_k, key);
+    _um_move(&cur_v, value);
+    while (true) {
+        UMapBucket<K,V>* slot = m.buckets.ptr +@ idx;
+        if (slot.hash == 0) {
+            // Empty slot -- relocate the carried entry in. `cur_k`/`cur_v` come
+            // back holding the slot's old (zeroed) contents, so their teardown
+            // at scope exit is a no-op.
+            slot.hash = cur_h;
+            _um_move(&slot.key, &cur_k);
+            _um_move(&slot.value, &cur_v);
+            m.count = m.count + 1;
+            return;
+        }
+        // Existing entry with this key -- relocate the new value in. The OLD
+        // value lands in `cur_v` and is destroyed at scope exit, which is
+        // exactly who should destroy it.
+        if (slot.hash == cur_h && slot.key == cur_k) {
+            swap(&slot.value, &cur_v);
+            return;
+        }
+        // Robin Hood: a richer entry gives up its slot to a poorer one, and the
+        // two exchange places. A swap, expressed as one.
+        size_t slot_dib = _um_dib(idx, slot.hash, cap);
+        if (cur_dib > slot_dib) {
+            size_t tmp_h = slot.hash;
+            slot.hash = cur_h;
+            cur_h = tmp_h;
+            swap(&slot.key, &cur_k);
+            swap(&slot.value, &cur_v);
+            cur_dib = slot_dib;
+        }
+        idx = (idx + 1) & (cap - 1);
+        ++cur_dib;
+    }
+}
+
+// --- Internal: grow and rehash ---
+export function<K,V> _um_grow(umap<K,V> m) -> void {
+    size_t new_cap = len(m.buckets) * 2;
+    if (new_cap < _UM_MIN_CAP) { new_cap = _UM_MIN_CAP; }
+    _um_rehash(m, new_cap);
+}
+
+// Rehash into `new_cap` buckets (a power of two).
+export function<K,V> _um_rehash(umap<K,V> m, size_t new_cap) -> void {
+    // Pull the old bucket array out into a local. `m.buckets` ends up
+    // empty (null ptr) ready to be re-resized; `old` owns the old K/V
+    // allocations. When `old` falls out of scope at function exit,
+    // drop-elaboration runs Array<UMapBucket>'s destructor, which
+    // iterates and destroys each bucket's K and V if managed, then
+    // frees the bucket-block heap. This means we don't have to track
+    // ownership transfer manually. Freeing the block directly instead
+    // would leak every managed K/V the old table still owned.
+    Array<UMapBucket<K,V>> old;
+    swap(&m.buckets, &old);
+    const size_t old_cap = len(old);
+    m.count = 0;
+    resize(m.buckets, new_cap);
+
+    // Rehash occupied entries from `old` into the resized table.
+    size_t i = 0;
+    while (i < old_cap) {
+        size_t bh = (old.ptr +@ i).hash;
+        if (bh != 0) {
+            // Relocates out of `old`, leaving those buckets zeroed -- so the
+            // teardown below has nothing left to destroy, which is the point.
+            _um_insert_entry(m, bh, &(old.ptr +@ i).key, &(old.ptr +@ i).value);
+        }
+        ++i;
+    }
+    // `old` goes out of scope here — DE runs the destructor chain.
+}
+
+// --- Public API ---
+
+// Value-returning readers take a CONST receiver in their single definition: a
+// mutable `umap` binds here too (adding const to an argument is implicit), so a
+// const map is readable without a second overload. Only a reader handing back a
+// pointer INTO the map -- `get` -- would need the const/mutable pair.
+export function<K,V> len(const umap<K,V> m) -> size_t {
+    return m.count;
+}
+
+export function<K,V> empty(const umap<K,V> m) -> bool {
+    return m.count == 0;
+}
+
+export function<K,V> contains(const umap<K,V> m, const K key) -> bool {
+    size_t cap = len(m.buckets);
+    if (cap == 0) { return false; }
+    size_t idx = _um_find(m, key);
+    return (m.buckets.ptr +@ idx).hash != 0;
+}
+
+// STL-like: if key doesn't exist, insert a default-constructed value
+// and return a pointer to it. Auto-deref makes `get(m, k)` read as V.
+// For query-only access (avoiding insertion), use try_get() or contains().
+export function<K,V> get(umap<K,V> m, const K key) -> V* {
+    size_t idx;
+    if (len(m.buckets) == 0) {
+        V default_val;
+        set(m, key, default_val);
+        idx = _um_find(m, key);
+    } else {
+        idx = _um_find(m, key);
+        if ((m.buckets.ptr +@ idx).hash == 0) {
+            V default_val;
+            set(m, key, default_val);
+            idx = _um_find(m, key);
+        }
+    }
+    return &(m.buckets.ptr +@ idx).value;
+}
+
+export function<K,V> try_get(const umap<K,V> m, const K key, V* out) -> bool {
+    size_t cap = len(m.buckets);
+    if (cap == 0) { return false; }
+    size_t idx = _um_find(m, key);
+    if ((m.buckets.ptr +@ idx).hash != 0) {
+        // Pointer V: rebind *out via =@ (don't auto-deref through it).
+        #if (is_pointer<V>())
+            *out =@ (m.buckets.ptr +@ idx).value;
+        #else
+            *out = (m.buckets.ptr +@ idx).value;
+        #endif
+        return true;
+    }
+    return false;
+}
+
+// The value under `key`, read in place: null when the key is absent, and nothing inserted.
+// For a large V (a nested JSON object) this is the lookup that does not copy it, as try_get does.
+export function<K,V> lookup(const umap<K,V> m, const K key) -> const V* {
+    if (len(m.buckets) == 0) { return null; }
+    size_t idx = _um_find(m, key);
+    if ((m.buckets.ptr +@ idx).hash == 0) { return null; }
+    return &(m.buckets.ptr +@ idx).value;
+}
+
+// Room for one more entry: grown when it would pass the load factor (count * 4 >= capacity * 3).
+function<K,V> _um_room_for_one(umap<K,V> m) -> void {
+    size_t cap = len(m.buckets);
+    if (cap == 0 || m.count * _UM_LF_DEN >= cap * _UM_LF_NUM) {
+        _um_grow(m);
+    }
+}
+
+export function<K,V> set(umap<K,V> m, const K key, const V value) -> size_t {
+    _um_room_for_one(m);
+    size_t h = hash_nonzero(hash(key));
+    // The map must OWN what it stores, so it copies here -- once.
+    //
+    // Do not be tempted to relocate out of `key` / `value` directly on the
+    // grounds that they are by-value parameters: a by-value struct parameter
+    // can ALIAS the caller's storage rather than being a private copy, so `&key`
+    // is the caller's object. Relocating out of it would empty the caller's
+    // string and leave the map holding a key it had stolen.
+    K owned_k = key;
+    V owned_v = value;
+    _um_insert_entry(m, h, &owned_k, &owned_v);
+    return m.count;
+}
+
+// `key` and `value` handed over (`set(m, move(k), move(v))`): relocated into the table, nothing
+// copied. An rvalue's storage is the map's to take, which a by-value parameter's is not (above).
+export function<K,V> set(umap<K,V> m, K&& key, V&& value) -> size_t {
+    _um_room_for_one(m);
+    size_t h = hash_nonzero(hash(key));
+    _um_insert_entry(m, h, &key, &value);
+    return m.count;
+}
+
+export function<K,V> remove(umap<K,V> m, const K key) -> bool {
+    size_t cap = len(m.buckets);
+    if (cap == 0) { return false; }
+    size_t idx = _um_find(m, key);
+    if ((m.buckets.ptr +@ idx).hash == 0) { return false; }
+    // Backward-shift deletion.
+    //
+    // A VACATED SLOT MUST BE DESTROYED AND ZEROED, NOT MERELY MARKED EMPTY. Zeroing the hash
+    // alone would leave the slot's key and value LIVE behind a `hash == 0` marker, and two
+    // readers treat that marker as "nothing here to own":
+    //
+    //   * the copy constructor's managed-field fix-up runs only `if (hash != 0)`, so such a
+    //     slot would keep the memcpy'd pointer and be owned by BOTH maps -- a double free on
+    //     the second teardown;
+    //   * `_um_insert_entry` relocates into an empty slot with `_um_move`, which memcpys over
+    //     the old bytes without destroying them -- a leak of whatever the slot still held.
+    destroy_and_clear_range(&(m.buckets.ptr +@ idx).key, 1);
+    destroy_and_clear_range(&(m.buckets.ptr +@ idx).value, 1);
+    (m.buckets.ptr +@ idx).hash = 0;
+    m.count = m.count - 1;
+    // Shift subsequent entries backward
+    size_t next = (idx + 1) & (cap - 1);
+    while (true) {
+        UMapBucket<K,V>* slot = m.buckets.ptr +@ next;
+        if (slot.hash == 0) { break; }
+        size_t d = _um_dib(next, slot.hash, cap);
+        if (d == 0) { break; }
+        // RELOCATE the entry back, do not copy it. The destination is always already zeroed
+        // -- it is the hole, either the slot cleared above or the one this loop relocated out
+        // of on its previous turn -- and `_um_move` leaves the SOURCE zeroed, so no slot is
+        // ever owned twice and none is left owning anything after its hash is cleared.
+        //
+        // Moving the bytes rebinds a pointer and moves a value with one instruction, so no
+        // `is_pointer<K>` / `is_pointer<V>` branch (`=@` vs `=`) is needed.
+        UMapBucket<K,V>* prev = m.buckets.ptr +@ idx;
+        prev.hash = slot.hash;
+        _um_move(&prev.key, &slot.key);
+        _um_move(&prev.value, &slot.value);
+        slot.hash = 0;
+        idx = next;
+        next = (next + 1) & (cap - 1);
+    }
+    return true;
+}
+
+export function<K,V> clear(umap<K,V> m) -> size_t {
+    size_t old_count = m.count;
+    size_t cap = len(m.buckets);
+    size_t i = 0;
+    while (i < cap) {
+        // Same contract as `remove`: destroy and ZERO an occupied slot rather than only
+        // marking it empty. Clearing the hash alone would leave every value live behind a
+        // `hash == 0` marker, so a copy of a cleared map would share its buffers (double free)
+        // and a re-insert would relocate over them (leak). Destruction alone would still look
+        // correct, because the Array destructor walks every slot regardless of hash.
+        if ((m.buckets.ptr +@ i).hash != 0) {
+            destroy_and_clear_range(&(m.buckets.ptr +@ i).key, 1);
+            destroy_and_clear_range(&(m.buckets.ptr +@ i).value, 1);
+            (m.buckets.ptr +@ i).hash = 0;
+        }
+        ++i;
+    }
+    m.count = 0;
+    return old_count;
+}
+
+export function<K,V> reserve(umap<K,V> m, size_t new_cap) -> size_t {
+    if (new_cap <= len(m.buckets)) { return len(m.buckets); }
+    // Round up to power of 2
+    size_t cap = _UM_MIN_CAP;
+    while (cap < new_cap) { cap *= 2; }
+    _um_rehash(m, cap);
+    return len(m.buckets);
+}
+
+export function<K,V> keys(const umap<K,V> m) -> Array<K> {
+    Array<K> result;
+    reserve(result, m.count);
+    size_t cap = len(m.buckets);
+    size_t i = 0;
+    while (i < cap) {
+        if ((m.buckets.ptr +@ i).hash != 0) {
+            push(result, (m.buckets.ptr +@ i).key);
+        }
+        ++i;
+    }
+    return result;
+}
+
+export function<K,V> values(const umap<K,V> m) -> Array<V> {
+    Array<V> result;
+    reserve(result, m.count);
+    size_t cap = len(m.buckets);
+    size_t i = 0;
+    while (i < cap) {
+        if ((m.buckets.ptr +@ i).hash != 0) {
+            push(result, (m.buckets.ptr +@ i).value);
+        }
+        ++i;
+    }
+    return result;
+}
+
+export operator<K,V> [] (umap<K,V> m, const K key) -> V* {
+    // Ensure capacity (grow if load factor exceeded — 75%)
+    size_t cap = len(m.buckets);
+    if (cap == 0 || m.count * _UM_LF_DEN >= cap * _UM_LF_NUM) {
+        _um_grow(m);
+    }
+    // Check if key exists
+    size_t idx = _um_find(m, key);
+    if ((m.buckets.ptr +@ idx).hash == 0) {
+        // Key not found — insert with zero-init value via Robin Hood
+        size_t h = hash_nonzero(hash(key));
+        V val;
+        // An explicit copy, unlike `set` which relocates out of its own
+        // parameter: the map must own a key, and `key` is still needed for the
+        // re-find below, so this path genuinely has to duplicate it.
+        K owned = key;
+        _um_insert_entry(m, h, &owned, &val);
+        // Re-find after insert (Robin Hood may have displaced entries)
+        idx = _um_find(m, key);
+    }
+    return &(m.buckets.ptr +@ idx).value;
+}
+
+export struct<K,V> UMapIter {
+    UMapBucket<K,V>* cur;
+    UMapBucket<K,V>* sentinel;
+};
+
+// POINTER RECEIVERS. A `UMapIter<K,V>` is two pointers, so 16 bytes, and needs no
+// cleanup -- exactly the case `passByPointer` sends BY VALUE through a private
+// stack slot, memcpying it at every call. Inlining does NOT remove that copy:
+// measured on `span<T>`, the identical 16-byte shape, the traverse loop carried
+// one `mem_copy ... 16 bytes` per element and went to zero with pointer
+// receivers, worth 1.66x on that row.
+//
+// A cleanup type would already be borrowed, and 8 bytes or less would travel in a
+// register, so this applies to 16-byte-and-cleanup-free and nothing else. `const`
+// so a temporary still binds (`it != end(m)`), and auto-ref leaves every call site
+// unchanged.
+export operator<K,V> ==(const UMapIter<K,V>* a, const UMapIter<K,V>* b) -> bool {
+    return a.cur ==@ b.cur;
+}
+
+export operator<K,V> !=(const UMapIter<K,V>* a, const UMapIter<K,V>* b) -> bool {
+    return a.cur !=@ b.cur;
+}
+
+// The first occupied bucket at or after `p`, or `e`: the one walk both iterators take,
+// generic over the bucket pointer (`const` for the const iterator).
+function<P> _um_occupied(P p, P e) -> P {
+    auto q = p;
+    while (q !=@ e && q.hash == 0) { ++@q; }
+    return q;
+}
+
+export function<K,V> begin(umap<K,V> m) -> UMapIter<K,V> {
+    UMapBucket<K,V>* e = end(m.buckets);
+    return UMapIter<K,V>{_um_occupied(begin(m.buckets), e), e};
+}
+
+export function<K,V> end(umap<K,V> m) -> UMapIter<K,V> {
+    UMapBucket<K,V>* e = end(m.buckets);
+    return UMapIter<K,V>{e, e};
+}
+
+export function<K,V> advance(UMapIter<K,V>* it) -> void {
+    it.cur =@ _um_occupied(it.cur +@ 1, it.sentinel);
+}
+
+// Both take a const receiver, as C++'s `const iterator&` dereferences to a writable
+// element: an iterator's own const does not reach the bucket it points at.
+//
+// The KEY is handed out by pointer, as C++'s `pair<const K, V>&` and Rust's `(&K, &V)` hand it
+// out: `for m : k, v` binds `k` to the map's own key, so a string key is not copied (and
+// allocated past its inline length) on every iteration. `const`, because changing a key in
+// place would break its bucket.
+export function<K,V> key(const UMapIter<K,V>* it) -> const K* { return &it.cur.key; }
+export function<K,V> value(const UMapIter<K,V>* it) -> V* { return &it.cur.value; }
+
+// What a CONST map iterates with -- C++'s const_iterator: the same walk over `const`
+// buckets, so `value` can only hand back `const V*`. `for m : k, v` over a `const umap`
+// resolves `begin` to the const overload below and gets this.
+export struct<K,V> UMapConstIter {
+    const UMapBucket<K,V>* cur;
+    const UMapBucket<K,V>* sentinel;
+};
+
+export operator<K,V> ==(const UMapConstIter<K,V>* a, const UMapConstIter<K,V>* b) -> bool {
+    return a.cur ==@ b.cur;
+}
+
+export operator<K,V> !=(const UMapConstIter<K,V>* a, const UMapConstIter<K,V>* b) -> bool {
+    return a.cur !=@ b.cur;
+}
+
+export function<K,V> begin(const umap<K,V> m) -> UMapConstIter<K,V> {
+    const UMapBucket<K,V>* e = end(m.buckets);
+    return UMapConstIter<K,V>{_um_occupied(begin(m.buckets), e), e};
+}
+
+export function<K,V> end(const umap<K,V> m) -> UMapConstIter<K,V> {
+    const UMapBucket<K,V>* e = end(m.buckets);
+    return UMapConstIter<K,V>{e, e};
+}
+
+export function<K,V> advance(UMapConstIter<K,V>* it) -> void {
+    it.cur =@ _um_occupied(it.cur +@ 1, it.sentinel);
+}
+
+export function<K,V> key(const UMapConstIter<K,V>* it) -> const K* { return &it.cur.key; }
+export function<K,V> value(const UMapConstIter<K,V>* it) -> const V* { return &it.cur.value; }
+

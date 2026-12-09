@@ -1,0 +1,36 @@
+// Fixture B for module_type_names_selftest. A DIFFERENT payload enum also named `Shape`
+// (three variants, other payload types), used the same way as shapemod_a's.
+import std;
+
+export enum Shape { dot, line(i64), box(int) };
+
+using Handle = string;
+
+export function sb_handle() -> int {
+    Handle h = "abcde";
+    return int(len(h));                             // 5
+}
+
+export function sb_lambda() -> int {
+    auto side = lambda(Shape s) -> int { int v; if (try_get(s.box, &v)) { return v; } return 0; };
+    return side(Shape::box(11));                    // 11
+}
+
+export function sb_probe() -> int {
+    Shape s = Shape::box(5);
+    int r = 0;
+    int v;
+    if (try_get(s.box, &v)) { r += v; }             // 5
+    i64 w;
+    if (try_get(s.line, &w)) { r += 1000; }
+    Shape<3> arr;
+    arr[0] = Shape::dot();
+    arr[1] = Shape::line(i64(8));
+    arr[2] = Shape::box(20);
+    Shape* p = &arr[0];
+    Shape* q = p +@ 2;
+    if (q !=@ p) { r += 10; }                       // 15
+    Shape t = *q;
+    if (try_get(t.box, &v)) { r += v; }             // 35
+    return r;
+}

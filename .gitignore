@@ -1,0 +1,96 @@
+# Bench results database (bench/*.phorm --db). Machine-specific timings that
+# grow with every run: the numbers belong to the box that produced them, not to
+# the repository.
+*.db
+*.db-shm
+*.db-wal
+
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Build outputs
+Debug/
+Release/
+x64/
+x86/
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.exp
+*.iobj
+*.ipdb
+*.log
+*.tlog
+
+# Debug traces: the directory is tracked (trace/.gitignore) so every checkout and
+# worktree has it; everything written into it is ignored there.
+
+# Scratch / debug repro scripts
+scripts/repro/
+
+# Scratch area, and the UI survey's reference screenshots in particular.
+# ui_visual_polish.md R7 rejects committing third-party screenshot dumps, and
+# the survey shots additionally contain whatever happened to be on screen in
+# someone else's application. The plan already tells authors to put them here
+# and calls this directory gitignored; it was not, which made that instruction
+# wrong rather than merely unenforced.
+scratchpad/
+scratchpad_clang/
+
+# The demo's live-edited shader. GENERATED on demand from the source compiled
+# into ui_gl, and then owned by whoever is editing it -- committing it would
+# create the second copy that exposing gl_effects_source() exists to avoid, and
+# the two would drift the first time either changed.
+scripts/shaders/
+
+# Bench corpora fetched/synthesised by bench/fetch_corpora.phorm
+bench/corpora/
+
+# Disassembly listings emitted by bench/disasm.phorm (regenerable)
+bench/disasm/
+
+# Compiled modules (auto-generated from .phorm sources)
+*.pmod
+
+# Project-specific
+*.vcxproj.user
+
+# Isolated stable runtime (own exe + DLLs + private pmod cache)
+_stable/
+
+# Directories
+[Bb]in/
+[Oo]bj/
+
+# Scratch space for on-demand build artifacts (fasmdll rebuild, etc.).
+# The folder itself is tracked (via build/.gitkeep) so `tools/fasmdll/
+# rebuild.bat` has a landing zone on a fresh checkout ; all contents
+# are transient.
+/build/*
+!/build/.gitkeep
+
+# Cargo build output for the Rust-side bench crates (bench/actor_rs,
+# bench/http/rust_servers, tools/regex_strategy_probe). Hundreds of MB of
+# transient artifacts; the sources and Cargo.toml/Cargo.lock are tracked, the
+# build tree is not.
+target/
+
+# Editor/agent workspace state. Per-developer, not per-project.
+.cursor/
+
+# Python bytecode: uvicorn's worker processes import the bench servers by module name.
+__pycache__/
+
+# Personal notes, never committed
+todo.md
+
+# Settings and secrets for scripts (the dotenv module); commit a .env.example instead
+.env
+*.env
+!.env.example
+!*.env.example

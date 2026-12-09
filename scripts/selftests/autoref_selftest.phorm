@@ -1,0 +1,148 @@
+// Self-test: auto-ref (compiler inserts `&` when a fn expects T* but the caller
+// passes an lvalue T). Two cases are in conphorm (test_autoref.cpp): "reject temporary
+// expression" and "reject literal" assert that passing a non-lvalue (a call
+// result / struct literal) to a T* param FAILS TO COMPILE. Everything here is
+// runtime behavior: auto-ref of a struct lvalue, explicit `&` still works,
+// mixed explicit/auto, value-overload preferred over pointer, pointer-only
+// overload, generic T* (single + multi param), no spurious auto-ref on numeric
+// pointer arithmetic, member access as an lvalue, and a struct-with-array field.
+import array;
+import memory;
+import string;
+import result;
+import testkit;
+// For the const-pointer auto-ref case below: `bitset<32>` is a 4-byte MODULE
+// generic whose readers take `const bitset<N>*`, a different path from the local
+// structs (generic instantiation across a module boundary).
+import bitset;
+
+struct Counter { int val; };
+function increment(Counter* c) -> void { c.val = c.val + 1; }
+struct Acc { int sum; };
+function addAcc(Acc* a, int val) -> void { a.sum = a.sum + val; }
+struct ABox { int val; };
+function setBox(ABox* b, int v) -> void { b.val = v; }
+struct Pair { int a; int b; };
+function setA(Pair* p, int v) -> void { p.a = v; }
+function setB(Pair* p, int v) -> void { p.b = v; }
+struct Thing { int x; };
+function getThing(Thing t) -> int { return t.x; }
+function getThing(Thing* t) -> int { return t.x + 100; }
+struct Widget { int w; };
+function modifyW(Widget* w) -> int { w.w = w.w * 2; return w.w; }
+
+// --- auto-ref into a CONST pointer parameter -----------------------------------
+//
+// Two sizes, because only the small one catches it. `compatibility` scores
+// non-const -> const as 1 + base rather than 0, so an exact-match test against a
+// `const T*` parameter that answers "not compatible" lets the argument fall
+// through to PASS BY VALUE. Over 8 bytes that is harmless by accident -- a large
+// value is produced as an address anyway -- while a small type packs into a
+// register and the callee dereferences the struct's contents as a pointer.
+//
+// The bodies must READ THROUGH the pointer in a loop. A trivial body is inlined
+// and a comptime-foldable one never dereferences at all, and either masks it.
+struct CSmall { u32 a; }                       // 4 bytes: packs into a register
+struct CBig   { u64 a; u64 b; u32 c; }         // > 8 bytes: passed by address
+
+function readCSmall(const CSmall* s) -> int { int t = 0; for 0..3 : i { t += int(s.a); } return t; }
+function readCBig(const CBig* b) -> int   { int t = 0; for 0..3 : i { t += int(b.a); } return t; }
+struct GBox { int val; };
+function<T> setVal(T* obj, int v) -> void { obj.val = v; }
+struct Container { int data; };
+function<T> swapC(T* a, T* b) -> void { int tmp = a.data; a.data = b.data; b.data = tmp; }
+struct Inner { int x; };
+struct Outer { Inner inner; };
+function setX(Inner* i, int v) -> void { i.x = v; }
+struct Wrapper { int[] items; };
+function addItem(Wrapper* w, int val) -> void { push(w.items, val); }
+
+// `&x` on a for-each element is a `T**` -- the element is the cursor -- and it auto-derefs
+// to the `T*` parameter. For a T with a user constructor it must not be refused as "cannot
+// bind a temporary": the copy ctor `Named(Named* src)` is reachable from a `Named**`, so
+// the element's own address can be taken for an argument needing conversion.
+struct Named { string id; int size; };
+function Named(char* id, int size) -> Named { Named n; n.id = id; n.size = size; return n; }
+function grow(Named* n) -> int { n.size += 10; return n.size; }
+
+// An unwrap `r()!` is an rvalue of its payload type, so binding it to a `const T*`
+// materialises it like a call result. It is a UNARY node but not an lvalue (only `*`
+// is); taken for one, it dies asking for the address of a `!`.
+struct Bag { int[] v; int n; };
+function Bag(int n) -> Bag { Bag b; b.n = n; push(b.v, n); return b; }
+function bag_r(int n) -> Result<string, Bag> { return Result<string, Bag>::ok(Bag(n)); }
+function weigh(const Bag* b) -> int { return b.n + int(b.v.len()); }
+function weigh_unwrapped(int n) -> Result<string, int> { return Result<string, int>::ok(weigh(bag_r(n)!)); }
+
+function main() -> int {
+    int fails = 0;
+
+    Counter c = Counter{10}; increment(c);
+    fails += eq_i("basic struct pointer param auto-ref", c.val, 11);
+    Acc acc = Acc{0}; addAcc(acc, 10); addAcc(acc, 20); addAcc(acc, 30);
+    fails += eq_i("multiple auto-ref calls", acc.sum, 60);
+    ABox b = ABox{0}; setBox(&b, 42);
+    fails += eq_i("explicit & still works", b.val, 42);
+    Pair p = Pair{0, 0}; setA(p, 10); setB(&p, 20);
+    fails += eq_i("mixed explicit and auto", p.a + p.b, 30);
+
+    Thing t = Thing{5};
+    fails += eq_i("prefers value overload over pointer", getThing(t), 5);
+    Widget wid = Widget{21};
+    fails += eq_i("pointer overload when only pointer exists", modifyW(wid), 42);
+
+    GBox gb = GBox{0}; setVal(gb, 99);
+    fails += eq_i("generic function with T*", gb.val, 99);
+    Container x = Container{10}; Container y = Container{20}; swapC(x, y);
+    fails += eq_i("generic with multiple params", x.data * 100 + y.data, 2010);
+
+    // --- no spurious auto-ref on numeric pointer arithmetic ---
+    u8* np = alloc(32);
+    u8* q = np +@ 16;
+    u8* r = q -@ 8;
+    free(np);
+    fails += ok("no auto-ref for numeric pointer ops", r <@ q);
+    u8* pp = alloc(100);
+    *pp = 65;
+    *(pp +@ 1) = 66;
+    int po = int(*(pp +@ 0)) + int(*(pp +@ 1));
+    free(pp);
+    fails += eq_i("pointer operators unaffected", po, 131);
+
+    // --- member access is an lvalue ---
+    Outer o = Outer{Inner{0}}; setX(o.inner, 99);
+    fails += eq_i("member access is lvalue", o.inner.x, 99);
+
+    // --- struct with array field ---
+    Wrapper w; addItem(w, 10); addItem(w, 20);
+    fails += eq_i("auto-ref struct with array field", int(len(w.items)), 2);
+
+    // --- auto-ref into a const pointer parameter, both sides of 8 bytes ---
+    CSmall cs; cs.a = 7;
+    CBig cb; cb.a = 7;
+    // The explicit form is the control: it never needed auto-ref, so a failure
+    // here would mean something else entirely is broken.
+    fails += eq_i("explicit & into const ptr", readCSmall(&cs), 21);
+    fails += eq_i("auto-ref into const ptr, > 8 bytes", readCBig(cb), 21);
+    // The small one: passed by value, the callee would dereference 7 and crash.
+    fails += eq_i("auto-ref into const ptr, <= 8 bytes", readCSmall(cs), 21);
+
+    // The same shape through a module's generic: a `bitset<32>` is 4 bytes and its
+    // readers take `const bitset<N>*`.
+    bitset<32> bs;
+    add(&bs, 3);
+    add(&bs, 5);
+    fails += eq_i("auto-ref a small module generic into const ptr", int(len(bs)), 2);
+
+    Named[] ns;
+    push(ns, Named("a", 3));
+    push(ns, Named("b", 0));
+    int grown = 0;
+    for ns : n { grown += grow(&n); }
+    fails += eq_i("&element of a for-each over a constructed type", grown, 23);
+    fails += eq_i("...and the writes reach the array", ns[0].size + ns[1].size, 23);
+
+    fails += eq_i("an unwrap auto-refs into a const pointer parameter", weigh_unwrapped(4).ok, 5);
+
+    return fails;
+}

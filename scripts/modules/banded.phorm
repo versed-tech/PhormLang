@@ -1,0 +1,703 @@
+// banded -- the banded and tridiagonal solvers of the numerics library: ?gbmv, ?sbmv; ?gtsv;
+// ?pttrf, ?pttrs, ?ptsv and the batched ?ptsv_batch; ?gbtrf, ?gbtrs, ?gbsv; ?pbtrf, ?pbtrs, ?pbsv.
+//
+// STORAGE, diagonal-major: a band's diagonals each one contiguous run, diagonal
+// d holding A(i, i + d) at index i, the diagonals `ldd` apart (ldd >= n), the highest first.
+// So A(i, j) is at ab[(top - (j - i)) * ldd + i], `top` the highest diagonal stored:
+//   a general band, kl below and ku above:      top = ku, kl + ku + 1 diagonals;
+//   one to factor (?gbtrf, ?gbtrs, ?gbsv):      top = kl + ku, 2 kl + ku + 1 diagonals, the
+//     first kl the fill LU's row swaps make in U (LAPACK's ldab >= 2 kl + ku + 1), A's own
+//     from diagonal ku down, as LAPACK's AB keeps it from row kl + 1;
+//   a symmetric band of kd off-diagonals:       Upper, top = kd (diagonals kd .. 0);
+//                                               Lower, top = 0 (diagonals 0 .. -kd).
+// LAPACK's column-major AB keeps a COLUMN of the band contiguous, a diagonal strided by ldab;
+// here every diagonal is a stride-1 run, which makes the products map loops.
+// The entries outside the matrix (a diagonal's ends) are never read. The right-hand sides are
+// LAPACKE's: an n x nrhs B, column-major (ldb >= n) or row-major (ldb >= nrhs).
+//
+// The solvers are ports of LAPACK's (lapack-netlib/SRC dgtsv, dpttrf, dpttrs / dptts2, dgbtf2,
+// dgbtrs, dpbtf2, dpbtrs, and BLAS dtbsv): the same pivoting, the same tests, the same order of
+// operations, the factorizations unblocked (LAPACK's ?gbtrf and ?pbtrf block only past a band
+// width of 64 or so). Argument order and positions are LAPACKE's, without the band's layout
+// argument (there is one band layout).
+// What a routine reports: ok(0), bad_shape for an argument by its position,
+// singular(i) / not_positive_definite(i) with LAPACK's info > 0, i 1-based. A pivot index in
+// ipiv is 0-based (LAPACK's is 1-based).
+//
+// LAPACK is Copyright (c) 1992-2023 The University of Tennessee and The University of
+// Tennessee Research Foundation; (c) 2000-2023 The University of California Berkeley;
+// (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
+// license in lapack-netlib/LICENSE.
+import result;   // BlasResult
+import string;   // bad_argument's message
+import math;     // sqrt, fabs
+import blas;
+
+// ---- shared pieces --------------------------------------------------------------
+
+// Where A(i, j) is in a band whose highest stored diagonal is `top`.
+#inline function band_at(i64 top, i64 ldd, i64 i, i64 j) -> i64 { return (top - (j - i)) * ldd + i; }
+
+// Positions of n, nrhs and ldb checked together, as LAPACKE's routines do.
+function rhs_args(Layout layout, i64 n, i64 nrhs, i64 ldb, int n_at, int nrhs_at, int ldb_at) -> BlasResult {
+    if (n < 0) { return bad_argument(n_at, "n < 0"); }
+    if (nrhs < 0) { return bad_argument(nrhs_at, "nrhs < 0"); }
+    const string bad = ldb_fault(layout, n, nrhs, ldb);
+    if (len(bad) > 0) { return bad_argument(ldb_at, bad); }
+    return BlasResult::ok(0);
+}
+
+// x = op(A)^-1 x for a triangular band A, k off-diagonals in the triangle `uplo`, the diagonal
+// not unit; x n elements `inc` apart (inc > 0). BLAS's ?tbsv, its column-oriented forms for
+// NoTrans (an x_j of zero skipped, as there) and its dot forms for Trans.
+function<T> tbsv(Uplo uplo, Transpose trans, i64 n, i64 k, const T* ab, i64 top, i64 ldd, T* x, i64 inc) -> void {
+    const bool upper = uplo == Uplo::Upper;
+    if (trans == Transpose::NoTrans) {
+        if (upper) {
+            for 0..n : q {
+                const i64 j = n - 1 - q;
+                if (x[j * inc] != T(0)) {
+                    x[j * inc] = x[j * inc] / ab[band_at(top, ldd, j, j)];
+                    const T t = x[j * inc];
+                    const i64 lo = j - k > 0 ? j - k : 0;
+                    for 0..j - lo : r {
+                        const i64 i = j - 1 - r;
+                        x[i * inc] = x[i * inc] - t * ab[band_at(top, ldd, i, j)];
+                    }
+                }
+            }
+        } else {
+            for 0..n : j {
+                if (x[j * inc] != T(0)) {
+                    x[j * inc] = x[j * inc] / ab[band_at(top, ldd, j, j)];
+                    const T t = x[j * inc];
+                    const i64 hi = j + k < n - 1 ? j + k : n - 1;
+                    for j + 1..hi + 1 : i { x[i * inc] = x[i * inc] - t * ab[band_at(top, ldd, i, j)]; }
+                }
+            }
+        }
+    } else if (upper) {
+        for 0..n : j {
+            T t = x[j * inc];
+            const i64 lo = j - k > 0 ? j - k : 0;
+            for lo..j : i { t = t - ab[band_at(top, ldd, i, j)] * x[i * inc]; }
+            x[j * inc] = t / ab[band_at(top, ldd, j, j)];
+        }
+    } else {
+        for 0..n : q {
+            const i64 j = n - 1 - q;
+            T t = x[j * inc];
+            const i64 hi = j + k < n - 1 ? j + k : n - 1;
+            for 0..hi - j : r {
+                const i64 i = hi - r;
+                t = t - ab[band_at(top, ldd, i, j)] * x[i * inc];
+            }
+            x[j * inc] = t / ab[band_at(top, ldd, j, j)];
+        }
+    }
+}
+
+// Rows r and s of B swapped across its nrhs columns.
+function<T> swap_rows(i64 nrhs, T* b, i64 rs, i64 cs, i64 r, i64 s) -> void {
+    for 0..nrhs : c {
+        const T t = b[r * rs + c * cs];
+        b[r * rs + c * cs] = b[s * rs + c * cs];
+        b[s * rs + c * cs] = t;
+    }
+}
+
+// ---- products ---------------------------------------------------------------------
+
+// Rows a block of the products: y's block and the x it reads stay in L1/L2 while every diagonal
+// passes over them. The order of a y element's terms does not depend on it.
+const i64 BAND_BLOCK = 1024;
+
+// y = alpha op(A) x + beta y, A an n x n band of kl sub- and ku superdiagonals (top = ku), x and
+// y n elements incx / incy apart. CBLAS's ?gbmv for a square band, without its layout and m.
+// beta as BLAS's (0 writes y without reading it); n == 0 or (alpha == 0 and beta == 1) does
+// nothing. Each diagonal is one map loop over a row block: y_i += (alpha x_{i+d}) A(i, i + d),
+// the diagonals in increasing column order, as reference ?gbmv adds a row's terms; Trans adds
+// y_j's in increasing row order.
+// Positions: trans 1, n 2, kl 3, ku 4, alpha 5, ab 6, ldd 7, x 8, incx 9, beta 10, y 11, incy 12.
+#inline function<T> gbmv(Transpose trans, i64 n, i64 kl, i64 ku, T alpha, const T* ab, i64 ldd, const T* x, i64 incx,
+                         T beta, T* y, i64 incy) -> BlasResult {
+    if (n < 0) { return bad_argument(2, "n < 0"); }
+    if (kl < 0) { return bad_argument(3, "kl < 0"); }
+    if (ku < 0) { return bad_argument(4, "ku < 0"); }
+    if (ldd < (n > 1 ? n : 1)) { return bad_argument(7, "ldd < max(1, n)"); }
+    if (incx == 0) { return bad_argument(9, "incx == 0"); }
+    if (incy == 0) { return bad_argument(12, "incy == 0"); }
+    if (n == 0 || (alpha == T(0) && beta == T(1))) { return BlasResult::ok(0); }
+    const T* xs = walk_from(x, n, incx);
+    T* ys = walk_from_mut(y, n, incy);
+    if (incy > 0) { beta_scale(n, beta, ys, incy); } else { beta_scale(n, beta, y, 0 - incy); }
+    if (alpha == T(0)) { return BlasResult::ok(0); }
+    // Unit strides through the same loops with literal strides, so they index by i alone and
+    // widen (runtime strides keep the map loops scalar).
+    if (incx == 1 && incy == 1) {
+        gbmv_blocks(trans == Transpose::NoTrans, n, kl, ku, alpha, ab, ldd, xs, 1, ys, 1);
+    } else {
+        gbmv_blocks(trans == Transpose::NoTrans, n, kl, ku, alpha, ab, ldd, xs, incx, ys, incy);
+    }
+    return BlasResult::ok(0);
+}
+// gbmv's work after the checks and beta: xs / ys where the walks start.
+#inline function<T> gbmv_blocks(bool notrans, i64 n, i64 kl, i64 ku, T alpha, const T* ab, i64 ldd, const T* xs,
+                                i64 incx, T* ys, i64 incy) -> void {
+    i64 i0 = 0;
+    while (i0 < n) {
+        const i64 i1 = i0 + BAND_BLOCK < n ? i0 + BAND_BLOCK : n;
+        for 0..kl + ku + 1 : q {
+            // NoTrans: diagonal d = q - kl (increasing columns); Trans: d = ku - q (increasing rows).
+            const i64 d = notrans ? q - kl : ku - q;
+            const T* a = ab +@ (ku - d) * ldd;
+            const i64 lo = i0 > 0 - d ? i0 : 0 - d;
+            const i64 hi = i1 < n - d ? i1 : n - d;
+            if (notrans) {
+                for lo..hi : i { ys[i * incy] = ys[i * incy] + (alpha * xs[(i + d) * incx]) * a[i]; }
+            } else {
+                for lo..hi : i { ys[(i + d) * incy] = ys[(i + d) * incy] + (alpha * xs[i * incx]) * a[i]; }
+            }
+        }
+        i0 = i1;
+    }
+}
+export function dgbmv(Transpose trans, i64 n, i64 kl, i64 ku, double alpha, const double* ab, i64 ldd,
+                      const double* x, i64 incx, double beta, double* y, i64 incy) -> BlasResult {
+    return gbmv(trans, n, kl, ku, alpha, ab, ldd, x, incx, beta, y, incy);
+}
+export function sgbmv(Transpose trans, i64 n, i64 kl, i64 ku, float alpha, const float* ab, i64 ldd,
+                      const float* x, i64 incx, float beta, float* y, i64 incy) -> BlasResult {
+    return gbmv(trans, n, kl, ku, alpha, ab, ldd, x, incx, beta, y, incy);
+}
+
+// y = alpha A x + beta y, A symmetric with kd off-diagonals, the triangle `uplo` stored (Upper:
+// top = kd, Lower: top = 0). CBLAS's ?sbmv without its layout. A row block takes the diagonal,
+// then for each off-diagonal d, increasing, every row's upper term, then every row's lower term
+// (two loops: in one, row i + d's update would depend on row i's, d apart, and stay scalar).
+// Positions: uplo 1, n 2, kd 3, alpha 4, ab 5, ldd 6, x 7, incx 8, beta 9, y 10, incy 11.
+#inline function<T> sbmv(Uplo uplo, i64 n, i64 kd, T alpha, const T* ab, i64 ldd, const T* x, i64 incx, T beta, T* y,
+                         i64 incy) -> BlasResult {
+    if (n < 0) { return bad_argument(2, "n < 0"); }
+    if (kd < 0) { return bad_argument(3, "kd < 0"); }
+    if (ldd < (n > 1 ? n : 1)) { return bad_argument(6, "ldd < max(1, n)"); }
+    if (incx == 0) { return bad_argument(8, "incx == 0"); }
+    if (incy == 0) { return bad_argument(11, "incy == 0"); }
+    if (n == 0 || (alpha == T(0) && beta == T(1))) { return BlasResult::ok(0); }
+    const T* xs = walk_from(x, n, incx);
+    T* ys = walk_from_mut(y, n, incy);
+    if (incy > 0) { beta_scale(n, beta, ys, incy); } else { beta_scale(n, beta, y, 0 - incy); }
+    if (alpha == T(0)) { return BlasResult::ok(0); }
+    if (incx == 1 && incy == 1) {   // as gbmv
+        sbmv_blocks(uplo == Uplo::Upper, n, kd, alpha, ab, ldd, xs, 1, ys, 1);
+    } else {
+        sbmv_blocks(uplo == Uplo::Upper, n, kd, alpha, ab, ldd, xs, incx, ys, incy);
+    }
+    return BlasResult::ok(0);
+}
+// sbmv's work after the checks and beta.
+#inline function<T> sbmv_blocks(bool upper, i64 n, i64 kd, T alpha, const T* ab, i64 ldd, const T* xs, i64 incx,
+                                T* ys, i64 incy) -> void {
+    i64 i0 = 0;
+    while (i0 < n) {
+        const i64 i1 = i0 + BAND_BLOCK < n ? i0 + BAND_BLOCK : n;
+        const T* m0 = ab +@ (upper ? kd * ldd : 0);
+        for i0..i1 : i { ys[i * incy] = ys[i * incy] + (alpha * xs[i * incx]) * m0[i]; }
+        for 1..kd + 1 : d {
+            // a[i] = A(i, i + d) = A(i + d, i): Upper's diagonal d at i, Lower's -d at i + d.
+            const T* a = upper ? ab +@ (kd - d) * ldd : ab +@ (d * ldd + d);
+            const i64 hi = i1 < n - d ? i1 : n - d;
+            for i0..hi : i { ys[i * incy] = ys[i * incy] + (alpha * xs[(i + d) * incx]) * a[i]; }
+            for i0..hi : i { ys[(i + d) * incy] = ys[(i + d) * incy] + (alpha * xs[i * incx]) * a[i]; }
+        }
+        i0 = i1;
+    }
+}
+export function dsbmv(Uplo uplo, i64 n, i64 kd, double alpha, const double* ab, i64 ldd, const double* x, i64 incx,
+                      double beta, double* y, i64 incy) -> BlasResult {
+    return sbmv(uplo, n, kd, alpha, ab, ldd, x, incx, beta, y, incy);
+}
+export function ssbmv(Uplo uplo, i64 n, i64 kd, float alpha, const float* ab, i64 ldd, const float* x, i64 incx,
+                      float beta, float* y, i64 incy) -> BlasResult {
+    return sbmv(uplo, n, kd, alpha, ab, ldd, x, incx, beta, y, incy);
+}
+
+// ---- general tridiagonal --------------------------------------------------------------
+
+// A X = B for a general tridiagonal A (sub-, main and superdiagonal dl[0..n-1), d[0..n),
+// du[0..n-1)), by Gaussian elimination with partial pivoting: a row swap at step i where
+// |dl_i| > |d_i|. LAPACK's DGTSV. On return d, du and dl (its first n - 2) hold U's diagonals,
+// B the solution; singular(i) when U(i, i) is exactly zero (B then not a solution).
+// Positions: layout 1, n 2, nrhs 3, dl 4, d 5, du 6, b 7, ldb 8.
+#inline function<T> gtsv(Layout layout, i64 n, i64 nrhs, T* dl, T* d, T* du, T* b, i64 ldb) -> BlasResult {
+    const BlasResult args = rhs_args(layout, n, nrhs, ldb, 2, 3, 8);
+    if (args.tag != BlasResult::ok) { return args; }
+    if (n == 0) { return BlasResult::ok(0); }
+    const i64 rs = row_step(layout, ldb);
+    const i64 cs = col_step(layout, ldb);
+    for 0..n - 1 : i {
+        if (fabs(d[i]) >= fabs(dl[i])) {
+            // no swap: eliminate dl_i with row i
+            if (d[i] == T(0)) { return BlasResult::error(SolveError::singular(int(i + 1))); }
+            const T fact = dl[i] / d[i];
+            d[i + 1] = d[i + 1] - fact * du[i];
+            for 0..nrhs : c { b[(i + 1) * rs + c * cs] = b[(i + 1) * rs + c * cs] - fact * b[i * rs + c * cs]; }
+            if (i < n - 2) { dl[i] = T(0); }
+        } else {
+            // swap rows i and i + 1, then eliminate
+            const T fact = d[i] / dl[i];
+            d[i] = dl[i];
+            const T temp = d[i + 1];
+            d[i + 1] = du[i] - fact * temp;
+            if (i < n - 2) {
+                dl[i] = du[i + 1];
+                du[i + 1] = 0 - fact * dl[i];
+            }
+            du[i] = temp;
+            for 0..nrhs : c {
+                const T t = b[i * rs + c * cs];
+                b[i * rs + c * cs] = b[(i + 1) * rs + c * cs];
+                b[(i + 1) * rs + c * cs] = t - fact * b[(i + 1) * rs + c * cs];
+            }
+        }
+    }
+    if (d[n - 1] == T(0)) { return BlasResult::error(SolveError::singular(int(n))); }
+    for 0..nrhs : c {
+        T* x = b +@ c * cs;
+        x[(n - 1) * rs] = x[(n - 1) * rs] / d[n - 1];
+        if (n > 1) { x[(n - 2) * rs] = (x[(n - 2) * rs] - du[n - 2] * x[(n - 1) * rs]) / d[n - 2]; }
+        for 0..(n > 2 ? n - 2 : 0) : q {
+            const i64 i = n - 3 - q;
+            x[i * rs] = (x[i * rs] - du[i] * x[(i + 1) * rs] - dl[i] * x[(i + 2) * rs]) / d[i];
+        }
+    }
+    return BlasResult::ok(0);
+}
+export function dgtsv(Layout layout, i64 n, i64 nrhs, double* dl, double* d, double* du, double* b,
+                      i64 ldb) -> BlasResult {
+    return gtsv(layout, n, nrhs, dl, d, du, b, ldb);
+}
+export function sgtsv(Layout layout, i64 n, i64 nrhs, float* dl, float* d, float* du, float* b, i64 ldb) -> BlasResult {
+    return gtsv(layout, n, nrhs, dl, d, du, b, ldb);
+}
+
+// ---- symmetric positive definite tridiagonal ----------------------------------------------
+
+// A = L D L^T for an SPD tridiagonal A (diagonal d[0..n), off-diagonal e[0..n-1)), L unit lower
+// bidiagonal: d returns D, e L's subdiagonal. LAPACK's DPTTRF (its four-way unrolling is the
+// same arithmetic). not_positive_definite(i) when D(i) <= 0 (the factorization stops there).
+// Positions: n 1, d 2, e 3.
+#inline function<T> pttrf(i64 n, T* d, T* e) -> BlasResult {
+    if (n < 0) { return bad_argument(1, "n < 0"); }
+    for 0..n - 1 : i {
+        if (d[i] <= T(0)) { return BlasResult::error(SolveError::not_positive_definite(int(i + 1))); }
+        const T ei = e[i];
+        e[i] = ei / d[i];
+        d[i + 1] = d[i + 1] - e[i] * ei;
+    }
+    if (n > 0 && d[n - 1] <= T(0)) { return BlasResult::error(SolveError::not_positive_definite(int(n))); }
+    return BlasResult::ok(0);
+}
+export function dpttrf(i64 n, double* d, double* e) -> BlasResult { return pttrf(n, d, e); }
+export function spttrf(i64 n, float* d, float* e) -> BlasResult { return pttrf(n, d, e); }
+
+// B's column `x` (`rs` apart) solved with pttrf's L D L^T: LAPACK's DPTTS2 for one column, n == 1
+// as its DSCAL (x times 1 / d, not x / d).
+#inline function<T> ptts2(i64 n, const T* d, const T* e, T* x, i64 rs) -> void {
+    if (n == 1) {
+        x[0] = x[0] * (T(1) / d[0]);
+        return;
+    }
+    for 1..n : i { x[i * rs] = x[i * rs] - x[(i - 1) * rs] * e[i - 1]; }
+    x[(n - 1) * rs] = x[(n - 1) * rs] / d[n - 1];
+    for 0..n - 1 : q {
+        const i64 i = n - 2 - q;
+        x[i * rs] = x[i * rs] / d[i] - x[(i + 1) * rs] * e[i];
+    }
+}
+
+// A X = B with pttrf's factors. LAPACK's DPTTRS. Positions: layout 1, n 2, nrhs 3, d 4, e 5, b 6,
+// ldb 7.
+#inline function<T> pttrs(Layout layout, i64 n, i64 nrhs, const T* d, const T* e, T* b, i64 ldb) -> BlasResult {
+    const BlasResult args = rhs_args(layout, n, nrhs, ldb, 2, 3, 7);
+    if (args.tag != BlasResult::ok) { return args; }
+    if (n == 0) { return BlasResult::ok(0); }
+    const i64 rs = row_step(layout, ldb);
+    const i64 cs = col_step(layout, ldb);
+    for 0..nrhs : c { ptts2(n, d, e, b +@ c * cs, rs); }
+    return BlasResult::ok(0);
+}
+export function dpttrs(Layout layout, i64 n, i64 nrhs, const double* d, const double* e, double* b,
+                       i64 ldb) -> BlasResult {
+    return pttrs(layout, n, nrhs, d, e, b, ldb);
+}
+export function spttrs(Layout layout, i64 n, i64 nrhs, const float* d, const float* e, float* b,
+                       i64 ldb) -> BlasResult {
+    return pttrs(layout, n, nrhs, d, e, b, ldb);
+}
+
+// A X = B for an SPD tridiagonal A: pttrf, then pttrs. LAPACK's DPTSV.
+// Positions: layout 1, n 2, nrhs 3, d 4, e 5, b 6, ldb 7.
+#inline function<T> ptsv(Layout layout, i64 n, i64 nrhs, T* d, T* e, T* b, i64 ldb) -> BlasResult {
+    const BlasResult args = rhs_args(layout, n, nrhs, ldb, 2, 3, 7);
+    if (args.tag != BlasResult::ok) { return args; }
+    const BlasResult f = pttrf(n, d, e);
+    if (f.tag != BlasResult::ok) { return f; }
+    return pttrs(layout, n, nrhs, d, e, b, ldb);
+}
+export function dptsv(Layout layout, i64 n, i64 nrhs, double* d, double* e, double* b, i64 ldb) -> BlasResult {
+    return ptsv(layout, n, nrhs, d, e, b, ldb);
+}
+export function sptsv(Layout layout, i64 n, i64 nrhs, float* d, float* e, float* b, i64 ldb) -> BlasResult {
+    return ptsv(layout, n, nrhs, d, e, b, ldb);
+}
+
+// m independent SPD tridiagonal systems of size n, one right-hand side each, INTERLEAVED: system
+// s's d_i at d[i * m + s], e_i at e[i * m + s] (i < n - 1), b_i at b[i * m + s]. Each elimination
+// step is a map loop across the systems, so the lanes hold
+// different systems; each system's arithmetic is ptsv's, so a system that factors gets exactly
+// the bits ptsv gives it alone. info[s] (m of them): 0, or LAPACK's info for system s (its first
+// pivot <= 0, 1-based) -- found in the same loop as a select, the elimination carrying on through
+// a failed system (its outputs are then not a solution). not_positive_definite(s + 1) for the
+// first such system.
+// Positions: n 1, m 2, d 3, e 4, b 5, info 6.
+#inline function<T> ptsv_batch(i64 n, i64 m, T* d, T* e, T* b, i64* info) -> BlasResult {
+    if (n < 0) { return bad_argument(1, "n < 0"); }
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    for 0..m : s { info[s] = 0; }
+    if (n == 0 || m == 0) { return BlasResult::ok(0); }
+    // Two sweeps, not three: the elimination and the forward substitution are one top-down sweep
+    // (b_{i+1} -= b_i e_i needs only e_i, final once step i has run), then the back substitution
+    // bottom-up. Each system's operations, operands and order are ptsv's, so are its bits.
+    // Measured memory-bound: the fusion saves a sweep of b and e, 809 -> 670 us at 256 x 1024;
+    // blocking the systems to keep a block's sweeps in L2 is slower at every size (8 systems
+    // 1141 us, 16 785, 128 841): its rows' runs are too short.
+    for 0..n - 1 : i {
+        const T* di = d +@ i * m;
+        T* dn = d +@ (i + 1) * m;
+        T* ei = e +@ i * m;
+        const T* bi = b +@ i * m;
+        T* bn = b +@ (i + 1) * m;
+        for 0..m : s {
+            const T p = di[s];
+            info[s] = info[s] == 0 && p <= T(0) ? i + 1 : info[s];
+            const T ev = ei[s];
+            ei[s] = ev / p;
+            dn[s] = dn[s] - ei[s] * ev;
+            bn[s] = bn[s] - bi[s] * ei[s];
+        }
+    }
+    const T* dl = d +@ (n - 1) * m;
+    for 0..m : s { info[s] = info[s] == 0 && dl[s] <= T(0) ? n : info[s]; }
+    if (n == 1) {
+        for 0..m : s { b[s] = b[s] * (T(1) / d[s]); }
+    } else {
+        T* bl = b +@ (n - 1) * m;
+        for 0..m : s { bl[s] = bl[s] / dl[s]; }
+        for 0..n - 1 : q {
+            const i64 i = n - 2 - q;
+            T* bi = b +@ i * m;
+            const T* bn = b +@ (i + 1) * m;
+            const T* di = d +@ i * m;
+            const T* ei = e +@ i * m;
+            for 0..m : s { bi[s] = bi[s] / di[s] - bn[s] * ei[s]; }
+        }
+    }
+    for 0..m : s {
+        if (info[s] != 0) { return BlasResult::error(SolveError::not_positive_definite(int(s + 1))); }
+    }
+    return BlasResult::ok(0);
+}
+export function dptsv_batch(i64 n, i64 m, double* d, double* e, double* b, i64* info) -> BlasResult {
+    return ptsv_batch(n, m, d, e, b, info);
+}
+export function sptsv_batch(i64 n, i64 m, float* d, float* e, float* b, i64* info) -> BlasResult {
+    return ptsv_batch(n, m, d, e, b, info);
+}
+
+// ---- general band LU --------------------------------------------------------------------
+
+// P A = L U for an n x n band of kl sub- and ku superdiagonals in factoring storage (top =
+// kl + ku; A's diagonals from ku down, the first kl diagonals the fill, which need not be set),
+// by partial pivoting. LAPACK's DGBTF2 (DGBTRF's unblocked form, all DGBTRF runs below a band
+// width of 64): the pivot the first largest |entry| of the column, the multipliers scaled by the
+// pivot's reciprocal, the rank-1 update skipping a zero row entry (DGER's test), and the fill
+// zeroed before it is used. On return U is in diagonals kl + ku .. 0, L's multipliers in
+// -1 .. -kl, ipiv[j] the row (0-based) swapped with row j. A zero pivot does not stop it:
+// singular(j) for the first, U(j, j) exactly zero.
+// Positions: n 1, kl 2, ku 3, ab 4, ldd 5, ipiv 6.
+#inline function<T> gbtrf(i64 n, i64 kl, i64 ku, T* ab, i64 ldd, i64* ipiv) -> BlasResult {
+    if (n < 0) { return bad_argument(1, "n < 0"); }
+    if (kl < 0) { return bad_argument(2, "kl < 0"); }
+    if (ku < 0) { return bad_argument(3, "ku < 0"); }
+    if (ldd < (n > 1 ? n : 1)) { return bad_argument(5, "ldd < max(1, n)"); }
+    const i64 kv = kl + ku;
+    // The fill diagonals ku + 1 .. kv, inside the matrix, start at zero.
+    for ku + 1..kv + 1 : f {
+        T* fd = ab +@ (kv - f) * ldd;
+        for 0..(n > f ? n - f : 0) : i { fd[i] = T(0); }
+    }
+    i64 info = 0;
+    i64 ju = 0;   // the last column U's rows reach so far
+    for 0..n : j {
+        const i64 km = kl < n - 1 - j ? kl : n - 1 - j;
+        // the first largest |A(j + k, j)|, k = 0 .. km (IDAMAX)
+        i64 jp = 0;
+        T big = fabs(ab[band_at(kv, ldd, j, j)]);
+        for 1..km + 1 : k {
+            const T v = fabs(ab[band_at(kv, ldd, j + k, j)]);
+            if (v > big) {
+                big = v;
+                jp = k;
+            }
+        }
+        ipiv[j] = j + jp;
+        if (ab[band_at(kv, ldd, j + jp, j)] != T(0)) {
+            const i64 reach = j + ku + jp < n - 1 ? j + ku + jp : n - 1;
+            ju = ju > reach ? ju : reach;
+            if (jp != 0) {
+                for j..ju + 1 : c {
+                    const i64 p = band_at(kv, ldd, j + jp, c);
+                    const i64 q = band_at(kv, ldd, j, c);
+                    const T t = ab[p];
+                    ab[p] = ab[q];
+                    ab[q] = t;
+                }
+            }
+            if (km > 0) {
+                const T r = T(1) / ab[band_at(kv, ldd, j, j)];
+                for 1..km + 1 : k { ab[band_at(kv, ldd, j + k, j)] = ab[band_at(kv, ldd, j + k, j)] * r; }
+                for j + 1..ju + 1 : c {
+                    const T u = ab[band_at(kv, ldd, j, c)];
+                    if (u != T(0)) {
+                        const T t = 0 - u;
+                        for 1..km + 1 : k {
+                            const i64 at = band_at(kv, ldd, j + k, c);
+                            ab[at] = ab[at] + ab[band_at(kv, ldd, j + k, j)] * t;
+                        }
+                    }
+                }
+            }
+        } else if (info == 0) {
+            info = j + 1;
+        }
+    }
+    if (info != 0) { return BlasResult::error(SolveError::singular(int(info))); }
+    return BlasResult::ok(0);
+}
+export function dgbtrf(i64 n, i64 kl, i64 ku, double* ab, i64 ldd, i64* ipiv) -> BlasResult {
+    return gbtrf(n, kl, ku, ab, ldd, ipiv);
+}
+export function sgbtrf(i64 n, i64 kl, i64 ku, float* ab, i64 ldd, i64* ipiv) -> BlasResult {
+    return gbtrf(n, kl, ku, ab, ldd, ipiv);
+}
+
+// op(A) X = B with gbtrf's factors. LAPACK's DGBTRS: NoTrans applies L's row swaps and
+// multipliers to B (DGER, a zero B entry skipped), then U^-1; Trans applies U^-T, then L^T's
+// steps in reverse (DGEMV's dot, then the swap).
+// Positions: layout 1, trans 2, n 3, kl 4, ku 5, nrhs 6, ab 7, ldd 8, ipiv 9, b 10, ldb 11.
+// Where a band solve's arguments are (LAPACKE's orders), for band_args.
+struct BandAt {
+    int n;
+    int w1;      // the first bandwidth (kl, or kd)
+    int w2;      // the second (ku), or 0: none
+    int nrhs;
+    int ldd;
+    int ldb;
+}
+function BandAt(int n, int w1, int w2, int nrhs, int ldd, int ldb) -> BandAt {
+    BandAt a;
+    a.n = n;
+    a.w1 = w1;
+    a.w2 = w2;
+    a.nrhs = nrhs;
+    a.ldd = ldd;
+    a.ldb = ldb;
+    return a;
+}
+const BandAt GBTRS_AT = BandAt(3, 4, 5, 6, 8, 11);
+const BandAt GBSV_AT = BandAt(2, 3, 4, 5, 7, 10);
+const BandAt PB_AT = BandAt(3, 4, 0, 5, 7, 9);   // pbtrs and pbsv
+
+// A band solve's n, bandwidths, nrhs, ldd and ldb checked in position order. w2 is ignored
+// where `at` has none.
+function band_args(Layout layout, i64 n, i64 w1, i64 w2, i64 nrhs, i64 ldd, i64 ldb, BandAt at) -> BlasResult {
+    if (n < 0) { return bad_argument(at.n, "n < 0"); }
+    if (w1 < 0) { return bad_argument(at.w1, at.w2 == 0 ? "kd < 0" : "kl < 0"); }
+    if (at.w2 != 0 && w2 < 0) { return bad_argument(at.w2, "ku < 0"); }
+    if (nrhs < 0) { return bad_argument(at.nrhs, "nrhs < 0"); }
+    if (ldd < (n > 1 ? n : 1)) { return bad_argument(at.ldd, "ldd < max(1, n)"); }
+    const string bad = ldb_fault(layout, n, nrhs, ldb);
+    if (len(bad) > 0) { return bad_argument(at.ldb, bad); }
+    return BlasResult::ok(0);
+}
+
+#inline function<T> gbtrs(Layout layout, Transpose trans, i64 n, i64 kl, i64 ku, i64 nrhs, const T* ab, i64 ldd,
+                          const i64* ipiv, T* b, i64 ldb) -> BlasResult {
+    const BlasResult args = band_args(layout, n, kl, ku, nrhs, ldd, ldb, GBTRS_AT);
+    if (args.tag != BlasResult::ok) { return args; }
+    if (n == 0 || nrhs == 0) { return BlasResult::ok(0); }
+    const i64 kv = kl + ku;
+    const i64 rs = row_step(layout, ldb);
+    const i64 cs = col_step(layout, ldb);
+    if (trans == Transpose::NoTrans) {
+        if (kl > 0) {
+            for 0..n - 1 : j {
+                const i64 lm = kl < n - 1 - j ? kl : n - 1 - j;
+                if (ipiv[j] != j) { swap_rows(nrhs, b, rs, cs, ipiv[j], j); }
+                for 0..nrhs : c {
+                    const T bj = b[j * rs + c * cs];
+                    if (bj != T(0)) {
+                        const T t = 0 - bj;
+                        for 1..lm + 1 : k {
+                            b[(j + k) * rs + c * cs] = b[(j + k) * rs + c * cs] + ab[band_at(kv, ldd, j + k, j)] * t;
+                        }
+                    }
+                }
+            }
+        }
+        for 0..nrhs : c { tbsv(Uplo::Upper, Transpose::NoTrans, n, kv, ab, kv, ldd, b +@ c * cs, rs); }
+    } else {
+        for 0..nrhs : c { tbsv(Uplo::Upper, Transpose::Trans, n, kv, ab, kv, ldd, b +@ c * cs, rs); }
+        if (kl > 0) {
+            for 0..n - 1 : q {
+                const i64 j = n - 2 - q;
+                const i64 lm = kl < n - 1 - j ? kl : n - 1 - j;
+                for 0..nrhs : c {
+                    T t = T(0);
+                    for 1..lm + 1 : k { t = t + b[(j + k) * rs + c * cs] * ab[band_at(kv, ldd, j + k, j)]; }
+                    b[j * rs + c * cs] = b[j * rs + c * cs] + T(-1) * t;
+                }
+                if (ipiv[j] != j) { swap_rows(nrhs, b, rs, cs, ipiv[j], j); }
+            }
+        }
+    }
+    return BlasResult::ok(0);
+}
+export function dgbtrs(Layout layout, Transpose trans, i64 n, i64 kl, i64 ku, i64 nrhs, const double* ab, i64 ldd,
+                       const i64* ipiv, double* b, i64 ldb) -> BlasResult {
+    return gbtrs(layout, trans, n, kl, ku, nrhs, ab, ldd, ipiv, b, ldb);
+}
+export function sgbtrs(Layout layout, Transpose trans, i64 n, i64 kl, i64 ku, i64 nrhs, const float* ab, i64 ldd,
+                       const i64* ipiv, float* b, i64 ldb) -> BlasResult {
+    return gbtrs(layout, trans, n, kl, ku, nrhs, ab, ldd, ipiv, b, ldb);
+}
+
+// A X = B for a band A in factoring storage: gbtrf, then gbtrs. LAPACK's DGBSV.
+// Positions: layout 1, n 2, kl 3, ku 4, nrhs 5, ab 6, ldd 7, ipiv 8, b 9, ldb 10.
+#inline function<T> gbsv(Layout layout, i64 n, i64 kl, i64 ku, i64 nrhs, T* ab, i64 ldd, i64* ipiv, T* b,
+                         i64 ldb) -> BlasResult {
+    const BlasResult args = band_args(layout, n, kl, ku, nrhs, ldd, ldb, GBSV_AT);
+    if (args.tag != BlasResult::ok) { return args; }
+    const BlasResult f = gbtrf(n, kl, ku, ab, ldd, ipiv);
+    if (f.tag != BlasResult::ok) { return f; }
+    return gbtrs(layout, Transpose::NoTrans, n, kl, ku, nrhs, ab, ldd, ipiv, b, ldb);
+}
+export function dgbsv(Layout layout, i64 n, i64 kl, i64 ku, i64 nrhs, double* ab, i64 ldd, i64* ipiv, double* b,
+                      i64 ldb) -> BlasResult {
+    return gbsv(layout, n, kl, ku, nrhs, ab, ldd, ipiv, b, ldb);
+}
+export function sgbsv(Layout layout, i64 n, i64 kl, i64 ku, i64 nrhs, float* ab, i64 ldd, i64* ipiv, float* b,
+                      i64 ldb) -> BlasResult {
+    return gbsv(layout, n, kl, ku, nrhs, ab, ldd, ipiv, b, ldb);
+}
+
+// ---- symmetric positive definite band Cholesky -----------------------------------------
+
+// The top a symmetric band of kd off-diagonals keeps for `uplo`.
+#inline function sym_top(Uplo uplo, i64 kd) -> i64 { return uplo == Uplo::Upper ? kd : 0; }
+
+// A = U^T U (Upper) or L L^T (Lower) for an SPD band of kd off-diagonals, the factor over the
+// stored triangle. LAPACK's DPBTF2 (DPBTRF's unblocked form, all DPBTRF runs below kd = 32):
+// each step's row (or column) scaled by the pivot's reciprocal square root, then the symmetric
+// rank-1 update of the window after it (DSYR, a zero entry's column skipped).
+// not_positive_definite(j) when the leading minor of order j is not positive.
+// Positions: uplo 1, n 2, kd 3, ab 4, ldd 5.
+#inline function<T> pbtrf(Uplo uplo, i64 n, i64 kd, T* ab, i64 ldd) -> BlasResult {
+    if (n < 0) { return bad_argument(2, "n < 0"); }
+    if (kd < 0) { return bad_argument(3, "kd < 0"); }
+    if (ldd < (n > 1 ? n : 1)) { return bad_argument(5, "ldd < max(1, n)"); }
+    const bool upper = uplo == Uplo::Upper;
+    const i64 top = sym_top(uplo, kd);
+    for 0..n : j {
+        T ajj = ab[band_at(top, ldd, j, j)];
+        if (ajj <= T(0)) { return BlasResult::error(SolveError::not_positive_definite(int(j + 1))); }
+        ajj = sqrt(ajj);
+        ab[band_at(top, ldd, j, j)] = ajj;
+        const i64 kn = kd < n - 1 - j ? kd : n - 1 - j;
+        if (kn > 0) {
+            const T r = T(1) / ajj;
+            // x_t = A(j, j + 1 + t) (Upper) or A(j + 1 + t, j) (Lower)
+            for 0..kn : t {
+                const i64 at = upper ? band_at(top, ldd, j, j + 1 + t) : band_at(top, ldd, j + 1 + t, j);
+                ab[at] = ab[at] * r;
+            }
+            for 0..kn : c {
+                const T xc = upper ? ab[band_at(top, ldd, j, j + 1 + c)] : ab[band_at(top, ldd, j + 1 + c, j)];
+                if (xc != T(0)) {
+                    const T t = 0 - xc;
+                    if (upper) {
+                        for 0..c + 1 : rr {
+                            const i64 at = band_at(top, ldd, j + 1 + rr, j + 1 + c);
+                            ab[at] = ab[at] + ab[band_at(top, ldd, j, j + 1 + rr)] * t;
+                        }
+                    } else {
+                        for c..kn : rr {
+                            const i64 at = band_at(top, ldd, j + 1 + rr, j + 1 + c);
+                            ab[at] = ab[at] + ab[band_at(top, ldd, j + 1 + rr, j)] * t;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return BlasResult::ok(0);
+}
+export function dpbtrf(Uplo uplo, i64 n, i64 kd, double* ab, i64 ldd) -> BlasResult { return pbtrf(uplo, n, kd, ab, ldd); }
+export function spbtrf(Uplo uplo, i64 n, i64 kd, float* ab, i64 ldd) -> BlasResult { return pbtrf(uplo, n, kd, ab, ldd); }
+
+// A X = B with pbtrf's factor. LAPACK's DPBTRS: Upper U^-T then U^-1, Lower L^-1 then L^-T.
+// Positions: layout 1, uplo 2, n 3, kd 4, nrhs 5, ab 6, ldd 7, b 8, ldb 9.
+#inline function<T> pbtrs(Layout layout, Uplo uplo, i64 n, i64 kd, i64 nrhs, const T* ab, i64 ldd, T* b,
+                          i64 ldb) -> BlasResult {
+    const BlasResult args = band_args(layout, n, kd, 0, nrhs, ldd, ldb, PB_AT);
+    if (args.tag != BlasResult::ok) { return args; }
+    if (n == 0 || nrhs == 0) { return BlasResult::ok(0); }
+    const i64 top = sym_top(uplo, kd);
+    const i64 rs = row_step(layout, ldb);
+    const i64 cs = col_step(layout, ldb);
+    const Transpose first = uplo == Uplo::Upper ? Transpose::Trans : Transpose::NoTrans;
+    const Transpose second = uplo == Uplo::Upper ? Transpose::NoTrans : Transpose::Trans;
+    for 0..nrhs : c {
+        tbsv(uplo, first, n, kd, ab, top, ldd, b +@ c * cs, rs);
+        tbsv(uplo, second, n, kd, ab, top, ldd, b +@ c * cs, rs);
+    }
+    return BlasResult::ok(0);
+}
+export function dpbtrs(Layout layout, Uplo uplo, i64 n, i64 kd, i64 nrhs, const double* ab, i64 ldd, double* b,
+                       i64 ldb) -> BlasResult {
+    return pbtrs(layout, uplo, n, kd, nrhs, ab, ldd, b, ldb);
+}
+export function spbtrs(Layout layout, Uplo uplo, i64 n, i64 kd, i64 nrhs, const float* ab, i64 ldd, float* b,
+                       i64 ldb) -> BlasResult {
+    return pbtrs(layout, uplo, n, kd, nrhs, ab, ldd, b, ldb);
+}
+
+// A X = B for an SPD band: pbtrf, then pbtrs. LAPACK's DPBSV.
+// Positions: layout 1, uplo 2, n 3, kd 4, nrhs 5, ab 6, ldd 7, b 8, ldb 9.
+#inline function<T> pbsv(Layout layout, Uplo uplo, i64 n, i64 kd, i64 nrhs, T* ab, i64 ldd, T* b,
+                         i64 ldb) -> BlasResult {
+    const BlasResult args = band_args(layout, n, kd, 0, nrhs, ldd, ldb, PB_AT);
+    if (args.tag != BlasResult::ok) { return args; }
+    const BlasResult f = pbtrf(uplo, n, kd, ab, ldd);
+    if (f.tag != BlasResult::ok) { return f; }
+    return pbtrs(layout, uplo, n, kd, nrhs, ab, ldd, b, ldb);
+}
+export function dpbsv(Layout layout, Uplo uplo, i64 n, i64 kd, i64 nrhs, double* ab, i64 ldd, double* b,
+                      i64 ldb) -> BlasResult {
+    return pbsv(layout, uplo, n, kd, nrhs, ab, ldd, b, ldb);
+}
+export function spbsv(Layout layout, Uplo uplo, i64 n, i64 kd, i64 nrhs, float* ab, i64 ldd, float* b,
+                      i64 ldb) -> BlasResult {
+    return pbsv(layout, uplo, n, kd, nrhs, ab, ldd, b, ldb);
+}

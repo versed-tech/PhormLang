@@ -1,0 +1,61 @@
+// deque_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for deque<T>,
+// matched operation-for-operation against bench/cpp_std/deque_tu.cpp.
+//
+// The exerciser body lives in `exercise_deque.phorm`. This file contributes only the ELEMENT
+// TYPES and the calls that specialize over them.
+//
+// SAME THREE ELEMENT TYPES AS array_tu.phorm, deliberately: a scalar, a trivial aggregate,
+// and an OWNING type that forces real destructor recursion. Keeping the type axis identical
+// is what lets the two containers' rungs be compared to each other rather than only to their
+// own baseline -- the point of porting a SECOND container is to vary the container shape
+// while holding everything else fixed.
+//
+// A pinned (noncopyable) element would be the one type deque admits and Array refuses, and
+// it is deliberately NOT here: the by-value push wrappers take T by value, so a noncopyable
+// T cannot reach them, and dropping those calls would change the API surface between the two
+// containers' exercisers. The pinned case belongs in a correctness test, not in a corpus
+// whose whole job is to hold the work comparable.
+//
+// IMPORTS ONLY `deque` (which pulls array + memory), NOT `std` -- the fairness requirement a
+// C++ TU imposes by only paying for the headers it includes. That is also why `Owning` holds
+// an `int[]` rather than a `string`, and why `main` returns its accumulator instead of
+// printing it: `print` would drag in io -> string -> hash.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with deque_tu.cpp: same element types, same order.
+import deque;
+import exercise_deque;
+
+struct Point {
+    int x;
+    int y;
+};
+
+operator == (Point a, Point b) -> bool { return a.x == b.x && a.y == b.y; }
+
+struct Owning {
+    int[] tags;
+};
+
+operator == (Owning a, Owning b) -> bool { return len(a.tags) == len(b.tags); }
+
+function main() -> int {
+    size_t acc = 0;
+    acc += exercise_deque(7, 11);
+    Point p1; p1.x = 1; p1.y = 2;
+    Point p2; p2.x = 3; p2.y = 4;
+    acc += exercise_deque(p1, p2);
+    Owning o1;
+    push(o1.tags, 1);
+    Owning o2;
+    push(o2.tags, 1);
+    push(o2.tags, 2);
+    acc += exercise_deque(o1, o2);
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form" and
+    // anything else means "did not". Each element type returns `8 * _deque_block_cap<T>() +
+    // 49` (derived in README.md), which is 8241 for `int` (B=1024) and 4145 each for `Point`
+    // and `Owning` (both 8 bytes, B=512), totalling 16531. See array_tu.cpp for why a
+    // difference and not a reduction.
+    return int(acc) - 16531;
+}

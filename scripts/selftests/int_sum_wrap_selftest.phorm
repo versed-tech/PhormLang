@@ -1,0 +1,121 @@
+// Self-test: a 32-bit sum built from a loop counter wraps where the counter does not.
+// The counter's no-wrap proof (it stays below an int bound) says nothing of `k + c`,
+// `k + k` or 64 additions of `k`: each is its own int add and wraps at its own value. Every
+// loop here sign-extends such a sum into an i64 total, so a pass that computes the sum at 64
+// bits and drops the extension (IndVarWiden), or that sums it in closed form as if it were
+// 64-bit (SCEV's degree-2 step), is off by 2^32 for every wrapped term. Each loop is short
+// and crosses its wrap point; the expected totals wrap every term by hand.
+import testkit;
+
+// k + c: wraps from k = 648.
+#noinline function add_const(int iters) -> i64 {
+    i64 acc = 0;
+    int k = 0;
+    while (k < iters) {
+        int s = k + 2147483000;
+        acc += s;
+        ++k;
+    }
+    return acc;
+}
+
+// A sum doubled on itself 21 times is k * 2^22: wraps from k = 512.
+#noinline function add_doubled(int iters) -> i64 {
+    i64 acc = 0;
+    int k = 0;
+    while (k < iters) {
+        int s = k + k;
+        for 0..21 : d { s = s + s; }
+        acc += s;
+        ++k;
+    }
+    return acc;
+}
+
+// k + k from a counter that starts high: wraps from k = 1073741824.
+#noinline function add_self(int lo, int hi) -> i64 {
+    i64 acc = 0;
+    for (int k = lo; k < hi; ++k) {
+        int s = k + k;
+        acc += s;
+    }
+    return acc;
+}
+
+// bench/kernels/nested.phorm's nested_rt, entered just below its wrap point: the 8x8 nest
+// sums to 2016 + 64k, which wraps from k = 33554401.
+#noinline function nest_sum(int lo, int hi) -> i64 {
+    i64 acc = 0;
+    int k = lo;
+    while (k < hi) {
+        int s = 0;
+        for 0..8 : i { for 0..8 : j { s = s + (int(i) * 8 + int(j)) + k; } }
+        acc += s;
+        ++k;
+    }
+    return acc;
+}
+
+// The same nest from a counter that starts at 0, as the kernel runs it, with a multiplier
+// in place of the long run: 2016 + 64 * (k * 65536) wraps from k = 512.
+#noinline function nest_scaled(int iters) -> i64 {
+    i64 acc = 0;
+    int k = 0;
+    while (k < iters) {
+        int t = k * 65536;
+        int s = 0;
+        for 0..8 : i { for 0..8 : j { s = s + (int(i) * 8 + int(j)) + t; } }
+        acc += s;
+        ++k;
+    }
+    return acc;
+}
+
+// A sum that provably fits keeps its closed form or its widened index; the value is the
+// same either way, and this pins it.
+#noinline function add_small(int iters) -> i64 {
+    i64 acc = 0;
+    int k = 0;
+    while (k < iters) {
+        int s = k + 7;
+        acc += s;
+        ++k;
+    }
+    return acc;
+}
+
+// `v`'s low 32 bits as a signed int.
+function wrap32(i64 v) -> i64 {
+    i64 w = v & 0xFFFFFFFF;
+    if (w >= 2147483648) { w -= 4294967296; }
+    return w;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    i64 want = 0;
+    for 0..i64(1000) : k { want += wrap32(k + 2147483000); }
+    fails += eq_u64("k + c", add_const(1000), want);
+
+    want = 0;
+    for 0..i64(1000) : k { want += wrap32(k * 4194304); }
+    fails += eq_u64("k doubled 22 times", add_doubled(1000), want);
+
+    want = 0;
+    for i64(1073741800)..i64(1073741900) : k { want += wrap32(k + k); }
+    fails += eq_u64("k + k from a high start", add_self(1073741800, 1073741900), want);
+
+    want = 0;
+    for i64(33554390)..i64(33554420) : k { want += wrap32(2016 + 64 * k); }
+    fails += eq_u64("8x8 nest across its wrap point", nest_sum(33554390, 33554420), want);
+
+    want = 0;
+    for 0..i64(1000) : k { want += wrap32(2016 + 64 * wrap32(k * 65536)); }
+    fails += eq_u64("8x8 nest of a scaled counter", nest_scaled(1000), want);
+
+    want = 0;
+    for 0..i64(1000) : k { want += k + 7; }
+    fails += eq_u64("k + 7", add_small(1000), want);
+    return fails;
+}

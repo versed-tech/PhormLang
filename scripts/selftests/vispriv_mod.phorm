@@ -1,0 +1,11 @@
+// module_private_reach_selftest: what an importer may NOT name, beside what it may use that
+// reaches it. The private helpers are reachable only through the exported functions.
+function _vp_helper(int x) -> int { return x + 100; }
+function<T> _vp_twice(T x) -> T { return x + x; }
+
+// Small, so it is transported for inlining and re-checked in the importer -- as this
+// module, which is how it can still call the private helper.
+export function vp_api(int x) -> int { return _vp_helper(x); }
+
+// A generic reaching a private generic: specialized in the importer, checked as this module.
+export function<T> vp_quad(T x) -> T { return _vp_twice(_vp_twice(x)); }

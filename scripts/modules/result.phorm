@@ -1,0 +1,105 @@
+// result.phorm — Result<E, T> error propagation type
+
+import string;
+// FOR THE `??` TOKEN, which `optional` registers and therefore owns. A second
+// registration is refused outright rather than merged, which is the right call --
+// two modules quietly disagreeing about an operator's precedence is not something
+// anyone would find by reading. So the overload below borrows the token instead,
+// and this import points the only direction that has no cycle in it: `optional`
+// imports nothing, and is the simpler of the two types.
+import optional;
+
+// =============================================================================
+// Result<E, T> — Generic result type for error propagation
+// First variant must be 'error' so postfix ! operator can propagate it.
+// =============================================================================
+
+export enum<E, T> Result : u8 { error(E), ok(T) };
+
+// A Result is never thrown away unread: a call statement dropping one is warned, since its
+// error would vanish. Handle it, propagate it with `!`, or keep it.
+#addTrait<E, T> Result<E, T> "MUST_USE";
+
+// `T!` is sugar for `Result<string, T>` — registered as a #typesuffix
+// here (the library, not the compiler, owns the `!` → Result mapping).
+// The sugar hardcodes `string` as the error type because the vast
+// majority of Phorm code propagates human-readable string errors
+// (File, FileRW, Socket, SocketRW, etc. all use string errors). Code
+// that wants a different error type writes the full `Result<E, T>`
+// form. Cross-module visible.
+#typesuffix T ! = Result<string, T>;
+
+// --- Postfix ! operator: unwrap ok or propagate error to caller ---
+
+// POSTFIX, said out loud. `!` is valid on both sides and means different things
+// there -- prefix is logical NOT -- so a declaration that did not say which would
+// be read as PREFIX by the tiebreak, and `!someResult` would then resolve to THIS
+// operator instead of to a negation. Silent wherever the enclosing function returns a
+// Result, because propagation is exactly what it can do.
+//
+// The test is for `ok`, the variant the fall-through reads: a payload read is guarded by
+// a test of its own tag, and the compiler drops a guard the code above it already decided.
+// Tested for `error`, the read of `.ok` would keep its guard on every success.
+export #inline operator<E, T> postfix ! (const Result<E, T> r) -> T {
+    if (r.tag != Result<E, T>::ok) {
+        #return #return_type::error(r.error);
+    }
+    return r.ok;
+}
+
+// A TEMPORARY or a `move(r)` binds here instead: the operand is this operator's to take
+// apart, so the payload MOVES out where the by-value form above copies it (that one takes
+// a named Result, a borrow the caller goes on using). For a payload that cannot be copied
+// this is the only form that compiles: `r!` on a named Result is refused, `move(r)!` is not.
+export #inline operator<E, T> postfix ! (Result<E, T>&& r) -> T {
+    if (r.tag != Result<E, T>::ok) {
+        #return #return_type::error(r.error);
+    }
+    return r.ok;
+}
+
+// `fail_with(msg)` returns `msg` as the error of the function it is written in, whatever its
+// Result: an early return, as `!` is. A failure the caller can act on (bad data, a missing file)
+// travels as a Result (Phorm has no exceptions); a broken invariant still panics.
+export #inline function fail_with(const string msg) -> void { #return #return_type::error(msg); }
+
+// --- Infix ?? operator: the value, or a default when it failed ---
+//
+// THE OTHER HALF OF `!`, and the one a caller needs when it is NOT itself fallible.
+// `!` propagates, which requires the enclosing function to return a Result; a great
+// many callers instead have a sensible fallback and no one to propagate to -- a
+// startup path composing a layout it just built, a status line with a placeholder.
+//
+// `Optional` carries the same operator with the same shape and precedence, so `??`
+// means one thing whichever fallible type is in hand.
+//
+// The operator itself is already registered (by `optional`, at precedence 3), and
+// registering it twice is not needed -- what a new overload adds is this type. Its operands
+// are const, as Optional's are: it only reads them, so a const result binds. And it tests
+// for `ok`, the variant it reads, as `!` does, so the read keeps no guard of its own.
+export #inline operator<E, T> ?? (const Result<E, T> r, const T default_val) -> T {
+    return r.tag == Result<E, T>::ok ? r.ok : default_val;
+}
+
+// --- must: the value, where an error cannot happen ---
+//
+// The third way to take a Result apart, for a caller that knows the call cannot fail where it
+// stands and has no one to propagate to and no fallback that would mean anything: a test
+// writing its scratch file, an algorithm making an internal call with dimensions it computed
+// itself. An error there is a broken invariant, so it panics, naming the error -- where a
+// dropped Result would have let it vanish.
+export function<E, T> must(const Result<E, T> r) -> T {
+    if (r.tag != Result<E, T>::ok) { panic(`a call that cannot fail here failed: {r.error}`); }
+    return r.ok;
+}
+
+// A temporary's value moved out, not copied: `must(json_parse(text))` copied the whole tree.
+export function<E, T> must(Result<E, T>&& r) -> T {
+    if (r.tag != Result<E, T>::ok) { panic(`a call that cannot fail here failed: {r.error}`); }
+    #if (needs_cleanup<T>())
+    return move(r.ok);
+    #else
+    return r.ok;
+    #endif
+}
+

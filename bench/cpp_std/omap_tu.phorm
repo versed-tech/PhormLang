@@ -1,0 +1,65 @@
+// omap_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for omap,
+// matched operation-for-operation against omap_tu.cpp.
+//
+// The exerciser body lives in `exercise_omap.phorm`; this file contributes only the RUNGS and
+// the calls that specialize over them.
+//
+// THE RUNGS ARE KEY/VALUE PAIRS, as umap's are, but the axis is exercised differently: three
+// value shapes against an int key (scalar, trivial aggregate, owning) plus one MANAGED
+// ORDERED key, which is the shape that forces the retire/destroy paths on the KEY array
+// specifically -- where umap's fourth rung varied the key's hash overload instead.
+//
+// IMPORTS ONLY `omap` (which pulls array + pair), NOT `std` -- the fairness requirement a C++
+// TU imposes by only paying for the headers it includes.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with omap_tu.cpp: same rungs, same order.
+import omap;
+import exercise_omap;
+
+struct Point {
+    int x;
+    int y;
+};
+
+struct Owning {
+    int[] tags;
+};
+
+struct OKey {
+    int a;
+    int[] tags;
+};
+
+operator == (OKey x, OKey y) -> bool { return x.a == y.a; }
+operator <  (OKey x, OKey y) -> bool { return x.a < y.a; }
+operator >  (OKey x, OKey y) -> bool { return x.a > y.a; }
+
+function main() -> int {
+    int[] ki;
+    OKey[] ko;
+    for 0..(OMAP_N + 1) : i {
+        push(ki, int(i));
+        OKey k;
+        k.a = int(i);
+        push(k.tags, int(i));
+        push(ko, k);
+    }
+    Point p1; p1.x = 1; p1.y = 2;
+    Point p2; p2.x = 3; p2.y = 4;
+    Owning o1;
+    push(o1.tags, 1);
+    Owning o2;
+    push(o2.tags, 1);
+    push(o2.tags, 2);
+
+    size_t acc = 0;
+    acc += exercise_omap(ki, 7, 11);        // scalar value
+    acc += exercise_omap(ki, p1, p2);       // trivial aggregate value
+    acc += exercise_omap(ki, o1, o2);       // OWNING value
+    acc += exercise_omap(ko, 7, 11);        // MANAGED ORDERED key
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form".
+    // `exercise_omap` returns 686 for every K and V, so four rungs give 2744.
+    return int(acc) - 2744;
+}

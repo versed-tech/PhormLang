@@ -1,0 +1,115 @@
+// Self-test: returning a FIELD of a by-value parameter, which is what `!` does
+// (`return r.ok;`). The parameter is a borrow of the caller's value, which the caller
+// still destroys, so the returned field must leave the source as the type requires:
+//
+//   move-only (copy ctor deleted)  moved out: the source is emptied, one destroy.
+//   user copy ctor                 copied BY that ctor, which owns what a copy means.
+//   neither                        copied field by field.
+//
+// A field-by-field copy in every case would destroy a move-only type's resource twice,
+// once while still in use (a statement whose handle the temporary Result already freed),
+// and would skip a user copy ctor (sqlite's Stmt re-prepares, odbc's DbState
+// reconnects). Address-carried payloads only: a register-sized one takes another path.
+// The value is the oracle: every count below is exact.
+import string;
+import array;
+import umap;
+import result;
+import testkit;
+
+int g_freed;
+int g_copied;
+
+// Move-only and address-carried: a raw resource plus fields that need cleanup.
+struct Res { u8* handle; Array<string> cols; umap<string, int> idx; int n; };
+function Res() -> Res { Res r; return r; }
+function Res(Res* src) -> Res = delete;
+function Res(Res&& src) -> Res {
+    Res r;
+    memcpy(&r, &src, sizeof<Res>());
+    memset(&src, 0, sizeof<Res>());
+    return r;
+}
+destructor Res { if (this.handle !=@ null) { ++g_freed; this.handle =@ null; } }
+
+function make(u8* h) -> Result<string, Res> {
+    Res r;
+    r.handle =@ h;
+    push(r.cols, string("c"));
+    return Result<string, Res>::ok(r);
+}
+function make_fwd(u8* h) -> Result<string, Res> { return make(h); }
+
+function take(u8* h) -> Result<string, int> {
+    Res x = make(h)!;
+    int freed_while_held = g_freed;
+    bool intact = x.handle ==@ h && x.cols.len() == 1;
+    return Result<string, int>::ok(intact ? freed_while_held : -1);
+}
+function take_fwd(u8* h) -> Result<string, int> {
+    Res x = make_fwd(h)!;
+    int freed_while_held = g_freed;
+    bool intact = x.handle ==@ h && x.cols.len() == 1;
+    return Result<string, int>::ok(intact ? freed_while_held : -1);
+}
+
+// A user copy constructor that does real work, the way a reconnect does: the copy
+// gets its own resource. Each copy and each destroy is counted.
+struct Conn { u8* handle; string name; Array<int> pad; };
+function Conn() -> Conn { Conn c; return c; }
+function Conn(const Conn* src) -> Conn {
+    Conn c;
+    c.handle =@ alloc(8);
+    c.name = src.name;
+    ++g_copied;
+    return c;
+}
+destructor Conn { if (this.handle !=@ null) { ++g_freed; free(this.handle); this.handle =@ null; } }
+
+struct Pair { Conn conn; int tag; };
+function conn_of(Pair p) -> Conn { return p.conn; }
+
+function rewrap(Result<string, string> x) -> Result<string, string> {
+    return Result<string, string>::ok(x!);
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- a move-only payload through ! ---
+    {
+        u8* h = alloc(8);
+        g_freed = 0;
+        fails += eq_i("move-only through !: nothing freed while held", take(h).ok, 0);
+        fails += eq_i("and destroyed once", g_freed, 1);
+        g_freed = 0;
+        fails += eq_i("forwarded, then !: nothing freed while held", take_fwd(h).ok, 0);
+        fails += eq_i("and destroyed once", g_freed, 1);
+        free(h);
+    }
+
+    // --- a user copy ctor is the copy ---
+    {
+        g_freed = 0;
+        g_copied = 0;
+        {
+            Pair p;
+            p.conn.handle =@ alloc(8);
+            p.conn.name = "primary";
+            Conn c = conn_of(p);
+            fails += eq_i("a returned field is copied by its copy ctor", g_copied, 1);
+            fails += ok("into its own resource", c.handle !=@ p.conn.handle);
+            fails += ok("with the copied value", c.name == "primary");
+        }
+        fails += eq_i("each of the two destroyed once", g_freed, 2);
+    }
+
+    // --- a copyable payload through ! is still a copy ---
+    {
+        Result<string, string> r = Result<string, string>::ok(string("kept"));
+        string s = rewrap(r).ok;
+        fails += ok("a copyable payload through ! is copied", s == "kept" && r.ok == "kept");
+    }
+
+    return fails;
+}

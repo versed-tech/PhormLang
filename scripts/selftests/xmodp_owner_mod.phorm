@@ -1,0 +1,22 @@
+// actor_preempt_owned_selftest's owner: a module with an actor OF ITS OWN calling into another
+// module's loop and copying another module's struct. The program does not see this actor's code;
+// only this module's compile does.
+import string;
+import xmodp_leaf_mod;
+int xo_pre = 0;
+int xo_sum = 0;
+actor xo_worker(int n) {
+    xl_spin(n);
+    XLBox b = xl_box(7);
+    XLBox copy = b;
+    xo_sum = copy.v + int(len(copy.name));
+    xo_pre = actor_preemption_count(self());
+}
+export function xo_run(int n) -> int {
+    xo_pre = 0;
+    xo_sum = 0;
+    actor<xo_worker>* a = spawn(xo_worker, n);
+    while (alive(a)) { }
+    return xo_pre;
+}
+export function xo_last_sum() -> int { return xo_sum; }

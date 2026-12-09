@@ -1,0 +1,32 @@
+// Regression: the synthesized destructor of a buffer of owning elements
+// (`__dtor_Array<int><2>`) needs an epilogue, or after dropping its last element it runs
+// off the end of the function. Assigning over such a buffer destroys the old value.
+import array;
+import testkit;
+
+function mk(int a, int b) -> int[]<2> {
+    int[]<2> r;
+    push(r[0], a);
+    push(r[1], b);
+    return r;
+}
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+
+    int[]<2> t;
+    int[]<2> u;
+    push(u[0], 7);
+    t = u;
+    fails += eq_i("assigned over an empty buffer", t[0][0], 7);
+
+    push(t[1], 9);
+    t = u;
+    fails += eq_i("assigned over a populated buffer", int(len(t[1])), 0);
+
+    int[]<2>* p = &t;
+    *p = mk(20, 21);
+    fails += eq_i("stored through a pointer", t[0][0] + t[1][0], 41);
+    return fails;
+}

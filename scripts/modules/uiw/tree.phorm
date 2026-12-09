@@ -1,0 +1,524 @@
+// Tree -- an indented list of names that expand and collapse.
+//
+// A directory listing. It scrolls through the kit's viewport rather than a
+// hand-rolled scroll of its own.
+//
+// A LEAF WIDGET, like logview and unlike stack or tabs. Its items are rows of its
+// own content, NOT nodes of the WidgetTree -- so it exports no `children`, adopts
+// nothing, and never touches the child machinery. That distinction is worth stating
+// because the word "tree" means two things in this kit: the WIDGET TREE is the
+// forest of windows and panes, and this is a widget that happens to draw a
+// hierarchy inside one pane. Nothing here is a `WidgetTree` node.
+//
+// WHERE THE ACCENT GOES (as in Zed): on VCS STATE, not on file type. A tree
+// tinted by extension tells you what you already know from the name, while one
+// tinted by status tells you what changed since you last looked. The mapping is to SEMANTIC tokens rather than to
+// literal colours, so a theme pack retints every state at once.
+import ui;
+import ui_core;
+import array;
+import string;
+
+// Repository status for a row. NONE is the overwhelming majority, so it is 0 and
+// costs a zeroed field rather than a decision.
+export const u8 VCS_NONE      = u8(0);
+export const u8 VCS_MODIFIED  = u8(1);
+export const u8 VCS_ADDED     = u8(2);
+export const u8 VCS_UNTRACKED = u8(3);
+export const u8 VCS_CONFLICT  = u8(4);
+export const u8 VCS_IGNORED   = u8(5);
+
+export struct Item {
+    string name;
+    // DEPTH, NOT A CHILD LIST. The items are held in pre-order with a depth each,
+    // which is what a paint actually walks: rows top to bottom. A nested node type
+    // would have to be flattened into exactly this on every paint, and it would
+    // reintroduce stored child indices -- the hazard the widget forest exists to
+    // avoid -- for no gain, since nothing here reparents.
+    i32 depth;
+    bool isDir;
+    bool expanded;
+    u8 vcs;
+};
+
+export struct State {
+    // What this pane calls itself; a tab bar draws it, through the walker
+    // forwarding `label()`.
+    string name;
+
+    // Pre-order: a directory is immediately followed by its contents at depth+1.
+    Item[] items;
+
+    int scroll;
+    // THE CURSOR IS AN ITEM INDEX, not a visible-row number. Collapsing a folder
+    // changes which rows are on screen but not which item the user had selected,
+    // and an index into the visible rows would silently come to mean a different
+    // file the moment anything above it folded away.
+    int cursor;
+
+    // Rows the last paint had available. A scroll clamp needs it, and height is
+    // only known at paint time.
+    int viewRows;
+
+    // The row pitch and character advance the last paint used, so a press -- which
+    // arrives in PIXELS -- can be turned into the row and column it landed on.
+    i32 lineH;
+    i32 charW;
+
+    // THE VISIBLE ROWS, CACHED, and rebuilt only when the structure changes.
+    //
+    // Visibility is one rule -- an item is hidden when any ancestor is a collapsed
+    // directory -- and it is needed by the paint, by every cursor move and by the
+    // hit test. Recomputing it at each of those would be three statements of one
+    // rule, free to drift; asking per item instead is quadratic on a listing that
+    // can hold thousands of rows. Caching it states the rule ONCE and pays for it
+    // only when something folds.
+    int[] visible;
+    bool dirty;
+
+    // The item the user asked to OPEN by clicking the row already selected, until the app
+    // takes it; -1 for none. (Enter is the app's: it reads `selected`.)
+    int activated;
+
+    // The scrollbar, while it is held.
+    ScrollDrag bar;
+};
+
+export function State() -> State {
+    State result;
+    result.scroll = 0;
+    result.cursor = 0;
+    result.viewRows = 0;
+    result.dirty = true;
+    result.activated = -1;
+    return result;
+}
+
+// The item to open, once: -1 when nothing was asked for since the last take.
+export function take_activated(State* t) -> int {
+    int a = t.activated;
+    t.activated = -1;
+    return a;
+}
+
+// --- the visible set ---------------------------------------------------------
+
+// ONE FORWARD PASS, and the only place the visibility rule is written.
+//
+// `hideBelow` is the depth of the collapsed directory currently swallowing rows,
+// or -1. Everything deeper than it is hidden; the first item at that depth or
+// shallower ends its run. That handles nesting without recursion and without
+// looking backwards, because pre-order guarantees a directory's contents follow it
+// contiguously.
+function _refresh(State* t) -> void {
+    if (!t.dirty) { return; }
+    t.visible.clear();
+    i32 hideBelow = i32(-1);
+    for 0..len(t.items) : i {
+        Item* it = &t.items[i];
+        if (hideBelow >= i32(0)) {
+            if (it.depth > hideBelow) { continue; }
+            hideBelow = i32(-1);
+        }
+        t.visible.push(int(i));
+        if (it.isDir && !it.expanded) { hideBelow = it.depth; }
+    }
+    t.dirty = false;
+}
+
+// Where an item sits among the visible rows, or -1 when it is folded away.
+function _row_of(State* t, int item) -> int {
+    for 0..len(t.visible) : i {
+        if (t.visible[i] == item) { return int(i); }
+    }
+    return -1;
+}
+
+// The number of rows currently on screen. Public because a caller sizing a pane
+// around its content needs it, and it is what `max_scroll` is measured against.
+export function visible_count(State* t) -> int {
+    _refresh(t);
+    return int(t.visible.len());
+}
+
+// --- building ----------------------------------------------------------------
+
+// Append a row. Pre-order is the CALLER's contract: a directory's contents follow
+// it immediately at depth+1. Stated rather than enforced, because enforcing it
+// would mean rejecting a partially built listing halfway through a walk that has
+// no way to go back.
+//
+// Directories start EXPANDED, which is what a listing of a project the user just
+// opened should show -- a tree that opens entirely folded makes the first
+// interaction "reveal what I asked for".
+export function add(State* t, string name, i32 depth, bool isDir) -> int {
+    Item it;
+    it.name = name;
+    it.depth = depth;
+    it.isDir = isDir;
+    it.expanded = isDir;
+    it.vcs = VCS_NONE;
+    t.items.push(move(it));
+    t.dirty = true;
+    return int(t.items.len()) - 1;
+}
+
+export function set_vcs(State* t, int item, u8 vcs) -> void {
+    if (item < 0 || item >= int(t.items.len())) { return; }
+    t.items[size_t(item)].vcs = vcs;
+}
+
+export function clear_items(State* t) -> void {
+    t.items.clear();
+    t.visible.clear();
+    t.cursor = 0;
+    t.scroll = 0;
+    t.dirty = true;
+}
+
+export function count(State* t) -> int { return int(t.items.len()); }
+
+export function item_name(State* t, int item) -> string {
+    if (item < 0 || item >= int(t.items.len())) { return ""; }
+    return t.items[size_t(item)].name;
+}
+
+// The item under the cursor, or -1 for an empty listing. What a caller asks after
+// an Enter to find out what to open.
+export function selected(State* t) -> int {
+    _refresh(t);
+    if (t.visible.len() == 0) { return -1; }
+    return t.cursor;
+}
+
+export function selected_name(State* t) -> string {
+    return item_name(t, selected(t));
+}
+
+// --- folding -----------------------------------------------------------------
+
+export function set_expanded(State* t, int item, bool on) -> void {
+    if (item < 0 || item >= int(t.items.len())) { return; }
+    Item* it = &t.items[size_t(item)];
+    if (!it.isDir || it.expanded == on) { return; }
+    it.expanded = on;
+    t.dirty = true;
+}
+
+export function toggle(State* t, int item) -> void {
+    if (item < 0 || item >= int(t.items.len())) { return; }
+    Item* it = &t.items[size_t(item)];
+    if (!it.isDir) { return; }
+    set_expanded(t, item, !it.expanded);
+}
+
+// The directory that CONTAINS this item, or -1 at the top level. The nearest
+// preceding row one level shallower, which pre-order makes a backwards scan.
+export function parent_of(State* t, int item) -> int {
+    if (item <= 0 || item >= int(t.items.len())) { return -1; }
+    i32 d = t.items[size_t(item)].depth;
+    if (d <= i32(0)) { return -1; }
+    for 0..size_t(item) : back {
+        int j = item - 1 - int(back);
+        if (t.items[size_t(j)].depth < d) { return j; }
+    }
+    return -1;
+}
+
+// --- painting ----------------------------------------------------------------
+
+// The style a row's name is lettered in. SEMANTIC, so a pack decides what
+// "modified" looks like: this file only says which rows share a fate.
+//
+// IGNORED is the interesting one and the reason `muted` is not just a fallback --
+// Zed dims gitignored entries away rather than colouring them, so the absence of
+// colour IS the state.
+//
+// NAMES, so the right-hand side is something a pack can define and qualify by
+// context rather than a fixed index into one global colour table.
+function _vcs_style(u8 vcs) -> string {
+    if (vcs == VCS_MODIFIED)  { return "warn"; }
+    if (vcs == VCS_ADDED)     { return "success"; }
+    if (vcs == VCS_UNTRACKED) { return "info"; }
+    if (vcs == VCS_CONFLICT)  { return "error"; }
+    if (vcs == VCS_IGNORED)   { return "muted"; }
+    return "default";
+}
+
+// You can only scroll by the rows that do NOT fit.
+export function max_scroll(State* t) -> int {
+    _refresh(t);
+    int visible = t.viewRows;
+    if (visible < 1) { visible = 1; }
+    int m = int(t.visible.len()) - visible;
+    if (m < 0) { m = 0; }
+    return m;
+}
+
+// TWO COLUMNS OF INDENT PER LEVEL, which is enough to read as a hierarchy and
+// cheap enough that a deep path still leaves room for the name. The marker sits in
+// the column the indent ends at, so names at one level all start together whether
+// or not their neighbours are folders.
+const i32 _INDENT = i32(2);
+
+export function paint(UiCore* c, State* t, Rect rpx, bool focused) -> void {
+    _refresh(t);
+    TextMetrics tm = text_metrics(c, "default");
+    t.lineH = tm.lineH;
+    t.charW = tm.charW;
+    i32 cw = tm.charW;
+    // One item per ROW of the tree's line; `rpx` places them.
+    Rect r = Rect(0, 0, rpx.w / cw, rpx.h / tm.lineH);
+
+    t.viewRows = r.h;
+    if (r.w <= 0 || r.h <= 0) { return; }
+
+    // THE CURSOR IS NOT KEPT ON SCREEN HERE: doing it every paint would undo every
+    // wheel scroll that left the selection behind. A key move reveals it (`_reveal`), which
+    // is what keeps the next Up or Down from appearing to do nothing.
+    int m = max_scroll(t);
+    if (t.scroll > m) { t.scroll = m; }
+    if (t.scroll < 0) { t.scroll = 0; }
+
+    int total = int(t.visible.len());
+    for 0..r.h : row {
+        int vi = t.scroll + int(row);
+        if (vi >= total) { break; }
+        int item = t.visible[size_t(vi)];
+        Item* it = &t.items[size_t(item)];
+
+        // The selected row is a BAND across the full width, for the reason
+        // logview's is: a highlight that stops at the last character makes a
+        // listing of ragged names hard to read as one selection.
+        i32 y = rpx.y + row * tm.lineH;
+        u32 rowBg = COLOR_DEFAULT;
+        if (item == t.cursor) {
+            rowBg = style_of(c, "selection").bg;
+            decor_bg(&c.decor, Rect(rpx.x, y, rpx.w, tm.lineH), rowBg);
+        }
+
+        i32 col = r.x + it.depth * _INDENT;
+        if (col >= r.x + r.w) { continue; }
+        i32 right = rpx.x + rpx.w;
+
+        // ASCII MARKERS, and that is a rendering constraint rather than a taste.
+        // The atlas rasterizes a codepoint the first time it is SEEN, so a
+        // triangle would draw as the missing-glyph box on the frame it first
+        // appears -- visible exactly when a tree is first shown. '+' and '-' are
+        // in every atlas already, and they are the older convention anyway.
+        if (it.isDir) {
+            i32 mx = rpx.x + col * cw;
+            put_line_text(c, mx, y, right - mx, it.expanded ? string("-") : string("+"),
+                          "muted", rowBg);
+        }
+        col += i32(2);
+        if (col >= r.x + r.w) { continue; }
+
+        // A directory's NAME carries the state colour, which is what makes a
+        // modified folder findable while its contents are folded away -- the point
+        // of colouring by state -- and its weight comes from `tree-dir`, a root
+        // context the pack makes bold, so the colour stays the state's.
+        size_t pushed = 0;
+        if (it.isDir) {
+            string[] ctx;
+            ctx.push(string("tree-dir"));
+            ctx_push(c, ctx);
+            pushed = 1;
+        }
+        i32 nx = rpx.x + col * cw;
+        put_line_text(c, nx, y, right - nx, it.name, _vcs_style(it.vcs), rowBg);
+        if (pushed > 0) { ctx_pop(c, pushed); }
+    }
+
+    // The scrollbar is an overlay, shown whenever the listing overflows: it is also the
+    // handle that scrolls it, so it is there to be taken before anything has scrolled.
+    // `paint_scrollbar` counts from the far end, hence `m - scroll`.
+    if (total > int(r.h) && r.w >= 1) {
+        // One style for the whole instrument, exactly as in logview -- colour,
+        // translucency and width together.
+        ResolvedStyle sb = style_of(c, "scrollbar");
+        paint_scrollbar(&c.decor, scrollbar_strip(rpx, cw, AXIS_VERTICAL),
+                        sb.fg, total, r.h, m - t.scroll, sb.outlineWidth.top,
+                        AXIS_VERTICAL);
+    }
+}
+
+function _cells(string s) -> i32 {
+    i32 n = 0;
+    size_t pos = 0;
+    while (pos < s.len()) { next_codepoint(s, &pos); ++n; }
+    return n;
+}
+
+// The widest visible row, plus a column for the scrollbar: what a pane fitted to this
+// listing needs.
+export function content_width(UiCore* c, State* t) -> i32 {
+    _refresh(t);
+    i32 cols = 0;
+    for t.visible : item {
+        int at = item;
+        Item* it = &t.items[size_t(at)];
+        i32 w = it.depth * _INDENT + 2 + _cells(it.name);
+        if (w > cols) { cols = w; }
+    }
+    return (cols + 1) * text_metrics(c, "default").charW;
+}
+
+// Every visible row.
+export function measure(UiCore* c, State* t, Rect r) -> Extent {
+    _refresh(t);
+    return Extent(0, i32(t.visible.len()) * text_metrics(c, "default").lineH);
+}
+
+// --- input -------------------------------------------------------------------
+
+// Move the cursor by whole VISIBLE rows, which is what the user sees moving. A
+// step counted in items would skip a folded directory's contents invisibly and
+// feel like a stuck key.
+function _move(State* t, int delta) -> void {
+    _refresh(t);
+    if (t.visible.len() == 0) { return; }
+    int row = _row_of(t, t.cursor);
+    if (row < 0) { row = 0; }
+    row += delta;
+    if (row < 0) { row = 0; }
+    if (row >= int(t.visible.len())) { row = int(t.visible.len()) - 1; }
+    t.cursor = t.visible[size_t(row)];
+    _reveal(t);
+}
+
+// Scroll so the cursor's row is on screen, after a key moved it.
+function _reveal(State* t) -> void {
+    int row = _row_of(t, t.cursor);
+    if (row < 0 || t.viewRows < 1) { return; }
+    if (row < t.scroll) { t.scroll = row; }
+    if (row >= t.scroll + t.viewRows) { t.scroll = row - t.viewRows + 1; }
+}
+
+// LEFT AND RIGHT ARE THE FOLD, which is the convention every file tree uses and
+// the reason this widget needs no separate binding for it: Right opens a folder or
+// steps into its first child, Left closes one or steps out to its parent. A user
+// who never learns the two extra behaviours still gets the obvious one.
+export function key(State* t, KeyEvent k) -> WidgetCmd {
+    _refresh(t);
+    int page = t.viewRows > 1 ? t.viewRows - 1 : 1;
+
+    if (k.code == KeyCode::Up())       { _move(t, -1);    return cmd_consumed(); }
+    if (k.code == KeyCode::Down())     { _move(t, 1);     return cmd_consumed(); }
+    if (k.code == KeyCode::PageUp())   { _move(t, -page); return cmd_consumed(); }
+    if (k.code == KeyCode::PageDown()) { _move(t, page);  return cmd_consumed(); }
+    if (k.code == KeyCode::Home())     { _move(t, -int(t.items.len()) - 1); return cmd_consumed(); }
+    if (k.code == KeyCode::End())      { _move(t, int(t.items.len()) + 1);  return cmd_consumed(); }
+
+    if (k.code == KeyCode::Right()) {
+        int cur = t.cursor;
+        if (cur < 0 || cur >= int(t.items.len())) { return cmd_consumed(); }
+        Item* it = &t.items[size_t(cur)];
+        if (it.isDir && !it.expanded) { set_expanded(t, cur, true); return cmd_consumed(); }
+        // Already open, or a file: step INTO it. The next visible row is the first
+        // child of an open directory, which is what makes Right feel like descent
+        // rather than a switch that only works once.
+        _move(t, 1);
+        return cmd_consumed();
+    }
+
+    if (k.code == KeyCode::Left()) {
+        int cur = t.cursor;
+        if (cur < 0 || cur >= int(t.items.len())) { return cmd_consumed(); }
+        Item* it = &t.items[size_t(cur)];
+        if (it.isDir && it.expanded) { set_expanded(t, cur, false); return cmd_consumed(); }
+        int up = parent_of(t, cur);
+        if (up >= 0) {
+            t.cursor = up;
+            _reveal(t);
+        }
+        return cmd_consumed();
+    }
+
+    // SPACE FOLDS, Enter does not: Enter is how a caller is told to OPEN the
+    // selection, and a folder that both toggled and reported an activation would
+    // make "open" mean two things. Ignored rather than consumed, so the app's
+    // binding sees it.
+    // UNMODIFIED space, so a Ctrl+Space bound by the application still reaches it.
+    if (is_text_key(k) && k.ch == u32(' ')) {
+        toggle(t, t.cursor);
+        return cmd_consumed();
+    }
+
+    return cmd_ignore();
+}
+
+// The pointer moving with the press still held: the scrollbar follows it.
+export function mouse_drag(State* t, Rect r, i32 x, i32 y) -> WidgetCmd {
+    _refresh(t);
+    if (t.lineH < 1 || t.charW < 1) { return cmd_ignore(); }
+    if (!scroll_drag(&t.bar, scrollbar_strip(r, t.charW, AXIS_VERTICAL),
+                     int(t.visible.len()), int(r.h / t.lineH), &t.scroll, x, y,
+                     AXIS_VERTICAL)) {
+        return cmd_ignore();
+    }
+    return cmd_consumed();
+}
+
+export function wheel(State* t, int lines) -> WidgetCmd {
+    _refresh(t);
+    t.scroll -= lines;
+    int m = max_scroll(t);
+    if (t.scroll > m) { t.scroll = m; }
+    if (t.scroll < 0) { t.scroll = 0; }
+    return cmd_consumed();
+}
+
+// A click SELECTS, and a click on a directory's marker column FOLDS. Two outcomes
+// from one gesture, separated by where in the row the press landed -- which is how
+// every file tree behaves and why the marker gets a column of its own.
+export function mouse_press(State* t, Rect r, i32 x, i32 y) -> WidgetCmd {
+    _refresh(t);
+    if (r.w <= 0 || r.h <= 0) { return cmd_ignore(); }
+    // PIXELS IN, rows and columns out, at the pitch the last paint drew at. Before a
+    // paint there is no pitch, and nothing drawn to have clicked on.
+    if (t.lineH < 1 || t.charW < 1) { return cmd_ignore(); }
+    // THE SCROLLBAR FIRST: a press on it scrolls, and the drag that follows moves it.
+    int rows = int(r.h / t.lineH);
+    if (scroll_press(&t.bar, scrollbar_strip(r, t.charW, AXIS_VERTICAL),
+                     int(t.visible.len()), rows, &t.scroll, x, y, AXIS_VERTICAL)) {
+        return cmd_consumed();
+    }
+    i32 row = (y - r.y) / t.lineH;
+    if (y < r.y || row >= r.h / t.lineH) { return cmd_ignore(); }
+    int vi = t.scroll + int(row);
+    if (vi < 0 || vi >= int(t.visible.len())) { return cmd_ignore(); }
+
+    int item = t.visible[size_t(vi)];
+    bool again = item == t.cursor;
+    t.cursor = item;
+    Item* it = &t.items[size_t(item)];
+    i32 markX = r.x + it.depth * _INDENT * t.charW;
+    if (it.isDir && x >= markX && x < markX + i32(2) * t.charW) {
+        toggle(t, item);
+    } else if (again) {
+        // A click on the row already selected opens it, the way Enter does.
+        t.activated = item;
+    }
+    return cmd_consumed();
+}
+
+// --- the contract ------------------------------------------------------------
+
+export function focusable(State* t) -> bool { return true; }
+
+// Interactive when the listing does not fit, on the same terms as logview: a pane
+// that cannot scroll and holds no selection has nothing for the pointer to do.
+export function interactive(UiCore* c, State* t, Rect r) -> bool {
+    _refresh(t);
+    return t.visible.len() > 0;
+}
+
+export function label(State* t) -> string { return t.name; }
+export function set_name(State* t, string name) -> void { t.name = name; }
+
+export function contexts(State* t) -> string[] {
+    string[] out;
+    out.push(string("tree"));
+    return out;
+}

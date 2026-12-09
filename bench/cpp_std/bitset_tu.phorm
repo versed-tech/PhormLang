@@ -1,0 +1,45 @@
+// bitset_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for bitset,
+// matched operation-for-operation against bitset_tu.cpp.
+//
+// The exerciser bodies live in `exercise_bitset.phorm`; this file contributes only the RUNGS
+// and the calls that specialize over them.
+//
+// THE RUNGS ARE N, NOT ELEMENT TYPES, which is what this container adds to the corpus. A
+// bitset has no element type; its only axis is N, and in the fixed-size set N SELECTS THE
+// STORAGE TYPE through the `#if` in the struct body. So 8 / 16 / 32 / 128 is not four sizes of
+// one struct -- it is one rung per storage branch (u8, u16, u32, and the multi-word u64), each
+// a structurally different type. array_tu, deque_tu and small_array_tu hold their type axis
+// fixed at three element types for the opposite reason: there the SHAPE is constant and only T
+// moves.
+//
+// The growing set is not a template, so it is exercised once and contributes a fixed cost,
+// the same role the baseline rung plays in the ladder.
+//
+// IMPORTS ONLY `bitset` (which pulls array + bits + memory), NOT `std` -- the fairness
+// requirement a C++ TU imposes by only paying for the headers it includes. That is also why
+// `main` returns its accumulator instead of printing it.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with bitset_tu.cpp: same rungs, same order.
+import bitset;
+import exercise_bitset;
+
+function main() -> int {
+    size_t acc = 0;
+    acc += exercise_bitset<8>();      // u8 word
+    acc += exercise_bitset<16>();     // u16 word
+    acc += exercise_bitset<32>();     // u32 word
+    acc += exercise_bitset<128>();    // u64 words, multi-word
+    acc += exercise_bitset_dyn();     // the growing set, once
+    // Predicted: (2*8+33) + (2*16+33) + (2*32+33) + (2*128+33) + 352
+    //          = 49 + 65 + 97 + 289 + 352 = 852.
+    //
+    // RETURN THE DIFFERENCE, NOT THE VALUE. The TU is compiled by the ladder driver with
+    // --norun, so on the measured path nobody looks at the result at all; the only time it is
+    // read is the correctness check, and there the useful answer is pass/fail. A difference
+    // makes 0 mean "matched the closed form" and anything else mean "did not", which is what
+    // an exit code is for. Returning the value itself would make the check a lookup of a
+    // magic number that has to be kept in sync in a second place.
+    return int(acc) - 852;
+}

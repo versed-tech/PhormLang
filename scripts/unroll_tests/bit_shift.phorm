@@ -1,0 +1,2 @@
+import string;
+function main() -> int { int h=1; for 0..10 : i { h = (h << 1) + int(i); } print(`r={h}`); return 0; }

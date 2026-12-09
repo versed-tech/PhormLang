@@ -1,0 +1,267 @@
+// householder_numtest.phorm -- QR and LQ by Householder reflectors against properties that
+// need no outside library. The LAPACK comparison is bench/blas/eigen_check.phorm.
+//
+//   * ?geqrf then ?orgqr: Q orthonormal (|Q^T Q - I| <= c m eps) and Q R = A (<= c (m + n) eps
+//     |A|); ?gelqf then ?orglq the same for L Q. Shapes past the blocked crossover (NX 128) so
+//     the panel loop and its block reflectors run, tall, wide, square, 0 and 1. Both layouts
+//     (row-major runs the dual factorization), padded leading dimensions, f64 and f32.
+//   * ?ormqr / ?ormlq, both sides and both transposes, against the explicit full Q;
+//   * ?gebrd: Q and P formed by ?ormbr on I orthogonal, Q B P^T = A with B upper iff m >= n,
+//     d and e left in A, and ?ormbr's other forms of both factors against the formed ones;
+//   * the argument positions LAPACKE names.
+//
+// COMPILED ONLY: the references are plain triple loops over shapes up to 300 x 200.
+// selftest-configs: jit-O0 jit-O2
+import std;
+import rng;
+import blas;
+import householder;
+import blas_testkit;   // absd, position_of, fill_random
+import testkit;
+
+function geqrf_v(Layout l, i64 m, i64 n, double* a, i64 lda, double* tau) -> BlasResult { return dgeqrf(l, m, n, a, lda, tau, null, 0); }
+function geqrf_v(Layout l, i64 m, i64 n, float* a, i64 lda, float* tau) -> BlasResult { return sgeqrf(l, m, n, a, lda, tau, null, 0); }
+function gelqf_v(Layout l, i64 m, i64 n, double* a, i64 lda, double* tau) -> BlasResult { return dgelqf(l, m, n, a, lda, tau, null, 0); }
+function gelqf_v(Layout l, i64 m, i64 n, float* a, i64 lda, float* tau) -> BlasResult { return sgelqf(l, m, n, a, lda, tau, null, 0); }
+function orgqr_v(Layout l, i64 m, i64 n, i64 k, double* a, i64 lda, const double* tau) -> BlasResult { return dorgqr(l, m, n, k, a, lda, tau, null, 0); }
+function orgqr_v(Layout l, i64 m, i64 n, i64 k, float* a, i64 lda, const float* tau) -> BlasResult { return sorgqr(l, m, n, k, a, lda, tau, null, 0); }
+function orglq_v(Layout l, i64 m, i64 n, i64 k, double* a, i64 lda, const double* tau) -> BlasResult { return dorglq(l, m, n, k, a, lda, tau, null, 0); }
+function orglq_v(Layout l, i64 m, i64 n, i64 k, float* a, i64 lda, const float* tau) -> BlasResult { return sorglq(l, m, n, k, a, lda, tau, null, 0); }
+function orm_v(bool lq, Layout l, Side s, Transpose t, i64 m, i64 n, i64 k, const double* a, i64 lda, const double* tau,
+               double* c, i64 ldc) -> BlasResult {
+    return lq ? dormlq(l, s, t, m, n, k, a, lda, tau, c, ldc, null, 0) : dormqr(l, s, t, m, n, k, a, lda, tau, c, ldc, null, 0);
+}
+function orm_v(bool lq, Layout l, Side s, Transpose t, i64 m, i64 n, i64 k, const float* a, i64 lda, const float* tau,
+               float* c, i64 ldc) -> BlasResult {
+    return lq ? sormlq(l, s, t, m, n, k, a, lda, tau, c, ldc, null, 0) : sormqr(l, s, t, m, n, k, a, lda, tau, c, ldc, null, 0);
+}
+function gebrd_v(Layout l, i64 m, i64 n, double* a, i64 lda, double* d, double* e, double* tq, double* tp) -> BlasResult {
+    return dgebrd(l, m, n, a, lda, d, e, tq, tp, null, 0);
+}
+function gebrd_v(Layout l, i64 m, i64 n, float* a, i64 lda, float* d, float* e, float* tq, float* tp) -> BlasResult {
+    return sgebrd(l, m, n, a, lda, d, e, tq, tp, null, 0);
+}
+function ormbr_v(Layout l, BrVect v, Side s, Transpose t, i64 m, i64 n, i64 k, const double* a, i64 lda,
+                 const double* tau, double* c, i64 ldc) -> BlasResult {
+    return dormbr(l, v, s, t, m, n, k, a, lda, tau, c, ldc, null, 0);
+}
+function ormbr_v(Layout l, BrVect v, Side s, Transpose t, i64 m, i64 n, i64 k, const float* a, i64 lda,
+                 const float* tau, float* c, i64 ldc) -> BlasResult {
+    return sormbr(l, v, s, t, m, n, k, a, lda, tau, c, ldc, null, 0);
+}
+
+// c (cm x cn, ldc), the routine's op(F) c0 (left) or c0 op(F), against the explicit product with
+// the full order-nq F.
+function<T> applied_ok(const string what, Layout layout, bool left, bool trans, const T* f, i64 ldf, i64 nq, i64 cm,
+                       i64 cn, const double* c0, const T* c, i64 ldc, double eps) -> int {
+    const bool row = layout == Layout::RowMajor;
+    double* want = alloc(maxv(ldc * (row ? cm : cn), i64(1)) * 8);
+    for 0..cm : i {
+        for 0..cn : j {
+            double s = 0.0;
+            for 0..nq : t {
+                const double fv = left ? (trans ? double(f[mat_ix(layout, ldf, t, i)]) : double(f[mat_ix(layout, ldf, i, t)]))
+                                       : (trans ? double(f[mat_ix(layout, ldf, j, t)]) : double(f[mat_ix(layout, ldf, t, j)]));
+                s += left ? fv * c0[mat_ix(layout, ldc, t, j)] : c0[mat_ix(layout, ldc, i, t)] * fv;
+            }
+            want[mat_ix(layout, ldc, i, j)] = s;
+        }
+    }
+    const double d = maxdiff_ref(layout, cm, cn, c, ldc, want, ldc);
+    free(want);
+    return ok(`{what} matches the full factor ({d})`, d <= 16.0 * double(nq + 1) * eps * maxv(fro_norm(layout, cm, cn, c0, ldc), 1.0));
+}
+
+// One application form (0..3: left NoTrans, left Trans, right NoTrans, right Trans) of ?orm{qr,lq}
+// (brd false) or ?ormbr's `vect` to a random C (nq x 7 or 7 x nq), against the formed factor f.
+function<T> form_ok(const string what, bool brd, bool lq, BrVect vect, Layout layout, i64 form, i64 k, const T* a,
+                    i64 lda, const T* tau, const T* f, i64 ldf, i64 nq, Rng* r, double eps) -> int {
+    const bool left = form < 2;
+    const bool trans = (form & 1) != 0;
+    const i64 cm = left ? nq : 7;
+    const i64 cn = left ? 7 : nq;
+    RandMat<T> c = RandMat(layout, cm, cn, 1, r, T(0));
+    const Side s = left ? Side::Left : Side::Right;
+    const Transpose t = trans ? Transpose::Trans : Transpose::NoTrans;
+    const BlasResult ro = brd ? ormbr_v(layout, vect, s, t, cm, cn, k, a, lda, tau, c.x, c.ld)
+                              : orm_v(lq, layout, s, t, cm, cn, k, a, lda, tau, c.x, c.ld);
+    const string fwhat = `{what} form {form}`;
+    return ok(`{fwhat} reports ok`, ro.tag == BlasResult::ok) + applied_ok(fwhat, layout, left, trans, f, ldf, nq, cm, cn, c.x0, c.x, c.ld, eps);
+}
+
+// One factorization case: QR (lq false) or LQ of a random m x n A in `layout`, precision T.
+// Returns the failures; `what` names the case in each message.
+function<T> factor_case(bool lq, Layout layout, i64 m, i64 n, Rng* r, T z) -> int {
+    int fails = 0;
+    const bool row = layout == Layout::RowMajor;
+    const i64 k = minv(m, n);
+    RandMat<T> am = RandMat(layout, m, n, 3, r, z);
+    T* a = am.x;
+    const double* a0 = am.x0;
+    const i64 lda = am.ld;
+    T* tau = alloc(maxv(k, i64(1)) * i64(sizeof<T>()));
+    const string what = `{lq ? "LQ" : "QR"} {row ? "row" : "col"} {m}x{n} {sizeof<T>() == 8 ? "f64" : "f32"}`;
+    const BlasResult rf = lq ? gelqf_v(layout, m, n, a, lda, tau) : geqrf_v(layout, m, n, a, lda, tau);
+    fails += ok(`{what}: the factorization reports ok`, rf.tag == BlasResult::ok);
+    const double eps = double(eps_of(z));
+    const double anorm = fro_norm(layout, m, n, a0, lda);
+    // Q's k orthonormal columns (QR: m x k) or rows (LQ: k x n), formed over a copy of the reflectors
+    const i64 qr_ = lq ? k : m;
+    const i64 qc = lq ? n : k;
+    const i64 ldq = (row ? qc : qr_) + 1;
+    T* q = alloc(maxv(ldq * maxv(row ? qr_ : qc, i64(1)), i64(1)) * i64(sizeof<T>()));
+    for 0..qr_ : i { for 0..qc : j { q[mat_ix(layout, ldq, i, j)] = a[mat_ix(layout, lda, i, j)]; } }
+    const BlasResult rq = lq ? orglq_v(layout, qr_, qc, k, q, ldq, tau) : orgqr_v(layout, qr_, qc, k, q, ldq, tau);
+    fails += ok(`{what}: forming Q reports ok`, rq.tag == BlasResult::ok);
+    // orthonormality: Q^T Q (QR) or Q Q^T (LQ) against I
+    const double orth = orth_err(layout, lq, q, ldq, k, lq ? n : m);
+    fails += ok(`{what}: Q orthonormal ({orth})`, orth <= 8.0 * double(maxv(m, n) + 1) * eps);
+    // the product: Q R (R k x n, A's upper part) or L Q (L m x k, A's lower part) against A
+    double err = 0.0;
+    for 0..m : i {
+        for 0..n : j {
+            double s = 0.0;
+            for 0..k : p {
+                if (lq) {
+                    const double l = p <= i ? double(a[mat_ix(layout, lda, i, p)]) : 0.0;
+                    s += l * double(q[mat_ix(layout, ldq, p, j)]);
+                } else {
+                    const double rr = p <= j ? double(a[mat_ix(layout, lda, p, j)]) : 0.0;
+                    s += double(q[mat_ix(layout, ldq, i, p)]) * rr;
+                }
+            }
+            err = maxv(err, absd(s - a0[mat_ix(layout, lda, i, j)]));
+        }
+    }
+    fails += ok(`{what}: the factors reproduce A ({err} against |A| {anorm})`, err <= 8.0 * double(m + n + 1) * eps * maxv(anorm, 1.0));
+    // the full Q (order nq) from the same reflectors, then ?orm* against it, all four forms
+    const i64 nq = lq ? n : m;
+    if (nq > 0 && nq <= 160) {
+        const i64 ldf = nq + 2;
+        T* qf = alloc(ldf * nq * i64(sizeof<T>()));
+        for 0..nq : i { for 0..nq : j { qf[mat_ix(layout, ldf, i, j)] = T(0); } }
+        for 0..(lq ? k : nq) : i { for 0..(lq ? nq : k) : j { qf[mat_ix(layout, ldf, i, j)] = a[mat_ix(layout, lda, i, j)]; } }
+        const BlasResult rfull = lq ? orglq_v(layout, nq, nq, k, qf, ldf, tau) : orgqr_v(layout, nq, nq, k, qf, ldf, tau);
+        fails += ok(`{what}: forming the full Q reports ok`, rfull.tag == BlasResult::ok);
+        for 0..4 : form { fails += form_ok(`{what}: orm`, false, lq, BrVect::Q, layout, form, k, a, lda, tau, qf, ldf, nq, r, eps); }
+        free(qf);
+    }
+    free(tau);
+    free(q);
+    return fails;
+}
+
+// One bidiagonal reduction: A = Q B P^T of a random m x n A in `layout`, B upper iff m >= n.
+// Q (m x m) and P (n x n) are formed by ?ormbr on I; then orthogonality, the product, B in A
+// where LAPACK leaves it, and ?ormbr's other three forms of each factor against the formed one.
+function<T> brd_case(Layout layout, i64 m, i64 n, Rng* r, T z) -> int {
+    int fails = 0;
+    const bool row = layout == Layout::RowMajor;
+    const bool upper = m >= n;
+    const i64 k = minv(m, n);
+    RandMat<T> am = RandMat(layout, m, n, 3, r, z);
+    T* a = am.x;
+    const i64 lda = am.ld;
+    const i64 tsz = maxv(k, i64(1)) * i64(sizeof<T>());
+    T* d = alloc(tsz);
+    T* e = alloc(tsz);
+    T* tauq = alloc(tsz);
+    T* taup = alloc(tsz);
+    const string what = `BRD {row ? "row" : "col"} {m}x{n} {sizeof<T>() == 8 ? "f64" : "f32"}`;
+    fails += ok(`{what}: the reduction reports ok`, gebrd_v(layout, m, n, a, lda, d, e, tauq, taup).tag == BlasResult::ok);
+    const double eps = double(eps_of(z));
+    bool stored = true;
+    for 0..k : i {
+        stored = stored && a[mat_ix(layout, lda, i, i)] == d[i];
+        if (i < k - 1) { stored = stored && (upper ? a[mat_ix(layout, lda, i, i + 1)] : a[mat_ix(layout, lda, i + 1, i)]) == e[i]; }
+    }
+    fails += ok(`{what}: d and e stored in A`, stored);
+    const i64 ldq = m + 2;
+    const i64 ldp = n + 1;
+    T* qf = identity_mat(layout, m, ldq, z);
+    T* pf = identity_mat(layout, n, ldp, z);
+    fails += ok(`{what}: forming Q reports ok`, ormbr_v(layout, BrVect::Q, Side::Left, Transpose::NoTrans, m, m, n, a, lda, tauq, qf, ldq).tag == BlasResult::ok);
+    fails += ok(`{what}: forming P reports ok`, ormbr_v(layout, BrVect::P, Side::Left, Transpose::NoTrans, n, n, m, a, lda, taup, pf, ldp).tag == BlasResult::ok);
+    const double oq = orth_err(layout, false, qf, ldq, m, m);
+    const double op = orth_err(layout, false, pf, ldp, n, n);
+    fails += ok(`{what}: Q orthogonal ({oq})`, oq <= 8.0 * double(m + 1) * eps);
+    fails += ok(`{what}: P orthogonal ({op})`, op <= 8.0 * double(n + 1) * eps);
+    // Q B (m x n; B's column s holds d[s] and e above (upper) or below it), then (Q B) P^T against A
+    double* qb = alloc(maxv(m * n, i64(1)) * 8);
+    for 0..m : i {
+        for 0..n : s {
+            double v = 0.0;
+            if (s < k) {
+                v = double(qf[mat_ix(layout, ldq, i, s)]) * double(d[s]);
+                if (upper && s > 0) { v += double(qf[mat_ix(layout, ldq, i, s - 1)]) * double(e[s - 1]); }
+                if (!upper && s < k - 1) { v += double(qf[mat_ix(layout, ldq, i, s + 1)]) * double(e[s]); }
+            }
+            qb[i * n + s] = v;
+        }
+    }
+    double err = 0.0;
+    for 0..m : i {
+        for 0..n : j {
+            double s = 0.0;
+            for 0..n : t { s += qb[i * n + t] * double(pf[mat_ix(layout, ldp, j, t)]); }
+            err = maxv(err, absd(s - am.x0[mat_ix(layout, lda, i, j)]));
+        }
+    }
+    const double anorm = fro_norm(layout, m, n, am.x0, lda);
+    fails += ok(`{what}: Q B P^T reproduces A ({err} against |A| {anorm})`, err <= 8.0 * double(m + n + 1) * eps * maxv(anorm, 1.0));
+    // ?ormbr's forms (left NoTrans formed the factor): C (nq x 7 or 7 x nq) against the explicit product
+    for 0..2 : vi {
+        const BrVect vect = vi == 0 ? BrVect::Q : BrVect::P;
+        const T* f = vi == 0 ? qf : pf;
+        const i64 ldf = vi == 0 ? ldq : ldp;
+        const i64 nq = vi == 0 ? m : n;
+        const i64 kk = vi == 0 ? n : m;
+        const T* tau = vi == 0 ? tauq : taup;
+        const string vwhat = `{what}: ormbr {vi == 0 ? "Q" : "P"}`;
+        for 1..4 : form { fails += form_ok(vwhat, true, false, vect, layout, form, kk, a, lda, tau, f, ldf, nq, r, eps); }
+    }
+    free(qb);
+    free(qf);
+    free(pf);
+    free(d);
+    free(e);
+    free(tauq);
+    free(taup);
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    Rng r = 2027;
+    i64[] ms = [0, 1, 5, 40, 150, 200, 300];   // 200 x 200: square past the blocked crossover
+    i64[] ns = [0, 1, 3, 40, 140, 200];
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        for ms : m {
+            for ns : n {
+                if (m * n > 70000) { continue; }   // keep the reference products quick
+                fails += factor_case(false, layout, m, n, &r, 0.0);
+                fails += factor_case(true, layout, m, n, &r, 0.0);
+                fails += factor_case(false, layout, m, n, &r, float(0));
+                fails += factor_case(true, layout, m, n, &r, float(0));
+                fails += brd_case(layout, m, n, &r, 0.0);
+                fails += brd_case(layout, m, n, &r, float(0));
+            }
+        }
+    }
+    double<16> m16;
+    fails += ok("geqrf m < 0 is argument 2", position_of(dgeqrf(Layout::ColMajor, -1, 2, &m16[0], 2, &m16[0], null, 0)) == 2);
+    fails += ok("geqrf lda < m is argument 5", position_of(dgeqrf(Layout::ColMajor, 3, 2, &m16[0], 2, &m16[0], null, 0)) == 5);
+    fails += ok("geqrf lwork short is argument 8", position_of(dgeqrf(Layout::ColMajor, 3, 2, &m16[0], 3, &m16[0], &m16[0], 1)) == 8);
+    fails += ok("orgqr n > m is argument 3", position_of(dorgqr(Layout::ColMajor, 2, 3, 1, &m16[0], 2, &m16[0], null, 0)) == 3);
+    fails += ok("ormqr k > m (left) is argument 6", position_of(dormqr(Layout::ColMajor, Side::Left, Transpose::NoTrans, 2, 2, 3, &m16[0], 2, &m16[0], &m16[0], 2, null, 0)) == 6);
+    fails += ok("ormqr ldc < m is argument 11", position_of(dormqr(Layout::ColMajor, Side::Left, Transpose::NoTrans, 3, 2, 1, &m16[0], 3, &m16[0], &m16[0], 2, null, 0)) == 11);
+    fails += ok("gebrd n < 0 is argument 3", position_of(dgebrd(Layout::ColMajor, 2, -1, &m16[0], 2, &m16[0], &m16[0], &m16[0], &m16[0], null, 0)) == 3);
+    fails += ok("gebrd lda < n (row) is argument 5", position_of(dgebrd(Layout::RowMajor, 2, 3, &m16[0], 2, &m16[0], &m16[0], &m16[0], &m16[0], null, 0)) == 5);
+    fails += ok("gebrd lwork short is argument 11", position_of(dgebrd(Layout::ColMajor, 2, 2, &m16[0], 2, &m16[0], &m16[0], &m16[0], &m16[0], &m16[0], 1)) == 11);
+    fails += ok("ormbr k < 0 is argument 7", position_of(dormbr(Layout::ColMajor, BrVect::Q, Side::Left, Transpose::NoTrans, 2, 2, -1, &m16[0], 2, &m16[0], &m16[0], 2, null, 0)) == 7);
+    fails += ok("ormbr P lda < min(nq, k) is argument 9", position_of(dormbr(Layout::ColMajor, BrVect::P, Side::Left, Transpose::NoTrans, 3, 2, 3, &m16[0], 2, &m16[0], &m16[0], 3, null, 0)) == 9);
+    fails += ok("ormbr ldc < m is argument 12", position_of(dormbr(Layout::ColMajor, BrVect::Q, Side::Left, Transpose::NoTrans, 3, 2, 2, &m16[0], 3, &m16[0], &m16[0], 2, null, 0)) == 12);
+    if (fails == 0) { print("[OK] householder"); }
+    return fails;
+}

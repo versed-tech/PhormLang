@@ -1,0 +1,62 @@
+// walkcond.phorm -- the ONE question, isolated: why does the loop bound left IN
+// THE CONDITION cost 7.42x against gcc at -O2 while the hand-hoisted spelling is
+// at 1.10x?
+//
+// Extracted from run_omap_tu's `walk` and `walk_cond` rows so codegen_compare has
+// a SMALL function to read. Reading them where they live -- inside that TU's
+// `main`, alongside six workloads -- produces gcc pass dumps large enough to
+// exhaust memory before the tool could print its TREE decisions.
+//
+// NOT a benchmark module. bench/cpp_std_compile.phorm's module list is an explicit
+// sequence of `Mod(...)` pushes, so a file added here joins no corpus and changes
+// no measurement.
+//
+// Kept in lockstep with walkcond.cpp: same constants, same two functions in the
+// same order, same statements inside them. The whole value of this pair is that
+// the ONLY difference between the two functions is where the bound is evaluated,
+// and the only difference between the two files is the language.
+import std;
+import omap;
+
+const size_t TREE_LEN = 4096;
+// Coprime with TREE_LEN, so the build order is scrambled and splits go both ways.
+const size_t BUILD_STRIDE = 1237;
+
+function build(omap<int, int>* m) -> void {
+    for 0..TREE_LEN : i {
+        int k = int((i * BUILD_STRIDE) % TREE_LEN);
+        set(m, k, k * 3);
+    }
+}
+
+// Bound HOISTED into a local. Measured at 1.10x vs gcc -O2.
+function walk_hoisted(omap<int, int>* m) -> size_t {
+    size_t walked = 0;
+    OMapIter<int, int> itr = begin(m);
+    OMapIter<int, int> stop = end(m);
+    while (itr != stop) {
+        walked += size_t(key(itr)) + size_t(*value(itr));
+        advance(&itr);
+    }
+    return walked;
+}
+
+// Bound left IN THE CONDITION. Measured at 7.42x vs gcc -O2.
+function walk_cond(omap<int, int>* m) -> size_t {
+    size_t walked = 0;
+    OMapIter<int, int> itr = begin(m);
+    while (itr != end(m)) {
+        walked += size_t(key(itr)) + size_t(*value(itr));
+        advance(&itr);
+    }
+    return walked;
+}
+
+function main() -> int {
+    omap<int, int> m;
+    build(&m);
+    size_t a = walk_hoisted(&m);
+    size_t b = walk_cond(&m);
+    print(`hoisted {a} cond {b}`);
+    return a == b ? 0 : 1;
+}

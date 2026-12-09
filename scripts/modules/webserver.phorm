@@ -1,0 +1,1532 @@
+// =============================================================================
+// webserver.phorm — HTTP/1.1 web server with routing and static file serving
+//
+// Actor-based: one actor per connection (Erlang-style).
+// Built on http_proto.phorm for parsing/serialization, fs.phorm for static files.
+//
+// Usage:
+//   import webserver;
+//   Route[] routes = [get("/", handle_home), static_files("/static", "./public")];
+//   ServerConfig cfg;
+//   cfg.port = 8080;
+//   serve(cfg, routes);
+// =============================================================================
+
+import umap;     // umap<string, string> for query/form params + response cache
+import os;       // getenv() for PHORM_AUTO_SHUTDOWN_SEC
+import http_proto;
+import fs;
+import json;
+import gzip;
+import parsing;
+import websocket;
+import ws_server;
+import encoding;
+import atomic;   // atomic_store_at for ServerConfig.bound_port
+import thread;   // SpinLock / SpinGuard for the live connections' count
+import server_sockets;   // the client-socket table, shared with ws_server
+#if (#defined(PROFILE_WEB))
+import profile;   // gated: ProfileZone/report compile in only under --define=PROFILE_WEB
+#endif
+
+
+// =============================================================================
+// Types
+// =============================================================================
+
+// Middleware: takes a request and a "next" closure, returns a response.
+// Can modify the request, call next to continue, or short-circuit.
+export using Middleware = function_ptr(HttpRequestView, closure(HttpRequestView) -> HttpResponse) -> HttpResponse;
+
+// Route's handler is a tagged union over the things a route can resolve
+// to: a regular HTTP handler function, a static-files mount (carrying the
+// directory path), a WS upgrade handler and a streaming handler. The enum
+// makes the variant explicit and lets `_dispatch` switch on the tag rather
+// than test a flag to know which fields are meaningful.
+//
+// Ws and Stream are route kinds whose handler takes over the socket instead
+// of returning an `HttpResponse`, so the handler model does not assume every
+// route produces a finished response.
+
+// The handle a streaming route's handler writes through. Holds the connection's
+// socket and nothing else; the chunk framing is `http_proto`'s.
+export struct StreamWriter {
+    Socket sock;
+    // Sticky, because a caller in a loop should be able to check once at the
+    // end rather than after every piece -- and a write that failed means the
+    // peer is gone, so every later piece would fail identically.
+    bool failed;
+};
+
+// Send one piece of the body. Returns false once the connection has broken.
+//
+// AN EMPTY PIECE IS A NO-OP, NOT A TERMINATOR. `encode_chunk` refuses an empty
+// payload because `0\r\n\r\n` ends the body, and a generator that happens to
+// yield nothing this iteration must not end the response by accident. Swallowing
+// it here is what lets a handler write `stream_send(w, next_token())` without
+// guarding every call.
+export function stream_send(StreamWriter* w, const string piece) -> bool {
+    if (w.failed) { return false; }
+    if (len(piece) == 0) { return true; }
+    HttpResult<string> enc = encode_chunk(piece);
+    if (enc.tag == HttpResult<string>::error) { w.failed = true; return false; }
+    SocketRW rw = io_write(w.sock, data(enc.ok), len(enc.ok));
+    if (rw.tag == SocketRW::error) { w.failed = true; return false; }
+    return true;
+}
+
+// A streaming route: the handler plus the content type, which has to be known
+// BEFORE the handler runs because the head goes out first. That ordering is the
+// whole point of the shape -- the client gets status and headers immediately and
+// decides what to do while the body is still being produced.
+export struct StreamBinding {
+    function_ptr(HttpRequestView, StreamWriter*) -> void handler;
+    string content_type;
+};
+
+export enum RouteHandler {
+    Http(function_ptr(HttpRequestView) -> HttpResponse),
+    Static(string),
+    // WebSocket upgrade route. Payload bundles the user's upgrade
+    // handler with the per-route WsConfig (idle_ping_ms /
+    // pong_timeout_ms). The handler's return value is currently
+    // unused — _connection writes a generated 101 and hands the
+    // socket off to ws_connection -- but is reserved for a
+    // user-actor dispatch shape.
+    Ws(WsRouteBinding),
+    // A response produced in pieces. Like Ws, the handler owns the socket for
+    // the duration and the connection closes afterwards.
+    Stream(StreamBinding),
+};
+
+export struct Route {
+    string method;
+    string pattern;
+    RouteHandler handler;
+};
+
+export struct ServerConfig {
+    int port;
+    // The interface to listen on, a numeric IPv4 address (io's listen_on): "127.0.0.1"
+    // is this machine only -- a test server's choice. Empty (the zero value, like the
+    // other fields here) is every interface.
+    string bind_address;
+    int max_body_size;       // Maximum request body size in bytes (0 = unlimited)
+    int read_timeout_ms;     // Read timeout per request in ms (0 = no timeout)
+    int keep_alive_max;      // Max requests per connection (0 = unlimited)
+    bool cache_static;       // Cache static files in memory
+    int cache_max_bytes;     // Max total cache size in bytes (0 = unlimited)
+    bool compress;           // Enable gzip compression (requires zlib)
+    int compress_min_bytes;  // Minimum response size to compress (0 = always)
+    // If set, serve() stores the port it actually listens on here, once it is
+    // accepting (an atomic store: the reader is usually another thread). With
+    // port = 0 the OS picks a free port, and this is how the caller learns it --
+    // a POINTER because the config is passed by value.
+    int* bound_port;
+};
+
+function ServerConfig() -> ServerConfig {
+    ServerConfig result;
+    result.port = 8080;
+    result.max_body_size = 1048576;    // 1MB default
+    result.read_timeout_ms = 30000;    // 30 seconds default
+    result.keep_alive_max = 1000;      // 1000 requests per connection default
+    result.cache_static = false;
+    result.cache_max_bytes = 0;
+    result.compress = false;
+    result.compress_min_bytes = 256;
+    result.bound_port =@ null;
+    return result;
+}
+
+// Wait up to `timeout_ms` for serve() to publish its port through
+// ServerConfig.bound_port; the port, or 0 if it never came. For a caller that
+// started the server on port 0 in another thread and needs to know where to
+// connect. Take `bound_port` OUTSIDE any closure: a closure captures everything by
+// value, globals included, so `&g` inside one is the address of its own copy.
+export function wait_for_bound_port(int* bound_port, int timeout_ms) -> int {
+    int waited = 0;
+    while (waited < timeout_ms) {
+        int port = atomic_load_at(bound_port);
+        if (port != 0) { return port; }
+        sleep_ms(10);
+        waited += 10;
+    }
+    return atomic_load_at(bound_port);
+}
+
+
+// =============================================================================
+// Route builders
+// =============================================================================
+
+function _route(const string method, const string pattern, function_ptr(HttpRequestView) -> HttpResponse h) -> Route {
+    Route r;
+    r.method = method;
+    r.pattern = pattern;
+    r.handler = RouteHandler::Http(h);
+    return r;
+}
+
+export function get(const string pattern, function_ptr(HttpRequestView) -> HttpResponse h) -> Route {
+    return _route("GET", pattern, h);
+}
+
+export function post(const string pattern, function_ptr(HttpRequestView) -> HttpResponse h) -> Route {
+    return _route("POST", pattern, h);
+}
+
+export function put(const string pattern, function_ptr(HttpRequestView) -> HttpResponse h) -> Route {
+    return _route("PUT", pattern, h);
+}
+
+export function del(const string pattern, function_ptr(HttpRequestView) -> HttpResponse h) -> Route {
+    return _route("DELETE", pattern, h);
+}
+
+export function any(const string pattern, function_ptr(HttpRequestView) -> HttpResponse h) -> Route {
+    return _route("*", pattern, h);
+}
+
+export function static_files(const string prefix, const string dir) -> Route {
+    Route r;
+    r.method = "GET";
+    r.pattern = prefix;
+    r.handler = RouteHandler::Static(dir);
+    return r;
+}
+
+// WebSocket upgrade route. The 2-arg form picks up the current
+// `_ws_default_config` (mutated via `ws_set_keepalive`); the 3-arg
+// form pins a per-route WsConfig snapshotted at build time.
+//
+// The handler runs at upgrade time only; per-frame work happens in
+// the per-connection actor. The handler's return value is unused
+// (_connection writes a generated 101 and hands off), but the slot
+// is reserved for a user-actor dispatch shape.
+export function ws(const string pattern, function_ptr(HttpRequestView) -> WsHandler on_upgrade) -> Route {
+    return ws(pattern, on_upgrade, ws_default_config());
+}
+
+// A route whose body is produced in pieces. The head goes out before the
+// handler runs, so `content_type` is given here rather than set inside it.
+//
+//     push(routes, stream("/events", _feed, string("text/event-stream")));
+//
+//     function _feed(HttpRequestView req, StreamWriter* w) -> void {
+//         while (more()) { if (!stream_send(w, next_piece())) { return; } }
+//     }
+//
+// Returning from the handler ends the body; the terminating chunk and the close
+// are the server's. A handler that loops forever holds the connection forever,
+// which for an event feed is the intent -- `stream_send` returning false is how
+// it learns the client went away.
+export function stream(const string pattern,
+                       function_ptr(HttpRequestView, StreamWriter*) -> void h,
+                       const string content_type) -> Route {
+    return stream("GET", pattern, h, content_type);
+}
+
+// The same, answering another METHOD. An event feed is a GET, but a streamed answer to a
+// request with a body -- `/v1/chat/completions` -- is a POST.
+export function stream(const string method, const string pattern,
+                       function_ptr(HttpRequestView, StreamWriter*) -> void h,
+                       const string content_type) -> Route {
+    StreamBinding binding;
+    binding.handler = h;
+    binding.content_type = content_type;
+    Route r;
+    r.method = method;
+    r.pattern = pattern;
+    r.handler = RouteHandler::Stream(binding);
+    return r;
+}
+
+export function ws(const string pattern, function_ptr(HttpRequestView) -> WsHandler on_upgrade, WsConfig cfg) -> Route {
+    WsRouteBinding binding;
+    binding.handler = on_upgrade;
+    binding.config = cfg;
+    Route r;
+    r.method = "GET";
+    r.pattern = pattern;
+    r.handler = RouteHandler::Ws(binding);
+    return r;
+}
+
+// =============================================================================
+// Response helpers
+// =============================================================================
+
+function _response(int code, const string body, const string content_type) -> HttpResponse {
+    HttpResponse resp;
+    resp.status = code;
+    resp.body = body;
+    set_header(&resp, "Content-Type", content_type);
+    return resp;
+}
+
+export function ok(const string body) -> HttpResponse {
+    return _response(200, body, "text/plain");
+}
+
+export function html(const string body) -> HttpResponse {
+    return _response(200, body, "text/html; charset=utf-8");
+}
+
+export function json_response(JsonValue val) -> HttpResponse {
+    return _response(200, stringify(val), "application/json");
+}
+
+export function json_response(const string json_str) -> HttpResponse {
+    return _response(200, json_str, "application/json");
+}
+
+export function created(const string body) -> HttpResponse {
+    return _response(201, body, "text/plain");
+}
+
+export function no_content() -> HttpResponse {
+    return _response(204, "", "text/plain");
+}
+
+export function redirect(const string url) -> HttpResponse {
+    HttpResponse resp;
+    resp.status = 302;
+    set_header(&resp, "Location", url);
+    return resp;
+}
+
+export function not_found() -> HttpResponse {
+    return _response(404, "404 Not Found", "text/plain");
+}
+
+export function bad_request(const string msg) -> HttpResponse {
+    return _response(400, msg, "text/plain");
+}
+
+export function method_not_allowed() -> HttpResponse {
+    return _response(405, "405 Method Not Allowed", "text/plain");
+}
+
+export function internal_error(const string msg) -> HttpResponse {
+    return _response(500, msg, "text/plain");
+}
+
+export function status(int code, const string body) -> HttpResponse {
+    return _response(code, body, "text/plain");
+}
+
+// =============================================================================
+// Request helpers
+// =============================================================================
+
+// Path portion of the request target (before any '?'). Returns a string_view
+// borrowing the read buffer -- copy with to_string(...) to keep it past the
+// handler return.
+export function get_path(HttpRequestView* req) -> string_view {
+    size_t q = find(req.url, "?");
+    if (q == NPOS) { return req.url; }
+    return substr(req.url, 0, q);
+}
+
+// Query-string key/value pairs as views into the read buffer (no per-pair alloc
+// beyond the map's bucket array). Values borrow the buffer; copy to retain.
+export function get_query(HttpRequestView* req) -> HeaderView {
+    HeaderView params;
+    size_t q = find(req.url, "?");
+    if (q == NPOS) { return params; }
+
+    string_view qs = substr(req.url, q + 1);
+    size_t pos = 0;
+    while (pos < len(qs)) {
+        size_t amp = find(qs, "&", pos);
+        if (amp == NPOS) { amp = len(qs); }
+        string_view pair = substr(qs, pos, amp - pos);
+        pos = amp + 1;
+
+        size_t eq = find(pair, "=");
+        if (eq != NPOS) {
+            set(params, substr(pair, 0, eq), substr(pair, eq + 1));
+        } else {
+            set(params, pair, string_view(""));
+        }
+    }
+    return params;
+}
+
+export function get_body_json(HttpRequestView* req) -> JsonResult<JsonValue> {
+    return json_parse(req.body);
+}
+
+// Parse URL-encoded form data from request body (application/x-www-form-urlencoded).
+// Same format as query strings: key=value&key2=value2
+export function get_form_data(HttpRequestView* req) -> umap<string, string> {
+    umap<string, string> params;
+    size_t pos = 0;
+    while (pos < len(req.body)) {
+        size_t amp = find(req.body, "&", pos);
+        if (amp == NPOS) { amp = len(req.body); }
+        string pair = substr(req.body, pos, amp - pos);
+        pos = amp + 1;
+
+        size_t eq = find(pair, "=");
+        if (eq != NPOS) {
+            set(params, substr(pair, 0, eq), substr(pair, eq + 1));
+        } else {
+            set(params, pair, "");
+        }
+    }
+    return params;
+}
+
+// Get a path parameter by name. Returns an empty view if not found. The result
+// borrows the read buffer -- copy with to_string(...) to keep it past the handler.
+export function get_param(HttpRequestView* req, string_view name) -> string_view {
+    string_view val;
+    if (try_get(req.params, name, &val)) { return val; }
+    return "";
+}
+
+// =============================================================================
+// Internal: Content-Type guessing
+// =============================================================================
+
+function _content_type(const string path) -> string {
+    if (ends_with(path, ".html") || ends_with(path, ".htm")) { return "text/html; charset=utf-8"; }
+    if (ends_with(path, ".css")) { return "text/css"; }
+    if (ends_with(path, ".js")) { return "application/javascript"; }
+    if (ends_with(path, ".json")) { return "application/json"; }
+    if (ends_with(path, ".png")) { return "image/png"; }
+    if (ends_with(path, ".jpg") || ends_with(path, ".jpeg")) { return "image/jpeg"; }
+    if (ends_with(path, ".gif")) { return "image/gif"; }
+    if (ends_with(path, ".svg")) { return "image/svg+xml"; }
+    if (ends_with(path, ".ico")) { return "image/x-icon"; }
+    if (ends_with(path, ".txt")) { return "text/plain"; }
+    if (ends_with(path, ".xml")) { return "application/xml"; }
+    if (ends_with(path, ".woff2")) { return "font/woff2"; }
+    if (ends_with(path, ".woff")) { return "font/woff"; }
+    return "application/octet-stream";
+}
+
+// =============================================================================
+// Internal: Static file cache
+// =============================================================================
+
+bool _cache_enabled = false;
+int _cache_max_bytes = 0;
+int _cache_bytes = 0;
+umap<string, HttpResponse> _cache;
+
+// The shutdown flag itself, and the pointer the acceptor and connection actors
+// are handed. Both are module globals so user handlers can reach the flag via
+// request_shutdown() without threading it through HttpRequestView.
+//
+// The flag is a global rather than a local in serve()'s frame. A pointer to a
+// local would dangle the moment serve() returned, while the INT/TERM handlers
+// installed inside it stay registered -- so a Ctrl-C after the server stopped
+// would write into a dead frame, and request_shutdown() would be unsafe to call
+// defensively at all: the null check and the store would straddle serve()'s
+// return. As a global there is no window and no
+// lifetime to reason about, and request_shutdown() after shutdown is simply a
+// flag nobody is reading. serve() clears it on entry so a second serve() in the
+// same process does not inherit the first one's stop.
+bool _shutdown_flag = false;
+bool* _shutdown_ptr = null;
+
+// Called by handlers that want to tell the server to stop taking new
+// connections and drain in-flight work. Harmless no-op before serve() runs.
+export function request_shutdown() -> void {
+    if (_shutdown_ptr !=@ null) {
+        *_shutdown_ptr = true;
+    }
+}
+
+// Whether the server is stopping (request_shutdown() was called, or a signal asked) and has not
+// served again since. A connection's end seen while it is true is the server's doing, not the
+// peer's: an application that keeps state per connection (a seat at a table) can tell the two.
+export function shutting_down() -> bool { return _shutdown_flag; }
+
+// A program that leaves main by PANICKING with serve() still running on a thread: the fatal
+// teardown runs the exit hooks before its bounded wait for threads (fatal-stop-ms), so asking
+// here lets serve() close its sockets and return in time, and the program is torn down
+// normally rather than having its memory kept for a thread that never stops. On a normal exit
+// the hooks run after the threads are joined, and this changes nothing.
+#on_exit function _stop_serving_at_exit() -> void { request_shutdown(); }
+
+export function clear_cache() -> void {
+    clear(_cache);
+    _cache_bytes = 0;
+}
+
+// =============================================================================
+// Internal: Static file handler
+// =============================================================================
+
+function _serve_static(Route* route, HttpRequestView req) -> HttpResponse {
+    string_view path = get_path(&req);
+
+    // Strip prefix
+    if (!starts_with(path, route.pattern)) { return not_found(); }
+    string_view rel = substr(path, len(route.pattern));
+    if (empty(rel) || rel == "/") { rel = "/index.html"; }
+
+    // Prevent directory traversal
+    if (contains(rel, "..")) { return bad_request("invalid path"); }
+
+    // Check cache first
+    if (_cache_enabled) {
+        HttpResponse cached;
+        if (try_get(_cache, path, &cached)) {
+            return cached;
+        }
+    }
+
+    // Build filesystem path. The static-files variant carries the
+    // directory as the enum payload.
+    string file_path = route.handler.Static;
+    if (ends_with(file_path, "/")) {
+        file_path = substr(file_path, 0, len(file_path) - 1);
+    }
+    if (!starts_with(rel, "/")) {
+        append(&file_path, "/");
+    }
+    append(&file_path, rel);
+
+    FsResult<string> fr = read_text(file_path);
+    if (fr.tag == FsResult<string>::error) { return not_found(); }
+
+    HttpResponse resp;
+    resp.status = 200;
+    resp.body = fr.ok;
+    set_header(&resp, "Content-Type", _content_type(file_path));
+
+    // Store in cache if enabled and within budget
+    if (_cache_enabled) {
+        int body_len = int(len(fr.ok));
+        if (_cache_max_bytes == 0 || _cache_bytes + body_len <= _cache_max_bytes) {
+            set(_cache, path, resp);
+            _cache_bytes += body_len;
+        }
+    }
+
+    return resp;
+}
+
+// =============================================================================
+// Internal: Router
+// =============================================================================
+
+// Check if a string is a valid integer (optional leading '-', then digits).
+function _is_int(const string s) -> bool {
+    size_t n = len(s);
+    if (n == 0) { return false; }
+    size_t i = 0;
+    if (charAt(s, 0) == '-') {
+        if (n == 1) { return false; }
+        i = 1;
+    }
+    while (i < n) {
+        if (!is_digit(charAt(s, i))) { return false; }
+        ++i;
+    }
+    return true;
+}
+
+// Match a URL path against a route pattern with path parameters.
+// Pattern segments:
+//   /api/users       — literal match
+//   /api/users/{id}  — captures segment as string param "id"
+//   /api/users/{id:int} — captures only if segment is a valid integer
+// Returns true if pattern matches, and populates params map.
+// path borrows the read buffer (via get_path); pattern borrows the route's
+// owning pattern string (server lifetime). Param keys are views into `pattern`,
+// values are views into `path` -- both outlive the request.
+function _match_pattern(string_view path, string_view pattern, HeaderView* params) -> bool {
+    size_t pi = 0;  // path index
+    size_t ri = 0;  // pattern index
+    size_t path_len = len(path);
+    size_t pat_len = len(pattern);
+
+    while (ri < pat_len && pi < path_len) {
+        // Both must have '/' at the same time
+        if (charAt(pattern, ri) == '/' && charAt(path, pi) == '/') {
+            ++ri; ++pi;
+            continue;
+        }
+
+        // Check for parameter segment: {name} or {name:type}
+        if (charAt(pattern, ri) == '{') {
+            ++ri;
+            // Find closing brace
+            size_t brace_end = find(pattern, "}", ri);
+            if (brace_end == NPOS) { return false; }
+
+            string_view param_spec = substr(pattern, ri, brace_end - ri);
+            ri = brace_end + 1;
+
+            // Extract param name and optional type
+            string_view param_name = param_spec;
+            string_view param_type;
+            size_t colon = find(param_spec, ":");
+            if (colon != NPOS) {
+                param_name = substr(param_spec, 0, colon);
+                param_type = substr(param_spec, colon + 1);
+            }
+
+            // Extract path segment value (up to next '/' or end)
+            size_t seg_start = pi;
+            while (pi < path_len && charAt(path, pi) != '/') { ++pi; }
+            string_view seg_val = substr(path, seg_start, pi - seg_start);
+
+            // Type validation
+            if (param_type == "int") {
+                if (!_is_int(seg_val)) { return false; }
+            }
+
+            set(*params, param_name, seg_val);
+            continue;
+        }
+
+        // Literal segment: compare character by character
+        if (charAt(pattern, ri) != charAt(path, pi)) { return false; }
+        ++ri; ++pi;
+    }
+
+    // Both must be fully consumed (or both at trailing slash)
+    return ri == pat_len && pi == path_len;
+}
+
+function _not_found_handler(HttpRequestView req) -> HttpResponse {
+    return not_found();
+}
+
+// Build the 101 Switching Protocols response for a successful WS
+// upgrade. Caller is responsible for verifying the request actually
+// has the Upgrade headers and a Sec-WebSocket-Key. The response keeps
+// `Connection: Upgrade` (not the usual keep-alive/close), so callers
+// must skip the regular Connection-header override path for 101s.
+//
+// pmd_response is the permessage-deflate response value from
+// ws_pmd_negotiate (e.g. "permessage-deflate") when the extension
+// was successfully negotiated, or "" when no extension is being
+// accepted. When non-empty it gets written as the
+// Sec-WebSocket-Extensions response header.
+function _build_ws_101(string client_key, string pmd_response) -> HttpResponse {
+    HttpResponse resp;
+    resp.status = 101;
+    set_header(&resp, "Upgrade", "websocket");
+    set_header(&resp, "Connection", "Upgrade");
+    set_header(&resp, "Sec-WebSocket-Accept", compute_accept_key(client_key));
+    if (!empty(pmd_response)) {
+        set_header(&resp, "Sec-WebSocket-Extensions", pmd_response);
+    }
+    resp.body = "";
+    return resp;
+}
+
+// Header-name lookup is case-insensitive per RFC 7230 §3.2; the
+// parsed-request map keys are whatever the client sent. Try the
+// canonical capitalization first, then the all-lowercase form that
+// some clients (curl `-H upgrade: websocket`) emit.
+function _ws_get_header(HttpRequestView* req, string_view canonical, string_view lower) -> string {
+    string_view v;
+    if (try_get(req.headers, canonical, &v)) { return to_string(v); }
+    if (try_get(req.headers, lower, &v))     { return to_string(v); }
+    return "";
+}
+
+// If the request looks like a WebSocket upgrade attempt and a matching
+// ws() route exists, build and return a 101 response. Returning a
+// non-empty string body wouldn't make sense for 101 — the caller
+// distinguishes upgrade-vs-regular by `resp.status == 101`. Returns
+// status=0 (sentinel) when the request isn't a WS upgrade or no route
+// matches; the caller falls through to the regular HTTP dispatch.
+// On a successful upgrade match, *out_cfg and *out_handler are
+// overwritten and the returned HttpResponse has status=101. On no
+// match, both out-params are left untouched and the returned
+// HttpResponse has status=0 (sentinel). The user's upgrade handler
+// (binding.handler) is invoked here at match time — it returns a
+// WsHandler describing per-frame dispatch, which ws_connection
+// snapshots for the connection's lifetime.
+function _try_ws_upgrade(Route[] routes, HttpRequestView* req,
+                          WsConfig* out_cfg, WsHandler* out_handler,
+                          bool* out_pmd_active) -> HttpResponse {
+    HttpResponse none;
+    none.status = 0;
+
+    string upgrade = _ws_get_header(req, "Upgrade", "upgrade");
+    if (compare(to_lower(upgrade), "websocket") != 0) { return none; }
+    string ws_key = _ws_get_header(req, "Sec-WebSocket-Key", "sec-websocket-key");
+    if (empty(ws_key)) { return none; }
+
+    string_view path = get_path(req);
+    size_t i = 0;
+    while (i < len(routes)) {
+        Route* r = &routes[i];
+        if (r.handler.tag == RouteHandler::Ws &&
+            (r.method == "*" || r.method == "GET")) {
+            HeaderView params;
+            if (_match_pattern(path, r.pattern, &params)) {
+                req.params = params;
+                out_cfg.idle_ping_ms = r.handler.Ws.config.idle_ping_ms;
+                out_cfg.pong_timeout_ms = r.handler.Ws.config.pong_timeout_ms;
+                out_cfg.pmd_enabled = r.handler.Ws.config.pmd_enabled;
+                *out_handler = r.handler.Ws.handler(*req);
+                // permessage-deflate negotiation: read what the client
+                // offered, hand it to websocket.phorm's negotiator with
+                // the per-route pmd_enabled flag, and reflect the
+                // result both in the 101 response header and in the
+                // out-param so _connection can pass it to ws_handoff.
+                string client_exts = _ws_get_header(req,
+                    "Sec-WebSocket-Extensions", "sec-websocket-extensions");
+                string pmd_resp = ws_pmd_negotiate(client_exts,
+                                                    r.handler.Ws.config.pmd_enabled);
+                *out_pmd_active = !empty(pmd_resp);
+                return _build_ws_101(ws_key, pmd_resp);
+            }
+        }
+        ++i;
+    }
+    return none;
+}
+
+// Does this request hit a streaming route? Separate from `_dispatch` for the
+// same reason `_try_ws_upgrade` is: `_dispatch` returns a finished
+// `HttpResponse`, and a streaming route by definition has none to return. The
+// caller writes a head and then hands the socket to the handler.
+function _match_stream_route(Route[] routes, HttpRequestView* req,
+                             StreamBinding* out) -> bool {
+    string_view path = get_path(req);
+    size_t i = 0;
+    while (i < len(routes)) {
+        Route* r = &routes[i];
+        if (r.handler.tag == RouteHandler::Stream) {
+            if (r.method == "*" || r.method == req.method ||
+                (req.method == "HEAD" && r.method == "GET")) {
+                HeaderView params;
+                if (_match_pattern(path, r.pattern, &params)) {
+                    req.params = params;
+                    out.handler = r.handler.Stream.handler;
+                    out.content_type = r.handler.Stream.content_type;
+                    return true;
+                }
+            }
+        }
+        ++i;
+    }
+    return false;
+}
+
+function _dispatch(Route[] routes, HttpRequestView* req) -> HttpResponse {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _pz = ProfileZone("http.dispatch");
+#endif
+    string_view path = get_path(req);
+
+    // First pass: try pattern matching (exact or parameterized) for HTTP routes.
+    // The handler enum's Http variant carries the function_ptr directly.
+    size_t i = 0;
+    while (i < len(routes)) {
+        Route* r = &routes[i];
+        if (r.handler.tag == RouteHandler::Http) {
+            if (r.method == "*" || r.method == req.method ||
+                (req.method == "HEAD" && r.method == "GET")) {
+                HeaderView params;
+                if (_match_pattern(path, r.pattern, &params)) {
+                    req.params = params;
+                    return _apply_middleware(*req, r.handler.Http);
+                }
+            }
+        }
+        ++i;
+    }
+
+    // Second pass: prefix match (static files)
+    i = 0;
+    while (i < len(routes)) {
+        Route* r = &routes[i];
+        if (r.handler.tag == RouteHandler::Static && starts_with(path, r.pattern)) {
+            if (r.method == "*" || r.method == req.method) {
+                return _serve_static(r, *req);
+            }
+        }
+        ++i;
+    }
+
+    // No route matched — still run middleware (for CORS preflight, logging, etc.)
+    return _apply_middleware(*req, _not_found_handler);
+}
+
+// =============================================================================
+// Internal: Read full HTTP request from socket
+// =============================================================================
+
+// _find_request_end inspects `raw` for a single complete HTTP request
+// (framed by Content-Length, Transfer-Encoding: chunked, or headers-only)
+// and returns the byte offset immediately past its last byte. Returns 0
+// when more bytes are required. Returns len(raw) for malformed framing
+// so the caller can return what it has and let parse_request reject.
+//
+// Pulled out of _read_request so the read loop can be restructured
+// around "parse what we have, then read more" — which is the shape
+// needed for HTTP/1.1 pipelining: a single TCP read can deliver N
+// requests back-to-back, so we must split on the request boundary
+// rather than consuming the whole buffer as one request.
+function _find_request_end(const string raw, ServerConfig* cfg) -> size_t {
+    string_view raw_sv = raw;
+    string_view sep = string_view("\r\n\r\n", 4);
+    size_t hdr_end = find(raw_sv, sep, 0);
+    size_t sep_len = 4;
+    if (hdr_end == NPOS) {
+        string_view lf_sep = string_view("\n\n", 2);
+        hdr_end = find(raw_sv, lf_sep, 0);
+        sep_len = 2;
+    }
+    if (hdr_end == NPOS) { return 0; }  // need more header bytes
+
+    size_t body_start = hdr_end + sep_len;
+
+    // Determine body framing.
+    bool is_chunked = false;
+    int content_len = -1;
+
+    size_t te_pos = find(raw, "Transfer-Encoding:");
+    if (te_pos != NPOS && te_pos < hdr_end) {
+        size_t te_val_start = te_pos + 18;
+        size_t te_val_end = find(raw, "\r\n", te_val_start);
+        if (te_val_end == NPOS || te_val_end > hdr_end) { te_val_end = hdr_end; }
+        // Smuggling defense: reject Transfer-Encoding values with a TAB
+        // immediately after the colon (HTTP request smuggling class T-05).
+        // Treating tab-prefixed TE as an unknown encoding falls through
+        // to the no-framing path — request ends at end of headers.
+        if (te_val_start < te_val_end && charAt(raw, te_val_start) == '\t') {
+            is_chunked = false;
+        } else {
+            string te_val = trim(substr(raw, te_val_start, te_val_end - te_val_start));
+            if (te_val == "chunked") {
+                is_chunked = true;
+            }
+            // Unknown TE: treat as no-body; request is headers-only.
+        }
+    }
+
+    if (!is_chunked) {
+        size_t cl_pos = find(raw, "Content-Length: ");
+        if (cl_pos == NPOS || cl_pos >= hdr_end) {
+            return body_start;  // no body — request ends at end of headers
+        }
+        size_t cl_start = cl_pos + 16;
+        size_t cl_end = find(raw, "\r\n", cl_start);
+        if (cl_end == NPOS) { return body_start; }
+        string cl_str = substr(raw, cl_start, cl_end - cl_start);
+        content_len = parse_content_length(cl_str);
+        if (content_len < 0) { return len(raw); }  // malformed CL
+        if (cfg.max_body_size > 0 && content_len > cfg.max_body_size) {
+            return len(raw);  // too large — let caller reject
+        }
+        size_t needed = body_start + content_len;
+        if (len(raw) >= needed) { return needed; }
+        return 0;  // need more body bytes
+    }
+
+    // Chunked body — scan for terminator
+    size_t pos = body_start;
+    while (pos < len(raw)) {
+        string_view rem = subview(raw, pos, len(raw) - pos);
+        size_t crlf = find(rem, string_view("\r\n", 2), 0);
+        if (crlf == NPOS) {
+            if (find(rem, '\n') != NPOS) { return len(raw); }  // bare LF — malformed
+            return 0;
+        }
+        int chunk_size = 0;
+        bool valid = false;
+        size_t si = 0;
+        while (si < crlf) {
+            char c = charAt(rem, si);
+            if (c == ';') { break; }
+            int digit = -1;
+            if (c >= '0' && c <= '9') { digit = int(c) - int('0'); }
+            else if (c >= 'a' && c <= 'f') { digit = int(c) - int('a') + 10; }
+            else if (c >= 'A' && c <= 'F') { digit = int(c) - int('A') + 10; }
+            if (digit < 0) { return len(raw); }
+            if (chunk_size > 134217727) { return len(raw); }
+            chunk_size = chunk_size * 16 + digit;
+            valid = true;
+            ++si;
+        }
+        if (!valid) { return len(raw); }
+        pos += crlf + 2;
+        if (chunk_size == 0) {
+            // Final chunk. Skip trailers until empty line.
+            while (pos < len(raw)) {
+                string_view trem = subview(raw, pos, len(raw) - pos);
+                size_t tcrlf = find(trem, string_view("\r\n", 2), 0);
+                if (tcrlf == NPOS) { return 0; }
+                if (tcrlf == 0) { return pos + 2; }  // past final \r\n
+                pos += tcrlf + 2;
+            }
+            return 0;  // incomplete trailers
+        }
+        pos += chunk_size + 2;
+    }
+    return 0;  // not all chunks available
+}
+
+// Checks whether the currently-accumulated raw request bytes contain
+// a well-formed Expect: 100-continue header inside the completed
+// header block. Returns true exactly once (when headers have just
+// finished and 100-continue hasn't been acknowledged yet) so the
+// caller can emit the interim response without writing it twice.
+function _needs_100_continue(string raw) -> bool {
+    string_view raw_sv = raw;
+    string_view sep = string_view("\r\n\r\n", 4);
+    size_t hdr_end = find(raw_sv, sep, 0);
+    if (hdr_end == NPOS) { return false; }
+
+    // NEVER TO AN HTTP/1.0 CLIENT. RFC 7231 5.1.1 makes this a MUST NOT, not a
+    // preference: the interim status class did not exist before 1.1, so a 1.0
+    // client reads `HTTP/1.1 100 Continue` as the final response to its request
+    // and the real one as garbage after it. The request line is the first line,
+    // so the version is the token after the last space on it.
+    size_t line_end = find(raw_sv, string_view("\r\n", 2), 0);
+    if (line_end == NPOS || line_end > hdr_end) { return false; }
+    size_t vpos = find(raw, "HTTP/1.1");
+    if (vpos == NPOS || vpos > line_end) { return false; }
+
+    // Header name scan is case-insensitive; value scan is case-
+    // insensitive against the canonical "100-continue" token.
+    size_t ep = find(raw, "Expect:");
+    if (ep == NPOS || ep > hdr_end) {
+        ep = find(raw, "expect:");
+    }
+    if (ep == NPOS || ep > hdr_end) { return false; }
+
+    size_t val_start = ep + 7;
+    size_t val_end = find(raw, "\r\n", val_start);
+    if (val_end == NPOS || val_end > hdr_end) { val_end = hdr_end; }
+    string val = to_lower(trim(substr(raw, val_start, val_end - val_start)));
+    return val == "100-continue";
+}
+
+// Reads one complete request from `client`. `pending` carries bytes
+// accumulated past the end of the previous request (HTTP/1.1 pipelining)
+// so they seed the buffer for this call without needing another read.
+// Returns the bytes of exactly one complete request on success, or an
+// empty string on timeout / close / malformed framing beyond repair.
+//
+// The wall-clock `read_timeout_ms` serves double duty:
+//   1. Inside an in-flight request it bounds total time from "first
+//      byte arrives" to "last body byte arrives" — this is the
+//      slowloris defense (slow header drip, slow body drip, or
+//      silent half-sent requests all trip the timer).
+//   2. When called with an empty `pending` and no socket bytes
+//      received yet, it bounds how long the connection sits idle
+//      between keep-alive requests before the server closes it. The
+//      timer resets on every call, so the idle budget is per-request.
+function _read_request(Socket client, ServerConfig* cfg, bool* shutdown, string* pending) -> string {
+    string raw;
+    if (!empty(*pending)) {
+        raw = *pending;
+        *pending = "";
+    }
+    u8<4096> buf;
+    size_t start_time = timer_start();
+    bool sent_100_continue = false;
+
+    while (true) {
+        // Already have a complete request? Slice it and return.
+        //
+        // THIS PRECEDES THE INTERIM DELIBERATELY, and it is the RFC's own
+        // recommendation rather than an accident: RFC 7231 5.1.1 says a server
+        // MAY omit the 100 (Continue) once it has already received some or all
+        // of the content, and by here it has. Sending one anyway is worse -- a
+        // client reading a single response then parses the interim as the final
+        // status. The interim exists to save a client from uploading a body
+        // that will be refused; there is nothing left to save once the body is
+        // in hand.
+        size_t req_end = _find_request_end(raw, cfg);
+        if (req_end > 0) {
+            if (req_end < len(raw)) {
+                *pending = substr(raw, req_end, len(raw) - req_end);
+            }
+            return substr(raw, 0, req_end);
+        }
+
+        // Headers complete but body still pending? Send the 100 Continue
+        // interim response now if the client asked for it. Only once
+        // per request. Writing interim on a socket we're also reading
+        // from is fine — the kernel TX and RX paths are independent.
+        if (!sent_100_continue && _needs_100_continue(raw)) {
+            char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
+            io_write_all(client, cont, strlen(cont));
+            sent_100_continue = true;
+        }
+
+        if (*shutdown) { break; }
+        if (cfg.read_timeout_ms > 0) {
+            double elapsed = timer_elapsed_ms(start_time);
+            if (elapsed > double(cfg.read_timeout_ms)) { break; }
+        }
+
+        SocketRW rd = io_read(client, begin(buf), 4096);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { break; }
+        append(&raw, begin(buf), rd.bytes);
+
+        if (cfg.max_body_size > 0 && int(len(raw)) > cfg.max_body_size) { break; }
+    }
+
+    // Incomplete — return the raw buffer so parse_request rejects it and
+    // the connection loop closes. Leave pending empty.
+    return raw;
+}
+
+// =============================================================================
+// Internal: Active socket tracking for graceful shutdown
+// =============================================================================
+
+// =============================================================================
+// Internal: Global middleware stack
+// =============================================================================
+
+Middleware<64> _middlewares;
+int _mw_count = 0;
+
+export function use(Middleware mw) -> void {
+    if (_mw_count < 64) {
+        _middlewares[_mw_count] = mw;
+        ++_mw_count;
+    }
+}
+
+// =============================================================================
+// Built-in middleware
+// =============================================================================
+
+// --- Logging ---
+
+export function logging(HttpRequestView req, closure(HttpRequestView) -> HttpResponse next) -> HttpResponse {
+    print(`>> {req.method} {req.url}`);
+    HttpResponse resp = next(req);
+    print(`<< {resp.status}`);
+    return resp;
+}
+
+// --- CORS ---
+
+string _cors_origin = "*";
+string _cors_methods = "GET, POST, PUT, DELETE, OPTIONS";
+string _cors_headers = "Content-Type, Authorization";
+
+export function cors_allow(const string origin) -> void { _cors_origin = origin; }
+export function cors_methods(const string methods) -> void { _cors_methods = methods; }
+export function cors_headers(const string headers) -> void { _cors_headers = headers; }
+
+export function cors(HttpRequestView req, closure(HttpRequestView) -> HttpResponse next) -> HttpResponse {
+    if (req.method == "OPTIONS") {
+        HttpResponse resp;
+        resp.status = 204;
+        set_header(&resp, "Access-Control-Allow-Origin", _cors_origin);
+        set_header(&resp, "Access-Control-Allow-Methods", _cors_methods);
+        set_header(&resp, "Access-Control-Allow-Headers", _cors_headers);
+        set_header(&resp, "Access-Control-Max-Age", "86400");
+        return resp;
+    }
+    HttpResponse resp = next(req);
+    set_header(&resp, "Access-Control-Allow-Origin", _cors_origin);
+    return resp;
+}
+
+// --- Gzip compression ---
+
+bool _compress_enabled = false;
+int _compress_min_bytes = 256;
+
+function _is_compressible(const string content_type) -> bool {
+    if (starts_with(content_type, "text/")) { return true; }
+    if (contains(content_type, "json")) { return true; }
+    if (contains(content_type, "xml")) { return true; }
+    if (contains(content_type, "javascript")) { return true; }
+    return false;
+}
+
+export function compression(HttpRequestView req, closure(HttpRequestView) -> HttpResponse next) -> HttpResponse {
+    HttpResponse resp = next(req);
+
+    if (!_compress_enabled) { return resp; }
+
+    // Check if client accepts gzip
+    string_view accept_enc;
+    if (!try_get(req.headers, "Accept-Encoding", &accept_enc)) { return resp; }
+    if (!contains(accept_enc, "gzip")) { return resp; }
+
+    // Check minimum size
+    if (int(len(resp.body)) < _compress_min_bytes) { return resp; }
+
+    // Check content type is compressible
+    string ct;
+    if (try_get(resp.headers, string("Content-Type"), &ct)) {
+        if (!_is_compressible(ct)) { return resp; }
+    }
+
+    // Compress
+    GzipResult<string> compressed = gzip_compress(resp.body);
+    if (compressed.tag == GzipResult<string>::error) { return resp; }
+
+    // Only use compressed version if it's actually smaller
+    if (len(compressed.ok) >= len(resp.body)) { return resp; }
+
+    resp.body = compressed.ok;
+    set_header(&resp, "Content-Encoding", "gzip");
+    set_header(&resp, "Vary", "Accept-Encoding");
+    return resp;
+}
+
+// --- HTTP Basic auth ---
+//
+// RFC 7617 : `Authorization: Basic <base64(user:pass)>`. The middleware
+// parses the header, base64-decodes the credentials (routes through
+// the SSSE3 simd_base64_decode kernel via encoding.base64_decode), and
+// compares the decoded `user:pass` against a single configured pair.
+// 401 + `WWW-Authenticate: Basic realm="..."` on any failure path
+// (missing/malformed header, bad base64, missing colon, wrong creds,
+// or no credentials configured at all -- the unconfigured state is
+// closed by default so a `use(basic_auth)` registration without a
+// preceding `basic_auth_credentials(...)` call locks the routes
+// rather than silently allowing every request).
+//
+// Single-user only -- callers needing multi-user / DB-backed
+// authentication can copy this middleware as a template and swap the
+// strcmp check for their own validator. Kept narrow on purpose : it is
+// not a general auth framework.
+
+string _basic_auth_user = "";
+string _basic_auth_pass = "";
+string _basic_auth_realm = "Restricted";
+
+export function basic_auth_credentials(const string user, const string pass) -> void {
+    _basic_auth_user = user;
+    _basic_auth_pass = pass;
+}
+export function basic_auth_realm(const string realm) -> void {
+    _basic_auth_realm = realm;
+}
+
+function _basic_auth_deny() -> HttpResponse {
+    HttpResponse resp;
+    resp.status = 401;
+    set_header(&resp, "WWW-Authenticate",
+        `Basic realm="{_basic_auth_realm}", charset="UTF-8"`);
+    return resp;
+}
+
+export function basic_auth(HttpRequestView req,
+                           closure(HttpRequestView) -> HttpResponse next)
+                          -> HttpResponse {
+    if (empty(_basic_auth_user)) { return _basic_auth_deny(); }
+    string_view auth;
+    if (!try_get(req.headers, "Authorization", &auth)) { return _basic_auth_deny(); }
+    if (!starts_with(auth, "Basic ")) { return _basic_auth_deny(); }
+    string encoded = substr(auth, 6, len(auth) - 6);
+    EncodingResult<string> decoded = base64_decode(encoded);
+    if (decoded.tag == EncodingResult<string>::error) { return _basic_auth_deny(); }
+    string creds = decoded.ok;
+    size_t sep = find(creds, string(":"));
+    if (sep == NPOS) { return _basic_auth_deny(); }
+    string user = substr(creds, 0, sep);
+    string pass = substr(creds, sep + 1, len(creds) - sep - 1);
+    if (compare(user, _basic_auth_user) != 0) { return _basic_auth_deny(); }
+    if (compare(pass, _basic_auth_pass) != 0) { return _basic_auth_deny(); }
+    return next(req);
+}
+
+// Apply middleware chain around a handler.
+// Builds the chain from last to first so middleware[0] runs outermost.
+function _apply_middleware(HttpRequestView req, function_ptr(HttpRequestView) -> HttpResponse handler) -> HttpResponse {
+    if (_mw_count == 0) {
+        return handler(req);
+    }
+
+    // Wrap handler as closure (innermost link)
+    closure(HttpRequestView) -> HttpResponse current = closure(HttpRequestView r) -> HttpResponse {
+        return handler(r);
+    };
+
+    // Chain from last middleware to first
+    int i = _mw_count - 1;
+    while (i >= 0) {
+        Middleware mw = _middlewares[i];
+        closure(HttpRequestView) -> HttpResponse prev = current;
+        current = closure(HttpRequestView r) -> HttpResponse {
+            return mw(r, prev);
+        };
+        --i;
+    }
+
+    return current(req);
+}
+
+// The open client sockets are server_sockets' table (shared with the WebSocket actors a
+// connection hands its socket to), each closed by exactly one of its owner and shutdown.
+
+// Guards _live_connections: a SpinLock, as every connection actor updates it from any worker.
+SpinLock _live_lock;
+
+// The connection actors spawned and not yet finished. serve() returns only once it is 0: a
+// connection reads serve()'s routes and config through pointers, and one still running after
+// serve() returned read them freed. Counted up by the acceptor BEFORE the spawn, so a
+// connection not yet started is counted too, and down by the actor's _ConnectionLife.
+int _live_connections = 0;
+
+function _connection_spawning() -> void {
+    SpinGuard g = &_live_lock;
+    ++_live_connections;
+}
+
+struct _ConnectionLife { int unused; };
+destructor _ConnectionLife {
+    SpinGuard g = &_live_lock;
+    --_live_connections;
+}
+
+// Whether every connection actor finished within `ms`.
+function _wait_for_connections(int ms) -> bool {
+    int waited = 0;
+    while (true) {
+        {
+            SpinGuard g = &_live_lock;
+            if (_live_connections == 0) { return true; }
+        }
+        if (waited >= ms) { return false; }
+        sleep_ms(10);
+        waited += 10;
+    }
+    return false;
+}
+
+// True when `option` appears as a comma-separated Connection token.
+// Comparison is case-insensitive (RFC 9110 connection-option).
+function _has_connection_option(string_view hdr, char* option) -> bool {
+    string lc = to_lower(hdr);
+    string_view[] parts = split(lc, ',');
+    string_view want = option;
+    for parts : p {
+        if (trim(p) == want) { return true; }
+    }
+    return false;
+}
+
+// =============================================================================
+// Internal: Connection handler actor
+// =============================================================================
+
+actor _connection(int clientSock, Route[]* routes, ServerConfig* cfg, bool* shutdown) {
+    _ConnectionLife life;
+    Socket client = Socket::handle(clientSock);
+    // A full table (MAX_CLIENT_SOCKETS open): refused, closed at once.
+    if (!track_client_socket(clientSock)) {
+        close_socket(client);
+        return;
+    }
+    int request_count = 0;
+    // Persistent buffer for HTTP/1.1 pipelining: a single TCP read can
+    // deliver more than one request back-to-back, so bytes past the end
+    // of the request we're currently parsing must survive to the next
+    // iteration. _read_request drains from this buffer before reading
+    // more from the socket.
+    string pending;
+    // Persistent response buffer, reused across every request on this connection:
+    // build_response_into resets its length (keeping capacity) and refills it, so
+    // steady-state response serialization does zero heap allocation.
+    string resp_buf;
+
+    while (true) {
+        if (*shutdown) { break; }
+
+        string raw = _read_request(client, cfg, shutdown, &pending);
+        if (empty(raw)) { break; }
+        // Busy until the response is written; closed by shutdown meanwhile, it stops.
+        if (!mark_client_socket(clientSock, true)) { return; }
+
+        ++request_count;
+
+        HttpResult<HttpRequestView> parsed = parse_request(raw);
+        HttpResponse resp;
+        bool keep_alive = true;
+        // Captured by _try_ws_upgrade on a successful match; used by
+        // ws_handoff below. Default-constructed otherwise.
+        WsConfig ws_cfg = WsConfig();
+        // Captured by _try_ws_upgrade from invoking the user's upgrade
+        // handler at match time. Holds a Callbacks tag if matched;
+        // contents are ignored otherwise.
+        WsHandler ws_handler;
+        // permessage-deflate negotiation result for this upgrade.
+        // _try_ws_upgrade flips it true when both server config and
+        // client offer agree. Threaded through to ws_handoff so the
+        // connection actor knows whether to treat RSV1 frames as
+        // compressed.
+        bool ws_pmd_active = false;
+        if (parsed.tag == HttpResult<HttpRequestView>::error) {
+            resp = bad_request(parsed.error);
+            keep_alive = false;
+        } else {
+            // Check body size limit via Content-Length header
+            string_view cl_hdr;
+            bool too_large = false;
+            if (cfg.max_body_size > 0 && try_get(parsed.ok.headers, string_view("Content-Length"), &cl_hdr)) {
+                int cl_val = parse_content_length(cl_hdr);
+                if (cl_val >= 0 && cl_val > cfg.max_body_size) { too_large = true; }
+            }
+            if (too_large) {
+                resp = status(413, "413 Payload Too Large");
+                keep_alive = false;
+            } else {
+                // WS upgrade attempts are checked before the regular HTTP
+                // dispatch so that a request like `GET /chat` with the
+                // `Upgrade: websocket` header reaches the ws() route
+                // rather than missing it (no GET handler for /chat) or
+                // hitting an unrelated wildcard. The matched route's
+                // WsConfig is captured here so ws_handoff can use it
+                // when spawning the connection actor below.
+                resp = _try_ws_upgrade(*routes, &parsed.ok, &ws_cfg, &ws_handler, &ws_pmd_active);
+                if (resp.status == 0) {
+                    // A STREAMING ROUTE TAKES OVER HERE, before `_dispatch`,
+                    // which can only return a finished response. The head goes
+                    // out first, then the handler writes chunks, then the
+                    // terminator -- and the connection closes, because keep-
+                    // alive after a stream would mean knowing where the body
+                    // stopped, which is the buffering this avoids.
+                    StreamBinding sb;
+                    if (_match_stream_route(*routes, &parsed.ok, &sb)) {
+                        HttpResponse head;
+                        head.status = 200;
+                        set_header(&head, "Content-Type", sb.content_type);
+                        // Transfer-Encoding suppresses the auto Content-Length
+                        // in build_response_into -- a message carrying both is
+                        // the smuggling shape and the two framings disagree.
+                        set_header(&head, "Transfer-Encoding", "chunked");
+                        set_header(&head, "Connection", "close");
+                        build_response_into(&head, &resp_buf);
+                        io_write_all(client, data(resp_buf), len(resp_buf));
+
+                        // HEAD gets the head and no body, same rule as below.
+                        if (parsed.ok.method != "HEAD") {
+                            StreamWriter w;
+                            w.sock = client;
+                            sb.handler(parsed.ok, &w);
+                            if (!w.failed) {
+                                string fin = encode_chunk_final();
+                                io_write_all(client, data(fin), len(fin));
+                            }
+                        }
+                        break;
+                    }
+                    resp = _dispatch(*routes, &parsed.ok);
+                } else {
+                    // 101 Switching Protocols: don't keep-alive, don't
+                    // touch the Connection header (which is "Upgrade" per
+                    // RFC 6455). The connection actor writes the bytes
+                    // and exits the request loop on the next iteration.
+                    keep_alive = false;
+                }
+            }
+
+            // HTTP/1.0 defaults to close, HTTP/1.1 defaults to keep-alive
+            if (parsed.ok.version == "HTTP/1.0") {
+                keep_alive = false;
+            }
+
+            // Connection header overrides the default -- but only for
+            // regular HTTP responses; 101 owns its `Connection: Upgrade`
+            // and must not be retargeted to keep-alive/close.
+            //
+            // Option tokens are case-insensitive (RFC 9110). ApacheBench
+            // sends HTTP/1.0 with `Connection: Keep-Alive`; a case-sensitive
+            // compare missed that and always answered `Connection: close`,
+            // so ab reported Keep-Alive requests: 0.
+            if (resp.status != 101) {
+                string_view conn_hdr;
+                if (try_get(parsed.ok.headers, "Connection", &conn_hdr)) {
+                    if (_has_connection_option(conn_hdr, "keep-alive")) {
+                        keep_alive = true;
+                    }
+                    if (_has_connection_option(conn_hdr, "close")) {
+                        keep_alive = false;
+                    }
+                }
+            }
+        }
+
+        // Enforce max requests per connection (0 = unlimited)
+        if (cfg.keep_alive_max > 0 && request_count >= cfg.keep_alive_max) {
+            keep_alive = false;
+        }
+
+        // Shutdown: finish this response, then close
+        if (*shutdown) {
+            keep_alive = false;
+        }
+
+        // 101 Switching Protocols owns its Connection: Upgrade header;
+        // skip the keep-alive/close override that regular responses get.
+        if (resp.status != 101) {
+            if (keep_alive) {
+                set_header(&resp, "Connection", "keep-alive");
+            } else {
+                set_header(&resp, "Connection", "close");
+            }
+        }
+
+        build_response_into(&resp, &resp_buf);
+
+        // HEAD response framing (RFC 7231 §4.3.2): same headers as GET
+        // (including the Content-Length computed from the would-be GET
+        // body) but no message body. Truncate resp_buf right after the
+        // end-of-headers "\r\n\r\n".
+        bool is_head = (parsed.tag != HttpResult<HttpRequestView>::error &&
+                        parsed.ok.method == "HEAD");
+        if (is_head) {
+            size_t hdr_end = find(resp_buf, "\r\n\r\n");
+            if (hdr_end != NPOS) {
+                resize(&resp_buf, hdr_end + 4, ' ');   // truncate in place, keep capacity
+            }
+        }
+
+        io_write_all(client, data(resp_buf), len(resp_buf));
+        if (!mark_client_socket(clientSock, false)) { return; }
+
+        // 101 Switching Protocols hands ownership of the socket off
+        // to a fresh ws_connection actor. We must not close or
+        // release the socket here: the WS actor owns the lifetime
+        // from this point, and releases it as it ends. Server shutdown
+        // still reaches the socket via close_client_sockets (it is still
+        // in the table, idle), and the WS actor's io_read sees the
+        // resulting close and exits without writing a Close frame or
+        // closing it again.
+        if (resp.status == 101) {
+            // ws_handoff lives in the websocket module so the
+            // cross-module spawn can resolve the actor TypeInfo.
+            // ws_cfg was captured by _try_ws_upgrade from the matched
+            // route's WsRouteBinding — per-route keepalive cadence.
+            ws_handoff(clientSock, ws_handler, ws_cfg, ws_pmd_active);
+            return;
+        }
+
+        if (!keep_alive) { break; }
+    }
+    // Shutdown may have closed it meanwhile (and taken it out of the table): then it is not ours
+    // to close, and its handle may already be another socket's.
+    if (!release_client_socket(clientSock)) { return; }
+    // Proper TCP teardown: half-close send, then close
+    shutdown_socket(client, 1);  // SD_SEND — tell client no more data
+    socket_trace("by-http-connection", clientSock);
+    close_socket(client);
+}
+
+// =============================================================================
+// Internal: Acceptor actor
+// =============================================================================
+
+// Routes is a pointer rather than an owned handle: acceptor and
+// connection actors all live within serve()'s call (the shutdown
+// cascade — close_socket + close_client_sockets + wait_for_actor —
+// finishes every spawned actor before serve() returns), and serve()
+// runs within the caller's scope. So the caller's routes variable
+// outlives every actor that borrows it, and a pointer is all we
+// need. Avoids the shallow-copy aliasing trap from passing a
+// handle type by value and then transferring ownership downstream.
+actor _acceptor(int listenSock, Route[]* routes, ServerConfig* cfg, bool* shutdown) {
+    while (!*shutdown) {
+        Socket client = accept(Socket::handle(listenSock));
+        if (*shutdown) { break; }
+        if (client.tag == Socket::handle) {
+            // A connection actor runs the full request pipeline on its fiber
+            // stack: parse -> the user's middleware chain (each layer holds a
+            // borrowed HttpRequestView + an owning HttpResponse by value) ->
+            // handler -> serialize. Those per-frame structs are sizeable (the
+            // inline header vectors are ~0.5 KB each), so a chain of several
+            // middleware overflows the 16 KB default fiber. Size the stack for
+            // a realistic pipeline depth; the server knows its own workload.
+            _connection_spawning();
+            spawn<128>(_connection, client.handle, routes, cfg, shutdown);
+        }
+    }
+}
+
+// =============================================================================
+// Public API
+// =============================================================================
+
+export function serve(ServerConfig config, Route[] routes) -> void {
+    // Initialize from config
+    _cache_enabled = config.cache_static;
+    _cache_max_bytes = config.cache_max_bytes;
+    _compress_enabled = config.compress;
+    _compress_min_bytes = config.compress_min_bytes;
+
+    string bind_address = config.bind_address;
+    if (empty(bind_address)) { bind_address = "0.0.0.0"; }
+    Socket listen_sock = listen_on(bind_address, config.port);
+    if (listen_sock.tag == Socket::error) {
+        print(`Failed to listen on {bind_address} port {config.port}: {listen_sock.error}`);
+        return;
+    }
+    // The port actually bound: config.port, or the OS's choice when it is 0.
+    int port = local_port(listen_sock);
+    print(`Listening on http://127.0.0.1:{port}/`);
+
+    _shutdown_flag = false;
+    _shutdown_ptr =@ &_shutdown_flag;
+
+    on_signal(Signal::INT, closure() -> void { request_shutdown(); });
+    on_signal(Signal::TERM, closure() -> void { request_shutdown(); });
+
+    actor<_acceptor>* acc = spawn(_acceptor, listen_sock.handle, &routes, &config, _shutdown_ptr);
+    if (config.bound_port !=@ null) { atomic_store_at(config.bound_port, port); }
+
+    // Wait until shutdown signal, or PHORM_AUTO_SHUTDOWN_SEC elapses (for
+    // benchmarks / leak diagnostics that need a clean atexit).
+    int auto_shutdown_ticks = 0;
+    char* auto_env = getenv("PHORM_AUTO_SHUTDOWN_SEC");
+    if (auto_env !=@ null) {
+        int sec = 0;
+        if (parse_int(auto_env, &sec)) {
+            auto_shutdown_ticks = sec * 100;  // 10ms ticks
+        }
+    }
+    int ticks = 0;
+    while (!_shutdown_flag) {
+        sleep_ms(10);
+        ++ticks;
+        if (auto_shutdown_ticks > 0 && ticks >= auto_shutdown_ticks) {
+            _shutdown_flag = true;
+        }
+    }
+
+    print("Shutting down...");
+
+    // Close listen socket to cancel pending accept() and unblock acceptor
+    close_socket(listen_sock);
+
+    // The WebSocket connections closed first, each with a Close after the frames already queued on
+    // it (ws_close_all): cutting their sockets lost what another actor had just sent them. Their
+    // peers' answers are not waited for: the sockets are cut below.
+    ws_close_all(1001, "server shutting down", 2000);
+
+    // Close the idle client sockets to cancel their pending io_read(). A connection
+    // handling a request finishes its response, sees *shutdown and closes itself.
+    close_client_sockets(false);
+
+    // Wait for the acceptor actor to finish draining in-flight connections
+    // (max 5 seconds). CV-signaled — wakes as soon as the acceptor dies.
+    wait_for_actor(acc, 5000);
+    // Then for the connections: one finishing a response gets 5 seconds; one still running
+    // after them (a stream that does not end) has its socket cut and is waited for again.
+    if (!_wait_for_connections(5000)) {
+        close_client_sockets(true);
+        if (!_wait_for_connections(5000)) {
+            panic("serve: a connection actor did not finish after its socket was closed");
+        }
+    }
+
+    print("Server stopped.");
+}

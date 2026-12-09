@@ -1,0 +1,120 @@
+// Dense linear-algebra shapes for the vectorizer -- bench tool input (pure module, no
+// imports). Each kernel isolates ONE vectorization mode the matmul family does not already exercise.
+//
+//   gemv_row   y = A*x, A row-major: each y[i] is an ORDERED dot product (stays scalar
+//              under bit-identity, as in every reference)
+//   gemv_col   y = A*x, A column-major: an axpy per column, a MAP over i
+//   ger        O = A + alpha * x * y^T: the rank-1 (outer-product) step of GEMM, a 2-D map
+//              with a row-invariant broadcast
+//   transpose  B = s * A^T: unit-stride read, stride-n store
+//   conv1d     y[i] = sum of 4 weighted neighbours: overlapping loads, invariant weights,
+//              no carried dependence
+//   mm4x4      a batch of 4x4 matmuls with constant trip counts: fully unrolled, the SLP
+//              shape (a vector across j keeps each lane's k-order)
+//
+// Indices are i64 so the kernels measure the vectorization mode, not int wrap
+// (matmul.phorm covers that). Inputs are small integers, so every FP result is exact
+// and the checksums agree across engines bit for bit, FMA-contracted or not. Every call
+// rewrites its outputs from its inputs, so a call's result does not depend on how many
+// times the harness ran it.
+
+export function gemv_row(double* A, double* x, double* y, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        for 0..n : i {
+            i64 row = i * n;
+            double s = double(t % 3);
+            for 0..n : j { s = s + A[row + j] * x[j]; }
+            y[i] = s;
+        }
+        acc += i64(y[t % n]);
+        ++t;
+    }
+    return acc;
+}
+
+export function gemv_col(double* A, double* x, double* y, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        for 0..n : i { y[i] = double(t % 3); }
+        for 0..n : j {
+            i64 col = j * n;
+            double xj = x[j];
+            for 0..n : i { y[i] = y[i] + A[col + i] * xj; }
+        }
+        acc += i64(y[t % n]);
+        ++t;
+    }
+    return acc;
+}
+
+export function ger(double* A, double* x, double* y, double* O, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double alpha = double(t % 4 + 1);
+        for 0..n : i {
+            i64 row = i * n;
+            double ax = alpha * x[i];
+            for 0..n : j { O[row + j] = A[row + j] + ax * y[j]; }
+        }
+        acc += i64(O[(t % n) * n + n - 1]);
+        ++t;
+    }
+    return acc;
+}
+
+export function transpose(double* A, double* B, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double s = double(t % 3 + 1);
+        for 0..n : i {
+            i64 row = i * n;
+            for 0..n : j { B[j * n + i] = A[row + j] * s; }
+        }
+        acc += i64(B[t % n]);
+        ++t;
+    }
+    return acc;
+}
+
+export function conv1d(double* x, double* y, i64 n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double w0 = double(t % 3 + 1);
+        double w1 = 2.0;
+        double w2 = double(t % 2 + 1);
+        double w3 = 3.0;
+        for 0..n - 3 : i {
+            y[i] = w0 * x[i] + w1 * x[i + 1] + w2 * x[i + 2] + w3 * x[i + 3];
+        }
+        acc += i64(y[t % (n - 3)]);
+        ++t;
+    }
+    return acc;
+}
+
+export function mm4x4(double* A, double* B, double* C, i64 nb, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double s0 = double(t % 2);
+        for 0..nb : b {
+            size_t o = b * 16;   // the type of the 0..4 indices it is added to
+            for 0..4 : i {
+                for 0..4 : j {
+                    double s = s0;
+                    for 0..4 : k { s = s + A[o + i * 4 + k] * B[o + k * 4 + j]; }
+                    C[o + i * 4 + j] = s;
+                }
+            }
+        }
+        acc += i64(C[(t % nb) * 16 + 5]);
+        ++t;
+    }
+    return acc;
+}

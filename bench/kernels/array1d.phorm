@@ -1,0 +1,92 @@
+// 1D array kernels -- bench tool input (pure module, no imports).
+//
+// THE SHAPE: ONE affine induction variable walking one or two contiguous
+// arrays. matmul_* is a dense nest and nested_* is a rectangular reduction;
+// neither exercises a single 1D walk, which is where LSR, a loop-carried store
+// dependence and a plain reduction IV actually show up.
+//
+//   prefix_sum  dst[i] = dst[i-1] + src[i]  -- a loop-carried STORE dependence.
+//               Each store waits on the previous one, so no amount of unrolling
+//               breaks the chain; what is left to win is address math. Primary
+//               hypothesis: LSR.
+//   saxpy       y[i] = a*x[i] + y[i]        -- `a` is loop-invariant (LICM) and
+//               the body is a mul-add chain with NO reduction, so iterations
+//               are independent: the opposite dependence structure to
+//               prefix_sum over the same walk.
+//   dot         s += x[i]*y[i]              -- a reduction IV. Serial FP
+//               latency bounds it under strict IEEE, which is the like-for-like
+//               scalar comparison (no reassociation is legal).
+//
+// The three share a TU deliberately: they are one walk with three dependence
+// structures, and a compile of the twin costs the same whether it holds one
+// kernel or three.
+//
+// SIZED FOR L1/L2 ON PURPOSE. These measure scalar codegen, so the working set
+// stays small (2048 doubles per array = 16 KB). A set that spilled to DRAM
+// would measure the memory system instead, which the matmul family already
+// does at size.
+//
+// THE FP INPUTS ARE EXACTLY REPRESENTABLE, AND THAT IS LOAD-BEARING. The
+// harness compares checksums by EXACT string equality across phorm / clang /
+// gcc / msvc, and clang contracts `a*x + y` into an FMA by default while a
+// compiler that does not contract rounds the product first. Those differ in the
+// last ulp, which after thousands of accumulations is a visible mismatch and
+// would report a codegen bug that is not there. Feeding small integers held as
+// doubles makes every product and every partial sum exact, so FMA and separate
+// mul+add agree BIT FOR BIT and the kernels still emit real FP multiply and add.
+// Keep all magnitudes under 2^53 when resizing: at n=2048, values <= 16 and a
+// few thousand iters, the widest accumulation is ~2.6e9, far inside it.
+
+// Loop-carried STORE dependence: dst[i] depends on dst[i-1], written last
+// iteration. `+ t` keeps the pass from being identical every time, so nothing
+// can hoist the whole loop out of the repeat.
+export function prefix_sum(int* dst, int* src, int n, int iters) -> i64 {
+    i64 ck = 0;
+    int t = 0;
+    while (t < iters) {
+        dst[0] = src[0] + t;
+        int i = 1;
+        while (i < n) {
+            dst[i] = dst[i - 1] + src[i];
+            ++i;
+        }
+        ck += dst[n - 1];
+        ++t;
+    }
+    return ck;
+}
+
+// Independent iterations over the same walk, with a loop-invariant scalar.
+export function saxpy(double* y, double* x, double a, int n, int iters) -> i64 {
+    double ck = 0.0;
+    int t = 0;
+    while (t < iters) {
+        int i = 0;
+        while (i < n) {
+            y[i] = a * x[i] + y[i];
+            ++i;
+        }
+        ck += y[0];
+        ++t;
+    }
+    return i64(ck);
+}
+
+// Reduction IV. The accumulator is serial under strict IEEE -- reassociating it
+// is not legal without -ffast-math, and the bench does not pass that, so all
+// four engines must emit the adds in source order.
+export function dot(double* x, double* y, int n, int iters) -> i64 {
+    double ck = 0.0;
+    int t = 0;
+    while (t < iters) {
+        double s = 0.0;
+        int i = 0;
+        while (i < n) {
+            s = s + x[i] * y[i];
+            ++i;
+        }
+        ck += s;
+        ++t;
+    }
+    return i64(ck);
+}

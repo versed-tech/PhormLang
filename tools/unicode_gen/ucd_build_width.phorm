@@ -1,0 +1,38 @@
+// Each codepoint's display width, from EastAsianWidth.txt (UAX #11),
+// DerivedGeneralCategory.txt and DerivedCoreProperties.txt. Run by
+// gen_unicode_tables.phorm; see unicode_ucd and unicode_width.
+
+import std;
+import unicode_ucd;
+
+export function build_width() -> StageTable {
+    u16[] w;
+    resize(w, CODEPOINT_LIMIT);
+    for w : v { v = WIDTH_ONE; }
+    // UAX #11: Wide and Fullwidth take two columns; Ambiguous is the caller's choice.
+    for ucd_rows("EastAsianWidth.txt") : row {
+        string_view ea = row.fields[0];
+        u16 v = WIDTH_ONE;
+        if (ea == "W" || ea == "F") { v = WIDTH_TWO; }
+        else if (ea == "A") { v = WIDTH_AMBIGUOUS; }
+        else if (ea != "N" && ea != "Na" && ea != "H") { panic(`unicode_width: unknown East_Asian_Width '{ea}'`); }
+        for row.lo..=row.hi : cp { w[cp] = v; }
+    }
+    // Zero columns: what draws on the character before it or not at all -- nonspacing and
+    // enclosing marks, format and control characters, default-ignorable codepoints (the
+    // zero-width space and joiners, variation selectors) -- and the Hangul medial vowels
+    // and final consonants, which join the initial consonant's two columns.
+    for ucd_rows("extracted/DerivedGeneralCategory.txt") : row {
+        string_view gc = row.fields[0];
+        if (gc == "Mn" || gc == "Me" || gc == "Cf" || gc == "Cc") {
+            for row.lo..=row.hi : cp { w[cp] = WIDTH_ZERO; }
+        }
+    }
+    for ucd_rows("DerivedCoreProperties.txt") : row {
+        if (row.fields[0] != "Default_Ignorable_Code_Point") { continue; }
+        for row.lo..=row.hi : cp { w[cp] = WIDTH_ZERO; }
+    }
+    for 0x1160..=0x11FF : cp { w[cp] = WIDTH_ZERO; }   // Hangul Jungseong and Jongseong
+    for 0xD7B0..=0xD7FF : cp { w[cp] = WIDTH_ZERO; }   // their extensions
+    return two_stage(w);
+}

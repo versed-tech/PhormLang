@@ -1,0 +1,13 @@
+// Generic self-referencing struct with BUFFER of self-pointers (like BNode)
+export struct<K,V> TestNode {
+    size_t num_keys;
+    size_t is_leaf;
+    K<9> keys;
+    V<9> values;
+    TestNode<K,V>*<10> children;
+};
+
+export struct<K,V> TestMap {
+    TestNode<K,V>* root;
+    size_t count;
+};

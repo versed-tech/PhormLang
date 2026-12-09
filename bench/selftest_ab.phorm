@@ -1,0 +1,366 @@
+// bench/selftest_ab.phorm -- A/B a codegen flag across the module SELF-TEST corpus.
+//
+// WHY THIS EXISTS
+// The bench kernels are ~20 hand-picked hot loops, chosen because they stress
+// something. That makes them a good microscope and a bad census: a flag tuned
+// on matmul can be uniformly good on kernels and uniformly bad on ordinary
+// code, and nothing in bench/ would show it.
+//
+// tools/run_selftests.bat runs the module self-tests across four configs
+// (interp/jit x -O0/-O2), and testkit's #on_exit prints a wall-clock
+// microsecond count for every one of them. That is a broad, unselected corpus
+// of real library and language code, already timed. This tool reads two of
+// those runs and reports the
+// delta -- reusing pipeline.phorm's statistic verbatim (record_round /
+// render_table), so the numbers mean exactly what a bench/ab.phorm table means.
+//
+// WHAT THE TIMER COVERS
+// testkit starts its timer in #on_entry and reads it in #on_exit, so `us` is
+// program EXECUTION only: compile, module load and pmod I/O already happened.
+// A flag that only moves compile time is invisible here, by design.
+//
+// USAGE
+// The bat TRUNCATES trace/phorm_selftest.txt at the start of every run, so copy
+// it aside after each pass. Take several passes per side -- one sample per test
+// is a single unpinned measurement, and the CoV column is what tells you
+// whether to believe a row:
+//
+//     tools\run_selftests.bat
+//     copy trace\phorm_selftest.txt trace\st_off_1.txt
+//     set PHORM_LSR_FORMULA=1
+//     tools\run_selftests.bat
+//     copy trace\phorm_selftest.txt trace\st_on_1.txt
+//     ... repeat, alternating sides ...
+//
+//     phorm bench/selftest_ab.phorm \
+//         --off trace/st_off_1.txt,trace/st_off_2.txt,trace/st_off_3.txt \
+//         --on  trace/st_on_1.txt,trace/st_on_2.txt,trace/st_on_3.txt
+//
+// READ THE CAVEATS BEFORE BELIEVING A ROW
+//   - run_selftests.bat does NOT pin the clock (bench/ab.phorm does, via
+//     powercfg_pin). Turbo drifts with thermal state across a multi-minute
+//     sweep, so ALTERNATE the passes off/on/off/on rather than running one
+//     side then the other, and treat the CoV column as load-bearing.
+//   - Several self-tests are dominated by sleeps and scheduler waits (the
+//     actor tests sit near 110 ms of mostly blocking). Their deltas measure
+//     the scheduler, not codegen. --min-us drops the short ones;
+//     classify_blocking excludes the blocking ones.
+//   - A self-test is a CORRECTNESS test. Most do very little work, so most
+//     rows will be noise; that is the expected shape, and the signal is the
+//     aggregate plus the handful of rows that clear their CoV.
+//   - DO NOT TRUST A TIGHT CoV OVER 3 PASSES. Three samples can agree by luck,
+//     and at these magnitudes they regularly do, so a +50% row with a CoV
+//     near 1 can still be nothing. Take any row that matters back to the
+//     test itself before believing it.
+//   - What this corpus CAN answer is the aggregate, and only once the blocking
+//     tests are out. Even then it is weighted: one long test can be half the
+//     compute-bound total, and then the headline is mostly its number.
+import io;
+import string;
+import array;
+import umap;
+import oset;
+import optional;
+import result;
+import fs;
+import os;
+import args;
+import pipeline;
+
+// Split raw text into lines, tolerating the bat's CRLF.
+function _lines(string raw) -> string[] {
+    string[] out;
+    size_t i = 0;
+    while (i < len(raw)) {
+        size_t nl = i;
+        while (nl < len(raw) && data(raw)[nl] != '\n') { ++nl; }
+        size_t e = nl;
+        if (e > i && data(raw)[e - 1] == '\r') { --e; }
+        push(out, string(data(raw) +@ i, e - i));
+        i = nl + 1;
+    }
+    return out;
+}
+
+// `=== actors_selftest.phorm (jit -O2) exit 0 ===` -> `actors`.
+// The `_selftest.phorm` tail is dropped so the table's tag column stays narrow.
+function _hdr_test(string ln) -> string {
+    size_t sp = find(ln, " (");
+    if (sp == NPOS || sp < 4) { return ""; }
+    string f = trim(substr(ln, 4, sp - 4));
+    size_t cut = find(f, "_selftest.phorm");
+    if (cut != NPOS) { f = substr(f, 0, cut); }
+    return f;
+}
+
+// Same header -> `jit -O2`.
+function _hdr_cfg(string ln) -> string {
+    size_t op = find(ln, '(');
+    size_t cp = find(ln, ')');
+    if (op == NPOS || cp == NPOS || cp <= op) { return ""; }
+    return substr(ln, op + 1, cp - op - 1);
+}
+
+// `  [ok]   actors  (109657 us, 29 checks)` -> 109657.0 ; 0.0 if unparseable.
+function _report_us(string ln) -> double {
+    size_t op = find(ln, '(');
+    if (op == NPOS) { return 0.0; }
+    size_t sp = find(ln, " us", op);
+    if (sp == NPOS) { return 0.0; }
+    string num = trim(substr(ln, op + 1, sp - op - 1));
+    int v = 0;
+    if (!parse_int(num, &v)) { return 0.0; }
+    return v;
+}
+
+// Harvest one pass into pipeline's flat [tag, us, tag, us, ...] shape, keeping
+// only the runs whose header names `want_cfg`. A header is paired with the
+// FIRST report line that follows it, so a test that prints its own output
+// before the testkit summary is handled without a lookahead window.
+function harvest_pass(string path, string want_cfg, string* err) -> string[] {
+    string[] pairs;
+    FsResult<string> r = read_text(path);
+    if (r.tag == FsResult<string>::error) { *err = r.error; return pairs; }
+    string[] lines = _lines(r.ok);
+    string cur = "";
+    string curname = "";
+    for lines : ln {
+        if (starts_with(ln, "=== ")) {
+            curname = _hdr_test(ln);
+            cur = _hdr_cfg(ln);
+            continue;
+        }
+        if (empty(cur)) { continue; }
+        if (find(ln, "[ok]") == NPOS && find(ln, "[FAIL]") == NPOS) { continue; }
+        if (cur == want_cfg && !empty(curname)) {
+            double us = _report_us(ln);
+            if (us > 0.0) { push(pairs, curname); push(pairs, to_string(us)); }
+        }
+        cur = "";   // one report consumed per header
+    }
+    return pairs;
+}
+
+// Fold one pass's [tag, us, ...] into a running per-tag MINIMUM.
+function _min_into(umap<string, double>* acc, string[] pairs) -> void {
+    int i = 0;
+    while (i + 1 < int(len(pairs))) {
+        double v = parse_double_or_zero(pairs[i + 1]);
+        if (!contains(acc, pairs[i]) || v < *get(acc, pairs[i])) { set(acc, pairs[i], v); }
+        i += 2;
+    }
+}
+
+// Which tests are BLOCKING-dominated, and therefore measure the scheduler
+// rather than the code the flag changed.
+//
+// The discriminator is free and needs no annotation: the bat already ran every
+// test under both the interpreter and the JIT, and the interpreter is orders of
+// magnitude slower per unit of WORK. So a test that spends its time computing
+// is much faster under `jit -O2` than under `interp -O0`, while a test that
+// spends its time asleep in a scheduler wait or an actor mailbox takes the same
+// wall time in both. A ratio near 1.0 is the signature of "this number is not
+// about codegen" -- measured, not guessed at from the test's name.
+//
+// Returns the set of test names to exclude. `speedup` is the minimum
+// interp-O0 / jit-O2 ratio a test must show to be counted as compute-bound.
+//
+// The ratio is taken over the MIN of every baseline pass, not one pass. Read
+// from a single pass it flaps: most of these tests run in tens of
+// microseconds, where one scheduling hiccup moves the ratio across the
+// threshold, and a flapping classifier is worse than none: one re-admitted
+// 100 ms sleep is most of the "aggregate" of a corpus of a few milliseconds.
+function classify_blocking(string[] paths, double speedup, oset<string>* out) -> bool {
+    umap<string, double> slow;
+    umap<string, double> fast;
+    bool any = false;
+    for paths : path {
+        string err = "";
+        string[] s = harvest_pass(path, "interp -O0", &err);
+        if (!empty(err)) { print(`[selftest_ab] {path}: {err}`); continue; }
+        string[] f = harvest_pass(path, "jit -O2", &err);
+        if (empty(s) || empty(f)) { continue; }
+        any = true;
+        _min_into(&slow, s);
+        _min_into(&fast, f);
+    }
+    if (!any) { return false; }
+
+    string[] names = keys(&slow);
+    for names : tag {
+        if (!contains(&fast, tag)) { continue; }
+        double f = *get(&fast, tag);
+        if (f <= 0.0) { continue; }
+        if (*get(&slow, tag) / f < speedup) { add(out, tag); }
+    }
+    return true;
+}
+
+// The four configs run_selftests.bat drives, in its own order.
+function all_configs() -> string[] {
+    string[] c;
+    push(c, string("interp -O0"));
+    push(c, string("interp -O2"));
+    push(c, string("jit -O0"));
+    push(c, string("jit -O2"));
+    return c;
+}
+
+// pipeline::_pct2 rounds to 2 decimals; the aggregate line uses the same
+// rounding as the table's verdict column so the two cannot read differently.
+function _signed_pct(double v) -> string {
+    return (v < 0.0 ? string("") : string("+")) + _pct2(v) + "%";
+}
+
+// Drop the excluded tests from a harvested pass, so they leave neither a table
+// row nor a contribution to the aggregate.
+function _filter_pairs(string[] pairs, oset<string>* skip) -> string[] {
+    string[] out;
+    int i = 0;
+    while (i + 1 < int(len(pairs))) {
+        if (!contains(skip, pairs[i])) { push(out, pairs[i]); push(out, pairs[i + 1]); }
+        i += 2;
+    }
+    return out;
+}
+
+// One config's table plus the aggregate the table cannot show. Returns false if
+// nothing was harvested for this config (a wrong --config spelling, or trace
+// files from an older bat that used different labels).
+function compare_config(string cfg, string[] off_files, string[] on_files,
+                        double min_us, oset<string>* skip) -> bool {
+    umap<string, double[]> data;
+    oset<string> all_tags;
+    int passes_off = 0;
+    int passes_on = 0;
+
+    for off_files : f {
+        string err = "";
+        string[] pairs = harvest_pass(f, cfg, &err);
+        if (!empty(err)) { print(`[selftest_ab] {f}: {err}`); continue; }
+        if (empty(pairs)) { print(`[selftest_ab] WARNING: {f} had no '{cfg}' runs`); continue; }
+        record_round(&data, &all_tags, "off", _filter_pairs(pairs, skip));
+        ++passes_off;
+    }
+    for on_files : f {
+        string err = "";
+        string[] pairs = harvest_pass(f, cfg, &err);
+        if (!empty(err)) { print(`[selftest_ab] {f}: {err}`); continue; }
+        if (empty(pairs)) { print(`[selftest_ab] WARNING: {f} had no '{cfg}' runs`); continue; }
+        record_round(&data, &all_tags, "on", _filter_pairs(pairs, skip));
+        ++passes_on;
+    }
+    if (passes_off == 0 || passes_on == 0) { return false; }
+
+    // Aggregate over the tests that clear --min-us, using the SAME per-cell
+    // statistic the table prints (trimmed mean of the per-pass values), so the
+    // headline and the rows cannot disagree.
+    double tot_off = 0.0;
+    double tot_on = 0.0;
+    int kept = 0;
+    int dropped = 0;
+    int better = 0;
+    int worse = 0;
+    for all_tags : tag {
+        string ko = tag + "#off";
+        string kn = tag + "#on";
+        if (!contains(&data, ko) || !contains(&data, kn)) { continue; }
+        double o = trimmed_mean(*get(&data, ko));
+        double n = trimmed_mean(*get(&data, kn));
+        if (o < min_us) { ++dropped; continue; }
+        ++kept;
+        tot_off += o;
+        tot_on += n;
+        double d = (n - o) / o * 100.0;
+        if (d <= -2.0) { ++better; }
+        if (d >= 2.0) { ++worse; }
+    }
+
+    print("");
+    print(`================ {cfg} ================`);
+    print(`passes: off={passes_off} on={passes_on} ; tests kept={kept} dropped(<{min_us} us)={dropped}`);
+    if (tot_off > 0.0) {
+        double d = (tot_on - tot_off) / tot_off * 100.0;
+        print(`aggregate: off={tot_off} us  on={tot_on} us  {_signed_pct(d)}`);
+    }
+    print(`tests moving >=2%: {better} faster, {worse} slower (of {kept})`);
+
+    string[] cfgs;
+    push(cfgs, string("off"));
+    push(cfgs, string("on"));
+    render_table(&data, &all_tags, cfgs);
+    return true;
+}
+
+function build_specs() -> ArgSpec[] {
+    ArgSpec[] specs;
+    push(specs, str_opt("off", 0,
+        "comma-separated trace files for the BASELINE side (copies of trace/phorm_selftest.txt)"));
+    push(specs, str_opt("on", 0,
+        "comma-separated trace files for the FLAG-ON side"));
+    // NOT `--config`: phorm.exe owns that globally (PHORM_CONFIG=configs/*.conf),
+    // and it swallows the value before the script ever parses it ("config file
+    // not found: 'all'").
+    push(specs, with_default(str_opt("matrix", 0,
+        "which of the bat's four matrix cells to compare: 'interp -O0' | 'interp -O2' | 'jit -O0' | 'jit -O2' | all. Default 'jit -O2' -- the one a codegen flag actually changes"),
+        "jit -O2"));
+    push(specs, with_default(int_opt("min-us", 0,
+        "drop tests whose baseline is below this many microseconds (too short for the body to outweigh startup jitter)"),
+        "0"));
+    push(specs, flag("keep-blocking", 0,
+        "keep the sleep/scheduler-bound tests that are normally excluded (see --min-speedup). Their wall time is not about codegen, so they only widen the noise floor"));
+    push(specs, with_default(int_opt("min-speedup", 0,
+        "a test counts as compute-bound only if interp-O0 is at least this many times slower than jit-O2; below it the test is spending its time blocked, not computing"),
+        "2"));
+    return specs;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = build_specs();
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/selftest_ab: {parsed.error}`);
+        print(format_usage("bench/selftest_ab.phorm", specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+
+    string off_csv = get_str_or(r, "off", "");
+    string on_csv = get_str_or(r, "on", "");
+    if (empty(off_csv) || empty(on_csv)) {
+        print("bench/selftest_ab: both --off and --on are required");
+        print(format_usage("bench/selftest_ab.phorm", specs));
+        return 1;
+    }
+    string[] off_files = split_csv(off_csv);
+    string[] on_files = split_csv(on_csv);
+    double min_us = get_int_or(r, "min-us", 0);
+    string which = get_str_or(r, "matrix", "jit -O2");
+
+    oset<string> skip;
+    if (!get_flag(r, "keep-blocking")) {
+        double sp = get_int_or(r, "min-speedup", 2);
+        if (classify_blocking(off_files, sp, &skip)) {
+            string names = "";
+            for skip : s { names = names + " " + s; }
+            print(`[selftest_ab] blocking-dominated (interp-O0/jit-O2 < {sp}x), excluded: {int(len(skip))}`);
+            print(`[selftest_ab]  {names}`);
+            print("[selftest_ab] pass --keep-blocking to include them.");
+        }
+    }
+
+    string[] cfgs;
+    if (which == "all") { cfgs = all_configs(); }
+    else { push(cfgs, which); }
+
+    int ok = 0;
+    for cfgs : c { if (compare_config(c, off_files, on_files, min_us, &skip)) { ++ok; } }
+    if (ok == 0) {
+        print("");
+        print("[selftest_ab] ERROR: nothing compared. Check --config spelling against the");
+        print("[selftest_ab]   `=== <test> (<config>) exit N ===` headers in the trace files.");
+        return 1;
+    }
+    return 0;
+}

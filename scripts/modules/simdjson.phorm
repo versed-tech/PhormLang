@@ -1,0 +1,464 @@
+// simdjson.phorm — simdjson-style two-stage JSON parser.
+//
+// Architecture (after Wojciech Mula / Geoff Langdale's simdjson library) :
+//
+//   Stage 1 : scan the whole input ONCE, produce a structural-position
+//             index — a size_t[] of byte offsets where each interesting
+//             token boundary sits. SIMD classify with one bit per
+//             interesting char ({, }, [, ], :, ',', ", \) ; scalar walk
+//             over the dense class buffer tracks in-string state (so
+//             commas / brackets inside strings don't pollute the index)
+//             and emits the real structural positions.
+//
+//   Stage 2 : walk the index array linearly to build the JsonValue tree.
+//             Whitespace skipping is implicit — the next structural
+//             index IS the next non-ws position (modulo numbers /
+//             literals, which we resolve by scanning to the next index).
+//
+// The existing scripts/modules/json.phorm parser stays untouched ; this module
+// exposes a parallel `simdjson_parse(string) -> JsonResult<JsonValue>`.
+// JsonValue + JsonResult types come from json.phorm.
+
+import json;
+import parsing;   // ParseState, for json_parse_number over a number's text
+import array;
+import string;
+import result;
+import umap;
+
+// ---------------------------------------------------------------------------
+// Stage 1 : structural index
+// ---------------------------------------------------------------------------
+//
+// Classify each byte with one bit per interesting char :
+//   bit 0 = '{'   bit 1 = '}'   bit 2 = '['   bit 3 = ']'
+//   bit 4 = ':'   bit 5 = ','   bit 6 = '"'   bit 7 = '\'
+// Each char's (lo nibble, hi nibble) pair is unique, so the AND of
+// lo_table[lo_nib] and hi_table[hi_nib] cleanly recovers that char's
+// bit (and only that bit). Verified for all collision pairs that
+// share a nibble (e.g. ',' lo=C hi=2 vs '"' lo=2 hi=2 vs '\' lo=C
+// hi=5 — all distinct after the AND).
+
+function _build_classify_tables(u8* lo, u8* hi) -> void {
+    for 0..16 : i { lo[i] = 0; hi[i] = 0; }
+    // bit 0 = '{' (0x7B : lo=B, hi=7)
+    lo[0xB] = lo[0xB] | u8(0x01);  hi[7] = hi[7] | u8(0x01);
+    // bit 1 = '}' (0x7D : lo=D, hi=7)
+    lo[0xD] = lo[0xD] | u8(0x02);  hi[7] = hi[7] | u8(0x02);
+    // bit 2 = '[' (0x5B : lo=B, hi=5)
+    lo[0xB] = lo[0xB] | u8(0x04);  hi[5] = hi[5] | u8(0x04);
+    // bit 3 = ']' (0x5D : lo=D, hi=5)
+    lo[0xD] = lo[0xD] | u8(0x08);  hi[5] = hi[5] | u8(0x08);
+    // bit 4 = ':' (0x3A : lo=A, hi=3)
+    lo[0xA] = lo[0xA] | u8(0x10);  hi[3] = hi[3] | u8(0x10);
+    // bit 5 = ',' (0x2C : lo=C, hi=2)
+    lo[0xC] = lo[0xC] | u8(0x20);  hi[2] = hi[2] | u8(0x20);
+    // bit 6 = '"' (0x22 : lo=2, hi=2)
+    lo[0x2] = lo[0x2] | u8(0x40);  hi[2] = hi[2] | u8(0x40);
+    // bit 7 = '\\' (0x5C : lo=C, hi=5)
+    lo[0xC] = lo[0xC] | u8(0x80);  hi[5] = hi[5] | u8(0x80);
+}
+
+// Build the position index for a JSON input. The output is a size_t[]
+// of byte offsets, in order, of every structural char ({}[]:,) AND
+// every quote ("), with quotes inside strings (escaped or following an
+// opening quote) handled correctly (the closing quote is emitted ; the
+// inner contents are NOT scanned for structurals).
+//
+// O(n) : one SIMD pass to classify + one scalar pass over the class
+// buffer (most bytes have class 0 — non-structural — so the scalar
+// loop is tight branch-on-zero).
+export function build_structural_indices(const string input) -> size_t[] {
+    size_t n = len(input);
+    size_t[] indices;
+    if (n == 0) { return indices; }
+
+    u8[] classes;
+    resize(&classes, n);
+
+    u8<16> lo;
+    u8<16> hi;
+    _build_classify_tables(begin(lo), begin(hi));
+
+    simd_classify(data(input), n, begin(classes),
+                  begin(lo), begin(hi));
+
+    // Quick check : if the input contains NO quotes, we can skip the
+    // in-string state machine entirely — every non-zero class byte is
+    // a real structural. This is the common case for numeric-only
+    // arrays / objects (no string keys or values), and lets stage 1
+    // hit its architectural ceiling on that shape.
+    size_t quote_count = simd_count_byte(data(input), n, '"');
+
+    // Upper-bound pre-allocation via count_byte for each char.
+    // count_byte itself is ~0.5 µs per call at 19KB (0.025
+    // ns/byte): 7 calls = 3.5 µs amortized. Saves the
+    // per-push grow-check + branch on the structural-walk hot loop.
+    size_t ub = simd_count_byte(data(input), n, ',')
+              + simd_count_byte(data(input), n, ':')
+              + quote_count
+              + simd_count_byte(data(input), n, '{')
+              + simd_count_byte(data(input), n, '}')
+              + simd_count_byte(data(input), n, '[')
+              + simd_count_byte(data(input), n, ']');
+    resize(&indices, ub);
+    size_t out = 0;
+
+    if (quote_count == 0) {
+        // FAST PATH : no quotes anywhere → no strings → no need for
+        // in-string state machine, no need for backslash escape
+        // tracking. Bitmap walk : compress the per-byte classes into a
+        // structural-bit bitmap (one bit per byte, set iff class!=0),
+        // then iterate the bitmap u64-word-at-a-time using TZCNT to
+        // find each set position. Each bit yields one index ; cleared
+        // via `mask & (mask-1)` to advance.
+        //
+        // Why bitmap > per-byte here : the per-byte walk is one
+        // compare-and-branch per byte (~0.3 ns native ideal, but
+        // branch-mispredicts at every structural transition). The
+        // bitmap walk does ONE TZCNT per *set bit* + zero work per
+        // unset bit — at typical 20-30 % structural density that's
+        // 3-5x fewer hot-loop iterations and no per-byte branch.
+        //
+        // Required for the win : simd_bsf inlined to a single TZCNT
+        // (NOT an external CALL). Without inlining, the call overhead
+        // (~2.2 ns each) erases the iteration savings. The
+        // IRGen recognition that delivers that inlining lives in
+        // transphorm/irgen_exprs.cpp's genIntrinsic.
+        size_t word_count = (n + 63) / 64;
+        u64[] bitmap;
+        resize(&bitmap, word_count);
+        simd_compress_bitmap(begin(classes), n, 0xFF, begin(bitmap));
+        size_t w = 0;
+        while (w < word_count) {
+            u64 mask = bitmap[w];
+            size_t base = w * 64;
+            while (mask != 0) {
+                int bit = simd_bsf(mask);
+                indices[out] = base + bit;
+                ++out;
+                mask &= (mask - 1);
+            }
+            ++w;
+        }
+        resize(&indices, out);
+        return indices;
+    }
+
+    // FULL PATH : input has at least one quote ; run the full
+    // in-string + escape state machine.
+    bool in_string = false;
+    size_t i = 0;
+    while (i < n) {
+        u8 c = classes[i];
+        if (c == 0) {
+            ++i;
+            continue;
+        }
+        if (in_string) {
+            if ((c & u8(0x80)) != 0) {
+                // Backslash → skip the next byte (escaped).
+                i += 2;
+                continue;
+            }
+            if ((c & u8(0x40)) != 0) {
+                // Quote inside string → closing.
+                in_string = false;
+                indices[out] = i;
+                ++out;
+                ++i;
+                continue;
+            }
+            ++i;
+        } else {
+            if ((c & u8(0x40)) != 0) {
+                in_string = true;
+                indices[out] = i;
+                ++out;
+            } else if ((c & u8(0x3F)) != 0) {
+                indices[out] = i;
+                ++out;
+            }
+            ++i;
+        }
+    }
+    resize(&indices, out);
+    return indices;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2 : walk index array to build JsonValue tree
+// ---------------------------------------------------------------------------
+
+function _sj_is_ws(char c) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+// Find first non-ws char in input[lo..hi). Returns `hi` if none.
+function _sj_skip_ws_between(const string input, size_t lo, size_t hi) -> size_t {
+    size_t i = lo;
+    while (i < hi) {
+        if (!_sj_is_ws(charAt(input, i))) { return i; }
+        ++i;
+    }
+    return hi;
+}
+
+// Whether only whitespace lies between the structural before indices[i] (or the input's start)
+// and indices[i]. Stage 1 indexes structurals only, so whatever lies between two of them is a
+// value (an atom) or nothing: where no value belongs, it must be whitespace -- else `[3[4]]`,
+// text before a string or after a container, and JSON's non-whitespace (a vertical tab) were
+// all read past.
+function _sj_ws_before(const string input, const size_t[] indices, size_t i) -> bool {
+    const size_t from = i == 0 ? 0 : indices[i - 1] + 1;
+    return _sj_skip_ws_between(input, from, indices[i]) == indices[i];
+}
+
+// Whether a value opening at this structural is a container or a string (rather than an atom,
+// whose text lies before the structural that ends it).
+function _sj_opens_value(char c) -> bool { return c == '{' || c == '[' || c == '"'; }
+
+// Whether input[from..stop) is `word` and then only whitespace.
+function _sj_literal(const string input, size_t from, size_t stop, const char* word, size_t n) -> bool {
+    if (stop - from < n) { return false; }
+    for 0..n : k {
+        if (charAt(input, from + k) != word[k]) { return false; }
+    }
+    return _sj_skip_ws_between(input, from + n, stop) == stop;
+}
+
+// Parse a number or literal (true/false/null) starting at `start` and
+// running up to (but not including) the next structural at `stop`.
+// Returns the parsed JsonValue.
+function _sj_parse_atom(const string input, size_t start, size_t stop) -> JsonResult<JsonValue> {
+    size_t s = _sj_skip_ws_between(input, start, stop);
+    if (s >= stop) {
+        return JsonResult<JsonValue>::error(string("empty value"));
+    }
+    char c = charAt(input, s);
+    // Literals, exactly: `truex` is not `true`.
+    if (c == 't') {
+        if (_sj_literal(input, s, stop, "true", 4)) { return JsonResult<JsonValue>::ok(JsonValue::Bool(true)); }
+        return JsonResult<JsonValue>::error(string("invalid literal"));
+    }
+    if (c == 'f') {
+        if (_sj_literal(input, s, stop, "false", 5)) { return JsonResult<JsonValue>::ok(JsonValue::Bool(false)); }
+        return JsonResult<JsonValue>::error(string("invalid literal"));
+    }
+    if (c == 'n') {
+        if (_sj_literal(input, s, stop, "null", 4)) { return JsonResult<JsonValue>::ok(JsonValue::Null()); }
+        return JsonResult<JsonValue>::error(string("invalid literal"));
+    }
+    // A number: json's own reader over the atom's text, so both parsers give the same value
+    // (an i64 `Int` when whole and in range, else a correctly rounded `Float`).
+    ParseState ps = subview(input, s, stop - s);
+    JsonValue num = json_parse_number(&ps)!;
+    skip_ws(&ps);
+    if (!at_end(&ps)) {
+        return JsonResult<JsonValue>::error(string("unexpected content after number"));
+    }
+    return JsonResult<JsonValue>::ok(move(num));
+}
+
+// The string between the quotes at `open_quote` and `close_quote` (the index's), decoded. A raw
+// control character is refused (RFC 8259: it must be escaped). One without a backslash, nearly
+// every string, is its text as it stands; one with escapes is read by json's own parser, so both
+// readers decode (and refuse) escapes alike. It took every string as it stood, so `"x\ny"` kept its
+// backslash and a four-digit unicode escape its six characters.
+function _sj_extract_string(const string input, size_t open_quote, size_t close_quote) -> JsonResult<string> {
+    const size_t n = close_quote - open_quote - 1;
+    bool escaped = false;
+    for open_quote + 1..close_quote : i {
+        const char c = charAt(input, i);
+        if (u8(c) < u8(0x20)) { return JsonResult<string>::error(string("a control character in a string must be escaped")); }
+        if (c == '\\') { escaped = true; }
+    }
+    if (!escaped) {
+        return JsonResult<string>::ok(substr(input, open_quote + 1, n));
+    }
+    JsonValue decoded = json_parse(substr(input, open_quote, n + 2))!;
+    return JsonResult<string>::ok(move(decoded.Str));
+}
+
+function _sj_parse_array(const string input, size_t[] indices, size_t* idx_p, int depth) -> JsonResult<JsonValue> {
+    // indices[*idx_p] points at '['. Advance past it.
+    size_t bracket_pos = indices[*idx_p];
+    *idx_p = *idx_p + 1;
+
+    JsonValue[] arr;
+    // Empty array : the next index is ']' with only whitespace before it. A lone number or
+    // literal is no structural, so `[5]` also has ']' next.
+    if (*idx_p < len(indices) && charAt(input, indices[*idx_p]) == ']' &&
+        _sj_skip_ws_between(input, bracket_pos + 1, indices[*idx_p]) == indices[*idx_p]) {
+        *idx_p = *idx_p + 1;
+        return JsonResult<JsonValue>::ok(JsonValue::Arr(arr));
+    }
+
+    while (true) {
+        // The next value runs from just after the previous structural
+        // up to the next structural at indices[*idx_p] (which will be
+        // ',' or ']'). For nested {}/[]/"" the recursive _sj_parse_value
+        // will consume those indices itself ; otherwise it's an atom
+        // (number/literal) and we parse between positions.
+        if (*idx_p >= len(indices)) {
+            return JsonResult<JsonValue>::error(string("unterminated array"));
+        }
+        size_t next_struct_pos = indices[*idx_p];
+        const bool atom = !_sj_opens_value(charAt(input, next_struct_pos));
+        JsonResult<JsonValue> elem = _sj_parse_value(input, indices, idx_p, next_struct_pos, depth);
+        if (elem.tag != JsonResult<JsonValue>::ok) { return elem; }
+        // Moved into its parent, never copied (a copy per level above it; see json.phorm).
+        push(&arr, move(elem.ok));
+        // Now *idx_p points at the comma or closing bracket.
+        if (*idx_p >= len(indices)) {
+            return JsonResult<JsonValue>::error(string("unterminated array"));
+        }
+        if (!atom && !_sj_ws_before(input, indices, *idx_p)) {
+            return JsonResult<JsonValue>::error(string("expected ',' or ']' after an array element"));
+        }
+        char c = charAt(input, indices[*idx_p]);
+        if (c == ']') {
+            *idx_p = *idx_p + 1;
+            return JsonResult<JsonValue>::ok(JsonValue::Arr(move(arr)));
+        }
+        if (c != ',') {
+            return JsonResult<JsonValue>::error(string("expected ',' or ']' in array"));
+        }
+        *idx_p = *idx_p + 1;   // skip the comma
+    }
+    return JsonResult<JsonValue>::error(string("unreachable"));
+}
+
+function _sj_parse_object(const string input, size_t[] indices, size_t* idx_p, int depth) -> JsonResult<JsonValue> {
+    // indices[*idx_p] points at '{'. Advance past it.
+    size_t brace_pos = indices[*idx_p];
+    *idx_p = *idx_p + 1;
+
+    // Members in insertion order; a key given twice keeps its first position with the later
+    // value, as json_parse does.
+    JsonObject obj;
+    // Empty object : '}' next with only whitespace before it (`{ 5 }` is malformed, not empty).
+    if (*idx_p < len(indices) && charAt(input, indices[*idx_p]) == '}' &&
+        _sj_skip_ws_between(input, brace_pos + 1, indices[*idx_p]) == indices[*idx_p]) {
+        *idx_p = *idx_p + 1;
+        return JsonResult<JsonValue>::ok(JsonValue::Obj(obj));
+    }
+
+    while (true) {
+        // Expect an opening string-quote for the key.
+        if (*idx_p + 1 >= len(indices) ||
+            charAt(input, indices[*idx_p]) != '"' || !_sj_ws_before(input, indices, *idx_p)) {
+            return JsonResult<JsonValue>::error(string("expected string key"));
+        }
+        size_t open_q = indices[*idx_p];
+        size_t close_q = indices[*idx_p + 1];
+        string key = _sj_extract_string(input, open_q, close_q)!;
+        *idx_p = *idx_p + 2;   // skip both quotes
+
+        // Expect ':' next.
+        if (*idx_p >= len(indices) || charAt(input, indices[*idx_p]) != ':' || !_sj_ws_before(input, indices, *idx_p)) {
+            return JsonResult<JsonValue>::error(string("expected ':' after key"));
+        }
+        *idx_p = *idx_p + 1;   // skip ':'
+
+        // Parse the value up to the next ',' or '}'.
+        if (*idx_p >= len(indices)) {
+            return JsonResult<JsonValue>::error(string("unterminated object"));
+        }
+        size_t next_struct_pos = indices[*idx_p];
+        const bool atom = !_sj_opens_value(charAt(input, next_struct_pos));
+        JsonResult<JsonValue> val = _sj_parse_value(input, indices, idx_p, next_struct_pos, depth);
+        if (val.tag != JsonResult<JsonValue>::ok) { return val; }
+        set(&obj, move(key), move(val.ok));
+
+        if (*idx_p >= len(indices)) {
+            return JsonResult<JsonValue>::error(string("unterminated object"));
+        }
+        if (!atom && !_sj_ws_before(input, indices, *idx_p)) {
+            return JsonResult<JsonValue>::error(string("expected ',' or '}' after an object member"));
+        }
+        char c = charAt(input, indices[*idx_p]);
+        if (c == '}') {
+            *idx_p = *idx_p + 1;
+            return JsonResult<JsonValue>::ok(JsonValue::Obj(move(obj)));
+        }
+        if (c != ',') {
+            return JsonResult<JsonValue>::error(string("expected ',' or '}' in object"));
+        }
+        *idx_p = *idx_p + 1;
+    }
+    return JsonResult<JsonValue>::error(string("unreachable"));
+}
+
+function _sj_parse_value(const string input, size_t[] indices, size_t* idx_p, size_t end_pos, int depth) -> JsonResult<JsonValue> {
+    if (*idx_p >= len(indices)) {
+        return JsonResult<JsonValue>::error(string("unexpected end"));
+    }
+    size_t struct_pos = indices[*idx_p];
+    // The value starts somewhere in [prev_end .. struct_pos). For the
+    // atom case (number / literal) the value lives wholly before
+    // struct_pos. For container ({, [, ") cases the structural at
+    // struct_pos IS the value's opener.
+    // We need to know "where does the atom start" — find first non-ws
+    // between (current position cursor) and struct_pos. The cursor is
+    // implicit : it's just past whatever structural we last consumed.
+    // To simplify : if the byte AT struct_pos is a value-opener, parse
+    // as container/string ; else there's an atom in (something, struct_pos).
+    char c = charAt(input, struct_pos);
+    // A value that opens at a structural has nothing but whitespace before it.
+    if (_sj_opens_value(c) && !_sj_ws_before(input, indices, *idx_p)) {
+        return JsonResult<JsonValue>::error(string("unexpected content before a value"));
+    }
+    // `depth` counts the arrays and objects already open; json's limit, for json's reason.
+    if (c == '{' || c == '[') {
+        if (depth == JSON_MAX_DEPTH) {
+            return JsonResult<JsonValue>::error(`nested deeper than {JSON_MAX_DEPTH} levels`);
+        }
+        return c == '{' ? _sj_parse_object(input, indices, idx_p, depth + 1) : _sj_parse_array(input, indices, idx_p, depth + 1);
+    }
+    if (c == '"') {
+        // Container of size 2 : open quote at *idx_p, close at *idx_p+1.
+        if (*idx_p + 1 >= len(indices)) {
+            return JsonResult<JsonValue>::error(string("unterminated string"));
+        }
+        size_t close_q = indices[*idx_p + 1];
+        string s = _sj_extract_string(input, struct_pos, close_q)!;
+        *idx_p = *idx_p + 2;
+        return JsonResult<JsonValue>::ok(JsonValue::Str(move(s)));
+    }
+    // An atom (a number or literal) is the whole of the text between the structural before it
+    // (the `[`, `,` or `:` that opened its slot) and the one after it; _sj_parse_atom refuses
+    // anything there beside the atom and whitespace.
+    const size_t from = *idx_p == 0 ? 0 : indices[*idx_p - 1] + 1;
+    return _sj_parse_atom(input, from, struct_pos);
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point : simdjson_parse
+// ---------------------------------------------------------------------------
+
+export function simdjson_parse(const string input) -> JsonResult<JsonValue> {
+    size_t[] indices = build_structural_indices(input);
+    if (len(indices) == 0) {
+        // Maybe a bare top-level atom (number, literal). Parse the whole
+        // input as an atom.
+        return _sj_parse_atom(input, 0, len(input));
+    }
+    // Skip leading whitespace before the first structural.
+    size_t first = indices[0];
+    size_t leading = _sj_skip_ws_between(input, 0, first);
+    if (leading != first) {
+        // There's a top-level atom before the first structural — error
+        // (json doesn't allow that shape : 1 [2] is invalid).
+        return JsonResult<JsonValue>::error(string("garbage before structural"));
+    }
+    size_t idx_p = 0;
+    JsonValue v = _sj_parse_value(input, indices, &idx_p, first, 0)!;
+    // Nothing after the document but whitespace: no structural left over (`[1]]`, `{} "x"`) and
+    // no text after the last one (a trailing comment, `#`).
+    if (idx_p != len(indices) || _sj_skip_ws_between(input, indices[idx_p - 1] + 1, len(input)) != len(input)) {
+        return JsonResult<JsonValue>::error(string("unexpected content after JSON value"));
+    }
+    return JsonResult<JsonValue>::ok(move(v));
+}
+

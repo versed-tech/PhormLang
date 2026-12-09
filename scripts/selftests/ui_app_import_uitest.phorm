@@ -1,0 +1,31 @@
+// Importing `ui_app` must produce NO diagnostic. That is the whole test.
+//
+// NO testkit HERE. `ui_app` holds a module-level `stable_array<AppWindow,4>`,
+// whose teardown runs in that module's `__phorm_fini` -- at process exit and at
+// comptime-child release, after the compile's on-demand body hook is gone. If
+// the specialization's destructor is never served, the teardown reports
+//
+//   comptime teardown error: CALL: function body not linked for
+//     'destructor@stable_array<AppWindow,4>*' from caller='__dtor_...'
+//
+// and the process still exits 0. Importing testkit serves that destructor by
+// another route and hides the failure, so this file must stay testkit-free.
+//
+// It asserts nothing itself: the harness fails a run whose output contains
+// "error:" even when the exit code is 0 (tools/run_selftests.bat). The print
+// below makes a run that produced nothing distinguishable from one that passed.
+//
+// DO NOT TIDY THE BODY BELOW. What gets materialized depends on what the program
+// DEMANDS: with `app_window_count()` hoisted into a `size_t` local instead of
+// read inside the interpolation, the failure does not reproduce. Two calls, one
+// print, exactly as written; if this file is reformatted, re-establish it by
+// editing the fix out and watching for the error.
+import std;
+import ui_app;
+import ui_config;
+
+function main() -> int {
+    UiConfig c = app_load_config();
+    print(`ui_app imports clean: w={c.window.width} n={app_window_count()}`);
+    return 0;
+}

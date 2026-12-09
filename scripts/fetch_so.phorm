@@ -1,0 +1,40 @@
+// Fetch a Stack Overflow question + answers via the StackExchange API
+// (cleaner than scraping HTML — returns JSON with body fields).
+//
+// Usage:
+//   phorm.exe scripts/fetch_so.phorm <question_id> <out_path>
+// Example:
+//   phorm.exe scripts/fetch_so.phorm 39821367 <repo>/trace/so_log.json
+
+import webclient;
+import io;
+import string;
+import fs;
+
+function main(int argc, char** argv) -> int {
+    if (argc != 3) {
+        print(`usage: phorm fetch_so.phorm <question_id> <out_path>`);
+        return 64;
+    }
+    string qid = argv[1];
+    string out_path = argv[2];
+
+    string url = `https://api.stackexchange.com/2.3/questions/{qid}/answers?site=stackoverflow&filter=withbody&order=desc&sort=votes&pagesize=5`;
+    print(`GET {url}`);
+
+    HttpResult<HttpResponse> r = http_get(url);
+    if (r.tag == HttpResult<HttpResponse>::error) {
+        print(`http error: {r.error}`);
+        return 1;
+    }
+    HttpResponse resp = r.ok;
+    print(`status: {resp.status}, body bytes: {len(resp.body)}`);
+
+    if (resp.status != 200) {
+        print(`non-200 status; dumping response anyway`);
+    }
+
+    must(write_text(out_path, resp.body));
+    print(`wrote {out_path}`);
+    return 0;
+}

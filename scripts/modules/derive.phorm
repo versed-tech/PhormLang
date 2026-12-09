@@ -1,0 +1,240 @@
+// derive.phorm — auto-impl trait functions on structs.
+//
+// Phorm has no methods: equality, hashing, printing, ordering are all free
+// functions / operators that the compiler dispatches by signature. Writing
+// them by hand for every struct is mechanical and lossy — a renamed field
+// the author forgets to touch in one of three places becomes a silent bug.
+// The handlers in this module read the struct's fields via the macro-
+// substrate reflection intrinsics and emit the matching boilerplate next
+// to the original decl.
+//
+// Usage — the combined form (recommended for trait-asserting consumers
+// like `umap<K, V>` / `omap<K, V>` / `sort`):
+//
+//   import derive;
+//
+//   @derive
+//   struct Point { int x; int y; }
+//
+//   umap<Point, string> grid;     // works: Point gets HASHABLE
+//   omap<Point, string> sorted;   // works: Point gets ORDERED
+//
+// `@derive` emits all four trait impls (`operator ==`, `hash`,
+// `to_string`, `operator <`) in a single decorator expansion. A key type
+// of a container whose ctor asserts a trait (`umap<K, V>` asserts
+// HASHABLE, which needs `hash` AND `==`) works either way: nothing is
+// specialized over a type until every decorator on it has run, so the
+// trait is decided from all of their output.
+//
+// Usage — individual traits (lighter weight, fine when the struct is
+// not used as a generic-container key):
+//
+//   @equatable
+//   struct Tag { int id; }
+//
+//   Tag a = Tag{1};
+//   Tag b = Tag{1};
+//   bool same = (a == b);
+//
+// The four are:
+//   * @equatable  — emits `operator == (T, T) -> bool`
+//   * @hashable   — emits `function hash(T) -> size_t`
+//   * @printable  — emits `function to_string(T) -> string`
+//   * @ordered    — emits `operator < (T, T) -> bool`
+//
+// Stacking individual decorators composes: `@equatable @hashable struct
+// Point` is HASHABLE, and `@equatable @ordered` is ORDERED.
+//
+// Limitations:
+//   * Generic structs aren't covered. `struct<T> Holder { T v; }` won't
+//     accept these decorators — emitted functions need `<T>` type-param
+//     plumbing that the handler doesn't synthesize. Hand-roll for
+//     generics.
+//   * Field types must already satisfy the trait being derived. `@derive`
+//     on a struct with a non-hashable field gets a compile error from
+//     the generated `hash(p.field)` call.
+
+import macro;
+import string;
+import array;
+
+// ============================================================================
+// Internal builders — shared between `@derive` and the individual decorators.
+// Each returns the body string for one trait function on the given decl.
+// ============================================================================
+
+function _derive_eq_body(Syntax decl) -> string {
+    size_t n = decl.field_count();
+    string body;
+    if (n == 0) {
+        body = "true";
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            string fname = decl.field_name(i);
+            if (i > 0) { append(&body, " && "); }
+            append(&body, `a.{fname} == b.{fname}`);
+        }
+    }
+    return body;
+}
+
+function _derive_hash_body(Syntax decl) -> string {
+    size_t n = decl.field_count();
+    string body = "    size_t h = 0;\n";
+    for (size_t i = 0; i < n; ++i) {
+        string fname = decl.field_name(i);
+        append(&body, `    h = h * 31 + hash(p.{fname});\n`);
+    }
+    append(&body, "    return h;\n");
+    return body;
+}
+
+function _derive_print_body(Syntax decl) -> string {
+    string sname = decl.name();
+    size_t n = decl.field_count();
+    string body = `    string s = "{sname}{{";\n`;
+    for (size_t i = 0; i < n; ++i) {
+        string fname = decl.field_name(i);
+        string sep;
+        if (i == 0) {
+            sep = `{fname}: `;
+        } else {
+            sep = `, {fname}: `;
+        }
+        append(&body, `    append(&s, "{sep}");\n`);
+        append(&body, `    append(&s, to_string(p.{fname}));\n`);
+    }
+    append(&body, "    append(&s, \"}\");\n");
+    append(&body, "    return s;\n");
+    return body;
+}
+
+function _derive_lt_body(Syntax decl) -> string {
+    size_t n = decl.field_count();
+    string body = "";
+    for (size_t i = 0; i < n; ++i) {
+        string fname = decl.field_name(i);
+        append(&body, `    if (a.{fname} != b.{fname}) {{ return a.{fname} < b.{fname}; }}\n`);
+    }
+    append(&body, "    return false;\n");
+    return body;
+}
+
+// ============================================================================
+// @derive — combined: emits operator ==, hash, to_string, operator <
+// ============================================================================
+//
+// One decorator, four impls: everything a key of a trait-asserting
+// container needs (`umap<K, V>` asserts HASHABLE, `omap<K, V>` asserts
+// ORDERED, `sort` asserts ORDERED).
+
+export function derive(Syntax decl) -> Syntax {
+    if (!decl.is_struct()) {
+        return compile_error("@derive: must be applied to a struct declaration");
+    }
+    string sname = decl.name();
+    string eq_body    = _derive_eq_body(decl);
+    string hash_body  = _derive_hash_body(decl);
+    string print_body = _derive_print_body(decl);
+    string lt_body    = _derive_lt_body(decl);
+
+    string eq_src    = `operator == ({sname} a, {sname} b) -> bool {{ return {eq_body}; }}`;
+    string hash_src  = `function hash({sname} p) -> size_t {{
+{hash_body}}`;
+    string print_src = `function to_string({sname} p) -> string {{
+{print_body}}`;
+    string lt_src    = `operator < ({sname} a, {sname} b) -> bool {{
+{lt_body}}`;
+
+    char*[] stmts;
+    push(&stmts, data(&eq_src));
+    push(&stmts, data(&hash_src));
+    push(&stmts, data(&print_src));
+    push(&stmts, data(&lt_src));
+    return quote {
+        $decl;
+        #@stmts;
+    };
+}
+
+// ============================================================================
+// @equatable — emits only `operator == (T, T) -> bool`
+// ============================================================================
+
+export function equatable(Syntax decl) -> Syntax {
+    if (!decl.is_struct()) {
+        return compile_error("@equatable: must be applied to a struct declaration");
+    }
+    string sname = decl.name();
+    string body = _derive_eq_body(decl);
+    string op_src = `operator == ({sname} a, {sname} b) -> bool {{ return {body}; }}`;
+    char* op_c = data(&op_src);
+    return quote {
+        $decl;
+        #op_c;
+    };
+}
+
+// ============================================================================
+// @hashable — emits only `function hash(T) -> size_t`
+// ============================================================================
+//
+// Note: this alone does NOT make T HASHABLE, which requires both `hash`
+// and `operator ==`. Stack it with `@equatable` (or use `@derive`) for a
+// umap key.
+
+export function hashable(Syntax decl) -> Syntax {
+    if (!decl.is_struct()) {
+        return compile_error("@hashable: must be applied to a struct declaration");
+    }
+    string sname = decl.name();
+    string body = _derive_hash_body(decl);
+    string hash_src = `function hash({sname} p) -> size_t {{
+{body}}`;
+    char* hash_c = data(&hash_src);
+    return quote {
+        $decl;
+        #hash_c;
+    };
+}
+
+// ============================================================================
+// @printable — emits only `function to_string(T) -> string`
+// ============================================================================
+
+export function printable(Syntax decl) -> Syntax {
+    if (!decl.is_struct()) {
+        return compile_error("@printable: must be applied to a struct declaration");
+    }
+    string sname = decl.name();
+    string body = _derive_print_body(decl);
+    string ts_src = `function to_string({sname} p) -> string {{
+{body}}`;
+    char* ts_c = data(&ts_src);
+    return quote {
+        $decl;
+        #ts_c;
+    };
+}
+
+// ============================================================================
+// @ordered — emits only `operator < (T, T) -> bool`
+// ============================================================================
+//
+// Same as `@hashable`: ORDERED requires `<` AND `==`, so stack it with
+// `@equatable` (or use `@derive`) for an omap key or `sort`.
+
+export function ordered(Syntax decl) -> Syntax {
+    if (!decl.is_struct()) {
+        return compile_error("@ordered: must be applied to a struct declaration");
+    }
+    string sname = decl.name();
+    string body = _derive_lt_body(decl);
+    string op_src = `operator < ({sname} a, {sname} b) -> bool {{
+{body}}`;
+    char* op_c = data(&op_src);
+    return quote {
+        $decl;
+        #op_c;
+    };
+}

@@ -1,0 +1,263 @@
+// http_proto's chunked codec, decoder and encoder.
+//
+// PURE, ON PURPOSE. Everything here is a function over a buffer, so it needs no
+// socket, port or thread. The networked half -- server streams, client consumes
+// -- is `http_stream_selftest.phorm`. This one is the stronger net on the
+// truncation case because it varies the split point directly.
+//
+// The encoder and decoder check EACH OTHER wherever they can: a byte string
+// written here would only test that the author and the code agree about the
+// author's reading of RFC 7230.
+import http_proto;
+import string;
+import array;
+import testkit;
+
+// Feed `body` `step` bytes at a time and return everything the decoder emits,
+// plus how many times it asked for more. The split point is the thing being
+// varied: a decoder that is right only when the whole body arrives at once is
+// the bug this exists to catch.
+function drain_in_steps(string body, size_t step, int* needs, bool* done) -> string {
+    ChunkDecoder d = ChunkDecoder();
+    string out;
+    needs = 0;
+    done = false;
+    size_t at = 0;
+    while (at < len(body)) {
+        size_t n = len(body) - at < step ? len(body) - at : step;
+        chunk_feed(&d, substr(body, at, n));
+        at += n;
+        while (true) {
+            ChunkResult r = chunk_next(&d);
+            if (r.tag == ChunkResult::Data) { out << r.Data; continue; }
+            if (r.tag == ChunkResult::Need) { needs = needs + 1; break; }
+            if (r.tag == ChunkResult::Done) { done = true; break; }
+            break;   // Violation: leave done false, caller sees the short body
+        }
+        if (done) { break; }
+    }
+    return out;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // The RFC 7230 example, which is also the shape every other case varies.
+    string wiki = "4\r\nWiki\r\n6\r\npedia \r\n0\r\n\r\n";
+
+    // --- whole-body decode ---
+    {
+        HttpResult<string> r = decode_chunked(wiki);
+        fails += ok("a complete body decodes", r.tag == HttpResult<string>::ok);
+        fails += eq_s("to its payload", r.ok, "Wikipedia ");
+    }
+
+    // --- EVERY split point gives the same answer ---
+    //
+    // Not one chopped case but all of them: the interesting failures live at a
+    // boundary (mid size-line, mid payload, between the CRLF pair), and picking
+    // one step size by hand is how you miss the boundary you did not think of.
+    {
+        bool allMatch = true;
+        bool allDone = true;
+        for 1..(len(wiki) + 1) : step {
+            int needs = 0;
+            bool done = false;
+            string got = drain_in_steps(wiki, step, &needs, &done);
+            if (got != string("Wikipedia ")) { allMatch = false; }
+            if (!done) { allDone = false; }
+        }
+        fails += ok("every split point decodes identically", allMatch);
+        fails += ok("and every one terminates", allDone);
+    }
+
+    // One byte at a time must actually ASK for more, or the loop above proves
+    // nothing about incrementality -- it would pass on a decoder that secretly
+    // buffered.
+    {
+        int needs = 0;
+        bool done = false;
+        string got = drain_in_steps(wiki, 1, &needs, &done);
+        fails += eq_s("byte-at-a-time decodes", got, "Wikipedia ");
+        fails += ok("and needs more repeatedly", needs > 10);
+    }
+
+    // --- truncation is Need, never Done ---
+    //
+    // A decoder that cannot tell "more is coming" from "that was all" fails
+    // silently and data-dependently, and the happy cases above stay green
+    // against it.
+    {
+        ChunkDecoder d = ChunkDecoder();
+        chunk_feed(&d, "5\r\nhel");     // header says 5, three arrived
+        string got;
+        bool sawNeed = false;
+        bool sawDone = false;
+        while (true) {
+            ChunkResult r = chunk_next(&d);
+            if (r.tag == ChunkResult::Data) { got << r.Data; continue; }
+            if (r.tag == ChunkResult::Need) { sawNeed = true; break; }
+            if (r.tag == ChunkResult::Done) { sawDone = true; break; }
+            break;
+        }
+        fails += eq_s("a partial chunk yields what arrived", got, "hel");
+        fails += ok("and asks for more", sawNeed);
+        fails += ok("and does NOT claim the body ended", !sawDone);
+    }
+
+    // A body cut off before its terminator is an error to the whole-body path,
+    // which is the same question asked at the other API.
+    {
+        HttpResult<string> r = decode_chunked("4\r\nWiki\r\n");
+        fails += ok("a missing final chunk is an error", r.tag == HttpResult<string>::error);
+    }
+
+    // --- malformed input is a Violation, not a wrong answer ---
+    {
+        ChunkDecoder d = ChunkDecoder();
+        chunk_feed(&d, "zz\r\n");
+        ChunkResult r = chunk_next(&d);
+        fails += ok("a non-hex size is a violation", r.tag == ChunkResult::Violation);
+    }
+    {
+        ChunkDecoder d = ChunkDecoder();
+        chunk_feed(&d, "4\r\nWikiXX");   // XX where CRLF belongs
+        string got;
+        bool viol = false;
+        while (true) {
+            ChunkResult r = chunk_next(&d);
+            if (r.tag == ChunkResult::Data) { got << r.Data; continue; }
+            if (r.tag == ChunkResult::Violation) { viol = true; break; }
+            break;
+        }
+        fails += ok("a missing CRLF after data is a violation", viol);
+    }
+
+    // --- chunk extensions and trailers are consumed, not delivered ---
+    {
+        HttpResult<string> r = decode_chunked("4;name=value\r\nWiki\r\n0\r\n\r\n");
+        fails += ok("an extension parses", r.tag == HttpResult<string>::ok);
+        fails += eq_s("and is not part of the body", r.ok, "Wiki");
+    }
+    {
+        HttpResult<string> r = decode_chunked("4\r\nWiki\r\n0\r\nX-T: v\r\n\r\n");
+        fails += ok("a trailer parses", r.tag == HttpResult<string>::ok);
+        fails += eq_s("and is not part of the body", r.ok, "Wiki");
+    }
+
+    // --- encoder against decoder ---
+    {
+        HttpResult<string> a = encode_chunk("Wiki");
+        HttpResult<string> b = encode_chunk("pedia ");
+        fails += ok("encode_chunk succeeds", a.tag == HttpResult<string>::ok);
+        string wire = a.ok;
+        wire << b.ok << encode_chunk_final();
+        fails += eq_s("the encoder emits exactly the RFC example", wire, wiki);
+
+        HttpResult<string> back = decode_chunked(wire);
+        fails += eq_s("and it round-trips", back.ok, "Wikipedia ");
+    }
+
+    // A payload spanning the two-digit hex boundary, so the size line is not
+    // always one character wide.
+    {
+        string big;
+        for 0..300 : i { big << "x"; }
+        HttpResult<string> enc = encode_chunk(big);
+        string wire = enc.ok;
+        wire << encode_chunk_final();
+        HttpResult<string> back = decode_chunked(wire);
+        fails += eq_z("a 300-byte chunk round-trips", len(back.ok), 300);
+    }
+
+    // AN EMPTY PAYLOAD IS REFUSED rather than encoded: `0\r\n\r\n` is the
+    // terminator, so encoding one would end the body by accident.
+    {
+        HttpResult<string> e = encode_chunk("");
+        fails += ok("an empty chunk is refused", e.tag == HttpResult<string>::error);
+    }
+
+    // --- build_response_into must never emit both framings ---
+    //
+    // A message carrying Content-Length AND Transfer-Encoding is the
+    // request-smuggling shape. The receiving side prefers Transfer-Encoding;
+    // this is the sending side made incapable of the ambiguity.
+    {
+        HttpResponse resp;
+        resp.status = 200;
+        set_header(&resp, "Transfer-Encoding", "chunked");
+        string out;
+        build_response_into(&resp, &out);
+        fails += ok("a chunked response carries Transfer-Encoding",
+                    find(out, "Transfer-Encoding") != NPOS);
+        fails += ok("and NOT an auto Content-Length",
+                    find(out, "Content-Length") == NPOS);
+    }
+    {
+        HttpResponse resp;
+        resp.status = 200;
+        resp.body = "hello";
+        string out;
+        build_response_into(&resp, &out);
+        fails += ok("an ordinary response still gets Content-Length",
+                    find(out, "Content-Length: 5") != NPOS);
+    }
+
+    // --- a header that repeats (Set-Cookie, RFC 6265 section 3) ---
+    //
+    // Set-Cookie is never folded into one line, so a response that sets two
+    // cookies carries the header twice; last-write-wins kept only the second.
+    {
+        string raw = "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nContent-Type: text/plain\r\n"
+                     "set-cookie: b=2; HttpOnly\r\nContent-Length: 0\r\n\r\n";
+        HttpResult<HttpResponse> r = parse_response(raw);
+        fails += ok("a response setting two cookies parses", r.tag == HttpResult<HttpResponse>::ok);
+        string[] cookies = values(&r.ok.headers, string("Set-Cookie"));
+        fails += eq_z("keeps both Set-Cookie lines, whatever their case", len(cookies), 2);
+        if (len(cookies) == 2) {
+            fails += eq_s("the first in order", cookies[0], "a=1; Path=/");
+            fails += eq_s("the second in order", cookies[1], "b=2; HttpOnly");
+        }
+        fails += eq_z("a header given once has one value", len(values(&r.ok.headers, string("content-type"))), 1);
+    }
+    {
+        HttpResponse resp;
+        resp.status = 302;
+        add_header(&resp, "Set-Cookie", "a=1");
+        add_header(&resp, "Set-Cookie", "b=2");
+        string out;
+        build_response_into(&resp, &out);
+        fails += ok("a server sends each added header",
+                    find(out, "Set-Cookie: a=1\r\n") != NPOS && find(out, "Set-Cookie: b=2\r\n") != NPOS);
+    }
+
+    // --- the lookups read a const store ---
+    // A query map from get_query is read-only to a handler that keeps it const, as a container's
+    // readers are: try_get, len, contains and values take a const receiver.
+    {
+        string[] keys;      // the store borrows its keys: they outlive it
+        for 0..20 : i {
+            string k = "k";
+            k << i;
+            push(keys, k);
+        }
+        HeaderVec q;
+        for keys : k { set(&q, string_view(*k), string_view("v")); }
+        set(&q, string_view("page"), string_view("3"));
+        const HeaderVec cq = q;
+        string_view v;
+        fails += ok("try_get finds a key in a const HeaderVec", try_get(&cq, string_view("page"), &v) && v == "3");
+        fails += ok("and misses an absent one", !try_get(&cq, string_view("none"), &v));
+        fails += ok("len reads a const HeaderVec, past the inline entries", len(&cq) == 21);
+        RespHeaderVec h;
+        add(&h, "Set-Cookie", "a=1");
+        add(&h, "Set-Cookie", "b=2");
+        const RespHeaderVec ch = h;
+        string got;
+        fails += ok("try_get reads a const RespHeaderVec", try_get(&ch, "Set-Cookie", &got) && got == "a=1");
+        fails += ok("contains reads one", contains(&ch, "Set-Cookie") && !contains(&ch, "Location"));
+        fails += ok("values reads one", len(values(&ch, "set-cookie")) == 2 && len(&ch) == 2);
+    }
+
+    return fails;
+}

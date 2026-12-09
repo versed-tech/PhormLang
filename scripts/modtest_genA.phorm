@@ -1,0 +1,15 @@
+// modtest_genA.phorm — Module A: defines a generic Box<T>
+
+export struct<T> Box {
+    T value;
+};
+
+export function<T> wrap(T x) -> Box<T> {
+    Box<T> b;
+    b.value = x;
+    return b;
+}
+
+export function<T> unwrap(Box<T> b) -> T {
+    return b.value;
+}

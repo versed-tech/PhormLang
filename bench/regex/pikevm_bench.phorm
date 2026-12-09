@@ -1,0 +1,91 @@
+// =============================================================================
+// pikevm_bench.phorm — small dedicated Pike VM throughput bench
+// =============================================================================
+//
+// Target : at least "megabytes per second" -- ≥1 MB/s minimum, ideally
+// tens of MB/s (the published numbers for Go regexp / rust-regex
+// PikeVM fallback). Anything below 1 MB/s is unusably slow ; even
+// 1 MB/s is good enough that find_all on a 1 MB input completes
+// in ~1 s rather than hanging.
+//
+// Each pattern is run on a 32 KB corpus (small enough that even a
+// slow Pike VM completes a single iter in well under a second).
+
+import regex_native;
+
+function _gen_corpus(size_t target) -> string {
+    string s;
+    reserve(&s, target);
+    string[] pool;
+    push(&pool, "The quick brown fox jumps over the lazy dog near the river.\n");
+    push(&pool, "GET https://example.com/api/v1/users/12345?fields=name,email\n");
+    push(&pool, "[2026-06-21T14:32:10Z] error : connection refused after 3 retries\n");
+    push(&pool, "Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n");
+    size_t pi = 0;
+    while (len(s) < target) {
+        append(&s, pool[pi]);
+        pi = (pi + 1) % len(pool);
+    }
+    return s;
+}
+
+function _bench(string label, string pattern, string corpus, int iters) -> void {
+    Result<regex_native.RegexError, regex_native.Re> rr =
+        re_compile(pattern, "");
+    if (rr.tag != Result<regex_native.RegexError, regex_native.Re>::ok) {
+        print(`{label} : compile failed`);
+        return;
+    }
+    regex_native.Re re = rr.ok;
+
+    // is_match path : earliest-stop scan, no Captures struct collection
+    int found = 0;
+    u64 t_match = timer_start();
+    for 0..iters : i {
+        if (match(&corpus, re)) { ++found; }
+    }
+    double us_match_total = timer_elapsed_us(t_match);
+    double us_match_per = us_match_total / double(iters);
+    double mbs_match = double(len(corpus)) / us_match_per;
+
+    // find_all path : collects every Captures struct
+    int total_matches = 0;
+    u64 t_all = timer_start();
+    for 0..iters : i {
+        regex_native.CaptureSet all = find_all(&corpus, re);
+        total_matches += int(all.count());
+    }
+    double us_all_total = timer_elapsed_us(t_all);
+    double us_all_per = us_all_total / double(iters);
+    double mbs_all = double(len(corpus)) / us_all_per;
+    int hits_per_iter = total_matches / iters;
+
+    // count_matches : skips Captures construction + Array push
+    int total_count = 0;
+    u64 t_count = timer_start();
+    for 0..iters : i {
+        total_count += count_matches(&corpus, re);
+    }
+    double us_count_total = timer_elapsed_us(t_count);
+    double us_count_per = us_count_total / double(iters);
+    double mbs_count = double(len(corpus)) / us_count_per;
+
+    print(`{label} : match {us_match_per} us ({mbs_match} MB/s) | count {us_count_per} us ({mbs_count} MB/s) | find_all {us_all_per} us ({mbs_all} MB/s ; {hits_per_iter} hits)`);
+}
+
+function main() -> int {
+    print(`-- pikevm_bench --`);
+    string corpus = _gen_corpus(32 * 1024);
+    print(`corpus : {len(corpus)} bytes`);
+
+    int iters = 3;
+
+    _bench("literal/the      ", "the",                corpus, iters);
+    _bench("class/[a-z]+     ", "[a-z]+",             corpus, iters);
+    _bench("class/\\d+        ", `\d+`,               corpus, iters);
+    _bench("alt              ", "error|warning|fatal", corpus, iters);
+    _bench("prefix/https     ", "https?://[^ ]+",     corpus, iters);
+    _bench("anchored/^Lorem  ", "^Lorem",             corpus, iters);
+
+    return 0;
+}

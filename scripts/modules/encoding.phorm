@@ -1,0 +1,431 @@
+// ============================================================================
+// encoding.phorm — Character encodings and binary-to-text schemes
+// ============================================================================
+//
+// Usage:
+//
+//   import encoding;
+//
+//   // Base64
+//   string encoded = base64_encode("Hello, World!");
+//   string decoded = base64_decode(encoded)!;
+//
+//   // Hex
+//   string hex = hex_encode("AB");         // "4142"
+//   string raw = hex_decode("4142")!;      // "AB"
+//
+//   // URL encoding
+//   string url = url_encode("hello world&foo=bar");  // "hello%20world%26foo%3Dbar"
+//   string raw = url_decode("hello%20world")!;
+//
+//   // HTML entities
+//   string safe = html_encode("<script>alert('xss')</script>");
+//   string raw = html_decode("&lt;b&gt;bold&lt;/b&gt;");
+//
+//   // UTF-16 and Latin-1 (UTF-8 itself is `string`'s decode_at / append_codepoint /
+//   // utf8_valid, over unicode_utf8)
+//   string wide = utf8_to_utf16("héllo");
+//   string back = utf16_to_utf8(wide)!;
+
+import array;
+import string;
+import result;
+import unicode_utf8;
+
+export using<T> EncodingResult = Result<string, T>;
+
+// ============================================================================
+// Base64
+// ============================================================================
+
+const char*<64> _B64_CHARS = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+    "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "+", "/"
+];
+
+function _b64_char(int idx) -> char {
+    return *_B64_CHARS[idx];
+}
+
+function _b64_decode_char(char c) -> int {
+    if (c >= 'A' && c <= 'Z') { return int(c) - int('A'); }
+    if (c >= 'a' && c <= 'z') { return int(c) - int('a') + 26; }
+    if (c >= '0' && c <= '9') { return int(c) - int('0') + 52; }
+    if (c == '+') { return 62; }
+    if (c == '/') { return 63; }
+    if (c == '-') { return 62; }  // URL-safe variant
+    if (c == '_') { return 63; }  // URL-safe variant
+    return -1;
+}
+
+export function base64_encode(const string input) -> string {
+    size_t slen = len(input);
+    if (slen == 0) { return string(); }
+    // SSSE3 path via simd_base64_encode : one allocation, one write,
+    // no per-byte push_back. Output size is ceil(n/3)*4.
+    size_t out_cap = ((slen + 2) / 3) * 4;
+    u8* buf = alloc(out_cap);
+    size_t n = simd_base64_encode(data(input), slen, buf);
+    string result = string(buf, n);
+    free(buf);
+    return result;
+}
+
+export function base64_decode(const string input) -> EncodingResult<string> {
+    size_t slen = len(input);
+    string result_;
+    size_t i = 0;
+    while (i < slen) {
+        // Skip whitespace
+        char c = charAt(input, i);
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            ++i;
+            continue;
+        }
+        // Need at least 2 chars
+        if (i + 1 >= slen) {
+            return EncodingResult<string>::error(string("invalid base64: truncated"));
+        }
+
+        int v0 = _b64_decode_char(charAt(input, i));
+        int v1 = _b64_decode_char(charAt(input, i + 1));
+        if (v0 < 0 || v1 < 0) {
+            return EncodingResult<string>::error(string("invalid base64 character"));
+        }
+
+        push_back(&result_, char((v0 << 2) | ((v1 >> 4) & 3)));
+
+        if (i + 2 < slen && charAt(input, i + 2) != '=') {
+            int v2 = _b64_decode_char(charAt(input, i + 2));
+            if (v2 < 0) {
+                return EncodingResult<string>::error(string("invalid base64 character"));
+            }
+            push_back(&result_, char(((v1 & 15) << 4) | ((v2 >> 2) & 15)));
+
+            if (i + 3 < slen && charAt(input, i + 3) != '=') {
+                int v3 = _b64_decode_char(charAt(input, i + 3));
+                if (v3 < 0) {
+                    return EncodingResult<string>::error(string("invalid base64 character"));
+                }
+                push_back(&result_, char(((v2 & 3) << 6) | v3));
+            }
+        }
+
+        i += 4;
+    }
+    return EncodingResult<string>::ok(result_);
+}
+
+// ============================================================================
+// Hex
+// ============================================================================
+
+function _hex_digit(int nibble) -> char {
+    if (nibble < 10) { return char(int('0') + nibble); }
+    return char(int('a') + nibble - 10);
+}
+
+function _hex_value(char c) -> int {
+    if (c >= '0' && c <= '9') { return int(c) - int('0'); }
+    if (c >= 'a' && c <= 'f') { return int(c) - int('a') + 10; }
+    if (c >= 'A' && c <= 'F') { return int(c) - int('A') + 10; }
+    return -1;
+}
+
+export function hex_encode(const string input) -> string {
+    size_t slen = len(input);
+    string result_;
+    reserve(&result_, slen * 2);
+    size_t i = 0;
+    while (i < slen) {
+        int b = u8(charAt(input, i));
+        push_back(&result_, _hex_digit((b >> 4) & 15));
+        push_back(&result_, _hex_digit(b & 15));
+        ++i;
+    }
+    return result_;
+}
+
+export function hex_decode(const string input) -> EncodingResult<string> {
+    size_t slen = len(input);
+    if (slen % 2 != 0) {
+        return EncodingResult<string>::error(string("hex string must have even length"));
+    }
+    string result_;
+    reserve(&result_, slen / 2);
+    size_t i = 0;
+    while (i < slen) {
+        int hi = _hex_value(charAt(input, i));
+        int lo = _hex_value(charAt(input, i + 1));
+        if (hi < 0 || lo < 0) {
+            return EncodingResult<string>::error(string("invalid hex character"));
+        }
+        push_back(&result_, char((hi << 4) | lo));
+        i += 2;
+    }
+    return EncodingResult<string>::ok(result_);
+}
+
+// ============================================================================
+// URL encoding (percent-encoding, RFC 3986)
+// ============================================================================
+
+function _is_url_unreserved(char c) -> bool {
+    if (c >= 'A' && c <= 'Z') { return true; }
+    if (c >= 'a' && c <= 'z') { return true; }
+    if (c >= '0' && c <= '9') { return true; }
+    if (c == '-' || c == '_' || c == '.' || c == '~') { return true; }
+    return false;
+}
+
+export function url_encode(const string input) -> string {
+    size_t slen = len(input);
+    string result_;
+    size_t i = 0;
+    while (i < slen) {
+        char c = charAt(input, i);
+        if (_is_url_unreserved(c)) {
+            push_back(&result_, c);
+        } else {
+            int b = u8(c);
+            push_back(&result_, '%');
+            push_back(&result_, _hex_digit((b >> 4) & 15));
+            push_back(&result_, _hex_digit(b & 15));
+        }
+        ++i;
+    }
+    return result_;
+}
+
+// A query string's or form's text: `%XX` escapes, and `+` for a space.
+export function url_decode(const string input) -> EncodingResult<string> {
+    return _percent_decode(input, true);
+}
+
+// RFC 3986 percent-decoding alone, where `+` is itself (a URL's user and password, its path).
+export function percent_decode(const string input) -> EncodingResult<string> {
+    return _percent_decode(input, false);
+}
+
+function _percent_decode(const string input, bool plus_is_space) -> EncodingResult<string> {
+    size_t slen = len(input);
+    string result_;
+    size_t i = 0;
+    while (i < slen) {
+        char c = charAt(input, i);
+        if (c == '%') {
+            if (i + 2 >= slen) {
+                return EncodingResult<string>::error(string("truncated percent-encoding"));
+            }
+            int hi = _hex_value(charAt(input, i + 1));
+            int lo = _hex_value(charAt(input, i + 2));
+            if (hi < 0 || lo < 0) {
+                return EncodingResult<string>::error(string("invalid percent-encoding"));
+            }
+            push_back(&result_, char((hi << 4) | lo));
+            i += 3;
+        } else if (c == '+' && plus_is_space) {
+            push_back(&result_, ' ');
+            ++i;
+        } else {
+            push_back(&result_, c);
+            ++i;
+        }
+    }
+    return EncodingResult<string>::ok(result_);
+}
+
+// ============================================================================
+// HTML entity encoding
+// ============================================================================
+
+export function html_encode(const string input) -> string {
+    size_t slen = len(input);
+    string result_;
+    size_t i = 0;
+    while (i < slen) {
+        char c = charAt(input, i);
+        if (c == '&') { append(&result_, "&amp;"); }
+        else if (c == '<') { append(&result_, "&lt;"); }
+        else if (c == '>') { append(&result_, "&gt;"); }
+        else if (c == '"') { append(&result_, "&quot;"); }
+        else if (c == '\'') { append(&result_, "&#39;"); }
+        else { push_back(&result_, c); }
+        ++i;
+    }
+    return result_;
+}
+
+export function html_decode(const string input) -> string {
+    size_t slen = len(input);
+    string result_;
+    size_t i = 0;
+    while (i < slen) {
+        char c = charAt(input, i);
+        if (c == '&') {
+            // Try named entities
+            if (i + 3 < slen && charAt(input, i + 1) == 'l' &&
+                charAt(input, i + 2) == 't' && charAt(input, i + 3) == ';') {
+                push_back(&result_, '<');
+                i += 4;
+            } else if (i + 3 < slen && charAt(input, i + 1) == 'g' &&
+                       charAt(input, i + 2) == 't' && charAt(input, i + 3) == ';') {
+                push_back(&result_, '>');
+                i += 4;
+            } else if (i + 4 < slen && charAt(input, i + 1) == 'a' &&
+                       charAt(input, i + 2) == 'm' && charAt(input, i + 3) == 'p' &&
+                       charAt(input, i + 4) == ';') {
+                push_back(&result_, '&');
+                i += 5;
+            } else if (i + 5 < slen && charAt(input, i + 1) == 'q' &&
+                       charAt(input, i + 2) == 'u' && charAt(input, i + 3) == 'o' &&
+                       charAt(input, i + 4) == 't' && charAt(input, i + 5) == ';') {
+                push_back(&result_, '"');
+                i += 6;
+            } else if (i + 3 < slen && charAt(input, i + 1) == '#') {
+                // Numeric entity: &#NNN; or &#xHHH;
+                size_t j = i + 2;
+                bool is_hex = false;
+                if (j < slen && charAt(input, j) == 'x') {
+                    is_hex = true;
+                    ++j;
+                }
+                int codepoint = 0;
+                while (j < slen && charAt(input, j) != ';') {
+                    char d = charAt(input, j);
+                    if (is_hex) {
+                        int hv = _hex_value(d);
+                        if (hv < 0) { break; }
+                        codepoint = codepoint * 16 + hv;
+                    } else {
+                        if (d < '0' || d > '9') { break; }
+                        codepoint = codepoint * 10 + int(d) - int('0');
+                    }
+                    ++j;
+                }
+                if (j < slen && charAt(input, j) == ';') {
+                    // Encode codepoint as UTF-8
+                    if (codepoint < 128) {
+                        push_back(&result_, char(codepoint));
+                    } else if (codepoint < 2048) {
+                        push_back(&result_, char(192 | (codepoint >> 6)));
+                        push_back(&result_, char(128 | (codepoint & 63)));
+                    } else if (codepoint < 65536) {
+                        push_back(&result_, char(224 | (codepoint >> 12)));
+                        push_back(&result_, char(128 | ((codepoint >> 6) & 63)));
+                        push_back(&result_, char(128 | (codepoint & 63)));
+                    } else {
+                        push_back(&result_, char(240 | (codepoint >> 18)));
+                        push_back(&result_, char(128 | ((codepoint >> 12) & 63)));
+                        push_back(&result_, char(128 | ((codepoint >> 6) & 63)));
+                        push_back(&result_, char(128 | (codepoint & 63)));
+                    }
+                    i = j + 1;
+                } else {
+                    push_back(&result_, c);
+                    ++i;
+                }
+            } else {
+                push_back(&result_, c);
+                ++i;
+            }
+        } else {
+            push_back(&result_, c);
+            ++i;
+        }
+    }
+    return result_;
+}
+
+// ============================================================================
+// UTF-16 conversion (for Windows wide-char API interop)
+// ============================================================================
+//
+// UTF-8 is decoded and UTF-16 encoded by unicode_utf8 (through `string`'s decode_at /
+// append_codepoint); these only move the code units in and out of little-endian bytes.
+
+// Convert a UTF-8 string to UTF-16 (little-endian byte pairs). An ill-formed UTF-8
+// sequence becomes U+FFFD.
+export function utf8_to_utf16(const string input) -> string {
+    string result_;
+    size_t i = 0;
+    while (i < len(input)) {
+        DecodedChar c = decode_at(input, i);
+        i += c.len;
+        u16<2> units;
+        u32 n = utf16_encode(c.cp, &units[0]);
+        for 0..n : k {
+            push_back(&result_, char(units[k] & 255));
+            push_back(&result_, char(units[k] >> 8));
+        }
+    }
+    return result_;
+}
+
+// Convert UTF-16 (little-endian) to UTF-8. An unpaired surrogate is an error.
+export function utf16_to_utf8(const string input) -> EncodingResult<string> {
+    size_t slen = len(input);
+    if (slen % 2 != 0) {
+        return EncodingResult<string>::error(string("UTF-16 input must have even byte length"));
+    }
+    u16[] units;
+    for 0..(slen / 2) : k {
+        u16 lo = u8(charAt(input, 2 * k));
+        u16 hi = u8(charAt(input, 2 * k + 1));
+        push(units, u16(lo | (hi << 8)));
+    }
+    string result_;
+    size_t i = 0;
+    while (i < len(units)) {
+        DecodedChar c = utf16_decode(begin(units), len(units), i);
+        if (!c.valid) {
+            return EncodingResult<string>::error(string("unpaired surrogate in UTF-16 input"));
+        }
+        append_codepoint(&result_, c.cp);
+        i += c.len;
+    }
+    return EncodingResult<string>::ok(result_);
+}
+
+// ============================================================================
+// Latin-1 (ISO 8859-1) conversion
+// ============================================================================
+
+export function latin1_to_utf8(const string input) -> string {
+    string result_;
+    for 0..len(input) : i { append_codepoint(&result_, u8(charAt(input, i))); }
+    return result_;
+}
+
+export function utf8_to_latin1(const string input) -> EncodingResult<string> {
+    string result_;
+    size_t i = 0;
+    while (i < len(input)) {
+        DecodedChar c = decode_at(input, i);
+        if (!c.valid) {
+            return EncodingResult<string>::error(string("invalid UTF-8"));
+        }
+        if (c.cp > 255) {
+            string m; m << "codepoint U+" << hex_encode_int(int(c.cp)) << " out of Latin-1 range";
+            return EncodingResult<string>::error(m);
+        }
+        push_back(&result_, char(c.cp));
+        i += c.len;
+    }
+    return EncodingResult<string>::ok(result_);
+}
+
+// Helper: encode int as hex string (for error messages)
+function hex_encode_int(int val) -> string {
+    if (val == 0) { return "0"; }
+    string result_;
+    int v = val;
+    while (v > 0) {
+        insert(&result_, 0, from_char(_hex_digit(v & 15), 1));
+        v >>= 4;
+    }
+    return result_;
+}

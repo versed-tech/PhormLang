@@ -1,0 +1,124 @@
+// Regression: send / recv of a coroutine message. Without an ownership transfer the
+// sender and the coroutine BOTH drop an owning message (string, int[], int[]<1>) -- a
+// double-free that reads correctly only while the freed memory is not reused. Over 8
+// bytes a word carrying the sender's own address frees a temporary before recv reads it.
+//
+// send MOVES an owning message (the checker marks a sent variable moved), a value over
+// 8 bytes travels in a heap cell recv empties, and recv's result is owned like a call's.
+// The runner's allocation ledger is the double-free and leak check.
+import array;
+import string;
+import testkit;
+
+function mkA(int a, int b) -> int[] {
+    int[] r;
+    push(r, a);
+    push(r, b);
+    return r;
+}
+function mkS(int n) -> string {
+    string s = "a heap-held string, longer than inline:";
+    s += to_string(n);
+    return s;
+}
+function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+
+// A second send before recv is refused with a runtime error. Inside an actor that
+// kills the actor alone: the rejected message is dropped by the runtime and the first
+// stays pending until the coroutine dies with it. Under the JIT this also exercises the
+// fiber-fault redirect, which must not call DbgHelp on the actor's 16 KB stack (it runs
+// into its guard page, and the process dies at exit with no report).
+int g_second_send_returned;
+actor sends_twice() {
+    auto c = coroutine() -> int receives string { string m = recv(); yield int(len(m)); };
+    send(c, mkS(1));
+    send(c, mkS(2));
+    g_second_send_returned = 1;
+}
+
+struct Wide { int a; int b; int c; }
+function Wide(int a, int b, int c) -> Wide {
+    Wide r;
+    r.a = a;
+    r.b = b;
+    r.c = c;
+    return r;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // allocations between send and resume, so freed memory would be reused
+    auto cs = coroutine() -> int receives string { string m = recv(); yield int(len(m)); };
+    send(cs, mkS(7));
+    string junk1 = mkS(12345);
+    fails += eq_i("string temporary", resume(cs).Value, 40);
+
+    auto cl = coroutine() -> int receives string { string m = recv(); yield int(len(m)); };
+    string local = mkS(8);
+    send(cl, move(local));
+    string junk2 = mkS(54321);
+    fails += eq_i("string local", resume(cl).Value, 40);
+
+    auto ca = coroutine() -> int receives int[] { int[] m = recv(); yield m[0] + m[1]; };
+    send(ca, mkA(3, 4));
+    int[] junk3 = mkA(8, 8);
+    fails += eq_i("int[] temporary", resume(ca).Value, 7);
+
+    auto cb = coroutine() -> int receives int[] { int[] m = recv(); yield m[0] + m[1]; };
+    int[] la = mkA(5, 6);
+    send(cb, move(la));
+    fails += eq_i("int[] local", resume(cb).Value, 11);
+
+    auto cf = coroutine() -> int receives int[]<1> { int[]<1> m = recv(); yield m[0][0] + m[0][1]; };
+    send(cf, mk1(1, 9));
+    fails += eq_i("int[]<1> temporary", resume(cf).Value, 10);
+
+    // recv's result used without being bound: still owned, so dropped
+    auto cu = coroutine() -> int receives string { yield int(len(recv())); };
+    send(cu, mkS(9));
+    fails += eq_i("recv result not bound", resume(cu).Value, 40);
+
+    // a message per resume
+    auto cm = coroutine() -> int receives int[] {
+        int[] a = recv();
+        yield a[0];
+        int[] b = recv();
+        yield b[0];
+    };
+    send(cm, mkA(21, 0));
+    int first = resume(cm).Value;
+    send(cm, mkA(22, 0));
+    fails += eq_i("two messages", first + resume(cm).Value, 43);
+
+    // a non-owning value over 8 bytes is copied at send
+    auto cw = coroutine() -> int receives Wide { Wide w = recv(); yield w.a + w.b + w.c; };
+    Wide wv = Wide(1, 2, 3);
+    send(cw, wv);
+    wv.a = 100;
+    fails += eq_i("Wide changed after send", resume(cw).Value, 6);
+    fails += eq_i("  and still usable", wv.a, 100);
+
+    // A message nobody receives is still owned by the coroutine: destroying it with a
+    // string (a heap cell) or an int[] (an unboxed word) pending drops the message. The
+    // runner's ledger (0 live) is the check.
+    {
+        auto cp = coroutine() -> int receives string { string m = recv(); yield int(len(m)); };
+        send(cp, mkS(7));
+    }
+    {
+        auto cq = coroutine() -> int receives int[] { int[] m = recv(); yield m[0]; };
+        send(cq, mkA(5, 6));
+    }
+    fails += eq_i("pending messages dropped at destroy", 1, 1);
+
+    actor<sends_twice>* st = spawn(sends_twice);
+    while (alive(st)) { }
+    fails += eq_i("a second send before recv kills the sending actor", g_second_send_returned, 0);
+    return fails;
+}

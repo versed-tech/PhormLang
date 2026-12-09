@@ -1,0 +1,23 @@
+// int_alu_mix kernel — bench tool input (pure module, no imports).
+//
+// General integer ALU + a data-dependent branch: mul/xor/shift/and plus an
+// unpredictable parity branch (branch-predictor / cmov signal). Fills the gap
+// sha1 (rotate-heavy) and fib (call-bound) leave. Register-resident, no memory.
+// `mix` is the hot loop and the code-dump / disasm-comparison target.
+
+export function mix(int iters) -> i64 {
+    i64 acc = 0;
+    u64 s = 0x12345;
+    for 0..iters : i {
+        s = s * u64(6364136223846793005) + u64(1442695040888963407);
+        u64 x = s ^ (s >> 29);
+        x *= u64(13787848793156543929);
+        x ^= (x >> 27);
+        if ((x & u64(1)) == u64(0)) {
+            acc += i64(x & u64(65535));
+        } else {
+            acc -= i64((x >> 16) & u64(255));
+        }
+    }
+    return acc;
+}

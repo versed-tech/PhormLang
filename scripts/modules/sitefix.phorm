@@ -1,0 +1,201 @@
+// sitefix -- what a tool shares that rewrites every site the compiler flags in the repository's
+// tracked .phorm (tools/castfix, tools/mustfix): each file compiled in-process (compiler's
+// compile_at, so the sites are the compiler's own diagnostics and the parser's own nodes), the
+// tool's finder turning diagnostics into edits, the edits applied last first so earlier
+// offsets hold, and either a plan (a dry run listing every edit, every skip and why, and each
+// changed line before and after) or the files written.
+//
+//   phorm -O2 tools/TOOL.phorm --plan OUT [--only PATH] [--exclude PATH]... [tool options]   (dry run)
+//   phorm -O2 tools/TOOL.phorm --apply [--plan OUT] ...
+//
+// Run from the repository root with scripts/modules and scripts/selftests on PHORM_MODULES_PATH.
+// A file that does not compile here is left alone and listed. Two edits that overlap: the
+// later one is skipped (run --apply again until a pass changes nothing).
+import std;
+import fs;
+import args;
+import git;
+import compiler;
+
+// One edit: the text from `at` to `past` (byte offsets) becomes `repl`. `kind` is counted in
+// the summary; `note` goes in the plan.
+export struct Edit {
+    size_t at;
+    size_t past;
+    string repl;
+    string kind;
+    string note;
+    int line;
+    int col;
+};
+
+// A tool's finder: for one compiled file, the edits its diagnostics call for, and a line in
+// `report` for each it skips (`SKIP path:line:col: why`). `values` are the values given for the
+// tool's own option (tools/mustfix's --call), owned copies, so nothing the finder keeps can
+// point into the file it is reading.
+export using SiteFinder = function_ptr(const string path, const string src, const CompileResult* r, const string[] values,
+                                       Edit[]* edits, string* report) -> void;
+
+// Each line's starting byte offset (the compiler's columns count bytes, 1-based).
+export function line_starts(const string s) -> size_t[] {
+    size_t[] out;
+    push(out, 0);
+    for 0..len(s) : i {
+        if (s[i] == '\n') { push(out, i + 1); }
+    }
+    return out;
+}
+
+// The lines of `after` that differ from `before`, as -/+ pairs (the edits never add or remove
+// a line).
+function changed_lines(const string path, const string before, const string after) -> string {
+    string_view[] a = split(before, '\n');
+    string_view[] b = split(after, '\n');
+    if (len(a) != len(b)) { return `!! {path}: line count changed from {len(a)} to {len(b)}\n`; }
+    string out;
+    for 0..len(a) : i {
+        if (a[i] != b[i]) { out << `@ {path}:{i + 1}\n- ` << trim(a[i]) << "\n+ " << trim(b[i]) << "\n"; }
+    }
+    return out;
+}
+
+// What a run did, by edit kind.
+struct Tally {
+    size_t files;
+    string[] kinds;
+    size_t[] counts;
+    size_t skipped;
+    size_t uncompiled;
+};
+
+function count_kind(Tally* t, const string kind) -> void {
+    size_t at = find(t.kinds, kind);
+    if (at == NPOS) {
+        push(t.kinds, kind);
+        push(t.counts, 0);
+        at = len(t.kinds) - 1;
+    }
+    ++t.counts[at];
+}
+
+// One file: compiled, its edits found and applied to `text`, reported into `report`.
+function fix_file(const string path, string* text, const string[] values, SiteFinder find_sites, string* report, Tally* t) -> void {
+    const CompileResult r = compile_at(*text, path);
+    for r.diagnostics : d {
+        if (d.severity == 0) {
+            *report << `UNCOMPILED {path}:{d.start_line}: {d.message}\n`;
+            ++t.uncompiled;
+            return;
+        }
+    }
+    Edit[] edits;
+    string skips;
+    find_sites(path, *text, &r, values, &edits, &skips);
+    *report << skips;
+    t.skipped += len(split(skips, '\n')) - 1;
+    sort(edits, lambda(const Edit a, const Edit b) -> bool { return a.at > b.at; });
+    size_t floor = NPOS;   // the lowest offset edited so far: an edit past it overlaps one done
+    for edits : e {
+        if (e.at == floor) {
+            continue;   // the same site flagged twice (a generic body checked twice)
+        }
+        if (e.past > floor) {
+            *report << `SKIP {path}:{e.line}:{e.col}: overlaps an edit already made (run again)\n`;
+            ++t.skipped;
+            continue;
+        }
+        *text = substr(*text, 0, e.at) + e.repl + substr(*text, e.past, len(*text) - e.past);
+        floor = e.at;
+        *report << `EDIT {e.kind} {path}:{e.line}:{e.col} {e.note}\n`;
+        count_kind(t, e.kind);
+    }
+}
+
+// Whether `path` is one of `excluded` or under one ending in `/`.
+function is_excluded(const string path, const string[] excluded) -> bool {
+    for excluded : e {
+        if (path == *e || (ends_with(*e, "/") && starts_with(path, *e))) { return true; }
+    }
+    return false;
+}
+
+function run_sites(const string tool, const ArgResult* opts, const string option, SiteFinder find_sites) -> int {
+    const bool apply = get_flag(opts, "apply");
+    const string plan_path = get_str_or(opts, "plan", "");
+    const string only = get_str_or(opts, "only", "");
+    string[] excluded;
+    for get_all(opts, "exclude") : e { push(excluded, *e); }
+    string[] values;
+    if (!empty(option)) {
+        for get_all(opts, option) : v { push(values, *v); }
+    }
+    string[] files;
+    if (!empty(only)) {
+        push(files, only);
+    } else {
+        string why;
+        string[] tracked;
+        if (!git_tracked_files(cwd(), &tracked, &why)) {
+            print(`{tool}: {why}`);
+            return 2;
+        }
+        for tracked : f {
+            if (ends_with(*f, ".phorm") && !is_excluded(*f, excluded)) { push(files, *f); }
+        }
+    }
+    Tally t;
+    string report;
+    string diff;
+    for files : p {
+        FsResult<string> text = read_text(*p);
+        if (text.tag != Result<string, string>::ok) {
+            report << `UNREAD {p}: {text.error}\n`;
+            continue;
+        }
+        string edited = text.ok;
+        fix_file(*p, &edited, values, find_sites, &report, &t);
+        if (edited == text.ok) {
+            continue;
+        }
+        ++t.files;
+        diff << changed_lines(*p, text.ok, edited);
+        if (apply) {
+            FsResult<bool> w = write_text(*p, edited);
+            if (w.tag != Result<string, bool>::ok) { report << `FAILED to write {p}: {w.error}\n`; }
+        }
+    }
+    string edits;
+    for t.kinds : k, i { edits << (empty(edits) ? "" : ", ") << `{*k} {t.counts[i]}`; }
+    const string summary = `{len(files)} files read, {t.files} changed; edits: {empty(edits) ? "none" : edits}; skipped {t.skipped}; not compiled here {t.uncompiled}\n`;
+    if (!empty(plan_path)) {
+        FsResult<bool> w = write_text(plan_path, summary + report + "\n" + diff);
+        if (w.tag != Result<string, bool>::ok) {
+            print(`{tool}: {w.error}`);
+            return 2;
+        }
+    }
+    print(`{tool}: {summary}`);
+    return 0;
+}
+
+// A tool's main: the shared options and, when `option` is not empty, the tool's own repeatable
+// one (`help` describing it), whose values the finder gets; then the run.
+export function sitefix_main(const string tool, int argc, char** argv, const string option, const string help, SiteFinder find_sites) -> int {
+    ArgSpec[] specs = [
+        with_default(str_opt("plan", 0, "write every edit and skip here"), ""),
+        flag("apply", 0, "write the edits to the files"),
+        with_default(str_opt("only", 0, "one file instead of every tracked .phorm"), ""),
+        repeatable(str_opt("exclude", 0, "leave this file alone, or every file under it when it ends in /"))
+    ];
+    if (!empty(option)) { push(specs, repeatable(str_opt(option, 0, help))); }
+    ArgsResult<ArgResult> pa = parse_args_strict(args_view(argc, argv), specs);
+    if (pa.tag != Result<string, ArgResult>::ok) {
+        print(`{tool}: {pa.error}`);
+        return 2;
+    }
+    if (!get_flag(&pa.ok, "apply") && empty(get_str_or(&pa.ok, "plan", ""))) {
+        print(format_usage(tool, specs));
+        return 2;
+    }
+    return run_sites(tool, &pa.ok, option, find_sites);
+}

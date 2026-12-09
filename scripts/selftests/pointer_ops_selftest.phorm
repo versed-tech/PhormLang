@@ -1,0 +1,198 @@
+// Self-test: pointer operators — the element-scaled arithmetic (`+@` `-@`
+// `+=@` `-=@`), pointer difference (`p -@ q`), the six pointer comparisons
+// (`==@` `!=@` `<@` `<=@` `>@` `>=@`), and prefix/postfix `++@`/`--@`/`@++`/
+// `@--`. `+@`/`-@`/`+=@`/`-=@` all funnel through emitScaledPointerArith, so
+// this exercises every element-size scaling path: 1 byte (u8, no scale),
+// 4 (int), 8 (double), and 12 (a non-power-of-2 struct). The difference test
+// hits both the power-of-2 shift path (int*) and the non-power-of-2 signed
+// divide path (P3*, 12 bytes).
+import array;
+import string;
+import testkit;
+
+struct P3 { int x; int y; int z; };
+function P3(int x, int y, int z) -> P3 { P3 r; r.x = x; r.y = y; r.z = z; return r; }
+
+// A NEGATIVE int offset produced by narrow arithmetic. A 32-bit op leaves its
+// result zero-extended, so the offset must be sign-extended before scaling or
+// `p +@ (a + j)` lands 16 GiB away. #noinline keeps the offset a runtime value.
+#noinline function sum_at(int* p, int a, int lo, int hi) -> int {
+    int s = 0;
+    int j = lo;
+    while (j < hi) { s += *(p +@ (a + j)); ++j; }
+    return s;
+}
+#noinline function sum_below(double* p, int a, int lo, int hi) -> double {
+    double s = 0.0;
+    int j = lo;
+    while (j < hi) { s += *(p -@ (a + j)); ++j; }
+    return s;
+}
+#noinline function byte_at(u8* p, int a, int b) -> int { return *(p +@ (a + b)); }
+#noinline function step_back(int* p, int a, int b) -> int {
+    int* q = p;
+    q +=@ (a + b);
+    int first = *q;
+    q -=@ (a - b);
+    return first * 100 + *q;
+}
+// A load and a store of one negative narrow index, in a loop long enough to unroll: each
+// copy widens the index twice, and the second widen must yield the SIGN-extended value.
+#noinline function bump_window(int* p, int a, int lo, int hi) -> void {
+    int j = lo;
+    while (j < hi) { *(p +@ (a + j)) = *(p +@ (a + j)) + j; ++j; }
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // ---- element-size 1: u8 buffer (no scaling) ----
+    u8<5> ub;
+    for 0..int(5): i { ub[i] = u8(10 + i * 10); }   // 10,20,30,40,50
+    u8* up = begin(ub);
+    fails += eq_i("u8* +@ 3",        *(up +@ 3), 40);
+    u8* upe = up +@ 4;
+    fails += eq_i("u8* -@ 1",        *(upe -@ 1), 40);
+
+    // ---- element-size 4: int* ----
+    int[] a = [10, 20, 30, 40, 50];
+    int* p = begin(a);
+    fails += eq_i("int* +@ 0",       *(p +@ 0), 10);
+    fails += eq_i("int* +@ 2",       *(p +@ 2), 30);
+    int* pe = p +@ 4;
+    fails += eq_i("int* -@ 1",       *(pe -@ 1), 40);
+    fails += eq_i("int* -@ 4",       *(pe -@ 4), 10);
+
+    // ---- element-size 8: double* ----
+    double[] d = [1.5, 2.5, 3.5, 4.5];
+    double* dp = begin(d);
+    fails += eq_f("double* +@ 2",    *(dp +@ 2), 3.5, 1e-9);
+    double* dpe = dp +@ 3;
+    fails += eq_f("double* -@ 2",    *(dpe -@ 2), 2.5, 1e-9);
+
+    // ---- element-size 12: non-power-of-2 struct* ----
+    P3[] ps;
+    push(ps, P3(1, 2, 3));
+    push(ps, P3(4, 5, 6));
+    push(ps, P3(7, 8, 9));
+    P3* q0 = begin(ps);
+    fails += eq_i("P3* +@ 2 .x",     (q0 +@ 2).x, 7);   // auto-deref member
+    fails += eq_i("P3* +@ 1 .z",     (q0 +@ 1).z, 6);
+
+    // ---- pointer difference (element count) ----
+    int* ib = begin(a);
+    int* ie = end(a);
+    fails += eq_i("int* diff (shift)", int(ie -@ ib), 5);          // 20 bytes / 4, power-of-2
+    P3* qe = q0 +@ 3;
+    fails += eq_i("P3* diff (idiv)",   int(qe -@ q0), 3);          // 36 bytes / 12, non-power-of-2
+
+    // ---- compound `+=@` / `-=@` ----
+    int* c = begin(a);
+    c +=@ 3;   fails += eq_i("int* +=@ 3", *c, 40);
+    c -=@ 2;   fails += eq_i("int* -=@ 2", *c, 20);
+    double* dc = begin(d);
+    dc +=@ 3;  fails += eq_f("double* +=@ 3", *dc, 4.5, 1e-9);
+
+    // ---- pointer comparisons ----
+    int* lo = begin(a);
+    int* hi = lo +@ 3;
+    fails += eq_b("ptr <@",   lo <@ hi,  true);
+    fails += eq_b("ptr <=@",  lo <=@ lo, true);
+    fails += eq_b("ptr >@",   hi >@ lo,  true);
+    fails += eq_b("ptr >=@",  hi >=@ hi, true);
+    fails += eq_b("ptr ==@",  lo ==@ lo, true);
+    fails += eq_b("ptr !=@",  lo !=@ hi, true);
+    fails += eq_b("ptr <@ false", hi <@ lo, false);
+
+    // ---- prefix / postfix increment / decrement (element-scaled) ----
+    int* r = begin(a);            // -> a[0]
+    int* pre = ++@ r;             // r -> a[1], pre -> a[1]
+    fails += eq_i("prefix ++@ new",  *pre, 20);
+    fails += eq_i("prefix ++@ moves", *r,  20);
+    int* post = r @++;            // post -> a[1] (old), r -> a[2]
+    fails += eq_i("postfix @++ old",   *post, 20);
+    fails += eq_i("postfix @++ moves", *r,    30);
+    --@ r;                        // r -> a[1]
+    fails += eq_i("prefix --@ moves", *r, 20);
+    int* postd = r @--;          // postd -> a[1] (old), r -> a[0]
+    fails += eq_i("postfix @-- old",   *postd, 20);
+    fails += eq_i("postfix @-- moves", *r,     10);
+
+    // ---- store through a COMPUTED pointer expression (uniform auto-deref) ----
+    // `base +@ i = v` means `*(base +@ i) = v`: a computed pointer expression
+    // is a store-through target under the uniform auto-deref rule -- a
+    // temporary pointer cannot be rebound, so `=` has exactly one coherent
+    // meaning here (no `*` and no cast needed). A literal RHS adapts to the
+    // POINTEE type (value-checked); compound ops load-modify-store the pointee.
+    int* cs = begin(a);           // a = [10,20,30,40,50] from above
+    cs +@ 1 = 25;                 // literal adapts to int pointee
+    fails += eq_i("computed-ptr store literal", a[1], 25);
+    cs +@ 2 = int(35);
+    fails += eq_i("computed-ptr store typed", a[2], 35);
+    cs +@ 1 += 5;                 // compound through computed pointer
+    fails += eq_i("computed-ptr compound +=", a[1], 30);
+    u8<4> cb;
+    u8* cbp = begin(cb);
+    cbp +@ 2 = 7;                 // u8 pointee, literal adapts + fits-checked
+    fails += eq_i("computed-ptr u8 store literal", cb[2], 7);
+
+    // ---- negative offsets from narrow arithmetic (sign-extended before scaling) ----
+    int[] na = [1, 2, 3, 4, 5, 6, 7, 8];
+    int* nmid = begin(na) +@ 6;
+    fails += eq_i("int* +@ (a+j) < 0", sum_at(nmid, -6, 0, 4), 1 + 2 + 3 + 4);
+    double[] nd = [1.0, 2.0, 4.0, 8.0, 16.0];
+    fails += eq_f("double* -@ (a+j) < 0", sum_below(begin(nd), -4, 0, 3), 16.0 + 8.0 + 4.0, 1e-9);
+    u8<6> nb;
+    for 0..int(6): i { nb[i] = u8(i + 1); }
+    fails += eq_i("u8* +@ (a+b) < 0", byte_at(begin(nb) +@ 5, -7, 3), 2);
+    // q = nmid +@ (-3 + -1) -> na[2] = 3; then q -=@ (-3 - -1) -> na[4] = 5.
+    fails += eq_i("int* +=@ / -=@ (a+b) < 0", step_back(nmid, -3, -1), 305);
+
+    // ---- 64-bit offsets: the operand type is i64, so i64 and size_t both reach it ----
+    i64 back = i64(-5);
+    fails += eq_i("int* +@ i64 < 0", *(nmid +@ back), 2);
+    size_t fwd = 1;
+    fails += eq_i("int* +@ size_t", *(nmid +@ fwd), 8);
+    fails += eq_i("int* -@ size_t", *(nmid -@ fwd), 6);
+    int* w = nmid;
+    w +=@ i64(-6);
+    fails += eq_i("int* +=@ i64", *w, 1);
+    w -=@ size_t(2);
+    fails += eq_i("int* -=@ size_t", *(w +@ 4), 3);
+    // Every trip count to past the unroll factor, the window ending below the base pointer.
+    int[] wb;
+    for (int i = 0; i < 64; ++i) { push(wb, 0); }
+    int* wtop = begin(wb) +@ 40;
+    int wbad = 0;
+    for (int len = 0; len <= 20; ++len) {
+        for (int i = 0; i < 64; ++i) { wb[i] = 0; }
+        bump_window(wtop, -30, 0, len);   // touches wb[10 .. 10 + len)
+        for (int i = 0; i < 64; ++i) {
+            const int want = (i >= 10 && i < 10 + len) ? i - 10 : 0;
+            if (wb[i] != want) { ++wbad; }
+        }
+    }
+    fails += eq_i("unrolled load/store of a negative index", wbad, 0);
+    i64 span = begin(na) -@ nmid;   // a difference is an i64 element count
+    fails += eq_u64("ptr -@ ptr is i64", span, i64(-6));
+
+    // A pointer used as an index auto-derefs to the value it points at. A negative int
+    // read through one is widened by the POINTEE's signedness before it scales.
+    {
+        int<6> ib = [10, 11, 12, 13, 14, 15];
+        i64 three = 3;
+        i64* tp = &three;
+        fails += eq_i("buffer indexed through an i64*", ib[tp], 13);
+        int back = -2;
+        int* bp = &back;
+        int* imid = &ib[4];
+        fails += eq_i("pointer indexed through an int* holding -2", imid[bp], 12);
+        u8 one = 1;
+        u8* op = &one;
+        fails += eq_i("buffer indexed through a u8*", ib[op], 11);
+    }
+
+    if (fails == 0) { print("pointer_ops_selftest: all passed"); }
+    else { print(`pointer_ops_selftest: {fails} FAIL`); }
+    return fails;
+}

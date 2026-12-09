@@ -1,0 +1,86 @@
+// Indirect-memory kernels -- bench tool input (pure module, no imports).
+//
+// The other memory kernels address affinely: matmul_* and nested_* walk with a
+// stride the compiler knows, and hmap_* hashes but is dominated by the probe
+// branch. These three address through a VALUE loaded at run time, which is the
+// case LSR cannot help and a prefetcher cannot predict.
+//
+//   gather_sum    s += a[idx[i]]     -- non-affine LOAD. A negative control for
+//                 LSR: there is no induction variable to strength-reduce here,
+//                 so a pass that claims a win on it is reporting noise.
+//   scatter_add   a[idx[i]] += v     -- non-affine STORE. The compiler cannot
+//                 prove two iterations hit different slots, so it must keep the
+//                 loads and stores ordered; that aliasing conservatism is the
+//                 whole cost.
+//   histogram_u8  bins[data[i]]++    -- 256 bins, the canonical indirect
+//                 increment. Same shape as scatter_add with a tiny, hot,
+//                 fully-cached target, so the pair separates the address
+//                 dependence from the cache behaviour.
+//
+// THE INDEX PERMUTATION IS DELIBERATELY NOT THE IDENTITY. An identity or nearly
+// sorted index array turns all three into affine walks that a prefetcher and a
+// dependence test both handle, and the kernels would then measure nothing they
+// were added for. The harness fills idx with a xorshift-derived permutation for
+// exactly this reason -- keep it that way if you resize them.
+//
+// Sized so the indexed array stays in L1/L2: this is a codegen bench, not a
+// cache-miss bench. A gather over a working set larger than L2 measures the
+// memory system and would drown the difference these kernels exist to show.
+
+// Non-affine LOAD.
+export function gather_sum(int* a, int* idx, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int i = 0;
+        while (i < n) {
+            s = s + a[idx[i]];
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+// Non-affine STORE. `a` is both read and written through the same indirect
+// address, so nothing may be reordered across an iteration without proving the
+// indices distinct -- which the compiler cannot do.
+export function scatter_add(int* a, int* idx, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int i = 0;
+        while (i < n) {
+            a[idx[i]] = a[idx[i]] + 1;
+            ++i;
+        }
+        acc += a[idx[0]];
+        ++t;
+    }
+    return acc;
+}
+
+// 256-bin histogram over bytes held as ints. The classic indirect increment:
+// the bins are small enough to stay hot, so what is left is the address
+// dependence and the read-modify-write.
+export function histogram_u8(int* bins, int* data, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int b = 0;
+        while (b < 256) {
+            bins[b] = 0;
+            ++b;
+        }
+        int i = 0;
+        while (i < n) {
+            bins[data[i] & 255] = bins[data[i] & 255] + 1;
+            ++i;
+        }
+        acc += bins[(t + 7) & 255];
+        ++t;
+    }
+    return acc;
+}

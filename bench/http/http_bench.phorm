@@ -1,0 +1,38 @@
+import webclient;
+
+function main() -> int {
+    string url = "http://127.0.0.1:8765/";
+    int n = 100;
+
+    // Warmup
+    HttpResult<HttpResponse> warmup = http_get(url);
+    if (warmup.tag == HttpResult<HttpResponse>::error) {
+        print(`Connection failed: {warmup.error}`);
+        print("Start the server first: python bench/http_bench_server.py");
+        return 1;
+    }
+
+    size_t t = timer_start();
+    int total_bytes = 0;
+    int i = 0;
+    while (i < n) {
+        HttpResult<HttpResponse> r = http_get(url);
+        if (r.tag == HttpResult<HttpResponse>::error) {
+            print(`Request {i} failed: {r.error}`);
+            return 1;
+        }
+        total_bytes += int(len(r.ok.body));
+        ++i;
+    }
+    double ms = timer_elapsed_ms(t);
+    double per_req = ms / double(n);
+
+    print(`Phorm http: {n} requests in {ms} ms ({per_req} ms/req)`);
+    print(`  Total bytes: {total_bytes}`);
+    if (ms > 0.0) {
+        double rps = double(n) / (ms / 1000.0);
+        print(`  Requests/sec: {rps}`);
+    }
+
+    return 0;
+}

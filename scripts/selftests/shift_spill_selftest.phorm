@@ -1,0 +1,51 @@
+// Probe: variable-count shift under GPR spill pressure.
+//
+// The legacy linear-scan allocator (PHORM_SSA_REGALLOC=0, -O0) must honor the
+// operandConstraints RCX forbid on a variable-count shift's own rd/rs1 (the
+// forbidden-GPR mask, operandConstraints -> LiveInterval.forbiddenGpr). Without
+// it, under enough spill pressure it can assign RCX to the shift result or value
+// operand, which trips emit_prepare::normalize_var_shift on the JIT emit path
+// ("variable shift reached with rd=RCX or rs1=RCX"). Interp legacy does not run
+// emit_prepare, so --only-legacy (interp) cannot catch it, and the selftest
+// harness runs SSA configs: the legacy+JIT coverage is the gate's legacy+JIT
+// config.
+
+import testkit;
+
+// rd==rs1 self-shift chain: each `s = s << cnt` mangles to SHL_RR with rd==rs1.
+// If the colorer puts `s` in RCX under pressure -> `SHL RCX, RCX, cl` -> the
+// exact rd==rs1==RCX shape normalize_var_shift rejects.
+function shiftpress(int seed, int k0, int k1, int k2, int k3) -> int {
+    int a = seed + 1;
+    int b = seed + 3;
+    int c = seed + 5;
+    int d = seed + 7;
+    int e = seed + 11;
+    int f = seed + 13;
+    int g = seed + 17;
+    int h = seed + 19;
+    int p = seed + 23;
+    int q = seed + 29;
+    int s = seed | 1;
+    // Self-shift chain by runtime counts, interleaved with uses of every live var
+    // so the whole set stays live across the shifts (spill pressure).
+    s = s << (k0 & 31);  a = a + s;
+    s = s << (k1 & 31);  b = b + s;
+    s = s << (k2 & 31);  c = c + s;
+    s = s << (k3 & 31);  d = d + s;
+    s = s << (a & 31);   e = e + s;
+    s = s << (b & 31);   f = f + s;
+    s = s << (c & 31);   g = g + s;
+    s = s << (d & 31);   h = h + s;
+    return s + a + b + c + d + e + f + g + h + p + q;
+}
+
+function main() -> int {
+    // Known answer, computed independently of this compiler (32-bit wrapping
+    // adds, shift counts masked &31): the chain saturates to s == 0 at the
+    // `<< (b & 31)` step (3<<50 truncates away), so the sum is the accumulated
+    // a..q. Reaching the emitter at all is the regression check; the value
+    // check keeps a miscompiled-but-non-throwing shift from passing silently.
+    return eq_i("variable-shift chain under spill pressure",
+                shiftpress(3, 1, 2, 3, 4), 3149180);
+}

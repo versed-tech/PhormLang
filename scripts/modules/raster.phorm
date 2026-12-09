@@ -1,0 +1,249 @@
+// A COVERAGE RASTERIZER: closed polygons in, an antialiased alpha bitmap out.
+//
+// Deliberately the layer BELOW fonts. It knows nothing about glyphs, `glyf` or Beziers -- it takes contours
+// of straight segments and fills them. `ttf` flattens curves and calls this;
+// anything else that needs a filled shape (icons, an SDF source, a chart) can
+// call it too without pulling a font parser in.
+//
+// NONZERO WINDING, because that is what TrueType specifies: a contour wound one
+// way adds, a contour wound the other subtracts, which is how the counter in an
+// 'o' becomes a hole. The even-odd rule would draw the same 'o' and the wrong
+// glyph the moment two outer contours overlap -- which they do, in every
+// composite glyph built from overlapping parts.
+import std;
+
+export struct Pt {
+    double x;
+    double y;
+};
+
+export function Pt(double x, double y) -> Pt {
+    Pt result;
+    result.x = x;
+    result.y = y;
+    return result;
+}
+
+// A CLOSED contour. The closing segment from the last point back to the first is
+// implied and never stored -- storing it means every producer has to remember to
+// duplicate the first point, and the one that forgets leaves a gap that floods
+// the whole scanline.
+export struct Contour {
+    Pt[] pts;
+};
+
+export function Contour() -> Contour {
+    Contour result;
+    return result;
+}
+
+// An 8-bit coverage bitmap. `cov` is row-major, `w * h` bytes, 0 = uncovered and
+// 255 = fully covered.
+export struct Bitmap {
+    i32 w;
+    i32 h;
+    u8[] cov;
+};
+
+export function Bitmap(i32 w, i32 h) -> Bitmap {
+    Bitmap result;
+    if (w < 0) { w = 0; }
+    if (h < 0) { h = 0; }
+    result.w = w;
+    result.h = h;
+    resize(result.cov, size_t(w) * size_t(h));
+    return result;
+}
+
+export function bitmap_at(Bitmap* b, i32 x, i32 y) -> u8 {
+    if (x < 0 || y < 0 || x >= b.w || y >= b.h) { return 0; }
+    return b.cov[size_t(y) * size_t(b.w) + x];
+}
+
+// SUB-SCANLINES PER PIXEL ROW.
+//
+// Vertical resolution is sampled; horizontal is computed exactly (a span
+// contributes its true overlap to each pixel it touches). That asymmetry is
+// deliberate: exact horizontal coverage is a subtraction, exact vertical
+// coverage means intersecting edges against a pixel box, and at five samples the
+// vertical error is under a fifth of a row on a nearly-horizontal edge and zero
+// everywhere else.
+//
+// Five rather than four: an odd count puts a sample on the row's centre line, so
+// a stem exactly one pixel tall lands on a sample instead of straddling the gap
+// between two. Horizontal bars in 'e' and 'H' are exactly that shape at small
+// sizes.
+const int _SUB = 5;
+
+// One edge, kept as a segment plus the direction it crosses in. `dir` is the
+// winding contribution: +1 for downward, -1 for upward.
+struct _Edge {
+    double x0;
+    double y0;
+    double x1;
+    double y1;
+    int dir;
+};
+
+// A crossing of one sub-scanline, ready to sort.
+struct _Hit {
+    double x;
+    int dir;
+};
+
+// Fill the contours into a `w` by `h` bitmap.
+//
+// The caller has already placed the geometry in PIXEL space with y increasing
+// downward -- this does no transformation, because the transform depends on
+// what the shape is (a glyph flips y and offsets by its bearing; an icon does
+// not) and a rasterizer that guessed would be wrong for one of them.
+export function raster_fill(Contour[] contours, i32 w, i32 h) -> Bitmap {
+    Bitmap out = Bitmap(w, h);
+    if (w <= 0 || h <= 0) { return out; }
+
+    // Flatten every contour into one edge list, dropping horizontal edges.
+    //
+    // A HORIZONTAL EDGE CROSSES NOTHING. It cannot intersect a horizontal
+    // scanline at a point, and including it makes the crossing test depend on
+    // exact equality of two doubles -- which is how a shape acquires a stray
+    // span that runs to the edge of the bitmap.
+    _Edge[] edges;
+    double minY = 1e30;
+    double maxY = -1e30;
+    for 0..len(contours) : ci {
+        Pt[] pts = contours[ci].pts;
+        size_t n = len(pts);
+        if (n < size_t(3)) { continue; }   // fewer than three points has no area
+        for 0..n : i {
+            Pt a = pts[i];
+            // The closing segment is implied: the last point joins the first.
+            Pt b = i + size_t(1) < n ? pts[i + size_t(1)] : pts[size_t(0)];
+            if (a.y == b.y) { continue; }
+            _Edge e;
+            e.x0 = a.x; e.y0 = a.y;
+            e.x1 = b.x; e.y1 = b.y;
+            e.dir = b.y > a.y ? 1 : -1;
+            push(edges, e);
+            if (a.y < minY) { minY = a.y; }
+            if (a.y > maxY) { maxY = a.y; }
+            if (b.y < minY) { minY = b.y; }
+            if (b.y > maxY) { maxY = b.y; }
+        }
+    }
+    if (len(edges) == 0) { return out; }
+
+    // Only the rows the shape actually touches. A glyph bitmap is usually sized
+    // to its own bounds so this rarely helps there, but it is what keeps a small
+    // shape in a large bitmap from costing the whole bitmap.
+    i32 rowLo = i32(minY);
+    i32 rowHi = i32(maxY) + 1;
+    if (rowLo < 0) { rowLo = 0; }
+    if (rowHi > h) { rowHi = h; }
+
+    double[] accum;
+    resize(accum, size_t(w));
+    double weight = 1.0 / double(_SUB);
+
+    for (i32 row = rowLo; row < rowHi; ++row) {
+        for 0..w : i { accum[size_t(i)] = 0.0; }
+        bool any = false;
+
+        for 0.._SUB : s {
+            double y = double(int(row)) + (double(s) + 0.5) * weight;
+
+            _Hit[] hits;
+            for 0..len(edges) : ei {
+                _Edge e = edges[ei];
+                double lo = e.y0 < e.y1 ? e.y0 : e.y1;
+                double hi = e.y0 < e.y1 ? e.y1 : e.y0;
+                // HALF-OPEN in y: a scanline exactly on a shared vertex counts
+                // the edge below it and not the one above, so the vertex is
+                // crossed once rather than twice or not at all. Closing this
+                // interval at both ends is the classic double-count that leaves
+                // a bright or dark pixel at every corner.
+                if (y < lo || y >= hi) { continue; }
+                double t = (y - e.y0) / (e.y1 - e.y0);
+                _Hit hit;
+                hit.x = e.x0 + t * (e.x1 - e.x0);
+                hit.dir = e.dir;
+                push(hits, hit);
+            }
+            if (len(hits) < size_t(2)) { continue; }
+
+            // THE LIBRARY SORT, not a hand-rolled one, though the list is four
+            // entries for an 'o'. A hand-written insertion sort here fails where it
+            // hides: a struct-valued `key = hits[i]` aliases the slot rather than
+            // copying it, and crossings arrive already ordered whenever a contour
+            // is walked left to right, so the fault shows only on the scanlines
+            // where the walk order flips. `algorithm.sort` is tested and generic
+            // over the comparator.
+            sort(hits, lambda(const _Hit a, const _Hit b) -> bool { return a.x < b.x; });
+
+            // Walk the crossings, accumulating winding. A span is inside
+            // wherever the count is non-zero.
+            int winding = 0;
+            for 0..(len(hits) - size_t(1)) : i {
+                winding += hits[i].dir;
+                if (winding == 0) { continue; }
+                double xa = hits[i].x;
+                double xb = hits[i + size_t(1)].x;
+                if (xb <= xa) { continue; }
+                _add_span(&accum, w, xa, xb, weight);
+                any = true;
+            }
+        }
+
+        if (!any) { continue; }
+        size_t base = size_t(row) * size_t(w);
+        for 0..w : i {
+            double v = accum[size_t(i)];
+            if (v <= 0.0) { continue; }
+            if (v > 1.0) { v = 1.0; }
+            // +0.5 to round rather than truncate: without it a fully covered
+            // pixel computed as 0.999 writes 254, and a solid stem shows a
+            // one-level seam down its length.
+            out.cov[base + i] = u8(int(v * 255.0 + 0.5));
+        }
+    }
+
+    return out;
+}
+
+// Add a horizontal span [xa, xb) to the row accumulator, EXACTLY: the two end
+// pixels get their partial overlap and everything between gets the full weight.
+//
+// This is the half of the coverage that is not sampled, and it is where most of
+// the visible quality is: a near-vertical stem edge is a fractional x on every
+// scanline, so an exact partial here is the difference between a smooth edge and
+// a stair-stepped one.
+function _add_span(double[]* accum, i32 w, double xa, double xb, double weight) -> void {
+    if (xa < 0.0) { xa = 0.0; }
+    if (xb > double(int(w))) { xb = int(w); }
+    if (xb <= xa) { return; }
+
+    i32 ia = i32(xa);
+    i32 ib = i32(xb);
+    if (ia >= w) { return; }
+
+    if (ia == ib) {
+        // The whole span sits inside one pixel.
+        accum[size_t(ia)] = accum[size_t(ia)] + (xb - xa) * weight;
+        return;
+    }
+
+    // First pixel: from xa to its right edge.
+    accum[size_t(ia)] = accum[size_t(ia)] + (double(int(ia) + 1) - xa) * weight;
+    // Whole pixels in between.
+    for (i32 x = ia + 1; x < ib; ++x) {
+        if (x >= w) { break; }
+        accum[size_t(x)] = accum[size_t(x)] + weight;
+    }
+    // Last pixel: from its left edge to xb. Skipped when xb lands exactly on the
+    // boundary, since the span is half-open and contributes nothing there.
+    if (ib < w) {
+        double part = xb - double(int(ib));
+        if (part > 0.0) {
+            accum[size_t(ib)] = accum[size_t(ib)] + part * weight;
+        }
+    }
+}

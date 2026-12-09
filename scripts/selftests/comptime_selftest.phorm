@@ -1,0 +1,496 @@
+// Self-test: compile-time evaluation -- comptime #if / #elseif / #else,
+// #switch on type, is_pointer<T>(), and #run (comptime evaluation returning
+// primitives, strings, arrays, structs, enums, buffers, maps, sets, and a
+// nested compile() -- the compiler re-entered during its own compile).
+//
+// The two #assert-failure cases (REQUIRE_THROWS on a compile-time #assert) are in
+// conphorm/test_comptime.cpp. Prints are observed here as return-value / eq_s /
+// eq_f checks.
+
+import string;
+import array;
+import pair;
+import umap;
+import uset;
+import compiler;   // compile() -- re-entered from #run in t_run_nested_compile
+import testkit;
+
+// --- module-level types / helpers used by #run cases (unique names) ---
+struct RunP { int x; int y; };
+struct RunV { int x; int y; int z; };
+struct RunN { string name; int val; };
+struct RunS { int[] vals; int tag; };
+enum RunColor { Red, Green, Blue };
+enum RunResult { ok(int), err(string) };
+
+function run_sum(int a, int b) -> int { return a + b; }
+
+// #run as a global-variable initializer.
+u8<8> RunG = #run {
+    u8<8> t;
+    int i = 0;
+    while (i < 8) { t[i] = u8(i * 10); ++i; }
+    return t;
+};
+
+// #run freeze/thaw of HEAP-backed values (non-SSO strings, nested containers).
+// Regressions guarded (all surfaced as "phorm_alloc absurd size"):
+//   - __phorm_thaw emitted in Pass 2 missed LOCAL #run images (registered in Pass 3).
+//   - the #run cache-hit path materialised an un-relocated image at a GLOBAL's init
+//     site instead of deferring to __phorm_thaw, corrupting a global reused after a copy.
+//
+// Heap-backed #run GLOBAL: a LATER comptime evaluation executes the program
+// prefix (any backtick's #literal expansion comptime-runs the prefix, including
+// the global's init). If the freeze image is registered at its FINAL rodata
+// offset while the live comptime interpreter's rodataMemory never receives the
+// image bytes, the prefix run reads past rodata's end ("Rodata address out of
+// bounds", silent garbage, or a segfault, depending on layout).
+string FreezeHeapG = #run { string s = "the quick brown fox jumps over the lazy dog"; return s; };
+
+function make_heap_note() -> string {
+    string s = "another long heap string well past the SSO inline threshold";
+    return s;
+}
+
+// --- comptime-if generic helpers ---
+function<T> ci_type_id(T x) -> int {
+    #if (T == int) return 1; #else return 0; #endif
+}
+function<T> ci_pick(T x) -> int {
+    #if (T == int) int n = 10; #else int n = 20; #endif
+    return n + 1;                    // decl in a branch must leak past #endif
+}
+function<B> ci_consume(B* buf) -> int {
+    #if (B == Array<char>) int n = 1; #else int n = 2; #endif
+    return n;
+}
+function<T> ci_eic(T x) -> int {
+    #if (T == int) return 1; #elseif (T == bool) return 2; #else return 0; #endif
+}
+function<T> ci_not_int(T x) -> int {
+    #if (T != int) return 1; #else return 0; #endif
+}
+function<T> ci_describe(T val) -> int {
+    // dead branches are pruned before type-check, so the string branch's
+    // print(val) is never type-checked for the int specialization.
+    #if (T == int)
+        int doubled = val + val;
+        return doubled;
+    #elseif (T == string)
+        print(val);
+        return 0;
+    #endif
+    return -1;
+}
+function<T> ci_stringify(T val) -> string {
+    #if (T == string) return val; #else return "not a string"; #endif
+}
+function<T> ci_classify(T val) -> int {
+    #if (T == int)
+        if (val > 0) { return 1; }
+        return -1;
+    #else
+        #if (T == bool) return 2; #else return 0; #endif
+    #endif
+}
+function<A, B> ci_both(A a, B b) -> int {
+    #if (A == int)
+        #if (B == int) return a + b; #else return a; #endif
+    #endif
+    return 0;
+}
+function<T> ci_sumcount(T[] arr) -> int {
+    int r = 0;
+    for 0..int(len(arr)) : i {
+        #if (T == int) r += arr[i]; #else r += 1; #endif
+    }
+    return r;
+}
+function<T> ci_deep(T val) -> int {
+    #if (T == int)
+        if (val > 100) { if (val > 1000) { return 3; } return 2; }
+        return 1;
+    #endif
+    return 0;
+}
+function<T> ci_is_ptr(T x) -> int {
+    #if (is_pointer<T>()) return 1; #else return 0; #endif
+}
+function<T> ci_elem_is_ptr(T arr) -> int {
+    #if (is_pointer<T::element_type>()) return 1; #else return 0; #endif
+}
+
+// --- comptime-switch generic helpers ---
+function<T> cs_type_id(T x) -> int {
+    #switch (T) { case int: return 1; case bool: return 2; case string: return 3; default: return 0; }
+}
+function<T> cs_is_int(T x) -> int {
+    #switch (T) { case int: return 1; default: return 0; }
+}
+function<T> cs_process(T val) -> int {
+    #switch (T) {
+        case int: return val * 2;
+        case string: { print(val); return 0; }
+        default: return -1;
+    }
+}
+function<T> cs_numeric(T x) -> int {
+    #switch (T) { case int, float, double: return 1; default: return 0; }
+}
+function<T> cs_maybe_double(T x) -> int {
+    int r = 0;
+    #switch (T) { case int: r = x * 2; }
+    return r;
+}
+function<T> cs_nested(T val) -> int {
+    #if (T == bool) return 99;
+    #else
+        #switch (T) { case int: return 1; case string: return 2; default: return 0; }
+    #endif
+}
+
+// An #if in a switch case and in a block expression: only the taken branch is code (an untaken
+// branch naming nothing that exists was parsed as code and refused, and a taken one reached
+// borrow inference unresolved).
+function ci_case(int k) -> int {
+    switch (k) {
+        case 1:
+#if (#defined(CI_NEVER_DEFINED))
+            no_such_type x = 1;
+#else
+            int r = 10;
+#endif
+            return r;
+        default:
+            return 0;
+    }
+}
+function<T> ci_case_generic(T x, int k) -> int {
+    switch (k) {
+        case 1:
+            #if (T == int) return 1; #else return 2; #endif
+        default:
+            return 0;
+    }
+}
+function ci_block_expr() -> int {
+    const int v = {
+#if (#defined(CI_NEVER_DEFINED))
+        no_such_type y = 1;
+#endif
+        int z = 5;
+        z * 2
+    };
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+function t_comptime_if() -> int {
+    int f = 0;
+    f += eq_i("ci T==int true", ci_type_id(42), 1);
+    f += eq_i("ci T==int false", ci_type_id("hello"), 0);
+    f += eq_i("ci else-branch mix", ci_type_id(42) * 10 + ci_type_id("hi"), 10);
+    f += eq_i("ci branch decl leaks", ci_pick(0) * 100 + ci_pick("s"), 1121);
+    { u8<16> b; char[] c;
+      f += eq_i("ci #else buffer decl leaks", ci_consume(&b) * 10 + ci_consume(&c), 21); }
+    f += eq_i("ci else-if chain", ci_eic(42) * 100 + ci_eic(true) * 10 + ci_eic("hi"), 120);
+    f += eq_i("ci T!= operator", ci_not_int(42) * 10 + ci_not_int("hi"), 1);
+    { string s = "hello";
+      f += eq_i("ci dead branch int", ci_describe(21), 42);
+      f += eq_i("ci dead branch string", ci_describe(s), 0);
+      f += eq_s("ci stringify string", ci_stringify(s), "hello"); }
+    f += eq_s("ci stringify non-string", ci_stringify(42), "not a string");
+    f += eq_i("ci nested ifs", ci_classify(42) * 1000 + ci_classify(-5) * 100 + ci_classify(true) * 10 + ci_classify("hi"), 920);
+    f += eq_i("ci two type params", ci_both(10, 20) * 100 + ci_both(10, "hi") * 10 + ci_both("hi", 20), 3100);
+    { int[] nums = [10, 20, 30]; string[] strs = ["a", "b", "c", "d"];
+      f += eq_i("ci inside loop", ci_sumcount(nums) * 10 + ci_sumcount(strs), 604); }
+    f += eq_i("ci triple nesting", ci_deep(50) * 1000 + ci_deep(500) * 100 + ci_deep(5000) * 10 + ci_deep("hi"), 1230);
+    f += eq_i("ci in a switch case: the taken branch's declaration", ci_case(1) * 10 + ci_case(2), 100);
+    f += eq_i("ci in a generic function's switch case", ci_case_generic(7, 1) * 10 + ci_case_generic("s", 1), 12);
+    f += eq_i("ci in a block expression", ci_block_expr(), 10);
+    return f;
+}
+
+function t_is_pointer() -> int {
+    int f = 0;
+    int n = 7; int* pn = &n; int** ppn = &pn;
+    f += eq_i("is_ptr int", ci_is_ptr(42), 0);
+    f += eq_i("is_ptr int*", ci_is_ptr(pn), 1);
+    f += eq_i("is_ptr int**", ci_is_ptr(ppn), 1);
+    f += eq_i("is_ptr bool", ci_is_ptr(true), 0);
+    int[] ai = [1, 2, 3];
+    int*[] ap; push(ap, &n);
+    f += eq_i("elem_is_ptr int[]", ci_elem_is_ptr(ai), 0);
+    f += eq_i("elem_is_ptr int*[]", ci_elem_is_ptr(ap), 1);
+    return f;
+}
+
+function t_comptime_switch() -> int {
+    int f = 0;
+    { string s = "hi";
+      f += eq_i("cs basic dispatch", cs_type_id(42) * 100 + cs_type_id(true) * 10 + cs_type_id(s), 123); }
+    f += eq_i("cs default", cs_is_int(42) * 100 + cs_is_int("nope") * 10 + cs_is_int(true), 100);
+    { string s = "hello";
+      f += eq_i("cs type-incompat int", cs_process(21), 42);
+      f += eq_i("cs type-incompat string", cs_process(s), 0); }
+    f += eq_i("cs multi-value case", cs_numeric(42) * 100 + cs_numeric(3.14) * 10 + cs_numeric("nope"), 110);
+    f += eq_i("cs no-match no-default", cs_maybe_double(21) * 10 + cs_maybe_double("hi"), 420);
+    { string s = "hi";
+      f += eq_i("cs nested in if", cs_nested(42) * 100 + cs_nested(s) * 10 + cs_nested(true), 219); }
+    return f;
+}
+
+function t_run_primitives() -> int {
+    int f = 0;
+    int a = #run { return 6 * 7; };            f += eq_i("run int const", a, 42);
+    int b = #run { return (10 + 20) * 2; };     f += eq_i("run arithmetic", b, 60);
+    int c = #run { int x = 5; int y = 10; return x + y; }; f += eq_i("run locals", c, 15);
+    int d = #run { int s = 0; for 1..=int(10) : i { s += i; } return s; }; f += eq_i("run loop", d, 55);
+    int e = #run { if (3 > 2) { return 1; } return 0; }; f += eq_i("run conditional", e, 1);
+    int g = #run { return run_sum(1, 3); };     f += eq_i("run user fn", g * 2, 8);
+    int h = #run { int y = #run { return 3; }; return y * 2; }; f += eq_i("run nested", h, 6);
+    int i0 = #run { return 10; }; int j0 = #run { return 20; }; f += eq_i("run multiple", i0 + j0, 30);
+    bool bb = #run { return 5 > 3; };           f += eq_b("run bool", bb, true);
+    double dd = #run { return 3.14; };          f += eq_f("run double", dd, 3.14, 0.0001);
+    float ff = #run { return 2.5f; };           f += eq_f("run float", ff, 2.5, 0.0001);
+    #assert(1 > 0);
+    return f;
+}
+
+function t_run_string_array() -> int {
+    int f = 0;
+    string s = #run { return "hello"; };        f += eq_i("run string len", int(len(s)), 5);
+    string s2 = #run { return "comptime!"; };   f += eq_s("run string content", s2, "comptime!");
+    int[] a = #run { return [10, 20, 30]; };     f += eq_i("run int array", a[1], 20);
+    string[] sa = #run { return ["a", "bb", "ccc"]; }; f += eq_i("run string array", int(len(sa[2])), 3);
+    int[] fib = #run {
+        int[] t; push(t, 1); push(t, 1);
+        for 2..5 : i { push(t, t[i-1] + t[i-2]); }
+        return t;
+    };                                          f += eq_i("run computed array", fib[4], 5);
+    int[] empt = #run { int[] e; return e; };    f += eq_i("run empty array", int(len(empt)), 0);
+    return f;
+}
+
+function t_run_struct_enum() -> int {
+    int f = 0;
+    RunP p = #run { return RunP{3, 4}; };        f += eq_i("run small POD", p.x + p.y, 7);
+    RunV v = #run { return RunV{3, 3, 4}; };     f += eq_i("run large POD", v.x + v.y + v.z, 10);
+    RunN n = #run { return RunN{"hi", 42}; };    f += eq_i("run struct string field", n.val, 42);
+    RunN n2 = #run { return RunN{"hello", 0}; }; f += eq_i("run struct string content", int(len(n2.name)), 5);
+    RunS s = #run { RunS r; push(r.vals, 10); push(r.vals, 20); r.tag = 99; return r; };
+    f += eq_i("run struct array field", s.vals[1], 20);
+    RunP[] ps = #run { return [RunP{3, 4}, RunP{5, 6}]; }; f += eq_i("run array of structs", ps[0].x + ps[0].y, 7);
+    // An Array of a struct with a MANAGED field, filled by push INSIDE the #run.
+    // `push@Array<RunN>` calls RunN's synthesized copy ctor. If that body is built
+    // into the comptime IR and discarded with it, the CallableInfo it linked --
+    // in the Runtime-wide registry the comptime IRGen SHARES -- survives pointing
+    // at nothing, and the artifact compile fails at the very end with "unlinked
+    // call target 'RunN@RunN*'". The POD case above cannot catch this: a
+    // memberwise-trivial struct needs no copy ctor, so the element type has to
+    // own something.
+    RunN[] ns = #run {
+        RunN[] xs;
+        RunN a;
+        a.name = "a heap string, past SSO";
+        a.val = 7;
+        push(xs, a);
+        return xs;
+    };
+    f += eq_i("run array of managed structs", ns[0].val, 7);
+    f += eq_z("run array of managed structs deep-copies", len(ns[0].name), 23);
+    RunColor col = #run { return RunColor::Green; }; f += eq_b("run simple enum", col == RunColor::Green, true);
+    RunResult r1 = #run { return RunResult::ok(42); }; f += eq_i("run enum int payload", r1.ok, 42);
+    RunResult r2 = #run { return RunResult::err("oops!"); }; f += eq_i("run enum string payload", int(len(r2.err)), 5);
+    return f;
+}
+
+function t_run_buffer_map_set() -> int {
+    int f = 0;
+    int<3> b = #run { return [10, 20, 30]; };    f += eq_i("run int buffer", b[1], 20);
+    u8<4> ub = #run { u8<4> t; t[0] = 10; t[1] = 20; t[2] = 30; t[3] = 40; return t; };
+    f += eq_i("run u8 buffer assign", int(ub[0]) + int(ub[3]), 50);
+    f += eq_i("run buffer global init", int(RunG[3]) + int(RunG[7]), 100);
+    umap<int, int> m = #run { return {1: 42, 2: 100}; };       f += eq_i("run umap int", get(m, 1), 42);
+    umap<string, int> m2 = #run { return {"hello": 42, "world": 100}; }; f += eq_i("run umap string", get(m2, "hello"), 42);
+    umap<int, int> m3 = #run { return {10: 1, 20: 2, 30: 3}; };
+    int m3sum = get(m3, 10); m3sum += get(m3, 20); m3sum += get(m3, 30);
+    f += eq_i("run umap multi", m3sum, 6);
+    uset<int> st = #run { return [10, 20, 30]; };  f += eq_b("run uset contains", contains(st, 10), true);
+    uset<int> st2 = #run { return [10, 20, 30]; }; f += eq_i("run uset size", int(len(st2)), 3);
+    return f;
+}
+
+// Freeze/thaw of HEAP-backed #run values: a global reused after a copy, a local
+// #run, and a nested Array<string>. Guards the thaw-ordering + cache-hit-materialise
+// regressions (see the FreezeHeapG comment).
+function t_run_freeze() -> int {
+    int f = 0;
+    string expH = "the quick brown fox jumps over the lazy dog";
+    f += eq_b("freeze heap global ==", FreezeHeapG == expH, true);
+    f += eq_b("freeze heap global !=", FreezeHeapG != expH, false);
+    f += eq_i("freeze heap global len", int(len(FreezeHeapG)), int(len(expH)));
+    string copyH = FreezeHeapG;                       // copy, then reuse the global
+    f += eq_b("freeze heap global copy", copyH == expH, true);
+    f += eq_b("freeze heap global post-copy", FreezeHeapG == expH, true);
+    string localH = #run { return make_heap_note(); };   // LOCAL #run heap string
+    f += eq_b("freeze local heap #run", localH == "another long heap string well past the SSO inline threshold", true);
+    string[] arrH = #run {                               // nested Array<string>
+        string[] a; push(a, "alpha"); push(a, "bravo charlie delta echo foxtrot golf hotel"); push(a, "india");
+        return a;
+    };
+    f += eq_i("freeze Array<string> size", int(len(arrH)), 3);
+    f += eq_b("freeze Array<string> heap elem", arrH[1] == "bravo charlie delta echo foxtrot golf hotel", true);
+    return f;
+}
+
+// --- nested compilation: compile() driven from #run ---
+// The only way to re-enter the compiler *during* a compile. A `compile()` call
+// from an actor or a plain function is NOT nested -- it runs at runtime, after
+// the outer compile already finished. Here the comptime interpreter evaluates
+// the #run while the outer compile is mid-flight, so the inner compile stands up
+// its own Runtime + registries and re-enters the compile pool from a thread that
+// is itself inside the outer compile.
+function t_run_nested_compile() -> int {
+    int f = 0;
+    int toks = #run {
+        CompileResult r = compile("function main() -> int { return 7; }");
+        return int(len(r.tokens));
+    };
+    int diags = #run {
+        CompileResult r = compile("function main() -> int { return 7; }");
+        return int(len(r.diagnostics));
+    };
+    f += eq_i("nested compile in #run tokenizes", toks, 11);
+    f += eq_i("nested compile in #run is clean", diags, 0);
+    return f;
+}
+
+// --- top-level #if / #elseif / #else / #endif (declaration-level branch chain) ---
+// Exactly one branch must define _elseif_pick; each returns its own platform tag so
+// the test can confirm the RIGHT branch was taken, portably, by comparing against a
+// statement-level #elseif chain (which selects identically off the same define).
+#if (PLATFORM == "Windows")
+function _elseif_pick() -> int { return 100; }
+#elseif (PLATFORM == "Linux")
+function _elseif_pick() -> int { return 200; }
+#elseif (PLATFORM == "MacOS")
+function _elseif_pick() -> int { return 300; }
+#else
+function _elseif_pick() -> int { return 999; }
+#endif
+
+function t_elseif_toplevel() -> int {
+    int f = 0;
+    // A statement-level #if/#elseif chain over the host PLATFORM comptime define
+    // computes the expected tag, so the check is portable and independent of the
+    // top-level #elseif under test (which selects off the same define).
+    int expected = 999;
+    #if (PLATFORM == "Windows")
+    expected = 100;
+    #elseif (PLATFORM == "Linux")
+    expected = 200;
+    #elseif (PLATFORM == "MacOS")
+    expected = 300;
+    #endif
+    f += eq_i("top-level #elseif selects the platform branch", _elseif_pick(), expected);
+    return f;
+}
+
+// --- #if at STRUCT-FIELD position: a layout that depends on a condition -------
+//
+// Sizes are the assertion because the layout IS the behaviour -- a wrong branch
+// still compiles and still has a field of that name.
+
+// Concrete condition: resolved while parsing, so nothing downstream sees it.
+struct CtIfPlain {
+#if (1 < 2)
+    u32 a;
+#else
+    u64 a;
+#endif
+    int b;
+};
+
+// Over a TYPE parameter.
+struct<T> CtIfByType {
+#if (sizeof<T>() <= 4)
+    u32 w;
+#else
+    u64 w;
+#endif
+};
+
+// Over a VALUE parameter, with an #elseif chain -- the shape that wants a word
+// width chosen from N. `#if (N <= 8)` must read `N` as the value parameter, not
+// as a type ("Unknown type 'N'").
+struct<size_t N> CtIfByN {
+#if (N <= 8)
+    u8<1> w;
+#elseif (N <= 16)
+    u16<1> w;
+#elseif (N <= 32)
+    u32<1> w;
+#else
+    u64<(N + 63) / 64> w;
+#endif
+};
+
+// The same condition in a FUNCTION body.
+function<size_t N> ct_if_value_param() -> int {
+#if (N <= 8)
+    return 1;
+#else
+    return 2;
+#endif
+}
+
+function t_comptime_if_struct_field() -> int {
+    int f = 0;
+    f += eq_z("#if in a struct body, concrete condition", sizeof<CtIfPlain>(), 8);
+    f += eq_z("#if over a type param picks the narrow arm",
+              sizeof<CtIfByType<u8>>(), 4);
+    f += eq_z("#if over a type param picks the wide arm",
+              sizeof<CtIfByType<double>>(), 8);
+    // Every arm of the chain, because an #elseif chain that always falls through
+    // to #else would pass a test that only checked the ends.
+    f += eq_z("#if over a value param, first arm",  sizeof<CtIfByN<1>>(), 1);
+    f += eq_z("#if over a value param, arm bound",  sizeof<CtIfByN<8>>(), 1);
+    f += eq_z("#elseif second arm",                 sizeof<CtIfByN<16>>(), 2);
+    f += eq_z("#elseif third arm",                  sizeof<CtIfByN<32>>(), 4);
+    f += eq_z("#else arm",                          sizeof<CtIfByN<64>>(), 8);
+    f += eq_z("#else arm, multi-word",              sizeof<CtIfByN<130>>(), 24);
+    // Distinct N are distinct types, so the branch is decided per specialization
+    // rather than once for the template.
+    f += ok("distinct N give distinct layouts",
+            sizeof<CtIfByN<8>>() != sizeof<CtIfByN<64>>());
+    f += eq_i("value-param condition in a function body, true",  ct_if_value_param<4>(), 1);
+    f += eq_i("value-param condition in a function body, false", ct_if_value_param<64>(), 2);
+    return f;
+}
+
+// A #run calling a function through a pointer: a comptime demand compile that follows
+// CALLs and DROPs but not a function's ADDRESS never compiles `sq` for the #run
+// ("function body not linked" in apply_twice). The math tables' fits pass their target
+// this way.
+function sq(int x) -> int { return x * x; }
+function apply_twice(function_ptr(int) -> int f, int x) -> int { return f(f(x)); }
+const int VIA_PTR = #run { return apply_twice(sq, 3); };
+
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("a #run calls a function through a pointer", VIA_PTR, 81);
+    fails += t_comptime_if_struct_field();
+    fails += t_comptime_if();
+    fails += t_is_pointer();
+    fails += t_comptime_switch();
+    fails += t_run_primitives();
+    fails += t_run_string_array();
+    fails += t_run_struct_enum();
+    fails += t_run_buffer_map_set();
+    fails += t_run_freeze();
+    fails += t_run_nested_compile();
+    fails += t_elseif_toplevel();
+    return fails;
+}

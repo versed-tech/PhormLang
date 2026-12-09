@@ -1,0 +1,46 @@
+// span_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for span,
+// matched operation-for-operation against span_tu.cpp.
+//
+// THE RUNGS ARE ELEMENT TYPES: a scalar, a trivial aggregate, and an OWNING type. A span
+// never touches an element's lifetime -- it views, it does not own -- so the owning rung is
+// here to show that: it must instantiate no cleanup at all, which is the opposite of what the
+// same rung does in every other module.
+//
+// IMPORTS ONLY `span` (which pulls array), NOT `std`.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with span_tu.cpp: same rungs, same order.
+import span;
+import exercise_span;
+
+struct Point {
+    int x;
+    int y;
+};
+
+struct Owning {
+    int[] tags;
+};
+
+function main() -> int {
+    int[] ai;
+    Point[] ap;
+    Owning[] ao;
+    for 0..SPAN_N : i {
+        push(ai, int(i));
+        Point p; p.x = int(i); p.y = int(i) + 1;
+        push(ap, p);
+        Owning o;
+        push(o.tags, int(i));
+        push(ao, o);
+    }
+
+    size_t acc = 0;
+    acc += exercise_span(ai);            // scalar
+    acc += exercise_span(ap);            // trivial aggregate
+    acc += exercise_span(ao);            // OWNING, viewed but never owned
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form".
+    // `exercise_span` returns 338 for every element type, so three rungs give 1014.
+    return int(acc) - 1014;
+}

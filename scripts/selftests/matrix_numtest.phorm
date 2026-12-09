@@ -1,0 +1,80 @@
+// Numerics test: matrix -- matrix_base and matrix_view. A new
+// matrix is zeros; at reads and writes row-major; a view and a block see the owner's elements
+// (a write through a block lands in the owner) with the owner's leading dimension; copy_of,
+// identity and transpose; multiply against products worked by hand, with each transpose, in
+// both precisions, and a shape mismatch refused.
+import result;
+import string;
+import blas;
+import matrix;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    matrix a = matrix_base<double>(2, 3);
+    fails += eq_i64("rows", rows(a), 2);
+    fails += eq_i64("cols", cols(a), 3);
+    fails += eq_i64("ld is cols", ld(a), 3);
+    bool zero = true;
+    for 0..2 : i {
+        for 0..3 : j { if (*at(a, i, j) != 0.0) { zero = false; } }
+    }
+    fails += ok("a new matrix is zeros", zero);
+
+    // a = [1 2 3; 4 5 6], row-major in its storage.
+    double v = 1.0;
+    for 0..2 : i {
+        for 0..3 : j {
+            *at(a, i, j) = v;
+            v += 1.0;
+        }
+    }
+    fails += ok("row-major storage", data(a)[4] == 5.0 && data(a)[2] == 3.0);
+
+    // A block of a view: rows 0..2, columns 1..3 of a, the owner's leading dimension.
+    matrix_view<double> w = view(a);
+    matrix_view<double> b = block(w, 0, 1, 2, 2);
+    fails += ok("block shape", rows(b) == 2 && cols(b) == 2 && ld(b) == 3);
+    fails += ok("block reads the owner", *at(b, 0, 0) == 2.0 && *at(b, 1, 1) == 6.0);
+    *at(b, 1, 0) = 50.0;
+    fails += ok("a write through a block lands in the owner", *at(a, 1, 1) == 50.0);
+    *at(b, 1, 0) = 5.0;
+
+    matrix c = copy_of(b);
+    fails += ok("copy_of a block", rows(c) == 2 && cols(c) == 2 && ld(c) == 2 && *at(c, 0, 1) == 3.0 && *at(c, 1, 0) == 5.0);
+    *at(c, 0, 0) = 99.0;
+    fails += ok("a copy owns its elements", *at(a, 0, 1) == 2.0);
+
+    matrix fr = matrix_base<double>(2, 2, [1.0, 2.0, 3.0, 4.0]);
+    fails += ok("from values, row by row", rows(fr) == 2 && *at(fr, 0, 1) == 2.0 && *at(fr, 1, 0) == 3.0);
+
+    matrix e = identity<double>(3);
+    fails += ok("identity", *at(e, 0, 0) == 1.0 && *at(e, 1, 1) == 1.0 && *at(e, 0, 1) == 0.0 && *at(e, 2, 1) == 0.0);
+
+    matrix t = transpose(a);
+    fails += ok("transpose", rows(t) == 3 && cols(t) == 2 && *at(t, 2, 0) == 3.0 && *at(t, 0, 1) == 4.0);
+
+    // a a^T = [14 32; 32 77], a^T a = [17 22 27; 22 29 36; 27 36 45].
+    Result<SolveError, matrix> p = multiply(a, Transpose::NoTrans, a, Transpose::Trans);
+    fails += ok("a a^T", p.tag == Result<SolveError, matrix>::ok && rows(p.ok) == 2 && cols(p.ok) == 2 &&
+                *at(p.ok, 0, 0) == 14.0 && *at(p.ok, 0, 1) == 32.0 && *at(p.ok, 1, 0) == 32.0 && *at(p.ok, 1, 1) == 77.0);
+    p = multiply(a, Transpose::Trans, a, Transpose::NoTrans);
+    fails += ok("a^T a", p.tag == Result<SolveError, matrix>::ok && rows(p.ok) == 3 && cols(p.ok) == 3 &&
+                *at(p.ok, 0, 0) == 17.0 && *at(p.ok, 1, 2) == 36.0 && *at(p.ok, 2, 2) == 45.0);
+    p = multiply(t, a);
+    fails += ok("t a, no transposes", p.tag == Result<SolveError, matrix>::ok && *at(p.ok, 2, 1) == 36.0);
+    p = multiply(a, a);
+    fails += ok("a shape mismatch is refused", p.tag == Result<SolveError, matrix>::error);
+
+    // Single precision: the same product.
+    matrixf af = matrix_base<float>(2, 3);
+    for 0..2 : i {
+        for 0..3 : j { *at(af, i, j) = float(*at(a, i, j)); }
+    }
+    Result<SolveError, matrixf> pf = multiply(af, Transpose::NoTrans, af, Transpose::Trans);
+    fails += ok("float a a^T", pf.tag == Result<SolveError, matrixf>::ok && *at(pf.ok, 1, 1) == float(77.0));
+
+    if (fails == 0) { print("[OK] matrix"); }
+    return fails;
+}

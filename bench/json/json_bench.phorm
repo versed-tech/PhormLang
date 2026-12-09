@@ -1,0 +1,197 @@
+// bench/json/json_bench.phorm -- json_fast.md's baseline: Phorm's json and simdjson modules against
+// yyjson and the C++ simdjson, on the corpus json_corpus.phorm builds (bench/corpora/json/).
+//
+//   PHORM_MODULES_PATH="bench;scripts/modules" phorm -O2 bench/json/json_bench.phorm [--affinity HEX]
+//
+// Pinned by json_bench_kit's run_pinned: the pin taken here, the measurement in a child of itself
+// on the core HEX names (default 4, CPU 2), PHORM_JIT=1, PHORM_TRACK_ALLOCS=0. json_native.exe
+// (built here if missing) runs on the same core.
+//
+// Per file: its size and value count; json_parse, stringify and simdjson_parse; the UTF-8 check
+// over the text (what validating by default would add); and json_native.exe's yyjson and simdjson.
+// Each time is the fastest of JSON_ROUNDS rounds, a round's mean over its reps, as json_native.cpp
+// times. A .jsonl file is one message a line: its times are per message.
+import string;
+import array;
+import result;
+import fs;
+import args;
+import process;
+import json;
+import simdjson;
+import unicode_utf8;
+import json_bench_kit;
+
+const string NATIVE = "bench/json/json_native.exe";
+
+// Primary (our scale) first, then the standard files.
+function corpus_files() -> string[] {
+    return ["tiny.jsonl", "view_pairs.json", "small_objects.json", "large_objects.json", "magic_game.json",
+            "magic_cards.json", "twitter.json", "citm_catalog.json", "canada.json"];
+}
+
+function value_count(const JsonValue v) -> i64 {
+    i64 n = 1;
+    if (v.tag == JsonValue::Arr) {
+        for 0..len(v.Arr) : i { n += value_count(v.Arr[i]); }
+    } else if (v.tag == JsonValue::Obj) {
+        for v.Obj : k, x { n += value_count(*x); }
+    }
+    return n;
+}
+
+// A file's messages: its lines for a .jsonl file, else the whole text.
+function messages(const string name, const string text) -> string[] {
+    string[] out;
+    if (!ends_with(name, ".jsonl")) {
+        push(out, text);
+        return out;
+    }
+    for split(string_view(text), '\n') : line {
+        if (len(*line) > 0) { push(out, string(*line)); }
+    }
+    return out;
+}
+
+struct Row {
+    string name;
+    size_t bytes;
+    size_t messages;
+    i64 values;
+    double parse;
+    double write;
+    double sj_parse;
+    double utf8;
+    double yy_parse;
+    double yy_write;
+    double cs_parse;
+    double cs_write;
+};
+
+function measure(const string name, const string text) -> Row {
+    const string[] msgs = messages(name, text);
+    JsonValue[] trees;
+    Row row;
+    row.name = name;
+    row.bytes = len(text);
+    row.messages = len(msgs);
+    for msgs : m {
+        JsonValue t = must(json_parse(*m));
+        row.values += value_count(t);
+        push(trees, move(t));
+        must(simdjson_parse(*m));
+    }
+    const int reps = json_reps_for(len(text));
+    row.parse = 1e18;
+    row.write = 1e18;
+    row.sj_parse = 1e18;
+    row.utf8 = 1e18;
+    size_t sink = 0;
+    for 0..JSON_ROUNDS : r {
+        u64 t = timer_start();
+        for 0..reps : k {
+            for msgs : m { JsonResult<JsonValue> x = json_parse(*m); }
+        }
+        keep_lowest(&row.parse, timer_elapsed_us(t) / reps);
+        t = timer_start();
+        for 0..reps : k {
+            for trees : v { sink += len(stringify(*v)); }
+        }
+        keep_lowest(&row.write, timer_elapsed_us(t) / reps);
+        t = timer_start();
+        for 0..reps : k {
+            for msgs : m { JsonResult<JsonValue> x = simdjson_parse(*m); }
+        }
+        keep_lowest(&row.sj_parse, timer_elapsed_us(t) / reps);
+        t = timer_start();
+        for 0..reps : k {
+            for msgs : m { sink += utf8_valid(data(*m), len(*m)) ? 1 : 0; }
+        }
+        keep_lowest(&row.utf8, timer_elapsed_us(t) / reps);
+    }
+    if (sink == 0) { panic("json_bench: the writer wrote nothing"); }
+    return row;
+}
+
+function build_native() -> bool {
+    if (exists(NATIVE)) { return true; }
+    print(`building {NATIVE}`);
+    string[] argv = ["clang++", "-O2", "-march=native", "-std=c++20", "bench/json/json_native.cpp",
+                     "../refs/yyjson/src/yyjson.c", "../refs/simdjson/singleheader/simdjson.cpp",
+                     "-o", NATIVE];
+    RunOpts o = RunOpts();
+    o.stdout_mode = Stdio::Inherit;
+    o.stderr_mode = Stdio::Inherit;
+    ProcResult<ProcessResult> r = run(&argv, o);
+    return r.tag == Result<string, ProcessResult>::ok && r.ok.exit_code == 0;
+}
+
+// json_native.exe over every file, its `<lib> <file> parse write` lines read into the rows.
+function run_native(Row[]* rows, u64 affinity) -> void {
+    string[] argv = [NATIVE];
+    for rows : row { push(argv, join(JSON_CORPUS, row.name)); }
+    RunOpts o = RunOpts();
+    o.affinity_mask = affinity;
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != Result<string, ProcessResult>::ok || r.ok.exit_code != 0) {
+        panic("json_bench: json_native.exe failed");
+    }
+    const string out = bytes_to_string(&r.ok.stdout);
+    for split(string_view(out), '\n') : line {
+        const string_view[] f = split(trim(*line), ' ');
+        if (len(f) != 4) { continue; }
+        double p = 0.0;
+        double w = 0.0;
+        if (!parse_double(f[2], &p) || !parse_double(f[3], &w)) {
+            panic(`json_bench: cannot read json_native's line "{*line}"`);
+        }
+        for rows : row {
+            if (row.name != f[1]) { continue; }
+            if (f[0] == "yyjson") {
+                row.yy_parse = p;
+                row.yy_write = w;
+            } else {
+                row.cs_parse = p;
+                row.cs_write = w;
+            }
+        }
+    }
+}
+
+function report(const Row[] rows, bool capped) -> void {
+    print(`json_bench: fastest of {JSON_ROUNDS} rounds; {capped_text(capped)}`);
+    print("times in us (a .jsonl row: per message); x = Phorm json / yyjson");
+    print("file                bytes   values |  json parse     write  ns/val | simdjson.phorm | utf8 check | yyjson parse     write | C++ simdjson parse     write | x parse  x write");
+    for rows : row {
+        const double per = row.messages;
+        string s;
+        s << pad_right(row.name, 18) << pad_left(to_string(row.bytes), 8) << pad_left(to_string(row.values), 9) << " |"
+          << col(row.parse / per, 2, 11) << col(row.write / per, 2, 9) << col(row.parse * 1000.0 / row.values, 1, 7)
+          << " |" << col(row.sj_parse / per, 2, 14) << " |" << col(row.utf8 / per, 2, 10) << " |"
+          << col(row.yy_parse / per, 2, 12) << col(row.yy_write / per, 2, 9) << " |"
+          << col(row.cs_parse / per, 2, 18) << col(row.cs_write / per, 2, 9) << " |"
+          << col(row.parse / row.yy_parse, 1, 7) << col(row.write / row.yy_write, 1, 8);
+        print(s);
+    }
+}
+
+function main(int argc, char** argv) -> int {
+    const ArgSpec[] specs = pinned_specs();
+    ArgsResult<ArgResult> pa = parse_args_strict(args_view(argc, argv), specs);
+    if (pa.tag != Result<string, ArgResult>::ok) {
+        print(`json_bench: {pa.error}`);
+        print(format_usage("json_bench", specs));
+        return 2;
+    }
+    const string mask = pinned_mask(&pa.ok);
+    if (!is_worker(&pa.ok)) {
+        if (!build_native()) { panic("json_bench: could not build json_native.exe"); }
+        string[] extra;
+        return run_pinned("bench/json/json_bench.phorm", mask, extra);
+    }
+    Row[] rows;
+    for corpus_files() : name { push(rows, measure(*name, corpus_text(*name))); }
+    run_native(&rows, parse_hex_u64(mask));
+    report(rows, worker_capped(&pa.ok));
+    return 0;
+}

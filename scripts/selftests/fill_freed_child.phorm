@@ -1,0 +1,25 @@
+// fill_freed_selftest's child (not a test itself: no suffix the runner collects). Reads a
+// block after freeing it, and reads through a pointer into an array's buffer after the
+// array grows. Under --flag fill-freed=1 every stale word reads the 0xDD pattern
+// (-2459565876494606883) -- word 0 included, which the allocator's free-list link
+// overwrites unless the block is quarantined; without the flag they read what was left.
+// The stale element read is one the borrow check refuses, so the parent compiles this with
+// --flag borrow-check=0.
+import std;
+
+function main() -> int {
+    u8* blk = alloc(64);
+    i64* w = blk;
+    w[0] = 111;
+    w[1] = 222;
+    w[2] = 333;
+    free(blk);
+    print(`freed block: {w[0]} {w[1]} {w[2]}`);
+
+    int[] a;
+    push(a, 7);
+    int* first = at(a, 0);
+    for (int i = 0; i < 100; ++i) { push(a, i); }
+    print(`stale element after growth: {*first}`);
+    return 0;
+}

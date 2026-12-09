@@ -1,0 +1,2 @@
+import string;
+function main() -> int { int s=1; for 0..3 : i { for 0..3 : j { s = s + s % 7 + int(j); } } print(`r={s}`); return 0; }

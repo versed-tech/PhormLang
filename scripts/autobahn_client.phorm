@@ -1,0 +1,152 @@
+// autobahn_client.phorm — drive the Autobahn `fuzzingserver` test suite
+// from the client side. Pair: scripts/ws_echo_server.phorm + the
+// fuzzingclient suite driven by tools/run_autobahn_server.bat.
+//
+// Protocol the docker `wstest -m fuzzingserver` container exposes
+// (every endpoint is a one-shot WS connection that closes when done):
+//
+//   /getCaseCount                — server sends one Text frame with
+//                                  the case count as ASCII digits,
+//                                  then closes.
+//   /runCase?case=N&agent=NAME   — server sends a sequence of frames
+//                                  scripted by case N; we echo each
+//                                  frame back unchanged. Server closes
+//                                  when the case is done (or earlier
+//                                  on a detected protocol violation).
+//   /updateReports?agent=NAME    — server writes the final HTML/JSON
+//                                  reports under /reports, then closes.
+//
+// We echo every Text and Binary frame straight back (so the
+// auto-fragment / auto-compress cases the server uses to probe us
+// see the same payload return). Pings auto-Pong inside ws_client_recv.
+// Close from the server tears the connection down; Error from
+// ws_client_recv aborts the case with our own Close 1002.
+
+import websocket;
+import ws_client;
+import string;
+import datetime;
+
+const string HOST = "127.0.0.1";
+const int    PORT = 9001;
+const string AGENT = "phorm";
+
+// Parse an ASCII-decimal int out of a Text frame. The container sends
+// e.g. "517" — no leading/trailing whitespace, no thousands separator.
+function _parse_int(string s) -> int {
+    int v = 0;
+    size_t i = 0;
+    while (i < len(s)) {
+        u8 c = charAt(s, i);
+        if (c < u8('0') || c > u8('9')) { break; }
+        v = v * 10 + int(c - u8('0'));
+        ++i;
+    }
+    return v;
+}
+
+// Fetch the suite's total case count. Returns 0 on connect / recv
+// failure — caller decides whether to abort or fall back to a fixed
+// range. The PMD flag is left off here: /getCaseCount is a one-Text-
+// frame protocol query and compression isn't useful.
+function get_case_count() -> int {
+    WsClient c;
+    WsClientConfig cfg;
+    auto res = ws_client_connect(&c, HOST, PORT, "/getCaseCount", cfg);
+    if (res.tag == WsClientResult::error) {
+        print(`getCaseCount connect failed: {res.error}`);
+        return 0;
+    }
+    int n = 0;
+    WsEvent ev = ws_client_recv(&c);
+    if (ev.tag == WsEvent::Text) {
+        n = _parse_int(ev.Text);
+    }
+    ws_client_close(&c, 1000, "");
+    return n;
+}
+
+// Run one case end-to-end. The server scripts the frames; we echo
+// data frames back. Returns when the server (or we) close the
+// connection. PMD is offered — categories 12.*/13.* probe compressed
+// frames and the server only exercises them if our handshake says
+// the extension is supported.
+function run_case(int case_num) -> void {
+    string path = `/runCase?case={case_num}&agent={AGENT}`;
+    WsClient c;
+    WsClientConfig cfg;
+    cfg.pmd_enabled = true;
+    auto res = ws_client_connect(&c, HOST, PORT, path, cfg);
+    if (res.tag == WsClientResult::error) {
+        print(`case {case_num}: connect failed: {res.error}`);
+        return;
+    }
+    bool done = false;
+    while (!done) {
+        WsEvent ev = ws_client_recv(&c);
+        switch (ev.tag) {
+        case WsEvent::Text:
+            ws_client_send_text(&c, ev.Text);
+        case WsEvent::Binary:
+            ws_client_send_binary(&c, ev.Binary);
+        case WsEvent::Ping:
+            // ws_client_recv has already auto-Pong'd this one;
+            // resurface here is informational only.
+        case WsEvent::Pong:
+            // ditto — purely informational.
+        case WsEvent::Close:
+            ws_client_close(&c, ev.Close.code, "");
+            done = true;
+        case WsEvent::Disconnected:
+            // Peer EOF'd without a Close. Still release the fd —
+            // ws_client_close is idempotent and close_socket frees
+            // the descriptor even on an already-EOF'd socket.
+            ws_client_close(&c, 1000, "");
+            done = true;
+        case WsEvent::Error:
+            ws_client_close(&c, 1002, "");
+            done = true;
+        }
+    }
+}
+
+// Ask the server to flush per-case results to /reports. Trigger this
+// once at the end so the HTML index references every case we ran.
+function update_reports() -> void {
+    string path = `/updateReports?agent={AGENT}`;
+    WsClient c;
+    WsClientConfig cfg;
+    auto res = ws_client_connect(&c, HOST, PORT, path, cfg);
+    if (res.tag == WsClientResult::error) {
+        print(`updateReports connect failed: {res.error}`);
+        return;
+    }
+    // Server may send a confirmation Text or just close — drain
+    // one event then close cleanly.
+    WsEvent ev = ws_client_recv(&c);
+    ws_client_close(&c, 1000, "");
+}
+
+function main() -> int {
+    int n = get_case_count();
+    if (n <= 0) {
+        print("no cases reported by server; aborting");
+        return 1;
+    }
+    print(`autobahn_client: server advertises {n} cases`);
+
+    Instant t0 = now();
+    for (int i = 1; i <= n; ++i) {
+        run_case(i);
+        if ((i % 50) == 0) {
+            print(`  …{i}/{n} cases`);
+        }
+    }
+    Instant t1 = now();
+    i64 elapsed_s = t1.secs - t0.secs;
+    print(`autobahn_client: ran {n} cases in {elapsed_s}s`);
+
+    update_reports();
+    print("autobahn_client: reports written");
+    return 0;
+}

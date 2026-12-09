@@ -1,0 +1,2540 @@
+// bidiag.phorm -- the SVD of a bidiagonal matrix: LAPACK 3.12's
+// DBDSQR (implicit zero-shift QR, Demmel and Kahan, LAWN 3) with its 2 x 2 kernels DLAS2 and
+// DLASV2, and DLASDQ, the leaf solver of the divide and conquer (DBDSDC) that ?gesdd runs.
+//
+// The singular vectors are VecViews (lapack_aux): VT's rows and U's columns rotate as the same
+// code, and a row-major caller is the same storage with the two strides exchanged. With no
+// vectors wanted it runs dqds (DLASQ1 - DLASQ6) instead, as LAPACK does, the QR iteration only
+// finishing what dqds's iteration limit leaves.
+//
+// LAPACK is Copyright (c) 1992-2023 The University of Tennessee and The University of
+// Tennessee Research Foundation; (c) 2000-2023 The University of California Berkeley;
+// (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
+// license in lapack-netlib/LICENSE.
+import math;         // fabs, sqrt, pow
+import result;       // BlasResult
+import blas;
+import lapack_aux;   // lartg, signed_like, VecView, lasr
+import span;         // span, for sort_decreasing
+import algorithm;    // sort
+
+const i64 BD_MAXITR = 6;   // DBDSQR's MAXITR: at most MAXITR * n^2 inner steps
+
+// The singular values of [f g; 0 h] (DLAS2): *ssmin <= *ssmax, both >= 0.
+export function<T> las2(T f, T g, T h, T* ssmin, T* ssmax) -> void {
+    const T one = T(1);
+    const T two = T(2);
+    const T fa = fabs(f);
+    const T ga = fabs(g);
+    const T ha = fabs(h);
+    const T fhmn = minv(fa, ha);
+    const T fhmx = maxv(fa, ha);
+    if (fhmn == T(0)) {
+        *ssmin = T(0);
+        if (fhmx == T(0)) {
+            *ssmax = ga;
+        } else {
+            const T q = minv(fhmx, ga) / maxv(fhmx, ga);
+            *ssmax = maxv(fhmx, ga) * sqrt(one + q * q);
+        }
+    } else if (ga < fhmx) {
+        const T as_ = one + fhmn / fhmx;
+        const T at = (fhmx - fhmn) / fhmx;
+        const T au = (ga / fhmx) * (ga / fhmx);
+        const T c = two / (sqrt(as_ * as_ + au) + sqrt(at * at + au));
+        *ssmin = fhmn * c;
+        *ssmax = fhmx / c;
+    } else {
+        const T au = fhmx / ga;
+        if (au == T(0)) {
+            // fhmx / ga underflowed: ssmin = fhmn * fhmx / ga in that order
+            *ssmin = (fhmn * fhmx) / ga;
+            *ssmax = ga;
+        } else {
+            const T as_ = one + fhmn / fhmx;
+            const T at = (fhmx - fhmn) / fhmx;
+            const T c = one / (sqrt(one + (as_ * au) * (as_ * au)) + sqrt(one + (at * au) * (at * au)));
+            const T s = (fhmn * c) * au;
+            *ssmin = s + s;
+            *ssmax = ga / (c + c);
+        }
+    }
+}
+
+// The SVD of [f g; 0 h] (DLASV2): [csl snl; -snl csl] [f g; 0 h] [csr -snr; snr csr] =
+// [ssmax 0; 0 ssmin], |ssmax| >= |ssmin|, the signs LAPACK's.
+export function<T> lasv2(T f, T g, T h, T* ssmin, T* ssmax, T* snr, T* csr, T* snl, T* csl) -> void {
+    const T one = T(1);
+    const T two = T(2);
+    const T half = T(0.5);
+    T ft = f;
+    T fa = fabs(ft);
+    T ht = h;
+    T ha = fabs(h);
+    // pmax: which of f (1), g (2), h (3) has the largest magnitude
+    i64 pmax = 1;
+    const bool swap = ha > fa;
+    if (swap) {
+        pmax = 3;
+        T tmp = ft;
+        ft = ht;
+        ht = tmp;
+        tmp = fa;
+        fa = ha;
+        ha = tmp;
+    }
+    const T gt = g;
+    const T ga = fabs(gt);
+    T clt = one;
+    T crt = one;
+    T slt = T(0);
+    T srt = T(0);
+    if (ga == T(0)) {
+        *ssmin = ha;
+        *ssmax = fa;
+    } else {
+        bool gasmal = true;
+        if (ga > fa) {
+            pmax = 2;
+            if (fa / ga < eps_of(T(0))) {
+                // g dominates to working precision
+                gasmal = false;
+                *ssmax = ga;
+                *ssmin = ha > one ? fa / (ga / ha) : (fa / ga) * ha;
+                clt = one;
+                slt = ht / gt;
+                srt = one;
+                crt = ft / gt;
+            }
+        }
+        if (gasmal) {
+            const T dd = fa - ha;
+            T l = dd == fa ? one : dd / fa;   // copes with infinite f or h
+            const T m = gt / ft;
+            T t = two - l;
+            const T mm = m * m;
+            const T tt = t * t;
+            const T s = sqrt(tt + mm);
+            const T r = l == T(0) ? fabs(m) : sqrt(l * l + mm);
+            const T a = half * (s + r);
+            *ssmin = ha / a;
+            *ssmax = fa * a;
+            if (mm == T(0)) {
+                // m underflowed or is 0
+                t = l == T(0) ? signed_like(two, ft) * signed_like(one, gt) : gt / signed_like(dd, ft) + m / t;
+            } else {
+                t = (m / (s + t) + m / (r + l)) * (one + a);
+            }
+            l = sqrt(t * t + T(4));
+            crt = two / l;
+            srt = t / l;
+            clt = (crt + srt * m) / a;
+            slt = (ht / ft) * srt / a;
+        }
+    }
+    if (swap) {
+        *csl = srt;
+        *snl = crt;
+        *csr = slt;
+        *snr = clt;
+    } else {
+        *csl = clt;
+        *snl = slt;
+        *csr = crt;
+        *snr = srt;
+    }
+    // the signs, from the entry of largest magnitude
+    T tsign = one;
+    if (pmax == 1) { tsign = signed_like(one, *csr) * signed_like(one, *csl) * signed_like(one, f); }
+    if (pmax == 2) { tsign = signed_like(one, *snr) * signed_like(one, *csl) * signed_like(one, g); }
+    if (pmax == 3) { tsign = signed_like(one, *snr) * signed_like(one, *snl) * signed_like(one, h); }
+    *ssmax = signed_like(*ssmax, tsign);
+    *ssmin = signed_like(*ssmin, tsign * signed_like(one, f) * signed_like(one, h));
+}
+
+// What DBDSQR's rotations update: VT (n x ncvt) by its rows, U (nru x n) by its columns, C
+// (n x ncc) by its rows. A zero count skips that matrix.
+export struct<T> SvdVecs {
+    VecView<T> vt;
+    i64 ncvt;
+    VecView<T> u;
+    i64 nru;
+    VecView<T> c;
+    i64 ncc;
+}
+export function<T> SvdVecs(VecView<T> vt, i64 ncvt, VecView<T> u, i64 nru, VecView<T> c, i64 ncc) -> SvdVecs<T> {
+    SvdVecs<T> v;
+    v.vt = vt;
+    v.ncvt = ncvt;
+    v.u = u;
+    v.nru = nru;
+    v.c = c;
+    v.ncc = ncc;
+    return v;
+}
+
+// One chase's rotations into the vectors, over vector pairs from p0 through p0 + nvec - 1: P^T's
+// (cv, sv) into VT's rows, Q's (cu, su) into U's columns and C's rows (DBDSQR's three DLASRs).
+function<T> sweep_vecs(SvdVecs<T> v, i64 p0, i64 nvec, const T* cv, const T* sv, const T* cu, const T* su,
+                       bool forward) -> void {
+    if (v.ncvt > 0) { lasr(v.vt, v.ncvt, p0, nvec, cv, sv, forward); }
+    if (v.nru > 0) { lasr(v.u, v.nru, p0, nvec, cu, su, forward); }
+    if (v.ncc > 0) { lasr(v.c, v.ncc, p0, nvec, cu, su, forward); }
+}
+
+// The left rotations of a lower-to-upper reduction (DBDSQR's and DLASDQ's first loop) into U's
+// columns and C's rows, nvec of them from vector 0.
+function<T> left_vecs(SvdVecs<T> v, i64 nvec, const T* cs, const T* sn) -> void {
+    if (v.nru > 0) { lasr(v.u, v.nru, 0, nvec, cs, sn, true); }
+    if (v.ncc > 0) { lasr(v.c, v.ncc, 0, nvec, cs, sn, true); }
+}
+
+// d[0 .. n) and e[0 .. n - 1) lower bidiagonal -> upper, by n - 1 left rotations kept in
+// work[0 .. n - 1) (cosines) and work[stride ..) (sines).
+function<T> lower_to_upper(i64 n, T* d, T* e, T* work, i64 stride) -> void {
+    for 0..n - 1 : i {
+        T cs = T(0);
+        T sn = T(0);
+        T r = T(0);
+        lartg(d[i], e[i], &cs, &sn, &r);
+        d[i] = r;
+        e[i] = sn * d[i + 1];
+        d[i + 1] = cs * d[i + 1];
+        work[i] = cs;
+        work[stride + i] = sn;
+    }
+}
+
+// ---- dqds: the singular values alone (DLASQ1 - DLASQ6, Parlett and Marques) -------------------
+//
+// The routines index LAPACK's qd array Z exactly as the Fortran does, 1-based, Z(4 i - 3) the i-th
+// q of the ping half: `z` is the array one element BEFORE its first, so z[k] is Z(k). DLASQ3's
+// argument list, the state the steps share, is one Dqds. IEEE arithmetic (ILAENV 10 is 1), so
+// DLASQ5's non-IEEE branches do not exist here.
+
+struct<T> Dqds {
+    i64 i0;
+    i64 n0;
+    i64 pp;
+    i64 nfail;
+    i64 iter;
+    i64 ndiv;
+    i64 ttype;
+    T dmin;
+    T dmin1;
+    T dmin2;
+    T dn;
+    T dn1;
+    T dn2;
+    T g;
+    T tau;
+    T sigma;
+    T desig;
+    T qmax;
+}
+
+const double DQDS_CBIAS = 1.5;   // reverse the qd array when its last q exceeds 1.5 x its first
+
+function<T> qd_swap(T* z, i64 a, i64 b) -> void {
+    const T t = z[a];
+    z[a] = z[b];
+    z[b] = t;
+}
+
+// The qd array of rows i0..n0 reversed: q and e of the ping half, and with `both` the pong half's
+// too.
+function<T> qd_flip(T* z, i64 i0, i64 n0, bool both) -> void {
+    const i64 ipn4 = 4 * (i0 + n0);
+    for (i64 i4 = 4 * i0; i4 <= 2 * (i0 + n0 - 1); i4 += 4) {
+        qd_swap(z, i4 - 3, ipn4 - i4 - 3);
+        if (both) { qd_swap(z, i4 - 2, ipn4 - i4 - 2); }
+        qd_swap(z, i4 - 1, ipn4 - i4 - 5);
+        if (both) { qd_swap(z, i4, ipn4 - i4 - 4); }
+    }
+}
+
+// x sorted largest first (DLASRT 'D').
+function<T> sort_decreasing(i64 n, T* x) -> void {
+    sort(span(x, size_t(n)), lambda(T a, T b) -> bool { return a > b; });
+}
+
+// One dqd step of DLASQ6 into q = Z(iq), e' = Z(ie2), from d, e = Z(ie) and the next q Z(inq):
+// guarded against underflow, a zero q restarting d (with dmin and emin) from the next one.
+function<T> qd_safe_step(T* z, i64 iq, i64 ie, i64 inq, i64 ie2, T* d, T* dmin, T* emin, T safmin) -> void {
+    z[iq] = *d + z[ie];
+    if (z[iq] == T(0)) {
+        z[ie2] = T(0);
+        *d = z[inq];
+        *dmin = *d;
+        *emin = T(0);
+    } else if (safmin * z[inq] < z[iq] && safmin * z[iq] < z[inq]) {
+        const T temp = z[inq] / z[iq];
+        z[ie2] = z[ie] * temp;
+        *d *= temp;
+    } else {
+        z[ie2] = z[inq] * (z[ie] / z[iq]);
+        *d = z[inq] * (*d / z[iq]);
+    }
+}
+
+// One dqd (zero-shift) transform of rows i0..n0, for when a shifted one risks underflow (DLASQ6).
+function<T> lasq6(Dqds<T>* st, T* z) -> void {
+    const i64 i0 = st.i0;
+    const i64 n0 = st.n0;
+    const i64 pp = st.pp;
+    if (n0 - i0 - 1 <= 0) { return; }
+    const T safmin = sfmin_of(T(0));
+    i64 j4 = 4 * i0 + pp - 3;
+    T emin = z[j4 + 4];
+    T d = z[j4];
+    T dmin = d;
+    // ping writes q' over Z(j4-2) from e Z(j4-1); pong Z(j4-3) from Z(j4)
+    for (j4 = 4 * i0; j4 <= 4 * (n0 - 3); j4 += 4) {
+        qd_safe_step(z, j4 - 2 - pp, j4 - 1 + pp, j4 + 1 + pp, j4 - pp, &d, &dmin, &emin, safmin);
+        dmin = minv(dmin, d);
+        emin = minv(emin, z[j4 - pp]);
+    }
+    // the last two steps unrolled
+    st.dn2 = d;
+    st.dmin2 = dmin;
+    j4 = 4 * (n0 - 2) - pp;
+    i64 j4p2 = j4 + 2 * pp - 1;
+    T dn1 = st.dn2;
+    qd_safe_step(z, j4 - 2, j4p2, j4p2 + 2, j4, &dn1, &dmin, &emin, safmin);
+    st.dn1 = dn1;
+    dmin = minv(dmin, st.dn1);
+    st.dmin1 = dmin;
+    j4 += 4;
+    j4p2 = j4 + 2 * pp - 1;
+    T dn = st.dn1;
+    qd_safe_step(z, j4 - 2, j4p2, j4p2 + 2, j4, &dn, &dmin, &emin, safmin);
+    st.dn = dn;
+    dmin = minv(dmin, st.dn);
+    st.dmin = dmin;
+    z[j4 + 2] = st.dn;
+    z[4 * n0 - pp] = emin;
+}
+
+// One of DLASQ5's two unrolled last steps: q' into Z(j4-2), e' into Z(j4), the next d returned.
+function<T> qd_tail_step(T* z, i64 j4, i64 pp, T d, T tau) -> T {
+    const i64 j4p2 = j4 + 2 * pp - 1;
+    z[j4 - 2] = d + z[j4p2];
+    z[j4] = z[j4p2 + 2] * (z[j4p2] / z[j4 - 2]);
+    return z[j4p2 + 2] * (d / z[j4 - 2]) - tau;
+}
+
+const double DQDS_CNST1 = 0.563;
+const double DQDS_CNST2 = 1.01;
+const double DQDS_CNST3 = 1.05;
+const double DQDS_THIRD = 0.333;   // LAPACK's THIRD, rounded so in DLASQ4
+
+// The rest of the norm-squared estimate DLASQ4's cases 4 and 5 add, down the e / q ratios from
+// Z(top) to 4 i0 - 1 + pp: false when a ratio exceeds 1 (the case returns, tau unchanged).
+function<T> qd_ratio_sum(T* z, i64 top, i64 bottom, T* a2, T b2) -> bool {
+    T b = b2;
+    for (i64 i4 = top; i4 >= bottom; i4 -= 4) {
+        if (b == T(0)) { break; }
+        const T b1 = b;
+        if (z[i4] > z[i4 - 2]) { return false; }
+        b *= z[i4] / z[i4 - 2];
+        *a2 += b;
+        if (T(100) * maxv(b, b1) < *a2 || T(DQDS_CNST1) < *a2) { break; }
+    }
+    return true;
+}
+
+// The shift (DLASQ4): st.tau and st.ttype from the last transform's d's, n0in the block's end
+// before this step's deflation. Each early return of LAPACK's leaves tau as it was.
+function<T> lasq4(Dqds<T>* st, T* z, i64 n0in) -> void {
+    const T zero = T(0);
+    const T one = T(1);
+    const T qurtr = T(0.25);
+    const T half = T(0.5);
+    const T third = T(DQDS_THIRD);
+    const T cnst1 = T(DQDS_CNST1);
+    const T cnst2 = T(DQDS_CNST2);
+    const T cnst3 = T(DQDS_CNST3);
+    const i64 i0 = st.i0;
+    const i64 n0 = st.n0;
+    const i64 pp = st.pp;
+    const T dmin = st.dmin;
+    const T dn = st.dn;
+    if (dmin <= zero) {
+        st.tau = -dmin;
+        st.ttype = -1;
+        return;
+    }
+    const i64 nn = 4 * n0 + pp;
+    T s = zero;
+    if (n0in == n0) {
+        // no eigenvalues deflated
+        if (dmin == dn || dmin == st.dn1) {
+            T b1 = sqrt(z[nn - 3]) * sqrt(z[nn - 5]);
+            T b2 = sqrt(z[nn - 7]) * sqrt(z[nn - 9]);
+            T a2 = z[nn - 7] + z[nn - 5];
+            if (dmin == dn && st.dmin1 == st.dn1) {
+                // cases 2 and 3
+                const T gap2 = st.dmin2 - a2 - st.dmin2 * qurtr;
+                T gap1 = zero;
+                if (gap2 > zero && gap2 > b2) {
+                    gap1 = a2 - dn - (b2 / gap2) * b2;
+                } else {
+                    gap1 = a2 - dn - (b1 + b2);
+                }
+                if (gap1 > zero && gap1 > b1) {
+                    s = maxv(dn - (b1 / gap1) * b1, half * dmin);
+                    st.ttype = -2;
+                } else {
+                    s = zero;
+                    if (dn > b1) { s = dn - b1; }
+                    if (a2 > b1 + b2) { s = minv(s, a2 - (b1 + b2)); }
+                    s = maxv(s, third * dmin);
+                    st.ttype = -3;
+                }
+            } else {
+                // case 4
+                st.ttype = -4;
+                s = qurtr * dmin;
+                T gam = zero;
+                i64 np = 0;
+                if (dmin == dn) {
+                    gam = dn;
+                    a2 = zero;
+                    if (z[nn - 5] > z[nn - 7]) { return; }
+                    b2 = z[nn - 5] / z[nn - 7];
+                    np = nn - 9;
+                } else {
+                    np = nn - 2 * pp;
+                    gam = st.dn1;
+                    if (z[np - 4] > z[np - 2]) { return; }
+                    a2 = z[np - 4] / z[np - 2];
+                    if (z[nn - 9] > z[nn - 11]) { return; }
+                    b2 = z[nn - 9] / z[nn - 11];
+                    np = nn - 13;
+                }
+                // the contribution to norm squared from i < nn - 1
+                a2 += b2;
+                if (!qd_ratio_sum(z, np, 4 * i0 - 1 + pp, &a2, b2)) { return; }
+                a2 *= cnst3;
+                // the Rayleigh quotient residual bound
+                if (a2 < cnst1) { s = gam * (one - sqrt(a2)) / (one + a2); }
+            }
+        } else if (dmin == st.dn2) {
+            // case 5
+            st.ttype = -5;
+            s = qurtr * dmin;
+            // the contribution to norm squared from i > nn - 2
+            const i64 np = nn - 2 * pp;
+            const T b1 = z[np - 2];
+            T b2 = z[np - 6];
+            const T gam = st.dn2;
+            if (z[np - 8] > b2 || z[np - 4] > b1) { return; }
+            T a2 = (z[np - 8] / b2) * (one + z[np - 4] / b1);
+            // and from i < nn - 2
+            if (n0 - i0 > 2) {
+                b2 = z[nn - 13] / z[nn - 15];
+                a2 += b2;
+                if (!qd_ratio_sum(z, nn - 17, 4 * i0 - 1 + pp, &a2, b2)) { return; }
+                a2 *= cnst3;
+            }
+            if (a2 < cnst1) { s = gam * (one - sqrt(a2)) / (one + a2); }
+        } else {
+            // case 6, no information to guide us
+            if (st.ttype == -6) {
+                st.g += third * (one - st.g);
+            } else if (st.ttype == -18) {
+                st.g = qurtr * third;
+            } else {
+                st.g = qurtr;
+            }
+            s = st.g * dmin;
+            st.ttype = -6;
+        }
+    } else if (n0in == n0 + 1) {
+        // one eigenvalue just deflated: dmin1 and dn1 for dmin and dn
+        if (st.dmin1 == st.dn1 && st.dmin2 == st.dn2) {
+            // cases 7 and 8
+            st.ttype = -7;
+            s = third * st.dmin1;
+            if (z[nn - 5] > z[nn - 7]) { return; }
+            T b1 = z[nn - 5] / z[nn - 7];
+            T b2 = b1;
+            if (b2 != zero) {
+                for (i64 i4 = 4 * n0 - 9 + pp; i4 >= 4 * i0 - 1 + pp; i4 -= 4) {
+                    const T a2 = b1;
+                    if (z[i4] > z[i4 - 2]) { return; }
+                    b1 *= z[i4] / z[i4 - 2];
+                    b2 += b1;
+                    if (T(100) * maxv(b1, a2) < b2) { break; }
+                }
+            }
+            b2 = sqrt(cnst3 * b2);
+            const T a2 = st.dmin1 / (one + b2 * b2);
+            const T gap2 = half * st.dmin2 - a2;
+            if (gap2 > zero && gap2 > b2 * a2) {
+                s = maxv(s, a2 * (one - cnst2 * a2 * (b2 / gap2) * b2));
+            } else {
+                s = maxv(s, a2 * (one - cnst2 * b2));
+                st.ttype = -8;
+            }
+        } else {
+            // case 9
+            s = qurtr * st.dmin1;
+            if (st.dmin1 == st.dn1) { s = half * st.dmin1; }
+            st.ttype = -9;
+        }
+    } else if (n0in == n0 + 2) {
+        // two eigenvalues deflated: dmin2 and dn2 for dmin and dn (cases 10 and 11)
+        if (st.dmin2 == st.dn2 && T(2) * z[nn - 5] < z[nn - 7]) {
+            st.ttype = -10;
+            s = third * st.dmin2;
+            if (z[nn - 5] > z[nn - 7]) { return; }
+            T b1 = z[nn - 5] / z[nn - 7];
+            T b2 = b1;
+            if (b2 != zero) {
+                for (i64 i4 = 4 * n0 - 9 + pp; i4 >= 4 * i0 - 1 + pp; i4 -= 4) {
+                    if (z[i4] > z[i4 - 2]) { return; }
+                    b1 *= z[i4] / z[i4 - 2];
+                    b2 += b1;
+                    if (T(100) * b1 < b2) { break; }
+                }
+            }
+            b2 = sqrt(cnst3 * b2);
+            const T a2 = st.dmin2 / (one + b2 * b2);
+            const T gap2 = z[nn - 7] + z[nn - 9] - sqrt(z[nn - 11]) * sqrt(z[nn - 9]) - a2;
+            if (gap2 > zero && gap2 > b2 * a2) {
+                s = maxv(s, a2 * (one - cnst2 * a2 * (b2 / gap2) * b2));
+            } else {
+                s = maxv(s, a2 * (one - cnst2 * b2));
+            }
+        } else {
+            s = qurtr * st.dmin2;
+            st.ttype = -11;
+        }
+    } else if (n0in > n0 + 2) {
+        // case 12, more than two eigenvalues deflated: no information
+        s = zero;
+        st.ttype = -12;
+    }
+    st.tau = s;
+}
+
+// One step of DLASQ5's loop at w = &Z(j4): q' into w[iq] from d and e w[ie], the next q w[inq],
+// e' into w[ie2]; with `flush` a d below dthresh is zero.
+#inline function<T> qd5_step(T* w, i64 iq, i64 ie, i64 inq, i64 ie2, T* d, T* dmin, T* emin, T tau, bool flush,
+                             T dthresh) -> void {
+    w[iq] = *d + w[ie];
+    const T temp = w[inq] / w[iq];
+    *d = *d * temp - tau;
+    if (flush && *d < dthresh) { *d = T(0); }
+    *dmin = minv(*dmin, *d);
+    w[ie2] = w[ie] * temp;
+    *emin = minv(w[ie2], *emin);
+}
+
+// One dqds transform of rows i0..n0 with shift st.tau (DLASQ5): dmin, dmin1, dmin2, dn, dn1, dn2
+// left for the shift strategy. A tau under half the threshold eps (sigma + tau) runs unshifted,
+// each d below the threshold set to zero.
+function<T> lasq5(Dqds<T>* st, T* z, T eps) -> void {
+    const i64 i0 = st.i0;
+    const i64 n0 = st.n0;
+    const i64 pp = st.pp;
+    if (n0 - i0 - 1 <= 0) { return; }
+    const T dthresh = eps * (st.sigma + st.tau);
+    if (st.tau < dthresh * T(0.5)) { st.tau = T(0); }
+    const T tau = st.tau;
+    const bool flush = tau == T(0);
+    i64 j4 = 4 * i0 + pp - 3;
+    T emin = z[j4 + 4];
+    T d = z[j4] - tau;
+    T dmin = d;
+    st.dmin1 = -z[j4];
+    // ping writes q' over Z(j4-2) from e Z(j4-1); pong Z(j4-3) from Z(j4). Two loops, as LAPACK's:
+    // one loop over a run-time pp leaves its stores and loads on two bases (z - pp, z + pp) no
+    // alias rule separates, so it reloads e after storing q'.
+    if (pp == 0) {
+        for (j4 = 4 * i0; j4 <= 4 * (n0 - 3); j4 += 4) { qd5_step(z +@ j4, -2, -1, 1, 0, &d, &dmin, &emin, tau, flush, dthresh); }
+    } else {
+        for (j4 = 4 * i0; j4 <= 4 * (n0 - 3); j4 += 4) { qd5_step(z +@ j4, -3, 0, 2, -1, &d, &dmin, &emin, tau, flush, dthresh); }
+    }
+    // the last two steps unrolled
+    st.dn2 = d;
+    st.dmin2 = dmin;
+    j4 = 4 * (n0 - 2) - pp;
+    st.dn1 = qd_tail_step(z, j4, pp, st.dn2, tau);
+    dmin = minv(dmin, st.dn1);
+    st.dmin1 = dmin;
+    j4 += 4;
+    st.dn = qd_tail_step(z, j4, pp, st.dn1, tau);
+    dmin = minv(dmin, st.dn);
+    st.dmin = dmin;
+    z[j4 + 2] = st.dn;
+    z[4 * n0 - pp] = emin;
+}
+
+// One step on rows i0..n0 (DLASQ3): deflate the eigenvalues that have converged at the bottom (one
+// or two at a time), reverse the array when that helps, choose a shift and run dqds until a
+// transform keeps every d nonnegative -- or a zero-shift dqd when underflow threatens -- then add
+// the shift into sigma, compensated (desig carries the rounding).
+function<T> lasq3(Dqds<T>* st, T* z) -> void {
+    const T zero = T(0);
+    const T one = T(1);
+    const T half = T(0.5);
+    const T eps = T(2) * eps_of(zero);   // DLAMCH('P')
+    const T tol = eps * T(100);
+    const T tol2 = tol * tol;
+    const i64 n0in = st.n0;
+    // deflation
+    while (st.n0 >= st.i0) {
+        const i64 n0 = st.n0;
+        const i64 pp = st.pp;
+        const i64 nn = 4 * n0 + pp;
+        bool one_ev = n0 == st.i0;
+        bool two_ev = n0 == st.i0 + 1;
+        if (!one_ev && !two_ev) {
+            if (!(z[nn - 5] > tol2 * (st.sigma + z[nn - 3]) && z[nn - 2 * pp - 4] > tol2 * z[nn - 7])) {
+                one_ev = true;   // e(n0 - 1) negligible
+            } else if (!(z[nn - 9] > tol2 * st.sigma && z[nn - 2 * pp - 8] > tol2 * z[nn - 11])) {
+                two_ev = true;   // e(n0 - 2) negligible
+            }
+        }
+        if (one_ev) {
+            z[4 * n0 - 3] = z[4 * n0 + pp - 3] + st.sigma;
+            st.n0 -= 1;
+        } else if (two_ev) {
+            if (z[nn - 3] > z[nn - 7]) { qd_swap(z, nn - 3, nn - 7); }
+            T t = half * ((z[nn - 7] - z[nn - 3]) + z[nn - 5]);
+            if (z[nn - 5] > z[nn - 3] * tol2 && t != zero) {
+                T s = z[nn - 3] * (z[nn - 5] / t);
+                if (s <= t) {
+                    s = z[nn - 3] * (z[nn - 5] / (t * (one + sqrt(one + s / t))));
+                } else {
+                    s = z[nn - 3] * (z[nn - 5] / (t + sqrt(t) * sqrt(t + s)));
+                }
+                t = z[nn - 7] + (s + z[nn - 5]);
+                z[nn - 3] *= z[nn - 7] / t;
+                z[nn - 7] = t;
+            }
+            z[4 * n0 - 7] = z[nn - 7] + st.sigma;
+            z[4 * n0 - 3] = z[nn - 3] + st.sigma;
+            st.n0 -= 2;
+        } else {
+            break;
+        }
+    }
+    if (st.n0 < st.i0) { return; }
+    const i64 i0 = st.i0;
+    const i64 n0 = st.n0;
+    if (st.pp == 2) { st.pp = 0; }
+    const i64 pp = st.pp;
+    // reverse the qd array, if warranted
+    if (st.dmin <= zero || n0 < n0in) {
+        if (T(DQDS_CBIAS) * z[4 * i0 + pp - 3] < z[4 * n0 + pp - 3]) {
+            qd_flip(z, i0, n0, true);
+            if (n0 - i0 <= 4) {
+                z[4 * n0 + pp - 1] = z[4 * i0 + pp - 1];
+                z[4 * n0 - pp] = z[4 * i0 - pp];
+            }
+            st.dmin2 = minv(st.dmin2, z[4 * n0 + pp - 1]);
+            z[4 * n0 + pp - 1] = minv(minv(z[4 * n0 + pp - 1], z[4 * i0 + pp - 1]), z[4 * i0 + pp + 3]);
+            z[4 * n0 - pp] = minv(minv(z[4 * n0 - pp], z[4 * i0 - pp]), z[4 * i0 - pp + 4]);
+            st.qmax = maxv(maxv(st.qmax, z[4 * i0 + pp - 3]), z[4 * i0 + pp + 1]);
+            st.dmin = -zero;
+        }
+    }
+    lasq4(st, z, n0in);
+    // dqds until dmin > 0
+    bool underflow = false;
+    while (true) {
+        lasq5(st, z, eps);
+        st.ndiv += n0 - i0 + 2;
+        st.iter += 1;
+        if (st.dmin >= zero && st.dmin1 >= zero) {
+            break;   // success
+        } else if (st.dmin < zero && st.dmin1 > zero && z[4 * (n0 - 1) - pp] < tol * (st.sigma + st.dn1) &&
+                   fabs(st.dn) < tol * st.sigma) {
+            // convergence hidden by a negative dn
+            z[4 * (n0 - 1) - pp + 2] = zero;
+            st.dmin = zero;
+            break;
+        } else if (st.dmin < zero) {
+            // tau too big: a new tau and again
+            st.nfail += 1;
+            if (st.ttype < -22) {
+                st.tau = zero;   // failed twice: play it safe
+            } else if (st.dmin1 > zero) {
+                st.tau = (st.tau + st.dmin) * (one - T(2) * eps);   // a late failure: an excellent shift
+                st.ttype -= 11;
+            } else {
+                st.tau *= T(0.25);   // an early failure
+                st.ttype -= 12;
+            }
+        } else if (st.dmin != st.dmin) {
+            // NaN
+            if (st.tau == zero) {
+                underflow = true;
+                break;
+            }
+            st.tau = zero;
+        } else {
+            underflow = true;   // possible underflow: play it safe
+            break;
+        }
+    }
+    if (underflow) {
+        lasq6(st, z);
+        st.ndiv += n0 - i0 + 2;
+        st.iter += 1;
+        st.tau = zero;
+    }
+    T t = zero;
+    if (st.tau < st.sigma) {
+        st.desig += st.tau;
+        t = st.sigma + st.desig;
+        st.desig -= t - st.sigma;
+    } else {
+        t = st.sigma + st.tau;
+        st.desig = st.sigma - (t - st.tau) + st.desig;
+    }
+    st.sigma = t;
+}
+
+// The iteration limit hit (DLASQ2's INFO = 2): each unfinished block, from i0..n0 up through the
+// earlier ones, has its shift sigma restored, and Z(1 .. 2n) is left the unshifted q's and e's for
+// the caller to finish. LAPACK 3.12 restores the block i0..n0 again for every earlier block, with
+// that block's sigma, and never moves past a block whose split marker is negative (a nonzero
+// shift), so it loops forever there; this walks the earlier blocks themselves, as its comment says.
+function<T> lasq2_unfinished(i64 n, T* z, Dqds<T>* st) -> void {
+    i64 i1 = st.i0;
+    i64 n1 = st.n0;
+    T sigma = st.sigma;
+    while (true) {
+        T tempq = z[4 * i1 - 3];
+        z[4 * i1 - 3] += sigma;
+        for (i64 k = i1 + 1; k <= n1; ++k) {
+            const T tempe = z[4 * k - 5];
+            z[4 * k - 5] *= tempq / z[4 * k - 7];
+            tempq = z[4 * k - 3];
+            z[4 * k - 3] = z[4 * k - 3] + sigma + tempe - z[4 * k - 5];
+        }
+        if (i1 <= 1) { break; }
+        // the previous block: it ends at i1 - 1 and starts past the split marker before it
+        n1 = i1 - 1;
+        i1 = n1;
+        while (i1 >= 2 && z[4 * i1 - 5] >= T(0)) { i1 -= 1; }
+        sigma = -z[4 * n1 - 1];
+    }
+    for (i64 k = 1; k <= n; ++k) {
+        z[2 * k - 1] = z[4 * k - 3];
+        // only the block 1..n0 is unfinished; the rest of the e's are essentially zero
+        z[2 * k] = k < st.n0 ? z[4 * k - 1] : T(0);
+    }
+}
+
+// The eigenvalues of the qd array Z(1 .. 4n) (DLASQ2), in its first n entries largest first. 0;
+// 1 or 3 when it fails; 2 when the iteration limit stops it, Z(1 .. 2n) then the unfinished
+// array's q's and e's, unshifted, for the caller to finish; or -(200 + k) for a negative Z(k).
+function<T> lasq2(i64 n, T* z) -> i64 {
+    const T zero = T(0);
+    const T half = T(0.5);
+    const T one = T(1);
+    const T two = T(2);
+    const T four = T(4);
+    const T eps = T(2) * eps_of(zero);   // DLAMCH('P')
+    const T safmin = sfmin_of(zero);
+    const T tol = eps * T(100);
+    const T tol2 = tol * tol;
+    if (n == 0) { return 0; }
+    if (n == 1) { return z[1] < zero ? -201 : 0; }
+    if (n == 2) {
+        if (z[1] < zero) { return -201; }
+        if (z[2] < zero) { return -202; }
+        if (z[3] < zero) { return -203; }
+        if (z[3] > z[1]) { qd_swap(z, 1, 3); }
+        z[5] = z[1] + z[2] + z[3];
+        if (z[2] > z[3] * tol2) {
+            T t = half * ((z[1] - z[3]) + z[2]);
+            T s = z[3] * (z[2] / t);
+            if (s <= t) {
+                s = z[3] * (z[2] / (t * (one + sqrt(one + s / t))));
+            } else {
+                s = z[3] * (z[2] / (t + sqrt(t) * sqrt(t + s)));
+            }
+            t = z[1] + (s + z[2]);
+            z[3] *= z[1] / t;
+            z[1] = t;
+        }
+        z[2] = z[3];
+        z[6] = z[2] + z[1];
+        return 0;
+    }
+    // negative data, and the sums of the q's and e's
+    z[2 * n] = zero;
+    T d = zero;
+    T e = zero;
+    for (i64 k = 1; k <= 2 * (n - 1); k += 2) {
+        if (z[k] < zero) { return -(200 + k); }
+        if (z[k + 1] < zero) { return -(200 + k + 1); }
+        d += z[k];
+        e += z[k + 1];
+    }
+    if (z[2 * n - 1] < zero) { return -(200 + 2 * n - 1); }
+    d += z[2 * n - 1];
+    // diagonal already
+    if (e == zero) {
+        for (i64 k = 2; k <= n; ++k) { z[k] = z[2 * k - 1]; }
+        sort_decreasing(n, z +@ 1);
+        z[2 * n - 1] = d;
+        return 0;
+    }
+    const T trace = d + e;
+    if (trace == zero) {
+        z[2 * n - 1] = zero;
+        return 0;
+    }
+    // rearranged for locality: Z = (q1, qq1, e1, ee1, q2, qq2, e2, ee2, ...)
+    for (i64 k = 2 * n; k >= 2; k -= 2) {
+        z[2 * k] = zero;
+        z[2 * k - 1] = z[k];
+        z[2 * k - 2] = zero;
+        z[2 * k - 3] = z[k - 1];
+    }
+    Dqds<T> st;
+    st.i0 = 1;
+    st.n0 = n;
+    // reverse the qd array, if warranted
+    if (T(DQDS_CBIAS) * z[4 * st.i0 - 3] < z[4 * st.n0 - 3]) { qd_flip(z, st.i0, st.n0, false); }
+    // initial split checking via dqd and Li's test
+    i64 pp = 0;
+    for 0..2 : k {
+        d = z[4 * st.n0 + pp - 3];
+        for (i64 i4 = 4 * (st.n0 - 1) + pp; i4 >= 4 * st.i0 + pp; i4 -= 4) {
+            if (z[i4 - 1] <= tol2 * d) {
+                z[i4 - 1] = -zero;
+                d = z[i4 - 3];
+            } else {
+                d = z[i4 - 3] * (d / (d + z[i4 - 1]));
+            }
+        }
+        // dqd maps Z to ZZ, plus Li's test
+        d = z[4 * st.i0 + pp - 3];
+        for (i64 i4 = 4 * st.i0 + pp; i4 <= 4 * (st.n0 - 1) + pp; i4 += 4) {
+            z[i4 - 2 * pp - 2] = d + z[i4 - 1];
+            if (z[i4 - 1] <= tol2 * d) {
+                z[i4 - 1] = -zero;
+                z[i4 - 2 * pp - 2] = d;
+                z[i4 - 2 * pp] = zero;
+                d = z[i4 + 1];
+            } else if (safmin * z[i4 + 1] < z[i4 - 2 * pp - 2] && safmin * z[i4 - 2 * pp - 2] < z[i4 + 1]) {
+                const T temp = z[i4 + 1] / z[i4 - 2 * pp - 2];
+                z[i4 - 2 * pp] = z[i4 - 1] * temp;
+                d *= temp;
+            } else {
+                z[i4 - 2 * pp] = z[i4 + 1] * (z[i4 - 1] / z[i4 - 2 * pp - 2]);
+                d = z[i4 + 1] * (d / z[i4 - 2 * pp - 2]);
+            }
+        }
+        z[4 * st.n0 - pp - 2] = d;
+        pp = 1 - pp;
+    }
+    st.iter = 2;
+    st.ndiv = 2 * (st.n0 - st.i0);
+    for 0..n + 1 : iwhila {
+        if (st.n0 < 1) {
+            // finished: the q's to the front, sorted, with the trace, their sum and the statistics
+            for (i64 k = 2; k <= n; ++k) { z[k] = z[4 * k - 3]; }
+            sort_decreasing(n, z +@ 1);
+            e = zero;
+            for (i64 k = n; k >= 1; --k) { e += z[k]; }
+            z[2 * n + 1] = trace;
+            z[2 * n + 2] = e;
+            z[2 * n + 3] = T(st.iter);
+            z[2 * n + 4] = T(st.ndiv) / T(n * n);
+            z[2 * n + 5] = T(100) * T(st.nfail) / T(st.iter);
+            return 0;
+        }
+        // e(n0) holds sigma, negated, where the block i0:n0 split from the rest
+        st.desig = zero;
+        st.sigma = st.n0 == n ? zero : -z[4 * st.n0 - 1];
+        if (st.sigma < zero) { return 1; }
+        // the last unreduced block's top i0, its qmax and emin; a Gershgorin-type bound when the q's
+        // are much greater than the e's
+        T emax = zero;
+        T qmin = z[4 * st.n0 - 3];
+        st.qmax = qmin;
+        i64 i4 = 4 * st.n0;
+        while (i4 >= 8) {
+            if (z[i4 - 5] <= zero) { break; }
+            if (qmin >= four * emax) {
+                qmin = minv(qmin, z[i4 - 3]);
+                emax = maxv(emax, z[i4 - 5]);
+            }
+            st.qmax = maxv(st.qmax, z[i4 - 7] + z[i4 - 5]);
+            i4 -= 4;
+        }
+        st.i0 = i4 / 4;
+        st.pp = 0;
+        if (st.n0 - st.i0 > 1) {
+            T dee = z[4 * st.i0 - 3];
+            T deemin = dee;
+            i64 kmin = st.i0;
+            for (i64 j4 = 4 * st.i0 + 1; j4 <= 4 * st.n0 - 3; j4 += 4) {
+                dee = z[j4] * (dee / (dee + z[j4 - 2]));
+                if (dee <= deemin) {
+                    deemin = dee;
+                    kmin = (j4 + 3) / 4;
+                }
+            }
+            if ((kmin - st.i0) * 2 < st.n0 - kmin && deemin <= half * z[4 * st.n0 - 3]) {
+                qd_flip(z, st.i0, st.n0, true);
+                st.pp = 2;   // flipped: DLASQ3 skips its entry deflation tests
+            }
+        }
+        // -(the initial shift) into dmin
+        st.dmin = -maxv(zero, qmin - two * sqrt(qmin) * sqrt(emax));
+        // i0:n0 is unreduced; pp 0 ping, 1 pong
+        const i64 nbig = 100 * (st.n0 - st.i0 + 1);
+        bool finished = false;
+        for 0..nbig : iwhilb {
+            if (st.i0 > st.n0) {
+                finished = true;
+                break;
+            }
+            lasq3(&st, z);
+            st.pp = 1 - st.pp;
+            // a split, when emin is very small
+            if (st.pp == 0 && st.n0 - st.i0 >= 3) {
+                if (z[4 * st.n0] <= tol2 * st.qmax || z[4 * st.n0 - 1] <= tol2 * st.sigma) {
+                    i64 splt = st.i0 - 1;
+                    st.qmax = z[4 * st.i0 - 3];
+                    T emin = z[4 * st.i0 - 1];
+                    T oldemn = z[4 * st.i0];
+                    for (i64 j4 = 4 * st.i0; j4 <= 4 * (st.n0 - 3); j4 += 4) {
+                        if (z[j4] <= tol2 * z[j4 - 3] || z[j4 - 1] <= tol2 * st.sigma) {
+                            z[j4 - 1] = -st.sigma;
+                            splt = j4 / 4;
+                            st.qmax = zero;
+                            emin = z[j4 + 3];
+                            oldemn = z[j4 + 4];
+                        } else {
+                            st.qmax = maxv(st.qmax, z[j4 + 1]);
+                            emin = minv(emin, z[j4 - 1]);
+                            oldemn = minv(oldemn, z[j4]);
+                        }
+                    }
+                    z[4 * st.n0 - 1] = emin;
+                    z[4 * st.n0] = oldemn;
+                    st.i0 = splt + 1;
+                }
+            }
+        }
+        if (!finished) {
+            lasq2_unfinished(n, z, &st);
+            return 2;
+        }
+    }
+    return 3;
+}
+
+// The singular values of the n x n bidiagonal (d, e) by dqds (DLASQ1), into d largest first; work
+// 4 n. 0; DLASQ2's failure otherwise -- with 2 (the iteration limit) d and e left the unfinished
+// bidiagonal, for the QR iteration to finish.
+function<T> lasq1(i64 n, T* d, T* e, T* work) -> i64 {
+    const T zero = T(0);
+    if (n == 0) { return 0; }
+    if (n == 1) {
+        d[0] = fabs(d[0]);
+        return 0;
+    }
+    if (n == 2) {
+        T sigmn = zero;
+        T sigmx = zero;
+        las2(d[0], e[0], d[1], &sigmn, &sigmx);
+        d[0] = sigmx;
+        d[1] = sigmn;
+        return 0;
+    }
+    // the largest singular value's estimate
+    T sigmx = zero;
+    for 0..n - 1 : i {
+        d[i] = fabs(d[i]);
+        sigmx = maxv(sigmx, fabs(e[i]));
+    }
+    d[n - 1] = fabs(d[n - 1]);
+    if (sigmx == zero) {
+        // diagonal already
+        sort_decreasing(n, d);
+        return 0;
+    }
+    for 0..n : i { sigmx = maxv(sigmx, d[i]); }
+    // d and e into work in the qd format, scaled (squaring makes scaling by a power of the radix
+    // pointless), then squared: the q's and e's
+    const T eps = T(2) * eps_of(zero);   // DLAMCH('P')
+    const T scale = sqrt(eps / sfmin_of(zero));
+    vcopy(n, d, 1, work, 2);
+    vcopy(n - 1, e, 1, work +@ 1, 2);
+    lascl(2 * n - 1, work, 1, sigmx, scale);
+    for 0..2 * n - 1 : i { work[i] *= work[i]; }
+    work[2 * n - 1] = zero;
+    const i64 info = lasq2(n, work +@ -1);
+    if (info == 0) {
+        for 0..n : i { d[i] = sqrt(work[i]); }
+        lascl(n, d, 1, scale, sigmx);
+    } else if (info == 2) {
+        // LAPACK writes e(n) too; past the bidiagonal's n - 1, it is left alone here
+        for 0..n : i { d[i] = sqrt(work[2 * i]); }
+        for 0..n - 1 : i { e[i] = sqrt(work[2 * i + 1]); }
+        lascl(n, d, 1, scale, sigmx);
+        lascl(n - 1, e, 1, scale, sigmx);
+    }
+    return info;
+}
+
+export function bdsqr_work_size(i64 n) -> i64 { return maxv(i64(1), 4 * n); }
+
+// The SVD B = Q S P^T of an n x n bidiagonal (DBDSQR), d the diagonal, e the off-diagonal (upper,
+// or lower if `lower`). On exit d holds the singular values in decreasing order, VT is P^T VT, U
+// is U Q, C is Q^T C. Returns 0, or LAPACK's info > 0 (that many e left nonzero) when the
+// iteration limit stops it. work: 4 n.
+export function<T> bdsqr(bool lower, i64 n, T* d, T* e, SvdVecs<T> v, T* work) -> i64 {
+    if (n == 0) { return 0; }
+    // no vectors: dqds, and the QR iteration below only to finish what its iteration limit left
+    if (v.ncvt <= 0 && v.nru <= 0 && v.ncc <= 0) {
+        const i64 qd = lasq1(n, d, e, work);
+        if (qd != 2) { return qd; }
+    }
+    const T zero = T(0);
+    const T one = T(1);
+    if (n > 1) {
+        const i64 nm1 = n - 1;
+        const i64 nm12 = nm1 + nm1;
+        const i64 nm13 = nm12 + nm1;
+        const T eps = eps_of(zero);
+        const T unfl = sfmin_of(zero);
+        if (lower) {
+            lower_to_upper(n, d, e, work, nm1);
+            left_vecs(v, n, work, work +@ nm1);
+        }
+        // relative accuracy to tol (TOL > 0: DBDSQR's absolute-accuracy branches never run)
+        const T tol = maxv(T(10), minv(T(100), pow(eps, T(-0.125)))) * eps;
+        T smax = zero;
+        for 0..n : i { smax = maxv(smax, fabs(d[i])); }
+        for 0..n - 1 : i { smax = maxv(smax, fabs(e[i])); }
+        // sminoa: an estimate of the smallest singular value, for the threshold
+        T sminoa = fabs(d[0]);
+        if (sminoa != zero) {
+            T mu = sminoa;
+            for 1..n : i {
+                mu = fabs(d[i]) * (mu / (mu + fabs(e[i - 1])));
+                sminoa = minv(sminoa, mu);
+                if (sminoa == zero) { break; }
+            }
+        }
+        sminoa = sminoa / sqrt(T(n));
+        const T thresh = maxv(tol * sminoa, T(BD_MAXITR) * (T(n) * (T(n) * unfl)));
+        // the main loop, 1-based as the reference's: m the last row of the unconverged part,
+        // ll the first of the block being worked on
+        const i64 maxitdivn = BD_MAXITR * n;
+        i64 iterdivn = 0;
+        i64 iter = -1;
+        i64 oldll = -1;
+        i64 oldm = -1;
+        i64 idir = 0;
+        i64 m = n;
+        while (m > 1) {
+            if (iter >= n) {
+                iter -= n;
+                iterdivn += 1;
+                if (iterdivn >= maxitdivn) {
+                    i64 info = 0;
+                    for 0..n - 1 : i { if (e[i] != zero) { info += 1; } }
+                    return info;
+                }
+            }
+            // find the diagonal block to work on: e(ll) through e(m - 1) nonzero, e(ll - 1) zero
+            smax = fabs(d[m - 1]);
+            i64 ll = 0;
+            for 1..m : lll {
+                const i64 at = m - i64(lll);
+                const T abss = fabs(d[at - 1]);
+                const T abse = fabs(e[at - 1]);
+                if (abse <= thresh) {
+                    ll = at;
+                    break;
+                }
+                smax = maxv(smax, maxv(abss, abse));
+            }
+            if (ll > 0) {
+                e[ll - 1] = zero;
+                if (ll == m - 1) {
+                    // the bottom singular value converged
+                    m -= 1;
+                    continue;
+                }
+            }
+            ll += 1;
+            if (ll == m - 1) {
+                // a 2 x 2 block
+                T sigmn = zero;
+                T sigmx = zero;
+                T sinr = zero;
+                T cosr = zero;
+                T sinl = zero;
+                T cosl = zero;
+                lasv2(d[m - 2], e[m - 2], d[m - 1], &sigmn, &sigmx, &sinr, &cosr, &sinl, &cosl);
+                d[m - 2] = sigmx;
+                e[m - 2] = zero;
+                d[m - 1] = sigmn;
+                if (v.ncvt > 0) { vrot(v.ncvt, vec_of(v.vt, m - 2), v.vt.inc, vec_of(v.vt, m - 1), v.vt.inc, cosr, sinr); }
+                if (v.nru > 0) { vrot(v.nru, vec_of(v.u, m - 2), v.u.inc, vec_of(v.u, m - 1), v.u.inc, cosl, sinl); }
+                if (v.ncc > 0) { vrot(v.ncc, vec_of(v.c, m - 2), v.c.inc, vec_of(v.c, m - 1), v.c.inc, cosl, sinl); }
+                m -= 2;
+                continue;
+            }
+            // a new submatrix: chase from the larger end of the diagonal toward the smaller
+            if (ll > oldm || m < oldll) { idir = fabs(d[ll - 1]) >= fabs(d[m - 1]) ? 1 : 2; }
+            // the convergence tests, at the end the chase runs toward first
+            T smin = zero;
+            bool split = false;
+            if (idir == 1) {
+                if (fabs(e[m - 2]) <= tol * fabs(d[m - 1])) {
+                    e[m - 2] = zero;
+                    continue;
+                }
+                T mu = fabs(d[ll - 1]);
+                smin = mu;
+                for ll..m : lll {
+                    if (fabs(e[lll - 1]) <= tol * mu) {
+                        e[lll - 1] = zero;
+                        split = true;
+                        break;
+                    }
+                    mu = fabs(d[lll]) * (mu / (mu + fabs(e[lll - 1])));
+                    smin = minv(smin, mu);
+                }
+            } else {
+                if (fabs(e[ll - 1]) <= tol * fabs(d[ll - 1])) {
+                    e[ll - 1] = zero;
+                    continue;
+                }
+                T mu = fabs(d[m - 1]);
+                smin = mu;
+                for 0..m - ll : t {
+                    const i64 lll = m - 1 - i64(t);
+                    if (fabs(e[lll - 1]) <= tol * mu) {
+                        e[lll - 1] = zero;
+                        split = true;
+                        break;
+                    }
+                    mu = fabs(d[lll - 1]) * (mu / (mu + fabs(e[lll - 1])));
+                    smin = minv(smin, mu);
+                }
+            }
+            if (split) { continue; }
+            oldll = ll;
+            oldm = m;
+            // the shift: zero where shifting would ruin relative accuracy, else from the 2 x 2
+            // at the end the chase runs toward
+            T shift = zero;
+            if (T(n) * tol * (smin / smax) > maxv(eps, T(0.01) * tol)) {
+                T r = zero;
+                T sll = zero;
+                if (idir == 1) {
+                    sll = fabs(d[ll - 1]);
+                    las2(d[m - 2], e[m - 2], d[m - 1], &shift, &r);
+                } else {
+                    sll = fabs(d[m - 1]);
+                    las2(d[ll - 1], e[ll - 1], d[ll], &shift, &r);
+                }
+                if (sll > zero && (shift / sll) * (shift / sll) < eps) { shift = zero; }
+            }
+            iter += m - ll;
+            const i64 nv = m - ll + 1;
+            if (shift == zero) {
+                // the simplified (zero-shift) QR sweep, its rotations saved for the vectors
+                T cs = one;
+                T sn = zero;
+                T oldcs = one;
+                T oldsn = zero;
+                T r = zero;
+                if (idir == 1) {
+                    for ll..m : i {
+                        lartg(d[i - 1] * cs, e[i - 1], &cs, &sn, &r);
+                        if (i > ll) { e[i - 2] = oldsn * r; }
+                        lartg(oldcs * r, d[i] * sn, &oldcs, &oldsn, d +@ (i - 1));
+                        work[i - ll] = cs;
+                        work[i - ll + nm1] = sn;
+                        work[i - ll + nm12] = oldcs;
+                        work[i - ll + nm13] = oldsn;
+                    }
+                    const T h = d[m - 1] * cs;
+                    d[m - 1] = h * oldcs;
+                    e[m - 2] = h * oldsn;
+                    sweep_vecs(v, ll - 1, nv, work, work +@ nm1, work +@ nm12, work +@ nm13, true);
+                    if (fabs(e[m - 2]) <= thresh) { e[m - 2] = zero; }
+                } else {
+                    for 0..m - ll : t {
+                        const i64 i = m - i64(t);
+                        lartg(d[i - 1] * cs, e[i - 2], &cs, &sn, &r);
+                        if (i < m) { e[i - 1] = oldsn * r; }
+                        lartg(oldcs * r, d[i - 2] * sn, &oldcs, &oldsn, d +@ (i - 1));
+                        work[i - ll - 1] = cs;
+                        work[i - ll - 1 + nm1] = -sn;
+                        work[i - ll - 1 + nm12] = oldcs;
+                        work[i - ll - 1 + nm13] = -oldsn;
+                    }
+                    const T h = d[ll - 1] * cs;
+                    d[ll - 1] = h * oldcs;
+                    e[ll - 1] = h * oldsn;
+                    sweep_vecs(v, ll - 1, nv, work +@ nm12, work +@ nm13, work, work +@ nm1, false);
+                    if (fabs(e[ll - 1]) <= thresh) { e[ll - 1] = zero; }
+                }
+            } else {
+                // the shifted QR sweep
+                T cosr = zero;
+                T sinr = zero;
+                T cosl = zero;
+                T sinl = zero;
+                T r = zero;
+                if (idir == 1) {
+                    T f = (fabs(d[ll - 1]) - shift) * (signed_like(one, d[ll - 1]) + shift / d[ll - 1]);
+                    T g = e[ll - 1];
+                    for ll..m : i {
+                        lartg(f, g, &cosr, &sinr, &r);
+                        if (i > ll) { e[i - 2] = r; }
+                        f = cosr * d[i - 1] + sinr * e[i - 1];
+                        e[i - 1] = cosr * e[i - 1] - sinr * d[i - 1];
+                        g = sinr * d[i];
+                        d[i] = cosr * d[i];
+                        lartg(f, g, &cosl, &sinl, &r);
+                        d[i - 1] = r;
+                        f = cosl * e[i - 1] + sinl * d[i];
+                        d[i] = cosl * d[i] - sinl * e[i - 1];
+                        if (i < m - 1) {
+                            g = sinl * e[i];
+                            e[i] = cosl * e[i];
+                        }
+                        work[i - ll] = cosr;
+                        work[i - ll + nm1] = sinr;
+                        work[i - ll + nm12] = cosl;
+                        work[i - ll + nm13] = sinl;
+                    }
+                    e[m - 2] = f;
+                    sweep_vecs(v, ll - 1, nv, work, work +@ nm1, work +@ nm12, work +@ nm13, true);
+                    if (fabs(e[m - 2]) <= thresh) { e[m - 2] = zero; }
+                } else {
+                    T f = (fabs(d[m - 1]) - shift) * (signed_like(one, d[m - 1]) + shift / d[m - 1]);
+                    T g = e[m - 2];
+                    for 0..m - ll : t {
+                        const i64 i = m - i64(t);
+                        lartg(f, g, &cosr, &sinr, &r);
+                        if (i < m) { e[i - 1] = r; }
+                        f = cosr * d[i - 1] + sinr * e[i - 2];
+                        e[i - 2] = cosr * e[i - 2] - sinr * d[i - 1];
+                        g = sinr * d[i - 2];
+                        d[i - 2] = cosr * d[i - 2];
+                        lartg(f, g, &cosl, &sinl, &r);
+                        d[i - 1] = r;
+                        f = cosl * e[i - 2] + sinl * d[i - 2];
+                        d[i - 2] = cosl * d[i - 2] - sinl * e[i - 2];
+                        if (i > ll + 1) {
+                            g = sinl * e[i - 3];
+                            e[i - 3] = cosl * e[i - 3];
+                        }
+                        work[i - ll - 1] = cosr;
+                        work[i - ll - 1 + nm1] = -sinr;
+                        work[i - ll - 1 + nm12] = cosl;
+                        work[i - ll - 1 + nm13] = -sinl;
+                    }
+                    e[ll - 1] = f;
+                    if (fabs(e[ll - 1]) <= thresh) { e[ll - 1] = zero; }
+                    sweep_vecs(v, ll - 1, nv, work +@ nm12, work +@ nm13, work, work +@ nm1, false);
+                }
+            }
+        }
+    }
+    // all converged: make the singular values positive (no -0), flipping VT's rows to match
+    for 0..n : i {
+        if (d[i] == zero) { d[i] = zero; }
+        if (d[i] < zero) {
+            d[i] = -d[i];
+            if (v.ncvt > 0) { vscal(v.ncvt, -one, vec_of(v.vt, i), v.vt.inc); }
+        }
+    }
+    // decreasing order: a selection sort, one transposition per singular vector
+    for 1..n : i {
+        i64 isub = 1;
+        T smin = d[0];
+        for 2..n + 2 - i64(i) : j {
+            if (d[j - 1] <= smin) {
+                isub = j;
+                smin = d[j - 1];
+            }
+        }
+        const i64 last = n + 1 - i64(i);
+        if (isub != last) {
+            d[isub - 1] = d[last - 1];
+            d[last - 1] = smin;
+            swap_vecs(v, isub - 1, last - 1);
+        }
+    }
+    return 0;
+}
+
+// Exchange singular vectors a and b (VT's rows, U's columns, C's rows).
+function<T> swap_vecs(SvdVecs<T> v, i64 a, i64 b) -> void {
+    if (v.ncvt > 0) { vswap(v.ncvt, vec_of(v.vt, a), v.vt.inc, vec_of(v.vt, b), v.vt.inc); }
+    if (v.nru > 0) { vswap(v.nru, vec_of(v.u, a), v.u.inc, vec_of(v.u, b), v.u.inc); }
+    if (v.ncc > 0) { vswap(v.ncc, vec_of(v.c, a), v.c.inc, vec_of(v.c, b), v.c.inc); }
+}
+
+// The SVD of an upper or lower bidiagonal that is square (sqre 0) or has one extra column (upper,
+// n x (n + 1)) or row (lower, (n + 1) x n) (DLASDQ, divide and conquer's leaves): reduced to n x n
+// upper by rotations into the vectors, then bdsqr, then sorted as DLASDQ sorts. e: n - 1 + sqre.
+// VT has n + sqre rows, U and C n + sqre columns / rows. work: 4 n.
+export function<T> lasdq(bool lower, i64 sqre, i64 n, T* d, T* e, SvdVecs<T> v, T* work) -> i64 {
+    if (n == 0) { return 0; }
+    const bool rotate = v.ncvt > 0 || v.nru > 0 || v.ncc > 0;
+    const i64 np1 = n + 1;
+    bool low = lower;
+    i64 sqre1 = sqre;
+    T cs = T(0);
+    T sn = T(0);
+    T r = T(0);
+    if (!low && sqre1 == 1) {
+        // n x (n + 1) upper: rotations on the right make it lower and square
+        lower_to_upper(n, d, e, work, n);
+        lartg(d[n - 1], e[n - 1], &cs, &sn, &r);
+        d[n - 1] = r;
+        e[n - 1] = T(0);
+        work[n - 1] = cs;
+        work[n + n - 1] = sn;
+        low = true;
+        sqre1 = 0;
+        if (v.ncvt > 0) { lasr(v.vt, v.ncvt, 0, np1, work, work +@ n, true); }
+    }
+    if (low) {
+        // lower: rotations on the left make it upper
+        lower_to_upper(n, d, e, work, n);
+        if (sqre1 == 1) {
+            lartg(d[n - 1], e[n - 1], &cs, &sn, &r);
+            d[n - 1] = r;
+            work[n - 1] = cs;
+            work[n + n - 1] = sn;
+        }
+        if (rotate) { left_vecs(v, sqre1 == 0 ? n : np1, work, work +@ n); }
+    }
+    const i64 info = bdsqr(false, n, d, e, v, work);
+    // DLASDQ's sort: the smallest of d[i ..) to i, one transposition per singular vector
+    for 0..n : i {
+        i64 isub = i;
+        T smin = d[i];
+        for i + 1..n : j {
+            if (d[j] < smin) {
+                isub = j;
+                smin = d[j];
+            }
+        }
+        if (isub != i) {
+            d[isub] = d[i];
+            d[i] = smin;
+            swap_vecs(v, isub, i);
+        }
+    }
+    return info;
+}
+
+// ---- divide and conquer (DBDSDC, COMPQ = 'N' / 'I') ------------------------------------
+//
+// A port of LAPACK 3.12's DBDSDC call tree for the two forms ?gesdd asks for: DLASDT, DLAMRG,
+// DLASD0 - DLASD5, DLAED6. DLASDA and DLASD6 - DLASD8 serve only the compact form (COMPQ = 'P')
+// and are not ported. Indices are 0-based throughout -- positions, node numbers and the IDXQ /
+// IDXC / IDXP permutations alike -- and every matrix is column-major with its leading
+// dimension, as the Fortran's are; the Layout entry maps a row-major call onto this.
+
+// DLASDT: the subproblem tree of an n-long bidiagonal, leaves at most msub. Node k's centre is
+// inode[k] (a position), with ndiml[k] / ndimr[k] rows left / right of it; node 0 is the root and
+// node k's children are 2k + 1 and 2k + 2. Returns the node count, *lvl the level count.
+function lasdt(i64 n, i64 msub, i64* inode, i64* ndiml, i64* ndimr, i64* lvl) -> i64 {
+    const i64 maxn = maxv(i64(1), n);
+    *lvl = i64(log(double(maxn) / double(msub + 1)) / log(2.0)) + 1;
+    const i64 half = n / 2;
+    inode[0] = half;
+    ndiml[0] = half;
+    ndimr[0] = n - half - 1;
+    i64 il = -1;
+    i64 ir = 0;
+    i64 llst = 1;
+    for 1..*lvl : level {
+        for 0..llst : j {
+            il += 2;
+            ir += 2;
+            const i64 ncrnt = llst + j - 1;
+            ndiml[il] = ndiml[ncrnt] / 2;
+            ndimr[il] = ndiml[ncrnt] - ndiml[il] - 1;
+            inode[il] = inode[ncrnt] - ndimr[il] - 1;
+            ndiml[ir] = ndimr[ncrnt] / 2;
+            ndimr[ir] = ndimr[ncrnt] - ndiml[ir] - 1;
+            inode[ir] = inode[ncrnt] + ndiml[ir] + 1;
+        }
+        llst *= 2;
+    }
+    return llst * 2 - 1;
+}
+
+// DLAMRG: the permutation `index` merging a[0 .. n1) and a[n1 .. n1 + n2), each sorted ascending
+// (dtrd 1) or descending (dtrd -1), into one ascending order. index holds positions in a.
+function<T> lamrg(i64 n1, i64 n2, const T* a, i64 dtrd1, i64 dtrd2, i64* index) -> void {
+    i64 n1sv = n1;
+    i64 n2sv = n2;
+    i64 ind1 = dtrd1 > 0 ? 0 : n1 - 1;
+    i64 ind2 = dtrd2 > 0 ? n1 : n1 + n2 - 1;
+    i64 i = 0;
+    while (n1sv > 0 && n2sv > 0) {
+        if (a[ind1] <= a[ind2]) {
+            index[i] = ind1;
+            ind1 += dtrd1;
+            --n1sv;
+        } else {
+            index[i] = ind2;
+            ind2 += dtrd2;
+            --n2sv;
+        }
+        ++i;
+    }
+    if (n1sv == 0) {
+        for 0..n2sv : t {
+            index[i] = ind2;
+            ++i;
+            ind2 += dtrd2;
+        }
+    } else {
+        for 0..n1sv : t {
+            index[i] = ind1;
+            ++i;
+            ind1 += dtrd1;
+        }
+    }
+}
+
+// DLASD5: the i-th (0 or 1) square root of the 2 x 2 secular equation's eigenvalue of
+// diag(d)^2 + rho z z^T, d[0] < d[1]. delta[j] = d[j] - sigma, work[j] = d[j] + sigma.
+function<T> lasd5(i64 i, const T* d, const T* z, T* delta, T rho, T* dsigma, T* work) -> void {
+    const T zero = T(0);
+    const T one = T(1);
+    const T two = T(2);
+    const T three = T(3);
+    const T four = T(4);
+    const T del = d[1] - d[0];
+    const T delsq = del * (d[1] + d[0]);
+    T b = zero;
+    T c = zero;
+    T tau = zero;
+    if (i == 0) {
+        const T w = one + four * rho * (z[1] * z[1] / (d[0] + three * d[1]) - z[0] * z[0] / (three * d[0] + d[1])) / del;
+        if (w > zero) {
+            b = delsq + rho * (z[0] * z[0] + z[1] * z[1]);
+            c = rho * z[0] * z[0] * delsq;
+            tau = two * c / (b + sqrt(fabs(b * b - four * c)));
+            tau /= d[0] + sqrt(d[0] * d[0] + tau);
+            *dsigma = d[0] + tau;
+            delta[0] = -tau;
+            delta[1] = del - tau;
+            work[0] = two * d[0] + tau;
+            work[1] = (d[0] + tau) + d[1];
+        } else {
+            b = -delsq + rho * (z[0] * z[0] + z[1] * z[1]);
+            c = rho * z[1] * z[1] * delsq;
+            if (b > zero) {
+                tau = -two * c / (b + sqrt(b * b + four * c));
+            } else {
+                tau = (b - sqrt(b * b + four * c)) / two;
+            }
+            tau /= d[1] + sqrt(fabs(d[1] * d[1] + tau));
+            *dsigma = d[1] + tau;
+            delta[0] = -(del + tau);
+            delta[1] = -tau;
+            work[0] = d[0] + tau + d[1];
+            work[1] = two * d[1] + tau;
+        }
+    } else {
+        b = -delsq + rho * (z[0] * z[0] + z[1] * z[1]);
+        c = rho * z[1] * z[1] * delsq;
+        if (b > zero) {
+            tau = (b + sqrt(b * b + four * c)) / two;
+        } else {
+            tau = two * c / (-b + sqrt(b * b + four * c));
+        }
+        tau /= d[1] + sqrt(d[1] * d[1] + tau);
+        *dsigma = d[1] + tau;
+        delta[0] = -(del + tau);
+        delta[1] = -tau;
+        work[0] = d[0] + tau + d[1];
+        work[1] = two * d[1] + tau;
+    }
+}
+
+// The quadratic root DLASD4 and DLAED6 both take: (a - sqrt(|a^2 - 4bc|)) / 2c for a <= 0, else
+// 2b / (a + sqrt(|a^2 - 4bc|)) -- the two forms of one root, each free of cancellation on its side.
+function<T> quad_root(T a, T b, T c) -> T {
+    if (a <= T(0)) { return (a - sqrt(fabs(a * a - T(4) * b * c))) / (T(2) * c); }
+    return T(2) * b / (a + sqrt(fabs(a * a - T(4) * b * c)));
+}
+
+// DLAED6: the root tau, in the interval the poles d[0 .. 3) bound on `orgati`'s side, of
+// rho + sum z[j] / (d[j] - x) with f(0) = finit, by Gragg-Thornton-Warner's cubic iteration.
+// kniter 2 starts from the two-pole guess. Returns 0, or 1 when MAXIT = 40 steps did not converge.
+function<T> laed6(i64 kniter, bool orgati, T rho, const T* d, const T* z, T finit, T* tauout) -> i64 {
+    const T zero = T(0);
+    const T one = T(1);
+    const T two = T(2);
+    const T four = T(4);
+    const T eight = T(8);
+    i64 info = 0;
+    T lbd = orgati ? d[1] : d[0];
+    T ubd = orgati ? d[2] : d[1];
+    if (finit < zero) { lbd = zero; } else { ubd = zero; }
+    T tau = zero;
+    if (kniter == 2) {
+        T a = zero;
+        T b = zero;
+        T c = zero;
+        if (orgati) {
+            const T temp = (d[2] - d[1]) / two;
+            c = rho + z[0] / ((d[0] - d[1]) - temp);
+            a = c * (d[1] + d[2]) + z[1] + z[2];
+            b = c * d[1] * d[2] + z[1] * d[2] + z[2] * d[1];
+        } else {
+            const T temp = (d[0] - d[1]) / two;
+            c = rho + z[2] / ((d[2] - d[1]) - temp);
+            a = c * (d[0] + d[1]) + z[0] + z[1];
+            b = c * d[0] * d[1] + z[0] * d[1] + z[1] * d[0];
+        }
+        const T temp = maxv(fabs(a), maxv(fabs(b), fabs(c)));
+        a /= temp;
+        b /= temp;
+        c /= temp;
+        tau = c == zero ? b / a : quad_root(a, b, c);
+        if (tau < lbd || tau > ubd) { tau = (lbd + ubd) / two; }
+        if (d[0] == tau || d[1] == tau || d[2] == tau) {
+            tau = zero;
+        } else {
+            const T temp2 = finit + tau * z[0] / (d[0] * (d[0] - tau)) + tau * z[1] / (d[1] * (d[1] - tau)) +
+                            tau * z[2] / (d[2] * (d[2] - tau));
+            if (temp2 <= zero) { lbd = tau; } else { ubd = tau; }
+            if (fabs(finit) <= fabs(temp2)) { tau = zero; }
+        }
+    }
+    // Scaling against overflow in 1 / temp^3: by the power of two nearest SAFMIN^(-1/3), or its
+    // square. Powers of two, so exact in either precision.
+    const T eps = eps_of(zero);
+    const T small1 = T(pow(2.0, double(i64(log(double(sfmin_of(zero))) / log(2.0) / 3.0))));
+    const T sminv1 = one / small1;
+    const T small2 = small1 * small1;
+    const T sminv2 = sminv1 * sminv1;
+    const T near = orgati ? minv(fabs(d[1] - tau), fabs(d[2] - tau)) : minv(fabs(d[0] - tau), fabs(d[1] - tau));
+    bool scale = false;
+    T sclfac = one;
+    T sclinv = one;
+    T<3> dscale;
+    T<3> zscale;
+    if (near <= small1) {
+        scale = true;
+        sclfac = near <= small2 ? sminv2 : sminv1;
+        sclinv = near <= small2 ? small2 : small1;
+        for 0..3 : i {
+            dscale[i] = d[i] * sclfac;
+            zscale[i] = z[i] * sclfac;
+        }
+        tau *= sclfac;
+        lbd *= sclfac;
+        ubd *= sclfac;
+    } else {
+        for 0..3 : i {
+            dscale[i] = d[i];
+            zscale[i] = z[i];
+        }
+    }
+    T fc = zero;
+    T df = zero;
+    T ddf = zero;
+    for 0..3 : i {
+        const T temp = one / (dscale[i] - tau);
+        const T temp1 = zscale[i] * temp;
+        const T temp2 = temp1 * temp;
+        const T temp3 = temp2 * temp;
+        fc += temp1 / dscale[i];
+        df += temp2;
+        ddf += temp3;
+    }
+    T f = finit + tau * fc;
+    bool done = fabs(f) <= zero;
+    if (!done) {
+        if (f <= zero) { lbd = tau; } else { ubd = tau; }
+        // Iterations rise monotonically when finit < 0 and fall when finit > 0.
+        info = 1;
+        for 2..41 : niter {
+            const T temp1 = orgati ? dscale[1] - tau : dscale[0] - tau;
+            const T temp2 = orgati ? dscale[2] - tau : dscale[1] - tau;
+            T a = (temp1 + temp2) * f - temp1 * temp2 * df;
+            T b = temp1 * temp2 * f;
+            T c = f - (temp1 + temp2) * df + temp1 * temp2 * ddf;
+            const T temp = maxv(fabs(a), maxv(fabs(b), fabs(c)));
+            a /= temp;
+            b /= temp;
+            c /= temp;
+            T eta = c == zero ? b / a : quad_root(a, b, c);
+            if (f * eta >= zero) { eta = -f / df; }
+            tau += eta;
+            if (tau < lbd || tau > ubd) { tau = (lbd + ubd) / two; }
+            fc = zero;
+            T erretm = zero;
+            df = zero;
+            ddf = zero;
+            bool pole = false;
+            for 0..3 : i {
+                if (dscale[i] - tau != zero) {
+                    const T t = one / (dscale[i] - tau);
+                    const T t1 = zscale[i] * t;
+                    const T t2 = t1 * t;
+                    const T t3 = t2 * t;
+                    const T t4 = t1 / dscale[i];
+                    fc += t4;
+                    erretm += fabs(t4);
+                    df += t2;
+                    ddf += t3;
+                } else {
+                    pole = true;
+                    break;
+                }
+            }
+            if (pole) {
+                info = 0;
+                break;
+            }
+            f = finit + tau * fc;
+            erretm = eight * (fabs(finit) + fabs(tau) * erretm) + fabs(tau) * df;
+            if (fabs(f) <= four * eps * erretm || (ubd - lbd) <= four * eps * fabs(tau)) {
+                info = 0;
+                break;
+            }
+            if (f <= zero) { lbd = tau; } else { ubd = tau; }
+        }
+    }
+    if (scale) { tau = tau * sclinv; }
+    *tauout = tau;
+    return info;
+}
+
+// The sums DLASD4 re-evaluates after every step: psi over the poles below position `below`
+// (exclusive, ascending) and phi over those from n - 1 down to `above` (inclusive), with their
+// derivatives and the running error bound (erretm, LAPACK's ERRETM before its final terms).
+struct<T> SecularSums {
+    T psi;
+    T dpsi;
+    T phi;
+    T dphi;
+    T erretm;
+}
+function<T> secular_sums(i64 n, i64 below, i64 above, const T* z, const T* delta, const T* work) -> SecularSums<T> {
+    SecularSums<T> s;
+    s.psi = T(0);
+    s.dpsi = T(0);
+    s.phi = T(0);
+    s.dphi = T(0);
+    s.erretm = T(0);
+    for 0..below : j {
+        const T temp = z[j] / (work[j] * delta[j]);
+        s.psi += z[j] * temp;
+        s.dpsi += temp * temp;
+        s.erretm += s.psi;
+    }
+    s.erretm = fabs(s.erretm);
+    i64 j = n - 1;
+    while (j >= above) {
+        const T temp = z[j] / (work[j] * delta[j]);
+        s.phi += z[j] * temp;
+        s.dphi += temp * temp;
+        s.erretm += s.phi;
+        --j;
+    }
+    return s;
+}
+
+// DLASD4's two-pole step for i < n - 1 (its block repeated four times in the Fortran): the
+// rational approximation through poles i and i + 1. `swtch` selects the form whose derivative
+// split follows the side the iterate approaches from.
+function<T> two_pole_eta(bool orgati, bool swtch, i64 i, const T* z, const T* delta, const T* work, T w, T dw,
+                         T delsq, T* dpsi, T* dphi, i64 ii) -> T {
+    const i64 ip1 = i + 1;
+    const T dtipsq = work[ip1] * delta[ip1];
+    const T dtisq = work[i] * delta[i];
+    T c = T(0);
+    if (!swtch) {
+        if (orgati) {
+            c = w - dtipsq * dw + delsq * ((z[i] / dtisq) * (z[i] / dtisq));
+        } else {
+            c = w - dtisq * dw - delsq * ((z[ip1] / dtipsq) * (z[ip1] / dtipsq));
+        }
+    } else {
+        const T temp = z[ii] / (work[ii] * delta[ii]);
+        if (orgati) { *dpsi += temp * temp; } else { *dphi += temp * temp; }
+        c = w - dtisq * *dpsi - dtipsq * *dphi;
+    }
+    T a = (dtipsq + dtisq) * w - dtipsq * dtisq * dw;
+    const T b = dtipsq * dtisq * w;
+    if (c == T(0)) {
+        if (a == T(0)) {
+            if (!swtch) {
+                a = orgati ? z[i] * z[i] + dtipsq * dtipsq * (*dpsi + *dphi) : z[ip1] * z[ip1] + dtisq * dtisq * (*dpsi + *dphi);
+            } else {
+                a = dtisq * dtisq * *dpsi + dtipsq * dtipsq * *dphi;
+            }
+        }
+        return b / a;
+    }
+    return quad_root(a, b, c);
+}
+
+// DLASD4: the i-th (0-based) root sigma of the secular equation of the n x n problem
+// diag(d)^2 + rho z z^T, d ascending, ||z|| = 1: 1 + rho sum z_j^2 / ((d_j - sigma)(d_j + sigma))
+// = 0, with delta[j] = d[j] - sigma and work[j] = d[j] + sigma, the forms the singular vectors are
+// computed from without cancellation. Returns 0, or 1 when MAXIT = 400 steps did not converge.
+function<T> lasd4(i64 n, i64 i, const T* d, const T* z, T* delta, T rho, T* sigmaout, T* work) -> i64 {
+    const T zero = T(0);
+    const T one = T(1);
+    const T two = T(2);
+    const T three = T(3);
+    const T four = T(4);
+    const T eight = T(8);
+    const T ten = T(10);
+    const i64 maxit = 400;
+    if (n == 1) {
+        *sigmaout = sqrt(d[0] * d[0] + rho * z[0] * z[0]);
+        delta[0] = one;
+        work[0] = one;
+        return 0;
+    }
+    if (n == 2) {
+        lasd5(i, d, z, delta, rho, sigmaout, work);
+        return 0;
+    }
+    const T eps = eps_of(zero);
+    const T rhoinv = one / rho;
+    T tau2 = zero;
+    T sigma = zero;
+    if (i == n - 1) {
+        // the last root, beyond d[n - 1]
+        const i64 ii = n - 2;
+        const i64 nl = n - 1;
+        T temp = rho / two;
+        T temp1 = temp / (d[nl] + sqrt(d[nl] * d[nl] + temp));
+        for 0..n : j {
+            work[j] = d[j] + d[nl] + temp1;
+            delta[j] = (d[j] - d[nl]) - temp1;
+        }
+        T psi = zero;
+        for 0..n - 2 : j { psi += z[j] * z[j] / (delta[j] * work[j]); }
+        T c = rhoinv + psi;
+        T w = c + z[ii] * z[ii] / (delta[ii] * work[ii]) + z[nl] * z[nl] / (delta[nl] * work[nl]);
+        T tau = zero;
+        const T delsq = (d[nl] - d[ii]) * (d[nl] + d[ii]);
+        if (w <= zero) {
+            temp1 = sqrt(d[nl] * d[nl] + rho);
+            temp = z[ii] * z[ii] / ((d[ii] + temp1) * (d[nl] - d[ii] + rho / (d[nl] + temp1))) + z[nl] * z[nl] / rho;
+            if (c <= temp) {
+                tau = rho;
+            } else {
+                const T a = -c * delsq + z[ii] * z[ii] + z[nl] * z[nl];
+                const T b = z[nl] * z[nl] * delsq;
+                tau2 = a < zero ? two * b / (sqrt(a * a + four * b * c) - a) : (a + sqrt(a * a + four * b * c)) / (two * c);
+                tau = tau2 / (d[nl] + sqrt(d[nl] * d[nl] + tau2));
+            }
+        } else {
+            const T a = -c * delsq + z[ii] * z[ii] + z[nl] * z[nl];
+            const T b = z[nl] * z[nl] * delsq;
+            tau2 = a < zero ? two * b / (sqrt(a * a + four * b * c) - a) : (a + sqrt(a * a + four * b * c)) / (two * c);
+            tau = tau2 / (d[nl] + sqrt(d[nl] * d[nl] + tau2));
+        }
+        sigma = d[nl] + tau;
+        for 0..n : j {
+            delta[j] = (d[j] - d[nl]) - tau;
+            work[j] = d[j] + d[nl] + tau;
+        }
+        // psi over 0 .. n - 2, phi the last pole alone
+        SecularSums<T> s = secular_sums(n, n - 1, n, z, delta, work);
+        temp = z[nl] / (delta[nl] * work[nl]);
+        T phi = z[nl] * temp;
+        T dphi = temp * temp;
+        T erretm = eight * (-phi - s.psi) + s.erretm - phi + rhoinv;
+        w = rhoinv + phi + s.psi;
+        if (fabs(w) <= eps * erretm) {
+            *sigmaout = sigma;
+            return 0;
+        }
+        bool first = true;
+        for 2..maxit + 1 : niter {
+            // tested before each step, as DLASD4's loop does: the 400th step is taken untested
+            if (!first && fabs(w) <= eps * erretm) {
+                *sigmaout = sigma;
+                return 0;
+            }
+            const T dtnsq1 = work[ii] * delta[ii];
+            const T dtnsq = work[nl] * delta[nl];
+            c = w - dtnsq1 * s.dpsi - dtnsq * dphi;
+            const T a = (dtnsq + dtnsq1) * w - dtnsq * dtnsq1 * (s.dpsi + dphi);
+            const T b = dtnsq * dtnsq1 * w;
+            T eta = zero;
+            if (first) {
+                // DLASD4's first step: |c|, and rho - sigma^2 when c vanishes
+                if (c < zero) { c = fabs(c); }
+                if (c == zero) {
+                    eta = rho - sigma * sigma;
+                } else if (a >= zero) {
+                    eta = (a + sqrt(fabs(a * a - four * b * c))) / (two * c);
+                } else {
+                    eta = two * b / (a - sqrt(fabs(a * a - four * b * c)));
+                }
+            } else if (a >= zero) {
+                eta = (a + sqrt(fabs(a * a - four * b * c))) / (two * c);
+            } else {
+                eta = two * b / (a - sqrt(fabs(a * a - four * b * c)));
+            }
+            // eta * w > 0 can only come of roundoff: then one Newton step, which keeps eta * w < 0
+            if (w * eta > zero) { eta = -w / (s.dpsi + dphi); }
+            temp = eta - dtnsq;
+            if (first) {
+                if (temp > rho) { eta = rho + dtnsq; }
+            } else if (temp <= zero) {
+                eta /= two;
+            }
+            first = false;
+            eta /= sigma + sqrt(eta + sigma * sigma);
+            tau += eta;
+            sigma += eta;
+            for 0..n : j {
+                delta[j] -= eta;
+                work[j] += eta;
+            }
+            s = secular_sums(n, n - 1, n, z, delta, work);
+            tau2 = work[nl] * delta[nl];
+            temp = z[nl] / tau2;
+            phi = z[nl] * temp;
+            dphi = temp * temp;
+            erretm = eight * (-phi - s.psi) + s.erretm - phi + rhoinv;
+            w = rhoinv + phi + s.psi;
+        }
+        *sigmaout = sigma;
+        return 1;
+    }
+    // i < n - 1: the root between d[i] and d[i + 1]
+    const i64 ip1 = i + 1;
+    const T delsq = (d[ip1] - d[i]) * (d[ip1] + d[i]);
+    const T delsq2 = delsq / two;
+    const T sq2 = sqrt((d[i] * d[i] + d[ip1] * d[ip1]) / two);
+    T temp = delsq2 / (d[i] + sq2);
+    for 0..n : j {
+        work[j] = d[j] + d[i] + temp;
+        delta[j] = (d[j] - d[i]) - temp;
+    }
+    T psi = zero;
+    for 0..i : j { psi += z[j] * z[j] / (work[j] * delta[j]); }
+    T phi = zero;
+    i64 jd = n - 1;
+    while (jd >= i + 2) {
+        phi += z[jd] * z[jd] / (work[jd] * delta[jd]);
+        --jd;
+    }
+    T c = rhoinv + psi + phi;
+    T w = c + z[i] * z[i] / (work[i] * delta[i]) + z[ip1] * z[ip1] / (work[ip1] * delta[ip1]);
+    bool geomavg = false;
+    bool orgati = false;
+    i64 ii = 0;
+    T sglb = zero;
+    T sgub = zero;
+    T tau = zero;
+    if (w > zero) {
+        // d[i]^2 < sigma^2 < (d[i]^2 + d[i + 1]^2) / 2: origin d[i]
+        orgati = true;
+        ii = i;
+        sglb = zero;
+        sgub = delsq2 / (d[i] + sq2);
+        const T a = c * delsq + z[i] * z[i] + z[ip1] * z[ip1];
+        const T b = z[i] * z[i] * delsq;
+        if (a > zero) {
+            tau2 = two * b / (a + sqrt(fabs(a * a - four * b * c)));
+        } else {
+            tau2 = (a - sqrt(fabs(a * a - four * b * c))) / (two * c);
+        }
+        tau = tau2 / (d[i] + sqrt(d[i] * d[i] + tau2));
+        temp = sqrt(eps);
+        if (d[i] <= temp * d[ip1] && fabs(z[i]) <= temp && d[i] > zero) {
+            tau = minv(ten * d[i], sgub);
+            geomavg = true;
+        }
+    } else {
+        // (d[i]^2 + d[i + 1]^2) / 2 <= sigma^2 < d[i + 1]^2: origin d[i + 1]
+        orgati = false;
+        ii = ip1;
+        sglb = -delsq2 / (d[ii] + sq2);
+        sgub = zero;
+        const T a = c * delsq - z[i] * z[i] - z[ip1] * z[ip1];
+        const T b = z[ip1] * z[ip1] * delsq;
+        if (a < zero) {
+            tau2 = two * b / (a - sqrt(fabs(a * a + four * b * c)));
+        } else {
+            tau2 = -(a + sqrt(fabs(a * a + four * b * c))) / (two * c);
+        }
+        tau = tau2 / (d[ip1] + sqrt(fabs(d[ip1] * d[ip1] + tau2)));
+    }
+    sigma = d[ii] + tau;
+    for 0..n : j {
+        work[j] = d[j] + d[ii] + tau;
+        delta[j] = (d[j] - d[ii]) - tau;
+    }
+    const i64 iim1 = ii - 1;
+    const i64 iip1 = ii + 1;
+    SecularSums<T> s = secular_sums(n, ii, ii + 1, z, delta, work);
+    w = rhoinv + s.phi + s.psi;
+    // w is the secular function with its ii-th term left out
+    bool swtch3 = orgati ? w < zero : w > zero;
+    if (ii == 0 || ii == n - 1) { swtch3 = false; }
+    temp = z[ii] / (work[ii] * delta[ii]);
+    T dw = s.dpsi + s.dphi + temp * temp;
+    temp = z[ii] * temp;
+    w += temp;
+    T erretm = eight * (s.phi - s.psi) + s.erretm + two * rhoinv + three * fabs(temp);
+    if (fabs(w) <= eps * erretm) {
+        *sigmaout = sigma;
+        return 0;
+    }
+    T dpsi = s.dpsi;
+    T dphi = s.dphi;
+    T<3> zz;
+    T<3> poles;   // DLASD4's DD (`dd` is a type: math imports the dd module)
+    bool swtch = false;
+    T prew = zero;
+    for 2..maxit + 1 : niter {
+        if (niter > 2 && fabs(w) <= eps * erretm) {
+            *sigmaout = sigma;
+            return 0;
+        }
+        if (w <= zero) { sglb = maxv(sglb, tau); } else { sgub = minv(sgub, tau); }
+        T eta = zero;
+        if (!swtch3) {
+            eta = two_pole_eta(orgati, swtch, i, z, delta, work, w, dw, delsq, &dpsi, &dphi, ii);
+        } else {
+            // interpolation through the three most relevant poles
+            const T dtiim = work[iim1] * delta[iim1];
+            const T dtiip = work[iip1] * delta[iip1];
+            temp = rhoinv + s.psi + s.phi;
+            if (swtch) {
+                c = temp - dtiim * dpsi - dtiip * dphi;
+                zz[0] = dtiim * dtiim * dpsi;
+                zz[2] = dtiip * dtiip * dphi;
+            } else if (orgati) {
+                T temp1 = z[iim1] / dtiim;
+                temp1 *= temp1;
+                const T temp2 = (d[iim1] - d[iip1]) * (d[iim1] + d[iip1]) * temp1;
+                c = temp - dtiip * (dpsi + dphi) - temp2;
+                zz[0] = z[iim1] * z[iim1];
+                zz[2] = dpsi < temp1 ? dtiip * dtiip * dphi : dtiip * dtiip * ((dpsi - temp1) + dphi);
+            } else {
+                T temp1 = z[iip1] / dtiip;
+                temp1 *= temp1;
+                const T temp2 = (d[iip1] - d[iim1]) * (d[iim1] + d[iip1]) * temp1;
+                c = temp - dtiim * (dpsi + dphi) - temp2;
+                zz[0] = dphi < temp1 ? dtiim * dtiim * dpsi : dtiim * dtiim * (dpsi + (dphi - temp1));
+                zz[2] = z[iip1] * z[iip1];
+            }
+            if (niter == 2) { zz[1] = z[ii] * z[ii]; }
+            poles[0] = dtiim;
+            poles[1] = delta[ii] * work[ii];
+            poles[2] = dtiip;
+            if (laed6(niter, orgati, c, &poles[0], &zz[0], w, &eta) != 0) {
+                // DLAED6 failed: back to two-pole interpolation
+                swtch3 = false;
+                eta = two_pole_eta(orgati, swtch, i, z, delta, work, w, dw, delsq, &dpsi, &dphi, ii);
+            }
+        }
+        // eta * w >= 0 can only come of roundoff: then one Newton step, which keeps eta * w < 0
+        if (w * eta >= zero) { eta = -w / dw; }
+        eta /= sigma + sqrt(sigma * sigma + eta);
+        temp = tau + eta;
+        if (temp > sgub || temp < sglb) {
+            eta = w < zero ? (sgub - tau) / two : (sglb - tau) / two;
+            if (geomavg) {
+                if (w < zero) {
+                    if (tau > zero) { eta = sqrt(sgub * tau) - tau; }
+                } else if (sglb > zero) {
+                    eta = sqrt(sglb * tau) - tau;
+                }
+            }
+        }
+        prew = w;
+        tau += eta;
+        sigma += eta;
+        for 0..n : j {
+            work[j] += eta;
+            delta[j] -= eta;
+        }
+        s = secular_sums(n, ii, ii + 1, z, delta, work);
+        dpsi = s.dpsi;
+        dphi = s.dphi;
+        tau2 = work[ii] * delta[ii];
+        temp = z[ii] / tau2;
+        dw = dpsi + dphi + temp * temp;
+        temp = z[ii] * temp;
+        w = rhoinv + s.phi + s.psi + temp;
+        erretm = eight * (s.phi - s.psi) + s.erretm + two * rhoinv + three * fabs(temp);
+        if (niter == 2) {
+            // the first step decides which side the iterate approaches from
+            swtch = orgati ? -w > fabs(prew) / ten : w > fabs(prew) / ten;
+        } else if (w * prew > zero && fabs(w) > fabs(prew) / ten) {
+            swtch = !swtch;
+        }
+    }
+    *sigmaout = sigma;
+    return 1;
+}
+
+// DLASD2: the merge's deflation. The problem is n = nl + nr + 1 rows (m = n + sqre columns) whose
+// left and right blocks are already diagonalized; z is the row joining them (alpha and beta its
+// ends). Singular values are sorted ascending, components of z below tol deflate, and close pairs
+// are rotated so one component vanishes. Returns k, the size of the remaining secular problem:
+// dsigma[0 .. k) its poles, z[0 .. k) its components, u2 / vt2 its vectors' columns / rows,
+// idxc the permutation of its columns by type, and coltyp[0 .. 4) the count of each type (1 top
+// only, 2 bottom only, 3 dense, 4 deflated), which DLASD3's gemms are split by.
+function<T> lasd2(i64 nl, i64 nr, i64 sqre, T* d, T* z, T alpha, T beta, T* u, i64 ldu, T* vt, i64 ldvt, T* dsigma,
+                  T* u2, i64 ldu2, T* vt2, i64 ldvt2, i64* idxp, i64* idx, i64* idxc, i64* idxq, i64* coltyp) -> i64 {
+    const T zero = T(0);
+    const T one = T(1);
+    const T two = T(2);
+    const T eight = T(8);
+    const i64 n = nl + nr + 1;
+    const i64 m = n + sqre;
+    // the first part of z, and the left block's values one position back
+    const T z1 = alpha * vt[nl + nl * ldvt];
+    z[0] = z1;
+    i64 r = nl - 1;
+    while (r >= 0) {
+        z[r + 1] = alpha * vt[r + nl * ldvt];
+        d[r + 1] = d[r];
+        idxq[r + 1] = idxq[r] + 1;
+        --r;
+    }
+    for nl + 1..m : i { z[i] = beta * vt[i + (nl + 1) * ldvt]; }
+    for 1..nl + 1 : i { coltyp[i] = 1; }
+    for nl + 1..n : i { coltyp[i] = 2; }
+    // sort the singular values ascending
+    for nl + 1..n : i { idxq[i] += nl + 1; }
+    // dsigma, idxc and u2's first column are scratch here
+    for 1..n : i {
+        dsigma[i] = d[idxq[i]];
+        u2[i] = z[idxq[i]];
+        idxc[i] = coltyp[idxq[i]];
+    }
+    lamrg(nl, nr, dsigma +@ 1, 1, 1, idx +@ 1);
+    for 1..n : i {
+        const i64 idxi = 1 + idx[i];
+        d[i] = dsigma[idxi];
+        z[i] = u2[idxi];
+        coltyp[i] = idxc[idxi];
+    }
+    const T eps = eps_of(zero);
+    T tol = maxv(fabs(alpha), fabs(beta));
+    tol = eight * eight * eps * maxv(fabs(d[n - 1]), tol);
+    // Two kinds of deflation: a small component of z moves its value to the end; two close values
+    // are rotated so one of their components vanishes, and that one moves to the end.
+    i64 k = 1;
+    i64 k2 = n + 1;   // 1 + the next free slot from the end, as DLASD2's K2
+    i64 jprev = -1;
+    for 1..n : j {
+        if (fabs(z[j]) <= tol) {
+            --k2;
+            idxp[k2 - 1] = j;
+            coltyp[j] = 4;
+        } else {
+            jprev = j;
+            break;
+        }
+    }
+    if (jprev >= 0) {
+        i64 j = jprev;
+        while (true) {
+            ++j;
+            if (j > n - 1) { break; }
+            if (fabs(z[j]) <= tol) {
+                --k2;
+                idxp[k2 - 1] = j;
+                coltyp[j] = 4;
+            } else if (d[j] - d[jprev] <= tol) {
+                // close values: a Givens rotation zeroes z[jprev]
+                T s = z[jprev];
+                T c = z[j];
+                const T tau = lapy2(c, s);
+                c /= tau;
+                s = -s / tau;
+                z[j] = tau;
+                z[jprev] = zero;
+                i64 idxjp = idxq[idx[jprev] + 1];
+                i64 idxj = idxq[idx[j] + 1];
+                if (idxjp <= nl) { --idxjp; }
+                if (idxj <= nl) { --idxj; }
+                vrot(n, u +@ idxjp * ldu, 1, u +@ idxj * ldu, 1, c, s);
+                vrot(m, vt +@ idxjp, ldvt, vt +@ idxj, ldvt, c, s);
+                if (coltyp[j] != coltyp[jprev]) { coltyp[j] = 3; }
+                coltyp[jprev] = 4;
+                --k2;
+                for jprev..j : jp { idxp[k2 + j - jp - 2] = jp; }
+                jprev = j;
+            } else {
+                ++k;
+                u2[k - 1] = z[jprev];
+                dsigma[k - 1] = d[jprev];
+                idxp[k - 1] = jprev;
+                jprev = j;
+            }
+        }
+        // the last kept value
+        ++k;
+        u2[k - 1] = z[jprev];
+        dsigma[k - 1] = d[jprev];
+        idxp[k - 1] = jprev;
+    }
+    // count each column type, then lay the columns out type by type
+    i64<4> ctot;
+    for 0..4 : t { ctot[t] = 0; }
+    for 1..n : j { ++ctot[coltyp[j] - 1]; }
+    i64<4> psm;
+    psm[0] = 1;
+    psm[1] = 1 + ctot[0];
+    psm[2] = psm[1] + ctot[1];
+    psm[3] = psm[2] + ctot[2];
+    // column j's type, and where it goes in the type-grouped order
+    for 1..n : j {
+        const i64 ct = coltyp[idxp[j]];
+        idxc[psm[ct - 1]] = j;
+        ++psm[ct - 1];
+    }
+    // sort the values and vectors into dsigma, u2 and vt2, in the type-grouped order
+    for 1..n : j {
+        dsigma[j] = d[idxp[j]];
+        i64 idxj = idxq[idx[idxp[idxc[j]]] + 1];
+        if (idxj <= nl) { --idxj; }
+        vcopy(n, u +@ idxj * ldu, 1, u2 +@ j * ldu2, 1);
+        vcopy(m, vt +@ idxj, ldvt, vt2 +@ j, ldvt2);
+    }
+    // the first values of dsigma and z
+    dsigma[0] = zero;
+    const T hlftol = tol / two;
+    if (fabs(dsigma[1]) <= hlftol) { dsigma[1] = hlftol; }
+    T c = one;
+    T s = zero;
+    if (m > n) {
+        z[0] = lapy2(z1, z[m - 1]);
+        if (z[0] <= tol) {
+            c = one;
+            s = zero;
+            z[0] = tol;
+        } else {
+            c = z1 / z[0];
+            s = z[m - 1] / z[0];
+        }
+    } else {
+        z[0] = fabs(z1) <= tol ? tol : z1;
+    }
+    // the rest of z, and u2's first column the unit vector e_nl
+    vcopy(k - 1, u2 +@ 1, 1, z +@ 1, 1);
+    for 0..n : i { u2[i] = zero; }
+    u2[nl] = one;
+    if (m > n) {
+        for 0..nl + 1 : i {
+            vt[(m - 1) + i * ldvt] = -s * vt[nl + i * ldvt];
+            vt2[i * ldvt2] = c * vt[nl + i * ldvt];
+        }
+        for nl + 1..m : i {
+            vt2[i * ldvt2] = s * vt[(m - 1) + i * ldvt];
+            vt[(m - 1) + i * ldvt] = c * vt[(m - 1) + i * ldvt];
+        }
+    } else {
+        vcopy(m, vt +@ nl, ldvt, vt2, ldvt2);
+    }
+    if (m > n) { vcopy(m, vt +@ (m - 1), ldvt, vt2 +@ (m - 1), ldvt2); }
+    // the deflated values and vectors go straight back into d, u and vt
+    if (n > k) {
+        vcopy(n - k, dsigma +@ k, 1, d +@ k, 1);
+        lacpy(Part::All, n, n - k, u2 +@ k * ldu2, ldu2, u +@ k * ldu, ldu);
+        lacpy(Part::All, n - k, m, vt2 +@ k, ldvt2, vt +@ k, ldvt);
+    }
+    for 0..4 : t { coltyp[t] = ctot[t]; }
+    return k;
+}
+
+// C = A B, column-major, through ?gemm (DLASD3's eight products).
+function<T> gemm_nn(i64 m, i64 n, i64 k, const T* a, i64 lda, const T* b, i64 ldb, T beta, T* c, i64 ldc) -> void {
+    must(vgemm(Layout::ColMajor, Transpose::NoTrans, Transpose::NoTrans, m, n, k, T(1), a, lda, b, ldb, beta, c, ldc, null, 0));
+}
+
+// DLASD3: the secular equation's k roots into d, and the merged problem's singular vectors into u
+// (n x n) and vt (m x m), from DLASD2's u2 / vt2. z is recomputed from the computed roots
+// (Gu and Eisenstat) so the vectors come out orthogonal to working precision. q: k x k scratch,
+// leading dimension ldq. ctot: DLASD2's column-type counts. Returns 0, or DLASD4's failure.
+function<T> lasd3(i64 nl, i64 nr, i64 sqre, i64 k, T* d, T* q, i64 ldq, T* dsigma, T* u, i64 ldu, T* u2, i64 ldu2, T* vt,
+                  i64 ldvt, T* vt2, i64 ldvt2, const i64* idxc, const i64* ctot, T* z) -> i64 {
+    const T zero = T(0);
+    const T one = T(1);
+    const i64 n = nl + nr + 1;
+    const i64 m = n + sqre;
+    if (k == 1) {
+        d[0] = fabs(z[0]);
+        vcopy(m, vt2, ldvt2, vt, ldvt);
+        if (z[0] > zero) {
+            vcopy(n, u2, 1, u, 1);
+        } else {
+            for 0..n : i { u[i] = -u2[i]; }
+        }
+        return 0;
+    }
+    // keep a copy of z, then normalize it
+    vcopy(k, z, 1, q, 1);
+    T rho = vnrm2(k, z, 1);
+    lascl(k, z, 1, rho, one);
+    rho *= rho;
+    // the new singular values
+    for 0..k : j {
+        const i64 info = lasd4(k, j, dsigma, z, u +@ j * ldu, rho, d +@ j, vt +@ j * ldvt);
+        if (info != 0) { return info; }
+    }
+    // the updated z
+    for 0..k : i {
+        z[i] = u[i + (k - 1) * ldu] * vt[i + (k - 1) * ldvt];
+        for 0..i : j { z[i] *= u[i + j * ldu] * vt[i + j * ldvt] / (dsigma[i] - dsigma[j]) / (dsigma[i] + dsigma[j]); }
+        for i..k - 1 : j {
+            z[i] *= u[i + j * ldu] * vt[i + j * ldvt] / (dsigma[i] - dsigma[j + 1]) / (dsigma[i] + dsigma[j + 1]);
+        }
+        z[i] = signed_like(sqrt(fabs(z[i])), q[i]);
+    }
+    // the left singular vectors of the modified diagonal matrix, and what the right ones need
+    for 0..k : i {
+        vt[i * ldvt] = z[0] / u[i * ldu] / vt[i * ldvt];
+        u[i * ldu] = -one;
+        for 1..k : j {
+            vt[j + i * ldvt] = z[j] / u[j + i * ldu] / vt[j + i * ldvt];
+            u[j + i * ldu] = dsigma[j] * vt[j + i * ldvt];
+        }
+        const T temp = vnrm2(k, u +@ i * ldu, 1);
+        q[i * ldq] = u[i * ldu] / temp;
+        for 1..k : j { q[j + i * ldq] = u[idxc[j] + i * ldu] / temp; }
+    }
+    // the left singular vector matrix
+    if (k == 2) {
+        gemm_nn(n, k, k, u2, ldu2, q, ldq, zero, u, ldu);
+    } else {
+        if (ctot[0] > 0) {
+            gemm_nn(nl, k, ctot[0], u2 +@ ldu2, ldu2, q +@ 1, ldq, zero, u, ldu);
+            if (ctot[2] > 0) {
+                const i64 ktemp = 1 + ctot[0] + ctot[1];
+                gemm_nn(nl, k, ctot[2], u2 +@ ktemp * ldu2, ldu2, q +@ ktemp, ldq, one, u, ldu);
+            }
+        } else if (ctot[2] > 0) {
+            const i64 ktemp = 1 + ctot[0] + ctot[1];
+            gemm_nn(nl, k, ctot[2], u2 +@ ktemp * ldu2, ldu2, q +@ ktemp, ldq, zero, u, ldu);
+        } else {
+            lacpy(Part::All, nl, k, u2, ldu2, u, ldu);
+        }
+        vcopy(k, q, ldq, u +@ nl, ldu);
+        const i64 ktemp = 1 + ctot[0];
+        const i64 ctemp = ctot[1] + ctot[2];
+        gemm_nn(nr, k, ctemp, u2 +@ ((nl + 1) + ktemp * ldu2), ldu2, q +@ ktemp, ldq, zero, u +@ (nl + 1), ldu);
+    }
+    // the right singular vectors
+    for 0..k : i {
+        const T temp = vnrm2(k, vt +@ i * ldvt, 1);
+        q[i] = vt[i * ldvt] / temp;
+        for 1..k : j { q[i + j * ldq] = vt[idxc[j] + i * ldvt] / temp; }
+    }
+    // the right singular vector matrix
+    if (k == 2) {
+        gemm_nn(k, m, k, q, ldq, vt2, ldvt2, zero, vt, ldvt);
+        return 0;
+    }
+    gemm_nn(k, nl + 1, 1 + ctot[0], q, ldq, vt2, ldvt2, zero, vt, ldvt);
+    const i64 ktemp3 = 1 + ctot[0] + ctot[1];
+    if (ktemp3 + 1 <= ldvt2) {
+        gemm_nn(k, nl + 1, ctot[2], q +@ ktemp3 * ldq, ldq, vt2 +@ ktemp3, ldvt2, one, vt, ldvt);
+    }
+    const i64 ktemp = ctot[0];
+    const i64 nrp1 = nr + sqre;
+    if (ktemp > 0) {
+        for 0..k : i { q[i + ktemp * ldq] = q[i]; }
+        for nl + 1..m : i { vt2[ktemp + i * ldvt2] = vt2[i * ldvt2]; }
+    }
+    const i64 ctemp = 1 + ctot[1] + ctot[2];
+    gemm_nn(k, nrp1, ctemp, q +@ ktemp * ldq, ldq, vt2 +@ (ktemp + (nl + 1) * ldvt2), ldvt2, zero, vt +@ (nl + 1) * ldvt,
+            ldvt);
+    return 0;
+}
+
+// DLASD1: merge two diagonalized subproblems joined by the row (alpha, beta) at position nl:
+// scale, deflate (DLASD2), solve the secular equation (DLASD3), unscale, and leave idxq the
+// permutation that sorts d ascending. iwork: 4 n, work: 3 m^2 + 2 m.
+function<T> lasd1(i64 nl, i64 nr, i64 sqre, T* d, T alpha, T beta, T* u, i64 ldu, T* vt, i64 ldvt, i64* idxq,
+                  i64* iwork, T* work) -> i64 {
+    const T one = T(1);
+    const i64 n = nl + nr + 1;
+    const i64 m = n + sqre;
+    const i64 ldu2 = n;
+    const i64 ldvt2 = m;
+    const i64 iz = 0;
+    const i64 isigma = iz + m;
+    const i64 iu2 = isigma + n;
+    const i64 ivt2 = iu2 + ldu2 * n;
+    const i64 iq = ivt2 + ldvt2 * m;
+    const i64 idx = 0;
+    const i64 idxc = idx + n;
+    const i64 coltyp = idxc + n;
+    const i64 idxp = coltyp + n;
+    // scale
+    T orgnrm = maxv(fabs(alpha), fabs(beta));
+    d[nl] = T(0);
+    for 0..n : i {
+        if (fabs(d[i]) > orgnrm) { orgnrm = fabs(d[i]); }
+    }
+    lascl(n, d, 1, orgnrm, one);
+    const T a = alpha / orgnrm;
+    const T b = beta / orgnrm;
+    // deflate
+    const i64 k = lasd2(nl, nr, sqre, d, work +@ iz, a, b, u, ldu, vt, ldvt, work +@ isigma, work +@ iu2, ldu2,
+                        work +@ ivt2, ldvt2, iwork +@ idxp, iwork +@ idx, iwork +@ idxc, idxq, iwork +@ coltyp);
+    // solve the secular equation and update the vectors
+    const i64 info = lasd3(nl, nr, sqre, k, d, work +@ iq, k, work +@ isigma, u, ldu, work +@ iu2, ldu2, vt, ldvt,
+                           work +@ ivt2, ldvt2, iwork +@ idxc, iwork +@ coltyp, work +@ iz);
+    if (info != 0) { return info; }
+    // unscale, and the permutation that merges the two sorted lists
+    lascl(n, d, 1, one, orgnrm);
+    lamrg(k, n - k, d, 1, -1, idxq);
+    return 0;
+}
+
+// U's columns and VT's rows of a column-major subproblem at (row, col) offset p, as SvdVecs.
+function<T> svd_block(T* u, i64 ldu, i64 nru, T* vt, i64 ldvt, i64 ncvt, i64 p) -> SvdVecs<T> {
+    VecView<T> vu = VecView(u +@ (p + p * ldu), false, ldu);
+    return SvdVecs(VecView(vt +@ (p + p * ldvt), true, ldvt), ncvt, vu, nru, vu, 0);
+}
+
+// DLASD0: the SVD of an n x m upper bidiagonal (m = n + sqre) by divide and conquer: the leaves of
+// DLASDT's tree through lasdq, then the merges bottom-up through DLASD1. U is n x n, VT m x m,
+// both column-major, and on entry need not be set. iwork: 8 n, work: 3 m^2 + 2 m.
+function<T> lasd0(i64 n, i64 sqre, T* d, T* e, T* u, i64 ldu, T* vt, i64 ldvt, i64 smlsiz, i64* iwork, T* work) -> i64 {
+    const i64 m = n + sqre;
+    if (n <= smlsiz) { return lasdq(false, sqre, n, d, e, svd_block(u, ldu, n, vt, ldvt, m, 0), work); }
+    const i64 inode = 0;
+    const i64 ndiml = inode + n;
+    const i64 ndimr = ndiml + n;
+    const i64 idxq = ndimr + n;
+    const i64 iwk = idxq + n;
+    i64 nlvl = 0;
+    const i64 nd = lasdt(n, smlsiz, iwork +@ inode, iwork +@ ndiml, iwork +@ ndimr, &nlvl);
+    // the leaves: each of the bottom level's nodes splits into two lasdq problems
+    const i64 ndb1 = (nd + 1) / 2;
+    for ndb1 - 1..nd : node {
+        const i64 ic = iwork[inode + node];
+        const i64 nl = iwork[ndiml + node];
+        const i64 nr = iwork[ndimr + node];
+        const i64 nlf = ic - nl;
+        const i64 nrf = ic + 1;
+        i64 info = lasdq(false, 1, nl, d +@ nlf, e +@ nlf, svd_block(u, ldu, nl, vt, ldvt, nl + 1, nlf), work);
+        if (info != 0) { return info; }
+        for 0..nl : j { iwork[idxq + nlf + j] = j; }
+        const i64 sqrei = node == nd - 1 ? sqre : 1;
+        info = lasdq(false, sqrei, nr, d +@ nrf, e +@ nrf, svd_block(u, ldu, nr, vt, ldvt, nr + sqrei, nrf), work);
+        if (info != 0) { return info; }
+        for 0..nr : j { iwork[idxq + nrf + j] = j; }
+    }
+    // the merges, level by level from the bottom
+    i64 lvl = nlvl;
+    while (lvl >= 1) {
+        const i64 lf = lvl == 1 ? 0 : (i64(1) << (lvl - 1)) - 1;
+        const i64 ll = lvl == 1 ? 0 : 2 * (lf + 1) - 2;
+        for lf..ll + 1 : node {
+            const i64 ic = iwork[inode + node];
+            const i64 nl = iwork[ndiml + node];
+            const i64 nr = iwork[ndimr + node];
+            const i64 nlf = ic - nl;
+            const i64 sqrei = sqre == 0 && node == ll ? sqre : 1;
+            const i64 info = lasd1(nl, nr, sqrei, d +@ nlf, d[ic], e[ic], u +@ (nlf + nlf * ldu), ldu,
+                                   vt +@ (nlf + nlf * ldvt), ldvt, iwork +@ (idxq + nlf), iwork +@ iwk, work);
+            if (info != 0) { return info; }
+        }
+        --lvl;
+    }
+    return 0;
+}
+
+// The leaf size DBDSDC takes from ILAENV(9, 'DBDSDC'): problems up to 25 go to lasdq whole.
+const i64 BDSDC_SMLSIZ = 25;
+
+export function bdsdc_work_size(bool vectors, i64 n) -> i64 { return maxv(i64(1), vectors ? 3 * n * n + 4 * n : 4 * n); }
+export function bdsdc_iwork_size(i64 n) -> i64 { return maxv(i64(1), 8 * n); }
+
+// The SVD B = U S VT of an n x n bidiagonal by divide and conquer (DBDSDC, COMPQ = 'N', or 'I' when
+// `vectors`): d the diagonal, e the off-diagonal (upper, or lower if `lower`). On exit d holds the
+// singular values decreasing, and with vectors U and VT (n x n, column-major) the singular vectors.
+// Returns 0, or LAPACK's info > 0 when a secular equation did not converge.
+export function<T> bdsdc(bool lower, bool vectors, i64 n, T* d, T* e, T* u, i64 ldu, T* vt, i64 ldvt, T* work,
+                         i64* iwork) -> i64 {
+    const T zero = T(0);
+    const T one = T(1);
+    if (n == 0) { return 0; }
+    if (n == 1) {
+        if (vectors) {
+            u[0] = signed_like(one, d[0]);
+            vt[0] = one;
+        }
+        d[0] = fabs(d[0]);
+        return 0;
+    }
+    const i64 nm1 = n - 1;
+    i64 wstart = 0;
+    if (lower) {
+        // lower -> upper by left rotations, kept (cos, -sin) for U at the end
+        if (vectors) { wstart = 2 * n - 2; }
+        lower_to_upper(n, d, e, work, nm1);
+        if (vectors) {
+            for 0..nm1 : i { work[nm1 + i] = -work[nm1 + i]; }
+        }
+    }
+    i64 info = 0;
+    if (!vectors) {
+        info = lasdq(false, 0, n, d, e, svd_block(u, ldu, 0, vt, ldvt, 0, 0), work);
+    } else if (n <= BDSDC_SMLSIZ) {
+        laset(Part::All, n, n, zero, one, u, ldu);
+        laset(Part::All, n, n, zero, one, vt, ldvt);
+        info = lasdq(false, 0, n, d, e, svd_block(u, ldu, n, vt, ldvt, n, 0), work +@ wstart);
+    } else {
+        laset(Part::All, n, n, zero, one, u, ldu);
+        laset(Part::All, n, n, zero, one, vt, ldvt);
+        // scale by the largest element (DLANST 'M')
+        T orgnrm = zero;
+        for 0..n : i { orgnrm = maxv(orgnrm, fabs(d[i])); }
+        for 0..nm1 : i { orgnrm = maxv(orgnrm, fabs(e[i])); }
+        if (orgnrm == zero) { return 0; }
+        lascl(n, d, 1, orgnrm, one);
+        lascl(nm1, e, 1, orgnrm, one);
+        const T eps = T(0.9) * eps_of(zero);
+        for 0..n : i {
+            if (fabs(d[i]) < eps) { d[i] = signed_like(eps, d[i]); }
+        }
+        // split at negligible off-diagonals, each piece through lasd0
+        i64 start = 0;
+        for 0..nm1 : i {
+            if (fabs(e[i]) < eps || i == nm1 - 1) {
+                i64 nsize = 0;
+                if (i < nm1 - 1) {
+                    nsize = i - start + 1;
+                } else if (fabs(e[i]) >= eps) {
+                    nsize = n - start;
+                } else {
+                    nsize = i - start + 1;
+                    u[(n - 1) + (n - 1) * ldu] = signed_like(one, d[n - 1]);
+                    vt[(n - 1) + (n - 1) * ldvt] = one;
+                    d[n - 1] = fabs(d[n - 1]);
+                }
+                info = lasd0(nsize, 0, d +@ start, e +@ start, u +@ (start + start * ldu), ldu, vt +@ (start + start * ldvt),
+                             ldvt, BDSDC_SMLSIZ, iwork, work +@ wstart);
+                if (info != 0) { return info; }
+                start = i + 1;
+            }
+        }
+        lascl(n, d, 1, one, orgnrm);
+    }
+    if (info != 0) { return info; }
+    // selection sort into decreasing order, the vectors with them
+    for 1..n : ii {
+        const i64 i = ii - 1;
+        i64 kk = i;
+        T p = d[i];
+        for ii..n : j {
+            if (d[j] > p) {
+                kk = j;
+                p = d[j];
+            }
+        }
+        if (kk != i) {
+            d[kk] = d[i];
+            d[i] = p;
+            if (vectors) {
+                vswap(n, u +@ i * ldu, 1, u +@ kk * ldu, 1);
+                vswap(n, vt +@ i, ldvt, vt +@ kk, ldvt);
+            }
+        }
+    }
+    // a lower bidiagonal's left rotations into U (DLASR 'L', 'V', 'B')
+    if (lower && vectors) { lasr(VecView(u, true, ldu), n, 0, n, work, work +@ nm1, false); }
+    return 0;
+}
+
+// The SVD of a bidiagonal by divide and conquer (?bdsdc): positions layout 1, uplo 2, vectors 3
+// (COMPQ 'N' / 'I'), n 4, d 5, e 6, u 7, ldu 8, vt 9, ldvt 10, work 11, lwork 12, iwork 13. Row-major
+// is B^T's column-major problem: B^T = V S U^T is the bidiagonal of the other uplo, so the call is
+// the column-major one with uplo flipped and U's and VT's storage exchanged, which then hold what
+// the row-major caller reads. A null work or iwork is allocated here. info > 0 is no_convergence.
+#inline function<T> bdsdc_entry(Layout layout, Uplo uplo, bool vectors, i64 n, T* d, T* e, T* u, i64 ldu, T* vt, i64 ldvt,
+                                T* work, i64 lwork, i64* iwork) -> BlasResult {
+    if (n < 0) { return bad_argument(4, "n < 0"); }
+    if (ldu < maxv(i64(1), vectors ? n : 1)) { return bad_argument(8, "ldu below n"); }
+    if (ldvt < maxv(i64(1), vectors ? n : 1)) { return bad_argument(10, "ldvt below n"); }
+    const i64 need = bdsdc_work_size(vectors, n);
+    if (work !=@ null && lwork < need) { return bad_argument(12, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    Workspace<i64> iws = Workspace(iwork, bdsdc_iwork_size(n));
+    const bool row = layout == Layout::RowMajor;
+    const bool lower = (uplo == Uplo::Lower) != row;
+    const i64 info = row ? bdsdc(lower, vectors, n, d, e, vt, ldvt, u, ldu, ws.p, iws.p)
+                         : bdsdc(lower, vectors, n, d, e, u, ldu, vt, ldvt, ws.p, iws.p);
+    if (info > 0) { return BlasResult::error(SolveError::no_convergence(int(info))); }
+    return BlasResult::ok(0);
+}
+export function dbdsdc(Layout layout, Uplo uplo, bool vectors, i64 n, double* d, double* e, double* u, i64 ldu,
+                       double* vt, i64 ldvt, double* work, i64 lwork, i64* iwork) -> BlasResult {
+    return bdsdc_entry<double>(layout, uplo, vectors, n, d, e, u, ldu, vt, ldvt, work, lwork, iwork);
+}
+export function sbdsdc(Layout layout, Uplo uplo, bool vectors, i64 n, float* d, float* e, float* u, i64 ldu, float* vt,
+                       i64 ldvt, float* work, i64 lwork, i64* iwork) -> BlasResult {
+    return bdsdc_entry<float>(layout, uplo, vectors, n, d, e, u, ldu, vt, ldvt, work, lwork, iwork);
+}
+
+// ---- the entry: Layout first, positions as LAPACKE's ---------------------------------
+
+// The SVD of a bidiagonal (?bdsqr): positions layout 1, uplo 2, n 3, ncvt 4, nru 5, ncc 6, d 7,
+// e 8, vt 9, ldvt 10, u 11, ldu 12, c 13, ldc 14, work 15, lwork 16. VT is n x ncvt, U nru x n,
+// C n x ncc, all in `layout`. A null work is allocated here. info > 0 is no_convergence.
+#inline function<T> bdsqr_entry(Layout layout, Uplo uplo, i64 n, i64 ncvt, i64 nru, i64 ncc, T* d, T* e, T* vt,
+                                i64 ldvt, T* u, i64 ldu, T* c, i64 ldc, T* work, i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (ncvt < 0) { return bad_argument(4, "ncvt < 0"); }
+    if (nru < 0) { return bad_argument(5, "nru < 0"); }
+    if (ncc < 0) { return bad_argument(6, "ncc < 0"); }
+    // the stored dimension: VT's and C's rows are n long column-major, ncvt / ncc row-major
+    if (ldvt < maxv(i64(1), row ? ncvt : (ncvt > 0 ? n : 1))) { return bad_argument(10, "ldvt below VT's stored row or column"); }
+    if (ldu < maxv(i64(1), row ? n : nru)) { return bad_argument(12, "ldu below U's stored row or column"); }
+    if (ldc < maxv(i64(1), row ? ncc : (ncc > 0 ? n : 1))) { return bad_argument(14, "ldc below C's stored row or column"); }
+    const i64 need = bdsqr_work_size(n);
+    if (work !=@ null && lwork < need) { return bad_argument(16, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    // VT's and C's vectors are rows (the columns of their storage read the other way), U's columns
+    SvdVecs<T> v = SvdVecs(VecView(vt, !row, ldvt), ncvt, VecView(u, row, ldu), nru, VecView(c, !row, ldc), ncc);
+    const i64 info = bdsqr(uplo == Uplo::Lower, n, d, e, v, ws.p);
+    if (info > 0) { return BlasResult::error(SolveError::no_convergence(int(info))); }
+    return BlasResult::ok(0);
+}
+export function dbdsqr(Layout layout, Uplo uplo, i64 n, i64 ncvt, i64 nru, i64 ncc, double* d, double* e, double* vt,
+                       i64 ldvt, double* u, i64 ldu, double* c, i64 ldc, double* work, i64 lwork) -> BlasResult {
+    return bdsqr_entry<double>(layout, uplo, n, ncvt, nru, ncc, d, e, vt, ldvt, u, ldu, c, ldc, work, lwork);
+}
+export function sbdsqr(Layout layout, Uplo uplo, i64 n, i64 ncvt, i64 nru, i64 ncc, float* d, float* e, float* vt,
+                       i64 ldvt, float* u, i64 ldu, float* c, i64 ldc, float* work, i64 lwork) -> BlasResult {
+    return bdsqr_entry<float>(layout, uplo, n, ncvt, nru, ncc, d, e, vt, ldvt, u, ldu, c, ldc, work, lwork);
+}

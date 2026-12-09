@@ -1,0 +1,12 @@
+// Fixture for generics_selftest: the module a generic QUALIFIES a call with.
+//
+// Its name is the whole point. `tagmod_read` in the module beside this one calls
+// `tagmod.tag()`, and the self-test instantiates that generic from a scope
+// holding a local variable named `tagmod` -- which is what an application does
+// all the time without noticing (`int status = add_status(...)` next to calls
+// into a generic that qualifies with the `status` module).
+// NO IMPORTS, deliberately. A fixture that pulls `std` in drags its
+// `#typesuffix` registrations along with it, and a self-test importing a
+// narrower set then fails on a conflicting suffix rather than on anything it
+// meant to test.
+export function tag() -> int { return 42; }

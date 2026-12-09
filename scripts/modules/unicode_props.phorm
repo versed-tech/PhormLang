@@ -1,0 +1,16 @@
+// ============================================================================
+// unicode_props.phorm -- the binary properties, from the UCD
+// ============================================================================
+//
+// Every binary property of PropList.txt, DerivedCoreProperties.txt and
+// emoji/emoji-data.txt (White_Space, Alphabetic, Uppercase, Emoji, ...), with the
+// names PropertyAliases.txt gives it, built by tools/unicode_gen (see unicode_ucd) into
+// unicode_props_data. Programs use it through the `unicode` module.
+// Indic_Conjunct_Break, which DerivedCoreProperties also lists, is enumerated rather
+// than binary and is not here.
+
+import std;
+import unicode_ucd;
+import unicode_props_data;
+
+export const BinaryTables BINARY = props_tables();

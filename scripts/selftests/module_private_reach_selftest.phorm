@@ -1,0 +1,20 @@
+// Export-level visibility: a module's non-exported functions
+// are invisible to an importer (the compile errors are conphorm's "private module function
+// is not visible to an importer"), yet the module's own exported code, inlined or
+// specialized here, still reaches them. A specialization also sees its type argument's
+// module (argument-dependent lookup): `vp_quad<Money>` needs THIS script's `+` on Money,
+// though vispriv_mod never imported the script.
+import testkit;
+import vispriv_mod;
+
+struct Money { int cents; };
+operator + (Money a, Money b) -> Money { return Money{a.cents + b.cents}; }
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("an exported inline function reaches its module's private helper", vp_api(1), 101);
+    fails += eq_i("an exported generic reaches a private generic", vp_quad(3), 12);
+    Money m = vp_quad(Money{5});
+    fails += eq_i("and sees its type argument's operator (ADL)", m.cents, 20);
+    return fails;
+}

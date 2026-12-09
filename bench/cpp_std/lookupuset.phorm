@@ -1,0 +1,57 @@
+// lookupuset.phorm -- the uset lookup rows of run_uset_tu, isolated for codegen_compare
+// and bench/ladder.phorm. In the corpus the rows are inline in `main`, beside the
+// allocator-bound lifecycle row, so neither tool can name them; here each is a function.
+//
+// Measured (corpus, -O2, 8 rounds): lookup 1.65x clang, lookup_miss 1.49x.
+//
+// Kept in lockstep with lookupuset.cpp AND with run_uset_tu's two rows: same constants,
+// same set construction, same statements in each loop.
+//
+// NOT a benchmark module: bench/cpp_std_compile.phorm's module list is an explicit
+// sequence of `Mod(...)` pushes, so a file added here joins no corpus.
+import std;
+import uset;
+
+const size_t SET_LEN = 4096;
+// Far outside the populated range, so every probe is a genuine miss.
+const int MISS_BASE = 1000000;
+
+function build(uset<int> s) -> void {
+    reserve(s, SET_LEN * 2);
+    for 0..SET_LEN : i { add(s, int(i)); }
+}
+
+// `#noinline` on both lookups, as NOINLINE on the twin's: the tools need them as functions.
+#noinline function lookup_hit(const uset<int> s) -> size_t {
+    size_t hits = 0;
+    for 0..SET_LEN : i { if (contains(s, int(i))) { hits += 1; } }
+    return hits;
+}
+
+#noinline function lookup_miss(const uset<int> s) -> size_t {
+    size_t misses = 0;
+    for 0..SET_LEN : i { if (!contains(s, MISS_BASE + int(i))) { misses += 1; } }
+    return misses;
+}
+
+// argv[1] = iters.
+function main(int argc, char** argv) -> int {
+    size_t iters = 200;
+    if (argc > 1) { int v = 0; if (parse_int(argv[1], &v) && v > 0) { iters = v; } }
+
+    uset<int> s;
+    build(s);
+
+    size_t hits = 0;
+    auto t0 = timer_start();
+    for 0..iters : it { hits += lookup_hit(s); }
+    double usHit = timer_elapsed_us(t0);
+
+    size_t misses = 0;
+    auto t1 = timer_start();
+    for 0..iters : it { misses += lookup_miss(s); }
+    double usMiss = timer_elapsed_us(t1);
+
+    print(`hit {usHit} us   miss {usMiss} us   (sums {hits} {misses})`);
+    return hits == misses ? 0 : 1;
+}

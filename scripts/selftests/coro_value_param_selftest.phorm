@@ -1,0 +1,71 @@
+// Self-test: a coroutine FUNCTION's non-owning parameters are copied into its
+// environment at the call, as the word a closure would capture: a register-carried
+// value's bits, a <= 8-byte buffer's BYTES, a larger value's contents. The wrapper
+// stored a small buffer's ADDRESS where the environment holds its bytes, so the body
+// read four bytes of a pointer as the buffer. Each argument is changed after the call
+// and before the first resume: the coroutine must see the value at the call.
+import pair;
+import testkit;
+
+struct Pair { int a; int b; }
+struct Quad { i64 a; i64 b; }
+
+function sum4(u8<4> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 4; ++k) { s += b[k]; }
+    return s;
+}
+
+coroutine buf4(u8<4> b) -> int { yield sum4(b); }
+coroutine buf8(u8<8> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 8; ++k) { s += b[k]; }
+    yield s;
+}
+coroutine dbl(double d) -> int { yield int(d * 4.0); }
+coroutine neg(i8 v) -> int { yield int(v); }
+coroutine pair(Pair p) -> int { yield p.a * 10 + p.b; }
+coroutine quad(Quad q) -> int { yield int(q.a * 10 + q.b); }
+
+function first(coroutine<int>* c) -> int {
+    int y = -1;
+    try_get(resume(c).Value, &y);
+    return y;
+}
+
+function main() -> int {
+    expect_checks(6);
+    int fails = 0;
+
+    u8<4> m4;
+    for (int k = 0; k < 4; ++k) { m4[k] = u8(10 + k); }
+    auto g1 = buf4(m4);
+    m4[0] = 0;
+    fails += eq_i("u8<4> parameter is its bytes, copied at the call", first(&g1), 46);
+
+    u8<8> m8;
+    for (int k = 0; k < 8; ++k) { m8[k] = u8(k + 1); }
+    auto g2 = buf8(m8);
+    m8[7] = 0;
+    fails += eq_i("u8<8> parameter is its bytes, copied at the call", first(&g2), 36);
+
+    double d = 2.5;
+    auto g3 = dbl(d);
+    d = 0.0;
+    fails += eq_i("double parameter", first(&g3), 10);
+
+    i8 n = i8(-5);
+    auto g4 = neg(n);
+    fails += eq_i("negative i8 parameter", first(&g4), -5);
+
+    Pair p = Pair{3, 4};
+    auto g5 = pair(p);
+    p.a = 0;
+    fails += eq_i("8-byte struct parameter, copied at the call", first(&g5), 34);
+
+    Quad q = Quad{5, 6};
+    auto g6 = quad(q);
+    q.a = 0;
+    fails += eq_i("16-byte struct parameter, copied at the call", first(&g6), 56);
+    return fails;
+}

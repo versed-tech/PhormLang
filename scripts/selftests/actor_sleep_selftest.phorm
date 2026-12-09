@@ -1,0 +1,85 @@
+// actor_sleep_selftest.phorm -- actor_sleep_ms parks the calling actor on a timer, freeing its
+// worker, where sleep_ms blocks the worker's thread; a message does not end it; off an actor it
+// is a plain sleep.
+//
+// JIT only: an interpreted actor runs on its worker's own stack, with no fiber to park, so there
+// actor_sleep_ms sleeps as sleep_ms does (phorm_actor_sleep_ms says so).
+// selftest-configs: jit-O0 jit-O2
+import string;
+import array;
+import atomic;
+import testkit;
+
+const int SLEEPERS = 64;
+const int SLEEP_MS = 300;
+
+i64 g_done = 0;
+i64 g_short = 0;       // sleepers that woke before their time
+i64 g_slept_ms = 0;    // the messaged sleeper's measured sleep
+i64 g_got = -1;        // what it received after waking
+
+// A sleep from a plain function, as a bot's think time would be: receive(&m, ms) cannot be used
+// outside an actor's body.
+function think(int ms) -> void { actor_sleep_ms(ms); }
+
+actor sleeper(int ms) receives int {
+    const u64 t = timer_start();
+    think(ms);
+    if (timer_elapsed_ms(t) < double(ms) - 5.0) { atomic_fetch_add_at(&g_short, 1); }
+    atomic_fetch_add_at(&g_done, 1);
+}
+
+// Sleeps while a message is already waiting for it, then takes the message.
+actor messaged(int ms) receives int {
+    const u64 t = timer_start();
+    think(ms);
+    g_slept_ms = i64(timer_elapsed_ms(t));
+    g_got = receive();
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // One sleeper: the time it asked for, give or take the timer's tick.
+    {
+        const u64 t = timer_start();
+        actor<sleeper>* a = spawn(sleeper, 200);
+        wait_for_actor(a, 10000);
+        const double ms = timer_elapsed_ms(t);
+        fails += ok(`one actor slept its 200 ms (took {to_fixed(ms, 1)} ms)`, ms >= 195.0 && ms < 600.0);
+    }
+
+    // Many at once: parked, they share the workers. Each holding a worker thread would take at
+    // least SLEEPERS / workers rounds of SLEEP_MS (2.4 s on eight workers).
+    {
+        g_done = 0;
+        g_short = 0;
+        const u64 t = timer_start();
+        Array<actor<sleeper>*> all;
+        for 0..SLEEPERS : i { all.push(spawn(sleeper, SLEEP_MS)); }
+        for 0..all.len() : i { wait_for_actor(all[i], 10000); }
+        const double ms = timer_elapsed_ms(t);
+        fails += ok(`{SLEEPERS} actors slept {SLEEP_MS} ms at once in {to_fixed(ms, 1)} ms, parked, not holding workers`,
+                    ms < 1500.0);
+        fails += ok(`all {SLEEPERS} finished ({g_done})`, g_done == i64(SLEEPERS));
+        fails += ok(`none woke early ({g_short})`, g_short == 0);
+    }
+
+    // A message sent during the sleep waits in the mailbox; the sleep runs its full time.
+    {
+        actor<messaged>* a = spawn(messaged, SLEEP_MS);
+        send(a, 42);
+        wait_for_actor(a, 10000);
+        fails += ok(`a message did not end the sleep (slept {g_slept_ms} ms)`, g_slept_ms >= i64(SLEEP_MS - 5));
+        fails += ok(`the message was still there after it ({g_got})`, g_got == 42);
+    }
+
+    // Off an actor: a plain sleep.
+    {
+        const u64 t = timer_start();
+        actor_sleep_ms(100);
+        const double ms = timer_elapsed_ms(t);
+        fails += ok(`off an actor it sleeps (100 ms took {to_fixed(ms, 1)} ms)`, ms >= 95.0 && ms < 400.0);
+    }
+    return fails;
+}

@@ -1,0 +1,33 @@
+// Module-qualified operators: `x mod.+ y` picks one module's operator where two visible
+// modules define the same signature (a bare `x + y` is then ambiguous), and `x .+ y`
+// picks the compilation unit's own. Every form: infix, prefix, postfix, compound
+// assignment, inside a module, inside a body inlined across an import, and through an
+// import alias.
+import testkit;
+import qualop_v;
+import qualop_a as qa;
+import qualop_b;
+import qualop_m;
+
+operator + (QV a, QV b) -> int { return 3; }
+
+function main() -> int {
+    int fails = 0;
+    QV x;
+    QV y;
+    fails += eq_i("infix, through an alias", x qa.+ y, 1);
+    fails += eq_i("infix", x qualop_b.+ y, 2);
+    fails += eq_i("infix, this unit's own", x .+ y, 3);
+    fails += eq_i("prefix", qualop_b.-x, 20);
+    fails += eq_i("prefix, through an alias", qa.-x, 10);
+    fails += eq_i("postfix", x qualop_b.!, 8);
+    fails += eq_i("postfix, through an alias", x qa.!, 7);
+    x qa.+= y;
+    x qualop_b.+= y;
+    fails += eq_i("compound assignment, both modules", x.n, 300);
+    fails += eq_i("binds like the bare operator", (x qualop_b.+ y == 2) ? 1 : 0, 1);
+    fails += eq_i("inlined from the module that wrote it", qa.qualop_sum_a(x, y), 1);
+    fails += eq_i("`.+` inside a module is that module's", qualop_m_own(x, y), 4);
+    fails += eq_i("a qualified import inside a module", qualop_m_a(x, y), 1);
+    return fails;
+}

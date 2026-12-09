@@ -1,0 +1,40 @@
+// cast_widen_selftest.phorm -- an explicit conversion widening a signed value into a 64-bit unsigned
+// type extends it by the source's sign. A call's narrow result is not extended in its register (the
+// caller widens at the use), and `size_t(get())` of a get returning -1 kept 0x00000000FFFFFFFF
+// under the JIT, where the implicit `size_t w = get()` gave 2^64 - 1. Each conversion takes a call's
+// result, which is where the register is narrow. The same into a target under 64 bits of the
+// other signedness: `u32(c)` of a char an 8-bit add made -56 read 0x000000C8 under the JIT, its
+// register's bits 8 and up never set, where `u32 w = c` gave 0xFFFFFFC8.
+import testkit;
+
+struct Bytes { char a; char b; i8 s; }
+#noinline function u32_of_sum(Bytes* p) -> u32 { char c = p.a + p.b; return u32(c); }
+#noinline function u16_of_sum(Bytes* p) -> u16 { i8 c = p.s + p.s; return u16(c); }
+
+#noinline function minus_one_int() -> int { return -1; }
+#noinline function minus_one_i16() -> i16 { return -1; }
+#noinline function minus_one_i8() -> i8 { return -1; }
+#noinline function two_hundred() -> u8 { return 200; }
+
+#noinline function as_size(int unused) -> size_t { return size_t(minus_one_int()); }
+#noinline function as_u64_i16(int unused) -> u64 { return u64(minus_one_i16()); }
+#noinline function as_size_i8(int unused) -> size_t { return size_t(minus_one_i8()); }
+#noinline function as_i64(int unused) -> i64 { return i64(minus_one_int()); }
+#noinline function as_u64_u8(int unused) -> u64 { return u64(two_hundred()); }
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+    Bytes by;
+    by.a = 100;
+    by.b = 100;
+    by.s = 100;
+    fails += ok("size_t of an int -1 is 2^64 - 1", as_size(0) == 18446744073709551615);
+    fails += ok("u64 of an i16 -1 is 2^64 - 1", as_u64_i16(0) == 18446744073709551615);
+    fails += ok("size_t of an i8 -1 is 2^64 - 1", as_size_i8(0) == 18446744073709551615);
+    fails += ok("i64 of an int -1 is -1", as_i64(0) == -1);
+    fails += ok("u64 of a u8 200 is 200", as_u64_u8(0) == 200);
+    fails += ok("u32 of a char 100 + 100 (-56) is 2^32 - 56", u32_of_sum(&by) == 4294967240);
+    fails += ok("u16 of an i8 100 + 100 (-56) is 2^16 - 56", u16_of_sum(&by) == 65480);
+    return fails;
+}

@@ -1,0 +1,14 @@
+// Regression: a monitor() call inside an IMPORTED module synthesizes a
+// __monitor_thunk_N whose address is FUNC_ADDR'd. The synthesized thunk must
+// reach the consumer's JIT dispatch table, else JIT compileAll throws
+// `lower_func_id_imm32: target '__monitor_thunk_0' not in dispatch table`.
+// Import-and-use is the whole test -- if the thunk is missing, JIT compileAll
+// aborts.
+import string;
+import actor_monitor_mod;
+import testkit;
+
+function main() -> int {
+    return eq_i("cross-module monitor thunk reaches the dispatch table",
+                run_monitored(), 0);
+}

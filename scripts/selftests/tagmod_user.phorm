@@ -1,0 +1,26 @@
+// Fixture for generics_selftest: a GENERIC that qualifies a call with another
+// module's name.
+//
+// A generic body is re-checked at the site that INSTANTIATES it, which is what
+// lets a module generic call functions generated into the application. The
+// qualifier travels the same way, so without the lookup barrier a local named
+// `tagmod` at the instantiation site would capture it and `tagmod.tag()` would
+// become UFCS on that local -- reported as a missing overload of `tag`, at a line in the
+// caller, for a call the caller never wrote.
+//
+// The parameter is only there to make this generic: nothing about the call
+// depends on T, which is precisely why the qualifier should bind here.
+// `string` ONLY, not `std` -- see the note in tagmod.phorm about typesuffixes.
+import string;
+import tagmod;
+
+export function<T> tagmod_read(T* ignored) -> int {
+    return tagmod.tag();
+}
+
+// The other half: a NON-DEPENDENT parameter taking a `string`. A plain function
+// accepts a `char*` literal there through the converting constructor, and a
+// generic must too, though deduction reaches the pointer before the conversion.
+export function<T> tagmod_len(T* ignored, string s) -> int {
+    return int(len(s));
+}

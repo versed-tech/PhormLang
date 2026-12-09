@@ -1,0 +1,264 @@
+// ws_client_selftest.phorm — minimal local exercise of the WebSocket
+// client/server u8[] path, without docker/autobahn. Spins up a ws_server
+// echo endpoint in a thread, connects with ws_client, and covers:
+//   * on_open running before any frame is read (its greeting arrives first),
+//   * a Text round-trip (string at the API edge),
+//   * a keepalive Ping fired from an idle ws_client_recv (the server's
+//     ws_connection auto-Pongs, which clears the watchdog → recv returns
+//     WsEvent::Pong),
+//   * a Binary round-trip (u8[] end to end),
+//   * a server-initiated Close (ws_client_recv's Close-handling path —
+//     the spot the autobahn /updateReports connection hits).
+// Then it closes and lets the WsClient destruct.
+
+import webserver;
+import websocket;
+import ws_server;
+import ws_client;
+import server_sockets;   // client_socket_count: each socket released as its connection ends
+import thread;
+import string;
+
+// The server's port: it listens on port 0, so the OS picks a free one, and serve()
+// stores it here (ServerConfig.bound_port). A fixed port lets two runs on one
+// machine reach each other's server. Read only after wait_for_bound_port saw it.
+int g_port = 0;
+
+function _on_ws_event(WsConn* conn, WsEvent ev) -> void {
+    switch (ev) {
+    case WsEvent::Text(msg):   ws_send_text(conn, msg);
+    case WsEvent::Binary(msg):
+        ws_send_binary(conn, msg);
+        // After echoing the binary frame, server-initiates a Close so the
+        // client's ws_client_recv exercises its Close-handling path.
+        ws_close(conn, 1000, "");
+    default:
+        // Ping is auto-Pong'd by the protocol layer — nothing to do here.
+    }
+}
+// The last connection opened, as another actor holds one to send it frames (ws_broadcast_text).
+actor<ws_connection>* g_last_conn = null;
+
+// Runs before any frame is read, so its greeting is the first thing a client receives: the data the
+// upgrade handler handed the connection (WsCallbacks.data), so a client reading "opened" has also
+// seen that data reach the connection.
+function _on_open(WsConn* conn) -> void {
+    g_last_conn =@ conn.actor_ref;
+    ws_send_text(conn, conn.data);
+}
+
+// The server's shutdown with frames just queued on a connection by another actor: each arrives,
+// then a Close 1001 ("going away"). Shutdown used to cut the socket, losing frames another actor
+// had queued and sending no Close (uge's server: a player never read the game_over it was sent
+// as the server stopped). Shuts the server down.
+function shutdown_flushes(Thread* srv) -> int {
+    WsClient c = WsClient();
+    WsClientConfig cfg = WsClientConfig();
+    auto res = ws_client_connect(&c, "127.0.0.1", g_port, "/", cfg);
+    if (res.tag == WsClientResult::error) {
+        print(`FAIL: shutdown arm: connect failed: {res.error}`);
+        request_shutdown();
+        return 1;
+    }
+    int bad = 0;
+    WsEvent opened = ws_client_recv(&c);
+    if (opened.tag != WsEvent::Text || opened.Text != "opened") {
+        print("FAIL: shutdown arm: no greeting");
+        ++bad;
+    }
+    ws_broadcast_text(g_last_conn, "last-1");
+    ws_broadcast_text(g_last_conn, "last-2");
+    request_shutdown();
+    string got;
+    u16 close_code = 0;
+    for 0..4 : i {
+        WsEvent ev = ws_client_recv(&c);
+        if (ev.tag == WsEvent::Text) { got << ev.Text << " "; continue; }
+        if (ev.tag == WsEvent::Close) { close_code = ev.Close.code; }
+        break;
+    }
+    print(`shutdown arm: got '{got}', close code {int(close_code)}`);
+    if (got != "last-1 last-2 " || int(close_code) != 1001) {
+        print("FAIL: shutdown arm: the queued frames then a Close 1001 expected");
+        ++bad;
+    }
+    ws_client_close(&c, 1000, "");
+    Socket dummy = connect("127.0.0.1", g_port);
+    if (dummy.tag == Socket::handle) {
+        Socket d = Socket::handle(dummy.handle);
+        close_socket(d);
+    }
+    join(srv.ok);
+    return bad;
+}
+
+function _upgrade(HttpRequestView req) -> WsHandler {
+    WsCallbacks cb;
+    cb.on_event = _on_ws_event;
+    cb.on_open = _on_open;
+    cb.data = "opened";
+    return ws_callbacks(cb);
+}
+
+function run_client(bool pmd) -> int {
+    WsClient c = WsClient();
+    WsClientConfig cfg = WsClientConfig();
+    cfg.pmd_enabled = pmd;
+    // Short keepalive so an idle recv below trips the ping path quickly.
+    ws_client_set_keepalive(&cfg, 300, 2000);
+    auto res = ws_client_connect(&c, "127.0.0.1", g_port, "/", cfg);
+    if (res.tag == WsClientResult::error) {
+        print(`connect failed: {res.error}`);
+        return 1;
+    }
+    print(`connected`);
+
+    // EVERY CHECK BELOW MOVES `bad`, and `bad` reaches the exit code. A test
+    // that cannot fail is worse than no test: it is a green light nobody
+    // re-examines.
+    int bad = 0;
+
+    // on_open ran before the server read a frame: its greeting arrives first.
+    WsEvent opened = ws_client_recv(&c);
+    if (opened.tag != WsEvent::Text || opened.Text != "opened") {
+        print(`FAIL: expected the on_open greeting first, got tag {int(opened.tag)}`);
+        ++bad;
+    }
+
+    // Text round-trip
+    ws_client_send_text(&c, "hello there");
+    WsEvent ev = ws_client_recv(&c);
+    if (ev.tag == WsEvent::Text) {
+        print(`got text: '{ev.Text}' (want 'hello there')`);
+        if (ev.Text != string("hello there")) {
+            print("FAIL: text payload differs");
+            ++bad;
+        }
+    } else {
+        print(`FAIL: expected Text, got tag {int(ev.tag)}`);
+        ++bad;
+    }
+
+    // A timed recv with nothing coming: none, within about its limit, and the connection still
+    // delivers the next message to a timed recv (the limit, 100 ms, comes before the keepalive's).
+    u64 tw = timer_start();
+    Optional<WsEvent> quiet = ws_client_recv_within(&c, 100);
+    const i64 waited_ms = i64(timer_elapsed_ms(tw));
+    if (quiet.tag != Optional<WsEvent>::none || waited_ms < 90 || waited_ms > 1000) {
+        print(`FAIL: a timed recv with nothing sent: none after ~100 ms expected, waited {waited_ms} ms`);
+        ++bad;
+    }
+    ws_client_send_text(&c, "after a wait");
+    Optional<WsEvent> later = ws_client_recv_within(&c, 2000);
+    if (later.tag != Optional<WsEvent>::value || later.value.tag != WsEvent::Text
+        || later.value.Text != "after a wait") {
+        print("FAIL: a timed recv after a timeout: the echo expected");
+        ++bad;
+    } else {
+        print(`timed recv: none after {waited_ms} ms, then the echo`);
+    }
+
+    // Idle recv → ws_client_recv waits ~300 ms with no data, fires a
+    // keepalive Ping, the server auto-Pongs, and we surface the Pong.
+    WsEvent kev = ws_client_recv(&c);
+    if (kev.tag == WsEvent::Pong) {
+        print(`got keepalive Pong`);
+    } else {
+        print(`FAIL: expected Pong from keepalive, got tag {int(kev.tag)}`);
+        ++bad;
+    }
+
+    // Binary round-trip
+    u8[] payload;
+    push(payload, u8(1)); push(payload, u8(2)); push(payload, u8(3));
+    push(payload, u8(250)); push(payload, u8(0));
+    ws_client_send_binary(&c, payload);
+    WsEvent ev2 = ws_client_recv(&c);
+    if (ev2.tag == WsEvent::Binary) {
+        u8 b0 = ev2.Binary[0];
+        u8 b3 = ev2.Binary[3];
+        print(`got binary len={len(ev2.Binary)} b0={int(b0)} b3={int(b3)} (want 5/1/250)`);
+        if (len(ev2.Binary) != 5 || int(b0) != 1 || int(b3) != 250) {
+            print("FAIL: binary payload differs");
+            ++bad;
+        }
+    } else {
+        print(`FAIL: expected Binary, got tag {int(ev2.tag)}`);
+        ++bad;
+    }
+
+    // Drain the server-initiated Close frame. Close is the expected outcome;
+    // anything else means the Close-handling path did not run.
+    WsEvent ev3 = ws_client_recv(&c);
+    print(`got close-ish event tag={int(ev3.tag)}`);
+    if (ev3.tag != WsEvent::Close && ev3.tag != WsEvent::Disconnected) {
+        print(`FAIL: expected Close/Disconnected, got tag {int(ev3.tag)}`);
+        ++bad;
+    }
+
+    ws_client_close(&c, 1000, "");
+    print(`closed`);
+    return bad;
+}
+
+// The upgrade request carries the config's extra headers, each on its own line, before the blank one.
+function headers_check() -> int {
+    string[] none;
+    const string plain = ws_client_upgrade_request("example.org", 443, "/ws", "KEY", false, none);
+    const string authed = ws_client_upgrade_request("example.org", 443, "/ws", "KEY", false, ["Authorization: Bearer abc", "X-Test: 1"]);
+    if (authed != substr(plain, 0, len(plain) - 2) + "Authorization: Bearer abc\r\nX-Test: 1\r\n\r\n") {
+        print("FAIL: the extra headers are not each a line before the request's end");
+        return 1;
+    }
+    print("extra headers: ok");
+    return 0;
+}
+
+function main() -> int {
+    if (headers_check() != 0) { return 1; }
+    // Taken OUTSIDE the closure: a closure captures everything by value, globals
+    // included, so `&g_port` inside it would be the address of the closure's copy.
+    int* port_out = &g_port;
+    Thread srv = spawn_thread(closure() -> void {
+        Route[] routes;
+        WsConfig wc;
+        wc.pmd_enabled = true;
+        push(routes, ws("/", _upgrade, wc));
+        ServerConfig cfg;
+        cfg.port = 0;
+        cfg.bind_address = "127.0.0.1";
+        cfg.bound_port =@ port_out;
+        serve(cfg, routes);
+    });
+    // Bounded, so a server that never comes up fails the run instead of hanging it.
+    if (wait_for_bound_port(port_out, 5000) == 0) {
+        print("FAIL: server did not come up within 5s");
+        request_shutdown();
+        join(srv.ok);
+        return 1;
+    }
+
+    // BOTH ARMS RUN UNCONDITIONALLY. Short-circuiting on the first arm's
+    // failure hides the second, and the two cover different code: the PMD arm
+    // is the only coverage the client-side inflate path has anywhere.
+    int rc = run_client(false);
+    rc += run_client(true);                   // permessage-deflate path
+
+    // Both clients gone: each WebSocket actor released its socket from the server's table as it
+    // ended. It used to close the socket and leave it there, so shutdown closed that handle again,
+    // killing whatever socket the OS had since given the number (server_sockets).
+    int waited = 0;
+    while (client_socket_count() > 0 && waited < 2000) {
+        sleep_ms(10);
+        waited += 10;
+    }
+    if (client_socket_count() != 0) {
+        print(`FAIL: {client_socket_count()} client sockets still in the server's table after both clients closed`);
+        ++rc;
+    }
+
+    rc += shutdown_flushes(&srv);
+    if (rc == 0) { print("smoke done: PASS"); }
+    else { print(`smoke done: FAIL ({rc} checks)`); }
+    return rc;
+}

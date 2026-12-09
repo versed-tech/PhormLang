@@ -1,0 +1,163 @@
+// face_metrics -- what each candidate face DECLARES, read with our own TrueType tables.
+//
+// Choosing a face is a question no specimen site can answer, because every site renders
+// with the foundry's stack and quotes the em size. Two numbers decide it instead, and both
+// live in `hhea` and `OS/2`:
+//
+//   1. THE DECLARED LINE BOX. `ascender - descender + lineGap`, which is the pitch an
+//      editor gets when it inherits the font's metrics. Input's specimen names relying on
+//      exactly this as the failing of source code editors, and this UI chooses pitch
+//      against the font SIZE instead. The column is here to show how far a face's own
+//      idea of leading sits from the 18.5-20px logical pitch measured off real products --
+//      it is the thing we are declining to inherit, so it has to be visible.
+//
+//   2. THE X-HEIGHT. Two faces at the same px size do NOT look the same size; the x-height
+//      governs apparent size, which is why "mono reads larger than sans at equal size"
+//      is a real effect and not a preference. `xh/em` makes faces comparable, and the
+//      last column turns that into the px size each face needs to MATCH a reference
+//      x-height -- the honest way to set two families side by side.
+//
+// Usage: phorm scripts/face_metrics.phorm [dir] [px] [reference-face-substring]
+//   dir  defaults to the system font directory (C:/Windows/Fonts, /usr/share/fonts/truetype)
+//   px   defaults to 15, the size a measured 20px transcript pitch implies
+
+import std;
+import fs;
+import raster;
+import ttf;
+
+const i32 DEFAULT_PX = 15;
+
+struct Row {
+    string name;
+    // Glyph COUNT, which is what a file size is actually made of. A face that ships
+    // complete carries thousands; the UI seeds its atlas with a few hundred codepoints.
+    // The gap between those two numbers is the whole subsetting question.
+    i32 glyphs;
+    i32 upem;
+    double declaredLh;   // px: the line box the face itself asks for
+    double cap;          // px
+    double xh;           // px
+    // 'i' AND 'M', NOT '0'. Digits are tabular in most proportional faces too, so a digit
+    // advance is identical across mono and sans and answers nothing. The narrowest and
+    // widest lowercase/uppercase pair separates them: i/M == 1.0 is monospaced by
+    // construction, and how far below 1.0 it falls is how proportional a face actually is.
+    double advI;
+    double advM;
+    double xhPerEm;      // the apparent-size governor
+    bool hasCap;
+    // BOX DRAWING, which is a face-selection criterion here and almost nowhere else.
+    // The kit's table widget rules its columns with U+2500 and friends, so a face without
+    // them renders the help pane as a wall of tofu -- found by rendering the real UI, and
+    // invisible in any specimen sheet. Webfont-distributed faces are routinely subset to
+    // Latin and lose exactly this range.
+    bool hasBox;
+};
+
+function measure(string path, string name, i32 px, Row* out) -> bool {
+    Face f = face_load(path);
+    if (!f.ok) {
+        print(`  {name}: {f.error}`);
+        return false;
+    }
+    double s = face_scale(&f, px);
+
+    out.name = name;
+    out.glyphs = f.numGlyphs;
+    out.upem = f.unitsPerEm;
+    // The FULL line box, gap included: that is what a consumer inheriting metrics gets.
+    out.declaredLh = double(f.ascender - f.descender + f.lineGap) * s;
+    out.hasCap = f.hasCapHeight;
+    out.cap = double(f.capHeight) * s;
+    out.xh = double(f.xHeight) * s;
+    out.xhPerEm = double(f.xHeight) / double(f.unitsPerEm);
+
+    out.advI = double(face_advance(&f, face_glyph(&f, 'i'))) * s;
+    out.advM = double(face_advance(&f, face_glyph(&f, 'M'))) * s;
+
+    // Glyph 0 is .notdef, which is what `face_glyph` hands back for a codepoint the cmap
+    // does not cover -- so "has a glyph" is "resolved to something other than 0". All three
+    // are checked because a face can carry the light horizontal and not the corners.
+    out.hasBox = face_glyph(&f, 0x2500) != 0      // horizontal
+              && face_glyph(&f, 0x2502) != 0      // vertical
+              && face_glyph(&f, 0x250C) != 0;     // corner
+    return true;
+}
+
+function main(int argc, char** argv) -> int {
+    string dir = "";
+    if (argc >= 2) {
+        dir = argv[1];
+    } else {
+        #if (PLATFORM == "Windows")
+        dir = "C:/Windows/Fonts";
+        #else
+        dir = string("/usr/share/fonts/truetype");
+        #endif
+    }
+    i32 px = DEFAULT_PX;
+    if (argc >= 3) {
+        int v = 0;
+        if (parse_int(argv[2], &v)) { px = v; }
+    }
+    string reference = argc >= 4 ? string(argv[3]) : string("");
+
+    FsResult<Array<DirEntry>> ls = list_dir(dir);
+    if (ls.tag != Result<string, Array<DirEntry>>::ok) {
+        print(`cannot list {dir}: {ls.error}`);
+        return 2;
+    }
+
+    string[] paths;
+    for ls.ok : e {
+        if (e.is_file && ends_with(e.name, string(".ttf"))) { push(paths, e.name); }
+    }
+    sort(paths);
+    if (len(paths) == 0) {
+        print(`no .ttf in {dir} -- run scripts/repro/fetch_fonts.phorm first`);
+        return 1;
+    }
+
+    Row[] rows;
+    for paths : n {
+        Row r;
+        if (measure(`{dir}/{n}`, substr(n, 0, len(n) - size_t(4)), px, &r)) { push(rows, r); }
+    }
+
+    print(`{len(rows)} faces from {dir}, measured at {px}px`);
+    print("");
+    print(`{pad_right("face", 24)}{pad_left("glyphs", 8)}{pad_left("upem", 6)}{pad_left("declared-lh", 13)}{pad_left("lh/px", 7)}{pad_left("cap", 7)}{pad_left("x-ht", 7)}{pad_left("xh/em", 8)}{pad_left("adv M", 7)}{pad_left("i/M", 8)}{pad_left("box", 6)}`);
+    print(repeat("-", 93));
+
+    for rows : r {
+        string capCell = r.hasCap ? to_fixed(r.cap, 1) : string("--");
+        double iOverM = r.advM > 0.0 ? r.advI / r.advM : 0.0;
+        string shape = iOverM >= 0.999 ? string(" mono") : string("");
+        print(`{pad_right(r.name, 24)}{pad_left(to_string(int(r.glyphs)), 8)}{pad_left(to_string(int(r.upem)), 6)}{pad_left(to_fixed(r.declaredLh, 1), 13)}{pad_left(to_fixed(r.declaredLh / double(px), 1), 7)}{pad_left(capCell, 7)}{pad_left(to_fixed(r.xh, 1), 7)}{pad_left(to_fixed(r.xhPerEm, 3), 8)}{pad_left(to_fixed(r.advM, 1), 7)}{pad_left(to_fixed(iOverM, 3), 8)}{pad_left(r.hasBox ? "yes" : "NO", 6)}{shape}`);
+    }
+
+    // The size each face needs to MATCH a reference x-height. Without this, setting a sans
+    // beside a mono at one px size is guesswork -- the literature gives the pairing as
+    // "~0.9-0.95x", and this replaces that range with the faces' own numbers.
+    if (len(reference) == 0) { return 0; }
+    double refXh = 0.0;
+    string refName;
+    for rows : r {
+        if (contains(r.name, reference)) { refXh = r.xh; refName = r.name; break; }
+    }
+    if (refXh <= 0.0) {
+        print("");
+        print(`no face matching "{reference}", or it states no x-height`);
+        return 1;
+    }
+
+    print("");
+    print(`px size needed to match the x-height of {refName} ({to_fixed(refXh, 1)}px at {px}px):`);
+    print("");
+    for rows : r {
+        if (r.xhPerEm <= 0.0) { continue; }
+        double need = refXh / r.xhPerEm;
+        print(`  {pad_right(r.name, 24)}{pad_left(to_fixed(need, 1), 7)} px`);
+    }
+    return 0;
+}

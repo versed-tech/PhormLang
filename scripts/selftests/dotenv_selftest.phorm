@@ -1,0 +1,54 @@
+// Self-test: dotenv -- KEY=VALUE files for settings and secrets. Bare, double-quoted (escapes) and
+// single-quoted (literal) values, comments, `export`; the process environment wins over the file; a
+// missing file gives no values, and a missing key, a bad key and an unclosed quote are errors
+// naming the file and line but never a value.
+import string;
+import result;
+import fs;
+import dotenv;
+import test_env;    // scratch_dir
+import testkit;
+
+function get(const DotEnv e, const char* name) -> string {
+    const Result<string, string> r = dotenv_get(e, name);
+    if (r.tag == Result<string, string>::error) { return `<error: {r.error}>`; }
+    return r.ok;
+}
+
+function parse_error(const char* text) -> string {
+    const Result<string, DotEnv> r = dotenv_parse(text, "t.env");
+    if (r.tag == Result<string, DotEnv>::ok) { return "<parsed>"; }
+    return r.error;
+}
+
+function main() -> int {
+    expect_checks(9);
+    int fails = 0;
+    const string text = "# settings\n\nDB_USER=marc\r\nexport DB_HOST = db.local  # the server\n"
+                        "DB_PASS=\"p#ss \\\"word\\\"\\n\"\nRAW='a\\nb # c'\nEMPTY=\nPATH=from_file\n";
+    const DotEnv e = must(dotenv_parse(text, "t.env"));
+    fails += ok("a bare value, with a CRLF line end", get(e, "DB_USER") == "marc");
+    fails += ok("export, spaces around '=' and a trailing comment", get(e, "DB_HOST") == "db.local");
+    fails += ok("a double-quoted value keeps '#' and takes escapes", get(e, "DB_PASS") == "p#ss \"word\"\n");
+    fails += ok("a single-quoted value is literal", get(e, "RAW") == "a\\nb # c");
+    fails += ok("an empty value is set and empty", get(e, "EMPTY") == "");
+    fails += ok("the process environment wins over the file", get(e, "PATH") != "from_file");
+    const string missing = get(e, "NOT_THERE");
+    fails += ok("a missing key names the key and the file",
+                contains(missing, "NOT_THERE") && contains(missing, "t.env"));
+
+    const string bad = parse_error("A=1\n2B=x\n");
+    const string open = parse_error("OK=1\nPW=\"secret\n");
+    fails += ok("a bad key and an unclosed quote name the line, not the value",
+                contains(bad, "t.env:2") && contains(open, "t.env:2") && !contains(open, "secret"));
+
+    const string dir = scratch_dir("dotenv_test");
+    const DotEnv none = must(dotenv_load(join(dir, "absent.env")));
+    must(write_text(join(dir, "app.env"), "TOKEN=abc\n"));
+    const DotEnv file = must(dotenv_load(join(dir, "app.env")));
+    fails += ok("a missing file gives no values; a file on disk loads",
+                contains(get(none, "TOKEN"), "absent.env") && get(file, "TOKEN") == "abc");
+
+    must(remove_all(dir));
+    return fails;
+}

@@ -1,0 +1,31 @@
+// string_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for `string`,
+// matched operation-for-operation against string_tu.cpp.
+//
+// The exerciser bodies live in `exercise_string.phorm`; this file contributes only the calls.
+//
+// NO ELEMENT-TYPE LADDER, unlike every container TU in the corpus. `string` is not generic over
+// an element type -- it IS its element type -- so there is nothing to specialize over and the two
+// bodies are called once each, the way bitset's dynamic body is. That also makes this the only
+// module whose compile row is a single fixed cost rather than a slope.
+//
+// IMPORTS ONLY `string` (which pulls array + hash), NOT `std` -- the fairness requirement a C++
+// TU imposes by only paying for the headers it includes. `main` returns its accumulator rather
+// than printing, which here is doubly necessary: printing would need the backtick sigil, and the
+// driver compiles this with --define=NO_STRING_INTERP precisely to exclude it.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with string_tu.cpp: same calls, same order.
+import string;
+import array;
+import exercise_string;
+
+function main() -> int {
+    size_t acc = 0;
+    acc += exercise_string();        // 391
+    acc += exercise_string_view();   // 201
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form" and anything
+    // else means "did not". 391 + 201 = 592. See array_tu.cpp for why a difference and not a
+    // reduction.
+    return int(acc) - 592;
+}

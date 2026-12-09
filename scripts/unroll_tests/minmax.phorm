@@ -1,0 +1,8 @@
+import string;
+function main() -> int {
+    int<8> a = noinit;
+    for 0..8 : i { a[i] = (int(i) * 37 + 11) % 100; }
+    int mn = 1000; int mx = -1;
+    for 0..8 : i { if (a[i] < mn) { mn = a[i]; } if (a[i] > mx) { mx = a[i]; } }
+    print(`r={mn} {mx}`); return 0;
+}

@@ -1,0 +1,139 @@
+// bench/json/json_corpus.phorm -- the corpus json_fast.md's measurements read, in bench/corpora/json/.
+//
+//   PHORM_MODULES_PATH=scripts/modules phorm -O2 bench/json/json_corpus.phorm [--uge DIR] [--view FILE]
+//
+// Primary, the documents of our scale (json_fast.md, F0):
+//   small_objects.json   2,000 objects of six keys (short keys, integers, a few short strings)
+//   large_objects.json   400 objects of thirty keys (past JSON_INDEX_AT: the indexed path)
+//   tiny.jsonl           wire-sized messages, 50 to 300 bytes, one a line
+//   view_pairs.json      a uge view message (maps as [key, value] pairs), from --view FILE
+//   magic_game.json, magic_cards.json   uge's data, from --uge DIR (DIR/phorm/tests/)
+// Secondary, the standard benchmark files, saved as fetched:
+//   twitter.json         from simdjson's clone beside this repository (../refs/simdjson/jsonexamples,
+//                        run from the repository root), else fetched
+//   canada.json, citm_catalog.json   from simdjson-data
+//
+// Idempotent: a file already there is kept; delete it to build it again. PhormLang imports no uge
+// module: uge's files are copied when a checkout is named.
+import string;
+import array;
+import result;
+import fs;
+import args;
+import webclient;
+
+const string OUT_DIR = "bench/corpora/json";
+const string DATA_URL = "https://raw.githubusercontent.com/simdjson/simdjson-data/master/jsonexamples/";
+const string TWITTER_CLONE = "../refs/simdjson/jsonexamples/twitter.json";
+
+function small_objects() -> string {
+    string out = "[";
+    for 0..2000 : i {
+        if (i > 0) { out << ","; }
+        out << "{\"id\":" << i << ",\"name\":\"n" << i << "\",\"kind\":\"k\",\"x\":" << i << ",\"y\":2,\"ok\":true}";
+    }
+    out << "]";
+    return out;
+}
+
+function large_objects() -> string {
+    string out = "[";
+    for 0..400 : i {
+        if (i > 0) { out << ","; }
+        out << "{";
+        for 0..30 : k {
+            if (k > 0) { out << ","; }
+            out << "\"field" << k << "\":" << k * i;
+        }
+        out << "}";
+    }
+    out << "]";
+    return out;
+}
+
+// Messages the size a game's wire carries: hellos, requests, acknowledgements, small offers.
+function tiny_messages() -> string {
+    string out;
+    for 0..100 : i {
+        switch (i % 6) {
+        case 0: out << "{\"type\":\"hello\",\"token\":\"tok-" << i * 7919 << "-abcdef0123456789\"}";
+        case 1: out << "{\"type\":\"find_match\",\"game\":\"magic\",\"id\":" << i << "}";
+        case 2: out << "{\"type\":\"choose\",\"decision\":" << i << ",\"player\":" << i % 2 + 1
+                    << ",\"choice\":[[\"offer\",\"pass\"]]}";
+        case 3: out << "{\"type\":\"chosen\",\"id\":" << i << ",\"decision\":" << i << "}";
+        case 4: out << "{\"type\":\"offers\",\"decision\":" << i << ",\"requests\":[{\"answerer\":" << i % 2 + 1
+                    << ",\"player\":" << i % 2 + 1 << ",\"kind\":\"one_of\",\"offers\":[[\"pass\"],[\"play\",\"c" << i
+                    << "\"],[\"cast\",\"c" << i + 1 << "\"]]}]}";
+        case 5: out << "{\"type\":\"error\",\"id\":" << i << ",\"code\":\"stale_decision\",\"message\":\"that decision is over\"}";
+        }
+        out << "\n";
+    }
+    return out;
+}
+
+
+// `text` written to OUT_DIR/name unless the file is there.
+function put(const string name, const string text) -> void {
+    const string path = join(OUT_DIR, name);
+    if (exists(path)) {
+        print(`  {name}: kept`);
+        return;
+    }
+    if (len(text) == 0) {
+        print(`  {name}: nothing to write`);
+        return;
+    }
+    must(write_text(path, text));
+    print(`  {name}: {len(text)} bytes`);
+}
+
+function fetched(const string url) -> string {
+    HttpResult<HttpResponse> r = http_get(url);
+    if (r.tag != HttpResult<HttpResponse>::ok) {
+        print(`  http_get {url} failed: {r.error}`);
+        return "";
+    }
+    if (r.ok.status != 200) {
+        print(`  http_get {url} returned status {r.ok.status}`);
+        return "";
+    }
+    return r.ok.body;
+}
+
+function copied(const string path) -> string {
+    Result<string, string> r = read_text(path);
+    if (r.tag != Result<string, string>::ok) {
+        print(`  cannot read {path}: {r.error}`);
+        return "";
+    }
+    return r.ok;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = [
+        str_opt("uge", 'u', "a uge checkout to copy its data files from"),
+        str_opt("view", 'v', "a uge view message to copy as view_pairs.json")
+    ];
+    ArgsResult<ArgResult> pa = parse_args_strict(args_view(argc, argv), specs);
+    if (pa.tag != Result<string, ArgResult>::ok) {
+        print(`json_corpus: {pa.error}`);
+        print(format_usage("json_corpus", specs));
+        return 2;
+    }
+    must(mkdir(OUT_DIR));
+    print(`json_corpus -> {OUT_DIR}`);
+    put("small_objects.json", small_objects());
+    put("large_objects.json", large_objects());
+    put("tiny.jsonl", tiny_messages());
+    const string view = pa.ok.get_str_or("view", "");
+    if (len(view) > 0) { put("view_pairs.json", copied(view)); }
+    const string uge = pa.ok.get_str_or("uge", "");
+    if (len(uge) > 0) {
+        put("magic_game.json", copied(join(uge, "phorm/tests/magic_game.json")));
+        put("magic_cards.json", copied(join(uge, "phorm/tests/magic_cards.json")));
+    }
+    put("twitter.json", exists(TWITTER_CLONE) ? copied(TWITTER_CLONE) : fetched(DATA_URL + "twitter.json"));
+    put("canada.json", fetched(DATA_URL + "canada.json"));
+    put("citm_catalog.json", fetched(DATA_URL + "citm_catalog.json"));
+    return 0;
+}

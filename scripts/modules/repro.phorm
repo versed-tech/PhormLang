@@ -1,0 +1,135 @@
+// repro -- the printing floor for a scratch repro, and NOTHING else.
+//
+// WHY THIS EXISTS. A repro that opens with `import std;` compiles memory, array,
+// string, result, optional, pair, umap, uset, omap, oset, io, comprehension, os,
+// macro, structs, algorithm, rng, math, datetime, fs and encoding: twenty-odd
+// modules of codegen wrapped around the handful of instructions actually under
+// investigation. That is the wrong background for a CODEGEN bug -- it slows every
+// compile in a bisect, it buries the function under test in a
+// `PHORM_DUMP_PASS_FN` / `dump-code` capture, and it means the program you are
+// minimizing is never actually minimal.
+//
+// `import string;` is the smaller version of the same mistake. It is what
+// registers the backtick `#literal` handler, so it is the usual reflex when a
+// repro will not compile -- but `string` imports `array`, so the reflex still
+// drags a generic container, its growth path and its destructor into the build.
+//
+// So this module IMPORTS NOTHING. It formats integers and doubles itself, into a
+// caller-supplied `char` buffer, and prints through the `print` intrinsic, which
+// takes a `char*`. The cost of that is no backtick interpolation in a repro that
+// imports only this -- use the check helpers, which compose a whole line
+// themselves:
+//
+//     import repro;
+//     function main() -> int {
+//         return check_u("horner(1)", horner(1), 8);
+//     }
+//     // [FAIL] horner(1): got 2 want 8
+//
+// Use `import std;` in a repro only when the repro is ABOUT std.
+//
+// The formatting itself lives in `fmt_min`, which imports nothing either:
+// `array`'s bounds-check panic needs the same digit loop and cannot reach
+// `string` for the same reason this module cannot.
+import fmt_min;
+
+// `append` / `to_string_u` / `to_string_i` / `to_string_d` come from `fmt_min`
+// (imported above) and are used unchanged below.
+
+// ---------------------------------------------------------------------------
+// Checks. Each PRINTS the values on failure and returns 1, so `main` can sum
+// them into its exit code -- a repro that reports only an exit code makes you
+// edit and re-run it to find out what it actually computed.
+// ---------------------------------------------------------------------------
+
+function repro_head(char* line, char* label, bool pass) -> size_t {
+    size_t n = 0;
+    if (pass) { n = append(line, n, "[ok]   "); }
+    else      { n = append(line, n, "[FAIL] "); }
+    return append(line, n, label);
+}
+
+export function check_u(char* label, u64 got, u64 want) -> int {
+    char<256> line;
+    char<24> num;
+    bool pass = got == want;
+    size_t n = repro_head(begin(line), label, pass);
+    if (pass) {
+        n = append(begin(line), n, " = ");
+        n = append(begin(line), n, to_string_u(got, begin(num)));
+        print(begin(line));
+        return 0;
+    }
+    n = append(begin(line), n, ": got ");
+    n = append(begin(line), n, to_string_u(got, begin(num)));
+    n = append(begin(line), n, " want ");
+    n = append(begin(line), n, to_string_u(want, begin(num)));
+    print(begin(line));
+    return 1;
+}
+
+export function check_i(char* label, i64 got, i64 want) -> int {
+    char<256> line;
+    char<24> num;
+    bool pass = got == want;
+    size_t n = repro_head(begin(line), label, pass);
+    if (pass) {
+        n = append(begin(line), n, " = ");
+        n = append(begin(line), n, to_string_i(got, begin(num)));
+        print(begin(line));
+        return 0;
+    }
+    n = append(begin(line), n, ": got ");
+    n = append(begin(line), n, to_string_i(got, begin(num)));
+    n = append(begin(line), n, " want ");
+    n = append(begin(line), n, to_string_i(want, begin(num)));
+    print(begin(line));
+    return 1;
+}
+
+// `tol` is an ABSOLUTE tolerance and it is required: an FP repro that compares
+// with `==` is usually asking the wrong question, and hiding a default here
+// would make which question it asked invisible at the call site.
+export function check_d(char* label, double got, double want, double tol) -> int {
+    char<256> line;
+    char<32> num;
+    double diff = got - want;
+    if (diff < 0.0) { diff = -diff; }
+    bool pass = diff <= tol;
+    size_t n = repro_head(begin(line), label, pass);
+    if (pass) {
+        n = append(begin(line), n, " = ");
+        n = append(begin(line), n, to_string_d(got, begin(num)));
+        print(begin(line));
+        return 0;
+    }
+    n = append(begin(line), n, ": got ");
+    n = append(begin(line), n, to_string_d(got, begin(num)));
+    n = append(begin(line), n, " want ");
+    n = append(begin(line), n, to_string_d(want, begin(num)));
+    print(begin(line));
+    return 1;
+}
+
+// The loop form: `check_u_at("horner", i, got, want)` prints `horner[3]`. A check
+// inside a `for` is the common repro shape, and without an index every failing
+// line reads identically.
+export function check_u_at(char* label, i64 idx, u64 got, u64 want) -> int {
+    char<256> tag;
+    char<24> num;
+    size_t n = append(begin(tag), 0, label);
+    n = append(begin(tag), n, "[");
+    n = append(begin(tag), n, to_string_i(idx, begin(num)));
+    n = append(begin(tag), n, "]");
+    return check_u(begin(tag), got, want);
+}
+
+// Trace a value without a comparison -- the `print` you reach for mid-repro.
+export function say_i(char* label, i64 v) -> void {
+    char<256> line;
+    char<24> num;
+    size_t n = append(begin(line), 0, label);
+    n = append(begin(line), n, " = ");
+    n = append(begin(line), n, to_string_i(v, begin(num)));
+    print(begin(line));
+}

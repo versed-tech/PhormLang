@@ -1,0 +1,62 @@
+// Induction-variable shapes -- bench tool input (pure module, no imports).
+//
+// Three loops whose cost is how the counter and the address are carried. The ratio,
+// the start value and
+// the stride move with the outer iteration or come from the caller, so no pass can
+// collapse a call into a constant.
+
+// geom_series: a geometric recurrence `s = s * r + 1` with r moving per pass. Hypothesis: no
+// closed form exists for a variable ratio, so this is the multiply-add chain itself.
+export function geom_series(int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int r = 3 + t % 8;
+        int s = 0;
+        int i = 0;
+        while (i < n) {
+            s = s * r + 1;
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+// countdown_iv: counted DOWN, the body reading the counter. Hypothesis: the trip count of a
+// decrementing IV (SCEV howFarToZero) and addressing off a down-counting index.
+export function countdown_iv(int* a, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int k = n;
+        while (k > 0) {
+            s = s + a[k - 1] * k;
+            --k;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+// strided_sum: a constant stride that is not a power of two. Hypothesis: `a[i * 3]`
+// strength-reduces to a pointer bump instead of a multiply per element.
+export function strided_sum(int* a, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int m = n / 3;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int i = 0;
+        while (i < m) {
+            s = s + a[i * 3];
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}

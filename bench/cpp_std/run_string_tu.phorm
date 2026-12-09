@@ -1,0 +1,137 @@
+// run_string_tu.phorm -- EXECUTION timing for the ported string, matched against
+// run_string_tu.cpp. Same contract and protocol as run_tu.phorm.
+//
+// Separate from string_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `string` and nothing else, or its number is mostly fixed cost. This
+// one imports std freely: nothing here affects the timed region.
+//
+// FOUR WORKLOADS, and they are chosen so each isolates ONE thing:
+//
+//   lifecycle -- both exerciser bodies in a loop. Allocation-dominated, and the two sides do NOT
+//                share an allocator (phorm reaches PhormAllocator, the port calls std::malloc), so this
+//                row is "string PLUS its allocator" and is NOT evidence about codegen.
+//
+//   search    -- `find` over a prebuilt heap-backed haystack with a LONG needle, so every call
+//                takes the Boyer-Moore-Horspool arm. THE codegen row for this module: the inner
+//                loop is a memcmp plus a table-indexed skip, and whether the skip table's build
+//                hoists out of the repeated calls is the question. No allocation in the timed
+//                region.
+//
+//   sso       -- construct/destroy SHORT strings (<= 14 bytes) in a loop. The SSO arm allocates
+//                NOTHING on either side, so this is the one row here that is pure codegen with no
+//                allocator component at all -- it measures the inline-buffer path and the `info`
+//                byte decode that every accessor pays.
+//
+//   build     -- append in a loop from empty, crossing the SSO boundary into the heap every
+//                iteration. The growth path: ensure_capacity's SSO->heap transition plus Array's
+//                doubling. Allocator-inclusive by nature, and kept separate from `lifecycle` so
+//                the growth cost is not averaged into the exerciser's other work.
+//
+// Kept in lockstep with run_string_tu.cpp: same workloads, same order, same sizes.
+import std;
+import exercise_string;
+import tu_iters;
+
+// A haystack big enough that BMH's skip actually skips, and heap-backed so `data()` takes the
+// non-inline arm.
+const size_t HAY_REPS = 64;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle   = iters_for(&iters, "lifecycle");
+    size_t n_search      = iters_for(&iters, "search");
+    size_t n_sso         = iters_for(&iters, "sso");
+    size_t n_build       = iters_for(&iters, "build");
+    size_t n_sv_traverse = iters_for(&iters, "sv_traverse");
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it {
+        acc += exercise_string();
+        acc += exercise_string_view();
+    }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed region: this row exists to exclude allocation.
+    //
+    // THE MARKER IS AT THE END, deliberately. A phrase that straddles the first repeat boundary
+    // matches at offset 35, so BMH terminates after ~35 of 2816 bytes and the row measures
+    // almost nothing (0.7 us for five iterations). Putting the only match at the very end
+    // forces the full skip-loop scan, which is what this row is for.
+    string hay = "";
+    for 0..HAY_REPS : i { append(&hay, string("the quick brown fox jumps over the lazy dog ")); }
+    append(&hay, string("ZQX-unique-marker-XQZ"));
+    string needle = "ZQX-unique-marker-XQZ";    // 21 bytes -> the BMH arm, not the memchr arm
+
+    // THE START OFFSET VARIES WITH THE ITERATION so the call is not loop-invariant. `find(hay,
+    // needle)` with both operands fixed is hoistable out of the loop, and a compiler that hoists
+    // it measures one search while one that does not measures `iters` of them -- which is a
+    // difference between compilers, not between codegen for the search. `it & 3` keeps the scan
+    // essentially full while making every call distinct.
+    size_t hits = 0;
+    auto t1 = timer_start();
+    for 0..n_search : it {
+        size_t at = find(hay, needle, it & 3);
+        if (at != NPOS) { hits += at; }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    // SSO only: no allocation on either side, so this is pure codegen.
+    size_t ssoAcc = 0;
+    auto t2 = timer_start();
+    for 0..n_sso : it {
+        string a = "short";
+        string b = "0123456789abcd";          // exactly SSO_MAX
+        ssoAcc += len(a) + len(b);
+        ssoAcc += size_t(charAt(b, 13) == 'd' ? 1 : 0);
+    }
+    double usC = timer_elapsed_us(t2);
+
+    // Growth: from empty across the SSO boundary into the heap, every iteration.
+    size_t buildAcc = 0;
+    auto t3 = timer_start();
+    for 0..n_build : it {
+        string acc2 = "";
+        for 0..8 : k { append(&acc2, string("abcdef")); }
+        buildAcc += len(acc2);
+    }
+    double usD = timer_elapsed_us(t3);
+
+    // STRING_VIEW ELEMENT WALK. The three rows above all take `string`, a CLEANUP type that
+    // is therefore already borrowed, so none of them can see the by-value-versus-pointer
+    // receiver question at all. A `string_view` is a pointer plus a length: 16 bytes, no
+    // cleanup, which is exactly the shape `passByPointer` hands over through a private stack
+    // slot with a memcpy at every call. `span<T>` is the same 16-byte shape and that copy cost
+    // it 1.66x on its traverse row, so this is the row that says whether string_view pays the
+    // same toll.
+    //
+    // The view is built OUTSIDE the timed region and `charAt` is the accessor, so the loop is
+    // one receiver pass plus one indexed byte load per element and nothing else.
+    // THE BOUND IS HOISTED, and that is not tidying. `for 0..len(sv) : i` puts a
+    // receiver pass in the loop's own CONDITION, so the row would measure the
+    // accessor twice per element and, worse, confound the thing under test with
+    // itself -- the by-value arm paid an extra 16-byte copy per iteration purely
+    // to re-ask the length. Measured that way the row ran CoV 20.5%, against 1.4%
+    // for span's equivalent. Same mistake as end() in a loop condition, one level
+    // down.
+    string_view sv = hay;
+    size_t svLen = len(sv);
+    size_t svAcc = 0;
+    auto t4 = timer_start();
+    for 0..n_sv_traverse : it {
+        for 0..svLen : i { svAcc += size_t(charAt(sv, i)); }
+    }
+    double usE = timer_elapsed_us(t4);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT search {usB}`);
+    print(`BENCHRESULT sso {usC}`);
+    print(`BENCHRESULT build {usD}`);
+    print(`BENCHRESULT sv_traverse {usE}`);
+    print(`CHECKSUM sv_traverse {svAcc}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM search {hits}`);
+    print(`CHECKSUM sso {ssoAcc}`);
+    print(`CHECKSUM build {buildAcc}`);
+    return 0;
+}

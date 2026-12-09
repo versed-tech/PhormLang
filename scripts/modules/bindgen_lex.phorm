@@ -1,0 +1,456 @@
+// bindgen_lex.phorm — C declaration lexer with first-class comment tokens.
+// Built on parsing.ParseState; comments are tokens (not discarded).
+
+import parsing;
+import string;
+import array;
+import result;
+
+export enum CTokKind : u8 {
+    Eof,
+    Ident,
+    IntLit,
+    FloatLit,
+    StrLit,
+    CharLit,
+    LineComment,
+    BlockComment,
+    Hash,
+    LParen, RParen,
+    LBrace, RBrace,
+    LBracket, RBracket,
+    Star, Amp, Semi, Comma, Eq,
+    Plus, Minus, Slash, Percent, Bang, Tilde, Caret, Pipe,
+    Lt, Gt, Dot, Colon, Question,
+    Ellipsis,           // ...
+    Arrow,              // ->
+    Shl, Shr,           // << >>
+    EqEq, BangEq, Le, Ge, AndAnd, OrOr,
+    Other               // unrecognized single byte (kept so PP can skip)
+};
+
+export struct CToken {
+    CTokKind kind;
+    string text;        // owned copy of lexeme (incl. comment body text)
+    int line;
+    int col;
+    bool leading_ws;    // true if whitespace (not comment) preceded this token on the line
+};
+
+export struct LexResult {
+    CToken[] tokens;
+    string[] strip_log;
+};
+
+function make_tok(CTokKind kind, string text, int line, int col, bool leading_ws) -> CToken {
+    CToken t;
+    t.kind = kind;
+    t.text = text;
+    t.line = line;
+    t.col = col;
+    t.leading_ws = leading_ws;
+    return t;
+}
+
+function push_tok(CToken[]* out, CTokKind kind, string text, int line, int col, bool leading_ws) -> void {
+    push(out, make_tok(kind, text, line, col, leading_ws));
+}
+
+function scan_ident_text(ParseState* ps) -> string {
+    string_view sv = scan_while(ps, is_ident_continue);
+    return sv;
+}
+
+function scan_number(ParseState* ps) -> CTokKind {
+    // hex / decimal / float-ish; keep lexeme as text, classify Float if '.' or [eE]
+    bool is_float = false;
+    if (peek(ps) == '0' && (peek_at(ps, 1) == 'x' || peek_at(ps, 1) == 'X')) {
+        advance(ps); advance(ps);
+        while (!at_end(ps) && (is_hex(peek(ps)) || peek(ps) == '\'')) { advance(ps); }
+        // optional u/l suffixes
+        while (!at_end(ps)) {
+            char c = peek(ps);
+            if (c == 'u' || c == 'U' || c == 'l' || c == 'L') { advance(ps); }
+            else { break; }
+        }
+        return CTokKind::IntLit;
+    }
+    while (!at_end(ps) && (is_digit(peek(ps)) || peek(ps) == '\'')) { advance(ps); }
+    if (!at_end(ps) && peek(ps) == '.') {
+        is_float = true;
+        advance(ps);
+        while (!at_end(ps) && (is_digit(peek(ps)) || peek(ps) == '\'')) { advance(ps); }
+    }
+    if (!at_end(ps) && (peek(ps) == 'e' || peek(ps) == 'E')) {
+        is_float = true;
+        advance(ps);
+        if (!at_end(ps) && (peek(ps) == '+' || peek(ps) == '-')) { advance(ps); }
+        while (!at_end(ps) && is_digit(peek(ps))) { advance(ps); }
+    }
+    while (!at_end(ps)) {
+        char c = peek(ps);
+        if (c == 'f' || c == 'F' || c == 'u' || c == 'U' || c == 'l' || c == 'L') {
+            if (c == 'f' || c == 'F') { is_float = true; }
+            advance(ps);
+        } else { break; }
+    }
+    return is_float ? CTokKind::FloatLit : CTokKind::IntLit;
+}
+
+function scan_string(ParseState* ps, char quote) -> Result<string, string> {
+    advance(ps); // opening quote
+    size_t start = ps.pos;
+    while (!at_end(ps)) {
+        char c = peek(ps);
+        if (c == quote) {
+            string body = subview(ps.input, start, ps.pos - start);
+            advance(ps);
+            // include quotes in text for fidelity
+            return Result<string, string>::ok(`{quote}{body}{quote}`);
+        }
+        if (c == '\\') {
+            advance(ps);
+            if (!at_end(ps)) { advance(ps); }
+            continue;
+        }
+        if (c == '\n') {
+            return Result<string, string>::error(parse_error(ps, "unterminated string literal"));
+        }
+        advance(ps);
+    }
+    return Result<string, string>::error(parse_error(ps, "unterminated string literal"));
+}
+
+// The identifier a C++ raw string literal starts with, when the next byte is its quote.
+function is_raw_string_prefix(string id) -> bool {
+    return id == "R" || id == "u8R" || id == "uR" || id == "UR" || id == "LR";
+}
+
+// A C++ raw string `R"delim( ... )delim"`, positioned at its opening quote; `prefix` (R, u8R,
+// ...) was already consumed. Text = the whole literal, prefix included. Nothing inside is an
+// escape or a token, and it may span lines -- C++ source embedding other source (a test's
+// program text) is where it shows up.
+function scan_raw_string(ParseState* ps, string prefix) -> Result<string, string> {
+    const size_t start = ps.pos;
+    advance(ps); // opening quote
+    string delim;
+    while (!at_end(ps) && peek(ps) != '(') {
+        const char c = peek(ps);
+        if (c == ')' || c == '\\' || c == '"' || is_ws(c) || len(delim) >= 16) {
+            return Result<string, string>::error(parse_error(ps, "malformed raw string delimiter"));
+        }
+        push_back(&delim, c);
+        advance(ps);
+    }
+    if (at_end(ps)) {
+        return Result<string, string>::error(parse_error(ps, "unterminated raw string literal"));
+    }
+    advance(ps); // (
+    string close = ")" + delim + "\"";
+    while (!at_end(ps)) {
+        if (peek(ps) == ')' && remaining(ps) >= len(close) &&
+            _raw_match(ps.input.ptr +@ ps.pos, data(close), len(close))) {
+            advance_by(ps, len(close));
+            return Result<string, string>::ok(prefix + string(subview(ps.input, start, ps.pos - start)));
+        }
+        advance(ps);
+    }
+    return Result<string, string>::error(parse_error(ps, "unterminated raw string literal"));
+}
+
+// A Phorm backtick literal, positioned at its opening backtick. It may span lines; a backslash
+// escapes the next byte. Text = the whole literal.
+function scan_backtick(ParseState* ps) -> Result<string, string> {
+    const size_t start = ps.pos;
+    advance(ps);
+    while (!at_end(ps)) {
+        const char c = advance(ps);
+        if (c == '`') { return Result<string, string>::ok(string(subview(ps.input, start, ps.pos - start))); }
+        if (c == '\\' && !at_end(ps)) { advance(ps); }
+    }
+    return Result<string, string>::error(parse_error(ps, "unterminated backtick literal"));
+}
+
+function scan_line_comment(ParseState* ps) -> string {
+    // includes //
+    size_t start = ps.pos;
+    while (!at_end(ps) && peek(ps) != '\n') { advance(ps); }
+    return subview(ps.input, start, ps.pos - start);
+}
+
+function scan_block_comment(ParseState* ps) -> Result<string, string> {
+    size_t start = ps.pos;
+    advance(ps); advance(ps); // /*
+    while (!at_end(ps)) {
+        if (peek(ps) == '*' && peek_at(ps, 1) == '/') {
+            advance(ps); advance(ps);
+            return Result<string, string>::ok(string(subview(ps.input, start, ps.pos - start)));
+        }
+        advance(ps);
+    }
+    return Result<string, string>::error(parse_error(ps, "unterminated block comment"));
+}
+
+// Lex a full C translation unit (single file text). Does not preprocess. Also reads C++ raw
+// strings and Phorm backtick literals, so it tokenizes C++ and Phorm source as well.
+export function lex_c(string_view src) -> Result<string, LexResult> {
+    ParseState ps = src;
+    LexResult result;
+    bool bol = true; // beginning of line (after ws/comments still track hash for PP)
+
+    while (!at_end(&ps)) {
+        bool leading_ws = false;
+        // Skip horizontal/vertical whitespace but remember it
+        while (!at_end(&ps) && is_ws(peek(&ps))) {
+            leading_ws = true;
+            char c = advance(&ps);
+            if (c == '\n') { bol = true; }
+        }
+        if (at_end(&ps)) { break; }
+
+        int line = ps.line;
+        int col = ps.col;
+        char c = peek(&ps);
+
+        // Comments
+        if (c == '/' && peek_at(&ps, 1) == '/') {
+            string t = scan_line_comment(&ps);
+            push_tok(&result.tokens, CTokKind::LineComment, t, line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '/' && peek_at(&ps, 1) == '*') {
+            Result<string, string> br = scan_block_comment(&ps);
+            if (br.tag == Result<string, string>::error) {
+                return Result<string, LexResult>::error(br.error);
+            }
+            push_tok(&result.tokens, CTokKind::BlockComment, br.ok, line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+
+        // Ident / keyword (keywords stay Ident; parser matches text)
+        if (is_ident_start(c)) {
+            string id = scan_ident_text(&ps);
+            if (peek(&ps) == '"' && is_raw_string_prefix(id)) {
+                Result<string, string> rr = scan_raw_string(&ps, id);
+                if (rr.tag == Result<string, string>::error) {
+                    return Result<string, LexResult>::error(rr.error);
+                }
+                push_tok(&result.tokens, CTokKind::StrLit, rr.ok, line, col, leading_ws);
+                bol = false;
+                continue;
+            }
+            push_tok(&result.tokens, CTokKind::Ident, id, line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+
+        // Number
+        if (is_digit(c)) {
+            size_t start = ps.pos;
+            CTokKind nk = scan_number(&ps);
+            string lit = subview(ps.input, start, ps.pos - start);
+            push_tok(&result.tokens, nk, lit, line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+
+        // Strings / chars
+        if (c == '"' || c == '\'') {
+            Result<string, string> sr = scan_string(&ps, c);
+            if (sr.tag == Result<string, string>::error) {
+                return Result<string, LexResult>::error(sr.error);
+            }
+            CTokKind sk = (c == '"') ? CTokKind::StrLit : CTokKind::CharLit;
+            push_tok(&result.tokens, sk, sr.ok, line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '`') {
+            Result<string, string> br = scan_backtick(&ps);
+            if (br.tag == Result<string, string>::error) {
+                return Result<string, LexResult>::error(br.error);
+            }
+            push_tok(&result.tokens, CTokKind::StrLit, br.ok, line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+
+        // Multi-char punct
+        if (c == '.' && peek_at(&ps, 1) == '.' && peek_at(&ps, 2) == '.') {
+            advance(&ps); advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::Ellipsis, "...", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '-' && peek_at(&ps, 1) == '>') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::Arrow, "->", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '<' && peek_at(&ps, 1) == '<') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::Shl, "<<", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '>' && peek_at(&ps, 1) == '>') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::Shr, ">>", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '=' && peek_at(&ps, 1) == '=') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::EqEq, "==", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '!' && peek_at(&ps, 1) == '=') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::BangEq, "!=", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '<' && peek_at(&ps, 1) == '=') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::Le, "<=", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '>' && peek_at(&ps, 1) == '=') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::Ge, ">=", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '&' && peek_at(&ps, 1) == '&') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::AndAnd, "&&", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+        if (c == '|' && peek_at(&ps, 1) == '|') {
+            advance(&ps); advance(&ps);
+            push_tok(&result.tokens, CTokKind::OrOr, "||", line, col, leading_ws);
+            bol = false;
+            continue;
+        }
+
+        // Single-char
+        advance(&ps);
+        CTokKind kind = CTokKind::Other;
+        if (c == '#') { kind = CTokKind::Hash; }
+        else if (c == '(') { kind = CTokKind::LParen; }
+        else if (c == ')') { kind = CTokKind::RParen; }
+        else if (c == '{') { kind = CTokKind::LBrace; }
+        else if (c == '}') { kind = CTokKind::RBrace; }
+        else if (c == '[') { kind = CTokKind::LBracket; }
+        else if (c == ']') { kind = CTokKind::RBracket; }
+        else if (c == '*') { kind = CTokKind::Star; }
+        else if (c == '&') { kind = CTokKind::Amp; }
+        else if (c == ';') { kind = CTokKind::Semi; }
+        else if (c == ',') { kind = CTokKind::Comma; }
+        else if (c == '=') { kind = CTokKind::Eq; }
+        else if (c == '+') { kind = CTokKind::Plus; }
+        else if (c == '-') { kind = CTokKind::Minus; }
+        else if (c == '/') { kind = CTokKind::Slash; }
+        else if (c == '%') { kind = CTokKind::Percent; }
+        else if (c == '!') { kind = CTokKind::Bang; }
+        else if (c == '~') { kind = CTokKind::Tilde; }
+        else if (c == '^') { kind = CTokKind::Caret; }
+        else if (c == '|') { kind = CTokKind::Pipe; }
+        else if (c == '<') { kind = CTokKind::Lt; }
+        else if (c == '>') { kind = CTokKind::Gt; }
+        else if (c == '.') { kind = CTokKind::Dot; }
+        else if (c == ':') { kind = CTokKind::Colon; }
+        else if (c == '?') { kind = CTokKind::Question; }
+
+        string chs = to_string(c);
+        push_tok(&result.tokens, kind, chs, line, col, leading_ws);
+        bol = (c == '\n');
+        // note: newline already handled in ws loop; Other for unknown
+    }
+
+    push_tok(&result.tokens, CTokKind::Eof, "", ps.line, ps.col, false);
+    return Result<string, LexResult>::ok(result);
+}
+
+export function tok_is_comment(CTokKind k) -> bool {
+    return k == CTokKind::LineComment || k == CTokKind::BlockComment;
+}
+
+// A LEADING comment keeps its line structure: one `//` per source line.
+//
+// The flattening `comment_to_phorm_line` does is right for a trailing comment,
+// which has to stay on the field's line, and wrong for a leading one -- a real C
+// header's doc comment is a paragraph, and collapsing it produces a single line
+// thousands of characters wide (raylib's banner is 4KB of it) that no editor
+// wraps usefully and no reviewer reads. Nothing is lost by keeping the breaks
+// the author wrote.
+//
+// Also drops the `*` column that C block comments are conventionally drawn with,
+// since it is decoration for the `/* */` form and is noise once each line is
+// already `//`.
+export function comment_to_phorm_block(string ctext) -> string {
+    if (len(ctext) >= 2 && charAt(ctext, 0) == '/' && charAt(ctext, 1) == '/') {
+        return ctext;
+    }
+    string inner = ctext;
+    if (len(inner) >= 4 && charAt(inner, 0) == '/' && charAt(inner, 1) == '*') {
+        size_t n = len(inner);
+        inner = subview(inner, 2, n - 4);
+    }
+    string out = "";
+    string_view[] lines = split(inner, '\n');
+    for (size_t i = 0; i < len(lines); ++i) {
+        string ln = lines[i];
+        ln = trim(ln);
+        // Strip the leading `*` of the drawn column, plus the space after it.
+        if (len(ln) > 0 && charAt(ln, 0) == '*') {
+            ln = subview(ln, 1, len(ln) - 1);
+            ln = trim(ln);
+        }
+        // A blank first or last line is the `/*` and `*/` sitting alone.
+        if (len(ln) == 0 && (i == 0 || i + 1 == len(lines))) { continue; }
+        if (len(out) > 0) { out = `{out}\n`; }
+        if (len(ln) == 0) { out = `{out}//`; } else { out = `{out}// {ln}`; }
+    }
+    if (len(out) == 0) { return "//"; }
+    return out;
+}
+
+export function comment_to_phorm_line(string ctext) -> string {
+    // // foo  -> // foo
+    // /* foo */ -> // foo  (flatten)
+    if (len(ctext) >= 2 && charAt(ctext, 0) == '/' && charAt(ctext, 1) == '/') {
+        return ctext;
+    }
+    // strip /* */ and prefix //
+    string inner = ctext;
+    if (len(inner) >= 4 && charAt(inner, 0) == '/' && charAt(inner, 1) == '*') {
+        // drop first 2 and last 2
+        size_t n = len(inner);
+        if (n >= 4) {
+            inner = subview(inner, 2, n - 4);
+        }
+    }
+    // collapse newlines to spaces for a single // line
+    string out = "//";
+    bool need_space = true;
+    for (size_t i = 0; i < len(inner); ++i) {
+        char ch = charAt(inner, i);
+        if (ch == '\n' || ch == '\r') {
+            need_space = true;
+            continue;
+        }
+        if (need_space) {
+            out = `{out} `;
+            need_space = false;
+        }
+        out = `{out}{ch}`;
+    }
+    return out;
+}

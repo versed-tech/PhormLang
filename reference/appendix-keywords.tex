@@ -1,0 +1,1144 @@
+% Appendix C: Keyword Reference
+
+\chapter{Keyword Reference}
+\label{app:keywords}
+
+This appendix provides a complete reference of all reserved keywords in Phorm,
+organized by category.
+
+\section{Control Flow Keywords}
+
+\subsection{if}
+
+Conditional execution based on boolean expression.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+if (condition) statement
+if (condition) statement else statement
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+if (x > 0) {
+    print("Positive");
+} else if (x < 0) {
+    print("Negative");
+} else {
+    print("Zero");
+}
+\end{lstlisting}
+
+\subsection{else}
+
+Alternate branch of \texttt{if} statement, executed when condition is false.
+
+\subsection{unless}
+
+Inverted conditional, equivalent to \texttt{if (!condition)}.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+unless (condition) statement
+unless (condition) statement else statement
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+unless (error) {
+    process_data();
+}
+\end{lstlisting}
+
+\subsection{while}
+
+Loop that executes while condition is true.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+while (condition) statement
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int i = 0;
+while (i < 10) {
+    print(i);
+    i++;
+}
+\end{lstlisting}
+
+\subsection{until}
+
+Loop that executes until condition becomes true, equivalent to \texttt{while (!condition)}.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+until (condition) statement
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int i = 0;
+until (i >= 10) {
+    print(i);
+    i++;
+}
+\end{lstlisting}
+
+\subsection{do}
+
+Do-while or do-until loop (body executes at least once).
+
+\textbf{Syntax:}
+\begin{lstlisting}
+do statement while (condition);
+do statement until (condition);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int i = 0;
+do {
+    print(i);
+    i++;
+} while (i < 10);
+\end{lstlisting}
+
+\subsection{for}
+
+For loop (C-style, range-based, or container iteration).
+
+\textbf{Syntax:}
+\begin{lstlisting}
+for (init; condition; increment) statement
+for start..end: variable statement
+for container: element statement
+\end{lstlisting}
+
+\textbf{Examples:}
+\begin{lstlisting}
+// C-style
+for (int i = 0; i < 10; i++) {
+    print(i);
+}
+
+// Range-based
+for 0..10: i {
+    print(i);
+}
+
+// Container
+int[] arr = [1, 2, 3];
+for arr: element {
+    print(element);
+}
+\end{lstlisting}
+
+\subsection{break}
+
+Exit from the innermost loop, optionally with a value.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+break;
+break expression;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+while (true) {
+    if (done) {
+        break;
+    }
+}
+
+int result = while (true) {
+    if (found) {
+        break value;
+    }
+};
+\end{lstlisting}
+
+\subsection{continue}
+
+Skip to next iteration of the innermost loop.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+continue;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+for 0..10: i {
+    if (i % 2 == 0) {
+        continue;  // Skip even numbers
+    }
+    print(i);
+}
+\end{lstlisting}
+
+\subsection{return}
+
+Return from a function, optionally with a value.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+return;
+return expression;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+function get_value() -> int {
+    return 42;
+}
+
+function print_message(string msg) -> void {
+    print(msg);
+    return;  // Optional in void functions
+}
+\end{lstlisting}
+
+\subsection{switch}
+
+Multi-way branching based on integral value. Uses \textbf{break-by-default} semantics:
+cases do not fall through unless explicitly requested with \texttt{fallthrough}.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+switch (expression) {
+    case value1:
+        statements
+    case value2, value3:
+        statements
+    default:
+        statements
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+switch (day) {
+    case 1, 2, 3, 4, 5:
+        return "Weekday";
+    case 6, 7:
+        return "Weekend";
+    default:
+        return "Invalid";
+}
+\end{lstlisting}
+
+\subsection{case}
+
+Introduce a case label in a switch statement. Multiple values can be comma-separated.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+case value:
+case value1, value2, value3:
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+switch (x) {
+    case 1:
+        print("One");
+    case 2, 3:
+        print("Two or Three");
+}
+\end{lstlisting}
+
+\subsection{default}
+
+Introduce the default case in a switch statement, executed when no other case matches.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+default:
+    statements
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+switch (x) {
+    case 1:
+        return "One";
+    default:
+        return "Other";
+}
+\end{lstlisting}
+
+\subsection{fallthrough}
+
+Explicitly fall through to the next case in a switch statement.
+Must be the last statement in a case body.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+fallthrough;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+switch (x) {
+    case 1:
+        print("One");
+        fallthrough;    // Continue to case 2
+    case 2:
+        print("One or Two");
+}
+\end{lstlisting}
+
+\section{Declaration Keywords}
+
+\subsection{function}
+
+Declare a named function.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+function name(parameters) -> return_type {
+    // Body
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+function add(int a, int b) -> int {
+    return a + b;
+}
+\end{lstlisting}
+
+\subsection{Constructors (no keyword)}
+
+There is no \texttt{constructor} keyword. A constructor is just a
+function whose name matches a registered type and whose return type is
+that type. Declared with \texttt{function} like any other function;
+the compiler classifies it as a constructor based on
+name-and-return-type, then routes \texttt{Type(args)} call sites to it
+through normal overload resolution.
+
+The compiler classifies a registered \texttt{function T(...) -> T} by
+parameter shape:
+\begin{itemize}
+    \item \textbf{Default}: zero parameters
+    \item \textbf{Copy}: single \texttt{T*} parameter
+    \item \textbf{Move}: single \texttt{T\&\&} parameter
+    \item \textbf{Converting / parameterized}: anything else
+\end{itemize}
+
+\textbf{Syntax:}
+\begin{lstlisting}
+function StructType() -> StructType {
+    StructType r;
+    // ...build r...
+    return r;
+}
+
+function StructType(StructType* src) -> StructType {  // copy ctor
+    StructType r; ...; return r;
+}
+
+// Generic form:
+function<T> GenericStruct() -> GenericStruct<T> {
+    GenericStruct<T> r; ...; return r;
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+struct Counter {
+    int value;
+};
+
+function Counter(int initial) -> Counter {
+    Counter r; r.value = initial + 100; return r;
+}
+
+Counter c = Counter(5);    // c.value = 105
+Counter z;                 // pure zero-init: z.value = 0, no constructor call
+\end{lstlisting}
+
+\subsection{destructor}
+
+Declare a destructor for a struct type. The form is
+\texttt{destructor T \{ body \}} (or \texttt{destructor<T> Name<T>}
+for generics) --- no parameter list, no \texttt{-> void} annotation.
+The value receiver is the implicit \texttt{this}.
+
+Called automatically at scope exit. The destructor must be a safe
+no-op on all-zero bytes (the zero-safe-destructor contract); the
+compiler enforces this at build time via \texttt{\#run}-wrapped
+validation.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+destructor StructType {
+    // Cleanup logic; access fields through `this`
+}
+
+// Generic form:
+destructor<T> GenericStruct<T> {
+    // Cleanup using T -- `this` is `GenericStruct<T>*`
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int g_count = 0;
+
+struct Tracked {
+    int id;
+};
+
+destructor Tracked {
+    if (this.id != 0) {     // zero-safe: skip the bookkeeping on all-zero bytes
+        g_count = g_count + 1;
+    }
+}
+
+{
+    Tracked t = Tracked(1);
+}   // destructor runs: g_count = 1
+\end{lstlisting}
+
+\subsection{this}
+
+Reserved keyword. Inside a destructor body, \texttt{this} is the value
+receiver --- a pointer to the value being destroyed. Field access
+uses the regular auto-deref path: \texttt{this.field} reads/writes the
+field.
+
+\texttt{this} only resolves inside a destructor body. (The actor
+intrinsic that returns the current actor's handle is \texttt{self()},
+a separate keyword for a separate concept.)
+
+\subsection{struct}
+
+Declare a struct type with named fields.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+struct name {
+    type field1;
+    type field2;
+    // ...
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+struct Point {
+    int x;
+    int y;
+}
+
+Point p = Point{10, 20};
+\end{lstlisting}
+
+\subsection{enum}
+
+Declare an enumeration type (discriminated union with optional payloads).
+
+\textbf{Syntax:}
+\begin{lstlisting}
+enum name : tag_type {
+    VARIANT1,
+    VARIANT2(payload_type),
+    // ...
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+// Simple enum
+enum Color : u8 { Red, Green, Blue }
+
+// Enum with payloads
+enum Result : u8 { Ok(int), Error(string) }
+
+// Construction and access
+Color c = Color::Red;
+Result r = Result::Ok(42);
+
+// Tag comparison
+if (r.tag == Result::Ok) {
+    int value = r.Ok;   // Access payload
+}
+\end{lstlisting}
+
+\textbf{Tag types:} \texttt{u8} (default), \texttt{u16}, \texttt{u32}, \texttt{u64}
+
+\subsection{lambda}
+
+Create an anonymous function (lambda expression). Lambdas cannot capture variables
+from enclosing scope --- use \texttt{closure} for that.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+lambda (parameters) -> return_type {
+    // Body - can only use parameters and locals
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+auto add = lambda (int a, int b) -> int {
+    return a + b;
+};
+
+int result = add(10, 20);  // result = 30
+\end{lstlisting}
+
+\subsection{closure}
+
+Create an anonymous function that captures variables from enclosing scope.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+closure (parameters) -> return_type {
+    // Body - can use captured variables
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int multiplier = 3;
+auto times_n = closure (int x) -> int {
+    return x * multiplier;  // captures multiplier by value
+};
+
+int result = times_n(5);   // result = 15
+\end{lstlisting}
+
+\subsection{coroutine}
+
+Declare a coroutine function that can yield values and be resumed.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+coroutine name(parameters) -> return_type {
+    // Body with yield statements
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+coroutine counter(int max) -> int {
+    int i = 0;
+    while (i < max) {
+        yield i;
+        i = i + 1;
+    }
+}
+
+auto c = counter(3);
+auto r = resume(c);   // r.Value = 0
+r = resume(c);        // r.Value = 1
+r = resume(c);        // r.Value = 2
+\end{lstlisting}
+
+\subsection{yield}
+
+Suspend a coroutine and return a value to the caller.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+yield expression;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+coroutine fibonacci() -> int {
+    int a = 0;
+    int b = 1;
+    while (true) {
+        yield a;
+        int temp = a;
+        a = b;
+        b = temp + b;
+    }
+}
+\end{lstlisting}
+
+\subsection{move}
+
+Transfer ownership of a variable, invalidating the source. Produces an rvalue
+reference (\texttt{T\&\&}).
+
+\textbf{Syntax:}
+\begin{lstlisting}
+move(variable)
+\end{lstlisting}
+
+\textbf{Rules:}
+\begin{itemize}
+    \item The argument is a place: a variable, a field, an element or \texttt{*p}; only a
+          variable moved whole is tracked by name
+    \item Using a moved variable is a compile-time error
+    \item \texttt{move()} of a POD (a type with no cleanup) is a plain copy: the source is
+          neither zeroed nor marked moved, and a POD binds a \texttt{T\&\&} parameter
+    \item Refused: a by-value parameter or a part of one (a borrow of the caller's
+          variable; a function's, closure's or lambda's), and a \texttt{const} value. A
+          global moved out is left empty and readable everywhere
+    \item The positions that consume an owning argument (\texttt{send}, \texttt{spawn},
+          \texttt{monitor}, coroutine calls) take it only as a temporary,
+          \texttt{move(x)} or \texttt{clone(x)}
+    \item Ownership only transfers to a target that takes it---a \texttt{T\&\&}
+          parameter or an owning variable initializer. Into an ordinary
+          \emph{borrowed} parameter, \texttt{move()} degrades to a borrow: the
+          source is still marked moved-from, but the caller keeps ownership and
+          drops the value at scope end, so \texttt{f(move(x))} on a borrowed
+          parameter is equivalent to \texttt{f(x)} for ownership purposes
+\end{itemize}
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] a = [1, 2, 3];
+int[] b = move(a);      // Ownership transfers, a is invalidated
+// print(a);            // Compile error: use of moved variable 'a'
+
+int[][] list = [];
+push(list, move(b));    // Move into container, no deep copy
+\end{lstlisting}
+
+See Chapter~\ref{ch:memory} for details on move semantics and rvalue references.
+
+\subsection{with}
+
+Create a scope for implicit member access.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+with expression {
+    // Inside: .field accesses fields of expression
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+struct Particle {
+    float x;
+    float y;
+    float vx;
+    float vy;
+}
+
+Particle p = Particle{0.0, 0.0, 1.0, 1.0};
+
+with p {
+    .x += .vx * dt;
+    .y += .vy * dt;
+}
+\end{lstlisting}
+
+\subsection{\#from}
+
+Import external functions from a library. \texttt{\#from} is a \emph{directive},
+not a keyword, so \texttt{from} remains an ordinary identifier and can be used as
+a variable or field name.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+#from "library.dll" {
+    extern function name(params) -> return_type;
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+#from "msvcrt.dll" {
+    extern function abs(int x) -> int;
+    extern function strlen(char* s) -> size_t;
+}
+
+int result = abs(-42);  // result = 42
+\end{lstlisting}
+
+A cross-platform library has two names. Rather than duplicating the extern list
+under \texttt{\#if}, the library path itself may be a comptime selector whose
+every branch is a single string literal, resolved at parse time:
+
+\begin{lstlisting}
+#from #if (PLATFORM == "Windows") "msvcrt.dll" #else "libm.so.6" #endif {
+    extern function sin(double x) -> double;
+}
+\end{lstlisting}
+
+\subsection{extern}
+
+Declare an external function from a C library. Must be used inside a \texttt{\#from} block.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+extern function name(parameters) -> return_type;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+#from "kernel32.dll" {
+    extern function GetCurrentProcessId() -> int;
+}
+
+int pid = GetCurrentProcessId();
+\end{lstlisting}
+
+\section{Type Keywords}
+
+\subsection{Primitive Types}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{7cm}}
+\toprule
+\textbf{Keyword} & \textbf{Size} & \textbf{Description} \\
+\midrule
+\texttt{int} & 32 bits & Signed integer (matches C's int) \\
+\texttt{float} & 32 bits & Single-precision floating-point \\
+\texttt{double} & 64 bits & Double-precision floating-point \\
+\texttt{char} & 8 bits & ASCII character \\
+\texttt{bool} & 8 bits & Boolean (true/false) \\
+\texttt{string} & 16 bytes & The \texttt{string} module's struct, with SSO (not a keyword) \\
+\texttt{void} & --- & Absence of value (return type only) \\
+\bottomrule
+\end{tabular}
+\caption{Primitive type keywords}
+\end{table}
+
+\textbf{Example:}
+\begin{lstlisting}
+int x = 42;
+float pi = 3.14;
+double precise = 3.14159265359;
+char letter = 'A';
+bool flag = true;
+string message = "Hello";
+\end{lstlisting}
+
+\subsection{auto}
+
+Automatic type deduction from initializer.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+auto identifier = expression;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+auto x = 42;            // Deduced as int
+auto y = 3.14;          // Deduced as double
+auto s = "hello";       // Deduced as string
+auto arr = [1, 2, 3];   // Deduced as int[]
+\end{lstlisting}
+
+\subsection{const}
+
+Mark a variable, parameter, or loop binding as immutable.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+const type identifier = expression;   // variable
+function f(const T x) -> void { }     // parameter
+for xs : const elem { }               // container-for binding
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+const int MAX_SIZE = 100;
+const float PI = 3.14159;
+
+// MAX_SIZE = 200;  // Error: cannot modify const
+\end{lstlisting}
+
+\textbf{const is shallow}, as in C and C++. Marking a struct \texttt{const}
+forbids assigning or rebinding its fields, not writing through the pointers it
+holds: a pointer field of a const struct is a \texttt{T* const}, whose pointee
+is as writable as the field's type says. A copy of a const value is a mutable
+one.
+
+\begin{lstlisting}
+struct Box { int* p; const int* q; };
+
+function f(const Box b, int* r) -> int {
+    b.p[0] = 99;      // fine: p points at a mutable int
+    // b.p =@ r;      // Error: the field itself is const
+    // b.q[0] = 1;    // Error: q points at a const int
+    return b.p[0];
+}
+\end{lstlisting}
+
+A read-only \emph{view} comes from the API, as in C++: a \texttt{const}
+container or \texttt{span} binds only its const readers, which hand back a
+\texttt{const T*} or a value, so one type plus \texttt{const} still expresses
+both.
+
+\textbf{Adding const is implicit; removing it is not.} A non-\texttt{const}
+argument binds to a \texttt{const} parameter, so a function that only reads its
+argument should say so without burdening callers. The reverse is rejected -- a
+\texttt{const} value does not bind to a non-\texttt{const} parameter.
+
+\begin{lstlisting}
+function sum(const int[] xs) -> int { }
+
+int[] v;
+sum(v);            // OK: adding const is implicit
+\end{lstlisting}
+
+\textbf{const works on generic parameters}, and participates in deduction the
+same way: a top-level \texttt{const} on a parameter does not affect which type
+argument is deduced.
+
+\begin{lstlisting}
+struct<T> View { T* ptr; size_t length; };
+
+function<T> sum2(const View<T> v) -> T {
+    // v.ptr[0] = 0;      // Error: const is enforced inside the instantiation
+    return v.ptr[0] + v.ptr[1];
+}
+
+View<int> v;
+sum2(v);           // deduces T = int from a non-const argument
+\end{lstlisting}
+
+\subsection{threadlocal}
+
+Give a global one instance per operating-system thread (section~\ref{sec:threadlocal}).
+
+\textbf{Syntax:}
+\begin{lstlisting}
+threadlocal type identifier [= expression];
+\end{lstlisting}
+
+A global only, and not together with \texttt{const}.
+
+\section{Literal Keywords}
+
+\subsection{true}
+
+Boolean true literal (value: 1).
+
+\textbf{Type:} \texttt{bool}
+
+\textbf{Example:}
+\begin{lstlisting}
+bool flag = true;
+if (flag) {
+    print("Flag is set");
+}
+\end{lstlisting}
+
+\subsection{false}
+
+Boolean false literal (value: 0).
+
+\textbf{Type:} \texttt{bool}
+
+\textbf{Example:}
+\begin{lstlisting}
+bool flag = false;
+if (!flag) {
+    print("Flag is not set");
+}
+\end{lstlisting}
+
+\subsection{null}
+
+Null pointer literal with context-sensitive typing.
+
+\textbf{Type:} Context-dependent (defaults to \texttt{void*})
+
+\textbf{Example:}
+\begin{lstlisting}
+int* p = null;          // null typed as int*
+if (p == null) {
+    print("Pointer is null");
+}
+
+float* q = null;        // null typed as float*
+void* v = null;         // null typed as void*
+\end{lstlisting}
+
+\section{Module Keywords}
+
+\subsection{import}
+
+Import a compiled module to access its exported symbols.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+import module_name;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+import math;
+
+function main() -> int {
+    double x = math.sin(math.PI / 4.0);
+    print(x);
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{export}
+
+Mark a declaration as publicly accessible from importing modules.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+export const type name = value;
+export function name(params) -> return_type { ... }
+export type name = value;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+// math.phorm
+export const double PI = 3.14159265358979;
+export const double E = 2.71828182845904;
+
+export function add(int a, int b) -> int {
+    return a + b;
+}
+\end{lstlisting}
+
+\section{Actor Keywords}
+
+\subsection{actor}
+
+Declare an actor function for message-passing concurrency.
+
+\textbf{Syntax:}
+\begin{lstlisting}
+actor name(parameters) {
+    // Body with receive() calls
+}
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+actor counter(int initial) {
+    int count = initial;
+    while (true) {
+        int msg = receive();
+        count = count + msg;
+    }
+}
+\end{lstlisting}
+
+\section{Inline Assembly Keywords}
+
+The \texttt{\#asm} directive introduces a block of hand-written x86-64
+instructions. Full semantics are covered in the Inline Assembly section
+of Chapter~\ref{sec:inline-asm} ; this section lists the reserved
+identifiers.
+
+\subsection{\#asm}
+
+Opens an inline-assembly block. May appear anywhere a statement is
+valid.
+
+\textbf{Syntax :}
+\begin{lstlisting}
+#asm [mode] [constraint {, constraint}] {
+    [local <type> <name>;]*
+    <instruction>;
+    ...
+}
+\end{lstlisting}
+
+The constraint list, the \texttt{local} declarations, and the
+instruction body are described in the Inline Assembly section of
+Chapter~\ref{sec:inline-asm}.
+
+\subsection{Mode keywords : \texttt{shim}, \texttt{pin}}
+
+Contextual, only meaningful directly after \texttt{\#asm}. \texttt{shim}
+is the default and lets the register allocator emit a marshal MOV at
+the boundary if it can't coalesce cleanly ; \texttt{pin} promotes the
+coalesce to a compile-time contract and rejects any block that would
+emit a surviving boundary MOV.
+
+\subsection{Constraint keywords : \texttt{in}, \texttt{out}, \texttt{clobber}, \texttt{memread}, \texttt{memwrite}}
+
+Contextual, only reserved inside the constraint list of a \texttt{\#asm}
+header. Ordinary identifiers elsewhere.
+
+\begin{itemize}
+    \item \texttt{in(reg, expr)} -- load \texttt{reg} with the value of
+    \texttt{expr} before the block begins.
+    \item \texttt{out(reg, lvalue)} -- write \texttt{reg}'s final value
+    back into \texttt{lvalue} after the block ends. \texttt{lvalue} may
+    be a bare identifier or an indexed array reference
+    (\texttt{arr[i]}).
+    \item \texttt{clobber(reg, \ldots)} -- register(s) the block writes
+    but doesn't surface to the caller.
+    \item \texttt{memread(base, bytes)} -- promise the block reads at
+    most \texttt{bytes} bytes starting at pointer \texttt{base}.
+    \item \texttt{memwrite(base, bytes)} -- promise the block writes at
+    most \texttt{bytes} bytes starting at pointer \texttt{base}.
+\end{itemize}
+
+\subsection{\texttt{local}}
+
+Contextual, reserved only at the start of an instruction inside a
+\texttt{\#asm} block body. Declares a stack-allocated slot that lives
+for the block's execution.
+
+\textbf{Syntax :}
+\begin{lstlisting}
+local <type> <name>;
+\end{lstlisting}
+
+\texttt{<type>} is one of \texttt{i8}, \texttt{i16}, \texttt{i32},
+\texttt{i64}, \texttt{m128}, \texttt{m256}. The slot is referenced
+inside the body as \texttt{[<name>]}. Compiler rejects duplicate
+names, unknown types, and dangling references at type-check.
+
+\section{Planned Features}
+
+The following features are planned for future versions but their keywords are
+\textbf{not yet reserved}:
+
+\begin{itemize}
+    \item Pattern matching (\texttt{match})
+    \item Async/await (\texttt{async}, \texttt{await})
+    \item Type introspection (\texttt{typeof}, \texttt{alignof})
+    \item Note: \texttt{sizeof<T>()} is already implemented as a compile-time intrinsic (see Chapter~\ref{ch:comptime})
+\end{itemize}
+
+\section{Deliberately Absent: Exceptions}
+
+\texttt{try}, \texttt{catch} and \texttt{throw} are \textbf{not} planned. Phorm has no
+exception handling and is not getting any, as Chapter~\ref{ch:functions} (on a failed
+comptime call) and Chapter~\ref{ch:advanced} (on a crashing coroutine) also state.
+
+Two idioms cover the ground, and the split is the useful part:
+
+\begin{itemize}
+    \item \textbf{A failure the caller could act on is a value.} Return
+          \texttt{Result<E,T>} and let the caller handle it or propagate with the postfix
+          \texttt{!} operator. A missing file, a refused connection and a malformed input
+          are all this case.
+    \item \textbf{A violated internal invariant calls \texttt{panic(string)}.} It takes a
+          message and does not return. The standard library uses it for exactly this --- an
+          index below a bitset's bias, a misaligned atomic, a corrupt deserialisation ---
+          and the message should name \emph{what} was violated rather than merely that
+          something was.
+\end{itemize}
+
+The distinction is not about severity. It is about who can do something: a bad argument
+from a caller is that caller's to handle, so it is a \texttt{Result}; a broken invariant
+means the program's own assumptions no longer hold, and there is nothing sensible to hand
+back.
+
+\section{Contextual Keywords}
+
+Some identifiers have special meaning in specific contexts but are not globally
+reserved:
+
+\begin{itemize}
+    \item \texttt{const} in for-loop --- Read-only iteration over container elements
+    \item Labels --- Loop labels for labeled break/continue (planned)
+\end{itemize}
+
+\textbf{Example:}
+\begin{lstlisting}
+// 'const' in for-loop (prevents modification)
+for arr: const element {
+    print(element);     // OK: reading allowed
+    // element = 0;     // Error: cannot modify const
+}
+
+// Mutable by default
+for arr: element {
+    element = element * 2;  // OK: modification allowed
+}
+
+// Loop labels (planned)
+outer: for 0..10: i {
+    for 0..10: j {
+        if (condition) {
+            break outer;
+        }
+    }
+}
+\end{lstlisting}
+
+\section{Keyword Naming Conventions}
+
+Phorm keywords follow these conventions:
+
+\begin{itemize}
+    \item All keywords are lowercase
+    \item Multi-word keywords use underscores (e.g., \texttt{size\_t})
+    \item Type names are lowercase (unlike C/C++: \texttt{int}, not \texttt{Int})
+    \item Keywords are reserved and cannot be used as identifiers
+\end{itemize}
+
+\section{Complete Keyword List}
+
+Alphabetically sorted list of all current keywords:
+
+\begin{multicols}{3}
+\begin{itemize}
+    \item \texttt{actor}
+    \item \texttt{as}
+    \item \texttt{auto}
+    \item \texttt{break}
+    \item \texttt{case}
+    \item \texttt{closure}
+    \item \texttt{const}
+    \item \texttt{continue}
+    \item \texttt{coroutine}
+    \item \texttt{default}
+    \item \texttt{destructor}
+    \item \texttt{do}
+    \item \texttt{else}
+    \item \texttt{enum}
+    \item \texttt{export}
+    \item \texttt{extern}
+    \item \texttt{fallthrough}
+    \item \texttt{false}
+    \item \texttt{for}
+    \item \texttt{function}
+    \item \texttt{function\_ptr}
+    \item \texttt{if}
+    \item \texttt{import}
+    \item \texttt{lambda}
+    \item \texttt{move}
+    \item \texttt{null}
+    \item \texttt{operator}
+    \item \texttt{receives}
+    \item \texttt{return}
+    \item \texttt{self}
+    \item \texttt{spawn}
+    \item \texttt{struct}
+    \item \texttt{switch}
+    \item \texttt{this}
+    \item \texttt{threadlocal}
+    \item \texttt{true}
+    \item \texttt{union}
+    \item \texttt{unless}
+    \item \texttt{until}
+    \item \texttt{using}
+    \item \texttt{while}
+    \item \texttt{with}
+    \item \texttt{yield}
+\end{itemize}
+\end{multicols}
+
+\textbf{Total:} 45 keywords. (The from-block is the \texttt{\#from} directive, so
+\texttt{from} is an ordinary identifier.)
+
+\textbf{Note:} Primitive type names (\texttt{int}, \texttt{float}, \texttt{double}, \texttt{bool},
+\texttt{char}, \texttt{void}, \texttt{size\_t} and the sized integers
+\texttt{u8}/\texttt{u16}/\dots) are recognized as types through the type registry, not as keywords.
+\texttt{string} and \texttt{Array<T>}, like the container type names (\texttt{umap}, \texttt{omap},
+\texttt{uset}, \texttt{oset}), are struct names the modules define (modules \texttt{string} /
+\texttt{array}), also not keywords --- a \texttt{string} value is a 16-byte struct, and a
+string literal \texttt{"..."} has type \texttt{char*} and implicitly constructs one via a
+converting constructor.

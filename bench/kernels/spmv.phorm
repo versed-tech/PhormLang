@@ -1,0 +1,30 @@
+// Sparse matrix-vector product -- bench tool input (pure module, no imports).
+//
+// CSR form: row r's entries are val[rowptr[r] .. rowptr[r + 1]), at columns col[k].
+// Unlike hmap, the indirection is a
+// gather feeding a reduction, with a data-dependent inner trip count per row.
+
+// sparse_spmv: y = A * x. Hypothesis: the gather `x[col[k]]` and the short variable-length
+// inner reduction (its exit is what a row-by-row loop pays).
+export function sparse_spmv(int* rowptr, int* col, int* val, int* x, int* y, int rows,
+                            int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int r = 0;
+        while (r < rows) {
+            int s = 0;
+            int k = rowptr[r];
+            int e = rowptr[r + 1];
+            while (k < e) {
+                s = s + val[k] * x[col[k]];
+                ++k;
+            }
+            y[r] = s + t;
+            ++r;
+        }
+        acc += y[t % rows];
+        ++t;
+    }
+    return acc;
+}

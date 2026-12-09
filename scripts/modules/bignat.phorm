@@ -1,0 +1,146 @@
+// bignat -- natural numbers of any size, for exact arithmetic where 64 or 128 bits are not enough
+// and speed is not the point: deriving the 128-bit powers of five (float_decimal_tables) and the
+// exact fallback of a double's correctly rounded decimal digits (float_decimal). Little more than
+// those need: small multipliers and addends, shifts, comparison, subtraction, division.
+import array;
+
+// 32-bit limbs, least significant first, with no high zero limb (zero is no limbs).
+export struct BigNat {
+    u32[] limbs;
+}
+
+export function bignat(u64 v) -> BigNat {
+    BigNat b;
+    while (v != 0) {
+        push(b.limbs, u32(v & 0xFFFFFFFF));
+        v >>= 32;
+    }
+    return b;
+}
+
+// The value, for one that fits in 64 bits.
+export function to_u64(const BigNat b) -> u64 {
+    u64 v = 0;
+    for 0..len(b.limbs) : i {
+        if (i < 2) { v |= u64(b.limbs[i]) << u64(32 * i); }
+    }
+    return v;
+}
+
+export function bit_len(const BigNat b) -> i64 {
+    const size_t n = len(b.limbs);
+    if (n == 0) { return 0; }
+    u32 top = b.limbs[n - 1];
+    i64 bits = 0;
+    while (top != 0) {
+        bits += 1;
+        top >>= 1;
+    }
+    return i64(n - 1) * 32 + bits;
+}
+
+export function bit(const BigNat b, i64 i) -> bool {
+    const size_t limb = size_t(i / 32);
+    if (limb >= len(b.limbs)) { return false; }
+    return ((b.limbs[limb] >> u32(i % 32)) & 1) != 0;
+}
+
+export function set_bit(BigNat* b, i64 i) -> void {
+    const size_t limb = size_t(i / 32);
+    while (len(b.limbs) <= limb) { push(b.limbs, u32(0)); }
+    b.limbs[limb] |= u32(1) << u32(i % 32);
+}
+
+export function mul_small(BigNat* b, u32 m) -> void {
+    u64 carry = 0;
+    for 0..len(b.limbs) : i {
+        const u64 p = u64(b.limbs[i]) * m + carry;
+        b.limbs[i] = u32(p & 0xFFFFFFFF);
+        carry = p >> 32;
+    }
+    if (carry != 0) { push(b.limbs, u32(carry)); }
+    while (len(b.limbs) > 0 && b.limbs[len(b.limbs) - 1] == 0) { pop(b.limbs); }
+}
+
+export function add_small(BigNat* b, u32 a) -> void {
+    u64 carry = a;
+    size_t i = 0;
+    while (carry != 0) {
+        if (i == len(b.limbs)) { push(b.limbs, u32(0)); }
+        const u64 s = b.limbs[i] + carry;
+        b.limbs[i] = u32(s & 0xFFFFFFFF);
+        carry = s >> 32;
+        i += 1;
+    }
+}
+
+export function shl1(BigNat* b) -> void {
+    u32 carry = 0;
+    for 0..len(b.limbs) : i {
+        const u32 next = b.limbs[i] >> 31;
+        b.limbs[i] = (b.limbs[i] << 1) | carry;
+        carry = next;
+    }
+    if (carry != 0) { push(b.limbs, carry); }
+}
+
+export function shl(BigNat* b, i64 s) -> void {
+    for 0..s : i { shl1(b); }
+}
+
+// b >> s, as a new number.
+export function shr(const BigNat b, i64 s) -> BigNat {
+    BigNat r;
+    const i64 n = bit_len(b);
+    for s..n : i {
+        if (bit(b, i)) { set_bit(&r, i - s); }
+    }
+    return r;
+}
+
+export function cmp(const BigNat a, const BigNat b) -> int {
+    if (len(a.limbs) != len(b.limbs)) { return len(a.limbs) < len(b.limbs) ? -1 : 1; }
+    size_t i = len(a.limbs);
+    while (i > 0) {
+        i -= 1;
+        if (a.limbs[i] != b.limbs[i]) { return a.limbs[i] < b.limbs[i] ? -1 : 1; }
+    }
+    return 0;
+}
+
+// a -= b, for a >= b.
+export function sub(BigNat* a, const BigNat b) -> void {
+    i64 borrow = 0;
+    for 0..len(a.limbs) : i {
+        i64 d = a.limbs[i] - borrow;
+        if (i < len(b.limbs)) { d -= b.limbs[i]; }
+        borrow = d < 0 ? 1 : 0;
+        a.limbs[i] = u32(d + borrow * 4294967296);
+    }
+    while (len(a.limbs) > 0 && a.limbs[len(a.limbs) - 1] == 0) { pop(a.limbs); }
+}
+
+// base^n.
+export function pow_small(u32 base, i64 n) -> BigNat {
+    BigNat p = bignat(1);
+    for 0..n : i { mul_small(&p, base); }
+    return p;
+}
+
+// num // den into `q` and num % den into `r`, by long division one bit at a time.
+export function divmod(const BigNat num, const BigNat den, BigNat* q, BigNat* r) -> void {
+    BigNat quot;
+    BigNat rem;
+    i64 i = bit_len(num) - 1;
+    while (i >= 0) {
+        shl1(&rem);
+        if (bit(num, i)) { add_small(&rem, 1); }
+        if (cmp(rem, den) >= 0) {
+            sub(&rem, den);
+            set_bit(&quot, i);
+        }
+        i -= 1;
+    }
+    *q = move(quot);
+    *r = move(rem);
+}

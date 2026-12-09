@@ -1,0 +1,174 @@
+// ws_stress.phorm -- sequential WS connection stress test, a regression
+// repro for _ws_connection.
+//
+// Pattern: open TCP connection → WS upgrade handshake → send a small
+// text frame → read echo → close. Repeat N times. If the server stops
+// accepting before N completes, print the iteration count and exit.
+//
+// Run alongside ws_echo_server.phorm:
+//   phorm.exe scripts/ws_echo_server.phorm   # in one terminal
+//   phorm.exe scripts/ws_stress.phorm 500    # in another
+//
+// Argv: optional iteration count (default 500). Optional payload size
+// in bytes (default 16). Optional port (default 9001).
+
+import io;
+import string;
+import sha1;
+import encoding;
+
+function _build_handshake() -> string {
+    string out = "GET / HTTP/1.1\r\n";
+    append(out, "Host: 127.0.0.1\r\n");
+    append(out, "Upgrade: websocket\r\n");
+    append(out, "Connection: Upgrade\r\n");
+    append(out, "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
+    append(out, "Sec-WebSocket-Version: 13\r\n\r\n");
+    return out;
+}
+
+function _read_until_double_crlf(Socket s) -> string {
+    string buf = "";
+    u8<1> b;
+    while (true) {
+        SocketRW rw = io_read(s, &b[0], 1);
+        if (rw.tag != SocketRW::bytes) { return buf; }
+        if (rw.bytes <= 0)             { return buf; }
+        append(buf, &b[0], 1);
+        if (find(buf, "\r\n\r\n") != NPOS) { return buf; }
+    }
+    return buf;
+}
+
+function _read_n(Socket s, size_t n) -> string {
+    string buf = "";
+    u8<4096> chunk;
+    size_t got = 0;
+    while (got < n) {
+        size_t need = n - got;
+        if (need > 4096) { need = 4096; }
+        SocketRW rw = io_read(s, &chunk[0], need);
+        if (rw.tag != SocketRW::bytes) { return buf; }
+        if (rw.bytes <= 0)             { return buf; }
+        append(buf, &chunk[0], rw.bytes);
+        got += rw.bytes;
+    }
+    return buf;
+}
+
+// Build a client→server text frame: FIN=1, MASK=1, mask=0 (so the
+// payload survives the XOR unchanged for easy comparison). Same shape
+// as websocket_driver._client_frame.
+function _client_text_frame(string payload) -> string {
+    string out = "";
+    u8 b0 = 0x81;  // FIN=1, opcode=0x1 (text)
+    append(out, &b0, 1);
+    size_t plen = len(payload);
+    if (plen < 126) {
+        u8 b1 = u8(0x80) | u8(plen);
+        append(out, &b1, 1);
+    } else if (plen < 65536) {
+        u8 b1 = 0xFE;
+        append(out, &b1, 1);
+        u8 lh = u8(plen >> 8);
+        u8 ll = u8(plen);
+        append(out, &lh, 1);
+        append(out, &ll, 1);
+    } else {
+        u8 b1 = 0xFF;
+        append(out, &b1, 1);
+        u8 i = 0;
+        while (i < u8(8)) {
+            u8 v = u8(plen >> size_t((u8(7) - i) * u8(8)));
+            append(out, &v, 1);
+            ++i;
+        }
+    }
+    // 4-byte mask = 0
+    u8 mz = 0;
+    append(out, &mz, 1);
+    append(out, &mz, 1);
+    append(out, &mz, 1);
+    append(out, &mz, 1);
+    // Payload (XOR with 0-mask = unchanged)
+    append(out, payload);
+    return out;
+}
+
+function _do_one(int port, string payload, bool verbose) -> bool {
+    Socket s = connect("127.0.0.1", port);
+    if (s.tag != Socket::handle) {
+        if (verbose) { print(`  connect failed`); }
+        return false;
+    }
+    if (verbose) { print(`  connected handle={s.handle}`); }
+
+    string upgrade = _build_handshake();
+    SocketRW w = io_write(s, data(upgrade), len(upgrade));
+    if (w.tag != SocketRW::bytes) {
+        if (verbose) { print(`  handshake write failed`); }
+        close_socket(s);
+        return false;
+    }
+    if (verbose) { print(`  handshake sent {w.bytes}B`); }
+
+    string resp = _read_until_double_crlf(s);
+    if (verbose) { print(`  resp len={len(resp)}`); }
+    if (find(resp, " 101 ") == NPOS) {
+        if (verbose) { print(`  no 101 in resp: {resp}`); }
+        close_socket(s);
+        return false;
+    }
+
+    string frame = _client_text_frame(payload);
+    SocketRW w2 = io_write(s, data(frame), len(frame));
+    if (w2.tag != SocketRW::bytes) {
+        if (verbose) { print(`  frame write failed`); }
+        close_socket(s);
+        return false;
+    }
+
+    size_t plen = len(payload);
+    size_t hdr  = 2;
+    if (plen >= 126)   { hdr = 4; }
+    if (plen >= 65536) { hdr = 10; }
+    string echo = _read_n(s, hdr + plen);
+    bool ok = (len(echo) == hdr + plen);
+    if (verbose) { print(`  echo len={len(echo)} expected={hdr+plen} ok={ok}`); }
+
+    close_socket(s);
+    return ok;
+}
+
+function main() -> int {
+    int n = 1000;
+    int payload_bytes = 16;
+    int port = 9001;
+
+    string payload = "";
+    int i = 0;
+    while (i < payload_bytes) {
+        u8 b = 0x41;  // 'A'
+        append(payload, &b, 1);
+        ++i;
+    }
+
+    print(`ws_stress: n={n} payload={payload_bytes}B port={port}`);
+    int iter = 0;
+    int last_print = 0;
+    while (iter < n) {
+        bool verbose = (iter == 0);  // verbose first iter to debug setup
+        bool ok = _do_one(port, payload, verbose);
+        if (!ok) {
+            print(`ws_stress: FAILED at iteration {iter}`);
+            return 1;
+        }
+        ++iter;
+        if (iter - last_print >= 50) {
+            print(`ws_stress: completed {iter}/{n}`);
+            last_print = iter;
+        }
+    }
+    print(`ws_stress: completed all {n} iterations`);
+    return 0;
+}

@@ -1,0 +1,3187 @@
+// =============================================================================
+// lsp.phorm — Phorm Language Server Protocol server
+//
+// Actor architecture:
+//
+//   writer (singleton) — receives framed strings, writes to stdout. Owning
+//       stdout in one actor guarantees no interleaved frames on the wire.
+//   document_actor (one per open URI) — owns source text + compile cycle
+//       for a document. Receives Update / Close messages, emits diagnostics
+//       by sending framed strings to the writer.
+//   main loop — reads LSP frames from stdin, parses JSON, routes to the
+//       right document actor (spawning on didOpen) or handles top-level
+//       requests inline (initialize, shutdown, exit).
+//
+// Ownership discipline:
+//   - Everything passed to spawn() is moved. Actor handles have HAS_DESTRUCTOR
+//     so we can't pass `actor<writer> w` to N document_actors directly —
+//     after the first spawn, main's `w` is zeroed. Instead main keeps `w`
+//     as a local and hands each document_actor a POINTER `&w`. Pointers
+//     are POD and bit-copied. Main outlives every document_actor (it waits
+//     on them before exit), so the pointer never dangles.
+//   - send(target, msg) only moves the message. The target handle stays
+//     valid for repeated sends.
+//
+// Run as:  phorm.exe scripts/modules/lsp.phorm
+// =============================================================================
+
+import string;
+import umap;
+import uset;      // uset<string> for workspace-symbol dedup
+import json;
+import io;        // Socket / io_read / io_write for TCP mode
+import compiler; // compile() / Diagnostic / Token / CompileResult
+import memory;   // clone<T>()
+import fs;        // read_text — used to slurp imported module sources
+
+// =============================================================================
+// Sink — where the writer actor emits framed bodies
+// =============================================================================
+// Stdout for production (editor launches us and pipes stdin/stdout).
+// Sock(sock) for the in-process driver and for TCP-mode clients that
+// want to attach over the network instead of over pipes.
+
+export enum Sink {
+    Stdout,
+    Sock(int)   // raw socket handle; kept as int so we can stuff Socket.handle in
+}
+
+// =============================================================================
+// Writer actor — owns the output channel
+// =============================================================================
+// Message is the already-framed body (Content-Length header + \r\n\r\n +
+// JSON body). Keeping framing on the producer side lets the writer stay
+// dumb: it just pushes bytes through whichever sink it was spawned with.
+
+// Sentinel message that asks the writer to exit cleanly. The string value is
+// chosen to be unmistakable: an actual LSP frame always starts with
+// "Content-Length:" so this can never collide with real traffic. stop_writer
+// sends it after run_loop returns.
+export const string WRITER_BYE = "__lsp_writer_exit__";
+
+export actor writer(Sink sink) receives string {
+    eprint("[writer] entered");
+    while (true) {
+        eprint("[writer] waiting for message");
+        string framed = receive();
+        if (compare(framed, WRITER_BYE) == 0) {
+            eprint("[writer] BYE, exiting");
+            return;
+        }
+        eprint(`[writer] received framed len={int(len(framed))}`);
+        switch (sink.tag) {
+            case Sink::Stdout: {
+                // LSP framing is exact-byte — never append a newline. The
+                // (char*, char*) print variant lets us pass an empty ending
+                // string to suppress the trailing \n that print(s) adds.
+                print(data(&framed), "");
+            }
+            case Sink::Sock: {
+                Socket s = Socket::handle(sink.Sock);
+                eprint(`[writer] writing to socket`);
+                io_write_all(s, data(framed), len(framed));
+                eprint("[writer] socket write done");
+            }
+        }
+    }
+}
+
+// Frame a JSON body and ship it to the writer actor. Called from any actor;
+// the string ownership transfers into the writer's mailbox.
+function write_frame(actor<writer>* w, string body) -> void {
+    string framed = `Content-Length: {len(body)}\r\n\r\n`;
+    append(&framed, body);
+    send(w, move(framed));
+}
+
+// =============================================================================
+// JSON-RPC helpers
+// =============================================================================
+
+function rpc_result(const JsonValue id, const JsonValue result) -> string {
+    umap<string, JsonValue> o;
+    set(o, "jsonrpc", json_str("2.0"));
+    set(o, "id", id);
+    set(o, "result", result);
+    return stringify(json_obj(o));
+}
+
+function rpc_notify(string method, JsonValue params) -> string {
+    umap<string, JsonValue> o;
+    set(o, "jsonrpc", json_str("2.0"));
+    set(o, "method", json_str(method));
+    set(o, "params", params);
+    return stringify(json_obj(o));
+}
+
+function rpc_error(JsonValue id, int code, string message) -> string {
+    umap<string, JsonValue> err;
+    set(err, "code", json_int(code));
+    set(err, "message", json_str(message));
+    umap<string, JsonValue> o;
+    set(o, "jsonrpc", json_str("2.0"));
+    set(o, "id", id);
+    set(o, "error", json_obj(err));
+    return stringify(json_obj(o));
+}
+
+// =============================================================================
+// Document actor — one per open URI
+// =============================================================================
+//   DocMsg::Update(text)  — replace source, recompile, publish diagnostics
+//   DocMsg::Close         — clear diags and exit the actor loop
+
+struct HoverParams {
+    JsonValue id;
+    int line;     // 1-based (already converted from LSP's 0-based)
+    int col;      // 1-based
+}
+
+// Identical shape to HoverParams but kept as a distinct type so the dispatch
+// switch reads cleanly — same fields, different message intent.
+struct DefinitionParams {
+    JsonValue id;
+    int line;
+    int col;
+}
+
+struct SignatureHelpParams {
+    JsonValue id;
+    int line;
+    int col;
+}
+
+struct ReferencesParams {
+    JsonValue id;
+    int line;
+    int col;
+    bool include_declaration;
+}
+
+struct CompletionParams {
+    JsonValue id;
+    int line;
+    int col;
+    string trigger_char;     // "." / ":" / "" — what the editor fired this on
+}
+
+struct RenameParams {
+    JsonValue id;
+    int line;
+    int col;
+    string new_name;
+}
+
+// workspace/symbol is request-shape, not document-shape — it doesn't
+// belong to one open buffer. We route it to ONE doc actor (any open
+// document) which uses its imports_cache + own cached AST as the
+// project view. Each open buffer's cache is a reasonable approximation
+// of "everything the user has reachable"; picking any one is fine.
+struct WorkspaceSymbolParams {
+    JsonValue id;
+    string query;
+}
+
+enum DocMsg {
+    Update(string),                  // new full-document text
+    Close,
+    DocumentSymbol(JsonValue),       // request id (int or string); reply via writer
+    Hover(HoverParams),              // request id + position; reply via writer
+    SemanticTokens(JsonValue),       // request id; reply via writer
+    Definition(DefinitionParams),    // request id + position; reply via writer
+    SignatureHelp(SignatureHelpParams),
+    References(ReferencesParams),
+    Completion(CompletionParams),
+    Rename(RenameParams),
+    WorkspaceSymbol(WorkspaceSymbolParams),
+    ImportsChanged                   // a watched file changed on disk;
+                                     // clear imports_cache + recompile
+}
+
+// Severity mapping: Phorm 0=ERROR/1=WARN/2=NOTE → LSP 1=ERROR/2=WARN/3=INFO
+function severity_to_lsp(int sev) -> int {
+    if (sev == 0) { return 1; }
+    if (sev == 1) { return 2; }
+    return 3;
+}
+
+// LSP positions are 0-based (line, character). Phorm reports 1-based; clamp
+// to 0 so an uninit position (line == 0) still maps to file start cleanly.
+function make_position(int line, int col) -> JsonValue {
+    umap<string, JsonValue> p;
+    int L = line > 0 ? line - 1 : 0;
+    int C = col  > 0 ? col  - 1 : 0;
+    set(p, "line", json_int(L));
+    set(p, "character", json_int(C));
+    return json_obj(p);
+}
+
+// Build the publishDiagnostics notification body from a typed Diagnostic[].
+// Caller (document_actor) drains a CompileResult and hands us the list, so
+// this function never touches the thread-local _compile_diag_* accessors.
+function build_diagnostics_notification(string uri, Diagnostic[] diags) -> string {
+    JsonValue[] arr;
+    for 0..int(len(diags)): i {
+        Diagnostic d = diags[i];
+        umap<string, JsonValue> range;
+        set(range, "start", make_position(d.start_line, d.start_col));
+        // Compiler sometimes tracks only the start position — widen by one
+        // column so the editor can draw a visible squiggle.
+        if (d.end_line == 0 && d.end_col == 0) {
+            set(range, "end", make_position(d.start_line, d.start_col + 1));
+        } else {
+            set(range, "end", make_position(d.end_line, d.end_col));
+        }
+
+        umap<string, JsonValue> diag;
+        set(diag, "range",    json_obj(range));
+        set(diag, "severity", json_int(severity_to_lsp(d.severity)));
+        set(diag, "source",   json_str("phorm"));
+        set(diag, "message",  json_str(d.message));
+        push(&arr, json_obj(diag));
+    }
+    umap<string, JsonValue> params;
+    set(params, "uri",         json_str(uri));
+    set(params, "diagnostics", json_arr(arr));
+    return rpc_notify("textDocument/publishDiagnostics", json_obj(params));
+}
+
+// didChange debounce window. Editors typically fire didChange on every
+// keystroke; at typical typing speed that's an Update every 50–100 ms.
+// Recompiling immediately on each one is pure waste — the diagnostics for
+// the intermediate states are stale by the time they're written. We
+// coalesce instead: an Update marks the doc dirty and arms a timer; if
+// no further message arrives within DEBOUNCE_MS, the pending text is
+// compiled and diagnostics published; if another Update arrives first,
+// it replaces the pending text and the timer restarts (timed receive
+// re-evaluates the deadline relative to "now"). 250 ms is the LSP
+// idiomatic default — small enough to feel live while typing, large
+// enough to absorb a full word being typed in one burst.
+const int DEBOUNCE_MS = 250;
+
+// The per-document actor. `uri` is moved in at spawn; `w` is a POINTER to
+// main's writer handle (pointer is POD, bit-copied on spawn).
+export actor document_actor(string uri, actor<writer>* w) receives DocMsg {
+    eprint(`[doc_actor] entered uri={uri}`);
+    string text = "";
+    // Cached compile result — re-built on every Update. Read-only queries
+    // (DocumentSymbol etc.) walk this without re-compiling. `has_cached`
+    // distinguishes the post-spawn pre-Update state, in which the AST is
+    // empty rather than stale.
+    CompileResult cached;
+    bool has_cached = false;
+    // Lazy project cache. Imports get compiled the first time a cross-file
+    // query needs them; cleared on every Update so a fresh compile always
+    // re-fetches imported source if the user edited a library file.
+    umap<string, CompileResult> imports_cache;
+
+    // `dirty` means an Update arrived but we haven't compiled the new text
+    // yet — the diagnostics on screen are still from the previous compile.
+    // While dirty we wait at most DEBOUNCE_MS for further input; if no new
+    // message lands in that window we flush. While not dirty we block
+    // forever (timeout = -1). Read-only queries arriving while dirty also
+    // force a flush so the editor sees an answer consistent with the text
+    // it just sent.
+    bool dirty = false;
+
+    // Loop until DocMsg::Close arrives (the Close branch returns).
+    while (true) {
+        DocMsg msg;
+        int tmo = dirty ? DEBOUNCE_MS : -1;
+        bool got = receive(&msg, tmo);
+        if (!got) {
+            // Quiet window elapsed — compile the latest text and publish.
+            eprint(`[doc_actor] debounce flush, compiling`);
+            cached = compile_with_lsp(text);
+            has_cached = true;
+            clear(imports_cache);
+            eprint(`[doc_actor] compile done, {int(len(cached.diagnostics))} diagnostics`);
+            write_frame(w, build_diagnostics_notification(uri, cached.diagnostics));
+            dirty = false;
+            continue;
+        }
+        eprint(`[doc_actor] received msg tag={int(msg.tag)} dirty={dirty}`);
+        // Any read-only query that arrives while we're dirty must see a
+        // compile of the latest text — otherwise the response (hover,
+        // completion, etc.) would refer to bytes the user has already
+        // moved past. Flush first; the query then runs against fresh
+        // `cached`. Update and Close handle dirty themselves.
+        if (dirty
+            && msg.tag != DocMsg::Update
+            && msg.tag != DocMsg::Close) {
+            eprint("[doc_actor] query while dirty -> compiling");
+            cached = compile_with_lsp(text);
+            has_cached = true;
+            clear(imports_cache);
+            write_frame(w, build_diagnostics_notification(uri, cached.diagnostics));
+            dirty = false;
+        }
+        switch (msg.tag) {
+            case DocMsg::Update: {
+                // Replace pending text and (re-)arm the debounce timer.
+                // The timer "resets" naturally: the next loop iteration
+                // calls receive(&msg, DEBOUNCE_MS) which sets a fresh
+                // deadline of now+DEBOUNCE_MS.
+                text = msg.Update;
+                dirty = true;
+            }
+            case DocMsg::Close: {
+                eprint("[doc_actor] Close");
+                // Clear the editor's diagnostics for this URI, then exit.
+                JsonValue[] empty_arr;
+                umap<string, JsonValue> params;
+                set(params, "uri",         json_str(uri));
+                set(params, "diagnostics", json_arr(empty_arr));
+                write_frame(w, rpc_notify("textDocument/publishDiagnostics",
+                                           json_obj(params)));
+                eprint("[doc_actor] returning");
+                return;
+            }
+            case DocMsg::DocumentSymbol: {
+                JsonValue id = msg.DocumentSymbol;
+                eprint("[doc_actor] DocumentSymbol");
+                if (!has_cached) {
+                    JsonValue[] empty;
+                    write_frame(w, rpc_result(id, json_arr(empty)));
+                } else {
+                    write_frame(w, rpc_result(id, build_document_symbols(&cached.ast)));
+                }
+            }
+            case DocMsg::Hover: {
+                HoverParams p = msg.Hover;
+                if (!has_cached) {
+                    write_frame(w, rpc_result(p.id, json_null()));
+                } else {
+                    write_frame(w, rpc_result(p.id,
+                        build_hover(&cached.ast, &imports_cache,
+                                     p.line, p.col)));
+                }
+            }
+            case DocMsg::SemanticTokens: {
+                JsonValue id = msg.SemanticTokens;
+                eprint("[doc_actor] SemanticTokens");
+                if (!has_cached) {
+                    write_frame(w, rpc_result(id, build_empty_semantic_tokens()));
+                } else {
+                    write_frame(w, rpc_result(id, build_semantic_tokens(cached.tokens, &cached.ast)));
+                }
+            }
+            case DocMsg::Definition: {
+                DefinitionParams p = msg.Definition;
+                eprint(`[doc_actor] Definition at {p.line}:{p.col}`);
+                if (!has_cached) {
+                    write_frame(w, rpc_result(p.id, json_null()));
+                } else {
+                    write_frame(w, rpc_result(p.id,
+                        build_definition(uri, &cached.ast, &imports_cache,
+                                          p.line, p.col)));
+                }
+            }
+            case DocMsg::SignatureHelp: {
+                SignatureHelpParams p = msg.SignatureHelp;
+                eprint(`[doc_actor] SignatureHelp at {p.line}:{p.col}`);
+                if (!has_cached) {
+                    write_frame(w, rpc_result(p.id, json_null()));
+                } else {
+                    write_frame(w, rpc_result(p.id,
+                        build_signature_help(&cached.ast, &imports_cache,
+                                              p.line, p.col)));
+                }
+            }
+            case DocMsg::References: {
+                ReferencesParams p = msg.References;
+                eprint(`[doc_actor] References at {p.line}:{p.col}`);
+                if (!has_cached) {
+                    JsonValue[] empty;
+                    write_frame(w, rpc_result(p.id, json_arr(empty)));
+                } else {
+                    write_frame(w, rpc_result(p.id, build_references(uri, &cached.ast, p.line, p.col, p.include_declaration)));
+                }
+            }
+            case DocMsg::Completion: {
+                CompletionParams p = msg.Completion;
+                eprint(`[doc_actor] Completion at {p.line}:{p.col} trigger="{p.trigger_char}"`);
+                if (!has_cached) {
+                    write_frame(w, rpc_result(p.id, _empty_completion_list()));
+                } else {
+                    write_frame(w, rpc_result(p.id,
+                        build_completion(&cached.ast, cached.tokens, &imports_cache,
+                                          p.line, p.col, p.trigger_char)));
+                }
+            }
+            case DocMsg::Rename: {
+                RenameParams p = msg.Rename;
+                eprint(`[doc_actor] Rename at {p.line}:{p.col} -> "{p.new_name}"`);
+                if (!has_cached) {
+                    write_frame(w, rpc_result(p.id, json_null()));
+                } else {
+                    // Cross-bundle rename — find_in_project walks the
+                    // editing buffer + every cached import bundle so a
+                    // rename of an exported symbol catches its references
+                    // in every file currently in scope.
+                    write_frame(w, rpc_result(p.id,
+                        build_rename(uri, &cached.ast, &imports_cache,
+                                      p.line, p.col, p.new_name)));
+                }
+            }
+            case DocMsg::WorkspaceSymbol: {
+                WorkspaceSymbolParams p = msg.WorkspaceSymbol;
+                eprint(`[doc_actor] WorkspaceSymbol query="{p.query}"`);
+                if (!has_cached) {
+                    JsonValue[] empty;
+                    write_frame(w, rpc_result(p.id, json_arr(empty)));
+                } else {
+                    // Warm the cache transitively before searching so
+                    // workspace/symbol surfaces decls from modules the
+                    // editing buffer doesn't directly import.
+                    _warm_imports_for_completion(&cached.ast, &imports_cache);
+                    write_frame(w, rpc_result(p.id,
+                        build_workspace_symbols(p.query, uri, &cached.ast,
+                                                  &imports_cache)));
+                }
+            }
+            case DocMsg::ImportsChanged: {
+                // A file changed on disk (git pull, edit-in-other-tool,
+                // etc.). The full imports_cache is now suspect — any
+                // bundle could reference type-IDs from a since-rewritten
+                // module. Easier and just-as-fast as targeted invalidation:
+                // clear the whole cache, recompile this buffer (so its
+                // bundle resolves against fresh-from-disk modules), and
+                // republish diagnostics so the user sees the new state
+                // without having to type. compile_with_lsp re-reads each
+                // imported module from disk, so the recompile picks up
+                // disk changes regardless of cache state.
+                eprint("[doc_actor] ImportsChanged -> recompile + cache flush");
+                cached = compile_with_lsp(text);
+                has_cached = true;
+                clear(imports_cache);
+                write_frame(w, build_diagnostics_notification(uri,
+                    cached.diagnostics));
+                dirty = false;
+            }
+        }
+    }
+}
+
+// =============================================================================
+// textDocument/documentSymbol — outline view
+// =============================================================================
+// Walk the AST's top-level declarations and emit an LSP DocumentSymbol[]
+// hierarchy. Struct fields nest under their struct, enum variants nest
+// under their enum. Source ranges are 1-based on the Phorm side; make_range
+// converts to LSP's 0-based form.
+
+// LSP SymbolKind values (a subset — full list in the LSP spec).
+const int SK_FIELD       = 8;
+const int SK_ENUM        = 10;
+const int SK_FUNCTION    = 12;
+const int SK_VARIABLE    = 13;
+const int SK_CONSTANT    = 14;
+const int SK_ENUM_MEMBER = 22;
+const int SK_STRUCT      = 23;
+
+function make_range_from_node(Position start, Position end_) -> JsonValue {
+    umap<string, JsonValue> r;
+    set(r, "start", make_position(start.line, start.col));
+    // Some node ranges only carry a start position (end_ is zero-init);
+    // widen by one column so the editor draws a non-empty highlight.
+    if (end_.line == 0 && end_.col == 0) {
+        set(r, "end", make_position(start.line, start.col + 1));
+    } else {
+        set(r, "end", make_position(end_.line, end_.col));
+    }
+    return json_obj(r);
+}
+
+// Build a single DocumentSymbol JSON object. `selection_range` is currently
+// the same as `range` because the AST doesn't carry a separate range for
+// the declaration's name token. When `_compile_*` exposes name positions
+// this can shrink the selection to just the identifier.
+function make_doc_symbol(string name, int kind, Position start, Position end_,
+                          JsonValue[] children) -> JsonValue {
+    umap<string, JsonValue> sym;
+    set(sym, "name",            json_str(name));
+    set(sym, "kind",             json_int(kind));
+    JsonValue range = make_range_from_node(start, end_);
+    set(sym, "range",            range);
+    set(sym, "selectionRange",   range);
+    set(sym, "children",         json_arr(children));
+    return json_obj(sym);
+}
+
+// =============================================================================
+// Project model: lazy import compilation cache
+// =============================================================================
+// When the LSP needs information from an imported module — cross-file
+// goto-def, project-wide identifier completion, etc. — the document actor
+// compiles that module's source on demand and caches the resulting
+// CompileResult. The cache lives on the actor and gets cleared on every
+// `Update` so a re-compile always sees fresh imported source if the user
+// edited a `.phorm` library file in another window.
+//
+// `_ensure_import_loaded` is a no-op when the module is already cached;
+// otherwise it resolves the module name via the `resolve_module` intrinsic,
+// reads the source via `fs::read_text`, and runs `compile_with_lsp` to
+// get a self-contained AstBundle for queries to walk.
+//
+// We populate AT MOST one level of imports — the user's direct imports.
+// Imports of imports are NOT recursively loaded: most LSP queries are
+// "navigate from my code to where this name lives", which only needs the
+// directly-imported module's bundle.
+
+function _ensure_import_loaded(string module_name,
+                                 umap<string, CompileResult>* cache) -> bool {
+    if (cache.contains(module_name)) { return true; }
+    char* path_cstr = resolve_module(data(module_name));
+    if (path_cstr ==@ null) { return false; }
+    string path = path_cstr;
+    FsResult<string> txt = read_text(path);
+    if (txt.tag != FsResult<string>::ok) { return false; }
+    // Tell the C++ compiler this source IS the named module so its decls
+    // are stamped with that module's provenance — that's what cross-module
+    // goto-def / hover from the editing buffer match against.
+    CompileResult cr = compile_module_with_lsp(txt.ok, module_name);
+    set(cache, module_name, cr);
+    return true;
+}
+
+// Get the file path that backs an imported module, suitable for embedding
+// in an LSP `Location.uri`. Returns empty string if the module name doesn't
+// resolve. The caller wraps it as `file:///<path>` because most editors
+// prefer that prefix for absolute paths.
+function _import_file_path(const string module_name) -> string {
+    char* p = resolve_module(data(module_name));
+    if (p ==@ null) { return ""; }
+    return p;
+}
+
+// Convert a filesystem path to a `file://` URI. Backslashes (Windows) are
+// replaced with forward slashes since LSP file URIs always use `/`. We
+// don't percent-encode further since the editor handles that.
+function _path_to_uri(string path) -> string {
+    string out = "file:///";
+    size_t n = len(path);
+    for 0..int(n): i {
+        char c = charAt(path, i);
+        if (c == '\\') {
+            char<2> ch; ch[0] = '/'; ch[1] = 0;
+            append(&out, begin(ch));
+        } else {
+            char<2> ch; ch[0] = c; ch[1] = 0;
+            append(&out, begin(ch));
+        }
+    }
+    return out;
+}
+
+// =============================================================================
+// AST navigation: find_node_at
+// =============================================================================
+// Linear scan over `nodes[]`. For every node whose [start, end] range covers
+// (line, col), track the one with the smallest range — that's the deepest
+// containing node. Some Nodes (e.g. literals from rodata-injected globals)
+// have an unset end_ (= {0,0}); treat those as a single-character extent at
+// `start` so they still participate in containment correctly.
+
+function _node_end_or(Position end_, Position start) -> Position {
+    if (end_.line == 0 && end_.col == 0) {
+        Position p;
+        p.line = start.line;
+        p.col = start.col + 1;
+        return p;
+    }
+    return end_;
+}
+
+function _position_in_range(int line, int col, Position start, Position end_eff) -> bool {
+    if (line < start.line || line > end_eff.line) { return false; }
+    if (line == start.line && col < start.col)    { return false; }
+    if (line == end_eff.line && col > end_eff.col) { return false; }
+    return true;
+}
+
+// Returns (lines * 1<<16) + cols. Used purely as a "smaller is deeper" tie
+// breaker, so the magnitude doesn't matter — only the ordering.
+function _range_span(Position start, Position end_eff) -> int {
+    int dl = end_eff.line - start.line;
+    int dc = end_eff.col  - start.col;
+    if (dl < 0) { return 0; }
+    return (dl << 16) + (dc > 0 ? dc : 0);
+}
+
+export function find_node_at(AstBundle* bundle, int line, int col) -> int {
+    int best = -1;
+    int best_span = -1;
+    for 0..int(len(bundle.nodes)): i {
+        Node n = bundle.nodes[i];
+        Position e = _node_end_or(n.end_, n.start);
+        if (!_position_in_range(line, col, n.start, e)) { continue; }
+        int span = _range_span(n.start, e);
+        if (best == -1 || span < best_span) {
+            best = i;
+            best_span = span;
+        }
+    }
+    return best;
+}
+
+// =============================================================================
+// textDocument/hover
+// =============================================================================
+// Returns null when the cursor is outside any meaningful node. For
+// identifiers we show `name: TypeName` in a markdown code block; for top-
+// level decls we show a one-line summary of the declaration shape.
+
+function _type_name_for(AstBundle* bundle, int type_idx) -> string {
+    if (type_idx < 0 || type_idx >= int(len(bundle.types))) { return "?"; }
+    return to_string(bundle.types[type_idx].name);
+}
+
+// Format an IDENTIFIER hover label using the resolution table when available.
+// The resolution carries kind (Function / Local / Parameter / etc.), the
+// declaring module (so we can show `module::name` for cross-file refs),
+// and the resolved type name. Prefer the resolution's `type_name` over the
+// AST's inferred_type_idx — the typechecker computed that string against
+// the actual declaration site, which beats the inferred-type indirection
+// when type aliases or imports are involved. inferred_type_idx is the
+// fallback for nodes the resolution table didn't cover (kind=0).
+//
+// For cross-module references (decl_module non-empty) we lazily load the
+// imported source via `imports_cache` and render the full decl from that
+// imported AST — same lazy-load pattern goto-def uses. Falls through to
+// the single-line label whenever the cache miss path can't enrich (decl
+// not found, kind not renderable, etc.) so the user always sees *something*.
+function _format_identifier_hover(AstBundle* bundle, int idx,
+                                   umap<string, CompileResult>* imports_cache) -> string {
+    Node n = bundle.nodes[idx];
+    IdentifierData d = n.body.Identifier;
+    string nm = to_string(d.name);
+
+    int  kind     = 0;
+    string module_ = "";
+    string ty     = "";
+    if (idx < int(len(bundle.resolutions))) {
+        Resolution res = bundle.resolutions[idx];
+        kind = res.kind;
+        if (!empty(res.decl_module)) { module_ = to_string(res.decl_module); }
+        if (!empty(res.type_name))   { ty      = to_string(res.type_name); }
+    }
+    if (empty(ty)) { ty = _type_name_for(bundle, d.inferred_type_idx); }
+
+    // Cross-module enrichment: for kinds with a renderable declaration
+    // shape (function, struct, enum, global), look the decl up in the
+    // imported AST and return the full block. Skip kinds that don't
+    // lazy-load (locals/parameters/fields are intra-file by construction)
+    // and kinds where the imported AST wouldn't add anything (EnumVariant
+    // is just a name; the parent enum is what carries info).
+    if (!empty(module_) && (kind == 1 || kind == 2 || kind == 3 || kind == 8)) {
+        string rich = _format_cross_module_decl(module_, d.name, kind, imports_cache);
+        if (!empty(rich)) { return rich; }
+    }
+
+    // Qualify the name with its declaring module when the reference is
+    // cross-file. Within the same file (decl_module empty) the bare name
+    // is what the user wrote; prefixing would just be noise.
+    string qname = empty(module_) ? nm : `{module_}::{nm}`;
+
+    // A local, a parameter or a field is never named by its module (a field is qualified by its
+    // struct); a struct or an enum here is a type reference.
+    if (kind == RES_FUNCTION) return `\`function {qname}: {ty}\``;
+    if (kind == RES_STRUCT) return `\`struct {qname}\``;
+    if (kind == RES_ENUM) return `\`enum {qname}\``;
+    if (kind == RES_ENUM_VARIANT) return `\`{qname} (enum variant)\``;
+    if (kind == RES_LOCAL) return `\`local {nm}: {ty}\``;
+    if (kind == RES_PARAMETER) return `\`parameter {nm}: {ty}\``;
+    if (kind == RES_FIELD) return `\`field {nm}: {ty}\``;
+    if (kind == RES_GLOBAL) return `\`global {qname}: {ty}\``;
+    if (kind == RES_TYPE) return `\`type {qname}\``;
+    return `\`{nm}: {ty}\``;
+}
+
+// Format a FunctionDecl as `function name(T1 a, T2 b) -> R`. Pulls return /
+// param types out of the function's TypeRef (kind=Function): the slot layout
+// is `[returnType, param1, ...]`, with a `void` sentinel at slot 1 for
+// zero-arg functions. Falls back to `(...)` when the type table can't be
+// indexed (defensive — shouldn't happen on a successful compile).
+function _format_function_signature_decl(AstBundle* bundle, FunctionDeclData fd) -> string {
+    string nm = to_string(fd.name);
+    int t = fd.type_idx;
+    if (t < 0 || t >= int(len(bundle.types))) {
+        return `function {nm}(...)`;
+    }
+    TypeRef ft = bundle.types[t];
+    string ret_ty = "void";
+    if (len(ft.fields) > 0 && ft.fields[0].type_idx >= 0) {
+        ret_ty = _type_name_for(bundle, ft.fields[0].type_idx);
+    }
+    string params = "";
+    int n = int(len(fd.param_names));
+    for 0..n: i {
+        string pname = to_string(fd.param_names[i]);
+        string ptype = "?";
+        if (size_t(i + 1) < len(ft.fields)) {
+            int pti = ft.fields[i + 1].type_idx;
+            if (pti >= 0) { ptype = _type_name_for(bundle, pti); }
+        }
+        if (i > 0) { params = concat(params, ", "); }
+        params = concat(params, `{ptype} {pname}`);
+    }
+    return `function {nm}({params}) -> {ret_ty}`;
+}
+
+// Multi-line code block in markdown. Hover popups in VS Code / Helix /
+// Neovim render fenced code blocks with syntax highlighting; using a
+// `phorm` info string gets the editor's Phorm grammar (when registered)
+// applied. For decl-site hovers we want to show the full declaration,
+// not just a single backtick-quoted token.
+function _hover_phorm_block(string body) -> string {
+    return `\`\`\`phorm
+{body}
+\`\`\``;
+}
+
+// `_find_top_level_decl` returns the OUTER index of a top-level decl,
+// which may be an `ExportDecl` wrapping the actual declaration. Unwrap
+// once so callers walking inner-decl fields don't have to know whether
+// the decl was exported. No-op for non-ExportDecl indices.
+function _unwrap_export(AstBundle* bundle, int idx) -> int {
+    if (idx < 0 || idx >= int(len(bundle.nodes))) { return idx; }
+    Node n = bundle.nodes[idx];
+    if (n.body.tag == NodeBody::ExportDecl) {
+        int inner = n.body.ExportDecl.declaration;
+        if (inner >= 0 && inner < int(len(bundle.nodes))) { return inner; }
+    }
+    return idx;
+}
+
+// Render a struct declaration's body (`struct Name { Type field; ... }`).
+// Extracted so the same renderer fires both when the user hovers on a
+// local struct decl and when an identifier reference resolves to an
+// imported struct (lazy-loaded via imports_cache).
+function _format_struct_decl_body(AstBundle* bundle, StructDeclData d) -> string {
+    string body = `struct {to_string(d.name)} {{\n`;
+    int nf = int(len(d.fields));
+    for 0..nf: i {
+        StructDeclField f = d.fields[i];
+        string fty = _type_name_for(bundle, f.type_idx);
+        body = concat(body, `    {fty} {to_string(f.name)};\n`);
+    }
+    body = concat(body, "}");
+    return body;
+}
+
+// Render an enum declaration's body. Same purpose as
+// `_format_struct_decl_body` — shared between local-decl hover and
+// cross-module reference hover.
+function _format_enum_decl_body(AstBundle* bundle, EnumDeclData d) -> string {
+    string body = `enum {to_string(d.name)} {{\n`;
+    int nv = int(len(d.variants));
+    for 0..nv: i {
+        EnumVariant v = d.variants[i];
+        if (v.payload_type_idx >= 0) {
+            string pty = _type_name_for(bundle, v.payload_type_idx);
+            body = concat(body, `    {to_string(v.name)}({pty}),\n`);
+        } else {
+            body = concat(body, `    {to_string(v.name)},\n`);
+        }
+    }
+    body = concat(body, "}");
+    return body;
+}
+
+// Resolve a cross-module reference's full declaration in the imports
+// cache and render it as a markdown phorm block. Returns the empty
+// string if the import couldn't be loaded or the decl wasn't found —
+// caller falls back to the bare-label hover. Lazy-loads the module the
+// first time it's queried (same path goto-def uses).
+function _format_cross_module_decl(string module_name,
+                                    string_view name,
+                                    int kind,
+                                    umap<string, CompileResult>* imports_cache) -> string {
+    if (empty(module_name)) { return ""; }
+    if (!_ensure_import_loaded(module_name, imports_cache)) { return ""; }
+    CompileResult* cr = get(imports_cache, module_name);
+    int idx = _find_top_level_decl(&cr.ast, name, string_view(), kind);
+    if (idx < 0) { return ""; }
+    int inner = _unwrap_export(&cr.ast, idx);
+    Node n = cr.ast.nodes[inner];
+    switch (n.body.tag) {
+        case NodeBody::FunctionDecl: {
+            return _hover_phorm_block(
+                _format_function_signature_decl(&cr.ast, n.body.FunctionDecl));
+        }
+        case NodeBody::StructDecl: {
+            return _hover_phorm_block(
+                _format_struct_decl_body(&cr.ast, n.body.StructDecl));
+        }
+        case NodeBody::EnumDecl: {
+            return _hover_phorm_block(
+                _format_enum_decl_body(&cr.ast, n.body.EnumDecl));
+        }
+        case NodeBody::GlobalVarDecl: {
+            GlobalVarDeclData d = n.body.GlobalVarDecl;
+            string kw = d.is_const ? "const " : "";
+            string ty = _type_name_for(&cr.ast, d.type_idx);
+            return `\`{kw}{ty} {to_string(d.name)}\``;
+        }
+        default: { return ""; }
+    }
+}
+
+function build_hover(AstBundle* bundle,
+                      umap<string, CompileResult>* imports_cache,
+                      int line, int col) -> JsonValue {
+    int idx = find_node_at(bundle, line, col);
+    if (idx < 0) { return json_null(); }
+    Node n = bundle.nodes[idx];
+
+    string md = "";
+    bool has_content = false;
+
+    switch (n.body.tag) {
+        case NodeBody::Identifier: {
+            md = _format_identifier_hover(bundle, idx, imports_cache);
+            has_content = true;
+        }
+        case NodeBody::FunctionDecl: {
+            FunctionDeclData d = n.body.FunctionDecl;
+            md = _hover_phorm_block(_format_function_signature_decl(bundle, d));
+            has_content = true;
+        }
+        case NodeBody::ActorFunctionDecl: {
+            ActorFunctionDeclData d = n.body.ActorFunctionDecl;
+            md = `\`actor {to_string(d.name)}\``;
+            has_content = true;
+        }
+        case NodeBody::CoroutineFunctionDecl: {
+            CoroutineFunctionDeclData d = n.body.CoroutineFunctionDecl;
+            md = `\`coroutine {to_string(d.name)}\``;
+            has_content = true;
+        }
+        case NodeBody::StructDecl: {
+            md = _hover_phorm_block(_format_struct_decl_body(bundle, n.body.StructDecl));
+            has_content = true;
+        }
+        case NodeBody::EnumDecl: {
+            md = _hover_phorm_block(_format_enum_decl_body(bundle, n.body.EnumDecl));
+            has_content = true;
+        }
+        case NodeBody::GlobalVarDecl: {
+            GlobalVarDeclData d = n.body.GlobalVarDecl;
+            string kw = d.is_const ? "const " : "";
+            md = `\`{kw}{_type_name_for(bundle, d.type_idx)} {to_string(d.name)}\``;
+            has_content = true;
+        }
+        default: {}   // other node kinds don't surface a hover label
+    }
+
+    if (!has_content) { return json_null(); }
+
+    umap<string, JsonValue> contents;
+    set(contents, "kind",  json_str("markdown"));
+    set(contents, "value", json_str(md));
+
+    umap<string, JsonValue> hover;
+    set(hover, "contents", json_obj(contents));
+    set(hover, "range",    make_range_from_node(n.start, n.end_));
+    return json_obj(hover);
+}
+
+// =============================================================================
+// textDocument/definition — goto-definition
+// =============================================================================
+// `find_node_at` locates the IDENTIFIER (or other reference node) at the
+// cursor; the resolution kind tells us where to look for its declaration.
+// Cross-file resolution falls into the project-model gap; we return null when the decl isn't in the current file's `top_level`
+// or any enclosing scope.
+
+// Pull the user-visible name out of the node at `idx`. Returns ISymbol() (an
+// empty view) when the node has no obvious "name" — caller treats that as a
+// missed resolution and returns null.
+function _node_name(Node n) -> string_view {
+    switch (n.body.tag) {
+        case NodeBody::Identifier:        return n.body.Identifier.name;
+        case NodeBody::EnumVariantExpr:   return n.body.EnumVariantExpr.variant_name;
+        default: { string_view empty; return empty; }
+    }
+}
+
+// Walk top_level looking for a same-file decl matching `name` (and `module`
+// when non-empty). Returns the node index, or -1 if no match. The decl kind
+// dictates which top_level entries we accept — a kind=Function reference
+// shouldn't resolve to a struct of the same name.
+//
+// `export <decl>` wraps the underlying decl in an ExportDecl node, so when
+// scanning library bundles we transparently unwrap once to reach the inner
+// FunctionDecl/StructDecl/etc. Matching returns the WRAPPED node's index
+// (not the inner one) so the caller's range covers the full `export …`
+// span — what the user wants to land on for goto-def.
+function _find_top_level_decl(AstBundle* bundle,
+                               string_view name, string_view module,
+                               int kind) -> int {
+    for 0..int(len(bundle.top_level)): i {
+        int idx = bundle.top_level[i];
+        if (idx < 0) { continue; }
+        Node n = bundle.nodes[idx];
+        // Transparently look through `export <decl>` so library decls
+        // (which are typically exported) are findable.
+        if (n.body.tag == NodeBody::ExportDecl) {
+            int inner = n.body.ExportDecl.declaration;
+            if (inner < 0 || inner >= int(len(bundle.nodes))) { continue; }
+            n = bundle.nodes[inner];
+        }
+        switch (n.body.tag) {
+            case NodeBody::FunctionDecl: {
+                if (kind == 1 && compare(n.body.FunctionDecl.name, name) == 0) {
+                    return idx;
+                }
+            }
+            case NodeBody::ActorFunctionDecl: {
+                if (kind == 1 && compare(n.body.ActorFunctionDecl.name, name) == 0) {
+                    return idx;
+                }
+            }
+            case NodeBody::CoroutineFunctionDecl: {
+                if (kind == 1 && compare(n.body.CoroutineFunctionDecl.name, name) == 0) {
+                    return idx;
+                }
+            }
+            case NodeBody::StructDecl: {
+                if ((kind == 2 || kind == 9) &&
+                    compare(n.body.StructDecl.name, name) == 0) {
+                    return idx;
+                }
+            }
+            case NodeBody::EnumDecl: {
+                if ((kind == 3 || kind == 9) &&
+                    compare(n.body.EnumDecl.name, name) == 0) {
+                    return idx;
+                }
+            }
+            case NodeBody::GlobalVarDecl: {
+                if (kind == 8 && compare(n.body.GlobalVarDecl.name, name) == 0) {
+                    return idx;
+                }
+            }
+            default: {}   // any other top-level node kind isn't a decl target
+        }
+    }
+    return -1;
+}
+
+// Walk parent_idx outward from `from_idx`, looking for a Block whose
+// statements contain a VarDecl with matching `name`, or a FunctionDecl
+// whose param list includes `name`. Innermost-first because parent_idx
+// chains from the IDENTIFIER up through enclosing Blocks toward the
+// FunctionDecl, so the first match wins (handles shadowing naturally).
+function _find_var_decl_in_scope(AstBundle* bundle, int from_idx,
+                                  string_view name) -> int {
+    int cur = from_idx;
+    while (cur >= 0) {
+        Node n = bundle.nodes[cur];
+        switch (n.body.tag) {
+            case NodeBody::Block: {
+                int[] stmts = n.body.Block.statements;
+                for 0..int(len(stmts)): i {
+                    int s = stmts[i];
+                    if (s < 0) { continue; }
+                    Node sn = bundle.nodes[s];
+                    if (sn.body.tag == NodeBody::VarDecl &&
+                        compare(sn.body.VarDecl.name, name) == 0) {
+                        return s;
+                    }
+                }
+            }
+            case NodeBody::FunctionDecl: {
+                FunctionDeclData fd = n.body.FunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    if (compare(fd.param_names[i], name) == 0) {
+                        // Param list isn't a separate AST node; return the
+                        // FunctionDecl itself so the editor at least lands
+                        // in the right function.
+                        return cur;
+                    }
+                }
+            }
+            case NodeBody::ActorFunctionDecl: {
+                ActorFunctionDeclData fd = n.body.ActorFunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    if (compare(fd.param_names[i], name) == 0) { return cur; }
+                }
+            }
+            case NodeBody::CoroutineFunctionDecl: {
+                CoroutineFunctionDeclData fd = n.body.CoroutineFunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    if (compare(fd.param_names[i], name) == 0) { return cur; }
+                }
+            }
+            default: {}   // other parents (If/While/etc.) hold no bindings
+        }
+        cur = n.parent_idx;
+    }
+    return -1;
+}
+
+export function build_definition(string uri, AstBundle* bundle,
+                           umap<string, CompileResult>* imports_cache,
+                           int line, int col) -> JsonValue {
+    int idx = find_node_at(bundle, line, col);
+    if (idx < 0) { return json_null(); }
+    if (idx >= int(len(bundle.resolutions))) { return json_null(); }
+
+    Node n = bundle.nodes[idx];
+    Resolution res = bundle.resolutions[idx];
+    if (res.kind == RES_NONE) { return json_null(); }
+
+    string_view name = _node_name(n);
+    if (empty(name)) { return json_null(); }
+
+    // Snapshot the resolution-relevant strings into owned `string` values
+    // up front. Later operations on the imports_cache (umap inserts, etc.)
+    // can reallocate storage that string_views into bundle.blob were
+    // pointing into; copying once shields all downstream lookups.
+    string name_owned   = to_string(name);
+    string module_owned = to_string(res.decl_module);
+
+    // An enum variant or a field is skipped: a same-file lookup would need member resolution
+    // against the inferred type.
+    int target = -1;
+    if (_is_top_level_kind(res.kind)) {
+        target = _find_top_level_decl(bundle, name, res.decl_module, res.kind);
+    } else if (_is_variable_kind(res.kind)) {
+        target = _find_var_decl_in_scope(bundle, idx, name);
+    }
+
+    if (target >= 0) {
+        Node t = bundle.nodes[target];
+        umap<string, JsonValue> location;
+        set(location, "uri",   json_str(uri));
+        set(location, "range", make_range_from_node(t.start, t.end_));
+        return json_obj(location);
+    }
+
+    // Cross-file fallback: the typechecker recorded a `decl_module`,
+    // meaning the symbol came from an imported module. Lazily compile
+    // that module's source via the project cache and look the decl up
+    // there. Returns a Location with the imported file's URI when found.
+    if (!empty(module_owned) && _is_top_level_kind(res.kind)) {
+        if (_ensure_import_loaded(module_owned, imports_cache)) {
+            CompileResult* cr = get(imports_cache, module_owned);
+            // Use the owned `name_owned` here too — bundle.blob may have
+            // been touched while loading the import, so re-derive a fresh
+            // string_view from a heap-resident copy.
+            int imp_target = _find_top_level_decl(&cr.ast, name_owned,
+                                                   string_view(), res.kind);
+            eprint(`[build_definition cross-file] mod="{module_owned}" name="{name_owned}" imp_target={imp_target}`);
+            if (imp_target >= 0) {
+                Node t = cr.ast.nodes[imp_target];
+                string mod_path = _import_file_path(module_owned);
+                string mod_uri  = empty(mod_path) ? uri : _path_to_uri(mod_path);
+                umap<string, JsonValue> location;
+                set(location, "uri",   json_str(mod_uri));
+                set(location, "range", make_range_from_node(t.start, t.end_));
+                return json_obj(location);
+            }
+        }
+    }
+
+    return json_null();
+}
+
+// =============================================================================
+// textDocument/signatureHelp — show callable signature while typing args
+// =============================================================================
+// Walk up the AST from the cursor's deepest containing node looking for an
+// enclosing CALL. Active-parameter index = number of args whose `end_` is
+// at or before the cursor — the arg the cursor is currently inside (or
+// the next unfilled arg if cursor is right after a comma).
+//
+// Same-file decls give us full param names + types ("int a, string b");
+// for imported / builtin callables we currently don't have a way to fetch
+// param names from the typecheck side, so we fall back to "<param 0>",
+// "<param 1>" etc. — informative enough that the user knows which slot
+// they're in. Cross-module signature richness is gated on the project
+// model.
+
+function _find_enclosing_call(AstBundle* bundle, int line, int col) -> int {
+    int idx = find_node_at(bundle, line, col);
+    int cur = idx;
+    while (cur >= 0) {
+        Node n = bundle.nodes[cur];
+        if (n.body.tag == NodeBody::Call) { return cur; }
+        cur = n.parent_idx;
+    }
+    return -1;
+}
+
+// Active parameter = index of the first arg whose end is past the cursor.
+// If cursor is past every arg's end, return arg-count (i.e. the next slot
+// the user is about to type into).
+function _active_arg_index(AstBundle* bundle, Node call, int line, int col) -> int {
+    int[] args = call.body.Call.args;
+    int n = int(len(args));
+    for 0..n: i {
+        int arg_idx = args[i];
+        if (arg_idx < 0) { continue; }
+        Node arg = bundle.nodes[arg_idx];
+        Position e = _node_end_or(arg.end_, arg.start);
+        // Cursor strictly past this arg's end?
+        if (line > e.line || (line == e.line && col > e.col)) { continue; }
+        return i;
+    }
+    return n;   // cursor past every existing arg; user is about to type the next one
+}
+
+// Build the parameter info array for a known FunctionDecl in `top_level`.
+// `param_names` are taken from the AST; types come from looking up the
+// FunctionDecl's type in `bundle.types`. Returns an array of
+// ParameterInformation objects with one `label` field each — we emit
+// pre-formatted "name: Type" strings rather than [start,end] indices into
+// the signature label so editors render them as standalone bullets.
+function _build_param_infos(AstBundle* bundle, FunctionDeclData fd) -> JsonValue[] {
+    JsonValue[] params;
+    int func_type_idx = fd.type_idx;
+    string_view[] names = fd.param_names;
+    int param_count = int(len(names));
+    // Function-pointer-shaped types in `bundle.types[]` store fields as
+    // [return, param1, param2, …]; types[func_type_idx].fields[1+i] is
+    // the i-th param's type. Fall back to "?" if anything is out of range.
+    for 0..param_count: i {
+        string nm = to_string(names[i]);
+        string ty = "?";
+        if (func_type_idx >= 0 && func_type_idx < int(len(bundle.types))) {
+            TypeRef tr = bundle.types[func_type_idx];
+            int field_idx = i + 1;   // skip return type at index 0
+            if (field_idx < int(len(tr.fields))) {
+                int t_idx = tr.fields[field_idx].type_idx;
+                if (t_idx >= 0 && t_idx < int(len(bundle.types))) {
+                    ty = to_string(bundle.types[t_idx].name);
+                }
+            }
+        }
+        umap<string, JsonValue> p;
+        set(p, "label", json_str(`{nm}: {ty}`));
+        push(&params, json_obj(p));
+    }
+    return params;
+}
+
+function _format_signature_label(AstBundle* bundle, FunctionDeclData fd) -> string {
+    string label = `function {to_string(fd.name)}(`;
+    int func_type_idx = fd.type_idx;
+    string_view[] names = fd.param_names;
+    int param_count = int(len(names));
+    for 0..param_count: i {
+        if (i > 0) { append(&label, ", "); }
+        string nm = to_string(names[i]);
+        string ty = "?";
+        if (func_type_idx >= 0 && func_type_idx < int(len(bundle.types))) {
+            TypeRef tr = bundle.types[func_type_idx];
+            int field_idx = i + 1;
+            if (field_idx < int(len(tr.fields))) {
+                int t_idx = tr.fields[field_idx].type_idx;
+                if (t_idx >= 0 && t_idx < int(len(bundle.types))) {
+                    ty = to_string(bundle.types[t_idx].name);
+                }
+            }
+        }
+        append(&label, `{nm}: {ty}`);
+    }
+    append(&label, ")");
+    // Return type at type slot 0
+    if (func_type_idx >= 0 && func_type_idx < int(len(bundle.types))) {
+        TypeRef tr = bundle.types[func_type_idx];
+        if (int(len(tr.fields)) > 0) {
+            int t_idx = tr.fields[0].type_idx;
+            if (t_idx >= 0 && t_idx < int(len(bundle.types))) {
+                append(&label, ` -> {to_string(bundle.types[t_idx].name)}`);
+            }
+        }
+    }
+    return label;
+}
+
+function build_signature_help(AstBundle* bundle,
+                                umap<string, CompileResult>* imports_cache,
+                                int line, int col) -> JsonValue {
+    int call_idx = _find_enclosing_call(bundle, line, col);
+    if (call_idx < 0) { return json_null(); }
+    if (call_idx >= int(len(bundle.resolutions))) { return json_null(); }
+
+    Node call = bundle.nodes[call_idx];
+    Resolution res = bundle.resolutions[call_idx];
+    if (res.kind != RES_FUNCTION) { return json_null(); }
+
+    int active = _active_arg_index(bundle, call, line, col);
+
+    // Find the called function's declaration so we can emit param names.
+    int callee_idx = call.body.Call.callee;
+    if (callee_idx < 0) { return json_null(); }
+    Node callee = bundle.nodes[callee_idx];
+    string_view name = _node_name(callee);
+    if (empty(name)) { return json_null(); }
+
+    string sig_label;
+    JsonValue[] params;
+
+    if (empty(res.decl_module)) {
+        // Same-file call — look the decl up directly in the editing AST.
+        int decl_idx = _find_top_level_decl(bundle, name, string_view(), 1);
+        if (decl_idx >= 0) {
+            int inner = _unwrap_export(bundle, decl_idx);
+            Node decl = bundle.nodes[inner];
+            if (decl.body.tag == NodeBody::FunctionDecl) {
+                FunctionDeclData fd = decl.body.FunctionDecl;
+                sig_label = _format_signature_label(bundle, fd);
+                params    = _build_param_infos(bundle, fd);
+            }
+        }
+    } else {
+        // Cross-module callee — use the same lazy-import lookup goto-def
+        // does so we get full param names + types from the imported AST.
+        // Without this we'd fall through to `function name(...)` and
+        // signatureHelp's "active parameter" highlight would be useless.
+        string mod_name = to_string(res.decl_module);
+        if (_ensure_import_loaded(mod_name, imports_cache)) {
+            CompileResult* cr = get(imports_cache, mod_name);
+            int decl_idx = _find_top_level_decl(&cr.ast, name,
+                                                  string_view(), 1);
+            if (decl_idx >= 0) {
+                int inner = _unwrap_export(&cr.ast, decl_idx);
+                Node decl = cr.ast.nodes[inner];
+                if (decl.body.tag == NodeBody::FunctionDecl) {
+                    FunctionDeclData fd = decl.body.FunctionDecl;
+                    sig_label = _format_signature_label(&cr.ast, fd);
+                    params    = _build_param_infos(&cr.ast, fd);
+                }
+            }
+        }
+    }
+
+    if (empty(sig_label)) {
+        // Builtin / extern / unresolvable callable — emit a degraded label.
+        sig_label = `function {to_string(name)}(...)`;
+    }
+
+    umap<string, JsonValue> sig_info;
+    set(sig_info, "label",      json_str(sig_label));
+    set(sig_info, "parameters", json_arr(params));
+
+    JsonValue[] sigs;
+    push(&sigs, json_obj(sig_info));
+
+    umap<string, JsonValue> result;
+    set(result, "signatures",      json_arr(sigs));
+    set(result, "activeSignature", json_int(0));
+    set(result, "activeParameter", json_int(active));
+    return json_obj(result);
+}
+
+// =============================================================================
+// textDocument/references — find all references to a symbol
+// =============================================================================
+// Walk `bundle.resolutions` for each node whose Resolution matches the
+// target's (kind, module, name). Optionally include the declaration site
+// itself when `include_decl` is true.
+//
+// Single-file scope: cross-file find-references needs the project model.
+// References inside parameter scopes: covered by walking IDENTIFIER nodes
+// whose resolution emerged with kind=Local|Parameter and name matches.
+
+// What a declaration node declares: the resolution kind (RES_NONE when the node is not a
+// declaration) and the name. A declaration's name lives in its payload, not in an IDENTIFIER
+// child, so neither _node_name nor the resolution table sees a cursor resting on it.
+struct DeclaredName {
+    int kind;
+    string_view name;
+}
+
+function _declared_name(Node n) -> DeclaredName {
+    DeclaredName d;
+    d.kind = RES_NONE;
+    switch (n.body.tag) {
+        case NodeBody::FunctionDecl:          { d.kind = RES_FUNCTION; d.name = n.body.FunctionDecl.name; }
+        case NodeBody::ActorFunctionDecl:     { d.kind = RES_FUNCTION; d.name = n.body.ActorFunctionDecl.name; }
+        case NodeBody::CoroutineFunctionDecl: { d.kind = RES_FUNCTION; d.name = n.body.CoroutineFunctionDecl.name; }
+        case NodeBody::StructDecl:            { d.kind = RES_STRUCT;   d.name = n.body.StructDecl.name; }
+        case NodeBody::EnumDecl:              { d.kind = RES_ENUM;     d.name = n.body.EnumDecl.name; }
+        case NodeBody::GlobalVarDecl:         { d.kind = RES_GLOBAL;   d.name = n.body.GlobalVarDecl.name; }
+        default: {}
+    }
+    return d;
+}
+
+function build_references(string uri, AstBundle* bundle,
+                           int line, int col, bool include_decl) -> JsonValue {
+    JsonValue[] empty;
+    int idx = find_node_at(bundle, line, col);
+    if (idx < 0) { return json_arr(empty); }
+
+    // The symbol: the one a cursor on a reference resolves to, or the one a cursor on a
+    // declaration's name declares (in this file, so its references carry no declaring module).
+    Node n = bundle.nodes[idx];
+    Resolution res;
+    res.kind = RES_NONE;
+    string_view target_name;
+    DeclaredName declared = _declared_name(n);
+    if (declared.kind != RES_NONE) {
+        res.kind = declared.kind;
+        target_name = declared.name;
+    } else if (idx < int(len(bundle.resolutions))) {
+        res = bundle.resolutions[idx];
+        target_name = _node_name(n);
+    }
+    if (res.kind == RES_NONE || empty(target_name)) { return json_arr(empty); }
+
+    JsonValue[] locations;
+    int total = int(len(bundle.nodes));
+    int rcount = int(len(bundle.resolutions));
+    int upto = total < rcount ? total : rcount;
+    for 0..upto: i {
+        Resolution r = bundle.resolutions[i];
+        if (r.kind != res.kind) { continue; }
+        if (compare(r.decl_module, res.decl_module) != 0) { continue; }
+        Node nn = bundle.nodes[i];
+        string_view nname = _node_name(nn);
+        if (empty(nname)) { continue; }
+        if (compare(nname, target_name) != 0) { continue; }
+
+        umap<string, JsonValue> loc;
+        set(loc, "uri",   json_str(uri));
+        set(loc, "range", make_range_from_node(nn.start, nn.end_));
+        push(&locations, json_obj(loc));
+    }
+
+    if (include_decl) {
+        int decl_idx = -1;
+        if (_is_top_level_kind(res.kind)) {
+            decl_idx = _find_top_level_decl(bundle, target_name, res.decl_module, res.kind);
+        } else if (_is_variable_kind(res.kind)) {
+            decl_idx = _find_var_decl_in_scope(bundle, idx, target_name);
+        }
+        if (decl_idx >= 0) {
+            Node d = bundle.nodes[decl_idx];
+            umap<string, JsonValue> loc;
+            set(loc, "uri",   json_str(uri));
+            set(loc, "range", make_range_from_node(d.start, d.end_));
+            push(&locations, json_obj(loc));
+        }
+    }
+
+    return json_arr(locations);
+}
+
+// =============================================================================
+// Cross-bundle symbol search — foundation for rename + workspace/symbol
+// =============================================================================
+// Each cached `CompileResult` is its own AstBundle with its own type table
+// and resolution records. A symbol `f` exported from module `M` shows up
+// differently in different bundles:
+//
+//   * In bundle M itself, `f` is declared as a top-level FunctionDecl;
+//     references to it from M's own body have Resolution{decl_module=""}.
+//   * In any other bundle that imports M, references to `f` carry
+//     Resolution{decl_module="M", name="f"}.
+//
+// `SymbolKey` is the stable identity tuple — `(kind, module, name)`. Once
+// you have a key, you can ask "find every occurrence in the project" by
+// walking the editing buffer's bundle plus every cached import bundle.
+//
+// What this is NOT: a project-wide indexer. We don't traverse the
+// filesystem looking for unimported modules; we only look at what's
+// already in the cache (warmed by `_warm_imports_for_completion`). For
+// rename / workspace/symbol that's fine — the cache covers everything
+// reachable from what the user has open.
+
+// Stable identity for a top-level symbol that may be referenced from
+// multiple bundles. Only top-level kinds (Function/Struct/Enum/Global/
+// Type) get cross-bundle identity; locals and parameters are file-scoped.
+export struct SymbolKey {
+    int    kind;     // ResolutionKind: 1=Function, 2=Struct, 3=Enum, 8=Global, 9=Type
+    string module_;  // Declaring module — never empty for a cross-bundle key
+    string name;
+}
+
+export function symbol_keys_equal(SymbolKey a, SymbolKey b) -> bool {
+    if (a.kind != b.kind) { return false; }
+    if (compare(a.module_, b.module_) != 0) { return false; }
+    if (compare(a.name,    b.name)    != 0) { return false; }
+    return true;
+}
+
+// True when this resolution kind is one we can identify across bundles.
+// A resolution whose declaration is a top-level one, found by name.
+function _is_top_level_kind(int kind) -> bool {
+    return kind == RES_FUNCTION || kind == RES_STRUCT || kind == RES_ENUM ||
+           kind == RES_GLOBAL || kind == RES_TYPE;
+}
+
+// A resolution whose declaration is a variable in an enclosing scope.
+function _is_variable_kind(int kind) -> bool {
+    return kind == RES_LOCAL || kind == RES_PARAMETER;
+}
+
+// Build a SymbolKey for the symbol at `idx` in `bundle`, where the
+// bundle is known to belong to module `bundle_module` (empty string for
+// the editing buffer, or the cache key for an imported bundle). Returns
+// `(RES_NONE, "", "")` if the node at `idx` doesn't refer to a top-level
+// symbol — caller checks `key.kind != RES_NONE`.
+//
+// Resolution.decl_module is "" for symbols declared in this very bundle,
+// so for that case we substitute `bundle_module` to lift the key into
+// project space.
+export function symbol_key_at(AstBundle* bundle, int idx,
+                                string bundle_module) -> SymbolKey {
+    SymbolKey key;
+    key.kind = RES_NONE;
+    if (idx < 0) { return key; }
+    Node n = bundle.nodes[idx];
+
+    // Decl-site cursor: the declaration's own module is the key's module.
+    DeclaredName declared = _declared_name(n);
+    if (declared.kind != RES_NONE) {
+        key.kind    = declared.kind;
+        key.module_ = bundle_module;
+        key.name    = to_string(declared.name);
+        return key;
+    }
+
+    // Reference-site cursor: use the resolution table. The reference's
+    // resolution carries the kind + the declaring module (empty when
+    // the decl is in this very bundle, lifted to bundle_module here).
+    if (idx >= int(bundle.resolutions.len())) { return key; }
+    Resolution res = bundle.resolutions[idx];
+    if (!_is_top_level_kind(res.kind)) { return key; }
+    string_view nm = _node_name(n);
+    if (nm.empty()) { return key; }
+
+    key.kind    = res.kind;
+    key.name    = to_string(nm);
+    if (res.decl_module.empty()) {
+        key.module_ = bundle_module;
+    } else {
+        key.module_ = to_string(res.decl_module);
+    }
+    return key;
+}
+
+// Source-range of one node, plus a flag distinguishing the declaration
+// site from a reference. Caller serializes to LSP `Location` as needed.
+export struct SymbolOccurrence {
+    string uri;
+    int    start_line;
+    int    start_col;
+    int    end_line;
+    int    end_col;
+    bool   is_decl;
+}
+
+function _push_occurrence(SymbolOccurrence[]* out, string uri,
+                          Node n, bool is_decl) -> void {
+    SymbolOccurrence occ;
+    occ.uri        = uri;
+    occ.start_line = n.start.line;
+    occ.start_col  = n.start.col;
+    occ.end_line   = n.end_.line;
+    occ.end_col    = n.end_.col;
+    occ.is_decl    = is_decl;
+    push(out, occ);
+}
+
+// Walk one bundle, appending every reference-site whose resolution
+// matches `target`. If `include_decl`, also append the decl site when
+// this bundle is the one that defines `target` (i.e. `bundle_module ==
+// target.module_`).
+export function find_in_bundle(AstBundle* bundle, string bundle_uri,
+                                 const string bundle_module,
+                                 SymbolKey target,
+                                 bool include_decl,
+                                 SymbolOccurrence[]* out) -> void {
+    int total = int(bundle.nodes.len());
+    int rcount = int(bundle.resolutions.len());
+    int upto = total < rcount ? total : rcount;
+    for 0..upto: i {
+        Resolution r = bundle.resolutions[i];
+        if (r.kind != target.kind) { continue; }
+        Node n = bundle.nodes[i];
+        string_view nm = _node_name(n);
+        if (nm.empty()) { continue; }
+        if (compare(nm, target.name) != 0) { continue; }
+        // Cross-bundle module match: r.decl_module names the OTHER bundle
+        // for external references, or is empty when the resolution sits
+        // inside the symbol's own defining bundle. Both are matches as
+        // long as the bundle's own module identity lines up.
+        bool module_match = false;
+        if (r.decl_module.empty()) {
+            // Local reference inside a bundle — only a match if this
+            // bundle IS the symbol's defining module.
+            module_match = (compare(bundle_module, target.module_) == 0);
+        } else {
+            module_match = (compare(r.decl_module, target.module_) == 0);
+        }
+        if (!module_match) { continue; }
+        _push_occurrence(out, bundle_uri, n, /*is_decl=*/false);
+    }
+
+    if (include_decl && compare(bundle_module, target.module_) == 0) {
+        // The bundle defines target — locate its decl site.
+        int decl_idx = _find_top_level_decl(bundle, target.name,
+                                             string_view(), target.kind);
+        if (decl_idx >= 0) {
+            _push_occurrence(out, bundle_uri, bundle.nodes[decl_idx],
+                             /*is_decl=*/true);
+        }
+    }
+}
+
+// Walk the editing buffer's bundle plus every cached import bundle,
+// collecting every occurrence of `target`. The editing buffer's
+// "module" is the empty string (it's the user's working file, not a
+// known module); cached bundles are keyed by their module name in the
+// imports_cache.
+export function find_in_project(string editing_uri,
+                                  AstBundle* editing_bundle,
+                                  umap<string, CompileResult>* cache,
+                                  SymbolKey target,
+                                  bool include_decl) -> SymbolOccurrence[] {
+    SymbolOccurrence[] out;
+    // Editing buffer first — its module identity is "" (unless the user
+    // is editing a known module file, but the LSP doesn't know that
+    // today; treat the editing buffer as project-anonymous).
+    find_in_bundle(editing_bundle, editing_uri, "", target,
+                   include_decl, &out);
+    // Then every cached bundle. The cache key IS the bundle's module name.
+    for cache: name, cr {
+        string mod_uri = "";
+        string path = _import_file_path(*name);
+        if (!path.empty()) { mod_uri = `file:///{path}`; }
+        find_in_bundle(&cr.ast, mod_uri, *name, target, include_decl, &out);
+    }
+    return out;
+}
+
+// =============================================================================
+// textDocument/rename — project-wide rename via find_in_project
+// =============================================================================
+// LSP request: { position, newName } → reply: WorkspaceEdit. We:
+//   1. Validate `new_name` (non-empty, valid identifier, not a Phorm
+//      keyword, doesn't shadow a builtin).
+//   2. Find the symbol at the cursor; build a SymbolKey for it.
+//   3. Call find_in_project with include_decl=true.
+//   4. Group occurrences by URI and emit a `WorkspaceEdit.changes` map.
+//
+// Restrictions: only top-level symbols (Function / Struct / Enum /
+// Global / Type) can be renamed cross-project. Locals and parameters
+// only live in the editing buffer, and the rename returns an empty
+// WorkspaceEdit if the cursor is on a local. Enum variants and struct
+// fields are not renamed: they need their parent type identity in the
+// key.
+
+// Phorm keywords + builtin type names that the new identifier MUST
+// NOT collide with. Subset of the full keyword list — enough to
+// reject the common gotchas (`if`, `while`, `int`, etc.).
+function _is_reserved_name(string name) -> bool {
+    string[] reserved = [
+        "if", "else", "while", "do", "for", "switch", "case", "default",
+        "break", "continue", "return", "function", "struct", "enum",
+        "actor", "coroutine", "lambda", "closure", "yield",
+        "spawn", "receive", "send", "import", "export", "from", "extern",
+        "const", "void", "bool", "char", "int", "size_t", "float",
+        "double", "string", "true", "false", "null", "this_", "self",
+        "Array", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64",
+        "auto", "with", "operator", "using", "move",
+    ];
+    for 0..int(reserved.len()): i {
+        if (compare(name, reserved[i]) == 0) { return true; }
+    }
+    return false;
+}
+
+// Phorm identifier rules: first char is letter or underscore; remaining
+// chars are letter / digit / underscore. Empty string is invalid.
+function _is_valid_identifier(string name) -> bool {
+    if (name.empty()) { return false; }
+    char c0 = name.charAt(0);
+    bool first_ok = (c0 >= 'a' && c0 <= 'z') ||
+                     (c0 >= 'A' && c0 <= 'Z') ||
+                     c0 == '_';
+    if (!first_ok) { return false; }
+    for 1..int(name.len()): i {
+        char c = name.charAt(i);
+        bool ok = (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '_';
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+// Build the LSP `WorkspaceEdit` for renaming the symbol at (line, col)
+// to `new_name`. Returns json_null() when the cursor isn't on a
+// renameable target, or when the new name is invalid — the editor
+// surfaces "no rename here" / "invalid name" UX from a null reply.
+export function build_rename(string editing_uri, AstBundle* bundle,
+                              umap<string, CompileResult>* cache,
+                              int line, int col, string new_name)
+    -> JsonValue
+{
+    if (!_is_valid_identifier(new_name)) { return json_null(); }
+    if (_is_reserved_name(new_name))     { return json_null(); }
+
+    int idx = find_node_at(bundle, line, col);
+    if (idx < 0) { return json_null(); }
+    SymbolKey target = symbol_key_at(bundle, idx, "");
+    if (target.kind == RES_NONE) { return json_null(); }
+
+    SymbolOccurrence[] occs = find_in_project(
+        editing_uri, bundle, cache, target, /*include_decl=*/true);
+    if (occs.empty()) { return json_null(); }
+
+    // Group occurrences by URI. LSP `WorkspaceEdit.changes` is a
+    // `{ uri -> TextEdit[] }` map. The editor applies all edits
+    // atomically per its own conflict resolution.
+    umap<string, JsonValue[]> edits_by_uri;
+    for 0..int(occs.len()): i {
+        SymbolOccurrence o = occs[i];
+        if (o.uri.empty()) { continue; }   // skip cached bundles whose
+                                            // module path didn't resolve
+
+        umap<string, JsonValue> edit;
+        umap<string, JsonValue> rng;
+        set(rng, "start", make_position(o.start_line, o.start_col));
+        set(rng, "end",   make_position(o.end_line,   o.end_col));
+        set(edit, "range",   json_obj(rng));
+        set(edit, "newText", json_str(new_name));
+
+        if (!edits_by_uri.contains(o.uri)) {
+            JsonValue[] empty;
+            set(edits_by_uri, o.uri, empty);
+        }
+        push(&edits_by_uri[o.uri], json_obj(edit));
+    }
+
+    if (edits_by_uri.empty()) { return json_null(); }
+
+    umap<string, JsonValue> changes;
+    for edits_by_uri: uri, list {
+        set(changes, uri, json_arr(list));
+    }
+
+    umap<string, JsonValue> we;
+    set(we, "changes", json_obj(changes));
+    return json_obj(we);
+}
+
+// =============================================================================
+// workspace/symbol — fuzzy search across the project
+// =============================================================================
+// LSP request: { query: string } → SymbolInformation[]. Walks the editing
+// buffer's top_level + every cached import bundle's top_level, emits one
+// SymbolInformation per top-level decl whose name contains `query` (case-
+// insensitive substring; empty query matches everything). Dedupes by
+// (module, name) so a symbol seen via multiple import paths only appears
+// once.
+//
+// Restricted to top-level decls -- Function / Struct / Enum / Global.
+// Enum variants and struct fields would require synthesising container
+// names.
+
+// Returns true when `haystack` contains `needle` (case-insensitive
+// ASCII substring). Empty `needle` matches every haystack — that's
+// the "no filter, dump everything" case the LSP allows. `find` returns
+// `size_t` with `NPOS` as the sentinel, so we have to compare against
+// that explicitly — `>= 0` would always be true on an unsigned type.
+function _name_matches(string name, string needle_lower) -> bool {
+    if (needle_lower.empty()) { return true; }
+    return find(to_lower(name), needle_lower) != NPOS;
+}
+
+// Append a SymbolInformation JSON object to `out`. `module_qual` is the
+// declaring module name (used for both the LSP `containerName` field
+// and the dedup key); `bundle_uri` is the file URI for the Location.
+function _push_workspace_symbol(JsonValue[]* out, uset<string>* seen,
+                                  const string module_qual, string name,
+                                  int kind, string bundle_uri,
+                                  Position start, Position end_) -> void {
+    if (name.empty())       { return; }
+    if (bundle_uri.empty()) { return; }   // unresolved module path
+
+    string dedupe_key = `{module_qual}::{name}`;
+    if (seen.contains(dedupe_key)) { return; }
+    add(seen, dedupe_key);
+
+    umap<string, JsonValue> loc;
+    loc.set("uri",   json_str(bundle_uri));
+    loc.set("range", make_range_from_node(start, end_));
+
+    umap<string, JsonValue> sym;
+    sym.set("name",     json_str(name));
+    sym.set("kind",     json_int(kind));
+    sym.set("location", json_obj(loc));
+    if (!module_qual.empty()) {
+        sym.set("containerName", json_str(module_qual));
+    }
+    push(out, json_obj(sym));
+}
+
+// Walk one bundle's top_level, appending a SymbolInformation for every
+// top-level decl whose name matches `needle_lower`. Unwraps ExportDecl
+// transparently so library decls are findable.
+function _collect_workspace_symbols_in_bundle(AstBundle* bundle,
+                                                 string bundle_uri,
+                                                 const string bundle_module,
+                                                 string needle_lower,
+                                                 JsonValue[]* out,
+                                                 uset<string>* seen) -> void {
+    for 0..int(bundle.top_level.len()): i {
+        int idx = bundle.top_level[i];
+        if (idx < 0) { continue; }
+        Node n = bundle.nodes[idx];
+        if (n.body.tag == NodeBody::ExportDecl) {
+            int inner = n.body.ExportDecl.declaration;
+            if (inner < 0 || inner >= int(bundle.nodes.len())) { continue; }
+            n = bundle.nodes[inner];
+        }
+        switch (n.body.tag) {
+            case NodeBody::FunctionDecl: {
+                string nm = to_string(n.body.FunctionDecl.name);
+                if (_name_matches(nm, needle_lower)) {
+                    _push_workspace_symbol(out, seen, bundle_module, nm,
+                        SK_FUNCTION, bundle_uri, n.start, n.end_);
+                }
+            }
+            case NodeBody::ActorFunctionDecl: {
+                string nm = to_string(n.body.ActorFunctionDecl.name);
+                if (_name_matches(nm, needle_lower)) {
+                    _push_workspace_symbol(out, seen, bundle_module, nm,
+                        SK_FUNCTION, bundle_uri, n.start, n.end_);
+                }
+            }
+            case NodeBody::CoroutineFunctionDecl: {
+                string nm = to_string(n.body.CoroutineFunctionDecl.name);
+                if (_name_matches(nm, needle_lower)) {
+                    _push_workspace_symbol(out, seen, bundle_module, nm,
+                        SK_FUNCTION, bundle_uri, n.start, n.end_);
+                }
+            }
+            case NodeBody::StructDecl: {
+                string nm = to_string(n.body.StructDecl.name);
+                if (_name_matches(nm, needle_lower)) {
+                    _push_workspace_symbol(out, seen, bundle_module, nm,
+                        SK_STRUCT, bundle_uri, n.start, n.end_);
+                }
+            }
+            case NodeBody::EnumDecl: {
+                string nm = to_string(n.body.EnumDecl.name);
+                if (_name_matches(nm, needle_lower)) {
+                    _push_workspace_symbol(out, seen, bundle_module, nm,
+                        SK_ENUM, bundle_uri, n.start, n.end_);
+                }
+            }
+            case NodeBody::GlobalVarDecl: {
+                GlobalVarDeclData d = n.body.GlobalVarDecl;
+                string nm = to_string(d.name);
+                if (_name_matches(nm, needle_lower)) {
+                    int kind = d.is_const ? SK_CONSTANT : SK_VARIABLE;
+                    _push_workspace_symbol(out, seen, bundle_module, nm,
+                        kind, bundle_uri, n.start, n.end_);
+                }
+            }
+            default: {}
+        }
+    }
+}
+
+export function build_workspace_symbols(string query,
+                                          string editing_uri,
+                                          AstBundle* editing_bundle,
+                                          umap<string, CompileResult>* cache)
+    -> JsonValue
+{
+    JsonValue[] out;
+    uset<string> seen;
+    string needle = to_lower(query);
+
+    // Editing buffer first — anonymous module ("").
+    _collect_workspace_symbols_in_bundle(editing_bundle, editing_uri, "",
+                                            needle, &out, &seen);
+    // Then every cached bundle, keyed by module name.
+    for cache: name, cr {
+        string mod_uri = "";
+        string path = _import_file_path(*name);
+        if (!path.empty()) { mod_uri = `file:///{path}`; }
+        _collect_workspace_symbols_in_bundle(&cr.ast, mod_uri, *name,
+                                                needle, &out, &seen);
+    }
+    return json_arr(out);
+}
+
+// =============================================================================
+// textDocument/completion — context-sensitive identifier suggestions
+// =============================================================================
+// Three trigger contexts, dispatched off the LSP-supplied character:
+//
+//   "."   — member field + UFCS function suggestions for the receiver's type.
+//   ":"   — assumed `::` (the editor fires on each `:` keystroke); look up
+//           the IDENTIFIER before the colon and emit its variants.
+//   ""    — invoked manually or on any identifier char; emit the
+//           in-scope identifier list (top-level decls + visible locals/
+//           params + Phorm keywords + builtin types).
+//
+// LSP CompletionItemKind constants the editor renders with distinct icons.
+const int CK_METHOD       = 2;
+const int CK_FUNCTION     = 3;
+const int CK_CONSTRUCTOR  = 4;
+const int CK_FIELD        = 5;
+const int CK_VARIABLE     = 6;
+const int CK_KEYWORD      = 14;
+const int CK_ENUM         = 13;
+const int CK_ENUM_MEMBER  = 20;
+const int CK_CONSTANT     = 21;
+const int CK_STRUCT       = 22;
+
+function _empty_completion_list() -> JsonValue {
+    JsonValue[] empty;
+    umap<string, JsonValue> obj;
+    set(obj, "isIncomplete", json_bool(false));
+    set(obj, "items",        json_arr(empty));
+    return json_obj(obj);
+}
+
+function _make_completion_item(string label, int kind, string detail) -> JsonValue {
+    umap<string, JsonValue> item;
+    set(item, "label", json_str(label));
+    set(item, "kind",  json_int(kind));
+    if (!empty(detail)) { set(item, "detail", json_str(detail)); }
+    return json_obj(item);
+}
+
+// Walk top_level decls; emit one CompletionItem per decl. Names that the
+// editor has already filtered (`filterText`) are matched against the partial
+// identifier the user is typing -- but we return the full list and let
+// the editor fuzzy-match.
+function _push_top_level_completions(AstBundle* bundle, JsonValue[]* out) -> void {
+    for 0..int(len(bundle.top_level)): i {
+        int idx = bundle.top_level[i];
+        if (idx < 0) { continue; }
+        Node n = bundle.nodes[idx];
+        switch (n.body.tag) {
+            case NodeBody::FunctionDecl: {
+                FunctionDeclData d = n.body.FunctionDecl;
+                push(out, _make_completion_item(to_string(d.name), CK_FUNCTION,
+                    `function {to_string(d.name)}`));
+            }
+            case NodeBody::ActorFunctionDecl: {
+                ActorFunctionDeclData d = n.body.ActorFunctionDecl;
+                push(out, _make_completion_item(to_string(d.name), CK_FUNCTION,
+                    `actor {to_string(d.name)}`));
+            }
+            case NodeBody::CoroutineFunctionDecl: {
+                CoroutineFunctionDeclData d = n.body.CoroutineFunctionDecl;
+                push(out, _make_completion_item(to_string(d.name), CK_FUNCTION,
+                    `coroutine {to_string(d.name)}`));
+            }
+            case NodeBody::StructDecl: {
+                StructDeclData d = n.body.StructDecl;
+                push(out, _make_completion_item(to_string(d.name), CK_STRUCT,
+                    `struct {to_string(d.name)}`));
+            }
+            case NodeBody::EnumDecl: {
+                EnumDeclData d = n.body.EnumDecl;
+                push(out, _make_completion_item(to_string(d.name), CK_ENUM,
+                    `enum {to_string(d.name)}`));
+            }
+            case NodeBody::GlobalVarDecl: {
+                GlobalVarDeclData d = n.body.GlobalVarDecl;
+                int kind = d.is_const ? CK_CONSTANT : CK_VARIABLE;
+                string typeName = "?";
+                if (d.type_idx >= 0 && d.type_idx < int(len(bundle.types))) {
+                    typeName = to_string(bundle.types[d.type_idx].name);
+                }
+                push(out, _make_completion_item(to_string(d.name), kind,
+                    d.is_const ? `const {typeName}` : `{typeName}`));
+            }
+            default: {}    // imports, externs, from-blocks etc. don't surface in completion
+        }
+    }
+}
+
+// Walk parent_idx outward from `from_idx`, harvesting locally-visible
+// VarDecl names + the enclosing function's parameter names. Innermost-first
+// matches the resolution-walk used elsewhere; a name appearing in a closer
+// scope shadows an outer one (later push wins, but the editor de-dupes by
+// label anyway).
+function _push_local_completions(AstBundle* bundle, int from_idx, JsonValue[]* out) -> void {
+    int cur = from_idx;
+    while (cur >= 0) {
+        Node n = bundle.nodes[cur];
+        switch (n.body.tag) {
+            case NodeBody::Block: {
+                int[] stmts = n.body.Block.statements;
+                for 0..int(len(stmts)): i {
+                    int s = stmts[i];
+                    if (s < 0) { continue; }
+                    Node sn = bundle.nodes[s];
+                    if (sn.body.tag == NodeBody::VarDecl) {
+                        VarDeclData v = sn.body.VarDecl;
+                        string typeName = "?";
+                        if (v.type_idx >= 0 && v.type_idx < int(len(bundle.types))) {
+                            typeName = to_string(bundle.types[v.type_idx].name);
+                        }
+                        push(out, _make_completion_item(to_string(v.name),
+                            CK_VARIABLE, typeName));
+                    }
+                }
+            }
+            case NodeBody::FunctionDecl: {
+                FunctionDeclData fd = n.body.FunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    push(out, _make_completion_item(to_string(fd.param_names[i]),
+                        CK_VARIABLE, "parameter"));
+                }
+            }
+            case NodeBody::ActorFunctionDecl: {
+                ActorFunctionDeclData fd = n.body.ActorFunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    push(out, _make_completion_item(to_string(fd.param_names[i]),
+                        CK_VARIABLE, "parameter"));
+                }
+            }
+            case NodeBody::CoroutineFunctionDecl: {
+                CoroutineFunctionDeclData fd = n.body.CoroutineFunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    push(out, _make_completion_item(to_string(fd.param_names[i]),
+                        CK_VARIABLE, "parameter"));
+                }
+            }
+            default: {}    // other parents hold no bindings
+        }
+        cur = n.parent_idx;
+    }
+}
+
+// Phorm keywords + builtin type names. Editors fuzzy-match against `label`,
+// so emitting all of them is fine — the user only sees the prefix-matching
+// subset. Kept intentionally short; less-common keywords (e.g. `with`,
+// `unless`, `until`) are still legal but rarer in everyday code.
+function _push_keyword_completions(JsonValue[]* out) -> void {
+    string[] kws;
+    push(&kws, "function"); push(&kws, "struct"); push(&kws, "enum");
+    push(&kws, "actor"); push(&kws, "coroutine");
+    push(&kws, "lambda"); push(&kws, "closure");
+    push(&kws, "return"); push(&kws, "if"); push(&kws, "else");
+    push(&kws, "unless"); push(&kws, "while"); push(&kws, "until");
+    push(&kws, "do"); push(&kws, "for"); push(&kws, "switch");
+    push(&kws, "case"); push(&kws, "default"); push(&kws, "break");
+    push(&kws, "continue"); push(&kws, "fallthrough"); push(&kws, "with");
+    push(&kws, "yield"); push(&kws, "spawn"); push(&kws, "receive");
+    push(&kws, "self"); push(&kws, "move"); push(&kws, "import");
+    push(&kws, "export"); push(&kws, "from"); push(&kws, "extern");
+    push(&kws, "const"); push(&kws, "true"); push(&kws, "false");
+    push(&kws, "null"); push(&kws, "receives");
+    for 0..int(len(kws)): i {
+        push(out, _make_completion_item(kws[i], CK_KEYWORD, ""));
+    }
+    string[] tys;
+    push(&tys, "int"); push(&tys, "float"); push(&tys, "double");
+    push(&tys, "char"); push(&tys, "bool"); push(&tys, "string");
+    push(&tys, "void"); push(&tys, "size_t"); push(&tys, "auto");
+    push(&tys, "regex");
+    push(&tys, "u8");  push(&tys, "u16"); push(&tys, "u32"); push(&tys, "u64");
+    push(&tys, "i8");  push(&tys, "i16"); push(&tys, "i32"); push(&tys, "i64");
+    for 0..int(len(tys)): i {
+        push(out, _make_completion_item(tys[i], CK_STRUCT, "builtin type"));
+    }
+}
+
+// Find the IDENTIFIER token immediately before `(line, col)` — used by the
+// `::` completion path (which only needs the enum name). The `.` path uses
+// `_receiver_chain` below for chained access.
+function _ident_before_cursor(Token[] tokens, int line, int col) -> string_view {
+    string_view none;
+    int last_id_idx = -1;
+    for 0..int(len(tokens)): i {
+        Token t = tokens[i];
+        // 1-based positions throughout. Stop once a token starts at or past
+        // the cursor — IDENTIFIER tokens we want are strictly before.
+        if (t.start_line > line) { break; }
+        if (t.start_line == line && t.start_col >= col) { break; }
+        if (t.kind == TOKEN_IDENTIFIER) { last_id_idx = i; }
+    }
+    if (last_id_idx < 0) { return none; }
+    return tokens[last_id_idx].text;
+}
+
+// Walk tokens backward from the cursor's trigger `.` to extract a member-
+// access chain `head(.field)*`. Returns the chain in source order (head
+// first, then each successive field name). Empty when the pattern doesn't
+// match — e.g. the receiver ends in `)` or `]` (function call / index),
+// which we currently leave to the caller to fall back on.
+//
+// Invariants assumed: the LSP fired with trigger `.`, so the last token
+// strictly before `(line, col)` should be a TOKEN_DOT; otherwise the
+// completion isn't immediately after a `.` and we bail.
+function _receiver_chain(Token[] tokens, int line, int col) -> string_view[] {
+    string_view[] chain;
+    int last = -1;
+    int ntok = int(len(tokens));
+    for 0..ntok: i {
+        Token t = tokens[i];
+        if (t.start_line > line) { break; }
+        if (t.start_line == line && t.start_col >= col) { break; }
+        last = i;
+    }
+    if (last < 0) { return chain; }
+
+    // The trigger `.` must be the immediately-preceding token. If not, the
+    // LSP fired in an unexpected context — return empty rather than guessing.
+    if (tokens[last].kind != TOKEN_DOT) { return chain; }
+    int idx = last - 1;
+
+    // Alternate IDENT, DOT, IDENT, DOT, ..., starting with the IDENT just
+    // before the trigger and ending with the chain head. Build in reverse,
+    // then flip. Read tokens[idx].text directly — copying through a local
+    // `Token t` would push a string_view into the local copy's text buffer,
+    // which dangles once the iteration ends.
+    bool expect_ident = true;
+    while (idx >= 0) {
+        if (expect_ident) {
+            if (tokens[idx].kind != TOKEN_IDENTIFIER) { break; }
+            push(&chain, tokens[idx].text);
+            expect_ident = false;
+        } else {
+            if (tokens[idx].kind != TOKEN_DOT) { break; }
+            expect_ident = true;
+        }
+        --idx;
+    }
+
+    int cn = int(len(chain));
+    string_view[] ordered;
+    reserve(ordered, cn);
+    for 0..cn: i {
+        push(&ordered, chain[cn - 1 - i]);
+    }
+    return ordered;
+}
+
+// Look up `name` as a struct field on `type_idx` (with one level of pointer
+// auto-deref, matching Phorm's auto-deref rule). Returns the field's
+// `type_idx`, or -1 if no match.
+function _field_type_on(AstBundle* bundle, int type_idx, string_view name) -> int {
+    if (type_idx < 0 || type_idx >= int(len(bundle.types))) { return -1; }
+    int t = type_idx;
+    TypeRef tr = bundle.types[t];
+    if (tr.kind == TYPE_POINTER && tr.base_idx >= 0) {   // one auto-deref hop
+        t = tr.base_idx;
+        if (t < 0 || t >= int(len(bundle.types))) { return -1; }
+        tr = bundle.types[t];
+    }
+    int fn = int(len(tr.fields));
+    for 0..fn: i {
+        TypeField f = tr.fields[i];
+        if (compare(f.name, name) == 0) { return f.type_idx; }
+    }
+    return -1;
+}
+
+// Resolve `name` to a TypeRef index by walking top_level for a matching
+// VarDecl / param / global / function-return type.
+//
+// Pull param i's type out of the function's type record. Function-pointer
+// shaped types store `[return, param1, param2, …]` in `fields`, so param i
+// lives at index i+1.
+function _param_type_at(AstBundle* bundle, int func_type_idx, int i) -> int {
+    if (func_type_idx < 0 || func_type_idx >= int(len(bundle.types))) { return -1; }
+    TypeRef tr = bundle.types[func_type_idx];
+    int field_idx = i + 1;
+    if (field_idx < 0 || field_idx >= int(len(tr.fields))) { return -1; }
+    return tr.fields[field_idx].type_idx;
+}
+
+function _type_of_local(AstBundle* bundle, string_view name, int from_idx) -> int {
+    // Walk parent_idx looking for a VarDecl / param matching `name`.
+    int cur = from_idx;
+    while (cur >= 0) {
+        Node n = bundle.nodes[cur];
+        switch (n.body.tag) {
+            case NodeBody::Block: {
+                int[] stmts = n.body.Block.statements;
+                for 0..int(len(stmts)): i {
+                    int s = stmts[i];
+                    if (s < 0) { continue; }
+                    Node sn = bundle.nodes[s];
+                    if (sn.body.tag == NodeBody::VarDecl &&
+                        compare(sn.body.VarDecl.name, name) == 0) {
+                        return sn.body.VarDecl.type_idx;
+                    }
+                }
+            }
+            case NodeBody::FunctionDecl: {
+                FunctionDeclData fd = n.body.FunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    if (compare(fd.param_names[i], name) == 0) {
+                        return _param_type_at(bundle, fd.type_idx, i);
+                    }
+                }
+            }
+            case NodeBody::ActorFunctionDecl: {
+                ActorFunctionDeclData fd = n.body.ActorFunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    if (compare(fd.param_names[i], name) == 0) {
+                        return _param_type_at(bundle, fd.type_idx, i);
+                    }
+                }
+            }
+            case NodeBody::CoroutineFunctionDecl: {
+                CoroutineFunctionDeclData fd = n.body.CoroutineFunctionDecl;
+                for 0..int(len(fd.param_names)): i {
+                    if (compare(fd.param_names[i], name) == 0) {
+                        return _param_type_at(bundle, fd.type_idx, i);
+                    }
+                }
+            }
+            default: {}
+        }
+        cur = n.parent_idx;
+    }
+    // Fall back to top-level globals.
+    for 0..int(len(bundle.top_level)): i {
+        int idx = bundle.top_level[i];
+        if (idx < 0) { continue; }
+        Node n = bundle.nodes[idx];
+        if (n.body.tag == NodeBody::GlobalVarDecl &&
+            compare(n.body.GlobalVarDecl.name, name) == 0) {
+            return n.body.GlobalVarDecl.type_idx;
+        }
+    }
+    return -1;
+}
+
+// `.`-triggered completion. Find the receiver's type, then emit:
+//   (a) the type's struct fields (if it's a struct) — kind=Field
+//   (b) every UFCS candidate from `bundle.ufcs_by_type[type_idx]`
+function _completion_dot(AstBundle* bundle, Token[] tokens,
+                          int line, int col) -> JsonValue[] {
+    JsonValue[] items;
+    string_view[] chain = _receiver_chain(tokens, line, col);
+    int chain_n = int(len(chain));
+    if (chain_n == 0) { return items; }
+
+    // Find the cursor's enclosing scope to resolve the receiver type.
+    int from_idx = find_node_at(bundle, line, col);
+    if (from_idx < 0) { from_idx = 0; }
+    int type_idx = _type_of_local(bundle, chain[0], from_idx);
+    if (type_idx < 0) { return items; }
+
+    // Walk through any chained `.field` segments, replacing the running
+    // type with the field's type at each step.
+    for 1..chain_n: i {
+        type_idx = _field_type_on(bundle, type_idx, chain[i]);
+        if (type_idx < 0) { return items; }
+    }
+
+    // Strip pointer/reference layers to expose struct fields. Only one
+    // hop since auto-deref is one level only in Phorm.
+    int eff_type = type_idx;
+    if (eff_type < int(len(bundle.types))) {
+        TypeRef tr = bundle.types[eff_type];
+        if (tr.kind == TYPE_POINTER && tr.base_idx >= 0) {
+            eff_type = tr.base_idx;
+        }
+    }
+
+    // (a) Struct field completions.
+    if (eff_type >= 0 && eff_type < int(len(bundle.types))) {
+        TypeRef tr = bundle.types[eff_type];
+        for 0..int(len(tr.fields)): i {
+            TypeField f = tr.fields[i];
+            string fty = "?";
+            if (f.type_idx >= 0 && f.type_idx < int(len(bundle.types))) {
+                fty = to_string(bundle.types[f.type_idx].name);
+            }
+            if (!empty(f.name)) {
+                push(&items, _make_completion_item(to_string(f.name),
+                    CK_FIELD, fty));
+            }
+        }
+    }
+
+    // (b) UFCS candidates — every callable whose first param matches the
+    // receiver's type. The reverse index was built at deserialize time.
+    if (contains(bundle.ufcs_by_type, eff_type)) {
+        int[] candidates = get(bundle.ufcs_by_type, eff_type);
+        for 0..int(len(candidates)): i {
+            int e = candidates[i];
+            if (e < 0 || e >= int(len(bundle.ufcs_entries))) { continue; }
+            UfcsEntry u = bundle.ufcs_entries[e];
+            push(&items, _make_completion_item(to_string(u.func_name),
+                CK_METHOD, empty(u.decl_module) ? "" : `from {to_string(u.decl_module)}`));
+        }
+    }
+    // Also expose UFCS for the unwrapped type when it differs (auto-ref).
+    if (eff_type != type_idx && contains(bundle.ufcs_by_type, type_idx)) {
+        int[] candidates = get(bundle.ufcs_by_type, type_idx);
+        for 0..int(len(candidates)): i {
+            int e = candidates[i];
+            if (e < 0 || e >= int(len(bundle.ufcs_entries))) { continue; }
+            UfcsEntry u = bundle.ufcs_entries[e];
+            push(&items, _make_completion_item(to_string(u.func_name),
+                CK_METHOD, empty(u.decl_module) ? "" : `from {to_string(u.decl_module)}`));
+        }
+    }
+
+    return items;
+}
+
+// `::`-triggered completion. The trigger fires on the second `:` so the
+// IDENTIFIER immediately before the cursor is the enum name; emit its
+// variants.
+function _completion_scope(AstBundle* bundle, Token[] tokens,
+                            int line, int col) -> JsonValue[] {
+    JsonValue[] items;
+    string_view enumName = _ident_before_cursor(tokens, line, col);
+    if (empty(enumName)) { return items; }
+
+    // Walk top_level for an EnumDecl with this name.
+    for 0..int(len(bundle.top_level)): i {
+        int idx = bundle.top_level[i];
+        if (idx < 0) { continue; }
+        Node n = bundle.nodes[idx];
+        if (n.body.tag != NodeBody::EnumDecl) { continue; }
+        EnumDeclData d = n.body.EnumDecl;
+        if (compare(d.name, enumName) != 0) { continue; }
+        for 0..int(len(d.variants)): vi {
+            EnumVariant v = d.variants[vi];
+            push(&items, _make_completion_item(to_string(v.name),
+                CK_ENUM_MEMBER, `{to_string(d.name)}::{to_string(v.name)}`));
+        }
+        break;
+    }
+    return items;
+}
+
+// Walk every loaded import's top_level decls, prefixing the detail string
+// with the module name so the user can tell where each candidate came
+// from. Imports already in the cache are walked; we don't lazily load
+// MORE imports here since that would re-compile every std module on
+// every keystroke. Cache population happens via cross-file goto-def or
+// the dedicated `_warm_imports_for_completion` helper called below.
+function _push_import_completions(umap<string, CompileResult>* imports_cache,
+                                    JsonValue[]* out) -> void {
+    for imports_cache: name, cr {
+        AstBundle* b = &cr.ast;
+        for 0..int(len(b.top_level)): i {
+            int idx = b.top_level[i];
+            if (idx < 0) { continue; }
+            Node n = b.nodes[idx];
+            // Library decls are typically `export function …` — unwrap the
+            // ExportDecl so the inner FunctionDecl's name is what shows up
+            // in the completion list.
+            if (n.body.tag == NodeBody::ExportDecl) {
+                int inner = n.body.ExportDecl.declaration;
+                if (inner < 0 || inner >= int(len(b.nodes))) { continue; }
+                n = b.nodes[inner];
+            }
+            switch (n.body.tag) {
+                case NodeBody::FunctionDecl: {
+                    FunctionDeclData d = n.body.FunctionDecl;
+                    push(out, _make_completion_item(to_string(d.name),
+                        CK_FUNCTION, `from {name}`));
+                }
+                case NodeBody::StructDecl: {
+                    StructDeclData d = n.body.StructDecl;
+                    push(out, _make_completion_item(to_string(d.name),
+                        CK_STRUCT, `from {name}`));
+                }
+                case NodeBody::EnumDecl: {
+                    EnumDeclData d = n.body.EnumDecl;
+                    push(out, _make_completion_item(to_string(d.name),
+                        CK_ENUM, `from {name}`));
+                }
+                case NodeBody::GlobalVarDecl: {
+                    GlobalVarDeclData d = n.body.GlobalVarDecl;
+                    int kind = d.is_const ? CK_CONSTANT : CK_VARIABLE;
+                    push(out, _make_completion_item(to_string(d.name),
+                        kind, `from {name}`));
+                }
+                default: {}
+            }
+        }
+    }
+}
+
+// Walk the user's file for ImportDecl statements and force-compile each so
+// `_push_import_completions` has bundles to draw from. Called once per
+// completion request before harvesting candidates. Cached, so repeat
+// invocations are cheap.
+// The modules a bundle's top level imports.
+function _bundle_imports(const AstBundle* bundle) -> string[] {
+    string[] out;
+    for 0..int(bundle.top_level.len()): i {
+        int idx = bundle.top_level[i];
+        if (idx < 0) { continue; }
+        Node n = bundle.nodes[idx];
+        if (n.body.tag != NodeBody::ImportDecl) { continue; }
+        string mod_name = to_string(n.body.ImportDecl.module_path);
+        if (!mod_name.empty()) { out.push(mod_name); }
+    }
+    return out;
+}
+
+// Ensure-load each of `names` not yet in `cache`. Returns the number of newly-loaded modules
+// so the caller can drive a fixed-point iteration.
+function _warm_imports(string[] names, umap<string, CompileResult>* cache) -> int {
+    int added = 0;
+    for names : mod_name {
+        if (cache.contains(*mod_name)) { continue; }
+        if (_ensure_import_loaded(*mod_name, cache)) { ++added; }
+    }
+    return added;
+}
+
+// Walk the editing bundle's import list, lazily compile each direct
+// import, then iteratively walk every cached bundle's import list and
+// load any modules not yet in the cache. Stops when a full pass finds
+// nothing new (fixed point). Without the recursive step, identifier
+// completion only sees symbols from modules the user has already
+// imported by name in the editing buffer -- `std` re-exporting
+// `array` / `string` / etc. wouldn't surface their decls.
+function _warm_imports_for_completion(AstBundle* bundle,
+                                        umap<string, CompileResult>* cache) -> void {
+    // Direct imports first, from the editing buffer.
+    _warm_imports(_bundle_imports(bundle), cache);
+    // Transitive: keep walking the cache until it stabilises. The names are gathered before any
+    // is loaded: loading inserts into `cache`, which would move the entries the walk is on.
+    while (true) {
+        string[] wanted;
+        for cache: name, cr {
+            for _bundle_imports(&cr.ast) : m { wanted.push(*m); }
+        }
+        if (_warm_imports(wanted, cache) == 0) { break; }
+    }
+}
+
+// Generic identifier completion: top-level decls + locals visible at the
+// cursor + keywords + builtin types + imported decls. Editor fuzzy-matches
+// against label so emitting a large set is fine — the user only sees the
+// prefix-matching subset.
+function _completion_identifier(AstBundle* bundle,
+                                  umap<string, CompileResult>* imports_cache,
+                                  int line, int col) -> JsonValue[] {
+    JsonValue[] items;
+    _push_top_level_completions(bundle, &items);
+    int from_idx = find_node_at(bundle, line, col);
+    if (from_idx >= 0) {
+        _push_local_completions(bundle, from_idx, &items);
+    }
+    _warm_imports_for_completion(bundle, imports_cache);
+    _push_import_completions(imports_cache, &items);
+    _push_keyword_completions(&items);
+    return items;
+}
+
+export function build_completion(AstBundle* bundle, Token[] tokens,
+                           umap<string, CompileResult>* imports_cache,
+                           int line, int col, string trigger_char) -> JsonValue {
+    JsonValue[] items;
+    if (compare(trigger_char, ".") == 0) {
+        items = _completion_dot(bundle, tokens, line, col);
+    } else if (compare(trigger_char, ":") == 0) {
+        items = _completion_scope(bundle, tokens, line, col);
+    } else {
+        items = _completion_identifier(bundle, imports_cache, line, col);
+    }
+
+    umap<string, JsonValue> obj;
+    set(obj, "isIncomplete", json_bool(false));
+    set(obj, "items",        json_arr(items));
+    return json_obj(obj);
+}
+
+function build_document_symbols(AstBundle* bundle) -> JsonValue {
+    JsonValue[] symbols;
+
+    for 0..int(len(bundle.top_level)): i {
+        int idx = bundle.top_level[i];
+        if (idx < 0 || idx >= int(len(bundle.nodes))) { continue; }
+        Node n = bundle.nodes[idx];
+
+        switch (n.body.tag) {
+            case NodeBody::FunctionDecl: {
+                FunctionDeclData d = n.body.FunctionDecl;
+                JsonValue[] no_children;
+                push(&symbols, make_doc_symbol(to_string(d.name), SK_FUNCTION,
+                                                n.start, n.end_, no_children));
+            }
+            case NodeBody::ActorFunctionDecl: {
+                ActorFunctionDeclData d = n.body.ActorFunctionDecl;
+                JsonValue[] no_children;
+                push(&symbols, make_doc_symbol(to_string(d.name), SK_FUNCTION,
+                                                n.start, n.end_, no_children));
+            }
+            case NodeBody::CoroutineFunctionDecl: {
+                CoroutineFunctionDeclData d = n.body.CoroutineFunctionDecl;
+                JsonValue[] no_children;
+                push(&symbols, make_doc_symbol(to_string(d.name), SK_FUNCTION,
+                                                n.start, n.end_, no_children));
+            }
+            case NodeBody::StructDecl: {
+                StructDeclData d = n.body.StructDecl;
+                JsonValue[] children;
+                for 0..int(len(d.fields)): fi {
+                    StructDeclField f = d.fields[fi];
+                    JsonValue[] no_grandchildren;
+                    // Fields don't carry their own source positions; reuse
+                    // the struct's range so the editor can still navigate.
+                    push(&children, make_doc_symbol(to_string(f.name), SK_FIELD,
+                                                    n.start, n.end_, no_grandchildren));
+                }
+                push(&symbols, make_doc_symbol(to_string(d.name), SK_STRUCT,
+                                                n.start, n.end_, children));
+            }
+            case NodeBody::EnumDecl: {
+                EnumDeclData d = n.body.EnumDecl;
+                JsonValue[] children;
+                for 0..int(len(d.variants)): vi {
+                    EnumVariant v = d.variants[vi];
+                    JsonValue[] no_grandchildren;
+                    push(&children, make_doc_symbol(to_string(v.name), SK_ENUM_MEMBER,
+                                                    n.start, n.end_, no_grandchildren));
+                }
+                push(&symbols, make_doc_symbol(to_string(d.name), SK_ENUM,
+                                                n.start, n.end_, children));
+            }
+            case NodeBody::GlobalVarDecl: {
+                GlobalVarDeclData d = n.body.GlobalVarDecl;
+                int kind = d.is_const ? SK_CONSTANT : SK_VARIABLE;
+                JsonValue[] no_children;
+                push(&symbols, make_doc_symbol(to_string(d.name), kind,
+                                                n.start, n.end_, no_children));
+            }
+            default: {}   // imports / from-blocks / using-decls don't surface
+                          // in the outline view
+        }
+    }
+
+    return json_arr(symbols);
+}
+
+// =============================================================================
+// textDocument/semanticTokens/full — syntax highlighting
+// =============================================================================
+// LSP semantic tokens are a delta-encoded array of 5-tuples:
+//   [deltaLine, deltaStart, length, tokenType, tokenModifiers, ...]
+// `tokenType` indexes into the legend we advertise in `initialize`. This walks
+// the lexer token stream -- punctuation is dropped (editors handle it well
+// without semantic info). Multi-line tokens (multi-line strings, regex
+// spanning newlines) are skipped.
+
+// Legend indices — must match the array order returned by
+// `semantic_tokens_legend()` and advertised in `initialize` capabilities.
+// Identifier classification gets refined from `variable` to `function` /
+// `type` / `enumMember` / `property` using AST resolution data when
+// `compile_with_lsp` was used; the lexer alone can't tell them apart.
+const int ST_KEYWORD     = 0;
+const int ST_VARIABLE    = 1;
+const int ST_NUMBER      = 2;
+const int ST_STRING      = 3;
+const int ST_OPERATOR    = 4;
+const int ST_REGEXP      = 5;
+const int ST_FUNCTION    = 6;
+const int ST_TYPE        = 7;
+const int ST_ENUM_MEMBER = 8;
+const int ST_PROPERTY    = 9;
+const int ST_DECORATOR   = 10;   // Phorm directives (#run, #if, #trait, …)
+
+// Map a Token's kind (compiler's TOKEN_*) to a legend index. Returns -1 to drop the token from
+// the stream. It was a switch over bare ordinals, which the lexer's enum had outgrown: ranges and
+// the ellipsis read as type brackets and strings, and a directive was dropped.
+function classify_token_for_lsp(int kind) -> int {
+    if (kind == TOKEN_KEYWORD) return ST_KEYWORD;
+    if (kind == TOKEN_IDENTIFIER) return ST_VARIABLE;   // refined later
+    if (kind >= TOKEN_INT_LITERAL && kind <= TOKEN_DOUBLE_LITERAL) return ST_NUMBER;
+    if (kind == TOKEN_CHAR_LITERAL || kind == TOKEN_STRING_LITERAL) return ST_STRING;
+    if (kind == TOKEN_SIGIL_LITERAL) return ST_STRING;   // re/.../, a backtick literal, ...
+    // + - * / =, a user operator, ++ --, @ and the pointer steps.
+    if (kind >= TOKEN_PLUS && kind <= TOKEN_POINTER_DEC_SUFFIX) return ST_OPERATOR;
+    if (kind >= TOKEN_RANGE && kind <= TOKEN_ELLIPSIS) return ST_OPERATOR;   // .. ..= ...
+    // Only the leading `#name` token; the rest of the directive line is regular tokens.
+    if (kind == TOKEN_DIRECTIVE) return ST_DECORATOR;
+    return -1;   // punctuation / EOF / error
+}
+
+// Legend advertised in `initialize` capabilities. Order MUST match the ST_*
+// indices above — the editor uses positional lookup, not name lookup.
+function semantic_tokens_legend() -> JsonValue {
+    JsonValue[] types;
+    push(&types, json_str("keyword"));
+    push(&types, json_str("variable"));
+    push(&types, json_str("number"));
+    push(&types, json_str("string"));
+    push(&types, json_str("operator"));
+    push(&types, json_str("regexp"));
+    push(&types, json_str("function"));
+    push(&types, json_str("type"));
+    push(&types, json_str("enumMember"));
+    push(&types, json_str("property"));
+    push(&types, json_str("decorator"));
+
+    JsonValue[] modifiers;  // none
+
+    umap<string, JsonValue> legend;
+    set(legend, "tokenTypes",     json_arr(types));
+    set(legend, "tokenModifiers", json_arr(modifiers));
+    return json_obj(legend);
+}
+
+// Map a C++ ResolutionKind value (see transphorm/type_checker.h) to a legend
+// index for an identifier-class semantic token. Returns -1 to leave the
+// classification at the default (caller falls back to ST_VARIABLE).
+//   1=Function 2=Struct 3=Enum 4=EnumVariant 5=Local 6=Parameter
+//   7=Field    8=Global 9=Type
+function _classify_resolution(int kind) -> int {
+    switch (kind) {
+        case 1:                return ST_FUNCTION;
+        case 2, 3, 9:          return ST_TYPE;
+        case 4:                return ST_ENUM_MEMBER;
+        case 7:                return ST_PROPERTY;
+        case 5, 6, 8:          return ST_VARIABLE;
+        default:               return -1;
+    }
+}
+
+// Build a (line, col) → ResolutionKind index from `bundle.nodes` parallel
+// to `bundle.resolutions`. semanticTokens uses this to refine IDENTIFIER
+// tokens: when a token's start position matches a resolved node's start
+// position, the resolution's kind drives the legend index. The encoding
+// `line * 1_000_000 + col` is safe for any sane source file (col < 1M).
+function _build_resolution_position_map(AstBundle* bundle) -> umap<int, int> {
+    umap<int, int> result;
+    int n = int(len(bundle.nodes));
+    int m = int(len(bundle.resolutions));
+    int upto = n < m ? n : m;
+    for 0..upto: i {
+        Resolution r = bundle.resolutions[i];
+        if (r.kind == RES_NONE) { continue; }
+        Node nd = bundle.nodes[i];
+        int key = nd.start.line * 1000000 + nd.start.col;
+        set(result, key, r.kind);
+    }
+    return result;
+}
+
+// Build a (line, col) → legend-index map for declaration-site name tokens
+// (FunctionDecl/StructDecl/EnumDecl etc. names). The AST stores these
+// names as fields on the decl node rather than separate IDENTIFIER nodes,
+// so resolution-driven refinement misses them — without this override,
+// `function add` would show `add` in the default `variable` color even
+// though it's the function being defined. Strategy: for each top-level
+// decl, find the first IDENTIFIER token whose text matches the decl's
+// name within the decl's range — that's the declaration site.
+function _build_decl_name_overrides(AstBundle* bundle, Token[] tokens) -> umap<int, int> {
+    umap<int, int> result;
+    for 0..int(len(bundle.top_level)): di {
+        int idx = bundle.top_level[di];
+        if (idx < 0) { continue; }
+        Node n = bundle.nodes[idx];
+        string_view name;
+        int legend = -1;
+        switch (n.body.tag) {
+            case NodeBody::FunctionDecl: {
+                name = n.body.FunctionDecl.name;          legend = ST_FUNCTION;
+            }
+            case NodeBody::ActorFunctionDecl: {
+                name = n.body.ActorFunctionDecl.name;     legend = ST_FUNCTION;
+            }
+            case NodeBody::CoroutineFunctionDecl: {
+                name = n.body.CoroutineFunctionDecl.name; legend = ST_FUNCTION;
+            }
+            case NodeBody::StructDecl: {
+                name = n.body.StructDecl.name; legend = ST_TYPE;
+            }
+            case NodeBody::EnumDecl: {
+                name = n.body.EnumDecl.name;   legend = ST_TYPE;
+            }
+            default: {}   // imports / globals / etc. — no decl-name override
+        }
+        if (legend < 0 || empty(name)) { continue; }
+
+        Position end_eff = _node_end_or(n.end_, n.start);
+        for 0..int(len(tokens)): ti {
+            Token t = tokens[ti];
+            if (t.kind != TOKEN_IDENTIFIER) { continue; }
+            if (!_position_in_range(t.start_line, t.start_col, n.start, end_eff)) { continue; }
+            if (compare(t.text, name) != 0) { continue; }
+            int key = t.start_line * 1000000 + t.start_col;
+            set(result, key, legend);
+            break;   // first match is the name; later occurrences are uses
+        }
+    }
+    return result;
+}
+
+function build_empty_semantic_tokens() -> JsonValue {
+    JsonValue[] data;
+    umap<string, JsonValue> obj;
+    set(obj, "data", json_arr(data));
+    return json_obj(obj);
+}
+
+// Walk the token stream and emit the LSP delta-encoded data array. Tokens
+// from `_compile_token_*` are already in source order, so the delta encoding
+// is a single linear pass. Multi-line tokens are dropped.
+//
+// IDENTIFIER tokens default to `variable`; when the AST has a non-empty
+// resolution at the same source position (function/struct/enum/variant/
+// field/local/global/type), the more specific legend type wins so the
+// editor can give functions / types / enum variants distinct colors.
+export function build_semantic_tokens(Token[] tokens, AstBundle* bundle) -> JsonValue {
+    umap<int, int> kind_at_pos     = _build_resolution_position_map(bundle);
+    umap<int, int> decl_overrides  = _build_decl_name_overrides(bundle, tokens);
+
+    JsonValue[] data;
+    int prev_line = 0;
+    int prev_col  = 0;
+    for 0..int(len(tokens)): i {
+        Token t = tokens[i];
+        int type_idx = classify_token_for_lsp(t.kind);
+        if (type_idx < 0) { continue; }
+        if (t.start_line != t.end_line) { continue; }   // skip multi-line
+        if (t.start_line <= 0)          { continue; }   // skip uninit positions
+
+        // Refine IDENTIFIER tokens via two override maps. Token::Type 1 is
+        // IDENTIFIER (see transphorm/lexer.h); other kinds keep their lexer-
+        // driven classification. Decl-name overrides take precedence over
+        // resolution-driven ones because the declaration site doesn't
+        // emit a Resolution record (the resolution table only fires at
+        // reference sites).
+        if (t.kind == TOKEN_IDENTIFIER) {
+            int key = t.start_line * 1000000 + t.start_col;
+            if (contains(decl_overrides, key)) {
+                type_idx = get(decl_overrides, key);
+            } else if (contains(kind_at_pos, key)) {
+                int refined = _classify_resolution(get(kind_at_pos, key));
+                if (refined >= 0) { type_idx = refined; }
+            }
+        }
+
+        // LSP uses 0-based positions; Phorm tokens are 1-based.
+        int line = t.start_line - 1;
+        int col  = t.start_col  - 1;
+        int length = t.end_col - t.start_col;
+        if (length <= 0) { continue; }
+
+        int delta_line = line - prev_line;
+        int delta_col  = delta_line == 0 ? col - prev_col : col;
+
+        push(&data, json_int(delta_line));
+        push(&data, json_int(delta_col));
+        push(&data, json_int(length));
+        push(&data, json_int(type_idx));
+        push(&data, json_int(0));       // no modifiers
+
+        prev_line = line;
+        prev_col  = col;
+    }
+
+    umap<string, JsonValue> obj;
+    set(obj, "data", json_arr(data));
+    return json_obj(obj);
+}
+
+// =============================================================================
+// Input source — stdin or a TCP socket
+// =============================================================================
+// We read a byte (or chunk) through a single indirection so read_line /
+// read_frame work identically in production (Source::Stdin) and in the
+// in-process test driver (Source::Sock attaching over localhost).
+
+export enum Source {
+    Stdin,
+    Sock(int)
+}
+
+// Read up to n bytes from the source into buf. Returns bytes read (0 = EOF,
+// <0 = error). Non-blocking behavior matches the underlying channel —
+// stdin_read and io_read both block when no data is available.
+function read_bytes(Source src, u8* buf, size_t n) -> int {
+    switch (src.tag) {
+        case Source::Stdin: return stdin_read(buf, n);
+        case Source::Sock: {
+            Socket s = Socket::handle(src.Sock);
+            SocketRW rw = io_read(s, buf, n);
+            if (rw.tag == SocketRW::bytes) { return rw.bytes; }
+            return -1;
+        }
+    }
+    return -1;
+}
+
+function read_line(Source src) -> string {
+    string out = "";
+    u8<2> buf;
+    while (true) {
+        int n = read_bytes(src, begin(buf), 1);
+        if (n <= 0) { return out; }     // EOF / error
+        char c = char(buf[0]);
+        if (c == '\n') {
+            size_t L = len(out);
+            if (L > 0 && charAt(out, L - 1) == '\r') {
+                return substr(out, 0, L - 1);
+            }
+            return out;
+        }
+        char<2> ch;
+        ch[0] = c;
+        ch[1] = 0;
+        append(&out, begin(ch));
+    }
+}
+
+function read_n(Source src, size_t n) -> string {
+    string out = "";
+    reserve(out, n);
+    u8<4096> chunk;
+    size_t got = 0;
+    while (got < n) {
+        size_t want = n - got;
+        if (want > 4096) { want = 4096; }
+        int r = read_bytes(src, begin(chunk), want);
+        if (r <= 0) { break; }
+        append(&out, begin(chunk), r);
+        got += r;
+    }
+    return out;
+}
+
+// Read one LSP frame: Content-Length header + blank line + body.
+// Returns empty string on EOF or missing/zero Content-Length.
+function read_frame(Source src) -> string {
+    eprint("[read_frame] enter");
+    size_t content_length = 0;
+    while (true) {
+        string line = read_line(src);
+        eprint(`[read_frame] header line len={int(len(line))}`);
+        if (empty(line)) { break; }    // blank line ends headers
+        if (len(line) > 16) {
+            string_view prefix = string_view(data(line), 16);
+            if (compare(prefix, "Content-Length: ") == 0) {
+                string num = substr(line, 16, len(line) - 16);
+                int v = 0;
+                for 0..int(len(num)): i {
+                    char c = charAt(num, i);
+                    if (c >= '0' && c <= '9') { v = v * 10 + int(c) - int('0'); }
+                }
+                content_length = v;
+                eprint(`[read_frame] content_length={int(content_length)}`);
+            }
+        }
+        // Content-Type and other headers: silently ignored.
+    }
+    if (content_length == 0) { eprint("[read_frame] zero content_length, return empty"); return ""; }
+    eprint(`[read_frame] reading body ({int(content_length)} bytes)`);
+    string body = read_n(src, content_length);
+    eprint(`[read_frame] body read, got {int(len(body))} bytes`);
+    return body;
+}
+
+// =============================================================================
+// Top-level dispatch (main loop)
+// =============================================================================
+
+// json's operator [] returns JsonValue::Null on missing key / wrong tag, so
+// we don't need to gate every access with contains() — as_string_or supplies
+// the empty default if any link in the chain is missing.
+
+function extract_uri(const JsonValue params) -> string {
+    return as_string_or(params["textDocument"]["uri"], "");
+}
+
+function extract_open_text(JsonValue params) -> string {
+    return as_string_or(params["textDocument"]["text"], "");
+}
+
+// Full-sync mode: params.contentChanges is a single-element array whose
+// only member has a `text` field with the entire new document body.
+function extract_change_text(JsonValue params) -> string {
+    JsonValue changes = params["contentChanges"];
+    if (!is_array(changes) || len(changes) == 0) { return ""; }
+    return as_string_or(changes[0]["text"], "");
+}
+
+function handle_initialize(JsonValue id, actor<writer>* w) -> void {
+    eprint("[handle_initialize] enter");
+    // Minimum capabilities for MVP: full-sync text documents + diagnostics.
+    //   textDocumentSync: 0=None, 1=Full, 2=Incremental — Full keeps the
+    //   server stateless about document deltas and is fine for typical sizes.
+    umap<string, JsonValue> caps;
+    set(caps, "textDocumentSync",          json_int(1));
+    // Advertise read-only AST-driven features as we land them. Each is a
+    // boolean true / a small options object — the LSP spec allows either.
+    set(caps, "documentSymbolProvider",    json_bool(true));
+    set(caps, "hoverProvider",             json_bool(true));
+    set(caps, "definitionProvider",        json_bool(true));
+    set(caps, "referencesProvider",        json_bool(true));
+    // rename: project-wide rename across the editing buffer + every
+    // cached import bundle. `prepareProvider:false` means the editor
+    // doesn't pre-validate the rename position; the server returns an
+    // empty WorkspaceEdit when the cursor isn't on a renameable symbol.
+    umap<string, JsonValue> renameProv;
+    set(renameProv, "prepareProvider", json_bool(false));
+    set(caps, "renameProvider", json_obj(renameProv));
+    // workspace/symbol: fuzzy search across every loaded bundle.
+    set(caps, "workspaceSymbolProvider", json_bool(true));
+
+    // signatureHelp: the editor calls this whenever the user types a
+    // trigger character ("(" opens the popup, "," advances the active
+    // parameter). Most editors also call it on demand via Ctrl+Shift+Space.
+    umap<string, JsonValue> shp;
+    JsonValue[] triggers;
+    push(&triggers, json_str("("));
+    push(&triggers, json_str(","));
+    set(shp, "triggerCharacters", json_arr(triggers));
+    set(caps, "signatureHelpProvider", json_obj(shp));
+
+    // completion: trigger on "." (member + UFCS) and ":" (the second colon
+    // of `::` for enum variants). Editors also call on demand and on plain
+    // identifier characters; we dispatch off the supplied trigger_char.
+    umap<string, JsonValue> cp;
+    JsonValue[] cTriggers;
+    push(&cTriggers, json_str("."));
+    push(&cTriggers, json_str(":"));
+    set(cp, "triggerCharacters", json_arr(cTriggers));
+    set(caps, "completionProvider", json_obj(cp));
+
+    // semanticTokensProvider: legend lists the tokenTypes + modifiers we emit;
+    // `full: true` advertises support for whole-document semantic tokens
+    // (delta requests would need server-side caching of the previous result).
+    umap<string, JsonValue> stp;
+    set(stp, "legend", semantic_tokens_legend());
+    set(stp, "full",   json_bool(true));
+    set(caps, "semanticTokensProvider", json_obj(stp));
+
+    umap<string, JsonValue> info;
+    set(info, "name",    json_str("phorm-lsp"));
+    set(info, "version", json_str("0.1"));
+
+    umap<string, JsonValue> result;
+    set(result, "capabilities", json_obj(caps));
+    set(result, "serverInfo",   json_obj(info));
+    eprint("[handle_initialize] writing response");
+    write_frame(w, rpc_result(id, json_obj(result)));
+    eprint("[handle_initialize] done");
+}
+
+// A positioned request's params (`T` is one of the *Params structs: an `id`, a `line` and a
+// `col`): the request id, and its `position` (0-based line and character, as LSP sends them)
+// as the 1-based line and column the document actors use. A position past an int is no
+// position a document has.
+function<T> _positioned(const JsonValue id, const JsonValue params) -> T {
+    T p;
+    p.id = clone(id);
+    JsonValue pos = params["position"];
+    p.line = int(as_int_or(pos["line"], 0)) + 1;
+    p.col = int(as_int_or(pos["character"], 0)) + 1;
+    return p;
+}
+
+// A request for the document `params` names: `msg` goes to that document's actor, which
+// replies through the writer; when no such document is open, the request is answered with
+// `fallback` here instead.
+function _to_doc(umap<string, actor<document_actor>*>* docs, const JsonValue params,
+                 const JsonValue id, const JsonValue fallback, DocMsg&& msg, actor<writer>* w) -> void {
+    string uri = extract_uri(params);
+    if (empty(uri) || !contains(docs, uri)) {
+        write_frame(w, rpc_result(id, fallback));
+        return;
+    }
+    send(get(docs, uri), move(msg));
+}
+
+// Core protocol loop, shared by stdio and TCP entry points. Reads frames
+// from `src` until EOF or an `exit` notification; everything else is
+// dispatched to per-document actors through the provided writer handle.
+export function run_loop(Source src, actor<writer>* w) -> int {
+    eprint("[run_loop] enter");
+    // Every document actor compiles on each edit. Held here, above them all, the
+    // compiler keeps the imports built between those compiles instead of
+    // rebuilding them each time; it drops after the loop has closed every actor.
+    CompileSession session = CompileSession();
+    // URI → live document actor. spawn returns actor<X>* — a pointer to the
+    // runtime's actor record — so the map stores pointers (trivially POD).
+    umap<string, actor<document_actor>*> docs;
+
+    bool running = true;
+    while (running) {
+        eprint("[run_loop] reading frame");
+        string body = read_frame(src);
+        eprint(`[run_loop] got body len={int(len(body))}`);
+        if (empty(body)) { eprint("[run_loop] EOF, breaking"); break; }
+
+        eprint("[run_loop] parsing JSON");
+        JsonResult<JsonValue> parsed = json_parse(body);
+        if (parsed.tag == JsonResult<JsonValue>::error) { eprint("[run_loop] parse error, continuing"); continue; }
+        JsonValue msg = parsed.ok;
+
+        JsonValue id     = msg["id"];        // Null if absent (notification)
+        string    method = as_string_or(msg["method"], "");
+        JsonValue params = msg["params"];     // Null if absent
+
+        if (compare(method, "initialize") == 0) {
+            eprint("[run_loop] dispatch initialize");
+            handle_initialize(id, w);
+            eprint("[run_loop] initialize handled");
+        }
+        else if (compare(method, "initialized") == 0) {
+            // Client handshake ack — no-op.
+            eprint("[run_loop] initialized ack");
+        }
+        else if (compare(method, "textDocument/didOpen") == 0) {
+            eprint("[run_loop] dispatch didOpen");
+            string uri = extract_uri(params);
+            string text = extract_open_text(params);
+            eprint(`[run_loop] didOpen uri={uri} textlen={int(len(text))}`);
+            if (empty(uri)) { eprint("[run_loop] empty uri, skip"); continue; }
+            // spawn returns actor<X>* — a plain pointer, no ownership
+            // transfer. Free to copy into the map and use again below.
+            // Use 256 KB stack — compile() drives a full parse + typecheck
+            // pass inside the actor's fiber, which overflows the default
+            // 16 KB stack.
+            eprint("[run_loop] spawning document_actor");
+            // spawn moves needsCleanup args into the actor's mailbox; without
+            // clone(uri) the local `uri` would be empty for the set() that
+            // follows and the umap key would always be "".
+            //
+            // Stack budget: 1024 KB. The doc actor calls compile_with_lsp on
+            // the user's source on every Update, and again (via
+            // _ensure_import_loaded) for each imported module the cross-
+            // module hover / sigHelp / definition / completion paths reach
+            // for. compile_with_lsp on a real std module
+            // (e.g. string.phorm at 34 KB of source with lots of generic
+            // specialisations) exceeds 256 KB on the fiber stack and the
+            // actor silently dies mid-call — manifests as the LSP request
+            // never getting a response. 1024 KB is the spawn<N> ceiling and
+            // covers the worst-case std-module compile observed so far.
+            actor<document_actor>* doc = spawn<1024>(document_actor, clone(uri), w);
+            set(docs, uri, doc);
+            eprint("[run_loop] sending Update to document_actor");
+            send(doc, DocMsg::Update(text));
+            eprint("[run_loop] Update sent");
+        }
+        else if (compare(method, "textDocument/didChange") == 0) {
+            string uri = extract_uri(params);
+            string text = extract_change_text(params);
+            if (empty(uri) || !contains(docs, uri)) { continue; }
+            // get() returns V* (actor<X>**); auto-deref bridges to actor<X>*.
+            send(get(docs, uri), DocMsg::Update(text));
+        }
+        else if (compare(method, "textDocument/didClose") == 0) {
+            string uri = extract_uri(params);
+            if (empty(uri) || !contains(docs, uri)) { continue; }
+            send(get(docs, uri), DocMsg::Close());
+            remove(docs, uri);
+        }
+        else if (compare(method, "textDocument/documentSymbol") == 0) {
+            // Routes to the per-URI doc actor, which walks its cached AST
+            // and replies via the writer. If the document hasn't been
+            // didOpen'd, return an empty array (LSP allows null too, but
+            // [] is friendlier to clients that don't null-check).
+            JsonValue[] none;
+            _to_doc(&docs, params, id, json_arr(none), DocMsg::DocumentSymbol(clone(id)), w);
+        }
+        else if (compare(method, "textDocument/hover") == 0) {
+            _to_doc(&docs, params, id, json_null(), DocMsg::Hover(_positioned<HoverParams>(id, params)), w);
+        }
+        else if (compare(method, "textDocument/completion") == 0) {
+            // context.triggerCharacter is set when the editor fired
+            // because the user typed one of our advertised triggers.
+            // Manual invocation (Ctrl+Space) leaves it absent — we
+            // treat that as identifier completion.
+            JsonValue ctx = params["context"];
+            CompletionParams cp = _positioned<CompletionParams>(id, params);
+            if (ctx.tag == JsonValue::Obj && contains(ctx, "triggerCharacter")) {
+                cp.trigger_char = as_string_or(ctx["triggerCharacter"], "");
+            }
+            _to_doc(&docs, params, id, _empty_completion_list(), DocMsg::Completion(cp), w);
+        }
+        else if (compare(method, "textDocument/signatureHelp") == 0) {
+            _to_doc(&docs, params, id, json_null(),
+                    DocMsg::SignatureHelp(_positioned<SignatureHelpParams>(id, params)), w);
+        }
+        else if (compare(method, "textDocument/references") == 0) {
+            JsonValue ctx = params["context"];
+            ReferencesParams rp = _positioned<ReferencesParams>(id, params);
+            if (ctx.tag == JsonValue::Obj && contains(ctx, "includeDeclaration")) {
+                rp.include_declaration = as_bool_or(ctx["includeDeclaration"], false);
+            }
+            JsonValue[] none;
+            _to_doc(&docs, params, id, json_arr(none), DocMsg::References(rp), w);
+        }
+        else if (compare(method, "textDocument/rename") == 0) {
+            // Project-wide rename. Walks the editing buffer + cached
+            // import bundles, gathers every reference + the decl, and
+            // returns a multi-file `WorkspaceEdit`. New name is
+            // validated for non-emptiness + keyword collision.
+            RenameParams rp = _positioned<RenameParams>(id, params);
+            rp.new_name = as_string_or(params["newName"], "");
+            _to_doc(&docs, params, id, json_null(), DocMsg::Rename(rp), w);
+        }
+        else if (compare(method, "textDocument/semanticTokens/full") == 0) {
+            // Whole-document semantic tokens. The actor walks its cached
+            // token stream and replies via the writer. Empty data array if
+            // the document hasn't been didOpen'd yet.
+            _to_doc(&docs, params, id, build_empty_semantic_tokens(), DocMsg::SemanticTokens(clone(id)), w);
+        }
+        else if (compare(method, "workspace/symbol") == 0) {
+            // Project-wide fuzzy symbol search. Workspace-level requests
+            // don't carry a uri — we route to ANY open doc actor and
+            // let it search using its imports_cache as the project view.
+            // No open documents → empty result.
+            JsonValue[] empty;
+            string query = as_string_or(params["query"], "");
+            // docs is keyed by URI; pick any. We just need one to do the
+            // search. If multiple are open they share most of the cache
+            // anyway (each actor has its own copy, but transitive warming
+            // makes them converge to the same set of bundles).
+            bool dispatched = false;
+            for docs: doc_uri, actor_handle {
+                WorkspaceSymbolParams wsp;
+                wsp.id    = clone(id);
+                wsp.query = query;
+                send(actor_handle, DocMsg::WorkspaceSymbol(wsp));
+                dispatched = true;
+                break;
+            }
+            if (!dispatched) {
+                write_frame(w, rpc_result(id, json_arr(empty)));
+            }
+        }
+        else if (compare(method, "workspace/didChangeWatchedFiles") == 0) {
+            // The editor is watching the workspace and reporting that
+            // one or more files changed on disk (git pull, edit-in-other-
+            // tool, etc.). We don't care WHICH files changed — every open
+            // doc actor's imports_cache is now suspect, since any cached
+            // bundle could reference type-IDs from a since-rewritten
+            // module. Broadcast `ImportsChanged` to every open doc actor;
+            // each one clears its own cache, recompiles its buffer (which
+            // re-reads imports from disk), and republishes diagnostics so
+            // the user sees the new state without typing.
+            //
+            // Notification (no `id`); no reply needed.
+            for docs: doc_uri, actor_handle {
+                send(actor_handle, DocMsg::ImportsChanged());
+            }
+        }
+        else if (compare(method, "textDocument/definition") == 0) {
+            _to_doc(&docs, params, id, json_null(),
+                    DocMsg::Definition(_positioned<DefinitionParams>(id, params)), w);
+        }
+        else if (compare(method, "shutdown") == 0) {
+            // Ack and keep running — actual termination happens on `exit`.
+            eprint("[run_loop] dispatch shutdown");
+            write_frame(w, rpc_result(id, json_null()));
+            eprint("[run_loop] shutdown ack written");
+        }
+        else if (compare(method, "exit") == 0) {
+            eprint("[run_loop] exit received, stopping");
+            running = false;
+        }
+        else if (id.tag != JsonValue::Null) {
+            // Unhandled request — tell the client MethodNotFound.
+            write_frame(w, rpc_error(id, -32601, `Method not found: {method}`));
+        }
+        // Unhandled notifications (no id) silently ignored.
+    }
+
+    eprint("[run_loop] entering shutdown cascade");
+    // Shutdown cascade: ask every document actor to clear its diagnostics
+    // and exit, then wait for them to die before returning.
+    for docs: uri, doc {
+        eprint(`[run_loop] closing doc uri={uri}`);
+        send(doc, DocMsg::Close());
+        wait_for_actor(doc, 1000);
+    }
+    eprint("[run_loop] returning");
+    return 0;
+}
+
+// =============================================================================
+// Entry points
+// =============================================================================
+
+// Production mode — stdin/stdout. What the editor launches.
+export function run_stdio() -> int {
+    // LSP framing is `Content-Length: N\r\n\r\n<exactly-N-bytes>`.
+    // On Windows, stdin/stdout default to text mode where the C
+    // runtime translates `\r\n` to `\n` on read and inserts `\r`
+    // before `\n` on write — both fatal for the framing. Switch to
+    // binary mode before any stdio happens. No-op on POSIX.
+    set_stdio_binary();
+
+    Sink sink = Sink::Stdout();
+    actor<writer>* w = spawn(writer, sink);
+    int rc = run_loop(Source::Stdin(), w);
+    stop_writer(w);
+    return rc;
+}
+
+// Tells the writer to drain its mailbox and exit, and waits for it. Without this it sits in
+// receive() forever, and the runtime, which waits for every actor before the process ends,
+// never lets phorm exit: a server whose editor closed its input without an `exit` message (a
+// crashed editor) would keep running.
+function stop_writer(actor<writer>* w) -> void {
+    // clone() because WRITER_BYE is a const global and `send` moves its argument.
+    send(w, clone(WRITER_BYE));
+    wait_for_actor(w, 1000);
+}
+
+// TCP mode — listen on `port`, accept one connection, serve it. Used by
+// any editor that
+// prefers TCP attach over stdin/stdout piping. Loopback only: the editor is on this
+// machine, and nothing else should be able to drive the server.
+export function run_tcp(int port) -> int {
+    eprint(`[run_tcp] calling listen_on(127.0.0.1, {port})`);
+    Socket listener = listen_on("127.0.0.1", port);
+    if (listener.tag != Socket::handle) {
+        eprint(`[run_tcp] listen failed: {listener.error}`);
+        return 1;
+    }
+    return serve_tcp(listener);
+}
+
+// run_tcp on a socket already listening: accept one connection, serve it, close both. A caller
+// that listens on port 0 learns the port the system chose (io's local_port) before serving, so
+// runs at once never contend for one (the driver's, in the gate's four configs).
+export function serve_tcp(Socket listener) -> int {
+    eprint("[run_tcp] listen OK, calling accept");
+
+    Socket client = accept(listener);
+    if (client.tag != Socket::handle) {
+        eprint(`[run_tcp] accept failed: {client.error}`);
+        close_socket(listener);
+        return 1;
+    }
+    eprint("[run_tcp] accepted, spawning writer");
+
+    Sink sink = Sink::Sock(client.handle);
+    actor<writer>* w = spawn(writer, sink);
+    Source src = Source::Sock(client.handle);
+    eprint("[run_tcp] entering run_loop");
+    int rc = run_loop(src, w);
+    eprint(`[run_tcp] run_loop returned {rc}`);
+
+    eprint("[run_tcp] sending BYE to writer");
+    stop_writer(w);
+    eprint("[run_tcp] writer joined");
+
+    close_socket(client);
+    close_socket(listener);
+    return rc;
+}
+
+// Module exposes run_stdio() / run_tcp(port) / serve_tcp(listener); no main() here. The
+// production entry point lives in lsp_server.phorm, and the in-process
+// test harness (lsp_driver_selftest.phorm) calls serve_tcp() from inside a
+// spawn_thread closure.

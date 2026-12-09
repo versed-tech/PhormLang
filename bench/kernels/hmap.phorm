@@ -1,0 +1,52 @@
+// Hash-map kernel -- bench tool input (pure module, no imports).
+//
+// Open-addressing int->int hash map with linear probing over caller-
+// allocated parallel arrays (keys / vals / used). Hot loops :
+//   insert : hash -> probe -> compare -> write
+//   lookup : hash -> probe -> compare -> read
+// Different code shape than sort/matmul -- pointer-walking chained
+// loads + small loop with two early-exit branches.
+
+// 32-bit multiplicative mix (kept inside int range so the bare-Phorm
+// integer arithmetic doesn't promote).
+function _hash(int k) -> int {
+    int h = k * 31;
+    h = (h ^ (h >> 13)) * 17;
+    return h ^ (h >> 7);
+}
+
+export function hmap_insert_n(int* keys, int* vals, u8* used, int cap, int n) -> void {
+    int mask = cap - 1;
+    for 0..n : k {
+        int h = _hash(k) & mask;
+        if (h < 0) { h = -h & mask; }
+        while (true) {
+            if (used[h] == u8(0)) {
+                used[h] = 1;
+                keys[h] = k;
+                vals[h] = k * 7 + 1;
+                break;
+            }
+            if (keys[h] == k) {
+                vals[h] = k * 7 + 1;
+                break;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+}
+
+export function hmap_lookup_sum(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    int mask = cap - 1;
+    i64 sum = 0;
+    for 0..n : k {
+        int h = _hash(k) & mask;
+        if (h < 0) { h = -h & mask; }
+        while (true) {
+            if (used[h] == u8(0)) { break; }
+            if (keys[h] == k) { sum = sum + vals[h]; break; }
+            h = (h + 1) & mask;
+        }
+    }
+    return sum;
+}

@@ -1,0 +1,638 @@
+// bitset.phorm -- a dense set of non-negative integers, one bit each.
+//
+// LLVM's `BitVector` is the model: `u64` words, `count()` a popcount per word,
+// `find_first` a scan of non-zero words resolved by count-trailing-zeros. Odin's
+// `bit_array` is the same idea with the same `>> 6` / `& 63` split.
+//
+// The alternatives are `uset<int>` -- a hash table with a load factor, a probe
+// sequence and 4+ bytes per element -- or a `bool[]`, which is a byte per
+// element and cannot count or scan without touching every one. This is ONE BIT
+// per element, and the three operations that matter walk WORDS rather than
+// bits: 64 members counted per POPCNT, 64 absentees skipped per compare.
+//
+// `std::vector<bool>` is the anti-pattern to avoid: a container that is not a
+// container, because `operator[]` cannot hand back a `bool&`. This type is a
+// SET, so it borrows `uset`'s vocabulary exactly -- `add`,
+// `remove`, `contains`, `len`, `empty`, `clear` -- and never offers an lvalue
+// into storage that has no addressable element.
+import array;
+import bits;
+
+// One bit per element, so 64 to a word. `idx >> 6` selects
+// the word and `idx & 63` the bit, which the compiler turns into a shift and an
+// and rather than a divide.
+export const size_t BITSET_WORD_BITS = 64;
+export const size_t BITSET_SHIFT = 6;
+export const size_t BITSET_MASK = 63;
+
+// Returned by the scans for "no such bit". Matches `array`'s NPOS convention
+// rather than inventing a second sentinel.
+export const size_t BITSET_NPOS = 0 - 1;
+
+export struct bitset {
+    // Managed field, so the compiler's own cleanup frees the block: this type
+    // needs no destructor, and copying it deep-copies the words.
+    Array<u64> words;
+    // From Odin's `bit_array`: the set accepts any index >= bias and stores it
+    // at `index - bias`. A compiler's dense ranges rarely start at zero --
+    // virtual register numbers, block ids, instruction indices within a function
+    // -- and without a bias a set over [10000, 10064) allocates 10064 bits to
+    // hold 64.
+    size_t bias;
+};
+
+// --- construction ---
+
+export function bitset() -> bitset {
+    bitset b;   // zero-init: no words, bias 0
+    return b;
+}
+
+// A set whose smallest storable index is `bias`. Anything below it is REJECTED
+// rather than silently wrapped: `idx - bias` on a size_t would underflow to a
+// colossal index and either allocate wildly or corrupt a distant bit.
+export function bitset(size_t bias) -> bitset {
+    bitset b;
+    b.bias = bias;
+    return b;
+}
+
+// --- internals ---
+
+// Words needed to hold `n` bits.
+export function _bs_words_for(size_t n) -> size_t {
+    return (n + BITSET_MASK) >> BITSET_SHIFT;
+}
+
+// Grow so word `wi` exists. New words are zero (array's `_grow` zero-fills), so
+// a freshly reachable index reads as absent, which is the whole contract.
+export function _bs_ensure_word(bitset* b, size_t wi) -> void {
+    if (wi < len(b.words)) { return; }
+    size_t need = wi + 1;
+    reserve(b.words, need);
+    _set_size(b.words, need);
+}
+
+// --- membership ---
+
+export function contains(const bitset* b, size_t idx) -> bool {
+    if (idx < b.bias) { return false; }
+    size_t off = idx - b.bias;
+    size_t wi = off >> BITSET_SHIFT;
+    if (wi >= len(b.words)) { return false; }
+    return ((b.words[wi] >> (off & BITSET_MASK)) & u64(1)) != 0;
+}
+
+// Returns whether the set CHANGED, matching `uset`'s `add`. A fixpoint loop --
+// which is most of what a bitset is for -- needs that answer and would otherwise
+// recompute it with a `contains` call per insertion.
+export function add(bitset* b, size_t idx) -> bool {
+    if (idx < b.bias) {
+        panic("bitset add: index below the set's bias");
+    }
+    size_t off = idx - b.bias;
+    size_t wi = off >> BITSET_SHIFT;
+    _bs_ensure_word(b, wi);
+    u64 bit = u64(1) << (off & BITSET_MASK);
+    u64 old = b.words[wi];
+    if ((old & bit) != 0) { return false; }
+    *(begin(b.words) +@ wi) = old | bit;
+    return true;
+}
+
+export function remove(bitset* b, size_t idx) -> bool {
+    if (idx < b.bias) { return false; }
+    size_t off = idx - b.bias;
+    size_t wi = off >> BITSET_SHIFT;
+    if (wi >= len(b.words)) { return false; }
+    u64 bit = u64(1) << (off & BITSET_MASK);
+    u64 old = b.words[wi];
+    if ((old & bit) == 0) { return false; }
+    *(begin(b.words) +@ wi) = old & (~bit);
+    return true;
+}
+
+// Toggle. Returns the NEW state, which is the useful half: a caller flipping a
+// bit almost always wants to know which way it went.
+export function flip(bitset* b, size_t idx) -> bool {
+    if (idx < b.bias) {
+        panic("bitset flip: index below the set's bias");
+    }
+    size_t off = idx - b.bias;
+    size_t wi = off >> BITSET_SHIFT;
+    _bs_ensure_word(b, wi);
+    u64 bit = u64(1) << (off & BITSET_MASK);
+    u64 nw = b.words[wi] ^ bit;
+    *(begin(b.words) +@ wi) = nw;
+    return (nw & bit) != 0;
+}
+
+// --- size ---
+
+// The number of MEMBERS, matching `uset`'s `len` -- not the bit capacity, which
+// is `capacity_bits`. One POPCNT per word rather than a loop over bits.
+export function len(const bitset* b) -> size_t {
+    size_t n = len(b.words);
+    size_t total = 0;
+    for 0..n : i {
+        total += popcount(b.words[i]);
+    }
+    return total;
+}
+
+export function empty(const bitset* b) -> bool {
+    size_t n = len(b.words);
+    for 0..n : i {
+        if (b.words[i] != 0) { return false; }
+    }
+    return true;
+}
+
+// How many bits are addressable without growing. Distinct from `len`, and named
+// so the two cannot be confused at a call site.
+export function capacity_bits(const bitset* b) -> size_t {
+    return len(b.words) * BITSET_WORD_BITS;
+}
+
+export function bias_of(const bitset* b) -> size_t {
+    return b.bias;
+}
+
+// Empties the set, keeping the block -- matching every other container's
+// `clear`. Zeroing the words is what makes this O(words) rather than O(members).
+export function clear(bitset* b) -> void {
+    size_t n = len(b.words);
+    for 0..n : i {
+        *(begin(b.words) +@ i) = 0;
+    }
+}
+
+// Make `idx` storable without adding it. For a caller that knows the range up
+// front and would rather not grow inside its loop.
+export function reserve_bits(bitset* b, size_t bit_count) -> void {
+    if (bit_count == 0) { return; }
+    _bs_ensure_word(b, _bs_words_for(bit_count) - 1);
+}
+
+// --- scanning ---
+//
+// The reason to reach for this type over `uset`. Both walk WORDS: a zero word is
+// 64 absentees skipped by one compare, and a non-zero one is resolved to its
+// lowest member by a single TZCNT.
+
+// The smallest member, or BITSET_NPOS if the set is empty.
+export function find_first(const bitset* b) -> size_t {
+    size_t n = len(b.words);
+    for 0..n : i {
+        u64 w = b.words[i];
+        if (w != 0) {
+            return b.bias + (i << BITSET_SHIFT) + ctz(w);
+        }
+    }
+    return BITSET_NPOS;
+}
+
+// The smallest member strictly greater than `after`, or BITSET_NPOS.
+//
+// Takes the PREVIOUS index rather than a start position so the loop reads
+// `i = find_first(b); while (i != BITSET_NPOS) { ...; i = find_next(b, i); }`
+// without an off-by-one at the call site.
+export function find_next(const bitset* b, size_t after) -> size_t {
+    size_t n = len(b.words);
+    if (n == 0) { return BITSET_NPOS; }
+
+    size_t start = 0;
+    if (after >= b.bias) {
+        // Step past `after` itself, then mask off the bits at or below it in its
+        // own word so the first word is handled by the same code as the rest.
+        start = (after - b.bias) + 1;
+    }
+    size_t wi = start >> BITSET_SHIFT;
+    if (wi >= n) { return BITSET_NPOS; }
+
+    u64 first = b.words[wi] >> (start & BITSET_MASK);
+    if (first != 0) {
+        return b.bias + start + ctz(first);
+    }
+    for (size_t i = wi + 1; i < n; ++i) {
+        u64 w = b.words[i];
+        if (w != 0) {
+            return b.bias + (i << BITSET_SHIFT) + ctz(w);
+        }
+    }
+    return BITSET_NPOS;
+}
+
+// --- rank --------------------------------------------------------------------
+
+// How many members are BELOW `idx`, not counting `idx` itself.
+//
+// This is the `rank` of succinct data structures, and it is what turns a bitset plus
+// a COMPACT PARALLEL ARRAY into a sparse map: the mask answers "is this key present"
+// in one test, and the rank answers "which slot holds it" in one popcount per word,
+// so neither question costs a scan of the entries. A caller storing payloads in
+// ascending key order indexes them by exactly this. (HAMTs index their children the
+// same way, for the same reason.)
+//
+// `len` is this with no bound -- one POPCNT per word over the whole set -- so the two
+// share their shape and their cost model; the only difference is that the last word
+// is masked.
+//
+// Below the bias counts nothing, on the same terms as `contains`: those indices are
+// not representable and no member can be there. Above the top is the whole set, which
+// makes `rank(b, BITSET_NPOS) == len(b)` hold without a special case.
+export function rank(const bitset* b, size_t idx) -> size_t {
+    if (idx <= b.bias) { return 0; }
+    size_t off = idx - b.bias;
+    size_t n = len(b.words);
+    size_t full = off >> BITSET_SHIFT;
+    if (full > n) { full = n; }
+    size_t total = 0;
+    for 0..full : i {
+        total += popcount(b.words[i]);
+    }
+    // The partial word: count only the bits strictly below `off` within it.
+    size_t rest = off & BITSET_MASK;
+    if (rest != 0 && full < n) {
+        u64 mask = (u64(1) << rest) - 1;
+        total += popcount(b.words[full] & mask);
+    }
+    return total;
+}
+
+// --- set algebra ---
+//
+// Each returns whether the receiver CHANGED, which is what a dataflow fixpoint
+// tests to decide whether to iterate again. Computing that separately would
+// cost a second pass over the words.
+//
+// Both operands must share a bias: with different biases the same index sits at
+// different offsets, so a word-wise operation would silently combine unrelated
+// members. Rejected rather than reconciled, since reconciling means shifting one
+// side bit by bit and the caller almost certainly did not mean to.
+
+export function _bs_require_same_bias(const bitset* a, const bitset* b) -> void {
+    if (a.bias != b.bias) {
+        panic("bitset: set operations require both sets to share a bias");
+    }
+}
+
+export function union_with(bitset* a, const bitset* b) -> bool {
+    _bs_require_same_bias(a, b);
+    size_t bn = len(b.words);
+    if (bn == 0) { return false; }
+    _bs_ensure_word(a, bn - 1);
+    bool changed = false;
+    for 0..bn : i {
+        u64 old = a.words[i];
+        u64 nw = old | b.words[i];
+        if (nw != old) {
+            *(begin(a.words) +@ i) = nw;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+export function intersect_with(bitset* a, const bitset* b) -> bool {
+    _bs_require_same_bias(a, b);
+    size_t an = len(a.words);
+    size_t bn = len(b.words);
+    bool changed = false;
+    for 0..an : i {
+        // Past b's end every bit is absent, so the intersection is empty there.
+        u64 other = 0;
+        if (i < bn) { other = b.words[i]; }
+        u64 old = a.words[i];
+        u64 nw = old & other;
+        if (nw != old) {
+            *(begin(a.words) +@ i) = nw;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+export function subtract(bitset* a, const bitset* b) -> bool {
+    _bs_require_same_bias(a, b);
+    size_t an = len(a.words);
+    size_t bn = len(b.words);
+    size_t upto = an;
+    if (bn < upto) { upto = bn; }
+    bool changed = false;
+    for 0..upto : i {
+        u64 old = a.words[i];
+        u64 nw = old & (~b.words[i]);
+        if (nw != old) {
+            *(begin(a.words) +@ i) = nw;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Whether the two sets share any member. Stops at the first overlapping word
+// rather than materialising an intersection.
+export function intersects(const bitset* a, const bitset* b) -> bool {
+    _bs_require_same_bias(a, b);
+    size_t an = len(a.words);
+    size_t bn = len(b.words);
+    size_t upto = an;
+    if (bn < upto) { upto = bn; }
+    for 0..upto : i {
+        if ((a.words[i] & b.words[i]) != 0) { return true; }
+    }
+    return false;
+}
+
+// The comparison itself, as a named function. Both operators call it rather than
+// `!=` calling `==`: with pointer parameters, `a == b` inside the body is a
+// POINTER comparison that auto-deref then rescues, which warns (correctly -- at
+// that spelling it really is ambiguous). One helper removes the ambiguity
+// instead of suppressing the warning.
+export function bitset_equal(const bitset* a, const bitset* b) -> bool {
+    if (a.bias != b.bias) { return false; }
+    size_t an = len(a.words);
+    size_t bn = len(b.words);
+    size_t upto = an;
+    if (bn > upto) { upto = bn; }
+    // Compared word-wise over the LONGER of the two: a set that grew and then
+    // had its high bits removed is equal to one that never grew, so trailing
+    // zero words must not make them differ.
+    for 0..upto : i {
+        u64 x = 0;
+        u64 y = 0;
+        if (i < an) { x = a.words[i]; }
+        if (i < bn) { y = b.words[i]; }
+        if (x != y) { return false; }
+    }
+    return true;
+}
+
+export operator == (const bitset* a, const bitset* b) -> bool {
+    return bitset_equal(a, b);
+}
+
+export operator != (const bitset* a, const bitset* b) -> bool {
+    return !bitset_equal(a, b);
+}
+
+// =============================================================================
+// bitset<N> -- the STACK-ALLOCATED sibling
+// =============================================================================
+// Same set, same vocabulary, no heap block: N bits held inline in a
+// `u64<(N + 63) / 64>` buffer, so a `bitset<64>` is eight bytes and lives wherever
+// its owner does. `std::bitset<N>` is the model, as `BitVector` is the model for
+// the growing one.
+//
+// A second type rather than a flag on the first: the growing `bitset` earns its
+// heap block by not knowing how many bits it needs, and a set whose universe is a
+// compile-time constant would pay for that block and its indirection for nothing.
+//
+// `bitset` and `bitset<N>` coexist: the type registry distinguishes them, and
+// every operation below OVERLOADS on the receiver, so `add(&s, i)` reads
+// identically whichever one `s` is.
+//
+// DELIBERATELY ABSENT:
+//
+//   * `reserve_bits` -- this cannot grow. Absent rather than a no-op, which would
+//     accept a request it cannot honour and say nothing.
+//   * `bias` -- a fixed set allocates N bits regardless, so the offset saves
+//     nothing while costing eight bytes (it would DOUBLE a `bitset<64>`). The
+//     window is `[0, N)`.
+//
+// Out of range follows the growing set's rule, with `[0, N)` as the representable
+// range: a panic for a mutation that must succeed (`add`, `flip`) and "absent" for
+// a query or a removal (`contains`, `remove`).
+
+// N BITS, not N words, matching `std::bitset<N>`; the word count is computed from
+// it, so no caller does that arithmetic.
+//
+// THE WORD IS AS NARROW AS N ALLOWS: `bitset<8>` is ONE byte, `bitset<20>` four,
+// and `bitset<100>` two u64 words. A `u64` word would round a `bitset<8>` up to
+// eight bytes, defeating the reason to reach for a fixed set.
+//
+// `BITSET_SHIFT` / `BITSET_MASK` STAY AT 6 / 63 for every width. Each narrow arm
+// holds exactly one word, so for any N <= 64 the index is below 64: `idx >> 6` is
+// 0, which is the only word there is, and `idx & 63` is `idx` itself. Only N > 64
+// is multi-word, and there the word IS a u64.
+//
+// `using word` names the word type for the casts: a shift or a complement
+// promotes to size_t, so storing back into a narrow word needs a cast.
+export struct<size_t N> bitset {
+#if (N <= 8)
+    u8<1> words;
+    using word = u8;
+#elseif (N <= 16)
+    u16<1> words;
+    using word = u16;
+#elseif (N <= 32)
+    u32<1> words;
+    using word = u32;
+#else
+    u64<(N + 63) / 64> words;
+    using word = u64;
+#endif
+};
+
+// --- membership ---------------------------------------------------------------
+
+export function<size_t N> contains(const bitset<N>* b, size_t idx) -> bool {
+    if (idx >= N) { return false; }
+    bitset<N>::word bit = bitset<N>::word(size_t(1) << (idx & BITSET_MASK));
+    return (b.words[idx >> BITSET_SHIFT] & bit) != bitset<N>::word(0);
+}
+
+// Returns whether the set CHANGED, like its growing counterpart, so a caller can
+// tell "inserted" from "already there" without a second lookup.
+export function<size_t N> add(bitset<N>* b, size_t idx) -> bool {
+    if (idx >= N) {
+        panic("bitset<N> add: index is outside the set's fixed range");
+    }
+    size_t wi = idx >> BITSET_SHIFT;
+    bitset<N>::word bit = bitset<N>::word(size_t(1) << (idx & BITSET_MASK));
+    bitset<N>::word old = b.words[wi];
+    if ((old & bit) != bitset<N>::word(0)) { return false; }
+    *(begin(b.words) +@ wi) = old | bit;
+    return true;
+}
+
+export function<size_t N> remove(bitset<N>* b, size_t idx) -> bool {
+    if (idx >= N) { return false; }
+    size_t wi = idx >> BITSET_SHIFT;
+    bitset<N>::word bit = bitset<N>::word(size_t(1) << (idx & BITSET_MASK));
+    bitset<N>::word old = b.words[wi];
+    if ((old & bit) == bitset<N>::word(0)) { return false; }
+    *(begin(b.words) +@ wi) = old & (~bit);
+    return true;
+}
+
+// Toggle, returning the NEW state -- the useful half, since a caller flipping a bit
+// almost always wants to know which way it went.
+export function<size_t N> flip(bitset<N>* b, size_t idx) -> bool {
+    if (idx >= N) {
+        panic("bitset<N> flip: index is outside the set's fixed range");
+    }
+    size_t wi = idx >> BITSET_SHIFT;
+    bitset<N>::word bit = bitset<N>::word(size_t(1) << (idx & BITSET_MASK));
+    bitset<N>::word nw = b.words[wi] ^ bit;
+    *(begin(b.words) +@ wi) = nw;
+    return (nw & bit) != bitset<N>::word(0);
+}
+
+// --- size ---------------------------------------------------------------------
+
+// MEMBER count, one POPCNT per word. Named `len` because this is a set and that is
+// what every other container calls it; `capacity_bits` is the other question.
+export function<size_t N> len(const bitset<N>* b) -> size_t {
+    size_t total = 0;
+    for 0..len(b.words) : i {
+        total += popcount(b.words[i]);
+    }
+    return total;
+}
+
+export function<size_t N> empty(const bitset<N>* b) -> bool {
+    for 0..len(b.words) : i {
+        if (b.words[i] != bitset<N>::word(0)) { return false; }
+    }
+    return true;
+}
+
+// N, by construction. Kept despite being a constant so a caller can ask the same
+// question of either bitset without knowing which it holds.
+export function<size_t N> capacity_bits(const bitset<N>* b) -> size_t {
+    return N;
+}
+
+export function<size_t N> clear(bitset<N>* b) -> void {
+    for 0..len(b.words) : i {
+        *(begin(b.words) +@ i) = bitset<N>::word(0);
+    }
+}
+
+// --- scanning -----------------------------------------------------------------
+//
+// The reason to reach for a bitset at all: a zero word is 64 absentees skipped by
+// one compare, and a non-zero one resolves to its lowest member by a single TZCNT.
+
+// The scans read a word into a `u64` deliberately: `ctz` is a u64 op, a narrower word
+// widens to it implicitly, and the trailing-zero count of a zero-extended value is the
+// same count. Nothing is stored back here, so no narrowing cast is needed.
+export function<size_t N> find_first(const bitset<N>* b) -> size_t {
+    for 0..len(b.words) : i {
+        u64 w = b.words[i];
+        if (w != u64(0)) { return (i << BITSET_SHIFT) + ctz(w); }
+    }
+    return BITSET_NPOS;
+}
+
+// The smallest member strictly greater than `after`. Takes the PREVIOUS index
+// rather than a start position, so the loop reads
+// `i = find_first(&s); while (i != BITSET_NPOS) { ...; i = find_next(&s, i); }`
+// with no off-by-one at the call site.
+export function<size_t N> find_next(const bitset<N>* b, size_t after) -> size_t {
+    size_t n = len(b.words);
+    size_t start = after + size_t(1);
+    if (after >= BITSET_NPOS - size_t(1) || start >= N) { return BITSET_NPOS; }
+    size_t wi = start >> BITSET_SHIFT;
+    // Mask off the bits at or below `after` in its own word, so the first word is
+    // handled by the same code as the rest.
+    u64 first = b.words[wi] >> (start & BITSET_MASK);
+    if (first != u64(0)) { return start + ctz(first); }
+    for (size_t i = wi + size_t(1); i < n; ++i) {
+        u64 w = b.words[i];
+        if (w != u64(0)) { return (i << BITSET_SHIFT) + ctz(w); }
+    }
+    return BITSET_NPOS;
+}
+
+// --- rank ---------------------------------------------------------------------
+
+// Members BELOW `idx`. See the growing set's `rank` for what it is for; the window
+// here is `[0, N)` so there is no bias to reject, and an `idx` past the end counts
+// the whole set, which keeps `rank(b, N) == len(b)`.
+export function<size_t N> rank(const bitset<N>* b, size_t idx) -> size_t {
+    size_t stop = idx;
+    if (stop > N) { stop = N; }
+    size_t total = 0;
+    size_t full = stop >> BITSET_SHIFT;
+    for 0..full : i {
+        total += popcount(b.words[i]);
+    }
+    size_t rest = stop & BITSET_MASK;
+    // `full < len(b.words)` is not a redundant guard: when N is a whole number of
+    // words and `stop` is N, `full` IS the word count and there is no partial word.
+    if (rest != 0 && full < len(b.words)) {
+        u64 mask = (u64(1) << rest) - 1;
+        total += popcount(b.words[full] & mask);
+    }
+    return total;
+}
+
+// --- set algebra --------------------------------------------------------------
+//
+// Each returns whether the receiver CHANGED, which is what a dataflow fixpoint
+// tests to decide whether to iterate again; computing it separately would cost a
+// second pass over the words.
+//
+// SAME-WIDTH ONLY, which is this type's version of the growing set's shared-bias
+// rule. That one rejects mismatched biases because the same index would sit at
+// different offsets; here two different N are two different types, so the
+// restriction is stated by the signature and needs no runtime check. Combining
+// widths would need a rule for what happens to the bits the narrower side cannot
+// hold, and a caller almost certainly did not mean to discard them.
+
+export function<size_t N> union_with(bitset<N>* a, const bitset<N>* b) -> bool {
+    bool changed = false;
+    for 0..len(a.words) : i {
+        bitset<N>::word old = a.words[i];
+        bitset<N>::word nw = old | b.words[i];
+        if (nw != old) { *(begin(a.words) +@ i) = nw; changed = true; }
+    }
+    return changed;
+}
+
+export function<size_t N> intersect_with(bitset<N>* a, const bitset<N>* b) -> bool {
+    bool changed = false;
+    for 0..len(a.words) : i {
+        bitset<N>::word old = a.words[i];
+        bitset<N>::word nw = old & b.words[i];
+        if (nw != old) { *(begin(a.words) +@ i) = nw; changed = true; }
+    }
+    return changed;
+}
+
+export function<size_t N> subtract(bitset<N>* a, const bitset<N>* b) -> bool {
+    bool changed = false;
+    for 0..len(a.words) : i {
+        bitset<N>::word old = a.words[i];
+        bitset<N>::word nw = old & (~b.words[i]);
+        if (nw != old) { *(begin(a.words) +@ i) = nw; changed = true; }
+    }
+    return changed;
+}
+
+export function<size_t N> intersects(const bitset<N>* a, const bitset<N>* b) -> bool {
+    for 0..len(a.words) : i {
+        if ((a.words[i] & b.words[i]) != bitset<N>::word(0)) { return true; }
+    }
+    return false;
+}
+
+// --- equality -----------------------------------------------------------------
+
+export function<size_t N> bitset_equal(const bitset<N>* a, const bitset<N>* b) -> bool {
+    for 0..len(a.words) : i {
+        if (a.words[i] != b.words[i]) { return false; }
+    }
+    return true;
+}
+
+export operator<size_t N> == (const bitset<N>* a, const bitset<N>* b) -> bool {
+    return bitset_equal(a, b);
+}
+
+export operator<size_t N> != (const bitset<N>* a, const bitset<N>* b) -> bool {
+    return !bitset_equal(a, b);
+}

@@ -1,0 +1,8 @@
+import string;
+function main() -> int {
+    int isum = 0; double ds = 0.0;
+    int i = 0;
+    while (i < 8) { isum = isum + i; ds = ds + double(i) * 1.5; ++i; }
+    int dr = int(ds);
+    print(`r={isum} {dr}`); return 0;
+}

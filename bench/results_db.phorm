@@ -1,0 +1,654 @@
+// =============================================================================
+// results_db.phorm -- record bench runs into SQLite, with the context that
+// makes a number comparable to another number.
+//
+// WHY. Ad-hoc text tables cannot answer "what is our current standing?", and a
+// run alone cannot answer "is this run any good?", because it reports only the
+// CoV WITHIN itself: a run whose every row is a thermal outlier still reports
+// tight per-round spread. Stored with its context, a run can be compared with
+// the others.
+//
+// WHAT IS STORED, and what deliberately is not.
+//
+// RAW per-round values, not the trimmed mean. The trimmed mean is the thing
+// that HIDES an outlier round, so storing only it discards the evidence that
+// says whether to believe the run. Mean and CoV are one SQL expression away.
+//
+// Flags as OVERRIDES ONLY, against defaults captured ONCE PER SHA. The
+// effective state is `defaults(sha) + overrides`, so storing every flag per
+// run duplicates what the SHA already determines. What makes this work rather
+// than merely save space is that DEFAULTS MOVE: when a default flips between
+// two commits, two runs with NO overrides at all straddle that flip and are
+// not comparable. Recording the defaults per SHA
+// makes that visible as a diff of `flag_default` between two SHAs, instead of
+// two runs that both truthfully say "no flags set".
+//
+// An override is DERIVED, not declared: `--list-flags-hidden` prints the
+// effective value and the default side by side, so anything where they differ
+// was set by the caller. Nothing has to remember to tell us.
+//
+// Each override also carries its CACHE CLASS, so a query can tell a
+// `RuntimeOnly` knob from one that changed the emitted code: `modules-path` is
+// RuntimeOnly and is set by essentially every invocation, so without the class
+// EVERY run looks like it has an override and "are these two runs the same
+// configuration?" is unanswerable. Compare on the `ModuleOutput` /
+// `ForcesRecompile` subset; treat RuntimeOnly as provenance.
+//
+// THE DIRTY FLAG IS LOAD-BEARING. `defaults(sha)` only reconstructs from a
+// clean tree. A run taken with an edited `phorm_flags.cpp` has defaults that
+// belong to no commit, so `dirty=1` marks the run un-reconstructable rather
+// than silently wrong -- and defaults are NOT written for a dirty tree, which
+// would poison that SHA's row for every clean run that shares it.
+// =============================================================================
+import sqlite;
+import string;
+import array;
+import umap;
+import process;
+import pipeline;
+
+// Below this a C++ reference was optimised away rather than run (nested_ct:
+// clang ~0.018us against phorm's ~46ms). Dividing by it is not a ratio, it is
+// noise amplified a millionfold -- it read as a +6.6% "regression" between two
+// runs of the SAME binary. Exported, and used by the kernel_vs_best view, so
+// readers of the database never disagree about what a reference is.
+export const double kRefFloorUs = 1.0;
+
+// One run's context. Everything here is a property of the RUN, not of any
+// individual measurement, and every field is something that has at some point
+// been the reason two numbers were not comparable.
+export struct RunMeta {
+    string tool;          // which driver produced it: "native", "ab", ...
+    string sha;           // HEAD at the time of the run
+    bool   dirty;         // uncommitted changes -> defaults(sha) does NOT hold
+    string branch;
+    string machine;       // results are not portable across machines
+    int    rounds;
+    int    opt_level;
+    bool   jit;
+    bool   clock_pinned;  // turbo capped; an unpinned run is not comparable
+    string notes;
+};
+
+function _sql_text(string s) -> string {
+    // Single quotes are the only escape SQLite needs inside a text literal.
+    // Used ONLY for the small fixed metadata below; every value that could
+    // carry surprising bytes goes through bind_text instead.
+    return replace_all(s, "'", "''");
+}
+
+// Capture one command's stdout. The bench pipeline already owns process
+// spawning + draining (run_pinned_ex), including the both-streams drain that a
+// hand-rolled version deadlocks on, so this is a thin adapter rather than a
+// second spawner.
+function _capture(string[] argv) -> string {
+    // RunOpts() already defaults to capturing stdout+stderr; no cwd override,
+    // so git resolves the repo from the driver's own working directory.
+    RunOpts o = RunOpts();
+    RunOutcome r = run_pinned_ex(argv, o);
+    if (!r.started) { return ""; }
+    return r.out;
+}
+
+function _first_line(string s) -> string {
+    size_t nl = find(s, '\n');
+    string one = (nl == NPOS) ? s : substr(s, 0, nl);
+    return trim(one);
+}
+
+// git HEAD / branch / dirtiness. A failure leaves the fields empty rather than
+// inventing a SHA: an unknown provenance must read as unknown, because the
+// whole point of the column is to make results reconstructable.
+export function git_meta() -> RunMeta {
+    RunMeta m;
+    string[] sha_argv;
+    push(sha_argv, string("git"));
+    push(sha_argv, string("rev-parse"));
+    push(sha_argv, string("HEAD"));
+    m.sha = _first_line(_capture(sha_argv));
+
+    string[] br_argv;
+    push(br_argv, string("git"));
+    push(br_argv, string("rev-parse"));
+    push(br_argv, string("--abbrev-ref"));
+    push(br_argv, string("HEAD"));
+    m.branch = _first_line(_capture(br_argv));
+
+    // TRACKED changes only (-uno). The question this answers is narrow: does
+    // the built binary correspond to `sha`, so that defaults(sha) reconstructs?
+    // A modified tracked file breaks that; an UNTRACKED file does not, because
+    // nothing compiles it. Plain --porcelain lists untracked paths too, so with
+    // any scratch file in the tree it reports dirty on every single run and
+    // defaults would never be recorded at all.
+    //
+    // The SAME argument, one step further: a tracked file nothing COMPILES also
+    // cannot break defaults(sha), and documentation is edited often, so without
+    // this a prose edit would make every run report dirty and suppress the
+    // defaults that make a run reconstructable. The pathspec below drops exactly
+    // the inert paths, `*.md` anywhere: none of it reaches the binary or the
+    // measured Phorm code.
+    //
+    // An EXCLUDE list, deliberately, not an include-list of code extensions: a
+    // file type nobody thought of must default to COUNTING as dirty. An include
+    // list would silently treat a new kind of source as inert.
+    //
+    // Letting git's pathspec do the filtering, rather than parsing the porcelain
+    // output here, is what keeps renames (`R old -> new`) and quoted paths with
+    // spaces correct for free.
+    string[] st_argv;
+    push(st_argv, string("git"));
+    push(st_argv, string("status"));
+    push(st_argv, string("--porcelain"));
+    push(st_argv, string("-uno"));
+    push(st_argv, string("--"));
+    push(st_argv, string("."));
+    push(st_argv, string(":(exclude)*.md"));
+    m.dirty = !empty(trim(_capture(st_argv)));
+    return m;
+}
+
+// Schema, created on the caller's OWN Db (IF NOT EXISTS), so there is no
+// migration step and no init tool to forget to run.
+//
+// TAKES A POINTER, and that is not a style choice. `Db`'s copy constructor
+// opens a SEPARATE connection (a handle cannot be shared between owners), and
+// for `:memory:` the copy is a fresh EMPTY database. So a convenience wrapper
+// that opened a Db, created the schema and RETURNED it by value would build the
+// tables on a connection that is then discarded, handing back an empty one --
+// "no such table: run" on the first insert. Create the schema on the connection
+// the caller holds:
+//
+//     Db db = open(path)!;
+//     ensure_schema(&db)!;
+//
+// `result` holds RAW rounds: (run, kernel, column, round) -> microseconds. The
+// column is the compiler or config name ("phorm" / "gcc" / "on" / "off"), so
+// one shape serves the four-compiler table and a two-column flag A/B alike.
+export function ensure_schema(Db* db) -> SqliteResult<int> {
+    // No `PRAGMA foreign_keys` here: the sqlite module turns it on for every
+    // connection it opens, INCLUDING the one its copy constructor makes. Setting
+    // it again would imply this schema is responsible for enforcement, and the
+    // next schema would then have to remember too -- which is exactly how the
+    // pragma gets missed.
+    //
+    // The commit is a real entity, not a string repeated on every row: defaults
+    // are captured once per SHA (flag_default), and many runs share one commit,
+    // so `run.sha` is not unique and cannot itself be a foreign-key target.
+    // Without this table `flag_default.sha` would reference nothing.
+    db.exec("CREATE TABLE IF NOT EXISTS commit_info("
+            "sha TEXT PRIMARY KEY, first_seen TEXT)")!;
+    // `dirty` and `branch` stay on the RUN, not on the commit: the same commit
+    // can be run both clean and dirty, and is reachable from several branches.
+    db.exec("CREATE TABLE IF NOT EXISTS run("
+            "id INTEGER PRIMARY KEY, ts TEXT, tool TEXT, sha TEXT, dirty INTEGER,"
+            "branch TEXT, machine TEXT, rounds INTEGER, opt_level INTEGER,"
+            "jit INTEGER, clock_pinned INTEGER, notes TEXT,"
+            "FOREIGN KEY(sha) REFERENCES commit_info(sha))")!;
+    // CASCADE on every child of `run`: discarding a run that was taken on a hot
+    // machine is then one DELETE, not four that must not be forgotten -- and a
+    // half-deleted run is worse than a kept one, because its rows still answer
+    // queries while its context no longer exists.
+    db.exec("CREATE TABLE IF NOT EXISTS result("
+            "run_id INTEGER, kernel TEXT, col TEXT, round INTEGER, us REAL,"
+            "FOREIGN KEY(run_id) REFERENCES run(id) ON DELETE CASCADE)")!;
+    db.exec("CREATE TABLE IF NOT EXISTS flag_default("
+            "sha TEXT, name TEXT, value TEXT, cache_impact TEXT,"
+            "PRIMARY KEY(sha, name),"
+            "FOREIGN KEY(sha) REFERENCES commit_info(sha))")!;
+    db.exec("CREATE TABLE IF NOT EXISTS run_flag_override("
+            "run_id INTEGER, name TEXT, value TEXT, cache_impact TEXT,"
+            "FOREIGN KEY(run_id) REFERENCES run(id) ON DELETE CASCADE)")!;
+    // Per-COLUMN overrides: what an A/B actually varied.
+    //
+    // `run_flag_override` records the flags the DRIVER process saw, which for an
+    // A/B is the wrong process -- the thing under test is set on each CHILD, per
+    // column. Without this table the subject of every A/B would survive only as
+    // prose in run.notes, so "show me every run that compared tre-rotate" would
+    // be a LIKE against free text instead of a join.
+    db.exec("CREATE TABLE IF NOT EXISTS run_column_override("
+            "run_id INTEGER, col TEXT, name TEXT, value TEXT,"
+            "FOREIGN KEY(run_id) REFERENCES run(id) ON DELETE CASCADE)")!;
+    // A cell that is real but not comparable with its row (pipeline.phorm's
+    // incomparable cells): reason "vectorized" or "undef-overflow".
+    db.exec("CREATE TABLE IF NOT EXISTS cell_note("
+            "run_id INTEGER, kernel TEXT, col TEXT, reason TEXT,"
+            "FOREIGN KEY(run_id) REFERENCES run(id) ON DELETE CASCADE)")!;
+
+    // The cpp_std TWIN corpus, which `result` cannot hold without string-encoding: a row
+    // there is keyed by (kernel, col), and a twin measurement has a LEVEL axis too -- the
+    // same workload is measured at -O0 and -O2 and the two are not comparable, since `-O2`
+    // names a shared flag rather than a shared amount of optimization. Encoding the level
+    // into `kernel` would also put two corpora in one namespace.
+    //
+    // `module` is the container under test (oset, bitset, ...), `workload` the row within it
+    // (walk, walk_cond, lookup, lifecycle, ...), `col` the compiler (phorm/gcc/clang). Same
+    // run/commit_info/flag machinery as `result`: a twin run is an ordinary `run` row with
+    // tool='cpp_std', so the dirty flag, clock-pin state, machine and recorded defaults all
+    // come for free and mean exactly what they mean for a kernels run.
+    db.exec("CREATE TABLE IF NOT EXISTS tu_result("
+            "run_id INTEGER, module TEXT, workload TEXT, level TEXT, col TEXT,"
+            "round INTEGER, us REAL,"
+            "FOREIGN KEY(run_id) REFERENCES run(id) ON DELETE CASCADE)")!;
+
+    db.exec("CREATE INDEX IF NOT EXISTS result_kernel ON result(kernel, col)")!;
+    // SQLite does NOT index a foreign key for you, and every interesting query
+    // starts by joining a run to its rows. Without these the joins scan.
+    db.exec("CREATE INDEX IF NOT EXISTS result_run ON result(run_id)")!;
+    db.exec("CREATE INDEX IF NOT EXISTS tu_result_run ON tu_result(run_id)")!;
+    db.exec("CREATE INDEX IF NOT EXISTS tu_result_key"
+            " ON tu_result(module, workload, level, col)")!;
+    db.exec("CREATE INDEX IF NOT EXISTS rfo_run ON run_flag_override(run_id)")!;
+    db.exec("CREATE INDEX IF NOT EXISTS rco_run ON run_column_override(run_id)")!;
+    db.exec("CREATE INDEX IF NOT EXISTS run_sha ON run(sha)")!;
+
+    // VIEWS, dropped and recreated so an existing database picks up a changed
+    // definition (IF NOT EXISTS would keep the old body forever).
+    //
+    // `cell_stat`: one cell per (run, kernel, column) -- pipeline.phorm's
+    // trimmed_mean in SQL: with 3+ rounds drop ONE low and ONE high and average
+    // the rest, else the plain mean. The same number the bench table prints.
+    db.exec("DROP VIEW IF EXISTS regex_vs_native")!;
+    db.exec("DROP VIEW IF EXISTS kernel_vs_best")!;
+    db.exec("DROP VIEW IF EXISTS cell_stat")!;
+    db.exec("CREATE VIEW cell_stat AS"
+            " SELECT run_id, kernel, col, COUNT(*) AS rounds,"
+            " CASE WHEN COUNT(*) >= 3 THEN (SUM(us) - MIN(us) - MAX(us)) / (COUNT(*) - 2)"
+            " ELSE AVG(us) END AS us"
+            " FROM result GROUP BY run_id, kernel, col")!;
+    // `kernel_vs_best`: phorm against the FASTEST comparable reference in the same
+    // run -- a reference is any column not named
+    // phorm*, minus the cells cell_note marks incomparable (vectorized,
+    // undef-overflow) and any under kRefFloorUs (optimised away). ratio > 1 means
+    // phorm is slower. Ranked: `SELECT * FROM kernel_vs_best WHERE run_id = N
+    // ORDER BY ratio DESC`. A kernel with no comparable reference has no row.
+    db.exec(`CREATE VIEW kernel_vs_best AS`
+            + ` WITH ref AS (SELECT s.run_id, s.kernel, s.col, s.us,`
+            + ` ROW_NUMBER() OVER (PARTITION BY s.run_id, s.kernel ORDER BY s.us) AS rk`
+            + ` FROM cell_stat s WHERE s.col NOT LIKE 'phorm%' AND s.us >= {kRefFloorUs}`
+            + ` AND NOT EXISTS (SELECT 1 FROM cell_note n WHERE n.run_id = s.run_id`
+            + ` AND n.kernel = s.kernel AND n.col = s.col))`
+            + ` SELECT p.run_id, p.kernel, p.us AS phorm_us, r.col AS best_col,`
+            + ` r.us AS best_us, p.us / r.us AS ratio`
+            + ` FROM cell_stat p JOIN ref r ON r.run_id = p.run_id AND r.kernel = p.kernel`
+            + ` AND r.rk = 1 WHERE p.col = 'phorm'`)!;
+    // `regex_vs_native`: bench/regex/regex_bench_driver.phorm records each
+    // `<pattern>.<corpus>` cell as a kernel with one column per engine; this is its
+    // headline, the #asm-free `regex` over the hand-written `regex_native`.
+    // ratio > 1 means regex is slower. Ranked:
+    // `SELECT * FROM regex_vs_native WHERE run_id = N ORDER BY ratio DESC`.
+    db.exec(`CREATE VIEW regex_vs_native AS`
+            + ` SELECT r.run_id, r.kernel, n.us AS native_us, r.us AS regex_us,`
+            + ` r.us / n.us AS ratio`
+            + ` FROM cell_stat r JOIN cell_stat n ON n.run_id = r.run_id`
+            + ` AND n.kernel = r.kernel AND n.col = 'native' WHERE r.col = 'regex'`)!;
+    return SqliteResult<int>::ok(0);
+}
+
+function _last_rowid(Db* db) -> SqliteResult<int> {
+    // The module binds no last_insert_rowid; SQL reaches the same function.
+    Stmt q = db.query("SELECT last_insert_rowid()")!;
+    int id = 0;
+    if (next(&q)!) { id = get_int(&q, 0); }
+    finalize(&q);
+    return SqliteResult<int>::ok(id);
+}
+
+// Parse one `--list-flags-hidden` line into (name, value, default, cache class).
+// Shape:
+//   `  --flag tre-rotate (PHORM_TRE_ROTATE)  = false  [default false]  [ModuleOutput]  <desc>`
+// Anchored on the fixed markers and scanned strictly left to right, so a
+// description containing "= ", "[default" or a bracketed word cannot be mistaken
+// for a field: the value is the first `= ` AFTER the closing paren of the env
+// name, and the cache class is the first `[...]` AFTER the default's `]`.
+function _parse_flag_line(string line, string* name, string* val, string* dflt,
+                          string* impact) -> bool {
+    size_t f = find(line, "--flag ");
+    if (f == NPOS) { return false; }
+    size_t ns = f + 7;
+    size_t ne = find(line, " (", ns);
+    if (ne == NPOS) { return false; }
+    size_t rp = find(line, ")", ne);
+    if (rp == NPOS) { return false; }
+    size_t eq = find(line, "= ", rp);
+    if (eq == NPOS) { return false; }
+    size_t dd = find(line, "[default ", eq);
+    if (dd == NPOS) { return false; }
+    size_t de = find(line, "]", dd);
+    if (de == NPOS) { return false; }
+
+    // The cache class is optional so an older binary's listing still parses:
+    // absent, it reads as empty rather than failing the whole line.
+    size_t ti = find(line, "[", de);
+    size_t te = (ti == NPOS) ? NPOS : find(line, "]", ti);
+
+    *name = trim(substr(line, ns, ne - ns));
+    *val  = trim(substr(line, eq + 2, dd - (eq + 2)));
+    *dflt = trim(substr(line, dd + 9, de - (dd + 9)));
+    *impact = (te == NPOS) ? string("") : trim(substr(line, ti + 1, te - (ti + 1)));
+    return true;
+}
+
+// Record the flag state for one run: defaults once per SHA, overrides per run.
+//
+// `phorm_exe` must be the SAME binary the run measured -- reading defaults out
+// of a different build is how a recorded default silently stops describing the
+// code that produced the numbers.
+export function record_flags(Db* db, int run_id, RunMeta* m, string phorm_exe)
+        -> SqliteResult<int> {
+    string[] argv;
+    push(argv, phorm_exe);
+    push(argv, string("--list-flags-hidden"));
+    string text = _capture(argv);
+    if (empty(text)) { return SqliteResult<int>::ok(0); }
+
+    // Defaults are a property of the SOURCE, so they are written once per SHA
+    // and only from a clean tree (see the header). INSERT OR IGNORE makes the
+    // once-per-SHA rule a constraint rather than a convention.
+    bool write_defaults = !m.dirty && !empty(m.sha);
+    Stmt ins_def = db.prepare("INSERT OR IGNORE INTO flag_default(sha,name,value,cache_impact) "
+                              "VALUES(?,?,?,?)")!;
+    Stmt ins_ovr = db.prepare("INSERT INTO run_flag_override(run_id,name,value,cache_impact) "
+                              "VALUES(?,?,?,?)")!;
+
+    int overrides = 0;
+    string_view[] lines = split(text, '\n');
+    for lines : line_sv {
+        string line = line_sv;
+        string name;
+        string val;
+        string dflt;
+        string impact;
+        if (!_parse_flag_line(line, &name, &val, &dflt, &impact)) { continue; }
+
+        if (write_defaults) {
+            bind_text(&ins_def, 1, m.sha)!;
+            bind_text(&ins_def, 2, name)!;
+            bind_text(&ins_def, 3, dflt)!;
+            bind_text(&ins_def, 4, impact)!;
+            step(&ins_def)!;
+            reset(&ins_def);
+        }
+        // An override is DERIVED: effective != default means the caller set it.
+        if (val != dflt) {
+            bind_int(&ins_ovr, 1, run_id)!;
+            bind_text(&ins_ovr, 2, name)!;
+            bind_text(&ins_ovr, 3, val)!;
+            bind_text(&ins_ovr, 4, impact)!;
+            step(&ins_ovr)!;
+            reset(&ins_ovr);
+            ++overrides;
+        }
+    }
+    finalize(&ins_def);
+    finalize(&ins_ovr);
+    return SqliteResult<int>::ok(overrides);
+}
+
+// The whole recording act, for a driver that just finished a table.
+//
+// One call rather than five, because a driver that has to remember to open,
+// ensure the schema, insert the run, split the table AND capture the flags will
+// eventually forget the flags -- and a run without its flag state is the one
+// kind of row this database must never contain. Failure is reported and
+// swallowed: a bench that already produced its numbers must not exit non-zero
+// because a results file was unwritable.
+// `ov_*` are three PARALLEL arrays describing the per-column overrides -- the
+// A/B's actual subject -- as (column, flag env name, value) triples. Parallel
+// arrays rather than a struct because that is already how `ab.phorm`'s Config
+// stores them (env_keys / env_vals), so the caller forwards what it has instead
+// of translating. Pass empty arrays for a single-configuration run.
+// The cpp_std TWIN corpus, recorded into `tu_result`. Same everything else: the run row,
+// the flag capture, the column overrides and the dirty/clock-pin context are shared with
+// the kernels path, because a twin run needs them to mean the same thing for a comparison
+// across two runs to be worth anything. `which` selects only the ROW SHAPE.
+export function record_tu_table(string db_path, RunMeta* m, string phorm_exe,
+                                umap<string, double[]>* data,
+                                string[] ov_cols, string[] ov_keys,
+                                string[] ov_vals) -> bool {
+    return record_table_as(db_path, m, phorm_exe, data, ov_cols, ov_keys, ov_vals, true);
+}
+
+export function record_table(string db_path, RunMeta* m, string phorm_exe,
+                             umap<string, double[]>* data,
+                             string[] ov_cols, string[] ov_keys,
+                             string[] ov_vals) -> bool {
+    return record_table_as(db_path, m, phorm_exe, data, ov_cols, ov_keys, ov_vals, false);
+}
+
+// A kernel is BEHIND when phorm is slower than the best comparable reference by
+// more than this (kernel_vs_best.ratio).
+export const double kBehindRatio = 1.05;
+
+// The kernels of run `run_id` behind the best reference by more than
+// kBehindRatio, worst first, straight from the kernel_vs_best view -- the gap
+// list a full native run exists to produce, printed where the run is recorded.
+// Prints nothing for a run with no phorm column (an A/B).
+export function report_behind(Db* db, int run_id) -> SqliteResult<int> {
+    Stmt st = query(db, `SELECT kernel, ratio, phorm_us, best_col, best_us FROM kernel_vs_best`
+                        + ` WHERE run_id = {run_id} AND ratio > {kBehindRatio}`
+                        + ` ORDER BY ratio DESC`)!;
+    int n = 0;
+    while (next(&st)!) {
+        if (n == 0) {
+            print(`[results_db] behind the best reference by more than {(kBehindRatio - 1.0) * 100.0}%`
+                  + ` (kernel_vs_best, run {run_id}), worst first:`);
+            print("  kernel                       ratio       phorm us    best reference us");
+        }
+        ++n;
+        string k = get_text(&st, 0);
+        string ratio = to_string(get_double(&st, 1));
+        string pus = to_string(get_double(&st, 2));
+        print(`  {k}{repeat(" ", len(k) < 28 ? 28 - len(k) : 1)}{ratio}`
+              + `{repeat(" ", len(ratio) < 12 ? 12 - len(ratio) : 1)}{pus}`
+              + `{repeat(" ", len(pus) < 12 ? 12 - len(pus) : 1)}{get_text(&st, 3)} {get_double(&st, 4)}`);
+    }
+    finalize(&st);
+    return SqliteResult<int>::ok(n);
+}
+
+// One orchestration for both tables -- open, schema, run row, ROWS, flags, column
+// overrides, report -- because everything except the row insert is identical and a second
+// copy is one edit away from the two drifting on which context they record.
+function record_table_as(string db_path, RunMeta* m, string phorm_exe,
+                         umap<string, double[]>* data,
+                         string[] ov_cols, string[] ov_keys,
+                         string[] ov_vals, bool twin) -> bool {
+    SqliteResult<Db> od = open(db_path);
+    if (od.tag == SqliteResult<Db>::error) {
+        print(`[results_db] open failed: {od.error}`);
+        return false;
+    }
+    Db db = od.ok;
+
+    SqliteResult<int> sc = ensure_schema(&db);
+    if (sc.tag == SqliteResult<int>::error) {
+        print(`[results_db] schema failed: {sc.error}`);
+        return false;
+    }
+    SqliteResult<int> ri = record_run(&db, m);
+    if (ri.tag == SqliteResult<int>::error) {
+        print(`[results_db] run insert failed: {ri.error}`);
+        return false;
+    }
+    int run_id = ri.ok;
+
+    SqliteResult<int> rr = twin ? record_tu_tagged(&db, run_id, data)
+                                : record_tagged(&db, run_id, data);
+    if (rr.tag == SqliteResult<int>::error) {
+        print(`[results_db] results insert failed: {rr.error}`);
+        return false;
+    }
+    SqliteResult<int> rf = record_flags(&db, run_id, m, phorm_exe);
+    if (rf.tag == SqliteResult<int>::error) {
+        print(`[results_db] flag capture failed: {rf.error}`);
+        return false;
+    }
+    SqliteResult<int> rc = record_column_overrides(&db, run_id, ov_cols, ov_keys, ov_vals);
+    if (rc.tag == SqliteResult<int>::error) {
+        print(`[results_db] column overrides failed: {rc.error}`);
+        return false;
+    }
+    SqliteResult<int> rn = record_cell_notes(&db, run_id);
+    if (rn.tag == SqliteResult<int>::error) {
+        print(`[results_db] cell notes failed: {rn.error}`);
+        return false;
+    }
+    string dirty_note = m.dirty ? string(" (DIRTY: defaults not recorded)") : string("");
+    print(`[results_db] run {run_id} -> {db_path}: {rr.ok} rows, {rf.ok} override(s){dirty_note}`);
+    // After the cell notes: the view excludes the cells they mark.
+    if (!twin) {
+        SqliteResult<int> rb = report_behind(&db, run_id);
+        if (rb.tag == SqliteResult<int>::error) {
+            print(`[results_db] behind report failed: {rb.error}`);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Store the per-column overrides an A/B varied. See run_column_override.
+export function record_column_overrides(Db* db, int run_id, string[] cols,
+                                        string[] keys, string[] vals) -> SqliteResult<int> {
+    if (empty(cols)) { return SqliteResult<int>::ok(0); }
+    Stmt s = db.prepare("INSERT INTO run_column_override(run_id,col,name,value) "
+                        "VALUES(?,?,?,?)")!;
+    int n = 0;
+    for 0..int(len(cols)) : i {
+        bind_int(&s, 1, run_id)!;
+        bind_text(&s, 2, cols[i])!;
+        bind_text(&s, 3, keys[i])!;
+        bind_text(&s, 4, vals[i])!;
+        step(&s)!;
+        reset(&s);
+        ++n;
+    }
+    finalize(&s);
+    return SqliteResult<int>::ok(n);
+}
+
+// The run's incomparable cells (pipeline.phorm's `tag#cfg` -> reason): without them a
+// query shows a vectorized or overflow-exploiting number as an ordinary one (a
+// vectorized msvc column can read as a 1.97x gap).
+export function record_cell_notes(Db* db, int run_id) -> SqliteResult<int> {
+    umap<string, string>* cells = incomparable_cells();
+    if (empty(cells)) { return SqliteResult<int>::ok(0); }
+    Stmt s = db.prepare("INSERT INTO cell_note(run_id,kernel,col,reason) VALUES(?,?,?,?)")!;
+    int n = 0;
+    for cells : cell, why {
+        size_t hash = find(cell, '#');
+        bind_int(&s, 1, run_id)!;
+        bind_text(&s, 2, substr(cell, 0, hash))!;
+        bind_text(&s, 3, substr(cell, hash + 1, len(cell) - hash - 1))!;
+        bind_text(&s, 4, why)!;
+        step(&s)!;
+        reset(&s);
+        ++n;
+    }
+    finalize(&s);
+    return SqliteResult<int>::ok(n);
+}
+
+// Insert the run row and return its id.
+export function record_run(Db* db, RunMeta* m) -> SqliteResult<int> {
+    // The commit row must exist first: `run.sha` references it, and with the
+    // foreign_keys pragma on, inserting the run before its parent FAILS rather
+    // than silently creating an orphan. Which is the point of declaring it.
+    Stmt c = db.prepare("INSERT OR IGNORE INTO commit_info(sha, first_seen) "
+                        "VALUES(?, datetime('now'))")!;
+    bind_text(&c, 1, m.sha)!;
+    step(&c)!;
+    finalize(&c);
+
+    Stmt s = db.prepare("INSERT INTO run(ts,tool,sha,dirty,branch,machine,rounds,"
+                        "opt_level,jit,clock_pinned,notes) "
+                        "VALUES(datetime('now'),?,?,?,?,?,?,?,?,?,?)")!;
+    bind_text(&s, 1, m.tool)!;
+    bind_text(&s, 2, m.sha)!;
+    bind_int(&s, 3, m.dirty ? 1 : 0)!;
+    bind_text(&s, 4, m.branch)!;
+    bind_text(&s, 5, m.machine)!;
+    bind_int(&s, 6, m.rounds)!;
+    bind_int(&s, 7, m.opt_level)!;
+    bind_int(&s, 8, m.jit ? 1 : 0)!;
+    bind_int(&s, 9, m.clock_pinned ? 1 : 0)!;
+    bind_text(&s, 10, m.notes)!;
+    step(&s)!;
+    finalize(&s);
+    return _last_rowid(db);
+}
+
+// Store the per-round values for a whole table.
+//
+// Takes the SAME `umap<string, double[]>` the drivers already build for
+// render_table, so recording is a sibling of rendering rather than a second data
+// path that can drift from it. `pipeline::record_round` keys that map
+// `"<tag>#<config>"` -- one map holds every column -- so the key is split here
+// rather than asking callers to rebuild it per column.
+//
+// WHAT A STORED VALUE IS: the MINIMUM within that round, not a single sample.
+// The harness is two-level (min within a round to kill scheduling noise, then a
+// trimmed mean across rounds), and this stores level one. It is the finest
+// granularity the drivers keep, and it is what makes an outlier ROUND visible
+// afterwards -- which the trimmed mean is specifically designed to hide.
+//
+// Split on the LAST '#': a config label is a bare word, while a tag may carry a
+// `<target>/<kernel>` prefix in multi-target mode.
+export function record_tagged(Db* db, int run_id,
+                              umap<string, double[]>* data) -> SqliteResult<int> {
+    Stmt s = db.prepare("INSERT INTO result(run_id,kernel,col,round,us) VALUES(?,?,?,?,?)")!;
+    int rows = 0;
+    for *data : key, vals {
+        size_t hash_at = rfind(key, '#');
+        string kernel = (hash_at == NPOS) ? key : substr(key, 0, hash_at);
+        string col    = (hash_at == NPOS) ? string("") : substr(key, hash_at + 1);
+        for 0..len(vals) : r {
+            bind_int(&s, 1, run_id)!;
+            bind_text(&s, 2, kernel)!;
+            bind_text(&s, 3, col)!;
+            bind_int(&s, 4, int(r))!;
+            bind_double(&s, 5, vals[r])!;
+            step(&s)!;
+            reset(&s);
+            ++rows;
+        }
+    }
+    finalize(&s);
+    return SqliteResult<int>::ok(rows);
+}
+
+// The cpp_std twin corpus, into `tu_result`. Keyed `module/workload/level#col` -- one more
+// axis than record_tagged's `kernel#col`, which is exactly why the rows need their own
+// table. A key missing any separator is recorded with empty components rather than
+// dropped: a row that silently vanishes from a results database is worse than one that
+// shows up unlabelled and can be found.
+export function record_tu_tagged(Db* db, int run_id,
+                                 umap<string, double[]>* data) -> SqliteResult<int> {
+    Stmt s = db.prepare("INSERT INTO tu_result"
+                        "(run_id,module,workload,level,col,round,us)"
+                        " VALUES(?,?,?,?,?,?,?)")!;
+    int rows = 0;
+    for *data : key, vals {
+        size_t hash_at = rfind(key, '#');
+        string path = (hash_at == NPOS) ? key : substr(key, 0, hash_at);
+        string col  = (hash_at == NPOS) ? string("") : substr(key, hash_at + 1);
+        // split yields string_view[], never string[].
+        string_view[] parts = split(path, '/');
+        string mod  = len(parts) > 0 ? string(parts[0]) : string("");
+        string work = len(parts) > 1 ? string(parts[1]) : string("");
+        string lvl  = len(parts) > 2 ? string(parts[2]) : string("");
+        for 0..len(vals) : r {
+            bind_int(&s, 1, run_id)!;
+            bind_text(&s, 2, mod)!;
+            bind_text(&s, 3, work)!;
+            bind_text(&s, 4, lvl)!;
+            bind_text(&s, 5, col)!;
+            bind_int(&s, 6, int(r))!;
+            bind_double(&s, 7, vals[r])!;
+            step(&s)!;
+            reset(&s);
+            ++rows;
+        }
+    }
+    finalize(&s);
+    return SqliteResult<int>::ok(rows);
+}

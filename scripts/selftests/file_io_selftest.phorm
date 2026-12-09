@@ -1,0 +1,118 @@
+// Self-test: file I/O -- file_exists / file_open / file_close / file_read /
+// file_write / file_size / file_read_all, byte + string variants, and runtime
+// error-tag propagation (File::error / FileRW::error).
+//
+// The test creates its own files (file_open "w" + write), verifies, and removes
+// them via fs.remove.
+
+import array;
+import string;
+import fs;
+import testkit;
+
+function fio_write_file(string path, string content) -> bool {
+    File f = file_open(path, "w");
+    if (f.tag != File::handle) { return false; }
+    file_write(f, content);
+    file_close(f);
+    return true;
+}
+function fio_clean(string path) -> void { must(remove_all(path)); }
+
+function t_exists() -> int {
+    int f = 0;
+    string p = "fiotmp_exists.txt";
+    fio_write_file(p, "test");
+    f += eq_b("file_exists true for existing", file_exists(p), true);
+    fio_clean(p);
+    f += eq_b("file_exists false for missing", file_exists("fiotmp_no_such_12345.txt"), false);
+    return f;
+}
+
+function t_open_close() -> int {
+    int f = 0;
+    string p = "fiotmp_open.txt";
+    fio_write_file(p, "content");
+    { File h = file_open(p, "r"); f += eq_b("open valid -> handle", h.tag == File::handle, true); if (h.tag == File::handle) { file_close(h); } }
+    fio_clean(p);
+    { File h = file_open("fiotmp_no_such_12345.txt", "r"); f += eq_b("open missing -> error", h.tag == File::error, true); }
+    { string pw = "fiotmp_create.txt"; fio_clean(pw);
+      File h = file_open(pw, "w"); f += eq_b("open w -> handle", h.tag == File::handle, true);
+      if (h.tag == File::handle) { file_close(h); } f += eq_b("open w created file", file_exists(pw), true); fio_clean(pw); }
+    return f;
+}
+
+function t_write_read() -> int {
+    int f = 0;
+    string p = "fiotmp_wr.txt";
+    fio_clean(p);
+    { File h = file_open(p, "w"); int n = -1;
+      if (h.tag == File::handle) { char[] data = ['H', 'e', 'l', 'l', 'o']; FileRW w = file_write(h, &data[0], 5);
+        if (w.tag == FileRW::bytes) { n = w.bytes; } file_close(h); }
+      f += eq_i("file_write bytes count", n, 5); }
+    { File h = file_open(p, "r"); int n = -1; char first = ' ';
+      if (h.tag == File::handle) { char[] buf; resize(buf, 10); FileRW r = file_read(h, &buf[0], 5);
+        if (r.tag == FileRW::bytes) { n = r.bytes; first = buf[0]; } file_close(h); }
+      f += eq_i("file_read bytes count", n, 5); f += eq_b("file_read first byte", first == 'H', true); }
+    fio_clean(p);
+    { string pe = "fiotmp_eof.txt"; fio_write_file(pe, "Hi");
+      File h = file_open(pe, "r"); int b1 = -1; int b2 = -1;
+      if (h.tag == File::handle) { char[] buf; resize(buf, 10);
+        FileRW r1 = file_read(h, &buf[0], 10); if (r1.tag == FileRW::bytes) { b1 = r1.bytes; }
+        FileRW r2 = file_read(h, &buf[0], 10); if (r2.tag == FileRW::bytes) { b2 = r2.bytes; } file_close(h); }
+      f += eq_i("read then EOF (2 then 0)", b1 * 10 + b2, 20); fio_clean(pe); }
+    return f;
+}
+
+function t_size() -> int {
+    int f = 0;
+    string p = "fiotmp_size.txt";
+    fio_write_file(p, "1234567890");
+    { File h = file_open(p, "r"); int sz = -1; if (h.tag == File::handle) { sz = int(file_size(h)); file_close(h); }
+      f += eq_i("file_size", sz, 10); }
+    fio_clean(p);
+    { File h = file_open("fiotmp_no_such_12345.txt", "r"); f += eq_b("open missing -> error (size path)", h.tag == File::error, true); }
+    return f;
+}
+
+function t_error_prop() -> int {
+    int f = 0;
+    { File h = file_open("fiotmp_no_such_12345.txt", "r"); char[] buf; resize(buf, 10);
+      FileRW r = file_read(h, &buf[0], 10); f += eq_b("file_read propagates error", r.tag == FileRW::error, true); }
+    { File h = file_open("fiotmp_no_such_12345.txt", "r"); char[] buf; resize(buf, 5);
+      FileRW r = file_write(h, &buf[0], 5); f += eq_b("file_write propagates error", r.tag == FileRW::error, true); }
+    { File h = file_open("fiotmp_no_such_12345.txt", "r"); file_close(h); f += eq_i("file_close no-op on error file", 1, 1); }
+    return f;
+}
+
+function t_string_io() -> int {
+    int f = 0;
+    { string p = "fiotmp_sw.txt"; fio_clean(p);
+      File h = file_open(p, "w"); int n = -1;
+      if (h.tag == File::handle) { string c = "Hello, World!"; FileRW w = file_write(h, c); if (w.tag == FileRW::bytes) { n = w.bytes; } file_close(h); }
+      f += eq_i("file_write string byte count", n, 13); fio_clean(p); }
+    { string p = "fiotmp_sr.txt"; fio_write_file(p, "Test content");
+      File h = file_open(p, "r"); int L = -1; if (h.tag == File::handle) { string c = file_read_all(h); L = int(len(c)); file_close(h); }
+      f += eq_i("file_read_all length", L, 12); fio_clean(p); }
+    { string p = "fiotmp_srt.txt"; fio_clean(p);
+      File fw = file_open(p, "w"); string wc = "Phorm Language"; int match = 0;
+      if (fw.tag == File::handle) { file_write(fw, wc); file_close(fw);
+        File fr = file_open(p, "r"); if (fr.tag == File::handle) { string rc = file_read_all(fr); file_close(fr); if (len(rc) == len(wc)) { match = 1; } } }
+      f += eq_i("string write/read roundtrip length match", match, 1); fio_clean(p); }
+    { File h = file_open("fiotmp_no_such_12345.txt", "r"); string c = "test"; FileRW w = file_write(h, c);
+      f += eq_b("file_write string propagates error", w.tag == FileRW::error, true); }
+    { File h = file_open("fiotmp_no_such_12345.txt", "r"); string c = file_read_all(h);
+      f += eq_b("file_read_all on error file is empty", len(c) == 0, true); }
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_exists();
+    fails += t_open_close();
+    fails += t_write_read();
+    fails += t_size();
+    fails += t_error_prop();
+    fails += t_string_io();
+    return fails;
+}

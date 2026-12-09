@@ -1,0 +1,171 @@
+// Self-test: a ternary whose result is an OWNED by-pointer value (string),
+// in the position that has NO caller destination slot.
+//
+// `s = cond ? (a + b) : c;` is an ASSIGNMENT, not an initialization, so nothing
+// advertises a destination. A scalar merge, which moves ONE register, would
+// see each branch build its value in a temp INSIDE its own branch block; that
+// block does not dominate the merge, so drop elaboration reclaims the temp at
+// the end of the branch and the merge copies a freed string.
+//
+// The var-decl form (`string s = cond ? ... : ...;`) advertises a destination
+// slot. Both forms are asserted here, and both directions of the branch.
+import string;
+import array;
+import testkit;
+
+// size_t so the loop below can pass its range variable without a cast.
+function tail_of(size_t i) -> string { return `-tail-padded-well-past-inline-storage-{i}`; }
+
+// A ternary in RETURN position: that path advertises its own destination, so it
+// exercises a different arm than the assignment below.
+function pick_ret(bool c, string a, string b) -> string { return c ? (a + "-r") : b; }
+
+// Both arms owned, but the result is an EIGHT-byte owning handle rather than a
+// 16-byte string, so it comes back in a register instead of by address.
+function two_bytes(u8 first) -> u8[] { u8[] out; push(out, first); push(out, u8(2)); return out; }
+function pick_bytes(bool c) -> u8[] { u8[] out = c ? two_bytes(8) : two_bytes(9); return out; }
+
+// An arm a converting constructor builds as the other arm's type (a buffer literal beside an
+// array; a char* beside a string): refused as "incompatible types" before, while the arm alone
+// initialized the declaration (cacotopos' dag_pack, `c ? [qe] : tie_members(...)`).
+function counted(i64 n) -> i64[] { i64[] r; for 0..n : i { push(r, i + 10); } return r; }
+function ret_either(bool c, i64 x) -> i64[] { return c ? [x, x] : counted(3); }
+
+// Both arms MOVED (`c ? move(a) : move(b)`): the ternary is a reference to the chosen value, which
+// the receiver moves from, as it does from a plain `move(a)`. Its type is the arms' T&&, which owns
+// nothing; merged as an owning value, each arm was cloned and the clone dropped as a T&&
+// ("DROP of 'Array<i64>&&', which has no destructor": cacotopos' dev_throughput).
+function ret_moved(bool c, i64[]&& a, i64[]&& b) -> i64[] { return c ? move(a) : move(b); }
+
+function main() -> int {
+    int fails = 0;
+
+    string root = "c:/root";
+    string empty_s = "";
+    string want = "c:/root/bench/results.db";
+
+    // --- the bug: ASSIGNMENT, concat temp on the taken branch ---------------
+    string assigned = "";
+    if (empty(empty_s)) {
+        assigned = empty(empty_s) ? (root + "/bench/results.db") : empty_s;
+    }
+    fails += eq_s("assign ternary: concat branch taken", assigned, want);
+
+    // --- the other direction: the lvalue branch is taken --------------------
+    string other = "";
+    string lv = "kept-lvalue-padded-well-past-inline-storage";
+    other = empty(root) ? (root + "/unused") : lv;
+    fails += eq_s("assign ternary: lvalue branch taken", other, lv);
+
+    // The lvalue source must survive being merged out of (deep copy, not move).
+    fails += eq_s("assign ternary: lvalue source intact", lv,
+                  "kept-lvalue-padded-well-past-inline-storage");
+
+    // --- var-decl form (a destination slot exists) --------------------------
+    string declared = empty(empty_s) ? (root + "/bench/results.db") : empty_s;
+    fails += eq_s("decl ternary: concat branch taken", declared, want);
+
+    // --- both branches owned temps -----------------------------------------
+    string both = "";
+    both = empty(empty_s) ? (root + tail_of(1)) : (root + tail_of(2));
+    fails += eq_s("assign ternary: both branches owned", both,
+                  "c:/root-tail-padded-well-past-inline-storage-1");
+
+    // --- nested ternary in the taken branch ---------------------------------
+    string nested = "";
+    bool inner = false;
+    nested = empty(empty_s) ? (inner ? (root + tail_of(3)) : (root + tail_of(4)))
+                            : empty_s;
+    fails += eq_s("assign ternary: nested", nested,
+                  "c:/root-tail-padded-well-past-inline-storage-4");
+
+    // --- return position ----------------------------------------------------
+    fails += eq_s("return ternary: concat branch", pick_ret(true, root, lv), "c:/root-r");
+    fails += eq_s("return ternary: lvalue branch", pick_ret(false, root, lv), lv);
+
+    // --- the loop form still produces the right value ------------------------
+    // Retention is NOT asserted here: `s = a + f(i)` with no ternary retains
+    // allocations across iterations too, so the residual belongs to the
+    // assignment path, outside this file's subject.
+    bool loopOk = true;
+    for 0..32 : i {
+        string s = "";
+        s = empty(empty_s) ? (root + tail_of(i)) : empty_s;
+        if (empty(s)) { loopOk = false; }
+    }
+    fails += ok("loop ternary: every iteration non-empty", loopOk);
+
+    // --- an owning result that is NOT address-carried -----------------------
+    //
+    // Every case above returns `string`, 16 bytes, carried by address. An
+    // Array is an owning handle of EIGHT bytes: it needs cleanup, so it travels
+    // by address as an ARGUMENT, but it comes back in RAX. The shared-slot path
+    // hands back the slot's ADDRESS, and a consumer only reads the result as an
+    // address when the type is address-carried; at eight bytes it reads it as
+    // the VALUE, spills it, and points the copy ctor at THAT, so the ctor reads
+    // its capacity/size header off uninitialized stack (`phorm_alloc: absurd
+    // size` -- 0xCC poison read as a length). The string cases cannot catch it,
+    // so the size classes are tested separately.
+    fails += eq_z("8-byte owning handle: then branch", len(pick_bytes(true)), 2);
+    fails += eq_z("8-byte owning handle: else branch", len(pick_bytes(false)), 2);
+    fails += eq_i("8-byte owning handle: element survives", pick_bytes(true)[0], 8);
+
+    // --- the destination advertisement must not outlive its expression ------
+    //
+    // Two statements that are each correct alone. The ternary's result slot is
+    // private to the ternary; left advertised in `currentDestSlot_` after the
+    // expression, the next producer (`d2 = big(5)`) would build STRAIGHT INTO it,
+    // so that slot and `d2` would hold one buffer and scope exit would free it
+    // twice. Needs BOTH statements in one scope.
+    //
+    // The double free aborts the run; the values also pin that neither
+    // statement lost its own result to the other.
+    string live = "borrowed-source-padded-well-past-inline-storage";
+    string d1 = empty(root) ? (root + "-unused") : live;
+    string d2 = "";
+    if (empty(root)) { d2 = live; } else { d2 = root + tail_of(5); }
+    fails += eq_s("cross-statement dest slot: ternary result", d1, live);
+    fails += eq_s("cross-statement dest slot: following assignment", d2,
+                  "c:/root-tail-padded-well-past-inline-storage-5");
+    fails += eq_s("cross-statement dest slot: borrowed source intact", live,
+                  "borrowed-source-padded-well-past-inline-storage");
+
+    for [true, false] : c {
+        const i64 x = 7;
+        const i64[] a = *c ? [x] : counted(3);
+        fails += eq_i64("buffer literal arm beside an array: length", i64(len(a)), *c ? 1 : 3);
+        fails += eq_i64("buffer literal arm beside an array: first", a[0], *c ? 7 : 10);
+        i64[] b = *c ? counted(2) : [x, x, x];
+        fails += eq_i64("array arm beside a buffer literal arm: length", i64(len(b)), *c ? 2 : 3);
+        b = *c ? [x] : counted(4);
+        fails += eq_i64("assigned: length", i64(len(b)), *c ? 1 : 4);
+        const i64[] r = ret_either(*c, x);
+        fails += eq_i64("returned: length", i64(len(r)), *c ? 2 : 3);
+        const string s = *c ? "lit" : root;
+        fails += eq_s("char* arm beside a string", s, *c ? "lit" : "c:/root");
+        // Two buffer literals of two lengths: neither builds the other, each builds the type wanted.
+        const string[] names = *c ? ["bet", "raise", "check"] : ["fold"];
+        fails += eq_i64("buffer arms of two lengths, a type wanted: length", i64(len(names)), *c ? 3 : 1);
+        fails += eq_s("buffer arms of two lengths, a type wanted: first", names[0], *c ? "bet" : "fold");
+        const i64[] wide = *c ? [x] : [x, x, x, x];
+        fails += eq_i64("int buffer arms of two lengths", i64(len(wide)), *c ? 1 : 4);
+
+        i64[] ma = counted(2);
+        i64[] mb = counted(5);
+        i64[] assigned;
+        assigned = *c ? move(ma) : move(mb);
+        fails += eq_i64("moved arms, assigned: the chosen one's length", i64(len(assigned)), *c ? 2 : 5);
+        i64[] da = counted(3);
+        i64[] db = counted(6);
+        i64[] declared = *c ? move(da) : move(db);
+        fails += eq_i64("moved arms, declared: the chosen one's length", i64(len(declared)), *c ? 3 : 6);
+        fails += eq_i64("moved arms, declared: its last element", declared[len(declared) - 1], *c ? 12 : 15);
+        fails += eq_i64("moved arms, returned", i64(len(ret_moved(*c, counted(1), counted(4)))), *c ? 1 : 4);
+        string sa = tail_of(1);
+        string sb = tail_of(2);
+        const string ms = *c ? move(sa) : move(sb);
+        fails += eq_s("moved string arms", ms, *c ? tail_of(1) : tail_of(2));
+    }
+
+    return fails;
+}

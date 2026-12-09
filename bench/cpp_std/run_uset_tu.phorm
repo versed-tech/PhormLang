@@ -1,0 +1,93 @@
+// run_uset_tu.phorm -- EXECUTION timing for the ported uset, matched against
+// run_uset_tu.cpp. The uset twin of run_tu.phorm, same contract and same protocol.
+//
+// Separate from uset_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `uset` and nothing else, or its number is mostly fixed cost. This
+// one imports std freely: nothing here affects the timed region.
+//
+// THREE WORKLOADS, the same shape as run_umap_tu because a set is PROBED rather than walked:
+//
+//   lifecycle   -- the full exerciser in a loop. Allocation-dominated, and the two sides do
+//                  NOT share an allocator (uset.phorm's array reaches PhormAllocator in a Release
+//                  build, array.hpp calls std::malloc), so this row is "container PLUS its
+//                  allocator" and is NOT evidence about codegen.
+//
+//   lookup      -- probe a prebuilt set for elements that are PRESENT, with no allocation in
+//                  the timed region. THE codegen row: a hash, a mask, and a probe loop whose
+//                  trip count depends on the Robin Hood layout. Worth measuring separately
+//                  from umap's because an entry here is {hash, T} against the map's
+//                  {hash, K, V}, so the probe touches fewer bytes per step.
+//
+//   lookup_miss -- the same probe for elements that are ABSENT, which walks to the first
+//                  empty slot rather than stopping at a match, pricing the loop's other exit.
+//
+// Kept in lockstep with run_uset_tu.cpp: same types, same workloads, same order.
+import std;
+import exercise_uset;
+import tu_iters;
+
+// Matches run_tu's TRAVERSE_LEN so the containers' hot-loop rows are comparable to each
+// other, which is the point of holding every other axis fixed across the corpus.
+const size_t SET_LEN = 4096;
+// Far outside the populated range, so every probe here is a genuine miss.
+const int MISS_BASE = 1000000;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle   = iters_for(&iters, "lifecycle");
+    size_t n_lookup      = iters_for(&iters, "lookup");
+    size_t n_lookup_miss = iters_for(&iters, "lookup_miss");
+    size_t n_walk        = iters_for(&iters, "walk");
+
+    int[] elems;
+    for 0..(USET_N + 1) : i { push(elems, int(i)); }
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise_uset(elems); }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed regions on purpose: the probe rows exist to exclude allocation.
+    uset<int> s;
+    reserve(s, SET_LEN * 2);
+    for 0..SET_LEN : i { add(s, int(i)); }
+
+    size_t hits = 0;
+    auto t1 = timer_start();
+    for 0..n_lookup : it {
+        for 0..SET_LEN : i { if (contains(s, int(i))) { hits += 1; } }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    size_t misses = 0;
+    auto t2 = timer_start();
+    for 0..n_lookup_miss : it {
+        for 0..SET_LEN : i { if (!contains(s, MISS_BASE + int(i))) { misses += 1; } }
+    }
+    double usC = timer_elapsed_us(t2);
+
+    // The traversal row a hash container was missing. See run_umap_tu.phorm for why it is
+    // one shape rather than the 2x2 the ordered containers carry: the sentinel axis is
+    // settled there, and what this row exists to expose is the iterator's own per-step cost.
+    size_t walked = 0;
+    auto t3 = timer_start();
+    for 0..n_walk : it {
+        USetIter<int> itr = begin(s);
+        USetIter<int> stop = end(s);
+        while (itr != stop) {
+            walked += elem(itr);
+            advance(&itr);
+        }
+    }
+    double usD = timer_elapsed_us(t3);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT lookup {usB}`);
+    print(`BENCHRESULT lookup_miss {usC}`);
+    print(`BENCHRESULT walk {usD}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM lookup {hits}`);
+    print(`CHECKSUM lookup_miss {misses}`);
+    print(`CHECKSUM walk {walked}`);
+    return 0;
+}

@@ -1,0 +1,8 @@
+import string;
+function main() -> int {
+    int<8> a = noinit;
+    for 0..8 : i { a[i] = int(i) * 7 % 5; }
+    bool any = false;
+    for 0..8 : i { any = any || (a[i] == 3); }
+    print(`r={any ? 1 : 0}`); return 0;
+}

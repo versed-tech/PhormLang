@@ -1,0 +1,9 @@
+// Fixture for trait_xmod_selftest: marks types OWNED BY OTHER MODULES with its own trait --
+// the `array` module's template and the `string` module's type.
+import std;
+
+#trait "XTagged";
+#addTrait<T> Array<T> "XTagged";
+#addTrait string "XTagged";
+
+export function xt_loaded() -> int { return 1; }

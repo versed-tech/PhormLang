@@ -1,0 +1,81 @@
+import array;
+import string;
+import io;
+
+// Echo Server
+// Run:  phorm scripts/echo_server.phorm
+// Test: telnet 127.0.0.1 9999
+// Type messages and they'll be echoed back
+// Press Ctrl+] then 'quit' to exit telnet
+
+function main() -> int {
+    int port = 9999;
+    print(`Starting echo server on port {port}...`);
+
+    Socket listenSock = listen(port);
+    if (listenSock.tag == Socket::error) {
+        print(`Failed to listen: {listenSock.error}`);
+        return 1;
+    }
+
+    print(`Listening on port {port}. Waiting for connection...`);
+
+    Socket clientSock = accept(listenSock);
+    if (clientSock.tag == Socket::error) {
+        print(`Accept failed: {clientSock.error}`);
+        close_socket(listenSock);
+        return 2;
+    }
+
+    print(`Client connected! Echoing messages...`);
+
+    char[] readBuffer;
+    reserve(readBuffer, 1024);
+
+    char[] lineBuffer;
+    reserve(lineBuffer, 1024);
+
+    size_t totalBytes = 0;
+
+    // Echo loop - buffer until newline, then echo the whole line
+    while (true) {
+        SocketRW readResult = io_read(clientSock, begin(readBuffer), 1024);
+
+        if (readResult.tag == SocketRW::error) {
+            print(`Read error: {readResult.error}`);
+            break;
+        }
+
+        int bytesRead = readResult.bytes;
+        if (bytesRead <= 0) {
+            print(`Client disconnected.`);
+            break;
+        }
+
+        // Append to line buffer, echo when we see newline
+        for (int i = 0; i < bytesRead; ++i) {
+            char c = readBuffer[i];
+            push(lineBuffer, c);
+
+            if (c == '\n') {
+                // Echo the complete line
+                int lineLen = int(len(lineBuffer));
+                SocketRW writeResult = io_write(clientSock, begin(lineBuffer), lineLen);
+                if (writeResult.tag == SocketRW::error) {
+                    print(`Write error: {writeResult.error}`);
+                    break;
+                }
+                totalBytes += lineLen;
+                clear(lineBuffer);
+            }
+        }
+    }
+
+    print(`Total bytes echoed: {totalBytes}`);
+
+    close_socket(clientSock);
+    close_socket(listenSock);
+
+    print(`Server shutdown.`);
+    return 0;
+}

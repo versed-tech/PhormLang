@@ -1,0 +1,194 @@
+// pmoddiff -- compare two .pmod files: are they the same bytes, and if not, what differs.
+//
+//   phorm tools/pmoddiff.phorm A.pmod B.pmod
+//
+// The decoding is the compiler's own: each file is printed by `phorm --flag dump-pmod=FILE`
+// (ModuleReader::dumpText), so this tool holds no copy of the module format to fall out of step
+// with it -- tools/pmoddiff.py did, twice. The dump is one `kind<TAB>key<TAB>value` record per
+// line; this tool compares the two dumps record by record and reports, in order:
+//
+//   the verdict first   BYTE-IDENTICAL, or DIFFER and the rest of the report
+//   header              every field that differs (the hashes, the flags, the version)
+//   sections            each section only one file has, and each whose size or content hash
+//                       differs -- a hash is over the bytes, so a difference in layout alone shows
+//   strings             per table, the strings only one file holds; the same set in a different
+//                       order is the section hash's difference, and is said so
+//   functions           the IR functions only one file has, and for each in both whose record
+//                       differs: its entry facts, then the line diff of its DECODED body (or "the
+//                       decoded bodies are the same": the bytes differ only in string or type ids)
+//
+// Exit status: 0 the same bytes, 1 they differ, 2 a file could not be read or dumped.
+import std;
+import args;
+import process;
+import textdiff;   // the line diff of one function's body
+
+// One file's dump, split by record kind. The maps are ordered so the report is too.
+struct Dump {
+    string module;
+    omap<string, string> header;      // field -> value
+    omap<string, string> sections;    // section name -> "size=.. flags=.. hash=.."
+    omap<string, int> strings;        // "table<TAB>quoted string" -> how many times it occurs
+    omap<string, string> functions;   // function name -> "module=.. size=.. hash=.. flags=.. borrow=.."
+    omap<string, string> bodies;      // function name -> its decoded body, one line per instruction
+};
+
+function Dump() -> Dump {
+    Dump d;
+    return d;
+}
+
+// `phorm --flag dump-pmod=path`, run with the compiler running this tool, parsed into a Dump.
+function dump_of(const string phorm, const string path, Dump* out) -> bool {
+    string[] argv = [phorm, "--flag", `dump-pmod={path}`];
+    RunOpts opts = .{};
+    ProcResult<ProcessResult> r = run(&argv, opts);
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        print(`pmoddiff: cannot run {phorm}: {r.error}`);
+        return false;
+    }
+    if (r.ok.exit_code != 0) {
+        print(`pmoddiff: {path}: {bytes_to_string(&r.ok.stderr)}`);
+        return false;
+    }
+    const string text = bytes_to_string(&r.ok.stdout);
+    for split_lines(text) : line {
+        const size_t t1 = find(line, '\t');
+        if (t1 == NPOS) { continue; }
+        const string_view kind = substr(line, 0, t1);
+        const size_t t2 = find(line, '\t', t1 + 1);
+        const string key = t2 == NPOS ? substr(line, t1 + 1) : substr(line, t1 + 1, t2 - t1 - 1);
+        string value;
+        if (t2 != NPOS) { value = substr(line, t2 + 1); }
+        if (kind == "pmod") { out.module = key; }
+        else if (kind == "header") { set(out.header, key, value); }
+        else if (kind == "section") { set(out.sections, key, value); }
+        else if (kind == "string") { get(out.strings, key + "\t" + value) += 1; }
+        else if (kind == "function") { set(out.functions, key, value); }
+        else if (kind == "body") { get(out.bodies, key) << value << "\n"; }
+        else if (kind == "body-error") { get(out.bodies, key) << "(not decoded: " << value << ")\n"; }
+    }
+    return true;
+}
+
+// The section a string table's records live in, for "same strings, different order".
+function string_section(string_view table) -> const char* {
+    return table == "interface" ? "INTERFACE_STRINGS" : "INTERNAL_STRINGS";
+}
+
+function report_header(Dump* a, Dump* b) -> void {
+    print("header:");
+    for a.header : field, va {
+        string vb = "(absent)";
+        try_get(b.header, field, &vb);
+        if (va != vb) { print(`  {field}  A={va}  B={vb}`); }
+    }
+}
+
+function report_sections(Dump* a, Dump* b) -> void {
+    print("sections:");
+    for a.sections : name, va {
+        string vb;
+        if (!try_get(b.sections, name, &vb)) { print(`  {name}  ONLY IN A  {va}`); }
+        else if (va != vb) { print(`  {name}  DIFFER\n      A {va}\n      B {vb}`); }
+    }
+    for b.sections : name, vb {
+        unless (contains(a.sections, name)) { print(`  {name}  ONLY IN B  {vb}`); }
+    }
+}
+
+// Each string one file holds more often than the other, per table, and when the sets match but
+// the table's bytes do not, that the difference is order.
+function report_strings(Dump* a, Dump* b) -> void {
+    print("strings:");
+    for ["interface", "internal"] : table {
+        const string prefix = string(*table) + "\t";
+        int only_a = 0;
+        int only_b = 0;
+        string lines;
+        for a.strings : k, na {
+            unless (starts_with(k, prefix)) { continue; }
+            int nb = 0;
+            try_get(b.strings, k, &nb);
+            if (na > nb) { ++only_a; lines << "    A " << substr(k, len(prefix)) << "\n"; }
+        }
+        for b.strings : k, nb {
+            unless (starts_with(k, prefix)) { continue; }
+            int na = 0;
+            try_get(a.strings, k, &na);
+            if (nb > na) { ++only_b; lines << "    B " << substr(k, len(prefix)) << "\n"; }
+        }
+        if (only_a + only_b > 0) {
+            print(`  {*table}: {only_a} only in A, {only_b} only in B`);
+            print(lines);
+        } else {
+            string sa;
+            string sb;
+            const string section = string_section(*table);
+            if (try_get(a.sections, section, &sa) && try_get(b.sections, section, &sb) && sa != sb) {
+                print(`  {*table}: the same strings, in a different order`);
+            }
+        }
+    }
+}
+
+function report_functions(Dump* a, Dump* b) -> void {
+    print("functions:");
+    int differ = 0;
+    for a.functions : name, va {
+        string vb;
+        if (!try_get(b.functions, name, &vb)) { print(`  ONLY IN A  {name}`); continue; }
+        if (va == vb) { continue; }
+        ++differ;
+        print(`  DIFFER  {name}\n      A {va}\n      B {vb}`);
+        string ba;
+        string bb;
+        try_get(a.bodies, name, &ba);
+        try_get(b.bodies, name, &bb);
+        if (ba == bb) {
+            print("      the decoded bodies are the same: the record differs in string or type ids");
+            continue;
+        }
+        DiffOp[] ops = diff_lines_bounded(split_lines(ba), split_lines(bb));
+        print(render_unified(ops));
+    }
+    for b.functions : name, vb {
+        unless (contains(a.functions, name)) { print(`  ONLY IN B  {name}`); }
+    }
+    print(`  {differ} function(s) in both differ`);
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    ArgsResult<ArgResult> pa = parse_args_strict_with_positional(args_view(argc, argv), specs);
+    if (pa.tag != Result<string, ArgResult>::ok || len(pa.ok.positional) != 2) {
+        print("usage: phorm tools/pmoddiff.phorm A.pmod B.pmod");
+        return 2;
+    }
+    const string path_a = pa.ok.positional[0];
+    const string path_b = pa.ok.positional[1];
+    print(`A = {path_a}\nB = {path_b}\n`);
+
+    FsResult<u8[]> bytes_a = read_bytes(path_a);
+    FsResult<u8[]> bytes_b = read_bytes(path_b);
+    if (bytes_a.tag != Result<string, u8[]>::ok || bytes_b.tag != Result<string, u8[]>::ok) {
+        print("pmoddiff: cannot read both files");
+        return 2;
+    }
+    if (bytes_a.ok == bytes_b.ok) {
+        print("PMODS BYTE-IDENTICAL");
+        return 0;
+    }
+    print(`PMODS DIFFER ({len(bytes_a.ok)} vs {len(bytes_b.ok)} bytes)\n`);
+
+    const string phorm = executable_path();
+    Dump a = Dump();
+    Dump b = Dump();
+    if (!dump_of(phorm, path_a, &a) || !dump_of(phorm, path_b, &b)) { return 2; }
+    if (a.module != b.module) { print(`module  A={a.module}  B={b.module}\n`); }
+    report_header(&a, &b);
+    report_sections(&a, &b);
+    report_strings(&a, &b);
+    report_functions(&a, &b);
+    return 1;
+}

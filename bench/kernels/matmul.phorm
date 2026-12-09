@@ -1,0 +1,192 @@
+// Matmul kernel suite — Phorm side. The bench tool dumps this file's
+// code (`dump-code=asm`); each variant's per-function listing ends
+// up in the aggregated counts.
+//
+// Just the kernels, so the per-compiler comparison against
+// bench/kernels/cpp/matmul.cpp is 1:1 -- same functions on both sides,
+// accumulated counts directly comparable. Timing (setup, checksum, reps)
+// is bench/harness.phorm's.
+
+// -----------------------------------------------------------------------------
+// Variant 1: naive triple-loop (i,j,k).
+// Strided load of B[k][j] per innermost iteration — cache-hostile but the
+// register-allocation signal is clean (single fp accumulator).
+// -----------------------------------------------------------------------------
+export function naive(double* A, double* B, double* C, int n) -> void {
+    for 0..n : i {
+        for 0..n : j {
+            double acc = 0.0;
+            for 0..n : k {
+                acc = acc + *(A +@ (i*n + k)) * *(B +@ (k*n + j));
+            }
+            *(C +@ (i*n + j)) = acc;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Variant 2: loop interchange (i,k,j).
+// Hoist `a = A[i][k]` out of the j-loop; the inner j-loop now walks B[k][*]
+// and C[i][*] unit-stride and adds a*B[k][j] to C[i][j] in place. C must be
+// pre-zeroed (this is "+=" not "=" inside the inner loop).
+// -----------------------------------------------------------------------------
+export function interchange(double* A, double* B, double* C, int n) -> void {
+    for 0..n : i {
+        for 0..n : k {
+            double a = *(A +@ (i*n + k));
+            for 0..n : j {
+                *(C +@ (i*n + j)) = *(C +@ (i*n + j)) + a * *(B +@ (k*n + j));
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Variant 3: interchange + 4× inner unroll.
+// Requires n % 4 == 0. Computes four j positions per inner-loop iteration so
+// loop control fires 1/4 as often and the 4 fmadd-shaped ops can issue in
+// parallel on the OoO engine.
+// -----------------------------------------------------------------------------
+export function inter_unroll4(double* A, double* B, double* C, int n) -> void {
+    for 0..n : i {
+        for 0..n : k {
+            double a = *(A +@ (i*n + k));
+            int j = 0;
+            while (j < n) {
+                int base = i*n + j;
+                int bbase = k*n + j;
+                *(C +@ base)       = *(C +@ base)       + a * *(B +@ bbase);
+                *(C +@ (base + 1)) = *(C +@ (base + 1)) + a * *(B +@ (bbase + 1));
+                *(C +@ (base + 2)) = *(C +@ (base + 2)) + a * *(B +@ (bbase + 2));
+                *(C +@ (base + 3)) = *(C +@ (base + 3)) + a * *(B +@ (bbase + 3));
+                j += 4;
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Variant 4: cache-blocked tile + interchange.
+// Outer (i0,j0,k0) walks tile coordinates; INNER (i,k,j) — the interchange
+// ordering — walks within the BxB sub-blocks.
+// -----------------------------------------------------------------------------
+export function tiled(double* A, double* B, double* C, int n, int Bsize) -> void {
+    int B_size = Bsize;
+    int i0 = 0;
+    while (i0 < n) {
+        int j0 = 0;
+        while (j0 < n) {
+            int k0 = 0;
+            while (k0 < n) {
+                int i_end = i0 + B_size; if (i_end > n) { i_end = n; }
+                int j_end = j0 + B_size; if (j_end > n) { j_end = n; }
+                int k_end = k0 + B_size; if (k_end > n) { k_end = n; }
+                int i = i0;
+                while (i < i_end) {
+                    int k = k0;
+                    while (k < k_end) {
+                        double a = *(A +@ (i*n + k));
+                        int j = j0;
+                        while (j < j_end) {
+                            *(C +@ (i*n + j)) = *(C +@ (i*n + j)) + a * *(B +@ (k*n + j));
+                            ++j;
+                        }
+                        ++k;
+                    }
+                    ++i;
+                }
+                k0 += B_size;
+            }
+            j0 += B_size;
+        }
+        i0 += B_size;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Variant 4b: `tiled` with 64-bit index arithmetic -- the same nest, every index
+// and size an i64. Next to `tiled` it prices the index WIDTH alone: an int index
+// is re-widened at each address (wrap forbids folding `i*n + j + 1` into a
+// displacement), a 64-bit one is not.
+// -----------------------------------------------------------------------------
+export function tiled64(double* A, double* B, double* C, i64 n, i64 Bsize) -> void {
+    i64 B_size = Bsize;
+    i64 i0 = 0;
+    while (i0 < n) {
+        i64 j0 = 0;
+        while (j0 < n) {
+            i64 k0 = 0;
+            while (k0 < n) {
+                i64 i_end = i0 + B_size; if (i_end > n) { i_end = n; }
+                i64 j_end = j0 + B_size; if (j_end > n) { j_end = n; }
+                i64 k_end = k0 + B_size; if (k_end > n) { k_end = n; }
+                i64 i = i0;
+                while (i < i_end) {
+                    i64 k = k0;
+                    while (k < k_end) {
+                        double a = *(A +@ (i*n + k));
+                        i64 j = j0;
+                        while (j < j_end) {
+                            *(C +@ (i*n + j)) = *(C +@ (i*n + j)) + a * *(B +@ (k*n + j));
+                            ++j;
+                        }
+                        ++k;
+                    }
+                    ++i;
+                }
+                k0 += B_size;
+            }
+            j0 += B_size;
+        }
+        i0 += B_size;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Variant 5: tiled + 4× inner unroll.
+// Combines the cache-locality win with the ILP/loop-control win. Inner
+// 4-unroll falls back to a 1-step tail when the tile edge doesn't
+// divide by 4.
+// -----------------------------------------------------------------------------
+export function tiled_unroll4(double* A, double* B, double* C, int n, int Bsize) -> void {
+    int B_size = Bsize;
+    int i0 = 0;
+    while (i0 < n) {
+        int j0 = 0;
+        while (j0 < n) {
+            int k0 = 0;
+            while (k0 < n) {
+                int i_end = i0 + B_size; if (i_end > n) { i_end = n; }
+                int j_end = j0 + B_size; if (j_end > n) { j_end = n; }
+                int k_end = k0 + B_size; if (k_end > n) { k_end = n; }
+                int i = i0;
+                while (i < i_end) {
+                    int k = k0;
+                    while (k < k_end) {
+                        double a = *(A +@ (i*n + k));
+                        int j = j0;
+                        int j_unroll_end = j0 + ((j_end - j0) / 4) * 4;
+                        while (j < j_unroll_end) {
+                            int cbase = i*n + j;
+                            int bbase = k*n + j;
+                            *(C +@ cbase)       = *(C +@ cbase)       + a * *(B +@ bbase);
+                            *(C +@ (cbase + 1)) = *(C +@ (cbase + 1)) + a * *(B +@ (bbase + 1));
+                            *(C +@ (cbase + 2)) = *(C +@ (cbase + 2)) + a * *(B +@ (bbase + 2));
+                            *(C +@ (cbase + 3)) = *(C +@ (cbase + 3)) + a * *(B +@ (bbase + 3));
+                            j += 4;
+                        }
+                        while (j < j_end) {
+                            *(C +@ (i*n + j)) = *(C +@ (i*n + j)) + a * *(B +@ (k*n + j));
+                            ++j;
+                        }
+                        ++k;
+                    }
+                    ++i;
+                }
+                k0 += B_size;
+            }
+            j0 += B_size;
+        }
+        i0 += B_size;
+    }
+}

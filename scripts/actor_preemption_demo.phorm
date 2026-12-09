@@ -1,0 +1,39 @@
+import string;
+
+// Actor Preemption Demo
+// Demonstrates that the scheduler fairly preempts busy actors
+// Each actor has a busy loop and prints progress periodically
+
+actor counter(string name, int limit, int printEvery) {
+    int i = 0;
+    while (i < limit) {
+        ++i;
+        if (i % printEvery == 0) {
+            print(`{name}: reached {i}`);
+        }
+    }
+    print(`{name}: DONE (counted to {limit})`);
+}
+
+function main() -> int {
+    print("Starting 3 actors with different workloads...\n");
+
+    // Actor A: Fast counter, prints every 1000
+    actor<counter>* a = spawn(counter, "Actor-A", 5000, 1000);
+
+    // Actor B: Medium counter, prints every 500
+    actor<counter>* b = spawn(counter, "Actor-B", 3000, 500);
+
+    // Actor C: Slow counter, prints every 250
+    actor<counter>* c = spawn(counter, "Actor-C", 2000, 250);
+
+    print("All actors spawned. Waiting for completion...\n");
+
+    // Wait for all to finish
+    while (alive(a) || alive(b) || alive(c)) {
+        // Main thread yields while actors run
+    }
+
+    print("\nAll actors completed!");
+    return 0;
+}

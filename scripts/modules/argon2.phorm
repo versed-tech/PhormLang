@@ -1,0 +1,112 @@
+// argon2.phorm -- Argon2id (RFC 9106), the memory-hard password hash, through OpenSSL's libcrypto
+// (3.2 or newer: EVP_KDF "ARGON2ID"). For storing passwords: a hash whose cost an attacker pays per
+// guess in memory as well as time.
+//
+// libcrypto is libcrypto.so.3 on Linux and OpenSSL 4's libcrypto-4-x64.dll on Windows (Windows
+// ships no OpenSSL; Shining Light's build copies it into System32). Not in std: importing this
+// loads that library.
+//
+// The parameters go to EVP_KDF_derive as an OSSL_PARAM array, filled directly: the struct is
+// plain C ({key, data_type, data, data_size, return_size}), and a zeroed entry ends the array.
+import string;
+import array;
+import result;
+
+#from #if (PLATFORM == "Windows") "libcrypto-4-x64.dll" #else "libcrypto.so.3" #endif {
+    extern function EVP_KDF_fetch(u8* libctx, const char* algorithm, const char* properties) -> u8* as _kdf_fetch;
+    extern function EVP_KDF_free(u8* kdf) -> void as _kdf_free;
+    extern function EVP_KDF_CTX_new(u8* kdf) -> u8* as _kdf_ctx_new;
+    extern function EVP_KDF_CTX_free(u8* ctx) -> void as _kdf_ctx_free;
+    extern function EVP_KDF_derive(u8* ctx, u8* key, size_t keylen, u8* params) -> int as _kdf_derive;
+}
+
+// OSSL_PARAM (openssl/core.h): 40 bytes on a 64-bit target.
+struct OsslParam {
+    const char* key;
+    u32 data_type;
+    const u8* data;       // void* in C; an input parameter is only read
+    size_t data_size;
+    size_t return_size;
+};
+
+const u32 OSSL_PARAM_UNSIGNED_INTEGER = 2;
+const u32 OSSL_PARAM_OCTET_STRING = 5;
+const size_t OSSL_PARAM_UNMODIFIED = 0 - 1;
+
+// Argon2id's cost: `t` passes over `m_kib` KiB of memory in `lanes` lanes (computed one at a time).
+export struct Argon2Cost {
+    u32 t;
+    u32 m_kib;
+    u32 lanes;
+};
+
+export function Argon2Cost(u32 t, u32 m_kib, u32 lanes) -> Argon2Cost {
+    Argon2Cost c;
+    c.t = t;
+    c.m_kib = m_kib;
+    c.lanes = lanes;
+    return c;
+}
+
+function octets(const char* key, const u8[]* bytes) -> OsslParam {
+    OsslParam p;
+    p.key =@ key;
+    p.data_type = OSSL_PARAM_OCTET_STRING;
+    p.data =@ len(bytes) > 0 ? &(*bytes)[0] : null;
+    p.data_size = len(bytes);
+    p.return_size = OSSL_PARAM_UNMODIFIED;
+    return p;
+}
+
+function uint32(const char* key, u32* value) -> OsslParam {
+    OsslParam p;
+    p.key =@ key;
+    p.data_type = OSSL_PARAM_UNSIGNED_INTEGER;
+    p.data =@ value;
+    p.data_size = 4;
+    p.return_size = OSSL_PARAM_UNMODIFIED;
+    return p;
+}
+
+// `out_len` bytes of Argon2id over `password` and `salt`, with RFC 9106's optional `secret` (a key
+// kept apart from the database: pepper) and associated data `ad`, each left out when empty.
+export function argon2id_with(const u8[] password, const u8[] salt, const u8[] secret, const u8[] ad,
+                              Argon2Cost cost, size_t out_len) -> Result<string, u8[]> {
+    if (len(salt) < 8) { return Result<string, u8[]>::error("argon2id: a salt is at least 8 bytes"); }
+    if (cost.t < 1 || cost.lanes < 1 || cost.m_kib < 8 * cost.lanes) {
+        return Result<string, u8[]>::error("argon2id: t >= 1, lanes >= 1, memory >= 8 KiB a lane");
+    }
+    if (out_len < 4) { return Result<string, u8[]>::error("argon2id: a hash is at least 4 bytes"); }
+    u32 t = cost.t;
+    u32 m = cost.m_kib;
+    u32 lanes = cost.lanes;
+    OsslParam[] params;
+    params.push(octets("pass", &password));
+    params.push(octets("salt", &salt));
+    if (len(secret) > 0) { params.push(octets("secret", &secret)); }
+    if (len(ad) > 0) { params.push(octets("ad", &ad)); }
+    params.push(uint32("iter", &t));
+    params.push(uint32("memcost", &m));
+    params.push(uint32("lanes", &lanes));
+    params.push(OsslParam());   // the end: a zeroed entry
+
+    u8* kdf = _kdf_fetch(null, "ARGON2ID", null);
+    if (kdf ==@ null) {
+        return Result<string, u8[]>::error("argon2id: libcrypto has no ARGON2ID (OpenSSL 3.2 or newer is needed)");
+    }
+    u8* ctx = _kdf_ctx_new(kdf);
+    _kdf_free(kdf);
+    if (ctx ==@ null) { return Result<string, u8[]>::error("argon2id: EVP_KDF_CTX_new failed"); }
+    u8[] out;
+    out.resize(out_len);
+    const int ok = _kdf_derive(ctx, &out[0], out_len, u8*(&params[0]));
+    _kdf_ctx_free(ctx);
+    if (ok != 1) { return Result<string, u8[]>::error("argon2id: EVP_KDF_derive failed"); }
+    return Result<string, u8[]>::ok(out);
+}
+
+// `out_len` bytes of Argon2id over `password` and `salt`.
+export function argon2id(const u8[] password, const u8[] salt, Argon2Cost cost, size_t out_len) -> Result<string, u8[]> {
+    u8[] none;
+    return argon2id_with(password, salt, none, none, cost, out_len);
+}

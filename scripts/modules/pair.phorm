@@ -1,0 +1,144 @@
+// pair.phorm — Pair<K,V>, makePair, and the `{}` map-literal sigil.
+//
+// A map literal `{k1:v1, k2:v2}` desugars (via the `{}` #literal handler
+// below) to a buffer of Pairs `<makePair(k1,v1), makePair(k2,v2)>`, which the
+// umap/omap converting constructors lift into the chosen container. The
+// compiler knows nothing about maps — it only sees a buffer literal flowing
+// into a converting ctor, exactly like `[...]` → Array. The expected type
+// (umap vs omap) picks the container, just as a plain `<...>` buffer picks
+// Array / uset / oset.
+
+// ONLY THE SIGIL NEEDS `string`, and the sigil is what `NO_MAP_LITERAL` turns off. The
+// handler below parses the brace body as TEXT -- top-level commas, the key:value colon,
+// bracket nesting, string/char/backtick literals -- so it wants trim/substr/charAt/len/data.
+// `Pair<K,V>` and `makePair`, which are what umap/omap actually use, touch none of it.
+//
+// `import string` costs 106.5 ms and 206 backend jobs on its own (-O0, serial, forced
+// recompile), so a caller that will never write a map literal can decline it. bench/cpp_std
+// compares Phorm compile time against C++, which cannot express this sigil (`pair.hpp` ports
+// the type and not the handler, and includes no <string>); with the gate, that row measures
+// instantiation rather than the import graph.
+//
+// Default is ON: `import pair;` provides `{k:v}`, and `import std;` is unaffected. Turn it off with `--define=NO_MAP_LITERAL`.
+#if (!#defined(NO_MAP_LITERAL))
+import string;
+#endif
+
+// A general-purpose two-element tuple. Fields are `first`/`second` (not
+// key/value) so Pair is usable beyond maps; C++ users will recognise the
+// std::pair vocabulary.
+export struct<K,V> Pair {
+    K first;
+    V second;
+};
+
+// Construct a Pair, inferring K and V from the arguments. Generic-pointer
+// fields must rebind the pointer (`=@`) rather than copy-assign the pointee
+// (`=` auto-derefs on a pointer lvalue and would write through it); the
+// `#if (is_pointer<...>())` guard picks the right form per specialization.
+// It only reads `k` and `v`, so they are `const`: a by-value parameter of a type needing cleanup
+// is a borrow, and a const argument (a `const string`) would otherwise deduce `K = const string`.
+export function<K,V> makePair(const K k, const V v) -> Pair<K,V> {
+    Pair<K,V> result;
+    #if (is_pointer<K>()) result.first =@ k; #else result.first = k; #endif
+    #if (is_pointer<V>()) result.second =@ v; #else result.second = v; #endif
+    return result;
+}
+
+// Everything from here to the end of the file is the `{}` MAP-LITERAL SIGIL, and it is one
+// `#if` region rather than several: the handler, its two helpers and the `import string` above
+// stand or fall together, and splitting the guard would leave a helper compiling against an
+// import that is not there.
+#if (!#defined(NO_MAP_LITERAL))
+
+// Build `quote { makePair(<key>, <value>) }` from the entry occupying
+// body[start..end) with key/value colon at `colon`. The `#` sigil at
+// expression position re-enters the parser at apply time, lifting
+// each source range into a Syntax inside the substrate instead of as
+// an explicit parse_expr + binding here.
+function _m_emit_entry(string body, size_t start, size_t colon, size_t end) -> Syntax {
+    string keyTxt = trim(substr(body, start, colon - start));
+    string valTxt = trim(substr(body, colon + 1, end - (colon + 1)));
+    // `data(&s)` borrows — the # sigil's apply-time parse interns the
+    // bytes during its synchronous run, so the local strings'
+    // destructors free their buffers normally at scope-end.
+    char* keyTxt_c = data(&keyTxt);
+    char* valTxt_c = data(&valTxt);
+    return quote { makePair(#keyTxt_c, #valTxt_c) };
+}
+
+// Map-literal sigil. Re-splits the raw body text into entries (top-level
+// commas) and key/value (the first top-level, non-ternary colon), emitting a
+// buffer of makePair calls. Respects bracket nesting `()[]{}`, string / char /
+// backtick literals (with `\` escapes), and ternary `? :` pairing.
+//
+// NOTE: `<` `>` are NOT treated as nesting (ambiguous with comparison and
+// generic instantiation), so a value containing a top-level comparison must be
+// parenthesized: `{1: (a < b)}`. An empty
+// `{}` is meaningless as a map — initialize an empty map with `umap<K,V> mp;`
+// (a bare `{}` is an empty block expression, not a map).
+function _m_lower(char* body_c, char* suffix_c) -> Syntax {
+    string body = body_c;
+    size_t n = len(body);
+    Syntax[] pairs;
+    int depth = 0;
+    int ternary = 0;
+    size_t entryStart = 0;
+    size_t colonPos = 0;
+    bool haveColon = false;
+    size_t i = 0;
+    while (i < n) {
+        char c = charAt(body, i);
+        if (c == '"' || c == '\'' || c == '`') {
+            char q = c;
+            ++i;
+            while (i < n) {
+                char d = charAt(body, i);
+                if (d == '\\') { i += 2; }
+                else { bool stop = (d == q); ++i; if (stop) { break; } }
+            }
+        } else if (c == '(' || c == '[' || c == '{') {
+            ++depth; ++i;
+        } else if (c == ')' || c == ']' || c == '}') {
+            --depth; ++i;
+        } else if (depth == 0 && c == '?') {
+            ++ternary; ++i;
+        } else if (depth == 0 && c == ':') {
+            if (ternary > 0) { --ternary; }
+            else { if (!haveColon) { colonPos = i; haveColon = true; } }
+            ++i;
+        } else if (depth == 0 && c == ',') {
+            if (haveColon) {
+                push(pairs, _m_emit_entry(body, entryStart, colonPos, i));
+            }
+            entryStart = i + 1;
+            haveColon = false;
+            ++i;
+        } else {
+            ++i;
+        }
+    }
+    string lastTrim = trim(substr(body, entryStart, n - entryStart));
+    if (!empty(lastTrim) && haveColon) {
+        push(pairs, _m_emit_entry(body, entryStart, colonPos, n));
+    }
+    // No top-level `key : value` entry — this brace body isn't a map literal.
+    // The parser reached us only because it failed to parse the body as a block
+    // expression, so this is a genuine syntax error (a malformed block, or a
+    // map missing its `:`). Decline; the parser surfaces the message.
+    if (empty(pairs)) {
+        return compile_error("brace body is neither a valid block expression nor a map literal (a map needs key:value entries; a set uses a `[...]` buffer literal)");
+    }
+    // Compose the buffer `[makePair(k1,v1), …]`
+    // directly as AST via `$@` list-splice at buffer-literal position.
+    return quote { [$@pairs] };
+}
+
+// Map literals are the no-prefix `{k:v, ...}` form. The parser's `{`-dispatch
+// routes a brace body whose first top-level token after an expression is `:`
+// (a map) to this handler; a plain `{stmts}` stays a block expression.
+#literal {} lambda (char* body_c, char* suffix_c) -> Syntax {
+    return _m_lower(body_c, suffix_c);
+}
+
+#endif   // !NO_MAP_LITERAL

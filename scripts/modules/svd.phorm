@@ -1,0 +1,336 @@
+// svd.phorm -- the SVD of a general matrix by divide and conquer: a port of LAPACK 3.12's DGESDD
+// over householder (QR / LQ and the bidiagonal reduction) and bidiag (?bdsdc).
+//
+// A = U S VT, A m x n. Past LAPACK's crossover MNTHR = 11/6 min(m, n), a tall matrix is first
+// factored A = Q R (a wide one A = L Q) and only the min(m, n)-square factor bidiagonalized; short
+// of it, A itself is. JOBZ = 'O' (Overwrite) takes LAPACK's full-workspace paths only (2, 5o-fast
+// and their transposes): the work size asked for always holds them, and a smaller lwork is refused
+// rather than run in LAPACK's blocked -slow forms. ?gesvj (eigen) is the other SVD:
+// one-sided Jacobi, slower, but with high relative accuracy on tiny singular values.
+//
+// LAPACK is Copyright (c) 1992-2023 The University of Tennessee and The University of
+// Tennessee Research Foundation; (c) 2000-2023 The University of California Berkeley;
+// (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
+// license in lapack-netlib/LICENSE.
+import math;          // sqrt, fabs
+import result;        // BlasResult
+import blas;
+import lapack_aux;    // lacpy, laset, lascl
+import householder;   // ?geqrf / ?gelqf, ?orgqr / ?orglq, ?gebrd, ?ormbr
+import bidiag;        // ?bdsdc
+
+// Which singular vectors ?gesdd computes (DGESDD's JOBZ): All, U m x m and VT n x n; Some, the
+// first min(m, n) of each (U m x min, VT min x n); Overwrite, the first min(m, n) of each with one
+// set written over A -- U's for m >= n (VT n x n in vt), else VT's (U m x m in u); None, the values
+// alone.
+export enum SvdJobz { All, Some, Overwrite, None };
+
+// DGESDD's workspace, as one bound over every path: the min(m, n)-square factor and its e / tauq /
+// taup, then the largest scratch any one call in a path takes. Overwrite adds the m x n product it
+// writes A from, so its paths take LAPACK's full-workspace forms (the -fast ones).
+export function gesdd_work_size(SvdJobz jobz, i64 m, i64 n) -> i64 {
+    const i64 minmn = minv(m, n);
+    const i64 maxmn = maxv(m, n);
+    i64 scratch = maxv(geqrf_work_size(m, n), gelqf_work_size(m, n));
+    scratch = maxv(scratch, maxv(orgqr_work_size(maxmn, maxmn, minmn), orglq_work_size(maxmn, maxmn, minmn)));
+    scratch = maxv(scratch, gebrd_work_size(m, n));
+    scratch = maxv(scratch, maxv(orm_work_size(true, maxmn, maxmn), orm_work_size(false, maxmn, maxmn)));
+    scratch = maxv(scratch, bdsdc_work_size(jobz != SvdJobz::None, minmn));
+    const i64 product = jobz == SvdJobz::Overwrite ? m * n : 0;
+    return maxv(i64(1), minmn * minmn + product + 3 * minmn + scratch);
+}
+
+// A = Q R (m >= n): R into r (zero below it), then Q's first n columns generated in A.
+function<T> qr_split(i64 m, i64 n, T* a, i64 lda, T* r, i64 ldr, T* tau, T* work) -> void {
+    geqrf_cm(m, n, a, lda, tau, work);
+    lacpy(Part::Upper, n, n, a, lda, r, ldr);
+    laset(Part::Lower, n - 1, n - 1, T(0), T(0), r +@ 1, ldr);
+    orgqr_cm(m, n, n, a, lda, tau, work);
+}
+
+// A = L Q (m < n): L into l (zero above it), then Q's first m rows generated in A.
+function<T> lq_split(i64 m, i64 n, T* a, i64 lda, T* l, i64 ldl, T* tau, T* work) -> void {
+    gelqf_cm(m, n, a, lda, tau, work);
+    lacpy(Part::Lower, m, m, a, lda, l, ldl);
+    laset(Part::Upper, m - 1, m - 1, T(0), T(0), l +@ ldl, ldl);
+    orglq_cm(m, n, m, a, lda, tau, work);
+}
+
+// The SVD of the k x k triangular factor f (R or L): bidiagonalized in place, its values into s,
+// its left vectors into uf and its right into vf (bdsdc, then the two back-transforms). `ebuf` holds
+// e, tauq and taup (3k); `work` the calls' scratch. bdsdc's info.
+function<T> factor_svd(i64 k, T* f, i64 ldf, T* s, T* uf, i64 lduf, T* vf, i64 ldvf, T* ebuf, T* work, i64* iwork)
+    -> i64 {
+    T* tauq = ebuf +@ k;
+    T* taup = ebuf +@ 2 * k;
+    gebrd_cm(true, k, k, f, ldf, s, ebuf, tauq, taup, work);
+    const i64 info = bdsdc(false, true, k, s, ebuf, uf, lduf, vf, ldvf, work, iwork);
+    ormbr_cm(BrVect::Q, false, true, false, k, k, k, f, ldf, tauq, uf, lduf, work);
+    ormbr_cm(BrVect::P, false, false, true, k, k, k, f, ldf, taup, vf, ldvf, work);
+    return info;
+}
+
+// A square A to A^T in place.
+function<T> transpose_square(i64 n, T* a, i64 lda) -> void {
+    for 0..n - 1 : j { vswap(n - j - 1, a +@ (j + 1 + j * lda), 1, a +@ (j + (j + 1) * lda), lda); }
+}
+export function gesdd_iwork_size(i64 m, i64 n) -> i64 { return maxv(i64(1), 8 * minv(m, n)); }
+
+// C = A B, column-major, through ?gemm.
+function<T> mul_nn(i64 m, i64 n, i64 k, const T* a, i64 lda, const T* b, i64 ldb, T* c, i64 ldc) -> void {
+    must(vgemm(Layout::ColMajor, Transpose::NoTrans, Transpose::NoTrans, m, n, k, T(1), a, lda, b, ldb, T(0), c, ldc, null, 0));
+}
+
+// DGESDD on a column-major A. Returns 0; -1 when A holds a NaN; or ?bdsdc's info > 0, the path
+// finished regardless, as DGESDD finishes it.
+export function<T> gesdd_cm(SvdJobz jobz, i64 m, i64 n, T* a, i64 lda, T* s, T* u, i64 ldu, T* vt, i64 ldvt, T* work,
+                            i64* iwork) -> i64 {
+    const T zero = T(0);
+    const T one = T(1);
+    if (m == 0 || n == 0) { return 0; }
+    const bool vectors = jobz != SvdJobz::None;
+    const bool all = jobz == SvdJobz::All;
+    const bool over = jobz == SvdJobz::Overwrite;
+    const i64 minmn = minv(m, n);
+    const i64 mnthr = i64(double(minmn) * 11.0 / 6.0);
+    // scale A into [smlnum, bignum] when its largest entry is outside it (DLANGE 'M')
+    const T eps = T(2) * eps_of(zero);   // DLAMCH('P'), the precision: eps * base
+    const T smlnum = sqrt(sfmin_of(zero)) / eps;
+    const T bignum = one / smlnum;
+    T anrm = zero;
+    for 0..n : j {
+        for 0..m : i {
+            const T x = a[i + j * lda];
+            if (x != x) { return -1; }
+            anrm = maxv(anrm, fabs(x));
+        }
+    }
+    bool iscl = false;
+    if (anrm > zero && anrm < smlnum) {
+        iscl = true;
+        lascl_matrix(m, n, a, lda, anrm, smlnum);
+    } else if (anrm > bignum) {
+        iscl = true;
+        lascl_matrix(m, n, a, lda, anrm, bignum);
+    }
+    i64 info = 0;
+    if (m >= n) {
+        if (m >= mnthr) {
+            if (!vectors) {
+                // Path 1 (m >> n, JOBZ 'N'): A = Q R, then R's values
+                const i64 itau = 0;
+                geqrf_cm(m, n, a, lda, work +@ itau, work +@ (itau + n));
+                laset(Part::Lower, n - 1, n - 1, zero, zero, a +@ 1, lda);
+                const i64 ie = 0;
+                const i64 itauq = ie + n;
+                const i64 itaup = itauq + n;
+                gebrd_cm(true, n, n, a, lda, s, work +@ ie, work +@ itauq, work +@ itaup, work +@ (itaup + n));
+                info = bdsdc(false, false, n, s, work +@ ie, null, 1, null, 1, work +@ (ie + n), iwork);
+            } else if (over) {
+                // Path 2 (m >> n, JOBZ 'O'): A = Q R with Q generated in A, R's SVD, U = Q U_R into
+                // the m x n work(ir) (R's storage until then) and over A
+                const i64 ir = 0;
+                const i64 ldwrkr = m;
+                const i64 itau = ir + ldwrkr * n;
+                qr_split(m, n, a, lda, work +@ ir, ldwrkr, work +@ itau, work +@ (itau + n));
+                const i64 ie = itau;
+                const i64 iu = ie + 3 * n;
+                const i64 nwork = iu + n * n;
+                info = factor_svd(n, work +@ ir, ldwrkr, s, work +@ iu, n, vt, ldvt, work +@ ie, work +@ nwork, iwork);
+                mul_nn(m, n, n, a, lda, work +@ iu, n, work +@ ir, ldwrkr);
+                lacpy(Part::All, m, n, work +@ ir, ldwrkr, a, lda);
+            } else if (!all) {
+                // Path 3 (m >> n, JOBZ 'S'): A = Q R, R's SVD in the n x n work(ir), U = Q U_R
+                const i64 ir = 0;
+                const i64 ldwrkr = n;
+                const i64 itau = ir + ldwrkr * n;
+                qr_split(m, n, a, lda, work +@ ir, ldwrkr, work +@ itau, work +@ (itau + n));
+                const i64 ie = itau;
+                const i64 nwork = ie + 3 * n;
+                info = factor_svd(n, work +@ ir, ldwrkr, s, u, ldu, vt, ldvt, work +@ ie, work +@ nwork, iwork);
+                lacpy(Part::All, n, n, u, ldu, work +@ ir, ldwrkr);
+                mul_nn(m, n, n, a, lda, work +@ ir, ldwrkr, u, ldu);
+            } else {
+                // Path 4 (m >> n, JOBZ 'A'): A = Q R with the m x m Q in U, R's U in work(iu)
+                const i64 iu = 0;
+                const i64 ldwrku = n;
+                const i64 itau = iu + ldwrku * n;
+                geqrf_cm(m, n, a, lda, work +@ itau, work +@ (itau + n));
+                lacpy(Part::Lower, m, n, a, lda, u, ldu);
+                orgqr_cm(m, m, n, u, ldu, work +@ itau, work +@ (itau + n));
+                laset(Part::Lower, n - 1, n - 1, zero, zero, a +@ 1, lda);
+                const i64 ie = itau;
+                const i64 nwork = ie + 3 * n;
+                info = factor_svd(n, a, lda, s, work +@ iu, ldwrku, vt, ldvt, work +@ ie, work +@ nwork, iwork);
+                mul_nn(m, n, n, u, ldu, work +@ iu, ldwrku, a, lda);
+                lacpy(Part::All, m, n, a, lda, u, ldu);
+            }
+        } else {
+            // Path 5 (m >= n, not much larger): A itself bidiagonalized
+            const i64 ie = 0;
+            const i64 itauq = ie + n;
+            const i64 itaup = itauq + n;
+            const i64 nwork = itaup + n;
+            gebrd_cm(true, m, n, a, lda, s, work +@ ie, work +@ itauq, work +@ itaup, work +@ nwork);
+            if (!vectors) {
+                info = bdsdc(false, false, n, s, work +@ ie, null, 1, null, 1, work +@ nwork, iwork);
+            } else if (!all) {
+                // Some: U into u. Overwrite (5o-fast): U into the m x n work(iu) after A's reflectors
+                // are spent, then over A
+                T* uo = over ? work +@ nwork : u;
+                const i64 lduo = over ? m : ldu;
+                T* rest = over ? work +@ (nwork + m * n) : work +@ nwork;
+                laset(Part::All, m, n, zero, zero, uo, lduo);
+                info = bdsdc(false, true, n, s, work +@ ie, uo, lduo, vt, ldvt, rest, iwork);
+                ormbr_cm(BrVect::P, false, false, true, n, n, n, a, lda, work +@ itaup, vt, ldvt, rest);
+                ormbr_cm(BrVect::Q, false, true, false, m, n, n, a, lda, work +@ itauq, uo, lduo, rest);
+                if (over) { lacpy(Part::All, m, n, uo, lduo, a, lda); }
+            } else {
+                laset(Part::All, m, m, zero, zero, u, ldu);
+                info = bdsdc(false, true, n, s, work +@ ie, u, ldu, vt, ldvt, work +@ nwork, iwork);
+                if (m > n) { laset(Part::All, m - n, m - n, zero, one, u +@ (n + n * ldu), ldu); }
+                ormbr_cm(BrVect::Q, false, true, false, m, m, n, a, lda, work +@ itauq, u, ldu, work +@ nwork);
+                ormbr_cm(BrVect::P, false, false, true, n, n, m, a, lda, work +@ itaup, vt, ldvt, work +@ nwork);
+            }
+        }
+    } else {
+        if (n >= mnthr) {
+            if (!vectors) {
+                // Path 1t (n >> m, JOBZ 'N'): A = L Q, then L's values
+                const i64 itau = 0;
+                gelqf_cm(m, n, a, lda, work +@ itau, work +@ (itau + m));
+                laset(Part::Upper, m - 1, m - 1, zero, zero, a +@ lda, lda);
+                const i64 ie = 0;
+                const i64 itauq = ie + m;
+                const i64 itaup = itauq + m;
+                gebrd_cm(true, m, m, a, lda, s, work +@ ie, work +@ itauq, work +@ itaup, work +@ (itaup + m));
+                info = bdsdc(false, false, m, s, work +@ ie, null, 1, null, 1, work +@ (ie + m), iwork);
+            } else if (over) {
+                // Path 2t (n >> m, JOBZ 'O'): A = L Q with Q generated in A, L's SVD (its VT in the
+                // m x m work(ivt)), VT = VT_L Q into the m x n work(il) (L's storage until then) and
+                // over A
+                const i64 ivt = 0;
+                const i64 il = ivt + m * m;
+                const i64 ldwrkl = m;
+                const i64 itau = il + ldwrkl * m;
+                lq_split(m, n, a, lda, work +@ il, ldwrkl, work +@ itau, work +@ (itau + m));
+                const i64 ie = itau;
+                const i64 nwork = maxv(ie + 3 * m, il + m * n);
+                info = factor_svd(m, work +@ il, ldwrkl, s, u, ldu, work +@ ivt, m, work +@ ie, work +@ nwork, iwork);
+                mul_nn(m, n, m, work +@ ivt, m, a, lda, work +@ il, ldwrkl);
+                lacpy(Part::All, m, n, work +@ il, ldwrkl, a, lda);
+            } else if (!all) {
+                // Path 3t (n >> m, JOBZ 'S'): A = L Q, L's SVD in the m x m work(il), VT = VT_L Q
+                const i64 il = 0;
+                const i64 ldwrkl = m;
+                const i64 itau = il + ldwrkl * m;
+                lq_split(m, n, a, lda, work +@ il, ldwrkl, work +@ itau, work +@ (itau + m));
+                const i64 ie = itau;
+                const i64 nwork = ie + 3 * m;
+                info = factor_svd(m, work +@ il, ldwrkl, s, u, ldu, vt, ldvt, work +@ ie, work +@ nwork, iwork);
+                lacpy(Part::All, m, m, vt, ldvt, work +@ il, ldwrkl);
+                mul_nn(m, n, m, work +@ il, ldwrkl, a, lda, vt, ldvt);
+            } else {
+                // Path 4t (n >> m, JOBZ 'A'): A = L Q with the n x n Q in VT, L's VT in work(ivt)
+                const i64 ivt = 0;
+                const i64 ldwkvt = m;
+                const i64 itau = ivt + ldwkvt * m;
+                gelqf_cm(m, n, a, lda, work +@ itau, work +@ (itau + m));
+                lacpy(Part::Upper, m, n, a, lda, vt, ldvt);
+                orglq_cm(n, n, m, vt, ldvt, work +@ itau, work +@ (itau + m));
+                laset(Part::Upper, m - 1, m - 1, zero, zero, a +@ lda, lda);
+                const i64 ie = itau;
+                const i64 nwork = ie + 3 * m;
+                info = factor_svd(m, a, lda, s, u, ldu, work +@ ivt, ldwkvt, work +@ ie, work +@ nwork, iwork);
+                mul_nn(m, n, m, work +@ ivt, ldwkvt, vt, ldvt, a, lda);
+                lacpy(Part::All, m, n, a, lda, vt, ldvt);
+            }
+        } else {
+            // Path 5t (n > m, not much larger): A itself bidiagonalized, lower
+            const i64 ie = 0;
+            const i64 itauq = ie + m;
+            const i64 itaup = itauq + m;
+            const i64 nwork = itaup + m;
+            gebrd_cm(false, m, n, a, lda, s, work +@ ie, work +@ itauq, work +@ itaup, work +@ nwork);
+            if (!vectors) {
+                info = bdsdc(true, false, m, s, work +@ ie, null, 1, null, 1, work +@ nwork, iwork);
+            } else if (!all) {
+                // Some: VT into vt. Overwrite (5to-fast): VT into the m x n work(ivt) after A's
+                // reflectors are spent, then over A
+                T* vo = over ? work +@ nwork : vt;
+                const i64 ldvo = over ? m : ldvt;
+                T* rest = over ? work +@ (nwork + m * n) : work +@ nwork;
+                laset(Part::All, m, n, zero, zero, vo, ldvo);
+                info = bdsdc(true, true, m, s, work +@ ie, u, ldu, vo, ldvo, rest, iwork);
+                ormbr_cm(BrVect::Q, false, true, false, m, m, n, a, lda, work +@ itauq, u, ldu, rest);
+                ormbr_cm(BrVect::P, false, false, true, m, n, m, a, lda, work +@ itaup, vo, ldvo, rest);
+                if (over) { lacpy(Part::All, m, n, vo, ldvo, a, lda); }
+            } else {
+                laset(Part::All, n, n, zero, zero, vt, ldvt);
+                info = bdsdc(true, true, m, s, work +@ ie, u, ldu, vt, ldvt, work +@ nwork, iwork);
+                if (n > m) { laset(Part::All, n - m, n - m, zero, one, vt +@ (m + m * ldvt), ldvt); }
+                ormbr_cm(BrVect::Q, false, true, false, m, m, n, a, lda, work +@ itauq, u, ldu, work +@ nwork);
+                ormbr_cm(BrVect::P, false, false, true, n, n, m, a, lda, work +@ itaup, vt, ldvt, work +@ nwork);
+            }
+        }
+    }
+    // undo the scaling
+    if (iscl) {
+        if (anrm > bignum) { lascl(minmn, s, 1, bignum, anrm); }
+        if (anrm < smlnum) { lascl(minmn, s, 1, smlnum, anrm); }
+    }
+    return info;
+}
+
+// ---- the entry: Layout first, positions as LAPACKE's ---------------------------------
+
+// The SVD A = U S VT by divide and conquer (?gesdd): positions layout 1, jobz 2, m 3, n 4, a 5,
+// lda 6, s 7, u 8, ldu 9, vt 10, ldvt 11, work 12, lwork 13, iwork 14. A is overwritten. Row-major
+// is A^T's column-major problem: A^T = V S U^T, so the call is the column-major one on n x m with
+// U's and VT's storage exchanged, which then hold what the row-major caller reads. A null work or
+// iwork is allocated here. A NaN in A is argument 5; info > 0 is no_convergence.
+#inline function<T> gesdd_entry(Layout layout, SvdJobz jobz, i64 m, i64 n, T* a, i64 lda, T* s, T* u, i64 ldu, T* vt,
+                                i64 ldvt, T* work, i64 lwork, i64* iwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (m < 0) { return bad_argument(3, "m < 0"); }
+    if (n < 0) { return bad_argument(4, "n < 0"); }
+    if (lda < maxv(i64(1), row ? n : m)) { return bad_argument(6, "lda < max(1, a stored row or column)"); }
+    const i64 minmn = minv(m, n);
+    if (jobz == SvdJobz::Overwrite) {
+        // one set over A; the other square: VT n x n for m >= n, else U m x m
+        if (m >= n && ldvt < maxv(i64(1), n)) { return bad_argument(11, "ldvt below VT's stored row or column"); }
+        if (m < n && ldu < maxv(i64(1), m)) { return bad_argument(9, "ldu below U's stored row or column"); }
+    } else if (jobz != SvdJobz::None) {
+        const i64 ucols = jobz == SvdJobz::All ? m : minmn;
+        const i64 vtrows = jobz == SvdJobz::All ? n : minmn;
+        if (ldu < maxv(i64(1), row ? ucols : m)) { return bad_argument(9, "ldu below U's stored row or column"); }
+        if (ldvt < maxv(i64(1), row ? n : vtrows)) { return bad_argument(11, "ldvt below VT's stored row or column"); }
+    }
+    const i64 need = gesdd_work_size(jobz, m, n);
+    if (work !=@ null && lwork < need) { return bad_argument(13, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    Workspace<i64> iws = Workspace(iwork, gesdd_iwork_size(m, n));
+    // A square row-major Overwrite: A^T's problem would leave VT over A, where LAPACK leaves U. So
+    // A itself is the column-major problem, transposed in, and its two outputs transposed out.
+    i64 info = 0;
+    if (row && jobz == SvdJobz::Overwrite && m == n) {
+        transpose_square(n, a, lda);
+        info = gesdd_cm(jobz, n, n, a, lda, s, u, ldu, vt, ldvt, ws.p, iws.p);
+        transpose_square(n, a, lda);
+        transpose_square(n, vt, ldvt);
+    } else {
+        info = row ? gesdd_cm(jobz, n, m, a, lda, s, vt, ldvt, u, ldu, ws.p, iws.p)
+                   : gesdd_cm(jobz, m, n, a, lda, s, u, ldu, vt, ldvt, ws.p, iws.p);
+    }
+    if (info < 0) { return bad_argument(5, "A contains a NaN"); }
+    if (info > 0) { return BlasResult::error(SolveError::no_convergence(int(info))); }
+    return BlasResult::ok(0);
+}
+export function dgesdd(Layout layout, SvdJobz jobz, i64 m, i64 n, double* a, i64 lda, double* s, double* u, i64 ldu,
+                       double* vt, i64 ldvt, double* work, i64 lwork, i64* iwork) -> BlasResult {
+    return gesdd_entry<double>(layout, jobz, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, iwork);
+}
+export function sgesdd(Layout layout, SvdJobz jobz, i64 m, i64 n, float* a, i64 lda, float* s, float* u, i64 ldu,
+                       float* vt, i64 ldvt, float* work, i64 lwork, i64* iwork) -> BlasResult {
+    return gesdd_entry<float>(layout, jobz, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, iwork);
+}

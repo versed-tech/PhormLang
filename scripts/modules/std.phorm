@@ -1,0 +1,61 @@
+// scripts/modules/std.phorm
+//
+// Standard-library aggregator. `import std;` pulls in every module
+// whose runtime DLL dependencies are reasonably expected to be on
+// every machine -- the C runtime (ucrtbase / msvcrt / libc / libm)
+// + base OS libs (kernel32 / ws2_32). Modules requiring a separate
+// DLL the user might not have (tls, web*, odbc, gzip, re, raylib)
+// stay explicit opt-in.
+//
+// Composition : containers / Result / I/O / os / macro / structs plus
+// algorithm / rng / math / datetime / fs / encoding / atomic.
+//
+// --- value/error/container core ---
+import memory;
+import array;
+import span;      // non-owning view of contiguous elements; the array-side string_view
+// Stable element addresses, which Array<T> cannot give (growth reallocs).
+// `deque` is the vocabulary type (both ends); `stable_array` is the stricter,
+// append-and-index-only half whose shelves are never reallocated.
+import deque;
+import stable_array;
+// N elements inline, spilling to the heap only past N. Contiguous, so element
+// addresses are NOT stable across a spill -- the opposite trade from
+// stable_array, which is why both exist.
+import small_array;
+// FIFO over one power-of-two block. NO reference stability -- growth relocates
+// every element -- which is exactly what separates it from deque.
+import ring_array;
+// Max-heap adaptor over Array<T>. Its contribution is BINDING the comparator to
+// the container, which the raw heap operations in `algorithm` cannot do.
+import priority_queue;
+// A dense set of integers, one bit each. Not a sequence container, so no
+// `_array` suffix: it is a SET, and it borrows uset's vocabulary.
+import bitset;
+import hash;
+import string;
+import result;
+import optional;
+import pair;
+import umap;
+import uset;
+import omap;
+import oset;
+
+// --- I/O (kernel32 / ws2_32 / libc -- always shipped) ---
+import io;
+
+// --- language-feature support ---
+import comprehension;
+import os;
+import macro;
+import structs;
+
+// --- algorithms, numerics, time, files, encodings, atomics ---
+import algorithm;
+import rng;
+import math;
+import datetime;
+import fs;
+import encoding;
+import atomic;

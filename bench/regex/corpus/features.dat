@@ -1,0 +1,43 @@
+# Feature-diverse cases : anchors, nested groups, alt+quantifier, classes,
+# escapes, dot, real-world shapes. PCRE2 oracle. expected column IGNORED.
+E	(ab|cd)+	abcdab	?
+E	(a|b)*c	aabbc	?
+E	(foo|bar)+baz	foobarbaz	?
+E	((a)(b))	ab	?
+E	a(b)c	abc	?
+E	a.c	axc	?
+E	a.*b	axxxb	?
+E	a.+b	axb	?
+E	[a-z]+	Hello	?
+E	[^0-9]+	abc123	?
+E	\.	a.b	?
+E	\d\d:\d\d	12:34 now	?
+E	\w+@\w+	a@b c	?
+E	ab?c	ac	?
+E	ab?c	abc	?
+E	(ab)?c	c	?
+E	a+b+	aabbb	?
+E	a{2}	aaa	?
+E	x*y	y	?
+E	(a|ab|abc)	abcd	?
+E	(abc|ab|a)	abcd	?
+E	\bcat\b	a cat here	?
+E	end$	the end	?
+E	^start	start here	?
+E	[0-9]+\.[0-9]+	pi 3.14 e	?
+E	\s+	a   b	?
+E	(x|y|z)+	xyzzy	?
+E	a[bc]d	abd	?
+E	<(\w+)>	<tag>	?
+E	"([^"]*)"	say "hi" ok	?
+E	https?://[^ ]+	go http://a.b and https://c.d/e now	?
+E	GET [^ ]+	GET /x.html end	?
+E	a[^ ]+	aa bb axy	?
+E	httpx?[^ ]+	http httpx1 z	?
+E	th[a-z]+	the theory of this month	?
+E	ab[cd]+	zabcd ab abccd x	?
+E	aba[a-z]+	abababxy zz abaq	?
+E	ere[a-z]*	where there were here	?
+Ei	the	The quick THE brown tHe fox	?
+Ei	ab	AB ab Ba aB xy	?
+Ei	a1b	A1B a1b xa1 zz	?

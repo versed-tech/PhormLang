@@ -1,0 +1,153 @@
+// The destination matrix: a value built in place goes only
+// into the storage advertised for it, never into storage advertised for an enclosing expression.
+//
+// IRGen advertised a destination ambiently (currentDestSlot_) and any producer below the
+// advertiser took it on its own type alone. A sub-expression that is NOT the value -- the base of a
+// field or payload access, a block's non-trailing statement, a statement of an inline body -- took
+// it, built a value of another type and size there, and the enclosing expression then read its own
+// value out of the wrong bytes: `Big x = { mkhuge(9); mkbig(7) };` was 9 9 9, `c ? mkj().Arr : none`
+// returned an array of length 512. Ownership was announced the same way, so a ternary of
+// non-copyable temporaries in a struct-literal field or an enum payload read as a borrow and was
+// cloned (an internal error).
+//
+// Each cell is a #noinline function with canary locals on both sides of the destination, run with
+// the condition true and false, value-checked. Shapes: a field of a call result at offset 0 and at
+// offset 8, an enum payload of a call result, an element of a call result's buffer, an owned field
+// of a call result, a non-trailing block statement producing a larger value, an inline body's
+// statement producing one. Containers: a ternary's then and else arm, a block's trailing value,
+// bare. Positions: initializer, assignment, argument, return. The ownership half (a ternary of
+// owned temporaries in a literal field or payload) is dest_ownership_selftest. The allocation
+// ledger (on in Release) fails the run on a leak or a double free.
+import array;
+import string;
+import testkit;
+
+struct Big { i64 a; i64 b; i64 c; }
+struct Outer { i64 n; Big inner; i64 z; }          // inner at offset 8
+struct First { Big inner; i64 z; }                  // inner at offset 0
+struct Huge { i64 h0; i64 h1; i64 h2; i64 h3; i64 h4; i64 h5; }
+struct Tab { Big<4> rows; i64 n; }
+struct Named { i64 k; string name; }                // an owned field at offset 8
+enum Boxed { empty, full(Big) }                     // the payload at offset 1, after the tag
+
+#noinline function mkbig(i64 v) -> Big { Big r; r.a = v; r.b = v + 1; r.c = v + 2; return r; }
+#noinline function mkouter(i64 v) -> Outer { Outer o; o.n = 100 + v; o.inner = mkbig(v); o.z = 200 + v; return o; }
+#noinline function mkfirst(i64 v) -> First { First f; f.inner = mkbig(v); f.z = 300 + v; return f; }
+#noinline function mkhuge(i64 v) -> Huge { Huge h; h.h0 = v; h.h1 = v; h.h2 = v; h.h3 = v; h.h4 = v; h.h5 = v; return h; }
+#noinline function mktab(i64 v) -> Tab { Tab t; t.rows[1] = mkbig(v); t.n = 55; return t; }
+#noinline function mknamed(i64 v) -> Named { Named n; n.k = v; n.name = `named-well-past-inline-storage-{v}`; return n; }
+#noinline function mkboxed(i64 v) -> Boxed { return Boxed::full(mkbig(v)); }
+
+function is_big(const Big x, i64 v) -> bool { return x.a == v && x.b == v + 1 && x.c == v + 2; }
+
+// The value a cell wants: 7 from the producer under test, 1 from the plain arm.
+function want(bool c) -> i64 { return c ? 7 : 1; }
+
+// Canary words around a destination: any write past it lands in one of them.
+struct Fence { i64 w0; i64 w1; i64 w2; i64 w3; }
+function fence() -> Fence { Fence f; f.w0 = 0x1111; f.w1 = 0x2222; f.w2 = 0x3333; f.w3 = 0x4444; return f; }
+function intact(const Fence f) -> bool { return f.w0 == 0x1111 && f.w1 == 0x2222 && f.w2 == 0x3333 && f.w3 == 0x4444; }
+
+// --- a field of a call result, offset 8, in each position ---
+#noinline function field_init(bool c) -> bool {
+    Fence lo = fence(); Big other = mkbig(1); Big x = c ? mkouter(7).inner : other; Fence hi = fence();
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+#noinline function field_else(bool c) -> bool {
+    Fence lo = fence(); Big other = mkbig(1); Big x = c ? other : mkouter(7).inner; Fence hi = fence();
+    return is_big(x, c ? 1 : 7) && intact(lo) && intact(hi);
+}
+#noinline function field_assign(bool c) -> bool {
+    Fence lo = fence(); Big other = mkbig(1); Big x = mkbig(50); Fence hi = fence();
+    x = c ? mkouter(7).inner : other;
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+#noinline function take_big(const Big x, i64 v) -> bool { return is_big(x, v); }
+#noinline function field_arg(bool c) -> bool {
+    Fence lo = fence(); Big other = mkbig(1); Fence hi = fence();
+    return take_big(c ? mkouter(7).inner : other, want(c)) && intact(lo) && intact(hi);
+}
+#noinline function field_ret_of(bool c) -> Big { Big other = mkbig(1); return c ? mkouter(7).inner : other; }
+#noinline function field_return(bool c) -> bool {
+    Fence lo = fence(); Big x = field_ret_of(c); Fence hi = fence();
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+// offset 0: right by luck before, and it overran the destination
+#noinline function first_ret_of(bool c) -> Big { Big other = mkbig(1); return c ? mkfirst(7).inner : other; }
+#noinline function first_return(bool c) -> bool {
+    Fence lo = fence(); Big x = first_ret_of(c); Fence hi = fence();
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+
+// --- other bases: an enum payload, a buffer element, an owned field ---
+#noinline function payload_ret_of(bool c) -> Big { Big other = mkbig(1); return c ? mkboxed(7).full : other; }
+#noinline function payload_return(bool c) -> bool {
+    Fence lo = fence(); Big x = payload_ret_of(c); Fence hi = fence();
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+#noinline function payload_init(bool c) -> bool {
+    Fence lo = fence(); Big other = mkbig(1); Big x = c ? mkboxed(7).full : other; Fence hi = fence();
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+#noinline function element_init(bool c) -> bool {
+    Fence lo = fence(); Big other = mkbig(1); Big x = c ? mktab(7).rows[1] : other; Fence hi = fence();
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+#noinline function owned_field_init(bool c) -> bool {
+    string other = "plain";
+    string s = c ? mknamed(7).name : other;
+    return c ? s == "named-well-past-inline-storage-7" : s == "plain";
+}
+
+// --- block expressions: the trailing value, and a statement before it ---
+#noinline function block_trailing_field(bool c) -> bool {
+    Fence lo = fence(); Big x = { i64 q = 3; mkouter(7).inner }; Fence hi = fence();
+    return is_big(x, 7) && intact(lo) && intact(hi);
+}
+#noinline function block_statement(bool c) -> bool {
+    Fence lo = fence(); Big x = { mkhuge(9); mkbig(7) }; Fence hi = fence();
+    return is_big(x, 7) && intact(lo) && intact(hi);
+}
+#noinline function block_declaration(bool c) -> bool {
+    Fence lo = fence(); Big x = { i64 n = mkhuge(9).h5; mkbig(n - 2) }; Fence hi = fence();
+    return is_big(x, 7) && intact(lo) && intact(hi);
+}
+#noinline function block_arm(bool c) -> bool {
+    Fence lo = fence(); Big other = mkbig(1);
+    Big x = c ? { i64 n = mkhuge(9).h5; mkbig(n - 2) } : other; Fence hi = fence();
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+
+// --- an inline body's statement producing a larger value ---
+#inline function pass_through(Outer* o) -> Outer* {
+    i64 n = mkhuge(9).h5;
+    return o;
+}
+#noinline function inline_body(bool c) -> bool {
+    Fence lo = fence(); Big other = mkbig(1); Outer o = mkouter(7);
+    Big x = c ? pass_through(&o).inner : other; Fence hi = fence();
+    return is_big(x, want(c)) && intact(lo) && intact(hi);
+}
+
+function main() -> int {
+    int fails = 0;
+    for [true, false] : c {
+        const string k = `c {*c}`;
+        fails += ok(`field of a call, initializer ({k})`, field_init(*c));
+        fails += ok(`field of a call, else arm ({k})`, field_else(*c));
+        fails += ok(`field of a call, assignment ({k})`, field_assign(*c));
+        fails += ok(`field of a call, argument ({k})`, field_arg(*c));
+        fails += ok(`field of a call, return ({k})`, field_return(*c));
+        fails += ok(`field at offset 0 of a call, return ({k})`, first_return(*c));
+        fails += ok(`enum payload of a call, return ({k})`, payload_return(*c));
+        fails += ok(`enum payload of a call, initializer ({k})`, payload_init(*c));
+        fails += ok(`buffer element of a call ({k})`, element_init(*c));
+        fails += ok(`owned field of a call ({k})`, owned_field_init(*c));
+        fails += ok(`block trailing field of a call ({k})`, block_trailing_field(*c));
+        fails += ok(`block statement producing a larger value ({k})`, block_statement(*c));
+        fails += ok(`block declaration reading a larger value ({k})`, block_declaration(*c));
+        fails += ok(`block as a ternary arm ({k})`, block_arm(*c));
+        fails += ok(`inline body statement producing a larger value ({k})`, inline_body(*c));
+    }
+    return fails;
+}

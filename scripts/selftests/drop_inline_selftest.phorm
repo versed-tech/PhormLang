@@ -1,0 +1,125 @@
+// Self-test: a destructor body expanded at its DROP sites (inline-drops) must
+// behave exactly like the call it replaces.
+// Passes at default flags too; the gate runs it with PHORM_INLINE_DROPS=1 as well.
+import string;
+import array;
+import fs;
+import os;
+import testkit;
+import test_env;
+
+string g_log;
+
+// --- a user destructor with an observable side effect ----------------------------
+struct Tag { int id; };
+destructor Tag { g_log += `~{this.id}`; }
+function Tag(const Tag* src) -> Tag { Tag t; t.id = src.id; g_log += `c{src.id}`; return t; }
+
+function make_tag(int id) -> Tag { Tag t; t.id = id; return t; }
+
+// --- an owned field plus a user destructor: a DROP inside the expanded body ------
+struct Named { string name; int id; };
+destructor Named { g_log += `~{this.name}`; }
+
+// --- a type that owns an array of itself: expansion must stop after one level -----
+struct Node { int id; Node[] kids; };
+destructor Node { g_log += `n{this.id}`; }
+function Node(const Node* src) -> Node {
+    Node r;
+    r.id = src.id;
+    for 0..len(src.kids) : i { push(&r.kids, src.kids[i]); }
+    return r;
+}
+
+function tree() -> Node {
+    Node root;
+    root.id = 1;
+    Node a;
+    a.id = 2;
+    Node b;
+    b.id = 3;
+    push(&root.kids, a);
+    push(&root.kids, b);
+    return root;
+}
+
+// --- one stack object reached through two slot ids ---------------------------------
+// The loop copies each Entry (the copy constructor gets the Entry's address) and the
+// spliced string destructor reads its `name` field through the field's own address. Escape
+// tracked per slot id makes the field look private, SRA takes a MEM_ZERO for its only write,
+// and the destructor frees nothing: the copied names leak (specstore_selftest).
+function count_names(string dir) -> size_t {
+    size_t n = 0;
+    FsResult<Array<DirEntry>> ls = list_dir(dir);
+    if (ls.tag != FsResult<Array<DirEntry>>::ok) { return 0; }
+    for ls.ok : e {
+        if (e.is_file && ends_with(e.name, string(".phorm"))) { n += len(join(dir, e.name)); }
+    }
+    return n;
+}
+function entries_total() -> size_t {
+    string dir = scratch_dir("drop_inline_selftest");
+    must(write_text(join(dir, "first_fixture_file.phorm"), "x"));
+    must(write_text(join(dir, "second_fixture_file.phorm"), "y"));
+    const size_t n = count_names(dir) - 2 * len(dir);
+    must(remove_all(dir));
+    return n;
+}
+
+function scope_order() -> string {
+    g_log = "";
+    {
+        Tag a = make_tag(1);
+        Tag b = make_tag(2);
+        Tag c = make_tag(3);
+    }
+    return g_log;
+}
+
+// Temporaries die at the end of their statement, newest first (temporary_lifetime_selftest).
+function temporaries() -> string {
+    g_log = "";
+    int sum = make_tag(4).id + make_tag(5).id;
+    g_log += `={sum}`;
+    return g_log;
+}
+
+function moved_from() -> string {
+    g_log = "";
+    {
+        Tag a = make_tag(6);
+        Tag b = a;
+    }
+    return g_log;
+}
+
+function named() -> string {
+    g_log = "";
+    {
+        Named n;
+        n.name = "a name long enough to own a heap buffer, 0123456789";
+        n.id = 7;
+    }
+    return g_log;
+}
+
+function nodes() -> string {
+    g_log = "";
+    { Node t = tree(); }
+    return g_log;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_s("scope exit drops in reverse order", scope_order(), "~3~2~1");
+    // join adds a separator: "first_fixture_file.phorm" 24 + 1, "second_..." 25 + 1.
+    fails += eq_z("a struct field read through its own slot id", entries_total(), 51);
+    fails += eq_s("temporaries dropped at statement end, newest first", temporaries(), "~5~4=9");
+    fails += eq_s("a copy is dropped once per owner", moved_from(), "c6~6~6");
+    fails += eq_s("owned field outlives the user destructor", named(),
+                  "~a name long enough to own a heap buffer, 0123456789");
+    // The two n0 are push's moved-from by-value parameters: a repeat drop is a null drop, and a
+    // user destructor still runs on the zeroed value.
+    fails += eq_s("self-containing type drops every node", nodes(), "n0n0n3n2n1n2n3");
+    return fails;
+}

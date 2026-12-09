@@ -1,0 +1,47 @@
+// Regression: assigning to a GLOBAL buffer of owning elements. The global store took a
+// plain memcpy for every buffer, so it never dropped the old value, and a call's owned
+// temporary was moved in and then dropped as well: `g = f()` double-freed at every size.
+// Owning buffers now take the needsCleanup store paths (move + consume an owned temp,
+// deep-copy a borrow), and the copy there treats a buffer as the address it is.
+import array;
+import testkit;
+
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+
+function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+
+function mk2(int a, int b) -> int[]<2> {
+    int[]<2> r;
+    push(r[0], a);
+    push(r[1], b);
+    return r;
+}
+
+int[]<1> g_one;
+int[]<2> g_two;
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    push(g_one[0], 5);
+    g_one = mk1(1, 2);
+    fails += eq_i("8-byte global from a call, over an old value", total(g_one), 3);
+    g_two = mk2(3, 4);
+    fails += eq_i("16-byte global from a call", g_two[0][0] + g_two[1][0], 7);
+
+    int[]<1> x = mk1(10, 20);
+    g_one = x;
+    push(x[0], 9);
+    fails += eq_i("global from a variable is a copy", total(g_one), 30);
+    fails += eq_i("...and the variable keeps its own", total(x), 39);
+    return fails;
+}

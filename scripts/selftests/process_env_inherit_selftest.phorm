@@ -1,0 +1,55 @@
+// `RunOpts.env_keys` ADD TO the parent's environment unless `env_replace` is set: a child
+// given one env_key still sees the parent's other variables. The self-test and conphorm
+// runners rely on exactly this, and it is what lets a gate's environment reach every stage.
+import array;
+import string;
+import os;
+import process;
+import testkit;
+
+function child_env(RunOpts* opts) -> string {
+    string[] argv;
+#if (PLATFORM == "Windows")
+    argv.push("cmd");
+    argv.push("/c");
+    argv.push("set");
+#else
+    argv.push("env");
+#endif
+    ProcResult<ProcessResult> r = process.run(&argv, *opts);
+    if (r.tag != ProcResult<ProcessResult>::ok) { return ""; }
+    ProcessResult pr = move(r.ok);
+    return len(pr.stdout) > size_t(0) ? string(begin(pr.stdout), len(pr.stdout)) : string("");
+}
+
+function main() -> int {
+    int fails = 0;
+    // The runner always sets it for this test; the test does not list it below.
+    string modulesPath = getenv_or("PHORM_MODULES_PATH", "");
+    fails += ok("this test has PHORM_MODULES_PATH to inherit", modulesPath.len() > 0);
+    string inherited = `PHORM_MODULES_PATH={modulesPath}`;
+
+    RunOpts merged = RunOpts();
+    merged.env_keys.push("ZZ_LISTED");
+    merged.env_vals.push("listed");
+    string out = child_env(&merged);
+    fails += ok("a listed variable reaches the child", contains(out, string("ZZ_LISTED=listed")));
+    fails += ok("an unlisted parent variable reaches it too", contains(out, inherited));
+
+    RunOpts replaced = RunOpts();
+    replaced.env_replace = true;
+    replaced.env_keys.push("ZZ_LISTED");
+    replaced.env_vals.push("listed");
+#if (PLATFORM == "Windows")
+    // cmd needs its system variables to start at all.
+    replaced.env_keys.push("SystemRoot");
+    replaced.env_vals.push(getenv_or("SystemRoot", "C:\\Windows"));
+#else
+    replaced.env_keys.push("PATH");
+    replaced.env_vals.push(getenv_or("PATH", "/usr/bin:/bin"));
+#endif
+    string only = child_env(&replaced);
+    fails += ok("env_replace: the listed variable arrives", contains(only, string("ZZ_LISTED=listed")));
+    fails += ok("env_replace: an unlisted parent variable does not", !contains(only, inherited));
+    return fails;
+}

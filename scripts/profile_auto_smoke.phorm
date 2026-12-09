@@ -1,0 +1,42 @@
+// Smoke test for the `PHORM_AUTO_PROFILE=1` auto-instrument mode
+// (type_checker.cpp Pass 0). Without manual `@profile` on any
+// function, every script-level function gets wrapped at type-
+// check time.
+//
+// Run with the env var:
+//   PHORM_AUTO_PROFILE=1 phorm scripts/profile_auto_smoke.phorm
+//
+// Without the env var the assertion at the end FAILS (expected
+// -- this test exists to verify the env-driven path works).
+// Plain `phorm scripts/profile_auto_smoke.phorm` runs main but
+// records no zones; the bottom-of-function count check fires
+// the FAIL line in that case. Run with the env var set.
+import profile;
+
+function leaf(int n) -> int {
+    return n + 1;
+}
+
+function middle(int n) -> int {
+    return leaf(n) * 2;
+}
+
+function main() -> int {
+    int r = middle(3);
+    if (r != 8) { print(`FAIL: middle(3) expected 8, got {r}`); return 1; }
+    print(`r={r}`);
+
+    // `main` is auto-wrapped too, but its ZoneStat doesn't land
+    // until the destructor runs at function exit -- which is
+    // AFTER this report call. So we expect leaf + middle here
+    // (2 zones) and verify `middle.parent == "main"` to prove
+    // main was wrapped.
+    if (profile_zone_count() != 2) {
+        print(`FAIL: expected 2 finished zones (leaf, middle), got {profile_zone_count()}`);
+        return 1;
+    }
+    print("OK: 2 finished zones recorded");
+
+    profile_report();
+    return 0;
+}

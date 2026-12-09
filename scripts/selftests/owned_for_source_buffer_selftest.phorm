@@ -1,0 +1,28 @@
+// Regression: a container-for over an OWNED TEMPORARY owning buffer of 8 bytes
+// (`for mk() : v` with mk returning `int[]<1>`) must not free a stack address. The
+// temporary is moved into a loop-owned slot; storing a `size <= 8` source as a register
+// value is wrong for an `int[]<1>`, which is address-carried: the slot gets the
+// temporary's ADDRESS and the loop's drop frees it ("phorm_free: pointer ... was never
+// allocated").
+import array;
+import testkit;
+
+function mk(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+
+function main() -> int {
+    int fails = 0;
+    int n = 0;
+    int s = 0;
+    for mk(11, 12) : v {
+        n += 1;
+        s += int(len(v)) + v[0] + v[1];
+    }
+    fails += eq_i("one element in an int[]<1>", n, 1);
+    fails += eq_i("the element's contents", s, 2 + 11 + 12);
+    return fails;
+}

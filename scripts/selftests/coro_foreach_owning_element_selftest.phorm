@@ -1,0 +1,71 @@
+// Regression: the element of a `for coro : x` loop over a coroutine yielding an owning
+// value or a value over 8 bytes.
+//   - It is bound to a register holding the element's ADDRESS, which must be marked as
+//     one, or a call that is not inlined takes the register for the value and spills it.
+//   - It must be dropped. Each resume hands the loop a value it owns (the yield moved it
+//     out of the coroutine). The runner's allocation ledger catches a leak here.
+import array;
+import string;
+import testkit;
+
+#noinline function slen(string s) -> int { return int(len(s)); }
+#noinline function first(string s) -> int { return s[0]; }
+#noinline function alen(int[] a) -> int { return int(len(a)); }
+
+struct Wide { int a; int b; int c; }
+#noinline function wsum(Wide w) -> int { return w.a + w.b + w.c; }
+function Wide(int a, int b, int c) -> Wide {
+    Wide r;
+    r.a = a;
+    r.b = b;
+    r.c = c;
+    return r;
+}
+
+coroutine words() -> string {
+    string a = "hello, a string past the inline size";
+    yield a;
+    string b = "world, a second heap-held string";
+    yield b;
+}
+coroutine arrays() -> int[] {
+    int[] a;
+    push(a, 1);
+    push(a, 2);
+    yield a;
+    int[] b;
+    push(b, 3);
+    yield b;
+}
+coroutine wides() -> Wide {
+    yield Wide(1, 2, 3);
+    yield Wide(10, 20, 30);
+}
+
+function main() -> int {
+    int fails = 0;
+    int n = 0;
+    int f = 0;
+    for words() : w {
+        n += slen(w);
+        f += first(w);
+    }
+    fails += eq_i("yielded string lengths", n, 36 + 32);
+    fails += eq_i("yielded string first chars", f, int('h') + int('w'));
+
+    int an = 0;
+    for arrays() : a { an += alen(a); }
+    fails += eq_i("yielded int[] locals", an, 3);
+
+    int early = 0;
+    for words() : w {
+        early += slen(w);
+        break;
+    }
+    fails += eq_i("break after the first element", early, 36);
+
+    int s = 0;
+    for wides() : v { s += wsum(v); }
+    fails += eq_i("yielded 12-byte struct", s, 66);
+    return fails;
+}

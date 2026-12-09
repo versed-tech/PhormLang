@@ -1,0 +1,7 @@
+import string;
+struct Pt { int x; int y; }
+function main() -> int {
+    Pt acc; acc.x = 0; acc.y = 0;
+    for 0..8 : i { acc.x = acc.x + int(i); acc.y = acc.y + int(i) * 2; }
+    print(`r={acc.x} {acc.y}`); return 0;
+}

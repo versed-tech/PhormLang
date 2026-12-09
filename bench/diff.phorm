@@ -1,0 +1,101 @@
+// bench/diff.phorm — side-by-side asm column renderer.
+//
+// Takes a Column[] (one per compiler, each carrying the raw asm in
+// `asm_text`) and renders the listings side by side, one row per
+// source line, with a fixed per-column width. Padded/truncated to
+// fit. The mnemonic counts report tells you WHAT differs across
+// compilers; this view tells you WHERE.
+//
+// Layout (4 columns × 36-wide each, default):
+//   phorm                                | gcc-O2                              | clang-O2                            | msvc-O2
+//   -------------------------------------+-------------------------------------+-------------------------------------+----------
+//   format binary                        |  push rbp                           |  push rbp                           |  push rbp
+//   use64                                |  mov rbp, rsp                       |  mov rbp, rsp                       |  ...
+//   .L_0:                                |  ...                                |  ...                                |  ...
+//
+// Truncation: lines longer than (width - 1) chars get a trailing `…`
+// marker (Unicode horizontal ellipsis) so the column boundary stays
+// crisp.
+
+import array;
+import string;
+import compiler;
+
+import analyze;
+import report;
+import textdiff;   // shared split_lines / fit (and the LCS diff, used by phase_diff)
+
+// =============================================================================
+// Tuning
+// =============================================================================
+
+const int DEFAULT_COL_WIDTH = 36;   // per-column cell width including the
+                                    // trailing separator (`|` or final `\n`).
+const int MIN_COL_WIDTH     = 12;   // anything below this is unreadable.
+
+// =============================================================================
+// Main renderer
+// =============================================================================
+//
+// `split_lines` / `fit` come from the shared textdiff module. The lines are VIEWS into each column's `asm_text`, so we
+// index the original `cols` (never a loop-copy) to keep them alive for the
+// whole render — `cols` is the parameter and outlives the returned string.
+
+export function format_diff(Column[] cols, int col_width) -> string {
+    if (empty(cols)) { return "(no columns to diff)\n"; }
+    if (col_width < MIN_COL_WIDTH) { col_width = MIN_COL_WIDTH; }
+    int ncols = int(len(cols));
+
+    // Tokenize each column up front so we can address row N of each in
+    // O(1) and walk all columns row-by-row.
+    string_view[][] columnLines;
+    int maxLines = 0;
+    int ci = 0;
+    while (ci < ncols) {
+        string_view[] lines = split_lines(view(cols[ci].asm_text));
+        int n = int(len(lines));
+        if (n > maxLines) { maxLines = n; }
+        push(columnLines, lines);
+        ++ci;
+    }
+
+    string out = "";
+
+    // Header row — column names.
+    ci = 0;
+    while (ci < ncols) {
+        append(out, fit(view(cols[ci].name), col_width));
+        if (ci + 1 < ncols) { append(out, "│"); }
+        ++ci;
+    }
+    append(out, "\n");
+
+    // Separator row.
+    ci = 0;
+    while (ci < ncols) {
+        int i = 0;
+        while (i < col_width) { append(out, "─"); ++i; }
+        if (ci + 1 < ncols) { append(out, "┼"); }
+        ++ci;
+    }
+    append(out, "\n");
+
+    // Body rows — line N of every column, side by side.
+    int row = 0;
+    while (row < maxLines) {
+        int c2 = 0;
+        while (c2 < ncols) {
+            string_view cell = "";
+            if (row < int(len(columnLines[c2]))) {
+                cell = columnLines[c2][row];
+            }
+            append(out, fit(cell, col_width));
+            if (c2 + 1 < ncols) { append(out, "│"); }
+            ++c2;
+        }
+        append(out, "\n");
+        ++row;
+    }
+
+    return out;
+}

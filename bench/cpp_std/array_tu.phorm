@@ -1,0 +1,56 @@
+// array_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured, matched
+// operation-for-operation against bench/cpp_std/array_tu.cpp.
+//
+// The exerciser body lives in `exercise.phorm`, shared with the baseline TU and with every
+// generated rung of the element-type ladder. This file contributes only the ELEMENT TYPES
+// and the calls that specialize over them.
+//
+// Element types mirror array_tu.cpp: a scalar (memcpy path, no cleanup), a trivial
+// aggregate, and an OWNING type that forces the per-element assign path and real
+// destructor recursion. The third is what an int-only generated corpus cannot produce.
+//
+// IMPORTS ONLY `array`, NOT `std` -- the fairness requirement. A C++ TU pays for the
+// headers it includes and nothing else, so the Phorm side must pay for the modules it
+// actually uses and nothing else. `import std;` compiles all 34 modules (deque, umap,
+// datetime, fs, ...), none of which this corpus touches, and buries the array cost under
+// a fixed overhead ~30x its size. `import array;` pulls array + fmt_min only.
+//
+// That is also why `Owning` holds an `int[]` rather than a `string`: the string module
+// drags in `hash`, and `io` (for print) drags in string + result. An owning `int[]` field
+// gives the same destructor recursion and the same per-element assign path, for one module.
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+import array;
+import exercise;
+
+struct Point {
+    int x;
+    int y;
+};
+
+operator == (Point a, Point b) -> bool { return a.x == b.x && a.y == b.y; }
+
+struct Owning {
+    int[] tags;
+};
+
+operator == (Owning a, Owning b) -> bool { return len(a.tags) == len(b.tags); }
+
+function main() -> int {
+    size_t acc = 0;
+    acc += exercise(7, 11);
+    Point p1; p1.x = 1; p1.y = 2;
+    Point p2; p2.x = 3; p2.y = 4;
+    acc += exercise(p1, p2);
+    // Distinct lengths so `find`/`contains`/`==` take both branches under operator ==.
+    Owning o1;
+    push(o1.tags, 1);
+    Owning o2;
+    push(o2.tags, 1);
+    push(o2.tags, 2);
+    acc += exercise(o1, o2);
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form" and
+    // anything else means "did not". `exercise<T>` returns 298 for every element type (the
+    // derivation is in README.md), so three types give 894. See array_tu.cpp for why a
+    // difference and not a reduction: a difference is the same expression in both languages.
+    return int(acc) - 894;
+}

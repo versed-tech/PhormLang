@@ -1,0 +1,89 @@
+version = 1
+
+# Everything is the project's own unless a later entry says otherwise (the last matching entry
+# wins). Third-party components: THIRD_PARTY_NOTICES.md; licence texts: LICENSES/.
+# LicenseRef-Phorm is the project's licence, LICENSE at the root: the MIT License with an
+# exception for compiled programs (REUSE 3.3 has no syntax for a custom exception to MIT).
+
+[[annotations]]
+path = "**"
+SPDX-FileCopyrightText = "Marc Paschover"
+SPDX-License-Identifier = "LicenseRef-Phorm"
+
+# ---- Data and binaries from other projects ----
+
+[[annotations]]
+path = "scripts/modules/unicode_data/**"
+SPDX-FileCopyrightText = "1991-2026 Unicode, Inc."
+SPDX-License-Identifier = "Unicode-3.0"
+
+[[annotations]]
+path = "bench/regex/corpus/fowler_*.dat"
+SPDX-FileCopyrightText = ["AT&T Corp. (Glenn Fowler's regex tests)", "The Go Authors"]
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "conphorm/catch.hpp"
+SPDX-FileCopyrightText = ["2022 Two Blue Cubes Ltd.", "Catch2 Authors"]
+SPDX-License-Identifier = "BSL-1.0"
+
+[[annotations]]
+path = "deps/sqlite3.dll"
+SPDX-FileCopyrightText = "The SQLite authors (public domain)"
+SPDX-License-Identifier = "blessing"
+
+[[annotations]]
+path = "deps/zlib1.dll"
+SPDX-FileCopyrightText = "1995-2024 Jean-loup Gailly and Mark Adler"
+SPDX-License-Identifier = "Zlib"
+
+[[annotations]]
+path = "deps/pcre2-8.dll"
+SPDX-FileCopyrightText = ["1997-2007 University of Cambridge", "2007-2024 Philip Hazel", "2009-2024 Zoltan Herczeg"]
+SPDX-License-Identifier = "BSD-3-Clause WITH PCRE2-exception"
+
+[[annotations]]
+path = "scripts/modules/raylib.dll"
+SPDX-FileCopyrightText = "2013-2024 Ramon Santamaria (@raysan5)"
+SPDX-License-Identifier = "Zlib"
+
+[[annotations]]
+path = "scripts/bindgen/testdata/raylib/raylib.h"
+SPDX-FileCopyrightText = "2013-2026 Ramon Santamaria (@raysan5)"
+SPDX-License-Identifier = "Zlib"
+
+[[annotations]]
+path = "scripts/fonts/**"
+SPDX-FileCopyrightText = "2015-2026 Renzhi Li (Belleve Invis)"
+SPDX-License-Identifier = "OFL-1.1"
+
+[[annotations]]
+path = ["tools/case12_x_x.py", "tools/fuzzing.py"]
+SPDX-FileCopyrightText = "typedef int GmbH (Autobahn testsuite)"
+SPDX-License-Identifier = "Apache-2.0"
+
+# ---- Our code containing or derived from other projects' code ----
+
+[[annotations]]
+path = "scripts/modules/raylib.phorm"
+SPDX-FileCopyrightText = ["Marc Paschover", "2013-2026 Ramon Santamaria (@raysan5)"]
+SPDX-License-Identifier = "(LicenseRef-Phorm) AND Zlib"
+
+[[annotations]]
+path = [
+    "scripts/modules/eigen.phorm", "scripts/modules/banded.phorm", "scripts/modules/lu.phorm",
+    "scripts/modules/bidiag.phorm", "scripts/modules/svd.phorm", "scripts/modules/householder.phorm",
+    "scripts/modules/lapack_aux.phorm",
+]
+SPDX-FileCopyrightText = [
+    "Marc Paschover",
+    "1992-2023 The University of Tennessee and The University of Tennessee Research Foundation",
+    "2000-2023 The University of California Berkeley",
+    "2006-2023 The University of Colorado Denver",
+]
+SPDX-License-Identifier = "(LicenseRef-Phorm) AND BSD-3-Clause"
+
+[[annotations]]
+path = "transphorm/cfg/transforms/chain_placement.cpp"
+SPDX-FileCopyrightText = ["Marc Paschover", "The LLVM Project contributors"]
+SPDX-License-Identifier = "(LicenseRef-Phorm) AND Apache-2.0 WITH LLVM-exception"

@@ -1,0 +1,72 @@
+// Smoke test for process.phorm
+import std;
+import process;
+
+// The platform's shell running `line`: cmd.exe /c on Windows, sh -c elsewhere.
+function shell(const string line) -> string[] {
+    #if (PLATFORM == "Windows")
+    return ["cmd.exe", "/c", line];
+    #else
+    return ["sh", "-c", line];
+    #endif
+}
+
+function main() -> int {
+    // ----- 1. Basic capture -----
+    {
+        string[] cmd = shell("echo hello world");
+        ProcResult<ProcessResult> r = run(&cmd, .{});
+        if (r.tag == Result<string, ProcessResult>::error) {
+            print(`FAIL 1: {r.error}`);
+            return 1;
+        }
+        ProcessResult res = r.ok;
+        print(`1. exit={res.exit_code} stdout_bytes={len(res.stdout)}`);
+        if (res.exit_code != 0) { print("FAIL 1: nonzero exit"); return 1; }
+    }
+
+    // ----- 2. Start failure (program doesn't exist) -----
+    {
+        string[] cmd = ["definitely_not_a_real_program_xyz.exe"];
+        ProcResult<ProcessResult> r = run(&cmd, .{});
+        if (r.tag != Result<string, ProcessResult>::error) {
+            print("FAIL 2: expected start failure");
+            return 1;
+        }
+        print(`2. start failure (good): {r.error}`);
+    }
+
+    // ----- 3. Nonzero exit (not a start failure) -----
+    {
+        string[] cmd = shell("exit 42");
+        ProcResult<ProcessResult> r = run(&cmd, .{});
+        if (r.tag == Result<string, ProcessResult>::error) {
+            print(`FAIL 3: {r.error}`);
+            return 1;
+        }
+        if (r.ok.exit_code != 42) {
+            print(`FAIL 3: expected exit=42 got {r.ok.exit_code}`);
+            return 1;
+        }
+        print(`3. exit=42 (good)`);
+    }
+
+    // ----- 4. cwd override: the filesystem's root -----
+    {
+        #if (PLATFORM == "Windows")
+        string[] cmd = shell("cd");
+        ProcResult<ProcessResult> r = run(&cmd, .{ cwd: "C:\\" });
+        #else
+        string[] cmd = shell("pwd");
+        ProcResult<ProcessResult> r = run(&cmd, .{ cwd: "/" });
+        #endif
+        if (r.tag == Result<string, ProcessResult>::error) {
+            print(`FAIL 4: {r.error}`);
+            return 1;
+        }
+        print(`4. cwd cd reports {len(r.ok.stdout)} bytes`);
+    }
+
+    print("ALL PASS");
+    return 0;
+}

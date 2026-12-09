@@ -1,0 +1,267 @@
+// Self-test: ring_array module.
+//
+// A ring is mostly index arithmetic, and index arithmetic fails in one specific
+// place: when the live elements WRAP past the end of the block. Everything below
+// is arranged to reach that state rather than to describe it, because a ring
+// that is never driven past its capacity is just an array and every test on it
+// passes for the wrong reason.
+//
+// Three states worth distinguishing, and each has its own section:
+//   - unwrapped   (head + count <= cap) -- the easy case
+//   - wrapped     (head + count >  cap) -- two runs, so two memcpys
+//   - growing WHILE wrapped              -- the case that reads both runs and
+//                                           reassembles them in order
+//
+// The last one is where a plausible-looking implementation goes wrong silently:
+// copying the block straight across preserves the SLOTS but not the ORDER, and
+// the queue then dequeues correctly for a while before going wrong in the
+// middle.
+import ring_array;
+import array;
+import memory;
+import span;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // --- FIFO, the entire point ---
+    {
+        ring_array<int> q;
+        for 0..5 : i { push_back(q, int(i)); }
+        fails += eq_z("five pushed", len(q), 5);
+        fails += ok("not empty", !empty(q));
+
+        int bad = 0;
+        for 0..5 : i {
+            if (*front(q) != int(i)) { bad += 1; }
+            pop_front(q);
+        }
+        fails += eq_i("dequeues in insertion order", bad, 0);
+        fails += ok("and is empty afterwards", empty(q));
+    }
+
+    // --- push_front / pop_back: the other two ends work too ---
+    {
+        ring_array<int> q;
+        push_back(q, 2);
+        push_back(q, 3);
+        push_front(q, 1);
+        push_front(q, 0);
+        fails += eq_z("four elements", len(q), 4);
+        int bad = 0;
+        for 0..4 : i { if (*at(q, i) != int(i)) { bad += 1; } }
+        fails += eq_i("push_front prepends in order", bad, 0);
+
+        fails += eq_i("back is the last", *back(q), 3);
+        pop_back(q);
+        fails += eq_i("pop_back removes it", *back(q), 2);
+        fails += eq_z("and shortens", len(q), 3);
+    }
+
+    // --- capacity: power of two, floor of 8, doubling ---
+    {
+        ring_array<int> q;
+        fails += eq_z("a fresh ring has no block", capacity(q), 0);
+        push_back(q, 1);
+        fails += eq_z("the first push takes the floor of 8", capacity(q), 8);
+        for 0..8 : i { push_back(q, int(i)); }   // 9 total
+        fails += eq_z("and it doubles", capacity(q), 16);
+
+        // The mask indexing is only valid for a power-of-two capacity, so assert
+        // the property rather than the specific numbers above.
+        size_t c = capacity(q);
+        fails += ok("capacity is a power of two", (c & (c - 1)) == 0);
+    }
+
+    // --- WRAPPED: drive head past the middle so the contents straddle the end
+    {
+        ring_array<int> q;
+        for 0..8 : i { push_back(q, int(i)); }     // cap 8, head 0, full
+        fails += eq_z("filled to capacity without growing", capacity(q), 8);
+        for 0..5 : i { pop_front(q); }             // head = 5, count = 3
+        for 0..4 : i { push_back(q, int(100 + i)); } // wraps past slot 7
+
+        fails += eq_z("still within the original block", capacity(q), 8);
+        fails += eq_z("seven live elements", len(q), 7);
+
+        // Expect 5,6,7 then 100..103 -- in that order, across the wrap.
+        int bad = 0;
+        int[] want;
+        want.push(5); want.push(6); want.push(7);
+        want.push(100); want.push(101); want.push(102); want.push(103);
+        for 0..7 : i { if (*at(q, i) != want[i]) { bad += 1; } }
+        fails += eq_i("a wrapped ring indexes in logical order", bad, 0);
+        fails += eq_i("front across the wrap", *front(q), 5);
+        fails += eq_i("back across the wrap", *back(q), 103);
+    }
+
+    // --- GROWING WHILE WRAPPED: the case that reassembles two runs ---
+    // Copying the block across verbatim would preserve slots but not order, and
+    // the queue would then dequeue correctly for the first few and go wrong in
+    // the middle. Checked by draining the whole thing, not by peeking at [0].
+    {
+        ring_array<int> q;
+        for 0..8 : i { push_back(q, int(i)); }
+        for 0..5 : i { pop_front(q); }              // head = 5, count = 3
+        for 0..4 : i { push_back(q, int(100 + i)); }  // wrapped, count = 7
+        push_back(q, 200);                            // 8th: still fits (cap 8)
+        push_back(q, 201);                            // 9th: MUST grow while wrapped
+
+        fails += eq_z("growth doubled the block", capacity(q), 16);
+        fails += eq_z("no element was lost", len(q), 9);
+
+        int[] want;
+        want.push(5); want.push(6); want.push(7);
+        want.push(100); want.push(101); want.push(102); want.push(103);
+        want.push(200); want.push(201);
+        int bad = 0;
+        size_t n = len(q);
+        for 0..n : i {
+            if (*front(q) != want[i]) { bad += 1; }
+            pop_front(q);
+        }
+        fails += eq_i("growing a WRAPPED ring preserves order end to end", bad, 0);
+        fails += ok("and drains completely", empty(q));
+    }
+
+    // --- a long alternating workload, which is what a mailbox actually does ---
+    // Wraps many times over. Cross-checked against a plain counter rather than
+    // an expected array, so the test does not reimplement the ring to check it.
+    {
+        ring_array<int> q;
+        int next_push = 0;
+        int next_pop = 0;
+        int bad = 0;
+        for 0..400 : round {
+            // Push two, pop one: the queue grows slowly while wrapping often.
+            push_back(q, next_push); ++next_push;
+            push_back(q, next_push); ++next_push;
+            if (*front(q) != next_pop) { bad += 1; }
+            pop_front(q);
+            ++next_pop;
+        }
+        fails += eq_i("400 rounds of push-push-pop stay in order", bad, 0);
+        fails += eq_z("and the length is what arithmetic says", len(q), 400);
+
+        // Drain the rest, still in order.
+        int bad2 = 0;
+        while (!empty(q)) {
+            if (*front(q) != next_pop) { bad2 += 1; }
+            pop_front(q);
+            ++next_pop;
+        }
+        fails += eq_i("and the remainder drains in order", bad2, 0);
+        fails += eq_i("every element was seen exactly once", next_pop, next_push);
+    }
+
+    // --- make_contiguous, on a ring that IS wrapped ---
+    {
+        ring_array<int> q;
+        for 0..8 : i { push_back(q, int(i)); }
+        for 0..5 : i { pop_front(q); }
+        for 0..4 : i { push_back(q, int(100 + i)); }   // wrapped, 7 elements
+
+        span<int> s = make_contiguous(q);
+        fails += eq_z("the span covers every element", len(s), 7);
+
+        int[] want;
+        want.push(5); want.push(6); want.push(7);
+        want.push(100); want.push(101); want.push(102); want.push(103);
+        int bad = 0;
+        for 0..7 : i { if (s[i] != want[i]) { bad += 1; } }
+        fails += eq_i("and presents them in logical order", bad, 0);
+
+        // Contiguous means exactly that: walking ONE raw pointer forward yields
+        // logical order. Reading through the span's accessors could pass while
+        // the memory behind it was still wrapped, so this reads the block.
+        int* p = data(s);
+        int gaps = 0;
+        for 0..7 : i { if (*(p +@ i) != want[i]) { gaps += 1; } }
+        fails += eq_i("the span is one contiguous run in memory", gaps, 0);
+
+        // The ring itself still works afterwards.
+        fails += eq_i("the ring still fronts correctly", *front(q), 5);
+        push_back(q, 999);
+        fails += eq_i("and still accepts pushes", *back(q), 999);
+    }
+
+    // --- clear, and reuse afterwards ---
+    {
+        ring_array<int> q;
+        for 0..8 : i { push_back(q, int(i)); }
+        for 0..5 : i { pop_front(q); }
+        for 0..4 : i { push_back(q, int(100 + i)); }   // wrapped before clearing
+        size_t cap_before = capacity(q);
+        clear(q);
+        fails += ok("clear empties", empty(q));
+        fails += eq_z("and keeps the block", capacity(q), cap_before);
+        push_back(q, 42);
+        fails += eq_i("and the ring is reusable", *front(q), 42);
+    }
+
+    // --- empty-ring edges: every operation must be safe ---
+    {
+        ring_array<int> q;
+        pop_front(q);
+        pop_back(q);
+        clear(q);
+        fails += ok("operations on an empty ring are safe", empty(q));
+        fails += eq_z("and it stays empty", len(q), 0);
+        span<int> s = make_contiguous(q);
+        fails += eq_z("make_contiguous on empty is an empty span", len(s), 0);
+    }
+
+    // --- MANAGED elements: no destructor on this type, and none needed ---
+    // `buf` is an ordinary managed field, so the compiler's field cleanup
+    // destroys all `cap` slots. Live elements must be destroyed exactly once and
+    // vacated slots must be zero, or this leaks (missed) or double-frees
+    // (stale). Driven through a wrap AND a growth so both the pop path and the
+    // relinearize path are covered.
+    {
+        size_t base = alloc_live_count();
+        {
+            ring_array<string> q;
+            for 0..8 : i {
+                string* s = push_back(q);
+                *s = "a queued string comfortably past the SSO boundary";
+            }
+            for 0..5 : i { pop_front(q); }
+            for 0..12 : i {
+                string* s = push_back(q);
+                *s = "another queued string well past the SSO boundary";
+            }
+            fails += eq_z("managed ring holds what was pushed", len(q), 15);
+            fails += ok("and it grew", capacity(q) > 8);
+            for 0..7 : i { pop_front(q); }
+            fails += eq_z("after popping seven", len(q), 8);
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("a managed ring frees everything with no destructor of its own",
+                      after, base);
+    }
+
+    // --- managed elements through clear() ---
+    {
+        size_t base = alloc_live_count();
+        {
+            ring_array<string> q;
+            for 0..10 : i {
+                string* s = push_back(q);
+                *s = "cleared string comfortably past the SSO boundary";
+            }
+            for 0..4 : i { pop_front(q); }
+            for 0..6 : i {
+                string* s = push_back(q);
+                *s = "wrapped cleared string past the SSO boundary too";
+            }
+            clear(q);
+            fails += ok("clear empties a managed ring", empty(q));
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("clear destroys every element exactly once", after, base);
+    }
+
+    return fails;
+}

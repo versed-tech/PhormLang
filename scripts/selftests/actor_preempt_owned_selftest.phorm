@@ -1,0 +1,19 @@
+// A module's OWN actor must be preempted inside another module's function it calls: its compile
+// points the call at that function's charging version (resolved where the program links), as a
+// program's actor gets. Before, the module compile left the call plain, and the actor ran the
+// imported loop to the end without a single preemption.
+import string;
+import testkit;
+import xmodp_owner_mod;
+
+// The actor also copies a struct of the leaf module, through its synthesized copy constructor:
+// the leaf's charging build makes no version of that, so its stub resolves to it plain at the
+// link. The sum (the box's 7 and its 35-character name) checks the code ran.
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    int pre = xo_run(400000);
+    fails += ok(`a module's own actor is preempted inside an imported loop ({pre} preemptions)`, pre > 0);
+    fails += eq_i("the actor's calls through stubs, one resolved plain, compute their value", xo_last_sum(), 42);
+    return fails;
+}

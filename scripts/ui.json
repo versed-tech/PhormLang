@@ -1,0 +1,27 @@
+{
+  "comment": [
+    "The demo's LIVE config -- deliberately small. It carries only what this app",
+    "wants that differs from the kit's defaults, so reading it tells you exactly",
+    "what was changed and why.",
+    "",
+    "For the full documented set of every section and key, see ui.sample.json",
+    "beside this file. Copy from there, not from here.",
+    "",
+    "Loaded from the path in UI_CONFIG, else ui.json BESIDE THE SCRIPT."
+  ],
+
+  "font": {
+    "comment": "Kit default is 18, which carries a 1080p assumption and renders small on a HiDPI panel. The faces are the repo's SUBSET Iosevka and Aile (scripts/fonts, ~229 KB each, made by scripts/ttf_subset.phorm) rather than the 10.8 MB files the kit probes for; paths are relative to the repo root, where the demos must be launched anyway.",
+    "path": "scripts/fonts/Iosevka-Regular.ttf",
+    "boldPath": "scripts/fonts/Iosevka-Bold.ttf",
+    "sansPath": "scripts/fonts/IosevkaAile-Regular.ttf",
+    "sansBoldPath": "scripts/fonts/IosevkaAile-Bold.ttf",
+    "size": 24
+  },
+
+  "window": {
+    "comment": "Kit default is 1280x800. Wider and taller: this demo opens already split three ways, so it needs room in both directions before any pane has to start truncating.",
+    "width": 1800,
+    "height": 1200
+  }
+}

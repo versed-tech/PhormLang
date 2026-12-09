@@ -1,0 +1,77 @@
+// exercise_uset.phorm -- the ONE Phorm uset exerciser body, the twin of exercise_uset.hpp.
+//
+// TAKES THE ELEMENTS AS AN ARRAY rather than generating them, which is the difference from
+// exercise_umap's key exemplar. A set's element type is not required to support arithmetic --
+// a managed, user-hashable struct is a perfectly good element, and it is the one on the
+// vacated-slot path -- so the caller supplies 65 distinct elements and the
+// body stays generic over anything hashable. Members are elems[0..63]; elems[64] is ABSENT.
+//
+// THE SEQUENCE IS BUILT TO BE PREDICTABLE IN CLOSED FORM. Every term folded into `acc` is a
+// length, a flag or a count -- never a bucket-array capacity, which is a growth-policy
+// artifact (and uset grows at 7/8 where umap grows at 3/4), and never anything
+// address-derived. With 64 members the body must return
+//
+//     exercise_uset(elems) == 293
+//
+// for EVERY element type, derived in README.md. Two runs agreeing proves the two ports match
+// each other; only the predicted value proves either is right.
+//
+// Kept in lockstep with exercise_uset.hpp: same operations, same order.
+import uset;
+import array;
+
+// 64 members forces several growths off the 16-slot minimum at a 7/8 load factor, so rehash
+// and Robin Hood displacement both run, while staying small enough to count by hand.
+export const size_t USET_N = 64;
+
+export function<T> exercise_uset(T[] elems) -> size_t {
+    size_t acc = 0;
+
+    uset<T> s;
+    acc += len(s);                                  // 0
+    if (empty(s)) { acc += 1; }                     // +1
+
+    for 0..USET_N : i { add(s, elems[i]); }
+    acc += len(s);                                  // +64
+
+    // A duplicate add reports false and must NOT change the count.
+    if (!add(s, elems[0])) { acc += 1; }            // +1
+    acc += len(s);                                  // +64
+
+    if (contains(s, elems[0])) { acc += 1; }        // +1
+    if (!contains(s, elems[USET_N])) { acc += 1; }  // +1
+
+    // Remove every even-indexed member. Backward-shift deletion has to keep every surviving
+    // probe path intact, which the reads after this depend on.
+    size_t removed = 0;
+    for (size_t i = 0; i < USET_N; i += 2) {
+        if (remove(s, elems[i])) { removed += 1; }
+    }
+    acc += removed;                                 // +32
+    acc += len(s);                                  // +32
+
+    // Every survivor still findable is the check that the shift did not break a probe path.
+    size_t found = 0;
+    for (size_t i = 1; i < USET_N; i += 2) {
+        if (contains(s, elems[i])) { found += 1; }
+    }
+    acc += found;                                   // +32
+
+    uset<T> cp = s;                                 // deep copy, layout preserved
+    acc += len(cp);                                 // +32
+
+    size_t seen = 0;
+    USetIter<T> it = begin(s);
+    USetIter<T> stop = end(s);
+    while (it != stop) {
+        seen += 1;
+        advance(&it);
+    }
+    acc += seen;                                    // +32
+
+    clear(s);
+    if (empty(s)) { acc += 1; }                     // +1
+    acc += len(s);                                  // +0
+
+    return acc;                                     // 293
+}

@@ -1,0 +1,45 @@
+// Smoke test for the per-actor ActorState::profileProducer slot
+// in platphorm/actor_runtime.h. Verifies three properties:
+//
+//   1. Main thread (no current actor) sees a null slot.
+//   2. An actor's slot survives a receive() yield + resume.
+//   3. After the actor returns, main's slot is still null
+//      (no leakage from the actor's slot into the main thread's
+//      view).
+//
+// The runtime already swaps `g_currentActorState` on every
+// context switch; the field rides that machinery for free.
+
+actor slot_holder() receives int {
+    u8* marker = alloc(16);
+    _actor_profile_set(marker);
+    int kick = receive();
+    u8* observed = _actor_profile_get();
+    if (observed ==@ marker) {
+        print("OK: actor slot preserved across yield");
+    } else {
+        print("FAIL: actor slot lost across yield");
+    }
+    free(marker);
+}
+
+function main() -> int {
+    u8* main_slot = _actor_profile_get();
+    if (main_slot !=@ null) {
+        print("FAIL: main thread saw non-null slot before any actor");
+        return 1;
+    }
+    print("OK: main slot is null pre-spawn");
+
+    actor<slot_holder>* h = spawn(slot_holder);
+    send(h, 1);
+    wait_for_actor(h, 60000);
+
+    main_slot =@ _actor_profile_get();
+    if (main_slot !=@ null) {
+        print("FAIL: main slot polluted after actor returned");
+        return 1;
+    }
+    print("OK: main slot still null after actor returned");
+    return 0;
+}

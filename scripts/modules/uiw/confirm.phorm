@@ -1,0 +1,262 @@
+// Confirm -- a small TRAPPING dialog: one question, two answers.
+//
+// The command palette is a picker: it filters a list and runs what you chose.
+// Asking a question and refusing to continue until it is answered is a different
+// thing, and the shape an agent harness needs constantly -- approve this edit,
+// run this command, overwrite this file.
+//
+// It is a WIDGET rather than app code for the same reason every other widget
+// is: `Widget` is a directory, so a dialog anyone can open belongs beside the
+// rest and costs the kit no privileged case.
+//
+// TRAPPING IS THE TREE'S DECISION, NOT THIS WIDGET'S. `open_modal` is
+// `open_overlay(t, node, true)`, and the tree moves focus in and restores it
+// after; this file never mentions overlays. That split is what lets the same
+// widget be modeless if a caller ever wants it -- floating and trapping are
+// orthogonal.
+import ui;
+import ui_core;
+import array;
+import string;
+
+export struct State {
+    string title;
+    string message;
+
+    // THE QUESTION ITSELF LIVES IN `ui`, shared with the inline approval strip
+    // (`uiw/approve.phorm`). Two answers, which one the cursor is on, whether it has
+    // been answered and what the answer was are identical in both shapes; only the
+    // DRAWING differs -- this one traps, the strip sits in the layout. Keeping a second
+    // copy here would be two key handlers drifting apart over which keys answer.
+    Choice ans;
+
+    string name;
+};
+
+// Aliases: they read correctly in a dialog's own code and the values are the shared
+// ones.
+export const int CONFIRM_ACCEPT = CHOICE_ACCEPT;
+export const int CONFIRM_REJECT = CHOICE_REJECT;
+
+export function State() -> State {
+    State result;
+    // Defaults that read as a question rather than as an empty box, so a caller
+    // that sets only the message still gets something sensible. Both the words and
+    // the safe-answer-first rule come from `Choice`, shared with the strip.
+    result.ans = Choice();
+    return result;
+}
+
+export function set_question(State* d, string title, string message) -> void {
+    d.title = title;
+    d.message = message;
+    choice_reset(&d.ans);
+}
+
+// TWO ANSWERS, AND THIS DIALOG KEEPS IT THAT WAY. `Choice` carries as many as a caller
+// gives it, but the modal lays its answers out as two halves of one row, and a shape
+// built on halves has nothing to say about thirds. The question that needs more than two
+// is a tool approval, and that is the strip's -- which is why they are separate widgets.
+export function set_labels(State* d, string accept, string reject) -> void {
+    string[] two;
+    two.push(accept);
+    two.push(reject);
+    choice_set_answers(&d.ans, two);
+}
+
+export function answered(State* d) -> bool { return d.ans.answered; }
+export function accepted(State* d) -> bool { return d.ans.accepted; }
+
+// Which answer the cursor is on. An ACCESSOR, since the field lives in `Choice`, so a
+// caller reads the dialog rather than reaching through it.
+export function choice(State* d) -> int { return d.ans.at; }
+
+export function reset(State* d) -> void { choice_reset(&d.ans); }
+
+export function label(State* d) -> string { return d.name; }
+export function set_name(State* d, string n) -> void { d.name = n; }
+
+// Focusable and interactive: a trapping overlay takes focus, and a dialog that
+// declared itself uninteractive would lose the focus ring it needs most.
+export function focusable(State* d) -> bool { return true; }
+export function interactive(UiCore* c, State* d, Rect r) -> bool { return true; }
+
+// Its own keymap context, so a binding can be scoped to "while a dialog is up"
+// without the app testing for one.
+export function contexts(State* d) -> string[] {
+    string[] out;
+    out.push(string("confirm"));
+    return out;
+}
+
+export function key(State* d, KeyEvent k) -> WidgetCmd {
+    // The KEYS are `Choice`'s, shared with the strip: Left/Right, Tab, Enter, Esc as
+    // the safe answer, y/n direct. A reader who learns them at one should not find
+    // them missing at the other, which is why they are not restated here.
+    if (choice_key(&d.ans, k)) { return cmd_consumed(); }
+
+    // Anything else is SWALLOWED rather than ignored. Returning Ignore would let
+    // the key bubble past a trapping overlay to the tree underneath, which is
+    // the one thing trapping is supposed to prevent.
+    return cmd_consumed();
+}
+
+// One line of text centred inside a span. A dialog is READ rather than scanned:
+// its question is the only thing on screen and there is no column of anything
+// for a left edge to align with, so centring is what makes it look composed
+// instead of parked in a corner.
+//
+// Centred by MEASURED width, in pixels: the text's own width, not its character count.
+function put_centered(UiCore* c, i32 x0, i32 y, i32 w, string text, string styleName) -> void {
+    if (w <= 0) { return; }
+    Span[] s;
+    s.push(Span(text, styleName));
+    i32 tw = i32(text_width(c, s) + 0.5);
+    if (tw > w) { tw = w; }
+    i32 x = x0 + (w - tw) / 2;
+    put_line(c, x, y, x0 + w - x, s, COLOR_DEFAULT);
+}
+
+export function paint(UiCore* c, State* d, Rect rpx, bool focused) -> void {
+    if (rpx.w <= 0 || rpx.h <= 0) { return; }
+    TextMetrics tm = text_metrics(c, "default");
+    // Rows of the dialog's line; the arrangement below is in rows.
+    Rect r = Rect(0, 0, rpx.w, rpx.h / tm.lineH);
+    if (r.h <= 0) { return; }
+
+    // TRANSPARENT, like the tab bar and for the same reason: the overlay's own
+    // panel fill is what this sits on, and filling here would paint over the
+    // rounded corners the tree just drew.
+
+    // EXPLICIT ROW RHYTHM, rather than a running cursor.
+    //
+    // A running `y` with the answers clamped to the last row would let the two
+    // collide, or weld the answers to the message, depending on the box height.
+    // Naming the rows says the layout once, and keeps the BLANK ROW ABOVE THE
+    // ANSWERS: content flush against its container is the thing to avoid.
+    //
+    // Vertical space is whole ROWS here because the widget lays its lines out at
+    // one line pitch; the finer padding lives on the overlay, which insets the box by
+    // `box.pad` pixels on every side before this ever runs.
+    // Rows, top to bottom: header band (3), gap, message, answers, gap.
+    //
+    // The title sits on the MIDDLE row of its band rather than the first. Text
+    // lands on whole rows here, so a band starting at the same row as its text
+    // puts the glyphs flush against its own top edge -- the padding complaint
+    // one level in. One band row above and one below is the only arrangement
+    // that centres it, and it is why the band is three rows for one line.
+    //
+    // The answers are the SECOND-TO-LAST row, not the last. Their button is
+    // decor and stands `padY` proud of its text row, so an answer row at the
+    // bottom would push the button into the overlay's own padding and leave it
+    // sitting on the panel edge. A box needs air under its last element for the
+    // same reason it needs air above its first.
+    i32 rowTitle  = 1;
+    i32 rowMsg    = 4;
+    i32 rowAnswer = r.h - 2;
+    if (rowAnswer < 1) { rowAnswer = r.h - 1; }
+
+    // A HEADER BAND behind the title, which is what makes the box read as a
+    // dialog rather than as three centred lines that happen to be stacked.
+    //
+    // IT STAYS INSIDE THE CONTENT BOX. Grown by `box.pad` on every side to meet
+    // the panel's edges, it would cover the modal's OWN padding -- the very
+    // margin that keeps the dialog's contents off its border. A header is content, and content lives inside
+    // the padding like everything else.
+    //
+    // Rounded to the CARD radius rather than the panel's: it is a block nested
+    // within the box, not the box's own edge, so it takes the radius the kit
+    // uses for a nested surface.
+    //
+    // Filled, not underlined. A rule under the title would be a line-as-
+    // separator, which this kit does not use between panes either; the
+    // language here is that a zone is a FILL and space is the separator.
+    //
+    // TOKEN_SURFACE is one step DOWN the ladder from the panel, so the header
+    // is a well rather than a raised strip. Going up was not an option -- panel
+    // is the top of the ladder and a dialog is already on it.
+    i32 ch = tm.lineH;
+    if (d.title.len() > 0 && rowTitle < r.h) {
+        // The title band is a CARD: `card` owns both its fill and its corners.
+        ResolvedStyle cd = style_of(c, "card");
+        decor_fill(&c.decor, Rect(rpx.x, rpx.y, rpx.w, ch * 3),
+                   cd.bg, 0, cd.cornerRadius.tl);
+        put_centered(c, rpx.x, rpx.y + rowTitle * ch, rpx.w, d.title, "heading");
+    }
+
+    // Deliberately not wrapped: the caller owns fitting its question to one line.
+    if (rowMsg < r.h && rowMsg < rowAnswer) {
+        put_centered(c, rpx.x, rpx.y + rowMsg * ch, rpx.w, d.message, "default");
+    }
+
+    if (rowAnswer <= rowTitle || rowAnswer >= r.h) { return; }
+
+    // THE ANSWERS SPLIT THE ROW EVENLY, each label centred in its own half.
+    //
+    // Two buttons packed left with a gap between them read as a list that
+    // happens to have two items; two equal halves read as a CHOICE, and the
+    // eye lands between them rather than at the start. It also makes the
+    // highlight a real button -- the selected half is filled edge to edge
+    // rather than hugging the word, so the target matches what is drawn.
+    //
+    // Selected is said the way the tab bar says it: full-strength text on the
+    // raised fill, against muted text on nothing. Two signals, because either
+    // alone is weak at a glance, and no reverse video -- that would put the
+    // loudest mark in the window on a button rather than on the question.
+    // The chosen button's fill is the same card shape as the title band above.
+    ResolvedStyle btn = style_of(c, "card");
+    u32 selBg = btn.bg;
+
+    // THE BUTTON IS DECOR, NOT A CELL FILL, and that is what gives it padding.
+    //
+    // A cell background is exactly one row tall and one cell wide per column:
+    // it can be centred but it cannot have room around its text, so a half filled
+    // edge to edge leaves the label flush against the fill on every side. A fill
+    // that needs padding or rounding is CHROME, and chrome lives in the decor
+    // list where it can be an arbitrary quad.
+    //
+    // So the label is a line of text and the button a rounded rect behind it: inset
+    // horizontally so the two do not touch each other or the panel edge, and grown
+    // vertically so the text has air above and below. Emitted BEFORE the label, since
+    // the display list is z-ordered by emission and the label sits on its button.
+    // Padding is derived from the cell for the reason every other pad in this kit
+    // is: it is spacing around a line of TEXT and has to grow with the type.
+    //
+    // The horizontal padding is a full CELL WIDTH while the vertical is a quarter
+    // of the height: a button needs more air beside its label than above it,
+    // because the glyphs already carry leading and do not carry side bearing.
+    //
+    // SAID IN THE PACK, as `control: 0.25rem 1ch` -- CSS's two-value shorthand,
+    // vertical then horizontal, with `rem` the cell height and `ch` the cell
+    // advance -- and it shares ONE style with the tab button: both are padding
+    // inside a control that wraps a line of text.
+    Edges ctl = style_of(c, "control").padding;
+    i32 padX = ctl.left;
+    i32 padY = ctl.top;
+
+    i32 half = rpx.w / 2;
+    if (half < 1) { half = 1; }
+    for 0..2 : i {
+        string text = d.ans.labels[i];
+        i32 x0 = i32(i) * half;
+        // The right half takes the odd pixel, so an odd width loses nothing.
+        i32 w = half;
+        if (int(i) == 1) { w = rpx.w - x0; }
+        if (x0 >= rpx.w || w <= 0) { break; }
+
+        bool sel = (int(i) == d.ans.at);
+        if (sel) {
+            i32 bx = rpx.x + x0 + padX;
+            i32 bw = w - padX * 2;
+            if (bw > 0) {
+                decor_fill(&c.decor,
+                           Rect(bx, rpx.y + rowAnswer * ch - padY, bw, ch + padY * 2),
+                           selBg, 0, btn.cornerRadius.tl);
+            }
+        }
+        // No background on either: the button behind it is the fill, and a text
+        // background here would paint a hard rectangle over the rounded one.
+        put_centered(c, rpx.x + x0, rpx.y + rowAnswer * ch, w, text,
+                     sel ? string("default") : string("muted"));
+    }
+}

@@ -1,0 +1,1044 @@
+// ============================================================================
+// ui -- backend-neutral display list and key events
+// ============================================================================
+//
+// Widgets paint into a display list and nothing else; they never emit bytes and never touch a handle. A SURFACE turns the list
+// into something visible -- ui_gl draws it -- and no widget knows which one is
+// attached.
+//
+// This module is PURE: no I/O, no platform. That is what makes the whole
+// framework testable without a display, which is how the widget kit is gated.
+//
+// Surfaces produce KeyEvents directly: a key never has to survive being
+// flattened into escape bytes.
+
+import std;
+
+// A colour is 0xRRGGBBAA -- 24-bit truecolor plus an alpha byte.
+//
+// **The byte order matches raylib** (`GetColor` / `ColorToInt` are both
+// 0xRRGGBBAA) and CSS `#RRGGBBAA`, so a colour written into the JSON config is
+// written the way anyone would expect. Alpha in the HIGH byte (0xAARRGGBB, the
+// Windows/GDI convention) would buy nothing here and leave two packed layouts in
+// one program for someone to confuse.
+//
+// **Alpha 0 means "not specified"**, i.e. inherit whatever the surface uses for
+// foreground or background. That makes COLOR_DEFAULT exactly 0, which is also
+// what a zero-initialized style or run already holds, so "nobody set a colour" and
+// "default" are ONE value rather than two states that have to agree. Black is
+// 0x000000FF, so 0 is free to be the sentinel.
+//
+// Alpha is otherwise unused today -- the renderer treats anything non-zero as
+// opaque. It is in the layout because a translucent panel background is the
+// obvious next thing to want, and retrofitting a channel is worse than
+// reserving one.
+export const u32 COLOR_DEFAULT = 0;
+
+// Sixteen named concrete colours, because most call sites want "red", not a hex
+// literal.
+export const u32 COLOR_BLACK          = 0x1E1E1EFF;
+export const u32 COLOR_RED            = 0xCD3C3CFF;
+export const u32 COLOR_GREEN          = 0x5ABE5AFF;
+export const u32 COLOR_YELLOW         = 0xC8AF46FF;
+export const u32 COLOR_BLUE           = 0x4682DCFF;
+export const u32 COLOR_MAGENTA        = 0xB45AC8FF;
+export const u32 COLOR_CYAN           = 0x46BEC8FF;
+export const u32 COLOR_WHITE          = 0xC8C8C8FF;
+export const u32 COLOR_BRIGHT_BLACK   = 0x5A5A5AFF;
+export const u32 COLOR_BRIGHT_RED     = 0xF06464FF;
+export const u32 COLOR_BRIGHT_GREEN   = 0x82E682FF;
+export const u32 COLOR_BRIGHT_YELLOW  = 0xF0DC6EFF;
+export const u32 COLOR_BRIGHT_BLUE    = 0x6EAAFAFF;
+export const u32 COLOR_BRIGHT_MAGENTA = 0xDC82F0FF;
+export const u32 COLOR_BRIGHT_CYAN    = 0x78E6F0FF;
+export const u32 COLOR_BRIGHT_WHITE   = 0xFFFFFFFF;
+
+// Named `color_rgb` rather than `rgb`/`rgba`: raylib_ext exports an `rgba` that
+// builds a raylib Color, and an app importing both would have two equally good
+// matches for the same call.
+export function color_rgb(u8 r, u8 g, u8 b) -> u32 {
+    return (u32(r) << 24) | (u32(g) << 16) | (u32(b) << 8) | 0xFF;
+}
+
+function _hex_nibble(char ch) -> int {
+    u8 b = ch;
+    if (b >= u8('0') && b <= u8('9')) { return int(b - u8('0')); }
+    if (b >= u8('a') && b <= u8('f')) { return int(b - u8('a')) + 10; }
+    if (b >= u8('A') && b <= u8('F')) { return int(b - u8('A')) + 10; }
+    return -1;
+}
+
+// "#RRGGBB" or "#RRGGBBAA".
+//
+// This is CSS's notation, and the cell's packing was chosen to match it, so a
+// colour is written in a config exactly as it would be in a stylesheet and
+// stored without rearranging.
+//
+// LIVES HERE, beside the packing it mirrors, rather than in whichever module
+// needs it: a second reader (`ui_config`, the style pack format) would otherwise
+// copy it or invert the dependency by importing the config layer, and a drifted
+// second colour parser is the kind of bug that shows up as one pack looking
+// subtly wrong.
+export function parse_color(string s, bool* ok) -> u32 {
+    ok = false;
+    size_t n = s.len();
+    if (n != 7 && n != 9) { return 0; }
+    if (charAt(s, 0) != '#') { return 0; }
+    u32 v = 0;
+    for (size_t i = 1; i < n; ++i) {
+        int d = _hex_nibble(charAt(s, i));
+        if (d < 0) { return 0; }
+        v = (v << 4) | u32(d);
+    }
+    // A six-digit colour is OPAQUE. Leaving alpha at 0 would make it mean
+    // "inherit the surface colour", which is the one thing someone who took
+    // the trouble to write a colour did not mean.
+    if (n == 7) { v = (v << 8) | 0xFF; }
+    ok = true;
+    return v;
+}
+
+export function color_rgba(u8 r, u8 g, u8 b, u8 a) -> u32 {
+    return (u32(r) << 24) | (u32(g) << 16) | (u32(b) << 8) | u32(a);
+}
+
+export function color_r(u32 c) -> u8 { return u8((c >> 24) & 0xFF); }
+export function color_g(u32 c) -> u8 { return u8((c >> 16) & 0xFF); }
+export function color_b(u32 c) -> u8 { return u8((c >> 8) & 0xFF); }
+export function color_a(u32 c) -> u8 { return u8(c & 0xFF); }
+
+// The same colour, quieter. For chrome that has to be SEEN without being read:
+// a focus ring is a pointer, not content, and a role colour at full strength
+// makes the pointer louder than the thing it points at.
+//
+// COLOR_DEFAULT passes through untouched -- it means "whatever the surface
+// uses", which is not a colour yet, so there is nothing here to fade. Fading it
+// would turn a deferred decision into a concrete transparent one.
+export function color_fade(u32 c, u8 alpha) -> u32 {
+    if (color_is_default(c)) { return c; }
+    return color_rgba(color_r(c), color_g(c), color_b(c), alpha);
+}
+
+// "Did anyone actually choose this colour?" Alpha 0 is the only way to say no.
+export function color_is_default(u32 c) -> bool { return color_a(c) == u8(0); }
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+//
+// A widget names a ROLE -- "this is an error" -- and the style table decides what
+// that looks like, resolved at PAINT so a run holds a concrete colour and the
+// surface stays dumb. A role is a named STYLE in `ui_style`, and a `Span` carries
+// the name. Contexts let one name vary by place: `muted` and `muted@status` are
+// the same name resolved against where it is being asked. A style carries an
+// object's colour AND its geometry (a card's fill and its corner radius are one
+// visual decision), so a pack cannot change half of a card.
+//
+// The ordinary pane surface is `card`; a config file spells it `surface` and
+// `ui_config` maps it. `window` is the ground, and what unstyled text resolves to.
+// The palette's rationale is above `default_pack()` in ui_pack.phorm.
+//
+// An unknown NAME costs that line its colour, not the frame: `style_resolve`
+// resolves a name no pack defines to the root style's values, or to nothing set
+// when there is no root. Names reach it from config files, so a typo has to be
+// survivable.
+
+// A rectangle in PIXELS.
+//
+// Not in cells: a monospaced lattice is one widget's internal layout, not the
+// coordinate system everything else is expressed in, and laying out in cells
+// makes padding and gaps coarse and lopsided (a cell is not square). A text view
+// measures its lines in pixels too, through the text service.
+export struct Rect {
+    i32 x;
+    i32 y;
+    i32 w;
+    i32 h;
+};
+
+export function Rect(i32 x, i32 y, i32 w, i32 h) -> Rect {
+    Rect result;
+    result.x = x;
+    result.y = y;
+    result.w = w;
+    result.h = h;
+    return result;
+}
+
+// Space on the four sides of a box, in PIXELS.
+//
+// The name is the CSS one because the concept is: this is `margin` and
+// `padding`, and pretending otherwise would cost a reader the mapping they
+// already have. Field ORDER is CSS's too -- top, right, bottom, left -- so the
+// shorthand constructors below can mean what the same shorthand means there.
+//
+// A struct rather than four parameters on every setter: `set_padding(t, idx,
+// 8)` and `set_padding(t, idx, 4, 8)` are the two forms almost every call
+// actually wants, and a four-argument setter makes the reader count commas to
+// find out which side is which at each of them.
+export struct Edges {
+    i32 top;
+    i32 right;
+    i32 bottom;
+    i32 left;
+};
+
+// CSS's 1/2/4-value shorthand, in the same order and meaning: one value is all
+// four sides, two are vertical then horizontal, four run clockwise from the
+// top. Deliberately identical -- a reader who knows `padding: 4px 8px` needs no
+// second rule for `Edges(4, 8)`.
+export function Edges(i32 all) -> Edges {
+    Edges result;
+    result.top = all; result.right = all; result.bottom = all; result.left = all;
+    return result;
+}
+
+export function Edges(i32 vertical, i32 horizontal) -> Edges {
+    Edges result;
+    result.top = vertical; result.bottom = vertical;
+    result.left = horizontal; result.right = horizontal;
+    return result;
+}
+
+// The 3-value form, for full CSS parity: top, then horizontal, then
+// bottom. Rarely wanted on its own, but a config that accepted 1, 2 and 4 while
+// rejecting 3 would be a puzzle rather than a rule -- the whole point of
+// borrowing CSS's shorthand is that a reader already knows it and does not have
+// to look up which arities we happened to implement.
+export function Edges(i32 top, i32 horizontal, i32 bottom) -> Edges {
+    Edges result;
+    result.top = top; result.bottom = bottom;
+    result.left = horizontal; result.right = horizontal;
+    return result;
+}
+
+export function Edges(i32 top, i32 right, i32 bottom, i32 left) -> Edges {
+    Edges result;
+    result.top = top; result.right = right;
+    result.bottom = bottom; result.left = left;
+    return result;
+}
+
+// Shrink a rect by edges, never past nothing.
+//
+// Clamped to zero rather than allowed to go negative, because a negative extent
+// is not a small box -- it is a box whose right edge is left of its left edge,
+// and every consumer downstream would have to defend against it. A padding
+// larger than the box it pads is a layout the caller got wrong, and the useful
+// answer is an empty content box that paints nothing.
+export function deflate(Rect r, Edges e) -> Rect {
+    i32 w = r.w - e.left - e.right;
+    i32 h = r.h - e.top - e.bottom;
+    if (w < 0) { w = 0; }
+    if (h < 0) { h = 0; }
+    return Rect(r.x + e.left, r.y + e.top, w, h);
+}
+
+// Which way a container stacks its children.
+//
+// An AXIS rather than two container types. A Row and a Column would be the same
+// distribution arithmetic written twice, and the second copy is where the two
+// drift -- weights fixed in one and not the other. One container that reads its
+// axis has one implementation to get right.
+export const u8 AXIS_VERTICAL   = 0;
+export const u8 AXIS_HORIZONTAL = 1;
+
+// Decode the character at *pos and advance pos past it; 0 when pos is at the end.
+//
+// The decoding is `string`'s decode_at (unicode_utf8). What lives here is the UI's
+// reading of it: an ill-formed sequence, and a NUL, read as '?' -- 0 is the end
+// marker to every caller -- and the advance covers exactly the bytes decoded, so a
+// sequence cut off by the end of the string never steps past it (a caller counting
+// one entry per byte, layout's width table, would then have more entries than bytes).
+//
+// A text walker steps by BYTES CONSUMED while counting CODEPOINTS, and those two
+// numbers are not the same; a loop that increments one index for both is the bug
+// this helper exists to prevent. ONE DECODER for the kit and the surface: layout
+// (`wrap_breaks`), the surface's pen and the headless readback all walk strings
+// through it, so a line is never measured as one string and drawn as another.
+export function next_codepoint(string s, size_t* pos) -> u32 {
+    if (pos >= s.len()) { return 0; }
+    DecodedChar c = decode_at(s, pos);
+    pos = pos + size_t(c.len);
+    if (!c.valid || c.cp == 0) { return '?'; }
+    return c.cp;
+}
+
+// ---------------------------------------------------------------------------
+// Spans
+// ---------------------------------------------------------------------------
+//
+// A run of text sharing one style. A line is a Span[],
+// which is what lets one log line be part muted timestamp and part error text
+// without the widget knowing anything about colour.
+export struct Span {
+    string text;
+    // A STYLE NAME, and the ONLY styling a span carries -- no attribute bits. Bold,
+    // dim, reverse and underline are properties of the named style, so the pack
+    // decides them; a span that set a bold bit beside its name hard-coded a weight
+    // the pack could not take back.
+    //
+    // A NAME rather than an interned index, because `ui` deliberately does not
+    // know what a style table is -- it carries the name and `ui_core` resolves
+    // it. The string costs nothing next to `text`, which is a string already.
+    string styleName;
+};
+
+// The plain form, for the overwhelmingly common case of unstyled default text.
+// Without it every caller that just wants a string would have to name two
+// constants it does not care about.
+//
+// "default" spelled literally rather than `ROOT_STYLE`: that constant lives in
+// `ui_style`, a layer ABOVE this one, and importing upward to share a five-letter
+// string would invert the dependency for no benefit. `ui_style` is where the name
+// means something; here it is just the name.
+export function Span(string text) -> Span {
+    Span s;
+    s.text = text;
+    s.styleName = "default";
+    return s;
+}
+
+// A style already carries bold/dim/reverse/underline, so the pack decides what the
+// name looks like. Emphasis is a NAME too (`strong` in the default pack), not a bit.
+export function Span(string text, string styleName) -> Span {
+    Span s;
+    s.text = text;
+    s.styleName = styleName;
+    return s;
+}
+
+// The line's text with styling discarded. Selection, copy and search all want
+// this, and deriving it keeps the spans the single source of truth -- a
+// parallel `string[]` alongside the spans is two states that can disagree.
+export function span_text(Span[] spans) -> string {
+    string out;
+    for spans : s { append(out, s.text); }
+    return out;
+}
+
+// Painting spans is `ui_core`'s (`put_text`): resolving a span's style name is a
+// style-table question, and the table lives on `UiCore`, a layer above this one.
+
+// ---------------------------------------------------------------------------
+// Decorations -- chrome that is not made of characters
+// ---------------------------------------------------------------------------
+//
+// Chrome is GEOMETRY rather than characters. On a grid a border is a whole cell
+// thick and a corner is a '+', which is most of why terminal UIs look the way
+// they do and none of which a surface that can actually draw has to accept.
+//
+// **It is all pixels, in the same coordinate system as layout**, so a Decor is
+// just a rect and the surface converts nothing: it draws what it is given.
+//
+// A display list rather than immediate calls because widgets are pure: they
+// describe chrome and something else draws it.
+//
+// Chrome composes with text because a run whose background is COLOR_DEFAULT
+// paints no background -- content is transparent, so a panel drawn behind it
+// shows through.
+export const u8 DECOR_FILL   = 0;
+export const u8 DECOR_OUTLINE = 1;
+export const u8 DECOR_SHADOW = 2;
+// A thin line CENTRED in its rect and running along `axis`.
+//
+// A separate kind rather than a very thin FILL, because the widget names the gap
+// the line divides and the surface centres the stroke in it; expressing it as a
+// fill would need per-axis insets computed from a thickness only the surface
+// should decide.
+export const u8 DECOR_LINE   = 3;
+// A scrollbar thumb, positioned by FRACTION of its rect rather than by row. A
+// thumb quantised to whole rows jumps a row at a time and cannot show a small
+// scroll at all, while a fraction slides smoothly and stays honest about position.
+export const u8 DECOR_SCROLL = 4;
+// A LINE OF TEXT: laid-out runs drawn by MEASURED ADVANCE, with no column lattice.
+//
+// The painting path spans take (`ui_core.put_text`). A line may change face, weight
+// and colour from run to run, and a span is monospaced or proportional only because
+// of the face its style resolves to -- so one kind serves prose, code and a mixed
+// line alike.
+//
+// Text is IN the display list rather than painted separately into a shared
+// canvas, which is what makes z-order simply emission order: a panel fill
+// pushed before a line is under it, an outline pushed after is over it.
+//
+// `line` is an INDEX into a pool the caller passes alongside the list, not a
+// pointer: widgets copy their data in and out of the tree, so a pointer into a
+// widget's local would dangle the moment it was written back. And not strings on
+// every Decor, which would put an allocation on every rectangle and shadow in the
+// frame to serve the few items that are text.
+export const u8 DECOR_TEXT   = 5;
+// A FLAT BACKGROUND: a rectangle of one colour, no light, no radius. Separate from
+// DECOR_FILL because a fill is CHROME, lit from above so a card reads as physical; a
+// bar, a selection band or a code card behind text is not a card, and lighting it
+// would shade what should be a flat band of colour.
+export const u8 DECOR_BG     = 6;
+
+export struct Decor {
+    u8 kind;
+    Rect rect;       // WHERE, in pixels -- the same units as everything else
+    u32 color;       // already resolved: the surface knows nothing of roles
+    i32 inset;       // px: shrink the shape within its rect
+    i32 radius;      // px: corner rounding
+    i32 thickness;   // px: border and line width
+    // px, and kind-specific like axis and frac0/frac1 below: DECOR_SHADOW uses
+    // it as the drop displacement, down and right; DECOR_OUTLINE uses it as the
+    // outline offset. No shape is both.
+    i32 offset;
+    // DECOR_LINE: the direction the line RUNS.
+    // DECOR_SCROLL: the direction the TRACK runs, so a horizontal bar is the same
+    // decor with the axis flipped rather than a second kind. A code block does not
+    // wrap and so needs one.
+    u8 axis;
+    u8 sides;        // DECOR_OUTLINE: which edges the stroke covers
+    // DECOR_TEXT: index into the text-line pool handed to the surface beside the list.
+    i32 line;
+    // DECOR_SCROLL only: thumb start and end as fractions of the rect,
+    // 0 at the top and 1 at the bottom. Fractions rather than rows because the
+    // widget knows the true proportion and the surface knows the pixels; the
+    // surface is also where a minimum legible thumb size belongs, since only it
+    // can say how few pixels is too few.
+    float frac0;
+    float frac1;
+};
+
+// Emitted during paint and consumed by the surface in the same frame. It is a
+// LIST rather than immediate calls because widgets are pure: they describe
+// chrome, and something else draws it.
+export struct DecorList {
+    Decor[] items;
+};
+
+// ONE STYLED RUN OF A LINE, with its paint already resolved: the surface knows
+// colours and faces, never style names.
+//
+// `reverse` and `dim` stay flags rather than being folded into `fg`/`bg` here,
+// because both need the GROUND colours to resolve a default, and only the surface
+// has those.
+export struct PaintRun {
+    string text;
+    double x;        // the pen at the run's first glyph, from the line's left edge
+    double width;    // as laid out; the extent a background or underline covers
+    i32 face;
+    bool bold;
+    bool italic;     // drawn slanted; laid out upright (the advances are the same)
+    u32 fg;
+    u32 bg;
+    bool dim;
+    bool reverse;
+    bool underline;
+};
+
+// A laid-out line. `rect` is the line box AND the clip: nothing is drawn outside
+// it, and `h` is the height a run's background fills. The pen starts at `rect.x`
+// less `shift`, which is how a line wider than its box -- code, which does not
+// wrap -- is scrolled sideways. All runs sit on one baseline, the lowest any of
+// their faces needs.
+export struct TextLine {
+    Rect rect;
+    double shift;
+    PaintRun[] runs;
+};
+
+// Which edges a stroke covers. A bitmask, so `SIDE_TOP | SIDE_BOTTOM` is a
+// rule above and below and nothing at the sides.
+//
+// This is the one capability a CSS BORDER has that an outline does not --
+// `border-bottom` on its own. Since the framework keeps only outlines (nothing
+// here participates in layout, so the distinction that justifies two concepts
+// does not exist), the per-side control comes along as a property rather than
+// as a second kind of thing.
+export const u8 SIDE_NONE   = 0;
+export const u8 SIDE_LEFT   = 1;
+export const u8 SIDE_RIGHT  = 2;
+export const u8 SIDE_TOP    = 4;
+export const u8 SIDE_BOTTOM = 8;
+export const u8 SIDE_ALL    = 15;
+
+// How one stroke is drawn. Reused by everything that has an edge, rather than
+// each element carrying loose radius and thickness fields. It is the shape
+// `decor_outline` takes, and `ui_core.outline_of` builds one from a resolved
+// style.
+//
+// Called an OUTLINE rather than a border: CSS separates the two because a border
+// participates in layout and an outline does not, and here nothing
+// chrome-related participates in layout at all -- the widgets own it. So there
+// is one concept. "Inside the edge", which is where a border sits, is not a
+// second concept either: it is `offset` with a non-positive value.
+//
+// Colour is NOT here: an outline's colour comes from its style, and duplicating
+// it would give two places to change a colour and one of them would be wrong.
+export struct OutlineStyle {
+    i32 radius;
+    i32 thickness;
+    // Which edges. Rounding applies only to a complete loop -- a corner belongs
+    // to two sides at once, so half of one is not a shape anyone can name.
+    u8 sides;
+    // Where the stroke sits relative to the edge it traces, in pixels. This is
+    // CSS's outline-offset, and it is here because CSS's border/outline split
+    // is real and this framework only has ONE of the two.
+    //
+    // A CSS border participates in layout; an outline does not, which is why a
+    // focus ring is an outline and may overlap its neighbours. Nothing in the
+    // decor list participates in layout -- widgets own that -- so everything
+    // here is an outline, and this is the knob that says where it goes.
+    //
+    // ZERO IS NOT CSS'S ZERO, deliberately. CSS measures from the border edge
+    // OUTWARD, so offset 0 puts the stroke entirely outside the box; for a
+    // pane flush against a window edge that is entirely clipped. Here 0 means the stroke's OUTER edge lies on the
+    // rect -- flush, fully inside, and safe anywhere. Positive pushes it out
+    // (and may clip at a window edge, exactly as a browser clips); negative
+    // pulls it in, leaving a gap between the edge and the stroke.
+    i32 offset;
+};
+
+export function OutlineStyle(i32 radius, i32 thickness) -> OutlineStyle {
+    return OutlineStyle(radius, thickness, 0, SIDE_ALL);
+}
+
+export function OutlineStyle(i32 radius, i32 thickness, i32 offset) -> OutlineStyle {
+    return OutlineStyle(radius, thickness, offset, SIDE_ALL);
+}
+
+export function OutlineStyle(i32 radius, i32 thickness, i32 offset,
+                             u8 sides) -> OutlineStyle {
+    OutlineStyle b;
+    b.radius = radius;
+    b.thickness = thickness;
+    b.offset = offset;
+    b.sides = sides;
+    return b;
+}
+
+export function decor_clear(DecorList* d) -> void { d.items.clear(); }
+
+export function decor_fill(DecorList* d, Rect r, u32 color,
+                           i32 inset, i32 radius) -> void {
+    Decor x;
+    x.kind = DECOR_FILL;
+    x.rect = r;
+    x.color = color;
+    x.inset = inset;
+    x.radius = radius;
+    d.items.push(x);
+}
+
+// `inset` shapes the RECT (negative grows it, which is how a panel extends past
+// its cells); the OutlineStyle then says where the stroke sits relative to that
+// rect. Two knobs because they answer different questions -- how big is the
+// shape, and where on its edge is the line -- and collapsing them would leave
+// the stroke placement hardcoded in the surface.
+export function decor_outline(DecorList* d, Rect r, u32 color,
+                              i32 inset, OutlineStyle b) -> void {
+    Decor x;
+    x.kind = DECOR_OUTLINE;
+    x.rect = r;
+    x.color = color;
+    x.inset = inset;
+    x.radius = b.radius;
+    x.thickness = b.thickness;
+    x.offset = b.offset;
+    x.sides = b.sides;
+    d.items.push(x);
+}
+
+// `axis` is the direction the line RUNS, not the axis it separates: panes side
+// by side are divided by a line running vertically.
+export function decor_line(DecorList* d, Rect r, u32 color,
+                           u8 axis, i32 thickness) -> void {
+    Decor x;
+    x.kind = DECOR_LINE;
+    x.rect = r;
+    x.color = color;
+    x.axis = axis;
+    x.thickness = thickness;
+    d.items.push(x);
+}
+
+export function decor_scroll(DecorList* d, Rect r, u32 color,
+                             float frac0, float frac1, i32 thickness,
+                             u8 axis) -> void {
+    Decor x;
+    x.kind = DECOR_SCROLL;
+    x.rect = r;
+    x.color = color;
+    x.frac0 = frac0;
+    x.frac1 = frac1;
+    x.thickness = thickness;
+    // REQUIRED rather than defaulted to vertical: a default would make the
+    // horizontal case the one spelling that looks like an oversight.
+    x.axis = axis;
+    d.items.push(x);
+}
+
+export function decor_bg(DecorList* d, Rect r, u32 color) -> void {
+    Decor x;
+    x.kind = DECOR_BG;
+    x.rect = r;
+    x.color = color;
+    d.items.push(x);
+}
+
+// A line of text, by index into the text-line pool.
+export function decor_text(DecorList* d, Rect r, i32 line) -> void {
+    Decor x;
+    x.kind = DECOR_TEXT;
+    x.rect = r;
+    x.line = line;
+    d.items.push(x);
+}
+
+export function decor_shadow(DecorList* d, Rect r, u32 color,
+                             i32 inset, i32 radius, i32 offset) -> void {
+    Decor x;
+    x.kind = DECOR_SHADOW;
+    x.rect = r;
+    x.color = color;
+    x.inset = inset;
+    x.radius = radius;
+    x.offset = offset;
+    d.items.push(x);
+}
+
+// ---------------------------------------------------------------------------
+// Key events
+// ---------------------------------------------------------------------------
+//
+// The vocabulary a surface produces: the shared shape, which is what lets one
+// binding table serve any backend.
+
+// Modifier bits. The values are the kitty keyboard protocol's bitfield.
+export const u8 MOD_NONE  = 0;
+export const u8 MOD_SHIFT = 1;
+export const u8 MOD_ALT   = 2;
+export const u8 MOD_CTRL  = 4;
+export const u8 MOD_SUPER = 8;
+
+export enum KeyCode {
+    Char, Enter, Backspace, Tab, Esc,
+    Up, Down, Left, Right,
+    PageUp, PageDown, Home, End,
+    Insert, Delete,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    Unknown
+};
+
+// `mods` is what makes this usable for shortcuts. There is deliberately no
+// CtrlC variant: enumerating one control key would leave the other twenty-five
+// unnamed. Ctrl+C is `Char('c')` with MOD_CTRL, like every
+// other control chord.
+//
+// For a letter, `ch` is always the BASE key -- lowercase -- with shift reported
+// in `mods`, so a binding table never needs two entries for one chord.
+export struct KeyEvent {
+    KeyCode code;
+    u32 ch;       // codepoint; meaningful only when code == KeyCode::Char
+    u8 mods;
+};
+
+// Two-argument form kept deliberately: the widget selftests construct hundreds
+// of unmodified events, and making every one of them say MOD_NONE would be
+// noise that hides the handful of cases where the modifier is the point.
+export function KeyEvent(KeyCode code, u32 ch) -> KeyEvent {
+    KeyEvent result;
+    result.code = code;
+    result.ch = ch;
+    result.mods = MOD_NONE;
+    return result;
+}
+
+export function KeyEvent(KeyCode code, u32 ch, u8 mods) -> KeyEvent {
+    KeyEvent result;
+    result.code = code;
+    result.ch = ch;
+    result.mods = mods;
+    return result;
+}
+
+export function has_ctrl(KeyEvent k) -> bool  { return (k.mods & MOD_CTRL)  != u8(0); }
+export function has_alt(KeyEvent k) -> bool   { return (k.mods & MOD_ALT)   != u8(0); }
+export function has_shift(KeyEvent k) -> bool { return (k.mods & MOD_SHIFT) != u8(0); }
+
+// The chord test a binding table wants: `is_chord(k, 'c', MOD_CTRL)`.
+export function is_chord(KeyEvent k, char c, u8 mods) -> bool {
+    return k.code == KeyCode::Char() && k.ch == u8(c) && k.mods == mods;
+}
+
+// DID THE USER TYPE THIS CHARACTER, or press a chord that happens to be one?
+//
+// The distinction exists because of the decision above: there is no CtrlC key
+// code, so Ctrl+Q arrives as `Char('q')` with MOD_CTRL -- the SAME code a typed
+// `q` arrives with. A widget testing only `code == Char` therefore swallows every
+// control chord in the application, and the symptom is remote from the cause:
+// an app's Ctrl+Q does nothing while a text field has focus and works the moment
+// focus is anywhere else, because the field eats it first.
+//
+// SHIFT IS TEXT, the others are not. Shift is how a capital is typed, so it must
+// pass; Ctrl, Alt and Super are how an application says "this is a command".
+//
+// A widget that matches ONE unmodified letter as a command (a tree's space, a
+// log's `v`) asks the same question and should ask it the same way -- otherwise
+// Ctrl+V toggles a selection on its way to being a paste.
+export function is_text_key(KeyEvent k) -> bool {
+    if (k.code != KeyCode::Char()) { return false; }
+    return (k.mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == u8(0);
+}
+
+// One line of a wrap: the bytes `[start, end)` of the wrapped text, and how far in it starts --
+// a hanging indent, 0 for every line but one its hard line WRAPPED onto.
+export struct WrapLine {
+    size_t start;
+    size_t end;
+    double indent;
+};
+
+function _wrap_line(size_t start, size_t end, double indent) -> WrapLine {
+    WrapLine l;
+    l.start = start;
+    l.end = end;
+    l.indent = indent;
+    return l;
+}
+
+// THE WRAPPING RULE, once, for every measure. `pre[i]` is the width of `s[0..i)` -- one
+// entry per byte plus one, flat across a codepoint's continuation bytes -- so a column
+// count and a pixel width are the same question: `wrap_lines` counts codepoints and
+// `ui_core.wrap_spans` sums font advances, and neither has a copy of the rule to drift.
+//
+// THE COUNT AND THE DRAWING MUST BE THE SAME FUNCTION. A widget that measured with one
+// rule and drew with another disagrees by a row the day they drift, and the extra row
+// lands on whatever comes next.
+export function wrap_breaks(string s, double[] pre, double width) -> WrapLine[] {
+    size_t[] none;
+    return wrap_breaks_hung(s, pre, width, none);
+}
+
+// The same, with a HANGING INDENT per hard line: `hangs[i]` is the byte length of hard line i's
+// prefix (a list item's marker), and a line it wraps onto starts that prefix's width in, with
+// that much less room. A missing entry is no hang; a hang over half the width is ignored, so a
+// narrow pane never gets a one-word column.
+export function wrap_breaks_hung(string s, double[] pre, double width, size_t[] hangs) -> WrapLine[] {
+    if (pre.len() != s.len() + 1) {
+        panic(`wrap_breaks: {pre.len()} widths for {s.len()} bytes; it takes one per byte plus one`);
+    }
+    WrapLine[] out;
+    // A NEWLINE IS A HARD BREAK, and it has to be handled before width wrapping rather
+    // than left to it. Width wrapping only ever splits on spaces, so a `\n` inside a
+    // paragraph would travel to the surface as an ordinary character and paint as
+    // TOFU. Splitting first also makes the two rules compose
+    // the obvious way: break where the author said, then wrap each piece to the width.
+    size_t from = 0;
+    size_t piece = 0;
+    while (true) {
+        size_t at = find(s, '\n', from);
+        size_t pieceEnd = at == NPOS ? s.len() : at;
+        double hang = 0.0;
+        if (piece < hangs.len() && hangs[piece] > 0) {
+            size_t prefixEnd = from + hangs[piece];
+            if (prefixEnd > pieceEnd) { prefixEnd = pieceEnd; }
+            hang = pre[prefixEnd] - pre[from];
+            if (hang * 2.0 > width) { hang = 0.0; }
+        }
+        _wrap_piece(s, pre, from, pieceEnd, width, hang, &out);
+        if (at == NPOS) { break; }
+        from = at + 1;
+        ++piece;
+    }
+    return out;
+}
+
+// Greedy, by index rather than by building strings a character at a time. A line after the
+// piece's first has `hang` less room and starts `hang` in.
+function _wrap_piece(string s, double[] pre, size_t a, size_t b, double fullWidth, double hang,
+                     WrapLine[]* out) -> void {
+    size_t first = out.len();
+    size_t lineStart = a;
+    while (lineStart < b) {
+        double indent = out.len() == first ? 0.0 : hang;
+        double width = fullWidth - indent;
+        // The longest run of whole words from `lineStart` that fits.
+        size_t end = lineStart;
+        size_t probe = lineStart;
+        bool done = false;
+        while (!done) {
+            size_t sp = find(s, ' ', probe);
+            if (sp != NPOS && sp >= b) { sp = NPOS; }
+            size_t wordEnd = sp == NPOS ? b : sp;
+            if (pre[wordEnd] - pre[lineStart] > width) { done = true; }
+            else {
+                end = wordEnd;
+                if (sp == NPOS) { done = true; }
+                else { probe = sp + 1; }
+            }
+        }
+        if (end == lineStart) {
+            // A single word longer than the line. It breaks rather than looping
+            // forever, which is the one case greedy wrapping cannot honour: as many
+            // whole codepoints as fit, and always at least one.
+            size_t take = _next_boundary(s, lineStart, b);
+            while (take < b) {
+                size_t next = _next_boundary(s, take, b);
+                if (pre[next] - pre[lineStart] > width) { break; }
+                take = next;
+            }
+            out.push(_wrap_line(lineStart, take, indent));
+            lineStart = take;
+            continue;
+        }
+        out.push(_wrap_line(lineStart, end, indent));
+        lineStart = end;
+        // Swallow the one space that separated the two lines, so the next line does not
+        // begin with it.
+        if (lineStart < b && charAt(s, lineStart) == ' ') { ++lineStart; }
+    }
+    // An empty paragraph is still a row: a blank line is content, and dropping it would
+    // silently close up the gap the author left.
+    if (out.len() == first) { out.push(_wrap_line(a, a, 0.0)); }
+}
+
+// The byte after the codepoint at `pos`, never past `limit`.
+function _next_boundary(string s, size_t pos, size_t limit) -> size_t {
+    if (pos >= s.len()) { return limit; }
+    size_t next = pos + decode_at(s, pos).len;
+    return next > limit ? limit : next;
+}
+
+// Greedy word wrap to `cols` columns, one column per codepoint -- which is exactly
+// where `wrap_spans` breaks the same text in a monospaced face.
+//
+// IT LIVES HERE, not in `doc`, because wrapping text to a column count is text layout
+// and not a document concern -- `wrap_breaks` is already here, and another widget that
+// needs it (the approval strip, which sizes itself to its prompt) would otherwise have
+// to import a whole document widget for one function.
+export function wrap_lines(string s, i32 cols) -> string[] {
+    if (cols < 1) { cols = 1; }
+    double[] pre;
+    pre.reserve(s.len() + 1);
+    double w = 0.0;
+    pre.push(w);
+    for 0..s.len() : i {
+        // A continuation byte adds nothing: its codepoint was counted at its lead.
+        if ((u8(charAt(s, i)) & u8(0xC0)) != u8(0x80)) { w += 1.0; }
+        pre.push(w);
+    }
+    WrapLine[] lines = wrap_breaks(s, pre, cols);
+    string[] out;
+    for lines : l { out.push(substr(s, l.start, l.end - l.start)); }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// A question with named answers
+// ---------------------------------------------------------------------------
+//
+// SHARED BY THE MODAL AND THE INLINE SHAPES, which is the whole reason it is here
+// rather than in either. `confirm` is a dialog that traps; an approval STRIP sits in
+// the layout beside the thing it is asking about. Those are different widgets and
+// should be -- but the QUESTION is identical in both: named answers, which one the
+// cursor is on, whether it has been answered, and what the answer was. Duplicating that
+// would mean two key handlers drifting apart on which keys answer, and the safe-default
+// rule below getting fixed in one of them.
+//
+// The keys live here too, for the same reason: `y`/`n`/Enter/Esc/Tab/Left/Right are
+// what a hand reaches for at ANY question of this shape, and a reader who learns them
+// at the dialog should not find them missing on the strip.
+//
+// N ANSWERS, NOT TWO. A tool approval has to offer a SCOPE -- once, this session,
+// always -- because yes/no forces a choice between re-answering forever and granting
+// permanently, and the first is what trains a person to stop reading the prompt. A
+// second key handler for the questions that need three would be the drift this type
+// exists to prevent.
+export const int CHOICE_ACCEPT = 0;
+// The binary spelling, and only the binary one. With N answers the refusal is
+// `choice_reject_at`; this exists because a two-answer question is most of them.
+export const int CHOICE_REJECT = 1;
+
+export struct Choice {
+    // Named by the CALLER: an approval says "Approve"/"Deny", an overwrite says
+    // "Overwrite"/"Cancel". The words belong to the question, not to the widget.
+    //
+    // THE REFUSAL IS LAST, always. It is a rule rather than a field so the two cannot
+    // disagree: a `rejectAt` beside the labels is a second place to state the same fact,
+    // and the day they diverge Esc answers yes.
+    string[] labels;
+
+    // Which answer the cursor is on -- a POSITION among the answers, which is what the
+    // arrow keys move. Once `answered` it IS the answer: every path that answers moves
+    // the cursor first, so there is no second field to read and no way for the two to
+    // name different answers.
+    int at;
+
+    // The result, and whether there is one yet. Polled by the app rather than
+    // delivered through a callback, which would put app policy inside the kit.
+    //
+    // `accepted` is the binary read of `at` -- true for ANY answer that is not the
+    // refusal. A caller offering scopes asks `at` for which one; a caller asking a
+    // yes/no question never needs to know the difference existed.
+    bool answered;
+    bool accepted;
+};
+
+export function Choice() -> Choice {
+    Choice c;
+    c.labels.push(string("Approve"));
+    c.labels.push(string("Deny"));
+    // REJECT IS WHERE THE CURSOR STARTS, in every shape. Landing on the destructive
+    // answer turns a reflexive Enter into a yes, and the point of asking is that the
+    // answer should be deliberate.
+    c.at = choice_reject_at(&c);
+    return c;
+}
+
+// The refusal's index. One answer means the question has no refusal to land on, so 0 is
+// both the answer and the safe place for the cursor.
+export function choice_reject_at(Choice* c) -> int {
+    int n = int(c.labels.len());
+    return n > 0 ? n - 1 : 0;
+}
+
+export function choice_count(Choice* c) -> int { return int(c.labels.len()); }
+
+// Replace the answers. Resets the cursor to the refusal, because the answer the cursor
+// sat on before means nothing once the question's answers have changed.
+export function choice_set_answers(Choice* c, string[] labels) -> void {
+    c.labels = labels;
+    c.answered = false;
+    c.accepted = false;
+    c.at = choice_reject_at(c);
+}
+
+export function choice_answer(Choice* c, int index) -> void {
+    int n = int(c.labels.len());
+    if (index < 0) { index = 0; }
+    if (n > 0 && index >= n) { index = n - 1; }
+    c.at = index;
+    c.answered = true;
+    c.accepted = index != choice_reject_at(c);
+}
+
+export function choice_reset(Choice* c) -> void {
+    c.answered = false;
+    c.accepted = false;
+    c.at = choice_reject_at(c);
+}
+
+// Handle one key. TRUE when it was ours.
+//
+// Returns a bool rather than a `WidgetCmd` so this layer need not know what one is --
+// `WidgetCmd` lives in `ui_core`, above here. Each widget maps the answer to its own
+// command, which is also the right seam: a trapping dialog swallows everything, while a
+// strip in a layout may want an unhandled key to keep travelling.
+export function choice_key(Choice* c, KeyEvent k) -> bool {
+    int last = choice_reject_at(c);
+    // ONE STEP, CLAMPED, rather than a jump to each end. For two answers that IS a jump
+    // to each end; for more it is the only reading of Left and Right that reaches the
+    // middle ones.
+    if (k.code == KeyCode::Left())  { c.at = c.at > 0 ? c.at - 1 : 0; return true; }
+    if (k.code == KeyCode::Right()) { c.at = c.at < last ? c.at + 1 : last; return true; }
+    // Tab cycles, because a question is where a reader most expects it to.
+    if (k.code == KeyCode::Tab()) {
+        c.at = c.at >= last ? 0 : c.at + 1;
+        return true;
+    }
+    if (k.code == KeyCode::Enter()) { choice_answer(c, c.at); return true; }
+    // ESC IS ALWAYS THE SAFE ANSWER, never merely "close". Vanishing without answering
+    // would leave the caller unable to tell a refusal from a dismissal, and it has to do
+    // something either way.
+    if (k.code == KeyCode::Esc()) { choice_answer(c, last); return true; }
+    // UNMODIFIED y/n: Ctrl+Y and Ctrl+N are the application's to bind, and a
+    // confirmation that answered itself on one of them would be worse than most
+    // -- it decides something on the user's behalf.
+    //
+    // `y` IS THE FIRST ANSWER, NOT "ACCEPT" -- with scopes offered that makes it the
+    // NARROWEST yes (once), which is the one a reflex should reach. A key that meant
+    // "always allow" would put the widest grant one misclick away.
+    if (is_text_key(k) && k.ch == u32(u8('y'))) { choice_answer(c, CHOICE_ACCEPT); return true; }
+    if (is_text_key(k) && k.ch == u32(u8('n'))) { choice_answer(c, last); return true; }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Mouse
+// ---------------------------------------------------------------------------
+//
+// Position is in PIXELS, like every other coordinate in this kit -- a mouse
+// reports a point, and quantising it to the text lattice here would throw away
+// precision the chrome (dividers, scrollbar thumb, outlines) is drawn with. A
+// text widget quantises for itself, exactly as it does for its own layout.
+//
+// Lives in `ui` beside KeyEvent because it is a pure description of an input,
+// with no surface in it: the headless selftests synthesise these directly, and
+// a second surface would produce the same type.
+export const u8 MOUSE_LEFT   = u8(0);
+export const u8 MOUSE_RIGHT  = u8(1);
+export const u8 MOUSE_MIDDLE = u8(2);
+export const u8 MOUSE_NONE   = u8(255);   // wheel and move carry no button
+
+export const u8 MOUSE_PRESS   = u8(0);
+export const u8 MOUSE_RELEASE = u8(1);
+export const u8 MOUSE_MOVE    = u8(2);
+export const u8 MOUSE_WHEEL   = u8(3);
+// The HORIZONTAL wheel: a tilt wheel, or a two-finger sideways slide on a
+// touchpad. A separate KIND rather than a second field on the event, because the
+// router turns a wheel event into a call on ONE axis -- `widget_wheel(n, lines)`
+// -- and an event carrying both would make every consumer ask which half it was
+// being handed.
+export const u8 MOUSE_WHEEL_H = u8(4);
+
+// Where a tree gets clipboard text for Ctrl+V: the app's, since the clipboard belongs to a
+// window and a widget never touches one.
+export using PasteSource = function_ptr() -> string;
+// Where Ctrl+C and Ctrl+X put a widget's selected text; true when it was written.
+export using CopySink = function_ptr(string) -> bool;
+
+export struct MouseEvent {
+    i32 x;        // pixels, surface-relative
+    i32 y;
+    u8  kind;     // MOUSE_PRESS / RELEASE / MOVE / WHEEL / WHEEL_H
+    u8  button;   // MOUSE_LEFT / RIGHT / MIDDLE, or MOUSE_NONE
+    u8  mods;     // same MOD_* bits as KeyEvent, so a chord test reads alike
+    // Notches, signed; meaningful when kind is MOUSE_WHEEL or MOUSE_WHEEL_H, and
+    // carrying whichever axis the KIND names. The sign convention is the
+    // platform's per axis and is NOT normalised here: vertical positive is away
+    // from the user, horizontal positive is rightward.
+    f32 wheel;
+};
+
+export function MouseEvent(i32 x, i32 y, u8 kind, u8 button) -> MouseEvent {
+    MouseEvent result;
+    result.x = x;
+    result.y = y;
+    result.kind = kind;
+    result.button = button;
+    result.mods = MOD_NONE;
+    result.wheel = 0.0f;
+    return result;
+}
+
+export function mouse_in(Rect r, i32 x, i32 y) -> bool {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+// Surface size in CELLS. Declared here rather than in a surface module, so
+// `ui` depends on no backend and the swap stays a module swap.
+export struct Size {
+    i32 cols;
+    i32 rows;
+};
+
+export function Size(i32 cols, i32 rows) -> Size {
+    Size result;
+    result.cols = cols;
+    result.rows = rows;
+    return result;
+}
+
+// Everything that can reach the loop. A future agent front-end adds variants
+// here (StreamChunk, ToolStart, ...) or feeds a parallel queue into the same
+// loop -- it does not get a second UI stack.
+export enum Msg {
+    Key(KeyEvent),
+    Resize(Size),
+    Tick,
+    Quit
+};

@@ -1,0 +1,102 @@
+// =============================================================================
+// http_cpu_bench.phorm -- per-request server CPU micro-bench (no sockets).
+//
+// Isolates the Phorm CPU cost of parse_request + build_response in a tight loop,
+// with NO transport. This is the metric that moves with the string_view /
+// de-alloc work (webserver_string_view.md) -- unlike oop_bench / in_process_bench
+// whose keep-alive numbers are loopback-IOCP-round-trip bound on this machine.
+//
+// HARDENED like the other perf drivers (bench/regex/regex_bench_driver.phorm): the
+// process is affinity-pinned to one core and the clock is turbo-capped
+// (powercfg_pin), a warm-up round is discarded, then N reps are timed over
+// several rounds and reduced with the shared trimmed-mean + CoV% helpers
+// (bench/pipeline.phorm). A single number with no spread is noise; the CoV%
+// says whether a round-to-round delta is real (believe a change only when it
+// exceeds CoV%).
+//
+// Baseline (2026-08-11, JIT -O2): ~3.95 us/req = ~253k req/s (a zero-copy C
+// parser does this in ~50-100 ns, so the string+umap request path is ~40-80x
+// heavier -- almost entirely per-request allocation).
+//
+//   PHORM_MODULES_PATH="scripts/modules;bench" \
+//   PHORM_JIT=1 phorm.exe -O2 bench/http/http_cpu_bench.phorm [--rounds N] [--reps N] [--affinity HEX]
+// =============================================================================
+import http_proto;
+import webserver;
+import string;
+import array;
+import pipeline;   // trimmed_mean, cov_pct, powercfg_pin/restore, parse_* (bench/)
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function GetCurrentProcess() -> i64;
+    extern function SetProcessAffinityMask(i64 h, u64 mask) -> int;
+}
+#endif
+
+// Pin the whole process to the cores in `mask` so a mid-run core migration
+// can't inject a cold-cache round. No-op on non-Windows / mask 0.
+function _pin_affinity(u64 mask) -> void {
+#if (PLATFORM == "Windows")
+    if (mask != 0) { SetProcessAffinityMask(GetCurrentProcess(), mask); }
+#endif
+}
+
+// One measured round: N parse+build iterations. Returns ns/req; writes the
+// success count through ok_out so the loop body can't be optimized away.
+function _round(string raw, int N, int* ok_out) -> double {
+    u64 t0 = timer_start();
+    int ok = 0;
+    for 0..N : i {
+        HttpResult<HttpRequestView> p = parse_request(raw);
+        if (p.tag == HttpResult<HttpRequestView>::ok) {
+            HttpResponse resp = html("<h1>Phorm in-process bench</h1>");
+            set_header(&resp, "Connection", "keep-alive");
+            string out = build_response(resp);
+            ok += (len(out) > 0) ? 1 : 0;
+        }
+    }
+    double us = timer_elapsed_us(t0);
+    *ok_out = ok;
+    return us * 1000.0 / double(N);   // ns/req
+}
+
+function main(int argc, char** argv) -> int {
+    int rounds = 7;
+    int N = 1000000;
+    string mask_hex = "4";            // core 2 by default (matches regex driver)
+    for (int i = 1; i < argc; ++i) {
+        string a = argv[i];
+        if (a == "--rounds" && i + 1 < argc) { rounds = int(parse_double_or_zero(argv[i + 1])); ++i; }
+        else if (a == "--reps" && i + 1 < argc) { N = int(parse_double_or_zero(argv[i + 1])); ++i; }
+        else if (a == "--affinity" && i + 1 < argc) { mask_hex = argv[i + 1]; ++i; }
+    }
+    if (rounds < 1) { rounds = 1; }
+    if (N < 1) { N = 1; }
+
+    _pin_affinity(parse_hex_u64(mask_hex));
+    string saved = powercfg_pin(parse_hex_u64(mask_hex));
+    print(`[http_cpu_bench] clock pinned (turbo capped), affinity=0x{mask_hex}, rounds={rounds}, reps={N}`);
+
+    string raw = "GET / HTTP/1.1\r\nHost: 127.0.0.1:9091\r\nConnection: keep-alive\r\nUser-Agent: bench\r\nAccept: */*\r\n\r\n";
+
+    // Warm-up round (discarded): warms the JIT path + the allocator freelists.
+    { int w = 0; double _wn = _round(raw, N, &w); }
+
+    double[] ns_per_round;
+    int ok_total = 0;
+    for 1..rounds + 1 : r {
+        int ok = 0;
+        double ns = _round(raw, N, &ok);
+        ok_total += ok;
+        push(ns_per_round, ns);
+        print(`  round {r}/{rounds}: {ns} ns/req | {1.0e9 / ns} req/s | ok={ok}`);
+    }
+
+    powercfg_restore(saved);
+
+    double tm = trimmed_mean(ns_per_round);
+    double cov = cov_pct(ns_per_round);
+    print(`parse+build {rounds}x{N} : {tm} ns/req (trimmed mean) | {1.0e9 / tm} req/s (CPU-only) | CoV {cov}% | ok_total={ok_total}`);
+    return 0;
+}

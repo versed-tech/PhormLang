@@ -1,0 +1,20 @@
+// Smoke test for #literal sigil literals on the macro-kernel substrate.
+// The handler receives the matched body and suffix as raw char* and
+// composes a `concat(concat("foo:", body), concat(":", suffix))` AST
+// via `quote` with `$`-lift on the char* values — each `$bp` / `$fp`
+// lifts the byte sequence as a STRING_LITERAL at the splice site, no
+// string-escaping ceremony needed.
+
+import string;
+
+#literal foo // lambda (char* body, char* suffix) -> Syntax {
+    char* bp = body;
+    char* fp = suffix;
+    return quote { concat(concat("foo:", $bp), concat(":", $fp)) };
+}
+
+function main() -> int {
+    string s = foo/hello/world;
+    print(s);
+    return int(len(s));
+}

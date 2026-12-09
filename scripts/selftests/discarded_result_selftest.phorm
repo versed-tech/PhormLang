@@ -1,0 +1,70 @@
+// discarded_result_selftest.phorm -- a statement that is only a call throws its value away, and
+// is warned when that value must not be: the function is `#nodiscard`, or the value's type
+// carries the MUST_USE trait (a Result, whose error would vanish unread). A call returning any
+// other value is not warned, nor one whose value is used: assigned, tested, a block's value. The
+// marker crosses a module: os's `#nodiscard parse_int`, imported, is warned too. An operator is
+// a call written another way: a `#nodiscard` one used as a statement is warned, a built-in one
+// (a Result reassigned) is not.
+import array;
+import string;
+import result;
+import fs;
+import testkit;
+import test_env;
+
+// Warned: 11 (#nodiscard), 13 (a Result), 14 (#nodiscard, written as a method), 16 (imported
+// #nodiscard), 21 (a #nodiscard operator). Not warned: 12 (a plain int), 17 (assigned),
+// 18 (tested), 19 (a block's value), 23 (a Result reassigned: the built-in `=` uses it).
+const char* PROGRAM = "import string;
+import result;
+import os;
+#nodiscard function check(int v) -> bool { return v > 0; }
+function count(int* n) -> int { ++*n; return *n; }
+function attempt(int v) -> Result<string, int> { return Result<string, int>::ok(v); }
+struct V { int x; };
+#nodiscard operator + (V a, V b) -> V { V s; s.x = a.x + b.x; return s; }
+function main() -> int {
+    int n = 1;
+    check(n);
+    count(&n);
+    attempt(n);
+    n.check();
+    int v = 0;
+    parse_int(\"12\", &v);
+    bool b = check(n);
+    if (attempt(n).tag == Result<string, int>::ok) { ++n; }
+    int m = { count(&n); check(n) ? 1 : 0 };
+    V a;
+    a + a;
+    Result<string, int> q = attempt(n);
+    q = attempt(n);
+    return b && m > 0 && q.tag == Result<string, int>::ok ? 0 : 1;
+}
+";
+
+function warned_at(const PhormRun* r, int line) -> bool {
+    return contains(r.err, `discarded_result.phorm:{line}:`);
+}
+
+function main() -> int {
+    expect_checks(10);
+    int fails = 0;
+    const string dir = scratch_dir("discarded_result");
+    const string path = join(dir, "discarded_result.phorm");
+    must(write_text(path, PROGRAM));
+    const PhormRun r = run_phorm(["-O2", path]);
+    fails += ok(`the program compiles and runs ({r.exitCode}: {r.err})`, r.ran && r.exitCode == 0);
+    fails += ok("`check(n);`: a #nodiscard function's value dropped", warned_at(&r, 11) &&
+                contains(r.err, "'check' returns a 'bool' that nothing uses: it is #nodiscard"));
+    fails += ok("`attempt(n);`: a Result dropped", warned_at(&r, 13) && contains(r.err, "must be used"));
+    fails += ok("`n.check();`, the same written as a method", warned_at(&r, 14));
+    fails += ok("`parse_int(...)`: os's #nodiscard survives the module", warned_at(&r, 16));
+    fails += ok("`a + a;`: a #nodiscard operator's value dropped", warned_at(&r, 21) &&
+                contains(r.err, "'operator +' returns a 'V' that nothing uses"));
+    fails += ok("not a plain value dropped", !warned_at(&r, 12));
+    fails += ok("not a value assigned, tested or a block's value", !warned_at(&r, 17) && !warned_at(&r, 18) && !warned_at(&r, 19));
+    fails += ok("not a Result reassigned with the built-in `=`", !warned_at(&r, 23));
+    fails += ok("the five, and no other", contains(r.err, "5 warnings generated."));
+    must(remove_all(dir));
+    return fails;
+}

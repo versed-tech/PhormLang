@@ -1,0 +1,61 @@
+// An actor must be preempted inside a destructor loop it runs by dropping a value: the drop calls
+// the destructor's charging version, as a call does, through the glue of the struct that holds the
+// array. Before, a DROP reached nothing in the actor reachability (it becomes a call only inside
+// the pipeline), so the glue and Array<DItem>'s destructor were built uncharged and the actor ran
+// the whole loop without a preemption.
+import string;
+import testkit;
+import dropp_mod;
+import dropq_mod;
+
+int g_during = -1;
+int g_in_module = -1;
+
+actor drop_worker(int n) {
+    int before = 0;
+    {
+        DBag b;
+        dm_fill(&b, n);
+        before = actor_preemption_count(self());
+    }
+    g_during = actor_preemption_count(self()) - before;
+}
+
+// The drop happens inside a module's function, i.e. in that module's `$actor` version of it.
+actor drop_in_module_worker(int n) {
+    DBag b;
+    dm_fill(&b, n);
+    int before = actor_preemption_count(self());
+    dm_drop(&b);
+    g_in_module = actor_preemption_count(self()) - before;
+}
+
+// dropq_mod has no actor: its `$actor` versions come from its charging build alone. The bag is
+// the module's, so this actor drops none itself.
+int g_in_charging_build = -1;
+actor drop_in_charging_build_worker(int n) {
+    q_fill_held(n);
+    int before = actor_preemption_count(self());
+    q_drop_held();
+    g_in_charging_build = actor_preemption_count(self()) - before;
+}
+
+function main() -> int {
+    expect_checks(5);
+    int fails = 0;
+    int mine = dm_drop_in_actor(400000);
+    fails += ok(`a module's own actor is preempted while it drops a bag ({mine} preemptions)`, mine > 0);
+    actor<drop_worker>* a = spawn(drop_worker, 400000);
+    while (alive(a)) { }
+    fails += ok(`a program's actor is preempted while it drops a bag ({g_during} preemptions)`, g_during > 0);
+    actor<drop_in_module_worker>* m = spawn(drop_in_module_worker, 400000);
+    while (alive(m)) { }
+    fails += ok(`a program's actor is preempted while a module's function drops its bag ({g_in_module} preemptions)`,
+                g_in_module > 0);
+    actor<drop_in_charging_build_worker>* q = spawn(drop_in_charging_build_worker, 400000);
+    while (alive(q)) { }
+    fails += ok(`... and while an actor-less module's function drops one ({g_in_charging_build} preemptions)`,
+                g_in_charging_build > 0);
+    fails += eq_i("non-actor code drops a bag through the same glue", dm_plain(1000), 1000);
+    return fails;
+}

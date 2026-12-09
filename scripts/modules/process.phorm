@@ -1,0 +1,2280 @@
+// ============================================================================
+// process.phorm — External process execution (Windows + POSIX/Linux)
+// ============================================================================
+//
+// nob_cmd-style API: the command is a plain `string[]` argv vector (program
+// at [0]); every other option lives in a separate `RunOpts` struct populated
+// via the Zig-style `.{}` named struct literal — so callers only set the
+// fields they care about, and everything else takes the default-ctor value
+// (stdin inherits, stdout/stderr captured, no timeout, no env override).
+//
+//   import process;
+//
+//   string[] cmd = ["cmd.exe", "/c", "echo hello"];       // or ["/bin/echo", "hello"]
+//   RunOpts opts = .{ cwd: "C:\\Temp", timeout_ms: 5000 };
+//   ProcessResult r = run(&cmd, opts)!;
+//
+//   print(`exit={r.exit_code}`);
+//   print(`out={string(begin(r.stdout), len(r.stdout))}`);
+//
+// The empty form is `RunOpts opts = .{};` — every field at its default. Any
+// field not named in `.{...}` keeps its default; any field that is named
+// overrides on top of the default-ctor result. (Inline `run(&cmd, .{...})`
+// at the call site isn't supported yet — the parser-side expected-type
+// machinery only flows through assignment targets right now.)
+//
+// For streaming or long-running children, use start():
+//
+//   string[] cmd = ["git", "log"];
+//   RunOpts opts = .{ stdout_mode: Stdio::Pipe };
+//   Process p = start(&cmd, opts)!;
+//   string line = p.read_line(Stream::Stdout)!;
+//   int code = p.wait()!;
+//
+// Distinguishing start failure from exit code: `run` returns
+// `Result<string, ProcessResult>`. The `error` case is "failed to start";
+// the `ok` case is "started, here's the exit code" (which can be nonzero):
+//
+//   ProcessResult r1 = run(&missing_cmd, opts)!;   // <-- error string (no such file)
+//   ProcessResult r2 = run(&false_cmd, opts)!;     // <-- ok with exit_code=1
+//
+// argv is just data — cheap to copy / store / queue. `string[][]` becomes
+// a literal job queue for batch execution.
+//
+// The backend is one big Windows/POSIX split: Windows uses CreateProcess +
+// anonymous pipes; POSIX (Linux) uses fork + exec + pipe. The shared
+// high-level entry points (read_all / read_line / run) sit at the bottom and
+// call the per-platform primitives, so the platform seam is a single #if.
+
+import array;
+import string;
+import result;
+import optional;
+import io;
+import umap;
+// For `getenv_or`, read once by `fdtrace_on`. `os` imports only string and array, so
+// this adds no cycle.
+import os;
+
+export using<T> ProcResult = Result<string, T>;
+
+// ============================================================================
+// Public types (platform-independent)
+// ============================================================================
+
+// How a child stream is connected. Mirrors Rust's std::process::Stdio.
+//   Inherit — child shares the parent's handle (default for stdin/stderr)
+//   Null    — connected to the OS null device (NUL / /dev/null)
+//   Capture — connected to a pipe the parent drains and returns in
+//             ProcessResult; the buffered bytes live in stdout/stderr
+//   Pipe    — connected to a pipe the parent holds open as a handle on
+//             Process, for streaming reads/writes during execution
+export enum Stdio : u8 { Inherit, Null, Capture, Pipe };
+
+// Which child stream a stream-API call targets.
+export enum Stream : u8 { Stdin, Stdout, Stderr };
+
+// Every option run()/start() honour. Defaults from `RunOpts()`: stdout +
+// stderr captured (so run() returns bytes by default), stdin inherited
+// (typical for interactive children), no env override, no cwd override,
+// no timeout. start() callers usually flip stdout_mode/stderr_mode to
+// Pipe for streaming.
+//
+// Empty `cwd` means "inherit parent" — there's no separate `cwd_set`
+// flag. Empty `stdin_input` similarly means "send nothing"; writing zero
+// bytes is a no-op, so a flag would be redundant. `env_replace` is real
+// (drop parent env vs. inherit + override) and stays.
+//
+// Non-empty `stdin_input` implies a pipe: run() promotes `stdin_mode` to
+// Pipe for you, since bytes to send need something to send them through.
+// Set the mode yourself only to choose Capture, or when driving start()
+// directly (which never touches stdin_input — feeding is run()'s job).
+export struct RunOpts {
+    string cwd;
+    string[] env_keys;
+    string[] env_vals;
+    bool env_replace;
+    Stdio stdin_mode;
+    Stdio stdout_mode;
+    Stdio stderr_mode;
+    u8[] stdin_input;
+    int timeout_ms;
+    // CPU affinity mask : non-zero pins the child to the indicated CPU set before it runs an
+    // instruction, every thread it starts inheriting it (Windows : created suspended, then
+    // SetProcessAffinityMask ; Linux : sched_setaffinity in the forked child before exec). A mask
+    // that cannot be applied fails the start. 0 = inherit the parent's.
+    //
+    // It was applied after the spawn, and on Linux to the main thread alone: a child's
+    // start-up ran anywhere, and the threads it had started by then (a phorm's compile pool,
+    // JIT-compiling the kernels a bench then timed) stayed on every CPU.
+    u64 affinity_mask;
+    // OPT-IN: the child and every process it starts are one tree, and `kill` ends the
+    // tree, not the child alone. Without it a child that runs workers of its own (node
+    // `cluster`, uvicorn `--workers`) leaves them running, port and all, after `kill`.
+    // Windows: a job object with KILL_ON_JOB_CLOSE, the child started suspended and
+    // assigned before it runs, so nothing it starts escapes; dropping the last copy of
+    // the Process also ends the tree. POSIX: the child leads its own process group.
+    bool kill_tree;
+    // WINDOWS ONLY, OPT-IN: the command line handed to CreateProcess VERBATIM, instead of
+    // one built by quoting `argv`. Empty (the default) keeps the quoting path.
+    //
+    // IT EXISTS BECAUSE WINDOWS HAS NO argv AND ITS PARSERS DISAGREE. `quote_win_arg`
+    // implements the CRT rule, which `bash.exe` and `powershell.exe` un-quote by --
+    // but `cmd.exe` has NO backslash escape, so the `\"` that rule requires arrives at
+    // cmd as a literal backslash. Measured: `cmd /c` with `dir "C:\Program Files"` as one
+    // argument fails with "the filename, directory name, or volume label syntax is
+    // incorrect". There is no argv spelling that fixes it, because the disagreement is
+    // about the single command-line string, not about our escaping.
+    //
+    // A caller using this OWNS the quoting, including making the first token name the
+    // program. `argv` is still required and still names the program for diagnostics.
+    //
+    // ON POSIX THIS IS AN ERROR RATHER THAN IGNORED. argv is real there, so a raw command
+    // line has no meaning, and silently dropping it would make one field mean two things
+    // by platform.
+    string raw_command_line;
+
+    // Make the PARENT'S ends of the stdio pipes parkable, so an actor waiting
+    // on child output leaves its worker free. Read them with `read_some_parked`.
+    //
+    // OPT-IN, not the default, because the two pipe kinds have different I/O
+    // PROTOCOLS: an overlapped handle requires every read to supply an
+    // OVERLAPPED, so a plain `read_some` is not valid on one. As the default it
+    // would silently change what every plain caller's reads mean.
+    bool async_stdio;
+};
+
+// Default ctor. Universal zero-init gives Stdio::Inherit for every mode
+// and 0 for timeout_ms; we override the run()-shaped defaults here. The
+// `.{}` literal calls this first, then overlays the named fields.
+export function RunOpts() -> RunOpts {
+    RunOpts r;
+    r.stdout_mode = Stdio::Capture;
+    r.stderr_mode = Stdio::Capture;
+    r.timeout_ms = -1;
+    return r;
+}
+
+// The temporary directory for a child, under the platform's own names: fs::temp_dir() reads
+// TEMP / TMP on Windows and TMPDIR on POSIX and answers "" without them, so a child writing a
+// scratch file would fail for a reason that looks nothing like its cause. POSIX falls back to
+// /tmp, its documented default, since TMPDIR is unset far more often than Windows leaves TEMP.
+export function push_temp_env(RunOpts* o) -> void {
+    #if (PLATFORM == "Windows")
+    string tmp = getenv_or("TEMP", "");
+    push(o.env_keys, "TEMP"); push(o.env_vals, tmp);
+    push(o.env_keys, "TMP");  push(o.env_vals, tmp);
+    #else
+    string tmp = getenv_or("TMPDIR", "/tmp");
+    push(o.env_keys, "TMPDIR"); push(o.env_vals, tmp);
+    #endif
+}
+
+// Sync run() result. Bytes by default; decode with `string` module's
+// bytes_to_string(), which takes the length rather than trusting a NUL.
+export struct ProcessResult {
+    int exit_code;
+    u8[] stdout;
+    u8[] stderr;
+};
+
+// Spawned-child handle. On Windows the fields hold Win32 HANDLEs (i64) plus
+// the pid; on POSIX `pid` is the real handle and the *_handle fields hold the
+// parent-side pipe file descriptors (`hProcess` stays 0). Handle/fd fields are
+// -1 (INVALID_HANDLE_VALUE) when the stream wasn't set to Capture / Pipe;
+// that sentinel is the same on both platforms so the shared read/write logic
+// checks one value.
+export struct Process {
+    i64 hProcess;
+    i64 stdin_handle;
+    i64 stdout_handle;
+    i64 stderr_handle;
+    int pid;
+    bool waited;
+    int cached_exit_code;
+    // Set when the parent's pipe ends were created parkable (RunOpts
+    // .async_stdio). Recorded so `read_some_parked` can REFUSE rather than
+    // silently misbehave on a synchronous pipe: an overlapped read against a
+    // non-overlapped handle is not an error the OS reports usefully.
+    bool parked;
+    // Scheduler wait tokens from `_io_park_prepare`, one per readable stream,
+    // created on first use and released by `close_streams`. Not prepared up
+    // front: a caller that only reads stdout should not bind stderr to the
+    // completion port.
+    u8* outToken;
+    u8* errToken;
+    // RunOpts.kill_tree: Windows, the job object holding the tree (0 = none); POSIX, the
+    // child leads its own process group, so `kill` signals the group.
+    i64 hJob;
+    bool tree;
+};
+
+// ============================================================================
+// Byte-buffer helpers (struct / pointer-array marshalling; both platforms)
+// ============================================================================
+
+function write_i32(u8* buf, size_t off, i32 v) -> void {
+    u8* p = buf +@ off;
+    *i32*(p) = v;
+}
+
+function write_i64(u8* buf, size_t off, i64 v) -> void {
+    u8* p = buf +@ off;
+    *i64*(p) = v;
+}
+
+function read_i64(u8* buf, size_t off) -> i64 {
+    u8* p = buf +@ off;
+    return *i64*(p);
+}
+
+function read_i32(u8* buf, size_t off) -> i32 {
+    u8* p = buf +@ off;
+    return *i32*(p);
+}
+
+// ============================================================================
+// Handle ownership (both platforms)
+// ============================================================================
+//
+// ONE DECLARATION, SHARED, so the two platform arms cannot disagree. -1 is the invalid
+// sentinel on both.
+const i64 INVALID_HANDLE_VALUE = -1;
+
+// Does this `Process` FIELD name a handle this Process owns and must close?
+//
+// TWO SENTINELS, AND THE SECOND ONE IS LOAD-BEARING. A destructor in Phorm must tolerate
+// a NULL DROP -- a repeat drop, which arrives on an object whose fields have been zeroed
+// rather than set to -1. So a field can be 0 meaning "nothing here", and a guard that
+// tests only -1 lets that 0 through.
+//
+// On Windows the cost of getting it wrong is `CloseHandle(0)`, which fails harmlessly.
+// On POSIX it is not harmless: fd 0 is the process's own STDIN, `close(0)` succeeds, and
+// the number goes back into the free pool for the next `pipe()` or `dup()` to hand out,
+// so the failure surfaces calls later as EBADF on a write, naming nothing.
+//
+// Applies to a Process's OWNED FIELDS. A child-side local fd is not covered and must not
+// be: those can legitimately BE 0 before the dup2 that consumes them.
+function owns_handle(i64 h) -> bool {
+    return h != 0 && h != INVALID_HANDLE_VALUE;
+}
+
+// ============================================================================
+// Descriptor lifecycle tracing (both platforms)
+// ============================================================================
+//
+// A PERMANENT FACILITY, not a print added and deleted, and the reason is the shape of
+// the failures it is for. Every descriptor this module hands out is born in one of
+// three places and dies in one of six, and a descriptor closed ONCE TOO OFTEN does not
+// fail where the mistake is: the number goes straight back into the free pool, the next
+// `pipe()` hands it out again, and the error surfaces on whoever writes to it next --
+// a different function, usually a different call. There is nothing at the failure site
+// to read. The only thing that answers it is the ORDERED LIST of births and deaths with
+// the site that caused each, which is what this prints.
+//
+// TO STDERR, never stdout: a traced process is frequently one whose stdout is a pipe
+// carrying a protocol, and tracing into it would corrupt the thing being debugged.
+//
+//   PROC_FDTRACE=1   one line per birth and per death, each naming its site
+//
+// NOT `PHORM_PROC_FDTRACE`: the `PHORM_` prefix is the compiler's registered-flag
+// namespace and it REFUSES an unregistered name outright ("unknown flag env var"), which
+// is the right behaviour -- a typo in a flag should not silently do nothing. A module's
+// own knob is not a compiler flag, so it lives outside that namespace, the way the
+// self-test runner's `GATE_PHORM_BIN` does.
+//
+// `b` is a second related descriptor (a pipe's other end, a handle's partner) or -1
+// where there is only one. -1 means "this site has one descriptor", not "unknown".
+bool g_fdtrace_read = false;
+bool g_fdtrace_on = false;
+
+function fdtrace_on() -> bool {
+    if (!g_fdtrace_read) {
+        string v = getenv_or("PROC_FDTRACE", "");
+        g_fdtrace_on = v.len() > 0 && v != "0";
+        g_fdtrace_read = true;
+    }
+    return g_fdtrace_on;
+}
+
+function fdtrace(char* site, i64 a, i64 b) -> void {
+    if (!fdtrace_on()) { return; }
+    eprint(b < 0 ? `[fd] {site} {a}\n` : `[fd] {site} {a} {b}\n`);
+}
+
+// ############################################################################
+// The record `start` fills in: no handles yet, and the RunOpts choices the later calls
+// check. `parked` is recorded on POSIX too, although nothing about pipe CREATION changes
+// there (an fd is pollable as it comes): read_some_parked refuses on a process that did
+// not ask for it, and a program that forgets async_stdio should fail on both platforms
+// rather than working on one.
+function start_record(const RunOpts* opts) -> Process {
+    Process proc = Process();
+    proc.parked = opts.async_stdio;
+    proc.tree = opts.kill_tree;
+    return proc;
+}
+
+// A copy constructor's fields other than the handles, which each platform duplicates its
+// own way. The pipe KIND travels with the copy: its handles are duplicates, so they are
+// overlapped exactly when the originals were. The TOKENS deliberately do not: a token
+// names one scheduler operation bound to one handle, and the copy has DIFFERENT handles,
+// so sharing the pointer would let two Processes release the same op. Left null, the copy
+// prepares its own on first use.
+function copy_record(Process* dst, const Process* src) -> void {
+    dst.tree = src.tree;
+    dst.pid = src.pid;
+    dst.waited = src.waited;
+    dst.cached_exit_code = src.cached_exit_code;
+    dst.parked = src.parked;
+    dst.outToken =@ null;
+    dst.errToken =@ null;
+}
+
+#if (PLATFORM == "Windows")
+// ############################################################################
+
+// ============================================================================
+// Win32 FFI
+// ============================================================================
+
+const int STARTUPINFO_SIZE = 104;
+// STARTUPINFOEX is STARTUPINFO plus one lpAttributeList pointer, at offset 104
+// on x64. Used to carry PROC_THREAD_ATTRIBUTE_HANDLE_LIST; see spawn_handle_list
+// below for why every spawn wants one.
+const int STARTUPINFOEX_SIZE = 112;
+const int STARTUPINFOEX_ATTRLIST_OFF = 104;
+const int PROCESS_INFORMATION_SIZE = 24;
+const int SECURITY_ATTRIBUTES_SIZE = 24;
+
+const int STARTF_USESTDHANDLES = 256;            // 0x00000100
+const int HANDLE_FLAG_INHERIT = 1;
+// GetFileAttributesA: the DIRECTORY bit, used to reject a directory that happens to carry
+// an executable-looking name during program resolution.
+const u32 FILE_ATTRIBUTE_DIRECTORY = 16;
+const i64 PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 131074;   // 0x00020002
+const int EXTENDED_STARTUPINFO_PRESENT = 524288;        // 0x00080000
+const int CREATE_NO_WINDOW = 134217728;          // 0x08000000
+// RunOpts.kill_tree: the child starts suspended, joins the job, then runs.
+const int CREATE_SUSPENDED = 4;                  // 0x00000004
+const i32 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9;   // JobObjectExtendedLimitInformation
+const int JOBOBJECT_EXTENDED_LIMIT_INFORMATION_SIZE = 144;   // x64
+const int JOB_LIMIT_FLAGS_OFF = 16;              // BasicLimitInformation.LimitFlags
+const i32 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 8192;         // 0x00002000
+const int INFINITE = -1;                         // 0xFFFFFFFF as i32
+const int WAIT_OBJECT_0 = 0;
+const int WAIT_TIMEOUT = 258;
+const int WAIT_FAILED = -1;                      // 0xFFFFFFFF as i32
+const int STILL_ACTIVE = 259;
+
+// Overlapped named-pipe creation, for parked child stdio.
+const int PIPE_ACCESS_INBOUND  = 1;              // 0x00000001
+const int PIPE_ACCESS_OUTBOUND = 2;              // 0x00000002
+const int FILE_FLAG_OVERLAPPED = 1073741824;     // 0x40000000
+// Byte stream, blocking mode: all three of TYPE_BYTE / READMODE_BYTE / WAIT are
+// 0, and a byte stream is what a child's stdout IS -- message mode would impose
+// record boundaries the child never writes.
+const int PIPE_TYPE_BYTE_WAIT = 0;
+const int PIPE_BUF_BYTES = 65536;
+// One instance: this pipe has exactly one server (us) and one client (the
+// child), and it is not a service anybody else may connect to.
+const int PIPE_ONE_INSTANCE = 1;
+
+#from "kernel32" {
+    extern function CreateProcessA(char* appName, char* cmdLine,
+        void* procAttrs, void* threadAttrs, int inheritHandles,
+        i32 creationFlags, void* env, char* cwd,
+        void* startupInfo, void* procInfo) -> int as _CreateProcess;
+    extern function CreatePipe(void* readHandle, void* writeHandle,
+        void* secAttrs, i32 size) -> int as _CreatePipe;
+    // An ANONYMOUS pipe cannot do overlapped I/O -- CreatePipe offers no way to
+    // ask for it, and such a handle is REFUSED by CreateIoCompletionPort
+    // (measured: _io_park_prepare returns null on one). So parking on child
+    // output needs a NAMED pipe opened FILE_FLAG_OVERLAPPED, which is the
+    // standard way to get async child stdio on Windows.
+    extern function CreateNamedPipeA(char* name, i32 openMode, i32 pipeMode,
+        i32 maxInstances, i32 outBufSize, i32 inBufSize, i32 defaultTimeout,
+        void* secAttrs) -> i64 as _CreateNamedPipe;
+    // Program resolution (see `win_resolve_program`). 0xFFFFFFFF is
+    // INVALID_FILE_ATTRIBUTES, i.e. "no such file"; anything else is a hit, and the
+    // DIRECTORY bit separates a directory from a file we could actually execute.
+    extern function GetFileAttributesA(char* path) -> u32 as _GetFileAttributes;
+    extern function GetCurrentProcessId() -> i32 as _GetCurrentProcessId;
+    extern function SetHandleInformation(i64 handle, i32 mask, i32 flags)
+        -> int as _SetHandleInformation;
+    extern function WaitForSingleObject(i64 handle, i32 ms) -> i32 as _WaitForSingleObject;
+    extern function GetExitCodeProcess(i64 handle, void* exitCode) -> int as _GetExitCodeProcess;
+    extern function TerminateProcess(i64 handle, i32 exitCode) -> int as _TerminateProcess;
+    extern function SetProcessAffinityMask(i64 handle, u64 mask) -> int as _SetProcessAffinityMask;
+    // RunOpts.kill_tree: the job object the child's tree runs in.
+    extern function CreateJobObjectA(void* attrs, char* name) -> i64 as _CreateJobObject;
+    extern function SetInformationJobObject(i64 job, i32 infoClass, void* info, i32 len)
+        -> int as _SetInformationJobObject;
+    extern function AssignProcessToJobObject(i64 job, i64 process) -> int as _AssignProcessToJobObject;
+    extern function TerminateJobObject(i64 job, u32 exitCode) -> int as _TerminateJobObject;
+    extern function ResumeThread(i64 thread) -> u32 as _ResumeThread;
+    extern function CloseHandle(i64 handle) -> int as _CloseHandle;
+    extern function ReadFile(i64 handle, void* buf, i32 toRead,
+        void* readOut, void* overlapped) -> int as _ReadFile;
+    // Non-blocking peek: bytes available on a pipe without reading (fails with
+    // ERROR_BROKEN_PIPE at EOF). Drives the concurrent drain (drain_capture).
+    extern function PeekNamedPipe(i64 handle, void* buf, i32 bufSize,
+        void* readOut, void* totalAvail, void* leftThisMsg) -> int as _PeekNamedPipe;
+    extern function WriteFile(i64 handle, void* buf, i32 toWrite,
+        void* writtenOut, void* overlapped) -> int as _WriteFile;
+    extern function GetLastError() -> i32 as _GetLastError;
+    extern function GetEnvironmentStringsA() -> char* as _GetEnvironmentStrings;
+    extern function FreeEnvironmentStringsA(char* env) -> int as _FreeEnvironmentStrings;
+    extern function CreateFileA(char* name, i32 access, i32 share,
+        void* secAttrs, i32 disposition, i32 flags, i64 templateFile)
+        -> i64 as _CreateFile;
+    extern function DuplicateHandle(i64 srcProc, i64 srcHandle, i64 dstProc,
+        void* dstHandle, i32 access, int inherit, i32 options) -> int as _DuplicateHandle;
+    extern function GetCurrentProcess() -> i64 as _GetCurrentProcess;
+    // The parent's own std handles, for the mixed Inherit/redirect case in start().
+    extern function GetStdHandle(i32 nStdHandle) -> i64 as _GetStdHandle;
+    // Whether a handle is currently inheritable. spawn_handle_list uses it to
+    // decide what may go in the list WITHOUT ever widening a handle's flags.
+    extern function GetHandleInformation(i64 handle, void* flagsOut)
+        -> int as _GetHandleInformation;
+    // The attribute list that carries PROC_THREAD_ATTRIBUTE_HANDLE_LIST. The
+    // first Initialize call is DOCUMENTED to fail with ERROR_INSUFFICIENT_BUFFER
+    // while writing the required size, so its return value is not an error
+    // signal -- the size is.
+    extern function InitializeProcThreadAttributeList(void* attrList, i32 count,
+        i32 flags, void* sizeInOut) -> int as _InitProcThreadAttrList;
+    extern function UpdateProcThreadAttribute(void* attrList, i32 flags,
+        i64 attribute, void* value, u64 size, void* prev, void* retSize)
+        -> int as _UpdateProcThreadAttr;
+    extern function DeleteProcThreadAttributeList(void* attrList)
+        -> void as _DeleteProcThreadAttrList;
+}
+
+const i32 STD_INPUT_HANDLE = -10;
+const i32 STD_OUTPUT_HANDLE = -11;
+const i32 STD_ERROR_HANDLE = -12;
+
+const i32 GENERIC_READ = -2147483648;            // 0x80000000
+const i32 GENERIC_WRITE = 1073741824;            // 0x40000000
+const i32 FILE_SHARE_READ = 1;
+const i32 FILE_SHARE_WRITE = 2;
+const i32 OPEN_EXISTING = 3;
+const i32 DUPLICATE_SAME_ACCESS = 2;
+
+// ============================================================================
+// Command-line building (Windows joins argv into one quoted string)
+// ============================================================================
+
+// Windows command-line quoting per Microsoft's CommandLineToArgvW rules:
+//  * wrap in quotes if the arg contains a space, tab, or quote
+//  * inside quotes, escape \ with \\ only when followed by ", otherwise leave
+//  * inside quotes, escape " with \"
+//  * empty arg becomes ""
+// One argument, quoted to the rule `CommandLineToArgvW` (and every CRT `main`) un-quotes by.
+//
+// EXPORTED BECAUSE WINDOWS HAS NO argv, only a command line, so "how do these arguments spell
+// as one string" is a real question a caller can need to answer -- and so it can be tested
+// alone: testing it through a child means testing the CHILD's parser too, and `cmd.exe` does
+// not use this rule at all, so a round-trip through cmd cannot see whether this is right.
+export function quote_win_arg(string a) -> string {
+    return quote_win_arg_forced(a, false);
+}
+
+// The same CRT rule, with the option to quote an argument that would not otherwise need
+// it. The cmd.exe path below needs that: `^`-escaping a metacharacter is what protects it
+// from cmd's parser, and that escaping is only correct for text already inside quotes.
+function quote_win_arg_forced(string a, bool force) -> string {
+    size_t n = len(a);
+    if (n == 0) { return "\"\""; }
+
+    bool needs_quote = force;
+    for 0..n : i {
+        char c = charAt(a, i);
+        if (c == ' ' || c == '\t' || c == '"' || c == '\n') {
+            needs_quote = true;
+        }
+    }
+    if (!needs_quote) { return a; }
+
+    string out = "\"";
+    size_t backslashes = 0;
+    for 0..n : i {
+        char c = charAt(a, i);
+        if (c == '\\') {
+            ++backslashes;
+        } else if (c == '"') {
+            // CRT rule (`CommandLineToArgvW`): a run of N backslashes immediately before a
+            // quote is DOUBLED -- 2N -- and the quote itself is escaped with ONE more, so
+            // the child sees N literal backslashes and a literal quote.
+            //
+            // N + 2 would be right only at N == 1. At N == 0 -- a bare `"`, which is every
+            // quoted shell command -- it gives two backslashes and an UNESCAPED quote, so
+            // `echo "hi there"` would arrive as the TWO arguments `echo \hi` and `there\`.
+            size_t doubled = backslashes * 2;
+            for 0..doubled : j { append(&out, "\\"); }
+            append(&out, "\\\"");
+            backslashes = 0;
+        } else {
+            for 0..backslashes : j { append(&out, "\\"); }
+            backslashes = 0;
+            char[] one;
+            push(&one, c);
+            push(&one, char(0));
+            append(&out, string(&one[0]));
+        }
+    }
+    // Trailing backslashes get doubled too (they're about to butt up
+    // against the closing quote).
+    size_t lim = backslashes * 2;
+    for 0..lim : j { append(&out, "\\"); }
+    append(&out, "\"");
+    return out;
+}
+
+// argv[0] is the program; argv[1..] are the user args. Empty argv is a
+// usage error caught upstream in start(); not handled here.
+function build_command_line(string[]* argv) -> string {
+    string cmd = quote_win_arg(argv[0]);
+    size_t n = len(*argv);
+    for 1..n : i {
+        append(&cmd, " ");
+        append(&cmd, quote_win_arg(argv[i]));
+    }
+    return cmd;
+}
+
+// --- Windows program resolution -------------------------------------------------------
+//
+// CreateProcess searches PATH but appends only ".exe". It never consults PATHEXT, and it
+// cannot execute a `.cmd` or `.bat` AT ALL. So `["npx", "-y", "some-package"]` -- the
+// shape essentially every MCP server config in the world is written in, and likewise
+// `uvx`, `yarn`, `tsc`, any npm-installed tool -- fails on Windows with
+// "CreateProcess failed: error 2" while working on every other platform.
+//
+// What follows tracks npm's `cross-spawn`, which is the reference implementation for
+// exactly this problem (`lib/parse.js`, `lib/util/escape.js`): resolve the program
+// against PATH x PATHEXT ourselves, and when it lands on anything that is not a .com or
+// .exe, hand it to `cmd.exe /d /s /c` with the command line escaped for cmd's parser.
+
+// Windows accepts '/' as a separator in a path it opens, so a forward-slash program path
+// SPAWNS correctly -- and then fails anyway, because cmd.exe re-reads its own command
+// line and '/' introduces a SWITCH there. `C:/Windows/System32/cmd.exe /c node --version`
+// exits 1 with "The syntax of the command is incorrect." (cmd read `/Windows` and
+// `/System32` as switches) where the backslash spelling prints the version. cross-spawn
+// normalizes for the same reason, noting it "will always fail with ENOENT" otherwise.
+function win_normalize_sep(string p) -> string {
+    string out;
+    for 0..len(p) : i {
+        char c = charAt(p, i);
+        append_char(&out, c == '/' ? '\\' : c);
+    }
+    return out;
+}
+
+function append_char(string* s, char c) -> void {
+    push_back(s, c);
+}
+
+function has_path_sep(string p) -> bool {
+    for 0..len(p) : i {
+        char c = charAt(p, i);
+        if (c == '/' || c == '\\') { return true; }
+    }
+    return false;
+}
+
+// The extension INCLUDING the dot, upper-cased, or "" when there is none. Only a dot
+// after the last separator counts, so `C:\my.dir\program` has no extension.
+function path_ext_upper(string p) -> string {
+    size_t n = len(p);
+    size_t i = n;
+    while (i > size_t(0)) {
+        --i;
+        char c = charAt(p, i);
+        if (c == '/' || c == '\\') { return ""; }
+        if (c == '.') { return to_upper(substr(p, i, n - i)); }
+    }
+    return "";
+}
+
+function is_regular_file(string path) -> bool {
+    u32 attrs = _GetFileAttributes(data(path));
+    if (attrs == u32(0xFFFFFFFF)) { return false; }
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) == u32(0);
+}
+
+// PATHEXT, which the user can legitimately customise, with the documented default when it
+// is unset. Split here rather than at each use so the fallback exists in one place.
+function pathext_list() -> string[] {
+    string raw = getenv_or("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    if (raw.len() == 0) { raw = ".COM;.EXE;.BAT;.CMD"; }
+    string[] out;
+    for split(raw, ';') : part {
+        string ext = to_upper(trim(part));
+        if (ext.len() > size_t(0)) { push(&out, ext); }
+    }
+    return out;
+}
+
+// The full path of the program `prog` names, or "" when nothing matches.
+//
+// "" IS NOT AN ERROR HERE and the caller must not turn it into one: CreateProcess does its
+// own search, and its failure message names the real reason. Inventing a "not found" from
+// a search that is necessarily an approximation of the OS's would report OUR gap as the
+// user's.
+function win_resolve_program(string prog) -> string {
+    string p = win_normalize_sep(prog);
+    if (p.len() == 0) { return ""; }
+
+    string[] exts = pathext_list();
+
+    // A path (anything with a separator) is never searched for on PATH -- that is the
+    // same rule the shell and CreateProcess both use.
+    if (has_path_sep(p)) {
+        if (is_regular_file(p)) { return p; }
+        if (path_ext_upper(p).len() == size_t(0)) {
+            for exts : e {
+                string cand = p + e;
+                if (is_regular_file(cand)) { return cand; }
+            }
+        }
+        return "";
+    }
+
+    // A bare name: PATH directories x PATHEXT. An exact spelling that already carries an
+    // extension is tried first in each directory, so `node.exe` is not turned into
+    // `node.exe.COM`.
+    bool spelled = path_ext_upper(p).len() > size_t(0);
+    for split(getenv_or("PATH", ""), ';') : dirView {
+        string dir = trim(dirView);
+        if (dir.len() == size_t(0)) { continue; }
+        char last = charAt(dir, dir.len() - size_t(1));
+        if (last != '\\' && last != '/') { append(&dir, "\\"); }
+        string base = win_normalize_sep(dir) + p;
+        if (spelled && is_regular_file(base)) { return base; }
+        for exts : e {
+            string cand = base + e;
+            if (is_regular_file(cand)) { return cand; }
+        }
+    }
+    return "";
+}
+
+// Only .com and .exe are things CreateProcess can run directly. Everything else -- a
+// .cmd, a .bat, an extensionless shebang script -- needs an interpreter, and on Windows
+// that is cmd.exe.
+function needs_cmd_shell(string resolved) -> bool {
+    if (resolved.len() == size_t(0)) { return false; }
+    string ext = path_ext_upper(resolved);
+    return ext != ".COM" && ext != ".EXE";
+}
+
+// cmd.exe's metacharacters. `^` is the escape, and it protects the character that
+// FOLLOWS it. Taken from cross-spawn's `metaCharsRegExp`, which is in turn from Rob van
+// der Woude's escape-character reference -- this is a fact about cmd.exe's parser, not a
+// judgement call, so it is copied rather than reasoned out.
+function cmd_escape_meta(string s) -> string {
+    string out;
+    for 0..len(s) : i {
+        char c = charAt(s, i);
+        if (c == '(' || c == ')' || c == '[' || c == ']' || c == '%' || c == '!' ||
+            c == '^' || c == '"' || c == '`' || c == '<' || c == '>' || c == '&' ||
+            c == '|' || c == ';' || c == ',' || c == ' ' || c == '*' || c == '?') {
+            append_char(&out, '^');
+        }
+        append_char(&out, c);
+    }
+    return out;
+}
+
+// An argument crossing cmd.exe is parsed TWICE: once by cmd, once by the CRT of whatever
+// cmd ends up running. So it is quoted for the CRT first and then `^`-escaped for cmd,
+// in that order.
+//
+// `double_escape` exists for an npm cmd-shim (`node_modules\.bin\*.cmd`), which is itself
+// a batch file that re-invokes the real program: its arguments go through cmd's parser a
+// SECOND time, so one round of escaping is consumed getting into the shim.
+function cmd_escape_argument(string a, bool double_escape) -> string {
+    string out = cmd_escape_meta(quote_win_arg_forced(a, true));
+    if (double_escape) { out = cmd_escape_meta(out); }
+    return out;
+}
+
+function is_cmd_shim(string resolved) -> bool {
+    if (path_ext_upper(resolved) != ".CMD") { return false; }
+    string low = to_lower(resolved);
+    return find(low, "node_modules\\.bin\\", 0) != NPOS ||
+           find(low, "node_modules/.bin/", 0) != NPOS;
+}
+
+// The command line for `cmd.exe /d /s /c "..."`.
+//   /d  skip AutoRun commands from the registry -- otherwise whatever a machine has
+//       configured there runs inside every child we spawn, which is both a correctness
+//       and a trust problem for a server we are about to speak a protocol to.
+//   /s  take the text between the FIRST and LAST quote verbatim, which is what makes the
+//       outer wrapping below well-defined instead of subject to cmd's quote heuristics.
+function build_cmd_shell_command_line(string comspec, string resolved,
+                                      string[]* argv) -> string {
+    bool dbl = is_cmd_shim(resolved);
+    string inner = cmd_escape_meta(resolved);
+    for 1..len(*argv) : i {
+        append(&inner, " ");
+        append(&inner, cmd_escape_argument(argv[i], dbl));
+    }
+    return quote_win_arg(comspec) + " /d /s /c \"" + inner + "\"";
+}
+
+function comspec_path() -> string {
+    string c = getenv_or("COMSPEC", "");
+    if (c.len() == size_t(0)) { c = getenv_or("SystemRoot", "C:\\Windows") + "\\System32\\cmd.exe"; }
+    return win_normalize_sep(c);
+}
+
+// Parse parent env block "K=V\0K=V\0...\0\0" into a string→string map,
+// apply the RunOpts overrides, and serialize back to a fresh block. The
+// caller owns the returned u8[] for the duration of the CreateProcess
+// call; the block must stay alive only for that long.
+function build_env_block(RunOpts* opts) -> u8[] {
+    u8[] block;
+    umap<string, string> map;
+
+    if (!opts.env_replace) {
+        char* env = _GetEnvironmentStrings();
+        if (env !=@ null) {
+            char* p = env;
+            while (*p != char(0)) {
+                // One entry: read up to NUL, split on first '='
+                char* start = p;
+                while (*p != char(0)) { ++@p; }
+                // Skip Microsoft's leading "=…" pseudo-vars (cwd-per-drive
+                // and similar); they're not real env vars and shouldn't
+                // be propagated through our K/V map.
+                if (p !=@ start && *start != '=') {
+                    string entry = start;
+                    size_t eq = find(entry, "=", 0);
+                    if (eq != NPOS) {
+                        string k = substr(entry, 0, eq);
+                        string v = substr(entry, eq + 1,
+                                          len(entry) - eq - 1);
+                        set(map, k, v);
+                    }
+                }
+                ++@p;  // skip NUL between entries
+            }
+            _FreeEnvironmentStrings(env);
+        }
+    }
+
+    // Apply the RunOpts additions / overrides. Same key appearing twice
+    // means last write wins.
+    size_t nover = len(opts.env_keys);
+    for 0..nover : i {
+        set(map, opts.env_keys[i], opts.env_vals[i]);
+    }
+
+    // Serialize: K=V\0K=V\0\0
+    string[] ks = keys(map);
+    for ks : k {
+        for 0..len(k) : i { push(&block, u8(charAt(k, i))); }
+        push(&block, '=');
+        string v = get(map, k);
+        for 0..len(v) : i { push(&block, u8(charAt(v, i))); }
+        push(&block, 0);
+    }
+    push(&block, 0);
+    return block;
+}
+
+// Create an inheritable pipe pair. read_h/write_h are filled.
+// inherit_read=true means the read end is inheritable (use for stdin
+// pipe — child reads); inherit_read=false means write end is inheritable
+// (use for stdout/stderr pipes — child writes).
+function make_pipe(i64* read_h, i64* write_h, bool inherit_read) -> bool {
+    // SECURITY_ATTRIBUTES with bInheritHandle = TRUE so the pipe handles
+    // are inheritable; we then SetHandleInformation to clear inherit on
+    // the parent's end so the child doesn't keep a stray copy that would
+    // block EOF on the read side.
+    u8* sa = alloc(SECURITY_ATTRIBUTES_SIZE);
+    memset(sa, 0, SECURITY_ATTRIBUTES_SIZE);
+    write_i32(sa, 0, SECURITY_ATTRIBUTES_SIZE);
+    write_i32(sa, 16, 1);   // bInheritHandle = TRUE
+
+    i64 r = 0;
+    i64 w = 0;
+    int ok = _CreatePipe(&r, &w, sa, 0);
+    free(sa);
+    if (ok == 0) { return false; }
+
+    // Clear inherit on the end the parent keeps.
+    if (inherit_read) {
+        _SetHandleInformation(w, HANDLE_FLAG_INHERIT, 0);
+    } else {
+        _SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+    }
+    *read_h = r;
+    *write_h = w;
+    return true;
+}
+
+// A monotonically increasing suffix so two pipes created in one process cannot
+// collide on a name. Paired with the pid below, which separates processes.
+int _pipeSeq = 0;
+
+// The same pair as make_pipe, but the PARENT'S end is overlapped-capable.
+//
+// Needed because an anonymous pipe cannot do async I/O at all: CreatePipe has
+// no flag for it, and CreateIoCompletionPort REFUSES such a handle (measured).
+// A named pipe is the documented way round, and the name is an implementation
+// detail nobody connects to by hand -- one instance, byte mode, unique per
+// (process, sequence).
+//
+// ONLY THE PARENT'S END IS OVERLAPPED. The child's end is opened with plain
+// CreateFile: it is inherited by a program that knows nothing about any of this
+// and will do ordinary blocking reads and writes on it.
+function make_pipe_overlapped(i64* read_h, i64* write_h, bool inherit_read) -> bool {
+    ++_pipeSeq;
+    string name;
+    name << "\\\\.\\pipe\\phorm_" << i64(_GetCurrentProcessId()) << "_" << _pipeSeq;
+
+    u8* sa = alloc(SECURITY_ATTRIBUTES_SIZE);
+    memset(sa, 0, SECURITY_ATTRIBUTES_SIZE);
+    write_i32(sa, 0, SECURITY_ATTRIBUTES_SIZE);
+    write_i32(sa, 16, 1);   // bInheritHandle = TRUE, for the child's end
+
+    // The parent's end. `inherit_read` says the CHILD reads (a stdin pipe), so
+    // the parent holds the WRITE end and the server is OUTBOUND; otherwise the
+    // parent reads the child's output and the server is INBOUND.
+    i32 access = inherit_read ? i32(PIPE_ACCESS_OUTBOUND) : i32(PIPE_ACCESS_INBOUND);
+    i64 server = _CreateNamedPipe(data(name), access | i32(FILE_FLAG_OVERLAPPED),
+                                  PIPE_TYPE_BYTE_WAIT, PIPE_ONE_INSTANCE,
+                                  PIPE_BUF_BYTES, PIPE_BUF_BYTES, 0, null);
+    if (server == INVALID_HANDLE_VALUE) { free(sa); return false; }
+
+    // The child's end, opened as a client of the name we just created. No
+    // overlapped flag: the child does ordinary blocking I/O.
+    i32 clientAccess = inherit_read ? GENERIC_READ : GENERIC_WRITE;
+    i64 client = _CreateFile(data(name), clientAccess, 0, sa,
+                             OPEN_EXISTING, 0, 0);
+    free(sa);
+    if (client == INVALID_HANDLE_VALUE) {
+        _CloseHandle(server);
+        return false;
+    }
+
+    // The parent's end must not be inherited, or the child holds a copy and the
+    // read side never sees EOF -- the same reason make_pipe clears it.
+    _SetHandleInformation(server, HANDLE_FLAG_INHERIT, 0);
+
+    if (inherit_read) {
+        *read_h = client;      // child reads
+        *write_h = server;     // parent writes (overlapped)
+    } else {
+        *read_h = server;      // parent reads (overlapped)
+        *write_h = client;     // child writes
+    }
+    return true;
+}
+
+function open_null_handle(bool for_read) -> i64 {
+    u8* sa = alloc(SECURITY_ATTRIBUTES_SIZE);
+    memset(sa, 0, SECURITY_ATTRIBUTES_SIZE);
+    write_i32(sa, 0, SECURITY_ATTRIBUTES_SIZE);
+    write_i32(sa, 16, 1);   // bInheritHandle = TRUE
+    i32 access = for_read ? GENERIC_READ : GENERIC_WRITE;
+    string name = "NUL";
+    i64 h = _CreateFile(data(name), access,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        sa, OPEN_EXISTING, 0, 0);
+    free(sa);
+    return h;
+}
+
+// Pick a HANDLE to give the child for one of its three standard streams.
+// Returns the handle to write into STARTUPINFO. parent_keep is the
+// parent-side endpoint we hold open (or -1 if there isn't one).
+function resolve_stdio(Stdio mode, Stream stream, bool overlapped,
+                       i64* parent_keep) -> i64 {
+    *parent_keep = INVALID_HANDLE_VALUE;
+    if (mode == Stdio::Inherit) {
+        // GetStdHandle equivalents — let CreateProcess inherit the
+        // parent's own handles by NOT setting STARTF_USESTDHANDLES.
+        // Caller signals this by handing us back INVALID_HANDLE_VALUE
+        // and toggling the flag at the call site.
+        return INVALID_HANDLE_VALUE;
+    }
+    if (mode == Stdio::Null) {
+        bool for_read = stream == Stream::Stdin;
+        return open_null_handle(for_read);
+    }
+    // Capture or Pipe: create a pipe and give the child one end.
+    i64 r = 0;
+    i64 w = 0;
+    bool inherit_read = stream == Stream::Stdin;
+    bool made = overlapped ? make_pipe_overlapped(&r, &w, inherit_read)
+                           : make_pipe(&r, &w, inherit_read);
+    if (!made) {
+        return INVALID_HANDLE_VALUE;
+    }
+    if (inherit_read) {
+        *parent_keep = w;        // parent writes to child's stdin
+        return r;
+    } else {
+        *parent_keep = r;        // parent reads from child's stdout/stderr
+        return w;
+    }
+}
+
+// Collect the handles the child is actually given, as the ONLY ones it may
+// inherit. Appends to `out`, skipping invalid and duplicate entries.
+//
+// WHY EVERY SPAWN NEEDS THIS. bInheritHandles=TRUE passes down EVERY inheritable
+// handle in the process, not merely the three in STARTUPINFO. A child therefore
+// receives handles nobody handed it, and holds them for as long as it lives.
+// Measured: process_selftest backgrounds `ping -n 11` whose stdout is a capture
+// PIPE, and it still inherited phorm's own stdout FILE and kept the self-test
+// runner's output file locked for ten seconds. That is the general shape -- any
+// long-lived grandchild pins any file the parent happened to have open, and the
+// failure surfaces somewhere else entirely, as a file the parent cannot rewrite.
+//
+// A DUPLICATE ENTRY MAKES CreateProcess FAIL with ERROR_INVALID_PARAMETER, and
+// duplicates are the common case rather than an exotic one: stdout and stderr
+// are the same handle whenever both are inherited from a parent whose own two
+// streams are one file, which is exactly what `cmd > log 2>&1` produces.
+//
+// NEVER WIDENS. A handle that is not already inheritable is OMITTED rather than
+// marked inheritable, because it was not reaching the child before either: with
+// STARTF_USESTDHANDLES the child receives the value and finds it invalid.
+// Omitting leaves that (already broken) stream exactly as it was, whereas
+// setting HANDLE_FLAG_INHERIT would hand the child something it never had.
+// The child-side ends of any pipes we made. Closed on EVERY path, success
+// included: the parent's read never sees EOF until every write end is gone, and
+// our copy is one of them.
+function close_child_ends(i64 child_in, i64 child_out, i64 child_err) -> void {
+    if (child_in != INVALID_HANDLE_VALUE) { _CloseHandle(child_in); }
+    if (child_out != INVALID_HANDLE_VALUE) { _CloseHandle(child_out); }
+    if (child_err != INVALID_HANDLE_VALUE) { _CloseHandle(child_err); }
+}
+
+// The ends the parent keeps. Closed only when the spawn FAILED, since on success
+// they are the caller's streams. Each is reset after it closes, as the destructor
+// does: the Process is still dropped afterwards, and its destructor would close these
+// same handles a second time -- a number the next open may already have reused.
+function close_parent_ends(Process* p) -> void {
+    if (owns_handle(p.stdin_handle)) { _CloseHandle(p.stdin_handle); p.stdin_handle = INVALID_HANDLE_VALUE; }
+    if (owns_handle(p.stdout_handle)) { _CloseHandle(p.stdout_handle); p.stdout_handle = INVALID_HANDLE_VALUE; }
+    if (owns_handle(p.stderr_handle)) { _CloseHandle(p.stderr_handle); p.stderr_handle = INVALID_HANDLE_VALUE; }
+}
+
+function add_spawn_handle(i64[]* out, i64 h) -> void {
+    if (!owns_handle(h)) { return; }
+    i32 flags = 0;
+    if (_GetHandleInformation(h, &flags) == 0) { return; }
+    if ((flags & HANDLE_FLAG_INHERIT) == 0) { return; }
+    for 0..len(*out) : i {
+        if ((*out)[i] == h) { return; }
+    }
+    push(out, h);
+}
+
+export function start(string[]* argv, RunOpts opts) -> ProcResult<Process> {
+    if (len(*argv) == 0) {
+        return ProcResult<Process>::error(string("start: argv is empty (need at least the program)"));
+    }
+
+    // Set up the three child stdio handles per the RunOpts modes.
+    Process proc = start_record(opts);
+
+    i64 child_in = resolve_stdio(opts.stdin_mode, Stream::Stdin,
+                                 opts.async_stdio, &proc.stdin_handle);
+    i64 child_out = resolve_stdio(opts.stdout_mode, Stream::Stdout,
+                                  opts.async_stdio, &proc.stdout_handle);
+    i64 child_err = resolve_stdio(opts.stderr_mode, Stream::Stderr,
+                                  opts.async_stdio, &proc.stderr_handle);
+
+    bool use_stdhandles =
+        opts.stdin_mode != Stdio::Inherit ||
+        opts.stdout_mode != Stdio::Inherit ||
+        opts.stderr_mode != Stdio::Inherit;
+
+    // The three handles the child ends up with, whether or not they are written
+    // into STARTUPINFO. Hoisted out of the `use_stdhandles` block below because
+    // the inherit list needs them in BOTH cases: with STARTF_USESTDHANDLES the
+    // child takes these three, and without it the child takes the parent's own,
+    // which are the same values.
+    //
+    // STARTF_USESTDHANDLES makes the child take ALL THREE streams from
+    // STARTUPINFO, so an Inherit stream cannot be left as the
+    // INVALID_HANDLE_VALUE sentinel -- that hands the child a broken stream, and
+    // anything it writes there is lost. (Capturing stdout while inheriting
+    // stderr would silently lose every error message the child produced.)
+    // Substitute the parent's own std handle, which bInheritHandles passes down.
+    //
+    // These are deliberately NOT stored in child_in/out/err: that trio is the
+    // close list below, and closing them would close the PARENT's own standard
+    // streams.
+    i64 si_in = child_in != INVALID_HANDLE_VALUE
+                  ? child_in : _GetStdHandle(STD_INPUT_HANDLE);
+    i64 si_out = child_out != INVALID_HANDLE_VALUE
+                  ? child_out : _GetStdHandle(STD_OUTPUT_HANDLE);
+    i64 si_err = child_err != INVALID_HANDLE_VALUE
+                  ? child_err : _GetStdHandle(STD_ERROR_HANDLE);
+
+    // STARTUPINFOEX. Always allocated at the EX size and the `cb` raised to
+    // match only when the attribute list is actually attached, so the plain
+    // STARTUPINFO path is byte-identical to a plain STARTUPINFO.
+    u8* si = alloc(STARTUPINFOEX_SIZE);
+    memset(si, 0, STARTUPINFOEX_SIZE);
+    write_i32(si, 0, STARTUPINFO_SIZE);   // cb
+    if (use_stdhandles) {
+        write_i32(si, 60, STARTF_USESTDHANDLES);   // dwFlags
+        write_i64(si, 80, si_in);
+        write_i64(si, 88, si_out);
+        write_i64(si, 96, si_err);
+    }
+
+    // Restrict inheritance to exactly those three. `hlist` must outlive
+    // CreateProcess: UpdateProcThreadAttribute stores the POINTER, not a copy,
+    // so nothing may push to it after this point.
+    i64[] hlist;
+    add_spawn_handle(&hlist, si_in);
+    add_spawn_handle(&hlist, si_out);
+    add_spawn_handle(&hlist, si_err);
+
+    u8* attr_list = null;
+    i32 creation_flags = 0;
+    // An EMPTY list means none of the three is inheritable, i.e. the child gets
+    // no usable standard stream from us at all. That case takes the
+    // unrestricted path deliberately: PROC_THREAD_ATTRIBUTE_HANDLE_LIST has no
+    // spelling for "inherit nothing" (a zero cbSize is rejected), so the choice
+    // is between that and failing the spawn outright, and a child with no
+    // streams is not a reason to refuse to start one. It is reachable only when
+    // every std handle is already non-inheritable, so the streams are broken
+    // either way.
+    if (len(hlist) > 0) {
+        // Documented two-call shape: the sizing call reports failure AND writes
+        // the size, so the size is the success signal and the return value is
+        // not. A zero size is a real failure.
+        u64 attr_size = 0;
+        _InitProcThreadAttrList(null, 1, 0, &attr_size);
+        if (attr_size == 0) {
+            i32 e = _GetLastError();
+            close_child_ends(child_in, child_out, child_err);
+            close_parent_ends(&proc);
+            free(si);
+            return ProcResult<Process>::error(
+                `InitializeProcThreadAttributeList sizing failed: error {e}`);
+        }
+        attr_list =@ alloc(attr_size);
+        if (_InitProcThreadAttrList(attr_list, 1, 0, &attr_size) == 0) {
+            i32 e = _GetLastError();
+            free(attr_list);
+            close_child_ends(child_in, child_out, child_err);
+            close_parent_ends(&proc);
+            free(si);
+            return ProcResult<Process>::error(
+                `InitializeProcThreadAttributeList failed: error {e}`);
+        }
+        if (_UpdateProcThreadAttr(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  &hlist[0], u64(len(hlist)) * 8, null, null) == 0) {
+            i32 e = _GetLastError();
+            _DeleteProcThreadAttrList(attr_list);
+            free(attr_list);
+            close_child_ends(child_in, child_out, child_err);
+            close_parent_ends(&proc);
+            free(si);
+            return ProcResult<Process>::error(
+                `UpdateProcThreadAttribute(HANDLE_LIST) failed: error {e}`);
+        }
+        write_i32(si, 0, STARTUPINFOEX_SIZE);                  // cb
+        write_i64(si, STARTUPINFOEX_ATTRLIST_OFF, i64(attr_list));  // lpAttributeList
+        creation_flags = EXTENDED_STARTUPINFO_PRESENT;
+    }
+    // Suspended until it is in its job and on its CPUs (below): a child that ran first could
+    // start a worker outside the job, which `kill` would then miss, or run on any CPU.
+    const bool suspended = opts.kill_tree || opts.affinity_mask != 0;
+    if (suspended) { creation_flags = creation_flags | i32(CREATE_SUSPENDED); }
+
+    // PROCESS_INFORMATION (output param)
+    u8* pi = alloc(PROCESS_INFORMATION_SIZE);
+    memset(pi, 0, PROCESS_INFORMATION_SIZE);
+
+    // Command line. CreateProcessA may modify this buffer in place,
+    // which is why we copy into a fresh u8[] rather than passing the
+    // string's data directly.
+    // An explicit raw_command_line is the caller taking the whole job, resolution
+    // included, so it is passed through untouched.
+    string cmd_line;
+    if (opts.raw_command_line.len() > 0) {
+        cmd_line = opts.raw_command_line;
+    } else {
+        // Resolve argv[0] ourselves so PATHEXT is honoured and a .cmd/.bat reaches the
+        // one thing that can run it. An unresolved name falls through to CreateProcess
+        // unchanged: its own search is the authority, and its error names the real cause.
+        string resolved = win_resolve_program(argv[0]);
+        if (needs_cmd_shell(resolved)) {
+            cmd_line = build_cmd_shell_command_line(comspec_path(), resolved, argv);
+        } else {
+            string[] eff = *argv;
+            eff[0] = resolved.len() > size_t(0) ? resolved : win_normalize_sep(argv[0]);
+            cmd_line = build_command_line(&eff);
+        }
+    }
+    u8[] cmd_buf;
+    for 0..len(cmd_line) : i {
+        push(&cmd_buf, u8(charAt(cmd_line, i)));
+    }
+    push(&cmd_buf, 0);
+
+    // Environment block (NULL = inherit verbatim, no overrides).
+    u8[] env_buf;
+    bool has_env_changes =
+        opts.env_replace || len(opts.env_keys) > 0;
+    if (has_env_changes) {
+        env_buf = build_env_block(&opts);
+    }
+
+    // CWD — NULL = inherit. Empty string means "no override", so we
+    // skip the assignment and CreateProcess inherits the parent's cwd.
+    char* cwd_ptr = null;
+    if (!empty(opts.cwd)) { cwd_ptr =@ data(opts.cwd); }
+
+    int ok = _CreateProcess(
+        null,                               // lpApplicationName (use cmd line)
+        &cmd_buf[0],                 // lpCommandLine
+        null,                               // lpProcessAttributes
+        null,                               // lpThreadAttributes
+        1,                                  // bInheritHandles
+        creation_flags,                     // dwCreationFlags
+        has_env_changes ? &env_buf[0] : null,
+        cwd_ptr,
+        si,
+        pi);
+    int saved_err = _GetLastError();
+
+    // The attribute list has done its job the moment CreateProcess returns; the
+    // child keeps no reference to it.
+    if (attr_list !=@ null) {
+        _DeleteProcThreadAttrList(attr_list);
+        free(attr_list);
+    }
+
+    // Close the child-side handles in the parent (the child has its
+    // own duplicates). This is essential for pipe EOF semantics —
+    // the parent's read on stdout never sees EOF until ALL write ends
+    // are closed, which includes our copy here.
+    close_child_ends(child_in, child_out, child_err);
+
+    if (ok == 0) {
+        // Failed to start. Clean up any pipes we created.
+        close_parent_ends(&proc);
+        free(si);
+        free(pi);
+        return ProcResult<Process>::error(`CreateProcess failed: error {saved_err}`);
+    }
+
+    proc.hProcess = read_i64(pi, 0);
+    i64 hThread = read_i64(pi, 8);
+    proc.pid = read_i32(pi, 16);
+    // RunOpts.kill_tree: the job, with the child in it, and RunOpts.affinity_mask: its CPUs, both
+    // before the child runs. A failure ends the child rather than running it outside the tree or
+    // off the CPUs its caller asked for.
+    string why = "";
+    if (opts.kill_tree) { why = win_join_kill_job(&proc); }
+    if (empty(why) && opts.affinity_mask != 0 && _SetProcessAffinityMask(proc.hProcess, opts.affinity_mask) == 0) {
+        why = `SetProcessAffinityMask({opts.affinity_mask}) failed: error {_GetLastError()}`;
+    }
+    if (suspended && empty(why)) { _ResumeThread(hThread); }
+    _CloseHandle(hThread);                  // we don't track the main thread
+    if (!empty(why)) {
+        _TerminateProcess(proc.hProcess, 1);
+        close_parent_ends(&proc);
+        free(si);
+        free(pi);
+        return ProcResult<Process>::error(why);
+    }
+
+    free(si);
+    free(pi);
+    return ProcResult<Process>::ok(proc);
+}
+
+// Block until the child exits. Returns the exit code.
+export function wait(Process* p) -> ProcResult<int> {
+    if (p.waited) { return ProcResult<int>::ok(p.cached_exit_code); }
+    i32 r = _WaitForSingleObject(p.hProcess, INFINITE);
+    if (r != i32(WAIT_OBJECT_0)) {
+        return ProcResult<int>::error(`WaitForSingleObject failed: {r}`);
+    }
+    i32 code = 0;
+    int ok = _GetExitCodeProcess(p.hProcess, &code);
+    if (ok == 0) {
+        return ProcResult<int>::error(string("GetExitCodeProcess failed"));
+    }
+    p.waited = true;
+    p.cached_exit_code = code;
+    return ProcResult<int>::ok(code);
+}
+
+// This process's id: what makes a scratch name unique among concurrent copies of one
+// program (a self-test's configs run side by side).
+export function current_process_id() -> i64 { return _GetCurrentProcessId(); }
+
+// Non-blocking poll. Returns Optional::value(code) if the child has
+// exited, Optional::none otherwise.
+export function try_wait(Process* p) -> Optional<int> {
+    if (p.waited) { return Optional<int>::value(p.cached_exit_code); }
+    i32 r = _WaitForSingleObject(p.hProcess, 0);
+    if (r == i32(WAIT_TIMEOUT)) { return Optional<int>::none(); }
+    if (r != i32(WAIT_OBJECT_0)) { return Optional<int>::none(); }
+    i32 code = 0;
+    int ok = _GetExitCodeProcess(p.hProcess, &code);
+    if (ok == 0) { return Optional<int>::none(); }
+    if (code == STILL_ACTIVE) { return Optional<int>::none(); }
+    p.waited = true;
+    p.cached_exit_code = code;
+    return Optional<int>::value(code);
+}
+
+// Block up to timeout_ms for exit. error("timeout...") if it doesn't exit
+// in time. Portable-signature primitive the shared run() drives.
+function wait_timed(Process* p, int timeout_ms) -> ProcResult<int> {
+    if (p.waited) { return ProcResult<int>::ok(p.cached_exit_code); }
+    i32 r = _WaitForSingleObject(p.hProcess, timeout_ms);
+    if (r == i32(WAIT_TIMEOUT)) {
+        return ProcResult<int>::error(`timeout after {timeout_ms}ms`);
+    }
+    if (r != i32(WAIT_OBJECT_0)) {
+        return ProcResult<int>::error(`WaitForSingleObject failed: {r}`);
+    }
+    i32 ec = 0;
+    _GetExitCodeProcess(p.hProcess, &ec);
+    p.waited = true;
+    p.cached_exit_code = ec;
+    return ProcResult<int>::ok(ec);
+}
+
+// RunOpts.kill_tree: a kill-on-close job for `p`, with `p` assigned to it, into p.hJob.
+// "" on success, else what failed (`p` is then in no job).
+function win_join_kill_job(Process* p) -> string {
+    i64 job = _CreateJobObject(null, null);
+    if (job == 0) { return `CreateJobObject failed: error {_GetLastError()}`; }
+    u8* info = alloc(JOBOBJECT_EXTENDED_LIMIT_INFORMATION_SIZE);
+    memset(info, 0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION_SIZE);
+    write_i32(info, JOB_LIMIT_FLAGS_OFF, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+    int set = _SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, info,
+                                       JOBOBJECT_EXTENDED_LIMIT_INFORMATION_SIZE);
+    free(info);
+    if (set == 0) {
+        string why = `SetInformationJobObject failed: error {_GetLastError()}`;
+        _CloseHandle(job);
+        return why;
+    }
+    if (_AssignProcessToJobObject(job, p.hProcess) == 0) {
+        string why = `AssignProcessToJobObject failed: error {_GetLastError()}`;
+        _CloseHandle(job);
+        return why;
+    }
+    p.hJob = job;
+    return "";
+}
+
+// Forcibly terminate the child -- with RunOpts.kill_tree, every process in its tree. No
+// grace period; equivalent to SIGKILL.
+export function kill(Process* p) -> ProcResult<bool> {
+    if (owns_handle(p.hJob)) {
+        if (_TerminateJobObject(p.hJob, 1) == 0) {
+            return ProcResult<bool>::error(`TerminateJobObject failed: {_GetLastError()}`);
+        }
+        return ProcResult<bool>::ok(true);
+    }
+    int ok = _TerminateProcess(p.hProcess, 1);
+    if (ok == 0) {
+        return ProcResult<bool>::error(`TerminateProcess failed: {_GetLastError()}`);
+    }
+    return ProcResult<bool>::ok(true);
+}
+
+// Read up to `max` bytes from one of the child's pipe-backed streams.
+// Returns 0 bytes when the pipe reaches EOF (child closed its end and
+// the pipe is drained).
+export function read_some(Process* p, Stream s, u8* buf, size_t max) -> ProcResult<size_t> {
+    i64 h = INVALID_HANDLE_VALUE;
+    if (s == Stream::Stdout) { h = p.stdout_handle; }
+    if (s == Stream::Stderr) { h = p.stderr_handle; }
+    if (!owns_handle(h)) {
+        return ProcResult<size_t>::error(string("stream not captured/piped"));
+    }
+    i32 got = 0;
+    int ok = _ReadFile(h, buf, i32(max), &got, null);
+    if (ok == 0) {
+        i32 err = _GetLastError();
+        // ERROR_BROKEN_PIPE (109) is EOF — translate to bytes=0.
+        if (err == 109) { return ProcResult<size_t>::ok(0); }
+        return ProcResult<size_t>::error(`ReadFile failed: {err}`);
+    }
+    return ProcResult<size_t>::ok(got);
+}
+
+// Read from a child stream, PARKING the calling actor until bytes arrive. The
+// worker is free meanwhile, which is the difference from `read_some` -- that one
+// blocks the thread, and inside an actor the thread is a worker shared with every
+// other actor.
+//
+// Needs RunOpts.async_stdio at spawn: only then is the parent's end of the pipe
+// overlapped-capable. Refused otherwise rather than attempted, because an
+// overlapped read on a synchronous handle does not fail in a way worth
+// diagnosing after the fact.
+//
+// Returns 0 bytes at EOF, exactly as `read_some` does.
+//   timeout_ms < 0 waits indefinitely.
+//
+// `buf` MUST OUTLIVE A TIMED-OUT CALL.
+//
+// The deadline DOES cancel the read -- `registerReadDeadline` records the park's opId and
+// the expiring timer calls `IoBackend::cancelOp` on it. But the timer publishes the Timer bit BEFORE it issues the cancel, on
+// purpose -- `processExpiredTimers` documents why -- so the actor is already running,
+// already returned from here, and can already have freed `buf` while the cancel is still
+// being issued. If the child speaks inside that window the kernel writes into a block the
+// caller has handed back.
+//
+// The window is narrow, and it does not fail where the mistake is: it surfaces as a fault
+// in an unrelated allocation later, with the child's OUTPUT sitting in allocator metadata,
+// which reads as a stack overflow or an allocator bug. So: one buffer per stream, living as
+// long as the `Process` does.
+//
+// ALSO NOTE ZERO IS AMBIGUOUS: EOF and deadline both return `ok(0)`. `try_wait` is what
+// separates them, and "the server is slow" versus "the server died" send a reader to very
+// different places.
+export function read_some_parked(Process* p, Stream s, u8* buf, size_t max,
+                                 int timeout_ms) -> ProcResult<size_t> {
+    if (!p.parked) {
+        return ProcResult<size_t>::error(
+            string("read_some_parked needs RunOpts.async_stdio at spawn"));
+    }
+    i64 h = INVALID_HANDLE_VALUE;
+    if (s == Stream::Stdout) { h = p.stdout_handle; }
+    if (s == Stream::Stderr) { h = p.stderr_handle; }
+    if (!owns_handle(h)) {
+        return ProcResult<size_t>::error(string("stream not captured/piped"));
+    }
+
+    // One token per stream, bound to the completion port on first use.
+    u8* tok = (s == Stream::Stdout) ? p.outToken : p.errToken;
+    if (tok ==@ null) {
+        tok =@ _io_park_prepare(h);
+        if (tok ==@ null) {
+            return ProcResult<size_t>::error(
+                string("cannot bind the pipe to the scheduler"));
+        }
+        if (s == Stream::Stdout) { p.outToken =@ tok; } else { p.errToken =@ tok; }
+    }
+
+    // Issue the read against the SCHEDULER'S OVERLAPPED, then park on it. The
+    // read is started here rather than by the runtime because this module knows
+    // what it is reading and the runtime deliberately does not.
+    i32 got = 0;
+    int ok = _ReadFile(h, buf, i32(max), &got, tok);
+    if (ok == 0) {
+        i32 err = _GetLastError();
+        // ERROR_BROKEN_PIPE (109) is EOF; the child closed its end.
+        if (err == 109) { return ProcResult<size_t>::ok(0); }
+        // ERROR_IO_PENDING (997) is the EXPECTED outcome -- the read is in
+        // flight and the completion is what we are about to wait for.
+        if (err != 997) { return ProcResult<size_t>::error(`ReadFile failed: {err}`); }
+    }
+
+    int n = _io_park_wait(tok, timeout_ms);
+    // NOT every negative means the same thing: treating them alike would report
+    // ordinary EOF as "this requires an actor". The codes are named in io
+    // (IO_PARK_*); a failed completion is its NEGATED Win32 error.
+    if (n >= 0) { return ProcResult<size_t>::ok(size_t(n)); }
+    if (n == IO_PARK_TIMEOUT) { return ProcResult<size_t>::ok(0); }   // deadline, no bytes
+    // The child closed its end while we were parked. That is EOF, and it is the
+    // ORDINARY way a parked read loop ends -- the child exits and the last wait
+    // completes with a broken pipe rather than with bytes.
+    if (n == -109) { return ProcResult<size_t>::ok(0); }        // ERROR_BROKEN_PIPE
+    if (n == -995) { return ProcResult<size_t>::ok(0); }        // ERROR_OPERATION_ABORTED
+    return ProcResult<size_t>::error(string("parked read failed: ") + io_park_failure(n));
+}
+
+// Wake an actor parked in `read_some_parked` on `s` NOW, instead of at its deadline.
+//
+// CALLED FROM A DIFFERENT ACTOR -- that is the entire point. A parked actor runs no
+// code, so it cannot poll a cancellation flag; cooperative cancellation works on a
+// callee that loops and does nothing at all to one that is waiting. The only thing that
+// releases a waiter early is making the I/O complete, which is what this does
+// (`CancelIoEx` on the overlapped the park is bound to).
+//
+// Returns true if a cancellation was issued. False means there was nothing in flight --
+// no token yet, or the read had already completed -- which is not an error: the waiter
+// is about to return on its own.
+//
+// THE WOKEN READ REPORTS `ok(0)`, indistinguishable at this layer from EOF and from a
+// deadline, because the kernel does not distinguish them either. A caller that needs to
+// tell them apart raises its own flag before calling this and checks it after.
+export function cancel_parked_read(Process* p, Stream s) -> bool {
+    u8* tok = (s == Stream::Stdout) ? p.outToken : p.errToken;
+    if (tok ==@ null) { return false; }
+    return _io_park_cancel(tok) != 0;
+}
+
+// True if `s` has bytes ready OR is at EOF (so a following read_some returns 0).
+// PeekNamedPipe never blocks; a broken-pipe failure means the child closed its
+// end -> report ready so the drain reads the 0-byte EOF. Windows half of the
+// concurrent-drain readiness check.
+function can_read(Process* p, Stream s) -> bool {
+    i64 h = (s == Stream::Stdout) ? p.stdout_handle : p.stderr_handle;
+    if (!owns_handle(h)) { return false; }
+    i32 avail = 0;
+    int ok = _PeekNamedPipe(h, null, 0, null, &avail, null);
+    if (ok == 0) { return true; }   // broken pipe / EOF -> let read_some see it
+    return avail > 0;
+}
+
+// Write bytes to the child's stdin pipe (Stdio::Pipe mode).
+export function write(Process* p, u8* buf, size_t n) -> ProcResult<size_t> {
+    if (!owns_handle(p.stdin_handle)) {
+        return ProcResult<size_t>::error(string("stdin not piped"));
+    }
+    i32 written = 0;
+    int ok = _WriteFile(p.stdin_handle, buf, i32(n), &written, null);
+    if (ok == 0) {
+        return ProcResult<size_t>::error(`WriteFile failed: {_GetLastError()}`);
+    }
+    return ProcResult<size_t>::ok(written);
+}
+
+// Close the parent's end of the child's stdin pipe. Sends EOF.
+export function close_stdin(Process* p) -> void {
+    if (owns_handle(p.stdin_handle)) {
+        _CloseHandle(p.stdin_handle);
+        p.stdin_handle = INVALID_HANDLE_VALUE;
+    }
+}
+
+// Default constructor — universal zero-init would leave handle fields at 0, but
+// INVALID_HANDLE_VALUE is -1. Setting them explicitly means a freshly-constructed
+// Process that never had a child spawned into it cleans up correctly.
+//
+// It is NOT the only line of defence and must not be treated as one: a NULL DROP does
+// not run this constructor, it arrives with the fields already zeroed. `owns_handle` is
+// what covers that, and it is the reason both sentinels are tested rather than one.
+export function Process() -> Process {
+    Process result;
+    result.hProcess = 0;
+    result.stdin_handle = INVALID_HANDLE_VALUE;
+    result.stdout_handle = INVALID_HANDLE_VALUE;
+    result.stderr_handle = INVALID_HANDLE_VALUE;
+    result.pid = 0;
+    result.waited = false;
+    result.cached_exit_code = 0;
+    return result;
+}
+
+// Copy constructor — duplicates OS handles so the copy is independent.
+// DuplicateHandle gives the dup the same semantic access; both copies
+// must (and will) be closed by their own destructor. Necessary because
+// without it, the implicit field-wise copy yields two Process values
+// holding the same handle ints, and the second destructor sees an
+// already-closed handle (ERROR_INVALID_HANDLE = 6).
+//
+// In practice we avoid the copy entirely on the hot path (run() works
+// on the start() result via pointer); this constructor is the safety
+// net for code that genuinely wants a sharable Process.
+function dup_handle(i64 h) -> i64 {
+    if (!owns_handle(h)) { return INVALID_HANDLE_VALUE; }
+    i64 me = _GetCurrentProcess();
+    i64 out = INVALID_HANDLE_VALUE;
+    int ok = _DuplicateHandle(me, h, me, &out, 0, 0, DUPLICATE_SAME_ACCESS);
+    if (ok == 0) { return INVALID_HANDLE_VALUE; }
+    return out;
+}
+
+export function Process(const Process* src) -> Process {
+    Process result;
+    result.hProcess = dup_handle(src.hProcess);
+    if (result.hProcess == INVALID_HANDLE_VALUE) { result.hProcess = 0; }
+    result.stdin_handle = dup_handle(src.stdin_handle);
+    result.stdout_handle = dup_handle(src.stdout_handle);
+    result.stderr_handle = dup_handle(src.stderr_handle);
+    // The job too, so the tree lives until the LAST copy drops (KILL_ON_JOB_CLOSE).
+    result.hJob = dup_handle(src.hJob);
+    if (result.hJob == INVALID_HANDLE_VALUE) { result.hJob = 0; }
+    copy_record(&result, src);
+    return result;
+}
+
+destructor Process {
+    // BEFORE the handles close: the release cancels any read still in flight on
+    // that handle, and a cancel against a closed handle does nothing.
+    if (this.outToken !=@ null) { _io_park_release(this.outToken); this.outToken =@ null; }
+    if (this.errToken !=@ null) { _io_park_release(this.errToken); this.errToken =@ null; }
+
+    // Each handle is reset after it closes: a destructor must leave its value safe to
+    // drop again (a repeat drop is a null-drop), and a closed handle's number can be
+    // reused by the next open.
+    if (owns_handle(this.hProcess)) { _CloseHandle(this.hProcess); this.hProcess = INVALID_HANDLE_VALUE; }
+    if (owns_handle(this.stdin_handle)) { _CloseHandle(this.stdin_handle); this.stdin_handle = INVALID_HANDLE_VALUE; }
+    if (owns_handle(this.stdout_handle)) { _CloseHandle(this.stdout_handle); this.stdout_handle = INVALID_HANDLE_VALUE; }
+    if (owns_handle(this.stderr_handle)) { _CloseHandle(this.stderr_handle); this.stderr_handle = INVALID_HANDLE_VALUE; }
+    // The last handle to a KILL_ON_JOB_CLOSE job ends every process still in it.
+    if (owns_handle(this.hJob)) { _CloseHandle(this.hJob); this.hJob = INVALID_HANDLE_VALUE; }
+}
+
+// ############################################################################
+#else
+// ############################################################################
+
+// ============================================================================
+// POSIX FFI (Linux) — fork + exec + pipe backend
+// ============================================================================
+//
+// `Process` fields are reused: `pid` holds the child pid (the real handle on
+// POSIX), `hProcess` stays 0, and stdin/stdout/stderr_handle hold parent-side
+// pipe fds (or -1). -1 is the invalid sentinel on both platforms, so the
+// shared read/write logic checks the same value -- `INVALID_HANDLE_VALUE` and
+// `owns_handle` are declared once, above the platform split.
+
+const int SIG_KILL = 9;            // SIGKILL
+const int WNOHANG_ = 1;
+const int O_RDONLY_ = 0;
+const int O_WRONLY_ = 1;
+const int O_CLOEXEC_ = 524288;     // 0x80000 -- close-on-exec
+
+// fd / pid parameters are declared i64 to match the i64 Process handle fields
+// (Win32 HANDLE width). The libc functions are really int-typed there, but on
+// the x86-64 ABI an int callee just reads the low 32 bits of the register, so
+// passing the i64 handle straight through is correct and spares every call site
+// an i64->int narrowing cast.
+#from "libc.so.6" {
+    // pipe(int fds[2]) -> fds[0]=read end, fds[1]=write end
+    extern function pipe(void* fds) -> int as _pipe;
+    // pipe2 with O_CLOEXEC: the exec-failure signal pipe (see start()).
+    extern function pipe2(void* fds, int flags) -> int as _pipe2;
+    extern function fork() -> int as _fork;
+    // execvp searches PATH and inherits the (possibly child-modified) environ.
+    extern function execvp(char* file, void* argv) -> int as _execvp;
+    extern function dup2(i64 oldfd, i64 newfd) -> int as _dup2;
+    extern function dup(i64 fd) -> int as _dup;
+    extern function close(i64 fd) -> int as _c_close;
+    extern function read(i64 fd, void* buf, size_t n) -> i64 as _c_read;
+    // poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) -- readiness for the
+    // concurrent drain (timeout 0 = non-blocking).
+    extern function poll(void* fds, size_t nfds, int timeout) -> int as _poll;
+    extern function write(i64 fd, void* buf, size_t n) -> i64 as _c_write;
+    extern function waitpid(i64 pid, void* status, int options) -> int as _waitpid;
+    extern function kill(i64 pid, int sig) -> int as _c_kill;
+    // RunOpts.kill_tree: the child leads its own process group.
+    extern function setpgid(i64 pid, i64 pgid) -> int as _setpgid;
+    extern function chdir(char* path) -> int as _chdir;
+    extern function open(char* path, int flags) -> int as _c_open;
+    extern function _exit(int code) -> void as _c_exit;
+    // Env override happens in the child (post-fork, pre-exec) so we never have
+    // to enumerate the parent block: the fork already copied it, so clearenv()
+    // + setenv() shape it in place and execvp inherits the result.
+    extern function setenv(char* name, char* value, int overwrite) -> int as _setenv;
+    extern function clearenv() -> int as _clearenv;
+    // sched_setaffinity(pid, cpusetsize, mask*) -- 8-byte mask covers CPUs 0..63.
+    extern function sched_setaffinity(i64 pid, size_t sz, void* mask) -> int as _sched_setaffinity;
+    extern function getpid() -> int as _getpid;
+}
+
+// Build a NULL-terminated char** argv array whose entries point straight into
+// the caller-owned arg strings' data (`data()` is NUL-terminated, same as the
+// Win32 side relies on for cwd). An Array<char*> stores the pointers
+// contiguously, so `&arr[0]` is the char** exec expects. The array must outlive
+// the exec; the pointed-to strings live in *argv, which the caller keeps alive.
+function build_argv(string[]* argv) -> char*[] {
+    char*[] arr;
+    size_t n = len(*argv);
+    for 0..n : i {
+        push(&arr, data(argv[i]));
+    }
+    push(&arr, null);   // argv[n] = NULL
+    return arr;
+}
+
+// pipe(2): fills read_h/write_h. Unlike Win32 there is no inheritability flag
+// to clear -- fork() duplicates the fds and the child/parent each close the
+// ends they don't use (done explicitly in start()).
+function make_pipe(i64* read_h, i64* write_h) -> bool {
+    u8* fds = alloc(8);          // int[2]
+    int ok = _pipe(fds);
+    if (ok != 0) { free(fds); fdtrace("pipe FAILED", -1, -1); return false; }
+    *read_h = read_i32(fds, 0);
+    *write_h = read_i32(fds, 4);
+    free(fds);
+    fdtrace("born pipe r/w", *read_h, *write_h);
+    return true;
+}
+
+function open_null(bool for_read) -> i64 {
+    string name = "/dev/null";
+    int flags = for_read ? O_RDONLY_ : O_WRONLY_;
+    i64 fd = _c_open(data(name), flags);
+    fdtrace("born devnull", fd, -1);
+    return fd;
+}
+
+// Mirror of the Win32 resolve_stdio: returns the CHILD-side fd to dup2 onto its
+// standard stream (or -1 to inherit the parent's fd, i.e. no redirect), and
+// sets *parent_keep to the parent-side fd we hold for capture/streaming (-1 if
+// none). start() closes the returned child fd in the parent after fork.
+function resolve_stdio(Stdio mode, Stream stream, i64* parent_keep) -> i64 {
+    *parent_keep = INVALID_HANDLE_VALUE;
+    if (mode == Stdio::Inherit) {
+        return INVALID_HANDLE_VALUE;      // no redirect; child keeps our fd
+    }
+    if (mode == Stdio::Null) {
+        return open_null(stream == Stream::Stdin);
+    }
+    // Capture or Pipe: create a pipe and give the child one end.
+    i64 r = 0;
+    i64 w = 0;
+    if (!make_pipe(&r, &w)) {
+        return INVALID_HANDLE_VALUE;
+    }
+    if (stream == Stream::Stdin) {
+        *parent_keep = w;        // parent writes to child's stdin
+        fdtrace("resolve stdin child/parent", r, w);
+        return r;                // child reads
+    } else {
+        *parent_keep = r;        // parent reads child's stdout/stderr
+        fdtrace(stream == Stream::Stdout ? "resolve stdout child/parent"
+                                         : "resolve stderr child/parent", w, r);
+        return w;                // child writes
+    }
+}
+
+export function start(string[]* argv, RunOpts opts) -> ProcResult<Process> {
+    if (len(*argv) == 0) {
+        return ProcResult<Process>::error(string("start: argv is empty (need at least the program)"));
+    }
+    // REFUSED, NOT IGNORED. POSIX passes a real argv to execv, so there is no command line
+    // for this to be; dropping it quietly would make one field mean two different things
+    // depending on the platform, and the caller would find out from behaviour rather than
+    // from an error.
+    if (opts.raw_command_line.len() > 0) {
+        return ProcResult<Process>::error(
+            string("start: raw_command_line is Windows-only (POSIX passes argv to execv)"));
+    }
+
+    Process proc = start_record(opts);
+
+    i64 child_in = resolve_stdio(opts.stdin_mode, Stream::Stdin, &proc.stdin_handle);
+    i64 child_out = resolve_stdio(opts.stdout_mode, Stream::Stdout, &proc.stdout_handle);
+    i64 child_err = resolve_stdio(opts.stderr_mode, Stream::Stderr, &proc.stderr_handle);
+
+    // Everything the child touches between fork and exec is precomputed in the
+    // parent (argv array, program path, cwd pointer) so the child path only
+    // calls async-safe libc primitives (plus setenv, the standard exception).
+    char*[] argv_arr = build_argv(argv);
+    char* prog = data(argv[0]);
+    char* cwd_ptr = null;
+    if (!empty(opts.cwd)) { cwd_ptr =@ data(opts.cwd); }
+
+    // Exec-failure signal pipe. fork() succeeds even for a missing program --
+    // execvp only fails in the child -- so, unlike Win32's synchronous
+    // CreateProcess, the parent can't tell a start failure from a normal exit
+    // without help. Both ends are O_CLOEXEC: on a SUCCESSFUL execvp the child's
+    // write end auto-closes and the parent's read sees EOF; on failure the child
+    // writes one byte first, which the parent reads as "start failed".
+    i64 exec_r = INVALID_HANDLE_VALUE;
+    i64 exec_w = INVALID_HANDLE_VALUE;
+    {
+        u8* efds = alloc(8);
+        if (_pipe2(efds, O_CLOEXEC_) == 0) {
+            exec_r = read_i32(efds, 0);
+            exec_w = read_i32(efds, 4);
+        }
+        free(efds);
+    }
+
+    fdtrace("execpipe born r/w", exec_r, exec_w);
+    int pid = _fork();
+    if (pid < 0) {
+        fdtrace("close fork-failed in/out", child_in, child_out);
+        if (child_in != INVALID_HANDLE_VALUE) { _c_close(child_in); }
+        if (child_out != INVALID_HANDLE_VALUE) { _c_close(child_out); }
+        if (child_err != INVALID_HANDLE_VALUE) { _c_close(child_err); }
+        if (owns_handle(proc.stdin_handle)) { _c_close(proc.stdin_handle); }
+        if (owns_handle(proc.stdout_handle)) { _c_close(proc.stdout_handle); }
+        if (owns_handle(proc.stderr_handle)) { _c_close(proc.stderr_handle); }
+        if (exec_r != INVALID_HANDLE_VALUE) { _c_close(exec_r); }
+        if (exec_w != INVALID_HANDLE_VALUE) { _c_close(exec_w); }
+        return ProcResult<Process>::error(string("fork failed"));
+    }
+
+    if (pid == 0) {
+        // ---- CHILD ---- redirect stdio, drop stray fds, then exec.
+        // Its own group before exec, so everything it starts is in the group `kill` signals.
+        if (opts.kill_tree) { _setpgid(0, 0); }
+        // Traced BEFORE the dup2s: after them this process's stderr is the pipe, so a
+        // later trace would land in the captured stream rather than on the terminal.
+        fdtrace("child dup2 in->0 / parent-in to close", child_in, proc.stdin_handle);
+        if (child_in != INVALID_HANDLE_VALUE) { _dup2(child_in, 0); }
+        if (child_out != INVALID_HANDLE_VALUE) { _dup2(child_out, 1); }
+        if (child_err != INVALID_HANDLE_VALUE) { _dup2(child_err, 2); }
+        // Close the originals (dup2 leaves them open) and the parent-side ends
+        // we inherited through fork -- otherwise the child pins pipe EOF open.
+        if (child_in != INVALID_HANDLE_VALUE) { _c_close(child_in); }
+        if (child_out != INVALID_HANDLE_VALUE) { _c_close(child_out); }
+        if (child_err != INVALID_HANDLE_VALUE) { _c_close(child_err); }
+        if (owns_handle(proc.stdin_handle)) { _c_close(proc.stdin_handle); }
+        if (owns_handle(proc.stdout_handle)) { _c_close(proc.stdout_handle); }
+        if (owns_handle(proc.stderr_handle)) { _c_close(proc.stderr_handle); }
+
+        // A working directory that cannot be entered is a start failure, as Win32's
+        // CreateProcess makes it: ignoring chdir's result would run the program in
+        // the PARENT's directory instead, where `git` answers for a repository the
+        // caller never named. Signal 2 (not exec's 1) so the parent can say which.
+        if (cwd_ptr !=@ null && _chdir(cwd_ptr) != 0) {
+            u8 nodir = 2;
+            _c_write(exec_w, &nodir, 1);
+            _c_exit(127);
+        }
+
+        if (opts.env_replace) { _clearenv(); }
+        size_t nover = len(opts.env_keys);
+        for 0..nover : i {
+            _setenv(data(opts.env_keys[i]), data(opts.env_vals[i]), 1);
+        }
+
+        // Its CPUs before exec, so the program and every thread it starts inherit them (the
+        // 8-byte affinity_mask field IS the cpu_set_t: CPUs 0..63). A mask the kernel refuses
+        // (no CPU of it online) is a start failure, signal 3.
+        if (opts.affinity_mask != 0 && _sched_setaffinity(0, 8, &opts.affinity_mask) != 0) {
+            u8 nocpu = 3;
+            _c_write(exec_w, &nocpu, 1);
+            _c_exit(127);
+        }
+
+        _execvp(prog, &argv_arr[0]);
+        // exec failed: tell the parent through the CLOEXEC pipe, then exit. (On
+        // a successful exec this code is unreachable and the write end closed
+        // itself via O_CLOEXEC.)
+        u8 fail = 1;
+        _c_write(exec_w, &fail, 1);
+        _c_exit(127);
+    }
+
+    // ---- PARENT ----
+    proc.pid = pid;
+    // Also from this side, so the group exists before `kill` can be called whichever of
+    // the two runs first (the child's own call may fail once it has exec'd; that is fine).
+    if (opts.kill_tree) { _setpgid(pid, pid); }
+    // Close the child-side ends we hold (essential for pipe EOF).
+    fdtrace("parent closes child-end in/out", child_in, child_out);
+    fdtrace("parent closes child-end err", child_err, -1);
+    if (child_in != INVALID_HANDLE_VALUE) { _c_close(child_in); }
+    if (child_out != INVALID_HANDLE_VALUE) { _c_close(child_out); }
+    if (child_err != INVALID_HANDLE_VALUE) { _c_close(child_err); }
+
+    // Detect exec failure: close our write end, then read the signal pipe. Any
+    // byte means the child couldn't exec; EOF means it did. The read blocks only
+    // until the child reaches exec (or dies), so start() reports failure
+    // synchronously like the Win32 path.
+    fdtrace("close execpipe-w", exec_w, -1);
+    if (exec_w != INVALID_HANDLE_VALUE) { _c_close(exec_w); }
+    u8 start_failure = 0;   // 1 = exec failed, 2 = the working directory could not be entered, 3 = the CPU mask
+    if (exec_r != INVALID_HANDLE_VALUE) {
+        u8 sig = 0;
+        if (_c_read(exec_r, &sig, 1) > 0) { start_failure = sig; }
+        fdtrace("close execpipe-r", exec_r, -1);
+        _c_close(exec_r);
+    }
+    if (start_failure != 0) {
+        // Reap the short-lived child and report a start failure (not an exit
+        // code), matching Win32 semantics. `proc` isn't moved into the error
+        // result, so its destructor closes the parent-side pipe fds on return.
+        u8* st = alloc(4);
+        _waitpid(pid, st, 0);
+        free(st);
+        if (start_failure == 2) {
+            return ProcResult<Process>::error(`cannot enter working directory: {opts.cwd}`);
+        }
+        if (start_failure == 3) {
+            return ProcResult<Process>::error(`cannot set CPU affinity mask {opts.affinity_mask}`);
+        }
+        return ProcResult<Process>::error(`exec failed: {string(prog)}`);
+    }
+
+    fdtrace("start OK, parent holds in/out", proc.stdin_handle, proc.stdout_handle);
+    fdtrace("start OK, parent holds err", proc.stderr_handle, -1);
+    return ProcResult<Process>::ok(proc);
+}
+
+// Decode a waitpid() status word: normal exit -> low byte of (status >> 8);
+// killed by signal -> 128 + signal number (shell convention).
+function decode_status(int status) -> int {
+    if ((status & 127) == 0) { return (status >> 8) & 255; }
+    return 128 + (status & 127);
+}
+
+// Block until the child exits. Returns the exit code.
+export function wait(Process* p) -> ProcResult<int> {
+    if (p.waited) { return ProcResult<int>::ok(p.cached_exit_code); }
+    u8* st = alloc(4);
+    memset(st, 0, 4);
+    int r = _waitpid(p.pid, st, 0);
+    if (r < 0) { free(st); return ProcResult<int>::error(string("waitpid failed")); }
+    int code = decode_status(read_i32(st, 0));
+    free(st);
+    p.waited = true;
+    p.cached_exit_code = code;
+    return ProcResult<int>::ok(code);
+}
+
+// This process's id: what makes a scratch name unique among concurrent copies of one
+// program (a self-test's configs run side by side).
+export function current_process_id() -> i64 { return _getpid(); }
+
+// Non-blocking poll. Returns Optional::value(code) if the child has
+// exited, Optional::none otherwise.
+export function try_wait(Process* p) -> Optional<int> {
+    if (p.waited) { return Optional<int>::value(p.cached_exit_code); }
+    u8* st = alloc(4);
+    memset(st, 0, 4);
+    int r = _waitpid(p.pid, st, WNOHANG_);
+    if (r <= 0) { free(st); return Optional<int>::none(); }   // 0 = still running, <0 = error
+    int code = decode_status(read_i32(st, 0));
+    free(st);
+    p.waited = true;
+    p.cached_exit_code = code;
+    return Optional<int>::value(code);
+}
+
+// Block up to timeout_ms for exit, polling. error("timeout...") on expiry.
+// Portable-signature primitive the shared run() drives (waitpid has no
+// native timeout, so we poll try_wait with a short sleep).
+function wait_timed(Process* p, int timeout_ms) -> ProcResult<int> {
+    if (p.waited) { return ProcResult<int>::ok(p.cached_exit_code); }
+    int elapsed = 0;
+    while (elapsed <= timeout_ms) {
+        Optional<int> o = try_wait(p);
+        if (o.tag == Optional<int>::value) { return ProcResult<int>::ok(o.value); }
+        sleep_ms(5);
+        elapsed += 5;
+    }
+    return ProcResult<int>::error(`timeout after {timeout_ms}ms`);
+}
+
+// Forcibly terminate the child -- with RunOpts.kill_tree, its whole process group. No
+// grace period; SIGKILL.
+export function kill(Process* p) -> ProcResult<bool> {
+    int r = _c_kill(p.tree ? -p.pid : p.pid, SIG_KILL);
+    if (r != 0) {
+        return ProcResult<bool>::error(string("kill failed"));
+    }
+    return ProcResult<bool>::ok(true);
+}
+
+// Read up to `max` bytes from one of the child's pipe-backed streams.
+// Returns 0 bytes at EOF (child closed its end and the pipe is drained).
+export function read_some(Process* p, Stream s, u8* buf, size_t max) -> ProcResult<size_t> {
+    i64 h = INVALID_HANDLE_VALUE;
+    if (s == Stream::Stdout) { h = p.stdout_handle; }
+    if (s == Stream::Stderr) { h = p.stderr_handle; }
+    if (!owns_handle(h)) {
+        return ProcResult<size_t>::error(string("stream not captured/piped"));
+    }
+    i64 got = _c_read(h, buf, max);
+    if (got < 0) { return ProcResult<size_t>::error(string("read failed")); }
+    return ProcResult<size_t>::ok(got);   // 0 = EOF
+}
+
+// Parking counterpart of read_some.
+//
+// MUCH SMALLER THAN THE WINDOWS ARM, and the asymmetry is the platforms, not
+// the design: epoll is a reactor, so the wait says "readable now" and this
+// module does its own ordinary read afterwards. There is no OVERLAPPED to hand
+// anywhere and NOTHING ABOUT PIPE CREATION CHANGES -- a pipe fd is pollable as
+// it comes, where a Windows anonymous pipe cannot do async I/O at all and has
+// to be a named one. `RunOpts.async_stdio` is therefore a no-op here; it is
+// still required, so a program that forgets it fails on both platforms rather
+// than working on one.
+//
+// THE BUFFER HAZARD THE WINDOWS ARM DOCUMENTS DOES NOT EXIST HERE, for that same reason:
+// a timed-out wait leaves no read queued, so nothing writes into `buf` afterwards. The
+// CONTRACT is still the Windows one: a portable caller keeps its buffer alive past a
+// timeout.
+export function read_some_parked(Process* p, Stream s, u8* buf, size_t max,
+                                 int timeout_ms) -> ProcResult<size_t> {
+    if (!p.parked) {
+        return ProcResult<size_t>::error(
+            string("read_some_parked needs RunOpts.async_stdio at spawn"));
+    }
+    i64 h = INVALID_HANDLE_VALUE;
+    if (s == Stream::Stdout) { h = p.stdout_handle; }
+    if (s == Stream::Stderr) { h = p.stderr_handle; }
+    if (!owns_handle(h)) {
+        return ProcResult<size_t>::error(string("stream not captured/piped"));
+    }
+
+    // The fd IS the token here; prepare has nothing to allocate.
+    u8* tok = _io_park_prepare(h);
+    int n = _io_park_wait(tok, timeout_ms);
+    // Same encoding as the Win32 arm (named in io as IO_PARK_*), a failed wait being its
+    // negated errno. EOF is NOT an error here -- it is `read()` returning 0 below, since a
+    // readable fd at end-of-stream is exactly what epoll reports.
+    if (n == IO_PARK_TIMEOUT) { return ProcResult<size_t>::ok(0); }   // deadline, no bytes
+    // ECANCELED is `cancel_parked_read` firing from another actor. Reported as zero
+    // bytes to match the Windows arm's ERROR_OPERATION_ABORTED, so the caller sees one
+    // behaviour on both platforms.
+    if (n == -125) { return ProcResult<size_t>::ok(0); }
+    if (n < 0) { return ProcResult<size_t>::error(string("parked read failed: ") + io_park_failure(n)); }
+    // Readable. `n` carries no byte count on this platform, so read as usual.
+    i64 got = _c_read(h, buf, max);
+    if (got < 0) { return ProcResult<size_t>::error(string("read failed")); }
+    return ProcResult<size_t>::ok(got);   // 0 = EOF
+}
+
+// Wake an actor parked in `read_some_parked` on `s` NOW. See the Windows arm for why a
+// parked waiter cannot be cancelled cooperatively and what the woken read reports.
+//
+// The fd IS the token on this platform, so there is nothing stored to look up -- the
+// asymmetry is the same one `read_some_parked` documents, not a second design. The
+// `_io_park_prepare` call is how the fd is SPELLED as a token: it is the identity here
+// (no allocation, nothing to release), and going through it keeps this off the
+// integer-to-pointer cast the language forbids.
+export function cancel_parked_read(Process* p, Stream s) -> bool {
+    i64 h = (s == Stream::Stdout) ? p.stdout_handle : p.stderr_handle;
+    if (!owns_handle(h)) { return false; }
+    return _io_park_cancel(_io_park_prepare(h)) != 0;
+}
+
+const int POLLIN  = 1;     // asm-generic/poll.h
+const int POLLHUP = 16;
+
+// True if `s` has bytes ready OR is at EOF. poll() with timeout 0 is
+// non-blocking; POLLIN => data, POLLHUP => the child closed its end (a
+// following read_some returns 0). POSIX half of the readiness check.
+function can_read(Process* p, Stream s) -> bool {
+    i64 fd = (s == Stream::Stdout) ? p.stdout_handle : p.stderr_handle;
+    if (fd == INVALID_HANDLE_VALUE) { return false; }
+    u8* pfd = alloc(8);                  // struct pollfd { int fd; short events; short revents; }
+    write_i32(pfd, 0, i32(fd));
+    write_i32(pfd, 4, POLLIN);           // events (low 16); revents (high 16) = 0
+    int n = _poll(pfd, 1, 0);
+    i32 word = read_i32(pfd, 4);
+    i32 revents = (word >> 16) & 0xFFFF; // kernel wrote revents into the high half
+    free(pfd);
+    if (n < 0) { return true; }          // poll error -> let read_some surface it
+    return (revents & (POLLIN | POLLHUP)) != 0;
+}
+
+// Write bytes to the child's stdin pipe (Stdio::Pipe mode).
+export function write(Process* p, u8* buf, size_t n) -> ProcResult<size_t> {
+    if (!owns_handle(p.stdin_handle)) {
+        return ProcResult<size_t>::error(string("stdin not piped"));
+    }
+    i64 wr = _c_write(p.stdin_handle, buf, n);
+    // ERRNO AND THE FD, because "write failed" names nothing. A failed write to a child's
+    // stdin has several ordinary causes that want different responses -- EPIPE (9 on the
+    // read side closed, 32 for the pipe itself), EBADF, EAGAIN on a pipe left non-blocking
+    // -- and a message that distinguishes none of them sends the reader to the child when
+    // the fault is in the parent's own descriptor. The Win32 arm reports GetLastError.
+    if (wr < 0) {
+        return ProcResult<size_t>::error(`write to child stdin failed: errno {_file_errno()} (fd {p.stdin_handle})`);
+    }
+    return ProcResult<size_t>::ok(wr);
+}
+
+// Close the parent's end of the child's stdin pipe. Sends EOF.
+export function close_stdin(Process* p) -> void {
+    if (owns_handle(p.stdin_handle)) {
+        fdtrace("close close_stdin", p.stdin_handle, -1);
+        _c_close(p.stdin_handle);
+        p.stdin_handle = INVALID_HANDLE_VALUE;
+    }
+}
+
+// Default constructor — fd fields start at the -1 invalid sentinel so a
+// freshly-built Process cleans up correctly even if no child is ever spawned.
+export function Process() -> Process {
+    Process result;
+    result.hProcess = 0;
+    result.stdin_handle = INVALID_HANDLE_VALUE;
+    result.stdout_handle = INVALID_HANDLE_VALUE;
+    result.stderr_handle = INVALID_HANDLE_VALUE;
+    result.pid = 0;
+    result.waited = false;
+    result.cached_exit_code = 0;
+    return result;
+}
+
+// Copy constructor — dup() the pipe fds so the copy is independent and each
+// destructor closes its own. pid is shared (waiting twice is idempotent via
+// the cached exit code). Same safety-net role as the Win32 copy ctor.
+function dup_fd(i64 h) -> i64 {
+    if (!owns_handle(h)) { return INVALID_HANDLE_VALUE; }
+    i64 d = _dup(h);
+    // src -> dup. `dup` hands back the LOWEST free descriptor, so this line is also the
+    // report on what the process has leaked: a dup landing on a small number means
+    // something closed a descriptor it did not own.
+    fdtrace("born dup src/new", h, d);
+    return d;
+}
+
+export function Process(const Process* src) -> Process {
+    Process result;
+    result.hProcess = 0;
+    result.stdin_handle = dup_fd(src.stdin_handle);
+    result.stdout_handle = dup_fd(src.stdout_handle);
+    result.stderr_handle = dup_fd(src.stderr_handle);
+    copy_record(&result, src);
+    return result;
+}
+
+// Close the parent-side pipe fds. The child is reaped via wait()/try_wait();
+// like the Win32 side, dropping a Process does not itself wait.
+destructor Process {
+    fdtrace("dtor closes in/out", this.stdin_handle, this.stdout_handle);
+    fdtrace("dtor closes err", this.stderr_handle, -1);
+    // Reset after close, as on Windows: safe to drop again, and a closed fd number is
+    // the next open's.
+    if (owns_handle(this.stdin_handle)) { _c_close(this.stdin_handle); this.stdin_handle = INVALID_HANDLE_VALUE; }
+    if (owns_handle(this.stdout_handle)) { _c_close(this.stdout_handle); this.stdout_handle = INVALID_HANDLE_VALUE; }
+    if (owns_handle(this.stderr_handle)) { _c_close(this.stderr_handle); this.stderr_handle = INVALID_HANDLE_VALUE; }
+}
+
+// ############################################################################
+#endif
+// ############################################################################
+
+// ============================================================================
+// Shared high-level API — portable over the per-platform primitives above
+// (start / read_some / write / close_stdin / wait / wait_timed / kill).
+// ============================================================================
+
+// Drain a stream to EOF.
+export function read_all(Process* p, Stream s) -> ProcResult<u8[]> {
+    u8[] out;
+    size_t chunk = 4096;
+    u8* buf = alloc(chunk);
+    while (true) {
+        ProcResult<size_t> r = read_some(p, s, buf, chunk);
+        if (r.tag == Result<string, size_t>::error) {
+            free(buf);
+            return ProcResult<u8[]>::error(r.error);
+        }
+        size_t n = r.ok;
+        if (n == 0) { break; }
+        for 0..n : i { push(&out, buf +@ i); }
+    }
+    free(buf);
+    return ProcResult<u8[]>::ok(out);
+}
+
+// WHAT `s` HAS READY NOW, appended to `*into`, never waiting for more: for a caller that watches a
+// child among other work (a UI frame, several children, a cancel flag) and so cannot sit in
+// run()'s drain. Reads until the pipe is empty for the moment. ok(true) once the stream is at EOF,
+// or was never piped; ok(false) while it may still deliver. Both streams of a Stdio::Pipe child
+// must be read this way, or a child that fills one pipe stops until it is read.
+export function read_ready(Process* p, Stream s, u8[]* into) -> ProcResult<bool> {
+    i64 h = (s == Stream::Stdout) ? p.stdout_handle : p.stderr_handle;
+    if (!owns_handle(h)) { return ProcResult<bool>::ok(true); }
+    size_t chunk = 65536;
+    u8* buf = alloc(chunk);
+    while (can_read(p, s)) {
+        ProcResult<size_t> r = read_some(p, s, buf, chunk);
+        if (r.tag == Result<string, size_t>::error) { free(buf); return ProcResult<bool>::error(r.error); }
+        if (r.ok == 0) { free(buf); return ProcResult<bool>::ok(true); }
+        for 0..r.ok : i { push(into, buf +@ i); }
+    }
+    free(buf);
+    return ProcResult<bool>::ok(false);
+}
+
+// Drain both captured streams CONCURRENTLY: read whichever pipe has bytes ready
+// (never blocking on an empty one) until both reach EOF. Draining stdout fully
+// then stderr DEADLOCKS when a child floods the second stream while the first
+// stays open (e.g. clang -print-after-all writes MB to stderr). Appends into
+// *out / *err. read_all()/start() remain the streaming escape hatch; this is
+// the run() capture path.
+//
+// `timeout_ms` bounds the whole drain (-1 = unbounded). It has to live HERE: a
+// captured stream does not reach EOF until the child exits (and not even then,
+// see below), so a drain that ignored the deadline would run to completion and
+// leave nothing for the later wait to time out. The deadline belongs where the
+// blocking actually happens.
+//
+// CHILD EXIT IS ALSO A STOP CONDITION, not just EOF. A pipe reaches EOF when
+// EVERY write end closes, and the child's own handles are not necessarily the
+// last: a grandchild that inherited them holds the pipe open after the child is
+// gone. Waiting for EOF alone then burns the entire timeout on a child that
+// finished and exited, and reports a timeout for work that completed.
+function drain_capture(Process* p, bool cap_out, bool cap_err,
+                       u8[]* out, u8[]* err, int timeout_ms) -> ProcResult<bool> {
+    size_t chunk = 65536;
+    u8* buf = alloc(chunk);
+    bool out_open = cap_out;
+    bool err_open = cap_err;
+    // Set once the child is known to have exited, and only acted on after a
+    // FURTHER poll pass finds nothing ready: everything the child wrote is already
+    // sitting in the pipe when it exits, so one more pass is enough to collect it,
+    // and anything arriving after that belongs to a grandchild we are not waiting for.
+    bool exited = false;
+    u64 start = timer_start();
+    while (out_open || err_open) {
+        if (timeout_ms >= 0 && int(timer_elapsed_ms(start)) >= timeout_ms) {
+            free(buf);
+            return ProcResult<bool>::error(`timeout after {timeout_ms}ms`);
+        }
+        bool progressed = false;
+        if (out_open && can_read(p, Stream::Stdout)) {
+            ProcResult<size_t> r = read_some(p, Stream::Stdout, buf, chunk);
+            if (r.tag == Result<string, size_t>::error) { free(buf); return ProcResult<bool>::error(r.error); }
+            if (r.ok == 0) { out_open = false; }
+            else { for 0..r.ok : i { push(out, buf +@ i); } progressed = true; }
+        }
+        if (err_open && can_read(p, Stream::Stderr)) {
+            ProcResult<size_t> r = read_some(p, Stream::Stderr, buf, chunk);
+            if (r.tag == Result<string, size_t>::error) { free(buf); return ProcResult<bool>::error(r.error); }
+            if (r.ok == 0) { err_open = false; }
+            else { for 0..r.ok : i { push(err, buf +@ i); } progressed = true; }
+        }
+        if (!progressed) {
+            if (exited) { break; }   // child gone and both pipes quiet: done, EOF or not
+            if (try_wait(p).tag == Optional<int>::value) { exited = true; }
+            sleep_ms(1);
+        }
+    }
+    free(buf);
+    return ProcResult<bool>::ok(true);
+}
+
+// Read one line from the named stream (Stdout or Stderr). Strips the
+// trailing \n (and \r if present). Returns none on EOF with nothing buffered.
+export function read_line(Process* p, Stream s) -> Optional<string> {
+    u8[] out;
+    u8 b = 0;
+    while (true) {
+        ProcResult<size_t> r = read_some(p, s, &b, 1);
+        if (r.tag == Result<string, size_t>::error) {
+            if (len(out) == 0) { return Optional<string>::none(); }
+            break;
+        }
+        if (r.ok == 0) {   // EOF
+            if (len(out) == 0) { return Optional<string>::none(); }
+            break;
+        }
+        if (char(b) == '\n') { break; }
+        push(&out, b);
+    }
+    // Strip a trailing \r (CRLF line ending).
+    size_t n = len(out);
+    if (n > 0 && char(out[n - 1]) == '\r') { resize(&out, n - 1); }
+    string line;
+    if (len(out) > 0) { line = string(&out[0], len(out)); }
+    return Optional<string>::value(line);
+}
+
+// The child stopped because the run failed for `why`: `why`, and, when stopping it failed too
+// (so it may still be running), that.
+function abandon(Process* p, const string why) -> string {
+    ProcResult<bool> k = kill(p);
+    return k.tag == Result<string, bool>::ok ? why : `{why}; and the child could not be stopped: {k.error}`;
+}
+
+// A failed run's error with what the child had written by then: a hung child's output is
+// exactly what explains its timeout. run_selftests arms the hang watchdog under its own timeout so
+// a hung test prints its threads' stacks, and this keeps them.
+function with_output_so_far(string why, u8[]* out, u8[]* err) -> string {
+    if (len(*out) == 0 && len(*err) == 0) { return why; }
+    string s = why + "; the child's output so far:\n";
+    if (len(*out) > 0) { s += bytes_to_string(out); }
+    if (len(*err) > 0) { s += bytes_to_string(err); }
+    return s;
+}
+
+// Spawn + (optionally) feed stdin + drain stdout/stderr + wait for exit.
+export function run(string[]* argv, RunOpts opts) -> ProcResult<ProcessResult> {
+    // Bytes to send imply something to send them through. stdin_mode defaults
+    // to Inherit, so without this a caller who set only stdin_input -- the one
+    // field whose entire meaning is "feed the child this" -- would get `stdin not
+    // piped`, an error naming a field they never touched. An explicit Pipe or Capture is honoured as given.
+    if (len(opts.stdin_input) > 0 &&
+        opts.stdin_mode != Stdio::Pipe && opts.stdin_mode != Stdio::Capture) {
+        opts.stdin_mode = Stdio::Pipe;
+    }
+    ProcResult<Process> sp = start(argv, opts);
+    if (sp.tag == Result<string, Process>::error) {
+        return ProcResult<ProcessResult>::error(sp.error);
+    }
+    // Work through a pointer into sp's payload -- NOT a copy. Copying the
+    // Process would dup the pipe handles (its copy ctor), leaving sp.ok's
+    // originals open, so the child's stdin never reaches EOF and a captured
+    // child never finishes. sp.ok owns the handles and drops them at return.
+    Process* p = &sp.ok;
+
+    // Feed stdin upfront if any bytes were configured. Empty input is a
+    // no-op; close_stdin below still runs so the child sees EOF.
+    if (len(opts.stdin_input) > 0) {
+        size_t n = len(opts.stdin_input);
+        ProcResult<size_t> w = write(p, &opts.stdin_input[0], n);
+        if (w.tag == Result<string, size_t>::error) { return ProcResult<ProcessResult>::error(abandon(p, w.error)); }
+    }
+    // Always close stdin if we held it open — the child may be waiting
+    // for EOF before exiting.
+    close_stdin(p);
+
+    // Drain both captured streams concurrently -- a serial stdout-then-stderr
+    // drain deadlocks when the child floods stderr while stdout stays open
+    // (e.g. clang -print-after-all writes MB to stderr). See drain_capture;
+    // start() remains the escape hatch for incremental streaming.
+    u8[] sout;
+    u8[] serr;
+    bool cap_out = opts.stdout_mode == Stdio::Capture;
+    bool cap_err = opts.stderr_mode == Stdio::Capture;
+    if (cap_out || cap_err) {
+        ProcResult<bool> dr = drain_capture(p, cap_out, cap_err, &sout, &serr,
+                                            opts.timeout_ms);
+        if (dr.tag == Result<string, bool>::error) {
+            return ProcResult<ProcessResult>::error(with_output_so_far(abandon(p, dr.error), &sout, &serr));
+        }
+    }
+
+    // Wait for exit, honouring a timeout if one was set.
+    int code = 0;
+    if (opts.timeout_ms >= 0) {
+        ProcResult<int> r = wait_timed(p, opts.timeout_ms);
+        if (r.tag == Result<string, int>::error) {
+            return ProcResult<ProcessResult>::error(with_output_so_far(abandon(p, r.error), &sout, &serr));
+        }
+        code = r.ok;
+    } else {
+        ProcResult<int> r = wait(p);
+        if (r.tag == Result<string, int>::error) {
+            return ProcResult<ProcessResult>::error(r.error);
+        }
+        code = r.ok;
+    }
+
+    ProcessResult res;
+    res.exit_code = code;
+    res.stdout = sout;
+    res.stderr = serr;
+    return ProcResult<ProcessResult>::ok(res);
+    // sp.ok drops when sp leaves scope -> its destructor closes the handles/fds.
+}
+
+// Runs `argv` as `run` does, writing its output and then its errors to the file `log`; the exit
+// code. For a tool's step whose output is kept to read when the step fails.
+export function run_to_log(string[] argv, RunOpts opts, const string log) -> ProcResult<int> {
+    const ProcResult<ProcessResult> r = run(&argv, opts);
+    if (r.tag == ProcResult<ProcessResult>::error) { return ProcResult<int>::error(`{argv[0]}: {r.error}`); }
+    File f = file_open(log, "wb");
+    if (f.tag == File::error) { return ProcResult<int>::error(`{log}: {f.error}`); }
+    file_write(f, bytes_to_string(&r.ok.stdout));
+    file_write(f, bytes_to_string(&r.ok.stderr));
+    file_close(f);
+    return ProcResult<int>::ok(r.ok.exit_code);
+}
+
+// The same, run in directory `dir`.
+export function run_to_log(string[] argv, const string dir, const string log) -> ProcResult<int> {
+    RunOpts opts = RunOpts();
+    opts.cwd = dir;
+    return run_to_log(argv, opts, log);
+}

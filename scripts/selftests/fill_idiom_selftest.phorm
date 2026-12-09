@@ -1,0 +1,181 @@
+// Self-test: the loop-idiom fill (loop_idiom.cpp, MEM_FILL -> rep stos).
+// Each shape is a loop whose only effect is storing one value along a stride, which
+// the pass turns into one fill. Lengths straddle the size threshold, so both the fill
+// and the loop it keeps for short runs execute, and every run is checked element by
+// element with a sentinel either side: a fill one element too long or too short, or
+// started one element off, shows up as a sentinel or a stale value.
+import array;
+import string;
+import testkit;
+
+function fill_i32(int* dst, int n, int v) -> void {
+    int i = 0;
+    while (i < n) { dst[i] = v; ++i; }
+}
+
+// A start other than 0 and an inclusive bound.
+function fill_i32_range(int* dst, int lo, int hi, int v) -> void {
+    for (int i = lo; i <= hi; ++i) { dst[i] = v; }
+}
+
+// Counting down: the stores walk to lower addresses, so the fill starts at the last one.
+function fill_i32_down(int* dst, int n, int v) -> void {
+    int k = n;
+    while (k > 0) { dst[k - 1] = v; --k; }
+}
+
+function fill_u8(u8* dst, int n, u8 v) -> void {
+    for (int i = 0; i < n; ++i) { dst[i] = v; }
+}
+
+function fill_u16(u16* dst, int n, u16 v) -> void {
+    for (int i = 0; i < n; ++i) { dst[i] = v; }
+}
+
+function fill_i64(i64* dst, int n, i64 v) -> void {
+    for (int i = 0; i < n; ++i) { dst[i] = v; }
+}
+
+// An immediate store (no value register) and a constant trip count past the threshold.
+function fill_const_big(int* dst) -> void {
+    for (int i = 0; i < 1000; ++i) { dst[i] = -7; }
+}
+
+// A constant trip below the threshold: stays a loop.
+function fill_const_small(int* dst) -> void {
+    for (int i = 0; i < 5; ++i) { dst[i] = 99; }
+}
+
+// A fixed-size stack buffer: the fill's base is a frame-slot address, which the pass
+// must either compute ahead of the loop or decline (it once threw instead).
+// The buffer lives outside two enclosing loops and is refilled inside them -- the
+// shape (conphorm's threaded-mismatch search) whose slot address is materialized in
+// the loop body rather than ahead of it.
+function stack_buffer_sum(int n) -> int {
+    u8<128> h;
+    int s = 0;
+    for 0..3 : a {
+        for 0..2 : b {
+            for 0..128 : i { h[i] = 120; }
+            for 0..n : i { h[i] = 7; }
+            for 0..128 : i { s += h[i]; }
+        }
+    }
+    return s / 6;
+}
+
+// A do-while: entered once even past its bound, so its count is not `n - i`.
+function fill_do_while(int* dst, int n, int v) -> void {
+    int i = 0;
+    do { dst[i] = v; ++i; } while (i < n);
+}
+
+struct FillTable { i64 head; u8<160> cells; i64 tail; }
+struct FillOuter { i64 pad; FillTable t; }
+
+#noinline function fill_touch(FillOuter* o) -> void { o.t.cells[3] = 7; o.t.cells[150] = 9; }
+
+// Two fills of one local's buffer, each entered without a guard. The buffer's address is
+// computed inside each loop, and the first loop dominates the second: the second fill must
+// not start at the first loop's copy of the address, which goes away with that loop (it did,
+// and the function did not compile).
+function fill_local_twice(i64 seed) -> i64 {
+    FillOuter o;
+    o.t.head = seed;
+    o.t.tail = 2;
+    i64 i = 0;
+    do { o.t.cells[i] = 0; ++i; } while (i < 160);
+    fill_touch(&o);
+    i64 j = 0;
+    do { o.t.cells[j] = 0; ++j; } while (j < 160);
+    i64 sum = o.t.head + o.t.tail;
+    for 0..160 : k { sum += o.t.cells[k]; }
+    return sum;
+}
+
+// Every element of [0, total) is `fill` inside [from, from + count) and `bg` elsewhere.
+function check_i32(string what, int* a, int total, int from, int count, int fill, int bg) -> int {
+    int bad = 0;
+    for (int i = 0; i < total; ++i) {
+        const int want = (i >= from && i < from + count) ? fill : bg;
+        if (a[i] != want) { ++bad; }
+    }
+    if (bad != 0) { print(`  [FAIL] {what}: {bad} element(s) wrong`); return 1; }
+    return 0;
+}
+
+function main() -> int {
+    int fails = 0;
+    const int cap = 2200;
+    int* a = alloc(size_t(cap) * 4);
+    u8* b = alloc(cap);
+    u16* h = alloc(size_t(cap) * 2);
+    i64* q = alloc(size_t(cap) * 8);
+    int[] lens = [0, 1, 2, 3, 7, 8, 63, 64, 65, 100, 127, 128, 129, 1000, 2047];
+    for 0..len(lens) : li {
+        const int n = lens[li];
+        for (int i = 0; i < cap; ++i) { a[i] = -1; }
+        fill_i32(a +@ 1, n, 0x5A5A5A5A);
+        fails += check_i32(`fill_i32 n={n}`, a, cap, 1, n, 0x5A5A5A5A, -1);
+
+        for (int i = 0; i < cap; ++i) { a[i] = -1; }
+        fill_i32_range(a, 3, 3 + n - 1, -123456789);
+        fails += check_i32(`fill_i32_range n={n}`, a, cap, 3, n, -123456789, -1);
+
+        for (int i = 0; i < cap; ++i) { a[i] = -1; }
+        fill_i32_down(a +@ 2, n, 42);
+        fails += check_i32(`fill_i32_down n={n}`, a, cap, 2, n, 42, -1);
+
+        for (int i = 0; i < cap; ++i) { b[i] = 1; }
+        fill_u8(b +@ 1, n, 0xC3);
+        int bb = 0;
+        for (int i = 0; i < cap; ++i) {
+            const u8 want = (i >= 1 && i < 1 + n) ? u8(0xC3) : u8(1);
+            if (b[i] != want) { ++bb; }
+        }
+        fails += eq_u64(`fill_u8 n={n}`, i64(bb), 0);
+
+        for (int i = 0; i < cap; ++i) { h[i] = 1; }
+        fill_u16(h +@ 1, n, 0xBEEF);
+        int hb = 0;
+        for (int i = 0; i < cap; ++i) {
+            const u16 want = (i >= 1 && i < 1 + n) ? u16(0xBEEF) : u16(1);
+            if (h[i] != want) { ++hb; }
+        }
+        fails += eq_u64(`fill_u16 n={n}`, i64(hb), 0);
+
+        for (int i = 0; i < cap; ++i) { q[i] = i64(-1); }
+        fill_i64(q +@ 1, n, -81985529216486896);
+        int qb = 0;
+        for (int i = 0; i < cap; ++i) {
+            const i64 want = (i >= 1 && i < 1 + n) ? -81985529216486896 : i64(-1);
+            if (q[i] != want) { ++qb; }
+        }
+        fails += eq_u64(`fill_i64 n={n}`, i64(qb), 0);
+
+        for (int i = 0; i < cap; ++i) { a[i] = -1; }
+        fill_do_while(a, n, 5);
+        fails += check_i32(`fill_do_while n={n}`, a, cap, 0, n > 0 ? n : 1, 5, -1);
+    }
+    for (int i = 0; i < cap; ++i) { a[i] = -1; }
+    fill_const_big(a +@ 1);
+    fails += check_i32("fill_const_big", a, cap, 1, 1000, -7, -1);
+    for (int i = 0; i < cap; ++i) { a[i] = -1; }
+    fill_const_small(a +@ 1);
+    fails += check_i32("fill_const_small", a, cap, 1, 5, 99, -1);
+    for (int n = 0; n <= 128; n += 32) {
+        fails += eq_u64(`stack_buffer_sum({n})`, i64(stack_buffer_sum(n)),
+                        i64(n * 7 + (128 - n) * 120));
+    }
+    fails += eq_u64("fill_local_twice", fill_local_twice(40), 42);
+    // A negative count reaches no store.
+    for (int i = 0; i < cap; ++i) { a[i] = -1; }
+    fill_i32(a, -5, 3);
+    fill_i32_down(a, -5, 3);
+    fails += check_i32("negative counts", a, cap, 0, 0, 0, -1);
+    free(a);
+    free(b);
+    free(h);
+    free(q);
+    return fails;
+}

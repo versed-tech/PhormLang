@@ -1,0 +1,260 @@
+// gl_font -- shared glyph atlas + text draw for gl_kit windows.
+//
+// Shelf-pack a face into a GRAY+ALPHA atlas, measure advances, draw a string.
+// `ttf` + `raster` do the outlines; this module uploads and paints. HUD text can
+// call here without importing the widget surface (ui_gl).
+
+import std;
+import gl_kit;
+import ttf;
+import raster;
+import image;
+
+// WHERE ONE GLYPH SITS IN THE ATLAS, and where it goes relative to the pen.
+// `left`/`top` are from the pen at the baseline (matches `ttf.RasterGlyph`).
+export struct GlyphSlot {
+    i32 x;
+    i32 y;
+    i32 w;
+    i32 h;
+    i32 left;
+    i32 top;
+    i32 advance;
+    // Colour emoji layers: drawn untinted; coverage glyphs take the text colour.
+    bool color;
+};
+
+// GRAY+ALPHA sheet: white RGB, coverage in A. Tint multiplies at the draw site.
+export struct FontAtlas {
+    Texture tex;
+    bool ready;
+    umap<int, GlyphSlot> slots;
+};
+
+// Glyph id for `cp` in `f`, or the first fallback face that has it.
+function _glyph_for(Face* f, Face[]* fallbacks, int cp, Face** src) -> int {
+    *src =@ f;
+    int g = face_glyph(f, cp);
+    if (g != 0) { return g; }
+    if (fallbacks ==@ null) { return g; }
+    for 0..len(*fallbacks) : i {
+        Face* fb = (*fallbacks).at(i);
+        if (!fb.ok) { continue; }
+        int fg = face_glyph(fb, cp);
+        if (fg != 0) {
+            *src =@ fb;
+            return fg;
+        }
+    }
+    return g;
+}
+
+// Shelf-pack `wanted` codepoints into one atlas. `shear` 0 = upright;
+// a small positive shear is italic (ui_gl's `_ITALIC_SHEAR`).
+export function font_build_atlas(int[] wanted, Face* face, Face[]* fallbacks,
+                                 i32 pixelSize, double shear) -> FontAtlas {
+    FontAtlas out;
+    if (!face.ok || pixelSize <= 0) { return out; }
+    int n = int(wanted.len());
+    if (n <= 0) { return out; }
+
+    const i32 PAD = 1;
+    RasterGlyph[] glyphs;
+    int[] codes;
+    i32 widest = 1;
+    for 0..n : i {
+        int cp = wanted[size_t(i)];
+        Face* src = null;
+        int g = _glyph_for(face, fallbacks, cp, &src);
+        RasterGlyph rg = RasterGlyph();
+        if (face_has_color(src)) { rg = face_raster_color(src, g, pixelSize, shear); }
+        if (!rg.ok) { rg = face_raster_sheared(src, g, pixelSize, shear); }
+        if (!rg.ok) { continue; }
+        glyphs.push(rg);
+        codes.push(cp);
+        if (rg.bmp.w + PAD * 2 > widest) { widest = rg.bmp.w + PAD * 2; }
+    }
+    if (glyphs.len() == 0) { return out; }
+
+    i32 sheetW = 512;
+    if (widest > sheetW) { sheetW = widest; }
+
+    i32 penX = PAD;
+    i32 penY = PAD;
+    i32 rowH = 0;
+    i32[] px;
+    i32[] py;
+    for 0..len(glyphs) : i {
+        i32 gw = glyphs[i].bmp.w;
+        i32 gh = glyphs[i].bmp.h;
+        if (penX + gw + PAD > sheetW) {
+            penX = PAD;
+            penY += rowH + PAD;
+            rowH = 0;
+        }
+        px.push(penX);
+        py.push(penY);
+        penX += gw + PAD;
+        if (gh > rowH) { rowH = gh; }
+    }
+    i32 sheetH = penY + rowH + PAD;
+    if (sheetH < 1) { return out; }
+
+    u8[] pixels;
+    resize(pixels, size_t(sheetW) * size_t(sheetH) * size_t(4));
+    for 0..len(glyphs) : i {
+        Bitmap* bm = &glyphs[i].bmp;
+        bool colored = glyphs[i].rgba.len() > 0;
+        for 0..bm.h : yy {
+            for 0..bm.w : xx {
+                i32 dx = px[i] + xx;
+                i32 dy = py[i] + yy;
+                if (dx < 0 || dy < 0 || dx >= sheetW || dy >= sheetH) { continue; }
+                size_t at = (size_t(dy) * size_t(sheetW) + dx) * size_t(4);
+                if (colored) {
+                    size_t from = (size_t(yy) * size_t(bm.w) + xx) * size_t(4);
+                    for 0..4 : ch { pixels[at + ch] = glyphs[i].rgba[from + ch]; }
+                    continue;
+                }
+                pixels[at] = 255;
+                pixels[at + size_t(1)] = 255;
+                pixels[at + size_t(2)] = 255;
+                pixels[at + size_t(3)] = bitmap_at(bm, xx, yy);
+            }
+        }
+        GlyphSlot s;
+        s.x = px[i];
+        s.y = py[i];
+        s.w = bm.w;
+        s.h = bm.h;
+        s.left = glyphs[i].left;
+        s.top = glyphs[i].top;
+        s.advance = glyphs[i].advance;
+        s.color = colored;
+        set(out.slots, codes[i], s);
+    }
+
+    out.tex = texture(begin(pixels), sheetW, sheetH, 4);
+    out.tex.filter(false);
+    out.ready = true;
+    return out;
+}
+
+export function font_build_atlas(int[] wanted, Face* face,
+                                 i32 pixelSize, double shear) -> FontAtlas {
+    return font_build_atlas(wanted, face, null, pixelSize, shear);
+}
+
+export function font_atlas_clear(FontAtlas* a) -> void {
+    if (!a.ready) { return; }
+    Texture empty;
+    a.tex = move(empty);
+    a.ready = false;
+    a.slots.clear();
+}
+
+// Seed list: printable ASCII (enough for score / PAUSE / HUD labels).
+export function font_seed_ascii(int[]* out) -> void {
+    for 32..127 : c { push(*out, int(c)); }
+}
+
+// ---------------------------------------------------------------------------
+// Game / HUD font: one face, one size, one atlas.
+// ---------------------------------------------------------------------------
+
+export struct Font {
+    Face face;
+    FontAtlas atlas;
+    int px;
+    bool ready;
+};
+
+export function Font() -> Font {
+    Font f;
+    f.px = 0;
+    f.ready = false;
+    return f;
+}
+
+export function font_open(string path, int pixelSize) -> Font {
+    Font f;
+    f.px = pixelSize;
+    f.face = face_load(path);
+    if (!f.face.ok || pixelSize < 6) { return f; }
+    int[] wanted;
+    font_seed_ascii(&wanted);
+    f.atlas = font_build_atlas(wanted, &f.face, pixelSize, 0.0);
+    f.ready = f.atlas.ready;
+    return f;
+}
+
+export function font_ascent(Font* f) -> float {
+    if (!f.ready) { return 0.0; }
+    // Approximate: most HUD digits sit in the em; use pixel size as line box.
+    return f.px;
+}
+
+export function font_line_height(Font* f) -> float {
+    if (!f.ready) { return 0.0; }
+    return face_line_height(&f.face, f.px);
+}
+
+function _advance_cp(Font* f, int cp) -> float {
+    if (!f.ready) { return 0.0; }
+    if (f.atlas.slots.contains(cp)) {
+        GlyphSlot s = get(f.atlas.slots, cp);
+        return s.advance;
+    }
+    int g = face_glyph(&f.face, cp);
+    return float(int(face_advance(&f.face, g))) *
+           float(face_scale(&f.face, f.px));
+}
+
+export function font_measure(Font* f, string text) -> float {
+    if (!f.ready) { return 0.0; }
+    float w = 0.0;
+    size_t pos = 0;
+    size_t n = len(text);
+    while (pos < n) {
+        DecodedChar c = decode_at(text, pos);
+        pos += c.len;
+        if (!c.valid || c.cp == u32(0)) { continue; }
+        if (c.cp < u32(32) || c.cp == u32(127)) { continue; }
+        w += _advance_cp(f, int(c.cp));
+    }
+    return w;
+}
+
+export function font_draw_glyph(Window* w, Font* f, int cp,
+                                float penX, float baseline, Color tint) -> void {
+    if (!f.ready || !f.atlas.ready) { return; }
+    if (cp < 32 || cp == 127) { return; }
+    if (!f.atlas.slots.contains(cp)) { return; }
+    GlyphSlot s = get(f.atlas.slots, cp);
+    if (s.w <= 0 || s.h <= 0) { return; }
+    // Slot rect is pixels; the kit samples in UV (same as ui_gl `_paint_glyph`).
+    Rect srcPx = Rect(double(s.x), double(s.y), double(s.w), double(s.h));
+    Rect dst = Rect(double(penX + float(s.left)),
+                    double(baseline + float(s.top)),
+                    double(s.w), double(s.h));
+    Color t = s.color ? Color(1.0, 1.0, 1.0, double(tint.a)) : tint;
+    draw(w, &f.atlas.tex, dst, uv(&f.atlas.tex, srcPx), t);
+}
+
+// `x,y` = baseline-left of the first glyph (y grows down, same as gl_kit).
+export function font_draw(Window* w, Font* f, string text,
+                          float x, float y, Color tint) -> void {
+    if (!f.ready) { return; }
+    float pen = x;
+    size_t pos = 0;
+    size_t n = len(text);
+    while (pos < n) {
+        DecodedChar c = decode_at(text, pos);
+        pos += c.len;
+        if (!c.valid || c.cp == u32(0)) { continue; }
+        int cp = int(c.cp);
+        if (cp < 32 || cp == 127) { continue; }
+        font_draw_glyph(w, f, cp, pen, y, tint);
+        pen += _advance_cp(f, cp);
+    }
+}

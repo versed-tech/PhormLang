@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project>
+  <!--
+    Stage vendored DLLs into the build output so a fresh clone or git worktree
+    can build and run tests without manual copying. Auto-imported by every
+    .vcxproj (via Microsoft.Cpp.targets).
+
+      FASMX64.DLL is build-time and optional: prephorm loads it (the encoder oracle)
+      during the post-build enc-table regen, so when it exists it is staged next to
+      prephorm.exe in $(OutDir) before that event runs. It is not in the repository:
+      a contributor who changes the encoder fetches it into deps\, or names it with
+      the FASM_DLL environment variable. Without it the committed enc_table.gen.cpp
+      is used and the regen does not run (prephorm.vcxproj).
+
+      pcre2-8 / sqlite3 / zlib1 / raylib are runtime: loaded via Phorm's
+      FFI-from-DLL (`#from "lib"`) at test/run time, so they must sit next to
+      conphorm.exe / phorm.exe in $(OutDir).
+
+    libffi (ffi-8.dll) is intentionally absent: extern/FFI calls marshal through
+    the self-emitted stub (JitCompiler::generateMarshalStub), not libffi.
+    raylib.dll lives with its module in scripts/modules and is staged from there.
+  -->
+  <PropertyGroup>
+    <FasmDll Condition="Exists('$(MSBuildThisFileDirectory)deps\FASMX64.DLL')">$(MSBuildThisFileDirectory)deps\FASMX64.DLL</FasmDll>
+    <FasmDll Condition="'$(FasmDll)' == '' And '$(FASM_DLL)' != '' And Exists('$(FASM_DLL)')">$(FASM_DLL)</FasmDll>
+  </PropertyGroup>
+  <ItemGroup>
+    <VendoredDll Include="$(MSBuildThisFileDirectory)deps\*.dll" Exclude="$(MSBuildThisFileDirectory)deps\FASMX64.DLL" />
+    <VendoredDll Include="$(FasmDll)" Condition="'$(FasmDll)' != ''" />
+    <VendoredDll Include="$(MSBuildThisFileDirectory)scripts\modules\raylib.dll" />
+  </ItemGroup>
+
+  <!--
+    An ASan configuration's executables load the toolset's ASan runtime at startup, and the
+    loader finds it only on PATH or beside the exe. The build used to work only where PATH held
+    the toolset's bin directory by accident: on the HP runner it did not, and stubphorm.exe (run
+    by the build itself to regenerate the context-switch blob) died at load with
+    STATUS_DLL_NOT_FOUND, so no Release+ASan gate could run there. Staged from the toolset this
+    build uses, so it always matches the compiler.
+  -->
+  <ItemGroup Condition="$(Configuration.Contains('ASan'))">
+    <VendoredDll Include="$(VCToolsInstallDir)bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll" />
+  </ItemGroup>
+
+  <!--
+    Release+Opt: Release plus whole-program optimization (/GL, LTCG at lib and link) and the
+    aggressive inliner (/Ob3). Every project's Release|x64 groups also match Release+Opt, so
+    this is the configuration's ONLY difference. Release keeps LTCG off: with /Z7 an
+    incremental LTCG link fails with LNK1103 (transphorm.vcxproj), so this one is built clean.
+  -->
+  <ItemDefinitionGroup Condition="'$(Configuration)' == 'Release+Opt'">
+    <ClCompile>
+      <WholeProgramOptimization>true</WholeProgramOptimization>
+      <AdditionalOptions>/Ob3 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Lib>
+      <LinkTimeCodeGeneration>true</LinkTimeCodeGeneration>
+    </Lib>
+    <Link>
+      <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <Target Name="StageVendoredDlls" BeforeTargets="Build">
+    <Copy SourceFiles="@(VendoredDll)"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true"
+          OverwriteReadOnlyFiles="true" />
+  </Target>
+</Project>

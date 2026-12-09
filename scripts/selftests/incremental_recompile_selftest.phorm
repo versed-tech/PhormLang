@@ -1,0 +1,74 @@
+// incremental_recompile_selftest.phorm -- an edit to one module that leaves its interface and
+// its backend facts as they were recompiles that module and nothing above it.
+//
+// A dependent records the backend facts (purity, termination) it consumed from each
+// dependency, and is stale when they change. A recompiling dependency's facts exist only once
+// its backend tail has run, so a dependent judged before then would see "none" against what
+// it recorded and recompile, and so would its own dependents: one edit, the whole tree above
+// it. Its freshness waits for those facts (ParallelCompiler::deferUntilFactsFinal). A chain
+// a <- b <- c <- main, compiled once; then a comment appended to a, and the second compile
+// must recompile a alone.
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_chain(string dir) -> void {
+    must(write_text(join(dir, "inc_a.phorm"),
+        "import std;\n"
+        "export function ia_len(string s) -> size_t { return len(s); }\n"
+        "export function ia_pure(int x) -> int { return x * 3 + 1; }\n"));
+    must(write_text(join(dir, "inc_b.phorm"),
+        "import std;\nimport inc_a;\n"
+        "export function ib_sum(string s) -> int { return int(ia_len(s)) + ia_pure(2); }\n"));
+    must(write_text(join(dir, "inc_c.phorm"),
+        "import std;\nimport inc_b;\n"
+        "export function ic_total(string s) -> int { return ib_sum(s) * 2; }\n"));
+    must(write_text(join(dir, "inc_main.phorm"),
+        "import std;\nimport inc_c;\n"
+        "function main() -> int { return ic_total(string(\"abcd\")) - 22; }\n"));
+}
+
+// The chain's modules a compile's `--flag recompile-reason` lines name, in order of appearance.
+function recompiled_of(string err) -> string {
+    string names;
+    size_t start = 0;
+    while (start < len(err)) {
+        size_t end = find(err, string("\n"), start);
+        if (end == NPOS) { end = len(err); }
+        string line = substr(err, start, end - start);
+        start = end + 1;
+        if (!starts_with(line, string("[recompile] inc_"))) { continue; }
+        size_t colon = find(line, string(":"), size_t(0));
+        if (colon == NPOS) { continue; }
+        if (len(names) > size_t(0)) { names += " "; }
+        names += substr(line, 12, colon - size_t(12));
+    }
+    return names;
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    string dir = scratch_dir("incremental_recompile");
+    write_chain(dir);
+    string program = join(dir, "inc_main.phorm");
+
+    PhormRun first = run_phorm([string("-O2"), program]);
+    fails += ok("the first compile runs, and main returns 0", first.ran && first.exitCode == 0);
+
+    must(write_text(join(dir, "inc_a.phorm"),
+        "import std;\n"
+        "export function ia_len(string s) -> size_t { return len(s); }\n"
+        "export function ia_pure(int x) -> int { return x * 3 + 1; }\n"
+        "// edited\n"));
+    PhormRun second = run_phorm([string("-O2"), string("--flag"), string("recompile-reason=1"), program]);
+    fails += ok("the second compile runs, and main returns 0", second.ran && second.exitCode == 0);
+    string names = recompiled_of(second.err);
+    fails += ok("the edited module is recompiled", contains(names, string("inc_a")));
+    fails += eq_s("and nothing above it", names, "inc_a");
+
+    must(remove_all(dir));
+    return fails;
+}

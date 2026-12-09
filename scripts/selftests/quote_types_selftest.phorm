@@ -1,0 +1,56 @@
+// quote_types_selftest.phorm -- a module's quote is checked with the types of the compile that
+// uses it. The store of quote bodies outlives every compile, and a body kept with the TypeInfo
+// pointers of the compile that registered it read another registry's types at each later use:
+// a cold build of the module (its first, from source) failed at the use site with
+// "Cannot cast '' to ''", and a redundant conversion inside the quote went unwarned or was
+// named with the wrong types. A primitive declaration and a cast, and the module's own struct.
+import string;
+import fs;
+import testkit;
+import test_env;
+
+const char* QUOTE_MODULE = "import string;
+export struct QPt { int x; int y; }
+#literal rq // lambda (char* body, char* suffix) -> Syntax {
+    return quote { int n = 4; i64 v = i64(n); v };
+}
+#literal rp // lambda (char* body, char* suffix) -> Syntax {
+    return quote { QPt p; p.x = 3; p.y = 4; p.x + p.y };
+}
+";
+
+// Line 4 holds the cast the warning is about, in the module.
+const char* USER = "import quote_types_mod;
+function main() -> int {
+    i64 r = rq/x/;
+    int s = rp/x/;
+    return r == 4 && s == 7 ? 0 : 1;
+}
+";
+
+function main() -> int {
+    expect_checks(6);
+    int fails = 0;
+    const string dir = scratch_dir("quote_types");
+    must(write_text(join(dir, "quote_types_mod.phorm"), QUOTE_MODULE));
+    const string upath = join(dir, "quote_types_user.phorm");
+    must(write_text(upath, USER));
+
+    // The module has no pmod yet: this run compiles it from source and registers its quotes.
+    const PhormRun cold = run_phorm(["-O2", upath]);
+    fails += ok(`a cold build of the module runs its quotes ({cold.exitCode}: {cold.err})`,
+                cold.ran && cold.exitCode == 0);
+    fails += ok("the quote's redundant cast is warned with its own types",
+                contains(cold.err, "'i64(...)' converts a 'int' to 'i64'"));
+    fails += ok("at the quote, in the module", contains(cold.err, "quote_types_mod.phorm:4:"));
+
+    // Now from the pmod the cold run wrote.
+    const PhormRun warm = run_phorm(["-O2", upath]);
+    fails += ok(`a warm build runs them too ({warm.exitCode}: {warm.err})`,
+                warm.ran && warm.exitCode == 0);
+    fails += ok("and warns the same cast", contains(warm.err, "'i64(...)' converts a 'int' to 'i64'"));
+    fails += ok("once", contains(warm.err, "1 warning generated."));
+
+    must(remove_all(dir));
+    return fails;
+}

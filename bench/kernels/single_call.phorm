@@ -1,0 +1,31 @@
+// single_call kernel — bench tool input (pure module, no imports).
+//
+// The single-leaf-call WRAPPER shape. Each `wrap_*` is a
+// function whose ONLY statement is a call to an auto-inlinable leaf. Without the
+// single-call bonus the wrapper stays a real CALL in the hot loop; clang/msvc
+// (and Phorm with `inline-single-call`) inline both wrapper and leaf, collapsing
+// the loop to straight-line arithmetic. `t` is a loop-carried chain so the loop
+// can't vectorize -- what remains is pure call/inline overhead, isolating the
+// single-call bonus against the reference compilers (complements inline_leaves,
+// whose bare leaves auto-inline).
+
+function leaf_a(int x) -> int { return x * 3 + 1; }
+function leaf_b(int x) -> int { return x ^ (x << 3); }
+function leaf_c(int x) -> int { return (x >> 1) + 7; }
+
+// single-leaf-call wrappers: each is exactly one call to an inline leaf.
+function wrap_a(int x) -> int { return leaf_a(x); }
+function wrap_b(int x) -> int { return leaf_b(x); }
+function wrap_c(int x) -> int { return leaf_c(x); }
+
+export function single_call(int iters) -> i64 {
+    int t = 1;
+    i64 acc = 0;
+    for 0..iters : i {
+        t = wrap_a(t);
+        t = wrap_b(t);
+        t = wrap_c(t);
+        acc += t;
+    }
+    return acc;
+}

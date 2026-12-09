@@ -1,0 +1,289 @@
+// ============================================================================
+// unicode_core.phorm -- codepoint sets, loose names, and lookups over given tables
+// ============================================================================
+//
+// What `unicode` and the table generator (tools/unicode_gen) both run: CodepointSet and
+// its algebra, UAX #44 loose name matching, and the set and value lookups, each taking
+// the tables it reads as an argument. The generator derives `unicode`'s fixed sets and
+// value indices with these from the tables it has just built, before any table module
+// exists; `unicode` answers queries with them over the tables it loads. One copy, so a
+// derived value and a query of it cannot disagree. Imports no table module.
+
+import std;
+import unicode_utf8;
+import unicode_ucd;
+
+// ----------------------------------------------------------------------------
+// Codepoint sets
+// ----------------------------------------------------------------------------
+
+// A set of codepoints as sorted, disjoint, non-adjacent ranges:
+// [ranges[2i], ranges[2i+1]] is the i-th range.
+export struct CodepointSet {
+    u32[] ranges;
+}
+
+export function CodepointSet(u32 lo, u32 hi) -> CodepointSet {
+    CodepointSet s;
+    if (lo <= hi) {
+        push(s.ranges, lo);
+        push(s.ranges, hi);
+    }
+    return s;
+}
+
+export function range_count(const CodepointSet s) -> size_t {
+    return len(s.ranges) / 2;
+}
+
+export function codepoint_count(const CodepointSet s) -> u64 {
+    u64 n = 0;
+    for 0..range_count(s) : i { n += s.ranges[2 * i + 1] - s.ranges[2 * i] + 1; }
+    return n;
+}
+
+export function contains(const CodepointSet s, u32 cp) -> bool {
+    size_t lo = 0;
+    size_t hi = range_count(s);
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (cp < s.ranges[2 * mid]) { hi = mid; }
+        else if (cp > s.ranges[2 * mid + 1]) { lo = mid + 1; }
+        else { return true; }
+    }
+    return false;
+}
+
+// Append [lo, hi] to a set being built in ascending order, merging with the last
+// range when they overlap or touch.
+export function append_ascending(CodepointSet* s, u32 lo, u32 hi) {
+    size_t n = len(s.ranges);
+    if (n > 0 && lo <= s.ranges[n - 1] + 1) {
+        if (hi > s.ranges[n - 1]) { s.ranges[n - 1] = hi; }
+        return;
+    }
+    push(s.ranges, lo);
+    push(s.ranges, hi);
+}
+
+export operator | (const CodepointSet a, const CodepointSet b) -> CodepointSet {
+    CodepointSet out;
+    size_t i = 0;
+    size_t j = 0;
+    size_t na = range_count(a);
+    size_t nb = range_count(b);
+    while (i < na || j < nb) {
+        bool take_a = j == nb || (i < na && a.ranges[2 * i] <= b.ranges[2 * j]);
+        if (take_a) {
+            append_ascending(&out, a.ranges[2 * i], a.ranges[2 * i + 1]);
+            ++i;
+        } else {
+            append_ascending(&out, b.ranges[2 * j], b.ranges[2 * j + 1]);
+            ++j;
+        }
+    }
+    return out;
+}
+
+export operator & (const CodepointSet a, const CodepointSet b) -> CodepointSet {
+    CodepointSet out;
+    size_t i = 0;
+    size_t j = 0;
+    while (i < range_count(a) && j < range_count(b)) {
+        u32 lo = a.ranges[2 * i] > b.ranges[2 * j] ? a.ranges[2 * i] : b.ranges[2 * j];
+        u32 ahi = a.ranges[2 * i + 1];
+        u32 bhi = b.ranges[2 * j + 1];
+        u32 hi = ahi < bhi ? ahi : bhi;
+        if (lo <= hi) { append_ascending(&out, lo, hi); }
+        if (ahi < bhi) { ++i; } else { ++j; }
+    }
+    return out;
+}
+
+// Every codepoint 0..U+10FFFF not in `a` (surrogates are codepoints too; a UTF-8
+// form of the set, utf8_sequences, never includes them).
+export function negate(const CodepointSet a) -> CodepointSet {
+    CodepointSet out;
+    u32 next = 0;
+    for 0..range_count(a) : i {
+        u32 lo = a.ranges[2 * i];
+        if (lo > next) { append_ascending(&out, next, lo - 1); }
+        next = a.ranges[2 * i + 1] + 1;
+    }
+    if (next <= MAX_SCALAR) { append_ascending(&out, next, MAX_SCALAR); }
+    return out;
+}
+
+export operator - (const CodepointSet a, const CodepointSet b) -> CodepointSet {
+    return a & negate(b);
+}
+
+export operator ^ (const CodepointSet a, const CodepointSet b) -> CodepointSet {
+    return (a | b) - (a & b);
+}
+
+export operator == (const CodepointSet a, const CodepointSet b) -> bool {
+    if (len(a.ranges) != len(b.ranges)) { return false; }
+    for 0..len(a.ranges) : i { if (a.ranges[i] != b.ranges[i]) { return false; } }
+    return true;
+}
+
+// A set the tables must have; a lookup of it failing is a broken table.
+export function known(Result<string, CodepointSet> r) -> CodepointSet {
+    if (r.tag == Result<string, CodepointSet>::error) { panic(r.error); }
+    return r.ok;
+}
+
+// ----------------------------------------------------------------------------
+// Loose name matching (UAX #44 LM3)
+// ----------------------------------------------------------------------------
+
+// `name` with case folded to lower and spaces, underscores and hyphens removed,
+// then a leading "is" dropped: the key two loosely-equal names share.
+export function loose_name_key(string_view name) -> string {
+    string k;
+    for 0..len(name) : i {
+        char c = name[i];
+        if (c == ' ' || c == '_' || c == '-') { continue; }
+        if (c >= 'A' && c <= 'Z') { c = char(c + 32); }
+        k << c;
+    }
+    if (len(k) > 2 && starts_with(k, "is")) { return substr(k, 2, len(k) - 2); }
+    return k;
+}
+
+// Index of the name list in `values` (each a value's names) that loosely matches
+// `name`, or none.
+export function match_value(const string[][]* values, string_view name) -> size_t? {
+    string key = loose_name_key(name);
+    for values : names, v {
+        for names : n { if (loose_name_key(n) == key) { return Optional<size_t>::value(v); } }
+    }
+    return Optional<size_t>::none();
+}
+
+// Edit distance (insertions, deletions, substitutions) between two loose keys.
+function _distance(string_view a, string_view b) -> size_t {
+    size_t[] prev;
+    size_t[] cur;
+    for 0..=len(b) : j {
+        push(prev, j);
+        push(cur, 0);
+    }
+    for 1..=len(a) : i {
+        cur[0] = i;
+        for 1..=len(b) : j {
+            size_t best = prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1);
+            if (prev[j] + 1 < best) { best = prev[j] + 1; }
+            if (cur[j - 1] + 1 < best) { best = cur[j - 1] + 1; }
+            cur[j] = best;
+        }
+        for 0..=len(b) : j { prev[j] = cur[j]; }
+    }
+    return prev[len(b)];
+}
+
+// The candidate name loosely closest to a name that matched nothing.
+export struct NearestName {
+    string key;    // the asked-for name's loose key
+    string name;   // the best candidate so far, as the UCD spells it
+    size_t dist;
+}
+
+export function NearestName(string_view asked) -> NearestName {
+    NearestName n;
+    n.key = loose_name_key(asked);
+    return n;
+}
+
+export function consider(NearestName* n, string_view candidate) {
+    size_t d = _distance(n.key, loose_name_key(candidate));
+    if (n.name.len() == 0 || d < n.dist) {
+        n.name = candidate;
+        n.dist = d;
+    }
+}
+
+export function consider_all(NearestName* n, const string[][]* values) {
+    for values : names { for names : c { consider(n, c); } }
+}
+
+// The error every lookup reports: "unknown <what> '<name>'", and the nearest name when
+// it is within a third of the name's length (at least one edit) of it.
+export function unknown_name(string_view what, string_view name, NearestName* n) -> string {
+    string m;
+    m << "unknown " << what << " '" << name << "'";
+    size_t limit = len(n.key) / 3 > 1 ? len(n.key) / 3 : 1;
+    if (n.name.len() > 0 && n.dist <= limit) { m << "; did you mean '" << n.name << "'?"; }
+    return m;
+}
+
+// match_value, or the lookup error naming the nearest value.
+export function value_of(const string[][]* values, string_view what, string_view name) -> Result<string, size_t> {
+    size_t? v = match_value(values, name);
+    if (v.tag == Optional<size_t>::none) {
+        NearestName n = name;
+        consider_all(&n, values);
+        return Result<string, size_t>::error(unknown_name(what, name, &n));
+    }
+    return Result<string, size_t>::ok(v.value);
+}
+
+// ----------------------------------------------------------------------------
+// Lookups over given tables
+// ----------------------------------------------------------------------------
+
+// Value v's codepoints in a RangeTable, as a set.
+export function value_set(const RangeTable* t, size_t v) -> CodepointSet {
+    CodepointSet s;
+    for t.starts[v]..t.starts[v + 1] : r {
+        push(s.ranges, t.pairs[2 * r]);
+        push(s.ranges, t.pairs[2 * r + 1]);
+    }
+    return s;
+}
+
+// The value index of a General_Category value name in `gc`, matched loosely.
+export function gc_value_in(const GcTables* gc, string_view name) -> Result<string, u8> {
+    return Result<string, u8>::ok(u8(value_of(&gc.values, "General_Category value", name)!));
+}
+
+// Every codepoint whose General_Category in `gc` is `name` -- a value ("Lu",
+// "Uppercase_Letter") or a grouping ("L", "Letter", "LC", ...) -- matched loosely.
+export function gc_set_in(const GcTables* gc, string_view name) -> Result<string, CodepointSet> {
+    size_t? v = match_value(&gc.values, name);
+    if (v.tag == Optional<size_t>::value) {
+        return Result<string, CodepointSet>::ok(value_set(&gc.ranges, v.value));
+    }
+    string key = loose_name_key(name);
+    for gc.groups : g {
+        bool named = false;
+        for g.names : n { if (loose_name_key(n) == key) { named = true; } }
+        if (!named) { continue; }
+        CodepointSet s;
+        for g.members : m { s = s | value_set(&gc.ranges, gc_value_in(gc, m)!); }
+        return Result<string, CodepointSet>::ok(s);
+    }
+    NearestName n = name;
+    consider_all(&n, &gc.values);
+    for gc.groups : g { for g.names : gn { consider(&n, gn); } }
+    return Result<string, CodepointSet>::error(unknown_name("General_Category value or grouping", name, &n));
+}
+
+// Every codepoint with the binary property `name` in `props`, matched loosely.
+export function binary_set_in(const BinaryTables* props, string_view name) -> Result<string, CodepointSet> {
+    size_t v = value_of(&props.names, "binary property", name)!;
+    return Result<string, CodepointSet>::ok(value_set(&props.ranges, v));
+}
+
+// ----------------------------------------------------------------------------
+// The derived sets: what tools/unicode_gen computes and unicode_derived_data holds
+// ----------------------------------------------------------------------------
+
+export struct DerivedSets {
+    CodepointSet word;             // \w per UTS #18 Annex C
+    CodepointSet space;            // \s: White_Space
+    CodepointSet cased;            // Cased (final sigma, D135)
+    CodepointSet case_ignorable;   // Case_Ignorable (final sigma, D136)
+    CodepointSet emoji;            // Emoji (titlecase's emoji presentation check)
+}

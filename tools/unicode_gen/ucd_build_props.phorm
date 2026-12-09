@@ -1,0 +1,40 @@
+// The binary properties of PropList.txt, DerivedCoreProperties.txt and
+// emoji/emoji-data.txt, with the names PropertyAliases.txt gives them. Run by
+// gen_unicode_tables.phorm; see unicode_ucd.
+
+import std;
+import unicode_ucd;
+
+// A property's names as PropertyAliases.txt lists them, short first.
+function _aliases(UcdLine[]* aliases, string_view prop) -> string[] {
+    for aliases : line {
+        for line.fields : n { if (n == prop) { return line.fields; } }
+    }
+    string m;
+    m << "unicode_props: PropertyAliases.txt does not name the property '" << prop << "'";
+    panic(m);
+    string[] none;
+    return none;
+}
+
+export function build_props() -> BinaryTables {
+    BinaryTables t;
+    UcdLine[] aliases = ucd_lines("PropertyAliases.txt");
+    char*[] files = ["PropList.txt", "DerivedCoreProperties.txt", "emoji/emoji-data.txt"];
+    u32[][] lists;
+    for files : file {
+        for ucd_rows(file) : row {
+            if (len(row.fields) != 1) { continue; }   // InCB; Consonant -- an enumerated property
+            size_t v = len(t.names);
+            for t.names : names, i { if (names[1] == row.fields[0]) { v = i; } }
+            if (v == len(t.names)) {
+                push(t.names, _aliases(&aliases, row.fields[0]));
+                resize(lists, len(t.names));
+            }
+            append_range(&lists[v], row.lo, row.hi);
+        }
+    }
+    t.ranges = pack_ranges(lists);
+    for files : file { verify_totals(file, &t.ranges, &t.names, 1); }
+    return t;
+}

@@ -1,0 +1,413 @@
+// frame_trace -- read and compare UI frame transcripts.
+//
+// A transcript is what `ui_gl` writes beside a screenshot when compiled with
+// `--define=UI_FRAME_TRACE=1`: one line per backend paint call, for exactly the
+// frame the screenshot captured. See "FRAME TRACE" in scripts/modules/ui_gl.phorm.
+//
+// WHY THIS TOOL EXISTS. A golden PNG that changed tells you a number of pixels
+// and nothing else. Decoding the PNG to recover the text the program held in a
+// string moments earlier is work to undo work, and it answers the wrong
+// question: "4407 pixels moved in a band 17 rows tall" is not a finding, while
+// "the status line reads win=yes where it read win=no" is -- it decides on its
+// own whether a change was a regression or a different true state.
+//
+//   --render <trace>          put the frame's text back together, row by row
+//   --diff <old> <new>        report every differing paint call, and the text
+//                             of the rows the differences fall on
+//
+// `--diff` is the one to reach for when a golden fails. It reports the paint
+// calls that changed, in order, with the rendered text of the affected rows
+// underneath -- which is the sentence a person needed and the pixel count was
+// standing in for.
+import std;
+import args;
+import textdiff;   // the LCS line alignment `--diff` runs on
+
+// ---------------------------------------------------------------------------
+// One paint call, as parsed back out of a transcript line.
+//
+// The fields are the ones every line carries plus the two only a glyph does. A
+// line that is not a glyph keeps `ch` empty and `penX`/`baseline` at the
+// sentinel, which is what `is_glyph` tests -- there is no separate kind enum
+// because the transcript's own first field already is one.
+struct PaintCall {
+    string kind;        // rect / round / outline / glyph / chrome / quad / clear / view / fx
+    string what;        // the part of the UI that asked -- or, for a glyph, the character
+    string ch;          // the glyph's character, quoted as the transcript quotes it
+    i32 penX;           // pen x along the baseline; NO_PEN when not a glyph
+    i32 baseline;       // the row's baseline; NO_PEN when not a glyph
+    string raw;         // the whole line, so a diff reports what was actually written
+};
+
+const i32 NO_PEN = -2147483647;
+
+function PaintCall() -> PaintCall {
+    PaintCall p;
+    p.penX = NO_PEN;
+    p.baseline = NO_PEN;
+    return p;
+}
+
+function is_glyph(PaintCall* p) -> bool {
+    return p.baseline != NO_PEN;
+}
+
+// ---------------------------------------------------------------------------
+// PLAIN FIELD SPLITTING, no regex. The transcript is space-separated by
+// construction -- this tool and the writer are the same design -- and reaching
+// for `re` here would add a pcre2-8.dll runtime dependency to a dev script for
+// a grammar that does not need one. See the style guide, "Dev tools go in
+// Phorm".
+function fields(string_view line) -> string_view[] {
+    string_view[] out;
+    string_view[] parts = split(line, ' ');
+    for parts : p {
+        if (len(p) > 0) { push(out, p); }
+    }
+    return out;
+}
+
+// `pen=<x>,<y>` -- the last field on a glyph line. Parsed by position from the
+// END rather than by index from the start, because the middle of a line varies:
+// a rounded rect carries `rad=`, an outline carries `rad=` and `th=`.
+function parse_pen(PaintCall* p, string_view f) -> bool {
+    if (!starts_with(f, "pen=")) { return false; }
+    string_view body = substr(f, 4);
+    size_t comma = find(body, ',');
+    if (comma == NPOS) { return false; }
+    int px = 0;
+    int py = 0;
+    if (!parse_int(to_string(substr(body, 0, comma)), &px)) { return false; }
+    if (!parse_int(to_string(substr(body, comma + 1)), &py)) { return false; }
+    p.penX = px;
+    p.baseline = py;
+    return true;
+}
+
+function parse_line(string_view line) -> PaintCall {
+    PaintCall p = PaintCall();
+    p.raw = to_string(line);
+    string_view[] f = fields(line);
+    if (len(f) == 0) { return p; }
+    p.kind = to_string(f[0]);
+    if (len(f) > 1) { p.what = to_string(f[1]); }
+    for f : fld { if (parse_pen(&p, fld)) { p.ch = p.what; } }
+    return p;
+}
+
+function parse_trace(string path) -> PaintCall[] {
+    PaintCall[] out;
+    FsResult<string> body = read_text(path);
+    if (body.tag == FsResult<string>::error) {
+        string msg;
+        msg << "cannot read " << path << ": " << body.error;
+        print(msg);
+        return out;
+    }
+    string text = body.ok;
+    string_view[] lines = split(text, 10);
+    for lines : ln {
+        // A trailing newline yields a final empty field; a transcript has no
+        // blank lines of its own, so dropping empties here cannot lose one.
+        if (len(ln) == 0) { continue; }
+        push(out, parse_line(ln));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// One row of text, recovered from the glyphs that sat on one baseline.
+struct TextRow {
+    i32 baseline;
+    string text;
+    // The pen x of the leftmost glyph, so a row can be reported in the frame's
+    // own coordinates rather than just as "the third row down".
+    i32 left;
+};
+
+// Glyphs sharing a baseline, left to right, with a SPACE wherever the pen
+// jumped further than one advance.
+//
+// The gap is measured against the SMALLEST advance seen on the row rather than
+// an assumed cell width: the cell path is monospace but the proportional path is
+// not, and a fixed guess would either fuse words on one or scatter spaces
+// through the other. A blank cell draws no glyph at all -- `_draw_cells` skips
+// space -- so without this every row would read as one unspaced word, which is
+// exactly what makes a status line unreadable.
+function rows_of(PaintCall[] calls) -> TextRow[] {
+    TextRow[] out;
+
+    // Distinct baselines, in the order the frame painted them. Not sorted: the
+    // paint order is itself information (which widget drew first), and a reader
+    // comparing two transcripts wants the same order the diff reports.
+    i32[] lines;
+    for calls : c {
+        if (!is_glyph(&c)) { continue; }
+        bool seen = false;
+        for lines : b { if (b == c.baseline) { seen = true; } }
+        if (!seen) { push(lines, c.baseline); }
+    }
+
+    for lines : b {
+        // Every glyph on this baseline, then ordered by pen. Two passes rather
+        // than one sort of everything: the rows are few and this keeps the pen
+        // order independent of the paint order within a row.
+        i32[] pens;
+        string[] chars;
+        for calls : c {
+            if (!is_glyph(&c) || c.baseline != b) { continue; }
+            push(pens, c.penX);
+            push(chars, c.ch);
+        }
+        // Smallest positive advance on the row -- the yardstick for "is this a
+        // gap or the next glyph".
+        i32 step = 0;
+        for 0..len(pens) : i {
+            for 0..len(pens) : j {
+                i32 d = pens[j] - pens[i];
+                if (d > 0 && (step == 0 || d < step)) { step = d; }
+            }
+        }
+        if (step < 1) { step = 1; }
+
+        // Selection sort by pen: the row is short and this needs no comparator
+        // plumbing, which `sort` over two parallel arrays would.
+        for 0..len(pens) : i {
+            size_t best = i;
+            for i..len(pens) : j { if (pens[j] < pens[best]) { best = j; } }
+            if (best != i) {
+                i32 tp = pens[i]; pens[i] = pens[best]; pens[best] = tp;
+                string tc = chars[i]; chars[i] = chars[best]; chars[best] = tc;
+            }
+        }
+
+        TextRow row;
+        row.baseline = b;
+        row.left = len(pens) > 0 ? pens[0] : 0;
+        i32 expect = row.left;
+        for 0..len(pens) : i {
+            // Blanks for the distance skipped, so columns line up between two
+            // renderings of the same frame and a shifted line reads as shifted.
+            while (pens[i] - expect >= step) {
+                row.text << " ";
+                expect += step;
+            }
+            row.text << unquote(chars[i]);
+            expect = pens[i] + step;
+        }
+        push(out, row);
+    }
+    return out;
+}
+
+// The transcript quotes a printable character as `'c'` and spells a control code
+// `u+<n>`. Undo the quoting for display: a rendered row is meant to be read, and
+// the quotes would be two characters of noise per glyph.
+//
+// BY THE OUTER QUOTES, not by length. The quoted character is UTF-8 and may be
+// several bytes -- a box-drawing glyph is three -- so a length test would leave
+// every non-ASCII character quoted, which is most of a table border.
+function unquote(string q) -> string {
+    size_t n = len(q);
+    if (n >= 2 && charAt(q, 0) == '\'' && charAt(q, n - 1) == '\'') {
+        return substr(q, 1, n - 2);
+    }
+    return q;
+}
+
+// ---------------------------------------------------------------------------
+function render(string path) -> int {
+    PaintCall[] calls = parse_trace(path);
+    if (len(calls) == 0) { return 1; }
+
+    TextRow[] rows = rows_of(calls);
+    string head;
+    head << path << ": " << len(calls) << " paint calls, " << len(rows) << " text rows";
+    print(head);
+
+    // Counts by primitive, so the shape of the frame is visible before its text:
+    // "nine chrome boxes and 1931 glyphs" is the frame's structure.
+    string[] kinds;
+    i32[] counts;
+    for calls : c {
+        size_t at = len(kinds);
+        for 0..len(kinds) : i { if (kinds[i] == c.kind) { at = i; } }
+        if (at == len(kinds)) { push(kinds, c.kind); push(counts, 0); }
+        counts[at] += 1;
+    }
+    for 0..len(kinds) : i {
+        string ln;
+        ln << "  " << counts[i] << "  " << kinds[i];
+        print(ln);
+    }
+
+    print(string(""));
+    for rows : r {
+        string ln;
+        ln << "  y=" << int(r.baseline) << " x=" << int(r.left) << " |" << r.text << "|";
+        print(ln);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The differing paint calls, and the text of the rows they fall on.
+//
+// A POSITIONAL compare, not a set compare. Paint order decides what covers what,
+// so two frames that issued the same calls in a different order are not the same
+// frame -- and the first index at which they diverge is the most useful single
+// fact about the difference.
+// Record a glyph call's baseline once, so the rendered text below is the rows that
+// actually changed. Both sides feed it: a glyph that MOVED between rows changed two
+// of them, and reporting only one would hide half of it.
+function note_row(PaintCall* p, i32[]* hitRows) -> void {
+    if (!is_glyph(p)) { return; }
+    for hitRows : r { if (r == p.baseline) { return; } }
+    push(hitRows, p.baseline);
+}
+
+function diff(string oldPath, string newPath) -> int {
+    PaintCall[] a = parse_trace(oldPath);
+    PaintCall[] b = parse_trace(newPath);
+    if (len(a) == 0 || len(b) == 0) { return 1; }
+
+    string head;
+    head << oldPath << ": " << len(a) << " calls" << "\n"
+         << newPath << ": " << len(b) << " calls";
+    print(head);
+
+    // ALIGNED, NOT POSITIONAL, and the difference is not cosmetic. Comparing #i to
+    // #i means one inserted or deleted call shifts every later line against its
+    // neighbour: a status bar losing ONE character (`win=yes` -> `win=no`) reported
+    // 57 differing calls, and the count read as a magnitude it never was.
+    //
+    // `textdiff` already owns this -- a real LCS line diff whose own header names
+    // golden-file comparison as an intended use -- so the alignment is BORROWED and
+    // only the paint-call reporting below is this tool's. A second alignment
+    // implementation here would be the same algorithm twice, free to disagree.
+    string_view[] la;
+    for 0..len(a) : i { push(la, string_view(a[i].raw)); }
+    string_view[] lb;
+    for 0..len(b) : i { push(lb, string_view(b[i].raw)); }
+    DiffOp[] ops = diff_lines(la, lb);
+
+    int removed = 0;
+    int added = 0;
+    diff_counts(ops, &removed, &added);
+
+    i32[] hitRows;
+    size_t ia = 0;
+    size_t ib = 0;
+    size_t shown = 0;
+    for 0..len(ops) : k {
+        if (ops[k].kind == DiffKind::Equal) { ++ia; ++ib; continue; }
+        if (ops[k].kind == DiffKind::Remove) {
+            if (shown < 40) {
+                string ln;
+                ln << "  - #" << int(ia) << " " << a[ia].raw;
+                print(ln);
+                ++shown;
+            }
+            note_row(&a[ia], &hitRows);
+            ++ia;
+            continue;
+        }
+        if (shown < 40) {
+            string ln;
+            ln << "  + #" << int(ib) << " " << b[ib].raw;
+            print(ln);
+            ++shown;
+        }
+        note_row(&b[ib], &hitRows);
+        ++ib;
+    }
+    int changed = removed + added;
+    if (changed > 40) {
+        string more;
+        more << "  ... " << (changed - 40) << " further differing calls not listed";
+        print(more);
+    }
+
+    // REMOVED AND ADDED SEPARATELY, because with an aligned diff they mean
+    // different things: a pair is a call whose text changed, a lone `+` is a call
+    // the new frame makes and the old one did not, and a lone `-` is one it stopped
+    // making.
+    string verdict;
+    verdict << "\n" << removed << " removed, " << added << " added (of "
+            << int(len(a)) << " and " << int(len(b)) << " calls)";
+    print(verdict);
+    if (removed == 0 && added == 0) {
+        print(string("IDENTICAL -- these two frames cannot differ by a pixel."));
+        return 0;
+    }
+
+    // The text of the affected rows, both sides. This is the payoff: a changed
+    // status line reads out as a sentence instead of as a pixel count.
+    if (len(hitRows) > 0) {
+        print(string("\naffected text rows:"));
+        TextRow[] ra = rows_of(a);
+        TextRow[] rb = rows_of(b);
+        for hitRows : y {
+            print(row_line("  - ", &ra, y));
+            print(row_line("  + ", &rb, y));
+        }
+    }
+    return 2;
+}
+
+// One side's row at a baseline, or a marker saying that side has no such row --
+// which is itself a finding, since it means the text moved rows rather than
+// changing.
+function row_line(string prefix, TextRow[]* rows, i32 baseline) -> string {
+    string out;
+    out << prefix << "y=" << int(baseline) << " ";
+    for rows : r {
+        if (r.baseline != baseline) { continue; }
+        out << "x=" << int(r.left) << " |" << r.text << "|";
+        return out;
+    }
+    out << "(no glyphs on this baseline)";
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("render", 'r', "render a transcript's text, row by row"));
+    push(specs, str_opt("diff", 'd', "compare two transcripts: --diff OLD NEW"));
+    push(specs, flag("help", 'h', "this message"));
+
+    string_view[] av = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args(av, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("frame_trace", specs));
+        return 2;
+    }
+    ArgResult r = parsed.ok;
+
+    if (get_flag(&r, "help")) {
+        print(format_help("frame_trace", specs));
+        return 0;
+    }
+
+    Optional<string_view> rend = get_str(&r, "render");
+    if (rend.tag == Optional<string_view>::value) {
+        return render(to_string(rend.value));
+    }
+
+    Optional<string_view> dold = get_str(&r, "diff");
+    if (dold.tag == Optional<string_view>::value) {
+        // The SECOND path is positional: `--diff` takes one value like every
+        // other option, and the alternative -- two separate named options -- puts
+        // the reader at risk of passing them in the wrong order without noticing.
+        if (len(r.positional) < 1) {
+            print(string("--diff needs two transcripts: --diff OLD NEW"));
+            return 2;
+        }
+        return diff(to_string(dold.value), to_string(r.positional[0]));
+    }
+
+    print(format_help("frame_trace", specs));
+    return 2;
+}

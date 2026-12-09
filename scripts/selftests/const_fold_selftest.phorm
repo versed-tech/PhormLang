@@ -1,0 +1,45 @@
+// Compile-time integer folding computes what the program computes (const_fold.h).
+// Each const global below is folded at compile time and compared with the same
+// expression evaluated at run time; the #if and buffer-size rows go through the
+// comptime evaluator, which shares the same folder. A folder that does `>>` of a
+// negative const as a LOGICAL shift, or ignores casts, bakes SHR_NEG as
+// 9223372036854775804 and CAST_ADD as 301.
+import testkit;
+
+const i64 SHR_NEG   = -8 >> 1;
+const u64 SHR_UNS   = u64(0) - u64(16) >> 2;
+const int CAST_ADD  = u8(300) + 1;
+const i64 CAST_SEXT = i64(i8(200));
+const u64 UDIV      = (u64(0) - u64(1)) / u64(3);
+const int UCMP      = (u64(0) - u64(1)) > u64(5) ? 1 : 0;
+const int MOD_NEG   = -7 % 3;
+const int BITS      = (0x0F0 & 0x3C) | (1 << 4) ^ 0x2;
+const int NOT_BITS  = ~5;
+
+#if ((10 % 4) == 2 && (1 << 3) == 8 && ~0 == -1 && (6 & 3) == 2 && (4 | 1) == 5 && u8(260) == 4)
+const int IF_TAKEN = 1;
+#else
+const int IF_TAKEN = 0;
+#endif
+
+function main() -> int {
+    int fails = 0;
+    i64 m8 = -8;
+    u64 z = 0;
+    int big = 300;
+    int v200 = 200;
+    int m7 = -7;
+    fails += eq_i("const -8 >> 1 is an arithmetic shift", int(SHR_NEG), int(m8 >> 1));
+    fails += ok("const u64 >> is a logical shift", SHR_UNS == (z - u64(16)) >> 2);
+    fails += eq_i("const u8(300) + 1 truncates at the cast", CAST_ADD, u8(big) + 1);
+    fails += eq_i("const i8(200) sign-extends", int(CAST_SEXT), int(i64(i8(v200))));
+    fails += ok("const u64 division is unsigned", UDIV == (z - u64(1)) / u64(3));
+    fails += eq_i("const u64 comparison is unsigned", UCMP, 1);
+    fails += eq_i("const -7 % 3 truncates toward zero", MOD_NEG, m7 % 3);
+    fails += eq_i("const bitwise and shift", BITS, (0x0F0 & 0x3C) | (1 << 4) ^ 0x2);
+    fails += eq_i("const ~5", NOT_BITS, ~5);
+    fails += eq_i("#if folds %, <<, ~, &, | and a narrowing cast", IF_TAKEN, 1);
+    u8<(1 << 3) % 5> buf;
+    fails += eq_z("a buffer size folds << and %", len(buf), 3);
+    return fails;
+}

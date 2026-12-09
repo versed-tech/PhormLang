@@ -1,0 +1,6 @@
+// Spec-store coverage fixture: a dependent of ss_mprod whose #run needs mg_even<int> now, so it
+// serves the entry ss_mprod's flood keyed -- possibly before that component's other job ran.
+import ss_mgen;
+import ss_mprod;
+export const int MC_EVEN = #run { return mg_even<int>(10) ? 1 : 0; };
+export function mcons_total() -> int { return MC_EVEN + (mprod_even(3) ? 0 : 2); }

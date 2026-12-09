@@ -1,0 +1,263 @@
+// ring_array.phorm -- a FIFO queue over one contiguous power-of-two block.
+//
+// The FIFO cases `deque` does not serve, and the compiler has several:
+// `block_layout`'s work and seed lists, `work_stealing_pool`'s `hpQueue_`, the
+// actor mailbox, the per-worker run queues. What those want is a cheap queue,
+// not stable element addresses.
+//
+// IT GIVES NO REFERENCE STABILITY. Any growth relocates every element, so a
+// `T*` taken beforehand dangles. A type that promised stability while being
+// ring-backed would hand out exactly such pointers, which is why this and
+// `deque` are two types rather than one. Rust's `VecDeque` IS a ring and
+// offers no stability either.
+//
+// NAMED `ring_array`, NOT `ring`. Every lowercase type in `std` claims that word
+// in every program that imports it -- the parser tracks no variable scopes, so a
+// variable named after a type turns `name < x` into a type-argument list. `ring` is
+// a short common noun, so it carries the `_array` suffix
+// the rest of the family uses; the suffix is also accurate here, since this IS
+// one contiguous array.
+//
+//   need stable element addresses?  -> deque<T> (both ends) or stable_array<T,N>
+//   need a cheap FIFO?              -> ring_array<T>
+//   need contiguity and an index?   -> Array<T> or small_array<T,N>
+import array;
+import memory;
+import span;
+
+// Growth doubles from a floor of 8, mirroring Odin's
+// `max(min_capacity, 8, len*2)`.
+export const size_t RING_ARRAY_MIN_CAP = 8;
+
+export struct<T> ring_array {
+    using element_type = T;
+    // Storage, whose LENGTH is the ring's CAPACITY -- every slot exists, and the
+    // unused ones hold all-zero bytes. That is what lets this type have no
+    // destructor at all: `buf` is an ordinary managed field, so the compiler's
+    // own field cleanup destroys all `cap` slots and frees the block. Live
+    // elements are destroyed exactly once; a vacated slot is zeroed on the way
+    // out, so cleaning it is a null-drop, which the language guarantees is free.
+    //
+    // Capacity is always 0 or a POWER OF TWO, so the index
+    // wrap is `& (cap - 1)`.
+    Array<T> buf;
+    size_t head;    // slot holding element 0
+    size_t count;
+};
+
+export function<T> ring_array() -> ring_array<T> {
+    ring_array<T> r;   // zero-init: no block, head 0, empty
+    return r;
+}
+
+// --- size ---
+
+export function<T> len(const ring_array<T>* r) -> size_t {
+    return r.count;
+}
+
+export function<T> empty(const ring_array<T>* r) -> bool {
+    return r.count == 0;
+}
+
+// Kept as `len(buf)` rather than a `cap` field on purpose -- duplicated state is
+// state that can drift, and the two would have to agree after every growth.
+export function<T> capacity(const ring_array<T>* r) -> size_t {
+    return len(r.buf);
+}
+
+// --- growth ---
+
+// Rebuild the storage at `new_cap` with element 0 back at slot 0. Both growth
+// and `make_contiguous` route through here, so "unwrap the ring into linear
+// order" has ONE implementation.
+export function<T> _ring_array_relinearize(ring_array<T>* r, size_t new_cap) -> void {
+    // A PINNED element cannot live here: this MOVES every element to a new
+    // address without calling anything. It is the concrete difference from
+    // `deque`, which accepts `atomic<T>` and `Mutex` precisely because its
+    // elements never move.
+    #assert(is_relocatable<T>(),
+            "ring_array element type is PINNED (or contains a pinned value): growth relocates it");
+
+    Array<T> nb;
+    reserve(nb, new_cap);
+    _set_size(nb, new_cap);   // every slot exists and is zero-filled by _grow
+
+    size_t cap = len(r.buf);
+    if (r.count > 0) {
+        // The live elements are one or two runs: [head, cap) then [0, rest).
+        size_t first = r.count;
+        if (cap - r.head < first) { first = cap - r.head; }
+        memcpy(begin(nb), begin(r.buf) +@ r.head, first * sizeof<T>());
+        if (first < r.count) {
+            memcpy(begin(nb) +@ first, begin(r.buf), (r.count - first) * sizeof<T>());
+        }
+        // The old slots now hold stale COPIES of elements the new block owns.
+        // Zero them so the old array's cleanup is a null-drop rather than a
+        // second destruction -- the same rule every container here follows for a
+        // vacated slot.
+        memset(begin(r.buf), 0, cap * sizeof<T>());
+    }
+
+    // `nb` leaves holding the OLD block, all-zero, and frees it at scope end.
+    swap(r.buf, nb);
+    r.head = 0;
+}
+
+export function<T> reserve(ring_array<T>* r, size_t want) -> void {
+    size_t cap = len(r.buf);
+    if (want <= cap) { return; }
+    // Doubling from a power of two stays a power of two, which is what keeps the
+    // wrap a mask rather than a modulo.
+    size_t nc = cap * 2;
+    if (nc < RING_ARRAY_MIN_CAP) { nc = RING_ARRAY_MIN_CAP; }
+    while (nc < want) { nc *= 2; }
+    _ring_array_relinearize(r, nc);
+}
+
+// --- element access ---
+//
+// Index 0 is the FRONT. The slot is `(head + i) & (cap - 1)`: a power-of-two
+// capacity indexed by mask (Odin's `queue` uses `% len(data)` with plain
+// doubling, and Rust's `VecDeque` has no power-of-two requirement). The mask costs up to 2x
+// capacity slack and buys an `and` instead of a `div` on the hottest path of the
+// actor mailbox, which is where this type is expected to live.
+
+export function<T> at(ring_array<T>* r, size_t i) -> T* {
+    // ALWAYS checked, matching `array`'s and `deque`'s `at`.
+    if (i >= r.count) { panic("ring_array at: index out of range"); }
+    return begin(r.buf) +@ ((r.head + i) & (len(r.buf) - 1));
+}
+
+export operator<T> [] (ring_array<T>* r, size_t i) -> T* {
+    return begin(r.buf) +@ ((r.head + i) & (len(r.buf) - 1));
+}
+
+export function<T> front(ring_array<T>* r) -> T* {
+    return at(r, 0);
+}
+
+export function<T> back(ring_array<T>* r) -> T* {
+    return at(r, r.count - 1);
+}
+
+// --- const readers ---
+//
+// The C++ shape: a const receiver yields a const pointer. Only the readers that
+// hand back a pointer INTO the ring need the pair; `len` / `empty` / `capacity`
+// return values and take a const receiver in their single definition, since
+// adding const to an argument is implicit.
+
+export function<T> at(const ring_array<T>* r, size_t i) -> const T* {
+    if (i >= r.count) { panic("ring_array at: index out of range"); }
+    return begin(r.buf) +@ ((r.head + i) & (len(r.buf) - 1));
+}
+
+export operator<T> [] (const ring_array<T>* r, size_t i) -> const T* {
+    return begin(r.buf) +@ ((r.head + i) & (len(r.buf) - 1));
+}
+
+export function<T> front(const ring_array<T>* r) -> const T* {
+    return at(r, 0);
+}
+
+export function<T> back(const ring_array<T>* r) -> const T* {
+    return at(r, r.count - 1);
+}
+
+// --- insertion ---
+//
+// The `-> T*` forms return zeroed storage to construct into, matching
+// `deque`'s `push_back`/`push_front` and `array`'s `push_empty`.
+
+export function<T> push_back(ring_array<T>* r) -> T* {
+    reserve(r, r.count + 1);
+    size_t slot = (r.head + r.count) & (len(r.buf) - 1);
+    ++r.count;
+    return begin(r.buf) +@ slot;
+}
+
+export function<T> push_front(ring_array<T>* r) -> T* {
+    reserve(r, r.count + 1);
+    size_t cap = len(r.buf);
+    // `+ cap - 1` rather than `- 1`: head is size_t, so decrementing from 0
+    // underflows to SIZE_MAX instead of going negative, and the mask would then
+    // hand back the wrong slot rather than failing.
+    r.head = (r.head + cap - 1) & (cap - 1);
+    ++r.count;
+    return begin(r.buf) +@ r.head;
+}
+
+export function<T> push_back(ring_array<T>* r, const T val) -> T* {
+    T* slot = push_back(r);
+    store_at(slot, val);
+    return slot;
+}
+
+export function<T> push_front(ring_array<T>* r, const T val) -> T* {
+    T* slot = push_front(r);
+    store_at(slot, val);
+    return slot;
+}
+
+// --- removal ---
+//
+// Destroy AND zero: the slot stays part of the storage array, so the compiler's
+// field cleanup will visit it again at scope end. Zeroed, that visit is a
+// null-drop; left stale, it is a second destruction of an element this ring no
+// longer owns.
+
+export function<T> pop_front(ring_array<T>* r) -> void {
+    if (r.count == 0) { return; }
+    size_t cap = len(r.buf);
+    destroy_and_clear_range(begin(r.buf) +@ r.head, 1);
+    r.head = (r.head + 1) & (cap - 1);
+    --r.count;
+}
+
+export function<T> pop_back(ring_array<T>* r) -> void {
+    if (r.count == 0) { return; }
+    size_t cap = len(r.buf);
+    size_t slot = (r.head + r.count - 1) & (cap - 1);
+    destroy_and_clear_range(begin(r.buf) +@ slot, 1);
+    --r.count;
+}
+
+// Empties the ring but keeps the block, matching `array`'s and `deque`'s
+// `clear`. Resets `head` because an empty ring has no reason to start anywhere
+// but 0, and doing so keeps the next fill contiguous for free.
+export function<T> clear(ring_array<T>* r) -> void {
+    size_t cap = len(r.buf);
+    if (cap > 0 && r.count > 0) {
+        size_t first = r.count;
+        if (cap - r.head < first) { first = cap - r.head; }
+        destroy_and_clear_range(begin(r.buf) +@ r.head, first);
+        if (first < r.count) {
+            destroy_and_clear_range(begin(r.buf), r.count - first);
+        }
+    }
+    r.head = 0;
+    r.count = 0;
+}
+
+// --- contiguity escape hatch ---
+
+// Rotate the contents so element 0 sits at slot 0, and return a flat view of
+// them (Rust's `make_contiguous`). For handing the queue to
+// anything that wants one run of memory.
+//
+// The returned span is invalidated by any later growth, exactly as a `T*` into
+// an `Array<T>` is -- this type trades reference stability away, and the view is
+// no exception.
+//
+// COST: this rotates by rebuilding, so a wrapped ring pays one allocation.
+// Rust's does it in place. One shared path, rather than an in-place rotate plus
+// a memmove fast path, keeps the "zero the vacated slots" rule in one place, and
+// nothing has measured this as hot. Revisit with
+// a benchmark, not on principle.
+export function<T> make_contiguous(ring_array<T>* r) -> span<T> {
+    if (r.head != 0) {
+        _ring_array_relinearize(r, len(r.buf));
+    }
+    return span(begin(r.buf), r.count);
+}

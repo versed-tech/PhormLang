@@ -1,0 +1,326 @@
+// literal_context_selftest.phorm -- a value built only from literals takes its type from where it
+// is used, in every shape and every place. `0.0` beside a float is a float, so `c ? 0.0 : 1.0`
+// and `(2.0 + 1.0)` must be too, and the same in a declaration, a return, an argument, a store
+// through a pointer and the rest. The rule was implemented place by place and shape by shape,
+// and each gap found was fixed alone (seven fixes in a week); this is the whole matrix.
+//
+//   shapes    a literal, signed, a sum, a ternary, a ternary with a sum in an arm, a ternary
+//             inside a sum, a negated sum, nested; integer literals for every target, float
+//             literals for the floating ones, negative values for the signed ones
+//   contexts  CONTEXTS, fifteen places a value is used
+//   targets   float, double, int, u32, i64, u8
+//
+// Each context is one child program holding a function per case. A case that does not compile
+// is an error at its own lines, so the program is compiled, the failing cases dropped and
+// compiled again until it is clean (an error must not hide another); the survivors run, each
+// checking its value against a plain literal of its type. A failure prints the case and the
+// compiler's first word on it.
+//
+// ONE CONFIG: every check is a child compile at -O2 (as borrow_check_selftest).
+// selftest-configs: jit-O2
+import array;
+import string;
+import fs;
+import os;
+import testkit;
+import test_env;
+
+// ---- the matrix ---------------------------------------------------------------------------
+
+struct Target {
+    string name;
+    string zero;       // its own zero, as a literal
+    bool floating;
+    bool sign;
+};
+
+function Target(char* name, char* zero, bool floating, bool sign) -> Target {
+    Target t;
+    t.name = name;
+    t.zero = zero;
+    t.floating = floating;
+    t.sign = sign;
+    return t;
+}
+
+function targets() -> Target[] {
+    Target[] ts;
+    ts.push(Target("float", "0.0", true, true));
+    ts.push(Target("double", "0.0", true, true));
+    ts.push(Target("int", "0", false, true));
+    ts.push(Target("u32", "0", false, false));
+    ts.push(Target("i64", "0", false, true));
+    ts.push(Target("u8", "0", false, false));
+    return ts;
+}
+
+// An expression built from literals, `c` a local bool that is true, and what it evaluates to.
+struct Shape {
+    string text;
+    string value;
+    bool floating;     // float literals: floating targets only
+    bool negative;     // a negative value: signed targets only
+};
+
+function Shape(char* text, char* value, bool floating, bool negative) -> Shape {
+    Shape s;
+    s.text = text;
+    s.value = value;
+    s.floating = floating;
+    s.negative = negative;
+    return s;
+}
+
+function shapes() -> Shape[] {
+    Shape[] ss;
+    ss.push(Shape("3", "3", false, false));
+    ss.push(Shape("-3", "-3", false, true));
+    ss.push(Shape("(1 + 2)", "3", false, false));
+    ss.push(Shape("(c ? 3 : 4)", "3", false, false));
+    ss.push(Shape("(c ? 1 + 2 : 4)", "3", false, false));
+    ss.push(Shape("((c ? 1 : 2) + 2)", "3", false, false));
+    ss.push(Shape("-(1 + 2)", "-3", false, true));
+    ss.push(Shape("(2 * 3 - 3)", "3", false, false));
+    ss.push(Shape("(c ? -(1 + 2) : 4)", "-3", false, true));
+    ss.push(Shape("2.5", "2.5", true, false));
+    ss.push(Shape("-2.5", "-2.5", true, true));
+    ss.push(Shape("(1.5 + 1.0)", "2.5", true, false));
+    ss.push(Shape("(c ? 2.5 : 1.0)", "2.5", true, false));
+    ss.push(Shape("(c ? 1.5 + 1.0 : 1.0)", "2.5", true, false));
+    ss.push(Shape("((c ? 1.5 : 0.5) + 1.0)", "2.5", true, false));
+    ss.push(Shape("-(1.0 + 1.5)", "-2.5", true, true));
+    ss.push(Shape("(10.0 / 4.0)", "2.5", true, false));
+    ss.push(Shape("(c ? -(1.0 + 1.5) : 1.0)", "-2.5", true, true));
+    return ss;
+}
+
+// The places a value is used, one row of CONTEXTS each.
+enum Ctx : u8 {
+    decl, assign, compound, ret, store, right_operand, left_operand, compare,
+    call_arg, generic_arg, ctor_arg, field_store, buffer_elem, ternary_arm, push_elem
+}
+
+struct CtxRow {
+    Ctx ctx;
+    char* name;
+};
+
+function CtxRow(Ctx ctx, char* name) -> CtxRow {
+    CtxRow r;
+    r.ctx = ctx;
+    r.name =@ name;
+    return r;
+}
+
+const CtxRow[] CONTEXTS = [
+    CtxRow(Ctx::decl, "declaration"), CtxRow(Ctx::assign, "assignment"),
+    CtxRow(Ctx::compound, "compound assignment"), CtxRow(Ctx::ret, "return"),
+    CtxRow(Ctx::store, "store through a pointer"), CtxRow(Ctx::right_operand, "right operand"),
+    CtxRow(Ctx::left_operand, "left operand"), CtxRow(Ctx::compare, "comparison"),
+    CtxRow(Ctx::call_arg, "argument"), CtxRow(Ctx::generic_arg, "generic argument"),
+    CtxRow(Ctx::ctor_arg, "constructor argument"), CtxRow(Ctx::field_store, "field store"),
+    CtxRow(Ctx::buffer_elem, "buffer element"), CtxRow(Ctx::ternary_arm, "ternary arm"),
+    CtxRow(Ctx::push_elem, "container push")
+];
+
+// One case: the shape `s` in context `ctx` at target `t`, as the declarations it needs and a
+// function `fn` returning whether the value came out right.
+function case_source(Ctx ctx, const Target* t, const Shape* s, const string fn) -> string {
+    string out;
+    string T = t.name;
+    string E = s.text;
+    if (ctx == Ctx::ret) {
+        out << "function " << fn << "_ret() -> " << T << " {\n    bool c = true;\n    return " << E << ";\n}\n";
+    } else if (ctx == Ctx::call_arg) {
+        out << "function " << fn << "_id(" << T << " x) -> " << T << " { return x; }\n";
+    } else if (ctx == Ctx::ctor_arg || ctx == Ctx::field_store) {
+        out << "struct " << fn << "_Box {\n    " << T << " x;\n};\n";
+        out << "function " << fn << "_Box(" << T << " x) -> " << fn << "_Box {\n    " << fn << "_Box b;\n    b.x = x;\n    return b;\n}\n";
+    }
+    out << "function " << fn << "() -> bool {\n    bool c = true;\n    " << T << " want = " << s.value << ";\n";
+    switch (ctx) {
+        case Ctx::decl: out << "    " << T << " r = " << E << ";\n";
+        case Ctx::assign: out << "    " << T << " r;\n    r = " << E << ";\n";
+        case Ctx::compound: out << "    " << T << " r = " << t.zero << ";\n    r += " << E << ";\n";
+        case Ctx::ret: out << "    " << T << " r = " << fn << "_ret();\n";
+        case Ctx::store: out << "    " << T << " s;\n    " << T << "* p = &s;\n    p = " << E << ";\n    " << T << " r = s;\n";
+        case Ctx::right_operand: out << "    " << T << " a = " << t.zero << ";\n    " << T << " r = a + " << E << ";\n";
+        case Ctx::left_operand: out << "    " << T << " a = " << t.zero << ";\n    " << T << " r = " << E << " + a;\n";
+        case Ctx::compare: out << "    " << T << " a = " << t.zero << ";\n    bool lt = a < " << E << ";\n    " << T << " r = lt == (a < want) ? want : a;\n";
+        case Ctx::call_arg: out << "    " << T << " r = " << fn << "_id(" << E << ");\n";
+        case Ctx::generic_arg: out << "    " << T << " a = " << t.zero << ";\n    " << T << " r = pick(a, " << E << ");\n";
+        case Ctx::ctor_arg: out << "    " << T << " r = " << fn << "_Box(" << E << ").x;\n";
+        case Ctx::field_store: out << "    " << fn << "_Box b;\n    b.x = " << E << ";\n    " << T << " r = b.x;\n";
+        case Ctx::buffer_elem: out << "    " << T << "<2> xs = [" << E << ", " << E << "];\n    " << T << " r = xs[1];\n";
+        case Ctx::ternary_arm: out << "    " << T << " a = " << t.zero << ";\n    " << T << " r = c ? " << E << " : a;\n";
+        case Ctx::push_elem: out << "    " << T << "[] xs;\n    push(xs, " << E << ");\n    " << T << " r = xs[0];\n";
+    }
+    out << "    return r == want;\n}\n";
+    return out;
+}
+
+// ---- running a context --------------------------------------------------------------------
+
+struct Case {
+    string fn;
+    string label;
+    string source;
+    int first;         // its lines in the program last compiled, 1-based
+    int last;
+    bool compiles;
+    bool rightValue;
+    string why;        // the compiler's first word on it, when it does not compile
+};
+
+const char* PRELUDE = "import array;\nfunction<U> pick(U a, U b) -> U { return b; }\n";
+
+function lines_in(const string s) -> int {
+    int n = 0;
+    for 0..len(s) : i { if (charAt(s, i) == '\n') { ++n; } }
+    return n;
+}
+
+// The program of the cases still compiling, each case's lines recorded, and a main printing
+// `WRONG <fn>` for each whose value came out wrong.
+function program(Case[]* cases) -> string {
+    string out = PRELUDE;
+    int line = lines_in(out) + 1;
+    for *cases : k {
+        if (!k.compiles) { continue; }
+        k.first = line;
+        line += lines_in(k.source);
+        k.last = line - 1;
+        out << k.source;
+    }
+    out << "function main() -> int {\n";
+    for *cases : k {
+        if (k.compiles) { out << "    if (!" << k.fn << "()) { print(\"WRONG " << k.fn << "\"); }\n"; }
+    }
+    out << "    return 0;\n}\n";
+    return out;
+}
+
+// The line of each error the compiler reported (the `--> file:LINE:COL` under an `error`
+// heading), with the heading's message.
+struct Reported {
+    int line;
+    string message;
+};
+
+function errors_in(const string err) -> Reported[] {
+    Reported[] out;
+    string_view[] ls = split(err, '\n');
+    string heading;
+    bool inError = false;
+    for ls : l {
+        string text = *l;
+        if (contains(text, string("warning"))) { inError = false; }
+        if (contains(text, string("error")) && !contains(text, string("-->"))) {
+            inError = true;
+            heading = trim(text);
+            continue;
+        }
+        if (!inError || !contains(text, string("-->"))) { continue; }
+        size_t at = find(text, string(".phorm:"), 0);
+        if (at == NPOS) { continue; }
+        size_t from = at + 7;
+        size_t to = from;
+        while (to < len(text) && charAt(text, to) >= '0' && charAt(text, to) <= '9') { ++to; }
+        int n = 0;
+        if (parse_int(substr(text, from, to - from), &n)) {
+            Reported r;
+            r.line = n;
+            r.message = heading;
+            out.push(r);
+        }
+        inError = false;
+    }
+    return out;
+}
+
+// Compile until clean, dropping each case an error lands in; then run, and mark the wrong
+// values. False when an error lands outside every case (the harness's own lines).
+function run_context(const string dir, const string name, Case[]* cases) -> bool {
+    string path = join(dir, name + ".phorm");
+    for 0..40 : round {
+        must(write_text(path, program(cases)));
+        PhormRun r = run_phorm([string("-O2"), path]);
+        if (!r.ran) {
+            print(`{name}: the child did not run: {r.error}`);
+            return false;
+        }
+        Reported[] errs = errors_in(r.err);
+        if (len(errs) == 0) {
+            if (r.exitCode != 0) {
+                print(`{name}: exit {r.exitCode} with no error reported:\n{r.err}`);
+                return false;
+            }
+            for *cases : k {
+                if (k.compiles) { k.rightValue = !contains(r.out, string("WRONG ") + k.fn + "\n") && !ends_with(r.out, string("WRONG ") + k.fn); }
+            }
+            return true;
+        }
+        for errs : e {
+            bool placed = false;
+            for *cases : k {
+                if (k.compiles && e.line >= k.first && e.line <= k.last) {
+                    k.compiles = false;
+                    k.why = e.message;
+                    placed = true;
+                }
+            }
+            if (!placed) {
+                print(`{name}: an error outside every case, at line {e.line}: {e.message}`);
+                return false;
+            }
+        }
+    }
+    print(`{name}: still not clean after 40 rounds`);
+    return false;
+}
+
+function main() -> int {
+    int fails = 0;
+    string dir = scratch_dir("literal_context");
+    Target[] ts = targets();
+    Shape[] ss = shapes();
+    int total = 0;
+    int broken = 0;
+    for CONTEXTS : row, ci {
+        Ctx ctx = row.ctx;
+        Case[] cases;
+        for ts : t {
+            for ss : s, si {
+                if (s.floating && !t.floating) { continue; }
+                if (s.negative && !t.sign) { continue; }
+                Case k;
+                k.fn = `k_{t.name}_{si}`;
+                k.label = `{row.name}, {t.name}: {s.text}`;
+                k.source = case_source(ctx, t, s, k.fn);
+                k.compiles = true;
+                cases.push(k);
+            }
+        }
+        string name = `ctx_{ci}`;
+        if (!run_context(dir, name, &cases)) {
+            fails += ok(`{row.name}: the matrix ran`, false);
+            continue;
+        }
+        int bad = 0;
+        for cases : k {
+            ++total;
+            if (!k.compiles) {
+                print(`  does not compile: {k.label}   ({k.why})`);
+                ++bad;
+            } else if (!k.rightValue) {
+                print(`  wrong value:      {k.label}`);
+                ++bad;
+            }
+        }
+        broken += bad;
+        fails += ok(`{row.name}: every shape at every target ({len(cases)} cases, {bad} failing)`, bad == 0);
+    }
+    print(`literal_context: {broken} of {total} cases failing`);
+    must(remove_all(dir));
+    return fails;
+}

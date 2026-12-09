@@ -1,0 +1,60 @@
+// Self-test: algorithm module — reverse / sort / is_sorted / min_element /
+// max_element / binary_search / index_of / unique.
+import algorithm;
+import array;
+import string;
+import testkit;
+
+struct Box { int v; };
+
+// Sorting pointers reorders the pointers and leaves the pointees alone. With n
+// past the insertion threshold the quicksort keeps an ancestor pivot, which was
+// stored with `=`: for a pointer element that copies one pointee over another.
+function sort_pointers(int n) -> int {
+    Box[] boxes;
+    for 0..n : i { Box b; b.v = (i * 37 + 11) % n; push(boxes, b); }
+    Box*[] ps;
+    for 0..n : i { push(ps, &boxes[i]); }
+    sort(ps, lambda(Box* a, Box* b) -> bool { return a.v < b.v; });
+    int wrong = 0;
+    for 0..n : i {
+        if ((*ps[i]).v != i) { ++wrong; }
+        if (boxes[i].v != (i * 37 + 11) % n) { ++wrong; }
+    }
+    return wrong;
+}
+
+function main() -> int {
+    int fails = 0;
+    int[] a;
+    a.push(5); a.push(3); a.push(8); a.push(1); a.push(3); a.push(9);
+
+    reverse(a);   // [9,3,1,8,3,5]
+    fails += ok("reverse", a[0] == 9 && a[5] == 5);
+
+    sort(a);      // [1,3,3,5,8,9]
+    fails += ok("is_sorted after sort", is_sorted(a));
+    fails += ok("sort order", a[0] == 1 && a[5] == 9);
+
+    fails += eq_i("min_element", min_element(a), 1);
+    fails += eq_i("max_element", max_element(a), 9);
+
+    fails += eq_i("clamp below", clamp(-3, 0, 10), 0);
+    fails += eq_i("clamp above", clamp(12, 0, 10), 10);
+    fails += eq_i("clamp inside", clamp(7, 0, 10), 7);
+    float f = 2.5;
+    fails += ok("clamp a float", clamp(f, 0.0, 1.0) == 1.0 && clamp(f, 0.0, 4.0) == 2.5);
+
+    fails += ok("binary_search(8) found", binary_search(a, 8) >= 0);
+    fails += eq_i("binary_search(7) miss", binary_search(a, 7), -1);
+    fails += eq_i("index_of(5)", index_of(a, 5), 3);
+
+    size_t n = unique(a);   // [1,3,5,8,9], returns 5
+    fails += eq_z("unique count", n, 5);
+    fails += ok("unique content", a[0] == 1 && a[1] == 3 && a[2] == 5 && a[3] == 8 && a[4] == 9);
+
+    fails += eq_i("sort of 5 pointers", sort_pointers(5), 0);
+    fails += eq_i("sort of 500 pointers leaves the pointees", sort_pointers(500), 0);
+
+    return fails;
+}

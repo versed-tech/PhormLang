@@ -1,0 +1,1000 @@
+// borrow_check_selftest.phorm -- a view may not be read after what it points into died: a
+// statement temporary (Level 1, first below), a local out of scope (Level 2), or storage a
+// call or assignment may have freed or moved (Level 3, last).
+// Level 1 in detail: a temporary dies at the end of its full
+// statement; a value pointing into it that is READ afterwards is an error at the read, and a
+// warning when the compiler only assumes the link (an extern on the way). A use within the
+// statement, a value reassigned before its use, a copy, and a range-for's source (which lives
+// for the loop) are fine. `--flag borrow-check=0` turns it off.
+//
+// ONE CONFIG: every check is a child compile at -O2, so this program's own engine and opt level
+// change nothing it checks (as program_determinism_selftest).
+// selftest-configs: jit-O2
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+// The program with the shared prelude: a function returning an owning temporary. The prelude
+// imports `string` alone; a body that needs another module starts with its import lines, which
+// go first, as imports must.
+function program(string body) -> string {
+    string imports = "import string;\n";
+    size_t at = 0;
+    while (at < len(body) && starts_with(substr(body, at, len(body) - at), string("import "))) {
+        size_t nl = find(body, string("\n"), at);
+        size_t end = nl == NPOS ? len(body) : nl + 1;
+        imports += substr(body, at, end - at);
+        at = end;
+    }
+    return imports + "function make() -> string { return \"a,b,c\"; }\n" +
+           "struct Holder { string_view v; };\n" + substr(body, at, len(body) - at);
+}
+
+// An object owning a block through a pointer field (its destructor frees it), for the release
+// cases; `owner_main` takes a block from `make_blk` and frees it.
+function owner_kit() -> string {
+    return "struct Blk { int v; };\n"
+           "struct Owner { Blk* b; };\n"
+           "destructor Owner { if (this.b !=@ null) { free(this.b); } }\n";
+}
+
+function owner_main() -> string {
+    return "function main() -> int { Blk* b = make_blk(); const int v = b.v; free(b); return v - 5; }\n";
+}
+
+function compile(string dir, string name, string source) -> PhormRun {
+    string path = join(dir, name + ".phorm");
+    must(write_text(path, source));
+    return run_phorm([string("-O2"), path]);
+}
+
+// Refused, with the message naming the variable and the temporary.
+function refuses(string dir, string name, string body, string var) -> int {
+    return refuses_saying(dir, name, body,
+                          string("`") + var + "` points into the `string` returned by `make`");
+}
+
+// Refused, with `want` in the message.
+function refuses_saying(string dir, string name, string body, string want) -> int {
+    PhormRun r = compile(dir, name, program(body));
+    int fails = ok(name + ": refused", r.ran && r.exitCode != 0 && contains(r.err, string("error")));
+    fails += ok(name + ": names what it points into", contains(r.err, want));
+    if (fails != 0) { print(`{name}: exit {r.exitCode}\n{r.err}`); }
+    return fails;
+}
+
+function accepts(string dir, string name, string body) -> int {
+    PhormRun r = compile(dir, name, program(body));
+    int fails = ok(name + ": accepted, and main returns 0", r.ran && r.exitCode == 0);
+    if (fails != 0) { print(`{name}: exit {r.exitCode}\n{r.err}`); }
+    return fails;
+}
+
+// Accepted, warning with `want`: a link an assumption about unseen code may have made.
+function warns(string dir, string name, string body, string want) -> int {
+    PhormRun r = compile(dir, name, program(body));
+    int fails = ok(name + ": accepted, and main returns 0", r.ran && r.exitCode == 0);
+    fails += ok(name + ": warns that " + want, contains(r.err, string("warning")) && contains(r.err, want));
+    if (fails != 0) { print(`{name}: exit {r.exitCode}\n{r.err}`); }
+    return fails;
+}
+
+// Accepted with NO warning at all: nothing an assumption could have linked.
+function accepts_quietly(string dir, string name, string body) -> int {
+    PhormRun r = compile(dir, name, program(body));
+    int fails = ok(name + ": accepted, and main returns 0", r.ran && r.exitCode == 0);
+    fails += ok(name + ": no warning", !contains(r.err, string("warning")));
+    if (fails != 0) { print(`{name}: exit {r.exitCode}\n{r.err}`); }
+    return fails;
+}
+
+// A loop over files, each one's text handed with a `Res` filled from it (`fill`, a `Res r` and
+// `string* text` in scope) to an unseen callee: whether the loop's cursor may come to point into
+// the text depends only on what `Res` can hold.
+function res_through_callee(string res, string fill) -> string {
+    return string("import array;\n") + res +
+        "using F = function_ptr(const string, const string, const Res*, string*) -> void;\n"
+        "function finder(const string path, const string src, const Res* r, string* report) -> void { *report += src; }\n"
+        "function fix(const string path, string* text, F f, string* report) -> void {\n"
+        "    Res r;\n" + fill +
+        "    f(path, *text, &r, report);\n"
+        "}\n"
+        "function main() -> int {\n"
+        "    string[] files = [make(), make()];\n"
+        "    string report;\n"
+        "    for files : p {\n"
+        "        string edited = make();\n"
+        "        fix(*p, &edited, finder, &report);\n"
+        "    }\n"
+        "    return len(report) > 0 ? 0 : 1;\n"
+        "}\n";
+}
+
+// A `main` keeping a `Box keep` across a loop whose `double[] x0` dies every iteration; `step`
+// adds to `n` from both (it must add 2 a turn).
+function keep_across_loop(string step) -> string {
+    return string("function main() -> int {\n"
+                  "    Box keep;\n"
+                  "    double n = 0.0;\n"
+                  "    for 0..2 : i {\n"
+                  "        double[] x0;\n"
+                  "        push(x0, 2.0);\n") + step +
+           "    }\n"
+           "    return int(n) - 4;\n"
+           "}\n";
+}
+
+// A bag of two Items local to a loop body, compared through a const comparator taking `const
+// Item*` from an Item*[] of the bag's; `outer` is read after the last bag died. `types` declares
+// Item, Outer and Bag, `link_bag` follows `Bag bag;` and `link_item` follows each item's `n`, with
+// `IT` standing for the item.
+function bag_compared_by_pointer(string types, string link_bag, string link_item) -> string {
+    return string("import array;\n") + types +
+           "function less(const Item* a, const Item* b) -> bool { return a.n < b.n; }\n"
+           "function first_less(function_ptr(const Item*, const Item*) -> bool f, Bag* bag) -> bool {\n"
+           "    Item*[] ptrs;\n"
+           "    for bag.items : it { push(ptrs, it); }\n"
+           "    Item* a = ptrs[0];\n"
+           "    Item* b = ptrs[1];\n"
+           "    return f(a, b);\n"
+           "}\n"
+           "function main() -> int {\n"
+           "    Outer outer;\n"
+           "    int n = 0;\n"
+           "    for 0..3 : i {\n"
+           "        Bag bag;\n" + link_bag +
+           "        Item x;\n"
+           "        x.n = 1;\n" + replace_all(link_item, "IT", "x") +
+           "        push(bag.items, x);\n"
+           "        Item y;\n"
+           "        y.n = 2;\n" + replace_all(link_item, "IT", "y") +
+           "        push(bag.items, y);\n"
+           "        if (first_less(less, &bag)) { n += 1; }\n"
+           "    }\n"
+           "    outer.count = n;\n"
+           "    return outer.count - 3;\n"
+           "}\n";
+}
+
+function main() -> int {
+    expect_checks(107);
+    int fails = 0;
+    string dir = scratch_dir("borrow_check");
+
+    // --- refused: read after the temporary died ---
+    fails += refuses(dir, "bc_split",
+        "function main() -> int {\n"
+               "    string_view[] parts = split(make(), ',');\n"
+               "    return int(len(parts)) - 3;\n"
+               "}\n", "parts");
+    fails += refuses(dir, "bc_view",
+        "function main() -> int {\n"
+               "    string_view v = view(make());\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n", "v");
+    fails += refuses(dir, "bc_assign",
+        "function main() -> int {\n"
+               "    string_view v;\n"
+               "    v = view(make());\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n", "v");
+    fails += refuses(dir, "bc_field",
+        "function main() -> int {\n"
+               "    Holder h;\n"
+               "    h.v = view(make());\n"
+               "    return int(len(h.v)) - 5;\n"
+               "}\n", "h");
+    // An `if` condition is a full expression of its own: what it makes is gone in the branch.
+    fails += refuses(dir, "bc_if_cond",
+        "function grab(string_view* out, string s) -> bool { out = view(s); return true; }\n"
+               "function main() -> int {\n"
+               "    string_view v;\n"
+               "    if (grab(&v, make())) { return int(len(v)) - 5; }\n"
+               "    return 1;\n"
+               "}\n", "v");
+    // `!` hands back the payload; one viewing a temporary is still that temporary's.
+    fails += refuses(dir, "bc_unwrap_view",
+        "import result;\n"
+               "function viewr(string s) -> Result<string, string_view> {\n"
+               "    return Result<string, string_view>::ok(view(s));\n"
+               "}\n"
+               "function run() -> Result<string, int> {\n"
+               "    string_view v = viewr(make())!;\n"
+               "    return Result<string, int>::ok(int(len(v)));\n"
+               "}\n"
+               "function main() -> int { Result<string, int> r = run(); return r.tag == Result<string, int>::ok ? r.ok - 5 : 1; }\n",
+        "v");
+    fails += refuses(dir, "bc_loop",
+        "function main() -> int {\n"
+               "    string_view keep;\n"
+               "    int n = 0;\n"
+               "    for 0..2 : i {\n"
+               "        if (i == 1) { n += int(len(keep)); }\n"
+               "        keep = view(make());\n"
+               "    }\n"
+               "    return n - 5;\n"
+               "}\n", "keep");
+    {
+        PhormRun r = compile(dir, "bc_return", program(
+            "function first() -> string_view { return view(make()); }\n"
+                   "function main() -> int { return int(len(first())) - 5; }\n"));
+        int f = ok("bc_return: refused", r.ran && r.exitCode != 0 && contains(r.err, string("error")));
+        f += ok("bc_return: names the temporary",
+                contains(r.err, string("returns a pointer into the `string` returned by `make`")));
+        if (f != 0) { print(`bc_return: exit {r.exitCode}\n{r.err}`); }
+        fails += f;
+    }
+    // --- warned: the link goes through an extern, which the compiler cannot see ---
+    {
+        PhormRun r = compile(dir, "bc_extern", program(
+            "#from #if (PLATFORM == \"Windows\") \"ucrtbase\" #else \"libc.so.6\" #endif {\n"
+                   "    extern function strchr(char* s, int c) -> char* as bc_strchr;\n"
+                   "}\n"
+                   "function main() -> int {\n"
+                   "    char* p = bc_strchr(data(make()), 98);\n"
+                   "    return p ==@ null ? 1 : 0;\n"
+                   "}\n"));
+        int f = ok("bc_extern: a warning, not an error",
+                   r.ran && contains(r.err, string("warning")) && !contains(r.err, string("error")));
+        // A warning says which call its assumption is about.
+        f += ok("bc_extern: the warning names the extern", contains(r.err, string("assumed: the extern `")));
+        if (f != 0) { print(`bc_extern: exit {r.exitCode}\n{r.err}`); }
+        fails += f;
+    }
+    // An unseen callee is assumed to store between its pointer arguments, THROUGH a const one
+    // too: const is shallow, so a `const Box*` stops it rebinding `keep.v` but not writing the
+    // array's elements, and `keep` may come to hold a pointer into `x0`.
+    fails += warns(dir, "bc_indirect_const", string(
+        "struct Box { double*[] v; };\n"
+        "function first(const Box* s, const double* x) -> double { return x[0] + double(len(s.v)); }\n"
+        "function run(function_ptr(const Box*, const double*) -> double f, const Box* s,\n"
+        "             const double* x) -> double { return f(s, x); }\n") +
+        keep_across_loop("        n += run(first, &keep, &x0[0]);\n"),
+        "`keep` points into `x0`");
+    // And through a const pointer FIELD of what it may write: `keep`, reached only through
+    // `t.s`, cannot be rebound, but the storage its array owns is writable.
+    fails += warns(dir, "bc_indirect_const_field", string(
+        "struct Box { double*[] v; };\n"
+        "struct Team { const Box* s; double* x; };\n"
+        "function first(Team* t, const double* x) -> double { return x[0] + double(len(t.s.v)); }\n"
+        "function go(function_ptr(Team*, const double*) -> double f, Team* t, const double* x) -> double {\n"
+        "    return f(t, x);\n"
+        "}\n") +
+        keep_across_loop("        Team t;\n"
+                                "        t.s =@ &keep;\n"
+                                "        n += go(first, &t, &x0[0]);\n"),
+        "`keep` points into `x0`");
+    // And through a BY-VALUE argument: a type with a destructor is borrowed, so the callee
+    // writes the caller's `keep` itself...
+    fails += warns(dir, "bc_indirect_byval", string(
+        "struct Box { double*[] v; };\n"
+        "function first(Box s, double* x) -> double { push(s.v, x); return x[0]; }\n"
+        "function run(function_ptr(Box, double*) -> double f, Box s, double* x) -> double {\n"
+        "    return f(s, x);\n"
+        "}\n") +
+        keep_across_loop("        n += run(first, keep, &x0[0]);\n"),
+        "`keep` points into `x0`");
+    // ...and a copied one reaches the caller's storage through its pointer fields.
+    fails += warns(dir, "bc_indirect_byval_copy", string(
+        "struct Box { double*[] v; };\n"
+        "struct Slot { Box* at; };\n"
+        "function first(Slot s, double* x) -> double { push(s.at.v, x); return x[0]; }\n"
+        "function run(function_ptr(Slot, double*) -> double f, Slot s, double* x) -> double {\n"
+        "    return f(s, x);\n"
+        "}\n") +
+        keep_across_loop("        Slot s;\n"
+                                "        s.at =@ &keep;\n"
+                                "        n += run(first, s, &x0[0]);\n"),
+        "`keep` points into `x0`");
+
+    // Through `const T*` (as through a const borrow, bc_indirect_const_chars below): past a const
+    // pointee a store of a pointer lands only where
+    // something writable can hold one -- a non-const pointer's target, or storage whose elements
+    // can. An Item's doubles cannot, so comparing the Items of a bag that points back at `outer`
+    // does not make `outer` point into the bag...
+    fails += accepts_quietly(dir, "bc_indirect_const_ptr", bag_compared_by_pointer(
+        "struct Item { int n; double[] xs; };\n"
+               "struct Outer { int count; double[] ys; };\n"
+               "struct Bag { Item[] items; Outer* back; };\n",
+        "        bag.back =@ &outer;\n", string()));
+    // ...but a const Item holding a pointer to writable storage of pointers still lets the callee
+    // store there, so `outer` may come to point into the bag.
+    fails += warns(dir, "bc_indirect_const_ptr_slots", bag_compared_by_pointer(
+        "struct Outer { int count; double*[] ys; };\n"
+               "struct Item { int n; Outer* owner; double[] xs; };\n"
+               "struct Bag { Item[] items; };\n",
+        string(), "        IT.owner =@ &outer;\n"),
+        "`outer` points into `bag`");
+
+    // But only where a pointer can land. A sort's inner loop: an unseen comparator given two
+    // `const` borrows may write the storage their strings own, and characters hold no pointer, so
+    // `key` cannot come to point into `prev`, which dies every turn (algorithm.phorm's sorts warned
+    // 16 times on any struct holding a string).
+    fails += accepts_quietly(dir, "bc_indirect_const_chars",
+        "struct Row { int group; string key; };\n"
+        "function less(const Row a, const Row b) -> bool { return a.group < b.group; }\n"
+        "function run(function_ptr(const Row, const Row) -> bool f, Row[] rows) -> int {\n"
+        "    Row key = rows[0];\n"
+        "    int n = 0;\n"
+        "    for 1..len(rows) : j {\n"
+        "        Row prev = rows[j];\n"
+        "        if (f(key, prev)) { n += 1; }\n"
+        "    }\n"
+        "    key.group = n;\n"
+        "    return key.group;\n"
+        "}\n"
+        "function main() -> int {\n"
+        "    Row[] rows;\n"
+        "    push(rows, Row{0, string(\"a\")});\n"
+        "    push(rows, Row{1, string(\"b\")});\n"
+        "    push(rows, Row{2, string(\"c\")});\n"
+        "    return run(less, rows) - 2;\n"
+        "}\n");
+
+    // The same through a struct inside the element (mma's fetch_lpc sorting draws, each holding an
+    // image of bytes, warned 14 times): the bytes a nested `u8[]` owns hold no pointer either.
+    fails += accepts_quietly(dir, "bc_indirect_const_nested_bytes",
+        "import array;\n"
+        "import algorithm;\n"
+        "struct Pic { int w; u8[] px; };\n"
+        "struct Draw { int z; int order; Pic img; };\n"
+        "function main() -> int {\n"
+        "    Draw[] ds;\n"
+        "    for 0..40 : i {\n"
+        "        Draw d;\n"
+        "        d.z = int(i % 7);\n"
+        "        d.order = int(i);\n"
+        "        push(d.img.px, u8(i));\n"
+        "        push(ds, d);\n"
+        "    }\n"
+        "    sort(ds, lambda(const Draw a, const Draw b) -> bool { return a.z < b.z || (a.z == b.z && a.order < b.order); });\n"
+        "    return ds[0].z;\n"
+        "}\n");
+
+    // An unseen callback's RESULT, moved into the state (uge's turn driver handing a choice to a
+    // game's `resolve` and queueing the actions it returns warned ~1,280 lines): a result that
+    // owns its storage frees it, so it points into the arguments only through what that storage
+    // holds. An `int[]`'s ints hold nothing, so the state does not point into `c`...
+    fails += accepts_quietly(dir, "bc_indirect_owning_result",
+        "import array;\n"
+        "struct St { int[][] q; };\n"
+        "function cb(const St* s, const string c) -> int[] { int[] out; push(out, int(len(c))); return out; }\n"
+        "function go(St* s, function_ptr(const St*, const string) -> int[] f) -> int {\n"
+        "    for 0..3 : i {\n"
+        "        const string c = make();\n"
+        "        push(s.q, f(s, c));\n"
+        "    }\n"
+        "    return int(len(s.q));\n"
+        "}\n"
+        "function main() -> int { St s; return go(&s, cb) - 3; }\n");
+    // ...but views can point into it, and still warn.
+    fails += warns(dir, "bc_indirect_view_result",
+        "import array;\n"
+        "struct St { string_view[][] q; };\n"
+        "function cb(const St* s, const string c) -> string_view[] { return split(c, ','); }\n"
+        "function go(St* s, function_ptr(const St*, const string) -> string_view[] f) -> int {\n"
+        "    for 0..3 : i {\n"
+        "        const string c = make();\n"
+        "        push(s.q, f(s, c));\n"
+        "    }\n"
+        "    return int(len(s.q[0][0]));\n"
+        "}\n"
+        "function main() -> int { St s; return go(&s, cb) - 1; }\n",
+        "`s` points into `c`");
+
+    // A MUTABLE pointer argument too: a callee may write all of what it points at, but a state
+    // whose storage holds only what it owns (strings, arrays of values) has nowhere a pointer
+    // into another argument could be kept without being freed twice (uge's table of appliers,
+    // each handed a `State*` and a `const JsonValue` action).
+    fails += accepts_quietly(dir, "bc_indirect_mutable_owning",
+        "import array;\n"
+        "struct St { string[] log; int n; };\n"
+        "function note(St* s, const string c) -> void { push(s.log, c); s.n += 1; }\n"
+        "function go(St* s, function_ptr(St*, const string) -> void f) -> int {\n"
+        "    for 0..3 : i {\n"
+        "        const string c = make();\n"
+        "        f(s, c);\n"
+        "    }\n"
+        "    return s.n;\n"
+        "}\n"
+        "function main() -> int { St s; return go(&s, note) - 3; }\n");
+
+    // A const result holding views into the text, handed to an unseen callee with the text and the
+    // loop's element: the views point at const chars, so nothing through them can be written and
+    // the callee can store no pointer into the text (sitefix's finder: every loop over the files
+    // was taken to point into the file being edited).
+    fails += accepts_quietly(dir, "bc_indirect_view_storage",
+        "import array;\n"
+        "struct Res { string_view[] views; };\n"
+        "struct Edit { size_t at; string repl; };\n"
+        "using F = function_ptr(const string, const string, const Res*, const string[], Edit[]*, string*) -> void;\n"
+        "function finder(const string path, const string src, const Res* r, const string[] values, Edit[]* edits, string* report) -> void {\n"
+        "    Edit e;\n"
+        "    e.repl = path;\n"
+        "    push(*edits, e);\n"
+        "    *report += src;\n"
+        "}\n"
+        "function fix(const string path, string* text, const string[] values, F f, string* report) -> void {\n"
+        "    Res r;\n"
+        "    push(r.views, string_view(*text));\n"
+        "    Edit[] edits;\n"
+        "    string skips;\n"
+        "    f(path, *text, &r, values, &edits, &skips);\n"
+        "    *report += skips;\n"
+        "    for edits : e { *text += e.repl; }\n"
+        "}\n"
+        "function main() -> int {\n"
+        "    string[] files = [make(), make()];\n"
+        "    string[] values = [make()];\n"
+        "    string report;\n"
+        "    int n = 0;\n"
+        "    for files : p {\n"
+        "        string edited = make();\n"
+        "        fix(*p, &edited, values, finder, &report);\n"
+        "        n += int(len(edited));\n"
+        "    }\n"
+        "    return n > 0 ? 0 : 1;\n"
+        "}\n");
+
+    // The same with the views a level down, in storage the elements own (compile_at's TypeRef
+    // holding a TypeField[]): storage owned at any depth is the object itself, and past it every
+    // pointer is to const chars.
+    fails += accepts_quietly(dir, "bc_indirect_nested_view_storage", res_through_callee(
+        "struct Field { string_view name; int at; };\n"
+        "struct Ty { string_view name; Field[] fields; };\n"
+        "struct Res { Ty[] types; };\n",
+        "    Ty t;\n"
+        "    t.name = *text;\n"
+        "    push(r.types, t);\n"));
+
+    // ...but a result holding pointers to WRITABLE strings lets the callee store a pointer into
+    // the text through them, so the loop's cursor may point into it: still warned.
+    fails += warns(dir, "bc_indirect_writable_storage", res_through_callee(
+        "struct Res { string*[] others; };\n",
+        "    push(r.others, text);\n"),
+        "`p` points into `edited`");
+
+    // Past a const object an enum's payloads are asked as a struct's fields are: a state holding
+    // a bare enum whose payloads own their storage (uge's `JsonValue turn`) gives an unseen
+    // callee nowhere to store a pointer into the loop's `c`...
+    fails += accepts_quietly(dir, "bc_indirect_const_enum",
+        "import array;\n"
+        "enum Choice { text(string), nums(int[]) };\n"
+        "struct St { Choice[] q; Choice last; int n; };\n"
+        "function cb(const St* s, const Choice c) -> int { return s.n; }\n"
+        "function go(St* s, function_ptr(const St*, const Choice) -> int f) -> int {\n"
+        "    int t = 0;\n"
+        "    for 0..3 : i {\n"
+        "        const Choice c = Choice::text(make());\n"
+        "        t += f(s, c);\n"
+        "        push(s.q, c);\n"
+        "    }\n"
+        "    return t + int(len(s.q));\n"
+        "}\n"
+        "function main() -> int { St s; return go(&s, cb) - 3; }\n");
+    // ...but a payload of pointers is somewhere one can land.
+    fails += warns(dir, "bc_indirect_const_enum_ptrs",
+        "import array;\n"
+        "enum Slots { none, ptrs(int*[]) };\n"
+        "struct St { Slots last; int n; };\n"
+        "function cb(const St* s, int* x) -> int { return s.n; }\n"
+        "function go(St* s, function_ptr(const St*, int*) -> int f) -> int {\n"
+        "    int t = 0;\n"
+        "    for 0..3 : i {\n"
+        "        int x = int(i);\n"
+        "        t += f(s, &x);\n"
+        "    }\n"
+        "    return t + s.n;\n"
+        "}\n"
+        "function main() -> int { St s; return go(&s, cb); }\n",
+        "`s` points into `x`");
+
+    // A type with a destructor owns what its pointer fields point at, unless the library marks it
+    // NON_OWNING (thread's LockGuard): then its pointer is a view, and one into a dead local is
+    // caught. Unmarked, `mk`'s result was taken to point into nothing and the read went unseen.
+    fails += refuses_saying(dir, "bc_non_owning_handle",
+        "import array;\n"
+        "struct H { int* p; };\n"
+        "function H(const H* src) -> H { H r; r.p =@ src.p; return r; }\n"
+        "destructor H { }\n"
+        "#addTrait H \"NON_OWNING\";\n"
+        "function mk(int* x) -> H { H r; r.p =@ x; return r; }\n"
+        "function main() -> int {\n"
+        "    H[] hs;\n"
+        "    for 0..2 : i {\n"
+        "        int x = int(i);\n"
+        "        push(hs, mk(&x));\n"
+        "    }\n"
+        "    return *hs[0].p;\n"
+        "}\n",
+        "`hs` points into `x`");
+
+    // A pointer read out of an owning object's field points into the object, which frees it --
+    // unless the field is then rebound (the `take` idiom: Rust's Option::take, C++'s release), in
+    // the same block, with nothing between naming the object: then the object frees it no more.
+    // Named between, something may have freed it first, and the read keeps its origin.
+    fails += refuses_saying(dir, "bc_release_named_between",
+        owner_kit() +
+        "function touch(Owner* o) -> void { }\n"
+        "function make_blk() -> Blk* {\n"
+        "    Owner o;\n"
+        "    o.b =@ alloc(sizeof<Blk>());\n"
+        "    Blk* out = o.b;\n"
+        "    touch(&o);\n"
+        "    o.b =@ null;\n"
+        "    return out;\n"
+        "}\n" + owner_main(),
+        "this returns a pointer into `o`");
+    fails += refuses_saying(dir, "bc_no_release",
+        owner_kit() +
+        "function make_blk() -> Blk* {\n"
+        "    Owner o;\n"
+        "    o.b =@ alloc(sizeof<Blk>());\n"
+        "    return o.b;\n"
+        "}\n" + owner_main(),
+        "this returns a pointer into `o`");
+
+    // --- accepted ---
+    fails += accepts(dir, "bc_release_field",
+        owner_kit() +
+        "function take(Owner* o) -> Blk* {\n"
+        "    Blk* out = o.b;\n"
+        "    o.b =@ null;\n"
+        "    return out;\n"
+        "}\n"
+        "function make_blk() -> Blk* {\n"
+        "    Owner o;\n"
+        "    o.b =@ alloc(sizeof<Blk>());\n"
+        "    o.b.v = 5;\n"
+        "    return take(&o);\n"
+        "}\n" + owner_main());
+    fails += accepts(dir, "bc_release_field_local",
+        owner_kit() +
+        "function make_blk() -> Blk* {\n"
+        "    Owner o;\n"
+        "    o.b =@ alloc(sizeof<Blk>());\n"
+        "    o.b.v = 5;\n"
+        "    Blk* out = o.b;\n"
+        "    o.b =@ null;\n"
+        "    return out;\n"
+        "}\n" + owner_main());
+    fails += accepts(dir, "bc_same_stmt",
+        "function main() -> int { return int(len(trim(view(make())))) - 5; }\n");
+    fails += accepts(dir, "bc_bound",
+        "function main() -> int {\n"
+               "    string s = make();\n"
+               "    string_view v = view(s);\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n");
+    fails += accepts(dir, "bc_reassigned",
+        "function main() -> int {\n"
+               "    string_view v = view(make());\n"
+               "    v = string_view(\"abcde\");\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n");
+    fails += accepts(dir, "bc_copy",
+        "function main() -> int {\n"
+               "    string t = string(view(make()));\n"
+               "    return int(len(t)) - 5;\n"
+               "}\n");
+    fails += accepts(dir, "bc_range_for",
+        "function main() -> int {\n"
+               "    int n = 0;\n"
+               "    for split(make(), ',') : x { n += int(len(x)); }\n"
+               "    return n - 3;\n"
+               "}\n");
+
+    // --- off: `--flag borrow-check=0` skips the check (compiled, not run: the read IS dangling) ---
+    {
+        string path = join(dir, "bc_off.phorm");
+        must(write_text(path, program("function main() -> int {\n"
+                                        "    string_view v = view(make());\n"
+                                        "    return int(len(v)) - 5;\n"
+                                        "}\n")));
+        PhormRun r = run_phorm([string("-O2"), string("--norun"), string("--flag"),
+                                string("borrow-check=0"), path]);
+        int f = ok("bc_off: compiles with the check off",
+                   r.ran && r.exitCode == 0 && !contains(r.err, string("error")));
+        if (f != 0) { print(`bc_off: exit {r.exitCode}\n{r.err}`); }
+        fails += f;
+    }
+
+    // A copy points into nothing its source owns: strings copied out of a temporary set
+    // (bench/native.phorm) are the copies' own.
+    fails += accepts(dir, "bc_copy_out_of_temp",
+        "import oset;\n"
+               "function mkset() -> oset<string> { oset<string> s; add(s, make()); return s; }\n"
+               "function main() -> int {\n"
+               "    oset<string> keep;\n"
+               "    for mkset() : s { add(keep, s); }\n"
+               "    return int(len(keep)) - 1;\n"
+               "}\n");
+    // `!` on a temporary Result holding a pointer: the pointer, not into the Result. The
+    // Result's cleanup is field-wise; it owns nothing through it.
+    fails += accepts(dir, "bc_unwrap_pointer",
+        "import result;\n"
+               "int g_cell = 5;\n"
+               "function cellr() -> Result<string, int*> { return Result<string, int*>::ok(&g_cell); }\n"
+               "function run() -> Result<string, int> {\n"
+               "    int* p = cellr()!;\n"
+               "    return Result<string, int>::ok(*p);\n"
+               "}\n"
+               "function main() -> int { Result<string, int> r = run(); return r.tag == Result<string, int>::ok ? r.ok - 5 : 1; }\n");
+
+    // --- Level 2: a named local, read after its block, or returned ---
+    fails += refuses_saying(dir, "bc_local_block",
+        "function main() -> int {\n"
+               "    string_view v;\n"
+               "    { string s = make(); v = view(s); }\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n", "`v` points into `s`, which went out of scope");
+    // The body's local is a new object each iteration: the last one's is gone.
+    fails += refuses_saying(dir, "bc_local_loop",
+        "function main() -> int {\n"
+               "    string_view keep;\n"
+               "    int n = 0;\n"
+               "    for 0..2 : i {\n"
+               "        string s = make();\n"
+               "        if (i == 1) { n += int(len(keep)); }\n"
+               "        keep = view(s);\n"
+               "    }\n"
+               "    return n - 5;\n"
+               "}\n", "`keep` points into `s`, which went out of scope at the end of the previous iteration");
+    fails += refuses_saying(dir, "bc_return_local",
+        "function first() -> string_view { string s = make(); return view(s); }\n"
+               "function main() -> int { return int(len(first())) - 5; }\n",
+        "this returns a pointer into `s`, which is destroyed when the function returns");
+    fails += refuses_saying(dir, "bc_return_addr",
+        "function addr() -> int* { int x = 5; return &x; }\n"
+               "function main() -> int { return *addr() - 5; }\n",
+        "this returns a pointer into `x`");
+    // Stored outside the block but read only inside it: no read after the death.
+    fails += accepts(dir, "bc_local_used_inside",
+        "function main() -> int {\n"
+               "    string_view v;\n"
+               "    int n = 0;\n"
+               "    { string s = make(); v = view(s); n = int(len(v)); }\n"
+               "    return n - 5;\n"
+               "}\n");
+    fails += accepts(dir, "bc_local_reassigned",
+        "function main() -> int {\n"
+               "    string_view v;\n"
+               "    { string s = make(); v = view(s); }\n"
+               "    v = string_view(\"abcde\");\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n");
+    // Returning the local itself moves it out; a view of a parameter is the caller's.
+    fails += accepts(dir, "bc_return_owned",
+        "function own() -> string { string s = make(); return s; }\n"
+               "function head(string s) -> string_view { return view(s); }\n"
+               "function main() -> int { string t = own(); return int(len(head(t))) - 5; }\n");
+    // A for-each over an array binds a `T*` cursor into the source: a view of the element is
+    // a view of the source, alive after the loop, and a copy of it points into nothing of the
+    // source.
+    fails += accepts(dir, "bc_cursor_view",
+        "function main() -> int {\n"
+               "    string[] arr;\n"
+               "    push(arr, make());\n"
+               "    string_view v;\n"
+               "    for arr : x { v = view(x); }\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n");
+    // ... a variant payload too: the cursor is dereferenced and the element copied into it
+    // (scripts/modules/chat_wire's decode_all).
+    fails += accepts(dir, "bc_cursor_copy",
+        "enum Ev { S(string) };\n"
+               "function mkarr() -> string[] { string[] a; push(a, make()); return a; }\n"
+               "function events(string[]* a) -> Ev[] { Ev[] out; for a : x { push(out, Ev::S(x)); } return out; }\n"
+               "function main() -> int {\n"
+               "    string[] src = mkarr();\n"
+               "    Ev[] b;\n"
+               "    { string[] tmp = mkarr(); b = events(&tmp); }\n"
+               "    return b[0].tag == Ev::S ? int(len(b[0].S)) - 5 : 1;\n"
+               "}\n");
+    // ... and the element pushed as it is: `push` copies it into the array, and a string's
+    // copy owns new storage, so the copy points into nothing of an array that dies first.
+    fails += accepts(dir, "bc_cursor_push",
+        "function mkarr() -> string[] { string[] a; push(a, make()); return a; }\n"
+               "function main() -> int {\n"
+               "    string[] out;\n"
+               "    { string[] tmp = mkarr(); for tmp : x { push(out, x); } }\n"
+               "    return int(len(out[0])) - 5;\n"
+               "}\n");
+    // A view pushed the same way is still a view: into `s`.
+    fails += refuses_saying(dir, "bc_cursor_push_views",
+        "function main() -> int {\n"
+               "    string_view[] out;\n"
+               "    { string s = make(); string_view[] a; push(a, view(s)); for a : x { push(out, x); } }\n"
+               "    return int(len(out[0])) - 5;\n"
+               "}\n", "`out` points into `s`, which went out of scope");
+    // Returning a local MOVES the storage it manages: views into it go along
+    // (scripts/comptime_freeze_shared_substructure). Views into another local do not.
+    fails += accepts(dir, "bc_return_self_view",
+        "struct Doc { string text; string_view[] words; };\n"
+               "function parse() -> Doc { Doc d; d.text = make(); d.words = split(d.text, ','); return d; }\n"
+               "function main() -> int { Doc d = parse(); return int(len(d.words)) - 3; }\n");
+    fails += refuses_saying(dir, "bc_return_other_view",
+        "struct Doc { string text; string_view[] words; };\n"
+               "function parse() -> Doc { Doc d; string t = make(); d.words = split(t, ','); return d; }\n"
+               "function main() -> int { Doc d = parse(); return int(len(d.words)) - 3; }\n",
+        "this returns a pointer into `t`");
+    // A string returned from a named place is a copy: it points into nothing of the
+    // temporary it was copied out of (scripts/modules/bindgen_parse's peek_text).
+    fails += accepts(dir, "bc_return_copy",
+        "struct Cur { string[]* toks; };\n"
+               "function text(Cur* c) -> string { return (*c.toks)[0]; }\n"
+               "function main() -> int {\n"
+               "    string t;\n"
+               "    { string[] a; push(a, make()); Cur c; c.toks =@ &a; t = text(&c); }\n"
+               "    return int(len(t)) - 5;\n"
+               "}\n");
+    // A copy of an array of views holds the same views: into `s`, still.
+    fails += refuses_saying(dir, "bc_copy_of_views",
+        "function main() -> int {\n"
+               "    string_view[] b;\n"
+               "    { string s = make(); string_view[] a; push(a, view(s)); b = a; }\n"
+               "    return int(len(b[0])) - 5;\n"
+               "}\n", "`b` points into `s`, which went out of scope");
+    fails += accepts(dir, "bc_local_outer",
+        "function main() -> int {\n"
+               "    string s = make();\n"
+               "    string_view v;\n"
+               "    { v = view(s); }\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n");
+
+    // --- Level 3: a view into a local's storage, read after a call that may free or move it ---
+    fails += refuses_saying(dir, "bc_inv_push",
+        "function main() -> int {\n"
+               "    int[] a;\n"
+               "    push(a, 1);\n"
+               "    int* p = at(a, 0);\n"
+               "    for (int i = 0; i < 100; ++i) { push(a, i); }\n"
+               "    return *p - 1;\n"
+               "}\n", "`p` points into the storage of `a`, which the call to `push`");
+    fails += refuses_saying(dir, "bc_inv_append",
+        "function main() -> int {\n"
+               "    string s = make();\n"
+               "    string_view v = view(s);\n"
+               "    for 0..20 : i { s += \"more text to force a reallocation\"; }\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n", "`v` points into the storage of `s`");
+    fails += refuses_saying(dir, "bc_inv_assign",
+        "function main() -> int {\n"
+               "    string s = make();\n"
+               "    string_view v = view(s);\n"
+               "    s = string(\"another string, long enough for the heap\");\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n", "`v` points into the storage of `s`, which the assignment");
+    // The same inside a callee, on the caller's storage it was handed.
+    fails += refuses_saying(dir, "bc_inv_param",
+        "function grow_and_read(int[]* a) -> int { int* p = at(a, 0); push(a, 2); return *p; }\n"
+               "function main() -> int {\n"
+               "    int[] a;\n"
+               "    push(a, 1);\n"
+               "    return grow_and_read(&a) - 1;\n"
+               "}\n", "`p` points into the storage of `a`, which the call to `push`");
+    // A for-each's cursor points into its source: growing the source moves it.
+    fails += refuses_saying(dir, "bc_inv_foreach",
+        "function main() -> int {\n"
+               "    int[] a;\n"
+               "    push(a, 1);\n"
+               "    for a : x { int y = x; if (y < 3) { push(a, y + 1); } }\n"
+               "    return int(len(a)) - 3;\n"
+               "}\n", "points into the storage of `a`");
+    fails += accepts(dir, "bc_inv_retaken",
+        "function main() -> int {\n"
+               "    int[] a;\n"
+               "    push(a, 1);\n"
+               "    int* p = at(a, 0);\n"
+               "    push(a, 2);\n"
+               "    p =@ at(a, 0);\n"
+               "    return *p - 1;\n"
+               "}\n");
+    fails += accepts(dir, "bc_inv_not_read",
+        "function main() -> int {\n"
+               "    string s = make();\n"
+               "    string_view v = view(s);\n"
+               "    int n = int(len(v));\n"
+               "    s += \"x\";\n"
+               "    return n - 5;\n"
+               "}\n");
+    // A pointer to the variable itself survives: only its storage moves.
+    fails += accepts(dir, "bc_inv_addr",
+        "function main() -> int {\n"
+               "    int[] a;\n"
+               "    int[]* q = &a;\n"
+               "    push(q, 1);\n"
+               "    return int(len(*q)) - 1;\n"
+               "}\n");
+    fails += accepts(dir, "bc_inv_other",
+        "function main() -> int {\n"
+               "    int[] a;\n"
+               "    int[] b;\n"
+               "    push(b, 1);\n"
+               "    int* p = at(b, 0);\n"
+               "    for (int i = 0; i < 100; ++i) { push(a, i); }\n"
+               "    return *p - 1;\n"
+               "}\n");
+    // A FIELD of a plain struct is a part with storage of its own: a change to it ends views
+    // into it, and only into it.
+    fails += refuses_saying(dir, "bc_inv_field_push",
+        "struct Bag { int[] items; int n; };\n"
+               "function main() -> int {\n"
+               "    Bag b;\n"
+               "    push(b.items, 1);\n"
+               "    int* p = at(b.items, 0);\n"
+               "    for (int i = 0; i < 100; ++i) { push(b.items, i); }\n"
+               "    return *p - 1;\n"
+               "}\n", "`p` points into the storage of `b.items`, which the call to `push`");
+    fails += refuses_saying(dir, "bc_inv_field_assign",
+        "struct Named { string name; string other; };\n"
+               "function main() -> int {\n"
+               "    Named n;\n"
+               "    n.name = make();\n"
+               "    string_view v = view(n.name);\n"
+               "    n.name = string(\"another string, long enough for the heap\");\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n", "`v` points into the storage of `n.name`, which the assignment");
+    fails += refuses_saying(dir, "bc_inv_field_foreach",
+        "struct Bag { int[] items; int n; };\n"
+               "function main() -> int {\n"
+               "    Bag b;\n"
+               "    push(b.items, 1);\n"
+               "    for b.items : x { int y = x; if (y < 3) { push(b.items, y + 1); } }\n"
+               "    return int(len(b.items)) - 3;\n"
+               "}\n", "points into the storage of `b.items`");
+    // ... and a callee that changes a part says which: its caller's views into that part die.
+    fails += refuses_saying(dir, "bc_inv_field_callee",
+        "struct Two { int[] a; int[] b; };\n"
+               "function grow_b(Two* s) -> void { for (int i = 0; i < 100; ++i) { push(s.b, i); } }\n"
+               "function main() -> int {\n"
+               "    Two t;\n"
+               "    push(t.b, 1);\n"
+               "    int* p = at(t.b, 0);\n"
+               "    grow_b(&t);\n"
+               "    return *p - 1;\n"
+               "}\n", "`p` points into the storage of `t.b`, which the call to `grow_b`");
+    fails += accepts(dir, "bc_inv_field_callee_other",
+        "struct Two { int[] a; int[] b; };\n"
+               "function grow_b(Two* s) -> void { for (int i = 0; i < 100; ++i) { push(s.b, i); } }\n"
+               "function main() -> int {\n"
+               "    Two t;\n"
+               "    push(t.a, 1);\n"
+               "    int* p = at(t.a, 0);\n"
+               "    grow_b(&t);\n"
+               "    return *p - 1;\n"
+               "}\n");
+    // A part is the PATH to the array, not the first field: `w.s.b` is apart from `w.s.a`
+    // (ui_gl's glyph atlas: a cursor over `w.surface.pending` across `_atlas_add`, which
+    // pushes to `w.surface.atlas`).
+    fails += accepts(dir, "bc_inv_nested_part",
+        "struct In { int[] a; int[] b; };\n"
+               "struct Out { In s; };\n"
+               "function grow_a(Out* w) -> void { push(w.s.a, 9); }\n"
+               "function main() -> int {\n"
+               "    Out w;\n"
+               "    push(w.s.b, 1);\n"
+               "    int n = 0;\n"
+               "    for w.s.b : x { push(w.s.a, 7); grow_a(&w); n += x; }\n"
+               "    return n - 1;\n"
+               "}\n");
+    fails += refuses_saying(dir, "bc_inv_nested_same",
+        "struct In { int[] a; int[] b; };\n"
+               "struct Out { In s; };\n"
+               "function grow_b(Out* w) -> void { for (int i = 0; i < 100; ++i) { push(w.s.b, i); } }\n"
+               "function main() -> int {\n"
+               "    Out w;\n"
+               "    push(w.s.b, 1);\n"
+               "    int* p = at(w.s.b, 0);\n"
+               "    grow_b(&w);\n"
+               "    return *p - 1;\n"
+               "}\n", "`p` points into the storage of `w.s.b`, which the call to `grow_b`");
+    fails += accepts(dir, "bc_inv_field_other",
+        "struct Named { string name; string other; };\n"
+               "function main() -> int {\n"
+               "    Named n;\n"
+               "    n.other = make();\n"
+               "    string_view v = view(n.other);\n"
+               "    n.name = string(\"another string, long enough for the heap\");\n"
+               "    return int(len(v)) - 5;\n"
+               "}\n");
+    // A pointer to ANOTHER field of the struct a cursor walks: a part, not the whole (regex's
+    // DFA scratch: a for-each over `sc.start_terms` pushing through `&sc.touched`).
+    fails += accepts(dir, "bc_inv_other_field",
+        "struct Two { int[] a; int[] b; };\n"
+               "function walk(Two* s) -> int {\n"
+               "    int[]* q = &s.b;\n"
+               "    int n = 0;\n"
+               "    for s.a : x { push(q, 7); n += x; }\n"
+               "    return n;\n"
+               "}\n"
+               "function main() -> int {\n"
+               "    Two s;\n"
+               "    push(s.a, 1);\n"
+               "    int[]* q = &s.b;\n"
+               "    int n = 0;\n"
+               "    for s.a : x { push(q, 7); n += x; }\n"
+               "    return n + walk(&s) - 2;\n"
+               "}\n");
+    // A struct with a destructor manages its storage through its pointer fields, but a field
+    // owning storage of its own is still a part (phosphor's SpriteBatch: a cursor over `items`
+    // pushing into `staging`).
+    fails += accepts(dir, "bc_inv_dtor_sibling",
+        "struct Batch { int[] items; int[] staging; int id; };\n"
+               "destructor Batch { this.id = 0; }\n"
+               "function copy_out(Batch* b) -> void { for b.items : x { push(b.staging, x); } }\n"
+               "function main() -> int {\n"
+               "    Batch b;\n"
+               "    push(b.items, 1);\n"
+               "    for b.items : x { push(b.staging, x); }\n"
+               "    copy_out(&b);\n"
+               "    return int(len(b.staging)) - 2;\n"
+               "}\n");
+    fails += refuses_saying(dir, "bc_inv_dtor_same",
+        "struct Batch { int[] items; int[] staging; int id; };\n"
+               "destructor Batch { this.id = 0; }\n"
+               "function grow(Batch* b) -> void { for b.items : x { push(b.items, x); } }\n"
+               "function main() -> int { Batch b; push(b.items, 1); grow(&b); return 0; }\n",
+               "`x` points into the storage of `b.items`, which the call to `push`");
+    // A callee's result into a PART of its parameter says which: a change to that part at the
+    // caller ends it, a change to another part does not.
+    fails += refuses_saying(dir, "bc_inv_result_part",
+        "struct Two { int[] a; int[] b; };\n"
+               "function first_b(Two* t) -> int* { return at(t.b, 0); }\n"
+               "function grow_b(Two* t) -> void { for (int i = 0; i < 100; ++i) { push(t.b, i); } }\n"
+               "function main() -> int {\n"
+               "    Two t;\n"
+               "    push(t.b, 5);\n"
+               "    int* p = first_b(&t);\n"
+               "    grow_b(&t);\n"
+               "    return *p - 5;\n"
+               "}\n", "`p` points into the storage of `t.b`, which the call to `grow_b`");
+    fails += accepts(dir, "bc_inv_result_part_other",
+        "struct Two { int[] a; int[] b; };\n"
+               "function first_a(Two* t) -> int* { return at(t.a, 0); }\n"
+               "function grow_b(Two* t) -> void { for (int i = 0; i < 100; ++i) { push(t.b, i); } }\n"
+               "function main() -> int {\n"
+               "    Two t;\n"
+               "    push(t.a, 5);\n"
+               "    int* p = first_a(&t);\n"
+               "    grow_b(&t);\n"
+               "    return *p - 5;\n"
+               "}\n");
+    fails += refuses_saying(dir, "bc_inv_dtor_result_part",
+        "struct Batch { int[] items; int[] staging; int id; };\n"
+               "destructor Batch { this.id = 0; }\n"
+               "function first_item(Batch* b) -> int* { return at(b.items, 0); }\n"
+               "function main() -> int {\n"
+               "    Batch b;\n"
+               "    push(b.items, 5);\n"
+               "    int* p = first_item(&b);\n"
+               "    for (int i = 0; i < 100; ++i) { push(b.items, i); }\n"
+               "    return *p - 5;\n"
+               "}\n", "`p` points into the storage of `b.items`, which the call to `push`");
+    // Which array grows depends on a value: a warning, naming the call.
+    {
+        PhormRun r = compile(dir, "bc_inv_may", program(
+            "function main() -> int {\n"
+                   "    int[] a;\n"
+                   "    int[] b;\n"
+                   "    push(a, 1);\n"
+                   "    push(b, 1);\n"
+                   "    int* p = at(a, 0);\n"
+                   "    int k = int(len(b));\n"
+                   "    int[]* q = k == 1 ? &b : &a;\n"
+                   "    push(q, 2);\n"
+                   "    return *p - 1;\n"
+                   "}\n"));
+        int f = ok("bc_inv_may: a warning, not an error",
+                   r.ran && contains(r.err, string("warning")) && !contains(r.err, string("error")) &&
+                   contains(r.err, string("storage of `a`")));
+        if (f != 0) { print(`bc_inv_may: exit {r.exitCode}\n{r.err}`); }
+        fails += f;
+    }
+
+    must(remove_all(dir));
+    return fails;
+}

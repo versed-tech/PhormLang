@@ -1,0 +1,98 @@
+// synth_copy_import_selftest.phorm -- a synthesized copy constructor keeps its const source
+// through a pmod. A struct with no copy constructor of its own copies through a synthesized
+// `T(const T* src)`, C++'s implicit `T(const T&)`, so a const value of it copies. A module that
+// copies another module's struct builds that body in its own image, and the body declared its
+// source as a mutable `T*`: an importer of THAT image read it as a hand-written `T(T* src)`,
+// C++'s `T(T&)`, and refused to copy a const one. The first, cold build passed and every warm
+// build after it failed.
+import string;
+import fs;
+import testkit;
+import test_env;
+
+// Pt is shaped as the compiler module's CompileResult, where this was found: arrays of structs
+// whose copy is synthesized too, and a field whose copy constructor is hand-written.
+const char* OWNER = "import array;
+import string;
+export struct Item { string s; }
+export struct Bag { int[] xs; }
+function Bag(const Bag* src) -> Bag {
+    Bag b;
+    b.xs = src.xs;
+    return b;
+}
+export struct Pt { Item[] items; Bag bag; string name; int x; }
+export function make_pt(int x) -> Pt {
+    Pt p;
+    Item it;
+    it.s = \"one\";
+    push(p.items, it);
+    push(p.bag.xs, x);
+    p.name = \"pt\";
+    p.x = x;
+    return p;
+}
+";
+
+// Copies the owner's struct in an actor: actor code is charged for preemption, so this module
+// builds charging versions of what the actor reaches, the owner's copy constructor among them,
+// and its image carries them (the lsp module, with its document actor, is where it was seen).
+const char* COPIER = "import array;
+import string;
+import umap;
+import synth_copy_owner;
+export function twin(const Pt p) -> Pt {
+    Pt c = p;
+    return c;
+}
+export function kept(const Pt p) -> int {
+    umap<string, Pt> m;
+    set(m, \"k\", p);
+    Pt[] all;
+    push(all, p);
+    return int(len(m)) + int(len(all));
+}
+int g_kept = 0;
+actor keeper() receives int {
+    int n = receive();
+    const Pt p = make_pt(n);
+    g_kept = kept(p) + twin(p).x;
+}
+export function kept_in_actor(int n) -> int {
+    actor<keeper>* a = spawn(keeper);
+    send(a, n);
+    while (alive(a)) { }
+    return g_kept;
+}
+";
+
+const char* USER = "import synth_copy_owner;
+import synth_copy_copier;
+function main() -> int {
+    const Pt a = make_pt(4);
+    Pt b = a;
+    Pt c = twin(a);
+    return b.x + c.x == 8 && kept(a) == 2 && kept_in_actor(4) == 6 ? 0 : 1;
+}
+";
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    const string dir = scratch_dir("synth_copy_import");
+    must(write_text(join(dir, "synth_copy_owner.phorm"), OWNER));
+    must(write_text(join(dir, "synth_copy_copier.phorm"), COPIER));
+    const string upath = join(dir, "synth_copy_user.phorm");
+    must(write_text(upath, USER));
+
+    // No pmods yet: both modules compile from source.
+    const PhormRun cold = run_phorm(["-O2", upath]);
+    fails += ok(`a cold build copies a const imported struct ({cold.exitCode}: {cold.err})`,
+                cold.ran && cold.exitCode == 0);
+    // From the pmods the cold run wrote, the copier's among them.
+    const PhormRun warm = run_phorm(["-O2", upath]);
+    fails += ok(`and a warm one ({warm.exitCode}: {warm.err})`, warm.ran && warm.exitCode == 0);
+
+    must(remove_all(dir));
+    return fails;
+}

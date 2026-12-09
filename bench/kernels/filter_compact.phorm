@@ -1,0 +1,32 @@
+// Stream compaction -- bench tool input (pure module, no imports).
+//
+// Keep the elements that pass a test and write them out densely. The write
+// index advances only on a kept element, so it is a loop-carried value that is
+// NOT an induction variable: the store address depends on every earlier
+// predicate. The input is pseudo-random and the threshold sits mid-range, so the
+// keep branch is close to a coin flip.
+//
+// The threshold moves with the outer iteration, so successive passes keep a
+// different subset and the call cannot be hoisted out of the timer.
+
+export function filter_compact(int* dst, int* src, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int thr = 112 + (t % 8) * 4;
+        int k = 0;
+        int i = 0;
+        while (i < n) {
+            int v = src[i];
+            if (v > thr) {
+                dst[k] = v;
+                ++k;
+            }
+            ++i;
+        }
+        acc += k;
+        if (k > 0) { acc += dst[k - 1]; }
+        ++t;
+    }
+    return acc;
+}

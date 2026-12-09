@@ -1,0 +1,386 @@
+// The GL surface's key mapping, gated WITHOUT a window.
+//
+// Importing ui_gl does not open anything, so the pure half tests exactly like
+// the terminal decoder does. Nothing here touches raylib state, so it runs
+// headless and in CI.
+
+import std;
+import ui;
+import ui_cmd;
+import ui_gl;
+import testkit;   // eq_i / ok, and the result line via #on_exit
+
+int _fails = 0;
+
+function main() -> int {
+    int fails = 0;
+
+    // --- named keys --------------------------------------------------------
+    fails += ok("Enter", gl_key_map(KEY_ENTER, MOD_NONE).code == KeyCode::Enter());
+    fails += ok("keypad Enter is Enter", gl_key_map(KEY_KP_ENTER, MOD_NONE).code == KeyCode::Enter());
+    fails += ok("Tab", gl_key_map(KEY_TAB, MOD_NONE).code == KeyCode::Tab());
+    fails += ok("Esc", gl_key_map(KEY_ESCAPE, MOD_NONE).code == KeyCode::Esc());
+    fails += ok("Up", gl_key_map(KEY_UP, MOD_NONE).code == KeyCode::Up());
+    fails += ok("PageDown", gl_key_map(KEY_PAGE_DOWN, MOD_NONE).code == KeyCode::PageDown());
+    fails += ok("Delete", gl_key_map(KEY_DELETE, MOD_NONE).code == KeyCode::Delete());
+
+    // --- punctuation arrives as itself -------------------------------------
+    // The kit's numbering puts printables at their ASCII value precisely so a
+    // binding on punctuation can exist, and the VK table has to rescue each one
+    // it uses: in VK space `[` is OEM_4 and `]` is OEM_6, nowhere near 91 and 93.
+    // Miss one and the chord matches nothing while reading as merely unbound.
+    // The VK translation is the layer that drops keys, and the cases below start
+    // at `gl_key_map`, AFTER it -- so the whole punctuation row is checked here,
+    // in both directions, rather than only the keys someone has bound.
+    //
+    // The expected values are spelled out HERE rather than read from the kit's
+    // own constants: a check fed the table it is checking passes on a table that
+    // is wrong.
+    int<22> punct = [
+        186, ';',   187, '=',   188, ',',   189, '-',   190, '.',   191, '/',
+        192, '`',   219, '[',   220, '\\',  221, ']',   222, '\''
+    ];
+    for (size_t i = 0; i < len(punct); i += 2) {
+        fails += eq_i(`VK {punct[i]} types {char(punct[i + 1])}`,
+                      vk_to_key(punct[i]), punct[i + 1]);
+        fails += eq_i(`and {char(punct[i + 1])} comes back as VK {punct[i]}`,
+                      key_to_vk(punct[i + 1]), punct[i]);
+    }
+    // AND THE WHOLE WAY THROUGH, which is what a binding depends on: from the VK
+    // Windows delivers to the chord `is_chord` matches.
+    fails += ok("Ctrl+backslash survives the whole path",
+                is_chord(gl_key_map(vk_to_key(220), MOD_CTRL), '\\', MOD_CTRL));
+
+    fails += ok("[ is a character", gl_key_map(KEY_LEFT_BRACKET, MOD_CTRL).code
+                    == KeyCode::Char());
+    fails += ok("and is the one typed",
+                gl_key_map(KEY_LEFT_BRACKET, MOD_CTRL).ch == u32(u8('[')));
+    fails += ok("] likewise", gl_key_map(KEY_RIGHT_BRACKET, MOD_CTRL).ch
+                    == u32(u8(']')));
+    // THE WHOLE POINT IS THE CHORD, so it is asserted as a chord rather than as
+    // two fields that happen to look right.
+    fails += ok("Ctrl+] is a chord a binding can match",
+                is_chord(gl_key_map(KEY_RIGHT_BRACKET, MOD_CTRL), ']', MOD_CTRL));
+    fails += ok("and Ctrl+[ is the other one",
+                is_chord(gl_key_map(KEY_LEFT_BRACKET, MOD_CTRL), '[', MOD_CTRL));
+
+    // --- the keypad is two keyboards ---------------------------------------
+    // A laptop has no separate navigation cluster, so keypad 7 with NumLock
+    // off IS Home -- and GLFW reports the physical key either way, so without
+    // this resolve those keys map to Unknown and are silently dropped: the
+    // binding looks fine and the key never arrives.
+    {
+        fails += ok("keypad 7 is Home with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_7, false), MOD_NONE).code
+                        == KeyCode::Home());
+        fails += ok("keypad 1 is End with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_1, false), MOD_NONE).code
+                        == KeyCode::End());
+        fails += ok("keypad 9 is PageUp with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_9, false), MOD_NONE).code
+                        == KeyCode::PageUp());
+        fails += ok("keypad 3 is PageDown with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_3, false), MOD_NONE).code
+                        == KeyCode::PageDown());
+        fails += ok("keypad 8 is Up with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_8, false), MOD_NONE).code
+                        == KeyCode::Up());
+        fails += ok("keypad 2 is Down with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_2, false), MOD_NONE).code
+                        == KeyCode::Down());
+        fails += ok("keypad 4 is Left with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_4, false), MOD_NONE).code
+                        == KeyCode::Left());
+        fails += ok("keypad 6 is Right with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_6, false), MOD_NONE).code
+                        == KeyCode::Right());
+        fails += ok("keypad 0 is Insert with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_0, false), MOD_NONE).code
+                        == KeyCode::Insert());
+        fails += ok("keypad . is Delete with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_DECIMAL, false), MOD_NONE).code
+                        == KeyCode::Delete());
+
+        // Modifiers survive the resolve, which is the whole reason it happens
+        // at the key rather than as separate arms in the mapping: Ctrl+Home
+        // from the keypad has to be the SAME event as Ctrl+Home from a full
+        // keyboard, or bindings would need two entries each.
+        KeyEvent ch = gl_key_map(gl_keypad_resolve(KEY_KP_7, false), MOD_CTRL);
+        fails += ok("keypad Ctrl+Home keeps Ctrl", ch.code == KeyCode::Home()
+                                                   && ch.mods == MOD_CTRL);
+
+        // With NumLock ON the digit is text: the key resolves to itself, maps
+        // to Unknown, and is dropped so the character queue delivers it. Were
+        // this to map to Home as well, typing a number on the keypad would
+        // jump the view on every digit.
+        fails += ok("keypad 7 is not Home with NumLock on",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_7, true), MOD_NONE).code
+                        == KeyCode::Unknown());
+        fails += eq_i("NumLock on leaves the key alone",
+                      gl_keypad_resolve(KEY_KP_7, true), KEY_KP_7);
+
+        // KP_5 is the hole in the middle of the cluster: no meaning with
+        // NumLock off, so it stays itself and is dropped.
+        fails += ok("keypad 5 has no navigation meaning",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_5, false), MOD_NONE).code
+                        == KeyCode::Unknown());
+
+        // Non-keypad keys pass through untouched in both states.
+        fails += eq_i("Home is unchanged, NumLock off",
+                      gl_keypad_resolve(KEY_HOME, false), KEY_HOME);
+        fails += eq_i("letter is unchanged, NumLock off",
+                      gl_keypad_resolve(KEY_A, false), KEY_A);
+        // Keypad Enter means Enter regardless: it is not part of the nav
+        // cluster and NumLock does not change it.
+        fails += ok("keypad Enter is Enter with NumLock off",
+                    gl_key_map(gl_keypad_resolve(KEY_KP_ENTER, false), MOD_NONE).code
+                        == KeyCode::Enter());
+    }
+
+    // --- function keys -----------------------------------------------------
+    fails += ok("F1", gl_key_map(KEY_F1, MOD_NONE).code == KeyCode::F1());
+    fails += ok("F5", gl_key_map(KEY_F1 + 4, MOD_NONE).code == KeyCode::F5());
+    fails += ok("F12", gl_key_map(KEY_F12, MOD_NONE).code == KeyCode::F12());
+
+    // --- letters are the LOWERCASE base, shift in mods ---------------------
+    // Same convention the terminal decoder produces, so one binding table
+    // serves both surfaces. If these ever disagree, every chord needs two
+    // entries and the shared KeyEvent stops paying for itself.
+    {
+        KeyEvent a = gl_key_map(KEY_A, MOD_NONE);
+        fails += ok("A is Char", a.code == KeyCode::Char());
+        fails += eq_i("A is lowercase 'a'", int(a.ch), 97);
+        KeyEvent z = gl_key_map(KEY_Z, MOD_NONE);
+        fails += eq_i("Z is lowercase 'z'", int(z.ch), 122);
+    }
+
+    // --- chords ------------------------------------------------------------
+    // The whole point of the exercise: these are unrepresentable in a legacy
+    // terminal (Ctrl+I is Tab, Ctrl+Shift+anything does not exist) and are
+    // ordinary here.
+    fails += ok("Ctrl+S", is_chord(gl_key_map(KEY_A + 18, MOD_CTRL), 's', MOD_CTRL));
+    fails += ok("Ctrl+Shift+P",
+                is_chord(gl_key_map(KEY_A + 15, MOD_CTRL | MOD_SHIFT), 'p', MOD_CTRL | MOD_SHIFT));
+    {
+        KeyEvent k = gl_key_map(KEY_TAB, MOD_CTRL);
+        fails += ok("Ctrl+Tab is distinguishable", k.code == KeyCode::Tab() && has_ctrl(k));
+    }
+    {
+        KeyEvent k = gl_key_map(KEY_ENTER, MOD_SHIFT);
+        fails += ok("Shift+Enter is distinguishable", k.code == KeyCode::Enter() && has_shift(k));
+    }
+    {
+        KeyEvent k = gl_key_map(KEY_F1 + 4, MOD_CTRL | MOD_SHIFT);
+        fails += ok("Ctrl+Shift+F5", k.code == KeyCode::F5() && has_ctrl(k) && has_shift(k));
+    }
+
+    // --- modifier keys are state, not events -------------------------------
+    fails += ok("ctrl is a modifier", gl_is_modifier(KEY_LEFT_CONTROL));
+    fails += ok("right alt is a modifier", gl_is_modifier(KEY_RIGHT_ALT));
+    fails += ok("super is a modifier", gl_is_modifier(KEY_LEFT_SUPER));
+    fails += ok("a letter is not a modifier", !gl_is_modifier(KEY_A));
+    fails += ok("F1 is not a modifier", !gl_is_modifier(KEY_F1));
+
+    // --- text suppression --------------------------------------------------
+    // raylib reports a chord through BOTH queues. Without this, Ctrl+S would
+    // fire the shortcut AND type an 's' into the focused input.
+    fails += ok("plain text allowed", gl_text_allowed(MOD_NONE));
+    fails += ok("shift still types", gl_text_allowed(MOD_SHIFT));
+    fails += ok("ctrl suppresses text", !gl_text_allowed(MOD_CTRL));
+    fails += ok("alt suppresses text", !gl_text_allowed(MOD_ALT));
+
+    // --- printable keys, not just letters -----------------------------------
+    // raylib reports printable keys by their ASCII VALUE. Handling only A-Z
+    // silently dropped every digit and punctuation chord: Ctrl+= and Ctrl+-
+    // parsed into perfectly good bindings that no keypress could ever match,
+    // so the zoom commands looked unbound rather than broken.
+    {
+        KeyEvent eq = gl_key_map(61, MOD_CTRL);          // '='
+        fails += ok("Ctrl+= reaches the app", is_chord(eq, '=', MOD_CTRL));
+        KeyEvent mi = gl_key_map(45, MOD_CTRL);          // '-'
+        fails += ok("Ctrl+- reaches the app", is_chord(mi, '-', MOD_CTRL));
+        KeyEvent d7 = gl_key_map(55, MOD_CTRL);          // '7'
+        fails += ok("Ctrl+7 reaches the app", is_chord(d7, '7', MOD_CTRL));
+        KeyEvent sl = gl_key_map(47, MOD_CTRL);          // '/'
+        fails += ok("Ctrl+/ reaches the app", is_chord(sl, '/', MOD_CTRL));
+        KeyEvent sp = gl_key_map(32, MOD_CTRL);          // space
+        fails += ok("Ctrl+Space reaches the app", is_chord(sp, ' ', MOD_CTRL));
+
+        // Keypad zoom keys land on the same characters as the main row.
+        fails += ok("keypad minus is '-'",
+                    is_chord(gl_key_map(KEY_KP_SUBTRACT, MOD_CTRL), '-', MOD_CTRL));
+        fails += ok("keypad plus is '+'",
+                    is_chord(gl_key_map(KEY_KP_ADD, MOD_CTRL), '+', MOD_CTRL));
+    }
+
+    // --- surface and binding must agree on the SAME key ---------------------
+    // The real defect was a MISMATCH between two halves that were each fine in
+    // isolation, which is why neither side's own tests caught it. Assert the
+    // round trip: what the binding parses is what the surface produces.
+    {
+        fails += ok("ctrl+= round trips",
+                    is_chord(gl_key_map(61, MOD_CTRL), '=', MOD_CTRL)
+                    && parse_chord("ctrl+=").ch == gl_key_map(61, MOD_CTRL).ch);
+        fails += ok("ctrl+- round trips",
+                    parse_chord("ctrl+-").ch == gl_key_map(45, MOD_CTRL).ch);
+        fails += ok("ctrl+a round trips",
+                    parse_chord("ctrl+a").ch == gl_key_map(KEY_A, MOD_CTRL).ch);
+        // '+' is both separator and key -- "ctrl++" must reach the plus key.
+        fails += ok("ctrl++ parses to the plus key",
+                    is_chord(parse_chord("ctrl++"), '+', MOD_CTRL));
+        fails += ok("bare + parses", is_chord(parse_chord("+"), '+', MOD_NONE));
+    }
+
+    // --- unmapped keys are Unknown, never a stray Char ---------------------
+    fails += ok("unmapped is Unknown", gl_key_map(9999, MOD_NONE).code == KeyCode::Unknown());
+
+    // --- glyph atlas ---------------------------------------------------------
+    //
+    // The BOOKKEEPING is testable without a window; the rasterizing is not.
+    // What matters here is that the baseline set covers what a UI draws before
+    // anyone types anything unusual, and that it does NOT silently already
+    // contain the scripts the growth path exists to fetch -- a seed that
+    // quietly covered everything would make the growth code dead and untested.
+    // A GlWindow that was never entered. The atlas bookkeeping is exactly the
+    // part that does not need a window -- it decides WHICH codepoints to ask
+    // for, and only the rasterizing needs a GL context -- so a default-
+    // constructed one is the honest way to test it, and the surface's `open`
+    // flag is what keeps the loading paths from running against it.
+    GlWindow win = GlWindow();
+    fails += ok("atlas seeds itself", gl_atlas_size(&win) > 200);
+    fails += ok("ascii seeded", gl_atlas_has(&win, 'A'));
+    fails += ok("latin-1 seeded", gl_atlas_has(&win, 0xE9));       // e acute
+    fails += ok("arrows seeded", gl_atlas_has(&win, 0x2192));
+    // BOX DRAWING: THE ELEVEN A TABLE DRAWS, NOT THE BLOCK THEY LIVE IN. The
+    // whole 0x2500..0x25D0 range is 208 codepoints, nearly half the atlas, and
+    // each costs raylib warnings per face per load; only ui_table draws box
+    // characters, so the seed names the ones it USES. A table rule and its
+    // corners are in, a shade block a few dozen codepoints away is not.
+    fails += ok("the table's box glyphs are seeded", gl_atlas_has(&win, 0x2500));
+    fails += ok("corners too",
+                gl_atlas_has(&win, 0x250C) && gl_atlas_has(&win, 0x2518));
+    fails += ok("but NOT the rest of the block", !gl_atlas_has(&win, 0x2591));
+    fails += ok("CJK NOT seeded", !gl_atlas_has(&win, 0x4E2D));
+    fails += ok("emoji NOT seeded", !gl_atlas_has(&win, 0x1F600));
+
+    // Idempotent: asking twice must not re-seed and double the set.
+    int firstSize = gl_atlas_size(&win);
+    fails += eq_i("seeding happens once", gl_atlas_size(&win), firstSize);
+
+    // TWO WINDOWS HAVE TWO ATLASES. Nothing here opens either one, so this is a
+    // statement about ownership rather than about rendering.
+    GlWindow other = GlWindow();
+    fails += eq_i("a second window seeds its own atlas",
+                  gl_atlas_size(&other), firstSize);
+    fails += ok("and they are separate objects",
+                gl_atlas_has(&other, 'A') && gl_atlas_has(&win, 'A'));
+
+    // --- FX knobs ------------------------------------------------------------
+    //
+    // The knob set is OPEN, because shader hot-reload can load a shader declaring
+    // a uniform (`uCurvature`) no fixed field names. Checked without a window:
+    // setting a value and reading it back is bookkeeping, and only the UPLOAD
+    // needs a GL context.
+    {
+        GlWindow k = GlWindow();
+        // A name nothing has mentioned reads as 0 rather than failing: a knob
+        // that does not exist and a knob at rest are the same thing to a shader.
+        fails += ok("an unset knob reads zero",
+                    gl_effects_get(&k, "uGlow") == float(0.0));
+
+        gl_effects_set(&k, "uGlow", 0.5);
+        fails += ok("a knob round-trips",
+                    gl_effects_get(&k, "uGlow") == float(0.5));
+        gl_effects_set(&k, "uGlow", 0.25);
+        fails += ok("and setting it again replaces rather than appends",
+                    gl_effects_get(&k, "uGlow") == float(0.25));
+        fails += eq_i("so the list holds one entry",
+                      int(len(gl_effects_knobs(&k))), 1);
+
+        // A uniform this module has never heard of. It is accepted, held, and reported -- and
+        // with no shader loaded its location is unresolved, which is the same
+        // state a knob has when the running shader simply does not declare it.
+        gl_effects_set(&k, "uCurvature", 0.4);
+        fails += ok("an unknown uniform is accepted",
+                    gl_effects_get(&k, "uCurvature") == float(0.4));
+        string[] names = gl_effects_knobs(&k);
+        fails += eq_i("and is listed", int(len(names)), 2);
+        fails += eq_s("in the order it was added", names[1], "uCurvature");
+
+        // Separate windows, separate knobs -- the same ownership claim the
+        // atlas check above makes, on the other half of the struct.
+        GlWindow k2 = GlWindow();
+        fails += ok("another window does not see it",
+                    gl_effects_get(&k2, "uCurvature") == float(0.0));
+    }
+
+    // --- where text sits inside its cell -----------------------------------
+    //
+    // Text drawn at the cell's TOP EDGE piles all the slack under it, so a row
+    // background looks shifted up by half a line.
+    //
+    // Only the ARITHMETIC is gated here (`gl_text_dy`): reading a glyph's
+    // metrics needs a rasterized face and a window, deciding what to do with four
+    // integers does not. The clamp is the half a face nobody here has tried
+    // would break.
+    {
+        // The real numbers, measured off a palette shot at font 18: a 21px
+        // cell, a cap box 13 tall starting at the line box top, and a 'g'
+        // reaching 17 down. Centring the cap gives 4, which leaves the
+        // descender landing exactly on the cell's last pixel.
+        fails += eq_i("the cap box is centred in the cell",
+                      gl_text_dy(21, 0, 13, 17), 4);
+
+        // Centring the LINE BOX instead moves it only one pixel: the descender
+        // reserve is most of the gap under a string like "Show all commands".
+        i32 lineBoxSplit = (21 - 18) / 2;   // cell 21, line box 18
+        fails += ok("and that is more than splitting the leading",
+                    gl_text_dy(21, 0, 13, 17) > lineBoxSplit);
+
+        // THE CLAMP. A face whose descender is deep enough that centring would
+        // push ink into the row below gives up the centring -- text a pixel
+        // high is a look, text colliding with the next row is a bug.
+        fails += eq_i("a deep descender wins over centring",
+                      gl_text_dy(21, 0, 13, 21), 0);
+        fails += ok("and never goes negative",
+                    gl_text_dy(21, 0, 13, 40) >= i32(0));
+
+        // A face that reports no cap box at all: leave the text where it was
+        // rather than centring on a measurement that is not one.
+        fails += eq_i("an unmeasurable face is left alone",
+                      gl_text_dy(21, 0, 0, 17), 0);
+
+        // It scales with the cell, which is the whole reason it is derived
+        // rather than a constant -- this kit changes font size at runtime.
+        fails += ok("a taller cell centres further down",
+                    gl_text_dy(42, 0, 13, 17) > gl_text_dy(21, 0, 13, 17));
+
+        // A cap box that does not start at the line box top is offset by that
+        // much: the glyph is positioned by its LINE BOX, not by its ink.
+        fails += eq_i("the cap's own offset is taken out",
+                      gl_text_dy(30, 3, 13, 20), 5);
+    }
+    {
+        // MEASURING THE RASTERIZER IS NOT MEASURING THE FACE. An antialiased
+        // bitmap carries a row of partial coverage past the cap, so 'M' measures a
+        // pixel TALLER than the cap height and starts a pixel HIGHER than the cap
+        // top -- two errors that nearly cancel in `(cellH - capH) / 2 - capTop`.
+        // Over 8..40px on Consolas the two routes disagree by one pixel at 16 of
+        // 33 sizes; 18px is not one of them.
+        //
+        // Consolas at 16px, cellH 19. Bitmap: 'M' measures 11 tall starting at
+        // 0. Tables: cap height 10 starting at 1 (ascender 11 less the cap).
+        // Neither clamps -- the descender reaches 15 and 19 is the cell.
+        fails += eq_i("the bitmap route puts 16px text at 4",
+                      gl_text_dy(19, 0, 11, 15), 4);
+        fails += eq_i("the tables put it at 3, one pixel higher",
+                      gl_text_dy(19, 1, 10, 15), 3);
+        // No golden catches this: the shot set runs at 18px, and G4's two
+        // font-smaller steps land on 14px -- both sizes where the two routes
+        // agree.
+    }
+
+    // No result line here: testkit's #on_exit prints it, covering every return
+    // path rather than just this one.
+    return fails;
+}

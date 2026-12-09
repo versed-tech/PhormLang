@@ -1,0 +1,271 @@
+// The specialization store's paths and states, each on purpose. Compiles the fixture in
+// specstore/ in a child phorm with --flag compile-trace=1 and checks the "[spec]" lines:
+// which site keyed or filled an entry, and which state every serve request met. Four arms:
+//
+//   serial cold   one pool thread, fresh copy: every site that fills an entry -- a
+//                 backend job, a module's init, a module's exported synthesized members
+//                 before its interface, the backend tail, an on-demand build, on-demand
+//                 lifecycle glue, comptime -- plus the key sites and the absent / filled
+//                 serves. Deterministic because nothing runs concurrently.
+//   warm          the same copy again: entries filled from module images.
+//   scheduled     parallel, with the spec-hold-* flags ordering the modules so that a
+//                 consumer asks for a specialization while another module is still building
+//                 it, and waits for that build rather than making its own: a #run's (the
+//                 first module to need it, with no upstream module having built it) and a
+//                 sibling's backend job.
+//   tail-held     ss_box's backend tail held until ss_comptime's front end is done, so
+//                 its comptime meets ss_box's bodies published with no backend tail behind
+//                 them. A compile of its own: a module's backend waits for its imports'
+//                 tails (their backend facts), so ss_right's held job cannot start while
+//                 ss_box's tail is held, and the steal the scheduled arm's ss_steal makes
+//                 would never come.
+//
+// Not asserted: a steal that runs the producer job itself rather than waiting on a worker
+// already running it (keyed-steal-ran-*), and a steal that finds no job yet (-nojob-).
+// Which thread starts a queued job is the pool's choice and no hook can make it; the
+// consumer's handling after the steal is the same code either way.
+//
+// The fixture is cold because each arm copies it fresh; the std modules are whatever the
+// run provides. A child inherits the runner's environment: under its cold mode,
+// force-recompile comes with a recompile-since epoch, and a pmod written after the epoch
+// is reused, so the warm arm still serves this fixture's modules from their images.
+import array;
+import string;
+import umap;
+import fs;
+import process;
+import testkit;
+import test_env;
+
+struct Compile {
+    bool ran;
+    int exitCode;
+    string out;
+    string err;
+    string trace;
+};
+
+function copy_fixture(string name) -> string {
+    string dir = scratch_dir(string("specstore_selftest_") + name);
+    string src = join(join(scripts_dir(), "selftests"), "specstore");
+    FsResult<Array<DirEntry>> ls = list_dir(src);
+    if (ls.tag != FsResult<Array<DirEntry>>::ok) { return ""; }
+    for ls.ok : e {
+        if (e.is_file && ends_with(e.name, string(".phorm"))) { must(copy(e.path, join(dir, e.name))); }
+    }
+    return dir;
+}
+
+function read_traces(string dir) -> string {
+    string all;
+    FsResult<Array<DirEntry>> ls = list_dir(dir);
+    if (ls.tag != FsResult<Array<DirEntry>>::ok) { return all; }
+    for ls.ok : e {
+        FsResult<string> t = read_text(e.path);
+        if (t.tag == FsResult<string>::ok) { all += t.ok; }
+    }
+    return all;
+}
+
+function compile_fixture(string dir, string traceName, string threads, string[] flags) -> Compile {
+    Compile result;
+    string bin = phorm_bin();
+    if (bin.len() == 0 || dir.len() == 0) { return result; }
+    string traceDir = join(dir, traceName);
+    must(remove_all(traceDir));
+    must(mkdir(traceDir));
+    string[] argv;
+    argv.push(bin);
+    argv.push(string("--flag"));
+    argv.push(string("compile-trace=1"));
+    argv.push(string("--flag"));
+    argv.push(string("trace-dir=") + traceDir);
+    for flags : f { argv.push(f); }
+    argv.push(join(dir, "specstore_cover.phorm"));
+    RunOpts opts = RunOpts();
+    opts.timeout_ms = 120000;
+    opts.env_keys.push("PHORM_MODULES_PATH");
+    opts.env_vals.push(join(scripts_dir(), "modules"));
+    opts.env_keys.push("PHORM_PARALLEL_THREADS");
+    opts.env_vals.push(threads);
+    ProcResult<ProcessResult> r = process.run(&argv, opts);
+    if (r.tag != ProcResult<ProcessResult>::ok) { return result; }
+    ProcessResult pr = move(r.ok);
+    result.ran = true;
+    result.exitCode = pr.exit_code;
+    result.out = len(pr.stdout) > size_t(0) ? string(begin(pr.stdout), len(pr.stdout)) : string("");
+    result.err = len(pr.stderr) > size_t(0) ? string(begin(pr.stderr), len(pr.stderr)) : string("");
+    result.trace = read_traces(traceDir);
+    return result;
+}
+
+// Is there one trace line containing both `a` and `b`?
+function has_line(string trace, string a, string b) -> bool {
+    size_t start = 0;
+    while (start < len(trace)) {
+        size_t end = find(trace, string("\n"), start);
+        if (end == NPOS) { end = len(trace); }
+        string line = substr(trace, start, end - start);
+        if (contains(line, a) && contains(line, b)) { return true; }
+        start = end + 1;
+    }
+    return false;
+}
+
+// The distinct flag values `typeName` is published with, across every payload dumped in `dir`
+// (payload-dump-dir writes one `<type> <flags>` line per type a payload carries).
+function flag_values(string dir, string typeName) -> string[] {
+    string[] values;
+    FsResult<Array<DirEntry>> ls = list_dir(dir);
+    if (ls.tag != FsResult<Array<DirEntry>>::ok) { return values; }
+    string prefix = typeName + " ";
+    for ls.ok : e {
+        if (!ends_with(e.name, string(".flags"))) { continue; }
+        FsResult<string> t = read_text(e.path);
+        if (t.tag != FsResult<string>::ok) { continue; }
+        size_t start = 0;
+        while (start < len(t.ok)) {
+            size_t end = find(t.ok, string("\n"), start);
+            if (end == NPOS) { end = len(t.ok); }
+            string line = substr(t.ok, start, end - start);
+            if (starts_with(line, prefix)) {
+                string value = substr(line, len(prefix), len(line) - len(prefix));
+                bool seen = false;
+                for values : v { if (v == value) { seen = true; } }
+                if (!seen) { values.push(value); }
+            }
+            start = end + 1;
+        }
+    }
+    return values;
+}
+
+function check_ran(string what, Compile c) -> int {
+    int fails = 0;
+    fails += ok(`{what}: the child ran`, c.ran);
+    fails += eq_i(`{what}: exits 0`, c.exitCode, 0);
+    fails += ok(`{what}: the program computes its value`, contains(c.out, string("specstore_cover: ok")));
+    fails += ok(`{what}: wrote a compile trace`, contains(c.trace, string("[spec]")));
+    if (fails > 0) { print(c.out); print(c.err); }
+    return fails;
+}
+
+function expect(string what, Compile c, string a, string b) -> int {
+    return ok(`{what}: a line with "{a}" and "{b}"`, has_line(c.trace, a, b));
+}
+
+function main() -> int {
+    // Each arm's checks are the point: one that did not run is a path left untested.
+    expect_checks(45);
+    int fails = 0;
+    fails += ok("GATE_PHORM_BIN is published by the runner", phorm_bin().len() > 0);
+    string[] none;
+
+    // Serial cold: every fill site, both key sites, absent and filled serves.
+    string serialDir = copy_fixture("serial");
+    string payloadDir = join(serialDir, "payloads");
+    string[] dump;
+    dump.push(string("--flag"));
+    dump.push(string("payload-dump-dir=") + payloadDir);
+    Compile cold = compile_fixture(serialDir, "trace_cold", "1", dump);
+    string sc = "serial cold";
+    fails += check_ran(sc, cold);
+    // One type, one set of flags in every payload that carries it. The program's map literal
+    // runs at compile time, during type checking, and publishes umap<string,int>'s
+    // specializations before anything has copied a UMapBucket<string,int>; those must not
+    // carry it with HAS_DESTRUCTOR alone while later payloads have its copy and move traits.
+    string[] bucketFlags = flag_values(payloadDir, "UMapBucket<string.string,int>@umap[string@string,int@__builtin__]");
+    fails += eq_i(`{sc}: every payload carries UMapBucket<string,int> with the same flags`,
+                  int(len(bucketFlags)), 1);
+    if (len(bucketFlags) != 1) { for bucketFlags : v { print(`  seen: {v}`); } }
+    fails += expect(sc, cold, "fill site=backend-job '", "by='ss_");
+    fails += expect(sc, cold, "fill site=module-init '__phorm_init'", "home='ss_box'");
+    fails += expect(sc, cold, "fill site=backend-tail '", "by='ss_");
+    fails += expect(sc, cold, "fill site=on-demand-build '", "by='ss_");
+    fails += expect(sc, cold, "fill site=lifecycle-body 'ss_box.Rule@const Rule*'", "by='ss_box'");
+    // Exported synthesized members are published before the interface, by their backend jobs
+    // (the scheduler runs those jobs before it publishes), so a consumer always finds them:
+    // ss_comptime's comptime copy of a Tag is served, never built.
+    fails += expect(sc, cold, "fill site=backend-job 'ss_box.Tag@const Tag*'", "by='ss_box'");
+    fails += expect(sc, cold, "serve outcome=filled 'Tag@const Tag*'", "consumer='ss_comptime'");
+    // And a PRIVATE type's synthesized member that a published body calls: ss_comptime runs
+    // shape_code at comptime, whose callee copies ss_box's private Shape.
+    fails += expect(sc, cold, "fill site=backend-job 'ss_box.Shape@const Shape*'", "by='ss_box'");
+    fails += expect(sc, cold, "fill site=comptime '", "by='ss_");
+    fails += expect(sc, cold, "key site=backend-job '", "by='ss_");
+    // A #run's build keys its entry as it starts (its job); a deferred on-demand build keys
+    // nothing, since no job builds it until the flood.
+    fails += expect(sc, cold, "key site=comptime '", "by='ss_");
+    fails += expect(sc, cold, "serve outcome=absent '", "consumer='ss_");
+    fails += expect(sc, cold, "serve outcome=filled '", "consumer='ss_");
+
+    // Warm: the same copy, its modules now loaded from their pmods' images.
+    Compile warm = compile_fixture(serialDir, "trace_warm", "1", none);
+    string sw = "warm";
+    fails += check_ran(sw, warm);
+    fails += expect(sw, warm, "fill site=image-load '", "home='ss_box'");
+    fails += expect(sw, warm, "serve outcome=filled '", "consumer=");
+
+    // Scheduled: the spec-hold-* rendezvous. Two schedules, one specialization each, each a
+    // consumer that asks while another module is building it and waits for that build:
+    //   box_sum<i64>  ss_comptime's #run builds it (no upstream module has) and holds once it
+    //                 has claimed the entry, until a consumer steals its job; ss_left waits for
+    //                 the claim, steals, waits for the #run's build and takes its copy.
+    //   box_sum<u8>   ss_right's backend job holds until ss_steal steals it; nobody else
+    //                 builds it, so the job fills and the steal returns filled.
+    string[] holds;
+    holds.push(string("--flag"));
+    // A specialization's name module-qualifies its type arguments: Array<ss_box.Box<i64>>.
+    holds.push(string("spec-hold-fill=box_sum@Array<ss_box.Box<i64>>@ss_comptime=intent"));
+    holds.push(string("--flag"));
+    holds.push(string("spec-hold-serve=box_sum@Array<ss_box.Box<i64>>@ss_left=claimed;box_sum@Array<ss_box.Box<u8>>@ss_steal=job-held"));
+    holds.push(string("--flag"));
+    holds.push(string("spec-hold-job=box_sum@Array<ss_box.Box<u8>>@ss_right=intent"));
+    string scheduledDir = copy_fixture("scheduled");
+    Compile sched = compile_fixture(scheduledDir, "trace", "8", holds);
+    string ss = "scheduled";
+    fails += check_ran(ss, sched);
+    fails += ok(`{ss}: no hold timed out`, !contains(sched.err, string("spec-hold:")));
+    fails += expect(ss, sched, "serve outcome=keyed-steal-waited-filled 'box_sum@Array<ss_box.Box<i64>>*'", "consumer='ss_left'");
+    fails += expect(ss, sched, "serve outcome=keyed-steal-waited-filled 'box_sum@Array<ss_box.Box<u8>>*'", "consumer='ss_steal'");
+    // The #run's copy is the one: ss_left built none of its own -- no backend job for it and no
+    // on-demand build. (Its backend tail still offers the copy it was served for publishing,
+    // which loses to the filled entry: a `lost site=backend-tail` line, not a build.)
+    fails += ok(`{ss}: ss_left builds no box_sum<i64> of its own`,
+                !contains(sched.trace, string("BE-job   ss_left::ss_box.box_sum@Array<ss_box.Box<i64>>*")) &&
+                !has_line(sched.trace, "site=on-demand-build 'ss_box.box_sum@Array<ss_box.Box<i64>>*'", "by='ss_left'"));
+
+    // Component-held: mg_even<int> and mg_odd<int> are one call-graph component of ss_mprod's
+    // flood, published when both jobs finish. ss_mprod's mg_odd job holds until a consumer is
+    // about to steal it; ss_mcons's #run asks for mg_even. Stealing mg_even's job alone leaves
+    // the component unfinished, so the serve drives the component's other jobs too and takes
+    // ss_mprod's copy -- it builds none of its own.
+    string[] compHold;
+    compHold.push(string("--flag"));
+    compHold.push(string("spec-hold-job=mg_odd@int@ss_mprod=intent"));
+    string compDir = copy_fixture("component_held");
+    Compile comp = compile_fixture(compDir, "trace", "8", compHold);
+    string sc2 = "component-held";
+    fails += check_ran(sc2, comp);
+    fails += ok(`{sc2}: no hold timed out`, !contains(comp.err, string("spec-hold:")));
+    fails += expect(sc2, comp, "serve outcome=keyed-steal-", "-filled 'mg_even@int' home='ss_mgen' consumer='ss_mcons'");
+    fails += ok(`{sc2}: ss_mcons builds no mg_even<int> of its own`,
+                !has_line(comp.trace, "site=on-demand-build 'ss_mgen.mg_even@int'", "by='ss_mcons'"));
+
+    // Tail-held: ss_box's backend tail waits for ss_comptime's front end, so CT_SHAPE runs
+    // shape_code with ss_box's backend unfinished: what it calls must already be published.
+    string[] tailHold;
+    tailHold.push(string("--flag"));
+    tailHold.push(string("spec-hold-tail=ss_box:ss_comptime"));
+    string tailDir = copy_fixture("tail_held");
+    Compile tail = compile_fixture(tailDir, "trace", "8", tailHold);
+    string st = "tail-held";
+    fails += check_ran(st, tail);
+    fails += ok(`{st}: no hold timed out`, !contains(tail.err, string("spec-hold")));
+
+    must(remove_all(serialDir));
+    must(remove_all(scheduledDir));
+    must(remove_all(tailDir));
+    must(remove_all(compDir));
+    return fails;
+}

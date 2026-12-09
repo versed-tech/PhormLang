@@ -1,0 +1,208 @@
+// sha1.phorm — SHA-1 (FIPS 180-4) implementation in pure Phorm.
+//
+// Produces a 20-byte digest for an arbitrary byte sequence. The primary
+// use is the WebSocket handshake, where the server hashes
+// `<client-key><GUID>` and base64-encodes the result for the
+// `Sec-WebSocket-Accept` header (RFC 6455 §1.3). SHA-1 is *not* a
+// cryptographically suitable hash for new applications — it lives here
+// only because the WS protocol mandates it for the handshake.
+//
+// Implementation notes:
+//   - All math is u32 with modular wrap (SHA-1 spec is in u32 explicitly).
+//   - Block processing stays in fixed-size buffers; no heap allocation
+//     in the hot path. The padding tail is at most 128 bytes (one block
+//     when remaining < 56, two when 56..63), kept in a u8<128> stack
+//     buffer. Total stack footprint per call: ~352 bytes (W table 320 +
+//     state 32).
+//   - JIT under -O2 should compile the inner round loop tight enough
+//     that pure-Phorm SHA-1 keeps pace with a hand-written C version
+//     within a small constant factor — see the byte-loop benchmark in
+//     conphorm/test_byteloop_bench.cpp for the empirical numbers.
+//
+// If SHA-1 perf ever matters more than the WebSocket handshake use case
+// (>10 Gbit/s HMAC-SHA1, TLS 1.2 legacy suites, batch integrity checks),
+// the standard next step is Intel/AMD SHA-NI extensions: SHA1RNDS4 (4
+// rounds per instr), SHA1MSG1 / SHA1MSG2 (message schedule), SHA1NEXTE
+// (state rotate). These give 5–10 GB/s per core, ~10× the current
+// ~500 MB/s scalar throughput. Available on virtually all x86 chips from
+// ~2016 onward (Intel Ice Lake+, AMD Zen+). They would go in a hand-written
+// `#asm` variant; the pure-Phorm implementation below stays the portable /
+// no-SHA-NI fallback.
+
+import string;
+
+export struct Sha1Digest {
+    u8<20> bytes;
+}
+
+// 32-bit rotate-left. Phorm `u32 >>` is a logical shift, so the OR
+// reassembles the rotated bits cleanly. n is constant at every call
+// site, so the JIT can fold both shifts.
+function _rotl32(u32 x, int n) -> u32 {
+    return (x << n) | (x >> (32 - n));
+}
+
+// Process one 64-byte block, mutating the running hash state in `h`.
+// Inlined-style: the W expansion and 80 rounds dominate the cost; the
+// only argument is a u32* into the caller's stack-allocated u32<5>
+// state and a u8* into the source bytes.
+function _sha1_block(u32* h, u8* block) -> void {
+    u32<80> w = noinit;  // scratch: every cell written before read (Item 3)
+
+    // Load 16 big-endian u32 words from the block.
+    //
+    // Pointer-walking form: gcc/msvc both hoist the &w[0]+i*4 +
+    // &block[i*4] address arithmetic out of the loop and just bump two
+    // moving pointers. Writing it that way directly costs nothing in
+    // readability and saves the per-iter `shl i, 2; add base, w` pair
+    // that the current allocator can't strength-reduce on its own.
+    u32* wp = &w[0];
+    u8*  bp = block;
+    for 0..16: i {
+        *wp = (u32(*bp)             << 24)
+            | (u32(*(bp +@ 1))      << 16)
+            | (u32(*(bp +@ 2))      <<  8)
+            |  u32(*(bp +@ 3));
+        wp +=@ 1;   // u32*: +=@ is element-scaled — advance 1 word
+        bp +=@ 4;   // u8* : advance 4 bytes (element size 1)
+    }
+    // Message schedule extension. Intentionally kept in array-indexing
+    // form (w[i-N]) so it stays a concrete benchmark target for the
+    // future loop-strength-reduction / induction-variable rewrite pass
+    // in the compiler — gcc here carries a single moving pointer +
+    // negative displacement loads, and we'd like the codegen to do that
+    // for us rather than re-encoding the pattern by hand.
+    for 16..80: i {
+        w[i] = _rotl32(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+    }
+
+    u32 a = h[0]; u32 b = h[1]; u32 c = h[2]; u32 d = h[3]; u32 e = h[4];
+
+    for 0..80: i {
+        u32 f; u32 k;
+        if (i < 20) {
+            // Ch(b,c,d) = (b AND c) XOR (NOT b AND d)
+            f = (b & c) ^ ((~b) & d);
+            k = 0x5A827999;
+        } else if (i < 40) {
+            // Parity(b,c,d) = b XOR c XOR d
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1;
+        } else if (i < 60) {
+            // Maj(b,c,d) = (b AND c) XOR (b AND d) XOR (c AND d).
+            // OR is wrong here — when more than one of b,c,d has the
+            // same bit set the OR keeps it (giving the wrong "majority"
+            // result for SHA-1's per-bit majority gate).
+            f = (b & c) ^ (b & d) ^ (c & d);
+            k = 0x8F1BBCDC;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6;
+        }
+        u32 t = _rotl32(a, 5) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = _rotl32(b, 30);
+        b = a;
+        a = t;
+    }
+
+    h[0] = h[0] + a;
+    h[1] = h[1] + b;
+    h[2] = h[2] + c;
+    h[3] = h[3] + d;
+    h[4] = h[4] + e;
+}
+
+// Public: compute SHA-1 over `len` bytes starting at `msg`. Bytes are
+// not modified.
+export function sha1_bytes(u8* msg, size_t msg_len) -> Sha1Digest {
+    u32<5> h;
+    h[0] = 0x67452301;
+    h[1] = 0xEFCDAB89;
+    h[2] = 0x98BADCFE;
+    h[3] = 0x10325476;
+    h[4] = 0xC3D2E1F0;
+
+    // Process all complete 64-byte blocks.
+    size_t full = msg_len & ~63;
+    size_t off = 0;
+    while (off < full) {
+        _sha1_block(&h[0], msg +@ off);
+        off += 64;
+    }
+
+    // Padding tail: up to 64 trailing bytes + 0x80 + zeros + 8-byte
+    // big-endian bit length. If the trailing byte count is < 56, we
+    // need one more block; otherwise two (the bit length spills into
+    // a second).
+    size_t remaining = msg_len - full;
+    u8<128> tail;
+    for 0..int(remaining): k {
+        tail[k] = msg[full + k];
+    }
+    tail[int(remaining)] = 0x80;
+
+    int total_blocks_bytes;
+    if (remaining < 56) {
+        total_blocks_bytes = 64;
+    } else {
+        total_blocks_bytes = 128;
+    }
+
+    // Zero-fill between the 0x80 and the bit-length suffix.
+    int pad_from = int(remaining) + 1;
+    int pad_to   = total_blocks_bytes - 8;
+    for pad_from..pad_to: k {
+        tail[k] = 0;
+    }
+
+    // Append 64-bit big-endian message length in bits.
+    size_t bit_len = msg_len << 3;
+    for 0..8: k {
+        size_t shift = 56 - 8 * k;
+        tail[total_blocks_bytes - 8 + k] = u8(bit_len >> shift);
+    }
+
+    _sha1_block(&h[0], &tail[0]);
+    if (total_blocks_bytes == 128) {
+        _sha1_block(&h[0], &tail[64]);
+    }
+
+    Sha1Digest out;
+    for 0..5: i {
+        out.bytes[i*4]     = u8(h[i] >> 24);
+        out.bytes[i*4 + 1] = u8(h[i] >> 16);
+        out.bytes[i*4 + 2] = u8(h[i] >> u32( 8));
+        out.bytes[i*4 + 3] = u8(h[i]);
+    }
+    return out;
+}
+
+// Convenience: SHA-1 over a string. The string's bytes are not
+// modified; the returned digest owns its 20-byte buffer.
+export function sha1(string s) -> Sha1Digest {
+    return sha1_bytes(data(&s), len(s));
+}
+
+// Lower-case hex encoding of a digest. Useful for tests and for any
+// caller that wants a printable form. The WebSocket handshake uses
+// base64 instead — `compute_accept_key` in websocket.phorm wraps the
+// digest with base64_encode directly from the bytes.
+export function sha1_hex(Sha1Digest d) -> string {
+    string out = "";
+    reserve(&out, 40);
+    for 0..20: i {
+        u8 b = d.bytes[i];
+        u8 hi = b >> 4;
+        u8 lo = b & u8(0x0F);
+        char ch_hi = hi < 10 ? char(int('0') + int(hi)) : char(int('a') + int(hi) - 10);
+        char ch_lo = lo < 10 ? char(int('0') + int(lo)) : char(int('a') + int(lo) - 10);
+        char<2> tmp;
+        tmp[0] = ch_hi; tmp[1] = 0;
+        append(&out, begin(tmp));
+        tmp[0] = ch_lo; tmp[1] = 0;
+        append(&out, begin(tmp));
+    }
+    return out;
+}

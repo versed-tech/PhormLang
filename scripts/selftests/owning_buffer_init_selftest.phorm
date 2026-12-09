@@ -1,0 +1,51 @@
+// Regression: declaring a buffer of owning elements from an initializer. Each shape is
+// a double free if the declaration gets it wrong:
+//  - `int[]<N> b = a` must deep-copy; copying the bytes alone leaves both buffers holding
+//    the same heap arrays, each freeing them;
+//  - `int[]<N> x = f()` must take the call's owned temporary, not copy it and drop it too;
+//  - a literal `string<2> b = [s, s]` must deep-copy each borrowed element, as the same
+//    literal assigned (`b = [s, s]`) does: declaration and assignment share one store.
+import array;
+import string;
+import testkit;
+
+function mk2(int a, int b) -> int[]<2> {
+    int[]<2> r;
+    push(r[0], a);
+    push(r[1], b);
+    return r;
+}
+
+function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+
+function main() -> int {
+    expect_checks(8);
+    int fails = 0;
+
+    int[]<2> a = mk2(3, 4);
+    fails += eq_i("int[]<2> from a call", a[0][0] + a[1][0], 7);
+    int[]<2> b = a;
+    push(a[0], 100);
+    fails += eq_i("int[]<2> copy is independent of its source", int(len(b[0])), 1);
+    fails += eq_i("int[]<2> source keeps its own push", int(len(a[0])), 2);
+
+    int[]<1> c = mk1(5, 6);
+    fails += eq_i("int[]<1> from a call", c[0][0] + c[0][1], 11);
+    int[]<1> d = c;
+    push(c[0], 1000);
+    fails += eq_i("int[]<1> copy is independent of its source", int(len(d[0])), 2);
+
+    // A literal of borrowed elements, and an owned temporary beside them.
+    string s = "a string long enough to live on the heap";
+    string<3> lit = [s, s, string("an owned temporary, also long enough")];
+    s += "!";
+    fails += eq_i("a literal's borrowed element is a copy", int(len(lit[0])), 40);
+    fails += eq_i("each one its own", int(len(lit[1])), 40);
+    fails += eq_i("and the temporary moved in whole", int(len(lit[2])), 36);
+    return fails;
+}

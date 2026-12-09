@@ -1,0 +1,770 @@
+// ws_server.phorm — server-side WebSocket helpers.
+//
+// Layered on top of websocket.phorm (the shared frame parser / builder
+// / close-code rules), this file owns everything that's specific to
+// being the server end of a WS connection:
+//
+//   - WsConn + WsCallbacks/WsHandler/ws_callbacks — the user-facing
+//     callback table and the connection handle passed to it.
+//   - WsConfig + per-route binding (idle ping cadence, pong timeout,
+//     permessage-deflate opt-in). `ws_default_config`/`ws_set_keepalive`
+//     mutate a module-private fallback that the 2-arg `ws()` builder
+//     in webserver reads when no explicit config is provided.
+//   - ws_send_text / ws_send_binary / ws_close — outbound writes from
+//     inside a callback (server emits frames UNMASKED per RFC 6455 §5.3).
+//   - WsOutbound + ws_broadcast_* — cross-actor "send a frame from
+//     outside the connection actor's fiber" API. The connection actor's
+//     io_select picks these up on its mailbox.
+//   - ws_pmd_negotiate — read the client's
+//     `Sec-WebSocket-Extensions: permessage-deflate; …` offer and
+//     produce the response header value (or "" to decline).
+//   - ws_handoff — the cross-module spawn entry that webserver._connection
+//     calls on a successful 101.
+//   - ws_connection actor — owns the socket post-upgrade: reads frames
+//     with `WsParser` in server mode, drives auto-Ping / pong-timeout,
+//     dispatches user callbacks, and processes outbound WsOutbound
+//     commands.
+
+import string;
+import io;
+import array;
+import unicode_utf8;
+import http_proto;
+import pmd;
+import websocket;
+import server_sockets;   // release_client_socket: the web server's table, which this socket is in
+import thread;           // SpinLock / SpinGuard for the live connections' table
+
+// =============================================================================
+// WsConn — handle passed to user callbacks
+// =============================================================================
+//
+// Per-connection state the user's callbacks operate on. `actor_ref` is
+// the connection actor's own handle, captured inside the actor body so
+// callbacks can pass it to other actors for cross-fiber broadcasts via
+// `ws_broadcast_*`.
+
+export struct WsConn {
+    int clientSock;
+    actor<ws_connection>* actor_ref;
+    // What the upgrade handler learned from the request and handed the connection (WsCallbacks'
+    // `data`): a key from its Authorization header, a user's id. The callbacks are bare function
+    // pointers, so the request's facts reach them only this way.
+    string data;
+    // True iff permessage-deflate was negotiated for this connection
+    // and the send-side helpers (ws_send_text, ws_send_binary, and the
+    // WsOutbound mailbox handlers) should compress before framing.
+    // Captured at upgrade time and held for the connection's lifetime.
+    bool pmd_active;
+};
+
+function WsConn() -> WsConn {
+    WsConn result;
+    return result;
+}
+
+// =============================================================================
+// User-handler dispatch — Crystal-style inline callbacks
+// =============================================================================
+//
+// The same dispatch shape Crystal's HTTP::WebSocket, Node.js `ws`, and
+// Python's asyncio websockets all chose: the user supplies a struct of
+// per-event callbacks, the framework runs the read loop, and callbacks
+// invoke `ws_send_text` / `ws_send_binary` / `ws_close` synchronously on
+// the connection actor's fiber. Because the read loop is paused while a
+// callback runs and the callback is the only writer in scope, there's no
+// race: the same property cooperative-scheduling languages rely on.
+
+// Callback table. Any field left as null (the default for a
+// freshly-constructed WsCallbacks) is skipped at dispatch — the
+// protocol layer still does the right thing (auto-Pong on Ping,
+// close-handshake on Close, UTF-8 validation on Text, etc.) so the
+// user only fills in the events they care about. The actor body
+// uses `!=@ null` to gate each slot.
+//
+// `on_event` is the unified alternative to the six per-event slots:
+// when set, the framework calls `on_event(conn, WsEvent::Text(msg))`
+// etc. for *all* events and ignores the individual `on_text` … slots.
+// A handler that wants the actor model just does `send(my_actor, ev)`
+// from inside `on_event` — it knows its own actor's type, so no
+// framework-side type erasure is needed (a `WsHandler::Actor` variant,
+// the framework holding a `send`-able handle to an actor of an
+// unknown-to-the-framework type, isn't implementable without a language
+// feature; this is the closest buildable shape). When `on_event` is null,
+// the per-event slots are used.
+//
+// `on_open` is not an event and runs whichever of the two is used: once, on the
+// connection actor's fiber, before any frame is read (`conn.actor_ref` is set, so a
+// handler can register the connection elsewhere, or arm a deadline for it).
+export struct WsCallbacks {
+    function_ptr(WsConn*) -> void on_open;
+    function_ptr(WsConn*, string) -> void on_text;
+    function_ptr(WsConn*, u8[]) -> void on_binary;
+    function_ptr(WsConn*, WsCloseInfo) -> void on_close;
+    function_ptr(WsConn*, u8[]) -> void on_ping;
+    function_ptr(WsConn*, u8[]) -> void on_pong;
+    function_ptr(WsConn*, string) -> void on_error;
+    function_ptr(WsConn*, WsEvent) -> void on_event;
+    // Set by the upgrade handler, given to the connection as WsConn.data before on_open.
+    string data;
+};
+
+// Tagged enum so a future actor variant layers on without breaking
+// existing Callbacks-based handlers. (An Actor variant, the framework
+// forwarding parsed frames as typed messages into the user's actor
+// mailbox, needs a type-erased actor handle / generic
+// `send`, which Phorm doesn't have; use WsCallbacks.on_event +
+// `send(my_actor, ev)` for the actor pattern instead.)
+export enum WsHandler {
+    Callbacks(WsCallbacks),
+};
+
+// Wrap a callbacks table as a WsHandler. Keeps the user's upgrade
+// handler reading naturally:
+//     return ws_callbacks(cb);
+export function ws_callbacks(WsCallbacks cb) -> WsHandler {
+    return WsHandler::Callbacks(cb);
+}
+
+// Deliver one WS-level event to the handler: prefer the unified
+// `on_event` slot; otherwise route to the matching per-event slot if
+// it's set. The actor body funnels every callback through this so the
+// `on_event`-vs-individual-slots policy lives in one place.
+function _ws_emit(WsHandler* handler, WsConn* conn, WsEvent ev) -> void {
+    if (handler.Callbacks.on_event !=@ null) {
+        handler.Callbacks.on_event(conn, ev);
+        return;
+    }
+    switch (ev) {
+    case WsEvent::Text(msg):
+        if (handler.Callbacks.on_text !=@ null)   { handler.Callbacks.on_text(conn, msg); }
+    case WsEvent::Binary(msg):
+        if (handler.Callbacks.on_binary !=@ null) { handler.Callbacks.on_binary(conn, msg); }
+    case WsEvent::Ping(payload):
+        if (handler.Callbacks.on_ping !=@ null)   { handler.Callbacks.on_ping(conn, payload); }
+    case WsEvent::Pong(payload):
+        if (handler.Callbacks.on_pong !=@ null)   { handler.Callbacks.on_pong(conn, payload); }
+    case WsEvent::Close(info):
+        if (handler.Callbacks.on_close !=@ null)  { handler.Callbacks.on_close(conn, info); }
+    case WsEvent::Error(reason):
+        if (handler.Callbacks.on_error !=@ null)  { handler.Callbacks.on_error(conn, reason); }
+    case WsEvent::Disconnected():
+        // Server side never produces Disconnected (the read loop just
+        // exits on EOF) — nothing to dispatch.
+    }
+}
+
+// =============================================================================
+// Outbound API — direct writes from inside a callback
+// =============================================================================
+//
+// The callback runs on the connection actor's fiber; the read loop is
+// paused while the callback executes; no other fiber is writing — so a
+// straight io_write_all is safe. Server-side frames are unmasked
+// (mask=0 to ws_build_frame_ex) per RFC 6455 §5.3.
+
+export function ws_send_text(WsConn* conn, string msg) -> void {
+    // Text is a string at the API edge; on the wire it's its UTF-8
+    // bytes — wrap them as a u8[] for the (byte-typed) frame pipeline.
+    u8[] frame = ws_encode_data_frame(conn.pmd_active, 0x1,
+                                      Array<u8>(data(msg), len(msg)));
+    io_write_all(Socket::handle(conn.clientSock), begin(frame), len(frame));
+}
+
+export function ws_send_binary(WsConn* conn, u8[] msg) -> void {
+    u8[] frame = ws_encode_data_frame(conn.pmd_active, 0x2, msg);
+    io_write_all(Socket::handle(conn.clientSock), begin(frame), len(frame));
+}
+
+// Shared encoder used by both the inline-callback senders and the
+// WsOutbound mailbox handlers below. When pmd_active is true the
+// payload is deflated (raw deflate, RFC 7692 §7.2.1) and RSV1 is
+// flipped on the frame header. If deflate fails for any reason we
+// fall back to sending the message uncompressed — that's preferable
+// to dropping outbound traffic, and the receiver still sees a
+// well-formed frame (just without the compression bit).
+//
+// Server-side caller — `mask=0` means the wire frame is unmasked
+// (RFC 6455 §5.3). Client-side senders use a non-zero mask via
+// ws_build_frame_ex directly.
+export function ws_encode_data_frame(bool pmd_active, u8 opcode, u8[] payload) -> u8[] {
+    if (pmd_active) {
+        auto deflated = pmd_deflate(payload);
+        if (deflated.tag == PmdResult<u8[]>::ok) {
+            return ws_build_frame_ex(opcode, deflated.ok, true, 0);
+        }
+    }
+    return ws_build_frame_ex(opcode, payload, false, 0);
+}
+
+export function ws_close(WsConn* conn, u16 code, string reason) -> void {
+    u8[] frame = ws_build_close(code, reason, 0);
+    io_write_all(Socket::handle(conn.clientSock), begin(frame), len(frame));
+}
+
+// =============================================================================
+// WsOutbound — cross-actor message API for broadcast / external control
+// =============================================================================
+//
+// The `select_read_msg` runtime primitive lets
+// `ws_connection` multiplex inbound socket bytes with messages on its
+// own mailbox. That unlocks a "send a frame from another actor" pattern
+// without needing an external mutex around the socket: the request to
+// emit a frame is delivered as a typed message, and the connection
+// actor handles both the protocol parsing AND the outbound write on its
+// single fiber, so reads and writes never race.
+//
+// Use `ws_broadcast_text` / `ws_broadcast_binary` / `ws_broadcast_close`
+// from any actor that holds an `actor<ws_connection>*` handle to the
+// target connection. The connection actor's body picks the message up
+// in its io_select Message branch and emits the corresponding frame.
+//
+// For in-callback writes (where you're already on the connection
+// actor's fiber via on_text / on_binary / etc.), keep using
+// `ws_send_text` / `ws_send_binary` / `ws_close` — they go straight to
+// io_write_all without a mailbox round-trip.
+
+export enum WsOutbound : u8 {
+    Text(string),
+    Binary(u8[]),
+    Close(WsCloseInfo),
+};
+
+// Send a Text frame from outside the connection actor's fiber. The
+// command is queued in the connection actor's mailbox; io_select wakes
+// the actor on Message, the body reads the WsOutbound, and emits the
+// frame. Ordering is FIFO with respect to other broadcasts to the same
+// connection (mailbox is a deque); ordering against in-callback writes
+// is naturally serialised because the connection actor's body alternates
+// between Bytes (parse + callback) and Message (broadcast emit) — the
+// two paths never interleave on a single iteration.
+export function ws_broadcast_text(actor<ws_connection>* a, const string msg) -> void {
+    send(a, WsOutbound::Text(msg));
+}
+
+export function ws_broadcast_binary(actor<ws_connection>* a, u8[] msg) -> void {
+    send(a, WsOutbound::Binary(msg));
+}
+
+export function ws_broadcast_close(actor<ws_connection>* a, u16 code, const string reason) -> void {
+    WsCloseInfo info;
+    info.code = code;
+    info.reason = reason;
+    send(a, WsOutbound::Close(info));
+}
+
+// =============================================================================
+// The open connections, for a graceful shutdown
+// =============================================================================
+//
+// Every ws_connection is in this table from its start until it has sent its Close (or ended
+// without one): while in it, it may still send frames. A shutdown closes them with ws_close_all
+// rather than cutting their sockets: a Close queued on a connection's mailbox comes after the
+// frames already queued there, so each is written before the Close. Cut, a frame another actor
+// had just queued was lost (uge's server sent a player game_over and stopped at once: the player
+// never read it). The shutdown waits for the Closes to be written, not for the peers' answers:
+// a peer that never reads would hold it for the whole bound, and a server stopping keeps time
+// running for whatever is still live in it (uge's matches and their move clocks).
+
+actor<ws_connection>*[] _open_ws;
+SpinLock _open_ws_lock;
+
+function _ws_track(actor<ws_connection>* a) -> void {
+    SpinGuard g = &_open_ws_lock;
+    _open_ws.push(a);
+}
+
+// `a` out of the table: it has sent its Close, or ended. Again is nothing.
+function _ws_untrack(actor<ws_connection>* a) -> void {
+    SpinGuard g = &_open_ws_lock;
+    for 0..len(_open_ws) : i {
+        if (_open_ws[i] ==@ a) {
+            _open_ws[i] =@ _open_ws[len(_open_ws) - 1];
+            _open_ws.pop();
+            return;
+        }
+    }
+}
+
+// How many WebSocket connections are open: started, and not yet closed by a Close of theirs.
+export function ws_open_count() -> int {
+    SpinGuard g = &_open_ws_lock;
+    return int(len(_open_ws));
+}
+
+// Closes every open WebSocket connection with `code` and `reason` (1001 "going away" for a
+// server stopping, RFC 6455 section 7.4.1), each after the frames already queued on it, and waits
+// up to `ms` for every Close to be written. True when all were in time.
+export function ws_close_all(u16 code, const string reason, int ms) -> bool {
+    actor<ws_connection>*[] open;
+    {
+        SpinGuard g = &_open_ws_lock;
+        for _open_ws : a { open.push(*a); }
+    }
+    for open : a { ws_broadcast_close(*a, code, reason); }
+    int waited = 0;
+    while (ws_open_count() > 0) {
+        if (waited >= ms) { return false; }
+        sleep_ms(10);
+        waited += 10;
+    }
+    return true;
+}
+
+// =============================================================================
+// WsConfig + per-route binding
+// =============================================================================
+//
+// Server-initiated ping cadence and the "no pong" → 1011 close
+// timeout. Carried per-route via WsRouteBinding (the payload of
+// RouteHandler::Ws), so different endpoints can pick different
+// keepalive cadences without restarting the server. The module-
+// level `_ws_default_config` and `ws_set_keepalive` setter are the
+// fallback for routes built via the no-config `ws()` overload.
+
+export struct WsConfig {
+    int idle_ping_ms;     // 0 disables auto-ping entirely.
+    int pong_timeout_ms;  // 0 disables the pong watchdog.
+    // permessage-deflate (RFC 7692) opt-in. Default false: server
+    // ignores the client's `Sec-WebSocket-Extensions: permessage-deflate`
+    // offer and the connection runs uncompressed.
+    // Set true to advertise PMD acceptance in the 101 response; the
+    // connection actor then knows to expect / produce compressed
+    // frames per the negotiated parameters.
+    bool pmd_enabled;
+};
+
+function WsConfig() -> WsConfig {
+    WsConfig result;
+    result.idle_ping_ms = 30000;
+    result.pong_timeout_ms = 10000;
+    return result;
+}
+
+// Copy ctor — required to make `binding.config = cfg` and similar
+// struct-field assignments preserve the source values.
+function WsConfig(const WsConfig* src) -> WsConfig {
+    WsConfig result;
+    result.idle_ping_ms = src.idle_ping_ms;
+    result.pong_timeout_ms = src.pong_timeout_ms;
+    result.pmd_enabled = src.pmd_enabled;
+    return result;
+}
+
+// Payload of RouteHandler::Ws — bundles the user upgrade handler
+// with the per-route WsConfig that ws_handoff snapshots into the
+// connection actor at spawn time.
+//
+// `handler` is invoked at upgrade time (the moment a request hits a
+// matching ws() route) and returns a WsHandler value describing what
+// per-event dispatch to do for the rest of the connection's life.
+// Only the `Callbacks` shape is supported.
+export struct WsRouteBinding {
+    function_ptr(HttpRequestView) -> WsHandler handler;
+    WsConfig config;
+};
+
+// Fallback for routes built via the 2-arg `ws(pattern, handler)`
+// without an explicit config. `ws_set_keepalive` lets a test or
+// production startup nudge the defaults globally; webserver's
+// 2-arg `ws()` builder reads it via `ws_default_config()` to seed
+// the per-route binding. Kept module-private — exporting a mutable
+// struct global doesn't propagate writes through the cross-module
+// binding the way function calls do.
+WsConfig _ws_default_config = WsConfig();
+
+// Read the current defaults. Returned by value, so callers see
+// the latest writes from `ws_set_keepalive`.
+export function ws_default_config() -> WsConfig {
+    WsConfig c;
+    c.idle_ping_ms = _ws_default_config.idle_ping_ms;
+    c.pong_timeout_ms = _ws_default_config.pong_timeout_ms;
+    return c;
+}
+
+// Override the global keepalive defaults. Routes built via the
+// 2-arg `ws()` builder snapshot this at build time; routes built
+// via the 3-arg overload carry their own config and ignore this.
+// Pass 0 for either value to disable that half of the watchdog.
+export function ws_set_keepalive(int idle_ping_ms, int pong_timeout_ms) -> void {
+    _ws_default_config.idle_ping_ms = idle_ping_ms;
+    _ws_default_config.pong_timeout_ms = pong_timeout_ms;
+}
+
+// =============================================================================
+// permessage-deflate negotiation (RFC 7692)
+// =============================================================================
+//
+// The client offers `Sec-WebSocket-Extensions: permessage-deflate; …`
+// at upgrade time. If the server's per-route WsConfig has pmd_enabled,
+// we accept the offer and reply with our own
+// `Sec-WebSocket-Extensions: permessage-deflate` header.
+//
+// Returns the response header VALUE to write under
+// `Sec-WebSocket-Extensions`, or "" if PMD is not negotiated. The
+// caller writes the header iff non-empty.
+//
+// We respond with both `client_no_context_takeover` (so the client
+// resets its deflate state per message — lets our inflate-on-recv
+// stay one-shot, no per-connection inflater state) and
+// `server_no_context_takeover` (we make the same promise on our
+// outbound side — pmd_deflate is one-shot per message). Both NCT
+// flags negotiated keeps the codec stateless from end to end and
+// matches what every conformant browser handles without complaint.
+export function ws_pmd_negotiate(string client_extensions, bool server_enabled) -> string {
+    if (!server_enabled) { return ""; }
+    // Look for "permessage-deflate" as one of the comma-separated
+    // offers. The first match wins (we don't try alternative
+    // configurations). Case-sensitive match — RFC 7692 spec uses
+    // lowercase, and every browser sends lowercase.
+    if (find(client_extensions, "permessage-deflate") == NPOS) { return ""; }
+    return "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
+}
+
+// Cross-module spawn: webserver._connection calls this on a
+// successful 101 with the user's WsHandler (returned by the
+// upgrade handler), the per-route WsConfig, and the bool result of
+// PMD negotiation (true iff the client offered permessage-deflate
+// AND the per-route config opted in via pmd_enabled). Spawn lives in
+// this module both because spawn() of an imported-module actor
+// needs the actor TypeInfo on the importer side and because the spawn-arg layout
+// is an internal detail of ws_connection.
+export function ws_handoff(int clientSock, WsHandler handler, WsConfig cfg, bool pmd_active) -> void {
+    // 64 KB, not the 16 KB default: the connection's own frame is about 7 KB (the 4 KB read
+    // buffer and the parser), and on top of it run the user's callbacks, zlib for
+    // permessage-deflate and the TLS library for wss -- foreign frames the compile-time stack
+    // analysis cannot measure. With the default, the analysis already counted 8.2 KB along one
+    // path before any of those. A stack is memory per open connection, so not the 128 KB the
+    // HTTP connection takes for its middleware chain.
+    spawn<64>(ws_connection, clientSock, clone(handler), cfg.idle_ping_ms, cfg.pong_timeout_ms, pmd_active);
+}
+
+// =============================================================================
+// ws_connection actor — owns the socket post-101
+// =============================================================================
+//
+// Spawned by webserver._connection on a successful WS upgrade. Takes
+// ownership of the client socket: reads frames, drives auto-ping /
+// pong-timeout, dispatches Text/Binary/Ping/Pong/Close events to the
+// user's WsHandler callbacks, processes any outbound WsOutbound
+// broadcasts queued on its mailbox, and on close performs the proper
+// TCP teardown.
+//
+// The read loop uses `io_select` rather than `io_read_tmo` so
+// the actor can additionally be woken by mailbox messages (broadcasts
+// from other actors via `ws_broadcast_*`). The three event sources
+// (Bytes / Message / Timeout) never interleave within a single
+// iteration — io_select returns one event at a time — so the actor's
+// reads and writes don't need a mutex.
+//
+// User callbacks run inline on this fiber on the Bytes path. While a
+// callback executes the read loop is paused, so the callback's
+// `ws_send_*` calls are the only writer in scope and go straight to
+// io_write_all.
+export actor ws_connection(int clientSock, WsHandler handler,
+                            int idle_ping_ms, int pong_timeout_ms,
+                            bool pmd_active) receives WsOutbound {
+    Socket client = Socket::handle(clientSock);
+    WsParser parser = WsParser();
+    // Stash the negotiated PMD state on the parser (so the recv path
+    // tolerates RSV1 + runs inflate at FIN) and on the WsConn (so the
+    // send helpers run pmd_deflate before framing). Server mode is the
+    // default WsParser construction; explicit for clarity.
+    parser.pmd_active = pmd_active;
+    parser.client_mode = false;
+    WsConn conn;
+    conn.clientSock = clientSock;
+    conn.pmd_active = pmd_active;
+    conn.data = handler.Callbacks.data;
+    // Capture our own handle so callbacks (running inline on this
+    // fiber) can hand it off to other actors for broadcast targeting.
+    // self() is only resolvable inside an actor body, so it has to
+    // happen here, not in the user's upgrade handler.
+    conn.actor_ref =@ self();
+    _ws_track(conn.actor_ref);
+    if (handler.Callbacks.on_open !=@ null) { handler.Callbacks.on_open(&conn); }
+
+    u8<4096> buf;
+    bool finished = false;
+    // We sent a Close (ws_broadcast_close): the peer's Close is then the reply to ours, and is not
+    // answered (RFC 6455 §5.5.1: an endpoint sends a Close in response only if it has not already
+    // sent one). Answering it puts a frame after the closing handshake, which a browser takes as a
+    // protocol error: its close event reports 1006 and none of our code or reason.
+    bool close_sent = false;
+    // Keepalive (RFC 6455 §5.5.2), shared with the client (WsKeepalive in
+    // websocket.phorm): every idle_ping_ms of read-silence we Ping the
+    // peer; if no frame (a Pong, or anything — see ws_keepalive_on_rx)
+    // arrives within pong_timeout_ms we Close 1011. idle_ping_ms == 0
+    // disables pinging; pong_timeout_ms == 0 pings without enforcing a
+    // reply.
+    WsKeepalive ka;
+    ws_keepalive_arm(&ka, idle_ping_ms, pong_timeout_ms);
+
+    while (!finished) {
+        int rt = ws_keepalive_next(&ka);
+        if (rt == -2) {
+            // Pong watchdog expired — the client never answered our Ping.
+            u8[] out = ws_build_close(1011, "", 0);
+            io_write_all(client, begin(out), len(out));
+            _ws_emit(&handler, &conn, WsEvent::Error("no pong within pong_timeout_ms"));
+            finished = true;
+            continue;
+        }
+        if (rt == -1) {
+            // Idle deadline — send a Ping (empty payload, FIN=1) and arm
+            // the pong watchdog.
+            u8[] ping = ws_build_frame(0x9, Array<u8>(), 0);
+            io_write_all(client, begin(ping), len(ping));
+            ws_keepalive_pinged(&ka);
+            continue;
+        }
+        // rt == 0 → no deadline (wait forever); rt > 0 → wait that many ms.
+        SelectResult sr = io_select(client, begin(buf), 4096, rt > 0 ? rt : -1);
+
+        if (sr.tag == SelectResult::Timeout) {
+            // The rt-ms deadline expired with no data — loop back;
+            // ws_keepalive_next returns -1 (ping) or -2 (fail) next round.
+            continue;
+        }
+
+        if (sr.tag == SelectResult::Message) {
+            // A broadcast was queued on our mailbox (via ws_broadcast_*).
+            // io_select cancelled the in-flight read so there are no
+            // bytes to process this iteration — just consume the command
+            // and emit the corresponding frame, then loop back into
+            // select. The next iteration re-submits a read with a fresh
+            // deadline; any bytes that arrived in the meantime are still
+            // in the kernel buffer.
+            //
+            // Mailbox draining: receive ONE message per iteration. If
+            // multiple broadcasts queued up, the next select call sees
+            // the mailbox non-empty (eager-probe short-circuits) and
+            // returns Message immediately for the next one. So a burst
+            // of N broadcasts costs N iterations but no IO churn beyond
+            // the cancellation completions for each one's read submit.
+            WsOutbound cmd = receive();
+            switch (cmd.tag) {
+            case WsOutbound::Text:
+                u8[] ftext = ws_encode_data_frame(pmd_active, 0x1,
+                                                  Array<u8>(data(cmd.Text), len(cmd.Text)));
+                io_write_all(client, begin(ftext), len(ftext));
+            case WsOutbound::Binary:
+                u8[] fbin = ws_encode_data_frame(pmd_active, 0x2, cmd.Binary);
+                io_write_all(client, begin(fbin), len(fbin));
+            case WsOutbound::Close:
+                // One Close only: a shutdown's (ws_close_all) after one already sent is dropped.
+                if (close_sent) { continue; }
+                u8[] fclose = ws_build_close(cmd.Close.code, cmd.Close.reason, 0);
+                io_write_all(client, begin(fclose), len(fclose));
+                close_sent = true;
+                // Nothing more is sent on it: a shutdown's wait (ws_close_all) is over for it.
+                _ws_untrack(conn.actor_ref);
+                // After emitting our Close, follow RFC 6455 §1.4 / §5.5.1:
+                // we've signalled close intent; further data frames must
+                // not be sent. The peer's reciprocal Close (or socket
+                // EOF) drains via the Bytes path next iteration. We do
+                // NOT set finished=true here — we want to read the
+                // peer's reply before tearing down.
+            }
+            continue;
+        }
+
+        if (sr.tag == SelectResult::Error) { break; }
+        // Bytes path. SelectResult::Bytes carries the read length.
+        if (sr.Bytes <= 0) { break; }
+
+        // Inbound bytes: reset the idle timer and clear the pong watchdog
+        // (any frame is proof-of-life — ws_keepalive_on_rx does both).
+        ws_keepalive_on_rx(&ka);
+
+        append(parser.buf, begin(buf), sr.Bytes);
+
+        bool inner = true;
+        while (inner && !finished) {
+            ParseResult pr = ws_try_parse_frame(&parser);
+            if (pr.tag == ParseResult::Need) {
+                inner = false;
+            } else if (pr.tag == ParseResult::Violation) {
+                u8[] out = ws_build_close(pr.Violation.code, "", 0);
+                io_write_all(client, begin(out), len(out));
+                _ws_emit(&handler, &conn, WsEvent::Error("protocol violation"));
+                finished = true;
+            } else {
+                // ParseResult::Frame — handle control opcodes inline.
+                if (pr.Frame.opcode == 0x8) {
+                    // Client Close — validate per RFC 6455 §5.5.1 / §7.4
+                    // and respond. The control-frame size cap (≤125) was
+                    // already checked by the parser, so we only police
+                    // the *contents* of the payload here.
+                    size_t plen = len(pr.Frame.payload);
+                    u8[] out;
+                    WsCloseInfo info = WsCloseInfo();
+                    if (plen == 1) {
+                        // Code is 2 bytes — a 1-byte payload is malformed.
+                        out = ws_build_close(1002, "", 0);
+                        info.code = 1002;
+                    } else if (plen == 0) {
+                        // No payload on the wire → reply with no payload.
+                        // (§5.5.1: "the application MUST NOT send any more
+                        // data frames after sending a Close frame.")
+                        out = ws_build_frame(0x8, Array<u8>(), 0);
+                        // info.code already 1005 (default ctor); reason "".
+                    } else {
+                        u8 cb0 = pr.Frame.payload[0];
+                        u8 cb1 = pr.Frame.payload[1];
+                        // `u16(cb0)` CHANGES MEANING and stays: a shift count is
+                        // range-checked against the LEFT operand's width, so
+                        // `cb0 << 8` on a u8 is rejected outright. `cb1` needs no
+                        // cast (u8 -> u16 widens implicitly, and `|` has no such
+                        // check), and the outer u16 is the real narrowing, since
+                        // the shift's result type is wider than u16.
+                        u16 code = u16((u16(cb0) << 8) | cb1);
+                        if (!ws_valid_close_code(code)) {
+                            out = ws_build_close(1002, "", 0);
+                            info.code = 1002;
+                        } else if (plen > 2) {
+                            // A reason follows; it must be valid UTF-8.
+                            string reason = string(char*(begin(pr.Frame.payload)) +@ 2,
+                                                   plen - 2);
+                            if (!utf8_valid(reason)) {
+                                out = ws_build_close(1007, "", 0);
+                                info.code = 1007;
+                            } else {
+                                // Echo the received code without the reason
+                                // body — RFC 6455 §5.5.1 only requires that
+                                // the code be sent back. The user's on_close
+                                // still sees the reason text.
+                                out = ws_build_close(code, "", 0);
+                                info.code = code;
+                                info.reason = reason;
+                            }
+                        } else {
+                            out = ws_build_close(code, "", 0);
+                            info.code = code;
+                        }
+                    }
+                    // The reply to a Close of ours is not answered (close_sent above).
+                    if (!close_sent) { io_write_all(client, begin(out), len(out)); }
+                    _ws_emit(&handler, &conn, WsEvent::Close(info));
+                    finished = true;
+                } else if (pr.Frame.opcode == 0x9) {
+                    // Ping → auto-Pong with the same payload (RFC 6455 §5.5.3).
+                    u8[] out = ws_build_frame(0xA, pr.Frame.payload, 0);
+                    io_write_all(client, begin(out), len(out));
+                    _ws_emit(&handler, &conn, WsEvent::Ping(pr.Frame.payload));
+                } else if (pr.Frame.opcode == 0xA) {
+                    // Pong (either a reply to our auto-ping or a peer-
+                    // initiated heartbeat). The auto-ping watchdog state
+                    // already cleared `awaiting_pong` above on any inbound
+                    // frame; here we just surface it to the user callback.
+                    _ws_emit(&handler, &conn, WsEvent::Pong(pr.Frame.payload));
+                } else if (pr.Frame.opcode == 0x1 || pr.Frame.opcode == 0x2 ||
+                           pr.Frame.opcode == 0x0) {
+                    // Data path: Text (0x1), Binary (0x2), or Continuation
+                    // (0x0). Reassemble across fragments per RFC 6455 §5.4.
+                    bool is_continuation = (pr.Frame.opcode == 0x0);
+
+                    // Validity gate before mutating parser state.
+                    if (is_continuation && !parser.in_message) {
+                        // Continuation without an open message → 1002.
+                        u8[] out = ws_build_close(1002, "", 0);
+                        io_write_all(client, begin(out), len(out));
+                        finished = true;
+                    } else if (!is_continuation && parser.in_message) {
+                        // Starting a new data frame mid-fragmentation → 1002.
+                        u8[] out = ws_build_close(1002, "", 0);
+                        io_write_all(client, begin(out), len(out));
+                        finished = true;
+                    } else {
+                        // First fragment? Capture the message opcode and
+                        // start a fresh reassembly buffer. (parser.utf8.state
+                        // was already reset by ws_try_parse_frame's phase-1
+                        // header path on the first text frame.)
+                        if (!is_continuation) {
+                            parser.message_opcode = pr.Frame.opcode;
+                            parser.message_payload = Array<u8>();
+                            parser.in_message = true;
+                        }
+
+                        // UTF-8 streaming validation already happened
+                        // inside ws_try_parse_frame (phase 2a) — bad
+                        // bytes returned Violation 1007 directly without
+                        // reaching this branch. The truncated-at-FIN
+                        // check below is the remaining UTF-8 gate.
+
+                        // Bulk-append this fragment's bytes onto the
+                        // reassembly buffer, enforcing the message cap.
+                        append(parser.message_payload, begin(pr.Frame.payload), len(pr.Frame.payload));
+                        if (len(parser.message_payload) > parser.max_message_bytes) {
+                            u8[] out = ws_build_close(1009, "", 0);
+                            io_write_all(client, begin(out), len(out));
+                            _ws_emit(&handler, &conn, WsEvent::Error("message too big"));
+                            finished = true;
+                        } else if (pr.Frame.fin) {
+                            // Last fragment — message complete. Dispatch
+                            // depends on opcode (Text → string after the
+                            // UTF-8 check, Binary → u8[] as-is) and whether
+                            // RSV1 marked the assembled bytes deflate-
+                            // compressed (RFC 7692 §7.2.4: any inflate
+                            // failure is a 1007 protocol error).
+                            u8 mop = parser.message_opcode;
+                            if (parser.cur_message_compressed) {
+                                auto inflated = pmd_inflate(parser.message_payload);
+                                if (inflated.tag == PmdResult<u8[]>::error) {
+                                    u8[] out = ws_build_close(1007, "", 0);
+                                    io_write_all(client, begin(out), len(out));
+                                    _ws_emit(&handler, &conn, WsEvent::Error("deflate decode error"));
+                                    finished = true;
+                                } else if (mop == 0x1) {
+                                    // Streaming UTF-8 was skipped over the
+                                    // wire bytes (deflate, not UTF-8) — the
+                                    // inflated text must still be valid.
+                                    string txt = string(begin(inflated.ok), len(inflated.ok));
+                                    if (!utf8_valid(txt)) {
+                                        u8[] out = ws_build_close(1007, "", 0);
+                                        io_write_all(client, begin(out), len(out));
+                                        _ws_emit(&handler, &conn, WsEvent::Error("invalid utf8"));
+                                        finished = true;
+                                    } else {
+                                        _ws_emit(&handler, &conn, WsEvent::Text(txt));
+                                    }
+                                } else {
+                                    _ws_emit(&handler, &conn, WsEvent::Binary(inflated.ok));
+                                }
+                            } else {
+                                // Uncompressed. For text, a non-zero DFA
+                                // state at FIN means a truncated multibyte
+                                // sequence (good prefix, missing tail).
+                                if (mop == 0x1 && parser.utf8.state != 0) {
+                                    u8[] out = ws_build_close(1007, "", 0);
+                                    io_write_all(client, begin(out), len(out));
+                                    _ws_emit(&handler, &conn, WsEvent::Error("truncated utf8"));
+                                    finished = true;
+                                } else if (mop == 0x1) {
+                                    _ws_emit(&handler, &conn,
+                                             WsEvent::Text(string(begin(parser.message_payload),
+                                                                  len(parser.message_payload))));
+                                } else {
+                                    _ws_emit(&handler, &conn, WsEvent::Binary(parser.message_payload));
+                                }
+                            }
+                            parser.in_message = false;
+                            parser.message_payload = Array<u8>();
+                            parser.utf8.state = 0;
+                            parser.cur_message_compressed = false;
+                        }
+                        // else: FIN=0 and bytes still pending — keep buffering.
+                    }
+                }
+                // 0xA Pong is a sibling branch above; this falls through.
+            }
+        }
+    }
+    _ws_untrack(conn.actor_ref);
+    // The web server's shutdown may have closed it (taking it out of the table): then its handle is
+    // not ours to close again, and may already be another socket's (server_sockets).
+    if (!release_client_socket(clientSock)) { return; }
+    shutdown_socket(client, 1);
+    socket_trace("by-ws-connection", clientSock);
+    close_socket(client);
+}

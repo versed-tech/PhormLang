@@ -1,0 +1,112 @@
+// StatusBar -- one row of styled spans.
+//
+// Paint takes `UiCore*` rather than `WidgetTree*`, because painting needs the
+// styles, the text service and the display list and never the tree; the setters
+// mutate `State` in place rather than writing a copy back into the tree.
+//
+// A leaf: no children, so `child_rect` is never called.
+import ui;
+import ui_core;
+import array;
+import string;
+
+export struct State {
+    Span[] text;
+    // What this widget calls itself, for a tab bar to draw. Every widget that
+    // can be a page carries one, which is the cost of the title living on the
+    // child rather than in a parallel array on Tabs -- and the benefit is that
+    // it cannot fall out of step with the child list.
+    string name;
+};
+
+export function State() -> State {
+    State result;
+    return result;
+}
+
+// Plain text, taking the bar's own colours. Forwards so there is one setter.
+export function set_text(State* s, string text) -> void {
+    Span[] one;
+    one.push(Span(text));
+    set_spans(s, one);
+}
+
+export function set_spans(State* s, Span[] text) -> void {
+    s.text = text;
+}
+
+// THE BAR IS A PLACE: `muted@status` cannot mean anything unless something puts
+// `status` in the active set.
+//
+// `tabs` DECLARES ONE TOO -- see the note there: `control` is shared between a tab
+// button and a dialog's, so `control@tabs` must be as expressible as
+// `control@confirm`.
+//
+// `stack` declares none, deliberately: it is a pure layout container whose only
+// mark is a divider, and `divider` is already a style name a pack can reach
+// directly. Declaring contexts nothing distinguishes grows the active set on every
+// node for no expressive gain.
+export function contexts(State* s) -> string[] {
+    string[] out;
+    out.push(string("status"));
+    return out;
+}
+
+export function label(State* s) -> string { return s.name; }
+export function set_name(State* s, string n) -> void { s.name = n; }
+
+// ONE LINE TALL, whatever the font currently is.
+//
+// It answers the measure pass because of a trap: a weight-0 child is FROZEN at
+// its basis, so a status bar given a pixel basis at startup would keep that
+// height when the font grows, and its content box (basis minus its own padding)
+// would end up SHORTER THAN A CELL. A text widget with zero rows draws nothing at
+// all, so the bar would simply vanish.
+//
+// Reporting the height instead means the answer is recomputed every frame by
+// the thing that knows it. The width is 0: a bar spans its parent and has no
+// opinion about that.
+//
+// CONTENT height, not slot height. The walker adds this node's padding and
+// margin back before `arrange` sees it.
+//
+// The line is the `status` style's, so a pack that sets the bar's type sets its
+// height with it.
+export function measure(UiCore* c, State* s, Rect r) -> Extent {
+    return Extent(0, text_metrics(c, "status").lineH);
+}
+
+export function paint(UiCore* c, State* s, Rect r, bool focused) -> void {
+    if (r.w <= 0 || r.h <= 0) { return; }
+
+    // THE BAR'S OWN COLOURS COME FROM ITS STYLE, so a pack restyles the bar
+    // without touching the widget. A flat background over the whole rect it was
+    // given -- a bar, not a card.
+    ResolvedStyle st = style_of(c, "status");
+    u32 bg = st.bg;
+    decor_bg(&c.decor, r, bg);
+    TextMetrics tm = text_metrics(c, "status");
+
+    // Text with NO role takes the bar's role rather than the surface's.
+    //
+    // This substitution is the whole trick. A TOKEN_DEFAULT span resolves to
+    // COLOR_DEFAULT, which the surface renders as its own foreground -- light
+    // grey, which on a light status bar is invisible. Passing the bar's colours
+    // as an extra paint parameter was the alternative; saying "on this
+    // surface, unroled text is status text" is both shorter and truer, and a
+    // span that DID pick a role (an error, say) still keeps it.
+    Span[] shown;
+    for s.text : sp {
+        string nm = sp.styleName;
+        if (nm == string("default")) { nm = "status"; }
+        shown.push(Span(sp.text, nm));
+    }
+    // One character of air on either side, and the bar's colour as every run's
+    // background so a span's own cannot punch through the bar. One line, unwrapped:
+    // what does not fit is clipped at the inset.
+    Rect line = Rect(r.x + tm.charW, r.y, r.w - tm.charW * 2, r.h);
+    put_text_in(c, line, r.y, shown, TEXT_NO_WRAP, 0.0, bg);
+}
+
+// A leaf: it declares neither `children` nor `arrange`, and the generator
+// supplies both defaults.

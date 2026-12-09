@@ -1,0 +1,109 @@
+// Simple and full case mappings and case folding from UnicodeData.txt,
+// SpecialCasing.txt and CaseFolding.txt. Run by gen_unicode_tables.phorm; see
+// unicode_ucd and unicode_case.
+//
+// A full mapping is the SpecialCasing (or CaseFolding status F) entry where one
+// exists and the simple mapping otherwise, so the full tables hold only those
+// entries. Conditional SpecialCasing entries (Final_Sigma, language-tailored
+// rules) and CaseFolding's Turkic status T are not here: Final_Sigma needs the
+// surrounding text and the tailorings a locale, both outside these tables.
+
+import std;
+import unicode_ucd;
+
+// Simple folding is idempotent -- a fold target folds to itself -- so a class is its
+// target plus every codepoint that folds to it.
+function _orbits(SimpleCaseMap* fold) -> FoldOrbits {
+    umap<u32, u32> classOf;   // fold target -> class
+    u32[][] lists;
+    for fold.from : from, i {
+        u32 to = fold.to[i];
+        u32 c = 0;
+        unless (try_get(classOf, to, &c)) {
+            c = u32(len(lists));
+            set(classOf, to, c);
+            u32[] fresh;
+            push(fresh, to);
+            push(lists, move(fresh));
+        }
+        push(lists[c], from);
+    }
+    FoldOrbits o;
+    push(o.start, 0);
+    u64[] keyed;   // (codepoint << 32) | class, sorted into codepoint order
+    for lists : l, c {
+        for l : cp {
+            push(o.members, cp);
+            u64 key = cp;
+            key = (key << 32) | c;
+            push(keyed, key);
+        }
+        push(o.start, u32(len(o.members)));
+    }
+    sort(keyed);
+    for keyed : key {
+        push(o.cps, u32(key >> 32));
+        push(o.class_of, u32(key & 0xFFFFFFFF));
+    }
+    return o;
+}
+
+// The codepoints of a space-separated hex sequence ("0053 0073").
+function _sequence(string_view s) -> u32[] {
+    u32[] out;
+    for split(s, ' ') : hex { if (!empty(hex)) { push(out, parse_codepoint(hex)); } }
+    return out;
+}
+
+function _add_simple(SimpleCaseMap* m, u32 from, string_view to) {
+    if (empty(to)) { return; }
+    push(m.from, from);
+    push(m.to, parse_codepoint(to));
+}
+
+function _add_full(FullCaseMap* m, u32 from, u32[] to) {
+    if (len(m.start) == 0) { push(m.start, 0); }
+    push(m.from, from);
+    for to : cp { push(m.data, cp); }
+    push(m.start, u32(len(m.data)));
+}
+
+export function build_case() -> CaseTables {
+    CaseTables t;
+    // UnicodeData.txt columns after the codepoint: ... [11] uppercase, [12] lowercase,
+    // [13] titlecase -- which, when empty, is the uppercase mapping.
+    for unicode_data_rows() : row {
+        if (row.lo != row.hi) { continue; }   // a First/Last block: no mappings
+        _add_simple(&t.upper, row.lo, row.fields[11]);
+        _add_simple(&t.lower, row.lo, row.fields[12]);
+        _add_simple(&t.title, row.lo, empty(row.fields[13]) ? row.fields[11] : row.fields[13]);
+    }
+    // CaseFolding.txt: code; status; mapping. C is both simple and full, S simple only,
+    // F full only, T Turkic (not here). The file is in codepoint order.
+    for ucd_rows("CaseFolding.txt") : row {
+        string_view status = row.fields[0];
+        if (status == "C" || status == "S") { _add_simple(&t.fold, row.lo, row.fields[1]); }
+        if (status == "F") { _add_full(&t.full_fold, row.lo, _sequence(row.fields[1])); }
+    }
+    t.orbits = _orbits(&t.fold);
+    // SpecialCasing.txt: code; lower; title; upper; (conditions;) -- unconditional when
+    // the fourth column is empty. Not in codepoint order, so sorted first.
+    UcdRow[] special;
+    for ucd_rows("SpecialCasing.txt") : row {
+        if (len(row.fields) >= 4 && empty(row.fields[3])) { push(special, row); }
+    }
+    u64[] order;
+    for special : row, i {
+        u64 key = row.lo;
+        key = (key << 32) | i;
+        push(order, key);
+    }
+    sort(order);
+    for order : key {
+        UcdRow* row = &special[size_t(key & 0xFFFFFFFF)];
+        _add_full(&t.full_lower, row.lo, _sequence(row.fields[0]));
+        _add_full(&t.full_title, row.lo, _sequence(row.fields[1]));
+        _add_full(&t.full_upper, row.lo, _sequence(row.fields[2]));
+    }
+    return t;
+}

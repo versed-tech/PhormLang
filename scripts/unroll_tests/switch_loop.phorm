@@ -1,0 +1,6 @@
+import string;
+function main() -> int {
+    int s=0;
+    for 0..9 : i { int k = int(i) % 3; switch (k) { case 0: s=s+1; case 1: s=s+10; case 2: s=s+100; } }
+    print(`r={s}`); return 0;
+}

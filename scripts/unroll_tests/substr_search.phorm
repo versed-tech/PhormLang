@@ -1,0 +1,18 @@
+// Naive substring search -- nested compound-condition loop, the EXACT strfind
+// shape (outer for + inner `while (j<nn && hay[i+j]==need[j])`) that rotation
+// lowers into the peeled-guard + phi.split-landing-pad structure. Match at i=2.
+import array;
+import string;
+function s_find(int[] h, int hn, int[] n, int nn) -> int {
+    for 0..hn - nn + 1 : i {
+        int j = 0;
+        while (j < nn && h[i + j] == n[j]) { ++j; }
+        if (j == nn) { return i; }
+    }
+    return -1;
+}
+function main() -> int {
+    int[] hay = [1, 2, 3, 1, 2, 3, 1];
+    int[] need = [3, 1, 2];
+    print(`r={s_find(hay, 7, need, 3)}`); return 0;
+}

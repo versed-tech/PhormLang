@@ -1,0 +1,113 @@
+// inkmetrics -- count INK in a screenshot, so density and weight stop being adjectives.
+//
+// A screenshot answers colour by sampling one pixel, and answers SPACING or WEIGHT only if
+// something counts. These are the primitives that count.
+//
+// Shared: `type_metrics` measures LINE PITCH (runs of inked rows) and `ink_compare` measures
+// HOW MUCH INK a face lays down, and both need the same three things underneath -- a
+// luminance, a background to measure against, and a per-row count. Two copies of a
+// background estimator would be two definitions of what "background" means, and the two
+// tools would then disagree about the same screenshot.
+
+import std;
+import png;
+import image;
+
+// 24/255 of luminance. Text on a dark instrument theme is far brighter than its fill while
+// an antialiasing fringe is not, so this sits above the fringe and below the glyph.
+export const int INK_THRESHOLD = 24;
+
+export struct Band {
+    int x0;
+    int x1;
+    int y0;
+    int y1;
+};
+
+export function Band(int x0, int x1, int y0, int y1) -> Band {
+    Band b;
+    b.x0 = x0; b.x1 = x1; b.y0 = y0; b.y1 = y1;
+    return b;
+}
+
+export function width(Band* b) -> int { return b.x1 - b.x0; }
+export function height(Band* b) -> int { return b.y1 - b.y0; }
+
+// Clamp a band to an image, so a caller may name a generous rectangle without checking.
+export function band_clamp(Band* b, Image* img) -> void {
+    if (b.x0 < 0) { b.x0 = 0; }
+    if (b.y0 < 0) { b.y0 = 0; }
+    if (b.x1 > img.width) { b.x1 = img.width; }
+    if (b.y1 > img.height) { b.y1 = img.height; }
+}
+
+export function luminance(Image* img, int x, int y) -> int {
+    size_t o = size_t((y * img.width + x) * 4);
+    return (int(img.pixels[o]) + int(img.pixels[o + size_t(1)])
+            + img.pixels[o + size_t(2)]) / 3;
+}
+
+// The background is the luminance the band agrees on most often. A MODE and not a corner
+// pixel: a corner lands on chrome, and a pane's fill is not always its darkest value.
+export function band_background(Image* img, Band* b) -> int {
+    int[] bins;
+    resize(&bins, size_t(256));
+    for b.y0..b.y1 : y {
+        for b.x0..b.x1 : x { bins[size_t(luminance(img, x, y))] += 1; }
+    }
+    // The BIN, not the count, so `max_element` is the wrong question -- it answers how many
+    // pixels the winner had, and what is wanted is which luminance won.
+    int best = 0;
+    for 0..len(bins) : i {
+        if (bins[i] > bins[size_t(best)]) { best = int(i); }
+    }
+    return best;
+}
+
+export function row_ink(Image* img, Band* b, int bg, int y) -> int {
+    int n = 0;
+    for b.x0..b.x1 : x {
+        int d = luminance(img, x, y) - bg;
+        if (d < 0) { d = -d; }
+        if (d > INK_THRESHOLD) { ++n; }
+    }
+    return n;
+}
+
+// How much of a band is inked, and how far from the background that ink sits.
+//
+// THE TWO ARE DIFFERENT QUESTIONS and a weight comparison needs both. A heavier face covers
+// MORE pixels (coverage rises) at a similar peak brightness; a larger face at the same
+// weight also covers more. Mean departure separates them: it answers how dark the inked
+// pixels are, which is what the eye reads as weight once coverage is held still.
+export struct Ink {
+    int pixels;        // pixels counted in the band
+    int inked;         // pixels past INK_THRESHOLD
+    double coverage;   // inked / pixels
+    double meanDelta;  // mean |luminance - background| over the INKED pixels only
+};
+
+export function Ink() -> Ink {
+    Ink k;
+    return k;
+}
+
+export function measure_ink(Image* img, Band* b) -> Ink {
+    int bg = band_background(img, b);
+    Ink k;
+    i64 sum = 0;
+    for b.y0..b.y1 : y {
+        for b.x0..b.x1 : x {
+            ++k.pixels;
+            int d = luminance(img, x, y) - bg;
+            if (d < 0) { d = -d; }
+            if (d > INK_THRESHOLD) {
+                ++k.inked;
+                sum += d;
+            }
+        }
+    }
+    k.coverage = k.pixels > 0 ? double(k.inked) / double(k.pixels) : 0.0;
+    k.meanDelta = k.inked > 0 ? double(sum) / double(k.inked) : 0.0;
+    return k;
+}

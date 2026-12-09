@@ -1,0 +1,675 @@
+// Writes scripts/modules/math_data.phorm: every table and fitted coefficient math's kernels use,
+// from math_tables' builders (dd, remez). math_data_numtest recomputes them and compares bit for
+// bit, so the committed file can never drift from its derivation.
+//
+//     phorm -O2 --flag jit=1 tools/gen_math_data.phorm [--section NAME[,NAME]]
+//
+// `--section` rebuilds only the named sections (`exp`, `log`, ..., `cascade`; a wrong name
+// lists them) and splices them into the file as it stands, at their marker lines.
+//
+// Under the JIT: the dd fits take ~7 s compiled and over ten minutes interpreted (the default).
+
+// Below math, deliberately: math reads what this writes, so nothing here may import it.
+import array;
+import string;
+import fs;          // read_text, write_text
+import args;        // --section
+import dd;
+import remez;
+import math_tables;
+
+// A double as a literal that reparses to the same bits: 17 significant digits, and a point so
+// it is never read as an integer.
+function dlit(double v) -> string {
+    string s = to_precision(v, 17);
+    if (!contains(s, ".") && !contains(s, "e") && !contains(s, "n") && !contains(s, "i")) { s += ".0"; }
+    return s;
+}
+
+function scalar(string* out, const char* name, double v) -> void {
+    *out += `export const double {name} = {dlit(v)};\n`;
+}
+
+// f(0) .. f(n - 1), each a hi + lo pair, as the two buffers `name`_HI and `name`_LO.
+function split_buffers(string* out, const char* name, i64 n, function_ptr(i64) -> Split f) -> void {
+    double[] hi;
+    double[] lo;
+    for 0..n : i {
+        const Split s = f(i);
+        push(hi, s.hi);
+        push(lo, s.lo);
+    }
+    buffer(out, `{name}_HI`, hi);
+    buffer(out, `{name}_LO`, lo);
+}
+
+function buffer(string* out, const string name, const Array<double> v) -> void {
+    *out += `export const double<{len(v)}> {name} = [\n`;
+    for 0..len(v) : i { *out += `    {dlit(v[i])},\n`; }
+    *out += "];\n";
+}
+
+// A fit's coefficients, rounded to double, lowest power first, with its error.
+function fit(string* out, const char* name, const char* what, const RemezResult<dd> r) -> void {
+    *out += `// {what}: minimax |E| {to_precision(__fabs(to_double(r.e)), 3)} in {r.iters} iterations\n`;
+    buffer(out, name, dd_doubles(r.coefs));
+}
+
+// Each coefficient's double.
+function dd_doubles(dd[] const c) -> double[] {
+    double[] v;
+    for 0..len(c) : k { push(v, to_double(c[k])); }
+    return v;
+}
+
+// A float as a literal: its exact double value's digits and the suffix (the nearest float to
+// those digits is the float itself).
+function flit(double v) -> string { return dlit(v) + "f"; }
+
+function fscalar(string* out, const string name, double v) -> void {
+    *out += `export const float {name} = {flit(v)};\n`;
+}
+
+// A float fit's coefficients (float_fit: each already a float), lowest power first, with the
+// levelled error of its last refit.
+// A float fit's coefficients as `name`, each already a float.
+function fcoefs(string* out, const string name, dd[] const c) -> void {
+    *out += `export const float<{len(c)}> {name} = [\n`;
+    for 0..len(c) : k { *out += `    {flit(to_double(c[k]))},\n`; }
+    *out += "];\n";
+}
+
+function ffit(string* out, const string name, const string what, dd[] const c, dd e) -> void {
+    *out += `// {what}: float-coefficient minimax, |E| {to_precision(__fabs(to_double(e)), 3)}\n`;
+    fcoefs(out, name, c);
+}
+
+// A float fit whose lead the kernel takes as hi + lo (math_tables' float_fit_split): the
+// coefficients, then `name`_LO, c_0's rounding error.
+function ffit_split(string* out, const string name, const string what, dd[] const c, dd e, dd e_hi, dd lo) -> void {
+    *out += `// {what}: float-coefficient minimax, |E| {to_precision(__fabs(to_double(e)), 3)} with the lead as\n`;
+    *out += `// {name}[0] + {name}_LO ({to_precision(__fabs(to_double(e_hi)), 3)} with {name}[0] alone)\n`;
+    fcoefs(out, name, c);
+    fscalar(out, `{name}_LO`, to_double(lo));
+}
+
+// Bit patterns as `ty` (u64 or u32) literals.
+function bits_buffer(string* out, const char* ty, const string name, const Array<u64> v) -> void {
+    *out += `export const {ty}<{len(v)}> {name} = [\n`;
+    for 0..len(v) : i { *out += `    {ty}(0x{to_hex(v[i])}),\n`; }
+    *out += "];\n";
+}
+
+// Floats (each value already a float, as a double).
+function fbuffer(string* out, const string name, const Array<double> v) -> void {
+    *out += `export const float<{len(v)}> {name} = [\n`;
+    for 0..len(v) : i { *out += `    {flit(v[i])},\n`; }
+    *out += "];\n";
+}
+
+// asin's fit for one MATH_F32 tier (ASINF_<tier>_P), its lead as hi + lo.
+function asin_fit(string* out, const string tier, i64 deg) -> void {
+    dd e = 0.0;
+    dd eh = 0.0;
+    dd lo = 0.0;
+    dd[] const p = asinf_p_float_split(deg, &e, &eh, &lo);
+    ffit_split(out, `ASINF_{tier}_P`, `asin t = t + t^3 P(t^2), P degree {deg}, relative to asin t`, p, e, eh, lo);
+}
+
+// expm1's small-|x| fit for one MATH_F32 tier (EXPM1F_<tier>_P), its lead as hi + lo.
+function expm1_fit(string* out, const string tier, i64 deg) -> void {
+    dd e = 0.0;
+    dd eh = 0.0;
+    dd lo = 0.0;
+    dd[] const p = expm1f_p_float_split(deg, &e, &eh, &lo);
+    ffit_split(out, `EXPM1F_{tier}_P`, `e^x - 1 = x + x^2 P(x), |x| <= ln 2 / 2, P degree {deg}, relative to e^x - 1`, p, e,
+               eh, lo);
+}
+
+// sinh's and tanh's small-|x| fits for one MATH_F32 tier (SINHF_ / TANHF_<tier>_P), each lead as
+// hi + lo.
+function sinh_fit(string* out, const string tier, i64 deg) -> void {
+    dd e = 0.0;
+    dd eh = 0.0;
+    dd lo = 0.0;
+    dd[] const p = sinhf_p_float_split(deg, &e, &eh, &lo);
+    ffit_split(out, `SINHF_{tier}_P`, `sinh x = x + x^3 P(x^2), |x| <= ln 2 / 2, P degree {deg}, relative to sinh x`, p, e,
+               eh, lo);
+}
+function tanh_fit(string* out, const string tier, i64 deg) -> void {
+    dd e = 0.0;
+    dd eh = 0.0;
+    dd lo = 0.0;
+    dd[] const p = tanhf_p_float_split(deg, &e, &eh, &lo);
+    ffit_split(out, `TANHF_{tier}_P`, `tanh x = x + x^3 P(x^2), |x| <= 1/4, P degree {deg}, relative to tanh x`, p, e,
+               eh, lo);
+}
+
+// atan's fit for one MATH_F32 tier (ATANF_<tier>_P), its lead as hi + lo.
+function atan_fit(string* out, const string tier, i64 deg) -> void {
+    dd e = 0.0;
+    dd eh = 0.0;
+    dd lo = 0.0;
+    dd[] const p = atanf_p_float_split(deg, &e, &eh, &lo);
+    ffit_split(out, `ATANF_{tier}_P`, `atan t = t + t^3 P(t^2), P degree {deg}, relative to atan t`, p, e, eh, lo);
+}
+
+// tan's fit for one MATH_F32 tier (TANF_<tier>_T), its lead as hi + lo.
+function tan_fit(string* out, const string tier, i64 deg) -> void {
+    dd e = 0.0;
+    dd eh = 0.0;
+    dd lo = 0.0;
+    dd[] const t = tanf_t_float_split(deg, &e, &eh, &lo);
+    ffit_split(out, `TANF_{tier}_T`, `tan r = r + r^3 T(z), T degree {deg}, relative to tan r`, t, e, eh, lo);
+}
+
+function table(i64 n, function_ptr(i64) -> double f) -> double[] {
+    double[] t;
+    for 0..n : i { push(t, f(i)); }
+    return t;
+}
+function bits_table(i64 n, function_ptr(i64) -> u64 f) -> u64[] {
+    u64[] t;
+    for 0..n : i { push(t, f(i)); }
+    return t;
+}
+// The f32 table forms' builders take the table's bit count b first: a table of N = 2^b.
+function tab_table(i64 b, function_ptr(i64, i64) -> double f) -> double[] {
+    double[] t;
+    for 0..i64(1) << b : i { push(t, f(b, i)); }
+    return t;
+}
+function tab_bits_table(i64 b, function_ptr(i64, i64) -> u64 f) -> u64[] {
+    u64[] t;
+    for 0..i64(1) << b : i { push(t, f(b, i)); }
+    return t;
+}
+
+// The f32 exp and log on a table of N = 2^b, as EXPF<N>_* / LN2F<N>_* / LOGF<N>_*: Q of degree
+// `qdeg`, P of degree `pdeg`.
+function f32_tables(string* out, i64 b, i64 qdeg, i64 pdeg) -> void {
+    const i64 n = i64(1) << b;
+    *out += `\n// The f32 forms on a {n}-entry table: exp's e^x = 2^(k/{n}) e^r, |r| <= ln 2 / {2 * n},\n`;
+    *out += `// 2^(j/{n}) = HI[j] (1 + EXPF{n}_TAIL[j]), EXPF{n}_SBITS[j] HI[j]'s bits less j << {23 - b};\n`;
+    *out += `// log's bucket i = top {b} bits of bits(x) - OFF's mantissa, OFF = 0x{to_hex(u64(logf_tab_off(b)))}.\n`;
+    fscalar(out, `EXPF{n}_INV_LN2`, expf_tab_inv_ln2(b));
+    const Split ln2 = expf_tab_ln2(b);
+    fscalar(out, `LN2F{n}_HI`, ln2.hi);
+    fscalar(out, `LN2F{n}_LO`, ln2.lo);
+    dd eq = 0.0;
+    dd[] const q = expf_tab_q_float(b, qdeg, &eq);
+    ffit(out, `EXPF{n}_Q`, `e^r = 1 + r + r^2 Q(r), Q degree {qdeg}, relative to e^r`, q, eq);
+    bits_buffer(out, "u32", `EXPF{n}_SBITS`, tab_bits_table(b, expf_tab_sbits));
+    fbuffer(out, `EXPF{n}_TAIL`, tab_table(b, expf_tab_tail));
+    dd ep = 0.0;
+    dd[] const p = logf_n_p_float(b, pdeg, &ep);
+    ffit(out, `LOGF{n}_P`, `log1p(r) = r - r^2/2 + r^3 P(r), P degree {pdeg}, relative to r`, p, ep);
+    *out += "// The range P was fitted on, r over every bucket (log1p takes r = x itself inside it).\n";
+    fscalar(out, `LOGF{n}_R_MIN`, float(logf_n_r_min(b)));
+    fscalar(out, `LOGF{n}_R_MAX`, float(logf_n_r_max(b)));
+    if (logf_n_short(b)) {
+        *out += "// 1 / c_i of <= 5 significant bits, so r = fma(z, 1 / c_i, -1) is exact (math_tables'\n";
+        *out += "// logf8_invc), and -log(1 / c_i) as hi + lo.\n";
+    } else {
+        *out += `// 1 / c_i, c_i near bucket i's centre so that -log(1 / c_i) is within 2^-{LOGF_SELECT_T} ulp of a\n`;
+        *out += "// float (math_tables' log_select_invc), and -log(1 / c_i) rounded.\n";
+    }
+    fbuffer(out, `LOGF{n}_INVC`, tab_table(b, logf_n_invc));
+    fbuffer(out, `LOGF{n}_LOGC`, tab_table(b, logf_n_logc));
+    if (logf_n_short(b)) fbuffer(out, `LOGF{n}_LOGC_LO`, tab_table(b, logf_n_logc_lo));
+}
+
+// The first 8 entries of a 2^b-entry f32 table: the finer stages of powf's cascade.
+function tab_table8(i64 b, function_ptr(i64, i64) -> double f) -> double[] {
+    double[] t;
+    for 0..i64(8) : i { push(t, f(b, i)); }
+    return t;
+}
+
+// powf's cascade (math_tables' casc_*): log's stage s >= 2, with the log1p fit on what s stages
+// leave; exp's 2^(j/2^b) stage after EXPF8's.
+function casc_log_stage(string* out, i64 s) -> void {
+    fscalar(out, `CASCF_B{s}`, casc_base(s));
+    fscalar(out, `CASCF_S{s}`, casc_scale(s));
+    double[] inv;
+    double[] lc;
+    for 0..i64(8) : j {
+        push(inv, casc_invc(s, j));
+        push(lc, casc_logc(s, j));
+    }
+    fbuffer(out, `CASCF_INVC{s}`, inv);
+    fbuffer(out, `CASCF_LOGC{s}`, lc);
+    *out += `// r after {s} stages: [{to_precision(casc_m_lo(s) - 1.0, 4)}, {to_precision(casc_m_hi(s) - 1.0, 4)}]\n`;
+    dd e = 0.0;
+    dd eh = 0.0;
+    dd lo = 0.0;
+    const i64 deg = casc_p_deg(s);
+    dd[] const p = casc_p_float_split(s, deg, &e, &eh, &lo);
+    ffit_split(out, `CASCF{s}_P`, `pow's log1p(r) = r - r^2/2 + r^3 P(r), P degree {deg}, relative to r`, p, e, eh, lo);
+}
+function casc_exp_stage(string* out, i64 b) -> void {
+    const i64 n = i64(1) << b;
+    fscalar(out, `CASCF_INV_LN2_{n}`, expf_tab_inv_ln2(b));
+    const Split ln2 = expf_tab_ln2(b);
+    fscalar(out, `CASCF_LN2_{n}_HI`, ln2.hi);
+    fscalar(out, `CASCF_LN2_{n}_LO`, ln2.lo);
+    fbuffer(out, `CASCF_E{n}_HI`, tab_table8(b, expf_tab_hi));
+    fbuffer(out, `CASCF_E{n}_TAIL`, tab_table8(b, expf_tab_tail));
+    dd eq = 0.0;
+    const i64 qdeg = casc_q_deg(b);
+    dd[] const q = expf_tab_q_float(b, qdeg, &eq);
+    ffit(out, `CASCF_Q{n}`, `e^r = 1 + r + r^2 Q(r), Q degree {qdeg}, relative to e^r`, q, eq);
+}
+function casc_tables(string* out) -> void {
+    *out += "\n// powf's cascade: 8-entry tables, a lookup one permute. log stage s >= 2: bucket\n";
+    *out += "// j = floor((m - B_s) S_s) of width 1 / S_s centred on 1 + (j - 4) / S_s, m = m invc[j];\n";
+    *out += "// stage 1 is LOGF8's. exp: 2^(j/64) = 2^(j1/8) 2^(j2/64) (and 2^(j/512) a third stage).\n";
+    casc_log_stage(out, 2);
+    const string what = `pow's log1p(r) in double on two stages' r = r - r^2/2 + r^3 P(r), P degree {CASC_PD_DEG}, relative to r`;
+    fit(out, "CASCD2_P", data(what), casc_p_double(2, CASC_PD_DEG));
+    casc_log_stage(out, 3);
+    fbuffer(out, "CASCF_E8_HI", tab_table8(3, expf_tab_hi));
+    casc_exp_stage(out, 6);
+    casc_exp_stage(out, 9);
+}
+
+// Each section of math_data.phorm, built on its own.
+function sec_exp() -> string {
+    string out;
+    out += "// exp: e^x = 2^(k/128) e^r, k = round(x 128 / ln 2), |r| <= ln 2 / 256.\n";
+    scalar(&out, "EXP_N_INV_LN2", exp_n_inv_ln2());
+    const Split ln2n = exp_ln2_n();
+    scalar(&out, "EXP_LN2_N_HI", ln2n.hi);
+    scalar(&out, "EXP_LN2_N_LO", ln2n.lo);
+    fit(&out, "EXP_Q", "e^r = 1 + r + r^2 Q(r), Q degree 3, relative to e^r", exp_q(3));
+    fit(&out, "EXPM1_Q", "e^r - 1 = r + r^2 Q(r), Q degree 4, relative to e^r - 1", expm1_q(4));
+    out += "// 2^(j/128) = HI[j] (1 + EXP_TAIL[j]); EXP_SBITS[j] is HI[j]'s bits less j << 45, so\n";
+    out += "// EXP_SBITS[j] + (k << 45) is 2^(j/128) 2^e's bits for k = 128 e + j.\n";
+    bits_buffer(&out, "u64", "EXP_SBITS", bits_table(EXP_N, exp_table_sbits));
+    buffer(&out, "EXP_TAIL", table(EXP_N, exp_table_tail));
+    return out;
+}
+function sec_log() -> string {
+    string out;
+    out += "\n// log: x = 2^k z, z in [OFF, 2 OFF), OFF the double nearest sqrt 1/2 moved to its bucket's\n";
+    out += "// middle (1.0 then mid-bucket); bucket i = top 7 bits of bits(x) - OFF's mantissa;\n";
+    out += "// log x = k ln 2 - log(invc) + log1p(z invc - 1).\n";
+    *(&out) += `export const u64 LOG_OFF = 0x{to_hex(log_off())};\n`;
+    const Split ln2 = log_ln2();
+    scalar(&out, "LOG_LN2_HI", ln2.hi);
+    scalar(&out, "LOG_LN2_LO", ln2.lo);
+    fit(&out, "LOG_P", "log1p(r) = r - r^2/2 + r^3 P(r), P degree 4, relative to r", log_p(4));
+    out += `// 1 / c_i, c_i near bucket i's centre so that -log(1 / c_i) is within 2^-{LOG_SELECT_T} ulp of a\n`;
+    out += "// double (math_tables' log_select_invc), and -log(1 / c_i) rounded.\n";
+    buffer(&out, "LOG_INVC", table(LOG_N, log_invc));
+    buffer(&out, "LOG_LOGC", table(LOG_N, log_logc));
+    out += "// log10 x = log x (1 / ln 10), 1 / ln 10 = HI + LO.\n";
+    const Split ivln10 = log10_inv();
+    scalar(&out, "LOG10_INV_HI", ivln10.hi);
+    scalar(&out, "LOG10_INV_LO", ivln10.lo);
+    return out;
+}
+function sec_trig() -> string {
+    string out;
+    out += "\n// sin / cos / tan: x = k pi/2 + r. pi/2 = PIO2_1 + PIO2_2 + PIO2_3, each its 53 bits\n";
+    out += "// exactly (to 2^-158); a huge x reduces by 2/pi's bits, TWO_OVER_PI[w] holding bits\n";
+    out += "// 32 w + 1 .. 32 w + 32. sin r = r + r^3 S(r^2), cos r = 1 - r^2/2 + r^4 C(r^2), |r| <= pi/4.\n";
+    scalar(&out, "TRIG_INV_PIO2", inv_pio2());
+    scalar(&out, "PIO2_1", pio2_part(0));
+    scalar(&out, "PIO2_2", pio2_part(1));
+    scalar(&out, "PIO2_3", pio2_part(2));
+    u64[] tpw;
+    u32[] const words = two_over_pi_words(40);
+    for 0..len(words) : i { push(tpw, u64(words[i])); }
+    bits_buffer(&out, "u32", "TWO_OVER_PI", tpw);
+    fit(&out, "SIN_S", "sin r = r + r^3 S(z), z = r^2, S degree 5, relative to sin r", sin_s(5));
+    fit(&out, "COS_C", "cos r = 1 - z/2 + z^2 C(z), C degree 5, relative to cos r", cos_c(5));
+    // MATH_F64 fast: sin / cos on a reduction by pi (|r| <= pi/2), tan as a fraction.
+    fit(&out, "SINPI_P", "sin r = r + r^3 P(z), |r| <= pi/2, P degree 7, relative to sin r", sin_s_pi(7));
+    out += "// tan r = r N(z) / D(z), |r| <= pi/4: the tan continued fraction to level 8, N(0) = 1\n";
+    buffer(&out, "TAN_CF_N", dd_doubles(tan_cf(8, true)));
+    buffer(&out, "TAN_CF_D", dd_doubles(tan_cf(8, false)));
+    out += "// sin(k pi/128), k in [0, 256), as HI + LO (exact at the multiples of 64): sin and cos read\n";
+    out += "// it at k and k + 64 mod 256, k = round(x 128/pi).\n";
+    split_buffers(&out, "SIN_K", SIN_K_N, sin_k_pi128);
+    split_buffers(&out, "TAN_K", TAN_K_N, tan_k_pi128);
+    out += "// The float forms, computed in double: the same fits, each at the degree whose error is near\n";
+    out += "// 2^-48, far under a float's half ulp, so a result is rounded once and almost never wrongly.\n";
+    fit(&out, "SINF_S", "sin r = r + r^3 S(z), S degree 4, relative to sin r", sin_s(4));
+    fit(&out, "COSF_C", "cos r = 1 - z/2 + z^2 C(z), C degree 4, relative to cos r", cos_c(4));
+    fit(&out, "TANF_T", "tan h = h + h^3 T(w), w = h^2, |h| <= pi/8, T degree 6, relative to tan h", tan_t(6));
+    return out;
+}
+function sec_atan() -> string {
+    string out;
+    out += "\n// atan / atan2 / asin / acos: t + t^3 P(t^2). atan's reduction points c = 1/2, 1, 3/2, inf\n";
+    out += "// and atan(c) = ATAN_C_HI + ATAN_C_LO; pi = PI_HI + PI_LO.\n";
+    fit(&out, "ATAN_P", "atan t = t + t^3 P(w), |t| <= 7/16, P degree 10, relative to atan t", atan_p(10));
+    fit(&out, "ASIN_P", "asin t = t + t^3 P(w), |t| <= 1/2, P degree 12, relative to asin t", asin_p(12));
+    out += "// The float forms' fits, at the degree whose error is near 2^-48 (as SINF_S).\n";
+    fit(&out, "ATANF_P", "atan t = t + t^3 P(w), |t| <= 7/16, P degree 8, relative to atan t", atan_p(8));
+    // atan2 of floats in double (MATH_F32 fast and accurate): one quotient, |t| <= 1 unreduced.
+    fit(&out, "ATAN2F_FAST_P", "atan t = t + t^3 P(w), |t| <= 1, P degree 8, relative to atan t", atan_unit_p(8));
+    fit(&out, "ATAN2F_ACC_P", "atan t = t + t^3 P(w), |t| <= 1, P degree 12, relative to atan t", atan_unit_p(12));
+    fit(&out, "ASINF_P", "asin t = t + t^3 P(w), |t| <= 1/2, P degree 9, relative to asin t", asin_p(9));
+    // atan2 of doubles (MATH_F64 fast): one reduction point, t = 1, chosen before its one division.
+    fit(&out, "ATAN_HALF_P", "atan t = t + t^3 P(w), |t| <= 1/2, P degree 11, relative to atan t", atan_p_half(11));
+    split_buffers(&out, "ATAN_C", 4, atan_c);
+    const Split pi = split(dd_pi(), 52);
+    scalar(&out, "PI_HI", pi.hi);
+    scalar(&out, "PI_LO", pi.lo);
+    return out;
+}
+function sec_pow() -> string {
+    string out;
+    out += "\n// pow's log: x = 2^k z, bucket i = (bits(x) - POW_LOG_OFF) >> 45 mod 128, the offset log's;\n";
+    out += "// log x = k ln 2 + logc + logctail + log1p(z invc - 1), z invc - 1 exact by one fma.\n";
+    *(&out) += `export const u64 POW_LOG_OFF = 0x{to_hex(pow_off())};\n`;
+    buffer(&out, "POW_INVC", table(POW_N, pow_invc));
+    buffer(&out, "POW_LOGC", table(POW_N, pow_logc));
+    buffer(&out, "POW_LOGCTAIL", table(POW_N, pow_logctail));
+    fit(&out, "POW_LOG_P", "log1p(r) = r - r^2/2 + r^3 P(r), P degree 5, relative to r", pow_log_p(5));
+    return out;
+}
+function sec_f32() -> string {
+    string out;
+    out += "\n// The f32 forms, computed in float with no table: exp's e^x = 2^k e^r, |r| <= ln 2 / 2;\n";
+    out += "// log's x = 2^k m, m in [OFF, 2 OFF), OFF the float nearest sqrt 1/2, f = m - 1.\n";
+    fscalar(&out, "EXPF_INV_LN2", expf_inv_ln2());
+    const Split ln2f = expf_ln2();
+    fscalar(&out, "LN2F_HI", ln2f.hi);
+    fscalar(&out, "LN2F_LO", ln2f.lo);
+    dd eq = 0.0;
+    dd[] const expfQ = expf_q_float(4, &eq);
+    ffit(&out, "EXPF_Q", "e^r = 1 + r + r^2 Q(r), Q degree 4, relative to e^r", expfQ, eq);
+    dd ep = 0.0;
+    dd[] const logfP = logf_p_float(7, &ep);
+    ffit(&out, "LOGF_P", "log1p(f) = f - f^2/2 + f^3 P(f), P degree 7, relative to f", logfP, ep);
+
+    out += "// log10 of a float in float: 1 / ln 10 as floats, log10 2 with a 16-bit hi.\n";
+    const Split iv10 = log10f_inv();
+    fscalar(&out, "LOG10F_INV_HI", iv10.hi);
+    fscalar(&out, "LOG10F_INV_LO", iv10.lo);
+    const Split lg2 = log10f_2();
+    fscalar(&out, "LG2F_HI", lg2.hi);
+    fscalar(&out, "LG2F_LO", lg2.lo);
+    return out;
+}
+function sec_f32_trig() -> string {
+    string out;
+    out += "\n// sin / cos of a float in float (MATH_F32 fast and accurate): x = k pi/2 + r by pi/2 in three\n";
+    out += "// float parts of 24, 11, 24 and 24 bits, S and C with float coefficients (fast at degree 2,\n";
+    out += "// accurate at 3).\n";
+    fscalar(&out, "INV_PIO2F", inv_pio2_f());
+    fbuffer(&out, "PIO2F", table(4, pio2_part_fast));
+    dd es2 = 0.0;
+    ffit(&out, "SINF_FAST_S", "sin r = r + r^3 S(z), S degree 2, relative to sin r", sin_s_float(2, &es2), es2);
+    dd ec2 = 0.0;
+    ffit(&out, "COSF_FAST_C", "cos r = 1 - z/2 + z^2 C(z), C degree 2, relative to cos r", cos_c_float(2, &ec2), ec2);
+    dd es3 = 0.0;
+    dd es3h = 0.0;
+    dd ls3 = 0.0;
+    dd[] const sacc = sin_s_float_split(3, &es3, &es3h, &ls3);
+    ffit_split(&out, "SINF_ACC_S", "sin r = r + r^3 S(z), S degree 3, relative to sin r", sacc, es3, es3h, ls3);
+    dd ec3 = 0.0;
+    ffit(&out, "COSF_ACC_C", "cos r = 1 - z/2 + z^2 C(z), C degree 3, relative to cos r", cos_c_float(3, &ec3), ec3);
+    out += "// tan of a float in float: r + r^3 T(z) in an even quadrant, -1 / that in an odd one.\n";
+    dd et6 = 0.0;
+    ffit(&out, "TANF_FAST_T", "tan r = r + r^3 T(z), T degree 6, relative to tan r", tanf_t_float(6, &et6), et6);
+    tan_fit(&out, "ACC", 7);
+    out += "// atan of a float in float: |t| <= tan(pi/8) about 0, pi/4 or pi/2, atan t = t + t^3 P(t^2).\n";
+    atan_fit(&out, "FAST", 4);
+    atan_fit(&out, "ACC", 5);
+    out += "// asin / acos of a float in float: asin t = t + t^3 P(t^2), |t| <= 1/2.\n";
+    asin_fit(&out, "FAST", 4);
+    asin_fit(&out, "ACC", 6);
+    return out;
+}
+function sec_f32_hyp() -> string {
+    string out;
+    out += "// expm1 of a float in float, below ln 2 / 2 (the table path past it).\n";
+    expm1_fit(&out, "FAST", 4);
+    expm1_fit(&out, "ACC", 5);
+    out += "// sinh / tanh of a float in float, below ln 2 / 2 / 1/4 (the exp tables past them).\n";
+    sinh_fit(&out, "FAST", 2);
+    sinh_fit(&out, "ACC", 3);
+    tanh_fit(&out, "FAST", 2);
+    tanh_fit(&out, "ACC", 3);
+    return out;
+}
+function sec_f32_t8() -> string {
+    string out;
+    f32_tables(&out, 3, 2, 3);
+    return out;
+}
+function sec_f32_t128() -> string {
+    string out;
+    f32_tables(&out, 7, 1, 1);
+    return out;
+}
+function sec_cascade() -> string {
+    string out;
+    casc_tables(&out);
+    return out;
+}
+// A double-table tier of powf (math_tables' powd_*): its buckets' c^-1 and log2 c, P and E.
+function powd_tier(string* out, const char* name, i64 b, i64 pdeg, i64 edeg) -> void {
+    const i64 n = i64(1) << b;
+    *out += `// {name}: {n} buckets (r in [{to_precision(powd_r_lo(b), 4)}, {to_precision(powd_r_hi(b), 4)}], `;
+    *out += `bucket {powd_one(b)} holding 1).\n`;
+    double[] inv;
+    double[] lc;
+    for 0..n : i {
+        push(inv, powd_invc(b, i));
+        push(lc, powd_log2c(b, i));
+    }
+    buffer(out, `{name}_INVC`, inv);
+    buffer(out, `{name}_LOG2C`, lc);
+    fit(out, data(`{name}_P`), "log2(1 + r) = r P(r), relative to log2(1 + r)", powd_p(b, pdeg));
+    fit(out, data(`{name}_E`), "2^u = 1 + u E(u), |u| <= 1/64, absolute in 2^u - 1", powd_e(edeg));
+}
+function sec_pow_f32() -> string {
+    string out;
+    out += "\n// powf p8 (MATH_F32 fast), all float on 8-entry tables: x = 2^k z, bucket i = the top 3 bits\n";
+    out += "// of bits(x) - P8_OFF's mantissa, r = fma(z, P8_INVC[i], -1) exact; log2 x = (k + P8_LCHI[i])\n";
+    out += "// + P8_LCLO[i] + r / ln 2 - r^2 / (2 ln 2) + r^3 Q(r). exp2: 2^(j/8) = P8_T[j] + P8_TLO[j].\n";
+    out += `export const u32 P8_OFF = u32(0x{to_hex(u64(P8_BUCKET_OFF))});\n`;
+    double[] inv;
+    double[] lch;
+    double[] lcl;
+    double[] th;
+    double[] tl;
+    for 0..i64(8) : i {
+        push(inv, p8_invc(i));
+        push(lch, p8_lc_hi(i));
+        push(lcl, p8_lc_lo(i));
+        push(th, p8_t_hi(i));
+        push(tl, p8_t_lo(i));
+    }
+    out += `// r in [{to_precision(p8_r_lo(), 5)}, {to_precision(p8_r_hi(), 5)}]\n`;
+    fbuffer(&out, "P8_INVC", inv);
+    fbuffer(&out, "P8_LCHI", lch);
+    fbuffer(&out, "P8_LCLO", lcl);
+    fscalar(&out, "P8_LH", p8_l_hi());
+    fscalar(&out, "P8_LL", p8_l_lo());
+    dd eq = 0.0;
+    dd[] const q = p8_q(&eq);
+    ffit(&out, "P8_Q", `log2(1 + r) = r / ln 2 - r^2 / (2 ln 2) + r^3 Q(r), Q degree {P8_Q_DEG}, relative to r`, q, eq);
+    fbuffer(&out, "P8_T", th);
+    fbuffer(&out, "P8_TLO", tl);
+    dd ee = 0.0;
+    dd[] const e = p8_e(&ee);
+    ffit(&out, "P8_E", `2^u - 1 = u E(u), |u| <= 1/16, E degree {P8_E_DEG}, absolute`, e, ee);
+
+    out += "\n// powf in double (MATH_F32 accurate, and exact's fast pass): x = 2^k z, bucket i = the top b\n";
+    out += "// bits of bits(x) - POWD_OFF's mantissa, r = z INVC[i] - 1; log2 x = k + LOG2C[i] + r P(r).\n";
+    out += "// exp2: 2^(j/32) = POWD_T[j], 2^u = 1 + u E(u).\n";
+    out += `export const u32 POWD_OFF = u32(0x{to_hex(u64(powd_off()))});\n`;
+    buffer(&out, "POWD_T", table(32, powd_t));
+    powd_tier(&out, "POWA", POWA_B, POWA_P_DEG, POWA_E_DEG);
+    powd_tier(&out, "POWX", POWX_B, POWX_P_DEG, POWX_E_DEG);
+    return out;
+}
+function sec_log10_f32() -> string {
+    string out;
+    out += "\n// log10f on p8's buckets (MATH_F32 fast and accurate): r = fma(z, L10P8_INVC[i], -1) exact (p8's\n";
+    out += "// c^-1 but beside the bucket holding 1, where c is at the edge facing 1); log10 x = (k LG2F_HI +\n";
+    out += "// L10P8_HI[i]) + r / ln 10 + r^2 Q(r) + (k LG2F_LO + L10P8_LO[i]), the first sum exact (both on\n";
+    out += "// 2^-18). Q: QF the fast tier's, QA the accurate tier's.\n";
+    double[] inv;
+    double[] hi;
+    double[] lo;
+    for 0..i64(8) : i {
+        push(inv, l10p8_invc(i));
+        push(hi, l10p8_hi(i));
+        push(lo, l10p8_lo(i));
+    }
+    fbuffer(&out, "L10P8_INVC", inv);
+    fbuffer(&out, "L10P8_HI", hi);
+    fbuffer(&out, "L10P8_LO", lo);
+    dd ef = 0.0;
+    dd[] const qf = l10p8_q(L10P8_QF_DEG, &ef);
+    ffit(&out, "L10P8_QF", `log10(1 + r) = r / ln 10 + r^2 Q(r), Q degree {L10P8_QF_DEG}, relative to r`, qf, ef);
+    dd ea = 0.0;
+    dd[] const qa = l10p8_q(L10P8_QA_DEG, &ea);
+    ffit(&out, "L10P8_QA", `log10(1 + r) = r / ln 10 + r^2 Q(r), Q degree {L10P8_QA_DEG}, relative to r`, qa, ea);
+    return out;
+}
+function sec_erf() -> string {
+    string out;
+    out += `\n// erf at r = j / {ERF_N}, j in [0, {ERF_JMAX}]: erf(r) = ERF_HI + ERF_LO, and erf's slope there,\n`;
+    out += "// 2/sqrt(pi) e^(-r^2) = ERF_S_HI + ERF_S_LO (math_tables' erf_dd: a series of positive terms).\n";
+    out += `export const i64 ERF_ROWS = {ERF_JMAX + 1};\n`;
+    buffer(&out, "ERF_HI", table(ERF_JMAX + 1, erf_hi));
+    buffer(&out, "ERF_LO", table(ERF_JMAX + 1, erf_lo));
+    buffer(&out, "ERF_S_HI", table(ERF_JMAX + 1, erf_s_hi));
+    buffer(&out, "ERF_S_LO", table(ERF_JMAX + 1, erf_s_lo));
+    return out;
+}
+function sec_erfc() -> string {
+    string out;
+    out += `\n// erfc at r = j / {ERF_N}, j in [0, {ERFC_JMAX}], times 2^{ERFC_SCALE_EXP} (the rows near 27 normal):\n`;
+    out += "// erfc(r) = ERFC_HI + ERFC_LO, and erf's slope there, ERFC_S (no lo part: the series term it\n";
+    out += "// scales is at most a fifth of the result).\n";
+    out += `export const i64 ERFC_ROWS = {ERFC_JMAX + 1};\n`;
+    buffer(&out, "ERFC_HI", table(ERFC_JMAX + 1, erfc_hi));
+    buffer(&out, "ERFC_LO", table(ERFC_JMAX + 1, erfc_lo));
+    buffer(&out, "ERFC_S", table(ERFC_JMAX + 1, erfc_s_hi));
+    return out;
+}
+function sec_erf_f32() -> string {
+    string out;
+    out += `\n// The f32 forms' erf and erfc on the same grid, each value a float pair: erf to r = {ERFF_JMAX} / {ERF_N},\n`;
+    out += `// erfc to r = {ERFCF_JMAX} / {ERF_N} times 2^{ERFCF_SCALE_EXP}, its slope one float.\n`;
+    out += `export const i64 ERFF_ROWS = {ERFF_JMAX + 1};\n`;
+    out += `export const i64 ERFCF_ROWS = {ERFCF_JMAX + 1};\n`;
+    fbuffer(&out, "ERFF_HI", table(ERFF_JMAX + 1, erff_hi));
+    fbuffer(&out, "ERFF_LO", table(ERFF_JMAX + 1, erff_lo));
+    fbuffer(&out, "ERFF_S_HI", table(ERFF_JMAX + 1, erff_s_hi));
+    fbuffer(&out, "ERFF_S_LO", table(ERFF_JMAX + 1, erff_s_lo));
+    fbuffer(&out, "ERFCF_HI", table(ERFCF_JMAX + 1, erfcf_hi));
+    fbuffer(&out, "ERFCF_LO", table(ERFCF_JMAX + 1, erfcf_lo));
+    fbuffer(&out, "ERFCF_S", table(ERFCF_JMAX + 1, erfcf_s));
+    return out;
+}
+function sec_cbrt() -> string {
+    string out;
+    out += "\n// cbrt: x = m 2^(3q + r), m in [1, 2), r in 0..2; cbrt x = 2^q cbrt(2^r m), seeded by\n";
+    out += "// P(m) cbrt(2^r) and refined by a Newton step and an exact-residual one.\n";
+    fit(&out, "CBRT_P", "cbrt m, m in [1, 2], P degree 5, relative to cbrt m", cbrt_p(5));
+    scalar(&out, "CBRT_2", to_double(cbrt(2.0)));
+    scalar(&out, "CBRT_4", to_double(cbrt(4.0)));
+    out += "// The float cbrt, in float: the same steps from its own fit.\n";
+    dd ef = 0.0;
+    ffit(&out, "CBRTF_P", "cbrt m, m in [1, 2], P degree 3, relative to cbrt m", cbrt_p_float(3, &ef), ef);
+    fscalar(&out, "CBRTF_2", to_double(cbrt(2.0)));
+    fscalar(&out, "CBRTF_4", to_double(cbrt(4.0)));
+    return out;
+}
+
+// The sections in file order. math_data.phorm holds each after its marker line, so
+// `--section NAME[,NAME]` rebuilds only those and splices them into the file as it stands --
+// a fit's change without waiting on every other fit.
+struct Section { string name; function_ptr() -> string build; }
+function section(const char* name, function_ptr() -> string build) -> Section {
+    Section s;
+    s.name = name;
+    s.build = build;
+    return s;
+}
+function sections() -> Section[] {
+    Section[] all;
+    push(all, section("exp", sec_exp));
+    push(all, section("log", sec_log));
+    push(all, section("trig", sec_trig));
+    push(all, section("atan", sec_atan));
+    push(all, section("pow", sec_pow));
+    push(all, section("f32", sec_f32));
+    push(all, section("f32_trig", sec_f32_trig));
+    push(all, section("f32_hyp", sec_f32_hyp));
+    push(all, section("f32_t8", sec_f32_t8));
+    push(all, section("f32_t128", sec_f32_t128));
+    push(all, section("cascade", sec_cascade));
+    push(all, section("pow_f32", sec_pow_f32));
+    push(all, section("log10_f32", sec_log10_f32));
+    push(all, section("erf", sec_erf));
+    push(all, section("erfc", sec_erfc));
+    push(all, section("erf_f32", sec_erf_f32));
+    push(all, section("cbrt", sec_cbrt));
+    return all;
+}
+function marker(const string name) -> string { return `// ==== section {name} ====\n`; }
+
+const char* DATA_PATH = "scripts/modules/math_data.phorm";
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("section", 0,
+        "rebuild only these sections (comma-separated) and splice them into math_data.phorm as it stands"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`gen_math_data: {parsed.error}`);
+        print(format_usage("tools/gen_math_data.phorm", specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+    const string_view want = get_str_or(r, "section", "");
+    Section[] const all = sections();
+    if (empty(want)) {
+        string out;
+        out << "// GENERATED by tools/gen_math_data.phorm -- do not edit; rerun the generator\n"
+            << "// (`--section NAME[,NAME]` rebuilds only those sections).\n"
+            << "// The tables and minimax fits of math's kernels, from math_tables (dd, remez).\n\n";
+        for all : s { out << marker(s.name) << s.build(); }
+        must(write_text(DATA_PATH, out));
+        print(`wrote {DATA_PATH}`);
+        return 0;
+    }
+    FsResult<string> const cur = read_text(DATA_PATH);
+    if (cur.tag == FsResult<string>::error) { panic(`reading {DATA_PATH}: {cur.error}`); }
+    string text = cur.ok;
+    for split(want, ',') : name {
+        bool found = false;
+        for all : s {
+            if (s.name != string(name)) continue;
+            found = true;
+            const string m = marker(s.name);
+            const size_t at = find(text, m);
+            if (at == NPOS) { panic(`no section {s.name} in {DATA_PATH}: run the generator whole once`); }
+            size_t end = find(text, "// ==== section ", at + len(m));
+            if (end == NPOS) { end = len(text); }
+            string next;
+            next << substr(text, 0, at) << m << s.build() << substr(text, end);
+            text = move(next);
+            print(`rebuilt section {s.name}`);
+        }
+        if (!found) {
+            string names;
+            for all : s { names << " " << s.name; }
+            panic(`no section named {string(name)}; the sections are:{names}`);
+        }
+    }
+    must(write_text(DATA_PATH, text));
+    print(`wrote {DATA_PATH}`);
+    return 0;
+}

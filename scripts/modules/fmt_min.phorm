@@ -1,0 +1,100 @@
+// fmt_min -- number-to-text with NO DEPENDENCIES, for modules that cannot reach
+// `string`.
+//
+// WHY THIS EXISTS. Backtick interpolation is registered by the `string` module's
+// `#literal` handler, so any module wanting a formatted message normally writes
+// `import string;`. Modules at the BASE of the dependency graph cannot: `string`
+// imports `array`, so `array` importing `string` is a cycle and the loader says
+// so ("Circular module dependency detected: 'array'"). The same bind hits
+// anything else `string` depends on.
+//
+// That leaves those modules with a choice between a message that carries no
+// values -- "index out of range", with no index and no length -- and formatting
+// the numbers themselves. `panic` takes a `char*` and prints nothing but the
+// message, so the values are the whole diagnostic, and every module that hits
+// this reinvents the same digit loop.
+//
+// So this module IMPORTS NOTHING and holds the digit loop once. It formats into
+// a CALLER-SUPPLIED `char` buffer: no allocation, no owning type, nothing that
+// would drag a container back in.
+
+const char* FMT_DIGITS = "0123456789";
+
+// Append NUL-terminated `s` at `out[n]`; returns the new length. The whole
+// composition API is this one function -- no string type, no allocation.
+export function append(char* out, size_t n, char* s) -> size_t {
+    size_t i = 0;
+    while (s[i] != char(0)) {
+        out[n + i] = s[i];
+        ++i;
+    }
+    out[n + i] = 0;
+    return n + i;
+}
+
+// Decimal text for `v` into `out` (NUL-terminated); returns `out` so it composes
+// directly into `append`. The caller owns the buffer: 21 bytes covers any u64.
+export function to_string_u(u64 v, char* out) -> char* {
+    char<24> tmp;
+    size_t i = 24;
+    if (v == 0) {
+        --i;
+        tmp[i] = FMT_DIGITS[0];
+    }
+    while (v > 0) {
+        --i;
+        tmp[i] = FMT_DIGITS[v % 10];
+        v = v / 10;
+    }
+    size_t n = 24 - i;
+    memcpy(out, begin(tmp) +@ i, n);
+    out[n] = 0;
+    return out;
+}
+
+// Signed sibling. Kept separate rather than folded into one function because a
+// u64 near the top of the range reads as a NEGATIVE i64, and that is exactly the
+// value a wrap or accumulator bug produces -- printing it signed hides what
+// happened, which is the opposite of what a diagnostic is for.
+export function to_string_i(i64 v, char* out) -> char* {
+    if (v < 0) {
+        out[0] = '-';
+        // Negate in UNSIGNED width: -INT64_MIN is not representable as an i64, so
+        // negating first would print the wrong number for the one input most
+        // likely to show up in an overflow report.
+        u64 mag = u64(0) - u64(v);
+        char<24> tmp;
+        to_string_u(mag, begin(tmp));
+        append(out, 1, begin(tmp));
+        return out;
+    }
+    return to_string_u(v, out);
+}
+
+// Fixed-point text with 6 fractional digits -- enough to see which double you
+// got, not a correctly-rounded formatter. No exponent form, and a magnitude past
+// u64 range prints its integer part as garbage; both are acceptable for a
+// diagnostic and neither is worth a dependency here.
+export function to_string_d(double v, char* out) -> char* {
+    size_t n = 0;
+    out[0] = 0;
+    if (v < 0.0) {
+        out[0] = '-';
+        out[1] = 0;
+        n = 1;
+        v = -v;
+    }
+    char<24> tmp;
+    u64 ip = u64(v);
+    n = append(out, n, to_string_u(ip, begin(tmp)));
+    n = append(out, n, ".");
+    double frac = v - double(ip);
+    for 0..6 : d {
+        frac = frac * 10.0;
+        u64 digit = u64(frac);
+        if (digit > 9) { digit = 9; }          // guard the boundary rounding case
+        n = append(out, n, to_string_u(digit, begin(tmp)));
+        frac = frac - double(digit);
+    }
+    return out;
+}

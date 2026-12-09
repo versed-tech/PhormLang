@@ -1,0 +1,635 @@
+// Self-test: every regex strategy that takes a pattern gives the same answer, each engine
+// path forced in turn: an engine kind either gives a Unicode class and Unicode \b their
+// meaning or declines the pattern.
+//
+// For each pattern the find_all strategy it takes is run, then disabled, and the pattern
+// falls to the next strategy whose own gate accepts it, until the last rung (which
+// accepts everything). Every result must be the first one, and the first must be PCRE2's
+// (UTF + UCP) wherever PCRE2 can list the matches. The same is done for the search
+// engines through `find`. The path each pattern took is printed: an engine that declines
+// a Unicode pattern simply never appears in its list.
+//
+// COMPILED ONLY: every pattern through every engine rung; the interpreter configs took
+// 50 s a stage and checked nothing the compiled ones do not.
+// selftest-configs: jit-O0 jit-O2
+import array;
+import string;
+import result;
+import testkit;
+import regex;
+import re;
+
+string[] _FA = ["PureLiteral", "LineAnchoredPure", "Chain", "CacSpan", "AltLit", "LitClass",
+                "GlushkovSpan", "PrefilterGroupless", "LineAnchored", "CacGrouped", "ReverseInner",
+                "PrefilterOnePass", "PrefilterSingleScan", "Core", "OnePass", "GroupedEngine"];
+string[] _EN = ["PureLiteral", "ChainFastpath", "CacFastpath", "AltLit", "OnePass", "Glushkov",
+                "LineAnchoredPure", "LineAnchored", "Prefilter", "Dfa", "Pike"];
+
+int _tiny_clears = 0;   // DFA cache clears the 8-state runs made: proves they ran the path
+
+// Every offset of every match (all groups), as text.
+function _all(regex.CaptureSet* m) -> string {
+    string s;
+    for 0..m.count * m.stride : k {
+        size_t v = m.offsets[k];
+        if (v == regex.CAP_NONE) { s << "-,"; } else { s << `{v},`; }
+        if ((k + 1) % m.stride == 0) { s << " "; }
+    }
+    return s;
+}
+
+// Whole-match spans, as the PCRE2 wrapper lists them.
+function _spans(regex.CaptureSet* m) -> string {
+    string s;
+    for 0..m.count : i { s << `({m.offsets[i * m.stride]},{m.offsets[i * m.stride + 1]})`; }
+    return s;
+}
+
+function _pcre2(string pattern, string flags, string input) -> string {
+    re.Re pc = re.Re(data(pattern), data(flags));
+    if (pc.compiled ==@ null) { return "<pcre2 refused>"; }
+    Array<re.ReMatch> m = find_all(&input, pc);
+    string s;
+    for 0..len(m) : i { s << `({m[i].start},{m[i].end})`; }
+    return s;
+}
+
+// Walk the find_all ladder for one pattern; returns the number of disagreements.
+function _walk(string pattern, string flags, string input, bool pcre2_lists) -> int {
+    Result<regex.RegexError, regex.Re> c = re_compile(pattern, flags);
+    if (c.tag != Result<regex.RegexError, regex.Re>::ok) {
+        print(`  /{pattern}/{flags}: refused`);
+        return 1;
+    }
+    regex.Re r = c.ok;
+    int bad = 0;
+    string path;
+    string first;
+    u32 mask = 0;
+    while (true) {
+        regex_disable_strategies(mask, 0);
+        u32 k = regex_find_all_strategy(&r, len(input));
+        regex.CaptureSet m = find_all(&input, r);
+        string got = _all(&m);
+        path << _FA[k] << " ";
+        if (len(path) == len(_FA[k]) + 1) {
+            first = got;
+            if (pcre2_lists) {
+                // PCRE2 has no `(?-u)`; a byte-mode pattern is checked on an ASCII haystack,
+                // where PCRE2's own (non-UCP) mode gives the same answer.
+                bool bytes = starts_with(&pattern, "(?-u)");
+                string o = bytes ? _pcre2(substr(&pattern, 5, len(pattern) - 5), flags, input)
+                                 : _pcre2(pattern, flags == "" ? "u" : flags + "u", input);
+                if (_spans(&m) != o) {
+                    print(`  /{pattern}/{flags}: {_FA[k]} spans {_spans(&m)}, PCRE2 {o}`);
+                    ++bad;
+                }
+            }
+        } else if (got != first) {
+            print(`  /{pattern}/{flags}: {_FA[k]} gave {got}, the first strategy {first}`);
+            ++bad;
+        }
+        if (k == FIND_ALL_LAST) { break; }
+        mask |= u32(1) << k;
+    }
+    // The bounds-only entries, which take a DFA's bounds without the Pike VM re-run.
+    regex_disable_strategies(0, 0);
+    regex.CaptureSet all = find_all(&input, r);
+    regex.CaptureSet sp = find_all_spans_bytes(data(&input), len(input), r);
+    if (_spans(&sp) != _spans(&all)) {
+        print(`  /{pattern}/{flags}: find_all_spans_bytes {_spans(&sp)}, find_all {_spans(&all)}`);
+        ++bad;
+    }
+    int cm = count_matches(&input, r);
+    if (cm != int(all.count)) {
+        print(`  /{pattern}/{flags}: count_matches {cm}, find_all {all.count}`);
+        ++bad;
+    }
+    // Match by match from each last end (find_at_bytes, one reused set and cache), past an
+    // empty match by one scalar as find_all steps: every row find_all gave, in order.
+    string stepped;
+    regex.CaptureSet one;
+    regex.ReCache cache;
+    size_t from = 0;
+    while (from <= len(input) && find_at_bytes(data(&input), len(input), from, r, &one, &cache)) {
+        stepped << _all(&one);
+        size_t ms = one.offsets[0];
+        size_t me = one.offsets[1];
+        size_t next = utf8_next_boundary(u8*(data(&input)), len(input), me);
+        from = me > ms ? me : (next > me ? next : me + 1);   // at the end there is no next
+    }
+    if (stepped != _all(&all)) {
+        print(`  /{pattern}/{flags}: find_at_bytes stepped {stepped}, find_all {_all(&all)}`);
+        ++bad;
+    }
+    // A DFA cache of 8 states clears on nearly every new state, and must change nothing --
+    // the reverse DFA's too, whose runs then meet unknown transitions mid-match.
+    regex.Re tiny = re_compile(pattern, flags).ok;
+    tiny._dfa.state_cap = 8;
+    tiny._rev_dfa.state_cap = 8;
+    regex.CaptureSet ta = find_all(&input, tiny);
+    int tc = count_matches(&input, tiny);
+    _tiny_clears += tiny._dfa.cache_clears;
+    if (_all(&ta) != _all(&all) || tc != cm) {
+        print(`  /{pattern}/{flags}: with an 8-state DFA cache {_all(&ta)} count {tc}, else {_all(&all)} count {cm}`);
+        ++bad;
+    }
+    // The search engines, through `find` (the first match with its groups).
+    string epath;
+    string efirst;
+    u32 emask = 0;
+    while (true) {
+        regex_disable_strategies(0, emask);
+        u32 k = regex_search_engine(&r, true);
+        regex.CaptureSet m = find(&input, r);
+        string got = _all(&m);
+        epath << _EN[k] << " ";
+        if (len(epath) == len(_EN[k]) + 1) {
+            efirst = got;
+        } else if (got != efirst) {
+            print(`  /{pattern}/{flags}: engine {_EN[k]} found {got}, the first engine {efirst}`);
+            ++bad;
+        }
+        if (k == ENGINE_LAST) { break; }
+        emask |= u32(1) << k;
+    }
+    regex_disable_strategies(0, 0);
+    print(`  /{pattern}/{flags}  find_all: {path}| find: {epath}`);
+    return bad;
+}
+
+// _simd_memmem (which filters on the needle's rarest byte pair, _rare_pair) against a naive
+// search: generated haystacks over ASCII plus Cyrillic UTF-8 bytes, so the rare pair lands
+// anywhere in a needle, and needles cut from the haystack (most occur) of 2..40 bytes --
+// both kernels, the 16-byte window boundary, and haystacks short of one SIMD chunk.
+function _naive_find(u8* h, size_t n, u8* nd, size_t m) -> size_t {
+    if (m > n) { return n; }
+    for 0..n - m + 1 : p {
+        if (memcmp(h +@ p, nd, m) == 0) { return p; }
+    }
+    return n;
+}
+function _memmem_vs_naive() -> int {
+    u8<8> alphabet = [97, 98, 32, 0xD0, 0xD1, 0xB5, 0x80, 0xA8];   // a b ' ' and Cyrillic bytes
+    u64 seed = 0x9E3779B97F4A7C15;
+    int bad = 0;
+    for 0..400 : trial {
+        size_t n = trial % 7 == 0 ? 40 : 300 + (trial * 37) % 70000;
+        string h;
+        for 0..n : i {
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            push_back(&h, char(alphabet[int((seed >> 33) % 8)]));
+        }
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        size_t m = 2 + size_t((seed >> 33) % 39);
+        if (m > n) { m = n; }
+        size_t at = size_t((seed >> 13) % u64(n - m + 1));
+        string needle = string(data(&h) +@ at, m);
+        if (trial % 3 == 0) { needle[m / 2] = 'z'; }   // usually absent
+        u8* hp = data(&h);
+        u8* np = data(&needle);
+        size_t want = _naive_find(hp, n, np, m);
+        size_t got = _simd_memmem(hp, n, np, m);
+        if (got != want) {
+            print(`  _simd_memmem: haystack {n} bytes, needle {m} bytes: {got}, naive {want}`);
+            ++bad;
+        }
+    }
+    return bad;
+}
+
+// The fingerprint prefilter (the DFA's start state jumping to Teddy candidates) over a
+// haystack long enough for the SIMD sweep and the probation: case-insensitive literals
+// ASCII and Cyrillic, an alternation, and a dense letter pattern whose jumps are too short
+// (the prefilter switches off partway). Every span against PCRE2's. The alternations whose
+// branches rejoin within the fingerprint's depths carry two Teddy buckets into one
+// successor (_fp_walk): a join that kept one bucket skipped the other branch's matches.
+function _fingerprint_vs_pcre2() -> int {
+    string[] words = ["Sherlock ", "holmes ", "the ", "ШЕРЛОК ", "холмс ", "Watson ", "and ",
+                      "мир ", "SHERLOCK HOLMES ", "x", "abcd ", "Шерлок Холмс. ", "lorem ipsum ",
+                      "dolor sit amet ", "consectetur ", "cdef ", "abef ", "zcqrs ", "ybqrs "];
+    string hay;
+    u64 seed = 12345;
+    // Past the SIMD sweep, the 256-candidate probation, and the 64 KB a fingerprint or a
+    // literal set's Teddy is tuned from (its offsets chosen by the text's byte counts).
+    while (len(hay) < 70000) {
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        hay += words[int((seed >> 33) % u64(len(words)))];
+    }
+    string[] pats = ["sherlock holmes", "шерлок холмс", "sherlock|watson|холмс", "[a-z]{4}x"];
+    int bad = 0;
+    for pats : p {
+        // The default search, where the prefilter is (no ladder: the walk's strategies
+        // are covered above, and over this haystack the interpreter runs make it slow).
+        regex.Re r = re_compile(*p, "i").ok;
+        regex.CaptureSet m = find_all(&hay, r);
+        string want = _pcre2(*p, "iu", hay);
+        if (_spans(&m) != want || count_matches(&hay, r) != int(m.count)) {
+            print(`  fingerprint: /{*p}/i: {m.count} spans, count_matches {count_matches(&hay, r)}; PCRE2 differs`);
+            ++bad;
+        }
+    }
+    // Branches rejoining at the third byte, case-sensitive so the offsets stay 0..3, through
+    // the lazy DFA (the last strategy: Glushkov would take these, with no fingerprint).
+    string[] joins = ["(?:ab|cd)ef", "(?:xa|yb|zc)qrs"];
+    regex_disable_strategies((u32(1) << FIND_ALL_LAST) - 1, 0);
+    for joins : p {
+        regex.Re rj = re_compile(*p, "").ok;
+        regex.CaptureSet mj = find_all(&hay, rj);
+        if (_spans(&mj) != _pcre2(*p, "u", hay)) {
+            print(`  fingerprint: /{*p}/: {mj.count} spans; PCRE2 differs`);
+            ++bad;
+        }
+    }
+    regex_disable_strategies(0, 0);
+    // A literal set (AltLit), case-sensitive: its tables move to the rarest offsets.
+    string alt = "Шерлок Холмс|ШЕРЛОК|Watson";
+    regex.Re ra = re_compile(alt, "").ok;
+    regex.CaptureSet ma = find_all(&hay, ra);
+    if (_spans(&ma) != _pcre2(alt, "u", hay)) {
+        print(`  literal set: /{alt}/: {ma.count} spans; PCRE2 differs`);
+        ++bad;
+    }
+    return bad;
+}
+
+// The fingerprint over spans too short for Teddy (a line): the jump to the next of offset
+// 0's 1..3 bytes. Each line searched on its own, against PCRE2 on that line.
+function _fingerprint_lines_vs_pcre2() -> int {
+    string[] words = ["Sherlock", "holmes", "'abcd'", "\"wxyz\"", "the", "x", "sHeRlOcK", "q'", "zz"];
+    string[] lines;
+    u64 seed = 777;
+    for 0..400 : i {
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        size_t want = size_t((seed >> 33) % u64(96));
+        string line;
+        while (len(line) < want) {
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            line += words[int((seed >> 33) % u64(len(words)))];
+            if (((seed >> 20) & u64(1)) != 0) { line += " "; }
+        }
+        push(&lines, line);
+    }
+    string[] pats = ["sherlock holmes|sherlock", "['\"][a-z]{4}['\"]", "x[a-z ]{3}", "\\bthe [a-z]+"];
+    int bad = 0;
+    for pats : p {
+        regex.Re r = re_compile(*p, "i").ok;
+        for lines : l {
+            regex.CaptureSet m = find_all(l, r);
+            string want = _pcre2(*p, "iu", *l);
+            if (_spans(&m) != want) {
+                print(`  fingerprint lines: /{*p}/i on "{*l}": {_spans(&m)}, PCRE2 {want}`);
+                ++bad;
+            }
+        }
+    }
+    return bad;
+}
+
+// The same jump across its window boundaries: lines of '.' with a match at offset k, with
+// and without a decoy quote 20 bytes before it (a decoy restarts the jump past it, so
+// alone it would hide the hand-off), on lengths around 16-byte windows, the eighth window
+// (where _first_byte_next hands off to _first_byte_next_long) and the overlapped tail.
+function _first_byte_windows_vs_pcre2() -> int {
+    size_t[] lens = [15, 16, 17, 31, 32, 127, 128, 129, 143, 144, 145, 159, 160, 161, 255, 256, 300];
+    size_t[] offs = [0, 1, 15, 16, 112, 127, 128, 129, 143, 144];
+    string pat = "['\"][a-z]{4}['\"]";
+    regex.Re r = re_compile(pat, "i").ok;
+    int bad = 0;
+    for lens : n {
+        size_t[] ks = offs;
+        push(&ks, *n - 6);
+        push(&ks, *n - 7);
+        push(&ks, *n);   // no match
+        for ks : k {
+            if (*k != *n && *k + 6 > *n) { continue; }
+            for 0..2 : decoy {
+                string line;
+                for 0..*n : i { push_back(&line, '.'); }
+                if (*k != *n) { for 0..6 : i { line[*k + i] = "'abcd'"[i]; } }
+                if (decoy == 1 && *k >= 20) { line[*k - 20] = '"'; }
+                regex.CaptureSet m = find_all(&line, r);
+                string want = _pcre2(pat, "iu", line);
+                if (_spans(&m) != want) {
+                    print(`  first-byte windows: length {*n}, match at {*k}, decoy {decoy}: {_spans(&m)}, PCRE2 {want}`);
+                    ++bad;
+                }
+            }
+        }
+    }
+    return bad;
+}
+
+// The case-folded required-literal reject (Nfa.required_ci): runs of ASCII case-pair
+// classes after a non-letter (`# noqa` folded: the first byte found exactly, since `| 0x20`
+// would also take 0x03), led by a pair, and mixed with exact letters -- each after an
+// optional prefix, so no leading-literal prefilter takes the pattern -- on lines holding the
+// run in mixed case, near misses, and a 0x03 byte. Each line on its own against PCRE2.
+function _folded_required_vs_pcre2() -> int {
+    string ctl = "#";
+    ctl[0] = 3;
+    string[] words = ["# noqa", "# NoQa: E501", "# NOQA:F401,W2", "#noqa", "# noq", "x", "  ",
+                      ctl, "noqa", "aXyZw", "axyzw", "AXYZW", "zz", "#", "# n0qa"];
+    string[] lines;
+    u64 seed = 4242;
+    for 0..300 : i {
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        size_t want = size_t((seed >> 33) % u64(60));
+        string line;
+        while (len(line) < want) {
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            line += words[int((seed >> 33) % u64(len(words)))];
+            if (((seed >> 20) & u64(1)) != 0) { line += " "; }
+        }
+        push(&lines, line);
+    }
+    string[] pats = ["(\\s*)((?:# [Nn][Oo][Qq][Aa])(?::\\s?(([A-Z]+[0-9]+(?:[,\\s]+)?)+))?)",
+                     "\\s*[Xx][Yy][Zz]w", "\\s?a[Xx]y[Zz]", "\\s*\\x03[Nn][Oo][Qq]"];
+    int bad = 0;
+    for pats : p {
+        regex.Re r = re_compile(*p, "").ok;
+        if (!r._nfa.required_ci_enabled) {
+            print(`  folded required literal: /{*p}/ did not take it`);
+            ++bad;
+        }
+        for lines : l {
+            regex.CaptureSet m = find_all(l, r);
+            string want = _pcre2(*p, "u", *l);
+            regex.CaptureSet f = find(l, r);
+            bool found = f.count > 0;
+            if (_spans(&m) != want || count_matches(l, r) != int(m.count) || match(l, r) != found ||
+                found != (m.count > 0)) {
+                print(`  folded required literal: /{*p}/ on "{*l}": {_spans(&m)}, PCRE2 {want}`);
+                ++bad;
+            }
+        }
+    }
+    return bad;
+}
+
+// The reverse DFA's four-step blocks (_dfa_inner_rev): a match start k bytes back, for
+// k = 3..14, ends a block at each of its four steps; a lowercase run before the `q` is
+// read too and must not be taken for part of the match. Every strategy against PCRE2
+// (_walk), whose last, the grouped engine's DFA path, is the forward-then-reverse search.
+function _reverse_blocks_vs_pcre2() -> int {
+    int bad = 0;
+    for 1..13 : k {
+        string word = "q";
+        for 0..k : j { word += "m"; }
+        word += "z";
+        string text = `aaaaaaaaaaaaaaaaaaaa{word} b{word}x {word}`;
+        string pat = "[^ ]q[a-z]{";   // a class first: no literal prefilter takes it
+        pat += to_string(k);
+        pat += "}z";
+        bad += _walk(pat, "", text, true);
+    }
+    return bad;
+}
+
+// Accelerated runs, forward and reverse (ACCEL_MULTI, _last_byte_prev): a state looping on
+// all but one to three bytes over spans long enough to skip -- `[^=\n]*` exits on two,
+// `[^"]*` on one -- with the exit bytes at every offset of a 16-byte window. Every
+// strategy against PCRE2 (_walk), whose grouped engine runs the reverse DFA.
+function _accel_runs_vs_pcre2() -> int {
+    string text;
+    for 0..20 : k {
+        text += "key";
+        for 0..k : j { text += "q"; }
+        text += "=";
+        for 0..(17 + k * 3) : j { text += "x"; }
+        if (k % 3 == 0) { text += "=y"; }
+        text += "\n\"";
+        for 0..(20 + k) : j { text += "z"; }
+        text += "\" tail\n";
+    }
+    // Byte mode: in Unicode mode a negated class's loop exits on every non-ASCII byte (each
+    // begins or continues a scalar in another state), far more than three.
+    int bad = 0;
+    bad += _walk("(?-u)[a-z]+=[^=\n]*", "", text, true);
+    bad += _walk("(?-u)\"[^\"]*\"", "", text, true);
+    bad += _walk("(?-u)[a-z]+=[^=\n]*=", "", text, true);
+    bad += _walk("(?-u)[a-z]+=.*", "", text, true);
+    return bad;
+}
+
+// On well-formed text a Unicode \b \B pattern runs on the lazy DFAs with scalar context
+// (LazyDfa.scalar_ctx) and neither quits on any search -- a quit falls back to the Pike
+// VM, which gives the same answer, so only this can tell a scalar context gone wrong (a
+// state stuck inside a scalar, a reverse run decoding the wrong way) from a working one.
+function _scalar_ctx_stays_on(string* text) -> int {
+    string[] pats = ["\\b\\w+\\b", "\\b\\w{2}\\b", "\\w\\b", "\\B\\w", "\\b[^\\w ]+\\b"];
+    int bad = 0;
+    for pats : p {
+        regex.Re r = re_compile(*p, "").ok;
+        if (!r._dfa.scalar_ctx) {
+            print(`  scalar context: /{*p}/ is not in scalar-context mode`);
+            ++bad;
+            continue;
+        }
+        regex.CaptureSet one;
+        regex.ReCache cache;
+        size_t from = 0;
+        while (from <= len(*text) && find_at_bytes(data(text), len(*text), from, r, &one, &cache)) {
+            if (r._dfa.quit || r._rev_dfa.quit) {
+                print(`  scalar context: /{*p}/ quit on the search from {from}`);
+                ++bad;
+                break;
+            }
+            size_t me = one.offsets[1];
+            from = me > one.offsets[0] ? me : utf8_next_boundary(u8*(data(text)), len(*text), me);
+            if (from == me && me == len(*text)) { break; }
+        }
+        if (r._dfa.quit || r._rev_dfa.quit) {
+            print(`  scalar context: /{*p}/ quit on its last search`);
+            ++bad;
+        }
+    }
+    return bad;
+}
+
+// re_compile's Aho-Corasick strategy (an alternation of literals, normally from 3000 of
+// them) on a small alternation, the threshold lowered: every search entry against the
+// regex engines on the same pattern and against PCRE2. Returns the disagreements.
+function _ac_vs_engines(string pattern, string input) -> int {
+    regex_ac_min_literals(2);
+    regex.Re ac = re_compile(pattern, "").ok;
+    regex_ac_min_literals(0);
+    regex.Re en = re_compile(pattern, "").ok;
+    int bad = 0;
+    if (!ac._ac_enabled || en._ac_enabled) {
+        print(`  aho-corasick /{pattern}/: the strategy was {ac._ac_enabled} lowered, {en._ac_enabled} not`);
+        return 1;
+    }
+    regex.CaptureSet a = find_all(&input, ac);
+    regex.CaptureSet e = find_all(&input, en);
+    string o = _pcre2(pattern, "u", input);
+    if (_all(&a) != _all(&e) || _spans(&a) != o) {
+        print(`  aho-corasick /{pattern}/: {_all(&a)}, the engines {_all(&e)}, PCRE2 {o}`);
+        ++bad;
+    }
+    regex.CaptureSet fa = find(&input, ac);
+    regex.CaptureSet fe = find(&input, en);
+    if (count_matches(&input, ac) != int(e.count) || _all(&fa) != _all(&fe) ||
+        match(&input, ac) != match(&input, en)) {
+        print(`  aho-corasick /{pattern}/: count / find / match disagree with the engines`);
+        ++bad;
+    }
+    string stepped;
+    regex.CaptureSet one;
+    regex.ReCache cache;
+    size_t from = 0;
+    while (find_at_bytes(data(&input), len(input), from, ac, &one, &cache)) {
+        stepped << _all(&one);
+        from = one.offsets[1];
+    }
+    if (stepped != _all(&e)) {
+        print(`  aho-corasick /{pattern}/: find_at_bytes stepped {stepped}, the engines {_all(&e)}`);
+        ++bad;
+    }
+    return bad;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("_simd_memmem agrees with a naive search", _memmem_vs_naive(), 0);
+    // Leftmost-first: the earlier arm wins at a start (a|ab), a later arm an earlier one
+    // prefixes never matches, a match is kept over a later-starting one (abcd|bc on abcx),
+    // and a state with no match of its own reports its failure state's (b inside abc).
+    string acin = "abcx abcd ab a foobar fooba bcd мирный мир ωμέγα aab";
+    int acbad = 0;
+    acbad += _ac_vs_engines("a|ab", acin);
+    acbad += _ac_vs_engines("ab|a", acin);
+    acbad += _ac_vs_engines("abcd|bc|b", acin);
+    acbad += _ac_vs_engines("foo|foobar|fooba", acin);
+    acbad += _ac_vs_engines("foobar|foo|bar|ba", acin);
+    acbad += _ac_vs_engines("bcd|abc|cd|d", acin);
+    acbad += _ac_vs_engines("мир|мирный|ωμέγα|μέ", acin);
+    acbad += _ac_vs_engines("aab|ab|ab|xyz", acin);
+    fails += eq_i("the Aho-Corasick strategy agrees with the regex engines and PCRE2", acbad, 0);
+    // Not that strategy: a capture group (its groups are wanted), or a class among the arms.
+    regex_ac_min_literals(2);
+    bool grouped = re_compile("(a|ab)", "").ok._ac_enabled;
+    bool classed = re_compile("a|[bc]", "").ok._ac_enabled;
+    bool folded = re_compile("ab|cd", "i").ok._ac_enabled;
+    regex_ac_min_literals(0);
+    fails += ok("Aho-Corasick takes no grouped, class or case-insensitive alternation",
+                !grouped && !classed && !folded);
+    // No nested match is hidden where the earlier start's threads match at the same byte:
+    // on "=", one thread of `.*.*=.*` stays in `.*` while another ends (rebar's cloud-flare).
+    fails += ok("Glushkov stays on for (?-u).*.*=.*", re_compile("(?-u).*.*=.*", "").ok._pnfa.supported);
+    fails += eq_i("the fingerprint prefilter agrees with PCRE2", _fingerprint_vs_pcre2(), 0);
+    fails += eq_i("the fingerprint on short lines agrees with PCRE2", _fingerprint_lines_vs_pcre2(), 0);
+    fails += eq_i("the first-byte jump across its windows agrees with PCRE2", _first_byte_windows_vs_pcre2(), 0);
+    fails += eq_i("the case-folded required literal agrees with PCRE2", _folded_required_vs_pcre2(), 0);
+    fails += eq_i("the reverse DFA's blocks agree with PCRE2", _reverse_blocks_vs_pcre2(), 0);
+    fails += eq_i("accelerated runs agree with PCRE2", _accel_runs_vs_pcre2(), 0);
+    // The shortest match, in bytes (Nfa.min_len: an input shorter is rejected up front).
+    string[] mlp = ["abc", "a|bcd", "x{3,}y", "(?:ab)?c", "\\b\\w{2}\\b", "a*", "(?:мир|x)y"];
+    int[] mlw = [3, 1, 4, 1, 2, 0, 2];
+    int mlbad = 0;
+    for 0..len(mlp) : i {
+        size_t got = re_compile(mlp[i], "").ok._nfa.min_len;
+        if (int(got) != mlw[i]) {
+            print(`  min_len /{mlp[i]}/: {got}, want {mlw[i]}`);
+            ++mlbad;
+        }
+    }
+    fails += eq_i("the shortest match length of each pattern", mlbad, 0);
+    string hay = "мир и ωμέγα\nмир: Привет-мир, x_y 42 ٣٤٥\nωμέγα мирный мир\nabc-def the cat\n";
+    int bad = 0;
+    // Literals (byte strings either way).
+    bad += _walk("мир", "", hay, true);
+    bad += _walk("^мир", "m", hay, true);
+    bad += _walk("мир|ωμέγα", "", hay, true);
+    bad += _walk("(?i)ПРИВЕТ", "", hay, true);
+    // Unicode classes beside literals and anchors.
+    bad += _walk("мир[а-я]+", "", hay, true);
+    bad += _walk("[а-я]+-[а-я]+", "", hay, true);
+    bad += _walk("([а-я]+)-([а-я]+)", "", hay, true);
+    bad += _walk(".*мир.*ω", "", hay, true);
+    bad += _walk(".*мир.*ω", "s", hay, true);
+    bad += _walk("\\w+", "", hay, true);
+    bad += _walk("\\p{Greek}+", "", hay, true);
+    bad += _walk("[^а-я\\s]+", "", hay, true);
+    bad += _walk("(\\w+)-(\\w+)", "", hay, true);
+    bad += _walk("(мир)\\s+(\\w+)", "", hay, true);
+    bad += _walk("\\b\\w+\\b", "", hay, true);
+    bad += _walk("\\d+", "", hay, true);
+    // Byte mode, for contrast: the same ladders with every fast path open.
+    bad += _walk("(?-u)\\w+", "", hay, false);
+    bad += _walk("(?-u)(\\w+)-(\\w+)", "", hay, false);
+    bad += _walk("(?-u)[a-z]+-[a-z]+", "", hay, false);
+    // Leftmost-first hazards -- alternations where the first arm that matches is not the
+    // longest -- which the lazy DFA runs with priority-ordered states. PCRE2's backtracking
+    // order IS leftmost-first priority, so it is the oracle.
+    string lf = "aaa foobar abcd xxy wordy ab-cd";
+    bad += _walk("a|aa|aaa", "", lf, true);
+    bad += _walk("foo|foobar", "", lf, true);
+    bad += _walk("(a|ab)(c|bcd)(d*)", "", lf, true);
+    bad += _walk("(\\w+|x)y", "", lf, true);
+    bad += _walk("ab|a[a-z]+|[a-z]+-[a-z]+", "", lf, true);
+    bad += _walk("(?:fo|foo)(?:bar|obar)", "", lf, true);
+    // A match strictly inside another ends first ("bc" in "abcd"): the earliest end is not
+    // the leftmost match's (Glushkov's spans; _pnfa_hides_leftmost).
+    bad += _walk("abcd|bc|b", "", "abcx abcd bc", true);
+    bad += _walk("x[0-9]+y|[0-9]", "", "ax123y 7", true);
+    // Look-around in the lazy DFA: ^ $ \b \B resolved a byte late, byte mode (the Unicode
+    // kinds still decline). The lexer shape -- keyword arms bounded by \b before a catch-all
+    // identifier arm -- is rebar's 05-lexer-veryl.
+    string la = "if in inout input\nx_if if_x\n  in\nend if";
+    bad += _walk("(?-u)\\bin\\b", "", la, true);
+    bad += _walk("(?-u)(\\bif\\b)|(\\binout\\b)|(\\bin\\b)|([a-zA-Z_][0-9a-zA-Z_]*)|(.)", "", la, false);
+    bad += _walk("(?-u)\\Bf\\B|\\Bn", "", la, true);
+    bad += _walk("(?-u)^\\w+|\\w+$", "m", la, true);
+    bad += _walk("(?-u)^\\w+|\\w+$", "", la, true);
+    bad += _walk("(?-u)^\\s*in\\b", "m", la, true);
+    bad += _walk("(?-u)if$|^end", "", la, true);
+    bad += _walk("(?-u)\\b", "", la, false);
+    bad += _walk("(?-u)^|$", "m", la, false);
+    // Captures through the one-pass table built without the edge anchors (Re._onepass_span):
+    // per line, greedy, and a lazy body that stops before the span's end -- the backtracker's.
+    string rows = "ab;12;x\ncd;;y\nef;7;\nz\n";
+    bad += _walk("(?-u)^([a-z]+);([0-9]*);([a-z]*)$", "m", rows, true);
+    bad += _walk("(?-u)^([a-z]+)$", "m", rows, true);
+    bad += _walk("(?-u)^([a-z]+?)([a-z]*)$", "m", rows, true);
+    bad += _walk("(?-u)^(a+?)$", "m", "aaa\na\naab\n", true);   // one-pass stripped, ends early
+    // Unicode \b \B: the DFA decodes the scalar at each non-ASCII byte it meets outside one
+    // and steps through it with its \w-ness (LazyDfa.scalar_ctx); with an ASCII \b beside
+    // them it quits on a non-ASCII byte (or context byte) and the search falls back.
+    string uw = "the théâtre, x_y the end; мир the café\ntheé éthe the";
+    bad += _walk("\\bthe\\b", "", uw, true);
+    bad += _walk("\\b\\w+\\b", "", uw, true);
+    bad += _walk("\\Bhe\\b", "", uw, true);
+    bad += _walk("([a-z]+)\\b", "", uw, true);
+    bad += _walk("\\bthe [a-z]+", "", "an ascii line: the cat and the dog", true);
+    // Three- and four-byte scalars, word (中 𝑥) and not (€ 😀), a combining mark (a word
+    // character), digits of another script, and a scalar at either end of the text.
+    string uw3 = "中文 x€y 😀ab 𝑥𝑦 e\xcc\x81t ٣٤ мир€мир 😀";
+    bad += _walk("\\b\\w+\\b", "", uw3, true);
+    bad += _walk("\\b\\w{2}\\b", "", uw3, true);
+    bad += _walk("\\B\\w", "", uw3, true);
+    bad += _walk("\\w\\b", "", uw3, true);
+    bad += _walk("\\b[^\\w ]+\\b", "", uw3, true);
+    bad += _walk("^\\w+\\b", "m", uw3, true);
+    fails += eq_i("Unicode \\b stays on the DFAs over well-formed text", _scalar_ctx_stays_on(&uw3) +
+                  _scalar_ctx_stays_on(&uw), 0);
+    // Ill-formed UTF-8 (a lone continuation byte, a truncated lead, an overlong pair): the
+    // scalar decode refuses, the DFA quits, and the strategies agree on the fallback.
+    string bad8 = "ab \x80cd мир\xd0 x \xc0\xafy end";
+    bad += _walk("\\b\\w+\\b", "", bad8, false);
+    bad += _walk("\\B", "", bad8, false);
+    // An ASCII \b beside a Unicode one: the quit, as before (PCRE2 has no `(?-u:`).
+    bad += _walk("(?-u:\\b)x|\\bмир\\b", "", uw, false);
+    // Text-anchored (no `m`): the span one-pass from 0 answers when $ holds at its end.
+    bad += _walk("(?-u)^([a-z]+);([0-9]*);([a-z]*)$", "", "ab;12;x", true);
+    bad += _walk("(?-u)^([a-z]+);([0-9]*);([a-z]*)$", "", "ab;12;x;", true);   // $ fails: no match
+    bad += _walk("(?-u)^(a+?)$", "", "aaa", true);          // ends early: the DFAs decide
+    bad += _walk("(?-u)^(a+?)(a*)", "", "aaab", true);      // no end anchor: exact
+    bad += _walk("(?-u)^([a-z]+)$", "", "12ab", true);      // no match at 0
+    // Empty matches (PCRE2's wrapper cannot list them; the strategies still must agree).
+    bad += _walk("x*", "", hay, false);
+    bad += _walk("\\B", "", hay, false);
+    fails += eq_i("strategies that disagree with each other or with PCRE2", bad, 0);
+    fails += eq_i("the 8-state DFA runs cleared their cache", _tiny_clears > 0 ? 1 : 0, 1);
+    return fails;
+}

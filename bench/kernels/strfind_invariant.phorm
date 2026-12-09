@@ -1,0 +1,30 @@
+// strfind_invariant -- bench tool input (pure module, no imports).
+//
+// `strfind` with the pure search called `iters` times with INVARIANT
+// arguments. gcc hoists the call and runs ONE search
+// (`call s_find_inv ; imul iters`); phorm runs all of them. This row measures
+// that transform, not searching -- kept to find out why phorm does not.
+//
+// The search is a deliberate copy in its own module, mirroring
+// bench/kernels/cpp/strfind_invariant.cpp: gcc hoists only while the search stays
+// an out-of-line call with a single caller, so both sides keep that shape.
+
+export function s_find_inv(char* h, int hlen, char* n, int nlen) -> int {
+    if (nlen == 0) { return 0; }
+    if (nlen > hlen) { return -1; }
+    int last = hlen - nlen;
+    for 0..last + 1 : i {
+        int j = 0;
+        while (j < nlen && h[i + j] == n[j]) { ++j; }
+        if (j == nlen) { return i; }
+    }
+    return -1;
+}
+
+export function s_find_repeat_invariant(char* h, int hlen, char* n, int nlen, int iters) -> i64 {
+    i64 sum = 0;
+    for 0..iters : _ {
+        sum += s_find_inv(h, hlen, n, nlen);
+    }
+    return sum;
+}

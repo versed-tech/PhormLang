@@ -1,0 +1,70 @@
+// selftest-configs: jit-O0 jit-O2
+//
+// inline_called_once_served_selftest.phorm -- a body the called-once shrink dropped is expanded
+// wherever an expansion reaches it again, never left a call.
+//
+// The program's hot-only `app_hook` calls `helper` once: the shrink expands helper into
+// app_hook and drops helper's out-of-line body when the program's IR is done. The module's
+// generic `run_hooks` calls app_hook in a loop; its specialization for the program is served
+// after that, expands app_hook into itself, and so reaches helper again, where the growth limit
+// (narrowed by the flags below so a small program meets it) declined the expansion and emitted
+// a call to the dropped body: "unlinked call target 'helper@...' called from 'run_hooks...'".
+// flywheel's shell met it at its own sizes (`submit_prompt` through `app_key` in `app_run`).
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_tree(const string dir) -> void {
+    must(write_text(join(dir, "ico_hooks.phorm"), "export function<T> run_hooks(T* t, int n) -> int {
+    int a = n * 3 + 1;
+    int b = a * a - n;
+    int c = (a ^ b) + (b & 255);
+    int d = c % 7 + a / 3;
+    int e = (d << 2) - (c >> 1);
+    int f = e * 5 + d * 3 + c;
+    int s = 0;
+    for 0..n : i { s += app_hook(t, i); }
+    return s + (f - f);
+}
+"));
+    must(write_text(join(dir, "ico_main.phorm"), "import std;
+import ico_hooks;
+
+struct Box {
+    int v;
+};
+
+function helper(Box* b, int i) -> int {
+    int s = 0;
+    for 0..i : j { s += b.v + j; }
+    if (s > 1000) { print(`big {s}`); }
+    return s;
+}
+
+function app_hook(Box* b, int i) -> int {
+    if (i == 2) { return helper(b, i) * 10; }
+    return i;
+}
+
+function main() -> int {
+    Box b;
+    b.v = 4;
+    return run_hooks(&b, 4) == 0 + 1 + 90 + 3 ? 0 : 1;
+}
+"));
+}
+
+function main() -> int {
+    expect_checks(1);
+    int fails = 0;
+    const string dir = scratch_dir("inline_called_once_served");
+    write_tree(dir);
+    const PhormRun r = run_phorm(["-O0", "--flag", "inline-large-function-insns=100",
+                                  "--flag", "inline-large-function-growth=50",
+                                  join(dir, "ico_main.phorm")]);
+    fails += ok(`helper is expanded into the served run_hooks, and main returns 0 ({r.exitCode}: {r.err})`,
+                r.ran && r.exitCode == 0);
+    must(remove_all(dir));
+    return fails;
+}

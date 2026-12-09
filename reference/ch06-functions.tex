@@ -1,0 +1,1486 @@
+% Chapter 6: Functions and Lambdas
+
+\chapter{Functions and Lambdas}
+\label{ch:functions}
+
+Functions are the primary mechanism for code organization and reuse in Phorm.
+This chapter covers function declarations, calling conventions, lambdas, and
+related features.
+
+\section{Function Declarations}
+
+\subsection{Basic Function Syntax}
+
+\begin{lstlisting}
+function name(parameters) -> return_type {
+    // Function body
+    return value;
+}
+\end{lstlisting}
+
+Example:
+\begin{lstlisting}
+function add(int a, int b) -> int {
+    return a + b;
+}
+\end{lstlisting}
+
+\subsection{Void Functions}
+
+Functions that don't return a value use \texttt{void} as the return type:
+
+\begin{lstlisting}
+function print_greeting(string name) -> void {
+    print(`Hello, {name}`);
+}
+\end{lstlisting}
+
+The \texttt{return} statement is optional in void functions.
+
+\subsection{Parameterless Functions}
+
+Functions can have no parameters:
+
+\begin{lstlisting}
+function get_answer() -> int {
+    return 42;
+}
+\end{lstlisting}
+
+\section{The \texttt{main()} Function}
+
+Every Phorm program requires a \texttt{main()} function as its entry point. The function must return \texttt{int}, which becomes the program's exit code.
+
+Two signatures are supported:
+
+\begin{lstlisting}
+// No parameters
+function main() -> int {
+    return 0;
+}
+
+// With command-line arguments: C-style argc/argv
+function main(int argc, char** argv) -> int {
+    for (int i = 0; i < argc; ++i) {
+        print(argv[i]);
+    }
+    return 0;
+}
+\end{lstlisting}
+
+The args form takes the C \texttt{argc}/\texttt{argv} primitives directly (count first, pointer second)---there is no built-in \texttt{Array<string>}. \texttt{argv[0]} is always the script name (or \texttt{"<inline>"} for \texttt{-e} mode); \texttt{argv[1..argc-1]} are the user-supplied arguments.
+
+\begin{lstlisting}[language=bash]
+# argc = 3, argv = ["script.phorm", "hello", "world"]
+phorm script.phorm hello world
+\end{lstlisting}
+
+Code that wants the ergonomic \texttt{string[]} builds it from the primitives with the \texttt{string} and \texttt{array} modules (both in \texttt{std}):
+
+\begin{lstlisting}
+function main(int argc, char** argv) -> int {
+    string[] args;
+    for (int i = 0; i < argc; ++i) { push(args, string(argv[i])); }
+    // ... args drops at scope end via RAII
+}
+\end{lstlisting}
+
+Any other \texttt{main} signature (wrong parameter types, wrong parameter count, non-\texttt{int} return) is a compile-time error.
+
+\section{Function Parameters}
+
+Phorm uses a hybrid parameter passing model based on the type's \texttt{hasDestructor} property:
+
+\begin{itemize}
+    \item \textbf{POD types} (primitives, simple structs/enums): Passed by value
+    \item \textbf{Types with a destructor} (arrays, maps, sets, strings, and structs or enums containing them): Passed by reference
+\end{itemize}
+
+There are no reference types in Phorm: \texttt{Array<T>}, \texttt{string} and the maps and sets are ordinary structs that hold a pointer. What decides how a parameter is passed is whether its type has a destructor. This design keeps primitive-heavy code fast (no indirection) while ensuring that mutations to an owning value---including operations like \texttt{push} that may reallocate---are visible to the caller. A struct without a destructor keeps copy semantics however large it is.
+
+\subsection{Pass by Value (POD Types)}
+
+Types without \texttt{hasDestructor} are passed by value (copy semantics):
+
+\begin{lstlisting}
+function increment(int x) -> int {
+    x = x + 1;      // Modifies local copy
+    return x;
+}
+
+int val = 10;
+int result = increment(val);
+// val is still 10
+// result is 11
+\end{lstlisting}
+
+This includes:
+\begin{itemize}
+    \item Primitives: \texttt{int}, \texttt{float}, \texttt{double}, \texttt{bool}, \texttt{char}, \texttt{size\_t}
+    \item POD structs: Structs with no field whose type has a destructor
+    \item Simple enums: Enums with no \texttt{hasDestructor} payloads
+\end{itemize}
+
+\subsection{Pass by Reference (Complex Types)}
+
+Types with \texttt{hasDestructor} are passed by reference. The callee receives an implicit pointer to the caller's variable, and all mutations affect the caller:
+
+\begin{lstlisting}
+function append(int[] arr, int val) -> void {
+    push(arr, val);     // Modifies caller's array
+}
+
+int[] numbers = [1, 2, 3];
+append(numbers, 4);
+// numbers is now [1, 2, 3, 4]
+\end{lstlisting}
+
+This includes:
+\begin{itemize}
+    \item Containers: \texttt{T[]}, \texttt{umap<K,V>}, \texttt{omap<K,V>}, \texttt{uset<T>}, \texttt{oset<T>}
+    \item Strings: \texttt{string}
+    \item Complex structs: Structs containing any of the above
+    \item Complex enums: Enums with payloads containing any of the above
+\end{itemize}
+
+The implementation is transparent---no explicit \texttt{\&} or \texttt{*} is needed. The callee accesses the parameter normally, and the compiler handles the indirection.
+
+\subsection{Array Parameters}
+
+Arrays have a destructor and are passed by reference:
+
+\begin{lstlisting}
+function sum(int[] arr) -> int {
+    int total = 0;
+    for arr: element {
+        total += element;
+    }
+    return total;
+}
+\end{lstlisting}
+
+Both element modifications and structural changes (push, resize, etc.) affect the caller:
+
+\begin{lstlisting}
+function double_and_extend(int[] arr) -> void {
+    // Element modifications visible to caller
+    for 0..len(arr): i {
+        arr[i] = arr[i] * 2;
+    }
+    // Structural changes (including reallocation) visible to caller
+    push(arr, 999);
+}
+
+int[] numbers = [1, 2, 3];
+double_and_extend(numbers);
+// numbers is now [2, 4, 6, 999]
+\end{lstlisting}
+
+\subsection{Struct Parameters}
+
+Struct parameter passing depends on the struct's \texttt{hasDestructor} property:
+
+\textbf{POD structs} (no field whose type has a destructor) are passed by value:
+
+\begin{lstlisting}
+struct Point { int x; int y; };  // POD - passed by value
+
+function translate(Point p, int dx, int dy) -> Point {
+    p.x += dx;      // Modifies local copy only
+    p.y += dy;
+    return p;
+}
+
+Point origin = Point{0, 0};
+Point moved = translate(origin, 10, 20);
+// origin is still {0, 0} - unchanged
+// moved is {10, 20}
+\end{lstlisting}
+
+\textbf{Complex structs} (with a field whose type has a destructor) are passed by reference:
+
+\begin{lstlisting}
+struct Data {
+    int id;
+    int[] values;    // a field with a destructor -> the struct hasDestructor too
+};
+
+function process(Data d) -> void {
+    d.id = 999;              // Modifies caller's struct
+    push(d.values, 42);      // Modifies caller's array field
+}
+
+Data info = Data{1, [10, 20]};
+process(info);
+// info.id is now 999
+// info.values is now [10, 20, 42]
+\end{lstlisting}
+
+\subsection{Enum Parameters}
+
+Enum parameter passing depends on payloads:
+
+\textbf{Simple enums} (no \texttt{hasDestructor} payloads) are passed by value:
+
+\begin{lstlisting}
+enum Color : u8 { Red, Green, Blue }    // Simple - by value
+enum Option : u8 { Some(int), None }    // Payload is POD - by value
+\end{lstlisting}
+
+\textbf{Complex enums} (with \texttt{hasDestructor} payloads) are passed by reference:
+
+\begin{lstlisting}
+enum Result { Ok(int[]), Err(string) }  // Complex payloads - by reference
+
+function append_to_result(Result r, int val) -> void {
+    if (r.tag == Result::Ok) {
+        push(r.Ok, val);    // Modifies caller's payload
+    }
+}
+\end{lstlisting}
+
+\subsection{Explicit Pointer Parameters}
+
+When by-reference semantics are needed for POD types, use explicit pointers:
+
+\begin{lstlisting}
+function increment_ptr(int* x) -> void {
+    x = x + 1;      // Auto-deref: modifies *x
+}
+
+int val = 10;
+increment_ptr(&val);
+// val is now 11
+\end{lstlisting}
+
+This is consistent with Phorm's philosophy that pointers are explicit and primarily for C interop or special cases. With auto-dereferencing, pointer parameters work naturally without manual \texttt{*} operators.
+
+\subsection{Auto-Reference Parameters (Auto-\&)}
+
+When a function expects a pointer parameter \texttt{T*} but the caller passes an lvalue of type \texttt{T}, the compiler automatically inserts \texttt{\&} to take the address. This is called \textbf{auto-ref} or \textbf{auto-\&}:
+
+\begin{lstlisting}
+struct Counter { int val; };
+
+function increment(Counter* c) -> void {
+    c.val = c.val + 1;   // Auto-deref: modifies through pointer
+}
+
+Counter c = Counter{10};
+increment(c);             // Auto-ref: compiler inserts &c
+// c.val is now 11
+\end{lstlisting}
+
+Auto-ref applies to \textbf{lvalues only} --- variables, member access expressions, and index expressions. Temporaries (function return values, literals) are rejected at compile time:
+
+\begin{lstlisting}
+function getCounter() -> Counter { return Counter{0}; }
+
+increment(getCounter());  // ERROR: Cannot take address of temporary
+increment(Counter{5});    // ERROR: Cannot take address of temporary
+\end{lstlisting}
+
+This prevents a common class of bugs where mutations through a pointer would be silently lost because the pointer targets a temporary that is immediately discarded.
+
+\textbf{Overload resolution}: Auto-ref has a compatibility cost of 5, higher than exact match (0), auto-deref (2), or string-to-pointer conversion (1). When both \texttt{f(T)} and \texttt{f(T*)} exist, calling \texttt{f(x)} with an lvalue \texttt{x} of type \texttt{T} calls the value overload (cost 0), not the pointer overload (cost 5). Explicit \texttt{\&} always works: \texttt{f(\&x)} passes \texttt{T*} directly with an exact match.
+
+\textbf{Generic functions}: Auto-ref works with generic pointer parameters. Type inference unwraps the pointer when matching:
+
+\begin{lstlisting}
+function<T> push(Array<T>* arr, T val) -> void { ... }
+
+Array<int> arr;
+push(arr, 10);    // Infers T=int from Array<T>* vs Array<int> via auto-ref
+\end{lstlisting}
+
+\textbf{Restrictions}: Auto-ref only applies to non-primitive types (structs, enums, strings, generic types). Numeric types (\texttt{int}, \texttt{float}, \texttt{size\_t}, etc.), \texttt{bool}, and \texttt{char} are excluded to avoid interference with pointer arithmetic operator overloads.
+
+\subsection{Borrowing and Cloning}
+
+By-reference parameters are \textbf{borrowed} from the caller:
+\begin{itemize}
+    \item The callee does not own the parameter
+    \item The caller retains ownership and cleanup responsibility
+    \item The callee must not store the borrowed value without cloning
+\end{itemize}
+
+When storing a borrowed parameter to an owned location (container, global), cloning happens automatically:
+
+\begin{lstlisting}
+int[][] g_arrays;
+
+function remember(int[] arr) -> void {
+    push(g_arrays, arr);    // arr is borrowed -> clone happens automatically
+}
+
+int[] local = [1, 2, 3];
+remember(local);
+// g_arrays[0] is an independent copy
+// local can be safely dropped later
+\end{lstlisting}
+
+Without automatic cloning, \texttt{g\_arrays[0]} would alias \texttt{local}, causing use-after-free when \texttt{local} is dropped.
+
+\section{Function Calls}
+
+\subsection{Basic Calls}
+
+\begin{lstlisting}
+function_name(arg1, arg2, arg3);
+\end{lstlisting}
+
+Arguments are evaluated left-to-right before the call.
+
+\subsection{Nested Calls}
+
+Function calls can be nested:
+
+\begin{lstlisting}
+int result = add(multiply(2, 3), subtract(10, 5));
+// Evaluates: multiply(2,3) -> 6
+//            subtract(10,5) -> 5
+//            add(6, 5) -> 11
+\end{lstlisting}
+
+\subsection{Recursive Calls}
+
+Functions can call themselves recursively:
+
+\begin{lstlisting}
+function factorial(int n) -> int {
+    if (n <= 1) {
+        return 1;
+    }
+    return n * factorial(n - 1);
+}
+\end{lstlisting}
+
+\section{Return Values}
+
+\subsection{Single Return Value}
+
+Functions return a single value:
+
+\begin{lstlisting}
+function calculate() -> int {
+    return 42;
+}
+\end{lstlisting}
+
+\subsection{Multiple Return Points}
+
+Functions can have multiple return statements:
+
+\begin{lstlisting}
+function absolute(int x) -> int {
+    if (x < 0) {
+        return -x;
+    }
+    return x;
+}
+\end{lstlisting}
+
+All code paths must return a value (for non-void functions).
+
+\subsection{Returning Complex Types}
+
+Functions can return any type:
+
+\begin{lstlisting}
+function create_point(int x, int y) -> Point {
+    return Point{x, y};
+}
+
+function create_array() -> int[] {
+    return [1, 2, 3, 4, 5];
+}
+\end{lstlisting}
+
+\section{Lambda Expressions}
+
+Lambdas are anonymous functions that \textbf{cannot} capture variables from their
+enclosing scope. They can only use their parameters and local variables.
+
+\subsection{Lambda Syntax}
+
+\begin{lstlisting}
+lambda (parameters) -> return_type {
+    // Body - can only use parameters and locals
+}
+\end{lstlisting}
+
+\subsection{Lambda Examples}
+
+\begin{lstlisting}
+// Simple lambda
+auto add = lambda (int a, int b) -> int {
+    return a + b;
+};
+
+int result = add(10, 20);   // result = 30
+
+// Lambda with local variables
+auto compute = lambda (int x) -> int {
+    int temp = x * 2;
+    return temp + 1;
+};
+
+int doubled = compute(5);   // result = 11
+\end{lstlisting}
+
+\subsection{Lambda Types}
+
+Lambda types use the syntax \texttt{lambda(params) -> return\_type}:
+
+\begin{lstlisting}
+// Explicit lambda type annotation
+lambda(int, int) -> int adder = lambda (int a, int b) -> int {
+    return a + b;
+};
+
+// Type inference with auto
+auto multiplier = lambda (int a, int b) -> int {
+    return a * b;
+};
+\end{lstlisting}
+
+\textbf{Note:} For functions that need to capture variables from their enclosing
+scope, use closures instead (see Section~\ref{sec:closures}).
+
+\section{Closures}
+\label{sec:closures}
+
+Closures are functions that capture variables from their enclosing scope.
+Unlike lambdas, closures can reference and use variables defined outside
+their body.
+
+\subsection{Closure Syntax}
+
+\begin{lstlisting}
+closure (parameters) -> return_type {
+    // Body - can use captured variables
+}
+\end{lstlisting}
+
+\subsection{Closure Examples}
+
+\begin{lstlisting}
+int multiplier = 3;
+auto times_n = closure (int x) -> int {
+    return x * multiplier;  // captures multiplier
+};
+
+int result = times_n(5);    // result = 15
+\end{lstlisting}
+
+\subsection{Capture Semantics}
+
+Closures use \textbf{capture-by-value} semantics. Captured values are copied
+at the time the closure is created, not when it's called:
+
+\begin{lstlisting}
+int multiplier = 3;
+auto times_n = closure (int x) -> int {
+    return x * multiplier;  // captures value 3
+};
+
+int result1 = times_n(5);   // result1 = 15
+
+multiplier = 100;           // change original
+int result2 = times_n(5);   // result2 = 15 (still uses captured value 3)
+\end{lstlisting}
+
+Only \textbf{local} variables are captured. A global is not in any enclosing
+scope, so a closure body reaches it directly, exactly as a function or lambda
+body does: it reads the global's current value and its writes update the global.
+
+\begin{lstlisting}
+int counter = 0;            // global
+function main() -> int {
+    auto bump = closure () -> void { counter = counter + 1; };
+    bump(); bump();         // counter == 2
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{Multiple Captures}
+
+Closures can capture multiple variables:
+
+\begin{lstlisting}
+int base = 10;
+int factor = 2;
+
+auto compute = closure (int x) -> int {
+    return base + x * factor;  // captures base and factor
+};
+
+int result = compute(5);    // result = 10 + 5 * 2 = 20
+\end{lstlisting}
+
+\subsection{Closure Types}
+
+Closure types use the syntax \texttt{closure(params) -> return\_type}:
+
+\begin{lstlisting}
+// Explicit closure type
+closure(int) -> int fn = closure (int x) -> int {
+    return x * multiplier;
+};
+
+// Passing closure to function
+function apply(closure(int) -> int f, int value) -> int {
+    return f(value);
+}
+
+int n = 10;
+auto addN = closure (int x) -> int { return x + n; };
+int result = apply(addN, 5);  // result = 15
+\end{lstlisting}
+
+\subsection{Lambda vs Closure}
+
+The key difference between lambdas and closures:
+
+\begin{itemize}
+    \item \textbf{Lambda}: Cannot capture variables. Only uses parameters and local variables.
+    \item \textbf{Closure}: Can capture variables from enclosing scope by value.
+\end{itemize}
+
+\begin{lstlisting}
+int x = 10;
+
+// Lambda - cannot use x
+auto f1 = lambda (int a) -> int {
+    return a * 2;           // OK: uses parameter only
+    // return a * x;        // ERROR: cannot capture x
+};
+
+// Closure - can use x
+auto f2 = closure (int a) -> int {
+    return a * x;           // OK: captures x
+};
+\end{lstlisting}
+
+\subsection{Closure Memory Layout}
+
+Closures are heap-allocated objects with the following layout (24 bytes):
+
+\begin{lstlisting}
+// Internal closure structure:
+// [0-7]:   func_ptr  - pointer to the closure's code
+// [8-15]:  env_ptr   - pointer to captured environment
+// [16-23]: env_size  - size of environment in bytes
+\end{lstlisting}
+
+The environment is a separate heap buffer containing copies of all captured
+variables, laid out contiguously.
+
+\subsection{Closure Copying}
+
+When a closure is copied (assignment or passed by value), both the closure
+struct and its environment are duplicated:
+
+\begin{lstlisting}
+int x = 10;
+auto add_x = closure (int y) -> int { return x + y; };
+
+// Copying creates a new closure with its own environment
+auto add_x_copy = add_x;
+
+// Both closures work independently
+int a = add_x(5);       // a = 15
+int b = add_x_copy(5);  // b = 15
+\end{lstlisting}
+
+Closures are automatically cleaned up when they go out of scope (the closure
+struct and environment are both freed).
+
+\section{Function Pointers}
+
+Function pointers enable passing functions as values and calling them indirectly.
+
+\subsection{A Function as a Value}
+
+A function's name is its value as a function pointer; there is no address-of step.
+Writing \texttt{\&add} is an error that names this form:
+
+\begin{lstlisting}
+function add(int a, int b) -> int {
+    return a + b;
+}
+
+auto fp = add;
+int result = fp(10, 20);    // result = 30
+\end{lstlisting}
+
+\subsection{Function Pointer Types}
+
+Function pointer types are declared using \texttt{function\_ptr}:
+
+\begin{lstlisting}
+// Explicit function pointer type
+function_ptr(int, int)->int fp = add;
+
+// Type inference with auto
+auto fp = add;
+\end{lstlisting}
+
+\subsection{Passing Function Pointers}
+
+Function pointers can be passed as arguments to enable higher-order functions:
+
+\begin{lstlisting}
+function apply(function_ptr(int)->int fn, int value) -> int {
+    return fn(value);
+}
+
+function square(int x) -> int {
+    return x * x;
+}
+
+int result = apply(square, 5);  // result = 25
+\end{lstlisting}
+
+\subsection{Returning Function Pointers}
+
+Functions can return function pointers:
+
+\begin{lstlisting}
+function get_operation(bool use_add) -> function_ptr(int, int)->int {
+    if (use_add) {
+        return add;
+    }
+    return subtract;
+}
+
+auto op = get_operation(true);
+int result = op(10, 5);  // result = 15
+\end{lstlisting}
+
+\subsection{Function Pointer Reassignment}
+
+Function pointer variables can be reassigned:
+
+\begin{lstlisting}
+auto fp = add;
+int r1 = fp(5, 3);      // r1 = 8
+
+fp = subtract;
+int r2 = fp(5, 3);      // r2 = 2
+\end{lstlisting}
+
+\section{External Functions (C Interop)}
+
+Phorm supports calling C functions from external libraries using the \texttt{\#from} block
+and \texttt{extern} declarations. \texttt{\#from} is a directive, not a keyword, so
+\texttt{from} is still an ordinary identifier.
+
+\subsection{Basic Syntax}
+
+\begin{lstlisting}
+#from "library.dll" {
+    extern function name(parameters) -> return_type;
+}
+\end{lstlisting}
+
+\subsection{Example: Calling C Runtime Functions}
+
+\begin{lstlisting}
+#from "msvcrt.dll" {
+    extern function abs(int x) -> int;
+    extern function _abs64(int x) -> int;
+}
+
+function main() -> int {
+    int result = abs(-42);      // result = 42
+    return result;
+}
+\end{lstlisting}
+
+\subsection{Multiple Libraries}
+
+You can import from multiple libraries:
+
+\begin{lstlisting}
+#from "msvcrt.dll" {
+    extern function abs(int x) -> int;
+}
+
+#from "kernel32.dll" {
+    extern function GetCurrentProcessId() -> int;
+}
+\end{lstlisting}
+
+\subsection{Extern Function Pointers}
+
+Extern functions can be used as function pointers:
+
+\begin{lstlisting}
+#from "msvcrt.dll" {
+    extern function abs(int x) -> int;
+}
+
+function apply(function_ptr(int)->int fn, int value) -> int {
+    return fn(value);
+}
+
+function main() -> int {
+    // An extern function is a value by its name, like any other
+    auto fp = abs;
+    return apply(fp, -100);  // returns 100
+}
+\end{lstlisting}
+
+\subsection{Type Mapping}
+
+Phorm types map to C types as follows:
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Phorm Type} & \textbf{C Type} \\
+\midrule
+\texttt{int} & \texttt{int} (32-bit signed) \\
+\texttt{i64} & \texttt{int64\_t} (64-bit signed) \\
+\texttt{size\_t} & \texttt{size\_t} (pointer-sized unsigned) \\
+\texttt{char} & \texttt{int8\_t} (8-bit signed) \\
+\texttt{bool} & \texttt{uint8\_t} (8-bit unsigned) \\
+\texttt{float} & \texttt{float} (32-bit) \\
+\texttt{double} & \texttt{double} (64-bit) \\
+\texttt{T*} & \texttt{void*} (pointer) \\
+\bottomrule
+\end{tabular}
+\caption{Phorm to C type mapping for extern functions}
+\end{table}
+
+\textbf{Note:} Use fixed-size types like \texttt{i64} when 64-bit integers are required.
+
+\subsection{Library Loading}
+
+Libraries are loaded lazily on first function call:
+
+\begin{itemize}
+    \item Windows: Uses \texttt{LoadLibraryA} and \texttt{GetProcAddress}
+    \item Libraries are cached to avoid reloading
+    \item Symbol resolution happens at call time
+\end{itemize}
+
+\subsection{Calling Convention}
+
+Extern functions use the platform's C calling convention:
+
+\begin{itemize}
+    \item Windows x64: the Microsoft x64 calling convention
+    \item Linux x64: the System V AMD64 calling convention
+    \item The call goes through a marshal stub the compiler generates; there is no FFI library
+\end{itemize}
+
+\section{Inline Functions}
+
+Inline optimization is performed automatically by the compiler based on heuristics.
+Explicit inline hints are planned.
+
+\section{Function Overloading}
+
+Function overloading (multiple functions with the same name but different parameters)
+is planned but not yet implemented.
+
+\section{Function Examples}
+
+\subsection{Mathematical Functions}
+
+\begin{lstlisting}
+function gcd(int a, int b) -> int {
+    while (b != 0) {
+        int temp = b;
+        b = a % b;
+        a = temp;
+    }
+    return a;
+}
+
+function power(int base, int exp) -> int {
+    int result = 1;
+    for 0..exp: i {
+        result *= base;
+    }
+    return result;
+}
+\end{lstlisting}
+
+\subsection{Array Operations}
+
+\begin{lstlisting}
+function reverse(int[] arr) -> int[] {
+    int[] result = [];
+    for (len(arr)-1)..=0: i {
+        // Copy in reverse order
+        result[len(result)] = arr[i];
+    }
+    return result;
+}
+
+function filter_positive(int[] arr) -> int[] {
+    int[] result = [];
+    for arr: element {
+        if (element > 0) {
+            result[len(result)] = element;
+        }
+    }
+    return result;
+}
+\end{lstlisting}
+
+\subsection{Higher-Order Functions}
+
+\begin{lstlisting}
+function map(int[] arr, lambda fn) -> int[] {
+    int[] result = [];
+    for arr: element {
+        result[len(result)] = fn(element);
+    }
+    return result;
+}
+
+// Usage
+int[] numbers = [1, 2, 3, 4, 5];
+int[] doubled = map(numbers, lambda (int x) -> int {
+    return x * 2;
+});
+// doubled is [2, 4, 6, 8, 10]
+\end{lstlisting}
+
+\subsection{Recursive Functions}
+
+\begin{lstlisting}
+function fibonacci(int n) -> int {
+    if (n <= 1) {
+        return n;
+    }
+    return fibonacci(n - 1) + fibonacci(n - 2);
+}
+
+function sum_range(int start, int end) -> int {
+    if (start > end) {
+        return 0;
+    }
+    return start + sum_range(start + 1, end);
+}
+\end{lstlisting}
+
+\section{Calling Conventions}
+
+Phorm uses a hybrid calling convention based on the \texttt{hasDestructor} property.
+
+\subsection{Parameter Passing}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llll}
+\toprule
+\textbf{Type} & \textbf{hasDestructor} & \textbf{Passing} & \textbf{Mutations Visible?} \\
+\midrule
+Primitives (int, float, etc.) & No & By value & No \\
+POD structs & No & By value & No \\
+Simple enums & No & By value & No \\
+Pointers (T*) & No & By value & N/A \\
+Arrays (T[]) & Yes & By reference & Yes \\
+Maps (umap, map) & Yes & By reference & Yes \\
+Sets (uset, set) & Yes & By reference & Yes \\
+Strings & Yes & By reference & Yes \\
+Structs with ref fields & Yes & By reference & Yes \\
+Enums with ref payloads & Yes & By reference & Yes \\
+\bottomrule
+\end{tabular}
+\caption{Parameter passing conventions}
+\end{table}
+
+\textbf{Key points:}
+\begin{itemize}
+    \item POD types are passed by value for performance---no indirection overhead
+    \item Complex types (with \texttt{hasDestructor}) are passed by reference---callee borrows from caller
+    \item By-reference parameters allow mutations (including reallocation) to be visible to caller
+    \item By-reference is implemented as an implicit pointer; no explicit \texttt{\&}/\texttt{*} needed
+\end{itemize}
+
+\subsection{C Interop Calling Convention}
+
+Functions declared with \texttt{extern} use C calling conventions regardless of type:
+
+\begin{itemize}
+    \item All parameters passed by value (per C ABI)
+    \item Phorm automatically dereferences by-reference parameters when calling extern functions
+    \item This ensures seamless interoperability with C libraries
+\end{itemize}
+
+\begin{lstlisting}
+#from "mylib.dll" {
+    extern function process_array(int* data, size_t len) -> void;
+}
+
+function main() -> int {
+    int[] arr = [1, 2, 3];
+    process_array(begin(arr), len(arr));  // Explicit pointer for C
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{Stack Frame}
+
+Each function call creates a stack frame in a preallocated call stack (similar
+to operating system thread stacks). The call stack is 1MB by default with no
+per-call heap allocations---just pointer arithmetic.
+
+Each stack frame contains:
+
+\begin{itemize}
+    \item \textbf{Fixed registers} (r0--r15): 16 general-purpose registers matching
+    x64 architecture, used for parameters and promoted local variables
+    \item \textbf{Locals area}: Stack-allocated variables (address-taken, structs, arrays)
+    \item \textbf{Results area}: SSA values for instruction results
+    \item \textbf{Return address}: Block and instruction index to resume caller
+\end{itemize}
+
+\subsection{Register Allocation}
+
+The runtime uses a fixed set of 16 registers per frame:
+
+\begin{itemize}
+    \item \textbf{Parameters}: r0--r7 (interpreter) or r0--r3 (JIT calling convention)
+    \item \textbf{Local variables}: Remaining registers for promoted scalars
+    \item \textbf{Register spill}: When more variables than registers, excess spill to stack
+\end{itemize}
+
+The compiler performs escape analysis to optimize variable storage:
+
+\begin{itemize}
+    \item 60-80\% of variables allocated to registers (non-escaping scalars)
+    \item Remaining variables use stack slots or heap allocation
+    \item Small by-value struct/enum parameters are unpacked to stack slots for member access
+\end{itemize}
+
+\subsection{Automatic Cleanup}
+
+Function exit (normal or via return) automatically runs cleanup handlers:
+
+\begin{itemize}
+    \item Array data freed
+    \item Heap allocations released
+    \item RAII-style resource management
+\end{itemize}
+
+\section{Operator Declarations}
+\label{sec:operator-decl}
+
+Operators are declared at the top level using the \texttt{operator} keyword.
+The compiler determines fixity from the parameter count and lexeme:
+
+\begin{itemize}
+    \item \textbf{Prefix} (unary): 1 parameter
+    \item \textbf{Infix} (binary): 2 parameters
+    \item \textbf{Index} (\texttt{[]} or \texttt{()}): 1+ parameters (first is receiver)
+\end{itemize}
+
+\subsection{Stating the Side: \texttt{prefix} and \texttt{postfix}}
+
+A one-parameter declaration is ambiguous for a lexeme that is valid on both
+sides. Only \texttt{!} is: prefix \texttt{!} is logical negation, and postfix
+\texttt{!} is error propagation (Section~\ref{sec:std-result}). Write the side
+before the lexeme to say which is meant:
+
+\begin{lstlisting}
+export #inline operator<E, T> postfix ! (Result<E, T> r) -> T { ... }
+\end{lstlisting}
+
+\texttt{prefix} and \texttt{postfix} are contextual --- they are ordinary
+identifiers everywhere else in the language, and only recognised in this one
+position. An unstated unary declaration means \textbf{prefix}, which is what
+every unary operator but error propagation intends.
+
+A use resolves only against declarations binding on the same side, so a postfix
+operator does not answer \texttt{!x} and a prefix one does not answer
+\texttt{x!}. Stating a side on a binary operator is an error rather than being
+ignored.
+
+\subsection{Infix and Prefix Operators}
+
+\begin{lstlisting}
+struct Vec2 { int x; int y; };
+
+// Infix operator (2 parameters)
+operator + (Vec2 a, Vec2 b) -> Vec2 {
+    return Vec2{a.x + b.x, a.y + b.y};
+}
+
+// Prefix operator (1 parameter)
+operator - (Vec2 v) -> Vec2 {
+    return Vec2{-v.x, -v.y};
+}
+\end{lstlisting}
+
+\subsection{Subscript Operator (\texttt{operator[]})}
+
+The subscript operator enables array-style indexing on user-defined types.
+Return \texttt{T*} to support both reads (auto-dereferenced) and writes
+(assignment through pointer):
+
+\begin{lstlisting}
+struct Vec3 { double x; double y; double z; };
+
+operator [] (Vec3 v, int i) -> double* {
+    if (i == 0) { return &v.x; }
+    if (i == 1) { return &v.y; }
+    return &v.z;
+}
+
+Vec3 v = Vec3{1.0, 2.0, 3.0};
+double a = v[0];    // Read: auto-dereferences the pointer
+v[2] = 30.0;        // Write: assigns through the pointer
+\end{lstlisting}
+
+Multi-index subscripts are supported for matrix-like access:
+
+\begin{lstlisting}
+operator [] (Mat2 m, int row, int col) -> double* { ... }
+
+double trace = m[0, 0] + m[1, 1];
+m[0, 1] = 99.0;
+\end{lstlisting}
+
+\subsection{Call Operator (\texttt{operator()})}
+
+The call operator makes a struct callable (functor pattern):
+
+\begin{lstlisting}
+struct Adder { int offset; };
+
+operator () (Adder a, int x) -> int {
+    return a.offset + x;
+}
+
+Adder add5 = Adder{5};
+int result = add5(10);   // 15
+\end{lstlisting}
+
+\subsection{Generic Operators}
+
+Operators support type parameters for polymorphic behavior:
+
+\begin{lstlisting}
+#operator "??", infix, 3, right
+
+operator<T> ?? (T lhs, T rhs) -> T {
+    if (lhs != 0) { return lhs; }
+    return rhs;
+}
+
+int ri = 0 ?? 42;          // Specializes ??<int>
+double rd = 0.0 ?? 1.5;    // Specializes ??<double>
+\end{lstlisting}
+
+See Appendix~\ref{app:operators} for the complete operator reference including
+precedence, overload resolution, type traits, and the \texttt{\#operator}
+directive.
+
+\section{Constructors and Destructors}
+
+A constructor is just an ordinary function whose name matches a type and
+whose return type is that type. There is no \texttt{constructor} keyword.
+A destructor is a slim block declared with the \texttt{destructor}
+keyword; the value receiver is the implicit \texttt{this}.
+
+\subsection{Constructor Syntax}
+
+A constructor is declared with \texttt{function} like any other function;
+the only thing that makes it ``a constructor'' is name resolution: the
+function name resolves to a registered type \emph{and} the return type
+is that type (or, for generics, a specialization of it). Build the
+value as a local and \texttt{return} it:
+
+\begin{lstlisting}
+function string() -> string { string r; ...; return r; }
+function string(char* p, size_t len) -> string { string r; r.len = len; ...; return r; }
+function string(string* src) -> string { ... }   // copy ctor
+function string(string&& src) -> string { ... }  // move ctor
+
+function<T> Array() -> Array<T> { ... }
+function<T> Array(T* data, size_t count) -> Array<T> { ... }
+\end{lstlisting}
+
+There is no first \texttt{T* self} parameter --- the constructor is a
+factory returning a value. For \texttt{>8}-byte types the compiler uses
+the standard hidden-return-pointer ABI (the caller's slot becomes the
+return target via NRVO), so the lowered code is identical to the older
+``construct in place via \texttt{self} pointer'' model.
+
+For generic structs the leading \texttt{function<T>} carries the type
+parameter exactly as for any other generic function:
+
+\begin{lstlisting}
+function<T> Array() -> Array<T> {
+    Array<T> r;
+    r.ptr =@ T*(alloc(sizeof<T>() * ARRAY_MIN_CAP));
+    r.capacity = ARRAY_MIN_CAP;
+    return r;
+}
+\end{lstlisting}
+
+\subsection{Non-Type (Value) Parameters}
+\label{sec:nttp}
+
+A generic parameter list takes \emph{values} as well as types. A value
+parameter is written \texttt{size\_t N} and is available inside the body as a
+compile-time constant of that name:
+
+\begin{lstlisting}
+function<T, size_t N> span(T<N>* buf) -> span<T> {   // N from the argument
+    span<T> result;
+    result.ptr =@ T*(buf);
+    result.length = N;                                // N used as a value
+    return result;
+}
+
+struct<T, size_t PREALLOC> stable_array {             // N given directly
+    T<PREALLOC> inline_seg;
+    size_t count;
+};
+\end{lstlisting}
+
+Both forms are permitted on functions, structs, enums, unions, destructors
+and operators. They differ only in \emph{where the value comes from}. A
+function \textbf{infers} it: \texttt{span(buf)} deduces \texttt{N} from the
+buffer's length, so the call site never writes it. An aggregate is
+\textbf{given} it: \texttt{stable\_array<int, 4>} states it as the second
+argument.
+
+\textbf{The value is part of the type.} Two specializations differing only in
+the value are distinct types with distinct layouts, which is what makes an
+inline fixed-size field possible at all:
+
+\begin{lstlisting}
+struct<T, size_t N> Box { T<N> items; size_t count; };
+sizeof<Box<int, 8>>() - sizeof<Box<int, 4>>()   // 16, not 0
+\end{lstlisting}
+
+A generic function can take such a struct and recover the value, deducing the
+type and the value together:
+
+\begin{lstlisting}
+function<T, size_t N> cap(Box<T, N>* b) -> size_t { return N; }
+\end{lstlisting}
+
+\textbf{Unions take both kinds of parameter as well}, and the combination is
+what lets a small-buffer type be written in the language rather than built in.
+A union is an enum with no tag, so it shares the enum machinery entirely; a
+generic one specializes exactly as a generic struct does, and the value
+parameter sizes an inline arm:
+
+\begin{lstlisting}
+union<T, size_t N> smallData {
+    small(T<N>),          // inline arm, sized by the value parameter
+    heap(Array<T>)        // overlaid heap handle
+};
+\end{lstlisting}
+
+This is the shape \texttt{string} is built from --- its \texttt{stringData}
+overlays an inline byte buffer with an \texttt{Array<char>} --- so making it
+expressible generically removes the last reason that type had to be special.
+
+Because a union carries \emph{no tag}, nothing can determine which arm is
+live, and the compiler therefore never destroys an arm on its own. A union
+with a managed arm must be owned by something that knows: the enclosing
+struct records which arm it wrote and releases that one in its own
+destructor. \texttt{string} does precisely this, deciding from its own SSO
+bit.
+
+Restrictions: only \texttt{size\_t} value parameters exist today, and a value
+argument is a non-negative integer literal, an enclosing value parameter, or a
+\emph{named constant}: a \texttt{const} global of integer type whose
+initializer folds at compile time, written plainly or module-qualified. The
+constant may be declared after its use and defined from another constant, and
+it works the same way as a buffer length and in an \texttt{\#if}:
+
+\begin{lstlisting}
+export const i64 SGEMM_MR = 6;
+gemm<float, SGEMM_MR, SGEMM_NR, SGEMM_MC, SGEMM_KC, SGEMM_NC>(...)
+double<blas_kernels.DGEMM_NR> row;
+\end{lstlisting}
+
+Its value is substituted where it is written, so an importer sees only the
+constants a module exports, while the module's own generic code may use its
+unexported ones. A \texttt{const} inside an \texttt{\#if} is usable only below
+its declaration. \texttt{T<0>} is legal and occupies no bytes.
+
+\subsection{Universal Zero-Initialization}
+
+\textbf{\texttt{T x;} always zero-initializes every field.} It never
+implicitly invokes a constructor. To run the default constructor, write
+\texttt{T x = T();}; for parameterized construction, \texttt{T x =
+T(args);}. Field constructors are likewise never invoked implicitly
+when a struct variable is bare-declared --- the fields are zeroed and
+that's all. Padding has no defined value, and a fill that the following
+statements wholly overwrite is omitted (\textsection{}``Universal
+Zero-Initialization'' in the memory chapter).
+
+This is the Go ``the zero value is useful'' rule, adapted to a language
+with RAII. Phorm's standard modules are built around it: every \texttt{std} type's destructor
+is safe on all-zero bytes (\texttt{Array<T>}'s \texttt{ptr} is null,
+\texttt{string}'s \texttt{data} is null, etc.).
+
+The rule eliminates the recursion footgun the function-form ctor would
+otherwise face: a body like \texttt{function T() -> T \{ T r; ...; return
+r; \}} cannot accidentally call itself, because \texttt{T r;} is just
+\texttt{memset}, never a call.
+
+\subsection{Constructor Categories}
+
+The compiler classifies a registered \texttt{function T(...) -> T} by
+its parameter shape:
+
+\begin{itemize}
+    \item \textbf{Default constructor}: zero parameters. \texttt{type->defaultCtor}.
+    \item \textbf{Copy constructor}: single parameter of type \texttt{T*}.
+        \texttt{type->copyCtor}, sets \texttt{HAS\_COPY\_CTOR}.
+    \item \textbf{Move constructor}: single parameter of type \texttt{T\&\&}.
+        \texttt{type->moveCtor}.
+    \item \textbf{Converting / parameterized constructor}: anything else.
+\end{itemize}
+
+The classification populates the same \texttt{TypeInfo} caches the older
+keyword-based form did, so \texttt{has\_constructor<T>()},
+\texttt{has\_copy\_constructor<T>()}, \texttt{needs\_construction<T>()},
+and \texttt{needs\_cleanup<T>()} all keep their meanings.
+
+Copy constructors are called automatically when a borrowed value must
+be duplicated: variable initialization from an existing value, storing
+into containers, returning a borrowed value.
+
+\textbf{Example:}
+\begin{lstlisting}
+struct Buffer {
+    string name;
+    int[] data;
+};
+
+function Buffer() -> Buffer {
+    Buffer r;
+    reserve(r.data, 1024);
+    return r;
+}
+
+function Buffer(Buffer* src) -> Buffer {        // copy ctor (param shape: Buffer*)
+    Buffer r;
+    r.name = src.name;
+    reserve(r.data, len(src.data));
+    return r;
+}
+\end{lstlisting}
+
+\subsection{Destructor Syntax}
+
+A destructor is declared with the \texttt{destructor} keyword and the
+type name --- no parameter list, no \texttt{-> void} annotation. The
+value receiver is reachable through the reserved keyword \texttt{this}:
+
+\begin{lstlisting}
+destructor Buffer {
+    if (this.data !=@ null) {
+        free(this.data);
+    }
+}
+
+destructor<T> Array<T> {
+    // Generic cleanup -- `this` is `Array<T>*`
+}
+\end{lstlisting}
+
+\textbf{\texttt{this} vs \texttt{self}.} Phorm reserves both keywords
+for two distinct concepts: \texttt{self()} is the actor handle
+intrinsic (Erlang heritage); \texttt{this} is the value-receiver in a
+destructor body. They never collide because they're for different
+things.
+
+\subsubsection*{The zero-safe-destructor contract}
+
+Because bare declarations zero-init and destructors run automatically
+at scope exit, \textbf{every destructor must be a safe no-op on all-
+zero bytes}. The compiler enforces this contract \emph{at compile
+time}: after every constructor and destructor is registered, the
+compiler synthesizes a \texttt{\#run}-wrapped block of the form
+
+\begin{lstlisting}
+#run { print("[validate] ~T"); { T _v; } }   // dtor on zero bytes
+#run { print("[validate] T(args)");
+       { T _v = T(default_args); } }         // ctor + scope-exit dtor
+\end{lstlisting}
+
+and feeds it to the compile-time interpreter. A faulty destructor
+crashes the \emph{compiler process} (Phorm has no try/catch); the
+last \texttt{[validate]} line on stdout names the culprit. Generic
+specializations validate per-instantiation. Runtime startup cost: zero.
+
+Types that genuinely cannot satisfy the contract opt out via the
+\texttt{NEEDS\_INIT} trait:
+
+\begin{lstlisting}
+#addTrait OsHandle "NEEDS_INIT";
+\end{lstlisting}
+
+For a \texttt{NEEDS\_INIT}-marked type the compiler rejects bare
+\texttt{T x;} declarations and requires \texttt{T x = T(args);}.
+\texttt{needs\_init<T>()} is a comptime intrinsic over the trait.
+
+\subsection{Construction and Destruction Ordering}
+
+\textbf{Construction.} \texttt{T x;} is pure zero-init --- no field
+constructors run, no struct constructor runs. \texttt{T x = T(args);}
+calls \texttt{T(args)}, which is an ordinary function call returning
+\texttt{T}; whatever the body does is what runs. Field constructors
+run only when the body explicitly invokes them.
+
+\textbf{Destruction.} The struct's own destructor runs first, then the
+compiler destroys fields in reverse declaration order. The destructor
+body can access all fields while they are still valid.
+
+\subsection{Overloaded Constructors}
+
+A struct may have multiple constructors with different parameter
+signatures. Overload resolution picks the best match:
+
+\begin{lstlisting}
+struct Vec2 { int x; int y; };
+
+function Vec2() -> Vec2          { Vec2 r; return r; }                  // (0, 0)
+function Vec2(int v) -> Vec2     { Vec2 r; r.x = v; r.y = v; return r; }
+function Vec2(int x, int y) -> Vec2 { Vec2 r; r.x = x; r.y = y; return r; }
+
+function main() -> int {
+    Vec2 a;              // Pure zero-init: (0, 0); NO constructor invoked
+    Vec2 b = Vec2();     // Default constructor: (0, 0)
+    Vec2 c = 5;          // Converting constructor: (5, 5)
+    Vec2 d = Vec2(3, 7); // Explicit 2-arg constructor: (3, 7)
+    return a.x + b.x + c.x + d.x;  // 0 + 0 + 5 + 3 = 8
+}
+\end{lstlisting}
+
+\subsection{Explicit Constructor Calls}
+
+\texttt{Type(args...)} is a plain function call returning \texttt{Type}
+--- the same as \texttt{Type\_make(args)} would be if you wrote a
+free function. The call site uses NRVO to construct directly into the
+caller's slot when possible:
+
+\begin{lstlisting}
+struct Rect { int w; int h; int area; };
+
+function Rect(int w, int h) -> Rect {
+    Rect r;
+    r.w = w; r.h = h; r.area = w * h;
+    return r;
+}
+
+function main() -> int {
+    Rect r = Rect(6, 7);
+    return r.area;  // 42
+}
+\end{lstlisting}
+
+\subsection{Converting Constructors}
+
+A single-parameter constructor whose parameter is not \texttt{T*} or
+\texttt{T\&\&} acts as a \emph{converting constructor} --- the compiler
+will use it for implicit initialization from a different type:
+
+\begin{lstlisting}
+struct Celsius { int temp; };
+
+function Celsius(int fahrenheit) -> Celsius {
+    Celsius r;
+    r.temp = (fahrenheit - 32) * 5 / 9;
+    return r;
+}
+
+function main() -> int {
+    Celsius c = 212;    // Implicit conversion from int
+    return c.temp;      // 100
+}
+\end{lstlisting}
+
+Converting constructors also work across struct types:
+
+\begin{lstlisting}
+struct Meters { int val; };
+struct Feet   { int val; };
+
+function Meters(Feet f) -> Meters {
+    Meters r; r.val = f.val * 3 / 10; return r;
+}
+
+function main() -> int {
+    Feet f = Feet{100};
+    Meters m = f;       // Converting constructor: Feet -> Meters
+    return m.val;       // 30
+}
+\end{lstlisting}
+
+\subsection{Constructor and Destructor Example}
+
+\begin{lstlisting}
+struct Buffer {
+    int[] data;
+    int capacity;
+};
+
+function Buffer(int cap) -> Buffer {
+    Buffer r;
+    r.capacity = cap;
+    reserve(r.data, cap);
+    return r;
+}
+
+destructor Buffer {
+    // Optional cleanup before the compiler-generated field destructors
+    // run. `this.data` is destroyed automatically after this body.
+}
+
+function main() -> int {
+    Buffer b = Buffer(1024);
+    push(b.data, 42);
+    return b.data[0];
+}   // destructor Buffer runs, then data[] freed automatically
+\end{lstlisting}
+
+\subsection{Restrictions}
+
+\begin{itemize}
+    \item Multiple constructors per type are allowed (overloaded by
+        parameter types); each registers as a regular function.
+    \item At most one copy constructor (single \texttt{T*} parameter)
+        and one move constructor (single \texttt{T\&\&} parameter).
+    \item Only one destructor per type.
+    \item Constructor return type must be the type the function is
+        named after (or, for generics, a specialization of it).
+    \item Destructors cannot be called explicitly --- invocation is
+        managed by drop elaboration.
+    \item Constructors can be called explicitly via
+        \texttt{Type(args...)} syntax, which is just a normal function
+        call.
+    \item Bare \texttt{T x;} is universal zero-init and never invokes a
+        constructor, unless \texttt{T} is marked \texttt{NEEDS\_INIT}
+        (which makes the bare form a compile error).
+    \item Every destructor must be zero-safe; the compiler enforces
+        this via \texttt{\#run}-wrapped validation at build time.
+    \item Destruction order: struct destructor, then field destructors
+        (reverse declaration order).
+\end{itemize}
+
+\section{Performance Characteristics}
+
+\begin{itemize}
+    \item \textbf{Call overhead}: Minimal (pointer arithmetic in preallocated stack)
+    \item \textbf{Inlining}: Automatically applied to small functions
+    \item \textbf{Tail calls}: Optimized to reuse caller's frame (constant-space recursion)
+    \item \textbf{Fixed registers}: Fast access (16 registers per frame, matching CPU)
+\end{itemize}

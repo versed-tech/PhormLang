@@ -1,0 +1,95 @@
+// The ACTOR form of the file watcher.
+//
+// There is no "watcher actor" in `fs`, and deliberately so: an actor's
+// `receives` type is fixed at its declaration, while the message a caller wants
+// delivered belongs to the CALLER, so a generic forwarder living in `fs` could
+// not name it. The actor form is therefore a PATTERN -- drain inside the loop
+// the actor already has -- and this file runs it.
+//
+// The pacing matters. `receive(&m, tmo)` parks on a WaitSet and
+// frees the worker for the duration. `sleep_ms` would look equivalent and is
+// not: it is a `WaitForSingleObject(..., INFINITE)` on the calling thread, so
+// inside an actor it blocks the WORKER rather than the fiber and takes a slice
+// of the pool out of service (measured).
+// A watcher paced that way works fine in a test and starves a busy program.
+
+import atomic;
+import fs;
+import process;
+import string;
+import testkit;
+import test_env;
+
+enum Ctl : u8 { stop }
+
+// Globals are UNSYNCHRONISED between actors -- two of them incrementing one
+// global were measured losing ~88% of the updates with no diagnostic -- so
+// the two values `main` reads while the actor is still running are atomics:
+// whether the watch is open (1), failed (-1) or not yet (0), and how many
+// events it pumped.
+atomic<int> g_ready;
+atomic<int> g_seen;
+
+actor watch_actor(string dir, string name) receives Ctl {
+    FsResult<fs.Watcher> wr = watch_dir(dir);
+    if (wr.tag == FsResult<fs.Watcher>::error) {
+        store(&g_ready, -1);
+        return;
+    }
+    // Borrowed, not extracted: the copy ctor is deleted and the Result owns the
+    // handles, so the watch closes when this frame unwinds.
+    fs.Watcher* w = &wr.ok;
+    atomic<int>* seen = &g_seen;
+    store(&g_ready, 1);
+
+    bool running = true;
+    while (running) {
+        must(watch_pump_file(w, name,
+                        closure(fs.FileEvent e) -> void { fetch_add(seen, 1); }));
+        Ctl m;
+        if (receive(&m, 20)) { running = false; }
+    }
+}
+
+// Waits up to `ms` for `cond`, in 10 ms steps.
+function wait_until(closure() -> bool cond, int ms) -> bool {
+    for 0..(ms / 10) : i {
+        if (cond()) { return true; }
+        sleep_ms(10);
+    }
+    return cond();
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // PER PROCESS: a test's configs run concurrently, and one shared directory let one
+    // copy's writes and cleanup land in another's watch (fs_watch_actor failed only with
+    // seven copies running).
+    string dir = scratch_dir("fs_watch_actor");
+    string target = join(dir, "cfg.txt");
+
+    // spawn MOVES its arguments, so `dir` is handed over as a fresh copy --
+    // `main` still needs its own for the cleanup at the end.
+    actor<watch_actor>* a =
+        spawn(watch_actor, string(data(dir)), string("cfg.txt"));
+
+    // The watch OPEN before anything changes, so the events under test cannot predate
+    // it -- told by the actor, not guessed by a sleep (120 ms was too short under load).
+    wait_until(closure() -> bool { return load(&g_ready) != 0; }, 10000);
+    fails += ok("the watcher actor opened its watch", load(&g_ready) == 1);
+
+    must(write_text(target, "one"));
+    must(write_text(target, "two"));
+    // A deadline, not a fixed wait: on a loaded machine the events arrive late.
+    wait_until(closure() -> bool { return load(&g_seen) > 0; }, 10000);
+
+    send(a, Ctl::stop());
+    while (alive(a)) { }
+
+    fails += ok("the watcher actor pumped events for the watched file",
+                load(&g_seen) > 0);
+
+    must(remove_all(dir));
+    return fails;
+}

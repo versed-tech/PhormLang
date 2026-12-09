@@ -1,0 +1,1054 @@
+// ui_core -- the paint context every widget needs, and nothing else.
+//
+// A widget cannot be handed the widget tree. The tree holds `Widget[] nodes`,
+// `Widget` is GENERATED from the widget directory, and widget modules are
+// imported BY the unit that generates it -- so they sit below it and cannot
+// name it. Handing a widget the tree would be an upward reference.
+//
+// It does not need the tree anyway. Painting touches the style table and its
+// contexts, the text service and its layout cache, the text-line pool and the
+// display list -- all here -- and nothing else.
+//
+// Everything else on `WidgetTree` -- nodes, focus, root, modal, the drag state,
+// the per-node margin/padding/rect arrays -- is tree bookkeeping a widget has no
+// business seeing.
+import ui;
+import ui_style;
+import memory;          // bit_cast
+
+// A measured size in PIXELS.
+//
+// Not `ui.Size`, whose fields are `cols`/`rows` and whose own comment says it is
+// in cells. Measuring happens in the geometry the layout is expressed in, and
+// borrowing a cells type for it would be a quiet unit confusion.
+export struct Extent {
+    i32 w;
+    i32 h;
+};
+
+export function Extent(i32 w, i32 h) -> Extent {
+    Extent result;
+    result.w = w;
+    result.h = h;
+    return result;
+}
+
+// What the walker tells a container about ONE of its children.
+//
+// A widget cannot reach its children: widget modules are imported BY the unit
+// that generates the `Widget` enum, so they sit below it and cannot name it,
+// cannot hold the tree, and cannot resolve a child index. What they CAN do is be
+// handed what they need, by the walker, which can name everything.
+//
+// So this is the channel. A container gets one of these per child and arranges
+// from them. Adding a forwarded member is adding a field here plus an optional
+// contract member and its default -- the signature does not change again, which
+// is why this is a struct rather than parallel arrays of sizes and labels.
+//
+// `w`/`h` are PIXELS, deliberately not `ui.Size`, whose own comment says it is
+// in cells.
+export struct ChildInfo {
+    i32 w;
+    i32 h;
+    // What the child calls itself. A tab bar draws these, so the titles are not
+    // a parallel array on the parent that has to be kept in step with the child
+    // list.
+    string label;
+    // Whether the app lets the user close it: a tab bar draws an x on its title.
+    bool closable;
+};
+
+export function ChildInfo(i32 w, i32 h, string label) -> ChildInfo {
+    ChildInfo result;
+    result.w = w;
+    result.h = h;
+    result.label = label;
+    return result;
+}
+
+// A node drawn ABOVE the tree, outside the layout.
+//
+// Floating a node and capturing all input are two orthogonal properties, and
+// collapsing them would make one whole category of window impossible to express:
+//
+//   modal    (Save As, a confirm)      floats AND traps
+//   modeless (Find/Replace, inspector) floats, does NOT trap
+//
+// Tabbing behind an overlay is precisely what a modeless dialog is for.
+//
+// `traps` is TREE state rather than a widget property on purpose: the same
+// palette is a modal picker in one place and a modeless search box in another,
+// and the widget should have no opinion about which.
+export struct Overlay {
+    int node;
+    bool traps;
+    // Where it goes. An EMPTY rect means "centred at the default size", which is
+    // what a dialog wants; anything else is used as given. An overlay anchored
+    // to a node is the caller computing a rect from that node's painted rect --
+    // no extra mechanism needed for it.
+    Rect rect;
+
+    // WHICH WINDOW IT BELONGS TO, as the root of that window's subtree, or -1 for
+    // "wherever the tree's primary root is". One tree can be shown in several OS
+    // windows, and an overlay is raised over ONE of them -- a dialog opened
+    // from a detached window has no business being painted over the main one as
+    // well, which is what happens to anything the paint pass cannot attribute.
+    //
+    // Set by `open_overlay` from the node's own ancestry rather than passed in:
+    // the overlay's node is already in the tree by then, so asking is more
+    // reliable than being told.
+    int root;
+
+    // SIZED TO ITS CONTENT rather than to the default fraction of the window: a readable
+    // width, the height the widget measures at it, centred. A one-line question in a box
+    // two thirds of the window high reads as an empty dialog.
+    bool fit;
+
+    // THE NODE IT BELONGS TO, centred over and sized against that node's painted rect rather
+    // than the whole window; -1 for the window. A question one pane asks is raised over that
+    // pane, so with several side by side it is plain which one is asking.
+    int over;
+};
+
+export function Overlay(int node, bool traps) -> Overlay {
+    Overlay result;
+    result.node = node;
+    result.traps = traps;
+    result.rect = Rect(0, 0, 0, 0);
+    result.root = -1;
+    result.fit = false;
+    result.over = -1;
+    return result;
+}
+
+export function Overlay(int node, bool traps, Rect rect) -> Overlay {
+    Overlay result;
+    result.node = node;
+    result.traps = traps;
+    result.rect = rect;
+    result.root = -1;
+    result.fit = false;
+    result.over = -1;
+    return result;
+}
+
+// The payload of AdoptChild: which node, and at which child position.
+export struct Adopt {
+    int node;
+    int pos;
+};
+
+export function Adopt(int node, int pos) -> Adopt {
+    Adopt result;
+    result.node = node;
+    result.pos = pos;
+    return result;
+}
+
+// What an event handler returns. A handler NEVER mutates the tree: creating a
+// node means wrapping it in the GENERATED enum, and widget modules are imported
+// BY the unit that generates that enum -- they sit below it and cannot name
+// `Widget::pane`. Returning a value sidesteps that entirely. The widget decides;
+// the tree layer, which can name everything, executes.
+//
+// A small CLOSED enum, and closing it is safe because it describes TREE SHAPE
+// AND EVENT FLOW and nothing else. There is no UI idiom in it, so widgets stay
+// open and this set does not have to grow as they are added.
+//
+// `SplitChild` is said by the PARENT, not by a child asking its parent for a
+// sibling: the container lays its children out and therefore already knows where
+// between them a drop landed, and that is what makes it structural rather than
+// idiom. A container that lays children out HAS an orientation; saying "put these
+// two side by side, this way round" is a statement about its own children, not
+// about what a split means to a user. Nothing here names a pane or a tab.
+//
+// It exists because the ChildType chain alone cannot express a PER-DROP axis:
+// adopting into a PaneStack always nests the same way, so a drop near the top
+// edge and one near the left edge would produce identical structure. That is the
+// one thing a drag needs that adoption cannot say.
+// The payload of SplitChild: put `node` beside my existing child at `at`, in a
+// new container of MY OWN KIND oriented on `axis`.
+export struct Split {
+    int node;
+    int at;
+    u8 axis;
+    bool before;
+};
+
+export function Split(int node, int at, u8 axis, bool before) -> Split {
+    Split result;
+    result.node = node;
+    result.at = at;
+    result.axis = axis;
+    result.before = before;
+    return result;
+}
+
+export enum WidgetCmd {
+    Ignore,          // not mine, keep bubbling
+    Consumed,        // handled internally
+    AdoptChild(Adopt),
+    SplitChild(Split),
+    RemoveSelf       // I am degenerate; parent, deal with me
+};
+
+export function cmd_ignore() -> WidgetCmd { return WidgetCmd::Ignore(); }
+export function cmd_consumed() -> WidgetCmd { return WidgetCmd::Consumed(); }
+export function cmd_remove_self() -> WidgetCmd { return WidgetCmd::RemoveSelf(); }
+export function cmd_adopt(int node, int pos) -> WidgetCmd {
+    return WidgetCmd::AdoptChild(Adopt(node, pos));
+}
+export function cmd_split(int node, int at, u8 axis, bool before) -> WidgetCmd {
+    return WidgetCmd::SplitChild(Split(node, at, axis, before));
+}
+
+// THE SURFACE'S TEXT SERVICE: the only way the kit learns what a face looks like.
+//
+// Laying spans out needs advances, and the kit never sees a face -- the surface owns
+// the face set, the atlas and the font files, and a second owner would let face
+// indices drift between the two. So the surface INSTALLS these three and the kit calls them. The same
+// shape as Zed's `TextSystem` sitting behind GPUI's layout.
+//
+//   face       (family, size in px)      -> face id, created on first use
+//   advance    (face, bold, codepoint)   -> the pen's advance in px, fractional
+//   lineHeight (face)                    -> the face's line box in px
+//
+// `ctx` is handed back on every call, since a function pointer carries no capture.
+//
+// NOTHING IS INSTALLED BY DEFAULT, and the wrappers below panic if nothing is: a quiet
+// stand-in (a fixed advance, say) would lay out a real window wrongly and say nothing.
+// A headless test installs a fixed-advance service ON PURPOSE, where that is the point.
+export using TextFaceFn = function_ptr(u8*, string, i32) -> i32;
+export using TextAdvanceFn = function_ptr(u8*, i32, bool, u32) -> double;
+export using TextLineHeightFn = function_ptr(u8*, i32) -> i32;
+
+export struct TextService {
+    bool installed;
+    u8* ctx;
+    TextFaceFn face;
+    TextAdvanceFn advance;
+    TextLineHeightFn lineHeight;
+};
+
+// One span's share of a laid-out line (`wrap_spans`). A span that wraps contributes a
+// run to each line it reaches.
+//
+// IT NAMES ITS SPAN BY INDEX, NOT BY STYLE NAME, because a layout is cached by what
+// changes the layout -- faces, weights, text, width -- and a colour is not one of those.
+// A style name stored here would be served stale after a colour-only change; paint reads
+// `spans[run.span].styleName` from the spans it is painting.
+export struct LaidRun {
+    string text;
+    size_t span;
+    i32 face;
+    bool bold;
+    double x;       // the pen at the run's first glyph, from the line's left edge
+    double width;
+};
+
+export struct LaidLine {
+    LaidRun[] runs;
+    double width;
+    // The tallest face on the line. A line with no runs -- a blank line -- takes the
+    // face of the span it sits in, so an empty paragraph keeps its height.
+    i32 height;
+};
+
+export struct UiCore {
+    // THE STYLE TABLE, and the context stack it is resolved against.
+    //
+    // THE ONLY SOURCE OF APPEARANCE. Colour and geometry in separate tables would
+    // let a pack restyle a card's fill without its radius, and the two halves of
+    // one visual decision drift with nothing to catch it.
+    //
+    // EMPTY BY DEFAULT. The table is the APP's to supply -- `ui_pack.BASE_STYLES`
+    // is the usual answer -- and that is why `ui_core` imports `ui_style` and not
+    // `ui_pack`: the resolver is types and a rule, and pulling the pack in here
+    // would put a JSON parser behind every consumer of UiCore.
+    StyleTable styles;
+    // The active contexts of the node being painted, pushed ROOT-FIRST as
+    // widget_paint descends and popped on the way out. Root-first is simply the
+    // order a descent produces; `style_contexts` reverses it, because the LIST's
+    // order is a precedence rule and the most specific context has to come first.
+    string[] ctx;
+    // APP-LEVEL contexts: ones that hold for a whole frame rather than for a subtree.
+    // "run-active" is the motivating case -- an agent harness is running a tool, and
+    // every widget's styles may say so -- and it is a natural CONTEXT rather than a
+    // fourth colour.
+    //
+    // A SET, NOT PART OF THE STACK ABOVE, and the distinction is what keeps it safe.
+    // `ctx` is a strict push/pop discipline that `widget_paint` maintains around a
+    // descent, with the count the caller's to keep; an APP has no descent to hang a
+    // pop on, so pushing there would leak on any frame that forgot one -- unbounded
+    // growth, and no diagnostic, since a repeated context still matches. Setting a
+    // named flag is idempotent by construction.
+    string[] appCtx;
+    // RESOLVED STYLES FOR THE CURRENT CONTEXT SET, discarded whenever that set
+    // changes. Resolution walks the table and builds an active list, so a widget
+    // asking for the same style once per ROW -- which a list, a tree and a
+    // transcript all do -- would allocate and re-cascade per row without this.
+    // Cleared by ctx_push/ctx_pop, which are exactly the moments an answer can
+    // stop being valid.
+    string[] memoName;
+    ResolvedStyle[] memoVal;
+
+    // The default face's advance and line box in pixels, as the surface measured
+    // them. What a `ch` length resolves against, and what the cell text service
+    // (headless tests) measures every glyph and line by. A widget measures its
+    // text through the text service (`text_metrics`), never through these.
+    i32 cellW;
+    i32 cellH;
+    // THE ROOT FONT SIZE in px: what `rem` lengths and a style's default `size` resolve
+    // against. NOT `cellH` -- a line box is taller than its font, so resolving text sizes
+    // against it would ask the surface for a face at the cell height. The app sets it beside
+    // the cell size; zero until then, and `text_face` refuses a zero size.
+    i32 fontPx;
+
+    // The display list this frame's paint appends to.
+    DecorList decor;
+
+    // Text-line pool (DECOR_TEXT): a watermark reset each frame, and a slot refilled
+    // IN PLACE, so a steady-state repaint reuses each line's run storage rather than
+    // reallocating it.
+    TextLine[] textLines;
+    int textLineUsed;
+
+    // WHERE TEXT IS MEASURED. See `TextService`.
+    TextService text;
+    // Laid-out span lines, by layout key (`wrap_spans`): this frame's, and last frame's,
+    // which `core_begin_frame` rotates so a layout nobody asks for for a whole frame goes.
+    umap<string, LaidLine[]> layoutNow;
+    umap<string, LaidLine[]> layoutPrev;
+    // The cell size the cached layouts were made at: a change drops them all.
+    i32 layoutCellW;
+    i32 layoutCellH;
+};
+
+export function install_text_service(UiCore* c, u8* ctx, TextFaceFn face,
+                                     TextAdvanceFn advance,
+                                     TextLineHeightFn lineHeight) -> void {
+    c.text.installed = true;
+    c.text.ctx =@ ctx;
+    c.text.face = face;
+    c.text.advance = advance;
+    c.text.lineHeight = lineHeight;
+    // A new service measures differently; nothing laid out by the old one stands.
+    text_layout_reset(c);
+}
+
+// A TEXT SERVICE THAT IS THE CELL LATTICE: every glyph one `cellW`, every line one
+// `cellH`, every family face 0. For a CELL backend, and for headless tests, where the
+// kit is asserted in cells and a real font would be noise. Installed on purpose, never
+// by default -- a window that fell back to this would lay prose out on a grid and say
+// nothing. The widths follow `cellW` as it changes, which `core_begin_frame` answers by
+// dropping cached layouts when the cell size moves.
+export function install_cell_text_service(UiCore* c) -> void {
+    install_text_service(c, c, _cell_face, _cell_advance, _cell_line_height);
+}
+
+function _cell_face(u8* ctx, string family, i32 sizePx) -> i32 { return 0; }
+
+function _cell_advance(u8* ctx, i32 face, bool bold, u32 cp) -> double {
+    UiCore* c = ctx;
+    return int(c.cellW < 1 ? i32(1) : c.cellW);
+}
+
+function _cell_line_height(u8* ctx, i32 face) -> i32 {
+    UiCore* c = ctx;
+    return c.cellH < 1 ? i32(1) : c.cellH;
+}
+
+function _require_text(UiCore* c, char* what) -> void {
+    if (!c.text.installed) {
+        panic(string("ui_core: ") + what + " asked before a surface installed its text service"
+              + " (install_text_service); a headless caller installs a fixed-advance one");
+    }
+}
+
+export function text_face(UiCore* c, string family, i32 sizePx) -> i32 {
+    _require_text(c, "text_face");
+    if (sizePx < i32(1)) {
+        panic(`ui_core: text_face('{family}') at {sizePx}px -- UiCore.fontPx is unset, `
+              + "so a style's size resolved to nothing (set it beside cellW/cellH)");
+    }
+    return c.text.face(c.text.ctx, family, sizePx);
+}
+
+export function text_advance(UiCore* c, i32 face, bool bold, u32 cp) -> double {
+    _require_text(c, "text_advance");
+    return c.text.advance(c.text.ctx, face, bold, cp);
+}
+
+export function text_line_height(UiCore* c, i32 face) -> i32 {
+    _require_text(c, "text_line_height");
+    return c.text.lineHeight(c.text.ctx, face);
+}
+
+// The line pitch and character advance of text in `styleName`, under the contexts
+// active now: what a widget that puts one line per row spaces its rows by, and how wide
+// a column of its text is. The advance is an 'M' in the style's face and weight -- a
+// mono face's every advance, a proportional face's widest-ish one.
+export struct TextMetrics {
+    i32 lineH;
+    i32 charW;
+};
+
+export function text_metrics(UiCore* c, string styleName) -> TextMetrics {
+    ResolvedStyle st = style_of(c, styleName);
+    i32 face = text_face(c, st.family, st.size);
+    TextMetrics m;
+    m.lineH = text_line_height(c, face);
+    m.charW = i32(text_advance(c, face, st.bold, 'M') + 0.5);
+    if (m.lineH < 1) { m.lineH = 1; }
+    if (m.charW < 1) { m.charW = 1; }
+    return m;
+}
+
+// --- span layout ---------------------------------------------------------------
+//
+// A span is monospaced or proportional because of the face its style resolves to, so
+// layout never asks which: every span is measured by its face's advances, and a mono
+// line comes out on columns because its advances are equal. `LaidRun` and `LaidLine`
+// are declared above `UiCore`, whose layout cache holds them.
+
+// Wrap spans to `widthPx`, breaking at spaces and at newlines by the rule `wrap_lines`
+// uses (`ui.wrap_breaks`): the spans are measured into one width table, and the rule
+// never learns that the widths are pixels.
+//
+// CACHED FOR TWO FRAMES (Zed's `LineLayoutCache`): a layout asked for this frame or last
+// is served without measuring, one asked for in neither is gone. The key is the LAYOUT
+// part of the spans only -- per span its face, weight and length, then the width's exact
+// bits, then the text -- so recolouring a span, or restyling it without changing its
+// face, keeps its layout. The width is keyed by its BITS because a break is decided by
+// comparing against it: two widths that print alike can still break differently.
+export function wrap_spans(UiCore* c, Span[] spans, double widthPx) -> LaidLine[] {
+    size_t[] none;
+    return wrap_spans_hung(c, spans, widthPx, none);
+}
+
+// The same with a hanging indent per hard line (`ui.wrap_breaks_hung`): a wrapped line starts
+// its line's prefix width in, which its runs' `x` carries, so every painter and hit-test follows.
+export function wrap_spans_hung(UiCore* c, Span[] spans, double widthPx, size_t[] hangs) -> LaidLine[] {
+    LaidLine[] out;
+    // No spans is no text AND no style, so there is no face to give a blank line a
+    // height: nothing, where an empty span is one blank line.
+    if (spans.len() == 0) { return out; }
+    i32[] faces;
+    bool[] bolds;
+    string key;
+    for spans : sp {
+        ResolvedStyle st = style_of(c, sp.styleName);
+        i32 face = text_face(c, st.family, st.size);
+        faces.push(face);
+        bolds.push(st.bold);
+        key += `{face}:{st.bold ? 1 : 0}:{sp.text.len()};`;
+    }
+    u64 wb = bit_cast<u64>(widthPx);
+    key += `|{wb}|`;
+    for hangs : h { key += `{h},`; }
+    key += "|";
+    for spans : sp { key += sp.text; }
+
+    if (try_get(c.layoutNow, key, &out)) { return out; }
+    if (try_get(c.layoutPrev, key, &out)) {
+        set(c.layoutNow, key, out);
+        return out;
+    }
+    out = _lay_out_spans(c, spans, faces, bolds, widthPx, hangs);
+    set(c.layoutNow, key, out);
+    return out;
+}
+
+// Forget every cached layout. The surface calls this when what a face id MEASURES
+// changes -- the window's own face reloaded at another file or size keeps id 0 --
+// since the cache cannot see that from its key.
+export function text_layout_reset(UiCore* c) -> void {
+    clear(c.layoutNow);
+    clear(c.layoutPrev);
+}
+
+function _lay_out_spans(UiCore* c, Span[] spans, i32[] faces, bool[] bolds,
+                        double widthPx, size_t[] hangs) -> LaidLine[] {
+    LaidLine[] out;
+    string text;
+    size_t[] spanEnd;
+    double[] pre;
+    double pen = 0.0;
+    pre.push(pen);
+    for 0..spans.len() : k {
+        Span* sp = spans.at(k);
+        i32 face = faces[k];
+        bool bold = bolds[k];
+        size_t i = 0;
+        while (i < sp.text.len()) {
+            size_t at = i;
+            u32 cp = next_codepoint(sp.text, &i);
+            if (cp == u32(0)) {
+                panic(string("wrap_spans: undecodable text in span '") + sp.styleName + "'");
+            }
+            // A newline is a break, not a glyph: it has no width to measure.
+            if (cp != u32('\n')) { pen += text_advance(c, face, bold, cp); }
+            // Flat across the codepoint's continuation bytes, so a break can only land
+            // between codepoints.
+            for at..i : b { pre.push(pen); }
+        }
+        text += sp.text;
+        spanEnd.push(text.len());
+    }
+
+    WrapLine[] breaks = wrap_breaks_hung(text, pre, widthPx, hangs);
+    for breaks : l {
+        LaidLine line;
+        line.width = l.indent + pre[l.end] - pre[l.start];
+        size_t spanStart = 0;
+        i32 homeFace = -1;
+        for 0..spans.len() : k {
+            size_t lo = l.start > spanStart ? l.start : spanStart;
+            size_t hi = l.end < spanEnd[k] ? l.end : spanEnd[k];
+            if (homeFace < 0 && l.start < spanEnd[k]) { homeFace = faces[k]; }
+            if (lo < hi) {
+                LaidRun r;
+                r.text = substr(text, lo, hi - lo);
+                r.span = k;
+                r.face = faces[k];
+                r.bold = bolds[k];
+                r.x = l.indent + pre[lo] - pre[l.start];
+                r.width = pre[hi] - pre[lo];
+                line.runs.push(r);
+                i32 h = text_line_height(c, faces[k]);
+                if (h > line.height) { line.height = h; }
+            }
+            spanStart = spanEnd[k];
+        }
+        // A blank line at the very end sits past every span; it belongs to the last.
+        if (homeFace < 0) { homeFace = faces[faces.len() - 1]; }
+        if (line.runs.len() == 0) { line.height = text_line_height(c, homeFace); }
+        out.push(line);
+    }
+    return out;
+}
+
+// The defaults `WidgetTree()` has always set. Without a constructor, zero-init
+// gives a zero cell size, which would resolve every `ch` length to nothing.
+export function UiCore() -> UiCore {
+    UiCore result;
+    result.cellW = 1;
+    result.cellH = 1;
+    return result;
+}
+
+// --- the context stack -------------------------------------------------------
+//
+// Maintained by `widget_paint` as it DESCENDS -- push this node's contexts on
+// entry, pop them on exit -- which is O(1) per node rather than re-walking to the
+// root at each one. widget_paint is the right owner for the same reason it already
+// draws the card and the focus ring: those are the tree's business, not the
+// widget's, and so is which contexts a node sits inside.
+
+export function ctx_push(UiCore* c, string[] names) -> void {
+    for 0..names.len() : i { c.ctx.push(names[i]); }
+    _style_memo_clear(c);
+}
+
+// Pops exactly what the matching push added. The COUNT is the caller's to keep --
+// a node contributes however many contexts it declares, and popping by name would
+// get the wrong one when an ancestor declares the same context.
+export function ctx_pop(UiCore* c, size_t count) -> void {
+    for 0..count : i {
+        if (c.ctx.len() == 0) { break; }
+        c.ctx.pop();
+    }
+    _style_memo_clear(c);
+}
+
+// Discard every memoised answer. Called on any context change, because the whole
+// point of the memo is that it is only valid for ONE context set.
+function _style_memo_clear(UiCore* c) -> void {
+    c.memoName.clear();
+    c.memoVal.clear();
+}
+
+export function ctx_depth(UiCore* c) -> size_t { return c.ctx.len(); }
+
+// --- app-level contexts ------------------------------------------------------
+
+export function core_has_context(UiCore* c, string name) -> bool {
+    for 0..len(c.appCtx) : i {
+        if (c.appCtx[i] == name) { return true; }
+    }
+    return false;
+}
+
+// Turn an app-level context on or off. IDEMPOTENT in both directions, which is the
+// whole reason this is not `ctx_push`: an app sets a flag it owns, per frame or across
+// many, and has no matching descent to pop on.
+//
+// The memo is cleared on a real change only. It is keyed by the context set, so a
+// no-op set must not throw away a frame's worth of resolutions -- an agent harness
+// calling this every frame while a tool runs would otherwise re-cascade every style on
+// every frame for nothing.
+export function core_set_context(UiCore* c, string name, bool on) -> void {
+    bool had = core_has_context(c, name);
+    if (on == had) { return; }
+    if (on) {
+        c.appCtx.push(name);
+    } else {
+        string[] kept;
+        for 0..c.appCtx.len() : i {
+            if (c.appCtx[i] != name) { kept.push(c.appCtx[i]); }
+        }
+        c.appCtx = move(kept);
+    }
+    _style_memo_clear(c);
+}
+
+// The active set in PRECEDENCE order: most specific first, then `global`.
+//
+// The stack is root-first because that is the order a descent produces; the list a
+// resolver wants is the reverse, since ties go to whichever qualifier appears
+// EARLIEST and the nearest context is the one that should win. `global` comes last
+// so a style with nowhere more specific to live still applies -- the same shape
+// `contexts_for` produces for keybindings, which is what keeps style precedence and
+// keybinding precedence one concept rather than two.
+export function style_contexts(UiCore* c) -> string[] {
+    string[] out;
+    for 0..c.ctx.len() : i { out.push(c.ctx[c.ctx.len() - 1 - i]); }
+    // APP CONTEXTS AFTER THE NODE ANCESTRY, and the position is a precedence decision.
+    // Ties go to the qualifier appearing EARLIEST (`_earliest`), so a context a NODE
+    // declares beats a frame-wide one -- `input@focused` still wins inside a run, which
+    // is right: "this field is focused" is more specific than "something is running".
+    // Before `global` for the same reason it is: a frame-wide flag is still more
+    // specific than nowhere.
+    for 0..c.appCtx.len() : i { out.push(c.appCtx[i]); }
+    out.push(string("global"));
+    return out;
+}
+
+// Resolve a style name against the node currently being painted.
+//
+// MEMOISED for the current context set. A LINEAR SCAN rather than a map, and that
+// is the right shape: one node asks for a handful of names, so the scan is over
+// two or three entries and a hash would cost more than it saves -- while a map
+// keyed by `string` would also have to hash the name on every row.
+export function style_of(UiCore* c, string name) -> ResolvedStyle {
+    for 0..len(c.memoName) : i {
+        if (c.memoName[i] == name) { return c.memoVal[i]; }
+    }
+    ResolvedStyle out = style_resolve(&c.styles, name, style_contexts(c),
+                                      c.fontPx, c.cellW);
+    c.memoName.push(name);
+    c.memoVal.push(out);
+    return out;
+}
+
+// A resolved style's outline, in the shape `decor_outline` takes.
+//
+// An outline's colour and geometry both come from one style; this converts the
+// geometry half at the call site.
+//
+// ONE RADIUS AND ONE THICKNESS, from the top-left corner and the top edge. The
+// decor list models an outline as a single radius and a single thickness, while a
+// style can express four of each (CSS can say `border-radius: 4px 12px`). Nothing
+// asks for that yet, so rather than widen `Decor` for an unused case this reads
+// the first value -- and says so, because silently dropping three quarters of an
+// authored value is the kind of thing that has to be written down.
+//
+// `sides` is NOT a style property: which edges a stroke covers is structural (a
+// tab strip's underline, a pane's divider), decided by the widget drawing it, not
+// by the pack. It stays a parameter.
+export function outline_of(ResolvedStyle* s, u8 sides) -> OutlineStyle {
+    OutlineStyle o;
+    o.radius = s.cornerRadius.tl;
+    o.thickness = s.outlineWidth.top;
+    o.sides = sides;
+    o.offset = s.outlineOffset;
+    return o;
+}
+
+// Where the thumb sits along its bar, as fractions, for a scroll counted FROM THE TOP. One
+// function for painting and for grabbing, so the thumb a person grabs is the one drawn.
+export struct ScrollThumb {
+    double start;
+    double end;
+};
+
+export function scroll_thumb(int total, int visible, int fromTop) -> ScrollThumb {
+    ScrollThumb th;
+    double size = 1.0;
+    if (total > visible && total > 0) { size = double(visible) / double(total); }
+    int maxScroll = total - visible;
+    if (fromTop < 0) { fromTop = 0; }
+    if (fromTop > maxScroll) { fromTop = maxScroll; }
+    if (maxScroll > 0) { th.start = (double(fromTop) / double(maxScroll)) * (1.0 - size); }
+    th.end = th.start + size;
+    return th;
+}
+
+// A proportional scrollbar thumb, as a display-list item.
+//
+// It takes a DecorList and geometry and knows nothing about widgets, so the kit's
+// shared layer is its right home -- every scrolling widget wants it, not just
+// LogView, and none of them should have to reimplement the thumb arithmetic.
+//
+// There is no TRACK. The thumb is a shape with its own colour, so it needs no
+// contrasting track to be visible against.
+// `scroll` COUNTS BACK FROM THE FAR END -- 0 is the bottom of a log, and 0 is the
+// right-hand end of a horizontal track. That is a log's convention rather than a
+// natural one, and every other caller converts into it (`m - scroll`); the
+// alternative was two functions differing by one subtraction.
+export function paint_scrollbar(DecorList* decor, Rect bar, u32 color,
+                                int total, int visible, int scroll,
+                                i32 thickness, u8 axis) -> void {
+    if (visible <= 0) { return; }
+    // An empty log has no viewport to indicate, so no thumb.
+    if (total <= 0) { return; }
+
+    // Thumb size is the visible FRACTION, with no special case for "it all
+    // fits": that is just a fraction of 1, i.e. a full-height thumb, which is
+    // what every conventional scrollbar shows when the viewport covers the whole
+    // document. Drawing nothing there would read as a HOLE, and make the bar
+    // look broken until enough lines accumulated to overflow.
+    //
+    // In FRACTIONS, not rows. A thumb quantised to cells jumps a whole row at a
+    // time, so scrolling a long log by one line either moves the thumb a full
+    // row or -- far more often -- not at all, and the bar stops answering the
+    // question it exists to answer.
+    // scroll counts back from the newest, so scroll==0 is the BOTTOM.
+    int maxScroll = total - visible;
+    if (maxScroll < 0) { maxScroll = 0; }
+    ScrollThumb th = scroll_thumb(total, visible, maxScroll - scroll);
+    decor_scroll(decor, bar, color, float(th.start), float(th.end), thickness, axis);
+}
+
+// THE STRIP a scrollbar answers the pointer in: a band `width` wide along the far edge of
+// `r` -- the right edge for the vertical bar, the bottom for the horizontal one.
+export function scrollbar_strip(Rect r, i32 width, u8 axis) -> Rect {
+    if (axis == AXIS_VERTICAL) { return Rect(r.x + r.w - width, r.y, width, r.h); }
+    return Rect(r.x, r.y + r.h - width, r.w, width);
+}
+
+// A scrollbar being dragged: how far into the thumb it was taken, as a fraction of the thumb.
+export struct ScrollDrag {
+    bool active;
+    double grab;
+};
+
+function _along(Rect bar, i32 x, i32 y, u8 axis) -> double {
+    double len = axis == AXIS_VERTICAL ? double(bar.h) : double(bar.w);
+    if (len <= 0.0) { return 0.0; }
+    double at = axis == AXIS_VERTICAL ? double(y - bar.y) : double(x - bar.x);
+    return at / len;
+}
+
+// The scroll from the top that puts the held point of the thumb under the pointer.
+function _scroll_under(ScrollDrag* g, Rect bar, int total, int visible, i32 x, i32 y,
+                       u8 axis) -> int {
+    int maxScroll = total - visible;
+    if (maxScroll <= 0) { return 0; }
+    double size = double(visible) / double(total);
+    double start = _along(bar, x, y, axis) - g.grab * size;
+    double room = 1.0 - size;
+    if (room <= 0.0) { return 0; }
+    double frac = start / room;
+    if (frac < 0.0) { frac = 0.0; }
+    if (frac > 1.0) { frac = 1.0; }
+    return int(frac * double(maxScroll) + 0.5);
+}
+
+// A press: true when it landed on the bar of a view that overflows, and then `fromTop` is the
+// new scroll. On the thumb it is held where it was taken; on the bar beside it, the thumb's
+// middle jumps to the pointer. Either way the drag that follows moves it (`scroll_drag`).
+export function scroll_press(ScrollDrag* g, Rect bar, int total, int visible, int* fromTop,
+                             i32 x, i32 y, u8 axis) -> bool {
+    g.active = false;
+    if (total <= visible || bar.w <= 0 || bar.h <= 0) { return false; }
+    if (x < bar.x || y < bar.y || x >= bar.x + bar.w || y >= bar.y + bar.h) { return false; }
+    ScrollThumb th = scroll_thumb(total, visible, *fromTop);
+    double at = _along(bar, x, y, axis);
+    g.grab = 0.5;
+    if (at >= th.start && at < th.end && th.end > th.start) {
+        g.grab = (at - th.start) / (th.end - th.start);
+    }
+    g.active = true;
+    *fromTop = _scroll_under(g, bar, total, visible, x, y, axis);
+    return true;
+}
+
+// A move while the bar is held: true when `fromTop` was set.
+export function scroll_drag(ScrollDrag* g, Rect bar, int total, int visible, int* fromTop,
+                            i32 x, i32 y, u8 axis) -> bool {
+    if (!g.active) { return false; }
+    *fromTop = _scroll_under(g, bar, total, visible, x, y, axis);
+    return true;
+}
+
+// How close to the middle of a target a drop must land to mean "merge into it"
+// rather than "split beside it", as a fraction of the target's size on each
+// axis.
+export const double DROP_CENTRE = 0.2;
+
+// The spacing rhythm, in pixels. 2px is finer than this kit needs and 8px (Material's
+// grid) is coarser than an instrument wants; IBM Carbon's own scale is 2/4/8/12/16/24
+// and calls the fine end "detail-level".
+export const i32 BASE_UNIT = 4;
+
+// Round to the rhythm. Vertical measures land on a multiple of the base so baselines
+// agree across panes that were sized independently.
+export function snap_base(i32 v) -> i32 {
+    i32 half = BASE_UNIT / 2;
+    i32 n = (v + half) / BASE_UNIT;
+    if (n < 1) { n = 1; }
+    return n * BASE_UNIT;
+}
+
+// Line pitch as a MULTIPLE OF THE FONT SIZE, the one rule published type scales
+// agree on: leading falls as size rises, and 1.4 is where code sits
+// (Carbon's code-02 is 14/20 = 1.43; Inter's own page runs 1.0 display to 1.5 body).
+//
+// CHOSEN, NOT INHERITED. A face's declared line box is ascender - descender + lineGap,
+// and the gap is the designer's leading suggestion -- Input's specimen names relying on
+// it as the specific failing of source code editors. Measured across every candidate,
+// the declared box lands at 1.2-1.3x the size, so inheriting it sets code 10-15%
+// tighter than the target.
+export const double LINE_RATIO_CODE = 1.4;
+
+// Is this drop a MERGE (near the centre) rather than a split (near an edge)?
+//
+// Shared rather than duplicated in each container, because the two answers have
+// to be complementary: Tabs claims the centre and PaneStack claims what is left,
+// and if they disagreed about where the boundary is a drop in the seam would be
+// claimed twice or not at all.
+export function drop_is_merge(Rect r, i32 x, i32 y) -> bool {
+    if (r.w <= 0 || r.h <= 0) { return false; }
+    double fx = (double(x - r.x) / double(r.w)) - 0.5;
+    double fy = (double(y - r.y) / double(r.h)) - 0.5;
+    if (fx < 0.0) { fx = -fx; }
+    if (fy < 0.0) { fy = -fy; }
+    return fx < DROP_CENTRE && fy < DROP_CENTRE;
+}
+
+// Which axis an edge drop splits on, and whether the new child goes before the
+// target. The dominant offset from centre wins, so a drop near the left edge
+// splits horizontally and lands before, and one near the top splits vertically.
+export function drop_axis(Rect r, i32 x, i32 y, u8* axis, bool* before) -> void {
+    double fx = 0.0;
+    double fy = 0.0;
+    if (r.w > 0) { fx = (double(x - r.x) / double(r.w)) - 0.5; }
+    if (r.h > 0) { fy = (double(y - r.y) / double(r.h)) - 0.5; }
+    double ax = fx;
+    if (ax < 0.0) { ax = -ax; }
+    double ay = fy;
+    if (ay < 0.0) { ay = -ay; }
+    if (ax >= ay) {
+        *axis = AXIS_HORIZONTAL;
+        *before = fx < 0.0;
+    } else {
+        *axis = AXIS_VERTICAL;
+        *before = fy < 0.0;
+    }
+}
+
+// A box of `w` x `h` centred in `outer`, clamped so it always fits.
+//
+// The clamp is not decoration: a dialog larger than the screen must still be
+// drawable, or a small window turns one into an out-of-bounds paint. Pure
+// geometry with no widget knowledge, so it sits in the shared layer.
+export function centered_rect(Rect outer, i32 w, i32 h) -> Rect {
+    if (w > outer.w) { w = outer.w; }
+    if (h > outer.h) { h = outer.h; }
+    if (w < 1) { w = 1; }
+    if (h < 1) { h = 1; }
+    i32 x = outer.x + (outer.w - w) / 2;
+    i32 y = outer.y + (outer.h - h) / 2;
+    return Rect(x, y, w, h);
+}
+
+// A frame's worth of setup: the text-line watermark resets so the pool is reused
+// from the start, and the display list is emptied.
+export function core_begin_frame(UiCore* c) -> void {
+    c.textLineUsed = 0;
+    // Two generations of span layouts: last frame's become the fallback, and what was
+    // the fallback -- asked for in neither frame -- is dropped.
+    swap(&c.layoutPrev, &c.layoutNow);
+    clear(c.layoutNow);
+    // A NEW CELL SIZE IS NEW TYPE. The key names faces by id, and what a face measures
+    // can move without its id changing -- the cell service's widths ARE the cell size,
+    // and on a real surface a size change is a face reload.
+    if (c.cellW != c.layoutCellW || c.cellH != c.layoutCellH) {
+        text_layout_reset(c);
+        c.layoutCellW = c.cellW;
+        c.layoutCellH = c.cellH;
+    }
+    c.decor.items.clear();
+    // The style memo is cleared by every context change, which covers a paint --
+    // but the TABLE itself can be swapped between frames (an app loading a pack),
+    // and that is not a context change. A frame boundary is the one place both
+    // kinds of staleness are certainly gone.
+    //
+    // A THIRD KIND, from the box model being in the table, and it is the reason
+    // this clear is load-bearing rather than belt-and-braces. The memo key is the
+    // CONTEXT SET; `cellW`/`cellH` are not part of it, and a relative length
+    // resolves against them. So a memoised `0.5rem` is only valid while the cell
+    // size holds -- which it does, because the size changes BETWEEN frames
+    // (`font.bigger` runs in input handling) and never within one, and this clear
+    // sits on that boundary.
+    //
+    // Anything that changed cell metrics mid-frame would read a stale answer with
+    // no diagnostic. Do not add one; if it ever becomes necessary, the metrics
+    // have to join the memo key.
+    _style_memo_clear(c);
+}
+
+// A wrap width no line reaches: lays spans out breaking only at newlines.
+export const double TEXT_NO_WRAP = 1.0e30;
+
+// PAINT SPANS into `r`: wrapped to its width by `wrap_spans`, one DECOR_TEXT per
+// line that fits its height. Returns the height the WHOLE layout needs, shown or
+// not -- what a widget sizes itself by, from the same layout it draws.
+export function put_text(UiCore* c, Rect r, Span[] spans) -> i32 {
+    return put_text_in(c, r, r.y, spans, int(r.w), 0.0, COLOR_DEFAULT);
+}
+
+// The general form, for a widget that scrolls. The layout's top is at `top`, which may
+// be above `clip` -- a paragraph straddling the viewport's top edge -- and only the
+// lines wholly inside `clip` are emitted, each clipped to its left and right edges.
+//
+//   wrapPx   where lines break; TEXT_NO_WRAP for code, which does not wrap
+//   shiftPx  how far the text is scrolled left within `clip` -- code scrolled sideways
+//   lineBg   unless COLOR_DEFAULT, the background the CALLER has painted under the
+//            line (a bar, a band, a card): runs then paint none of their own, so a
+//            token class carrying one cannot punch a hole in it and a translucent
+//            one is not blended twice
+//
+// Returns the height the whole layout needs, shown or not.
+export function put_text_in(UiCore* c, Rect clip, i32 top, Span[] spans, double wrapPx,
+                            double shiftPx, u32 lineBg) -> i32 {
+    size_t[] none;
+    return put_text_in_hung(c, clip, top, spans, wrapPx, none, shiftPx, lineBg);
+}
+
+// The same with a hanging indent per hard line (`wrap_spans_hung`).
+export function put_text_in_hung(UiCore* c, Rect clip, i32 top, Span[] spans, double wrapPx,
+                                 size_t[] hangs, double shiftPx, u32 lineBg) -> i32 {
+    LaidLine[] lines = wrap_spans_hung(c, spans, wrapPx, hangs);
+    i32 y = top;
+    for lines : ln {
+        if (y >= clip.y && y + ln.height <= clip.y + clip.h) {
+            _emit_text_line(c, Rect(clip.x, y, clip.w, ln.height), ln, spans, shiftPx,
+                            lineBg);
+        }
+        y += ln.height;
+    }
+    return y - top;
+}
+
+// ONE LINE of spans at pixel (x, y), unwrapped, clipped to `maxW` px and to its own
+// line: the shape a widget that lays text out left to right in a row wants. Returns the
+// width drawn, which is what the next piece of the row advances by. `lineBg` as in
+// `put_text_in`.
+export function put_line(UiCore* c, i32 x, i32 y, i32 maxW, Span[] spans, u32 lineBg) -> i32 {
+    if (maxW <= 0 || spans.len() == 0) { return 0; }
+    LaidLine[] ls = wrap_spans(c, spans, TEXT_NO_WRAP);
+    if (ls.len() == 0) { return 0; }
+    put_text_in(c, Rect(x, y, maxW, ls[0].height), y, spans, TEXT_NO_WRAP, 0.0, lineBg);
+    i32 w = i32(ls[0].width + 0.5);
+    return w < maxW ? w : maxW;
+}
+
+// The one-span case: `text` in `styleName`.
+export function put_line_text(UiCore* c, i32 x, i32 y, i32 maxW, string text,
+                              string styleName, u32 lineBg) -> i32 {
+    Span[] one;
+    one.push(Span(text, styleName));
+    return put_line(c, x, y, maxW, one, lineBg);
+}
+
+// ONE ANSWER OF A `Choice`, drawn the way `approve` and `confirm` both draw it: the
+// armed one bracketed, in the SELECTION treatment under the `armed` context (whose
+// weight the pack gives -- `selection@armed`), the rest spaced to the same width in
+// `restStyle`. Each label's colour is also its runs' background, so the band is solid.
+// Returns the width drawn.
+export function put_choice_label(UiCore* c, i32 x, i32 y, i32 maxW, string text, bool armed,
+                                 string restStyle) -> i32 {
+    string styleName = armed ? string("selection") : restStyle;
+    string shown = armed ? string("[") + text + string("]") : string(" ") + text + string(" ");
+    size_t pushed = 0;
+    if (armed) {
+        string[] ctx;
+        ctx.push(string("armed"));
+        ctx_push(c, ctx);
+        pushed = 1;
+    }
+    // The label's background under it, then the label ON it, as every line-on-a-band is.
+    Span[] one;
+    one.push(Span(shown, styleName));
+    i32 w = i32(text_width(c, one) + 0.5);
+    if (w > maxW) { w = maxW; }
+    u32 bg = style_of(c, styleName).bg;
+    if (w > 0 && !color_is_default(bg)) {
+        decor_bg(&c.decor, Rect(x, y, w, text_metrics(c, styleName).lineH), bg);
+    }
+    put_line(c, x, y, maxW, one, bg);
+    if (pushed > 0) { ctx_pop(c, pushed); }
+    return w;
+}
+
+// The widest line of `spans` laid out unwrapped, in px: how far right code reaches.
+export function text_width(UiCore* c, Span[] spans) -> double {
+    double widest = 0.0;
+    LaidLine[] lines = wrap_spans(c, spans, TEXT_NO_WRAP);
+    for lines : ln { if (ln.width > widest) { widest = ln.width; } }
+    return widest;
+}
+
+// The height `spans` lay out to at `widthPx`, without painting: what a widget measures
+// by, from the same cached layout its paint will use.
+export function text_height(UiCore* c, Span[] spans, double widthPx) -> i32 {
+    size_t[] none;
+    return text_height_hung(c, spans, widthPx, none);
+}
+
+export function text_height_hung(UiCore* c, Span[] spans, double widthPx, size_t[] hangs) -> i32 {
+    i32 h = 0;
+    LaidLine[] lines = wrap_spans_hung(c, spans, widthPx, hangs);
+    for lines : ln { h += ln.height; }
+    return h;
+}
+
+// One laid-out line into the pool, its runs' paint resolved from the spans they name.
+// Layout carried no colour (it is cached without one); this is where colour joins.
+function _emit_text_line(UiCore* c, Rect box, LaidLine* ln, Span[] spans, double shiftPx,
+                         u32 lineBg) -> void {
+    i32 slot = c.textLineUsed;
+    if (size_t(slot) >= c.textLines.len()) {
+        TextLine fresh;
+        c.textLines.push(fresh);
+    }
+    TextLine* t = c.textLines.at(size_t(slot));
+    t.rect = box;
+    t.shift = shiftPx;
+    t.runs.clear();
+    for ln.runs : lr {
+        ResolvedStyle st = style_of(c, spans[lr.span].styleName);
+        PaintRun p;
+        p.text = lr.text;
+        p.x = lr.x;
+        p.width = lr.width;
+        p.face = lr.face;
+        p.bold = lr.bold;
+        // From the style at PAINT, not the cached layout: a slant moves no glyph, so it is not
+        // part of the layout's key and a layout cached upright serves an italic run as well.
+        p.italic = st.italic;
+        p.fg = st.fg;
+        // ON A PAINTED BACKGROUND a run paints none of its own: the caller drew the
+        // line's background already, and painting it again per run would blend a
+        // translucent one twice -- a diff band darker behind the text than beside it.
+        p.bg = color_is_default(lineBg) ? st.bg : COLOR_DEFAULT;
+        p.dim = st.dim;
+        p.reverse = st.reverse;
+        p.underline = st.underline;
+        t.runs.push(p);
+    }
+    c.textLineUsed = int(slot) + 1;
+    decor_text(&c.decor, box, slot);
+}

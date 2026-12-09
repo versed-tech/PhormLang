@@ -1,0 +1,21 @@
+// matmul `interchange` over Array<double> instead of double* -- bench tool input.
+// The same map loop as
+// matmul.interchange, reached through a container. Whether the vectorizer can prove the
+// three arrays distinct (they are distinct allocations) or must check at run time is
+// what this row measures; the C++ twin takes std::vector<double>&, which carries no
+// such fact either. Imports the array module, unlike the other kernels, because the
+// container is the point.
+import array;
+
+export function matmul_arr(double[]* A, double[]* B, double[]* C, size_t n) -> i64 {
+    for 0..n * n : z { (*C)[z] = 0.0; }
+    for 0..n : i {
+        size_t row = i * n;
+        for 0..n : k {
+            double a = (*A)[row + k];
+            size_t brow = k * n;
+            for 0..n : j { (*C)[row + j] = (*C)[row + j] + a * (*B)[brow + j]; }
+        }
+    }
+    return i64((*C)[0]) + i64((*C)[n * n - 1]);
+}

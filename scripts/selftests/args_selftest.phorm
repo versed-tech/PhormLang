@@ -1,0 +1,315 @@
+// args -- command-line parsing.
+//
+// Covers the parser's actual behaviour, read out of `_parse_impl` rather than
+// assumed: the two option syntaxes, short bundling, the `--` terminator, type
+// validation, choices, required, defaults, negation, repeats, and the
+// strict-versus-passthrough split.
+//
+// Values are string_views INTO argv, so every `argv` here outlives the
+// `ArgResult` that borrows from it.
+import array;
+import string;
+import args;
+import testkit;
+
+// A parse that is expected to succeed. Returns the result and counts a failure
+// if it did not, so a broken parse reports once instead of cascading.
+function must_parse(string_view[] argv, ArgSpec[] specs, string label, int* fails) -> ArgResult {
+    ArgsResult<ArgResult> pr = parse_args(argv, specs);
+    if (pr.tag == ArgsResult<ArgResult>::error) {
+        print(`[FAIL] {label}: parse failed: {pr.error}`);
+        fails += 1;
+        ArgResult empty;
+        return empty;
+    }
+    return pr.ok;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- the two long-option syntaxes ---------------------------------------
+    {
+        ArgSpec[] specs;
+        push(specs, str_opt("name", 'n', "a name"));
+        push(specs, int_opt("count", 'c', "a count"));
+
+        string_view[] argv;
+        push(argv, "--name"); push(argv, "ada");
+        push(argv, "--count=42");
+        ArgResult r = must_parse(argv, specs, "two syntaxes", &fails);
+
+        // `--name value` and `--name=value` have to agree; they are separate
+        // branches in the parser and only one of them is usually exercised.
+        fails += eq_s("separate value", to_string(get_str_or(&r, "name", "")), "ada");
+        fails += eq_i("equals value", get_int_or(&r, "count", 0), 42);
+    }
+
+    // --- short options, including bundling and attached values ---------------
+    {
+        ArgSpec[] specs;
+        push(specs, flag("verbose", 'v', "loud"));
+        push(specs, flag("quiet", 'q', "silent"));
+        push(specs, str_opt("out", 'o', "a path"));
+
+        string_view[] argv;
+        push(argv, "-vq");          // bundled flags
+        push(argv, "-ofile.txt");   // value attached to the letter
+        ArgResult r = must_parse(argv, specs, "short opts", &fails);
+
+        fails += ok("bundled -v set", get_flag(&r, "verbose"));
+        fails += ok("bundled -q set", get_flag(&r, "quiet"));
+        fails += eq_s("attached short value", to_string(get_str_or(&r, "out", "")), "file.txt");
+    }
+    {
+        // The other short-value form: the value is the NEXT argv entry.
+        ArgSpec[] specs;
+        push(specs, int_opt("count", 'c', "a count"));
+        string_view[] argv;
+        push(argv, "-c"); push(argv, "7");
+        ArgResult r = must_parse(argv, specs, "detached short value", &fails);
+        fails += eq_i("detached short value", get_int_or(&r, "count", 0), 7);
+    }
+
+    // --- positionals and the -- terminator ----------------------------------
+    {
+        ArgSpec[] specs;
+        push(specs, flag("verbose", 'v', "loud"));
+
+        string_view[] argv;
+        push(argv, "one");
+        push(argv, "-v");
+        push(argv, "--");
+        push(argv, "-v");        // after --, this is a POSITIONAL, not the flag
+        push(argv, "two");
+        ArgResult r = must_parse(argv, specs, "terminator", &fails);
+
+        fails += ok("flag before -- is a flag", get_flag(&r, "verbose"));
+        fails += eq_i("three positionals", int(len(r.positional)), 3);
+        // The point of the terminator: an option-looking token survives as text.
+        fails += eq_s("-- protects an option-shaped word",
+                      to_string(r.positional[1]), "-v");
+    }
+
+    // --- type validation is a parse ERROR, not a silent zero -----------------
+    {
+        ArgSpec[] specs;
+        push(specs, int_opt("count", 'c', "a count"));
+        string_view[] argv;
+        push(argv, "--count"); push(argv, "abc");
+        ArgsResult<ArgResult> pr = parse_args(argv, specs);
+        fails += ok("a non-integer is rejected", pr.tag == ArgsResult<ArgResult>::error);
+    }
+    {
+        ArgSpec[] specs;
+        push(specs, float_opt("scale", 's', "a scale"));
+        string_view[] argv;
+        push(argv, "--scale"); push(argv, "2.5");
+        ArgResult r = must_parse(argv, specs, "float ok", &fails);
+        double got = get_float_or(&r, "scale", 0.0);
+        fails += ok("a float parses", got > 2.4 && got < 2.6);
+    }
+    {
+        // A value option at the very end with nothing after it.
+        ArgSpec[] specs;
+        push(specs, str_opt("name", 'n', "a name"));
+        string_view[] argv;
+        push(argv, "--name");
+        ArgsResult<ArgResult> pr = parse_args(argv, specs);
+        fails += ok("a dangling value option is rejected",
+                    pr.tag == ArgsResult<ArgResult>::error);
+    }
+
+    // --- required, defaults, choices ----------------------------------------
+    {
+        ArgSpec[] specs;
+        push(specs, required(str_opt("name", 'n', "a name")));
+        string_view[] argv;
+        ArgsResult<ArgResult> pr = parse_args(argv, specs);
+        fails += ok("a missing required option is rejected",
+                    pr.tag == ArgsResult<ArgResult>::error);
+    }
+    {
+        // --help works on its own: it used to be refused for the missing required option, so a
+        // program never got to print its help.
+        ArgSpec[] specs;
+        push(specs, required(str_opt("name", 'n', "a name")));
+        push(specs, flag("help", 'h', "this message"));
+        string_view[] argv;
+        push(argv, "--help");
+        ArgsResult<ArgResult> pr = parse_args_strict(argv, specs);
+        fails += ok("--help passes a missing required option",
+                    pr.tag == ArgsResult<ArgResult>::ok && get_flag(&pr.ok, "help"));
+    }
+    {
+        ArgSpec[] specs;
+        push(specs, with_default(str_opt("mode", 'm', "a mode"), "fast"));
+        string_view[] argv;
+        ArgResult r = must_parse(argv, specs, "default", &fails);
+        // A default is applied BEFORE parsing, so it is present with no argv.
+        fails += eq_s("a default applies", to_string(get_str_or(&r, "mode", "")), "fast");
+    }
+    {
+        string_view[] allowed;
+        push(allowed, "red"); push(allowed, "blue");
+        ArgSpec[] specs;
+        push(specs, with_choices(str_opt("colour", 'k', "a colour"), allowed));
+
+        string_view[] good;
+        push(good, "--colour"); push(good, "red");
+        ArgResult r = must_parse(good, specs, "choice ok", &fails);
+        fails += eq_s("an allowed choice passes", to_string(get_str_or(&r, "colour", "")), "red");
+
+        string_view[] bad;
+        push(bad, "--colour"); push(bad, "green");
+        ArgsResult<ArgResult> pr = parse_args(bad, specs);
+        fails += ok("a disallowed choice is rejected",
+                    pr.tag == ArgsResult<ArgResult>::error);
+    }
+
+    // --- negation and repeats -----------------------------------------------
+    {
+        ArgSpec[] specs;
+        push(specs, negatable(flag("colour", 'k', "use colour")));
+        string_view[] argv;
+        push(argv, "--no-colour");
+        ArgResult r = must_parse(argv, specs, "negation", &fails);
+        // --no-X sets the flag to the string "false", which get_flag reads.
+        fails += ok("--no-X clears the flag", !get_flag(&r, "colour"));
+    }
+    {
+        ArgSpec[] specs;
+        push(specs, negatable(str_opt("name", 'n', "a name")));
+        string_view[] argv;
+        push(argv, "--no-name");
+        ArgsResult<ArgResult> pr = parse_args(argv, specs);
+        // Only flags can be negated -- negating a value option is a mistake
+        // worth naming rather than quietly storing "false" in a string field.
+        fails += ok("only a flag can be negated",
+                    pr.tag == ArgsResult<ArgResult>::error);
+    }
+    {
+        ArgSpec[] specs;
+        push(specs, repeatable(str_opt("inc", 'I', "an include")));
+        string_view[] argv;
+        push(argv, "--inc"); push(argv, "a");
+        push(argv, "--inc"); push(argv, "b");
+        ArgResult r = must_parse(argv, specs, "repeat", &fails);
+
+        string_view[] all = get_all(&r, "inc");
+        fails += eq_i("a repeatable option keeps every value", int(len(all)), 2);
+        fails += eq_s("first repeat", to_string(all[0]), "a");
+        fails += eq_s("last repeat", to_string(all[1]), "b");
+        // The single-value accessor still answers, with the LAST one.
+        fails += eq_s("and the scalar view is the last",
+                      to_string(get_str_or(&r, "inc", "")), "b");
+    }
+
+    // --- strict vs passthrough ----------------------------------------------
+    //
+    // The same argv, the same specs, two functions, two behaviours. That is the
+    // whole reason both exist, and it is the pair most likely to be wired up
+    // the wrong way round by a caller.
+    {
+        ArgSpec[] specs;
+        push(specs, flag("verbose", 'v', "loud"));
+
+        string_view[] argv;
+        push(argv, "--unknown");
+        push(argv, "-v");
+
+        ArgsResult<ArgResult> strict = parse_args_strict(argv, specs);
+        fails += ok("strict rejects an unknown option",
+                    strict.tag == ArgsResult<ArgResult>::error);
+
+        ArgResult r = must_parse(argv, specs, "passthrough", &fails);
+        fails += eq_i("passthrough keeps it", int(len(r.remaining)), 1);
+        fails += eq_s("verbatim", to_string(r.remaining[0]), "--unknown");
+        fails += ok("and still parses what it knows", get_flag(&r, "verbose"));
+    }
+
+    // --- strict is options only; a loose word is an error unless asked for ----
+    //
+    // `--seeds 1,2,3` split at its commas by cmd arrives as `--seeds 1 2 3`: a strict parse
+    // that kept `2` and `3` as positionals no tool read dropped two seeds without a word.
+    {
+        ArgSpec[] specs;
+        push(specs, str_opt("seeds", 's', "seeds"));
+        string_view[] argv;
+        push(argv, "--seeds"); push(argv, "1"); push(argv, "2"); push(argv, "3");
+        ArgsResult<ArgResult> strict = parse_args_strict(argv, specs);
+        fails += ok("strict rejects a loose word",
+                    strict.tag == ArgsResult<ArgResult>::error && contains(strict.error, "'2'"));
+        string_view[] after;
+        push(after, "--"); push(after, "x");
+        fails += ok("strict rejects a word after -- too",
+                    parse_args_strict(after, specs).tag == ArgsResult<ArgResult>::error);
+        ArgsResult<ArgResult> kept = parse_args_strict_with_positional(argv, specs);
+        fails += ok("strict_with_positional keeps them",
+                    kept.tag == ArgsResult<ArgResult>::ok && len(kept.ok.positional) == 2 &&
+                    get_str_or(&kept.ok, "seeds", "") == "1");
+        string_view[] unknown;
+        push(unknown, "--nope");
+        fails += ok("and still rejects an unknown option",
+                    parse_args_strict_with_positional(unknown, specs).tag == ArgsResult<ArgResult>::error);
+    }
+
+    // --- the `??` accessors --------------------------------------------------
+    //
+    // `get_*_or` are the sweep's rewrite (`get_int(r, name) ?? def`). Present
+    // and absent both matter: the operator has to pass the payload through, not
+    // just supply the fallback.
+    {
+        ArgSpec[] specs;
+        push(specs, int_opt("count", 'c', "a count"));
+        push(specs, float_opt("scale", 's', "a scale"));
+        push(specs, str_opt("name", 'n', "a name"));
+
+        string_view[] argv;
+        push(argv, "--count"); push(argv, "42");
+        push(argv, "--scale"); push(argv, "2.5");
+        push(argv, "--name");  push(argv, "ada");
+        ArgResult r = must_parse(argv, specs, "or-accessors", &fails);
+
+        fails += eq_i("present int unwraps", get_int_or(&r, "count", 7), 42);
+        fails += eq_i("absent int falls back", get_int_or(&r, "nope", 7), 7);
+        double s = get_float_or(&r, "scale", 1.5);
+        fails += ok("present float unwraps", s > 2.4 && s < 2.6);
+        double sm = get_float_or(&r, "nope", 1.5);
+        fails += ok("absent float falls back", sm > 1.4 && sm < 1.6);
+        fails += eq_s("present str unwraps", to_string(get_str_or(&r, "name", "x")), "ada");
+        fails += eq_s("absent str falls back", to_string(get_str_or(&r, "nope", "x")), "x");
+
+        // A flag that was never given reads false rather than being an error.
+        fails += ok("an unset flag is false", !get_flag(&r, "nope"));
+    }
+
+    // --- help text -----------------------------------------------------------
+    {
+        ArgSpec[] specs;
+        push(specs, flag("verbose", 'v', "be loud"));
+        push(specs, int_opt("count", 'c', "how many"));
+
+        string usage = format_usage("prog", specs);
+        fails += ok("usage names the program", contains(usage, string("prog")));
+
+        string help = format_help("prog", specs);
+        fails += ok("help lists the long name", contains(help, string("--verbose")));
+        fails += ok("help lists the short name", contains(help, string("-c")));
+        fails += ok("help carries the description", contains(help, string("how many")));
+        // int_opt sets metavar "N", so a value option shows it and a flag does not.
+        fails += ok("a value option shows its metavar", contains(help, string("N")));
+    }
+
+    // --- positional integers -------------------------------------------------
+    {
+        char*<4> argv = ["prog", "42", "-7", " 9 "];
+        fails += ok("a positional int is read", arg_int_or(4, begin(argv), 1, 5) == 42);
+        fails += ok("a negative positional int is read", arg_int_or(4, begin(argv), 2, 5) == -7);
+        fails += ok("a missing positional int is the default", arg_int_or(4, begin(argv), 4, 5) == 5);
+        fails += ok("only argc counts, not the buffer", arg_int_or(2, begin(argv), 2, 5) == 5);
+    }
+
+    // No result line here: testkit's #on_exit prints it.
+    return fails;
+}

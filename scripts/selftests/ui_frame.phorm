@@ -1,0 +1,154 @@
+// ui_frame -- a painted frame read back onto a lattice, for the headless UI tests.
+//
+// TEST-ONLY. The kit has no cell grid: a widget emits a display list of chrome and
+// laid-out lines of text, and a surface draws it. A test asking "what did this paint"
+// reads the list back here, one codepoint per cell -- exact under the cell text
+// service (every advance is `cellW`, every line `cellH`), which is what a headless
+// harness installs. Nothing in the kit or an app imports this; a readback in the kit
+// would be a second, unrendered painting path for someone to start drawing through.
+//
+// The attributes are the ones a `PaintRun` carries, as bools: the style decided them
+// and the run holds them, so there is no bitmask to translate through.
+import std;
+import ui;
+import ui_core;
+
+export struct FrameCell {
+    u32 ch;       // the codepoint; 0 means nothing was painted, read back as a space
+    u32 fg;
+    u32 bg;
+    bool bold;
+    bool dim;
+    bool reverse;
+    bool underline;
+};
+
+export struct Frame {
+    i32 cols;
+    i32 rows;
+    FrameCell[] cells;    // row-major, cols*rows entries
+};
+
+export function Frame(i32 cols, i32 rows) -> Frame {
+    Frame result;
+    result.cols = cols;
+    result.rows = rows;
+    FrameCell blank;
+    for 0..size_t(cols) * size_t(rows) : i { result.cells.push(blank); }
+    return result;
+}
+
+function _in(Frame* f, i32 col, i32 row) -> bool {
+    return col >= 0 && row >= 0 && col < f.cols && row < f.rows;
+}
+
+// Outside the frame reads as blank: a test probing past an edge asks "was anything
+// painted there", and nothing was.
+export function cell_at(Frame* f, i32 col, i32 row) -> FrameCell {
+    if (!_in(f, col, row)) { FrameCell blank; return blank; }
+    return f.cells[size_t(row) * size_t(f.cols) + col];
+}
+
+function _put(Frame* f, i32 col, i32 row, FrameCell c) -> void {
+    if (!_in(f, col, row)) { return; }
+    f.cells[size_t(row) * size_t(f.cols) + col] = c;
+}
+
+// One row's text, blanks as spaces, attributes and colours ignored. Re-encoded as
+// UTF-8 rather than truncated to a byte, so comparing against a literal gets back what
+// was painted.
+export function row_text(Frame* f, i32 row) -> string {
+    string s;
+    for (i32 col = 0; col < f.cols; ++col) {
+        u32 ch = cell_at(f, col, row).ch;
+        if (ch == u32(0)) { ch = ' '; }
+        append_codepoint(&s, ch);
+    }
+    return s;
+}
+
+// The first of the frame's first `rows` rows containing `needle`, or -1.
+//
+// FINDING the row rather than hard-coding it is what keeps a check about content
+// from failing for a reason about layout: a block's leading blank row is part of its
+// measured height, and a test that assumed row 3 would break on a padding change it
+// was never about.
+export function row_of(Frame* buf, i32 rows, string needle) -> int {
+    for 0..rows : r {
+        if (find(row_text(buf, r), needle) != NPOS) { return r; }
+    }
+    return -1;
+}
+
+// Read this frame's display list back into `out`, in emission order -- which is the
+// z-order, so text painted after a background sits on it.
+//
+// A FRAME, NOT AN OVERLAY: `out` is cleared first. A text line writes only its text,
+// so reusing a frame across paints would otherwise leave the last one showing through
+// wherever this one has none.
+//
+//   DECOR_FILL / DECOR_BG   blank cells of its colour, after its inset -- a lattice
+//                           cannot draw a radius
+//   DECOR_TEXT              one codepoint per cell from each run's pen position; a
+//                           glyph that would cross the line box is dropped, as the
+//                           surface drops it
+//
+// Outlines, shadows, lines and scrollbars have no cell form; tests ask the display
+// list about those directly.
+export function composite(UiCore* c, Frame* out) -> void {
+    FrameCell blank;
+    for 0..out.cells.len() : i { out.cells[i] = blank; }
+    i32 cw = c.cellW < 1 ? i32(1) : c.cellW;
+    i32 ch = c.cellH < 1 ? i32(1) : c.cellH;
+    for c.decor.items : d {
+        if (d.kind == DECOR_TEXT) {
+            size_t li = d.line;
+            if (li < c.textLines.len()) { _composite_line(out, c.textLines.at(li), cw, ch); }
+            continue;
+        }
+        if (d.kind == DECOR_FILL || d.kind == DECOR_BG) {
+            i32 x = (d.rect.x + d.inset) / cw;
+            i32 y = (d.rect.y + d.inset) / ch;
+            i32 w = (d.rect.w - d.inset * 2) / cw;
+            i32 h = (d.rect.h - d.inset * 2) / ch;
+            FrameCell band;
+            band.ch = ' ';
+            band.bg = d.color;
+            for (i32 row = y; row < y + h; ++row) {
+                for (i32 col = x; col < x + w; ++col) { _put(out, col, row, band); }
+            }
+        }
+    }
+}
+
+function _composite_line(Frame* out, TextLine* t, i32 cw, i32 ch) -> void {
+    i32 row = t.rect.y / ch;
+    i32 left = t.rect.x;
+    i32 right = t.rect.x + t.rect.w;
+    for t.runs : r {
+        // Rounded to NEAREST on both sides of zero: a scrolled line's pen starts left of
+        // the box, and `i32(v + 0.5)` truncates a negative toward zero, one cell short.
+        double v = r.x - t.shift;
+        i32 x = t.rect.x + (v >= 0.0 ? i32(v + 0.5) : -i32(-v + 0.5));
+        size_t i = 0;
+        while (i < r.text.len()) {
+            u32 cp = next_codepoint(r.text, &i);
+            if (cp == u32(0)) { break; }
+            if (x + cw > right) { break; }
+            if (x >= left) {
+                FrameCell cell;
+                cell.ch = cp;
+                cell.fg = r.fg;
+                // A run with no background of its own is drawn ON whatever is under
+                // it -- a band, a card -- so the cell keeps that background.
+                cell.bg = color_is_default(r.bg) ? cell_at(out, x / cw, row).bg : r.bg;
+                cell.bold = r.bold;
+                cell.dim = r.dim;
+                cell.reverse = r.reverse;
+                cell.underline = r.underline;
+                _put(out, x / cw, row, cell);
+            }
+            x += cw;
+        }
+    }
+}

@@ -1,0 +1,27 @@
+// An actor must be preempted inside a loop it reaches through a served specialization that has no
+// loop of its own (umap.set reaching _um_rehash's). A charging build gave a served specialization a
+// charging version only if it charged itself, so the call stayed plain and the loop below it ran
+// uncharged: process.build_env_block$actor called umap.set plain.
+import string;
+import testkit;
+import gspin_user_mod;
+
+int g_pre = -1;
+int g_sum = -1;
+
+actor spec_chain_worker(int n) {
+    int before = actor_preemption_count(self());
+    g_sum = gu_run(n);
+    g_pre = actor_preemption_count(self()) - before;
+}
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    actor<spec_chain_worker>* a = spawn(spec_chain_worker, 20000000);
+    while (alive(a)) { }
+    fails += ok(`an actor is preempted in a loop below a served specialization with none ({g_pre} preemptions)`,
+                g_pre > 0);
+    fails += eq_i("the loop's sum", g_sum, 70000000);
+    return fails;
+}

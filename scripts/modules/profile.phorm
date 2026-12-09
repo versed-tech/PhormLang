@@ -1,0 +1,1078 @@
+// profile.phorm -- user-side profiling module. ProfileZone (RAII) and
+// the self/inclusive time computation the C++ profiler does in
+// execution_stats.cpp.
+//
+// Usage:
+//
+//   import profile;
+//
+//   function main() -> int {
+//       {
+//           ProfileZone z = "hot_path";
+//           hot_path();
+//       }
+//       profile_report();
+//       return 0;
+//   }
+
+import string;
+import array;
+import io;
+import umap;    // for the counter registry
+import macro;   // for the @profile decorator
+import thread;  // SpinLock, SpinGuard: the zone-name tables' lock
+
+// One completed zone -- the "row" the collector aggregates over.
+// `parent` is the immediate-caller zone name (empty for top-
+// level zones); pairs with `name` to form the
+// (name, immediate_parent) aggregation key, which matches the
+// caller->callee edges the C++ profiler tracks in
+// execution_stats.cpp.
+export struct ZoneStat {
+    i64    name_id;     // interned zone-name id; resolve via _zone_name (shared global table)
+    i64    parent_id;   // interned immediate-parent id; -1 for a top-level zone
+    double start_us;   // microseconds since the trace base (lazily set on first zone)
+    double self_us;
+    double incl_us;
+    i64    tid;         // `__actor_self()` at zone exit; 0 for main-thread / non-actor code
+}
+
+// Aggregated row: one entry per unique (name, immediate_parent)
+// pair, with summed counts and times across every ZoneStat the
+// collector received with that pair. The collector lazily builds
+// this at QueryReport time from `all_stats`; the tree walker
+// reads it.
+//
+// Conflation note: `(name, immediate_parent)` collapses
+// occurrences across different grandparents. `foo` called from
+// `bar` via `main.bar.foo` and `worker.bar.foo` lands in one
+// entry. A `(name, full_parent_path)` key would trade
+// producer-side string-append cost for distinct entries.
+struct ZoneAccum {
+    string name;
+    string parent;
+    i64    name_id;      // aggregation key (with parent_id); the name strings are
+    i64    parent_id;    // resolved once, when a new (name_id,parent_id) node is added
+    i64    count;
+    double self_us_sum;
+    double incl_us_sum;
+}
+
+// Per-call frame on the zone stack. Pushed in the ctor, popped
+// in the destructor; the self-time math is the same shape the
+// C++ profiler uses (execution_stats.cpp:54-73): each frame
+// records its own start and accumulates direct children's
+// inclusive into `child_us`, so self = inclusive - child_us
+// computed at exit handles recursion without a special case.
+export struct ProfileFrame {
+    i64    name_id;      // interned zone-name id (index into g_zone_names)
+    u64    start_ticks;
+    double start_us;     // microseconds since the trace base, stamped at ctor time
+    double child_us;
+}
+
+// --- Zone-name interning. Production profilers never copy the name string per
+// zone entry: Tracy passes a stable SourceLocationData* pointer, Perfetto emits
+// each string once and refers to it by an interned integer id. Here each
+// distinct name is stored ONCE in g_zone_names and referred to by its index
+// (name_id). Interning is a content lookup -- a small linear scan (zone-name
+// cardinality is tiny) with a plain string / char* compare, so there are no
+// string_view keys to dangle and ZERO allocation after each name's first sight.
+string[] g_zone_names;
+// Content interning keyed by string_view. A char* zone-name literal has STATIC
+// storage that lives the whole program, so a string_view over it is a stable
+// umap key: the warm lookup is a single content hash + probe with no string copy
+// and ZERO allocation. (Two sites with identical text share one id -> one report
+// row, which is what we want.) The owning `string(name)` copy is materialized
+// once per name for the report only.
+umap<string_view, i64> g_zone_ids;
+// The two tables are the whole process's, and actors on different workers intern into them at
+// once: every read and write of either is under this lock. Unguarded, a push reallocating the
+// names while another actor read or pushed lost actors to access violations (uge's poker
+// server, zoned; profile_selftest's concurrent names). Held for a map probe or a short scan.
+SpinLock g_zone_lock;
+
+function _intern_cstr(char* name) -> i64 {
+    string_view sv = name;   // views the literal's static storage
+    SpinGuard held = &g_zone_lock;
+    i64 id = 0;
+    if (try_get(g_zone_ids, sv, &id)) { return id; }
+    id = i64(len(g_zone_names));
+    push(&g_zone_names, string(name));     // owning copy for the report (once/name)
+    set(g_zone_ids, sv, id);               // key = the stable literal view
+    return id;
+}
+// string overload path (cold callers that build a name): content match by linear
+// scan. Allocates a little (array-element copy per compare) but these callers are
+// cold (benchmarks / smoke tests), and they already paid to build the string.
+function _intern_str(string name) -> i64 {
+    SpinGuard held = &g_zone_lock;
+    for 0..len(g_zone_names) : k {
+        if (g_zone_names[k] == name) { return i64(k); }
+    }
+    i64 id = i64(len(g_zone_names));
+    push(&g_zone_names, name);
+    return id;
+}
+function _zone_name(i64 id) -> string {
+    SpinGuard held = &g_zone_lock;
+    if (id < i64(0) || id >= i64(len(g_zone_names))) { return ""; }
+    return g_zone_names[id];
+}
+
+
+// One online-aggregated row per unique (name_id, immediate_parent_id) pair. The
+// LOCAL path folds each finished zone into this in the destructor instead of
+// storing a ZoneStat per entry (which kept one record per event, each carrying
+// two heap strings). Memory is O(#sites), not O(#events); no per-event alloc.
+export struct AccumRow {
+    i64    name_id;
+    i64    parent_id;    // -1 for a top-level zone
+    i64    count;
+    double self_us_sum;
+    double incl_us_sum;
+    double self_us_min;  // fastest self_us seen for this (name,parent) -- the min-within-
+                         // process the bench harness reports (kills one-sided scheduling noise)
+    double first_start_us;
+}
+
+// Producer state bundled into a struct so per-actor instances
+// can be allocated on the slot the runtime gave us
+// (`_actor_profile_get/set`). `batch` is the per-producer ring
+// buffer: finished ZoneStats accumulate here until it hits
+// `flush_at`, at which point `_drain_batch` moves them out --
+// into the producer's own `stats` array, or via
+// `send(g_collector, ...)` to the collector actor that aggregates
+// across producers. Either way the dtor's hot-path cost stays
+// constant: one local array append, plus an amortised drain
+// every `flush_at` zones.
+export struct ProfileProducer {
+    ZoneStat[]        stats;       // accumulated finished zones (collector/streaming drain target)
+    ProfileFrame[]    stack;       // active zones (push on ctor, pop on dtor)
+    umap<string, i64> counters;
+    ZoneStat[]        batch;       // pending zones not yet drained (collector/streaming only)
+    AccumRow[]        accum;       // LOCAL-mode online aggregate: (name_id,parent_id) -> sums
+    size_t            flush_at;    // drain threshold (0 == use default)
+}
+
+// Default batch capacity. Small enough to limit memory under a
+// runaway producer, large enough to amortise the eventual
+// `send(g_collector, ...)` per-message cost.
+const size_t DEFAULT_FLUSH_AT = 64;
+
+// Trace base: the timer_start() value sampled the first time
+// any producer needs to stamp a zone. Every ZoneStat carries
+// `start_us` = microseconds since this base, computed at zone
+// exit as `timer_elapsed_us(_trace_base()) - incl_us`. The base
+// is module-global -- one for the whole program -- so events
+// from different actors share a single time axis (cross-thread
+// skew is below the microsecond resolution we report at).
+u64  g_trace_base = u64(0);
+bool g_trace_base_set = false;
+
+function _trace_base() -> u64 {
+    if (!g_trace_base_set) {
+        g_trace_base = timer_start();
+        g_trace_base_set = true;
+    }
+    return g_trace_base;
+}
+
+// The "no current actor" producer. Used by main and any other
+// non-actor code path. Outside actor contexts the runtime's
+// `_actor_profile_set` is a no-op, so this is the only producer
+// such code paths can find.
+ProfileProducer g_producer;
+
+// Lazily allocates and registers a ProfileProducer in the
+// current actor's slot, then returns its address. Pre-actor /
+// non-actor code paths bypass the slot entirely and use the
+// process-global `g_producer`.
+//
+// Each actor's producer is a fresh heap allocation memset to 0;
+// the empty-state of ZoneStat[] / ProfileFrame[] / umap is
+// "all-zeros" so this is sound. Lifetime: reclaimed at actor
+// death by the monitor installed below -- an actor's producer is
+// heap memory owned by nothing on the Phorm side, so the death
+// notification is the only hook that can free it.
+function _producer() -> ProfileProducer* {
+    if (__actor_self() == i64(0)) {
+        // Non-actor context. The runtime's `_actor_profile_set`
+        // would be a no-op here anyway; route to the global.
+        return &g_producer;
+    }
+    u8* slot = _actor_profile_get();
+    if (slot ==@ null) {
+        u8* raw = alloc(sizeof<ProfileProducer>());
+        memset(raw, 0, sizeof<ProfileProducer>());
+        _actor_profile_set(raw);
+        slot =@ raw;
+
+        // Auto-flush on actor death. Installed UNCONDITIONALLY,
+        // and the closure reads `g_collector` when the actor
+        // dies rather than capturing it here: whether a
+        // collector exists is a property of that later moment,
+        // not of the moment this producer happened to be
+        // allocated. Deciding at allocation time would give an
+        // actor whose first ProfileZone fired before
+        // `profile_init()` no monitor at all, and its producer --
+        // the struct AND the five owning fields inside it --
+        // would never be reclaimed.
+        //
+        // With a collector: hand it `FinalFlush(producer_raw)`,
+        // which drains the leftover batch into the aggregate
+        // before releasing the producer, so the zones survive.
+        // Without one (local mode, or after `profile_shutdown`):
+        // free it here. A dead actor's local `stats` has no
+        // reader -- `profile_report` walks the collector's
+        // aggregate or main's `g_producer` -- so there is
+        // nothing to hand over and nothing lost.
+        u8* producer_raw = raw;
+        monitor_by_id(__actor_self(),
+            closure(i64 ref, ExitReason er, char* msg, size_t msg_len) -> void {
+                if (g_collector !=@ null) {
+                    send(g_collector, ProfileMsg::FinalFlush(producer_raw));
+                } else {
+                    ProfileProducer* dying = producer_raw;
+                    destroy(dying);
+                    free(producer_raw);
+                }
+            });
+    }
+    return slot;
+}
+
+// ============================================================================
+// Collector actor (opt-in via `profile_init`)
+// ============================================================================
+//
+// Two-enum design: helper actors receive `HelperReply`, the
+// collector receives `ProfileMsg`. That keeps the
+// actor<-->message reference graph acyclic --
+// `actor<_query_helper>*` appears in `QueryRequest` (used by
+// `ProfileMsg`), but `_query_helper`'s `receives` clause
+// references `HelperReply` only. No circular type ref, no
+// need for raw i64 handles or `__actor_send`.
+
+// Replies flowing from the collector back to a one-shot helper.
+export enum HelperReply {
+    Count(i64),
+    Done,
+}
+
+// One-shot helper used by `profile_zone_count` and
+// `profile_report` for synchronous request/reply. Spawned per
+// query; receives a single `HelperReply`, writes the result
+// through the appropriate output pointer, exits. Caller blocks
+// on `wait_for_actor` for the helper's death.
+actor _query_helper(i64* out_count, bool* out_done) receives HelperReply {
+    HelperReply m = receive();
+    switch (m) {
+        case HelperReply::Count(c):
+            *out_count = c;
+        case HelperReply::Done():
+            *out_done = true;
+    }
+}
+
+// Reply-to address carried in query messages so the collector
+// knows where to send the response. Just a typed actor handle;
+// `self()` returns the right shape at the spawn site.
+export struct QueryRequest {
+    actor<_query_helper>* reply_to;
+}
+
+export struct CounterDelta {
+    string name;
+    i64    delta;
+}
+
+export enum ProfileMsg {
+    Batch(ZoneStat[]),
+    Counter(CounterDelta),
+    QueryCount(QueryRequest),
+    QueryReport(QueryRequest),
+    // Carries an opaque pointer to a per-actor `ProfileProducer`
+    // whose owning actor just died. The collector drains the
+    // producer's batch into its aggregate and `free`s the
+    // heap-allocated producer struct. Sent by the self-monitor
+    // closure installed in `_producer()` at lazy-alloc time.
+    FinalFlush(u8*),
+    // Graceful stop. The collector leaves its receive loop and
+    // RETURNS, which is the only way its locals (`all_stats`,
+    // `all_counters`, `out_path`) are ever dropped: a killed
+    // actor's fiber is abandoned where it stands, so nothing
+    // unwinds it and everything it owns leaks. `profile_shutdown`
+    // sends this instead of calling `kill`.
+    Shutdown,
+}
+
+actor<_profile_collector>* g_collector;
+
+// Aggregate + tree-print helpers.
+
+function _aggregate_one(ZoneStat s, ZoneAccum[]* accums_p) -> void {
+    for 0..len(accums_p) : i {
+        if (accums_p[i].name_id == s.name_id && accums_p[i].parent_id == s.parent_id) {
+            accums_p[i].count = accums_p[i].count + i64(1);
+            accums_p[i].self_us_sum = accums_p[i].self_us_sum + s.self_us;
+            accums_p[i].incl_us_sum = accums_p[i].incl_us_sum + s.incl_us;
+            return;
+        }
+    }
+    ZoneAccum n;
+    n.name_id = s.name_id;
+    n.parent_id = s.parent_id;
+    n.name = _zone_name(s.name_id);                                        // resolve once per node
+    n.parent = (s.parent_id < i64(0)) ? string("") : _zone_name(s.parent_id);
+    n.count = 1;
+    n.self_us_sum = s.self_us;
+    n.incl_us_sum = s.incl_us;
+    push(accums_p, n);
+}
+
+// Write the collected ZoneStat events to `path` in Chrome
+// tracing JSON format ("Trace Event Format"). Each ZoneStat
+// becomes one "X" (complete) event with `ts` = `start_us`
+// and `dur` = `incl_us`. Viewable in chrome://tracing,
+// Perfetto (https://ui.perfetto.dev), Speedscope, etc.
+//
+// Limitations: pid/tid are all 0 (single timeline; per-
+// actor tid tracking is a follow-up). Names not JSON-escaped
+// (assumed to be source identifier-safe). Counters skipped
+// (Chrome tracing supports "C" events but the producer side
+// doesn't yet stamp counter timestamps).
+function _emit_chrome_json(string path, ZoneStat[]* events_p) -> void {
+    // Backtick interpolation: `{` and `}` start/end an
+    // interpolation expression; literal braces in the output
+    // need `{{` / `}}`. Same escape as Python / C# / Rust
+    // f-strings. The `"` characters in the JSON are not
+    // special.
+    string buf = `{{"traceEvents":[\n`;
+    for 0..len(events_p) : i {
+        if (i > 0) { append(&buf, string(",\n")); }
+        append(&buf, `{{"name":"{_zone_name(events_p[i].name_id)}","cat":"function","ph":"X","ts":{events_p[i].start_us},"dur":{events_p[i].incl_us},"pid":0,"tid":{events_p[i].tid}}}`);
+    }
+    append(&buf, string("\n]}\n"));
+
+    File f = file_open(data(path), "wb");
+    if (f.tag == File::error) {
+        print(`profile: failed to open {path}: {f.error}`);
+        return;
+    }
+    FileRW rw = file_write(f, data(buf), len(buf));
+    file_close(f);
+    if (rw.tag == FileRW::error) {
+        print(`profile: write failed: {rw.error}`);
+        return;
+    }
+    print(`profile: wrote {len(events_p)} events to {path}`);
+}
+
+// The report: the call tree, then the zones by name.
+//
+// THE TREE prints each (name, immediate parent) row ONCE. A row is keyed by its parent's NAME, so
+// a name entered from several places has one set of children, listed under the first place that
+// name is printed; listing them under every place reprinted whole subtrees, so a deep profile ran
+// to tens of thousands of lines whose numbers summed to many times the time profiled. The walk
+// keeps its own stack: it runs on the collector actor's small stack, which a recursive walk of a
+// deep tree overflowed. Rows below `max_depth` are left to the list by name.
+//
+// THE LIST BY NAME sums each name's self time over every place it was entered, largest first:
+// those self times add up to the time profiled, so it is the list that says where time went.
+function _print_report(ZoneAccum[]* accums_p, int max_depth) -> void {
+    const size_t n = len(accums_p);
+    bool[] printed;
+    for 0..n : i { push(&printed, false); }
+    string[] expanded;          // names whose children have been listed
+    size_t[] stack_row;
+    int[] stack_depth;
+    // A root: a top-level zone, or one whose parent has no row (a zone still open when the report
+    // is made, as `main` is for a report from inside it).
+    for 0..n : k {
+        const size_t i = n - 1 - k;          // reversed, so the first root prints first
+        bool parent_has_row = false;
+        for 0..n : j {
+            if (!empty(accums_p[i].parent) && accums_p[j].name == accums_p[i].parent) { parent_has_row = true; }
+        }
+        if (!parent_has_row) {
+            push(&stack_row, i);
+            push(&stack_depth, 0);
+        }
+    }
+    size_t shown = 0;
+    while (len(stack_row) > 0) {
+        const size_t i = stack_row[len(stack_row) - 1];
+        const int depth = stack_depth[len(stack_depth) - 1];
+        pop(&stack_row);
+        pop(&stack_depth);
+        if (printed[i]) {
+            continue;
+        }
+        printed[i] = true;
+        ++shown;
+        string indent = "";
+        for 0..depth : _ { append(&indent, "  "); }
+        print(`{indent}{accums_p[i].name}: count={accums_p[i].count} self_us={accums_p[i].self_us_sum} incl_us={accums_p[i].incl_us_sum}`);
+        if (depth >= max_depth || contains(expanded, accums_p[i].name)) {
+            continue;
+        }
+        push(&expanded, accums_p[i].name);
+        for 0..n : k {
+            const size_t j = n - 1 - k;
+            if (!printed[j] && accums_p[j].parent == accums_p[i].name) {
+                push(&stack_row, j);
+                push(&stack_depth, depth + 1);
+            }
+        }
+    }
+    if (shown < n) { print(`  ({n - shown} rows deeper than {max_depth} levels: in the list by name)`); }
+
+    string[] names;
+    i64[] counts;
+    double[] selfs;
+    for 0..n : i {
+        size_t at = len(names);
+        for 0..len(names) : k {
+            if (names[k] == accums_p[i].name) { at = k; }
+        }
+        if (at == len(names)) {
+            push(&names, accums_p[i].name);
+            push(&counts, i64(0));
+            push(&selfs, 0.0);
+        }
+        counts[at] = counts[at] + accums_p[i].count;
+        selfs[at] = selfs[at] + accums_p[i].self_us_sum;
+    }
+    size_t[] order;
+    for 0..len(names) : i {
+        size_t at = len(order);
+        while (at > 0 && selfs[order[at - 1]] < selfs[i]) { --at; }
+        insert(&order, at, i);
+    }
+    double total = 0.0;
+    for selfs : s { total = total + *s; }
+    print(`by name, self time over every place (total {total} us):`);
+    for order : k { print(`  {names[*k]}: count={counts[*k]} self_us={selfs[*k]}`); }
+}
+
+actor _profile_collector(string stream_path) receives ProfileMsg {
+    ZoneStat[]        all_stats;
+    umap<string, i64> all_counters;
+    string            out_path = stream_path;   // "" = aggregate mode
+    // The loop has to have a REACHABLE exit, not just a `kill` from outside.
+    // Drop elaboration places a scope-exit drop where control leaves the
+    // function; a `while (true)` body never leaves, so it correctly places
+    // none and the three locals above leak by construction.
+    bool running = true;
+    while (running) {
+        ProfileMsg m = receive();
+        switch (m) {
+            case ProfileMsg::Batch(zs):
+                for zs : z { push(&all_stats, z); }
+            case ProfileMsg::Counter(cd):
+                if (contains(all_counters, cd.name)) {
+                    set(all_counters, cd.name, get(all_counters, cd.name) + cd.delta);
+                } else {
+                    set(all_counters, cd.name, cd.delta);
+                }
+            case ProfileMsg::QueryCount(q):
+                send(q.reply_to, HelperReply::Count(i64(len(all_stats))));
+            case ProfileMsg::QueryReport(q):
+                if (empty(out_path)) {
+                    // Aggregate mode: build tree + print.
+                    ZoneAccum[] accums;
+                    for all_stats : s { _aggregate_one(s, &accums); }
+                    print(`profile_report: {len(all_stats)} zones / {len(accums)} nodes`);
+                    _print_report(&accums, 32);
+                    if (len(all_counters) > 0) {
+                        print(`  counters: {len(all_counters)}`);
+                        string[] ks = keys(all_counters);
+                        for ks : k {
+                            i64 v = get(all_counters, k);
+                            print(`    {k}={v}`);
+                        }
+                    }
+                } else {
+                    // Streaming mode: write Chrome tracing JSON.
+                    _emit_chrome_json(out_path, &all_stats);
+                }
+                send(q.reply_to, HelperReply::Done());
+            case ProfileMsg::FinalFlush(producer_raw):
+                // The owning actor died. Drain its leftover batch
+                // into the aggregate and free the producer struct.
+                ProfileProducer* dying = producer_raw;
+                for dying.batch : z { push(&all_stats, z); }
+                // `free` releases the struct's own bytes and nothing else --
+                // it does not run destructors, so the five owning fields
+                // (stats/stack/batch/accum/counters) would keep their heap
+                // buffers. `destroy` runs the recursive field destructor,
+                // which is what makes the following `free` complete.
+                destroy(dying);
+                free(producer_raw);
+            case ProfileMsg::Shutdown():
+                running = false;
+        }
+    }
+}
+
+// Spawn the collector in aggregate mode. Idempotent.
+// After this, `_drain_batch` sends to the collector instead of
+// the local `stats` array, and `profile_zone_count` /
+// `profile_report` route their queries through the temp helper.
+export function profile_init() -> void {
+    if (g_collector !=@ null) { return; }
+    g_collector =@ spawn(_profile_collector, string(""));
+}
+
+// Spawn the collector in streaming mode. On `profile_report()`
+// the collector writes a Chrome tracing JSON file to `path`
+// instead of printing the tree. Viewable in `chrome://tracing`,
+// Perfetto (https://ui.perfetto.dev), Speedscope, etc.
+// Idempotent: a second call is a no-op even if the first was
+// `profile_init()` -- whichever mode landed first wins.
+export function profile_init_streaming(string&& path) -> void {
+    if (g_collector !=@ null) { return; }
+    g_collector =@ spawn(_profile_collector, move(path));
+}
+
+// Shut down the collector. Call before main returns when the
+// program used `profile_init()`. Without this the Phorm runtime
+// waits for all spawned actors to exit at process tear-down,
+// and the collector sits in `while (true) { receive(); ... }`
+// forever -- the program hangs after main returns.
+//
+// Idempotent: safe to call when no collector was ever spawned.
+// Producers that lazy-alloc a per-actor producer after this
+// call lose their batches at actor death (the closure's send
+// to a dead collector silently drops); shut down only when the
+// run is genuinely complete.
+export function profile_shutdown() -> void {
+    if (g_collector ==@ null) { return; }
+    // Shutdown, not `kill`. A kill abandons the collector's fiber in place,
+    // so its aggregate arrays are never dropped; the message lands after
+    // every Batch already queued ahead of it and lets the actor return
+    // normally. The wait below is what makes this deterministic.
+    send(g_collector, ProfileMsg::Shutdown());
+    wait_for_actor(g_collector, 5000);
+    g_collector =@ null;
+}
+
+// Drain the producer's batch. With no collector spawned the
+// batch contents move into the producer's own `stats` array
+// (the local-mode `profile_report` walks it). With a collector
+// spawned (`profile_init` was called) the batch is sent to
+// the collector via a `Batch` message and the producer's local
+// `stats` stays empty.
+//
+// Hot-path cost amortised either way: O(N) once every
+// `flush_at` zones, O(1) per zone average. The send to the
+// collector lands one `Batch` message rather than `flush_at`
+// individual ones; Tracy uses the same trick.
+function _drain_batch(ProfileProducer* p) -> void {
+    if (empty(p.batch)) { return; }
+    if (g_collector !=@ null) {
+        ZoneStat[] payload;
+        for p.batch : ev { push(&payload, ev); }
+        send(g_collector, ProfileMsg::Batch(payload));
+    } else {
+        for p.batch : ev { push(&p.stats, ev); }
+    }
+    clear(p.batch);
+}
+
+// Runtime kill-switch. Defaults to on so `import profile;` works
+// without a `profile_init()` call. When false, `ProfileZone`
+// ctor/dtor skip their work (one branch + return per call) and
+// `profile_counter` no-ops. Matches the shape the C++ profiler
+// uses for `g_profiling_enabled`. Mutable rather than a comptime
+// constant so test harnesses can toggle it.
+bool g_profile_enabled = true;
+
+export function profile_enable() -> void { g_profile_enabled = true; }
+export function profile_disable() -> void { g_profile_enabled = false; }
+export function profile_is_enabled() -> bool { return g_profile_enabled; }
+
+// RAII zone handle. `_active` is 0 when the ctor ran with
+// `g_profile_enabled = false` (so no frame got pushed) and 1
+// when it pushed a frame; the destructor uses it to know
+// whether to pop. This keeps enable/disable consistent: an
+// inactive ctor pairs with an inactive dtor, even if the
+// global flag flips between them.
+export struct ProfileZone { i64 _active; }
+
+function _zone_open(i64 name_id) -> ProfileZone {
+    ProfileZone z;
+    z._active = 0;
+    if (!g_profile_enabled) { return z; }
+    ProfileProducer* p = _producer();
+    ProfileFrame f;
+    f.name_id = name_id;
+    f.start_us = timer_elapsed_us(_trace_base());   // ensures base is set BEFORE this zone runs
+    f.child_us = 0.0;
+    f.start_ticks = 0;
+    push(&p.stack, f);
+    z._active = 1;
+    // Start the clock LAST -- after the frame push (now a pure-POD frame copy)
+    // and after the caller's name intern -- so per-zone bookkeeping is not
+    // counted in the measured incl_us. Write straight into the pushed frame.
+    p.stack[len(p.stack) - 1].start_ticks = timer_start();
+    return z;
+}
+
+// char* overload -- the zero-allocation hot path. String literals
+// (`ProfileZone("...")`) bind here: intern the name to an id, then open.
+export function ProfileZone(char* name) -> ProfileZone {
+    if (!g_profile_enabled) { ProfileZone z; z._active = 0; return z; }
+    return _zone_open(_intern_cstr(name));
+}
+
+// string overload -- for callers that build a name (`ProfileZone(string(...))`).
+// The caller already paid for that string; we just intern its content.
+export function ProfileZone(string name) -> ProfileZone {
+    if (!g_profile_enabled) { ProfileZone z; z._active = 0; return z; }
+    return _zone_open(_intern_str(name));
+}
+
+destructor ProfileZone {
+    if (this._active == 0) { return; }
+    ProfileProducer* p = _producer();
+    if (empty(p.stack)) { return; }
+    size_t top = len(p.stack) - 1;
+    // Read the clock FIRST, off just start_ticks -- before the full-frame copy,
+    // pop, and ZoneStat build (all of which carry string copies) -- so none of
+    // that per-zone bookkeeping lands in the measured incl_us.
+    double incl_us = timer_elapsed_us(p.stack[top].start_ticks);
+
+    ProfileFrame f = p.stack[top];
+    pop(&p.stack);
+    double self_us = incl_us - f.child_us;
+
+    i64 name_id = f.name_id;
+    i64 parent_id = empty(p.stack) ? i64(-1) : p.stack[len(p.stack) - 1].name_id;
+
+    if (g_collector !=@ null) {
+        // Collector / streaming mode: events cross the actor boundary carrying
+        // only interned ids (name_id/parent_id) -- no per-zone string copy. The
+        // collector resolves ids to names via the shared global g_zone_names at
+        // report/emit time. Batched and sent; the cross-actor / chrome-json path.
+        ZoneStat s;
+        s.name_id = name_id;         // ids only -- no per-zone string copy; the collector
+        s.parent_id = parent_id;     // resolves them via the shared global g_zone_names
+        s.start_us = f.start_us;
+        s.self_us = self_us;
+        s.incl_us = incl_us;
+        s.tid = __actor_self();
+        push(&p.batch, s);
+        size_t threshold = (p.flush_at == 0) ? DEFAULT_FLUSH_AT : p.flush_at;
+        if (len(p.batch) >= threshold) {
+            _drain_batch(p);
+        }
+    } else {
+        // LOCAL mode: fold into the online (name_id, parent_id) aggregate. No
+        // ZoneStat, no string copy, no per-event record -- zero allocation once
+        // each (name, parent) pair has been seen once.
+        bool merged = false;
+        for 0..len(p.accum) : k {
+            if (p.accum[k].name_id == name_id && p.accum[k].parent_id == parent_id) {
+                p.accum[k].count = p.accum[k].count + i64(1);
+                p.accum[k].self_us_sum = p.accum[k].self_us_sum + self_us;
+                p.accum[k].incl_us_sum = p.accum[k].incl_us_sum + incl_us;
+                if (self_us < p.accum[k].self_us_min) { p.accum[k].self_us_min = self_us; }
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            AccumRow row;
+            row.name_id = name_id;
+            row.parent_id = parent_id;
+            row.count = 1;
+            row.self_us_sum = self_us;
+            row.incl_us_sum = incl_us;
+            row.self_us_min = self_us;
+            row.first_start_us = f.start_us;
+            push(&p.accum, row);
+        }
+    }
+
+    if (!empty(p.stack)) {
+        size_t parent_idx = len(p.stack) - 1;
+        p.stack[parent_idx].child_us = p.stack[parent_idx].child_us + incl_us;
+    }
+}
+
+// Increment a named counter by `delta`. Use for non-time events
+// (cache hits, queue depths, retry counts, etc.). The same
+// `name` accumulates across all calls; the report block at
+// the end of `profile_report()` lists each name with its
+// running total. Negative deltas decrement. No-op when
+// `g_profile_enabled` is false.
+export function profile_counter(string name, i64 delta) -> void {
+    if (!g_profile_enabled) { return; }
+    if (g_collector !=@ null) {
+        CounterDelta cd;
+        cd.name = name;
+        cd.delta = delta;
+        send(g_collector, ProfileMsg::Counter(cd));
+        return;
+    }
+    ProfileProducer* p = _producer();
+    if (contains(p.counters, name)) {
+        set(p.counters, name, get(p.counters, name) + delta);
+    } else {
+        set(p.counters, name, delta);
+    }
+}
+
+// --- Slots: flat accumulators for hot paths ----------------------------------------------
+//
+// A zone costs ~95 ns (three clock reads, the nesting stack, the (name, parent) merge) and
+// a counter ~350 ns (a string-keyed map). A path entered millions of
+// times -- a regex engine called once per haystack position -- needs neither the hierarchy
+// nor the map, and at that cost the instrument would outweigh what it measures. A slot is
+// a name registered ONCE into an id (profile_slot); an event is then one clock pair and
+// three array adds (profile_slot_add, ~35 ns), or without a clock two adds
+// (profile_slot_count). profile_report lists the slots and the instrument's own estimated
+// cost. Process-wide and unsynchronised, as any global: actors recording into one slot
+// at once lose updates.
+string[] g_slot_names;
+u64[] g_slot_events;
+u64[] g_slot_timed;     // events that read the clock (profile_slot_add)
+double[] g_slot_us;
+u64[] g_slot_units;
+
+// The id for `name`, registering it the first time. Registration is a linear scan, so
+// register once (at setup) and keep the id.
+export function profile_slot(string name) -> i64 {
+    for 0..len(g_slot_names) : k {
+        if (g_slot_names[k] == name) { return i64(k); }
+    }
+    push(&g_slot_names, name);
+    push(&g_slot_events, u64(0));
+    push(&g_slot_timed, u64(0));
+    push(&g_slot_us, 0.0);
+    push(&g_slot_units, u64(0));
+    return i64(len(g_slot_names) - 1);
+}
+export function profile_slot(char* name) -> i64 { return profile_slot(string(name)); }
+
+// One event in slot `id` that began at `t0` (timer_start()) and covered `units` (bytes,
+// items -- whatever the slot counts).
+export function profile_slot_add(i64 id, u64 t0, u64 units) -> void {
+    if (!g_profile_enabled) { return; }
+    g_slot_us[id] += timer_elapsed_us(t0);
+    ++g_slot_events[id];
+    ++g_slot_timed[id];
+    g_slot_units[id] += units;
+}
+
+// One event in slot `id` without a clock.
+export function profile_slot_count(i64 id, u64 units) -> void {
+    if (!g_profile_enabled) { return; }
+    ++g_slot_events[id];
+    g_slot_units[id] += units;
+}
+
+export function profile_slot_events(i64 id) -> u64 { return g_slot_events[id]; }
+export function profile_slot_us(i64 id) -> double { return g_slot_us[id]; }
+export function profile_slot_units(i64 id) -> u64 { return g_slot_units[id]; }
+
+// The slots with any events, and what the clock reads behind them cost.
+function _report_slots() -> void {
+    u64 timed = 0;
+    size_t used = 0;
+    for 0..len(g_slot_names) : k {
+        timed += g_slot_timed[k];
+        if (g_slot_events[k] > 0) { ++used; }
+    }
+    if (used == 0) { return; }
+    u64 tc = timer_start();
+    double sink = 0.0;
+    for 0..10000 : i { u64 a = timer_start(); sink += timer_elapsed_us(a); }
+    double pair_us = timer_elapsed_us(tc) / 10000.0;
+    print(`  slots: {used} (instrument ~{double(timed) * pair_us} us: {timed} timed events at {pair_us} us)`);
+    for 0..len(g_slot_names) : k {
+        if (g_slot_events[k] == 0) { continue; }
+        print(`    {g_slot_names[k]}: events={g_slot_events[k]} us={g_slot_us[k]} units={g_slot_units[k]}`);
+    }
+}
+
+// Read-only accessor for tests: current value of a named
+// counter, or 0 if no profile_counter call has touched it
+// since the last profile_reset().
+export function profile_counter_value(string name) -> i64 {
+    ProfileProducer* p = _producer();
+    if (contains(p.counters, name)) { return get(p.counters, name); }
+    return 0;
+}
+
+// Prints the zones as a (name, immediate parent) tree, then the
+// counters and slots.
+export function profile_report() -> void {
+    ProfileProducer* p = _producer();
+    _drain_batch(p);   // flush any pending batched zones
+    if (g_collector !=@ null) {
+        // Collector mode: spawn helper, send QueryReport with
+        // its handle, collector prints + sends Done, helper
+        // exits, wait_for_actor returns.
+        i64 dummy_count = 0;
+        bool done = false;
+        actor<_query_helper>* h = spawn(_query_helper, &dummy_count, &done);
+        send(g_collector, ProfileMsg::QueryReport(QueryRequest{ h }));
+        const bool ended = wait_for_actor(h, 60000);
+        // Never a silent empty report: say the report did not come, and why the wait ended.
+        if (!done) { print(`profile_report: the collector sent no report ({ended ? "the helper ended without its reply" : "no reply in 60 s"})`); }
+        _report_slots();
+        return;
+    }
+    // Local mode already holds the online aggregate -- resolve name_ids to names
+    // ONCE here (not per event) and hand the rows to the tree walker.
+    ZoneAccum[] accums;
+    i64 total_zones = 0;
+    for 0..len(p.accum) : k {
+        ZoneAccum n;
+        n.name = _zone_name(p.accum[k].name_id);
+        n.parent = (p.accum[k].parent_id < i64(0)) ? string("") : _zone_name(p.accum[k].parent_id);
+        n.count = p.accum[k].count;
+        n.self_us_sum = p.accum[k].self_us_sum;
+        n.incl_us_sum = p.accum[k].incl_us_sum;
+        push(&accums, n);
+        total_zones = total_zones + p.accum[k].count;
+    }
+    print(`profile_report: {total_zones} zones / {len(accums)} nodes`);
+    _print_report(&accums, 32);
+    if (len(p.counters) > 0) {
+        print(`  counters: {len(p.counters)}`);
+        string[] keys_ = keys(p.counters);
+        for keys_ : k {
+            // umap.get returns V* -- bind to a local so the
+            // backtick interpolation prints the i64, not the
+            // raw pointer value.
+            i64 v = get(p.counters, k);
+            print(`    {k}={v}`);
+        }
+    }
+    _report_slots();
+}
+
+// RAII profiling session : the ergonomic entry point. Declare one
+// at the top of the scope you want to profile -- the constructor
+// runs `profile_init()`, and the destructor runs `profile_report()`
+// then `profile_shutdown()` when the object drops. Because it is the
+// first local declared, LIFO teardown drops it LAST, after every
+// `ProfileZone` in the scope has recorded and after the profiled work
+// finishes -- so the report is complete and the collector actor is
+// always torn down (no forgotten `profile_shutdown()`, no hang at
+// exit).
+//
+//   function main() -> int {
+//       ProfileSession _prof = ProfileSession();
+//       { ProfileZone z = "work"; ... }
+//       return 0;
+//   }   // _prof drops here -> report + shutdown
+//
+// `_active` mirrors ProfileZone : a default-constructed (non-started)
+// session is inert, so only a session built via the ctor tears down.
+export struct ProfileSession { i64 _active; }
+
+export function ProfileSession() -> ProfileSession {
+    ProfileSession s;
+    s._active = 1;
+    profile_init();
+    return s;
+}
+
+destructor ProfileSession {
+    if (this._active == 0) { return; }
+    profile_report();
+    profile_shutdown();
+}
+
+// Drain the collected state -- used by tests that want a
+// clean slate between cases.
+export function profile_reset() -> void {
+    ProfileProducer* p = _producer();
+    clear(p.stats);
+    clear(p.stack);
+    clear(p.counters);
+    clear(p.batch);
+    clear(p.accum);
+    // Slot ids stay valid (callers keep them); their totals restart.
+    for 0..len(g_slot_names) : k {
+        g_slot_events[k] = 0;
+        g_slot_timed[k] = 0;
+        g_slot_us[k] = 0.0;
+        g_slot_units[k] = 0;
+    }
+}
+
+// Read-only accessor for tests: how many completed zones has
+// the producer recorded? Counts both drained stats and the
+// current batch, so tests don't have to worry about timing.
+//
+// Collector mode: drains the producer's batch (so the count
+// includes everything just produced), then spawns a query
+// helper that asks the collector for the aggregate count. The
+// temp helper waits for the reply via `receive()` and writes
+// the result back through `&result`; main blocks via
+// `wait_for_actor` until the helper exits. Synchronous from
+// main's POV.
+export function profile_zone_count() -> size_t {
+    ProfileProducer* p = _producer();
+    if (g_collector !=@ null) {
+        _drain_batch(p);
+        i64 result = 0;
+        bool dummy_done = false;
+        actor<_query_helper>* h = spawn(_query_helper, &result, &dummy_done);
+        send(g_collector, ProfileMsg::QueryCount(QueryRequest{ h }));
+        wait_for_actor(h, 60000);
+        return result;
+    }
+    // Local mode: the online aggregate holds the total across all sites.
+    i64 total = 0;
+    for 0..len(p.accum) : k { total = total + p.accum[k].count; }
+    return total;
+}
+
+// Raw per-zone measurement records — every completed ProfileZone, NOT the
+// aggregated `profile_report` view. Lets a caller compute its own statistic
+// (min, trimmed mean, percentiles) over the individual samples instead of the
+// sum/count the report shows. Drains the batch first so all completed zones are
+// included. Non-collector mode (the default — no `profile_init`): returns this
+// producer's records. In collector mode the raw samples have been shipped to
+// the collector (which keeps only aggregates), so this returns just whatever
+// this producer hasn't drained yet; use the local/non-collector path when you
+// need the raw stream (which is what the bench harness does).
+export function profile_zones() -> ZoneStat[] {
+    ProfileProducer* p = _producer();
+    _drain_batch(p);
+    ZoneStat[] out;
+    // Collector mode retains raw per-event ZoneStats in p.stats. LOCAL mode (the
+    // default, and what the bench harness uses) folds each event into the zero-alloc
+    // online aggregate p.accum -- there is no per-event ZoneStat -- so surface one
+    // ZoneStat per aggregated row, its self_us set to the row's tracked MIN (the
+    // within-process "min recovers the steady-state" stat the harness reports).
+    reserve(&out, len(p.stats) + len(p.accum));
+    for p.stats : s { push(&out, s); }
+    for p.accum : row {
+        ZoneStat s;
+        s.name_id = row.name_id;
+        s.parent_id = row.parent_id;
+        s.start_us = row.first_start_us;
+        s.self_us = row.self_us_min;
+        s.incl_us = (row.count > i64(0)) ? row.incl_us_sum / double(row.count) : 0.0;
+        s.tid = 0;
+        push(&out, s);
+    }
+    return out;
+}
+
+// Resolve a raw sample's interned zone name to its string, for consumers of
+// profile_zones() that match/report by name (bench/harness.phorm's report_min),
+// since ZoneStat carries only the interned name_id, not the string.
+export function zone_name(ZoneStat z) -> string { return _zone_name(z.name_id); }
+
+// Test/perf knob: lower `flush_at` exercises the drain path
+// without recording thousands of zones first. 0 = back to
+// `DEFAULT_FLUSH_AT`.
+export function profile_set_flush_at(size_t n) -> void {
+    _producer().flush_at = n;
+}
+
+// Drain the current actor's batch immediately. In collector
+// mode this sends any pending zones to the collector now,
+// rather than at the next `flush_at` or at actor death (the
+// monitor `_producer()` installs). Cheap (one send per call)
+// and idempotent on an empty batch.
+export function profile_flush() -> void {
+    _drain_batch(_producer());
+}
+
+// ============================================================================
+// `@profile` decorator
+// ============================================================================
+//
+// Wraps the decorated function so each call opens a ProfileZone
+// covering its body. Same rename-and-wrap shape memoize.phorm
+// uses: the original function gets renamed to
+// `_<name>_profile_impl`, and a fresh `<name>` is emitted that
+// opens the zone, calls the impl, and returns the result.
+//
+// Usage:
+//
+//   @profile
+//   function hot_path(int x) -> int {
+//       return slow_compute(x);
+//   }
+//
+// expands to:
+//
+//   function _hot_path_profile_impl(int x) -> int {
+//       return slow_compute(x);
+//   }
+//   function hot_path(int x) -> int {
+//       ProfileZone __zone = "hot_path";   // the char* constructor: no allocation
+//       return _hot_path_profile_impl(x);
+//   }
+//
+// Stacks with `@memoize` (and other decorators) -- the inner
+// runs first and presents a function decl to the outer; this
+// handler accepts whatever single-FUNCTION_DECL Syntax the
+// inner produced.
+
+export function profile(Syntax fn) -> Syntax {
+    if (!fn.is_function()) {
+        return compile_error("@profile: must decorate a function");
+    }
+
+    string orig = fn.name();
+    string impl_name = `_{orig}_profile_impl`;
+    Syntax renamed = fn.rename(impl_name);
+
+    string rtype = fn.return_type().name();
+    size_t n = fn.param_count();
+
+    string params_src = "";
+    string call_args = "";
+    for (size_t i = 0; i < n; ++i) {
+        string pname = fn.param_name(i);
+        string ptype = fn.param_type(i).name();
+        if (i > 0) {
+            append(&params_src, ", ");
+            append(&call_args, ", ");
+        }
+        append(&params_src, `{ptype} {pname}`);
+        append(&call_args, pname);
+    }
+
+    // Two shapes: void return omits the `return` and the
+    // result-binding so the wrapper has no dead code; non-void
+    // returns the impl's result through a named local so the
+    // ProfileZone destructor runs BEFORE the return (the local
+    // is destroyed first under RAII, the zone next, and only
+    // then does the function return its value). Without the
+    // named local the call's temporary keeps the zone open
+    // across the actual function-return-instruction boundary,
+    // which produces a slightly inflated `incl_us` (microscopic
+    // in practice but conceptually wrong).
+    string wrapper_src;
+    if (rtype == string("void")) {
+        wrapper_src = `function {orig}({params_src}) -> {rtype} {{
+    ProfileZone __zone = "{orig}";
+    {impl_name}({call_args});
+}}`;
+    } else {
+        wrapper_src = `function {orig}({params_src}) -> {rtype} {{
+    ProfileZone __zone = "{orig}";
+    {rtype} __result = {impl_name}({call_args});
+    return __result;
+}}`;
+    }
+    char* wrapper_c = data(&wrapper_src);
+
+    return quote {
+        $renamed;
+        #wrapper_c;
+    };
+}

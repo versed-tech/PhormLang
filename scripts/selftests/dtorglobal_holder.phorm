@@ -1,0 +1,42 @@
+// Fixture for globals_selftest: the GLOBAL half.
+//
+// It has to be a module-level global; a LOCAL of the same type does not exercise
+// the same path. The difference is WHEN the teardown runs: a local drops inside a
+// function the compiler is looking at, while this one drops in this module's
+// `__phorm_fini`, at process exit, long after the compile whose on-demand body
+// hook has been torn down.
+import std;
+import dtorglobal_mod;
+
+Held _held = Held(7, string("held"));
+
+export function held_v() -> int { return _held.v; }
+export function held_name() -> string { return _held.name; }
+
+// The same thing one level up: a global of a GENERIC SPECIALIZATION whose
+// template carries a user-written destructor of its own.
+//
+// A separate case from the one above. For a plain type the user destructor
+// exists somewhere already and only its IDENTITY is in question; for
+// `stable_array<Held,2>` the specialization's destructor is homed at the
+// template's module and is present in no registry at all until something serves
+// it. The element is declared HERE and holds the imported owning type: the
+// specialization is minted in THIS module over a type this module owns, while the
+// destructor that runs it belongs to the template's module. A specialization over
+// an imported element does not exercise that.
+export struct Shelved {
+    Held item;
+    int tag;
+};
+
+stable_array<Shelved, 2> _shelf;
+
+export function shelf_push(int v, string name) -> size_t {
+    Shelved* slot = push_empty(_shelf);
+    slot.item.v = v;
+    slot.item.name = name;
+    slot.tag = v * 2;
+    return len(_shelf);
+}
+
+export function shelf_v(size_t i) -> int { return at(_shelf, i).item.v; }

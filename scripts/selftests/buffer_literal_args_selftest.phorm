@@ -1,0 +1,39 @@
+// buffer_literal_args_selftest.phorm -- a buffer literal passed where its elements must
+// convert (`char*` to `string`) to make the parameter's container.
+//
+// `push(rows, ["a", "bb"])` on a `string[][]` must work whether or not something has
+// already made Array<string>'s constructor from string<2> -- otherwise one call has two
+// outcomes, decided by what the program did before it. So THIS FILE'S ORDER IS THE TEST:
+// the generic call comes first, before anything here could have made that constructor.
+//
+// Run: phorm scripts/selftests/buffer_literal_args_selftest.phorm
+import array;
+import string;
+import testkit;
+
+function total(string[] parts) -> size_t {
+    size_t n = 0;
+    for parts : p { n += p.len(); }
+    return n;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // A generic callee: T binds from the first argument, then the literal takes T.
+    string[][] rows;
+    push(rows, ["a", "bb"]);
+    fails += eq_z("push of a literal of char* into a string[][] adds one row", rows.len(), 1);
+    if (rows.len() == 1) {
+        fails += eq_z("of two strings", rows[0].len(), 2);
+        fails += eq_s("each converted", rows[0][1], "bb");
+    }
+
+    // A concrete callee.
+    fails += eq_z("a literal of char* to a string[] parameter", total(["abc", "de"]), 5);
+
+    // And the generic again, now that the constructor exists.
+    push(rows, ["ccc"]);
+    fails += eq_s("a second push", rows[1][0], "ccc");
+    return fails;
+}

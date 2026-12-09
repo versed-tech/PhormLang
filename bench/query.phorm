@@ -1,0 +1,652 @@
+// =============================================================================
+// query.phorm -- read the results database written by --db.
+//
+//   phorm bench/query.phorm --db bench/results.db --list
+//   phorm bench/query.phorm --db bench/results.db --latest
+//   phorm bench/query.phorm --db bench/results.db --compare OLD,NEW
+//
+// `--compare` is the REGRESSION CHECK, ported from the JSON baseline path that
+// `native.phorm --record/--compare` used to own. Exit code is non-zero when a
+// phorm kernel regressed, so it can gate a commit.
+//
+// THE COMPARISON IS ON THE phorm/C++ RATIO, NOT ON MICROSECONDS. Absolute times
+// are a property of the machine and the moment: a comparison on raw us fires on
+// any other box, and on this one whenever thermals or the power plan shift.
+// Dividing by the fastest C++ column measured IN THE SAME RUN cancels machine
+// speed -- if the box slows down, phorm and the reference slow together and the
+// ratio holds. That is what lets two runs be compared at all, and it needs no
+// drift heuristic because drift cancels.
+//
+// A kernel regresses only when the ratio worsens by more than the COMBINED
+// run-to-run noise of both runs (old CoV + new CoV + reference CoV, floored at
+// 3%) -- the harness's own "believe a delta only if |%| > CoV" rule.
+//
+// WHAT THE DATABASE ADDS over the JSON baseline it replaces: the comparison can
+// now CHECK ITS OWN PREMISES. The old path compared two numbers and trusted that
+// they were comparable; this one refuses, or warns, when the two runs differ in
+// machine, clock-pin state, or any flag that changes emitted code -- which is
+// exactly the class of mistake that made a stale comparison look like a result.
+// =============================================================================
+import io;
+import string;
+import array;
+import umap;
+import oset;
+import optional;
+import result;
+import args;
+import sqlite;
+import pipeline;   // trimmed_mean / cov_pct -- the SAME reduction render_table uses
+import results_db; // kRefFloorUs: below it a C++ reference was optimised away; reported, not guessed at
+
+// Never believe a delta smaller than this even if both runs looked quiet.
+const double kMinTolPct = 3.0;
+// The trimmed mean has not converged below this; comparing two 3-round runs of
+// one binary produced 18% / 6% "regressions" on the noisiest kernels.
+const int kMinRounds = 5;
+
+struct RunRow {
+    int    id;
+    string ts;
+    string tool;
+    string sha;
+    int    dirty;
+    string machine;
+    int    rounds;
+    int    clock_pinned;
+    string notes;
+};
+
+// One row step: true while a row is ready. sqlite's `next` returns a Result; a
+// failed step ends the read like the end of the rows, but says so.
+function _row(Stmt* q) -> bool {
+    SqliteResult<bool> r = next(q);
+    if (r.tag == SqliteResult<bool>::error) {
+        print(`[query] reading a row failed: {r.error}`);
+        return false;
+    }
+    return r.ok;
+}
+
+// `sql`, whose one parameter is `id`, prepared into `out` and bound: false when either fails,
+// which a read treats as no rows, as _row treats a failed step, and says so.
+function _query_by(Db* db, const char* sql, int id, Stmt* out) -> bool {
+    SqliteResult<Stmt> oq = prepare(db, sql);
+    if (oq.tag == SqliteResult<Stmt>::error) { return false; }
+    *out = oq.ok;
+    SqliteResult<bool> b = bind_int(out, 1, id);
+    if (b.tag == SqliteResult<bool>::error) {
+        print(`[query] binding {id} failed: {b.error}`);
+        finalize(out);
+        return false;
+    }
+    return true;
+}
+
+function _load_run(Db* db, int id) -> Optional<RunRow> {
+    Optional<RunRow> none;
+    Stmt q;
+    if (!_query_by(db, "SELECT id,ts,tool,sha,dirty,machine,rounds,clock_pinned,notes FROM run WHERE id=?", id, &q)) { return none; }
+    RunRow r;
+    bool got = false;
+    if (_row(&q)) {
+        got = true;
+        r.id = get_int(&q, 0);       r.ts = get_text(&q, 1);
+        r.tool = get_text(&q, 2);    r.sha = get_text(&q, 3);
+        r.dirty = get_int(&q, 4);    r.machine = get_text(&q, 5);
+        r.rounds = get_int(&q, 6);   r.clock_pinned = get_int(&q, 7);
+        r.notes = get_text(&q, 8);
+    }
+    finalize(&q);
+    if (!got) { return none; }
+    return Optional<RunRow>::value(r);
+}
+
+// Raw per-round values for one run, keyed "kernel#col" -- the same key shape the
+// drivers use, so the reduction below is the one render_table applied.
+function _load_series(Db* db, int run_id, umap<string, double[]>* out,
+                      oset<string>* kernels) -> void {
+    Stmt q;
+    if (!_query_by(db, "SELECT kernel,col,us FROM result WHERE run_id=? ORDER BY kernel,col,round", run_id, &q)) { return; }
+    while (_row(&q)) {
+        string kernel = get_text(&q, 0);
+        string key = kernel + string("#") + get_text(&q, 1);
+        add(kernels, kernel);
+        if (!contains(out, key)) { double[] e; set(out, key, e); }
+        push(get(out, key), get_double(&q, 2));
+    }
+    finalize(&q);
+}
+
+// The TWIN corpus, out of `tu_result`. Keyed `module/workload/level#col` so every helper
+// below (_mean_of / _cov_of / _best_ref / _cols_of) takes these keys unchanged -- each
+// splits on the last '#' and cares about nothing to its left.
+//
+// The LEVEL is part of the row key, not a filter: `-O2` names a shared flag rather than a
+// shared amount of optimization, so oset/walk/-O0 and oset/walk/-O2 are two different
+// measurements and pairing one run's -O0 against another's -O2 would mean nothing.
+function _load_tu_series(Db* db, int run_id, umap<string, double[]>* out,
+                         oset<string>* rows) -> void {
+    Stmt q;
+    if (!_query_by(db, "SELECT module,workload,level,col,us FROM tu_result WHERE run_id=? "
+                       "ORDER BY module,workload,level,col,round", run_id, &q)) { return; }
+    while (_row(&q)) {
+        string row = get_text(&q, 0) + string("/") + get_text(&q, 1)
+                   + string("/") + get_text(&q, 2);
+        string key = row + string("#") + get_text(&q, 3);
+        add(rows, row);
+        if (!contains(out, key)) { double[] e; set(out, key, e); }
+        push(get(out, key), get_double(&q, 4));
+    }
+    finalize(&q);
+}
+
+// The value of `key=` in run.notes, matched at a token boundary so `iters=` does not match
+// inside `row-iters=`. Empty when absent.
+function _note_value(string notes, string key) -> string {
+    string want = key + "=";
+    size_t from = 0;
+    while (true) {
+        size_t at = find(notes, want, from);
+        if (at == NPOS) { return ""; }
+        if (at == 0 || notes[at - 1] == ' ') {
+            string rest = substr(notes, at + len(want));
+            size_t sp = find(rest, ' ');
+            return (sp == NPOS) ? rest : substr(rest, 0, sp);
+        }
+        from = at + 1;
+    }
+    return "";
+}
+
+// The iteration signature of a run: the default count and any per-row overrides. Two twin
+// runs at different counts are NOT comparable: the fast probe (250) exists to answer "did
+// the row move" and its spread is correspondingly wide, so pairing it against a 5000-iter run
+// reads probe noise as a delta. Empty iters reads as unknown rather than as a match.
+function _iters_note(string notes) -> string {
+    string it = _note_value(notes, "iters");
+    string rows = _note_value(notes, "row-iters");
+    return empty(rows) ? it : it + " row-iters=" + rows;
+}
+
+// Flags that could have changed EMITTED CODE. RuntimeOnly overrides are
+// deliberately excluded: modules-path and jit differ on essentially every
+// invocation and would make every pair of runs look reconfigured.
+function _codegen_flags(Db* db, int run_id) -> string {
+    Stmt q;
+    if (!_query_by(db, "SELECT name,value FROM run_flag_override WHERE run_id=? "
+                       "AND cache_impact IN ('ModuleOutput','ForcesRecompile') ORDER BY name", run_id, &q)) { return ""; }
+    string s;
+    while (_row(&q)) {
+        if (!empty(s)) { s += ","; }
+        s += get_text(&q, 0) + string("=") + get_text(&q, 1);
+    }
+    finalize(&q);
+    return s;
+}
+
+function _mean_of(umap<string, double[]>* m, const string key) -> double {
+    if (!contains(m, key)) { return 0.0; }
+    return trimmed_mean(*get(m, key));
+}
+function _cov_of(umap<string, double[]>* m, const string key) -> double {
+    if (!contains(m, key)) { return 0.0; }
+    return cov_pct(*get(m, key));
+}
+
+// The fastest C++ column for this kernel, and its CoV. "Fastest" rather than a
+// fixed compiler because which one wins varies per kernel, and the point of the
+// reference is to be the strongest available yardstick in that run.
+function _best_ref(umap<string, double[]>* m, oset<string>* cols, const string kernel,
+                   double* out_cov, string* out_col) -> double {
+    double best = 0.0;
+    *out_cov = 0.0;
+    *out_col = "";
+    for *cols : c {
+        // Every phorm column is excluded, not just `phorm`: `phorm-legacy` (the -O0
+        // linear-scan allocator) is a phorm configuration and must never be the yardstick.
+        if (find(c, "phorm") == 0) { continue; }
+        string k = kernel + string("#") + c;
+        double v = _mean_of(m, k);
+        if (v <= 0.0) { continue; }
+        if (best == 0.0 || v < best) { best = v; *out_cov = _cov_of(m, k); *out_col = c; }
+    }
+    return best;
+}
+
+// One row's verdict, and under it WHICH SIDE MOVED: phorm's own time and the C++ column it
+// was divided by, in each run. A ratio alone cannot tell phorm getting slower from the
+// reference getting faster. Returns whether the row regressed.
+function _report_row(const string k, double tol, double old_p, double new_p,
+                     const string old_col, double old_ref, const string new_col, double new_ref) -> bool {
+    double old_ratio = old_p / old_ref;
+    double new_ratio = new_p / new_ref;
+    double delta = (new_ratio - old_ratio) / old_ratio * 100.0;
+    bool regressed = delta > tol;
+    if (regressed) {
+        print(`  REGRESS {k}: {format_us(old_ratio)}x -> {format_us(new_ratio)}x vs C++ `
+              + `(+{format_us(delta)}% > tol {format_us(tol)}%)`);
+    } else if (delta < -tol) {
+        print(`  IMPROVED {k}: {format_us(old_ratio)}x -> {format_us(new_ratio)}x vs C++ `
+              + `({format_us(delta)}% beyond tol {format_us(tol)}%)`);
+    } else {
+        return false;
+    }
+    print(`      phorm {format_us(old_p)} -> {format_us(new_p)} us; `
+          + `ref {old_col} {format_us(old_ref)} -> {new_col} {format_us(new_ref)} us`);
+    return regressed;
+}
+
+function _cols_of(umap<string, double[]>* m, oset<string>* out) -> void {
+    string[] ks = keys(m);
+    for ks : k {
+        size_t h = rfind(k, '#');
+        if (h != NPOS) { add(out, substr(k, h + 1)); }
+    }
+}
+
+function cmd_list(Db* db) -> int {
+    SqliteResult<Stmt> oq = query(db,
+        "SELECT r.id,r.ts,r.tool,substr(r.sha,1,8),r.dirty,r.rounds,r.clock_pinned,"
+        "(SELECT COUNT(DISTINCT kernel) FROM result WHERE run_id=r.id) "
+        "FROM run r ORDER BY r.id");
+    if (oq.tag == SqliteResult<Stmt>::error) {
+        print(`query: {oq.error}`);
+        return 1;
+    }
+    Stmt q = oq.ok;
+    print("  id  when                  tool     commit    kernels  rounds  flags");
+    while (_row(&q)) {
+        int id = get_int(&q, 0);
+        string warn;
+        if (get_int(&q, 4) != 0) { warn += " DIRTY"; }
+        if (get_int(&q, 6) == 0) { warn += " UNPINNED"; }
+        print(`  {id}  {get_text(&q,1)}  {get_text(&q,2)}  {get_text(&q,3)}  `
+              + `{get_int(&q,7)}  {get_int(&q,5)}{warn}`);
+    }
+    finalize(&q);
+    return 0;
+}
+
+// Run `id`'s incomparable cells (`kernel#col` -> reason, results_db's cell_note), which
+// the table marks as native.phorm's own output does. A database created before the
+// table existed has none, which is a real state, so that is asked, not assumed from a
+// failing query.
+function _load_cell_notes(Db* db, int id, umap<string, string>* out) -> bool {
+    SqliteResult<Stmt> ot = query(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='cell_note'");
+    if (ot.tag == SqliteResult<Stmt>::error) { print(`query: {ot.error}`); return false; }
+    Stmt t = ot.ok;
+    bool has = _row(&t) && get_int(&t, 0) > 0;
+    finalize(&t);
+    if (!has) { return true; }
+    SqliteResult<Stmt> oq = query(db, `SELECT kernel, col, reason FROM cell_note WHERE run_id={id}`);
+    if (oq.tag == SqliteResult<Stmt>::error) { print(`query: {oq.error}`); return false; }
+    Stmt q = oq.ok;
+    while (_row(&q)) {
+        set(out, get_text(&q, 0) + string("#") + get_text(&q, 1), get_text(&q, 2));
+    }
+    finalize(&q);
+    return true;
+}
+
+// Print ONE run's table. Split out of cmd_latest because "the newest run" is
+// only sometimes the one you want: after a few single-kernel A/B probes the
+// newest run is a 1-row table, and the last FULL cross-compiler sweep is
+// several ids back. Take the id from --list.
+function cmd_show(Db* db, int id) -> int {
+    Optional<RunRow> orr = _load_run(db, id);
+    if (orr.tag == Optional<RunRow>::none) { print("query: run vanished"); return 1; }
+    RunRow r = orr.value;
+    print(`run {r.id}  {r.ts}  tool={r.tool}  commit={substr(r.sha,0,8)}  `
+          + `machine={r.machine}  rounds={r.rounds}`);
+    if (r.dirty != 0) { print("  WARNING: tracked-dirty tree -- flag defaults were not recorded"); }
+    if (r.clock_pinned == 0) { print("  WARNING: clock was NOT pinned -- timings are not comparable"); }
+    if (!empty(r.notes)) { print(`  notes: {r.notes}`); }
+
+    umap<string, double[]> m;
+    oset<string> kernels;
+    _load_series(db, id, &m, &kernels);
+    oset<string> cols;
+    _cols_of(&m, &cols);
+    umap<string, string> notes;
+    if (!_load_cell_notes(db, id, &notes)) { return 1; }
+
+    print("");
+    for kernels : k {
+        string line = k;
+        for cols : c {
+            string key = k + string("#") + c;
+            if (!contains(&m, key)) { continue; }
+            string mark;
+            string why;
+            if (try_get(&notes, key, &why)) { mark = incomparable_mark(why); }
+            line += `  {c}={format_us(_mean_of(&m, key))}{mark}`;
+        }
+        // A regex-driver run (engine columns): the headline ratio, as the
+        // regex_vs_native view computes it.
+        string nk = k + string("#native");
+        string rk = k + string("#regex");
+        if (contains(&m, nk) && contains(&m, rk) && _mean_of(&m, nk) > 0.0) {
+            line += `  regex/native={_mean_of(&m, rk) / _mean_of(&m, nk)}x`;
+        }
+        print(`  {line}`);
+    }
+    if (!empty(&notes)) {
+        print("");
+        print("  v = vectorized in scalar mode; u = relies on signed overflow being undefined.");
+        print("  Neither is comparable with its row; see native.phorm's table footnotes.");
+    }
+    return 0;
+}
+
+function cmd_latest(Db* db) -> int {
+    SqliteResult<Stmt> oi = query(db, "SELECT MAX(id) FROM run");
+    if (oi.tag == SqliteResult<Stmt>::error) { print(`query: {oi.error}`); return 1; }
+    Stmt qi = oi.ok;
+    int id = 0;
+    if (_row(&qi)) { id = get_int(&qi, 0); }
+    finalize(&qi);
+    if (id == 0) { print("query: database has no runs"); return 1; }
+    return cmd_show(db, id);
+}
+
+// CHECK THE PREMISES BEFORE THE NUMBERS, for both comparisons: both runs exist, then the
+// machines, the clocks, the codegen flags and the round floor. Most of the ways a bench
+// comparison misleads are visible here. Deltas are still REPORTED when a premise differs --
+// seeing them is the point of an A/B -- but the exit code stops meaning "something regressed":
+// `*gating` is cleared. Failing a gate on a difference the caller deliberately introduced would
+// train everyone to ignore the gate. Returns -1 to go on to the numbers, else the exit code.
+function _premises(Db* db, int old_id, int new_id, RunRow* ro, RunRow* rn, bool* gating) -> int {
+    Optional<RunRow> oo = _load_run(db, old_id);
+    Optional<RunRow> on = _load_run(db, new_id);
+    if (oo.tag == Optional<RunRow>::none || on.tag == Optional<RunRow>::none) {
+        print("query: no such run id");
+        return 1;
+    }
+    *ro = oo.value;
+    *rn = on.value;
+    *gating = true;
+    if (ro.machine != rn.machine) {
+        print(`  NOTE: different machines ({ro.machine} vs {rn.machine}) -- ratios still apply, absolute us do not`);
+        *gating = false;
+    }
+    if (ro.clock_pinned == 0 || rn.clock_pinned == 0) {
+        print("  WARNING: at least one run had an UNPINNED clock; treat any verdict as provisional");
+    }
+    string fo = _codegen_flags(db, ro.id);
+    string fn = _codegen_flags(db, rn.id);
+    if (fo != fn) {
+        print(`  NOTE: codegen-affecting flags differ -- old [{fo}] vs new [{fn}]`);
+        print("        this is an A/B, so deltas below are the FLAG's effect;");
+        print("        reporting them but NOT gating on them.");
+        *gating = false;
+    }
+    // Measured to be necessary: two runs of the IDENTICAL configuration at 2 rounds reported
+    // three of twelve rows as "IMPROVED" by 3-11%, because a CoV estimated from two samples does
+    // not bound run-to-run spread. A self-comparison has to come out empty or the tool is
+    // manufacturing findings.
+    if (ro.rounds < kMinRounds || rn.rounds < kMinRounds) {
+        print(`query: needs >= {kMinRounds} rounds on both sides to be meaningful `
+              + `(got {ro.rounds} and {rn.rounds}); not gating`);
+        return 0;
+    }
+    return -1;
+}
+
+// One row's verdict, counted: each side's phorm time divided by its fastest C++ column of the
+// same run, against a tolerance of the combined CoV. UNCHECKED when a reference is too small to
+// divide by.
+function _judge_row(const string k, const string pk, double old_p, double new_p,
+                    umap<string, double[]>* mo, umap<string, double[]>* mn, oset<string>* co, oset<string>* cn,
+                    int* checked, int* unchecked, int* regressed) -> void {
+    double old_rc = 0.0;
+    double new_rc = 0.0;
+    string old_col;
+    string new_col;
+    double old_ref = _best_ref(mo, co, k, &old_rc, &old_col);
+    double new_ref = _best_ref(mn, cn, k, &new_rc, &new_col);
+    if (old_ref < kRefFloorUs || new_ref < kRefFloorUs) {
+        print(`  UNCHECKED {k}: C++ reference too small to normalise against ({format_us(new_ref)} us)`);
+        ++*unchecked;
+        return;
+    }
+    double tol = _cov_of(mo, pk) + _cov_of(mn, pk) + new_rc;
+    if (tol < kMinTolPct) { tol = kMinTolPct; }
+    ++*checked;
+    if (_report_row(k, tol, old_p, new_p, old_col, old_ref, new_col, new_ref)) { ++*regressed; }
+}
+
+// Row `k`'s phorm column key and its mean time on each side; false when either side lacks it.
+function _phorm_means(umap<string, double[]>* mo, umap<string, double[]>* mn, const string k,
+                      string* pk, double* old_p, double* new_p) -> bool {
+    *pk = k + "#phorm";
+    *old_p = _mean_of(mo, *pk);
+    *new_p = _mean_of(mn, *pk);
+    return *old_p > 0.0 && *new_p > 0.0;
+}
+
+// The closing line and the exit code: 1 when something regressed and the two runs are a
+// like-for-like pair.
+function _verdict(const char* rows, int checked, int unchecked, int regressed, bool gating) -> int {
+    print(`=== checked {checked} {rows} ({unchecked} unchecked): {regressed} regression(s) ===`);
+    if (!gating) {
+        print("    (exit 0: the two runs are not a like-for-like pair, see the notes above)");
+        return 0;
+    }
+    return regressed > 0 ? 1 : 0;
+}
+
+// The regression check. Returns 1 when a phorm kernel regressed.
+function cmd_compare(Db* db, int old_id, int new_id) -> int {
+    RunRow ro;
+    RunRow rn;
+    bool gating = true;
+    const int stop = _premises(db, old_id, new_id, &ro, &rn, &gating);
+    if (stop >= 0) { return stop; }
+
+    umap<string, double[]> mo;
+    umap<string, double[]> mn;
+    oset<string> ko;
+    oset<string> kn;
+    _load_series(db, ro.id, &mo, &ko);
+    _load_series(db, rn.id, &mn, &kn);
+    oset<string> co;
+    oset<string> cn;
+    _cols_of(&mo, &co);
+    _cols_of(&mn, &cn);
+
+    int regressed = 0;
+    int checked = 0;
+    int unchecked = 0;
+    print("");
+    print(`=== run {ro.id} -> run {rn.id} : phorm/C++ ratio, tolerance = combined CoV (min {format_us(kMinTolPct)}%) ===`);
+    for kn : k {
+        string pk;
+        double old_p = 0.0;
+        double new_p = 0.0;
+        if (!_phorm_means(&mo, &mn, *k, &pk, &old_p, &new_p)) { continue; }
+        _judge_row(*k, pk, old_p, new_p, &mo, &mn, &co, &cn, &checked, &unchecked, &regressed);
+    }
+    return _verdict("kernels", checked, unchecked, regressed, gating);
+}
+
+// The twin-corpus counterpart of cmd_compare. Same normalisation and the same reason for
+// it: dividing by the fastest C++ column measured in the SAME run cancels machine speed, so
+// thermals and background load drop out. One extra premise beyond the kernels path -- the
+// ITERATION COUNT has to match, because the fast probe and a publishable run are different
+// instruments and only the run notes record which one produced a row.
+function cmd_compare_tu(Db* db, int old_id, int new_id) -> int {
+    RunRow ro;
+    RunRow rn;
+    bool gating = true;
+    const int stop = _premises(db, old_id, new_id, &ro, &rn, &gating);
+    if (stop >= 0) { return stop; }
+    string io = _iters_note(ro.notes);
+    string inn = _iters_note(rn.notes);
+    if (io != inn) {
+        print(`  NOTE: different iteration counts (iters={io} vs iters={inn})`);
+        print("        a probe and a full run are different instruments; reporting but NOT gating.");
+        gating = false;
+    }
+
+    umap<string, double[]> mo;
+    umap<string, double[]> mn;
+    oset<string> ko;
+    oset<string> kn;
+    _load_tu_series(db, ro.id, &mo, &ko);
+    _load_tu_series(db, rn.id, &mn, &kn);
+    if (len(kn) == 0) {
+        print(`query: run {rn.id} has no tu_result rows (is it a cpp_std run?)`);
+        return 1;
+    }
+    oset<string> co;
+    oset<string> cn;
+    _cols_of(&mo, &co);
+    _cols_of(&mn, &cn);
+
+    // A run recorded before the legacy allocator had its own `phorm-legacy` column stored
+    // BOTH -O0 phorm configs under `phorm`, the last one written winning, so its -O0 phorm
+    // rows may be either allocator. Such a run has no `phorm-legacy` column at all; its -O0
+    // rows are reported, never judged.
+    const bool old_o0_ambiguous = !contains(co, "phorm-legacy");
+    const bool new_o0_ambiguous = !contains(cn, "phorm-legacy");
+
+    int regressed = 0;
+    int checked = 0;
+    int unchecked = 0;
+    print("");
+    print(`=== run {ro.id} -> run {rn.id} : TWIN phorm/C++ ratio, tolerance = combined CoV (min {format_us(kMinTolPct)}%) ===`);
+    for kn : k {
+        string pk;
+        double old_p = 0.0;
+        double new_p = 0.0;
+        if (!_phorm_means(&mo, &mn, *k, &pk, &old_p, &new_p)) { continue; }
+        if ((old_o0_ambiguous || new_o0_ambiguous) && find(*k, "/-O0") != NPOS) {
+            print(`  UNCHECKED {*k}: a run predates the phorm-legacy column, so its -O0 phorm `
+                  + `value may be the legacy allocator's`);
+            ++unchecked;
+            continue;
+        }
+        _judge_row(*k, pk, old_p, new_p, &mo, &mn, &co, &cn, &checked, &unchecked, &regressed);
+    }
+    return _verdict("twin row(s)", checked, unchecked, regressed, gating);
+}
+
+// `sql`, whose one parameter is a kernel name, as a single count; -1 after saying what failed.
+function _count_by_kernel(Db* db, const char* sql, const string kernel) -> int {
+    SqliteResult<Stmt> oq = prepare(db, sql);
+    if (oq.tag == SqliteResult<Stmt>::error) { print(`query: {oq.error}`); return -1; }
+    Stmt q = oq.ok;
+    SqliteResult<bool> b = bind_text(&q, 1, kernel);
+    const int n = b.tag == SqliteResult<bool>::ok && _row(&q) ? get_int(&q, 0) : -1;
+    finalize(&q);
+    return n;
+}
+
+// --rename-kernel OLD,NEW: move a kernel's history to its new name, so the rows follow the
+// kernel that produced them. `result` rows are keyed by kernel NAME: when a different kernel
+// takes over a name, the rows left under it make every comparison across the rename one between
+// two kernels, reported as a regression or a gain that never happened. A dry run unless `apply`;
+// refused when NEW already has rows, as two histories under one name is what this prevents.
+function cmd_rename_kernel(Db* db, const string old_name, const string new_name, bool apply) -> int {
+    const int n_old = _count_by_kernel(db, "SELECT COUNT(*) FROM result WHERE kernel=?", old_name);
+    const int n_new = _count_by_kernel(db, "SELECT COUNT(*) FROM result WHERE kernel=?", new_name);
+    const int runs = _count_by_kernel(db, "SELECT COUNT(DISTINCT run_id) FROM result WHERE kernel=?", old_name);
+    if (n_old < 0 || n_new < 0 || runs < 0) { return 1; }
+    print(`rename  : '{old_name}' -> '{new_name}'`);
+    print(`rows    : {n_old} (across {runs} run(s))`);
+    if (n_new > 0) {
+        print(`refused : '{new_name}' already has {n_new} row(s); two histories under one name is what this prevents`);
+        return 1;
+    }
+    if (n_old == 0) { print("nothing to do"); return 0; }
+    if (!apply) { print("dry run : pass --apply to write"); return 0; }
+    SqliteResult<Stmt> ou = prepare(db, "UPDATE result SET kernel=? WHERE kernel=?");
+    if (ou.tag == SqliteResult<Stmt>::error) { print(`query: {ou.error}`); return 1; }
+    Stmt u = ou.ok;
+    SqliteResult<bool> done = step_with(&u, [bind_text(&u, 1, new_name), bind_text(&u, 2, old_name)]);
+    finalize(&u);
+    if (done.tag == SqliteResult<bool>::error) { print(`query: {done.error}`); return 1; }
+    print(`applied : {_count_by_kernel(db, "SELECT COUNT(*) FROM result WHERE kernel=?", new_name)} row(s) now '{new_name}'`);
+    return 0;
+}
+
+// The value of option `opt` as its two comma-separated parts (OLD,NEW), or false after saying
+// what was wrong.
+function _pair(const string value, const char* opt, string* first, string* second) -> bool {
+    string[] parts = split_csv(value);
+    if (len(parts) != 2) { print(`query: --{opt} takes OLD,NEW`); return false; }
+    *first = parts[0];
+    *second = parts[1];
+    return true;
+}
+
+// The same, as two run ids.
+function _id_pair(const string value, const char* opt, int* first, int* second) -> bool {
+    string a;
+    string b;
+    if (!_pair(value, opt, &a, &b)) { return false; }
+    if (!parse_int(a, first) || !parse_int(b, second)) {
+        print(`query: --{opt} wants two run ids, got '{value}'`);
+        return false;
+    }
+    return true;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("db", 0, "results database path"));
+    push(specs, flag("list", 0, "list recorded runs"));
+    push(specs, flag("latest", 0, "show the newest run's table"));
+    push(specs, str_opt("run", 0, "show run N's table (id from --list)"));
+    push(specs, str_opt("compare", 0, "OLD,NEW run ids: ratio-normalised regression check"));
+    push(specs, str_opt("compare-tu", 0, "OLD,NEW cpp_std run ids: twin-corpus regression check"));
+    push(specs, str_opt("rename-kernel", 0, "OLD,NEW: move a renamed kernel's rows to its new name (a dry run without --apply)"));
+    push(specs, flag("apply", 0, "with --rename-kernel: write the change"));
+
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`query: {parsed.error}`);
+        print(format_usage("bench/query.phorm", specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+    string db_path = get_str_or(r, "db", "");
+    if (empty(db_path)) { print("query: --db is required"); return 1; }
+
+    SqliteResult<Db> od = open(db_path);
+    if (od.tag == SqliteResult<Db>::error) { print(`query: {od.error}`); return 1; }
+    Db db = od.ok;
+
+    int old_id = 0;
+    int new_id = 0;
+    string cmp = get_str_or(r, "compare", "");
+    if (!empty(cmp)) {
+        if (!_id_pair(cmp, "compare", &old_id, &new_id)) { return 1; }
+        return cmd_compare(&db, old_id, new_id);
+    }
+    string cmpTu = get_str_or(r, "compare-tu", "");
+    if (!empty(cmpTu)) {
+        if (!_id_pair(cmpTu, "compare-tu", &old_id, &new_id)) { return 1; }
+        return cmd_compare_tu(&db, old_id, new_id);
+    }
+    string ren = get_str_or(r, "rename-kernel", "");
+    if (!empty(ren)) {
+        string old_name;
+        string new_name;
+        if (!_pair(ren, "rename-kernel", &old_name, &new_name)) { return 1; }
+        return cmd_rename_kernel(&db, old_name, new_name, get_flag(r, "apply"));
+    }
+    string runArg = get_str_or(r, "run", "");
+    if (!empty(runArg)) {
+        int id = 0;
+        if (!parse_int(runArg, &id)) {
+            print(`query: --run wants a run id, got '{runArg}'`);
+            return 1;
+        }
+        return cmd_show(&db, id);
+    }
+    if (get_flag(r, "latest")) { return cmd_latest(&db); }
+    return cmd_list(&db);
+}

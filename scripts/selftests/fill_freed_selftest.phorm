@@ -1,0 +1,47 @@
+// `--flag fill-freed`: a freed phorm-heap block reads the 0xDD pattern, so a use after
+// free fails on every platform rather than only where the allocator happens to reuse the
+// block. Flags are read once per process, so the behaviour is checked in a child run
+// with the flag: every word of a freed block (word 0 is the one the allocator's free-list
+// link would overwrite without the quarantine), and a pointer into an array's buffer after
+// the array grew (realloc always moves). Also: the flag without the tracker is refused,
+// not silently ignored.
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+// The child with `flags` in front of it; its stdout and stderr as one text. The borrow check
+// off: the child reads through a pointer after its array grew ON PURPOSE -- the runtime net
+// this tests is for what the static check cannot see, and the check refuses this one.
+function run_child(string[] flags) -> PhormRun {
+    string[] args;
+    args.push(string("--flag"));
+    args.push(string("borrow-check=0"));
+    for flags : f { args.push(f); }
+    args.push(join(join(scripts_dir(), "selftests"), "fill_freed_child.phorm"));
+    PhormRun r = run_phorm(args);
+    r.out += r.err;
+    return r;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += ok("GATE_PHORM_BIN is published by the runner", phorm_bin().len() > 0);
+
+    string[] on = ["--flag", "fill-freed=1"];
+    PhormRun filled = run_child(on);
+    fails += ok("child ran with fill-freed", filled.ran);
+    fails += eq_i("child exit", filled.exitCode, 0);
+    fails += ok("every word of a freed block reads the pattern, word 0 included",
+                contains(filled.out, string("freed block: -2459565876494606883 -2459565876494606883 -2459565876494606883")));
+    fails += ok("a pointer kept across a growth reads the pattern",
+                contains(filled.out, string("stale element after growth: -572662307")));
+    if (fails > 0) { print(filled.out); }
+
+    string[] noTracker = ["--flag", "fill-freed=1", "--flag", "track-allocs=0"];
+    PhormRun refused = run_child(noTracker);
+    fails += ok("fill-freed without the tracker is refused", refused.ran && refused.exitCode != 0);
+    fails += ok("and says why", contains(refused.out, string("fill-freed needs track-allocs")));
+    return fails;
+}

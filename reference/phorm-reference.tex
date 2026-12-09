@@ -1,0 +1,228 @@
+% Phorm Language Reference
+% Main document file
+
+\documentclass[11pt,letterpaper,oneside]{book}
+
+% Packages
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{geometry}
+\usepackage{fancyhdr}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{titlesec}
+\usepackage{tocloft}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{enumitem}
+\usepackage{multicol}
+
+% Page geometry
+\geometry{
+    letterpaper,
+    left=1.25in,
+    right=1.25in,
+    top=1in,
+    bottom=1in,
+    headheight=14pt
+}
+
+% Allow TeX more flexibility breaking lines that contain long unbreakable
+% \texttt{...} tokens (intrinsic names, mangled identifiers, type signatures).
+% Without these, paragraphs containing names like \texttt{QueryPerformanceCounter}
+% or \texttt{has\_default\_constructor<T>} produce dozens of small Overfull
+% \hbox warnings. \emergencystretch lets TeX add slack when otherwise
+% desperate; \tolerance is bumped just enough to absorb the slack without
+% triggering the much-looser \sloppy regime.
+\setlength{\emergencystretch}{2em}
+\tolerance=2000
+% Suppress sub-2pt overfull \hbox warnings (font-kerning roundoff, visually
+% invisible) and the chatty Underfull \hbox warnings that emergencystretch
+% inevitably produces — extra word spacing in a few paragraphs is preferable
+% to the alternative of having content overflow the page margin.
+\hfuzz=2pt
+\hbadness=10000
+
+% Reserve more horizontal room for subsection / subsubsection numbers in the
+% Table of Contents. With chapter 10 having 4-digit subsubsection numbers
+% (e.g. 10.14.10, 10.14.11) the default tocloft widths overflow the page,
+% producing dozens of small Overfull \hbox warnings against TOC entries.
+\setlength{\cftsubsecnumwidth}{3.7em}
+\setlength{\cftsubsubsecnumwidth}{4.7em}
+
+% Hyperref setup
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    filecolor=magenta,
+    urlcolor=cyan,
+    citecolor=green,
+    pdftitle={Phorm Language Reference},
+    pdfauthor={Marc Paschover},
+    pdfsubject={Programming Language Reference},
+    pdfkeywords={Phorm, Programming Language, Compiler}
+}
+
+% Listings configuration for Phorm code
+\lstdefinelanguage{Phorm}{
+    keywords={
+        function, return, if, else, unless, while, until, do, for, break, continue,
+        struct, enum, with, lambda, closure, coroutine, yield,
+        int, float, double, char, bool, string, void,
+        auto, const, null, true, false, switch, case, default, fallthrough,
+        from, extern, import, export, actor, spawn, receive, send
+    },
+    keywordstyle=\color{blue}\bfseries,
+    ndkeywords={len, capacity, begin, end, const_begin, const_end, print, push, pop,
+        reserve, clear, insert, erase, resize, concat, find, contains, front, back, empty,
+        get, set, remove, charAt, substr, try_get, resume, status, send, recv, hasNext, next},
+    ndkeywordstyle=\color{purple}\bfseries,
+    sensitive=true,
+    comment=[l]{//},
+    morecomment=[s]{/*}{*/},
+    commentstyle=\color{gray}\itshape,
+    stringstyle=\color{red},
+    morestring=[b]",
+    morestring=[b]',
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    stepnumber=1,
+    numbersep=8pt,
+    showstringspaces=false,
+    breaklines=true,
+    frame=single,
+    frameround=tttt,
+    backgroundcolor=\color{gray!10},
+    basicstyle=\ttfamily\small,
+    xleftmargin=2em,
+    framexleftmargin=1.5em
+}
+
+\lstset{language=Phorm}
+
+% Chapter and section formatting
+\titleformat{\chapter}[display]
+{\normalfont\huge\bfseries}{\chaptertitlename\ \thechapter}{20pt}{\Huge}
+\titlespacing*{\chapter}{0pt}{0pt}{40pt}
+
+% Header and footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\leftmark}
+\fancyhead[R]{\thepage}
+\fancyfoot[C]{}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% Title page information
+\title{
+    \textbf{\Huge Phorm Language Reference}\\
+    \vspace{1cm}
+    \Large Version 1.0\\
+    \vspace{0.5cm}
+    \normalsize December 2024
+}
+\author{Marc Paschover}
+\date{}
+
+\begin{document}
+
+% Title page
+\maketitle
+\cleardoublepage
+
+% Copyright and license
+\thispagestyle{empty}
+\vspace*{\fill}
+\begin{center}
+\textbf{Phorm Language Reference}\\
+\vspace{0.5cm}
+Copyright \copyright\ Marc Paschover\\
+Licensed under the MIT License, with an exception for compiled programs.
+\vspace{1cm}
+
+This document describes the Phorm programming language, including its syntax,
+semantics, type system, and standard library.
+\end{center}
+\vspace*{\fill}
+\cleardoublepage
+
+% Table of contents
+\tableofcontents
+\cleardoublepage
+
+% Preface
+\chapter*{Preface}
+\addcontentsline{toc}{chapter}{Preface}
+
+Phorm is a systems programming language designed for performance, safety, and
+expressiveness. It combines low-level control over memory with high-level
+abstractions, providing zero-cost features without garbage collection.
+
+\section*{Design Philosophy}
+
+Phorm is built on five core principles:
+
+\begin{enumerate}
+    \item \textbf{Memory safety without garbage collection} --- Explicit memory
+    management with static analysis ensures safety without runtime overhead.
+
+    \item \textbf{Zero-cost abstractions} --- High-level language features
+    compile to efficient machine code with no performance penalty.
+
+    \item \textbf{Explicit pointer operations} --- Auto-dereferencing provides
+    ergonomic value operations, while explicit operators enable precise pointer
+    arithmetic.
+
+    \item \textbf{Generic containers} --- Type-parameterized containers like
+    \texttt{umap<K,V>} and \texttt{omap<K,V>} with compile-time type checking.
+
+    \item \textbf{Small, fast, dependency-light} --- Minimal runtime requirements
+    with optional JIT compilation for maximum performance.
+\end{enumerate}
+
+\section*{About This Reference}
+
+This reference manual provides a complete specification of the Phorm language.
+It is organized into chapters covering different aspects of the language, from
+basic lexical structure to advanced features.
+
+\section*{Conventions}
+
+Throughout this reference, code examples are shown in monospaced font with
+syntax highlighting. Language keywords are shown in \textbf{bold}, while
+user-defined identifiers appear in regular monospace.
+
+\cleardoublepage
+
+% Main content - include all chapters
+\include{ch01-introduction}
+\include{ch02-lexical-structure}
+\include{ch03-types}
+\include{ch04-expressions}
+\include{ch05-statements}
+\include{ch06-functions}
+\include{ch07-memory}
+\include{ch08-control-flow}
+\include{ch09-advanced-features}
+\include{ch10-standard-library}
+\include{ch11-compile-time}
+\include{ch12-macros}
+\include{ch13-aot}
+\include{ch14-tools}
+
+% Appendices
+\appendix
+\include{appendix-grammar}
+\include{appendix-operators}
+\include{appendix-keywords}
+\include{appendix-cfg}
+
+% Index (if desired)
+% \printindex
+
+\end{document}

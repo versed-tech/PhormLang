@@ -1,0 +1,110 @@
+// Regression: an actor's spawn argument or message of a buffer type of 8 bytes or less.
+// A buffer's value is its ADDRESS, so neither path may decide by size alone:
+//   - spawn with a temporary `u8<4>` argument must not spill the register as if it
+//     held the bytes;
+//   - the mailbox word carries messages of <= 8 bytes as their bytes, so send must
+//     put the bytes there, not the address.
+// (send moves its message variable, so the sender cannot observe a copy; what is
+// checked is the value the actor received.)
+// An OWNING buffer message (int[]<1>, 8 bytes) moves as its bytes like any owning
+// word; int[]<2> (16 bytes) takes the heap-cell path.
+// The actor owns and drops what it receives, so the run must end with nothing live.
+import array;
+import testkit;
+
+function mk4(int base) -> u8<4> {
+    u8<4> r;
+    for (int k = 0; k < 4; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+function sum4(u8<4> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 4; ++k) { s += b[k]; }
+    return s;
+}
+
+int g_spawn_temp = 0;
+int g_spawn_local = 0;
+int g_msg = 0;
+actor spawn_temp(u8<4> b) { g_spawn_temp = sum4(b); }
+actor spawn_local(u8<4> b) { g_spawn_local = sum4(b); }
+actor recv4() receives u8<4> {
+    u8<4> m = receive();
+    g_msg = sum4(m);
+}
+
+function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+function mk2(int a, int b) -> int[]<2> {
+    int[]<2> r;
+    push(r[0], a);
+    push(r[1], b);
+    return r;
+}
+
+int g_own1 = 0;
+int g_own2 = 0;
+actor spawn_own1(int[]<1> b) { g_own1 = b[0][0] + b[0][1]; }
+actor recv_own1() receives int[]<1> {
+    int[]<1> m = receive();
+    g_own1 = m[0][0] + m[0][1];
+}
+actor recv_own2() receives int[]<2> {
+    int[]<2> m = receive();
+    g_own2 = m[0][0] + m[1][0];
+}
+
+function main() -> int {
+    int fails = 0;
+    actor<spawn_temp>* a1 = spawn(spawn_temp, mk4(10));
+    while (alive(a1)) { }
+    fails += eq_i("spawn argument: a u8<4> temporary", g_spawn_temp, 10 * 4 + 6);
+
+    u8<4> local = mk4(15);
+    actor<spawn_local>* a2 = spawn(spawn_local, local);
+    while (alive(a2)) { }
+    fails += eq_i("spawn argument: a u8<4> local", g_spawn_local, 15 * 4 + 6);
+
+    actor<recv4>* a3 = spawn(recv4);
+    u8<4> msg = mk4(20);
+    send(a3, msg);
+    while (alive(a3)) { }
+    fails += eq_i("message: a u8<4> local", g_msg, 20 * 4 + 6);
+
+    actor<recv4>* a4 = spawn(recv4);
+    send(a4, mk4(25));
+    while (alive(a4)) { }
+    fails += eq_i("message: a u8<4> temporary", g_msg, 25 * 4 + 6);
+
+    int[]<1> o1 = mk1(1, 2);
+    actor<spawn_own1>* b1 = spawn(spawn_own1, move(o1));
+    while (alive(b1)) { }
+    fails += eq_i("spawn argument: an int[]<1> moved", g_own1, 3);
+
+    actor<recv_own1>* b2 = spawn(recv_own1);
+    int[]<1> m1 = mk1(3, 4);
+    send(b2, move(m1));
+    while (alive(b2)) { }
+    fails += eq_i("message: an int[]<1> local", g_own1, 7);
+
+    actor<recv_own1>* b3 = spawn(recv_own1);
+    send(b3, mk1(5, 6));
+    while (alive(b3)) { }
+    fails += eq_i("message: an int[]<1> temporary", g_own1, 11);
+
+    actor<recv_own2>* b4 = spawn(recv_own2);
+    int[]<2> m2 = mk2(7, 8);
+    send(b4, move(m2));
+    while (alive(b4)) { }
+    fails += eq_i("message: an int[]<2> local", g_own2, 15);
+
+    actor<recv_own2>* b5 = spawn(recv_own2);
+    send(b5, mk2(9, 10));
+    while (alive(b5)) { }
+    fails += eq_i("message: an int[]<2> temporary", g_own2, 19);
+    return fails;
+}

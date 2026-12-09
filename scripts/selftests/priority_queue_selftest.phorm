@@ -1,0 +1,221 @@
+// Self-test: priority_queue module.
+//
+// The adaptor's one contribution is BINDING the comparator, so the assertions
+// that matter are the ones a raw `make_heap` user could get wrong: that every
+// operation uses the same ordering, that a custom comparator survives being
+// stored and copied, and that the queue still drains in priority order after an
+// arbitrary interleaving of pushes and pops.
+//
+// Draining is checked against the ordering itself rather than an expected array,
+// because a heap is a partial order and several internal arrangements are valid.
+import priority_queue;
+import array;
+import algorithm;
+import memory;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // --- a default queue is a MAX-heap ---
+    {
+        priority_queue<int> pq = priority_queue<int>();
+        fails += ok("a fresh queue is empty", empty(&pq));
+        fails += eq_z("with no elements", len(&pq), 0);
+
+        push(&pq, 5);
+        push(&pq, 1);
+        push(&pq, 9);
+        push(&pq, 3);
+        fails += eq_z("four pushed", len(&pq), 4);
+        fails += eq_i("the top is the maximum", *top(&pq), 9);
+        fails += ok("and the invariant holds", is_valid(&pq));
+
+        pop(&pq);
+        fails += eq_i("after pop the top is the next largest", *top(&pq), 5);
+        fails += eq_z("and the length dropped", len(&pq), 3);
+    }
+
+    // --- draining yields descending order, which is the whole contract ---
+    {
+        priority_queue<int> pq = priority_queue<int>();
+        for 0..60 : i { push(&pq, int((i * 37 + 11) % 101)); }
+        fails += eq_z("sixty pushed", len(&pq), 60);
+
+        int prev = 1000;
+        int bad = 0;
+        int seen = 0;
+        while (!empty(&pq)) {
+            int v = *top(&pq);
+            if (v > prev) { bad += 1; }
+            prev = v;
+            seen += 1;
+            pop(&pq);
+        }
+        fails += eq_i("a max-queue drains in non-increasing order", bad, 0);
+        fails += eq_i("and yields every element", seen, 60);
+    }
+
+    // --- INTERLEAVED push and pop, which is what a scheduler does ---
+    // A queue that is only filled then only drained never re-heapifies against a
+    // partially consumed heap, so the ordering below is the case that matters.
+    {
+        priority_queue<int> pq = priority_queue<int>();
+        int bad = 0;
+        for 0..100 : i {
+            push(&pq, int((i * 53 + 17) % 89));
+            push(&pq, int((i * 29 + 5) % 97));
+            if (!is_valid(&pq)) { bad += 1; }
+            pop(&pq);
+            if (!is_valid(&pq)) { bad += 1; }
+        }
+        fails += eq_i("the invariant survives 100 interleaved rounds", bad, 0);
+        fails += eq_z("with the length arithmetic says", len(&pq), 100);
+
+        // And what remains still drains in order.
+        int prev = 1000;
+        int outoforder = 0;
+        while (!empty(&pq)) {
+            int v = *top(&pq);
+            if (v > prev) { outoforder += 1; }
+            prev = v;
+            pop(&pq);
+        }
+        fails += eq_i("and the remainder drains in order", outoforder, 0);
+    }
+
+    // --- A STORED comparator inverts it into a MIN-queue ---
+    // This is the adaptor's reason to exist: the ordering is bound once, so
+    // every later push and pop uses it without the caller restating it.
+    {
+        priority_queue<int> pq =
+            priority_queue<int>(closure(int a, int b) -> bool { return a > b; });
+        for 0..40 : i { push(&pq, int((i * 41 + 7) % 83)); }
+
+        fails += ok("a min-queue holds its own invariant", is_valid(&pq));
+
+        int want = 1000;
+        for 0..40 : i {
+            int v = int((i * 41 + 7) % 83);
+            if (v < want) { want = v; }
+        }
+        fails += eq_i("whose top is the MINIMUM", *top(&pq), want);
+
+        int prev = -1;
+        int bad = 0;
+        while (!empty(&pq)) {
+            int v = *top(&pq);
+            if (v < prev) { bad += 1; }
+            prev = v;
+            pop(&pq);
+        }
+        fails += eq_i("and which drains ascending", bad, 0);
+    }
+
+    // --- a CAPTURING comparator, which a function_ptr could not express ---
+    // Ordering by a key held outside the queue is the case that makes the field
+    // a closure rather than a plain function pointer.
+    {
+        int[] priorityOf;
+        for 0..10 : i { push(priorityOf, int((i * 7) % 10)); }
+
+        priority_queue<int> pq =
+            priority_queue<int>(closure(int a, int b) -> bool {
+                return priorityOf[a] < priorityOf[b];
+            });
+        for 0..10 : i { push(&pq, int(i)); }
+
+        // The top must be the index whose PRIORITY is greatest, not the largest
+        // index.
+        int best = 0;
+        for 0..10 : i { if (priorityOf[i] > priorityOf[best]) { best = int(i); } }
+        fails += eq_i("a capturing comparator orders by the captured key",
+                      *top(&pq), best);
+        fails += ok("and the queue is valid under it", is_valid(&pq));
+    }
+
+    // --- built FROM an array: one O(n) heapify rather than n pushes ---
+    {
+        int[] src;
+        for 0..50 : i { push(src, int((i * 31 + 3) % 71)); }
+        priority_queue<int> pq = src;
+        fails += eq_z("adopted every element", len(&pq), 50);
+        fails += ok("and heapified them", is_valid(&pq));
+
+        int[] sorted;
+        for 0..50 : i { push(sorted, int((i * 31 + 3) % 71)); }
+        sort(sorted);
+        fails += eq_i("whose top is the maximum", *top(&pq), sorted[49]);
+    }
+
+    // --- clear, and reuse ---
+    {
+        priority_queue<int> pq = priority_queue<int>();
+        for 0..20 : i { push(&pq, int(i)); }
+        clear(&pq);
+        fails += ok("clear empties the queue", empty(&pq));
+        push(&pq, 42);
+        fails += eq_i("and it is reusable", *top(&pq), 42);
+        fails += ok("still valid after reuse", is_valid(&pq));
+    }
+
+    // --- empty-queue edges ---
+    {
+        priority_queue<int> pq = priority_queue<int>();
+        pop(&pq);
+        fails += ok("popping an empty queue is safe", empty(&pq));
+        fails += ok("an empty queue is trivially valid", is_valid(&pq));
+        clear(&pq);
+        fails += eq_z("and clearing it is too", len(&pq), 0);
+    }
+
+    // --- MANAGED elements: ordered correctly, and freed exactly once ---
+    // Every sift is a copy-assign for a managed T, so a missed or doubled one
+    // shows up here as a leak or a double free rather than a wrong value. The
+    // closure field must be released exactly once too.
+    {
+        size_t base = alloc_live_count();
+        {
+            priority_queue<string> pq =
+                priority_queue<string>(closure(string a, string b) -> bool {
+                    return compare(a, b) < 0;
+                });
+            push(&pq, string("delta a queued string well past the SSO boundary"));
+            push(&pq, string("alpha a queued string well past the SSO boundary"));
+            push(&pq, string("echo  a queued string well past the SSO boundary"));
+            push(&pq, string("bravo a queued string well past the SSO boundary"));
+
+            fails += eq_z("four managed elements", len(&pq), 4);
+            fails += ok("the largest string is on top", find(*top(&pq), "echo") == 0);
+            pop(&pq);
+            fails += ok("then the next largest", find(*top(&pq), "delta") == 0);
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("a managed queue frees everything exactly once", after, base);
+    }
+
+    // --- copying a queue copies BOTH halves, elements and comparator ---
+    {
+        size_t base = alloc_live_count();
+        {
+            priority_queue<int> src =
+                priority_queue<int>(closure(int a, int b) -> bool { return a > b; });
+            for 0..15 : i { push(&src, int((i * 13 + 2) % 29)); }
+
+            priority_queue<int> cp = src;
+            fails += eq_z("the copy has the same length", len(&cp), 15);
+            fails += eq_i("and the same top", *top(&cp), *top(&src));
+            // If the comparator had not come with it, the copy would be a
+            // max-queue and push would corrupt the min-heap ordering.
+            push(&cp, -5);
+            fails += eq_i("and the COPY's comparator is the min one", *top(&cp), -5);
+            fails += ok("the copy is valid", is_valid(&cp));
+            fails += ok("and the original is untouched", is_valid(&src) && len(&src) == 15);
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("copying a queue leaks nothing", after, base);
+    }
+
+    return fails;
+}

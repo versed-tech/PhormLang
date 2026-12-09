@@ -1,0 +1,892 @@
+// bindgen_parse.phorm — C declaration RD → BindIR (structs, enums, typedefs,
+// function prototypes, PFN typedefs). Comments attached as leading trivia.
+
+import bindgen_lex;
+import bindgen_pp;
+import string;
+import array;
+import result;
+
+export struct BindField {
+    string type_name;   // Phorm type text
+    string name;
+    string trailing_comment;
+};
+
+export struct BindStruct {
+    string name;
+    BindField[] fields;
+    string leading_comment;
+    bool is_typedef_alias; // typedef struct X X → just the struct
+    // Position in the header, shared with typedefs so the two can be emitted
+    // INTERLEAVED. Phorm's type checker is single-pass with no forward
+    // declarations, and a struct field can name a typedef alias just as an
+    // alias can name a struct -- so neither kind can be emitted as a block.
+    // C already requires declaration-before-use, which makes source order a
+    // valid ordering for anything a C compiler accepted.
+    int order;
+};
+
+export struct BindEnumVariant {
+    string name;
+    string value; // empty if implicit
+};
+
+export struct BindEnum {
+    string name;
+    BindEnumVariant[] variants;
+    string leading_comment;
+};
+
+export struct BindConst {
+    string name;
+    string value;
+    string type_name; // int or u32 guess
+    string leading_comment;
+};
+
+export struct BindParam {
+    string type_name;
+    string name;
+};
+
+export struct BindFunc {
+    string name;
+    string ret_type;
+    BindParam[] params;
+    string leading_comment;
+    bool is_variadic;
+};
+
+export struct BindTypedef {
+    string name;
+    string alias_of;           // simple alias
+    bool is_fn_ptr;
+    string fn_ret;
+    BindParam[] fn_params;
+    string leading_comment;
+    int order;                 // see BindStruct.order
+};
+
+export struct BindGlobal {
+    string name;
+    string type_name;          // often a PFN typedef name
+    string leading_comment;
+};
+
+export struct BindIR {
+    BindStruct[] structs;
+    BindEnum[] enums;
+    BindConst[] consts;
+    BindFunc[] funcs;
+    BindTypedef[] typedefs;
+    BindGlobal[] globals;
+    string[] strip_log;
+    // Set when a designated initializer was emitted as `.{ name: value }`,
+    // which is a #literal handler owned by the `structs` module. The import is
+    // emitted CONDITIONALLY, so a header using no designators still produces
+    // bindings with no module dependency at all.
+    bool needs_structs;
+};
+
+struct ParseCursor {
+    CToken[]* toks;
+    size_t i;
+    string[] ignore_attrs;
+    string[] strip_log;
+    string pending_comment;
+};
+
+function at_end(ParseCursor* c) -> bool {
+    return c.i >= len(*c.toks) || (*c.toks)[c.i].kind == CTokKind::Eof;
+}
+
+function peek_kind(ParseCursor* c) -> CTokKind {
+    if (at_end(c)) { return CTokKind::Eof; }
+    return (*c.toks)[c.i].kind;
+}
+
+function peek_text(ParseCursor* c) -> string {
+    if (at_end(c)) { return ""; }
+    return (*c.toks)[c.i].text;
+}
+
+function peek_line(ParseCursor* c) -> int {
+    if (at_end(c)) { return 0; }
+    return (*c.toks)[c.i].line;
+}
+
+function advance(ParseCursor* c) -> void {
+    if (!at_end(c)) { c.i += 1; }
+}
+
+function skip_comments_collect(ParseCursor* c) -> void {
+    while (!at_end(c) && tok_is_comment(peek_kind(c))) {
+        // Leading comment: keep the author's line breaks. The trailing-comment
+        // site below still flattens, because that one has to fit on a field line.
+        string line = comment_to_phorm_block(peek_text(c));
+        if (len(c.pending_comment) > 0) {
+            c.pending_comment = `{c.pending_comment}\n{line}`;
+        } else {
+            c.pending_comment = line;
+        }
+        advance(c);
+    }
+}
+
+function take_comment(ParseCursor* c) -> string {
+    string s = c.pending_comment;
+    c.pending_comment = "";
+    return s;
+}
+
+function is_ignored_attr(ParseCursor* c, string id) -> bool {
+    for (size_t i = 0; i < len(c.ignore_attrs); ++i) {
+        if (c.ignore_attrs[i] == id) { return true; }
+    }
+    // built-in noise
+    if (id == "extern" || id == "static" || id == "inline" || id == "const" ||
+        id == "volatile" || id == "restrict" ||
+        id == "APIENTRY" || id == "APIENTRYP" || id == "GLAPI" || id == "WINGDIAPI" ||
+        id == "__cdecl" || id == "__stdcall" || id == "__declspec") {
+        return true;
+    }
+    return false;
+}
+
+function map_base_type(string cname) -> string {
+    if (cname == "void") { return "void"; }
+    if (cname == "char") { return "char"; }
+    if (cname == "bool" || cname == "_Bool") { return "bool"; }
+    if (cname == "float") { return "float"; }
+    if (cname == "double") { return "double"; }
+    if (cname == "size_t") { return "size_t"; }
+    if (cname == "int") { return "int"; }
+    if (cname == "short") { return "i16"; }
+    // `long` STAYS `long`: emit a fixed-width Phorm type only where the C type
+    // has a fixed width on every target, and defer to the C-named primitive
+    // where it does not.
+    //
+    // `long` is the only integer that actually varies -- 32 bits on Windows
+    // (LLP64), 64 on Linux and macOS (LP64) -- so choosing a width at GENERATION
+    // time would bake the generator's host into a checked-in file. `long` is a
+    // primitive sized `sizeof(long)` (type_registry.cpp, the "C types" block),
+    // so emitting the name keeps the generated text identical on both platforms.
+    //
+    // short / long long keep their fixed-width spellings because they ARE fixed
+    // on every target we build for, and i16 / i64 say so unambiguously.
+    if (cname == "long") { return "long"; }
+    if (cname == "ulong") { return "ulong"; }
+    if (cname == "longlong") { return "i64"; }
+    if (cname == "int8_t" || cname == "i8") { return "i8"; }
+    if (cname == "int16_t" || cname == "i16") { return "i16"; }
+    if (cname == "int32_t" || cname == "i32") { return "int"; }
+    if (cname == "int64_t" || cname == "i64") { return "i64"; }
+    if (cname == "uint8_t" || cname == "u8") { return "u8"; }
+    if (cname == "uint16_t" || cname == "u16") { return "u16"; }
+    if (cname == "uint32_t" || cname == "u32") { return "u32"; }
+    if (cname == "uint64_t" || cname == "u64") { return "u64"; }
+    return cname; // user typedef / struct tag (GLenum, Point, …)
+}
+
+// Parse a type + optional declarator name. Very simplified C type grammar.
+// Handles: [attr]* [unsigned] basetype [*]* name?  and function-pointer form
+//   ret (CALLCONV * name)(params)
+struct TypeName {
+    string type_name;
+    string base_type; // mapped base without declarator stars (for multi-decl)
+    int stars;        // pointer/array stars on this declarator
+    string name;
+    bool is_fn_ptr;
+    string fn_ret;
+    BindParam[] fn_params;
+    bool ok;
+    bool stripped;
+};
+
+function apply_stars(string base, int stars) -> string {
+    string t = base;
+    for (int s = 0; s < stars; ++s) {
+        if (t == "void") { t = "u8*"; }
+        else if (t == "void*") { t = "u8*"; }
+        else { t = `{t}*`; }
+    }
+    if (t == "void*") { t = "u8*"; }
+    return t;
+}
+
+// allow_fn_ptr=false for parameter lists (avoids mutual recursion / nested pfn).
+function parse_type_and_name_impl(ParseCursor* c, bool allow_fn_ptr) -> TypeName {
+    TypeName tn;
+    tn.ok = false;
+    tn.is_fn_ptr = false;
+    skip_comments_collect(c);
+
+    // Skip ignored attrs / storage / cv
+    while (!at_end(c) && peek_kind(c) == CTokKind::Ident && is_ignored_attr(c, peek_text(c))) {
+        string a = peek_text(c);
+        advance(c);
+        // __declspec(dllexport)
+        if (a == "__declspec" && peek_kind(c) == CTokKind::LParen) {
+            advance(c);
+            int depth = 1;
+            while (!at_end(c) && depth > 0) {
+                if (peek_kind(c) == CTokKind::LParen) { ++depth; }
+                else if (peek_kind(c) == CTokKind::RParen) { --depth; }
+                advance(c);
+            }
+        }
+        skip_comments_collect(c);
+    }
+
+    // struct/enum Tag  OR  basetype
+    string base = "";
+    if (!at_end(c) && peek_kind(c) == CTokKind::Ident &&
+        (peek_text(c) == "struct" || peek_text(c) == "enum" || peek_text(c) == "union")) {
+        string kw = peek_text(c);
+        advance(c);
+        skip_comments_collect(c);
+        if (kw == "union") {
+            push(&c.strip_log, `line {peek_line(c)}: union stripped`);
+            tn.stripped = true;
+            return tn;
+        }
+        if (peek_kind(c) == CTokKind::Ident) {
+            base = peek_text(c);
+            advance(c);
+        } else {
+            base = "_anon";
+        }
+    } else if (!at_end(c) && peek_kind(c) == CTokKind::Ident) {
+        // Accumulate a multi-keyword integer type: `unsigned long long int`.
+        //
+        // COUNT the widths rather than remembering the last keyword seen: the
+        // `int` in `long int` must not overwrite the `long`, and `long long`
+        // must stay distinct from `long`. A 32-bit GLsizeiptr is not a cosmetic
+        // wrong type: glBufferData's size is passed in a register and the driver
+        // reads 64 bits of it.
+        bool is_unsigned = false;
+        int long_count = 0;
+        bool saw_short = false;
+        while (!at_end(c) && peek_kind(c) == CTokKind::Ident) {
+            string id = peek_text(c);
+            if (id == "unsigned") { is_unsigned = true; advance(c); skip_comments_collect(c); continue; }
+            if (id == "signed") { advance(c); skip_comments_collect(c); continue; }
+            if (id == "long") {
+                long_count += 1; base = "long";
+                advance(c); skip_comments_collect(c); continue;
+            }
+            if (id == "short") {
+                saw_short = true; base = "short";
+                advance(c); skip_comments_collect(c); continue;
+            }
+            if (id == "int" || id == "char") {
+                // `int` is the filler in `long int` / `short int` and must not
+                // displace the width keyword that gives the type its size.
+                if (len(base) == 0) { base = id; }
+                advance(c); skip_comments_collect(c); continue;
+            }
+            // Already have a base type -- this Ident is the declarator name.
+            if (len(base) > 0) { break; }
+            base = id;
+            advance(c);
+            break;
+        }
+        if (long_count >= 2) { base = "longlong"; }
+        else if (saw_short) { base = "short"; }
+        if (is_unsigned) {
+            if (base == "char") { base = "u8"; }
+            else if (base == "short") { base = "u16"; }
+            else if (base == "longlong") { base = "u64"; }
+            // `unsigned long` follows `long`: platform-variable, so it keeps the
+            // C-named primitive rather than being pinned to u32 here.
+            else if (base == "long") { base = "ulong"; }
+            else if (base == "int" || len(base) == 0) { base = "u32"; }
+        }
+    } else {
+        return tn;
+    }
+
+    string mapped = map_base_type(base);
+    skip_comments_collect(c);
+
+    // Pointer stars before name — OR function pointer: ( * Name )(
+    int stars = 0;
+    while (!at_end(c) && peek_kind(c) == CTokKind::Star) {
+        ++stars;
+        advance(c);
+        skip_comments_collect(c);
+        // skip ignored attrs between stars (APIENTRYP expands to empty or *)
+        while (!at_end(c) && peek_kind(c) == CTokKind::Ident && is_ignored_attr(c, peek_text(c))) {
+            advance(c);
+            skip_comments_collect(c);
+        }
+    }
+
+    // Function pointer: ( [attrs] * name ) ( params )
+    if (allow_fn_ptr && !at_end(c) && peek_kind(c) == CTokKind::LParen) {
+        advance(c);
+        skip_comments_collect(c);
+        while (!at_end(c) && peek_kind(c) == CTokKind::Ident && is_ignored_attr(c, peek_text(c))) {
+            advance(c);
+            skip_comments_collect(c);
+        }
+        while (!at_end(c) && peek_kind(c) == CTokKind::Star) {
+            advance(c);
+            skip_comments_collect(c);
+        }
+        if (!at_end(c) && peek_kind(c) == CTokKind::Ident) {
+            tn.name = peek_text(c);
+            advance(c);
+        }
+        skip_comments_collect(c);
+        if (at_end(c) || peek_kind(c) != CTokKind::RParen) { return tn; }
+        advance(c);
+        skip_comments_collect(c);
+        if (at_end(c) || peek_kind(c) != CTokKind::LParen) { return tn; }
+        advance(c);
+        tn.is_fn_ptr = true;
+        tn.fn_ret = mapped;
+        for (int s = 0; s < stars; ++s) { tn.fn_ret = `{tn.fn_ret}*`; }
+        if (tn.fn_ret == "void*") { tn.fn_ret = "u8*"; }
+        // Inline param list (calls impl with allow_fn_ptr=false)
+        skip_comments_collect(c);
+        if (!at_end(c) && peek_kind(c) == CTokKind::Ident && peek_text(c) == "void") {
+            size_t save = c.i;
+            advance(c);
+            skip_comments_collect(c);
+            if (!at_end(c) && peek_kind(c) == CTokKind::RParen) {
+                advance(c);
+                tn.type_name = "";
+                tn.ok = true;
+                return tn;
+            }
+            c.i = save;
+        }
+        if (!at_end(c) && peek_kind(c) == CTokKind::RParen) {
+            advance(c);
+            tn.type_name = "";
+            tn.ok = true;
+            return tn;
+        }
+        while (!at_end(c)) {
+            if (peek_kind(c) == CTokKind::Ellipsis) {
+                advance(c);
+                skip_comments_collect(c);
+                if (!at_end(c) && peek_kind(c) == CTokKind::RParen) { advance(c); }
+                tn.type_name = "";
+                tn.ok = true;
+                return tn;
+            }
+            TypeName pt = parse_type_and_name_impl(c, false);
+            if (!pt.ok) { return tn; }
+            BindParam p;
+            p.type_name = pt.type_name;
+            p.name = len(pt.name) > 0 ? pt.name : `arg{len(tn.fn_params)}`;
+            push(&tn.fn_params, p);
+            skip_comments_collect(c);
+            if (!at_end(c) && peek_kind(c) == CTokKind::Comma) {
+                advance(c);
+                skip_comments_collect(c);
+                continue;
+            }
+            if (!at_end(c) && peek_kind(c) == CTokKind::RParen) {
+                advance(c);
+                tn.type_name = "";
+                tn.ok = true;
+                return tn;
+            }
+            return tn;
+        }
+        return tn;
+    }
+
+    // Optional name
+    if (!at_end(c) && peek_kind(c) == CTokKind::Ident) {
+        tn.name = peek_text(c);
+        advance(c);
+    }
+
+    // Trailing array brackets — treat as pointer
+    while (!at_end(c) && peek_kind(c) == CTokKind::LBracket) {
+        ++stars;
+        advance(c);
+        while (!at_end(c) && peek_kind(c) != CTokKind::RBracket) { advance(c); }
+        if (!at_end(c) && peek_kind(c) == CTokKind::RBracket) { advance(c); }
+    }
+
+    tn.base_type = mapped;
+    tn.stars = stars;
+    tn.type_name = apply_stars(mapped, stars);
+    tn.ok = true;
+    return tn;
+}
+
+function parse_type_and_name(ParseCursor* c) -> TypeName {
+    return parse_type_and_name_impl(c, true);
+}
+
+function parse_param_list(ParseCursor* c, BindParam[]* params) -> bool {
+    skip_comments_collect(c);
+    if (!at_end(c) && peek_kind(c) == CTokKind::Ident && peek_text(c) == "void") {
+        size_t save = c.i;
+        advance(c);
+        skip_comments_collect(c);
+        if (!at_end(c) && peek_kind(c) == CTokKind::RParen) {
+            advance(c);
+            return true;
+        }
+        c.i = save;
+    }
+    if (!at_end(c) && peek_kind(c) == CTokKind::RParen) {
+        advance(c);
+        return true;
+    }
+    while (!at_end(c)) {
+        if (peek_kind(c) == CTokKind::Ellipsis) {
+            advance(c);
+            skip_comments_collect(c);
+            if (!at_end(c) && peek_kind(c) == CTokKind::RParen) { advance(c); }
+            return true;
+        }
+        TypeName pt = parse_type_and_name_impl(c, false);
+        if (!pt.ok) { return false; }
+        BindParam p;
+        p.type_name = pt.type_name;
+        p.name = len(pt.name) > 0 ? pt.name : `arg{len(*params)}`;
+        push(params, p);
+        skip_comments_collect(c);
+        if (!at_end(c) && peek_kind(c) == CTokKind::Comma) {
+            advance(c);
+            skip_comments_collect(c);
+            continue;
+        }
+        if (!at_end(c) && peek_kind(c) == CTokKind::RParen) {
+            advance(c);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+function skip_until_semi(ParseCursor* c) -> void {
+    int depth = 0;
+    while (!at_end(c)) {
+        CTokKind k = peek_kind(c);
+        if (k == CTokKind::LBrace) { ++depth; }
+        if (k == CTokKind::RBrace) { --depth; }
+        if (k == CTokKind::Semi && depth <= 0) { advance(c); return; }
+        advance(c);
+    }
+}
+
+function parse_struct_body(ParseCursor* c, BindStruct* s) -> bool {
+    if (at_end(c) || peek_kind(c) != CTokKind::LBrace) { return false; }
+    advance(c);
+    while (!at_end(c) && peek_kind(c) != CTokKind::RBrace) {
+        skip_comments_collect(c);
+        if (peek_kind(c) == CTokKind::RBrace) { break; }
+        // Bitfields — strip the whole statement
+        size_t save = c.i;
+        TypeName ft = parse_type_and_name(c);
+        if (!ft.ok) {
+            skip_until_semi(c);
+            continue;
+        }
+        if (!at_end(c) && peek_kind(c) == CTokKind::Colon) {
+            // `int flags : 3;` — not supported
+            c.i = save;
+            push(&c.strip_log, `line {peek_line(c)}: bitfield stripped`);
+            skip_until_semi(c);
+            continue;
+        }
+
+        // First declarator (already have name from parse_type_and_name).
+        // Multi-declarators share the *base* type; stars are per-name
+        // (`int *left, *right` → two `int*`, not `int*` + `int**`).
+        string shared_base = len(ft.base_type) > 0 ? ft.base_type : ft.type_name;
+        BindField[] pending;
+        BindField f0;
+        f0.type_name = ft.type_name;
+        f0.name = ft.name;
+        push(&pending, f0);
+
+        // Multi-declarators: `float m0, m4, m8, m12;` / `int *a, *b;`
+        while (!at_end(c) && peek_kind(c) == CTokKind::Comma) {
+            advance(c);
+            skip_comments_collect(c);
+            int decl_stars = 0;
+            while (!at_end(c) && peek_kind(c) == CTokKind::Star) {
+                decl_stars += 1;
+                advance(c);
+                skip_comments_collect(c);
+            }
+            if (at_end(c) || peek_kind(c) != CTokKind::Ident) { break; }
+            BindField f;
+            f.type_name = apply_stars(shared_base, decl_stars);
+            f.name = peek_text(c);
+            advance(c);
+            push(&pending, f);
+        }
+
+        if (!at_end(c) && peek_kind(c) == CTokKind::Semi) { advance(c); }
+        // Trailing trivia applies to the last declarator on the line
+        string trail = "";
+        if (!at_end(c) && tok_is_comment(peek_kind(c))) {
+            trail = comment_to_phorm_line(peek_text(c));
+            advance(c);
+        }
+        if (len(pending) > 0 && len(trail) > 0) {
+            pending[len(pending) - 1].trailing_comment = trail;
+        }
+        for (size_t pi = 0; pi < len(pending); ++pi) {
+            push(&s.fields, pending[pi]);
+        }
+    }
+    if (!at_end(c) && peek_kind(c) == CTokKind::RBrace) { advance(c); }
+    return true;
+}
+
+function parse_enum_body(ParseCursor* c, BindEnum* e) -> bool {
+    if (at_end(c) || peek_kind(c) != CTokKind::LBrace) { return false; }
+    advance(c);
+    while (!at_end(c) && peek_kind(c) != CTokKind::RBrace) {
+        skip_comments_collect(c);
+        if (peek_kind(c) == CTokKind::RBrace) { break; }
+        if (peek_kind(c) != CTokKind::Ident) { advance(c); continue; }
+        BindEnumVariant v;
+        v.name = peek_text(c);
+        advance(c);
+        skip_comments_collect(c);
+        if (!at_end(c) && peek_kind(c) == CTokKind::Eq) {
+            advance(c);
+            skip_comments_collect(c);
+            // Capture the WHOLE initializer, not one token. Taking only `B` of
+            // `A = B | C` would leave `| C` in the stream and read the next
+            // identifier as ANOTHER enumerator, shifting every auto-incremented
+            // value after it while the output still compiles.
+            //
+            // Scanning to the closing ',' or '}' at paren depth 0 is what C's
+            // own grammar says an enumerator initializer is.
+            int depth = 0;
+            string expr;
+            while (!at_end(c)) {
+                CTokKind k = peek_kind(c);
+                if (depth == 0 && (k == CTokKind::Comma || k == CTokKind::RBrace)) { break; }
+                if (k == CTokKind::LParen) { depth += 1; }
+                if (k == CTokKind::RParen) { depth -= 1; }
+                if (!tok_is_comment(k)) {
+                    string t = peek_text(c);
+                    if (len(t) > 0) {
+                        // Space-separated so `1 << 2` cannot glue into a token
+                        // that means something else.
+                        if (len(expr) > 0) { append(expr, " "); }
+                        append(expr, t);
+                    }
+                }
+                advance(c);
+            }
+            v.value = expr;
+        }
+        push(&e.variants, v);
+        skip_comments_collect(c);
+        if (!at_end(c) && peek_kind(c) == CTokKind::Comma) { advance(c); }
+    }
+    if (!at_end(c) && peek_kind(c) == CTokKind::RBrace) { advance(c); }
+    return true;
+}
+
+export function parse_decls(CToken[]* toks, string[] ignore_attrs, MacroDef[] int_defines,
+                            MacroDef[] alias_defines,
+                            CompoundLitDef[] compound_lits) -> Result<string, BindIR> {
+    ParseCursor c;
+    c.toks =@ toks;
+    c.i = 0;
+    c.ignore_attrs = ignore_attrs;
+    BindIR ir;
+
+    for (size_t di = 0; di < len(int_defines); ++di) {
+        BindConst kc;
+        kc.name = int_defines[di].name;
+        kc.value = int_defines[di].body[0].text;
+        kc.type_name = (int_defines[di].body[0].kind == CTokKind::FloatLit) ? "float" : "int";
+        // skip private-looking and empty API noise
+        if (charAt(kc.name, 0) == '_') { continue; }
+        push(&ir.consts, kc);
+    }
+    for (size_t ci = 0; ci < len(compound_lits); ++ci) {
+        CompoundLitDef* cl = &compound_lits[ci];
+        if (charAt(cl.name, 0) == '_') { continue; }
+        BindConst kc;
+        kc.name = cl.name;
+        kc.type_name = cl.type_name;
+        string args = "";
+        for (size_t ei = 0; ei < len(cl.elems); ++ei) {
+            if (ei > 0) { append(args, ", "); }
+            if (cl.designated) { append(args, `{cl.names[ei]}: {cl.elems[ei]}`); }
+            else { append(args, cl.elems[ei]); }
+        }
+        if (cl.designated) {
+            // A C designator names its FIELD, which is exactly what the structs
+            // module's `.{ name: value }` form takes -- so no field ORDER is
+            // needed, which matters because the struct may not be parsed yet.
+            // Fields the initializer omits zero-init, matching C's semantics
+            // for a partial designated initializer.
+            //
+            // This is emitted straight into a global const, so __phorm_init
+            // needs a scope (irgen.cpp): `.{}` expands to a block expression
+            // declaring a temporary.
+            kc.value = `.{{{args}}}`;
+            ir.needs_structs = true;
+        } else {
+            // Phorm struct literal: Type{e0, e1, ...}, any arity.
+            kc.value = `{cl.type_name}{{{args}}}`;
+        }
+        push(&ir.consts, kc);
+    }
+
+    while (!at_end(&c)) {
+        skip_comments_collect(&c);
+        if (at_end(&c)) { break; }
+        string lead = take_comment(&c);
+
+        // typedef ...
+        if (peek_kind(&c) == CTokKind::Ident && peek_text(&c) == "typedef") {
+            advance(&c);
+            skip_comments_collect(&c);
+
+            // typedef struct [Tag] { ... } Name;
+            if (peek_kind(&c) == CTokKind::Ident && peek_text(&c) == "struct") {
+                advance(&c);
+                skip_comments_collect(&c);
+                BindStruct s;
+                s.leading_comment = lead;
+                if (peek_kind(&c) == CTokKind::Ident) {
+                    s.name = peek_text(&c);
+                    advance(&c);
+                }
+                skip_comments_collect(&c);
+                if (peek_kind(&c) == CTokKind::LBrace) {
+                    parse_struct_body(&c, &s);
+                    skip_comments_collect(&c);
+                    if (peek_kind(&c) == CTokKind::Ident) {
+                        s.name = peek_text(&c); // typedef name wins
+                        advance(&c);
+                    }
+                    if (peek_kind(&c) == CTokKind::Semi) { advance(&c); }
+                    // Combined count is strictly increasing across BOTH arrays,
+                    // since each push bumps exactly one -- so this is the
+                    // declaration's position among all type decls, with no
+                    // counter to thread through the parser.
+                    s.order = int(len(ir.structs) + len(ir.typedefs));
+                    push(&ir.structs, s);
+                    continue;
+                }
+                // typedef struct Tag Alias;
+                if (peek_kind(&c) == CTokKind::Ident) {
+                    BindTypedef td;
+                    td.leading_comment = lead;
+                    td.name = peek_text(&c);
+                    td.alias_of = s.name;
+                    advance(&c);
+                    if (peek_kind(&c) == CTokKind::Semi) { advance(&c); }
+                    td.order = int(len(ir.structs) + len(ir.typedefs));
+                    push(&ir.typedefs, td);
+                    continue;
+                }
+            }
+
+            // typedef enum ...
+            if (peek_kind(&c) == CTokKind::Ident && peek_text(&c) == "enum") {
+                advance(&c);
+                skip_comments_collect(&c);
+                BindEnum e;
+                e.leading_comment = lead;
+                if (peek_kind(&c) == CTokKind::Ident) {
+                    e.name = peek_text(&c);
+                    advance(&c);
+                }
+                skip_comments_collect(&c);
+                if (peek_kind(&c) == CTokKind::LBrace) {
+                    parse_enum_body(&c, &e);
+                    skip_comments_collect(&c);
+                    if (peek_kind(&c) == CTokKind::Ident) {
+                        e.name = peek_text(&c);
+                        advance(&c);
+                    }
+                    if (peek_kind(&c) == CTokKind::Semi) { advance(&c); }
+                    push(&ir.enums, e);
+                    continue;
+                }
+            }
+
+            // typedef type ... (incl PFN)
+            TypeName tn = parse_type_and_name(&c);
+            if (tn.stripped) { skip_until_semi(&c); continue; }
+            if (!tn.ok) { skip_until_semi(&c); continue; }
+            BindTypedef td;
+            td.leading_comment = lead;
+            td.name = tn.name;
+            if (tn.is_fn_ptr) {
+                td.is_fn_ptr = true;
+                td.fn_ret = tn.fn_ret;
+                td.fn_params = tn.fn_params;
+            } else {
+                td.alias_of = tn.type_name;
+            }
+            skip_comments_collect(&c);
+            if (peek_kind(&c) == CTokKind::Semi) { advance(&c); }
+            if (len(td.name) > 0) {
+                td.order = int(len(ir.structs) + len(ir.typedefs));
+                push(&ir.typedefs, td);
+            }
+            continue;
+        }
+
+        // struct Tag { ... };
+        if (peek_kind(&c) == CTokKind::Ident && peek_text(&c) == "struct") {
+            advance(&c);
+            skip_comments_collect(&c);
+            BindStruct s;
+            s.leading_comment = lead;
+            if (peek_kind(&c) == CTokKind::Ident) {
+                s.name = peek_text(&c);
+                advance(&c);
+            }
+            skip_comments_collect(&c);
+            if (peek_kind(&c) == CTokKind::LBrace) {
+                parse_struct_body(&c, &s);
+                if (peek_kind(&c) == CTokKind::Semi) { advance(&c); }
+                s.order = int(len(ir.structs) + len(ir.typedefs));
+                push(&ir.structs, s);
+            } else {
+                skip_until_semi(&c);
+            }
+            continue;
+        }
+
+        // enum Tag { ... };
+        if (peek_kind(&c) == CTokKind::Ident && peek_text(&c) == "enum") {
+            advance(&c);
+            skip_comments_collect(&c);
+            BindEnum e;
+            e.leading_comment = lead;
+            if (peek_kind(&c) == CTokKind::Ident) {
+                e.name = peek_text(&c);
+                advance(&c);
+            }
+            skip_comments_collect(&c);
+            if (peek_kind(&c) == CTokKind::LBrace) {
+                parse_enum_body(&c, &e);
+                if (peek_kind(&c) == CTokKind::Semi) { advance(&c); }
+                push(&ir.enums, e);
+            } else {
+                skip_until_semi(&c);
+            }
+            continue;
+        }
+
+        // Function or global: type name ( params ) ;  OR  type name ;
+        TypeName tn = parse_type_and_name(&c);
+        if (tn.stripped) { skip_until_semi(&c); continue; }
+        if (!tn.ok) {
+            // unknown — skip token to avoid infinite loop
+            advance(&c);
+            continue;
+        }
+        skip_comments_collect(&c);
+        if (!at_end(&c) && peek_kind(&c) == CTokKind::LParen) {
+            // function
+            advance(&c);
+            BindFunc f;
+            f.leading_comment = lead;
+            f.name = tn.name;
+            f.ret_type = tn.type_name;
+            f.is_variadic = false;
+            // detect ellipsis inside parse_param_list — scan manually
+            size_t save = c.i;
+            if (!parse_param_list(&c, &f.params)) {
+                c.i = save;
+                skip_until_semi(&c);
+                continue;
+            }
+            // check for ... was consumed; mark variadic if last strip
+            skip_comments_collect(&c);
+            if (peek_kind(&c) == CTokKind::Semi) { advance(&c); }
+            if (len(f.name) > 0) { push(&ir.funcs, f); }
+            continue;
+        }
+        // global variable (GLAD: PFNGLCLEARPROC glad_glClear;)
+        if (len(tn.name) > 0) {
+            BindGlobal g;
+            g.leading_comment = lead;
+            g.name = tn.name;
+            g.type_name = tn.type_name;
+            push(&ir.globals, g);
+        }
+        if (peek_kind(&c) == CTokKind::Semi) { advance(&c); }
+        else if (peek_kind(&c) == CTokKind::Comma) {
+            // multi-decl — skip rest of statement for v1
+            skip_until_semi(&c);
+        } else {
+            skip_until_semi(&c);
+        }
+    }
+
+    apply_global_aliases(&ir, alias_defines);
+    ir.strip_log = c.strip_log;
+    return Result<string, BindIR>::ok(ir);
+}
+
+// `#define glClear glad_glClear` renames the global, rather than being dropped.
+//
+// The C prefix exists to dodge a C problem: <GL/gl.h> already declares glClear
+// and opengl32 exports it, so GLAD cannot name its pointer that. Phorm has no
+// system GL header and no implicit link, so the name is free and the `#define`
+// is simply the header telling us which name the declaration is meant to carry.
+//
+// The alias states the mapping, so the loader passes get_proc() the name it
+// already has rather than guessing the symbol by stripping a prefix.
+//
+// Globals only -- the loader-target case, and the one every GLAD-shaped header
+// uses; nothing needs it for funcs or consts.
+function apply_global_aliases(BindIR* ir, MacroDef[] aliases) -> void {
+    for (size_t a = 0; a < len(aliases); ++a) {
+        string alias = aliases[a].name;
+        string target = aliases[a].body[0].text;
+        if (alias == target) { continue; }
+        // A header is arbitrary input, so refuse rather than produce a
+        // duplicate: the alias name must not already be spoken for.
+        if (ir_declares(ir, alias)) { continue; }
+        for (size_t i = 0; i < len(ir.globals); ++i) {
+            if (ir.globals[i].name == target) {
+                ir.globals[i].name = alias;
+                break;
+            }
+        }
+    }
+}
+
+// Every name the emitted module will bind, so an alias cannot collide with one.
+function ir_declares(BindIR* ir, string name) -> bool {
+    for (size_t i = 0; i < len(ir.globals); ++i) {
+        if (ir.globals[i].name == name) { return true; }
+    }
+    for (size_t i = 0; i < len(ir.funcs); ++i) {
+        if (ir.funcs[i].name == name) { return true; }
+    }
+    for (size_t i = 0; i < len(ir.consts); ++i) {
+        if (ir.consts[i].name == name) { return true; }
+    }
+    for (size_t i = 0; i < len(ir.typedefs); ++i) {
+        if (ir.typedefs[i].name == name) { return true; }
+    }
+    for (size_t i = 0; i < len(ir.structs); ++i) {
+        if (ir.structs[i].name == name) { return true; }
+    }
+    for (size_t i = 0; i < len(ir.enums); ++i) {
+        if (ir.enums[i].name == name) { return true; }
+    }
+    return false;
+}

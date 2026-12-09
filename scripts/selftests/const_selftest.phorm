@@ -1,0 +1,269 @@
+// Self-test: const semantics — observable behavior of read-only borrows and
+// value-const transparency. The four [const][typecheck] negative cases
+// (reassigning a const local / const value param, writing through a const
+// binder, passing a const binder to a mutable T*) are in conphorm/test_const.cpp
+// -- they assert compile diagnostics.
+import string;
+import array;
+import testkit;
+
+// value-const transparency
+function cv_g(const int x) -> int {
+    int y = x;          // copy-init const int -> int
+    int z = x + 1;      // arithmetic on const value yields a plain int rvalue
+    return y * 100 + z;
+}
+function dbl(int x) -> int { return x * 2; }
+function cv_h(const int x) -> int { return dbl(x); }         // const int arg -> int param
+// --- const container readers -------------------------------------------
+//
+// Each takes a CONST receiver: the call sites in main() pass a mutable
+// container, so these only compile if a mutable argument binds to a const
+// parameter AND the const reader resolves inside.
+
+function clen(const Array<int> a) -> size_t { return len(a); }
+function cat(const Array<int> a, size_t i) -> int { return *at(a, i); }
+function cidx(const Array<int> a, size_t i) -> int { return a[i]; }
+function cfront(const Array<int> a) -> int { return *front(a); }
+function cback(const Array<int> a) -> int { return *back(a); }
+function ccontains(const Array<int> a, int v) -> bool { return contains(a, v); }
+function cfind(const Array<int> a, int v) -> size_t { return find(a, v); }
+
+// Walks the elements through raw pointer arithmetic on a const receiver. Sums
+// 0+10+...+70 == 280; a sizeof(T*) stride reads past the end and sums garbage.
+function cwalk(const Array<int> a) -> int {
+    int total = 0;
+    size_t n = len(a);
+    for 0..n : i { total += *(a.ptr +@ i); }
+    return total;
+}
+
+// The POSTFIX const spelling of the read-only array; the prefix `const int[]` is the same type,
+// `const Array<int>`, because the type suffix applies before a leading const.
+function clen_postfix(int[] const a) -> size_t { return len(a); }
+function clen_prefix(const int[] a) -> size_t { return len(a); }
+
+// A `char*` literal reaching a `const string` parameter needs the converting
+// constructor to be looked up on the UNWRAPPED target.
+function takes_const_string(const string s) -> size_t { return len(s); }
+
+function slen(const string s) -> size_t {
+    string t = s;               // copy-construct from const string
+    return len(t) + len(s);
+}
+
+// const container-for binder helpers
+function take_int(int x) -> int { return x * 2; }
+// `const`: a by-value string is a borrow, which takes a const argument (the binder below)
+// only when the parameter is const.
+function shout(const string s) -> size_t { return len(s) + 100; }
+
+// const T* borrow: deref reads the value
+function cread(const int* p) -> int { return p + 10; }       // p auto-derefs to int
+// A pointer-to-const advances by any step with `+=@` / `-=@`, as with `++@`: the pointer
+// moves, nothing is written through it.
+function cstep(const int* p, i64 n, i64 step) -> int {
+    int s = 0;
+    const int* q = p;
+    for 0..n : i {
+        s += q;
+        q +=@ step;
+    }
+    q -=@ step + 1;
+    return s * 10 + q;
+}
+
+// A copy constructor spelled with a CONST source. Registered raw, `const CBox*`
+// has a pointee of `CONST_(CBox)`, which never equals the bare struct type; a
+// declaration not recognised as the copy ctor makes `CBox b = a;` silently do a
+// field copy. The +100 is what tells the two apart.
+struct CBox { int v; }
+function CBox(int v) -> CBox { CBox b; b.v = v; return b; }
+function CBox(const CBox* src) -> CBox { CBox b; b.v = src.v + 100; return b; }
+
+// The two sides of the 8-byte boundary, for auto-ref into a const pointer. The
+// bodies read through the pointer in a LOOP on purpose: a trivial body is inlined
+// and a comptime-foldable one never dereferences, and either hides the defect.
+struct CSmall { int a; }                    // 4 bytes: packs into a register
+struct CBig   { i64 a; i64 b; int c; }      // > 8 bytes: already passed by address
+function creads(const CSmall* s) -> int { int t = 0; for 0..1 : i { t += s.a; } return t + 10; }
+function creadb(const CBig* b) -> int   { int t = 0; for 0..1 : i { t += int(b.a); } return t + 10; }
+
+// A constructor taking a read-only untyped pointer (`const u8*`, the const void*), given a typed
+// pointer-to-const: the conversion an ordinary call makes, which the constructor's own
+// fallback must make too.
+struct CView { const u8* ctx; }
+function CView(const u8* ctx) -> CView { CView w; w.ctx =@ ctx; return w; }
+function cview_read(const CBig* b) -> int {
+    CView w = b;
+    const CBig* back = w.ctx;
+    return int(back.a);
+}
+
+// A pointer cast keeps the operand's const, so const bytes are read through a wider view
+// (a hash's word loads, an array's length header) and stay read-only.
+// --- a const container of POINTERS: its readers hand back `const T* const*` ---
+//
+// A `const T**` converts to a `const T* const*` by adding const to the pointee, one pointer
+// level down. It was scored as a dereference instead (the pointee comparison met a `T`
+// against a `const T*` and took the value-to-pointer auto-ref), so the argument was loaded
+// once too often: `f(order[0])` on a `const Array<const R*>` passed the first eight bytes of
+// the R as its address (plato's calibration, 2026-11-18).
+struct CNamed { string name; int n; };
+#noinline function cnamed_len(const CNamed* r) -> int { return int(len(r.name)); }
+#noinline function cfirst(const CNamed* const* pp) -> int { return cnamed_len(*pp); }
+#noinline function cptr_index(const Array<const CNamed*> xs) -> int { return cnamed_len(xs[1]); }
+#noinline function cptr_at(const Array<const CNamed*> xs) -> int { return cnamed_len(*at(xs, 1)); }
+#noinline function cptr_walk(const Array<const CNamed*> xs) -> int {
+    int t = 0;
+    for xs : x, k {
+        t += cnamed_len(*x);
+        for 0..k : j { t += 100 * cnamed_len(xs[j]); }
+    }
+    return t;
+}
+
+function cast_word(const char* p) -> u32 { return *u32*(p); }
+function cast_step(const int* c) -> int { return *int*(u8*(c) +@ 4); }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- value-const transparency ---
+    fails += eq_i("const value param: read/copy/arith/return", cv_g(5), 506);
+    fails += eq_i("const value param feeds call/overload", cv_h(21), 42);
+    string hi = "hello";
+    fails += eq_z("const string value param: copy + len", slen(hi), 10);
+    const int k = 7;
+    fails += eq_i("const local reads/arith transparent", k * 2 + k, 21);
+
+    // --- const container-for binder auto-deref ---
+    int[] a1 = [10, 20, 30];
+    int s1 = 0;
+    for a1 : const v { s1 += v; }
+    fails += eq_i("const binder reads element in arithmetic", s1, 60);
+
+    int[] a2 = [-2, 5, -1, 8, 0, 3];
+    int pos = 0;
+    for a2 : const v { if (v > 0) { pos += v; } }
+    fails += eq_i("const binder compares element (signed-correct)", pos, 16);
+
+    int[] a3 = [10, 20, 30];
+    int s3 = 0;
+    for a3 : const v { s3 += take_int(v); }
+    fails += eq_i("const binder feeds by-value function param", s3, 120);
+
+    string[] words;
+    push(words, string("a"));
+    push(words, string("longest"));
+    push(words, string("bb"));
+    string best = words[0];
+    for words : const w { if (len(w) > len(best)) { best = w; } }
+    fails += ok("const string binder deep-copies on assign", best == "longest");
+
+    string[] words2;
+    push(words2, string("hi"));
+    size_t r = 0;
+    for words2 : const w { r += w.shout(); }
+    fails += eq_z("const string binder via UFCS receiver", r, 102);
+
+    // --- const T* borrow derefs to value ---
+    int x = 32;
+    fails += eq_i("const T* param derefs to value", cread(&x), 42);
+    {
+        // 1 + 3 + 5 = 9; q then sits at a[6], and -= 3 puts it on a[3] = 4
+        int<7> a = [1, 2, 3, 4, 5, 6, 7];
+        fails += eq_i("const T* advances with +=@ and -=@", cstep(&a[0], 3, 2), 94);
+    }
+
+    // AND WITHOUT THE `&`: auto-ref into a const pointer. If auto-ref scores
+    // non-const -> const as incompatible, it passes the argument BY VALUE and the
+    // callee dereferences the value.
+    //
+    // A STRUCT, not an `int`: auto-ref is rejected for a primitive whether the
+    // parameter is const or not. And BOTH SIZES: over 8 bytes a by-value large
+    // value is produced as an address anyway, so only the small one catches it.
+    CSmall cs; cs.a = 32;
+    CBig cbg; cbg.a = 32;
+    fails += eq_i("auto-ref into const T*, <= 8 bytes", creads(cs), 42);
+    fails += eq_i("auto-ref into const T*, > 8 bytes", creadb(cbg), 42);
+
+    // --- a copy ctor declared with a const source IS the copy ctor ---
+    CBox cb1 = 7;
+    CBox cb2 = cb1;
+    fails += eq_i("const-source copy ctor is recognised", cb2.v, 107);
+
+    // ========================================================================
+    // CONST CONTAINERS
+    // ========================================================================
+    //
+    // Const reached only through a container's const readers. The dangerous
+    // case is the pointer arithmetic: `+@` scaled by sizeof(T*) instead of
+    // sizeof(T) makes a const receiver read every SECOND element -- a wrong
+    // ANSWER, not a diagnostic, so it gets an element-by-element walk.
+
+    // --- reading a const Array through every accessor ---
+    {
+        int[] src;
+        for 0..8 : i { push(src, int(i) * 10); }
+        fails += eq_z("len through a const receiver", clen(src), 8);
+        fails += eq_i("at through a const receiver", cat(src, 3), 30);
+        fails += eq_i("operator [] through a const receiver", cidx(src, 5), 50);
+        fails += eq_i("front through a const receiver", cfront(src), 0);
+        fails += eq_i("back through a const receiver", cback(src), 70);
+        fails += ok("contains through a const receiver", ccontains(src, 40));
+        fails += eq_z("find through a const receiver", cfind(src, 60), 6);
+
+        // The stride: a `pointee()` that reads the const wrapper's base -- the
+        // pointer, not what it points at -- walks 8 bytes at a time and gets
+        // every odd index wrong.
+        fails += eq_i("const pointer arithmetic strides by the ELEMENT", cwalk(src), 280);
+    }
+
+    // --- both spellings are the read-only ARRAY ---
+    // `const int[]` and `int[] const` are both `const Array<int>`: the type suffix
+    // applies before a leading const.
+    {
+        int[] xs;
+        push(xs, 7); push(xs, 9);
+        fails += eq_z("postfix `int[] const` receiver", clen_postfix(xs), 2);
+        fails += eq_z("prefix `const int[]` receiver", clen_prefix(xs), 2);
+    }
+
+    // --- a char* literal into a const string parameter ---
+    // The converting constructor is registered on `string`, never on `const
+    // string`, so the lookup must use the unwrapped target.
+    fails += eq_z("char* literal converts to a const string param", takes_const_string("hello"), 5);
+
+    // --- a const T* into a constructor's const u8* parameter ---
+    {
+        CBig vb;
+        vb.a = 41;
+        fails += eq_i("const T* binds a constructor's const u8* param", cview_read(&vb), 41);
+    }
+
+    // --- a pointer cast of a const pointer reads through a const view ---
+    {
+        fails += ok("a const char* read as a const u32*", cast_word("abcd") == u32(0x64636261));
+        int<2> pair = [3, 9];
+        fails += eq_i("a const int* stepped through a const u8*", cast_step(&pair[0]), 9);
+    }
+
+    // --- a const container of pointers, and a T** where a T* const* is wanted ---
+    {
+        CNamed a;
+        a.name = "USD1DO";   // short: the string's bytes are inline, so a missing load reads them as an address
+        CNamed b;
+        b.name = "EUR3M";
+        const CNamed* pa = &a;
+        fails += eq_i("a const T** into a const T* const* parameter", cfirst(&pa), 6);
+        Array<const CNamed*> xs;
+        push(xs, &a);
+        push(xs, &b);
+        fails += eq_i("[] on a const array of pointers", cptr_index(xs), 5);
+        fails += eq_i("at on a const array of pointers", cptr_at(xs), 5);
+        fails += eq_i("for-each and [] over a const array of pointers", cptr_walk(xs), 6 + 5 + 100 * 6);
+    }
+
+    return fails;
+}

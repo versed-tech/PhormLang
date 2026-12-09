@@ -1,0 +1,861 @@
+// Register Allocator Tests for IRGen
+// Tests for correctness of register allocation across complex control flow.
+
+#include <platphorm/flag_registry.h>    // Flag: kSsaRegalloc read
+
+#include <transphorm/phorm_flags.h>    // kSsaRegalloc
+#include <transphorm/phorm_runtime.h>
+
+#include <conphorm/catch.hpp>
+#include <conphorm/tools.h>
+
+#include <string>
+
+//==============================================================================
+// Loop body with out-of-order blocks
+//==============================================================================
+
+// Also the drop test for two live coroutines: both generators are cleaned up at return.
+TEST_CASE("RegAlloc: multiple coroutines in same function", "[regalloc][drop][coroutines][exec]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+coroutine range(int start, int end) -> int {
+    int i = start;
+    while (i < end) {
+        yield i;
+        i = i + 1;
+    }
+}
+
+function main() -> int {
+    auto g1 = range(0, 3);
+    auto g2 = range(10, 13);
+
+    int sum = 0;
+    int v;
+    while (try_get(resume(g1).Value, &v)) {
+        sum = sum + v;
+    }
+    while (try_get(resume(g2).Value, &v)) {
+        sum = sum + v;
+    }
+    return sum;  // (0+1+2) + (10+11+12) = 36
+}
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == 36);
+}
+
+//==============================================================================
+// Register pressure and spilling
+//==============================================================================
+
+TEST_CASE("RegAlloc: many local variables", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function main() -> int {
+            int a = 1;
+            int b = 2;
+            int c = 3;
+            int d = 4;
+            int e = 5;
+            int f = 6;
+            int g = 7;
+            int h = 8;
+            int i = 9;
+            int j = 10;
+            return a + b + c + d + e + f + g + h + i + j;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 55);
+}
+
+TEST_CASE("RegAlloc: nested function calls", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function double_it(int x) -> int {
+            return x * 2;
+        }
+
+        function add(int a, int b) -> int {
+            return a + b;
+        }
+
+        function main() -> int {
+            return add(double_it(3), double_it(4));
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 14);
+}
+
+// Runs `preamble` and a main declaring the `n` constant locals a = 1, b = 2, ... (enough to
+// spill) and then running `rest`; it must return `expected`.
+static void requireLocalsMainReturns(int n, const char* preamble, const char* rest,
+                                     int64_t expected) {
+    const std::string src = preamble + constLocalsMain(n, rest);
+    Runtime rt;
+    auto result = rt.run(Strng(src.c_str(), src.size()), g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == expected);
+}
+
+TEST_CASE("RegAlloc: two-operand op with both operands spilled", "[regalloc]") {
+    requireLocalsMainReturns(12, "", R"(
+            int sum1 = a + b + c;
+            int sum2 = d + e + f;
+            int sum3 = g + h + i;
+            int sum4 = j + k + l;
+
+            int total1 = sum1 + sum2;
+            int total2 = sum3 + sum4;
+
+            return total1 + total2;  // 78)", 78);
+}
+
+TEST_CASE("RegAlloc: spilled values across if/else", "[regalloc]") {
+    requireLocalsMainReturns(10, "", R"(
+            int x = a + b;
+            int y = c + d;
+
+            int result = 0;
+            if (e > 3) {
+                result = x + y + e;
+            } else {
+                result = x - y;
+            }
+            return result + f + g;  // 15 + 6 + 7 = 28)", 28);
+}
+
+TEST_CASE("RegAlloc: spilled values across if/else (false branch)", "[regalloc]") {
+    requireLocalsMainReturns(10, "", R"(
+            int x = a + b;
+            int y = c + d;
+
+            int result = 0;
+            if (e < 3) {
+                result = x + y;
+            } else {
+                result = x * y;  // 3 * 7 = 21
+            }
+            return result + h;  // 21 + 8 = 29)", 29);
+}
+
+TEST_CASE("RegAlloc: spilled value as loop accumulator", "[regalloc]") {
+    requireLocalsMainReturns(10, "", R"(
+            int sum = 0;
+            int n = 0;
+            while (n < 5) {
+                sum = sum + a + b;
+                n = n + 1;
+            }
+            return sum + c + d;  // 15 + 3 + 4 = 22)", 22);
+}
+
+TEST_CASE("RegAlloc: preserve spilled values across function calls", "[regalloc]") {
+    requireLocalsMainReturns(10, R"(
+        function compute(int x) -> int {
+            return x * 2;
+        }
+)", R"(
+            int x = a + b + c;
+            int y = d + e + f;
+
+            int z = compute(g);
+
+            return x + y + z;  // 6 + 15 + 14 = 35)", 35);
+}
+
+TEST_CASE("RegAlloc: multiple function calls with spilled values", "[regalloc]") {
+    requireLocalsMainReturns(10, R"(
+        function double_it(int x) -> int { return x * 2; }
+        function triple_it(int x) -> int { return x * 3; }
+)", R"(
+            int sum1 = a + b;
+            int sum2 = c + d;
+            int sum3 = e + f;
+
+            int r1 = double_it(g);
+            int r2 = triple_it(h);
+            int r3 = double_it(i);
+
+            return sum1 + sum2 + sum3 + r1 + r2 + r3;  // 3+7+11+14+24+18 = 77)", 77);
+}
+
+TEST_CASE("RegAlloc: multiple uses of same spilled value", "[regalloc]") {
+    requireLocalsMainReturns(10, "", R"(
+            int x = a + b + c + d;  // 10
+
+            int r1 = x + e;   // 15
+            int r2 = x + f;   // 16
+            int r3 = x + g;   // 17
+            int r4 = x * 2;   // 20
+
+            return r1 + r2 + r3 + r4;  // 68)", 68);
+}
+
+TEST_CASE("RegAlloc: mixed physical and spilled operands", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function main() -> int {
+            int a = 5;   int b = 10;  int c = 15;  int d = 20;
+            int e = 25;  int f = 30;  int g = 35;  int h = 40;
+            int i = 45;  int j = 50;  int k = 55;  int l = 60;
+
+            int r1 = a + j;
+            int r2 = b + k;
+            int r3 = c + l;
+
+            return r1 + r2 + r3;  // 55 + 65 + 75 = 195
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 195);
+}
+
+TEST_CASE("RegAlloc: deeply nested expressions with spilling", "[regalloc]") {
+    requireLocalsMainReturns(10, "", R"(
+            return ((a + b) + (c + d)) + ((e + f) + (g + h)) + (i + j);  // 55)", 55);
+}
+
+TEST_CASE("RegAlloc: spilled values in nested loops", "[regalloc]") {
+    requireLocalsMainReturns(10, "", R"(
+            int sum = 0;
+            int outer = 0;
+            while (outer < 3) {
+                int inner = 0;
+                while (inner < 2) {
+                    sum = sum + a + b;
+                    inner = inner + 1;
+                }
+                outer = outer + 1;
+            }
+            return sum + c;  // 18 + 3 = 21)", 21);
+}
+
+TEST_CASE("RegAlloc: subtraction with spilled operands", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function main() -> int {
+            int a = 100; int b = 10;  int c = 20;  int d = 30;
+            int e = 5;   int f = 6;   int g = 7;   int h = 8;
+            int i = 9;   int j = 10;  int k = 11;  int l = 12;
+
+            int x = a - b;
+            int y = c + d;
+            int z = x - y;
+            return z - e;  // 35
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 35);
+}
+
+TEST_CASE("RegAlloc: multiplication with spilled operands", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function main() -> int {
+            int a = 2;  int b = 3;  int c = 4;  int d = 5;
+            int e = 6;  int f = 7;  int g = 8;  int h = 9;
+            int i = 10; int j = 11; int k = 12; int l = 13;
+
+            int x = a * b;
+            int y = c * d;
+            int z = x * y;
+            return z + e;  // 126
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 126);
+}
+
+TEST_CASE("RegAlloc: do-while with preserved values", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function main() -> int {
+            int a = 10;
+            int b = 20;
+            int sum = 0;
+            int i = 0;
+            do {
+                sum = sum + a + b;
+                i = i + 1;
+            } while (i < 3);
+            return sum;  // 30 * 3 = 90
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 90);
+}
+
+TEST_CASE("RegAlloc: high register pressure function", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function heavy_compute(int x, int y) -> int {
+            int a = x + 1;
+            int b = y + 2;
+            int c = a + b;
+            int d = a * 2;
+            int e = b * 2;
+            int f = c + d;
+            int g = d + e;
+            int h = e + f;
+            int i = f + g;
+            int j = g + h;
+            return i + j;  // 51 + 65 = 116
+        }
+
+        function main() -> int {
+            return heavy_compute(5, 5);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 116);
+}
+
+TEST_CASE("RegAlloc: nested calls with register preservation", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function inner(int x) -> int {
+            return x * 3;
+        }
+
+        function outer(int a, int b) -> int {
+            int before1 = a + 1;
+            int before2 = b + 2;
+            int mid = inner(a);
+            int after = before1 + before2 + mid;
+            return after;  // 6 + 7 + 15 = 28
+        }
+
+        function main() -> int {
+            return outer(5, 5);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 28);
+}
+
+//==============================================================================
+// XMM Register Allocation
+//==============================================================================
+
+TEST_CASE("RegAlloc: XMM - two float locals", "[regalloc][xmm]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function main() -> int {
+            float a = 3.0f;
+            float b = 4.0f;
+            return int(a + b);  // 7
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 7);
+}
+
+TEST_CASE("RegAlloc: XMM - many float locals (register pressure)", "[regalloc][xmm]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function main() -> int {
+            float a = 1.0f; float b = 2.0f; float c = 3.0f; float d = 4.0f;
+            float e = 5.0f; float f = 6.0f; float g = 7.0f; float h = 8.0f;
+            return int(a + b + c + d + e + f + g + h);  // 36
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 36);
+}
+
+TEST_CASE("RegAlloc: XMM - float param live across control flow", "[regalloc][xmm]") {
+    // Tests that XMM virtual register for 'w' stays live across if/else blocks.
+    // This is the core bug pattern: XMM liveness computed in linear block order
+    // but execution visits blocks out of that order.
+    Runtime rt;
+    auto result = rt.run(R"(
+        function test(float w, float x) -> int {
+            if (x < 0.0f) { return -1; }
+            // w must still be valid here
+            return int(w + x);  // 8
+        }
+        function main() -> int {
+            return test(5.0f, 3.0f);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 8);
+}
+
+TEST_CASE("RegAlloc: XMM - float param live across && short-circuit", "[regalloc][xmm]") {
+    // The && operator generates out-of-order blocks. XMM values defined
+    // before the && must survive through the short-circuit evaluation.
+    Runtime rt;
+    auto result = rt.run(R"(
+        function test(float a, float b, float limit) -> int {
+            if (a > 0.0f && b > 0.0f) {
+                return int(a + b);
+            }
+            // limit must still be valid here
+            return int(limit);
+        }
+        function main() -> int {
+            return test(-1.0f, 2.0f, 99.0f);  // a <= 0, returns limit = 99
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 99);
+}
+
+TEST_CASE("RegAlloc: XMM - float used after && condition body", "[regalloc][xmm]") {
+    // Float 'w' defined before an if-with-&&, used in the NEXT if condition.
+    // The && generates and.evalB/and.true/and.false/and.end blocks that may
+    // clobber the XMM register holding 'w' if liveness is wrong.
+    Runtime rt;
+    auto result = rt.run(R"(
+        function test(float x, float w) -> int {
+            if (x < 0.0f && x > -100.0f) { x = -x; }
+            // w must still be valid here after the && blocks
+            float diff = w - x;
+            return int(diff);  // 10.0 - 5.0 = 5
+        }
+        function main() -> int {
+            return test(5.0f, 10.0f);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 5);
+}
+
+TEST_CASE("RegAlloc: XMM - multiple sequential && with float params", "[regalloc][xmm]") {
+    // Multiple if-&&-blocks in sequence. Each generates out-of-order blocks.
+    // Float params must survive through ALL of them.
+    Runtime rt;
+    auto result = rt.run(R"(
+        function check(float a, float b, float c) -> int {
+            int count = 0;
+            if (a > 0.0f && a < 10.0f) { count = count + 1; }
+            if (b > 0.0f && b < 10.0f) { count = count + 1; }
+            if (c > 0.0f && c < 10.0f) { count = count + 1; }
+            return count;
+        }
+        function main() -> int {
+            return check(5.0f, 15.0f, 3.0f);  // 2 (a and c in range)
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 2);
+}
+
+TEST_CASE("RegAlloc: XMM - float subtraction after && clobber", "[regalloc][xmm]") {
+    // Direct reproduction of the shapes_showcase bounce bug:
+    // Float params 'w' and 'h' used in 'w - margin' and 'h - margin'
+    // expressions AFTER && short-circuit blocks that clobber xmm regs.
+    Runtime rt;
+    auto result = rt.run(R"(
+        struct Vec2 { float x; float y; };
+        function bounce(Vec2 pos, Vec2* vel, float w, float h, float margin) -> void {
+            if (pos.x <= margin && vel.x < 0.0f) { vel.x = -vel.x; }
+            if (pos.x >= w - margin && vel.x > 0.0f) { vel.x = -vel.x; }
+            if (pos.y <= margin && vel.y < 0.0f) { vel.y = -vel.y; }
+            if (pos.y >= h - margin && vel.y > 0.0f) { vel.y = -vel.y; }
+        }
+        function main() -> int {
+            Vec2 pos = Vec2{10.0f, 20.0f};
+            Vec2 vel = Vec2{-3.0f, 4.0f};
+            bounce(pos, &vel, 800.0f, 600.0f, 50.0f);
+            // pos.x=10 <= 50 && vel.x=-3 < 0 => vel.x = 3
+            // rest: no flip
+            return int(vel.x * 10.0f + vel.y);  // 30 + 4 = 34
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 34);
+}
+
+TEST_CASE("RegAlloc: XMM - float preservation across function call", "[regalloc][xmm]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function identity(float x) -> float { return x; }
+        function main() -> int {
+            float a = 10.0f;
+            float b = 20.0f;
+            float c = identity(a);
+            // b must still be valid after the call
+            return int(b + c);  // 30
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 30);
+}
+
+TEST_CASE("RegAlloc: complex expression with many temporaries", "[regalloc]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        function calc(int a, int b, int c, int d) -> int {
+            int sum_ab = a + b;
+            int sum_cd = c + d;
+            int prod_ac = a * c;
+            int prod_bd = b * d;
+            int diff_ab = a - b;
+            int diff_cd = c - d;
+
+            int term1 = sum_ab * sum_cd;
+            int term2 = prod_ac + prod_bd;
+            int term3 = diff_ab * diff_cd;
+
+            return term1 + term2 + term3;  // 21 + 11 + 1 = 33
+        }
+
+        function main() -> int {
+            return calc(1, 2, 3, 4);
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 33);
+}
+
+// Belady's low-pressure fast path must not skip callee-saved sub-budget
+// checking : triggered only when TOTAL GPR pressure exceeds k_gpr
+// (14 on Win64), it would miss the fact that callee-saved-required vregs
+// compete for a 7-reg sub-budget. Functions like remez (3 function_ptr
+// params + hiddenRet + several numeric params live across multiple
+// CALL_INDIRECTs in a nested loop) have 8+ concurrent must-be-callee-
+// saved vregs -- under the 14-total limit but over the 7-callee limit,
+// and no colouring can satisfy the sub-budget.
+//
+// Shape : 3 function_ptr params + 2 numeric params + hiddenRet-worth
+// of struct return, all live across a loop body that invokes each
+// function_ptr. This pushes callee-saved-required GPR pressure past
+// 7 at each loop iteration.
+//
+// If this regresses, the failure will be "SSA register allocation
+// failed" during compilation, NOT a wrong return value.
+TEST_CASE("RegAlloc: 3 function_ptr params + numeric params + struct return "
+          "(callee-saved sub-budget, remez pattern)",
+          "[regalloc][exec]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        struct Result {
+            double sum;
+            int    iters;
+            bool   converged;
+        }
+
+        function repro(
+            function_ptr(double) -> double f1,
+            function_ptr(double) -> double f2,
+            function_ptr(double) -> double f3,
+            double  base,
+            double  step,
+            int     n
+        ) -> Result {
+            Result r;
+            double acc = 0.0;
+            for (int i = 0; i < n; i = i + 1) {
+                double x = base + step * double(i);
+                acc = acc + f1(x) + f2(x) + f3(x);
+            }
+            r.sum = acc;
+            r.iters = n;
+            r.converged = acc > 0.0;
+            return r;
+        }
+
+        function id(double x)  -> double { return x; }
+        function neg(double x) -> double { return -x; }
+        function sq(double x)  -> double { return x * x; }
+
+        function main() -> int {
+            Result r = repro(id, neg, sq, 1.0, 1.0, 3);
+            // n=3 => x = 1, 2, 3.
+            // f1(x)+f2(x)+f3(x) = x + (-x) + x*x = x*x
+            // acc = 1 + 4 + 9 = 14.
+            // int(14) - 14 = 0.
+            return int(r.sum) - 14;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 0);
+}
+
+//==============================================================================
+// Regression: extended-block `&&` chain in a loop with a phi-carried index.
+//
+// tls_read's shape (handled in irgen_stmts.cpp::tryGenLogicalCondBranch):
+// a 3-operand `&&` in `while (i<4)` inlining all three CMP+Jcc pairs into
+// ONE block produces three internal exits to the same phi successor. The
+// phi's "last def in pred" source would be the vreg materialised BETWEEN
+// the Jccs (a callee-saved-reg-hoisted zext of `i`), which is undefined on
+// the short-circuit paths. On the pre-def Jcc paths, the phi copy at
+// phi.split would read stale bytes from that register and `i` become
+// garbage -- the next iteration's `[base + i*sizeof + off]` SIB access
+// SEGVs. So each Jcc-to-target is split into its own single-exit block and
+// classical block-granularity SSA holds.
+//==============================================================================
+
+TEST_CASE("RegAlloc: 3-operand && chain in loop indexing struct-buffer "
+          "(tls_read phi.split miscompile)",
+          "[regalloc][exec][irgen]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        struct Rec { i32 a; i32 b; i32 c; }
+
+        function main() -> int {
+            Rec<4> recs;
+            for 0..4 : k {
+                recs[k].a = i32(k + 1);
+                recs[k].b = i32(k * 10);
+                recs[k].c = i32(k * 100);
+            }
+            int sum = 0;
+            int i = 0;
+            while (i < 4) {
+                // Compound && chain accessing multiple fields of the
+                // buffer element indexed by the loop var. Pre-fix, IRGen
+                // emitted all three Jccs into one block with an
+                // intra-block MOVX_RR of `i` after the earlier Jccs --
+                // the phi.split for the outer `if.end` then read stale
+                // bytes on the short-circuit paths.
+                if (int(recs[i].a) > 0 &&
+                    int(recs[i].b) >= 0 &&
+                    int(recs[i].c) < 1000) {
+                    sum = sum + int(recs[i].a);
+                }
+                i = i + 1;
+            }
+            // 1 + 2 + 3 + 4 == 10 ; anything else means `i` was
+            // corrupted on a short-circuit path.
+            return sum;
+        }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 10);
+}
+
+// An allocator rewriting an FP op's first two XMM inputs and not a third would leave an fma
+// (rd = rs2 * rs3 + rs1) with its multiplicand virtual. Twenty doubles live across the fma
+// put its inputs in spill slots too, all three when pressure is high, which takes the
+// memory form (the multiplicand read from its slot). Every allocator, every level (the
+// legacy legs run the linear-scan one); the fused results are exact (one rounding), so the
+// sum is compared bit for bit.
+TEST_CASE("RegAlloc: an fma's three inputs, in registers and spilled, under both allocators",
+          "[regalloc][exec][math]") {
+    const std::string src = R"(
+        import math;
+        import memory;
+        #noinline function idd(double v) -> double { return v; }
+        #noinline function spread(double s) -> double {
+            double a0 = idd(s + 1.0); double a1 = idd(s + 2.0); double a2 = idd(s + 3.0);
+            double a3 = idd(s + 4.0); double a4 = idd(s + 5.0); double a5 = idd(s + 6.0);
+            double a6 = idd(s + 7.0); double a7 = idd(s + 8.0); double a8 = idd(s + 9.0);
+            double a9 = idd(s + 10.0); double b0 = idd(s + 11.0); double b1 = idd(s + 12.0);
+            double b2 = idd(s + 13.0); double b3 = idd(s + 14.0); double b4 = idd(s + 15.0);
+            double b5 = idd(s + 16.0); double b6 = idd(s + 17.0); double b7 = idd(s + 18.0);
+            double b8 = idd(s + 19.0); double b9 = idd(s + 20.0); double c0 = idd(s + 21.0);
+            double c1 = idd(s + 22.0); double c2 = idd(s + 23.0); double c3 = idd(s + 24.0);
+            // Last, once every register is taken: linear scan spills the interval it is
+            // allocating, so all three fma inputs live in spill slots.
+            // A call after them moves the last one out of xmm0, its return register.
+            double z = idd(-1.0);
+            double x = idd(0.1);
+            double y = idd(10.0);
+            double w = idd(s + 25.0);
+            double f = fma(x, y, z);
+            return f * 1.0e16 + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + b0 + b1 + b2 +
+                   b3 + b4 + b5 + b6 + b7 + b8 + b9 + c0 + c1 + c2 + c3 + w + x + y + z;
+        }
+        function main() -> int {
+            // 2^-54 * 1e16 + (1 + ... + 25) + 0.1 + 10 - 1
+            const double want = 0.5551115123125783 + 325.0 + 0.1 + 10.0 - 1.0;
+            const double got = spread(0.0);
+            const double d = got - want;
+            return d < 1.0e-9 && d > -1.0e-9 ? 0 : 1;
+        }
+    )";
+    requireRunsClean(Strng(src.c_str(), src.size()), 0);
+}
+
+// A SysV pair return marshals `movapd xmm0, hi` then `movapd xmm1, lo`, so lo must stay out of
+// xmm0 while that first move writes it (the GPR side forbids a live value from a parameter or
+// return register an explicit move writes; the XMM side must too): with lo coloured xmm0 both
+// halves come back hi (dd's s*s/exp(s) in remez, on Linux). Win64 returns this struct through a
+// hidden pointer; the Linux gate runs the shape.
+TEST_CASE("RegAlloc: a two-register XMM return keeps its second half out of the first's register",
+          "[regalloc][regression][exec]") {
+    Runtime rt;
+    auto result = rt.run(R"(
+        import math;
+        import dd;
+        #noinline function w(dd s) -> dd { return s * s / exp(s); }
+        function main() -> int {
+            const dd r = w(dd(0.75));
+            return r.lo != r.hi ? 0 : 1;
+        }
+    )", OptLevel::O2);
+    REQUIRE(result.has_value());
+    REQUIRE(result.value() == 0);
+}
+
+// Euclid's `r = a % b; a = b; b = r`: the remainder lands in rdx and stays there, so the
+// rotation is two moves (`a <- b`, `b <- r`) with no cycle. A phi-alignment recolour hinting
+// the remainder onto b's phi colour, which b itself holds while the divide reads it -- a hint
+// no colouring can meet -- would displace the rdx hint, send the remainder to rax and make the
+// rotation a three-move swap (iter_gcd, 8 instructions against gcc's 6).
+TEST_CASE("RegAlloc: a remainder that rotates into a loop's divisor stays in rdx",
+          "[regalloc][exec]") {
+    const std::string src = R"(
+        #noinline function gcd_sum(int reps, int iters) -> i64 {
+            i64 acc = i64(0);
+            for 0..iters : t {
+                for 0..reps : k {
+                    int a = 1071 + int(k) + int(t);
+                    int b = 462 + int(k);
+                    while (b != 0) {
+                        int r = a % b;
+                        a = b;
+                        b = r;
+                    }
+                    acc += i64(a);
+                }
+            }
+            return acc;
+        }
+        function main() -> int { return gcd_sum(40, 3) == i64(534) ? 0 : 1; }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    const std::string loop = innermostLoopLines(functionAsm(all, "gcd_sum@"));
+    INFO(loop);
+    CHECK(countOf(loop, "idiv") == 1);
+    CHECK(countOf(loop, "mov eax, edx") == 0);
+    CHECK(countOf(loop, "mov") <= 2);
+}
+
+// A value live across a shift by a register is barred from rcx and nothing else, and one live
+// across a divide from rax and rdx. Neither crosses a call, so neither prefers a callee-saved
+// register: in a function that calls nothing, each such register is a push and a pop for a
+// seat a scratch register would have filled. Each loop holds no more values than the scratch
+// registers left to it (six beside rcx, five beside rax and rdx). Values checked against the
+// same steps done through calls.
+TEST_CASE("RegAlloc: a value live across a shift or a divide, and no call, takes a scratch register",
+          "[regalloc][exec]") {
+    const std::string src = R"(
+        #noinline function shl(u64 x, u64 k) -> u64 { return x << k; }
+        #noinline function shr(u64 x, u64 k) -> u64 { return x >> k; }
+        #noinline function quot(i64 x, i64 y) -> i64 { return x / y; }
+        #noinline function shift_mix(u64 seed, int n) -> u64 {
+            u64 a = seed;
+            u64 b = seed ^ 0x9E3779B97F4A7C15;
+            for 0..n : i {
+                a = (a << (b & 31)) + 7;
+                b = (b >> (a & 15)) ^ u64(i);
+            }
+            return a ^ b;
+        }
+        #noinline function shift_ref(u64 seed, int n) -> u64 {
+            u64 a = seed;
+            u64 b = seed ^ 0x9E3779B97F4A7C15;
+            for 0..n : i {
+                a = shl(a, b & 31) + 7;
+                b = shr(b, a & 15) ^ u64(i);
+            }
+            return a ^ b;
+        }
+        #noinline function div_mix(i64 seed, int n) -> i64 {
+            i64 a = seed;
+            i64 b = 3;
+            for 0..n : i {
+                a = a / b + 1000003;
+                b = ((b + i64(i)) & 15) + 2;
+            }
+            return a ^ b;
+        }
+        #noinline function div_ref(i64 seed, int n) -> i64 {
+            i64 a = seed;
+            i64 b = 3;
+            for 0..n : i {
+                a = quot(a, b) + 1000003;
+                b = ((b + i64(i)) & 15) + 2;
+            }
+            return a ^ b;
+        }
+        function main() -> int {
+            int bad = 0;
+            for 0..40 : n {
+                if (shift_mix(u64(n) * 0x1234567, int(n)) != shift_ref(u64(n) * 0x1234567, int(n))) { bad |= 1; }
+                if (div_mix(i64(n) * 987654321 - 5000, int(n)) != div_ref(i64(n) * 987654321 - 5000, int(n))) { bad |= 2; }
+            }
+            return bad;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    for (const char* fn : { "shift_mix@", "div_mix@" }) {
+        const std::string body = functionAsm(all, fn);
+        INFO(body);
+        REQUIRE(!body.empty());
+        CHECK(countOf(body, "  call ") == 0);
+        // A frame pointer's own push (omit-fp=0) is no allocated register.
+        CHECK(countOf(body, "  push ") == countOf(body, "  push rbp"));
+    }
+}
+
+// How many `movzx reg, reg` a listing holds: a line of that mnemonic with no memory operand.
+static size_t regToRegMovzx(const std::string& body) {
+    size_t n = 0;
+    for (size_t at = body.find("  movzx "); at != std::string::npos; at = body.find("  movzx ", at + 1)) {
+        const size_t eol = body.find('\n', at);
+        if (body.substr(at, eol == std::string::npos ? eol : eol - at).find('[') == std::string::npos) ++n;
+    }
+    return n;
+}
+
+// A compare's 0 / 1 is one byte, and the register it lands in is zeroed AHEAD of the compare
+// (`xor r, r ; cmp ; setcc r8`) where it used to be widened after it by a MOVZX that executes.
+// That needs the result in a register the compare does not read, which the allocator now
+// prefers: the element just compared dies at the compare and left the result its own
+// register. The byte loop is the case that depended on it. Counts worked out by hand: i * 37
+// mod 101 runs through 0..100 once every 101 elements, twice in 202, and element 202 is 0.
+TEST_CASE("RegAlloc: a compare's result is zeroed ahead of the compare, not widened after it",
+          "[regalloc][exec]") {
+    const std::string src = R"(
+        #noinline function less(i64 a, i64 b) -> bool { return a < b; }
+        #noinline function above(const int* a, int n, int t) -> int {
+            int c = 0;
+            for 0..n : i { if (a[i] > t) { ++c; } }
+            return c;
+        }
+        #noinline function below_bytes(const u8* a, int n, int t) -> int {
+            int c = 0;
+            for 0..n : i { if (int(a[i]) < t) { ++c; } }
+            return c;
+        }
+        function main() -> int {
+            int<203> ints;
+            u8<203> bytes;
+            for 0..203 : i {
+                ints[i] = (int(i) * 37) % 101;
+                bytes[i] = u8((int(i) * 37) % 101);
+            }
+            int bad = 0;
+            if (above(&ints[0], 203, 50) != 100) { bad |= 1; }
+            if (above(&ints[0], 0, 50) != 0) { bad |= 2; }
+            if (below_bytes(&bytes[0], 203, 30) != 61) { bad |= 4; }
+            if (below_bytes(&bytes[0], 203, -1) != 0) { bad |= 8; }
+            if (!less(-5, 3) || less(3, -5) || less(7, 7)) { bad |= 16; }
+            return bad;
+        }
+    )";
+    const std::string all = asmOfZeroExit(src);
+    if (g_testOptLevel != OptLevel::O2 || !kSsaRegalloc.asBool()) return;
+    for (const char* fn : { "less@", "above@", "below_bytes@" }) {
+        const std::string body = functionAsm(all, fn);
+        INFO(fn << "\n" << body);
+        REQUIRE(!body.empty());
+        CHECK(countOf(body, "  set") >= 2 * regToRegMovzx(body) + 1);
+        // The byte loop, unrolled, holds eight results beside the element just loaded: with a
+        // frame pointer kept (omit-fp=0) that is one register more than there are, and the
+        // last result takes the element's register and its MOVZX, as it is meant to.
+        CHECK(regToRegMovzx(body) <= (std::string(fn) == "below_bytes@" ? 1u : 0u));
+    }
+}

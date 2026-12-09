@@ -1,0 +1,1022 @@
+// =============================================================================
+// http_proto.phorm — HTTP/1.1 protocol types, parsing, and serialization
+//
+// Pure protocol layer — no sockets, no TLS. Shared by webclient.phorm (client)
+// and webserver.phorm (server). Built on parsing.phorm for structured scanning.
+// =============================================================================
+
+import parsing;
+import string;
+import result;
+import optional;
+import umap;
+import array;
+import feedbuf;
+#if (#defined(PROFILE_WEB))
+import profile;   // gated: ProfileZone/report compile in only under --define=PROFILE_WEB
+#endif
+
+export using<T> HttpResult = Result<string, T>;
+
+// =============================================================================
+// Types
+// =============================================================================
+
+export struct HttpRequest {
+    string method;
+    string url;
+    string version;
+    string body;
+    umap<string, string> headers;
+    umap<string, string> params;     // Path parameters extracted by router
+};
+
+// A borrowing string->string map: request headers, query pairs, and path params
+// are all (string_view, string_view) over the read buffer -- no owning-string
+// key/value per entry.
+//
+// HeaderView is an INLINE small-vector of view pairs, not a umap. A umap is
+// correct but costs every request a heap bucket-array alloc; requests carry few
+// headers, so a fixed inline buffer (HeaderKV<16>) holds them with ZERO heap for
+// the common case, with a heap overflow array only for the rare >16-header
+// request. Lookups are a linear scan, which for n<~16 beats hashing; keys/values
+// stay borrowed string_view slices of the read buffer. Only the request / query /
+// route-param stores use it; the owning response headers are RespHeaderVec below.
+export struct HeaderKV {
+    string_view key;
+    string_view value;
+}
+
+const int HDR_INLINE = 16;   // keep in sync with the HeaderKV<16> buffer below
+
+export struct HeaderVec {
+    HeaderKV<16> inl;    // inline storage: no heap for the first HDR_INLINE entries
+    HeaderKV[]   ext;    // heap overflow, populated only past HDR_INLINE
+    int          n;      // total entry count
+}
+
+// Address of the i-th entry, inline or overflow. Used only within set/try_get on
+// the same HeaderVec, so the pointer never escapes a live struct.
+function _hv_ref(HeaderVec* h, int i) -> HeaderKV* {
+    if (i < HDR_INLINE) { return &h.inl[i]; }
+    return &h.ext[i - HDR_INLINE];
+}
+function _hv_ref(const HeaderVec* h, int i) -> const HeaderKV* {
+    if (i < HDR_INLINE) { return &h.inl[i]; }
+    return &h.ext[i - HDR_INLINE];
+}
+
+// Insert or update (last write wins, matching the umap this replaces).
+export function set(HeaderVec* h, string_view k, string_view v) -> void {
+    for 0..h.n : i {
+        HeaderKV* e = _hv_ref(h, i);
+        if (e.key == k) { e.value = v; return; }
+    }
+    if (h.n < HDR_INLINE) {
+        HeaderKV* slot = _hv_ref(h, h.n);
+        slot.key = k;
+        slot.value = v;
+    } else {
+        HeaderKV kv;
+        kv.key = k;
+        kv.value = v;
+        push(&h.ext, kv);
+    }
+    ++h.n;
+}
+
+// First content match (case-sensitive, like the umap); callers handle header-name
+// casing by trying canonical + lowercase forms.
+export function try_get(const HeaderVec* h, string_view k, string_view* out) -> bool {
+    for 0..h.n : i {
+        const HeaderKV* e = _hv_ref(h, i);
+        if (e.key == k) { *out = e.value; return true; }
+    }
+    return false;
+}
+
+export function len(const HeaderVec* h) -> size_t { return h.n; }
+
+export using HeaderView = HeaderVec;
+
+// Response headers get the same inline small-vector shape as HeaderVec, but
+// OWNING -- a response outlives the read buffer and carries values a view can't
+// borrow (a handler-built Location/WWW-Authenticate string). Unlike a
+// `umap<string,string>` there is no per-response bucket-array alloc; keys/values
+// are owning `string`, and SSO covers the short hot-path values ("text/html",
+// "keep-alive"), so the common response allocates ZERO header storage. (The
+// synthesized Content-Length is written straight to the output stream in
+// build_response_into, not stored here.) Same last-write-wins `set` / linear
+// `try_get` / `contains` / `len` as a umap.
+export struct RespHeaderKV {
+    string key;
+    string value;
+}
+
+export struct RespHeaderVec {
+    RespHeaderKV<16> inl;    // inline storage: no heap for the first HDR_INLINE entries
+    RespHeaderKV[]   ext;    // heap overflow, populated only past HDR_INLINE
+    int              n;      // total entry count
+}
+
+// Address of the i-th entry, inline or overflow. Used only within the set/try_get/
+// contains helpers on a live RespHeaderVec, so the pointer never escapes.
+function _rhv_ref(RespHeaderVec* h, int i) -> RespHeaderKV* {
+    if (i < HDR_INLINE) { return &h.inl[i]; }
+    return &h.ext[i - HDR_INLINE];
+}
+function _rhv_ref(const RespHeaderVec* h, int i) -> const RespHeaderKV* {
+    if (i < HDR_INLINE) { return &h.inl[i]; }
+    return &h.ext[i - HDR_INLINE];
+}
+
+// Insert or update (last write wins, matching the umap this replaces).
+export function set(RespHeaderVec* h, const string k, const string v) -> void {
+    for 0..h.n : i {
+        RespHeaderKV* e = _rhv_ref(h, i);
+        if (e.key == k) { e.value = v; return; }
+    }
+    add(h, k, v);
+}
+
+// Appends an entry, keeping any of the same name: for a header that repeats
+// rather than folds into one line, as Set-Cookie (RFC 6265 section 3).
+export function add(RespHeaderVec* h, const string k, const string v) -> void {
+    if (h.n < HDR_INLINE) {
+        RespHeaderKV* slot = _rhv_ref(h, h.n);
+        slot.key = k;
+        slot.value = v;
+    } else {
+        RespHeaderKV kv;
+        kv.key = k;
+        kv.value = v;
+        push(&h.ext, kv);
+    }
+    ++h.n;
+}
+
+// First content match (case-sensitive, like the umap).
+export function try_get(const RespHeaderVec* h, const string k, string* out) -> bool {
+    for 0..h.n : i {
+        const RespHeaderKV* e = _rhv_ref(h, i);
+        if (e.key == k) { *out = e.value; return true; }
+    }
+    return false;
+}
+
+export function contains(const RespHeaderVec* h, const string k) -> bool {
+    for 0..h.n : i {
+        const RespHeaderKV* e = _rhv_ref(h, i);
+        if (e.key == k) { return true; }
+    }
+    return false;
+}
+
+export function len(const RespHeaderVec* h) -> size_t { return h.n; }
+
+// Every value of a header, in order, its name compared without case (a field
+// name is case-insensitive, RFC 7230 section 3.2).
+export function values(const RespHeaderVec* h, const string k) -> string[] {
+    string want = to_lower(k);
+    string[] out;
+    for 0..h.n : i {
+        const RespHeaderKV* e = _rhv_ref(h, i);
+        if (to_lower(e.key) == want) { push(out, e.value); }
+    }
+    return out;
+}
+
+// Server-side parsed request: BORROWS the read buffer. method/url/version and
+// every header name/value are string_view slices of the buffer parse_request
+// was handed; they are valid only while that buffer outlives the request -- the
+// _connection actor holds `raw` across parse -> dispatch -> write, which is the
+// borrow contract. `body` stays an owning string: it is empty on the GET
+// keep-alive hot path (zero-alloc), and a chunked-decoded body is freshly
+// allocated (not a slice of the buffer). A handler that must keep a field past
+// its return copies it with to_string(...). (webclient keeps the owning
+// HttpRequest above; this view type is server-parse only.)
+export struct HttpRequestView {
+    string_view method;
+    string_view url;
+    string_view version;
+    string body;
+    HeaderView headers;
+    HeaderView params;   // Path params extracted by router (views into url)
+};
+
+export struct HttpResponse {
+    int status;
+    string body;
+    RespHeaderVec headers;   // M6b: inline owning small-vector, was umap<string,string>
+    string final_url;    // URL the response came from (after any redirects); set by the client
+};
+
+// =============================================================================
+// Header helpers
+// =============================================================================
+
+export function set_header(HttpRequest* req, const string name, const string value) -> void {
+    set(req.headers, name, value);
+}
+
+export function set_header(HttpResponse* resp, const string name, const string value) -> void {
+    set(resp.headers, name, value);
+}
+
+// Adds a header line beside any of the same name (a second Set-Cookie).
+export function add_header(HttpResponse* resp, const string name, const string value) -> void {
+    add(resp.headers, name, value);
+}
+
+export function get_header(HttpRequest* req, const string name) -> Optional<string> {
+    string val;
+    if (try_get(req.headers, name, &val)) {
+        return Optional<string>::value(val);
+    }
+    return Optional<string>::none();
+}
+
+export function get_header(HttpResponse* resp, const string name) -> Optional<string> {
+    string val;
+    if (try_get(resp.headers, name, &val)) {
+        return Optional<string>::value(val);
+    }
+    return Optional<string>::none();
+}
+
+// Server request (view) header lookup. `name` accepts a char* literal (implicit
+// string_view). The returned view borrows the read buffer -- copy with
+// to_string(...) to keep it past the handler return.
+export function get_header(HttpRequestView* req, string_view name) -> string_view? {
+    string_view val;
+    if (try_get(req.headers, name, &val)) {
+        return Optional<string_view>::value(val);
+    }
+    string_view? none;
+    return none;
+}
+
+// =============================================================================
+// Content-Length parsing — shared helper
+// =============================================================================
+
+// Parse Content-Length value. Returns -1 if invalid: non-numeric, empty, or a
+// value that would overflow the 32-bit `int` the whole framing path carries it
+// in (and which max_body_size is likewise bounded by). A digit string above
+// INT_MAX is malformed for our purposes -- the caller answers 400 -- rather
+// than silently wrapping to a small positive that slips past the size check.
+export function parse_content_length(const string cl_str) -> int {
+    string trimmed = trim(cl_str);
+    if (empty(trimmed)) { return -1; }
+    int val = 0;
+    size_t i = 0;
+    while (i < len(trimmed)) {
+        char c = charAt(trimmed, i);
+        if (!is_digit(c)) { return -1; }
+        int d = int(c) - int('0');
+        if (val > (2147483647 - d) / 10) { return -1; }   // would overflow int
+        val = val * 10 + d;
+        ++i;
+    }
+    return val;
+}
+
+// Borrowing overload for the server request path: same parse over a string_view
+// value (no owning copy of the Content-Length header). Body-identical to the
+// string version above (trim/charAt/len/empty are polymorphic over the view).
+export function parse_content_length(string_view cl_str) -> int {
+    string_view trimmed = trim(cl_str);
+    if (empty(trimmed)) { return -1; }
+    int val = 0;
+    size_t i = 0;
+    while (i < len(trimmed)) {
+        char c = charAt(trimmed, i);
+        if (!is_digit(c)) { return -1; }
+        int d = int(c) - int('0');
+        if (val > (2147483647 - d) / 10) { return -1; }   // would overflow int
+        val = val * 10 + d;
+        ++i;
+    }
+    return val;
+}
+
+// =============================================================================
+// Internal: Header parsing (shared by request + response)
+// =============================================================================
+
+// RFC 7230 token character table: !#$%&'*+-.0-9A-Za-z^_`|~
+export bool<256> _TOKEN_CHARS = #run {
+    bool<256> t;
+    int i = '0'; while (i <= int('9')) { t[i] = true; ++i; }
+    i = 'A'; while (i <= int('Z')) { t[i] = true; ++i; }
+    i = 'a'; while (i <= int('z')) { t[i] = true; ++i; }
+    t[int('!')] = true;
+    t[int('#')] = true;
+    t[int('$')] = true;
+    t[int('%')] = true;
+    t[int('&')] = true;
+    t[39] = true;  // single quote
+    t[int('*')] = true;
+    t[int('+')] = true;
+    t[int('-')] = true;
+    t[int('.')] = true;
+    t[int('^')] = true;
+    t[int('_')] = true;
+    t[96] = true;  // backtick
+    t[int('|')] = true;
+    t[int('~')] = true;
+    return t;
+};
+
+// Parse headers. Returns false if duplicate Content-Length with different values.
+function _parse_headers(ParseState* ps, RespHeaderVec* headers) -> bool {
+    while (!at_end(ps)) {
+        // Empty line = end of headers
+        if (peek(ps) == '\r') { break; }
+
+        // Header name: scan to ':'
+        string_view name = scan_until(ps, ':');
+        if (at_end(ps) || peek(ps) != ':') { break; }
+
+        // Validate header name characters (RFC 7230 3.2.6: token chars only)
+        size_t ni = 0;
+        while (ni < len(name)) {
+            if (!_TOKEN_CHARS[int(u8(charAt(name, ni)))]) {
+                return false;
+            }
+            ++ni;
+        }
+
+        advance(ps); // skip ':'
+
+        // Skip OWS after colon
+        while (!at_end(ps) && (peek(ps) == ' ' || peek(ps) == '\t')) { advance(ps); }
+
+        // Header value: scan to \r
+        string_view value = scan_until(ps, '\r');
+
+        // Skip \r\n
+        if (!at_end(ps) && peek(ps) == '\r') { advance(ps); }
+        if (!at_end(ps) && peek(ps) == '\n') { advance(ps); }
+
+        string name_str = to_string(name);
+        string val_str = to_string(value);
+
+        // Check for duplicate Content-Length with different values
+        if (name_str == "Content-Length") {
+            string existing;
+            if (try_get(headers, name_str, &existing)) {
+                if (existing != val_str) { return false; }
+            }
+        }
+
+        // Set-Cookie repeats rather than folds (RFC 6265 section 3): keep each line.
+        if (to_lower(name_str) == "set-cookie") {
+            add(headers, name_str, val_str);
+        } else {
+            set(headers, name_str, val_str);
+        }
+    }
+    return true;
+}
+
+// Borrowing variant for the server request path: stores name/value string_view
+// slices of the parse buffer directly -- no to_string, no owning-string key or
+// value per header. Same token validation + duplicate-Content-Length check as
+// the owning variant, done on views. Keys/values are valid as long as the buffer
+// backing `ps` outlives the parsed request.
+function _parse_headers_view(ParseState* ps, HeaderView* headers) -> bool {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _pz = ProfileZone("http.parse_headers");
+#endif
+    while (!at_end(ps)) {
+        if (peek(ps) == '\r') { break; }
+
+        string_view name = scan_until(ps, ':');
+        if (at_end(ps) || peek(ps) != ':') { break; }
+
+        size_t ni = 0;
+        while (ni < len(name)) {
+            if (!_TOKEN_CHARS[int(u8(charAt(name, ni)))]) {
+                return false;
+            }
+            ++ni;
+        }
+
+        advance(ps); // skip ':'
+        while (!at_end(ps) && (peek(ps) == ' ' || peek(ps) == '\t')) { advance(ps); }
+
+        string_view value = scan_until(ps, '\r');
+        if (!at_end(ps) && peek(ps) == '\r') { advance(ps); }
+        if (!at_end(ps) && peek(ps) == '\n') { advance(ps); }
+
+        // Duplicate Content-Length with differing values is a request smuggling
+        // vector -- reject. Compared on views (no key alloc).
+        if (name == "Content-Length") {
+            string_view existing;
+            if (try_get(*headers, string_view("Content-Length"), &existing)) {
+                if (existing != value) { return false; }
+            }
+        }
+
+        set(*headers, name, value);
+    }
+    return true;
+}
+
+// =============================================================================
+// Chunked transfer decoding
+// =============================================================================
+
+// Parse a hex integer from the current position. Returns -1 on error or overflow.
+function _parse_hex(ParseState* ps) -> int {
+    int val = 0;
+    bool found = false;
+    while (!at_end(ps)) {
+        char c = peek(ps);
+        int digit = -1;
+        if (c >= '0' && c <= '9') { digit = int(c) - int('0'); }
+        else if (c >= 'a' && c <= 'f') { digit = int(c) - int('a') + 10; }
+        else if (c >= 'A' && c <= 'F') { digit = int(c) - int('A') + 10; }
+        if (digit < 0) { break; }
+        if (val > 134217727) { return -1; }  // overflow guard: val * 16 > 2^31
+        val = val * 16 + digit;
+        found = true;
+        advance(ps);
+    }
+    if (!found) { return -1; }
+    return val;
+}
+
+// =============================================================================
+// Chunked transfer coding, incrementally (RFC 7230 section 4.1)
+//
+// THE DECODER IS THE ONE THAT MATTERS AND THE ENCODER IS HERE ANYWAY, because
+// chunked framing is a single spec section and the two halves written together
+// agree by construction. Written apart they drift, and framing drift surfaces as
+// a truncated response under load -- among the worst shapes to diagnose after
+// the fact.
+//
+// THE VOCABULARY IS DELIBERATELY `ws_try_parse_frame`'s: feed bytes, ask, and
+// get back "I need more" / a payload / "that was all" / "this is malformed".
+// A reader who has seen the WebSocket parser has seen this one, and there is no
+// second idiom for incremental parsing in this codebase.
+// =============================================================================
+
+// Where the decoder is in the frame. An explicit phase rather than a pair of
+// bools: there are five states and two of them (the CRLF after a chunk's data,
+// and the trailer block) are easy to forget when the state is implied.
+export enum ChunkPhase : u8 { Size, Data, DataCrlf, Trailers, Complete };
+
+export enum ChunkResult {
+    Need,               // no complete unit in the buffer; feed more bytes
+    Data(string),       // decoded body bytes, POSSIBLY A PARTIAL CHUNK
+    Done,               // the final chunk and its trailers have been consumed
+    Violation(string),
+};
+
+// A size line or a trailer line that never terminates is a memory exhaustion
+// primitive on its own: the body caps below are never reached because no chunk
+// is ever framed. Bounded separately for that reason.
+const size_t _CHUNK_MAX_LINE = 8192;
+
+export struct ChunkDecoder {
+    // STORAGE AND COMPACTION ARE `feedbuf`'s. The decoder still indexes `fb.buf`
+    // directly, because chunked HTTP wants CRLF exactly and a shared buffer must not
+    // decide what ends a frame.
+    FeedBuf fb;
+    ChunkPhase phase;
+    size_t cur_remaining;    // payload bytes still owed by the current chunk
+    size_t total;            // decoded body bytes emitted so far
+    size_t max_chunk_bytes;
+    size_t max_total_bytes;
+};
+
+export function ChunkDecoder() -> ChunkDecoder {
+    ChunkDecoder result;
+    result.phase = ChunkPhase::Size;
+    // Caps follow WsParser's precedent and exist for the same reason: an
+    // unbounded incremental decoder hands a hostile peer an allocator.
+    result.max_chunk_bytes = 64 * 1024 * 1024;
+    result.max_total_bytes = 256 * 1024 * 1024;
+    return result;
+}
+
+export function chunk_feed(ChunkDecoder* d, const string bytes) -> void {
+    feed(&d.fb, bytes);
+}
+
+// "<hex>[;ext]CRLF". Returns Need until the WHOLE line is present: a size line
+// split across two reads must not be half-parsed and then parsed again.
+function _chunk_read_size(ChunkDecoder* d) -> ChunkResult {
+    size_t eol = find_from(&d.fb, "\r\n");
+    if (eol == NPOS) {
+        if (pending(&d.fb) > _CHUNK_MAX_LINE) {
+            return ChunkResult::Violation("chunk size line too long");
+        }
+        return ChunkResult::Need();
+    }
+
+    // Chunk extensions are legal and nothing here consumes them, so the size
+    // ends at the first ';' when there is one before the line end.
+    size_t stop = eol;
+    size_t semi = find(d.fb.buf, ';', d.fb.pos);
+    if (semi != NPOS && semi < eol) { stop = semi; }
+
+    size_t val = 0;
+    bool found = false;
+    for d.fb.pos..stop : i {
+        int hv = hex_val(charAt(d.fb.buf, i));
+        if (hv < 0) {
+            return ChunkResult::Violation("invalid hex in chunk size");
+        }
+        // Checked BEFORE the shift, so the overflow never happens rather than
+        // being detected after it has already wrapped.
+        if (val > d.max_chunk_bytes / 16) {
+            return ChunkResult::Violation("chunk size exceeds cap");
+        }
+        val = val * 16 + hv;
+        found = true;
+    }
+    if (!found) {
+        return ChunkResult::Violation("empty chunk size");
+    }
+    if (val > d.max_chunk_bytes) {
+        return ChunkResult::Violation("chunk size exceeds cap");
+    }
+
+    d.fb.pos = eol + 2;
+    if (val == 0) {
+        d.phase = ChunkPhase::Trailers;
+        return _chunk_read_trailers(d);
+    }
+    d.cur_remaining = val;
+    d.phase = ChunkPhase::Data;
+    return _chunk_read_data(d);
+}
+
+// EMITS WHAT IT HAS, not what the chunk promised. A chunk boundary means
+// nothing to the consumer -- an SSE event boundary is a blank line with no
+// relationship to it -- so waiting for a chunk to complete would reintroduce
+// exactly the latency this exists to remove.
+function _chunk_read_data(ChunkDecoder* d) -> ChunkResult {
+    size_t avail = pending(&d.fb);
+    if (avail == 0) { return ChunkResult::Need(); }
+
+    size_t take = avail;
+    if (take > d.cur_remaining) { take = d.cur_remaining; }
+    if (d.total + take > d.max_total_bytes) {
+        return ChunkResult::Violation("body exceeds cap");
+    }
+
+    string out;
+    take_exact(&d.fb, take, &out);
+    d.cur_remaining -= take;
+    d.total += take;
+    if (d.cur_remaining == 0) { d.phase = ChunkPhase::DataCrlf; }
+    return ChunkResult::Data(out);
+}
+
+function _chunk_read_data_crlf(ChunkDecoder* d) -> ChunkResult {
+    if (pending(&d.fb) < 2) { return ChunkResult::Need(); }
+    if (byte_at(&d.fb, d.fb.pos) != '\r' || byte_at(&d.fb, d.fb.pos + 1) != '\n') {
+        return ChunkResult::Violation("missing CRLF after chunk data");
+    }
+    d.fb.pos += 2;
+    d.phase = ChunkPhase::Size;
+    return _chunk_read_size(d);
+}
+
+// Trailer headers, then a blank line. Their CONTENT is discarded rather than
+// merged into the response headers: a trailer can only be trusted by a client
+// that advertised `TE: trailers`, and nothing here does, so accepting them into
+// the header map would let a peer restate Content-Length after the fact.
+function _chunk_read_trailers(ChunkDecoder* d) -> ChunkResult {
+    while (true) {
+        size_t eol = find_from(&d.fb, "\r\n");
+        if (eol == NPOS) {
+            if (pending(&d.fb) > _CHUNK_MAX_LINE) {
+                return ChunkResult::Violation("trailer line too long");
+            }
+            return ChunkResult::Need();
+        }
+        bool blank = eol == d.fb.pos;
+        d.fb.pos = eol + 2;
+        if (blank) {
+            d.phase = ChunkPhase::Complete;
+            return ChunkResult::Done();
+        }
+    }
+}
+
+// Pull one result. Call in a loop until it answers Need, Done or Violation.
+export function chunk_next(ChunkDecoder* d) -> ChunkResult {
+    switch (d.phase) {
+    case ChunkPhase::Size:     return _chunk_read_size(d);
+    case ChunkPhase::Data:     return _chunk_read_data(d);
+    case ChunkPhase::DataCrlf: return _chunk_read_data_crlf(d);
+    case ChunkPhase::Trailers: return _chunk_read_trailers(d);
+    case ChunkPhase::Complete: return ChunkResult::Done();
+    }
+    return ChunkResult::Violation("unreachable chunk phase");
+}
+
+// --- the encoding half -------------------------------------------------------
+
+// MINIMAL-WIDTH lowercase hex, which `string.to_hex` deliberately does not give:
+// every overload there is fixed-width (`%016llx` for size_t), and a chunk-size
+// line of `0000000000000010` is legal but spends 16 bytes of framing on every
+// chunk. Written here rather than adding a minimal overload to `string`, whose
+// padding is a contract its existing callers rely on.
+function _chunk_hex(size_t v) -> string {
+    if (v == 0) { return "0"; }
+    char<20> buf;
+    size_t n = 0;
+    while (v > 0) {
+        size_t digit = v & 15;
+        buf[n] = digit < 10 ? char('0' + digit) : char('a' + digit - 10);
+        ++n;
+        v = v >> 4;
+    }
+    // Emitted least-significant first above, so reverse in place.
+    for 0..(n / 2) : i {
+        char t = buf[i];
+        buf[i] = buf[n - 1 - i];
+        buf[n - 1 - i] = t;
+    }
+    return string(begin(buf), n);
+}
+
+// One chunk, framed. A zero-length payload is REFUSED rather than encoded:
+// `0\r\n\r\n` is the terminator, so a caller who flushes an empty buffer would
+// end the body without meaning to. `encode_chunk_final` says that on purpose.
+export function encode_chunk(const string payload) -> HttpResult<string> {
+    if (len(payload) == 0) {
+        return HttpResult<string>::error("encode_chunk: empty payload would terminate the body");
+    }
+    string out = _chunk_hex(len(payload));
+    out << "\r\n" << payload << "\r\n";
+    return HttpResult<string>::ok(out);
+}
+
+export function encode_chunk_final() -> string {
+    return "0\r\n\r\n";
+}
+
+// Decode a chunked transfer-encoded body.
+// Returns error on malformed input, ok with decoded body on success.
+//
+// Expressed over the incremental decoder: it is the right answer when you
+// already hold the whole body, and it must not be a SECOND implementation of the
+// framing, which is how the two come to disagree about a trailer or an
+// extension. `Need` here means the input ended early: a missing final chunk.
+export function decode_chunked(const string input) -> HttpResult<string> {
+    ChunkDecoder d = ChunkDecoder();
+    chunk_feed(&d, input);
+    string out;
+    while (true) {
+        ChunkResult r = chunk_next(&d);
+        if (r.tag == ChunkResult::Data) {
+            out << r.Data;
+        } else if (r.tag == ChunkResult::Done) {
+            return HttpResult<string>::ok(out);
+        } else if (r.tag == ChunkResult::Need) {
+            return HttpResult<string>::error("missing final chunk");
+        } else {
+            return HttpResult<string>::error(r.Violation);
+        }
+    }
+}
+
+// =============================================================================
+// Response parsing (used by HTTP client)
+// =============================================================================
+
+export function parse_response(const string raw) -> HttpResult<HttpResponse> {
+    HttpResponse resp;
+    ParseState ps = raw;
+
+    // Status line: "HTTP/1.1 200 OK\r\n"
+    if (!scan_exact(&ps, "HTTP/1.")) {
+        return HttpResult<HttpResponse>::error(parse_error(&ps, "expected HTTP/1.x"));
+    }
+    advance(&ps); // skip minor version digit (0 or 1)
+    if (!at_end(&ps) && peek(&ps) == ' ') { advance(&ps); }
+
+    // Status code
+    Result<string, int> code_r = scan_int(&ps);
+    if (code_r.tag == Result<string, int>::error) {
+        return HttpResult<HttpResponse>::error(parse_error(&ps, "expected status code"));
+    }
+    resp.status = code_r.ok;
+
+    // Skip reason phrase + \r\n
+    scan_until(&ps, '\r');
+    scan_exact(&ps, "\r\n");
+
+    // Headers
+    _parse_headers(&ps, &resp.headers);
+
+    // Skip \r\n after headers
+    scan_exact(&ps, "\r\n");
+
+    // Body = everything remaining
+    if (!at_end(&ps)) {
+        resp.body = to_string(subview(ps.input, ps.pos, remaining(&ps)));
+    }
+
+    // Handle chunked transfer encoding
+    string te;
+    if (try_get(resp.headers, string("Transfer-Encoding"), &te)) {
+        if (find(te, "chunked") != NPOS) {
+            HttpResult<string> decoded = decode_chunked(resp.body);
+            if (decoded.tag == HttpResult<string>::error) {
+                return HttpResult<HttpResponse>::error(decoded.error);
+            }
+            resp.body = decoded.ok;
+        }
+    }
+
+    return HttpResult<HttpResponse>::ok(resp);
+}
+
+// =============================================================================
+// Request parsing (used by HTTP server)
+// =============================================================================
+
+// Parse a request by BORROWING the caller's buffer. `raw` is passed by pointer
+// so ps.input (and every scan slice) aliases *raw; the returned HttpRequestView's
+// method/url/version/header views are valid only while *raw outlives it (the
+// _connection actor holds it across parse -> dispatch -> write). body is owned.
+export function parse_request(string* raw) -> HttpResult<HttpRequestView> {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _pz = ProfileZone("http.parse_request");
+#endif
+    HttpRequestView req;
+    ParseState ps = string_view(*raw);
+
+    // Request line: "GET /path HTTP/1.1\r\n"
+    {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _zrl = ProfileZone("http.parse.reqline");
+#endif
+    // Method
+    string_view method = scan_until(&ps, ' ');
+    if (at_end(&ps)) {
+        return HttpResult<HttpRequestView>::error(parse_error(&ps, "expected method"));
+    }
+    req.method = method;
+    advance(&ps); // skip space
+
+    // URL (path + query)
+    string_view url = scan_until(&ps, ' ');
+    if (len(url) == 0 || (charAt(url, 0) != '/' && charAt(url, 0) != '*')) {
+        return HttpResult<HttpRequestView>::error(parse_error(&ps, "invalid request target"));
+    }
+    req.url = url;
+    if (!at_end(&ps)) { advance(&ps); } // skip space
+
+    // HTTP version
+    string_view version = scan_until(&ps, '\r');
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return HttpResult<HttpRequestView>::error(parse_error(&ps, "unsupported HTTP version"));
+    }
+    req.version = version;
+    scan_exact(&ps, "\r\n");
+
+    }
+
+    // Headers -- stored as string_view slices of *raw (no per-header alloc)
+    if (!_parse_headers_view(&ps, &req.headers)) {
+        return HttpResult<HttpRequestView>::error("duplicate Content-Length with different values");
+    }
+
+    // Skip \r\n after headers
+    scan_exact(&ps, "\r\n");
+
+    // Check Transfer-Encoding and Content-Length
+    // Per RFC 7230 §3.3.3: if both present, TE takes precedence and CL is ignored
+    {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _zhl = ProfileZone("http.parse.hdr_lookup");
+#endif
+    string_view te_str;
+    bool has_te = try_get(req.headers, string_view("Transfer-Encoding"), &te_str);
+
+    string_view cl_str;
+    bool has_cl = try_get(req.headers, string_view("Content-Length"), &cl_str);
+
+    if (has_te) {
+        // Validate: TE value must be exactly "chunked" (with optional whitespace)
+        string_view te_trimmed = trim(te_str);
+        if (te_trimmed != "chunked") {
+            return HttpResult<HttpRequestView>::error("unsupported Transfer-Encoding");
+        }
+
+        // Read remaining data and decode chunks. The decoded body is freshly
+        // allocated (not a slice of *raw), so req.body owns it.
+        if (!at_end(&ps)) {
+            string raw_body = to_string(subview(ps.input, ps.pos, remaining(&ps)));
+            HttpResult<string> decoded = decode_chunked(raw_body);
+            if (decoded.tag == HttpResult<string>::error) {
+                return HttpResult<HttpRequestView>::error(decoded.error);
+            }
+            req.body = decoded.ok;
+        }
+    } else if (has_cl) {
+        int cl_val = parse_content_length(cl_str);
+        if (cl_val < 0) {
+            return HttpResult<HttpRequestView>::error("invalid Content-Length");
+        }
+        // Body = exactly Content-Length bytes. If fewer are available
+        // the request is truncated; if more, the excess belongs to the
+        // next pipelined request (or is trailing garbage we drop). req.body owns
+        // its copy (the view type keeps body owning); empty when there is no body.
+        if (!at_end(&ps)) {
+            size_t avail = remaining(&ps);
+            size_t want = cl_val;
+            size_t take = avail < want ? avail : want;
+            req.body = to_string(subview(ps.input, ps.pos, take));
+        }
+    } else {
+        // No CL or TE — body is empty for requests (per RFC 7230 §3.3.3)
+    }
+    }
+
+    return HttpResult<HttpRequestView>::ok(req);
+}
+
+// =============================================================================
+// Response serialization (used by HTTP server)
+// =============================================================================
+
+function _status_text(int code) -> string {
+    if (code == 101) { return "Switching Protocols"; }
+    if (code == 200) { return "OK"; }
+    if (code == 201) { return "Created"; }
+    if (code == 204) { return "No Content"; }
+    if (code == 301) { return "Moved Permanently"; }
+    if (code == 302) { return "Found"; }
+    if (code == 304) { return "Not Modified"; }
+    if (code == 400) { return "Bad Request"; }
+    if (code == 401) { return "Unauthorized"; }
+    if (code == 403) { return "Forbidden"; }
+    if (code == 404) { return "Not Found"; }
+    if (code == 405) { return "Method Not Allowed"; }
+    if (code == 408) { return "Request Timeout"; }
+    if (code == 411) { return "Length Required"; }
+    if (code == 413) { return "Payload Too Large"; }
+    if (code == 414) { return "URI Too Long"; }
+    if (code == 431) { return "Request Header Fields Too Large"; }
+    if (code == 500) { return "Internal Server Error"; }
+    if (code == 501) { return "Not Implemented"; }
+    if (code == 505) { return "HTTP Version Not Supported"; }
+    if (code == 502) { return "Bad Gateway"; }
+    if (code == 503) { return "Service Unavailable"; }
+    return "Unknown";
+}
+
+// Serialize `resp` INTO `*out`, reusing its buffer: reset the length (keeping
+// capacity) then append. A caller that holds one buffer across requests pays zero
+// serialize allocations once the buffer has grown to a response's size.
+// `build_response` below is the owning-string wrapper for callers that just want
+// a fresh string.
+export function build_response_into(HttpResponse* resp, string* out) -> void {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _pz = ProfileZone("http.build_response");
+#endif
+    clear(out);   // reset length, KEEP capacity (reuse) -- std::string::clear semantics
+
+    {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _zs = ProfileZone("http.build.statusline");
+#endif
+    // Status line
+    append(out, "HTTP/1.1 ");
+    append(out, to_string(resp.status));
+    push_back(out, ' ');
+    append(out, _status_text(resp.status));
+    append(out, "\r\n");
+
+    }
+
+    {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _zc = ProfileZone("http.build.content_length");
+#endif
+    // Content-Length (auto-add if not set). Presence-only check -- `contains`
+    // avoids copying the value out.
+    //
+    // NOT WHEN Transfer-Encoding IS SET. A message carrying both is the
+    // request-smuggling shape: the two framings disagree about where the body
+    // ends, and which one a receiver honours varies. `parse_response` and
+    // `http_stream_open` both resolve that disagreement by preferring
+    // Transfer-Encoding (RFC 7230 3.3.3); this makes it impossible to EMIT,
+    // which is the half a sender owns. Without the guard a chunked response
+    // would auto-acquire `Content-Length: 0` and be framed as empty by any
+    // receiver that prefers the other one.
+    if (!contains(resp.headers, string("Content-Length")) &&
+        !contains(resp.headers, string("Transfer-Encoding"))) {
+        append(out, "Content-Length: ");
+        append(out, to_string(int(len(resp.body))));
+        append(out, "\r\n");
+    }
+
+    }
+
+    {
+#if (#defined(PROFILE_WEB))
+    ProfileZone _zh = ProfileZone("http.build.headers");
+#endif
+    // Headers -- walk the inline small-vector in insertion order, reading
+    // name+value straight off each entry (no iterator object, just an index).
+    for 0..resp.headers.n : i {
+        RespHeaderKV* e = _rhv_ref(&resp.headers, i);
+        append(out, e.key);
+        append(out, ": ");
+        append(out, e.value);
+        append(out, "\r\n");
+    }
+    }
+
+    append(out, "\r\n");
+    append(out, resp.body);
+}
+
+// Owning-string wrapper: allocates a fresh buffer per call, for callers that just
+// want the response string. Hot-path callers use build_response_into with a
+// persistent per-connection buffer to avoid the per-request serialize allocs.
+export function build_response(HttpResponse resp) -> string {
+    string r;
+    build_response_into(&resp, &r);
+    return r;
+}
+
+// =============================================================================
+// Request serialization (used by HTTP client)
+// =============================================================================
+
+export function build_request(const HttpRequest req, string_view host, int port, bool is_https, bool keep_alive) -> string {
+    string method = req.method;
+    if (empty(method)) { method = "GET"; }
+
+    string path = req.url;
+    if (empty(path)) { path = "/"; }
+
+    string out;
+    append(out, method);
+    append(out, " ");
+    append(out, path);
+    append(out, " HTTP/1.1\r\n");
+
+    // Host header
+    append(out, "Host: ");
+    append(out, host);
+    if ((is_https && port != 443) || (!is_https && port != 80)) {
+        append(out, ":");
+        append(out, to_string(port));
+    }
+    append(out, "\r\n");
+
+    // User-Agent
+    bool has_ua = false;
+    string[] header_keys = keys(req.headers);
+    int i = 0;
+    while (i < int(len(header_keys))) {
+        if (header_keys[i] == "User-Agent") { has_ua = true; }
+        ++i;
+    }
+    if (!has_ua) {
+        append(out, "User-Agent: Phorm/1.0\r\n");
+    }
+
+    // Connection: HTTP/1.1 defaults to keep-alive, but be explicit either way.
+    append(out, keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
+
+    // Content-Length
+    if (len(req.body) > 0) {
+        append(out, "Content-Length: ");
+        append(out, to_string(int(len(req.body))));
+        append(out, "\r\n");
+    }
+
+    // Custom headers
+    i = 0;
+    while (i < int(len(header_keys))) {
+        string hname = header_keys[i];
+        string hval;
+        try_get(req.headers, hname, &hval);
+        append(out, hname);
+        append(out, ": ");
+        append(out, hval);
+        append(out, "\r\n");
+        ++i;
+    }
+
+    append(out, "\r\n");
+    if (len(req.body) > 0) {
+        append(out, req.body);
+    }
+
+    return out;
+}

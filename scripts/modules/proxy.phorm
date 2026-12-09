@@ -1,0 +1,265 @@
+// =============================================================================
+// proxy.phorm -- which HTTP proxy a connection goes through, and the tunnel through it.
+//
+// THE SETTINGS come from the environment, read as curl reads them: http_proxy / HTTP_PROXY for
+// http:// URLs, https_proxy / HTTPS_PROXY for https:// and wss://, no_proxy / NO_PROXY for the
+// hosts that go direct. When none of those is set, Windows' own setting (Internet Options:
+// ProxyEnable, ProxyServer, ProxyOverride) is read instead. A proxy auto-config script (PAC,
+// WPAD) is not run: a network that configures its proxy only that way needs the variables.
+//
+// ONLY http:// PROXIES. A route is a host, a port and an optional Proxy-Authorization (from
+// `user:pass@` in the proxy URL, percent-decoded). An https:// or socks5:// proxy is refused by
+// name rather than spoken to as if it were http.
+//
+// LOOPBACK IS ALWAYS DIRECT (localhost, 127.x, ::1): a proxy cannot reach this machine's own
+// services, and a tool talking to its own DevTools port must not be sent away.
+//
+// Usage: webclient, ws_client and http_transport route through here; a caller of its own:
+//   ProxySettings settings = proxy_settings();
+//   ProxyRoute via = proxy_route(&settings, true, host)!;
+//   Socket s = proxy_connect(&via, host, 443)!;    // then tls_connect_on(s, host)
+// =============================================================================
+
+import string;
+import array;
+import result;
+import io;
+import os;
+import encoding;
+
+export using<T> ProxyResult = Result<string, T>;
+
+// What the environment (or Windows) says. Each proxy is the text as configured ("host:port" or
+// "http://[user:pass@]host[:port]"), "" for none; `no_proxy` is the bypass list as configured.
+export struct ProxySettings {
+    string http;
+    string https;
+    string no_proxy;
+};
+
+// Where one connection goes: `host` empty means directly to the target.
+export struct ProxyRoute {
+    string host;
+    int port;
+    string authorization;   // a Proxy-Authorization value ("Basic ..."), "" for none
+};
+
+function _env(const char* lower, const char* upper) -> string {
+    string v = getenv_or(lower, "");
+    return empty(v) ? getenv_or(upper, "") : v;
+}
+
+#if (PLATFORM == "Windows")
+
+#from "advapi32" {
+    extern function RegGetValueA(i64 key, const char* sub_key, const char* value, u32 flags,
+                                 u32* type, u8* data, u32* size) -> int as _RegGetValueA;
+}
+
+const i64 HKEY_CURRENT_USER = -2147483647;   // (HKEY)(LONG)0x80000001, sign-extended
+const u32 RRF_RT_REG_SZ = 2;
+const u32 RRF_RT_REG_DWORD = 16;
+
+// One value of the current user's Internet Settings key, read into `out` (`size` bytes);
+// false when it is absent or of another type.
+function _internet_setting(const char* name, u32 flags, u8* out, u32* size) -> bool {
+    return _RegGetValueA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                         name, flags, null, out, size) == 0;
+}
+
+function _internet_setting_text(const char* name) -> string {
+    u32 size = 0;
+    if (!_internet_setting(name, RRF_RT_REG_SZ, null, &size) || size <= 1) { return ""; }
+    u8* buf = alloc(size);
+    string text = _internet_setting(name, RRF_RT_REG_SZ, buf, &size) && size > 1 ? string(buf, size - 1) : string("");
+    free(buf);
+    return text;
+}
+
+// ProxyServer is "host:port" for every scheme, or "http=host:port;https=host:port;...".
+function _windows_settings(ProxySettings* s) -> void {
+    u32 enabled = 0;
+    u32 size = 4;
+    if (!_internet_setting("ProxyEnable", RRF_RT_REG_DWORD, &enabled, &size) || enabled == 0) { return; }
+    const string server = _internet_setting_text("ProxyServer");
+    if (find(server, '=') == NPOS) {
+        s.http = server;
+        s.https = server;
+    } else {
+        string_view[] entries = split(server, ';');
+        for entries : entry {
+            string_view e = trim(entry);
+            if (starts_with(e, "http=")) { s.http = substr(e, 5, len(e) - 5); }
+            if (starts_with(e, "https=")) { s.https = substr(e, 6, len(e) - 6); }
+        }
+    }
+    s.no_proxy = _internet_setting_text("ProxyOverride");
+}
+
+#endif
+
+// The proxy settings in force: the environment's, or when it names none, Windows' own.
+export function proxy_settings() -> ProxySettings {
+    ProxySettings s;
+    s.http = _env("http_proxy", "HTTP_PROXY");
+    s.https = _env("https_proxy", "HTTPS_PROXY");
+    s.no_proxy = _env("no_proxy", "NO_PROXY");
+#if (PLATFORM == "Windows")
+    if (empty(s.http) && empty(s.https) && empty(s.no_proxy)) { _windows_settings(&s); }
+#endif
+    return s;
+}
+
+// Does `text` match `pattern`, where `*` stands for any run of characters (ProxyOverride's form)?
+function _wildcard(string_view pattern, string_view text) -> bool {
+    size_t p = 0;
+    size_t t = 0;
+    size_t star = NPOS;
+    size_t mark = 0;
+    while (t < len(text)) {
+        if (p < len(pattern) && pattern[p] == '*') {
+            star = p;
+            ++p;
+            mark = t;
+        } else if (p < len(pattern) && pattern[p] == text[t]) {
+            ++p;
+            ++t;
+        } else if (star != NPOS) {
+            p = star + 1;
+            ++mark;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < len(pattern) && pattern[p] == '*') { ++p; }
+    return p == len(pattern);
+}
+
+function _loopback(const string host) -> bool {
+    return host == "localhost" || starts_with(host, "127.") || host == "::1" || host == "[::1]";
+}
+
+// Is `host` (lowercase) on the bypass list? The list is NO_PROXY's (comma-separated: `*`, or a
+// host or domain, a leading dot optional, a `:port` not compared) or ProxyOverride's
+// (semicolon-separated: `*` wildcards, and `<local>` for a name without a dot).
+function _bypassed(const string list, const string host) -> bool {
+    const string lowered = to_lower(list);
+    string_view[] entries = split(lowered, find(lowered, ';') != NPOS ? ';' : ',');
+    for entries : raw {
+        string e = trim(raw);
+        if (empty(e)) { continue; }
+        if (e == "*") { return true; }
+        if (e == "<local>") {
+            if (find(host, '.') == NPOS) { return true; }
+            continue;
+        }
+        if (find(e, '*') != NPOS) {
+            if (_wildcard(e, host)) { return true; }
+            continue;
+        }
+        if (starts_with(e, ".")) { e = substr(e, 1, len(e) - 1); }
+        const size_t colon = find(e, ':');
+        if (colon != NPOS && colon == rfind(e, ':')) { e = substr(e, 0, colon); }
+        if (host == e || ends_with(host, `.{e}`)) { return true; }
+    }
+    return false;
+}
+
+// A configured proxy ("host:port" or "http://[user:pass@]host[:port][/]") as a route.
+function _parse_proxy(const string spec) -> ProxyResult<ProxyRoute> {
+    ProxyRoute r;
+    r.port = 80;
+    string rest = trim(spec);
+    const size_t scheme_end = find(rest, "://");
+    if (scheme_end != NPOS) {
+        const string scheme = to_lower(substr(rest, 0, scheme_end));
+        if (scheme != "http") {
+            return ProxyResult<ProxyRoute>::error(`proxy '{spec}': only http:// proxies are supported, not {scheme}://`);
+        }
+        rest = substr(rest, scheme_end + 3, len(rest) - scheme_end - 3);
+    }
+    const size_t slash = find(rest, '/');
+    if (slash != NPOS) { rest = substr(rest, 0, slash); }
+    const size_t at = rfind(rest, '@');
+    if (at != NPOS) {
+        EncodingResult<string> user_pass = percent_decode(substr(rest, 0, at));
+        if (user_pass.tag == EncodingResult<string>::error) {
+            return ProxyResult<ProxyRoute>::error(`proxy '{spec}': user or password: {user_pass.error}`);
+        }
+        r.authorization = `Basic {base64_encode(user_pass.ok)}`;
+        rest = substr(rest, at + 1, len(rest) - at - 1);
+    }
+    const size_t colon = rfind(rest, ':');
+    if (colon == NPOS) {
+        r.host = rest;
+    } else {
+        r.host = substr(rest, 0, colon);
+        int port = 0;
+        if (!parse_int(substr(rest, colon + 1, len(rest) - colon - 1), &port) || port < 1 || port > 65535) {
+            return ProxyResult<ProxyRoute>::error(`proxy '{spec}': invalid port`);
+        }
+        r.port = port;
+    }
+    if (empty(r.host)) { return ProxyResult<ProxyRoute>::error(`proxy '{spec}': no host`); }
+    return ProxyResult<ProxyRoute>::ok(r);
+}
+
+// The route to `host` for a connection that is `secure` (https://, wss://) or not, under `s`.
+export function proxy_route(const ProxySettings* s, bool secure, string_view host) -> ProxyResult<ProxyRoute> {
+    const string h = to_lower(host);
+    const string spec = secure ? s.https : s.http;
+    if (empty(spec) || _loopback(h) || _bypassed(s.no_proxy, h)) {
+        ProxyRoute direct;
+        return ProxyResult<ProxyRoute>::ok(direct);
+    }
+    return _parse_proxy(spec);
+}
+
+// A socket open to `host:port`: directly when `via` is direct, else a tunnel through the proxy
+// (HTTP CONNECT), over which the caller speaks to the target as if connected to it.
+export function proxy_connect(const ProxyRoute* via, string_view host, int port) -> ProxyResult<Socket> {
+    if (empty(via.host)) {
+        Socket direct = connect(host, port);
+        if (direct.tag == Socket::error) { return ProxyResult<Socket>::error(direct.error); }
+        return ProxyResult<Socket>::ok(direct);
+    }
+    const string proxy = `{via.host}:{via.port}`;
+    Socket s = connect(via.host, via.port);
+    if (s.tag == Socket::error) { return ProxyResult<Socket>::error(`proxy {proxy}: {s.error}`); }
+
+    string target = host;
+    target << ":" << to_string(port);
+    string req = "CONNECT ";
+    req << target << " HTTP/1.1\r\nHost: " << target << "\r\n";
+    if (!empty(via.authorization)) { req << "Proxy-Authorization: " << via.authorization << "\r\n"; }
+    req << "\r\n";
+    const SocketRW wr = io_write_all(s, data(req), len(req));
+    if (wr.tag == SocketRW::error) {
+        close_socket(s);
+        return ProxyResult<Socket>::error(`proxy {proxy}: {wr.error}`);
+    }
+
+    // The proxy says nothing past its reply until the client speaks, so a read never takes the
+    // target's first bytes with it; one that does is refused rather than lost.
+    string head;
+    u8<1024> buf;
+    while (find(head, "\r\n\r\n") == NPOS) {
+        const SocketRW rd = len(head) <= 16384 ? io_read(s, buf) : SocketRW::error("reply too long");
+        if (rd.tag != SocketRW::bytes || rd.bytes <= 0) {
+            close_socket(s);
+            return ProxyResult<Socket>::error(`proxy {proxy} closed the connection before answering CONNECT {target}`);
+        }
+        head << string(begin(buf), rd.bytes);
+    }
+    const string status_line = substr(head, 0, find(head, "\r\n"));
+    const size_t sp = find(status_line, ' ');
+    const bool accepted = sp != NPOS && sp + 1 < len(status_line) && status_line[sp + 1] == '2';
+    if (!accepted || find(head, "\r\n\r\n") + 4 != len(head)) {
+        close_socket(s);
+        return ProxyResult<Socket>::error(accepted
+            ? `proxy {proxy} sent data past its CONNECT reply`
+            : `proxy {proxy} refused CONNECT {target}: {status_line}`);
+    }
+    return ProxyResult<Socket>::ok(s);
+}

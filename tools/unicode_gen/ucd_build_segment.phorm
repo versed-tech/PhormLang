@@ -1,0 +1,63 @@
+// The properties UAX #29 segmentation reads: Grapheme_Cluster_Break, Word_Break and
+// Sentence_Break (auxiliary/*BreakProperty.txt), Indic_Conjunct_Break
+// (DerivedCoreProperties.txt) and Extended_Pictographic (emoji/emoji-data.txt), each
+// checked against the totals its file states. Run by gen_unicode_tables.phorm; see
+// unicode_ucd.
+
+import std;
+import unicode_ucd;
+
+// Property `prop` (its PropertyValueAliases short name) from file `rel`, whose rows are
+// `codepoints ; [prefix ;] value`: `column` is the field holding the value, and a row
+// whose field 0 is not `prefix` is another property's (empty prefix: every row counts).
+// Codepoints no row names have the value `missing`.
+function _property(string_view prop, string_view rel, string_view prefix, size_t column,
+                   string_view missing) -> SegmentProperty {
+    SegmentProperty p;
+    p.values = property_values(prop);
+    u16[] vals;
+    resize(vals, CODEPOINT_LIMIT);
+    u16 none = value_index(&p.values, missing);
+    for vals : v { v = none; }
+    for ucd_rows(rel) : row {
+        if (!empty(prefix) && row.fields[0] != prefix) { continue; }
+        u16 v = value_index(&p.values, row.fields[column]);
+        for row.lo..=row.hi : cp { vals[cp] = v; }
+    }
+    p.ranges = ranges_by_value(vals, len(p.values));
+    verify_totals(rel, &p.ranges, &p.values, column + 1);
+    p.lookup = two_stage(vals);
+    return p;
+}
+
+export function build_segment() -> SegmentTables {
+    SegmentTables t;
+    t.gcb = _property("GCB", "auxiliary/GraphemeBreakProperty.txt", "", 0, "Other");
+    t.wb = _property("WB", "auxiliary/WordBreakProperty.txt", "", 0, "Other");
+    t.sb = _property("SB", "auxiliary/SentenceBreakProperty.txt", "", 0, "Other");
+    t.incb = _property("InCB", "DerivedCoreProperties.txt", "InCB", 1, "None");
+    u16[] pict;
+    resize(pict, CODEPOINT_LIMIT);
+    u64 members = 0;
+    for ucd_rows("emoji/emoji-data.txt") : row {
+        if (row.fields[0] != "Extended_Pictographic") { continue; }
+        for row.lo..=row.hi : cp {
+            pict[cp] = 1;
+            ++members;
+        }
+    }
+    bool checked = false;
+    for ucd_totals("emoji/emoji-data.txt") : total {
+        if (len(total.fields) != 1 || total.fields[0] != "Extended_Pictographic") { continue; }
+        checked = true;
+        if (total.count != members) {
+            string m;
+            m << "unicode_segment: emoji-data.txt says Extended_Pictographic has "
+              << to_string(total.count) << " codepoints, the table has " << to_string(members);
+            panic(m);
+        }
+    }
+    if (!checked) { panic("unicode_segment: emoji-data.txt states no Extended_Pictographic total"); }
+    t.ext_pict = two_stage(pict);
+    return t;
+}

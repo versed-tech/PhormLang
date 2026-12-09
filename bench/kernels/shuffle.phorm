@@ -1,0 +1,21 @@
+// shuffle kernel — bench tool input (pure module, no imports).
+//
+// MOVE-BOUND: a cyclic rotation of N loop-carried values with only a tiny op per
+// iteration, so the hot loop is dominated by register-to-register MOVES (the
+// phi-transfer of the rotation) rather than ALU/FP/memory work. Fills the gap the
+// FP-bound matmul, rotate-heavy sha1, and call-bound fib leave: a kernel where
+// register-move throughput / coalescing quality is the dominant signal. N=8 keeps
+// it register-resident (no spill) in both the RBP (k=14) and frameless (k=15)
+// models, so move count — not pressure — drives it. `rot8` is the hot loop and
+// the code-dump / disasm target.
+
+export function rot8(int iters) -> i64 {
+    i64 a0 = 1; i64 a1 = 2; i64 a2 = 3; i64 a3 = 4;
+    i64 a4 = 5; i64 a5 = 6; i64 a6 = 7; i64 a7 = 8;
+    for 0..iters : i {
+        i64 t = a0 ^ a7;            // tiny data-dependent op; blocks fold-away
+        a0 = a1; a1 = a2; a2 = a3; a3 = a4;
+        a4 = a5; a5 = a6; a6 = a7; a7 = t;
+    }
+    return a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7;
+}

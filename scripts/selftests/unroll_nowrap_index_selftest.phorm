@@ -1,0 +1,75 @@
+// Self-test: unrolled loops over an int index that runs to the edge of int. The copies
+// widen `i + k`, and that widen becomes `sext(i) + k` only where the unroller's main-loop
+// guard `sext(lo) < sext(hi) - (U-1)` proves `i + k` cannot wrap (dominating_condition.cpp
+// edgeBoundsSigned, through the 64-bit guard and the 4-byte latch). Near INT_MAX the
+// remainder must take the last iterations; near INT_MIN the main-loop bound itself leaves
+// the 32-bit window and the main loop must not be entered on its low 32 bits. Sums are
+// checked against the closed form, through a range loop and through a tail-recursive walk.
+import array;
+import string;
+import testkit;
+
+function sum_range(int lo, int hi) -> i64 {
+    i64 s = 0;
+    for (int i = lo; i < hi; ++i) { s += i; }
+    return s;
+}
+
+function walk_acc(i64* acc, int lo, int hi) -> void {
+    if (lo >= hi) { return; }
+    *acc += lo;
+    walk_acc(acc, lo + 1, hi);
+}
+
+function sum_walk(int lo, int hi) -> i64 {
+    i64 s = 0;
+    walk_acc(&s, lo, hi);
+    return s;
+}
+
+// Where `i + c` CAN wrap, the widen must stay: no guard at all, and a guard whose headroom
+// (`i < hi` leaves room for 1) is short of c.
+function widen_next(int i) -> i64 {
+    return i64(i + 1);
+}
+
+function widen_two_under(int i, int hi) -> i64 {
+    if (i < hi) { return i64(i + 2); }
+    return 0;
+}
+
+function closed_form(int lo, int hi) -> i64 {
+    if (lo >= hi) { return 0; }
+    i64 a = lo;
+    i64 b = hi;
+    return (a + b - 1) * (b - a) / 2;
+}
+
+function main() -> int {
+    int fails = 0;
+    int imax = 2147483647;
+    int imin = -2147483647 - 1;
+    int[] los;
+    int[] his;
+    push(los, imax - 20); push(his, imax);
+    push(los, imax - 7);  push(his, imax);
+    push(los, imax - 8);  push(his, imax);
+    push(los, imax - 3);  push(his, imax);
+    push(los, imin);      push(his, imin + 20);
+    push(los, imin + 2);  push(his, imin + 5);
+    push(los, imin);      push(his, imin + 7);
+    push(los, -10);       push(his, 1000);
+    for 0..len(los) : k {
+        int lo = los[k];
+        int hi = his[k];
+        u64 want = closed_form(lo, hi);
+        fails += eq_u64(`sum_range({lo},{hi})`, sum_range(lo, hi), want);
+        fails += eq_u64(`sum_walk({lo},{hi})`, sum_walk(lo, hi), want);
+    }
+    // From the array, so the arguments are runtime values.
+    i64 wrapped = imin;
+    fails += eq_u64("widen_next(INT_MAX)", widen_next(los[1] + 7), wrapped);
+    fails += eq_u64("widen_two_under(INT_MAX-1)", widen_two_under(his[0] - 1, his[0]),
+                    wrapped);
+    return fails;
+}

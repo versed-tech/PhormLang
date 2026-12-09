@@ -1,0 +1,325 @@
+// Self-test: ui colours, wrapping, and span layout and paint.
+//
+// Everything below runs with no display, no handle and no human, under the
+// standard interp/JIT x -O0/-O2 matrix. That is the point of keeping this layer
+// pure -- widget tests are the same shape: paint a display list, assert on it.
+
+import string;
+import array;
+import testkit;
+import ui;
+// Span layout and paint live in `ui_core`, because resolving a span's style name
+// needs the table and the table lives there.
+import ui_style;
+import ui_core;
+import encoding;
+
+// A TEXT SERVICE WITH KNOWN WIDTHS, so wrapping is asserted in exact pixels with no
+// surface. "mono" is face 0 and every glyph is 8 px; "sans" is face 1 and proportional.
+function fake_face(u8* ctx, string family, i32 sizePx) -> i32 {
+    return family == string("sans") ? i32(1) : i32(0);
+}
+
+// Counts measurements, so a cached layout shows as zero new ones.
+int g_advances = 0;
+
+function fake_advance(u8* ctx, i32 face, bool bold, u32 cp) -> double {
+    ++g_advances;
+    if (face == i32(0)) { return 8.0; }
+    if (cp == u32('i')) { return 4.0; }
+    if (cp == u32('W')) { return 12.0; }
+    return bold ? 8.0 : 7.0;
+}
+
+function fake_line_height(u8* ctx, i32 face) -> i32 {
+    return face == i32(0) ? i32(16) : i32(20);
+}
+
+function laid_text(LaidLine* l) -> string {
+    string s;
+    for l.runs : r { s += r.text; }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- colour ------------------------------------------------------------
+    {
+        // An unset colour is DEFAULT, not white-on-black: text that asked for white
+        // on black would invert a light theme. Zero-initialized paint says "unset".
+        PaintRun plain;
+        fails += eq_i("an unset fg is default", int(plain.fg), int(COLOR_DEFAULT));
+        fails += eq_i("an unset bg is default", int(plain.bg), int(COLOR_DEFAULT));
+
+        // Black must be EXPRESSIBLE and must not collide with "default": the
+        // sentinel is alpha 0, so an opaque black is distinct from it by
+        // construction. Asserted as the invariant rather than against a literal.
+        fails += ok("black differs from default", COLOR_BLACK != COLOR_DEFAULT);
+        fails += ok("black is opaque", color_a(COLOR_BLACK) == u8(255));
+        fails += ok("pure black is expressible", color_rgb(0, 0, 0) != COLOR_DEFAULT);
+        fails += ok("default is transparent", color_is_default(COLOR_DEFAULT));
+
+        // Channel order is raylib's 0xRRGGBBAA, and a round trip through the
+        // accessors is the cheapest way to catch a shift being edited wrong.
+        u32 probe = color_rgb(0x12, 0x34, 0x56);
+        fails += eq_i("r channel", color_r(probe), 0x12);
+        fails += eq_i("g channel", color_g(probe), 0x34);
+        fails += eq_i("b channel", color_b(probe), 0x56);
+        fails += eq_i("packed order", int(probe), 0x123456FF);
+    }
+
+    // --- spans -------------------------------------------------------------
+    //
+    // What the span model promises, and where each promise is checked:
+    //
+    //   - "default inherits" and "selection carries a background but not a
+    //     foreground" are claims about the DEFAULT PACK, and ui_pack_uitest
+    //     asserts them against the pack text that states them.
+    //   - "an unknown NAME resolves to nothing set" is ui_style_uitest's. It
+    //     matters because names arrive from config files, so a typo must cost a
+    //     colour and not the frame.
+    //   - bold, colour, underline and background being the STYLE's -- a span
+    //     carries a name and no attribute bits -- are the `put_text` checks below.
+    {
+        Span[] line;
+        push(line, Span(string("ab"), string("default")));
+        push(line, Span(string("cd"), string("error")));
+        fails += eq_s("span_text drops styling", span_text(line), "abcd");
+    }
+
+    // --- wrapping ------------------------------------------------------------
+    //
+    // ONE RULE, two measures: `wrap_lines` counts codepoints and `wrap_spans` sums
+    // font advances, and both hand their widths to `wrap_breaks`.
+    {
+        string[] w = wrap_lines("the quick brown fox", 9);
+        fails += eq_z("words wrap at the width", len(w), 2);
+        fails += eq_s("first line", w[0], "the quick");
+        fails += eq_s("the separating space is swallowed", w[1], "brown fox");
+        string[] lw = wrap_lines("abcdefghij", 4);
+        fails += eq_z("a word longer than the line breaks", len(lw), 3);
+        fails += eq_s("mid-word, at the width", lw[1], "efgh");
+        string[] nl = wrap_lines("a\n\nb", 10);
+        fails += eq_z("a newline is a hard break, and a blank line is a row", len(nl), 3);
+        fails += eq_s("the blank row", nl[1], "");
+        fails += eq_z("empty text is one empty row", len(wrap_lines("", 5)), 1);
+
+        // COLUMNS ARE CODEPOINTS, the unit a mono face advances in. Counting bytes
+        // wrapped this five-codepoint word as if it were six.
+        string acc = "h";
+        append_codepoint(&acc, 0xE9);
+        acc += "llo w";
+        append_codepoint(&acc, 0xF6);
+        acc += "rld";
+        string[] aw = wrap_lines(acc, 5);
+        fails += eq_z("two-byte letters count once", len(aw), 2);
+        fails += eq_z("so the first word fits whole", utf8_count(aw[0]), 5);
+    }
+    {
+        UiCore lc = UiCore();
+        lc.fontPx = 14;
+        install_text_service(&lc, null, fake_face, fake_advance, fake_line_height);
+        Style root = string("default");
+        style_put(&root, PropVal::Family(string("mono")));
+        style_add(&lc.styles, move(root));
+        Style prose = string("prose");
+        style_put(&prose, PropVal::Family(string("sans")));
+        style_add(&lc.styles, move(prose));
+        Style strong = string("strong");
+        style_put(&strong, PropVal::Bold(true));
+        style_add(&lc.styles, move(strong));
+
+        // ALL MONO BREAKS EXACTLY WHERE `wrap_lines` DOES, span boundaries anywhere.
+        string text = "the quick brown fox jumps over the lazy dog";
+        Span[] mono;
+        mono.push(Span(string("the qu"), string("default")));
+        mono.push(Span(string("ick brown f"), string("strong")));
+        mono.push(Span(string("ox jumps over the lazy dog"), string("default")));
+        int[] widths = [5, 9, 12, 20, 100];
+        for widths : wp {
+            int cols = wp;
+            LaidLine[] got = wrap_spans(&lc, mono, double(cols * 8));
+            string[] want = wrap_lines(text, cols);
+            bool same = got.len() == want.len();
+            for 0..got.len() : i {
+                if (same && laid_text(&got[i]) != want[i]) { same = false; }
+            }
+            fails += ok(`mono spans wrap like wrap_lines at {cols} columns`, same);
+        }
+
+        // Runs split at span boundaries and carry the pen.
+        LaidLine[] one = wrap_spans(&lc, mono, 1000.0);
+        fails += eq_z("one line when it fits", len(one), 1);
+        fails += eq_z("a run per span", len(one[0].runs), 3);
+        fails += eq_f("the second run starts where the first ends", one[0].runs[1].x, 48.0, 0.0);
+        fails += eq_f("and is as wide as its text", one[0].runs[1].width, 88.0, 0.0);
+        fails += eq_z("it names its span", one[0].runs[1].span, 1);
+        fails += ok("and the weight its style resolved", one[0].runs[1].bold);
+        fails += eq_f("the line is the sum", one[0].width, 344.0, 0.0);
+
+        // PROPORTIONAL SPANS BREAK BY WIDTH, not by count: "iiii WW" is 16 + 7 + 24 px
+        // in sans, and the same seven characters are 56 px in mono.
+        Span[] sans;
+        sans.push(Span(string("iiii WW"), string("prose")));
+        LaidLine[] sl = wrap_spans(&lc, sans, 30.0);
+        fails += eq_z("sans wraps at the space", len(sl), 2);
+        fails += eq_s("narrow letters share a line", laid_text(&sl[0]), "iiii");
+        fails += eq_f("measured by their advances", sl[0].width, 16.0, 0.0);
+        fails += eq_f("wide ones by theirs", sl[1].width, 24.0, 0.0);
+        Span[] monoSame;
+        monoSame.push(Span(string("iiii WW"), string("default")));
+        fails += eq_z("the same text in mono breaks the word", len(wrap_spans(&lc, monoSame, 30.0)), 3);
+
+        // A line is as tall as its tallest face.
+        Span[] mixed;
+        mixed.push(Span(string("ab"), string("default")));
+        mixed.push(Span(string("cd"), string("prose")));
+        LaidLine[] ml = wrap_spans(&lc, mixed, 1000.0);
+        fails += eq_i("mixed faces take the taller line", ml[0].height, 20);
+        fails += eq_i("the sans run has its own face", ml[0].runs[1].face, 1);
+        fails += eq_f("and starts after the mono one", ml[0].runs[1].x, 16.0, 0.0);
+
+        // A BLANK LINE KEEPS ITS HEIGHT: it takes the face of the span it sits in.
+        Span[] gap;
+        gap.push(Span(string("a\n\nb"), string("prose")));
+        LaidLine[] gl = wrap_spans(&lc, gap, 1000.0);
+        fails += eq_z("a blank line between paragraphs", len(gl), 3);
+        fails += eq_z("has no runs", len(gl[1].runs), 0);
+        fails += eq_i("and the height of its span's face", gl[1].height, 20);
+        Span[] tail;
+        tail.push(Span(string("a\n"), string("default")));
+        LaidLine[] tl = wrap_spans(&lc, tail, 1000.0);
+        fails += eq_z("a trailing newline opens a last line", len(tl), 2);
+        fails += eq_i("which belongs to the last span", tl[1].height, 16);
+
+        Span[] none;
+        fails += eq_z("no spans lay out to nothing", len(wrap_spans(&lc, none, 100.0)), 0);
+
+        // THE LAYOUT CACHE: two frames, keyed by faces, weights, text and width -- not by
+        // colour. `g_advances` counts measurements; a served layout makes none.
+        Style blue = string("blue");
+        style_put(&blue, PropVal::Fg(color_rgb(0, 0, 255)));
+        style_add(&lc.styles, move(blue));
+        Span[] para;
+        para.push(Span(string("the quick brown fox"), string("default")));
+        para.push(Span(string(" jumps over"), string("prose")));
+        core_begin_frame(&lc);
+        g_advances = 0;
+        LaidLine[] first = wrap_spans(&lc, para, 120.0);
+        fails += ok("a new layout is measured", g_advances > 0);
+        g_advances = 0;
+        LaidLine[] again = wrap_spans(&lc, para, 120.0);
+        fails += eq_i("the same spans at the same width are served", g_advances, 0);
+        fails += ok("and match what was measured",
+                    again.len() == first.len() && laid_text(&again[0]) == laid_text(&first[0]));
+
+        // Recolouring keeps the face, so it keeps the layout -- and the runs still point
+        // at the spans, whose style names paint will read.
+        Span[] recoloured;
+        recoloured.push(Span(string("the quick brown fox"), string("blue")));
+        recoloured.push(Span(string(" jumps over"), string("prose")));
+        g_advances = 0;
+        LaidLine[] rc = wrap_spans(&lc, recoloured, 120.0);
+        fails += eq_i("a colour change does not re-measure", g_advances, 0);
+        fails += eq_s("the run's span carries the new style",
+                      recoloured[rc[0].runs[0].span].styleName, "blue");
+
+        g_advances = 0;
+        wrap_spans(&lc, para, 121.0);
+        fails += ok("another width is a new layout", g_advances > 0);
+        g_advances = 0;
+        wrap_spans(&lc, recoloured, 120.0);
+        Span[] bolder;
+        bolder.push(Span(string("the quick brown fox"), string("strong")));
+        bolder.push(Span(string(" jumps over"), string("prose")));
+        wrap_spans(&lc, bolder, 120.0);
+        fails += ok("a weight change is a new layout", g_advances > 0);
+
+        // Used last frame: served, and promoted, so it survives the next frame too.
+        core_begin_frame(&lc);
+        g_advances = 0;
+        wrap_spans(&lc, para, 120.0);
+        fails += eq_i("last frame's layout is served", g_advances, 0);
+        core_begin_frame(&lc);
+        g_advances = 0;
+        wrap_spans(&lc, para, 120.0);
+        fails += eq_i("and, used again, stays", g_advances, 0);
+        // Not asked for for a whole frame: gone.
+        core_begin_frame(&lc);
+        core_begin_frame(&lc);
+        g_advances = 0;
+        wrap_spans(&lc, para, 120.0);
+        fails += ok("a layout unused for a frame is dropped", g_advances > 0);
+        // A reset forgets everything, which is what a surface does when a face reloads.
+        text_layout_reset(&lc);
+        g_advances = 0;
+        wrap_spans(&lc, para, 120.0);
+        fails += ok("and a reset forgets it", g_advances > 0);
+
+        // --- put_text: laid-out lines into the DECOR_TEXT pool ------------------------
+        Style mark = string("mark");
+        style_put(&mark, PropVal::Fg(color_rgb(1, 2, 3)));
+        style_put(&mark, PropVal::Bg(color_rgb(4, 5, 6)));
+        style_put(&mark, PropVal::Underline(true));
+        style_add(&lc.styles, move(mark));
+        Span[] words;
+        words.push(Span(string("plain "), string("default")));
+        words.push(Span(string("marked words here"), string("mark")));
+        core_begin_frame(&lc);
+        // 23 mono glyphs are 184 px; at 100 px (12.5 columns) they wrap to "plain marked"
+        // and "words here", two lines of 16 px.
+        i32 used = put_text(&lc, Rect(10, 20, 100, 40), words);
+        fails += eq_i("put_text answers the layout's height", used, 32);
+        fails += eq_z("one decor per line", len(lc.decor.items), 2);
+        fails += eq_i("one pool entry per line", lc.textLineUsed, 2);
+        Decor d0 = lc.decor.items[0];
+        fails += ok("each is a DECOR_TEXT naming its slot",
+                    d0.kind == DECOR_TEXT && d0.line == i32(0));
+        fails += ok("with its line box", d0.rect.x == i32(10) && d0.rect.y == i32(20)
+                                        && d0.rect.w == i32(100) && d0.rect.h == i32(16));
+        fails += eq_i("the next line sits under it", lc.decor.items[1].rect.y, 36);
+        TextLine* t0 = lc.textLines.at(0);
+        fails += eq_z("the first line has both styles", len(t0.runs), 2);
+        PaintRun pr = t0.runs[1];
+        fails += eq_s("a run keeps its text, less the space the wrap swallowed",
+                      pr.text, "marked");
+        fails += eq_f("its pen", pr.x, 48.0, 0.0);
+        fails += ok("and its style's paint, resolved",
+                    pr.fg == color_rgb(1, 2, 3) && pr.bg == color_rgb(4, 5, 6)
+                    && pr.underline && !pr.bold);
+
+        // ON A LINE BACKGROUND a run paints none of its own: the caller drew the band
+        // (a selection, a diff kind), so a span whose style has a background cannot
+        // punch a hole in it, and a translucent band is not blended twice.
+        core_begin_frame(&lc);
+        put_text_in(&lc, Rect(10, 20, 100, 40), 20, words, 100.0, 0.0, color_rgb(1, 1, 1));
+        PaintRun onBand = lc.textLines.at(0).runs[1];
+        fails += ok("a run on a line background paints no background",
+                    color_is_default(onBand.bg));
+        fails += ok("and keeps its foreground", onBand.fg == color_rgb(1, 2, 3));
+
+        // COLOUR JOINS AT PAINT: the layout is served from the cache, the colour is new.
+        Style mark2 = string("mark");
+        style_put(&mark2, PropVal::Fg(color_rgb(7, 8, 9)));
+        style_add(&lc.styles, move(mark2));
+        core_begin_frame(&lc);
+        g_advances = 0;
+        put_text(&lc, Rect(10, 20, 100, 40), words);
+        fails += eq_i("a recoloured paint re-measures nothing", g_advances, 0);
+        fails += ok("and draws the new colour",
+                    lc.textLines.at(0).runs[1].fg == color_rgb(7, 8, 9));
+        // THE WATERMARK RESETS, THE STORAGE DOES NOT: a steady repaint reuses the slots.
+        fails += eq_i("a new frame starts the pool at slot 0 again", lc.textLineUsed, 2);
+        fails += eq_z("and reuses its storage", len(lc.textLines), 2);
+
+        // A box shorter than the layout shows the lines that fit and still answers the
+        // height of all of them -- what a widget sizes or scrolls by.
+        core_begin_frame(&lc);
+        i32 all = put_text(&lc, Rect(0, 0, 100, 20), words);
+        fails += eq_i("a short box still answers the whole height", all, 32);
+        fails += eq_z("and emits only the line that fits", len(lc.decor.items), 1);
+    }
+
+    return fails;
+}

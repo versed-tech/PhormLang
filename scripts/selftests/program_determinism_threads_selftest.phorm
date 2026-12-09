@@ -1,0 +1,82 @@
+// program_determinism_threads_selftest.phorm -- the code a program compiles to, and where each
+// function lands, do not depend on how many threads compiled it (program_determinism_selftest
+// has the cache-state and id checks, program_determinism_image_selftest the AOT images).
+//
+// THREADS (enums_selftest). The parallel backend must not change what is emitted;
+// the determinism gate checks module images, not a program's own functions. make_handle
+// is the case: its call to Handle's destructor is not in its body when the flood orders and
+// drives the callgraph (drop elaboration adds it mid-pipeline), so the thread count can
+// decide whether it is allocated before that destructor's clobber mask is published
+// (against the ABI's set) or after (against the mask).
+//
+// ONE CONFIG: every check compares the output of child compiles (program_determinism_selftest).
+// selftest-configs: jit-O2
+import string;
+import array;
+import umap;
+import testkit;
+import test_env;
+import determinism_kit;
+
+// Each function's base address within its 4 KB page, from dump-code-offsets' `; base 0x... (`
+// line: the last three hex digits, the part alignment depends on. The arena's own address
+// differs from process to process; its pages do not.
+function page_offsets_of(string dump) -> umap<string, string> {
+    umap<string, string> offs;
+    string name;
+    size_t start = 0;
+    while (start < len(dump)) {
+        string line = next_line(dump, &start);
+        string opened = banner_name(line);
+        if (len(opened) > size_t(0)) {
+            name = opened;
+            continue;
+        }
+        if (starts_with(line, string("; base 0x")) && len(name) > size_t(0)) {
+            size_t sp = find(line, string(" "), size_t(9));
+            if (sp != NPOS && sp >= size_t(12)) { set(offs, name, substr(line, sp - size_t(3), 3)); }
+        }
+    }
+    return offs;
+}
+
+// LAYOUT. Loop B emits functions in parallel, and each took its code-cache slot as
+// its emit finished, so the layout -- and every function's alignment -- was the completion
+// order: about half the functions of a program changed their base mod 64 from one run to the
+// next, warm or cold, while one compile thread placed them the same way every time.
+function same_layout(string what, PhormRun one, PhormRun two) -> int {
+    int fails = 0;
+    fails += ok(`{what}: both compiles ran`, one.ran && two.ran && one.exitCode == 0 && two.exitCode == 0);
+    if (!one.ran || !two.ran) { return fails; }
+    umap<string, string> a = page_offsets_of(one.out);
+    umap<string, string> b = page_offsets_of(two.out);
+    fails += ok(`{what}: the dump has placed functions`, len(a) > size_t(0));
+    int differ = 0;
+    for a: name, off {
+        if (!contains(b, name)) { continue; }
+        if (*get(b, name) != *off) {
+            if (differ < 5) { print(`  {what}: placed differently: {name} (0x...{*off} vs 0x...{*get(b, name)})`); }
+            ++differ;
+        }
+    }
+    fails += eq_i(`{what}: functions at a different in-page offset`, differ, 0);
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+    string input = "enums_selftest.phorm";
+    PhormRun l1 = dump_of(input, [string("--flag"), string("parallel-threads=1"),
+                                  string("--flag"), string("dump-code-imports=1"),
+                                  string("--flag"), string("dump-code-offsets=1")]);
+    PhormRun l4 = dump_of(input, [string("--flag"), string("parallel-threads=4"),
+                                  string("--flag"), string("dump-code-imports=1"),
+                                  string("--flag"), string("dump-code-offsets=1")]);
+    fails += same_layout("layout, 1 vs 4 compile threads", l1, l4);
+
+    PhormRun t1 = dump_of(input, [string("--flag"), string("parallel-threads=1")]);
+    PhormRun t2 = dump_of(input, [string("--flag"), string("parallel-threads=2")]);
+    fails += same_code("1 vs 2 compile threads", input, t1, t2, false);
+    return fails;
+}

@@ -1,0 +1,66 @@
+// literal_read_through_selftest.phorm -- a string literal read through where a non-pointer is
+// wanted is warned. The literal is a `char*`, and a pointer where its pointee is wanted reads
+// through, so `int x = "text"` is 116, the 't', and `Rune r = "x"` runs `Rune(char)` on the 'x'.
+// Auto-dereference decides by type, so it is allowed, and a named `char*` read the same way is not
+// warned: only the literal's text says that something other than one character was meant. A type
+// built from the text (`string`, whose constructor takes the `char*`) is not read through.
+import array;
+import string;
+import fs;
+import testkit;
+import test_env;
+
+// The program, one literal per line from line 7; lines 12, 13 and 16 are not warned.
+const char* PROGRAM = "import string;
+struct Rune { char c; }
+function Rune(char c) -> Rune { Rune r; r.c = c; return r; }
+function take(int n) -> int { return n; }
+function rune(Rune r) -> char { return r.c; }
+function main() -> int {
+    int a = \"text\";
+    char c = \"x\";
+    a = \"zz\";
+    int t = take(\"y\");
+    double d = \"\";
+    char* p = \"text\";
+    int e = p;
+    Rune r = \"w\";
+    char u = rune(\"v\");
+    string s = \"fine\";
+    return a == 122 && c == 'x' && t == 121 && d == 0.0 && e == 116 && r.c == 'w' && u == 'v' &&
+        len(s) == 4 ? 0 : 1;
+}
+function first() -> int { return \"abc\"; }
+";
+
+function warned_at(const PhormRun* r, int line) -> bool {
+    return contains(r.err, `literal_read_through.phorm:{line}:`);
+}
+
+function main() -> int {
+    expect_checks(13);
+    int fails = 0;
+    const string dir = scratch_dir("literal_read_through");
+    const string path = join(dir, "literal_read_through.phorm");
+    must(write_text(path, PROGRAM));
+    const PhormRun r = run_phorm(["-O2", path]);
+    fails += ok(`the program compiles and runs, each literal its first character ({r.exitCode}: {r.err})`,
+                r.ran && r.exitCode == 0);
+    fails += ok("`int a = \"text\"` is warned, naming the character",
+                warned_at(&r, 7) && contains(r.err, "of type 'int' reads as its first character, 't'"));
+    fails += ok("`char c = \"x\"` is warned", warned_at(&r, 8));
+    fails += ok("`a = \"zz\"` is warned", warned_at(&r, 9));
+    fails += ok("an argument, `take(\"y\")`, is warned", warned_at(&r, 10));
+    fails += ok("an empty literal reads as its terminating 0",
+                warned_at(&r, 11) && contains(r.err, "reads as its terminating 0"));
+    fails += ok("`char* p = \"text\"` is not warned", !warned_at(&r, 12));
+    fails += ok("a named `char*` read through is not warned", !warned_at(&r, 13));
+    fails += ok("`Rune r = \"w\"`, built by `Rune(char)` from the 'w', is warned",
+                warned_at(&r, 14) && contains(r.err, "of type 'Rune' reads as its first character, 'w'"));
+    fails += ok("a `Rune` argument, `rune(\"v\")`, is warned", warned_at(&r, 15));
+    fails += ok("`string s = \"fine\"`, built from the text, is not warned", !warned_at(&r, 16));
+    fails += ok("`return \"abc\"` from an int function is warned", warned_at(&r, 20));
+    fails += ok("each once", contains(r.err, "8 warnings generated."));
+    must(remove_all(dir));
+    return fails;
+}

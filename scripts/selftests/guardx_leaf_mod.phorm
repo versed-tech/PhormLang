@@ -1,0 +1,6 @@
+// actor_guard_xmod_selftest's leaf: a loop, so its charging version holds preempt checks and suspends.
+int gx_sink = 0;
+export #noinline function gx_spin(int n) -> int {
+    for (int i = 0; i < n; ++i) { gx_sink += i ^ n; }
+    return gx_sink;
+}

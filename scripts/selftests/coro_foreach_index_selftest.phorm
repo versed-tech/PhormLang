@@ -1,0 +1,30 @@
+// Regression: the index of a `for coro : x, i` loop. It was set to 0 in the loop BODY,
+// so it read 0 on every iteration; and `continue` jumped straight to the next resume,
+// past the increment, so an iteration it ended was not counted.
+import testkit;
+
+coroutine tens() -> int {
+    yield 10;
+    yield 20;
+    yield 30;
+    yield 40;
+}
+
+function main() -> int {
+    int fails = 0;
+    size_t sum = 0;
+    for tens() : v, i { sum += i; }
+    fails += eq_i("index sum", int(sum), 0 + 1 + 2 + 3);
+
+    size_t skipped = 0;
+    for tens() : v, i {
+        if (v == 20) { continue; }
+        skipped += i;
+    }
+    fails += eq_i("index sum with a continue", int(skipped), 0 + 2 + 3);
+
+    int last = -1;
+    for tens() : v, i { last = int(i); }
+    fails += eq_i("last index", last, 3);
+    return fails;
+}

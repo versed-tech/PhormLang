@@ -1,0 +1,4596 @@
+% Chapter 10: Standard Library
+
+\chapter{Standard Library}
+\label{ch:stdlib}
+
+This chapter documents Phorm's standard library, including built-in types,
+intrinsic functions, and planned library features.
+
+All standard library functions can be called using either traditional syntax
+or UFCS (Uniform Function Call Syntax). For example, \texttt{len(arr)} and
+\texttt{arr.len()} are equivalent. See Section~\ref{sec:ufcs} for details.
+Examples in this chapter use the traditional style, but UFCS works for all of them.
+
+\section{Built-In Types}
+
+\subsection{Primitive Types}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llp{6cm}}
+\toprule
+\textbf{Type} & \textbf{Size} & \textbf{Description} \\
+\midrule
+\texttt{int} & 32 bits & Signed integer (matches C's int) \\
+\texttt{float} & 32 bits & Single-precision floating-point \\
+\texttt{double} & 64 bits & Double-precision floating-point \\
+\texttt{char} & 8 bits & ASCII character \\
+\texttt{bool} & 8 bits & Boolean value (true/false) \\
+\texttt{string} & 16 bytes & The \texttt{string} module's struct with SSO (not a primitive; \texttt{import std;}) \\
+\texttt{size\_t} & 64 bits & Unsigned size type \\
+\texttt{void} & --- & Absence of value \\
+\bottomrule
+\end{tabular}
+\caption{Built-in primitive types}
+\end{table}
+
+\subsection{Composite Types}
+
+Structs are built into the language. Arrays are provided by std as
+\texttt{Array<T>}; the \texttt{T[]} syntax is fully syntactic sugar for
+\texttt{Array<T>}:
+
+\begin{lstlisting}
+int[] numbers;          // Equivalent to Array<int>
+Point[] points;         // Equivalent to Array<Point>
+string[] names;         // Equivalent to Array<string>
+\end{lstlisting}
+
+\section{Intrinsic Functions}
+
+Intrinsic functions are built into the compiler and have special implementation.
+Array functions (\texttt{len}, \texttt{push}, \texttt{find}, etc.) are not
+intrinsics: they are generic functions provided by the
+\texttt{array} module (see Section~\ref{sec:std}). I/O, memory, and
+compile-time intrinsics remain compiler-provided.
+
+\subsection{I/O Functions}
+
+\subsubsection{print}
+
+Output text to standard output. Accepts both \texttt{string} and \texttt{char*} (string literals):
+
+\begin{lstlisting}
+print(str);
+print(str, ending);
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{str} -- The text to print (\texttt{string} or \texttt{char*})
+    \item \texttt{ending} -- Optional line ending (defaults to \texttt{"\textbackslash n"})
+\end{itemize}
+
+\textbf{Return value:} void
+
+\textbf{Notes:}
+\begin{itemize}
+    \item Use string interpolation for formatting multiple values
+    \item Use \texttt{to\_string()} for explicit type conversion
+    \item Pass \texttt{""} as ending to suppress the newline
+    \item Output is flushed after every call by default (safe for debugging,
+          redirected output, and multi-threaded actors)
+    \item Call \texttt{set\_autoflush(false)} to disable flushing for
+          performance-critical code that prints frequently
+\end{itemize}
+
+\textbf{Examples:}
+\begin{lstlisting}
+print("Hello, World!");         // Prints: Hello, World!\n
+
+// Use string interpolation for formatting
+int x = 42;
+double pi = 3.14;
+print(`x = {x}, pi = {pi}`);   // Prints: x = 42, pi = 3.14\n
+
+// Print without newline
+print("Loading...", "");        // No newline
+print(" done!");                // Prints on same line
+
+// Explicit conversion with to_string
+print(to_string(42));           // Prints: 42\n
+print(to_string(true));         // Prints: true\n
+
+// Disable autoflush for high-throughput logging
+set_autoflush(false);
+int i = 0;
+while (i < 10000) { print(to_string(i)); ++i; }
+set_autoflush(true);            // Re-enable
+\end{lstlisting}
+
+\subsection{Array Functions (\texttt{array} module)}
+
+The following array functions are generic functions provided by
+\texttt{Array<T>} in the \texttt{array} module. They are not compiler intrinsics.
+
+\subsubsection{len}
+
+Get the number of elements in an array:
+
+\begin{lstlisting}
+function<T> len(Array<T> arr) -> size_t;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Array of any type
+\end{itemize}
+
+\textbf{Return value:} Number of elements (\texttt{size\_t})
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 2, 3, 4, 5];
+size_t size = len(arr);    // size = 5
+\end{lstlisting}
+
+\subsubsection{capacity}
+
+Get the capacity of an array (total allocated slots):
+
+\begin{lstlisting}
+function<T> capacity(Array<T> arr) -> size_t;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Array of any type
+\end{itemize}
+
+\textbf{Return value:} Capacity (\texttt{size\_t}), always $\geq$ len(arr)
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 2, 3];
+size_t cap = capacity(arr);    // cap >= 3
+\end{lstlisting}
+
+\subsubsection{begin}
+
+Get pointer to the first element of an array:
+
+\begin{lstlisting}
+function<T> begin(Array<T> arr) -> T*;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Array of type T
+\end{itemize}
+
+\textbf{Return value:} Pointer to first element (T*)
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+int* first = begin(arr);
+int value = *first;     // value = 10
+\end{lstlisting}
+
+\subsubsection{end}
+
+Get pointer past the last element of an array:
+
+\begin{lstlisting}
+function<T> end(Array<T> arr) -> T*;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Array of type T
+\end{itemize}
+
+\textbf{Return value:} Pointer past last element (T*)
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+int* first = begin(arr);
+int* last = end(arr);
+int count = (last - first) / 4;  // count = 3 (sizeof(int) = 4)
+\end{lstlisting}
+
+\subsubsection{const\_begin}
+
+Get const pointer to the first element of an array:
+
+\begin{lstlisting}
+function<T> const_begin(Array<T> arr) -> (const T)*;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Array of type T
+\end{itemize}
+
+\textbf{Return value:} Const pointer to first element ((const T)*)
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+(const int)* first = const_begin(arr);
+int value = *first;     // OK: reading allowed
+// *first = 99;         // Error: cannot modify through const pointer
+\end{lstlisting}
+
+\subsubsection{const\_end}
+
+Get const pointer past the last element of an array:
+
+\begin{lstlisting}
+function<T> const_end(Array<T> arr) -> (const T)*;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Array of type T
+\end{itemize}
+
+\textbf{Return value:} Const pointer past last element ((const T)*)
+
+\textbf{Usage:} Used with \texttt{const\_begin()} for read-only iteration:
+
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+(const int)* iter = const_begin(arr);
+(const int)* end = const_end(arr);
+
+while (iter <@ end) {
+    print(*iter);       // OK: reading
+    // *iter = 0;       // Error: cannot modify
+    ++@iter;
+}
+\end{lstlisting}
+
+The \texttt{const} modifier in container for-loops uses these intrinsics internally:
+\begin{lstlisting}
+for arr: const elem {
+    print(elem);        // Uses const_begin()/const_end()
+}
+\end{lstlisting}
+
+\section{Buffer Functions}
+
+Buffer functions operate on fixed-size stack-allocated arrays (\texttt{T<N>}).
+Since buffers have compile-time-known sizes, \texttt{len} and \texttt{empty} are
+compile-time constants.
+
+\subsection{Query Functions}
+
+\begin{lstlisting}
+size_t len(T<N> buf);        // Returns N (compile-time constant)
+bool empty(T<N> buf);        // Returns N == 0 (compile-time constant)
+bool contains(T<N> buf, T val); // Linear search for val
+size_t find(T<N> buf, T val);   // Returns index or -1 (as size_t)
+\end{lstlisting}
+
+\subsection{Pointer Functions}
+
+\begin{lstlisting}
+T* begin(T<N> buf);          // Pointer to first element
+T* end(T<N> buf);            // Pointer past last element
+T* back(T<N> buf);           // Pointer to last element
+\end{lstlisting}
+
+\subsection{Copy Functions}
+
+\begin{lstlisting}
+T<N> clone(T<N> buf);        // Deep copy of buffer
+\end{lstlisting}
+
+Dynamic sizing operations (\texttt{push}, \texttt{pop}, \texttt{clear}, \texttt{resize},
+\texttt{reserve}, \texttt{insert}, \texttt{erase}, \texttt{concat}, \texttt{capacity})
+are not available on buffers.
+
+\section{Mathematical Functions (\texttt{math} module)}
+\label{sec:math}
+
+The \texttt{math} module (part of \texttt{std}) is written in Phorm: no C runtime library is
+involved, and its functions are inline, so the loop vectorizer can widen a loop that calls them.
+Every function has a \texttt{double} and a \texttt{float} overload.
+
+\begin{lstlisting}
+import std;
+import math;
+
+function main() -> int {
+    double angle = 0.5;
+    print(`sin {sin(angle)}, cos {cos(angle)}, 2^10 = {pow(2.0, 10.0)}`);
+    print(`sqrt 2 = {sqrt(2.0)}, floor 2.5 = {floor(2.5)}, round 2.5 = {round(2.5)}`);
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{Exact operations}
+
+Each compiles to one instruction (or a short fixed sequence) and is exact, as IEEE~754 defines it:
+\texttt{sqrt}, \texttt{fma}, \texttt{floor}, \texttt{ceil}, \texttt{trunc}, \texttt{round}
+(halfway cases away from zero), \texttt{roundeven}, \texttt{fabs}, \texttt{copysign},
+\texttt{fmin}, \texttt{fmax}, \texttt{isfinite}, and \texttt{abs} (also for the integer types).
+
+\subsection{Elementary functions}
+
+\texttt{exp}, \texttt{expm1}, \texttt{log}, \texttt{log10}, \texttt{log1p}, \texttt{pow},
+\texttt{sin}, \texttt{cos}, \texttt{tan}, \texttt{asin}, \texttt{acos}, \texttt{atan},
+\texttt{atan2}, \texttt{sinh}, \texttt{cosh}, \texttt{tanh}, \texttt{cbrt}, \texttt{fmod},
+\texttt{erf}, \texttt{erfc}, and the standard normal distribution's \texttt{normal\_pdf} and
+\texttt{normal\_cdf}. In \texttt{double}, each is within one unit in the last place (ulp) of the
+exact result.
+
+\subsection{Accuracy of the float versions}
+
+For a \texttt{float} argument most elementary functions come in three versions, and the plain
+name chooses one by the compile-time define \texttt{MATH\_F32}:
+
+\begin{tabular}{lll}
+\textbf{\texttt{MATH\_F32}} & \textbf{version} & \textbf{accuracy} \\
+not defined (default) & \texttt{sin\_fast} & within 1 ulp, the fastest \\
+\texttt{accurate} & \texttt{sin\_acc} & closer (for \texttt{sin}, 0.56 ulp at most) \\
+\texttt{exact} & \texttt{sin\_exact} & computed in \texttt{double}, rounded once \\
+\end{tabular}
+
+\begin{lstlisting}
+phorm -O2 --define=MATH_F32=exact program.phorm
+\end{lstlisting}
+
+Call a suffixed version (\texttt{sin\_exact(x)}) to choose for one call regardless of the
+define. \texttt{erf} and \texttt{erfc} have \texttt{\_fast} and \texttt{\_exact} versions only.
+
+\section{String Functions}
+
+All string functions are provided by the \texttt{string} module (pulled in by \texttt{import std;}, or imported directly with \texttt{import string;}). The \texttt{string} type is a 16-byte struct with SSO (Small String Optimization, up to 14 chars inline). String literals (\texttt{char*}) are implicitly converted to \texttt{string} via a converting constructor.
+
+\subsection{String Query Operations}
+
+\subsubsection{len}
+
+Get the length of a string:
+
+\begin{lstlisting}
+size_t len(string str);
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{str} --- String to measure
+\end{itemize}
+
+\textbf{Return value:} Number of characters in the string
+
+\textbf{Example:}
+\begin{lstlisting}
+string s = "hello";
+size_t length = len(s);     // length = 5
+\end{lstlisting}
+
+\subsubsection{empty}
+
+Check if a string is empty:
+
+\begin{lstlisting}
+bool empty(string str);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+if (empty("")) {
+    print("String is empty");
+}
+\end{lstlisting}
+
+\subsubsection{charAt}
+
+Get the character at a specific index:
+
+\begin{lstlisting}
+int charAt(string str, int index);
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{str} --- Source string
+    \item \texttt{index} --- Zero-based index
+\end{itemize}
+
+\textbf{Return value:} ASCII value of the character at the given index
+
+\textbf{Example:}
+\begin{lstlisting}
+int ch = charAt("hello", 1);    // ch = 101 (ASCII 'e')
+\end{lstlisting}
+
+\subsection{String Mutating Operations}
+
+\subsubsection{concat}
+
+Concatenate two strings:
+
+\begin{lstlisting}
+string concat(string s1, string s2);
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{s1} --- First string
+    \item \texttt{s2} --- Second string
+\end{itemize}
+
+\textbf{Return value:} New string containing s1 followed by s2
+
+\textbf{Example:}
+\begin{lstlisting}
+string result = concat("hello", " world");
+print(result);      // Prints: hello world
+\end{lstlisting}
+
+\subsubsection{substr}
+
+Extract a substring:
+
+\begin{lstlisting}
+string substr(string str, int start, int length);
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{str} --- Source string
+    \item \texttt{start} --- Starting index (zero-based)
+    \item \texttt{length} --- Number of characters to extract
+\end{itemize}
+
+\textbf{Return value:} New string containing the extracted substring
+
+\textbf{Example:}
+\begin{lstlisting}
+string sub = substr("hello world", 6, 5);
+print(sub);         // Prints: world
+\end{lstlisting}
+
+\subsubsection{find}
+
+Find a substring within a string:
+
+\begin{lstlisting}
+size_t find(string str, string needle);
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{str} --- String to search in
+    \item \texttt{needle} --- Substring to find
+\end{itemize}
+
+\textbf{Return value:} Index of first occurrence, or -1 if not found
+
+\textbf{Example:}
+\begin{lstlisting}
+size_t pos = find("hello world", "world");  // pos = 6
+size_t not_found = find("hello", "xyz");    // not_found = -1
+\end{lstlisting}
+
+\subsection{String Operators}
+
+Strings support the following operators:
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Operator} & \textbf{Description} \\
+\midrule
+\texttt{s1 + s2} & Concatenation (same as concat) \\
+\texttt{s1 == s2} & Equality comparison \\
+\texttt{s1 != s2} & Inequality comparison \\
+\texttt{s1 < s2} & Lexicographic less than \\
+\texttt{s1 <= s2} & Lexicographic less than or equal \\
+\texttt{s1 > s2} & Lexicographic greater than \\
+\texttt{s1 >= s2} & Lexicographic greater than or equal \\
+\bottomrule
+\end{tabular}
+\caption{String operators}
+\end{table}
+
+\textbf{Examples:}
+\begin{lstlisting}
+// Concatenation
+string greeting = "hello" + " " + "world";
+
+// Comparison
+if ("abc" < "abd") {
+    print("abc comes before abd");
+}
+
+// Equality
+if (name == "Alice") {
+    print("Hello, Alice!");
+}
+\end{lstlisting}
+
+\subsection{String Variables}
+
+Strings can be used as variables, function parameters, and return values:
+
+\begin{lstlisting}
+// Variable declaration
+string message = "Hello";
+
+// Reassignment
+message = "World";
+
+// Function parameter
+function greet(string name) -> void {
+    print("Hello, " + name);
+}
+
+// Return value
+function getMessage() -> string {
+    return "Welcome!";
+}
+
+function main() -> int {
+    string msg = getMessage();
+    greet("Alice");
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{String Conversion}
+
+Convert values to string representation:
+
+\subsubsection{to\_string}
+
+Convert any printable value to its string representation:
+
+\begin{lstlisting}
+string to_string(T value);
+\end{lstlisting}
+
+\textbf{Supported Types:}
+\begin{itemize}
+    \item \texttt{int}, \texttt{size\_t} --- Decimal representation
+    \item \texttt{float}, \texttt{double} --- Decimal representation
+    \item \texttt{bool} --- \texttt{"true"} or \texttt{"false"}
+    \item \texttt{char} --- Single character string
+    \item \texttt{string} --- Returns copy of the string
+    \item Pointer types --- Hexadecimal address (e.g., \texttt{"0x7fff5a2b"})
+\end{itemize}
+
+\textbf{Examples:}
+\begin{lstlisting}
+string s1 = to_string(42);        // "42"
+string s2 = to_string(3.14);      // "3.14"
+string s3 = to_string(true);      // "true"
+string s4 = to_string('A');       // "A"
+\end{lstlisting}
+
+A \texttt{float} or \texttt{double} formats as C's \texttt{\%g} (six significant
+digits, scientific outside the range \texttt{\%g} keeps fixed), and the
+exponent is printed with at least two digits on every platform:
+\texttt{to\_string(1.0e-7)} is \texttt{"1e-07"}, on Windows as on Linux.
+
+\subsubsection{Number and Field Formatting}
+
+Interpolation has no width or precision specifiers; these functions are what a
+table or a numeric report uses instead, inside or outside an interpolation:
+
+\begin{lstlisting}
+function to_fixed(double v, size_t decimals) -> string;
+function to_precision(double v, size_t digits) -> string;
+function pad_left(string_view s, size_t width) -> string;
+function pad_right(string_view s, size_t width) -> string;
+\end{lstlisting}
+
+\begin{itemize}
+    \item \texttt{to\_fixed} --- exactly \texttt{decimals} digits after the
+          point, rounded, never scientific (\texttt{\%.Nf}). \texttt{decimals}
+          is held to at most 30.
+    \item \texttt{to\_precision} --- \texttt{digits} \emph{significant} digits,
+          rounded, trailing zeros dropped, scientific where \texttt{\%g} would
+          be (\texttt{\%.Ng}). Seventeen digits reproduce any \texttt{double}
+          exactly. \texttt{digits} is held to 1..30.
+    \item \texttt{pad\_left} --- right-aligns \texttt{s} in a field of
+          \texttt{width}, spaces before it. \texttt{pad\_right} left-aligns,
+          spaces after. A string already as wide is returned unchanged.
+\end{itemize}
+
+\begin{lstlisting}
+to_fixed(3.14159265, 4)        // "3.1416"
+to_fixed(4845400.0, 1)         // "4845400.0"  (to_string gives "4.8454e+06")
+to_precision(0.1, 17)          // "0.10000000000000001"
+to_precision(1.0e-7, 3)        // "1e-07"
+pad_left(to_fixed(1.5, 1), 6)  // "   1.5"
+print(`{pad_right(name, 24)}{pad_left(to_fixed(ms, 2), 10)} ms`);
+\end{lstlisting}
+
+\subsubsection{Parsing Functions}
+
+Each returns whether the whole string was a number, and writes the value through the pointer
+only when it was: empty strings, text that is not a number, and anything but whitespace after the
+number are refused. \texttt{parse\_int} is \texttt{\#nodiscard}, so ignoring its answer is a
+warning.
+
+\begin{tabular}{p{0.52\textwidth}p{0.4\textwidth}}
+\texttt{parse\_int(string s, int* out) -> bool} & decimal, \texttt{os} \\
+\texttt{parse\_uint(string s, int base, u64* out) -> bool} & base 2--36, or 0 to let a
+\texttt{0x} or \texttt{0} prefix decide; refuses a minus sign; \texttt{os} \\
+\texttt{parse\_float(string s, float* out) -> bool} & \texttt{os} \\
+\texttt{parse\_double(string s, double* out) -> bool} & correctly rounded, \texttt{string} \\
+\end{tabular}
+
+\begin{lstlisting}
+int n = 0;
+if (!parse_int("42", &n)) { print("not a number"); return 1; }
+u64 addr = 0;
+if (!parse_uint("0x7ff0", 0, &addr)) { return 1; }      // 32752
+double d = 0.0;
+if (!parse_double("2.5e3", &d)) { return 1; }           // 2500
+bool ok = parse_int("12x", &n);                          // false; n unchanged
+\end{lstlisting}
+
+\section{Array Mutating Operations (\texttt{array} module)}
+
+Dynamic array manipulation functions provided by std. Growth operations
+(\texttt{push}, \texttt{reserve}, \texttt{resize}, \texttt{insert}) take
+\texttt{Array<T>*} (pointer) because they may reallocate the underlying buffer.
+Use the address-of operator: \texttt{push(\&arr, val)}.
+
+\subsubsection{push}
+
+Append an element to the end of an array:
+
+\begin{lstlisting}
+function<T> push(Array<T>* arr, T element) -> size_t;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Pointer to array to modify
+    \item \texttt{element} --- Element to append
+\end{itemize}
+
+\textbf{Return value:} The new size of the array
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 2, 3];
+size_t newSize = push(&arr, 4);  // arr = [1, 2, 3, 4], newSize = 4
+\end{lstlisting}
+
+\subsubsection{pop}
+
+Remove and return the last element:
+
+\begin{lstlisting}
+function<T> pop(Array<T>* arr) -> T;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Pointer to array to modify
+\end{itemize}
+
+\textbf{Return value:} The removed element
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 2, 3];
+int last = pop(&arr);    // last = 3, arr = [1, 2]
+\end{lstlisting}
+
+\subsubsection{reserve}
+
+Pre-allocate capacity for performance:
+
+\begin{lstlisting}
+function<T> reserve(Array<T>* arr, size_t capacity) -> size_t;
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{arr} --- Pointer to array to resize
+    \item \texttt{capacity} --- Minimum capacity
+\end{itemize}
+
+\textbf{Return value:} The new capacity of the array
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [];
+size_t cap = reserve(&arr, size_t(1000));  // Pre-allocate for 1000 elements
+\end{lstlisting}
+
+\subsubsection{clear}
+
+Remove all elements from array:
+
+\begin{lstlisting}
+function<T> clear(Array<T>* arr) -> size_t;
+\end{lstlisting}
+
+\textbf{Return value:} The number of elements that were removed (old size)
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 2, 3];
+size_t removed = clear(&arr);  // arr = [], removed = 3
+\end{lstlisting}
+
+\subsubsection{insert}
+
+Insert element at specific index:
+
+\begin{lstlisting}
+function<T> insert(Array<T>* arr, size_t index, T element) -> size_t;
+\end{lstlisting}
+
+\textbf{Return value:} The new size of the array
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 3, 4];
+size_t newSize = insert(&arr, size_t(1), 2);  // arr = [1, 2, 3, 4], newSize = 4
+\end{lstlisting}
+
+\subsubsection{erase}
+
+Remove and return element at specific index:
+
+\begin{lstlisting}
+function<T> erase(Array<T>* arr, size_t index) -> T;
+\end{lstlisting}
+
+\textbf{Return value:} The removed element
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 2, 3, 4];
+int removed = erase(&arr, size_t(1));  // arr = [1, 3, 4], removed = 2
+\end{lstlisting}
+
+\subsubsection{resize}
+
+Change array size:
+
+\begin{lstlisting}
+function<T> resize(Array<T>* arr, size_t new_size) -> size_t;
+\end{lstlisting}
+
+\textbf{Return value:} The old size of the array
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 2, 3];
+size_t oldSize = resize(&arr, size_t(5));  // arr = [1, 2, 3, 0, 0], oldSize = 3
+resize(&arr, size_t(2));                   // arr = [1, 2]
+\end{lstlisting}
+
+\subsubsection{concat}
+
+Concatenate two arrays:
+
+\begin{lstlisting}
+function<T> concat(Array<T> arr1, Array<T> arr2) -> Array<T>;
+\end{lstlisting}
+
+\textbf{Return value:} New array containing all elements
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] a = [1, 2];
+int[] b = [3, 4];
+int[] c = concat(a, b); // c = [1, 2, 3, 4]
+\end{lstlisting}
+
+\section{Array Query Operations (\texttt{array} module)}
+
+Non-mutating array functions provided by std:
+
+\subsubsection{find}
+
+Find first occurrence of element:
+
+\begin{lstlisting}
+function<T> find(Array<T> arr, T element) -> size_t;
+\end{lstlisting}
+
+\textbf{Return value:} Index of element (\texttt{size\_t}), or \texttt{NPOS} (max \texttt{size\_t}) if not found
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+size_t idx = find(arr, 20);       // idx = 1
+size_t nf = find(arr, 99);        // nf = NPOS
+\end{lstlisting}
+
+\subsubsection{contains}
+
+Check if array contains element:
+
+\begin{lstlisting}
+function<T> contains(Array<T> arr, T element) -> bool;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [1, 2, 3];
+bool has_two = contains(arr, 2);    // true
+bool has_five = contains(arr, 5);   // false
+\end{lstlisting}
+
+\subsubsection{front}
+
+Get pointer to first element:
+
+\begin{lstlisting}
+function<T> front(Array<T> arr) -> T*;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+int* first = front(arr);  // *first = 10
+\end{lstlisting}
+
+\subsubsection{back}
+
+Get pointer to last element:
+
+\begin{lstlisting}
+function<T> back(Array<T> arr) -> T*;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+int* last = back(arr);    // *last = 30
+\end{lstlisting}
+
+\subsubsection{empty}
+
+Check if array is empty:
+
+\begin{lstlisting}
+function<T> empty(Array<T> arr) -> bool;
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] arr = [];
+bool is_empty = empty(arr);  // true
+\end{lstlisting}
+
+\section{Array Algorithms (\texttt{algorithm} Module)}
+\label{sec:array-algorithms}
+
+The \texttt{algorithm} module provides generic container algorithms using
+\texttt{T::element\_type} for container-generic operation. All functions work
+with arrays (\texttt{T[]}) and buffers (\texttt{T<N>}).
+
+\begin{lstlisting}
+import algorithm;
+\end{lstlisting}
+
+\subsection{Sorting}
+
+Sort uses ipnsort: pattern-detecting quicksort with heapsort fallback.
+Detects presorted, reverse-sorted, and duplicate-heavy inputs for O(n)
+best case. Guaranteed O(n log n) worst case.
+
+\begin{lstlisting}
+// Default sort (uses < operator)
+int[] a = [5, 3, 8, 1, 9];
+sort(a);                    // a = [1, 3, 5, 8, 9]
+
+// Sort with custom comparator (lambda or closure)
+sort(a, lambda(int x, int y) -> bool { return x > y; });
+                            // a = [9, 8, 5, 3, 1]
+\end{lstlisting}
+
+Signatures:
+\begin{lstlisting}
+function<T> sort(T arr) -> void;
+function<T, C> sort(T arr, C less) -> void;
+\end{lstlisting}
+
+\subsection{Searching}
+
+\begin{lstlisting}
+int[] arr = [1, 3, 5, 7, 9, 11, 13];
+
+// Binary search (requires sorted array). Returns index or -1.
+int idx = binary_search(arr, 7);    // 3
+int miss = binary_search(arr, 4);   // -1
+
+// Lower/upper bound (sorted array). Returns insertion index.
+size_t lo = lower_bound(arr, 5);    // 2
+size_t hi = upper_bound(arr, 5);    // 3
+
+// Linear search. Returns first index or -1.
+int pos = index_of(arr, 30);       // -1
+\end{lstlisting}
+
+\subsection{Rearrangement}
+
+\begin{lstlisting}
+int[] a = [1, 2, 3, 4, 5];
+
+swap(a, size_t(0), size_t(4));      // a = [5, 2, 3, 4, 1]
+reverse(a);                          // a = [1, 4, 3, 2, 5]
+bool sorted = is_sorted(a);         // false
+\end{lstlisting}
+
+\subsection{Aggregation}
+
+\begin{lstlisting}
+int[] a = [5, 2, 8, 1, 9, 3];
+int lo = min_element(a);            // 1
+int hi = max_element(a);            // 9
+\end{lstlisting}
+
+\subsection{Unique}
+
+Remove consecutive duplicates in-place (requires sorted input).
+Returns the new logical length.
+
+\begin{lstlisting}
+int[] a = [1, 1, 2, 3, 3, 3, 4];
+size_t new_len = unique(a);         // 4 (a = [1, 2, 3, 4, ...])
+\end{lstlisting}
+
+\subsection{Heap Operations}
+\label{sec:std-algorithm-heap}
+
+A binary \emph{max}-heap laid over an ordinary array: the element at index
+\texttt{i} has children at \texttt{2i+1} and \texttt{2i+2}, so the tree is
+implied by arithmetic and there is no container, no node and no allocation.
+The single invariant is that every element is at least as large as both of its
+children, which is much weaker than sorted and much cheaper to maintain. What it
+buys is that \textbf{index 0 is always the maximum}, and stays so across
+insertion and removal for $O(\log n)$ work each --- the right shape for a
+priority queue still being added to, or for the largest few out of a stream whose
+length is unknown.
+
+\begin{lstlisting}
+int[] a = [5, 3, 8, 1, 9];
+
+make_heap(a);                        // O(n), not O(n log n)
+bool h = is_heap(a);                 // true
+int top = a[0];                      // 9 -- always the maximum
+
+push(a, 12);                         // append, then restore the invariant
+push_heap(a);                        // O(log n)
+
+pop_heap(a);                         // moves the max to the END
+int biggest = back(a);               // 12
+pop(a);                              // and now remove it
+
+sort_heap(a);                        // repeated pop: sorted ASCENDING in place
+\end{lstlisting}
+
+\texttt{pop\_heap} moves the maximum to the end of the array and re-heapifies
+what remains; it does \textbf{not} shrink the array, so removing the element is a
+separate \texttt{pop}. That convention is what makes \texttt{sort\_heap} fall out
+for free --- popping $n$ times leaves the array sorted in place, which is
+heapsort.
+
+Each operation also takes an explicit comparator, on the same convention as
+\texttt{sort}. Reversing it yields a min-heap:
+
+\begin{lstlisting}
+make_heap(a, lambda(int x, int y) -> bool { return x > y; });
+int smallest = a[0];
+\end{lstlisting}
+
+\section{Hash Map (\texttt{umap<K,V>})}
+
+Type-safe generic hash map, the \texttt{umap<K,V>} struct in std (module \texttt{umap}),
+using open addressing with Robin Hood hashing and backward-shift deletion.
+
+\subsection{HashMap Type}
+
+HashMaps are declared with explicit key and value types:
+
+\begin{lstlisting}
+umap<int, string> names;           // Map from int to string
+umap<string, int> ages;            // Map from string to int
+umap<int, Point> points;           // Map from int to struct
+\end{lstlisting}
+
+\subsection{HashMap Literals}
+
+Create maps using literal syntax:
+
+\begin{lstlisting}
+umap<string, int> ages = {
+    "Alice": 30,
+    "Bob": 25,
+    "Charlie": 35
+};
+
+umap<int, int> squares = {1: 1, 2: 4, 3: 9, 4: 16};
+\end{lstlisting}
+
+\subsection{HashMap Operations}
+
+\subsubsection{set}
+
+Insert or update a key-value pair:
+
+\begin{lstlisting}
+size_t set(umap<K,V> m, K key, V value);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+umap<string, int> m;
+set(m, "Alice", 30);
+set(m, "Bob", 25);
+\end{lstlisting}
+
+\subsubsection{get}
+
+Retrieve a value by key (undefined behavior if key not found):
+
+\begin{lstlisting}
+V get(umap<K,V> m, K key);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int age = get(m, "Alice");  // age = 30
+\end{lstlisting}
+
+\subsubsection{try\_get}
+
+Safely retrieve a value, returning an optional result:
+
+\begin{lstlisting}
+bool try_get(umap<K,V> m, K key, V* out);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int value;
+if (try_get(m, "Alice", &value)) {
+    print(`Found: {value}`);
+} else {
+    print("Not found");
+}
+\end{lstlisting}
+
+\subsubsection{contains}
+
+Check if a key exists:
+
+\begin{lstlisting}
+bool contains(umap<K,V> m, K key);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+if (contains(m, "Alice")) {
+    print("Alice is in the map");
+}
+\end{lstlisting}
+
+\subsubsection{remove}
+
+Remove a key-value pair:
+
+\begin{lstlisting}
+void remove(umap<K,V> m, K key);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+remove(m, "Bob");
+\end{lstlisting}
+
+\subsubsection{len}
+
+Get the number of entries:
+
+\begin{lstlisting}
+size_t len(umap<K,V> m);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+size_t count = len(m);  // Number of key-value pairs
+\end{lstlisting}
+
+\subsubsection{keys}
+
+Get all keys as an array:
+
+\begin{lstlisting}
+K[] keys(umap<K,V> m);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+string[] allKeys = keys(m);
+for allKeys: key {
+    print(key);
+}
+\end{lstlisting}
+
+\subsubsection{values}
+
+Get all values as an array:
+
+\begin{lstlisting}
+V[] values(umap<K,V> m);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int[] allValues = values(m);
+\end{lstlisting}
+
+\subsection{HashMap Iteration}
+
+Iterate over map entries using for-loop:
+
+\begin{lstlisting}
+umap<string, int> ages = {"Alice": 30, "Bob": 25};
+
+for ages: key, value {
+    print(`{key}: {value}`);
+}
+// Output:
+// Alice: 30
+// Bob: 25
+\end{lstlisting}
+
+\subsection{Hashable Types}
+
+The following types can be used as HashMap keys:
+
+\begin{itemize}
+    \item All numeric types (\texttt{int}, \texttt{float}, \texttt{double}, etc.)
+    \item \texttt{bool}, \texttt{char}, \texttt{string}
+    \item All pointer types
+    \item User-defined struct types with \texttt{operator ==} and \texttt{hash} defined
+\end{itemize}
+
+The \texttt{hash()} intrinsic computes hash values for built-in types:
+
+\begin{lstlisting}
+size_t h1 = hash(42);           // Hash an integer
+size_t h2 = hash("hello");      // Hash a string
+size_t h3 = hash(ptr);          // Hash a pointer
+\end{lstlisting}
+
+\subsubsection{User-Defined Hashable Types}
+
+User-defined struct types can be used as HashMap keys by defining both:
+\begin{itemize}
+    \item \texttt{operator ==(T, T) -> bool} --- equality comparison
+    \item \texttt{function hash(T) -> size\_t} --- compute hash value
+\end{itemize}
+
+When both are defined, the type's \texttt{HASHABLE} flag is set automatically:
+
+\begin{lstlisting}
+struct Point { int x; int y; }
+
+operator == (Point a, Point b) -> bool {
+    return a.x == b.x && a.y == b.y;
+}
+
+function hash(Point p) -> size_t {
+    return hash(p.x) ^ (hash(p.y) * 31);
+}
+
+function main() -> int {
+    umap<Point, string> labels;
+    set(labels, Point{0, 0}, "origin");
+    set(labels, Point{1, 0}, "unit-x");
+
+    string s = get(labels, Point{0, 0});  // "origin"
+    return 0;
+}
+\end{lstlisting}
+
+\textbf{Note:} For small structs ($\leq$ 8 bytes), the hashmap uses byte-wise comparison
+internally, so the user-defined \texttt{operator ==} affects type trait inference but
+the actual comparison uses memory equality. For semantic equality on larger structs,
+the user-defined operator would need to be invoked (not yet implemented).
+
+\subsection{HashMap Example}
+
+\begin{lstlisting}
+function word_count(string[] words) -> umap<string, int> {
+    umap<string, int> counts;
+
+    for words: word {
+        if (contains(counts, word)) {
+            int current = get(counts, word);
+            set(counts, word, current + 1);
+        } else {
+            set(counts, word, 1);
+        }
+    }
+
+    return counts;
+}
+
+function main() -> int {
+    string[] text = ["hello", "world", "hello", "phorm"];
+    umap<string, int> counts = word_count(text);
+
+    string[] k = keys(counts);
+    for k: word {
+        print(`{word}: {get(counts, word)}`);
+    }
+
+    return 0;
+}
+\end{lstlisting}
+
+\section{Ordered Map (\texttt{omap<K,V>})}
+
+Type-safe ordered map, the \texttt{omap<K,V>} struct in std (module \texttt{omap}), using a
+B-tree (order 10). Unlike \texttt{umap}, it keeps keys in sorted order and supports range
+queries.
+
+\subsection{BTree Type}
+
+BTrees are declared with explicit key and value types:
+
+\begin{lstlisting}
+omap<int, string> names;         // Ordered map from int to string
+omap<string, int> ages;          // Ordered map from string to int
+omap<int, Point> points;         // Ordered map from int to struct
+\end{lstlisting}
+
+\subsection{BTree Literals}
+
+Create btrees using literal syntax (type inferred from declaration):
+
+\begin{lstlisting}
+omap<string, int> ages = {
+    "Alice": 30,
+    "Bob": 25,
+    "Charlie": 35
+};
+// Keys stored in sorted order: Alice, Bob, Charlie
+
+omap<int, int> squares = {4: 16, 1: 1, 3: 9, 2: 4};
+// Keys stored in sorted order: 1, 2, 3, 4
+\end{lstlisting}
+
+\subsection{BTree Operations}
+
+\subsubsection{set}
+
+Insert or update a key-value pair:
+
+\begin{lstlisting}
+size_t set(omap<K,V> t, K key, V value);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+omap<string, int> t;
+set(t, "Alice", 30);
+set(t, "Bob", 25);
+\end{lstlisting}
+
+\subsubsection{get}
+
+Retrieve a value by key (throws if key not found):
+
+\begin{lstlisting}
+V get(omap<K,V> t, K key);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int age = get(t, "Alice");  // age = 30
+\end{lstlisting}
+
+\subsubsection{try\_get}
+
+Safely retrieve a value, returning success status:
+
+\begin{lstlisting}
+bool try_get(omap<K,V> t, K key, V* out);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+int value;
+if (try_get(t, "Alice", &value)) {
+    print(`Found: {value}`);
+} else {
+    print("Not found");
+}
+\end{lstlisting}
+
+\subsubsection{contains}
+
+Check if a key exists:
+
+\begin{lstlisting}
+bool contains(omap<K,V> t, K key);
+\end{lstlisting}
+
+\subsubsection{remove}
+
+Remove a key-value pair:
+
+\begin{lstlisting}
+void remove(omap<K,V> t, K key);
+\end{lstlisting}
+
+\subsubsection{len}
+
+Get the number of entries:
+
+\begin{lstlisting}
+size_t len(omap<K,V> t);
+\end{lstlisting}
+
+\subsubsection{keys}
+
+Get all keys as a sorted array:
+
+\begin{lstlisting}
+K[] keys(omap<K,V> t);
+\end{lstlisting}
+
+\subsubsection{values}
+
+Get all values as an array (in key order):
+
+\begin{lstlisting}
+V[] values(omap<K,V> t);
+\end{lstlisting}
+
+\subsection{Range Operations}
+
+\subsubsection{lower\_bound}
+
+Get iterator to first key $\geq$ given key:
+
+\begin{lstlisting}
+BTreeIterator<K,V> lower_bound(omap<K,V> t, K key);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+omap<int, string> t = {10: "a", 20: "b", 30: "c"};
+auto it = lower_bound(t, 15);  // Points to key 20
+auto it2 = lower_bound(t, 20); // Points to key 20
+\end{lstlisting}
+
+\subsubsection{upper\_bound}
+
+Get iterator to first key $>$ given key:
+
+\begin{lstlisting}
+BTreeIterator<K,V> upper_bound(omap<K,V> t, K key);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+omap<int, string> t = {10: "a", 20: "b", 30: "c"};
+auto it = upper_bound(t, 15);  // Points to key 20
+auto it2 = upper_bound(t, 20); // Points to key 30
+\end{lstlisting}
+
+\subsubsection{Iterator-Based Range Queries}
+
+Iterators returned by \texttt{lower\_bound} and \texttt{upper\_bound} support:
+\begin{itemize}
+    \item \texttt{it.key} --- Access the current key
+    \item \texttt{it.value} --- Access the current value
+    \item \texttt{++@it} --- Advance to the next entry (pointer increment)
+    \item \texttt{it1 ==@ it2} / \texttt{it1 !=@ it2} --- Compare iterator positions
+\end{itemize}
+
+\textbf{Example --- Range Query:}
+\begin{lstlisting}
+omap<int, int> t = {5: 50, 10: 100, 15: 150, 20: 200, 25: 250};
+
+// Find all entries where 10 <= key < 20
+auto it = lower_bound(t, 10);   // First key >= 10
+auto stop = lower_bound(t, 20); // First key >= 20
+
+while (it !=@ stop) {
+    print(`{it.key}: {it.value}`);
+    ++@it;
+}
+// Output: 10: 100, 15: 150
+\end{lstlisting}
+
+\textbf{Example --- Open-Ended Range:}
+\begin{lstlisting}
+omap<int, int> t = {5: 50, 10: 100, 15: 150, 20: 200};
+
+// Find all entries where key >= 12
+auto it = lower_bound(t, 12);
+auto stop = end(t);
+
+while (it !=@ stop) {
+    print(`{it.key}: {it.value}`);
+    ++@it;
+}
+// Output: 15: 150, 20: 200
+\end{lstlisting}
+
+\subsection{BTree Iteration}
+
+Iterate over btree entries in sorted key order:
+
+\begin{lstlisting}
+omap<string, int> ages = {"Charlie": 35, "Alice": 30, "Bob": 25};
+
+for ages: key, value {
+    print(`{key}: {value}`);
+}
+// Output (sorted by key):
+// Alice: 30
+// Bob: 25
+// Charlie: 35
+\end{lstlisting}
+
+\subsection{Ordered Key Types}
+
+The following types can be used as BTree keys:
+
+\begin{itemize}
+    \item All numeric types (\texttt{int}, \texttt{float}, \texttt{double}, etc.)
+    \item \texttt{bool}, \texttt{char}, \texttt{string}
+    \item All pointer types
+    \item User-defined struct types with \texttt{operator <} defined
+\end{itemize}
+
+\subsubsection{User-Defined Ordered Types}
+
+User-defined struct types can be used as BTree keys by defining \texttt{operator <}:
+
+\begin{lstlisting}
+struct Point { int x; int y; }
+
+operator < (Point a, Point b) -> bool {
+    if (a.x != b.x) return a.x < b.x;
+    return a.y < b.y;
+}
+
+function main() -> int {
+    omap<Point, string> labels;
+    set(labels, Point{1, 0}, "unit-x");
+    set(labels, Point{0, 1}, "unit-y");
+    set(labels, Point{0, 0}, "origin");
+
+    // Iteration visits in Point order: (0,0), (0,1), (1,0)
+    for labels: key, val {
+        print(`{key.x} {key.y} {val}`);
+    }
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{BTree Example}
+
+\begin{lstlisting}
+function main() -> int {
+    // Create ordered map of scores
+    omap<string, int> scores = {
+        "Charlie": 85,
+        "Alice": 92,
+        "Bob": 78
+    };
+
+    // Add more entries
+    set(scores, "Diana", 95);
+    set(scores, "Eve", 88);
+
+    // Print in alphabetical order
+    print("Scores (alphabetical):");
+    for scores: key, val {
+        print(`{key}: {val}`);
+    }
+
+    // Find students with scores >= 85
+    print("\nHigh scorers:");
+    for scores: key, val {
+        if (val >= 85) {
+            print(`{key}: {val}`);
+        }
+    }
+
+    return 0;
+}
+\end{lstlisting}
+
+\section{Network I/O}
+
+Phorm provides both synchronous and asynchronous network I/O operations.
+Synchronous operations use enum types for error handling (similar to File I/O);
+asynchronous operations are designed for use with actors.
+
+\subsection{Socket Types}
+
+Network I/O uses enum types for error handling:
+
+\begin{lstlisting}
+enum Socket : u8 { error(string), handle(int) }
+enum SocketRW : u8 { bytes(int), error(string) }
+\end{lstlisting}
+
+\subsection{Synchronous I/O}
+
+\subsubsection{listen}
+
+Create a listening socket bound to a port. \texttt{listen} binds every
+interface; \texttt{listen\_on} binds one, named by a numeric IPv4 address
+(\texttt{"127.0.0.1"} accepts connections from this machine only):
+
+\begin{lstlisting}
+Socket listen(int port);
+Socket listen_on(string address, int port);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+Socket server = listen(8080);
+if (server.tag == Socket::error) {
+    print(`Error: {server.error}`);
+    return -1;
+}
+\end{lstlisting}
+
+\subsubsection{connect}
+
+Connect to a remote server:
+
+\begin{lstlisting}
+Socket connect(string host, int port);
+\end{lstlisting}
+
+\textbf{Example (client):}
+\begin{lstlisting}
+Socket sock = connect("127.0.0.1", 8080);
+if (sock.tag == Socket::error) {
+    print(`Error: {sock.error}`);
+    return -1;
+}
+// Use io_read/io_write as with server sockets
+\end{lstlisting}
+
+\subsubsection{accept}
+
+Accept an incoming connection (blocks until connection arrives):
+
+\begin{lstlisting}
+Socket accept(Socket listenSocket);
+\end{lstlisting}
+
+Error propagation: if the input Socket contains an error, accept returns that error.
+
+\subsubsection{io\_read / io\_write}
+
+Read and write data:
+
+\begin{lstlisting}
+SocketRW io_read(Socket socket, u8* buffer, size_t size);
+SocketRW io_write(Socket socket, u8* buffer, size_t size);
+SocketRW io_write_all(Socket socket, u8* buffer, size_t size);
+\end{lstlisting}
+
+\texttt{io\_write} may perform a partial send. \texttt{io\_write\_all} loops until all bytes are sent or an error occurs --- use this for response writing.
+
+\textbf{Example:}
+\begin{lstlisting}
+u8<1024> buffer;
+SocketRW result = io_read(client, u8*(begin(buffer)), size_t(1024));
+if (result.tag == SocketRW::bytes) {
+    int bytesRead = result.bytes;
+    // Process buffer...
+}
+\end{lstlisting}
+
+\subsubsection{shutdown\_socket}
+
+Half-close a socket for clean TCP teardown (per Beej's Guide to Network Programming):
+
+\begin{lstlisting}
+void shutdown_socket(Socket socket, int how);
+// how: 0 = stop receiving, 1 = stop sending, 2 = stop both
+\end{lstlisting}
+
+Call \texttt{shutdown\_socket(sock, 1)} before \texttt{close\_socket} to signal to the client that no more data will be sent. This allows the client to drain any pending data and close cleanly, avoiding TCP RST.
+
+\subsubsection{close\_socket}
+
+Close a socket:
+
+\begin{lstlisting}
+void close_socket(Socket socket);
+\end{lstlisting}
+
+Safe to call on error sockets (no-op if the socket contains an error).
+
+\subsection{Asynchronous I/O}
+
+Async I/O operations submit to the platform backend and return immediately.
+Use \texttt{io\_poll} to retrieve completion results. Async operations use
+raw int socket handles from \texttt{IoCompletion} payloads.
+
+\begin{lstlisting}
+bool io_accept_async(Socket listenSocket);
+bool io_read_async(int socket, char[] buffer, int size);
+bool io_write_async(int socket, char[] buffer, int size);
+IoCompletion[] io_poll(int timeoutMs);
+\end{lstlisting}
+
+\subsection{IoCompletion Enum}
+
+\texttt{IoCompletion} is a discriminated union (enum with payloads) for async I/O results:
+
+\begin{lstlisting}
+struct IoRWResult {
+    int socket;           // Socket the operation was on
+    int bytesTransferred; // Number of bytes read/written
+}
+
+enum IoCompletion {
+    Accept(int),          // New client socket handle
+    AcceptError,          // Accept failed
+    Read(IoRWResult),     // Read succeeded
+    ReadError(int),       // Read failed (socket that errored)
+    Write(IoRWResult),    // Write succeeded
+    WriteError(int),      // Write failed (socket that errored)
+    Connect(int),         // Connect succeeded (socket)
+    ConnectError,         // Connect failed
+    Close(int)            // Socket closed
+}
+\end{lstlisting}
+
+\textbf{Example async echo server:}
+\begin{lstlisting}
+Socket listenSock = listen(8080);
+io_accept_async(listenSock);
+IoCompletion[] completions = io_poll(5000);
+if (len(completions) > 0) {
+    IoCompletion comp = completions[0];
+    if (comp.tag == IoCompletion::Accept) {
+        int clientSock = comp.Accept;  // Extract socket from payload
+        io_read_async(clientSock, buffer, 1024);
+        // ...
+    } else if (comp.tag == IoCompletion::Read) {
+        IoRWResult result = comp.Read;
+        int sock = result.socket;
+        int bytesRead = result.bytesTransferred;
+        // Echo back...
+    }
+}
+\end{lstlisting}
+
+\section{Utility Intrinsics}
+
+\subsection{clone}
+
+The \texttt{clone()} function is a generic function (from the 	exttt{memory} module) that creates a deep
+copy of any value using the type's copy constructor:
+
+\begin{lstlisting}
+function<T> clone(T a) -> T;
+\end{lstlisting}
+
+For types with copy constructors (arrays, strings, maps, sets), \texttt{clone()}
+invokes the copy constructor to perform a deep copy. For value types without
+copy constructors (primitives, POD structs), it returns a bitwise copy.
+
+\begin{lstlisting}
+int[] original = [1, 2, 3];
+int[] copy = clone(original);    // Deep copy via Array<int> copy ctor
+push(copy, 4);                   // Modifying copy...
+print(`{len(original)}`);        // Prints 3 (original unchanged)
+print(`{len(copy)}`);            // Prints 4
+
+// Nested structures are deep-copied recursively
+int[][] matrix = [[1, 2], [3, 4]];
+int[][] mcopy = clone(matrix);   // Deep copies all inner arrays
+\end{lstlisting}
+
+The primary use case for \texttt{clone()} is creating an explicit copy when you
+want to keep the original. Prefer \texttt{move()} when the original is no longer
+needed:
+
+\begin{lstlisting}
+int[] data = [1, 2, 3];
+int[][] list = [];
+push(list, clone(data));     // Explicit copy -- data remains valid
+push(list, move(data));      // Transfer ownership -- data invalidated
+\end{lstlisting}
+
+\section{File I/O}
+
+File operations use result enums to handle errors without exceptions.
+
+\subsection{File Types}
+
+Two enums represent file operation results:
+
+\begin{lstlisting}
+// Result of file_open
+enum File : u8 {
+    error(string),   // Error message if open failed
+    handle(int)      // File handle if successful
+}
+
+// Result of file_read/file_write
+enum FileRW : u8 {
+    bytes(int),      // Number of bytes transferred
+    error(string)    // Error message if operation failed
+}
+\end{lstlisting}
+
+\subsection{File Operations}
+
+\subsubsection{file\_exists}
+
+Check if a file exists:
+
+\begin{lstlisting}
+bool file_exists(string path);
+\end{lstlisting}
+
+\textbf{Example:}
+\begin{lstlisting}
+if (file_exists("config.txt")) {
+    print("Config file found");
+}
+\end{lstlisting}
+
+\subsubsection{file\_open}
+
+Open a file with the specified mode:
+
+\begin{lstlisting}
+File file_open(string path, string mode);
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{path} --- Path to the file
+    \item \texttt{mode} --- File mode: \texttt{"r"} (read), \texttt{"w"} (write), \texttt{"a"} (append)
+\end{itemize}
+
+\textbf{Return value:} \texttt{File} enum with either \texttt{handle(int)} or \texttt{error(string)}
+
+\textbf{Example:}
+\begin{lstlisting}
+File f = file_open("data.txt", "r");
+int handle = 0;
+if (try_get(f.handle, &handle)) {
+    // File opened successfully
+    file_close(f);
+} else {
+    string err = "";
+    try_get(f.error, &err);
+    print("Error:", err);
+}
+\end{lstlisting}
+
+\subsubsection{file\_read}
+
+Read bytes from a file:
+
+\begin{lstlisting}
+FileRW file_read(File f, char* buf, int size);
+FileRW file_read(File f, string buf, int size);  // String variant
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{f} --- File handle from \texttt{file\_open}
+    \item \texttt{buf} --- Buffer to read into (pointer or string)
+    \item \texttt{size} --- Maximum bytes to read
+\end{itemize}
+
+\textbf{Return value:} \texttt{FileRW} enum with either \texttt{bytes(int)} or \texttt{error(string)}
+
+\textbf{Note:} If \texttt{f} contains an error, the error is propagated to the result.
+When using the string variant, the string is replaced with the read content and its length
+is updated automatically.
+
+\textbf{Example (pointer):}
+\begin{lstlisting}
+char[] buf;
+resize(&buf, size_t(1024));
+FileRW result = file_read(f, &buf[0], 1024);
+int bytesRead = 0;
+if (try_get(result.bytes, &bytesRead)) {
+    print(`Read {bytesRead} bytes`);
+}
+\end{lstlisting}
+
+\textbf{Example (string):}
+\begin{lstlisting}
+string content = "";
+FileRW result = file_read(f, content, 1024);
+int bytesRead = 0;
+if (try_get(result.bytes, &bytesRead)) {
+    print(`Read {len(content)} bytes: {content}`);
+\end{lstlisting}
+
+\subsubsection{file\_write}
+
+Write bytes to a file:
+
+\begin{lstlisting}
+FileRW file_write(File f, char* buf, int size);
+FileRW file_write(File f, string buf);  // String variant (uses string length)
+\end{lstlisting}
+
+\textbf{Parameters:}
+\begin{itemize}
+    \item \texttt{f} --- File handle from \texttt{file\_open}
+    \item \texttt{buf} --- Buffer containing data to write (pointer or string)
+    \item \texttt{size} --- Number of bytes to write (not needed for string variant)
+\end{itemize}
+
+\textbf{Return value:} \texttt{FileRW} enum with either \texttt{bytes(int)} or \texttt{error(string)}
+
+\textbf{Note:} The string variant uses the string's length automatically, so no size
+parameter is needed.
+
+\textbf{Example (pointer):}
+\begin{lstlisting}
+char[] data = ['H', 'e', 'l', 'l', 'o'];
+FileRW result = file_write(f, &data[0], 5);
+\end{lstlisting}
+
+\textbf{Example (string):}
+\begin{lstlisting}
+string content = "Hello, World!";
+FileRW result = file_write(f, content);  // Writes all 13 bytes
+\end{lstlisting}
+
+\subsubsection{file\_close}
+
+Close a file:
+
+\begin{lstlisting}
+void file_close(File f);
+\end{lstlisting}
+
+\textbf{Note:} If \texttt{f} contains an error, this is a no-op (safe to call).
+
+\subsubsection{file\_size}
+
+Get the size of a file in bytes:
+
+\begin{lstlisting}
+int file_size(File f);
+\end{lstlisting}
+
+\textbf{Return value:} File size in bytes, or -1 if \texttt{f} contains an error
+
+\subsection{Error Propagation}
+
+File operations automatically propagate errors. If you pass an error \texttt{File} to
+\texttt{file\_read} or \texttt{file\_write}, the error is propagated to the result:
+
+\begin{lstlisting}
+File f = file_open("nonexistent.txt", "r");  // Returns File::error
+char[] buf;
+resize(&buf, size_t(100));
+FileRW result = file_read(f, &buf[0], 100);  // Propagates error
+file_close(f);                                // No-op for error File
+
+string err = "";
+if (try_get(result.error, &err)) {
+    print("Operation failed:", err);
+}
+\end{lstlisting}
+
+\subsection{Complete File Example}
+
+\begin{lstlisting}
+function read_file(string path) -> string {
+    File f = file_open(path, "r");
+    int handle = 0;
+    if (!try_get(f.handle, &handle)) {
+        return "";  // File not found
+    }
+
+    int size = file_size(f);
+    if (size <= 0) {
+        file_close(f);
+        return "";
+    }
+
+    char[] buf;
+    resize(&buf, size_t(size));
+    FileRW result = file_read(f, &buf[0], size);
+    file_close(f);
+
+    int bytesRead = 0;
+    if (try_get(result.bytes, &bytesRead)) {
+        // Convert char[] to string (future: string(buf))
+        return "";  // TODO: char[] to string conversion
+    }
+    return "";
+}
+
+function main() -> int {
+    // Write to file
+    File fw = file_open("test.txt", "w");
+    char[] data = ['H', 'e', 'l', 'l', 'o'];
+    file_write(fw, &data[0], 5);
+    file_close(fw);
+
+    // Verify file exists
+    if (file_exists("test.txt")) {
+        print("File created successfully");
+    }
+
+    return 0;
+}
+\end{lstlisting}
+
+\section{Standard library (\texttt{std})}
+\label{sec:std}
+
+The standard library (\texttt{scripts/modules/std.phorm}) is an aggregator
+module that imports the foundational types and operations Phorm code typically
+needs. It is \emph{not} auto-imported -- every program that wants the standard
+library writes \texttt{import std;} explicitly. The single \texttt{-e} CLI flag
+synthesizes the import for snippet-style invocations (\texttt{phorm -e 'print(1
++ 2)'}) ; everything else (file invocations, modules) is fully WYSIWYG.
+
+\texttt{std} bundles \texttt{memory}, \texttt{array}, \texttt{span},
+\texttt{deque}, \texttt{stable\_array}, \texttt{small\_array},
+\texttt{ring\_array}, \texttt{priority\_queue}, \texttt{bitset},
+\texttt{hash}, \texttt{string}, \texttt{result},
+\texttt{optional}, \texttt{pair}, \texttt{umap}, \texttt{uset},
+\texttt{omap}, \texttt{oset}, \texttt{io}, \texttt{comprehension}, \texttt{os},
+\texttt{macro}, \texttt{structs}, \texttt{algorithm}, \texttt{rng}, \texttt{math},
+\texttt{datetime}, \texttt{fs}, \texttt{encoding}, and \texttt{atomic}. Modules that depend on
+external DLLs not guaranteed on every machine (\texttt{re} -- PCRE2, \texttt{tls},
+\texttt{webclient}/\texttt{webserver}, \texttt{odbc}, \texttt{gzip}, \texttt{raylib})
+stay explicit opt-in, as does \texttt{regex}, the regular expressions (Chapter~3), which needs no
+external library.
+
+\subsection{Array<T>}
+
+\texttt{Array<T>} is a generic dynamic array using the thin pointer pattern
+(8 bytes: a single \texttt{T*} pointer). Metadata (size and capacity) is stored
+at negative offsets from the data pointer. The \texttt{T[]} syntax is fully
+syntactic sugar for \texttt{Array<T>} --- the compiler rewrites it during parsing.
+
+The \texttt{array} module exports a constant \texttt{ARRAY\_MIN\_CAP = 4} that
+controls the minimum allocation size for newly grown arrays.
+
+\begin{lstlisting}
+// Array comes from the `array` module (also pulled in by `import std;`)
+int[] arr;           // Equivalent to Array<int>
+push(&arr, 42);      // Growth functions take Array<T>*
+size_t n = len(arr); // Query functions take Array<T> by value
+
+// Full API:
+// Query: len, capacity, empty, find, contains, front, back, begin, end
+// Growth: push, reserve, resize, insert (take Array<T>*)
+// Shrink/copy: pop, clear, erase, concat (take Array<T>* or by value)
+// Operators: [] (indexing, returns T*)
+\end{lstlisting}
+
+The 	exttt{string} module also provides generic constructors and destructors for
+\texttt{Array<T>}, enabling automatic deep copy and RAII cleanup.
+
+\subsection{string}
+
+\texttt{string} is an SSO (Small String Optimization) string type provided by
+the \texttt{string} module. It is 16 bytes total: a 15-byte union (inline data or
+\texttt{Array<char>} for heap mode) plus a 1-byte info tag. Strings of up to
+14 characters are stored inline with zero heap allocation.
+
+The \texttt{string} keyword in Phorm resolves to this struct. String
+literals (\texttt{char*}) are implicitly converted via a converting
+constructor \texttt{function string(char*) -> string}.
+
+\begin{lstlisting}
+string s = "hello";           // Construct from char* (converting ctor)
+string s2 = string("world");  // Explicit constructor call
+append(&s, s2);               // Mutation functions take string*
+int n = int(len(s));          // Query functions take string by value
+
+// Full API:
+// Construction: from_cstr, from_char
+// Query: len, capacity, empty, data, charAt, front, back, is_sso
+// Search: find, rfind, find_first_of, find_last_of, contains
+// Comparison: compare, starts_with, ends_with
+// Mutation: append, append_cstr, push_back, pop_back, insert, erase,
+//           replace, clear, resize, reserve, shrink_to_fit
+// Transforms: concat, substr, repeat, to_lower, to_upper,
+//             trim, trim_left, trim_right, reverse, replace_all, hash
+// Formatting: to_string (int, size_t, float, double, bool, char, char*),
+//             to_fixed, to_precision, pad_left, pad_right
+// Operators: + (concat), ==, !=, <, <=, >, >=, [] (indexing)
+\end{lstlisting}
+
+\subsection{string\_view}
+
+\texttt{string\_view} is a non-owning view into string data: a \texttt{u8*}
+pointer plus a \texttt{size\_t} length (16 bytes, no destructor).
+\texttt{string\_view} values are ideal for read-only string operations without
+copying.
+
+\begin{lstlisting}
+string_view sv = "hello";        // From char* literal
+string_view sv2 = view(myStr);   // View into a string
+
+// Zero-copy operations
+string_view trimmed = trim(sv);
+string_view sub = subview(sv, 0, size_t(3));
+
+// Convert back to string when needed
+string s = to_string(sv);
+
+// Full API:
+// Query: len, data, empty, charAt, front, back
+// Search: find, rfind, find_first_of, find_last_of, contains
+// Comparison: compare, starts_with, ends_with
+// Transforms: subview, trim, trim_left, trim_right (all zero-copy)
+// Interop: to_string, append(string*, string_view), view(string)
+// Operators: ==, !=, <, <=, >, >=, [] (indexing)
+\end{lstlisting}
+
+\subsection{span<T>}
+\label{sec:std-span}
+
+\texttt{span<T>} is what \texttt{string\_view} is for strings: a non-owning view
+of contiguous elements, a \texttt{T*} plus a \texttt{size\_t} length, with no
+destructor. It lives in its own module (\texttt{span}, pulled in by
+\texttt{import std;}) rather than in \texttt{array}, because it views \emph{any}
+contiguous run of \texttt{T} --- a \texttt{T<N>} buffer, a raw allocated block,
+a pointer obtained through FFI --- and an \texttt{Array<T>} is merely one thing
+that can produce one.
+
+A span does not own its storage, so it must not outlive it: pass spans
+\emph{down}, and do not store one in a struct or return one from the function
+that owns the elements.
+
+\begin{lstlisting}
+int[] xs;  push(xs, 1);  push(xs, 2);  push(xs, 3);
+
+span<int> sp  = span<int>(xs);        // View an owning Array<T>
+int<4> buf    = [7, 8, 9, 10];
+span<int> bs  = span<int>(buf);       // View a fixed-size T<N> buffer
+span<int> raw = span<int>(ptr, n);    // Explicit pointer + length
+
+sp[0] = 10;                           // Writes THROUGH the view into xs
+span<int> tail = subspan(sp, 1);      // Zero-copy slice
+
+// Full API:
+// Construction: span<T>(), span<T>(span<T>*), span<T>(T*, size_t),
+//               span<T>(Array<T>), span<T>(T<N>*)
+// Query: len, empty, at, front, back, data
+// Slicing: subspan(sp, start), subspan(sp, start, n) (both zero-copy)
+// Operators: [] returning T*, so sp[i] = x writes through the view
+\end{lstlisting}
+
+\textbf{One type, not two.} C++ needs \texttt{span<const T>} because
+\texttt{const std::span<T>} only stops you reassigning the span and still
+permits writes through it. Phorm's \texttt{const} is shallow too, but
+\texttt{const span<T>} \emph{is} the read-only view because of its API: the
+writable accessors take a mutable span, which a const one cannot bind. The API
+splits accordingly: the value-returning
+reads (\texttt{len}, \texttt{empty}, \texttt{at}, \texttt{front},
+\texttt{back}) take \texttt{const span<T>}, which lets them serve a const and a
+non-const span alike, since adding \texttt{const} to an argument is implicit
+while dropping it is not. Anything handing back a pointer or an aliasing
+sub-view (\texttt{data}, \texttt{operator []}, \texttt{subspan}) takes a
+non-const \texttt{span<T>}, because producing one from a const span would
+launder the \texttt{const} away.
+
+\begin{lstlisting}
+function<T> sum(const span<T> s) -> T {     // Accepts a plain span<T> too
+    T acc = 0;
+    for 0..len(s) : i { acc += at(s, i); }
+    return acc;
+}
+\end{lstlisting}
+
+The buffer constructor takes \texttt{T<N>*} rather than \texttt{T<N>} by value,
+and auto-ref supplies the \texttt{\&} so call sites still read
+\texttt{span<int>(buf)}. This is load-bearing: a by-value buffer parameter would
+be the callee's \emph{copy}, so the returned span would point into a frame that
+no longer exists.
+
+\subsection{deque<T> and stable\_array<T, PREALLOC>}
+\label{sec:std-stable}
+
+Both give what \texttt{Array<T>} cannot: an element's address stays valid as the
+container grows. \texttt{Array<T>} reallocates on growth, so every \texttt{T*}
+into it dangles the moment it does --- and in Phorm that dangle is easy to miss,
+because auto-deref makes holding a \texttt{T*} read exactly like holding a value.
+
+\begin{lstlisting}
+deque<Node> d;
+Node* first = push_back(&d);      // returns T*, construct in place
+first.id = 1;
+for 0..100000 : i { push_back(&d); }
+first.id                          // still valid: 1
+\end{lstlisting}
+
+They differ in what else they permit, and that is the whole basis for choosing.
+
+\texttt{stable\_array<T, PREALLOC>} is \textbf{append and index only} --- no
+removal, no reordering, no front operations. That restriction is what makes every
+pointer permanent: it stores elements in geometrically doubling shelves whose
+pointer array is fixed inline and never reallocated. \texttt{PREALLOC} elements
+live inside the container itself, so a small one allocates nothing at all. Its
+API deliberately mirrors \texttt{Array<T>}'s (\texttt{push\_empty} /
+\texttt{push}), since choosing between the two is exactly the decision it exists
+to offer.
+
+\texttt{deque<T>} adds both ends, paying for it with a map of equal-size
+(\textasciitilde 4\,KB) block pointers that is re-centred as the live range
+migrates. Reach for \texttt{stable\_array} unless you need \texttt{push\_front}
+or removal.
+
+\begin{lstlisting}
+// deque: both ends
+T* push_back(deque<T>*)      T* push_front(deque<T>*)     // construct in place
+push_back(deque<T>*, T)      push_front(deque<T>*, T)     // copying convenience
+pop_front(deque<T>*)         pop_back(deque<T>*)
+at, front, back -> T*        operator [] -> T*
+len, empty, clear, compact
+
+// stable_array: append and index only (same names as Array<T>)
+T* push_empty(stable_array<T,N>*)   push(stable_array<T,N>*, T)
+at -> T*                     operator [] -> T*
+len, empty, inline_capacity, clear
+\end{lstlisting}
+
+Following C++ \texttt{[deque.modifiers]}, insertion at either end preserves
+\emph{references} to existing elements; erasing an end element invalidates only
+references to that element. Neither container shrinks when you pop --- a queue
+that drained and refilled would thrash --- so releasing memory is the explicit
+\texttt{compact()}, mirroring \texttt{shrink\_to\_fit}.
+
+Both also accept \textbf{pinned} element types such as \texttt{atomic<T>} and
+\texttt{Mutex}, which \texttt{Array<T>} rejects outright: an array's growth
+relocates its elements, and these two never move one.
+
+\subsection{small\_array<T, N>}
+\label{sec:std-smallarray}
+
+\texttt{N} elements live \emph{inside} the container, spilling to the heap only
+past \texttt{N}. Collections that are almost always tiny are everywhere in a
+compiler (a block's predecessors, an instruction's operands, a call's arguments)
+and for those the allocation dominates everything else the container does.
+Phorm already had half of this in \texttt{T<N>} buffers, which are inline but
+cannot spill; the value is entirely in the spill path.
+
+\begin{lstlisting}
+small_array<int, 8> xs;
+for 0..8 : i { push(&xs, int(i)); }   // no allocation at all
+is_inline(&xs)                         // true
+push(&xs, 9);                          // spills to the heap here
+is_inline(&xs)                         // false
+\end{lstlisting}
+
+The two representations are \textbf{overlaid in a union}, so the container costs
+only its inline buffer plus one byte: \texttt{small\_array<int,4>} is 24 bytes,
+where carrying a heap pointer and capacity \emph{beside} the buffer would be 40.
+That byte holds the live-arm tag in bit 7 and the inline count in bits 0--6,
+which is why \textbf{\texttt{N} may not exceed 127}. The heap arm is a full
+\texttt{Array<T>}, so growth, bounds and cleanup are delegated to it rather than
+reimplemented. This is the same shape \texttt{string} is built from.
+
+\begin{lstlisting}
+T* push_empty(small_array<T,N>*)    push(small_array<T,N>*, T) -> T*
+at -> T*                            operator [] -> T*
+front, back -> T*                   data(...) -> T*
+len, empty, capacity, reserve, pop, clear, is_inline
+\end{lstlisting}
+
+\textbf{Element addresses are not stable}: a spill relocates every element, so a
+\texttt{T*} taken beforehand dangles, exactly as with \texttt{Array<T>}. What you
+get in exchange is contiguity. This is the deliberate opposite of
+\texttt{stable\_array}, despite both having inline storage, and it is why both
+exist.
+
+\subsection{ring\_array<T>}
+\label{sec:std-ring}
+
+A FIFO queue over a single power-of-two block, indexed by mask. This is the shape
+a mailbox or a work queue wants: the compiler has several, and none of them needs
+an element's address to survive.
+
+\begin{lstlisting}
+ring_array<Msg> q;
+push_back(&q, m);                  // enqueue
+Msg* head = front(&q);             // peek
+pop_front(&q);                     // dequeue
+
+span<Msg> flat = make_contiguous(&q);   // one run, for code that wants a buffer
+\end{lstlisting}
+
+\begin{lstlisting}
+T* push_back(ring_array<T>*)   T* push_front(ring_array<T>*)  // construct in place
+push_back(ring_array<T>*, T)   push_front(ring_array<T>*, T)  // copying convenience
+pop_front(ring_array<T>*)      pop_back(ring_array<T>*)
+at, front, back -> T*          operator [] -> T*
+len, empty, capacity, reserve, clear, make_contiguous
+\end{lstlisting}
+
+Capacity is always zero or a power of two, so the index wrap is an \texttt{and}
+rather than a division; growth doubles from a floor of 8. \texttt{make\_contiguous}
+rotates the contents so element 0 sits at slot 0 and hands back a
+\texttt{span<T>} over them.
+
+\textbf{It is a ring rather than a \texttt{deque}, deliberately: it gives no
+reference stability.} Growth relocates every element. A type that offered
+stability while being ring-backed would quietly break the callers that
+\texttt{deque} exists to serve, which is why these are two types rather than one
+with a fast path.
+
+\subsection{priority\_queue<T>}
+\label{sec:std-priority-queue}
+
+A max-heap adaptor over \texttt{Array<T>}. The heap operations of
+section~\ref{sec:std-algorithm-heap} do the work; this type contributes one
+thing, and it is not sugar: it \textbf{binds the comparator to the container}.
+
+\begin{lstlisting}
+priority_queue<Task> q = priority_queue<Task>();     // max-heap by <
+push(&q, t);
+Task* next = top(&q);                                 // highest priority
+pop(&q);                                              // remove it
+
+// A stored comparator, inverting it into a min-queue:
+priority_queue<int> mins =
+    priority_queue<int>(closure(int a, int b) -> bool { return a > b; });
+\end{lstlisting}
+
+Using the raw heap operations means passing a comparator on every call, which is
+a standing obligation to pass the \emph{same} one each time. Push with
+\texttt{<} and pop with \texttt{>} and the structure quietly stops being a heap:
+no diagnostic, no crash, just wrong answers later. Storing the comparator makes
+that unrepresentable, and it is the reason to reach for this type when a queue
+outlives the function that built it.
+
+The comparator is held as a \textbf{closure rather than a function pointer}, so a
+comparator that captures works --- ordering by a key held outside the queue, or
+by a field chosen at run time.
+
+\begin{lstlisting}
+priority_queue<T>()                          // max-heap by <
+priority_queue<T>(closure(T,T) -> bool)      // custom ordering
+priority_queue<T>(Array<T>)                  // adopt and heapify: ONE O(n) pass
+priority_queue<T>(Array<T>, closure(T,T) -> bool)
+
+push(priority_queue<T>*, T)   top -> T* (checked)   pop (void)
+len, empty, capacity, reserve, clear, is_valid
+\end{lstlisting}
+
+The \texttt{Array<T>} constructors heapify in a single Floyd pass, so building
+from a batch is $O(n)$ where pushing the same elements one at a time is
+$O(n \log n)$.
+
+Because the comparator is an ordinary callable field, it can also be invoked
+directly: \texttt{q.less(a, b)} calls the field rather than searching for a free
+function named \texttt{less}. A callable field takes precedence over the UFCS
+rewrite, which is what lets a struct carry its own behaviour and still be called
+naturally. A \emph{non}-callable field of the same name does not shadow anything,
+so \texttt{s.size()} continues to reach a free \texttt{size} function even when
+\texttt{s} has an \texttt{int size} field.
+
+\subsection{bitset}
+\label{sec:std-bitset}
+
+A dense set of non-negative integers stored one bit each: \texttt{u64} words,
+with \texttt{idx >> 6} selecting the word and \texttt{idx \& 63} the bit.
+
+The alternatives it replaces are both far heavier. A \texttt{uset<int>} is a hash
+table with a load factor, a probe sequence and several bytes per element; a
+\texttt{bool[]} is a byte per element and cannot count or scan without visiting
+every one. Here the three operations that matter walk \emph{words}: 64 members
+counted per \texttt{POPCNT}, 64 absentees skipped per compare.
+
+\begin{lstlisting}
+bitset live = bitset();
+add(&live, 3);
+add(&live, 64);
+contains(&live, 64)          // true
+len(&live)                   // 2 -- MEMBERS, not capacity
+
+// Walk the members in ascending order.
+size_t i = find_first(&live);
+while (i != BITSET_NPOS) {
+    // ... use i ...
+    i = find_next(&live, i);
+}
+\end{lstlisting}
+
+It is a \emph{set}, so it borrows \texttt{uset}'s vocabulary exactly ---
+\texttt{add}, \texttt{remove}, \texttt{contains}, \texttt{len}, \texttt{empty},
+\texttt{clear}. \texttt{len} is therefore the member count and
+\texttt{capacity\_bits} the addressable width; the two are named so they cannot
+be confused at a call site.
+
+That naming is also how this type avoids being \texttt{std::vector<bool>}, which
+is the anti-pattern in this corner of a standard library: a container that is not
+a container, because \texttt{operator[]} cannot hand back a \texttt{bool\&}.
+\texttt{bitset} never offers an lvalue into storage that has no addressable
+element, so the question does not arise.
+
+\subsubsection{The bias}
+
+A \texttt{bitset} accepts any index at or above its \texttt{bias} and stores it
+at \texttt{index - bias}.
+
+\begin{lstlisting}
+bitset regs = bitset(10000);   // smallest storable index
+add(&regs, 10000);
+add(&regs, 10064);
+capacity_bits(&regs)           // 128, not 10064
+\end{lstlisting}
+
+The dense ranges a compiler works with rarely start at zero --- virtual register
+numbers, block ids, instruction indices within a function --- and without a bias
+a set over \texttt{[10000, 10064)} would allocate 10064 bits to hold 64. One
+subtraction removes that.
+
+Because the offset is computed in \texttt{size\_t}, an index \emph{below} the
+bias would underflow rather than go negative. \texttt{add} and \texttt{flip}
+reject it outright; \texttt{contains} and \texttt{remove} answer "absent",
+treating it as an ordinary question about a value that is not in the set.
+
+\subsubsection{Set operations}
+
+\begin{lstlisting}
+union_with(&a, &b)     intersect_with(&a, &b)    subtract(&a, &b)
+intersects(&a, &b)     a == b                    a != b
+\end{lstlisting}
+
+The three mutating ones return whether the receiver \textbf{changed}, which is
+exactly what a dataflow fixpoint tests to decide whether to iterate again;
+computing it separately would cost a second pass over the words. Both operands
+must share a bias, since the same index otherwise sits at different offsets and a
+word-wise operation would silently combine unrelated members.
+
+Equality ignores trailing zero words, so a set that grew and then shed its high
+members compares equal to one that never grew --- without which every fixpoint
+comparison against a fresh set would be wrong.
+
+\subsection{Naming: the \texttt{\_array} suffix}
+\label{sec:std-array-suffix}
+
+A sequence container in \texttt{std} is named \texttt{<prefix>\_array}, with a
+distinguishing prefix of at most six letters: \texttt{small\_array},
+\texttt{stable\_array}, \texttt{ring\_array}.
+
+The reason is mechanical rather than aesthetic. Phorm's parser tracks no variable
+scopes, so it cannot do what C++ does and decide from name lookup whether an
+identifier is a type; a variable sharing a name with a generic type turns
+\texttt{name < x} into the start of a type-argument list. Every lowercase type in
+\texttt{std} therefore claims that word in every program that imports it. A short
+common noun is a live hazard --- \texttt{pool} broke \texttt{int pool} the moment
+it entered \texttt{std}, and was renamed to \texttt{stable\_array} --- while a
+compound like \texttt{ring\_array} is one nobody writes as a variable.
+
+The suffix marks the \emph{family}, not the layout: \texttt{stable\_array} stores
+shelves and \texttt{deque} stores blocks, and neither is contiguous. The table
+below carries the layout properties.
+
+\texttt{deque} is the deliberate exception and keeps its bare name. It is a term
+of art in every language that has the type, it is not plausible as a variable
+name, and \texttt{deque\_array} would stack a third noun onto a word that already
+ends in "queue". The rule is \texttt{\_array} unless the bare name is a
+universally recognised term of art.
+
+\subsection{Choosing a sequence container}
+\label{sec:std-sequence-choice}
+
+\begin{center}
+\begin{tabular}{llll}
+\textbf{Type} & \textbf{Contiguous} & \textbf{Stable addresses} & \textbf{Both ends} \\
+\hline
+\texttt{Array<T>}            & yes & no  & no  \\
+\texttt{small\_array<T,N>}   & yes & no  & no  \\
+\texttt{ring\_array<T>}      & no  & no  & yes \\
+\texttt{stable\_array<T,N>}  & no  & yes & no  \\
+\texttt{deque<T>}            & no  & yes & yes \\
+\end{tabular}
+\end{center}
+
+Read it as two questions. \emph{Does anything hold a \texttt{T*} into the
+container across an insertion?} If so the answer is \texttt{stable\_array} (append
+and index only) or \texttt{deque} (both ends), and those two are also the only
+ones that accept \textbf{pinned} elements such as \texttt{atomic<T>} and
+\texttt{Mutex}. Otherwise: \texttt{small\_array} when the collection is small and
+hot, \texttt{ring\_array} when the access pattern is a queue, and \texttt{Array<T>}
+otherwise.
+
+\subsection{Result<E,T>}
+\label{sec:std-result}
+
+\texttt{Result<E,T>} is a two-parameter generic enum for error propagation with two variants:
+\texttt{ok(T)} for success values and \texttt{error(E)} for error values.
+
+\begin{lstlisting}
+enum<E,T> Result : u8 { error(E), ok(T) };
+\end{lstlisting}
+
+The module writes the common case, an error that is a message, as a type suffix:
+\texttt{T!} is \texttt{Result<string, T>} (\texttt{\#typesuffix T ! = Result<string, T>;}).
+A suffixed type names its variants as the full type does, so a function returns
+the way it is declared:
+
+\begin{lstlisting}
+function half(int n) -> int! {
+    if (n % 2 != 0) { return int!::error(`{n} is odd`); }
+    return int!::ok(n / 2);
+}
+\end{lstlisting}
+
+Generic type aliases can specialize the error type for domain-specific results:
+
+\begin{lstlisting}
+using<T> OdbcResult = Result<string, T>;     // error is always string
+using<T> TlsResult  = Result<string, T>;
+\end{lstlisting}
+
+The 	exttt{result} module defines an \texttt{\#inline} postfix \texttt{!} operator that
+unwraps the \texttt{ok} value or propagates the error to the calling function:
+
+\begin{lstlisting}
+function divide(int a, int b) -> Result<string, int> {
+    if (b == 0) { return Result<string, int>::error("division by zero"); }
+    return Result<string, int>::ok(a / b);
+}
+
+function compute() -> Result<string, int> {
+    int x = divide(10, 2)!;    // x = 5
+    int y = divide(x, 0)!;     // propagates error to caller
+    return Result<string, int>::ok(x + y);
+}
+
+function main() -> int {
+    Result<string, int> r = compute();
+    if (r.tag == Result<string, int>::ok) { return r.ok; }
+    return -1;  // error case
+}
+\end{lstlisting}
+
+The \texttt{!} operator is also defined on I/O types (\texttt{Socket}, \texttt{SocketRW},
+\texttt{File}, \texttt{FileRW}) for ergonomic error propagation. These convert to
+\texttt{Result<string, int>}, extracting the handle or byte count on success.
+
+The \texttt{!} operator uses \texttt{\#return} to exit the calling function
+when an error is encountered, similar to Rust's \texttt{?} operator. See
+Section~\ref{sec:comptime-inline} for details on \texttt{\#inline} and
+\texttt{\#return}.
+
+A \texttt{Result} must be used: the module gives it the \texttt{MUST\_USE} trait,
+so a call statement that drops one is warned
+(Section~\ref{sec:comptime-nodiscard}). Where a call cannot fail, \texttt{must}
+says so: it returns the \texttt{ok} value and panics with the error otherwise.
+
+\begin{lstlisting}
+export function<E, T> must(const Result<E, T> r) -> T;
+
+must(write_text(path, body));   // a scratch file the program just made a directory for
+write_text(path, body);         // warning: a Result must be used
+\end{lstlisting}
+
+\subsection{Optional<T>}
+\label{sec:std-optional}
+
+\texttt{Optional<T>} is a generic enum representing a value that may or may not
+be present:
+
+\begin{lstlisting}
+enum<T> Optional : u8 { none, value(T) };
+\end{lstlisting}
+
+The 	exttt{result} module defines a custom \texttt{??} (null coalescing) operator that returns
+the contained value or a default:
+
+\begin{lstlisting}
+Optional<int> a = Optional<int>::value(42);
+Optional<int> b = Optional<int>::none;
+
+int x = a ?? 0;    // x = 42 (has value)
+int y = b ?? 99;   // y = 99 (uses default)
+
+// Chaining (right-associative):
+Optional<int> c = Optional<int>::none;
+int z = c ?? b ?? a ?? 0;  // z = 42
+\end{lstlisting}
+
+The \texttt{??} operator is registered via \texttt{\#operator "??", infix, 3, right}
+and implemented as an \texttt{\#inline operator<T>}. See
+Section~\ref{sec:comptime-inline} for details.
+
+\subsection{umap<K,V> --- Hash Map}
+
+\texttt{umap<K,V>} is a std-bundled generic hash map using Robin Hood open addressing with
+backward-shift deletion (no tombstones). Backed by \texttt{Array<UMapBucket<K,V>{}>}
+for automatic memory management.
+
+\begin{lstlisting}
+umap<int, int> m;              // Zero-init valid (empty map)
+set(m, 42, 100);              // All functions take umap<K,V> by value (auto-ref)
+int v = get(m, 42);           // Query takes umap<K,V> by value
+\end{lstlisting}
+
+\textbf{Query functions} (take \texttt{umap<K,V>} by value):
+\begin{lstlisting}
+size_t    len(umap<K,V> m)                    // Number of entries
+bool      empty(umap<K,V> m)                  // True if len == 0
+bool      contains(umap<K,V> m, K key)        // True if key exists
+V         get(umap<K,V> m, K key)             // Get value (UB if missing)
+bool      try_get(umap<K,V> m, K key, V* out) // Safe get, returns false if missing
+Array<K>  keys(umap<K,V> m)                   // All keys as array
+Array<V>  values(umap<K,V> m)                 // All values as array
+V*        m[key]                              // operator[], returns pointer to value
+\end{lstlisting}
+
+\textbf{Mutation functions} (take \texttt{umap<K,V>} by value, auto-ref handles mutation):
+\begin{lstlisting}
+size_t set(umap<K,V> m, K key, V value) // Insert or update; returns new len
+bool   remove(umap<K,V> m, K key)       // Remove; returns true if found
+size_t clear(umap<K,V> m)               // Remove all entries; returns 0
+size_t reserve(umap<K,V> m, size_t cap) // Pre-allocate capacity
+\end{lstlisting}
+
+\textbf{Iteration} uses \texttt{UMapIter<K,V>}:
+\begin{lstlisting}
+umap<int,int> m;
+set(m, 1, 10); set(m, 2, 20); set(m, 3, 30);
+
+// For-each loop (preferred):
+for m: k, v {
+    print(`{k} -> {*v}`);    // v is V* (pointer to value)
+}
+
+// Manual iteration:
+UMapIter<int,int> it = begin(m);
+UMapIter<int,int> e = end(m);
+while (it != e) {
+    const int* k = key(&it); // Pointer to the current key (const)
+    int* v = value(&it);    // Pointer to current value
+    advance(&it);           // Move to next entry
+}
+\end{lstlisting}
+
+Iterator functions: \texttt{begin}, \texttt{end}, \texttt{advance}, \texttt{key},
+\texttt{value}, \texttt{==}, \texttt{!=}. Iteration order is unspecified (hash table order).
+
+\subsection{uset<T> --- Hash Set}
+
+\texttt{uset<T>} is a std-bundled generic hash set using the same Robin Hood algorithm as
+\texttt{umap}. Stores unique elements with $O(1)$ average lookup, insert, and delete.
+
+\begin{lstlisting}
+uset<int> s;
+add(s, 42);                    // Returns true (newly added)
+add(s, 42);                    // Returns false (duplicate)
+bool found = contains(s, 42);  // true
+\end{lstlisting}
+
+\textbf{Query functions} (take \texttt{uset<T>} by value):
+\begin{lstlisting}
+size_t len(uset<T> s)              // Number of elements
+bool   empty(uset<T> s)            // True if len == 0
+bool   contains(uset<T> s, T elem) // True if element exists
+\end{lstlisting}
+
+\textbf{Mutation functions} (take \texttt{uset<T>} by value, auto-ref handles mutation):
+\begin{lstlisting}
+bool   add(uset<T> s, T elem)      // Add; returns true if newly added
+bool   remove(uset<T> s, T elem)   // Remove; returns true if found
+size_t clear(uset<T> s)            // Remove all elements; returns 0
+\end{lstlisting}
+
+\textbf{Iteration} uses \texttt{USetIter<T>}:
+\begin{lstlisting}
+uset<int> s;
+add(s, 100); add(s, 200); add(s, 300);
+
+// For-each loop (preferred):
+for s: elem {
+    print(`{elem}`);
+}
+
+// Manual iteration:
+USetIter<int> it = begin(s);
+USetIter<int> e = end(s);
+while (it != e) {
+    int val = elem(it);     // Current element
+    advance(&it);
+}
+\end{lstlisting}
+
+\subsection{omap<K,V> --- B-Tree Map}
+
+\texttt{omap<K,V>} is a std-bundled generic ordered map using a B-tree (order 10). Keys are
+maintained in sorted order, enabling ordered iteration. Each node holds up to 9
+keys with a minimum fill of 4 (except root). Nodes are individually heap-allocated.
+
+\begin{lstlisting}
+omap<int, int> m;
+set(m, 3, 30); set(m, 1, 10); set(m, 2, 20);
+
+// Iteration visits keys in sorted order: 1, 2, 3
+OMapIter<int,int> it = begin(m);
+OMapIter<int,int> e = end(m);
+while (it != e) {
+    const int* k = key(&it); // *k is 1, then 2, then 3
+    advance(&it);
+}
+\end{lstlisting}
+
+\textbf{Query functions} (take \texttt{omap<K,V>} by value):
+\begin{lstlisting}
+size_t    len(omap<K,V> m)                    // Number of entries
+bool      empty(omap<K,V> m)                  // True if len == 0
+bool      contains(omap<K,V> m, K key)        // True if key exists
+V         get(omap<K,V> m, K key)             // Get value (UB if missing)
+bool      try_get(omap<K,V> m, K key, V* out) // Safe get
+Array<K>  keys(omap<K,V> m)                   // All keys in sorted order
+Array<V>  values(omap<K,V> m)                 // All values in key order
+\end{lstlisting}
+
+\textbf{Mutation functions} (take \texttt{omap<K,V>} by value, auto-ref handles mutation):
+\begin{lstlisting}
+size_t set(omap<K,V> m, K key, V val)  // Insert or update; returns new len
+bool   remove(omap<K,V> m, K key)      // Remove; returns true if found
+size_t clear(omap<K,V> m)              // Remove all entries; returns 0
+\end{lstlisting}
+
+\textbf{Iteration} uses \texttt{OMapIter<K,V>}. Iteration visits keys in ascending sorted order.
+\begin{lstlisting}
+omap<int,int> m;
+set(m, 3, 30); set(m, 1, 10); set(m, 2, 20);
+
+// For-each loop (preferred):
+for m: k, v {
+    print(`{k} -> {*v}`);    // 1->10, 2->20, 3->30 (sorted)
+}
+\end{lstlisting}
+
+Iterator functions: \texttt{begin}, \texttt{end}, \texttt{advance}, \texttt{key},
+\texttt{value}, \texttt{==}, \texttt{!=}.
+
+\subsection{oset<T> --- B-Tree Set}
+
+\texttt{oset<T>} is a std-bundled generic ordered set using the same B-tree algorithm as
+\texttt{omap}. Stores unique elements in sorted order.
+
+\begin{lstlisting}
+oset<int> s;
+add(s, 30); add(s, 10); add(s, 20);
+
+// Iteration visits elements in sorted order: 10, 20, 30
+OSetIter<int> it = begin(s);
+OSetIter<int> e = end(s);
+while (it != e) {
+    int v = elem(it);     // 10, then 20, then 30
+    advance(&it);
+}
+\end{lstlisting}
+
+\textbf{Query functions} (take \texttt{oset<T>} by value):
+\begin{lstlisting}
+size_t len(oset<T> s)              // Number of elements
+bool   empty(oset<T> s)            // True if len == 0
+bool   contains(oset<T> s, T key)  // True if element exists
+\end{lstlisting}
+
+\textbf{Mutation functions} (take \texttt{oset<T>} by value, auto-ref handles mutation):
+\begin{lstlisting}
+bool   add(oset<T> s, T key)       // Add; returns true if newly added
+bool   remove(oset<T> s, T key)    // Remove; returns true if found
+size_t clear(oset<T> s)            // Remove all elements; returns 0
+\end{lstlisting}
+
+\textbf{Iteration} uses \texttt{OSetIter<T>}. Iteration visits elements in ascending sorted order.
+\begin{lstlisting}
+oset<int> s;
+add(s, 30); add(s, 10); add(s, 20);
+
+// For-each loop (preferred):
+for s: elem {
+    print(`{elem}`);          // 10, 20, 30 (sorted)
+}
+\end{lstlisting}
+
+Iterator functions: \texttt{begin}, \texttt{end}, \texttt{advance}, \texttt{elem},
+\texttt{==}, \texttt{!=}.
+
+\subsection{Container API Convention}
+
+All std-bundled containers follow a consistent API pattern:
+
+\begin{itemize}
+    \item \textbf{Query functions} take the container \emph{by value} (read-only):
+          \texttt{len(m)}, \texttt{contains(m, key)}, \texttt{get(m, key)}
+    \item \textbf{Mutation functions} take the container \emph{by value} (auto-ref handles mutation):
+          \texttt{set(m, key, val)}, \texttt{add(s, elem)}, \texttt{clear(m)}
+    \item \textbf{Iterators} are lightweight value types. Use \texttt{begin}/\texttt{end}
+          to get bounds, \texttt{advance(\&it)} to step, and accessor functions
+          (\texttt{key}/\texttt{value}/\texttt{elem}) to read the current element.
+    \item \textbf{Constructors and destructors} are defined for all containers,
+          enabling automatic deep copy and RAII cleanup.
+\end{itemize}
+
+\subsection{Iterator Protocol}
+\label{sec:iterator-protocol}
+
+The compiler recognizes a generic \emph{iterator protocol} that enables for-each
+loops over any type that provides the required functions. This is how the
+std-bundled containers (\texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset}) and
+arrays (\texttt{Array<T>}) support the \texttt{for container: bindings \{ body \}} syntax.
+
+\subsubsection{Protocol Functions}
+
+A type \texttt{C} is iterable if the following functions are defined:
+
+\begin{center}
+\begin{tabular}{lll}
+\textbf{Function} & \textbf{Signature} & \textbf{Purpose} \\
+\hline
+\texttt{begin} & \texttt{C -> Iter} & Iterator to first element \\
+\texttt{end} & \texttt{C -> Iter} & Sentinel past last element \\
+\texttt{advance} & \texttt{Iter* -> void} & Advance iterator in place (struct iterators) \\
+\texttt{operator !=} & \texttt{Iter, Iter -> bool} & Compare struct iterators \\
+\texttt{operator !=@} & \texttt{Iter, Iter -> bool} & Compare pointer iterators (built-in) \\
+\end{tabular}
+\end{center}
+
+The compiler marks a type as \texttt{ITERABLE} when all required functions are
+registered. For pointer iterators (e.g., \texttt{T*} for arrays), \texttt{advance}
+and \texttt{operator !=@} are built-in. For struct iterators, all four functions
+must be explicitly defined.
+
+\subsubsection{Element Access}
+
+The iterator category determines how elements are accessed in for-each bindings:
+
+\begin{center}
+\small
+\begin{tabular}{llll}
+\textbf{Category} & \textbf{Access Functions} & \textbf{Binding} & \textbf{Examples} \\
+\hline
+Pointer & dereference & \texttt{for c: elem} & \texttt{Array<T>}, buffers \\
+Key-value & \texttt{key(Iter) -> const K*}, \texttt{value(Iter) -> V*} & \texttt{for m: k, v} & \texttt{umap}, \texttt{omap}, \texttt{JsonObject} \\
+Element & \texttt{elem(Iter) -> const T*} & \texttt{for s: elem} & \texttt{uset}, \texttt{oset} \\
+\end{tabular}
+\end{center}
+
+\subsubsection{For-Each Desugaring}
+
+\textbf{Key-value containers} (\texttt{for m: k, v \{ body \}}):
+\begin{lstlisting}
+Iter it = begin(m);
+Iter e = end(m);
+while (it != e) {
+    const K* k = key(&it); // First binding: key pointer (const)
+    V* v = value(&it);     // Second binding: value pointer
+    // body
+    advance(&it);
+}
+\end{lstlisting}
+
+\textbf{Element containers} (\texttt{for s: elem \{ body \}}):
+\begin{lstlisting}
+Iter it = begin(s);
+Iter e = end(s);
+while (it != e) {
+    const T* elem = elem(&it); // Single binding: element pointer (const), as a map's key
+    // body
+    advance(&it);
+}
+\end{lstlisting}
+
+\textbf{Arrays and buffers} (\texttt{for arr: elem \{ body \}}):
+\begin{lstlisting}
+T* it = begin(arr);
+T* e = end(arr);
+while (it !=@ e) {      // Pointer comparison
+    T* elem = it;        // Binding is a pointer (supports auto-deref)
+    // body
+    it +=@ sizeof(T);    // Pointer arithmetic
+}
+\end{lstlisting}
+
+\subsubsection{Defining Custom Iterables}
+
+Any user-defined type can participate in for-each loops by implementing the
+iterator protocol. Define a struct type, then provide \texttt{begin}, \texttt{end},
+\texttt{advance}, \texttt{operator !=}, and one of \texttt{key}/\texttt{value} or
+\texttt{elem}:
+
+\begin{lstlisting}
+struct MyContainer { /* ... */ };
+struct MyIter { /* ... */ };
+
+function begin(MyContainer c) -> MyIter { /* ... */ }
+function end(MyContainer c) -> MyIter { /* ... */ }
+function advance(MyIter* it) -> void { /* ... */ }
+operator != (MyIter a, MyIter b) -> bool { /* ... */ }
+function elem(MyIter it) -> int { /* ... */ }
+
+// Now this works:
+MyContainer c;
+for c: val {
+    print(`{val}`);
+}
+\end{lstlisting}
+
+The compiler detects the protocol at function registration time and sets type
+trait flags (\texttt{ITERABLE}, \texttt{KEY\_VALUE}, \texttt{SET\_LIKE}) that
+propagate from generic templates to concrete specializations.
+
+\subsection{C Library Bindings}
+
+Several std-bundled modules export bindings to standard C library functions
+via platform-conditional \texttt{\#if}/\texttt{\#else}/\texttt{\#endif} blocks
+(e.g. \texttt{math.phorm} wraps \texttt{sin}/\texttt{cos}/\texttt{sqrt}/...
+from \texttt{msvcrt}/\texttt{libm}, \texttt{string.phorm} wraps
+\texttt{strlen}/\texttt{strcmp}/\texttt{strncmp}):
+
+\begin{lstlisting}
+// Available as exported function pointers:
+strlen(char* s) -> size_t
+strcmp(char* a, char* b) -> int
+strncmp(char* a, char* b, size_t n) -> int
+\end{lstlisting}
+
+These bind to \texttt{ucrtbase} on Windows and \texttt{libc.so.6} on Linux.
+
+\subsection{OS Module (\texttt{os.phorm})}
+
+OS-level operations:
+
+\begin{lstlisting}
+import os;
+
+char* path = os.getenv("PATH");
+\end{lstlisting}
+
+\begin{lstlisting}
+getenv(char* name) -> char*
+parse_int(string s, int* out) -> bool
+parse_float(string s, float* out) -> bool
+parse_double(string s, double* out) -> bool
+\end{lstlisting}
+
+The parse functions use \texttt{strtol}/\texttt{strtof}/\texttt{strtod} from the
+C runtime. They reject empty strings, non-numeric input, and trailing
+non-whitespace characters. Scientific notation is supported for floats/doubles.
+
+\section{Debugging and Testing}
+
+\subsection{Broken invariants: \texttt{panic}}
+\label{sec:panic}
+
+Phorm has no exceptions. A failure the caller could act on is a value: return a
+\texttt{Result<E,T>} and let the caller handle it or pass it on with \texttt{!}
+(section~\ref{sec:std-result}). A condition that can only mean a bug, an invariant the program
+relies on, calls \texttt{panic(string)} from the \texttt{string} module, which prints
+\texttt{[PANIC]} and the message and ends the program with exit code 1. The message should say
+what was violated:
+
+\begin{lstlisting}
+function checked_index(int i, int n) -> int {
+    if (i < 0 || i >= n) { panic(`index {i} out of range for length {n}`); }
+    return i;
+}
+\end{lstlisting}
+
+\texttt{must(r)} (module \texttt{result}) unwraps a \texttt{Result} that cannot fail where it is
+used, and panics with its error if it does.
+
+\subsection{Testing}
+
+The standard library has no test framework. A test is a program: it checks what it should, prints
+what went wrong, and reports through its exit code, \texttt{main}'s return value (0 for success).
+
+The repository's own tests are written this way, with the helpers in
+\texttt{scripts/selftests/testkit.phorm} (not part of a release's \texttt{lib/}): each check
+(\texttt{eq\_i}, \texttt{eq\_s}, \texttt{ok}, \ldots) prints a \texttt{[FAIL]} line and returns 1
+when it fails, so \texttt{main} returns the number of failures:
+
+\begin{lstlisting}
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("two plus two", 2 + 2, 4);
+    return fails;
+}
+\end{lstlisting}
+
+\section{Library Organization}
+
+The standard library is organized into modules (planned):
+
+\begin{itemize}
+    \item \texttt{core} --- Built-in types and intrinsics
+    \item \texttt{math} --- Mathematical functions
+    \item \texttt{string} --- String manipulation
+    \item \texttt{collections} --- Arrays, maps, sets
+    \item \texttt{io} --- Input/output operations
+    \item \texttt{file} --- File system operations
+    \item \texttt{test} --- Testing framework
+\end{itemize}
+
+\section{Memory Intrinsics}
+
+Low-level memory allocation and manipulation functions. All pointer parameters
+use \texttt{u8*} (generic pointer), which implicitly converts to/from any \texttt{T*}.
+
+\subsection{alloc}
+
+Allocate zero-initialized memory:
+
+\begin{lstlisting}
+u8* alloc(size_t bytes)
+\end{lstlisting}
+
+Returns a pointer to \texttt{bytes} of zero-filled memory:
+
+\begin{lstlisting}
+int* data = int*(alloc(100 * sizeof<int>()));
+\end{lstlisting}
+
+\subsection{malloc}
+
+Allocate uninitialized memory:
+
+\begin{lstlisting}
+u8* malloc(size_t bytes)
+\end{lstlisting}
+
+Faster than \texttt{alloc} when zero-initialization is not needed.
+
+\subsection{realloc}
+
+Resize a previously allocated block:
+
+\begin{lstlisting}
+u8* realloc(u8* ptr, size_t newSize)
+\end{lstlisting}
+
+Preserves existing data up to the minimum of old and new sizes. May return a
+different address.
+
+\subsection{free}
+
+Free previously allocated memory:
+
+\begin{lstlisting}
+void free(u8* ptr)
+\end{lstlisting}
+
+Passing \texttt{null} is safe. Any \texttt{T*} can be passed directly thanks to
+implicit \texttt{u8*} conversion:
+
+\begin{lstlisting}
+int* p = int*(alloc(sizeof<int>()));
+free(p);    // int* implicitly converts to u8*
+\end{lstlisting}
+
+\subsection{memmove}
+
+Copy bytes with support for overlapping regions:
+
+\begin{lstlisting}
+void memmove(u8* dst, u8* src, size_t bytes)
+\end{lstlisting}
+
+\subsection{memcmp}
+
+Compare two memory regions byte-by-byte:
+
+\begin{lstlisting}
+int memcmp(u8* a, u8* b, size_t bytes)
+\end{lstlisting}
+
+Returns 0 if equal, negative if \texttt{a < b}, positive if \texttt{a > b}.
+
+\section{Compile-Time Type Intrinsics}
+
+These intrinsics are resolved at compile time to constant values. No runtime
+function call is emitted.
+
+\subsection{sizeof<T>}
+
+Get the size of a type in bytes:
+
+\begin{lstlisting}
+size_t sizeof<T>()
+\end{lstlisting}
+
+\begin{lstlisting}
+sizeof<int>()       // 4
+sizeof<double>()    // 8
+sizeof<Point>()     // Size of Point struct
+\end{lstlisting}
+
+\subsection{has\_constructor<T>}
+
+Check if a type has any constructor:
+
+\begin{lstlisting}
+bool has_constructor<T>()
+\end{lstlisting}
+
+Returns \texttt{true} for types that have any constructor (default, copy, or
+converting): arrays, strings, maps, sets, closures, and structs with
+user-defined constructors.
+
+\subsection{has\_default\_constructor<T>}
+
+Check if a type has a default (no-argument) constructor:
+
+\begin{lstlisting}
+bool has_default_constructor<T>()
+\end{lstlisting}
+
+Returns \texttt{true} for types with a default constructor that takes only the
+\texttt{this\_} pointer parameter. Used in generic code to decide whether a
+newly allocated value needs constructor initialization.
+
+\begin{lstlisting}
+has_default_constructor<int>()       // false (POD)
+has_default_constructor<int[]>()     // true (Array<T> has default ctor)
+has_default_constructor<string>()    // true (string has default ctor)
+\end{lstlisting}
+
+\subsection{has\_copy\_constructor<T>}
+
+Check if a type has a copy constructor:
+
+\begin{lstlisting}
+bool has_copy_constructor<T>()
+\end{lstlisting}
+
+Returns \texttt{true} for types with a copy constructor (a constructor whose
+second parameter is a pointer to the same struct type). Used by generic
+containers to decide between element-by-element deep copy and bulk
+\texttt{memcpy}:
+
+\begin{lstlisting}
+has_copy_constructor<int>()          // false (POD)
+has_copy_constructor<int[]>()        // true (Array<T> has copy ctor)
+has_copy_constructor<string>()       // true (string has copy ctor)
+\end{lstlisting}
+
+\subsection{has\_destructor<T>}
+
+Check if a type requires cleanup:
+
+\begin{lstlisting}
+bool has_destructor<T>()
+\end{lstlisting}
+
+Returns \texttt{true} for types that need destructor calls when going out of
+scope. Used by generic code to decide between shallow and deep operations:
+
+\begin{lstlisting}
+has_destructor<int>()      // false (POD)
+has_destructor<string>()   // true (heap data)
+has_destructor<int[]>()    // true (heap data)
+\end{lstlisting}
+
+\subsection{needs\_cleanup<T>}
+
+Recursively check if a type needs cleanup:
+
+\begin{lstlisting}
+bool needs_cleanup<T>()
+\end{lstlisting}
+
+Returns \texttt{true} if type \texttt{T} has a destructor OR recursively
+contains fields, buffer elements, or enum payloads that need cleanup. Unlike
+\texttt{has\_destructor<T>()}, which only checks the type's own
+\texttt{HAS\_DESTRUCTOR} flag, \texttt{needs\_cleanup} walks the full type
+tree:
+
+\begin{lstlisting}
+needs_cleanup<int>()         // false
+needs_cleanup<string>()      // true (has destructor)
+needs_cleanup<Array<int>>()  // false (int elements need no cleanup)
+needs_cleanup<Array<string>>()  // true (string elements need cleanup)
+\end{lstlisting}
+
+Note: \texttt{needs\_cleanup<Array<int>>()} returns \texttt{false} because
+while \texttt{Array<T>} itself has a destructor, the element type \texttt{int}
+does not need cleanup. This is used by the \texttt{Array<T>} destructor to skip
+element-by-element destruction for trivial element types.
+
+\subsection{needs\_construction<T>}
+
+Recursively check if a type needs construction:
+
+\begin{lstlisting}
+bool needs_construction<T>()
+\end{lstlisting}
+
+Returns \texttt{true} if type \texttt{T} has a constructor OR recursively
+contains fields, buffer elements, or enum payloads that need construction.
+Used by generic copy constructors to decide between element-by-element copy
+(which triggers copy constructors) and bulk \texttt{memcpy}:
+
+\begin{lstlisting}
+needs_construction<int>()         // false
+needs_construction<string>()      // true (has constructor)
+needs_construction<Array<string>>()  // true (string elements need construction)
+\end{lstlisting}
+
+\subsection{destroy}
+
+Compiler intrinsic that destroys the value at a typed pointer:
+
+\begin{lstlisting}
+void destroy(T* ptr)
+\end{lstlisting}
+
+The compiler expands \texttt{destroy()} at compile time into concrete destructor
+calls based on the pointed-to type. For structs, it calls the user destructor
+(if any) then recursively destroys fields in reverse declaration order. For
+buffers, it destroys each element in reverse order. For enums with payloads,
+it switches on the tag and destroys the active payload. For types with no
+destructor, this is a no-op. No runtime type dispatch occurs.
+
+\begin{lstlisting}
+// Used in generic container code to destroy elements:
+destructor<T>(Array<T>* a) {
+    #if (needs_cleanup<T>())
+        size_t sz = len(*a);
+        for size_t(0)..sz : i {
+            destroy(a.ptr +@ i);  // destroy each element
+        }
+    #endif
+    free(u8*(a.ptr) -@ size_t(16));
+}
+\end{lstlisting}
+
+\section{Timer Intrinsics}
+
+High-resolution timing functions for performance measurement and benchmarking.
+
+\subsection{timer\_start}
+
+Returns a high-resolution timestamp for measuring elapsed time.
+
+\begin{lstlisting}
+i64 start = timer_start();
+// ... code to measure ...
+f64 elapsed_ms = timer_elapsed_ms(start);
+\end{lstlisting}
+
+\textbf{Returns:} \texttt{i64} --- opaque timestamp value (platform-specific ticks).
+
+\subsection{timer\_elapsed\_us}
+
+Returns elapsed time in microseconds since the given start timestamp.
+
+\begin{lstlisting}
+timer_elapsed_us(start: i64) -> f64
+\end{lstlisting}
+
+\subsection{timer\_elapsed\_ms}
+
+Returns elapsed time in milliseconds since the given start timestamp.
+
+\begin{lstlisting}
+timer_elapsed_ms(start: i64) -> f64
+\end{lstlisting}
+
+\subsection{timer\_elapsed\_s}
+
+Returns elapsed time in seconds since the given start timestamp.
+
+\begin{lstlisting}
+timer_elapsed_s(start: i64) -> f64
+\end{lstlisting}
+
+\textbf{Implementation:} Uses \texttt{QueryPerformanceCounter} on Windows and \texttt{clock\_gettime(CLOCK\_MONOTONIC)} on Linux for nanosecond-level precision.
+
+\section{Random Number Generation}
+
+Phorm provides high-quality random number generation using the xoshiro256** algorithm by Blackman \& Vigna (2018). This PRNG:
+
+\begin{itemize}
+    \item Passes the BigCrush statistical test suite
+    \item Has 256 bits of state (period $2^{256} - 1$)
+    \item Is used by .NET, Lua, Julia, and Rust standard libraries
+\end{itemize}
+
+Each execution context maintains its own RNG state for thread safety and deterministic seeding.
+
+\subsection{Random Number Generation (rng module)}
+
+Random number generation is provided by the \texttt{rng} module, a pure Phorm implementation of
+the xoshiro256** algorithm. The module exports a \texttt{Rng} struct and UFCS methods that mutate
+it through a pointer.
+
+\begin{lstlisting}
+import rng;
+
+// Create and seed
+Rng r = Rng(u64(42));       // Construct with seed
+r.seed(u64(99));            // Reseed
+
+// Raw output
+u64 raw = r.next();         // Raw u64 (xoshiro256** step)
+
+// Typed variates
+double d = r.next_double(); // Uniform double in [0.0, 1.0)
+float f = r.next_float();   // Uniform float in [0.0, 1.0)
+int n = r.next_int(1, 6);   // Uniform int in [lo, hi] inclusive
+bool b = r.next_bool(0.5);  // Boolean with probability p
+double z = r.next_normal(); // Standard normal (mean=0, stddev=1)
+\end{lstlisting}
+
+\textbf{Implementation:} Seeding uses SplitMix64 to expand a single \texttt{u64} into 256 bits of state.
+\texttt{next\_normal} uses the Marsaglia polar method with caching (generates pairs of normals).
+\texttt{next\_normal} depends on the \texttt{math} module for \texttt{sqrt} and \texttt{log}.
+
+\subsection{Random Example}
+
+\begin{lstlisting}
+import rng;
+
+// Monte Carlo estimation of pi
+function estimate_pi(int samples) -> double {
+    Rng r = Rng(u64(12345));
+    int inside = 0;
+    for 0..samples : i {
+        double x = r.next_double();
+        double y = r.next_double();
+        if (x*x + y*y < 1.0) {
+            inside = inside + 1;
+        }
+    }
+    return 4.0 * double(inside) / double(samples);
+}
+\end{lstlisting}
+
+\section{Module Catalogue}
+\label{sec:module-catalogue}
+
+Every module a release ships in its \texttt{lib/} directory, by area. Those in \texttt{std} come
+with \texttt{import std;}; the rest are imported by name. A module's own header comment documents
+its API in full; the sections after this one describe the most used. Modules named in parentheses
+are parts of the one before them, imported through it.
+
+\subsection*{The standard library (\texttt{std})}
+\texttt{array}, \texttt{string}, \texttt{span}, \texttt{deque}, \texttt{stable\_array},
+\texttt{small\_array}, \texttt{ring\_array}, \texttt{priority\_queue}, \texttt{bitset},
+\texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset} (\texttt{btree}), \texttt{hash},
+\texttt{result}, \texttt{optional}, \texttt{pair}, \texttt{memory}, \texttt{io}, \texttt{os},
+\texttt{fs}, \texttt{datetime}, \texttt{encoding}, \texttt{math} (\texttt{math\_data},
+\texttt{math\_tables}), \texttt{rng},
+\texttt{algorithm}, \texttt{atomic}, \texttt{comprehension} (list comprehensions),
+\texttt{structs} (anonymous struct literals), \texttt{macro} (reflection for macros).
+
+\subsection*{Text}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\texttt{unicode} & character properties, case mapping, segmentation data, display width,
+UTF-8 / UTF-16 (\texttt{unicode\_*}) \\
+\texttt{re} & regular expressions through PCRE2, and \texttt{re/pattern/flags} literals \\
+\texttt{regex}, \texttt{regex\_native} & a non-backtracking regular-expression engine written in
+Phorm \\
+\texttt{aho\_corasick} & many literal strings found in one pass \\
+\texttt{parsing} & character classes and a scanner over a \texttt{string\_view} \\
+\texttt{json}, \texttt{simdjson} & JSON: a parser, document and writer; a faster two-stage
+parser \\
+\texttt{json\_derive}, \texttt{json\_schema} & a struct's JSON reader and writer from its
+declaration; schema validation \\
+\texttt{csv} & CSV (RFC 4180): parser, document and writer \\
+\texttt{wstring} & UTF-16 strings for Windows APIs \\
+\texttt{textdiff}, \texttt{unidiff}, \texttt{diff\_lines} & line diffs: computing and rendering
+one, reading a unified diff, the lines an edit added \\
+\texttt{float\_decimal} & decimal text to \texttt{double}, correctly rounded
+(\texttt{float\_decimal\_data}, \texttt{float\_decimal\_tables}) \\
+\texttt{fmt\_min} & numbers to text for modules that cannot import \texttt{string} \\
+\end{tabular}
+
+\subsection*{Numbers and numerics}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\texttt{math\_array} & \texttt{math}'s functions over whole buffers \\
+\texttt{dd} & double-double: about 106 significant bits \\
+\texttt{bignat} & natural numbers of any size \\
+\texttt{dual} & dual numbers, for derivatives \\
+\texttt{bits} & bit counting, rotations and other integer primitives \\
+\texttt{os\_random} & cryptographically secure random bytes from the operating system \\
+\texttt{remez} & minimax polynomial approximation \\
+\texttt{blas}, \texttt{pblas}, \texttt{matrix} & the numerics library's core: BLAS-style kernels,
+their parallel layer, matrix objects (\texttt{blas\_kernels}, \texttt{blas\_sup\_gen},
+\texttt{lapack\_aux}) \\
+\texttt{lu}, \texttt{householder}, \texttt{eigen}, \texttt{svd}, \texttt{bidiag}, \texttt{banded}
+& factorizations and solvers (LAPACK's) \\
+\texttt{linop}, \texttt{iterative} & matrix-free operators and iterative solvers \\
+\texttt{roots}, \texttt{quasi\_newton}, \texttt{least\_squares}, \texttt{downhill\_simplex} & root
+finding and minimisation \\
+\texttt{stats}, \texttt{pca} & descriptive statistics; principal components \\
+\end{tabular}
+
+\subsection*{System}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\texttt{process} & running programs: arguments, pipes, exit codes \\
+\texttt{thread} & threads, \texttt{Mutex}, \texttt{CondVar}, \texttt{parallel\_reduce} \\
+\texttt{args} & command-line options \\
+\texttt{profile} & timing zones in a running program \\
+\texttt{checkpoint} & a long run's state on disk, so it can resume \\
+\texttt{memoize} & the \texttt{@memoize} decorator \\
+\texttt{sysinfo} & CPU model, thread count, operating system \\
+\texttt{dotenv} & settings and secrets from a \texttt{.env} file \\
+\texttt{git} & what a repository says about a directory, read through \texttt{git} \\
+\texttt{feedbuf} & a byte buffer for incremental decoders \\
+\texttt{thin\_array} & a dynamic array whose handle is one pointer \\
+\texttt{foreign\_handle} & a typed handle to something a C library owns \\
+\end{tabular}
+
+\subsection*{Networking}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\texttt{webclient} & HTTP and HTTPS requests (\texttt{http\_proto}, \texttt{http\_transport},
+\texttt{proxy}, \texttt{tls}) \\
+\texttt{webserver} & an HTTP/1.1 server with routing and static files (\texttt{server\_sockets}) \\
+\texttt{websocket}, \texttt{ws\_client}, \texttt{ws\_server} & WebSockets (RFC 6455), with
+compression (\texttt{pmd}) \\
+\texttt{sse} & server-sent events \\
+\texttt{cdp} & a headless Chromium, Chrome or Edge, driven over the DevTools protocol \\
+\texttt{stackexchange} & the Stack Exchange API \\
+\end{tabular}
+
+\subsection*{Data, compression and cryptography}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\texttt{sqlite} & SQLite databases \\
+\texttt{odbc} & any database with an ODBC driver (both share \texttt{sql\_proto}) \\
+\texttt{gzip} & gzip compression through zlib \\
+\texttt{sha1}, \texttt{sha256} & hashes, in Phorm \\
+\texttt{argon2} & password hashing (Argon2id), through OpenSSL \\
+\end{tabular}
+
+\subsection*{Graphics and user interface}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\texttt{gl\_kit} & a window, its frames, input and drawing over OpenGL (\texttt{gl\_bindings},
+\texttt{gl\_load}, \texttt{gl\_font}) \\
+\texttt{ui\_kit} & a widget set for applications (\texttt{ui}, \texttt{ui\_*}, \texttt{text\_edit}) \\
+\texttt{image}, \texttt{png}, \texttt{gif}, \texttt{ttf}, \texttt{raster}, \texttt{colour} & images
+and their formats, fonts, polygon rasterizing, colour spaces \\
+\texttt{inkmetrics} & measuring what a screenshot shows \\
+\texttt{raylib} & the raylib library (\texttt{raylib\_ext}) \\
+\end{tabular}
+
+\subsection*{Language tooling}
+\begin{tabular}{p{0.24\textwidth}p{0.68\textwidth}}
+\texttt{compiler}, \texttt{ast} & the compiler called from a program: diagnostics, tokens and the
+syntax tree (\texttt{array\_min}) \\
+\texttt{lsp} & the language server (section~\ref{sec:editors}) \\
+\texttt{bindgen} & bindings from a C header (section~\ref{sec:bindgen}; \texttt{bindgen\_*}) \\
+\texttt{derive} & the \texttt{@derive} decorator \\
+\texttt{plugin\_dir} & the modules a \texttt{\#module\_dir} directory holds, for a generator \\
+\texttt{xlcall} & the Excel C API, for an add-in written in Phorm \\
+\end{tabular}
+
+\section{Additional Standard Library Modules}
+
+Beyond the std-bundled modules listed in Section~\ref{sec:std}, Phorm provides
+additional functionality as importable modules.
+Import with \texttt{import modulename;} at the top of your script.
+
+\subsection{datetime Module}
+\label{sec:mod-datetime}
+
+Date, time, and duration types with operators.
+
+\begin{lstlisting}
+import datetime;
+
+Date d = date(2026, 3, 15);
+Time t = time(14, 30, 0);
+DateTime dt = DateTime{ d, t };
+DateTimeTz dtz = DateTimeTz{ dt, -5, 0 };  // UTC-5
+
+Duration dur = duration(0, 1, 30, 0);  // 1h 30m
+DateTime dt2 = dt + dur;
+
+Instant start = now();
+// ... work ...
+Duration elapsed = now() - start;
+\end{lstlisting}
+
+Types: \texttt{Date} (year/month/day), \texttt{Time} (hour/minute/second/ms),
+\texttt{DateTime} (Date + Time), \texttt{DateTimeTz} (DateTime + timezone offset),
+\texttt{Duration} (days/hours/minutes/seconds/ms), \texttt{Instant} (high-resolution timestamp).
+
+All types support comparison operators (\texttt{==}, \texttt{!=}, \texttt{<}, \texttt{<=}, \texttt{>}, \texttt{>=}).
+\texttt{DateTime}/\texttt{Duration} support arithmetic (\texttt{+}, \texttt{-}).
+
+\subsection{fs Module}
+\label{sec:mod-fs}
+
+Filesystem operations beyond raw file I/O intrinsics.
+
+\begin{lstlisting}
+import fs;
+
+string content = read_text("config.txt")!;
+write_text("output.txt", content)!;
+
+string[] entries = list_dir(".")!;
+string[] all = walk("src")!;
+
+FileStat st = stat("file.txt")!;
+bool exists = fs_exists("file.txt");
+mkdir("new_dir")!;
+copy("src.txt", "dst.txt")!;
+
+string dir = parent("path/to/file.txt");      // "path/to"
+string name = filename("path/to/file.txt");    // "file.txt"
+string ext = extension("file.txt");            // "txt"
+string joined = join("path", "file.txt");      // "path/file.txt"
+\end{lstlisting}
+
+\subsection{encoding Module}
+\label{sec:mod-encoding}
+
+Character encodings and binary-to-text schemes.
+
+\begin{lstlisting}
+import encoding;
+
+// Base64
+string encoded = base64_encode("Hello, World!");
+string decoded = base64_decode(encoded)!;
+
+// Hex
+string hex = hex_encode("AB");     // "4142"
+string raw = hex_decode("4142")!;  // "AB"
+
+// URL encoding (RFC 3986)
+string url = url_encode("hello world");   // "hello%20world"
+string orig = url_decode("hello%20world");
+
+// HTML entities
+string safe = html_encode("<script>");  // "&lt;script&gt;"
+string html = html_decode("&amp;");     // "&"
+
+// UTF-8 <-> UTF-16 conversion
+u16[] utf16 = utf8_to_utf16("Hello");
+string utf8 = utf16_to_utf8(utf16);
+\end{lstlisting}
+
+\subsection{wstring Module}
+\label{sec:mod-wstring}
+
+UTF-16 wide string type for Windows API interop.
+
+\begin{lstlisting}
+import wstring;
+
+WString ws = WString("Hello");
+size_t n = ws.len();
+WString sub = ws.substr(0, 3);
+string s = ws.to_string();
+\end{lstlisting}
+
+Backed by \texttt{Array<u16>} with string-like methods. Conversion to/from
+\texttt{string} via the encoding module's UTF-8/16 functions.
+
+\subsection{webclient Module}
+\label{sec:mod-webclient}
+
+HTTP/HTTPS client using native TLS and pure Phorm HTTP/1.1 protocol.
+
+\begin{lstlisting}
+import webclient;
+
+// Simple GET
+HttpResponse resp = http_get("https://httpbin.org/get")!;
+print(`Status: {resp.status}`);
+print(resp.body);
+
+// POST with headers
+umap<string, string> headers = { "Content-Type": "application/json" };
+HttpResponse resp2 = http_post("https://api.example.com/data",
+                               "{\"key\": \"value\"}", headers)!;
+\end{lstlisting}
+
+Supports GET, POST, PUT, DELETE, PATCH. URL parsing, chunked transfer encoding,
+HTTPS via the \texttt{tls} module. Requests go through the proxy the \texttt{proxy} module
+names (section~\ref{sec:mod-proxy}).
+
+\subsection{proxy Module}
+\label{sec:mod-proxy}
+
+Which HTTP proxy a connection goes through, and the tunnel through it. \texttt{webclient},
+\texttt{ws\_client} and \texttt{http\_transport} route every connection here; a program opening
+its own connections can too.
+
+\begin{lstlisting}
+import proxy;
+
+ProxySettings settings = proxy_settings();
+ProxyRoute via = proxy_route(&settings, true, "example.com")!;  // true: https:// or wss://
+Socket s = proxy_connect(&via, "example.com", 443)!;            // direct, or a CONNECT tunnel
+TlsConnection conn = tls_connect_on(s, "example.com")!;
+\end{lstlisting}
+
+The settings come from the environment, read as curl reads them: \texttt{http\_proxy} or
+\texttt{HTTP\_PROXY} for \texttt{http://}, \texttt{https\_proxy} or \texttt{HTTPS\_PROXY} for
+\texttt{https://} and \texttt{wss://}, and \texttt{no\_proxy} or \texttt{NO\_PROXY} for the hosts
+that go direct (comma-separated hosts or domains, or \texttt{*}). When none of them is set,
+Windows' own setting is read (Internet Options: the proxy server and its bypass list, with
+\texttt{*} wildcards and \texttt{<local>}). A proxy auto-config script (PAC, WPAD) is not run.
+Only \texttt{http://} proxies are supported; \texttt{user:password@} in the proxy's URL becomes
+its \texttt{Proxy-Authorization}. Loopback addresses are always direct.
+
+An \texttt{https://} request, and a WebSocket, tunnel through the proxy with \texttt{CONNECT};
+a plain \texttt{http://} request is sent to the proxy itself with the whole URL as its target,
+since many proxies allow \texttt{CONNECT} only to port 443.
+
+\subsection{tls Module}
+\label{sec:mod-tls}
+
+TLS connections via platform-native providers.
+
+\begin{lstlisting}
+import tls;
+
+TlsConnection conn = tls_connect("example.com", 443)!;
+tls_write(conn, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")!;
+string response = tls_read(conn)!;
+// conn auto-cleaned up via RAII (TlsCred, TlsCtx, TlsConnection destructors)
+\end{lstlisting}
+
+Windows uses SChannel (\texttt{secur32.dll}). Linux/macOS uses OpenSSL/LibreSSL
+(same API surface). \texttt{tls\_connect\_on(socket, host)} shakes hands over a socket already
+open to the host, such as a proxy's tunnel (section~\ref{sec:mod-proxy}). RAII types handle credential and context cleanup automatically.
+
+\subsection{webserver Module}
+\label{sec:mod-webserver}
+
+HTTP/1.1 web server with routing, middleware, and static file serving.
+Actor-based: one actor per connection (Erlang-style).
+
+\begin{lstlisting}
+import webserver;
+
+function handle_home(HttpRequest req) -> HttpResponse {
+    return html("<h1>Hello!</h1>");
+}
+
+function main() -> int {
+    use(logging);          // Log requests
+    use(cors);             // CORS headers
+    use(compression);      // Gzip (requires zlib)
+
+    Route[] routes = [
+        get("/", handle_home),
+        static_files("/static", "./public")
+    ];
+
+    ServerConfig cfg;
+    cfg.port = 8080;
+    cfg.cache_static = true;
+    cfg.compress = true;
+    serve(cfg, routes);
+    return 0;
+}
+\end{lstlisting}
+
+\subsubsection{Route Builders}
+
+\begin{lstlisting}
+get(pattern, handler)    -> Route
+post(pattern, handler)   -> Route
+put(pattern, handler)    -> Route
+del(pattern, handler)    -> Route
+any(pattern, handler)    -> Route   // matches any method
+static_files(prefix, dir) -> Route  // static file serving
+\end{lstlisting}
+
+\subsubsection{Path Parameters}
+
+Route patterns support path parameters with optional type constraints:
+
+\begin{lstlisting}
+Route[] routes = [
+    get("/api/users/{id:int}", handle_user),    // {id:int} validates integer
+    get("/blog/{year:int}/{slug}", handle_post), // multiple params
+    get("/files/{name}", handle_file),           // {name} matches any segment
+];
+\end{lstlisting}
+
+Extracted parameters are stored in \texttt{req.params} as strings. Access them
+with \texttt{get\_param}:
+
+\begin{lstlisting}
+function handle_user(HttpRequest req) -> HttpResponse {
+    string id = get_param(&req, "id");
+    return ok(`user: {id}`);
+}
+\end{lstlisting}
+
+Typed constraints (\texttt{\{id:int\}}) validate at match time: a request to
+\texttt{/api/users/abc} returns 404, while \texttt{/api/users/42} matches.
+
+\subsubsection{Form Data}
+
+Parse URL-encoded form data (\texttt{application/x-www-form-urlencoded})
+from the request body:
+
+\begin{lstlisting}
+function handle_submit(HttpRequest req) -> HttpResponse {
+    umap<string, string> form = get_form_data(&req);
+    string name;
+    try_get(form, string("name"), &name);
+    return ok(`hello {name}`);
+}
+\end{lstlisting}
+
+\subsubsection{Response Helpers}
+
+\begin{lstlisting}
+ok(body)                 -> HttpResponse  // 200 text/plain
+html(body)               -> HttpResponse  // 200 text/html
+json_response(val)       -> HttpResponse  // 200 application/json
+created(body)            -> HttpResponse  // 201
+no_content()             -> HttpResponse  // 204
+redirect(url)            -> HttpResponse  // 302
+not_found()              -> HttpResponse  // 404
+bad_request(msg)         -> HttpResponse  // 400
+status(code, body)       -> HttpResponse  // custom status
+\end{lstlisting}
+
+\subsubsection{Middleware}
+
+Middleware uses the ``next'' pattern: a function that receives the request and a
+closure to call the next handler in the chain. Middleware can modify the request,
+short-circuit (e.g., auth rejection), or modify the response.
+
+\begin{lstlisting}
+using Middleware = function_ptr(HttpRequest,
+    closure(HttpRequest) -> HttpResponse) -> HttpResponse;
+
+use(mw);  // Register middleware (applied to all routes)
+\end{lstlisting}
+
+Built-in middleware:
+\begin{itemize}
+    \item \texttt{logging} --- prints \texttt{>> METHOD URL} and \texttt{<< STATUS}
+    \item \texttt{cors} --- adds CORS headers, handles OPTIONS preflight.
+          Configure with \texttt{cors\_allow(origin)},
+          \texttt{cors\_methods(methods)}, \texttt{cors\_headers(headers)}
+    \item \texttt{compression} --- gzip compression for text responses.
+          Requires zlib and \texttt{cfg.compress\,=\,true}. Checks
+          Accept-Encoding, content type, and minimum size
+          (\texttt{cfg.compress\_min\_bytes}, default 256)
+\end{itemize}
+
+Custom middleware example:
+\begin{lstlisting}
+function auth(HttpRequest req,
+              closure(HttpRequest) -> HttpResponse next) -> HttpResponse {
+    string token;
+    if (!try_get(req.headers, string("Authorization"), &token)) {
+        return status(401, "Unauthorized");
+    }
+    return next(req);
+}
+\end{lstlisting}
+
+\subsubsection{ServerConfig}
+
+\begin{lstlisting}
+ServerConfig cfg;
+cfg.port = 8080;              // Listen port (default 8080)
+cfg.max_body_size = 1048576;  // Max request body bytes (default 1MB)
+cfg.read_timeout_ms = 30000;  // Read timeout (default 30s)
+cfg.keep_alive_max = 1000;    // Max requests per connection (default 1000)
+cfg.cache_static = false;     // In-memory static file cache
+cfg.cache_max_bytes = 0;      // Max cache size (0 = unlimited)
+cfg.compress = false;         // Enable gzip compression
+cfg.compress_min_bytes = 256; // Min response size to compress
+\end{lstlisting}
+
+The server handles graceful shutdown via \texttt{on\_signal(Signal::INT, ...)} and
+drains active connections before stopping.
+
+\subsection{gzip Module}
+\label{sec:mod-gzip}
+
+Gzip compression and decompression via zlib FFI. Optional module---requires
+\texttt{zlib1.dll} (Windows) or \texttt{libz} (Linux/macOS).
+
+\begin{lstlisting}
+import gzip;
+
+GzipResult<string> compressed = gzip_compress(data);
+GzipResult<string> decompressed = gzip_decompress(compressed.ok);
+
+// With compression level (0-9, -1 = default)
+GzipResult<string> fast = gzip_compress_level(data, 1);
+GzipResult<string> best = gzip_compress_level(data, 9);
+\end{lstlisting}
+
+Uses the platform-native \texttt{ulong} type for \texttt{z\_stream} struct layout,
+so no conditional compilation is needed across platforms.
+
+\subsection{http\_proto Module}
+\label{sec:mod-http-proto}
+
+Shared HTTP protocol types used by both \texttt{webclient} and \texttt{webserver}.
+
+\begin{lstlisting}
+import http_proto;
+
+HttpRequest req;
+req.method = "GET";
+req.url = "/api/users";
+set_header(&req, "Host", "example.com");
+
+HttpResult<HttpResponse> parsed = parse_response(raw_data);
+string raw = build_request(req, "example.com", 80, false);
+\end{lstlisting}
+
+\texttt{HttpRequest} fields: \texttt{method}, \texttt{url}, \texttt{version},
+\texttt{body}, \texttt{headers} (\texttt{umap<string, string>}),
+\texttt{params} (\texttt{umap<string, string>} --- populated by router for
+path parameters).
+
+\subsection{odbc Module}
+\label{sec:mod-odbc}
+
+ODBC database access with datetime and timezone support.
+
+\begin{lstlisting}
+import odbc;
+
+OdbcConn conn = odbc_connect("Driver={SQL Server};Server=localhost;...")!;
+OdbcResult<OdbcStmt> stmt = odbc_exec(conn, "SELECT * FROM users");
+// Iterate rows, access Cell values (Cell::Int, Cell::Str, Cell::Date, etc.)
+\end{lstlisting}
+
+The \texttt{Cell} enum includes variants for all SQL types including
+\texttt{Cell::Date}, \texttt{Cell::Time}, and \texttt{Cell::TimestampTz}.
+Server timezone is auto-detected.
+
+\subsection{rng Module}
+\label{sec:mod-rng}
+
+Random number generation (xoshiro256** algorithm).
+
+\begin{lstlisting}
+import rng;
+
+Rng r = Rng(42);       // Seed
+int n = r.next_int(1, 100);
+double d = r.next_double();
+bool b = r.next_bool();
+double g = r.next_normal(0.0, 1.0);  // Gaussian
+\end{lstlisting}
+
+\subsection{algorithm Module}
+\label{sec:mod-algorithm}
+
+Generic array algorithms (documented in Section~\ref{sec:array-algorithms}).
+
+\subsection{math Module}
+\label{sec:mod-math}
+
+Mathematical functions, written in Phorm: section~\ref{sec:math}.
+
+\subsection{parsing Module}
+\label{sec:mod-parsing}
+
+Reusable state-machine parsing infrastructure for building protocol parsers
+(JSON, HTTP, CSV, etc.). Designed for zero-copy scanning via \texttt{string\_view}.
+
+The architecture separates raw scanning functions (pointer + length $\to$ offset)
+from position tracking. Raw functions are SIMD-optimization targets---replacing
+them does not change callers.
+
+\subsubsection{Character Classification}
+
+A 256-byte lookup table \texttt{CHAR\_FLAGS} (initialized at compile time via
+\texttt{\#run}) provides O(1) classification:
+
+\begin{lstlisting}
+import parsing;
+
+is_ws(' ');          // true  (space, tab, \n, \r)
+is_digit('7');       // true  (0-9)
+is_hex('a');         // true  (0-9, a-f, A-F)
+is_alpha('Z');       // true  (a-z, A-Z)
+is_alnum('3');       // true  (digit or alpha)
+is_structural('{');  // true  (JSON: {}[]:,)
+hex_val('b');        // 11
+\end{lstlisting}
+
+\subsubsection{ParseState}
+
+\texttt{ParseState} tracks position, line, and column over a \texttt{string\_view}:
+
+\begin{lstlisting}
+ParseState ps = ParseState("hello world");
+char c = peek(ps);           // 'h'
+char c2 = advance(ps);      // 'h', advances to next
+skip_ws(ps);                 // skip whitespace
+bool ok = scan_exact(ps, "world");  // match literal
+\end{lstlisting}
+
+\subsubsection{Scanning Primitives}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lp{7.5cm}}
+\toprule
+\textbf{Function} & \textbf{Description} \\
+\midrule
+\texttt{peek(ps)} & Current char without advancing \\
+\texttt{advance(ps)} & Return current char and advance \\
+\texttt{advance\_by(ps, n)} & Skip \texttt{n} bytes (bulk) \\
+\texttt{skip\_ws(ps)} & Skip whitespace \\
+\texttt{scan\_flags(ps, mask)} & Scan chars matching flag bitmask, return \texttt{string\_view} \\
+\texttt{scan\_while(ps, pred)} & Scan while predicate holds, return \texttt{string\_view} \\
+\texttt{scan\_until(ps, delim)} & Scan up to delimiter, return \texttt{string\_view} \\
+\texttt{scan\_exact(ps, lit)} & Match and consume exact literal \\
+\texttt{scan\_int(ps)} & Parse decimal integer, return \texttt{Result<string, int>} \\
+\texttt{expect(ps, ch)} & Consume expected char or return error \\
+\texttt{at\_end(ps)} & True if no input remains \\
+\texttt{remaining(ps)} & Bytes remaining \\
+\texttt{parse\_error(ps, msg)} & Format error with line/column \\
+\bottomrule
+\end{tabular}
+\caption{ParseState scanning primitives}
+\end{table}
+
+\subsubsection{Raw Functions (SIMD-Ready)}
+
+The following low-level functions operate on raw \texttt{char*} + \texttt{size\_t}
+and return byte counts. They contain no branches on line/column state, making them
+direct candidates for SIMD replacement (e.g., SSE4.2 \texttt{\_mm\_cmpistri}):
+
+\begin{itemize}
+    \item \texttt{\_raw\_skip\_ws(p, n)} --- skip whitespace bytes
+    \item \texttt{\_raw\_skip\_flag(p, n, mask)} --- skip bytes matching flag mask
+    \item \texttt{\_raw\_find\_char(p, n, delim)} --- find first occurrence of byte
+    \item \texttt{\_raw\_find\_quote\_or\_escape(p, n)} --- find \texttt{"}, \texttt{\textbackslash}, or control char
+    \item \texttt{\_raw\_match(a, b, n)} --- compare \texttt{n} bytes via \texttt{memcmp}
+\end{itemize}
+
+\subsection{json Module}
+\label{sec:mod-json}
+
+Full-featured JSON parser, DOM, and serializer conforming to RFC~8259.
+Built on the \texttt{parsing} module. Passes the JSONTestSuite (95/95 must-accept,
+185/185 must-reject).
+
+\begin{lstlisting}
+import json;
+
+// Parse
+JsonResult<JsonValue> r = json_parse(`{"name": "Phorm", "version": 1}`);
+JsonValue doc = r.ok;
+
+// Access (null-propagating subscript)
+string name = doc["name"].Str;       // "Phorm"
+int ver = doc["version"].Int;        // 1
+JsonValue missing = doc["nope"];     // JsonValue::Null (no crash)
+
+// Type checks
+is_object(doc);                      // true
+is_string(doc["name"]);             // true
+
+// Safe extraction
+string s = as_string_or(doc["name"], "unknown");
+int n = as_int_or(doc["version"], 0);
+
+// Serialize
+string compact = stringify(doc);     // {"name":"Phorm","version":1}
+string pretty_s = pretty(doc, 0);    // Pretty-printed with indentation
+\end{lstlisting}
+
+\subsubsection{JsonValue Enum}
+
+\texttt{JsonValue} is a recursive enum---its \texttt{Arr} and \texttt{Obj}
+variants contain \texttt{JsonValue} values through containers
+(see Section~\ref{ch:types}, Recursive Types):
+
+\begin{lstlisting}
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(int),
+    Float(double),
+    Str(string),
+    Arr(JsonValue[]),
+    Obj(umap<string, JsonValue>)
+};
+\end{lstlisting}
+
+Numbers are parsed as \texttt{Int} when they have no decimal point or exponent,
+\texttt{Float} otherwise.
+
+\subsubsection{Parsing}
+
+\begin{lstlisting}
+using<T> JsonResult = Result<string, T>;
+
+// Parse a JSON string. Returns error with line/column on failure.
+json_parse(string input) -> JsonResult<JsonValue>
+\end{lstlisting}
+
+\subsubsection{Type Predicates}
+
+\begin{lstlisting}
+is_null(v)    is_bool(v)    is_int(v)    is_float(v)
+is_number(v)  is_string(v)  is_array(v)  is_object(v)
+\end{lstlisting}
+
+All return \texttt{bool}. \texttt{is\_number} returns true for both \texttt{Int} and \texttt{Float}.
+
+\subsubsection{Safe Accessors}
+
+\begin{lstlisting}
+as_bool(v)   -> Optional<bool>         as_int(v)    -> Optional<int>
+as_float(v)  -> Optional<double>       as_string(v) -> Optional<string>
+as_array(v)  -> Optional<JsonValue[]>
+
+as_bool_or(v, default)    -> bool      as_int_or(v, default)    -> int
+as_float_or(v, default)   -> double    as_string_or(v, default) -> string
+\end{lstlisting}
+
+\subsubsection{Subscript Operators}
+
+Null-propagating access---returns \texttt{JsonValue::Null} for missing keys or
+out-of-bounds indices instead of crashing:
+
+\begin{lstlisting}
+operator [](JsonValue* v, string key) -> JsonValue   // Object lookup
+operator [](JsonValue* v, int index)  -> JsonValue   // Array index
+\end{lstlisting}
+
+\subsubsection{Container Functions}
+
+\begin{lstlisting}
+len(v)                -> size_t       // Array/Object element count (0 for others)
+keys(v)               -> string[]    // Object keys (empty for non-objects)
+contains(v, key)      -> bool        // Object key presence check
+\end{lstlisting}
+
+\subsubsection{Constructors}
+
+Shorthand factory functions:
+
+\begin{lstlisting}
+json_null()                          -> JsonValue
+json_bool(b)                         -> JsonValue
+json_int(n)                          -> JsonValue
+json_float(d)                        -> JsonValue
+json_str(s)                          -> JsonValue
+json_arr(arr)                        -> JsonValue
+json_obj(obj)                        -> JsonValue
+\end{lstlisting}
+
+\subsubsection{Serialization}
+
+\begin{lstlisting}
+stringify(v)           -> string     // Compact JSON (no whitespace)
+pretty(v, indent)      -> string     // Pretty-printed (indent = starting level)
+\end{lstlisting}
+
+Both produce valid JSON with proper string escaping (control characters,
+backslash, quotes, Unicode escapes).
+
+\subsection{args Module}
+\label{sec:mod-args}
+
+Command-line options: each is declared once, as an \texttt{ArgSpec}, and the same table parses
+the arguments and prints the usage and help text. An option has a long name, a one-letter short
+name and a help line; \texttt{with\_default}, \texttt{required}, \texttt{repeatable} and
+\texttt{with\_choices} refine it. Values are \texttt{string\_view}s into \texttt{argv}, so parsing
+copies nothing.
+
+\begin{lstlisting}
+import std;
+import args;
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, with_default(str_opt("name", 'n', "who to greet"), "world"));
+    push(specs, with_default(int_opt("times", 't', "how many times"), "1"));
+    push(specs, flag("loud", 'l', "shout"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict_with_positional(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);                        // "unknown option: --bogus"
+        print(format_usage("greet", specs));
+        return 2;
+    }
+    if (get_flag(&parsed.ok, "help")) { print(format_help("greet", specs)); return 0; }
+    string greeting = `hello, {get_str_or(&parsed.ok, "name", "")}`;
+    if (get_flag(&parsed.ok, "loud")) { greeting = to_upper(greeting); }
+    for 0..get_int_or(&parsed.ok, "times", 1) : i { print(greeting); }
+    print(`and {len(parsed.ok.positional)} more argument(s)`);
+    return 0;
+}
+\end{lstlisting}
+
+\texttt{greet -t 2 -{}-loud a.txt} prints \texttt{HELLO, WORLD} twice and \texttt{and 1 more
+argument(s)}. \texttt{parse\_args\_strict} refuses loose words; \texttt{parse\_args} instead
+leaves the options it does not know in \texttt{remaining}, for a second parser. A flag named
+\texttt{help} works on its own: given \texttt{-{}-help}, the parse succeeds without checking
+\texttt{required} options, so the program can print its help.
+
+\subsection{process Module}
+\label{sec:mod-process}
+
+Running other programs. The command is a \texttt{string[]}, the program first, so no shell
+quoting is involved; \texttt{RunOpts} sets everything else (working directory, environment,
+timeout, what happens to each standard stream). \texttt{run} waits and returns the exit code with
+the captured output; \texttt{start} returns a running \texttt{Process} to read from and write to
+as it goes. Not being able to start the program is the \texttt{error} side of the result; a
+program that runs and fails is \texttt{ok} with its nonzero exit code.
+
+\begin{lstlisting}
+import std;
+import process;
+
+function main() -> int {
+    string[] cmd = ["git", "--version"];
+    RunOpts opts = .{ timeout_ms: 5000 };
+    ProcResult<ProcessResult> r = run(&cmd, opts);
+    if (r.tag == ProcResult<ProcessResult>::error) { print(`could not start: {r.error}`); return 1; }
+    print(`exit {r.ok.exit_code}: {trim(bytes_to_string(&r.ok.stdout))}`);
+
+    string[] log = ["git", "log", "--oneline", "-3"];
+    RunOpts piped = .{ stdout_mode: Stdio::Pipe };
+    Process p = must(start(&log, piped));
+    while (true) {
+        Optional<string> line = read_line(&p, Stream::Stdout);
+        if (line.tag != Optional<string>::value) { break; }
+        print(`  {line.value}`);
+    }
+    print(`git log exited {must(wait(&p))}`);
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{thread Module}
+\label{sec:mod-thread}
+
+Operating-system threads and the locks shared state needs (actors' too,
+section~\ref{sec:actors}). \texttt{spawn\_thread} runs a closure on a new thread and returns its
+handle, which \texttt{join} waits for. \texttt{Mutex} is one word, needs no setup and cannot fail;
+a \texttt{LockGuard} locks it and unlocks it when the guard goes out of scope, including when an
+actor or coroutine holding it is abandoned. \texttt{CondVar} (\texttt{wait},
+\texttt{notify\_one}, \texttt{notify\_all}), \texttt{Once} and spin locks complete the set; data
+parallelism (\texttt{parallel\_reduce}, \texttt{parallel\_filter}) is in
+Chapter~\ref{ch:advanced}.
+
+\begin{lstlisting}
+import std;
+import thread;
+
+Mutex g_lock;
+int g_total;
+
+function add(int n) -> void {
+    for 0..n : i {
+        LockGuard guard = &g_lock;      // unlocks when it goes out of scope
+        g_total += 1;
+    }
+}
+
+function main() -> int {
+    i64[] workers;
+    for 0..4 : w {
+        push(workers, must(spawn_thread(closure() -> void { add(100000); })));
+    }
+    for workers : t { join(*t); }
+    print(`total {g_total}`);           // total 400000
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{profile Module}
+\label{sec:mod-profile}
+
+Where a running program's time goes, measured in the program itself, so it times what the JIT or
+an ahead-of-time build actually runs (\texttt{PHORM\_PROFILE} profiles only the interpreter). A
+\texttt{ProfileZone} times its scope; \texttt{@profile} times every call of a function; a
+\texttt{ProfileSession} at the top of \texttt{main} prints the report when \texttt{main}
+returns. Zones nest, and the report gives each its count and its self and inclusive time, by
+place and by name.
+
+\begin{lstlisting}
+import std;
+import profile;
+
+@profile
+function fib(int n) -> int {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+function main() -> int {
+    ProfileSession session = ProfileSession();   // reports when main returns
+    int[] xs;
+    {
+        ProfileZone z = "build";
+        for 0..200000 : i { push(xs, int(i * 7 % 1000)); }
+    }
+    {
+        ProfileZone z = "sort";
+        sort(xs);
+    }
+    print(`fib(20) = {fib(20)}`);
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{checkpoint Module}
+\label{sec:mod-checkpoint}
+
+A program that runs for a long time saves its state as it goes, so stopping it loses at most the
+work since the last save. \texttt{checkpoint\_save(path, kind, state)} writes the state (a
+\texttt{JsonValue}) atomically: a stop in the middle of writing leaves the previous file whole.
+\texttt{checkpoint\_load(path, kind)} reads it back, and refuses a file another program, or
+another version of this one, wrote: \texttt{kind} names the writer. Numbers keep their exact
+values, so a resumed computation continues exactly as an uninterrupted one would.
+
+\begin{lstlisting}
+import std;
+import json;
+import checkpoint;
+
+const string KIND = "sum-squares v1";
+
+function main(int argc, char** argv) -> int {
+    i64 step = 0;
+    i64 total = 0;
+    if (argc >= 3 && string(argv[1]) == "--resume") {
+        Result<string, JsonValue> saved = checkpoint_load(argv[2], KIND);
+        if (saved.tag == Result<string, JsonValue>::error) { print(saved.error); return 1; }
+        step = as_int_or(saved.ok["step"], 0);
+        total = as_int_or(saved.ok["total"], 0);
+    }
+    while (step < 10000) {
+        total += step * step;
+        step += 1;
+        if (step % 1000 == 0) {
+            umap<string, JsonValue> state;
+            set(state, "step", json_int(step));
+            set(state, "total", json_int(total));
+            must(checkpoint_save("sum.ckpt", KIND, json_obj(state)));
+        }
+    }
+    print(`total {total}`);
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{csv Module}
+\label{sec:mod-csv}
+
+CSV as RFC~4180 defines it: quoted fields may hold the delimiter, quotes and line breaks.
+\texttt{csv\_parse} (or \texttt{read\_csv} for a file) gives a \texttt{CsvTable}: the header, the
+rows as \texttt{string[][]}, and a lookup from column name to index. \texttt{get} answers an
+\texttt{Optional<string>}, by column index or name; \texttt{stringify} and \texttt{write\_csv}
+write a table back, quoting what needs it. A \texttt{CsvConfig} chooses the delimiter and quote
+character, whether the first row is a header, and whether to trim fields.
+
+\begin{lstlisting}
+import std;
+import csv;
+
+function main() -> int {
+    const string text = "name,city,score\nAda,\"London, UK\",91\nLin,Taipei,87\n";
+    CsvResult<CsvTable> parsed = csv_parse(text);
+    if (parsed.tag == CsvResult<CsvTable>::error) { print(parsed.error); return 1; }
+    CsvTable t = parsed.ok;
+    for 0..int(len(t.rows)) : r {
+        const string name = get(&t, r, "name") ?? "?";
+        const string city = get(&t, r, "city") ?? "?";
+        print(`{name} lives in {city}`);           // Ada lives in London, UK
+    }
+    print(stringify(t));
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{sqlite Module}
+\label{sec:mod-sqlite}
+
+SQLite databases, through the SQLite library (\texttt{sqlite3.dll} ships in a Windows release's
+\texttt{bin/}; on Linux the system's \texttt{libsqlite3}). \texttt{Db} and \texttt{Stmt} close
+themselves when they go out of scope. Values are bound to a prepared statement's \texttt{?}
+parameters, never pasted into the SQL text. Every call that can fail returns a \texttt{Result},
+so a function doing database work returns one too and passes failures on with \texttt{!}:
+
+\begin{lstlisting}
+import std;
+import sqlite;
+
+function report() -> Result<string, bool> {
+    Db db = open(":memory:")!;
+    db.exec("CREATE TABLE city(name TEXT, population INTEGER)")!;
+    string[] names = ["Lagos", "Oslo"];
+    i64[] people = [15000000, 710000];
+    Stmt ins = db.prepare("INSERT INTO city VALUES(?, ?)")!;
+    for 0..len(names) : i {
+        ins.bind_text(1, names[i])!;
+        ins.bind_i64(2, people[i])!;
+        ins.step()!;
+        ins.reset();
+    }
+    Stmt q = db.query("SELECT name, population FROM city ORDER BY population DESC")!;
+    while (q.next()!) {
+        print(`{q.get_text(0)}: {q.get_i64(1)}`);
+    }
+    return Result<string, bool>::ok(true);
+}
+
+function main() -> int {
+    Result<string, bool> r = report();
+    if (r.tag == Result<string, bool>::error) { print(`database error: {r.error}`); return 1; }
+    return 0;
+}
+\end{lstlisting}
+
+\texttt{begin\_transaction}, \texttt{commit} and \texttt{rollback} group statements;
+\texttt{last\_insert\_rowid} gives a new row's key. The \texttt{odbc} module has the same shape
+for any database with an ODBC driver.
+
+\subsection{unicode Module}
+\label{sec:mod-unicode}
+
+The Unicode Character Database (version 17.0.0), in Phorm: each codepoint's general category,
+script, age and binary properties (\texttt{White\_Space}, \texttt{Alphabetic},
+\texttt{Emoji}, \ldots), case mapping and folding, and display width; sets of codepoints with set
+algebra; and UTF-8 and UTF-16 decoding and encoding (module \texttt{unicode\_utf8}). Property
+names match loosely: \texttt{"Lu"}, \texttt{"uppercase letter"} and \texttt{"isLu"} are the same.
+
+\begin{lstlisting}
+import std;
+import unicode;
+import unicode_utf8;
+
+function main() -> int {
+    const string s = "Stra\u{DF}e \u{6771}\u{4EAC} \u{3A9}!";   // Strasse with sharp s, Tokyo, Omega
+    size_t pos = 0;
+    while (pos < len(s)) {
+        const DecodedChar c = utf8_decode(u8*(data(s)), len(s), pos);
+        const u8 gc = general_category(c.cp);
+        print(`U+{to_hex(c.cp)} {general_category_name(gc)} {script_name(script(c.cp))}`);
+        pos += c.len;
+    }
+    print(`{len(s)} bytes, {display_width(s, AmbiguousWidth::narrow)} columns`);
+    return 0;
+}
+\end{lstlisting}
+
+This prints, among others, \texttt{U+000000DF Ll Latn} for the sharp s, \texttt{U+00006771 Lo
+Hani} for the first character of Tokyo, and \texttt{18 bytes, 14 columns}: the two CJK characters
+take two columns each.
+
+\subsection{WebSockets: websocket, ws\_client and ws\_server}
+\label{sec:mod-websocket}
+
+WebSockets as RFC~6455 defines them, with compression (permessage-deflate) on request.
+\texttt{ws\_client} connects (over TLS for \texttt{wss://} with \texttt{use\_tls}), sends text and
+binary messages and receives \texttt{WsEvent}s; the server side is a route of the
+\texttt{webserver} module, whose callbacks receive each connection's events. This program runs
+both, the server on its own thread:
+
+\begin{lstlisting}
+import std;
+import thread;
+import webserver;
+import ws_server;
+import ws_client;
+
+int g_port = 0;
+
+// The server's side: echo every text message, upper-cased.
+function on_event(WsConn* conn, WsEvent ev) -> void {
+    switch (ev) {
+    case WsEvent::Text(msg): ws_send_text(conn, to_upper(msg));
+    default:
+    }
+}
+
+function upgrade(HttpRequestView req) -> WsHandler {
+    WsCallbacks cb;
+    cb.on_event = on_event;
+    return ws_callbacks(cb);
+}
+
+function main() -> int {
+    int* port_out = &g_port;
+    Thread server = spawn_thread(closure() -> void {
+        Route[] routes;
+        push(routes, ws("/echo", upgrade, WsConfig()));
+        ServerConfig cfg;
+        cfg.port = 0;                    // any free port
+        cfg.bind_address = "127.0.0.1";
+        cfg.bound_port =@ port_out;
+        serve(cfg, routes);
+    });
+    const int port = wait_for_bound_port(port_out, 5000);
+
+    WsClient c = WsClient();
+    WsClientResult res = ws_client_connect(&c, "127.0.0.1", port, "/echo", WsClientConfig());
+    if (res.tag == WsClientResult::error) { print(res.error); return 1; }
+    ws_client_send_text(&c, "hello");
+    WsEvent reply = ws_client_recv(&c);
+    if (reply.tag == WsEvent::Text) { print(`server said {reply.Text}`); }   // HELLO
+    ws_client_close(&c, 1000, "");
+
+    request_shutdown();
+    join(server.ok);
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{compiler Module}
+\label{sec:mod-compiler}
+
+The compiler, called from a program: \texttt{compile(source)} parses and type-checks a source
+text and returns a \texttt{CompileResult} holding its diagnostics (severity 0 an error, 1 a
+warning, 2 a note; lines and columns counted from 1), its tokens, and the syntax tree (module
+\texttt{ast}). The language server is built on it, and so can a linter or a code generator be.
+
+\begin{lstlisting}
+import std;
+import compiler;
+
+function main() -> int {
+    const string source = "function add(int a, int b) -> int { return a + b; }\n"
+                          "function main() -> int {\n    return add(1) + y;\n}\n";
+    CompileResult r = compile(source);
+    for r.diagnostics : d {
+        const string kind = d.severity == 0 ? "error" : d.severity == 1 ? "warning" : "note";
+        print(`{d.start_line}:{d.start_col} {kind}: {d.message}`);
+    }
+    return 0;
+}
+\end{lstlisting}
+
+It prints \texttt{3:15 error: Wrong number of arguments} and \texttt{3:21 error: Undefined
+variable 'y'}.
+
+\section{Anonymous Struct Literals (\texttt{structs.phorm})}
+\label{sec:stdlib-structs}
+
+\texttt{structs.phorm} (a std-bundled module) registers
+\texttt{.\{ name: val, ... \}} as a library literal. The handler reads the
+surrounding context's expected type via \texttt{expected\_type()}
+(Section~\ref{sec:macro-substrate-intrinsics}), calls that type's default
+constructor, then assigns each named field. The literal emits a block
+expression so the result is a value of the expected type.
+
+\begin{lstlisting}
+struct RunOpts { string cwd; int timeout_ms; bool capture; }
+function RunOpts() -> RunOpts {
+    RunOpts r;
+    r.timeout_ms = -1;     // default
+    return r;
+}
+
+function main() -> int {
+    RunOpts opts = .{ cwd: "/tmp", capture: true };
+    // expands at expansion time to:
+    //   RunOpts opts = {
+    //       auto __init_tmp = RunOpts();
+    //       __init_tmp.cwd = "/tmp";
+    //       __init_tmp.capture = true;
+    //       __init_tmp
+    //   };
+    return opts.timeout_ms;   // still -1 (untouched by the literal)
+}
+\end{lstlisting}
+
+The empty form \texttt{.\{\}} expands to a plain default-ctor call
+(\texttt{TypeName()}). The library composes with universal zero-init
+(Chapter~\ref{ch:memory}): \texttt{T()} is an explicit constructor
+invocation, not a magic default-runs-on-\texttt{T x;}-declaration path.
+Fields the literal doesn't override take whatever the default ctor (or
+zero-init, if no ctor exists) produces.
+
+\paragraph{Types without a default constructor.} The handler queries
+\texttt{has\_trait(ctx, "HAS\_DEFAULT\_CTOR")}; when false it emits a
+bare \texttt{T \_\_init\_tmp;} declaration relying on universal
+zero-init instead of an explicit \texttt{T()} call. \texttt{.\{x:
+1\}} works on POD structs and primitive wrappers without forcing
+them to define a default constructor.
+
+\paragraph{Errors.} Using \texttt{.\{...\}} in a position without an
+expected type (a top-level expression statement, currently a function-call
+argument too) produces a compile-time diagnostic. An entry without
+\texttt{:} or with an empty name or value is rejected with a descriptive
+message.
+
+\paragraph{Implementation.} \texttt{structs.phorm} is implemented in
+plain Phorm against the macro substrate: the handler builds its
+expansion via \texttt{quote \{ \dots \}} with the \texttt{\#}
+string-splice family (Section~\ref{sec:hash-splice} in
+Chapter~\ref{ch:macros}). Each entry's
+\texttt{\_\_init\_tmp.<fname> = <fval>;} statement uses a
+member-position \texttt{\#fname} on the LHS plus an expression-position
+\texttt{\#fval} on the RHS, both lifted into Syntax at apply time.
+Users wanting to replace or drop the \texttt{.\{...\}} literal entirely
+can fork \texttt{structs.phorm} --- it lives in
+\texttt{scripts/modules/} exactly so it can be customised.
+
+\section{Trait Auto-Derivation (\texttt{derive.phorm})}
+\label{sec:stdlib-derive}
+
+Phorm has no methods --- equality, hashing, printing, and ordering
+are all free functions / operators the compiler dispatches by
+signature. Writing them by hand for every struct is mechanical and
+error-prone: a renamed field forgotten in one of three places
+becomes a silent bug. The handlers in \texttt{derive.phorm} read
+the struct's fields via the macro-substrate reflection intrinsics
+(\texttt{decl.field\_count()}, \texttt{decl.field\_name(i)};
+Section~\ref{sec:macro-substrate-intrinsics}) and emit the matching
+boilerplate as free functions next to the original declaration.
+
+\subsection{\texttt{@derive} --- combined form}
+
+\begin{lstlisting}
+import derive;
+
+@derive
+struct Point { int x; int y; }
+
+function main() -> int {
+    Point a = Point{1, 2};
+    Point b = Point{1, 2};
+    if (a == b)                                   { /* uses op == */ }
+    umap<Point, string> grid;                     // OK: HASHABLE
+    set(grid, a, string("origin"));
+    omap<Point, int> sorted;                       // OK: ORDERED
+    print(`a={a}`);                                // uses to_string
+    return 0;
+}
+\end{lstlisting}
+
+\texttt{@derive} expands to the original struct plus four free
+declarations next to it:
+
+\begin{lstlisting}
+operator == (Point a, Point b) -> bool {
+    return a.x == b.x && a.y == b.y;
+}
+function hash(Point p) -> size_t {
+    size_t h = size_t(0);
+    h = h * size_t(31) + hash(p.x);
+    h = h * size_t(31) + hash(p.y);
+    return h;
+}
+function to_string(Point p) -> string {
+    string s = "Point{";
+    append(&s, "x: ");  append(&s, to_string(p.x));
+    append(&s, ", y: "); append(&s, to_string(p.y));
+    append(&s, "}");
+    return s;
+}
+operator < (Point a, Point b) -> bool {
+    if (a.x != b.x) { return a.x < b.x; }
+    if (a.y != b.y) { return a.y < b.y; }
+    return false;
+}
+\end{lstlisting}
+
+The combined form is what you reach for when the struct is going
+to be a key in a generic container that asserts a trait at
+specialisation time: \texttt{umap<K, V>} asserts
+\texttt{hasTrait<K>("HASHABLE")} in its constructor body,
+\texttt{omap<K, V>} asserts \texttt{"ORDERED"}, the
+\texttt{algorithm.sort} family asserts \texttt{"ORDERED"} too. The
+\texttt{HASHABLE} trait bit is only set when both \texttt{hash} and
+\texttt{operator ==} are registered. The order is guaranteed: no
+constructor or destructor is specialized over a type while a decorator
+on it is still pending, even when the container is named elsewhere in
+the program (in \texttt{main}, say), so the assertion sees every
+function the decorators emitted.
+
+\subsection{Individual decorators}
+
+The four traits are also exported as standalone decorators for
+narrower uses (a \texttt{Tag} struct only ever compared, say):
+
+\begin{tabular}{ll}
+\toprule
+\textbf{Decorator} & \textbf{Emits} \\
+\midrule
+\texttt{@equatable} & \texttt{operator ==(T, T) -> bool} \\
+\texttt{@hashable}  & \texttt{function hash(T) -> size\_t} \\
+\texttt{@printable} & \texttt{function to\_string(T) -> string} \\
+\texttt{@ordered}   & \texttt{operator < (T, T) -> bool} \\
+\bottomrule
+\end{tabular}
+
+These compose with the rest of the language exactly like a
+hand-written impl. The empty-struct edge case is well-defined:
+\texttt{@equatable} returns \texttt{true} (two equal-typed empty
+structs have no observable difference), \texttt{@hashable} returns
+\texttt{0}, \texttt{@printable} returns \texttt{"TypeName\{\}"},
+\texttt{@ordered} returns \texttt{false} (no field can decide;
+empty structs are indistinguishable). Lexicographic ordering walks
+fields in declaration order; the first non-equal field decides.
+
+\paragraph{Stacking.} Individual decorators compose:
+\texttt{@equatable @hashable struct K \dots} is \texttt{HASHABLE}
+and can key a \texttt{umap}, and \texttt{@equatable @ordered} is
+\texttt{ORDERED}. Nothing is specialized over a type until every
+decorator on it has run, so the trait is decided from all of their
+output together.
+
+\paragraph{Errors.} Each decorator emits a compile-time error
+when applied to anything other than a struct declaration (a
+function or enum, say). When a derived function references a
+field whose type doesn't satisfy the trait being derived ---
+\texttt{@hashable} on a struct with a non-hashable field, for
+example --- the error surfaces at the generated
+\texttt{hash(p.<field>)} call site as a normal
+``no matching overload'' diagnostic.
+
+\paragraph{Limitations.} Generic structs aren't covered: a
+\texttt{struct<T> Box \{ T v; \}} won't accept these decorators
+--- the emitted functions need \texttt{<T>} type-parameter
+plumbing that the handler doesn't currently synthesise. Hand-roll
+the impls for generic structs until that path lands. Field types
+must already satisfy the trait being derived; the decorator
+synthesises field-wise composition but doesn't transitively
+derive impls for nested types.
+
+\paragraph{Implementation.} \texttt{derive.phorm} is implemented
+in plain Phorm against the macro substrate. Each handler
+walks \texttt{decl.field\_count()} / \texttt{decl.field\_name(i)},
+builds the boilerplate as a string interpolated with field names,
+and splices it via the \texttt{\#@stmts} statement-list splice
+(Chapter~\ref{ch:macros}, Section~\ref{sec:hash-splice}) so each
+emitted function is parsed individually at apply time --- a
+malformed entry's diagnostic points at its source string, not the
+assembled blob. Users wanting to extend or replace the module fork
+the file under \texttt{scripts/modules/}.
+
+\section{Future Extensions}
+
+Planned additions to the standard library:
+
+\begin{itemize}
+    \item XML parsing
+    \item TOML config file parsing
+    \item WebSocket protocol (RFC 6455)
+    \item Child process management
+    \item Cryptographic hash functions (SHA-256, HMAC)
+    \item UUID generation (v4, v7)
+    \item SMTP email sending
+    \item Timer scheduling
+\end{itemize}

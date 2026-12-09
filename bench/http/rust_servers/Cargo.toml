@@ -1,0 +1,32 @@
+[package]
+name = "http_servers"
+version = "0.1.0"
+edition = "2021"
+
+# Two binaries, one axis: the SAME hand-rolled HTTP handling, once on blocking
+# OS threads with no runtime at all, and once on tokio. Anything else held
+# equal, so the gap between them is the async runtime and nothing else -- the
+# same shape as bench/http/loopback_ceiling.phorm's threads/poll/actors modes.
+[[bin]]
+name = "rust_std_server"
+path = "src/std_server.rs"
+
+[[bin]]
+name = "rust_tokio_server"
+path = "src/tokio_server.rs"
+
+[dependencies]
+# Deliberately minimal, matching bench/actor_rs: no hyper, no axum. The point of
+# comparison here is the runtime, so a crate must not do the interesting part.
+# (A framework-parity row against server_demo's routing + middleware would be a
+# separate entry -- axum or actix-web -- not this one.)
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "macros"] }
+
+# A fair opponent. The Phorm side is measured at -O2 with a real optimizer
+# behind it, so the Rust side gets LTO and a single codegen unit rather than
+# cargo's defaults.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

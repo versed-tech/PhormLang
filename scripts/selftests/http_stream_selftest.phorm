@@ -1,0 +1,231 @@
+// http_stream_selftest.phorm -- a loopback: webserver streams chunked, webclient
+// consumes it incrementally, and each half is the other's ORACLE. Neither is
+// checked against a byte stream written here, which would only test that the
+// author and the code agree about the author's reading of RFC 7230.
+//
+// IT BINDS A PORT AND SPAWNS A SERVER THREAD, and is a self-test all the same:
+// a script outside the `*_selftest.phorm` glob is run by nobody. It costs ~1s,
+// and the interpreter is no slower than the JIT because the work is socket
+// round-trips rather than compute.
+//
+// The pure half of this codec is a SEPARATE selftest
+// (`http_proto_selftest.phorm`, no socket), which varies the truncation point
+// directly.
+//
+// Run: phorm scripts/selftests/http_stream_selftest.phorm
+import array;
+import string;
+import rng;
+import fs;
+import webserver;
+import webclient;
+import http_proto;
+import sse;
+import thread;
+import io;
+import loopback_server;
+
+const int PIECES = 200;
+
+// Emits PIECES chunks. Deliberately many and small so the client cannot get
+// them all in one read: if it did, "streaming" would be indistinguishable from
+// buffering and the test would prove nothing.
+function _feed(HttpRequestView req, StreamWriter* w) -> void {
+    for 0..PIECES : i {
+        if (!stream_send(w, `event {i}\n`)) { return; }
+    }
+}
+
+// A route whose handler never sends anything: the response must still be a
+// well-formed empty chunked body, not a hang and not a stray terminator.
+function _empty(HttpRequestView req, StreamWriter* w) -> void { }
+
+// SSE. Deliberately mixes the awkward shapes into one stream: a comment
+// that must not dispatch, a retry hint, a named event, a multi-line payload,
+// and a default-typed one. Event boundaries have no relationship to chunk
+// boundaries, and the pieces are sent in sizes that guarantee they disagree.
+function _events(HttpRequestView req, StreamWriter* w) -> void {
+    stream_send(w, sse_comment("hello"));
+    stream_send(w, sse_retry(1500));
+    stream_send(w, sse_event("tick", "1"));
+    stream_send(w, sse_event("multi\nline"));
+    // One chunk carrying TWO events, to prove the reader reframes rather than
+    // assuming one chunk is one event.
+    string pair = sse_event("tick", "2");
+    pair << sse_event("done", "bye");
+    stream_send(w, pair);
+}
+
+// The response to the request that asks for the shutdown still arrives: the wait keeps the
+// shutdown well inside this response (the serve loop sees the flag within 10 ms), where
+// closing every client socket used to cut it and the client read an empty reply.
+function _quit(HttpRequestView req) -> HttpResponse {
+    request_shutdown();
+    sleep_ms(50);
+    return ok("bye");
+}
+
+function main() -> int {
+    Route[] routes;
+    push(routes, stream("/feed", _feed, "text/event-stream"));
+    push(routes, stream("/empty", _empty, "text/plain"));
+    push(routes, stream("/events", _events, "text/event-stream"));
+    push(routes, get("/quit", _quit));
+    int port = 0;
+    Thread srv = serve_loopback(routes, &port);
+    if (srv.tag != Thread::ok || port == 0) { print("FAIL: the server did not start"); return 1; }
+
+    // EVERY PROPERTY BELOW MOVES `bad`, AND `bad` REACHES THE EXIT CODE.
+    // Printing `exact=false` and exiting 0 is not a test; nothing downstream can
+    // tell the run apart from a pass.
+    int bad = 0;
+
+    // --- a port that is not one is refused, not replaced by 80 ----------------
+    for ["0", "", "abc", "80x", "70000"] : p {
+        HttpRequest pr;
+        pr.method = "GET";
+        pr.url = `http://127.0.0.1:{p}/feed`;
+        HttpStream ps;
+        HttpResult<bool> po = http_stream_open(&ps, pr);
+        if (po.tag != HttpResult<bool>::error || !contains(po.error, "invalid port")) {
+            print(`FAIL: port '{p}' was not refused as invalid`);
+            ++bad;
+        }
+    }
+
+    // --- the pair -----------------------------------------------------------
+    HttpRequest req;
+    req.method = "GET";
+    req.url = `http://127.0.0.1:{port}/feed`;
+    HttpStream st;
+    HttpResult<bool> so = http_stream_open(&st, req);
+    if (so.tag == HttpResult<bool>::error) { print(`open failed: {so.error}`); return 1; }
+
+    string te = http_stream_header(&st, "Transfer-Encoding");
+    string cl = http_stream_header(&st, "Content-Length");
+    print(`status={st.status} te='{te}' cl='{cl}'`);
+    if (st.status != 200)          { print("FAIL: status"); ++bad; }
+    if (te != string("chunked"))   { print("FAIL: not chunked"); ++bad; }
+    // Both framings on one message is the smuggling shape; the sender must be
+    // incapable of it, so an empty Content-Length here is the assertion.
+    if (len(cl) != 0)              { print("FAIL: Content-Length alongside chunked"); ++bad; }
+
+    string body;
+    int pieces = 0;
+    bool clean = false;
+    while (true) {
+        StreamChunk c = http_stream_next(&st);
+        if (c.tag == StreamChunk::data) { ++pieces; body << c.data; continue; }
+        if (c.tag == StreamChunk::done) { clean = true; break; }
+        print(`stream error: {c.error}`);
+        break;
+    }
+    http_stream_close(&st);
+
+    string want;
+    for 0..PIECES : i { want << `event {i}\n`; }
+    print(`pieces={pieces} bytes={len(body)} clean={clean} exact={body == want}`);
+    if (body != want) { print("FAIL: body differs from what the server sent"); ++bad; }
+    if (!clean)       { print("FAIL: stream did not end cleanly"); ++bad; }
+    // PIECES is the one that matters: byte-equality alone passes on a client
+    // that buffered the whole body and handed it over once. One piece per chunk
+    // sent shows that it streamed.
+    if (pieces != PIECES) { print(`FAIL: {pieces} pieces for {PIECES} chunks -- not streaming`); ++bad; }
+
+    // --- the empty body -----------------------------------------------------
+    HttpRequest req2;
+    req2.method = "GET";
+    req2.url = `http://127.0.0.1:{port}/empty`;
+    HttpStream st2;
+    HttpResult<bool> so2 = http_stream_open(&st2, req2);
+    if (so2.tag == HttpResult<bool>::error) {
+        print(`empty open failed: {so2.error}`);
+    } else {
+        size_t n = 0;
+        bool clean2 = false;
+        while (true) {
+            StreamChunk c = http_stream_next(&st2);
+            if (c.tag == StreamChunk::data) { n += len(c.data); continue; }
+            if (c.tag == StreamChunk::done) { clean2 = true; break; }
+            print(`empty error: {c.error}`);
+            break;
+        }
+        http_stream_close(&st2);
+        print(`empty: bytes={n} clean={clean2}`);
+        if (n != 0)   { print("FAIL: empty route produced bytes"); ++bad; }
+        if (!clean2)  { print("FAIL: empty body did not terminate cleanly"); ++bad; }
+    }
+
+    // --- SSE over the real socket -----------------------------------------
+    //
+    // The chunk boundaries and the event boundaries are made to disagree on
+    // purpose: one chunk carries two events, and one event spans lines. If the
+    // reader tracked chunks instead of blank lines this is where it shows.
+    {
+        HttpRequest r3;
+        r3.method = "GET";
+        r3.url = `http://127.0.0.1:{port}/events`;
+        HttpStream st3;
+        HttpResult<bool> so3 = http_stream_open(&st3, r3);
+        if (so3.tag == HttpResult<bool>::error) {
+            print(`sse open failed: {so3.error}`);
+        } else {
+            print(`sse ctype='{http_stream_header(&st3, "Content-Type")}'`);
+            SseParser sp = SseParser();
+            string seen;
+            int retrySeen = -1;
+            while (true) {
+                SseOutcome o = sse_read(&sp, &st3);
+                if (o.tag == SseOutcome::event) {
+                    if (len(seen) > 0) { seen << " "; }
+                    seen << `{o.event.event}={o.event.data}`;
+                    retrySeen = o.event.retry;
+                    continue;
+                }
+                if (o.tag == SseOutcome::error) { print(`sse error: {o.error}`); }
+                break;
+            }
+            // The comment must not appear, the multi-line payload must arrive
+            // whole, and both events from the shared chunk must be seen.
+            string want = "tick=1 message=multi\nline tick=2 done=bye";
+            print(`sse events: {seen == want} retry={retrySeen}`);
+            if (seen != want) {
+                print(`FAIL: sse sequence -- got '{seen}'`);
+                ++bad;
+            }
+            if (retrySeen != 1500) { print("FAIL: sse retry hint lost"); ++bad; }
+        }
+    }
+
+    // --- the negative case: truncation must read as Need, not as a short body
+    // Fed by hand rather than over a socket, because the point is what the
+    // DECODER does when the bytes stop -- a truncated stream is exactly what a
+    // dropped connection delivers.
+    ChunkDecoder d = ChunkDecoder();
+    chunk_feed(&d, "5\r\nhel");       // header says 5, only 3 arrived
+    string got;
+    bool sawNeed = false;
+    bool sawDone = false;
+    while (true) {
+        ChunkResult r = chunk_next(&d);
+        if (r.tag == ChunkResult::Data) { got << r.Data; continue; }
+        if (r.tag == ChunkResult::Need) { sawNeed = true; break; }
+        if (r.tag == ChunkResult::Done) { sawDone = true; break; }
+        print(`truncation violation: {r.Violation}`);
+        break;
+    }
+    print(`truncated: got='{got}' need={sawNeed} done={sawDone}`);
+    if (got != string("hel")) { print("FAIL: truncation lost the partial bytes"); ++bad; }
+    if (!sawNeed)             { print("FAIL: truncation did not ask for more"); ++bad; }
+    if (sawDone)              { print("FAIL: truncation claimed the body ended"); ++bad; }
+
+    // JOIN THE SERVER THREAD. Without this the process exits 127 even when every
+    // assertion above passed: main returns 0 and the runtime tears down with a
+    // live thread still in it.
+    must(http_get(`http://127.0.0.1:{port}/quit`));
+    sleep_ms(100);
+    join(srv.ok);
+    if (bad == 0) { print("http_stream_driver: PASS"); }
+    else { print(`http_stream_driver: FAIL ({bad} checks)`); }
+    return bad;
+}

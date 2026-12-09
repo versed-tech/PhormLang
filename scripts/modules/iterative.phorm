@@ -1,0 +1,908 @@
+// iterative -- iterative solvers on a linop operator: ?cg on an operator; ?relax (Jacobi, Gauss-Seidel, red-black, multicolour, SOR as schedules; a team of
+// workers relaxing one, synchronized or not) and ?jacobi_radius with
+// young_omega (SOR's factor) on a block operator.
+//
+// The conjugate gradient method (Hestenes and Stiefel, 1952) for A x = b, A SYMMETRIC POSITIVE
+// DEFINITE and given only as an operator: the matrix A is never assembled. Each
+// iteration is one apply, two dots, three axpy-shaped updates; the residual is the recurrence
+// r_{k+1} = r_k - alpha_k A p_k, as in the textbook method and LAPACK-era templates (Barrett et
+// al., "Templates for the Solution of Linear Systems", algorithm "CG"). The workspace is the
+// caller's, the operator runs on the caller's thread or actor, and the order of every
+// reduction depends on n alone, so two calls on equal inputs give equal bits.
+//
+// Stopping: ||r_k|| <= tol ||b||, ||r|| the recurrence residual's norm. A b of zero has the
+// solution zero (ok(0), x set to it). A curvature p^T A p that is not positive means A is not
+// positive definite (or not symmetric): not_positive_definite(k), the iteration it happened in,
+// x the iterate before it.
+import array;    // Schedule
+import atomic;   // the team's barrier and stop flag
+import math;     // sqrt
+import result;   // BlasResult
+import string;   // bad_argument's message, relax_worker's panic
+import blas;
+import linop;    // the operators CG and relaxation take
+
+// Positions: op 1, b 2, x 3, maxit 4, tol 5, resid 6, work 7, lwork 8. Workspace: 3 n (r, p,
+// A p); null work allocates it.
+export function cg_work_size(i64 n) -> i64 { return n > 0 ? 3 * n : 1; }
+
+#inline function<T, O> cg(O op, const T* b, T* x, i64 maxit, T tol, T* resid, T* work, i64 lwork) -> BlasResult {
+    const i64 n = op.n;
+    if (n < 1) { return bad_argument(1, "the operator's n < 1"); }
+    if (maxit < 1) { return bad_argument(4, "maxit < 1"); }
+    if (!(tol > T(0))) { return bad_argument(5, "tol <= 0"); }
+    if (work !=@ null && lwork < cg_work_size(n)) { return bad_argument(8, "lwork below the work size"); }
+    const T nb = vnrm2(n, b, 1);
+    if (nb == T(0)) {
+        for 0..n : i { x[i] = T(0); }
+        *resid = T(0);
+        return BlasResult::ok(0);
+    }
+    Workspace<T> ws = Workspace(work, cg_work_size(n));
+    T* r = ws.p;
+    T* p = r +@ n;
+    T* ap = r +@ 2 * n;
+    // r = b - A x, p = r
+    apply_op(op, x, ap);
+    for 0..n : i { r[i] = b[i] - ap[i]; }
+    vcopy(n, r, 1, p, 1);
+    T rr = vdot(n, r, 1, r, 1);
+    const T goal = tol * nb;
+    BlasResult res = BlasResult::error(SolveError::no_convergence(int(maxit)));
+    if (sqrt(rr) <= goal) {
+        res = BlasResult::ok(0);
+    } else {
+        for 1..maxit + 1 : it {
+            apply_op(op, p, ap);
+            const T pap = vdot(n, p, 1, ap, 1);
+            if (!(pap > T(0))) {
+                res = BlasResult::error(SolveError::not_positive_definite(int(it)));
+                break;
+            }
+            const T alpha = rr / pap;
+            vaxpy(n, alpha, p, 1, x, 1);
+            vaxpy(n, T(0) - alpha, ap, 1, r, 1);
+            const T rrNext = vdot(n, r, 1, r, 1);
+            if (sqrt(rrNext) <= goal) {
+                rr = rrNext;
+                res = BlasResult::ok(int(it));
+                break;
+            }
+            // p = r + beta p
+            const T beta = rrNext / rr;
+            for 0..n : i { p[i] = r[i] + beta * p[i]; }
+            rr = rrNext;
+        }
+    }
+    *resid = sqrt(rr) / nb;
+    return res;
+}
+export function dcg(LinOpD op, const double* b, double* x, i64 maxit, double tol, double* resid, double* work,
+                    i64 lwork) -> BlasResult {
+    return cg<double, LinOpD>(op, b, x, maxit, tol, resid, work, lwork);
+}
+export function scg(LinOpS op, const float* b, float* x, i64 maxit, float tol, float* resid, float* work,
+                    i64 lwork) -> BlasResult {
+    return cg<float, LinOpS>(op, b, x, maxit, tol, resid, work, lwork);
+}
+
+// ---- relaxation on a block operator ------------------------------------------------------
+//
+// One SWEEP updates every block by x_i += omega A_ii^-1 (b_i - (A x)_i), in the order a
+// Schedule gives: its blocks in stages, stage s being order[stage_end[s - 1] .. stage_end[s]).
+// Every block of a stage reads x as the stage found it (all the stage's residuals, then its
+// updates), so a stage is a Jacobi step over its blocks and one stage after another is
+// Gauss-Seidel. Jacobi is one stage of every block, Gauss-Seidel one block a stage, red-black
+// the even blocks then the odd ones; omega other than 1 makes each its over- (or under-)
+// relaxed form, SOR for Gauss-Seidel. A stage lists its blocks in increasing order, each once;
+// a block may come back in a later stage (symmetric Gauss-Seidel); every block is in the sweep.
+// `independent`: no two blocks of a stage are coupled, so a stage relaxes in place, each block
+// reading the others' x as the stage found it anyway: the same bits as from a copy, without the
+// copy (and, on a team, with one barrier a stage). Set only where the schedule was built from the
+// matrix's own couplings (multicolour_schedule), never on the caller's word.
+export struct Schedule {
+    i64[] order;
+    i64[] stage_end;
+    bool independent;
+}
+
+// One stage of every block.
+export function jacobi_schedule(i64 nblocks) -> Schedule {
+    Schedule s;
+    for 0..nblocks : i { push(s.order, i); }
+    push(s.stage_end, nblocks);
+    return s;
+}
+// One block a stage, first to last.
+export function gauss_seidel_schedule(i64 nblocks) -> Schedule {
+    Schedule s;
+    for 0..nblocks : i {
+        push(s.order, i);
+        push(s.stage_end, i + 1);
+    }
+    return s;
+}
+// First to last, then last to first.
+export function symmetric_gauss_seidel_schedule(i64 nblocks) -> Schedule {
+    Schedule s = gauss_seidel_schedule(nblocks);
+    for 0..nblocks : k {
+        push(s.order, nblocks - 1 - k);
+        push(s.stage_end, nblocks + k + 1);
+    }
+    return s;
+}
+// A multicolour ordering: block i has colour colour[i] in [0, ncolours), and the stages are the
+// colours in turn. Where no two coupled blocks share a colour, the blocks of a stage are
+// independent and the sweep is Gauss-Seidel in the colour order. An unused colour is no stage.
+export function coloured_schedule(i64[] const colour, i64 ncolours) -> Schedule {
+    Schedule s;
+    for 0..ncolours : c {
+        const i64 at = i64(len(s.order));
+        for 0..len(colour) : i { if (colour[i] == c) { push(s.order, i64(i)); } }
+        if (i64(len(s.order)) > at) { push(s.stage_end, i64(len(s.order))); }
+    }
+    return s;
+}
+// The even blocks, then the odd ones: red-black for a CHAIN of blocks (each coupled to its
+// neighbours in the order only, as a layer stack or a grid's rows are). A 2D grid's points
+// need the checkerboard instead, colour (row + column) % 2, through coloured_schedule.
+export function red_black_schedule(i64 nblocks) -> Schedule {
+    i64[] colour;
+    for 0..nblocks : i { push(colour, i % 2); }
+    return coloured_schedule(colour, 2);
+}
+// A multicolour ordering of a sparse matrix's rows, from its own couplings: greedy in row order,
+// each row the smallest colour no coupled row already has (a_ij or a_ji nonzero, so the pattern
+// need not be symmetric). The 5-point grid takes the checkerboard. Its stages are independent,
+// so the sweep is Gauss-Seidel in the colour order and a synchronized team relaxes each colour
+// in parallel with the serial bits.
+export function<T> multicolour_schedule(const CsrOp<T>* op) -> Schedule {
+    const i64 n = op.n;
+    // The transposed pattern: tcol[tptr[j] .. tptr[j + 1]) the rows i with a_ij nonzero.
+    i64[] tptr;
+    for 0..n + 1 : j { push(tptr, 0); }
+    for 0..op.rowptr[n] : e { tptr[op.col[e] + 1] += 1; }
+    for 0..n : j { tptr[j + 1] += tptr[j]; }
+    i64[] fill;
+    for 0..n : j { push(fill, tptr[j]); }
+    i64[] tcol;
+    for 0..op.rowptr[n] : e { push(tcol, 0); }
+    for 0..n : i {
+        for op.rowptr[i]..op.rowptr[i + 1] : e {
+            const i64 j = op.col[e];
+            tcol[fill[j]] = i;
+            fill[j] += 1;
+        }
+    }
+    i64[] colour;
+    for 0..n : i { push(colour, -1); }
+    i64[] taken;   // taken[c] == i: colour c is a coupled row's, for row i
+    for 0..n : i {
+        for op.rowptr[i]..op.rowptr[i + 1] : e {
+            const i64 j = op.col[e];
+            if (j != i && colour[j] >= 0) { taken[colour[j]] = i; }
+        }
+        for tptr[i]..tptr[i + 1] : e {
+            const i64 j = tcol[e];
+            if (j != i && colour[j] >= 0) { taken[colour[j]] = i; }
+        }
+        i64 c = 0;
+        while (c < i64(len(taken)) && taken[c] == i) { ++c; }
+        if (c == i64(len(taken))) { push(taken, -1); }
+        colour[i] = c;
+    }
+    Schedule s = coloured_schedule(colour, i64(len(taken)));
+    s.independent = true;
+    return s;
+}
+
+// `before`, then v, then `after`: the generic fault checks' messages. Built here, once, rather
+// than as backticks in their bodies, which every consumer's compile would expand again;
+// exported because an instantiation sees only the exports.
+export function fault_text(char* before, i64 v, char* after) -> string {
+    string m;
+    m << before << v << after;
+    return m;
+}
+
+// Why `op` is not a block operator, or "".
+function<O> block_op_fault(const O* op) -> string {
+    if (block_count(op) < 1) { return "nblocks < 1"; }
+    if (block_start(op, 0) != 0) { return "offset[0] != 0"; }
+    for 0..block_count(op) : i {
+        if (block_start(op, i + 1) <= block_start(op, i)) {
+            return fault_text("block ", i, " is empty (offset not increasing)");
+        }
+    }
+    return op_fault(op);
+}
+
+// The number of unknowns.
+function<O> unknowns(const O* op) -> i64 { return block_start(op, block_count(op)); }
+
+// Why `s` is not a schedule over nblocks blocks, or "". `seen` holds nblocks marks.
+function<T> schedule_fault(const Schedule* s, i64 nblocks, T* seen) -> string {
+    const i64 ns = i64(len(s.stage_end));
+    if (ns < 1) { return "no stages"; }
+    if (s.stage_end[ns - 1] != i64(len(s.order))) { return "the last stage does not end at the order's end"; }
+    for 0..nblocks : i { seen[i] = T(0); }
+    i64 at = 0;
+    for 0..ns : st {
+        const i64 end = s.stage_end[st];
+        if (end <= at) { return fault_text("stage ", st, " is empty"); }
+        for at..end : q {
+            const i64 i = s.order[q];
+            if (i < 0 || i >= nblocks) {
+                string m;
+                m << "order[" << q << "] = " << i << " is not a block";
+                return m;
+            }
+            if (q > at && i <= s.order[q - 1]) {
+                return fault_text("stage ", st, " does not list its blocks in increasing order");
+            }
+            seen[i] = T(1);
+        }
+        at = end;
+    }
+    for 0..nblocks : i {
+        if (seen[i] == T(0)) { return fault_text("block ", i, " is not in the sweep"); }
+    }
+    return "";
+}
+
+// y = A x, block row by block row; returns x^T A x.
+function<T, O> apply_rows(const O* op, i64 n, const T* x, T* y) -> T {
+    for 0..block_count(op) : i { apply_row(op, i, x, y +@ block_start(op, i)); }
+    return vdot(n, x, 1, y, 1);
+}
+
+// ri = b_i - (A x)_i for block i, ri its own block's storage.
+function<T, O> block_residual_at(const O* op, i64 i, const T* b, const T* x, T* ri) -> void {
+    const i64 lo = block_start(op, i);
+    apply_row(op, i, x, ri);
+    for 0..block_start(op, i + 1) - lo : k { ri[k] = b[lo + k] - ri[k]; }
+}
+
+// r_i = b_i - (A x)_i for block i, in place in r.
+function<T, O> block_residual(const O* op, i64 i, const T* b, const T* x, T* r) -> void {
+    block_residual_at(op, i, b, x, r +@ block_start(op, i));
+}
+
+// ||b - A x||^2 without storing the residual: d, one block's worth, holds each block's in turn.
+function<T, O> residual_norm2(const O* op, const T* b, const T* x, T* d) -> T {
+    T rr = T(0);
+    for 0..block_count(op) : i {
+        block_residual_at(op, i, b, x, d);
+        rr += vdot(block_start(op, i + 1) - block_start(op, i), d, 1, d, 1);
+    }
+    return rr;
+}
+
+// The residual's squared norm is summed in CHUNKS of whole blocks, each starting a chunk and taking
+// the blocks after it that start within SUM_CHUNK unknowns of it, the chunks' sums then added in
+// order. The grouping depends on the operator alone, so a team whose workers own whole chunks
+// sums its own and adds the same list after one barrier: the serial bits on any worker count,
+// without every worker reading all of r.
+const i64 SUM_CHUNK = 32;
+
+// The block after the chunk that starts at block i.
+function<O> chunk_end(const O* op, i64 i) -> i64 {
+    const i64 lo = block_start(op, i);
+    i64 j = i + 1;
+    while (j < block_count(op) && block_start(op, j) < lo + SUM_CHUNK) { ++j; }
+    return j;
+}
+
+// The chunks' first blocks, then block_count(op).
+function<O> sum_chunks(const O* op) -> i64[] {
+    i64[] at;
+    i64 i = 0;
+    while (i < block_count(op)) {
+        push(at, i);
+        i = chunk_end(op, i);
+    }
+    push(at, block_count(op));
+    return at;
+}
+
+// The sum of squares of r over chunk c of `chunk` (sum_chunks').
+function<T, O> chunk_squares(const O* op, const i64* chunk, i64 c, const T* r) -> T {
+    const i64 lo = block_start(op, chunk[c]);
+    return vdot(block_start(op, chunk[c + 1]) - lo, r +@ lo, 1, r +@ lo, 1);
+}
+
+// ||b - A x||^2 over the chunks in order, r set to b - A x. `chunk`: sum_chunks(op), found once a
+// solve (walked on every call, the chunks cost serial Jacobi ~2.8 us a test, ~9%).
+function<T, O> full_residual(const O* op, const i64* chunk, const T* b, const T* x, T* r) -> T {
+    for 0..block_count(op) : i { block_residual(op, i, b, x, r); }
+    T rr = T(0);
+    i64 c = 0;
+    while (chunk[c] < block_count(op)) {
+        rr += chunk_squares(op, chunk, c, r);
+        ++c;
+    }
+    return rr;
+}
+
+// x_i += step A_ii^-1 r_i, d a block's scratch.
+function<T, O> block_update(const O* op, i64 i, T step, const T* r, T* x, T* d) -> void {
+    const i64 lo = block_start(op, i);
+    solve_diag(op, i, r +@ lo, d);
+    vaxpy(block_start(op, i + 1) - lo, step, d, 1, x +@ lo, 1);
+}
+
+// The schedule's blocks at..end. #inline: called for every stage, from two sites (stage 0, then
+// the rest). One block (every stage of a Gauss-Seidel sweep): the operator relaxes it in place
+// (linop's relax_row). Several whose residuals are to compute: x copied into `old` (n) as the
+// stage found it, then each block relaxed from the copy in one pass (PyAMG's Jacobi shape). Several
+// whose residuals r already holds (`residuals` false: the stopping test just measured them): their
+// updates from r. An independent schedule's stage needs no copy: its blocks relax in place.
+#inline function<T, O> relax_stage(const O* op, const Schedule* s, i64 at, i64 end, T omega, const T* b, T* x, T* r,
+                                   T* d, bool residuals, T* old) -> void {
+    if (end - at == 1) {
+        relax_row(op, s.order[at], b, x, x, omega, r, d);
+    } else if (residuals && s.independent) {
+        for at..end : q { relax_row(op, s.order[q], b, x, x, omega, r, d); }
+    } else if (residuals) {
+        vcopy(unknowns(op), x, 1, old, 1);
+        for at..end : q { relax_row(op, s.order[q], b, old, x, omega, r, d); }
+    } else {
+        for at..end : q { block_update(op, s.order[q], omega, r, x, d); }
+    }
+}
+
+// One sweep. `fresh`: r already holds b - A x, which the first stage then reads. Stage 0 apart:
+// only it can find its residuals already in r, and with that test out of the loop every later
+// stage is one path. Tested in the loop, the merge it made cost a Gauss-Seidel sweep a fifth of its
+// time (no forwarding of r across it, spills). Every schedule has a stage. `old` as relax_stage.
+function<T, O> relax_sweep(const O* op, const Schedule* s, T omega, const T* b, T* x, T* r, T* d, bool fresh,
+                           T* old) -> void {
+    relax_stage(op, s, 0, s.stage_end[0], omega, b, x, r, d, !fresh, old);
+    for 1..len(s.stage_end) : st {
+        relax_stage(op, s, s.stage_end[st - 1], s.stage_end[st], omega, b, x, r, d, true, old);
+    }
+}
+
+// Sweeps from x, with r = b - A x and *rr its squared norm, until sqrt(*rr) <= tol nb: the sweeps
+// that took, or -1 after maxit without it. r and *rr follow x. `old` as relax_stage, `chunk` as
+// full_residual.
+function<T, O> sweep_until(const O* op, const i64* chunk, const Schedule* s, T omega, const T* b, T* x, T* r, T* d,
+                           i64 maxit, T tol, T nb, T* rr, T* old) -> i64 {
+    for 1..maxit + 1 : it {
+        relax_sweep(op, s, omega, b, x, r, d, true, old);
+        *rr = full_residual(op, chunk, b, x, r);
+        if (sqrt(*rr) <= tol * nb) { return it; }
+    }
+    return -1;
+}
+
+// Positions: op 1, schedule 2, omega 3, b 4, x 5, maxit 6, tol 7, resid 8, work 9, lwork 10.
+// Workspace: 3 n (the residual, a block's correction, x as a stage found it); null work allocates
+// it. The same size serves jacobi_radius.
+export function relax_work_size(i64 n) -> i64 { return n > 0 ? 3 * n : 1; }
+
+// Sweeps from the start x until ||b - A x|| <= tol ||b||, the TRUE residual of the sweep's
+// result (one more pass of apply_row a sweep, whose residual the next sweep's first stage
+// reuses): ok(sweeps), or no_convergence(maxit) (a divergent iteration ends there too). tol = 0
+// runs exactly maxit sweeps without measuring between them (a smoother's use): ok(maxit).
+// resid: the last measured ||b - A x|| / ||b||. b = 0: x = 0, ok(0).
+// The arguments relax and the team form share: op at position `at`, omega at + 2, maxit at + 5
+// and tol at + 6 (both orders run op, schedule, omega, b, x, maxit, tol).
+function<T, O> relax_args(const O* op, T omega, i64 maxit, T tol, int at) -> BlasResult {
+    const string bad = block_op_fault(op);
+    if (len(bad) > 0) { return bad_argument(at, bad); }
+    if (!(omega > T(0) && omega < T(2))) { return bad_argument(at + 2, "omega outside (0, 2)"); }
+    if (maxit < 1) { return bad_argument(at + 5, "maxit < 1"); }
+    if (!(tol >= T(0))) { return bad_argument(at + 6, "tol < 0"); }
+    return BlasResult::ok(0);
+}
+
+// Generic over the operator's type (linop's block operator interface); ?relax are the BlockOp
+// instances.
+export #inline function<T, O> relax(O op, const Schedule* s, T omega, const T* b, T* x, i64 maxit, T tol, T* resid,
+                                    T* work, i64 lwork) -> BlasResult {
+    const BlasResult args = relax_args(op, omega, maxit, tol, 1);
+    if (args.tag != BlasResult::ok) { return args; }
+    const i64 n = unknowns(op);
+    if (work !=@ null && lwork < relax_work_size(n)) { return bad_argument(10, "lwork below the work size"); }
+    Workspace<T> ws = Workspace(work, relax_work_size(n));
+    T* r = ws.p;
+    T* d = r +@ n;
+    T* old = d +@ n;
+    const string sbad = schedule_fault(s, block_count(op), d);
+    if (len(sbad) > 0) { return bad_argument(2, sbad); }
+    BlasResult res = BlasResult::ok(0);
+    T rr = T(0);
+    const T nb = vnrm2(n, b, 1);
+    if (nb == T(0)) {
+        for 0..n : i { x[i] = T(0); }
+    } else {
+        i64[] const chunk = sum_chunks(&op);
+        rr = full_residual(op, &chunk[0], b, x, r);
+        if (tol == T(0)) {
+            for 1..maxit + 1 : it { relax_sweep(op, s, omega, b, x, r, d, it == 1, old); }
+            rr = full_residual(op, &chunk[0], b, x, r);
+            res = BlasResult::ok(int(maxit));
+        } else if (sqrt(rr) > tol * nb) {
+            const i64 it = sweep_until(op, &chunk[0], s, omega, b, x, r, d, maxit, tol, nb, &rr, old);
+            res = it < 0 ? BlasResult::error(SolveError::no_convergence(int(maxit))) : BlasResult::ok(int(it));
+        }
+    }
+    *resid = nb == T(0) ? T(0) : sqrt(rr) / nb;
+    return res;
+}
+export function drelax(BlockOpD op, const Schedule* s, double omega, const double* b, double* x, i64 maxit, double tol,
+                       double* resid, double* work, i64 lwork) -> BlasResult {
+    return relax<double, BlockOpD>(op, s, omega, b, x, maxit, tol, resid, work, lwork);
+}
+export function srelax(BlockOpS op, const Schedule* s, float omega, const float* b, float* x, i64 maxit, float tol,
+                       float* resid, float* work, i64 lwork) -> BlasResult {
+    return relax<float, BlockOpS>(op, s, omega, b, x, maxit, tol, resid, work, lwork);
+}
+
+// ---- relaxation from many workers at once --------------------------------------------------
+//
+// The caller's actors or threads share one RelaxTeam (the parallelism is the caller's):
+// ?relax_team sets it up, each worker calls ?relax_worker with its id in [0, nworkers), and
+// ?relax_finish reports once every worker has returned. Worker w owns a contiguous range of the
+// blocks and, at each stage, handles the stage's blocks in that range. Two modes:
+//   synchronized: a barrier after a stage's residuals and after its updates, so every stage
+//     reads x as the stage found it -- the serial sweep exactly, the same bits;
+//   unsynchronized: no barrier and no lock. Each worker runs its own sweeps, reading its
+//     neighbours' blocks of x as they stand (an aligned double is read whole, old or new), so
+//     the sweeps interleave by timing: asynchronous relaxation (Chazan and Miranker, 1969). The
+//     bits are not reproducible; the limit is the same.
+// Stopping, synchronized: as relax, every worker deciding on the same bits. Unsynchronized: no
+// worker stops while the others run, since the iteration converges only if every block keeps
+// being relaxed. Each publishes its blocks' latest residuals; when the sum over every worker's
+// last published value meets tol, that worker measures the true residual of x as it stands (the
+// published values are a hint: one from a worker that has not run lately predates its
+// neighbours' updates) and, if it meets tol, sets a shared flag that stops them all. The flag is
+// also set once every worker has had maxit sweeps, so a worker that started late is not cut
+// short by one that started early. The workers in mid-sweep when the flag goes up finish that
+// sweep, which can lift the residual back over tol (Jacobi's is not monotone), so after a
+// confirmed stop ?relax_finish sweeps x serially until it meets tol again: ok always means the
+// x returned meets tol. tol = 0: each worker runs exactly maxit sweeps.
+export enum RelaxMode { synchronized, unsynchronized }
+
+export struct<T, O> RelaxTeam {
+    O op;
+    const Schedule* s;
+    T omega;
+    const T* b;
+    T* x;
+    i64 maxit;
+    T tol;
+    T nb;
+    i64 n;
+    i64 nworkers;
+    RelaxMode mode;
+    Workspace<T> ws;
+    T* r;              // n: the residual, each block's written by its owner
+    T* partial;        // a slot a worker, `line` apart: unsynchronized, its published sum of squares
+    T* scratch;        // a range a worker, `stride` apart: its block correction
+    T* old;            // n: x as a stage of several blocks found it (relax_stage's copy)
+    T* csum;           // a slot a chunk: synchronized, the stopping test's sums of squares
+    i64[] chunk;       // the norm's chunks' first blocks, then nblocks: a worker owns whole chunks
+    i64 maxblock;
+    i64 line;          // elements a cache line: the partials' spacing
+    i64 stride;        // the scratch ranges' spacing
+    i64 arrived;       // the barrier
+    i64 generation;
+    i64 done;          // why the workers stop: 0 while running, else TEAM_MET or TEAM_SPENT
+    i64[] sweeps;      // each worker's sweep count, at w * SWEEPS_SLOT (a cache line apiece)
+    BlasResult res;    // synchronized: the decision every worker reached
+}
+const i64 SWEEPS_SLOT = 8;  // i64s a cache line: a worker's sweep count is written every sweep
+const i64 TEAM_MET = 1;     // RelaxTeam.done: tol met (at the start, or confirmed by a worker)
+const i64 TEAM_SPENT = 2;   // RelaxTeam.done: every worker has had maxit sweeps
+export using RelaxTeamD = RelaxTeam<double, BlockOpD>;
+export using RelaxTeamS = RelaxTeam<float, BlockOpS>;
+
+function<O> max_block(const O* op) -> i64 {
+    i64 most = 1;
+    for 0..block_count(op) : i { most = larger(most, block_start(op, i + 1) - block_start(op, i)); }
+    return most;
+}
+
+// Where the team's workspace puts what each worker WRITES: the residual (each block by its
+// owner), a published partial a worker, a block-correction range a worker. Two workers'
+// writes are never within one 64-byte cache line of each other, whatever the allocation's
+// alignment: a line apart for the single partials (two values exactly 64 bytes apart cannot
+// share a line), a line of gap between the ranges and between the regions. Packed, the
+// workers' one-element corrections share a line, and every block update a worker makes takes
+// that line from the others: 34 ns an update on 4 workers against ~16 ns for a whole serial
+// block (residual, update and check).
+struct TeamLayout {
+    i64 line;
+    i64 partial_at;
+    i64 scratch_at;
+    i64 stride;
+    i64 old_at;      // n: x as a stage found it, each worker copying its own blocks' part
+    i64 csum_at;     // a slot a chunk, each written once a sweep by the chunk's owner
+    i64 total;
+}
+function round_up(i64 v, i64 m) -> i64 { return (v + m - 1) / m * m; }
+function<T> team_layout(i64 n, i64 nworkers, i64 maxblock, i64 nchunks) -> TeamLayout {
+    TeamLayout l;
+    l.line = 64 / i64(sizeof<T>());
+    l.partial_at = round_up(n, l.line) + l.line;
+    l.stride = round_up(maxblock, l.line) + l.line;
+    l.scratch_at = l.partial_at + nworkers * l.line + l.line;
+    l.old_at = l.scratch_at + nworkers * l.stride + l.line;
+    l.csum_at = l.old_at + round_up(n, l.line) + l.line;
+    l.total = l.csum_at + nchunks;
+    return l;
+}
+
+export function<O> relax_team_work_size(O op, i64 nworkers) -> i64 {
+    const i64 nchunks = i64(len(sum_chunks(&op))) - 1;
+    return team_layout<O::element_type>(unknowns(op), nworkers, max_block(op), nchunks).total;
+}
+
+// Positions: team 1, op 2, schedule 3, omega 4, b 5, x 6, maxit 7, tol 8, nworkers 9, mode 10,
+// work 11, lwork 12.
+export #inline function<T, O> relax_team(RelaxTeam<T, O>* t, O op, const Schedule* s, T omega, const T* b, T* x,
+                                         i64 maxit, T tol, i64 nworkers, RelaxMode mode, T* work,
+                                         i64 lwork) -> BlasResult {
+    const BlasResult args = relax_args(op, omega, maxit, tol, 2);
+    if (args.tag != BlasResult::ok) { return args; }
+    if (nworkers < 1) { return bad_argument(9, "nworkers < 1"); }
+    const i64 n = unknowns(op);
+    t.chunk = sum_chunks(&op);
+    const TeamLayout lay = team_layout<T>(n, nworkers, max_block(op), i64(len(t.chunk)) - 1);
+    if (work !=@ null && lwork < lay.total) { return bad_argument(12, "lwork below the work size"); }
+    t.ws = Workspace(work, lay.total);
+    t.r =@ t.ws.p;
+    t.partial =@ t.r +@ lay.partial_at;
+    t.scratch =@ t.r +@ lay.scratch_at;
+    t.old =@ t.r +@ lay.old_at;
+    t.csum =@ t.r +@ lay.csum_at;
+    t.line = lay.line;
+    t.stride = lay.stride;
+    const string sbad = schedule_fault(s, block_count(op), t.r);
+    if (len(sbad) > 0) { return bad_argument(3, sbad); }
+    t.op = op;
+    t.s =@ s;
+    t.omega = omega;
+    t.b =@ b;
+    t.x =@ x;
+    t.maxit = maxit;
+    t.tol = tol;
+    t.n = n;
+    t.nworkers = nworkers;
+    t.mode = mode;
+    t.maxblock = max_block(op);
+    t.arrived = 0;
+    t.generation = 0;
+    t.done = 0;
+    clear(t.sweeps);
+    for 0..nworkers * SWEEPS_SLOT : w { push(t.sweeps, 0); }
+    t.nb = vnrm2(n, b, 1);
+    if (t.nb == T(0)) {
+        for 0..n : i { x[i] = T(0); }
+        t.done = TEAM_MET;
+        t.res = BlasResult::ok(0);
+        return BlasResult::ok(0);
+    }
+    const T rr = full_residual(op, &t.chunk[0], b, x, t.r);
+    for 0..nworkers : w { t.partial[w * t.line] = owned_sum(t, w); }
+    t.res = tol > T(0) ? BlasResult::error(SolveError::no_convergence(int(maxit))) : BlasResult::ok(int(maxit));
+    if (tol > T(0) && sqrt(rr) <= tol * t.nb) {
+        t.done = TEAM_MET;
+        t.res = BlasResult::ok(0);
+    }
+    return BlasResult::ok(0);
+}
+
+// Worker w's chunks: [nchunks w / nworkers, nchunks (w + 1) / nworkers).
+function<T, O> owned_chunk(const RelaxTeam<T, O>* t, i64 w) -> i64 { return (i64(len(t.chunk)) - 1) * w / t.nworkers; }
+// Worker w's first block: its first chunk's (so block_count(op) for w = nworkers).
+function<T, O> owned_lo(const RelaxTeam<T, O>* t, i64 w) -> i64 { return t.chunk[owned_chunk(t, w)]; }
+
+// The sum of squares of worker w's blocks of r.
+function<T, O> owned_sum(const RelaxTeam<T, O>* t, i64 w) -> T {
+    const i64 lo = block_start(t.op, owned_lo(t, w));
+    const i64 hi = block_start(t.op, owned_lo(t, w + 1));
+    return vdot(hi - lo, t.r +@ lo, 1, t.r +@ lo, 1);
+}
+
+// Every worker waits here until all have arrived. The last to arrive resets the count, then
+// opens the next generation; the others spin on the generation (an actor is preempted at the
+// loop head, so the spin does not hold a scheduler thread).
+function<T, O> team_barrier(RelaxTeam<T, O>* t) -> void {
+    const i64 gen = atomic_load_at(&t.generation);
+    if (atomic_fetch_add_at(&t.arrived, 1) == t.nworkers - 1) {
+        atomic_store_at(&t.arrived, 0);
+        atomic_fetch_add_at(&t.generation, 1);
+    } else {
+        while (atomic_load_at(&t.generation) == gen) {}
+    }
+}
+
+// A worker's part of every stage. A stage lists its blocks in increasing order and the worker
+// owns a contiguous range of blocks, so its blocks of stage st are ONE run of the order,
+// [qlo[st], qhi[st]): found once, by bisection, instead of filtering every entry of every stage
+// on every sweep (O(nblocks) a sweep per worker -- a Gauss-Seidel schedule is nblocks stages).
+// `active`: the stages holding any of its blocks, all an unsynchronized worker visits.
+struct TeamSpans {
+    i64[] qlo;
+    i64[] qhi;
+    i64[] active;
+    i64 xlo;         // the worker's unknowns, xlo .. xhi: its blocks' part of x
+    i64 xhi;
+}
+
+// The first position in order[from, to) whose block is at least `key`.
+function first_at_least(const Schedule* s, i64 from, i64 to, i64 key) -> i64 {
+    i64 a = from;
+    i64 b = to;
+    while (a < b) {
+        const i64 mid = a + (b - a) / 2;
+        if (s.order[mid] < key) { a = mid + 1; } else { b = mid; }
+    }
+    return a;
+}
+
+function team_spans(const Schedule* s, i64 lo, i64 hi) -> TeamSpans {
+    TeamSpans sp;
+    i64 at = 0;
+    for 0..len(s.stage_end) : st {
+        const i64 end = s.stage_end[st];
+        const i64 q0 = first_at_least(s, at, end, lo);
+        const i64 q1 = first_at_least(s, q0, end, hi);
+        push(sp.qlo, q0);
+        push(sp.qhi, q1);
+        if (q1 > q0) { push(sp.active, i64(st)); }
+        at = end;
+    }
+    return sp;
+}
+
+// Stage st over the worker's blocks: their residuals (unless r already holds them), then (after a
+// barrier when synchronized) their updates.
+function<T, O> team_stage(RelaxTeam<T, O>* t, const TeamSpans* sp, i64 st, T* d, bool residuals, bool sync) -> void {
+    // Synchronized, a stage relaxed as relax_sweep does (relax_stage), so the team keeps the serial
+    // sweep's bits. One block: its one owner relaxes it in place, then the barrier. Several whose
+    // residuals are to compute: x copied as the stage found it (each worker its own blocks' part,
+    // then a barrier, so the copy is whole), each worker relaxes its blocks from the copy, then the
+    // barrier. Not unsynchronized: its stop reads the residuals each worker publishes from r, which
+    // relax_row need not write (CsrOp's does not), so there the residual goes through r. An
+    // independent stage whose residuals are to compute relaxes in place as one block does: no copy,
+    // one barrier.
+    if (sync && ((residuals && t.s.independent) || t.s.stage_end[st] - (st > 0 ? t.s.stage_end[st - 1] : 0) == 1)) {
+        for sp.qlo[st]..sp.qhi[st] : q { relax_row(t.op, t.s.order[q], t.b, t.x, t.x, t.omega, t.r, d); }
+        team_barrier(t);
+        return;
+    }
+    if (sync && residuals) {
+        vcopy(sp.xhi - sp.xlo, t.x +@ sp.xlo, 1, t.old +@ sp.xlo, 1);
+        team_barrier(t);
+        for sp.qlo[st]..sp.qhi[st] : q { relax_row(t.op, t.s.order[q], t.b, t.old, t.x, t.omega, t.r, d); }
+        team_barrier(t);
+        return;
+    }
+    // Residuals the stopping test just measured need no barrier before the updates: each worker
+    // reads only its own blocks of r and writes only its own of x, and the test ended on one.
+    if (residuals) {
+        for sp.qlo[st]..sp.qhi[st] : q { block_residual(t.op, t.s.order[q], t.b, t.x, t.r); }
+        if (sync) { team_barrier(t); }
+    }
+    for sp.qlo[st]..sp.qhi[st] : q { block_update(t.op, t.s.order[q], t.omega, t.r, t.x, d); }
+    if (sync) { team_barrier(t); }
+}
+
+// One sweep. Synchronized: every stage, since each one's barriers need every worker; otherwise
+// only the stages holding the worker's blocks. `fresh`: r already holds b - A x for stage 0.
+function<T, O> team_stages(RelaxTeam<T, O>* t, const TeamSpans* sp, T* d, bool fresh, bool sync) -> void {
+    if (sync) {
+        // Stage 0 apart, as relax_sweep does: the test that skips its residuals stays out of the loop.
+        team_stage(t, sp, 0, d, !fresh, true);
+        for 1..len(t.s.stage_end) : st { team_stage(t, sp, st, d, true, true); }
+    } else {
+        for sp.active : st { team_stage(t, sp, st, d, st > 0 || !fresh, false); }
+    }
+}
+
+// The stopping test: each worker its chunks' residuals and sums of squares, one barrier, then every
+// worker adds the chunk sums in order (full_residual's bits). No worker reads another's r, and the
+// sums are written again only after the next sweep's barriers, so one barrier is enough.
+function<T, O> worker_sync(RelaxTeam<T, O>* t, i64 w, const TeamSpans* sp, T* d) -> void {
+    const bool check = t.tol > T(0);
+    const i64 c0 = owned_chunk(t, w);
+    const i64 c1 = owned_chunk(t, w + 1);
+    const i64 nchunks = i64(len(t.chunk)) - 1;
+    for 1..t.maxit + 1 : it {
+        team_stages(t, sp, d, check || it == 1, true);
+        t.sweeps[w * SWEEPS_SLOT] = it;
+        if (check || it == t.maxit) {
+            for c0..c1 : c {
+                for t.chunk[c]..t.chunk[c + 1] : i { block_residual(t.op, i, t.b, t.x, t.r); }
+                t.csum[c] = chunk_squares(t.op, &t.chunk[0], c, t.r);
+            }
+            team_barrier(t);
+            T rr = T(0);
+            for 0..nchunks : c { rr += t.csum[c]; }
+            if (check && sqrt(rr) <= t.tol * t.nb) {
+                if (w == 0) { t.res = BlasResult::ok(int(it)); }
+                return;
+            }
+        }
+    }
+}
+
+// Why the unsynchronized solve may stop, or 0: TEAM_SPENT once every worker has had maxit sweeps,
+// TEAM_MET when the published residuals meet tol and the true residual of x as it stands
+// confirms it. d: a block's scratch.
+function<T, O> team_settled(RelaxTeam<T, O>* t, T* d) -> i64 {
+    bool spent = true;
+    T sum = T(0);
+    for 0..t.nworkers : v {
+        spent = spent && atomic_load_at(&t.sweeps[v * SWEEPS_SLOT]) >= t.maxit;
+        sum += t.partial[v * t.line];
+    }
+    if (spent) { return TEAM_SPENT; }
+    if (sqrt(sum) > t.tol * t.nb) { return 0; }
+    return sqrt(residual_norm2(t.op, t.b, t.x, d)) <= t.tol * t.nb ? TEAM_MET : 0;
+}
+
+function<T, O> worker_unsync(RelaxTeam<T, O>* t, i64 w, const TeamSpans* sp, T* d) -> void {
+    i64 it = 0;
+    while (atomic_load_at(&t.done) == 0) {
+        if (t.tol == T(0) && it == t.maxit) { return; }
+        team_stages(t, sp, d, false, false);
+        ++it;
+        atomic_store_at(&t.sweeps[w * SWEEPS_SLOT], it);
+        if (t.tol == T(0)) { continue; }
+        t.partial[w * t.line] = owned_sum(t, w);
+        const i64 why = team_settled(t, d);
+        if (why != 0) {
+            i64 running = 0;
+            atomic_cas_at(&t.done, &running, why);   // the first reason stands
+        }
+    }
+}
+
+export #inline function<T, O> relax_worker(RelaxTeam<T, O>* t, i64 w) -> void {
+    if (w < 0 || w >= t.nworkers) {
+        string m;
+        m << "relax_worker: id " << w << " outside [0, " << t.nworkers << ")";
+        panic(m);
+    }
+    if (t.done != 0) { return; }
+    const i64 lo = owned_lo(t, w);
+    const i64 hi = owned_lo(t, w + 1);
+    T* d = t.scratch +@ w * t.stride;
+    TeamSpans sp = team_spans(t.s, lo, hi);
+    sp.xlo = block_start(t.op, lo);
+    sp.xhi = block_start(t.op, hi);
+    if (t.mode == RelaxMode::synchronized) {
+        worker_sync(t, w, &sp, d);
+    } else {
+        worker_unsync(t, w, &sp, d);
+    }
+}
+
+// After every worker has returned: resid the TRUE ||b - A x|| / ||b|| of the x returned.
+// Synchronized: relax's result. Unsynchronized: after a confirmed stop, x is swept serially until
+// it meets tol again (up to maxit more sweeps); ok(the most sweeps any worker ran, plus those)
+// when x meets tol (or tol = 0), else no_convergence(maxit).
+export #inline function<T, O> relax_finish(RelaxTeam<T, O>* t, T* resid) -> BlasResult {
+    if (t.nb == T(0)) {
+        *resid = T(0);
+        return t.res;
+    }
+    T rr = full_residual(t.op, &t.chunk[0], t.b, t.x, t.r);
+    BlasResult res = t.res;
+    if (t.mode == RelaxMode::unsynchronized) {
+        i64 most = 0;
+        for t.sweeps : each { most = larger(most, each); }
+        res = BlasResult::ok(int(most));
+        if (t.tol > T(0) && sqrt(rr) > t.tol * t.nb) {
+            const i64 extra = t.done == TEAM_MET
+                ? sweep_until(t.op, &t.chunk[0], t.s, t.omega, t.b, t.x, t.r, t.scratch, t.maxit, t.tol, t.nb, &rr,
+                              t.old)
+                : -1;
+            res = extra < 0 ? BlasResult::error(SolveError::no_convergence(int(t.maxit)))
+                            : BlasResult::ok(int(most + extra));
+        }
+    }
+    *resid = sqrt(rr) / t.nb;
+    return res;
+}
+
+export function drelax_team(RelaxTeamD* t, BlockOpD op, const Schedule* s, double omega, const double* b, double* x,
+                            i64 maxit, double tol, i64 nworkers, RelaxMode mode, double* work, i64 lwork) -> BlasResult {
+    return relax_team<double, BlockOpD>(t, op, s, omega, b, x, maxit, tol, nworkers, mode, work, lwork);
+}
+export function srelax_team(RelaxTeamS* t, BlockOpS op, const Schedule* s, float omega, const float* b, float* x,
+                            i64 maxit, float tol, i64 nworkers, RelaxMode mode, float* work, i64 lwork) -> BlasResult {
+    return relax_team<float, BlockOpS>(t, op, s, omega, b, x, maxit, tol, nworkers, mode, work, lwork);
+}
+export function drelax_worker(RelaxTeamD* t, i64 w) -> void { relax_worker<double, BlockOpD>(t, w); }
+export function srelax_worker(RelaxTeamS* t, i64 w) -> void { relax_worker<float, BlockOpS>(t, w); }
+export function drelax_finish(RelaxTeamD* t, double* resid) -> BlasResult {
+    return relax_finish<double, BlockOpD>(t, resid);
+}
+export function srelax_finish(RelaxTeamS* t, float* resid) -> BlasResult {
+    return relax_finish<float, BlockOpS>(t, resid);
+}
+
+// The spectral radius rho of the block Jacobi iteration matrix B = I - D^-1 A (D the block
+// diagonal) for A symmetric positive definite: what SOR's factor comes from (young_omega).
+// B is self-adjoint in the A inner product (A B = A - A D^-1 A is symmetric), so
+// ||B x||_A^2 / ||x||_A^2 is the Rayleigh quotient of B^2 at x, and it converges to rho^2 as x
+// runs through x <- B x: a Jacobi sweep with b = 0, which computes the A x the norm needs. B^2
+// and not B: a consistently ordered A gives B the pair +-rho, which no power iteration on B
+// separates. x: the start (not A-orthogonal to the top eigenvectors), left A-normalized.
+// Stops when two successive estimates of rho^2 agree to tol (relative): ok(steps), else
+// no_convergence(maxit), rho the last estimate either way. x^T A x <= 0 at step k:
+// not_positive_definite(k). Positions: op 1, x 2, maxit 3, tol 4, rho 5, work 6, lwork 7;
+// workspace relax_work_size(n).
+export #inline function<T, O> jacobi_radius(O op, T* x, i64 maxit, T tol, T* rho, T* work, i64 lwork) -> BlasResult {
+    const string bad = block_op_fault(op);
+    if (len(bad) > 0) { return bad_argument(1, bad); }
+    const i64 n = unknowns(op);
+    if (vnrm2(n, x, 1) == T(0)) { return bad_argument(2, "x is zero"); }
+    if (maxit < 1) { return bad_argument(3, "maxit < 1"); }
+    if (!(tol > T(0))) { return bad_argument(4, "tol <= 0"); }
+    if (work !=@ null && lwork < relax_work_size(n)) { return bad_argument(7, "lwork below the work size"); }
+    Workspace<T> ws = Workspace(work, relax_work_size(n));
+    T* ax = ws.p;
+    T* d = ax +@ n;
+    BlasResult res = BlasResult::error(SolveError::no_convergence(int(maxit)));
+    T est = T(0);
+    T q = apply_rows(op, n, x, ax);
+    if (!(q > T(0))) {
+        res = BlasResult::error(SolveError::not_positive_definite(0));
+    } else {
+        T prev = T(-1);
+        for 0..maxit + 1 : it {
+            if (it > 0) {
+                // x <- B x = x - D^-1 A x, from the A-normalized x
+                for 0..block_count(op) : i { block_update(op, i, T(-1), ax, x, d); }
+                q = apply_rows(op, n, x, ax);
+                if (!(q >= T(0))) {
+                    res = BlasResult::error(SolveError::not_positive_definite(int(it)));
+                    break;
+                }
+                est = q;
+                if (q == T(0)) {   // B x = 0: this start sees no spectrum
+                    res = BlasResult::ok(int(it));
+                    break;
+                }
+            }
+            const T scale = T(1) / sqrt(q);
+            vscal(n, scale, x, 1);
+            vscal(n, scale, ax, 1);
+            if (it > 0) {
+                if (est - prev <= tol * est && prev - est <= tol * est) {
+                    res = BlasResult::ok(int(it));
+                    break;
+                }
+                prev = est;
+            }
+        }
+    }
+    *rho = sqrt(est);
+    return res;
+}
+export function djacobi_radius(BlockOpD op, double* x, i64 maxit, double tol, double* rho, double* work,
+                               i64 lwork) -> BlasResult {
+    return jacobi_radius<double, BlockOpD>(op, x, maxit, tol, rho, work, lwork);
+}
+export function sjacobi_radius(BlockOpS op, float* x, i64 maxit, float tol, float* rho, float* work,
+                               i64 lwork) -> BlasResult {
+    return jacobi_radius<float, BlockOpS>(op, x, maxit, tol, rho, work, lwork);
+}
+
+// SOR's optimal factor for a consistently ordered A from its block Jacobi radius rho (Young,
+// 1950): omega = 2 / (1 + sqrt(1 - rho^2)), at which SOR contracts the error by omega - 1 a
+// sweep, asymptotically. rho in [0, 1) (the Jacobi iteration converges), else bad_argument(1).
+#inline function<T> young(T rho, T* omega) -> BlasResult {
+    if (!(rho >= T(0) && rho < T(1))) { return bad_argument(1, "rho outside [0, 1)"); }
+    *omega = T(2) / (T(1) + sqrt(T(1) - rho * rho));
+    return BlasResult::ok(0);
+}
+export function young_omega(double rho, double* omega) -> BlasResult { return young<double>(rho, omega); }
+export function young_omega(float rho, float* omega) -> BlasResult { return young<float>(rho, omega); }

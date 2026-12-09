@@ -1,0 +1,588 @@
+// Self-test: macro kernel -- Syntax primitive, quote { } templates, #graft
+// structural splice, $ / $@ splices, gensym, parse_expr/parse_stmt/parse_type,
+// type + decl reflection, #literal handlers, decorators (@handler), derive /
+// memoize patterns, expected_type(), and the `.{}` struct-init library.
+//
+// In conphorm/test_macro.cpp (cannot be runtime self-tests): the
+// diagnostic cases (REQUIRE_FALSE + diag.hasError / error-attribution notes),
+// the astHash / ast_ser_des / manual-AST roundtrip invariants (C++ internals),
+// and the cross-module decorator case (temp-module + ModuleLoader recompile).
+
+import string;    // backtick interpolation
+import array;     // Syntax[]
+import structs;   // `.{}` struct-init literal
+import macro;     // ergonomic decl.* / fn.* reflection wrappers
+import umap;      // @memoize typed cache
+import testkit;
+
+// ============================================================================
+// #graft + quote, function-call indirection
+// ============================================================================
+function graft_lit() -> Syntax { return quote { 42 }; }
+function graft_answer() -> Syntax { return quote { 42 }; }
+
+function t_graft() -> int {
+    int f = 0;
+    int a = #graft quote { 42 };                          f += eq_i("graft literal", a, 42);
+    int n = 7;
+    int b = #graft quote { n * 6 };                       f += eq_i("graft free var", b, 42);
+    int c = #graft quote { int p = 5; int q = 6; p * q }; f += eq_i("graft block", c, 30);
+    int d = #graft graft_lit();                              f += eq_i("graft fn->Syntax", d, 42);
+    int e = #graft graft_answer();
+    int g = #graft graft_answer();                           f += eq_i("handler reused", e + g, 84);
+    return f;
+}
+
+// ============================================================================
+// `$x` pure-lift splice
+// ============================================================================
+function lift_times_ten(int n) -> Syntax { return quote { $n * 10 }; }
+function lift_product(int a, int b) -> Syntax { return quote { $a * $b }; }
+
+function t_lift() -> int {
+    int f = 0;
+    int a = #graft lift_times_ten(5);                 f += eq_i("$param lift", a, 50);
+    int b = #graft lift_times_ten(3);
+    int c = #graft lift_times_ten(7);                 f += eq_i("$param across invocations", b + c, 100);
+    int d = #graft lift_product(3, 14);         f += eq_i("multiple $ splices", d, 42);
+    return f;
+}
+
+// ============================================================================
+// `$@xs` list splice
+// ============================================================================
+function lsplice_sum3(int a, int b, int c) -> int { return a + b + c; }
+function lsplice_call() -> Syntax {
+    Syntax[] xs; push(xs, quote { 10 }); push(xs, quote { 20 }); push(xs, quote { 30 });
+    return quote { lsplice_sum3($@xs) };
+}
+function lsplice_stmts() -> Syntax {
+    Syntax[] xs;
+    push(xs, quote { total += 1; }); push(xs, quote { total += 2; });
+    push(xs, quote { total += 3; }); push(xs, quote { total += 4; }); push(xs, quote { total += 5; });
+    return quote { int total = 0; $@xs; total };
+}
+function lsplice_empty() -> Syntax { Syntax[] xs; return quote { int total = 100; $@xs; total }; }
+function lsplice_mix(int base) -> Syntax {
+    Syntax[] xs; push(xs, quote { 1 }); push(xs, quote { 2 });
+    return quote { $base + lsplice_sum3($@xs, 100) };
+}
+
+function t_list_splice() -> int {
+    int f = 0;
+    int a = #graft lsplice_call();     f += eq_i("$@ call-args", a, 60);
+    int b = #graft lsplice_stmts();    f += eq_i("$@ statement position", b, 15);
+    int c = #graft lsplice_empty();    f += eq_i("empty list splices nothing", c, 100);
+    int d = #graft lsplice_mix(10);    f += eq_i("$@ and $ mixed", d, 113);
+    return f;
+}
+
+// ============================================================================
+// gensym + parse_expr
+// ============================================================================
+function gensym_uniq() -> Syntax {
+    Syntax a = gensym("acc"); Syntax b = gensym("acc");
+    return quote { int $a = 7; int $b = 5; $a * $b };
+}
+function gensym_pair() -> Syntax {
+    Syntax x = gensym("t"); Syntax y = gensym("t");
+    return quote { int $x = 11; int $y = 23; $x + $y };
+}
+function parse_eval(char* s) -> Syntax { return parse_expr(s); }
+
+function t_gensym_parse() -> int {
+    int f = 0;
+    int acc = 99;
+    int r = #graft gensym_uniq();            f += eq_i("gensym name-splice no collide", r + acc, 134);
+    int p = #graft gensym_pair();            f += eq_i("gensym distinct names", p, 34);
+    int g = #graft parse_eval("3 + 4 * 2"); f += eq_i("parse_expr re-enters parser", g, 11);
+    return f;
+}
+
+// ============================================================================
+// #literal handlers return Syntax through the kernel substrate
+// ============================================================================
+function lit_build(int n) -> Syntax { return quote { $n * 2 }; }
+#literal lit_answer // lambda (char* b, char* s) -> Syntax {
+    return quote { 42 };
+}
+#literal lit_twice // lambda (char* b, char* s) -> Syntax {
+    return lit_build(21);
+}
+
+function t_literal_handlers() -> int {
+    int f = 0;
+    int a = lit_answer/whatever/;   f += eq_i("#literal returns Syntax", a, 42);
+    int b = lit_twice/whatever/;    f += eq_i("#literal $-splice lift", b, 42);
+    return f;
+}
+
+// ============================================================================
+// Type reflection + SoA/SoB proof-of-life (top-level #graft / using)
+// ============================================================================
+struct ReflParticle { float x; float y; float z; }
+struct ReflPoint { int x; int y; }
+
+function refl_count() -> Syntax {
+    Syntax t = parse_type("ReflParticle");
+    size_t n = _type_field_count(t);
+    string nt = `{n}`;
+    return parse_expr(data(&nt));
+}
+function refl_names() -> Syntax {
+    Syntax t = parse_type("ReflPoint");
+    size_t n = _type_field_count(t);
+    string joined = "";
+    for (size_t i = 0; i < n; ++i) {
+        if (i > 0) { append(&joined, ","); }
+        append(&joined, _type_field_name(t, i));
+    }
+    size_t L = len(joined);
+    string lt = `{L}`;
+    return parse_expr(data(&lt));
+}
+
+// SoA via string assembly + parse_stmt, grafted at top level with a helper fn.
+struct SoaP { int x; int y; int z; }
+function refl_soa(Syntax t) -> Syntax {
+    string name = _type_name(t);
+    size_t n = _type_field_count(t);
+    string src = "{ struct ";
+    append(&src, name); append(&src, "Soa { ");
+    for (size_t i = 0; i < n; ++i) {
+        Syntax ft = _type_field_type(t, i);
+        append(&src, "Array<"); append(&src, _type_name(ft)); append(&src, "> ");
+        append(&src, _type_field_name(t, i)); append(&src, "; ");
+    }
+    append(&src, "} function exercise_soa() -> int { ");
+    append(&src, name); append(&src, "Soa s; ");
+    for (size_t i = 0; i < n; ++i) {
+        append(&src, "push(&s."); append(&src, _type_field_name(t, i)); append(&src, ", 10); ");
+    }
+    append(&src, "return ");
+    for (size_t i = 0; i < n; ++i) {
+        if (i > 0) { append(&src, " + "); }
+        append(&src, "s."); append(&src, _type_field_name(t, i)); append(&src, "[0]");
+    }
+    append(&src, "; } }");
+    return parse_stmt(data(&src));
+}
+#graft refl_soa(parse_type("SoaP"));
+
+// using = #graft SoA (quote+splice substrate)
+struct SoaQ { int x; int y; int z; }
+function refl_soa_quote(Syntax t) -> Syntax {
+    Syntax[] fields;
+    size_t n = _type_field_count(t);
+    for (size_t i = 0; i < n; ++i) {
+        Syntax elem = _type_field_type(t, i);
+        Syntax fname = parse_expr(_type_field_name(t, i));
+        push(&fields, quote { Array<$elem> $fname; });
+    }
+    return quote { struct __soaq_inner { $@fields } };
+}
+using struct SoaQType = #graft refl_soa_quote(parse_type("SoaQ"));
+
+function t_reflection() -> int {
+    int f = 0;
+    int cf = #graft refl_count();   f += eq_i("type field count", cf, 3);
+    int cn = #graft refl_names();   f += eq_i("type field names len", cn, 3);
+    f += eq_i("SoA proof-of-life", exercise_soa(), 30);
+    SoaQType s; push(&s.x, 10); push(&s.y, 20); push(&s.z, 30);
+    f += eq_i("SoA quote+splice via using-graft", s.x[0] + s.y[0] + s.z[0], 60);
+    return f;
+}
+
+// ============================================================================
+// Name-position splice: function-decl name, field name, param name
+// ============================================================================
+function name_doubler() -> Syntax { Syntax nm = parse_expr("twice_spliced"); return quote { function $nm(int x) -> int { return x * 2; } }; }
+#graft name_doubler();
+function name_bag(Syntax n) -> Syntax { return quote { struct NameBag { int $n; } }; }
+#graft name_bag(parse_expr("count"));
+function name_helper(Syntax pname) -> Syntax { return quote { function plus_one_spliced(int $pname) -> int { return $pname + 1; } }; }
+#graft name_helper(parse_expr("x"));
+
+function t_name_splice() -> int {
+    int f = 0;
+    f += eq_i("function-decl name splice", twice_spliced(21), 42);
+    NameBag b; b.count = 7;   f += eq_i("field-name splice", b.count, 7);
+    f += eq_i("param-name splice", plus_one_spliced(41), 42);
+    return f;
+}
+
+// ============================================================================
+// Text splices take the top level's forms: `export` and an #on_entry hook
+// ============================================================================
+// An expansion lands at a module's top level, so its text may declare what the top level
+// may. The hook must still be one after the macro machinery clones it.
+int g_spliced_entry = 0;
+function top_level_text() -> Syntax {
+    char*[] decls = ["export function spliced_exported() -> int { return 41; }",
+                     "#on_entry function spliced_entry_hook() -> void { g_spliced_entry = 7; }"];
+    return quote { #@decls; };
+}
+#graft top_level_text();
+
+function t_top_level_text() -> int {
+    int f = 0;
+    f += eq_i("export from a text splice", spliced_exported(), 41);
+    f += eq_i("#on_entry from a text splice runs at init", g_spliced_entry, 7);
+    return f;
+}
+
+// ============================================================================
+// TYPE_APPLY + struct-body/name/field-type splices
+// ============================================================================
+function apply_both() -> Syntax {
+    Syntax k = parse_type("int"); Syntax v = parse_type("int");
+    return quote {
+        struct ApplyWrap { umap<$k, $v> m; }
+        function exercise_apply() -> int { ApplyWrap w; set(&w.m, 7, 42); return get(w.m, 7); }
+    };
+}
+#graft apply_both();
+function apply_mixed() -> Syntax {
+    Syntax v = parse_type("int");
+    return quote {
+        struct ApplyMix { umap<int, $v> m; }
+        function exercise_apply_mix() -> int { ApplyMix w; set(&w.m, 3, 30); return get(w.m, 3); }
+    };
+}
+#graft apply_mixed();
+function body_fields() -> Syntax {
+    Syntax[] fs; push(&fs, parse_stmt("int a;")); push(&fs, parse_stmt("int b;")); push(&fs, parse_stmt("int c;"));
+    return quote { struct BodyGen { $@fs } };
+}
+using struct BodyTriple = #graft body_fields();
+function struct_name() -> Syntax { Syntax n = parse_expr("NamedInner"); return quote { struct $n { int payload; } }; }
+using struct NamedWrapped = #graft struct_name();
+function boxed_type() -> Syntax { Syntax t = parse_type("int"); return quote { struct TypedInner { $t value; } }; }
+using struct TypedBoxed = #graft boxed_type();
+
+// `using enum X = #graft ...` -- the enum counterpart of the three struct
+// aliases above. The kind keyword is REQUIRED on the graft form: the parser
+// registers the placeholder (so later code can name X) long before the handler
+// runs, so nothing but the source can say which kind to register.
+//
+// TWO of them on purpose: with astHash blind to ENUM_DECL every `quote { enum
+// ... }` body hashes to the NodeKind alone, they collide in TemplateStore, and
+// the second alias silently receives the first's variants ("Unknown variant" at
+// the use site). One enum cannot catch that.
+function ge_pay() -> Syntax { return quote { enum GEPayInner { P1(int), P2(int) } }; }
+using enum GEPay = #graft ge_pay();
+
+function ge_bare() -> Syntax { return quote { enum GEBareInner : u16 { Q1, Q2, Q3 } }; }
+using enum GEBare = #graft ge_bare();
+
+function t_type_apply_splices() -> int {
+    int f = 0;
+    f += eq_i("multi-arg generic both spliced", exercise_apply(), 42);
+    f += eq_i("mixed concrete + spliced", exercise_apply_mix(), 30);
+    BodyTriple t; t.a = 10; t.b = 20; t.c = 30;  f += eq_i("$@fields at struct body", t.a + t.b + t.c, 60);
+    NamedWrapped w; w.payload = 99;                f += eq_i("struct $name splice", w.payload, 99);
+    TypedBoxed bx; bx.value = 42;                  f += eq_i("$T field-type splice", bx.value, 42);
+
+    // `using enum X = #graft ...`: variants, payloads, and a handler-chosen
+    // tag type all have to survive into the placeholder.
+    GEPay p = GEPay::P2(7);
+    f += eq_i("using enum graft: tag", p.tag == GEPay::P2 ? 1 : 0, 1);
+    f += eq_i("using enum graft: payload", p.P2, 7);
+
+    // The SECOND generated enum. Distinct variants prove it did not inherit
+    // the first template; the u16 tag proves the handler's `: u16` reached
+    // finalizeEnum rather than the parser's default.
+    GEBare q = GEBare::Q3();
+    f += eq_i("using enum graft: second enum keeps own variants",
+              q.tag == GEBare::Q3 ? 1 : 0, 1);
+    f += eq_i("using enum graft: handler-chosen tag width", int(sizeof<GEBare>()), 2);
+    return f;
+}
+
+// ============================================================================
+// Decorators -- @handler on decls; $inner splices the decoratee back
+// ============================================================================
+function dec_bonus(Syntax inner) -> Syntax {
+    return quote { $inner; function dec_bonus_fn() -> int { return 42; } };
+}
+@dec_bonus
+struct DecCarrier { int x; }
+
+function dec_multiplied(Syntax decl, int factor) -> Syntax {
+    string text = `function dec_get_factor() -> int {{ return {factor * 10}; }}`;
+    return parse_stmt(data(&text));
+}
+@dec_multiplied(7)
+struct DecMarker { int dummy; }
+
+function dec_outer(Syntax inner) -> Syntax { return quote { $inner; function dec_outer_fn() -> int { return 200; } }; }
+function dec_inner(Syntax inner) -> Syntax { return quote { $inner; function dec_inner_fn() -> int { return 30; } }; }
+@dec_outer @dec_inner
+struct DecHolder { int v; }
+
+function t_decorator() -> int {
+    int f = 0;
+    DecCarrier c; c.x = 5;   f += eq_i("decorator bare + $inner decoratee", c.x + dec_bonus_fn(), 47);
+    f += eq_i("decorator @handler(args)", dec_get_factor(), 70);
+    DecHolder h; h.v = 7;    f += eq_i("chained decorators each splice decoratee", h.v + dec_inner_fn() + dec_outer_fn(), 237);
+    return f;
+}
+
+// ============================================================================
+// derive / memoize / _decl_body -- reflection-driven decorators
+// ============================================================================
+function de_eq(Syntax decl) -> Syntax {
+    string name = _decl_name(decl);
+    string fa = _decl_field_name(decl, 0);
+    string fb = _decl_field_name(decl, 1);
+    string code = `function de_eq_helper({name} a, {name} b) -> bool {{ return a.{fa} == b.{fa} && a.{fb} == b.{fb}; }}`;
+    Syntax fn = parse_stmt(data(&code));
+    return quote { $decl; $fn; };
+}
+@de_eq
+struct DePoint { int x; int y; }
+
+function de_display(Syntax decl) -> Syntax {
+    string name = _decl_name(decl);
+    size_t n = _decl_variant_count(decl);
+    string body = `function de_show({name} e) -> int {{ switch (e.tag) {{ `;
+    for (size_t i = 0; i < n; ++i) {
+        string vname = _decl_variant_name(decl, i);
+        append(&body, `case {name}::{vname}: return {i}; `);
+    }
+    append(&body, `}} return -1; }}`);
+    Syntax fn = parse_stmt(data(&body));
+    return quote { $decl; $fn; };
+}
+@de_display
+enum DeColor { Red, Green, Blue }
+
+function de_eq_generic(Syntax decl) -> Syntax {
+    string sname = decl.name();
+    string tname = decl.type_param_name(0);
+    string fa = decl.field_name(0);
+    string fb = decl.field_name(1);
+    string code = `function<{tname}> de_geq({sname}<{tname}> a, {sname}<{tname}> b) -> bool {{ return a.{fa} == b.{fa} && a.{fb} == b.{fb}; }}`;
+    Syntax fn = parse_stmt(data(&code));
+    return quote { $decl; $fn; };
+}
+@de_eq_generic
+struct<T> DeDup { T a; T b; }
+
+function de_inspect(Syntax decl) -> Syntax {
+    if (!decl.is_struct()) { return compile_error("de_inspect: expected a struct"); }
+    if (!decl.is_generic()) { return compile_error("de_inspect: expected a generic struct"); }
+    string nm = decl.name();
+    string tparam = decl.type_param_name(0);
+    string[] fields = decl.field_names();
+    int fc = int(len(fields));
+    int tag = int(len(tparam));
+    string code = `function {nm}_meta() -> int {{ return {fc} * 10 + {tag}; }}`;
+    Syntax fn = parse_stmt(data(&code));
+    return quote { $decl; $fn; };
+}
+@de_inspect
+struct<T> DeHolder { T a; T b; T c; }
+
+function de_probe(Syntax fn) -> Syntax {
+    Syntax b = fn.body();
+    int k = kind(b);
+    string code = `function de_body_kind() -> int {{ return {k}; }}`;
+    Syntax sib = parse_stmt(data(&code));
+    return quote { $fn; $sib; };
+}
+@de_probe
+function de_some(int x) -> int { return x + 1; }
+
+int mz_calls = 0;
+function mz_memoize(Syntax fn) -> Syntax {
+    string orig = fn.name();
+    string impl = `_{orig}_impl`;
+    Syntax renamed = fn.rename(impl);
+    string pname = fn.param_name(0);
+    string ptype = fn.param_type(0).name();
+    string rtype = fn.return_type().name();
+    string cache_src = `umap<{ptype}, {rtype}> {orig}_cache;`;
+    Syntax cache_decl = parse_stmt(data(&cache_src));
+    string wrapper_src = `function {orig}({ptype} {pname}) -> {rtype} {{
+        if (contains({orig}_cache, {pname})) {{ return get({orig}_cache, {pname}); }}
+        {rtype} result = {impl}({pname});
+        set({orig}_cache, {pname}, result);
+        return result;
+    }}`;
+    Syntax wrapper = parse_stmt(data(&wrapper_src));
+    return quote { $renamed; $cache_decl; $wrapper; };
+}
+@mz_memoize
+function mz_expensive(int n) -> int {
+    ++mz_calls;
+    int sum = 0;
+    for (int i = 1; i <= n; ++i) { sum += i; }
+    return sum;
+}
+
+function t_derive_memoize() -> int {
+    int f = 0;
+    DePoint a; a.x = 3; a.y = 5;
+    DePoint b; b.x = 3; b.y = 5;
+    f += eq_b("derive_eq struct field compare", de_eq_helper(a, b), true);
+    DeColor r = DeColor::Red; DeColor gc = DeColor::Green; DeColor bl = DeColor::Blue;
+    f += eq_i("derive_display enum variant index", de_show(r) * 100 + de_show(gc) * 10 + de_show(bl), 12);
+    DeDup<int> d1; d1.a = 3; d1.b = 5;
+    DeDup<int> d2; d2.a = 3; d2.b = 5;
+    f += eq_b("derive_eq generic struct", de_geq(d1, d2), true);
+    DeHolder<int> hh; hh.a = 1;
+    f += eq_i("macro.phorm wrappers + generic-param reflection", DeHolder_meta(), 31);
+    f += eq_i("_decl_body exposes body to handler", de_some(40) + de_body_kind(), 64);
+    int x = mz_expensive(100);
+    int y = mz_expensive(100);   // cache hit
+    int z = mz_expensive(50);
+    f += eq_i("@memoize typed cache repeat hits", mz_calls, 2);
+    f += eq_i("@memoize wrapper delegates", x, 5050);
+    return f;
+}
+
+// ============================================================================
+// expected_type() + `.{}` struct-init library
+// ============================================================================
+struct EtTriple { int a; int b; int c; }
+#literal et_namelen // lambda (char* b, char* s) -> Syntax {
+    Syntax t = expected_type();
+    int ni = int(len(name(t)));
+    return quote { $ni };
+}
+#literal et_fields // lambda (char* b, char* s) -> Syntax {
+    Syntax t = expected_type();
+    size_t n = _type_field_count(t);
+    string src = "EtTriple{";
+    append(&src, to_string(int(n))); append(&src, ", 0, 0}");
+    return parse_expr(data(&src));
+}
+
+struct DotBox { int value; }
+function DotBox() -> DotBox { DotBox r; r.value = 42; return r; }
+struct DotTriple { int a; int b; int c; }
+function DotTriple() -> DotTriple { DotTriple r; r.a = 10; r.b = 20; r.c = 30; return r; }
+struct DotPlain { int a; int b; }   // no default ctor
+
+function t_expected_dot() -> int {
+    int f = 0;
+    int e1 = et_namelen/whatever/;   f += eq_i("expected_type assign target int", e1, 3);
+    size_t e2 = et_namelen/whatever/; f += eq_i("expected_type distinguishes size_t", int(e2), 6);
+    EtTriple et = et_fields/whatever/; f += eq_i("expected_type struct field count", et.a, 3);
+    DotBox b0 = .{};                 f += eq_i("dot empty invokes default ctor", b0.value, 42);
+    DotBox b1 = .{value: 99};        f += eq_i("dot single field override", b1.value, 99);
+    DotTriple dt = .{a: 1, c: 3};    f += eq_i("dot multi-field preserves defaults", dt.a * 100 + dt.b + dt.c, 123);
+    DotPlain dp = .{a: 3, b: 5};     f += eq_i("dot works without default ctor", dp.a * 10 + dp.b, 35);
+    return f;
+}
+
+// Floating-point `$x` fills.
+//
+// __syn_float_lit is implemented as `int64_t phorm_syn_float_lit(int64_t
+// rawBits)` and the comptime intrinsic reads its argument from a GPR, so IRGen
+// widens to double and moves the bits across with MOVQ_RX. A value left in an
+// XMM register is never read: a COMPUTED double would come out a denormal while
+// a double PARAMETER (already in a GPR) still worked. `float` and `f64` fills
+// are covered too.
+//
+// Each case is a separate function so a regression names the shape that broke.
+function m_fp_param(double d) -> Syntax { return quote { $d }; }
+function m_fp_f64(f64 d) -> Syntax { return quote { $d }; }
+function m_fp_float(float x) -> Syntax { return quote { $x }; }
+function m_fp_f32(f32 x) -> Syntax { return quote { $x }; }
+// 2^33 does not fit in 32 bits. __syn_int_lit is `int64_t phorm_syn_int_lit(
+// int64_t)`; a fill generated at `int` would truncate a large i64.
+function m_i64_big(i64 v) -> Syntax { return quote { $v }; }
+function m_fp_computed(double a, double b) -> Syntax {
+    double d = a * b;
+    return quote { $d };
+}
+
+function t_fp_fills() -> int {
+    int f = 0;
+    double a = #graft m_fp_param(3.5);
+    f += eq_f("fp fill: double param", a, 3.5, 0.0001);
+    double b = #graft m_fp_f64(4.25);
+    f += eq_f("fp fill: f64 alias", b, 4.25, 0.0001);
+    // A 32-bit float ARGUMENT to a comptime macro cannot be an immediate, so it
+    // lands in the global block, which the persistent comptime interpreter must
+    // resize for globals a later graft adds: both float cases below also test
+    // resyncGlobals.
+    double c = #graft m_fp_float(2.5f);
+    f += eq_f("fp fill: float widens", c, 2.5, 0.0001);
+    double d = #graft m_fp_f32(1.75f);
+    f += eq_f("fp fill: f32 alias widens", d, 1.75, 0.0001);
+    // A computed double is in XMM, not a GPR.
+    double e = #graft m_fp_computed(1.5, 3.0);
+    f += eq_f("fp fill: computed double", e, 4.5, 0.0001);
+    i64 g = #graft m_i64_big(8589934592);
+    f += eq_i("int fill: large i64 does not truncate", int(g / i64(1048576)), 8192);
+    return f;
+}
+
+// ============================================================================
+// Integer fill spellings -- the companion to t_fp_fills above.
+//
+// The `$x` integer arm must take every integer spelling, not only
+// t_int/t_i32/t_i64. `size_t` matters most: it is what len() returns, so a
+// macro splices container lengths with it.
+// ============================================================================
+function mi_int(int n)             -> Syntax { return quote { $n * 10 }; }
+function mi_i8(i8 n)               -> Syntax { return quote { $n * 10 }; }
+function mi_i16(i16 n)             -> Syntax { return quote { $n * 10 }; }
+function mi_char(char n)           -> Syntax { return quote { $n * 10 }; }
+function mi_short(short n)         -> Syntax { return quote { $n * 10 }; }
+function mi_long(long n)           -> Syntax { return quote { $n * 10 }; }
+function mi_longlong(longlong n)   -> Syntax { return quote { $n * 10 }; }
+function mi_u8(u8 n)               -> Syntax { return quote { $n * 10 }; }
+function mi_u16(u16 n)             -> Syntax { return quote { $n * 10 }; }
+function mi_u32(u32 n)             -> Syntax { return quote { $n * 10 }; }
+function mi_u64(u64 n)             -> Syntax { return quote { $n * 10 }; }
+function mi_sizet(size_t n)        -> Syntax { return quote { $n * 10 }; }
+function mi_uint(uint n)           -> Syntax { return quote { $n * 10 }; }
+function mi_uchar(uchar n)         -> Syntax { return quote { $n * 10 }; }
+function mi_ushort(ushort n)       -> Syntax { return quote { $n * 10 }; }
+function mi_ulong(ulong n)         -> Syntax { return quote { $n * 10 }; }
+function mi_ulonglong(ulonglong n) -> Syntax { return quote { $n * 10 }; }
+
+function t_int_fill_spellings() -> int {
+    int f = 0;
+    f += eq_i("int fill: int",       #graft mi_int(5),       50);
+    f += eq_i("int fill: i8",        #graft mi_i8(5),        50);
+    f += eq_i("int fill: i16",       #graft mi_i16(5),       50);
+    f += eq_i("int fill: char",      #graft mi_char(5),      50);
+    f += eq_i("int fill: short",     #graft mi_short(5),     50);
+    f += eq_i("int fill: long",      #graft mi_long(5),      50);
+    f += eq_i("int fill: longlong",  #graft mi_longlong(5),  50);
+    f += eq_i("int fill: u8",        #graft mi_u8(5),        50);
+    f += eq_i("int fill: u16",       #graft mi_u16(5),       50);
+    f += eq_i("int fill: u32",       #graft mi_u32(5),       50);
+    f += eq_i("int fill: u64",       #graft mi_u64(5),       50);
+    f += eq_i("int fill: size_t",    #graft mi_sizet(5),     50);
+    f += eq_i("int fill: uint",      #graft mi_uint(5),      50);
+    f += eq_i("int fill: uchar",     #graft mi_uchar(5),     50);
+    f += eq_i("int fill: ushort",    #graft mi_ushort(5),    50);
+    f += eq_i("int fill: ulong",     #graft mi_ulong(5),     50);
+    f += eq_i("int fill: ulonglong", #graft mi_ulonglong(5), 50);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_fp_fills();
+    fails += t_int_fill_spellings();
+    fails += t_graft();
+    fails += t_lift();
+    fails += t_list_splice();
+    fails += t_gensym_parse();
+    fails += t_literal_handlers();
+    fails += t_reflection();
+    fails += t_name_splice();
+    fails += t_top_level_text();
+    fails += t_type_apply_splices();
+    fails += t_decorator();
+    fails += t_derive_memoize();
+    fails += t_expected_dot();
+    return fails;
+}

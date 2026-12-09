@@ -1,0 +1,1062 @@
+// =============================================================================
+// json_ref.phorm -- TEST-ONLY: json.phorm frozen before its fast-parser rewrite.
+// json_diff_selftest checks the rewritten json against it (the same trees, writer bytes and
+// error text). Nothing else imports it; it is deleted when the rewrite is done. Do not edit
+// it: it is the specification the rewrite is held to.
+// =============================================================================
+
+import parsing;
+import string;
+import result;
+import optional;
+import umap;
+import array;
+import algorithm;
+import unicode_utf8;   // \u escapes: UTF-16 surrogate pairs
+
+// =============================================================================
+// Types
+// =============================================================================
+
+enum JsonValue;
+struct JsonMember;
+
+// An object's index, kept only past JSON_INDEX_AT members: open addressing over the members' own
+// stored hashes, each slot a member's position + 1 (0 empty), at least twice as many slots as
+// members. Built from the hashes alone: no key is copied or hashed again.
+export struct JsonIndex {
+    size_t mask;   // the slot count - 1; the count a power of two
+    u32[] slots;
+};
+
+// A JSON object: its members in the order they were first set, as JavaScript objects and
+// Python dicts keep them. `set` of a key already there
+// replaces its value in place; a new key is appended; `remove` keeps the others' order.
+// Lookup scans the members comparing their names' hashes (a string only where a hash matches),
+// or past JSON_INDEX_AT of them uses `index`, built then and kept in step. A members array and
+// one pointer: 32 bytes, so a JsonValue stays 33.
+//
+// A pointer to a member's value is good until the next `set` of a NEW key or any `remove` on
+// the object: either may move the members.
+export struct JsonObject {
+    JsonMember[] members;
+    JsonIndex* index;   // null below JSON_INDEX_AT members
+};
+
+export enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(double),
+    Str(string),
+    Arr(JsonValue[]),
+    Obj(JsonObject)
+};
+
+// One member: its name, the name's `hash` (a scan compares it first, so it compares a string
+// only where the hashes match: one string compare a lookup, as a hash table makes), its value.
+export struct JsonMember {
+    string name;
+    size_t hash;
+    JsonValue value;
+};
+
+export using<T> JsonResult = Result<string, T>;
+
+// A member of `name` (whose hash the caller has: each key is hashed once) and `v`.
+function _member(const string name, size_t h, const JsonValue v) -> JsonMember {
+    JsonMember m;
+    m.name = name;
+    m.hash = h;
+    m.value = v;
+    return m;
+}
+
+function _member(string&& name, size_t h, JsonValue&& v) -> JsonMember {
+    JsonMember m;
+    m.name = move(name);
+    m.hash = h;
+    m.value = move(v);
+    return m;
+}
+
+// =============================================================================
+// JsonObject: umap's API, in insertion order
+// =============================================================================
+
+// Past this many members an object keeps an index; at or below it, a scan of the members.
+export const size_t JSON_INDEX_AT = 16;
+
+export function JsonObject() -> JsonObject {
+    JsonObject o;
+    return o;
+}
+
+export function JsonObject(const JsonObject* src) -> JsonObject {
+    JsonObject o;
+    o.members = src.members;
+    if (src.index !=@ null) { _jo_build_index(&o); }
+    return o;
+}
+
+export function JsonObject(JsonObject&& src) -> JsonObject {
+    JsonObject o;
+    o.members = move(src.members);
+    o.index =@ src.index;
+    src.index =@ null;
+    return o;
+}
+
+destructor JsonObject { _jo_drop_index(&this); }
+
+// An index for `n` members (and room to grow), empty.
+function _ix_new(size_t n) -> JsonIndex* {
+    size_t cap = 64;
+    while (cap < 2 * n) { cap *= 2; }
+    JsonIndex* ix = alloc(sizeof<JsonIndex>());
+    ix.mask = cap - 1;
+    resize(ix.slots, cap);
+    return ix;
+}
+
+function _ix_drop(JsonIndex* ix) -> void {
+    destroy(ix);
+    free(ix);
+}
+
+// Room for one more member: the slots stay at least twice the members.
+function _ix_has_room(const JsonIndex* ix, size_t n) -> bool { return 2 * (n + 1) <= ix.mask + 1; }
+
+function _ix_insert(JsonIndex* ix, size_t h, size_t pos) -> void {
+    size_t j = h & ix.mask;
+    while (ix.slots[j] != 0) { j = (j + 1) & ix.mask; }
+    ix.slots[j] = u32(pos + 1);
+}
+
+// The `n` members from `m0` entered.
+function _ix_fill(JsonIndex* ix, const JsonMember* m0, size_t n) -> void {
+    for 0..n : i { _ix_insert(ix, (m0 +@ i).hash, i); }
+}
+
+// Where `key`, whose hash is `h`, is among the members from `m0`, or NPOS. `#inline`: a lookup
+// in a large object reaches its probe with no call between (see _jo_find_h).
+#inline function _ix_find(const JsonIndex* ix, const JsonMember* m0, const string key, size_t h) -> size_t {
+    size_t j = h & ix.mask;
+    while (ix.slots[j] != 0) {
+        const size_t p = ix.slots[j] - 1;
+        const JsonMember* m = m0 +@ p;
+        if (m.hash == h && m.name == key) { return p; }
+        j = (j + 1) & ix.mask;
+    }
+    return NPOS;
+}
+
+function _jo_drop_index(JsonObject* o) -> void {
+    if (o.index !=@ null) {
+        _ix_drop(o.index);
+        o.index =@ null;
+    }
+}
+
+function _jo_build_index(JsonObject* o) -> void {
+    _jo_drop_index(o);
+    JsonIndex* ix = _ix_new(len(o.members));
+    _ix_fill(ix, begin(o.members), len(o.members));
+    o.index =@ ix;
+}
+
+// Where `key`, whose hash is `h`, is among `o`'s members, or len(o.members) when absent.
+// `#inline`, with `_jo_find`: every lookup goes through both, and as calls they were two
+// frames more than umap's lookup (a 30-key object's lookup took 29% longer).
+#inline function _jo_find_h(const JsonObject* o, const string key, size_t h) -> size_t {
+    if (o.index !=@ null) {
+        const size_t at = _ix_find(o.index, begin(o.members), key, h);
+        return at == NPOS ? len(o.members) : at;
+    }
+    for 0..len(o.members) : i {
+        if (o.members[i].hash == h && o.members[i].name == key) { return i; }
+    }
+    return len(o.members);
+}
+
+#inline function _jo_find(const JsonObject* o, const string key) -> size_t { return _jo_find_h(o, key, hash(key)); }
+
+// The member just appended (its key known new) entered in the index -- rebuilt larger when it is
+// full -- or the index built when this one takes the object past JSON_INDEX_AT.
+function _jo_appended(JsonObject* o) -> void {
+    const size_t n = len(o.members);
+    if (o.index !=@ null) {
+        if (_ix_has_room(o.index, n - 1)) {
+            _ix_insert(o.index, o.members[n - 1].hash, n - 1);
+        } else {
+            _jo_build_index(o);
+        }
+    } else if (n > JSON_INDEX_AT) {
+        _jo_build_index(o);
+    }
+}
+
+export function len(const JsonObject o) -> size_t { return len(o.members); }
+
+export function empty(const JsonObject o) -> bool { return len(o.members) == 0; }
+
+export function contains(const JsonObject o, const string key) -> bool { return _jo_find(&o, key) < len(o.members); }
+
+// The value under `key`, in place; null when absent.
+export function lookup(const JsonObject o, const string key) -> const JsonValue* {
+    const size_t at = _jo_find(&o, key);
+    if (at == len(o.members)) { return null; }
+    return &o.members[at].value;
+}
+
+export function lookup(JsonObject o, const string key) -> JsonValue* {
+    const size_t at = _jo_find(&o, key);
+    if (at == len(o.members)) { return null; }
+    return &o.members[at].value;
+}
+
+export function try_get(const JsonObject o, const string key, JsonValue* out) -> bool {
+    const size_t at = _jo_find(&o, key);
+    if (at == len(o.members)) { return false; }
+    *out = o.members[at].value;
+    return true;
+}
+
+// The value under `key`, a null appended first when absent (umap's `get`).
+export function get(JsonObject o, const string key) -> JsonValue* {
+    const size_t h = hash(key);
+    size_t at = _jo_find_h(&o, key, h);
+    if (at == len(o.members)) {
+        push(o.members, _member(key, h, JsonValue::Null()));
+        _jo_appended(&o);
+        at = len(o.members) - 1;
+    }
+    return &o.members[at].value;
+}
+
+export operator [] (JsonObject o, const string key) -> JsonValue* { return get(o, key); }
+
+// `key` set to `v`: in place when there, appended when new. The member count.
+export function set(JsonObject o, const string key, const JsonValue v) -> size_t {
+    const size_t h = hash(key);
+    const size_t at = _jo_find_h(&o, key, h);
+    if (at < len(o.members)) {
+        o.members[at].value = v;
+        return len(o.members);
+    }
+    push(o.members, _member(key, h, v));
+    _jo_appended(&o);
+    return len(o.members);
+}
+
+// `key` and `v` handed over (`set(o, move(k), move(v))`): moved in, nothing copied.
+export function set(JsonObject o, string&& key, JsonValue&& v) -> size_t {
+    const size_t h = hash(key);
+    const size_t at = _jo_find_h(&o, key, h);
+    if (at < len(o.members)) {
+        o.members[at].value = move(v);
+        return len(o.members);
+    }
+    push(o.members, _member(move(key), h, move(v)));
+    _jo_appended(&o);
+    return len(o.members);
+}
+
+// `key` removed, the other members keeping their order; false when absent.
+export function remove(JsonObject o, const string key) -> bool {
+    const size_t at = _jo_find(&o, key);
+    if (at == len(o.members)) { return false; }
+    JsonMember gone = erase(o.members, at);
+    if (o.index !=@ null) {
+        if (len(o.members) > JSON_INDEX_AT / 2) {
+            _jo_build_index(&o);
+        } else {
+            _jo_drop_index(&o);
+        }
+    }
+    return true;
+}
+
+export function clear(JsonObject o) -> void {
+    clear(o.members);
+    _jo_drop_index(&o);
+}
+
+// The keys, in insertion order.
+export function keys(const JsonObject o) -> string[] {
+    string[] out;
+    reserve(out, len(o.members));
+    for o.members : m { out.push(m.name); }
+    return out;
+}
+
+// `for o : k, v`, in insertion order, through umap's protocol: `key` the member's key, `value`
+// a pointer to its value (a `const` one from a const object).
+export struct JsonObjectIter {
+    JsonMember* cur;
+};
+
+export struct JsonObjectConstIter {
+    const JsonMember* cur;
+};
+
+export function begin(JsonObject o) -> JsonObjectIter { return JsonObjectIter{begin(o.members)}; }
+export function end(JsonObject o) -> JsonObjectIter { return JsonObjectIter{end(o.members)}; }
+export function advance(JsonObjectIter* it) -> void { it.cur =@ it.cur +@ 1; }
+export function key(const JsonObjectIter* it) -> string { return it.cur.name; }
+export function value(const JsonObjectIter* it) -> JsonValue* { return &it.cur.value; }
+export operator == (const JsonObjectIter* a, const JsonObjectIter* b) -> bool { return a.cur ==@ b.cur; }
+export operator != (const JsonObjectIter* a, const JsonObjectIter* b) -> bool { return a.cur !=@ b.cur; }
+
+export function begin(const JsonObject o) -> JsonObjectConstIter { return JsonObjectConstIter{begin(o.members)}; }
+export function end(const JsonObject o) -> JsonObjectConstIter { return JsonObjectConstIter{end(o.members)}; }
+export function advance(JsonObjectConstIter* it) -> void { it.cur =@ it.cur +@ 1; }
+export function key(const JsonObjectConstIter* it) -> string { return it.cur.name; }
+export function value(const JsonObjectConstIter* it) -> const JsonValue* { return &it.cur.value; }
+export operator == (const JsonObjectConstIter* a, const JsonObjectConstIter* b) -> bool { return a.cur ==@ b.cur; }
+export operator != (const JsonObjectConstIter* a, const JsonObjectConstIter* b) -> bool { return a.cur !=@ b.cur; }
+
+// =============================================================================
+// Internal: Parser
+// =============================================================================
+
+// THE SCANNER HAS TO WORK AT COMPILE TIME, not only at runtime.
+//
+// `_parse_string`'s fast path below is `parsing._raw_find_quote_or_escape`, whose SIMD
+// class tables are `const` buffers OWNED BY `parsing` -- so reading them from here is a
+// CROSS-MODULE COMPTIME read. A `const` buffer whose elements are `u8(...)` CASTS that is
+// not statically baked into `initialData` gets its value from `__phorm_init` at runtime and
+// reads as ZERO anywhere `__phorm_init` has not run, and a comptime consumer never runs it.
+//
+// Runtime stays correct, so nothing at runtime shows it: in a `#run` (`ui_pack` bakes its
+// default style pack in one) the scan matches nothing, json's slow path swallows the whole
+// document, and the result is one "unterminated string". Asserted HERE, in the module that
+// depends on the scan, because a build failure on this line names the cause where a
+// downstream panic names only a symptom.
+//
+// A `#assert` is a hard build error, so every consumer gets this guarantee without running
+// a self-test -- the same reason `gl_kit` asserts its VK table round-trips.
+function _scan_finds_a_quote_at_comptime() -> bool {
+    string probe = "ab\"cd";   // the closing quote sits at index 2
+    return _raw_find_quote_or_escape(data(probe), len(probe)) == 2;
+}
+#assert(_scan_finds_a_quote_at_comptime(),
+        "json: parsing's quote/escape tables read as ZERO at compile time -- an imported const buffer is not statically baked (see tryStaticInit's BUFFER_LITERAL case in irgen.cpp)");
+
+// The single-letter escapes (RFC 8259 section 7) as (letter, byte) pairs; `\u` is decoded apart.
+const char<16> _JSON_ESCAPES = ['"', '"', '\\', '\\', '/', '/', 'b', 8, 'f', 12, 'n', '\n', 'r', '\r', 't', '\t'];
+
+function _parse_string(ParseState* ps) -> JsonResult<string> {
+    // Skip opening quote (caller already verified it)
+    advance(ps);
+
+    // Fast path: scan for closing quote or backslash using raw function
+    const char* start = ps.input.ptr +@ ps.pos;
+    size_t rem = remaining(ps);
+    size_t n = _raw_find_quote_or_escape(start, rem);
+
+    if (n < rem && *(start +@ n) == '"') {
+        // No escapes — zero-copy extract, then advance past content + closing quote
+        string result = to_string(subview(ps.input, ps.pos, n));
+        advance_by(ps, n);
+        advance(ps);  // skip closing "
+        return JsonResult<string>::ok(result);
+    }
+
+    // Slow path: has escapes or unterminated string
+    string result = "";
+    // Append the chunk before the first escape
+    if (n > 0) {
+        append(&result, subview(ps.input, ps.pos, n));
+        advance_by(ps, n);
+    }
+
+    while (!at_end(ps)) {
+        char c = advance(ps);
+        if (c == '"') {
+            return JsonResult<string>::ok(result);
+        }
+        // RFC 8259: control characters (U+0000 through U+001F) must be escaped
+        if (u8(c) < 32) {
+            return JsonResult<string>::error(
+                parse_error(ps, "unescaped control character in string"));
+        }
+        if (c == '\\') {
+            if (at_end(ps)) {
+                return JsonResult<string>::error(
+                    parse_error(ps, "unterminated escape sequence"));
+            }
+            char esc = advance(ps);
+            char byte;
+            if (escape_byte(begin(_JSON_ESCAPES), len(_JSON_ESCAPES), esc, &byte)) { push_back(&result, byte); }
+            else if (esc == 'u') {
+                // \uXXXX — decode 4 hex digits
+                int cp = 0;
+                int di = 0;
+                while (di < 4) {
+                    if (at_end(ps)) {
+                        return JsonResult<string>::error(
+                            parse_error(ps, "unterminated \\u escape"));
+                    }
+                    int hv = hex_val(peek(ps));
+                    if (hv < 0) {
+                        return JsonResult<string>::error(
+                            parse_error(ps, "invalid hex digit in \\u escape"));
+                    }
+                    cp = cp * 16 + hv;
+                    advance(ps);
+                    ++di;
+                }
+                // \u escapes are UTF-16 code units: a high surrogate pairs with a
+                // following \uXXXX low one. unicode_utf8 joins the pair; an unpaired
+                // surrogate becomes U+FFFD (the output is well-formed UTF-8), and a
+                // second escape that is not a low surrogate is its own character.
+                u16<2> units;
+                units[0] = u16(cp);
+                size_t nunits = 1;
+                if (cp >= 0xD800 && cp <= 0xDBFF && peek(ps) == '\\' && peek_at(ps, 1) == 'u') {
+                    advance(ps); advance(ps); // skip \u
+                    int lo = 0;
+                    di = 0;
+                    while (di < 4) {
+                        if (at_end(ps)) {
+                            return JsonResult<string>::error(
+                                parse_error(ps, "unterminated surrogate pair"));
+                        }
+                        int hv2 = hex_val(peek(ps));
+                        if (hv2 < 0) {
+                            return JsonResult<string>::error(
+                                parse_error(ps, "invalid hex in surrogate pair"));
+                        }
+                        lo = lo * 16 + hv2;
+                        advance(ps);
+                        ++di;
+                    }
+                    units[1] = u16(lo);
+                    nunits = 2;
+                }
+                size_t k = 0;
+                while (k < nunits) {
+                    DecodedChar c = utf16_decode(&units[0], nunits, k);
+                    append_codepoint(&result, c.cp);
+                    k += c.len;
+                }
+            } else {
+                return JsonResult<string>::error(
+                    parse_error(ps, `invalid escape character '{esc}'`));
+            }
+            // After processing escape, scan ahead for next quote/backslash
+            size_t more = _raw_find_quote_or_escape(
+                ps.input.ptr +@ ps.pos, remaining(ps));
+            if (more > 0) {
+                append(&result, subview(ps.input, ps.pos, more));
+                advance_by(ps, more);
+            }
+        } else {
+            // Regular character (shouldn't reach here in well-formed JSON
+            // because we scan ahead, but handle gracefully)
+            push_back(&result, c);
+        }
+    }
+    return JsonResult<string>::error(parse_error(ps, "unterminated string"));
+}
+
+// One JSON number at `ps`: an `Int` when it is a whole number that fits in an i64, else a
+// `Float` read correctly rounded from its text. Exported so another JSON reader (simdjson)
+// parses numbers the same way.
+export function json_parse_number(ParseState* ps) -> JsonResult<JsonValue> {
+    size_t start = ps.pos;
+    bool negative = false;
+    if (peek(ps) == '-') {
+        negative = true;
+        advance(ps);
+    }
+
+    if (at_end(ps) || !is_digit(peek(ps))) {
+        return JsonResult<JsonValue>::error(parse_error(ps, "expected digit"));
+    }
+
+    // Leading zero check: 0 must not be followed by another digit
+    char first = peek(ps);
+    if (first == '0' && !at_end(ps)) {
+        char next = peek_at(ps, 1);
+        if (next >= '0' && next <= '9') {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "leading zeros not allowed"));
+        }
+    }
+
+    // Integer part, accumulated with its sign so that -2^63 fits. Past the i64 range int_val
+    // has wrapped, so the value is read as a double from the text, never rebuilt from
+    // int_val.
+    i64 int_val = 0;
+    bool overflow = false;
+    while (!at_end(ps) && is_digit(peek(ps))) {
+        int d = int(peek(ps)) - int('0');
+        if (negative) {
+            if (int_val < -922337203685477580 || (int_val == -922337203685477580 && d > 8)) {
+                overflow = true;
+            }
+            int_val = int_val * 10 - d;
+        } else {
+            if (int_val > 922337203685477580 || (int_val == 922337203685477580 && d > 7)) {
+                overflow = true;
+            }
+            int_val = int_val * 10 + d;
+        }
+        advance(ps);
+    }
+
+    // Check for fractional or exponent part → parse as double
+    bool is_float_val = false;
+    if (!at_end(ps) && (peek(ps) == '.' || peek(ps) == 'e' || peek(ps) == 'E')) {
+        is_float_val = true;
+    }
+
+    if (!is_float_val && !overflow) {
+        return JsonResult<JsonValue>::ok(JsonValue::Int(int_val));
+    }
+
+    // A fraction and an exponent are checked against the grammar here, and the whole
+    // number's text is then read correctly rounded (strtod): summing digit by digit would
+    // read "0.3" as 0.30000000000000004 and "1e300" a few ulps off.
+    if (!at_end(ps) && peek(ps) == '.') {
+        advance(ps);  // skip '.'
+        if (at_end(ps) || !is_digit(peek(ps))) {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "expected digit after decimal point"));
+        }
+        _skip_digits(ps);
+    }
+
+    if (!at_end(ps) && (peek(ps) == 'e' || peek(ps) == 'E')) {
+        advance(ps);  // skip e/E
+        if (!at_end(ps) && (peek(ps) == '-' || peek(ps) == '+')) { advance(ps); }
+        if (at_end(ps) || !is_digit(peek(ps))) {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "expected digit in exponent"));
+        }
+        _skip_digits(ps);
+    }
+
+    double dval = 0.0;
+    if (!parse_double(to_string(subview(ps.input, start, ps.pos - start)), &dval)) {
+        return JsonResult<JsonValue>::error(parse_error(ps, "malformed number"));
+    }
+    return JsonResult<JsonValue>::ok(JsonValue::Float(dval));
+}
+
+function _skip_digits(ParseState* ps) -> void {
+    while (!at_end(ps) && is_digit(peek(ps))) { advance(ps); }
+}
+
+// What one parse works in. An array's elements are parsed onto the top of `values`, an object's
+// members onto the top of `members` (a nested one's above its parent's, taken off before the
+// parent goes on, so a parent's run stays contiguous), then taken off at their exact size: one
+// allocation per array or object, where pushing into it reallocated it at every doubling. Each
+// value is moved, never copied: a copy at every level copies a value once per level above it
+// (37,500 allocations for a 22 KB document whose tree holds 1,236).
+struct JsonScratch {
+    JsonValue[] values;
+    JsonMember[] members;
+    bool refuse_duplicate_keys;
+};
+
+function _parse_array(ParseState* ps, JsonScratch* sc) -> JsonResult<JsonValue> {
+    advance(ps);  // skip '['
+    skip_ws(ps);
+
+    if (!at_end(ps) && peek(ps) == ']') {
+        advance(ps);
+        JsonValue[] none;
+        return JsonResult<JsonValue>::ok(JsonValue::Arr(none));
+    }
+
+    const size_t base = len(sc.values);
+    while (true) {
+        JsonValue val = _parse_value(ps, sc)!;
+        push(sc.values, move(val));
+
+        skip_ws(ps);
+        if (at_end(ps)) {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "unterminated array"));
+        }
+        char c = peek(ps);
+        if (c == ']') {
+            advance(ps);
+            return JsonResult<JsonValue>::ok(JsonValue::Arr(split_off(sc.values, base)));
+        }
+        if (c != ',') {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, `expected ',' or ']' in array, got '{c}'`));
+        }
+        advance(ps);  // skip ','
+        skip_ws(ps);
+    }
+    // unreachable
+    return JsonResult<JsonValue>::error(parse_error(ps, "unterminated array"));
+}
+
+// An object being parsed: its members are a run on `sc.members` from `base`, and `obj` -- the
+// object it will be -- holds the run's index once the run passes JSON_INDEX_AT members
+// (positions relative to `base`, which are the object's once the run is taken off). A parse that
+// fails first drops the index with `obj`.
+
+// Where `key`, whose hash is `h`, is in the run, or NPOS (a position in `sc.members`).
+function _run_find(const JsonScratch* sc, size_t base, JsonObject* obj, const string key, size_t h) -> size_t {
+    const size_t n = len(sc.members) - base;
+    const JsonMember* m0 = begin(sc.members) +@ base;
+    if (n > JSON_INDEX_AT) {
+        if (obj.index ==@ null) {
+            obj.index =@ _ix_new(n);
+            _ix_fill(obj.index, m0, n);
+        }
+        const size_t at = _ix_find(obj.index, m0, key, h);
+        return at == NPOS ? NPOS : base + at;
+    }
+    for 0..n : i {
+        const JsonMember* m = m0 +@ i;
+        if (m.hash == h && m.name == key) { return base + i; }
+    }
+    return NPOS;
+}
+
+// The member just pushed onto the run entered in its index, rebuilt larger when it is full.
+function _run_appended(const JsonScratch* sc, size_t base, JsonObject* obj) -> void {
+    if (obj.index ==@ null) { return; }
+    const size_t n = len(sc.members) - base;
+    const JsonMember* m0 = begin(sc.members) +@ base;
+    if (_ix_has_room(obj.index, n - 1)) {
+        _ix_insert(obj.index, (m0 +@ (n - 1)).hash, n - 1);
+    } else {
+        _ix_drop(obj.index);
+        obj.index =@ _ix_new(n);
+        _ix_fill(obj.index, m0, n);
+    }
+}
+
+function _parse_object(ParseState* ps, JsonScratch* sc) -> JsonResult<JsonValue> {
+    advance(ps);  // skip '{'
+    skip_ws(ps);
+
+    if (!at_end(ps) && peek(ps) == '}') {
+        advance(ps);
+        return JsonResult<JsonValue>::ok(JsonValue::Obj(JsonObject()));
+    }
+
+    const size_t base = len(sc.members);
+    JsonObject obj;
+    while (true) {
+        // Key must be a string
+        if (at_end(ps) || peek(ps) != '"') {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "expected string key in object"));
+        }
+        string key = _parse_string(ps)!;
+
+        skip_ws(ps);
+        if (at_end(ps) || peek(ps) != ':') {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "expected ':' after object key"));
+        }
+        advance(ps);  // skip ':'
+        skip_ws(ps);
+
+        JsonValue val = _parse_value(ps, sc)!;
+        // A key given twice: the later value replaces the earlier in place (JSON.parse's rule;
+        // JSONTestSuite accepts it), or the parse is refused when asked to.
+        const size_t h = hash(key);
+        const size_t dup = _run_find(sc, base, &obj, key, h);
+        if (dup != NPOS) {
+            if (sc.refuse_duplicate_keys) {
+                return JsonResult<JsonValue>::error(parse_error(ps, `the key "{key}" is given twice`));
+            }
+            sc.members[dup].value = move(val);
+        } else {
+            push(sc.members, _member(move(key), h, move(val)));
+            _run_appended(sc, base, &obj);
+        }
+
+        skip_ws(ps);
+        if (at_end(ps)) {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "unterminated object"));
+        }
+        char c = peek(ps);
+        if (c == '}') {
+            advance(ps);
+            obj.members = split_off(sc.members, base);
+            if (obj.index ==@ null && len(obj.members) > JSON_INDEX_AT) { _jo_build_index(&obj); }
+            return JsonResult<JsonValue>::ok(JsonValue::Obj(move(obj)));
+        }
+        if (c != ',') {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, `expected ',' or '}' in object, got '{c}'`));
+        }
+        advance(ps);  // skip ','
+        skip_ws(ps);
+    }
+    // unreachable
+    return JsonResult<JsonValue>::error(parse_error(ps, "unterminated object"));
+}
+
+function _parse_value(ParseState* ps, JsonScratch* sc) -> JsonResult<JsonValue> {
+    skip_ws(ps);
+
+    if (at_end(ps)) {
+        return JsonResult<JsonValue>::error(
+            parse_error(ps, "unexpected end of input"));
+    }
+
+    char c = peek(ps);
+
+    // Dispatch on first character
+    if (c == '"') {
+        string s = _parse_string(ps)!;
+        return JsonResult<JsonValue>::ok(JsonValue::Str(move(s)));
+    }
+    if (c == '{') {
+        return _parse_object(ps, sc);
+    }
+    if (c == '[') {
+        return _parse_array(ps, sc);
+    }
+    if (c == 't') {
+        if (!scan_exact(ps, "true")) {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "expected 'true'"));
+        }
+        return JsonResult<JsonValue>::ok(JsonValue::Bool(true));
+    }
+    if (c == 'f') {
+        if (!scan_exact(ps, "false")) {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "expected 'false'"));
+        }
+        return JsonResult<JsonValue>::ok(JsonValue::Bool(false));
+    }
+    if (c == 'n') {
+        if (!scan_exact(ps, "null")) {
+            return JsonResult<JsonValue>::error(
+                parse_error(ps, "expected 'null'"));
+        }
+        return JsonResult<JsonValue>::ok(JsonValue::Null());
+    }
+    if (c == '-' || is_digit(c)) {
+        return json_parse_number(ps);
+    }
+
+    return JsonResult<JsonValue>::error(
+        parse_error(ps, `unexpected character '{c}'`));
+}
+
+// =============================================================================
+// Public API: Parsing
+// =============================================================================
+
+// How a parse treats what JSON leaves to the reader.
+export struct JsonParseOptions {
+    bool refuse_duplicate_keys;   // a key given twice in one object: an error, not the later value
+};
+
+export function json_parse(const string input) -> JsonResult<JsonValue> {
+    JsonParseOptions none;
+    return json_parse(input, none);
+}
+
+export function json_parse(const string input, const JsonParseOptions opts) -> JsonResult<JsonValue> {
+    ParseState ps = input;
+    JsonScratch sc;
+    sc.refuse_duplicate_keys = opts.refuse_duplicate_keys;
+    JsonValue val = _parse_value(&ps, &sc)!;
+
+    // Check for trailing content (whitespace is ok)
+    skip_ws(&ps);
+    if (!at_end(&ps)) {
+        return JsonResult<JsonValue>::error(
+            parse_error(&ps, "unexpected content after JSON value"));
+    }
+    return JsonResult<JsonValue>::ok(move(val));
+}
+
+// =============================================================================
+// Type predicates (UFCS: v.is_null(), v.is_int(), etc.)
+// =============================================================================
+
+export function is_null(const JsonValue v) -> bool {
+    return v.tag == JsonValue::Null;
+}
+export function is_bool(const JsonValue v) -> bool {
+    return v.tag == JsonValue::Bool;
+}
+export function is_int(const JsonValue v) -> bool {
+    return v.tag == JsonValue::Int;
+}
+export function is_float(const JsonValue v) -> bool {
+    return v.tag == JsonValue::Float;
+}
+export function is_number(const JsonValue v) -> bool {
+    return v.tag == JsonValue::Int || v.tag == JsonValue::Float;
+}
+export function is_string(const JsonValue v) -> bool {
+    return v.tag == JsonValue::Str;
+}
+export function is_array(const JsonValue v) -> bool {
+    return v.tag == JsonValue::Arr;
+}
+export function is_object(const JsonValue v) -> bool {
+    return v.tag == JsonValue::Obj;
+}
+
+// =============================================================================
+// Type-safe extraction (UFCS: v.as_int(), v.as_string())
+// =============================================================================
+
+export function as_bool(const JsonValue v) -> Optional<bool> {
+    if (v.tag == JsonValue::Bool) { return Optional<bool>::value(v.Bool); }
+    return Optional<bool>::none();
+}
+export function as_int(const JsonValue v) -> Optional<i64> {
+    if (v.tag == JsonValue::Int) { return Optional<i64>::value(v.Int); }
+    return Optional<i64>::none();
+}
+export function as_float(const JsonValue v) -> Optional<double> {
+    if (v.tag == JsonValue::Float) { return Optional<double>::value(v.Float); }
+    // Allow int → double
+    if (v.tag == JsonValue::Int) { return Optional<double>::value(double(v.Int)); }
+    return Optional<double>::none();
+}
+export function as_string(const JsonValue v) -> Optional<string> {
+    if (v.tag == JsonValue::Str) { return Optional<string>::value(v.Str); }
+    return Optional<string>::none();
+}
+export function as_array(const JsonValue v) -> Optional<JsonValue[]> {
+    if (v.tag == JsonValue::Arr) { return Optional<JsonValue[]>::value(v.Arr); }
+    return Optional<JsonValue[]>::none();
+}
+
+// Convenience with defaults
+export function as_int_or(const JsonValue v, i64 d) -> i64 {
+    if (v.tag == JsonValue::Int) { return v.Int; }
+    return d;
+}
+export function as_float_or(const JsonValue v, double d) -> double {
+    if (v.tag == JsonValue::Float) { return v.Float; }
+    if (v.tag == JsonValue::Int) { return v.Int; }
+    return d;
+}
+export function as_string_or(const JsonValue v, const string d) -> string {
+    if (v.tag == JsonValue::Str) { return v.Str; }
+    return d;
+}
+export function as_bool_or(const JsonValue v, bool d) -> bool {
+    if (v.tag == JsonValue::Bool) { return v.Bool; }
+    return d;
+}
+
+// =============================================================================
+// Subscript operators (null propagation)
+// =============================================================================
+
+export operator [](const JsonValue* v, const string key) -> JsonValue {
+    if (v.tag == JsonValue::Obj) {
+        JsonValue out;
+        if (try_get(v.Obj, key, &out)) { return out; }
+    }
+    return JsonValue::Null();
+}
+
+export operator [](const JsonValue* v, int index) -> JsonValue {
+    if (v.tag == JsonValue::Arr) {
+        if (index >= 0 && index < len(v.Arr)) {
+            return v.Arr[index];
+        }
+    }
+    return JsonValue::Null();
+}
+
+// =============================================================================
+// Shorthand constructors
+// =============================================================================
+
+export function json_null() -> JsonValue { return JsonValue::Null(); }
+export function json_bool(bool b) -> JsonValue { return JsonValue::Bool(b); }
+export function json_int(i64 n) -> JsonValue { return JsonValue::Int(n); }
+export function json_float(double d) -> JsonValue { return JsonValue::Float(d); }
+export function json_str(const string s) -> JsonValue { return JsonValue::Str(s); }
+export function json_arr(const JsonValue[] arr) -> JsonValue { return JsonValue::Arr(arr); }
+
+// Buffer overload (NTTP N), mirroring Array(T<N>): lets a `[...]` literal of
+// JsonValue elements build a JSON array directly —
+// `json_arr([json_str("a"), json_str("b")])` — without first binding it to an
+// Array<JsonValue> variable. The Array<JsonValue> converting ctor lifts the
+// fixed-size stack buffer to the heap array that JsonValue::Arr owns.
+export function<size_t N> json_arr(JsonValue<N> items) -> JsonValue {
+    return JsonValue::Arr(Array<JsonValue>(items));
+}
+
+export function json_obj(const JsonObject obj) -> JsonValue { return JsonValue::Obj(obj); }
+
+// An object from a umap: its members in the umap's own (hash) order, which is the order such an
+// object came out in before objects kept theirs. Build a JsonObject for insertion order.
+export function json_obj(const umap<string, JsonValue> m) -> JsonValue {
+    JsonObject o;
+    for m : k, v { set(o, *k, *v); }
+    return JsonValue::Obj(move(o));
+}
+
+// =============================================================================
+// Utility (UFCS: v.len(), v.keys(), v.contains("key"))
+// =============================================================================
+
+export function len(const JsonValue v) -> size_t {
+    if (v.tag == JsonValue::Arr) { return len(v.Arr); }
+    if (v.tag == JsonValue::Obj) { return len(v.Obj); }
+    return 0;
+}
+
+export function keys(const JsonValue v) -> string[] {
+    if (v.tag == JsonValue::Obj) { return keys(v.Obj); }
+    string[] empty;
+    return empty;
+}
+
+export function contains(const JsonValue v, const string key) -> bool {
+    if (v.tag == JsonValue::Obj) { return contains(v.Obj, key); }
+    return false;
+}
+
+// =============================================================================
+// Serialization
+// =============================================================================
+
+function _escape_string(const string s) -> string {
+    string out = "";
+    const char* p = data(s);
+    const char* e = p +@ len(s);
+    while (p !=@ e) {
+        char c = *p;
+        if (c == '"') { append(&out, "\\\""); }
+        else if (c == '\\') { append(&out, "\\\\"); }
+        else if (c == '\n') { append(&out, "\\n"); }
+        else if (c == '\r') { append(&out, "\\r"); }
+        else if (c == '\t') { append(&out, "\\t"); }
+        else if (int(u8(c)) < 32) {
+            // Control character — \u00XX
+            append(&out, "\\u00");
+            int hi = int(u8(c)) >> 4;
+            int lo = u8(c) & 15;
+            if (hi < 10) { push_back(&out, char(int('0') + hi)); }
+            else { push_back(&out, char(int('a') + hi - 10)); }
+            if (lo < 10) { push_back(&out, char(int('0') + lo)); }
+            else { push_back(&out, char(int('a') + lo - 10)); }
+        } else {
+            push_back(&out, c);
+        }
+        ++@p;
+    }
+    return out;
+}
+
+function _stringify_value(const JsonValue v) -> string {
+    if (v.tag == JsonValue::Null) { return "null"; }
+    if (v.tag == JsonValue::Bool) {
+        if (v.Bool) { return "true"; }
+        return "false";
+    }
+    if (v.tag == JsonValue::Int) { return to_string(v.Int); }
+    if (v.tag == JsonValue::Float) { return to_string_shortest(v.Float); }
+    if (v.tag == JsonValue::Str) {
+        return `"{_escape_string(v.Str)}"`;
+    }
+    if (v.tag == JsonValue::Arr) {
+        string out = "[";
+        size_t i = 0;
+        size_t n = len(v.Arr);
+        while (i < n) {
+            if (i > 0) { append(&out, ","); }
+            append(&out, _stringify_value(v.Arr[i]));
+            ++i;
+        }
+        append(&out, "]");
+        return out;
+    }
+    if (v.tag == JsonValue::Obj) {
+        string out = "{";
+        for v.Obj.members : m, i {
+            if (i > 0) { append(&out, ","); }
+            append(&out, `"{_escape_string(m.name)}"`);
+            append(&out, ":");
+            append(&out, _stringify_value(m.value));
+        }
+        append(&out, "}");
+        return out;
+    }
+    return "null";
+}
+
+export function stringify(const JsonValue v) -> string {
+    return _stringify_value(v);
+}
+
+// The order the pretty printer writes an object's members in.
+export enum JsonKeyOrder {
+    by_key,      // sorted (the default: a file written for people comes out the same every time)
+    insertion    // as the object keeps them
+};
+
+function _pretty_value(const JsonValue v, int indent, int depth, JsonKeyOrder order) -> string {
+    if (v.tag == JsonValue::Arr) {
+        if (len(v.Arr) == 0) { return "[]"; }
+        string out = "[\n";
+        size_t i = 0;
+        size_t n = len(v.Arr);
+        int child_depth = depth + 1;
+        while (i < n) {
+            if (i > 0) { append(&out, ",\n"); }
+            // Indent
+            int sp = 0;
+            while (sp < indent * child_depth) { push_back(&out, ' '); ++sp; }
+            append(&out, _pretty_value(v.Arr[i], indent, child_depth, order));
+            ++i;
+        }
+        append(&out, "\n");
+        int sp = 0;
+        while (sp < indent * depth) { push_back(&out, ' '); ++sp; }
+        append(&out, "]");
+        return out;
+    }
+    if (v.tag == JsonValue::Obj) {
+        string[] ks = keys(v.Obj);
+        if (order == JsonKeyOrder::by_key) { sort(ks); }
+        if (len(ks) == 0) { return "{}"; }
+        string out = "{\n";
+        size_t i = 0;
+        size_t n = len(ks);
+        int child_depth = depth + 1;
+        while (i < n) {
+            if (i > 0) { append(&out, ",\n"); }
+            int sp = 0;
+            while (sp < indent * child_depth) { push_back(&out, ' '); ++sp; }
+            append(&out, `"{_escape_string(ks[i])}": `);
+            append(&out, _pretty_value(*lookup(v.Obj, ks[i]), indent, child_depth, order));
+            ++i;
+        }
+        append(&out, "\n");
+        int sp = 0;
+        while (sp < indent * depth) { push_back(&out, ' '); ++sp; }
+        append(&out, "}");
+        return out;
+    }
+    // Scalars: same as compact
+    return _stringify_value(v);
+}
+
+export function pretty(const JsonValue v, int indent) -> string {
+    return _pretty_value(v, indent, 0, JsonKeyOrder::by_key);
+}
+
+export function pretty(const JsonValue v, int indent, JsonKeyOrder order) -> string {
+    return _pretty_value(v, indent, 0, order);
+}

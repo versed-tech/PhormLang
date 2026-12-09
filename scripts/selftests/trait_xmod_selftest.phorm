@@ -1,0 +1,20 @@
+// Self-test: a trait a module puts on ANOTHER module's type survives the import.
+//
+// A .pmod's trait association records the marked type's own module. Named by name
+// alone and looked up in the MARKING module, a mark on another module's generic
+// template -- `#addTrait<T> Array<T>` in a module that is not `array` -- would apply
+// to nothing, and `hasTrait<int[]>` would answer false in every importer.
+import array;
+import string;
+import testkit;
+import xtrait_mod;
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+    fails += eq_i("the marking module loaded", xt_loaded(), 1);
+    fails += ok("a mark on another module's TEMPLATE reaches its specializations",
+                hasTrait<int[]>("XTagged"));
+    fails += ok("a mark on another module's concrete type", hasTrait<string>("XTagged"));
+    return fails;
+}

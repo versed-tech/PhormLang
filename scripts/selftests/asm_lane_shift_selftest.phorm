@@ -1,0 +1,96 @@
+// Self-test: the AVX2 cross-lane byte shift from `#asm` -- VPERM2I128 and VPALIGNR.
+//
+// A scan that loads each 32-byte chunk once reads the bytes just before it from the
+// previous chunk: VPERM2I128 t, prev, cur, 0x21 pairs prev's high half with cur's low
+// half, and VPALIGNR r, cur, t, 16 - s shifts prev's last s bytes in ahead of cur's,
+// across both 128-bit lanes. With prev = bytes 0..31 and cur = bytes 32..63 that is
+// the run of bytes continuing without a seam: r[i] = 32 - s + i.
+//
+// The sweep runs this under interp AND JIT x -O0/-O2: the JIT runs the block on the
+// CPU, the interpreter through its VPERM2I128 / VPALIGNR handlers, and both must give
+// the same bytes in every lane. Each check compares all 32 bytes at once
+// (VPCMPEQB + VPMOVMSKB: 0xFFFFFFFF when every byte matches).
+import string;
+import testkit;
+
+const i64 ALL_32 = 4294967295;
+
+// The byte mask of `r == want`, where r is VPALIGNR cur, t, imm with t =
+// VPERM2I128 prev, cur, 0x21: bit i set when byte i matches.
+function shifted_match(u8* prev, u8* cur, u8* want, int imm) -> i64 {
+    i64 m = 0;
+    if (imm == 15) {
+        #asm out(rax, m), in(rcx, prev), in(r8, cur), in(r10, want), clobber(ymm0, ymm1, ymm2, ymm3, ymm4) {
+            VMOVDQU ymm0, [rcx];
+            VMOVDQU ymm1, [r8];
+            VPERM2I128 ymm2, ymm0, ymm1, 0x21;
+            VPALIGNR ymm3, ymm1, ymm2, 15;
+            VMOVDQU ymm4, [r10];
+            VPCMPEQB ymm3, ymm3, ymm4;
+            VPMOVMSKB eax, ymm3;
+            VZEROUPPER;
+        }
+    } else if (imm == 13) {
+        #asm out(rax, m), in(rcx, prev), in(r8, cur), in(r10, want), clobber(ymm0, ymm1, ymm2, ymm3, ymm4) {
+            VMOVDQU ymm0, [rcx];
+            VMOVDQU ymm1, [r8];
+            VPERM2I128 ymm2, ymm0, ymm1, 0x21;
+            VPALIGNR ymm3, ymm1, ymm2, 13;
+            VMOVDQU ymm4, [r10];
+            VPCMPEQB ymm3, ymm3, ymm4;
+            VPMOVMSKB eax, ymm3;
+            VZEROUPPER;
+        }
+    } else if (imm == 16) {
+        #asm out(rax, m), in(rcx, prev), in(r8, cur), in(r10, want), clobber(ymm0, ymm1, ymm2, ymm3, ymm4) {
+            VMOVDQU ymm0, [rcx];
+            VMOVDQU ymm1, [r8];
+            VPERM2I128 ymm2, ymm0, ymm1, 0x21;
+            VPALIGNR ymm3, ymm1, ymm2, 16;
+            VMOVDQU ymm4, [r10];
+            VPCMPEQB ymm3, ymm3, ymm4;
+            VPMOVMSKB eax, ymm3;
+            VZEROUPPER;
+        }
+    } else {
+        panic("shifted_match: an immediate this test has no block for");
+    }
+    return m;
+}
+
+// The byte mask of `VPERM2I128 a, b, 0x83 == want`: b's high half below, zero above.
+function zeroing_match(u8* a, u8* b, u8* want) -> i64 {
+    i64 m = 0;
+    #asm out(rax, m), in(rcx, a), in(r8, b), in(r10, want), clobber(ymm0, ymm1, ymm3, ymm4) {
+        VMOVDQU ymm0, [rcx];
+        VMOVDQU ymm1, [r8];
+        VPERM2I128 ymm3, ymm0, ymm1, 0x83;
+        VMOVDQU ymm4, [r10];
+        VPCMPEQB ymm3, ymm3, ymm4;
+        VPMOVMSKB eax, ymm3;
+        VZEROUPPER;
+    }
+    return m;
+}
+
+function main() -> int {
+    int f = 0;
+    u8* bytes = alloc(64);
+    u8* want = alloc(32);
+    for 0..64 : i { bytes[i] = u8(i); }
+    u8* prev = bytes;
+    u8* cur = bytes +@ 32;
+
+    for 0..32 : i { want[i] = u8(31 + i); }
+    f += eq_i64("shift in one byte (VPALIGNR 15)", shifted_match(prev, cur, want, 15), ALL_32);
+    for 0..32 : i { want[i] = u8(29 + i); }
+    f += eq_i64("shift in three bytes (VPALIGNR 13)", shifted_match(prev, cur, want, 13), ALL_32);
+    for 0..32 : i { want[i] = u8(32 + i); }
+    f += eq_i64("a shift of 16 is the first source (VPALIGNR 16)", shifted_match(prev, cur, want, 16), ALL_32);
+    for 0..32 : i { want[i] = i < 16 ? u8(48 + i) : u8(0); }
+    f += eq_i64("VPERM2I128 0x83: the second's high half, the upper half zeroed", zeroing_match(prev, cur, want), ALL_32);
+
+    free(bytes);
+    free(want);
+    return f;
+}

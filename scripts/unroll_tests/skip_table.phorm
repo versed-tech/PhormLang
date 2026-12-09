@@ -1,0 +1,25 @@
+// Partial-unroll (runtime-bound) regression: a loop whose bound is a
+// loop-INVARIANT value materialized INSIDE the loop (the `n - 1` of
+// `while (j < n - 1)` gets recomputed in the rotated latch, so its SSA def
+// does not dominate the preheader). unrollOne hoists that bound into the
+// guard + remainder blocks, producing a non-dominating use -> the colorer's
+// interference graph misses the overlap -> two live values share a register
+// -> a garbage skip table. This is the exact shape of string.find's
+// Boyer-Moore skip-table build. `argc` gives a genuinely-runtime bound so the
+// loop takes the partial-unroll path (unrollOne), not full-unroll const-trip.
+import string;
+function main(int argc, char** argv) -> int {
+    int n = argc + 6;                         // runtime-invariant (== 7 with no args)
+    int<256> skip = noinit;
+    for 0..256 : i { skip[i] = 0; }
+    u8<8> data = noinit;
+    for 0..8 : i { data[i] = u8(int(i) * 37 + 3); }
+    int j = 0;
+    while (j < n - 1) {                        // bound n-1: invariant, sunk into the latch
+        skip[int(data[j])] = n - 1 - j;        // store indexed by a LOADED value (data[j])
+        ++j;
+    }
+    int s = 0;
+    for 0..256 : i { s = s + skip[i]; }
+    print(`r={s}`); return 0;
+}

@@ -1,0 +1,366 @@
+// float_decimal -- a decimal's value as a double, correctly rounded, without strtod in the common
+// case: Clinger's exact path, then Eisel and Lemire's algorithm (fast_float's, and simdjson's
+// compute_float_64, which this follows line for line). What neither decides -- more than 19
+// significant digits, an exponent past the power table, a result past the double range -- is
+// the caller's slow path (strtod).
+import memory;               // bit_cast
+import bits;                 // clz, mul_wide, bit_width
+import bignat;               // the digits' exact fallback
+import float_decimal_data;   // F64_POW5_128 and its range
+
+// 10^0 .. 10^22, every one exact in a double.
+const double<23> _F64_EXACT_POW10 = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+
+// A decimal number's text, `n` bytes at `p` (an optional '-', digits, an optional fraction, an
+// optional exponent; the caller has checked the grammar), as w * 10^q: false when it has more than
+// 19 significant digits, which w cannot hold. Leading zeros are not significant; an exponent past
+// any double's range is held at 100,000, which the conversion sends to the slow path.
+export function decimal_parts(const char* p, size_t n, u64* w, i64* q, bool* negative) -> bool {
+    size_t i = 0;
+    *negative = n > 0 && p[0] == '-';
+    if (*negative) { i = 1; }
+    u64 digits = 0;
+    i64 significant = 0;
+    i64 fraction = 0;
+    bool in_fraction = false;
+    while (i < n) {
+        const char ch = p[i];
+        if (ch == '.') {
+            in_fraction = true;
+        } else if (ch >= '0' && ch <= '9') {
+            if (in_fraction) { fraction += 1; }
+            if (ch != '0' || significant > 0) {
+                significant += 1;
+                if (significant <= 19) { digits = digits * 10 + u64(ch - '0'); }
+            }
+        } else {
+            break;   // 'e' or 'E'
+        }
+        i += 1;
+    }
+    i64 e = 0;
+    if (i < n) {
+        i += 1;
+        bool negative_e = false;
+        if (i < n && (p[i] == '-' || p[i] == '+')) {
+            negative_e = p[i] == '-';
+            i += 1;
+        }
+        while (i < n) {
+            if (e < 100000) { e = e * 10 + i64(p[i] - '0'); }
+            i += 1;
+        }
+        if (negative_e) { e = -e; }
+    }
+    *w = digits;
+    *q = e - fraction;
+    return significant <= 19;
+}
+
+// The double nearest the decimal text at `p` (decimal_parts' form), into `*out`: true when decided
+// here, false when the caller must take its slow path.
+export function decimal_text_to_f64(const char* p, size_t n, double* out) -> bool {
+    u64 w = 0;
+    i64 q = 0;
+    bool negative = false;
+    if (!decimal_parts(p, n, &w, &q, &negative)) { return false; }
+    return decimal_to_f64(w, q, negative, out);
+}
+
+// The double whose fields are these: a 52-bit mantissa (an implicit 1 at bit 52 or'ed in, as a
+// subnormal rounded up to the smallest normal leaves it), a biased exponent, a sign.
+function _f64_from(u64 mantissa, i64 biased_exponent, bool negative) -> double {
+    u64 b = mantissa | (u64(biased_exponent) << 52);
+    if (negative) { b |= u64(1) << 63; }
+    return bit_cast<double>(b);
+}
+
+// The double nearest w * 10^q, negated when `negative`, into `*out`: true when decided here,
+// false when the caller must take its slow path.
+export function decimal_to_f64(u64 w, i64 q, bool negative, double* out) -> bool {
+    // Clinger: w and 10^|q| are both exact doubles, so one IEEE operation rounds once, correctly.
+    if (q >= -22 && q <= 22 && w <= 9007199254740991) {
+        double d = w;
+        if (q < 0) { d = d / _F64_EXACT_POW10[-q]; } else { d = d * _F64_EXACT_POW10[q]; }
+        *out = negative ? -d : d;
+        return true;
+    }
+    if (w == 0) {
+        *out = negative ? -0.0 : 0.0;
+        return true;
+    }
+    if (q < F64_POW5_MIN || q > F64_POW5_MAX) { return false; }
+
+    // w * 5^q as a 128-bit product of w (normalized) and the table's 128-bit 5^q; 2^q is the
+    // exponent's. A second product refines the low bits only when the first leaves them ambiguous.
+    const i64 exponent = (((152170 + 65536) * q) >> 16) + 1024 + 63;
+    i64 lz = i64(clz(w));
+    const u64 wn = w << u64(lz);
+    const size_t index = size_t(2 * (q - F64_POW5_MIN));
+    u64 upper = 0;
+    u64 lower = mul_wide(wn, F64_POW5_128[index], &upper);
+    if ((upper & 0x1FF) == 0x1FF) {
+        u64 second_hi = 0;
+        mul_wide(wn, F64_POW5_128[index + 1], &second_hi);
+        lower += second_hi;
+        if (second_hi > lower) { upper += 1; }
+    }
+    const u64 upperbit = upper >> 63;
+    u64 mantissa = upper >> (upperbit + 9);
+    lz += i64(1 ^ upperbit);
+    i64 real_exponent = exponent - lz;
+
+    if (real_exponent <= 0) {
+        // A subnormal; past 64 bits below the smallest exponent, zero for certain.
+        if (-real_exponent + 1 >= 64) {
+            *out = negative ? -0.0 : 0.0;
+            return true;
+        }
+        mantissa >>= u64(-real_exponent + 1);
+        mantissa += mantissa & 1;   // round up
+        mantissa >>= 1;
+        real_exponent = mantissa < (u64(1) << 52) ? 0 : 1;
+        *out = _f64_from(mantissa, real_exponent, negative);
+        return true;
+    }
+    // An exact halfway between two doubles (only possible for small q) rounds to even, not up.
+    if (lower <= 1 && q >= -4 && q <= 23 && (mantissa & 3) == 1) {
+        if ((mantissa << (upperbit + 64 - 53 - 2)) == upper) { mantissa &= ~u64(1); }
+    }
+    mantissa += mantissa & 1;
+    mantissa >>= 1;
+    if (mantissa >= (u64(1) << 53)) {
+        mantissa = u64(1) << 52;
+        real_exponent += 1;
+    }
+    mantissa &= ~(u64(1) << 52);
+    if (real_exponent > 2046) { return false; }   // past the double range: the slow path's infinity
+    *out = _f64_from(mantissa, real_exponent, negative);
+    return true;
+}
+
+// ---- doubles to decimal text ------------------------------------------------------------------
+
+const u64<18> _U64_POW10 = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000,
+                            1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000,
+                            100000000000000, 1000000000000000, 10000000000000000,
+                            100000000000000000];
+
+// The exact quotient y = m * 2^e2 * 10^k, as its integer part `*q` and the rounding its fraction
+// calls for (`*up`, to nearest, ties to even): by big integers, the fallback for what the 128-bit
+// product leaves undecided.
+function _round_exact(u64 m, i64 e2, i64 k, u64* q, bool* up) -> void {
+    BigNat num = bignat(m);
+    BigNat den = bignat(1);
+    if (k >= 0) {
+        for 0..k : i { mul_small(&num, 10); }   // num * 10^k (bignat multiplies by small factors)
+    } else {
+        den = pow_small(10, -k);
+    }
+    if (e2 >= 0) { shl(&num, e2); } else { shl(&den, -e2); }
+    BigNat quot;
+    BigNat rem;
+    divmod(num, den, &quot, &rem);
+    *q = to_u64(quot);
+    shl1(&rem);
+    const int c = cmp(rem, den);
+    *up = c > 0 || (c == 0 && (*q & 1) == 1);
+}
+
+// y = m * 2^e2 * 10^k by the 128-bit power of five: the integer part into `*q` and the rounding into
+// `*up`, or false when the product cannot decide it (k past the table, or the fraction within the
+// table's error of a half).
+function _round_fast(u64 m, i64 e2, i64 k, u64* q, bool* up) -> bool {
+    if (k < F64_POW5_MIN || k > F64_POW5_MAX) { return false; }
+    const size_t index = size_t(2 * (k - F64_POW5_MIN));
+    // P = m * T, 192 bits as w2:w1:w0, where 5^k ~ T * 2^(f5 - 127), f5 = floor(log2 5^k).
+    u64 a1 = 0;
+    const u64 w0 = mul_wide(m, F64_POW5_128[index + 1], &a1);
+    u64 b1 = 0;
+    const u64 mid = mul_wide(m, F64_POW5_128[index], &b1);
+    const u64 w1 = mid + a1;
+    const u64 w2 = b1 + (w1 < mid ? 1 : 0);
+    const i64 f5 = (((152170 + 65536) * k) >> 16) - k;
+    // y = P * 2^(e2 + k + f5 - 127): its integer part is P >> s. T is within one unit of 5^k's
+    // scaled value, so P within m < 2^53 units; below s = 120 that error can reach the 64 bits
+    // under the integer part the rounding is read from.
+    const i64 s = 127 - e2 - k - f5;
+    if (s < 120 || s > 191) { return false; }
+    u64 r_top = 0;   // the 64 bits just under the integer part
+    if (s >= 128) {
+        *q = w2 >> u64(s - 128);
+        r_top = s == 128 ? w1 : (w1 >> u64(s - 128)) | (w2 << u64(192 - s));
+    } else {
+        *q = (w1 >> u64(s - 64)) | (w2 << u64(128 - s));
+        r_top = (w0 >> u64(s - 64)) | (w1 << u64(128 - s));
+    }
+    const u64 half = u64(1) << 63;
+    if (r_top >= half - 1 && r_top <= half + 1) { return false; }
+    *up = r_top > half;
+    return true;
+}
+
+// A broken invariant, named with its input: no string here, which imports this module.
+#noinline function _f64_round_digits_stuck(u64 bits, i64 p) -> void {
+    char<96> msg;
+    const char* text = "float_decimal: f64_round_digits found no exponent for bits 0x";
+    size_t at = 0;
+    while (text[at] != char(0)) {
+        msg[at] = text[at];
+        at += 1;
+    }
+    const char* hex = "0123456789abcdef";
+    for 0..16 : i {
+        msg[at] = hex[(bits >> u64(60 - 4 * i)) & 15];
+        at += 1;
+    }
+    msg[at] = ' ';
+    msg[at + 1] = 'p';
+    msg[at + 2] = char('0' + p / 10);
+    msg[at + 3] = char('0' + p % 10);
+    msg[at + 4] = 0;
+    panic(&msg[0]);
+}
+
+// v (finite, > 0) rounded correctly to p significant digits, 1 <= p <= 17: `*digits`, with
+// 10^(p-1) <= digits < 10^p, and `*e10`, the decimal exponent of its first digit.
+export function f64_round_digits(double v, i64 p, u64* digits, i64* e10) -> void {
+    const u64 bits = bit_cast<u64>(v);
+    const i64 be = i64((bits >> 52) & 0x7FF);
+    const u64 frac = bits & ((u64(1) << 52) - 1);
+    const u64 m = be == 0 ? frac : frac | (u64(1) << 52);
+    const i64 e2 = be == 0 ? -1074 : be - 1075;
+    // floor(log10 v) from floor(log2 v), off by at most one; corrected below.
+    const i64 lg2 = i64(bit_width(m)) - 1 + e2;
+    i64 e = (lg2 * 78913) >> 18;
+    i64 tries = 0;
+    while (true) {
+        // The estimate is off by at most one, so one correction is all a value can need.
+        tries += 1;
+        if (tries > 3) { _f64_round_digits_stuck(bits, p); }
+        const i64 k = p - 1 - e;
+        u64 q = 0;
+        bool up = false;
+        if (!_round_fast(m, e2, k, &q, &up)) { _round_exact(m, e2, k, &q, &up); }
+        if (q < _U64_POW10[p - 1]) {
+            e -= 1;
+            continue;
+        }
+        if (q >= _U64_POW10[p]) {
+            e += 1;
+            continue;
+        }
+        if (up) { q += 1; }
+        if (q == _U64_POW10[p]) {
+            q = _U64_POW10[p - 1];
+            e += 1;
+        }
+        *digits = q;
+        *e10 = e;
+        return;
+    }
+}
+
+// `digits` (p of them, the first at decimal exponent e10) as C's %.{precision}g writes them:
+// trailing zeros dropped; scientific (d.ddde+XX, two exponent digits at least) when e10 < -4 or
+// e10 >= precision, else plain. Into `buf`; returns its length.
+function _format_g(u64 digits, i64 p, i64 e10, i64 precision, bool negative, char* buf) -> size_t {
+    char<17> d;
+    i64 n = p;
+    for 0..p : i {
+        d[p - 1 - i] = char('0' + digits % 10);
+        digits /= 10;
+    }
+    while (n > 1 && d[n - 1] == '0') { n -= 1; }
+    size_t at = 0;
+    if (negative) {
+        buf[at] = '-';
+        at += 1;
+    }
+    if (e10 < -4 || e10 >= precision) {
+        buf[at] = d[0];
+        at += 1;
+        if (n > 1) {
+            buf[at] = '.';
+            at += 1;
+            for 1..n : i {
+                buf[at] = d[i];
+                at += 1;
+            }
+        }
+        buf[at] = 'e';
+        buf[at + 1] = e10 < 0 ? '-' : '+';
+        at += 2;
+        u64 x = u64(e10 < 0 ? -e10 : e10);
+        char<4> ex;
+        i64 ne = 0;
+        while (x != 0 || ne < 2) {
+            ex[ne] = char('0' + x % 10);
+            x /= 10;
+            ne += 1;
+        }
+        while (ne > 0) {
+            ne -= 1;
+            buf[at] = ex[ne];
+            at += 1;
+        }
+        return at;
+    }
+    if (e10 < 0) {
+        buf[at] = '0';
+        buf[at + 1] = '.';
+        at += 2;
+        for 0..(-e10 - 1) : i {
+            buf[at] = '0';
+            at += 1;
+        }
+        for 0..n : i {
+            buf[at] = d[i];
+            at += 1;
+        }
+        return at;
+    }
+    for 0..e10 + 1 : i {
+        buf[at] = i < n ? d[i] : '0';
+        at += 1;
+    }
+    if (n > e10 + 1) {
+        buf[at] = '.';
+        at += 1;
+        for e10 + 1..n : i {
+            buf[at] = d[i];
+            at += 1;
+        }
+    }
+    return at;
+}
+
+// v (finite) as string's to_string_shortest writes it: C's %.15g, %.16g or %.17g, the first that
+// reads back to v. Into `buf` (32 bytes at least); returns its length. The digits are rounded and
+// read back here, not by printf and strtod: the same text, as both are correctly rounded.
+export function f64_shortest_text(double v, char* buf) -> size_t {
+    const bool negative = (bit_cast<u64>(v) >> 63) != 0;
+    if (v == 0.0) {
+        if (negative) {
+            buf[0] = '-';
+            buf[1] = '0';
+            return 2;
+        }
+        buf[0] = '0';
+        return 1;
+    }
+    const double a = negative ? -v : v;
+    i64 p = 15;
+    while (true) {
+        u64 digits = 0;
+        i64 e10 = 0;
+        f64_round_digits(a, p, &digits, &e10);
+        double back = 0.0;
+        if (p == 17 || (decimal_to_f64(digits, e10 - p + 1, false, &back) && back == a)) {
+            return _format_g(digits, p, e10, p, negative, buf);
+        }
+        p += 1;
+    }
+    return 0;   // unreachable: 17 digits always read back
+}

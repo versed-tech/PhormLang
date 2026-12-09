@@ -1,0 +1,214 @@
+// git -- what a repository says about a directory, read through the git CLI. Read only. A missing git, or a directory outside a repository, is an ordinary answer
+// (`present` false, with the reason), not an error.
+//
+// The commands run on an actor (`git_start`), so a status on a large tree never holds up a frame.
+import std;
+import atomic;
+import process;
+
+export enum GitMark : u8 { Clean, Modified, Added, Untracked, Conflict, Ignored };
+
+export struct GitEntry {
+    string path;     // relative to the root, '/'-separated; a whole directory ends in '/'
+    GitMark mark;
+};
+
+export struct GitSnapshot {
+    bool present;
+    string why;      // when not present: why not
+    string root;     // the repository's top level, as git prints it
+    string prefix;   // the asked-about directory relative to `root`, '/'-ended; '' at the top
+    string branch;   // "(detached)" when HEAD is not on a branch
+    int ahead;
+    int behind;
+    GitEntry[] entries;
+};
+
+// Changed, added, untracked or conflicted: what the status bar counts.
+export function changed_count(GitSnapshot* s) -> int {
+    int n = 0;
+    for s.entries : e { if (e.mark.tag != GitMark::Ignored) { ++n; } }
+    return n;
+}
+
+// The mark of one porcelain v2 change record's XY field.
+function mark_of(string xy) -> GitMark {
+    if (xy.len() >= 2 && xy[0] == 'A') { return GitMark::Added(); }
+    return GitMark::Modified();
+}
+
+// The n-th space-separated field of `rec`, and where the text after it starts.
+function field_end(string rec, int n) -> size_t {
+    size_t at = 0;
+    for 0..n : i {
+        size_t sp = find(rec, ' ', at);
+        if (sp == NPOS) { return NPOS; }
+        at = sp + 1;
+    }
+    return at;
+}
+
+function header(GitSnapshot* s, string rec) -> void {
+    if (starts_with(rec, "# branch.head ")) { s.branch = substr(rec, 14); return; }
+    if (starts_with(rec, "# branch.ab ")) {
+        size_t sp = find(rec, ' ', 12);
+        if (sp == NPOS) { return; }
+        string a = substr(rec, 13, sp - 13);
+        string b = substr(rec, sp + 2);
+        // git writes `+N -M`; counts it does not write as numbers are none known, not half known.
+        if (!parse_int(a, &s.ahead) || !parse_int(b, &s.behind)) {
+            s.ahead = 0;
+            s.behind = 0;
+        }
+    }
+}
+
+// Parse `git status --porcelain=v2 -z --branch` output. Records are NUL-separated; a rename
+// (`2`) is followed by one more record, the original path, which is skipped.
+export function git_parse_status(u8[]* out, GitSnapshot* s) -> void {
+    size_t n = len(out);
+    size_t start = 0;
+    bool skipNext = false;
+    for 0..n + 1 : i {
+        if (i < n && (*out)[i] != u8(0)) { continue; }
+        size_t len_ = i - start;
+        string rec = len_ > 0 ? string(char*(begin(out) +@ start), len_) : string("");
+        start = i + 1;
+        if (rec.len() == 0) { continue; }
+        if (skipNext) { skipNext = false; continue; }
+        char kind = rec[0];
+        if (kind == '#') { header(s, rec); continue; }
+        GitEntry e;
+        if (kind == '?' || kind == '!') {
+            e.path = substr(rec, 2);
+            e.mark = kind == '?' ? GitMark::Untracked() : GitMark::Ignored();
+        } else if (kind == '1' || kind == '2' || kind == 'u') {
+            // Fields before the path: 1 has 8, 2 has 9 (the score), u has 10.
+            int before = kind == '1' ? 8 : (kind == '2' ? 9 : 10);
+            size_t at = field_end(rec, before);
+            if (at == NPOS) { continue; }
+            e.path = substr(rec, at);
+            e.mark = kind == 'u' ? GitMark::Conflict() : mark_of(substr(rec, 2, 2));
+            if (kind == '2') { skipNext = true; }
+        } else {
+            continue;
+        }
+        s.entries.push(e);
+    }
+}
+
+// Run `program` (git) in `dir`; false with the reason in `why` when it could not run or failed.
+export function run_git(const string program, const string dir, string[] const args, u8[]* out,
+                        string* why) -> bool {
+    string[] argv;
+    argv.push(program);
+    for args : a { argv.push(a); }
+    RunOpts o = RunOpts();
+    o.cwd = dir;
+    o.stdin_mode = Stdio::Null;
+    o.timeout_ms = 30000;
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag == ProcResult<ProcessResult>::error) {
+        *why = `git could not be run: {r.error}`;
+        return false;
+    }
+    if (r.ok.exit_code != 0) {
+        string err = trim(bytes_to_string(&r.ok.stderr));
+        *why = err.len() > 0 ? err : `git exited with {r.ok.exit_code}`;
+        return false;
+    }
+    *out = r.ok.stdout;
+    return true;
+}
+
+// Every file git tracks in the repository holding `dir`, as `git ls-files` prints it there:
+// '/'-separated, relative to `dir`, each ONCE. Mid-merge, ls-files lists an unmerged path once
+// per stage (adjacent: its output is sorted); kept, a reader would index the file three times
+// and match it against itself. False with the reason in `why` when git could not run.
+export function git_tracked_files(const string dir, string[]* out, string* why) -> bool {
+    u8[] raw;
+    if (!run_git("git", dir, ["ls-files"], &raw, why)) { return false; }
+    string text = bytes_to_string(&raw);
+    string prev;
+    for split(text, '\n') : line {
+        string f = trim(string(line));
+        if (empty(f) || f == prev) { continue; }
+        push(out, f);
+        prev = f;
+    }
+    return true;
+}
+
+// `p` relative to the repository root `root`, '/'-separated; unchanged when it is not under
+// `root` (compared case-insensitively, as Windows paths are).
+export function repo_relative(const string root, const string p) -> string {
+    string s = replace_all(p, "\\", "/");
+    string r = replace_all(root, "\\", "/");
+    if (len(s) > len(r) && to_lower(substr(s, 0, len(r))) == to_lower(r)) {
+        s = substr(s, len(r), len(s) - len(r));
+        while (starts_with(s, "/")) { s = substr(s, 1, len(s) - 1); }
+    }
+    return s;
+}
+
+// Ask git about `dir`. Blocks for as long as git takes: call it from an actor.
+export function git_snapshot(const string dir) -> GitSnapshot { return git_snapshot_with("git", dir); }
+
+// The same, with the program named: a test points it at one that does not exist.
+export function git_snapshot_with(const string program, const string dir) -> GitSnapshot {
+    GitSnapshot s;
+    u8[] top;
+    if (!run_git(program, dir, ["rev-parse", "--show-toplevel", "--show-prefix"], &top, &s.why)) {
+        return s;
+    }
+    string topText = bytes_to_string(&top);   // named: the views below point into it
+    string_view[] lines = split(view(topText), '\n');
+    if (len(lines) > 0) { s.root = trim(lines[0]); }
+    if (len(lines) > 1) { s.prefix = trim(lines[1]); }
+    u8[] status;
+    if (!run_git(program, dir, ["status", "--porcelain=v2", "-z", "--branch", "--ignored=matching",
+                                "--untracked-files=normal"], &status, &s.why)) {
+        return s;
+    }
+    git_parse_status(&status, &s);
+    s.present = true;
+    return s;
+}
+
+// --- on a worker -------------------------------------------------------------------------------
+
+export const i32 GIT_IDLE    = 0;
+export const i32 GIT_RUNNING = 1;
+export const i32 GIT_DONE    = 2;   // `out` is published
+
+// Pinned (it holds an atomic): kept in a global, and travels by pointer.
+export struct GitRequest {
+    string dir;
+    GitSnapshot out;
+    atomic<i32> state;
+};
+
+export function git_state(GitRequest* r) -> i32 { return load(&r.state); }
+
+export actor git_worker() receives GitRequest* {
+    GitRequest* r = receive();
+    if (r ==@ null) { return; }
+    r.out = git_snapshot(r.dir);
+    store(&r.state, GIT_DONE);
+}
+
+// Start `r` (which must not be GIT_RUNNING) on a new worker.
+export function git_start(GitRequest* r, const string dir) -> void {
+    r.dir = dir;
+    r.out = GitSnapshot();
+    store(&r.state, GIT_RUNNING);
+    actor<git_worker>* w = spawn<256>(git_worker);
+    send(w, r);
+}
+
+// Hand back the published snapshot and free `r` for the next request.
+export function git_take(GitRequest* r) -> GitSnapshot {
+    GitSnapshot s = r.out;
+    store(&r.state, GIT_IDLE);
+    return s;
+}

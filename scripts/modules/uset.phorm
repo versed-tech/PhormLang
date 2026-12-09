@@ -1,0 +1,351 @@
+// uset.phorm — Robin Hood open-addressing set
+
+import array;
+import hash;   // `hash` for the element + `hash_nonzero` for the empty-bucket marker
+import memory; // `swap<T>` for Robin Hood displacement
+import umap;   // reuses umap's _um_dib (Robin Hood displacement) + _um_move helpers
+
+export const size_t _US_MIN_CAP = 16;
+
+// ============================================================================
+// uset<T> — Robin Hood Open-Addressing Set
+// ============================================================================
+
+export struct<T> USetEntry {
+    size_t hash;
+    T element;
+};
+
+export struct<T> uset {
+    Array<USetEntry<T>> buckets;
+    size_t count;
+};
+
+// Default constructor: init empty set
+function<T> uset() -> uset<T> {
+    #assert(hasTrait<T>("HASHABLE"), "uset element type must be hashable");
+    uset<T> result;
+    return result;
+}
+
+// Copy constructor: deep-copy from source.
+// Preserves exact bucket layout via memcpy, then deep-copies managed
+// element fields so the copy owns independent heap data.
+function<T> uset(const uset<T>* src) -> uset<T> {
+    #assert(hasTrait<T>("HASHABLE"), "uset element type must be hashable");
+    uset<T> result;
+    result.count = src.count;
+    size_t sz = len(src.buckets);
+    size_t cap = capacity(src.buckets);
+    if (src.buckets.ptr !=@ null) {
+        size_t elem_size = sizeof<USetEntry<T>>();
+        // A zero-filled block of the same capacity, which Array's own primitives make.
+        reserve(result.buckets, cap);
+        USetEntry<T>* new_ptr = result.buckets.ptr;
+        if (sz > 0) {
+            memcpy(new_ptr, src.buckets.ptr, sz * elem_size);
+            #if (needs_cleanup<T>())
+            for (size_t i = 0; i < sz; ++i) {
+                if ((new_ptr +@ i).hash != 0) {
+                    memset(&(new_ptr +@ i).element, 0, sizeof<T>());
+                    (new_ptr +@ i).element = (src.buckets.ptr +@ i).element;
+                }
+            }
+            #endif
+        }
+        _set_size(result.buckets, sz);
+    }
+    return result;
+}
+
+// Converting constructor: build a set from a buffer of elements. A plain
+// buffer literal `<a, b, c>` lifts into a uset via this ctor when the expected
+// type is `uset<T>` (the same buffer would become Array/oset under a different
+// expected type) — element coercion (e.g. char*→string) happens at the buffer
+// literal per the findConvertingCtor re-check, so the body is same-typed.
+function<T,size_t N> uset(T<N> elems) -> uset<T> {
+    uset<T> result;
+    for (size_t i = 0; i < N; ++i) {
+        add(result, elems[i]);
+    }
+    return result;
+}
+
+// No explicit destructor needed — field-recursive cleanup destroys the Array<USetEntry<T>> field
+
+// --- Internal helpers ---
+
+// Const receiver, for the same reason as umap's `_um_find`: a pure lookup that
+// `contains` reaches from a const set, and mutable callers bind unchanged.
+export function<T> _us_find(const uset<T> s, const T elem) -> size_t {
+    size_t cap = len(s.buckets);
+    if (cap == 0) { return 0; }
+    size_t h = hash_nonzero(hash(elem));
+    size_t idx = h & (cap - 1);
+    while (true) {
+        size_t bh = (s.buckets.ptr +@ idx).hash;
+        if (bh == 0) { return idx; }
+        if (bh == h && (s.buckets.ptr +@ idx).element == elem) { return idx; }
+        idx = (idx + 1) & (cap - 1);
+    }
+    return idx;
+}
+
+// Insert an entry by RELOCATING it, never copying it. `elem` is IN-OUT: this
+// takes ownership of what it points at and leaves it zeroed, so the caller's
+// ordinary teardown has nothing left to destroy. See umap's `_um_insert_entry`,
+// which this mirrors -- same Robin Hood shape, same reasoning.
+//
+// `_um_move` for the carry-in and the empty-slot placement (destination already
+// empty, so one copy plus one zero suffices); `swap` for displacement, which
+// genuinely exchanges two live entries. A byte swap rebinds a pointer and moves
+// a value with the same instruction, so no is_pointer<T> branch (`=@` vs `=`)
+// is needed.
+export function<T> _us_insert_entry(uset<T> s, size_t h, T* elem) -> void {
+    size_t cap = len(s.buckets);
+    size_t idx = h & (cap - 1);
+    size_t cur_dib = 0;
+    size_t cur_h = h;
+    T cur_e;
+    _um_move(&cur_e, elem);
+    while (true) {
+        USetEntry<T>* slot = s.buckets.ptr +@ idx;
+        if (slot.hash == 0) {
+            slot.hash = cur_h;
+            _um_move(&slot.element, &cur_e);
+            s.count = s.count + 1;
+            return;
+        }
+        // Already present: `cur_e` still owns the incoming element and is
+        // destroyed at scope exit, which is correct -- the set keeps the copy it
+        // already had.
+        if (slot.hash == cur_h && slot.element == cur_e) {
+            return;
+        }
+        size_t slot_dib = _um_dib(idx, slot.hash, cap);
+        if (cur_dib > slot_dib) {
+            size_t tmp_h = slot.hash;
+            slot.hash = cur_h;
+            cur_h = tmp_h;
+            swap(&slot.element, &cur_e);
+            cur_dib = slot_dib;
+        }
+        idx = (idx + 1) & (cap - 1);
+        ++cur_dib;
+    }
+}
+
+export function<T> _us_grow(uset<T> s) -> void {
+    size_t new_cap = len(s.buckets) * 2;
+    if (new_cap < _US_MIN_CAP) { new_cap = _US_MIN_CAP; }
+    _us_rehash(s, new_cap);
+}
+
+// Rehash into `new_cap` entries (a power of two).
+export function<T> _us_rehash(uset<T> s, size_t new_cap) -> void {
+    Array<USetEntry<T>> old;
+    swap(&s.buckets, &old);
+    const size_t old_cap = len(old);
+    s.count = 0;
+    resize(s.buckets, new_cap);
+    size_t i = 0;
+    while (i < old_cap) {
+        size_t bh = (old.ptr +@ i).hash;
+        if (bh != 0) {
+            // Relocates out of the old entry, leaving it zeroed.
+            _us_insert_entry(s, bh, &(old.ptr +@ i).element);
+        }
+        ++i;
+    }
+    // Free the block with no per-entry destruction, which is CORRECT only because
+    // the loop above relocated every element out and zeroed what it left. Freed
+    // while the entries still owned their heap storage, every growth would LEAK
+    // every managed element.
+    _free_storage(old);
+}
+
+// --- Public API ---
+
+// Pre-size the table so a known number of adds does not rehash at all.
+//
+// Without it a set can only be grown into, paying a full rehash at every
+// doubling. Mirrors `umap`'s `reserve`.
+export function<T> reserve(uset<T> s, size_t new_cap) -> size_t {
+    if (new_cap <= len(s.buckets)) { return len(s.buckets); }
+    // Round up to a power of 2 -- the home bucket is computed by masking.
+    size_t cap = _US_MIN_CAP;
+    while (cap < new_cap) { cap *= 2; }
+    _us_rehash(s, cap);
+    return len(s.buckets);
+}
+
+// Value-returning readers take a CONST receiver in their single definition: a
+// mutable `uset` binds here too, since adding const to an argument is implicit.
+export function<T> len(const uset<T> s) -> size_t {
+    return s.count;
+}
+
+export function<T> empty(const uset<T> s) -> bool {
+    return s.count == 0;
+}
+
+export function<T> contains(const uset<T> s, const T elem) -> bool {
+    size_t cap = len(s.buckets);
+    if (cap == 0) { return false; }
+    size_t idx = _us_find(s, elem);
+    return (s.buckets.ptr +@ idx).hash != 0;
+}
+
+export function<T> add(uset<T> s, const T elem) -> bool {
+    size_t cap = len(s.buckets);
+    if (cap == 0 || s.count * 8 >= cap * 7) {
+        _us_grow(s);
+        cap = len(s.buckets);
+    }
+    size_t h = hash_nonzero(hash(elem));
+    size_t idx = _us_find(s, elem);
+    if ((s.buckets.ptr +@ idx).hash != 0) { return false; }
+    // The set must OWN what it stores, so it copies here, once. Do not relocate
+    // out of `elem` directly: a by-value struct parameter can ALIAS the caller's
+    // storage rather than being a private copy, and writing through it empties
+    // the caller's value. Same shape as umap's `set`.
+    T owned = elem;
+    _us_insert_entry(s, h, &owned);
+    return true;
+}
+
+export function<T> remove(uset<T> s, const T elem) -> bool {
+    size_t cap = len(s.buckets);
+    if (cap == 0) { return false; }
+    size_t idx = _us_find(s, elem);
+    if ((s.buckets.ptr +@ idx).hash == 0) { return false; }
+    // A VACATED SLOT MUST BE DESTROYED AND ZEROED, NOT MERELY MARKED EMPTY. Zeroing the hash
+    // alone would leave the slot's element LIVE behind a `hash == 0` marker, and two readers
+    // treat that marker as "nothing here to own": the copy constructor's managed-field fix-up
+    // runs only `if (hash != 0)`, so such a slot would keep the memcpy'd pointer and be owned
+    // by BOTH sets; and `_us_insert_entry` relocates into an empty slot with `_um_move`, which
+    // memcpys over the old bytes without destroying them.
+    //
+    // Same rule as umap.phorm, which this module mirrors and borrows its helpers from.
+    destroy_and_clear_range(&(s.buckets.ptr +@ idx).element, 1);
+    (s.buckets.ptr +@ idx).hash = 0;
+    s.count = s.count - 1;
+    size_t next = (idx + 1) & (cap - 1);
+    while (true) {
+        USetEntry<T>* slot = s.buckets.ptr +@ next;
+        if (slot.hash == 0) { break; }
+        size_t d = _um_dib(next, slot.hash, cap);
+        if (d == 0) { break; }
+        // RELOCATE the entry back, do not copy it. The destination is always already zeroed
+        // -- it is the hole, either the slot cleared above or the one this loop relocated out
+        // of on its previous turn -- and `_um_move` leaves the SOURCE zeroed, so no slot is
+        // ever owned twice and none is left owning anything after its hash is cleared. No
+        // `is_pointer<T>` branch is needed: moving the bytes rebinds a pointer and moves a
+        // value with the same instruction.
+        USetEntry<T>* prev = s.buckets.ptr +@ idx;
+        prev.hash = slot.hash;
+        _um_move(&prev.element, &slot.element);
+        slot.hash = 0;
+        idx = next;
+        next = (next + 1) & (cap - 1);
+    }
+    return true;
+}
+
+export function<T> clear(uset<T> s) -> size_t {
+    size_t old_count = s.count;
+    size_t cap = len(s.buckets);
+    size_t i = 0;
+    while (i < cap) {
+        // Same contract as `remove`: destroy and ZERO an occupied slot rather than only
+        // marking it empty. Clearing the hash alone would leave every element live behind a
+        // `hash == 0` marker, so a copy of a cleared set would share its buffers and a
+        // re-insert would relocate over them. Destruction alone would still look correct,
+        // because the Array destructor walks every slot regardless of hash.
+        if ((s.buckets.ptr +@ i).hash != 0) {
+            destroy_and_clear_range(&(s.buckets.ptr +@ i).element, 1);
+            (s.buckets.ptr +@ i).hash = 0;
+        }
+        ++i;
+    }
+    s.count = 0;
+    return old_count;
+}
+
+// --- Iterator ---
+
+export struct<T> USetIter {
+    USetEntry<T>* cur;
+    USetEntry<T>* sentinel;
+};
+
+// POINTER RECEIVERS, for the reason spelled out on umap's pair: a `USetIter<T>` is
+// two pointers, so 16 bytes and cleanup-free, which is the one case
+// `passByPointer` sends by value through a private stack slot and memcpys at every
+// call. Inlining does not remove it. `const` so a temporary still binds, and
+// auto-ref leaves call sites unchanged.
+export operator<T> ==(const USetIter<T>* a, const USetIter<T>* b) -> bool {
+    return a.cur ==@ b.cur;
+}
+
+export operator<T> !=(const USetIter<T>* a, const USetIter<T>* b) -> bool {
+    return a.cur !=@ b.cur;
+}
+
+// The first occupied entry at or after `p`, or `e`: the one walk both iterators take,
+// generic over the entry pointer (`const` for the const iterator).
+function<P> _us_occupied(P p, P e) -> P {
+    auto q = p;
+    while (q !=@ e && q.hash == 0) { ++@q; }
+    return q;
+}
+
+export function<T> begin(uset<T> s) -> USetIter<T> {
+    USetEntry<T>* e = end(s.buckets);
+    return USetIter<T>{_us_occupied(begin(s.buckets), e), e};
+}
+
+export function<T> end(uset<T> s) -> USetIter<T> {
+    USetEntry<T>* e = end(s.buckets);
+    return USetIter<T>{e, e};
+}
+
+export function<T> advance(USetIter<T>* it) -> void {
+    it.cur =@ _us_occupied(it.cur +@ 1, it.sentinel);
+}
+
+// The element by `const` pointer, as a map's key (umap's `key`), C++'s `const T&` and Rust's `&T`:
+// `for s : x` binds the set's own element instead of copying it every iteration. `const`, since
+// changing an element in place would break its bucket.
+export function<T> elem(const USetIter<T>* it) -> const T* { return &it.cur.element; }
+
+// What a CONST set iterates with: the same walk over `const` entries.
+export struct<T> USetConstIter {
+    const USetEntry<T>* cur;
+    const USetEntry<T>* sentinel;
+};
+
+export operator<T> ==(const USetConstIter<T>* a, const USetConstIter<T>* b) -> bool {
+    return a.cur ==@ b.cur;
+}
+
+export operator<T> !=(const USetConstIter<T>* a, const USetConstIter<T>* b) -> bool {
+    return a.cur !=@ b.cur;
+}
+
+export function<T> begin(const uset<T> s) -> USetConstIter<T> {
+    const USetEntry<T>* e = end(s.buckets);
+    return USetConstIter<T>{_us_occupied(begin(s.buckets), e), e};
+}
+
+export function<T> end(const uset<T> s) -> USetConstIter<T> {
+    const USetEntry<T>* e = end(s.buckets);
+    return USetConstIter<T>{e, e};
+}
+
+export function<T> advance(USetConstIter<T>* it) -> void {
+    it.cur =@ _us_occupied(it.cur +@ 1, it.sentinel);
+}
+
+export function<T> elem(const USetConstIter<T>* it) -> const T* { return &it.cur.element; }
+

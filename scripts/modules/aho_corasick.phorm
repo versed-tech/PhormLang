@@ -1,0 +1,357 @@
+// ============================================================================
+// aho_corasick.phorm -- many literals in one pass, leftmost-first
+// ============================================================================
+//
+// A set of byte strings searched in one pass over the text: the trie of the patterns
+// with failure transitions (Aho-Corasick), built for LEFTMOST-FIRST semantics -- of the
+// matches starting leftmost, the one whose pattern came first -- which is a regex
+// alternation's. The construction is the aho-corasick crate's (its DESIGN.md, "Match
+// semantics", and src/nfa/noncontiguous.rs):
+//   - a pattern an earlier one is a prefix of is not added: it can never win;
+//   - a match state's failure transition is DEAD, and so is every state's after it: a
+//     match found is never given up for one starting later;
+//   - a state that ends no pattern reports its failure state's match, which starts
+//     later but is still the leftmost one ending there.
+// The search keeps going past a match, for a longer one from the same start, until DEAD.
+//
+// The searched form is the crate's contiguous NFA: every state packed into one u32
+// array, a state's id its offset there. Word 0 of a state is its kind -- AC_DENSE, AC_ONE
+// (one transition; its class in bits 8..15) or the count of its sparse transitions --
+// word 1 its failure state, then its transitions:
+//   dense   one target per byte class, 0 for none (the start state's none loop to it)
+//   one     the target
+//   sparse  the classes, four to a word, then a target each
+// and a match state's last word is its match's length. States near the start are dense,
+// where most of a search's steps are; the rest sparse. The ids are ordered DEAD, every
+// match state, then the rest, so one compare (`<= max_special`) tells a search a state
+// needs a look.
+import std;
+
+const u32 AC_DENSE = 0xFF;
+const u32 AC_ONE = 0xFE;
+const u32 AC_MAX_SPARSE = 127;   // more transitions than this: dense
+const u32 AC_DENSE_DEPTH = 2;    // states this close to the start: dense
+export const u32 AC_DEAD = 1;    // its id in the searched form, as in the trie
+
+export struct AhoCorasick {
+    u32[] repr;            // the states (see above)
+    u8<256> classes;       // byte -> class
+    u32 alphabet;          // classes in use: a dense state's width
+    u32 start;
+    u32 max_special;       // DEAD and every match state are at or below it
+    size_t patterns;       // patterns given
+    size_t min_len;        // shortest pattern
+}
+
+// ----------------------------------------------------------------------------
+// The trie (the crate's noncontiguous NFA)
+// ----------------------------------------------------------------------------
+
+const u32 _AC_NONE = 0;    // no transition
+const u32 _AC_START = 2;
+
+struct _AcTrie {
+    u32[] head;        // a state's first transition node (0: none)
+    u32[] fail;
+    u32[] depth;
+    u32[] mlen;        // the length of the match it reports (0: none)
+    u32[] ntrans;
+    u8[] tbyte;        // transition nodes, 0 unused: byte, target, the state's next node
+    u32[] tnext;
+    u32[] tlink;
+    u32<256> root;     // the start state's transitions, by byte (0: none)
+}
+
+function _ac_new_state(_AcTrie* t, u32 depth) -> u32 {
+    u32 id = u32(len(t.head));
+    push(&t.head, 0);
+    push(&t.fail, _AC_START);
+    push(&t.depth, depth);
+    push(&t.mlen, 0);
+    push(&t.ntrans, 0);
+    return id;
+}
+
+// State s's transition on b, or _AC_NONE.
+function _ac_child(_AcTrie* t, u32 s, u8 b) -> u32 {
+    if (s == _AC_START) { return t.root[int(b)]; }
+    u32 k = t.head[s];
+    while (k != 0) {
+        if (t.tbyte[k] == b) { return t.tnext[k]; }
+        k = t.tlink[k];
+    }
+    return _AC_NONE;
+}
+
+function _ac_add(_AcTrie* t, u32 s, u8 b, u32 next) -> void {
+    ++t.ntrans[s];
+    if (s == _AC_START) {
+        t.root[int(b)] = next;
+        return;
+    }
+    push(&t.tbyte, b);
+    push(&t.tnext, next);
+    push(&t.tlink, t.head[s]);
+    t.head[s] = u32(len(t.tbyte) - 1);
+}
+
+// Where s goes on b once failure transitions are in: the start state loops to itself and
+// DEAD stays DEAD, so following failures from any state ends.
+function _ac_follow(_AcTrie* t, u32 s, u8 b) -> u32 {
+    if (s == AC_DEAD) { return AC_DEAD; }
+    u32 c = _ac_child(t, s, b);
+    if (c == _AC_NONE && s == _AC_START) { return _AC_START; }
+    return c;
+}
+
+// State s's transitions, into bytes / nexts (emptied first).
+function _ac_transitions(_AcTrie* t, u32 s, u8[]* bytes, u32[]* nexts) -> void {
+    clear(bytes);
+    clear(nexts);
+    if (s == _AC_START) {
+        for 0..256 : b {
+            if (t.root[b] != _AC_NONE) {
+                push(bytes, u8(b));
+                push(nexts, t.root[b]);
+            }
+        }
+        return;
+    }
+    u32 k = t.head[s];
+    while (k != 0) {
+        push(bytes, t.tbyte[k]);
+        push(nexts, t.tnext[k]);
+        k = t.tlink[k];
+    }
+}
+
+// The patterns' trie, leftmost-first: a pattern is skipped at the first match state its
+// path meets (an earlier pattern prefixes it), and a state ending several keeps the first.
+function _ac_build_trie(_AcTrie* t, string[]* patterns, bool<256>* used) -> void {
+    _ac_new_state(t, 0);    // _AC_NONE's slot
+    _ac_new_state(t, 0);    // AC_DEAD
+    _ac_new_state(t, 0);    // _AC_START
+    push(&t.tbyte, 0);      // node 0: the end of every list
+    push(&t.tnext, 0);
+    push(&t.tlink, 0);
+    for *patterns : p {
+        u8* bytes = data(*p);
+        size_t n = len(*p);
+        if (n == 0) { panic("aho_corasick: an empty pattern"); }
+        u32 s = _AC_START;
+        bool skipped = false;
+        for 0..n : i {
+            if (t.mlen[s] != 0) {
+                skipped = true;
+                break;
+            }
+            u8 b = bytes[i];
+            (*used)[int(b)] = true;
+            u32 c = _ac_child(t, s, b);
+            if (c == _AC_NONE) {
+                c = _ac_new_state(t, u32(i + 1));
+                _ac_add(t, s, b, c);
+            }
+            s = c;
+        }
+        if (!skipped && t.mlen[s] == 0) { t.mlen[s] = u32(n); }
+    }
+}
+
+// The failure transitions, breadth first (the crate's fill_failure_transitions, leftmost):
+// a match state's is DEAD; any other's is where its parent's failure state goes on the
+// same byte, and it reports that state's match when it ends no pattern itself.
+function _ac_fill_failures(_AcTrie* t) -> void {
+    u32[] queue;
+    u8[] bytes;
+    u32[] nexts;
+    _ac_transitions(t, _AC_START, &bytes, &nexts);
+    for nexts : c {
+        push(&queue, *c);
+        if (t.mlen[*c] != 0) { t.fail[*c] = AC_DEAD; }
+    }
+    size_t qi = 0;
+    while (qi < len(queue)) {
+        u32 id = queue[qi];
+        ++qi;
+        _ac_transitions(t, id, &bytes, &nexts);
+        for 0..len(bytes) : i {
+            u8 b = bytes[i];
+            u32 next = nexts[i];
+            push(&queue, next);
+            if (t.mlen[next] != 0) {
+                t.fail[next] = AC_DEAD;
+                continue;
+            }
+            u32 f = t.fail[id];
+            while (_ac_follow(t, f, b) == _AC_NONE) { f = t.fail[f]; }
+            f = _ac_follow(t, f, b);
+            t.fail[next] = f;
+            t.mlen[next] = t.mlen[f];
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// The searched form (the crate's contiguous NFA)
+// ----------------------------------------------------------------------------
+
+// One state's words, its targets still trie ids (_ac_remap rewrites them).
+function _ac_write(AhoCorasick* ac, _AcTrie* t, u32 s, u8[]* bytes, u32[]* nexts) -> void {
+    _ac_transitions(t, s, bytes, nexts);
+    u32 n = u32(len(*bytes));
+    bool match = t.mlen[s] != 0;
+    if (s == AC_DEAD || s == _AC_START || t.depth[s] < AC_DENSE_DEPTH || n > AC_MAX_SPARSE) {
+        push(&ac.repr, AC_DENSE);
+        push(&ac.repr, t.fail[s]);
+        u32 none = s == AC_DEAD ? AC_DEAD : (s == _AC_START ? _AC_START : _AC_NONE);
+        size_t row = len(ac.repr);
+        for 0..ac.alphabet : c { push(&ac.repr, none); }
+        for 0..len(*bytes) : i { ac.repr[row + ac.classes[int((*bytes)[i])]] = (*nexts)[i]; }
+    } else if (n == 1 && !match) {
+        push(&ac.repr, AC_ONE | (u32(ac.classes[int((*bytes)[0])]) << 8));
+        push(&ac.repr, t.fail[s]);
+        push(&ac.repr, (*nexts)[0]);
+    } else {
+        push(&ac.repr, n);
+        push(&ac.repr, t.fail[s]);
+        size_t cls = len(ac.repr);
+        for 0..(n + 3) / 4 : w { push(&ac.repr, 0); }
+        u8* cb = u8*(ac.repr.ptr +@ cls);
+        for 0..len(*bytes) : i { cb[i] = ac.classes[int((*bytes)[i])]; }
+        for 0..len(*nexts) : i { push(&ac.repr, (*nexts)[i]); }
+    }
+    if (match) { push(&ac.repr, t.mlen[s]); }
+}
+
+// The words of the state at o holding state ids: its failure state and its targets.
+function _ac_remap(AhoCorasick* ac, u32 o, u32[]* id) -> void {
+    u32 kind = ac.repr[o] & 0xFF;
+    ac.repr[o + 1] = (*id)[ac.repr[o + 1]];
+    u32 first = o + 2;
+    u32 count = 1;
+    if (kind == AC_DENSE) {
+        count = ac.alphabet;
+    } else if (kind != AC_ONE) {
+        first = o + 2 + (kind + 3) / 4;
+        count = kind;
+    }
+    for 0..count : i {
+        u32 v = ac.repr[first + i];
+        if (v != _AC_NONE) { ac.repr[first + i] = (*id)[v]; }
+    }
+}
+
+// The leftmost-first automaton for `patterns` (none empty), searched by ac_find.
+export function ac_build(string[]* patterns) -> AhoCorasick {
+    AhoCorasick ac;
+    _AcTrie t;
+    bool<256> used;
+    for 0..256 : b { used[b] = false; }
+    _ac_build_trie(&t, patterns, &used);
+    _ac_fill_failures(&t);
+    ac.patterns = len(*patterns);
+    ac.min_len = 0xffffffffffffffff;
+    for *patterns : p {
+        if (len(*p) < ac.min_len) { ac.min_len = len(*p); }
+    }
+    // A class per byte the patterns use; every other byte shares one more.
+    u32 k = 0;
+    for 0..256 : b {
+        if (used[b]) {
+            ac.classes[b] = u8(k);
+            ++k;
+        }
+    }
+    if (k < 256) {
+        for 0..256 : b {
+            if (!used[b]) { ac.classes[b] = u8(k); }
+        }
+        ++k;
+    }
+    ac.alphabet = k;
+    // Written in id order DEAD, the match states, the start, the rest; word 0 unused, so
+    // a 0 target is no transition.
+    u32 states = u32(len(t.head));
+    u32[] order;
+    push(&order, AC_DEAD);
+    for 3..states : s {
+        if (t.mlen[s] != 0) { push(&order, s); }
+    }
+    push(&order, _AC_START);
+    for 3..states : s {
+        if (t.mlen[s] == 0) { push(&order, s); }
+    }
+    u32[] id;
+    resize(id, size_t(states));
+    push(&ac.repr, 0);
+    u8[] bytes;
+    u32[] nexts;
+    u32 last_match = 0;
+    for order : s {
+        id[*s] = u32(len(ac.repr));
+        if (*s == AC_DEAD || t.mlen[*s] != 0) { last_match = id[*s]; }
+        _ac_write(&ac, &t, *s, &bytes, &nexts);
+    }
+    if (id[AC_DEAD] != AC_DEAD) { panic("aho_corasick: DEAD is not at offset 1"); }
+    for order : s { _ac_remap(&ac, id[*s], &id); }
+    ac.start = id[_AC_START];
+    ac.max_special = last_match;
+    return ac;
+}
+
+// ----------------------------------------------------------------------------
+// Search
+// ----------------------------------------------------------------------------
+
+// Where state s goes on class cls: its transition, else its failure state's, and so on
+// (the start state has one for every class).
+function _ac_next(u32* repr, u32 s, u32 cls) -> u32 {
+    while (true) {
+        u32 h = repr[s];
+        u32 kind = h & 0xFF;
+        if (kind == AC_DENSE) {
+            u32 nx = repr[s + 2 + cls];
+            if (nx != _AC_NONE) { return nx; }
+        } else if (kind == AC_ONE) {
+            if ((h >> 8) == cls) { return repr[s + 2]; }
+        } else {
+            u8* cb = u8*(repr +@ (s + 2));
+            u32 targets = s + 2 + (kind + 3) / 4;
+            for 0..kind : i {
+                if (u32(cb[i]) == cls) { return repr[targets + i]; }
+            }
+        }
+        s = repr[s + 1];
+    }
+    return AC_DEAD;
+}
+
+// The length of the match match-state s reports (a one-transition state never matches).
+function _ac_match_len(AhoCorasick* ac, u32 s) -> u32 {
+    u32* repr = ac.repr.ptr;
+    u32 kind = repr[s] & 0xFF;
+    if (kind == AC_DENSE) { return repr[s + 2 + ac.alphabet]; }
+    return repr[s + 2 + (kind + 3) / 4 + kind];
+}
+
+// The leftmost-first match in the n bytes at `hay` starting at or after `pos`: true with
+// its bounds in [*ms, *me).
+export function ac_find(AhoCorasick* ac, u8* hay, size_t n, size_t pos, size_t* ms, size_t* me) -> bool {
+    u32* repr = ac.repr.ptr;
+    u32 special = ac.max_special;
+    u32 s = ac.start;
+    bool found = false;
+    size_t at = pos;
+    while (at < n) {
+        s = _ac_next(repr, s, ac.classes[int(hay[at])]);
+        ++at;
+        if (s <= special) {
+            if (s == AC_DEAD) { return found; }
+            *ms = at - _ac_match_len(ac, s);
+            *me = at;
+            found = true;
+        }
+    }
+    return found;
+}

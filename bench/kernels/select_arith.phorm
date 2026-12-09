@@ -1,0 +1,92 @@
+// Select-or-branch arithmetic -- bench tool input (pure module, no imports).
+//
+// Two per-element computations whose natural code is a conditional move, not a
+// branch, with input chosen so a branch would mispredict about half the time.
+// They separate a compiler that if-converts from one that leaves the compare and
+// jump in place.
+//
+//   clamp_loop    v clamped to [lo, hi], stored and summed  -- two selects
+//   abs_diff_sum  sum of |a - b| over byte arrays (SAD)      -- the abs idiom
+//   count_if      how many ints exceed a threshold           -- a select of k + 1 against k
+//   count_lt_u8   how many bytes are below a threshold       -- the same, byte elements
+//
+// The two counts carry k across the loop, so what a compiler makes of `if (c) { ++k; }` is
+// on the chain: `cmp ; setg ; add` keeps the compare off it, a select of k + 1 against k
+// puts a cmov on it.
+//
+// The low bound / the offset / the threshold moves with the outer iteration, so successive
+// passes compute different values and the call cannot be hoisted out of the timer.
+
+// clamp_loop: clamp each element to [lo + t % 8, hi].
+export function clamp_loop(int* dst, int* src, int n, int lo, int hi, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int l = lo + t % 8;
+        i64 sum = 0;
+        int i = 0;
+        while (i < n) {
+            int v = src[i];
+            v = v < l ? l : v;
+            v = v > hi ? hi : v;
+            dst[i] = v;
+            sum += v;
+            ++i;
+        }
+        acc += sum;
+        ++t;
+    }
+    return acc;
+}
+
+// abs_diff_sum: sum of absolute differences, b shifted by t % 8.
+export function abs_diff_sum(u8* a, u8* b, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int off = t % 8;
+        int sum = 0;
+        int i = 0;
+        while (i < n) {
+            int d = int(a[i]) - int(b[i]) + off;
+            sum += d < 0 ? -d : d;
+            ++i;
+        }
+        acc += sum;
+        ++t;
+    }
+    return acc;
+}
+
+// count_if: how many elements exceed a mid-range threshold, 124 + t % 8.
+export function count_if(int* src, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int thr = 124 + t % 8;
+        int k = 0;
+        int i = 0;
+        while (i < n) {
+            if (src[i] > thr) { ++k; }
+            ++i;
+        }
+        acc += k;
+        ++t;
+    }
+    return acc;
+}
+
+// count_lt_u8: how many bytes are below a mid-range threshold, 124 + t % 8. Range loops,
+// where count_if spells its loops with `while`.
+export function count_lt_u8(u8* a, int n, int iters) -> i64 {
+    i64 total = 0;
+    for 0..iters : t {
+        const int below = 124 + t % 8;
+        int hits = 0;
+        for 0..n : i {
+            if (int(a[i]) < below) { ++hits; }
+        }
+        total += hits;
+    }
+    return total;
+}

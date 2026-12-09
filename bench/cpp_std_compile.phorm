@@ -1,0 +1,1395 @@
+// cpp_std_compile -- compile-time ladder over the ELEMENT-TYPE axis, phorm vs g++ vs clang++.
+//
+//   PHORM_MODULES_PATH="bench/cpp_std;bench;scripts/modules" phorm -O2 bench/cpp_std_compile.phorm
+//   ... --types 1,2,4,8,16 --rounds 5 --parallel
+//   ... --phorm-flags payload-shared-tables=0    (A/B: a twin of each phorm column)
+//
+// WHY A LADDER AND NOT A SINGLE POINT. A single compile-time comparison is almost entirely
+// FIXED COST: process startup, module load or header parse, driver overhead. Measured on
+// this corpus at one point, the container work was 12-18 ms inside a 85-101 ms wall, so the
+// answer was decided by things the corpus does not vary. Subtracting a baseline helps but
+// leaves the difference of two noisy numbers; two impossible orderings came out of that
+// (one element type reading SLOWER than three; an exerciser reading FASTER than the
+// baseline it is a strict superset of). A ladder fixes it structurally: a fixed cost that
+// is equal at every rung cancels out of a log-log SLOPE entirely rather than being
+// subtracted from it, and a slope needs several points to move, so a single jittery cell
+// cannot flip it. bench/cpp_std/README.md records the numbers behind all of that.
+//
+// WHY ELEMENT TYPES ARE THE AXIS. This corpus exists to measure GENERIC INSTANTIATION, the
+// shape an int-only generated corpus cannot produce. The number of
+// distinct element types is exactly the quantity instantiation cost should be proportional
+// to: N types means N specializations of the exerciser and N of the whole Array<T> API, on
+// both sides. Linear is the correct answer here, and anything superlinear is a defect in
+// whichever compiler shows it, however small it is today.
+//
+// WHY `PHORM_FORCE_RECOMPILE=1` IS NOT OPTIONAL. Warm, phorm reuses array.pmod, which
+// already publishes 644 specializations, so the exerciser reuses Array<int> wholesale and
+// adds 6 backend jobs to a 72-job compile. That measures module reuse against header
+// re-instantiation, not compiler speed. Forcing the recompile is what makes the Phorm side
+// do the work a C++ header does per TU.
+//
+// WHY PHORM RUNS SERIAL BY DEFAULT. Each C++ TU is single-threaded; phorm's compile pool is
+// not. Crediting phorm for the pool in a column next to two single-threaded compilers
+// compares different machines, so the pool is off unless --parallel says otherwise. It is
+// worth reporting, just labelled: parallel and serial differed by ~2x on this corpus.
+import std;
+import process;
+import args;
+import fs;
+import pipeline;    // powercfg_pin, run_pinned_ex, trimmed_mean, cov_pct, record_round,
+                    // render_table, phorm_exe, _win, split_csv, splice_into_template
+import ladder_fit;  // fit_exponent / shape_of_series -- shared with the other ladder drivers
+import results_db;  // tu_result: this run recorded for a like-for-like before/after
+import native_cc;   // cc_flags -- the ONE definition of the reference compilers' flags,
+                    // shared with native.phorm / disasm.phorm / codegen_compare. Used by the
+                    // EXECUTION axis only; see exec_build for why the compile axis must not.
+
+const string OUTDIR  = "trace/cpp_std_ladder";
+const string CORPUS  = "bench/cpp_std";
+// Not const: `--modpath` replaces it, so an A/B of a module-source change (a copy of the
+// modules dir with one edit) runs through this driver with its paired C++ column.
+string MODPATH = "bench/cpp_std;bench;scripts/modules";
+// `--row-iters row=N,...`: command-line overrides of all_mods()' per-row counts, applied to
+// every selected module that measures the row (effective_row_iters). The runner loops that
+// row N times (tu_iters.hpp / tu_iters.phorm).
+string[] ROW_ITERS;
+// `--rebuild`: ignore the twin stamps (exec_build) for anything their key cannot see.
+bool FORCE_REBUILD = false;
+const string TMPL    = "bench/cpp_std_report_template.html";
+
+// The --modules default, spelled ONCE. It must name every module all_mods() returns. The
+// "no such module" path derives its list from all_mods() directly rather than repeating this,
+// so a ported module that is added to all_mods() and forgotten here shows up as a missing
+// column in the table -- visible -- rather than as a wrong error message.
+const string MODS_DEFAULT =
+    "array,deque,small_array,bitset,umap,uset,oset,omap,span,stable_array,ring_array,priority_queue,string";
+
+// One column of the table: which compiler, at which level.
+struct Cfg {
+    string name;     // column header, and the JSON key
+    string kind;     // "phorm" | "gcc" | "clang" -- selects the command line shape
+    string olevel;   // "-O0" / "-O1" / "-O2"
+    bool legacy;     // phorm only: PHORM_SSA_REGALLOC=0, the -O0 fast-path allocator
+    string flags;    // phorm only: comma-separated `name=value` specs, each passed as `--flag`
+    // --scalar: every vectorizer off (native_cc's matched sets), a compile-axis column only --
+    // the execution axis is scalar on every side already.
+    bool scalar;
+};
+
+function Cfg(string name, string kind, string olevel, bool legacy, string flags) -> Cfg {
+    Cfg result;
+    result.name = name;
+    result.kind = kind;
+    result.olevel = olevel;
+    result.legacy = legacy;
+    result.flags = flags;
+    result.scalar = false;
+    return result;
+}
+
+// A column with every vectorizer off: Phorm's through `--flag`s, a reference's through its own
+// switches (native_cc, one definition for both sides).
+function ScalarCfg(string name, string kind, string olevel) -> Cfg {
+    string specs = "";
+    if (kind == "phorm") {
+        for phorm_scalar_specs() : s {
+            if (!empty(specs)) { specs << ","; }
+            specs << s;
+        }
+    }
+    Cfg result = Cfg(name, kind, olevel, false, specs);
+    result.scalar = true;
+    return result;
+}
+
+// The column `c` is recorded under in the results database. The header is a presentation
+// string; `kind` and `olevel` are the real axes. The legacy-allocator column is its own
+// `phorm-legacy`: keyed by kind alone, phorm-O0L and phorm-O0 would share `-O0#phorm` and
+// whichever the map yielded last would overwrite the other. A --scalar column is `+scalar`,
+// and a --phorm-flags twin carries its flags, for the same reason: keyed by kind alone each
+// would overwrite its baseline's row. `phorm` means the default allocator at every level.
+function db_column(Cfg c) -> string {
+    string kind = c.legacy ? string("phorm-legacy") : c.kind;
+    if (c.scalar) { return kind + "+scalar"; }
+    if (!empty(c.flags)) { kind += "+" + c.flags; }
+    return kind;
+}
+
+// The compile cells of `from` (keyed `tag#column`, in ms) as results-table rows in `tu`, in us:
+// `<tag>/compile/<level>#<col>` for a container's compile (`module` empty), else
+// `<module>/<tag>/<level>#<col>` (a ladder rung).
+function add_compile_rows(umap<string, double[]>* tu, umap<string, double[]>* from, Cfg[] cfgs,
+                          string module) -> void {
+    for *from : key, vals {
+        size_t hash_at = rfind(key, '#');
+        if (hash_at == NPOS) { continue; }
+        Cfg c;
+        if (!cfg_named(cfgs, substr(key, hash_at + 1), &c)) { continue; }
+        string tag = substr(key, 0, hash_at);
+        string path = empty(module) ? tag + "/compile" : module + "/" + tag;
+        double[] us;
+        for vals : v { push(us, v * 1000.0); }
+        set(tu, path + "/" + c.olevel + "#" + db_column(c), us);
+    }
+}
+
+// The column of `cfgs` whose header is `name`, in *out; false when none is.
+function cfg_named(Cfg[] cfgs, string name, Cfg* out) -> bool {
+    for cfgs : c {
+        if (c.name == name) {
+            *out = c;
+            return true;
+        }
+    }
+    return false;
+}
+
+// On the command line rather than in the environment: CLI is the top of env < config < CLI,
+// so nothing in the shell can override the arm under test.
+function push_flag_args(string[]* a, Cfg c) -> void {
+    for split_csv(c.flags) : spec {
+        push(a, "--flag");
+        push(a, spec);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generating the rungs
+// ---------------------------------------------------------------------------
+
+// Rung tags are ZERO-PADDED because `all_tags` is an oset<string> and render_table walks it
+// in sorted order: unpadded, "n16" sorts before "n2" and the table rows come out shuffled
+// relative to the axis they plot against.
+function tag_for(size_t n) -> string {
+    string d = to_string(n);
+    string o = "n";
+    while (len(o) + len(d) < 4) { push_back(&o, '0'); }
+    return o + d;
+}
+
+// N distinct element types, each OWNING (an `int[]` field), each with its own `==`.
+//
+// Distinct types are the point: N of them force N specializations of the exerciser and of
+// the whole Array<T> API. They are deliberately the SAME SHAPE as each other so the axis
+// varies one quantity -- mixing shapes per rung would confound type COUNT with type
+// COMPLEXITY.
+//
+// Owning rather than scalar because that is the expensive, representative shape: it forces
+// the per-element assign path and real destructor recursion, which is the reason this
+// corpus exists.
+//
+// NOTE: built with plain concatenation, NOT backtick interpolation. `{` opens an
+// interpolation and there is no `{{` escape, so generated source full of braces cannot use
+// the sigil form at all.
+function gen_phorm_src(size_t n) -> string {
+    string s = "// GENERATED by bench/cpp_std_compile.phorm -- do not edit.\n";
+    s += "import array;\n";
+    s += "import exercise;\n\n";
+    for 0..n : i {
+        string t = "E" + to_string(i);
+        s += "struct " + t + " { int a; int[] tags; };\n";
+        s += "operator == (" + t + " x, " + t + " y) -> bool { return x.a == y.a; }\n";
+    }
+    s += "\nfunction main() -> int {\n    size_t acc = 0;\n";
+    for 0..n : i {
+        string t = "E" + to_string(i);
+        string v = to_string(i);
+        s += "    " + t + " a" + v + "; a" + v + ".a = 1;\n";
+        s += "    " + t + " b" + v + "; b" + v + ".a = 2;\n";
+        s += "    acc += exercise(a" + v + ", b" + v + ");\n";
+    }
+    s += "    return int(acc % 127);\n}\n";
+    return s;
+}
+
+// The C++ twin of gen_phorm_src: same type count, same shape, same call order.
+function gen_cpp_src(size_t n) -> string {
+    string s = "// GENERATED by bench/cpp_std_compile.phorm -- do not edit.\n";
+    s += "#include \"exercise.hpp\"\n\nnamespace {\n\n";
+    for 0..n : i {
+        string t = "E" + to_string(i);
+        s += "struct " + t + " { int a; pstd::Array<int> tags;\n";
+        s += "    bool operator==(const " + t + "& o) const { return a == o.a; } };\n";
+    }
+    s += "\n}  // namespace\n\nint main() {\n    size_t acc = 0;\n";
+    for 0..n : i {
+        string t = "E" + to_string(i);
+        string v = to_string(i);
+        s += "    " + t + " a" + v + "; a" + v + ".a = 1;\n";
+        s += "    " + t + " b" + v + "; b" + v + ".a = 2;\n";
+        s += "    acc += pbench::exercise<" + t + ">(a" + v + ", b" + v + ");\n";
+    }
+    s += "    return static_cast<int>(acc & 0x7f);\n}\n";
+    return s;
+}
+
+// Rung 0 is the FIXED-COST FLOOR, and it is the checked-in baseline_tu pair rather than a
+// generated empty program: those files are already the reviewed statement of "same imports,
+// zero use", and a second definition of the floor is a second thing to keep in sync.
+function src_path(size_t n, bool cpp) -> string {
+    string ext = cpp ? string(".cpp") : string(".phorm");
+    if (n == 0) { return CORPUS + "/baseline_tu" + ext; }
+    return OUTDIR + "/L" + to_string(n) + ext;
+}
+
+function write_rungs(size_t[] rungs) -> bool {
+    for rungs : n {
+        if (n == 0) { continue; }
+        FsResult<bool> a = write_text(src_path(n, false), gen_phorm_src(n));
+        if (a.tag != FsResult<bool>::ok) {
+            print(`  could not write the phorm rung for n={n}`);
+            return false;
+        }
+        FsResult<bool> b = write_text(src_path(n, true), gen_cpp_src(n));
+        if (b.tag != FsResult<bool>::ok) {
+            print(`  could not write the cpp rung for n={n}`);
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Running one cell
+// ---------------------------------------------------------------------------
+
+// Takes the two SOURCE PATHS rather than a rung, so the generated ladder rungs and the
+// checked-in per-module `*_tu` pairs share one definition of "how this config compiles a
+// translation unit". A second copy would be one more place for the module columns and the
+// ladder columns to stop measuring the same thing.
+function argv_for_paths(Cfg c, string phormSrc, string cppSrc) -> string[] {
+    string[] a;
+    if (c.kind == "phorm") {
+        push(a, phorm_exe());
+        push(a, c.olevel);
+        push(a, string("--norun"));       // compile only; nothing is executed
+        // FAIRNESS, not tuning. `pair.phorm` bundles `Pair<K,V>` with the `{}` map-literal
+        // sigil, and the sigil parses brace bodies as text, so it imports `string` -- 106.5 ms
+        // and 206 backend jobs on its own, about HALF of umap_tu's entire compile wall, for a
+        // macro this TU never invokes. C++ CANNOT EXPRESS THAT SIGIL AT ALL: `pair.hpp` ports
+        // the type and deliberately not the handler, and includes no <string>. Leaving it in
+        // makes the umap row measure an import graph rather than instantiation.
+        //
+        // Same rule as the corpus's "import ONLY what the corpus uses". Harmless
+        // for the other four modules, which never reach `pair`.
+        push(a, string("--define=NO_MAP_LITERAL"));
+        // The SAME rule for the backtick sigil, which `string.phorm` owns. It is a COMPTIME
+        // MACRO and C++ has no such facility, so `string.hpp` ports the two types and not the
+        // handler -- there is nothing on the other side to compare it against. Measured cost of
+        // the gate on a bare `import string;` at -O0 serial: 69.9 ms / 206 backend jobs down to
+        // 59.9 ms / 196, so about 14% and ten functions. MINOR, and stated as minor: unlike the
+        // map-literal case, the bulk of what `string` costs to compile is the string TYPE, which
+        // the port does have an equivalent for. This makes the row like-for-like; it does not
+        // transform it.
+        //
+        // Every *_tu.phorm must therefore avoid backticks, which they already do -- they return
+        // `int(acc) - <predicted>` rather than printing, for the separate reason that a compile
+        // TU should not pay for `io`.
+        push(a, string("--define=NO_STRING_INTERP"));
+        push_flag_args(&a, c);
+        push(a, _win(phormSrc));
+        return a;
+    }
+    push(a, c.kind == "gcc" ? string("g++") : string("clang++"));
+    push(a, c.olevel);
+    if (c.scalar) { for cc_novec_flags(c.kind) : f { push(a, f); } }
+    // C++20 for `<bit>`: bitset.hpp's word scans need popcount and
+    // countr_zero, and `countr_zero(uint64_t{0}) == 64` is the same contract Phorm's `bits`
+    // gets from TZCNT, which bitset's find_next relies on.
+    //
+    // A LADDER MEASURED UNDER -std=c++17 IS NOT COMPARABLE TO ONE MEASURED HERE: the standard
+    // version moves the C++ side's own compile cost, so re-measure a baseline rather than
+    // diffing across a change of standard.
+    push(a, string("-std=c++20"));
+    push(a, string("-I") + CORPUS);
+    push(a, string("-c"));               // compile only; no link
+    push(a, cppSrc);
+    push(a, string("-o"));
+    push(a, OUTDIR + "/o.obj");
+    return a;
+}
+
+function argv_for(Cfg c, size_t n) -> string[] {
+    return argv_for_paths(c, src_path(n, false), src_path(n, true));
+}
+
+// NOTE ON FLAGS: this deliberately does NOT use native_cc's `cc_flags`. Those flags
+// (-fwrapv, -funroll-loops, -fno-tree-vectorize) exist to make CODEGEN comparable for the
+// runtime bench, and every one of them changes compile time. -funroll-loops is gcc-only
+// there, so importing that set would hand gcc's column a flag clang's does not get and make
+// this table measure flag policy instead of compiler speed. A compile-time comparison needs
+// the plainest command line that reaches the same work on both sides.
+function opts_for(Cfg c, u64 mask, bool parallel) -> RunOpts {
+    RunOpts o = RunOpts();
+    o.affinity_mask = mask;
+    o.timeout_ms = 900000;
+    if (c.kind != "phorm") { return o; }
+    push(o.env_keys, string("PHORM_MODULES_PATH"));
+    push(o.env_vals, MODPATH);
+    // See the header: warm pmod reuse makes this a module-reuse measurement.
+    push(o.env_keys, string("PHORM_FORCE_RECOMPILE"));
+    push(o.env_vals, string("1"));
+    if (!parallel) {
+        push(o.env_keys, string("PHORM_PARALLEL_THREADS"));
+        push(o.env_vals, string("1"));
+    }
+    push(o.env_keys, string("PHORM_SSA_REGALLOC"));
+    push(o.env_vals, c.legacy ? string("0") : string("1"));
+    return o;
+}
+
+// Wall milliseconds for one compile, or 0.0 if it did not succeed.
+//
+// A FAILED COMPILE MUST NOT READ AS A FAST ONE. That is the whole reason exit_code and
+// stderr are inspected here: a compiler that rejects the source exits quickly, and a
+// harness that times it anyway records the fastest cell in the table. The 0.0 is dropped by
+// fit_exponent (a non-positive point has no exponent) rather than plotted as a low value.
+function time_ms_of(Cfg c, string phormSrc, string cppSrc, string label,
+                    u64 mask, bool parallel) -> double {
+    string[] a = argv_for_paths(c, phormSrc, cppSrc);
+    RunOpts o = opts_for(c, mask, parallel);
+    auto t0 = timer_start();
+    RunOutcome r = run_pinned_ex(a, o);
+    double us = timer_elapsed_us(t0);
+    if (!r.started) {
+        print(`  {c.name} {label}: never started`);
+        return 0.0;
+    }
+    if (r.exit_code != 0) {
+        print(`  {c.name} {label}: rc={r.exit_code}`);
+        print(`    {substr(r.err, 0, 400)}`);
+        return 0.0;
+    }
+    return us / 1000.0;
+}
+
+function time_ms(Cfg c, size_t n, u64 mask, bool parallel) -> double {
+    return time_ms_of(c, src_path(n, false), src_path(n, true), `n={n}`, mask, parallel);
+}
+
+// ---------------------------------------------------------------------------
+// The MODULES, and the per-module measurement
+// ---------------------------------------------------------------------------
+// The ladder measures ONE container (it generates its rungs from `exercise.hpp`, so it is
+// Array<T> by construction) and `run_tu` executes that same one. Everything below exists so
+// the other ported containers are measured at all: `deque`, `small_array` and `bitset` each
+// have a checked-in compile TU and an execution twin.
+//
+// A module contributes ONE compile point, not a ladder. The ladder's extra rungs buy a fitted
+// exponent over the element-type axis, which is a property of the compiler's instantiation
+// cost and not of the container; asking it once per container would multiply the corpus's
+// cost by four to re-answer the same question.
+struct Mod {
+    string name;       // table prefix, and what --modules matches
+    string tu;         // compile TU basename, in CORPUS, without extension
+    string run;        // execution TU basename, or "" when the module has no execution twin
+    string row_iters;  // per-row iteration counts, `row=N,...`; see all_mods()
+};
+
+function Mod(string name, string tu, string run, string row_iters) -> Mod {
+    Mod result;
+    result.name = name;
+    result.tu = tu;
+    result.run = run;
+    result.row_iters = row_iters;
+    return result;
+}
+
+// `array`'s execution twin is spelled `run_tu`, not `run_array_tu`:
+// `bench/codegen_compare.phorm --kernel run_tu` resolves it by that name.
+//
+// ROW ITERATIONS: each row loops so its fastest -O2 C++ column takes ~30 ms, the budget the
+// walk rows measure at 1-3% CoV. One shared count puts rows ~50x apart: `lookup` runs
+// 1.5-4.6 s a cell while `string.build` runs 1.5 ms. Calibrated from a run of all 13
+// containers at 5000: count = 5000 * 30 ms / (that row's fastest -O2 C++ time), two
+// significant digits, raised at most 10x (a C++-only win would otherwise grow the phorm side
+// without bound). Rows the C++ side folds to microseconds (`string.sso`, `span.lifecycle`)
+// stay at 5000. Execution per round: ~80 s -> ~18 s over six of the nine columns.
+// Re-derive when a workload changes, not when a compiler does.
+function all_mods() -> Mod[] {
+    Mod[] m;
+    push(m, Mod("array", "array_tu", "run_tu",
+                "lifecycle=1200,traverse=17000,traverse_checked=17000"));
+    push(m, Mod("deque", "deque_tu", "run_deque_tu",
+                "lifecycle=760,traverse=11000"));
+    push(m, Mod("small_array", "small_array_tu", "run_small_array_tu",
+                "lifecycle=27000,traverse=17000,traverse_checked=13000"));
+    push(m, Mod("bitset", "bitset_tu", "run_bitset_tu",
+                "lifecycle=50000,probe=8700,scan=7700"));
+    push(m, Mod("umap", "umap_tu", "run_umap_tu",
+                "lifecycle=10000,lookup=1900,lookup_miss=1600,walk=2100"));
+    push(m, Mod("uset", "uset_tu", "run_uset_tu",
+                "lifecycle=11000,lookup=2000,lookup_miss=1300,walk=2200"));
+    push(m, Mod("oset", "oset_tu", "run_oset_tu",
+                "lifecycle=9700,lookup=97,walk=4300,walk_cond=4400,walk_for=3500,walk_for_cond=3500"));
+    push(m, Mod("omap", "omap_tu", "run_omap_tu",
+                "lifecycle=7900,lookup=96,walk=2700,walk_cond=2700,walk_for=2800,walk_for_cond=2700"));
+    push(m, Mod("span", "span_tu", "run_span_tu",
+                "lifecycle=5000,traverse=26000"));
+    push(m, Mod("stable_array", "stable_array_tu", "run_stable_array_tu",
+                "lifecycle=31000,traverse=3500"));
+    push(m, Mod("ring_array", "ring_array_tu", "run_ring_array_tu",
+                "lifecycle=17000,traverse=13000,traverse_checked=9800"));
+    push(m, Mod("priority_queue", "priority_queue_tu", "run_priority_queue_tu",
+                "lifecycle=8300,pop=130,push=1000"));
+    push(m, Mod("string", "string_tu", "run_string_tu",
+                "build=50000,lifecycle=18000,search=25000,sso=5000,sv_traverse=37000"));
+    return m;
+}
+
+// The per-row counts one module actually runs with: its table, with each `--row-iters`
+// entry replacing the row of the same name.
+function effective_row_iters(Mod m) -> string[] {
+    string[] out;
+    for split_csv(m.row_iters) : tok {
+        string entry = string(tok);
+        string row = substr(entry, 0, find(entry, '='));
+        for ROW_ITERS : o {
+            if (substr(o, 0, find(o, '=')) == row) { entry = o; }
+        }
+        push(out, entry);
+    }
+    return out;
+}
+
+// Wall milliseconds to compile one module's checked-in compile TU under this config. A
+// SINGLE POINT, and it needs no baseline subtraction the way a rung does: the four TUs are
+// compared to EACH OTHER and to the other language's twin, both of which pay the same fixed
+// cost, so the floor cancels without being measured.
+function mod_compile_ms(Cfg c, Mod m, u64 mask, bool parallel) -> double {
+    return time_ms_of(c, CORPUS + "/" + m.tu + ".phorm", CORPUS + "/" + m.tu + ".cpp",
+                      m.name, mask, parallel);
+}
+
+// ---------------------------------------------------------------------------
+// Axis 2: EXECUTION
+// ---------------------------------------------------------------------------
+// The ladder above answers "how fast did it COMPILE", which alone is the wrong half to
+// quote: a compiler wins a compile-time table by not optimizing and pays for it at run
+// time. Both axes therefore report from one driver.
+//
+// The subjects are the checked-in `run_*` pairs, which already time themselves and already
+// print the BENCHRESULT/CHECKSUM lines pipeline harvests. Nothing here re-implements a
+// measurement: this links each C++ twin, runs both sides, and reads their output.
+//
+// ONE element type per module, not the ladder's N. Execution speed does not depend on how
+// many distinct types were instantiated, so the rung axis would multiply cost and answer
+// nothing.
+function runsrc(Mod m) -> string { return CORPUS + "/" + m.run; }
+
+// THE TAGS ARE PER MODULE, because the containers do not share a hot loop. `array`,
+// `small_array`, `deque` and `stable_array` are walked element-wise, so they report
+// `traverse`; `deque` and `stable_array` have no UNCHECKED accessor in either language (`at`
+// range-checks and `[]` forwards to it), so their checked row would be the same code twice
+// and is omitted. A `bitset` has no elements to walk at all -- its characteristic loops are
+// the word `scan` and the membership `probe`. A `umap` is PROBED rather than walked, and a
+// hit and a miss exit the probe loop differently (a miss walks to the first empty slot), so
+// it reports both.
+//
+// `stable_array`'s traverse asks a DIFFERENT QUESTION from the other element-wise ones, and
+// it is the only row in the corpus that does. Everywhere else indexing is a pointer add and
+// the row measures whether the accessor inlines; there, `at` decomposes the index into a
+// shelf and a box (a divide, an ilog2/LZCNT, two shifts), so the row measures whether that
+// ARITHMETIC hoists and strength-reduces out of a sequential walk.
+//
+// Across every module `lifecycle` means the same thing and carries the same caveat: it is
+// the container PLUS its allocator (phorm reaches PhormAllocator, the ports call std::malloc) and
+// is NOT evidence about codegen.
+function run_tags_for(Mod m) -> string[] {
+    string[] t;
+    // SPAN GETS NO `lifecycle` ROW, and it is the only module that does not. Every other
+    // module's exerciser allocates, which defeats constant folding; a span allocates nothing
+    // and its exerciser is pure with a loop-invariant argument, so the C++ side folds the
+    // whole loop and reports 0.3 us against phorm's 130 for identical work. The checksums
+    // still agree, because folding gets the right answer -- it just gets it at compile time.
+    // Recording that as a 400x codegen win would be nonsense, so the row is not collected.
+    // run_span_tu still EMITS it; this is what declines to read it.
+    if (m.name != "span") { push(t, string("lifecycle")); }
+    if (m.name == "bitset") {
+        push(t, string("scan"));
+        push(t, string("probe"));
+        return t;
+    }
+    if (m.name == "umap" || m.name == "uset") {
+        push(t, string("lookup"));
+        push(t, string("lookup_miss"));
+        // A hash container had NO traversal row while the ordered ones did, which left the
+        // iterator API as the one part of umap/uset with no codegen coverage -- and that is
+        // exactly where a by-value 16-byte iterator was costing a memcpy per step. The shape
+        // is its own thing, not a worse omap walk: a linear scan of the bucket array skipping
+        // empties, with no ancestor stack to hide the per-step cost behind.
+        push(t, string("walk"));
+        return t;
+    }
+    // An ordered container is DESCENDED and WALKED, not probed: `lookup` is a binary search
+    // per node plus a pointer hop per level, and `walk` drives the iterator's ancestor stack.
+    // There is no miss row -- a tree descent that fails costs the same as one that succeeds,
+    // where a hash miss walks to the first empty slot and genuinely differs.
+    if (m.name == "oset" || m.name == "omap") {
+        push(t, string("lookup"));
+        // FOUR walk rows over two orthogonal axes, because comparing Phorm's HOISTED
+        // sentinel against C++'s IN-CONDITION one reads the difference as codegen. Axis 1 is the sentinel: a named `stop` local the compiler
+        // must prove invariant, versus end() in the condition, a temporary that dies at once
+        // and folds away. Axis 2 is the loop form: `while` with the step in the body versus a
+        // C-style `for` with it in the latch, which rotation and LICM see differently.
+        //
+        // Read them as a 2x2 per language. Rows that move together mean the spelling does not
+        // reach the codegen; rows that diverge mean it does, and by how much.
+        push(t, string("walk"));
+        push(t, string("walk_cond"));
+        push(t, string("walk_for"));
+        push(t, string("walk_for_cond"));
+        return t;
+    }
+    // A HEAP HAS NO TRAVERSAL WORTH MEASURING: walking the backing array in index order is
+    // reading an `Array<T>`, which `array` already measures, and it says nothing about this
+    // container. What drives a priority_queue is the COMPARATOR, so the rows are the two
+    // operations that call it -- `push` (sift up, usually one comparison) and `pop` (sift
+    // down, about log2(n) of them). Both sides store the comparator as a VALUE, so a
+    // comparison is an indirect call in both columns; see priority_queue.hpp for why it was
+    // NOT ported as a template parameter.
+    if (m.name == "priority_queue") {
+        push(t, string("push"));
+        push(t, string("pop"));
+        return t;
+    }
+    // `string` has no elements to walk, so no traverse row. Its four are: the exerciser
+    // (`lifecycle`), `search` (a BMH scan over a heap-backed haystack, THE codegen row), `sso`
+    // (short strings only -- the one row here that allocates nothing on either side, so it is
+    // pure codegen with no allocator component), and `build` (append across the SSO boundary,
+    // i.e. the growth path, kept out of `lifecycle` so it is not averaged away).
+    if (m.name == "string") {
+        push(t, string("search"));
+        push(t, string("sso"));
+        push(t, string("build"));
+        // STRING_VIEW had no row of its own, and the other three cannot stand in for it: they
+        // all take `string`, which is a CLEANUP type and therefore already borrowed, so they
+        // are blind to the by-value-versus-pointer receiver question entirely. A string_view
+        // is 16 bytes and cleanup-free, the one shape that pays a memcpy per call, so it
+        // needs a row that actually walks one.
+        push(t, string("sv_traverse"));
+        return t;
+    }
+    // A span has no checked accessor and nothing to walk but its own indexing, so `traverse`
+    // alone -- and no `lifecycle`, for the reason given at the top of this function.
+    if (m.name == "span") {
+        push(t, string("traverse"));
+        return t;
+    }
+    push(t, string("traverse"));
+    // NO `traverse_checked` FOR deque OR stable_array: in both, `[]` forwards to the
+    // range-checking `at` in both languages, so the second row would run identical code and
+    // report it twice under different names. Everywhere else `[]` is the UNCHECKED accessor,
+    // which is the difference the split exists to isolate.
+    if (m.name != "deque" && m.name != "stable_array") {
+        push(t, string("traverse_checked"));
+    }
+    return t;
+}
+
+// The table key. Module-qualified because two containers both report `traverse` and an
+// unqualified tag would silently collide in the store, averaging two different measurements
+// into one cell.
+function qtag(Mod m, string tag) -> string { return m.name + "." + tag; }
+
+function exec_exe(Cfg c, Mod m) -> string {
+    return OUTDIR + "/" + m.run + "_" + c.name + ".exe";
+}
+
+// Unlike the compile phase this LINKS (no `-c`): the artifact has to run. A failed build
+// returns false so the column is dropped rather than recording 0.0, which would read as the
+// fastest cell in the table.
+//
+// THIS USES cc_flags AND THE COMPILE AXIS DELIBERATELY DOES NOT. The two axes want opposite
+// things from the flag set and the reason is not symmetric:
+//
+//   - argv_for (axis 1) must NOT use them, because every one of those flags changes COMPILE
+//     TIME, and -funroll-loops is gcc-only, so importing the set would hand gcc's column a
+//     flag clang's does not get and make the table measure flag policy instead of speed.
+//   - exec_build (axis 2) MUST use them, because they exist to make CODEGEN comparable, and
+//     that is exactly what this axis measures. Without `-fwrapv` the C++ side exploits
+//     signed-overflow UB Phorm pins to wrap; without the vectorization flags gcc
+//     auto-vectorizes the traverse loop while Phorm emits scalar code.
+//
+// Measured, the reason this is not a style preference: g++ -O2 on run_tu's `traverse` row
+// is 2424 us plain and 4417.9 us with these flags. The plain number shows phorm 1.54x
+// SLOWER than gcc on the codegen row; the matched number shows phorm 1.25x FASTER. A
+// hardcoded flag list here would be another copy of a set that drifts.
+//
+// cc_flags pins -O2; this appends the config's own level and c++20 AFTER it,
+// and gcc/clang take the LAST occurrence of each, so one definition still governs the policy.
+//
+// STALENESS GATE, as native.phorm's: rebuilding all six twins of every module on every run
+// costs ~10.6 s a module, ~140 of the ~200 s of a one-round corpus run. A twin is current when its
+// stamp matches the exact command line, the compiler's version, and the content of its runner
+// and of EVERY header in the corpus -- the runners include one another's headers, so listing
+// all of them is simpler and safer than chasing includes. Uncertainty rebuilds.
+int TWINS_BUILT = 0;
+int TWINS_CURRENT = 0;
+function exec_build(Cfg c, Mod m, string ver, u64 mask) -> bool {
+    if (c.kind == "phorm") { return true; }   // phorm runs the .phorm directly
+    string[] a;
+    if (c.kind == "gcc") { push(a, "g++"); } else { push(a, "clang++"); }
+    for cc_flags(c.kind, false) : f { push(a, f); }
+    push(a, c.olevel);
+    push(a, "-std=c++20");
+    push(a, string("-I") + CORPUS);
+    push(a, runsrc(m) + ".cpp");
+    push(a, "-o");
+    push(a, exec_exe(c, m));
+
+    string[] inputs;
+    push(inputs, runsrc(m) + ".cpp");
+    oset<string> headers;
+    FsResult<Array<DirEntry>> ls = list_dir(CORPUS);
+    if (ls.tag == FsResult<Array<DirEntry>>::ok) {
+        for ls.ok : e { if (e.is_file && ends_with(e.name, ".hpp")) { add(headers, e.path); } }
+    }
+    for headers : h { push(inputs, h); }
+    string files = file_stamp_lines(inputs);
+    string want = "";
+    if (!empty(files) && !empty(ver)) {
+        want << "compiler=" << ver << "\ncmd=";
+        for a : arg { want << arg << " "; }
+        want << "\n" << files;
+    }
+    string stamp = exec_exe(c, m) + ".stamp";
+    if (!FORCE_REBUILD && stamp_current(exec_exe(c, m), stamp, want)) {
+        ++TWINS_CURRENT;
+        return true;
+    }
+
+    RunOpts o = RunOpts();
+    o.affinity_mask = mask;
+    o.timeout_ms = 900000;
+    RunOutcome r = run_pinned_ex(a, o);
+    if (!r.started || r.exit_code != 0) {
+        print(`  {c.name}/{m.name}: {m.run} build FAILED, column dropped`);
+        print(`    {substr(r.err, 0, 400)}`);
+        return false;
+    }
+    ++TWINS_BUILT;
+    if (!empty(want)) { must(write_text(stamp, want)); }
+    return true;
+}
+
+// PHORM_JIT=1 is pinned: the JIT is the default, but a stray PHORM_JIT=0 would make this
+// measure the interpreter, which is not phorm's codegen. PHORM_TRACK_ALLOCS=0 is the other:
+// the allocation tracker is on by default in Release, records every phorm-heap alloc/free, and
+// the C++ twins have nothing like it -- run without configs/bench.conf, the omap/oset
+// `lifecycle` rows read +91% and string `build` +88%. Pinned
+// here rather than trusted to the caller's environment. PHORM_FORCE_RECOMPILE and
+// PHORM_PARALLEL_THREADS are deliberately absent -- both are compile-phase fairness knobs,
+// and the compile here happens outside the timed region.
+// `per_row` applies the module's row-iteration table; without it every row runs `iters`.
+function exec_run(Cfg c, Mod m, size_t iters, bool per_row, u64 mask) -> RunOutcome {
+    string[] rows;
+    if (per_row) { rows = effective_row_iters(m); }
+    string[] a;
+    RunOpts o = RunOpts();
+    o.affinity_mask = mask;
+    o.timeout_ms = 900000;
+    if (c.kind == "phorm") {
+        push(a, phorm_exe());
+        push(a, c.olevel);
+        // Phorm's vectorizers off, as cc_flags(kind, false) turns the twins' off (exec_build):
+        // a vectorized Phorm column beside scalar C++ is the drift native_cc exists to stop.
+        for phorm_scalar_flags() : f { push(a, f); }
+        push_flag_args(&a, c);
+        push(a, _win(runsrc(m) + ".phorm"));
+        push(a, to_string(iters));
+        for rows : r { push(a, r); }
+        push(o.env_keys, string("PHORM_MODULES_PATH"));
+        push(o.env_vals, MODPATH);
+        push(o.env_keys, string("PHORM_JIT"));
+        push(o.env_vals, string("1"));
+        push(o.env_keys, string("PHORM_TRACK_ALLOCS"));
+        push(o.env_vals, string("0"));
+        push(o.env_keys, string("PHORM_SSA_REGALLOC"));
+        push(o.env_vals, c.legacy ? string("0") : string("1"));
+    } else {
+        push(a, _win(exec_exe(c, m)));
+        push(a, to_string(iters));
+        for rows : r { push(a, r); }
+    }
+    return run_pinned_ex(a, o);
+}
+
+// One pass over every config, checking they all computed the same thing. A miscompile that
+// deletes work reports as a WIN, and this cross-language checksum is the only thing between
+// this table and that reading. Doubles as the warm pass.
+// The reference is the FIRST config of each module, compared within that module only: two
+// containers have no reason to agree with each other, and only the same workload run by a
+// different compiler is a meaningful comparison.
+//
+// Every row runs WARM_ITERS times here, not its measured count. Checksums only have to agree
+// across configs running the same counts, and three iterations still repeat each loop body;
+// warming (twin builds, module loads, page-in) does not depend on iterations. At the measured
+// counts this pass would cost as much as a round.
+const size_t WARM_ITERS = 3;
+function exec_check(Cfg[] cfgs, Mod[] mods, u64 mask) -> bool {
+    bool ok = true;
+    for mods : m {
+        string[] rt = run_tags_for(m);
+        umap<string, double> ref;
+        string refcfg = "";
+        for cfgs : c {
+            RunOutcome r = exec_run(c, m, WARM_ITERS, false, mask);
+            if (!r.started || r.exit_code != 0) {
+                print(`  {c.name}/{m.name}: {m.run} did not run (rc={r.exit_code})`);
+                print(`    {substr(r.err, 0, 300)}`);
+                ok = false;
+                continue;
+            }
+            if (empty(refcfg)) {
+                refcfg = c.name;
+                for rt : t { set(&ref, t, harvested_value(r.out, "CHECKSUM ", t)); }
+                continue;
+            }
+            for rt : t {
+                double got = harvested_value(r.out, "CHECKSUM ", t);
+                if (got != *get(&ref, t)) {
+                    print(`  CHECKSUM MISMATCH {m.name}.{t}: {c.name}={got} vs {refcfg}={*get(&ref, t)}`);
+                    ok = false;
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------
+
+function trimmed_or_zero(umap<string, double[]>* data, string key) -> double {
+    if (!contains(data, key)) { return 0.0; }
+    return trimmed_mean(*get(data, key));
+}
+
+function cov_or_zero(umap<string, double[]>* data, string key) -> double {
+    if (!contains(data, key)) { return 0.0; }
+    return cov_pct(*get(data, key));
+}
+
+// A flat numeric document: every key is one of our own identifiers and every value is a
+// number, so there is nothing to escape and the `json` module's serializer would add a
+// dependency without removing any logic.
+function json_array_of(double[] vals) -> string {
+    string s = "[";
+    for vals : v, i {
+        if (i > 0) { s += ","; }
+        s += to_string(v);
+    }
+    return s + "]";
+}
+
+function build_json(umap<string, double[]>* data, Cfg[] cfgs, size_t[] rungs,
+                    bool parallel) -> string {
+    string j = "{\n";
+    j += "  \"axis\": \"element types\",\n";
+    j += "  \"phorm_parallel\": " + (parallel ? string("true") : string("false")) + ",\n";
+    j += "  \"rungs\": [";
+    for rungs : n, i {
+        if (i > 0) { j += ","; }
+        j += to_string(n);
+    }
+    j += "],\n  \"configs\": [\n";
+    for cfgs : c, ci {
+        double floorMs = trimmed_or_zero(data, tag_for(0) + "#" + c.name);
+        // xs/ys hold the FITTED points only: rung 0 is the floor being subtracted, not a
+        // point on the curve, and log(0) has no value anyway.
+        double[] xs; double[] ys;
+        string cells = "";
+        for rungs : n, ri {
+            string key = tag_for(n) + "#" + c.name;
+            double tm = trimmed_or_zero(data, key);
+            double marg = tm - floorMs;
+            if (ri > 0) { cells += ",\n"; }
+            cells += "      {\"rung\": " + to_string(n)
+                   + ", \"total_ms\": " + to_string(tm)
+                   + ", \"marginal_ms\": " + to_string(marg)
+                   + ", \"cov_pct\": " + to_string(cov_or_zero(data, key))
+                   + ", \"samples\": " + (contains(data, key)
+                                          ? json_array_of(*get(data, key))
+                                          : string("[]"))
+                   + "}";
+            if (n > 0 && marg > 0.0) { push(xs, double(*n)); push(ys, marg); }
+        }
+        size_t used = 0;
+        double e = fit_exponent(xs, ys, &used);
+        if (ci > 0) { j += ",\n"; }
+        j += "    {\"name\": \"" + c.name + "\""
+           + ", \"kind\": \"" + c.kind + "\""
+           + ", \"olevel\": \"" + c.olevel + "\""
+           + ", \"floor_ms\": " + to_string(floorMs)
+           + ", \"exponent\": " + to_string(e)
+           + ", \"shape\": \"" + shape_of_series(e, used, ys) + "\""
+           + ", \"cells\": [\n" + cells + "\n    ]}";
+    }
+    j += "\n  ]\n}\n";
+    return j;
+}
+
+// The terminal summary. The HTML report is the readable artifact; this exists so a run in a
+// terminal still states its own conclusion without opening a browser.
+function print_exponents(umap<string, double[]>* data, Cfg[] cfgs, size_t[] rungs) -> void {
+    print("");
+    print("marginal ms per rung (total minus the rung-0 floor), then the fitted exponent");
+    // Numbers right-aligned (pad_left), so the decimal points line up down a column.
+    string hdr = "  " + pad_right("config", 12) + pad_left("floor", 10);
+    for rungs : n { if (n > 0) { hdr += pad_left(`n={n}`, 10); } }
+    print(hdr + pad_left("exp", 8) + "  shape");
+    for cfgs : c {
+        double floorMs = trimmed_or_zero(data, tag_for(0) + "#" + c.name);
+        string row = "  " + pad_right(c.name, 12) + pad_left(to_fixed(floorMs, 1), 10);
+        double[] xs; double[] ys;
+        for rungs : n {
+            if (n == 0) { continue; }
+            double marg = trimmed_or_zero(data, tag_for(n) + "#" + c.name) - floorMs;
+            row += pad_left(to_fixed(marg, 1), 10);
+            if (marg > 0.0) { push(xs, double(*n)); push(ys, marg); }
+        }
+        size_t used = 0;
+        double e = fit_exponent(xs, ys, &used);
+        print(row + pad_left(to_fixed(e, 2), 8) + "  " + shape_of_series(e, used, ys));
+    }
+}
+
+// Marginal compile ms for one config at one rung: its total minus its OWN rung-0 floor.
+// The floor is the fixed cost (startup, module load or header parse) and is equal at every
+// rung, so subtracting it is what leaves the container work.
+function marginal(umap<string, double[]>* data, string cfgName, size_t rung) -> double {
+    return trimmed_or_zero(data, tag_for(rung) + "#" + cfgName)
+         - trimmed_or_zero(data, tag_for(0) + "#" + cfgName);
+}
+
+// "1.52x faster" / "2.63x slower", always from phorm's point of view. Lower is better on
+// BOTH axes here (ms to compile, us to run), so one helper serves both.
+function vs_text(double mine, double theirs) -> string {
+    if (mine <= 0.0 || theirs <= 0.0) { return "n/a"; }
+    if (mine < theirs) { return to_fixed(theirs / mine, 2) + "x faster"; }
+    return to_fixed(mine / theirs, 2) + "x slower";
+}
+
+// THE SUMMARY THE CORPUS EXISTS FOR: both axes, per opt level, phorm against the two
+// reference compilers at the SAME level.
+//
+// Grouped by level rather than printed as nine flat rows because the question is "at -O2,
+// how do the three compare on each axis", and a flat list makes the reader do that grouping
+// by eye. That is exactly how a compile-only table gets reported as though it answered the
+// codegen question.
+//
+// -O1 is absent because there is no phorm -O1 to pair against; the full tables above carry
+// gcc-O1 and clang-O1.
+// One row: a label, the three numbers, and phorm's ratio against each reference.
+function axis_row(string label, double pv, double gv, double kv) -> void {
+    print("    " + pad_right(label, 20)
+          + pad_left(to_fixed(pv, 1), 11) + pad_left(to_fixed(gv, 1), 11) + pad_left(to_fixed(kv, 1), 11)
+          + "   vs gcc " + vs_text(pv, gv) + ", vs clang " + vs_text(pv, kv));
+}
+
+function print_two_axis(umap<string, double[]>* comp, umap<string, double[]>* mcomp,
+                        umap<string, double[]>* ex, Mod[] mods,
+                        size_t topRung, bool haveComp, bool haveExec, bool haveScalar) -> void {
+    // Each group is a column-name suffix. `O2-scalar` (--scalar) is a compile-axis group only.
+    string[] levels;
+    push(levels, string("O0"));
+    push(levels, string("O2"));
+    if (haveScalar) { push(levels, string("O2-scalar")); }
+    print("");
+    print("TWO-AXIS SUMMARY -- phorm vs the reference compilers at the SAME level");
+    for levels : lv {
+        string p = "phorm-" + lv;
+        string g = "gcc-" + lv;
+        string k = "clang-" + lv;
+        print("");
+        print(`  ======== -{lv} ========`);
+        if (haveComp) {
+            print(`    -- ladder, marginal compile ms at n={topRung} (array only) --`);
+            axis_row("ladder ms", marginal(comp, p, topRung),
+                     marginal(comp, g, topRung), marginal(comp, k, topRung));
+        }
+        for mods : m {
+            print(`    -- {m.name} --`);
+            if (haveComp) {
+                axis_row("compile ms", trimmed_or_zero(mcomp, m.name + "#" + p),
+                         trimmed_or_zero(mcomp, m.name + "#" + g),
+                         trimmed_or_zero(mcomp, m.name + "#" + k));
+            }
+            if (!haveExec || lv == "O2-scalar") { continue; }
+            for run_tags_for(m) : t {
+                axis_row(t + " us", trimmed_or_zero(ex, qtag(m, t) + "#" + p),
+                         trimmed_or_zero(ex, qtag(m, t) + "#" + g),
+                         trimmed_or_zero(ex, qtag(m, t) + "#" + k));
+            }
+        }
+    }
+    print("");
+    print("    columns: phorm / gcc / clang. Lower is better on both axes.");
+    print("    -O2 compares a shared flag NAME, not a shared amount of optimization, so the");
+    print("    -O0 block is where a parity claim belongs.");
+    print("    `traverse` / `scan` are the CODEGEN rows. `lifecycle` includes the allocator");
+    print("    (phorm reaches PhormAllocator, the ports call std::malloc) and is NOT codegen evidence.");
+    print("    deque has no unchecked accessor in either language, so it has no checked row.");
+}
+
+// ---------------------------------------------------------------------------
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, with_default(str_opt("types", 't', "element-type counts, comma-separated"),
+                             "1,2,4,8,16"));
+    push(specs, with_default(int_opt("rounds", 'r', "measured rounds per cell"), "5"));
+    push(specs, with_default(str_opt("mask", 'm', "CPU affinity mask, hex"), "0"));
+    push(specs, flag("parallel", 'p', "let phorm use its compile pool (default serial)"));
+    push(specs, with_default(str_opt("json", 'j', "write the raw results JSON here"), ""));
+    push(specs, with_default(str_opt("html", 'H', "write the HTML report here"), ""));
+    push(specs, flag("render-only", 'R', "re-render the report from an existing JSON"));
+    // 5000, NOT run_tu's own default of 200. At 200 the timed region is ~0.3 ms and the
+    // phorm columns measured CoV 12-26% against gcc's 0.33%, which is too wide to support
+    // any codegen claim. At 5000 the region is milliseconds and the spread collapses.
+    //
+    // This is a PRECISION fix, not a fairness one: per-iteration cost falls with more
+    // iterations on BOTH sides (gcc 1.18 -> 0.475 us/iter, phorm 1.82 -> 0.705) and the
+    // RATIO barely moves, so the short region was not penalizing one language.
+    push(specs, with_default(int_opt("iters", 'i', "run_tu loop iterations per execution cell"),
+                             "5000"));
+    push(specs, flag("no-exec", 'X', "skip the execution axis, compile timings only"));
+    // The counterpart, and the one that makes an execution re-measure cheap. The compile
+    // ladder is 9 configs x 6 rungs x (1 warm + N rounds) process spawns and dominates the
+    // wall clock; the execution axis is 9 short runs per round. Re-checking a codegen number
+    // should not cost a full ladder.
+    push(specs, flag("no-compile", 'C', "skip the compile ladder, execution timings only"));
+    push(specs, flag("scalar", 0,
+                     "add -O2 compile columns with every compiler's vectorizers off (compile axis only)"));
+    push(specs, with_default(str_opt("modules", 'M', "which containers to measure"),
+                             MODS_DEFAULT));
+    // Recorded by DEFAULT, like native.phorm and for the same reason: a measurement you have
+    // to remember to save is one you mostly do not. Until `tu_result` existed there was no
+    // like-for-like before/after for the TWIN corpus at all -- only the kernels had one, so
+    // an oset claim rested on a probe plus a remembered older number.
+    push(specs, with_default(str_opt("db", 'D', "results database to append this run to"),
+                             "bench/results.db"));
+    push(specs, flag("no-db", 'N', "do not record this run (throwaway measurement)"));
+    push(specs, flag("rebuild", 0,
+                     "rebuild the C++ execution twins even when their stamps say they are current"));
+    push(specs, with_default(str_opt("modpath", 'P', "PHORM_MODULES_PATH for the phorm columns"),
+                             MODPATH));
+    push(specs, with_default(str_opt("levels", 'L', "optimization levels to measure, comma-separated"),
+                             "O0,O1,O2"));
+    push(specs, with_default(str_opt("phorm-flags", 0,
+                             "compiler flags (name=value,...) for a twin of each phorm column"), ""));
+    push(specs, with_default(str_opt("row-iters", 'W',
+                             "per-row iteration overrides, e.g. lookup=250,walk=5000"), ""));
+
+    ArgsResult<ArgResult> pr = parse_args(args_view(argc, argv), specs);
+    if (pr.tag != ArgsResult<ArgResult>::ok) {
+        print(`argument error: {pr.error}`);
+        return 2;
+    }
+    ArgResult a = pr.ok;
+    size_t rounds = get_int_or(&a, "rounds", 5);
+    size_t iters  = get_int_or(&a, "iters", 5000);
+    bool do_exec  = !get_flag(&a, "no-exec");
+    bool do_comp  = !get_flag(&a, "no-compile");
+    bool parallel = get_flag(&a, "parallel");
+    FORCE_REBUILD = get_flag(&a, "rebuild");
+    MODPATH       = get_str_or(&a, "modpath", MODPATH);
+    u64 mask      = parse_hex_u64(get_str_or(&a, "mask", "0"));
+    string jpath  = get_str_or(&a, "json", "");
+    string hpath  = get_str_or(&a, "html", "");
+    if (empty(jpath)) { jpath = OUTDIR + "/results.json"; }
+    if (empty(hpath)) { hpath = OUTDIR + "/report.html"; }
+
+    // Presentation is iterated far more often than measurement, and the sweep costs minutes.
+    // Re-rendering from the saved JSON keeps a template fix from forcing a re-measure -- and
+    // a re-measure would also silently change the numbers under the edit being reviewed.
+    if (get_flag(&a, "render-only")) {
+        // No `!` here: postfix propagation needs an enum-returning enclosing function, and
+        // main returns int.
+        FsResult<string> rj = read_text(jpath);
+        if (rj.tag != FsResult<string>::ok) {
+            print(`could not read {jpath}: {rj.error}`);
+            return 1;
+        }
+        FsResult<bool> rr = splice_into_template(TMPL, rj.ok, hpath);
+        if (rr.tag != FsResult<bool>::ok) {
+            print(`could not write the report: {rr.error}`);
+            return 1;
+        }
+        print(`wrote {hpath} from {jpath}`);
+        return 0;
+    }
+
+    // Rung 0 is the floor and is always measured; the CLI lists the real rungs.
+    size_t[] rungs;
+    push(rungs, 0);
+    for split_csv(get_str_or(&a, "types", "1,2,4,8,16")) : tok {
+        size_t v = size_t(parse_double_or_zero(tok));
+        if (v > 0) { push(rungs, v); }
+    }
+    // The rung count only has to satisfy the SLOPE, so both checks are scoped to the axis
+    // that fits one. Under --no-compile no exponent is computed and the rungs are unused.
+    if (do_comp) {
+        if (len(rungs) < 3) {
+            print("need at least two type counts for a slope");
+            return 2;
+        }
+        // Two points define a line exactly, so the "fit" has no residual and cannot disagree
+        // with the data -- it will confidently report QUADRATIC off two noisy cells. Say so
+        // rather than let the shape column look like a measurement.
+        if (len(rungs) < 4) {
+            print("  WARNING: 2 rungs -- the exponent is the line through them, not a fit");
+        }
+    }
+
+    must(mkdir(OUTDIR));
+    if (!write_rungs(rungs)) { return 1; }
+
+    Cfg[] cfgs;
+    // The FIRST column is render_table's reference, so the other columns read as a delta
+    // against it. Phorm's -O0 fast path is that reference deliberately: it is the
+    // configuration a compile-speed comparison is about.
+    push(cfgs, Cfg("phorm-O0L", "phorm", "-O0", true,  ""));
+    push(cfgs, Cfg("phorm-O0",  "phorm", "-O0", false, ""));
+    push(cfgs, Cfg("phorm-O2",  "phorm", "-O2", false, ""));
+    // --phorm-flags: a TWIN of each phorm column running with those flags, so a compiler flag
+    // is A/B'd in the same process spawns, rounds and rungs as its baseline.
+    string phormFlags = get_str_or(&a, "phorm-flags", "");
+    if (!empty(phormFlags)) {
+        Cfg[] twins;
+        for cfgs : c {
+            push(twins, Cfg(c.name + "+" + phormFlags, c.kind, c.olevel, c.legacy, phormFlags));
+        }
+        for twins : t { push(cfgs, t); }
+    }
+    push(cfgs, Cfg("gcc-O0",    "gcc",   "-O0", false, ""));
+    push(cfgs, Cfg("gcc-O1",    "gcc",   "-O1", false, ""));
+    push(cfgs, Cfg("gcc-O2",    "gcc",   "-O2", false, ""));
+    push(cfgs, Cfg("clang-O0",  "clang", "-O0", false, ""));
+    push(cfgs, Cfg("clang-O1",  "clang", "-O1", false, ""));
+    push(cfgs, Cfg("clang-O2",  "clang", "-O2", false, ""));
+    // --scalar: the -O2 compile with every compiler's vectorizers off, so the -O2 comparison can
+    // be read without vectorization policy in it (gcc's -O2 cost model declines most loops,
+    // clang's and Phorm's do not).
+    if (get_flag(&a, "scalar")) {
+        push(cfgs, ScalarCfg("phorm-O2-scalar", "phorm", "-O2"));
+        push(cfgs, ScalarCfg("gcc-O2-scalar",   "gcc",   "-O2"));
+        push(cfgs, ScalarCfg("clang-O2-scalar", "clang", "-O2"));
+    }
+
+    // --levels keeps only the columns at those optimization levels. The -O0 columns are most
+    // of the wall clock (lookup alone is ~3.6 s a cell there), so a question about -O2 codegen
+    // should not pay for them. Unknown levels are an error, as --modules' are.
+    string levels = get_str_or(&a, "levels", "O0,O1,O2");
+    for split_csv(levels) : tok {
+        if (tok != "O0" && tok != "O1" && tok != "O2") {
+            print(`unknown --levels entry '{tok}': expected O0, O1 or O2`);
+            return 2;
+        }
+    }
+    Cfg[] kept;
+    for cfgs : c {
+        for split_csv(levels) : tok {
+            if (c.olevel == "-" + string(tok)) { push(kept, c); }
+        }
+    }
+    cfgs = kept;
+
+    // Which modules this run covers. Unknown names are an ERROR naming what is available,
+    // not a silent skip: a typo that quietly measures three of four containers and prints a
+    // table that looks complete is the worst outcome here.
+    Mod[] mods;
+    string want = get_str_or(&a, "modules", MODS_DEFAULT);
+    for split_csv(want) : tok {
+        bool found = false;
+        for all_mods() : m {
+            if (m.name == tok) { push(mods, m); found = true; }
+        }
+        if (!found) {
+            // DERIVED from all_mods(), never spelled out again. A hand-written copy of this
+            // list is one more place to forget when a module is ported, and the copy that
+            // goes stale is the one that only prints on the error path -- so it would tell a
+            // user a freshly added module does not exist.
+            string known;
+            for all_mods() : mm {
+                if (len(known) > 0) { known += ", "; }
+                known += mm.name;
+            }
+            print(`no such module '{tok}'; known: {known}`);
+            return 2;
+        }
+    }
+    if (empty(mods)) { print("no modules selected"); return 2; }
+
+    // --row-iters: each entry must be row=N with N > 0 and name a row one of the selected
+    // modules measures. A misspelled row would otherwise run at the default count while the
+    // run's notes claim the override, which is a mislabelled measurement.
+    string row_iters_arg = get_str_or(&a, "row-iters", "");
+    for split_csv(row_iters_arg) : tok {
+        string entry = string(tok);
+        size_t eq = find(entry, '=');
+        int n = 0;
+        if (eq == NPOS || eq == 0 || !parse_int(substr(entry, eq + 1), &n) || n <= 0) {
+            print(`bad --row-iters entry '{entry}': expected row=N with N > 0`);
+            return 2;
+        }
+        string row = substr(entry, 0, eq);
+        bool known = false;
+        string rows_seen = "";
+        for mods : m {
+            for run_tags_for(m) : t {
+                if (t == row) { known = true; }
+                if (find(rows_seen, t) == NPOS) {
+                    if (!empty(rows_seen)) { rows_seen += ", "; }
+                    rows_seen += t;
+                }
+            }
+        }
+        if (!known) {
+            print(`--row-iters names '{row}', which no selected module measures; rows: {rows_seen}`);
+            return 2;
+        }
+        push(ROW_ITERS, entry);
+    }
+
+    print(`cpp_std: {len(cfgs)} configs x {len(mods)} modules x {rounds} rounds`);
+    if (do_comp) { print(`  ladder: {len(rungs)} rungs over element-type count (array only)`); }
+    print(parallel ? "  phorm: compile pool ON (not comparable to a single-threaded TU)"
+                   : "  phorm: serial (PHORM_PARALLEL_THREADS=1), matching a C++ TU");
+
+    // Link the C++ execution twins BEFORE the clock is pinned: this is setup, not
+    // measurement, and a pinned clock only makes it slower. A (config, module) whose build
+    // fails is dropped from that module's execution row alone -- its compile column, and
+    // every other module, stay valid.
+    Cfg[] xcfgs;
+    if (do_exec) {
+        print("  building execution twins...");
+        // STATE the flags. A table whose flag set is invisible is how the reference flags
+        // drifted twice before, and how this axis first reported a vectorized gcc column as
+        // a Phorm codegen deficit.
+        print(`    gcc:   {cc_flags_text("gcc", false)} <level> -std=c++20`);
+        print(`    clang: {cc_flags_text("clang", false)} <level> -std=c++20`);
+        for cfgs : c {
+            if (c.scalar) { continue; }   // a compile-axis column: this axis is scalar already
+            string ver = "";
+            if (c.kind == "gcc") { ver = compiler_version("g++"); }
+            if (c.kind == "clang") { ver = compiler_version("clang++"); }
+            bool all_ok = true;
+            for mods : m { if (!exec_build(c, m, ver, mask)) { all_ok = false; } }
+            if (all_ok) { push(xcfgs, c); }
+        }
+        print(`    twins: {TWINS_BUILT} built, {TWINS_CURRENT} current (--rebuild forces)`);
+    }
+
+    string saved = powercfg_pin(mask);
+
+    // One discarded pass per config: the first compile of a rung pays first-touch disk and
+    // filesystem-cache costs that belong to no rung in particular, and charging them to
+    // whichever config happens to run first is how a column wins on ordering.
+    if (do_comp) {
+        print("  warming...");
+        for cfgs : c {
+            for rungs : n { time_ms(c, n, mask, parallel); }
+            for mods : m { mod_compile_ms(c, m, mask, parallel); }
+        }
+    }
+
+    bool csum_ok = true;
+    if (do_exec) {
+        print("  exec warm + checksum parity...");
+        csum_ok = exec_check(xcfgs, mods, mask);
+    }
+
+    umap<string, double[]> data;
+    oset<string> all_tags;
+    umap<string, double[]> mdata;
+    oset<string> mtags;
+    umap<string, double[]> xdata;
+    oset<string> xtags;
+    for 0..rounds : r {
+        print(`  round {r + 1} of {rounds}`);
+        if (do_comp) {
+            for cfgs : c {
+                string[] pairs;
+                for rungs : n {
+                    push(pairs, tag_for(n));
+                    push(pairs, to_string(time_ms(c, n, mask, parallel)));
+                }
+                record_round(&data, &all_tags, c.name, pairs);
+                // The per-module compile points, in their own store: these are single
+                // points over the checked-in `*_tu` pairs, not rungs of a ladder, and
+                // mixing them into the rung table would put two different axes in one grid.
+                string[] mpairs;
+                for mods : m {
+                    push(mpairs, m.name);
+                    push(mpairs, to_string(mod_compile_ms(c, m, mask, parallel)));
+                }
+                record_round(&mdata, &mtags, c.name, mpairs);
+            }
+        }
+        // Kept in its OWN store rather than appended to `pairs`: the compile cells are
+        // milliseconds and these are microseconds, and one table holding both units is how
+        // a reader picks the wrong number. Separate tables, one unit each.
+        for xcfgs : c {
+            for mods : m {
+                RunOutcome ro = exec_run(c, m, iters, true, mask);
+                if (!ro.started || ro.exit_code != 0) { continue; }
+                // harvest_benchresults yields a flat [tag, value, ...]; qualify each tag
+                // with the module so two containers' `traverse` rows cannot collide.
+                string[] kv = harvest_benchresults(ro.out);
+                string[] pairs;
+                size_t i = 0;
+                while (i + 1 < len(kv)) {
+                    push(pairs, qtag(m, kv[i]));
+                    push(pairs, kv[i + 1]);
+                    i += 2;
+                }
+                record_round(&xdata, &xtags, c.name, pairs);
+            }
+        }
+    }
+
+    powercfg_restore(saved);
+
+    string[] names;
+    for cfgs : c { push(names, c.name); }
+    if (do_comp) {
+        print("");
+        print("AXIS 1a -- COMPILE LADDER, total ms per rung (element-type count, array only)");
+        render_table(&data, &all_tags, names);
+        print_exponents(&data, cfgs, rungs);
+        print("");
+        print("AXIS 1b -- COMPILE, total ms per MODULE (the checked-in *_tu pairs)");
+        render_table(&mdata, &mtags, names);
+    }
+
+    if (do_exec) {
+        string[] xnames;
+        for xcfgs : c { push(xnames, c.name); }
+        print("");
+        print("AXIS 2 -- EXECUTION, us per module.workload");
+        render_table(&xdata, &xtags, xnames);
+        if (!csum_ok) {
+            print("");
+            print("  *** CHECKSUM PARITY FAILED -- the execution numbers above are VOID ***");
+        }
+    }
+
+    bool haveScalar = false;
+    for cfgs : c { haveScalar = haveScalar || c.scalar; }
+    print_two_axis(&data, &mdata, &xdata, mods, rungs[len(rungs) - 1], do_comp, do_exec, haveScalar);
+
+    // Each axis is recorded as its OWN run: the execution axis as tool `cpp_std` (below), the
+    // compile axis as tool `cpp_std_compile` (after it). One run holding both would put compile
+    // wall clock and twin codegen in one series, the mixing that keeps `mdata` out of `data`
+    // above; a query names its tool and gets one question.
+    //
+    // A run is identified by ROUNDS and ITERS because the fast probe (3 rounds, 250 iters)
+    // and a publishable run (12 rounds, 5000) are not comparable -- the probe answers "did
+    // the row move", never "what is the row worth", and a comparison across the two would
+    // read probe spread as a delta.
+    if (do_exec && !get_flag(&a, "no-db")) {
+        string dbp = get_str_or(&a, "db", "bench/results.db");
+        if (!empty(dbp)) {
+            umap<string, double[]> tu;
+            for xdata : key, vals {
+                size_t hash_at = rfind(key, '#');
+                if (hash_at == NPOS) { continue; }
+                string tag = substr(key, 0, hash_at);       // module.workload
+                string cname = substr(key, hash_at + 1);    // the column header
+                size_t dot = find(tag, '.');
+                if (dot == NPOS) { continue; }
+                Cfg c;
+                if (!cfg_named(xcfgs, cname, &c)) { continue; }
+                string tukey = substr(tag, 0, dot) + "/" + substr(tag, dot + 1)
+                             + "/" + c.olevel + "#" + db_column(c);
+                double[] copy;
+                for vals : v { push(copy, v); }
+                set(&tu, tukey, copy);
+            }
+            RunMeta meta = git_meta();
+            meta.tool = "cpp_std";
+            meta.rounds = int(rounds);
+            meta.opt_level = -1;          // per-ROW: the level is an axis here, not a run property
+            meta.jit = true;              // the phorm columns are built and run through the JIT
+            meta.clock_pinned = !empty(saved);
+            // The EFFECTIVE per-row counts, per module: query pairs only runs whose notes
+            // match, so a retuned table or an override is never compared as like-for-like.
+            string row_sig = "";
+            for mods : m {
+                if (!empty(row_sig)) { row_sig += ";"; }
+                row_sig += m.name + ":";
+                bool first = true;
+                for effective_row_iters(m) : r {
+                    if (!first) { row_sig += ","; }
+                    row_sig += r;
+                    first = false;
+                }
+            }
+            meta.notes = `iters={iters} modules={get_str_or(&a, "modules", MODS_DEFAULT)} row-iters={row_sig}`
+                       + (do_comp ? string("") : string(" no-compile"));
+            string[] no_cols; string[] no_keys; string[] no_vals;
+            // The binary the phorm columns ran (its flag defaults are recorded), not argv[0]:
+            // that is this script, and run as a command Windows opens it by its file type and
+            // the capture never returns (2026-11-19, the run sat there after its last round).
+            record_tu_table(dbp, &meta, phorm_exe(), &tu, no_cols, no_keys, no_vals);
+        }
+    }
+
+    // The compile axis, tool `cpp_std_compile`: each container's checked-in `*_tu` pair as
+    // workload `compile`, and each ladder rung as module `ladder`, workload the rung's tag.
+    // Measured in ms, recorded in the table's unit, us.
+    if (do_comp && !get_flag(&a, "no-db")) {
+        string dbp = get_str_or(&a, "db", "bench/results.db");
+        if (!empty(dbp)) {
+            umap<string, double[]> tu;
+            add_compile_rows(&tu, &mdata, cfgs, "");
+            add_compile_rows(&tu, &data, cfgs, "ladder");
+            RunMeta meta = git_meta();
+            meta.tool = "cpp_std_compile";
+            meta.rounds = int(rounds);
+            meta.opt_level = -1;          // per-ROW, as for the execution axis
+            meta.jit = false;             // the phorm columns compile only (--norun)
+            meta.clock_pinned = !empty(saved);
+            // What makes two compile runs comparable: the rungs, the containers, whether
+            // phorm's pool ran, and the columns measured.
+            string types = "";
+            for rungs : n {
+                if (!empty(types)) { types += ","; }
+                types += to_string(n);
+            }
+            meta.notes = `types={types} modules={get_str_or(&a, "modules", MODS_DEFAULT)} `
+                       + `levels={get_str_or(&a, "levels", "O0,O1,O2")} parallel={parallel ? 1 : 0}`
+                       + (haveScalar ? string(" scalar") : string(""));
+            string[] no_cols; string[] no_keys; string[] no_vals;
+            record_tu_table(dbp, &meta, phorm_exe(), &tu, no_cols, no_keys, no_vals);   // as above
+
+        }
+    }
+
+    // Only the compile axis reaches the JSON and the HTML report, so under --no-compile
+    // there is nothing to write -- and writing anyway would overwrite a good report with an
+    // empty one, which is a worse outcome than not refreshing it.
+    if (!do_comp) {
+        print("  (--no-compile: results.json and the HTML report left untouched)");
+        return 0;
+    }
+
+    string js = build_json(&data, cfgs, rungs, parallel);
+    FsResult<bool> jw = write_text(jpath, js);
+    if (jw.tag != FsResult<bool>::ok) {
+        print(`could not write {jpath}`);
+        return 1;
+    }
+    print(`wrote {jpath}`);
+
+    FsResult<bool> hw = splice_into_template(TMPL, js, hpath);
+    if (hw.tag != FsResult<bool>::ok) {
+        print(`could not write the report: {hw.error}`);
+        return 1;
+    }
+    print(`wrote {hpath}`);
+    return 0;
+}

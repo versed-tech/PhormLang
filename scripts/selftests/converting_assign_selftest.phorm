@@ -1,0 +1,66 @@
+// converting_assign_selftest.phorm -- an assignment that converts through a constructor (`h = 2`
+// where `function Handle(int) -> Handle` exists) destroys the old value and builds the new one in
+// place, whether the type can be copied or not. For a type whose copy constructor is deleted the
+// old value was never destroyed (it is saved only for a copy, and nothing destroyed it otherwise),
+// and a buffer element took the general path, whose copy the compiler then refused.
+import string;
+import testkit;
+
+struct Handle { int fd; }
+int g_drops = 0;
+function Handle(Handle* src) -> Handle = delete;
+function Handle(int fd) -> Handle {
+    Handle result;
+    result.fd = fd;
+    return result;
+}
+destructor Handle { ++g_drops; }
+
+struct Box { Handle h; }
+
+// A constructor writing its by-value parameter writes a copy, as a call's would.
+struct Big { int a; int b; int c; int d; int e; }
+struct Holder { int k; }
+function Holder(Big v) -> Holder { v.a = 555; Holder h; h.k = v.b; return h; }
+
+function main() -> int {
+    expect_checks(8);
+    int fails = 0;
+
+    g_drops = 0;
+    {
+        Handle a = 1;
+        a = 2;
+        fails += eq_i("a variable holds the new value", a.fd, 2);
+    }
+    fails += eq_i("  the old one and the new one each dropped once", g_drops, 2);
+
+    g_drops = 0;
+    {
+        Box b;
+        b.h = 5;
+        fails += eq_i("a field holds the new value", b.h.fd, 5);
+    }
+    fails += eq_i("  the zero-initialized field and the new value dropped", g_drops, 2);
+
+    g_drops = 0;
+    {
+        Handle<3> buf;
+        buf[0] = 1;
+        buf[1] = 2;
+        buf[2] = 3;
+        fails += eq_i("buffer elements hold the new values", buf[0].fd + buf[1].fd + buf[2].fd, 6);
+    }
+    fails += eq_i("  three old and three new dropped", g_drops, 6);
+
+    Big p = Big{1, 2, 3, 4, 5};
+    Holder hd;
+    hd = p;
+    fails += eq_i("a converting assignment passes the constructor a copy", hd.k * 1000 + p.a, 2001);
+
+    // The source views the destination: a short string's bytes are inside it.
+    string s = "abcdef";
+    s = subview(s, 1, 3);
+    fails += ok("a string assigned a view of itself", s == "bcd");
+    return fails;
+}

@@ -1,0 +1,131 @@
+// io_select_stream_selftest.phorm -- a stream read through io_select arrives whole while its
+// idle deadline keeps firing and its mailbox keeps filling, the game server's connection actor's
+// situation (a match's messages arriving between a client's frames).
+//
+// Each pair: a server actor in an io_select loop with a 1 ms deadline, a client streaming the
+// bytes 0, 1, 2, ... at it, and a spammer flooding the server's mailbox. Every byte the server is
+// handed is checked against the sequence. A select woken by a message or its deadline while its
+// read is in flight used to drop what that read had received (the read's completion was discarded,
+// or its result read before the completion that set it), which a WebSocket shows as a dropped
+// connection; here it shows as a gap or a short stream.
+import string;
+import array;
+import io;
+import atomic;
+import testkit;
+
+const int PAIRS = 4;
+const int BYTES = 400000;
+const int MESSAGES = 100000;
+
+i64 g_bytes = 0;
+i64 g_gaps = 0;
+i64 g_errors = 0;
+i64 g_timeouts = 0;
+i64 g_messages = 0;
+i64 g_connect_failures = 0;
+
+actor server(int listen_sock) receives int {
+    Socket l = Socket::handle(listen_sock);
+    Socket client = accept(l);
+    if (client.tag == Socket::error) {
+        close_socket(l);
+        return;
+    }
+    u8<512> buf;
+    int expect = 0;
+    int got = 0;
+    int gaps = 0;
+    int errors = 0;
+    int timeouts = 0;
+    int messages = 0;
+    while (got < BYTES) {
+        SelectResult r = io_select(client, &buf[0], 512, 1);
+        if (r.tag == SelectResult::Bytes) {
+            if (r.Bytes <= 0) { break; }
+            for 0..r.Bytes : i {
+                if (int(buf[i]) != expect % 256) {
+                    ++gaps;
+                    expect = buf[i];
+                }
+                ++expect;
+            }
+            got += r.Bytes;
+        } else if (r.tag == SelectResult::Message) {
+            int m = 0;
+            while (receive(&m, 0)) { ++messages; }
+        } else if (r.tag == SelectResult::Error) {
+            ++errors;
+        } else {
+            ++timeouts;
+        }
+    }
+    close_socket(client);
+    close_socket(l);
+    // Atomic: the servers run on different workers, and a plain += on a global loses updates.
+    atomic_fetch_add_at(&g_bytes, i64(got));
+    atomic_fetch_add_at(&g_gaps, i64(gaps));
+    atomic_fetch_add_at(&g_errors, i64(errors));
+    atomic_fetch_add_at(&g_timeouts, i64(timeouts));
+    atomic_fetch_add_at(&g_messages, i64(messages));
+}
+
+actor spammer(actor<server>* target) receives int {
+    for 0..MESSAGES : i {
+        send(target, i);
+        if (i % 8 == 0) { sleep_ms(0); }
+    }
+}
+
+actor client(int port) receives int {
+    Socket s = connect("127.0.0.1", port);
+    if (s.tag == Socket::error) {
+        print(`io_select_stream: connect to {port}: {s.error}`);
+        atomic_fetch_add_at(&g_connect_failures, i64(1));
+        return;
+    }
+    // 97: not a divisor of the server's 512, so the reads and the writes do not line up.
+    u8<97> chunk;
+    int sent = 0;
+    while (sent < BYTES) {
+        const int n = BYTES - sent < 97 ? BYTES - sent : 97;
+        for 0..n : i { chunk[i] = u8((sent + i) % 256); }
+        if (io_write_all(s, &chunk[0], n).tag != SocketRW::bytes) { break; }
+        sent += n;
+        // A pause about the server's deadline long, so its deadline keeps firing just as the
+        // next bytes arrive: the race this test is for, opened at every pause.
+        if ((sent / 97) % 4 == 0) { sleep_ms(1); }
+    }
+    sleep_ms(1000);
+    close_socket(s);
+}
+
+function main() -> int {
+    expect_checks(5);
+    int fails = 0;
+    Array<actor<server>*> servers;
+    for 0..PAIRS : p {
+        // A port the OS chooses: a fixed one can be any other process's (Linux hands out
+        // 32768-60999 as connections' local ports, and a test fixed at 47840 met one on beast).
+        Socket l = listen(0);
+        const int port = local_port(l);
+        if (port <= 0) {
+            fails += ok(`listen on a free port: {l.tag == Socket::error ? l.error : string("no local port")}`, false);
+            return fails;
+        }
+        actor<server>* srv = spawn(server, l.handle);
+        servers.push(srv);
+        spawn(spammer, srv);
+        spawn(client, port);
+    }
+    for 0..servers.len() : p { wait_for_actor(servers[p], 60000); }
+    fails += ok(`every client connected ({g_connect_failures} failed)`, g_connect_failures == 0);
+    fails += ok(`every byte arrived ({g_bytes} of {PAIRS * BYTES})`, g_bytes == i64(PAIRS * BYTES));
+    fails += ok(`none skipped ({g_gaps} gaps)`, g_gaps == 0);
+    fails += ok(`no select errors ({g_errors})`, g_errors == 0);
+    // Not a check of the fix itself, but of the test: without both the deadline firing and the
+    // messages arriving, the windows it exists for are never open.
+    fails += ok(`the deadline fired and messages arrived ({g_timeouts} timeouts, {g_messages} messages)`,
+                g_timeouts > 0 && g_messages > 0);
+    return fails;
+}

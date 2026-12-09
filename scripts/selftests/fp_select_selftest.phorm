@@ -1,0 +1,108 @@
+// Self-test: if-conversion of FP selects (Ssa::IfConvertSsa).
+//
+// At -O2 every `s_*` select below becomes branch-free: `vcmpsd` + `vblendvpd` for a
+// select between two FP values, `maxsd` for the max shape. Each is checked against a
+// `b_*` twin that calls opaque_call() in one arm, which is not hoistable, so the twin
+// stays a branch: the two must give the SAME BITS -- a signed zero or a NaN that a
+// select moves to the wrong arm shows. Every pair of testkit's fp_edge_values().
+import array;
+import testkit;
+
+#noinline function s_gt(double a, double b) -> double { return a > b ? a * 2.0 : b + 1.0; }
+#noinline function b_gt(double a, double b) -> double { if (a > b) { opaque_call(); return a * 2.0; } return b + 1.0; }
+#noinline function s_ge(double a, double b) -> double { return a >= b ? a * 2.0 : b + 1.0; }
+#noinline function b_ge(double a, double b) -> double { if (a >= b) { opaque_call(); return a * 2.0; } return b + 1.0; }
+#noinline function s_lt(double a, double b) -> double { return a < b ? a * 2.0 : b + 1.0; }
+#noinline function b_lt(double a, double b) -> double { if (a < b) { opaque_call(); return a * 2.0; } return b + 1.0; }
+#noinline function s_le(double a, double b) -> double { return a <= b ? a * 2.0 : b + 1.0; }
+#noinline function b_le(double a, double b) -> double { if (a <= b) { opaque_call(); return a * 2.0; } return b + 1.0; }
+#noinline function s_eq(double a, double b) -> double { return a == b ? a * 2.0 : b + 1.0; }
+#noinline function b_eq(double a, double b) -> double { if (a == b) { opaque_call(); return a * 2.0; } return b + 1.0; }
+#noinline function s_ne(double a, double b) -> double { return a != b ? a * 2.0 : b + 1.0; }
+#noinline function b_ne(double a, double b) -> double { if (a != b) { opaque_call(); return a * 2.0; } return b + 1.0; }
+
+// The max and min shapes: a running value replaced under a compare (a triangle).
+#noinline function s_max(double m, double x) -> double { if (x > m) { m = x; } return m; }
+#noinline function b_max(double m, double x) -> double { if (x > m) { opaque_call(); m = x; } return m; }
+#noinline function s_min(double m, double x) -> double { if (x < m) { m = x; } return m; }
+#noinline function b_min(double m, double x) -> double { if (x < m) { opaque_call(); m = x; } return m; }
+// A select between the compared values themselves, the other way round.
+#noinline function s_pick(double a, double b) -> double { return a >= b ? b : a; }
+#noinline function b_pick(double a, double b) -> double { if (a >= b) { opaque_call(); return b; } return a; }
+
+// Floats: VCMPSS + VBLENDVPS, with register arms and with constant-pool arms (all four
+// ops, the constant the subtrahend and the divisor where order matters).
+#noinline function s_gtf(float a, float b) -> float { return a > b ? a * a : b + b; }
+#noinline function b_gtf(float a, float b) -> float { if (a > b) { opaque_call(); return a * a; } return b + b; }
+#noinline function s_gtfc(float a, float b) -> float { return a > b ? a * 2.0f : b - 1.5f; }
+#noinline function b_gtfc(float a, float b) -> float { if (a > b) { opaque_call(); return a * 2.0f; } return b - 1.5f; }
+#noinline function s_lefc(float a, float b) -> float { return a <= b ? a / 4.0f : b + 0.5f; }
+#noinline function b_lefc(float a, float b) -> float { if (a <= b) { opaque_call(); return a / 4.0f; } return b + 0.5f; }
+
+// Arms that share an operation and an operand: SelectSink selects the OTHER operand and
+// does the operation once (`a > b ? a + a : a + 1.0` is `a + (a > b ? a : 1.0)`, once
+// StrengthReduction has made `a * 2.0` an add). Common operand first (commutative and
+// not), common operand second (a divisor), and a float.
+#noinline function s_sk_add(double a, double b) -> double { return a > b ? a * 2.0 : a + 1.0; }
+#noinline function b_sk_add(double a, double b) -> double { if (a > b) { opaque_call(); return a * 2.0; } return a + 1.0; }
+#noinline function s_sk_sub(double a, double b) -> double { return a < b ? a - b : a - 1.5; }
+#noinline function b_sk_sub(double a, double b) -> double { if (a < b) { opaque_call(); return a - b; } return a - 1.5; }
+#noinline function s_sk_div(double a, double b) -> double { return a >= b ? b / a : 3.0 / a; }
+#noinline function b_sk_div(double a, double b) -> double { if (a >= b) { opaque_call(); return b / a; } return 3.0 / a; }
+#noinline function s_sk_f(float a, float b) -> float { return a > b ? a * 2.0f : a + 0.5f; }
+#noinline function b_sk_f(float a, float b) -> float { if (a > b) { opaque_call(); return a * 2.0f; } return a + 0.5f; }
+#noinline function twice(double x) -> double { return x * 2.0; }
+
+function main() -> int {
+    int fails = 0;
+    double[] v = fp_edge_values();
+    int wrong = 0;
+    for v : pa {
+        for v : pb {
+            const double a = pa;
+            const double b = pb;
+            if (f64_bits(s_gt(a, b)) != f64_bits(b_gt(a, b))) { wrong += 1; }
+            if (f64_bits(s_ge(a, b)) != f64_bits(b_ge(a, b))) { wrong += 1; }
+            if (f64_bits(s_lt(a, b)) != f64_bits(b_lt(a, b))) { wrong += 1; }
+            if (f64_bits(s_le(a, b)) != f64_bits(b_le(a, b))) { wrong += 1; }
+            if (f64_bits(s_eq(a, b)) != f64_bits(b_eq(a, b))) { wrong += 1; }
+            if (f64_bits(s_ne(a, b)) != f64_bits(b_ne(a, b))) { wrong += 1; }
+            if (f64_bits(s_max(a, b)) != f64_bits(b_max(a, b))) { wrong += 1; }
+            if (f64_bits(s_min(a, b)) != f64_bits(b_min(a, b))) { wrong += 1; }
+            if (f64_bits(s_pick(a, b)) != f64_bits(b_pick(a, b))) { wrong += 1; }
+            const float fa = float(a);
+            const float fb = float(b);
+            if (f32_bits(s_gtf(fa, fb)) != f32_bits(b_gtf(fa, fb))) { wrong += 1; }
+            if (f32_bits(s_gtfc(fa, fb)) != f32_bits(b_gtfc(fa, fb))) { wrong += 1; }
+            if (f32_bits(s_lefc(fa, fb)) != f32_bits(b_lefc(fa, fb))) { wrong += 1; }
+            if (f64_bits(s_sk_add(a, b)) != f64_bits(b_sk_add(a, b))) { wrong += 1; }
+            if (f64_bits(s_sk_sub(a, b)) != f64_bits(b_sk_sub(a, b))) { wrong += 1; }
+            if (f64_bits(s_sk_div(a, b)) != f64_bits(b_sk_div(a, b))) { wrong += 1; }
+            if (f32_bits(s_sk_f(fa, fb)) != f32_bits(b_sk_f(fa, fb))) { wrong += 1; }
+        }
+    }
+    fails += eq_i("FP selects that differ from the branch", wrong, 0);
+    fails += eq_u64("max picks the larger", f64_bits(s_max(1.0, 2.5)), f64_bits(2.5));
+    fails += eq_u64("a > b selects a * 2", f64_bits(s_gt(3.0, 1.0)), f64_bits(6.0));
+    fails += eq_u64("a > b false selects b + 1", f64_bits(s_gt(1.0, 3.0)), f64_bits(4.0));
+    fails += eq_u64("float a > b selects a * 2", f32_bits(s_gtfc(3.0f, 1.0f)), f32_bits(6.0f));
+    fails += eq_u64("float a > b false selects b - 1.5", f32_bits(s_gtfc(1.0f, 3.0f)), f32_bits(1.5f));
+    fails += eq_u64("float a <= b selects a / 4", f32_bits(s_lefc(1.0f, 3.0f)), f32_bits(0.25f));
+    fails += eq_u64("float a <= b false selects b + 0.5", f32_bits(s_lefc(3.0f, 1.0f)), f32_bits(1.5f));
+    fails += eq_u64("shared add: 3 > 1 gives 6", f64_bits(s_sk_add(3.0, 1.0)), f64_bits(6.0));
+    fails += eq_u64("shared add: 1 > 3 false gives 2", f64_bits(s_sk_add(1.0, 3.0)), f64_bits(2.0));
+    fails += eq_u64("shared sub: 1 < 3 gives -2", f64_bits(s_sk_sub(1.0, 3.0)), f64_bits(-2.0));
+    fails += eq_u64("shared divisor: 2 >= 1 gives 0.5", f64_bits(s_sk_div(2.0, 1.0)), f64_bits(0.5));
+    fails += eq_u64("shared divisor: 2 >= 4 false gives 1.5", f64_bits(s_sk_div(2.0, 4.0)), f64_bits(1.5));
+    // x * 2.0 is x + x (StrengthReduction): exact, so these are the IEEE doublings.
+    fails += eq_u64("2 * -0.0 is -0.0", f64_bits(twice(f64_from_bits(0x8000000000000000))),
+                    0x8000000000000000);
+    fails += eq_u64("2 * 1.5 is 3", f64_bits(twice(1.5)), f64_bits(3.0));
+    fails += eq_u64("2 * DBL_MAX is +inf", f64_bits(twice(f64_from_bits(0x7FEFFFFFFFFFFFFF))),
+                    0x7FF0000000000000);
+    fails += eq_u64("2 * -inf is -inf", f64_bits(twice(f64_from_bits(0xFFF0000000000000))),
+                    0xFFF0000000000000);
+    fails += eq_u64("2 * NaN keeps its payload", f64_bits(twice(f64_from_bits(0x7FF8000000000001))),
+                    0x7FF8000000000001);
+    return fails;
+}

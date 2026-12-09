@@ -1,0 +1,103 @@
+// run_ring_array_tu.phorm -- EXECUTION timing for the ported ring_array, matched against
+// run_ring_array_tu.cpp. The ring_array twin of run_tu.phorm, same contract and protocol.
+//
+// Separate from ring_array_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `ring_array` and nothing else, or its number is mostly fixed cost.
+// This one imports std freely: nothing here affects the timed region.
+//
+// THREE WORKLOADS:
+//
+//   lifecycle        -- the full exerciser in a loop. Allocation-dominated, and the two sides
+//                       do NOT share an allocator, so this row is "container PLUS its
+//                       allocator" and is NOT evidence about codegen.
+//
+//   traverse         -- a prebuilt ring walked through the UNCHECKED `[]`, no allocation in
+//                       the timed region. THE codegen row. The access is `begin(buf) +@
+//                       ((head + i) & (cap - 1))`, so the question is whether the mask and the
+//                       two loads hoist: `head` and `cap` are loop-invariant, and an `and`
+//                       against a loop-invariant mask is the cheapest possible wrap. If the
+//                       accessor does not inline, none of that can happen.
+//
+//   traverse_checked -- the same walk through `at`, which range-checks. Its own row rather
+//                       than folded in, so it isolates ONE difference at a time.
+//
+// THE RING IS LEFT WRAPPED FOR THE WALK. It is filled with push_front for the first quarter
+// and push_back for the rest, so head is not 0 and the walk crosses the wrap point. A ring
+// built only with push_back would sit at head 0, where `(0 + i) & mask` is trivially `i` for
+// every i below capacity and the mask can be strength-reduced away -- which would measure a
+// plain array and quietly call it a ring.
+//
+// Kept in lockstep with run_ring_array_tu.cpp: same element type, same workloads, same order.
+import std;
+import exercise_ring_array;
+import tu_iters;
+
+struct Elem {
+    int a;
+    int[] tags;
+}
+
+operator == (Elem x, Elem y) -> bool { return x.a == y.a; }
+
+// Matches run_tu's TRAVERSE_LEN so the containers' traverse rows compare to each other.
+const size_t TRAVERSE_LEN = 4096;
+
+// How much of the fill goes to the FRONT, leaving the ring wrapped for the walk. Named rather
+// than written inline as `TRAVERSE_LEN / 4`, because a range-for start that opens with `(`
+// parses as a C-style loop init instead: `for (TRAVERSE_LEN / 4)..TRAVERSE_LEN : i` is 15
+// cascaded errors from that one ambiguity.
+const size_t FRONT_FILL = TRAVERSE_LEN / 4;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle        = iters_for(&iters, "lifecycle");
+    size_t n_traverse         = iters_for(&iters, "traverse");
+    size_t n_traverse_checked = iters_for(&iters, "traverse_checked");
+
+    Elem a;
+    a.a = 1;
+    Elem b;
+    b.a = 2;
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise_ring_array<Elem>(a, b); }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed region on purpose: this row exists to exclude allocation.
+    // A quarter pushed to the FRONT so the ring stays wrapped -- see the header comment.
+    ring_array<Elem> r;
+    reserve(&r, TRAVERSE_LEN);
+    for 0..FRONT_FILL : i {
+        Elem e;
+        e.a = int(i);
+        push_front(&r, e);
+    }
+    for FRONT_FILL..TRAVERSE_LEN : i {
+        Elem e;
+        e.a = int(i);
+        push_back(&r, e);
+    }
+
+    size_t sum = 0;
+    auto t1 = timer_start();
+    for 0..n_traverse : it {
+        for 0..TRAVERSE_LEN : i { sum += r[i].a; }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    size_t sumc = 0;
+    auto t2 = timer_start();
+    for 0..n_traverse_checked : it {
+        for 0..TRAVERSE_LEN : i { sumc += at(&r, i).a; }
+    }
+    double usC = timer_elapsed_us(t2);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT traverse {usB}`);
+    print(`BENCHRESULT traverse_checked {usC}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM traverse {sum}`);
+    print(`CHECKSUM traverse_checked {sumc}`);
+    return 0;
+}

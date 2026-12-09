@@ -1,0 +1,407 @@
+// blas_sup_gen -- generates the small, unpacked GEMM kernel family (BLIS's gemmsup): every MR x W tile kernel an edge needs, written once as a generator and grafted
+// into blas_kernels. Compile-time only: nothing here runs in a program.
+//
+// An rv kernel computes one m_r x w tile of a row-stored C over k steps:
+//     C = alpha * (A B) + beta * C
+// reading A at any strides (an element is broadcast, so its address may be anything) and B's
+// rows as vectors (B row-stored, unit column stride). With beta == 0 C is written without
+// being read. coef holds [alpha, beta]. Strides are in elements.
+//
+// A width is at most two vector PIECES, which is what keeps every kernel inside 16 registers:
+// B's pieces in ymm0 / ymm1, A's broadcasts alternating ymm2 / ymm3, and the accumulators
+// ymm4.. (row i, piece p at 4 + i * pieces + p; 6 rows x 2 pieces is ymm4-15). An edge wider
+// than one kernel is split by the caller into kernels of the widths below.
+import std;
+import macro;
+
+// One precision's spelling.
+struct SupIsa {
+    string tag;        // "d" / "s": the kernel names' precision
+    string elem;       // "double" / "float"
+    i64 size;          // element bytes
+    string p;          // packed suffix: "PD" / "PS"
+    string s;          // scalar suffix: "SD" / "SS"
+    string bcast;      // VBROADCASTSD / VBROADCASTSS
+    i64[] widths;      // the kernel widths, widest first
+}
+
+function sup_isa_d() -> SupIsa {
+    SupIsa i;
+    i.tag = "d";
+    i.elem = "double";
+    i.size = 8;
+    i.p = "PD";
+    i.s = "SD";
+    i.bcast = "VBROADCASTSD";
+    i.widths = [8, 6, 4, 2, 1];
+    return i;
+}
+
+function sup_isa_s() -> SupIsa {
+    SupIsa i;
+    i.tag = "s";
+    i.elem = "float";
+    i.size = 4;
+    i.p = "PS";
+    i.s = "SS";
+    i.bcast = "VBROADCASTSS";
+    i.widths = [16, 12, 8, 4, 2, 1];
+    return i;
+}
+
+// A piece of a tile row: 32 bytes (ymm), 16 (xmm), 8 (the low half of an xmm, two floats) or
+// one element; at `off` bytes into the row.
+struct Piece {
+    i64 bytes;
+    i64 off;
+}
+
+// A width's pieces, widest first: 8 doubles is two ymm, 6 a ymm and an xmm, ...
+function pieces_of(SupIsa* isa, i64 w) -> Piece[] {
+    Piece[] out;
+    i64 left = w * isa.size;
+    i64 off = 0;
+    i64[] sizes = [32, 16, 8];
+    for sizes : sz {
+        while (left >= *sz && (*sz >= isa.size * 2 || *sz == isa.size)) {
+            Piece p;
+            p.bytes = *sz;
+            p.off = off;
+            push(out, p);
+            off += *sz;
+            left -= *sz;
+        }
+    }
+    if (left > 0) {
+        Piece p;
+        p.bytes = isa.size;
+        p.off = off;
+        push(out, p);
+    }
+    return out;
+}
+
+// The register of a piece's size: ymm for 32 bytes, else its xmm.
+function reg(Piece* p, int n) -> string { return p.bytes == 32 ? `ymm{n}` : `xmm{n}`; }
+
+// A vector move of a piece between `r` and memory `m` (load when `load`).
+function vmove(SupIsa* isa, Piece* p, const string r, const string m, bool load) -> string {
+    string op;
+    if (p.bytes >= 16) {
+        op = `VMOVUP{substr(isa.p, 1, 1)}`;
+    } else if (p.bytes == 8) {
+        op = "VMOVSD";   // two floats, or one double
+    } else {
+        op = `VMOV{isa.s}`;
+    }
+    return load ? `        {op} {r}, {m};\n` : `        {op} {m}, {r};\n`;
+}
+
+// An arithmetic op over a piece: the packed form for a vector, the scalar one for a single
+// element. `base` is "VFMADD231" or "VMUL".
+function arith(SupIsa* isa, Piece* p, const string base, const string d, const string a,
+               const string b) -> string {
+    const string suffix = p.bytes == isa.size ? isa.s : isa.p;
+    return `        {base}{suffix} {d}, {a}, {b};\n`;
+}
+
+// A's row i's address at the current k: rows 0-2 off rax, 3-5 off r12, the row stride in r8.
+function a_row(i64 i) -> string {
+    const string base = i < 3 ? "rax" : "r12";
+    const i64 r = i % 3;
+    if (r == 0) { return `[{base}]`; }
+    if (r == 1) { return `[{base} + r8]`; }
+    return `[{base} + r8*2]`;
+}
+
+function sup_rv_name(SupIsa* isa, i64 m, i64 w) -> string { return `sup_rv_{isa.tag}{m}x{w}`; }
+
+// A kernel's Phorm head: its signature (`count` products of one shape, the q-th's operands
+// sa / sb / sc elements after the (q-1)-th's), the strides in bytes, and par = [k-like count,
+// the A, B, C steps to the next product] for the batch loop. `kparams` declares the k
+// arguments, `asteps` / `bsteps` / `csteps` are the bytes each pointer moved within a product.
+function kernel_head(SupIsa* isa, const string name, const string kparams, const string asteps,
+                     const string bsteps, const string csteps) -> string {
+    const string e = isa.elem;
+    string s = `export function {name}(i64 count, {kparams}, const {e}* a, i64 rsa, i64 csa, i64 sa, const {e}* b, i64 rsb, i64 sb, {e}* c, i64 rsc, i64 sc, const {e}* coef) -> void {{\n`;
+    s += `    const i64 rsa_b = rsa * {isa.size};\n`;
+    s += `    const i64 csa_b = csa * {isa.size};\n`;
+    s += `    const i64 rsb_b = rsb * {isa.size};\n`;
+    s += `    const i64 rsc_b = rsc * {isa.size};\n`;
+    s += "    i64<5> par;   // [k or kv, A step, B step, C step, kt]\n";
+    s += `    par[1] = sa * {isa.size} - ({asteps});\n`;
+    s += `    par[2] = sb * {isa.size} - ({bsteps});\n`;
+    s += `    par[3] = sc * {isa.size} - ({csteps});\n`;
+    return s;
+}
+
+// The source of the rv kernel for an m x w tile.
+function sup_rv_src(SupIsa* isa, i64 m, i64 w) -> string {
+    Piece[] ps = pieces_of(isa, w);
+    const i64 np = i64(len(ps));
+    const string name = sup_rv_name(isa, m, w);
+    string s = kernel_head(isa, name, "i64 k", "k * csa_b", "k * rsb_b", `{m - 1} * rsc_b`);
+    s += "    par[0] = k;\n";
+    s += "    #asm in(rax, a), in(r9, b), in(rcx, c), in(rbx, count), in(r13, &par[0]), in(rdx, coef), in(r8, rsa_b),\n";
+    s += `         in(r10, csa_b), in(r11, rsb_b), in(rdi, rsc_b), {clobbers(m * np, m > 3)}\n`;
+    s += "    {\n";
+    s += `        {name}_mat:\n`;
+    for 0..m * np : x { s += `        VXORPS ymm{4 + x}, ymm{4 + x}, ymm{4 + x};\n`; }
+    if (m > 3) { s += "        LEA r12, [rax + r8*2];\n        ADD r12, r8;\n"; }
+    s += "        MOV rsi, [r13];\n";
+    s += "        TEST rsi, rsi;\n";
+    s += `        JE {name}_post;\n`;
+    s += `        {name}_loop:\n`;
+    for 0..np : q { s += vmove(isa, &ps[q], reg(&ps[q], int(q)), `[r9 + {ps[q].off}]`, true); }
+    for 0..m : i {
+        const int br = 2 + int(i % 2);
+        s += `        {isa.bcast} ymm{br}, {a_row(i)};\n`;
+        for 0..np : q {
+            const int acc = 4 + int(i * np + q);
+            s += arith(isa, &ps[q], "VFMADD231", reg(&ps[q], acc), reg(&ps[q], int(q)), reg(&ps[q], br));
+        }
+    }
+    s += "        ADD rax, r10;\n";
+    if (m > 3) { s += "        ADD r12, r10;\n"; }
+    s += "        ADD r9, r11;\n";
+    s += "        DEC rsi;\n";
+    s += `        JNE {name}_loop;\n`;
+    s += epilogue(isa, name, m, &ps);
+    s += kernel_tail(name);
+    return s;
+}
+
+// ONE MATRIX'S end, from its `_post` label: the m x |ps| accumulators (row i, piece q at
+// 4 + i * |ps| + q) scaled by alpha, then C = acc + beta * C (C's piece loaded into ymm2,
+// never a wider read than the piece) or, with beta == 0, C = acc without reading C. Then
+// the next matrix (kernel_tail): rbx counts them, and par (r13) holds what moves each
+// pointer from where this one left it to the next matrix's start.
+function epilogue(SupIsa* isa, const string name, i64 m, Piece[]* ps) -> string {
+    const i64 np = i64(len(*ps));
+    string s = `        {name}_post:\n`;
+    s += `        {isa.bcast} ymm0, [rdx];\n`;
+    s += `        {isa.bcast} ymm3, [rdx + {isa.size}];\n`;
+    for 0..m : i {
+        for 0..np : q {
+            Piece* p = &(*ps)[q];
+            const int acc = 4 + int(i * np + q);
+            s += arith(isa, p, "VMUL", reg(p, acc), reg(p, acc), reg(p, 0));
+        }
+    }
+    s += "        VXORPS xmm1, xmm1, xmm1;\n";
+    s += `        VUCOMI{isa.s} xmm3, xmm1;\n`;
+    s += `        JE {name}_beta0;\n`;
+    for 0..m : i {
+        for 0..np : q {
+            Piece* p = &(*ps)[q];
+            const int acc = 4 + int(i * np + q);
+            const string mem = `[rcx + {p.off}]`;
+            s += vmove(isa, p, reg(p, 2), mem, true);
+            s += arith(isa, p, "VFMADD231", reg(p, acc), reg(p, 3), reg(p, 2));
+            s += vmove(isa, p, reg(p, acc), mem, false);
+        }
+        if (i + 1 < m) { s += "        ADD rcx, rdi;\n"; }
+    }
+    s += `        JMP {name}_done;\n`;
+    s += `        {name}_beta0:\n`;
+    for 0..m : i {
+        for 0..np : q {
+            Piece* p = &(*ps)[q];
+            s += vmove(isa, p, reg(p, 4 + int(i * np + q)), `[rcx + {p.off}]`, false);
+        }
+        if (i + 1 < m) { s += "        ADD rcx, rdi;\n"; }
+    }
+    s += `        {name}_done:\n`;
+    return s;
+}
+
+// The batch loop's close: the pointers on to the next matrix (par[1..3] are the A, B and C
+// steps from where the matrix left them), the count, and the one VZEROUPPER.
+function kernel_tail(const string name) -> string {
+    string s = "        ADD rax, [r13 + 8];\n";
+    s += "        ADD r9, [r13 + 16];\n";
+    s += "        ADD rcx, [r13 + 24];\n";
+    s += "        DEC rbx;\n";
+    s += `        JNE {name}_mat;\n`;
+    s += "        VZEROUPPER;\n";
+    s += "    }\n";
+    s += "}\n";
+    return s;
+}
+
+// The clobber list of a kernel using ymm0-3 and `accs` accumulators from ymm4 (and r12 when
+// `r12`): exactly those, so a small kernel saves no callee-saved xmm it never writes.
+function clobbers(i64 accs, bool r12) -> string {
+    string s = r12 ? "clobber(r12" : "clobber(";
+    for 0..4 + accs : x { s += (x == 0 && !r12) ? `xmm{x}` : `, xmm{x}`; }
+    return s + ")";
+}
+
+// The dispatcher, overloaded by element type: sup_rv(m, w, ...) calls the m x w kernel (m in 1..6, w one of the
+// widths).
+function sup_rv_dispatch_src(SupIsa* isa) -> string {
+    const string e = isa.elem;
+    string s = `export function sup_rv(i64 m, i64 w, i64 count, i64 k, const {e}* a, i64 rsa, i64 csa, i64 sa, const {e}* b, i64 rsb, i64 sb, {e}* c, i64 rsc, i64 sc, const {e}* coef) -> void {{\n`;
+    s += "    switch (m * 32 + w) {\n";
+    for 1..7 : m {
+        for isa.widths : w {
+            s += `        case {i64(m) * 32 + *w}: {sup_rv_name(isa, i64(m), *w)}(count, k, a, rsa, csa, sa, b, rsb, sb, c, rsc, sc, coef); return;\n`;
+        }
+    }
+    s += "    }\n";
+    s += `    panic(string("sup_rv_{isa.tag}: no kernel of that shape"));\n`;
+    s += "}\n";
+    return s;
+}
+
+// ---- rd: C = alpha * (A B) + beta * C with A's rows and B's COLUMNS contiguous in k ----
+//
+// Each C element is a dot product along k. Per k chunk (4 doubles / 8 floats) the m rows of A
+// load into ymm0-2 and each of the n columns of B into ymm3, and acc(i, j) (ymm4 + i * n + j)
+// takes their FMA; the accumulators are then reduced to one lane each and the k % V tail
+// added in scalar (a VEX scalar op zeroes bits 255:128 of its destination, so the tail runs
+// only after the reduction). Element i, j's sum: the lanes in their fixed order, then the
+// tail -- the shape alone decides it. Widths m in {3, 2, 1}, n in {4, 2, 1}.
+
+// B's column j's address at the current k: columns 0-2 off r9, 3 off r12, the stride in r11.
+function b_col(i64 j) -> string {
+    if (j == 0) { return "[r9]"; }
+    if (j == 1) { return "[r9 + r11]"; }
+    if (j == 2) { return "[r9 + r11*2]"; }
+    return "[r12]";
+}
+
+function sup_rd_name(SupIsa* isa, i64 m, i64 n) -> string { return `sup_rd_{isa.tag}{m}x{n}`; }
+
+// An accumulator reduced to its low lane, ymm1 as scratch.
+function reduce(SupIsa* isa, int acc) -> string {
+    string s = `        VEXTRACTF128 xmm1, ymm{acc}, 1;\n`;
+    s += `        VADD{isa.p} xmm{acc}, xmm{acc}, xmm1;\n`;
+    if (isa.size == 8) {
+        s += `        VUNPCKHPD xmm1, xmm{acc}, xmm{acc};\n`;
+        s += `        VADDSD xmm{acc}, xmm{acc}, xmm1;\n`;
+    } else {
+        s += `        VSHUFPS xmm1, xmm{acc}, xmm{acc}, 14;\n`;
+        s += `        VADDPS xmm{acc}, xmm{acc}, xmm1;\n`;
+        s += `        VSHUFPS xmm1, xmm{acc}, xmm{acc}, 1;\n`;
+        s += `        VADDSS xmm{acc}, xmm{acc}, xmm1;\n`;
+    }
+    return s;
+}
+
+function sup_rd_src(SupIsa* isa, i64 m, i64 n) -> string {
+    const string name = sup_rd_name(isa, m, n);
+    const string e = isa.elem;
+    const string mv = `VMOVUP{substr(isa.p, 1, 1)}`;
+    const string ms = `VMOV{isa.s}`;
+    // rsb is B's COLUMN stride here (each column contiguous in k); csa is unused (1).
+    string s = kernel_head(isa, name, "i64 kv, i64 kt", `kv * 32 + kt * {isa.size}`, `kv * 32 + kt * {isa.size}`,
+                           `{m - 1} * rsc_b`);
+    s += "    par[0] = kv;\n";
+    s += "    par[4] = kt;\n";
+    s += "    #asm in(rax, a), in(r9, b), in(rcx, c), in(rbx, count), in(r13, &par[0]), in(rdx, coef), in(r8, rsa_b),\n";
+    s += `         in(r11, rsb_b), in(rdi, rsc_b), {clobbers(m * n, true)}\n`;
+    s += "    {\n";
+    s += `        {name}_mat:\n`;
+    for 0..m * n : x { s += `        VXORPS ymm{4 + x}, ymm{4 + x}, ymm{4 + x};\n`; }
+    if (n > 3) { s += "        LEA r12, [r9 + r11*2];\n        ADD r12, r11;\n"; }
+    s += "        MOV rsi, [r13];\n";
+    s += "        MOV r10, [r13 + 32];\n";
+    s += "        TEST rsi, rsi;\n";
+    s += `        JE {name}_reduce;\n`;
+    s += `        {name}_loop:\n`;
+    for 0..m : i { s += `        {mv} ymm{i}, {a_row(i)};\n`; }
+    for 0..n : j {
+        s += `        {mv} ymm3, {b_col(j)};\n`;
+        for 0..m : i { s += `        VFMADD231{isa.p} ymm{4 + i * n + j}, ymm{i}, ymm3;\n`; }
+    }
+    s += "        ADD rax, 32;\n";
+    s += "        ADD r9, 32;\n";
+    if (n > 3) { s += "        ADD r12, 32;\n"; }
+    s += "        DEC rsi;\n";
+    s += `        JNE {name}_loop;\n`;
+    s += `        {name}_reduce:\n`;
+    for 0..m * n : x { s += reduce(isa, int(4 + x)); }
+    s += "        TEST r10, r10;\n";
+    s += `        JE {name}_post;\n`;
+    s += `        {name}_tail:\n`;
+    for 0..m : i { s += `        {ms} xmm{i}, {a_row(i)};\n`; }
+    for 0..n : j {
+        s += `        {ms} xmm3, {b_col(j)};\n`;
+        for 0..m : i { s += `        VFMADD231{isa.s} xmm{4 + i * n + j}, xmm{i}, xmm3;\n`; }
+    }
+    s += `        ADD rax, {isa.size};\n`;
+    s += `        ADD r9, {isa.size};\n`;
+    if (n > 3) { s += `        ADD r12, {isa.size};\n`; }
+    s += "        DEC r10;\n";
+    s += `        JNE {name}_tail;\n`;
+    // A C row of n single elements: the epilogue's accumulator numbering is the same.
+    Piece[] row;
+    for 0..n : j {
+        Piece p;
+        p.bytes = isa.size;
+        p.off = j * isa.size;
+        push(row, p);
+    }
+    s += epilogue(isa, name, m, &row);
+    s += kernel_tail(name);
+    return s;
+}
+
+// sup_rd(m, n, k, ...), overloaded by element type: k split into vector chunks and a tail,
+// then the m x n kernel.
+function sup_rd_dispatch_src(SupIsa* isa) -> string {
+    const string e = isa.elem;
+    const i64 v = 32 / isa.size;
+    string s = `export function sup_rd(i64 m, i64 n, i64 count, i64 k, const {e}* a, i64 rsa, i64 sa, const {e}* b, i64 csb, i64 sb, {e}* c, i64 rsc, i64 sc, const {e}* coef) -> void {{\n`;
+    s += `    const i64 kv = k / {v};\n`;
+    s += `    const i64 kt = k % {v};\n`;
+    s += "    switch (m * 32 + n) {\n";
+    i64[] ns = [4, 2, 1];
+    for 1..4 : m {
+        for ns : n {
+            s += `        case {i64(m) * 32 + *n}: {sup_rd_name(isa, i64(m), *n)}(count, kv, kt, a, rsa, 1, sa, b, csb, sb, c, rsc, sc, coef); return;\n`;
+        }
+    }
+    s += "    }\n";
+    s += `    panic(string("sup_rd_{isa.tag}: no kernel of that shape"));\n`;
+    s += "}\n";
+    return s;
+}
+
+// The widest kernel width that fits `left` columns: the caller's greedy split of an edge.
+function sup_rv_width_src(SupIsa* isa) -> string {
+    string s = `export function sup_rv_width_{isa.tag}(i64 left) -> i64 {{\n`;
+    for isa.widths : w { s += `    if (left >= {*w}) {{ return {*w}; }}\n`; }
+    s += "    return 0;\n";
+    s += "}\n";
+    return s;
+}
+
+// rd's block widths are {4, 2, 1} columns and {3, 2, 1} rows, in both precisions.
+function sup_rd_width_src() -> string {
+    string s = "export function sup_rd_width(i64 left) -> i64 { return left >= 4 ? 4 : left >= 2 ? 2 : left; }\n";
+    return s;
+}
+
+// Every rv and rd kernel of both precisions and their dispatchers, as declarations to graft.
+export function sup_kernels() -> Syntax {
+    string[] keep;
+    SupIsa[] isas = [sup_isa_d(), sup_isa_s()];
+    for isas : isa {
+        for 1..7 : m {
+            for isa.widths : w { push(keep, sup_rv_src(isa, i64(m), *w)); }
+        }
+        push(keep, sup_rv_dispatch_src(isa));
+        push(keep, sup_rv_width_src(isa));
+        i64[] rdn = [4, 2, 1];
+        for 1..4 : m {
+            for rdn : n { push(keep, sup_rd_src(isa, i64(m), *n)); }
+        }
+        push(keep, sup_rd_dispatch_src(isa));
+    }
+    push(keep, sup_rd_width_src());
+    char*[] srcs;
+    for 0..keep.len() : i { srcs.push(keep[i].data()); }
+    return quote { #@srcs; };
+}

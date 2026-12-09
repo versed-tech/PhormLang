@@ -1,0 +1,77 @@
+// Sorting building blocks -- bench tool input (pure module, no imports).
+//
+// One merge of two sorted runs, and a counting sort of bytes. Both write a separate output, so no input needs
+// restoring between reps.
+
+// merge_pass: merge two sorted runs. Hypothesis: the unpredictable which-side-is-smaller
+// branch (or its select) with two advancing indices, then two tail copy loops.
+export function merge_pass(int* a, int na, int* b, int nb, int* out, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int i = 0;
+        int j = 0;
+        int k = 0;
+        while (i < na && j < nb) {
+            if (a[i] <= b[j]) {
+                out[k] = a[i];
+                ++i;
+            } else {
+                out[k] = b[j];
+                ++j;
+            }
+            ++k;
+        }
+        while (i < na) {
+            out[k] = a[i];
+            ++i;
+            ++k;
+        }
+        while (j < nb) {
+            out[k] = b[j];
+            ++j;
+            ++k;
+        }
+        acc += i64(out[(t * 131) % k]) + i64(t);
+        ++t;
+    }
+    return acc;
+}
+
+// counting_sort_u8: counting sort of bytes -- histogram, exclusive prefix sum, scatter. Hypothesis:
+// the indirect increment (as histogram_u8) feeding an indirect scatter.
+export function counting_sort_u8(u8* in, int n, u8* out, int* count, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int v = 0;
+        while (v < 256) {
+            count[v] = 0;
+            ++v;
+        }
+        int i = 0;
+        while (i < n) {
+            int b = in[i];
+            count[b] = count[b] + 1;
+            ++i;
+        }
+        int run = 0;
+        v = 0;
+        while (v < 256) {
+            int c = count[v];
+            count[v] = run;
+            run = run + c;
+            ++v;
+        }
+        i = 0;
+        while (i < n) {
+            int b = in[i];
+            out[count[b]] = u8(b);
+            count[b] = count[b] + 1;
+            ++i;
+        }
+        acc += i64(out[(t * 977) % n]) + i64(t);
+        ++t;
+    }
+    return acc;
+}

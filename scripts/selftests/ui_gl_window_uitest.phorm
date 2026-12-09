@@ -1,0 +1,267 @@
+// ui_gl with TWO REAL WINDOWS -- the half of the surface that needs a live one.
+//
+// Separate from ui_gl_uitest, which runs headless by testing only the pure half
+// on a GlWindow that was never entered. These checks need `gl_enter_px` to
+// ACCEPT A SECOND WINDOW.
+//
+// Everything is asserted on a per-window answer that would be wrong if the two
+// windows shared anything -- never on "it did not crash".
+import std;
+import ui;
+import ui_core;
+import ui_style;
+import ui_gl;
+import gl_kit;
+import testkit;
+import image;
+
+#if (PLATFORM == "Windows")
+#from "user32" {
+    // SYNCHRONOUS, like gl_kit_uitest uses it: the window procedure has run by
+    // the time the next line reads the queue, so nothing has to pump or wait.
+    extern function SendMessageW(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64;
+}
+const u32 _WM_KEYDOWN_T = 0x0100;
+const u32 _WM_KEYUP_T   = 0x0101;
+// AN ARROW, NOT A LETTER. `gl_poll` drops a
+// plain letter from the KEY path on purpose -- it is text, and arrives through
+// the character queue with its case already resolved, so emitting it as a key too
+// would double every keystroke. Windows fills that character queue from
+// TranslateMessage, which SendMessageW bypasses, so a synthesized letter would
+// vanish and read as "input did not route". An arrow key has no text form and
+// travels the path this is actually testing.
+// `_T` like the WM_ constants above, because gl_kit already exports a `_VK_LEFT`
+// and an unqualified global defined in two places is ambiguous, not shadowed.
+const u64 _VK_LEFT_T    = 0x25;
+#endif
+
+// One line of one run in `face`, in the ground's colours: the smallest DECOR_TEXT, for the
+// checks below that are about which glyphs a face learns rather than about layout.
+function one_line(string text, i32 face, ui.Rect r) -> TextLine {
+    PaintRun p;
+    p.text = text;
+    p.width = int(r.w);
+    p.face = face;
+    p.fg = COLOR_DEFAULT;
+    p.bg = COLOR_DEFAULT;
+    TextLine t;
+    t.rect = r;
+    t.runs.push(p);
+    return t;
+}
+
+function main() -> int {
+    int fails = 0;
+
+#if (PLATFORM == "Windows")
+    GlWindow a = GlWindow();
+    if (!gl_enter_px(&a, "ui_gl two-window A", 400, 300, 200, 100, 14, 0, true)) {
+        // No display or no driver: report rather than fail, the same call the
+        // other window-opening uitests make, so a headless machine is not a red
+        // herring in the sweep.
+        print("ui_gl_window: skipped, no window");
+        return 0;
+    }
+
+    // THE CHECK THIS FILE EXISTS FOR: window-procedure state at file scope
+    // would post a second window into the first one's input queues.
+    GlWindow b = GlWindow();
+    fails += ok("a second gl_enter_px is accepted",
+                gl_enter_px(&b, "ui_gl two-window B", 240, 180, 120, 60, 14, 0, true));
+
+    // Independent geometry, in the units widgets are sized in. Two windows asked
+    // for different pixel sizes at the same font size must report different cell
+    // grids; one shared surface would give the same answer twice.
+    Size sa = gl_size(&a);
+    Size sb = gl_size(&b);
+    fails += ok("each window reports its own cell grid",
+                sa.cols > sb.cols && sa.rows > sb.rows);
+
+    // INPUT ROUTES PER WINDOW.
+    //
+    // IT ADDRESSES THE SECOND WINDOW, not the first. A broken lookup collapses
+    // every window onto the first window's state block, so a key sent to the
+    // FIRST window lands where it was going anyway and both checks pass on the
+    // bug.
+    //
+    // The sibling is polled first, because gl_poll DRAINS the queue. Polling
+    // the target first would leave a shared queue already empty, and the sibling
+    // would then read "no keys" for the wrong reason.
+    SendMessageW(b.glw.handle(), _WM_KEYDOWN_T, _VK_LEFT_T, null);
+    SendMessageW(b.glw.handle(), _WM_KEYUP_T, _VK_LEFT_T, null);
+    KeyEvent[] fromA = gl_poll(&a);
+    fails += ok("the other window saw no key", len(fromA) == size_t(0));
+    KeyEvent[] fromB = gl_poll(&b);
+    fails += ok("the addressed window got its key", len(fromB) > size_t(0));
+
+    // CLOSING ONE LEAVES THE OTHER WORKING: a process-wide flag cleared by
+    // whichever window closes first would leave the survivor unable to re-enter.
+    gl_leave(&b);
+    Size stillA = gl_size(&a);
+    fails += ok("the survivor keeps its geometry",
+                stillA.cols == sa.cols && stillA.rows == sa.rows);
+
+    // And it still DRAWS: the quad program and white texture belong to gl_kit's
+    // share group, so a sibling's close must not have taken them down.
+    a.glw.make_current();
+    clear(rgba(0x102030FF));
+    a.glw.draw_rect(Rect(20, 20, 60, 40), rgba(0xFF8800FF));
+    glFinish();
+    Color got = a.glw.pixel(50, 40);
+    fails += ok("the survivor can still draw through the shared group",
+                got.r > float(0.5) && got.b < float(0.5));
+
+    // A THIRD WINDOW AFTER A CLOSE, which is what proves the state slot was handed
+    // back rather than leaked -- and that it was reset, since an inherited minimum
+    // would clamp this one's size up.
+    GlWindow c = GlWindow();
+    fails += ok("a window opens again after one closed",
+                gl_enter_px(&c, "ui_gl two-window C", 240, 180, 120, 60, 14, 0, true));
+    Size sc = gl_size(&c);
+    fails += ok("and it gets the size it asked for, not the closed one's",
+                sc.cols == sb.cols && sc.rows == sb.rows);
+
+    // AN EXTRA FACE LEARNS A CODEPOINT DRAWN AFTER IT WAS REGISTERED. Growth that
+    // rebuilds face 0 only would skip the codepoint in every extra face forever,
+    // because the draw path asks the WINDOW's set ("have it"). Drawn through
+    // `gl_present`, exactly as a frame is, and asserted on the face's own atlas.
+    //
+    // Greek alpha: in the subset (Latin, Greek, Cyrillic, ...), not in the seed.
+    {
+        string sansPath = "scripts/fonts/IosevkaAile-Regular.ttf";
+        i32 sans = gl_add_face(&a, sansPath, "", 14);
+        fails += ok("the sans face registers", sans > i32(0));
+        const int ALPHA = 0x03B1;
+        fails += ok("alpha is not seeded", !gl_atlas_has(&a, ALPHA) && !gl_face_has(sans, ALPHA));
+
+        string text = "x";
+        append_codepoint(&text, ALPHA);
+        DecorList decor;
+        TextLine[] runs;
+        runs.push(one_line(text, sans, ui.Rect(4, 4, 200, 20)));
+        decor_text(&decor, ui.Rect(4, 4, 200, 20), 0);
+        gl_present(&a, COLOR_DEFAULT, COLOR_DEFAULT, &decor, runs);
+        fails += ok("drawing it in the extra face grows the window's set",
+                    gl_atlas_has(&a, ALPHA));
+        fails += ok("AND the extra face itself (only face 0 was rebuilt)",
+                    gl_face_has(sans, ALPHA));
+
+        // THE STALE PATH: a codepoint THIS window already knows, asked of a face that
+        // was built without it. Window `c` learns omega in face 0 first; the face is then
+        // registered from `a`, whose list has no omega; drawing omega in that face from
+        // `c` finds the window set holding it -- no growth -- and must still refresh.
+        const int OMEGA = 0x03C9;
+        // Windows opened here carry no font, and a run with no face draws nothing -- so
+        // `c` gets one, or omega would never reach its set and the draw below would take
+        // the GROWTH path instead of the stale one this block exists to test.
+        gl_set_font(&c, "scripts/fonts/Iosevka-Regular.ttf", "");
+        string om = "";
+        append_codepoint(&om, OMEGA);
+        DecorList d0;
+        TextLine[] r0;
+        r0.push(one_line(om, 0, ui.Rect(4, 4, 100, 20)));
+        decor_text(&d0, ui.Rect(4, 4, 100, 20), 0);
+        gl_present(&c, COLOR_DEFAULT, COLOR_DEFAULT, &d0, r0);
+        fails += ok("window c learned omega in its own face", gl_atlas_has(&c, OMEGA));
+
+        string boldPath = "scripts/fonts/IosevkaAile-Bold.ttf";
+        i32 sansBold = gl_add_face(&a, boldPath, "", 14);
+        fails += ok("a second extra face, registered from a, lacks omega",
+                    sansBold > i32(0) && !gl_face_has(sansBold, OMEGA));
+        DecorList d1;
+        TextLine[] r1;
+        r1.push(one_line(om, sansBold, ui.Rect(4, 4, 100, 20)));
+        decor_text(&d1, ui.Rect(4, 4, 100, 20), 0);
+        gl_present(&c, COLOR_DEFAULT, COLOR_DEFAULT, &d1, r1);
+        fails += ok("drawing it there from c refreshes the face without any growth",
+                    gl_face_has(sansBold, OMEGA));
+        fails += ok("and the refresh kept what the face already had",
+                    gl_face_has(sansBold, 'A'));
+    }
+    // THE TEXT SERVICE: how the kit measures a span it will lay out. A span is mono or
+    // proportional because of the family its style resolves to, and the kit reaches the
+    // faces only through what the surface installs. The window keeps a pointer to the
+    // service (a face reload resets its layouts), so the service lives as long as `a`.
+    UiCore tc = UiCore();
+    {
+        gl_set_font(&a, "scripts/fonts/Iosevka-Regular.ttf",
+                    "scripts/fonts/Iosevka-Bold.ttf");
+        gl_add_family("mono", "scripts/fonts/Iosevka-Regular.ttf",
+                      "scripts/fonts/Iosevka-Bold.ttf");
+        gl_add_family("sans", "scripts/fonts/IosevkaAile-Regular.ttf",
+                      "scripts/fonts/IosevkaAile-Bold.ttf");
+        tc.fontPx = 14;
+        gl_install_text_service(&a, &tc);
+
+        i32 mono = text_face(&tc, "mono", 14);
+        fails += eq_i("mono at the window's size IS face 0", mono, 0);
+        double mi = text_advance(&tc, mono, false, 'i');
+        double mw = text_advance(&tc, mono, false, 'W');
+        fails += ok("mono advances are equal", mi > 0.0 && mi == mw);
+
+        i32 sans = text_face(&tc, "sans", 14);
+        fails += ok("sans gets its own face", sans > i32(0));
+        fails += eq_i("and asking again returns the same one",
+                      text_face(&tc, "sans", 14), sans);
+        double si = text_advance(&tc, sans, false, 'i');
+        double sw = text_advance(&tc, sans, false, 'W');
+        fails += ok("sans is proportional", si > 0.0 && si < sw);
+
+        // A laid-out line is the sum of the service's advances -- the same `_glyph_advance`
+        // the surface moves its pen by, so what the kit lays out is what gets drawn.
+        Style sansy = string("sansy");
+        style_put(&sansy, PropVal::Family(string("sans")));
+        style_add(&tc.styles, move(sansy));
+        Span[] iwi;
+        iwi.push(Span(string("iWi"), string("sansy")));
+        LaidLine[] iwiLines = wrap_spans(&tc, iwi, 1000.0);
+        fails += ok("a laid-out line is the sum of its advances",
+                    iwiLines[0].width == si + sw + si && iwiLines[0].runs[0].face == sans);
+        fails += ok("a face reports a real line height", text_line_height(&tc, sans) > i32(10));
+
+        // AN EMOJI IN A TEXT FACE comes from a fallback face, at that face's width, and the
+        // variation selector after it takes no room (an emoji face has a glyph for it with a
+        // full emoji's advance). The emoji half needs the platform's emoji face installed.
+        #if (PLATFORM == "Windows")
+        bool haveEmoji = gl_add_fallback("C:/Windows/Fonts/seguiemj.ttf");
+        #else
+        bool haveEmoji = gl_add_fallback(string("/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf"));
+        #endif
+        double bin = text_advance(&tc, mono, false, 0x1F5D1);
+        fails += ok("an emoji is drawn from the fallback", !haveEmoji || bin > mi);
+        fails += ok("and its variation selector takes no room",
+                    text_advance(&tc, mono, false, 0xFE0F) == 0.0);
+
+        // A RELOADED FACE 0 INVALIDATES THE LAYOUT CACHE. Face 0 is the window's own font
+        // at the window's size, so after a size change a style asking for the new size is
+        // face 0 again: same id, same text, same width -- the key cannot tell the two
+        // apart. Only the surface's reset stops the 14px layout being served at 20px.
+        Style m14 = string("m14");
+        style_put(&m14, PropVal::Family(string("mono")));
+        style_put(&m14, PropVal::Size(Length::Px(14)));
+        style_add(&tc.styles, move(m14));
+        Style m20 = string("m20");
+        style_put(&m20, PropVal::Family(string("mono")));
+        style_put(&m20, PropVal::Size(Length::Px(20)));
+        style_add(&tc.styles, move(m20));
+        Span[] at14;
+        at14.push(Span(string("measure"), string("m14")));
+        LaidLine[] l14 = wrap_spans(&tc, at14, 1000.0);
+        fails += eq_i("the 14px span is face 0", l14[0].runs[0].face, 0);
+        gl_set_font_size(&a, 20);
+        Span[] at20;
+        at20.push(Span(string("measure"), string("m20")));
+        LaidLine[] l20 = wrap_spans(&tc, at20, 1000.0);
+        fails += eq_i("the 20px span is face 0 again", l20[0].runs[0].face, 0);
+        fails += ok("and is measured at the new size", l20[0].width > l14[0].width);
+        gl_set_font_size(&a, 14);
+    }
+
+    gl_faces_shutdown();
+
+    gl_leave(&c);
+    gl_leave(&a);
+#endif
+
+    return fails;
+}

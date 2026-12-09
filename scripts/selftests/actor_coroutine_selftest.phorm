@@ -1,0 +1,42 @@
+// A coroutine runs on its RESUMER's context. The interpreter used to resume every coroutine on the
+// main thread's context: an actor iterating one (on its worker thread's context) switched the MAIN
+// thread's live context to the coroutine body, and the main thread then ran it ("CORO_YIELD
+// reached executeInstr", or an AV in doReturn). A global initializer iterating one runs on the
+// init context, also not the main one.
+import string;
+import testkit;
+import xmodp_leaf_mod;
+
+coroutine counts(int n) -> int {
+    for (int i = 0; i < n; ++i) { yield i; }
+}
+
+function sum_counts(int n) -> int {
+    int s = 0;
+    for counts(n) : v { s += v; }
+    return s;
+}
+
+int g_from_init = sum_counts(4);   // 0+1+2+3, run by __phorm_init
+
+int g_local = 0;
+int g_imported = 0;
+actor a_local(int n) { g_local = sum_counts(n); }
+actor a_imported(int n) {
+    int s = 0;
+    for xl_counts(n) : v { s += v; }
+    g_imported = s;
+}
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+    actor<a_local>* a = spawn(a_local, 5);
+    while (alive(a)) { }
+    actor<a_imported>* b = spawn(a_imported, 6);
+    while (alive(b)) { }
+    fails += eq_i("an actor iterates a coroutine of its program", g_local, 10);
+    fails += eq_i("an actor iterates a coroutine of another module", g_imported, 15);
+    fails += eq_i("a global initializer iterates a coroutine", g_from_init, 6);
+    return fails;
+}

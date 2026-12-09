@@ -1,0 +1,232 @@
+// Self-test: math_data, the generated module, is exactly what math_tables derives -- every
+// value recomputed here and compared bit for bit. A literal that does not reparse to its bits,
+// or a builder changed without rerunning tools/gen_math_data.phorm, fails here.
+//
+// COMPILED ONLY: it re-derives the tables (Remez fits, and a search of ~10^5 candidates for each
+// of the log table's 128 invc), a build-time check of math_data rather than of the functions.
+// Interpreted it only repeats that arithmetic, past the sweep's per-run bound; math_selftest
+// checks the functions' results in every config.
+// selftest-configs: jit-O0 jit-O2
+
+import std;
+import dd;
+import remez;
+import math_tables;
+import math_data;
+import testkit;
+
+function same(const char* what, double want, double got) -> int {
+    if (bit_cast<u64>(want) == bit_cast<u64>(got)) { return 0; }
+    print(`  {what}: math_data {to_hex(got)}, math_tables {to_hex(want)}`);
+    return 1;
+}
+
+function same_fit(const char* what, const RemezResult<dd> r, const double* got, i64 n) -> int {
+    return same_dds(what, r.coefs, got, n);
+}
+// Coefficients as dd against their doubles.
+function same_dds(const char* what, dd[] const c, const double* got, i64 n) -> int {
+    int bad = n == i64(len(c)) ? 0 : 1;
+    for 0..n : k { bad += same(what, to_double(c[k]), got[k]); }
+    return bad;
+}
+
+// A float fit (float_fit: each coefficient already a float).
+function same_ffit(const char* what, dd[] const c, const float* got, i64 n) -> int {
+    int bad = n == i64(len(c)) ? 0 : 1;
+    for 0..n : k { bad += same(what, to_double(c[k]), got[k]); }
+    return bad;
+}
+
+// The f32 forms on a table of 2^b entries (math_tables' expf_tab_* / logf_n_*), Q of degree
+// qn - 1 and P of degree pn - 1; logc_lo null where the table has none.
+struct F32Tab {
+    float inv_ln2; float ln2_hi; float ln2_lo;
+    const float* q; i64 qn; const u32* sbits; const float* tail;
+    const float* p; i64 pn; const float* invc; const float* logc; const float* logc_lo; float r_min; float r_max;
+}
+function same_f32_tab(i64 b, const F32Tab t) -> int {
+    int bad = 0;
+    dd e = 0.0;
+    bad += same("EXPF*_INV_LN2", expf_tab_inv_ln2(b), t.inv_ln2);
+    const Split ln2 = expf_tab_ln2(b);
+    bad += same("LN2F*_HI", ln2.hi, t.ln2_hi);
+    bad += same("LN2F*_LO", ln2.lo, t.ln2_lo);
+    bad += same_ffit("EXPF*_Q", expf_tab_q_float(b, t.qn - 1, &e), t.q, t.qn);
+    bad += same_ffit("LOGF*_P", logf_n_p_float(b, t.pn - 1, &e), t.p, t.pn);
+    bad += same("LOGF*_R_MIN", float(logf_n_r_min(b)), t.r_min);
+    bad += same("LOGF*_R_MAX", float(logf_n_r_max(b)), t.r_max);
+    for 0..i64(1) << b : j {
+        bad += same("EXPF*_SBITS", expf_tab_sbits(b, j), u64(t.sbits[j]));
+        bad += same("EXPF*_TAIL", expf_tab_tail(b, j), t.tail[j]);
+        bad += same("LOGF*_INVC", logf_n_invc(b, j), t.invc[j]);
+        bad += same("LOGF*_LOGC", logf_n_logc(b, j), t.logc[j]);
+        const double lo = t.logc_lo ==@ null ? 0.0 : double(t.logc_lo[j]);
+        bad += same("LOGF*_LOGC_LO", logf_n_logc_lo(b, j), lo);
+    }
+    return bad;
+}
+
+// powf's cascade (math_tables' casc_*): log stages 2 and 3, their log1p fits, exp's 2^(j/64) and
+// 2^(j/512) stages.
+function same_split_fit(const char* what, dd[] const c, dd lo, const float* got, i64 n, float got_lo) -> int {
+    return same_ffit(what, c, got, n) + same(what, to_double(lo), got_lo);
+}
+function same_casc_stage(i64 s, float base, float scale, const float* invc, const float* logc) -> int {
+    int bad = same("CASCF_B*", casc_base(s), base) + same("CASCF_S*", casc_scale(s), scale);
+    for 0..i64(8) : j {
+        bad += same("CASCF_INVC*", casc_invc(s, j), invc[j]);
+        bad += same("CASCF_LOGC*", casc_logc(s, j), logc[j]);
+    }
+    return bad;
+}
+function same_cascade() -> int {
+    int bad = same_casc_stage(2, CASCF_B2, CASCF_S2, &CASCF_INVC2[0], &CASCF_LOGC2[0]) +
+              same_casc_stage(3, CASCF_B3, CASCF_S3, &CASCF_INVC3[0], &CASCF_LOGC3[0]);
+    dd e = 0.0;
+    dd eh = 0.0;
+    dd lo = 0.0;
+    dd[] const p2 = casc_p_float_split(2, casc_p_deg(2), &e, &eh, &lo);
+    bad += same_split_fit("CASCF2_P", p2, lo, &CASCF2_P[0], casc_p_deg(2) + 1, CASCF2_P_LO);
+    bad += same_fit("CASCD2_P", casc_p_double(2, CASC_PD_DEG), &CASCD2_P[0], CASC_PD_DEG + 1);
+    dd[] const p3 = casc_p_float_split(3, casc_p_deg(3), &e, &eh, &lo);
+    bad += same_split_fit("CASCF3_P", p3, lo, &CASCF3_P[0], casc_p_deg(3) + 1, CASCF3_P_LO);
+    for 0..i64(8) : j {
+        bad += same("CASCF_E8_HI", expf_tab_hi(3, j), CASCF_E8_HI[j]);
+        bad += same("CASCF_E64_HI", expf_tab_hi(6, j), CASCF_E64_HI[j]);
+        bad += same("CASCF_E64_TAIL", expf_tab_tail(6, j), CASCF_E64_TAIL[j]);
+        bad += same("CASCF_E512_HI", expf_tab_hi(9, j), CASCF_E512_HI[j]);
+        bad += same("CASCF_E512_TAIL", expf_tab_tail(9, j), CASCF_E512_TAIL[j]);
+    }
+    bad += same("CASCF_INV_LN2_64", expf_tab_inv_ln2(6), CASCF_INV_LN2_64);
+    bad += same("CASCF_INV_LN2_512", expf_tab_inv_ln2(9), CASCF_INV_LN2_512);
+    const Split l64 = expf_tab_ln2(6);
+    const Split l512 = expf_tab_ln2(9);
+    bad += same("CASCF_LN2_64_HI", l64.hi, CASCF_LN2_64_HI);
+    bad += same("CASCF_LN2_64_LO", l64.lo, CASCF_LN2_64_LO);
+    bad += same("CASCF_LN2_512_HI", l512.hi, CASCF_LN2_512_HI);
+    bad += same("CASCF_LN2_512_LO", l512.lo, CASCF_LN2_512_LO);
+    bad += same_ffit("CASCF_Q64", expf_tab_q_float(6, casc_q_deg(6), &e), &CASCF_Q64[0], casc_q_deg(6) + 1);
+    bad += same_ffit("CASCF_Q512", expf_tab_q_float(9, casc_q_deg(9), &e), &CASCF_Q512[0], casc_q_deg(9) + 1);
+    return bad;
+}
+
+// powf's tiers (math_tables' p8_* and powd_*): p8's float tables and fits, the double tiers'.
+function same_powd_tier(i64 b, const double* invc, const double* log2c, const double* p, i64 pdeg, const double* e,
+                        i64 edeg) -> int {
+    int bad = 0;
+    for 0..(i64(1) << b) : i {
+        bad += same("POW*_INVC", powd_invc(b, i), invc[i]);
+        bad += same("POW*_LOG2C", powd_log2c(b, i), log2c[i]);
+    }
+    bad += same_fit("POW*_P", powd_p(b, pdeg), p, pdeg + 1);
+    bad += same_fit("POW*_E", powd_e(edeg), e, edeg + 1);
+    return bad;
+}
+function same_pow_f32() -> int {
+    int bad = same("P8_OFF", u64(P8_BUCKET_OFF), u64(P8_OFF)) +
+              same("POWD_OFF", u64(powd_off()), u64(POWD_OFF));
+    for 0..i64(8) : i {
+        bad += same("P8_INVC", p8_invc(i), P8_INVC[i]);
+        bad += same("P8_LCHI", p8_lc_hi(i), P8_LCHI[i]);
+        bad += same("P8_LCLO", p8_lc_lo(i), P8_LCLO[i]);
+        bad += same("P8_T", p8_t_hi(i), P8_T[i]);
+        bad += same("P8_TLO", p8_t_lo(i), P8_TLO[i]);
+    }
+    bad += same("P8_LH", p8_l_hi(), P8_LH) + same("P8_LL", p8_l_lo(), P8_LL);
+    dd e = 0.0;
+    bad += same_ffit("P8_Q", p8_q(&e), &P8_Q[0], P8_Q_DEG + 1);
+    bad += same_ffit("P8_E", p8_e(&e), &P8_E[0], P8_E_DEG + 1);
+    for 0..32 : j { bad += same("POWD_T", powd_t(i64(j)), POWD_T[j]); }
+    bad += same_powd_tier(POWA_B, &POWA_INVC[0], &POWA_LOG2C[0], &POWA_P[0], POWA_P_DEG, &POWA_E[0], POWA_E_DEG);
+    bad += same_powd_tier(POWX_B, &POWX_INVC[0], &POWX_LOG2C[0], &POWX_P[0], POWX_P_DEG, &POWX_E[0], POWX_E_DEG);
+    return bad;
+}
+
+function same_log10_f32() -> int {
+    int bad = 0;
+    for 0..i64(8) : i {
+        bad += same("L10P8_INVC", l10p8_invc(i), L10P8_INVC[i]);
+        bad += same("L10P8_HI", l10p8_hi(i), L10P8_HI[i]);
+        bad += same("L10P8_LO", l10p8_lo(i), L10P8_LO[i]);
+    }
+    dd e = 0.0;
+    bad += same_ffit("L10P8_QF", l10p8_q(L10P8_QF_DEG, &e), &L10P8_QF[0], L10P8_QF_DEG + 1);
+    bad += same_ffit("L10P8_QA", l10p8_q(L10P8_QA_DEG, &e), &L10P8_QA[0], L10P8_QA_DEG + 1);
+    return bad;
+}
+
+function main() -> int {
+    int bad = 0;
+    bad += same_cascade();
+    bad += same_pow_f32();
+    bad += same_log10_f32();
+    bad += same("EXP_N_INV_LN2", exp_n_inv_ln2(), EXP_N_INV_LN2);
+    const Split ln2n = exp_ln2_n();
+    bad += same("EXP_LN2_N_HI", ln2n.hi, EXP_LN2_N_HI);
+    bad += same("EXP_LN2_N_LO", ln2n.lo, EXP_LN2_N_LO);
+    bad += same_fit("EXP_Q", exp_q(3), &EXP_Q[0], 4);
+    for 0..EXP_N : j {
+        bad += same("EXP_SBITS", bit_cast<double>(exp_table_sbits(j)), bit_cast<double>(EXP_SBITS[j]));
+        bad += same("EXP_TAIL", exp_table_tail(j), EXP_TAIL[j]);
+    }
+    const Split ln2 = log_ln2();
+    bad += same("LOG_LN2_HI", ln2.hi, LOG_LN2_HI);
+    bad += same("LOG_LN2_LO", ln2.lo, LOG_LN2_LO);
+    bad += same_fit("LOG_P", log_p(4), &LOG_P[0], 5);
+    bad += same_fit("ATAN2F_FAST_P", atan_unit_p(8), &ATAN2F_FAST_P[0], 9);
+    bad += same_fit("ATAN2F_ACC_P", atan_unit_p(12), &ATAN2F_ACC_P[0], 13);
+    // MATH_F64 fast's: sin on pi, tan's continued fraction, atan2's on [0, 1/2].
+    bad += same_fit("SINPI_P", sin_s_pi(7), &SINPI_P[0], 8);
+    bad += same_dds("TAN_CF_N", tan_cf(8, true), &TAN_CF_N[0], 5);
+    bad += same_dds("TAN_CF_D", tan_cf(8, false), &TAN_CF_D[0], 5);
+    bad += same_fit("ATAN_HALF_P", atan_p_half(11), &ATAN_HALF_P[0], 12);
+    const Split ivln10 = log10_inv();
+    bad += same("LOG10_INV_HI", ivln10.hi, LOG10_INV_HI);
+    bad += same("LOG10_INV_LO", ivln10.lo, LOG10_INV_LO);
+    // The f32 forms: each value the float the derivation rounds to.
+    bad += same("EXPF_INV_LN2", expf_inv_ln2(), EXPF_INV_LN2);
+    const Split ln2f = expf_ln2();
+    bad += same("LN2F_HI", ln2f.hi, LN2F_HI);
+    bad += same("LN2F_LO", ln2f.lo, LN2F_LO);
+    dd e = 0.0;
+    bad += same_ffit("EXPF_Q", expf_q_float(4, &e), &EXPF_Q[0], 5);
+    bad += same_ffit("LOGF_P", logf_p_float(7, &e), &LOGF_P[0], 8);
+    bad += same_f32_tab(3, F32Tab{EXPF8_INV_LN2, LN2F8_HI, LN2F8_LO, &EXPF8_Q[0], 3, &EXPF8_SBITS[0], &EXPF8_TAIL[0],
+                                  &LOGF8_P[0], 4, &LOGF8_INVC[0], &LOGF8_LOGC[0], &LOGF8_LOGC_LO[0], LOGF8_R_MIN,
+                                  LOGF8_R_MAX});
+    bad += same_f32_tab(7, F32Tab{EXPF128_INV_LN2, LN2F128_HI, LN2F128_LO, &EXPF128_Q[0], 2, &EXPF128_SBITS[0],
+                                  &EXPF128_TAIL[0], &LOGF128_P[0], 2, &LOGF128_INVC[0], &LOGF128_LOGC[0], null,
+                                  LOGF128_R_MIN, LOGF128_R_MAX});
+    for 0..LOG_N : i {
+        bad += same("LOG_INVC", log_invc(i), LOG_INVC[i]);
+        bad += same("LOG_LOGC", log_logc(i), LOG_LOGC[i]);
+    }
+    bad += same("ERF_ROWS", double(ERF_JMAX + 1), ERF_ROWS);
+    for 0..ERF_JMAX + 1 : j {
+        bad += same("ERF_HI", erf_hi(j), ERF_HI[j]);
+        bad += same("ERF_LO", erf_lo(j), ERF_LO[j]);
+        bad += same("ERF_S_HI", erf_s_hi(j), ERF_S_HI[j]);
+        bad += same("ERF_S_LO", erf_s_lo(j), ERF_S_LO[j]);
+    }
+    bad += same("ERFC_ROWS", double(ERFC_JMAX + 1), ERFC_ROWS);
+    for 0..ERFC_JMAX + 1 : j {
+        bad += same("ERFC_HI", erfc_hi(j), ERFC_HI[j]);
+        bad += same("ERFC_LO", erfc_lo(j), ERFC_LO[j]);
+        bad += same("ERFC_S", erfc_s_hi(j), ERFC_S[j]);
+    }
+    bad += same("ERFF_ROWS", double(ERFF_JMAX + 1), ERFF_ROWS);
+    for 0..ERFF_JMAX + 1 : j {
+        bad += same("ERFF_HI", erff_hi(j), ERFF_HI[j]);
+        bad += same("ERFF_LO", erff_lo(j), ERFF_LO[j]);
+        bad += same("ERFF_S_HI", erff_s_hi(j), ERFF_S_HI[j]);
+        bad += same("ERFF_S_LO", erff_s_lo(j), ERFF_S_LO[j]);
+    }
+    bad += same("ERFCF_ROWS", double(ERFCF_JMAX + 1), ERFCF_ROWS);
+    for 0..ERFCF_JMAX + 1 : j {
+        bad += same("ERFCF_HI", erfcf_hi(j), ERFCF_HI[j]);
+        bad += same("ERFCF_LO", erfcf_lo(j), ERFCF_LO[j]);
+        bad += same("ERFCF_S", erfcf_s(j), ERFCF_S[j]);
+    }
+    return eq_i("math_data is what math_tables derives, bit for bit", bad, 0);
+}

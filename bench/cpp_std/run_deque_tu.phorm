@@ -1,0 +1,82 @@
+// run_deque_tu.phorm -- EXECUTION timing for the ported deque, matched against
+// run_deque_tu.cpp. The deque twin of run_tu.phorm, same contract and same protocol.
+//
+// Separate from deque_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `deque` and nothing else, or its number is mostly fixed cost. This
+// one imports std freely: nothing here affects the timed region.
+//
+// ONE element type, not N -- execution speed does not depend on how many distinct types were
+// instantiated, so a type-count axis here would add cost and answer nothing.
+//
+// TWO WORKLOADS:
+//
+//   lifecycle -- the full exerciser in a loop. Allocation-dominated, and the two sides do
+//                NOT share an allocator (deque.phorm's alloc reaches PhormAllocator in a Release
+//                build, deque.hpp calls std::malloc), so this row is "container PLUS its
+//                allocator" and is NOT evidence about codegen.
+//
+//   traverse  -- a prebuilt deque walked element-wise, with NO allocation inside the timed
+//                region. THE codegen row for this container, and the reason a deque is worth
+//                measuring separately from an Array at all: every access goes through the
+//                two-level map, so the loop body is an index split into block + offset and
+//                two dependent loads, not one scaled load.
+//
+// THERE IS NO UNCHECKED ROW HERE, unlike run_tu. A deque has no unchecked accessor in either
+// language -- `at` range-checks and `operator []` forwards to `at` on both sides -- so a
+// `traverse` / `traverse_checked` pair would be the same code twice. The single row is the
+// checked one.
+//
+// Emits the bench's BENCHRESULT / CHECKSUM protocol, so pipeline's harvesters read it
+// unchanged and the checksums cross-check that both languages computed the same thing.
+//
+// Kept in lockstep with run_deque_tu.cpp: same element type, same workloads, same order.
+import std;
+import exercise_deque;
+import tu_iters;
+
+struct Elem {
+    int a;
+    int[] tags;
+};
+
+operator == (Elem x, Elem y) -> bool { return x.a == y.a; }
+
+// Matches run_tu's TRAVERSE_LEN so the two containers' traverse rows are comparable to each
+// other, which is the point of holding every other axis fixed across the corpus.
+const size_t TRAVERSE_LEN = 4096;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle = iters_for(&iters, "lifecycle");
+    size_t n_traverse  = iters_for(&iters, "traverse");
+
+    Elem a;
+    a.a = 1;
+    Elem b;
+    b.a = 2;
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise_deque(a, b); }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed region on purpose: this row exists to exclude allocation.
+    deque<Elem> d;
+    for 0..TRAVERSE_LEN : i {
+        Elem e;
+        e.a = int(i);
+        push_back(&d, e);
+    }
+    size_t sum = 0;
+    auto t1 = timer_start();
+    for 0..n_traverse : it {
+        for 0..TRAVERSE_LEN : i { sum += at(&d, i).a; }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT traverse {usB}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM traverse {sum}`);
+    return 0;
+}

@@ -1,0 +1,2 @@
+import string;
+function main() -> int { u64 h = u64(1); for 0..12 : i { h = h * u64(3) + u64(int(i)); } int r = int(h % u64(1000000)); print(`r={r}`); return 0; }

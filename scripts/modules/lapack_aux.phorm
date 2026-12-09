@@ -1,0 +1,154 @@
+// lapack_aux.phorm -- LAPACK's auxiliary routines the numerics modules share: eigen's tridiagonal
+// QR, householder's reflectors and bidiag's bidiagonal SVD all build on them. Generic over the element type; matrices column-major with a leading dimension, as
+// LAPACK's are (the drivers handle a row-major caller).
+//
+// LAPACK is Copyright (c) 1992-2023 The University of Tennessee and The University of
+// Tennessee Research Foundation; (c) 2000-2023 The University of California Berkeley;
+// (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
+// license in lapack-netlib/LICENSE.
+
+import math;     // sqrt, fabs
+import blas;     // vscal, maxv / minv, the machine constants
+
+// sqrt(x^2 + y^2) without overflow (DLAPY2).
+export function<T> lapy2(T x, T y) -> T {
+    const T xa = fabs(x);
+    const T ya = fabs(y);
+    const T w = maxv(xa, ya);
+    const T z = minv(xa, ya);
+    if (z == T(0) || w > big_of(T(0))) { return w; }
+    return w * sqrt(T(1) + (z / w) * (z / w));
+}
+
+// |a| with the sign of b (Fortran's SIGN: b == 0 counts as positive).
+export function<T> signed_like(T a, T b) -> T { return b >= T(0) ? fabs(a) : -fabs(a); }
+
+// The plane rotation [c s; -s c] taking (f, g) to (r, 0), LAPACK 3.10's DLARTG.
+export function<T> lartg(T f, T g, T* c, T* s, T* r) -> void {
+    const T safmin = sfmin_of(T(0));
+    const T safmax = T(1) / safmin;
+    const T rtmin = sqrt(safmin);
+    const T rtmax = sqrt(safmax / T(2));
+    const T f1 = fabs(f);
+    const T g1 = fabs(g);
+    if (g == T(0)) {
+        *c = T(1);
+        *s = T(0);
+        *r = f;
+    } else if (f == T(0)) {
+        *c = T(0);
+        *s = signed_like(T(1), g);
+        *r = g1;
+    } else if (f1 > rtmin && f1 < rtmax && g1 > rtmin && g1 < rtmax) {
+        const T d = sqrt(f * f + g * g);
+        *c = f1 / d;
+        *r = signed_like(d, f);
+        *s = g / *r;
+    } else {
+        const T u = minv(safmax, maxv(safmin, maxv(f1, g1)));
+        const T fs = f / u;
+        const T gs = g / u;
+        const T d = sqrt(fs * fs + gs * gs);
+        *c = fabs(fs) / d;
+        *r = signed_like(d, f);
+        *s = gs / *r;
+        *r = *r * u;
+    }
+}
+
+// x *= cto / cfrom without overflow or underflow in forming the ratio: LAPACK's DLASCL on one
+// vector, multiplying by safe steps until the remaining factor is representable.
+export function<T> lascl(i64 n, T* x, i64 inc, T cfrom, T cto) -> void {
+    const T smlnum = sfmin_of(T(0));
+    const T bignum = T(1) / smlnum;
+    T cfromc = cfrom;
+    T ctoc = cto;
+    bool done = false;
+    while (!done) {
+        const T cfrom1 = cfromc * smlnum;
+        T mul = T(1);
+        if (cfrom1 == cfromc) {
+            // cfromc is an infinity: the ratio is a signed zero or a NaN, correctly
+            mul = ctoc / cfromc;
+            done = true;
+        } else {
+            const T cto1 = ctoc / bignum;
+            if (cto1 == ctoc) {
+                // ctoc is zero or an infinity: the ratio is ctoc
+                mul = ctoc;
+                done = true;
+                cfromc = T(1);
+            } else if (fabs(cfrom1) > fabs(ctoc) && ctoc != T(0)) {
+                mul = smlnum;
+                cfromc = cfrom1;
+            } else if (fabs(cto1) > fabs(cfromc)) {
+                mul = bignum;
+                ctoc = cto1;
+            } else {
+                mul = ctoc / cfromc;
+                done = true;
+                if (mul == T(1)) { return; }
+            }
+        }
+        vscal(n, mul, x, inc);
+    }
+}
+
+// A (m x n, column-major) *= cto / cfrom, DLASCL's TYPE = 'G': each column the vector form, which
+// multiplies every element by the same sequence of safe factors.
+export function<T> lascl_matrix(i64 m, i64 n, T* a, i64 lda, T cfrom, T cto) -> void {
+    for 0..n : j { lascl(m, a +@ j * lda, 1, cfrom, cto); }
+}
+
+// A matrix's columns as vectors: column p starts at base + p * step, its elements `inc` apart.
+// Stored column-major that is (ld, 1), row-major (1, ld); and since a column-major matrix's ROWS
+// are the columns of the same storage read row-major, VecView(a, true, lda) is them, which is how
+// a rotation of VT's rows and one of U's columns run as the same code.
+export struct<T> VecView {
+    T* base;
+    i64 step;
+    i64 inc;
+}
+export function<T> VecView(T* base, bool rowmajor, i64 ld) -> VecView<T> {
+    VecView<T> v;
+    v.base =@ base;
+    v.step = rowmajor ? 1 : ld;
+    v.inc = rowmajor ? ld : 1;
+    return v;
+}
+export function<T> vec_of(VecView<T> v, i64 p) -> T* { return v.base +@ p * v.step; }
+
+// DLASR(side, 'V', direct): the rotations (c[j], s[j]) applied to vector pairs (p0 + j, p0 + j + 1)
+// of z, each `len` long, for j over nvec - 1, forward (j ascending) or backward. LAPACK's 'L' and
+// 'R' are the same operation on rows or on columns: x' = c x + s y, y' = c y - s x.
+export function<T> lasr(VecView<T> z, i64 len, i64 p0, i64 nvec, const T* c, const T* s, bool forward) -> void {
+    if (len == 0 || nvec < 2) { return; }
+    for 0..nvec - 1 : t {
+        const i64 j = forward ? i64(t) : nvec - 2 - i64(t);
+        if (c[j] != T(1) || s[j] != T(0)) {
+            vrot(len, vec_of(z, p0 + j), z.inc, vec_of(z, p0 + j + 1), z.inc, c[j], s[j]);
+        }
+    }
+}
+
+// Which part of a matrix a copy or a set touches (DLACPY / DLASET's UPLO).
+export enum Part { All, Upper, Lower };
+
+// B = A over `part` (DLACPY), m x n, both column-major.
+export function<T> lacpy(Part part, i64 m, i64 n, const T* a, i64 lda, T* b, i64 ldb) -> void {
+    for 0..n : j {
+        const i64 i0 = part == Part::Lower ? j : 0;
+        const i64 i1 = part == Part::Upper ? minv(j + 1, m) : m;
+        for i0..i1 : i { b[i + j * ldb] = a[i + j * lda]; }
+    }
+}
+
+// A's off-diagonal part = alpha, its diagonal = beta (DLASET), over `part`, m x n column-major.
+export function<T> laset(Part part, i64 m, i64 n, T alpha, T beta, T* a, i64 lda) -> void {
+    for 0..n : j {
+        const i64 i0 = part == Part::Lower ? j + 1 : 0;
+        const i64 i1 = part == Part::Upper ? minv(j, m) : m;
+        for i0..i1 : i { a[i + j * lda] = alpha; }
+    }
+    for 0..minv(m, n) : i { a[i + i * lda] = beta; }
+}

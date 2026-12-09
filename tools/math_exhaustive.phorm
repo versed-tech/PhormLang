@@ -1,0 +1,396 @@
+// Every finite float through math's f32 exp and log forms, against the correctly rounded result:
+// how many miss it and by how many ulps, the worst input of each. A function with no dd form
+// (main's `fns`, run only when named) against its f64 form rounded, which reference_f64 says
+// where it cannot decide.
+//
+//     phorm -O2 --flag jit=1 tools/math_exhaustive.phorm [exp|log|sin_exact|cos_exact|tan_exact|sin_fast|cos_fast|sin_acc|cos_acc|tan_fast|tan_acc|atan_exact|atan_fast|atan_acc|asin_exact|asin_fast|asin_acc|acos_exact|acos_fast|acos_acc|log10_exact|log10_fast|log10_acc|expm1_exact|expm1_fast|expm1_acc|sinh_exact|sinh_fast|sinh_acc|cosh_exact|cosh_fast|cosh_acc|tanh_exact|tanh_fast|tanh_acc|log1p_exact|log1p_fast|log1p_acc|erf_exact|erf_fast|erfc_exact|erfc_fast]
+//     phorm -O2 --flag jit=1 tools/math_exhaustive.phorm [atan2_exact|atan2_fast|atan2_acc|pow_exact|pow_fast|pow_acc] [pairs]
+//
+// A two-argument function cannot be swept whole (2^64 pairs): `pairs` (default 2^28) seeded pairs
+// drawn by the function's own sampler (atan2_pick, pow_pick), against its f64 form rounded as below.
+//
+// The reference: math's f64 exp / log of the input, rounded to float -- right unless the double
+// lies within 2^-40 (relative) of a float rounding boundary, far past any f64 form's own error;
+// those inputs (about one in 30000) are recomputed in dd and rounded exactly. A float midpoint
+// is a double, so dd -> float rounds once: hi to float, unless hi IS a midpoint, where lo's sign
+// decides.
+
+import memory;   // bit_cast, alloc
+import string;
+import math;
+import math_array;   // exp / log over a buffer
+import dd;
+import os;       // parse_int
+
+const i64 CHUNK = 1048576;
+
+// The f64 value yd rounded to float. Where yd lies within 2^-40 (relative) of a rounding boundary
+// -- past any f64 form's own error -- the f64 value cannot decide which float is nearest: then the
+// float on yd's other side is returned in `other` and `undecided` counts it; elsewhere `other` is
+// the rounded value itself. An exact value, a NaN or an infinity is always decided.
+function reference_f64(double yd, float* other, i64* undecided) -> float {
+    const float f = float(yd);
+    other[0] = f;
+    const double d = f;
+    if (d == yd || yd != yd || d - d != 0.0) return f;
+    const u32 fb = bit_cast<u32>(f);
+    const bool above = yd > d;
+    const bool pos = fb >> 31 == u32(0);
+    const float o = bit_cast<float>(above == pos ? fb + u32(1) : fb - u32(1));
+    if (__fabs(yd - (d + double(o)) * 0.5) > __fabs(yd) * 9.094947017729282e-13) return f;   // 2^-40
+    undecided[0] += 1;
+    other[0] = o;
+    return f;
+}
+
+// The correctly rounded float of exp / log (x), given its f64 value yd: reference_f64, and dd
+// where that cannot decide.
+function reference(float x, double yd, bool isExp, i64* fallbacks) -> float {
+    float other = 0.0f;
+    i64 near = 0;
+    const float f = reference_f64(yd, &other, &near);
+    if (near == 0) return f;
+    fallbacks[0] += 1;
+    const float c = to_float(isExp ? exp(dd(double(x))) : log(dd(double(x))));
+    if (bit_cast<u32>(c) != bit_cast<u32>(f)) {   // the f64 form, rounded, misses it
+        fallbacks[1] += 1;
+        print(`  f64 form misses at x = 0x{to_hex(u64(bit_cast<u32>(x)))}: {to_hex(u64(bit_cast<u32>(f)))}, correctly rounded {to_hex(u64(bit_cast<u32>(c)))}`);
+    }
+    return c;
+}
+
+// A float's bits as an integer whose order is the floats'.
+function ordered(u32 u) -> i64 { return u >> 31 == u32(0) ? i64(u) : -i64(u & u32(0x7FFFFFFF)); }
+
+struct Tally { i64 n; i64 off; i64 worst; float at; }
+
+// The largest error in ulps of a float result against its f64 value (an f64 form is accurate far
+// below a float's ulp), the ulp being the spacing above the f64 value rounded to float: what the
+// MATH_F32 tiers are defined by, where Tally counts only whole-ulp misses.
+struct UlpErr { double worst; float at; }
+function ulp_err(UlpErr* e, const float* x, const float* y, const double* yd, i64 n) -> void {
+    for 0..n : i {
+        const double v = yd[i];
+        if (v != v || v - v != 0.0 || y[i] != y[i]) continue;
+        const float f = float(__fabs(v));
+        const double ulp = double(bit_cast<float>(bit_cast<u32>(f) + u32(1))) - double(f);
+        if (!(ulp > 0.0) || ulp - ulp != 0.0) continue;
+        const double err = __fabs(double(y[i]) - v) / ulp;
+        if (err > e.worst) { e.worst = err; e.at = x[i]; }
+    }
+}
+
+// y against the reference r, `alt` a second answer that counts as right (r itself where there is none).
+function tally(Tally* t, const float* x, const float* y, const float* r, const float* alt, i64 n) -> void {
+    for 0..n : i {
+        t.n += 1;
+        const u32 a = bit_cast<u32>(y[i]);
+        const u32 b = bit_cast<u32>(r[i]);
+        if (a == b || a == bit_cast<u32>(alt[i]) || (y[i] != y[i] && r[i] != r[i])) continue;   // any NaN for a NaN
+        t.off += 1;
+        const i64 d = ordered(a) - ordered(b);
+        const i64 u = (y[i] != y[i]) != (r[i] != r[i]) ? i64(1) << 40 : d < 0 ? -d : d;
+        if (u > t.worst) { t.worst = u; t.at = x[i]; }
+    }
+}
+
+// The forms under test, one vectorizing loop each.
+#noinline function exp8(const float* x, float* y, i64 n) -> void { for 0..n : i { y[i] = exp_t8(x[i]); } }
+#noinline function exp128(const float* x, float* y, i64 n) -> void { for 0..n : i { y[i] = exp_t128(x[i]); } }
+#noinline function expd(const float* x, float* y, i64 n) -> void { for 0..n : i { y[i] = exp_d128(x[i]); } }
+#noinline function expfree(const float* x, float* y, i64 n) -> void { for 0..n : i { y[i] = exp_free(x[i]); } }
+#noinline function log8(const float* x, float* y, i64 n) -> void { for 0..n : i { y[i] = log_t8(x[i]); } }
+#noinline function log128(const float* x, float* y, i64 n) -> void { for 0..n : i { y[i] = log_t128(x[i]); } }
+#noinline function logd(const float* x, float* y, i64 n) -> void { for 0..n : i { y[i] = log_d128(x[i]); } }
+#noinline function logfree(const float* x, float* y, i64 n) -> void { for 0..n : i { y[i] = log_free(x[i]); } }
+
+const char*<4> NAMES = ["t8 (fast)", "t128 (accurate)", "d128 (exact)", "table-free"];
+
+// The next chunk of floats from bits u (below hi) into x, and as doubles into xd: its length.
+function fill_chunk(u32 u, u32 hi, float* x, double* xd) -> i64 {
+    const i64 n = i64(hi - u) < CHUNK ? i64(hi - u) : CHUNK;
+    for 0..n : i {
+        x[i] = bit_cast<float>(u + u32(i));
+        xd[i] = x[i];
+    }
+    return n;
+}
+
+// The floats with bits [lo, hi) through one function's four forms.
+function sweep(bool isExp, u32 lo, u32 hi, Tally* t, i64* fallbacks, float* x, double* xd, double* yd,
+               float* r, float* y) -> void {
+    u32 u = lo;
+    while (u < hi) {
+        const i64 n = fill_chunk(u, hi, x, xd);
+        if (isExp) exp(n, xd, yd); else log(n, xd, yd);
+        for 0..n : i { r[i] = reference(x[i], yd[i], isExp, fallbacks); }
+        if (isExp) exp8(x, y, n); else log8(x, y, n);
+        tally(&t[0], x, y, r, r, n);
+        if (isExp) exp128(x, y, n); else log128(x, y, n);
+        tally(&t[1], x, y, r, r, n);
+        if (isExp) expd(x, y, n); else logd(x, y, n);
+        tally(&t[2], x, y, r, r, n);
+        if (isExp) expfree(x, y, n); else logfree(x, y, n);
+        tally(&t[3], x, y, r, r, n);
+        u += u32(n);
+    }
+}
+
+// A function with no dd form: its f64 and f32 buffer forms (each a loop the vectorizer widens).
+struct F32Fn {
+    const char* name;
+    function_ptr(i64, const double*, double*) -> void f64;
+    function_ptr(i64, const float*, float*) -> void f32;
+}
+function F32Fn(const char* name, function_ptr(i64, const double*, double*) -> void f64,
+               function_ptr(i64, const float*, float*) -> void f32) -> F32Fn {
+    F32Fn f;
+    f.name =@ name;
+    f.f64 = f64;
+    f.f32 = f32;
+    return f;
+}
+
+// The floats with bits [lo, hi) through f's f32 form, against its f64 form rounded.
+function sweep_f64ref(const F32Fn* f, u32 lo, u32 hi, Tally* t, UlpErr* e, i64* undecided, float* x, double* xd,
+                      double* yd, float* r, float* alt, float* y) -> void {
+    u32 u = lo;
+    while (u < hi) {
+        const i64 n = fill_chunk(u, hi, x, xd);
+        f.f64(n, xd, yd);
+        for 0..n : i { r[i] = reference_f64(yd[i], alt +@ i, undecided); }
+        f.f32(n, x, y);
+        tally(t, x, y, r, alt, n);
+        ulp_err(e, x, y, yd, n);
+        u += u32(n);
+    }
+}
+
+// A two-argument function with no dd form, as F32Fn.
+// `pick` draws pair i of its sample into a and b.
+struct F32Fn2 {
+    const char* name;
+    function_ptr(i64, const double*, const double*, double*) -> void f64;
+    function_ptr(i64, const float*, const float*, float*) -> void f32;
+    function_ptr(i64, u64*, float*, float*) -> void pick;
+}
+function F32Fn2(const char* name, function_ptr(i64, const double*, const double*, double*) -> void f64,
+                function_ptr(i64, const float*, const float*, float*) -> void f32,
+                function_ptr(i64, u64*, float*, float*) -> void pick) -> F32Fn2 {
+    F32Fn2 f;
+    f.name =@ name;
+    f.f64 = f64;
+    f.f32 = f32;
+    f.pick = pick;
+    return f;
+}
+
+// A uniform double in [0, 1) from the generator.
+function unit_rand(u64* s) -> double { return double(i64(next_rand(s) >> 11)) * 1.1102230246251565e-16; }
+
+// atan2's sample: half any two finite floats, half a float and one within 2^6 of it (the ratios
+// where the result is no near-constant), every sign quadrant.
+function atan2_pick(i64 i, u64* s, float* a, float* b) -> void {
+    const float u = any_finite(next_rand(s));
+    float v = any_finite(next_rand(s));
+    if ((i & 1) == 1) {
+        const double m = double(u) * exp((unit_rand(s) * 12.0 - 6.0) * 0.6931471805599453);
+        v = float((next_rand(s) & u64(1)) == u64(0) ? m : -m);
+    }
+    a[0] = u;
+    b[0] = v;
+}
+
+// pow's sample: a quarter any two finite floats (the specials, overflow, underflow); half a
+// positive x with y putting y log x uniformly over the results' range, subnormals included; a
+// quarter a negative x with an integer y in range, odd and even.
+function pow_pick(i64 i, u64* s, float* a, float* b) -> void {
+    float x = any_finite(next_rand(s));
+    float y = any_finite(next_rand(s));
+    const i64 part = i & 3;
+    if (part != 0) {
+        const double t = unit_rand(s) * 192.0 - 103.0;   // y log|x| in [-103, 89)
+        const double l = log(__fabs(double(x)));
+        if (l != 0.0) {
+            const double yy = t / l;
+            y = float(part == 3 ? double(i64(yy)) : yy);
+        }
+        x = part == 3 ? -float(__fabs(double(x))) : float(__fabs(double(x)));
+    }
+    a[0] = x;
+    b[0] = y;
+}
+
+// xorshift64*: the pair sample's generator, seeded the same every run.
+function next_rand(u64* s) -> u64 {
+    u64 v = s[0];
+    v = v ^ (v >> 12);
+    v = v ^ (v << 25);
+    v = v ^ (v >> 27);
+    s[0] = v;
+    return v * u64(2685821657736338717);
+}
+
+// A finite float of any magnitude and sign from 32 random bits (an infinity's or a NaN's exponent
+// folded onto the largest finite one).
+function any_finite(u64 r) -> float {
+    u32 u = u32(r >> 32);
+    if ((u & u32(0x7F800000)) == u32(0x7F800000)) u = u & u32(0xFF7FFFFF);
+    return bit_cast<float>(u);
+}
+
+// `pairs` pairs through f's f32 form, against its f64 form rounded; `at` the worst pair's first
+// input, `at2` its second.
+function sweep_pairs(const F32Fn2* f, i64 pairs, Tally* t, UlpErr* e, float* at2, i64* undecided, float* a, float* b,
+                     double* ad, double* bd, double* yd, float* r, float* alt, float* y) -> void {
+    u64 seed = 0x9E3779B97F4A7C15;
+    i64 done = 0;
+    while (done < pairs) {
+        const i64 n = pairs - done < CHUNK ? pairs - done : CHUNK;
+        for 0..n : i {
+            f.pick(i, &seed, a +@ i, b +@ i);
+            ad[i] = a[i];
+            bd[i] = b[i];
+        }
+        f.f64(n, ad, bd, yd);
+        for 0..n : i { r[i] = reference_f64(yd[i], alt +@ i, undecided); }
+        f.f32(n, a, b, y);
+        const i64 offBefore = t.off;
+        tally(t, a, y, r, alt, n);
+        const double worstBefore = e.worst;
+        ulp_err(e, a, y, yd, n);
+        if (e.worst > worstBefore) {
+            for 0..n : i { if (bit_cast<u32>(a[i]) == bit_cast<u32>(e.at)) at2[0] = b[i]; }
+        }
+        done += n;
+    }
+}
+
+function report_f64ref(const char* fn, Tally* t, const UlpErr* e, i64 undecided) -> void {
+    print(`{fn}: {t.n} inputs, {undecided} within 2^-40 of a rounding boundary (either neighbour accepted)`);
+    print(`  max error {e.worst} ulp at x = {e.at} (0x{to_hex(u64(bit_cast<u32>(e.at)))})`);
+    if (t.off == 0) { print("  every input within the reference"); return; }
+    print(`  {t.off} off the reference ({double(t.off) * 100.0 / double(t.n)}%), max {t.worst} ulp at x = {t.at} (0x{to_hex(u64(bit_cast<u32>(t.at)))})`);
+}
+
+function report(const char* fn, Tally* t, const i64* fallbacks) -> void {
+    print(`{fn}: {t[0].n} inputs, {fallbacks[0]} decided in dd, {fallbacks[1]} where the f64 form rounded to float misses`);
+    for 0..4 : k {
+        if (t[k].off == 0) {
+            print(`  {NAMES[k]}: every input correctly rounded`);
+            continue;
+        }
+        print(`  {NAMES[k]}: {t[k].off} not correctly rounded ({double(t[k].off) * 100.0 / double(t[k].n)}%), max {t[k].worst} ulp at x = {t[k].at} (0x{to_hex(u64(bit_cast<u32>(t[k].at)))})`);
+    }
+}
+
+function main(int argc, char** argv) -> int {
+    const bool doExp = argc < 2 || string(argv[1]) == string("exp");
+    const bool doLog = argc < 2 || string(argv[1]) == string("log");
+    F32Fn<40> fns;
+    fns[0] = F32Fn("sin_exact", sin, sin_exact);
+    fns[1] = F32Fn("cos_exact", cos, cos_exact);
+    fns[2] = F32Fn("tan_exact", tan, tan_exact);
+    fns[3] = F32Fn("sin_fast", sin, sin_fast);
+    fns[4] = F32Fn("cos_fast", cos, cos_fast);
+    fns[5] = F32Fn("sin_acc", sin, sin_acc);
+    fns[6] = F32Fn("cos_acc", cos, cos_acc);
+    fns[7] = F32Fn("tan_fast", tan, tan_fast);
+    fns[8] = F32Fn("tan_acc", tan, tan_acc);
+    fns[9] = F32Fn("atan_exact", atan, atan_exact);
+    fns[10] = F32Fn("atan_fast", atan, atan_fast);
+    fns[11] = F32Fn("atan_acc", atan, atan_acc);
+    fns[12] = F32Fn("asin_exact", asin, asin_exact);
+    fns[13] = F32Fn("asin_fast", asin, asin_fast);
+    fns[14] = F32Fn("asin_acc", asin, asin_acc);
+    fns[15] = F32Fn("acos_exact", acos, acos_exact);
+    fns[16] = F32Fn("acos_fast", acos, acos_fast);
+    fns[17] = F32Fn("acos_acc", acos, acos_acc);
+    fns[18] = F32Fn("log10_exact", log10, log10_exact);
+    fns[19] = F32Fn("log10_fast", log10, log10_fast);
+    fns[20] = F32Fn("log10_acc", log10, log10_acc);
+    fns[21] = F32Fn("expm1_exact", expm1, expm1_exact);
+    fns[22] = F32Fn("expm1_fast", expm1, expm1_fast);
+    fns[23] = F32Fn("expm1_acc", expm1, expm1_acc);
+    fns[24] = F32Fn("sinh_exact", sinh, sinh_exact);
+    fns[25] = F32Fn("sinh_fast", sinh, sinh_fast);
+    fns[26] = F32Fn("sinh_acc", sinh, sinh_acc);
+    fns[27] = F32Fn("cosh_exact", cosh, cosh_exact);
+    fns[28] = F32Fn("cosh_fast", cosh, cosh_fast);
+    fns[29] = F32Fn("cosh_acc", cosh, cosh_acc);
+    fns[30] = F32Fn("tanh_exact", tanh, tanh_exact);
+    fns[31] = F32Fn("tanh_fast", tanh, tanh_fast);
+    fns[32] = F32Fn("tanh_acc", tanh, tanh_acc);
+    fns[33] = F32Fn("log1p_exact", log1p, log1p_exact);
+    fns[34] = F32Fn("log1p_fast", log1p, log1p_fast);
+    fns[35] = F32Fn("log1p_acc", log1p, log1p_acc);
+    fns[36] = F32Fn("erf_exact", erf, erf_exact);
+    fns[37] = F32Fn("erf_fast", erf, erf_fast);
+    fns[38] = F32Fn("erfc_exact", erfc, erfc_exact);
+    fns[39] = F32Fn("erfc_fast", erfc, erfc_fast);
+    i64 pick = -1;
+    for 0..40 : k { if (argc >= 2 && string(argv[1]) == string(fns[k].name)) pick = k; }
+    F32Fn2<6> fns2;
+    fns2[0] = F32Fn2("atan2_exact", atan2, atan2_exact, atan2_pick);
+    fns2[1] = F32Fn2("atan2_fast", atan2, atan2_fast, atan2_pick);
+    fns2[2] = F32Fn2("atan2_acc", atan2, atan2_acc, atan2_pick);
+    fns2[3] = F32Fn2("pow_exact", pow, pow_exact, pow_pick);
+    fns2[4] = F32Fn2("pow_fast", pow, pow_fast, pow_pick);
+    fns2[5] = F32Fn2("pow_acc", pow, pow_acc, pow_pick);
+    i64 pick2 = -1;
+    for 0..6 : k { if (argc >= 2 && string(argv[1]) == string(fns2[k].name)) pick2 = k; }
+    float* x = alloc(CHUNK * 4);
+    double* xd = alloc(CHUNK * 8);
+    double* yd = alloc(CHUNK * 8);
+    float* r = alloc(CHUNK * 4);
+    float* alt = alloc(CHUNK * 4);
+    float* y = alloc(CHUNK * 4);
+    int bad = 0;
+    if (doExp) {
+        Tally<4> t;
+        i64<2> fb;
+        sweep(true, 0, 0x7F800000, &t[0], &fb[0], x, xd, yd, r, y);            // +0 .. max
+        sweep(true, 0x80000000, 0xFF800000, &t[0], &fb[0], x, xd, yd, r, y);   // -0 .. -max
+        report("exp", &t[0], &fb[0]);
+        for 0..4 : k { if (t[k].worst > 1) bad += 1; }
+    }
+    if (doLog) {
+        Tally<4> t;
+        i64<2> fb;
+        sweep(false, 1, 0x7F800000, &t[0], &fb[0], x, xd, yd, r, y);   // every positive finite float
+        report("log", &t[0], &fb[0]);
+        for 0..4 : k { if (t[k].worst > 1) bad += 1; }
+    }
+    if (pick >= 0) {
+        const F32Fn* f = &fns[pick];
+        Tally t;
+        UlpErr e;
+        i64 undecided = 0;
+        sweep_f64ref(f, 0, 0x7F800000, &t, &e, &undecided, x, xd, yd, r, alt, y);            // +0 .. max
+        sweep_f64ref(f, 0x80000000, 0xFF800000, &t, &e, &undecided, x, xd, yd, r, alt, y);   // -0 .. -max
+        report_f64ref(f.name, &t, &e, undecided);
+        if (t.worst > 1) bad += 1;
+    }
+    if (pick2 >= 0) {
+        i64 pairs = i64(1) << 28;
+        if (argc >= 3) {
+            int p = 0;
+            if (!parse_int(argv[2], &p)) panic(`pairs: not an integer: {string(argv[2])}`);
+            pairs = p;
+        }
+        const F32Fn2* f = &fns2[pick2];
+        float* b = alloc(CHUNK * 4);
+        double* bd = alloc(CHUNK * 8);
+        Tally t;
+        UlpErr e;
+        float at2 = 0.0f;
+        i64 undecided = 0;
+        sweep_pairs(f, pairs, &t, &e, &at2, &undecided, x, b, xd, bd, yd, r, alt, y);
+        report_f64ref(f.name, &t, &e, undecided);
+        print(`  worst pair's second input {at2} (0x{to_hex(u64(bit_cast<u32>(at2)))})`);
+        if (t.worst > 1) bad += 1;
+        free(b); free(bd);
+    }
+    free(x); free(xd); free(yd); free(r); free(alt); free(y);
+    return bad;
+}

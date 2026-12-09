@@ -1,0 +1,95 @@
+// exercise_deque -- the ONE Phorm deque exerciser body, specialized per element type.
+//
+// Same contract as exercise.phorm: Phorm compiles only the specializations something
+// reaches, and a C++ header instantiates nothing until used, so both sides must reach the
+// SAME API surface over the SAME element types or the numbers compare different amounts of
+// work. Every entry point is called for that reason, not for coverage.
+//
+// WHY THE LOOP BOUNDS ARE `_deque_block_cap<T>()` AND NOT A CONSTANT. A deque's interesting
+// paths are the ones that cross a block boundary: _deque_ensure_block, the walk-back in
+// push_front, and _deque_reallocate_map. A fixed 64-iteration loop like the Array
+// exerciser's never leaves the first block for a small T (B is 1024 for int), so those paths
+// would be SPECIALIZED but never RUN, and a port bug in them would not show up when the
+// exerciser is run for its checksum. Sizing the loops off B crosses a boundary for every
+// element type, and costs nothing: B is a compile-time constant on both sides.
+//
+// Kept in lockstep with exercise_deque.hpp: same operations, same order.
+import array;
+import deque;
+
+// The const readers, reached through a const receiver. A separate function rather than a
+// `const deque<T> cd = d;` local (which is how exercise.phorm takes its const view of an
+// Array): deque declares no copy constructor, so copying one would deep-copy the map and
+// leave two deques owning one set of blocks. The C++ side has exactly the same hazard, so
+// taking the view by const pointer is the shape both can share.
+export function<T> deque_const_reads(const deque<T>* d) -> size_t {
+    size_t acc = 0;
+    const T* f = front(d);
+    const T* b = back(d);
+    const T* a0 = at(d, 0);
+    // `&d[0]`, not `d[0]`: the operator returns `T*`, but indexing AUTO-DEREFS it, so
+    // `d[0]` is the element and `&d[0]` is the pointer the operator actually returned. The
+    // C++ side's operator[] hands back the pointer directly, so this is what keeps the two
+    // sides holding the same thing.
+    const T* s0 = &d[0];
+    acc += len(d);
+    if (empty(d)) { acc += 1; }
+    return acc;
+}
+
+export function<T> exercise_deque(T a_val, T b_val) -> size_t {
+    size_t B = _deque_block_cap<T>();
+
+    deque<T> d;
+
+    // Past one block, so _deque_ensure_block runs for a second block and push_back's
+    // map-bounds branch is reached.
+    for 0..(B + 8) : i {
+        T* slot = push_back(&d);
+        *slot = a_val;
+    }
+
+    // Walk BACKWARDS past the start of the map. first_block begins centred at
+    // DEQUE_INITIAL_MAP / 2, so this reaches _deque_reallocate_map with add_at_front.
+    for 0..(B + 8) : i {
+        T* slot = push_front(&d);
+        *slot = b_val;
+    }
+
+    // The by-value convenience wrappers.
+    push_back(&d, b_val);
+    push_front(&d, a_val);
+
+    size_t acc = 0;
+    acc += len(&d);
+    if (empty(&d)) { acc += 1; }
+
+    T* f = front(&d);
+    T* bk = back(&d);
+    T* a1 = at(&d, 1);
+    T* s1 = &d[1];   // see the note in deque_const_reads: indexing auto-derefs
+
+    acc += deque_const_reads(&d);
+
+    // Drain from both ends, enough to free a block at each end and to leave the live range
+    // off-centre for compact() below.
+    for 0..8 : i { pop_front(&d); }
+    for 0..8 : i { pop_back(&d); }
+    acc += len(&d);
+
+    compact(&d);
+    acc += len(&d);
+
+    clear(&d);
+    if (empty(&d)) { acc += 1; }
+
+    // A second round after clear: the blocks are gone but the map is not, which is the state
+    // a drained-and-refilled queue is in and the one _deque_init must not re-initialize.
+    for 0..8 : i {
+        T* slot = push_back(&d);
+        *slot = a_val;
+    }
+    acc += len(&d);
+
+    return acc;
+}

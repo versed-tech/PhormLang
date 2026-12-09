@@ -1,0 +1,17 @@
+import string;
+
+function fib(int n) -> int {
+    if (n <= 1) { return n; }
+    return fib(n-1) + fib(n-2);
+}
+
+function main() -> int {
+    i64 start = timer_start();
+    int result = fib(30);
+    double elapsed = timer_elapsed_ms(start);
+    print(`fib(30) = {result}, time = {elapsed}ms`);
+    // Kernel-only signal (timer brackets the fib(30) call only -- no
+    // setup/teardown).
+    print(`BENCHRESULT fib_bench {elapsed} ms`);
+    return 0;
+}

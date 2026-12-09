@@ -1,0 +1,4 @@
+import string;
+
+export const string GREETING = "hello";
+export function getGreeting() -> string { return GREETING; }

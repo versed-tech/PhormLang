@@ -1,0 +1,31 @@
+// An exported alias of a function pointer type survives the module boundary, including when
+// its signature names a module-defined type (string): bare, qualified, and as a struct field.
+import testkit;
+import fnptr_alias_mod;
+
+struct Pipe {
+    fnptr_alias_mod.TextSource from;
+    TextSink to;
+};
+
+function seven() -> int { return 7; }
+
+function main() -> int {
+    expect_checks(6);
+    int fails = 0;
+    TextSource src = hello_text;
+    fails += eq_s("an alias returning a module type", src(), "hello");
+    fnptr_alias_mod.TextSink sink = text_len;
+    fails += eq_i("qualified, taking one", sink("four"), 4);
+    Pipe p;
+    p.from = hello_text;
+    p.to = text_len;
+    fails += eq_i("as struct fields", p.to(p.from()), 5);
+    Count n = seven;
+    fails += eq_i("and with builtin types, as before", n(), 7);
+    Later l = make_later(3);
+    fails += eq_i("an alias of a module's own struct", l.n, 3);
+    do_nothing();
+    fails += ok("an alias of void", true);
+    return fails;
+}

@@ -1,0 +1,48 @@
+// umap_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for umap,
+// matched operation-for-operation against umap_tu.cpp.
+//
+// The exerciser body lives in `exercise_umap.phorm`; this file contributes only the RUNGS and
+// the calls that specialize over them.
+//
+// THE RUNGS ARE KEY/VALUE PAIRS, which is what this container adds to the corpus. The other
+// four TUs vary one element type (or, for bitset, N); a map has two independent type
+// parameters, so the axis is their COMBINATION. Three value shapes against a fixed key type
+// (scalar, trivial aggregate, owning) plus one different KEY type, which independently
+// selects a `hash` overload and changes the bucket layout.
+//
+// IMPORTS ONLY `umap` (which pulls array + hash + memory + pair), NOT `std` -- the fairness
+// requirement a C++ TU imposes by only paying for the headers it includes. That is also why
+// `main` returns its accumulator instead of printing it.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with umap_tu.cpp: same rungs, same order.
+import umap;
+import exercise_umap;
+
+struct Point {
+    int x;
+    int y;
+};
+
+struct Owning {
+    int[] tags;
+};
+
+function main() -> int {
+    size_t acc = 0;
+    acc += exercise_umap(0, 7, 11);                 // int key, scalar value
+    Point p1; p1.x = 1; p1.y = 2;
+    Point p2; p2.x = 3; p2.y = 4;
+    acc += exercise_umap(0, p1, p2);                // int key, trivial aggregate
+    Owning o1;
+    push(o1.tags, 1);
+    Owning o2;
+    push(o2.tags, 1);
+    push(o2.tags, 2);
+    acc += exercise_umap(0, o1, o2);                // int key, OWNING value
+    acc += exercise_umap(u64(0), 7, 11);            // u64 key: a different hash overload
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form".
+    // `exercise_umap` returns 396 for every K and V, so four rungs give 1584.
+    return int(acc) - 1584;
+}

@@ -1,0 +1,1954 @@
+// ladder -- generate the TWO ENDPOINTS of an asm ladder for one kernel.
+//
+//   phorm bench/ladder.phorm --kernel branch_shapes --fn binary_search --ref clang
+//
+// WHY THIS EXISTS. An asm ladder attributes a phorm-vs-reference gap to specific
+// code differences by measuring hand-written `#asm` rungs. Two mistakes make a
+// ladder's result wrong, and this tool exists to remove both:
+//
+//   1. THE WRONG INSTRUCTION STREAM. The rung that matters is OUR emitted
+//      instructions relaid into the reference's shape. Transcribed by hand from
+//      a dump, both rungs can end up carrying the reference's instructions, and
+//      then no rung measures our cost; this generates both ends from the dumps.
+//
+//   2. NO ENDPOINT VALIDATION. A ladder means nothing unless its two ends
+//      reproduce the two things being compared. An endpoint that sits BETWEEN
+//      the rungs, or swaps places with them across runs, voids the result. The
+//      generated harness checks this and prints VOID rather than a delta when
+//      it fails.
+//
+// WHAT YOU GET is a TEMPLATE, not a finished ladder. The endpoints and the whole
+// measurement harness are written for you; the rungs BETWEEN them are the actual
+// experiment and are yours to add, CUMULATIVELY, one more difference per rung.
+//
+// WHAT IT WILL NOT DO is guess. Any instruction it cannot convert with certainty
+// is emitted as a commented `TODO(ladder)` line rather than a plausible guess --
+// a silently-wrong instruction in a rung is worse than no rung, because it still
+// produces a number.
+//
+// That rule cuts BOTH ways. A refusal that is really a bug is as bad as a guess
+// -- it reads as "this shape is unknowable" about a shape the tool already knows
+// -- so each refusal is derived from something the dump actually says: an
+// overload COUNT, a frame DELTA, an alignment REQUIREMENT.
+
+import std;
+import process;
+import args;
+import native_cc;   // cc_flags -- the ONE definition, shared with native.phorm
+import analyze;     // split_sections / find_section -- the ONE reader of our dump
+import textdiff;    // split_lines -- the ONE line splitter
+import pipeline;    // _win -- the shared path converter
+
+const string OUTDIR = "trace/codegen_compare";
+
+// ---------------------------------------------------------------------------
+// Text helpers shared by both converters
+// ---------------------------------------------------------------------------
+
+// Split an operand list on `sep`, IGNORING separators nested inside `(...)` or
+// `[...]`.
+//
+// AT&T spells a memory operand `disp(%base,%index,scale)` -- with COMMAS INSIDE
+// IT -- so a plain split on ',' cuts `movslq 16(%rbx,%rcx,4), %r10` into four
+// fields, the two-operand arm never fires, and the tool refuses a form
+// `att_operand` already converts correctly.
+function split_operands(string s, char sep) -> string[] {
+    string[] out;
+    size_t start = 0;
+    int depth = 0;
+    for 0..len(s) : i {
+        char c = charAt(s, i);
+        if (c == '(' || c == '[') { ++depth; continue; }
+        if (c == ')' || c == ']') { if (depth > 0) { --depth; } continue; }
+        if (c == sep && depth == 0) {
+            push(out, substr(s, start, i - start));
+            start = i + 1;
+        }
+    }
+    push(out, substr(s, start, len(s) - start));
+    return out;
+}
+
+// The wrapper the reader nominated for a callee, or "" if none.
+//
+// A CALL is transcribable only when the name in the rung resolves to the ONE
+// callee the dump named, and two things stop that: `#asm` binds
+// `getOverloads(name).front()`, so an overloaded bare name is unusable; and a
+// reference-side symbol is a C/C++ one, which is not a Phorm callable at all.
+// Both are answered by a uniquely-named Phorm function that forwards to the
+// intended callee -- and WHICH function that is, is a claim about equivalence
+// that only the reader can make. So it comes in on the command line
+// (`--wrap begin@oset<int>=ladder_begin`) rather than being inferred: the tool
+// emits the call it was given and names the wrapper in the rung, so the claim is
+// visible in the artifact instead of buried in the generator.
+//
+// The key is matched against our side's `sig=` tag and against the reference's
+// call symbol, so one option covers both sides.
+function wrap_for(string[] wraps, string key) -> string {
+    if (empty(key)) { return ""; }
+    for wraps : w {
+        size_t eq = find(w, '=');
+        if (eq == NPOS) { continue; }
+        if (trim(substr(w, 0, eq)) == key) {
+            return trim(substr(w, eq + 1, len(w) - eq - 1));
+        }
+    }
+    return "";
+}
+
+// The whitespace-delimited value of a `key=value` tag in a dump comment, or ""
+// when the key is absent. Absence is MEANINGFUL and is why this returns a
+// sentinel rather than failing: a dump built before the listing carried callee
+// names is told apart from a call whose callee genuinely has no name (an
+// indirect `call r10`) by which tags are missing, and the two need different
+// messages.
+function tagged_value(string s, string key) -> string {
+    size_t k = find(s, key);
+    if (k == NPOS) { return ""; }
+    size_t b = k + len(key);
+    size_t e = b;
+    while (e < len(s) && charAt(s, e) != ' ' && charAt(s, e) != char(9)) { ++e; }
+    return substr(s, b, e - b);
+}
+
+// The BMI1 / BMI2 instructions: genuine three-operand x86 (VEX-encoded) whose mnemonics do
+// not start with `v`, so a three-operand line of one is the instruction itself, not our
+// three-address IR rendering. Refused as the latter, a masked vector tail's `bzhi` (its
+// lane mask) was left a TODO in every 512-bit ladder.
+function is_bmi_three_operand(const string mnem) -> bool {
+    for ["andn", "bextr", "bzhi", "mulx", "pdep", "pext", "rorx", "sarx", "shlx", "shrx"] : m {
+        if (mnem == string(*m)) { return true; }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Our dump -> #asm
+// ---------------------------------------------------------------------------
+//
+// Our format is already Intel-ish (`add esi, esi, [rdx + rdi*4 + 0]`), so the
+// conversion is small and knowable:
+//   * `jl -> label`  ->  `JL label;`   (the dump renders a branch target with an
+//     arrow; #asm wants a bare label)
+//   * a `dword`/`byte`/`qword` size prefix on a memory operand is REJECTED by
+//     #asm -- the register operand carries the width
+//   * a three-operand `add rd, rs1, rs2` is our IR rendering, not x86: when rd
+//     and rs1 are the same register it is the two-operand form and converts; when
+//     they differ it needs a `mov` first, which is a judgement call, so it is
+//     flagged rather than guessed.
+function our_line_to_asm(string_view raw, bool* ok, string[] wraps) -> string {
+    ok = true;
+    string s = trim(raw);
+    if (empty(s) || starts_with(s, ";")) { return ""; }
+    // ALIGNMENT PADDING (`nop x22  ; align 32 (budget 31)`) transcribes as the
+    // DIRECTIVE that produced it, `ALIGN 32, 31;`, not as its bytes. The bytes were
+    // computed to reach a boundary from the original function's base; copied into a
+    // rung they would land wherever the host's code left off. The directive is
+    // recomputed where the rung puts it (MachBuffer aligns from the function's
+    // start, and functions are placed on 32-byte boundaries), so the next
+    // instruction lands on a real boundary exactly as it did in the original --
+    // alignment is a 15.18% swing on strfind. A block with an
+    // ALIGN also gets no automatic loop-head padding, so nothing is added that
+    // the listing does not show.
+    if (starts_with(to_lower(s), "nop x")) {
+        int n = 0;
+        int budget = 0;
+        string al = tagged_value(s, "align ");
+        string bu = tagged_value(s, "(budget ");
+        if (ends_with(bu, ")")) { bu = substr(bu, 0, len(bu) - 1); }
+        if (!parse_int(al, &n) || !parse_int(bu, &budget)) {
+            ok = false;
+            return `alignment padding ({s}) has no 'align N (budget B)' annotation to `
+                 + "transcribe as an ALIGN directive";
+        }
+        return `ALIGN {n}, {budget};`;
+    }
+    // A label line: `while.body.b6:` -> `while_body_b6:` (#asm labels take no dots).
+    if (ends_with(s, ":")) { return replace_all(s, ".", "_"); }
+    // A DIRECT CALL. `#asm { CALL <fn>; }` is supported: unwind correctness
+    // requires only that the block write neither RBP nor RSP, and the host
+    // reserves the callee's shadow space.
+    //
+    // It transcribes only when the BARE name is UNAMBIGUOUS. IRGen resolves an
+    // `#asm` CALL name through `getOverloads(name).front()`, so a `begin` shared
+    // by every container's iterator ctor would bind some other container's, run,
+    // and hand back a number produced by the wrong function -- the precise
+    // failure this tool exists to prevent. The dump carries the count so the
+    // refusal can be made on fact rather than on suspicion.
+    {
+        string low = to_lower(s);
+        bool isCall = starts_with(low, "call rel32");
+        bool isTail = starts_with(low, "jmp rel32");
+        if (isCall || isTail) {
+            string nm  = tagged_value(s, "name=");
+            string sig = tagged_value(s, "sig=");
+            int ovl = 0;
+            bool haveOvl = parse_int(tagged_value(s, "ovl="), &ovl);
+            ok = false;
+            if (isTail) {
+                return "tail transfer (" + s + ") -- a TCO tail jmp LEAVES the "
+                     + "rung rather than returning into it, so the rung cannot "
+                     + "contain it";
+            }
+            if (empty(nm) || !haveOvl) {
+                return "direct call carrying no callee name (" + s + ") -- an "
+                     + "indirect call, or a dump from a build whose listing did "
+                     + "not yet emit name=/sig=/ovl=";
+            }
+            // A nominated wrapper wins over both arms below: it is the reader
+            // saying which callee this is, which is strictly more information
+            // than the overload count.
+            string wr = wrap_for(wraps, sig);
+            if (!empty(wr)) {
+                ok = true;
+                return `CALL {wr};   // ladder: wrapper for {sig}`;
+            }
+            if (ovl != 1) {
+                // A UNIQUELY-NAMED WRAPPER is the fix, and it is left to the
+                // reader because writing one is not a transcription: this callee
+                // may return through a hidden pointer (any aggregate over 8
+                // bytes does), in which case the first register the transcribed
+                // body set up is the destination slot and not a declared
+                // parameter -- so a wrapper with the callee's SOURCE signature
+                // has a different ABI from the call site being modelled, and its
+                // own prologue lands in the measurement either way.
+                return `CALL {nm} is AMBIGUOUS: {ovl} overloads share that bare `
+                     + "name and #asm binds the FIRST, so this would call a "
+                     + "different function and still produce a number. This site "
+                     + "called " + sig + " -- give that overload a uniquely-named "
+                     + "wrapper and CALL the wrapper, accounting for its ABI and "
+                     + "its own frame cost";
+            }
+            ok = true;
+            return `CALL {nm};`;
+        }
+    }
+    // Branch: `jl -> while.body.b6` -> `JL while_body_b6;`
+    size_t arrow = find(s, "->");
+    if (arrow != NPOS) {
+        string op  = trim(substr(s, 0, arrow));
+        string tgt = trim(substr(s, arrow + 2, len(s) - arrow - 2));
+        return `{to_upper(op)} {replace_all(tgt, ".", "_")};`;
+    }
+    // THE SIZE PREFIX IS PER-INSTRUCTION. `MOVSXD rax, [mem]` REQUIRES it (source and destination widths
+    // differ, so nothing else implies the source width); `CMP r, [mem]` REJECTS
+    // it (the paired register implies the width). So: keep it for the extending
+    // moves, strip it everywhere a register operand is present to imply the
+    // width, and keep it when the only operands are memory and an immediate
+    // (`ADD dword [m], 1`), where nothing implies it either.
+    {
+        size_t msp = find(s, ' ');
+        string mn = (msp == NPOS) ? to_upper(s) : to_upper(substr(s, 0, msp));
+        bool extending = (mn == "MOVSXD" || mn == "MOVSX" || mn == "MOVZX" ||
+                          mn == "MOVX");
+        string mrest = (msp == NPOS) ? string("")
+                                    : trim(substr(s, msp + 1, len(s) - msp - 1));
+        bool memDest = starts_with(mrest, "dword [") || starts_with(mrest, "qword [")
+                    || starts_with(mrest, "word [")  || starts_with(mrest, "byte [");
+        // A MEMORY DESTINATION IS NOT ENOUGH to keep the prefix -- what matters
+        // is whether anything ELSE implies the width, and a register source does.
+        // `mov qword [rsi + 320], rax` is rejected by #asm for exactly that
+        // reason while `cmp qword [rcx + 8], 0` requires the prefix, and testing
+        // only the destination treated the two the same.
+        string[] mops = split_operands(mrest, ',');
+        bool regSource = false;
+        for 1..len(mops) : mi { if (is_reg_name(trim(mops[mi]))) { regSource = true; } }
+        bool memDestImm = memDest && !regSource;
+        if (!extending && !memDestImm) {
+            s = replace_all(s, "dword [", "[");
+            s = replace_all(s, "qword [", "[");
+            s = replace_all(s, "word [",  "[");
+            s = replace_all(s, "byte [",  "[");
+        }
+    }
+    // A negative displacement prints as `+ -1` in our dump; #asm wants `- 1`.
+    s = replace_all(s, "+ -", "- ");
+    // Our three-operand ALU rendering. `add esi, esi, X` IS `add esi, X`; a
+    // genuine three-address form is not x86 and must not be invented.
+    size_t sp = find(s, ' ');
+    if (sp != NPOS) {
+        string mnem = substr(s, 0, sp);
+        string rest = trim(substr(s, sp + 1, len(s) - sp - 1));
+        string[] parts = split_operands(rest, ',');
+        if (len(parts) == 3) {
+            string a = trim(parts[0]);
+            string b = trim(parts[1]);
+            string c = trim(parts[2]);
+            // A VEX instruction (`vmulsd xmm0, xmm1, [m]`) IS three-operand x86,
+            // and #asm spells it the same way. Checked before the collapse below:
+            // `vmulsd x0, x0, m` has no two-operand form to collapse to. So is a
+            // BMI1/BMI2 instruction, VEX-encoded under a mnemonic with no `v`.
+            if (starts_with(mnem, "v") || is_bmi_three_operand(mnem)) {
+                return `{to_upper(mnem)} {a}, {b}, {c};`;
+            }
+            if (a == b) { return `{to_upper(mnem)} {a}, {c};`; }
+            // `imul rd, rs, imm` IS x86 (IMUL r, r/m, imm32), not our rendering, and
+            // #asm spells it the same way. A negative immediate it cannot spell.
+            int imm = 0;
+            if (mnem == "imul" && parse_int(c, &imm) && imm >= 0) {
+                return `IMUL {a}, {b}, {c};`;
+            }
+            ok = false;                      // 3-address: needs a mov, not a guess
+            return s;
+        }
+        return `{to_upper(mnem)} {rest};`;
+    }
+    return `{to_upper(s)};`;
+}
+
+// ---------------------------------------------------------------------------
+// AT&T -> #asm
+// ---------------------------------------------------------------------------
+//
+// Deliberately CONSERVATIVE. gcc/clang emit AT&T (`movl %r14d, %r12d`), which
+// differs from our syntax in operand order, sigils, size suffixes and memory
+// form. Each of those is mechanical on its own, but the combinations are not, so
+// anything outside the handled set is flagged rather than converted.
+function att_operand(string_view raw, bool* ok) -> string {
+    ok = true;
+    string o = trim(raw);
+    if (empty(o)) { ok = false; return o; }
+    if (starts_with(o, "$")) { return substr(o, 1, len(o) - 1); }   // $7 -> 7
+    if (starts_with(o, "%")) { return substr(o, 1, len(o) - 1); }   // %rax -> rax
+    // Memory: disp(%base,%index,scale) -> [base + index*scale + disp]
+    size_t lp = find(o, '(');
+    if (lp != NPOS && ends_with(o, ")")) {
+        string disp = trim(substr(o, 0, lp));
+        string inner = substr(o, lp + 1, len(o) - lp - 2);
+        string_view[] f = split(inner, ',');
+        string b = (len(f) > 0) ? replace_all(trim(f[0]), "%", "") : string("");
+        string x = (len(f) > 1) ? replace_all(trim(f[1]), "%", "") : string("");
+        string sc = (len(f) > 2) ? string(trim(f[2])) : string("");
+        if (empty(b) && empty(x)) { ok = false; return o; }
+        string scaled = x;
+        if (!empty(sc)) { scaled += "*" + sc; }
+        // No base (`(,%r14,8)`): the scaled index leads, `[r14*8]`.
+        string m = "[" + (empty(b) ? scaled
+                                   : b + (empty(x) ? string("") : " + " + scaled));
+        if (!empty(disp)) {
+            if (starts_with(disp, "-")) { m += " - " + substr(disp, 1, len(disp) - 1); }
+            else                        { m += " + " + disp; }
+        }
+        return m + "]";
+    }
+    if (starts_with(o, ".")) { return replace_all(o, ".", "_"); }   // branch target
+    ok = false;
+    return o;
+}
+
+// The Intel size prefix for an AT&T mnemonic suffix. Empty for an unknown
+// suffix, which the caller turns into a refusal rather than a default width: a
+// guessed width on a store writes the wrong number of bytes and the rung still
+// runs.
+function width_prefix(string sfx) -> string {
+    if (sfx == "b") { return "byte"; }
+    if (sfx == "w") { return "word"; }
+    if (sfx == "l") { return "dword"; }
+    if (sfx == "q") { return "qword"; }
+    return "";
+}
+
+function att_line_to_asm(string_view raw, bool* ok, string[] wraps) -> string {
+    ok = true;
+    // TRAILING COMMENTS FIRST, via analyze's reader rather than a second copy of
+    // the rule. clang annotates its block labels
+    // (`.LBB0_7:   #   in Loop: Header=BB0_3 Depth=1`), so a label line does not
+    // END with ':' -- left as it is, it falls through to the directive arm and is
+    // DROPPED, and every branch to it reports a target outside the block.
+    string s = strip_asm_comment(raw);
+    if (empty(s) || starts_with(s, "#") || starts_with(s, "//")) { return ""; }
+    if (starts_with(s, ".")) {
+        // A label definition survives; every other directive is dropped.
+        if (ends_with(s, ":")) { return replace_all(s, ".", "_"); }
+        return "";
+    }
+    if (ends_with(s, ":")) { return replace_all(s, ".", "_"); }
+    size_t sp = find(s, ' ');
+    size_t tb = find(s, char(9));
+    if (tb != NPOS && (sp == NPOS || tb < sp)) { sp = tb; }
+    string mnem = (sp == NPOS) ? s : substr(s, 0, sp);
+    string rest = (sp == NPOS) ? string("")
+                               : trim(substr(s, sp + 1, len(s) - sp - 1));
+    // Drop the AT&T size suffix on the mnemonics where it is unambiguous, but
+    // KEEP it in `sfx`: for a memory destination taking an immediate it is the
+    // only statement of the operand width in the whole line, and the operand
+    // conversion below has to put it back.
+    string sfx;
+    if (len(mnem) > 1) {
+        string tail = substr(mnem, len(mnem) - 1, 1);
+        string head = substr(mnem, 0, len(mnem) - 1);
+        if ((tail == "l" || tail == "q" || tail == "b" || tail == "w") &&
+            (head == "mov" || head == "add" || head == "sub" || head == "cmp" ||
+             head == "and" || head == "or"  || head == "xor" || head == "shl" ||
+             head == "sal" ||
+             head == "shr" || head == "sar" || head == "inc" || head == "dec" ||
+             head == "test" || head == "imul" || head == "lea" || head == "push" ||
+             head == "pop" || head == "movabs" || head == "adc" || head == "sbb" ||
+             // The one-operand group: `idivq %r8` is `IDIV r8`, whose width the register
+             // states; on a memory operand the one-operand branch restores it.
+             head == "idiv" || head == "div" || head == "mul" || head == "neg" || head == "not" ||
+             // `cmovgl` is `cmovg` at 32 bits: its destination is always a
+             // register, so the width the suffix states is implied there anyway.
+             (starts_with(head, "cmov") && len(head) > 4))) {
+            // `movabs` is AT&T's name for `MOV r64, imm64`; Intel spells it MOV. `sal` is
+            // `shl` (one encoding, two names; the table has `shl`).
+            mnem = head == "movabs" ? string("mov") : head == "sal" ? string("shl") : head;
+            sfx = tail;
+        }
+    }
+    // An EXTENDING move spells both widths into the mnemonic as
+    // `mov[sz]<src><dst>` -- `movslq` is dword -> qword, `movzbl` is byte ->
+    // dword -- so the SOURCE width is at index 4 and is lost the moment the name
+    // becomes `movsxd` / `movsx` / `movzx`. It has to be put back on a memory
+    // source: nothing else in `MOVSXD r10, [rbx + rcx*4 + 16]` says how many
+    // bytes are read, and that is the one place `#asm` REQUIRES the prefix
+    // (source and destination widths differ, so the register implies nothing).
+    string extSrc;
+    if (len(mnem) == 6 && (starts_with(mnem, "movs") || starts_with(mnem, "movz")) &&
+        mnem != "movsxd") {
+        extSrc = substr(mnem, 4, 1);
+    }
+    // AT&T spells some mnemonics differently from the Intel names `#asm` takes.
+    // Only the unambiguous renames are mapped; anything else keeps its name and
+    // fails loudly as an unknown opcode rather than being guessed at.
+    if (mnem == "movslq") { mnem = "movsxd"; }
+    if (mnem == "cltq")   { mnem = "cdqe"; }
+    if (mnem == "cqto")   { mnem = "cqo"; }
+    if (starts_with(mnem, "movz") && len(mnem) == 6) { mnem = "movzx"; }
+    if (starts_with(mnem, "movs") && len(mnem) == 6 && mnem != "movsxd") {
+        mnem = "movsx";
+    }
+    if (empty(rest)) { return `{to_upper(mnem)};`; }
+    // A CALL / JMP to a SYMBOL. Unlike our side -- where the dump names a Phorm
+    // callable and `#asm CALL <fn>;` transcribes it directly -- a reference
+    // symbol is a C or C++ one (`memset`, `_ZN4pstd16_os_free_subtreeIiEE...`),
+    // and `#asm` CALL names a PHORM callable. So the symbol is reported rather
+    // than emitted: substituting the Phorm function that does the same work is a
+    // judgement about equivalence, and a wrong one still produces a number.
+    if ((mnem == "call" || mnem == "jmp") && !starts_with(rest, "*") &&
+        !starts_with(rest, "%") && !starts_with(rest, ".")) {
+        string wr = wrap_for(wraps, rest);
+        if (!empty(wr)) {
+            return `{to_upper(mnem)} {wr};   // ladder: wrapper for {rest}`;
+        }
+        ok = false;
+        return "reference calls '" + rest + "' -- #asm CALL names a PHORM "
+             + "callable, so nominate the Phorm function doing the equivalent "
+             + `work with --wrap {rest}=<fn> (and say in the rung why it is `
+             + "equivalent)";
+    }
+    string[] ops = split_operands(rest, ',');
+    // AT&T is src, dst -- REVERSED from ours. The one- and two-operand forms,
+    // and IMUL's three-operand `imul $c, src, dst` -> `IMUL dst, src, c`; any
+    // other three-operand form is flagged.
+    if (len(ops) == 1) {
+        bool o1 = true;
+        string a = att_operand(trim(ops[0]), &o1);
+        if (!o1) { ok = false; return s; }
+        // A one-operand SHIFT or ROTATE is AT&T's by-one form (`shrl %r14d` halves r14d), so
+        // the count goes in: #asm takes a count, 1 or cl, and never implies one. Written
+        // without it, the transcription shifted by whatever CL held.
+        const bool shiftByOne = mnem == "shl" || mnem == "shr" || mnem == "sar" ||
+                                mnem == "rol" || mnem == "ror";
+        const string count = shiftByOne ? string(", 1") : string("");
+        // A suffixed one-operand form on MEMORY (`negl 8(%rbx)`): the suffix was the only
+        // width, as for the immediate store below.
+        if (starts_with(a, "[") && !empty(sfx)) {
+            string pfx = width_prefix(sfx);
+            if (empty(pfx)) {
+                ok = false;
+                return `one-operand memory form with an unrecognised size suffix '{sfx}': {s}`;
+            }
+            return `{to_upper(mnem)} {pfx} {a}{count};`;
+        }
+        return `{to_upper(mnem)} {a}{count};`;
+    }
+    if (len(ops) == 2) {
+        bool o1 = true; bool o2 = true;
+        string src = att_operand(trim(ops[0]), &o1);
+        string dst = att_operand(trim(ops[1]), &o2);
+        if (!o1 || !o2) { ok = false; return s; }
+        // THE SIZE SUFFIX WAS THE ONLY WIDTH THERE IS, and it was dropped above.
+        // That is right wherever a register operand implies the width, and wrong
+        // for a MEMORY destination taking an IMMEDIATE (`movq $0, 192(%rsp,%rdx,8)`):
+        // nothing in `MOV [r15 + rdx*8 + 192], 0` says how wide the store is, and
+        // #asm requires the prefix exactly there. Restore it from the suffix that
+        // carried it rather than picking a default width.
+        if (starts_with(dst, "[") && starts_with(trim(ops[0]), "$")) {
+            string pfx = width_prefix(sfx);
+            if (empty(pfx)) {
+                ok = false;
+                return `memory destination with an immediate and no size suffix to derive the width from: {s}`;
+            }
+            return `{to_upper(mnem)} {pfx} {dst}, {src};`;
+        }
+        // A memory SOURCE under an extending move, per the note on `extSrc`.
+        if (starts_with(src, "[") && !empty(extSrc)) {
+            string pfx = width_prefix(extSrc);
+            if (empty(pfx)) {
+                ok = false;
+                return `extending move from memory with an unrecognised source width '{extSrc}': {s}`;
+            }
+            return `{to_upper(mnem)} {dst}, {pfx} {src};`;
+        }
+        return `{to_upper(mnem)} {dst}, {src};`;
+    }
+    if (len(ops) == 3 && mnem == "imul" && starts_with(trim(ops[0]), "$")) {
+        bool o1 = true; bool o2 = true; bool o3 = true;
+        string c = att_operand(trim(ops[0]), &o1);
+        string src = att_operand(trim(ops[1]), &o2);
+        string dst = att_operand(trim(ops[2]), &o3);
+        if (!o1 || !o2 || !o3) { ok = false; return s; }
+        return `IMUL {dst}, {src}, {c};`;
+    }
+    // A VEX form's three or four operands, AT&T-reversed like every other form:
+    // `vfmadd213pd 32(%r8,%r9,8), %ymm1, %ymm3` is `VFMADD213PD ymm3, ymm1, [r8 + r9*8 + 32]`,
+    // `vpblendd $imm, s3, s2, d` is `VPBLENDD d, s2, s3, imm`. The xmm / ymm operands state
+    // the width, so a memory operand needs no prefix here.
+    if ((len(ops) == 3 || len(ops) == 4) && starts_with(mnem, "v")) {
+        string out = to_upper(mnem);
+        for (size_t k = len(ops); k > 0; --k) {
+            bool okk = true;
+            string a = att_operand(trim(ops[k - 1]), &okk);
+            if (!okk) { ok = false; return s; }
+            out += (k == len(ops) ? " " : ", ") + a;
+        }
+        return out + ";";
+    }
+    ok = false;
+    return s;
+}
+
+// The native-side body comes from analyze::extract_function, NOT from a reader
+// written here. The label in a .s is the MANGLED symbol
+// (`"?binary_search@@YA_JPEAHH0HH@Z":` under MSVC-style mangling), so an
+// exact-name match finds nothing and reads as "no such function".
+
+// ---------------------------------------------------------------------------
+// Signature, frame, and constraints -- all DERIVED, none guessed
+// ---------------------------------------------------------------------------
+//
+// The prologue, the frame-relative operands and the `#asm` constraints all
+// follow from the dump:
+//
+//   * the prologue/epilogue is a mechanical leading run of PUSHes plus
+//     `sub rsp, N`, and its mirror at the end -- no judgement in it;
+//   * the constraints follow from this machine's calling convention (call_conv:
+//     Win64 or SysV) and the SIGNATURE, and the signature is in our own banner
+//     (`binary_search@int*@int@int*@int@int` is the name followed by the
+//     parameter types);
+//   * and once the prologue is parsed the stack delta is known, so EVERY
+//     frame-relative operand resolves: `delta` is the exact boundary between
+//     the transcribed function's own locals (below it) and its incoming stack
+//     arguments (at stackArgBase + delta and up: past the return address, and
+//     on Win64 the shadow space). Both are re-homed -- an argument to an `in(...)` register, a local
+//     to an offset inside a buffer this rung declares -- because a reference to
+//     the original frame reads the ENCLOSING Phorm frame here, which is garbage
+//     that still produces a number.
+//
+// What stays refused, and why each is a refusal rather than an approximation:
+//
+//   * a CALL whose callee cannot be named UNIQUELY. `#asm CALL <fn>;` itself is
+//     supported, but it binds `getOverloads(name).front()`, so an overloaded
+//     bare name would silently call a different function.
+//   * a reference-side call, which names a C/C++ symbol where `#asm` wants a
+//     Phorm callable: choosing the equivalent Phorm function is a judgement
+//     about equivalence, not a transcription.
+//   * a TCO tail `jmp`, which leaves the rung rather than returning into it.
+//   * a frame operand in the return-address / shadow-space band, which no
+//     correct body reads and which therefore means the frame was mis-parsed.
+//   * an ALIGNED vector move onto a re-homed local: the declared buffer carries
+//     no alignment guarantee, and `movaps` on a misaligned address faults.
+//   * no free register to borrow for a base, which happens exactly when the
+//     body already uses them all.
+
+// The parameter types from a dump banner's mangled name.
+function param_types(string mangled) -> string[] {
+    string[] out;
+    string_view[] f = split(mangled, '@');
+    for 0..len(f) : i {
+        if (i == 0) { continue; }                 // [0] is the bare name
+        string t = trim(f[i]);
+        if (!empty(t)) { push(out, t); }
+    }
+    return out;
+}
+
+// `T0 p0, T1 p1, ...` and `p0, p1, ...` -- the kernel's signature as every rung
+// and harness function declares it, and the forwarding call that passes it on.
+function param_list(string[] ptypes) -> string {
+    string s;
+    for 0..len(ptypes) : i {
+        if (i > 0) { s += ", "; }
+        s += `{ptypes[i]} p{i}`;
+    }
+    return s;
+}
+
+function arg_list(size_t n) -> string {
+    string s;
+    for 0..n : i {
+        if (i > 0) { s += ", "; }
+        s += `p{i}`;
+    }
+    return s;
+}
+
+// A register name reduced to its 64-bit form, so `edx` and `rdx` compare equal.
+// Without it an argument register written in its 32-bit form lands in the
+// clobber list beside the `in(...)` that already owns it, which is a contradiction
+// the assembler is entitled to reject. A vector register is reduced to its xmm name
+// for the same reason: xmmN, ymmN and zmmN are one register. An AVX-512 write mask
+// on a destination (`zmm17{k1}{z}`) is not part of the register's name.
+function canon_reg(string r) -> string {
+    string s = to_lower(trim(r));
+    s = replace_all(s, ";", "");
+    const size_t brace = find(s, '{');
+    if (brace != NPOS) { s = trim(substr(s, 0, brace)); }
+    if (empty(s)) { return s; }
+    if (starts_with(s, "ymm") || starts_with(s, "zmm")) { return "xmm" + substr(s, 3, len(s) - 3); }
+    if (starts_with(s, "xmm")) { return s; }
+    // r8d/r8w/r8b -> r8
+    if (starts_with(s, "r") && len(s) >= 3) {
+        char last = charAt(s, len(s) - 1);
+        if (last == 'd' || last == 'w' || last == 'b') {
+            string head = substr(s, 0, len(s) - 1);
+            if (len(head) >= 2 && charAt(head, 1) >= '0' && charAt(head, 1) <= '9') {
+                return head;
+            }
+        }
+    }
+    if (s == "eax" || s == "ax" || s == "al") { return "rax"; }
+    if (s == "ebx" || s == "bx" || s == "bl") { return "rbx"; }
+    if (s == "ecx" || s == "cx" || s == "cl") { return "rcx"; }
+    if (s == "edx" || s == "dx" || s == "dl") { return "rdx"; }
+    if (s == "esi" || s == "si" || s == "sil") { return "rsi"; }
+    if (s == "edi" || s == "di" || s == "dil") { return "rdi"; }
+    if (s == "ebp") { return "rbp"; }
+    if (s == "esp") { return "rsp"; }
+    return s;
+}
+
+// Is `s` a register name at all? A clobber list must not contain anything else,
+// and an alignment pseudo-line (`nop x13 ; align 32 (budget 31)`) reads as a
+// destination operand unless this is asked.
+function is_reg_name(string s) -> bool {
+    string r = canon_reg(s);
+    if (empty(r)) { return false; }
+    if (starts_with(r, "xmm")) { return true; }
+    // An AVX-512 opmask register, k0..k7.
+    if (len(r) == 2 && charAt(r, 0) == 'k' && charAt(r, 1) >= '0' && charAt(r, 1) <= '7') { return true; }
+    if (r == "rax" || r == "rbx" || r == "rcx" || r == "rdx" ||
+        r == "rsi" || r == "rdi" || r == "rbp" || r == "rsp") { return true; }
+    if (charAt(r, 0) != 'r' || len(r) < 2) { return false; }
+    for 1..len(r) : i {
+        char c = charAt(r, i);
+        if (c < '0' || c > '9') { return false; }
+    }
+    return true;
+}
+
+// The instruction text with any trailing `;` and assembler comment removed.
+function strip_asm_tail(string l) -> string {
+    string s = strip_asm_comment(l);
+    size_t c = find(s, ';');
+    if (c != NPOS) { s = substr(s, 0, c); }
+    return trim(s);
+}
+
+function type_is_fp(const string t) -> bool { return t == "double" || t == "float"; }
+function type_is_ptr(const string t) -> bool { return ends_with(t, "*"); }
+
+function type_unqualified(const string t) -> string {
+    return starts_with(t, "const ") ? trim(substr(t, 6, len(t) - 6)) : t;
+}
+
+// A type passed BY VALUE in a register, which `in(reg, pN)` can bind as it stands.
+// Anything else is an aggregate, and Phorm passes one by ADDRESS when it needs cleanup
+// or exceeds 8 bytes (TypeRegistry::passByPointer) -- see agg_binding.
+function type_is_scalar(const string t) -> bool {
+    string b = type_unqualified(t);
+    if (type_is_ptr(b) || type_is_fp(b)) { return true; }
+    return b == "int" || b == "i32" || b == "u32" || b == "i64" || b == "u64" ||
+           b == "size_t" || b == "bool" || b == "char" || b == "i8" || b == "u8" ||
+           b == "i16" || b == "u16";
+}
+
+// Width in bytes of the register that carries `t`, for naming (ecx vs rcx). An
+// aggregate travels as its address, so it is 8. The sub-8 scalars get the 32-bit name;
+// for a 1- or 2-byte one `in(...)` rejects the width mismatch at compile time.
+function type_width(const string t) -> int {
+    string b = type_unqualified(t);
+    if (type_is_ptr(b) || !type_is_scalar(b)) { return 8; }
+    if (b == "i64" || b == "u64" || b == "size_t") { return 8; }
+    return 4;
+}
+
+// What `in(reg, ...)` binds for parameter `i`: the parameter itself, or for an aggregate
+// the local holding its address (declared by agg_binding).
+function arg_binding(size_t i, string t) -> string {
+    return type_is_scalar(t) ? `p{i}` : `ladder_a{i}`;
+}
+
+// The declarations an aggregate parameter needs before the #asm: its address, and an
+// ASSERTION that Phorm really passes it by address. The generator sees only the type's
+// name, not its size, so the claim is checked by the compiler rather than assumed -- a
+// small plain struct travels by value and must fail here, not measure garbage.
+function agg_binding(size_t i, string t) -> string {
+    if (type_is_scalar(t)) { return ""; }
+    string b = type_unqualified(t);
+    string nl = "\n";
+    string s = `    // p{i} is an aggregate: Phorm passes it by ADDRESS (passByPointer).` + nl;
+    s += "    #assert(needs_cleanup<" + b + ">() || sizeof<" + b + ">() > 8, \"p" + `{i}`
+       + " travels by value in a register, not by address; bind it by value\");" + nl;
+    s += `    auto ladder_a{i} = &p{i};` + nl;
+    return s;
+}
+
+// The calling convention the dumps were compiled under: this machine's, since codegen_compare
+// compiles both endpoints here. Win64 and SysV differ in every place a transcription depends on,
+// and a ladder generated on Linux under Win64's rules bound the arguments to registers the body
+// never reads (rcx for a SysV body expecting rdi), so both endpoints ran on garbage.
+//   * argument registers: Win64 is POSITIONAL (argument i takes slot i of the integer list or of
+//     the FP list, whatever the others are); SysV counts each class apart.
+//   * the first stack argument at entry: [rsp+40] on Win64 (return address + 32 shadow bytes),
+//     [rsp+8] on SysV.
+//   * what a CALL destroys beyond what the body names, and whether xmm6..15 are callee-saved
+//     (saved in a Win64 prologue, never on SysV).
+//   * the red zone: SysV lets a function keep locals in the 128 bytes BELOW rsp without
+//     moving it (gcc does, `[rsp - 24]`); Win64 has none.
+struct CallConv {
+    string[] intRegs;
+    string[] fpRegs;
+    bool positional;
+    int stackArgBase;
+    string[] callClobbers;
+    bool vectorCalleeSaved;
+    int redZone;
+}
+
+function call_conv() -> CallConv {
+    CallConv c;
+#if (PLATFORM == "Windows")
+    c.intRegs = ["rcx", "rdx", "r8", "r9"];
+    c.fpRegs = ["xmm0", "xmm1", "xmm2", "xmm3"];
+    c.positional = true;
+    c.stackArgBase = 40;
+    c.callClobbers = ["rcx", "rdx", "r8", "r9", "r10", "r11",
+                      "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"];
+    c.vectorCalleeSaved = true;
+    c.redZone = 0;
+#else
+    c.intRegs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+    c.fpRegs = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"];
+    c.positional = false;
+    c.stackArgBase = 8;
+    c.callClobbers = ["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+                      "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+                      "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"];
+    c.vectorCalleeSaved = false;
+    c.redZone = 128;
+#endif
+    return c;
+}
+
+// Argument `idx`'s register under call_conv(), at its width ("" when it travels on the stack).
+function arg_reg(const string[] ptypes, size_t idx) -> string {
+    const CallConv cc = call_conv();
+    const bool fp = type_is_fp(ptypes[idx]);
+    size_t slot = idx;
+    if (!cc.positional) {
+        slot = 0;
+        for 0..idx : k { if (type_is_fp(ptypes[k]) == fp) { ++slot; } }
+    }
+    if (fp) { return slot < len(cc.fpRegs) ? cc.fpRegs[slot] : string(""); }
+    if (slot >= len(cc.intRegs)) { return ""; }
+    return sized_reg(cc.intRegs[slot], type_width(ptypes[idx]) == 8 ? 8 : 4);
+}
+
+// Argument `idx`'s 8-byte slot among the stack arguments (0 for the first), or -1 when it
+// travels in a register.
+function stack_slot(const string[] ptypes, size_t idx) -> int {
+    if (!empty(arg_reg(ptypes, idx))) { return -1; }
+    int slot = 0;
+    for 0..idx : k { if (empty(arg_reg(ptypes, k))) { ++slot; } }
+    return slot;
+}
+
+// The name of 64-bit register `r64` at `width` bytes (4 or 8), for a
+// width-matched `in(...)`. Appending "d" is right only for r8..r15.
+function sized_reg(const string r64, int width) -> string {
+    if (width == 8) { return r64; }
+    if (charAt(r64, 1) >= '0' && charAt(r64, 1) <= '9') { return r64 + "d"; }
+    return "e" + substr(r64, 1, len(r64) - 1);
+}
+
+// The leading PUSH run plus `sub rsp, N`, and its mirror at the end, removed.
+// `delta` receives the byte distance the prologue moved rsp, which is what makes
+// an incoming stack argument's slot computable.
+// An instruction belonging to a frame EPILOGUE: the stack restore, the
+// callee-saved pops, and the return. `RETQ` is AT&T's spelling and the suffix
+// map leaves it alone (`ret` is not in the size-suffixed set), so both names
+// are matched. Shared by the trailing strip and the interior rewrite below, so
+// the two cannot disagree about what an epilogue is.
+function is_epilogue_line(string l) -> bool {
+    string t = to_upper(strip_asm_tail(l));
+    // `LEA RSP, [RBP - N]` / `LEAVE`: a frame-pointer epilogue (gcc's, around a realigned
+    // frame) restores rsp from rbp instead of adding the frame size back.
+    return t == "RET" || t == "RETQ" || starts_with(t, "POP ") || t == "LEAVE" ||
+           starts_with(t, "ADD RSP,") || starts_with(t, "LEA RSP,") || t == "VZEROUPPER" ||
+           is_vector_callee_save(t, false);
+}
+
+// A Win64 callee-saved vector register's save (`store`: `(V)MOVAPS [rsp + d], xmmN`) or
+// restore (`(V)MOVAPS xmmN, [rsp + d]`), N 6..15 -- the vector half of a prologue or
+// epilogue, as the PUSHes and POPs are the GPR half. Our listings spell it `movaps` /
+// `vmovaps` with xmm names. Read only inside a prologue run or a return run, so a body
+// spill of the same registers is never mistaken for one. SysV saves no vector register,
+// so there such a move is always a body spill.
+function is_vector_callee_save(string upper, bool store) -> bool {
+    if (!call_conv().vectorCalleeSaved) { return false; }
+    size_t sp = find(upper, ' ');
+    if (sp == NPOS) { return false; }
+    string mnem = substr(upper, 0, sp);
+    if (mnem != "MOVAPS" && mnem != "VMOVAPS") { return false; }
+    string[] ops = split_operands(trim(substr(upper, sp + 1, len(upper) - sp - 1)), ',');
+    if (len(ops) != 2) { return false; }
+    string mem = trim(ops[store ? 0 : 1]);
+    string reg = trim(ops[store ? 1 : 0]);
+    if (!starts_with(mem, "[RSP")) { return false; }
+    if (!starts_with(reg, "XMM")) { return false; }
+    int n = 0;
+    if (!parse_int(substr(reg, 3, len(reg) - 3), &n)) { return false; }
+    return n >= 6 && n <= 15;
+}
+
+// Is `[rsp + d]` one of the transcribed function's own locals? Below the frame delta and not
+// below the red zone (call_conv): the one definition the re-homing and its reports share.
+function is_frame_local(int d, int delta) -> bool {
+    return d < delta && d >= -call_conv().redZone;
+}
+
+// The `#asm local` naming a frame slot re-homed one by one: `ladder_f24`, and `ladder_fm24`
+// for a red-zone slot at -24 (a `-` is not part of a name).
+function frame_slot_name(int d) -> string {
+    return d < 0 ? `ladder_fm{-d}` : `ladder_f{d}`;
+}
+
+// A FRAME-POINTER prologue (`push rbp; mov rbp, rsp`) is stripped like the rest. One that
+// REALIGNS rsp (`and rsp, -64`, gcc's for a frame holding zmm-aligned slots) makes the
+// distance back to the incoming arguments unknown, so `realigned` is set and `delta` counts
+// only what was subtracted after the realignment -- the local area the body addresses off rsp.
+// Incoming stack arguments are then addressed off rbp, which this does not re-home.
+function strip_frame(string[] lines, int* delta, bool* realigned, bool* ok) -> string[] {
+    ok = true;
+    delta = 0;
+    realigned = false;
+    size_t first = 0;
+    // A label may precede the prologue (`entry_b0:`); keep it.
+    while (first < len(lines)) {
+        string t = strip_asm_tail(lines[first]);
+        if (ends_with(trim(lines[first]), ":")) { ++first; continue; }
+        if (starts_with(to_upper(t), "PUSH ")) { delta += 8; ++first; continue; }
+        if (to_upper(t) == "MOV RBP, RSP") { ++first; continue; }
+        if (starts_with(to_upper(t), "AND RSP,")) { realigned = true; delta = 0; ++first; continue; }
+        if (starts_with(to_upper(t), "SUB RSP,")) {
+            string_view[] p = split(t, ',');
+            if (len(p) == 2) {
+                int n = 0;
+                if (parse_int(trim(p[1]), &n)) { delta += n; }
+                else { ok = false; }        // an unparsed frame size makes every
+                                            // stack-arg slot below it wrong
+            } else { ok = false; }
+            ++first;
+            continue;
+        }
+        // The vector callee-saved saves into the frame just made: part of the prologue.
+        if (is_vector_callee_save(to_upper(t), true)) { ++first; continue; }
+        break;
+    }
+    size_t last = len(lines);
+    while (last > first && is_epilogue_line(lines[last - 1])) { --last; }
+    string[] out;
+    for 0..len(lines) : i {
+        if (i < first || i >= last) { continue; }
+        push(out, lines[i]);
+    }
+    return out;
+}
+
+// gcc puts a function's RETURN PATH wherever block layout wants it, so an
+// epilogue is not only a trailing run: walk_while's sits in the MIDDLE, with a
+// hundred instructions after it, and the trailing-only strip cannot reach it.
+// Left in place it is an RSP WRITE, which `#asm` rejects outright as
+// unwind-relevant state, and simply deleting it would let the return path fall
+// into whatever gcc laid out next.
+//
+// So it becomes A JUMP TO THE END OF THE BLOCK, which is what returning means
+// inside a rung: control leaves the `#asm` block with the value already in rax,
+// and `out(rax, result)` collects it there. The POPs pair with PUSHes the
+// prologue strip has already removed, so dropping them keeps the two halves
+// consistent.
+function retire_interior_epilogues(string[] lines, bool* any) -> string[] {
+    any = false;
+    string[] out;
+    size_t i = 0;
+    while (i < len(lines)) {
+        if (!is_epilogue_line(lines[i])) { push(out, lines[i]); ++i; continue; }
+        size_t j = i;
+        bool sawRet = false;
+        bool sawVzu = false;
+        while (j < len(lines) && is_epilogue_line(lines[j])) {
+            string t = to_upper(strip_asm_tail(lines[j]));
+            if (t == "RET" || t == "RETQ") { sawRet = true; }
+            if (t == "VZEROUPPER") { sawVzu = true; }
+            ++j;
+        }
+        if (!sawRet) {
+            // A POP or stack-adjust run with no RET is not a return path, so it
+            // is left exactly as it was rather than guessed at.
+            for i..j : k { push(out, lines[k]); }
+            i = j;
+            continue;
+        }
+        // A VZEROUPPER on the return path is work the original does on every return,
+        // not frame bookkeeping: kept, ahead of the jump.
+        if (sawVzu) { push(out, string("VZEROUPPER;")); }
+        push(out, string("JMP ladder_exit;"));
+        any = true;
+        i = j;
+    }
+    // The label the rewritten returns jump to. It goes in `lines` rather than
+    // straight into the emitted text so the undefined-label check below sees it
+    // defined -- that check reads the line list, and a target it cannot find is
+    // reported as a stripped out-of-line path.
+    if (any) { push(out, string("ladder_exit:")); }
+    return out;
+}
+
+// Registers this body WRITES -- the clobber set, before the ins/outs are removed.
+// A destination is the first operand in our syntax and in the converted AT&T.
+function written_regs(string[] lines) -> string[] {
+    string[] out;
+    for lines : l {
+        string t = strip_asm_tail(l);
+        if (empty(t) || ends_with(t, ":") || starts_with(t, "//")) { continue; }
+        size_t sp = find(t, ' ');
+        if (sp == NPOS) { continue; }
+        string mnem = to_upper(substr(t, 0, sp));
+        // NOP carries an alignment pseudo-operand (`nop x13`), not a destination.
+        if (starts_with(mnem, "J") || mnem == "CMP" || mnem == "TEST" ||
+            mnem == "PUSH" || mnem == "RET" || mnem == "NOP") { continue; }
+        string rest = trim(substr(t, sp + 1, len(t) - sp - 1));
+        string[] ops = split_operands(rest, ',');
+        if (len(ops) == 0) { continue; }
+        string d = trim(ops[0]);
+        if (empty(d) || starts_with(d, "[")) { continue; }   // memory dest
+        if (!is_reg_name(d)) { continue; }                   // not a register at all
+        push(out, canon_reg(d));
+    }
+    return out;
+}
+
+// Does this body contain a CALL? It decides whether a register the tool BORROWS
+// has to be callee-saved: a caller-saved one is destroyed by the callee, and a
+// rung whose frame base or stack argument evaporates mid-body reads garbage and
+// still reports a time.
+function body_has_call(string[] lines) -> bool {
+    for lines : l {
+        string t = to_upper(strip_asm_tail(l));
+        if (starts_with(t, "CALL")) { return true; }
+    }
+    return false;
+}
+
+// The constant displacement of the `[rsp ...]` operand in `line`; `found` says
+// whether the line has one at all. `[rsp + 384]` -> 384, `[rsp + rdx*8 + 184]`
+// -> 184, `[rsp]` -> 0.
+//
+// PARSED, not pattern-matched, because the displacement is what classifies the
+// slot: below the frame delta it is one of the transcribed function's own
+// locals, at stackArgBase + delta and above it is an incoming stack argument, and the two
+// are re-homed to different places. An indexed form has to yield the same answer
+// as a plain one, which a match on whole-operand text does not.
+// Does the line's `[rsp ...]` operand carry an INDEX register (`[rsp + rdx*8 + 184]`)?
+// Any term besides `rsp` that is not an integer is one.
+function rsp_indexed(string line) -> bool {
+    size_t lb = find(line, "[rsp");
+    if (lb == NPOS) { return false; }
+    string tail = substr(line, lb + 1, len(line) - lb - 1);
+    size_t rb = find(tail, ']');
+    if (rb == NPOS) { return false; }
+    string inner = replace_all(substr(tail, 0, rb), "-", "+");
+    for split(inner, '+') : t {
+        string term = trim(t);
+        int n = 0;
+        if (empty(term) || term == "rsp") { continue; }
+        if (!parse_int(term, &n)) { return true; }
+    }
+    return false;
+}
+
+// The line with its `[rsp ...]` operand -- width prefix kept -- replaced by `[name]`.
+function replace_rsp_operand(string line, string name) -> string {
+    size_t lb = find(line, "[rsp");
+    if (lb == NPOS) { return line; }
+    string tail = substr(line, lb, len(line) - lb);
+    size_t rb = find(tail, ']');
+    if (rb == NPOS) { return line; }
+    return substr(line, 0, lb) + "[" + name + "]" + substr(tail, rb + 1, len(tail) - rb - 1);
+}
+
+function rsp_disp(string line, bool* found) -> int {
+    found = false;
+    size_t lb = find(line, "[rsp");
+    if (lb == NPOS) { return 0; }
+    string tail = substr(line, lb + 1, len(line) - lb - 1);
+    size_t rb = find(tail, ']');
+    if (rb == NPOS) { return 0; }
+    found = true;
+    string inner = substr(tail, 0, rb);
+    int disp = 0;
+    int sign = 1;
+    size_t start = 0;
+    for 0..(len(inner) + 1) : i {
+        bool atEnd = (i == len(inner));
+        char c = '+';
+        if (!atEnd) { c = charAt(inner, i); }
+        if (!atEnd && c != '+' && c != '-') { continue; }
+        // The term just closed carried the sign of the SEPARATOR BEFORE it; the
+        // one just read governs the next term. A term holding `*` is the scaled
+        // index and `rsp` is the base -- neither parses as an integer.
+        string term = trim(substr(inner, start, i - start));
+        int n = 0;
+        if (!empty(term) && !contains(term, "*") && parse_int(term, &n)) {
+            disp += sign * n;
+        }
+        sign = (c == '-') ? -1 : 1;
+        start = i + 1;
+    }
+    return disp;
+}
+
+// A register this body never writes, for the tool to BORROW as a base. Empty
+// when there is none, which the caller reports rather than working around --
+// there is no correct register to pick when the body uses them all.
+//
+// Callee-saved candidates come first in both modes, because preferring them
+// costs nothing when the body makes no call and is mandatory when it does.
+// RBP is one of them only when the rung compiles FRAMELESS: framed, it is the
+// host's frame pointer and the compiler rejects any constraint naming it.
+function pick_free_reg(string[] wrote, string[] taken, string[] ptypes,
+                       bool needsCalleeSaved, bool frameless) -> string {
+    string[] pool;
+    push(pool, string("r15")); push(pool, string("r14"));
+    push(pool, string("r13")); push(pool, string("r12"));
+    push(pool, string("rbx"));
+    if (frameless) { push(pool, string("rbp")); }
+    if (!needsCalleeSaved) {
+        push(pool, string("r11")); push(pool, string("r10"));
+    }
+    for pool : p {
+        bool used = false;
+        for wrote : w { if (canon_reg(w) == p) { used = true; } }
+        for taken : t { if (canon_reg(t) == p) { used = true; } }
+        for 0..len(ptypes) : i {
+            string r = arg_reg(ptypes, i);
+            if (!empty(r) && canon_reg(r) == p) { used = true; }
+        }
+        if (!used) { return p; }
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Emit
+// ---------------------------------------------------------------------------
+// The emitted text contains braces, so it is built by concatenation rather than
+// by backtick interpolation -- a `{` in a sigil literal starts an interpolation
+// and there is no `{{` escape.
+// A rung with the kernel's REAL signature, the frame removed, and the calling
+// convention's (call_conv) constraints derived from the parameter types.
+function emit_rung(string name, string note, string[] rawLines, string[] ptypes,
+                   bool frameless, int* unconverted, int* flagged) -> string {
+    string nl = "\n";
+    int delta = 0;
+    bool realigned = false;
+    bool fok = true;
+    bool hasExit = false;
+    string[] lines = retire_interior_epilogues(
+                         strip_frame(rawLines, &delta, &realigned, &fok), &hasExit);
+
+    // Signature + the `in(...)` list, per call_conv.
+    string sig = param_list(ptypes);
+    string ins;
+    string aggDecls;
+    for 0..len(ptypes) : i {
+        aggDecls += agg_binding(i, ptypes[i]);
+        string r = arg_reg(ptypes, i);
+        if (empty(r)) { continue; }               // stack argument: handled below
+        if (!empty(ins)) { ins += ", "; }
+        ins += `in({r}, {arg_binding(i, ptypes[i])})`;
+    }
+
+    // Incoming STACK arguments. On entry the first sits at [rsp + stackArgBase]
+    // (Win64: 8 return address + 32 shadow = 40; SysV: 8); the prologue moved rsp
+    // by `delta`, so in the body stack slot s is [rsp + base + delta + 8*s]. Bind
+    // each to a free volatile register and rewrite the operand -- rsp here is the
+    // ENCLOSING Phorm frame, so the original slot does not exist and an
+    // unrewritten reference reads garbage.
+    string[] wrote = written_regs(lines);
+    bool hasCall = body_has_call(lines);
+    string[] bound;                    // borrowed regs given an `in`, so NOT clobbers
+    const int stackBase = call_conv().stackArgBase;
+    for 0..len(ptypes) : i {
+        const int sslot = stack_slot(ptypes, i);
+        if (sslot < 0) { continue; }
+        if (realigned) {
+            // After `and rsp, -N` the distance back to the arguments is not a constant:
+            // the body reads them off rbp, and that is not re-homed here.
+            push(lines, `TODO(ladder): stack arg p{i} in a REALIGNED frame is read off rbp, `
+                      + "which this tool does not re-home; bind it by hand");
+            ++flagged;
+            continue;
+        }
+        int off = stackBase + delta + 8 * sslot;
+        string slot = `[rsp + {off}]`;
+        bool used = false;
+        for lines : l { if (contains(l, slot)) { used = true; } }
+        if (!used) { continue; }
+        string rbase = pick_free_reg(wrote, bound, ptypes, hasCall, frameless);
+        if (empty(rbase)) {
+            // No register is free for the whole body, but one only has to be free
+            // for the block's FIRST instruction: bind the argument to a register
+            // the body writes (it holds nothing yet on entry -- caller-saved is
+            // fine, the store precedes any call), store it to an `#asm local`, and
+            // address that slot where the original read its stack slot.
+            string[] none;
+            string carrier = pick_free_reg(none, bound, ptypes, false, frameless);
+            int w = type_width(ptypes[i]);
+            if (empty(carrier) || (w != 4 && w != 8)) {
+                push(lines, `TODO(ladder): stack arg p{i} at {slot} -- no register is `
+                          + "free even to carry it into an #asm local");
+                ++flagged;
+                continue;
+            }
+            string cr = sized_reg(carrier, w);
+            string lname = `ladder_p{i}`;
+            push(bound, canon_reg(cr));
+            if (!empty(ins)) { ins += ", "; }
+            ins += `in({cr}, {arg_binding(i, ptypes[i])})`;
+            // An #asm block takes its `local`s ahead of every instruction, so the new
+            // one goes after those already there (a second carried argument's local
+            // after the first one's store does not parse).
+            string[] rw;
+            size_t k0 = 0;
+            while (k0 < len(lines) && starts_with(trim(lines[k0]), "local ")) { push(rw, lines[k0]); ++k0; }
+            push(rw, `local {w == 8 ? "i64" : "i32"} {lname};`);
+            push(rw, `MOV [{lname}], {cr};`);
+            for k0..len(lines) : k {
+                string l = lines[k];
+                if (contains(l, slot)) { push(rw, replace_rsp_operand(l, lname)); }
+                else { push(rw, l); }
+            }
+            lines = rw;
+            continue;
+        }
+        // WIDTH-MATCHED. `in(reg, value)` requires the register's width to equal
+        // the value type's, so an `int` stack argument binds to r10d, not r10 --
+        // and the operand it replaces must use the same name, since the original
+        // instruction (`MOVSXD rax, dword [rsp+128]`) read a 4-byte slot.
+        string r = sized_reg(rbase, type_width(ptypes[i]));
+        push(bound, canon_reg(r));
+        if (!empty(ins)) { ins += ", "; }
+        ins += `in({r}, {arg_binding(i, ptypes[i])})`;
+        // The SIZE PREFIX goes with the operand. Replacing only `[rsp + N]`
+        // leaves `dword r10d`, which is a prefix with no memory operand behind
+        // it -- the prefix described the slot, not the register now holding it.
+        string[] rw;
+        for lines : l {
+            string x = replace_all(l, "dword " + slot, r);
+            x = replace_all(x, "qword " + slot, r);
+            x = replace_all(x, "word " + slot, r);
+            x = replace_all(x, "byte " + slot, r);
+            x = replace_all(x, slot, r);
+            push(rw, x);
+        }
+        lines = rw;
+    }
+
+    // LOCAL FRAME SLOTS -- everything below `delta` (down to the red zone's floor,
+    // is_frame_local) is the transcribed function's own local / spill area. `rsp` inside the rung is the ENCLOSING
+    // Phorm frame, so those operands have to be re-homed too: the rung declares
+    // a buffer of exactly the original frame's size, borrows one register to
+    // hold its base, and each slot keeps its displacement off that base.
+    //
+    // The layout moves WHOLESALE rather than slot by slot, which is what makes
+    // an INDEXED access (`[rsp + rdx*8 + 184]`) land where it did -- a per-slot
+    // remap would have to know the dynamic index's range, and cannot.
+    string frameReg;
+    bool needFrame = false;
+    for lines : l {
+        bool hasRef = false;
+        int d = rsp_disp(l, &hasRef);
+        if (hasRef && is_frame_local(d, delta)) { needFrame = true; }
+    }
+    // With no register free for a base, the frame can still be re-homed SLOT BY
+    // SLOT into `#asm local` declarations -- which need no register -- when every
+    // frame access has a FIXED displacement (an indexed one needs the wholesale
+    // move above), no two displacements are closer than a local's 8 bytes (they
+    // could alias bytes in the original frame, and separate locals would not),
+    // and no access is a 16-byte vector move (a local is an i64).
+    string asmLocals;
+    if (needFrame) {
+        frameReg = pick_free_reg(wrote, bound, ptypes, hasCall, frameless);
+        if (empty(frameReg)) {
+            int[] disps;
+            string slotWhy;
+            for lines : l {
+                bool hasRef = false;
+                int d = rsp_disp(l, &hasRef);
+                if (!hasRef || !is_frame_local(d, delta)) { continue; }
+                if (rsp_indexed(l)) { slotWhy = "an access is INDEXED, which needs the frame moved wholesale"; }
+                string mn = to_upper(asm_word_at(strip_asm_tail(l), 0));
+                if (starts_with(mn, "MOVAP") || starts_with(mn, "MOVUP") || starts_with(mn, "MOVDQ") ||
+                    starts_with(mn, "VMOVAP") || starts_with(mn, "VMOVUP") || starts_with(mn, "VMOVDQ")) {
+                    slotWhy = "a 16-byte vector move touches the frame, and an #asm local is an i64";
+                }
+                bool have = false;
+                for disps : x { if (x == d) { have = true; } }
+                if (!have) { push(disps, d); }
+            }
+            for disps : a {
+                for disps : c {
+                    if (*a < *c && *c - *a < 8) { slotWhy = `slots at {*a} and {*c} are closer than 8 bytes and may alias`; }
+                }
+            }
+            if (empty(slotWhy)) {
+                for disps : d { asmLocals += `        local i64 {frame_slot_name(*d)};` + nl; }
+                string[] rw;
+                for lines : l {
+                    bool hasRef = false;
+                    int d = rsp_disp(l, &hasRef);
+                    if (!hasRef || !is_frame_local(d, delta)) { push(rw, l); continue; }
+                    push(rw, replace_rsp_operand(l, frame_slot_name(d)));
+                }
+                lines = rw;
+            } else {
+                // The body CALLS, so a caller-saved base would not survive the callee
+                // -- which is why running out of registers depends on that.
+                string why = hasCall ? string("no callee-saved register is free to hold a base for them")
+                                     : string("no register is free to hold a base for them");
+                push(lines, `TODO(ladder): the body addresses its own frame locals, but {why}, `
+                          + `and they cannot be re-homed slot by slot: {slotWhy}`);
+                ++flagged;
+            }
+        } else {
+            push(bound, canon_reg(frameReg));
+            if (!empty(ins)) { ins += ", "; }
+            ins += `in({frameReg}, ladder_frame_base)`;
+            string[] rw;
+            for lines : l {
+                bool hasRef = false;
+                int d = rsp_disp(l, &hasRef);
+                if (!hasRef || !is_frame_local(d, delta)) { push(rw, l); continue; }
+                string mn = to_upper(asm_word_at(strip_asm_tail(l), 0));
+                // An ALIGNED vector move onto the declared buffer would fault: a
+                // buffer local carries no 16/32-byte alignment guarantee, where
+                // the original frame slot was aligned by the allocator that chose
+                // it. Flagged rather than emitted, because the fault is a crash
+                // in the rung and the fix (an over-aligned carrier) is a choice.
+                if (mn == "MOVAPS" || mn == "MOVAPD" || mn == "MOVDQA" ||
+                    mn == "VMOVAPS" || mn == "VMOVAPD" || mn == "VMOVDQA") {
+                    push(rw, "TODO(ladder): " + mn + " requires an aligned address "
+                           + "and the re-homed frame buffer guarantees none: "
+                           + trim(l));
+                    ++flagged;
+                    continue;
+                }
+                push(rw, replace_all(l, "[rsp", "[" + frameReg));
+            }
+            lines = rw;
+        }
+    }
+
+    // Clobbers: everything written that is not an argument register or rax.
+    // A CALL destroys every volatile of the calling convention whether or not the
+    // body names it, and the compiler derives clobbers only from instruction
+    // destinations.
+    string[] clobCand = wrote;
+    if (hasCall) {
+        for call_conv().callClobbers : v { push(clobCand, *v); }
+    }
+    string clob;
+    string[] seen;
+    bool framedRbp = false;
+    for clobCand : w {
+        string lw = canon_reg(w);
+        if (lw == "rax") { continue; }                 // the declared `out`
+        // RSP writes are the stripped frame; any left the compiler rejects by
+        // name. RBP is an ordinary CSR frameless, and untranscribable framed.
+        if (lw == "rsp") { continue; }
+        if (lw == "rbp" && !frameless) { framedRbp = true; continue; }
+        bool isArg = false;
+        for 0..len(ptypes) : i {
+            string r = arg_reg(ptypes, i);
+            if (!empty(r) && canon_reg(r) == lw) { isArg = true; }
+        }
+        if (isArg) { continue; }
+        // A scratch register carrying a stack argument is already declared `in`;
+        // naming it a clobber too states both that it is an input and that its
+        // value is undefined.
+        bool isBound = false;
+        for bound : bb { if (bb == lw) { isBound = true; } }
+        if (isBound) { continue; }
+        bool dup = false;
+        for seen : s { if (s == lw) { dup = true; } }
+        if (dup) { continue; }
+        push(seen, lw);
+        if (!empty(clob)) { clob += ", "; }
+        clob += lw;
+    }
+
+    // A branch whose target label is NOT defined in this block. `#asm` requires
+    // every label to be defined in the same block, and stripping the epilogue
+    // can remove the definition while leaving the jump -- clang's `_LBB0_3` is
+    // the return path. Flagged, not emitted: a dangling branch does not compile,
+    // and silently deleting the branch would change what the rung computes.
+    string[] defined;
+    for lines : l {
+        string t = strip_asm_tail(l);
+        if (ends_with(trim(l), ":")) { push(defined, replace_all(trim(l), ":", "")); }
+    }
+
+    string b = "// ---- " + name + ": " + note + " ----" + nl;
+    if (!fok) {
+        b += "// TODO(ladder): the prologue did not match the expected shape --" + nl;
+        b += "// check the frame by hand before trusting this rung." + nl;
+        ++flagged;
+    }
+    if (framedRbp) {
+        b += "// TODO(ladder): the body writes RBP, the host's frame pointer in a" + nl;
+        b += "// FRAMED compile, so this rung will not compile. Regenerate without" + nl;
+        b += "// --framed and run it at -O1/-O2." + nl;
+        ++flagged;
+    }
+    // A rung models a whole function, so it must be CALLED: inlined into the
+    // timing loop it runs in another host's frame and measures that instead.
+    b += "#noinline function " + name + "(" + sig + ") -> i64 {" + nl;
+    if (needFrame && !empty(frameReg)) {
+        b += "    // The transcribed function's own frame, re-homed. `= noinit` is"
+           + nl;
+        b += "    // load-bearing, not tidiness: the original prologue did not clear"
+           + nl;
+        b += `    // its frame, so zeroing {delta} bytes per call would be measured as` + nl;
+        b += "    // this rung's cost. The base sits past the red zone (call_conv), so a" + nl;
+        b += "    // slot below the original rsp keeps its negative displacement." + nl;
+        const int rz = call_conv().redZone;
+        b += `    u8<{delta + rz}> ladder_frame = noinit;` + nl;
+        b += `    u8* ladder_frame_base = begin(ladder_frame) +@ {rz};` + nl;
+    }
+    b += aggDecls;
+    b += "    i64 result = i64(0);" + nl;
+    b += "    #asm out(rax, result)";
+    if (!empty(ins))  { b += ", " + ins; }
+    if (!empty(clob)) { b += ", clobber(" + clob + ")"; }
+    b += " {" + nl;
+    b += asmLocals;
+    for lines : l {
+        if (empty(l)) { continue; }
+        if (starts_with(l, "TODO")) { b += "        // " + l + nl; ++unconverted; continue; }
+        // A branch to a label this block does not define.
+        string ts = strip_asm_tail(l);
+        if (starts_with(to_upper(ts), "J") && !ends_with(trim(l), ":")) {
+            size_t jsp = find(ts, ' ');
+            if (jsp != NPOS) {
+                string tgt = trim(substr(ts, jsp + 1, len(ts) - jsp - 1));
+                bool have = false;
+                for defined : d { if (d == tgt) { have = true; } }
+                if (!have) {
+                    b += "        // TODO(ladder): branch to '" + tgt
+                       + "' whose label is not in this block (the epilogue or an "
+                       + "out-of-line path was stripped): " + trim(l) + nl;
+                    ++flagged;
+                    continue;
+                }
+            }
+        }
+        // A frame reference that survived both re-homings. Every displacement
+        // below `delta` became a frame-buffer offset and every declared stack
+        // argument became a register, so what is left sits in the return-address
+        // / shadow-space band -- which no correct body reads. Report the band it
+        // landed in, because the likely cause is a MIS-PARSED PROLOGUE (a `delta`
+        // that is too small), not an exotic operand.
+        if (contains(l, "[rsp")) {
+            bool hasRef = false;
+            int d = rsp_disp(l, &hasRef);
+            if (!hasRef) {
+                b += `        // TODO(ladder): frame reference with no closing bracket -- the operand did not parse: {trim(l)}` + nl;
+                ++flagged;
+                continue;
+            }
+            string band = "in the return-address / shadow band, which no correct body reads -- so check the parsed prologue, since a delta that is too small puts locals here";
+            if (is_frame_local(d, delta) && needFrame && empty(frameReg)) {
+                band = "a frame local left at rsp because no register was free to re-home the frame (reported above)";
+            } else if (d < -call_conv().redZone) {
+                band = "below the red zone, which no correct body reads -- check the parsed prologue";
+            } else if (d >= call_conv().stackArgBase + delta) {
+                band = "an incoming stack argument whose binding was reported above; fix that and this resolves with it";
+            }
+            b += `        // TODO(ladder): frame ref at rsp+{d} (locals are {-call_conv().redZone}..{delta - 1}, `
+               + `stack args >= {call_conv().stackArgBase + delta}) is ` + band + ": " + trim(l) + nl;
+            ++flagged;
+            continue;
+        }
+        b += "        " + l + nl;
+    }
+    b += "    }" + nl;
+    b += "    return result;" + nl;
+    b += "}" + nl + nl;
+    return b;
+}
+
+// The kernel file's own declarations, verbatim, minus its imports (returned in
+// `imports`, since Phorm wants every import ahead of the rungs) and its `main`.
+// Copied rather than paraphrased so the control IS the function we transcribed;
+// `fn` alone gains `#noinline`, so the control is called like the rungs are.
+function kernel_decls(string src, string fn, string[]* imports) -> string {
+    string[] kept;
+    int depth = 0;
+    bool inMain = false;
+    bool mainOpened = false;
+    for split_lines(src) : view {
+        string l = view;
+        string t = trim(l);
+        if (!inMain && starts_with(t, "import ")) {
+            size_t semi = find(t, ';');
+            if (semi != NPOS) { push(imports, trim(substr(t, 7, semi - 7))); }
+            continue;
+        }
+        if (!inMain && starts_with(t, "function main(")) {
+            inMain = true;
+            // main's own leading comment goes with it.
+            while (!empty(kept) && starts_with(trim(back(kept)), "//")) { pop(kept); }
+        }
+        if (!inMain && starts_with(t, `function {fn}(`)) { push(kept, "#noinline " + t); continue; }
+        if (!inMain && starts_with(t, `export function {fn}(`)) {
+            push(kept, "export #noinline " + substr(t, 7, len(t) - 7));
+            continue;
+        }
+        if (!inMain) { push(kept, l); continue; }
+        for 0..len(l) : i {
+            char c = charAt(l, i);
+            if (c == '{') { ++depth; mainOpened = true; }
+            if (c == '}') { --depth; }
+        }
+        if (mainOpened && depth == 0) { inMain = false; }
+    }
+    string out;
+    for kept : l { out += l + "\n"; }
+    return out;
+}
+
+// Does `fn`, as declared in `kernelPath`, return nothing? Read from its declaration
+// (`function fn(...) -> void {`, or no `->` at all), since our dump's banner carries the
+// parameter types but not the return type. A declaration that is not found reads as
+// returning a value, the harness's other shape, which then fails to compile on a void
+// kernel rather than measuring a vacuous check.
+function kernel_returns_void(string kernelPath, string fn) -> bool {
+    FsResult<string> src = read_text(kernelPath);
+    if (src.tag != FsResult<string>::ok) { return false; }
+    const string decl = `function {fn}(`;
+    for split_lines(src.ok) : l {
+        size_t at = find(l, decl);
+        if (at == NPOS) { continue; }
+        size_t brace = find(l, '{');
+        string head = (brace == NPOS) ? string(l) : string(substr(l, 0, brace));
+        size_t arrow = find(head, "->");
+        if (arrow == NPOS) { return true; }
+        return trim(substr(head, arrow + 2, len(head) - arrow - 2)) == "void";
+    }
+    return false;
+}
+
+// The measurement harness: control, arm dispatch, checksum gate, the bench
+// harness's own timing (kernel_macro), BENCHRESULT per arm, the VOID gate on v_ours vs control,
+// and rung attribution. Everything but the INPUTS, which only the kernel's own
+// main knows how to build -- and, for a kernel returning nothing, the checksum of
+// what it writes (ladder_checksum), which only the reader knows.
+function emit_harness(string fn, string kernelPath, string modpath, string ref,
+                      string rungPrefix, string[] ptypes, string[] wraps,
+                      string out, bool frameless) -> string {
+    string nl = "\n";
+    const bool isVoid = kernel_returns_void(kernelPath, fn);
+    string S = param_list(ptypes);
+    string A = arg_list(len(ptypes));
+    string SA = empty(A) ? string("") : ", " + A;
+    string SS = empty(S) ? string("") : ", " + S;
+    string ours = rungPrefix + "_ours";
+    string theirs = rungPrefix + "_ref";
+    string h;
+    h += "// ===========================================================================" + nl;
+    h += "// HARNESS -- generated. Arms: 0 = control, 1 = " + ours + ", LADDER_ARMS-1 = " + theirs + "." + nl;
+    h += "// Quote numbers only from the clock-pinned run:" + nl;
+    h += "//   phorm bench/ab.phorm --target " + out + " \"ladder:"
+       + (frameless ? "" : "PHORM_OMIT_FP=0,") + "PHORM_MODULES_PATH=" + modpath + "\"" + nl;
+    h += "// ===========================================================================" + nl + nl;
+    for wraps : w {
+        size_t eq = find(w, '=');
+        if (eq == NPOS) { continue; }
+        h += "// TODO(ladder): define " + trim(substr(w, eq + 1, len(w) - eq - 1))
+           + ", which the rungs CALL in place of " + trim(substr(w, 0, eq)) + "." + nl
+           + "// Match the ABI the dump shows at the call site (an aggregate over 8 bytes" + nl
+           + "// returns through a hidden slot in RCX); say in its comment why it is equivalent." + nl;
+    }
+    if (!empty(wraps)) { h += nl; }
+    h += "const double LADDER_VOID_PCT = 8.0;  // " + ours + " further than this from control = VOID" + nl + nl;
+    h += "// Rungs are CUMULATIVE: each is the previous rung plus ONE more difference" + nl;
+    h += "// toward " + theirs + ". Add its arm to ladder_run and ladder_arm_name between the" + nl;
+    h += "// endpoints, in order, and bump LADDER_ARMS." + nl;
+    h += "const int LADDER_ARMS = 3;" + nl + nl;
+    h += "// Arm 0, the CONTROL, is the kernel's own " + fn + ": " + ours + " transcribes what" + nl;
+    h += "// we emit for it, so control vs " + ours + " validates the transcription." + nl;
+    if (isVoid) {
+        // A void kernel's rax is not a result: every arm returns 0, and the arms are
+        // compared by ladder_checksum instead.
+        h += "// " + fn + " returns nothing; its result is what it writes. Every arm returns 0" + nl;
+        h += "// here, and ladder_measure compares the arms by ladder_checksum." + nl;
+        h += "function ladder_run(int which" + SS + ") -> i64 {" + nl;
+        h += "    if (which == 0) {" + nl;
+        h += "        " + fn + "(" + A + ");" + nl;
+        h += "    } else if (which == 1) {" + nl;
+        h += "        " + ours + "(" + A + ");" + nl;
+        h += "    } else {" + nl;
+        h += "        " + theirs + "(" + A + ");" + nl;
+        h += "    }" + nl;
+        h += "    return 0;" + nl;
+        h += "}" + nl + nl;
+        h += "// TODO(ladder): " + fn + " returns nothing, so an arm is checked by what it WRITES." + nl;
+        h += "// Put its outputs in a known state, run arm `which` once (ladder_run), and return" + nl;
+        h += "// a checksum of them that every correct arm reproduces exactly. Until it is" + nl;
+        h += "// written this does not compile, on purpose: a check of nothing passes every arm." + nl;
+        h += "function ladder_checksum(int which" + SS + ") -> double {" + nl;
+        h += "    return LADDER_CHECKSUM_NOT_WRITTEN;" + nl;
+        h += "}" + nl + nl;
+    } else {
+        h += "function ladder_run(int which" + SS + ") -> i64 {" + nl;
+        h += "    if (which == 0) { return i64(" + fn + "(" + A + ")); }" + nl;
+        h += "    if (which == 1) { return " + ours + "(" + A + "); }" + nl;
+        h += "    return " + theirs + "(" + A + ");" + nl;
+        h += "}" + nl + nl;
+    }
+    h += "function ladder_arm_name(int which) -> string {" + nl;
+    h += "    if (which == 0) { return string(\"control\"); }" + nl;
+    h += "    if (which == 1) { return string(\"" + ours + "\"); }" + nl;
+    h += "    if (which == LADDER_ARMS - 1) { return string(\"" + theirs + "_" + ref + "\"); }" + nl;
+    h += "    return `rung{which - 1}`;" + nl;
+    h += "}" + nl + nl;
+    // The arguments live in a state the clobber escapes, as @kernel's `st` does,
+    // so every rep re-reads them and no two calls can be merged.
+    string stArgs;
+    h += "struct LadderArgs {";
+    for 0..len(ptypes) : i {
+        h += " " + ptypes[i] + " p" + to_string(i) + ";";
+        if (i > 0) { stArgs += ", "; }
+        stArgs += "st.p" + to_string(i);
+    }
+    h += " }" + nl + nl;
+    string SST = empty(stArgs) ? string("") : ", " + stArgs;
+    h += "// Timed the way bench/harness.phorm times a kernel, through its own code" + nl;
+    h += "// (kernel_macro): untimed calls for bench_warmup_us(), then bench_reps() single" + nl;
+    h += "// calls, each after bench_clobber and under its own ProfileZone, reported as the" + nl;
+    h += "// fastest. ab.phorm's rounds are fresh processes, as native.phorm's are. EVERY" + nl;
+    h += "// call is checked: a rung can be right once and wrong afterwards." + nl;
+    h += "function ladder_time(int which, LadderArgs* st, i64 want, bool* bad) -> void {" + nl;
+    h += "    string name = ladder_arm_name(which);" + nl;
+    h += "    u64 w = timer_start();" + nl;
+    h += "    while (true) {" + nl;
+    h += "        bench_clobber(u8*(st));" + nl;
+    h += "        ladder_run(which" + SST + ");" + nl;
+    h += "        if (timer_elapsed_us(w) >= bench_warmup_us()) { break; }" + nl;
+    h += "    }" + nl;
+    h += "    for 0..bench_reps() : r {" + nl;
+    h += "        bench_clobber(u8*(st));" + nl;
+    h += "        i64 got = i64(0);" + nl;
+    h += "        { ProfileZone z = ProfileZone(name); got = ladder_run(which" + SST + "); }" + nl;
+    h += "        if (got != want) {" + nl;
+    h += "            print(`VOID: {name} computes {got} on rep {r}, control {want}`);" + nl;
+    h += "            bad = true;" + nl;
+    h += "        }" + nl;
+    h += "    }" + nl;
+    h += "}" + nl + nl;
+    h += "function ladder_measure(" + S + ") -> int {" + nl;
+    if (isVoid) {
+        h += "    const double wantC = ladder_checksum(0" + SA + ");" + nl;
+        h += "    for 1..LADDER_ARMS : k {" + nl;
+        h += "        const double gotC = ladder_checksum(k" + SA + ");" + nl;
+        h += "        if (gotC != wantC) {" + nl;
+        h += "            print(`VOID: {ladder_arm_name(k)} writes a checksum of {gotC}, control {wantC} -- a wrong answer is still fast`);" + nl;
+        h += "            return 1;" + nl;
+        h += "        }" + nl;
+        h += "    }" + nl;
+        h += "    print(`checksum {wantC} on all {LADDER_ARMS} arms`);" + nl;
+        h += "    const i64 want = 0;   // what ladder_run returns for every arm" + nl + nl;
+    } else {
+        h += "    i64 want = ladder_run(0" + SA + ");" + nl;
+        h += "    for 1..LADDER_ARMS : k {" + nl;
+        h += "        i64 got = ladder_run(k" + SA + ");" + nl;
+        h += "        if (got != want) {" + nl;
+        h += "            print(`VOID: {ladder_arm_name(k)} computes {got}, control {want} -- a wrong answer is still fast`);" + nl;
+        h += "            return 1;" + nl;
+        h += "        }" + nl;
+        h += "    }" + nl;
+        h += "    print(`checksum {want} on all {LADDER_ARMS} arms`);" + nl + nl;
+    }
+    h += "    LadderArgs st;" + nl;
+    for 0..len(ptypes) : i {
+        // A pointer field is REBOUND (`=@`); `=` would write through it.
+        string assign = type_is_ptr(ptypes[i]) ? string(" =@ ") : string(" = ");
+        h += "    st.p" + to_string(i) + assign + "p" + to_string(i) + ";" + nl;
+    }
+    h += "    bool bad = false;" + nl;
+    h += "    for 0..LADDER_ARMS : k { ladder_time(k, &st, want, &bad); }" + nl;
+    h += "    if (bad) { return 1; }" + nl;
+    h += "    ZoneStat[] zs = profile_zones();" + nl;
+    h += "    double[] best;" + nl;
+    h += "    for 0..LADDER_ARMS : k {" + nl;
+    h += "        bool found = false;" + nl;
+    h += "        push(best, zone_min_us(zs, ladder_arm_name(k), &found));" + nl;
+    h += "        report_min(zs, ladder_arm_name(k));" + nl;
+    h += "    }" + nl + nl;
+    h += "    double drift = (best[1] - best[0]) / best[0] * 100.0;" + nl;
+    h += "    print(`endpoint drift " + ours + " vs control: {drift} %`);" + nl;
+    h += "    if (drift > LADDER_VOID_PCT || drift < -LADDER_VOID_PCT) {" + nl;
+    h += "        print(\"VOID: " + ours + " does not reproduce the control -- fix the transcription before any rung\");" + nl;
+    h += "        return 1;" + nl;
+    h += "    }" + nl;
+    h += "    int last = LADDER_ARMS - 1;" + nl;
+    h += "    double gap = best[1] - best[last];" + nl;
+    h += "    print(`ENDPOINT GAP ours/" + ref + " = {best[1] / best[last]}x ({gap} us)`);" + nl;
+    h += "    // Cumulative rungs: each step's delta is what its ONE added difference" + nl;
+    h += "    // bought, given every difference before it." + nl;
+    h += "    for 2..LADDER_ARMS : k {" + nl;
+    h += "        double d = best[k - 1] - best[k];" + nl;
+    h += "        print(`step {ladder_arm_name(k - 1)} -> {ladder_arm_name(k)}: {d} us ({d / gap * 100.0} % of the gap)`);" + nl;
+    h += "    }" + nl;
+    h += "    // The last rung carries every difference, so it must land on " + theirs + ";" + nl;
+    h += "    // if it does not, some difference was never put on the ladder." + nl;
+    h += "    if (last > 2) {" + nl;
+    h += "        double tail = (best[last - 1] - best[last]) / best[last] * 100.0;" + nl;
+    h += "        print(`last rung vs " + theirs + ": {tail} %`);" + nl;
+    h += "        if (tail > LADDER_VOID_PCT || tail < -LADDER_VOID_PCT) {" + nl;
+    h += "            print(\"INCOMPLETE: the last rung does not reach " + theirs + " -- a difference is missing from the ladder\");" + nl;
+    h += "        }" + nl;
+    h += "    }" + nl;
+    h += "    return 0;" + nl;
+    h += "}" + nl + nl;
+    h += "function main() -> int {" + nl;
+    h += "    // TODO(ladder): build these the way " + kernelPath + "'s main does. Every arm" + nl;
+    h += "    // runs on exactly these values." + nl;
+    string margs;
+    for 0..len(ptypes) : i {
+        string t = ptypes[i];
+        if (i > 0) { margs += ", "; }
+        if (type_is_ptr(t)) {
+            h += "    " + substr(t, 0, len(t) - 1) + " in" + to_string(i) + ";" + nl;
+            margs += "&in" + to_string(i);
+        } else {
+            h += "    " + t + " in" + to_string(i) + ";" + nl;
+            margs += "in" + to_string(i);
+        }
+    }
+    h += "    return ladder_measure(" + margs + ");" + nl;
+    h += "}" + nl;
+    return h;
+}
+
+// Run codegen_compare for `kernel` :: `fn`, with `phormEnv` (KEY=VALUE) applied to OUR
+// compile. The dumps come from it, not from a second copy of its logic: it owns the
+// reference flags (via native_cc) and our dump invocation, and a second copy would drift
+// from it.
+function produce_dumps(string kernel, string fn, bool noClang, bool vectorize,
+                       const CcVariant variant, string[] phormEnv) -> bool {
+    string[] cc;
+    push(cc, string("phorm"));
+    push(cc, string("-O2"));
+    push(cc, string("bench/codegen_compare.phorm"));
+    push(cc, string("--kernel")); push(cc, kernel);
+    push(cc, string("--phorm-fn")); push(cc, fn);
+    push(cc, string("--cpp-fn")); push(cc, fn);
+    if (noClang) { push(cc, string("--no-clang")); }
+    // The references' own vectorizers, as native.phorm --vectorize builds them. Without it
+    // the reference endpoint is the SCALAR build, which a vectorized kernel was never
+    // measured against.
+    if (vectorize) { push(cc, string("--vectorize")); }
+    if (variant.ub) { push(cc, string("--ref-ub")); }
+    for variant.extra : x { push(cc, string("--ref-flag")); push(cc, *x); }
+    for phormEnv : e { push(cc, string("--phorm-env")); push(cc, string(e)); }
+    RunOpts o = RunOpts();
+    ProcResult<ProcessResult> pr = run(cc, o);
+    if (pr.tag != ProcResult<ProcessResult>::ok || pr.ok.exit_code != 0) {
+        print("[ladder] codegen_compare failed -- run it by hand first and read its error.");
+        return false;
+    }
+    return true;
+}
+
+function main(int argc, char** argv) -> int {
+    string_view[] cli = args_view(argc, argv);
+    ArgSpec[] specs;
+    push(specs, required(str_opt("kernel", 0, "kernel base name (bench/kernels or bench/cpp_std)")));
+    push(specs, required(str_opt("fn", 0, "function to transcribe, on both sides")));
+    push(specs, with_choices(with_default(str_opt("ref", 0,
+        "reference compiler for the other endpoint"), "clang"), ["clang", "gcc", "phorm"]));
+    // A gap between two of OUR compiles (a flag on vs off) has no C++ side to transcribe:
+    // the other endpoint is our own output under different flags.
+    push(specs, repeatable(str_opt("ref-env", 0,
+        "with --ref phorm: KEY=VALUE for the compile that makes the reference endpoint")));
+    push(specs, str_opt("out", 0, "output path (default scripts/repro/<fn>_ladder.phorm)"));
+    push(specs, repeatable(str_opt("wrap", 0,
+        "CALLEE=WRAPPER -- transcribe a call to CALLEE as a call to WRAPPER")));
+    // A CALLEE the reference INLINED has no reference-side label to transcribe, so
+    // a two-sided run on it fails with "no such label". Our side alone is still
+    // worth generating: it is what lets the calling rung make ONE real call
+    // instead of going through a Phorm wrapper that re-does work.
+    push(specs, flag("ours-only", 0,
+        "transcribe only our side (for a callee the reference inlined away)"));
+    // Two generated files get concatenated when a rung calls a transcribed callee,
+    // so the rung names have to differ.
+    push(specs, with_default(str_opt("rung-prefix", 0,
+        "name the rungs <prefix>_ours / <prefix>_ref"), "v"));
+    // A harness concatenated onto the endpoints cannot add its own import: Phorm
+    // requires every import to precede all declarations, and by then the rungs are
+    // declared. So the modules the harness needs -- `pipeline`, for the clock pin
+    // it must not hand-roll -- have to be emitted in the generated header.
+    push(specs, repeatable(str_opt("extra-import", 0,
+        "additional module to import in the generated header, for the harness")));
+    // The frame mode the RUNGS compile in decides whether RBP is borrowable.
+    // ab.phorm runs -O2, which is frameless.
+    push(specs, flag("framed", 0,
+        "the rungs will compile FRAMED (-O0 or PHORM_OMIT_FP=0): never borrow RBP"));
+    push(specs, flag("vectorize", 0,
+        "transcribe the references' VECTORIZED build, as native.phorm --vectorize measures"));
+    // codegen_compare's reference variant (native_cc's CcVariant), passed through.
+    push(specs, flag("ref-ub", 0,
+        "reference built WITHOUT -fwrapv: a ladder that asks how much of a gap is C's overflow UB"));
+    push(specs, repeatable(str_opt("ref-flag", 0,
+        "a flag appended to the reference's set (e.g. -mprefer-vector-width=512); repeatable")));
+
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/ladder: {parsed.error}`);
+        print(format_usage("bench/ladder.phorm", specs));
+        return 2;
+    }
+    ArgResult r = parsed.ok;
+    string kernel = get_str_or(r, "kernel", "");
+    string fn     = get_str_or(r, "fn", "");
+    string ref    = get_str_or(r, "ref", "clang");
+    string out    = get_str_or(r, "out", "");
+    string[] wraps;
+    for get_all(&r, "wrap") : w { push(wraps, string(w)); }
+    bool oursOnly = get_flag(&r, "ours-only");
+    bool vectorize = get_flag(&r, "vectorize");
+    CcVariant variant;
+    variant.ub = get_flag(&r, "ref-ub");
+    for get_all(&r, "ref-flag") : f { push(variant.extra, string(f)); }
+    string[] extraImports;
+    for get_all(&r, "extra-import") : m { push(extraImports, string(m)); }
+    string[] refEnvs;
+    string refEnvText;
+    for get_all(&r, "ref-env") : e {
+        push(refEnvs, string(e));
+        refEnvText += empty(refEnvText) ? string(e) : ", " + string(e);
+    }
+    if (ref == "phorm" && empty(refEnvs)) {
+        print("[ladder] --ref phorm needs --ref-env: with no flag change both endpoints are the same compile");
+        return 2;
+    }
+    string rungPrefix = get_str_or(r, "rung-prefix", "v");
+    bool frameless = !get_flag(&r, "framed");
+    if (empty(out)) { out = `scripts/repro/{fn}_ladder.phorm`; }
+    Corpus corp = corpus_for(kernel);
+    if (!empty(corp.err)) { print(`[ladder] {corp.err}`); return 1; }
+
+    print(`[ladder] producing dumps via codegen_compare ({kernel} :: {fn}, ref={ref}) ...`);
+    string[] noEnv;
+    // --ours-only needs no reference compile: a probe kernel (no C++ twin) has none.
+    if (!produce_dumps(kernel, fn, ref != "clang" || oursOnly, vectorize, variant, noEnv)) { return 1; }
+
+    string ourPath = `{OUTDIR}/{kernel}.phorm.asm`;
+    FsResult<string> ourRaw = read_text(ourPath);
+    if (ourRaw.tag != FsResult<string>::ok) { print(`[ladder] cannot read {ourPath}`); return 1; }
+    // With --ref phorm the reference dump is OUR dump again, from a second compile under the
+    // reference flags; read ours first, since that compile overwrites the file.
+    string refPath = `{OUTDIR}/{ref}/{kernel}.s`;
+    if (ref == "phorm" && !oursOnly) {
+        print(`[ladder] reference endpoint: our compile under {refEnvText} ...`);
+        if (!produce_dumps(kernel, fn, true, vectorize, variant, refEnvs)) { return 1; }
+        refPath = ourPath;
+    }
+    string refText;
+    if (!oursOnly) {
+        FsResult<string> refRaw = read_text(refPath);
+        if (refRaw.tag != FsResult<string>::ok) { print(`[ladder] cannot read {refPath}`); return 1; }
+        refText = refRaw.ok;
+    }
+
+    // The banner carries the SIGNATURE, which is what makes the constraints
+    // derivable rather than guessable.
+    string mangled;
+    for split_sections(ourRaw.ok) : s {
+        if (section_base_name(s.name) == string_view(fn)) { mangled = s.name; }
+    }
+    string[] ptypes = param_types(mangled);
+
+    string[] ourSrc = extract_function(ourRaw.ok, fn, false);
+    if (empty(ourSrc)) { print(`[ladder] no section for '{fn}' in {ourPath}`); return 1; }
+
+    int unconverted = 0;
+    string[] ourLines;
+    for ourSrc : l {
+        bool ok = true;
+        string c = our_line_to_asm(l, &ok, wraps);
+        if (empty(c)) { continue; }
+        push(ourLines, ok ? c : "TODO(ladder): " + c);
+    }
+
+    bool refIsOurs = ref == "phorm";
+    string[] refSrc;
+    if (!oursOnly) {
+        refSrc = extract_function(refText, fn, !refIsOurs);
+        if (empty(refSrc)) { print(`[ladder] no '{fn}' label in {refPath}`); return 1; }
+    }
+    string[] refLines;
+    for refSrc : l {
+        bool ok = true;
+        string c = refIsOurs ? our_line_to_asm(l, &ok, wraps)
+                             : att_line_to_asm(l, &ok, wraps);
+        if (empty(c)) { continue; }
+        // The converter's REASON, not just the line. Discarding it and reprinting
+        // the source would make every reference-side refusal read the same -- "this
+        // could not be converted" -- whether the cause was an unhandled operand
+        // shape or a call to a C symbol, which are different problems with
+        // different fixes. `att_line_to_asm` returns the source line as its
+        // message where it has nothing more specific to say, so no information is
+        // lost by preferring the message.
+        push(refLines, ok ? c : `TODO(ladder): {ref}: {c}`);
+    }
+
+    string b = "";
+    b += `// {fn} asm ladder -- GENERATED by bench/ladder.phorm: endpoints + harness.\n`;
+    b += "//\n";
+    b += "// READ THIS BEFORE ADDING A RUNG.\n";
+    b += "//\n";
+    b += "// ENDPOINT VALIDATION IS NOT OPTIONAL. `v_ours` must reproduce the\n";
+    b += "// compiled kernel's time and `v_ref` must reproduce the reference's,\n";
+    b += "// within noise. If they do not, the transcription does not model what it\n";
+    b += "// claims and NO rung between them means anything -- that is exactly how\n";
+    b += "// a ladder reaches a wrong conclusion from real numbers.\n";
+    b += "// The harness below checks it and prints VOID rather than a delta.\n";
+    b += "//\n";
+    b += "// RUNGS ARE CUMULATIVE: each is the previous rung plus ONE more difference,\n";
+    b += "// starting from OURS and ending on the reference. A difference measured\n";
+    b += "// alone tells you nothing, because differences interact. Each step's delta\n";
+    b += "// is what its difference bought given all before it, and the last rung\n";
+    b += "// must land on the reference or a difference is missing.\n";
+    b += "//\n";
+    b += "// The clock must be PINNED. An unpinned ladder inverted the hmap verdict\n";
+    b += "// outright: four spurious positives from turbo\n";
+    b += "// drift alone. Use bench/ab.phorm for any A/B you intend to quote.\n";
+    b += "//\n";
+    b += "// WHAT IS ALREADY DONE FOR YOU, so you do not redo it by hand. These are\n";
+    b += "// transcriptions of WHOLE FUNCTIONS, and an `#asm` block is not a whole\n";
+    b += "// function -- it sits inside a Phorm function that has its own frame --\n";
+    b += "// so all of the following was mechanical and has been applied:\n";
+    b += "//\n";
+    b += "//   * the prologue and epilogue are STRIPPED (the PUSH run, `sub rsp, N`,\n";
+    b += "//     and their mirror), and `N` plus the PUSH count give the frame delta.\n";
+    b += "//   * the `in` / `out` / `clobber` constraints are DERIVED -- the calling\n";
+    b += "//     convention's argument registers (Win64 or SysV, the machine that made\n";
+    b += "//     the dumps) from the signature in the dump banner, the clobbers from\n";
+    b += "//     what the body writes.\n";
+    b += "//   * every FRAME-RELATIVE operand is RE-HOMED, because `rsp` here is the\n";
+    b += "//     enclosing Phorm frame. Below the delta it is one of the original's\n";
+    b += "//     locals and becomes the same offset into a buffer this rung declares;\n";
+    b += "//     at the stack-argument base + delta and above it is an incoming stack\n";
+    b += "//     argument and becomes\n";
+    b += "//     a register bound with `in(...)`.\n";
+    b += "//\n";
+    b += "// WHAT IS STILL YOURS. The rungs BETWEEN the endpoints are the experiment,\n";
+    b += "// and the inputs in `main`, built as the kernel's own main builds them.\n";
+    b += "// The harness checksums every arm against the control: a rung that\n";
+    b += "// computes something else is still fast.\n";
+    b += "//\n";
+    if (frameless) {
+        b += "// FRAMELESS: the rungs assume -O1/-O2, where RBP is an ordinary\n";
+        b += "// callee-saved register and may carry a borrowed base.\n";
+    } else {
+        b += "// FRAMED: the rungs assume -O0 or PHORM_OMIT_FP=0, so RBP is the\n";
+        b += "// host's frame pointer and is never borrowed.\n";
+    }
+    b += "//\n";
+    if (unconverted > 0) {
+        b += `// {unconverted} line(s) could not be converted and are commented as\n`;
+        b += "// TODO(ladder). They are NOT guesses -- fill them in by hand from the\n";
+        b += "// dump before trusting any number from the rung that contains them.\n";
+        b += "//\n";
+    }
+    b += `// ours: {OUTDIR}/{kernel}.phorm.asm\n`;
+    if (refIsOurs) {
+        b += `// ref : our compile under {refEnvText}\n\n`;
+    } else {
+        b += `// ref : {OUTDIR}/{ref}/{kernel}.s\n`;
+        b += `//       {cc_flags_variant_text(ref, vectorize, variant)}\n\n`;
+    }
+    // Only the two-sided form is a standalone program; a one-sided callee
+    // transcription is concatenated after one, so it must not re-import.
+    string decls;
+    if (!oursOnly) {
+        FsResult<string> ksrc = read_text(corp.phorm);
+        if (ksrc.tag != FsResult<string>::ok) { print(`[ladder] cannot read {corp.phorm}`); return 1; }
+        string[] mods;
+        push(mods, string("std"));
+        push(mods, string("profile"));        // the harness's ProfileZone samples
+        push(mods, string("kernel_macro"));   // bench_reps / bench_clobber / report_min
+        decls = kernel_decls(ksrc.ok, fn, &mods);
+        for extraImports : m { push(mods, m); }
+        string[] done;
+        for mods : m {
+            bool dup = false;
+            for done : d { if (*d == *m) { dup = true; } }
+            if (dup) { continue; }
+            push(done, m);
+            b += `import {m};\n`;
+        }
+        b += "\n";
+        // The kernel goes BEFORE the endpoints: their signatures name its types
+        // (`v_ours(Vec3* p0, ...)`), and a type is visible only after its
+        // declaration.
+        b += "// ===========================================================================\n";
+        b += `// THE KERNEL -- {corp.phorm}, verbatim minus its imports and main.\n`;
+        b += "// ===========================================================================\n";
+        b += decls + "\n";
+    }
+    int flagged = 0;
+    b += emit_rung(`{rungPrefix}_ours`, `our emitted instructions ({fn})`,
+                   ourLines, ptypes, frameless, &unconverted, &flagged);
+    if (!oursOnly) {
+        b += emit_rung(`{rungPrefix}_ref`, `{ref}'s emitted instructions ({fn})`,
+                       refLines, ptypes, frameless, &unconverted, &flagged);
+        b += emit_harness(fn, corp.phorm, corp.modpath, ref, rungPrefix, ptypes, wraps,
+                          out, frameless);
+    }
+
+    FsResult<bool> w = write_text(out, b);
+    if (w.tag != FsResult<bool>::ok) { print(`[ladder] cannot write {out}`); return 1; }
+    print(`[ladder] wrote {out}`);
+    print(`[ladder]   ours: {len(ourLines)} line(s)   {ref}: {len(refLines)} line(s)`);
+    if (unconverted > 0) {
+        print(`[ladder]   {unconverted} line(s) NOT converted -- left as TODO(ladder) comments.`);
+        print("[ladder]   Fill them from the dump by hand; they are not guesses.");
+    }
+    return 0;
+}

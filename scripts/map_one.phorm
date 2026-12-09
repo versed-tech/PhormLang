@@ -1,0 +1,8 @@
+import string;
+import omap;
+
+function main() -> int {
+    omap<int, string> m;
+    set(m, 1, "hello");
+    return int(len(get(m, 1)));
+}

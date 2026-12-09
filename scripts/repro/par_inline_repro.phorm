@@ -1,0 +1,47 @@
+// Prelude-free minimal repro of the thread.parallel codegen bug
+// (verifier: "uninit-slot-read" in loopy@int@closure(i64)->void).
+//
+// A loop-invariant value produced by a CALL (the `stub(...)` "handles",
+// standing in for parallel's atomic/mutex/condvar constructors) is captured
+// into an in-loop nested closure that also captures the `body` closure
+// parameter. Under the resulting register pressure the handle spills, and
+// belady's [E2] seed mis-classifies it as live-in-to-entry (a parameter), so
+// its spill store is deferred to cc_lowering — which never homes it, because
+// it is NOT a real parameter — and every reload of the slot reads
+// uninitialised stack memory.
+//
+// The handles MUST be call results (not plain arithmetic): a value live
+// across a call is what the spiller treats this way. The runtime crash in
+// the real parallel path (phorm_copy_closure AV / div-by-zero) is the
+// garbage-dependent downstream symptom of this deterministic uninit read.
+//
+// Deterministic check: compiler.verify(<this source>) reports a violation.
+
+function stub(int x) -> int { return x + 1; }
+
+function run(closure() -> void c) -> int { c(); return 0; }
+
+function loopy(int count, closure(i64) -> void body) -> void {
+    if (count <= 0) { return; }
+    if (count == 1) { body(i64(0)); return; }
+    int nw = stub(count);
+    int counter_h = stub(0);
+    int done_h = stub(nw);
+    int mutex_h = stub(1);
+    int cv_h = stub(2);
+    i64 cnt = count;
+    int w = 0;
+    while (w < nw - 1) {
+        closure() -> void worker = closure() -> void {
+            i64 idx = i64(counter_h + done_h + mutex_h + cv_h);
+            if (idx < cnt) { body(idx); }
+        };
+        int th = run(worker);
+        w = w + 1;
+    }
+}
+
+function main() -> int {
+    loopy(3, closure(i64 i) -> void { int q = int(i) * 2; });
+    return 0;
+}

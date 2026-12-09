@@ -1,0 +1,55 @@
+// Self-test: matmul's interchanged loop nest with n NOT a multiple of the unroll
+// factor, so the remainder loop runs, against a naive product. With the 32-bit index
+// IVs operator strength reduction gives `i*n + j`. The inner header reads `i*n` only as
+// a phi input, so BeladySpill's dead-header-residency walk must check that phi before
+// releasing `i*n` from the inner preheader's exit set, or the remainder loop reloads a
+// slot holding another value.
+import testkit;
+
+#noinline function interchange(double* A, double* B, double* C, int n) -> void {
+    for 0..n : i {
+        for 0..n : k {
+            double a = *(A +@ (i*n + k));
+            for 0..n : j {
+                *(C +@ (i*n + j)) = *(C +@ (i*n + j)) + a * *(B +@ (k*n + j));
+            }
+        }
+    }
+}
+
+#noinline function naive(double* A, double* B, double* C, int n) -> void {
+    for 0..n : i {
+        for 0..n : j {
+            double s = 0.0;
+            for 0..n : k { s += A[i * n + k] * B[k * n + j]; }
+            C[i * n + j] = s;
+        }
+    }
+}
+
+function check(int n) -> int {
+    double* A = alloc(size_t(n * n) * 8);
+    double* B = alloc(size_t(n * n) * 8);
+    double* C1 = alloc(size_t(n * n) * 8);
+    double* C2 = alloc(size_t(n * n) * 8);
+    for 0..(n * n) : x {
+        int xi = x;
+        A[xi] = double(xi % 7) - 3.0;
+        B[xi] = double(xi % 5) + 0.5;
+        C1[xi] = 0.0;
+    }
+    interchange(A, B, C1, n);
+    naive(A, B, C2, n);
+    int bad = 0;
+    for 0..(n * n) : x { if (C1[x] != C2[x]) { ++bad; } }
+    free(A); free(B); free(C1); free(C2);
+    return bad;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("n = 13 (remainder 5)", check(13), 0);
+    fails += eq_i("n = 21 (remainder 5, two main trips)", check(21), 0);
+    fails += eq_i("n = 16 (no remainder)", check(16), 0);
+    return fails;
+}

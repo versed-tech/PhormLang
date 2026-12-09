@@ -1,0 +1,25 @@
+name: Feature request
+description: Something Phorm, its standard library or its tools should do.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what makes it hard or impossible today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you propose
+      description: A sketch of the syntax, API or behaviour you have in mind.
+    validations:
+      required: false
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Contribution terms
+      options:
+        - label: I accept the contribution terms in CONTRIBUTING.md for anything I submit in this issue and in my later comments on it.
+          required: true

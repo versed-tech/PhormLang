@@ -1,0 +1,56 @@
+// `x == 0 ? 1 : x` (umax(x, 1), hash_nonzero's shape) if-converts to `cmp x, 1; adc x, 0`
+// rather than a cmov against a materialized 1 (ifconv-umax-one-adc). cmp sets CF only
+// when x is 0, so every other value -- including the ones whose top bit an adc could
+// carry out of -- must come back unchanged. Both spellings of the select are covered,
+// and the inputs come from memory so nothing folds them away.
+import array;
+import hash;
+import string;
+import testkit;
+
+function nz_eq(size_t h) -> size_t {
+    if (h == 0) { return 1; }
+    return h;
+}
+
+function nz_ne(size_t h) -> size_t {
+    return h != 0 ? h : 1;
+}
+
+function main() -> int {
+    int fails = 0;
+    size_t top = size_t(1) << 63;
+    size_t[] in;
+    push(in, size_t(0));
+    push(in, size_t(1));
+    push(in, size_t(2));
+    push(in, top - 1);
+    push(in, top);
+    push(in, size_t(0) - 1);
+    size_t[] want;
+    push(want, size_t(1));
+    push(want, size_t(1));
+    push(want, size_t(2));
+    push(want, top - 1);
+    push(want, top);
+    push(want, size_t(0) - 1);
+
+    size_t[] got_eq;
+    size_t[] got_ne;
+    for 0..len(in) : i {
+        push(got_eq, nz_eq(in[i]));
+        push(got_ne, nz_ne(in[i]));
+    }
+    for 0..len(in) : i {
+        fails += eq_z(`x == 0 ? 1 : x, input {i}`, got_eq[i], want[i]);
+        fails += eq_z(`x != 0 ? x : 1, input {i}`, got_ne[i], want[i]);
+    }
+
+    // The loop-carried shape the hash tables have: the select feeds an accumulator.
+    size_t acc = 0;
+    for 0..len(in) : i { acc += hash_nonzero(in[i]); }
+    size_t acc_want = 0;
+    for 0..len(want) : i { acc_want += want[i]; }
+    fails += eq_z("hash_nonzero summed over the inputs", acc, acc_want);
+    return fails;
+}

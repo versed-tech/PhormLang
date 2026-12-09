@@ -1,0 +1,138 @@
+// run_omap_tu.phorm -- EXECUTION timing for the ported omap, matched against
+// run_omap_tu.cpp. The omap twin of run_tu.phorm, same contract and same protocol.
+//
+// Separate from omap_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `omap` and nothing else, or its number is mostly fixed cost. This
+// one imports std freely: nothing here affects the timed region.
+//
+// THREE WORKLOADS, matching run_oset_tu because a tree is descended and walked, not probed:
+//
+//   lifecycle -- the full exerciser in a loop. Allocation-dominated (a node per split) and
+//                NOT a codegen row, the two sides not sharing an allocator.
+//
+//   lookup    -- `try_get` on PRESENT keys over a prebuilt tree, no allocation in the timed
+//                region. THE codegen row: a binary search inside a node, then a pointer hop
+//                per level. Worth measuring against oset's because omap's node carries a
+//                parallel VALUE array, so it is much larger -- fewer levels, more bytes
+//                touched per level, which is exactly the trade an ordered map makes.
+//
+//   walk      -- a full in-order traversal, reading BOTH key and value per step, which
+//                exercises the iterator's ancestor stack and both node arrays.
+//
+// Kept in lockstep with run_omap_tu.cpp: same types, same workloads, same order.
+import std;
+import exercise_omap;
+import tu_iters;
+
+// Matches run_tu's TRAVERSE_LEN so the containers' hot-loop rows are comparable.
+const size_t TREE_LEN = 4096;
+// Coprime with TREE_LEN, so the build order is scrambled and splits go both ways.
+const size_t BUILD_STRIDE = 1237;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle     = iters_for(&iters, "lifecycle");
+    size_t n_lookup        = iters_for(&iters, "lookup");
+    size_t n_walk          = iters_for(&iters, "walk");
+    size_t n_walk_cond     = iters_for(&iters, "walk_cond");
+    size_t n_walk_for      = iters_for(&iters, "walk_for");
+    size_t n_walk_for_cond = iters_for(&iters, "walk_for_cond");
+
+    int[] ki;
+    for 0..(OMAP_N + 1) : i { push(ki, int(i)); }
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise_omap(ki, 7, 11); }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed regions on purpose: those rows exist to exclude allocation.
+    omap<int, int> m;
+    for 0..TREE_LEN : i {
+        int k = int((i * BUILD_STRIDE) % TREE_LEN);
+        set(m, k, k * 3);
+    }
+
+    size_t sum = 0;
+    auto t1 = timer_start();
+    for 0..n_lookup : it {
+        for 0..TREE_LEN : i {
+            int out = 0;
+            if (try_get(m, int(i), &out)) { sum += out; }
+        }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    // TWO WALK SHAPES, MEASURED SEPARATELY ON BOTH SIDES, because they are not the same
+    // problem for an optimizer. A HOISTED sentinel is a named, addressable local the compiler must prove
+    // invariant before it can fold the comparison; end() IN THE CONDITION is a fresh
+    // temporary per iteration that dies immediately, which is trivially scalarized and
+    // constant-folded. gcc turns the second into a single `itr$depth != 0` test.
+    //
+    // Which shape is faster is exactly the question, so neither side gets to pick: both
+    // languages run both, and the interesting number is whether the two rows MOVE TOGETHER.
+    // A language whose rows differ is one whose codegen depends on how the sentinel was
+    // spelled; a language whose rows match has made the spelling irrelevant.
+    size_t walked = 0;
+    auto t2 = timer_start();
+    for 0..n_walk : it {
+        OMapIter<int, int> itr = begin(m);
+        OMapIter<int, int> stop = end(m);
+        while (itr != stop) {
+            walked += size_t(key(itr)) + size_t(*value(itr));
+            advance(&itr);
+        }
+    }
+    double usC = timer_elapsed_us(t2);
+
+    size_t walked_c = 0;
+    auto t3 = timer_start();
+    for 0..n_walk_cond : it {
+        auto itr = begin(m);
+        while (itr != end(m)) {
+            walked_c += size_t(key(itr)) + size_t(*value(itr));
+            advance(&itr);
+        }
+    }
+    double usD = timer_elapsed_us(t3);
+
+    // The SECOND axis, orthogonal to the sentinel: `while` with the step in the body, versus
+    // a C-style `for` with the step in the latch. Rotation, LICM and the placement of the
+    // increment all see a different graph, so pairing only one loop form with the two
+    // sentinel forms would leave the shapes confounded again in the other direction.
+    size_t walked_f = 0;
+    auto t4 = timer_start();
+    for 0..n_walk_for : it {
+        // The explicit type is required, not a style choice: a C-style for-init accepts a
+        // REGISTERED TYPE NAME followed by an identifier, and `auto` is a keyword token, so
+        // `for (auto itr = ...)` fails with "Expected identifier in for loop init".
+        OMapIter<int, int> stop_f = end(m);
+        for (OMapIter<int, int> itr = begin(m); itr != stop_f; advance(&itr)) {
+            walked_f += size_t(key(itr)) + size_t(*value(itr));
+        }
+    }
+    double usE = timer_elapsed_us(t4);
+
+    size_t walked_fc = 0;
+    auto t5 = timer_start();
+    for 0..n_walk_for_cond : it {
+        for (OMapIter<int, int> itr = begin(m); itr != end(m); advance(&itr)) {
+            walked_fc += size_t(key(itr)) + size_t(*value(itr));
+        }
+    }
+    double usF = timer_elapsed_us(t5);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT lookup {usB}`);
+    print(`BENCHRESULT walk {usC}`);
+    print(`BENCHRESULT walk_cond {usD}`);
+    print(`BENCHRESULT walk_for {usE}`);
+    print(`BENCHRESULT walk_for_cond {usF}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM lookup {sum}`);
+    print(`CHECKSUM walk {walked}`);
+    print(`CHECKSUM walk_cond {walked_c}`);
+    print(`CHECKSUM walk_for {walked_f}`);
+    print(`CHECKSUM walk_for_cond {walked_fc}`);
+    return 0;
+}

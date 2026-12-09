@@ -1,0 +1,73 @@
+// Self-test: the `regex` module's text API -- split, replace, replace_all -- and its
+// literals. Each result is stated, and where PCRE2 (`re`, the oracle) takes the same
+// pattern and replacement it must agree: the two modules have one replacement syntax.
+import array;
+import string;
+import testkit;
+import regex;
+import re;
+
+// regex's split, its views joined with `|`, so one string states the whole result.
+function _joined(Array<string_view> parts) -> string {
+    string s;
+    for 0..i64(len(parts)) : i {
+        if (i > 0) { s << "|"; }
+        s << parts[i];
+    }
+    return s;
+}
+
+function t_split() -> int {
+    int f = 0;
+    string csv = "a, b,c ,d";
+    f += eq_s("split on a class", _joined(split(&csv, /\s*,\s*/)), "a|b|c|d");
+    f += eq_s("PCRE2 agrees", _joined(split(&csv, re_/\s*,\s*/)), "a|b|c|d");
+    f += eq_s("no match: the whole subject", _joined(split("abc", /x/)), "abc");
+    f += eq_s("matches at both ends give empty ends", _joined(split(",a,", /,/)), "|a|");
+    f += eq_s("PCRE2 agrees on the ends", _joined(split(",a,", re_/,/)), "|a|");
+    return f;
+}
+
+function t_replace() -> int {
+    int f = 0;
+    string subj = "abc123def456";
+    f += eq_s("replace: the first match", replace(&subj, /\d+/, "X"), "abcXdef456");
+    f += eq_s("replace_all: every match", replace_all(&subj, /\d+/, "X"), "abcXdefX");
+    string none = "no digits";
+    f += eq_s("no match: the subject", replace_all(&none, /\d+/, "X"), "no digits");
+    // References: $n, ${n}, ${name}, $&, $$, each beside PCRE2's answer.
+    string date = "2026-12-08";
+    char* pat = "(\\d+)-(\\d+)-(\\d+)";
+    regex.Re ours = regex.re_literal(pat, "");
+    re.Re theirs = re.Re(pat, "");
+    char*<4> repls = ["$3/$2/$1", "${3}.${2}", "[$0]", "$$1"];
+    for 0..4 : i {
+        string want = replace(&date, theirs, repls[i]);
+        f += eq_s(`"{repls[i]}" as PCRE2`, replace(&date, ours, repls[i]), want);
+    }
+    f += eq_s("$& is the whole match", replace(&date, /\d+/, "<$&>"), "<2026>-12-08");
+    f += eq_s("${name} is a named group", replace(&date, /(?<year>\d{4})/, "${year}!"), "2026!-12-08");
+    // An unmatched group inserts nothing.
+    f += eq_s("an unmatched group is empty", replace_all("ab", /(x)?b/, "[$1]"), "a[]");
+    return f;
+}
+
+function t_literals() -> int {
+    int f = 0;
+    // A literal is an Re; with `g` a ReGlobal, whose `=~` lists every match.
+    regex.Re word = /\w+/;
+    f += ok("a literal is an Re", "hi there" =~ word);
+    regex.CaptureSet all = ("one two three" =~ /\w+/g);
+    f += eq_z("a g literal lists every match", count(&all), 3);
+    // The prefixed form, for a pattern a bare literal cannot start with.
+    f += ok("re/ takes a leading *", "a*b" =~ re/\*b/);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_split();
+    fails += t_replace();
+    fails += t_literals();
+    return fails;
+}

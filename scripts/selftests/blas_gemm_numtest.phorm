@@ -1,0 +1,366 @@
+// blas_gemm_numtest.phorm -- Level 3 gemm against a naive double reference.
+// C = alpha op(A) op(B) + beta C:
+//   * every m % 6, n % 8 and k % 4 remainder (the microkernel's MR, NR and unroll), both
+//     layouts, all four transpose pairs, a padded lda / ldb / ldc, alpha 0, beta 0 over a NaN
+//     in C (it must not survive), k = 0 (C = beta C) and zero dimensions;
+//   * the block edges: m past MC (72), k past KC (256), so a second A block and a second k
+//     block (where beta is no longer applied) are both reached;
+//   * each element of C within the bound of its k-term sum, C's padding and the element past
+//     it untouched;
+//   * a workspace given (exactly dgemm_work_size) and none give the same bits;
+//   * the transposed path (a narrow, tall C past the small k), both layouts, all transposes,
+//     either side of its thresholds; its workspace C's size, which shows it was taken;
+//   * the argument positions CBLAS names, lwork included.
+// The OpenBLAS comparison is bench/blas/blas_bench.phorm --check.
+import std;
+import rng;
+import blas;
+import blas_testkit;
+import testkit;
+
+// One case's inputs: A, B and C's input in both precisions (the float data exact in double,
+// so one double reference serves both).
+struct GemmIn {
+    Layout layout;
+    Transpose tra;
+    Transpose trb;
+    bool ta;
+    bool tb;
+    i64 m;
+    i64 n;
+    i64 k;
+    double alpha;
+    double beta;
+    bool quick;   // a quick return: C is left as it was
+    GemmShapes g;
+    TestMat ma;
+    TestMat mb;
+    TestMat mc;
+}
+
+// One precision's two runs checked: c (no workspace) and cw (an exact one). Each element of C
+// within unit roundoff u's bound of the reference, C's padding and the element past it
+// untouched, and the two runs the same bits.
+function<T> check_c(const GemmIn* in, string what, const T* c, const T* cw, double u) -> int {
+    int fails = 0;
+    bool same = true;
+    for 0..in.mc.size : idx {
+        const double got = double(c[idx]);
+        if (bit_cast<u64>(got) != bit_cast<u64>(double(cw[idx]))) { same = false; }
+        i64 i = 0;
+        i64 j = 0;
+        const double cin = in.mc.a[idx];
+        if (!elem_of(in.g.sc, idx, &i, &j) || in.quick) {
+            if (bit_cast<u64>(got) != bit_cast<u64>(cin)) {
+                fails += ok(`{what}: c[{idx}] (not C's to write) is {got}, was {cin}`, false);
+            }
+            continue;
+        }
+        const GemmRef ref = gemm_ref(in.layout, in.ta, in.tb, in.k, in.alpha, in.ma.a, in.g.sa.lda, in.mb.a,
+                                     in.g.sb.lda, in.beta, cin, i, j);
+        if (!(absd(got - ref.want) <= gemm_bound(in.k, u, ref.scale))) {
+            fails += ok(`{what} c[{i}][{j}]: {got} want {ref.want}`, false);
+        }
+    }
+    if (!same) { fails += ok(`{what}: a given workspace and none differ`, false); }
+    return fails;
+}
+
+// C's input copied into a run's buffer; a NaN where beta == 0 must not survive -- unless a
+// quick return leaves C alone.
+function<T> c_input(const GemmIn* in, const T* src, T* c) -> void {
+    for 0..in.mc.size : x { c[x] = src[x]; }
+    if (in.beta == 0.0 && in.m > 0 && in.n > 0) { c[0] = T(0.0 / 0.0); }
+}
+
+// Runs one (layout, transposes, m, n, k, alpha, beta) case in f64 and f32; its failures.
+function gemm_case(Rng* r, Layout layout, Transpose tra, Transpose trb, i64 m, i64 n, i64 k, double alpha,
+                   double beta, i64* cases) -> int {
+    int fails = 0;
+    GemmIn in;
+    in.layout = layout;
+    in.tra = tra;
+    in.trb = trb;
+    in.ta = tra != Transpose::NoTrans;
+    in.tb = trb != Transpose::NoTrans;
+    in.m = m;
+    in.n = n;
+    in.k = k;
+    in.alpha = alpha;
+    in.beta = beta;
+    in.quick = m == 0 || n == 0 || (alpha == 0.0 && beta == 1.0);
+    in.g = GemmShapes(layout, in.ta, in.tb, m, n, k);
+    in.ma = TestMat(r, in.g.sa);
+    in.mb = TestMat(r, in.g.sb);
+    in.mc = TestMat(r, in.g.sc);
+    const i64 csz = in.mc.size;
+    const i64 lda = in.g.sa.lda;
+    const i64 ldb = in.g.sb.lda;
+    const i64 ldc = in.g.sc.lda;
+    const string what = `gemm {layout == Layout::RowMajor ? "row" : "col"} {in.ta ? "T" : "N"}{in.tb ? "T" : "N"} m={m} n={n} k={k} alpha={alpha} beta={beta}`;
+
+    double* c = alloc(csz * 8);
+    double* cw = alloc(csz * 8);
+    c_input<double>(&in, in.mc.a, c);
+    c_input<double>(&in, in.mc.a, cw);
+    const i64 lwork = dgemm_work_size(layout, tra, trb, m, n, k);
+    double* work = alloc(lwork * 8 + 8);
+    const BlasResult rd = dgemm(layout, tra, trb, m, n, k, alpha, in.ma.a, lda, in.mb.a, ldb, beta, c, ldc, null, 0);
+    const BlasResult rdw = dgemm(layout, tra, trb, m, n, k, alpha, in.ma.a, lda, in.mb.a, ldb, beta, cw, ldc, work, lwork);
+    free(work);
+
+    float* cf = alloc(csz * 4);
+    float* cfw = alloc(csz * 4);
+    c_input<float>(&in, in.mc.af, cf);
+    c_input<float>(&in, in.mc.af, cfw);
+    const i64 lworkf = sgemm_work_size(layout, tra, trb, m, n, k);
+    float* workf = alloc(lworkf * 4 + 4);
+    const BlasResult rs = sgemm(layout, tra, trb, m, n, k, float(alpha), in.ma.af, lda, in.mb.af, ldb, float(beta),
+                                cf, ldc, null, 0);
+    const BlasResult rsw = sgemm(layout, tra, trb, m, n, k, float(alpha), in.ma.af, lda, in.mb.af, ldb, float(beta),
+                                 cfw, ldc, workf, lworkf);
+    free(workf);
+
+    // The same product through the small, unpacked path (batch_strided of one): every rv / rd
+    // kernel and the transposed-tile merge, against the same reference.
+    double* cb = alloc(csz * 8);
+    float* cbf = alloc(csz * 4);
+    c_input<double>(&in, in.mc.a, cb);
+    c_input<float>(&in, in.mc.af, cbf);
+    const BlasResult rb = dgemm_batch_strided(layout, tra, trb, m, n, k, alpha, in.ma.a, lda, 0, in.mb.a, ldb, 0,
+                                              beta, cb, ldc, 0, 1);
+    const BlasResult rbf = sgemm_batch_strided(layout, tra, trb, m, n, k, float(alpha), in.ma.af, lda, 0, in.mb.af,
+                                               ldb, 0, float(beta), cbf, ldc, 0, 1);
+
+    if (rd.tag != BlasResult::ok || rdw.tag != BlasResult::ok || rs.tag != BlasResult::ok || rsw.tag != BlasResult::ok ||
+        rb.tag != BlasResult::ok || rbf.tag != BlasResult::ok) {
+        fails += ok(`{what}: a valid call reported an error`, false);
+    } else {
+        *cases += 1;
+        fails += check_c<double>(&in, `d{what}`, c, cw, U_D);
+        fails += check_c<float>(&in, `s{what}`, cf, cfw, U_F);
+        fails += check_c<double>(&in, `d-batch {what}`, cb, cb, U_D);
+        fails += check_c<float>(&in, `s-batch {what}`, cbf, cbf, U_F);
+    }
+    free(c);
+    free(cw);
+    free(cf);
+    free(cfw);
+    free(cb);
+    free(cbf);
+    return fails;
+}
+
+function gemm_cases() -> int {
+    int fails = 0;
+    Rng r = 11;
+    i64 cases = 0;
+    Layout[] layouts = [Layout::RowMajor, Layout::ColMajor];
+    Transpose[] transes = [Transpose::NoTrans, Transpose::Trans];
+    // Every remainder, every layout and transpose pair, three (alpha, beta).
+    i64[] ms = [0, 1, 2, 5, 6, 7, 13];
+    i64[] ns = [0, 1, 7, 8, 9, 17];
+    i64[] ks = [0, 1, 3, 4, 5];
+    double[] alphas = [1.0, 0.5, 0.0];
+    double[] betas = [0.0, -2.0, 1.0];
+    for layouts : layout {
+        for transes : tra {
+            for transes : trb {
+                for ms : m {
+                    for ns : n {
+                        for ks : k {
+                            for 0..len(alphas) : q {
+                                fails += gemm_case(&r, *layout, *tra, *trb, *m, *n, *k, alphas[q], betas[q], &cases);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The block edges, one (alpha, beta): a second A block (m > MC) and a second k block
+    // (k > KC), an exact block, and every tile edge at once.
+    i64[] big = [73, 9, 257,   72, 8, 256,   7, 17, 300,   80, 17, 4];
+    for layouts : layout {
+        for transes : tra {
+            for transes : trb {
+                for 0..len(big) / 3 : b {
+                    fails += gemm_case(&r, *layout, *tra, *trb, big[3 * b], big[3 * b + 1], big[3 * b + 2],
+                                       0.75, 0.5, &cases);
+                }
+            }
+        }
+    }
+    // The transposed path (gemm_transposes: a narrow, tall C past the small k), and either side of
+    // its thresholds: m 32, n 16 against 17 at k 64, k 33.
+    i64[] narrow = [33, 8, 33,   200, 8, 784,   40, 16, 64,   40, 17, 64,   40, 17, 65,   100, 32, 65,   32, 8, 300,
+                    73, 32, 257];
+    for layouts : layout {
+        for transes : tra {
+            for transes : trb {
+                for 0..len(narrow) / 3 : b {
+                    for 0..len(alphas) : q {
+                        fails += gemm_case(&r, *layout, *tra, *trb, narrow[3 * b], narrow[3 * b + 1], narrow[3 * b + 2],
+                                           alphas[q], betas[q], &cases);
+                    }
+                }
+            }
+        }
+    }
+    // ConjTrans of a real matrix is Trans.
+    fails += gemm_case(&r, Layout::RowMajor, Transpose::ConjTrans, Transpose::NoTrans, 7, 9, 5, 1.0, 0.0, &cases);
+    fails += ok(`gemm: {cases} cases checked`, cases > 0);
+    return fails;
+}
+
+// The invalid arguments, each reported at the position CBLAS names (work / lwork after its own).
+function gemm_positions() -> int {
+    int fails = 0;
+    double<64> a;
+    double<64> b;
+    double<64> c;
+    double<4> w;
+    const Layout rm = Layout::RowMajor;
+    const Transpose nt = Transpose::NoTrans;
+    fails += ok("gemm m < 0 is argument 4",
+                position_of(dgemm(rm, nt, nt, -1, 2, 2, 1.0, &a[0], 2, &b[0], 2, 0.0, &c[0], 2, null, 0)) == 4);
+    fails += ok("gemm n < 0 is argument 5",
+                position_of(dgemm(rm, nt, nt, 2, -1, 2, 1.0, &a[0], 2, &b[0], 2, 0.0, &c[0], 2, null, 0)) == 5);
+    fails += ok("gemm k < 0 is argument 6",
+                position_of(dgemm(rm, nt, nt, 2, 2, -1, 1.0, &a[0], 2, &b[0], 2, 0.0, &c[0], 2, null, 0)) == 6);
+    fails += ok("gemm lda below op(A)'s stored row is argument 9",
+                position_of(dgemm(rm, nt, nt, 2, 2, 3, 1.0, &a[0], 2, &b[0], 2, 0.0, &c[0], 2, null, 0)) == 9);
+    fails += ok("gemm lda for a transposed A is argument 9",
+                position_of(dgemm(rm, Transpose::Trans, nt, 3, 2, 2, 1.0, &a[0], 2, &b[0], 2, 0.0, &c[0], 2, null, 0)) == 9);
+    fails += ok("gemm ldb below op(B)'s stored row is argument 11",
+                position_of(dgemm(rm, nt, nt, 2, 3, 2, 1.0, &a[0], 2, &b[0], 2, 0.0, &c[0], 3, null, 0)) == 11);
+    fails += ok("gemm ldc below C's stored row is argument 14",
+                position_of(dgemm(rm, nt, nt, 2, 3, 2, 1.0, &a[0], 2, &b[0], 3, 0.0, &c[0], 2, null, 0)) == 14);
+    fails += ok("gemm ldc (col-major) below m is argument 14",
+                position_of(dgemm(Layout::ColMajor, nt, nt, 3, 2, 2, 1.0, &a[0], 3, &b[0], 2, 0.0, &c[0], 2, null, 0)) == 14);
+    fails += ok("gemm lwork below the work size is argument 16",
+                position_of(dgemm(rm, nt, nt, 7, 9, 5, 1.0, &a[0], 5, &b[0], 9, 0.0, &c[0], 9, &w[0], 4)) == 16);
+    fails += ok("gemm with no workspace ignores lwork",
+                dgemm(rm, nt, nt, 2, 2, 2, 1.0, &a[0], 2, &b[0], 2, 0.0, &c[0], 2, null, 0).tag == BlasResult::ok);
+    // sgemm shares the checks; its work size is its own (6 x 16 tiles, MC 168).
+    float<64> af;
+    float<64> bf;
+    float<64> cf;
+    float<4> wf;
+    fails += ok("sgemm k < 0 is argument 6",
+                position_of(sgemm(rm, nt, nt, 2, 2, -1, 1.0, &af[0], 2, &bf[0], 2, 0.0, &cf[0], 2, null, 0)) == 6);
+    fails += ok("sgemm ldb below op(B)'s stored row is argument 11",
+                position_of(sgemm(rm, nt, nt, 2, 3, 2, 1.0, &af[0], 2, &bf[0], 2, 0.0, &cf[0], 3, null, 0)) == 11);
+    fails += ok("sgemm lwork below the work size is argument 16",
+                position_of(sgemm(rm, nt, nt, 7, 9, 5, 1.0, &af[0], 5, &bf[0], 9, 0.0, &cf[0], 9, &wf[0], 4)) == 16);
+    fails += ok("sgemm's work size is its tiles' (16 wide), not dgemm's",
+                sgemm_work_size(rm, nt, nt, 7, 17, 5) == 12 * 5 + 5 * 32 && dgemm_work_size(rm, nt, nt, 7, 17, 5) == 12 * 5 + 5 * 24);
+    return fails;
+}
+
+// batch_strided over several products: A shared (stride 0), B and C strided past their own
+// size with a gap between. Each C must be the bits of the same product run alone (batch of
+// one, which gemm_case checks against the reference), and the gaps untouched. Then the
+// batch arguments' positions.
+function batch_cases() -> int {
+    int fails = 0;
+    Rng r = 23;
+    const i64 nb = 5;
+    Layout[] layouts = [Layout::RowMajor, Layout::ColMajor];
+    Transpose[] transes = [Transpose::NoTrans, Transpose::Trans];
+    for layouts : layout {
+        for transes : tra {
+            for transes : trb {
+                GemmShapes g = GemmShapes(*layout, *tra != Transpose::NoTrans, *trb != Transpose::NoTrans, 7, 13, 5);
+                const i64 sa = g.sa.arows * g.sa.lda;
+                const i64 sb = g.sb.arows * g.sb.lda + 3;
+                const i64 sc = g.sc.arows * g.sc.lda + 2;
+                double* a = alloc(sa * 8);
+                double* b = alloc(nb * sb * 8);
+                double* c = alloc(nb * sc * 8);
+                double* c1 = alloc(sc * 8);
+                fill_random(&r, a, sa);
+                fill_random(&r, b, nb * sb);
+                fill_random(&r, c, nb * sc);
+                double* c0 = alloc(nb * sc * 8);
+                for 0..nb * sc : x { c0[x] = c[x]; }
+                const BlasResult res = dgemm_batch_strided(*layout, *tra, *trb, 7, 13, 5, 0.5, a, g.sa.lda, 0, b,
+                                                           g.sb.lda, sb, -1.25, c, g.sc.lda, sc, nb);
+                bool same = res.tag == BlasResult::ok;
+                for 0..nb : q {
+                    for 0..sc : x { c1[x] = c0[q * sc + x]; }
+                    const BlasResult one = dgemm_batch_strided(*layout, *tra, *trb, 7, 13, 5, 0.5, a, g.sa.lda, 0, b +@ q * sb,
+                                                               g.sb.lda, 0, -1.25, c1, g.sc.lda, 0, 1);
+                    if (one.tag != BlasResult::ok) { same = false; }
+                    for 0..sc : x { if (bit_cast<u64>(c[q * sc + x]) != bit_cast<u64>(c1[x])) { same = false; } }
+                }
+                fails += ok(`batch of {nb} ({*layout == Layout::RowMajor ? "row" : "col"} {*tra != Transpose::NoTrans ? "T" : "N"}{*trb != Transpose::NoTrans ? "T" : "N"}): each C is its product alone, bit for bit`, same);
+                free(a); free(b); free(c); free(c1); free(c0);
+            }
+        }
+    }
+    double<64> x;
+    double<256> y;
+    const Layout rm = Layout::RowMajor;
+    const Transpose nt = Transpose::NoTrans;
+    fails += ok("batch ldb below op(B)'s stored row is argument 12",
+                position_of(dgemm_batch_strided(rm, nt, nt, 2, 3, 2, 1.0, &x[0], 2, 4, &x[0], 2, 6, 0.0, &y[0], 3, 6, 2)) == 12);
+    fails += ok("batch ldc below C's stored row is argument 16",
+                position_of(dgemm_batch_strided(rm, nt, nt, 2, 3, 2, 1.0, &x[0], 2, 4, &x[0], 3, 6, 0.0, &y[0], 2, 6, 2)) == 16);
+    fails += ok("batch stridea < 0 is argument 10",
+                position_of(dgemm_batch_strided(rm, nt, nt, 2, 3, 2, 1.0, &x[0], 2, -1, &x[0], 3, 6, 0.0, &y[0], 3, 6, 2)) == 10);
+    fails += ok("batch strideb < 0 is argument 13",
+                position_of(dgemm_batch_strided(rm, nt, nt, 2, 3, 2, 1.0, &x[0], 2, 4, &x[0], 3, -1, 0.0, &y[0], 3, 6, 2)) == 13);
+    fails += ok("batch C's that overlap are argument 17",
+                position_of(dgemm_batch_strided(rm, nt, nt, 2, 3, 2, 1.0, &x[0], 2, 4, &x[0], 3, 6, 0.0, &y[0], 3, 5, 2)) == 17);
+    fails += ok("batch < 0 is argument 18",
+                position_of(dgemm_batch_strided(rm, nt, nt, 2, 3, 2, 1.0, &x[0], 2, 4, &x[0], 3, 6, 0.0, &y[0], 3, 6, -1)) == 18);
+    fails += ok("a batch of none is ok",
+                dgemm_batch_strided(rm, nt, nt, 2, 3, 2, 1.0, &x[0], 2, 4, &x[0], 3, 6, 0.0, &y[0], 3, 6, 0).tag == BlasResult::ok);
+    return fails;
+}
+
+// Which calls take the transposed path, read from the workspace they ask for: C's own size there.
+function transposed_path() -> int {
+    int fails = 0;
+    const Layout rm = Layout::RowMajor;
+    const Layout cm = Layout::ColMajor;
+    const Transpose nt = Transpose::NoTrans;
+    const Transpose tr = Transpose::Trans;
+    fails += ok("a 128 x 8 x 784 NT product (a DAG's input projection) is computed transposed",
+                dgemm_work_size(rm, nt, tr, 128, 8, 784) == 1024 && sgemm_work_size(rm, nt, tr, 128, 8, 784) == 1024);
+    fails += ok("so is its column-major form", dgemm_work_size(cm, tr, nt, 8, 128, 784) == 1024);
+    fails += ok("a 17-wide C at k 64 is not", dgemm_work_size(rm, nt, tr, 40, 17, 64) != 680);
+    fails += ok("a 32-row C is not (its own sup path)", dgemm_work_size(rm, nt, tr, 32, 8, 300) != 256);
+    fails += ok("a 33-wide C is not", dgemm_work_size(rm, nt, tr, 200, 33, 784) != 6600);
+    fails += ok("a tall, narrow TN product is (its transpose a narrow-C TN)",
+                sgemm_work_size(rm, tr, nt, 128, 8, 256) == 1024);
+    return fails;
+}
+
+// The small-k NT products that copy B^T into the workspace (n x k elements) and run untransposed.
+function b_transposed_path() -> int {
+    int fails = 0;
+    const Layout rm = Layout::RowMajor;
+    const Layout cm = Layout::ColMajor;
+    const Transpose nt = Transpose::NoTrans;
+    const Transpose tr = Transpose::Trans;
+    fails += ok("a 128 x 8 x 8 NT product (a DAG's edge) copies B^T",
+                dgemm_work_size(rm, nt, tr, 128, 8, 8) == 64 && sgemm_work_size(rm, nt, tr, 128, 8, 8) == 64);
+    fails += ok("so does its column-major form", dgemm_work_size(cm, tr, nt, 8, 128, 8) == 64);
+    fails += ok("an NN product does not", dgemm_work_size(rm, nt, nt, 128, 8, 8) != 64);
+    fails += ok("k 33 does not", dgemm_work_size(rm, nt, tr, 128, 8, 33) != 264);
+    fails += ok("a 201-row C does not", dgemm_work_size(rm, nt, tr, 201, 8, 8) != 64);
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += gemm_cases();
+    fails += gemm_positions();
+    fails += batch_cases();
+    fails += transposed_path();
+    fails += b_transposed_path();
+    if (fails == 0) { print("[OK] blas gemm"); }
+    return fails;
+}

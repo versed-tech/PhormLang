@@ -1,0 +1,233 @@
+import algorithm;
+import array;    // int[] / push / len
+import umap;     // umap<int,int> in the map-sort case
+import string;   // backtick interpolation in the report lines
+
+function bench_sort_random(int n) -> void {
+    int[] arr;
+    reserve(&arr, n);
+    int seed = 12345;
+    int i = 0;
+    while (i < n) {
+        seed = seed * 1103515245 + 12345;
+        push(&arr, seed);
+        ++i;
+    }
+    u64 t = timer_start();
+    sort(arr);
+    double ms = timer_elapsed_ms(t);
+    print(`  random {n}: {ms}ms (sorted={is_sorted(arr)})`);
+    print(`BENCHRESULT sort_bench.random {ms} ms`);
+}
+
+function bench_sort_sorted(int n) -> void {
+    int[] arr;
+    reserve(&arr, n);
+    int i = 0;
+    while (i < n) {
+        push(&arr, i);
+        ++i;
+    }
+    u64 t = timer_start();
+    sort(arr);
+    double ms = timer_elapsed_ms(t);
+    print(`  sorted {n}: {ms}ms`);
+    print(`BENCHRESULT sort_bench.sorted {ms} ms`);
+}
+
+function bench_sort_reversed(int n) -> void {
+    int[] arr;
+    reserve(&arr, n);
+    int i = n;
+    while (i > 0) {
+        --i;
+        push(&arr, i);
+    }
+    u64 t = timer_start();
+    sort(arr);
+    double ms = timer_elapsed_ms(t);
+    print(`  reversed {n}: {ms}ms (sorted={is_sorted(arr)})`);
+    print(`BENCHRESULT sort_bench.reversed {ms} ms`);
+}
+
+function bench_sort_duplicates(int n) -> void {
+    int[] arr;
+    reserve(&arr, n);
+    int seed = 12345;
+    int i = 0;
+    while (i < n) {
+        seed = seed * 1103515245 + 12345;
+        push(&arr, seed % 100);
+        ++i;
+    }
+    u64 t = timer_start();
+    sort(arr);
+    double ms = timer_elapsed_ms(t);
+    print(`  few-unique {n}: {ms}ms (sorted={is_sorted(arr)})`);
+    print(`BENCHRESULT sort_bench.few_unique {ms} ms`);
+}
+
+function bench_fib(int n) -> int {
+    if (n < 2) { return n; }
+    return bench_fib(n - 1) + bench_fib(n - 2);
+}
+
+function bench_fibonacci() -> void {
+    u64 t = timer_start();
+    int result = bench_fib(35);
+    double ms = timer_elapsed_ms(t);
+    print(`  fib(35) = {result}: {ms}ms`);
+    print(`BENCHRESULT sort_bench.fib35 {ms} ms`);
+}
+
+function bench_string_concat(int n) -> void {
+    string s = "";
+    u64 t = timer_start();
+    int i = 0;
+    while (i < n) {
+        append(&s, "x");
+        ++i;
+    }
+    double ms = timer_elapsed_ms(t);
+    print(`  string concat {n}: {ms}ms (len={len(s)})`);
+    print(`BENCHRESULT sort_bench.string_concat {ms} ms`);
+}
+
+function bench_umap(int n) -> void {
+    umap<int, int> m;
+    u64 t = timer_start();
+    int i = 0;
+    while (i < n) {
+        set(m, i, i * 2);
+        ++i;
+    }
+    // Lookup all keys
+    int sum = 0;
+    i = 0;
+    while (i < n) {
+        sum += get(m, i);
+        ++i;
+    }
+    double ms = timer_elapsed_ms(t);
+    print(`  umap insert+lookup {n}: {ms}ms (sum={sum})`);
+    print(`BENCHRESULT sort_bench.umap {ms} ms`);
+}
+
+function bench_array_push(int n) -> void {
+    int[] arr;
+    u64 t = timer_start();
+    int i = 0;
+    while (i < n) {
+        push(&arr, i);
+        ++i;
+    }
+    double ms = timer_elapsed_ms(t);
+    print(`  array push {n}: {ms}ms (len={len(arr)})`);
+    print(`BENCHRESULT sort_bench.array_push {ms} ms`);
+}
+
+function bench_closure_calls(int n) -> void {
+    // Closure captures a variable — forces env allocation + indirect call
+    int offset = 5;
+    closure(int) -> int add_offset = closure(int y) -> int { return y + offset; };
+    u64 t = timer_start();
+    int total = 0;
+    int i = 0;
+    while (i < n) {
+        total += add_offset(i);
+        ++i;
+    }
+    double ms = timer_elapsed_ms(t);
+    print(`  closure calls {n}: {ms}ms (total={total})`);
+    print(`BENCHRESULT sort_bench.closure {ms} ms`);
+}
+
+function _add1(int x) -> int { return x + 1; }
+function _add2(int x) -> int { return x + 2; }
+
+function bench_indirect_calls(int n) -> void {
+    // Alternate between two function pointers — no inlining possible
+    function_ptr(int) -> int fp1 = _add1;
+    function_ptr(int) -> int fp2 = _add2;
+    u64 t = timer_start();
+    int val = 0;
+    int i = 0;
+    while (i < n) {
+        if (i % 2 == 0) { val = fp1(val); }
+        else { val = fp2(val); }
+        ++i;
+    }
+    double ms = timer_elapsed_ms(t);
+    print(`  indirect calls {n}: {ms}ms (val={val})`);
+    print(`BENCHRESULT sort_bench.indirect {ms} ms`);
+}
+
+function bench_string_search(int n) -> void {
+    // Build a large string then search it repeatedly
+    string haystack = "";
+    int i = 0;
+    while (i < 10000) {
+        append(&haystack, "abcdefghij");
+        ++i;
+    }
+    append(&haystack, "NEEDLE");
+    u64 t = timer_start();
+    int found = 0;
+    i = 0;
+    while (i < n) {
+        size_t pos = find(haystack, "NEEDLE");
+        if (pos != NPOS) { ++found; }
+        ++i;
+    }
+    double ms = timer_elapsed_ms(t);
+    print(`  string search {n}: {ms}ms (found={found})`);
+    print(`BENCHRESULT sort_bench.string_search {ms} ms`);
+}
+
+function bench_nested_structs(int n) -> void {
+    // Allocate and traverse linked structure via array
+    struct Point { int x; int y; };
+    Point[] points;
+    reserve(&points, n);
+    int i = 0;
+    while (i < n) {
+        push(&points, Point{i, i * 2});
+        ++i;
+    }
+    u64 t = timer_start();
+    int sum = 0;
+    i = 0;
+    while (i < n) {
+        sum += points[i].x + points[i].y;
+        ++i;
+    }
+    double ms = timer_elapsed_ms(t);
+    print(`  struct array traverse {n}: {ms}ms (sum={sum})`);
+    print(`BENCHRESULT sort_bench.struct_traverse {ms} ms`);
+}
+
+function main() -> int {
+    int n = 1000000;
+
+    print("=== Sort benchmarks ===");
+    bench_sort_random(n);
+    bench_sort_sorted(n);
+    bench_sort_reversed(n);
+    bench_sort_duplicates(n);
+
+    print("=== Compute ===");
+    bench_fibonacci();
+
+    print("=== Data structures ===");
+    bench_string_concat(n);
+    bench_umap(n);
+    bench_array_push(n);
+
+    print("=== JIT-unfriendly ===");
+    bench_closure_calls(n);
+    bench_indirect_calls(n);
+    bench_string_search(1000);
+    bench_nested_structs(n);
+
+    return 0;
+}

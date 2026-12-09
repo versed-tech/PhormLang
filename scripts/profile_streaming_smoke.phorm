@@ -1,0 +1,67 @@
+// Smoke test for the streaming JSON sink (`profile_init_streaming`).
+//
+// Spawns the collector in streaming mode, produces a handful of
+// zones, calls `profile_report()` to flush the trace to a file
+// at `trace/profile_smoke.json`. The file should:
+//   - Open with `{"traceEvents":[`
+//   - Contain N events with name + ts + dur
+//   - Close with `]}`
+// Smoke verifies the file exists, has nonzero size, and starts
+// with the expected prefix.
+import profile;
+import fs;
+
+@profile
+function leaf() -> void {
+    sleep_ms(1);
+}
+
+@profile
+function mid() -> void {
+    leaf();
+    leaf();
+}
+
+@profile
+function outer() -> void {
+    mid();
+}
+
+function main() -> int {
+    string out_path = "trace/profile_smoke.json";
+    // `spawn` transfers ownership of args to the spawned actor;
+    // pass a `clone()` so main's `out_path` survives for the
+    // read-back verification below.
+    profile_init_streaming(clone(out_path));
+
+    outer();   // produces 4 zones via @profile (outer, mid, 2x leaf)
+
+    if (profile_zone_count() != 4) {
+        print(`FAIL: expected 4 zones, got {profile_zone_count()}`);
+        profile_shutdown();
+        return 1;
+    }
+    print("OK: 4 zones in collector");
+
+    profile_report();   // streams to file
+    profile_shutdown();
+
+    FsResult<string> content = read_text(out_path);
+    if (content.tag == FsResult<string>::error) {
+        print(`FAIL: read_text returned error: {content.error}`);
+        return 1;
+    }
+    string s = content.ok;
+    if (len(s) < 20) {
+        print(`FAIL: file too small ({len(s)} bytes)`);
+        return 1;
+    }
+    if (substr(s, 0, 15) != string("{\"traceEvents\":")) {
+        print(`FAIL: file does not start with expected prefix`);
+        print(`first 30 bytes: {substr(s, 0, 30)}`);
+        return 1;
+    }
+    print(`OK: wrote {len(s)} bytes to trace/profile_smoke.json`);
+    print("ALL PASS");
+    return 0;
+}

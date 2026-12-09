@@ -1,0 +1,40 @@
+// Regression: a POINTER to a buffer of <= 8 bytes used where the buffer is wanted
+// (auto-deref) must hand on the buffer's address, not its CONTENTS. A buffer is carried
+// by address at every size, so neither auto-deref site may test `size > 8`:
+// applyAutoDeref (a declaration or an out-of-line argument) and the inline binder of a
+// pointer argument (an inlined callee). `for arr : x { sum8(x); }` over a `u8<8>[]`
+// binds `x` as a `u8<8>*` and reaches the second.
+import array;
+import testkit;
+
+function sum8(u8<8> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 8; ++k) { s += b[k]; }
+    return s;
+}
+
+function mk8(int base) -> u8<8> {
+    u8<8> r;
+    for (int k = 0; k < 8; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    u8<8> v = mk8(70);
+    u8<8>* q = &v;
+    fails += eq_i("pointer passed where u8<8> is wanted", sum8(q), 70 * 8 + 28);
+    u8<8> c = q;
+    fails += eq_i("u8<8> declared from a pointer", sum8(c), 70 * 8 + 28);
+    v[0] = 0;
+    fails += eq_i("...and it is a copy", sum8(c), 70 * 8 + 28);
+
+    u8<8>[] arr;
+    push(arr, mk8(1));
+    push(arr, mk8(2));
+    int s = 0;
+    for arr : x { s += sum8(x); }
+    fails += eq_i("container-for over u8<8>[]", s, 1 * 8 + 28 + 2 * 8 + 28);
+    return fails;
+}

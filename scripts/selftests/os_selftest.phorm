@@ -1,0 +1,43 @@
+// Self-test: os module — string-to-number parsing (out-param + bool success).
+import os;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    int n = 0;
+    fails += ok("parse_int(42) success", parse_int("42", &n));
+    fails += eq_i("parse_int(42) value", n, 42);
+
+    int neg = 0;
+    fails += ok("parse_int(-17) success", parse_int("-17", &neg));
+    fails += eq_i("parse_int(-17) value", neg, -17);
+
+    int bad = 0;
+    fails += ok("parse_int(nope) rejected", !parse_int("nope", &bad));
+
+    u64 u = 0;
+    fails += ok("parse_uint(ff,16) success", parse_uint("ff", 16, &u));
+    fails += eq_i("parse_uint(ff,16) value", int(u), 255);
+    fails += ok("parse_uint(0x1f,0) auto-detects the prefix", parse_uint("0x1f", 0, &u));
+    fails += eq_i("parse_uint(0x1f,0) value", int(u), 31);
+    fails += ok("parse_uint(123,10) success", parse_uint("123", 10, &u));
+    fails += eq_i("parse_uint(123,10) value", int(u), 123);
+    // A bad digit must be an ERROR, not a plausible number: this is the whole
+    // reason for the bool return.
+    fails += ok("parse_uint(zz,16) rejected", !parse_uint("zz", 16, &u));
+    fails += ok("parse_uint(12g,16) trailing junk rejected", !parse_uint("12g", 16, &u));
+    fails += ok("parse_uint(empty) rejected", !parse_uint("", 16, &u));
+    // strtoull would WRAP this to a huge value; it must be refused instead.
+    fails += ok("parse_uint(-1) rejected, not wrapped", !parse_uint("-1", 10, &u));
+    // Full 64-bit range, which parse_int cannot represent at all.
+    fails += ok("parse_uint(64-bit) success", parse_uint("ffffffffffffffff", 16, &u));
+    fails += ok("parse_uint(64-bit) value", u == u64(18446744073709551615));
+
+    double d = 0.0;
+    fails += ok("parse_double(3.5) success", parse_double("3.5", &d));
+    fails += eq_f("parse_double(3.5) value", d, 3.5, 0.0001);
+
+    return fails;
+}

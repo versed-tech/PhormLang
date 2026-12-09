@@ -1,0 +1,37 @@
+import io;
+
+// Simple Actor Echo Server — single read/write per connection
+// Equivalent to async_echo_server_simple.phorm for benchmarking comparison.
+//
+// Run:  phorm scripts/actor_echo_server_simple.phorm
+// Test: python bench/bench_client.py 9999 10 5000 10
+
+
+actor clientHandler(int clientSock) {
+    u8<1024> buf;
+    SocketRW rd = io_read(Socket::handle(clientSock), begin(buf), 1024);
+    if (rd.tag == SocketRW::bytes) {
+        if (rd.bytes > 0) {
+            io_write(Socket::handle(clientSock), begin(buf), rd.bytes);
+        }
+    }
+    close_socket(Socket::handle(clientSock));
+}
+
+actor acceptor(int listenSock) {
+    while (true) {
+        Socket client = accept(Socket::handle(listenSock));
+        if (client.tag == Socket::handle) {
+            spawn(clientHandler, client.handle);
+        }
+    }
+}
+
+function main() -> int {
+    Socket s = listen(9999);
+    if (s.tag == Socket::error) { return 1; }
+    actor<acceptor>* a = spawn(acceptor, s.handle);
+    while (alive(a)) { sleep_ms(10); }
+    close_socket(s);
+    return 0;
+}

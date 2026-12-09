@@ -1,0 +1,37 @@
+// unicode_norm_cases.phorm -- NormalizationTest.txt, parsed at compile time for unicode_selftest.
+//
+// Flat rather than an array of arrays: 20k lines of five columns as one codepoint list
+// and offsets, so the frozen image holds a handful of pointers, not a hundred thousand.
+
+import std;
+import unicode_ucd;
+
+export struct NormCases {
+    u32[] cps;          // every column of every line, in order
+    u32[] start;        // column k of line i is cps[start[5i + k] .. start[5i + k + 1])
+    u8[] part;          // each line's @Part number
+    u32[] part1;        // the codepoints Part 1 lists, ascending: every other one is unchanged
+}
+
+function _cases() -> NormCases {
+    NormCases n;
+    push(n.start, 0);
+    u8 part = 0;
+    for ucd_lines("NormalizationTest.txt") : line {
+        if (starts_with(line.fields[0], "@Part")) {
+            part = u8(line.fields[0][5] - '0');
+            continue;
+        }
+        if (len(line.fields) < 5) { panic(`NormalizationTest.txt: a line without five columns: {line.fields[0]}`); }
+        for 0..5 : k {
+            for split(line.fields[k], ' ') : hex { if (!empty(hex)) { push(n.cps, parse_codepoint(hex)); } }
+            push(n.start, u32(len(n.cps)));
+        }
+        push(n.part, part);
+        if (part == 1) { push(n.part1, parse_codepoint(line.fields[0])); }
+    }
+    sort(n.part1);
+    return n;
+}
+
+export const NormCases NORM_CASES = #run { return _cases(); };

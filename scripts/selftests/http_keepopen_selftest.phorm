@@ -1,0 +1,57 @@
+// http_keepopen_selftest.phorm -- webclient's one-off request ends with the response, not with the
+// connection: a server that answers and then keeps the connection open (Edge's DevTools does, though
+// asked to close it) is answered in full, by its Content-Length or its chunked body's last chunk.
+// Before, http_get read until the server closed, and waited for ever.
+//
+// IT BINDS A PORT AND SPAWNS A SERVER THREAD (a raw socket, so it answers as written here).
+//
+// Run: phorm scripts/selftests/http_keepopen_selftest.phorm
+import array;
+import string;
+import thread;
+import io;
+import webclient;
+import http_proto;
+import testkit;
+
+// Accepts one connection on `ls`, reads its request's head, writes `reply`, then holds the
+// connection open until the client goes.
+function _answer_and_hold(Socket ls, const string reply) -> void {
+    Socket c = accept(ls);
+    if (c.tag == Socket::error) { return; }
+    u8<4096> buf;
+    string seen;
+    while (find(seen, "\r\n\r\n") == NPOS) {
+        SocketRW rd = io_read(c, begin(buf), 4096);
+        if (rd.tag == SocketRW::error || rd.bytes <= 0) { return; }
+        for 0..rd.bytes : i { push_back(&seen, char(buf[i])); }
+    }
+    io_write(c, data(reply), len(reply));
+    // Held open: the client must not need the close. It ends when the client closes.
+    io_read(c, begin(buf), 4096);
+    close_socket(c);
+}
+
+// The body http_get reads from a server answering `reply` and holding the connection.
+function _get_held(const string reply) -> string {
+    Socket ls = listen(0);
+    if (ls.tag == Socket::error) { return "listen failed"; }
+    const int port = local_port(ls);
+    Socket* lp = &ls;
+    const string* rp = &reply;
+    Thread t = spawn_thread(closure() -> void { _answer_and_hold(*lp, *rp); });
+    HttpResult<HttpResponse> r = http_get(`http://127.0.0.1:{port}/x`);
+    join(t.ok);
+    close_socket(ls);
+    if (r.tag != HttpResult<HttpResponse>::ok) { return "error: " + r.error; }
+    return r.ok.body;
+}
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    fails += eq_s("a Content-Length body, the connection held open", _get_held("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), "hello");
+    fails += eq_s("a chunked body to its last chunk, the connection held open",
+        _get_held("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), "abcde");
+    return fails;
+}

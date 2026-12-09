@@ -1,0 +1,2 @@
+import string;
+function main() -> int { int<8> w = noinit; for 0..8 : i { w[i] = int(i*i); } int s=0; for 0..8 : i { s = s + w[i]; } print(`r={s}`); return 0; }

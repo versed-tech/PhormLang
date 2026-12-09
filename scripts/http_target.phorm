@@ -1,0 +1,45 @@
+// =============================================================================
+// http_target.phorm -- standalone HTTP server under test.
+//
+// Spawned as a SUBPROCESS by bench/micro/oop_bench.phorm so the load driver's
+// client workers run in a different OS process and do NOT share this server's
+// actor pool (PHORM_WORKERS). Same routes/config as in_process_bench's
+// run_server. Port is argv[1].
+//
+//   PHORM_WORKERS=8 PHORM_JIT=1 phorm.exe -O2 scripts/http_target.phorm 9190
+// =============================================================================
+import webserver;
+import http_proto;
+import args;
+
+function handle_home(HttpRequestView req) -> HttpResponse {
+    return html("<h1>Phorm bench target</h1>");
+}
+
+function handle_quit(HttpRequestView req) -> HttpResponse {
+    request_shutdown();
+    return ok("shutting down");
+}
+
+function main(int argc, char** argv) -> int {
+    // Overridden by argv[1] from oop_bench; the default is clear of conphorm's ports.
+    int port = arg_int_or(argc, argv, 1, 9190);
+
+    use(cors);
+    use(compression);
+
+    Route[] routes = [
+        get("/", handle_home),
+        get("/quit", handle_quit)
+    ];
+
+    ServerConfig cfg;
+    cfg.port = port;
+    cfg.max_body_size = 1048576;   // 1MB — reject oversized requests (bare ServerConfig zero-inits this to 0 = unlimited)
+    cfg.cache_static = true;
+    cfg.cache_max_bytes = 10485760;
+    cfg.compress = true;
+    cfg.keep_alive_max = 0;  // unlimited keep-alive requests per connection
+    serve(cfg, routes);
+    return 0;
+}

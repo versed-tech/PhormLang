@@ -1,0 +1,120 @@
+// Self-test: `feedbuf` -- the append-with-cursor buffer every incremental decoder needs.
+//
+// The behaviour worth pinning is not "it stores bytes": it is that the CURSOR and the
+// BUFFER stay distinguishable. The two copies this was extracted from both got that right
+// and disagreed about the compaction boundary, so the tests that matter are the ones about
+// what survives a compaction and what `pending` means while a dead prefix is still there.
+import array;
+import string;
+import feedbuf;
+import testkit;
+
+function main() -> int {
+    expect_checks(24);
+    int fails = 0;
+
+    // --- the cursor is not the buffer ------------------------------------------
+    {
+        FeedBuf b = FeedBuf();
+        fails += ok("a fresh buffer is empty", is_empty(&b));
+        fails += eq_z("with nothing pending", pending(&b), 0);
+
+        feed(&b, "hello\nworld\n");
+        fails += eq_z("fed bytes are pending", pending(&b), 12);
+        fails += ok("and it is no longer empty", !is_empty(&b));
+
+        size_t nl = find_from(&b, "\n");
+        fails += eq_z("the terminator is found at its index", nl, 5);
+        string first = take_through(&b, nl, nl + 1);
+        fails += eq_s("taking through it yields the line", first, "hello");
+        // THE POINT: five bytes are gone from the LIVE view and still in the buffer.
+        fails += eq_z("and only the rest is pending", pending(&b), 6);
+
+        size_t nl2 = find_from(&b, "\n");
+        fails += eq_s("the next line comes from the cursor, not the start",
+                      take_through(&b, nl2, nl2 + 1), "world");
+        fails += ok("and then it is empty again", is_empty(&b));
+    }
+
+    // --- an empty feed is a no-op, not a compaction ----------------------------
+    //
+    // `feed` compacts before appending, so a zero-length feed that fell through would
+    // compact on every idle read of a quiet stream.
+    {
+        FeedBuf b = FeedBuf();
+        feed(&b, "abc");
+        feed(&b, "");
+        fails += eq_z("an empty feed changes nothing", pending(&b), 3);
+    }
+
+    // --- a frame split across feeds --------------------------------------------
+    //
+    // The case the whole type exists for: bytes arrive in whatever sizes the transport
+    // chose, and a terminator that has not arrived yet must read as absent rather than as
+    // end-of-input.
+    {
+        FeedBuf b = FeedBuf();
+        feed(&b, "par");
+        fails += ok("no terminator yet", find_from(&b, "\n") == NPOS);
+        feed(&b, "tial\nnext");
+        size_t nl = find_from(&b, "\n");
+        fails += ok("and it appears once the rest arrives", nl != NPOS);
+        fails += eq_s("rejoined across the split", take_through(&b, nl, nl + 1), "partial");
+        fails += eq_s("with the tail kept", rest(&b), "next");
+    }
+
+    // --- COMPACTION IS INVISIBLE -----------------------------------------------
+    //
+    // Consuming far more than the 4 KB threshold and then feeding must leave the live
+    // bytes exactly as they were. If compaction moved the cursor and the buffer
+    // inconsistently, this is where it shows.
+    {
+        FeedBuf b = FeedBuf();
+        string big;
+        for 0..600 : i { append(&big, string("0123456789")); }   // 6000 bytes
+        feed(&b, big);
+        feed(&b, "TAIL\n");
+
+        // Consume the whole 6000-byte prefix, well past the threshold.
+        string got;
+        fails += ok("a big exact take succeeds", take_exact(&b, 6000, &got));
+        fails += eq_z("and it is the right length", got.len(), 6000);
+        fails += eq_z("leaving only the tail", pending(&b), 5);
+
+        // THIS is the compaction trigger: the next feed reclaims 6000 dead bytes.
+        feed(&b, "MORE\n");
+        fails += eq_z("a feed after a big take keeps the live count",
+                      pending(&b), 10);
+        fails += eq_s("and the live bytes are intact", rest(&b), "TAIL\nMORE\n");
+
+        size_t nl = find_from(&b, "\n");
+        fails += eq_s("indices still address the compacted buffer correctly",
+                      take_through(&b, nl, nl + 1), "TAIL");
+    }
+
+    // --- take_exact is all-or-nothing ------------------------------------------
+    //
+    // A partial take would advance the cursor past bytes the caller cannot use and
+    // cannot put back, which is unrecoverable rather than merely wrong.
+    {
+        FeedBuf b = FeedBuf();
+        feed(&b, "ab");
+        string got;
+        fails += ok("asking for more than is pending fails",
+                    !take_exact(&b, 5, &got));
+        fails += eq_z("and consumes nothing", pending(&b), 2);
+        fails += ok("asking for exactly what is there succeeds",
+                    take_exact(&b, 2, &got));
+        fails += eq_s("with the bytes", got, "ab");
+    }
+
+    // --- clear drops the live bytes too ----------------------------------------
+    {
+        FeedBuf b = FeedBuf();
+        feed(&b, "discard me");
+        clear(&b);
+        fails += ok("clear empties it", is_empty(&b));
+    }
+
+    return fails;
+}

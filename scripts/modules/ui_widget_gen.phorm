@@ -1,0 +1,2415 @@
+// ui_widget_gen -- generates the widget enum, its dispatch, and the tree layer
+// that executes what handlers return.
+//
+// =============================================================================
+// EDITING THIS FILE: NEVER PUT A BACKTICK INSIDE A GENERATED TEMPLATE, INCLUDING
+// IN A COMMENT.
+//
+// Most of this file is Phorm source held in backtick strings -- whole functions,
+// and the WidgetTree struct. A backtick anywhere inside one ENDS it. The habit of
+// quoting an identifier as `like_this` in a comment is therefore a syntax error
+// whenever the comment sits inside a template, and it is one you cannot see:
+//
+//   - the parse error lands on a LINE FAR FROM THE EDIT, usually a comment,
+//   - with a message about a token split in half (`Expected ';', got '_padding'`),
+//   - attributed to THIS MODULE rather than to whatever you were changing.
+//
+// The rule that actually works is not "check whether this spot is inside a template" -- the templates run for
+// dozens of lines and the answer is not local -- it is: BELOW THE FIRST
+// `push(keep, ...)`, WRITE COMMENTS WITH NO BACKTICKS AT ALL. Write get_padding,
+// not the quoted form.
+//
+// (The header comments above this point are outside every template and use the
+// quoted form freely; that is why the rule is scoped to the generator body rather
+// than stated as an absolute for the file.)
+// =============================================================================
+//
+// Used from the unit that owns the widget tree (an application, or a selftest -- the generated tree is
+// APPLICATION-owned, so that a kit cannot freeze the widget set):
+//
+//     #module_dir "mywidgets";
+//     using enum Widget = #graft ui_widget_enum("path/to/mywidgets");
+//     #graft ui_widget_dispatch("path/to/mywidgets");
+//
+// `#module_dir` is what puts those modules in the compile DAG; this generator
+// only names modules that are already imported. It cannot import anything
+// itself -- dependency discovery is a pre-parse textual scan, so a
+// macro-emitted import is invisible to it by construction.
+//
+// ============================================================================
+// THE CONTRACT
+// ============================================================================
+//
+// REQUIRED of every widget module:
+//
+//     State                                          the widget's data
+//     paint(UiCore*, State*, ui.Rect, bool) -> void     paint SELF only
+//
+// PAIRED -- both or neither. A container has children AND arranges them; a leaf
+// has neither. Half of the pair is always a mistake, and pairing them is what
+// lets a leaf declare nothing while a misspelled `children` is still caught
+// rather than silently meaning "no children":
+//
+//     children(State*) -> int[]                              child node indices
+//     arrange(UiCore*, State*, ui.Rect, ChildInfo[]) -> ui.Rect[]  where they all go
+//
+//     adopt(State*, int, int) -> void        a widget that can gain a child
+//     remove_child(State*, int) -> void      must be able to lose one
+//
+// OPTIONAL -- absent means the generator supplies the default:
+//
+//     measure(UiCore*, State*, ui.Rect) -> Extent    default: (0, 0), no opinion
+//     content_width(UiCore*, State*) -> i32              default: 0, takes what it is given
+//     width_from_children(UiCore*, State*, ChildInfo[]) -> i32
+//                                  a container's width from its children's
+//     label(State*) -> string                           default: ""
+//     drop(State*, ui.Rect, int, int, int) -> WidgetCmd    default Ignore
+//     key(State*, KeyEvent) -> WidgetCmd                default Ignore
+//     child_removed(State*, int) -> WidgetCmd           default Ignore
+//     using ChildType = <mod>.State          absent = I adopt anything
+//
+// MEASURE, THEN ARRANGE, THEN RENDER -- the order every retained-mode layout
+// engine uses, and for the same reason. A container that sizes children to their
+// content has to know their sizes first, and it cannot ask them: it is imported
+// BY the unit that generates the enum, so it can neither name `Widget` nor
+// resolve a child index. The walker measures each child, collects the results
+// into `ChildInfo[]`, and hands the whole set to `arrange`.
+//
+// A MEASURE IS THE CONTENT BOX. The walker adds the node's own padding and
+// margin before `arrange` sees the number, because those live on the TREE,
+// parallel to `nodes`, and are not on a widget's State to read. A widget that
+// tried to account for its own box could not, and one that guessed would be
+// wrong the moment a pack changed the padding.
+//
+// `stack`'s `STACK_CONTENT` basis reads `ChildInfo.w`/`.h`, and `status` and
+// `input` answer.
+//
+// `arrange` returns EVERY child's rect at once rather than answering per child,
+// because real layout is all-at-once: flex resolution clamps one child by taking
+// space from another. A per-child form would make a container resolve the whole
+// layout during paint and cache it, which puts the answer in one place and the
+// question in another.
+//
+// CONDITIONAL:
+//
+//     State() -> State    required IFF some widget names this one as its
+//                         ChildType, because the tree layer must be able to
+//                         construct one to wrap with
+//
+// Every widget names its state `State`, so a container -- which must import the
+// module its ChildType names -- has two `State`s in scope. It refers to its own
+// as `.State`: a leading dot is the module-qualified form with the module part
+// left implicit, meaning "the one declared HERE".
+//
+// A widget never calls back into the framework and never mutates the tree: it
+// declares its children, says where they go, and RETURNS a command. That is
+// what keeps a widget an ordinary separately-compiled module -- creating a node
+// would mean naming `Widget::pane`, and widget modules sit BELOW the unit that
+// generates that enum.
+import macro;
+import string;
+// The widget set: the modules `#module_dir` imported, sorted. Variant order is the tag
+// numbering, sorted for deterministic output, NOT for correctness: nothing persists a tag
+// (a saved layout stores NAMES), and a new widget renumbers the others regardless.
+import plugin_dir;
+import ui;
+import ui_core;
+// For BASE_STYLES. The dependency lands HERE rather than in `ui_core` on purpose:
+// a UiCore is types and a resolution rule, and putting the pack behind it would
+// put a JSON parser behind every consumer of one. The widget FOREST is the layer
+// that owns a complete paint context, so it is the layer that supplies defaults.
+// The parse itself is a `#run`, so nothing is parsed at runtime either way.
+import ui_pack;
+
+// ---------------------------------------------------------------------------
+// Scanning and contract checking
+// ---------------------------------------------------------------------------
+
+// "" if module `w` exports `fn` with signature text `sigText`, else the
+// diagnostic.
+//
+// `module_has_sig_text` rather than the `module_has_text<Sig>` FOLD, and the
+// distinction is the whole reason that intrinsic exists: a fold takes the
+// signature as a literal type argument, so it can only be written by hand. A
+// generator composes the signature as text -- `{w}.State*` is not known until
+// the directory is scanned. Same implementation underneath, same formatter for
+// both halves of the message.
+function sig_error(string sigText, string qualified) -> string {
+    return module_has_sig_text(sigText.data(), qualified.data());
+}
+
+// Presence test for an OPTIONAL member. Deliberately boolean: absence is a
+// legal shape, so there is no diagnostic to compose.
+function has_export(string w, string sigText, string fn) -> bool {
+    string q = `{w}.{fn}`;
+    return module_has_sig(sigText.data(), q.data()) == MODULE_HAS_OK;
+}
+
+// The signature texts, in one place so the checker and the emitter cannot drift.
+function sig_paint(string w) -> string { return `function_ptr(UiCore*, {w}.State*, ui.Rect, bool) -> void`; }
+function sig_children(string w) -> string { return `function_ptr({w}.State*) -> int[]`; }
+// `measure` and `arrange` take the UiCore because text metrics are a layout
+// input: a tab bar is one text row high and a title's width is a column count
+// times the cell width. Read-only there -- they decide geometry and emit
+// nothing, which is what keeps them callable before anything paints.
+function sig_arrange(string w) -> string { return `function_ptr(UiCore*, {w}.State*, ui.Rect, ChildInfo[]) -> ui.Rect[]`; }
+function sig_measure(string w) -> string { return `function_ptr(UiCore*, {w}.State*, ui.Rect) -> Extent`; }
+// INTRINSIC WIDTH, a separate question from measure's height-at-a-width: it does not depend on
+// the space offered, so answering it lays nothing out. A leaf answers from its content; a
+// container from its children's, which the walker finds first and hands over.
+function sig_content_width(string w) -> string { return `function_ptr(UiCore*, {w}.State*) -> i32`; }
+function sig_width_from_children(string w) -> string { return `function_ptr(UiCore*, {w}.State*, ChildInfo[]) -> i32`; }
+function sig_label(string w) -> string { return `function_ptr({w}.State*) -> string`; }
+function sig_set_name(string w) -> string { return `function_ptr({w}.State*, string) -> void`; }
+// Whether this widget is worth focusing AT THIS SIZE. Per widget because only
+// the widget knows: a log is interactive when it has more lines than rows, an
+// input always is, a container never is. It takes the rect for the same reason
+// -- "can this scroll" is a question about content against visible space.
+function sig_interactive(string w) -> string { return `function_ptr(UiCore*, {w}.State*, ui.Rect) -> bool`; }
+// Can this widget HOLD focus? Deliberately distinct from `interactive`, which
+// asks whether there is anything to do RIGHT NOW and drives the focus ring: a
+// log with nothing to scroll is not interactive but is still a legitimate place
+// for the cursor to sit. Deciding focus with the interactive test would make a
+// short log unfocusable and then focusable again the moment it filled up.
+//
+// It takes no rect because the answer cannot depend on size -- that dependence
+// is exactly what separates it from `interactive`.
+function sig_focusable(string w) -> string { return `function_ptr({w}.State*) -> bool`; }
+// Does this widget sit on a CARD -- a filled, rounded, outlined surface drawn
+// under it? Optional, defaulting to no, so the answer stays with the widget
+// that knows it: a pane is a card, and the stack that divides space between two
+// panes is not. A central function switching on widget kind to decide would be
+// exactly the kind-awareness the rest of this generator exists to remove, and
+// would put the appearance of a plugin widget outside the plugin.
+//
+// The card is emitted by the TREE, not by the widget, for the same reason the
+// focus ring is: it goes on the BORDER box, and a widget is handed its content
+// box and has no way to reach outside it. So the widget declares, and the tree
+// draws -- which also keeps every card identical without a shared helper each
+// widget has to remember to call.
+function sig_surface(string w) -> string { return `function_ptr({w}.State*) -> bool`; }
+// The children a TRAVERSAL should descend into, defaulting to all of them.
+//
+// Distinct from `children`, which is about CONTAINMENT: a hidden tab is still a
+// child -- dropping a pane into one would build the same cycle as dropping it
+// into a visible one, so `is_descendant` has to see it -- but focus must never
+// enter it, because keystrokes disappearing into an invisible input is the same
+// class of bug as invisible focus and worse.
+//
+// Tabs is the only widget here where the two differ. Deriving it from paint
+// output instead would tie the answer to having painted, and the question "where
+// can focus go" is answerable before the first frame.
+function sig_visible_children(string w) -> string { return `function_ptr({w}.State*) -> int[]`; }
+// The keymap contexts this widget is in scope for. A widget names its own,
+// rather than a central function switching on kind to decide what to call it.
+function sig_contexts(string w) -> string { return `function_ptr({w}.State*) -> string[]`; }
+
+// --- pointer -----------------------------------------------------------
+//
+// Pointer behaviour is something a widget DECLARES, so the driver can stay
+// kind-agnostic.
+//
+// A press the widget acts on itself -- selecting a tab, say.
+function sig_mouse_press(string w) -> string { return `function_ptr({w}.State*, ui.Rect, i32, i32) -> WidgetCmd`; }
+// The pointer's moves after a press the widget acted on, until the release: a text selection.
+function sig_mouse_drag(string w) -> string { return `function_ptr({w}.State*, ui.Rect, i32, i32) -> WidgetCmd`; }
+// Text the app took from the clipboard, for the focused widget to insert.
+function sig_paste(string w) -> string { return `function_ptr({w}.State*, string) -> WidgetCmd`; }
+// The widget's selected text for the clipboard, removed when cutting; '' when none.
+function sig_copy(string w) -> string { return `function_ptr({w}.State*, bool) -> string`; }
+// The CHILD NODE a press at this point would drag out, or -1. That is all the
+// driver needs: once it knows which node is moving, the drop is the ordinary
+// bubble, so dragging costs no new command vocabulary.
+function sig_drag_handle(string w) -> string { return `function_ptr({w}.State*, ui.Rect, i32, i32) -> int`; }
+// A resize handle between two children, or -1. Distinct from a drag because
+// nothing MOVES: the container adjusts its own layout.
+function sig_splitter_at(string w) -> string { return `function_ptr({w}.State*, ui.Rect, i32, i32) -> int`; }
+function sig_splitter_to(string w) -> string { return `function_ptr({w}.State*, ui.Rect, int, i32, i32) -> void`; }
+function sig_wheel(string w) -> string { return `function_ptr({w}.State*, int) -> WidgetCmd`; }
+// Same shape as `wheel`, counting COLUMNS rather than lines. A separate name
+// rather than an axis argument on `wheel`, so a widget that scrolls only one way
+// says which by which function it exports -- and the generator's `has_export`
+// check is then the whole contract, with no arm to write for the axis it ignores.
+function sig_wheel_x(string w) -> string { return `function_ptr({w}.State*, int) -> WidgetCmd`; }
+// A container that has an ORIENTATION can be told which way round to lay a
+// freshly made one out. Only needed by a widget that answers SplitChild.
+function sig_set_axis(string w) -> string { return `function_ptr({w}.State*, u8) -> void`; }
+function sig_drop(string w) -> string { return `function_ptr({w}.State*, ui.Rect, int, int, int) -> WidgetCmd`; }
+function sig_key(string w) -> string { return `function_ptr({w}.State*, KeyEvent) -> WidgetCmd`; }
+function sig_child_removed(string w) -> string { return `function_ptr({w}.State*, int) -> WidgetCmd`; }
+function sig_adopt(string w) -> string { return `function_ptr({w}.State*, int, int) -> void`; }
+function sig_remove_child(string w) -> string { return `function_ptr({w}.State*, int) -> void`; }
+function sig_default_ctor(string w) -> string { return `function_ptr() -> {w}.State`; }
+
+// Check one module against the contract, returning "" or a diagnostic.
+//
+// Runs BEFORE anything is generated, so a malformed widget is reported by NAME
+// with the signature it needs -- rather than surfacing as a type error inside
+// generated source, on a line the author never wrote, PLUS a cascade from every
+// dispatch arm that mentions it. Checking first is what turns a page of derived
+// errors into one sentence.
+function contract_error(string w) -> string {
+    string e = sig_error(sig_paint(w), `{w}.paint`);
+    if (e.len() > 0) { return e; }
+
+    // `children` and `arrange` are a PAIR: a container has both, a leaf has
+    // neither. Requiring both of every widget would make every leaf write two
+    // no-op functions; making them independently optional would let a misspelled
+    // `children` mean "no children" in silence. Paired, a leaf declares nothing
+    // and a typo is still caught.
+    bool kids = has_export(w, sig_children(w), "children");
+    bool arr = has_export(w, sig_arrange(w), "arrange");
+    if (kids && !arr) { return sig_error(sig_arrange(w), `{w}.arrange`); }
+    if (arr && !kids) { return sig_error(sig_children(w), `{w}.children`); }
+
+    // `adopt` and `remove_child` are a PAIR for the same reason, and a sharper
+    // one: a container that can gain a child but not lose one silently breaks
+    // the RemoveSelf cascade -- the tree keeps a dead child and the failure
+    // appears much later as a stale index, nowhere near the widget that caused
+    // it.
+    bool a = has_export(w, sig_adopt(w), "adopt");
+    bool r = has_export(w, sig_remove_child(w), "remove_child");
+    if (a && !r) { return sig_error(sig_remove_child(w), `{w}.remove_child`); }
+    if (r && !a) { return sig_error(sig_adopt(w), `{w}.adopt`); }
+
+    // A widget that can gain children must be able to say where they go.
+    if (a && !kids) { return sig_error(sig_children(w), `{w}.children`); }
+    return "";
+}
+
+// The module whose State is `w`'s declared ChildType, or "" if it declares none.
+//
+// A struct-SCOPED alias (`using ChildType = pane.State;` inside `State`), not a
+// module-level one: a module-level `using` is not visible across a module
+// boundary at all.
+function child_module(string w) -> string {
+    string q = `{w}.State`;
+    return module_alias_module(q.data(), "ChildType");
+}
+
+// ---------------------------------------------------------------------------
+// The enum
+// ---------------------------------------------------------------------------
+
+// Build `enum Widget { log(log.State), status(status.State), ... }`.
+//
+// Each variant carries State BY VALUE, so every node is as large as the
+// largest State -- measured 113 bytes. The contract already takes State*;
+// dispatch passes &n.<kind>.
+//
+// PER-KIND ARENAS with handle payloads are the shape usually reached for here,
+// and the measurement says NOT YET: the three kinds that set the maximum are
+// pane/pstack/stack at 112, all really one `stack.State`, and moving a 112-byte
+// state to an arena LOSES 8 bytes a node rather than saving. Break-even is 104.
+// The first move is to shrink `stack.State` (five parallel int[] -> one int[] of
+// a per-child struct), which shrinks every node with no architectural change.
+// If arenas are ever built, two traps: stable_array has NO erase, so
+// tombstones+freelist are mandatory; and the delete path must destroy the state,
+// which a by-value enum does for free.
+//
+// Consumed by `using enum Widget = #graft ui_widget_enum(dir);` -- the `using
+// enum` form is what registers the name at PARSE time, so the rest of the unit
+// can say `Widget` before this handler has run.
+export function ui_widget_enum(string dir) -> Syntax {
+    string[] mods = plugin_modules(dir);
+    if (mods.len() == 0) {
+        string m = `ui_widget_enum: no widget modules in '{dir}'`;
+        return compile_error(m.data());
+    }
+    for mods : w {
+        string err = contract_error(w);
+        if (err.len() > 0) {
+            string m = `widget '{w}' does not satisfy the widget contract: {err}`;
+            return compile_error(m.data());
+        }
+    }
+    string variants = "";
+    for 0..len(mods) : i {
+        if (i > 0) { variants = variants + string(", "); }
+        // The variant is named for the module and carries that module's State.
+        // Two widgets may both export a `State`; qualification keeps them
+        // distinct.
+        variants = variants + `{mods[i]}({mods[i]}.State)`;
+    }
+    string src = `enum WidgetInner {{ {variants} }}`;
+    return parse_stmt(src.data());
+}
+
+// The tree struct. Consumed as `using struct WidgetTree = #graft ui_widget_tree();`
+// -- the `using struct` form registers the name at PARSE time, so the unit's own
+// hand-written signatures can take a `WidgetTree*` before this has run. Same
+// reason the enum uses `using enum`.
+//
+// `parent` is an INDEX array, not `Widget*`: `nodes` is an Array, so the first
+// push past capacity reallocates and every stored pointer dangles. An index also
+// survives a serialized layout and keeps framework bookkeeping out of each
+// plugin's State. (A per-kind arena handle would be a different thing entirely --
+// payload storage, not the tree spine -- and should be an INDEX for this same
+// serialization reason. A deque- or stable_array-backed *nodes* store would make Widget* spine links
+// safer, but the tree is index-addressed through the parallel `rects` array
+// anyway.)
+export function ui_widget_tree() -> Syntax {
+    // The box model is PER NODE and parallel to `nodes`, like `parent` and
+    // `rects`, rather than a field on each widget's State: margin and padding
+    // are the framework's arrangement of a widget, not the widget's own
+    // business, and a plugin author should not have to carry two fields it
+    // never reads.
+    //
+    // BORDER-BOX: a node occupies exactly the rect it was given, and padding
+    // eats into its content rather than growing the node. Margin comes off the
+    // rect the parent gave it, chrome is drawn inside what remains, and padding
+    // comes off again -- so a focus ring lands BETWEEN the two, which is the
+    // whole point: padding is what keeps text off it. Chrome therefore does not
+    // participate in layout, and gaining focus cannot move a character.
+    string src = `struct WidgetTree {{
+    Widget[] nodes;
+    int[] parent;
+    ui.Rect[]rects;
+    // The box model's spacing, as STYLE NAMES rather than resolved pixels -- see
+    // get_padding for why. Empty means none, which is every node's default.
+    string[] marginStyle;
+    string[] paddingStyle;
+    // Does a pane DROP get offered to this node? Per node and parallel, for the
+    // same reason as the box model: it is the framework's arrangement of a
+    // widget, not the widget's business, and no widget can answer it about
+    // itself.
+    //
+    // THE PANE WORKSPACE IS THE REGION ABOVE THE TAB BARS. What sits under one
+    // is a tab's PAGE -- an application's own layout -- and a container there
+    // answers a drop exactly like a workspace container does, because it is the
+    // same widget type doing an unrelated job. An edge drop inside a tab's
+    // content must therefore not be answered by the app's layout: it has to
+    // bubble to the workspace, or the dragged page would land as a bare sibling
+    // of whatever is in there, with no bar, no title and nothing to grab it by.
+    //
+    // The tree layer cannot tell the two apart -- telling them apart means
+    // naming a kind, which is the one thing it must never do. The application
+    // built the layout and is the only party that knows which of its containers
+    // are workspace and which are content, so it says so.
+    //
+    // Defaults to TRUE, which keeps a plain Stack usable as a workspace on its
+    // own; an app that nests a layout inside a tab marks that subtree false.
+    bool[] acceptsDrop;
+    // A page its tab bar offers to close (an x on its title). Per NODE, so it moves with
+    // the page between bars; the bar learns it through ChildInfo, as it learns the label.
+    bool[] closable;
+    UiCore core;
+    int root;
+    int focus;
+    // The node a modal overlay is showing, or -1. It TRAPS focus and input:
+    // without that, Tab walks the cycle underneath and leaves the overlay
+    // painted on top while keystrokes go somewhere the user cannot see.
+    // Nodes drawn above the tree, in z-order: later entries are on top. A
+    // trapping one captures input and confines focus; a modeless one only
+    // floats. See ui_core.Overlay.
+    Overlay[] overlays;
+    // Focus to restore when the last TRAPPING overlay closes. Without it, a
+    // dialog leaves focus on itself after dismissal and the next keystroke goes
+    // to a node that is no longer on screen.
+    int focusBeforeTrap;
+
+    // Drag state. A drag in flight OWNS the pointer wherever it goes: routing a
+    // release by hit test would deliver it to whatever is under the cursor,
+    // which is the DROP TARGET -- exactly the node that must not treat it as an
+    // ordinary click.
+    //
+    // dragNode is the node being moved and dragFrom the widget it was grabbed
+    // out of. dragging distinguishes "a press that might become a drag" from
+    // one that has travelled far enough to be one, so a click and a drag start
+    // identically and diverge on movement.
+    //
+    // No backticks in this comment: it is inside a backtick string literal, and
+    // they do not nest -- one here truncates the emitted struct.
+    int dragNode;
+    int dragFrom;
+    bool dragging;
+    i32 dragX;
+    i32 dragY;
+
+    // WHICH ROOT THE POINTER IS OVER, or -1 for none. A tree can be shown in
+    // several OS windows, and dragX/dragY are that window's client
+    // coordinates -- meaningless in any other. So the preview is drawn for this
+    // root only; without it a drag would advertise a drop target in every window
+    // at once, at coordinates belonging to one of them.
+    //
+    // With one window this is always that window's root.
+    int dragRoot;
+
+    // A splitter drag resizes rather than moves, so it is separate state: the
+    // container adjusts its own layout and no node changes parent.
+    int dragSplitNode;
+    int dragSplitIndex;
+
+    // A widget that acted on a press and takes the pointer's moves until the release:
+    // a text selection being dragged out. -1 when none.
+    int captureNode;
+
+    // The node the last left press landed on, until the app takes it; -1 for none. A
+    // widget that keeps the press from moving focus (a doc, so a conversation's prompt
+    // keeps the keyboard) still tells the app where the user is working.
+    int pressNode;
+
+    // Where Ctrl+V gets its text, set by the app; null pastes nothing.
+    ui.PasteSource pasteFrom;
+    // Where Ctrl+C and Ctrl+X put a widget's selection, set by the app; null copies nothing.
+    ui.CopySink copyTo;
+
+    // THE PART OF A WHEEL EVENT TOO SMALL TO BE A LINE, in lines, per axis. A precision
+    // touchpad sends a two-finger swipe as many fractions of a notch; truncating each
+    // to whole lines dropped every one, so a swipe never scrolled.
+    f32 wheelCarry;
+    f32 wheelCarryX;
+}}`;
+    return parse_stmt(src.data());
+}
+
+// ---------------------------------------------------------------------------
+// The dispatch and the tree layer
+// ---------------------------------------------------------------------------
+
+// Emitted from a statement-position `#graft`, NOT a decorator, and that is
+// load-bearing: type-position grafts are spliced at their SOURCE position, so
+// the `using enum` above finalizes `Widget` in pass 2 right where it is written
+// -- but pass 1.5 pre-expands imported-handler DECORATORS before pass 2 runs any
+// graft, so a decorator here would be checked while `Widget` was still a
+// variant-less placeholder.
+export function ui_widget_dispatch(string dir) -> Syntax {
+    string[] mods = plugin_modules(dir);
+    // Re-checked here, not just in the enum handler, and it must EMIT NOTHING
+    // on failure. `compile_error` does not halt the compile -- diagnostics
+    // accumulate -- so this handler still runs. If it went ahead and emitted
+    // arms naming a widget that failed the contract, the one good message would
+    // arrive buried under a type error from every arm that mentions it.
+    for mods : w {
+        string err = contract_error(w);
+        if (err.len() > 0) {
+            string m = `widget '{w}' does not satisfy the widget contract: {err}`;
+            return compile_error(m.data());
+        }
+    }
+
+    // Resolve each widget's ChildType to a TAG in this enum. Done before any
+    // emission so a ChildType naming a non-widget is one clear error rather
+    // than an undefined name in generated code.
+    int[] childTag;
+    for 0..len(mods) : i {
+        string cm = child_module(mods[i]);
+        if (cm.len() == 0) { childTag.push(-1); continue; }
+        int found = -1;
+        for 0..len(mods) : j { if (mods[j] == cm) { found = int(j); } }
+        if (found < 0) {
+            string m = `widget '{mods[i]}' declares ChildType from module '{cm}', which is not a widget in '{dir}'`;
+            return compile_error(m.data());
+        }
+        // The tree layer constructs one of these to wrap with, so it needs a
+        // no-argument constructor. Checked HERE, where the requirement arises,
+        // so the message can say which widget imposed it -- a widget is not
+        // required to be default-constructible in general.
+        if (!has_export(cm, sig_default_ctor(cm), "State")) {
+            string m = `widget '{cm}' is named as '{mods[i]}'.ChildType, so it needs a no-argument constructor {cm}() -> {cm}.State`;
+            return compile_error(m.data());
+        }
+        childTag.push(found);
+    }
+
+    string paintArms = "";
+    string kidsArms  = "";
+    string rectArms  = "";
+    string measArms  = "";
+    string widthArms = "";
+    string widthKidsArms = "";
+    string widthByKidsArms = "";
+    string labelArms = "";
+    string setNameArms = "";
+    string interArms = "";
+    string ctxArms   = "";
+    string focusArms = "";
+    string surfArms  = "";
+    string visArms   = "";
+    string pressArms = "";
+    string moveArms  = "";
+    string pasteArms = "";
+    string copyArms  = "";
+    string dragArms  = "";
+    string splitAtArms = "";
+    string splitToArms = "";
+    string wheelArms = "";
+    string wheelXArms = "";
+    string axisArms  = "";
+    string nameArms  = "";
+    string dropArms  = "";
+    string keyArms   = "";
+    string remArms   = "";
+    string adoptArms = "";
+    string unkidArms = "";
+    string ctypeArms = "";
+    string makeArms  = "";
+
+    // `keep` owns the text; `srcs` (built at the end) is the char*[] the list
+    // splice takes. They must be separate: __syn_str_list_lit wants char**, and
+    // pointing at a temporary would dangle before the splice reads it.
+    //
+    // ONE STATEMENT PER ELEMENT -- `#@` parses each element separately, so the
+    // per-widget accessors below are pushed individually. Concatenating them
+    // into one string silently yields only the FIRST declaration.
+    string[] keep;
+
+    for 0..len(mods) : i {
+        string w = mods[i];
+        paintArms = paintArms + `        case Widget::{w}: {{ {w}.paint(c, &n.{w}, r, focused); }}
+`;
+        if (has_export(w, sig_children(w), "children")) {
+            kidsArms = kidsArms + `        case Widget::{w}: {{ out = {w}.children(&n.{w}); }}
+`;
+            rectArms = rectArms + `        case Widget::{w}: {{ out = {w}.arrange(c, &n.{w}, r, kids); }}
+`;
+        }
+        if (has_export(w, sig_measure(w), "measure")) {
+            measArms = measArms + `        case Widget::{w}: {{ out = {w}.measure(c, &n.{w}, r); }}
+`;
+        }
+        if (has_export(w, sig_content_width(w), "content_width")) {
+            widthArms = widthArms + `        case Widget::{w}: {{ out = {w}.content_width(c, &n.{w}); }}
+`;
+        }
+        if (has_export(w, sig_width_from_children(w), "width_from_children")) {
+            widthKidsArms = widthKidsArms + `        case Widget::{w}: {{ out = {w}.width_from_children(c, &n.{w}, kids); }}
+`;
+            widthByKidsArms = widthByKidsArms + `        case Widget::{w}: {{ return true; }}
+`;
+        }
+        if (has_export(w, sig_set_name(w), "set_name")) {
+            setNameArms = setNameArms + `        case Widget::{w}: {{ {w}.set_name(&n.{w}, name); }}
+`;
+        }
+        if (has_export(w, sig_label(w), "label")) {
+            labelArms = labelArms + `        case Widget::{w}: {{ out = {w}.label(&n.{w}); }}
+`;
+        }
+        if (has_export(w, sig_interactive(w), "interactive")) {
+            interArms = interArms + `        case Widget::{w}: {{ out = {w}.interactive(c, &n.{w}, r); }}
+`;
+        }
+        if (has_export(w, sig_visible_children(w), "visible_children")) {
+            visArms = visArms + `        case Widget::{w}: {{ return {w}.visible_children(&n.{w}); }}
+`;
+        }
+        if (has_export(w, sig_focusable(w), "focusable")) {
+            focusArms = focusArms + `        case Widget::{w}: {{ out = {w}.focusable(&n.{w}); }}
+`;
+        }
+        if (has_export(w, sig_surface(w), "surface")) {
+            surfArms = surfArms + `        case Widget::{w}: {{ out = {w}.surface(&n.{w}); }}
+`;
+        }
+        if (has_export(w, sig_contexts(w), "contexts")) {
+            ctxArms = ctxArms + `        case Widget::{w}: {{ out = {w}.contexts(&n.{w}); }}
+`;
+        }
+        if (has_export(w, sig_mouse_press(w), "mouse_press")) {
+            pressArms = pressArms + `        case Widget::{w}: {{ out = {w}.mouse_press(&n.{w}, r, x, y); }}
+`;
+        }
+        if (has_export(w, sig_mouse_drag(w), "mouse_drag")) {
+            moveArms = moveArms + `        case Widget::{w}: {{ out = {w}.mouse_drag(&n.{w}, r, x, y); }}
+`;
+        }
+        if (has_export(w, sig_paste(w), "paste")) {
+            pasteArms = pasteArms + `        case Widget::{w}: {{ out = {w}.paste(&n.{w}, text); }}
+`;
+        }
+        if (has_export(w, sig_copy(w), "copy")) {
+            copyArms = copyArms + `        case Widget::{w}: {{ out = {w}.copy(&n.{w}, cut); }}
+`;
+        }
+        if (has_export(w, sig_drag_handle(w), "drag_handle")) {
+            dragArms = dragArms + `        case Widget::{w}: {{ out = {w}.drag_handle(&n.{w}, r, x, y); }}
+`;
+        }
+        if (has_export(w, sig_splitter_at(w), "splitter_at")) {
+            splitAtArms = splitAtArms + `        case Widget::{w}: {{ out = {w}.splitter_at(&n.{w}, r, x, y); }}
+`;
+        }
+        if (has_export(w, sig_splitter_to(w), "splitter_drag_to")) {
+            splitToArms = splitToArms + `        case Widget::{w}: {{ {w}.splitter_drag_to(&n.{w}, r, which, x, y); }}
+`;
+        }
+        if (has_export(w, sig_wheel(w), "wheel")) {
+            wheelArms = wheelArms + `        case Widget::{w}: {{ out = {w}.wheel(&n.{w}, lines); }}
+`;
+        }
+        // OPTIONAL, exactly like `wheel`: most widgets have nothing to scroll
+        // sideways and say so by not exporting it, which is what keeps a horizontal
+        // slide over them a no-op rather than a stub each one has to write.
+        if (has_export(w, sig_wheel_x(w), "wheel_x")) {
+            wheelXArms = wheelXArms + `        case Widget::{w}: {{ out = {w}.wheel_x(&n.{w}, cols); }}
+`;
+        }
+        if (has_export(w, sig_set_axis(w), "set_axis")) {
+            axisArms = axisArms + `        case Widget::{w}: {{ {w}.set_axis(&n.{w}, axis); }}
+`;
+        }
+        nameArms = nameArms + `        case Widget::{w}: {{ out = "{w}"; }}
+`;
+        ctypeArms = ctypeArms + `        case Widget::{w}: {{ out = {childTag[i]}; }}
+`;
+        // Only reachable for a widget some other widget names as its ChildType;
+        // the rest get an arm that never runs rather than a hole in the switch,
+        // because a `default:` here would hide a genuinely missing case.
+        if (childTag[i] >= 0 || has_export(w, sig_default_ctor(w), "State")) {
+            makeArms = makeArms + `        case {i}: {{ out = Widget::{w}({w}.State()); }}
+`;
+        }
+
+        // --- optional members: call the widget, or supply the default
+        if (has_export(w, sig_drop(w), "drop")) {
+            dropArms = dropArms + `        case Widget::{w}: {{ out = {w}.drop(&n.{w}, r, dragged, x, y); }}
+`;
+        }
+        if (has_export(w, sig_key(w), "key")) {
+            keyArms = keyArms + `        case Widget::{w}: {{ out = {w}.key(&n.{w}, k); }}
+`;
+        }
+        if (has_export(w, sig_child_removed(w), "child_removed")) {
+            remArms = remArms + `        case Widget::{w}: {{ out = {w}.child_removed(&n.{w}, child); }}
+`;
+        }
+        if (has_export(w, sig_adopt(w), "adopt")) {
+            adoptArms = adoptArms + `        case Widget::{w}: {{ {w}.adopt(&n.{w}, child, pos); }}
+`;
+            unkidArms = unkidArms + `        case Widget::{w}: {{ {w}.remove_child(&n.{w}, child); }}
+`;
+        }
+
+        // `as_<mod>(nodes, idx)` -- the accessor an out-of-tree caller needs to
+        // reach a widget's own API (`log.scroll(as_log(&nodes, i))`). Returns
+        // null when the node is a different widget, so a caller that asks the
+        // wrong question gets null rather than a reinterpreted payload.
+        push(keep, `function as_{w}(Widget[]* nodes, int idx) -> {w}.State* {{
+    if (idx < 0 || idx >= int(len(*nodes))) {{ return null; }}
+    if ((*nodes)[idx].tag != Widget::{w}) {{ return null; }}
+    return &(*nodes)[idx].{w};
+}}`);
+
+        // add_<mod>(t, state) -- put a built state into the tree and answer its
+        // node index. The OTHER half of as_<mod>, and emitted for the same
+        // reason: it is a wrapper whose body is dictated entirely by the
+        // generator's own naming, which every application would otherwise
+        // hand-write per widget it uses.
+        //
+        // IT TAKES A BUILT STATE rather than forwarding constructor arguments,
+        // which is what lets ONE emitted shape serve every widget: their
+        // constructors take nothing, a capacity, a prompt or an axis, and no
+        // uniform signature covers that. The caller writes the state the widget
+        // module's own way and this does the part that is mechanical.
+        push(keep, `function add_{w}(WidgetTree* t, {w}.State s) -> int {{
+    return tree_add(t, Widget::{w}(s));
+}}`);
+    }
+
+    // --- required dispatch -------------------------------------------------
+
+    push(keep, `function widget_paint_self(UiCore* c, Widget* n, ui.Rect r, bool focused) -> void {{
+    switch (n.tag) {{
+{paintArms}    }}
+}}`);
+
+    // A leaf declares neither `children` nor `arrange`, so both default to
+    // "none" via an arm that is simply absent. `default: {{ }}` rather than an
+    // exhaustive switch, because the absence is legitimate here -- unlike
+    // `widget_paint_self`, where a missing arm would be a generator bug.
+    push(keep, `function widget_children(Widget* n) -> int[] {{
+    int[] out;
+    switch (n.tag) {{
+{kidsArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_arrange(UiCore* c, Widget* n, ui.Rect r, ChildInfo[] kids) -> ui.Rect[] {{
+    ui.Rect[]out;
+    switch (n.tag) {{
+{rectArms}        default: {{ }}
+    }}
+    // A container that returned fewer rects than it has children gets empty
+    // ones rather than an out-of-range read: an unplaced child is off-screen,
+    // which is exactly what an empty rect means everywhere else here.
+    while (len(out) < len(kids)) {{ push(out, ui.Rect(0, 0, 0, 0)); }}
+    return out;
+}}`);
+
+    // Default: NO INTRINSIC SIZE, spelled (0, 0).
+    //
+    // Not the rect it was offered: "content to fill what it is given" is the right
+    // default for ARRANGE and the wrong one for MEASURE. The question here is "how big do you
+    // WANT to be", and "as big as the space you offered me" is not an answer a
+    // container can size against -- a content-sized child would claim the whole
+    // parent and starve its siblings.
+    //
+    // Zero means "I have no opinion, size me some other way", which a caller can
+    // detect and fall back on. See `stack`'s CONTENT basis.
+    //
+    // ONLY THE HEIGHT IS READ: it is the height at the width offered. A width that
+    // does not depend on the space offered is content_width's question, below, and a
+    // widget that wraps to whatever it gets has none.
+    //
+    // A MEASURE IS THE CONTENT BOX, not the slot. The widget cannot account for
+    // its own padding even if it wanted to -- margin and padding live on the
+    // TREE, parallel to `nodes`, precisely so a plugin author does not carry
+    // them -- so the WALKER adds them back before the result reaches `arrange`.
+    push(keep, `function widget_measure(UiCore* c, Widget* n, ui.Rect r) -> Extent {{
+    Extent out = Extent(0, 0);
+    switch (n.tag) {{
+{measArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    // INTRINSIC WIDTH. Default 0: no width of its own, it takes what it is given.
+    push(keep, `function widget_content_width(UiCore* c, Widget* n) -> i32 {{
+    i32 out = 0;
+    switch (n.tag) {{
+{widthArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+    // A CONTAINER'S WIDTH COMES FROM ITS CHILDREN'S: it cannot reach them, so the walker
+    // finds theirs and hands them over, as it does for arrange.
+    push(keep, `function widget_width_from_children(Widget* n) -> bool {{
+    switch (n.tag) {{
+{widthByKidsArms}        default: {{ }}
+    }}
+    return false;
+}}`);
+    push(keep, `function widget_children_width(UiCore* c, Widget* n, ChildInfo[] kids) -> i32 {{
+    i32 out = 0;
+    switch (n.tag) {{
+{widthKidsArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_label(Widget* n) -> string {{
+    string out;
+    switch (n.tag) {{
+{labelArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    // What label() will answer. A widget with no name to set ignores it.
+    push(keep, `function widget_set_name(Widget* n, string name) -> void {{
+    switch (n.tag) {{
+{setNameArms}        default: {{ }}
+    }}
+}}`);
+
+    // Default FALSE: a widget that says nothing is not focusable, so containers
+    // and static content stay out of the focus cycle without declaring anything.
+    push(keep, `function widget_interactive(UiCore* c, Widget* n, ui.Rect r) -> bool {{
+    bool out = false;
+    switch (n.tag) {{
+{interArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    // Defaults to `children`: a widget that hides none of them says nothing.
+    push(keep, `function widget_visible_children(Widget* n) -> int[] {{
+    switch (n.tag) {{
+{visArms}        default: {{ }}
+    }}
+    return widget_children(n);
+}}`);
+
+    push(keep, `function widget_focusable(Widget* n) -> bool {{
+    bool out = false;
+    switch (n.tag) {{
+{focusArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_surface(Widget* n) -> bool {{
+    bool out = false;
+    switch (n.tag) {{
+{surfArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_mouse_press(Widget* n, ui.Rect r, i32 x, i32 y) -> WidgetCmd {{
+    WidgetCmd out = cmd_ignore();
+    switch (n.tag) {{
+{pressArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_mouse_drag(Widget* n, ui.Rect r, i32 x, i32 y) -> WidgetCmd {{
+    WidgetCmd out = cmd_ignore();
+    switch (n.tag) {{
+{moveArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_paste(Widget* n, string text) -> WidgetCmd {{
+    WidgetCmd out = cmd_ignore();
+    switch (n.tag) {{
+{pasteArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_copy(Widget* n, bool cut) -> string {{
+    string out;
+    switch (n.tag) {{
+{copyArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_drag_handle(Widget* n, ui.Rect r, i32 x, i32 y) -> int {{
+    int out = -1;
+    switch (n.tag) {{
+{dragArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_splitter_at(Widget* n, ui.Rect r, i32 x, i32 y) -> int {{
+    int out = -1;
+    switch (n.tag) {{
+{splitAtArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_splitter_drag_to(Widget* n, ui.Rect r, int which, i32 x, i32 y) -> void {{
+    switch (n.tag) {{
+{splitToArms}        default: {{ }}
+    }}
+}}`);
+
+    push(keep, `function widget_set_axis(Widget* n, u8 axis) -> void {{
+    switch (n.tag) {{
+{axisArms}        default: {{ }}
+    }}
+}}`);
+
+    push(keep, `function widget_wheel(Widget* n, int lines) -> WidgetCmd {{
+    WidgetCmd out = cmd_ignore();
+    switch (n.tag) {{
+{wheelArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_wheel_x(Widget* n, int cols) -> WidgetCmd {{
+    WidgetCmd out = cmd_ignore();
+    switch (n.tag) {{
+{wheelXArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_contexts(Widget* n) -> string[] {{
+    string[] out;
+    switch (n.tag) {{
+{ctxArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    // The keymap context stack: what bindings are in scope right now.
+    //
+    // COLLECTED ALONG THE PATH from focus to root, which is literally what a
+    // context stack is -- a binding on a container applies to everything inside
+    // it. Reading only the FOCUSED node's kind, through a switch naming every
+    // widget, would leave a container unable to carry a keymap at all.
+    //
+    // A modal comes FIRST, for the same reason `handle_key` gives everything to
+    // it: a dialog you can type past is not one. "global" comes last, so a
+    // binding with nowhere more specific to live still works.
+    // The context set for ONE node, LEAF-FIRST: the node's own contexts, then
+    // each ancestor's, then `global`.
+    //
+    // Leaf-first is not cosmetic. The list's ORDER is a precedence rule -- both
+    // keybinding lookup and style resolution break a tie by whichever qualifier
+    // appears EARLIEST -- so the most specific context has to come first, and
+    // tree_path_to_root already walks node -> root in that order.
+    //
+    // PARAMETERISED BY NODE, which is the generalisation the style model needs:
+    // keys care about the FOCUSED node, but a style needs the context of the node
+    // BEING PAINTED, and those are not the same node. Same walk either way, so
+    // active_contexts below is this function applied to the node input goes to.
+    push(keep, `function contexts_for(WidgetTree* t, int node, bool modal) -> string[] {{
+    string[] out;
+    int[] path = tree_path_to_root(t, node);
+    for 0..len(path) : i {{
+        string[] nc = widget_contexts(&t.nodes[size_t(path[i])]);
+        for 0..len(nc) : j {{ push(out, nc[j]); }}
+    }}
+    if (modal) {{ push(out, string("modal")); }}
+    out.push(string("global"));
+    return out;
+}}`);
+
+    push(keep, `function active_contexts(WidgetTree* t) -> string[] {{
+    int trap = trapping_overlay(t);
+    // Under a trapping overlay the stack is the OVERLAY's, not the tree's: it
+    // has all the input, so a keymap from a pane it is covering would be live
+    // for keys that can never reach that pane.
+    // Named start, not from: the latter is a keyword (the extern block).
+    int start = trap >= 0 ? trap : t.focus;
+    return contexts_for(t, start, trap >= 0);
+}}`);
+
+    push(keep, `function widget_kind(Widget* n) -> string {{
+    string out;
+    switch (n.tag) {{
+{nameArms}    }}
+    return out;
+}}`);
+
+    // --- optional dispatch: default first, widget arm overrides ------------
+    //
+    // `out` is initialised to the default and each arm ASSIGNS, so a widget
+    // that does not export the member simply has no arm. A `default:` label
+    // would serve the same purpose here but would also swallow a variant the
+    // generator forgot, which is the one bug this file must not have.
+
+    push(keep, `function widget_drop(Widget* n, ui.Rect r, int dragged, int x, int y) -> WidgetCmd {{
+    WidgetCmd out = cmd_ignore();
+    switch (n.tag) {{
+{dropArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_key(Widget* n, KeyEvent k) -> WidgetCmd {{
+    WidgetCmd out = cmd_ignore();
+    switch (n.tag) {{
+{keyArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_child_removed(Widget* n, int child) -> WidgetCmd {{
+    WidgetCmd out = cmd_ignore();
+    switch (n.tag) {{
+{remArms}        default: {{ }}
+    }}
+    return out;
+}}`);
+
+    push(keep, `function widget_adopt(Widget* n, int child, int pos) -> void {{
+    switch (n.tag) {{
+{adoptArms}        default: {{ }}
+    }}
+}}`);
+
+    push(keep, `function widget_remove_child(Widget* n, int child) -> void {{
+    switch (n.tag) {{
+{unkidArms}        default: {{ }}
+    }}
+}}`);
+
+    // -1 = adopts arbitrary children. Present = "my children are always this,
+    // so the tree layer can make me one" -- the single declaration that lets
+    // ONE AdoptChild command mean both a merge and a split.
+    push(keep, `function widget_child_type(Widget* n) -> int {{
+    int out = -1;
+    switch (n.tag) {{
+{ctypeArms}    }}
+    return out;
+}}`);
+
+    // Only ever called as `widget_make(widget_child_type(...))`, and every
+    // ChildType was resolved to a default-constructible widget at GENERATION
+    // time -- so the fallthrough is unreachable. It panics rather than
+    // returning a plausible node, because a wrong node here would be adopted
+    // into the tree and surface much later as a widget nobody created.
+    push(keep, `function widget_make(int tag) -> Widget {{
+    Widget out;
+    switch (tag) {{
+{makeArms}        default: {{ panic(string("widget_make: not a constructible widget tag ") + to_string(tag)); }}
+    }}
+    return out;
+}}`);
+
+    // --- the tree ----------------------------------------------------------
+    // The STRUCT itself comes from `ui_widget_tree` via a type-position graft,
+    // because a hand-written signature in this same unit (`function
+    // add_pane(WidgetTree* t, ...)`) is parsed long before any graft is
+    // evaluated. Only `using [struct|enum] X = #graft ...` forward-declares the
+    // name at PARSE time. The functions below are fine here: generated code is
+    // type-checked after splicing, so it can name anything the unit has.
+
+    push(keep, `function WidgetTree() -> WidgetTree {{
+    WidgetTree result;
+    // Not zero-init: UiCore carries a theme, chrome metrics and a cell size,
+    // and a zero cell size divides.
+    result.core = UiCore();
+    // THE DEFAULT STYLES, on every tree. UiCore leaves the table empty because it
+    // cannot reach the pack, and there is exactly one place a tree's core is built,
+    // so filling it here is what makes "a painted tree has styles" impossible to
+    // forget. A tree whose table were empty would resolve every name to the zero
+    // style, which is transparent black -- a silent wrong answer rather than an
+    // error, and precisely the footgun a per-app call would leave open.
+    // An app replaces it to ship a different pack.
+    // (No backticks in this comment: it is inside a backtick string.)
+    result.core.styles = BASE_STYLES;
+    result.root = -1;
+    result.focus = -1;
+    result.focusBeforeTrap = -1;
+    result.dragNode = -1;
+    result.dragFrom = -1;
+    result.dragging = false;
+    result.dragRoot = -1;
+    result.dragSplitNode = -1;
+    result.captureNode = -1;
+    result.pressNode = -1;
+    result.pasteFrom = null;
+    result.copyTo = null;
+    result.dragSplitIndex = -1;
+    return result;
+}}`);
+
+    // `parent` is an INDEX, not a `Widget*`: `nodes` is an Array, so the first
+    // push past capacity reallocates and every stored pointer dangles. An index
+    // also survives a serialized layout and keeps framework bookkeeping out of
+    // each plugin's State.
+    push(keep, `function tree_add(WidgetTree* t, Widget w) -> int {{
+    t.nodes.push(w);
+    t.parent.push(-1);
+    t.rects.push(ui.Rect(0, 0, 0, 0));
+    t.marginStyle.push(string(""));
+    t.paddingStyle.push(string(""));
+    t.acceptsDrop.push(true);
+    t.closable.push(false);
+    return int(t.nodes.len()) - 1;
+}}`);
+
+    push(keep, `function set_closable(WidgetTree* t, int node, bool on) -> void {{
+    if (node < 0 || node >= int(len(t.nodes))) {{ return; }}
+    while (len(t.closable) < len(t.nodes)) {{ push(t.closable, false); }}
+    t.closable[node] = on;
+}}`);
+
+    push(keep, `function is_closable(WidgetTree* t, int node) -> bool {{
+    return node >= 0 && node < int(len(t.closable)) && t.closable[node];
+}}`);
+
+    // Mark a subtree as CONTENT: it lays out and paints as before, and a pane
+    // drop passes through it to the workspace above.
+    //
+    // Recursive because content is a region, not a node -- marking only the
+    // outer container would leave every stack nested inside it still claiming
+    // drops, which is the same bug one level down. An app calls this once on
+    // each tab page it builds; nodes added later default to accepting, so a page
+    // built after the call needs its own.
+    push(keep, `function set_content_subtree(WidgetTree* t, int node, bool content) -> void {{
+    if (node < 0 || node >= int(len(t.nodes))) {{ return; }}
+    while (len(t.acceptsDrop) < len(t.nodes)) {{ push(t.acceptsDrop, true); }}
+    t.acceptsDrop[node] = !content;
+    int[] kids = widget_children(&t.nodes[node]);
+    for 0..len(kids) : i {{ set_content_subtree(t, kids[i], content); }}
+}}`);
+
+    // --- tree queries, answered from parent links ------------------------
+    //
+    // These name no widget kind: a query that scans every node for a hard-coded
+    // kind could not be written for an open widget set.
+
+    push(keep, `function tree_parent(WidgetTree* t, int node) -> int {{
+    if (node < 0 || node >= int(len(t.parent))) {{ return -1; }}
+    return t.parent[size_t(node)];
+}}`);
+
+    // Is `needle` inside `node`'s subtree? Walks UP from the needle rather than
+    // down from the node, so it visits the depth of the tree instead of its
+    // size, and needs no per-kind knowledge of how children are stored. A
+    // downward walk would have to enumerate every container type, and every tab
+    // of a Tabs rather than just the active one -- an easy case to miss, since
+    // painting descends only into the active child while containment is about
+    // the tree.
+    push(keep, `function tree_is_descendant(WidgetTree* t, int node, int needle) -> bool {{
+    int c = needle;
+    while (c >= 0) {{
+        if (c == node) {{ return true; }}
+        c = tree_parent(t, c);
+    }}
+    return false;
+}}`);
+
+    // The nearest ancestor of a given widget kind, or -1. The caller names the
+    // kind as a STRING, which is what keeps this generic over a widget set the
+    // kit does not know: `find_owning_tabs` is this with "tabs", and
+    // `find_parent_stack` is this with "stack".
+    push(keep, `function tree_ancestor_of_kind(WidgetTree* t, int node, string kind) -> int {{
+    int c = tree_parent(t, node);
+    while (c >= 0) {{
+        if (widget_kind(&t.nodes[c]) == kind) {{ return c; }}
+        c = tree_parent(t, c);
+    }}
+    return -1;
+}}`);
+
+    // The path from a node to the root, nearest first. The bubble walks this,
+    // and so does anything that has to collect something along it.
+    push(keep, `function tree_path_to_root(WidgetTree* t, int node) -> int[] {{
+    int[] out;
+    int c = node;
+    while (c >= 0) {{ push(out, c); c = tree_parent(t, c); }}
+    return out;
+}}`);
+
+    // A NODE'S BOX SPACING IS A STYLE NAME, RESOLVED HERE, not a value stored at
+    // setup, and resolving rather than storing Edges is what buys:
+    //
+    //   - A RELATIVE length works. A stored Edges is pixels frozen at whatever
+    //     the cell size was when the tree was built, so 0.5rem would stop
+    //     tracking the moment font.bigger ran -- which is the one thing this kit
+    //     changes at runtime, and the reason tabbar and control are in rem.
+    //   - CONTEXTS reach it. These resolve inside widget_paint's ancestry
+    //     bracket (ctx_push above, widget_arrange below), so pane@modal is a
+    //     thing a pack can write and it simply works.
+    //   - A pack swap takes effect without the app rebuilding the tree.
+    //
+    // AN EMPTY NAME MEANS NO SPACING and short-circuits. It is the default for
+    // every node, so the common case does no resolution at all -- and resolving
+    // "" would go through the root seed and answer zero anyway, more slowly.
+    push(keep, `function get_margin(WidgetTree* t, int idx) -> Edges {{
+    if (idx < 0 || idx >= int(len(t.marginStyle))) {{ return 0; }}
+    string nm = t.marginStyle[size_t(idx)];
+    if (len(nm) == 0) {{ return 0; }}
+    return style_of(&t.core, nm).margin;
+}}`);
+
+    push(keep, `function get_padding(WidgetTree* t, int idx) -> Edges {{
+    if (idx < 0 || idx >= int(len(t.paddingStyle))) {{ return 0; }}
+    string nm = t.paddingStyle[size_t(idx)];
+    if (len(nm) == 0) {{ return 0; }}
+    return style_of(&t.core, nm).padding;
+}}`);
+
+    push(keep, `function set_margin_style(WidgetTree* t, int idx, string name) -> void {{
+    if (idx < 0 || idx >= int(len(t.marginStyle))) {{ return; }}
+    t.marginStyle[size_t(idx)] = name;
+}}`);
+
+    push(keep, `function set_padding_style(WidgetTree* t, int idx, string name) -> void {{
+    if (idx < 0 || idx >= int(len(t.paddingStyle))) {{ return; }}
+    t.paddingStyle[size_t(idx)] = name;
+}}`);
+
+    // The two boxes a node's rect resolves to. Exported because a caller that
+    // wants to place something against a node -- a popup anchored to a pane, a
+    // hit test -- needs the same arithmetic the walker uses, and a second copy
+    // of it would be the one that drifts.
+    push(keep, `function border_box(WidgetTree* t, int idx, ui.Rect r) -> ui.Rect {{
+    return deflate(r, get_margin(t, idx));
+}}`);
+
+    push(keep, `function content_box(WidgetTree* t, int idx, ui.Rect r) -> ui.Rect {{
+    return deflate(border_box(t, idx, r), get_padding(t, idx));
+}}`);
+
+    push(keep, `function tree_attach(WidgetTree* t, int parent, int child, int pos) -> void {{
+    widget_adopt(&t.nodes[parent], child, pos);
+    t.parent[child] = parent;
+}}`);
+
+    // Wrap `node` in as many containers as `container` requires. The rule that
+    // makes a merge idempotent: descend only while the node is NOT ALREADY the
+    // required type, or dragging a Tab between Tabs buries it one level deeper
+    // every time it moves.
+    //
+    // Never holds a node pointer across `tree_add`, which pushes and can
+    // reallocate `nodes`.
+    push(keep, `function tree_fit(WidgetTree* t, int container, int node) -> int {{
+    int ct = widget_child_type(&t.nodes[container]);
+    if (ct < 0) {{ return node; }}
+    if (int(t.nodes[node].tag) == ct) {{ return node; }}
+    int wrapper = tree_add(t, widget_make(ct));
+    int inner = tree_fit(t, wrapper, node);
+    tree_attach(t, wrapper, inner, 0);
+    return wrapper;
+}}`);
+
+    // A container that lost a child may answer RemoveSelf, and its parent may
+    // answer the same -- so removal CASCADES.
+    //
+    // IT DOES NOT COLLAPSE ONE-CHILD CONTAINERS. It cannot: RemoveSelf
+    // means UNLINK ME, and unlinking a container that still holds one child
+    // takes the survivor down with it. Collapsing is a SPLICE -- replace me
+    // with my only child -- and no command in the vocabulary says that.
+    //
+    // Nothing is missing, because nothing wants it: `pstack.child_removed`
+    // answers Ignore at one child ON PURPOSE, keeping the container the way i3
+    // keeps a lone split. Measured over 8 split/merge cycles the leftover does
+    // NOT accumulate -- depth holds at 3 -- so it is
+    // one inert level that draws nothing, against per-removal accounting to
+    // remove it. The `uiw` uitest pins the behaviour so the next reader does not
+    // have to re-derive which of the two the code actually does.
+    //
+    // ROOT EXEMPTION: the root never removes itself, or the last child leaving
+    // takes the whole tree with it. i3 hit exactly this and exempts the
+    // workspace container explicitly.
+    push(keep, `function tree_cascade_removed(WidgetTree* t, int parent, int child) -> void {{
+    int p = parent;
+    int c = child;
+    while (p >= 0) {{
+        WidgetCmd cmd = widget_child_removed(&t.nodes[p], c);
+        if (cmd.tag != WidgetCmd::RemoveSelf) {{ return; }}
+        if (t.parent[p] < 0) {{ return; }}
+        int gp = t.parent[p];
+        widget_remove_child(&t.nodes[gp], p);
+        t.parent[p] = -1;
+        c = p;
+        p = gp;
+    }}
+}}`);
+
+    push(keep, `function tree_apply(WidgetTree* t, int n, WidgetCmd cmd) -> void {{
+    switch (cmd.tag) {{
+        case WidgetCmd::Ignore: {{ }}
+        case WidgetCmd::Consumed: {{ }}
+        case WidgetCmd::AdoptChild: {{
+            Adopt a = cmd.AdoptChild;
+            int oldParent = t.parent[a.node];
+            if (oldParent >= 0) {{
+                widget_remove_child(&t.nodes[oldParent], a.node);
+                t.parent[a.node] = -1;
+            }}
+            int fitted = tree_fit(t, n, a.node);
+            tree_attach(t, n, fitted, a.pos);
+            if (oldParent >= 0) {{ tree_cascade_removed(t, oldParent, a.node); }}
+        }}
+        case WidgetCmd::SplitChild: {{
+            Split s = cmd.SplitChild;
+            int[] kids = widget_children(&t.nodes[n]);
+            if (s.at < 0 || s.at >= int(len(kids))) {{ return; }}
+            int existing = kids[size_t(s.at)];
+            if (existing == s.node) {{ return; }}
+
+            int oldParent = t.parent[s.node];
+            if (oldParent >= 0) {{
+                widget_remove_child(&t.nodes[oldParent], s.node);
+                t.parent[s.node] = -1;
+            }}
+
+            // A container of the PARENT's OWN KIND takes the slot. Its kind
+            // rather than a named one is what keeps this structural: whatever
+            // lays these children out is what should lay the two of them out.
+            int wrap = tree_add(t, widget_make(t.nodes[n].tag));
+            widget_set_axis(&t.nodes[wrap], s.axis);
+
+            widget_remove_child(&t.nodes[n], existing);
+            t.parent[existing] = -1;
+
+            // FITTED exactly as AdoptChild fits. A container that declares a
+            // ChildType must get children of that type however they arrive, or
+            // the same node adopted wraps and split does not -- and a bare pane
+            // has no bar, so nothing to grab to drag it back. tree_fit returns
+            // the node unchanged when there is no ChildType, which is every
+            // container answering SplitChild in this kit, so this costs those
+            // nothing. The existing child came OUT of this container and is
+            // already the right type; only the arriving node can be wrong.
+            int fitted = tree_fit(t, wrap, s.node);
+            widget_adopt(&t.nodes[wrap], s.before ? fitted : existing, 0);
+            widget_adopt(&t.nodes[wrap], s.before ? existing : fitted, 1);
+            t.parent[existing] = wrap;
+            t.parent[fitted] = wrap;
+
+            // In the OLD slot, so the split appears exactly where the pane it
+            // replaced was and the window does not jump.
+            widget_adopt(&t.nodes[n], wrap, s.at);
+            t.parent[wrap] = n;
+
+            if (oldParent >= 0) {{ tree_cascade_removed(t, oldParent, s.node); }}
+        }}
+        case WidgetCmd::RemoveSelf: {{
+            int p = t.parent[n];
+            if (p < 0) {{ return; }}
+            widget_remove_child(&t.nodes[p], n);
+            t.parent[n] = -1;
+            tree_cascade_removed(t, p, n);
+        }}
+    }}
+}}`);
+
+    // --- focus ------------------------------------------------------------
+    //
+    // The focusable set, in TREE ORDER, so Tab walks the layout the way a
+    // reader does rather than in node-creation order.
+    //
+    // `focusable`, NOT `interactive`. A log with nothing to scroll is not
+    // interactive -- it has nothing to do and gets no ring -- but is still a
+    // legitimate place for the cursor to sit, and deciding the cycle by the
+    // interactive test would drop it out and add it back the moment it filled
+    // up.
+    //
+    // Membership still requires having been PAINTED, which is a different
+    // condition again: a node with an empty rect was not on screen this frame,
+    // so an inactive tab's subtree stays out of the cycle.
+    // Descends VISIBLE children, so focus never enters a hidden tab -- a
+    // keystroke disappearing into an invisible input is the same class of bug as
+    // invisible focus and worse. Structural rather than derived from paint
+    // output, because "where can focus go" is answerable before the first frame.
+    push(keep, `function tree_collect_focusable(WidgetTree* t, int idx, int[]* out) -> void {{
+    if (idx < 0 || idx >= int(len(t.nodes))) {{ return; }}
+    if (widget_focusable(&t.nodes[idx])) {{ push(*out, idx); }}
+    int[] kids = widget_visible_children(&t.nodes[idx]);
+    for 0..len(kids) : i {{ tree_collect_focusable(t, kids[i], out); }}
+}}`);
+
+    // With no root there is no tree to walk, so fall back to a flat scan in node
+    // order. A tree under construction still has to be focusable.
+    push(keep, `function tree_focusables(WidgetTree* t) -> int[] {{
+    int[] out;
+    // A TRAPPING overlay confines the cycle to itself -- that is what trapping
+    // means for focus, and without it Tab walks the tree underneath while the
+    // dialog stays painted on top.
+    int trap = trapping_overlay(t);
+    if (trap >= 0) {{
+        tree_collect_focusable(t, trap, &out);
+        return out;
+    }}
+    // THE CYCLE IS ONE WINDOW'S, so it starts at the root focus is currently
+    // under rather than at the primary one: Tab must not walk out of the window
+    // the user is typing in and into another one, which the OS gives no focus to.
+    // With one window this is that window's root; it falls back to the primary
+    // root when nothing has focus.
+    // focus_root, not tree_root_of: a MODELESS overlay holding focus reaches here
+    // (the trapping case returned above), and its own node index is not a window
+    // -- the cycle would then collect only the overlay's own fields while claiming
+    // to be the window's. NO BACKTICKS IN THIS COMMENT: it is inside a backtick
+    // template, and one here ends the template early.
+    int cycleRoot = focus_root(t);
+    if (cycleRoot < 0) {{ cycleRoot = t.root; }}
+    if (cycleRoot >= 0) {{ tree_collect_focusable(t, cycleRoot, &out); }}
+    else {{
+        for 0..len(t.nodes) : i {{
+            if (widget_focusable(&t.nodes[i])) {{ push(out, int(i)); }}
+        }}
+    }}
+    // MODELESS overlays join the cycle, after the tree. Being able to Tab into
+    // and out of one is the entire difference from a modal.
+    for 0..len(t.overlays) : i {{
+        tree_collect_focusable(t, t.overlays[i].node, &out);
+    }}
+    return out;
+}}`);
+
+    // Cycle by `step`. A modal traps focus: without this, Tab walks the cycle
+    // underneath and leaves the overlay painted on top while keystrokes go
+    // somewhere the user cannot see.
+    // No early return for a trapping overlay: `tree_focusables` already confines
+    // the set to it, which is better than freezing focus outright. Tab should
+    // move between a dialog's OWN fields and simply not leave it -- freezing
+    // would make a two-field dialog untabbable.
+    push(keep, `function tree_focus_apply(WidgetTree* t, int[] f, int step) -> void {{
+    int n = int(f.len());
+    if (n == 0) {{ return; }}
+    int cur = -1;
+    for 0..n : i {{ if (f[i] == t.focus) {{ cur = i; }} }}
+    int next = 0;
+    if (cur >= 0) {{ next = ((cur + step) % n + n) % n; }}
+    else if (step < 0) {{ next = n - 1; }}
+    t.focus = f[size_t(next)];
+}}`);
+
+    push(keep, `function tree_focus_step(WidgetTree* t, int step) -> void {{
+    tree_focus_apply(t, tree_focusables(t), step);
+}}`);
+
+    // The same cycle, CONFINED TO ONE SUBTREE.
+    //
+    // For a layout with more than one pane on screen: the window-wide cycle is
+    // right for a single pane and wrong the moment there are two, because Tab
+    // then walks out of the pane the user is typing in and into a conversation
+    // they are not looking at. Which subtree is the caller's business -- this
+    // knows nothing about panes -- so the root is passed in.
+    //
+    // A TRAPPING MODAL STILL WINS. Confining the ring to a subtree must not
+    // become a way to Tab underneath a dialog, so the trap is checked first and
+    // answered with the window cycle, which `tree_focusables` has already
+    // narrowed to the overlay.
+    push(keep, `function tree_focus_step_in(WidgetTree* t, int root, int step) -> void {{
+    if (trapping_overlay(t) >= 0) {{ tree_focus_apply(t, tree_focusables(t), step); return; }}
+    int[] f;
+    if (root >= 0) {{ tree_collect_focusable(t, root, &f); }}
+    tree_focus_apply(t, f, step);
+}}`);
+    push(keep, `function tree_focus_next_in(WidgetTree* t, int root) -> void {{ tree_focus_step_in(t, root, 1); }}`);
+    push(keep, `function tree_focus_prev_in(WidgetTree* t, int root) -> void {{ tree_focus_step_in(t, root, -1); }}`);
+
+    // Pull focus back onto something the user can see.
+    //
+    // A no-op while focus is already reachable, so it is safe to call after
+    // anything that might have hidden a node. With nothing focusable left, focus
+    // becomes -1 rather than staying on a hidden node -- NO focus is honest, a
+    // ring on an invisible widget is not.
+    //
+    // The tree runs this, not the widget: switching a tab is what hides a
+    // subtree, but only the tree can see the focusable set. Called after any
+    // CONSUMED input, so it covers the click and the key binding both rather
+    // than waiting for the next Tab press to notice -- and it names no widget
+    // kind, so a future widget that hides things gets it for free.
+    push(keep, `function ensure_focus_visible(WidgetTree* t) -> void {{
+    int[] f = tree_focusables(t);
+    for 0..len(f) : i {{ if (f[i] == t.focus) {{ return; }} }}
+    if (len(f) == 0) {{ t.focus = -1; return; }}
+    t.focus = f[0];
+}}`);
+
+    push(keep, `function tree_focus_next(WidgetTree* t) -> void {{ tree_focus_step(t, 1); }}`);
+    push(keep, `function tree_focus_prev(WidgetTree* t) -> void {{ tree_focus_step(t, -1); }}`);
+
+    // The bubble. An event goes to the deepest node and rises until something
+    // claims it; the tree layer then executes whatever came back.
+    // `start`, not `from`: `from` is a keyword (the extern block), and a
+    // generated parameter named for one fails as "Expected parameter name" on
+    // a line the author never wrote.
+    // A node inside the DRAGGED subtree is never a legal target, and the bubble
+    // starts inside one whenever a pane is dropped onto its own content -- which
+    // is the most ordinary gesture there is, because a pane's content is most of
+    // what is on screen. Re-parenting a node beneath itself detaches the subtree
+    // from the root and makes the parent chain a LOOP: the pane vanishes, and
+    // the next thing to walk the tree hangs.
+    //
+    // It bubbles PAST such a node rather than refusing the drop outright. The
+    // first ancestor outside the subtree is a legitimate target and is the drop
+    // the user is expressing by dragging out of the pane; refusing at the first
+    // illegal candidate would throw that away and make an ordinary drag do
+    // nothing.
+    push(keep, `function tree_bubble(WidgetTree* t, int start, int dragged, int x, int y) -> int {{
+    WidgetCmd cmd = cmd_ignore();
+    int n = drop_target_node(t, start, dragged, x, y, &cmd);
+    if (n >= 0) {{ tree_apply(t, n, cmd); }}
+    return n;
+}}`);
+
+    // THE BUBBLE WITHOUT THE APPLY: the node that would take a drop here, and what it
+    // would do, or -1. The drop and its preview both ask this, so the outline shown while
+    // dragging is the command the release will run.
+    push(keep, `function drop_target_node(WidgetTree* t, int start, int dragged, int x, int y,
+                                 WidgetCmd* out) -> int {{
+    int n = start;
+    while (n >= 0) {{
+        if (dragged >= 0 && tree_is_descendant(t, dragged, n)) {{
+            n = t.parent[n];
+            continue;
+        }}
+        // Content passes the drop through to the workspace above it.
+        if (n < int(len(t.acceptsDrop)) && !t.acceptsDrop[n]) {{
+            n = t.parent[n];
+            continue;
+        }}
+        WidgetCmd cmd = widget_drop(&t.nodes[n], t.rects[n], dragged, x, y);
+        if (cmd.tag != WidgetCmd::Ignore) {{
+            *out = cmd;
+            return n;
+        }}
+        n = t.parent[n];
+    }}
+    return -1;
+}}`);
+
+    // --- input routing ----------------------------------------------------
+    //
+    // A modal TRAPS input: keys go to it, and Esc closes it. Without the trap a
+    // keystroke reaches the tree underneath while the overlay is still painted
+    // on top, which is the invisible-focus failure in its worst form -- the user
+    // can see exactly where they think they are typing, and it is wrong.
+    //
+    // Returns whether the key was used, so a caller can fall back to its own
+    // bindings for one that nothing claimed. That is what makes an application
+    // shortcut possible at all: the tree gets first refusal, not last.
+    push(keep, `function handle_key(WidgetTree* t, KeyEvent k) -> bool {{
+    int trap = trapping_overlay(t);
+    // PASTE IS THE TREE'S, so it reaches a trapping overlay too: Ctrl+V or Shift+Insert
+    // hands the app's clipboard text to the overlay or the focused widget.
+    bool pasteKey = (k.code == KeyCode::Char() && k.ch == u32('v') && k.mods == MOD_CTRL)
+                    || (k.code == KeyCode::Insert() && k.mods == MOD_SHIFT);
+    if (pasteKey && t.pasteFrom !=@ null) {{
+        int target = trap >= 0 ? trap : t.focus;
+        if (target >= 0) {{
+            string text = t.pasteFrom();
+            if (widget_paste(&t.nodes[target], text).tag != WidgetCmd::Ignore) {{ return true; }}
+        }}
+    }}
+    // COPY AND CUT, the same way: the widget's selected text to the app's clipboard. A widget
+    // with nothing selected leaves the key to whatever else uses it.
+    bool copyKey = (k.code == KeyCode::Char() && k.ch == u32('c') && k.mods == MOD_CTRL)
+                   || (k.code == KeyCode::Insert() && k.mods == MOD_CTRL);
+    bool cutKey = (k.code == KeyCode::Char() && k.ch == u32('x') && k.mods == MOD_CTRL)
+                  || (k.code == KeyCode::Delete() && k.mods == MOD_SHIFT);
+    if ((copyKey || cutKey) && t.copyTo !=@ null) {{
+        int target = trap >= 0 ? trap : t.focus;
+        if (target >= 0) {{
+            string text = widget_copy(&t.nodes[target], false);
+            if (text.len() > 0) {{
+                if (cutKey) {{ widget_copy(&t.nodes[target], true); }}
+                t.copyTo(text);
+                return true;
+            }}
+        }}
+    }}
+    if (trap >= 0) {{
+        if (widget_key(&t.nodes[trap], k).tag != WidgetCmd::Ignore) {{ return true; }}
+        if (k.code == KeyCode::Esc()) {{ close_overlay(t, trap); return true; }}
+        // Everything else is swallowed rather than passed down: a dialog you can
+        // type past is not one. A MODELESS overlay does none of this -- it is
+        // just a focusable node that happens to float, so its keys arrive
+        // through the ordinary bubble below.
+        return true;
+    }}
+    int claimed = tree_key(t, k);
+    // Same repair for the keyboard path: a binding that switched tabs hides a
+    // subtree exactly as a click does.
+    if (claimed >= 0) {{ ensure_focus_visible(t); }}
+    return claimed >= 0;
+}}`);
+
+    // Pixels the pointer must travel before a press becomes a drag. A function
+    // rather than a `const`, because `#@` parses one STATEMENT per element and a
+    // top-level const declaration is not one.
+    push(keep, `function drag_threshold() -> i32 {{ return 4; }}`);
+
+    push(keep, `function tree_rect_of(WidgetTree* t, int idx) -> ui.Rect {{
+    if (idx < 0 || idx >= int(len(t.rects))) {{ return ui.Rect(0, 0, 0, 0); }}
+    return t.rects[size_t(idx)];
+}}`);
+
+    // THE RECT A WIDGET PAINTED IN: its content box, the border box less its padding.
+    // What its pointer handlers are given, so a row or a scrollbar it hit-tests is where
+    // it drew it. The border box stays what a click is TESTED against: clicking a node's
+    // padding is clicking the node.
+    push(keep, `function widget_rect(WidgetTree* t, int idx) -> ui.Rect {{
+    return deflate(tree_rect_of(t, idx), get_padding(t, idx));
+}}`);
+
+    // THE ROOT A NODE HANGS UNDER, walking `parent` to the top. A root is simply a
+    // node with no parent, which is what lets one tree hold several -- one per OS
+    // window -- with no separate list to keep in step and, crucially, with
+    // NODE INDICES UNCHANGED when a subtree moves between windows. Widget States
+    // store child indices of their own (`tabs.State.children`), and nothing may
+    // reach in to renumber them, so a detach has to be a reparent within one
+    // `nodes` array rather than a move between two trees.
+    //
+    // BOUNDED BY len(nodes), not by reaching -1: a malformed parent chain would
+    // otherwise spin here, and this runs from paint.
+    push(keep, `function tree_root_of(WidgetTree* t, int node) -> int {{
+    if (node < 0 || node >= int(len(t.nodes))) {{ return -1; }}
+    int cur = node;
+    for 0..len(t.nodes) : hop {{
+        int up = t.parent[size_t(cur)];
+        if (up < 0 || up >= int(len(t.nodes))) {{ return cur; }}
+        cur = up;
+    }}
+    return cur;
+}}`);
+
+    // WHICH WINDOW OWNS THE FOCUSED NODE. Not `tree_root_of(t, t.focus)`: an
+    // OVERLAY node has no parent -- that is what "drawn above the tree" means -- so
+    // a parent walk from it returns the node ITSELF and therefore matches no
+    // window's root. Every caller comparing that against a real root would take
+    // the "focus is in another window" branch while focus was in fact on a modal in
+    // THIS one -- and an app that restores a window's saved focus node on that
+    // branch would pull focus out of the modal every frame, leaving the overlay
+    // painted and deaf to keys.
+    //
+    // The overlay already recorded the answer. `open_overlay_at` computes
+    // `ov.root` for exactly this question ("WHICH WINDOW IT IS RAISED OVER"), so
+    // this reads it rather than re-deriving something a parent walk cannot see.
+    push(keep, `function focus_root(WidgetTree* t) -> int {{
+    for 0..len(t.overlays) : i {{
+        if (t.overlays[i].node == t.focus) {{ return t.overlays[i].root; }}
+    }}
+    return tree_root_of(t, t.focus);
+}}`);
+
+    push(keep, `function drag_reset(WidgetTree* t) -> void {{
+    t.dragNode = -1;
+    t.dragFrom = -1;
+    t.dragging = false;
+    t.dragRoot = -1;
+}}`);
+
+    // What one node does with a pointer event. Every branch asks the WIDGET
+    // rather than switching on its kind, so a new draggable widget needs no edit
+    // here.
+    push(keep, `function handle_node_mouse(WidgetTree* t, int idx, MouseEvent m) -> bool {{
+    ui.Rect r = widget_rect(t, idx);
+    if (m.kind == MOUSE_WHEEL) {{
+        // A notch is three lines, the conventional amount, and positive wheel
+        // is away from the user -- which is back into history, the direction
+        // the log's scroll counts. What does not make a whole line waits for the
+        // next event rather than being dropped.
+        t.wheelCarry += m.wheel * 3.0f;
+        int lines = int(t.wheelCarry);
+        t.wheelCarry -= f32(lines);
+        if (lines == 0) {{ return false; }}
+        return widget_wheel(&t.nodes[idx], lines).tag != WidgetCmd::Ignore;
+    }}
+    if (m.kind == MOUSE_WHEEL_H) {{
+        // THREE COLUMNS PER NOTCH, matching the vertical arm's three lines: the
+        // same gesture should move a comparable amount whichever way it is aimed.
+        //
+        // The SIGN IS NOT FLIPPED. Win32's horizontal wheel is positive-rightward
+        // and a rightward slide should scroll the content's viewport right, which
+        // is a POSITIVE scrollX -- so the two agree already, unlike the vertical
+        // axis where positive-away-from-user means back into history.
+        t.wheelCarryX += m.wheel * 3.0f;
+        int cols = int(t.wheelCarryX);
+        t.wheelCarryX -= f32(cols);
+        if (cols == 0) {{ return false; }}
+        return widget_wheel_x(&t.nodes[idx], cols).tag != WidgetCmd::Ignore;
+    }}
+    if (m.kind != MOUSE_PRESS || m.button != MOUSE_LEFT) {{ return false; }}
+    t.pressNode = idx;
+
+    // The widget's own response to a press comes FIRST: the click that selects
+    // a tab is on the container, and treating it as a focus click would move
+    // focus to a node that takes no keys and leave the tab unswitched.
+    bool acted = widget_mouse_press(&t.nodes[idx], r, m.x, m.y).tag != WidgetCmd::Ignore;
+    // A press the widget acted on may have changed what is VISIBLE -- selecting
+    // a tab hides the subtree focus was in. Repair it here rather than waiting
+    // for the next Tab press to notice, which would leave every keystroke in
+    // between landing somewhere the user cannot see.
+    if (acted) {{ ensure_focus_visible(t); }}
+    // AND IT TAKES THE POINTER until the release, for a widget that follows a drag.
+    if (acted) {{ t.captureNode = idx; }}
+
+    // ...then arm a possible drag on whatever that press grabbed. Selecting on
+    // press and dragging on movement is what makes a click feel immediate while
+    // still allowing the drag: the two start identically.
+    int handle = widget_drag_handle(&t.nodes[idx], r, m.x, m.y);
+    if (handle >= 0) {{
+        t.dragNode = handle;
+        t.dragFrom = idx;
+        t.dragX = m.x;
+        t.dragY = m.y;
+        t.dragging = false;
+        // The window the grab happened in, so the preview follows the pointer in
+        // that one and not in every window showing this tree.
+        t.dragRoot = tree_root_of(t, idx);
+        return true;
+    }}
+    if (acted) {{ return true; }}
+
+    int sp = widget_splitter_at(&t.nodes[idx], r, m.x, m.y);
+    if (sp >= 0) {{
+        t.dragSplitNode = idx;
+        t.dragSplitIndex = sp;
+        return true;
+    }}
+
+    // A click focuses what it landed on if that can HOLD focus -- again not the
+    // interactive test, which would make a short log unclickable.
+    if (widget_focusable(&t.nodes[idx])) {{
+        t.focus = idx;
+        return true;
+    }}
+    return false;
+}}`);
+
+    // WHICH WINDOW THE EVENT CAME FROM, and it is REQUIRED rather than defaulted.
+    // The coordinates in the event are that window's client coordinates and mean
+    // something else in every other one, so the caller is the only party that knows
+    // -- and a default of "search every window" would be silently wrong the moment
+    // a second one exists. `-1`
+    // remains spellable for a tree that has no windows at all, but only as
+    // something a caller states on purpose.
+    push(keep, `function handle_mouse(WidgetTree* t, int root, MouseEvent m) -> bool {{
+    // A drag in flight owns the pointer, wherever it currently is.
+    if (t.dragNode >= 0) {{
+        if (m.kind == MOUSE_MOVE) {{
+            if (t.dragging) {{
+                // Past the threshold these hold the CURRENT pointer, so a paint
+                // can show where the drop would land. The press position has
+                // done its one job by then.
+                t.dragX = m.x;
+                t.dragY = m.y;
+                return true;
+            }}
+            i32 dx = m.x - t.dragX;
+            i32 dy = m.y - t.dragY;
+            if (dx < 0) {{ dx = -dx; }}
+            if (dy < 0) {{ dy = -dy; }}
+            if (dx + dy >= drag_threshold()) {{
+                t.dragging = true;
+                t.dragX = m.x;
+                t.dragY = m.y;
+            }}
+            return true;
+        }}
+        if (m.kind == MOUSE_RELEASE) {{
+            int node = t.dragNode;
+            bool wasDragging = t.dragging;
+            drag_reset(t);
+            // A press that never travelled is a CLICK, already handled on the
+            // way down. Only a real drag drops.
+            if (!wasDragging) {{ return true; }}
+            return tree_drop(t, root, node, m.x, m.y) >= 0;
+        }}
+        // A press while a drag is pending means the first release was lost (the
+        // pointer left the window, say). Start over rather than leaving a drag
+        // armed forever, which would swallow every later click.
+        if (m.kind == MOUSE_PRESS) {{ drag_reset(t); }}
+    }}
+
+    // A splitter drag, on the same terms: the pointer spends the whole drag over
+    // one of the two panes being resized and neither may treat that as a click.
+    if (t.dragSplitNode >= 0) {{
+        if (m.kind == MOUSE_MOVE) {{
+            widget_splitter_drag_to(&t.nodes[t.dragSplitNode],
+                                    widget_rect(t, t.dragSplitNode),
+                                    t.dragSplitIndex, m.x, m.y);
+            return true;
+        }}
+        if (m.kind == MOUSE_RELEASE || m.kind == MOUSE_PRESS) {{
+            t.dragSplitNode = -1;
+            t.dragSplitIndex = -1;
+            return m.kind == MOUSE_RELEASE;
+        }}
+    }}
+
+    // A POINTER CAPTURE, on the same terms: the widget that took a press follows the
+    // pointer wherever it goes until the release ends it.
+    if (t.captureNode >= 0) {{
+        if (m.kind == MOUSE_MOVE) {{
+            return widget_mouse_drag(&t.nodes[t.captureNode], widget_rect(t, t.captureNode),
+                                     m.x, m.y).tag != WidgetCmd::Ignore;
+        }}
+        if (m.kind == MOUSE_RELEASE) {{
+            t.captureNode = -1;
+            return true;
+        }}
+        if (m.kind == MOUSE_PRESS) {{ t.captureNode = -1; }}
+    }}
+
+    // A TRAPPING overlay swallows the pointer too, inside its rect and out --
+    // clicking the tree behind a dialog must not reach it.
+    int trap = trapping_overlay(t);
+    if (trap >= 0) {{
+        ui.Rect mr = tree_rect_of(t, trap);
+        if (mouse_in(mr, m.x, m.y)) {{ return handle_node_mouse(t, trap, m); }}
+        return true;
+    }}
+
+    // Otherwise overlays are simply ABOVE the tree: hit them topmost-first, then
+    // fall through. That is all a modeless box needs to be clickable, and it is
+    // why it needs no routing of its own.
+    int idx = tree_hit(t, root, m.x, m.y);
+    if (idx < 0) {{ return false; }}
+    return handle_node_mouse(t, idx, m);
+}}`);
+
+    // --- overlays ---------------------------------------------------------
+
+    // The topmost TRAPPING overlay, or -1. Everything about capture asks this
+    // rather than "is any overlay open": a modeless one changes nothing about
+    // routing, which is the whole distinction.
+    push(keep, `function trapping_overlay(WidgetTree* t) -> int {{
+    int found = -1;
+    for 0..len(t.overlays) : i {{
+        if (t.overlays[i].traps) {{ found = t.overlays[i].node; }}
+    }}
+    return found;
+}}`);
+
+    push(keep, `function overlay_count(WidgetTree* t) -> int {{ return int(len(t.overlays)); }}`);
+
+    // Raising a TRAPPING overlay moves focus to it and remembers where focus
+    // was. Leaving focus underneath would put the ring on a widget the dialog is
+    // covering, and the first keystroke would go somewhere the user cannot see.
+    //
+    // A MODELESS one does not steal focus: a Find box that grabbed the cursor
+    // the moment it appeared would be a modal with extra steps.
+    push(keep, `function open_overlay_at(WidgetTree* t, int node, bool traps, ui.Rect rect) -> void {{
+    if (node < 0 || node >= int(len(t.nodes))) {{ return; }}
+    // WHICH WINDOW IT IS RAISED OVER, decided before focus moves onto it.
+    //
+    // Read from FOCUS, not from the node's own ancestry: an overlay node is
+    // parented by nothing -- that is what "drawn above the tree" means -- so
+    // walking up from it answers the node itself and would match no window's
+    // root at all. Where focus is says which window the user was working in,
+    // which is the window that raised this. Falls back to the primary root when
+    // nothing has focus yet.
+    //
+    // focus_root, so raising an overlay FROM a modal inherits that modal's window
+    // rather than the modal node's own index: this is the case the parent walk
+    // cannot see, and it is reachable the moment a dialog opens anything. NO
+    // BACKTICKS IN THIS COMMENT: it is inside a backtick template, and one here
+    // ends the template early.
+    int owner = focus_root(t);
+    if (owner < 0) {{ owner = t.root; }}
+    if (traps && trapping_overlay(t) < 0) {{ t.focusBeforeTrap = t.focus; }}
+    Overlay ov = Overlay(node, traps, rect);
+    ov.root = owner;
+    t.overlays.push(ov);
+    if (traps) {{ t.focus = node; }}
+}}`);
+
+    push(keep, `function open_overlay(WidgetTree* t, int node, bool traps) -> void {{
+    open_overlay_at(t, node, traps, ui.Rect(0, 0, 0, 0));
+}}`);
+
+    // Centred and SIZED TO ITS CONTENT (Overlay.fit): a question rather than a workspace.
+    // Over node `over` (Overlay.over), and in that node's window; -1 for the whole window.
+    push(keep, `function open_overlay_fit(WidgetTree* t, int node, bool traps, int over) -> void {{
+    open_overlay_at(t, node, traps, ui.Rect(0, 0, 0, 0));
+    for 0..len(t.overlays) : i {{
+        if (t.overlays[i].node == node) {{
+            t.overlays[i].fit = true;
+            t.overlays[i].over = over;
+            if (over >= 0) {{ t.overlays[i].root = tree_root_of(t, over); }}
+        }}
+    }}
+}}`);
+
+    // Restores focus when the LAST trapping overlay goes, not merely when any
+    // overlay does: dismissing a modeless box while a dialog is still up must
+    // not pull focus out of the dialog.
+    push(keep, `function close_overlay(WidgetTree* t, int node) -> void {{
+    bool wasTrapping = trapping_overlay(t) >= 0;
+    for 0..len(t.overlays) : i {{
+        if (t.overlays[i].node == node) {{ erase(t.overlays, i); break; }}
+    }}
+    if (wasTrapping && trapping_overlay(t) < 0) {{
+        t.focus = t.focusBeforeTrap;
+        t.focusBeforeTrap = -1;
+    }}
+}}`);
+
+    push(keep, `function close_top_overlay(WidgetTree* t) -> void {{
+    if (len(t.overlays) == 0) {{ return; }}
+    close_overlay(t, t.overlays[t.overlays.len() - 1].node);
+}}`);
+
+    // The modal-only names, in terms of the general ones.
+    push(keep, `function open_modal(WidgetTree* t, int node) -> void {{ open_overlay(t, node, true); }}`);
+    push(keep, `function close_modal(WidgetTree* t) -> void {{
+    int m = trapping_overlay(t);
+    if (m >= 0) {{ close_overlay(t, m); }}
+}}`);
+    push(keep, `function modal_open(WidgetTree* t) -> bool {{ return trapping_overlay(t) >= 0; }}`);
+
+    // Keys bubble from FOCUS rather than from a hit test, which is the only
+    // difference. An unhandled key rising to a container is how "Ctrl+W closes
+    // my active tab" costs a container nothing.
+    push(keep, `function tree_key(WidgetTree* t, KeyEvent k) -> int {{
+    int n = t.focus;
+    while (n >= 0) {{
+        WidgetCmd cmd = widget_key(&t.nodes[n], k);
+        if (cmd.tag != WidgetCmd::Ignore) {{ tree_apply(t, n, cmd); return n; }}
+        n = t.parent[n];
+    }}
+    return -1;
+}}`);
+
+    // The walker. Composition costs a widget nothing: it declares its children
+    // and where they go, and never paints them itself.
+    //
+    // It also RECORDS where each node landed, which is what makes hit-testing
+    // free -- `rects` is paint OUTPUT, so a widget becomes clickable by being
+    // painted, and a node not painted this frame keeps an empty rect and
+    // therefore takes no clicks. That is the correct behaviour for the inactive
+    // side of a tab, and it falls out rather than being arranged.
+    // Takes the TREE rather than the node array, because the box model is per
+    // node and lives beside it.
+    //
+    // Margin, then padding. The node's chrome goes on `box`; its content goes in
+    // `inner`, and children are laid out inside `inner` -- a widget has no
+    // business knowing there was a larger rect around it.
+    //
+    // `rects` records the BORDER box, not the content box: that is what a person
+    // sees as the node, so clicking its padding is clicking it. Written BEFORE
+    // the widget paints, so a widget that returns early still leaves its
+    // geometry behind -- it was still on screen, and a click on it is still a
+    // click on it.
+    //
+    // A NODE'S INTRINSIC WIDTH, with its own box: through its children when its widget
+    // takes its width from theirs. Needs no rect, so nothing is laid out to answer it.
+    push(keep, `function node_width(WidgetTree* t, int idx) -> i32 {{
+    i32 w = 0;
+    if (widget_width_from_children(&t.nodes[idx])) {{
+        int[] kids = widget_children(&t.nodes[idx]);
+        ChildInfo[] info;
+        for 0..len(kids) : i {{
+            info.push(ChildInfo(node_width(t, kids[i]), 0, widget_label(&t.nodes[kids[i]])));
+        }}
+        w = widget_children_width(&t.core, &t.nodes[idx], info);
+    }} else {{
+        w = widget_content_width(&t.core, &t.nodes[idx]);
+    }}
+    if (w <= 0) {{ return 0; }}
+    Edges pad = get_padding(t, idx);
+    Edges mar = get_margin(t, idx);
+    return w + pad.left + pad.right + mar.left + mar.right;
+}}`);
+
+    // One child as its parent sees it: its width, its height at the width offered, and
+    // its label.
+    //
+    // THE WALKER ADDS THE BOX BACK. A widget measures its CONTENT, because margin
+    // and padding are the tree's arrangement of it and are not on its State to
+    // read. What a container needs is the SLOT, so the two are added here, where
+    // the node index is in scope and they can be looked up.
+    //
+    // Only on an axis the widget has an opinion about: zero means "size me some
+    // other way", and inflating it would turn that into a request for exactly the
+    // padding.
+    // MEASURED AT ITS OWN CONTENT WIDTH, the parent's rect less the child's margin and
+    // padding, which is the width it will be painted at across the parent's axis. Measured
+    // at any other width a wrapping widget lays out twice a frame: a doc then reflows and
+    // restores its scroll anchor every frame, and its scroll cannot move.
+    push(keep, `function measured_child(WidgetTree* t, int kid, ui.Rect r) -> ChildInfo {{
+    i32 h = widget_measure(&t.core, &t.nodes[kid], content_box(t, kid, r)).h;
+    if (h > 0) {{
+        Edges pad = get_padding(t, kid);
+        Edges mar = get_margin(t, kid);
+        h += pad.top + pad.bottom + mar.top + mar.bottom;
+    }}
+    ChildInfo info = ChildInfo(node_width(t, kid), h, widget_label(&t.nodes[kid]));
+    info.closable = is_closable(t, kid);
+    return info;
+}}`);
+
+    push(keep, `function widget_paint(WidgetTree* t, int idx, ui.Rect r) -> void {{
+    if (idx < 0 || idx >= int(len(t.nodes))) {{ return; }}
+    if (r.w <= 0 || r.h <= 0) {{ return; }}
+    ui.Rect box =border_box(t, idx, r);
+    if (box.w <= 0 || box.h <= 0) {{ return; }}
+    ui.Rect inner = deflate(box, get_padding(t, idx));
+    while (len(t.rects) < len(t.nodes)) {{ push(t.rects, ui.Rect(0, 0, 0, 0)); }}
+    t.rects[size_t(idx)] = box;
+
+    // THIS NODE'S CONTEXTS, pushed before anything it draws and popped after
+    // everything its subtree draws -- so a style resolved anywhere inside sees the
+    // full ancestry. Pushed here rather than around the widget's own paint because
+    // the card below is already styled chrome, and the recursion at the end is what
+    // makes the set an ancestor stack rather than one node's labels.
+    //
+    // The modal context is added by the node that TRAPS, so it reaches the whole
+    // subtree by ancestry -- the same thing active_contexts spells out for input
+    // routing, arrived at structurally instead of by asking the tree a second time.
+    // (No backticks in this comment: it is inside a backtick string.)
+    string[] myCtx = widget_contexts(&t.nodes[idx]);
+    if (trapping_overlay(t) == idx) {{ push(myCtx, string("modal")); }}
+    // CONTAINS FOCUS, which is a different claim from HAS focus and needs a
+    // different name -- the focused context below is deliberately narrow, because
+    // a focused container must not make every widget inside it resolve as focused.
+    // This is what CSS spells focus-within, and it means the same thing.
+    //
+    // It is pushed with the ANCESTRY, before the card, which is the whole point: a
+    // layout with two panes side by side has to show which one the keyboard is in,
+    // and the pane is a card, not the widget holding focus. So a pack styles
+    // card at focus-within and the cue costs one declaration and no chrome here.
+    // (No backticks in this comment: it is inside a backtick string.)
+    if (t.focus >= 0 && tree_is_descendant(t, idx, t.focus)) {{
+        push(myCtx, string("focus-within"));
+    }}
+    ctx_push(&t.core, myCtx);
+    size_t ctxAdded = myCtx.len();
+
+    // The CARD, under everything this node draws.
+    //
+    // Emitted here, before the widget paints, for the reason the focus ring is
+    // emitted after it: both are the tree's business, not the widget's. The card
+    // goes on the BORDER box -- the padding is the space between the card's edge
+    // and its text, so a card drawn on the content box would have none.
+    //
+    // At inset 0, unlike a modal, which grows OUTWARD past its content: a pane
+    // was given exactly this rect by its parent and the gap to its neighbour is
+    // already the layout's gap. Growing here would eat that gap and butt the
+    // cards together.
+    //
+    // The shadow is much softer than a modal's (alpha 55 against 90, no offset)
+    // because it says something weaker. A modal floats above the whole window
+    // and must look detached; a card is merely nearer than the window behind it,
+    // and a hard drop shadow on every pane is what makes a layout look like a
+    // pile of loose paper.
+    // NEGATIVE SPACE IS THE SEPARATOR. The fill lifts the card off the window
+    // and the layout gap holds it off its neighbours; a stroke on top of both
+    // is a third statement of the same thing, and stating it on every pane at
+    // once is what turns a layout into a grid of outlines to read before any
+    // content. So the stroke is OPT IN -- box.card.thickness is 0 by default
+    // and a pack that wants outlined cards sets it.
+    // (No backticks in this comment: it is inside a backtick string.)
+    if (widget_surface(&t.nodes[idx])) {{
+        // ONE STYLE FOR THE WHOLE CARD. Colour and geometry are both properties
+        // of the style named card, so a pack restyles a card's fill and its
+        // radius together.
+        ui_style.ResolvedStyle cs = style_of(&t.core, "card");
+        decor_shadow(&t.core.decor, box, color_rgba(0, 0, 0, 55),
+                     0, cs.cornerRadius.tl, cs.shadow / 2);
+        decor_fill(&t.core.decor, box, cs.bg, 0, cs.cornerRadius.tl);
+        if (cs.outlineWidth.top > 0) {{
+            decor_outline(&t.core.decor, box, cs.fg, 0,
+                          outline_of(&cs, SIDE_ALL));
+        }}
+    }}
+
+    // MEASURE, ARRANGE, then RENDER.
+    //
+    // Arrange runs BEFORE the parent paints, because a container's own painting
+    // can depend on where its children ended up -- a stack draws a divider in
+    // each gap, and it cannot know where the gaps are until the layout is
+    // resolved. Measuring first is what lets a container size a child to its
+    // content without being able to reach it.
+    int[] kids = widget_children(&t.nodes[idx]);
+    ChildInfo[] info;
+    for 0..len(kids) : i {{ info.push(measured_child(t, kids[i], inner)); }}
+    ui.Rect[]slots = widget_arrange(&t.core, &t.nodes[idx], inner, info);
+
+    // FOCUS IS THIS NODE'S, NOT ITS SUBTREE'S, so this bracket is deliberately
+    // narrower than the ancestry push above: it covers what THIS node draws and is
+    // popped before the children are painted. A focused container must not make
+    // every widget inside it resolve as focused.
+    //
+    // Pushed LAST, so reversing the stack puts it first and it outranks the
+    // ancestry -- which is what a focused variant beating the plain style needs.
+    // (No backticks in this comment: it is inside a backtick string.)
+    bool selfFocused = idx == t.focus;
+    if (selfFocused) {{
+        string[] fc;
+        fc.push(string("focused"));
+        ctx_push(&t.core, fc);
+    }}
+
+    widget_paint_self(&t.core, &t.nodes[idx], inner, idx == t.focus);
+
+    // The focus ring, emitted HERE rather than by each widget: focus is a
+    // property of the TREE, so a new focusable widget gets one without asking.
+    //
+    // On the BORDER box, not the content box -- the ring belongs outside the
+    // padding, which is exactly the space that keeps it off the text. Chrome
+    // therefore does not participate in layout, and gaining focus cannot move a
+    // character.
+    //
+    // Suppressed under a TRAPPING overlay (focus is confined there and the panel
+    // already says so), and on a node with nothing to do -- the INTERACTIVE
+    // test, not the focusable one, because a ring is a pointer at the active
+    // target and a pointer at a pane that ignores every key is worse than none.
+    // (No backticks in this comment: it is inside a backtick string.)
+    // FADED, not full strength. At full alpha a 2px accent stroke around a whole
+    // pane is the brightest and largest mark in the window -- the eye lands on
+    // the ring instead of on the content it is pointing at, which inverts what
+    // the ring is for. Faded it still answers "where am I" at a glance and stops
+    // competing with everything inside it.
+    if (idx == t.focus && trapping_overlay(t) < 0
+        && widget_interactive(&t.core, &t.nodes[idx], box)) {{
+        ui_style.ResolvedStyle fs = style_of(&t.core, "focus");
+        // The ring's COLOUR is the accent and its GEOMETRY is the focus style.
+        // Two names on purpose: a pack that retints the accent should move the
+        // ring with it, while the ring's own radius is tighter than a card's and
+        // is not the accent's business. (Style focus sets geometry only.)
+        decor_outline(&t.core.decor, box,
+                      color_fade(style_of(&t.core, "accent").fg, 150),
+                      0, outline_of(&fs, SIDE_ALL));
+    }}
+
+    if (selfFocused) {{ ctx_pop(&t.core, 1); }}
+
+    for 0..len(kids) : i {{ widget_paint(t, kids[i], slots[i]); }}
+
+    // Balanced against the push above. Every early return in this function is
+    // BEFORE that push, so each path that pushes reaches here.
+    // (No backticks in this comment: it is inside a backtick string.)
+    ctx_pop(&t.core, ctxAdded);
+}}`);
+
+    // Every node is off-screen until this paint puts it somewhere. Clearing
+    // first is what makes the rect array mean "drawn HERE, this frame" rather
+    // than "drawn somewhere, once" -- an inactive tab's subtree keeps no
+    // geometry and so takes no clicks.
+    // Outline the region a dropped node would take, while a drag is in flight.
+    //
+    // The HALF it would occupy, not the whole target: the drop splits, so
+    // outlining the whole pane would promise something the drop does not do, and
+    // the half is the only thing that says which SIDE the user is about to land
+    // on -- the one piece of information a drag needs and cannot get any other
+    // way, since the pointer alone does not say whether the split is horizontal
+    // or vertical.
+    //
+    // A merge takes the WHOLE pane and a split takes half, so they outline
+    // differently: the same outline for both would leave the two gestures
+    // indistinguishable at the moment the user has to choose between them.
+    //
+    // An outline rather than a translucent fill, because a fill would obscure
+    // the content the user is aiming with.
+    //
+    // OUTLINED FROM THE COMMAND THE RELEASE WOULD RUN (drop_target_node), not from the
+    // node under the pointer: judging merge or split by the deepest node's own geometry
+    // would disagree with the container the drop bubbles to, so the outline and the
+    // outcome would differ.
+    push(keep, `function half_of(ui.Rect r, u8 axis, bool before) -> ui.Rect {{
+    ui.Rect half = r;
+    if (axis == AXIS_HORIZONTAL) {{
+        half.w = r.w / 2;
+        if (!before) {{ half.x = r.x + r.w - half.w; }}
+    }} else {{
+        half.h = r.h / 2;
+        if (!before) {{ half.y = r.y + r.h - half.h; }}
+    }}
+    return half;
+}}`);
+
+    push(keep, `function paint_drop_preview(WidgetTree* t) -> void {{
+    if (!t.dragging) {{ return; }}
+    // IN THE DRAG'S OWN WINDOW. dragX/dragY are that window's client coordinates,
+    // so hit-testing them against the whole forest would find a node in a
+    // different window and outline it there -- the preview appearing over a window
+    // the pointer is nowhere near.
+    int hit = tree_hit(t, t.dragRoot, t.dragX, t.dragY);
+    if (hit < 0) {{ return; }}
+    WidgetCmd cmd = cmd_ignore();
+    int n = drop_target_node(t, hit, t.dragNode, t.dragX, t.dragY, &cmd);
+    if (n < 0) {{ return; }}
+
+    ui.Rect out = ui.Rect(0, 0, 0, 0);
+    int[] kids = widget_children(&t.nodes[n]);
+    switch (cmd) {{
+        case WidgetCmd::AdoptChild(a): {{
+            // INTO A CONTAINER SHOWING ONE CHILD (a tab bar): it joins it, the whole of it.
+            // Into a row: beside the neighbour at that position, on the side it goes.
+            int[] shown = widget_visible_children(&t.nodes[n]);
+            if (len(shown) <= 1 || len(kids) == 0) {{
+                out = tree_rect_of(t, n);
+            }} else {{
+                bool before = a.pos < int(len(kids));
+                int at = before ? a.pos : int(len(kids)) - 1;
+                ui.Rect r0 = tree_rect_of(t, kids[0]);
+                ui.Rect r1 = tree_rect_of(t, kids[1]);
+                u8 axis = r0.x != r1.x ? AXIS_HORIZONTAL : AXIS_VERTICAL;
+                out = half_of(tree_rect_of(t, kids[size_t(at)]), axis, before);
+            }}
+        }}
+        case WidgetCmd::SplitChild(s): {{
+            if (s.at >= 0 && s.at < int(len(kids))) {{
+                out = half_of(tree_rect_of(t, kids[size_t(s.at)]), s.axis, s.before);
+            }}
+        }}
+        default: {{ }}
+    }}
+    if (out.w <= 0 || out.h <= 0) {{ return; }}
+    ui_style.ResolvedStyle ds = style_of(&t.core, "focus");
+    u32 dropColor = style_of(&t.core, "accent").fg;
+    decor_outline(&t.core.decor, out, dropColor, 0, outline_of(&ds, SIDE_ALL));
+}}`);
+
+    // Where an overlay goes: its own rect if it gave one, else centred at a
+    // readable fraction of the viewport. Centring is the DEFAULT rather than the
+    // rule, so an anchored or free-floating overlay needs no special case.
+    push(keep, `function overlay_rect(WidgetTree* t, Overlay o, ui.Rect view) -> ui.Rect {{
+    if (o.rect.w > 0 && o.rect.h > 0) {{ return o.rect; }}
+    if (o.fit && o.node >= 0 && o.node < int(len(t.nodes))) {{
+        // Over its node where that is on screen; a node not painted this frame (a tab behind
+        // another) has no place to be over, and the window is the honest answer.
+        ui.Rect area = view;
+        ui.Rect owner = tree_rect_of(t, o.over);
+        if (owner.w > 0 && owner.h > 0) {{ area = owner; }}
+        i32 w = (area.w * 3) / 4;
+        i32 readable = 72 * t.core.cellW;
+        if (w > readable) {{ w = readable; }}
+        i32 h = widget_measure(&t.core, &t.nodes[o.node], ui.Rect(0, 0, w, area.h)).h;
+        if (h > (area.h * 3) / 4) {{ h = (area.h * 3) / 4; }}
+        if (h < 1) {{ h = 1; }}
+        return centered_rect(area, w, h);
+    }}
+    return centered_rect(view, (view.w * 3) / 4, (view.h * 2) / 3);
+}}`);
+
+    // The chrome that makes an overlay read as one: a shadow and a fill UNDER
+    // the content, an outline OVER it. Emitted in that order because the display
+    // list is z-ordered by emission, and drawn for every overlay -- a modeless
+    // box that did not look raised would read as part of the layout.
+    // PADDING IS PIXELS AND THE PANEL GROWS OUTWARD: the content keeps the whole
+    // box and the panel is drawn `pad` pixels beyond it on every side, rather
+    // than the content being pushed in. A cell is not square, so a cell of inset
+    // would give noticeably more room above the text than beside it -- the cell
+    // aspect ratio leaking into the design.
+    //
+    // Negative insets are how that is said: `inset` shrinks a shape, so a
+    // negative one grows it. The shadow spreads further still and is offset down
+    // and right, or it would be a rectangle hidden exactly behind the panel.
+    push(keep, `function paint_overlay(WidgetTree* t, Overlay o, ui.Rect view) -> void {{
+    if (o.node < 0 || o.node >= int(len(t.nodes))) {{ return; }}
+    ui.Rect box =overlay_rect(t, o, view);
+    // The panel's own style carries fill, stroke, radius and stroke width; the
+    // PADDING between the modal's content and its edge, and the shadow it casts,
+    // are the card's -- a modal is a raised card.
+    ui_style.ResolvedStyle ps = style_of(&t.core, "panel");
+    ui_style.ResolvedStyle cs = style_of(&t.core, "card");
+    i32 pad = cs.padding.top;
+    decor_shadow(&t.core.decor, box, color_rgba(0, 0, 0, 90),
+                 -(pad + 2), ps.cornerRadius.tl, cs.shadow);
+    decor_fill(&t.core.decor, box, ps.bg, -pad, ps.cornerRadius.tl);
+    decor_outline(&t.core.decor, box, ps.fg, -pad, outline_of(&ps, SIDE_ALL));
+    // Every pixel of the box is content: the gap to the border is the padding
+    // above, not space given up to chrome.
+    if (box.w > 0 && box.h > 0) {{ widget_paint(t, o.node, box); }}
+}}`);
+
+    // THE FRAME AND THE WINDOW ARE SEPARATE STEPS, because a tree can be shown in
+    // more than one OS window -- and the two pieces of state reset here have
+    // DIFFERENT LIFETIMES, which is the whole reason they are two functions.
+    //
+    // THE RECT TABLE IS PER FRAME. It is indexed by node across the WHOLE forest,
+    // so clearing it per window would wipe the rects of every window painted
+    // earlier in the same frame; rects are what the hit test reads, so the earlier
+    // window would go dead to the mouse.
+    push(keep, `function tree_begin_frame(WidgetTree* t) -> void {{
+    while (len(t.rects) < len(t.nodes)) {{ push(t.rects, ui.Rect(0, 0, 0, 0)); }}
+    for 0..len(t.rects) : i {{ t.rects[i] = ui.Rect(0, 0, 0, 0); }}
+}}`);
+
+    // ONE ROOT INTO ONE RECT -- one window's worth of painting. Call
+    // tree_begin_frame first, once, however many roots follow.
+    //
+    // THE DISPLAY LIST IS PER WINDOW, which is why core_begin_frame is here and
+    // not beside the rect clear above. Each window PRESENTS this list and then the
+    // next window builds its own into it; reset once a frame instead and the
+    // second window would present its own draws stacked on top of the first's.
+    // With one window the two orders are indistinguishable, which is exactly why
+    // this is written down.
+    push(keep, `function tree_paint_root(WidgetTree* t, int root, ui.Rect r) -> void {{
+    core_begin_frame(&t.core);
+    if (root >= 0) {{ widget_paint(t, root, r); }}
+    // AFTER the tree, so the rects it reads are this frame's, and BEFORE the
+    // overlays, so a dialog still covers it. A drag cannot start under a
+    // trapping overlay, but one already in flight when a dialog opens must not
+    // draw over it.
+    //
+    // Only for the window the pointer is actually over: a drop preview drawn in
+    // every window would advertise a target in windows the cursor is nowhere near.
+    if (t.dragRoot == root) {{ paint_drop_preview(t); }}
+    // Overlays last, in list order, so later ones stack above earlier ones and
+    // both stack above the tree -- and only the ones belonging to THIS root, or a
+    // dialog opened over one window would be painted over all of them.
+    for 0..len(t.overlays) : i {{
+        if (t.overlays[i].root == root) {{ paint_overlay(t, t.overlays[i], r); }}
+    }}
+}}`);
+
+    // The whole-tree entry point for a caller that has one window: begin the frame, paint the primary root. It delegates rather than repeating
+    // either half, so a fix to one reaches both.
+    push(keep, `function tree_paint(WidgetTree* t, ui.Rect r) -> void {{
+    tree_begin_frame(t);
+    tree_paint_root(t, t.root, r);
+}}`);
+
+    // Deepest containing rect wins, because painting nests children strictly
+    // inside their parents. Reads paint output and dispatches on nothing.
+    push(keep, `function tree_depth(WidgetTree* t, int node) -> int {{
+    int d = 0;
+    int c = node;
+    while (c >= 0 && c < int(len(t.parent))) {{ c = t.parent[c]; ++d; }}
+    return d;
+}}`);
+
+    // Smallest containing rect wins; on a TIE, the DEEPER node wins.
+    //
+    // The tie is not a corner case, it is the normal shape of a wrapper: a Pane
+    // holds exactly one Tabs, so the two have the SAME rect, and "smallest
+    // area" cannot separate them. Strict `<` alone would hand the win to whichever
+    // was created first -- and `tree_fit` builds the wrapper BEFORE the child it
+    // wraps, so the Pane would shadow its own bar. A Pane declares no `drop`, so
+    // the release would answer Ignore and bubble up to the container, which
+    // splits: dropping a tab onto a split-out pane's bar would produce another
+    // pane instead of merging into it.
+    //
+    // Depth is the right separator because the rule this implements is DEEPEST
+    // containing rect. Equal rects mean the rects alone cannot say which is
+    // deeper, so the tree has to, and node-creation order is not a stand-in for
+    // it.
+    // CONFINED TO ONE WINDOW'S ROOT, and that is not an optimization.
+    //
+    // This scans the rect table, which holds every node in the FOREST -- and each
+    // window's rects are in ITS OWN client coordinates, every one of them anchored
+    // at (0, 0). So without the filter a click at (100, 50) in one window matches
+    // whichever node happens to be smallest and deepest at (100, 50) in ANY window,
+    // and the mouse silently operates on a window the user is not pointing at.
+    // Overlapping ranges are not a corner case here; two windows always overlap,
+    // because both start at the origin.
+    //
+    // `root < 0` means NO FILTER, the plain scan a single-window app and the
+    // widget tests want.
+    push(keep, `function widget_hit(WidgetTree* t, int root, int x, int y) -> int {{
+    int best = -1;
+    int bestArea = 0;
+    int bestDepth = -1;
+    for 0..len(t.rects) : i {{
+        ui.Rect q = t.rects[i];
+        if (q.w <= 0 || q.h <= 0) {{ continue; }}
+        if (x < q.x || y < q.y || x >= q.x + q.w || y >= q.y + q.h) {{ continue; }}
+        if (root >= 0 && tree_root_of(t, int(i)) != root) {{ continue; }}
+        int area = q.w * q.h;
+        if (best >= 0 && area > bestArea) {{ continue; }}
+        int depth = tree_depth(t, int(i));
+        if (best < 0 || area < bestArea || depth > bestDepth) {{
+            best = int(i);
+            bestArea = area;
+            bestDepth = depth;
+        }}
+    }}
+    return best;
+}}`);
+
+    // Overlays are ABOVE the tree, so they are searched topmost-first and a hit
+    // inside one wins outright. Without that, a tree node with a smaller rect
+    // would beat the overlay covering it -- the deepest-rect rule is correct
+    // WITHIN a layer and says nothing between layers.
+    // OVERLAYS BELONGING TO THIS WINDOW ONLY, for the same reason as the tree
+    // itself: an overlay raised over one window must not take clicks aimed at
+    // another. An overlay whose root is unset (-1) belongs to whoever is asking,
+    // so a tree built without windows needs no root bookkeeping.
+    push(keep, `function tree_hit(WidgetTree* t, int root, int x, int y) -> int {{
+    for 0..len(t.overlays) : i {{
+        size_t r = t.overlays.len() - 1 - i;
+        if (root >= 0 && t.overlays[r].root >= 0
+            && t.overlays[r].root != root) {{ continue; }}
+        int node = t.overlays[r].node;
+        int inside = subtree_hit(t, node, x, y);
+        if (inside >= 0) {{ return inside; }}
+    }}
+    return widget_hit(t, root, x, y);
+}}`);
+
+
+    // The deepest node of ONE subtree containing a point, or -1.
+    push(keep, `function subtree_hit(WidgetTree* t, int idx, int x, int y) -> int {{
+    if (idx < 0 || idx >= int(len(t.nodes))) {{ return -1; }}
+    ui.Rect r = tree_rect_of(t, idx);
+    if (r.w <= 0 || r.h <= 0) {{ return -1; }}
+    if (!mouse_in(r, x, y)) {{ return -1; }}
+    int[] kids = widget_visible_children(&t.nodes[idx]);
+    for 0..len(kids) : i {{
+        int deeper = subtree_hit(t, kids[i], x, y);
+        if (deeper >= 0) {{ return deeper; }}
+    }}
+    return idx;
+}}`);
+
+    // A drop is a hit test plus a bubble. Merging and splitting are both THIS
+    // call -- what differs is only what each container declared
+    // about its own children.
+    push(keep, `function tree_drop(WidgetTree* t, int root, int dragged, int x, int y) -> int {{
+    int hit = tree_hit(t, root, x, y);
+    if (hit < 0) {{ return -1; }}
+    return tree_bubble(t, hit, dragged, x, y);
+}}`);
+
+    char*[] srcs;
+    for 0..keep.len() : i { srcs.push(keep[i].data()); }
+    // `#@` is the LIST form of the source splice: one statement parsed per
+    // element. The singular `#src` parses exactly ONE statement, so a single
+    // string holding several declarations would silently yield only the first.
+    return quote { #@srcs; };
+}

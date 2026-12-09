@@ -1,0 +1,19 @@
+// mod1.phorm — exports generic struct Box<T> and functions on it
+
+export struct<T> Box {
+    T value;
+};
+
+function<T> Box(T val) -> Box<T> {
+    Box<T> result;
+    result.value = val;
+    return result;
+}
+
+export function<T> get(Box<T>* b) -> T {
+    return b.value;
+}
+
+export function<T> set(Box<T>* b, T val) -> void {
+    b.value = val;
+}

@@ -1,0 +1,43 @@
+// monitor() must RESOLVE in a program that imports NOTHING.
+//
+// The exit message crosses as `char*` + `size_t`, so `monitor`, `demonitor` and
+// `monitor_by_id` depend on no type and register unconditionally. Registered
+// behind the string type, they would fail to resolve in a program that never
+// imports `string`, with no diagnostic saying an import is missing.
+//
+// THIS FILE DELIBERATELY HAS NO IMPORTS, which is why it prints nothing and
+// reports through the exit code. If it ever needs an import to compile, a
+// privileged-type dependency has come back into the actor primitives.
+//
+// It checks that the names resolve and that install succeeds (`ref > 0`), not
+// death-notification DELIVERY (monitor_selftest.phorm and
+// actor_monitor_xmod_selftest.phorm cover that). Waiting for delivery here would
+// park the supervisor in `receive()`, so a closure that never fires would hang
+// the sweep rather than fail one test.
+
+actor mon_worker() receives int { int x = receive(); }
+
+// Set by the supervisor once install returns a live ref. One write from one
+// actor, one read from main after that actor is confirmed dead, so this is
+// not the unsynchronised-globals hazard.
+i64 g_installed = 0;
+
+actor mon_sup() receives i64 {
+    actor<mon_worker>* w = spawn(mon_worker);
+
+    // The closure takes the raw bytes and does not wrap them: wrapping is a
+    // choice Phorm code makes, not a cost the compiler imposes on every monitor.
+    i64 ref = monitor(w, closure(i64 r, ExitReason er, char* msg, size_t msg_len) -> void {
+        i64 ignored = r;
+    });
+
+    if (ref > 0) { g_installed = 1; }
+    send(w, 42);
+}
+
+function main() -> int {
+    actor<mon_sup>* s = spawn(mon_sup);
+    bool died = wait_for_actor(s, 5000);
+    if (!died) { return 1; }
+    return g_installed == 1 ? 0 : 1;
+}

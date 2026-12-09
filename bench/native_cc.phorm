@@ -1,0 +1,180 @@
+// The SINGLE definition of how the reference compilers are invoked.
+//
+// Shared by bench/native.phorm (the timing harness), bench/disasm.phorm (the
+// codegen diff) and bench/codegen_compare.phorm. A number produced by a tool
+// whose flags differ from the bench's is not evidence about the bench, and the
+// divergence is silent, so there is one copy.
+//
+// WHAT BELONGS HERE: anything that changes the CODE the reference emits. What
+// does not: output paths, source lists, -S vs -c, dump switches. Those are the
+// caller's job and differ legitimately per tool.
+//
+// EVERY FLAG HERE IS A FAIRNESS DECISION, not tuning. This bench compares
+// codegen, so an engine denied a transform the others get makes its row measure
+// policy instead of quality.
+
+import string;
+import array;
+
+// Which of the three reference toolchains. "gcc" and "clang" share the GNU-style
+// command line; "msvc" is entirely separate.
+export function cc_is_msvc(string style) -> bool { return style == "msvc"; }
+
+// The code-affecting flags for `style`, in the order they are passed.
+//
+// The Phorm side of the scalar comparison: every pass that manufactures vector code, off, as
+// cc_flags(style, false) turns the references' off. One list for every tool that compiles a
+// Phorm column beside them (native.phorm's binary, analyze.phorm's code_dump for
+// codegen_compare and disasm): a Phorm column compiled vectorized against scalar C++ is the
+// same drift this module exists to stop.
+export function phorm_scalar_flags() -> string[] {
+    string[] f;
+    for phorm_scalar_specs() : spec {
+        push(f, string("--flag"));
+        push(f, spec);
+    }
+    return f;
+}
+
+// The same set as `name=value` specs, for a tool that passes each as a `--flag` itself.
+export function phorm_scalar_specs() -> string[] {
+    string[] f;
+    for ["loop-vectorize=0", "late-loop-vectorize=0", "slp-vectorize=0", "loop-idiom-mask=0"] : fl {
+        push(f, string(fl));
+    }
+    return f;
+}
+
+// The reference compilers' auto-vectorizers off, and nothing else: the half of cc_flags(style,
+// false) that phorm_scalar_flags matches, for a tool that wants scalar code without the rest of
+// the codegen set (a compile-time comparison, where every other flag moves compile time).
+export function cc_novec_flags(string style) -> string[] {
+    string[] f;
+    if (style == "gcc") {
+        push(f, string("-fno-tree-vectorize"));
+        push(f, string("-fno-tree-slp-vectorize"));
+    } else {
+        push(f, string("-fno-vectorize"));
+        push(f, string("-fno-slp-vectorize"));
+    }
+    return f;
+}
+
+// How ONE comparison departs from the bench's reference build; the zero value is the bench.
+// `ub` drops -fwrapv (below), and answers one question only: how much of a gap to the
+// reference is C's signed-overflow UB, i.e. transforms Phorm's wrap semantics forbid. A
+// column built with it compares different semantics, so it is never the bench's number.
+// `extra` are flags appended after the set (`-mprefer-vector-width=512`, a vector width the
+// bench's `-march=native` does not pick on its own). cc_flags_variant_text states both.
+export struct CcVariant {
+    bool ub;
+    string[] extra;
+}
+
+// `vectorize` = keep the auto-vectorizer on (a real-world -O2; -O3 for gcc, below). Off is the
+// default, the scalar codegen comparison; phorm_scalar_flags turns Phorm's off to match.
+export function cc_flags(string style, bool vectorize) -> string[] {
+    CcVariant bench;
+    return cc_flags_variant(style, vectorize, bench);
+}
+
+export function cc_flags_variant(string style, bool vectorize, const CcVariant variant) -> string[] {
+    string[] f = cc_flags_base(style, vectorize, variant.ub);
+    for variant.extra : x { push(f, *x); }
+    return f;
+}
+
+function cc_flags_base(string style, bool vectorize, bool ub) -> string[] {
+    string[] f;
+    if (cc_is_msvc(style)) {
+        push(f, string("/O2"));
+        push(f, string("/nologo"));
+        push(f, string("/EHsc"));
+        // MSVC has no switch to disable auto-vectorization. The kernels carry a
+        // guarded `#pragma loop(no_vector)` that this macro turns on instead --
+        // which is why it cannot reach a loop the compiler MANUFACTURES from
+        // recursion, and why those rows are marked vectorized-n/a rather than
+        // compared.
+        if (!vectorize) { push(f, string("/DPHORM_NOVEC")); }
+        // The vectorized columns target the host ISA, as Phorm's JIT does: without it
+        // every vectorizer is held to SSE2 (two doubles a vector, no FMA). MSVC has no
+        // -march=native; AVX2 is the host's level (and the comparison's).
+        if (vectorize) { push(f, string("/arch:AVX2")); }
+        return f;
+    }
+
+    // The host ISA for the vectorized columns (see the MSVC note above).
+    if (vectorize) { push(f, string("-march=native")); }
+
+    // gcc's -O2 vectorizer runs the `very-cheap` cost model (gcc 12+), which never
+    // versions a loop for aliasing: with two unrelated pointer arguments -- every
+    // matmul kernel -- it vectorizes nothing, so a "vectorized" gcc column at -O2 is
+    // scalar code. -O3 uses the dynamic cost model. Measured on matmul.cpp, gcc 16.1:
+    // 0 loops at -O2, tiled64 at -O3.
+    push(f, string((vectorize && style == "gcc") ? "-O3" : "-O2"));
+    // C++20 because the cpp_std twins need it: `bits.hpp` calls `std::countl_zero`,
+    // which is C++20, so at c++17 every twin reaching it fails with "'countl_zero' is
+    // not a member of 'std'" (codegen_compare would report `gcc: SKIP` for the WHOLE
+    // cpp_std corpus). Set HERE, in the one shared definition, rather than appended
+    // per caller, so every tool compiles the corpus as cpp_std_compile.phorm does (it
+    // appends -std=c++20 after this list).
+    push(f, string("-std=c++20"));
+
+    // MATCH PHORM'S ARITHMETIC SEMANTICS. Phorm pins signed overflow to wrap; C
+    // and C++ leave it undefined, and gcc and clang exploit that to derive value
+    // ranges. On hmap that single difference lets them delete an `if (h < 0)`
+    // guard AND the index sign-extension: measured, `g++ -O2` emits zero guard
+    // instructions and `g++ -O2 -fwrapv` emits four and restores the `movslq`;
+    // clang is identical. Without this flag the table reports that difference as
+    // a Phorm codegen deficit -- under matched semantics Phorm's hmap_lookup_sum
+    // is 43 instructions to gcc -fwrapv's 55.
+    //
+    // Never off for the bench: the bench exists to compare CODEGEN, and a column compiling
+    // different semantics is not comparing codegen. Off (CcVariant.ub) only to ask how much of
+    // a gap IS that difference -- a ladder against the UB build, beside the -fwrapv one, with
+    // the flags printed. MSVC has no counterpart --
+    // `/d2UndefIntOverflow-` is rejected outright by 19.51 -- and it DOES exploit
+    // signed-overflow UB in address arithmetic: it keeps hmap's guard, but in
+    // matmul tiled it folds `C[i*n + j + 1]` to `[base + sext(i*n + j)*8 + 8]`,
+    // one widen per four elements, which wrap semantics forbid. Read the msvc
+    // column of an indexing-heavy row as UB-assisted.
+    if (!ub) { push(f, string("-fwrapv")); }
+
+    // MATCH PHORM'S UNROLLING -- gcc only.
+    //
+    // gcc does not unroll runtime-trip loops at -O2, and (verified) not at -O3
+    // either: -O3 adds thirteen optimizers but not this one. triangular_nest is
+    // 43 instructions at -O2, 44 at -O3, and 115 with this flag. clang's
+    // unroller runs at BOTH levels (`loop-unroll<O2>` / `loop-unroll<O3>` in its
+    // pipeline) and MSVC unrolls at /O2, so without this gcc is the ONLY engine
+    // measured un-unrolled, and the effect is corpus-wide -- iter_sum_n -77%,
+    // nested_ct -75%, call_overhead -41%.
+    //
+    // Do NOT "fix" this by moving the gcc column to -O3; it does nothing. Do NOT trust `g++ -Q --help=optimizers`, which
+    // reports -funroll-loops [enabled] at both levels while the emitted code
+    // says otherwise -- the real gate is the --param thresholds this flag
+    // raises. Compile and count.
+    if (style == "gcc") { push(f, string("-funroll-loops")); }
+
+    if (!vectorize) {
+        for cc_novec_flags(style) : nv { push(f, nv); }
+    }
+    return f;
+}
+
+// One-line rendering of the flag set, for a tool that wants to STATE what it
+// measured. A table whose flags are invisible hides a drift.
+export function cc_flags_text(string style, bool vectorize) -> string {
+    CcVariant bench;
+    return cc_flags_variant_text(style, vectorize, bench);
+}
+
+export function cc_flags_variant_text(string style, bool vectorize, const CcVariant variant) -> string {
+    string[] f = cc_flags_variant(style, vectorize, variant);
+    string s;
+    for f : x {
+        if (!empty(s)) { s += string(" "); }
+        s += x;
+    }
+    return s;
+}

@@ -1,0 +1,104 @@
+// program_determinism_image_selftest.phorm -- an AOT image is the same bytes whatever the module
+// cache held when it was built (program_determinism_selftest has the dump checks).
+//
+// IMAGE. A module loaded from its pmod brings its types -- and with them members and
+// specializations a fresh compile of it registers only on demand -- so an image ordered by
+// compile order, or with ids numbered over the whole registry, differs between a cold and a
+// warm build. The link barrier numbers the program's live callables first and an image places
+// its functions in id order, so the object and the image are the same byte for byte.
+//
+// ONE CONFIG: every check compares the output of child compiles (program_determinism_selftest).
+// selftest-configs: jit-O2
+import string;
+import array;
+import fs;
+import testkit;
+import test_env;
+
+// The bytes of `path`, or empty (with a message) when it cannot be read.
+function file_bytes(string path) -> u8[] {
+    FsResult<u8[]> r = read_bytes(path);
+    u8[] none;
+    if (r.tag == FsResult<u8[]>::error) {
+        print(`  cannot read {path}: {r.error}`);
+        return none;
+    }
+    return move(r.ok);
+}
+
+function same_bytes(string a, string b) -> bool {
+    u8[] x = file_bytes(a);
+    u8[] y = file_bytes(b);
+    if (len(x) == size_t(0) || len(x) != len(y)) { return false; }
+    for 0..len(x) : i { if (x[i] != y[i]) { return false; } }
+    return true;
+}
+
+// `src` built as an image cold (every module from source, no stamp: see program_determinism's
+// all-cold compile), then warm, into `dir`: are the objects and the images the same bytes? The
+// cold build names four compile threads: the runner gives each test one (PHORM_PARALLEL_THREADS)
+// and its children inherit it, 10.5 s for the cold sqlite image against 2.6 s.
+function same_cold_warm_image(string what, string src, string dir) -> int {
+    int fails = 0;
+    string coldExe = join(dir, "cold.exe");
+    string warmExe = join(dir, "warm.exe");
+    PhormRun c = run_phorm([string("-O2"), string("--flag"), string("parallel-threads=4"),
+                            string("--flag"), string("force-recompile=1"),
+                            string("--flag"), string("recompile-since="), string("--aot"), src,
+                            string("-o"), coldExe]);
+    PhormRun w = run_phorm([string("-O2"), string("--aot"), src, string("-o"), warmExe]);
+    fails += ok(`{what}: both images built`, c.ran && w.ran && c.exitCode == 0 && w.exitCode == 0);
+    #if (PLATFORM == "Windows")
+    const string obj = ".obj";
+    #else
+    const string obj = string(".o");
+    #endif
+    fails += ok(`{what}: the objects are the same bytes`,
+                same_bytes(join(dir, string("cold") + obj), join(dir, string("warm") + obj)));
+    fails += ok(`{what}: the images are the same bytes`, same_bytes(coldExe, warmExe));
+    return fails;
+}
+
+function same_image(string what, string input) -> int {
+    string dir = scratch_dir("program_determinism_aot");
+    int fails = same_cold_warm_image(what, join(join(scripts_dir(), "selftests"), input), dir);
+    must(remove_all(dir));
+    return fails;
+}
+
+// A program linking a STATIC LIBRARY: a table sized by the whole registry, which a cold
+// compile and a warm one fill differently, would make its image differ. What the archive's
+// code reaches -- the functions it calls, what it names through the table -- is live at the
+// link barrier, and the table holds the live ids alone. The library is built over std, so a warm
+// compile's extra registrations are there to leak in.
+function same_library_image(string what) -> int {
+    int fails = 0;
+    string dir = scratch_dir("program_determinism_lib");
+    string lib = join(dir, "pdlib.phorm");
+    string prog = join(dir, "pdmain.phorm");
+    must(write_text(lib, string("import string;\nimport array;\n") +
+               "export function pd_join(int n) -> int {\n" +
+               "    string[] parts;\n    for 0..n : i { parts.push(to_string(i)); }\n" +
+               "    string s;\n    for parts : p { s += *p; }\n    return int(len(s));\n}\n"));
+    must(write_text(prog, string("import pdlib;\nimport string;\n") +
+               "function main() -> int { return int(len(to_string(pd_join(12)))) - 2; }\n"));
+    #if (PLATFORM == "Windows")
+    const string archive = join(dir, "pdlib.lib");
+    #else
+    const string archive = join(dir, string("libpdlib.a"));
+    #endif
+    PhormRun built = run_phorm([string("-O2"), string("--aot-static"), lib, string("-o"), archive]);
+    fails += ok(`{what}: the library builds`, built.ran && built.exitCode == 0);
+    if (built.ran && built.exitCode != 0) { print(built.out + built.err); }
+    fails += same_cold_warm_image(what, prog, dir);
+    must(remove_all(dir));
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(7);
+    int fails = 0;
+    fails += same_image("AOT image, cold vs warm", "sqlite_selftest.phorm");
+    fails += same_library_image("AOT image over a static library, cold vs warm");
+    return fails;
+}

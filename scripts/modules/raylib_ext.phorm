@@ -1,0 +1,72 @@
+// raylib_ext -- the hand-written half of the raylib binding.
+//
+// `raylib` itself is GENERATED from raylib.h by scripts/bindgen/gen_raylib.phorm
+// and is overwritten on every regeneration, so nothing hand-written may live
+// there. Everything a header cannot express -- operators, constructors,
+// conveniences -- belongs here.
+//
+// This is deliberately small. bindgen generates FLAG_*, SHADER_UNIFORM_*,
+// TEXTURE_FILTER_*, the Vector2/Color/Rectangle structs, and even the colour
+// constants, since it resolves raylib's CLITERAL(Color){...} compound
+// literals. What is left is the five things below.
+
+import std;
+import raylib;
+
+// ---------------------------------------------------------------------------
+// Vector2 arithmetic
+// ---------------------------------------------------------------------------
+//
+// raymath.h has these, but as `static inline` functions -- a header-only body
+// with no exported symbol, so there is nothing for bindgen to bind and nothing
+// in the DLL to call. Written here rather than bound.
+
+export operator + (Vector2 a, Vector2 b) -> Vector2 {
+    Vector2 r;
+    r.x = a.x + b.x;
+    r.y = a.y + b.y;
+    return r;
+}
+
+export operator - (Vector2 a, Vector2 b) -> Vector2 {
+    Vector2 r;
+    r.x = a.x - b.x;
+    r.y = a.y - b.y;
+    return r;
+}
+
+export operator * (Vector2 v, float s) -> Vector2 {
+    Vector2 r;
+    r.x = v.x * s;
+    r.y = v.y * s;
+    return r;
+}
+
+// No constructors here, deliberately. A constructor for type T must live in
+// T's OWN module -- measured: operators and plain functions resolve across
+// modules, `Vector2(x, y)` defined here does not -- and T's module is the
+// generated file, which is overwritten. Struct-literal syntax needs no
+// constructor and works from anywhere: `Vector2{x, y}`, `Rectangle{x, y, w, h}`,
+// including in an argument or expression position.
+
+// ---------------------------------------------------------------------------
+// Colour helpers
+// ---------------------------------------------------------------------------
+
+// Sugar for `Color{r, g, b, a}`. It is NOT a reimplementation of anything raylib provides --
+// raylib has no four-component constructor, because in C that is what a
+// compound literal is for.
+// The casts are load-bearing: `Color{200, 100, 50, 255}` compiles because
+// integer LITERALS are size-polymorphic, but an `int` variable still needs an
+// explicit narrow to u8. That is also the ergonomic reason to keep this --
+// callers pass ints and get the narrowing once, here.
+export function rgba(int r, int g, int b, int a) -> Color {
+    return Color{u8(r), u8(g), u8(b), u8(a)};
+}
+
+// NO hex<->Color helpers here. raylib already has GetColor() and ColorToInt()
+// (GetColor(0x11223344) gives r=17,g=34,b=51,a=68). A second hex convention
+// in one codebase is a bug generator, and the library's is the one that
+// matches its own constants and documentation.
+//
+// Use GetColor(0xRRGGBBAA) and ColorToInt(color).

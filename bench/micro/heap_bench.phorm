@@ -1,0 +1,310 @@
+// heap_bench.phorm -- the hole-walk sift against the naive one, and binary against 4-ary.
+//
+// THE QUESTION. `pop_heap` sifts the HOLE to the bottom at one comparison per
+// level and then sifts the value back up (libstdc++'s `__adjust_heap`), while
+// the naive sift-down compares the moved element against BOTH children at
+// every level. Roughly half the comparisons, in theory.
+//
+// WHY IT MIGHT NOT WIN. The hole-walk always descends to the BOTTOM, then sifts
+// up; the naive sift stops as soon as the element is in place. On data where
+// elements settle early the hole-walk does strictly more moves, and it trades
+// comparisons for those moves. Which side wins depends on the relative cost, and
+// for an `int` with an inlined `<` a comparison is nearly free -- so the naive
+// version could easily be faster HERE while the hole-walk wins for an expensive
+// comparator. Both are measured below.
+//
+// FAIRNESS. Both paths take the same unsorted array to fully sorted:
+//   naive     : heapsort_naive(a, 0, n, less)       -- heapify + drain on _sift_down_c
+//   hole-walk : _heapsort_c(a, 0, n, less)          -- the same loops on _sift_hole_c
+// The data is regenerated identically per round per path, and each path is
+// checked with is_sorted so a broken path cannot post a fast time.
+import algorithm;
+import array;
+import string;
+
+// THE NAIVE REFERENCE LIVES HERE, not in the module: `_heapsort_c` uses the hole
+// walk, so the module does not contain the thing being compared against. Keeping
+// the reference in the bench means the A/B stays reproducible and the module
+// carries no dead production path -- it is built on `_sift_down_c`, which
+// `algorithm` exports as the readable statement of the invariant.
+function<T, C> heapsort_naive(T arr, size_t lo, size_t hi, C less) -> void {
+    size_t n = hi - lo;
+    if (n < 2) { return; }
+    size_t i = lo + n / 2;
+    while (i > lo) {
+        --i;
+        _sift_down_c(arr, lo, i, hi, less);
+    }
+    size_t end = hi;
+    while (end > lo + 1) {
+        --end;
+        swap(arr, lo, end);
+        _sift_down_c(arr, lo, lo, end, less);
+    }
+}
+
+// Same LCG as sort_bench, so the inputs are comparable across benchmarks.
+function fill_random(int[] a, int n, int seed0) -> void {
+    clear(a);
+    reserve(a, n);
+    int seed = seed0;
+    for 0..n : i {
+        seed = seed * 1103515245 + 12345;
+        push(a, seed);
+    }
+}
+
+// --- the two orderings under test -------------------------------------------
+//
+// A cheap comparator (inlined integer `<`) and an EXPENSIVE one, because the
+// hole-walk's whole argument is that it trades moves for comparisons. If the
+// two disagree, comparator cost is the deciding variable and the answer is
+// "depends", which is itself the finding.
+
+function<T> cheap_less(T a, T b) -> bool { return a < b; }
+
+// Deliberately costly, but a VALID strict weak ordering: it does the expensive
+// work and then returns plain `a < b`, so the result is identical to the cheap
+// comparator's and `is_sorted` remains a legitimate check.
+//
+// Something like `(a ^ (x & 7)) < (b ^ (y & 7))` on LCG-derived bits is not
+// transitive: both paths produce unsorted output and the timings mean nothing.
+// An invalid comparator does not announce itself: it produces plausible numbers,
+// and only the sortedness guard separates them from a measurement.
+//
+// `keep` is accumulated into the result so the loop cannot be folded away.
+function expensive_less(int a, int b) -> bool {
+    int x = a;
+    int y = b;
+    for 0..6 : k {
+        x = x * 1103515245 + 12345;
+        y = y * 1103515245 + 12345;
+    }
+    int keep = (x ^ y) & 1;
+    if (keep == 2) { return a > b; }   // never taken; defeats folding
+    return a < b;
+}
+
+// --- one measured pair ------------------------------------------------------
+
+function run_pair(int n, int rounds, bool costly) -> void {
+    double best_naive = 1000000.0;
+    double best_hole  = 1000000.0;
+    int bad = 0;
+
+    for 0..rounds : r {
+        int[] a;
+        fill_random(a, n, 12345 + r);
+        u64 t0 = timer_start();
+        if (costly) {
+            heapsort_naive(a, 0, len(a), lambda(int x, int y) -> bool { return expensive_less(x, y); });
+        } else {
+            heapsort_naive(a, 0, len(a), lambda(int x, int y) -> bool { return x < y; });
+        }
+        double ms0 = timer_elapsed_ms(t0);
+        if (!is_sorted(a)) { bad += 1; }
+        if (ms0 < best_naive) { best_naive = ms0; }
+
+        int[] b;
+        fill_random(b, n, 12345 + r);
+        u64 t1 = timer_start();
+        // The PRODUCTION path: `_heapsort_c` is introsort's fallback and uses
+        // the hole walk, so this measures the shipped code rather than an
+        // equivalent built from make_heap + sort_heap.
+        if (costly) {
+            _heapsort_c(b, 0, len(b), lambda(int x, int y) -> bool { return expensive_less(x, y); });
+        } else {
+            _heapsort_c(b, 0, len(b), lambda(int x, int y) -> bool { return x < y; });
+        }
+        double ms1 = timer_elapsed_ms(t1);
+        if (!is_sorted(b)) { bad += 1; }
+        if (ms1 < best_hole) { best_hole = ms1; }
+    }
+
+    string tag = costly ? string("costly-cmp") : string("cheap-cmp");
+    double delta = (best_hole - best_naive) / best_naive * 100.0;
+    print(`  n={n} {tag}: naive-sift {best_naive}ms  hole-walk {best_hole}ms  delta {delta}%  (bad={bad})`);
+    print(`BENCHRESULT heap_bench.naive_{n}_{tag} {best_naive} ms`);
+    print(`BENCHRESULT heap_bench.holewalk_{n}_{tag} {best_hole} ms`);
+}
+
+// --- 4-ary heap ----------------------------------------------------------------
+//
+// LaMarca & Ladner 1996 is the origin of "4-ary is better", but later work found
+// it depends on cache configuration and on which heuristics are applied, so it
+// needs a benchmark rather than a reputation.
+//
+// Children of i are 4i+1 .. 4i+4; parent is (i-1)/4. The tree is half the depth
+// of a binary heap (log4 vs log2), so sift-down does half as many levels -- but
+// each level compares FOUR children instead of two, so the comparison count is
+// roughly unchanged and the win, if any, is purely that the four children share
+// a cache line.
+// Costly-comparator twin of the 4-ary sift. The arity trade is comparisons
+// against cache misses -- binary hole-walk does ~1 comparison per level over
+// log2(n) levels, 4-ary does ~3 over log4(n), i.e. ~1.5*log2(n). So 4-ary buys
+// cache locality by SPENDING comparisons, which is the opposite side of the
+// trade the hole walk just won. With a cheap inlined `<` that is a good deal;
+// with a closure (an indirect call, the common case in Phorm) it may not be. Measured rather than assumed.
+function sift_down_4ary_costly(int[] a, size_t lo, size_t node, size_t hi) -> void {
+    size_t n = hi - lo;
+    size_t i = node - lo;
+    while (true) {
+        size_t first = 4 * i + 1;
+        if (first >= n) { break; }
+        size_t best = first;
+        size_t last = first + 4;
+        if (last > n) { last = n; }
+        size_t c = first + 1;
+        while (c < last) {
+            if (expensive_less(a[lo + best], a[lo + c])) { best = c; }
+            ++c;
+        }
+        if (!expensive_less(a[lo + i], a[lo + best])) { break; }
+        int t = a[lo + i];
+        *(begin(a) +@ (lo + i)) = a[lo + best];
+        *(begin(a) +@ (lo + best)) = t;
+        i = best;
+    }
+}
+
+function heapsort_4ary_costly(int[] a) -> void {
+    size_t n = len(a);
+    if (n < 2) { return; }
+    size_t i = n / 4 + 1;
+    while (i > 0) {
+        --i;
+        sift_down_4ary_costly(a, 0, i, n);
+    }
+    size_t end = n;
+    while (end > 1) {
+        --end;
+        int t = a[0];
+        *(begin(a) +@ 0) = a[end];
+        *(begin(a) +@ end) = t;
+        sift_down_4ary_costly(a, 0, 0, end);
+    }
+}
+
+function run_arity_costly(int n, int rounds) -> void {
+    double best2 = 1000000.0;
+    double best4 = 1000000.0;
+    int bad = 0;
+    for 0..rounds : r {
+        int[] a;
+        fill_random(a, n, 777 + r);
+        u64 t0 = timer_start();
+        make_heap(a, lambda(int x, int y) -> bool { return expensive_less(x, y); });
+        sort_heap(a, lambda(int x, int y) -> bool { return expensive_less(x, y); });
+        double ms0 = timer_elapsed_ms(t0);
+        if (!is_sorted(a)) { bad += 1; }
+        if (ms0 < best2) { best2 = ms0; }
+
+        int[] b;
+        fill_random(b, n, 777 + r);
+        u64 t1 = timer_start();
+        heapsort_4ary_costly(b);
+        double ms1 = timer_elapsed_ms(t1);
+        if (!is_sorted(b)) { bad += 1; }
+        if (ms1 < best4) { best4 = ms1; }
+    }
+    double delta = (best4 - best2) / best2 * 100.0;
+    print(`  n={n} arity costly-cmp: binary(hole-walk) {best2}ms  4-ary {best4}ms  delta {delta}%  (bad={bad})`);
+}
+
+function sift_down_4ary(int[] a, size_t lo, size_t node, size_t hi) -> void {
+    size_t n = hi - lo;
+    size_t i = node - lo;
+    while (true) {
+        size_t first = 4 * i + 1;
+        if (first >= n) { break; }
+        size_t best = first;
+        size_t last = first + 4;
+        if (last > n) { last = n; }
+        size_t c = first + 1;
+        while (c < last) {
+            if (a[lo + best] < a[lo + c]) { best = c; }
+            ++c;
+        }
+        if (!(a[lo + i] < a[lo + best])) { break; }
+        int t = a[lo + i];
+        *(begin(a) +@ (lo + i)) = a[lo + best];
+        *(begin(a) +@ (lo + best)) = t;
+        i = best;
+    }
+}
+
+function heapsort_4ary(int[] a) -> void {
+    size_t n = len(a);
+    if (n < 2) { return; }
+    size_t i = n / 4 + 1;
+    while (i > 0) {
+        --i;
+        sift_down_4ary(a, 0, i, n);
+    }
+    size_t end = n;
+    while (end > 1) {
+        --end;
+        int t = a[0];
+        *(begin(a) +@ 0) = a[end];
+        *(begin(a) +@ end) = t;
+        sift_down_4ary(a, 0, 0, end);
+    }
+}
+
+function run_arity(int n, int rounds) -> void {
+    double best2 = 1000000.0;
+    double best4 = 1000000.0;
+    int bad = 0;
+
+    for 0..rounds : r {
+        int[] a;
+        fill_random(a, n, 999 + r);
+        // 0-BASED binary, to match the 4-ary path's indexing. Using the
+        // range-aware `_heapsort_c` here would have compared arity AND `lo +`
+        // index arithmetic at once, and the arithmetic alone is worth about half
+        // the hole-walk's gain (measured above) -- enough to fake an arity win.
+        u64 t0 = timer_start();
+        make_heap(a, lambda(int x, int y) -> bool { return x < y; });
+        sort_heap(a, lambda(int x, int y) -> bool { return x < y; });
+        double ms0 = timer_elapsed_ms(t0);
+        if (!is_sorted(a)) { bad += 1; }
+        if (ms0 < best2) { best2 = ms0; }
+
+        int[] b;
+        fill_random(b, n, 999 + r);
+        u64 t1 = timer_start();
+        heapsort_4ary(b);
+        double ms1 = timer_elapsed_ms(t1);
+        if (!is_sorted(b)) { bad += 1; }
+        if (ms1 < best4) { best4 = ms1; }
+    }
+
+    double delta = (best4 - best2) / best2 * 100.0;
+    print(`  n={n} arity: binary(hole-walk) {best2}ms  4-ary {best4}ms  delta {delta}%  (bad={bad})`);
+    print(`BENCHRESULT heap_bench.binary_{n} {best2} ms`);
+    print(`BENCHRESULT heap_bench.fourary_{n} {best4} ms`);
+}
+
+function main() -> int {
+    print("heap: naive sift-down (_heapsort_c, introsort fallback) vs hole-walk (make_heap+sort_heap)");
+    print("best-of-rounds, identical inputs per path");
+
+    run_pair(10000,  7, false);
+    run_pair(100000, 7, false);
+    run_pair(500000, 5, false);
+
+    run_pair(10000,  7, true);
+    run_pair(100000, 5, true);
+
+    print("");
+    print("4-ary vs binary (plan item 4, 'Deferred with the reason corrected')");
+    run_arity(10000,  7);
+    run_arity(100000, 7);
+    run_arity(500000, 5);
+    // The deciding variable: 4-ary buys cache locality by spending comparisons,
+    // so an expensive comparator is where it should lose if it loses anywhere.
+    run_arity_costly(10000,  7);
+    run_arity_costly(100000, 5);
+
+    return 0;
+}

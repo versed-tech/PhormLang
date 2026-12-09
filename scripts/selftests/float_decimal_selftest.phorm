@@ -1,0 +1,238 @@
+// float_decimal_selftest -- decimal_to_f64 against strtod (correctly rounded), bit for bit, on
+// every input it decides: random decimals of 1 to 19 digits across the whole exponent range; the
+// same with q in [-27, -17], where this table's entries are the stated construction and
+// simdjson's are not; random doubles' shortest text (the
+// round-trip a writer depends on, and inputs near the rounding boundaries); and fixed edge
+// cases (subnormals, the largest double, past the range, 2^53, halfway points); and the writer.
+// COMPILED ONLY: 60,000 writes and their exact big-integer checks (20 s interpreted).
+// selftest-configs: jit-O0 jit-O2
+import string;
+import array;
+import rng;
+import memory;
+import bits;
+import bignat;
+import float_decimal;
+import testkit;
+
+struct Tally {
+    size_t compared;
+    size_t decided;
+    size_t differ;
+    string first;
+}
+
+function strtod_bits(const string text) -> u64 {
+    double d = 0.0;
+    if (!parse_double(text, &d)) { panic(`float_decimal_selftest: strtod refused {text}`); }
+    return bit_cast<u64>(d);
+}
+
+function check(Tally* t, const string text) -> void {
+    t.compared += 1;
+    double d = 0.0;
+    if (!decimal_text_to_f64(data(text), len(text), &d)) { return; }
+    t.decided += 1;
+    const u64 got = bit_cast<u64>(d);
+    const u64 want = strtod_bits(text);
+    if (got != want) {
+        if (t.differ == 0) {
+            t.first = text;
+            t.first << " -> " << to_hex(size_t(got)) << ", strtod " << to_hex(size_t(want));
+        }
+        t.differ += 1;
+    }
+}
+
+function note(Tally* t, const string text, const string bits) -> void {
+    if (t.differ == 0) {
+        t.first = text;
+        t.first << " for bits " << bits;
+    }
+    t.differ += 1;
+}
+
+// v (> 0) rounded to p significant digits exactly, by big integers alone: the digits, with
+// `*e10` the decimal exponent of the first.
+function exact_round(double v, i64 p, i64* e10) -> u64 {
+    const u64 bits = bit_cast<u64>(v);
+    const i64 be = i64((bits >> 52) & 0x7FF);
+    const u64 frac = bits & ((u64(1) << 52) - 1);
+    const u64 m = be == 0 ? frac : frac | (u64(1) << 52);
+    const i64 e2 = be == 0 ? -1074 : be - 1075;
+    // floor(log10 v), found by trying: the exact quotient for exponent e has p digits.
+    i64 e = i64((i64(bit_width(m)) - 1 + e2) * 78913) >> 18;
+    while (true) {
+        const i64 k = p - 1 - e;
+        BigNat num = bignat(m);
+        BigNat den = bignat(1);
+        if (k >= 0) { for 0..k : i { mul_small(&num, 10); } } else { den = pow_small(10, -k); }
+        if (e2 >= 0) { shl(&num, e2); } else { shl(&den, -e2); }
+        BigNat q;
+        BigNat r;
+        divmod(num, den, &q, &r);
+        BigNat lo = pow_small(10, p - 1);
+        BigNat hi = pow_small(10, p);
+        if (cmp(q, lo) < 0) {
+            e -= 1;
+            continue;
+        }
+        if (cmp(q, hi) >= 0) {
+            e += 1;
+            continue;
+        }
+        u64 d = to_u64(q);
+        shl1(&r);
+        const int c = cmp(r, den);
+        if (c > 0 || (c == 0 && (d & 1) == 1)) { d += 1; }
+        if (d == to_u64(hi)) {
+            d = to_u64(lo);
+            e += 1;
+        }
+        *e10 = e;
+        return d;
+    }
+    return 0;
+}
+
+// Whether `text` is the definition's: for p = 15, 16, 17, v's exact p-digit rounding, the first
+// strtod reads back -- compared as digits and exponent (decimal_parts), trailing zeros dropped.
+function matches_oracle(double v, const string text) -> bool {
+    const bool negative = v < 0.0;
+    const double a = negative ? -v : v;
+    for 15..18 : pp {
+        const i64 p = i64(pp);
+        i64 e10 = 0;
+        u64 d = exact_round(a, p, &e10);
+        string candidate = negative ? "-" : "";
+        candidate << d << "e" << e10 - p + 1;
+        if (p < 17 && strtod_bits(candidate) != bit_cast<u64>(v)) { continue; }
+        u64 w = 0;
+        i64 q = 0;
+        bool neg = false;
+        decimal_parts(data(text), len(text), &w, &q, &neg);
+        u64 w_exact = 0;
+        i64 q_exact = 0;
+        bool neg_exact = false;
+        decimal_parts(data(candidate), len(candidate), &w_exact, &q_exact, &neg_exact);
+        while (w_exact != 0 && w_exact % 10 == 0) {
+            w_exact /= 10;
+            q_exact += 1;
+        }
+        while (w != 0 && w % 10 == 0) {
+            w /= 10;
+            q += 1;
+        }
+        return w == w_exact && q == q_exact && neg == neg_exact;
+    }
+    return false;
+}
+
+function report(const string label, const Tally t) -> int {
+    string l = label;
+    l << " (" << t.decided << " of " << t.compared << " decided, " << t.differ << " differ)";
+    if (t.differ != 0) { print(`    first: {t.first}`); }
+    return ok(l, t.differ == 0 && t.decided > 0);
+}
+
+// A random decimal of 1..19 digits, its exponent drawn from [lo, hi].
+function random_decimal(Rng* r, i64 lo, i64 hi) -> string {
+    string s;
+    if (r.next_bool(0.5)) { s << "-"; }
+    const int digits = r.next_int(1, 19);
+    s += char('1' + r.next_int(0, 8));
+    for 1..digits : i { s += char('0' + r.next_int(0, 9)); }
+    s << "e" << lo + i64(r.next_below(u64(hi - lo + 1)));
+    return s;
+}
+
+function main() -> int {
+    expect_checks(8);
+    int fails = 0;
+    Rng r;
+    r.seed(20261122);
+
+    Tally wide;
+    for 0..20000 : i { check(&wide, random_decimal(&r, -350, 320)); }
+    fails += report("random decimals, every exponent", wide);
+
+    Tally rows;
+    for 0..20000 : i { check(&rows, random_decimal(&r, -46, -17)); }
+    fails += report("random decimals, q in [-27, -17] once normalized", rows);
+
+    Tally doubles;
+    for 0..20000 : i {
+        const u64 bits = r.next();
+        const double d = bit_cast<double>(bits);
+        if (d != d || d - d != 0.0) { continue; }   // NaN or an infinity
+        check(&doubles, to_string_shortest(d));
+    }
+    fails += report("random doubles' shortest round-trip text", doubles);
+
+    Tally edges;
+    const string[] fixed = [
+        "0", "-0", "0e300", "1", "-1", "9007199254740991", "9007199254740992", "9007199254740993",
+        "1e22", "1e23", "1.7976931348623157e308", "1.7976931348623158e308", "4.9406564584124654e-324",
+        "2.4703282292062327e-324", "2.4703282292062328e-324", "2.2250738585072011e-308",
+        "2.2250738585072014e-308", "1e-400", "1e400", "123456789012345678e-30", "0.1", "0.2", "0.3",
+        "7.2057594037927933e16", "9223372036854775807", "18446744073709551615", "1e-342", "1e308",
+        "8.98846567431158e307", "5e-324", "1.5e-323", "3.141592653589793", "2.718281828459045e-5"
+    ];
+    for fixed : f { check(&edges, *f); }
+    fails += report("fixed edge cases", edges);
+
+    // The writer, f64_shortest_text: C's %.15g / %.16g / %.17g, the first that reads back,
+    // correctly rounded -- on random bit patterns (every exponent, subnormals included), on values
+    // of ordinary size (coordinates, prices), and on powers of two and ten, whose decimal
+    // neighbours straddle the rounding boundaries. Every text reads back (strtod). Its digits are
+    // those of the definition computed exactly (`oracle`: big integers, strtod) wherever it differs
+    // from printf's text, and on a sample of the rest; everywhere else printf's text is the
+    // reference, byte for byte, formatting included. (msvcrt's printf is not correctly rounded:
+    // about 0.8% of doubles differ on Windows, none on Linux.)
+    Tally back;
+    Tally exact;
+    Tally text;
+    double[] values;
+    for 0..30000 : i { push(values, bit_cast<double>(r.next())); }
+    for 0..30000 : i { push(values, (r.next_double() - 0.5) * 400.0); }
+    for 0..2000 : i { push(values, double(i64(r.next() >> 11)) / 1048576.0); }
+    for -1074..1024 : e { push(values, bit_cast<double>(u64(e + 1075) << 52)); }
+    for -320..309 : e {
+        double x = 0.0;
+        string pow10 = "1e";
+        pow10 << e;
+        if (parse_double(pow10, &x)) { push(values, x); }
+    }
+    push(values, bit_cast<double>(u64(1)));
+    push(values, bit_cast<double>(0x7FEFFFFFFFFFFFFF));
+    push(values, bit_cast<double>(0x000FFFFFFFFFFFFF));
+    for values : x {
+        if (*x != *x || *x - *x != 0.0) { continue; }
+        char<32> buf;
+        const string got = string(&buf[0], f64_shortest_text(*x, &buf[0]));
+        const string printf_text = to_string_shortest_printf(*x);
+        const string where = to_hex(size_t(bit_cast<u64>(*x)));
+        back.compared += 1;
+        back.decided += 1;
+        if (strtod_bits(got) != bit_cast<u64>(*x)) { note(&back, got, where); }
+        const bool differs = got != printf_text;
+        if (differs || exact.compared < 200) {
+            exact.compared += 1;
+            exact.decided += 1;
+            if (!matches_oracle(*x, got)) { note(&exact, got, where); }
+        }
+        if (!differs) {
+            text.compared += 1;
+            text.decided += 1;
+        }
+    }
+    fails += report("the writer: every text reads back", back);
+    fails += report("the writer: its digits are the exact definition's (every difference from printf, and a sample)", exact);
+    fails += ok("the writer: printf's text elsewhere, byte for byte", text.decided > 60000);
+
+    // Halfway between two doubles under Clinger's path: 2^53 + 1 rounds to even.
+    double h = 0.0;
+    fails += ok("2^53 + 1 rounds to even", decimal_text_to_f64("9007199254740993", 16, &h) &&
+                bit_cast<u64>(h) == bit_cast<u64>(9007199254740992.0));
+    return fails;
+}

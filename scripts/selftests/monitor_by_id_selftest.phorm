@@ -1,0 +1,60 @@
+// monitor_by_id() -- the untyped sibling of monitor()
+// that takes a raw i64 target handle. Motivating use case: generic
+// library code (`scripts/modules/profile.phorm`'s `_producer()`) that needs
+// to install a self-monitor without knowing its own actor type
+// statically. `__actor_self()` returns i64 directly so the
+// canonical call is `monitor_by_id(__actor_self(), closure { ... })`.
+//
+// Pattern verified: closure captures a typed actor handle (the
+// "reporter") and `send`s a message to it on death. This is the
+// same routing pattern `monitor_selftest.phorm` uses with typed
+// monitor() -- `monitor_by_id` adds nothing new beyond letting the
+// install site be type-agnostic.
+
+// A failure reaches the harness both ways: the exit code, and `[FAIL]`
+// bracketed, which is what the harness greps for.
+
+import string;
+
+// Written once by the reporter, read by main after that actor is confirmed
+// dead. -1 distinguishes "never delivered" from "delivered the wrong value".
+i64 g_reported = -1;
+
+actor reporter() receives int {
+    int m = receive();
+    g_reported = m;
+}
+
+actor worker(actor<reporter>* r) receives int {
+    actor<reporter>* rep = r;
+    monitor_by_id(__actor_self(),
+        closure(i64 ref, ExitReason er, char* msg, size_t msg_len) -> void {
+            send(rep, 7);
+        });
+    int x = receive();
+    // returns -> ExitReason::Normal -> closure fires -> reporter
+    // receives 7
+}
+
+function main() -> int {
+    actor<reporter>* r = spawn(reporter);
+    actor<worker>* w = spawn(worker, r);
+    send(w, 1);
+    if (!wait_for_actor(w, 5000)) {
+        print("[FAIL] worker did not finish within 5s");
+        return 1;
+    }
+    if (!wait_for_actor(r, 5000)) {
+        print("[FAIL] reporter did not finish within 5s");
+        return 1;
+    }
+    if (g_reported == -1) {
+        print("[FAIL] self-monitor closure never delivered");
+        return 1;
+    }
+    if (g_reported != 7) {
+        print(`[FAIL] reporter got {int(g_reported)}, expected 7`);
+        return 1;
+    }
+    return 0;
+}

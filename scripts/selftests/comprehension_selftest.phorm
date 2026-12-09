@@ -1,0 +1,22 @@
+// Self-test: comprehension module — list-comprehension desugaring over ranges,
+// including a filter guard. A range's loop variable is size_t, so the result
+// is size_t[]; collecting into int[] would require an explicit narrow (Phorm
+// has no implicit size_t->int), so the natural target type here is size_t[].
+import comprehension;
+import array;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // Map: x*x over 1..5 (exclusive upper) -> [1,4,9,16].
+    size_t[] sq = [x * x for 1..5 : x];
+    fails += ok("squares", len(sq) == 4 && sq[0] == 1 && sq[1] == 4 && sq[2] == 9 && sq[3] == 16);
+
+    // Filter: even numbers in 1..11 -> [2,4,6,8,10].
+    size_t[] ev = [x for 1..11 : x if x % 2 == 0];
+    fails += ok("evens", len(ev) == 5 && ev[0] == 2 && ev[1] == 4 && ev[2] == 6 && ev[3] == 8 && ev[4] == 10);
+
+    return fails;
+}

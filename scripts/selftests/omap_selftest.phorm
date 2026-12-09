@@ -1,0 +1,238 @@
+// Self-test: omap (ordered B-tree map), int- AND string-keyed. The
+// [omap][typechecker] cases (compile-time key/value-constraint rejects: a
+// struct key needs operator<, arrays/hmaps aren't ordered keys) are in conphorm.
+import omap;
+import pair;      // {k:v} map-literal sigil
+import array;     // keys() -> int[]/string[]
+import string;
+import testkit;
+
+function sum_values(omap<int, int> m) -> int {
+    int s = 0;
+    for m: k, v { s += v; }
+    return s;
+}
+function add_entry(omap<int, int> m, int k, int v) -> void { set(m, k, v); }
+
+// Long enough that the string is a heap allocation rather than inline storage:
+// the node-churn cases below are about who owns those buffers, and an SSO key
+// owns nothing and would exercise none of it.
+function bigk(int i) -> string { return `key-{i}-padded-well-past-any-inline-storage`; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- literals / declaration ---
+    omap<int, int> lit = {1: 100, 2: 200, 3: 300};
+    fails += eq_z("literal len", len(lit), 3);
+    omap<int, int> none;
+    fails += eq_z("empty decl len", len(none), 0);
+    omap<int, int> single = {42: 999};
+    fails += eq_i("single-entry literal get", get(single, 42), 999);
+
+    // --- set / get / update / multiple ---
+    omap<int, int> m;
+    set(m, 42, 999);
+    fails += eq_i("set/get", get(m, 42), 999);
+    set(m, 1, 100); set(m, 2, 200); set(m, 3, 300);
+    fails += eq_i("multiple get", get(m, 2), 200);
+    set(m, 1, 111);
+    fails += eq_i("update existing key", get(m, 1), 111);
+
+    // --- contains / remove / empty / clear ---
+    fails += ok("contains found", contains(m, 42));
+    fails += ok("contains not found", !contains(m, 99));
+    remove(m, 42);
+    fails += ok("removed key absent", !contains(m, 42));
+    omap<int, int> cl = {1: 100, 2: 200};
+    fails += ok("non-empty", !empty(cl));
+    clear(cl);
+    fails += eq_z("clear -> len 0", len(cl), 0);
+    fails += ok("empty after clear", empty(cl));
+
+    // --- try_get (hit, miss-false, miss-leaves-out, zero value) ---
+    omap<int, int> tg = {1: 100, 5: 0};
+    int tv = 0;
+    fails += ok("try_get hit", try_get(tg, 1, &tv));
+    fails += eq_i("try_get hit value", tv, 100);
+    int tvm = 999;
+    fails += ok("try_get miss -> false", !try_get(tg, 42, &tvm));
+    fails += eq_i("try_get miss leaves out param", tvm, 999);
+    int tvz = 999;
+    try_get(tg, 5, &tvz);
+    fails += eq_i("try_get zero value", tvz, 0);
+
+    // --- index syntax ---
+    omap<int, int> ix = {1: 100, 2: 200, 3: 300};
+    fails += eq_i("index read", ix[2], 200);
+    ix[2] = 222; ix[4] = 400;
+    fails += eq_i("index write", ix[2] + ix[4], 622);
+    ix[1] = 999;
+    fails += eq_i("index update existing", ix[1], 999);
+    ix[3] += 50;
+    fails += eq_i("index compound assign", ix[3], 350);
+    int keyv = 4;
+    fails += eq_i("index variable key", ix[keyv], 400);
+    fails += eq_i("index expression key", ix[1 + 1], 222);
+
+    // --- iteration (sorted by key), count, break, continue ---
+    omap<int, int> ord;
+    set(ord, 30, 3); set(ord, 10, 1); set(ord, 50, 5); set(ord, 20, 2); set(ord, 40, 4);
+    int seq = 0; int cnt = 0; int ksum = 0;
+    for ord: k, v { seq = seq * 10 + v; ++cnt; ksum += k; }
+    fails += eq_i("iteration is sorted by key", seq, 12345);   // keys 10..50 -> values 1..5
+    fails += eq_i("iter count", cnt, 5);
+    fails += eq_i("iter key sum", ksum, 150);
+    omap<int, int> ei = {0: 0}; clear(ei);
+    int ecnt = 0;
+    for ei: k, v { ++ecnt; }
+    fails += eq_i("iter empty count", ecnt, 0);
+    omap<int, int> br = {1: 10, 2: 20, 3: 30, 4: 40, 5: 50};
+    int bsum = 0;
+    for br: k, v { bsum += v; if (k == 3) { break; } }   // sorted, so stops after key 3
+    fails += eq_i("iter break at key 3", bsum, 60);
+    omap<int, int> co = {1: 10, 2: 20, 3: 30, 4: 40};
+    int csum = 0;
+    for co: k, v { if (k % 2 == 1) { continue; } csum += v; }
+    fails += eq_i("iter continue (even keys only)", csum, 60);
+
+    // --- ordering queries: sorted keys(), lower_bound, upper_bound ---
+    omap<int, int> lbm;
+    set(lbm, 5, 50); set(lbm, 2, 20); set(lbm, 8, 80); set(lbm, 1, 10);
+    int[] ks = keys(lbm);
+    fails += ok("keys() sorted", len(ks) == 4 && ks[0] == 1 && ks[1] == 2 && ks[2] == 5 && ks[3] == 8);
+    OMapIter<int, int> lb = lower_bound(lbm, 4);   // first key >= 4 is 5
+    OMapIter<int, int> ub = upper_bound(lbm, 5);   // first key > 5 is 8
+    fails += eq_i("lower_bound(4) key", key(lb), 5);
+    fails += eq_i("upper_bound(5) key", key(ub), 8);
+
+    // --- stress + edge keys (negative order, zero) ---
+    omap<int, int> many;
+    for 0..100 : i { set(many, int(i), int(i) * 10); }
+    fails += eq_i("many-entries get(50)", get(many, 50), 500);
+    fails += eq_z("many-entries len", len(many), 100);
+    omap<int, int> neg;
+    set(neg, 5, 5); set(neg, -3, -3); set(neg, 0, 0); set(neg, -7, -7); set(neg, 2, 2);
+    fails += eq_i("negative key get", get(neg, -7), -7);
+    int firstKey = 999; int lastKey = -999; bool sawFirst = false;
+    for neg: k, v { if (!sawFirst) { firstKey = k; sawFirst = true; } lastKey = k; }
+    fails += eq_i("negative keys: first iterated is smallest", firstKey, -7);
+    fails += eq_i("negative keys: last iterated is largest", lastKey, 5);
+    omap<int, int> zk = {0: 42};
+    fails += eq_i("zero key", get(zk, 0), 42);
+
+    // --- an omap parameter, borrowed by address ---
+    omap<int, int> pf = {1: 10, 2: 20, 3: 30};
+    fails += eq_i("pass to function", sum_values(pf), 60);
+    omap<int, int> mf = {1: 100};
+    add_entry(mf, 2, 200);
+    fails += eq_i("modify via function", get(mf, 2), 200);
+
+    // --- string keys: set/get/update/contains/remove/try_get ---
+    omap<string, int> s;
+    set(s, "alice", 100); set(s, "bob", 200); set(s, "charlie", 300);
+    fails += eq_i("string key get", get(s, "bob"), 200);
+    set(s, "bob", 222);
+    fails += eq_i("string key update", get(s, "bob"), 222);
+    fails += ok("string key contains", contains(s, "alice"));
+    fails += ok("string key absent", !contains(s, "zoe"));
+    fails += ok("string key remove", remove(s, "charlie"));
+    fails += eq_z("string key len after remove", len(s), 2);
+    int sv = 0;
+    fails += ok("string key try_get hit", try_get(s, "alice", &sv));
+    fails += eq_i("string key try_get value", sv, 100);
+    int svm = 0;
+    fails += ok("string key try_get miss", !try_get(s, "nope", &svm));
+
+    // --- string keys: sorted iteration, keys(), literal, index ---
+    omap<string, int> so;
+    set(so, "charlie", 3); set(so, "alice", 1); set(so, "bob", 2);
+    int sseq = 0; int svsum = 0;
+    for so: k, v { sseq = sseq * 10 + v; svsum += v; }
+    fails += eq_i("string key iteration alphabetical", sseq, 123);  // alice,bob,charlie
+    fails += eq_i("string key iteration value sum", svsum, 6);
+    string[] sks = keys(so);
+    fails += eq_z("string key keys() len", len(sks), 3);
+    omap<string, int> slit = {"alice": 100, "bob": 200};
+    fails += eq_i("string key map literal", get(slit, "alice") + get(slit, "bob"), 300);
+    omap<string, int> six;
+    six["x"] = 10; six["y"] = 20;
+    int sixx = six["x"]; int sixy = six["y"];
+    fails += eq_i("string key index syntax", sixx + sixy, 30);
+    // string interpolation over string keys during iteration
+    omap<string, int> sip;
+    set(sip, "x", 10); set(sip, "y", 20);
+    int isum = 0;
+    for sip: k, v { string kv = `key={k}`; isum += v + int(len(kv)); }
+    fails += eq_i("string key iteration with interpolation", isum, 40);  // (10+5)+(20+5)
+
+    // --- managed keys across splits, borrows and merges --------------------
+    //
+    // Every key movement in this tree is an ASSIGNMENT, which copy-constructs
+    // and leaves the source owning its original -- so split, merge, borrow and
+    // leaf-delete can strand entries past `num_keys`, where `_om_free_subtree`
+    // (which walks `k < num_keys`) never reaches them. A map of managed keys
+    // then leaks simply by GROWING, while every value-based check still passes,
+    // so this is asserted with `alloc_live_count`.
+    //
+    // Measured across a SCOPE so the container's own drop is inside the window;
+    // the difference is then what the operations failed to release.
+    // NOTHING MAY ALLOCATE INSIDE THE MEASURED WINDOW, so the assertions are made
+    // afterwards from recorded scalars: an `eq_z` in here would interpolate its
+    // own message, still live when the count is taken.
+    size_t mkFilled = 0;
+    size_t mkHalf = 0;
+    size_t mkEmptied = 0;
+    size_t mkRefilled = 0;
+    bool mkSurvivor = false;
+    bool mkRemoved = false;
+    int mkValue = 0;
+    int mkRefillValue = 0;
+    u64 mkBefore = alloc_live_count();
+    {
+        omap<string, int> mk;
+        for 0..200 : i { set(mk, bigk(int(i)), int(i)); }
+        mkFilled = len(mk);
+        // Ascending removal: merges from the left.
+        for 0..100 : i { remove(mk, bigk(int(i))); }
+        mkHalf = len(mk);
+        mkSurvivor = contains(mk, bigk(150));
+        mkRemoved = contains(mk, bigk(50));
+        mkValue = get(mk, bigk(150));
+        // Descending removal of the rest: the other borrow direction.
+        for 0..100 : i { remove(mk, bigk(199 - int(i))); }
+        mkEmptied = len(mk);
+        // Refill writes every retired slot again, so one left holding freed
+        // bits double-frees here rather than leaking.
+        for 0..200 : i { set(mk, bigk(int(i)), int(i) * 2); }
+        mkRefilled = len(mk);
+        mkRefillValue = get(mk, bigk(77));
+    }
+    u64 mkLeaked = alloc_live_count() - mkBefore;
+
+    fails += eq_z("managed-key map filled", mkFilled, 200);
+    fails += eq_z("half removed", mkHalf, 100);
+    fails += ok("survivor still reachable", mkSurvivor);
+    fails += ok("removed key is gone", !mkRemoved);
+    fails += eq_i("survivor value intact", mkValue, 150);
+    fails += eq_z("emptied", mkEmptied, 0);
+    fails += eq_z("refilled", mkRefilled, 200);
+    fails += eq_i("refilled values correct", mkRefillValue, 154);
+    fails += eq_z("split/borrow/merge leak nothing", mkLeaked, 0);
+
+    // Insert-ONLY, separately, because that is the path that leaked worst (80
+    // allocations per 60 entries) and the one a program hits without ever
+    // calling remove.
+    size_t growFilled = 0;
+    u64 growBefore = alloc_live_count();
+    {
+        omap<string, int> g;
+        for 0..200 : i { set(g, bigk(int(i)), int(i)); }
+        growFilled = len(g);
+    }
+    u64 growLeaked = alloc_live_count() - growBefore;
+    fails += eq_z("grow-only filled", growFilled, 200);
+    fails += eq_z("growing alone leaks nothing", growLeaked, 0);
+
+    return fails;
+}

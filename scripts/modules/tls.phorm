@@ -1,0 +1,638 @@
+// ============================================================================
+// tls2.phorm — TLS connections via SChannel (Windows)
+// ============================================================================
+
+import array;
+import string;
+import result;
+import io;
+
+export using<T> TlsResult = Result<string, T>;
+
+// ============================================================================
+// SChannel FFI
+// ============================================================================
+
+#if (PLATFORM == "Windows")
+
+const int SECPKG_CRED_OUTBOUND = 2;
+const int ISC_REQ_FLAGS = 33054;
+const int SEC_E_OK = 0;
+const int SEC_I_CONTINUE_NEEDED = 590610;
+const int SEC_E_INCOMPLETE_MESSAGE = -2146893032;
+const int SECBUFFER_TOKEN = 2;
+const int SECBUFFER_EMPTY = 0;
+const int SECBUFFER_DATA = 1;
+const int SECBUFFER_EXTRA = 5;
+const int SECBUFFER_STREAM_HEADER = 7;
+const int SECBUFFER_STREAM_TRAILER = 6;
+const int SECURITY_NATIVE_DREP = 16;
+const int SECPKG_ATTR_STREAM_SIZES = 4;
+
+#from "secur32" {
+    extern function AcquireCredentialsHandleA(void* principal, char* package, int usage,
+        void* logonId, void* authData, void* getKeyFn, void* getKeyArg,
+        void* credHandle, void* expiry) -> int as _AcquireCredentials;
+    extern function InitializeSecurityContextA(void* credHandle, void* ctxHandle,
+        char* targetName, int reqFlags, int reserved1, int targetDataRep,
+        void* inputDesc, int reserved2, void* newCtxHandle,
+        void* outputDesc, int* ctxAttr, void* expiry) -> int as _InitSecCtx;
+    extern function FreeContextBuffer(void* buffer) -> int as _FreeCtxBuf;
+    extern function DeleteSecurityContext(void* ctxHandle) -> int as _DeleteSecCtx;
+    extern function FreeCredentialsHandle(void* credHandle) -> int as _FreeCredHandle;
+    extern function QueryContextAttributesA(void* ctxHandle, int attr, void* buffer) -> int as _QueryCtxAttr;
+    extern function EncryptMessage(void* ctxHandle, int qop, void* message, int seqNo) -> int as _EncryptMsg;
+    extern function DecryptMessage(void* ctxHandle, void* message, int seqNo, int* qop) -> int as _DecryptMsg;
+}
+
+// ============================================================================
+// SChannel buffer structures
+// ============================================================================
+
+struct SecBuffer {
+    i32 cb;
+    i32 buf_type;
+    u8* pv;
+};
+
+struct SecBufferDesc {
+    i32 version;
+    i32 count;
+    SecBuffer* buffers;
+};
+
+// ============================================================================
+// RAII types
+// ============================================================================
+
+export struct TlsCred {
+    u8* handle;
+    u8* expiry;
+};
+
+function TlsCred() -> TlsCred {
+    TlsCred result;
+    result.handle =@ alloc(16);
+    memset(result.handle, 0, 16);
+    result.expiry =@ alloc(16);
+    memset(result.expiry, 0, 16);
+    return result;
+}
+
+destructor TlsCred {
+    if (this.handle !=@ null) {
+        _FreeCredHandle(this.handle);
+        free(this.handle);
+        this.handle =@ null;
+    }
+    if (this.expiry !=@ null) {
+        free(this.expiry);
+        this.expiry =@ null;
+    }
+}
+
+function TlsCred(TlsCred&& s) -> TlsCred {
+    TlsCred result;
+    result.handle =@ s.handle;
+    result.expiry =@ s.expiry;
+    s.handle =@ null;
+    s.expiry =@ null;
+    return result;
+}
+
+export struct TlsCtx {
+    u8* handle;
+};
+
+function TlsCtx() -> TlsCtx {
+    TlsCtx result;
+    result.handle =@ alloc(16);
+    memset(result.handle, 0, 16);
+    return result;
+}
+
+destructor TlsCtx {
+    if (this.handle !=@ null) {
+        _DeleteSecCtx(this.handle);
+        free(this.handle);
+        this.handle =@ null;
+    }
+}
+
+function TlsCtx(TlsCtx&& s) -> TlsCtx {
+    TlsCtx result;
+    result.handle =@ s.handle;
+    s.handle =@ null;
+    return result;
+}
+
+#endif
+
+// ============================================================================
+// Platform: Linux (OpenSSL)
+// ============================================================================
+
+#if (PLATFORM == "Linux")
+
+// THE RUNTIME SONAME, NOT THE DEVELOPMENT SYMLINK. `libssl.so` is shipped by
+// `libssl-dev`, so naming it makes TLS fail on every stock machine (with only
+// libssl.so.3 present: `dlopen('libssl.so') failed`, and every connection
+// including the VALID host comes back `Invalid argument`), because `#from`
+// dlopens exactly one name (CallableRegistry::loadLibrary has
+// no candidate list). Encryption that silently never loads is worse than
+// absent, and it is invisible from Windows, which uses SChannel.
+//
+// `.so.3` is OpenSSL 3.x: Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 36+,
+// Alpine 3.17+. There is no name that covers everything -- 1.1.x is
+// `libssl.so.1.1` and went EOL 2023-09-11 -- so this pins the living ABI
+// rather than the dead one. A 1.1-era host needs the fallback chain `#from`
+// does not have; that is a language-surface change, not a string edit.
+#from "libssl.so.3" {
+    // NO SSL_library_init: it was REMOVED IN OpenSSL 1.1.0. In 1.1+/3.x the
+    // header turns that name into a macro for OPENSSL_init_ssl, so the library
+    // exports no such symbol -- and the failure lands at the CALL, not the
+    // load: `failed to resolve extern symbol 'SSL_library_init' from library
+    // 'libssl.so.3'`. Nothing replaces it; 1.1.0 made initialisation automatic
+    // on first use, so the correct number of calls is zero.
+    extern function TLS_client_method() -> void* as _TLS_client_method;
+    extern function SSL_CTX_new(void* method) -> void* as _SSL_CTX_new;
+    extern function SSL_CTX_free(void* ctx) -> void as _SSL_CTX_free;
+    extern function SSL_new(void* ctx) -> void* as _SSL_new;
+    // Certificate verification. OpenSSL defaults to SSL_VERIFY_NONE and loads
+    // no trust store, so without these four the handshake completes against a
+    // self-signed, expired or wrong-host certificate (all three are ACCEPTED).
+    // SNI goes through SSL_ctrl because SSL_set_tlsext_host_name
+    // is a header macro rather than an exported symbol.
+    extern function SSL_CTX_set_verify(void* ctx, int mode, void* cb) -> void as _SSL_CTX_set_verify;
+    extern function SSL_CTX_set_default_verify_paths(void* ctx) -> int as _SSL_CTX_set_default_verify_paths;
+    extern function SSL_set1_host(void* ssl, char* host) -> int as _SSL_set1_host;
+    extern function SSL_ctrl(void* ssl, int cmd, i64 larg, char* parg) -> i64 as _SSL_ctrl;
+    extern function SSL_free(void* ssl) -> void as _SSL_free;
+    extern function SSL_set_fd(void* ssl, int fd) -> int as _SSL_set_fd;
+    extern function SSL_connect(void* ssl) -> int as _SSL_connect;
+    extern function SSL_write(void* ssl, void* buf, int num) -> int as _SSL_write;
+    extern function SSL_read(void* ssl, void* buf, int num) -> int as _SSL_read;
+    extern function SSL_shutdown(void* ssl) -> int as _SSL_shutdown;
+    extern function SSL_get_error(void* ssl, int ret) -> int as _SSL_get_error;
+}
+
+const int SSL_VERIFY_PEER = 1;
+// SSL_set_tlsext_host_name is a macro over SSL_ctrl in the OpenSSL headers, so
+// the command number has to be spelled out.
+const int SSL_CTRL_SET_TLSEXT_HOSTNAME = 55;
+const i64 TLSEXT_NAMETYPE_host_name = 0;
+
+export struct TlsCred {
+    void* ssl_ctx;
+};
+
+function TlsCred() -> TlsCred {
+    TlsCred result;
+    result.ssl_ctx =@ _SSL_CTX_new(_TLS_client_method());
+    _SSL_CTX_set_default_verify_paths(result.ssl_ctx);
+    _SSL_CTX_set_verify(result.ssl_ctx, SSL_VERIFY_PEER, null);
+    return result;
+}
+
+destructor TlsCred {
+    if (this.ssl_ctx !=@ null) { _SSL_CTX_free(this.ssl_ctx); this.ssl_ctx =@ null; }
+}
+
+function TlsCred(TlsCred&& s) -> TlsCred {
+    TlsCred result;
+    result.ssl_ctx =@ s.ssl_ctx;
+    s.ssl_ctx =@ null;
+    return result;
+}
+
+export struct TlsCtx {
+    void* ssl;
+};
+
+function TlsCtx() -> TlsCtx {
+    TlsCtx result;
+    return result;
+}
+
+destructor TlsCtx {
+    if (this.ssl !=@ null) { _SSL_shutdown(this.ssl); _SSL_free(this.ssl); this.ssl =@ null; }
+}
+
+function TlsCtx(TlsCtx&& s) -> TlsCtx {
+    TlsCtx result;
+    result.ssl =@ s.ssl;
+    s.ssl =@ null;
+    return result;
+}
+
+#endif
+
+// ============================================================================
+// Platform: macOS (LibreSSL — same API as OpenSSL)
+// ============================================================================
+
+#if (PLATFORM == "MacOS")
+
+#from "libssl.dylib" {
+    extern function SSL_library_init() -> int as _SSL_library_init;
+    extern function TLS_client_method() -> void* as _TLS_client_method;
+    extern function SSL_CTX_new(void* method) -> void* as _SSL_CTX_new;
+    extern function SSL_CTX_free(void* ctx) -> void as _SSL_CTX_free;
+    extern function SSL_new(void* ctx) -> void* as _SSL_new;
+    extern function SSL_free(void* ssl) -> void as _SSL_free;
+    extern function SSL_set_fd(void* ssl, int fd) -> int as _SSL_set_fd;
+    extern function SSL_connect(void* ssl) -> int as _SSL_connect;
+    extern function SSL_write(void* ssl, void* buf, int num) -> int as _SSL_write;
+    extern function SSL_read(void* ssl, void* buf, int num) -> int as _SSL_read;
+    extern function SSL_shutdown(void* ssl) -> int as _SSL_shutdown;
+    extern function SSL_get_error(void* ssl, int ret) -> int as _SSL_get_error;
+}
+
+// Same implementation as Linux — OpenSSL/LibreSSL have identical C API
+export struct TlsCred { void* ssl_ctx; };
+function TlsCred() -> TlsCred { TlsCred result; _SSL_library_init(); result.ssl_ctx =@ _SSL_CTX_new(_TLS_client_method()); return result; }
+destructor TlsCred { if (this.ssl_ctx !=@ null) { _SSL_CTX_free(this.ssl_ctx); this.ssl_ctx =@ null; } }
+function TlsCred(TlsCred&& s) -> TlsCred { TlsCred result; result.ssl_ctx =@ s.ssl_ctx; s.ssl_ctx =@ null; return result; }
+
+export struct TlsCtx { void* ssl; };
+function TlsCtx() -> TlsCtx { TlsCtx result; return result; }
+destructor TlsCtx { if (this.ssl !=@ null) { _SSL_shutdown(this.ssl); _SSL_free(this.ssl); this.ssl =@ null; } }
+function TlsCtx(TlsCtx&& s) -> TlsCtx { TlsCtx result; result.ssl =@ s.ssl; s.ssl =@ null; return result; }
+
+#endif
+
+// ============================================================================
+// The connection (every platform)
+// ============================================================================
+
+export struct TlsConnection {
+    Socket socket;
+    TlsCtx ctx;
+    TlsCred cred;
+};
+
+destructor TlsConnection {
+    // ctx / cred sub-field destructors free the handle buffers via
+    // field-recursive cleanup after this body returns.
+}
+
+function TlsConnection(TlsConnection&& s) -> TlsConnection {
+    TlsConnection result;
+    memcpy(&result, &s, sizeof<TlsConnection>());
+    memset(&s, 0, sizeof<TlsConnection>());
+    return result;
+}
+
+// Each platform's `_tls_handshake_on(sock, host)` builds the connection around an open socket and
+// shakes hands over it. Each platform's TlsConnection() builds the credential inline, so a
+// connection is usable before the handshake. Under universal zero-init a bare
+// `TlsConnection conn;` does not run that ctor; callers write `TlsConnection conn = TlsConnection();`.
+
+// ============================================================================
+// Windows: SChannel connect, handshake and records
+// ============================================================================
+
+#if (PLATFORM == "Windows")
+
+function TlsConnection() -> TlsConnection {
+    // SChannel writes into the CtxHandle / CredHandle / expiry buffers
+    // via out-params in tls_connect / _do_handshake; they must be
+    // alloc'd before. Inline what TlsCtx()/TlsCred() do here so we
+    // bypass the field-ctor question (TlsCtx/TlsCred are move-only).
+    TlsConnection result;
+    result.ctx.handle =@ alloc(16);
+    memset(result.ctx.handle, 0, 16);
+    result.cred.handle =@ alloc(16);
+    memset(result.cred.handle, 0, 16);
+    result.cred.expiry =@ alloc(16);
+    memset(result.cred.expiry, 0, 16);
+    return result;
+}
+
+function _do_handshake(TlsConnection* conn, string host) -> TlsResult<bool> {
+    u8<16> expiry;
+    memset(&expiry, 0, 16);
+    u8* cred = conn.cred.handle;
+    u8* ctx = conn.ctx.handle;
+    int ctx_attr = 0;
+
+    SecBuffer<1> out_sb;
+    out_sb[0] = SecBuffer{0, SECBUFFER_TOKEN, null};
+    SecBufferDesc out_desc = SecBufferDesc{0, 1, begin(out_sb)};
+
+    int rc = _InitSecCtx(cred, null, data(host), ISC_REQ_FLAGS, 0, SECURITY_NATIVE_DREP,
+        null, 0, ctx, &out_desc, &ctx_attr, &expiry);
+
+    if (int(out_sb[0].cb) > 0 && out_sb[0].pv !=@ null) {
+        io_write(conn.socket, out_sb[0].pv, out_sb[0].cb);
+        _FreeCtxBuf(out_sb[0].pv);
+    }
+
+    u8* recv_buf = alloc(65536);
+    int recv_len = 0;
+
+    while (rc == SEC_I_CONTINUE_NEEDED || rc == SEC_E_INCOMPLETE_MESSAGE) {
+        SocketRW rd = io_read(conn.socket, recv_buf +@ recv_len, size_t(65536 - recv_len));
+        if (rd.tag == SocketRW::error) { free(recv_buf); return TlsResult<bool>::error(rd.error); }
+        if (rd.bytes <= 0) { rc = -1; break; }
+        recv_len += rd.bytes;
+
+        SecBuffer<2> in_sbs;
+        in_sbs[0] = SecBuffer{i32(recv_len), SECBUFFER_TOKEN, recv_buf};
+        in_sbs[1] = SecBuffer{0, SECBUFFER_EMPTY, null};
+        SecBufferDesc in_desc = SecBufferDesc{0, 2, begin(in_sbs)};
+
+        out_sb[0] = SecBuffer{0, SECBUFFER_TOKEN, null};
+        out_desc = SecBufferDesc{0, 1, begin(out_sb)};
+
+        rc = _InitSecCtx(cred, ctx, data(host), ISC_REQ_FLAGS, 0, SECURITY_NATIVE_DREP,
+            &in_desc, 0, null, &out_desc, &ctx_attr, &expiry);
+
+        if (int(out_sb[0].cb) > 0 && out_sb[0].pv !=@ null) {
+            io_write(conn.socket, out_sb[0].pv, out_sb[0].cb);
+            _FreeCtxBuf(out_sb[0].pv);
+        }
+
+        if (int(in_sbs[1].buf_type) == SECBUFFER_EXTRA && int(in_sbs[1].cb) > 0) {
+            memmove(recv_buf, recv_buf +@ size_t(recv_len - int(in_sbs[1].cb)), in_sbs[1].cb);
+            recv_len = in_sbs[1].cb;
+        } else if (rc != SEC_E_INCOMPLETE_MESSAGE) {
+            recv_len = 0;
+        }
+    }
+
+    free(recv_buf);
+    if (rc != SEC_E_OK) { return TlsResult<bool>::error(string("TLS handshake failed")); }
+    return TlsResult<bool>::ok(true);
+}
+
+// The host as a view, which any text binds to; the handshake hands it to C, so it is copied
+// into a NUL-terminated string once here.
+function _tls_handshake_on(Socket sock, string_view host) -> TlsResult<TlsConnection> {
+    TlsConnection conn = TlsConnection();
+    conn.socket = sock;
+
+    int rc = _AcquireCredentials(null, "Microsoft Unified Security Protocol Provider",
+        SECPKG_CRED_OUTBOUND, null, null, null, null, conn.cred.handle, conn.cred.expiry);
+    if (rc != SEC_E_OK) { return TlsResult<TlsConnection>::error(string("AcquireCredentials failed")); }
+
+    _do_handshake(&conn, host)!;
+    return TlsResult<TlsConnection>::ok(move(conn));
+}
+
+// IN RECORDS OF AT MOST `cbMaximumMessage` (16 KiB): EncryptMessage refuses anything larger,
+// so a request body past 16 KiB is split. Each record is written whole or the write fails.
+export function tls_write(TlsConnection* conn, u8[] data_) -> TlsResult<int> {
+    u8* ctx = conn.ctx.handle;
+    i32<6> sizes;
+    memset(&sizes, 0, 24);
+    _QueryCtxAttr(ctx, SECPKG_ATTR_STREAM_SIZES, &sizes);
+    int hdr = sizes[0];
+    int trailer = sizes[1];
+    size_t maxMsg = sizes[2];
+    if (maxMsg == 0) { return TlsResult<int>::error(string("TLS stream sizes unavailable")); }
+
+    size_t dlen = len(data_);
+    u8* buf = alloc(hdr + maxMsg + trailer);
+    size_t at = 0;
+    while (at < dlen) {
+        size_t n = dlen - at < maxMsg ? dlen - at : maxMsg;
+        memset(buf, 0, hdr + n + trailer);
+        memcpy(buf +@ hdr, begin(data_) +@ at, n);
+
+        SecBuffer<4> sbs;
+        sbs[0] = SecBuffer{i32(hdr), i32(SECBUFFER_STREAM_HEADER), buf};
+        sbs[1] = SecBuffer{i32(n), i32(SECBUFFER_DATA), buf +@ hdr};
+        sbs[2] = SecBuffer{i32(trailer), i32(SECBUFFER_STREAM_TRAILER), buf +@ hdr +@ n};
+        sbs[3] = SecBuffer{0, SECBUFFER_EMPTY, null};
+        SecBufferDesc sdesc = SecBufferDesc{0, 4, begin(sbs)};
+
+        int rc = _EncryptMsg(ctx, 0, &sdesc, 0);
+        if (rc != SEC_E_OK) { free(buf); return TlsResult<int>::error(string("EncryptMessage failed")); }
+        size_t enc = size_t(sbs[0].cb) + size_t(sbs[1].cb) + sbs[2].cb;
+        SocketRW w = io_write_all(conn.socket, buf, enc);
+        if (w.tag != SocketRW::bytes || size_t(w.bytes) != enc) {
+            free(buf);
+            return TlsResult<int>::error(string("TLS record write failed"));
+        }
+        at += n;
+    }
+    free(buf);
+    return TlsResult<int>::ok(int(dlen));
+}
+
+export function tls_read(TlsConnection* conn) -> TlsResult<string> {
+    u8* ctx = conn.ctx.handle;
+    i32<6> sizes;
+    memset(&sizes, 0, 24);
+    _QueryCtxAttr(ctx, SECPKG_ATTR_STREAM_SIZES, &sizes);
+    int max_msg = sizes[2];
+    int hdr = sizes[0];
+    int trailer = sizes[1];
+
+    int buf_size = max_msg + hdr + trailer + 256;
+    u8* recv_buf = alloc(buf_size);
+    SocketRW rd0 = io_read(conn.socket, recv_buf, buf_size);
+    if (rd0.tag == SocketRW::error || rd0.bytes <= 0) { free(recv_buf); return TlsResult<string>::ok(string("")); }
+    int recv_len = rd0.bytes;
+
+    string result_;
+    SecBuffer<4> sbs;
+    SecBufferDesc sdesc;
+
+    while (true) {
+        sbs[0] = SecBuffer{i32(recv_len), i32(SECBUFFER_DATA), recv_buf};
+        sbs[1] = SecBuffer{0, SECBUFFER_EMPTY, null};
+        sbs[2] = SecBuffer{0, SECBUFFER_EMPTY, null};
+        sbs[3] = SecBuffer{0, SECBUFFER_EMPTY, null};
+        sdesc = SecBufferDesc{0, 4, begin(sbs)};
+
+        int qop = 0;
+        int rc = _DecryptMsg(ctx, &sdesc, 0, &qop);
+
+        if (rc == SEC_E_INCOMPLETE_MESSAGE) {
+            SocketRW rd2 = io_read(conn.socket, recv_buf +@ recv_len, size_t(buf_size - recv_len));
+            if (rd2.tag == SocketRW::error || rd2.bytes <= 0) { break; }
+            recv_len += rd2.bytes;
+            continue;
+        }
+        if (rc != SEC_E_OK) { break; }
+
+        bool has_extra = false;
+        int bi = 0;
+        while (bi < 4) {
+            if (sbs[bi].buf_type == SECBUFFER_DATA && int(sbs[bi].cb) > 0 && sbs[bi].pv !=@ null) {
+                string chunk = string(sbs[bi].pv, sbs[bi].cb);
+                append(&result_, chunk);
+            }
+            if (sbs[bi].buf_type == SECBUFFER_EXTRA && int(sbs[bi].cb) > 0) {
+                memmove(recv_buf, recv_buf +@ size_t(recv_len - int(sbs[bi].cb)), sbs[bi].cb);
+                recv_len = sbs[bi].cb;
+                has_extra = true;
+            }
+            ++bi;
+        }
+        if (!has_extra) { break; }
+    }
+
+    free(recv_buf);
+    return TlsResult<string>::ok(result_);
+}
+
+#endif
+
+// ============================================================================
+// Waiting for a socket (`_tls_retry` below)
+// ============================================================================
+
+#if (PLATFORM == "Linux")
+#from "libc.so.6" {
+    extern function poll(void* fds, size_t nfds, int timeout) -> int as _tls_poll;
+}
+
+// struct pollfd { int fd; short events; short revents; }
+struct _TlsPollFd { i32 fd; i16 events; i16 revents; };
+const i16 _TLS_POLLIN = 1;
+const i16 _TLS_POLLOUT = 4;
+
+// Until `fd` is readable (`forRead`) or writable, or `timeoutMs` passes. A plain poll: inside an
+// actor it holds the worker thread for the wait, as a blocking socket would.
+function _tls_wait_fd(int fd, bool forRead, int timeoutMs) -> bool {
+    _TlsPollFd p;
+    p.fd = fd;
+    p.events = forRead ? _TLS_POLLIN : _TLS_POLLOUT;
+    p.revents = 0;
+    return _tls_poll(&p, 1, timeoutMs) > 0;
+}
+#endif
+
+#if (PLATFORM == "MacOS")
+// No libc binding on macOS yet: a non-blocking socket still fails there as it did everywhere.
+function _tls_wait_fd(int fd, bool forRead, int timeoutMs) -> bool { return false; }
+#endif
+
+// ============================================================================
+// OpenSSL (Linux) and LibreSSL (macOS): one C API, so one connect tail and one
+// read/write pair
+// ============================================================================
+
+#if (PLATFORM != "Windows")
+
+// A NON-BLOCKING SOCKET IS NORMAL HERE. Inside an actor the runtime creates sockets with
+// SOCK_NONBLOCK (io_backend_epoll), so the fiber can park on I/O. OpenSSL on such a socket answers
+// SSL_ERROR_WANT_READ / WANT_WRITE whenever the next record has not arrived or the send buffer is
+// full -- a handshake's first call always does. Treating that as failure made every HTTPS request
+// from an actor fail ("SSL_connect failed": flywheel's webfetch, 2026-12-07), and cut reads short
+// at the first gap between records. So those two answers wait for the socket and retry.
+const int _SSL_ERROR_WANT_READ = 2;
+const int _SSL_ERROR_WANT_WRITE = 3;
+const int _TLS_WAIT_MS = 30000;      // one wait; a silent peer past this ends the operation
+
+// Retry `rc`? True after the socket became ready for what OpenSSL asked for.
+function _tls_retry(TlsConnection* conn, int rc) -> bool {
+    int err = _SSL_get_error(conn.ctx.ssl, rc);
+    if (err == _SSL_ERROR_WANT_READ) { return _tls_wait_fd(conn.socket.handle, true, _TLS_WAIT_MS); }
+    if (err == _SSL_ERROR_WANT_WRITE) { return _tls_wait_fd(conn.socket.handle, false, _TLS_WAIT_MS); }
+    return false;
+}
+
+function _tls_openssl_new(Socket sock) -> TlsConnection {
+    TlsConnection conn = TlsConnection();
+    conn.socket = sock;
+    conn.ctx.ssl =@ _SSL_new(conn.cred.ssl_ctx);
+    return move(conn);
+}
+
+function _tls_openssl_connect(TlsConnection* conn) -> TlsResult<bool> {
+    _SSL_set_fd(conn.ctx.ssl, conn.socket.handle);
+    int rc = _SSL_connect(conn.ctx.ssl);
+    while (rc != 1 && _tls_retry(conn, rc)) { rc = _SSL_connect(conn.ctx.ssl); }
+    if (rc != 1) {
+        return TlsResult<bool>::error(`SSL_connect failed (SSL error {_SSL_get_error(conn.ctx.ssl, rc)})`);
+    }
+    return TlsResult<bool>::ok(true);
+}
+
+export function tls_write(TlsConnection* conn, u8[] data_) -> TlsResult<int> {
+    int n = _SSL_write(conn.ctx.ssl, begin(data_), int(len(data_)));
+    while (n <= 0 && _tls_retry(conn, n)) { n = _SSL_write(conn.ctx.ssl, begin(data_), int(len(data_))); }
+    if (n <= 0) { return TlsResult<int>::error(string("SSL_write failed")); }
+    return TlsResult<int>::ok(n);
+}
+
+export function tls_read(TlsConnection* conn) -> TlsResult<string> {
+    string result_;
+    u8* buf = alloc(16384);
+    while (true) {
+        int n = _SSL_read(conn.ctx.ssl, buf, 16384);
+        if (n <= 0 && _tls_retry(conn, n)) { continue; }
+        if (n <= 0) { break; }
+        string chunk = string(buf, n);
+        append(&result_, chunk);
+    }
+    free(buf);
+    return TlsResult<string>::ok(result_);
+}
+
+#endif
+
+#if (PLATFORM == "Linux")
+
+function TlsConnection() -> TlsConnection {
+    TlsConnection result;
+    result.cred.ssl_ctx =@ _SSL_CTX_new(_TLS_client_method());
+    _SSL_CTX_set_default_verify_paths(result.cred.ssl_ctx);
+    _SSL_CTX_set_verify(result.cred.ssl_ctx, SSL_VERIFY_PEER, null);
+    return result;
+}
+
+// The host as a view; OpenSSL takes it NUL-terminated, so it is copied into a string once here.
+function _tls_handshake_on(Socket sock, string_view host) -> TlsResult<TlsConnection> {
+    TlsConnection conn = _tls_openssl_new(sock);
+    // Chain verification alone does not check WHO the certificate is for:
+    // set1_host makes a valid certificate for another name a handshake
+    // failure. The SSL_ctrl call is SNI -- without it a virtual-hosted server
+    // returns its default certificate, which then fails that very check.
+    string host_z = string(host);
+    _SSL_set1_host(conn.ctx.ssl, data(host_z));
+    _SSL_ctrl(conn.ctx.ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, data(host_z));
+    _tls_openssl_connect(&conn)!;
+    return TlsResult<TlsConnection>::ok(move(conn));
+}
+
+#endif
+
+#if (PLATFORM == "MacOS")
+
+function TlsConnection() -> TlsConnection {
+    TlsConnection result;
+    _SSL_library_init();
+    result.cred.ssl_ctx =@ _SSL_CTX_new(_TLS_client_method());
+    return result;
+}
+
+function _tls_handshake_on(Socket sock, string_view host) -> TlsResult<TlsConnection> {
+    TlsConnection conn = _tls_openssl_new(sock);
+    _tls_openssl_connect(&conn)!;
+    return TlsResult<TlsConnection>::ok(move(conn));
+}
+
+#endif
+
+// ============================================================================
+// Connecting (every platform)
+// ============================================================================
+
+// A TLS connection to `host` over `sock`, a socket already open to it: directly, or a proxy's
+// tunnel (proxy_connect). The connection owns the socket from here; a failed handshake closes it.
+export function tls_connect_on(Socket sock, string_view host) -> TlsResult<TlsConnection> {
+    TlsResult<TlsConnection> made = _tls_handshake_on(sock, host);
+    if (made.tag == TlsResult<TlsConnection>::error) { close_socket(sock); }
+    return made;
+}
+
+export function tls_connect(string_view host, int port) -> TlsResult<TlsConnection> {
+    Socket sock = connect(host, port);
+    if (sock.tag == Socket::error) { return TlsResult<TlsConnection>::error(sock.error); }
+    return tls_connect_on(sock, host);
+}

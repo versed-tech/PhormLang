@@ -1,0 +1,93 @@
+// pca -- principal components (numerics library): a symmetric
+// matrix's eigensystem ordered largest first with a fixed sign convention, each observation's
+// scores on the eigenvectors, and how alike two sets of eigenvectors are. The covariance or
+// correlation it starts from is the stats module's; the eigen-decomposition is dsyev.
+import string;
+import array;
+import result;
+import math;
+import blas;
+import eigen;
+import matrix;
+import stats;
+
+// A symmetric matrix's eigenvalues, largest first, and its eigenvectors as the columns of
+// `vectors` in the same order, each signed so that its entry of largest magnitude is positive
+// (an eigenvector's sign is arbitrary; this one makes a level factor's loadings positive).
+export struct Eigensystem {
+    double[] values;
+    matrix vectors;
+};
+
+// Relative slack on symmetry: a matrix built by a formula may differ across its diagonal in
+// its last bits.
+const double symmetry_slack = 1e-12;
+
+export function symmetric_eigen(const matrix a) -> Result<string, Eigensystem> {
+    const i64 n = rows(a);
+    if (n == 0 || cols(a) != n) { return Result<string, Eigensystem>::error(`not a square matrix: {rows(a)} x {cols(a)}`); }
+    double scale = 0.0;
+    for 0..n : i {
+        for 0..n : j { scale = fmax(scale, fabs(*at(a, i, j))); }
+    }
+    for 0..n : i {
+        for i + 1..n : j {
+            if (fabs(*at(a, i, j) - *at(a, j, i)) > symmetry_slack * scale) {
+                return Result<string, Eigensystem>::error(`not symmetric: row {i + 1}, column {j + 1}`);
+            }
+        }
+    }
+    matrix v = a;
+    double[] w;
+    resize(w, size_t(n));
+    const i64 lwork = syev_work_size(n);
+    double[] work;
+    resize(work, size_t(lwork));
+    BlasResult r = dsyev(Layout::RowMajor, Jobz::Vectors, Uplo::Upper, n, data(v), ld(v), begin(w), begin(work), lwork);
+    if (r.tag == BlasResult::error) { return Result<string, Eigensystem>::error(`the eigensolver: {to_string(r.error)}`); }
+    // dsyev's values ascend: largest first here.
+    Eigensystem out;
+    out.vectors = matrix_base<double>(n, n);
+    for 0..n : c {
+        const i64 k = n - 1 - c;
+        push(out.values, w[k]);
+        i64 big = 0;
+        for 0..n : i { if (fabs(*at(v, i, k)) > fabs(*at(v, big, k))) { big = i; } }
+        const double sign = *at(v, big, k) < 0.0 ? -1.0 : 1.0;
+        for 0..n : i { *at(out.vectors, i, c) = sign * *at(v, i, k); }
+    }
+    return Result<string, Eigensystem>::ok(out);
+}
+
+// Each observation's scores: the data less its column means, times the vectors (a column
+// each); rows x the vectors' columns.
+export function scores(const matrix x, const matrix vectors) -> Result<string, matrix> {
+    if (rows(vectors) != cols(x)) {
+        return Result<string, matrix>::error(`the data has {cols(x)} columns and the vectors {rows(vectors)} rows`);
+    }
+    Result<SolveError, matrix> s = multiply(centred(x), vectors);
+    if (s.tag == Result<SolveError, matrix>::error) { return Result<string, matrix>::error(to_string(s.error)); }
+    return Result<string, matrix>::ok(s.ok);
+}
+
+// How alike two sets of eigenvectors are, column by column: |a_k . b_k| / (|a_k| |b_k|), 1 for
+// the same direction whatever the sign, 0 for orthogonal ones.
+export function vector_similarity(const matrix a, const matrix b) -> Result<string, double[]> {
+    if (rows(a) != rows(b) || cols(a) != cols(b)) {
+        return Result<string, double[]>::error(`the two sets differ in shape: {rows(a)} x {cols(a)} and {rows(b)} x {cols(b)}`);
+    }
+    double[] out;
+    for 0..cols(a) : k {
+        double ab = 0.0;
+        double aa = 0.0;
+        double bb = 0.0;
+        for 0..rows(a) : i {
+            ab += *at(a, i, k) * *at(b, i, k);
+            aa += *at(a, i, k) * *at(a, i, k);
+            bb += *at(b, i, k) * *at(b, i, k);
+        }
+        if (aa == 0.0 || bb == 0.0) { return Result<string, double[]>::error(`column {k + 1} is zero`); }
+        push(out, fabs(ab) / sqrt(aa * bb));
+    }
+    return Result<string, double[]>::ok(out);
+}

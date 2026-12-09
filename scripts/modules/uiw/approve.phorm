@@ -1,0 +1,277 @@
+// Approve -- an INLINE approval strip: the same question `confirm` asks, in the layout
+// instead of over it.
+//
+// A separate widget rather than a mode on the dialog, because an inline approval strip
+// on a diff is a different SHAPE from a trapping dialog. An agent asking "may I apply this?" is looking at the
+// diff while it asks. A modal covers the thing being judged, which is the one thing the
+// reader needs in front of them to answer, and it steals focus from the pane they are
+// scrolling. The strip sits under the diff and lets both stay on screen.
+//
+// THE QUESTION IS SHARED, THE SHAPE IS NOT. `ui`'s `Choice` carries the two labels, the
+// cursor, the answer and the keys -- so `y` means yes at the strip exactly as it does at
+// the dialog, and the safe-answer-first rule is stated once. What this file owns is one
+// row of drawing and the decision to let an unhandled key keep travelling.
+//
+// RAISED, NOT SCRIMMED. A scrim dims what is behind it to say "answer this first"; that is the dialog's job
+// and the dialog does it. A strip that dimmed the diff above it would be arguing with
+// itself. So it lifts one elevation instead -- the `panel` fill the code card already
+// uses -- and the answer under the cursor is marked with the SELECTION treatment the
+// kit already has, not with a colour minted for approvals.
+import ui;
+import ui_core;
+import array;
+import string;
+import doc;
+
+export struct State {
+    // The question. See `ui`'s `Choice`: shared with `confirm` so the two cannot drift
+    // over which keys answer or where the cursor starts.
+    Choice ans;
+
+    // What is being approved, shown ahead of the answers. Empty draws just the answers,
+    // which is what a strip under a diff wants when the diff is the question.
+    string prompt;
+
+    // THE DETAIL: what the action would do, shown between the question and its answers -- an
+    // edit's diff. A doc the caller
+    // fills (`detail`), drawn only when `hasDetail`; it scrolls with Up/Down and the wheel,
+    // and takes at most half the height it is offered.
+    doc.State detail;
+    bool hasDetail;
+
+    string name;
+};
+
+// `.State` (this module's own) throughout: `doc` is imported for the detail, and its
+// `State` would otherwise make every bare one ambiguous.
+export function State() -> .State {
+    .State result;
+    result.ans = Choice();
+    result.prompt = "Apply this change?";
+    result.detail = doc.State();
+    doc.set_flush(&result.detail, true);
+    return result;
+}
+
+// The detail to fill, and whether to show it.
+export function detail(.State* d) -> doc.State* { return &d.detail; }
+export function set_has_detail(.State* d, bool on) -> void { d.hasDetail = on; }
+
+// The detail's height at `widthPx` in `room`: as tall as its content, at most half the room.
+function _detail_h(UiCore* c, .State* d, i32 widthPx, i32 room) -> i32 {
+    if (!d.hasDetail) { return 0; }
+    i32 h = doc.measure(c, &d.detail, Rect(0, 0, widthPx, room)).h;
+    return h < room / 2 ? h : room / 2;
+}
+
+export function set_prompt(.State* d, string text) -> void {
+    d.prompt = text;
+    choice_reset(&d.ans);
+}
+
+// AS MANY ANSWERS AS THE QUESTION HAS, with the refusal last -- which is `Choice`'s rule,
+// not a second one stated here. The strip is the shape that can carry them: it lays its
+// answers along one row and sizes to its content, where the dialog splits a row in half
+// and cannot.
+//
+// This is what a tool approval needs and a yes/no cannot express: an answer has a SCOPE
+// -- once, this session, always -- because offering only yes and no forces a choice
+// between re-answering forever and granting permanently, and the first is what trains a
+// person to stop reading the prompt. A scope OFFERED must be a scope HONOURED, or the
+// prompt reappears and the option was a lie. This widget only shows them; honouring them
+// is the caller's, and the caller is the only one that can.
+export function set_answers(.State* d, string[] labels) -> void {
+    choice_set_answers(&d.ans, labels);
+}
+
+// The two-answer spelling, kept because most questions are still two-answer and a caller
+// with one accept and one reject should not have to build an array to say so.
+export function set_labels(.State* d, string accept, string reject) -> void {
+    string[] two;
+    two.push(accept);
+    two.push(reject);
+    choice_set_answers(&d.ans, two);
+}
+
+export function answered(.State* d) -> bool { return d.ans.answered; }
+export function accepted(.State* d) -> bool { return d.ans.accepted; }
+export function choice(.State* d) -> int { return d.ans.at; }
+export function reset(.State* d) -> void { choice_reset(&d.ans); }
+
+export function label(.State* d) -> string { return d.name; }
+export function set_name(.State* d, string n) -> void { d.name = n; }
+
+// Focusable: the answers are reachable by keyboard, and that needs somewhere for focus
+// to land.
+export function focusable(.State* d) -> bool { return true; }
+export function interactive(UiCore* c, .State* d, Rect r) -> bool { return true; }
+
+// Its own keymap context, so a binding can be scoped to "while an approval is pending".
+export function contexts(.State* d) -> string[] {
+    string[] out;
+    out.push(string("approve"));
+    return out;
+}
+
+// SIZED TO ITS CONTENT: the prompt wraps, and the strip reports however many rows that
+// took plus one for the answers.
+//
+// One row with the prompt clipped would be wrong: a realistic prompt ("Apply this
+// change to scripts/modules/uiw/diff.phorm?") fills the row and pushes BOTH answers off
+// the end, leaving a question with no visible way to answer it. Clipping the question a reader must answer is the one thing
+// this widget cannot do. Growing costs a row of a pane that is mostly diff, and the
+// walker already knows how to ask -- `measure` is the contract, and `doc` sizes itself
+// the same way.
+//
+// The ANSWERS still get their row unconditionally. Everything else may wrap; they may
+// not disappear.
+//
+// Rows are lines of the strip's own face (`panel`), and the answers are packed in its
+// character columns -- the arrangement a mono face gives, scaled to its pixels.
+export function measure(UiCore* c, .State* d, Rect r) -> Extent {
+    TextMetrics tm = text_metrics(c, "panel");
+    i32 rows = prompt_rows(c, d, r.w) + place_answers(d, r.w / tm.charW).rows;
+    // No width of its own: it wraps to the one it is given.
+    return Extent(0, tm.lineH * rows + _detail_h(c, d, r.w, r.h));
+}
+
+// WHERE EACH ANSWER IS DRAWN, packed along the row and wrapped when the row runs out.
+//
+// NOT ONE ROW WITH A `break` ON OVERFLOW, which would silently drop answers off the
+// end -- the prompt's defect again. Scopes make that the normal case: "Allow once / Allow this session / Always allow / Deny" is 58 columns of labels in a
+// pane that is mostly transcript, and an approval missing "Deny" is worse than one
+// missing its question, because the reader cannot even refuse.
+//
+// ONE PACKER, read by `measure` and `paint` both, for the reason `prompt_rows` gives:
+// a count that disagrees with the drawing is a widget that clips itself.
+struct Placed {
+    i32[] x;      // column each label starts at
+    i32[] row;    // row it lands on, relative to the first answer row
+    i32 rows;     // how many rows that took -- at least one, even with no answers
+}
+
+function place_answers(.State* d, i32 cols) -> Placed {
+    Placed p;
+    i32 room = cols - i32(1);       // the one-column left margin `paint` draws from
+    if (room < 1) { room = 1; }
+    i32 x = 1;
+    i32 row = 0;
+    for 0..d.ans.labels.len() : i {
+        // `[label]` plus a trailing gap: the brackets are always drawn (selected or
+        // not, as a space pair), so the width does not change when the cursor moves.
+        i32 w = i32(d.ans.labels[i].len()) + i32(3);
+        // WRAPS, EXCEPT WHEN IT CANNOT. A label wider than the whole row would wrap
+        // forever; it goes on a row of its own and is clipped by the drawing, which is
+        // the one case where something must give.
+        if (x > 1 && x + w > room + i32(1)) { ++row; x = 1; }
+        p.x.push(x);
+        p.row.push(row);
+        x += w;
+    }
+    p.rows = row + i32(1);
+    return p;
+}
+
+// How many rows the prompt needs at this pixel width. Shared by `measure` and `paint`
+// so the count cannot disagree with the drawing: both lay the prompt out through the
+// same `wrap_spans`, and `paint` is served that layout from its cache.
+function prompt_rows(UiCore* c, .State* d, i32 widthPx) -> i32 {
+    if (d.prompt.len() == 0) { return 0; }
+    TextMetrics tm = text_metrics(c, "panel");
+    return text_height(c, _prompt_spans(d), _prompt_room(tm, widthPx)) / tm.lineH;
+}
+
+// The prompt wraps a character in from each side.
+function _prompt_room(TextMetrics tm, i32 widthPx) -> i32 {
+    i32 room = widthPx - tm.charW * 2;
+    return room < 1 ? i32(1) : room;
+}
+
+// In the ordinary text colour: the question is the one line that must be read, and the
+// panel's own tone is a border's, too faint for it.
+function _prompt_spans(.State* d) -> Span[] {
+    Span[] s;
+    s.push(Span(d.prompt, string("default")));
+    return s;
+}
+
+// UNHANDLED KEYS KEEP TRAVELLING, and that is the one behavioural difference from the
+// dialog. `confirm` swallows everything because a trapping overlay that let a key
+// through would not be trapping. This sits IN the layout: Up/Down still belong to the
+// diff above it, and a strip that ate them would make the thing being approved
+// unscrollable while the question was up.
+export function key(.State* d, KeyEvent k) -> WidgetCmd {
+    if (choice_key(&d.ans, k)) { return cmd_consumed(); }
+    // The keys the answers do not use scroll the detail.
+    if (d.hasDetail && (k.code == KeyCode::Up() || k.code == KeyCode::Down()
+                        || k.code == KeyCode::PageUp() || k.code == KeyCode::PageDown()
+                        || k.code == KeyCode::Home() || k.code == KeyCode::End())) {
+        return doc.key(&d.detail, k);
+    }
+    return cmd_ignore();
+}
+
+export function wheel(.State* d, int lines) -> WidgetCmd {
+    if (d.hasDetail) { return doc.wheel(&d.detail, lines); }
+    return cmd_ignore();
+}
+
+export function paint(UiCore* c, .State* d, Rect rpx, bool focused) -> void {
+    if (rpx.w <= 0 || rpx.h <= 0) { return; }
+    TextMetrics tm = text_metrics(c, "panel");
+    // The arrangement in characters and rows, placed at `tm`'s pitch.
+    Rect r = Rect(0, 0, rpx.w / tm.charW, rpx.h / tm.lineH);
+    if (r.w <= 0 || r.h <= 0) { return; }
+
+    // RAISED: the panel colour, one step up from the surface, so the strip reads as a
+    // thing laid ON the pane rather than as another row of it.
+    ResolvedStyle panel = style_of(c, "panel");
+    decor_bg(&c.decor, rpx, panel.bg);
+
+    // THE PROMPT WRAPS over as many rows as it needs; `measure` asked for exactly this
+    // many, from the same layout, so the two cannot disagree.
+    i32 rows = prompt_rows(c, d, rpx.w);
+    if (rows > 0) {
+        i32 room = _prompt_room(tm, rpx.w);
+        put_text_in(c, Rect(rpx.x + tm.charW, rpx.y, room, rpx.h), rpx.y, _prompt_spans(d),
+                    room, 0.0, panel.bg);
+    }
+
+    // THE ANSWERS GET THE ROWS BELOW THE PROMPT, always. The prompt may wrap, shrink or
+    // be empty; the way to answer the question does not move.
+    i32 y0 = rows;
+    if (y0 < 0) { y0 = 0; }
+
+    Placed p = place_answers(d, r.w);
+
+    // THE DETAIL between them, in whatever height the box has past the question and the
+    // answers -- `measure` asked for it, capped, so this is that height.
+    i32 detailH = 0;
+    if (d.hasDetail) {
+        detailH = rpx.h - (rows + p.rows) * tm.lineH;
+        if (detailH > 0) {
+            doc.paint(c, &d.detail, Rect(rpx.x, rpx.y + rows * tm.lineH, rpx.w, detailH), focused);
+        } else {
+            detailH = 0;
+        }
+    }
+    // Each answer is marked by the SELECTION treatment rather than by a colour of its
+    // own: an approval is not a new kind of state -- it is a choice, and the kit already
+    // draws one.
+    for 0..d.ans.labels.len() : i {
+        i32 x = p.x[i];
+        i32 yPx = rpx.y + (y0 + p.row[i]) * tm.lineH + detailH;
+        // CLAMPED, NOT SKIPPED. A pane too short for the answers the layout asked for is
+        // a bug elsewhere; drawing them on the last row it does have keeps the question
+        // answerable while it is one, and dropping them would not.
+        if (yPx > rpx.y + rpx.h - tm.lineH) { yPx = rpx.y + rpx.h - tm.lineH; }
+        if (yPx < rpx.y) { yPx = rpx.y; }
+        if (x >= r.w - 1) { continue; }
+        bool sel = (int(i) == d.ans.at);
+        // The cursor is drawn as brackets as well as a fill, so the answer survives a
+        // copy-paste and a reader with no colour still sees which one is armed -- the
+        // same argument `diff`'s gutter marker makes.
+        put_choice_label(c, rpx.x + x * tm.charW, yPx,
+                         (r.w - x - 1) * tm.charW, d.ans.labels[i], sel, "default");
+    }
+}

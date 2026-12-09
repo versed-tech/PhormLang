@@ -1,0 +1,504 @@
+// =============================================================================
+// simd_kernels_bench.phorm — kernel-vs-kernel micro-bench for the SIMD ports
+// =============================================================================
+//
+// Directly compares the C++ intrinsics (`simd_memchr` / `simd_memmem`)
+// against the Phorm `#asm` ports (`_simd_memchr` / `_simd_memmem`) on
+// IDENTICAL inputs. No regex engine, no `_scan_for_literal` wrapper --
+// just the raw kernel throughput. The port needs to at least MATCH the
+// intrinsic ; if it doesn't, the gap is in the kernel, not in the
+// engine.
+//
+// Coverage :
+//   - Buffer sizes : 64B, 4KB, 64KB, 1MB
+//   - Needle lengths : 1 (memchr), 3 (typical prose word), 8 (URL prefix)
+//   - Hit patterns : first-byte hit, mid-buffer hit, no hit
+//
+// Metric : per-call microseconds (the per-round MIN over ROUNDS measured
+// rounds, after a warm-up) and ratio (C++ / Phorm ; >1 = Phorm faster). The
+// across-round spread% is printed for the Phorm port so a ratio delta is only
+// believable when it exceeds the spread. Iters auto-scaled to ~10ms/round.
+//
+// Standalone : the Phorm `_simd_memchr` / `_simd_memmem` kernels are
+// INLINED below (copied from scripts/modules/regex_native.phorm) rather
+// than imported, so this bench compiles without the regex engine and is a
+// self-contained A/B target for codegen experiments (e.g. addrmode fold
+// flags). Only `string` (interpolation / `len` / `data`) and `array`
+// (`MemchrCell[]`) are imported ; `alloc`/`free`, the C++ `simd_memchr`/
+// `simd_memmem` intrinsics, and the timer intrinsics are all built in.
+
+import string;
+import array;
+
+// =============================================================================
+// Inlined SIMD kernels (verbatim from regex_native.phorm) -- keep in sync if
+// the module versions change. `simd_bsf` is a built-in intrinsic.
+// =============================================================================
+
+// SIMD memchr : first index of `target` in src[0..n), or `n` if absent.
+function _simd_memchr(u8* src, size_t n, u8 target) -> size_t {
+    size_t ret;
+    #asm out(rax, ret),
+         in(rcx, src),
+         in(rdx, n),
+         in(r8b, target),
+         clobber(xmm0, ymm0, ymm1, r9, r10, r11)
+    {
+        TEST rdx, rdx;
+        JE   done_zero;
+
+        MOVZX r8d, r8b;
+        MOVD  xmm0, r8d;
+        VPBROADCASTB ymm0, xmm0;
+
+        CMP  rdx, 32;
+        JAE  simd_path;
+
+        XOR  eax, eax;
+      scalar_top:
+        CMP  rax, rdx;
+        JAE  scalar_done;
+        MOV  r9b, [rcx + rax];
+        CMP  r9b, r8b;
+        JE   done;
+        INC  rax;
+        JMP  scalar_top;
+      scalar_done:
+        MOV  rax, rdx;
+        JMP  done;
+
+      simd_path:
+        MOV  r10, rdx;
+        SHR  r10, 5;
+        SHL  r10, 5;
+
+        XOR  eax, eax;
+      loop_aligned:
+        CMP  rax, r10;
+        JAE  overlap_check;
+        VMOVDQU ymm1, [rcx + rax];
+        VPCMPEQB ymm1, ymm1, ymm0;
+        VPMOVMSKB r9d, ymm1;
+        TEST r9, r9;
+        JNE  found;
+        ADD  rax, 32;
+        JMP  loop_aligned;
+
+      found:
+        TZCNT r9, r9;
+        ADD  rax, r9;
+        JMP  done;
+
+      overlap_check:
+        CMP  r10, rdx;
+        JE   not_found;
+
+        MOV  r11, rdx;
+        SUB  r11, 32;
+        VMOVDQU ymm1, [rcx + r11];
+        VPCMPEQB ymm1, ymm1, ymm0;
+        VPMOVMSKB r9d, ymm1;
+        MOV  r8d, r10d;
+        SUB  r8d, r11d;
+        SHRX r9d, r9d, r8d;
+        TEST r9, r9;
+        JE   not_found;
+        TZCNT r9, r9;
+        MOV  rax, r11;
+        ADD  rax, r8;
+        ADD  rax, r9;
+        JMP  done;
+
+      not_found:
+        MOV  rax, rdx;
+        JMP  done;
+
+      done_zero:
+        XOR  eax, eax;
+      done:
+        VZEROUPPER;
+    }
+    return ret;
+}
+
+// SSE-only tiny-buffer memmem variant : 16-byte PCMPEQB first-byte scan +
+// inline byte-compare verify. PRECONDITION : m >= 2.
+function _simd_memmem_sse(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    if (m > n) { return n; }
+    size_t last = n - m;
+    size_t i = 0;
+    u8 first = needle[0];
+    if (last >= 15) {
+        size_t simd_end = last - 15;
+        while (i <= simd_end) {
+            u8* chunk = src +@ i;
+            size_t mask;
+            #asm out(rax, mask), in(rcx, chunk), in(dl, first), clobber(xmm0, xmm1)
+            {
+                MOVZX edx, dl;
+                MOVD    xmm1, edx;
+                PXOR    xmm0, xmm0;
+                PSHUFB  xmm1, xmm0;
+                MOVDQU  xmm0, [rcx];
+                PCMPEQB xmm0, xmm1;
+                PMOVMSKB eax, xmm0;
+            }
+            while (mask != 0) {
+                size_t bit = simd_bsf(mask);
+                size_t pos = i + bit;
+                if (pos > last) { break; }
+                u8* sbase = src +@ pos;
+                bool matched = true;
+                size_t k = 1;
+                while (k < m) {
+                    if (sbase[k] != needle[k]) { matched = false; break; }
+                    ++k;
+                }
+                if (matched) { return pos; }
+                mask &= (mask - 1);
+            }
+            i += 16;
+        }
+    }
+    while (i <= last) {
+        if (src[i] == first) {
+            u8* sbase = src +@ i;
+            bool matched = true;
+            size_t k = 1;
+            while (k < m) {
+                if (sbase[k] != needle[k]) { matched = false; break; }
+                ++k;
+            }
+            if (matched) { return i; }
+        }
+        ++i;
+    }
+    return n;
+}
+
+// AVX2 Muła first+last byte memmem : whole scan + verify inside one #asm
+// block. PRECONDITION : m >= 2.
+function _simd_memmem_avx(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    if (m > n) { return n; }
+    size_t last = n - m;
+    size_t simd_end;
+    if (last < 31) { simd_end = 0; }
+    else { simd_end = last - 31; }
+    size_t i = 0;
+    size_t mid_len = m - 2;
+    if (last >= 31) {
+        size_t ret;
+        #asm out(rax, ret),
+             in(rcx, src),
+             in(rdx, simd_end),
+             in(rsi, needle),
+             in(rdi, m),
+             clobber(r8, r9, r10, r11,
+                     xmm0, xmm4, ymm0, ymm1, ymm2, ymm3, ymm4)
+        {
+            local i64 mid_len_slot;
+            local i64 i_slot;            // saved chunk counter across verify
+
+            LEA  r10, [rdi - 1];
+            MOVZX r9d, byte [rsi];
+            MOVD xmm0, r9d;
+            VPBROADCASTB ymm0, xmm0;
+            MOVZX r9d, byte [rsi + r10];
+            MOVD xmm4, r9d;
+            VPBROADCASTB ymm2, xmm4;
+
+            MOV  rdi, rcx;
+            ADD  rdi, r10;
+
+            DEC  r10;
+            MOV  [mid_len_slot], r10;
+
+            XOR  eax, eax;
+
+          chunk_scan:
+            CMP  rax, rdx;
+            JA   not_found_exit;
+            VMOVDQU ymm1, [rcx + rax];
+            VMOVDQU ymm3, [rdi + rax];
+            VPCMPEQB ymm1, ymm1, ymm0;
+            VPCMPEQB ymm3, ymm3, ymm2;
+            VPAND ymm1, ymm1, ymm3;
+            VPMOVMSKB r8d, ymm1;
+            TEST r8, r8;
+            JE   next_chunk;
+
+          mask_walk:
+            MOV  [i_slot], rax;             // preserve counter across al-clobbering verify (rare path)
+            TZCNT r9, r8;
+            LEA  r10, [rax + r9];
+
+            MOV  r9, [mid_len_slot];
+            TEST r9, r9;
+            JE   verified;
+            LEA  r11, [rcx + r10 + 1];
+            XOR  r9, r9;
+          verify_step:
+            CMP  r9, [mid_len_slot];
+            JAE  verified;
+            MOV  al, [r11 + r9];             // clobbers rax low byte -- restored at mismatch
+            CMP  al, [rsi + r9 + 1];
+            JNE  mismatch;
+            INC  r9;
+            JMP  verify_step;
+
+          verified:
+            MOV  rax, r10;
+            VZEROUPPER;
+            JMP  done_asm;
+
+          mismatch:
+            MOV  rax, [i_slot];             // restore counter clobbered by verify's al
+            LEA  r11, [r8 - 1];
+            AND  r8, r11;
+            JNE  mask_walk;
+
+          next_chunk:
+            ADD  rax, 32;
+            JMP  chunk_scan;
+
+          not_found_exit:
+            LEA  rax, [rdx + 32];
+            VZEROUPPER;
+          done_asm:
+        }
+        if (ret <= last) { return ret; }
+        i = simd_end + 1;
+    }
+    while (i <= last) {
+        if (src[i] == needle[0] &&
+            src[i + m - 1] == needle[m - 1]) {
+            bool matched = true;
+            size_t k = 0;
+            while (k < mid_len) {
+                if (src[i + 1 + k] != needle[1 + k]) {
+                    matched = false;
+                    break;
+                }
+                ++k;
+            }
+            if (matched) { return i; }
+        }
+        ++i;
+    }
+    return n;
+}
+
+// Dispatcher : SSE below 32KB (no VZEROUPPER / SSE<->AVX transition cost),
+// AVX2 Muła above. PRECONDITION : m >= 2.
+function _simd_memmem(u8* src, size_t n, u8* needle, size_t m) -> size_t {
+    if (n < 32768) { return _simd_memmem_sse(src, n, needle, m); }
+    return _simd_memmem_avx(src, n, needle, m);
+}
+
+// -----------------------------------------------------------------------------
+// Hardened measurement (mirrors bench/native.phorm's methodology, adapted for
+// an in-process bench): a warm-up round, then ROUNDS interleaved measured
+// rounds per cell. The point estimate is the per-round MIN (the round with the
+// least OS/turbo interference); the across-round spread% = (max-min)/min*100 is
+// printed so a ratio delta is only trustworthy when it exceeds the spread. Each
+// timed loop sums the kernel result into a sink to defeat dead-code elimination
+// and doubles as the correctness checksum. (Clock/affinity pinning is driver-
+// level -- run under a pinned clock externally; this keeps the bench standalone.)
+// -----------------------------------------------------------------------------
+
+const int ROUNDS = 9;
+
+function _min_d(double[] xs) -> double {
+    double m = xs[0];
+    for xs : x { if (x < m) { m = x; } }
+    return m;
+}
+
+function _spread_pct(double[] xs) -> double {
+    double lo = xs[0];
+    double hi = xs[0];
+    for xs : x {
+        if (x < lo) { lo = x; }
+        if (x > hi) { hi = x; }
+    }
+    if (lo == 0.0) { return 0.0; }
+    return (hi - lo) / lo * 100.0;
+}
+
+// Time `iters` calls of the memchr kernel (C++ intrinsic or Phorm port),
+// returning per-call microseconds and writing the summed result through `sink`
+// (checksum + anti-DCE).
+function _time_memchr(u8* buf, size_t n, u8 target, int iters, bool use_cpp, size_t* sink) -> double {
+    size_t total = 0;
+    u64 t = timer_start();
+    if (use_cpp) {
+        for 0..iters : k { total = total + simd_memchr(buf, n, target); }
+    } else {
+        for 0..iters : k { total = total + _simd_memchr(buf, n, target); }
+    }
+    double us = timer_elapsed_us(t);
+    sink = total;
+    return us / double(iters);
+}
+
+function _time_memmem(u8* buf, size_t n, u8* nptr, size_t m, int iters, bool use_cpp, size_t* sink) -> double {
+    size_t total = 0;
+    u64 t = timer_start();
+    if (use_cpp) {
+        for 0..iters : k { total = total + simd_memmem(buf, n, nptr, m); }
+    } else {
+        for 0..iters : k { total = total + _simd_memmem(buf, n, nptr, m); }
+    }
+    double us = timer_elapsed_us(t);
+    sink = total;
+    return us / double(iters);
+}
+
+// -----------------------------------------------------------------------------
+// Buffer builders
+// -----------------------------------------------------------------------------
+
+function _fill_no_hit(u8* buf, size_t n, u8 target) -> void {
+    // Fill with a byte that's DEFINITELY not `target` and definitely
+    // not the first byte of any needle we scan for.
+    u8 filler = '.';
+    if (filler == target) { filler = '_'; }
+    for 0..int(n) : i { buf[i] = filler; }
+}
+
+function _place_needle(u8* buf, size_t at, u8* needle, size_t m) -> void {
+    for 0..int(m) : i {
+        buf[at + i] = needle[i];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// memchr benches
+// -----------------------------------------------------------------------------
+
+struct MemchrCell {
+    string label;
+    size_t n;
+    u8 target;
+    // Placement : SIZE_MAX = no hit ; 0 = first byte ; n/2 = middle.
+    size_t hit_at;
+    int iters;
+}
+
+function _run_memchr_cell(MemchrCell cell) -> void {
+    u8* buf = alloc(cell.n);
+    _fill_no_hit(buf, cell.n, cell.target);
+    // NPOS sentinel : size_t(-1). Any placement outside [0, n) means
+    // no-hit variant.
+    size_t npos_marker = 0 - 1;
+    if (cell.hit_at != npos_marker) {
+        buf[cell.hit_at] = cell.target;
+    }
+
+    size_t sink_cpp = 0;
+    size_t sink_asm = 0;
+    double[] cpp_r;
+    double[] asm_r;
+    // Round 0 is the warm-up (discarded); interleave cpp/phorm each round so
+    // clock drift affects both equally.
+    for 0..ROUNDS + 1 : r {
+        double c = _time_memchr(buf, cell.n, cell.target, cell.iters, true,  &sink_cpp);
+        double a = _time_memchr(buf, cell.n, cell.target, cell.iters, false, &sink_asm);
+        if (r > 0) { push(cpp_r, c); push(asm_r, a); }
+    }
+
+    double cpp_us = _min_d(cpp_r);
+    double asm_us = _min_d(asm_r);
+    double ratio = cpp_us / asm_us;
+    double asm_sp = _spread_pct(asm_r);
+    string ok = (sink_cpp == sink_asm) ? "OK" : "MISMATCH";
+    print(`  memchr {pad_right(cell.label, 24)} cpp={cpp_us} us | phorm={asm_us} us (+-{asm_sp}%) | ratio={ratio}x | {ok}`);
+
+    free(buf);
+}
+
+// -----------------------------------------------------------------------------
+// memmem benches
+// -----------------------------------------------------------------------------
+
+struct MemmemCell {
+    string label;
+    size_t n;
+    string needle;
+    size_t hit_at;
+    int iters;
+}
+
+function _run_memmem_cell(MemmemCell cell) -> void {
+    u8* buf = alloc(cell.n);
+    u8 filler = '.';
+    if (len(cell.needle) > 0 && u8(cell.needle[0]) == filler) {
+        filler = '_';
+    }
+    for 0..int(cell.n) : i { buf[i] = filler; }
+    size_t m = len(cell.needle);
+    u8* nptr = data(cell.needle);
+
+    size_t npos_marker = 0 - 1;
+    if (cell.hit_at != npos_marker) {
+        _place_needle(buf, cell.hit_at, nptr, m);
+    }
+
+    size_t sink_cpp = 0;
+    size_t sink_asm = 0;
+    double[] cpp_r;
+    double[] asm_r;
+    for 0..ROUNDS + 1 : r {
+        double c = _time_memmem(buf, cell.n, nptr, m, cell.iters, true,  &sink_cpp);
+        double a = _time_memmem(buf, cell.n, nptr, m, cell.iters, false, &sink_asm);
+        if (r > 0) { push(cpp_r, c); push(asm_r, a); }
+    }
+
+    double cpp_us = _min_d(cpp_r);
+    double asm_us = _min_d(asm_r);
+    double ratio = cpp_us / asm_us;
+    double asm_sp = _spread_pct(asm_r);
+    string ok = (sink_cpp == sink_asm) ? "OK" : "MISMATCH";
+    print(`  memmem {pad_right(cell.label, 24)} m={m} cpp={cpp_us} us | phorm={asm_us} us (+-{asm_sp}%) | ratio={ratio}x | {ok}`);
+
+    free(buf);
+}
+
+// -----------------------------------------------------------------------------
+// Driver
+// -----------------------------------------------------------------------------
+
+function main() -> int {
+    size_t npos = 0 - 1;
+
+    print(`-- simd_memchr kernel bench (C++ intrinsic vs Phorm #asm) --`);
+    MemchrCell[] memchr_cells = [
+        MemchrCell{"64B first-hit    ",   64,     u8('X'), 0,     500000},
+        MemchrCell{"64B mid-hit      ",   64,     u8('X'), 32,    500000},
+        MemchrCell{"64B no-hit       ",   64,     u8('X'), npos,          500000},
+        MemchrCell{"4KB mid-hit      ",   4096,   u8('X'), 2048,  100000},
+        MemchrCell{"4KB no-hit       ",   4096,   u8('X'), npos,          100000},
+        MemchrCell{"64KB mid-hit     ",   65536,  u8('X'), 32768, 10000 },
+        MemchrCell{"64KB no-hit      ",   65536,  u8('X'), npos,          10000 },
+        MemchrCell{"1MB no-hit       ",   1048576,u8('X'), npos,          1000  },
+    ];
+    for 0..int(len(memchr_cells)) : i { _run_memchr_cell(memchr_cells[i]); }
+
+    print(``);
+    print(`-- simd_memmem kernel bench (C++ intrinsic vs Phorm #asm) --`);
+    MemmemCell[] memmem_cells = [
+        MemmemCell{"64B  m=3 mid-hit ",   64,     string("foo"),      32,   500000},
+        MemmemCell{"64B  m=3 no-hit  ",   64,     string("foo"),      npos,         500000},
+        MemmemCell{"4KB  m=3 mid-hit ",   4096,   string("foo"),      2048, 100000},
+        MemmemCell{"4KB  m=3 no-hit  ",   4096,   string("foo"),      npos,         100000},
+        MemmemCell{"64KB m=3 mid-hit ",   65536,  string("foo"),      32768,10000 },
+        MemmemCell{"64KB m=3 no-hit  ",   65536,  string("foo"),      npos,         10000 },
+        MemmemCell{"1MB  m=3 no-hit  ",   1048576,string("foo"),      npos,         1000  },
+        MemmemCell{"64KB m=8 mid-hit ",   65536,  string("https://"), 32768,10000 },
+        MemmemCell{"64KB m=8 no-hit  ",   65536,  string("https://"), npos,         10000 },
+        MemmemCell{"1MB  m=8 no-hit  ",   1048576,string("https://"), npos,         1000  },
+    ];
+    for 0..int(len(memmem_cells)) : i { _run_memmem_cell(memmem_cells[i]); }
+
+    return 0;
+}

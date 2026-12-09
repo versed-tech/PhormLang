@@ -1,0 +1,114 @@
+// Self-test: a loop whose int index is used inside ONE ARM of a branch. An index widens
+// its variable in place, so the arm gives `i` a second definition and the join merges the
+// widened and the unwidened value; NarrowIvRecurrence now carries `++i` past that join
+// (the loop then counts, and unrolls). Every shape against an i64-indexed reference, over
+// windows that start below the base pointer, at every trip count to past any unroll factor.
+import array;
+import string;
+import testkit;
+
+// Array index in the else arm only.
+#noinline function arm_idx(int* p, int lo, int hi) -> int {
+    int s = 0;
+    int i = lo;
+    while (i < hi) {
+        if (p[i] % 3 == 0) { s = s + i; } else { s = s - p[i]; }
+        ++i;
+    }
+    return s;
+}
+
+// The same through `+@`.
+#noinline function arm_ptr(int* p, int lo, int hi) -> int {
+    int s = 0;
+    int i = lo;
+    while (i < hi) {
+        if (*(p +@ i) % 3 == 0) { s = s * 3 + i; } else { s = s - *(p +@ i); }
+        ++i;
+    }
+    return s;
+}
+
+// Different indexing in each arm: `p[i]` widens `i` in place, `p[i + 1]` widens a temporary.
+#noinline function arm_both(int* p, int lo, int hi) -> int {
+    int s = 0;
+    int i = lo;
+    while (i < hi) {
+        if ((i & 1) == 0) { s = s + p[i]; } else { s = s - p[i + 1]; }
+        ++i;
+    }
+    return s;
+}
+
+// An arm that ASSIGNS `i`: the join's input is not the widened IV, so the repair must not
+// fire on it (and the loop is not a counted one). The store keeps the arm a branch -- an
+// if-converted arm reaches `++i` as a select, which the repair never crosses.
+#noinline function arm_jump(int* p, int lo, int hi, int* hits) -> int {
+    int s = 0;
+    int i = lo;
+    while (i < hi) {
+        if (p[i] >= 0) { s = s + p[i]; } else { s = s + 1000; *hits = *hits + 1; i = i + 2; }
+        ++i;
+    }
+    return s;
+}
+
+function ref_idx(int* a, i64 base, i64 lo, i64 hi) -> int {
+    int s = 0;
+    for (i64 j = lo; j < hi; ++j) {
+        const int v = a[j - base];
+        if (v % 3 == 0) { s = s + int(j); } else { s = s - v; }
+    }
+    return s;
+}
+function ref_ptr(int* a, i64 base, i64 lo, i64 hi) -> int {
+    int s = 0;
+    for (i64 j = lo; j < hi; ++j) {
+        const int v = a[j - base];
+        if (v % 3 == 0) { s = s * 3 + int(j); } else { s = s - v; }
+    }
+    return s;
+}
+function ref_both(int* a, i64 base, i64 lo, i64 hi) -> int {
+    int s = 0;
+    for (i64 j = lo; j < hi; ++j) {
+        if ((j & i64(1)) == i64(0)) { s = s + a[j - base]; } else { s = s - a[j + i64(1) - base]; }
+    }
+    return s;
+}
+function ref_jump(int* a, i64 base, i64 lo, i64 hi) -> int {
+    int s = 0;
+    i64 j = lo;
+    while (j < hi) {
+        const int v = a[j - base];
+        if (v < 0) { s = s + 1000; j = j + i64(2); } else { s = s + v; }
+        ++j;
+    }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    int[] a;
+    for (int i = 0; i < 80; ++i) { push(a, ((i * 37 + 11) % 101) - 50); }
+    int* a0 = begin(a);
+    const int base = -30;              // p[i] is a[i + 30]: i runs from -30
+    int* p = a0 -@ base;
+    for (int lo = -30; lo <= 0; lo += 7) {
+        for (int len = 0; len <= 24; ++len) {
+            const int hi = lo + len;
+            fails += eq_i(`arm_idx({lo},{hi})`, arm_idx(p, lo, hi),
+                          ref_idx(a0, base, lo, hi));
+            fails += eq_i(`arm_ptr({lo},{hi})`, arm_ptr(p, lo, hi),
+                          ref_ptr(a0, base, lo, hi));
+            fails += eq_i(`arm_both({lo},{hi})`, arm_both(p, lo, hi),
+                          ref_both(a0, base, lo, hi));
+            int hits = 0;
+            fails += eq_i(`arm_jump({lo},{hi})`, arm_jump(p, lo, hi, &hits),
+                          ref_jump(a0, base, lo, hi));
+        }
+    }
+    if (fails == 0) { print("index_in_arm_selftest: all passed"); }
+    else { print(`index_in_arm_selftest: {fails} FAIL`); }
+    return fails;
+}

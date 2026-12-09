@@ -1,0 +1,207 @@
+// json_schema -- a JSON Schema subset, read at runtime: load a schema, validate a document
+// against it, and walk it.
+//
+// The subset: type (one name), properties, additionalProperties (false or a schema),
+// patternProperties (a `^prefix` pattern only), required, enum, minimum, maximum, items,
+// description, default, format, title, $schema, $id. Anything else is refused when the schema
+// is loaded, so a keyword this does not implement can never be silently ignored.
+import std;
+import fs;
+import json;
+
+export using SchemaResult = Result<string, JsonValue>;
+
+const string[] KEYWORDS = ["$schema", "$id", "title", "description", "type", "properties",
+                           "additionalProperties", "patternProperties", "required", "enum",
+                           "minimum", "maximum", "items", "default", "format"];
+const string[] TYPES = ["object", "string", "integer", "number", "boolean", "array"];
+
+function one_of(const string s, const string[] names) -> bool {
+    for names : n { if (n == s) { return true; } }
+    return false;
+}
+
+// `^name_chars`, and the prefix it stands for; false for any other pattern.
+function prefix_pattern(string pattern, string* prefix) -> bool {
+    if (pattern.len() < 2 || pattern[0] != '^') { return false; }
+    for 1..pattern.len() : i {
+        char c = pattern[i];
+        bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                     || c == '_' || c == '-';
+        if (!plain) { return false; }
+    }
+    *prefix = pattern.substr(1, pattern.len() - 1);
+    return true;
+}
+
+function join_path(string path, string key) -> string {
+    if (path.len() == 0) { return key; }
+    string out;
+    return out << path << "." << key;
+}
+
+// Every keyword this does not implement, as problems.
+function check_schema(JsonValue s, string path, string[]* problems) -> void {
+    if (!is_object(s)) {
+        problems.push(`{path}: a schema must be an object`);
+        return;
+    }
+    for keys(s) : k {
+        if (!one_of(k, KEYWORDS)) { problems.push(`{path}: unsupported keyword "{k}"`); }
+    }
+    JsonValue t = s["type"];
+    if (!is_null(t) && !one_of(as_string_or(t, ""), TYPES)) {
+        problems.push(`{path}: "type" must be one of object, string, integer, number, boolean, array`);
+    }
+    JsonValue props = s["properties"];
+    if (!is_null(props)) {
+        if (!is_object(props)) { problems.push(`{path}: "properties" must be an object`); }
+        else { for keys(props) : k { check_schema(props[k], join_path(path, k), problems); } }
+    }
+    JsonValue pats = s["patternProperties"];
+    if (!is_null(pats)) {
+        if (!is_object(pats)) { problems.push(`{path}: "patternProperties" must be an object`); }
+        else {
+            for keys(pats) : p {
+                string prefix;
+                if (!prefix_pattern(p, &prefix)) {
+                    problems.push(`{path}: pattern "{p}" is not supported; only ^prefix is`);
+                }
+                check_schema(pats[p], join_path(path, p), problems);
+            }
+        }
+    }
+    JsonValue extra = s["additionalProperties"];
+    if (!is_null(extra) && !is_bool(extra)) { check_schema(extra, join_path(path, "*"), problems); }
+    JsonValue items = s["items"];
+    if (!is_null(items)) { check_schema(items, join_path(path, "[]"), problems); }
+    JsonValue req = s["required"];
+    if (!is_null(req) && !is_array(req)) { problems.push(`{path}: "required" must be a list`); }
+    JsonValue en = s["enum"];
+    if (!is_null(en) && !is_array(en)) { problems.push(`{path}: "enum" must be a list`); }
+}
+
+// Parse a schema and check it uses only what this implements.
+export function schema_parse(const string text, const string where) -> SchemaResult {
+    JsonResult<JsonValue> p = json_parse(text);
+    if (p.tag != JsonResult<JsonValue>::ok) { return SchemaResult::error(`{where}: {p.error}`); }
+    string[] problems;
+    check_schema(p.ok, "", &problems);
+    if (len(problems) > 0) {
+        string m;
+        m << where << ":";
+        for problems : q { m << " " << q << ";"; }
+        return SchemaResult::error(m);
+    }
+    return SchemaResult::ok(p.ok);
+}
+
+export function schema_load(string path) -> SchemaResult {
+    FsResult<string> r = read_text(path);
+    if (r.tag != FsResult<string>::ok) { return SchemaResult::error(`{path}: {r.error}`); }
+    return schema_parse(r.ok, path);
+}
+
+// The schema for `key` inside an object schema: a property, then a matching pattern, then
+// `additionalProperties`. Null when the key is not allowed.
+export function child_schema(JsonValue schema, string key) -> JsonValue {
+    JsonValue props = schema["properties"];
+    if (is_object(props) && contains(props, key)) { return props[key]; }
+    JsonValue pats = schema["patternProperties"];
+    if (is_object(pats)) {
+        for keys(pats) : p {
+            string prefix;
+            if (prefix_pattern(p, &prefix) && starts_with(key, prefix)) { return pats[p]; }
+        }
+    }
+    JsonValue extra = schema["additionalProperties"];
+    if (is_object(extra)) { return extra; }
+    return json_null();
+}
+
+// Whether the object schema takes arbitrary keys (a map, such as `providers`).
+export function is_map(JsonValue schema) -> bool { return is_object(schema["additionalProperties"]); }
+
+// Whether the value is a secret, shown masked and never printed.
+export function is_secret(JsonValue schema) -> bool { return as_string_or(schema["format"], "") == "password"; }
+
+export function schema_type(JsonValue schema) -> string { return as_string_or(schema["type"], ""); }
+
+export function describe(JsonValue schema) -> string { return as_string_or(schema["description"], ""); }
+
+function type_matches(string t, JsonValue v) -> bool {
+    if (t == "object")  { return is_object(v); }
+    if (t == "string")  { return is_string(v); }
+    if (t == "integer") { return is_int(v); }
+    if (t == "number")  { return is_number(v); }
+    if (t == "boolean") { return is_bool(v); }
+    if (t == "array")   { return is_array(v); }
+    return true;
+}
+
+function type_word(string t) -> string {
+    if (t == "object")  { return "an object"; }
+    if (t == "string")  { return "a string"; }
+    if (t == "integer") { return "a whole number"; }
+    if (t == "number")  { return "a number"; }
+    if (t == "boolean") { return "true or false"; }
+    return "a list";
+}
+
+function validate_at(JsonValue schema, JsonValue v, string path, string[]* problems) -> void {
+    string where = path.len() > 0 ? path : string("the file");
+    string t = schema_type(schema);
+    if (t.len() > 0 && !type_matches(t, v)) {
+        problems.push(`{where}: must be {type_word(t)}`);
+        return;
+    }
+    JsonValue en = schema["enum"];
+    if (is_array(en)) {
+        bool found = false;
+        string text = stringify(v);
+        string allowed;
+        for en.Arr : e {
+            if (stringify(e) == text) { found = true; }
+            if (allowed.len() > 0) { allowed << ", "; }
+            allowed << stringify(e);
+        }
+        if (!found) { problems.push(`{where}: must be one of {allowed}`); }
+    }
+    if (is_number(v)) {
+        double x = as_float_or(v, 0.0);
+        JsonValue lo = schema["minimum"];
+        if (is_number(lo) && x < as_float_or(lo, 0.0)) { problems.push(`{where}: must be at least {stringify(lo)}`); }
+        JsonValue hi = schema["maximum"];
+        if (is_number(hi) && x > as_float_or(hi, 0.0)) { problems.push(`{where}: must be at most {stringify(hi)}`); }
+    }
+    if (is_array(v)) {
+        JsonValue items = schema["items"];
+        if (is_object(items)) {
+            for 0..len(v.Arr) : i { validate_at(items, v.Arr[i], `{path}[{i}]`, problems); }
+        }
+    }
+    if (is_object(v)) {
+        for keys(v) : k {
+            JsonValue sub = child_schema(schema, k);
+            if (is_null(sub)) {
+                problems.push(`{where}: unknown key "{k}"`);
+                continue;
+            }
+            validate_at(sub, v[k], join_path(path, k), problems);
+        }
+        JsonValue req = schema["required"];
+        if (is_array(req)) {
+            for req.Arr : r {
+                string name = as_string_or(r, "");
+                if (!contains(v, name)) { problems.push(`{where}: "{name}" is required`); }
+            }
+        }
+    }
+}
+
+// Every way the document breaks the schema, as "path: problem"; empty when it conforms.
+export function validate(JsonValue schema, JsonValue doc) -> string[] {
+    string[] problems;
+    validate_at(schema, doc, "", &problems);
+    return problems;
+}

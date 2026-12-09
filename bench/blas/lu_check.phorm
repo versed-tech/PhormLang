@@ -1,0 +1,180 @@
+// bench/blas/lu_check.phorm -- the lu module against OpenBLAS's LAPACK:
+// dgetrf / sgetrf against LAPACKE_ on the same data, both layouts, then dgetrs both ways
+// with each library's own factors. Checked: the pivot sequences are identical (LAPACK's are
+// 1-based), the factors agree to a relative 1e-12 (f32 1e-4), the solutions to 1e-10, and info is
+// the same on a singular matrix. Reported: how many factorizations are bit-identical (not
+// required: OpenBLAS's getrf is its own recursive algorithm, not LAPACK's DGETRF, and sums in its
+// own order).
+//
+// Usage: PHORM_MODULES_PATH="bench/blas;bench;scripts/modules" phorm -O2 bench/blas/lu_check.phorm
+import array;
+import blas;
+import lu;
+import math;
+import openblas;
+import rng;
+import string;
+
+function uniform(Rng* g) -> double { return 2.0 * next_double(g) - 1.0; }
+
+// The relative max difference of x and y over n, and whether they are the same bits.
+function<T> rel_diff(i64 n, const T* x, const T* y, bool* same) -> double {
+    double num = 0.0;
+    double den = 0.0;
+    *same = true;
+    for 0..n : i {
+        if (x[i] != y[i]) { *same = false; }
+        num = maxv(num, fabs(double(x[i]) - double(y[i])));
+        den = maxv(den, fabs(double(y[i])));
+    }
+    return den == 0.0 ? num : num / den;
+}
+
+// One factorization in both libraries: the failures, and the bit-identical count in *identical.
+function<T> factor_case(Layout layout, i64 n, Rng* g, T z, double tol, int* identical) -> int {
+    int fails = 0;
+    const int lay = layout == Layout::RowMajor ? LAPACK_ROW_MAJOR : LAPACK_COL_MAJOR;
+    const string what = `{sizeof<T>() == 8 ? "dgetrf" : "sgetrf"} {layout == Layout::RowMajor ? "row" : "col"} n {n}`;
+    T* a = alloc(n * n * i64(sizeof<T>()));
+    for 0..n * n : i { a[i] = T(uniform(g)); }
+    T* ours = alloc(n * n * i64(sizeof<T>()));
+    T* theirs = alloc(n * n * i64(sizeof<T>()));
+    for 0..n * n : i {
+        ours[i] = a[i];
+        theirs[i] = a[i];
+    }
+    i64[] piv;
+    int[] piv32;
+    for 0..n : i {
+        push(piv, 0);
+        push(piv32, 0);
+    }
+    const BlasResult r = vgetrf(layout, n, n, ours, n, &piv[0], null, 0);
+    const int info = lapacke_getrf(lay, n, theirs, &piv32[0]);
+    if (r.tag != BlasResult::ok || info != 0) {
+        print(`[FAIL] {what}: ours {r.tag == BlasResult::ok ? 0 : 1}, LAPACKE info {info}`);
+        ++fails;
+    }
+    bool piv_same = true;
+    for 0..n : i { if (piv[i] + 1 != piv32[i]) { piv_same = false; } }
+    if (!piv_same) {
+        print(`[FAIL] {what}: the pivot sequences differ`);
+        ++fails;
+    }
+    bool same = false;
+    const double d = rel_diff(n * n, ours, theirs, &same);
+    if (d > tol) {
+        print(`[FAIL] {what}: the factors differ by {d} (relative)`);
+        ++fails;
+    }
+    if (same) { ++*identical; }
+    free(a);
+    free(ours);
+    free(theirs);
+    return fails;
+}
+// LAPACKE_?getrf of an n x n A by precision.
+function lapacke_getrf(int layout, i64 n, double* a, int* ipiv) -> int {
+    return LAPACKE_dgetrf(layout, int(n), int(n), a, int(n), ipiv);
+}
+function lapacke_getrf(int layout, i64 n, float* a, int* ipiv) -> int {
+    return LAPACKE_sgetrf(layout, int(n), int(n), a, int(n), ipiv);
+}
+
+// dgetrs both ways with each library's own factors, 7 right-hand sides: the solutions agree.
+function solve_case(Layout layout, i64 n, Rng* g) -> int {
+    int fails = 0;
+    const int lay = layout == Layout::RowMajor ? LAPACK_ROW_MAJOR : LAPACK_COL_MAJOR;
+    const i64 nrhs = 7;
+    const i64 ldb = layout == Layout::RowMajor ? nrhs : n;
+    double[] a;
+    double[] fo;
+    double[] ft;
+    double[] b;
+    for 0..n * n : i {
+        push(a, uniform(g));
+        push(fo, a[i]);
+        push(ft, a[i]);
+    }
+    for 0..n * nrhs : i { push(b, uniform(g)); }
+    i64[] piv;
+    int[] piv32;
+    for 0..n : i {
+        push(piv, 0);
+        push(piv32, 0);
+    }
+    const BlasResult rf = dgetrf(layout, n, n, &fo[0], n, &piv[0], null, 0);
+    const int finfo = LAPACKE_dgetrf(lay, int(n), int(n), &ft[0], int(n), &piv32[0]);
+    if (rf.tag != BlasResult::ok || finfo != 0) {
+        print(`[FAIL] dgetrs n {n}: a factorization failed`);
+        return 1;
+    }
+    for 0..2 : t {
+        double[] xo;
+        double[] xt;
+        for 0..n * nrhs : i {
+            push(xo, b[i]);
+            push(xt, b[i]);
+        }
+        const BlasResult rs = dgetrs(layout, t == 0 ? Transpose::NoTrans : Transpose::Trans, n, nrhs, &fo[0], n,
+                                     &piv[0], &xo[0], ldb, null, 0);
+        const int sinfo = LAPACKE_dgetrs(lay, t == 0 ? 'N' : 'T', int(n), int(nrhs), &ft[0], int(n), &piv32[0], &xt[0],
+                                         int(ldb));
+        bool same = false;
+        const double d = rel_diff(n * nrhs, &xo[0], &xt[0], &same);
+        if (rs.tag != BlasResult::ok || sinfo != 0 || d > 1e-10) {
+            print(`[FAIL] dgetrs {layout == Layout::RowMajor ? "row" : "col"} n {n} {t == 0 ? "N" : "T"}: solutions differ by {d}`);
+            ++fails;
+        }
+    }
+    return fails;
+}
+
+// A singular matrix (column 9 of 30 zero): the same info from both.
+function singular_case() -> int {
+    const i64 n = 30;
+    Rng g = 5;
+    double[] fo;
+    double[] ft;
+    for 0..n * n : i {
+        const double v = (i / n) == 9 ? 0.0 : uniform(&g);   // column-major: column i / n
+        push(fo, v);
+        push(ft, v);
+    }
+    i64[] piv;
+    int[] piv32;
+    for 0..n : i {
+        push(piv, 0);
+        push(piv32, 0);
+    }
+    const BlasResult r = dgetrf(Layout::ColMajor, n, n, &fo[0], n, &piv[0], null, 0);
+    const int info = LAPACKE_dgetrf(LAPACK_COL_MAJOR, int(n), int(n), &ft[0], int(n), &piv32[0]);
+    const int ours = r.tag == BlasResult::error && r.error.tag == SolveError::singular ? r.error.singular : 0;
+    if (ours != info || info == 0) {
+        print(`[FAIL] singular: ours {ours}, LAPACKE info {info}`);
+        return 1;
+    }
+    return 0;
+}
+
+function main() -> int {
+    openblas_set_num_threads(1);
+    print(`openblas: {openblas_get_config()}`);
+    Rng g = 31;
+    int fails = 0;
+    int identical = 0;
+    int cases = 0;
+    i64[] sizes = [1, 5, 64, 100, 300, 600];
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        for sizes : n {
+            fails += factor_case(layout, n, &g, 0.0, 1e-12, &identical);
+            fails += factor_case(layout, n, &g, 0.0f, 1e-4, &identical);
+            fails += solve_case(layout, n, &g);
+            cases += 2;
+        }
+    }
+    fails += singular_case();
+    print(`lu_check: {cases} factorizations against LAPACKE_, {identical} bit-identical; {fails} failure(s)`);
+    return fails;
+}

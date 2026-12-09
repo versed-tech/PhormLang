@@ -1,0 +1,41 @@
+// call_overhead_w kernel -- bench tool input (pure module, no imports).
+//
+// WHAT IT MEASURES: exactly what call_overhead measures, with the callee's
+// parameter and return type WIDENED to i64. It is the control for that kernel,
+// the way callpress_norec is the control for callpress: same loop, same call
+// count, same carried recurrence, differing in ONE property.
+//
+// THE PROPERTY. A narrow (`int`) parameter and return are canonicalized to a
+// full 64-bit value at both ends of the callee, so call_overhead's `tick`
+// emits three instructions where gcc emits one:
+//
+//     movx rcx, ecx        <- CCLowering's paramCanon
+//     lea  eax, [rcx + 1]
+//     movx rax, eax        <- the callee's own RETURN canonicalization
+//     ret
+//
+// Widening the types removes both, leaving `lea rax, [rcx + 1] ; ret` -- byte
+// for byte what gcc emits for the narrow version. So the difference between the
+// two rows is the cost of the canonicalization, isolated from the call itself.
+//
+// WHY IT IS A CORPUS ROW AND NOT A SCRATCH PROBE. The quantity is about a
+// quarter of a cycle per call, which an in-process A/B cannot resolve:
+// measured that way the two shapes came out equal, while the pinned two-level
+// harness (min-within-round, trimmed mean across rounds) separates them. A
+// question that needs THAT instrument needs to live where that instrument runs.
+// It is also the only row in the corpus that prices narrow-int canonicalization,
+// which every Phorm function taking or returning an `int` pays.
+//
+// Same 5M iterations as call_overhead so the two rows are directly comparable;
+// do not retune one without the other. `iters` comes from the caller, never a
+// literal, so nothing folds the loop away.
+
+export #noinline function tick_w(i64 x) -> i64 { return x + 1; }
+
+export function call_overhead_w(int iters) -> i64 {
+    i64 t = 0;
+    for 0..iters : i {
+        t = tick_w(t);
+    }
+    return t;
+}

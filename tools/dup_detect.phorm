@@ -1,0 +1,249 @@
+// tools/dup_detect.phorm -- duplicated code in the project's sources, found by line windows.
+//
+// A source line is NORMALIZED: trimmed, its runs of blanks collapsed to one space. A line that is
+// then empty, a comment, an `#include` / `import`, or shorter than MIN_SIG characters is not
+// SIGNIFICANT and is skipped -- a closing brace or a `break;` repeats everywhere and says nothing.
+// Every run of --window consecutive significant lines is hashed, and a hash met at two places
+// that do not overlap is a duplicate, CONFIRMED by comparing the text: equal hashes alone are not
+// proof.
+//
+// Two modes:
+//   (default)   the whole tree: every file's maximal runs of duplicated lines, longest first.
+//   --file F    F only, and only the windows touching a line `git diff HEAD` adds to it (all of
+//               F when git does not track it yet). What the edit hook runs: it exits 2 when it
+//               finds a duplicate, so the hook hands the report back, and 0 otherwise.
+//
+// Run from the repository root:
+//   phorm -O2 tools/dup_detect.phorm [--file F] [--window 6] [--top 40]
+import std;
+import args;
+import git;
+import diff_lines;
+import source_files;
+
+const size_t MIN_SIG = 8;
+
+// `raw` normalized into `out`; false when the line is not significant.
+function normalize(string_view raw, string* out) -> bool {
+    string t = trim(string(raw));
+    if (len(t) < MIN_SIG) { return false; }
+    if (starts_with(t, "//") || starts_with(t, "/*") || starts_with(t, "*")) { return false; }
+    if (starts_with(t, "#include") || starts_with(t, "import ")) { return false; }
+    string n;
+    bool blank = false;
+    for 0..len(t) : i {
+        const char c = t[i];
+        if (c == ' ' || c == '\t') { blank = true; continue; }
+        if (blank) { n += ' '; blank = false; }
+        n += c;
+    }
+    *out = n;
+    return len(n) >= MIN_SIG;
+}
+
+struct SrcFile {
+    string path;
+    string[] sig;     // the significant lines, normalized
+    i32[] lineNo;     // each one's line number in the file, from 1
+};
+
+// A window: --window significant lines of one file, from sig[at].
+struct Win { u64 h; u32 file; u32 at; };
+
+function load(const string root, const string path, SrcFile* out) -> bool {
+    FsResult<string> rt = read_text(join(root, path));
+    if (rt.tag == FsResult<string>::error) { return false; }
+    if (is_generated(rt.ok)) { return false; }
+    out.path = path;
+    i32 no = 0;
+    for split(rt.ok, '\n') : line {
+        ++no;
+        string n;
+        if (!normalize(line, &n)) { continue; }
+        out.sig.push(n);
+        out.lineNo.push(no);
+    }
+    return true;
+}
+
+function window_hash(SrcFile* f, size_t at, size_t w) -> u64 {
+    u64 h = 0x9E3779B97F4A7C15;
+    for 0..w : k { h = mix64(h, hash(view(f.sig[at + k]))); }
+    return h;
+}
+
+function same_text(SrcFile[]* files, Win a, Win b, size_t w) -> bool {
+    for 0..w : k {
+        if (files[a.file].sig[a.at + k] != files[b.file].sig[b.at + k]) { return false; }
+    }
+    return true;
+}
+
+// Two windows of one file that share a line are one stretch of code, not two copies of it.
+function overlaps(Win a, Win b, size_t w) -> bool {
+    if (a.file != b.file) { return false; }
+    size_t lo = a.at < b.at ? a.at : b.at;
+    size_t hi = a.at < b.at ? b.at : a.at;
+    return hi - lo < w;
+}
+
+// Whether a normalized line ends a statement, a declaration, a block opener, or a parameter
+// list whose `{` is on the next line (a lone `{` is not significant, so never seen).
+function ends_clause(string* s) -> bool {
+    return ends_with(*s, ";") || ends_with(*s, "{") || ends_with(*s, "}") || ends_with(*s, ")");
+}
+
+// The first line at or after sig[at] that ends a clause, or "" past the end.
+function clause_end(SrcFile* f, size_t at) -> string {
+    for at..len(f.sig) : k { if (ends_clause(&f.sig[k])) { return f.sig[k]; } }
+    return "";
+}
+
+// Two windows inside one parameter list, written once as a declaration (`);`) and once as
+// the definition (`{`): the language makes a multi-line signature appear twice, so it is
+// not a copy anyone could fold.
+function signature_echo(SrcFile[]* files, Win a, Win b, size_t w) -> bool {
+    SrcFile* fa = &files[a.file];
+    for 0..w : k { if (ends_clause(&fa.sig[a.at + k])) { return false; } }
+    const string ea = clause_end(fa, a.at + w);
+    const string eb = clause_end(&files[b.file], b.at + w);
+    const bool aDecl = ends_with(ea, ");");
+    const bool bDecl = ends_with(eb, ");");
+    const bool aDef = ends_with(ea, "{") || ends_with(ea, ")");
+    const bool bDef = ends_with(eb, "{") || ends_with(eb, ")");
+    return (aDecl && bDef) || (bDecl && aDef);
+}
+
+// A duplicated stretch of one file and the first place found that holds it too.
+struct Run {
+    u32 file;
+    size_t from;      // significant-line indices, inclusive
+    size_t to;
+    u32 partnerFile;
+    size_t partnerAt;
+};
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("file", 'f', "report only this file's windows over the lines git diff HEAD adds to it; exit 2 on a duplicate"));
+    push(specs, with_default(int_opt("window", 'w', "significant lines per window"), "6"));
+    push(specs, with_default(int_opt("top", 't', "runs to print"), "40"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("dup_detect", specs));
+        return 1;
+    }
+    ArgResult opts = parsed.ok;
+    if (get_flag(&opts, "help")) { print(format_help("dup_detect", specs)); return 0; }
+    const size_t w = get_int_or(&opts, "window", 6);
+    const int top = get_int_or(&opts, "top", 40);
+    const string root = cwd();
+
+    string[] tracked;
+    string why;
+    if (!git_tracked_files(root, &tracked, &why)) { print(`dup_detect: {why}`); return 1; }
+
+    // --file: the file to report on, indexed even when git does not track it yet.
+    string target;
+    bool targetTracked = false;
+    Optional<string_view> fopt = get_str(&opts, "file");
+    if (fopt.tag == Optional<string_view>::value) {
+        target = repo_relative(root, fopt.value);
+        if (!is_project_source(target)) { return 0; }   // not a source this tool reads
+        for tracked : f { if (f == target) { targetTracked = true; } }
+        if (!targetTracked) { tracked.push(target); }
+    }
+
+    SrcFile[] files;
+    u32 targetIdx = 0xFFFFFFFF;
+    for tracked : f {
+        if (!is_project_source(f)) { continue; }
+        SrcFile sf;
+        if (!load(root, f, &sf)) { continue; }
+        if (f == target) { targetIdx = u32(len(files)); }
+        files.push(sf);
+    }
+
+    // The target's windows that touch a new line: a window over unchanged code is not news.
+    bool[] touched;
+    if (targetIdx != u32(0xFFFFFFFF)) {
+        bool[] added;
+        const bool known = targetTracked && git_added_lines(root, target, &added);
+        SrcFile* tf = &files[targetIdx];
+        for 0..len(tf.sig) : k {
+            const size_t no = tf.lineNo[k];
+            touched.push(!known || (no < len(added) && added[no]));
+        }
+    }
+
+    Win[] wins;
+    for files : sf, fi {
+        if (len(sf.sig) < w) { continue; }
+        for 0..len(sf.sig) - w + 1 : at {
+            wins.push(Win{window_hash(&files[fi], at, w), u32(fi), u32(at)});
+        }
+    }
+    sort(wins, lambda(const Win a, const Win b) -> bool {
+        if (a.h != b.h) { return a.h < b.h; }
+        if (a.file != b.file) { return a.file < b.file; }
+        return a.at < b.at;
+    });
+
+    // Every duplicated window, with one place that also holds it.
+    Run[] runs;
+    size_t g = 0;
+    while (g < len(wins)) {
+        size_t e = g + 1;
+        while (e < len(wins) && wins[e].h == wins[g].h) { ++e; }
+        if (e - g >= 2) {
+            for g..e : m {
+                const Win wm = wins[m];
+                if (targetIdx != u32(0xFFFFFFFF)) {
+                    if (wm.file != targetIdx) { continue; }
+                    bool hit = false;
+                    for 0..w : k { if (touched[wm.at + k]) { hit = true; } }
+                    if (!hit) { continue; }
+                }
+                for g..e : p {
+                    const Win wp = wins[p];
+                    if (p == m || overlaps(wm, wp, w) || !same_text(&files, wm, wp, w)) { continue; }
+                    if (signature_echo(&files, wm, wp, w)) { continue; }
+                    runs.push(Run{wm.file, size_t(wm.at), wm.at + w - 1, wp.file, size_t(wp.at)});
+                    break;
+                }
+            }
+        }
+        g = e;
+    }
+
+    // Merge each file's overlapping windows into maximal runs.
+    sort(runs, lambda(const Run a, const Run b) -> bool {
+        if (a.file != b.file) { return a.file < b.file; }
+        return a.from < b.from;
+    });
+    Run[] merged;
+    for runs : r {
+        const size_t last = len(merged);
+        if (last > 0 && merged[last - 1].file == r.file && r.from <= merged[last - 1].to + 1) {
+            if (r.to > merged[last - 1].to) { merged[last - 1].to = r.to; }
+            continue;
+        }
+        merged.push(r);
+    }
+    sort(merged, lambda(const Run a, const Run b) -> bool { return a.to - a.from > b.to - b.from; });
+
+    int shown = 0;
+    for merged : r {
+        if (shown >= top) { break; }
+        ++shown;
+        SrcFile* f = &files[r.file];
+        SrcFile* pf = &files[r.partnerFile];
+        const size_t n = r.to - r.from + 1;
+        print(`{f.path}:{f.lineNo[r.from]}-{f.lineNo[r.to]} ({n} lines) also at {pf.path}:{pf.lineNo[r.partnerAt]}`);
+    }
+    if (targetIdx != u32(0xFFFFFFFF)) { return len(merged) > 0 ? 2 : 0; }
+    print(`dup_detect: {len(merged)} duplicated run(s) over {len(files)} file(s), window {w}`);
+    return 0;
+}

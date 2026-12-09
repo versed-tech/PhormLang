@@ -1,0 +1,11 @@
+// Fixture C for module_privacy_selftest: a module IMPORTING privmod_a, with a private global
+// named as privmod_a's own private one. While this module is compiled its own globals are
+// declared unowned, as a script's are, and its `_shared_name` must still win over privmod_a's
+// ("Ambiguous unqualified global '_shared_name', defined in modules: privmod_a, (local)").
+import std;
+import privmod_a;
+
+string _shared_name;
+
+export function pc_set(string v) -> void { _shared_name = v; }
+export function pc_get() -> string { return _shared_name; }

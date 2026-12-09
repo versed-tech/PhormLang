@@ -1,0 +1,126 @@
+// Self-test: a 64-bit loop counter read through a narrower type. `int(i)` of an `i64`
+// counter is the counter only while the counter fits an int: past 2^31 it is negative, and
+// past 2^32 it starts again. Two things took it for the counter itself at -O2: the range
+// analysis said every counter proven non-negative lies within an int, whatever its width,
+// and the pass that widens counters deleted any extension of one, the narrowing read
+// included. Either made a sum of `int(i)` a sum of `i`.
+//
+// Each loop crosses a limit of its narrow type by a few values, with bounds that are
+// literals and bounds that are arguments, so the expected sums are small closed forms.
+import testkit;
+
+#noinline function sum_int_lit() -> i64 {
+    i64 s = 0;
+    for i64(2147483644)..i64(2147483652) : i { const int v = int(i); s += v; }
+    return s;
+}
+
+#noinline function sum_int(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for from..to : i { const int v = int(i); s += v; }
+    return s;
+}
+
+#noinline function sum_u32(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for from..to : i { const u32 v = u32(i); s += v; }
+    return s;
+}
+
+#noinline function sum_i16(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for from..to : i { const i16 v = i16(i); s += v; }
+    return s;
+}
+
+#noinline function sum_u8(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for from..to : i { const u8 v = u8(i); s += v; }
+    return s;
+}
+
+// The narrowed value used in arithmetic at its own width, then widened.
+#noinline function sum_int_plus(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for from..to : i { const int v = int(i) + 1; s += v; }
+    return s;
+}
+
+// The narrowed value compared.
+#noinline function count_negative(i64 from, i64 to) -> int {
+    int c = 0;
+    for from..to : i { const int v = int(i); if (v < 0) { ++c; } }
+    return c;
+}
+
+// A counter stepping by more than one, and one stepping down.
+#noinline function sum_int_step(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for (i64 i = from; i < to; i += 3) { const int v = int(i); s += v; }
+    return s;
+}
+
+#noinline function sum_int_down(i64 from, i64 to) -> i64 {
+    i64 s = 0;
+    for (i64 i = from; i > to; --i) { const int v = int(i); s += v; }
+    return s;
+}
+
+// A size_t counter, the commonest 64-bit one.
+#noinline function sum_int_sizet(size_t from, size_t to) -> i64 {
+    i64 s = 0;
+    for from..to : i { const int v = int(i); s += v; }
+    return s;
+}
+
+// Where the counter does fit, the narrow read is the counter: the ordinary case.
+#noinline function sum_int_small(i64 n) -> i64 {
+    i64 s = 0;
+    for 0..n : i { const int v = int(i); s += v; }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // 2147483644..2147483647 as themselves, then -2147483648..-2147483645.
+    const i64 across = (2147483644 + 2147483645 + 2147483646 + 2147483647) -
+                       (2147483648 + 2147483647 + 2147483646 + 2147483645);
+    fails += eq_i64("int of a counter across 2^31, literal bounds", sum_int_lit(), across);
+    fails += eq_i64("int of a counter across 2^31", sum_int(2147483644, 2147483652), across);
+    fails += eq_i64("int of a counter below 2^31", sum_int(2147483640, 2147483644),
+                    2147483640 + 2147483641 + 2147483642 + 2147483643);
+    // 4294967294, 4294967295 as -2 and -1, then 0, 1, 2.
+    fails += eq_i64("int of a counter across 2^32", sum_int(4294967294, 4294967299), -2 - 1 + 0 + 1 + 2);
+    // -2147483650 and -2147483649 wrap to 2147483646 and 2147483647; then -2147483648, -2147483647.
+    fails += eq_i64("int of a counter across -2^31", sum_int(-2147483650, -2147483646),
+                    2147483646 + 2147483647 - 2147483648 - 2147483647);
+
+    // 4294967294, 4294967295, then 0, 1, 2.
+    fails += eq_i64("u32 of a counter across 2^32", sum_u32(4294967294, 4294967299), 4294967294 + 4294967295 + 3);
+    // -2 and -1 read as 4294967294 and 4294967295, then 0, 1.
+    fails += eq_i64("u32 of a counter across zero", sum_u32(-2, 2), 4294967294 + 4294967295 + 1);
+    // 32766, 32767, then -32768, -32767.
+    fails += eq_i64("i16 of a counter across 2^15", sum_i16(32766, 32770), 32766 + 32767 - 32768 - 32767);
+    // 254, 255, then 0, 1, 2.
+    fails += eq_i64("u8 of a counter across 2^8", sum_u8(254, 259), 254 + 255 + 3);
+
+    // int(i) + 1 at 32 bits: 2147483646 -> 2147483647, 2147483647 -> -2147483648, then
+    // -2147483648 -> -2147483647.
+    fails += eq_i64("int of a counter, plus one at its own width", sum_int_plus(2147483646, 2147483649),
+                    2147483647 - 2147483648 - 2147483647);
+    fails += eq_i("negative ints of a counter across 2^31", count_negative(2147483644, 2147483652), 4);
+    fails += eq_i("negative ints of a counter that stays small", count_negative(0, 1000), 0);
+
+    // 2147483644, 2147483647, then 2147483650 as -2147483646.
+    fails += eq_i64("a counter stepping by three", sum_int_step(2147483644, 2147483652),
+                    2147483644 + 2147483647 - 2147483646);
+    // 2147483650 and ..49 and ..48 as -2147483646, -2147483647, -2147483648, then 2147483647.
+    fails += eq_i64("a counter stepping down", sum_int_down(2147483650, 2147483646),
+                    -2147483646 - 2147483647 - 2147483648 + 2147483647);
+    fails += eq_i64("a size_t counter across 2^31", sum_int_sizet(2147483644, 2147483652), across);
+
+    fails += eq_i64("a counter that fits: 0..1000", sum_int_small(1000), 499500);
+    fails += eq_i64("a counter that fits: none", sum_int_small(0), 0);
+    return fails;
+}

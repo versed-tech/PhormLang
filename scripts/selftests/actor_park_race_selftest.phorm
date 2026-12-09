@@ -1,0 +1,71 @@
+// An actor that parks on an empty mailbox while sends keep arriving is run by one worker at a
+// time. The actor's receive used to mark it Suspended on its own fiber, before the switch back to
+// its worker had saved its registers: a send landing in that window scheduled it, and a second
+// worker switched into a context the first had not saved yet, so two threads ran one stack (a
+// return to address 0, a mutex failing, a lost wake, a reply nobody sent). Main here sends a long
+// stream, pausing now and then so the mailbox empties and the actor parks between sends, which is
+// the window; both receive forms park this way.
+import string;
+import testkit;
+
+i64 g_count = 0;
+i64 g_sum = 0;
+i64 g_timeouts = 0;
+
+actor drain(i64 n) receives i64 {
+    for 0..n : i {
+        const i64 v = receive();
+        ++g_count;
+        g_sum += v;
+    }
+}
+
+actor drain_tmo(i64 n) receives i64 {
+    i64 got = 0;
+    while (got < n) {
+        i64 v = 0;
+        if (receive(&v, 5000)) {
+            ++got;
+            g_sum += v;
+        } else {
+            ++g_timeouts;
+        }
+    }
+    g_count = got;
+}
+
+// Sends 1..n, idling a varying few iterations after some sends so the actor drains the mailbox
+// and parks before the next one arrives.
+function stream(actor<drain>* a, actor<drain_tmo>* b, i64 n) -> void {
+    i64 idle = 0;
+    for 1..n + 1 : v {
+        if (a !=@ null) { send(a, v); } else { send(b, v); }
+        if (v % 7 == 0) {
+            const i64 spin = (v * 2654435761) % 200;
+            for 0..spin : k { idle += k; }
+        }
+    }
+    if (idle < 0) { print("never"); }
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    const i64 n = 1000000;
+    const i64 want = n * (n + 1) / 2;
+
+    actor<drain>* a = spawn(drain, n);
+    stream(a, null, n);
+    fails += ok(`receive: the actor ended (it received every message)`, wait_for_actor(a, 60000));
+    fails += ok(`receive: {g_count} messages summing to {g_sum}, expected {n} and {want}`,
+                g_count == n && g_sum == want);
+
+    g_count = 0;
+    g_sum = 0;
+    actor<drain_tmo>* b = spawn(drain_tmo, n);
+    stream(null, b, n);
+    fails += ok(`receive with a timeout: the actor ended`, wait_for_actor(b, 60000));
+    fails += ok(`receive with a timeout: {g_count} messages summing to {g_sum}, expected {n} and {want} ({g_timeouts} timeouts)`,
+                g_count == n && g_sum == want && g_timeouts == 0);
+    return fails;
+}

@@ -1,0 +1,291 @@
+// =============================================================================
+// remez.phorm -- the Remez exchange, for minimax polynomial approximation
+//
+// Given f, a positive weight w and [a, b], finds the degree-n polynomial P minimizing
+// max |w(x) (f(x) - P(x))| (E. Remez, 1934; Cheney, "Introduction to Approximation Theory";
+// Pachon & Trefethen, "Barycentric-Remez algorithms", BIT 2009). For a relative-error fit of g,
+// pass w = 1 / |g|; for an absolute one, w = 1.
+//
+// GENERIC over the number type T: double, or dd (scripts/modules/dd.phorm) when the error being
+// minimized lies below double precision -- an f64 kernel's minimax error is ~1e-18, which a
+// double evaluation of f - P cannot see. T needs + - * /, comparisons, fabs, and T(double).
+//
+// Derivative-free: roots of the error by bisection between consecutive reference points,
+// each new reference point the maximum of |weighted error| between consecutive roots (a coarse
+// scan, then golden section). Converged when the measured maximum is within 1e-6 of the
+// levelled error |E| -- equioscillation, whatever T resolves.
+//
+// Usage (the fits run at compile time, in `#run`):
+//   function g(dd x) -> dd { ... }
+//   function w(dd x) -> dd { ... }
+//   RemezResult<dd> r = remez(g, w, dd(-0.35), dd(0.35), 9, 30);
+//   // r.coefs[0..n]: P = c0 + c1 x + ... + cn x^n; r.e the levelled error.
+// =============================================================================
+
+// Below math, as dd is: the generator fits math's functions with this, so it must not import
+// math (which reads the fits).
+import array;
+import dd;       // cos, for the Chebyshev nodes; fabs for a dd T
+import string;   // panic
+
+// |x| for a double T, the compiler's intrinsic (remez's own: not exported).
+function fabs(double x) -> double { return __fabs(x); }
+
+export struct<T> RemezResult {
+    T[] coefs;      // n + 1 coefficients, c0 first
+    T[] points;     // the n + 2 final reference points
+    T e;            // the levelled (signed) error the last system solved for
+    T max_err;      // the measured max |w (f - P)| over the interval
+    int iters;
+    bool converged;
+}
+
+// P(x), Horner.
+export function<T> poly_eval(const Array<T> coefs, T x) -> T {
+    T r = T(0.0);
+    for (i64 i = i64(len(coefs)) - 1; i >= 0; --i) { r = r * x + coefs[i]; }
+    return r;
+}
+
+// Solves A x = b, A row-major n x n, by Gaussian elimination with partial pivoting. A and b
+// are clobbered.
+export function<T> gaussian_solve(T[]* A, T[]* b, i64 n) -> T[] {
+    for 0..n : k {
+        i64 piv = k;
+        for (i64 i = k + 1; i < n; ++i)
+            if (fabs((*A)[i * n + k]) > fabs((*A)[piv * n + k])) { piv = i; }
+        if (piv != k) {
+            for 0..n : j {
+                const T t = (*A)[k * n + j];
+                (*A)[k * n + j] = (*A)[piv * n + j];
+                (*A)[piv * n + j] = t;
+            }
+            const T t = (*b)[k];
+            (*b)[k] = (*b)[piv];
+            (*b)[piv] = t;
+        }
+        for (i64 i = k + 1; i < n; ++i) {
+            const T fac = (*A)[i * n + k] / (*A)[k * n + k];
+            for (i64 j = k; j < n; ++j) { (*A)[i * n + j] = (*A)[i * n + j] - fac * (*A)[k * n + j]; }
+            (*b)[i] = (*b)[i] - fac * (*b)[k];
+        }
+    }
+    T[] x;
+    for 0..n : i { push(x, T(0.0)); }
+    for (i64 i = n - 1; i >= 0; --i) {
+        T s = (*b)[i];
+        for (i64 j = i + 1; j < n; ++j) { s = s - (*A)[i * n + j] * x[j]; }
+        x[i] = s / (*A)[i * n + i];
+    }
+    return x;
+}
+
+function<T> weighted_err(function_ptr(T) -> T f, function_ptr(T) -> T w, const Array<T> c, T x) -> T {
+    return w(x) * (f(x) - poly_eval(c, x));
+}
+
+// Where |weighted error| is largest on [lo, hi]: the best of a coarse scan, then golden
+// section on the bracket around it.
+function<T> err_peak(function_ptr(T) -> T f, function_ptr(T) -> T w, const Array<T> c, T lo, T hi) -> T {
+    const i64 scan = 8;
+    i64 best = 0;
+    T bestv = T(-1.0);
+    for 0..(scan + 1) : k {
+        const T x = lo + (hi - lo) * (double(k) / double(scan));
+        const T v = fabs(weighted_err(f, w, c, x));
+        if (v > bestv) {
+            bestv = v;
+            best = k;
+        }
+    }
+    T a = lo + (hi - lo) * (double(best > 0 ? best - 1 : 0) / double(scan));
+    T b = lo + (hi - lo) * (double(best < scan ? best + 1 : scan) / double(scan));
+    const double phi = 0.6180339887498949;
+    T x1 = b - (b - a) * phi;
+    T x2 = a + (b - a) * phi;
+    T g1 = fabs(weighted_err(f, w, c, x1));
+    T g2 = fabs(weighted_err(f, w, c, x2));
+    for 0..40 : it {
+        if (g1 > g2) {
+            b = x2; x2 = x1; g2 = g1;
+            x1 = b - (b - a) * phi;
+            g1 = fabs(weighted_err(f, w, c, x1));
+        } else {
+            a = x1; x1 = x2; g1 = g2;
+            x2 = a + (b - a) * phi;
+            g2 = fabs(weighted_err(f, w, c, x2));
+        }
+    }
+    // The endpoints are candidates too (a monotone stretch peaks at one).
+    T x = (a + b) * 0.5;
+    if (fabs(weighted_err(f, w, c, lo)) > fabs(weighted_err(f, w, c, x))) { x = lo; }
+    if (fabs(weighted_err(f, w, c, hi)) > fabs(weighted_err(f, w, c, x))) { x = hi; }
+    return x;
+}
+
+// The next reference: n + 2 alternating extrema of the weighted error. The error on a scan of [a, b]
+// -- 64 (n + 2) Chebyshev-spaced points (a weight vanishing at an end squeezes its lobe there) and
+// the current reference `xs` -- split into runs of one sign, each run's largest |error| refined by
+// err_peak between its scan neighbours inside the run: one extremum per run, so they alternate, and
+// at least n + 2 runs, since the error at `xs` alternates by construction (+-e). Then trimmed to n +
+// 2 keeping the largest. One peak between each pair of the error's roots would assume n + 1 sign
+// changes between consecutive reference points; a fit with a fixed top coefficient (math_tables'
+// float_fit) leaves an error with n + 3 nearly equal extrema, where that exchange cycles or
+// diverges (cot's C refit: its first iterate its best, at 1.6x the minimax bound). Fewer than n +
+// 2 runs means the levelled error is 0 at a reference point: a panic, not a guess.
+function<T> alternating_extrema(function_ptr(T) -> T f, function_ptr(T) -> T w, const Array<T> c, T a, T b,
+                                i64 n, const Array<T> xs) -> T[] {
+    const i64 grid = 64 * (n + 2);
+    T[] gx;
+    i64 r = 0;
+    for 0..(grid + 1) : k {
+        const double t = to_double(cos(dd(3.141592653589793 * double(grid - i64(k)) / double(grid))));
+        const T x = (a + b) * 0.5 + (b - a) * (0.5 * t);
+        while (r < i64(len(xs)) && xs[r] < x) { push(gx, xs[r]); ++r; }
+        push(gx, x);
+    }
+    while (r < i64(len(xs))) { push(gx, xs[r]); ++r; }
+    const i64 m = i64(len(gx)) - 1;
+    T[] gv;
+    for 0..(m + 1) : k { push(gv, weighted_err(f, w, c, gx[k])); }
+    T[] ex;
+    T[] ev;
+    i64 k = 0;
+    while (k <= m) {
+        if (gv[k] == T(0.0)) { ++k; continue; }   // a zero splits no run
+        const bool neg = gv[k] < T(0.0);
+        i64 end = k;
+        i64 top = k;
+        while (end + 1 <= m && (gv[end + 1] == T(0.0) || (gv[end + 1] < T(0.0)) == neg)) {
+            ++end;
+            if (fabs(gv[end]) > fabs(gv[top])) { top = end; }
+        }
+        T x = gx[top];
+        T xv = gv[top];
+        if (top > k && top < end) {   // interior to its run: refine between its neighbours
+            const T px = err_peak(f, w, c, gx[top - 1], gx[top + 1]);
+            const T pv = weighted_err(f, w, c, px);
+            if ((pv < T(0.0)) == neg && fabs(pv) > fabs(xv)) { x = px; xv = pv; }
+        }
+        push(ex, x);
+        push(ev, xv);
+        k = end + 1;
+    }
+    if (i64(len(ex)) < n + 2) {
+        string at = "";
+        for 0..len(xs) : i { at += ` {to_double(xs[i])}:{to_double(weighted_err(f, w, c, xs[i]))}`; }
+        panic(`remez: the error has {len(ex)} runs of one sign on [{to_double(a)}, {to_double(b)}], a degree-{n} reference needs {n + 2}; at the reference{at}`);
+    }
+    // Down to n + 2 by dropping the smallest: at an end alone, inside with its smaller neighbour --
+    // a pair of neighbours, so what stays still alternates. Keeps the largest extrema wherever they
+    // lie: a degree-0 reference is the largest of each sign, rarely neighbours.
+    while (i64(len(ex)) > n + 2) {
+        const i64 cnt = i64(len(ex));
+        i64 j = 0;
+        for 0..cnt : k { if (fabs(ev[k]) < fabs(ev[j])) { j = i64(k); } }
+        i64 drop2 = -1;
+        if (j > 0 && j < cnt - 1) {
+            if (cnt - (n + 2) >= 2) { drop2 = fabs(ev[j - 1]) < fabs(ev[j + 1]) ? j - 1 : j + 1; }
+            else { j = fabs(ev[0]) < fabs(ev[cnt - 1]) ? 0 : cnt - 1; }   // one to go: an end
+        }
+        T[] kx;
+        T[] kv;
+        for 0..cnt : k {
+            if (i64(k) == j || i64(k) == drop2) continue;
+            push(kx, ex[k]);
+            push(kv, ev[k]);
+        }
+        ex = kx;
+        ev = kv;
+    }
+    return ex;
+}
+
+// The first reference: a, b and the n Chebyshev nodes of the interval between, sorted. A node
+// where the weight vanishes (a fixed-low-term fit's w is 0 at 0, where its error is exactly 0)
+// moves off it, toward its neighbour: above, or below for b. An endpoint is such a node when
+// the interval starts at the zero (sin's S in z = r^2 on [0, z_max]).
+function<T> first_reference(function_ptr(T) -> T w, T a, T b, i64 n) -> T[] {
+    T[] xs;
+    push(xs, a);
+    for 0..n : k {
+        const double t = to_double(cos(dd((2.0 * double(n - 1 - k) + 1.0) * 3.141592653589793 / (2.0 * double(n)))));
+        push(xs, (a + b) * 0.5 + (b - a) * (0.5 * t));
+    }
+    push(xs, b);
+    // Negligible, not only zero: exp's Q weight r^2 / e^r vanishes at 0 inside its interval, where an
+    // odd degree's middle node lands at ~1e-19 rather than at 0, a weight of ~1e-38, and the levelled
+    // system made of it has e = 0 and an error of one sign everywhere.
+    const i64 last = i64(len(xs)) - 1;
+    T wmax = T(0.0);
+    for 0..(last + 1) : i { if (w(xs[i]) > wmax) { wmax = w(xs[i]); } }
+    for 0..(last + 1) : i {
+        if (w(xs[i]) > wmax * 8.673617379884035e-19) continue;   // 2^-60
+        const i64 toward = i < last ? i + 1 : i - 1;
+        xs[i] = xs[i] + (xs[toward] - xs[i]) * 0.0625;
+    }
+    return xs;
+}
+
+// The levelled solve at `xs`: P and E with w(x_i) (f(x_i) - P(x_i)) = (-1)^i E.
+function<T> level(function_ptr(T) -> T f, function_ptr(T) -> T w, const Array<T> xs, i64 n, T* e) -> T[] {
+    const i64 m = n + 2;
+    T[] A;
+    T[] B;
+    for 0..m : i {
+        if (w(xs[i]) == T(0.0)) panic("remez: a reference point where the weight is 0 (its 1 / w is the levelled error's coefficient)");
+        T xp = T(1.0);
+        for 0..(n + 1) : j {
+            push(A, xp);
+            xp = xp * xs[i];
+        }
+        push(A, T(i % 2 == 0 ? 1.0 : -1.0) / w(xs[i]));
+        push(B, f(xs[i]));
+    }
+    T[] sol = gaussian_solve(&A, &B, m);
+    *e = sol[n + 1];
+    T[] c;
+    for 0..(n + 1) : j { push(c, sol[j]); }
+    return c;
+}
+
+// Minimax P of degree n for f under weight w on [a, b].
+export function<T> remez(function_ptr(T) -> T f, function_ptr(T) -> T w, T a, T b, i64 n,
+                         i64 max_iters) -> RemezResult<T> {
+    RemezResult<T> r;
+    // The iterate with the smallest measured error, returned when none converges. Each iterate
+    // brackets the minimax error E* (de la Vallee Poussin): |e| <= E* <= its max_err. An exchange
+    // can cycle instead of converging -- a fit with a fixed top coefficient (math_tables'
+    // float_fit) leaves an error with n + 3 nearly equal extrema, of which the n + 2-point
+    // reference keeps swapping one -- and the last iterate of a cycle can be its worst (tan's T
+    // refit: max_err 1.3e-5 returned against 5.83e-6 two iterations in).
+    RemezResult<T> best;
+    bool haveBest = false;
+    T[] xs = first_reference(w, a, b, n);
+    for 0..max_iters : it {
+        T e = T(0.0);
+        T[] c = level(f, w, xs, n, &e);
+        T[] next = alternating_extrema(f, w, c, a, b, n, xs);
+        T worst = T(0.0);
+        for 0..(n + 2) : i {
+            const T v = fabs(weighted_err(f, w, c, next[i]));
+            if (v > worst) { worst = v; }
+        }
+        r.coefs = c;
+        r.points = next;
+        r.e = e;
+        r.max_err = worst;
+        r.iters = int(it + 1);
+        if (worst - fabs(e) <= fabs(e) * 1.0e-6) {
+            r.converged = true;
+            return r;
+        }
+        if (!haveBest || worst < best.max_err) {
+            best = r;
+            haveBest = true;
+        }
+        xs = next;
+    }
+    best.converged = false;
+    return best;
+}

@@ -1,0 +1,232 @@
+// testkit -- shared assertion helpers + self-reporting for BOTH suites under
+// scripts/selftests: *_selftest.phorm (the language -- compiler + std modules,
+// what the gate runs) and *_uitest.phorm (the UI kit, an application built on
+// Phorm). One kit serves both because an assertion helper has no opinion about
+// whose code it is asserting on; the SUFFIX is what decides which sweep runs a
+// file, and the name-deriving hook below strips either one.
+//
+// Each check (eq_*/ok) returns 0 on pass or prints a uniform
+// `[FAIL] <label>: got X want Y` and returns 1, and bumps a global check/fail
+// counter. Reporting is fully automatic via #on_entry / #on_exit hooks: just
+//
+//     import testkit;
+//     function main() -> int {
+//         int fails = 0;
+//         fails += eq_i("two plus two", 2 + 2, 4);
+//         return fails;
+//     }
+//
+// On program start the #on_entry hook derives the test name from argv[0]
+// (basename with the `_selftest.phorm` suffix stripped), resets the counters,
+// and starts a wall-clock timer. On exit the #on_exit hook prints the per-file
+// result line:
+//
+//     [ok]   <name>  (<us> us, <checks> checks)
+//     [FAIL] <name>  (<us> us, <checks> checks, <fails> failed)
+//
+// Zero per-file boilerplate: no RAII object, no report call. Reporting lives in
+// the test (pure Phorm, identical on every platform); the shell runner prints
+// config section headers and keeps the exit-code / [FAIL] backstop.
+//
+// The harness globs `*_selftest.phorm` and `*_uitest.phorm`, so this
+// un-suffixed file is never run as a test; it resolves via `import` from the
+// importing test's directory.
+import string;
+import array;
+import os;
+import memory;          // bit_cast
+import atomic;
+
+// ---- self-report state (per process; set by the #on_entry hook) ------------
+string g_tk_name  = "test";
+u64    g_tk_start  = 0;
+size_t g_tk_checks = 0;
+size_t g_tk_fails  = 0;
+// HOW MANY CHECKS THIS FILE OWES, 0 meaning it has not said. See `expect_checks`.
+size_t g_tk_expect = 0;
+// TK_VERBOSE=1: print every check's label as it RUNS, pass or fail. For a file that dies
+// mid-run -- a panic or a crash prints no check name, and the last label printed is where
+// it got to.
+bool   g_tk_verbose = false;
+
+// argv[0] ("scripts/selftests/array_selftest.phorm") -> a short name ("array"):
+// take the basename (after the last '/' or '\'), then strip whichever suffix
+// the harness globs on. There are TWO: `_selftest.phorm` for the compiler and
+// std-module tests, `_uitest.phorm` for the UI kit's, which the runner globs
+// separately so compiler work can skip the slower half.
+function _tk_derive_name(string path) -> string {
+    string s = path;
+    size_t slash  = rfind(s, '/');
+    size_t bslash = rfind(s, '\\');
+    size_t cut = slash;
+    if (bslash != NPOS && (cut == NPOS || bslash > cut)) { cut = bslash; }
+    if (cut != NPOS) { s = substr(s, cut + 1); }
+    return s.strip_suffix("_selftest.phorm").strip_suffix("_uitest.phorm");
+}
+
+// Startup: name the test, reset counters, start the timer.
+#on_entry function _tk_begin() -> void {
+    string[] a = args();
+    if (len(a) > 0) { g_tk_name = _tk_derive_name(a[0]); }
+    g_tk_checks = 0;
+    g_tk_fails  = 0;
+    g_tk_expect = 0;
+    g_tk_verbose = getenv_or("TK_VERBOSE", "") == string("1");
+    g_tk_start  = timer_start();
+}
+
+// Every check counts through here, so the count and the verbose trace cannot disagree. Both
+// counters are ATOMIC: a test may run its checks on several actors at once.
+function _tk_count(const string label) -> void {
+    const size_t n = atomic_fetch_add_at(&g_tk_checks, size_t(1)) + 1;
+    if (g_tk_verbose) { print(`  . {n} {label}`); }
+}
+
+function _tk_failed() -> void { atomic_fetch_add_at(&g_tk_fails, size_t(1)); }
+
+// HOW MANY CHECKS THIS FILE OWES. Called once, as the FIRST statement of `main`.
+//
+// A TEST THAT RUNS NOTHING REPORTS `[ok] 0 checks`, and the runner counts it as passing --
+// a silent failure, and one a miscompile that deletes a test's own `main` body produces.
+// So a file can state its count and be held to it. Stating it is optional; the files most
+// at risk (the ones testing code deletion) opt in.
+//
+// A RANGE, NOT AN EQUALITY -- `n` is the minimum. A test that grows a check and forgets
+// to bump the number should not fail; only one that ran FEWER than it promised should,
+// because that is the direction that means something did not execute.
+export function expect_checks(size_t n) -> void { g_tk_expect = n; }
+// Exit: print the per-file result line (covers every return path automatically).
+#on_exit function _tk_end() -> void {
+    i64 us = i64(timer_elapsed_us(g_tk_start));   // double -> i64: real narrow
+    // SHORTFALL IS A FAILURE, counted before the verdict below so a file that ran nothing
+    // cannot report `[ok]`. Stated separately from `g_tk_fails` so the line says WHICH
+    // thing went wrong: "8 checks failed" and "8 checks never ran" are different
+    // diagnoses, and the second one means the test did not test.
+    if (g_tk_expect > 0 && g_tk_checks < g_tk_expect) {
+        print(`  [FAIL] {g_tk_name}  ({us} us, {g_tk_checks} checks, `
+              + `expected at least {g_tk_expect} -- the rest never ran)`);
+        return;
+    }
+    if (g_tk_fails == 0) {
+        print(`  [ok]   {g_tk_name}  ({us} us, {g_tk_checks} checks)`);
+    } else {
+        print(`  [FAIL] {g_tk_name}  ({us} us, {g_tk_checks} checks, {g_tk_fails} failed)`);
+    }
+}
+
+// Integer equality.
+export function eq_i(const string label, int got, int want) -> int {
+    _tk_count(label);
+    if (got == want) { return 0; }
+    print(`[FAIL] {label}: got {got} want {want}`);
+    _tk_failed();
+    return 1;
+}
+
+// size_t equality (len/capacity/index results).
+export function eq_z(const string label, size_t got, size_t want) -> int {
+    _tk_count(label);
+    if (got == want) { return 0; }
+    print(`[FAIL] {label}: got {got} want {want}`);
+    _tk_failed();
+    return 1;
+}
+
+// u64 equality. Distinct from eq_z despite the shared width: a WRAPPING
+// accumulator is the usual reason to reach for this, and a value near the top of
+// the range must not be reported through a signed formatter.
+export function eq_u64(const string label, u64 got, u64 want) -> int {
+    _tk_count(label);
+    if (got == want) { return 0; }
+    print(`[FAIL] {label}: got {got} want {want}`);
+    _tk_failed();
+    return 1;
+}
+
+// i64 equality: row ids and other 64-bit signed values, compared in their own type rather
+// than squeezed through `eq_i` with a narrowing cast at every call.
+export function eq_i64(const string label, i64 got, i64 want) -> int {
+    _tk_count(label);
+    if (got == want) { return 0; }
+    print(`[FAIL] {label}: got {got} want {want}`);
+    _tk_failed();
+    return 1;
+}
+
+// String equality (quoted so trailing/leading whitespace is visible).
+export function eq_s(const string label, const string got, const string want) -> int {
+    _tk_count(label);
+    if (got == want) { return 0; }
+    print(`[FAIL] {label}: got '{got}' want '{want}'`);
+    _tk_failed();
+    return 1;
+}
+
+// `got` contains `needle` (an error message checked by the words that matter).
+export function has_s(const string label, const string got, const string needle) -> int {
+    _tk_count(label);
+    if (contains(got, needle)) { return 0; }
+    print(`[FAIL] {label}: '{got}' does not contain '{needle}'`);
+    _tk_failed();
+    return 1;
+}
+
+// Bool equality.
+export function eq_b(const string label, bool got, bool want) -> int {
+    _tk_count(label);
+    if (got == want) { return 0; }
+    print(`[FAIL] {label}: got {got} want {want}`);
+    _tk_failed();
+    return 1;
+}
+
+// Floating-point approximate equality within an absolute tolerance.
+export function eq_f(const string label, double got, double want, double eps) -> int {
+    _tk_count(label);
+    double d = got - want;
+    if (d < 0.0) { d = -d; }
+    if (d <= eps) { return 0; }
+    print(`[FAIL] {label}: got {got} want {want} (eps {eps})`);
+    _tk_failed();
+    return 1;
+}
+
+// Bare predicate: pass when cond is true.
+export function ok(const string label, bool cond) -> int {
+    _tk_count(label);
+    if (cond) { return 0; }
+    print(`[FAIL] {label}`);
+    _tk_failed();
+    return 1;
+}
+
+// ---- Helpers for tests that compare one code shape against another ----------
+
+// A call no pass can see through: an `if` holding it stays a branch, so a test can
+// put the branch form of an expression beside the branch-free one the optimizer
+// makes of it and compare the two.
+export #noinline function opaque_call() -> void { }
+
+// The bits of an FP value, and back: a test that must tell -0.0 from +0.0 or one
+// NaN payload from another compares these, never the values (== cannot). Built
+// with bit_cast rather than arithmetic, so no engine's FP division by zero is in
+// the path of constructing an inf or a NaN.
+export function f64_bits(double d) -> u64 { return bit_cast<u64>(d); }
+export function f64_from_bits(u64 b) -> double { return bit_cast<double>(b); }
+export function f32_bits(float f) -> u32 { return bit_cast<u32>(f); }
+
+// The FP values a comparison or a select is most often wrong on, in the order of the
+// reals, NaN last: -inf, -1, -0.0, +0.0, 1, 2.5, +inf, NaN. -0.0 and +0.0 compare equal
+// (indices 2 and 3); the NaN (index 7) compares unordered with everything.
+export function fp_edge_values() -> double[] {
+    double[] v;
+    push(v, f64_from_bits(0xFFF0000000000000));
+    push(v, -1.0);
+    push(v, f64_from_bits(0x8000000000000000));
+    push(v, 0.0);
+    push(v, 1.0);
+    push(v, 2.5);
+    push(v, f64_from_bits(0x7FF0000000000000));
+    push(v, f64_from_bits(0x7FF8000000000000));
+    return v;
+}

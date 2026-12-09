@@ -1,0 +1,60 @@
+// Self-test: Optional<T> — value/none construction, tag + payload, and the
+// infix ?? default operator.
+import optional;
+import string;
+import testkit;
+
+struct Knobs {
+    i64? depth;
+    string? name;
+}
+
+// ?? reads a const optional: a field reached through a const pointer.
+function depth_of(const Knobs* k) -> i64 { return k.depth ?? 4; }
+function name_of(const Knobs* k) -> string { return k.name ?? string("none"); }
+
+function main() -> int {
+    int fails = 0;
+
+    Optional<int> some = Optional<int>::value(7);
+    fails += ok("value tag", some.tag == Optional<int>::value);
+    fails += eq_i("value payload", some.value, 7);
+
+    Optional<int> non = Optional<int>::none();
+    fails += ok("none tag", non.tag == Optional<int>::none);
+
+    // ?? returns the payload when present, else the default.
+    int a = some ?? 99;
+    int b = non ?? 99;
+    fails += eq_i("?? present", a, 7);
+    fails += eq_i("?? default", b, 99);
+
+    Knobs kn;
+    fails += eq_i64("?? on a const field, default", depth_of(&kn), 4);
+    fails += eq_s("?? on a const managed field, default", name_of(&kn), "none");
+    kn.depth = Optional<i64>::value(9);
+    kn.name = Optional<string>::value(string("set"));
+    fails += eq_i64("?? on a const field, present", depth_of(&kn), 9);
+    fails += eq_s("?? on a const managed field, present", name_of(&kn), "set");
+
+    // A MANAGED PAYLOAD is given back -- on drop, on replacement, and when the
+    // optional is emptied. Asserted with `alloc_live_count`, because a leak
+    // passes every value check there is. Nothing may allocate inside the
+    // window, so the assertion follows it.
+    u64 oBefore = alloc_live_count();
+    {
+        Optional<string> o =
+            Optional<string>::value(string("payload-padded-well-past-any-inline-storage"));
+        o = Optional<string>::value(string("second-payload-padded-past-inline-storage"));
+        o = Optional<string>::none();             // payload dropped, not stranded
+        Optional<string> p =
+            Optional<string>::value(string("third-payload-padded-past-inline-storage"));
+        Optional<string> q = p;                   // copy of a live payload
+    }
+    // On its own statement: inlined as an `eq_z` argument, the assertion's own
+    // message becomes a `string` during argument evaluation and is counted.
+    size_t oLeaked = size_t(alloc_live_count() - oBefore);
+    fails += eq_z("managed payloads leak nothing", oLeaked, 0);
+
+    return fails;
+}

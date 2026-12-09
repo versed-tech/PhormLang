@@ -1,0 +1,15 @@
+// Helper module for actor_comptime_charging_selftest: a module whose top-level #assert runs one of
+// its own functions at compile time. The front end's comptime evaluation pipelines the module's
+// bodies before its charging build looks at them, which then renamed none: json (two #asserts)
+// had no charging version at all, so its functions ran plain in actors, never preempted.
+
+// A loop long enough, called from an actor, to pass many reduction budgets. Not inlined: inlined
+// into the actor, the loop is the actor's own and charges whatever the module's build does.
+export #noinline function cc_spin(int n) -> i64 {
+    i64 acc = 0;
+    for 0..n : i { acc += i64(i) % 7; }
+    return acc;
+}
+
+function cc_spins_at_comptime() -> bool { return cc_spin(10) == 24; }
+#assert(cc_spins_at_comptime(), "actor_comptime_charging_mod: cc_spin(10) is 24");

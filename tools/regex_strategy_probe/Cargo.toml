@@ -1,0 +1,16 @@
+[package]
+name = "regex_strategy_probe"
+version = "0.1.0"
+edition = "2021"
+
+# Diagnostic: print which meta-engine strategy regex-automata selects for the
+# capture-heavy bench cells (capsfull/capsapi/capserr/rinnermd/rinnersp), to
+# confirm whether rust uses ReverseInner or its core lazy-DFA for them. Run:
+#   RUST_LOG=regex_automata=debug cargo run --manifest-path tools/regex_strategy_probe/Cargo.toml
+# (invoke from the repo root so the corpus path resolves).
+[dependencies]
+regex-automata = { version = "0.4", features = ["logging"] }
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3

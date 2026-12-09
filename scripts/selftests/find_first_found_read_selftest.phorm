@@ -1,0 +1,89 @@
+// Self-test: a search loop whose found path reads the counter blocks past the loop's exit.
+// The loop vectorizer hands a hit back to the scalar loop, so everything reached through the
+// early exit reads the scalar loop's counter. It treated a read beyond the exit block itself
+// as one the vector loop had to supply at its counted exit, where the zero-trip path gives it
+// no value, and refused the compile at -O2 (cacotopos' asyncpc: a width check panicking with
+// `latent layer {l}` read the counter in the interpolation's blocks). Here the interpolation
+// stands between the exit and the read, and the found value is returned instead of panicking.
+// Each search runs with a hit at every place, inside and past the first vector windows, with
+// no hit, and with a bound that skips the loop.
+import std;
+import testkit;
+
+// The first l in from .. n whose element differs from w[1], as the text's length (the
+// interpolation's branches) and the counter: len("at " + l) * 1000 + l, or -1 with none.
+#noinline function first_diff(const i64[] w, i64 from, i64 n) -> i64 {
+    for from..n : l {
+        if (w[l] != w[1]) {
+            const string at = `at {l}`;
+            return i64(len(at)) * 1000 + l;
+        }
+    }
+    return -1;
+}
+
+// The same search, the counter read on BOTH paths: the found one through the interpolation,
+// and after the loop where no element differed (4999 with no trip, else the last place
+// looked at + 5000). The value is then live at the counted exit as well, and the merge made
+// for it there took the found path's read for one it had to supply too: the same refusal.
+#noinline function last_looked_at(const i64[] w, i64 from, i64 n) -> i64 {
+    i64 last = -1;
+    for from..n : l {
+        last = l;
+        if (w[l] != w[1]) {
+            const string at = `at {l}`;
+            return i64(len(at)) * 1000 + last;
+        }
+    }
+    return last + 5000;
+}
+
+function encoded(i64 l) -> i64 {
+    const i64 digits = l >= 100 ? 3 : (l >= 10 ? 2 : 1);
+    return (3 + digits) * 1000 + l;
+}
+
+// The answer for a single differing element at `hit` (-1: none). At hit 1 the differing element
+// is w[1] itself, the reference, so every place differs from it and the first is `from`.
+function expected(i64 hit, i64 from, i64 n) -> i64 {
+    if (from >= n) { return -1; }
+    if (hit == 1) { return encoded(from); }
+    if (hit < from || hit >= n) { return -1; }
+    return encoded(hit);
+}
+
+function main() -> int {
+    int fails = 0;
+    const i64 n = 120;
+    i64 wrong = 0;
+    string first;
+    i64 wrong_both = 0;
+    string first_both;
+    for -1..n : hit {      // -1: no hit
+        i64[] w;
+        for 0..n : i { push(w, i == hit ? 9 : 7); }
+        for [2, 5] : from {
+            for [n, 64, 3, 2, 1] : bound {
+                const i64 got = first_diff(w, *from, *bound);
+                const i64 want = expected(hit, *from, *bound);
+                if (got != want) {
+                    if (wrong == 0) { first = `hit {hit} from {*from} bound {*bound}: {got}, want {want}`; }
+                    ++wrong;
+                }
+                const i64 got_both = last_looked_at(w, *from, *bound);
+                const i64 want_both = want != -1 ? want : (*from >= *bound ? 4999 : *bound + 4999);
+                if (got_both != want_both) {
+                    if (wrong_both == 0) {
+                        first_both = `hit {hit} from {*from} bound {*bound}: {got_both}, want {want_both}`;
+                    }
+                    ++wrong_both;
+                }
+            }
+        }
+    }
+    fails += ok(`the found path reads the scalar loop's counter ({wrong} wrong{len(first) > 0 ? "; first " + first : ""})`,
+                wrong == 0);
+    fails += ok(`so it does where the counted path reads the counter too ({wrong_both} wrong{len(first_both) > 0 ? "; first " + first_both : ""})`,
+                wrong_both == 0);
+    return fails;
+}

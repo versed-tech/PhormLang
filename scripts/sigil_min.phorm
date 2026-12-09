@@ -1,0 +1,15 @@
+import string;
+
+#literal foo // lambda (char* body, char* suffix) -> Syntax {
+    // Parse the body as a Phorm expression at comptime and return the
+    // resulting AST. The macro kernel's GRAFT_DIRECTIVE substrate handles
+    // the splice. Errors emit a comptime diagnostic via parse_expr's diag-
+    // emit path (literals emit compile-time errors, not runtime
+    // Result values).
+    return parse_expr(body);
+}
+
+function main() -> int {
+    int s = foo/42/;
+    return s;
+}

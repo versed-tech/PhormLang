@@ -1,0 +1,48 @@
+// An actor handle read as a field through a pointer to const (`p.h`, p a `const S*`) is the
+// handle: send, alive and wait_for_actor take it as it is. Their lowering loads through an
+// argument that is a SLOT holding a handle (actor<X>**, as a umap iteration binds one), and
+// took `actor<X>* const` for one, sending the message to the word the handle pointed at.
+// The slot case is checked too, so the fix keeps it.
+import string;
+import array;
+import umap;
+import testkit;
+
+int g_got = 0;
+int g_slot_got = 0;
+
+actor sink() receives int {
+    const int v = receive();
+    g_got = v;
+}
+
+actor slot_sink() receives int {
+    const int v = receive();
+    g_slot_got = v;
+}
+
+struct Holder {
+    actor<sink>* h;
+};
+
+function main() -> int {
+    expect_checks(3);
+    actor<sink>* s = spawn(sink);
+    Holder held;
+    held.h =@ s;
+    const Holder* p = &held;
+    const bool was_alive = alive(p.h);
+    send(p.h, 42);
+    const bool ended = wait_for_actor(p.h, 5000);
+    int fails = 0;
+    fails += ok("alive(p.h) through a const pointer: the actor", was_alive);
+    fails += ok("send(p.h, 42) reaches it, and wait_for_actor(p.h) sees it end", ended && g_got == 42);
+
+    umap<int, actor<slot_sink>*> by_id;
+    set(by_id, 1, spawn(slot_sink));
+    for by_id : k, h { send(*h, 7); }
+    bool slot_ended = true;
+    for by_id : k, h { if (!wait_for_actor(*h, 5000)) { slot_ended = false; } }
+    fails += ok("a handle bound by a umap iteration is still loaded from its slot", slot_ended && g_slot_got == 7);
+    return fails;
+}

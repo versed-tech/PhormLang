@@ -1,0 +1,81 @@
+// ws_echo_server.phorm — Minimal WebSocket echo server for the
+// Autobahn `fuzzingclient` test suite. Run via tools/run_autobahn_server.bat,
+// which orchestrates the lifecycle (spawn server, run wstest, tear
+// down).
+//
+// All compliance work happens in ws_connection (websocket.phorm):
+// frame parsing, fragmentation, UTF-8 validation, close-code rules,
+// auto-pong. The echo we wire here is the one Autobahn §1 expects —
+// every Text/Binary message is sent back unchanged.
+//
+// Port: 9001 (Autobahn default). Config: PHORM_AUTO_SHUTDOWN_SEC (set
+// in the bat) bounds runtime so the script returns even if the test
+// harness gets stuck.
+
+import webserver;
+import websocket;
+import ws_server;
+
+// Per-connection event handler — the unified `on_event` shape (one
+// callback for every WS event, vs. the six per-event slots). Runs
+// inline on the connection actor's fiber, so ws_send_text /
+// ws_send_binary go straight to io_write_all on the same fiber — no
+// race with the read loop. (A handler that wanted the actor model
+// would `send(my_actor, ev)` here instead; the framework can't hold a
+// typed handle to an unknown-to-it actor, so this is the buildable
+// shape — see WsCallbacks.on_event in ws_server.phorm.)
+function _on_ws_event(WsConn* conn, WsEvent ev) -> void {
+    switch (ev) {
+    case WsEvent::Text(msg):
+        ws_send_text(conn, msg);
+    case WsEvent::Binary(msg):
+        ws_send_binary(conn, msg);
+    case WsEvent::Close(info):
+        // Per-connection alloc-leak diagnostic. Fires once per WS
+        // close; with autobahn that's once per test case, so the
+        // scrollback shows the per-call-site live-allocation table
+        // evolving across the suite. Only dumps when
+        // PHORM_DUMP_RUNTIME_STATS is set so normal runs stay quiet.
+        char* env = getenv("PHORM_DUMP_RUNTIME_STATS");
+        if (env !=@ null) { dump_allocs(); }
+    default:
+        // Ping/Pong are auto-handled by the protocol layer;
+        // Error/Disconnected need no echo-server action.
+    }
+}
+
+// Upgrade handler: invoked at upgrade time, returns a WsHandler that
+// describes per-frame dispatch for the lifetime of the connection.
+function _upgrade(HttpRequestView req) -> WsHandler {
+    WsCallbacks cb;
+    cb.on_event = _on_ws_event;
+    return ws_callbacks(cb);
+}
+
+// /quit shutdown route — lets the autobahn driver stop the server
+// cleanly via a plain HTTP GET after the wstest container exits,
+// instead of waiting for PHORM_AUTO_SHUTDOWN_SEC. Returns 200 then
+// the next iteration of serve()'s acceptor loop sees the shutdown
+// flag and exits, releasing the server thread back to main.
+function _handle_quit(HttpRequestView req) -> HttpResponse {
+    request_shutdown();
+    return ok("bye");
+}
+
+function main() -> int {
+    Route[] routes;
+    push(routes, get("/quit", _handle_quit));
+    // Enable permessage-deflate on the WS route so Autobahn 12.*/13.*
+    // round-trip with compressed frames. The negotiation is opt-in by
+    // both sides (server flag + client offer); if either is absent the
+    // connection runs uncompressed exactly as before.
+    WsConfig wc;
+    wc.pmd_enabled = true;
+    push(routes, ws("/", _upgrade, wc));
+    ServerConfig cfg;
+    cfg.port = 9001;
+    print("ws_echo_server: listening on ws://127.0.0.1:9001/");
+    serve(cfg, routes);
+    print("ws_echo_server: stopped");
+    return 0;
+}

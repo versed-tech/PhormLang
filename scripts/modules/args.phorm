@@ -1,0 +1,624 @@
+// =============================================================================
+// args.phorm — Command-line argument parser (Perl Getopt::Long style)
+//
+// Consume-and-leave semantics: parse known options from a string_view[],
+// return unrecognized options in remaining[] for downstream parsers.
+//
+// string_view-centric: argument parsing only ever *reads* and *slices* its
+// input, so every parsing-surface string is a `string_view`: ArgSpec fields
+// view the option-table string literals (rodata, permanent), and ArgResult
+// values/positional/remaining view directly into the caller's argv buffers.
+// `args_view(argc, argv)` lifts argv into a string_view[] with zero copies, so
+// the common parse path is allocation-free. Owned `string` is used only where
+// bytes must be *produced* (the formatted help/usage text) or must outlive
+// argv (opt-in via to_string()).
+// =============================================================================
+
+import string;     // string, string_view + the read-only view API
+import array;      // Array<T> (string_view[])
+import umap;       // umap<K,V>
+import optional;   // Optional<T>
+import result;     // Result<E,T>
+import os;         // parse_int
+
+// =============================================================================
+// Types
+// =============================================================================
+
+export enum ArgType : u8 { Flag, Str, Int, Float };
+
+export struct ArgSpec {
+    string_view long_name;
+    char short_name;
+    ArgType arg_type;
+    bool required;
+    bool negatable;
+    bool repeatable;
+    string_view help;
+    string_view default_val;
+    string_view[] choices;
+    string_view metavar;
+};
+
+export struct ArgResult {
+    umap<string_view, string_view> values;
+    umap<string_view, string_view[]> multi;
+    string_view[] positional;
+    string_view[] remaining;
+};
+
+export using<T> ArgsResult = Result<string, T>;
+
+// =============================================================================
+// Spec Builders
+// =============================================================================
+
+function _make_spec(string_view long_name, char short_name, ArgType arg_type, string_view help) -> ArgSpec {
+    ArgSpec s;
+    s.long_name = long_name;
+    s.short_name = short_name;
+    s.arg_type = arg_type;
+    s.help = help;
+    return s;
+}
+
+export function flag(string_view long_name, char short_name, string_view help) -> ArgSpec {
+    return _make_spec(long_name, short_name, ArgType::Flag, help);
+}
+
+export function str_opt(string_view long_name, char short_name, string_view help) -> ArgSpec {
+    ArgSpec s = _make_spec(long_name, short_name, ArgType::Str, help);
+    s.metavar = "VALUE";
+    return s;
+}
+
+export function int_opt(string_view long_name, char short_name, string_view help) -> ArgSpec {
+    ArgSpec s = _make_spec(long_name, short_name, ArgType::Int, help);
+    s.metavar = "N";
+    return s;
+}
+
+export function float_opt(string_view long_name, char short_name, string_view help) -> ArgSpec {
+    ArgSpec s = _make_spec(long_name, short_name, ArgType::Float, help);
+    s.metavar = "N";
+    return s;
+}
+
+// Modifiers
+export function required(ArgSpec s) -> ArgSpec { s.required = true; return s; }
+export function negatable(ArgSpec s) -> ArgSpec { s.negatable = true; return s; }
+export function repeatable(ArgSpec s) -> ArgSpec { s.repeatable = true; return s; }
+
+export function with_default(ArgSpec s, string_view val) -> ArgSpec {
+    s.default_val = val;
+    return s;
+}
+
+export function with_choices(ArgSpec s, string_view[] choices) -> ArgSpec {
+    s.choices = choices;
+    return s;
+}
+
+export function with_metavar(ArgSpec s, string_view metavar) -> ArgSpec {
+    s.metavar = metavar;
+    return s;
+}
+
+// =============================================================================
+// Internal: Lookup + Validation
+// =============================================================================
+
+function _find_spec_long(const ArgSpec[] specs, string_view name) -> int {
+    int i = 0;
+    while (i < int(len(specs))) {
+        if (specs[i].long_name == name) { return i; }
+        ++i;
+    }
+    return -1;
+}
+
+function _find_spec_short(const ArgSpec[] specs, char c) -> int {
+    int i = 0;
+    while (i < int(len(specs))) {
+        if (specs[i].short_name == c) { return i; }
+        ++i;
+    }
+    return -1;
+}
+
+function _check_choices(const ArgSpec* spec, string_view value) -> bool {
+    if (empty(spec.choices)) { return true; }
+    int i = 0;
+    while (i < int(len(spec.choices))) {
+        if (spec.choices[i] == value) { return true; }
+        ++i;
+    }
+    return false;
+}
+
+function _validate_int(string_view value) -> bool {
+    if (empty(value)) { return false; }
+    size_t i = 0;
+    if (charAt(value, 0) == '-' || charAt(value, 0) == '+') {
+        i = 1;
+    }
+    if (i >= len(value)) { return false; }
+    while (i < len(value)) {
+        char c = charAt(value, i);
+        if (c < '0' || c > '9') { return false; }
+        ++i;
+    }
+    return true;
+}
+
+function _validate_float(string_view value) -> bool {
+    if (empty(value)) { return false; }
+    size_t i = 0;
+    if (charAt(value, 0) == '-' || charAt(value, 0) == '+') {
+        i = 1;
+    }
+    if (i >= len(value)) { return false; }
+    bool has_dot = false;
+    bool has_digit = false;
+    while (i < len(value)) {
+        char c = charAt(value, i);
+        if (c == '.') {
+            if (has_dot) { return false; }
+            has_dot = true;
+        } else if (c >= '0' && c <= '9') {
+            has_digit = true;
+        } else if (c == 'e' || c == 'E') {
+            if (!has_digit) { return false; }
+            ++i;
+            if (i < len(value) && (charAt(value, i) == '+' || charAt(value, i) == '-')) {
+                ++i;
+            }
+            if (i >= len(value)) { return false; }
+            while (i < len(value)) {
+                if (charAt(value, i) < '0' || charAt(value, i) > '9') { return false; }
+                ++i;
+            }
+            return true;
+        } else {
+            return false;
+        }
+        ++i;
+    }
+    return has_digit;
+}
+
+function _set_value(ArgResult* r, const ArgSpec* spec, string_view value) -> void {
+    set(r.values, spec.long_name, value);
+    if (spec.repeatable) {
+        string_view[] existing;
+        if (try_get(r.multi, spec.long_name, &existing)) {
+            push(existing, value);
+            set(r.multi, spec.long_name, existing);
+        } else {
+            string_view[] arr;
+            push(arr, value);
+            set(r.multi, spec.long_name, arr);
+        }
+    }
+}
+
+function _format_choices(const string_view[] choices) -> string {
+    string result;
+    int i = 0;
+    while (i < int(len(choices))) {
+        if (i > 0) { append(&result, ", "); }
+        append(&result, choices[i]);
+        ++i;
+    }
+    return result;
+}
+
+// =============================================================================
+// Public API: Parsing
+// =============================================================================
+
+// Lift the process argv into a non-owning string_view[] ready for parsing.
+// Skips argv[0] (the program name) — pass that to format_usage separately.
+// Views point into the caller's argv buffers (valid for the program's
+// lifetime), so this is allocation-free.
+export function args_view(int argc, char** argv) -> string_view[] {
+    string_view[] result;
+    int i = 1;  // skip argv[0] (program name)
+    while (i < argc) {
+        push(result, string_view(argv[i]));
+        ++i;
+    }
+    return result;
+}
+
+export function parse_args(string_view[] args, const ArgSpec[] specs) -> ArgsResult<ArgResult> {
+    return _parse_impl(args, specs, false, true);
+}
+
+// Options only: an unknown option and a loose word are both errors. A word was kept in
+// `positional`, which a tool reading only options never looked at: `--seeds 1,2,3` split by
+// cmd at its commas reached gpt_train as `--seeds 1 2 3`, and seeds 2 and 3 were dropped
+// without a word.
+export function parse_args_strict(string_view[] args, const ArgSpec[] specs) -> ArgsResult<ArgResult> {
+    return _parse_impl(args, specs, true, false);
+}
+
+// parse_args_strict for a tool that takes loose words too (files, kernel names), in `positional`.
+export function parse_args_strict_with_positional(string_view[] args, const ArgSpec[] specs) -> ArgsResult<ArgResult> {
+    return _parse_impl(args, specs, true, true);
+}
+
+function _loose_word(string_view arg) -> ArgsResult<ArgResult> {
+    return ArgsResult<ArgResult>::error(`unexpected argument '{arg}': options only (a value holding a comma or a space is one argument, quoted)`);
+}
+
+function _parse_impl(string_view[] args, const ArgSpec[] specs, bool strict, bool loose) -> ArgsResult<ArgResult> {
+    ArgResult out;
+    int argc = int(len(args));
+    int i = 0;
+    bool stop_opts = false;
+
+    // Apply defaults
+    int di = 0;
+    while (di < int(len(specs))) {
+        if (!empty(specs[di].default_val)) {
+            set(out.values, specs[di].long_name, specs[di].default_val);
+        }
+        ++di;
+    }
+
+    while (i < argc) {
+        string_view arg = args[i];
+        ++i;
+
+        // After --, everything is positional
+        if (stop_opts) {
+            if (!loose) { return _loose_word(arg); }
+            push(out.positional, arg);
+            continue;
+        }
+
+        // -- terminator
+        if (arg == "--") {
+            stop_opts = true;
+            continue;
+        }
+
+        // Long option: --name or --name=value
+        if (len(arg) > 2 && charAt(arg, 0) == '-' && charAt(arg, 1) == '-') {
+            string_view opt_str = subview(arg, 2);
+
+            // Check for --name=value
+            string_view name = opt_str;
+            string_view eq_value;
+            bool has_eq = false;
+            size_t eq_pos = find(opt_str, '=');
+            if (eq_pos != NPOS) {
+                name = subview(opt_str, 0, eq_pos);
+                eq_value = subview(opt_str, eq_pos + 1);
+                has_eq = true;
+            }
+
+            // Check for --no-name (negatable)
+            bool is_negated = false;
+            string_view lookup_name = name;
+            if (len(name) > 3 && starts_with(name, "no-")) {
+                string_view base = subview(name, 3);
+                int si = _find_spec_long(specs, base);
+                if (si >= 0 && specs[si].negatable) {
+                    is_negated = true;
+                    lookup_name = base;
+                }
+            }
+
+            int si = _find_spec_long(specs, lookup_name);
+            if (si < 0) {
+                if (strict) {
+                    return ArgsResult<ArgResult>::error(`unknown option: --{name}`);
+                }
+                // Pass through: put original arg (and value if separate) in remaining
+                push(out.remaining, arg);
+                continue;
+            }
+
+            const ArgSpec* spec = &specs[si];
+
+            if (is_negated) {
+                if (spec.arg_type != ArgType::Flag) {
+                    return ArgsResult<ArgResult>::error(`--no-{spec.long_name}: only flags can be negated`);
+                }
+                _set_value(&out, spec, "false");
+                continue;
+            }
+
+            if (spec.arg_type == ArgType::Flag) {
+                if (has_eq) {
+                    return ArgsResult<ArgResult>::error(`--{spec.long_name}: flags don't accept a value`);
+                }
+                _set_value(&out, spec, "true");
+                continue;
+            }
+
+            // Value option: get value from = or next arg
+            string_view value;
+            if (has_eq) {
+                value = eq_value;
+            } else if (i < argc) {
+                value = args[i];
+                ++i;
+            } else {
+                return ArgsResult<ArgResult>::error(`--{spec.long_name} requires a value`);
+            }
+
+            // Type validation
+            if (spec.arg_type == ArgType::Int && !_validate_int(value)) {
+                return ArgsResult<ArgResult>::error(`--{spec.long_name}: invalid integer '{value}'`);
+            }
+            if (spec.arg_type == ArgType::Float && !_validate_float(value)) {
+                return ArgsResult<ArgResult>::error(`--{spec.long_name}: invalid number '{value}'`);
+            }
+            if (!_check_choices(spec, value)) {
+                return ArgsResult<ArgResult>::error(`--{spec.long_name} must be one of: {_format_choices(spec.choices)}`);
+            }
+
+            _set_value(&out, spec, value);
+            continue;
+        }
+
+        // Short option(s): -x or -xvalue or -abc (bundled)
+        if (len(arg) > 1 && charAt(arg, 0) == '-' && charAt(arg, 1) != '-') {
+            size_t ci = 1;
+            while (ci < len(arg)) {
+                char c = charAt(arg, ci);
+                int si = _find_spec_short(specs, c);
+
+                if (si < 0) {
+                    if (strict) {
+                        return ArgsResult<ArgResult>::error(`unknown option: -{c}`);
+                    }
+                    // Pass through entire arg
+                    push(out.remaining, arg);
+                    break;
+                }
+
+                const ArgSpec* spec = &specs[si];
+                ++ci;
+
+                if (spec.arg_type == ArgType::Flag) {
+                    _set_value(&out, spec, "true");
+                    continue;
+                }
+
+                // Value option: rest of this arg or next arg
+                string_view value;
+                if (ci < len(arg)) {
+                    // Rest of current arg is the value: -ofile
+                    value = subview(arg, ci);
+                    ci = len(arg); // consume rest
+                } else if (i < argc) {
+                    value = args[i];
+                    ++i;
+                } else {
+                    return ArgsResult<ArgResult>::error(`-{c} requires a value`);
+                }
+
+                if (spec.arg_type == ArgType::Int && !_validate_int(value)) {
+                    return ArgsResult<ArgResult>::error(`-{c}: invalid integer '{value}'`);
+                }
+                if (spec.arg_type == ArgType::Float && !_validate_float(value)) {
+                    return ArgsResult<ArgResult>::error(`-{c}: invalid number '{value}'`);
+                }
+                if (!_check_choices(spec, value)) {
+                    return ArgsResult<ArgResult>::error(`-{c} must be one of: {_format_choices(spec.choices)}`);
+                }
+
+                _set_value(&out, spec, value);
+            }
+            continue;
+        }
+
+        // Positional argument
+        if (!loose) { return _loose_word(arg); }
+        push(out.positional, arg);
+    }
+
+    // `--help` always works on its own: a program asked for its help prints it, whatever
+    // options it requires otherwise.
+    if (get_flag(&out, "help")) { return ArgsResult<ArgResult>::ok(out); }
+
+    // Check required options
+    int ri = 0;
+    while (ri < int(len(specs))) {
+        if (specs[ri].required && !contains(out.values, specs[ri].long_name)) {
+            return ArgsResult<ArgResult>::error(`missing required option: --{specs[ri].long_name}`);
+        }
+        ++ri;
+    }
+
+    return ArgsResult<ArgResult>::ok(out);
+}
+
+// =============================================================================
+// Public API: Value Extraction
+//
+// Extracted values are string_views into argv (zero-copy). To keep a value
+// past argv's lifetime, call to_string() on it explicitly.
+// =============================================================================
+
+export function get_flag(const ArgResult* r, string_view name) -> bool {
+    string_view val;
+    if (try_get(r.values, name, &val)) {
+        return val == "true";
+    }
+    return false;
+}
+
+export function get_str(const ArgResult* r, string_view name) -> Optional<string_view> {
+    string_view val;
+    if (try_get(r.values, name, &val)) {
+        return Optional<string_view>::value(val);
+    }
+    return Optional<string_view>::none();
+}
+
+export function get_int(const ArgResult* r, string_view name) -> Optional<int> {
+    string_view val;
+    if (try_get(r.values, name, &val)) {
+        // Simple string to int conversion
+        bool neg = false;
+        int result = 0;
+        size_t i = 0;
+        if (len(val) > 0 && charAt(val, 0) == '-') {
+            neg = true;
+            i = 1;
+        } else if (len(val) > 0 && charAt(val, 0) == '+') {
+            i = 1;
+        }
+        while (i < len(val)) {
+            result = result * 10 + int(charAt(val, i)) - int('0');
+            ++i;
+        }
+        if (neg) { result = -result; }
+        return Optional<int>::value(result);
+    }
+    return Optional<int>::none();
+}
+
+export function get_float(const ArgResult* r, string_view name) -> Optional<double> {
+    string_view val;
+    if (try_get(r.values, name, &val)) {
+        // Use to_double if available, otherwise parse manually
+        // For now, parse simple decimal: [-]digits[.digits]
+        bool neg = false;
+        double result = 0.0;
+        size_t i = 0;
+        if (len(val) > 0 && charAt(val, 0) == '-') {
+            neg = true;
+            i = 1;
+        } else if (len(val) > 0 && charAt(val, 0) == '+') {
+            i = 1;
+        }
+        while (i < len(val) && charAt(val, i) >= '0' && charAt(val, i) <= '9') {
+            result = result * 10.0 + double(int(charAt(val, i)) - int('0'));
+            ++i;
+        }
+        if (i < len(val) && charAt(val, i) == '.') {
+            ++i;
+            double frac = 0.1;
+            while (i < len(val) && charAt(val, i) >= '0' && charAt(val, i) <= '9') {
+                result += double(int(charAt(val, i)) - int('0')) * frac;
+                frac *= 0.1;
+                ++i;
+            }
+        }
+        if (neg) { result = -result; }
+        return Optional<double>::value(result);
+    }
+    return Optional<double>::none();
+}
+
+export function get_str_or(const ArgResult* r, string_view name, string_view def) -> string_view {
+    string_view val;
+    if (try_get(r.values, name, &val)) { return val; }
+    return def;
+}
+
+export function get_int_or(const ArgResult* r, string_view name, int def) -> int {
+    return get_int(r, name) ?? def;
+}
+
+// Positional argument `k` of argv as an int, or `def` when there are not that many. A malformed
+// number is a panic naming it, never a plausible value read from its digits.
+export function arg_int_or(int argc, char** argv, int k, int def) -> int {
+    if (k >= argc) { return def; }
+    int v = 0;
+    if (!parse_int(argv[k], &v)) { panic(`argument {k} is not an integer: {argv[k]}`); }
+    return v;
+}
+
+export function get_float_or(const ArgResult* r, string_view name, double def) -> double {
+    return get_float(r, name) ?? def;
+}
+
+export function get_all(const ArgResult* r, string_view name) -> string_view[] {
+    string_view[] val;
+    if (try_get(r.multi, name, &val)) { return val; }
+    string_view[] empty_arr;
+    return empty_arr;
+}
+
+// =============================================================================
+// Public API: Help Formatting
+//
+// These *produce* text, so they build and return owned `string`s. Inputs are
+// string_views (the program name and the spec table).
+// =============================================================================
+
+export function format_usage(string_view program, const ArgSpec[] specs) -> string {
+    string result = "Usage: ";
+    append(&result, program);
+    append(&result, " [OPTIONS]");
+
+    // Check if any positional args might exist
+    append(&result, " [ARGS...]");
+    push_back(&result, '\n');
+    return result;
+}
+
+export function format_help(string_view program, const ArgSpec[] specs) -> string {
+    string result = format_usage(program, specs);
+    push_back(&result, '\n');
+    append(&result, "Options:\n");
+
+    int i = 0;
+    while (i < int(len(specs))) {
+        const ArgSpec* s = &specs[i];
+        string line;
+        append(&line, "  ");
+
+        // Short option
+        if (s.short_name != char(0)) {
+            push_back(&line, '-');
+            push_back(&line, s.short_name);
+            append(&line, ", ");
+        } else {
+            append(&line, "    ");
+        }
+
+        // Long option
+        append(&line, "--");
+        append(&line, s.long_name);
+
+        // Metavar
+        if (s.arg_type != ArgType::Flag && !empty(s.metavar)) {
+            push_back(&line, ' ');
+            append(&line, s.metavar);
+        }
+
+        // Pad to column 28
+        while (len(line) < 28) {
+            push_back(&line, ' ');
+        }
+
+        // Help text
+        append(&line, s.help);
+
+        // Default
+        if (!empty(s.default_val)) {
+            append(&line, " (default: ");
+            append(&line, s.default_val);
+            push_back(&line, ')');
+        }
+
+        // Required
+        if (s.required) {
+            append(&line, " (required)");
+        }
+
+        push_back(&line, '\n');
+        append(&result, line);
+        ++i;
+    }
+
+    return result;
+}

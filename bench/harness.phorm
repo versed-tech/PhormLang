@@ -1,0 +1,11 @@
+// bench/harness.phorm -- the run-bench program. All of it is in the module
+// bench/kernel_harness.phorm (see there for why): a module is compiled once and cached,
+// where this file is compiled by every process that runs it.
+//
+// Run:  PHORM_MODULES_PATH=scripts/modules;bench/kernels;bench  phorm bench/harness.phorm [kernel,kernel,...]
+
+import kernel_harness;
+
+function main(int argc, char** argv) -> int {
+    return harness_main(argc, argv);
+}

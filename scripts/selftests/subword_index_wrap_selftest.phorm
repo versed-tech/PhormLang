@@ -1,0 +1,38 @@
+// Self-test: a sub-word counter used as an index is SIGN-extended at each use. Once
+// it wraps negative, `mid[len]` reads BEFORE mid; the NUL is planted there, so only
+// a sign-extended index finds it. With scev-ext-addrec, sext and zext of a narrow
+// recurrence intern to one SCEV node, so lsr-formula must not reuse the narrow
+// counter's register as the 64-bit index (JIT only -- the interpreter keeps a narrow
+// value canonical), or the walk runs forward to the sentinel.
+import testkit;
+
+#noinline function scan16(u8* mid) -> int {
+    i16 len = 0;
+    while (mid[len] != 0) { ++len; }
+    return len;
+}
+
+#noinline function scan8(u8* mid) -> int {
+    i8 len = 0;
+    while (mid[len] != 0) { ++len; }
+    return len;
+}
+
+// A buffer of 2*half bytes, NUL at the last byte and `back` bytes before the middle.
+function scan_wrapped(int half, int back, bool wide) -> int {
+    u8* s = alloc(size_t(2 * half) + 1);
+    for 0..(2 * half) : i { s[i] = 97; }
+    s[2 * half - 1] = 0;
+    u8* mid = s +@ half;
+    mid[-back] = 0;
+    int r = wide ? scan16(mid) : scan8(mid);
+    free(s);
+    return r;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("i16 index wraps negative", scan_wrapped(65536, 100, true), -100);
+    fails += eq_i("i8 index wraps negative", scan_wrapped(256, 10, false), -10);
+    return fails;
+}

@@ -1,0 +1,76 @@
+// SysV aggregate ABI checked against a REAL C callee: tools/abi_probe/
+// sysv_abi_probe.c, compiled with the system cc. The C compiler's own
+// classification is the oracle, which is the point -- nothing else in the tree
+// can serve as one, because both ends of a Phorm-to-Phorm call are compiled by
+// the same classifier and would agree even if that classifier were wrong.
+//
+// This is the raylib case: DrawTextCodepoint hands over a 48-byte Font by
+// value, and the binding reaches it through a function_ptr global.
+//
+// Run by the Linux gate, which builds the library first. By hand:
+//   cc -shared -fPIC -O0 tools/abi_probe/sysv_abi_probe.c -o /tmp/libsysvprobe.so
+//   LD_LIBRARY_PATH=/tmp phorm tools/abi_probe/sysv_abi_probe.phorm
+//
+// Linux only -- Win64 passes every aggregate over 8 bytes by address, so there
+// is no register-pair or MEMORY classification there to check.
+struct Large24 { i64 a; i64 b; i64 c; }
+struct Large48 { i64 a; i64 b; i64 c; i64 d; i64 e; i64 f; }
+struct Vec2d   { double x; double y; }
+struct Mixed12 { i64 p; i32 n; }
+struct IntSse16 { i64 n; double d; }
+
+#from "libsysvprobe.so" {
+    extern function probe_pair_exhausted(i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6,
+                                         IntSse16 m, double x) -> double;
+    extern function probe_large24(Large24 v) -> i64;
+    extern function probe_mixed(i64 p1, Large24 v, i64 p2, Vec2d d, Mixed12 m) -> i64;
+    extern function probe_spilled(i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6,
+                                  Large48 big, i64 tail) -> i64;
+    extern function ret_large24(i64 a, i64 b, i64 c) -> Large24;
+    extern function ret_large48(i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6) -> Large48;
+    extern function ret_vec2d(double x, double y) -> Vec2d;
+    extern function ret_mixed12(i64 p, i32 n) -> Mixed12;
+}
+
+function main() -> int {
+    Large24 v; v.a = 1; v.b = 2; v.c = 3;
+    // 1*100 + 2*10 + 3
+    if (probe_large24(v) != 123) { return 1; }
+
+    Vec2d d; d.x = 2.0; d.y = 3.0;
+    Mixed12 m; m.p = 7; m.n = 9;
+    // 5*1000 + 1*100 + 6*10 + (2+3) + 7 + 9
+    if (probe_mixed(5, v, 6, d, m) != 5181) { return 2; }
+
+    Large48 big;
+    big.a = 10; big.b = 0; big.c = 0; big.d = 0; big.e = 0; big.f = 60;
+    // 1 + 6 + 10 + 60 + 100
+    if (probe_spilled(1, 2, 3, 4, 5, 6, big, 100) != 177) { return 3; }
+
+    // A register pair after six integers goes on the stack whole; x keeps XMM0.
+    IntSse16 pair; pair.n = 100; pair.d = 0.5;
+    // 1 + 6 + 100 + 0.5*10 + 0.25
+    if (probe_pair_exhausted(1, 2, 3, 4, 5, 6, pair, 0.25) != 112.25) { return 8; }
+
+    // --- returns ---------------------------------------------------------
+    // MEMORY class: hidden return pointer in RDI, which shifts the declared
+    // arguments one register along.
+    Large24 r24 = ret_large24(11, 22, 33);
+    if (r24.a != 11 || r24.b != 22 || r24.c != 33) { return 4; }
+
+    // Hidden pointer AND six integer arguments: only five fit in registers,
+    // so a6 has to arrive on the stack.
+    Large48 r48 = ret_large48(1, 2, 3, 4, 5, 6);
+    if (r48.a != 1 || r48.e != 5 || r48.f != 6) { return 5; }
+
+    // 16 bytes, SSE:SSE -> XMM0:XMM1.
+    Vec2d rv = ret_vec2d(1.5, 2.5);
+    if (rv.x + rv.y != 4.0) { return 6; }
+
+    // 12 bytes -> RAX:RDX with a partial trailing eightbyte.
+    Mixed12 rm = ret_mixed12(77, 88);
+    if (rm.p != 77 || rm.n != 88) { return 7; }
+
+    print("extern aggregate ABI ok");
+    return 0;
+}

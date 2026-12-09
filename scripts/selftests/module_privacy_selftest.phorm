@@ -1,0 +1,64 @@
+// Self-test: a NON-EXPORTED symbol is private to its module, even when the body is INLINED.
+//
+// Two modules each declaring a non-exported `_root` (or a non-exported function) must not
+// collide, as in
+//
+//     Error: Ambiguous unqualified global '_root', defined in modules: workspace, tool_artifacts
+//
+// reported at a call site inside a module the author never touched.
+//
+// The inliner re-checks a body from another module (`enterTransportedScope`) and re-emits it at
+// the call site with the CONSUMER's scope live, so the body's private names could resolve
+// against whatever else the consumer imports. The owning module travels with the transported
+// body -- `currentModuleName_` in `type_checker.cpp` for the re-check, and a dedicated
+// `inlineOwnerModule_` in `irgen_exprs.cpp` for the emission (`moduleName_` is overloaded:
+// constant naming, comptime site ids, TLS-init keying).
+//
+// The test has to run with inlining on (the default): only then does the collision appear.
+import string;
+import testkit;
+import privmod_a;
+import privmod_b;
+import privmod_c;
+
+// The PROGRAM's own global, named like the modules' private one. A script's globals have no
+// module, so "the unit being compiled wins" must cover the script too, or its `_shared_name` is
+// ambiguous with privmod_a's ("defined in modules: privmod_a, (local)").
+string _shared_name;
+
+function main() -> int {
+    int fails = 0;
+
+    // --- non-exported FUNCTIONS with the same name in two modules -------------------
+    //
+    // Each accessor calls its OWN `_shared_helper`, and is small enough to be inlined.
+    fails += eq_i("module A reaches its own private helper", pa_helper(), 1);
+    fails += eq_i("and module B reaches its own", pb_helper(), 2);
+
+    // --- non-exported GLOBALS with the same name in two modules ---------------------
+    //
+    // Two variables, not one. A test that only checked "it compiles" would pass even if both
+    // modules shared a single global, so the values are distinct and set independently.
+    pa_set("from-a");
+    pb_set("from-b");
+    fails += eq_s("module A's private global holds its own value", pa_get(), "from-a");
+    fails += eq_s("and B's holds its own", pb_get(), "from-b");
+
+    // WRITTEN THROUGH ONE MUST NOT BE SEEN THROUGH THE OTHER. Order matters here: writing B
+    // second and finding A unchanged is what proves they are separate storage rather than one
+    // variable written twice.
+    pa_set("second-write-a");
+    fails += eq_s("writing A again does not disturb B", pb_get(), "from-b");
+    fails += eq_s("and A took the new value", pa_get(), "second-write-a");
+
+    _shared_name = "from-script";
+    fails += eq_s("the program's own global of a module-private name is its own", _shared_name, "from-script");
+    fails += eq_s("and A's private one is untouched by it", pa_get(), "second-write-a");
+
+    // --- a module importing A, with its own global of A's private name ----------------
+    pc_set("from-c");
+    fails += eq_s("module C, importing A, has its own global of A's private name", pc_get(), "from-c");
+    fails += eq_s("and A's is untouched by it", pa_get(), "second-write-a");
+
+    return fails;
+}

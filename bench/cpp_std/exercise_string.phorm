@@ -1,0 +1,258 @@
+// exercise_string -- the ONE Phorm string exerciser body. Same contract as exercise.phorm and
+// exercise_bitset.phorm.
+//
+// TWO BODIES, because the module has two types -- the same reason exercise_bitset has two.
+// `exercise_string` drives the owning SSO string; `exercise_string_view` drives the borrowing
+// view. Neither is a template: `string` is not generic over an element type, so there is no
+// rung ladder here and each body contributes a fixed cost, like the baseline rung does.
+//
+// THE SEQUENCE IS BUILT TO BE PREDICTABLE IN CLOSED FORM. Every term folded into `acc` is a
+// LENGTH, a FLAG, an INDEX, or `SSO_MAX` -- never a heap capacity after growth, and never
+// anything address-derived.
+//
+//   `capacity` IS accumulated, but ONLY while the string is SSO, where it is exactly SSO_MAX by
+//   definition. Once heap-backed it is `capacity(Array<char>) - 1`, i.e. Array's growth policy,
+//   and an oracle depending on that would be testing the wrong module -- the same line
+//   exercise_small_array draws at its spill.
+//
+//   `hash` contributes only EQUALITY FLAGS, never a value. The hash is deterministic and both
+//   ports compute the identical mix, so a literal would in fact match -- but it would pin the
+//   oracle to the hash function, so that a future improvement to the mix breaks an oracle about
+//   strings. Flags test the property that matters (equal keys agree, different keys do not).
+//
+// With that rule the two bodies must return
+//
+//     exercise_string()      == 391
+//     exercise_string_view() == 201
+//
+// derived in README.md, term by term in the running subtotals below. Two runs agreeing proves
+// the two ports match each other; only the predicted value proves either is right. A mismatch
+// is reconciled by finding the reading error (the last 'o' of a string, a literal's length),
+// never by adopting the measured number, which would make the oracle circular.
+//
+// THE SSO BOUNDARY IS THE POINT, and it is crossed deliberately in both directions: a 5-byte
+// string grows past 14 into the heap, and `shrink_to_fit` brings a short heap string back
+// inline. Those two transitions are where every accessor has to consult `info` rather than a
+// fixed field, and they are what a naive port gets wrong.
+//
+// Kept in lockstep with exercise_string.hpp: same operations, same order.
+import string;
+import array;
+
+export function exercise_string() -> size_t {
+    size_t acc = 0;
+
+    // --- construction and the SSO arm -------------------------------------
+    string s = "hello";
+    acc += len(s);                                        // +5
+    if (is_sso(s)) { acc += 1; }                          // +1
+    acc += capacity(s);                                   // +14  (SSO_MAX, fixed)
+    if (!empty(s)) { acc += 1; }                          // +1
+    if (charAt(s, 1) == 'e') { acc += 1; }                // +1
+    if (front(s) == 'h') { acc += 1; }                    // +1
+    if (back(s) == 'o') { acc += 1; }                     // +1
+                                                          // running 24
+
+    // --- grow ACROSS the SSO boundary --------------------------------------
+    // 5 + 21 = 26 bytes, so this leaves the inline buffer for the heap.
+    append_cstr(&s, " world and then more!");
+    acc += len(s);                                        // +26
+    if (!is_sso(s)) { acc += 1; }                         // +1
+                                                          // running 51
+
+    // --- search, BOTH dispatch arms ---------------------------------------
+    // The module sends needles of 4 bytes or fewer to simd_memmem and longer ones to
+    // Boyer-Moore-Horspool, so one needle of each is the minimum that covers it.
+    acc += find(s, string("world"));                      // +6   (BMH arm)
+    acc += find(s, string("and"));                        // +12  (BMH arm)
+    acc += find(s, 'o');                                  // +4   (char arm)
+    acc += find(s, string("lo"));                         // +3   (short arm)
+    // s is "hello world and then more!", so the LAST 'o' is the one in "more", at 22 -- not the
+    // 'o' in "hello" at 4.
+    acc += rfind(s, 'o');                                 // +22
+    acc += find_first_of(s, "wd");                // +6
+    acc += find_last_of(s, "wd");                 // +14
+    if (contains(s, string("then"))) { acc += 1; }        // +1
+    if (find(s, string("absent")) == NPOS) { acc += 1; }  // +1
+                                                          // running 120
+
+    // --- comparison -------------------------------------------------------
+    if (compare(string("abc"), string("abc")) == 0) { acc += 1; }   // +1
+    if (compare(string("abc"), string("abd")) < 0) { acc += 1; }    // +1
+    if (starts_with(s, string("hello"))) { acc += 1; }              // +1
+    if (ends_with(s, string("more!"))) { acc += 1; }                // +1
+                                                          // running 124
+
+    // --- transforms, each returning a NEW string ---------------------------
+    string up = to_upper(s);
+    acc += len(up);                                       // +26
+    if (charAt(up, 0) == 'H') { acc += 1; }               // +1
+    string low = to_lower(up);
+    acc += len(low);                                      // +26
+    if (charAt(low, 0) == 'h') { acc += 1; }              // +1
+    string sub = substr(s, 6, 5);
+    acc += len(sub);                                      // +5
+    if (sub == string("world")) { acc += 1; }             // +1
+    string cat = concat(string("ab"), string("cd"));
+    acc += len(cat);                                      // +4
+    string rep = repeat("xy", 4);
+    acc += len(rep);                                      // +8
+    string trimmed = trim(string("   pad   "));
+    acc += len(trimmed);                                  // +3
+    string rev = reverse("abcdef");
+    acc += len(rev);                                      // +6
+    if (rev == string("fedcba")) { acc += 1; }            // +1
+    string ra = replace_all("a-b-c", "-", "__");
+    acc += len(ra);                                       // +7
+    acc += len(strip_prefix("pre-body", "pre-"));    // +4
+    acc += len(strip_suffix("body.ext", ".ext"));    // +4
+                                                          // running 221
+
+    // --- mutation ---------------------------------------------------------
+    string m = "abc";
+    push_back(&m, 'd');
+    acc += len(m);                                        // +4
+    pop_back(&m);
+    acc += len(m);                                        // +3
+    insert(&m, 1, string("XY"));
+    acc += len(m);                                        // +5
+    erase(&m, 1, 2);
+    acc += len(m);                                        // +3
+    replace(&m, 1, 1, "ZZZ");
+    acc += len(m);                                        // +5
+    resize(&m, 8, '*');
+    acc += len(m);                                        // +8
+    clear(&m);
+    acc += len(m);                                        // +0
+    if (empty(&m)) { acc += 1; }                          // +1
+                                                          // running 250
+
+    // --- the heap -> SSO transition, which only shrink_to_fit performs -----
+    string sh = "0123456789abcdefghij";           // 20 bytes -> heap
+    if (!is_sso(sh)) { acc += 1; }                        // +1
+    erase(&sh, 10, 10);                                   // 10 bytes, still heap-backed
+    acc += len(sh);                                       // +10
+    shrink_to_fit(&sh);
+    if (is_sso(sh)) { acc += 1; }                         // +1
+    acc += capacity(sh);                                  // +14  (SSO_MAX again)
+    acc += len(sh);                                       // +10
+                                                          // running 286
+
+    // --- copy and move ----------------------------------------------------
+    string heapy = "a heap-backed string, definitely over fourteen";
+    string cp = heapy;                                    // deep copy
+    acc += len(cp);                                       // +46
+    if (cp == heapy) { acc += 1; }                        // +1
+                                                          // running 333
+
+    // --- hash: equality FLAGS only, never a value -------------------------
+    if (hash(string("hello")) == hash(string("hello"))) { acc += 1; }   // +1
+    if (hash(string("hello")) != hash(string("hellp"))) { acc += 1; }   // +1
+    // Two 36-byte keys differing ONLY at byte 17. The module's mix covers the middle block
+    // where the compiler's own fast_hash32 does not, so these must differ.
+    string k1 = "aaaaaaaaaaaaaaaaaXaaaaaaaaaaaaaaaaaa";
+    string k2 = "aaaaaaaaaaaaaaaaaYaaaaaaaaaaaaaaaaaa";
+    acc += len(k1);                                       // +36
+    if (hash(k1) != hash(k2)) { acc += 1; }               // +1
+                                                          // running 372
+
+    // --- conversions ------------------------------------------------------
+    acc += len(to_string(42));                            // +2
+    acc += len(to_string(-7));                            // +2
+    acc += len(to_string(true));                          // +4
+    acc += len(to_hex(u8(0xAB)));                         // +2
+    acc += len(to_hex(u32(0xDEADBEEF)));                  // +8
+    if (to_hex(u8(0xAB)) == string("AB")) { acc += 1; }   // +1
+
+    return acc;                                           // 391
+}
+
+// The borrowing half. A view allocates nothing, so unlike the owning body above there is no
+// capacity or SSO term here at all -- which is also why it is a separate body rather than more
+// lines in the same one.
+export function exercise_string_view() -> size_t {
+    size_t acc = 0;
+
+    // A NAMED local, never a temporary: a view borrows, and for an SSO string the bytes live in
+    // the string object itself, so views into a temporary dangle the moment the full expression
+    // ends. True on both sides of the corpus.
+    string backing = "the quick brown fox";
+    string_view sv = view(backing);
+    acc += len(sv);                                       // +19
+    if (!empty(sv)) { acc += 1; }                         // +1
+    if (charAt(sv, 4) == 'q') { acc += 1; }               // +1
+    if (front(sv) == 't') { acc += 1; }                   // +1
+    if (back(sv) == 'x') { acc += 1; }                    // +1
+                                                          // running 23
+
+    // --- search over a view -----------------------------------------------
+    acc += find(sv, 'q');                                 // +4
+    acc += find(sv, string_view("brown"));                // +10
+    acc += rfind(sv, 'o');                                // +17
+    acc += find_first_of(sv, "xq");          // +4
+    acc += find_last_of(sv, "xq");           // +18
+    if (find(sv, string_view("absent")) == NPOS) { acc += 1; }   // +1
+    if (contains(sv, string_view("quick"))) { acc += 1; }        // +1
+                                                          // running 78
+
+    // --- comparison -------------------------------------------------------
+    if (starts_with(sv, string_view("the"))) { acc += 1; }       // +1
+    if (ends_with(sv, string_view("fox"))) { acc += 1; }         // +1
+    if (compare(string_view("abc"), string_view("abc")) == 0) { acc += 1; }  // +1
+    if (string_view("abc") < string_view("abd")) { acc += 1; }   // +1
+                                                          // running 82
+
+    // --- subviews and trimming, all borrowing ------------------------------
+    acc += len(subview(sv, 4, 5));                        // +5
+    acc += len(subview(sv, 10));                          // +9
+    acc += len(substr(sv, 4, 5));                         // +5
+    string padded = "   pad   ";
+    acc += len(trim(view(padded)));                       // +3
+    acc += len(trim_left(view(padded)));                  // +6
+    acc += len(trim_right(view(padded)));                 // +6
+                                                          // running 116
+
+    // --- chop MUTATES the view and returns what it removed ----------------
+    string chopsrc = "aa|bb|cc";
+    string_view cur = view(chopsrc);
+    string_view head = chop_left(&cur, 3);
+    acc += len(head);                                     // +3
+    acc += len(cur);                                      // +5
+    string_view tail = chop_right(&cur, 3);
+    acc += len(tail);                                     // +3
+    acc += len(cur);                                      // +2
+    if (to_string(cur) == string("bb")) { acc += 1; }     // +1
+                                                          // running 130
+
+    // --- split ALWAYS yields views, and keeps a trailing empty -------------
+    string csv = "a,bb,ccc";
+    string_view[] parts = split(csv, ',');
+    acc += len(parts);                                    // +3
+    acc += len(parts[0]);                                 // +1
+    acc += len(parts[1]);                                 // +2
+    acc += len(parts[2]);                                 // +3
+    string trail = "a,b,";
+    string_view[] tparts = split(trail, ',');
+    acc += len(tparts);                                   // +3
+    acc += len(tparts[2]);                                // +0  (the trailing empty)
+                                                          // running 142
+
+    // --- materializing a view, and the hash agreeing with the string's -----
+    string mat = to_string(subview(sv, 4, 5));
+    acc += len(mat);                                      // +5
+    if (mat == string("quick")) { acc += 1; }             // +1
+    if (hash(view(backing)) == hash(backing)) { acc += 1; }      // +1
+    acc += len(backing);                                  // +19
+
+    // --- appending a view to a string -------------------------------------
+    string dst = "head:";
+    append(&dst, subview(sv, 4, 5));
+    acc += len(dst);                                      // +10
+    if (dst == string("head:quick")) { acc += 1; }        // +1
+    acc += len(view(dst));                                // +10
+    if (len(string_view("abc")) == size_t(3)) { acc += 1; }      // +1
+    acc += len(to_string(view(dst)));                     // +10
+    if (subview(sv, 0, 3) == string_view("the")) { acc += 1; }   // +1
+
+    return acc;                                           // 201
+}

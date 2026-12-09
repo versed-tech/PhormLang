@@ -1,0 +1,6 @@
+import sigil_lib;
+
+function main() -> int {
+    int s = foo/42/;
+    return s;
+}

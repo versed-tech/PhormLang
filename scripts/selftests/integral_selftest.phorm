@@ -1,0 +1,291 @@
+// Self-test: sized integer types (u8/u16/u32/u64 + signed int). The load-bearing
+// rule under test: `int(u32-with-high-bit)` reinterprets + sign-extends the low
+// 32 bits (C++20 P0907 two's-complement), while the raw bits round-trip intact
+// through globals, struct/array fields, enum payloads, and across CALLs.
+//
+// Also covers signedness across every SPELLING of an integer type: the
+// C-compat names (short/long/longlong + unsigned twins) and const wrappers,
+// which a name-based signedness test silently gets wrong.
+import array;
+import string;
+import testkit;
+
+// --- globals (module-export color pattern) ---
+const u32 WHITE   = 0xFFFFFFFF;
+const u8  MAX_U8  = 255;
+const u16 MAX_U16 = 65535;
+u32 g_color = 0xDEADBEEF;
+int g_neg   = -100;
+u32 g_val   = 0;
+
+// --- structs with sized-int fields ---
+struct ColorBox { u32 rgba; };
+struct BytePair { u8 a; u8 b; };
+struct Port     { u16 num; };
+struct Mixed    { int signed_val; u32 unsigned_val; };
+struct Pixel    { u32 color; int x; int y; };
+struct Pos      { int x; int y; };
+struct Sprite   { u32 color; int x; };
+
+// --- enums with sized tags / payloads ---
+enum Status8 : u8  { s_ok, s_err(int) };
+enum Res8    : u8  { r_ok(int), r_err(int) };
+enum Big16   : u16 { b_a, b_b, b_c, b_d };
+enum ColorRes: u8  { c_none, c_color(u32) };
+enum MaybeI  : u8  { m_none, m_some(int) };
+
+// --- helper functions ---
+function identity_u32(u32 x) -> u32 { return x; }
+function add_bytes(u8 a, u8 b) -> int { return int(a) + int(b); }
+function negate(int x) -> int { return -x; }
+function check_white(u32 color) -> int { if (color == 0xFFFFFFFF) { return 1; } return 0; }
+function make_color() -> u32 { return 0xFFAABBCC; }
+function rgba(int r, int g, int b, int a) -> u32 {
+    return u32(r) | (u32(g) << 8) | (u32(b) << 16) | (u32(a) << 24);
+}
+function process(Pixel p) -> int { return int(p.color & 0xFF); }
+function get_color() -> u32 { return g_color; }
+function set_val(u32 v) -> void { g_val = v; }
+function absv(int x) -> int { if (x < 0) { return -x; } return x; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- sized-int locals + max values ---
+    u8 a8 = 255;      fails += eq_i("u8 max", int(a8), 255);
+    u16 a16 = 65535;  fails += eq_i("u16 max", int(a16), 65535);
+    u32 a32 = 4294967295;  fails += eq_i("u32 max -> int is -1 (sign-ext)", int(a32), -1);
+    u64 a64 = 1000000;     fails += eq_i("u64 value", int(a64), 1000000);
+    int neg = -42;         fails += eq_i("negative local", neg, -42);
+    int bigneg = -2147483648;  fails += eq_i("int min", bigneg, -2147483648);
+
+    // --- hex literals ---
+    u8 h8 = 0xFF;      fails += eq_i("0xFF u8", int(h8), 255);
+    u16 h16 = 0xFFFF;  fails += eq_i("0xFFFF u16", int(h16), 65535);
+    u32 hff = 0xFFFFFFFF;   fails += eq_i("int(0xFFFFFFFF) sign-ext", int(hff), -1);
+    u32 h80 = 0x80000000;   fails += eq_i("int(0x80000000) sign-ext", int(h80), -2147483648);
+
+    // --- globals: value + bit preservation + sign-ext ---
+    fails += eq_i("const u32 WHITE -> int", int(WHITE), -1);
+    fails += eq_i("const u8 max global", int(MAX_U8), 255);
+    fails += eq_i("const u16 max global", int(MAX_U16), 65535);
+    fails += ok("mutable u32 global sign-ext", int(g_color) < 0);
+    fails += eq_i("mutable u32 global low byte", int(g_color & 0xFF), 0xEF);
+    fails += eq_i("negative int global", g_neg, -100);
+
+    // --- struct fields ---
+    ColorBox cb = ColorBox{0xFFFFFFFF};
+    fails += eq_i("struct u32 field -> int", int(cb.rgba), -1);
+    BytePair bp = BytePair{u8(200), u8(55)};
+    fails += eq_i("struct u8 field", int(bp.a), 200);
+    Port pt = Port{8080};
+    fails += eq_i("struct u16 field", int(pt.num), 8080);
+    Mixed mx = Mixed{-1, 0xFFFFFFFF};
+    fails += eq_i("struct mixed sign+unsigned", mx.signed_val + int(mx.unsigned_val), -2);
+    Pixel px = Pixel{0xFF0000FF, 10, 20};
+    fails += eq_i("struct u32 high-bit low byte", int(px.color) & 0xFF, 255);
+    Pos ps = Pos{-10, -20};
+    fails += eq_i("struct negative fields", ps.x + ps.y, -30);
+
+    // --- arrays ---
+    u32[] colors = [0xFFFFFFFF, 0xFF0000FF, 0xFF00FF00];
+    fails += eq_i("u32 array elem -> int", int(colors[0]), -1);
+    u8[] bytes = [0, 128, 255];
+    fails += eq_i("u8 array elems", int(bytes[1]) + int(bytes[2]), 383);
+    int[] negs = [-1, -2, -3];
+    fails += eq_i("negative array elems", negs[0] + negs[1] + negs[2], -6);
+    int[] mixedsign = [-5, 0, 5, -10, 10];
+    int msum = 0;
+    for mixedsign: v { msum += v; }
+    fails += eq_i("mixed-sign array sum", msum, 0);
+
+    // --- function params / returns ---
+    u32 white = 0xFFFFFFFF;
+    fails += eq_i("u32 param identity", int(identity_u32(white)), -1);
+    fails += ok("u32 return value sign-ext", int(make_color()) < 0);
+    fails += eq_i("u8 param + return", add_bytes(u8(200), u8(55)), 255);
+    fails += eq_i("negative param", negate(-42), 42);
+    fails += eq_i("u32 passed then compared", check_white(white), 1);
+
+    // --- enums with sized tags / payloads ---
+    Status8 st = Status8::s_ok();
+    fails += ok("enum u8 tag", st.tag == Status8::s_ok);
+    Res8 r = Res8::r_ok(42);
+    int rv;
+    fails += ok("enum u8 payload extract", try_get(r.r_ok, &rv) && rv == 42);
+    Big16 be = Big16::b_c;
+    fails += ok("enum u16 tag", be.tag == Big16::b_c);
+    ColorRes cr = ColorRes::c_color(0xFFAABBCC);
+    u32 cv;
+    fails += ok("enum u32 payload sign-ext", try_get(cr.c_color, &cv) && int(cv) < 0);
+    MaybeI mi = MaybeI::m_some(-42);
+    int miv;
+    fails += ok("enum negative payload", try_get(mi.m_some, &miv) && miv == -42);
+
+    // --- bitwise + shifts ---
+    u32 bx = 0xFFAABBCC; u32 mask = 0x000000FF;
+    fails += eq_i("u32 AND", int(bx & mask), 0xCC);
+    u32 o1 = 0xFF000000; u32 o2 = 0x00FF0000; u32 o3 = 0x0000FF00; u32 o4 = 0x000000FF;
+    fails += eq_i("u32 OR -> all bits set", int(o1 | o2 | o3 | o4), -1);
+    u32 sh = 0xFF;
+    u32 shifted = sh << 24;
+    fails += eq_i("u32 shift left then right", int(shifted >> 24), 0xFF);
+
+    // --- struct u32 survives a call; const loaded after a call ---
+    Pixel sp = Pixel{0xFFAABBCC, 10, 20};
+    fails += eq_i("u32 struct field across call", process(sp), 0xCC);
+    int aftercall = process(sp);   // intervening call
+    fails += eq_i("const u32 after call", int(WHITE) + (aftercall - aftercall), -1);
+
+    // --- rgba construction ---
+    u32 rw = rgba(255, 255, 255, 255);
+    fails += eq_i("rgba white -> int", int(rw), -1);
+    u32 rc = rgba(30, 30, 40, 255);
+    int rr = int(rc & 0xFF);
+    int rg = int((rc >> 8) & 0xFF);
+    int rb = int((rc >> 16) & 0xFF);
+    int ra = int((rc >> 24) & 0xFF);
+    fails += eq_i("rgba component extract", rr + rg + rb + ra, 355);
+
+    // --- global u32 across function boundary ---
+    fails += ok("global u32 read in called fn sign-ext", int(get_color()) < 0);
+    set_val(0xCAFEBABE);
+    fails += ok("global u32 modified then read sign-ext", int(g_val) < 0);
+    fails += eq_i("global u32 modified low byte", int(g_val & 0xFF), 0xBE);
+
+    // --- struct array with u32 field iterated ---
+    Sprite[] sprites = [ Sprite{0xFF0000FF, 10}, Sprite{0xFF00FF00, 20}, Sprite{0xFFFF0000, 30} ];
+    int spsum = 0;
+    for sprites: s { spsum += int(s.color & 0xFF); }
+    fails += eq_i("struct-array u32 low-byte sum", spsum, 255);
+
+    // --- casts + two's-complement + negative through fn ---
+    int cx = 42; u32 cy = u32(cx);
+    fails += eq_i("int -> u32 -> int round-trip", int(cy), 42);
+    u32 tc = 0xFFFFFFFF;
+    fails += ok("u32 max to int is negative", int(tc) < 0);
+    fails += eq_i("negative through abs", absv(-42) + absv(42), 84);
+
+    // --- comparisons (unsigned, must not sign-extend before compare) ---
+    u32 e1 = 0xFFFFFFFF; u32 e2 = 0xFFFFFFFF;
+    fails += ok("u32 equality 0xFFFFFFFF", e1 == e2);
+    u32 g1 = 0x80000000; u32 g2 = 0x7FFFFFFF;
+    fails += ok("u32 unsigned greater-than", g1 > g2);
+
+    // --- C-compat spellings carry the SAME signedness as their fixed-size
+    // twins. A signedness test that enumerates names would answer false to both
+    // isSignedType and isUnsignedType for these and give an UNSIGNED compare:
+    // `long a = -1; a < 1` would be false.
+    long l1 = -1;
+    fails += ok("long -1 < 1", l1 < 1);
+    fails += ok("long -1 < 0", l1 < 0);
+    fails += eq_i("long sign-extends on load", int(l1 + 10), 9);
+
+    longlong ll1 = -1;
+    fails += ok("longlong -1 < 1", ll1 < 1);
+    fails += eq_i("longlong sign-extends on load", int(ll1 + 10), 9);
+
+    short sh1 = -1;
+    fails += ok("short -1 < 1", sh1 < 1);
+    fails += eq_i("short sign-extends on load", int(sh1 + 10), 9);
+
+    // The unsigned twins must stay unsigned -- a high-bit value compares
+    // greater, not negative.
+    ulonglong ull = 18446744073709551615;
+    fails += ok("ulonglong max > 1", ull > 1);
+    uint ui = 4294967295;
+    fails += ok("uint max > 1", ui > 1);
+    ushort ush = 65535;
+    fails += ok("ushort max > 1", ush > 1);
+    uchar uch = 255;
+    fails += ok("uchar max > 1", uch > 1);
+
+    // --- const is a WRAPPER type: registerConst interns the name
+    // "const int", which matched no entry in a name-based list. The registry
+    // trait helpers unwrap const; a name test cannot.
+    const int cneg = -1;
+    fails += ok("const int -1 < 1", cneg < 1);
+    const long clneg = -1;
+    fails += ok("const long -1 < 1", clneg < 1);
+
+    // --- a narrowing cast must not DESTROY its operand -------------------
+    // genCast emitted the narrowing MOVX_RR with `rd == rs1`, truncating the
+    // source register in place and handing it back as the result. Widening is
+    // in-place safely (same number); narrowing is not. Wrong at every -O level
+    // and on both engines, so only a test of this shape catches it.
+    int nc_t = -1234567;
+    int nc_u = u8(nc_t);
+    fails += eq_i("u8() leaves its operand alone", nc_t, -1234567);
+    fails += eq_i("u8() low byte", nc_u, 121);
+    fails += eq_i("operand still usable after u8()", nc_t + nc_u, -1234446);
+
+    int nc_w = -1234567;
+    int nc_w16 = u16(nc_w);
+    fails += eq_i("u16() leaves its operand alone", nc_w, -1234567);
+    fails += eq_i("u16() low half", nc_w16, 10617);
+
+    int nc_s = -1234567;
+    int nc_s8 = i8(nc_s);
+    fails += eq_i("i8() leaves its operand alone", nc_s, -1234567);
+    fails += eq_i("i8() low byte", nc_s8, 121);
+
+    // Same-size cross-signedness rewrites the canonical 64-bit form, so it
+    // takes the same path and must equally leave the source intact.
+    int nc_m = -1;
+    u32 nc_mu = u32(nc_m);
+    fails += eq_i("u32(int) leaves its operand alone", nc_m, -1);
+    fails += ok("u32(-1) is 0xFFFFFFFF", nc_mu == u32(4294967295));
+
+    // --- a narrowing cast inside a loop must survive constant folding -----
+    // Ssa::LoopExitValues MATERIALIZES a SCEV as a MOV_RI, so a getExt that
+    // returns a Constant UNEXTENDED would close this loop to the sum of `v`
+    // rather than of its low bytes. Only meaningful on the sweep's -O2 leg.
+    int nc_acc = 0;
+    int nc_v = -1234567;
+    for 0..4 : k {
+        nc_acc += u8(nc_v);
+        nc_v += 1;
+    }
+    fails += eq_i("u8() in a const-trip loop is not folded away", nc_acc, 490);
+
+    // The same shape signed, and with a RUNTIME trip count so the closed form
+    // is not the only path exercised.
+    int nc_acc2 = 0;
+    int nc_v2 = -1234567;
+    int nc_trips = negate(-4);
+    for 0..nc_trips : k2 {
+        nc_acc2 += i8(nc_v2);
+        nc_v2 += 1;
+    }
+    fails += eq_i("i8() in a runtime-trip loop", nc_acc2, 490);
+
+    // A THREE-ADDRESS BYTE ADD, i.e. one whose destination is a third register.
+    // emit_prepare folds `rd = rs1 + rs2` into `lea rd, [rs1 + rs2]` when all three
+    // are distinct, and x86-64 HAS NO `lea r8` -- the enc table holds an EMPTY row
+    // for LEA_R size=1, so a byte fold would emit zero bytes and the add would
+    // vanish with no diagnostic (at -O0 under the JIT, compiling from SOURCE).
+    //
+    // `u8('1') + u8(i)` is the exact shape: two distinct byte sources and a third
+    // destination, inside a loop. Pushing into an array keeps every value observable
+    // instead of folding into one accumulator, which is what makes a lost add show.
+    u8[] tri;
+    for 0..9 : ti { push(tri, u8('1') + u8(ti)); }
+    u32 tri_sum = 0;
+    for 0..len(tri) : ti { tri_sum += u32(tri[ti]); }
+    fails += eq_u64("a 3-address byte add survives the LEA fold",
+                    u64(tri_sum), u64(477));
+    // The bytes must be DISTINCT and ascending, not merely sum correctly: the failure
+    // mode was every slot holding one identical value, which a sum alone can miss.
+    fails += eq_i("its bytes are distinct, not one value repeated",
+                  int(tri[8]) - int(tri[0]), 8);
+
+    // 2 bytes takes the SAME fold and is sound there (LEA r16 exists), so this pins
+    // the gate to size 1 rather than disabling the fold wholesale.
+    u16[] tri16;
+    for 0..9 : ti { push(tri16, u16(49) + u16(ti)); }
+    u32 s16 = 0;
+    for 0..len(tri16) : ti { s16 += u32(tri16[ti]); }
+    fails += eq_u64("the same shape at 2 bytes", u64(s16), u64(477));
+
+    return fails;
+}

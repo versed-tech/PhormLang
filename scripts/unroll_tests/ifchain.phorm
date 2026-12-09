@@ -1,0 +1,6 @@
+import string;
+function main() -> int {
+    int s=0;
+    for 0..20 : i { if (i<5) { s=s+1; } else if (i<10) { s=s+2; } else if (i<15) { s=s+3; } else { s=s+4; } }
+    print(`r={s}`); return 0;
+}

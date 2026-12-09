@@ -1,0 +1,123 @@
+// svd_numtest.phorm -- the general SVD by divide and conquer
+// against properties that need no outside library. The LAPACK comparison is
+// bench/blas/eigen_check.phorm.
+//
+//   * ?gesdd, JOBZ All, Some and Overwrite, every ported path (QR first past MNTHR = 11/6 min(m, n), A itself
+//     short of it, and the LQ mirrors for a wide A), both layouts, f64 and f32: U's columns and
+//     VT's rows orthonormal -- All's extra ones included, which no LAPACK comparison pins down --
+//     U S VT = A, s nonnegative and decreasing;
+//   * JOBZ None's values agreeing with the vectors run's;
+//   * the argument positions LAPACKE names.
+//
+// COMPILED ONLY: the reconstruction is a dense triple loop at sizes to 130.
+// selftest-configs: jit-O0 jit-O2
+import std;
+import rng;
+import blas;
+import svd;
+import blas_testkit;   // absd, position_of, mat_ix, RandMat, orth_err, fro_norm
+import testkit;
+
+function gesdd_v(Layout l, SvdJobz jobz, i64 m, i64 n, double* a, i64 lda, double* s, double* u, i64 ldu, double* vt,
+                 i64 ldvt) -> BlasResult {
+    return dgesdd(l, jobz, m, n, a, lda, s, u, ldu, vt, ldvt, null, 0, null);
+}
+function gesdd_v(Layout l, SvdJobz jobz, i64 m, i64 n, float* a, i64 lda, float* s, float* u, i64 ldu, float* vt,
+                 i64 ldvt) -> BlasResult {
+    return sgesdd(l, jobz, m, n, a, lda, s, u, ldu, vt, ldvt, null, 0, null);
+}
+
+// |U[:, :k] S VT[:k, :] - A0| over m x n, all in `layout`.
+function<T> recon_err(Layout layout, i64 m, i64 n, i64 k, const T* u, i64 ldu, const T* s, const T* vt, i64 ldvt,
+                      const double* a0, i64 lda) -> double {
+    double err = 0.0;
+    for 0..m : i {
+        for 0..n : j {
+            double acc = 0.0;
+            for 0..k : p { acc += double(u[mat_ix(layout, ldu, i, p)]) * double(s[p]) * double(vt[mat_ix(layout, ldvt, p, j)]); }
+            err = maxv(err, absd(acc - a0[mat_ix(layout, lda, i, j)]));
+        }
+    }
+    return err;
+}
+
+// One ?gesdd case: JOBZ All, Some or Overwrite on a random m x n A, then None on the same A.
+// Overwrite's set over A (U for m >= n, else VT) is checked where it lands, in A's storage.
+function<T> gesdd_case(Layout layout, SvdJobz jobz, i64 m, i64 n, Rng* g, T z) -> int {
+    int fails = 0;
+    const bool row = layout == Layout::RowMajor;
+    const bool all = jobz == SvdJobz::All;
+    const bool over = jobz == SvdJobz::Overwrite;
+    const string tag = all ? "A" : (over ? "O" : "S");
+    const string what = `{m}x{n} {tag} {row ? "row" : "col"} {sizeof<T>() == 8 ? "f64" : "f32"}`;
+    const i64 k = minv(m, n);
+    const i64 ucols = all ? m : k;
+    const i64 vtrows = all ? n : k;
+    RandMat<T> am = RandMat(layout, m, n, 1, g, z);
+    RandMat<T> an = RandMat(layout, m, n, 1, g, z);
+    for 0..am.ld * (row ? m : n) : i { an.x[i] = am.x[i]; }
+    RandMat<T> um = RandMat(layout, m, ucols, 1, g, z);
+    RandMat<T> vm = RandMat(layout, vtrows, n, 1, g, z);
+    T[] s;
+    T[] sn;
+    for 0..maxv(k, i64(1)) : i {
+        push(s, T(0));
+        push(sn, T(0));
+    }
+    const BlasResult res = gesdd_v(layout, jobz, m, n, am.x, am.ld, &s[0], um.x, um.ld, vm.x, vm.ld);
+    fails += ok(`gesdd {what}: reports ok`, res.tag == BlasResult::ok);
+    T* uo = over && m >= n ? am.x : um.x;
+    const i64 lduo = over && m >= n ? am.ld : um.ld;
+    T* vo = over && m < n ? am.x : vm.x;
+    const i64 ldvo = over && m < n ? am.ld : vm.ld;
+    const double eps = double(eps_of(z));
+    const double anorm = fro_norm(layout, m, n, am.x0, am.ld);
+    bool sorted = true;
+    for 0..k : i {
+        sorted = sorted && s[i] >= T(0);
+        if (i > 0) { sorted = sorted && s[i - 1] >= s[i]; }
+    }
+    fails += ok(`gesdd {what}: s nonnegative and decreasing`, sorted);
+    const double bound = 32.0 * double(m + n + 2) * eps;
+    const double ou = orth_err(layout, false, uo, lduo, ucols, m);
+    const double ov = orth_err(layout, true, vo, ldvo, vtrows, n);
+    fails += ok(`gesdd {what}: U ({ou}) and VT ({ov}) orthonormal`, ou <= bound && ov <= bound);
+    const double err = recon_err(layout, m, n, k, uo, lduo, &s[0], vo, ldvo, am.x0, am.ld);
+    fails += ok(`gesdd {what}: U S VT = A ({err} against |A| {anorm})`, err <= bound * maxv(anorm, 1.0));
+    // the values alone
+    const BlasResult rn = gesdd_v(layout, SvdJobz::None, m, n, an.x, an.ld, &sn[0], um.x, 1, vm.x, 1);
+    double ds = 0.0;
+    for 0..k : i { ds = maxv(ds, absd(double(sn[i]) - double(s[i]))); }
+    fails += ok(`gesdd {what}: the values alone agree ({ds})`, rn.tag == BlasResult::ok && ds <= bound * maxv(anorm, 1.0));
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    Rng g = 2044;
+    // m x n: QR first (40 x 20, 200 x 100), A itself (30 x 25, 100 x 60), the LQ mirrors
+    i64[] ms = [1, 1, 4, 3, 17, 40, 30, 25, 20, 100, 60, 200, 100, 130, 64];
+    i64[] ns = [1, 4, 1, 5, 17, 20, 25, 30, 40, 60, 100, 100, 200, 64, 130];
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        for 0..len(ms) : c {
+            for [SvdJobz::Some, SvdJobz::All, SvdJobz::Overwrite] : jobz {
+                fails += gesdd_case(layout, jobz, ms[c], ns[c], &g, 0.0);
+                fails += gesdd_case(layout, jobz, ms[c], ns[c], &g, float(0));
+            }
+        }
+    }
+    double<16> m16;
+    fails += ok("gesdd m < 0 is argument 3", position_of(dgesdd(Layout::ColMajor, SvdJobz::All, -1, 2, &m16[0], 1, &m16[0], &m16[0], 1, &m16[0], 2, null, 0, null)) == 3);
+    fails += ok("gesdd lda < m is argument 6", position_of(dgesdd(Layout::ColMajor, SvdJobz::All, 3, 2, &m16[0], 2, &m16[0], &m16[0], 3, &m16[0], 2, null, 0, null)) == 6);
+    fails += ok("gesdd ldu < m is argument 9", position_of(dgesdd(Layout::ColMajor, SvdJobz::Some, 3, 2, &m16[0], 3, &m16[0], &m16[0], 2, &m16[0], 2, null, 0, null)) == 9);
+    fails += ok("gesdd ldvt < n (row) is argument 11", position_of(dgesdd(Layout::RowMajor, SvdJobz::All, 2, 3, &m16[0], 3, &m16[0], &m16[0], 2, &m16[0], 2, null, 0, null)) == 11);
+    fails += ok("gesdd O, m >= n: ldvt < n is argument 11", position_of(dgesdd(Layout::ColMajor, SvdJobz::Overwrite, 3, 2, &m16[0], 3, &m16[0], &m16[0], 1, &m16[0], 1, null, 0, null)) == 11);
+    fails += ok("gesdd O, m < n: ldu < m is argument 9", position_of(dgesdd(Layout::ColMajor, SvdJobz::Overwrite, 2, 3, &m16[0], 2, &m16[0], &m16[0], 1, &m16[0], 1, null, 0, null)) == 9);
+    fails += ok("gesdd O, m >= n: U is A's, so ldu 1 is valid", dgesdd(Layout::ColMajor, SvdJobz::Overwrite, 3, 2, &m16[0], 3, &m16[6], &m16[8], 1, &m16[10], 2, null, 0, null).tag == BlasResult::ok);
+    fails += ok("gesdd lwork short is argument 13", position_of(dgesdd(Layout::ColMajor, SvdJobz::None, 3, 2, &m16[0], 3, &m16[0], &m16[0], 1, &m16[0], 1, &m16[0], 2, null)) == 13);
+    m16[0] = 0.0 / 0.0;
+    fails += ok("gesdd a NaN in A is argument 5", position_of(dgesdd(Layout::ColMajor, SvdJobz::None, 1, 1, &m16[0], 1, &m16[1], &m16[2], 1, &m16[3], 1, null, 0, null)) == 5);
+    if (fails == 0) { print("[OK] svd"); }
+    return fails;
+}

@@ -1,0 +1,31 @@
+// The other half of the pair. See inline_mangle_a.
+//
+// THE DEFECT THIS PINS: a mangled name is built from the function name and its
+// parameters' UNQUALIFIED type names, so `inline_mangle_a.poke(State*, u8)` and
+// `inline_mangle_b.poke(State*, u8)` mangle IDENTICALLY -- two different
+// functions with one name. An inline-expansion recursion guard that compared
+// those names would see expanding B's `poke` and reaching A's as a function
+// calling itself (`IRGen: Recursive #inline function: poke`), refusing to
+// compile a program that has no recursion in it. The guard compares the
+// CallableInfo, which is one per function.
+//
+// It needs BOTH halves inlined to surface; a forwarding wrapper usually wraps a
+// body too big to expand.
+import inline_mangle_a;
+
+// `.State` is this module's own, spelled the way the widget kit spells it: with
+// A's `State` imported, the bare name is ambiguous and the compiler says so.
+// That ambiguity is a SEPARATE, working mechanism -- names collide for the type
+// checker and are reported; the defect would be that they also collide for
+// IRGen's inline guard, silently and with a wrong diagnosis.
+export struct State {
+    inline_mangle_a.State inner;
+};
+
+export function State() -> .State {
+    .State result;
+    return result;
+}
+
+// Same name, same shape, same parameter type NAMES as A's -- forwarding to it.
+export function poke(.State* s, u8 x) -> void { inline_mangle_a.poke(&s.inner, x); }

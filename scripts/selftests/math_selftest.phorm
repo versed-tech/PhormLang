@@ -1,0 +1,725 @@
+// Self-test: math module. exp and log (ours) against correctly rounded references
+// (math_ref.phorm, tools/gen_math_ref.py, mpmath at 200 bits) as the largest distance in
+// units in the last place, their buffer forms -- which the vectorizer widens at -O2 --
+// giving the element forms' bits, and their special cases; the C library's functions and
+// the IEEE-exact operations known-answer.
+import math;
+import math_array;
+import math_ref;
+import memory;
+import string;
+import testkit;
+import ulp_rows;   // ulps, check
+
+// A type of this file's own with its own `log` and `exp`, a double converting to it: an
+// overload, not a replacement. Were math's CRT functions exported as function-pointer
+// VARIABLES, any function of the name would hide them -- `log(2.0)` here would call
+// log(Num).
+struct Num { double v; }
+function Num(double x) -> Num { Num n; n.v = x; return n; }
+function log(Num a) -> Num { return -1.0; }
+function exp(Num a) -> Num { return -2.0; }
+
+
+#noinline function<T> exp1(T x) -> T { return exp(x); }
+#noinline function<T> log1(T x) -> T { return log(x); }
+#noinline function expn(i64 n, const double* x, double* y) -> void { exp(n, x, y); }
+#noinline function expn(i64 n, const float* x, float* y) -> void { exp(n, x, y); }
+#noinline function logn(i64 n, const double* x, double* y) -> void { log(n, x, y); }
+#noinline function logn(i64 n, const float* x, float* y) -> void { log(n, x, y); }
+
+
+// check over two-argument rows of (first input bits, second input bits, result bits); the
+// buffer form takes the two input buffers.
+function<T, U> check2(const U* ref, i64 rows, const char* name, i64 bound, function_ptr(T, T) -> T elem,
+                      function_ptr(i64, const T*, const T*, T*) -> void bulk) -> int {
+    T* a = alloc(rows * i64(sizeof<T>()));
+    T* b = alloc(rows * i64(sizeof<T>()));
+    T* y = alloc(rows * i64(sizeof<T>()));
+    for 0..rows : i {
+        a[i] = bit_cast<T>(ref[3 * i]);
+        b[i] = bit_cast<T>(ref[3 * i + 1]);
+    }
+    bulk(rows, a, b, y);
+    i64 worst = 0;
+    i64 at = 0;
+    i64 split = 0;
+    i64 off = 0;
+    for 0..rows : i {
+        const T s = elem(a[i], b[i]);
+        if (bit_cast<U>(s) != bit_cast<U>(y[i])) { split += 1; }
+        const i64 u = ulps<T, U>(s, ref[3 * i + 2]);
+        if (u != 0) { off += 1; }
+        if (u > worst) { worst = u; at = i; }
+    }
+    print(`  {name}: {off} of {rows} not correctly rounded, max {worst} ulp at ({a[at]}, {b[at]})`);
+    free(a);
+    free(b);
+    free(y);
+    int f = 0;
+    f += eq_i(`{name}: the buffer form gives the element form's bits`, int(split), 0);
+    f += ok(`{name}: within {bound} ulp of correctly rounded`, worst <= bound);
+    return f;
+}
+
+const double S_INF = 1.0 / 0.0;
+const double S_NAN = S_INF - S_INF;
+
+// f at each (input, result) pair of `rows`, bit for bit (so a zero's sign counts); a NaN
+// result is any NaN. The rows are doubles, each input and result rounded to T: a float form
+// checks against the same rows as the double one.
+function<T, B> special(const char* name, function_ptr(T) -> T f, const double* rows, i64 n) -> int {
+    int fails = 0;
+    for 0..n : i {
+        const T x = T(rows[2 * i]);
+        const T want = T(rows[2 * i + 1]);
+        const T got = f(x);
+        const bool good = want != want ? got != got : bit_cast<B>(got) == bit_cast<B>(want);
+        fails += ok(`{name}({x}) = {want}`, good);
+    }
+    return fails;
+}
+function special1(const char* name, function_ptr(double) -> double f, const double* rows, i64 n) -> int {
+    return special<double, u64>(name, f, rows, n);
+}
+
+// One form of an f32 function: its element and buffer entries.
+struct F32Form {
+    function_ptr(float) -> float one;
+    function_ptr(i64, const float*, float*) -> void bulk;
+}
+function F32Form(function_ptr(float) -> float one, function_ptr(i64, const float*, float*) -> void bulk) -> F32Form {
+    F32Form f;
+    f.one = one;
+    f.bulk = bulk;
+    return f;
+}
+
+// An f32 function's four forms against its reference rows and its special values: the MATH_F32
+// dispatcher within F32_BOUND, fast and accurate within 1 ulp, exact correctly rounded.
+function f32_tiers(const char* fn, const u32* ref, i64 rows, const double* specials, i64 nspec, F32Form d, F32Form fast,
+                   F32Form acc, F32Form exact) -> int {
+    const string nd = `{fn} f32`;
+    const string nf = `{fn}_fast f32`;
+    const string na = `{fn}_acc f32`;
+    const string ne = `{fn}_exact f32`;
+    int fails = 0;
+    fails += check<float, u32>(ref, rows, data(nd), F32_BOUND, d.one, d.bulk);
+    fails += check<float, u32>(ref, rows, data(nf), 1, fast.one, fast.bulk);
+    fails += check<float, u32>(ref, rows, data(na), 1, acc.one, acc.bulk);
+    fails += check<float, u32>(ref, rows, data(ne), 0, exact.one, exact.bulk);
+    fails += special<float, u32>(data(nd), d.one, specials, nspec);
+    fails += special<float, u32>(data(nf), fast.one, specials, nspec);
+    fails += special<float, u32>(data(na), acc.one, specials, nspec);
+    fails += special<float, u32>(data(ne), exact.one, specials, nspec);
+    return fails;
+}
+
+// f32_tiers for a function of two floats.
+struct F32Form2 {
+    function_ptr(float, float) -> float one;
+    function_ptr(i64, const float*, const float*, float*) -> void bulk;
+}
+function F32Form2(function_ptr(float, float) -> float one,
+                  function_ptr(i64, const float*, const float*, float*) -> void bulk) -> F32Form2 {
+    F32Form2 f;
+    f.one = one;
+    f.bulk = bulk;
+    return f;
+}
+function f32_tiers2(const char* fn, const u32* ref, i64 rows, const double* specials, i64 nspec, F32Form2 d,
+                    F32Form2 fast, F32Form2 acc, F32Form2 exact) -> int {
+    const string nd = `{fn} f32`;
+    const string nf = `{fn}_fast f32`;
+    const string na = `{fn}_acc f32`;
+    const string ne = `{fn}_exact f32`;
+    int fails = 0;
+    fails += check2<float, u32>(ref, rows, data(nd), F32_BOUND, d.one, d.bulk);
+    fails += check2<float, u32>(ref, rows, data(nf), 1, fast.one, fast.bulk);
+    fails += check2<float, u32>(ref, rows, data(na), 1, acc.one, acc.bulk);
+    fails += check2<float, u32>(ref, rows, data(ne), 0, exact.one, exact.bulk);
+    fails += special_pair<float, u32>(data(nd), d.one, specials, nspec);
+    fails += special_pair<float, u32>(data(nf), fast.one, specials, nspec);
+    fails += special_pair<float, u32>(data(na), acc.one, specials, nspec);
+    fails += special_pair<float, u32>(data(ne), exact.one, specials, nspec);
+    return fails;
+}
+
+#noinline function fmod_1(double x, double y) -> double { return fmod(x, y); }
+#noinline function fmod_n(i64 n, const double* x, const double* y, double* r) -> void { fmod(n, x, y, r); }
+#noinline function fmodf_1(float x, float y) -> float { return fmod(x, y); }
+#noinline function atan2f_1(float y, float x) -> float { return atan2(y, x); }
+#noinline function atan2f_n(i64 n, const float* y, const float* x, float* r) -> void { atan2(n, y, x, r); }
+#noinline function atan2_fast_1(float y, float x) -> float { return atan2_fast(y, x); }
+#noinline function atan2_fast_n(i64 n, const float* y, const float* x, float* r) -> void { atan2_fast(n, y, x, r); }
+#noinline function atan2_acc_1(float y, float x) -> float { return atan2_acc(y, x); }
+#noinline function atan2_acc_n(i64 n, const float* y, const float* x, float* r) -> void { atan2_acc(n, y, x, r); }
+#noinline function atan2_exact_1(float y, float x) -> float { return atan2_exact(y, x); }
+#noinline function atan2_exact_n(i64 n, const float* y, const float* x, float* r) -> void { atan2_exact(n, y, x, r); }
+#noinline function fmodf_n(i64 n, const float* x, const float* y, float* r) -> void { fmod(n, x, y, r); }
+#noinline function fmod_inf(double x) -> double { return fmod(x, S_INF); }
+#noinline function fmod_zero(double x) -> double { return fmod(x, 0.0); }
+#noinline function fmod_nan(double x) -> double { return fmod(x, S_NAN); }
+#noinline function fmod_of_inf(double y) -> double { return fmod(S_INF, y); }
+#noinline function fmod_neg_zero(double y) -> double { return fmod(-0.0, y); }
+// fmod(x, inf) is x, fmod(x, 0) / fmod(x, NaN) / fmod(inf, y) a NaN, fmod(-0, y) -0.
+const double<10> FMOD_INF_SPECIAL = [2.5, 2.5, -7.0, -7.0, 0.0, 0.0, -0.0, -0.0, 1e300, 1e300];
+const double<6> FMOD_NAN_SPECIAL = [2.5, S_NAN, -0.0, S_NAN, S_INF, S_NAN];
+const double<4> FMOD_NEG_ZERO_SPECIAL = [3.0, -0.0, S_INF, -0.0];
+
+#noinline function sin_1(double x) -> double { return sin(x); }
+#noinline function sin_n(i64 n, const double* x, double* y) -> void { sin(n, x, y); }
+#noinline function cos_1(double x) -> double { return cos(x); }
+#noinline function cos_n(i64 n, const double* x, double* y) -> void { cos(n, x, y); }
+#noinline function sinf_1(float x) -> float { return sin(x); }
+#noinline function sinf_n(i64 n, const float* x, float* y) -> void { sin(n, x, y); }
+#noinline function cosf_1(float x) -> float { return cos(x); }
+#noinline function cosf_n(i64 n, const float* x, float* y) -> void { cos(n, x, y); }
+// sin / cos f32's three MATH_F32 forms, each by name.
+#noinline function sin_fast_1(float x) -> float { return sin_fast(x); }
+#noinline function sin_fast_n(i64 n, const float* x, float* y) -> void { sin_fast(n, x, y); }
+#noinline function cos_fast_1(float x) -> float { return cos_fast(x); }
+#noinline function cos_fast_n(i64 n, const float* x, float* y) -> void { cos_fast(n, x, y); }
+#noinline function sin_acc_1(float x) -> float { return sin_acc(x); }
+#noinline function sin_acc_n(i64 n, const float* x, float* y) -> void { sin_acc(n, x, y); }
+#noinline function cos_acc_1(float x) -> float { return cos_acc(x); }
+#noinline function cos_acc_n(i64 n, const float* x, float* y) -> void { cos_acc(n, x, y); }
+#noinline function sin_exact_1(float x) -> float { return sin_exact(x); }
+#noinline function sin_exact_n(i64 n, const float* x, float* y) -> void { sin_exact(n, x, y); }
+#noinline function cos_exact_1(float x) -> float { return cos_exact(x); }
+#noinline function cos_exact_n(i64 n, const float* x, float* y) -> void { cos_exact(n, x, y); }
+#noinline function tan_fast_1(float x) -> float { return tan_fast(x); }
+#noinline function tan_fast_n(i64 n, const float* x, float* y) -> void { tan_fast(n, x, y); }
+#noinline function tan_acc_1(float x) -> float { return tan_acc(x); }
+#noinline function tan_acc_n(i64 n, const float* x, float* y) -> void { tan_acc(n, x, y); }
+#noinline function tan_exact_1(float x) -> float { return tan_exact(x); }
+#noinline function tan_exact_n(i64 n, const float* x, float* y) -> void { tan_exact(n, x, y); }
+#noinline function atan_fast_1(float x) -> float { return atan_fast(x); }
+#noinline function atan_fast_n(i64 n, const float* x, float* y) -> void { atan_fast(n, x, y); }
+#noinline function atan_acc_1(float x) -> float { return atan_acc(x); }
+#noinline function atan_acc_n(i64 n, const float* x, float* y) -> void { atan_acc(n, x, y); }
+#noinline function atan_exact_1(float x) -> float { return atan_exact(x); }
+#noinline function atan_exact_n(i64 n, const float* x, float* y) -> void { atan_exact(n, x, y); }
+#noinline function asin_fast_1(float x) -> float { return asin_fast(x); }
+#noinline function asin_fast_n(i64 n, const float* x, float* y) -> void { asin_fast(n, x, y); }
+#noinline function asin_acc_1(float x) -> float { return asin_acc(x); }
+#noinline function asin_acc_n(i64 n, const float* x, float* y) -> void { asin_acc(n, x, y); }
+#noinline function asin_exact_1(float x) -> float { return asin_exact(x); }
+#noinline function asin_exact_n(i64 n, const float* x, float* y) -> void { asin_exact(n, x, y); }
+#noinline function acos_fast_1(float x) -> float { return acos_fast(x); }
+#noinline function acos_fast_n(i64 n, const float* x, float* y) -> void { acos_fast(n, x, y); }
+#noinline function acos_acc_1(float x) -> float { return acos_acc(x); }
+#noinline function acos_acc_n(i64 n, const float* x, float* y) -> void { acos_acc(n, x, y); }
+#noinline function acos_exact_1(float x) -> float { return acos_exact(x); }
+#noinline function acos_exact_n(i64 n, const float* x, float* y) -> void { acos_exact(n, x, y); }
+#noinline function tanf_1(float x) -> float { return tan(x); }
+#noinline function tanf_n(i64 n, const float* x, float* y) -> void { tan(n, x, y); }
+const double<12> SIN_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, S_NAN, -S_INF, S_NAN, S_NAN, S_NAN, 5e-324, 5e-324];
+const double<10> COS_SPECIAL = [0.0, 1.0, -0.0, 1.0, S_INF, S_NAN, -S_INF, S_NAN, S_NAN, S_NAN];
+#noinline function atan_1(double x) -> double { return atan(x); }
+#noinline function atan_n(i64 n, const double* x, double* y) -> void { atan(n, x, y); }
+#noinline function asin_1(double x) -> double { return asin(x); }
+#noinline function asin_n(i64 n, const double* x, double* y) -> void { asin(n, x, y); }
+#noinline function acos_1(double x) -> double { return acos(x); }
+#noinline function acos_n(i64 n, const double* x, double* y) -> void { acos(n, x, y); }
+#noinline function atanf_1(float x) -> float { return atan(x); }
+#noinline function atanf_n(i64 n, const float* x, float* y) -> void { atan(n, x, y); }
+#noinline function asinf_1(float x) -> float { return asin(x); }
+#noinline function asinf_n(i64 n, const float* x, float* y) -> void { asin(n, x, y); }
+#noinline function acosf_1(float x) -> float { return acos(x); }
+#noinline function acosf_n(i64 n, const float* x, float* y) -> void { acos(n, x, y); }
+#noinline function atan2_1(double y, double x) -> double { return atan2(y, x); }
+#noinline function atan2_n(i64 n, const double* y, const double* x, double* r) -> void { atan2(n, y, x, r); }
+const double S_PIO2 = 1.5707963267948966;
+const double S_PI = 3.141592653589793;
+const double<12> ATAN_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, S_PIO2, -S_INF, -S_PIO2, S_NAN, S_NAN, 1.0, 0.7853981633974483];
+const double<16> ASIN_SPECIAL = [0.0, 0.0, -0.0, -0.0, 1.0, S_PIO2, -1.0, -S_PIO2, 1.5, S_NAN, -1.5, S_NAN, S_INF, S_NAN, S_NAN, S_NAN];
+const double<12> ACOS_SPECIAL = [1.0, 0.0, -1.0, S_PI, 0.0, S_PIO2, 1.5, S_NAN, S_INF, S_NAN, S_NAN, S_NAN];
+// atan2 at C's special values: (y, x, result) rows.
+const double<60> ATAN2_SPECIAL = [
+    0.0, 1.0, 0.0,      -0.0, 1.0, -0.0,      0.0, 0.0, 0.0,      -0.0, 0.0, -0.0,
+    0.0, -1.0, S_PI,    -0.0, -1.0, -S_PI,    0.0, -0.0, S_PI,    -0.0, -0.0, -S_PI,
+    1.0, 0.0, S_PIO2,   -1.0, -0.0, -S_PIO2,  S_INF, 1.0, S_PIO2, -S_INF, -1.0, -S_PIO2,
+    S_INF, S_INF, 0.7853981633974483,         S_INF, -S_INF, 2.356194490192345,
+    -S_INF, S_INF, -0.7853981633974483,       1.0, S_INF, 0.0,    -1.0, S_INF, -0.0,
+    1.0, -S_INF, S_PI,  -1.0, -S_INF, -S_PI,  S_NAN, 1.0, S_NAN
+];
+// special's two-argument form: (input, input, result) rows.
+function<T, B> special_pair(const char* name, function_ptr(T, T) -> T f, const double* rows, i64 n) -> int {
+    int fails = 0;
+    for 0..n : i {
+        const T a = T(rows[3 * i]);
+        const T b = T(rows[3 * i + 1]);
+        const T want = T(rows[3 * i + 2]);
+        const T got = f(a, b);
+        const bool good = want != want ? got != got : bit_cast<B>(got) == bit_cast<B>(want);
+        fails += ok(`{name}({a}, {b}) = {want}`, good);
+    }
+    return fails;
+}
+function special2(const char* name, function_ptr(double, double) -> double f, const double* rows, i64 n) -> int {
+    return special_pair<double, u64>(name, f, rows, n);
+}
+
+#noinline function expm1_1(double x) -> double { return expm1(x); }
+#noinline function expm1_n(i64 n, const double* x, double* y) -> void { expm1(n, x, y); }
+#noinline function expm1f_1(float x) -> float { return expm1(x); }
+#noinline function expm1f_n(i64 n, const float* x, float* y) -> void { expm1(n, x, y); }
+#noinline function expm1_fast_1(float x) -> float { return expm1_fast(x); }
+#noinline function expm1_fast_n(i64 n, const float* x, float* y) -> void { expm1_fast(n, x, y); }
+#noinline function expm1_acc_1(float x) -> float { return expm1_acc(x); }
+#noinline function expm1_acc_n(i64 n, const float* x, float* y) -> void { expm1_acc(n, x, y); }
+#noinline function expm1_exact_1(float x) -> float { return expm1_exact(x); }
+#noinline function expm1_exact_n(i64 n, const float* x, float* y) -> void { expm1_exact(n, x, y); }
+#noinline function sinh_1(double x) -> double { return sinh(x); }
+#noinline function sinh_n(i64 n, const double* x, double* y) -> void { sinh(n, x, y); }
+#noinline function cosh_1(double x) -> double { return cosh(x); }
+#noinline function cosh_n(i64 n, const double* x, double* y) -> void { cosh(n, x, y); }
+#noinline function tanh_1(double x) -> double { return tanh(x); }
+#noinline function tanh_n(i64 n, const double* x, double* y) -> void { tanh(n, x, y); }
+#noinline function sinhf_1(float x) -> float { return sinh(x); }
+#noinline function sinhf_n(i64 n, const float* x, float* y) -> void { sinh(n, x, y); }
+#noinline function sinh_fast_1(float x) -> float { return sinh_fast(x); }
+#noinline function sinh_fast_n(i64 n, const float* x, float* y) -> void { sinh_fast(n, x, y); }
+#noinline function sinh_acc_1(float x) -> float { return sinh_acc(x); }
+#noinline function sinh_acc_n(i64 n, const float* x, float* y) -> void { sinh_acc(n, x, y); }
+#noinline function sinh_exact_1(float x) -> float { return sinh_exact(x); }
+#noinline function sinh_exact_n(i64 n, const float* x, float* y) -> void { sinh_exact(n, x, y); }
+#noinline function coshf_1(float x) -> float { return cosh(x); }
+#noinline function coshf_n(i64 n, const float* x, float* y) -> void { cosh(n, x, y); }
+#noinline function cosh_fast_1(float x) -> float { return cosh_fast(x); }
+#noinline function cosh_fast_n(i64 n, const float* x, float* y) -> void { cosh_fast(n, x, y); }
+#noinline function cosh_acc_1(float x) -> float { return cosh_acc(x); }
+#noinline function cosh_acc_n(i64 n, const float* x, float* y) -> void { cosh_acc(n, x, y); }
+#noinline function cosh_exact_1(float x) -> float { return cosh_exact(x); }
+#noinline function cosh_exact_n(i64 n, const float* x, float* y) -> void { cosh_exact(n, x, y); }
+#noinline function tanhf_1(float x) -> float { return tanh(x); }
+#noinline function tanhf_n(i64 n, const float* x, float* y) -> void { tanh(n, x, y); }
+#noinline function tanh_fast_1(float x) -> float { return tanh_fast(x); }
+#noinline function tanh_fast_n(i64 n, const float* x, float* y) -> void { tanh_fast(n, x, y); }
+#noinline function tanh_acc_1(float x) -> float { return tanh_acc(x); }
+#noinline function tanh_acc_n(i64 n, const float* x, float* y) -> void { tanh_acc(n, x, y); }
+#noinline function tanh_exact_1(float x) -> float { return tanh_exact(x); }
+#noinline function tanh_exact_n(i64 n, const float* x, float* y) -> void { tanh_exact(n, x, y); }
+#noinline function log1p_1(double x) -> double { return log1p(x); }
+#noinline function log1p_n(i64 n, const double* x, double* y) -> void { log1p(n, x, y); }
+#noinline function log1pf_1(float x) -> float { return log1p(x); }
+#noinline function log1pf_n(i64 n, const float* x, float* y) -> void { log1p(n, x, y); }
+#noinline function log1p_fast_1(float x) -> float { return log1p_fast(x); }
+#noinline function log1p_fast_n(i64 n, const float* x, float* y) -> void { log1p_fast(n, x, y); }
+#noinline function log1p_acc_1(float x) -> float { return log1p_acc(x); }
+#noinline function log1p_acc_n(i64 n, const float* x, float* y) -> void { log1p_acc(n, x, y); }
+#noinline function log1p_exact_1(float x) -> float { return log1p_exact(x); }
+#noinline function log1p_exact_n(i64 n, const float* x, float* y) -> void { log1p_exact(n, x, y); }
+#noinline function erf_1(double x) -> double { return erf(x); }
+#noinline function erf_n(i64 n, const double* x, double* y) -> void { erf(n, x, y); }
+#noinline function erff_1(float x) -> float { return erf(x); }
+#noinline function erff_n(i64 n, const float* x, float* y) -> void { erf(n, x, y); }
+#noinline function erf_fast_1(float x) -> float { return erf_fast(x); }
+#noinline function erf_fast_n(i64 n, const float* x, float* y) -> void { erf_fast(n, x, y); }
+#noinline function erf_exact_1(float x) -> float { return erf_exact(x); }
+#noinline function erf_exact_n(i64 n, const float* x, float* y) -> void { erf_exact(n, x, y); }
+#noinline function erfcf_1(float x) -> float { return erfc(x); }
+#noinline function erfcf_n(i64 n, const float* x, float* y) -> void { erfc(n, x, y); }
+#noinline function erfc_fast_1(float x) -> float { return erfc_fast(x); }
+#noinline function erfc_fast_n(i64 n, const float* x, float* y) -> void { erfc_fast(n, x, y); }
+#noinline function erfc_exact_1(float x) -> float { return erfc_exact(x); }
+#noinline function erfc_exact_n(i64 n, const float* x, float* y) -> void { erfc_exact(n, x, y); }
+#noinline function erfc_1(double x) -> double { return erfc(x); }
+#noinline function erfc_n(i64 n, const double* x, double* y) -> void { erfc(n, x, y); }
+const double<14> ERFC_SPECIAL = [0.0, 1.0, -0.0, 1.0, S_INF, 0.0, -S_INF, 2.0, S_NAN, S_NAN, 30.0, 0.0, -30.0, 2.0];
+#noinline function cbrt_1(double x) -> double { return cbrt(x); }
+#noinline function cbrt_n(i64 n, const double* x, double* y) -> void { cbrt(n, x, y); }
+#noinline function cbrtf_1(float x) -> float { return cbrt(x); }
+#noinline function cbrtf_n(i64 n, const float* x, float* y) -> void { cbrt(n, x, y); }
+// The zeros, infinities and NaN are their own roots, signs kept; perfect cubes exact.
+const double<14> CBRT_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, S_INF, -S_INF, -S_INF, S_NAN, S_NAN, 8.0, 2.0, -27.0, -3.0];
+const double<14> ERF_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, 1.0, -S_INF, -1.0, S_NAN, S_NAN, 10.0, 1.0, -10.0, -1.0];
+const double<14> LOG1P_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, S_INF, -S_INF, S_NAN, S_NAN, S_NAN, -1.0, -S_INF, -2.0, S_NAN];
+const double<14> EXPM1_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, S_INF, -S_INF, -1.0, S_NAN, S_NAN, 1000.0, S_INF, -1000.0, -1.0];
+const double<12> SINH_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, S_INF, -S_INF, -S_INF, S_NAN, S_NAN, 711.0, S_INF];
+const double<12> COSH_SPECIAL = [0.0, 1.0, -0.0, 1.0, S_INF, S_INF, -S_INF, S_INF, S_NAN, S_NAN, -711.0, S_INF];
+const double<12> TANH_SPECIAL = [0.0, 0.0, -0.0, -0.0, S_INF, 1.0, -S_INF, -1.0, S_NAN, S_NAN, 30.0, 1.0];
+
+#noinline function pow_1(double x, double y) -> double { return pow(x, y); }
+#noinline function pow_n(i64 n, const double* x, const double* y, double* r) -> void { pow(n, x, y, r); }
+#noinline function powf_1(float x, float y) -> float { return pow(x, y); }
+#noinline function powf_n(i64 n, const float* x, const float* y, float* r) -> void { pow(n, x, y, r); }
+#noinline function pow_fast_1(float x, float y) -> float { return pow_fast(x, y); }
+#noinline function pow_fast_n(i64 n, const float* x, const float* y, float* r) -> void { pow_fast(n, x, y, r); }
+#noinline function pow_acc_1(float x, float y) -> float { return pow_acc(x, y); }
+#noinline function pow_acc_n(i64 n, const float* x, const float* y, float* r) -> void { pow_acc(n, x, y, r); }
+#noinline function pow_exact_1(float x, float y) -> float { return pow_exact(x, y); }
+#noinline function pow_exact_n(i64 n, const float* x, const float* y, float* r) -> void { pow_exact(n, x, y, r); }
+// pow at C's special values: (x, y, result) rows.
+// The last four: |y log x| past 1e17 on the main path (|y| < 2^63), where y log x's low part is
+// itself hundreds: an edge that clamps y log x must drop it (or +0 becomes -1.9e-317 and an even
+// power's +inf becomes -inf).
+const double<87> POW_SPECIAL = [
+    2.0, 0.0, 1.0,         S_NAN, 0.0, 1.0,       1.0, S_NAN, 1.0,       S_NAN, 1.0, S_NAN,
+    2.0, S_NAN, S_NAN,     -1.0, S_INF, 1.0,      0.5, S_INF, 0.0,       2.0, S_INF, S_INF,
+    0.5, -S_INF, S_INF,    2.0, -S_INF, 0.0,      0.0, 3.0, 0.0,         -0.0, 3.0, -0.0,
+    -0.0, 2.0, 0.0,        0.0, -3.0, S_INF,      -0.0, -3.0, -S_INF,    -0.0, -2.0, S_INF,
+    S_INF, 2.0, S_INF,     -S_INF, 3.0, -S_INF,   -S_INF, -3.0, -0.0,    -2.0, 3.0, -8.0,
+    -2.0, 0.5, S_NAN,      2.0, 1e300, S_INF,     2.0, -1e300, 0.0,      5e-324, 0.5, 2.2227587494850775e-162,
+    10.0, 2.0, 100.0,
+    6.72834e-31, 3.1397e16, 0.0,                  -6.64716e15, 9.86385e17, S_INF,
+    -6.64716e15, -9.86385e17, 0.0,                7.37119e19, -1.70616e15, 0.0
+];
+
+#noinline function tan_1(double x) -> double { return tan(x); }
+#noinline function tan_n(i64 n, const double* x, double* y) -> void { tan(n, x, y); }
+
+#noinline function log10_1(double x) -> double { return log10(x); }
+const double<14> LOG10_SPECIAL = [0.0, -S_INF, -0.0, -S_INF, -1.0, S_NAN, -S_INF, S_NAN, S_INF, S_INF,
+                                  S_NAN, S_NAN, 1.0, 0.0];
+#noinline function log10_n(i64 n, const double* x, double* y) -> void { log10(n, x, y); }
+#noinline function log10f_1(float x) -> float { return log10(x); }
+#noinline function log10f_n(i64 n, const float* x, float* y) -> void { log10(n, x, y); }
+#noinline function log10_fast_1(float x) -> float { return log10_fast(x); }
+#noinline function log10_fast_n(i64 n, const float* x, float* y) -> void { log10_fast(n, x, y); }
+#noinline function log10_acc_1(float x) -> float { return log10_acc(x); }
+#noinline function log10_acc_n(i64 n, const float* x, float* y) -> void { log10_acc(n, x, y); }
+#noinline function log10_exact_1(float x) -> float { return log10_exact(x); }
+#noinline function log10_exact_n(i64 n, const float* x, float* y) -> void { log10_exact(n, x, y); }
+
+// The values the reference rows cannot hold: infinities, NaNs, zeros and negatives.
+function<T> specials(const char* p, function_ptr(T) -> T ex, function_ptr(T) -> T lg) -> int {
+    const T inf = T(1.0) / T(0.0);
+    const T nan = inf - inf;
+    int f = 0;
+    f += ok(`{p} exp(+inf) = +inf`, ex(inf) == inf);
+    f += ok(`{p} exp(-inf) = 0`, ex(-inf) == T(0.0));
+    f += ok(`{p} exp(NaN) is a NaN`, ex(nan) != ex(nan));
+    f += ok(`{p} exp(1000) overflows to +inf`, ex(T(1000.0)) == inf);
+    f += ok(`{p} exp(-1000) underflows to 0`, ex(T(-1000.0)) == T(0.0));
+    f += ok(`{p} log(+0) = -inf`, lg(T(0.0)) == -inf);
+    f += ok(`{p} log(-0) = -inf`, lg(-T(0.0)) == -inf);
+    f += ok(`{p} log(-1) is a NaN`, lg(T(-1.0)) != lg(T(-1.0)));
+    f += ok(`{p} log(-inf) is a NaN`, lg(-inf) != lg(-inf));
+    f += ok(`{p} log(+inf) = +inf`, lg(inf) == inf);
+    f += ok(`{p} log(NaN) is a NaN`, lg(nan) != lg(nan));
+    f += ok(`{p} log(1) = +0`, bit_cast<u64>(double(lg(T(1.0)))) == u64(0));
+    return f;
+}
+
+// The f64 functions with two forms (sin / cos / tan / atan2): the MATH_F64 dispatcher within
+// F64_BOUND, fast within 2 ulp, accurate within 1, each at the special values.
+#if (#defined(MATH_F64) && MATH_F64 == "accurate")
+const i64 F64_BOUND = 1;
+#else
+const i64 F64_BOUND = 2;
+#endif
+struct F64Form {
+    function_ptr(double) -> double one;
+    function_ptr(i64, const double*, double*) -> void bulk;
+}
+function F64Form(function_ptr(double) -> double one, function_ptr(i64, const double*, double*) -> void bulk) -> F64Form {
+    F64Form f;
+    f.one = one;
+    f.bulk = bulk;
+    return f;
+}
+function f64_tiers(const char* fn, const u64* ref, i64 rows, const double* specials, i64 nspec, F64Form d, F64Form fast,
+                   F64Form acc) -> int {
+    const string nd = `{fn} f64`;
+    const string nf = `{fn}_fast f64`;
+    const string na = `{fn}_acc f64`;
+    int fails = 0;
+    fails += check<double, u64>(ref, rows, data(nd), F64_BOUND, d.one, d.bulk);
+    fails += check<double, u64>(ref, rows, data(nf), 2, fast.one, fast.bulk);
+    fails += check<double, u64>(ref, rows, data(na), 1, acc.one, acc.bulk);
+    fails += special1(data(nd), d.one, specials, nspec);
+    fails += special1(data(nf), fast.one, specials, nspec);
+    fails += special1(data(na), acc.one, specials, nspec);
+    return fails;
+}
+struct F64Form2 {
+    function_ptr(double, double) -> double one;
+    function_ptr(i64, const double*, const double*, double*) -> void bulk;
+}
+function F64Form2(function_ptr(double, double) -> double one,
+                  function_ptr(i64, const double*, const double*, double*) -> void bulk) -> F64Form2 {
+    F64Form2 f;
+    f.one = one;
+    f.bulk = bulk;
+    return f;
+}
+function f64_tiers2(const char* fn, const u64* ref, i64 rows, const double* specials, i64 nspec, F64Form2 d,
+                    F64Form2 fast, F64Form2 acc) -> int {
+    const string nd = `{fn} f64`;
+    const string nf = `{fn}_fast f64`;
+    const string na = `{fn}_acc f64`;
+    int fails = 0;
+    fails += check2<double, u64>(ref, rows, data(nd), F64_BOUND, d.one, d.bulk);
+    fails += check2<double, u64>(ref, rows, data(nf), 2, fast.one, fast.bulk);
+    fails += check2<double, u64>(ref, rows, data(na), 1, acc.one, acc.bulk);
+    fails += special2(data(nd), d.one, specials, nspec);
+    fails += special2(data(nf), fast.one, specials, nspec);
+    fails += special2(data(na), acc.one, specials, nspec);
+    return fails;
+}
+#noinline function sin_fast_d1(double x) -> double { return sin_fast(x); }
+#noinline function sin_fast_dn(i64 n, const double* x, double* y) -> void { sin_fast(n, x, y); }
+#noinline function sin_acc_d1(double x) -> double { return sin_acc(x); }
+#noinline function sin_acc_dn(i64 n, const double* x, double* y) -> void { sin_acc(n, x, y); }
+#noinline function cos_fast_d1(double x) -> double { return cos_fast(x); }
+#noinline function cos_fast_dn(i64 n, const double* x, double* y) -> void { cos_fast(n, x, y); }
+#noinline function cos_acc_d1(double x) -> double { return cos_acc(x); }
+#noinline function cos_acc_dn(i64 n, const double* x, double* y) -> void { cos_acc(n, x, y); }
+#noinline function tan_fast_d1(double x) -> double { return tan_fast(x); }
+#noinline function tan_fast_dn(i64 n, const double* x, double* y) -> void { tan_fast(n, x, y); }
+#noinline function tan_acc_d1(double x) -> double { return tan_acc(x); }
+#noinline function tan_acc_dn(i64 n, const double* x, double* y) -> void { tan_acc(n, x, y); }
+#noinline function atan2_fast_d1(double y, double x) -> double { return atan2_fast(y, x); }
+#noinline function atan2_fast_dn(i64 n, const double* y, const double* x, double* r) -> void { atan2_fast(n, y, x, r); }
+#noinline function atan2_acc_d1(double y, double x) -> double { return atan2_acc(y, x); }
+#noinline function atan2_acc_dn(i64 n, const double* y, const double* x, double* r) -> void { atan2_acc(n, y, x, r); }
+
+// The f32 forms' alternatives (math: exp_t8 / log_t8, exp_d128 / log_d128).
+// exp(float) / log(float) are the MATH_F32 form; `exact` is correctly rounded on every row.
+#if (#defined(MATH_F32) && MATH_F32 == "exact")
+const i64 F32_BOUND = 0;
+#else
+const i64 F32_BOUND = 1;
+#endif
+#noinline function exp_free_1(float x) -> float { return exp_free(x); }
+#noinline function log_free_1(float x) -> float { return log_free(x); }
+#noinline function exp_free_n(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = exp_free(x[i]); } }
+#noinline function log_free_n(i64 n, const float* x, float* y) -> void { for 0..n : i { y[i] = log_free(x[i]); } }
+#noinline function exp_t8_1(float x) -> float { return exp_t8(x); }
+#noinline function log_t8_1(float x) -> float { return log_t8(x); }
+#noinline function exp_t128_1(float x) -> float { return exp_t128(x); }
+#noinline function log_t128_1(float x) -> float { return log_t128(x); }
+#noinline function exp_t128_n(i64 n, const float* x, float* y) -> void { exp_t128(n, x, y); }
+#noinline function log_t128_n(i64 n, const float* x, float* y) -> void { log_t128(n, x, y); }
+#noinline function exp_d128_1(float x) -> float { return exp_d128(x); }
+#noinline function log_d128_1(float x) -> float { return log_d128(x); }
+#noinline function exp_t8_n(i64 n, const float* x, float* y) -> void { exp_t8(n, x, y); }
+#noinline function log_t8_n(i64 n, const float* x, float* y) -> void { log_t8(n, x, y); }
+#noinline function exp_d128_n(i64 n, const float* x, float* y) -> void { exp_d128(n, x, y); }
+#noinline function log_d128_n(i64 n, const float* x, float* y) -> void { log_d128(n, x, y); }
+
+// Hard inputs and correctly rounded results (mpmath) from tools/math_exhaustive.phorm: exp's
+// worst for a degree-1 Q, and the double rounding of log's hi + lo onto a float midpoint (the
+// first five), which sum_to_odd decides.
+const u32<4> EXP_HARD_F = [0x38E69CC1, 0x3F80039A, 0x33800000, 0x3F800001];
+const u32<12> LOG_HARD_F = [0x3C413D3A, 0xC08E158F, 0x41178FEB, 0x400FE5E7, 0x4C5D65A5, 0x418F034B,
+                            0x65D890D3, 0x4254D1F9, 0x6F31A8EC, 0x42845A89, 0x1A8446CB, 0xC24D0A45];
+
+// Every row through the single-value form and the buffer form, bit for bit.
+function hard(const char* name, const u32* rows, i64 n, function_ptr(float) -> float one,
+              function_ptr(i64, const float*, float*) -> void many) -> int {
+    float<8> x;
+    float<8> y;
+    for 0..n : i { x[i] = bit_cast<float>(rows[2 * i]); }
+    many(n, &x[0], &y[0]);
+    int fails = 0;
+    for 0..n : i {
+        const u32 want = rows[2 * i + 1];
+        const u32 a = bit_cast<u32>(one(x[i]));
+        const u32 b = bit_cast<u32>(y[i]);
+        if (a != want || b != want) {
+            print(`FAIL {name} at 0x{to_hex(u64(rows[2 * i]))}: 0x{to_hex(u64(a))} / 0x{to_hex(u64(b))}, want 0x{to_hex(u64(want))}`);
+            fails += 1;
+        }
+    }
+    return fails;
+}
+
+// (x, Phi(x), phi(x)), mpmath ncdf / npdf at 40 digits, rounded once to a double.
+const double<45> NORMAL_ROWS = [
+    -20.0, 2.7536241186062337e-89, 5.520948362159764e-88,
+    -10.0, 7.619853024160525e-24, 7.694598626706419e-23,
+    -5.0, 2.866515718791939e-07, 1.4867195147342977e-06,
+    -3.0, 0.0013498980316300946, 0.0044318484119380075,
+    -1.5, 0.06680720126885807, 0.12951759566589172,
+    -1.0, 0.15865525393145705, 0.24197072451914334,
+    -0.5, 0.3085375387259869, 0.35206532676429947,
+    -1e-8, 0.4999999960105772, 0.39894228040143265,
+    0.0, 0.5, 0.3989422804014327,
+    0.25, 0.5987063256829237, 0.3866681168028492,
+    1.0, 0.8413447460685429, 0.24197072451914334,
+    1.96, 0.9750021048517795, 0.05844094433345146,
+    3.0, 0.9986501019683699, 0.0044318484119380075,
+    6.0, 0.9999999990134123, 6.075882849823285e-09,
+    9.0, 1.0, 1.0279773571668915e-18
+];
+
+function normal_distribution() -> int {
+    int fails = 0;
+    for 0..15 : i {
+        const double x = NORMAL_ROWS[3 * i];
+        const i64 c = ulps<double, u64>(normal_cdf(x), bit_cast<u64>(NORMAL_ROWS[3 * i + 1]));
+        const i64 p = ulps<double, u64>(normal_pdf(x), bit_cast<u64>(NORMAL_ROWS[3 * i + 2]));
+        fails += ok(`normal_cdf({x}) within 2 ulp ({c})`, c <= 2);
+        fails += ok(`normal_pdf({x}) within 2 ulp ({p})`, p <= 2);
+    }
+    // Phi far left is subnormal, not 0: the tail is formed in erfc's scaled domain.
+    const double far = normal_cdf(-38.0);
+    fails += ok("normal_cdf(-38) is the tail, 2.885e-316", far > 2.8854e-316 && far < 2.8855e-316);
+    fails += ok("normal_cdf(38) is 1", normal_cdf(38.0) == 1.0);
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += normal_distribution();
+    fails += hard("exp_d128 hard cases", &EXP_HARD_F[0], 2, exp_d128_1, exp_d128_n);
+    fails += hard("log_d128 hard cases", &LOG_HARD_F[0], 6, log_d128_1, log_d128_n);
+    fails += check<double, u64>(&EXP_REF_D[0], EXP_REF_D_ROWS, "exp f64", 1, exp1<double>, expn);
+    fails += check<float, u32>(&EXP_REF_F[0], EXP_REF_F_ROWS, "exp f32", F32_BOUND, exp1<float>, expn);
+    fails += check<float, u32>(&EXP_REF_F[0], EXP_REF_F_ROWS, "exp_free f32", 1, exp_free_1, exp_free_n);
+    fails += check<float, u32>(&LOG_REF_F[0], LOG_REF_F_ROWS, "log_free f32", 1, log_free_1, log_free_n);
+    fails += check<double, u64>(&LOG_REF_D[0], LOG_REF_D_ROWS, "log f64", 1, log1<double>, logn);
+    fails += check<float, u32>(&LOG_REF_F[0], LOG_REF_F_ROWS, "log f32", F32_BOUND, log1<float>, logn);
+    fails += check<float, u32>(&EXP_REF_F[0], EXP_REF_F_ROWS, "exp_t8 f32", 1, exp_t8_1, exp_t8_n);
+    fails += check<float, u32>(&LOG_REF_F[0], LOG_REF_F_ROWS, "log_t8 f32", 1, log_t8_1, log_t8_n);
+    fails += check<float, u32>(&EXP_REF_F[0], EXP_REF_F_ROWS, "exp_t128 f32", 1, exp_t128_1, exp_t128_n);
+    fails += check<float, u32>(&LOG_REF_F[0], LOG_REF_F_ROWS, "log_t128 f32", 1, log_t128_1, log_t128_n);
+    fails += check<float, u32>(&EXP_REF_F[0], EXP_REF_F_ROWS, "exp_d128 f32", 0, exp_d128_1, exp_d128_n);
+    fails += check<float, u32>(&LOG_REF_F[0], LOG_REF_F_ROWS, "log_d128 f32", 0, log_d128_1, log_d128_n);
+    fails += check<double, u64>(&LOG10_REF_D[0], LOG10_REF_D_ROWS, "log10 f64", 1, log10_1, log10_n);
+    fails += special1("log10", log10_1, &LOG10_SPECIAL[0], 7);
+    fails += f32_tiers("log10", &LOG10_REF_F[0], LOG10_REF_F_ROWS, &LOG10_SPECIAL[0], 7, F32Form(log10f_1, log10f_n),
+                       F32Form(log10_fast_1, log10_fast_n), F32Form(log10_acc_1, log10_acc_n),
+                       F32Form(log10_exact_1, log10_exact_n));
+    fails += f64_tiers("sin", &SIN_REF_D[0], SIN_REF_D_ROWS, &SIN_SPECIAL[0], 6, F64Form(sin_1, sin_n),
+                       F64Form(sin_fast_d1, sin_fast_dn), F64Form(sin_acc_d1, sin_acc_dn));
+    fails += f64_tiers("cos", &COS_REF_D[0], COS_REF_D_ROWS, &COS_SPECIAL[0], 5, F64Form(cos_1, cos_n),
+                       F64Form(cos_fast_d1, cos_fast_dn), F64Form(cos_acc_d1, cos_acc_dn));
+    fails += f32_tiers("sin", &SIN_REF_F[0], SIN_REF_F_ROWS, &SIN_SPECIAL[0], 6, F32Form(sinf_1, sinf_n),
+                       F32Form(sin_fast_1, sin_fast_n), F32Form(sin_acc_1, sin_acc_n), F32Form(sin_exact_1, sin_exact_n));
+    fails += f32_tiers("cos", &COS_REF_F[0], COS_REF_F_ROWS, &COS_SPECIAL[0], 5, F32Form(cosf_1, cosf_n),
+                       F32Form(cos_fast_1, cos_fast_n), F32Form(cos_acc_1, cos_acc_n), F32Form(cos_exact_1, cos_exact_n));
+    // tan's special values are sin's.
+    fails += f64_tiers("tan", &TAN_REF_D[0], TAN_REF_D_ROWS, &SIN_SPECIAL[0], 6, F64Form(tan_1, tan_n),
+                       F64Form(tan_fast_d1, tan_fast_dn), F64Form(tan_acc_d1, tan_acc_dn));
+    fails += f32_tiers("tan", &TAN_REF_F[0], TAN_REF_F_ROWS, &SIN_SPECIAL[0], 6, F32Form(tanf_1, tanf_n),
+                       F32Form(tan_fast_1, tan_fast_n), F32Form(tan_acc_1, tan_acc_n), F32Form(tan_exact_1, tan_exact_n));
+    fails += check<double, u64>(&ATAN_REF_D[0], ATAN_REF_D_ROWS, "atan f64", 1, atan_1, atan_n);
+    fails += check<double, u64>(&ASIN_REF_D[0], ASIN_REF_D_ROWS, "asin f64", 1, asin_1, asin_n);
+    fails += check<double, u64>(&ACOS_REF_D[0], ACOS_REF_D_ROWS, "acos f64", 1, acos_1, acos_n);
+    fails += f64_tiers2("atan2", &ATAN2_REF_D[0], ATAN2_REF_D_ROWS, &ATAN2_SPECIAL[0], 20, F64Form2(atan2_1, atan2_n),
+                        F64Form2(atan2_fast_d1, atan2_fast_dn), F64Form2(atan2_acc_d1, atan2_acc_dn));
+    fails += special1("atan", atan_1, &ATAN_SPECIAL[0], 6);
+    fails += special1("asin", asin_1, &ASIN_SPECIAL[0], 8);
+    fails += special1("acos", acos_1, &ACOS_SPECIAL[0], 6);
+    fails += f32_tiers("atan", &ATAN_REF_F[0], ATAN_REF_F_ROWS, &ATAN_SPECIAL[0], 6, F32Form(atanf_1, atanf_n),
+                       F32Form(atan_fast_1, atan_fast_n), F32Form(atan_acc_1, atan_acc_n),
+                       F32Form(atan_exact_1, atan_exact_n));
+    fails += f32_tiers("asin", &ASIN_REF_F[0], ASIN_REF_F_ROWS, &ASIN_SPECIAL[0], 8, F32Form(asinf_1, asinf_n),
+                       F32Form(asin_fast_1, asin_fast_n), F32Form(asin_acc_1, asin_acc_n),
+                       F32Form(asin_exact_1, asin_exact_n));
+    fails += f32_tiers("acos", &ACOS_REF_F[0], ACOS_REF_F_ROWS, &ACOS_SPECIAL[0], 6, F32Form(acosf_1, acosf_n),
+                       F32Form(acos_fast_1, acos_fast_n), F32Form(acos_acc_1, acos_acc_n),
+                       F32Form(acos_exact_1, acos_exact_n));
+    fails += f32_tiers2("atan2", &ATAN2_REF_F[0], ATAN2_REF_F_ROWS, &ATAN2_SPECIAL[0], 20, F32Form2(atan2f_1, atan2f_n),
+                        F32Form2(atan2_fast_1, atan2_fast_n), F32Form2(atan2_acc_1, atan2_acc_n),
+                        F32Form2(atan2_exact_1, atan2_exact_n));
+    fails += check<double, u64>(&EXPM1_REF_D[0], EXPM1_REF_D_ROWS, "expm1 f64", 1, expm1_1, expm1_n);
+    fails += check<double, u64>(&SINH_REF_D[0], SINH_REF_D_ROWS, "sinh f64", 1, sinh_1, sinh_n);
+    fails += check<double, u64>(&COSH_REF_D[0], COSH_REF_D_ROWS, "cosh f64", 1, cosh_1, cosh_n);
+    fails += check<double, u64>(&TANH_REF_D[0], TANH_REF_D_ROWS, "tanh f64", 1, tanh_1, tanh_n);
+    fails += special1("expm1", expm1_1, &EXPM1_SPECIAL[0], 7);
+    fails += f32_tiers("expm1", &EXPM1_REF_F[0], EXPM1_REF_F_ROWS, &EXPM1_SPECIAL[0], 7, F32Form(expm1f_1, expm1f_n),
+                       F32Form(expm1_fast_1, expm1_fast_n), F32Form(expm1_acc_1, expm1_acc_n),
+                       F32Form(expm1_exact_1, expm1_exact_n));
+    fails += check<double, u64>(&LOG1P_REF_D[0], LOG1P_REF_D_ROWS, "log1p f64", 1, log1p_1, log1p_n);
+    fails += special1("log1p", log1p_1, &LOG1P_SPECIAL[0], 7);
+    fails += check<double, u64>(&ERF_REF_D[0], ERF_REF_D_ROWS, "erf f64", 1, erf_1, erf_n);
+    fails += special1("erf", erf_1, &ERF_SPECIAL[0], 7);
+    fails += check<double, u64>(&ERFC_REF_D[0], ERFC_REF_D_ROWS, "erfc f64", 1, erfc_1, erfc_n);
+    fails += special1("erfc", erfc_1, &ERFC_SPECIAL[0], 7);
+    fails += check<double, u64>(&CBRT_REF_D[0], CBRT_REF_D_ROWS, "cbrt f64", 1, cbrt_1, cbrt_n);
+    fails += special1("cbrt", cbrt_1, &CBRT_SPECIAL[0], 7);
+    fails += check<float, u32>(&CBRT_REF_F[0], CBRT_REF_F_ROWS, "cbrt f32", 0, cbrtf_1, cbrtf_n);   // correctly rounded
+    fails += special<float, u32>("cbrt f32", cbrtf_1, &CBRT_SPECIAL[0], 7);
+    // erf / erfc f32: one float form serves fast and accurate.
+    fails += f32_tiers("erf", &ERF_REF_F[0], ERF_REF_F_ROWS, &ERF_SPECIAL[0], 7, F32Form(erff_1, erff_n),
+                       F32Form(erf_fast_1, erf_fast_n), F32Form(erf_fast_1, erf_fast_n), F32Form(erf_exact_1, erf_exact_n));
+    fails += f32_tiers("erfc", &ERFC_REF_F[0], ERFC_REF_F_ROWS, &ERFC_SPECIAL[0], 7, F32Form(erfcf_1, erfcf_n),
+                       F32Form(erfc_fast_1, erfc_fast_n), F32Form(erfc_fast_1, erfc_fast_n),
+                       F32Form(erfc_exact_1, erfc_exact_n));
+    fails += f32_tiers("log1p", &LOG1P_REF_F[0], LOG1P_REF_F_ROWS, &LOG1P_SPECIAL[0], 7, F32Form(log1pf_1, log1pf_n),
+                       F32Form(log1p_fast_1, log1p_fast_n), F32Form(log1p_acc_1, log1p_acc_n),
+                       F32Form(log1p_exact_1, log1p_exact_n));
+    fails += special1("sinh", sinh_1, &SINH_SPECIAL[0], 6);
+    fails += special1("cosh", cosh_1, &COSH_SPECIAL[0], 6);
+    fails += special1("tanh", tanh_1, &TANH_SPECIAL[0], 6);
+    fails += f32_tiers("sinh", &SINH_REF_F[0], SINH_REF_F_ROWS, &SINH_SPECIAL[0], 6, F32Form(sinhf_1, sinhf_n),
+                       F32Form(sinh_fast_1, sinh_fast_n), F32Form(sinh_acc_1, sinh_acc_n),
+                       F32Form(sinh_exact_1, sinh_exact_n));
+    fails += f32_tiers("cosh", &COSH_REF_F[0], COSH_REF_F_ROWS, &COSH_SPECIAL[0], 6, F32Form(coshf_1, coshf_n),
+                       F32Form(cosh_fast_1, cosh_fast_n), F32Form(cosh_acc_1, cosh_acc_n),
+                       F32Form(cosh_exact_1, cosh_exact_n));
+    fails += f32_tiers("tanh", &TANH_REF_F[0], TANH_REF_F_ROWS, &TANH_SPECIAL[0], 6, F32Form(tanhf_1, tanhf_n),
+                       F32Form(tanh_fast_1, tanh_fast_n), F32Form(tanh_acc_1, tanh_acc_n),
+                       F32Form(tanh_exact_1, tanh_exact_n));
+    fails += check2<double, u64>(&POW_REF_D[0], POW_REF_D_ROWS, "pow f64", 1, pow_1, pow_n);
+    fails += special2("pow", pow_1, &POW_SPECIAL[0], 29);
+    fails += f32_tiers2("pow", &POW_REF_F[0], POW_REF_F_ROWS, &POW_SPECIAL[0], 29, F32Form2(powf_1, powf_n),
+                        F32Form2(pow_fast_1, pow_fast_n), F32Form2(pow_acc_1, pow_acc_n), F32Form2(pow_exact_1, pow_exact_n));
+    fails += check2<double, u64>(&FMOD_REF_D[0], FMOD_REF_D_ROWS, "fmod f64", 0, fmod_1, fmod_n);
+    fails += check2<float, u32>(&FMOD_REF_F[0], FMOD_REF_F_ROWS, "fmod f32", 0, fmodf_1, fmodf_n);
+    fails += special1("fmod(x, inf)", fmod_inf, &FMOD_INF_SPECIAL[0], 5);
+    fails += special1("fmod(x, 0)", fmod_zero, &FMOD_NAN_SPECIAL[0], 3);
+    fails += special1("fmod(x, NaN)", fmod_nan, &FMOD_NAN_SPECIAL[0], 3);
+    fails += special1("fmod(inf, y)", fmod_of_inf, &FMOD_NAN_SPECIAL[0], 3);
+    fails += special1("fmod(-0, y)", fmod_neg_zero, &FMOD_NEG_ZERO_SPECIAL[0], 2);
+    fails += specials<double>("f64", exp1<double>, log1<double>);
+    fails += specials<float>("f32", exp1<float>, log1<float>);
+    fails += specials<float>("f32 free", exp_free_1, log_free_1);
+    fails += specials<float>("f32 t8", exp_t8_1, log_t8_1);
+    fails += specials<float>("f32 t128", exp_t128_1, log_t128_1);
+    fails += specials<float>("f32 d128", exp_d128_1, log_d128_1);
+
+    fails += eq_f("log(double) beside a log(Num)", log(2.0), 0.6931471805599453, 1e-12);
+    fails += eq_f("exp(double) beside an exp(Num)", exp(1.0), 2.718281828459045, 1e-12);
+    fails += eq_f("log(Num) is the file's own", log(Num(5.0)).v, -1.0, 0.0);
+    double eps = 0.000001;
+    fails += eq_f("sqrt 2",      sqrt(2.0),                    1.4142135623730951, eps);
+    fails += eq_f("pow 2^10",    pow(2.0, 10.0),               1024.0,             eps);
+    fails += eq_f("floor 3.7",   floor(3.7),                   3.0,                eps);
+    fails += eq_f("ceil 3.2",    ceil(3.2),                    4.0,                eps);
+    fails += eq_f("fabs -5",     fabs(-5.0),                   5.0,                eps);
+    fails += ok("abs of an int literal", abs(-7) == 7 && abs(7) == 7 && abs(0) == 0);
+    fails += ok("abs keeps the type", abs(i8(-5)) == i8(5) && abs(i16(-300)) == i16(300) && abs(i32(-9)) == i32(9)
+                                      && abs(-5000000000) == i64(5000000000));
+    fails += ok("abs of a float and a double", abs(-2.5) == 2.5 && abs(-2.5f) == 2.5f && abs(3.0) == 3.0);
+    fails += eq_f("log10 1000",  log10(1000.0),                3.0,                eps);
+    fails += eq_f("sin 0",       sin(0.0),                     0.0,                eps);
+    fails += eq_f("cos 0",       cos(0.0),                     1.0,                eps);
+    fails += eq_f("tan 0",       tan(0.0),                     0.0,                eps);
+    fails += eq_f("fmod 10,3",   fmod(10.0, 3.0),              1.0,                eps);
+    fails += eq_f("atan2 1,1",   atan2(1.0, 1.0),              0.7853981633974483, eps);
+
+    // round is C's: a tie goes away from zero. Exact, so compared with ==.
+    double zero = 0.0;
+    double inf = 1.0 / zero;
+    double nan = zero / zero;
+    fails += ok("round 0.5 is 1", round(0.5) == 1.0);
+    fails += ok("round -0.5 is -1", round(-0.5) == -1.0);
+    fails += ok("round 2.5 is 3, not even", round(2.5) == 3.0);
+    fails += ok("round -2.5 is -3", round(-2.5) == -3.0);
+    fails += ok("round 2.4999999999999996 is 2", round(2.4999999999999996) == 2.0);
+    fails += ok("round 0.49999999999999994 is 0, which trunc(x + 0.5) is not", round(0.49999999999999994) == 0.0);
+    fails += ok("round -0.3 is -0", round(-0.3) == 0.0 && copysign(1.0, round(-0.3)) < 0.0);
+    fails += ok("round 1e300 is itself", round(1e300) == 1e300);
+    fails += ok("round 2^52 + 1 is itself", round(4503599627370497.0) == 4503599627370497.0);
+    fails += ok("round inf is inf", round(inf) == inf && round(-inf) == -inf);
+    double rn = round(nan);
+    fails += ok("round NaN is NaN", rn != rn);
+    fails += ok("round 2.5f is 3", round(2.5f) == 3.0f);
+    fails += ok("round -1.5f is -2", round(-1.5f) == -2.0f);
+
+    // fmax / fmin: a NaN gives the other; isfinite: neither infinite nor NaN.
+    fails += ok("fmax 2 3 is 3", fmax(2.0, 3.0) == 3.0 && fmax(3.0, 2.0) == 3.0);
+    fails += ok("fmin 2 3 is 2", fmin(2.0, 3.0) == 2.0 && fmin(3.0, 2.0) == 2.0);
+    fails += ok("fmax with a NaN is the other", fmax(nan, 1.0) == 1.0 && fmax(1.0, nan) == 1.0);
+    fails += ok("fmin with a NaN is the other", fmin(nan, -1.0) == -1.0 && fmin(-1.0, nan) == -1.0);
+    fails += ok("fmax of -inf and 0 is 0", fmax(-inf, 0.0) == 0.0);
+    fails += ok("isfinite of numbers", isfinite(0.0) && isfinite(-1e308) && isfinite(5e-324));
+    fails += ok("isfinite of inf and NaN is false", !isfinite(inf) && !isfinite(-inf) && !isfinite(nan));
+    return fails;
+}

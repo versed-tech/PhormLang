@@ -1,0 +1,119 @@
+#include <transphorm/cfg/transforms/libcall_simplify.h>
+
+#include <inphorm/x64_regs.h>   // x64::isVirtualReg
+
+#include <transphorm/callable_registry.h>
+#include <transphorm/ir_access.h>
+#include <transphorm/ir_core.h>           // RodataSegment
+#include <transphorm/ir_instruction.h>
+#include <transphorm/op_registry.h>
+#include <transphorm/phorm_flags.h>             // kLibcallSimplify, classifyCopyTier, copyTierScratchBytes
+
+#include <transphorm/cfg/cfg.h>
+#include <transphorm/cfg/cfg_debug.h>
+#include <transphorm/cfg/vreg_minter.h>
+
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
+
+size_t simplifyLibCalls(CFG& cfg, const CallableRegistry& callables, const RodataSegment* rodata) {
+    static const bool on = kLibcallSimplify.asBool();
+    if (!on || !cfg.function) return 0;
+    const bool dbg = cfgDebugActive();
+    const char* fnName = cfg.function->name.c_str();
+
+    // Each name's def, kept only when it is the name's ONLY def.
+    std::unordered_map<VReg, Instruction*> soleDef;
+    std::unordered_set<VReg> multiDef;
+    for (auto& bp : cfg.blocks) {
+        if (!bp->irBlock) continue;
+        for (Instruction& in : bp->irBlock->instructions) {
+            const VReg d = InstrAccess::getDef(in);
+            if (d == NO_REG || !x64::isVirtualReg(d)) continue;
+            if (!soleDef.emplace(d, &in).second) multiDef.insert(d);
+        }
+    }
+    for (VReg v : multiDef) soleDef.erase(v);
+
+    // The instruction producing `v`'s value, through full-width register copies.
+    auto origin = [&](VReg v) -> const Instruction* {
+        for (int hop = 0; hop < 16; ++hop) {
+            auto it = soleDef.find(v);
+            if (it == soleDef.end()) return nullptr;
+            const Instruction* def = it->second;
+            if (!isRegToRegMove(def->op) || (def->size != 0 && def->size != 8)) return def;
+            if (def->rs1 == NO_REG || !x64::isVirtualReg(def->rs1)) return def;
+            v = def->rs1;
+        }
+        return nullptr;
+    };
+    auto constOf = [&](VReg v, int64_t& k) -> bool {
+        const Instruction* def = origin(v);
+        if (!def || def->op != Op::MOV_RI) return false;
+        k = def->imm;
+        return true;
+    };
+
+    size_t folded = 0;
+    std::unique_ptr<VRegMinter> minter;   // only when a MEM_COPY needs a scratch
+    const CallableInfo* memcpyFn = callables.builtins().mem_copy;
+    // Two rounds: a strlen folded in the first is the constant size a memcpy reads in the
+    // second, and the def pointers stay valid because every rewrite is in place.
+    for (int round = 0; round < 2; ++round) {
+        for (auto& bp : cfg.blocks) {
+            if (!bp->irBlock) continue;
+            for (Instruction& in : bp->irBlock->instructions) {
+                if (in.op != OpRegistry::CALL) continue;
+                const CallableInfo* callee = callTargetOf(in, callables);
+                if (!callee) continue;
+
+                if (round == 0 && rodata && callee->kind == CallableInfo::ImplKind::EXTERN &&
+                    callee->externFunc && callee->externFunc->symbolName == ISYM("strlen") &&
+                    in.callArgs.size() == 1) {
+                    const VReg result = InstrAccess::getDef(in);
+                    const Instruction* src = origin(in.callArgs[0]);
+                    if (result == NO_REG || !src || src->op != OpRegistry::RODATA_ADDR) continue;
+                    const OpndRodata* ro = std::get_if<OpndRodata>(&src->operand);
+                    size_t len = 0;
+                    if (!ro || !rodata->constantCStrLen(static_cast<uint32_t>(ro->offset), len)) continue;
+                    if (dbg) CFG_DEBUG_PRINT("LibcallSimplify", "%s: strlen(rodata+%d) -> %zu\n",
+                                             fnName, (int)ro->offset, len);
+                    in = Instr::mov_ri(result, static_cast<int64_t>(len));
+                    ++folded;
+                    continue;
+                }
+
+                if (round == 1 && callee == memcpyFn && in.callArgs.size() == 3 &&
+                    InstrAccess::getDef(in) == NO_REG) {
+                    int64_t n = 0;
+                    if (!constOf(in.callArgs[2], n) || n < 0) continue;
+                    if (n == 0) {
+                        if (dbg) CFG_DEBUG_PRINT("LibcallSimplify", "%s: memcpy of 0 bytes -> nothing\n", fnName);
+                        in = Instr::nop();
+                        ++folded;
+                        continue;
+                    }
+                    const CopyTier tier = classifyCopyTier(static_cast<size_t>(n));
+                    if (tier == CopyTier::Memcpy) continue;   // large: the call is the right lowering
+                    bool isXmm = false;
+                    const uint8_t scratchBytes = copyTierScratchBytes(tier, isXmm);
+                    VReg scratch = NO_REG;
+                    if (scratchBytes != 0) {
+                        if (!minter) minter = std::make_unique<VRegMinter>(cfg);
+                        // The tier's scratch, as IRGen mints it for the same MEM_COPY.
+                        scratch = isXmm ? minter->mintXmmChunk(scratchBytes)
+                                        : minter->mint(scratchBytes, /*isSigned=*/false);
+                    }
+                    if (dbg) CFG_DEBUG_PRINT("LibcallSimplify", "%s: memcpy of %lld bytes -> MEM_COPY\n",
+                                             fnName, (long long)n);
+                    in = Instr::mem_copy(scratch, in.callArgs[0], in.callArgs[1],
+                                         static_cast<size_t>(n));
+                    ++folded;
+                }
+            }
+        }
+    }
+    return folded;
+}

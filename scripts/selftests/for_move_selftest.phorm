@@ -1,0 +1,47 @@
+// `for move(v): x` -- a CONSUMING loop: the loop takes ownership of the container, each
+// element MOVES into `x` (no copy), and the container -- with whatever the body did not
+// take -- is destroyed when the loop ends, an early `break` included.
+// The elements own heap memory, so the allocation ledger testkit checks catches an element
+// freed twice (moved out AND destroyed with the container) or never freed (left behind by
+// a break).
+import array;
+import string;
+import testkit;
+
+function three(char* a, char* b, char* c) -> string[] {
+    string[] v;
+    push(v, a);
+    push(v, b);
+    push(v, c);
+    return v;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    string[] v = three("a", "bb", "ccc");
+    string joined = "";
+    for move(v): s { joined += s; }
+    fails += eq_i("every element, in order", joined == "abbccc" ? 1 : 0, 1);
+
+    // The body keeps an element: it was moved out, so the container must not free it too.
+    string[] k = three("keep", "me", "please");
+    string kept = "";
+    for move(k): s { if (s == "me") { kept = move(s); } }
+    fails += eq_i("an element the body took survives the loop", kept == "me" ? 1 : 0, 1);
+
+    // An early break: the elements never reached are destroyed with the container.
+    string[] w = three("x", "yy", "zzz");
+    string taken = "";
+    for move(w): s {
+        if (s == "yy") { break; }
+        taken += s;
+    }
+    fails += eq_i("break leaves the rest to the container", taken == "x" ? 1 : 0, 1);
+
+    string[] u = three("p", "q", "r");
+    size_t idx_sum = 0;
+    for move(u): s, i { idx_sum += i; }
+    fails += eq_i("the index form", int(idx_sum), 3);
+    return fails;
+}

@@ -1,0 +1,480 @@
+// bench/analyze.phorm — extract per-function mnemonic counts from a
+// code dump.
+//
+// Input is what `phorm --flag dump-code=asm` prints: per-function
+// listings separated by `; ===== <name> =====` headers. We slice on
+// the headers into string_views (zero-copy), then walk each section's
+// view line-by-line extracting the leading mnemonic (skipping FASM
+// directives like `format`, `use64`, labels `.L_0:`, comments `; ...`).
+//
+// The mnemonic table mirrors tools/compare_sha1_jit.py's PATTERNS:
+//   rotates:    rol, ror
+//   shifts:     shl (also matches gcc's sal — same opcode), shr, sar
+//   moves:      mov, movzx (also movsxd — sign-extending move),
+//               lea
+//   alu:        add, sub, and, or, xor, not (sum reported as `alu`)
+//   compare:    cmp, test
+//   branch:     jcc (any j* except jmp), jmp
+//   call:       call
+//   stack:      push, pop
+//   memory:     load (mov reg, [mem]), store (mov [mem], reg)
+//
+// All slicing/searching uses prelude string_view ops so the caller's
+// `string` dump backs every section view — no copies, callers just
+// keep the dump alive for the report's lifetime.
+
+import array;
+import string;
+import result;
+import process;    // code_dump runs phorm.exe
+import pipeline;   // phorm_exe, bytes_to_string
+import fs;         // file_exists -- corpus_for resolves a kernel by where its files are
+import native_cc;  // phorm_scalar_flags -- the scalar comparison's Phorm flags
+
+// Which corpus a kernel name belongs to, and everything that follows from it.
+//
+// ONE RECORD rather than four independent answers. The two source paths, the module
+// path the Phorm side compiles under, and the include directory the C++ twin needs
+// all change together, and half-applying them compiles one side's source against
+// the other side's headers -- a difference this tool would then report as codegen.
+export struct Corpus {
+    string name;      // "kernels" | "cpp_std" -- for diagnostics only
+    string phorm;     // the Phorm source
+    string cpp;       // its C++ twin
+    string modpath;   // PHORM_MODULES_PATH for the Phorm compile
+    string incdir;    // -I for the C++ compile; empty when the twin needs none
+    string err;       // non-empty: resolution FAILED, and this says why
+};
+
+// Resolved by WHERE THE FILES ARE, not by a flag.
+//
+// The location IS the fact, so `--kernel run_tu` cannot be passed without also
+// remembering to say which corpus it lives in, and nothing has to be kept in step
+// with the directory contents by hand. It also means the std twins
+// (`bench/cpp_std/run_tu.{phorm,cpp}`) work through the existing `--kernel`, and so
+// does anything else added there later.
+//
+// AMBIGUITY IS LOUD, never first-match: a name present in BOTH corpora is exactly
+// the case that would compile one side against the other's headers, so it is an
+// error naming both paths rather than a silent pick, kept separate from not-found.
+//
+// The two corpora are deliberately NOT comparable to each other -- each compares
+// only to its own twin (bench/cpp_std/README.md) -- which is why this resolves a
+// whole record per kernel instead of letting paths be mixed per call site.
+//
+// Shared by codegen_compare (which compiles both sides) and ladder (which lifts the
+// kernel's own source into the generated harness).
+export function corpus_for(string kernel) -> Corpus {
+    Corpus c;
+    string kp = `bench/kernels/{kernel}.phorm`;
+    string sp = `bench/cpp_std/{kernel}.phorm`;
+    bool inK = file_exists(kp);
+    bool inS = file_exists(sp);
+    if (inK && inS) {
+        c.err = `kernel '{kernel}' exists in BOTH bench/kernels and bench/cpp_std; rename one`;
+        return c;
+    }
+    if (inK) {
+        c.name = "kernels";
+        c.phorm = kp;
+        c.cpp = `bench/kernels/cpp/{kernel}.cpp`;
+        c.modpath = "bench/kernels;bench;scripts/modules";
+        c.incdir = "";
+        return c;
+    }
+    if (inS) {
+        c.name = "cpp_std";
+        c.phorm = sp;
+        c.cpp = `bench/cpp_std/{kernel}.cpp`;
+        c.modpath = "bench/cpp_std;bench;scripts/modules";
+        // The std twins include `exercise.hpp` / `array.hpp` by bare name, so the
+        // corpus directory has to be on the include path. The kernels twins include
+        // nothing of their own and get no -I at all.
+        c.incdir = "bench/cpp_std";
+        return c;
+    }
+    c.err = `no such kernel '{kernel}': neither {kp} nor {sp} exists`;
+    return c;
+}
+
+// A per-function slice of the dump: name + body (both views into the
+// dump). FuncSection itself contains only string_view, no owned data.
+export struct FuncSection {
+    string_view name;
+    string_view body;
+}
+
+// The BARE function name from a section header: `triangular_nest@int@int`
+// -> `triangular_nest`. The banner carries the mangled name (the parameter
+// types are appended after `@`), while what a user types on a command line, and
+// what a `--fn=` / `--phorm-fn` argument holds, is the bare one.
+//
+// It lives here so every tool reading the `; ===== <name> =====` banner gives
+// the same answer to "which function is this" (truncating at `@`, keeping the
+// whole mangled string and substring-matching the header line all differ). The
+// format is emitted by the compiler's dump formatter, so it has one meaning;
+// this is where that meaning is written down.
+export function section_base_name(string_view name) -> string_view {
+    size_t at = find(name, '@');
+    return (at == NPOS) ? name : substr(name, 0, at);
+}
+
+// The section for `fn`, matched on the BARE name. `found` distinguishes "no
+// such function" from a function with an empty body.
+export function find_section(FuncSection[] secs, string_view fn, bool* found) -> FuncSection {
+    FuncSection out;
+    found = false;
+    for secs : s {
+        if (section_base_name(s.name) != fn) { continue; }
+        out = s;
+        found = true;
+        return out;
+    }
+    return out;
+}
+
+export struct MnemonicCounts {
+    int rol;
+    int ror;
+    int shl;
+    int shr;
+    int sar;
+    int mov;
+    int movzx;
+    int lea;
+    int add;
+    int sub;
+    int and_;       // `and` is a reserved word
+    int or_;
+    int xor_;
+    int not_;
+    int cmp;
+    int test;
+    int jcc;        // any j* except jmp
+    int jmp;
+    int call;
+    int push;
+    int pop;
+    int load;
+    int store;
+    int lines;
+    int alu;        // derived: add + sub + and + or + xor + not
+}
+
+// Split a full code dump into per-function sections (also views).
+// Section header marker is "; ===== <name> =====" (emitted by IRGen's
+// dump formatter); the body is everything from the line after the
+// header up to the next marker or EOF.
+export function split_sections(string_view dump) -> FuncSection[] {
+    FuncSection[] out;
+    string_view marker = "; ===== ";
+    string_view marker_end = " =====";
+    string_view nl = "\n";
+    size_t pos = 0;
+    size_t n = len(dump);
+    while (pos < n) {
+        size_t hdr = find(dump, marker, pos);
+        if (hdr == NPOS) { break; }
+        size_t name_start = hdr + len(marker);
+        size_t name_end = find(dump, marker_end, name_start);
+        if (name_end == NPOS) { break; }
+        size_t body_start = find(dump, nl, name_end);
+        if (body_start == NPOS) { break; }
+        ++body_start;
+        size_t body_end = find(dump, marker, body_start);
+        if (body_end == NPOS) { body_end = n; }
+        FuncSection fs;
+        fs.name = substr(dump, name_start, name_end - name_start);
+        fs.body = substr(dump, body_start, body_end - body_start);
+        push(out, fs);
+        pos = body_end;
+    }
+    return out;
+}
+
+// The command that prints `path`'s code as a run compiles it: `exe`'s own compile with
+// `--flag dump-code=<kind>` (ir / asm / bytes) at -O2, as every bench run is, main not run.
+// `imports` adds the imported (module) functions; `phase` >= 0 swaps the script's pipeline
+// for that pass-ladder phase. `vectorize` false compiles it as the scalar comparison does
+// (native_cc's phorm_scalar_flags): what a tool reading it beside scalar C++ must pass.
+export function code_dump_argv(string exe, string path, string kind, bool imports,
+                               int phase, bool vectorize) -> string[] {
+    string[] argv = [exe, "-O2", "--flag", "dump-code=" + kind];
+    if (imports) { push(argv, "--flag"); push(argv, "dump-code-imports=1"); }
+    if (phase >= 0) { push(argv, "--flag"); push(argv, "dump-phase=" + to_string(phase)); }
+    if (!vectorize) { for phorm_scalar_flags() : f { push(argv, f); } }
+    push(argv, path);
+    return argv;
+}
+
+// Run code_dump_argv with this checkout's phorm.exe: the dump, or why there is none (the
+// compile's own stderr).
+export function code_dump(string path, string kind, bool imports, int phase,
+                          bool vectorize) -> Result<string, string> {
+    string[] argv = code_dump_argv(phorm_exe(), path, kind, imports, phase, vectorize);
+    ProcResult<ProcessResult> r = run(&argv, RunOpts());
+    if (r.tag == ProcResult<ProcessResult>::error) {
+        return Result<string, string>::error(`cannot run phorm: {r.error}`);
+    }
+    if (r.ok.exit_code != 0) {
+        return Result<string, string>::error(
+            `dump-code={kind} failed on {path} (exit {r.ok.exit_code}):\n` +
+            bytes_to_string(&r.ok.stderr));
+    }
+    return Result<string, string>::ok(bytes_to_string(&r.ok.stdout));
+}
+
+function _hex_digit(char c) -> int {
+    if (c >= '0' && c <= '9') { return int(c) - int('0'); }
+    if (c >= 'a' && c <= 'f') { return int(c) - int('a') + 10; }
+    if (c >= 'A' && c <= 'F') { return int(c) - int('A') + 10; }
+    return -1;
+}
+
+// The hex value at the start of `s`, and how many digits it took (0 = none).
+function _hex_prefix(string_view s, size_t* digits) -> size_t {
+    size_t v = 0;
+    size_t i = 0;
+    while (i < len(s) && _hex_digit(charAt(s, i)) >= 0) {
+        v = v * 16 + _hex_digit(charAt(s, i));
+        ++i;
+    }
+    *digits = i;
+    return v;
+}
+
+// One `dump-code=bytes` section with every byte its `; reloc` lines name printed as `..`.
+// Those fields hold where things LANDED -- an address, a rel32 to a placed callee -- so two
+// processes with identical code differ there and nowhere else. The reloc lines themselves
+// are kept: they say what each field addresses, and a different target IS a difference.
+export function mask_relocated_bytes(string_view body) -> string {
+    size_t[] starts;
+    size_t[] widths;
+    string_view reloc = "; reloc +0x";
+    for split(body, '\n') : ln {
+        if (len(ln) < len(reloc) || substr(ln, 0, len(reloc)) != reloc) { continue; }
+        string_view rest = substr(ln, len(reloc), len(ln) - len(reloc));
+        size_t digits = 0;
+        size_t off = _hex_prefix(rest, &digits);
+        string_view kind = substr(rest, digits + 1, len(rest) - digits - 1);
+        push(starts, off);
+        push(widths, (len(kind) >= 5 && substr(kind, 0, 5) == string_view("abs64")) ? 8 : 4);
+    }
+    string out = "";
+    for split(body, '\n') : ln {
+        size_t digits = 0;
+        size_t base = _hex_prefix(ln, &digits);
+        bool hexRow = digits == 4 && len(ln) >= 6 && charAt(ln, 4) == ' ' && charAt(ln, 5) == ' ';
+        if (!hexRow) { out += string(ln); out += "\n"; continue; }
+        out += string(substr(ln, 0, 6));
+        size_t p = 6;
+        size_t k = 0;
+        while (p + 2 <= len(ln)) {
+            size_t at = base + k;
+            bool masked = false;
+            for 0..len(starts) : r {
+                if (at >= starts[r] && at < starts[r] + widths[r]) { masked = true; }
+            }
+            out += masked ? ".." : string(substr(ln, p, 2));
+            out += " ";
+            p += 3;
+            ++k;
+        }
+        out += "\n";
+    }
+    return out;
+}
+
+// Extract the leading mnemonic from a FASM line (one view, no '\n').
+// Skips:
+//   - empty / whitespace-only lines
+//   - comment lines (start with ';' after whitespace)
+//   - label lines (alphanumeric word followed by ':' as the only
+//     content past whitespace)
+//   - FASM directives (`format`, `use64`, `section`, etc.) — handled
+//     by the mnemonic-table miss in analyze_section: anything not in
+//     the table is silently dropped, so directives don't pollute
+//     counts.
+// Returns an empty view if no mnemonic is present.
+function extract_mnemonic(string_view line) -> string_view {
+    size_t n = len(line);
+    size_t i = 0;
+    while (i < n && (charAt(line, i) == ' ' || charAt(line, i) == '\t')) {
+        ++i;
+    }
+    if (i >= n) { return substr(line, n); }   // empty view
+    char c = charAt(line, i);
+    if (c == ';') { return substr(line, n); }   // comment
+    size_t start = i;
+    // LABEL CHECK FIRST, over the IDENTIFIER charset -- not the mnemonic scan.
+    // A label may contain '.', '_' and digits (`rangefor.cond.b5:`), so an
+    // alphabetic-only scan stops at the first dot, never reaches the ':', and
+    // the line is then counted as an INSTRUCTION whose mnemonic is the text
+    // before that dot (a phantom "rangefor" opcode). A loop nest emits
+    // `rangefor.cond:` once per level, and the `.bN` uniquing suffix on the JIT
+    // listing dots plain `entry:` labels as well.
+    size_t idEnd = i;
+    while (idEnd < n) {
+        char idc = charAt(line, idEnd);
+        bool is_ident = (idc >= 'a' && idc <= 'z') || (idc >= 'A' && idc <= 'Z')
+                     || (idc >= '0' && idc <= '9')
+                     || idc == '.' || idc == '_' || idc == '$' || idc == '@';
+        if (!is_ident) { break; }
+        ++idEnd;
+    }
+    size_t afterId = idEnd;
+    while (afterId < n && (charAt(line, afterId) == ' ' || charAt(line, afterId) == '\t')) {
+        ++afterId;
+    }
+    // The ':' must follow the LEADING token, so a segment override inside an
+    // operand (`mov rax, gs:[0x1480]`) is unaffected: there the leading token
+    // is `mov` and the ':' sits far past it.
+    if (idEnd > start && afterId < n && charAt(line, afterId) == ':') {
+        return substr(line, n);   // label line, not an instruction
+    }
+    while (i < n) {
+        char ch = charAt(line, i);
+        bool is_alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        if (!is_alpha) { break; }
+        ++i;
+    }
+    if (i == start) { return substr(line, n); }
+    return substr(line, start, i - start);
+}
+
+// Classify a `mov` line as: 0 = plain mov, 1 = load (mov reg, [mem]),
+// 2 = store (mov [mem], reg). Heuristic: '[' before the comma → store;
+// after → load; no '[' → plain reg-to-reg or reg-to-imm.
+function classify_mov(string_view line) -> int {
+    size_t lb = find(line, '[');
+    if (lb == NPOS) { return 0; }
+    size_t comma = find(line, ',');
+    if (comma == NPOS) { return 0; }
+    if (lb < comma) { return 2; }
+    return 1;
+}
+
+export function analyze_section(FuncSection fs) -> MnemonicCounts {
+    MnemonicCounts c;
+    string_view body = fs.body;
+    string_view nl = "\n";
+    size_t n = len(body);
+    size_t pos = 0;
+    while (pos < n) {
+        size_t nlp = find(body, nl, pos);
+        size_t end = (nlp == NPOS) ? n : nlp;
+        string_view line = substr(body, pos, end - pos);
+        pos = (nlp == NPOS) ? n : (nlp + 1);
+        string_view mnem = extract_mnemonic(line);
+        if (empty(mnem)) { continue; }
+        ++c.lines;
+        // Compare against known mnemonics. Anything else is a FASM
+        // directive or an instruction we don't track (silently
+        // dropped — see Python tool's PATTERNS for parity).
+        if      (mnem == "rol")    { ++c.rol; }
+        else if (mnem == "ror")    { ++c.ror; }
+        else if (mnem == "shl" || mnem == "sal") { ++c.shl; }
+        else if (mnem == "shr")    { ++c.shr; }
+        else if (mnem == "sar")    { ++c.sar; }
+        else if (mnem == "mov")    {
+            ++c.mov;
+            int kind = classify_mov(line);
+            if      (kind == 1) { ++c.load; }
+            else if (kind == 2) { ++c.store; }
+        }
+        else if (mnem == "movzx" || mnem == "movsxd") { ++c.movzx; }
+        else if (mnem == "lea")    { ++c.lea; }
+        else if (mnem == "add")    { ++c.add;  ++c.alu; }
+        else if (mnem == "sub")    { ++c.sub;  ++c.alu; }
+        else if (mnem == "and")    { ++c.and_; ++c.alu; }
+        else if (mnem == "or")     { ++c.or_;  ++c.alu; }
+        else if (mnem == "xor")    { ++c.xor_; ++c.alu; }
+        else if (mnem == "not")    { ++c.not_; ++c.alu; }
+        else if (mnem == "cmp")    { ++c.cmp; }
+        else if (mnem == "test")   { ++c.test; }
+        else if (mnem == "jmp")    { ++c.jmp; }
+        else if (mnem == "call")   { ++c.call; }
+        else if (mnem == "push")   { ++c.push; }
+        else if (mnem == "pop")    { ++c.pop; }
+        else if (charAt(mnem, 0) == 'j') { ++c.jcc; }   // any other j* — jcc family
+    }
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// One function's body, from EITHER dump format
+// ---------------------------------------------------------------------------
+//
+// Phorm side: the compiler's own `; ===== name =====` banner, via
+// split_sections above. Native side: gas `.s`, from the label to the first
+// end-of-function directive.
+//
+// It lives HERE rather than privately in a tool for the reason given at
+// section_base_name: one reader, one answer to "which function is this". The
+// native half carries the same hazard in sharper form -- the label is the MANGLED symbol
+// (`"?binary_search@@YA_JPEAHH0HH@Z":` under MSVC-style mangling), so an
+// exact-name match silently finds NOTHING and reads as "no such function".
+// The rule is: a line that ENDS in ':', does NOT start with '.', and CONTAINS
+// the wanted name.
+// The assembler comment stripped, and the line trimmed. Done BEFORE any
+// structural test: clang emits `"?cp_run@@YA_JHH@Z":   # @"?cp_run@@..."`, whose
+// line does not end in ':', so without this the function is silently "not found".
+export function strip_asm_comment(string raw) -> string {
+    string s = raw;
+    size_t h = find(s, string(" #"));
+    if (h != NPOS) { s = substr(s, 0, h); }
+    size_t d = find(s, string(" //"));
+    if (d != NPOS) { s = substr(s, 0, d); }
+    return trim(s);
+}
+
+// Whitespace-separated fields of `s`.
+export function asm_tokens_ws(string s) -> string[] {
+    string[] out;
+    string cur;
+    for 0..len(s) : i {
+        char c = charAt(s, i);
+        if (c == ' ' || c == '\t') {
+            if (!empty(cur)) { push(out, cur); cur = ""; }
+            continue;
+        }
+        push_back(&cur, c);
+    }
+    if (!empty(cur)) { push(out, cur); }
+    return out;
+}
+
+export function asm_word_at(string s, size_t n) -> string {
+    string[] w = asm_tokens_ws(s);
+    return (n < len(w)) ? w[n] : string("");
+}
+
+// `att` selects the native reader; false reads the Phorm banner format.
+export function extract_function(string text, string want, bool att) -> string[] {
+    string[] body;
+    if (!att) {
+        bool found = false;
+        FuncSection s = find_section(split_sections(text), want, &found);
+        if (!found) { return body; }
+        for split(string(s.body), '\n') : lv { push(body, string(lv)); }
+        // split leaves a trailing empty element when the body ends in a
+        // newline, which would count as an instruction downstream.
+        if (!empty(body) && empty(trim(body[len(body) - 1]))) { pop(body); }
+        return body;
+    }
+    bool on = false;
+    for split(text, '\n') : lv {
+        string raw = lv;
+        string s = strip_asm_comment(raw);
+        if (!on) {
+            if (ends_with(s, string(":")) && contains(s, want)
+                && !starts_with(s, string("."))) { on = true; }
+            continue;
+        }
+        string w = asm_word_at(s, 0);
+        if (!empty(body) && (w == ".size" || w == ".globl" || w == ".def"
+                             || w == ".seh_endproc" || w == ".ident")) { break; }
+        push(body, raw);
+    }
+    return body;
+}

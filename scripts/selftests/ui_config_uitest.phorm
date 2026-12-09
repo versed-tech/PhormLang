@@ -1,0 +1,896 @@
+// Config parsing and binding application. Pure, so it gates headlessly.
+//
+// The bulk of this is about PROBLEM REPORTING rather than happy-path parsing.
+// A config file multiplies the ways a binding can silently do nothing -- a
+// typo'd action id binds nothing, a typo'd key spec parses to nothing, two
+// actions on one chord means one never fires -- and each looks exactly like an
+// unimplemented feature from the outside.
+
+import std;
+import ui;
+import ui_cmd;
+import ui_config;
+import ui_style;
+// For BASE_STYLES: a few assertions are about what the DEFAULT PACK says (a card
+// carries no stroke), as distinct from what a config overrode.
+import ui_pack;
+import testkit;   // eq_i / eq_s / eq_z / ok, and the result line via #on_exit
+
+// A parsed colour, read where the parser puts it.
+//
+// The Theme is a CACHE the core refills from the style table each frame, so a colour
+// written there is overwritten before anything paints -- the config's edits go to
+// `styleOverrides` instead, as ordinary styles that win by being appended after the
+// pack's.
+//
+// Keyed by TOKEN so these assertions still read as "this role got this colour", and
+// so the token-to-name map stays in the one place that owns it.
+// What a config's overrides say a NAME resolves to, on their own -- no pack
+// underneath, which is what makes these assertions about the config rather than
+// about the default look.
+//
+// BY NAME: a config's `theme` keys are these words.
+function cfg_fg(UiConfig* c, string name) -> u32 {
+    string[] none;
+    return style_resolve(&c.styleOverrides, name, none, 14, 8).fg;
+}
+
+function cfg_bg(UiConfig* c, string name) -> u32 {
+    string[] none;
+    return style_resolve(&c.styleOverrides, name, none, 14, 8).bg;
+}
+
+// Geometry, for the `chrome` and `focus` sections.
+function cfg_radius(UiConfig* c, string name) -> i32 {
+    string[] none;
+    return style_resolve(&c.styleOverrides, name, none, 14, 8).cornerRadius.tl;
+}
+function cfg_padding(UiConfig* c, string name) -> Edges {
+    string[] none;
+    return style_resolve(&c.styleOverrides, name, none, 14, 8).padding;
+}
+function cfg_outline(UiConfig* c, string name) -> i32 {
+    string[] none;
+    return style_resolve(&c.styleOverrides, name, none, 14, 8).outlineWidth.top;
+}
+// Did the file mention this name at all? An override table only holds what was
+// stated, so "absent" is a real and checkable answer -- and the one that says a
+// pack underneath still gets its say.
+function cfg_mentions(UiConfig* c, string name) -> bool {
+    for 0..len(c.styleOverrides.styles) : i {
+        if (c.styleOverrides.styles[i].name == name) { return true; }
+    }
+    return false;
+}
+
+// The unqualified entry a table holds for a name, unresolved -- so its `set` bits
+// can be read. WHICH PROPERTIES WERE STATED is a different question from what
+// they resolve to, and for an override table it is usually the interesting one:
+// an unset colour resolves to zero, which is indistinguishable from someone
+// deliberately setting transparent.
+//
+// Returns an empty style when the name is absent, so a caller testing a bit gets
+// "not set" rather than having to check twice.
+function style_of_name(StyleTable* t, string name) -> Style {
+    for 0..len(t.styles) : i {
+        if (t.styles[i].name == name && len(t.styles[i].qualifiers) == 0) {
+            return t.styles[i];
+        }
+    }
+    return name;
+}
+
+int _ran = 0;
+
+function noop(u8* c) -> void { _ran += 1; }
+
+// Does any problem mention this text?
+function mentions(string[] problems, string needle) -> bool {
+    for (size_t i = 0; i < len(problems); ++i) {
+        if (contains(problems[i], needle)) { return true; }
+    }
+    return false;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- defaults when nothing is overridden -------------------------------
+    {
+        UiConfig c = parse_config("{}");
+        fails += eq_i("no problems for an empty object", int(len(c.problems)), 0);
+        fails += eq_i("default font size", c.font.size, 18);
+        // OFF by default: the chain is a CRT emulation and it fights the text.
+        fails += ok("default effects off", !c.effects.enabled);
+        // The preset survives the switch. Zeroing the parameters instead would
+        // make "enabled": true an identity pass that appears to do nothing, and
+        // send whoever tried it looking for a broken shader.
+        fails += ok("but the CRT preset is still there",
+                    effects_knob(&c.effects, "uAberration", 0.0) > float(0.0)
+                    && effects_knob(&c.effects, "uScanline", 0.0) > float(0.0));
+        fails += eq_i("no key overrides", int(len(c.keys)), 0);
+        fails += eq_s("default profile is off", c.effects.profile, "off");
+    }
+
+    // --- FX profiles -------------------------------------------------------
+    // The chain is four independent uniforms, so "effects" and "CRT" are not
+    // the same word. These pin that: `reading` must zero exactly the two terms
+    // that fight glyph edges and keep the two that do not.
+    {
+        bool known = false;
+        EffectsConfig off = effects_profile("off", &known);
+        fails += ok("off is a known profile", known);
+        fails += ok("off is disabled", !off.enabled);
+
+        EffectsConfig crt = effects_profile("crt", &known);
+        fails += ok("crt is a known profile", known);
+        fails += ok("crt is enabled", crt.enabled);
+        // off and crt differ ONLY in the switch: the values are retro and the
+        // boolean chooses whether you see them.
+        fails += ok("crt is off plus the switch",
+                    effects_knob(&crt, "uScanline", float(-1.0))
+                        == effects_knob(&off, "uScanline", float(-2.0))
+                    && effects_knob(&crt, "uGlow", float(-1.0))
+                        == effects_knob(&off, "uGlow", float(-2.0))
+                    && effects_knob(&crt, "uVignette", float(-1.0))
+                        == effects_knob(&off, "uVignette", float(-2.0))
+                    && effects_knob(&crt, "uAberration", float(-1.0))
+                        == effects_knob(&off, "uAberration", float(-2.0)));
+
+        EffectsConfig rd = effects_profile("reading", &known);
+        fails += ok("reading is a known profile", known);
+        fails += ok("reading is enabled", rd.enabled);
+        fails += ok("reading kills the scanline",
+                    effects_knob(&rd, "uScanline", 1.0) == float(0.0));
+        fails += ok("reading kills the aberration",
+                    effects_knob(&rd, "uAberration", 1.0) == float(0.0));
+        // Kept, and quieter than the retro preset -- if these ever crept up to
+        // the CRT values the profile would have stopped meaning anything.
+        fails += ok("reading keeps a little glow",
+                    effects_knob(&rd, "uGlow", 0.0) > float(0.0)
+                    && effects_knob(&rd, "uGlow", 0.0)
+                        < effects_knob(&crt, "uGlow", 0.0));
+        fails += ok("reading keeps a little vignette",
+                    effects_knob(&rd, "uVignette", 0.0) > float(0.0)
+                    && effects_knob(&rd, "uVignette", 0.0)
+                        < effects_knob(&crt, "uVignette", 0.0));
+        // OVERRIDING DID NOT APPEND. `reading` sets four values the baseline
+        // already had, so a `set_knob` that pushed instead of replacing would
+        // leave eight entries and upload the stale ones after the new ones.
+        fails += eq_i("a profile overrides rather than appends",
+                      int(len(rd.knobs)), int(len(off.knobs)));
+
+        EffectsConfig bogus = effects_profile("sepia", &known);
+        fails += ok("an unknown profile says so", !known);
+        fails += eq_s("and falls back to off", bogus.profile, "off");
+    }
+    {
+        UiConfig c = parse_config("{ \"effects\": { \"profile\": \"reading\" } }");
+        fails += eq_i("a good profile is not a problem", int(len(c.problems)), 0);
+        fails += eq_s("profile name recorded", c.effects.profile, "reading");
+        fails += ok("profile turned effects on", c.effects.enabled);
+        fails += ok("profile zeroed the scanline",
+                    effects_knob(&c.effects, "uScanline", 1.0) == float(0.0));
+    }
+    {
+        // ORDERING, and the reason the profile is read first: a file that names
+        // a profile AND a value must get both. Reading the profile last would
+        // silently discard the explicit glow.
+        UiConfig c = parse_config(
+            "{ \"effects\": { \"profile\": \"reading\", \"glow\": 0.5 } }");
+        fails += eq_i("profile plus override is clean", int(len(c.problems)), 0);
+        // `glow` in the file, `uGlow` in the shader: the key is the uniform
+        // without its prefix, derived rather than looked up in a table.
+        fails += ok("the explicit value won",
+                    effects_knob(&c.effects, "uGlow", 0.0) == float(0.5));
+        fails += ok("the rest of the profile survived",
+                    effects_knob(&c.effects, "uScanline", 1.0) == float(0.0)
+                    && c.effects.enabled);
+    }
+    {
+        // A KNOB THIS MODULE HAS NEVER HEARD OF: someone hot-reloading a shader
+        // that declares `uCurvature` must be able to drive it from a config.
+        UiConfig c = parse_config(
+            "{ \"effects\": { \"curvature\": 0.4 } }");
+        fails += eq_i("an unknown uniform is not a problem", int(len(c.problems)), 0);
+        fails += ok("it becomes a knob under the shader's name",
+                    effects_knob(&c.effects, "uCurvature", float(-1.0))
+                        == float(0.4));
+        // And it did not disturb the built-in ones.
+        fails += ok("the preset knobs are untouched",
+                    effects_knob(&c.effects, "uGlow", 0.0) > float(0.0));
+    }
+    {
+        // The switch is still a key, so a profile can be selected and left off.
+        UiConfig c = parse_config(
+            "{ \"effects\": { \"profile\": \"crt\", \"enabled\": false } }");
+        fails += ok("explicit enabled beats the profile", !c.effects.enabled);
+        fails += ok("but the crt values are loaded",
+                    effects_knob(&c.effects, "uAberration", 0.0) > float(0.0));
+    }
+    {
+        UiConfig c = parse_config("{ \"effects\": { \"profile\": \"sepia\" } }");
+        fails += ok("unknown profile reported", mentions(c.problems, "unknown profile"));
+        fails += ok("and the default is kept", !c.effects.enabled);
+    }
+    {
+        // WHAT THE OPEN SET COSTS. A key is not checked against a fixed list,
+        // because the section has to carry a uniform from a shader it has never
+        // seen, so a misspelling is not reported AS a misspelling. It is still
+        // TYPE-checked: `"profil": "reading"` is caught, because a knob's value
+        // must be a number. Only a misspelling that is also a plausible knob
+        // escapes: `"vignetting": 0.2` is inert, as a uniform no shader declares is.
+        UiConfig c = parse_config("{ \"effects\": { \"profil\": \"reading\" } }");
+        fails += ok("a misspelling with the wrong type is still caught",
+                    mentions(c.problems, "expected a number"));
+
+        UiConfig v = parse_config("{ \"effects\": { \"vignetting\": 0.2 } }");
+        fails += eq_i("a misspelling that looks like a knob is now inert",
+                      int(len(v.problems)), 0);
+        fails += ok("and it landed as one nothing will read",
+                    effects_knob(&v.effects, "uVignetting", float(-1.0))
+                        == float(0.2));
+        // The report that DOES still fire, for the mistake in the same family.
+        UiConfig p = parse_config("{ \"effects\": { \"profile\": \"sepia\" } }");
+        fails += ok("but a bad profile name is still caught",
+                    mentions(p.problems, "unknown profile"));
+    }
+    {
+        // Backward compatibility: this still asks for the retro look.
+        UiConfig c = parse_config("{ \"effects\": { \"enabled\": true } }");
+        fails += ok("bare enabled still turns on", c.effects.enabled);
+        fails += ok("bare enabled still means retro",
+                    effects_knob(&c.effects, "uAberration", 0.0) > float(0.0));
+    }
+
+    // --- theme packs -------------------------------------------------------
+    // A pack is the whole skin behind one name: role colours, look chrome and
+    // the FX profile. Layout, panes, keys and font are NOT the skin's.
+    {
+        UiConfig def = UiConfig();
+        fails += eq_s("the default pack is named", def.themePack, "quiet-dark");
+        fails += ok("and it is a built-in", def.themePackBuiltin);
+
+        UiConfig c;
+        bool known = false;
+        ui_pack_apply(&c, "quiet-dark", &known);
+        fails += ok("quiet-dark is a known pack", known);
+        // QUIET-DARK IS THE BAKED DEFAULT, so selecting it means "add nothing":
+        // `BASE_STYLES` already is this pack. Asserted as an EMPTY override table,
+        // which catches an arm that restates the ladder and becomes a second copy
+        // free to drift from the pack text the build parses.
+        fails += eq_i("quiet-dark adds no overrides -- it IS the baked default",
+                      int(len(c.styleOverrides.styles)), 0);
+        fails += ok("and its effects are off", !c.effects.enabled);
+
+        ui_pack_apply(&c, "crt-dark", &known);
+        fails += ok("crt-dark is a known pack", known);
+        fails += ok("crt-dark turns the chain on", c.effects.enabled);
+        // Deliberately the SAME colours: the retro look is an FX profile over
+        // quiet-dark, not a second colour table free to drift from it.
+        fails += eq_i("crt-dark keeps quiet-dark's ladder, adding nothing",
+                      int(len(c.styleOverrides.styles)), 0);
+
+        ui_pack_apply(&c, "nord", &known);
+        fails += ok("an unbuilt pack name says so", !known);
+    }
+    {
+        UiConfig c = parse_config("{ \"themePack\": \"crt-dark\" }");
+        fails += eq_i("selecting a pack is not a problem", int(len(c.problems)), 0);
+        fails += eq_s("the name is recorded", c.themePack, "crt-dark");
+        fails += ok("resolved from a built-in", c.themePackBuiltin);
+        fails += ok("and the pack applied", c.effects.enabled);
+    }
+    {
+        // An unknown name is NOT an error here: only the app can look in
+        // themes/ for a file by that name, so the request is recorded and the
+        // app decides. Reporting it here would flag every file pack as a typo.
+        UiConfig c = parse_config("{ \"themePack\": \"nord\" }");
+        fails += eq_i("an unresolved pack is left to the app", int(len(c.problems)), 0);
+        fails += eq_s("but the request survives", c.themePack, "nord");
+        fails += ok("flagged as not built in", !c.themePackBuiltin);
+    }
+    {
+        // ORDERING: the pack is a starting point, the file's own keys are
+        // tweaks ON TOP. Applying the pack afterwards would discard them.
+        UiConfig c = parse_config(
+            "{ \"themePack\": \"crt-dark\", \"effects\": { \"profile\": \"off\" } }");
+        fails += ok("a later key overrides the pack", !c.effects.enabled);
+    }
+    {
+        // A PACK FILE is a config cut down to the look sections, parsed by the
+        // same code, so a key cannot mean two things.
+        UiConfig c = UiConfig();
+        parse_pack(
+            "{ \"name\": \"test\", \"theme\": { \"accent\": \"#123456\" },"
+            "  \"chrome\": { \"cardThickness\": 2 },"
+            "  \"effects\": { \"profile\": \"crt\" } }", &c);
+        fails += eq_i("a good pack file is clean", int(len(c.problems)), 0);
+        fails += eq_i("pack colours apply", int(cfg_fg(&c, "accent")),
+                      int(color_rgb(0x12, 0x34, 0x56)));
+        fails += eq_i("pack chrome applies", cfg_outline(&c, "card"), 2);
+        fails += ok("pack effects apply", c.effects.enabled);
+    }
+    {
+        // A pack carrying layout or bindings is someone expecting a pack to do
+        // what packs do not do -- reported, not ignored.
+        UiConfig c = UiConfig();
+        parse_pack("{ \"keys\": { \"a.b\": \"ctrl+p\" }, \"window\": { \"width\": 20 } }", &c);
+        fails += ok("a pack cannot carry keys", mentions(c.problems, "not a pack section"));
+        fails += eq_i("and the window is untouched", c.window.width, 1280);
+    }
+    {
+        UiConfig c = UiConfig();
+        parse_pack("{ not json", &c);
+        fails += ok("a broken pack file is reported", mentions(c.problems, "pack"));
+    }
+    {
+        // A FILE PACK SITS BETWEEN THE DEFAULTS AND THE READER'S OWN KEYS. Applied
+        // after parsing, a pack's `effects` would override a config that had
+        // explicitly asked for something else.
+        UiConfig c = parse_config_with_pack(
+            "{ \"effects\": { \"profile\": \"crt\" } }",
+            "{ \"effects\": { \"profile\": \"reading\" },"
+                   "  \"theme\": { \"accent\": \"#010203\" } }");
+        fails += ok("the reader's key beats the pack's", c.effects.enabled);
+        fails += ok("and it is crt, not reading",
+                    effects_knob(&c.effects, "uAberration", 0.0) > float(0.0));
+        // The pack still supplies everything the config did NOT speak to.
+        fails += eq_i("the pack's colours still land",
+                      int(cfg_fg(&c, "accent")),
+                      int(color_rgb(0x01, 0x02, 0x03)));
+    }
+    {
+        // A file pack BEATS a built-in of the same name: that is what makes
+        // dropping themes/quiet-dark.json a re-skin rather than a no-op.
+        UiConfig c = parse_config_with_pack(
+            "{ \"themePack\": \"quiet-dark\" }",
+            "{ \"theme\": { \"surface\": { \"bg\": \"#101112\" } } }");
+        // `surface` is the config's word for the style the kit calls `card`.
+        fails += eq_i("the file overrides the built-in ladder",
+                      int(cfg_bg(&c, "card")),
+                      int(color_rgb(0x10, 0x11, 0x12)));
+    }
+
+    // --- comments are ignored wherever they appear -------------------------
+    {
+        UiConfig c = parse_config(
+            "{ \"comment\": \"top\", \"keys\": { \"comment\": \"section\", \"a.b\": \"ctrl+p\" } }");
+        fails += eq_i("comment keys cause no problems", int(len(c.problems)), 0);
+        fails += eq_i("comment is not a binding", int(len(c.keys)), 1);
+        fails += eq_s("the real binding survived", c.keys[0].action, "a.b");
+
+        // A SECOND note in one object. The exemption is a prefix, not the exact
+        // word, so a section that has two things to explain can say both.
+        // Checked in the THEME and at the ROOT because those are two of the four
+        // places a key is validated, and the bug is that they drift.
+        UiConfig c2 = parse_config(
+            "{ \"comment\": \"one\", \"comment2\": \"two\","
+            " \"theme\": { \"comment\": \"a\", \"comment_colors\": \"b\","
+            " \"accent\": \"#112233\" } }");
+        fails += eq_i("a second comment is not a problem", int(len(c2.problems)), 0);
+        // And the setting beside them still applied, so the prefix is skipping
+        // notes rather than swallowing the section.
+        fails += eq_i("the real role survived", int(cfg_fg(&c2, "accent")),
+                      int(color_rgb(0x11, 0x22, 0x33)));
+    }
+
+    // --- a binding may be a string, an object, or null ---------------------
+    {
+        UiConfig c = parse_config(
+            "{ \"keys\": { \"a.s\": \"ctrl+s\","
+            " \"a.o\": { \"key\": \"ctrl+k ctrl+s\", \"comment\": \"chord\" },"
+            " \"a.n\": null } }");
+        fails += eq_i("three forms parsed", int(len(c.keys)), 3);
+        fails += eq_i("no problems", int(len(c.problems)), 0);
+        int unbinds = 0;
+        for (size_t i = 0; i < len(c.keys); ++i) {
+            if (c.keys[i].unbind) { unbinds += 1; }
+        }
+        fails += eq_i("null is an unbind", unbinds, 1);
+    }
+
+    // --- a binding may name the KEYMAP it belongs to ------------------------
+    //
+    // Which keymap a binding lives in is a rebinding decision like the key
+    // itself, so it belongs beside it in the config rather than in the program.
+    // Empty means "leave the command where it was registered", which is what
+    // almost every binding wants -- a config that had to repeat the context
+    // would be one more thing to get out of step.
+    {
+        UiConfig c = parse_config(
+            "{ \"keys\": { \"a.s\": \"ctrl+s\","
+            " \"a.o\": { \"key\": \"ctrl+l\", \"context\": \"log\" } } }");
+        fails += eq_i("both parsed", int(len(c.keys)), 2);
+        fails += eq_i("no problems", int(len(c.problems)), 0);
+        int withCtx = 0;
+        int without = 0;
+        for (size_t i = 0; i < len(c.keys); ++i) {
+            if (len(c.keys[i].context) > 0) { withCtx += 1; } else { without += 1; }
+        }
+        fails += eq_i("one names a keymap", withCtx, 1);
+        fails += eq_i("the other leaves it alone", without, 1);
+    }
+
+    // A context of the wrong type or empty is REPORTED, not ignored. The whole
+    // reason this module exists: a binding that goes nowhere is inert, and
+    // inert looks exactly like an unimplemented feature.
+    {
+        UiConfig c = parse_config(
+            "{ \"keys\": { \"a.o\": { \"key\": \"ctrl+l\", \"context\": 7 } } }");
+        fails += eq_i("a non-string context is a problem", int(len(c.problems)), 1);
+        fails += eq_i("and the binding is dropped", int(len(c.keys)), 0);
+    }
+    {
+        UiConfig c = parse_config(
+            "{ \"keys\": { \"a.o\": { \"key\": \"ctrl+l\", \"context\": \"\" } } }");
+        fails += eq_i("an empty context is a problem", int(len(c.problems)), 1);
+        fails += eq_i("and the binding is dropped", int(len(c.keys)), 0);
+    }
+
+    // --- numbers: JSON int OR float ----------------------------------------
+    // "size": 18 is an Int and "delay": 0.35 a Float; requiring "18.0" for a
+    // font size would be a gratuitous trap.
+    {
+        UiConfig c = parse_config(
+            "{ \"font\": { \"size\": 24 }, \"repeat\": { \"delay\": 0.5, \"interval\": 1 } }");
+        fails += eq_i("int accepted for size", c.font.size, 24);
+        fails += eq_i("no problems for mixed numeric forms", int(len(c.problems)), 0);
+        fails += ok("float read", c.repeat.delay > float(0.49) && c.repeat.delay < float(0.51));
+        fails += ok("int read as a number", c.repeat.interval > float(0.99));
+    }
+
+    // --- whichKey ----------------------------------------------------------
+    {
+        // Defaults exist without a file saying anything, so the popup works
+        // out of the box and `enabled` is not an opt-in nobody finds.
+        UiConfig c = parse_config("{ }");
+        fails += ok("default delay is half a second",
+                    c.whichKey.delay > 0.49 && c.whichKey.delay < 0.51);
+        fails += ok("and it is on by default", c.whichKey.enabled);
+    }
+    {
+        UiConfig c = parse_config(
+            "{ \"whichKey\": { \"delay\": 1.25, \"enabled\": false } }");
+        fails += ok("delay overridden",
+                    c.whichKey.delay > 1.24 && c.whichKey.delay < 1.26);
+        fails += ok("enabled overridden", !c.whichKey.enabled);
+        fails += eq_i("no problems for a well-formed section", int(len(c.problems)), 0);
+    }
+    {
+        // A negative delay is a typo, not a request to show instantly. It is
+        // REPORTED rather than clamped, and the default survives -- a silently
+        // clamped 0 would flash the popup on every chord with nothing to say why.
+        UiConfig c = parse_config("{ \"whichKey\": { \"delay\": -1 } }");
+        fails += ok("negative delay reported",
+                    mentions(c.problems, "must not be negative"));
+        fails += ok("and the default is kept", c.whichKey.delay > 0.49);
+    }
+    {
+        UiConfig c = parse_config("{ \"whichkey\": { \"delay\": 1 } }");
+        fails += ok("the section name is case-sensitive like every other",
+                    mentions(c.problems, "unknown section"));
+    }
+
+    // --- the known-section set is DERIVED, not restated --------------------
+    // The unknown-section report learns its vocabulary from the readers, so a
+    // section whose reader exists but whose registration was forgotten would be
+    // reported as unknown -- a valid file rejected. Naming every section at once
+    // is what catches that.
+    {
+        UiConfig c = parse_config(
+            "{ \"themePack\": \"quiet-dark\", \"keys\": {}, \"repeat\": {},"
+            " \"whichKey\": {}, \"font\": {}, \"effects\": {}, \"window\": {},"
+            " \"layout\": {}, \"chrome\": {}, \"focus\": {}, \"theme\": {} }");
+        fails += ok("every section a reader knows is accepted",
+                    !mentions(c.problems, "unknown section"));
+        fails += eq_i("and a file naming them all is clean", int(len(c.problems)), 0);
+    }
+    {
+        // The same property for a pack, whose vocabulary is deliberately smaller.
+        UiConfig c = parse_config_with_pack(
+            "{ }",
+            "{ \"name\": \"p\", \"theme\": {}, \"chrome\": {}, \"focus\": {},"
+            " \"effects\": {} }");
+        fails += ok("a pack naming its four sections is clean",
+                    !mentions(c.problems, "not a pack section"));
+        fails += ok("and a pack section the config owns is still refused",
+                    mentions(parse_config_with_pack("{ }",
+                             "{ \"window\": {} }").problems,
+                             "not a pack section"));
+    }
+
+    // --- problems: every one, not just the first ---------------------------
+    {
+        UiConfig c = parse_config(
+            "{ \"keybindings\": {}, \"font\": { \"size\": \"big\" },"
+            " \"keys\": { \"a.b\": \"ctrl+nosuchkey\" } }");
+        fails += ok("unknown section reported", mentions(c.problems, "unknown section"));
+        fails += ok("wrong type reported", mentions(c.problems, "expected a number"));
+        fails += ok("bad key spec reported", mentions(c.problems, "not a valid key spec"));
+        fails += ok("all three collected", len(c.problems) >= size_t(3));
+        // ...and a rejected binding is NOT applied as something arbitrary.
+        fails += eq_i("bad spec produced no binding", int(len(c.keys)), 0);
+    }
+
+    // --- malformed JSON is a problem, not a crash --------------------------
+    {
+        UiConfig c = parse_config("{ this is not json");
+        fails += ok("bad json reported", len(c.problems) >= size_t(1));
+        fails += eq_i("defaults still usable", c.font.size, 18);
+    }
+    {
+        UiConfig c = parse_config("[1, 2, 3]");
+        fails += ok("non-object top level reported",
+                    mentions(c.problems, "top level must be an object"));
+    }
+
+    // --- font size range checked at CONFIG time ----------------------------
+    // gl_set_font_size refuses outside 6..200; catching it here names the file
+    // rather than silently keeping the old size at apply time.
+    {
+        UiConfig c = parse_config("{ \"font\": { \"size\": 900 } }");
+        fails += ok("out-of-range size reported", mentions(c.problems, "out of range"));
+        fails += eq_i("falls back to the default", c.font.size, 18);
+    }
+
+    // --- applying to a registry --------------------------------------------
+    {
+        Registry r = Registry();
+        add_command(&r, "app.quit", "Quit", "ctrl+q", null, noop);
+        add_command(&r, "log.clear", "Clear", "ctrl+l", null, noop);
+
+        UiConfig c = parse_config(
+            "{ \"keys\": { \"app.quit\": \"ctrl+shift+q\", \"log.clear\": null } }");
+        string[] problems = apply_bindings(&r, &c);
+        fails += eq_i("no problems applying valid ids", int(len(problems)), 0);
+
+        int qi = find_command(&r, "app.quit");
+        fails += eq_s("rebound", format_binding(r.commands[size_t(qi)].binding),
+                      "Ctrl+Shift+Q");
+        int li = find_command(&r, "log.clear");
+        fails += eq_i("unbound", int(len(r.commands[size_t(li)].binding)), 0);
+    }
+
+    // An action id that matches nothing is the commonest config typo and the
+    // least visible: it binds nothing and looks like a missing feature.
+    {
+        Registry r = Registry();
+        add_command(&r, "app.quit", "Quit", "ctrl+q", null, noop);
+        UiConfig c = parse_config("{ \"keys\": { \"app.quti\": \"ctrl+x\" } }");
+        string[] problems = apply_bindings(&r, &c);
+        fails += ok("unknown action reported", mentions(problems, "no such command"));
+    }
+
+    // Two commands on one chord: the earlier wins and the later never fires.
+    {
+        Registry r = Registry();
+        add_command(&r, "a.one", "One", "ctrl+d", null, noop);
+        add_command(&r, "a.two", "Two", "ctrl+e", null, noop);
+        UiConfig c = parse_config("{ \"keys\": { \"a.two\": \"ctrl+d\" } }");
+        string[] problems = apply_bindings(&r, &c);
+        fails += ok("duplicate binding reported", mentions(problems, "same binding as"));
+    }
+
+    // --- focus ---------------------------------------------------------------
+    {
+        UiConfig c = parse_config("{ \"focus\": { \"radius\": 7, \"offset\": -2 } }");
+        fails += eq_i("focus problems", int(len(c.problems)), 0);
+        fails += eq_i("focus radius applies", cfg_radius(&c, "focus"), 7);
+        string[] noc;
+        fails += eq_i("focus offset applies",
+                      style_resolve(&c.styleOverrides, "focus", noc, 14, 8).outlineOffset,
+                      -2);
+        // NOTHING ELSE IS MENTIONED, a stronger claim than "still equal to the
+        // default": a config that restates a default still PINS it, silently
+        // overriding whatever pack sits underneath. An override table can say the
+        // config was silent, so that is what is asserted.
+        fails += ok("a focus section does not mention the panel",
+                    !cfg_mentions(&c, "panel"));
+        fails += ok("nor the card", !cfg_mentions(&c, "card"));
+    }
+    {
+        UiConfig c = parse_config("{ }");
+        fails += ok("an empty config overrides nothing at all",
+                    !cfg_mentions(&c, "focus"));
+        fails += eq_i("and adds no styles", int(len(c.styleOverrides.styles)), 0);
+    }
+
+    // --- window / layout / chrome ---------------------------------------------
+    {
+        UiConfig c = parse_config("{ }");
+        // Defaults are asserted because they are a DESIGN CHOICE: the window is a
+        // fixed pixel size so it does not move when the font size changes.
+        fails += eq_i("window defaults to 1280x800", c.window.width * 10000 + c.window.height,
+                      1280 * 10000 + 800);
+        // THE SPACING DEFAULTS ARE THE PACK'S, not the config's, so an empty
+        // config states none of them -- which lets a pack underneath have a say.
+        fails += ok("an empty config states no spacing",
+                    !cfg_mentions(&c, "pane") && !cfg_mentions(&c, "shell"));
+        // The VALUES are asserted where they live. Vertical is tighter than
+        // horizontal deliberately: text carries its own leading, so equal insets
+        // read bottom-heavy -- CSS's two-value form, written in it.
+        string[] noLay;
+        Edges pane = style_resolve(&BASE_STYLES, "pane", noLay, 14, 8).padding;
+        fails += eq_i("the pack's pane padding, horizontal", pane.left, 14);
+        fails += ok("vertical pad is tighter", pane.top < pane.left);
+        fails += ok("and the pair is symmetric",
+                    pane.top == pane.bottom && pane.left == pane.right);
+        ResolvedStyle shell = style_resolve(&BASE_STYLES, "shell", noLay, 14, 8);
+        fails += eq_i("the pack's gap", shell.gap, 8);
+        fails += eq_i("and the shell's margin",
+                      shell.margin.top, 8);
+        // The divider SWITCH, not just its thickness. Default off: negative space
+        // is the separator.
+        fails += ok("dividers default off", !c.layout.dividers);
+    }
+    {
+        UiConfig c = parse_config(
+            "{ \"window\": { \"width\": 1600, \"height\": 900, \"title\": \"X\", \"targetFps\": 120, \"resizable\": false },"
+            "  \"layout\": { \"gap\": 3, \"rootMargin\": 4, \"pad\": [6, 5] },"
+            "  \"chrome\": { \"pad\": 2, \"shadow\": 3, \"scrollbar\": 9, \"panelRadius\": 7 } }");
+        fails += eq_i("a full config yields no problems", int(len(c.problems)), 0);
+        fails += eq_i("window width applies", c.window.width, 1600);
+        fails += eq_i("window fps applies", c.window.targetFps, 120);
+        fails += ok("resizable applies", !c.window.resizable);
+        fails += eq_s("window title applies", c.window.title, "X");
+        // The layout keys land on styles: `gap` and `rootMargin` on `shell`, `pad`
+        // on `pane`.
+        string[] noL2;
+        fails += eq_i("layout gap applies",
+                      style_resolve(&c.styleOverrides, "shell", noL2, 14, 8).gap, 3);
+        fails += eq_i("layout rootMargin applies",
+                      style_resolve(&c.styleOverrides, "shell", noL2, 14, 8).margin.top, 4);
+        Edges lp = style_resolve(&c.styleOverrides, "pane", noL2, 14, 8).padding;
+        fails += eq_i("layout pad applies, vertical", lp.top, 6);
+        fails += eq_i("layout pad applies, horizontal", lp.right, 5);
+        // `chrome.pad` is a pane's content inset, which is the card's padding.
+        string[] noc2;
+        fails += eq_i("chrome pad applies",
+                      style_resolve(&c.styleOverrides, "card", noc2, 14, 8).padding.top,
+                      2);
+        fails += eq_i("chrome panelRadius applies", cfg_radius(&c, "panel"), 7);
+        // A card's stroke is 0 by default -- negative space separates panes -- so
+        // a pack that wants outlined cards needs a way to say so. That is the
+        // PACK's default, so it is asserted against the pack.
+        string[] noc3;
+        fails += eq_i("card stroke is off in the default pack",
+                      style_resolve(&BASE_STYLES, "card", noc3, 14, 8).outlineWidth.top, 0);
+        fails += eq_i("but a card still has a radius",
+                      style_resolve(&BASE_STYLES, "card", noc3, 14, 8).cornerRadius.tl, 6);
+        // UNMENTIONED CHROME IS NOT MENTIONED. "Equal to the kit default" would be
+        // satisfied trivially by a config restating every field -- and restating
+        // is exactly what stops a pack having a say.
+        fails += ok("a chrome section does not mention the divider",
+                    !cfg_mentions(&c, "divider"));
+    }
+    // Every value below is REPORTED and repaired rather than silently taken --
+    // a window of 0x0 or a zero-width scrollbar reads as "the feature is
+    // broken", which is the wrong thing for a typo to look like.
+    {
+        UiConfig c = parse_config("{ \"window\": { \"width\": 10, \"height\": 10 } }");
+        fails += ok("an unusable window size is reported", len(c.problems) > 0);
+        fails += eq_i("and repaired to the default", c.window.width, 1280);
+    }
+    {
+        UiConfig c = parse_config("{ \"window\": { \"targetFps\": 0 } }");
+        fails += ok("a zero fps is reported", len(c.problems) > 0);
+        fails += eq_i("and repaired", c.window.targetFps, 60);
+    }
+    {
+        // Negative spacing is not a style: padding is subtracted from the content
+        // box, so it would grow content past its own pane.
+        //
+        // REPORTED AND IGNORED rather than clamped to 0, which is the rule every
+        // other section follows: a rejected value leaves the PACK's in
+        // place, while clamping would silently pin a 0 the reader never asked for.
+        // The whole `pad` is rejected rather than per-side, since a clamp is what
+        // per-side repair would be.
+        UiConfig c = parse_config("{ \"layout\": { \"pad\": [2, -4], \"gap\": -1 } }");
+        fails += ok("negative spacing is reported", len(c.problems) > 0);
+        fails += ok("and overrides nothing, leaving the pack's values",
+                    !cfg_mentions(&c, "pane") && !cfg_mentions(&c, "shell"));
+    }
+    {
+        // PADDING IS CSS'S SHORTHAND -- 1, 2, 3 or 4 values, same order and
+        // meaning. A config that took 1 and 4 but rejected 2 would be a puzzle
+        // rather than a rule, which is why all four arities exist.
+        UiConfig c1 = parse_config("{ \"layout\": { \"pad\": 7 } }");
+        Edges p1 = cfg_padding(&c1, "pane");
+        fails += ok("one value is all four sides",
+                    p1.top == 7 && p1.right == 7 && p1.bottom == 7 && p1.left == 7);
+
+        UiConfig c1b = parse_config("{ \"layout\": { \"pad\": [7] } }");
+        Edges p1b = cfg_padding(&c1b, "pane");
+        fails += ok("and a one-element array means the same",
+                    p1b.top == 7 && p1b.left == 7);
+
+        UiConfig c3 = parse_config("{ \"layout\": { \"pad\": [1, 2, 3] } }");
+        Edges p3 = cfg_padding(&c3, "pane");
+        fails += ok("three is top, horizontal, bottom",
+                    p3.top == 1 && p3.right == 2 && p3.left == 2 && p3.bottom == 3);
+
+        UiConfig c4 = parse_config("{ \"layout\": { \"pad\": [1, 2, 3, 4] } }");
+        Edges p4 = cfg_padding(&c4, "pane");
+        fails += ok("four runs clockwise from the top",
+                    p4.top == 1 && p4.right == 2 && p4.bottom == 3 && p4.left == 4);
+        fails += eq_i("and all of those are clean", int(len(c4.problems)), 0);
+    }
+    {
+        // A WRONG ARITY IS REPORTED, not guessed at. Five values has no CSS
+        // meaning, so taking the first four would invent an intent the author
+        // never expressed.
+        // "The default survives" means "nothing was overridden": a rejected value
+        // leaves the PACK's in place rather than writing one of its own.
+        UiConfig c5 = parse_config("{ \"layout\": { \"pad\": [1,2,3,4,5] } }");
+        fails += ok("five values is reported", len(c5.problems) > 0);
+        fails += ok("and nothing is overridden", !cfg_mentions(&c5, "pane"));
+
+        UiConfig c0 = parse_config("{ \"layout\": { \"pad\": [] } }");
+        fails += ok("an empty array is reported", len(c0.problems) > 0);
+
+        UiConfig cs = parse_config("{ \"layout\": { \"pad\": [1, \"x\"] } }");
+        fails += ok("a non-number element is reported", len(cs.problems) > 0);
+        fails += ok("and that one overrides nothing either",
+                    !cfg_mentions(&cs, "pane"));
+    }
+    {
+        // THE DIVIDER SWITCH. `chrome.dividerThickness` says how heavy a line
+        // is; this says whether there is one at all, which is what a pack needs
+        // to choose delimiters over negative space.
+        UiConfig c = parse_config("{ \"layout\": { \"dividers\": true } }");
+        fails += ok("dividers can be turned on", c.layout.dividers);
+        fails += eq_i("with no complaint", int(len(c.problems)), 0);
+    }
+    {
+        // CONTROL PADDING IS UNSTATED BY DEFAULT, with no `-1 means auto`
+        // sentinel. These pad a line of TEXT, so they have to grow with the font;
+        // the UNIT says so -- the pack writes `0.34rem` -- so a config that says
+        // nothing leaves a relative value in place.
+        UiConfig c = parse_config("{}");
+        fails += ok("controlPad is unstated by default", !cfg_mentions(&c, "control"));
+        fails += ok("barPad is unstated by default", !cfg_mentions(&c, "tabbar"));
+    }
+    {
+        // AND IT TAKES THE SAME CSS SHORTHAND as every other padding.
+        UiConfig c = parse_config(
+            "{ \"chrome\": { \"controlPad\": [12, 20], \"barPad\": 16 } }");
+        string[] nop;
+        Edges ctl = style_resolve(&c.styleOverrides, "control", nop, 14, 8).padding;
+        Edges bar = style_resolve(&c.styleOverrides, "tabbar", nop, 14, 8).padding;
+        fails += eq_i("controlPad vertical", ctl.top, 12);
+        fails += eq_i("controlPad horizontal", ctl.right, 20);
+        fails += eq_i("barPad all sides", bar.bottom, 16);
+        fails += eq_i("no complaint", int(len(c.problems)), 0);
+    }
+    {
+        // 0 IS A REAL VALUE -- a control with no padding at all. Zero is the value
+        // most likely to be mistaken for "unset" by whatever reads this next.
+        UiConfig c = parse_config("{ \"chrome\": { \"controlPad\": 0 } }");
+        string[] nop0;
+        fails += eq_i("zero padding is honoured",
+                      style_resolve(&c.styleOverrides, "control", nop0, 14, 8).padding.top,
+                      0);
+        fails += ok("and it IS stated, not merely absent", cfg_mentions(&c, "control"));
+        fails += eq_i("and is not a problem", int(len(c.problems)), 0);
+    }
+    {
+        // A NEGATIVE PADDING IS MEANINGLESS and is reported rather than taken: a
+        // file that says so is told and ignored, leaving the pack's value in place.
+        UiConfig c = parse_config("{ \"chrome\": { \"controlPad\": -4 } }");
+        fails += ok("a negative padding is reported", len(c.problems) > 0);
+        fails += ok("and nothing is overridden", !cfg_mentions(&c, "control"));
+    }
+    {
+        UiConfig c = parse_config("{ \"chrome\": { \"scrollbar\": 0 } }");
+        fails += ok("an invisible scrollbar is reported", len(c.problems) > 0);
+        fails += eq_i("and repaired", cfg_outline(&c, "scrollbar"), 6);
+    }
+    {
+        // The section names themselves are validated, which is why they had to
+        // be added to the accept-list as well as to the parser.
+        UiConfig c = parse_config("{ \"windows\": { \"width\": 800 } }");
+        fails += ok("a misspelled section is still reported", len(c.problems) > 0);
+    }
+
+    // --- theme ---------------------------------------------------------------
+    //
+    // "UNTOUCHED" MEANS "UNMENTIONED". "warn still equals the default" would also
+    // be satisfied by a config restating every value, while in fact pinning warn
+    // and overriding whatever pack is underneath. An override table records only
+    // what the file said, so silence is directly observable.
+    {
+        UiConfig c = parse_config("{ \"theme\": { \"error\": \"#102030\" } }");
+        fails += eq_i("theme problems", int(len(c.problems)), 0);
+        // Six digits are OPAQUE. Alpha 0 would mean "inherit", which is the one
+        // thing someone who wrote a colour did not mean.
+        fails += eq_i("rrggbb is opaque", int(cfg_fg(&c, "error")), 0x102030FF);
+        fails += ok("other roles are not mentioned", !cfg_mentions(&c, "warn"));
+    }
+    {
+        UiConfig c = parse_config("{ \"theme\": { \"muted\": \"#01020304\" } }");
+        fails += eq_i("rrggbbaa keeps alpha", int(cfg_fg(&c, "muted")), 0x01020304);
+    }
+    {
+        // null leaves the default alone, matching what null means in `keys`.
+        UiConfig c = parse_config("{ \"theme\": { \"accent\": null } }");
+        fails += eq_i("null theme entry is not a problem", int(len(c.problems)), 0);
+        fails += ok("null overrides nothing", !cfg_mentions(&c, "accent"));
+    }
+    {
+        // The object form: a role that paints. Either key may be omitted, and
+        // setting one must not disturb the other.
+        UiConfig c = parse_config(
+            "{ \"theme\": { \"selection\": { \"bg\": \"#0A0B0C\" } } }");
+        fails += eq_i("object form problems", int(len(c.problems)), 0);
+        fails += eq_i("bg set from object", int(cfg_bg(&c, "selection")), 0x0A0B0CFF);
+        // A bg-only entry must not pin the fg. Checked on the PROPERTY BITS
+        // rather than on the resolved value: resolving an unset fg yields zero,
+        // which is indistinguishable from someone setting it to transparent --
+        // and "did the file speak to this" is the actual question.
+        PropVal fgProbe = PropVal::Fg(0);
+        Style sel = style_of_name(&c.styleOverrides, "selection");
+        fails += ok("fg is not set by a bg-only entry",
+                    !style_has(&sel, prop_index(&fgProbe)));
+
+        UiConfig c2 = parse_config(
+            "{ \"theme\": { \"error\": { \"fg\": \"#010203\", \"bg\": \"#040506\" } } }");
+        fails += eq_i("object fg", int(cfg_fg(&c2, "error")), 0x010203FF);
+        fails += eq_i("object bg", int(cfg_bg(&c2, "error")), 0x040506FF);
+
+        UiConfig c3 = parse_config(
+            "{ \"theme\": { \"error\": { \"fgg\": \"#010203\" } } }");
+        fails += ok("unknown object key reported", mentions(c3.problems, "fg"));
+    }
+    {
+        UiConfig c = parse_config("{ \"theme\": { \"eror\": \"#101010\" } }");
+        // REPORTED, not silently accepted. A style table takes any name, so an
+        // unchecked passthrough would define a style nothing asks for: no
+        // diagnostic, no effect, nothing to find.
+        fails += ok("unknown role reported", mentions(c.problems, "unknown role"));
+        fails += ok("and it defines no style", int(len(c.styleOverrides.styles)) == 0);
+    }
+    {
+        UiConfig c = parse_config("{ \"theme\": { \"error\": \"red\" } }");
+        fails += ok("bad colour reported", mentions(c.problems, "#RRGGBB"));
+        fails += ok("bad colour overrides nothing", !cfg_mentions(&c, "error"));
+    }
+    {
+        // Truncated and non-hex both have to fail, not parse as something.
+        UiConfig c = parse_config("{ \"theme\": { \"error\": \"#12345\" } }");
+        fails += ok("short colour reported", mentions(c.problems, "#RRGGBB"));
+        UiConfig c2 = parse_config("{ \"theme\": { \"error\": \"#gg0000\" } }");
+        fails += ok("non-hex reported", mentions(c2.problems, "#RRGGBB"));
+    }
+
+    // --- layering one config over another -------------------------------------
+    //
+    // Each section overrides only the keys it names, so parsing over a config
+    // instead of over the defaults IS the merge -- there is no separate merge
+    // function to drift from the parser. The caller is a per-workspace ui.json
+    // sitting over a per-user one.
+    {
+        UiConfig user = parse_config(
+            "{ \"window\": { \"title\": \"Mine\", \"width\": 1234 } }");
+        fails += eq_s("the lower layer parses", user.window.title, "Mine");
+
+        UiConfig both = parse_config_over(
+            "{ \"window\": { \"title\": \"Project\" } }", &user);
+        fails += eq_s("a key the upper layer names wins",
+                      both.window.title, "Project");
+        fails += eq_i("a key it does not name is kept, not reset to the default",
+                      both.window.width, 1234);
+    }
+    {
+        // An EMPTY upper layer changes nothing, which is what makes the second file
+        // safe to add to every workspace.
+        UiConfig user = parse_config("{ \"window\": { \"title\": \"Mine\" } }");
+        UiConfig both = parse_config_over("{}", &user);
+        fails += eq_s("an empty layer keeps the one beneath", both.window.title,
+                      "Mine");
+    }
+
+    // No result line here: testkit's #on_exit prints it, which covers every
+    // return path rather than just this one.
+    return fails;
+}

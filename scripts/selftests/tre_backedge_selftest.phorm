@@ -1,0 +1,33 @@
+// Self-test: tail recursion elimination's back-edge copies with DOUBLE arguments.
+//
+// TRE turns a self tail call into a back edge and copies each varying argument into
+// a fresh temp that feeds the loop phi (tail_recursion.cpp). The temps inherit the
+// argument's register class; the copies must be XMM copies when the argument is a
+// double. Permuting the arguments each iteration makes every copy load-bearing, and
+// every value below is exact in binary, so the comparisons are exact.
+import testkit;
+
+function spin(double a, double b, int n) -> double {
+    if (n == 0) { return a * 1000.0 + b; }
+    return spin(b + 0.5, a * 2.0, n - 1);
+}
+
+function acc(double x, int n) -> double {
+    if (n == 0) { return x; }
+    return acc(x * 1.5 + 0.25, n - 1);
+}
+
+// A double and an int trading places through a conversion each step.
+function mix(double d, int i, int n) -> double {
+    if (n == 0) { return d + double(i) * 0.5; }
+    return mix(double(i) + 0.25, int(d) + 3, n - 1);
+}
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+    fails += eq_f("two doubles permuted on the back edge", spin(1.0, 2.0, 5), 11511.0, 0.0);
+    fails += eq_f("double accumulator beside an int counter", acc(1.0, 6), 16.5859375, 0.0);
+    fails += eq_f("double and int exchanged through conversions", mix(1.0, 2, 4), 11.25, 0.0);
+    return fails;
+}

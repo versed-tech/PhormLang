@@ -1,0 +1,61 @@
+// Regression: assigning through operator[] to an element larger than eight
+// bytes.
+//
+// Two defects, both of which presented as a wrong value or an access violation
+// inside `destructor@Array<Cell>*` with a `this` of 0x0000000100000030 -- that
+// number being a 16-byte struct's first two i32 fields read as a pointer.
+//
+// (1) An imported type carries HAS_COPY_CTOR while its cached copyCtor pointer
+//     is still null, because the ci has not been served into this Runtime. The
+//     .pmod load path populates the pointer and the from-source module compile
+//     does not, so a program miscompiles only on the run that compiles the
+//     module. IRGen::serveCopyCtor resolves it at every decision site, as
+//     serveDestructor does for the teardown half.
+//
+// (2) With the copy ctor absent, the operator[] assignment chain must not take
+//     the arm that loads eight bytes, DROPs them as the value, and stores eight
+//     bytes back: that is correct only for an eight-byte handle, so it guards
+//     on size > 8 as the plain element-assignment chain does.
+//
+// Either guard alone repairs this program; they are complementary. A type with
+// a destructor and no copy constructor cannot be copy-assigned at all, so the
+// only way into (2)'s arm is IRGen disagreeing with the type checker about
+// whether a copy ctor exists -- the state (1) creates. (1) stops the
+// disagreement; (2) makes a future one a wrong path rather than memory
+// corruption.
+//
+// The assignment is in a module on purpose: done in the program it passes against
+// a broken compiler. Re-verify an edit by removing the fix, not by reading it.
+import testkit;
+import copyctor_serve_mod;
+
+function main() -> int {
+    int fails = 0;
+
+    // The assignment under test is pool_set, INSIDE the module. Doing it here
+    // instead would not reproduce the defect -- see copyctor_serve_mod.phorm.
+    {
+        Pool p;
+        pool_push(&p, 1, 2);
+
+        // The overwrite under test: the wrong arm stores eight of the sixteen
+        // bytes and DROPs (a,b) as though they were a pointer.
+        pool_set(&p, 0, 3, 4);
+
+        fails += eq_i("assigned element keeps its first field", p.slots[0].a, 3);
+        fails += eq_i("assigned element keeps its second field", p.slots[0].b, 4);
+        // The managed field has to be a DEEP copy: a shallow one aliases the
+        // temporary's buffer, which the temporary then frees.
+        fails += eq_i("the managed field came across", int(len(p.slots[0].items)), 2);
+        fails += eq_i("and holds the new element's values", p.slots[0].items[1], 4);
+
+        // A non-zero index computes the element address rather than reusing the
+        // array base, which is a different lowering of the same store.
+        pool_push(&p, 5, 6);
+        pool_set(&p, 1, 7, 8);
+        fails += eq_i("a non-zero index assigns too", p.slots[1].b, 8);
+        fails += eq_i("without disturbing its neighbour", p.slots[0].a, 3);
+    }
+
+    return fails;
+}

@@ -1,0 +1,612 @@
+// =============================================================================
+// sqlite.phorm — SQLite3 database access, modeled on odbc.phorm.
+//
+// Wraps the SQLite C API (sqlite3.dll) behind a small RAII surface:
+//
+//   Db db = open("data.db")!;                 // RAII; closes on scope exit
+//   db.exec("CREATE TABLE t(id INTEGER, name TEXT)")!;
+//
+//   Stmt ins = db.prepare("INSERT INTO t VALUES(?, ?)")!;
+//   ins.bind_int(1, 7)!;
+//   ins.bind_text(2, "O'Malley")!;            // values are bound, never interpolated
+//   ins.step()!;  ins.reset();                // reuse the prepared statement
+//
+//   Stmt q = db.query("SELECT id, name FROM t")!;
+//   while (q.next()!) {
+//       print(`{q.get_int(0)} -> {q.get_text(1)}`);
+//   }
+//
+// Every fallible call returns SqliteResult<T> = Result<string, T>; use the
+// postfix ! to unwrap or propagate the error string. The DLL is loaded by
+// name, so sqlite3.dll must sit next to phorm.exe or on PATH.
+//
+// The values, parameter lists and results are sql_proto's (Cell, Params, Row,
+// ResultSet, SqlResult), shared with odbc: a statement takes a whole list too,
+//   s.execute(sqlp[7, "O'Malley", null])!;
+// =============================================================================
+
+import array;
+import datetime;
+import string;
+import result;
+import sql_proto;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+const int SQLITE_OK   = 0;
+const int SQLITE_ROW  = 100;
+const int SQLITE_DONE = 101;
+
+// Column storage classes (sqlite3_column_type).
+const int SQLITE_INTEGER = 1;
+const int SQLITE_FLOAT   = 2;
+const int SQLITE_TEXT    = 3;
+const int SQLITE_BLOB    = 4;
+const int SQLITE_NULL    = 5;
+
+// sqlite3_bind_text destructor sentinel: (void*)-1 tells SQLite to copy the
+// bound bytes immediately, so the caller's buffer need not outlive the step.
+// Passed through a size_t-typed parameter (all-ones bit pattern), exactly as
+// odbc.phorm builds its SQL_NULL_DATA indicator.
+const size_t SQLITE_TRANSIENT = 0 - 1;
+
+// sqlite3_bind_text64's encoding argument for UTF-8 text.
+const u8 SQLITE_UTF8 = 1;
+
+// THE C API COUNTS IN `int`; this module's callers count in `size_t`, as every index here
+// does. One narrowing, at the boundary, and LOUD: an index past what an `int` holds would
+// otherwise wrap into some other parameter or column. (SQLite's own limits are far below.)
+function c_index(size_t i) -> int {
+    if (i > 2147483647) { panic(`sqlite: index {i} is past what the C API can take`); }
+    return int(i);
+}
+
+// =============================================================================
+// FFI — libsqlite3. Raw symbols are aliased with a leading underscore so the
+// clean names (open/exec/query/...) belong to the wrappers below.
+//
+// The name is per-platform, as in every other module with an external
+// dependency (re -> libpcre2-8.so.0, gzip -> libz.so.1, os -> libc.so.6).
+// `LoadLibraryA("sqlite3")` finds sqlite3.dll on Windows, but `dlopen` takes a
+// FILENAME: the bare name resolves to nothing, and the unversioned
+// `libsqlite3.so` is a development symlink that only the -dev package installs.
+// The VERSIONED soname is what a machine with sqlite installed actually has, so
+// naming it is what makes the module work against a plain runtime install.
+// =============================================================================
+
+#from #if (PLATFORM == "Windows") "sqlite3" #else "libsqlite3.so.0" #endif {
+    extern function sqlite3_open(const char* filename, void** db) -> int as _sqlite3_open;
+    // _v2: a connection with statements still alive (a Stmt not yet dropped) is closed once
+    // the last is finalized; plain sqlite3_close refuses with SQLITE_BUSY, and the handle
+    // forgotten after that leaks the connection with its file held open.
+    extern function sqlite3_close_v2(void* db) -> int as _sqlite3_close;
+    extern function sqlite3_exec(void* db, const char* sql, void* cb, void* arg, char** errmsg) -> int as _sqlite3_exec;
+    extern function sqlite3_prepare_v2(void* db, const char* sql, int nByte, void** stmt, void** tail) -> int as _sqlite3_prepare_v2;
+    extern function sqlite3_step(void* stmt) -> int as _sqlite3_step;
+    extern function sqlite3_reset(void* stmt) -> int as _sqlite3_reset;
+    extern function sqlite3_finalize(void* stmt) -> int as _sqlite3_finalize;
+    extern function sqlite3_changes(void* db) -> int as _sqlite3_changes;
+    // i64, NOT int: a rowid is 64-bit, and an append-only log is exactly the table
+    // that eventually exceeds 2^31. Narrowing it here would produce a correct id for
+    // years and then silently wrong ones.
+    extern function sqlite3_last_insert_rowid(void* db) -> i64 as _sqlite3_last_insert_rowid;
+    extern function sqlite3_column_count(void* stmt) -> int as _sqlite3_column_count;
+    extern function sqlite3_column_type(void* stmt, int col) -> int as _sqlite3_column_type;
+    extern function sqlite3_column_int(void* stmt, int col) -> int as _sqlite3_column_int;
+    extern function sqlite3_column_int64(void* stmt, int col) -> i64 as _sqlite3_column_int64;
+    extern function sqlite3_column_double(void* stmt, int col) -> double as _sqlite3_column_double;
+    extern function sqlite3_column_text(void* stmt, int col) -> char* as _sqlite3_column_text;
+    extern function sqlite3_column_name(void* stmt, int col) -> char* as _sqlite3_column_name;
+    extern function sqlite3_bind_int(void* stmt, int idx, int val) -> int as _sqlite3_bind_int;
+    extern function sqlite3_bind_int64(void* stmt, int idx, i64 val) -> int as _sqlite3_bind_int64;
+    extern function sqlite3_bind_double(void* stmt, int idx, double val) -> int as _sqlite3_bind_double;
+    extern function sqlite3_bind_text(void* stmt, int idx, const char* val, int n, size_t freefn) -> int as _sqlite3_bind_text;
+    // THE 64-BIT LENGTH, so a view's length reaches SQLite whole: the `int` one goes negative
+    // past 2 GB, and SQLite reads a negative length as "NUL-terminated" and runs off the end.
+    extern function sqlite3_bind_text64(void* stmt, int idx, const char* val, u64 n, size_t freefn,
+                                        u8 encoding) -> int as _sqlite3_bind_text64;
+    extern function sqlite3_column_bytes(void* stmt, int col) -> int as _sqlite3_column_bytes;
+    extern function sqlite3_bind_blob64(void* stmt, int idx, const u8* val, u64 n, size_t freefn) -> int as _sqlite3_bind_blob64;
+    extern function sqlite3_column_blob(void* stmt, int col) -> u8* as _sqlite3_column_blob;
+    extern function sqlite3_bind_null(void* stmt, int idx) -> int as _sqlite3_bind_null;
+    extern function sqlite3_errmsg(void* db) -> char* as _sqlite3_errmsg;
+    extern function sqlite3_libversion() -> char* as _sqlite3_libversion;
+}
+
+// =============================================================================
+// SqliteResult<T> -- sql_proto's SqlResult under this module's own name, which
+// its call sites use.
+// =============================================================================
+
+export using<T> SqliteResult = SqlResult<T>;
+
+// =============================================================================
+// Db — a connection handle (RAII)
+// =============================================================================
+
+export struct Db {
+    void* handle;
+    string path;     // stored so a copy can reopen an independent connection
+}
+
+function Db() -> Db {
+    Db result;
+    return result;
+}
+
+// Copy constructor: open a *separate* connection to the same database file,
+// exactly as odbc.phorm's DbState copy ctor reconnects from the stored
+// connection string. A SQLite handle can't be shared between owners, so a
+// genuine copy must open its own — this is why the ctor must NOT just transfer
+// the handle (the compiler clones via the copy ctor and then drops the
+// original, which for a transfer would close the handle out from under the
+// clone). File-backed copies see the same data; a ":memory:" copy is a fresh
+// empty database, same caveat ODBC has for non-pooled connections. A copy of a Db never
+// opened is not opened: a struct holding an unused Db (a catalog of JSON rows) is copied
+// without touching SQLite, which need not even be installed.
+function Db(const Db* src) -> Db {
+    Db result;
+    if (src.handle ==@ null) { return result; }
+    result.path = src.path;
+    _sqlite3_open(data(result.path), &result.handle);
+    // A copy is a NEW connection and the pragma is per-connection, so without
+    // this a copied Db silently stops enforcing what the original enforced.
+    //
+    // THIS IS THE CALL THAT ACTUALLY MATTERS, not the one in `open`: `open`
+    // returns `SqliteResult<Db>::ok(db)`, which copies, so the connection every
+    // caller ends up holding was made HERE. Measured -- deleting just this line
+    // disables foreign keys for `Db db = open(path)!` as well, not only for a
+    // later pass-by-value.
+    _enable_foreign_keys(result.handle);
+    return result;
+}
+
+// Move constructor: transfer the handle and path wholesale, blanking the
+// source so only the destination's destructor closes the connection.
+function Db(Db&& src) -> Db {
+    Db result;
+    memcpy(&result, &src, sizeof<Db>());
+    memset(&src, 0, sizeof<Db>());
+    return result;
+}
+
+destructor Db {
+    close(this);
+}
+
+// =============================================================================
+// Stmt — a prepared statement / cursor (RAII)
+// =============================================================================
+
+export struct Stmt {
+    void* handle;     // sqlite3_stmt* (owned)
+    void* db;         // owning sqlite3* (borrowed — for re-prepare + errors)
+    string sql;       // stored so a copy can re-prepare an independent statement
+    int ncols;
+}
+
+function Stmt() -> Stmt {
+    Stmt result;
+    return result;
+}
+
+// Copy constructor: re-prepare the same SQL against the same connection,
+// yielding an independent statement — the cursor analogue of Db's reconnect.
+// Like Db, this must produce its own handle rather than transfer, because the
+// compiler clones via the copy ctor and then drops the original.
+function Stmt(const Stmt* src) -> Stmt {
+    Stmt result;
+    result.db =@ src.db;
+    result.sql = src.sql;
+    result.ncols = src.ncols;
+    if (src.db !=@ null && !empty(result.sql)) {
+        _sqlite3_prepare_v2(src.db, data(result.sql), -1, &result.handle, null);
+    }
+    return result;
+}
+
+// Move constructor: transfer all fields, blank the source.
+function Stmt(Stmt&& src) -> Stmt {
+    Stmt result;
+    memcpy(&result, &src, sizeof<Stmt>());
+    memset(&src, 0, sizeof<Stmt>());
+    return result;
+}
+
+destructor Stmt {
+    if (this.handle !=@ null) {
+        _sqlite3_finalize(this.handle);
+        this.handle =@ null;
+    }
+}
+
+// =============================================================================
+// Internal helpers
+// =============================================================================
+
+function _err(void* db, string ctx) -> string {
+    if (db !=@ null) {
+        return `{ctx}: {string(_sqlite3_errmsg(db))}`;
+    }
+    return ctx;
+}
+
+// =============================================================================
+// Connection: open / close
+// =============================================================================
+
+// Foreign keys ON, for every connection this module hands out.
+//
+// SQLite defaults the pragma to OFF for backwards compatibility, and it is PER
+// CONNECTION -- so a declared `REFERENCES` enforces nothing and an
+// `ON DELETE CASCADE` deletes nothing until someone remembers to set it. That is
+// a footgun for every caller rather than a property of any one schema, so it
+// belongs here, where a connection is created.
+//
+// It must run on EVERY path that opens a handle, which in this module is two:
+// `open`, and the COPY CONSTRUCTOR, which deliberately opens its own separate
+// connection. A copy that silently lost enforcement would be the worst form of
+// this bug -- integrity that holds until the value is passed by value.
+//
+// Of the two, the COPY CONSTRUCTOR is the one that carries the weight: `open`
+// returns `ok(db)`, which copies, so the connection a caller holds after
+// `Db db = open(path)!` was opened by the copy ctor and not by `open`. The call
+// in `open` covers only the short-lived local (and any future path where the
+// copy is elided), so both are kept -- but do not mistake the one in `open` for
+// the one doing the work.
+//
+// The result is ignored on purpose: a SQLite built without foreign-key support
+// should still connect, not fail to open.
+function _enable_foreign_keys(void* handle) -> void {
+    char* errmsg = null;
+    _sqlite3_exec(handle, "PRAGMA foreign_keys = ON", null, null, &errmsg);
+}
+
+export function open(const char* path) -> SqliteResult<Db> {
+    Db db;
+    db.path = path;
+    int rc = _sqlite3_open(path, &db.handle);
+    if (rc != SQLITE_OK) {
+        string e = _err(db.handle, "sqlite3_open failed");
+        return SqliteResult<Db>::error(e);
+    }
+    _enable_foreign_keys(db.handle);
+    return SqliteResult<Db>::ok(db);
+}
+
+export function open(const string path) -> SqliteResult<Db> {
+    return open(data(path));
+}
+
+export function close(Db* db) -> void {
+    if (db.handle !=@ null) {
+        _sqlite3_close(db.handle);
+        db.handle =@ null;
+    }
+}
+
+// =============================================================================
+// Direct execution: exec (DDL/DML, possibly multi-statement)
+// =============================================================================
+
+// Run one or more SQL statements with no result rows. Returns the number of
+// rows changed by the last statement.
+export function exec(Db* db, const char* sql) -> SqliteResult<int> {
+    char* errmsg = null;
+    int rc = _sqlite3_exec(db.handle, sql, null, null, &errmsg);
+    if (rc != SQLITE_OK) {
+        string e = (errmsg !=@ null) ? `exec failed: {string(errmsg)}`
+                                     : _err(db.handle, "exec failed");
+        return SqliteResult<int>::error(e);
+    }
+    return SqliteResult<int>::ok(_sqlite3_changes(db.handle));
+}
+
+export function exec(Db* db, const string sql) -> SqliteResult<int> {
+    return exec(db, data(sql));
+}
+
+// =============================================================================
+// Prepared statements: prepare / query
+// =============================================================================
+
+export function prepare(Db* db, const char* sql) -> SqliteResult<Stmt> {
+    Stmt q;
+    q.db =@ db.handle;
+    q.sql = sql;
+    int rc = _sqlite3_prepare_v2(db.handle, sql, -1, &q.handle, null);
+    if (rc != SQLITE_OK) {
+        return SqliteResult<Stmt>::error(_err(db.handle, "prepare failed"));
+    }
+    q.ncols = _sqlite3_column_count(q.handle);
+    return SqliteResult<Stmt>::ok(q);
+}
+
+export function prepare(Db* db, const string sql) -> SqliteResult<Stmt> {
+    return prepare(db, data(sql));
+}
+
+// query is prepare with a more SELECT-oriented name.
+export function query(Db* db, const char* sql) -> SqliteResult<Stmt> {
+    return prepare(db, sql);
+}
+
+export function query(Db* db, const string sql) -> SqliteResult<Stmt> {
+    return prepare(db, data(sql));
+}
+
+// =============================================================================
+// Stepping and reuse
+// =============================================================================
+
+// Advance the cursor. ok(true) = a row is available, ok(false) = finished,
+// error = SQLite error.
+export function step(Stmt* q) -> SqliteResult<bool> {
+    int rc = _sqlite3_step(q.handle);
+    if (rc == SQLITE_ROW)  { return SqliteResult<bool>::ok(true); }
+    if (rc == SQLITE_DONE) { return SqliteResult<bool>::ok(false); }
+    return SqliteResult<bool>::error(_err(q.db, "step failed"));
+}
+
+// The SELECT loop's spelling of `step`: ok(true) while rows remain, and an ERROR when the
+// query fails -- not `false`, which would end a read loop as if the rows had run out.
+// `while (s.next()!) { ... }`.
+export function next(Stmt* q) -> SqliteResult<bool> {
+    return step(q);
+}
+
+// Reset a prepared statement so it can be re-stepped (bindings are kept).
+export function reset(Stmt* q) -> void {
+    _sqlite3_reset(q.handle);
+}
+
+export function finalize(Stmt* q) -> void {
+    if (q.handle !=@ null) {
+        _sqlite3_finalize(q.handle);
+        q.handle =@ null;
+    }
+}
+
+// =============================================================================
+// Parameter binding (1-based indices). Text is copied via SQLITE_TRANSIENT.
+//
+// EVERY BIND ANSWERS A RESULT, because a failed one is not harmless: SQLite runs a statement
+// with an unbound parameter as NULL, so an index past the statement's parameters
+// (SQLITE_RANGE) or text over SQLite's limit (SQLITE_TOOBIG) would otherwise write a NULL
+// where a value belonged, silently. Propagate with `!`.
+// =============================================================================
+
+// One bind's return code, as a result naming the parameter and SQLite's reason.
+function bound(Stmt* q, int rc, size_t idx) -> SqliteResult<bool> {
+    if (rc == SQLITE_OK) { return SqliteResult<bool>::ok(true); }
+    string ctx;
+    ctx << "binding parameter " << idx << " failed";
+    return SqliteResult<bool>::error(_err(q.db, ctx));
+}
+
+// Step a statement whose binds are `binds`: the first bind that failed, or the step's own
+// result. One expression for a write, and safe inside a transaction, where `!` would return
+// past the ROLLBACK:
+//   SqliteResult<bool> done = s.step_with([s.bind_text(1, a), s.bind_i64(2, b)]);
+export function step_with(Stmt* q, SqliteResult<bool>[] binds) -> SqliteResult<bool> {
+    for binds : r { if (r.tag != SqliteResult<bool>::ok) { return r; } }
+    return step(q);
+}
+
+// One cell bound to parameter `idx` with the bind for its kind. SQLite has no bool, date or
+// time storage: a bool binds as 0 / 1, and a date, time or timestamp as its ISO text
+// (datetime.to_string: `YYYY-MM-DD`, `HH:MM:SS`, `YYYY-MM-DD HH:MM:SS`, with the offset).
+function bind_cell(Stmt* q, size_t idx, Cell c) -> SqliteResult<bool> {
+    if (c.tag == Cell::Null)        { return bind_null(q, idx); }
+    if (c.tag == Cell::Int)         { return bind_int(q, idx, c.Int); }
+    if (c.tag == Cell::Double)      { return bind_double(q, idx, c.Double); }
+    if (c.tag == Cell::Text)        { return bind_text(q, idx, c.Text); }
+    if (c.tag == Cell::Bool)        { return bind_int(q, idx, c.Bool ? 1 : 0); }
+    if (c.tag == Cell::Date)        { return bind_text(q, idx, to_string(c.Date)); }
+    if (c.tag == Cell::Time)        { return bind_text(q, idx, to_string(c.Time)); }
+    if (c.tag == Cell::Timestamp)   { return bind_text(q, idx, to_string(c.Timestamp)); }
+    if (c.tag == Cell::TimestampTz) { return bind_text(q, idx, to_string(c.TimestampTz)); }
+    if (c.tag == Cell::I64)         { return bind_i64(q, idx, c.I64); }
+    return bind_blob(q, idx, &c.Bytes);
+}
+
+// Bind every value of `p` (parameter 1 is p's first) and step: the first bind that failed,
+// without stepping, or the step's own result. `s.execute(sqlp[7, "O'Malley", null])!`.
+export function execute(Stmt* q, Params p) -> SqliteResult<bool> {
+    for 0..len(p.values) : i {
+        SqliteResult<bool> b = bind_cell(q, i + 1, p.values[i]);
+        if (b.tag != SqliteResult<bool>::ok) { return b; }
+    }
+    return step(q);
+}
+
+// The same, from a list built in place.
+export function execute(Stmt* q, Cell[] values) -> SqliteResult<bool> {
+    Params p;
+    p.values = values;
+    return execute(q, p);
+}
+
+// =============================================================================
+// Transactions: BEGIN / COMMIT / ROLLBACK, the three calls odbc has
+// =============================================================================
+
+// `sql` run for its effect: ok(true), or exec's error.
+function exec_done(Db* db, const char* sql) -> SqliteResult<bool> {
+    SqliteResult<int> r = exec(db, sql);
+    if (r.tag != SqliteResult<int>::ok) { return SqliteResult<bool>::error(r.error); }
+    return SqliteResult<bool>::ok(true);
+}
+
+export function begin_transaction(Db* db) -> SqliteResult<bool> { return exec_done(db, "BEGIN"); }
+export function commit(Db* db) -> SqliteResult<bool> { return exec_done(db, "COMMIT"); }
+export function rollback(Db* db) -> SqliteResult<bool> { return exec_done(db, "ROLLBACK"); }
+
+export function bind_int(Stmt* q, size_t idx, int val) -> SqliteResult<bool> {
+    return bound(q, _sqlite3_bind_int(q.handle, c_index(idx), val), idx);
+}
+
+// A 64-bit integer. A separate name rather than an `i64` overload of `bind_int`, because
+// `int` widens to `i64` implicitly and the two overloads would compete for every call.
+// Microsecond offsets pass 2^31 after 35 minutes and Unix seconds in 2038.
+export function bind_i64(Stmt* q, size_t idx, i64 val) -> SqliteResult<bool> {
+    return bound(q, _sqlite3_bind_int64(q.handle, c_index(idx), val), idx);
+}
+
+export function bind_double(Stmt* q, size_t idx, double val) -> SqliteResult<bool> {
+    return bound(q, _sqlite3_bind_double(q.handle, c_index(idx), val), idx);
+}
+
+export function bind_text(Stmt* q, size_t idx, char* val) -> SqliteResult<bool> {
+    return bound(q, _sqlite3_bind_text(q.handle, c_index(idx), val, -1, SQLITE_TRANSIENT), idx);
+}
+
+// Text by pointer and length. AN EMPTY VALUE MAY HAVE A NULL POINTER, and SQLite binds a null
+// text pointer as NULL, not '': so empty text is bound from a real empty literal.
+function bind_text_n(Stmt* q, size_t idx, const char* p, size_t n) -> SqliteResult<bool> {
+    const char* text = n == 0 ? "" : p;
+    return bound(q, _sqlite3_bind_text64(q.handle, c_index(idx), text, n,
+                                         SQLITE_TRANSIENT, SQLITE_UTF8), idx);
+}
+
+// BY LENGTH, like the view below, not by NUL: a string's length is known, and text that
+// contains a NUL byte would otherwise be cut short at it.
+export function bind_text(Stmt* q, size_t idx, string val) -> SqliteResult<bool> {
+    return bind_text_n(q, idx, data(val), len(val));
+}
+
+// A VIEW IS NOT NUL-TERMINATED, so its length goes with it. What lets a caller bind text it
+// only borrows, with no `string` built to carry it here.
+export function bind_text(Stmt* q, size_t idx, string_view val) -> SqliteResult<bool> {
+    return bind_text_n(q, idx, data(val), len(val));
+}
+
+export function bind_null(Stmt* q, size_t idx) -> SqliteResult<bool> {
+    return bound(q, _sqlite3_bind_null(q.handle, c_index(idx)), idx);
+}
+
+// Bytes, copied (SQLITE_TRANSIENT). AN EMPTY BLOB IS BOUND FROM A REAL POINTER: SQLite binds a null
+// blob pointer as NULL, as it does a null text pointer (bind_text_n).
+export function bind_blob(Stmt* q, size_t idx, const u8[]* bytes) -> SqliteResult<bool> {
+    const u8 none = 0;
+    const u8* p = len(*bytes) == 0 ? &none : &(*bytes)[0];
+    return bound(q, _sqlite3_bind_blob64(q.handle, c_index(idx), p, len(*bytes), SQLITE_TRANSIENT), idx);
+}
+
+// =============================================================================
+// Column accessors (0-based indices, valid after next()/step() returns a row)
+// =============================================================================
+
+export function column_count(Stmt* q) -> size_t {
+    return _sqlite3_column_count(q.handle);
+}
+
+export function column_name(Stmt* q, size_t col) -> string {
+    return _sqlite3_column_name(q.handle, c_index(col));
+}
+
+// A storage CLASS (SQLITE_INTEGER ... SQLITE_NULL), not a count: `int`, as the codes are.
+export function column_type(Stmt* q, size_t col) -> int {
+    return _sqlite3_column_type(q.handle, c_index(col));
+}
+
+export function get_int(Stmt* q, size_t col) -> int {
+    return _sqlite3_column_int(q.handle, c_index(col));
+}
+
+export function get_i64(Stmt* q, size_t col) -> i64 {
+    return _sqlite3_column_int64(q.handle, c_index(col));
+}
+
+export function get_double(Stmt* q, size_t col) -> double {
+    return _sqlite3_column_double(q.handle, c_index(col));
+}
+
+// BY THE COLUMN'S BYTE COUNT, not `strlen`: text holding a NUL byte comes back whole, and the
+// length SQLite already has is not measured again. `column_bytes` after `column_text`, the
+// order SQLite documents for a UTF-8 read.
+export function get_text(Stmt* q, size_t col) -> string {
+    int c = c_index(col);
+    char* p = _sqlite3_column_text(q.handle, c);
+    if (p ==@ null) { return ""; }
+    size_t n = _sqlite3_column_bytes(q.handle, c);
+    return string(p, n);
+}
+
+// A blob column's bytes (empty for NULL or an empty blob), its byte count after the pointer, as
+// get_text.
+export function get_blob(Stmt* q, size_t col) -> u8[] {
+    int c = c_index(col);
+    const u8* p = _sqlite3_column_blob(q.handle, c);
+    u8[] out;
+    if (p ==@ null) { return out; }
+    const size_t n = _sqlite3_column_bytes(q.handle, c);
+    resize(out, n);
+    memcpy(&out[0], p, n);
+    return out;
+}
+
+export function is_null(Stmt* q, size_t col) -> bool {
+    return _sqlite3_column_type(q.handle, c_index(col)) == SQLITE_NULL;
+}
+
+// Read the current row's column as a typed Cell.
+export function get_cell(Stmt* q, size_t col) -> Cell {
+    int c = c_index(col);
+    int t = _sqlite3_column_type(q.handle, c);
+    if (t == SQLITE_INTEGER) { return Cell::Int(_sqlite3_column_int(q.handle, c)); }
+    if (t == SQLITE_FLOAT)   { return Cell::Double(_sqlite3_column_double(q.handle, c)); }
+    if (t == SQLITE_TEXT)    { return Cell::Text(get_text(q, col)); }
+    return Cell::Null();
+}
+
+// =============================================================================
+// Column access by name: a scan of column_name, the statement's own names (an `AS` alias
+// included). A name no column has is a broken query, not a NULL: the getters panic naming
+// it, and find_col answers -1 for a caller that asks first.
+// =============================================================================
+
+export function find_col(Stmt* q, string name) -> int {
+    for 0..column_count(q) : i {
+        if (column_name(q, i) == name) { return c_index(i); }
+    }
+    return -1;
+}
+
+export function find_col(Stmt* q, char* name) -> int {
+    return find_col(q, string(name));
+}
+
+function col_of(Stmt* q, char* name) -> size_t {
+    int i = find_col(q, name);
+    if (i < 0) { panic(`sqlite: the statement has no column '{string(name)}': {q.sql}`); }
+    return i;
+}
+
+export function get_cell(Stmt* q, char* name) -> Cell { return get_cell(q, col_of(q, name)); }
+export function get_int(Stmt* q, char* name) -> int { return get_int(q, col_of(q, name)); }
+export function get_i64(Stmt* q, char* name) -> i64 { return get_i64(q, col_of(q, name)); }
+export function get_double(Stmt* q, char* name) -> double { return get_double(q, col_of(q, name)); }
+export function get_text(Stmt* q, char* name) -> string { return get_text(q, col_of(q, name)); }
+export function is_null(Stmt* q, char* name) -> bool { return is_null(q, col_of(q, name)); }
+
+// =============================================================================
+// Misc
+// =============================================================================
+
+// The rowid of the most recent successful INSERT on this CONNECTION.
+//
+// PER CONNECTION is the whole contract and the reason this is safe to call after an
+// insert without holding a lock: another connection's inserts do not move it. It is
+// NOT per statement, though -- anything that inserts between the write and this call
+// (a trigger inserting elsewhere, a helper that logs) changes the answer, so read it
+// immediately after the INSERT whose id is wanted.
+export function last_insert_rowid(Db* db) -> i64 {
+    return _sqlite3_last_insert_rowid(db.handle);
+}
+
+export function libversion() -> string {
+    return _sqlite3_libversion();
+}

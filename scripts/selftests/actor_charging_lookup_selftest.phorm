@@ -1,0 +1,53 @@
+// actor_charging_lookup_selftest.phorm -- an actor's charging build takes each module from the
+// source this compile resolved it to. cl_mid sits beside the program (app/) and a decoy of that name
+// one directory up: the program's lookup (beside the importer, the working directory, the module
+// path) never sees the decoy, but the charging build looked the module up from the directory above
+// the program's, found the decoy beside the original, and refused the program as naming an ambiguous
+// module. The same lookup refused any actor program in a subdirectory of scripts/repro, over the
+// `dd` there and math's `dd`.
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_tree(const string dir) -> void {
+    must(mkdir(join(dir, "app")));
+    // A loop, so cl_value has a charging version (an actor is preempted at a loop's back edge), and
+    // #noinline, so the actor calls it rather than holding its loop.
+    must(write_text(join(dir, "cl_mid.phorm"), "export #noinline function cl_value(int s) -> int {
+    int v = 0;
+    for 0..s : i { v += 2; }
+    return v;
+}
+"));
+    must(write_text(join([dir, "app", "cl_mid.phorm"]), "export #noinline function cl_value(int s) -> int {
+    int v = 1;
+    for 0..s : i { ++v; }
+    return v;
+}
+"));
+    must(write_text(join([dir, "app", "cl_main.phorm"]), "import cl_mid;
+int g_out = 0;
+actor cl_worker() receives int {
+    g_out = cl_value(receive());
+}
+function main() -> int {
+    actor<cl_worker>* a = spawn(cl_worker);
+    send(a, 3);
+    while (alive(a)) { }
+    return g_out == 4 ? 0 : 1;
+}
+"));
+}
+
+function main() -> int {
+    expect_checks(1);
+    int fails = 0;
+    const string dir = scratch_dir("actor_charging_lookup");
+    write_tree(dir);
+    const PhormRun r = run_phorm(["-O2", join([dir, "app", "cl_main.phorm"])]);
+    fails += ok(`the actor calls the cl_mid beside the program, and main returns 0 ({r.exitCode}: {r.err})`,
+                r.ran && r.exitCode == 0);
+    must(remove_all(dir));
+    return fails;
+}

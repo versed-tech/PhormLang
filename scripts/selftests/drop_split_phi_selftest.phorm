@@ -1,0 +1,34 @@
+// Regression: expanding a scope-end DROP into a call CUTS its block, and the cut
+// block's successor edges move to the new skip block. A phi in a successor must
+// follow -- its arguments are positional in the predecessor list. Pre-SSA LICM
+// store promotion leaves exactly such a phi: the exit phi of a loop whose promoted
+// slot (`acc`, address-taken) is written back on exit, with the zero-trip guard in
+// the block a closure's scope-end drop cuts. Realigned by position, the exit takes
+// the preheader's value on the latch edge: `acc` reads back 0 after the loop.
+import string;
+import testkit;
+
+string g_shadow = "global";
+
+function main() -> int {
+    int fails = 0;
+    {
+        // A closure dropped at this scope's end, in the block that guards the loop.
+        int g_shadow = 41;
+        auto sh = closure() -> int { return g_shadow + 1; };
+        fails += eq_i("a local shadowing a global is the capture", sh(), 42);
+    }
+    {
+        i64 acc = 0;
+        int i = 0;
+        while (i < 6) {
+            if (i % 2 == 0) {
+                i64* p = &acc;
+                *p = *p + i64(1);
+            }
+            ++i;
+        }
+        fails += eq_i("the loop's promoted value is written back", int(acc), 3);
+    }
+    return fails;
+}

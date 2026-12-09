@@ -1,0 +1,345 @@
+// atomic.phorm -- in-place atomic operations on addresses you already own.
+//
+// Its own module rather than part of `thread`, because atomics are a
+// memory-model primitive, not an OS-thread facility, and an atomic counter needs
+// none of `thread`'s Thread / Mutex / CondVar. The primary consumer here is the
+// ACTOR system: actors share the process heap across worker threads, and two
+// actors incrementing one plain global lose most of the updates with no
+// diagnostic.
+//
+// In `std`: the bodies are `#asm`, so this module needs no DLL at all -- a
+// strictly weaker dependency than std's C-runtime rule. And since actors need
+// no import of their own, the fix for unsynchronised shared state should not
+// sit behind a module the author has to know to look for.
+//
+// The `atomic<T>` wrapper type lives here too, and is sugar over these
+// functions applied to `&value`.
+//
+// ---------------------------------------------------------------------------
+// The raw-address form is the FUNDAMENTAL one, not a convenience
+// ---------------------------------------------------------------------------
+//
+// `atomic<T>` is PINNED, which implies NONMOVABLE, and `Array<T>` refuses a
+// non-relocatable element type -- a growing Array memcpy's its elements, and
+// relocating an object other threads are CASing is exactly the bug pinning
+// exists to prevent. So an ARRAY OF ATOMIC SLOTS -- a Chase-Lev deque's
+// circular buffer, the motivating consumer -- cannot use the wrapper at all
+// and must reach its slots as computed addresses. That is what these are for.
+//
+// ---------------------------------------------------------------------------
+// ALIGNMENT IS THE CALLER'S CONTRACT HERE
+// ---------------------------------------------------------------------------
+//
+// A lock-prefixed RMW on a value straddling a cache line is NOT atomic: it
+// tears silently, with wrong results and no fault. The wrapper cannot have this
+// problem because layout owns its address; these take an arbitrary computed
+// pointer, so no type-layer check is possible.
+//
+// Build with `--define=ATOMIC_CHECKED` for a runtime check that panics on a
+// misaligned address. OFF by default: a branch on every operation is what a
+// lock-free deque cannot afford, and the raw form is the unchecked fast path for
+// code that has already proven its layout.
+//
+// ---------------------------------------------------------------------------
+// x86-64 (TSO) lowering
+// ---------------------------------------------------------------------------
+//
+//   load  -- an aligned mov for EVERY order; acquire needs no fence
+//   store -- an aligned mov for relaxed/release; seq_cst is `xchg` (implicitly
+//            locked on a memory operand)
+//   Both movs are `#asm`, not `*addr`: the hardware needs no more, but the
+//   OPTIMIZER must not treat them as ordinary memory. A plain load in a wait
+//   loop is loop-invariant to it and gets hoisted (the loop becomes `L: jmp L`),
+//   and a plain store no local reads again is dead to it. `#asm` is opaque.
+//   Every body also says `clobber(memory)`: opacity keeps the atomic access
+//   itself in place, but the ORDERING is about the accesses around it -- without
+//   the clobber a read before an acquire wait could be merged with one after it.
+//   `relaxed` takes the same ordered body for now; an unordered one would need a
+//   branch on the order that does not yet fold away.
+//   RMW   -- ALWAYS lock-prefixed, including for `relaxed`. Unlocked xadd is a
+//            silent data race, not an optimisation. On x86 a lock-prefixed RMW
+//            is already a full barrier, so relaxed and seq_cst RMW lower
+//            identically here; the distinction is real on ARM, and the API
+//            keeps portable call sites meaningful.
+//
+// Only the `#asm` BODIES are x86-specific. The signatures, MemoryOrder and
+// every call site are ISA-neutral, so an ARM port swaps the bodies for
+// ldaxr/stlxr behind a PLATFORM guard and nothing above them changes.
+
+import string;
+
+export enum MemoryOrder : u8 { relaxed, acquire, release, acq_rel, seq_cst }
+
+function<T> _atomic_check_aligned(T* addr) -> void {
+    #if (#defined(ATOMIC_CHECKED))
+        size_t width = sizeof<T>();
+        if ((size_t(addr) % width) != 0) {
+            panic(string("atomic op on a misaligned address (not a multiple of ") + to_string(width)
+                  + ") -- a lock-prefixed RMW that straddles a cache line tears silently");
+        }
+    #endif
+}
+
+// --- load / store ---------------------------------------------------------
+
+// An aligned mov: on x86 every load order is already an acquire load.
+export function<T> atomic_load_at(T* addr) -> T {
+    _atomic_check_aligned(addr);
+    T v;
+    #switch (T) {
+        case i64, u64, size_t:
+            #asm out(rax, v), in(rcx, addr), clobber(memory) {
+                MOV rax, [rcx];
+            }
+        case i32, u32, int:
+            #asm out(eax, v), in(rcx, addr), clobber(memory) {
+                MOV eax, [rcx];
+            }
+        default:
+            #assert(false, "atomic_load_at: unsupported width (4- and 8-byte types only)");
+    }
+    return v;
+}
+
+// An aligned mov, release-ordered under TSO.
+function<T> _atomic_mov_store(T* addr, T v) -> void {
+    _atomic_check_aligned(addr);
+    #switch (T) {
+        case i64, u64, size_t:
+            #asm in(rax, v), in(rcx, addr), clobber(memory) {
+                MOV [rcx], rax;
+            }
+        case i32, u32, int:
+            #asm in(eax, v), in(rcx, addr), clobber(memory) {
+                MOV [rcx], eax;
+            }
+        default:
+            #assert(false, "atomic_store_at: unsupported width (4- and 8-byte types only)");
+    }
+}
+
+// The order argument is accepted and ignored ON X86 -- see the lowering note
+// above. It is not decoration: the same call site is correct on ARM, where the
+// orders diverge, and dropping it would make portable code unwritable.
+export function<T> atomic_load_at(T* addr, MemoryOrder ord) -> T {
+    return atomic_load_at(addr);
+}
+
+// seq_cst store. `xchg` with a memory operand is implicitly locked, which is
+// both the store and the barrier in one instruction.
+export function<T> atomic_store_at(T* addr, T v) -> void {
+    atomic_exchange_at(addr, v);
+}
+
+export function<T> atomic_store_at(T* addr, T v, MemoryOrder ord) -> void {
+    if (ord.tag == MemoryOrder::seq_cst) {
+        atomic_exchange_at(addr, v);
+    } else {
+        // relaxed / release / acquire / acq_rel: a mov is already release-ordered
+        // under TSO.
+        _atomic_mov_store(addr, v);
+    }
+}
+
+// --- exchange -------------------------------------------------------------
+
+export function<T> atomic_exchange_at(T* addr, T v) -> T {
+    _atomic_check_aligned(addr);
+    T old_ = v;
+    #switch (T) {
+        case i64, u64, size_t:
+            #asm out(rax, old_), in(rax, old_), in(rcx, addr), clobber(memory) {
+                XCHG [rcx], rax;
+            }
+        case i32, u32, int:
+            #asm out(eax, old_), in(eax, old_), in(rcx, addr), clobber(memory) {
+                XCHG [rcx], eax;
+            }
+        default:
+            #assert(false, "atomic_exchange_at: unsupported width (4- and 8-byte types only)");
+    }
+    return old_;
+}
+
+// --- fetch_* --------------------------------------------------------------
+
+export function<T> atomic_fetch_add_at(T* addr, T delta) -> T {
+    _atomic_check_aligned(addr);
+    T old_ = delta;
+    #switch (T) {
+        case i64, u64, size_t:
+            #asm out(rax, old_), in(rax, old_), in(rcx, addr), clobber(memory) {
+                LOCK XADD [rcx], rax;
+            }
+        case i32, u32, int:
+            #asm out(eax, old_), in(eax, old_), in(rcx, addr), clobber(memory) {
+                LOCK XADD [rcx], eax;
+            }
+        default:
+            #assert(false, "atomic_fetch_add_at: unsupported width (4- and 8-byte types only)");
+    }
+    return old_;
+}
+
+export function<T> atomic_fetch_add_at(T* addr, T delta, MemoryOrder ord) -> T {
+    return atomic_fetch_add_at(addr, delta);
+}
+
+// Subtraction is addition of the negation -- x86 has no `lock xsub`.
+export function<T> atomic_fetch_sub_at(T* addr, T delta) -> T {
+    return atomic_fetch_add_at(addr, -delta);
+}
+
+export function<T> atomic_fetch_sub_at(T* addr, T delta, MemoryOrder ord) -> T {
+    return atomic_fetch_add_at(addr, -delta);
+}
+
+// --- compare-and-swap -----------------------------------------------------
+
+// On failure `expected` is UPDATED to the value actually observed, which is
+// what lets a retry loop make progress without a separate reload:
+//
+//     T cur = atomic_load_at(p);
+//     while (!atomic_cas_at(p, &cur, f(cur))) { }   // cur refreshed on failure
+export function<T> atomic_cas_at(T* addr, T* expected, T desired) -> bool {
+    _atomic_check_aligned(addr);
+    T seen = *expected;
+    #switch (T) {
+        case i64, u64, size_t:
+            #asm out(rax, seen), in(rax, seen), in(rcx, addr), in(rdx, desired), clobber(memory) {
+                LOCK CMPXCHG [rcx], rdx;
+            }
+        case i32, u32, int:
+            #asm out(eax, seen), in(eax, seen), in(rcx, addr), in(edx, desired), clobber(memory) {
+                LOCK CMPXCHG [rcx], edx;
+            }
+        default:
+            #assert(false, "atomic_cas_at: unsupported width (4- and 8-byte types only)");
+    }
+    if (seen == *expected) {
+        return true;
+    }
+    *expected = seen;
+    return false;
+}
+
+export function<T> atomic_cas_at(T* addr, T* expected, T desired,
+                                 MemoryOrder success, MemoryOrder failure) -> bool {
+    return atomic_cas_at(addr, expected, desired);
+}
+
+// --- fences ---------------------------------------------------------------
+
+export function atomic_fence_seq_cst() -> void {
+    #asm clobber(memory) { MFENCE; }
+}
+
+export function atomic_fence_acquire() -> void {
+    #asm clobber(memory) { LFENCE; }
+}
+
+export function atomic_fence_release() -> void {
+    #asm clobber(memory) { SFENCE; }
+}
+
+// =============================================================================
+// atomic<T> -- the in-place wrapper
+// =============================================================================
+//
+// Sugar over the `_at` functions applied to `&value`, with one property they
+// cannot have: because the atomic OWNS its storage, its address is fixed by
+// layout, so alignment is guaranteed rather than promised. That is why the
+// wrapper needs no ATOMIC_CHECKED equivalent.
+//
+// Declare one wherever you would have declared a plain counter or flag:
+//
+//     atomic<i64> hits;              // zero-initialised, like any other value
+//     fetch_add(&hits, 1);           // or hits.fetch_add(1) via UFCS
+//
+// NON-COPYABLE and NON-RELOCATABLE, derived rather than declared. The deleted
+// copy constructor gives NONCOPYABLE; PINNED implies NONCOPYABLE + NONMOVABLE.
+// Both fall out of the existing noncopyable/pinned machinery -- no new
+// type-system concept.
+//
+// Copying an atomic silently produces two objects where the program means one,
+// and every subsequent operation on the copy is invisible to the other thread.
+// Relocating one is worse: a growing Array memcpy's its elements, so an
+// `atomic<T>` inside a container would be moved out from under whichever thread
+// is mid-`lock cmpxchg` on it. Refusing both at compile time is why array slots
+// need the raw `_at` form.
+export struct<T> atomic {
+    T value;
+}
+
+// `= delete` on the copy constructor is what DERIVES the NONCOPYABLE trait --
+// the trait is never marked by hand (applyAddTrait refuses it), precisely so a
+// type cannot end up both marked non-copyable and carrying a copy ctor.
+function<T> atomic(atomic<T>* src) -> atomic<T> = delete;
+
+// PINNED implies NONCOPYABLE and NONMOVABLE. The leading `<T>` marks the
+// TEMPLATE, so every specialization inherits it -- including ones minted on
+// demand in another module, which is the case per-specialization marking
+// cannot reach.
+#addTrait<T> atomic<T> "PINNED";
+
+// Construct from an initial value. Note this is a REGULAR ctor, so
+// `atomic<i64> x = atomic<i64>(5);` works; a bare `atomic<i64> x;` is
+// zero-initialised by the universal initialization model and needs no ctor
+// call at all.
+export function<T> atomic(T initial) -> atomic<T> {
+    atomic<T> result;
+    result.value = initial;
+    return result;
+}
+
+// --- methods (UFCS: `a.fetch_add(1)` rewrites to `fetch_add(&a, 1)`) --------
+//
+// Each takes `atomic<T>*` so auto-& supplies the address at the call site and
+// nothing is ever copied -- which the deleted copy ctor would refuse anyway.
+
+export function<T> load(atomic<T>* a) -> T {
+    return atomic_load_at(&a.value);
+}
+
+export function<T> load(atomic<T>* a, MemoryOrder ord) -> T {
+    return atomic_load_at(&a.value, ord);
+}
+
+export function<T> store(atomic<T>* a, T v) -> void {
+    atomic_store_at(&a.value, v);
+}
+
+export function<T> store(atomic<T>* a, T v, MemoryOrder ord) -> void {
+    atomic_store_at(&a.value, v, ord);
+}
+
+export function<T> exchange(atomic<T>* a, T v) -> T {
+    return atomic_exchange_at(&a.value, v);
+}
+
+export function<T> fetch_add(atomic<T>* a, T delta) -> T {
+    return atomic_fetch_add_at(&a.value, delta);
+}
+
+export function<T> fetch_add(atomic<T>* a, T delta, MemoryOrder ord) -> T {
+    return atomic_fetch_add_at(&a.value, delta, ord);
+}
+
+export function<T> fetch_sub(atomic<T>* a, T delta) -> T {
+    return atomic_fetch_sub_at(&a.value, delta);
+}
+
+export function<T> fetch_sub(atomic<T>* a, T delta, MemoryOrder ord) -> T {
+    return atomic_fetch_sub_at(&a.value, delta, ord);
+}
+
+// On failure `expected` is updated to the value actually observed, exactly as
+// in the raw form -- that is what makes a retry loop terminate.
+export function<T> compare_exchange(atomic<T>* a, T* expected, T desired) -> bool {
+    return atomic_cas_at(&a.value, expected, desired);
+}
+
+export function<T> compare_exchange(atomic<T>* a, T* expected, T desired,
+                                    MemoryOrder success, MemoryOrder failure) -> bool {
+    return atomic_cas_at(&a.value, expected, desired, success, failure);
+}

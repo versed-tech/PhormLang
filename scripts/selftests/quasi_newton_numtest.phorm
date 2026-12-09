@@ -1,0 +1,110 @@
+// Numerics test: quasi_newton -- BFGS and DFP. A convex quadratic (its minimiser solves the
+// linear system) by both updates, an ill-conditioned one, Rosenbrock's curved valley (minimum 0
+// at (1, 1)) by BFGS, a start at the minimum, the step cap, and a caller's error passed through.
+import array;
+import result;
+import math;
+import string;
+import quasi_newton;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+    QnOptions o = QnOptions();
+    o.gradient_tolerance = 1.0e-12;
+    o.step_tolerance = 1.0e-14;
+    QnOptions od = o;
+    od.update = QnUpdate::dfp;
+
+    // f = 1/2 x^T A x - b^T x, A = [[4, 1], [1, 3]], b = (1, 2): minimiser A^-1 b = (1/11, 7/11).
+    auto quad_f = closure(const double[] x, double* f) -> Result<string, bool> {
+        *f = 0.5 * (4.0 * x[0] * x[0] + 2.0 * x[0] * x[1] + 3.0 * x[1] * x[1]) - x[0] - 2.0 * x[1];
+        return Result<string, bool>::ok(true);
+    };
+    auto quad_g = closure(const double[] x, double[] g) -> Result<string, bool> {
+        g[0] = 4.0 * x[0] + x[1] - 1.0;
+        g[1] = x[0] + 3.0 * x[1] - 2.0;
+        return Result<string, bool>::ok(true);
+    };
+    double[] x = [2.0, -3.0];
+    Result<string, QnReport> rep = quasi_newton(quad_f, quad_g, x, o);
+    fails += ok("BFGS: a quadratic converges", rep.tag == Result<string, QnReport>::ok && rep.ok.stop == QnStop::gradient);
+    fails += ok("BFGS: a quadratic reaches A^-1 b", fabs(x[0] - 1.0 / 11.0) <= 1.0e-10 && fabs(x[1] - 7.0 / 11.0) <= 1.0e-10);
+    double[] xd = [2.0, -3.0];
+    rep = quasi_newton(quad_f, quad_g, xd, od);
+    fails += ok("DFP: a quadratic converges", rep.tag == Result<string, QnReport>::ok && rep.ok.stop == QnStop::gradient);
+    fails += ok("DFP: a quadratic reaches A^-1 b", fabs(xd[0] - 1.0 / 11.0) <= 1.0e-10 && fabs(xd[1] - 7.0 / 11.0) <= 1.0e-10);
+
+    // An ill-conditioned quadratic: f = 1/2 (x0^2 + 1e4 x1^2), minimum 0 at the origin.
+    auto ill_f = closure(const double[] x, double* f) -> Result<string, bool> {
+        *f = 0.5 * (x[0] * x[0] + 10000.0 * x[1] * x[1]);
+        return Result<string, bool>::ok(true);
+    };
+    auto ill_g = closure(const double[] x, double[] g) -> Result<string, bool> {
+        g[0] = x[0];
+        g[1] = 10000.0 * x[1];
+        return Result<string, bool>::ok(true);
+    };
+    double[] w = [1.0, 1.0];
+    rep = quasi_newton(ill_f, ill_g, w, o);
+    fails += ok("BFGS: an ill-conditioned quadratic reaches the origin", fabs(w[0]) <= 1.0e-8 && fabs(w[1]) <= 1.0e-8);
+    double[] wd = [1.0, 1.0];
+    rep = quasi_newton(ill_f, ill_g, wd, od);
+    fails += ok("DFP: an ill-conditioned quadratic reaches the origin", fabs(wd[0]) <= 1.0e-8 && fabs(wd[1]) <= 1.0e-8);
+
+    // Rosenbrock: f = 100 (x1 - x0^2)^2 + (1 - x0)^2 from (-1.2, 1), by BFGS.
+    auto rosen_f = closure(const double[] x, double* f) -> Result<string, bool> {
+        double a = x[1] - x[0] * x[0];
+        double b = 1.0 - x[0];
+        *f = 100.0 * a * a + b * b;
+        return Result<string, bool>::ok(true);
+    };
+    auto rosen_g = closure(const double[] x, double[] g) -> Result<string, bool> {
+        double a = x[1] - x[0] * x[0];
+        g[0] = -400.0 * x[0] * a - 2.0 * (1.0 - x[0]);
+        g[1] = 200.0 * a;
+        return Result<string, bool>::ok(true);
+    };
+    double[] r = [-1.2, 1.0];
+    rep = quasi_newton(rosen_f, rosen_g, r, o);
+    fails += ok("BFGS: Rosenbrock converges", rep.tag == Result<string, QnReport>::ok && rep.ok.stop != QnStop::iterations);
+    fails += ok("BFGS: Rosenbrock reaches (1, 1)", fabs(r[0] - 1.0) <= 1.0e-6 && fabs(r[1] - 1.0) <= 1.0e-6);
+    fails += ok("BFGS: Rosenbrock's value is 0", rep.ok.value <= 1.0e-12);
+    print(`BFGS on Rosenbrock: {rep.ok.iterations} iterations, {rep.ok.evaluations} evaluations, {rep.ok.gradients} gradients`);
+
+    // At the minimum already: no step.
+    double[] at = [1.0 / 11.0, 7.0 / 11.0];
+    rep = quasi_newton(quad_f, quad_g, at, o);
+    fails += ok("a start at the minimum stops at once", rep.ok.iterations == 1 && rep.ok.stop == QnStop::gradient);
+
+    // The step cap: from (1000, 0), no trial goes past max_step * max(|x|, n) = 500.
+    QnOptions capped = QnOptions();
+    capped.max_step = 0.5;
+    capped.max_iterations = 1;
+    double longest_trial = 0.0;
+    auto far_f = closure(const double[] x, double* f) -> Result<string, bool> {
+        double d = sqrt((x[0] - 1000.0) * (x[0] - 1000.0) + x[1] * x[1]);
+        if (d > longest_trial) { longest_trial = d; }
+        *f = 0.5 * (x[0] * x[0] + x[1] * x[1]);
+        return Result<string, bool>::ok(true);
+    };
+    auto far_g = closure(const double[] x, double[] g) -> Result<string, bool> {
+        g[0] = x[0];
+        g[1] = x[1];
+        return Result<string, bool>::ok(true);
+    };
+    double[] far = [1000.0, 0.0];
+    rep = quasi_newton(far_f, far_g, far, capped);
+    fails += ok(`the first step is capped at 500, not {longest_trial}`,
+                rep.tag == Result<string, QnReport>::ok && longest_trial <= 500.0 + 1.0e-9);
+
+    // A caller's error comes back unchanged.
+    auto bad_f = closure(const double[] x, double* f) -> Result<string, bool> {
+        return Result<string, bool>::error("the model failed");
+    };
+    double[] b = [0.0, 0.0];
+    Result<string, QnReport> bad = quasi_newton(bad_f, quad_g, b, o);
+    fails += ok("a caller's error passes through", bad.tag == Result<string, QnReport>::error && bad.error == "the model failed");
+
+    return fails;
+}

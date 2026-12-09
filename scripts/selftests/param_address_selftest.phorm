@@ -1,0 +1,71 @@
+// A by-value parameter whose address the body takes lives in its slot from the body's entry,
+// so every read sees a write made through that address. It used to be spilled at the first `&`
+// in program order: a read generated before it (an earlier statement of a loop, run again after
+// the write) kept reading the register, and the spill copied that stale value back over the
+// write. Found sorting pointers (algorithm's quicksort writing its pivot parameter through
+// memory's store_at).
+import string;
+import testkit;
+
+struct Box {
+    int v;
+};
+
+#noinline function put(Box** slot, Box* val) -> void { *slot =@ val; }
+
+// Round 0 reads a and rebinds p to b; round 1 must read b.
+#noinline function loop_reads(Box* p, Box* q) -> int {
+    int seen = 0;
+    for 0..2 : i {
+        seen = seen * 10 + p.v;
+        put(&p, q);
+    }
+    return seen;
+}
+
+#noinline function bump(int* x) -> void { *x += 1; }
+
+// The same with an int: the read of `n` comes first in the body, the `&n` second.
+#noinline function loop_ints(int n) -> int {
+    int total = 0;
+    for 0..3 : i {
+        total += n;
+        bump(&n);
+    }
+    return total;
+}
+
+// The address taken in one arm, the parameter read after: the read sees the write.
+#noinline function arm(Box* p, Box* q, bool swap) -> int {
+    if (swap) { put(&p, q); }
+    return p.v;
+}
+
+int g_actor_seen = 0;
+
+actor reader(Box* p, Box* q) receives int {
+    for 0..2 : i {
+        const int unused = receive();
+        g_actor_seen = g_actor_seen * 10 + p.v;
+        put(&p, q);
+    }
+}
+
+function main() -> int {
+    expect_checks(5);
+    Box a;
+    a.v = 1;
+    Box b;
+    b.v = 2;
+    int fails = 0;
+    fails += eq_i("a loop reads the parameter after a write through its address", loop_reads(&a, &b), 12);
+    fails += eq_i("an int parameter: 5 + 6 + 7", loop_ints(5), 18);
+    fails += eq_i("written in one arm, read after it", arm(&a, &b, true), 2);
+    fails += eq_i("the arm not taken: the parameter as passed", arm(&a, &b, false), 1);
+    actor<reader>* r = spawn(reader, &a, &b);
+    send(r, 0);
+    send(r, 0);
+    wait_for_actor(r, 5000);
+    fails += eq_i("an actor's parameter, in its receive loop", g_actor_seen, 12);
+    return fails;
+}

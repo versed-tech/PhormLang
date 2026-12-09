@@ -1,0 +1,22 @@
+// Helper module for copyctor_serve_selftest -- the TYPE half. See
+// copyctor_serve_mod.phorm for why the pair is split.
+//
+// Owner is `ui.Buffer`'s shape: larger than eight bytes, owning a managed field
+// that synthesizes a copy constructor and a destructor, with no user-written
+// copy ctor of its own.
+import array;
+
+export struct Owner {
+    i32 a;
+    i32 b;
+    int[] items;   // managed: this is what synthesizes the copy ctor + destructor
+};
+
+export function Owner(i32 a, i32 b) -> Owner {
+    Owner r;
+    r.a = a;
+    r.b = b;
+    push(r.items, a);
+    push(r.items, b);
+    return r;
+}

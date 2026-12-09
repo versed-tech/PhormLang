@@ -1,0 +1,51 @@
+// A ternary of owned non-copyable temporaries in a struct-literal field and an enum payload is
+// moved there, as it is into a variable.
+//
+// The literal's field and the variant's payload decided whether to clone from the node kind of
+// their initializer (isOwnedExpression), and a ternary is not among the owned kinds, so a ternary
+// of temporaries read as a borrow and was cloned: an internal error for a non-copyable type
+// ("emitCloneValue reached for non-implicitly-copyable type"), a silent extra copy for a copyable
+// one. Register-carried (Owned, 8 bytes) and address-carried (Wide); both conditions. The
+// allocation ledger (on in Release) fails the run on a leak or a double free.
+import array;
+import string;
+import testkit;
+
+struct Owned { u8* p; }
+destructor Owned { free(this.p); }
+#noinline function owned_of(int n) -> Owned { Owned o; o.p =@ alloc(8); o.p[0] = u8(n); return o; }
+struct Wide { Owned o; i64 tag; i64 pad; }
+#noinline function wide_of(int n) -> Wide { Wide w; w.o = owned_of(n); w.tag = n; return w; }
+struct Holder { Owned o; int n; }
+struct WHolder { Wide w; int n; }
+enum Opt { none, some(Owned) }
+enum WOpt { none, some(Wide) }
+
+#noinline function literal_field(bool c) -> bool {
+    Holder h = Holder{ c ? owned_of(4) : owned_of(8), 3 };
+    return int(h.o.p[0]) == (c ? 4 : 8) && h.n == 3;
+}
+#noinline function literal_wide_field(bool c) -> bool {
+    WHolder h = WHolder{ c ? wide_of(4) : wide_of(8), 3 };
+    return h.w.tag == (c ? 4 : 8) && int(h.w.o.p[0]) == (c ? 4 : 8) && h.n == 3;
+}
+#noinline function enum_payload(bool c) -> bool {
+    Opt h = Opt::some(c ? owned_of(4) : owned_of(8));
+    return int(h.some.p[0]) == (c ? 4 : 8);
+}
+#noinline function enum_wide_payload(bool c) -> bool {
+    WOpt h = WOpt::some(c ? wide_of(4) : wide_of(8));
+    return h.some.tag == (c ? 4 : 8);
+}
+
+function main() -> int {
+    int fails = 0;
+    for [true, false] : c {
+        const string k = `c {*c}`;
+        fails += ok(`ternary of owned temporaries as a literal field ({k})`, literal_field(*c));
+        fails += ok(`... address-carried ({k})`, literal_wide_field(*c));
+        fails += ok(`ternary of owned temporaries as an enum payload ({k})`, enum_payload(*c));
+        fails += ok(`... address-carried ({k})`, enum_wide_payload(*c));
+    }
+    return fails;
+}

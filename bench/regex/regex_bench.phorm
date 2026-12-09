@@ -1,0 +1,554 @@
+// =============================================================================
+// regex_bench.phorm — A/B harness, regex_native vs regex
+// =============================================================================
+//
+// Reads four corpora from `bench/corpora/` (populated by
+// `bench/fetch_corpora.phorm`) :
+//
+//   sherlock_50k.txt    Sherlock Holmes prose, ~50 KB
+//   sherlock_1m.txt     Sherlock Holmes prose, ~1 MB
+//   logs_50k.txt        synthesised access logs, ~50 KB
+//   logs_1m.txt         synthesised access logs, ~1 MB
+//
+// For each (corpus, pattern) cell we time the engines `--engines` selects
+// (comma-separated, default `native,regex`) :
+//   native  regex_native, the hand-written #asm engine
+//   regex   the same engine without its #asm
+//   pcre2   PCRE2 through `re`
+// The headline is the regex/native ratio (>1 = regex slower: what the optimizer
+// still has to recover). Rust's regex is
+// timed by bench/regex/regex_bench_driver.phorm, which runs it as a separate
+// process. --mode correctness is a different job: PCRE2 there is the ORACLE
+// native is diffed against (regex_conformance), whatever --engines says.
+//
+// Pattern categories cover the lever each engine stage optimises :
+//   1. Single literal on prose       → prefilter
+//   2. Required-prefix regex         → prefilter
+//   3. Pure character class          → lazy DFA
+//   4. Multi-literal alternation     → Teddy
+//   5. Adversarial no-prefilter      → lazy DFA hot path
+//   6. Small bit-parallel candidate  → Glushkov u64
+//
+// Run :
+//   PHORM_MODULES_PATH=scripts/modules PHORM_JIT=1 phorm -O2 bench/regex/regex_bench.phorm
+//
+// If corpora are missing, fetch first :
+//   PHORM_MODULES_PATH=scripts/modules PHORM_JIT=1 phorm bench/fetch_corpora.phorm
+
+import regex_native;
+import regex;      // regex_native without its #asm -- timed beside it
+import re;
+import fs;
+import args;
+// The differential native-vs-PCRE2 differ, shared with the self-test sweep so it
+// runs there too.
+import regex_conformance;
+import regex_parity;      // --mode parity: regex against regex_native, exactly
+
+// The corpus loader is `load_corpus_text` from `regex_conformance`: one copy of
+// the "run fetch_corpora first" message, which is the only interesting thing it
+// does.
+
+// =============================================================================
+// Bench runner
+// =============================================================================
+
+// The engines, by index. ENGINE_ON[e] is set from --engines.
+// `regex` is regex in BYTE mode -- every pattern under `(?-u)` -- so regex/native stays
+// the like-for-like ratio (native is byte mode and frozen). `regex_u` is regex as a
+// caller gets it, Unicode mode (the default): its ratio to `regex` is what Unicode semantics cost on the cell.
+int ENG_NATIVE  = 0;
+int ENG_REGEX   = 1;
+int ENG_PCRE2   = 2;
+int ENG_REGEX_U = 3;
+int ENGINE_COUNT = 4;
+bool[] ENGINE_ON = [true, true, false, false];
+
+function _engine_name(int e) -> string {
+    if (e == ENG_NATIVE)  { return "native"; }
+    if (e == ENG_REGEX)   { return "regex"; }
+    if (e == ENG_REGEX_U) { return "regex_u"; }
+    return "pcre2";
+}
+
+// Parse a comma-separated engine list into ENGINE_ON. An unknown name is an
+// error rather than ignored, so a typo cannot silently time nothing.
+function _select_engines(string_view list) -> bool {
+    for 0..ENGINE_COUNT : e { ENGINE_ON[e] = false; }
+    string_view[] names = split(list, ',');
+    for 0..len(names) : i {
+        string_view nm = trim(names[i]);
+        bool known = false;
+        for 0..ENGINE_COUNT : e {
+            if (compare(nm, string_view(_engine_name(e))) == 0) { ENGINE_ON[e] = true; known = true; }
+        }
+        if (!known) {
+            print(`regex_bench: unknown engine '{nm}' (engines: native, regex, regex_u, pcre2; rust is the driver's)`);
+            return false;
+        }
+    }
+    return true;
+}
+
+// One engine on one (pattern, input): warm once (page-in, JIT the callee, build
+// the DFA/prefilter/Glushkov tables -- none of which the steady state pays), then
+// `reps` timed calls. Every mode reads what it needs from this: perf the mean,
+// --emit the min, --scan both.
+struct EngineTiming {
+    bool ok;          // false: the engine rejected the pattern
+    double min_us;
+    double mean_us;
+    int hits;
+}
+
+// The input by POINTER: a `string` by value is a fresh copy, which would time
+// whatever placement the allocator gave that copy instead of the one passed.
+function _time_native(string pattern, string flags, string* input, int reps) -> EngineTiming {
+    EngineTiming t;
+    Result<regex_native.RegexError, regex_native.Re> c = regex_native.re_compile(pattern, flags);
+    if (c.tag != Result<regex_native.RegexError, regex_native.Re>::ok) { return t; }
+    regex_native.Re rx = c.ok;
+    { regex_native.CaptureSet w = find_all(input, rx); }
+    t.ok = true;
+    t.min_us = 1.0e18;
+    u64 t0 = timer_start();
+    for 0..reps : i {
+        u64 c0 = timer_start();
+        regex_native.CaptureSet ms = find_all(input, rx);
+        double us = timer_elapsed_us(c0);
+        if (us < t.min_us) { t.min_us = us; }
+        t.hits = int(ms.count());
+    }
+    t.mean_us = timer_elapsed_us(t0) / double(reps);
+    return t;
+}
+
+// `unicode` false compiles the pattern under `(?-u)` (the `regex` engine), true as written.
+function _time_regex(string pattern, string flags, string* input, int reps, bool unicode) -> EngineTiming {
+    EngineTiming t;
+    Result<regex.RegexError, regex.Re> c = regex.re_compile(unicode ? pattern : "(?-u)" + pattern, flags);
+    if (c.tag != Result<regex.RegexError, regex.Re>::ok) { return t; }
+    regex.Re rx = c.ok;
+    { regex.CaptureSet w = find_all(input, rx); }
+    t.ok = true;
+    t.min_us = 1.0e18;
+    u64 t0 = timer_start();
+    for 0..reps : i {
+        u64 c0 = timer_start();
+        regex.CaptureSet ms = find_all(input, rx);
+        double us = timer_elapsed_us(c0);
+        if (us < t.min_us) { t.min_us = us; }
+        t.hits = int(ms.count());
+    }
+    t.mean_us = timer_elapsed_us(t0) / double(reps);
+    return t;
+}
+
+function _time_pcre2(string pattern, string flags, string* input, int reps) -> EngineTiming {
+    EngineTiming t;
+    re.Re rx = re.Re(data(pattern), data(flags));
+    if (rx.compiled ==@ null) { return t; }
+    { Array<re.ReMatch> w = find_all(input, rx); }
+    t.ok = true;
+    t.min_us = 1.0e18;
+    u64 t0 = timer_start();
+    for 0..reps : i {
+        u64 c0 = timer_start();
+        Array<re.ReMatch> ms = find_all(input, rx);
+        double us = timer_elapsed_us(c0);
+        if (us < t.min_us) { t.min_us = us; }
+        t.hits = int(len(ms));
+    }
+    t.mean_us = timer_elapsed_us(t0) / double(reps);
+    return t;
+}
+
+// WHERE THE CORPUS LIVES CHANGES THE TIME. Eight copies of sherlock_50k in one
+// process, all at the same offset within a page, timed capserr at two speeds 40%
+// apart -- regex slow on two copies, native on three others. The haystack's heap block
+// collides with each engine's own data in the physically indexed caches, so one process
+// measures ONE placement and a cell reads as round-to-round noise. So every cell is timed on PLACEMENTS copies,
+// each its own heap block, built once per corpus; the reported time is the mean over
+// them -- the layout salting bench/ab.phorm does for code, done for data. Each copy is
+// fast or slow, so the mean's spread falls only as 1/sqrt(count): capserr sh50k read
+// CoV 17% across processes at 1 copy, 8.8% at 4, 6.5% at 8. A 50 KB copy is cheap, so
+// the small corpora take 64; at 8 the 1 MB ones were already within 2.4%.
+int PLACEMENTS_SMALL = 64;
+int PLACEMENTS_LARGE = 8;
+
+function _placements(string corpus, int count) -> string[] {
+    string[] copies;
+    for 0..count : k { push(copies, string(data(&corpus), len(corpus))); }
+    return copies;
+}
+
+// Every selected engine on one cell, indexed by engine; an unselected engine's
+// entry stays !ok. Min and mean are each the mean over the placements.
+function _time_cell(string pattern, string flags, string[]* inputs, int reps) -> EngineTiming[] {
+    EngineTiming[] ts;
+    for 0..ENGINE_COUNT : e {
+        EngineTiming t;
+        if (ENGINE_ON[e]) {
+            t.ok = true;
+            for 0..len(inputs) : k {
+                EngineTiming one;
+                string* in = &inputs[k];
+                if (e == ENG_NATIVE)       { one = _time_native(pattern, flags, in, reps); }
+                else if (e == ENG_REGEX)   { one = _time_regex(pattern, flags, in, reps, false); }
+                else if (e == ENG_REGEX_U) { one = _time_regex(pattern, flags, in, reps, true); }
+                else                       { one = _time_pcre2(pattern, flags, in, reps); }
+                if (!one.ok) { t.ok = false; break; }
+                t.min_us += one.min_us;
+                t.mean_us += one.mean_us;
+                t.hits = one.hits;
+            }
+            t.min_us = t.min_us / double(len(inputs));
+            t.mean_us = t.mean_us / double(len(inputs));
+        }
+        push(&ts, t);
+    }
+    return ts;
+}
+
+function _bench(string label, string pattern, string flags, string[]* inputs, int iters) -> void {
+    EngineTiming[] ts = _time_cell(pattern, flags, inputs, iters);
+    string line = `  {label} :`;
+    for 0..ENGINE_COUNT : e {
+        if (!ENGINE_ON[e]) { continue; }
+        if (!ts[e].ok) { line += ` | {_engine_name(e)} rejected`; continue; }
+        line += ` | {_engine_name(e)} {ts[e].mean_us} us ({ts[e].hits} hits)`;
+    }
+    if (ts[ENG_NATIVE].ok && ts[ENG_REGEX].ok) {
+        line += ` | regex/native {ts[ENG_REGEX].mean_us / ts[ENG_NATIVE].mean_us}x`;
+    }
+    if (ts[ENG_REGEX].ok && ts[ENG_REGEX_U].ok) {
+        line += ` | regex_u/regex {ts[ENG_REGEX_U].mean_us / ts[ENG_REGEX].mean_us}x`;
+    }
+    print(line);
+}
+
+// =============================================================================
+// The pattern bank and the corpora, shared by every mode (perf, --emit, parity)
+// =============================================================================
+
+struct BenchPattern {
+    string tag;       // token-safe: no spaces, '/' or '['; also the driver's key
+    string pattern;
+    string flags;
+    bool unicode;     // a Unicode cell: runs on the Unicode corpora, not the ASCII ones
+}
+
+function _bp(string tag, string pattern, string flags) -> BenchPattern {
+    BenchPattern b;
+    b.tag = tag;
+    b.pattern = pattern;
+    b.flags = flags;
+    return b;
+}
+
+function _bpu(string tag, string pattern, string flags) -> BenchPattern {
+    BenchPattern b = _bp(tag, pattern, flags);
+    b.unicode = true;
+    return b;
+}
+
+// Each pattern pulls the lever one engine stage optimises, on prose and on logs.
+function _bench_patterns() -> BenchPattern[] {
+    BenchPattern[] ps;
+    push(&ps, _bp("literal", "the", ""));                   // prefilter
+    push(&ps, _bp("prefix",  "https?://[^ ]+", ""));        // required-prefix prefilter
+    push(&ps, _bp("class",   "[A-Za-z]+", ""));             // lazy DFA
+    push(&ps, _bp("alt",     "error|warning|fatal", ""));   // Teddy
+    push(&ps, _bp("adv",     ".*foo.*bar", ""));            // no prefilter: DFA hot path
+    push(&ps, _bp("small",   "\\d+-\\d+", ""));             // Glushkov u64
+    // Capture groups: the Pike VM's capture-save path, which every fastpath skips.
+    push(&ps, _bp("caps",    "(\\w+)-(\\w+)", ""));
+    // Capture-heavy extraction (OnePass) at three match densities on logs.
+    push(&ps, _bp("capsfull",
+        "([0-9.]+) [^ ]+ ([^ ]+) \\[([^\\]]+)\\] \"([A-Z]+) ([^ ]+) ([^\"]+)\" ([0-9]+) ([0-9]+)", ""));
+    push(&ps, _bp("capsapi", "/api/v([0-9]+)/([a-z]+)/([0-9]+)", ""));
+    push(&ps, _bp("capserr", "\"([A-Z]+) (/api/[^ ]+) HTTP/1\\.1\" (5[0-9][0-9])", ""));
+    // ReverseInner probes: no leading literal (a leading [0-9.] class) but a rare
+    // INNER literal, at medium and sparse density.
+    push(&ps, _bp("rinnermd",
+        "([0-9.]+) [^ ]+ ([^ ]+) \\[([^\\]]+)\\] \"([A-Z]+) (/api/v[0-9]+/[a-z]+/[0-9]+)", ""));
+    push(&ps, _bp("rinnersp",
+        "([0-9.]+) [^ ]+ ([^ ]+) \\[([^\\]]+)\\] \"([A-Z]+) (/api/[^ ]+) HTTP/1\\.1\" (5[0-9][0-9])", ""));
+    // Flags: `i` the case-fold expansion, `s` the dotall `.`, `m` line anchors.
+    push(&ps, _bp("iflag",   "the", "i"));
+    push(&ps, _bp("sflag",   ".*foo.*bar", "s"));
+    push(&ps, _bp("manchor", "^error", "m"));
+    // Unicode cells, on Cyrillic, CJK and mixed text: the
+    // Unicode classes, word boundary, properties, a case-insensitive Cyrillic literal
+    // (each letter a two-scalar class) and Unicode `.`.
+    push(&ps, _bpu("uword",   "\\w+", ""));
+    push(&ps, _bpu("uwordb",  "\\b\\w+\\b", ""));
+    push(&ps, _bpu("udigit",  "\\d+", ""));
+    push(&ps, _bpu("ugreek",  "\\p{Greek}+", ""));
+    push(&ps, _bpu("uletter", "\\p{L}+", ""));
+    push(&ps, _bpu("uilit",   "что", "i"));
+    push(&ps, _bpu("uline",   ".+", ""));
+    return ps;
+}
+
+struct BenchCorpus {
+    string tag;
+    string path;
+    bool large;       // the 1 MB corpora get fewer timed repetitions
+    bool unicode;     // non-ASCII text: the Unicode cells run here
+}
+
+function _bc(string tag, string path, bool large) -> BenchCorpus {
+    BenchCorpus c;
+    c.tag = tag;
+    c.path = path;
+    c.large = large;
+    return c;
+}
+
+function _bcu(string tag, string path, bool large) -> BenchCorpus {
+    BenchCorpus c = _bc(tag, path, large);
+    c.unicode = true;
+    return c;
+}
+
+// The ASCII bank runs on the ASCII corpora and the Unicode bank on the Unicode ones; the
+// `regex` / `regex_u` engines time each in both modes.
+function _runs_on(BenchPattern* p, BenchCorpus* c) -> bool { return p.unicode == c.unicode; }
+
+function _bench_corpora() -> BenchCorpus[] {
+    BenchCorpus[] cs;
+    push(&cs, _bc("sh50k", "bench/corpora/sherlock_50k.txt", false));
+    push(&cs, _bc("sh1m",  "bench/corpora/sherlock_1m.txt",  true));
+    push(&cs, _bc("lg50k", "bench/corpora/logs_50k.txt",     false));
+    push(&cs, _bc("lg1m",  "bench/corpora/logs_1m.txt",      true));
+    // rebar's OpenSubtitles samples (bench/fetch_corpora.phorm): Russian, Chinese, mixed.
+    push(&cs, _bcu("ru50k", "bench/corpora/ru_50k.txt",       false));
+    push(&cs, _bcu("ru1m",  "bench/corpora/ru_1m.txt",        true));
+    push(&cs, _bcu("zh50k", "bench/corpora/zh_50k.txt",       false));
+    push(&cs, _bcu("zh1m",  "bench/corpora/zh_1m.txt",        true));
+    push(&cs, _bcu("mx50k", "bench/corpora/mixed_50k.txt",    false));
+    push(&cs, _bcu("mx1m",  "bench/corpora/mixed_1m.txt",     true));
+    return cs;
+}
+
+function _run_perf() -> int {
+    print(`-- regex_bench (mean us per call ; regex/native >1 = regex slower) --`);
+    BenchPattern[] ps = _bench_patterns();
+    for _bench_corpora() : c {
+        string corpus = load_corpus_text(c.path);
+        if (len(corpus) == 0) { continue; }
+        print(`-- {c.tag} ({c.path}, {len(corpus)} bytes) --`);
+        string[] copies = _placements(corpus, c.large ? PLACEMENTS_LARGE : PLACEMENTS_SMALL);
+        // Smaller corpora get more iterations for tighter timing.
+        for ps : p {
+            if (_runs_on(p, c)) { _bench(p.tag, p.pattern, p.flags, &copies, c.large ? 3 : 20); }
+        }
+    }
+    return 0;
+}
+
+// =============================================================================
+// Parity mode (--mode parity): `regex` gives exactly regex_native's results
+// (scripts/modules/regex_parity.phorm). The selftest runs the conformance corpus
+// and a short sweep in every config; this is the long run, under JIT: the sweep
+// over every length to 300 and beyond, and the bench bank over the real corpora.
+// =============================================================================
+
+function _run_parity(string corpus_dir) -> int {
+    print(`-- regex parity : regex vs regex_native, exact --`);
+    int fails = 0;
+    SweepStats c = parity_corpus(corpus_dir, 20);
+    print(`  conformance corpus: {c.cases} cases, {c.fails} differ`);
+    fails += c.fails;
+
+    size_t[] lengths;
+    for 0..301 : l { push(&lengths, l); }
+    push(&lengths, 511); push(&lengths, 512); push(&lengths, 513);
+    push(&lengths, 1023); push(&lengths, 1024); push(&lengths, 1025);
+    push(&lengths, 4095); push(&lengths, 4096); push(&lengths, 4097);
+    size_t[] marks;
+    for 0..130 : m { push(&marks, m); }
+    SweepStats s = parity_sweep(lengths, marks, 20);
+    print(`  length/offset sweep: {s.cases} cases, {s.fails} differ`);
+    fails += s.fails;
+
+    BenchPattern[] ps = _bench_patterns();
+    int cells = 0;
+    for _bench_corpora() : bc {
+        string corpus = load_corpus_text(bc.path);
+        if (len(corpus) == 0) { continue; }
+        for ps : p {
+            if (!_runs_on(p, bc)) { continue; }
+            ++cells;
+            string d = parity_case(p.pattern, p.flags, corpus);
+            if (len(d) > 0) {
+                ++fails;
+                print(`[FAIL] {p.tag}.{bc.tag}: {d}`);
+            }
+        }
+    }
+    print(`  bench bank x corpora: {cells} cells`);
+    print(`-- parity: {fails == 0 ? "PASS" : "FAIL"} --`);
+    return fails == 0 ? 0 : 1;
+}
+
+// =============================================================================
+// Correctness mode : DIFFERENTIAL native-vs-PCRE2 over an external corpus.
+//
+// The differ, the `.dat` parser and the directory walk are
+// `scripts/modules/regex_conformance.phorm`, which carries the oracle rationale,
+// the Fowler format notes and the `capdiff` tag's meaning. They are there rather
+// than here so the SELF-TEST SWEEP runs them too.
+//
+// What is left here is the CLI face: print a summary and turn stats into an exit
+// code. The sweep's copy of the same check is
+// `scripts/selftests/regex_conformance_selftest.phorm`.
+// =============================================================================
+
+function _run_correctness(string corpus, bool verbose) -> int {
+    print(`-- regex correctness : regex vs PCRE2 oracle --`);
+    DiffStats st;
+    if (!run_corpus(corpus, verbose, &st)) { return 2; }
+    print(`-- summary : {total_cases(&st)} cases | pass {st.passed} | FAIL {st.failed} | engine-gap {st.engine_gap} | skip {st.skipped} --`);
+    // An engine gap (regex rejects a pattern PCRE2 accepts) is a feature gap to
+    // triage, not a match divergence -- only real FAILs fail the gate.
+    if (st.failed > 0) { return 1; }
+    return 0;
+}
+
+// =============================================================================
+// Hardened measure mode (--emit). Mirrors bench/harness.phorm's report_min
+// contract so bench/regex/regex_bench_driver.phorm can drive it exactly like
+// bench/native.phorm drives the kernels : each cell runs `reps` timed
+// iterations and emits the MIN (steady-state, outlier-immune) as a
+// `BENCHRESULT <engine>.<pat>.<corpus> <us>` line the driver harvests.
+// Tags are filesystem/token-safe (no spaces / '/' / '[' ) so they survive the
+// harvest. One line per selected engine that accepts the pattern:
+// <engine>.<pat>.<corpus>, with the driver's rust.<pat>.<corpus> beside them.
+// =============================================================================
+
+function _emit_cell(string pat_tag, string corpus_tag, string pattern,
+                    string flags, string[]* copies, int reps) -> void {
+    EngineTiming[] ts = _time_cell(pattern, flags, copies, reps);
+    for 0..ENGINE_COUNT : e {
+        if (!ts[e].ok) { continue; }
+        print(`BENCHRESULT {_engine_name(e)}.{pat_tag}.{corpus_tag} {ts[e].min_us} us`);
+    }
+}
+
+function _run_emit(int reps50k, int reps1m) -> int {
+    BenchPattern[] ps = _bench_patterns();
+    for _bench_corpora() : c {
+        string corpus = load_corpus_text(c.path);
+        if (len(corpus) == 0) { continue; }
+        string[] copies = _placements(corpus, c.large ? PLACEMENTS_LARGE : PLACEMENTS_SMALL);
+        for ps : p {
+            if (_runs_on(p, c)) { _emit_cell(p.tag, c.tag, p.pattern, p.flags, &copies, c.large ? reps1m : reps50k); }
+        }
+    }
+    return 0;
+}
+
+// =============================================================================
+// Sensitive scan-throughput mode (--scan). The --emit cells time a SINGLE
+// corpus scan (~22 us for 1 MB) whose min is dominated by timer granularity +
+// scheduling jitter, so a ~5% scan-loop delta vanishes into noise. This mode
+// instead scans an L2/L3-resident 1 MB buffer thousands of times (so the data
+// stays compute-bound, not DRAM-bound -- a 64 MB corpus would just hit the
+// memory wall and hide a loop inefficiency) and reports aggregate GB/s over
+// ~2 GB of total work : stable to well under 1%, and the GB/s unit cancels
+// corpus size for a crisp native-vs-regex comparison.
+//
+// Two needles isolate the two regimes of the hot loop :
+//   pure  : a needle GUARANTEED ABSENT from the corpus -> zero candidates ->
+//           pure VMOVDQU/VPCMPEQB/VPAND/VPMOVMSKB/TEST/JE back-edge (the exact
+//           path the 1-taken-branch rotation targets).
+//   the   : /the/ on logs -> realistic sparse-candidate density.
+// =============================================================================
+
+// Reports BOTH mean (sustained throughput) and min (best-case single call, what
+// the --emit/driver cell reports) so the min-vs-mean methodology gap is visible
+// in one run.
+function _scan_cell(string label, string pattern, string corpus, int reps) -> void {
+    string[] copies = _placements(corpus, PLACEMENTS_LARGE);
+    EngineTiming[] ts = _time_cell(pattern, "", &copies, reps);
+    for 0..ENGINE_COUNT : e {
+        if (!ts[e].ok) { continue; }
+        // GB/s = bytes / us / 1000 (bytes/us == MB/s).
+        double gbps = double(len(corpus)) / ts[e].mean_us / 1000.0;
+        print(`SCAN {label} {_engine_name(e)} : mean {ts[e].mean_us} us ({gbps} GB/s) min {ts[e].min_us} us ({ts[e].hits} hits)`);
+    }
+}
+
+function _run_scan(int reps) -> int {
+    string corpus = load_corpus_text("bench/corpora/logs_1m.txt");
+    if (len(corpus) == 0) { return 2; }
+    // Per-call overhead probe : a ~40-byte corpus runs ~1 SIMD chunk, so its
+    // time is almost entirely the FIXED find_all cost (dispatch + result Array
+    // build/teardown + RAII), NOT the scan loop. Subtracting it from the 1 MB
+    // time isolates the true per-iteration loop cost : loop_us ~= pure_us -
+    // tiny_us over ~32768 iterations. If tiny_us is large, a gap between the
+    // engines is per-call overhead, not the loop body.
+    string tiny = "the quick brown fox jumps over lazy!";   // 36 bytes
+    print(`-- scan throughput : logs_1m ({len(corpus)} bytes) x {reps} reps --`);
+    _scan_cell("tiny", "QZXJV", tiny,   reps);   // ~pure per-call overhead
+    _scan_cell("pure", "QZXJV", corpus, reps);   // absent -> zero candidates
+    _scan_cell("the ", "the",   corpus, reps);   // sparse candidates
+    return 0;
+}
+
+function main(int argc, char** argv) -> int {
+    // Raw pre-scan for --engines (every mode) and the hardened measure modes (the
+    // args module owns the interactive --mode/--corpus/--verbose surface below).
+    for (int ei = 1; ei + 1 < argc; ++ei) {
+        if (string(argv[ei]) == "--engines") {
+            if (!_select_engines(argv[ei + 1])) { return 2; }
+        }
+    }
+    for (int ei = 1; ei < argc; ++ei) {
+        if (string(argv[ei]) == "--emit") { return _run_emit(30, 12); }
+        if (string(argv[ei]) == "--scan") { return _run_scan(2000); }
+    }
+    string_view[] mode_choices;
+    push(&mode_choices, string_view("perf"));
+    push(&mode_choices, string_view("correctness"));
+    push(&mode_choices, string_view("both"));
+    push(&mode_choices, string_view("parity"));
+
+    ArgSpec[] specs;
+    push(&specs, with_default(with_choices(
+        str_opt("mode", 'm', "perf | correctness | both | parity"), mode_choices), "perf"));
+    push(&specs, with_default(
+        str_opt("corpus", 'c', "correctness / parity corpus (.dat)"),
+        "bench/regex/corpus"));
+    push(&specs, flag("verbose", 'v', "per-case output in correctness mode"));
+    // Read by the pre-scan above; declared so the parser accepts it.
+    push(&specs, with_default(
+        str_opt("engines", 0, "engines to time: native,regex,pcre2"), "native,regex"));
+
+    string_view[] av = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args(av, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage(argv[0], specs));
+        return 2;
+    }
+    ArgResult r = parsed.ok;
+    string_view mode   = get_str_or(&r, "mode",   "perf");
+    string_view corpus = get_str_or(&r, "corpus", "bench/regex/corpus");
+    bool verbose       = get_flag(&r, "verbose");
+
+    if (compare(mode, "correctness") == 0) {
+        return _run_correctness(corpus, verbose);
+    }
+    if (compare(mode, "parity") == 0) {
+        return _run_parity(corpus);
+    }
+    if (compare(mode, "both") == 0) {
+        int cr = _run_correctness(corpus, verbose);
+        int pr = _run_perf();
+        return cr != 0 ? cr : pr;
+    }
+    return _run_perf();
+}

@@ -1,0 +1,27 @@
+// Producer half of fnref_inline_selftest.
+//
+// `fnref_install` is small enough to auto-inline, so its BODY travels to the
+// importer and is expanded inside the program's `main`. What it does is take the
+// address of `_fnref_double` -- a PRIVATE function -- as a value. The body was
+// written here, so the name means this module's function; after expansion it is
+// emitted in a function the program owns, and a private function is not visible
+// by its bare name there.
+//
+// ui_gl's `gl_install_text_service` has this shape, handing its private callbacks
+// to a UiCore; unresolved, the import fails with "Function not found: _gl_text_face@...".
+
+import string;
+
+export using FnrefOp = function_ptr(u8*, string, i32) -> i32;
+
+export struct FnrefBox {
+    FnrefOp op;
+};
+
+function _fnref_double(u8* ctx, string s, i32 x) -> i32 {
+    return x * 2 + i32(len(s));
+}
+
+export function fnref_install(FnrefBox* b) -> void {
+    b.op = _fnref_double;
+}

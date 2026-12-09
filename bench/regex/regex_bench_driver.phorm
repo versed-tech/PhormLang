@@ -1,0 +1,286 @@
+// bench/regex/regex_bench_driver.phorm -- hardened regex_native-vs-regex
+// throughput driver. Same hardening as bench/native.phorm : pin the CPU clock
+// (turbo cap), run each measured process affinity-pinned to one core, N
+// interleaved rounds, and reduce with two levels -- within-round MIN (already
+// the steady-state min emitted by each process) and across-round TRIMMED MEAN
+// + CoV. This kills the frequency-scaling / core-migration / outlier noise that
+// makes the plain `--mode perf` bench too noisy to measure a sub-2x change.
+//
+// Engines (--engines, comma-separated, default native,regex) :
+//   native  regex_native, the #asm engine            } timed inside
+//   regex   the same engine without its #asm, in     } x64/Release/phorm.exe -O2
+//           byte mode (`(?-u)`), like native          } regex_bench.phorm --emit
+//   regex_u regex in Unicode mode, its default        }
+//   pcre2   PCRE2 through `re`                       }
+//   rust    tools/regex_bench_rs/target/release/regex_bench_rs.exe --emit
+// tag = <engine>.<pattern>.<corpus>. The headline is regex/native per cell: what
+// the optimizer still has to recover.
+//
+// Run (needs bench/ on the module path for `pipeline`) :
+//   PHORM_MODULES_PATH="scripts/modules;bench" PHORM_JIT=1 \
+//     phorm -O2 bench/regex/regex_bench_driver.phorm --rounds 8 [--affinity 4]
+
+import process;
+import pipeline;
+import string;
+import array;
+import umap;
+import oset;
+import args;       // strict CLI parsing (shared with bench/ab.phorm, bench/native.phorm)
+import baseline;   // record_machine -- results are not portable across machines
+import results_db; // --db: append this run to a SQLite results database
+
+// Worktree root. Derived from argv[0] in main (an error when argv[0] is relative
+// and cwd() is unavailable); override with --root <abs>.
+string RB_ROOT = "";
+
+// `_parent_dir` comes from the imported `pipeline` module.
+
+// Worktree root comes from pipeline's `_derive_root_abs(argv[0], levels)`; this
+// driver passes 3 because it sits one directory deeper than the bench/ drivers
+// (<ROOT>/bench/regex/regex_bench_driver.phorm).
+
+// Spawn one config's measured process affinity-pinned and harvest its
+// BENCHRESULT lines (each already a within-process steady-state MIN). The phorm
+// config times `phorm_engines` (bench --engines); rust times only itself.
+// `ab_keys` / `ab_vals`: extra environment for the phorm config (--ab), empty for the base.
+function _rb_round(string cfg, string phorm_engines, string mask_hex,
+                   string[] ab_keys, string[] ab_vals) -> string[] {
+    RunOpts opts = RunOpts();
+    opts.affinity_mask = parse_hex_u64(mask_hex);
+    string[] argv;
+    if (cfg == "phorm") {
+        argv = [
+            phorm_exe_of(RB_ROOT),
+            "-O2",
+            _win(RB_ROOT + "/bench/regex/regex_bench.phorm"),
+            "--emit",
+            "--engines",
+            phorm_engines
+        ];
+        opts.env_keys = ["PHORM_MODULES_PATH", "PHORM_JIT"];
+        opts.env_vals = [_win(RB_ROOT + "/scripts/modules"), "1"];
+        for 0..len(ab_keys) : k {
+            push(opts.env_keys, ab_keys[k]);
+            push(opts.env_vals, ab_vals[k]);
+        }
+    } else {
+        argv = [_win(RB_ROOT + "/tools/regex_bench_rs/target/release/regex_bench_rs.exe"), "--emit"];
+    }
+    return harvest_benchresults(run_pinned(argv, opts));
+}
+
+// `cfg`: "all" for the base rounds, "ab" for the --ab config's.
+function _tmean(umap<string, double[]>* data, string tag, string cfg) -> double {
+    string key = tag + string("#") + cfg;
+    if (!contains(data, key)) { return 0.0; }
+    return trimmed_mean(*get(data, key));
+}
+
+function _tcov(umap<string, double[]>* data, string tag, string cfg) -> double {
+    string key = tag + string("#") + cfg;
+    if (!contains(data, key)) { return 0.0; }
+    return cov_pct(*get(data, key));
+}
+
+function _render(umap<string, double[]>* data, string[] engines, bool ab) -> void {
+    string[] pats = ["literal", "prefix", "class", "alt", "adv", "small", "caps",
+                     "capsfull", "capsapi", "capserr", "rinnermd", "rinnersp",
+                     "iflag", "sflag", "manchor"];
+    string[] corps = ["sh50k", "sh1m", "lg50k", "lg1m"];
+    print(`-- hardened regex perf --`);
+    print(`   (trimmed-mean us over rounds ; regex/native >1 = regex slower ; CoV% = round-to-round spread)`);
+    for corps : cor {
+        print(`-- {cor} --`);
+        for pats : p {
+            string line = `  {p} :`;
+            bool any = false;
+            for engines : eng {
+                string tag = eng + string(".") + p + string(".") + cor;
+                double us = _tmean(data, tag, "all");
+                if (us == 0.0) { line += ` | {eng} -`; continue; }
+                any = true;
+                line += ` | {eng} {us} us (CoV {_tcov(data, tag, "all")}%)`;
+                // The --ab column: the same engine under the extra environment, and
+                // its ratio to the base (>1 = the A/B side is slower).
+                double abus = ab ? _tmean(data, tag, "ab") : 0.0;
+                if (abus > 0.0) {
+                    line += ` / ab {abus} us (CoV {_tcov(data, tag, "ab")}%) ab/base {abus / us}x`;
+                }
+            }
+            if (!any) { continue; }
+            double nat = _tmean(data, string("native.") + p + string(".") + cor, "all");
+            double rgx = _tmean(data, string("regex.") + p + string(".") + cor, "all");
+            double rgu = _tmean(data, string("regex_u.") + p + string(".") + cor, "all");
+            double rst = _tmean(data, string("rust.") + p + string(".") + cor, "all");
+            if (nat > 0.0 && rgx > 0.0) { line += ` | regex/native {rgx / nat}x`; }
+            // regex_u is Unicode mode, `regex` byte mode (`(?-u)`, like native): their
+            // ratio is what Unicode semantics cost here, and regex_u/rust compares two
+            // Unicode-mode engines (Rust's default).
+            if (rgx > 0.0 && rgu > 0.0) { line += ` | regex_u/regex {rgu / rgx}x`; }
+            if (rst > 0.0 && rgu > 0.0) { line += ` | regex_u/rust {rgu / rst}x`; }
+            print(line);
+        }
+    }
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("rounds", char(0), "interleaved measured rounds per config"), "8"));
+    push(specs, with_default(str_opt("affinity", char(0), "CPU affinity mask, hex"), "4"));
+    push(specs, str_opt("root", char(0), "absolute worktree root (default: derived from argv[0])"));
+    push(specs, with_default(str_opt("engines", char(0), "engines to time: native,regex,regex_u,pcre2,rust"),
+                             "native,regex"));
+    push(specs, str_opt("db", char(0),
+        "SQLite results database to append this run to. Defaults to <root>/bench/results.db -- recording is ON by default, as in bench/native.phorm. Stores the per-round minima of every <engine>.<pattern>.<corpus> tag. A write failure is reported and never fails the run."));
+    push(specs, flag("no-db", char(0),
+        "do not record this run. For a throwaway A/B under non-default flags, whose numbers would only pollute the series."));
+    push(specs, str_opt("ab", char(0),
+        "KEY=VAL[,KEY=VAL...]: also time the phorm engines under this extra environment, interleaved in the same rounds, and add an ab/base column. Implies --no-db."));
+
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/regex/regex_bench_driver: {parsed.error}`);
+        print(format_usage(string_view("bench/regex/regex_bench_driver.phorm"), specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+    int rounds = get_int_or(r, string_view("rounds"), 8);
+    string mask_hex = string(get_str_or(r, string_view("affinity"), string_view("4")));
+    string root_flag = string(get_str_or(r, string_view("root"), string_view("")));
+    bool root_from_flag = !empty(root_flag);
+    // Explicit --db only; the default is filled in once RB_ROOT is final, so a sibling
+    // worktree records into its own database rather than another's.
+    string db_flag = string(get_str_or(r, string_view("db"), string_view("")));
+    bool no_db = get_flag(r, string_view("no-db"));
+    string[] ab_keys;
+    string[] ab_vals;
+    string_view ab_spec = get_str_or(r, string_view("ab"), string_view(""));
+    if (!empty(ab_spec)) {
+        for split(ab_spec, ',') : kv {
+            size_t eq = find(kv, '=');
+            if (eq == NPOS) {
+                print(`bench/regex/regex_bench_driver: --ab entry '{kv}' is not KEY=VAL`);
+                return 1;
+            }
+            push(ab_keys, string(substr(kv, 0, eq)));
+            push(ab_vals, string(substr(kv, eq + 1, len(kv) - eq - 1)));
+        }
+        no_db = true;
+    }
+    const bool ab = len(ab_keys) > 0;
+    if (root_from_flag) { RB_ROOT = root_flag; }
+    // Default the root to THIS worktree (from argv[0]) so a sibling worktree
+    // drives its own phorm.exe + regex_bench.phorm, not another's. Loud fallback when
+    // argv[0] is relative and no --root was given.
+    if (!root_from_flag) {
+        string derived = _derive_root_abs(argv[0], 3);
+        if (!empty(derived)) {
+            RB_ROOT = derived;
+        } else {
+            print(`[regex_bench] ERROR: argv[0] is relative -- cannot derive an absolute root.`);
+            print(`[regex_bench]   Pass --root <abs-path> (or run via an absolute path to this script).`);
+            return 1;
+        }
+    }
+    print(`[regex_bench] RB_ROOT={RB_ROOT}  phorm={phorm_exe_of(RB_ROOT)}`);
+    // Recording is ON by default, to the worktree's own database (`*.db` is gitignored).
+    string db_path = string("");
+    if (!no_db) {
+        db_path = empty(db_flag) ? (RB_ROOT + "/bench/results.db") : db_flag;
+    }
+
+    // native/regex/pcre2 run inside the phorm bench process (passed through as
+    // its --engines); rust is its own process. An unknown name is an error.
+    string[] engines;
+    string phorm_engines = "";
+    bool want_rust = false;
+    string_view[] names = split(get_str_or(r, string_view("engines"), string_view("native,regex")), ',');
+    for names : nm_raw {
+        string nm = string(trim(nm_raw));
+        if (nm == "rust") {
+            want_rust = true;
+        } else if (nm == "native" || nm == "regex" || nm == "regex_u" || nm == "pcre2") {
+            if (!empty(phorm_engines)) { phorm_engines += ","; }
+            phorm_engines += nm;
+        } else {
+            print(`bench/regex/regex_bench_driver: unknown engine '{nm}' (engines: native, regex, regex_u, pcre2, rust)`);
+            return 1;
+        }
+        push(engines, nm);
+    }
+    string[] cfgs;
+    if (!empty(phorm_engines)) { push(cfgs, string("phorm")); }
+    if (want_rust) { push(cfgs, string("rust")); }
+    if (len(cfgs) == 0) {
+        print(`bench/regex/regex_bench_driver: --engines selected nothing`);
+        return 1;
+    }
+
+    string saved = powercfg_pin(parse_hex_u64(mask_hex));
+    print(`[regex_bench] clock pinned (turbo capped), affinity={mask_hex}, rounds={rounds}`);
+
+    umap<string, double[]> data;
+    oset<string> all_tags;
+
+    print(`[regex_bench] warm-up`);
+    // Fail loud if a config harvests nothing in warm-up (wrong root, a bench that
+    // does not compile, a missing rust exe) -- otherwise _render prints an empty
+    // column that reads as "no difference" rather than "measured nothing".
+    string[] no_env;
+    if (ab && len(_rb_round(string("phorm"), phorm_engines, mask_hex, ab_keys, ab_vals)) == 0) {
+        powercfg_restore(saved);
+        print(`[regex_bench] ERROR: warm-up harvested NO BENCHRESULT lines under --ab. Aborting.`);
+        return 1;
+    }
+    for cfgs : c {
+        if (len(_rb_round(c, phorm_engines, mask_hex, no_env, no_env)) == 0) {
+            powercfg_restore(saved);
+            print(`[regex_bench] ERROR: warm-up harvested NO BENCHRESULT lines from config '{c}'.`);
+            print(`[regex_bench]   check RB_ROOT={RB_ROOT}: phorm.exe + bench/regex/regex_bench.phorm (phorm),`);
+            print(`[regex_bench]   tools/regex_bench_rs/target/release/regex_bench_rs.exe (rust). Aborting.`);
+            return 1;
+        }
+    }
+
+    for 1..rounds + 1 : r {
+        print(`[regex_bench] round {r}/{rounds}`);
+        for cfgs : c {
+            string[] pairs = _rb_round(c, phorm_engines, mask_hex, no_env, no_env);
+            record_round(&data, &all_tags, "all", pairs);
+            if (ab && c == "phorm") {
+                string[] abPairs = _rb_round(c, phorm_engines, mask_hex, ab_keys, ab_vals);
+                record_round(&data, &all_tags, "ab", abPairs);
+            }
+        }
+    }
+
+    // Read before the restore: whether the cap actually held during the rounds.
+    // powercfg_pin needs admin, and a run stored as pinned when it was not enters the
+    // history looking comparable to one that was.
+    const bool pinned = !turbo_uncapped();
+    powercfg_restore(saved);
+    print(`[regex_bench] clock restored`);
+    _render(&data, engines, ab);
+
+    // Recorded after the table and never able to change the exit status: the numbers
+    // are the product, the database is a by-product.
+    if (!empty(db_path)) {
+        RunMeta meta = git_meta();
+        meta.tool = string("regex");
+        meta.machine = record_machine();
+        meta.rounds = rounds;
+        meta.opt_level = 2;
+        meta.jit = true;
+        meta.clock_pinned = pinned;
+        meta.notes = `engines={get_str_or(r, string_view("engines"), string_view("native,regex"))} affinity={mask_hex}`;
+        string[] no_cols;
+        string[] no_keys;
+        string[] no_vals;
+        umap<string, double[]> rows = rows_by_engine(&data);
+        record_table(db_path, &meta, phorm_exe_of(RB_ROOT),
+                     &rows, no_cols, no_keys, no_vals);
+    }
+    return 0;
+}

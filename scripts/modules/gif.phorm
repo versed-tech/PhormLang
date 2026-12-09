@@ -1,0 +1,314 @@
+// GIF decoding for gl_kit images -- animated or still, self-contained (GIF87a and GIF89a).
+//
+// Every frame comes back COMPOSITED, as a viewer shows it: a GIF frame may cover only part of
+// the canvas and leave the rest to what earlier frames drew, so each Image here is the whole
+// canvas at that frame, RGBA, unused and transparent pixels alpha 0. Disposal is honoured: 2
+// clears the frame's rect to transparent afterwards (browsers' reading of "restore to
+// background"), 3 restores the canvas as it was before the frame.
+//
+// A sprite tool's animation (PixelLab exports GIFs) becomes one Image per frame with its delay,
+// ready for a sprite cook.
+import string;
+import array;
+import result;
+import fs;
+import image;
+
+export struct GifFrame {
+    Image image;      // the whole canvas after this frame
+    int delayMs;      // as the file gives it (hundredths of a second, times ten); 0 if none
+};
+
+export struct Gif {
+    int width;
+    int height;
+    int loops;        // NETSCAPE2.0 repeat count, 0 = forever; -1 when the file has none
+    GifFrame[] frames;
+};
+
+// ---- bytes -----------------------------------------------------------------------------
+
+struct _GifIn {
+    const u8[]* b;
+    size_t at;
+    bool short;       // a read ran past the end
+};
+
+function _u8(_GifIn* in) -> int {
+    if (in.at >= len(*in.b)) {
+        in.short = true;
+        return 0;
+    }
+    int v = (*in.b)[in.at];
+    ++in.at;
+    return v;
+}
+
+function _u16(_GifIn* in) -> int {
+    int lo = _u8(in);
+    return lo | (_u8(in) << 8);
+}
+
+// The little-endian u16 at `b[i]`.
+function _le16(const u8[]* b, size_t i) -> int {
+    int lo = (*b)[i];
+    int hi = (*b)[i + 1];
+    return lo | (hi << 8);
+}
+
+// The data sub-blocks that follow (a length byte, then that many bytes, until a zero length),
+// appended to `out`, or only skipped when `out` is null.
+function _sub_blocks(_GifIn* in, u8[]* out) -> void {
+    while (!in.short) {
+        int n = _u8(in);
+        if (n == 0) { return; }
+        for 0..n : i {
+            int v = _u8(in);
+            if (out !=@ null) { out.push(u8(v)); }
+        }
+    }
+}
+
+// A colour table of `n` RGB entries.
+function _table(_GifIn* in, int n) -> u8[] {
+    u8[] t;
+    for 0..(n * 3) : i { t.push(u8(_u8(in))); }
+    return t;
+}
+
+// ---- LZW ---------------------------------------------------------------------------------
+
+const int _LZW_MAX = 4096;
+
+// The colour indices `data` codes, at most `count` of them, appended to `out`; "" or what is
+// wrong. Codes are LSB-first, `minSize + 1` bits wide after each clear, growing to 12.
+function _lzw(const u8[]* data, int minSize, int count, u8[]* out) -> string {
+    if (minSize < 1 || minSize > 11) { return `LZW minimum code size {minSize} is not 1..11`; }
+    int clear = 1 << minSize;
+    int eoi = clear + 1;
+    u16[] prefix;
+    u8[] suffix;
+    u8[] first;
+    for 0..(_LZW_MAX) : i {
+        prefix.push(0);
+        suffix.push(0);
+        first.push(0);
+    }
+    for 0..clear : i {
+        suffix[i] = u8(i);
+        first[i] = u8(i);
+    }
+    u8[] stack;
+    int size = minSize + 1;
+    int next = clear + 2;
+    int prev = -1;
+    u32 acc = 0;
+    int bits = 0;
+    size_t at = 0;
+    size_t n = len(*data);
+    while (int(len(*out)) < count) {
+        while (bits < size && at < n) {
+            u32 byte = (*data)[at];
+            acc = acc | (byte << u32(bits));
+            bits += 8;
+            ++at;
+        }
+        if (bits < size) { break; }   // the data ran out: as end of information
+        int code = int(acc & ((u32(1) << u32(size)) - 1));
+        acc = acc >> u32(size);
+        bits -= size;
+        if (code == clear) {
+            size = minSize + 1;
+            next = clear + 2;
+            prev = -1;
+            continue;
+        }
+        if (code == eoi) { break; }
+        if (prev < 0) {
+            if (code >= clear) { return `LZW code {code} before any string`; }
+            out.push(u8(code));
+            prev = code;
+            continue;
+        }
+        int c = code;
+        u8 lead = 0;
+        if (code < next) {
+            lead = first[code];
+        } else if (code == next) {
+            lead = first[prev];
+            c = prev;
+        } else {
+            return `LZW code {code} is past the table ({next})`;
+        }
+        // The string of `c`, written backwards, then forwards into out.
+        stack.clear();
+        if (code == next) { stack.push(lead); }
+        while (c >= clear + 2) {
+            stack.push(suffix[c]);
+            c = prefix[c];
+        }
+        stack.push(u8(c));
+        for 0..len(stack) : k { out.push(stack[len(stack) - 1 - k]); }
+        if (next < _LZW_MAX) {
+            prefix[next] = u16(prev);
+            suffix[next] = lead;
+            first[next] = first[prev];
+            ++next;
+            if (next == (1 << size) && size < 12) { ++size; }
+        }
+        prev = code;
+    }
+    while (int(len(*out)) > count) { out.pop(); }
+    return "";
+}
+
+// ---- frames ------------------------------------------------------------------------------
+
+struct _Gce {
+    int disposal;
+    int delay;        // hundredths
+    int transparent;  // the transparent index, or -1
+};
+
+// The row of `y`-th decoded row of an interlaced image `h` tall: passes from rows 0, 4, 2, 1
+// stepping 8, 8, 4, 2.
+function _interlaced_row(int i, int h) -> int {
+    int pass1 = (h + 7) / 8;
+    int pass2 = (h + 3) / 8;
+    int pass3 = (h + 1) / 4;
+    if (i < pass1) { return i * 8; }
+    i -= pass1;
+    if (i < pass2) { return 4 + i * 8; }
+    i -= pass2;
+    if (i < pass3) { return 2 + i * 4; }
+    i -= pass3;
+    return 1 + i * 2;
+}
+
+function _blank(int w, int h) -> Image {
+    Image img;
+    img.width = w;
+    img.height = h;
+    for 0..(w * h * 4) : i { img.pixels.push(0); }
+    return img;
+}
+
+// Every frame of the GIF in `bytes`, composited, or what is wrong with it.
+export function gif_decode(const u8[]* bytes) -> Result<string, Gif> {
+    _GifIn in;
+    in.b =@ bytes;
+    string sig;
+    for 0..6 : i { sig << char(_u8(&in)); }
+    if (sig != "GIF87a" && sig != "GIF89a") {
+        return Result<string, Gif>::error("gif: not a GIF (no GIF87a or GIF89a signature)");
+    }
+    Gif g;
+    g.width = _u16(&in);
+    g.height = _u16(&in);
+    g.loops = -1;
+    int packed = _u8(&in);
+    _u8(&in);   // background colour index: disposal 2 clears to transparent, as browsers do
+    _u8(&in);   // pixel aspect ratio
+    u8[] global;
+    if ((packed & 0x80) != 0) { global = _table(&in, 1 << ((packed & 7) + 1)); }
+    if (g.width <= 0 || g.height <= 0) { return Result<string, Gif>::error("gif: a canvas of no pixels"); }
+
+    Image canvas = _blank(g.width, g.height);
+    _Gce gce;
+    gce.transparent = -1;
+    while (!in.short) {
+        int kind = _u8(&in);
+        if (kind == 0x3B) { break; }                        // trailer
+        if (kind == 0x21) {                                 // extension
+            int label = _u8(&in);
+            if (label == 0xF9) {
+                u8[] body;
+                _sub_blocks(&in, &body);
+                if (len(body) >= 4) {
+                    gce.disposal = (body[0] >> 2) & 7;
+                    gce.delay = _le16(&body, 1);
+                    gce.transparent = (body[0] & 1) != 0 ? body[3] : -1;
+                }
+            } else if (label == 0xFF) {
+                u8[] body;
+                _sub_blocks(&in, &body);
+                // "NETSCAPE2.0", then a sub-block 1, loop count: the 11 bytes and 3 after.
+                if (len(body) >= 14 && body[0] == 'N' && body[11] == 1) {
+                    g.loops = _le16(&body, 12);
+                }
+            } else {
+                _sub_blocks(&in, null);
+            }
+            continue;
+        }
+        if (kind != 0x2C) { return Result<string, Gif>::error(`gif: unknown block 0x{kind} at byte {in.at - 1}`); }
+
+        // An image: its rect, its colour table, its LZW indices.
+        int left = _u16(&in);
+        int top = _u16(&in);
+        int w = _u16(&in);
+        int h = _u16(&in);
+        int ip = _u8(&in);
+        u8[] colours = global;
+        if ((ip & 0x80) != 0) { colours = _table(&in, 1 << ((ip & 7) + 1)); }
+        int nColours = int(len(colours)) / 3;
+        if (nColours == 0) { return Result<string, Gif>::error(`gif: frame {len(g.frames)} has no colour table`); }
+        int minSize = _u8(&in);
+        u8[] data;
+        _sub_blocks(&in, &data);
+        u8[] indices;
+        string bad = _lzw(&data, minSize, w * h, &indices);
+        if (len(bad) > 0) { return Result<string, Gif>::error(`gif: frame {len(g.frames)}: {bad}`); }
+
+        Image before = canvas;
+        bool interlaced = (ip & 0x40) != 0;
+        for 0..len(indices) : i {
+            int row = int(i) / w;
+            int col = int(i) % w;
+            int y = top + (interlaced ? _interlaced_row(row, h) : row);
+            int x = left + col;
+            int ci = indices[i];
+            if (ci == gce.transparent || x >= g.width || y >= g.height || ci >= nColours) { continue; }
+            int p = (y * g.width + x) * 4;
+            canvas.pixels[p] = colours[ci * 3];
+            canvas.pixels[p + 1] = colours[ci * 3 + 1];
+            canvas.pixels[p + 2] = colours[ci * 3 + 2];
+            canvas.pixels[p + 3] = 255;
+        }
+        GifFrame f;
+        f.image = canvas;
+        f.delayMs = gce.delay * 10;
+        g.frames.push(f);
+
+        if (gce.disposal == 2) {
+            for 0..h : y {
+                for 0..w : x {
+                    int cx = left + x;
+                    int cy = top + y;
+                    if (cx >= g.width || cy >= g.height) { continue; }
+                    int p = (cy * g.width + cx) * 4;
+                    for 0..4 : k { canvas.pixels[p + k] = 0; }
+                }
+            }
+        } else if (gce.disposal == 3) {
+            canvas = before;
+        }
+        gce.disposal = 0;
+        gce.delay = 0;
+        gce.transparent = -1;
+    }
+    if (len(g.frames) == 0) { return Result<string, Gif>::error("gif: no frames"); }
+    return Result<string, Gif>::ok(g);
+}
+
+export function load_gif(string path) -> Result<string, Gif> {
+    FsResult<u8[]> body = read_bytes(path);
+    if (body.tag == FsResult<u8[]>::error) {
+        return Result<string, Gif>::error(`gif: cannot read {path}: {body.error}`);
+    }
+    Result<string, Gif> g = gif_decode(&body.ok);
+    if (g.tag == Result<string, Gif>::error) {
+        return Result<string, Gif>::error(`{path}: {g.error}`);
+    }
+    return g;
+}

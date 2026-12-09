@@ -1,0 +1,7 @@
+import string;
+function main() -> int {
+    int is = 0; double ds = 0.0;
+    for 0..8 : i { is = is + int(i); ds = ds + double(int(i)) * 1.5; }
+    int dr = int(ds);
+    print(`r={is} {dr}`); return 0;
+}

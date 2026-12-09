@@ -1,0 +1,28 @@
+// optional.phorm — Optional<T> with null coalescing
+
+// =============================================================================
+// Optional<T> — Generic optional type with null coalescing
+// =============================================================================
+
+export enum<T> Optional : u8 { none, value(T) };
+
+// `T?` is sugar for `Optional<T>` — registered as a #typesuffix here
+// (the library, not the compiler, owns the `?` → Optional<T> mapping).
+// Cross-module visible, so importers get `int?` etc.
+#typesuffix T ? = Optional<T>;
+
+// Register ?? as an infix operator (precedence 3 = same as ||, right-associative)
+#operator "??", infix, 3, right
+
+// --- Infix ?? operator: return value if present, otherwise default ---
+// It only reads its operands, so they are const: a const optional (a field read through a
+// const pointer) binds, as a borrowed managed payload must.
+//
+// The test is for `value`, the variant it then reads: that read's own wrong-variant guard
+// repeats the test and folds away. Tested for `none`, the guard asks what the test never
+// answered and stays.
+
+export #inline operator<T> ?? (const Optional<T> opt, const T default_val) -> T {
+    return opt.tag == Optional<T>::value ? opt.value : default_val;
+}
+

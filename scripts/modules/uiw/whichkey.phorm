@@ -1,0 +1,266 @@
+// WhichKey -- hold a modifier, see what it can complete.
+//
+// Emacs `which-key` and `folke/which-key.nvim` are the model; macOS CheatSheet
+// is the same trigger.
+//
+// A LEAF, and a PASSIVE one. It declares no `key`, so it never consumes a
+// keystroke: the chord you were reaching for fires exactly as it would have
+// with the popup down. It is raised as a NON-TRAPPING overlay
+// (`Overlay(node, false)`) for the same reason -- a hint that stole focus would
+// break the very chord it is advertising.
+//
+// IT DOES NOT IMPORT ui_cmd, and that is the kit's boundary rather than an
+// oversight: `uiw` widgets and `ui_cmd` are siblings, so the APP turns a
+// `Continuation` into a `Hint` here, the same way it turns commands into the
+// palette's `Span[][]`. Rendering the chord text stays `ui_cmd`'s job
+// (`format_binding`), so the popup and the palette cannot disagree about what a
+// binding is called.
+import ui;
+import ui_core;
+import array;
+import string;
+
+// One offered next chord, already rendered.
+//
+// `key` is TEXT, not a KeyEvent: the widget never decides what a chord is
+// called. `label` is empty for a group, which is what `isPrefix` is for.
+//
+// NOT `Entry`: `transcript` exports that name, and a std or kit TYPE NAME claims
+// the word for every unit that imports both.
+export struct Hint {
+    string key;         // "Ctrl+S"
+    string label;       // "Save file", or "" for a group
+    bool isPrefix;      // more steps follow
+    int count;          // commands reachable through this key
+};
+
+export function Hint() -> Hint {
+    Hint result;
+    return result;
+}
+
+export function Hint(string key, string label, bool isPrefix, int count) -> Hint {
+    Hint result;
+    result.key = key;
+    result.label = label;
+    result.isPrefix = isPrefix;
+    result.count = count;
+    return result;
+}
+
+export struct State {
+    Hint[] entries;
+    // A trailing line the app composes -- "+7 more with Shift" is the one this
+    // exists for. Spans, so the app can style the modifier name.
+    Span[] footer;
+    string name;
+
+    // ---- trigger state ---------------------------------------------------
+    // The timing lives HERE rather than in the app so it is testable with no
+    // window: `tick` is a pure function of (held mods, now, delay).
+    u8 heldMods;
+    double changedAt;
+    bool visible;
+    // A real keystroke landed, so this hold has been SPENT. Without it the
+    // popup reappears mid-chord-sequence after you have already committed.
+    bool spent;
+};
+
+export function State() -> State {
+    State result;
+    result.heldMods = MOD_NONE;
+    result.changedAt = 0;
+    result.visible = false;
+    result.spent = false;
+    return result;
+}
+
+export function set_entries(State* s, Hint[] e) -> void { s.entries = e; }
+export function set_footer(State* s, Span[] f) -> void { s.footer = f; }
+export function entry_count(const State* s) -> size_t { return s.entries.len(); }
+export function visible(const State* s) -> bool { return s.visible; }
+
+export function label(State* s) -> string { return s.name; }
+export function set_name(State* s, string n) -> void { s.name = n; }
+
+export function contexts(State* s) -> string[] {
+    string[] out;
+    out.push(string("whichkey"));
+    return out;
+}
+
+// A non-modifier key arrived. The hold is spent: the popup hides and does not
+// come back until the modifier set CHANGES, so holding Ctrl through a whole
+// chord sequence shows the hint once rather than after every keystroke.
+export function note_key(State* s) -> void {
+    s.spent = true;
+    s.visible = false;
+}
+
+// Feed the held modifier set and the current time. Answers whether the popup
+// should be on screen.
+//
+// THE DELAY IS THE FEATURE. Showing instantly makes this flash on every
+// ordinary Ctrl+S, which is worse than not having it -- it must appear only
+// when you HESITATE, which is exactly when you do not know the answer. The
+// caller supplies the delay from `whichKey.delay` so it is one config value
+// rather than a constant compiled in here.
+export function tick(State* s, u8 mods, double nowSec, float delay) -> bool {
+    // RELEASING ENDS IT, and the next hold pays the delay again.
+    if (mods == MOD_NONE) {
+        s.heldMods = MOD_NONE;
+        s.visible = false;
+        s.spent = false;
+        return false;
+    }
+
+    if (mods != s.heldMods) {
+        s.heldMods = mods;
+        s.spent = false;
+        // THE DELAY IS FOR THE FIRST QUESTION ONLY. Once the popup is up you
+        // have already waited for it, and adding Shift is a REFINEMENT of the
+        // question you are looking at -- re-arming the timer there blanks the
+        // answer for half a second at the moment you are choosing. So a
+        // refinement is instant, and only the initial open hesitates.
+        if (s.visible) { return true; }
+        s.changedAt = nowSec;
+        return false;
+    }
+
+    if (s.spent) { return false; }
+    if (nowSec - s.changedAt >= delay) { s.visible = true; }
+    return s.visible;
+}
+
+// How the rows are laid out, shared by `measure` and `paint` so the height
+// reported and the height drawn cannot disagree -- a widget that measures one
+// way and paints another is the trap `status` documents.
+struct Layout {
+    i32 cols;       // entry columns across the popup
+    i32 colW;       // width of one column, in cells
+    i32 rows;       // rows of entries (excluding the footer)
+    i32 keyW;       // width reserved for the chord text
+};
+
+function _entry_text(const State* s, size_t i) -> string {
+    Hint e = s.entries[i];
+    if (e.isPrefix) {
+        // which-key renders a group as `+prefix`. Saying how many it hides is
+        // the part that makes it worth a row.
+        return `+{e.count} commands`;
+    }
+    return e.label;
+}
+
+function _layout(const State* s, i32 w) -> Layout {
+    Layout l;
+    i32 keyW = 1;
+    i32 labelW = 1;
+    for 0..s.entries.len() : i {
+        i32 kw = i32(len(s.entries[i].key));
+        if (kw > keyW) { keyW = kw; }
+        i32 lw = i32(len(_entry_text(s, i)));
+        if (lw > labelW) { labelW = lw; }
+    }
+    l.keyW = keyW;
+    // key + two spaces + label + a gap between columns.
+    l.colW = keyW + 2 + labelW + 2;
+    if (l.colW < 1) { l.colW = 1; }
+    i32 n = i32(s.entries.len());
+    // FIT THE CONTENT, not the window. Taking every column that fits spreads six
+    // hints across a 200-column window and reserves the whole width for them,
+    // which is a lot of screen for a hint you glance at. Never more columns than
+    // there are entries to put in them.
+    l.cols = w / l.colW;
+    if (l.cols > n) { l.cols = n; }
+    if (l.cols < 1) { l.cols = 1; }
+    l.rows = (n + l.cols - 1) / l.cols;
+    if (l.rows < 0) { l.rows = 0; }
+    return l;
+}
+
+// The box the popup actually wants: content width, content height.
+//
+// `measure` answers the LAYOUT's question ("how tall, at this width"), which a
+// stack child needs. An overlay is placed rather than laid out, so its caller
+// needs the width too -- and asking the widget keeps the one arrangement.
+//
+// IN CHARACTERS OF THE POPUP'S OWN FACE, which it is lettered in: the columns are
+// counted and then scaled by that face's advance and line, so the layout is the
+// arrangement a mono face gives it.
+export function extent(UiCore* c, const State* s, i32 maxWidthPx) -> Extent {
+    if (!s.visible || s.entries.len() == 0) { return Extent(0, 0); }
+    TextMetrics tm = text_metrics(c, "whichkey");
+    i32 cw = tm.charW;
+    Layout l = _layout(s, maxWidthPx / cw);
+    i32 rows = l.rows;
+    i32 cols = l.cols * l.colW;
+    // The footer can be wider than the entry grid, and clipping the one line
+    // that explains the popup is the wrong thing to trim.
+    i32 foot = 0;
+    for 0..s.footer.len() : i { foot += i32(len(s.footer[i].text)); }
+    if (s.footer.len() > 0) { rows += 1; }
+    if (foot > cols) { cols = foot; }
+    i32 wpx = cols * cw;
+    if (wpx > maxWidthPx) { wpx = maxWidthPx; }
+    return Extent(wpx, rows * tm.lineH);
+}
+
+// CONTENT height: the entry rows, plus the footer when there is one. The walker
+// adds this node's padding and margin back before `arrange` sees it. No width: its
+// columns are laid out across the width it is given.
+export function measure(UiCore* c, State* s, Rect r) -> Extent {
+    if (!s.visible || s.entries.len() == 0) { return Extent(0, 0); }
+    TextMetrics tm = text_metrics(c, "whichkey");
+    Layout l = _layout(s, r.w / tm.charW);
+    i32 rows = l.rows;
+    if (s.footer.len() > 0) { rows += 1; }
+    return Extent(0, rows * tm.lineH);
+}
+
+export function paint(UiCore* c, State* s, Rect rpx, bool focused) -> void {
+    if (!s.visible || s.entries.len() == 0) { return; }
+    if (rpx.w <= 0 || rpx.h <= 0) { return; }
+
+    ResolvedStyle st = style_of(c, "whichkey");
+    decor_bg(&c.decor, rpx, st.bg);
+    TextMetrics tm = text_metrics(c, "whichkey");
+    // The arrangement in characters and rows; `px`/`py` place them.
+    Rect r = Rect(0, 0, rpx.w / tm.charW, rpx.h / tm.lineH);
+    if (r.w <= 0 || r.h <= 0) { return; }
+
+    Layout l = _layout(s, r.w);
+
+    // COLUMN-MAJOR, so reading down a column is alphabetical-ish by key rather
+    // than the zig-zag a row-major fill gives. which-key fills down too.
+    for 0..s.entries.len() : i {
+        i32 col = i32(i) / l.rows;
+        i32 row = i32(i) % l.rows;
+        if (row >= r.h) { continue; }
+        i32 x = col * l.colW;
+        if (x + l.keyW >= r.w) { continue; }
+
+        Span[] line;
+        // THE KEY IS THE THING BEING TAUGHT, so it carries the weight -- which the
+        // default pack gives `whichkey.key`. The label is what you already
+        // understand once you have read the key.
+        line.push(Span(s.entries[i].key, "whichkey.key"));
+        i32 pad = l.keyW - i32(len(s.entries[i].key));
+        string gap = "  ";
+        for 0..pad : p { gap += " "; }
+        line.push(Span(gap));
+        Hint e = s.entries[i];
+        string txt = _entry_text(s, i);
+        if (e.isPrefix) {
+            line.push(Span(txt, "whichkey.group"));
+        } else {
+            line.push(Span(txt));
+        }
+        put_line(c, rpx.x + x * tm.charW, rpx.y + row * tm.lineH, (l.colW - 1) * tm.charW,
+                 line, st.bg);
+    }
+
+    if (s.footer.len() > 0 && l.rows < r.h) {
+        put_line(c, rpx.x, rpx.y + l.rows * tm.lineH, rpx.w, s.footer, st.bg);
+    }
+}

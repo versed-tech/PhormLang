@@ -1,0 +1,348 @@
+// bench/vec_probe.phorm -- is every math_array buffer form, every user loop over a math scalar,
+// and every rng fill and initializer vectorized at -O2, and what does each compute?
+//
+//   PHORM_JIT=1 PHORM_MODULES_PATH="bench/kernels;bench;scripts/modules" \
+//     x64/Release/phorm.exe -O2 bench/vec_probe.phorm --out trace/vec_before.txt
+//   ... --out trace/vec_after.txt --compare trace/vec_before.txt
+//
+// The cases come from the modules' own exports, so every array form and fill is covered,
+// not a sample: each is its own #noinline function in a generated program
+// (trace/vec_probe_program.phorm). A case is VECTORIZED when its function, or a function it
+// calls or tail-jumps to (transitively, through the bodies the code dump shows), holds
+// packed 256-bit arithmetic: v*ps or v*pd on a ymm destination. Either width counts, since a
+// correctly rounded float runs its lanes in double. Moves, shuffles and blends do not count,
+// so a scalar loop that only spills ymm registers is not a vector loop. Each case also
+// prints a hash of its output's bit patterns, so --compare reports a change in what a case
+// computes to the last bit, beside any change in whether it vectorizes.
+
+import std;
+import args;
+import process;
+import analyze;    // code_dump, split_sections
+import pipeline;   // phorm_exe
+
+const i64 N = 37;          // not a multiple of 8 or 4: the remainder path runs too
+const i64 FAN_IN = 5;      // the initializers draw 35 weights
+const i64 FAN_OUT = 7;
+const char* PROGRAM = "trace/vec_probe_program.phorm";
+
+struct Case {
+    string name;   // the module function
+    string kind;   // array1 / array2 / loop1 / loop2 / fill_args / fill_unit / init
+    string type;   // float / double
+}
+
+// One dumped function: its packed arithmetic by width, and what it calls.
+struct DumpFn {
+    string name;
+    int ps;
+    int pd;
+    string[] callees;   // signatures, as the call lines spell them
+}
+
+function Case(string name, string kind, string type) -> Case {
+    Case c;
+    c.name = name;
+    c.kind = kind;
+    c.type = type;
+    return c;
+}
+
+// `export function NAME(i64 n, const T* .., T* ..)` (array1) or with two const inputs (array2).
+function array_forms(string math_src) -> Case[] {
+    Case[] out;
+    string_view head = "export function ";
+    for split(math_src, '\n') : line {
+        if (!starts_with(line, head)) { continue; }
+        size_t open = find(line, '(');
+        size_t close = find(line, ')');
+        if (open == NPOS || close == NPOS) { continue; }
+        string name = substr(line, len(head), open - len(head));
+        string_view params = substr(line, open + 1, close - open - 1);
+        string type;
+        if (starts_with(params, string_view("i64 n, const float* "))) { type = "float"; }
+        else if (starts_with(params, string_view("i64 n, const double* "))) { type = "double"; }
+        else { continue; }
+        string_view[] parts = split(params, ',');
+        if (len(parts) == 3) { push(out, Case(name, string("array1"), type)); }
+        else if (len(parts) == 4 && starts_with(trim(parts[2]), string_view("const "))) {
+            push(out, Case(name, string("array2"), type));
+        }
+    }
+    return out;
+}
+
+function all_cases() -> Result<string, Case[]> {
+    FsResult<string> src = read_text("scripts/modules/math_array.phorm");
+    if (src.tag == FsResult<string>::error) { return Result<string, Case[]>::error(`cannot read math_array.phorm: {src.error}`); }
+    Case[] arrays = array_forms(src.ok);
+    Case[] out;
+    for arrays : c { push(out, c); }
+    // The same functions as a user's own loop over the scalar, which vectorizes only if the
+    // scalar kernel inlines into it (D3, D12): what a split of math must keep.
+    for arrays : c { push(out, Case(c.name, c.kind == "array1" ? string("loop1") : string("loop2"), c.type)); }
+    string[] types = ["float", "double"];
+    string[] fills = ["fill_normal", "fill_uniform"];
+    string[] inits = ["glorot_normal", "he_normal", "lecun_normal", "glorot_uniform", "he_uniform", "lecun_uniform"];
+    for types : t {
+        for fills : f {
+            push(out, Case(f, string("fill_args"), t));
+            push(out, Case(f, string("fill_unit"), t));
+        }
+        for inits : f { push(out, Case(f, string("init"), t)); }
+    }
+    return Result<string, Case[]>::ok(out);
+}
+
+function lit(const string type, char* v) -> string { return type == "float" ? string(v) + "f" : string(v); }
+
+function case_fn(string* s, size_t i, Case c) -> void {
+    const string t = c.type;
+    s << "#noinline function t" << i;
+    if (c.kind == "array1") {
+        s << "(const " << t << "* x, " << t << "* y) -> void { " << c.name << "(i64(" << N << "), x, y); }\n";
+    } else if (c.kind == "array2") {
+        s << "(const " << t << "* x, const " << t << "* z, " << t << "* y) -> void { " << c.name
+          << "(i64(" << N << "), x, z, y); }\n";
+    } else if (c.kind == "loop1") {
+        s << "(const " << t << "* x, " << t << "* y) -> void { for 0..i64(" << N << ") : k { y[k] = "
+          << c.name << "(x[k]); } }\n";
+    } else if (c.kind == "loop2") {
+        s << "(const " << t << "* x, const " << t << "* z, " << t << "* y) -> void { for 0..i64(" << N
+          << ") : k { y[k] = " << c.name << "(x[k], z[k]); } }\n";
+    } else if (c.kind == "fill_args") {
+        const bool normal = c.name == "fill_normal";
+        s << "(Rng* r, " << t << "* y) -> void { " << c.name << "(r, i64(" << N << "), y, "
+          << lit(t, normal ? "0.5" : "-1.5") << ", " << lit(t, normal ? "2.0" : "2.5") << "); }\n";
+    } else if (c.kind == "fill_unit") {
+        s << "(Rng* r, " << t << "* y) -> void { " << c.name << "(r, i64(" << N << "), y); }\n";
+    } else {
+        s << "(Rng* r, " << t << "* y) -> void { " << c.name << "(r, i64(" << FAN_IN << "), i64("
+          << FAN_OUT << "), y); }\n";
+    }
+}
+
+function case_call(string* s, size_t i, Case c) -> void {
+    const string b = c.type == "float" ? string("f") : string("d");
+    if (c.kind == "array1" || c.kind == "loop1") {
+        s << "    t" << i << "(&x" << b << "[0], &y" << b << "[0]); report(" << i << ", &y" << b << "[0]);\n";
+    } else if (c.kind == "array2" || c.kind == "loop2") {
+        s << "    t" << i << "(&x" << b << "[0], &z" << b << "[0], &y" << b << "[0]); report(" << i << ", &y"
+          << b << "[0]);\n";
+    } else {
+        s << "    { Rng r = Rng(u64(" << (1000 + i) << ")); t" << i << "(&r, &y" << b << "[0]); report(" << i
+          << ", &y" << b << "[0]); }\n";
+    }
+}
+
+function program(Case[] cases) -> string {
+    // std for the scalars, rng and the loops over them; math_array for the buffer forms.
+    string s;
+    s << "import std;\nimport math_array;\n\n";
+    for cases : c, i { case_fn(&s, i, c); }
+    s << "\nfunction report(size_t i, const float* y) -> void {\n"
+      << "    u64 h = u64(1469598103934665603);\n"
+      << "    for 0..i64(" << N << ") : k { h = (h ^ u64(bit_cast<u32>(y[k]))) * u64(1099511628211); }\n"
+      << "    print(`case {i} {h}`);\n}\n"
+      << "function report(size_t i, const double* y) -> void {\n"
+      << "    u64 h = u64(1469598103934665603);\n"
+      << "    for 0..i64(" << N << ") : k { h = (h ^ bit_cast<u64>(y[k])) * u64(1099511628211); }\n"
+      << "    print(`case {i} {h}`);\n}\n\n"
+      << "function main() -> int {\n"
+      << "    float<" << N << "> xf; float<" << N << "> zf; float<" << N << "> yf;\n"
+      << "    double<" << N << "> xd; double<" << N << "> zd; double<" << N << "> yd;\n"
+      << "    for 0..i64(" << N << ") : k {\n"
+      << "        xd[k] = 0.05 + 0.9 * double(k) / double(" << N << ");\n"
+      << "        zd[k] = 0.95 - 0.8 * double(k) / double(" << N << ");\n"
+      << "        xf[k] = float(xd[k]);\n"
+      << "        zf[k] = float(zd[k]);\n"
+      << "    }\n";
+    for cases : c, i { case_call(&s, i, c); }
+    s << "    return 0;\n}\n";
+    return s;
+}
+
+const string[] ARITH = ["vadd", "vsub", "vmul", "vdiv", "vfmadd", "vfmsub", "vfnmadd", "vfnmsub",
+                        "vsqrt", "vmin", "vmax", "vround", "vcmp"];
+
+// Packed arithmetic of `width` ("ps" / "pd") on a ymm destination: the mnemonic is one of
+// ARITH followed by the width (a digit run between, as in vfmadd231pd), its first operand ymm.
+function packed_arith(string_view line, string_view width) -> bool {
+    string_view t = trim(line);
+    size_t sp = find(t, ' ');
+    if (sp == NPOS) { return false; }
+    string_view m = substr(t, 0, sp);
+    if (!ends_with(m, width) || !starts_with(trim(substr(t, sp, len(t) - sp)), string_view("ymm"))) { return false; }
+    for ARITH : a { if (starts_with(m, view(a))) { return true; } }
+    return false;
+}
+
+// The signature a call or tail jump names (`... call rel32 ; ... sig=<sig> ovl=N`); a
+// signature has spaces in it (`const double*`), so it runs to " ovl=", not to a space.
+function callee_sig(string_view line, string* out) -> bool {
+    string_view t = trim(line);
+    if (!starts_with(t, string_view("call rel32")) && !starts_with(t, string_view("jmp rel32"))) { return false; }
+    size_t at = find(t, string_view("sig="));
+    size_t end = find(t, string_view(" ovl="));
+    if (at == NPOS || end == NPOS || end < at) { return false; }
+    out = string(substr(t, at + 4, end - at - 4));
+    return true;
+}
+
+// The signature a dumped function is called by: its header less the `module.` prefix.
+function sig_key(string_view header) -> string {
+    size_t at = find(header, '@');
+    size_t dot = find(header, '.');
+    if (dot != NPOS && (at == NPOS || dot < at)) { return substr(header, dot + 1, len(header) - dot - 1); }
+    return header;
+}
+
+function parse_dump(string_view dump, umap<string, int>* by_sig) -> DumpFn[] {
+    DumpFn[] out;
+    for split_sections(dump) : sec {
+        DumpFn f;
+        f.name = sec.name;
+        for split(sec.body, '\n') : line {
+            if (packed_arith(line, "ps")) { ++f.ps; }
+            if (packed_arith(line, "pd")) { ++f.pd; }
+            string sig;
+            if (callee_sig(line, &sig)) { push(f.callees, sig); }
+        }
+        set(by_sig, sig_key(sec.name), int(len(out)));
+        push(out, f);
+    }
+    return out;
+}
+
+// Packed arithmetic in `start` and everything it reaches by call or tail jump.
+function reach_packed(DumpFn[] fns, umap<string, int> by_sig, int start, int* ps, int* pd) -> void {
+    bool[] seen;
+    for fns : _ { push(seen, false); }
+    int[] stack = [start];
+    while (len(stack) > 0) {
+        int f = back(stack);
+        pop(stack);
+        if (seen[f]) { continue; }
+        seen[f] = true;
+        ps += fns[f].ps;
+        pd += fns[f].pd;
+        for fns[f].callees : sig {
+            int next = 0;
+            if (try_get(by_sig, sig, &next)) { push(stack, next); }
+        }
+    }
+}
+
+function case_key(Case c) -> string { return `{c.kind} {c.type} {c.name}`; }
+
+// One --out row (kind, type, name, ps, pd, checksum) as its key and its "vectorized checksum"
+// state, which is what --compare compares. False for a line that is not a row.
+function row_of(string_view line, string* key, string* state) -> bool {
+    string_view[] f = split(line, '\t');
+    if (len(f) != 6) { return false; }
+    int ps = 0;
+    int pd = 0;
+    if (!parse_int(f[3], &ps) || !parse_int(f[4], &pd)) { return false; }
+    key = `{f[0]} {f[1]} {f[2]}`;
+    state = `{ps + pd > 0} {f[5]}`;
+    return true;
+}
+
+function run_program() -> Result<string, string> {
+    string[] argv = [phorm_exe(), "-O2", PROGRAM];
+    ProcResult<ProcessResult> r = run(&argv, RunOpts());
+    if (r.tag == ProcResult<ProcessResult>::error) { return Result<string, string>::error(`cannot run phorm: {r.error}`); }
+    if (r.ok.exit_code != 0) {
+        return Result<string, string>::error(`the probe program failed (exit {r.ok.exit_code}):\n` +
+                                             bytes_to_string(&r.ok.stderr));
+    }
+    return Result<string, string>::ok(bytes_to_string(&r.ok.stdout));
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("out", 'o', "write each case's result here (kind, type, name, ps, pd, checksum)"));
+    push(specs, str_opt("compare", 'c', "an earlier --out: report every case whose vectorization or checksum differs"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("vec_probe", specs));
+        return 2;
+    }
+    ArgResult opts_ = parsed.ok;
+    if (get_flag(&opts_, "help")) { print(format_help("vec_probe", specs)); return 0; }
+    string out_path = get_str_or(&opts_, "out", "");
+    if (out_path == "") { print("vec_probe: --out is required"); return 2; }
+
+    Result<string, Case[]> got = all_cases();
+    if (got.tag == Result<string, Case[]>::error) { print(got.error); return 1; }
+    Case[] cases = got.ok;
+    must(write_text(PROGRAM, program(cases)));
+
+    Result<string, string> dump = code_dump(PROGRAM, "asm", true, -1, true);
+    if (dump.tag == Result<string, string>::error) { print(dump.error); return 1; }
+    Result<string, string> ran = run_program();
+    if (ran.tag == Result<string, string>::error) { print(ran.error); return 1; }
+
+    // The checksum lines: `case <i> <hash>`.
+    string[] sums;
+    for cases : _ { push(sums, string("")); }
+    for split(ran.ok, '\n') : line {
+        string_view t = trim(line);
+        if (!starts_with(t, string_view("case "))) { continue; }
+        string_view rest = substr(t, 5, len(t) - 5);
+        size_t sp = find(rest, ' ');
+        int i = 0;
+        if (sp == NPOS || !parse_int(substr(rest, 0, sp), &i) || i < 0 || i >= int(len(cases))) { continue; }
+        sums[i] = substr(rest, sp + 1, len(rest) - sp - 1);
+    }
+
+    umap<string, int> by_sig;
+    DumpFn[] fns = parse_dump(view(dump.ok), &by_sig);
+    string report;
+    int vectorized = 0;
+    string missing;
+    for cases : c, i {
+        int start = -1;
+        for fns : f, k {
+            if (f.name == `t{i}` || starts_with(f.name, `t{i}@`)) { start = int(k); break; }
+        }
+        int ps = 0;
+        int pd = 0;
+        if (start >= 0) { reach_packed(fns, by_sig, start, &ps, &pd); }
+        report << c.kind << "\t" << c.type << "\t" << c.name << "\t" << ps << "\t" << pd << "\t" << sums[i] << "\n";
+        if (start >= 0 && ps + pd > 0 && sums[i] != "") { ++vectorized; }
+        else {
+            missing << "  NOT  " << case_key(c) << (start < 0 ? " (no dumped function)" : "")
+                    << (sums[i] == "" ? " (no checksum)" : "") << "\n";
+        }
+    }
+    must(write_text(out_path, report));
+    print(`{len(cases)} cases: {vectorized} vectorized with a checksum`);
+    if (missing != "") { print(missing); }
+
+    string old_path = get_str_or(&opts_, "compare", "");
+    if (old_path != "") {
+        FsResult<string> old = read_text(old_path);
+        if (old.tag == FsResult<string>::error) { print(`cannot read {old_path}: {old.error}`); return 1; }
+        umap<string, string> before;   // key -> "vectorized checksum"
+        for split(old.ok, '\n') : line {
+            string key;
+            string state;
+            if (row_of(line, &key, &state)) { set(&before, key, state); }
+        }
+        int diffs = 0;
+        for split(view(report), '\n') : line {
+            string key;
+            string now;
+            if (!row_of(line, &key, &now)) { continue; }
+            string was;
+            if (!try_get(before, key, &was)) { print(`  NEW   {key}`); ++diffs; continue; }
+            if (was != now) { print(`  DIFF  {key}: {was} -> {now}`); ++diffs; }
+        }
+        print(`against {old_path}: {diffs} case(s) differ`);
+        return diffs == 0 ? 0 : 1;
+    }
+    return 0;
+}

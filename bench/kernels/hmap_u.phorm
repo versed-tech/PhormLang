@@ -1,0 +1,75 @@
+// Hash-map kernel, UNSIGNED variant -- bench tool input (pure module, no imports).
+//
+// Line-for-line the same open-addressing int->int map as hmap.phorm, with ONE
+// difference: the hash and the probe index are computed in `u32` rather than
+// `int`. That single change removes two things from the emitted code, and the
+// pair of kernels exists to price exactly that.
+//
+//   1. THE `h < 0` GUARD DISAPPEARS FROM THE SOURCE. It is not an optimization
+//      we are hoping a compiler performs -- an unsigned hash has no negative
+//      case, so there is nothing to guard. The signed kernel must keep it
+//      because `k * 31` wraps (Phorm pins wrapping) and `h & mask` with a
+//      runtime `mask` really can be negative.
+//   2. THE INDEX WIDENING BECOMES FREE. A u32 -> u64 index is a ZERO extension,
+//      and the loop's own 32-bit ops already zero-extend into the full register,
+//      so no `movsxd` is emitted at all. The signed kernel needs one because a
+//      negative value would have to have its sign bits re-materialized.
+//
+// WHY THIS IS THE INTERESTING COMPARISON. gcc and clang delete the guard on the
+// SIGNED source by assuming `k * 31` cannot signed-overflow -- undefined
+// behaviour Phorm does not have. Measured: `g++ -O2` emits zero guard
+// instructions, `g++ -O2 -fwrapv` emits four and restores the `movsxd`; clang is
+// identical; MSVC never takes it at all, which is why msvc is the closest column
+// on the signed kernel. So on hmap the signed-vs-default-gcc gap is largely a
+// LANGUAGE SEMANTICS difference, not codegen quality (under matched semantics
+// Phorm's lookup is 43 instructions to gcc -fwrapv's 55).
+//
+// This kernel is the half where that confound is absent: no UB is available to
+// anyone, so the columns measure codegen. Read the two together --
+// `hmap` for "what the signed idiom costs us", `hmap_u` for "how we compare when
+// the semantics match".
+
+// 32-bit multiplicative mix, unsigned. Same constants and same shape as
+// hmap.phorm's `_hash`; `>>` on a u32 is a LOGICAL shift, where the signed
+// version's is arithmetic -- for a value whose top bit is clear (which the
+// signed one's is not provably) the two agree.
+function _hash_u(u32 k) -> u32 {
+    u32 h = k * u32(31);
+    h = (h ^ (h >> u32(13))) * u32(17);
+    return h ^ (h >> u32(7));
+}
+
+export function hmap_u_insert_n(int* keys, int* vals, u8* used, int cap, int n) -> void {
+    u32 mask = u32(cap) - u32(1);
+    for 0..n : k {
+        u32 h = _hash_u(k) & mask;
+        // No `h < 0` guard: h is unsigned.
+        while (true) {
+            if (used[h] == u8(0)) {
+                used[h] = 1;
+                keys[h] = k;
+                vals[h] = k * 7 + 1;
+                break;
+            }
+            if (keys[h] == k) {
+                vals[h] = k * 7 + 1;
+                break;
+            }
+            h = (h + u32(1)) & mask;
+        }
+    }
+}
+
+export function hmap_u_lookup_sum(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    u32 mask = u32(cap) - u32(1);
+    i64 sum = 0;
+    for 0..n : k {
+        u32 h = _hash_u(k) & mask;
+        while (true) {
+            if (used[h] == u8(0)) { break; }
+            if (keys[h] == k) { sum = sum + vals[h]; break; }
+            h = (h + u32(1)) & mask;
+        }
+    }
+    return sum;
+}

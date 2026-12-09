@@ -1,0 +1,105 @@
+// roots -- scalar root finding: a bracket widened outward until it holds a sign
+// change, then Brent's method inside it (R. P. Brent, "Algorithms for
+// Minimization without Derivatives", 1973, chapter 4): inverse quadratic or
+// secant steps while they shrink the bracket fast enough, bisection when not.
+// Written here from the algorithm; no Numerical Recipes source.
+//
+// The function is a closure `f(x) -> Result<string, double>`, so a caller's
+// own failure (an argument out of its domain) comes back as that caller's
+// error, unchanged. Deterministic: the iterates depend on f and the
+// arguments alone.
+
+import result;
+import math;
+
+const double roots_epsilon = 0.0000000000000002220446049250313;     // 2^-52
+
+// Widens [lo, hi] until f changes sign over it, each step moving the end where
+// |f| is smaller outward by `factor` times the width (1.6 is the classic
+// choice). An error if `tries` steps find none.
+export function<F> widen_bracket(F f, double* lo, double* hi, double factor, int tries) -> Result<string, bool> {
+    double f_lo = f(*lo)!;
+    double f_hi = f(*hi)!;
+    for 0..tries : k {
+        if (f_lo * f_hi < 0.0) { return Result<string, bool>::ok(true); }
+        if (fabs(f_lo) < fabs(f_hi)) {
+            *lo += factor * (*lo - *hi);
+            f_lo = f(*lo)!;
+        } else {
+            *hi += factor * (*hi - *lo);
+            f_hi = f(*hi)!;
+        }
+    }
+    if (f_lo * f_hi < 0.0) { return Result<string, bool>::ok(true); }
+    return Result<string, bool>::error(`no sign change of f in [{*lo}, {*hi}] after {tries} widenings`);
+}
+
+// The root of f in [a, b], f(a) f(b) <= 0, to `tol` in x: the iterate b with
+// |c - b| / 2 within tol / 2 plus a relative 2 eps |b|, c the opposite end of
+// the shrinking bracket.
+export function<F> brent(F f, double a, double b, double tol, int max_iterations) -> Result<string, double> {
+    double fa = f(a)!;
+    double fb = f(b)!;
+    if (fa == 0.0) { return Result<string, double>::ok(a); }
+    if (fb == 0.0) { return Result<string, double>::ok(b); }
+    if ((fa > 0.0) == (fb > 0.0)) { return Result<string, double>::error(`f does not change sign over [{a}, {b}]`); }
+    double c = b;
+    double fc = fb;
+    double d = 0.0;
+    double e = 0.0;
+    for 0..max_iterations : it {
+        if ((fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0)) {
+            c = a;
+            fc = fa;
+            d = b - a;
+            e = d;
+        }
+        if (fabs(fc) < fabs(fb)) {
+            a = b; b = c; c = a;
+            fa = fb; fb = fc; fc = fa;
+        }
+        double tol1 = 2.0 * roots_epsilon * fabs(b) + 0.5 * tol;
+        double m = 0.5 * (c - b);
+        if (fabs(m) <= tol1 || fb == 0.0) { return Result<string, double>::ok(b); }
+        if (fabs(e) >= tol1 && fabs(fa) > fabs(fb)) {
+            double s = fb / fa;
+            double num = 0.0;
+            double den = 0.0;
+            if (a == c) {
+                num = 2.0 * m * s;
+                den = 1.0 - s;
+            } else {
+                double qa = fa / fc;
+                double qb = fb / fc;
+                num = s * (2.0 * m * qa * (qa - qb) - (b - a) * (qb - 1.0));
+                den = (qa - 1.0) * (qb - 1.0) * (s - 1.0);
+            }
+            if (num > 0.0) { den = -den; }
+            num = fabs(num);
+            double bound1 = 3.0 * m * den - fabs(tol1 * den);
+            double bound2 = fabs(e * den);
+            if (2.0 * num < (bound1 < bound2 ? bound1 : bound2)) {
+                e = d;
+                d = num / den;
+            } else {
+                d = m;
+                e = d;
+            }
+        } else {
+            d = m;
+            e = d;
+        }
+        a = b;
+        fa = fb;
+        b += fabs(d) > tol1 ? d : (m > 0.0 ? tol1 : -tol1);
+        fb = f(b)!;
+    }
+    return Result<string, double>::error(`no root to {tol} after {max_iterations} iterations`);
+}
+
+// A root of f from a starting interval: widened by 1.6 up to 50 times, then
+// Brent to `tol` in at most 200 iterations.
+export function<F> find_root(F f, double lo, double hi, double tol) -> Result<string, double> {
+    widen_bracket(f, &lo, &hi, 1.6, 50)!;
+    return brent(f, lo, hi, tol, 200);
+}

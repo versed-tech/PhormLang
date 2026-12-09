@@ -1,0 +1,392 @@
+// ui_app_run -- the frame loop, for an application that wants the ordinary one.
+//
+// The half of the scaffolding that cannot live in `ui_app` beside the rest.
+//
+// WHY THIS IS GENERIC, AND WHY THAT IS NOT A STYLE CHOICE. The widget tree is
+// GENERATED into the application: `using struct WidgetTree = #graft
+// ui_widget_tree();` mints the TYPE, and `#graft ui_widget_dispatch(...)` mints
+// `tree_paint_root`, `handle_key`, `tree_begin_frame` and some sixty others,
+// in whichever unit does the graft. A plain module cannot name that type, let
+// alone call those functions -- the same wall that stops `transcript` importing
+// `doc`, one level higher.
+//
+// A GENERIC SIDESTEPS IT ENTIRELY, because a generic never names the type and
+// its body resolves at the INSTANTIATION site -- in the application, where every
+// generated name exists: a module generic whose body calls functions defined only
+// in the importing unit compiles and runs correctly. So the loop is an ordinary
+// module function, with full type safety, no generator change, and no indirection
+// per frame -- neither a generator-emitted `app_run` nor function pointers.
+//
+// WHAT THE APPLICATION MUST PROVIDE, resolved the same way: two functions.
+//
+//     app_key(T* tree, KeyEvent k) -> bool     a key the widgets declined
+//     app_frame(T* tree) -> void               once per frame, before painting
+//
+// Two rather than a dozen, because everything else this loop needs is either
+// generated (and therefore already in scope at the instantiation) or belongs to
+// `ui_app`. An app with nothing to say writes `return false;` and `{ }`.
+//
+// A MISSING ONE IS A COMPILE ERROR AT THE CALL SITE, naming the function, which
+// is the diagnostic a plugin contract should give. That is also why they are not
+// optional: there is no silent default that could hide a shell forgetting its own
+// keybindings.
+//
+// WHAT THIS LOOP IS NOT. It is the ORDINARY loop -- one window, or several that
+// all behave the same way. `ui_gl_demo` keeps its own, deliberately: multi-window
+// detach, drag-between-windows, golden scene composition and shot capture are
+// kit-showcase behaviour, and folding them in here would make every app carry the
+// machinery of the one app that demonstrates the kit. The point of this module is
+// that the SECOND application is cheap, not that both are the same application.
+import std;
+import ui;
+import ui_core;
+import ui_style;
+import ui_gl;
+import ui_config;
+import ui_app;
+import ui_cmd;
+
+// --- smoke mode -------------------------------------------------------------
+//
+// A FRAME BUDGET AND A KEY SCRIPT, so a shell can be exercised by something other
+// than a person. Without it the application glue is the one layer no test reaches:
+// the modules under it all have self-tests, and `main` -- composition, keybindings,
+// whatever the app does per frame -- would only ever be COMPILED, never run.
+//
+// READ ONCE, at the top of the run, not on the frame path: an env var cannot change
+// while the process runs, and a getenv per frame answers a question that was settled
+// at startup. Same reasoning, and the same naming family, as `ui_gl_demo`'s
+// `UI_SHOT` and `UI_SCENE`.
+//
+// THE SCRIPTED KEYS GO IN WHERE REAL KEYS GO -- appended to the main window's poll,
+// so they pass through `handle_key` and then `app_key` exactly as a keystroke does.
+// A driver that called the app's functions directly could compose a state no
+// keypress can reach, which is the demo's argument for driving its scenes through
+// the command registry, one layer down.
+
+// EXPORTED, all three, because `app_run` is a GENERIC and a generic's body resolves
+// at the INSTANTIATION site -- in the application, where a private module function
+// is not in scope. The prefix keeps them from claiming a plain word in every app
+// that imports this module, and the parser being public is a gain rather than a
+// concession: a script can be checked without opening a window.
+
+// `UI_SMOKE_FRAMES=N` stops the loop after N frames. 0 or unset is the ordinary
+// run.
+export function app_smoke_frames() -> int {
+    char* v = getenv("UI_SMOKE_FRAMES");
+    if (v ==@ null) { return 0; }
+    int n = 0;
+    if (!parse_int(v, &n)) {
+        print("ui_app_run: UI_SMOKE_FRAMES is not a number, ignoring it");
+        return 0;
+    }
+    return n;
+}
+
+// `UI_SMOKE_KEYS=hello<enter>` types five characters and then submits.
+//
+// A BRACKETED NAME IS HANDED TO `parse_chord`, which already knows every named key
+// and modifier spelling a keybinding uses -- so a script and a binding cannot
+// disagree about what `ctrl+o` means, and this function owns no second table to
+// drift from that one.
+//
+// A BAD STEP IS LOUD. `parse_chord` answers `Unknown` for a typo so that a mistyped
+// BINDING is inert rather than bound to something arbitrary, which is right there
+// and wrong here: a scripted key that silently does nothing makes a smoke run pass
+// for the wrong reason. So the script says so and carries on, leaving a run that is
+// visibly wrong rather than quietly short.
+// One step of a script: a key, or `<wait-idle>` -- hold the rest until the app says it is idle,
+// so a script can wait for work that takes an unknown number of frames (a model's answer).
+// `<wait-ms:N>` -- hold the rest for N milliseconds of wall time, for a step that has to land
+// while something is still under way (an answer still arriving).
+export struct KeyStep {
+    KeyEvent key;
+    bool waitIdle;
+    int waitMs;
+};
+
+export function app_parse_key_steps(string src) -> KeyStep[] {
+    KeyStep[] out;
+    size_t i = 0;
+    while (i < src.len()) {
+        char c = src[i];
+        KeyStep st;
+        if (c != '<') {
+            st.key = KeyEvent(KeyCode::Char(), u32(u8(c)), MOD_NONE);
+            push(out, st);
+            ++i;
+            continue;
+        }
+        size_t close = find(src, '>', i);
+        if (close == NPOS) {
+            print(`ui_app_run: UI_SMOKE_KEYS has an unclosed '<' at {i}`);
+            break;
+        }
+        string name = src.substr(i + 1, close - i - 1);
+        if (name == "wait-idle") {
+            st.waitIdle = true;
+        } else if (starts_with(name, "wait-ms:")) {
+            int ms = 0;
+            if (!parse_int(name.substr(8, name.len() - 8), &ms) || ms <= 0) {
+                print(`ui_app_run: UI_SMOKE_KEYS has a bad '<{name}>'; it takes a positive number`);
+            }
+            st.waitMs = ms;
+        } else {
+            st.key = parse_chord(name);
+            if (st.key.code == KeyCode::Unknown()) {
+                print(`ui_app_run: UI_SMOKE_KEYS does not understand '<{name}>'`);
+            }
+        }
+        push(out, st);
+        i = close + 1;
+    }
+    return out;
+}
+
+// The keys alone. A `<wait-idle>` here is a step with no key, and said so.
+export function app_parse_key_script(string src) -> KeyEvent[] {
+    KeyEvent[] out;
+    for app_parse_key_steps(src) : st {
+        if (st.waitIdle || st.waitMs > 0) {
+            print("ui_app_run: a wait is a script step, not a key");
+            continue;
+        }
+        push(out, st.key);
+    }
+    return out;
+}
+
+export function app_smoke_steps() -> KeyStep[] {
+    KeyStep[] none;
+    char* v = getenv("UI_SMOKE_KEYS");
+    if (v ==@ null) { return none; }
+    return app_parse_key_steps(v);
+}
+
+// WHETHER THE APP IS BUSY, for `<wait-idle>`. Set by an app that has work spanning frames; a
+// script that waits in an app without one is told so and does not wait.
+using BusyProbe = function_ptr() -> bool;
+BusyProbe _busyProbe = null;
+
+export function app_set_busy_probe(BusyProbe probe) -> void { _busyProbe = probe; }
+
+// WHETHER A SCRIPT STILL HAS STEPS TO RUN, so an app's own idle exit does not close the window
+// halfway through typing. Set by `app_run` every frame (a setter, because its generic body sees
+// only this module's exports).
+bool _scriptPending = false;
+
+export function app_set_script_pending(bool pending) -> void { _scriptPending = pending; }
+export function app_script_pending() -> bool { return _scriptPending; }
+
+// Whether the script must hold at a `<wait-idle>` step this frame.
+export function app_script_holds() -> bool {
+    if (_busyProbe ==@ null) {
+        print("ui_app_run: <wait-idle> in a script, but the app set no busy probe; not waiting");
+        return false;
+    }
+    return _busyProbe();
+}
+
+// Run until the main window closes. Answers the frame count, which is what a
+// headless caller checks and what a shot harness reports.
+// Where a frame's time goes. `--define=FRAME_STATS=1`, and the whole of it compiles out
+// otherwise. One line at the end of the run: the average per frame of input, the app's
+// own frame work, painting, and present -- which on a vsynced swap is where waiting for
+// the display shows up.
+//
+// EXPORTED because `app_run` is generic: its body is instantiated in the APPLICATION's
+// compile, where only this module's exports are visible.
+#if (#defined(FRAME_STATS))
+u64 _fsT = 0;
+i64<4> _fsUs;
+
+export function _fs_start() -> void { _fsT = timer_start(); }
+
+export function _fs_lap(int phase) -> void {
+    _fsUs[phase] += i64(timer_elapsed_us(_fsT));
+    _fsT = timer_start();
+}
+
+export function _fs_report(int frames) -> void {
+    if (frames == 0) { return; }
+    print(`FRAME_STATS {frames} frames, avg us: input {_fsUs[0] / frames}  app {_fsUs[1] / frames}`
+          + `  paint {_fsUs[2] / frames}  present {_fsUs[3] / frames}`);
+}
+#endif
+
+export function<T> app_run(T* tree, UiConfig* cfg) -> int {
+    int frames = 0;
+    if (app_window_count() == size_t(0)) { return 0; }
+
+    app_install_text(&tree.core, cfg);
+
+    int budget = app_smoke_frames();
+    KeyStep[] script = app_smoke_steps();
+    size_t scriptAt = 0;
+    u64 waitFrom = 0;
+
+    // CLOSING THE MAIN WINDOW QUITS. That is the ordinary desktop convention and
+    // it keeps the exit condition to one question; a window opened later closes
+    // itself without ending the run.
+    while (!gl_should_close(&app_window_at(0).gw)) {
+        #if (#defined(FRAME_STATS))
+        _fs_start();
+        #endif
+        // INPUT, PER WINDOW. `gl_poll` pumps the whole THREAD queue, so one call
+        // already delivers every window's messages to their procedures -- but it
+        // RETURNS only the window it was asked about, because each window owns its
+        // queues. So every window has to be asked, or a second window's keystrokes
+        // sit in its queue forever while the messages that filled it were
+        // dispatched by the first window's poll.
+        for 0..app_window_count() : wi {
+            AppWindow* aw = app_window_at(wi);
+            if (aw.root < 0) { continue; }
+
+            // OS FOCUS DRIVES TREE FOCUS. The tree keeps ONE live focus because
+            // the OS gives keyboard focus to one window at a time, so when the
+            // user activates a different window, focus has to move into THAT
+            // window's subtree or the next keystroke acts on the window they
+            // just left.
+            if (gl_window_focused(&aw.gw)
+                && focus_root(tree) != aw.root
+                && aw.savedFocus >= 0) {
+                tree.focus = aw.savedFocus;
+            }
+
+            // The render target is sized in PIXELS, so a window resize
+            // invalidates it -- without this the frame resamples from a stale
+            // texture and the whole UI stretches.
+            if (gl_resized(&aw.gw)) { gl_effects_resize(&aw.gw); }
+
+            // Repeat speed is APP POLICY, not a surface setting, and a modal is
+            // the case that proves it: a log scrolls by lines and wants to feel
+            // continuous, while each step through a palette is a discrete choice
+            // that should land deliberately. Set per frame from the modal state
+            // rather than hooked to open/close, because a hook would need
+            // unwinding from two places and could drift out of sync.
+            if (modal_open(tree)) {
+                gl_set_key_repeat(&aw.gw, cfg.repeat.delay, cfg.repeat.modalInterval);
+            } else {
+                gl_set_key_repeat(&aw.gw, cfg.repeat.delay, cfg.repeat.interval);
+            }
+
+            KeyEvent[] keys = gl_poll(&aw.gw);
+
+            // ONE SCRIPTED KEY PER FRAME, and only into the MAIN window: the script
+            // is written against the application, which has one keyboard, and
+            // feeding it to every window would deliver each keystroke as many times
+            // as there are windows.
+            //
+            // One per frame rather than the lot at once, because the frames between
+            // keystrokes are where the application does its work -- a reply ticks, a
+            // view syncs, a status line recomposes -- and a script delivered in a
+            // single frame would test a program nobody can drive.
+            if (wi == 0 && scriptAt < script.len()) {
+                if (script[scriptAt].waitIdle) {
+                    if (!app_script_holds()) { ++scriptAt; }
+                } else if (script[scriptAt].waitMs > 0) {
+                    if (waitFrom == u64(0)) { waitFrom = timer_start(); }
+                    if (timer_elapsed_ms(waitFrom) >= double(script[scriptAt].waitMs)) {
+                        waitFrom = u64(0);
+                        ++scriptAt;
+                    }
+                } else {
+                    keys.push(script[scriptAt].key);
+                    ++scriptAt;
+                }
+            }
+            if (wi == 0) { app_set_script_pending(scriptAt < script.len()); }
+
+            for 0..len(keys) : i {
+                // THE TREE FIRST, THE APP SECOND. `handle_key` runs the modal,
+                // then the focused widget; only what they decline reaches the
+                // application. An app that saw keys first could not be stopped
+                // from eating a modal's Escape.
+                if (handle_key(tree, keys[i])) { continue; }
+                app_key(tree, keys[i]);
+            }
+
+            MouseEvent[] mice = gl_poll_mouse(&aw.gw);
+            for 0..len(mice) : i {
+                // THE WINDOW THE EVENT CAME FROM. Its coordinates are that
+                // window's client coordinates, and every window's rects live in
+                // one table anchored at its own origin -- so without naming the
+                // root here, a click resolves against whichever node happens to
+                // be smallest and deepest at that position in ANY window.
+                handle_mouse(tree, aw.root, mice[i]);
+            }
+
+            // Remember where focus is for when the user comes back to this
+            // window. AFTER this window's own input, so a click that moved focus
+            // within it is what gets remembered.
+            if (focus_root(tree) == aw.root) { aw.savedFocus = tree.focus; }
+        }
+
+        // THE APPLICATION'S OWN FRAME, before anything is measured or painted:
+        // this is where a status line is composed and per-frame state settles, so
+        // what it changes is visible in the frame the user is about to see rather
+        // than the one after.
+        #if (#defined(FRAME_STATS))
+        _fs_lap(0);
+        #endif
+        app_frame(tree);
+        #if (#defined(FRAME_STATS))
+        _fs_lap(1);
+        #endif
+
+        // METRICS EVERY FRAME, because a font size change moves them and the text
+        // widgets derive their own lattice from them.
+        tree.core.cellW = gl_cell_w(&app_window_at(0).gw);
+        tree.core.cellH = gl_cell_h(&app_window_at(0).gw);
+        tree.core.fontPx = i32(gl_font_size(&app_window_at(0).gw));
+
+        // THE RECT TABLE IS CLEARED ONCE, HERE, for the whole frame -- it is
+        // indexed by node across every window's subtree, so clearing it per
+        // window would wipe the rects of the windows already painted and leave
+        // them dead to the mouse, since a hit test reads exactly this table.
+        tree_begin_frame(tree);
+
+        ResolvedStyle ground = style_of(&tree.core, string("window"));
+        ResolvedStyle edge = style_of(&tree.core, string("panel"));
+
+        for 0..app_window_count() : wi {
+            AppWindow* pw = app_window_at(wi);
+            if (pw.root < 0) { continue; }
+            // Each window has its own GL context, so its context must be current
+            // before anything is drawn for it; and the display list is reset
+            // inside the paint, so each window builds and presents its own rather
+            // than inheriting the previous one's draws.
+            gl_make_current(&pw.gw);
+            Size wsz = gl_size(&pw.gw);
+            tree_paint_root(tree, pw.root,
+                            ui.Rect(0, 0, wsz.cols * tree.core.cellW,
+                                    wsz.rows * tree.core.cellH));
+            // The system caption follows the pack, on every window rather
+            // than only the first: a second window wearing the stock title bar
+            // beside a themed one is worse than neither having it. Safe every
+            // frame -- the setter compares against what it last sent.
+            gl_set_caption(&pw.gw, ground.bg, ground.fg, edge.fg,
+                           corner_max(ground.cornerRadius));
+            #if (#defined(FRAME_STATS))
+            _fs_lap(2);
+            #endif
+            gl_present(&pw.gw, ground.fg, ground.bg, &tree.core.decor,
+                       &tree.core.textLines);
+            #if (#defined(FRAME_STATS))
+            _fs_lap(3);
+            #endif
+        }
+
+        ++frames;
+
+        // THE BUDGET IS SPENT AFTER A WHOLE FRAME, not before one: a run of N frames
+        // should have PAINTED N times, so a caller asking for one frame gets a
+        // composed, presented frame rather than an empty window and an exit.
+        if (budget > 0 && frames >= budget) { break; }
+    }
+
+    #if (#defined(FRAME_STATS))
+    _fs_report(frames);
+    #endif
+    return frames;
+}

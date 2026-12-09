@@ -1,0 +1,616 @@
+// Stack -- the one-axis container every other container is built from.
+//
+// A CSS-flex-style container: each child has a basis, a weight, and optional
+// min/max bounds on its resolved size.
+//
+// A widget never paints its children -- it says WHO they are and WHERE they go,
+// and the generated walker recurses. But flex resolution computes ALL the sizes
+// at once and cannot be redone per child without going quadratic.
+//
+// So `paint` resolves the layout into `slots` and `child_rect` reads it back.
+// That works because the walker calls a node's own paint BEFORE asking for any
+// child rect, which is the ordering the contract fixes. `slots` is paint OUTPUT,
+// exactly like the tree's per-node rects.
+//
+// No `ChildType`: a stack adopts arbitrary children.
+import ui;
+import ui_core;
+import array;
+
+// One child's flex parameters, held together rather than spread across parallel
+// arrays. `minSize`/`maxSize` bound a FLEXIBLE child's resolved size; 0 means
+// unconstrained on that side. They bound GROWTH -- a fixed pane's size is its basis
+// and needs no limits -- so they apply only where a weight does.
+export struct Child {
+    int node;
+    int basis;
+    int weight;
+    int minSize;
+    int maxSize;
+    // THE PER-CHILD FLEX PAIR AS A STYLE NAME. Empty means "use the `basis` and
+    // `weight` above", which is what a plain `add_child(c, node, basis, weight)`
+    // call gets -- the same short-circuit
+    // `get_margin` uses for an unset `marginStyle`.
+    //
+    // A NAME rather than resolved numbers, for the reason `gapStyle` is one: a basis
+    // stored as pixels freezes at the cell size the stack was built with, and this kit
+    // changes font size at runtime. It is also the addressing -- two children take
+    // different flex by naming different styles, with no per-instance context needed.
+    //
+    // Growing `Child` does not grow `Widget`: `State` holds `Child[]` as one handle.
+    string flexStyle;
+};
+
+export struct State {
+    // ONE ARRAY, not five parallel ones, and the reason is `sizeof(Widget)`.
+    // Every node of the generated widget enum is as large as the largest State, so
+    // the widest State sets the cost of every node in the tree, and `pane.State` and
+    // `pstack.State` are one-field wrappers around this one. Five `int[]` would be
+    // 40 bytes of POINTERS for 20 bytes of payload; one `Child[]` is 8 (State 112 ->
+    // 80 bytes, Widget 113 -> ~81).
+    //
+    // It also saves four allocations per stack, and the parameters cannot get out
+    // of step with each other.
+    Child[] items;
+    u8 axis;
+    // Draw a line down the middle of each gap. Off by default: a gap is often
+    // just breathing room, and a divider is a separate decision about whether
+    // the split should be visible.
+    bool divider;
+    // Space between children, not around them -- space around a child is that
+    // child's own margin, and space inside it is its padding. This is CSS's flex
+    // `gap`, and it is a STYLE NAME rather than a pixel count.
+    //
+    // A name so a relative length works. Stored pixels would be frozen at the
+    // cell size the stack was built with, and this kit changes font size at
+    // runtime -- the same reason `tabbar` and `control` are in `rem`. Empty means
+    // no gap, which is the default.
+    string gapStyle;
+    // The most a FIT child may take, as a percentage of the stack's extent; 0 for no cap.
+    int fitMaxPct;
+
+    // The resolved value, in pixels, from the last `arrange`.
+    //
+    // CACHED FOR THE READERS THAT HAVE NO CORE. `splitter_at`, `gap_rect`,
+    // `drop_target` and `splitter_drag_to` answer geometry questions from the
+    // last layout and take only a `State*`, so they cannot resolve a style. This
+    // is exactly what `slots` below already is and shares its lifecycle: both are
+    // written by `arrange` and read by everything that asks where things landed.
+    i32 gapPx;
+
+    // The style naming this stack's DIRECTION, empty for "whatever `axis` already
+    // says". Same shape as `gapStyle` and for the same reason -- the container half
+    // of flexbox is a property of the container, so it belongs on the container's
+    // own style -- with `axis` above serving as the cached resolution the way
+    // `gapPx` does for `gapStyle`.
+    //
+    // EMPTY IS THE DEFAULT AND IT MEANS "LEAVE `axis` ALONE", not "horizontal".
+    // Every stack in tree sets `axis` directly, so a name that resolved to a
+    // value would quietly re-answer a question the caller had already answered.
+    string axisStyle;
+
+    // Where each child landed, resolved by the last arrange. Read by `paint` for
+    // its dividers and by `splitter_at` for its gaps.
+    Rect[] slots;
+
+    // What this container calls itself. A stack is a legitimate tab page -- a
+    // tab holding a whole layout is the reason Tabs exists -- so it names itself
+    // like any other page.
+    string name;
+};
+
+export function State() -> State {
+    State result;
+    result.axis = AXIS_VERTICAL;
+    result.divider = false;
+    result.gapPx = 0;
+    return result;
+}
+
+// Append a child with its flex parameters. One entry, so the parameters cannot get
+// out of step with each other; `slots` is the only thing still parallel, and it is
+// arrange OUTPUT rather than input.
+export function add_child(State* c, int node, int basis, int weight) -> void {
+    Child k;
+    k.node = node;
+    k.basis = basis;
+    k.weight = weight;
+    c.items.push(k);
+    c.slots.push(Rect(0, 0, 0, 0));
+}
+
+export function set_bounds(State* c, int i, int minSize, int maxSize) -> void {
+    if (i < 0 || i >= int(c.items.len())) { return; }
+    c.items[size_t(i)].minSize = minSize;
+    c.items[size_t(i)].maxSize = maxSize;
+}
+
+export function adopt(State* c, int child, int pos) -> void {
+    int n = int(c.items.len());
+    if (pos < 0 || pos > n) { pos = n; }
+    // An adopted child arrives FLEXIBLE (weight 1, basis 0).
+    Child k;
+    k.node = child;
+    k.weight = 1;
+    c.items.insert(pos, k);
+    c.slots.insert(pos, Rect(0, 0, 0, 0));
+}
+
+export function remove_child(State* c, int child) -> void {
+    for 0..len(c.items) : i {
+        if (c.items[i].node == child) {
+            erase(c.items, i);
+            erase(c.slots, i);
+            break;
+        }
+    }
+}
+
+// A single-child stack does NOT collapse -- it keeps the container, as i3 does.
+export function child_removed(State* c, int child) -> WidgetCmd {
+    if (c.items.len() == 0) { return cmd_remove_self(); }
+    return cmd_ignore();
+}
+
+// Resolve every child's rect at once. The walker calls this BEFORE `paint`, so
+// `paint` can draw a divider in each gap knowing where the gaps ended up.
+//
+// `slots` is kept because paint needs it, not because the layout is computed in
+// the wrong place: this IS the layout, and the cache is the arrange result held
+// for the render pass, which is what every measure/arrange/render engine does.
+// A basis of CONTENT means "ask the child how big it is", which is CSS's
+// `flex-basis: auto`: the measured size becomes the starting size, and weight
+// then grows it from there exactly as a numeric basis would.
+//
+// -1 is free as a sentinel because a negative basis is clamped to 0, so no
+// caller can be passing one and meaning something.
+//
+// This is what the measure pass is for: the walker measures every child and
+// hands the results to `arrange`.
+export const int STACK_CONTENT = -1;
+
+// A basis of FIT means "my content size, and no more" when the child reports one along this
+// axis -- fixed there, capped at `fitMaxPct` of the stack -- and flexible when it reports none.
+// A pane holding a listing fits it; a pane holding a conversation fills. When no flexible
+// child is left to take the rest, a fitted child is flexible too, so a lone pane is not left
+// beside empty space.
+export const int STACK_FIT = -2;
+
+// The measured size along the stack's axis, or 0 for a child with no opinion.
+function content_size(ChildInfo[] kids, size_t i, bool vertical) -> int {
+    if (i >= kids.len()) { return 0; }
+    return vertical ? int(kids[i].h) : int(kids[i].w);
+}
+
+// The basis to resolve a child at: its own number, or what it measured to.
+function basis_of(State* c, ChildInfo[] kids, size_t i, bool vertical) -> int {
+    int b = c.items[i].basis;
+    if (b == STACK_CONTENT || b == STACK_FIT) { return content_size(kids, i, vertical); }
+    if (b < 0) { return 0; }
+    return b;
+}
+
+// What a FIT child is held to: its content, within the cap and its own maximum.
+function fit_size(State* c, size_t i, int content, int extent) -> int {
+    int s = content;
+    if (c.fitMaxPct > 0 && s > extent * c.fitMaxPct / 100) { s = extent * c.fitMaxPct / 100; }
+    if (c.items[i].maxSize > 0 && s > c.items[i].maxSize) { s = c.items[i].maxSize; }
+    return s;
+}
+
+export function arrange(UiCore* core, State* c, Rect r, ChildInfo[] kids) -> Rect[] {
+    Rect[] out;
+    // RESOLVED HERE, ONCE PER ARRANGE, and cached for the geometry readers that
+    // take no core. Resolving inside `widget_paint`'s context bracket means a
+    // pack can write `shell@modal` and it works.
+    c.gapPx = 0;
+    if (c.gapStyle.len() > 0) { c.gapPx = style_of(core, c.gapStyle).gap; }
+    // The direction, resolved in the same bracket and for the same reason, so a
+    // pack can write `shell@modal` and have it apply to the axis too.
+    if (c.axisStyle.len() > 0) { c.axis = style_of(core, c.axisStyle).axis; }
+    size_t n = c.items.len();
+    while (c.slots.len() < n) { c.slots.push(Rect(0, 0, 0, 0)); }
+    for 0..len(c.slots) : i { c.slots[i] = Rect(0, 0, 0, 0); }
+    if (n == 0) { return out; }
+
+    bool vertical = (c.axis == AXIS_VERTICAL);
+    int extent = vertical ? int(r.h) : int(r.w);
+
+    // THE PER-CHILD FLEX PAIR, resolved once here for the same reason `gap` and `axis`
+    // are resolved just above: `style_of` needs the core and this is the only place
+    // that has it, so a pack can write `sidebar@modal` and have it apply.
+    //
+    // NOT cached on the Child the way `gapPx` is cached on the State, and the
+    // difference is not an oversight: `gapPx` exists because `splitter_at` and
+    // `gap_rect` are geometry readers that take no core and still need the gap.
+    // Nothing outside `arrange` reads a basis or a weight, so a cache would be a field
+    // with no reader.
+    int[] bases;
+    int[] wts;
+    for (size_t i = 0; i < n; ++i) {
+        int b = basis_of(c, kids, i, vertical);
+        int w = c.items[i].weight;
+        // AN EMPTY NAME SHORT-CIRCUITS. Naming a style hands BOTH halves to it, on the
+        // same terms as `gapStyle`: a style that sets neither resolves to 0 and 0, and
+        // the root style is where a default belongs. `basis` arrives already in pixels
+        // because `style_resolve` resolved its length.
+        if (c.items[i].flexStyle.len() > 0) {
+            ResolvedStyle fs = style_of(core, c.items[i].flexStyle);
+            b = fs.basis;
+            w = fs.weight;
+        }
+        bases.push(b);
+        wts.push(w);
+    }
+
+    // FIT children: fixed at their content where they report one, flexible where not --
+    // and flexible after all when nothing else would take the rest.
+    bool flexLeft = false;
+    for (size_t i = 0; i < n; ++i) {
+        bool fit = c.items[i].basis == STACK_FIT && c.items[i].flexStyle.len() == 0;
+        if (!fit) {
+            if (wts[i] > 0) { flexLeft = true; }
+            continue;
+        }
+        if (bases[i] > 0) {
+            bases[i] = fit_size(c, i, bases[i], extent);
+            wts[i] = 0;
+        } else if (wts[i] > 0) {
+            flexLeft = true;
+        }
+    }
+    if (!flexLeft) {
+        for (size_t i = 0; i < n; ++i) {
+            if (c.items[i].basis == STACK_FIT && c.items[i].flexStyle.len() == 0) {
+                bases[i] = 0;
+                wts[i] = c.items[i].weight;
+            }
+        }
+    }
+
+    // Gaps sit BETWEEN children, so there are n-1 of them and they come off the
+    // budget before anything is shared out -- otherwise the last child is the
+    // one that silently pays for them by being pushed off the edge.
+    int gaps = 0;
+    if (n > 1 && c.gapPx > 0) { gaps = int(c.gapPx) * int(n - 1); }
+
+    int fixedTotal = gaps;
+    for (size_t i = 0; i < n; ++i) {
+        fixedTotal += bases[i];
+    }
+
+    int leftover = extent - fixedTotal;
+    if (leftover < 0) { leftover = 0; }
+
+    // Resolve the flexible children against their limits.
+    //
+    // A single clamping pass is not enough: clamping one child changes what is
+    // left for the others, so a sidebar held at its minimum has to TAKE that
+    // space from its neighbours rather than from the end of the stack. Freeze
+    // each violated child at its bound, remove it and its share from the pool,
+    // and redistribute what remains -- which is CSS's flex resolution, and the
+    // reason min/max is worth having at all rather than a clamp that makes the
+    // last pane vanish.
+    //
+    // Bounded by n rounds: every round freezes at least one child or stops.
+    int[] sizes;
+    bool[] frozen;
+    for (size_t i = 0; i < n; ++i) {
+        sizes.push(bases[i]);
+        frozen.push(wts[i] <= 0);
+    }
+
+    int pool = leftover;
+    for (size_t round = 0; round < n; ++round) {
+        int weightTotal = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!frozen[i]) { weightTotal += wts[i]; }
+        }
+        if (weightTotal <= 0) { break; }
+        if (pool < 0) { pool = 0; }
+
+        int per = pool / weightTotal;
+        int spare = pool - per * weightTotal;
+
+        bool violated = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (frozen[i]) { continue; }
+            int want = sizes[i] + per * wts[i];
+            if (spare > 0) { want += 1; }
+            if (c.items[i].minSize > 0 && want < c.items[i].minSize) {
+                pool -= (c.items[i].minSize - sizes[i]);
+                sizes[i] = c.items[i].minSize;
+                frozen[i] = true;
+                violated = true;
+            } else if (c.items[i].maxSize > 0 && want > c.items[i].maxSize) {
+                pool -= (c.items[i].maxSize - sizes[i]);
+                sizes[i] = c.items[i].maxSize;
+                frozen[i] = true;
+                violated = true;
+            }
+        }
+        if (violated) { continue; }
+
+        // Nobody is out of bounds: hand out the pool and stop. The integer
+        // remainder goes to the earliest children, one each, so the stack fills
+        // its rect exactly instead of leaving a stripe at the end.
+        for (size_t i = 0; i < n; ++i) {
+            if (frozen[i]) { continue; }
+            sizes[i] += per * wts[i];
+            if (spare > 0) { sizes[i] += 1; --spare; }
+        }
+        break;
+    }
+
+    i32 pos = vertical ? r.y : r.x;
+    i32 limit = pos + i32(extent);
+    for (size_t i = 0; i < n; ++i) {
+        int sz = sizes[i];
+
+        if (pos >= limit) { break; }                    // out of room
+        if (pos + i32(sz) > limit) { sz = int(limit - pos); }
+
+        c.slots[i] = vertical ? Rect(r.x, pos, r.w, i32(sz))
+                              : Rect(pos, r.y, i32(sz), r.h);
+        pos += i32(sz) + c.gapPx;
+    }
+    for 0..n : i { out.push(c.slots[i]); }
+    return out;
+}
+
+// Dividers, drawn from the arrangement. Painting them here rather than while
+// resolving keeps `arrange` a pure layout function -- it decides geometry and
+// emits nothing -- which is also what lets the walker call it without a UiCore.
+export function paint(UiCore* core, State* c, Rect r, bool focused) -> void {
+    if (!c.divider || c.gapPx <= 0) { return; }
+    size_t n = c.slots.len();
+    bool vertical = (c.axis == AXIS_VERTICAL);
+    // ONE STYLE OWNS THE WHOLE LINE, colour and thickness, so a pack can restyle a
+    // divider without also restyling every panel.
+    //
+    // Resolved once rather than per gap: the answer cannot vary between the gaps of
+    // one stack, since the context set does not change inside this loop.
+    ResolvedStyle dv = style_of(core, "divider");
+    // A divider in the gap that FOLLOWS a child, and never after the last one --
+    // a line hanging off the end of a stack separates a pane from nothing.
+    for (size_t i = 0; i + 1 < n; ++i) {
+        Rect s = c.slots[i];
+        if (s.w <= 0 || s.h <= 0) { continue; }
+        Rect gapRect = vertical ? Rect(s.x, s.y + s.h, s.w, c.gapPx)
+                                : Rect(s.x + s.w, s.y, c.gapPx, s.h);
+        // The line runs ACROSS the stacking direction: panes side by side are
+        // separated by a vertical line.
+        u8 lineAxis = vertical ? AXIS_HORIZONTAL : AXIS_VERTICAL;
+        decor_line(&core.decor, gapRect, dv.fg, lineAxis, dv.outlineWidth.top);
+    }
+}
+
+// The stack's width from its children's: side by side their sum and the gaps, stacked the
+// widest. NONE (0) WHEN ANY CHILD HAS NONE: that child fills, so the stack does -- a column
+// holding a conversation must not be fitted to its other parts.
+export function width_from_children(UiCore* core, State* c, ChildInfo[] kids) -> i32 {
+    if (kids.len() == 0) { return 0; }
+    i32 sum = 0;
+    i32 widest = 0;
+    for kids : k {
+        if (k.w <= 0) { return 0; }
+        sum += k.w;
+        if (k.w > widest) { widest = k.w; }
+    }
+    if (c.axis == AXIS_VERTICAL) { return widest; }
+    return sum + c.gapPx * i32(kids.len() - 1);
+}
+
+export function set_fit_max_pct(State* c, int pct) -> void { c.fitMaxPct = pct; }
+
+export function label(State* c) -> string { return c.name; }
+export function set_name(State* c, string n) -> void { c.name = n; }
+
+// The cheap readers. `children()` allocates a copy, which a caller that only wants a
+// COUNT or ONE id should not pay for -- nor reach into the representation instead.
+export function child_count(State* c) -> int { return int(c.items.len()); }
+
+export function child_at(State* c, int i) -> int {
+    if (i < 0 || i >= int(c.items.len())) { return -1; }
+    return c.items[size_t(i)].node;
+}
+
+// Position of a child by NODE ID, or -1. Every external caller that walked the
+// array was doing exactly this search -- to turn an id back into the index the
+// `set_*` functions take -- so it belongs here once rather than at each call site.
+export function index_of(State* c, int child) -> int {
+    for 0..len(c.items) : i {
+        if (c.items[i].node == child) { return int(i); }
+    }
+    return -1;
+}
+
+// Built from the node ids inside `Child`. A COPY, so a caller walking it cannot be
+// surprised by a concurrent adopt/remove.
+export function children(State* c) -> int[] {
+    int[] out;
+    out.reserve(c.items.len());
+    for 0..c.items.len() : i { out.push(c.items[i].node); }
+    return out;
+}
+
+// Where child `i` landed in the last arrange. For a container built ON a stack
+// that needs to judge a pointer against the current layout -- `pstack.drop` --
+// rather than re-resolving one that might differ from what was drawn.
+export function slot_of(State* c, int i) -> Rect {
+    if (i < 0 || i >= int(c.slots.len())) { return Rect(0, 0, 0, 0); }
+    return c.slots[size_t(i)];
+}
+
+// The gap BETWEEN children `i` and `i+1`, in pixels, or an empty rect.
+//
+// Read from the slots the last arrange resolved, which is why this needs no
+// access to the tree: the arrange output is the neighbours' geometry, to hand.
+// Unpainted neighbours mean the gap is not on screen this frame.
+export function gap_rect(State* c, int i) -> Rect {
+    Rect none = Rect(0, 0, 0, 0);
+    if (c.gapPx <= 0) { return none; }
+    if (i < 0 || i + 1 >= int(c.slots.len())) { return none; }
+    Rect a = c.slots[size_t(i)];
+    Rect b = c.slots[size_t(i + 1)];
+    if (a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0) { return none; }
+    if (c.axis == AXIS_HORIZONTAL) {
+        i32 x0 = a.x + a.w;
+        if (b.x <= x0) { return none; }
+        return Rect(x0, a.y, b.x - x0, a.h);
+    }
+    i32 y0 = a.y + a.h;
+    if (b.y <= y0) { return none; }
+    return Rect(a.x, y0, a.w, b.y - y0);
+}
+
+// A drop near the boundary between two children means "put it there".
+//
+// Here rather than in PaneStack because the slots are here: this is the widget
+// that lays children out, so it is the one that knows where between them a point
+// landed. PaneStack forwards to it and adds only a ChildType, which is what
+// turns the same adoption into a split.
+//
+// The CENTRE of a child belongs to whatever is inside it -- Tabs claims it as a
+// merge. Complementary by construction: both sides ask the same
+// `drop_is_merge`, so a drop in the seam cannot be claimed twice or by neither.
+// Which child slot an edge drop landed beside, and which way. Returns -1 for a
+// point that is over no child, or over a child's CENTRE -- the centre belongs to
+// whatever is inside it, which is how Tabs claims a merge.
+//
+// Shared because both kinds of container ask the same question and must not
+// disagree about where the boundary is; they differ only in what they DO with
+// the answer.
+export function drop_target(State* c, Rect r, i32 x, i32 y,
+                           u8* axis, bool* before) -> int {
+    int n = int(c.items.len());
+    for 0..n : i {
+        Rect slot = slot_of(c, i);
+        if (slot.w <= 0 || slot.h <= 0) { continue; }
+        if (x < slot.x || x >= slot.x + slot.w) { continue; }
+        if (y < slot.y || y >= slot.y + slot.h) { continue; }
+        if (drop_is_merge(slot, x, y)) { return -1; }
+        drop_axis(slot, x, y, axis, before);
+        return i;
+    }
+    return -1;
+}
+
+// A bare stack SPLITS: it has no ChildType, so nothing wraps the dropped node,
+// and the axis has to come from WHERE in the slot the pointer was -- near the
+// top or bottom edge splits vertically, near the left or right horizontally.
+//
+// Adopting instead would insert flat, and a drop near the top edge would produce
+// the same structure as one near the left, losing the only thing the gesture was
+// expressing. A container that DOES declare a ChildType wants the opposite --
+// see pstack, whose structure is the chain itself.
+export function drop(State* c, Rect r, int dragged, int x, int y) -> WidgetCmd {
+    if (c.items.len() == 0) { return cmd_adopt(dragged, 0); }
+    u8 axis = AXIS_HORIZONTAL;
+    bool before = true;
+    int at = drop_target(c, r, x, y, &axis, &before);
+    if (at < 0) { return cmd_ignore(); }
+    return cmd_split(dragged, at, axis, before);
+}
+
+export function set_axis(State* c, u8 axis) -> void { c.axis = axis; }
+
+// Which splitter is under this point, or -1. A stack with no gap has no
+// splitter -- there is nothing between its children to grab.
+export function splitter_at(State* c, Rect r, i32 x, i32 y) -> int {
+    if (c.gapPx <= 0) { return -1; }
+    for 0..len(c.slots) : i {
+        Rect g = gap_rect(c, int(i));
+        if (g.w <= 0 || g.h <= 0) { continue; }
+        if (x >= g.x && y >= g.y && x < g.x + g.w && y < g.y + g.h) { return int(i); }
+    }
+    return -1;
+}
+
+// Track a splitter to the pointer.
+//
+// The new size is recomputed ABSOLUTELY from the pointer each move, not
+// accumulated from deltas: the layout runs between moves, so an accumulated size
+// drifts away from where the divider actually is and the pane slowly stops
+// following the cursor. Absolute is self-correcting.
+//
+// Minus half the gap, so it is the DIVIDER that lands under the pointer rather
+// than the edge of the pane behind it. That is what the user grabbed.
+export function splitter_drag_to(State* c, Rect r, int which, i32 x, i32 y) -> void {
+    if (which < 0 || which + 1 >= int(c.slots.len())) { return; }
+    Rect a = c.slots[size_t(which)];
+    if (a.w <= 0 || a.h <= 0) { return; }
+    i32 half = c.gapPx / 2;
+    int basis = 0;
+    if (c.axis == AXIS_HORIZONTAL) { basis = int(x - a.x - half); }
+    else { basis = int(y - a.y - half); }
+    if (basis < 0) { basis = 0; }
+    set_basis(c, which, basis);
+}
+
+// A resized child becomes FIXED at that size: dragging a splitter is the user
+// saying where the boundary goes, and a weight would let the next layout move it
+// back -- the resize would appear to work and then quietly undo itself.
+//
+// The min/max clamp happens HERE, on the way in, because layout consults those
+// bounds only for a child that still has a weight. Removing the weight is
+// exactly what this does, so without clamping here `set_bounds` would stop
+// meaning anything the moment a pane was dragged.
+// Make child `i` FIT: its content size when it reports one, flexible with its weight when not.
+export function set_fit(State* c, int i) -> void {
+    if (i < 0 || i >= int(c.items.len())) { return; }
+    c.items[size_t(i)].basis = STACK_FIT;
+    if (c.items[size_t(i)].weight <= 0) { c.items[size_t(i)].weight = 1; }
+}
+
+// Make child `i` plainly flexible: no basis, a share of what is left.
+export function set_flexible(State* c, int i) -> void {
+    if (i < 0 || i >= int(c.items.len())) { return; }
+    c.items[size_t(i)].basis = 0;
+    if (c.items[size_t(i)].weight <= 0) { c.items[size_t(i)].weight = 1; }
+}
+
+export function set_basis(State* c, int i, int basis) -> void {
+    if (i < 0 || i >= int(c.items.len())) { return; }
+    int lo = c.items[size_t(i)].minSize;
+    int hi = c.items[size_t(i)].maxSize;
+    if (lo > 0 && basis < lo) { basis = lo; }
+    if (hi > 0 && basis > hi) { basis = hi; }
+    if (basis < 0) { basis = 0; }
+    c.items[size_t(i)].basis = basis;
+    c.items[size_t(i)].weight = 0;
+}
+
+// The weight half of the pair. It exists so a weight is never written by reaching into
+// the item list from outside: a direct write skips the bounds check below, and a caller
+// holding a stale index would silently land on a neighbouring child.
+//
+// Deliberately does NOT clamp against min/max the way `set_basis` does. Those
+// bounds constrain a resolved SIZE, and `arrange` consults them only for a child
+// that still has a weight -- so clamping a weight against a pixel bound would be
+// comparing two different things.
+export function set_weight(State* c, int i, int weight) -> void {
+    if (i < 0 || i >= int(c.items.len())) { return; }
+    if (weight < 0) { weight = 0; }
+    c.items[size_t(i)].weight = weight;
+}
+
+// Point a child's flex at a STYLE, so `basis` and `weight` come from the cascade
+// instead of from the two numbers above.
+//
+// WHAT THIS BUYS OVER `set_basis` / `set_weight` is not convenience, it is WHO MAY SET
+// IT. A number written there is the app's and a user's `ui.json` cannot reach it -- but
+// neither can the app's own sheet, so the two cannot be expressed together. A style
+// named at `Origin::App` is unreachable from a USER config by the cascade's outermost
+// key.
+//
+// An empty name puts the child back on its numbers.
+export function set_flex_style(State* c, int i, string name) -> void {
+    if (i < 0 || i >= int(c.items.len())) { return; }
+    c.items[size_t(i)].flexStyle = name;
+}
+
+export function flex_style_of(const State* c, int i) -> string {
+    if (i < 0 || i >= int(c.items.len())) { return ""; }
+    return c.items[size_t(i)].flexStyle;
+}

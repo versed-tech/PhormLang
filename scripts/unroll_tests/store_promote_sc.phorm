@@ -1,0 +1,28 @@
+import string;
+
+// LICM scalar store-promotion miscompile repro (PHORM_STORE_PROMOTE).
+//
+// The loop's short-circuit condition `p[0] < n && p[0] >= 0` reads the SAME
+// invariant location `p[0]` that the body writes. Promotion lifts `p[0]` to a
+// register; mis-wiring the scalar across the `and.scjoin` (&&) block desyncs the
+// register from memory so `p[0]` never advances -- an infinite loop (the shape
+// of `advance@UMapIter`'s loop).
+//
+// A guard counter bounds it so the harness compares a wrong VALUE, not a hang:
+//   correct (promotion OFF): prints 5
+//   miscompiled (promotion ON): prints 101 (guard tripped)
+function step(int* p, int n) -> int {
+    int guard = 0;
+    while (p[0] < n && p[0] >= 0) {
+        p[0] = p[0] + 1;
+        ++guard;
+        if (guard > 100) { return guard; }
+    }
+    return p[0];
+}
+
+function main() -> int {
+    int x = 0;
+    print(`{step(&x, 5)}`);
+    return 0;
+}

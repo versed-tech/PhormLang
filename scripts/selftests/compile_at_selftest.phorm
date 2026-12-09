@@ -1,0 +1,53 @@
+// compile_at_selftest.phorm -- `compile_at` compiles a file's source as a run of that file would:
+// a module beside the file resolves, and a diagnostic names the file. `compile` of the same text
+// has no file, so the sibling module is not found.
+import string;
+import fs;
+import compiler;
+import testkit;
+import test_env;
+
+function errors(const CompileResult* r) -> int {
+    int n = 0;
+    for r.diagnostics : d { if (d.severity == 0) { ++n; } }
+    return n;
+}
+
+function main() -> int {
+    expect_checks(6);
+    int fails = 0;
+    const string dir = scratch_dir("compile_at");
+    must(write_text(join(dir, "ca_sibling.phorm"), "export function ca_value() -> int { return 3; }\n"));
+    const string path = join(dir, "ca_user.phorm");
+    const string source = "import ca_sibling;
+function main() -> int { int unused = 010; return ca_value() - 3; }
+";
+    must(write_text(path, source));
+
+    const CompileResult bare = compile(source);
+    fails += ok("compile, with no file, does not find the module beside it", errors(&bare) > 0);
+    const CompileResult at = compile_at(source, path);
+    fails += eq_i("compile_at finds it: no errors", errors(&at), 0);
+    fails += ok("and types the call", len(at.ast.nodes) > 0);
+    bool named = false;
+    for at.diagnostics : d { if (contains(d.message, "octal") && d.start_line == 2) { named = true; } }
+    fails += ok("a warning lands on the file's own line", named);
+
+    // The file's directory is on the module path for that compile only: a later compile in the
+    // same process must not see it (castfix, compiling every tracked file in one process, found
+    // `dd` ambiguous after compiling a file beside scripts/repro's own dd.phorm).
+    const CompileResult again = compile(source);
+    fails += ok("a later compile with no file does not find the module beside the earlier one", errors(&again) > 0);
+    const string other = scratch_dir("compile_at_other");
+    must(write_text(join(other, "ca_sibling.phorm"), "export function ca_value() -> int { return 4; }\n"));
+    const string other_path = join(other, "ca_user.phorm");
+    const string other_source = "import ca_sibling;
+function main() -> int { return ca_value() - 4; }
+";
+    must(write_text(other_path, other_source));
+    const CompileResult second = compile_at(other_source, other_path);
+    fails += eq_i("a file in another directory finds its own sibling, not two", errors(&second), 0);
+    must(remove_all(dir));
+    must(remove_all(other));
+    return fails;
+}

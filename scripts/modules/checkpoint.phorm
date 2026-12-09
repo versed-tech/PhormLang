@@ -1,0 +1,55 @@
+// checkpoint -- a long run's state kept on disk, so the run can be stopped at any moment and go on
+// from where it was. A program that runs for more than a few minutes saves its state as it goes and
+// takes `--resume FILE`; one that writes its result only at the end loses everything to a stop.
+//
+//   write_atomically(path, text)            the text through PATH.tmp renamed over PATH: a stop
+//                                           mid-write leaves the last whole file, never half of one
+//   checkpoint_save(path, kind, state)      {"checkpoint": KIND, "state": STATE}, atomically
+//   checkpoint_load(path, kind)             STATE, refused when the file is another kind's
+//   minutes_since(t0)                       the minutes since timer_start() gave t0, as "12.3",
+//                                           for the progress line every step prints
+//
+// KIND names what wrote the file (a tool's name, and a version when the state's shape changes), so a
+// resume from another program's checkpoint, or an older shape, is refused rather than misread. The
+// state is the program's own JSON; numbers keep their exact values (json's shortest-text doubles), so
+// a resumed computation continues exactly as the uninterrupted one would have (downhill_simplex's
+// simplex_json / simplex_of_json for a search).
+import string;
+import result;
+import json;
+import fs;
+
+export function write_atomically(const string path, const string text) -> FsResult<bool> {
+    string tmp = path;
+    tmp << ".tmp";
+    const FsResult<bool> w = write_text(tmp, text);
+    if (w.tag != FsResult<bool>::ok) { return w; }
+    return rename(tmp, path);
+}
+
+export function checkpoint_save(const string path, const string kind, const JsonValue state) -> FsResult<bool> {
+    JsonObject o;
+    set(o, "checkpoint", json_str(kind));
+    set(o, "state", state);
+    return write_atomically(path, stringify(json_obj(o)));
+}
+
+export function checkpoint_load(const string path, const string kind) -> Result<string, JsonValue> {
+    const FsResult<string> text = read_text(path);
+    if (text.tag != FsResult<string>::ok) { return Result<string, JsonValue>::error(text.error); }
+    const JsonResult<JsonValue> j = json_parse(text.ok);
+    if (j.tag != JsonResult<JsonValue>::ok) {
+        string m;
+        m << path << ": " << j.error;
+        return Result<string, JsonValue>::error(m);
+    }
+    const string got = as_string_or(j.ok["checkpoint"], "");
+    if (got != kind) {
+        string m;
+        m << path << " is a checkpoint of '" << got << "', not of '" << kind << "'";
+        return Result<string, JsonValue>::error(m);
+    }
+    return Result<string, JsonValue>::ok(j.ok["state"]);
+}
+
+export function minutes_since(u64 t0) -> string { return to_fixed(timer_elapsed_us(t0) / 60000000.0, 1); }

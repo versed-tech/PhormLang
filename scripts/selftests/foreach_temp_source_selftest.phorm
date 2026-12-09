@@ -1,0 +1,78 @@
+// A for-each over storage reached through a call -- a payload or a member of a temporary, a
+// deref of a returned pointer -- evaluates the source ONCE and iterates the real elements.
+// Written twice (for begin and for end), the source would be two temporaries, begin into
+// the first, already dropped, and the loop would run over garbage.
+import array;
+import string;
+import optional;
+import testkit;
+
+struct Box { string[] items; };
+
+int g_calls = 0;
+
+function make() -> Box {
+    ++g_calls;
+    Box b;
+    b.items.push("alpha");
+    b.items.push("beta");
+    return b;
+}
+
+function opt() -> string[]? {
+    ++g_calls;
+    string[] xs;
+    xs.push("one");
+    xs.push("two");
+    xs.push("three");
+    return Optional<string[]>::value(xs);
+}
+
+string[] g_kept;
+
+function kept() -> string[]* {
+    ++g_calls;
+    return &g_kept;
+}
+
+function main() -> int {
+    expect_checks(9);
+    int fails = 0;
+
+    string got;
+    g_calls = 0;
+    for opt().value : s { got << s << ","; }
+    fails += eq_s("a temporary's payload, each element", got, "one,two,three,");
+    fails += eq_i("from one call", g_calls, 1);
+
+    got = "";
+    g_calls = 0;
+    for make().items : s, i { got << i << s << ","; }
+    fails += eq_s("a temporary's member, with its index", got, "0alpha,1beta,");
+    fails += eq_i("from one call", g_calls, 1);
+
+    g_kept.push("x");
+    g_kept.push("y");
+    got = "";
+    g_calls = 0;
+    for *kept() : s { got << s; }
+    fails += eq_s("a returned pointer's target", got, "xy");
+    fails += eq_i("from one call", g_calls, 1);
+
+    // Through the pointer, so a write lands in the real storage.
+    for *kept() : s { s = s + "!"; }
+    fails += eq_s("and the loop writes the storage itself", g_kept[0], "x!");
+
+    // Storage that names itself is still read in place, and a write there sticks.
+    Box b = make();
+    for b.items : s { s = s + "?"; }
+    fails += eq_s("a variable's member is iterated in place", b.items[1], "beta?");
+
+    // Nested, as a JSON-shaped walk recurses.
+    int total = 0;
+    for opt().value : outer {
+        for opt().value : inner { ++total; }
+    }
+    fails += eq_i("nested over fresh temporaries", total, 9);
+    return fails;
+}

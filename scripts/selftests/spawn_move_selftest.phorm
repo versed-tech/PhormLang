@@ -1,0 +1,105 @@
+// Self-test: spawn MOVES each owning argument into the actor's heap cell through the
+// one move-into-owned-storage path send uses. A temporary is retired at the spawn (its
+// register too, not zeroed after the fact), a named variable is moved (using it
+// afterwards is a compile error), and a type with a move constructor gets that
+// constructor run. The runner's allocation ledger (0 live) is half of every check: the
+// actor drops what it was given, once.
+import array;
+import string;
+import testkit;
+
+function mkA(int a, int b) -> int[] {
+    int[] r;
+    push(r, a);
+    push(r, b);
+    return r;
+}
+
+// A type whose move constructor must run: it counts, so the check can see it did.
+int g_moves;
+struct Tracked { int[] data; }
+function Tracked(Tracked&& src) -> Tracked {
+    Tracked r;
+    r.data = move(src.data);
+    g_moves += 1;
+    return r;
+}
+
+int g_arr_sum;
+int g_str_len;
+int g_tracked_len;
+
+actor sum_arr(int[] a) { g_arr_sum = a[0] + a[1]; }
+actor len_str(string s) { g_str_len = int(len(s)); }
+actor len_tracked(Tracked t) { g_tracked_len = int(len(t.data)); }
+
+// The spawn cells OWN an actor's arguments and the runtime drops them at its death,
+// however it dies: never run, killed while parked in receive(), or after the body moved
+// a parameter out (here, sending it on). The ledger is the check for all three.
+int g_started;
+int g_relayed_len;
+actor never_runs(string s, int[] a) { g_started = -1; }
+actor parks(string s, int[] a) receives int {
+    g_started = int(len(s)) + int(len(a));
+    int m = receive();
+    g_started = m;
+}
+actor sink() receives string { string s = receive(); g_relayed_len = int(len(s)); }
+actor relay(string s, actor<sink>* to) { send(to, move(s)); }
+
+function main() -> int {
+    expect_checks(8);
+    int fails = 0;
+
+    // A temporary int[]: its register is retired, not zeroed after the spawn.
+    actor<sum_arr>* a1 = spawn(sum_arr, mkA(6, 7));
+    while (alive(a1)) { }
+    fails += eq_i("spawn of a temporary int[]", g_arr_sum, 13);
+
+    // A named string is moved into the actor with move().
+    string s = "a named string long enough to live on the heap";
+    actor<len_str>* a2 = spawn(len_str, move(s));
+    while (alive(a2)) { }
+    fails += eq_i("spawn of a named string", g_str_len, 46);
+
+    // A type with a move constructor: the constructor runs.
+    Tracked t;
+    t.data = mkA(1, 2);
+    actor<len_tracked>* a3 = spawn(len_tracked, move(t));
+    while (alive(a3)) { }
+    fails += eq_i("spawn of a type with a move ctor", g_tracked_len, 2);
+    fails += eq_i("  and its move ctor ran", g_moves, 1);
+
+    // Killed at once: whether or not the body ever ran, its arguments are dropped.
+    actor<never_runs>* a4 = spawn(never_runs, string("an argument long enough to live on the heap"), mkA(1, 2));
+    kill(a4);
+    wait_for_actor(a4, 5000);
+    fails += eq_b("an actor killed at spawn is dead", alive(a4), false);
+
+    // Killed while parked in receive(): its arguments are dropped with its frame.
+    actor<parks>* a5 = spawn(parks, string("an argument long enough to live on the heap"), mkA(3, 4));
+    while (g_started <= 0) { sleep_ms(1); }
+    kill(a5);
+    wait_for_actor(a5, 5000);
+    fails += eq_i("an actor killed in receive() had started", g_started, 43 + 2);
+
+    // Killed AS it parks: the kill lands while the body is between Running and
+    // Suspended, so trying each live status in turn misses both and loses the kill.
+    // Repeated because the window is a few instructions wide.
+    int survived = 0;
+    for 0..2000 : i {
+        g_started = 0;
+        actor<parks>* p = spawn(parks, string("an argument long enough to live on the heap"), mkA(3, 4));
+        while (g_started <= 0) { sleep_ms(0); }
+        kill(p);
+        if (!wait_for_actor(p, 5000)) { survived += 1; }
+    }
+    fails += eq_i("an actor killed as it parks always dies", survived, 0);
+
+    // The body moves its parameter out: delivered once, dropped once.
+    actor<sink>* k = spawn(sink);
+    actor<relay>* a6 = spawn(relay, string("a parameter the actor sends on to another"), k);
+    while (alive(a6) || alive(k)) { }
+    fails += eq_i("an actor sending its own parameter", g_relayed_len, 41);
+    return fails;
+}

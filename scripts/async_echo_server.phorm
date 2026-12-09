@@ -1,0 +1,221 @@
+import array;
+import string;
+import io;
+
+// Async Echo Server - Handles Multiple Connections
+// Run:  phorm scripts/async_echo_server.phorm
+// Test: Open multiple telnet sessions to 127.0.0.1 9999
+//       Each client can send messages independently
+
+function main() -> int {
+    int port = 9999;
+    int maxClients = 16;
+    int bufferSize = 1024;
+
+    print(`Starting async echo server on port {port}...`);
+    print(`Max clients: {maxClients}`);
+
+    Socket listenSock = listen(port);
+    print(`[DBG] listen() tag={int(listenSock.tag)}, Socket::error={int(Socket::error)}, Socket::handle={int(Socket::handle)}`);
+    if (listenSock.tag == Socket::error) {
+        print(`Failed to listen: {listenSock.error}`);
+        return 1;
+    }
+
+    int listenHandle = listenSock.handle;
+    print(`Listening on port {port} (socket {listenHandle})`);
+
+    // Track active client sockets (-1 = empty slot)
+    Array<int> clients;
+    reserve(clients, maxClients);
+    for (int i = 0; i < maxClients; ++i) {
+        push(clients, -1);
+    }
+
+    // Per-client read buffers (each client gets bufferSize bytes)
+    Array<Array<char>> readBuffers;
+    reserve(readBuffers, maxClients);
+    for (int i = 0; i < maxClients; ++i) {
+        Array<char> buf;
+        reserve(buf, bufferSize);
+        push(readBuffers, buf);
+    }
+
+    // Per-client line buffers for accumulating until newline
+    Array<Array<char>> lineBuffers;
+    reserve(lineBuffers, maxClients);
+    for (int i = 0; i < maxClients; ++i) {
+        Array<char> buf;
+        reserve(buf, bufferSize);
+        push(lineBuffers, buf);
+    }
+
+    int activeClients = 0;
+    int totalBytesEchoed = 0;
+
+    // Submit initial async accept
+    print(`[DBG] Calling io_accept_async...`);
+    bool acceptSubmitted = io_accept_async(listenSock);
+    print(`[DBG] io_accept_async returned: {acceptSubmitted}`);
+    if (!acceptSubmitted) {
+        print(`Failed to submit initial accept`);
+        close_socket(listenSock);
+        return 2;
+    }
+
+    print(`Server ready. Press Ctrl+C to stop.`);
+
+    int loopIter = 0;
+
+    // Main event loop
+    while (true) {
+        // Poll with 100ms timeout
+        Array<IoCompletion> completions = io_poll(100);
+
+        int numCompletions = int(len(completions));
+        ++loopIter;
+        if (loopIter <= 5 || numCompletions > 0) {
+            print(`[DBG] poll #{loopIter}: {numCompletions} completion(s)`);
+        }
+
+        for (int c = 0; c < numCompletions; ++c) {
+            IoCompletion comp = completions[c];
+            print(`[DBG] comp[{c}] tag={int(comp.tag)}, Accept={int(IoCompletion::Accept)}, Read={int(IoCompletion::Read)}, Write={int(IoCompletion::Write)}`);
+
+            if (comp.tag == IoCompletion::Accept) {
+                // ACCEPT success - new client connected
+                int newClientSock = comp.Accept;
+                print(`[DBG] ACCEPT: newClientSock={newClientSock}`);
+
+                // Find empty slot
+                int slot = -1;
+                for (int i = 0; i < maxClients; ++i) {
+                    if (clients[i] == -1) {
+                        slot = i;
+                        break;
+                    }
+                }
+
+                if (slot >= 0) {
+                    clients[slot] = newClientSock;
+                    clear(lineBuffers[slot]);
+                    ++activeClients;
+                    print(`Client connected (slot {slot}, socket {newClientSock}). Active: {activeClients}`);
+
+                    // Submit async read for new client
+                    clear(readBuffers[slot]);
+                    resize(readBuffers[slot], bufferSize);
+                    bool readOk = io_read_async(newClientSock, readBuffers[slot]);
+                    print(`[DBG] io_read_async for slot {slot}: {readOk}`);
+                    if (!readOk) {
+                        print(`Failed to submit read for client {slot}`);
+                        clients[slot] = -1;
+                        --activeClients;
+                    }
+                } else {
+                    print(`Max clients reached, rejecting connection`);
+                }
+
+                // Always re-submit accept for more connections
+                io_accept_async(listenSock);
+
+            } else if (comp.tag == IoCompletion::AcceptError) {
+                print(`Accept failed`);
+                io_accept_async(listenSock);
+
+            } else if (comp.tag == IoCompletion::Read) {
+                // READ success - data received
+                IoRWResult rr = comp.Read;
+                int sock = rr.socket;
+                int bytesRead = rr.bytesTransferred;
+                print(`[DBG] READ: sock={sock}, bytesRead={bytesRead}`);
+
+                // Find which client slot this socket belongs to
+                int slot = -1;
+                for (int i = 0; i < maxClients; ++i) {
+                    if (clients[i] == sock) {
+                        slot = i;
+                        break;
+                    }
+                }
+
+                if (slot < 0) {
+                    print(`Read completion for unknown socket {sock}`);
+                } else {
+                    // Data received - buffer until newline, then echo
+                    for (int i = 0; i < bytesRead; ++i) {
+                        char ch = readBuffers[slot][i];
+                        push(lineBuffers[slot], ch);
+
+                        if (ch == '\n') {
+                            // Echo the complete line
+                            int lineLen = int(len(lineBuffers[slot]));
+                            print(`[DBG] Got newline, echoing {lineLen} bytes`);
+                            bool writeOk = io_write_async(sock, lineBuffers[slot]);
+                            print(`[DBG] io_write_async: {writeOk}`);
+                            if (!writeOk) {
+                                print(`Failed to submit write for client {slot}`);
+                            }
+                            totalBytesEchoed += lineLen;
+                            clear(lineBuffers[slot]);
+                        }
+                    }
+
+                    // Re-submit read for more data
+                    clear(readBuffers[slot]);
+                    resize(readBuffers[slot], bufferSize);
+                    bool readOk = io_read_async(sock, readBuffers[slot]);
+                    if (!readOk) {
+                        print(`Failed to re-submit read for client {slot}`);
+                        clients[slot] = -1;
+                        --activeClients;
+                    }
+                }
+
+            } else if (comp.tag == IoCompletion::ReadError) {
+                // READ error or disconnect
+                int sock = comp.ReadError;
+                print(`[DBG] READ ERROR: sock={sock}`);
+
+                // Find client slot
+                int slot = -1;
+                for (int i = 0; i < maxClients; ++i) {
+                    if (clients[i] == sock) {
+                        slot = i;
+                        break;
+                    }
+                }
+
+                if (slot >= 0) {
+                    print(`Client {slot} disconnected (socket {sock})`);
+                    clients[slot] = -1;
+                    --activeClients;
+                    clear(lineBuffers[slot]);
+                }
+
+            } else if (comp.tag == IoCompletion::Write) {
+                // WRITE success - nothing special to do
+                IoRWResult wr = comp.Write;
+                print(`[DBG] WRITE OK: sock={wr.socket}, bytes={wr.bytesTransferred}`);
+
+            } else if (comp.tag == IoCompletion::WriteError) {
+                // WRITE error
+                int sock = comp.WriteError;
+                print(`[DBG] WRITE ERROR: sock={sock}`);
+                for (int i = 0; i < maxClients; ++i) {
+                    if (clients[i] == sock) {
+                        print(`Write failed for client {i}`);
+                        break;
+                    }
+                }
+            } else {
+                print(`[DBG] UNHANDLED completion tag={int(comp.tag)}`);
+            }
+        }
+    }
+
+    print(`Total bytes echoed: {totalBytesEchoed}`);
+    close_socket(listenSock);
+    print(`Server shutdown.`);
+    return 0;
+}

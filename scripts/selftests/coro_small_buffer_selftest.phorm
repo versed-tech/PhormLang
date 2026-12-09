@@ -1,0 +1,64 @@
+// Regression: a coroutine's yield, send and recv of a buffer type of 8 bytes or less.
+// The runtime carries a payload of <= 8 bytes as the bytes in its word, but a buffer's
+// value is its ADDRESS: deciding by size alone moves four bytes of a pointer, so the
+// consumer of a yielded `u8<4>` would use them as an address, and recv would hand the
+// coroutine the sender's buffer to read at resume time rather than a copy taken at
+// send. An owning buffer yielded from a local must also give its storage up to the
+// consumer, as an owning value of any other kind does.
+import array;
+import testkit;
+
+function mk4(int base) -> u8<4> {
+    u8<4> r;
+    for (int k = 0; k < 4; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+function sum4(u8<4> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 4; ++k) { s += b[k]; }
+    return s;
+}
+function mk1(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+
+coroutine gen4() -> u8<4> {
+    yield mk4(1);
+    u8<4> local = mk4(5);
+    yield local;
+}
+coroutine genOwn() -> int[]<1> {
+    int[]<1> a = mk1(1, 2);
+    yield a;
+    int[]<1> b = mk1(3, 4);
+    yield b;
+}
+
+function main() -> int {
+    int fails = 0;
+    int s4 = 0;
+    for gen4() : y { s4 += sum4(y); }
+    fails += eq_i("yield u8<4>", s4, (1 * 4 + 6) + (5 * 4 + 6));
+
+    int so = 0;
+    for genOwn() : z { so += total(z); }
+    fails += eq_i("yield an owning int[]<1> local", so, 10);
+
+    auto sr = coroutine() -> int receives u8<4> {
+        u8<4> m = recv();
+        yield sum4(m);
+    };
+    u8<4> msg = mk4(20);
+    send(sr, msg);
+    msg[0] = 0;
+    fails += eq_i("send/recv u8<4> is a copy taken at send", resume(sr).Value, 20 * 4 + 6);
+    return fails;
+}

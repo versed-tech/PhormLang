@@ -1,0 +1,196 @@
+// bench/report.phorm — text columnar report formatter.
+//
+// N columns, one per compiler in the comparison (Phorm + any number of
+// references). The metric rows are fixed; the header and each row have
+// one cell per column.
+//
+// The single-column variant (format_section / format_report) reports
+// Phorm alone.
+
+import array;
+import string;
+import compiler;
+
+import analyze;
+
+// =============================================================================
+// Per-column formatting helpers (single-column reports)
+// =============================================================================
+
+function row(string_view label, int count) -> string {
+    string s = "  ";
+    append(s, pad_right(label, 12));
+    append(s, pad_left(to_string(count), 6));
+    append(s, "\n");
+    return s;
+}
+
+export function format_section(string_view fn_name, MnemonicCounts c) -> string {
+    string s;
+    append(s, "===== ");
+    append(s, fn_name);
+    append(s, " =====\n");
+    append(s, row("lines",  c.lines));
+    append(s, row("rol",    c.rol));
+    append(s, row("ror",    c.ror));
+    append(s, row("shl",    c.shl));
+    append(s, row("shr",    c.shr));
+    append(s, row("sar",    c.sar));
+    append(s, row("mov",    c.mov));
+    append(s, row("movzx",  c.movzx));
+    append(s, row("lea",    c.lea));
+    append(s, row("alu",    c.alu));
+    append(s, row("  add",  c.add));
+    append(s, row("  sub",  c.sub));
+    append(s, row("  and",  c.and_));
+    append(s, row("  or",   c.or_));
+    append(s, row("  xor",  c.xor_));
+    append(s, row("  not",  c.not_));
+    append(s, row("cmp",    c.cmp));
+    append(s, row("test",   c.test));
+    append(s, row("jcc",    c.jcc));
+    append(s, row("jmp",    c.jmp));
+    append(s, row("call",   c.call));
+    append(s, row("push",   c.push));
+    append(s, row("pop",    c.pop));
+    append(s, row("load",   c.load));
+    append(s, row("store",  c.store));
+    return s;
+}
+
+export function format_report(string_view kernel_name, FuncSection[] sections) -> string {
+    string s;
+    append(s, "Bench report — kernel: ");
+    append(s, kernel_name);
+    append(s, "\n\n");
+    for sections: section {
+        MnemonicCounts counts = analyze_section(section);
+        append(s, format_section(section.name, counts));
+        append(s, "\n");
+    }
+    return s;
+}
+
+// =============================================================================
+// Multi-column formatting (Phorm + N reference compilers)
+// =============================================================================
+
+export struct Column {
+    string name;                // header text — keep short for column width
+    MnemonicCounts counts;
+    string asm_text;            // raw FASM/asm listing for this compiler;
+                                // used by the diff renderer (diff.phorm)
+                                // to render side-by-side. Single newline-
+                                // separated text; for Phorm it's the
+                                // concatenation of the per-function dump
+                                // (split on `; ===== <name> =====` headers
+                                // already aggregated).
+}
+
+// Extract one metric from a column's counts. Indexed access lets the
+// row-rendering loop iterate metrics without 25 separate branches per
+// column.
+function get_metric(MnemonicCounts c, int idx) -> int {
+    if (idx == 0)  { return c.lines; }
+    if (idx == 1)  { return c.rol; }
+    if (idx == 2)  { return c.ror; }
+    if (idx == 3)  { return c.shl; }
+    if (idx == 4)  { return c.shr; }
+    if (idx == 5)  { return c.sar; }
+    if (idx == 6)  { return c.mov; }
+    if (idx == 7)  { return c.movzx; }
+    if (idx == 8)  { return c.lea; }
+    if (idx == 9)  { return c.alu; }
+    if (idx == 10) { return c.add; }
+    if (idx == 11) { return c.sub; }
+    if (idx == 12) { return c.and_; }
+    if (idx == 13) { return c.or_; }
+    if (idx == 14) { return c.xor_; }
+    if (idx == 15) { return c.not_; }
+    if (idx == 16) { return c.cmp; }
+    if (idx == 17) { return c.test; }
+    if (idx == 18) { return c.jcc; }
+    if (idx == 19) { return c.jmp; }
+    if (idx == 20) { return c.call; }
+    if (idx == 21) { return c.push; }
+    if (idx == 22) { return c.pop; }
+    if (idx == 23) { return c.load; }
+    if (idx == 24) { return c.store; }
+    return 0;
+}
+
+function metric_label(int idx) -> string_view {
+    if (idx == 0)  { return "lines"; }
+    if (idx == 1)  { return "rol"; }
+    if (idx == 2)  { return "ror"; }
+    if (idx == 3)  { return "shl"; }
+    if (idx == 4)  { return "shr"; }
+    if (idx == 5)  { return "sar"; }
+    if (idx == 6)  { return "mov"; }
+    if (idx == 7)  { return "movzx"; }
+    if (idx == 8)  { return "lea"; }
+    if (idx == 9)  { return "alu"; }
+    if (idx == 10) { return "  add"; }
+    if (idx == 11) { return "  sub"; }
+    if (idx == 12) { return "  and"; }
+    if (idx == 13) { return "  or"; }
+    if (idx == 14) { return "  xor"; }
+    if (idx == 15) { return "  not"; }
+    if (idx == 16) { return "cmp"; }
+    if (idx == 17) { return "test"; }
+    if (idx == 18) { return "jcc"; }
+    if (idx == 19) { return "jmp"; }
+    if (idx == 20) { return "call"; }
+    if (idx == 21) { return "push"; }
+    if (idx == 22) { return "pop"; }
+    if (idx == 23) { return "load"; }
+    if (idx == 24) { return "store"; }
+    return "";
+}
+
+const int METRIC_COUNT = 25;
+const size_t COL_WIDTH    = 10;     // per-column cell, right-aligned numbers
+const size_t LABEL_WIDTH  = 12;
+
+// Render N columns side-by-side. First column is the metric label,
+// then one column per Column entry. Header row uses column.name,
+// metric rows use the count for that metric on that column.
+//
+// Layout (with 3 columns):
+//     metric        phorm    gcc-O2  clang-O2
+//     lines           225       126       138
+//     rol               3         3         3
+//     ...
+export function format_table(string_view section_name, Column[] columns) -> string {
+    string s;
+    append(s, "===== ");
+    append(s, section_name);
+    append(s, " =====\n");
+
+    // Header
+    string header = "  ";
+    append(header, pad_right("metric", LABEL_WIDTH));
+    for columns: col {
+        append(header, pad_right(col.name, COL_WIDTH));
+    }
+    append(header, "\n");
+    append(s, header);
+
+    // Separator
+    string sep = "  ";
+    append(sep, repeat("-", LABEL_WIDTH + COL_WIDTH * len(columns)));
+    append(sep, "\n");
+    append(s, sep);
+
+    // Metric rows
+    for 0..METRIC_COUNT : mi {
+        string r = "  ";
+        append(r, pad_right(metric_label(mi), LABEL_WIDTH));
+        for columns: col {
+            append(r, pad_left(to_string(get_metric(col.counts, mi)), COL_WIDTH));
+        }
+        append(r, "\n");
+        append(s, r);
+    }
+    return s;
+}

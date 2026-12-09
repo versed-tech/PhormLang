@@ -1,0 +1,94 @@
+// Self-test: built-in compound assignment operators (`+=` `-=` `*=` `/=` `%=`
+// `&=` `|=` `^=` `<<=` `>>=`) across the three lvalue kinds that reach
+// genAssignmentOp: plain scalars, explicit `*ptr` deref, and -- the
+// load-bearing case -- a container-for element binding (a register-homed
+// `T*`). (Pointer arithmetic itself, including `+=@`/`-=@`, is covered by
+// pointer_ops_selftest.) A compound path that operates on the POINTER value
+// writes `elem *= k`'s product back into the loop cursor and loops forever.
+// Also the signed/unsigned opcode selection (`/=` `%=` `>>=` on unsigned
+// types).
+import array;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // ---- A. int scalar compound: every operator on a plain local ----
+    int a = 20;
+    a += 5;   fails += eq_i("int +=",  a, 25);
+    a -= 3;   fails += eq_i("int -=",  a, 22);
+    a *= 4;   fails += eq_i("int *=",  a, 88);
+    a /= 8;   fails += eq_i("int /=",  a, 11);
+    a %= 4;   fails += eq_i("int %=",  a, 3);
+    a <<= 4;  fails += eq_i("int <<=", a, 48);
+    a >>= 2;  fails += eq_i("int >>=", a, 12);
+    a &= 10;  fails += eq_i("int &=",  a, 8);
+    a |= 5;   fails += eq_i("int |=",  a, 13);
+    a ^= 6;   fails += eq_i("int ^=",  a, 11);
+
+    // Non-literal RHS (exercises the RR path, not the shift-imm fast path).
+    int shamt = 3;
+    int sh = 1;
+    sh <<= shamt;  fails += eq_i("int <<= var", sh, 8);
+    sh >>= shamt;  fails += eq_i("int >>= var", sh, 1);
+
+    // ---- B. unsigned compound: `/=` `%=` `>>=` must pick UDIV/UMOD/SHR ----
+    // 3000000000 has bit 31 set: as int32 it is negative, so a signed divide
+    // would give a different (wrong) answer than the unsigned one.
+    u32 u = 3000000000;
+    u /= 7;   fails += eq_z("u32 /= (unsigned)", u, 428571428);
+    u32 u2 = 3000000000;
+    u2 %= 7;  fails += eq_z("u32 %= (unsigned)", u2, 4);
+    u32 u3 = 3000000000;
+    u3 >>= 1; fails += eq_z("u32 >>= (logical)", u3, 1500000000);
+    size_t z = 100;
+    z += 25;  fails += eq_z("size_t +=", z, 125);
+    z *= 3;   fails += eq_z("size_t *=", z, 375);
+
+    // ---- C. double scalar compound (selectFloatArithOp) ----
+    double d = 10.0;
+    d += 2.5;  fails += eq_f("double +=", d, 12.5, 1e-9);
+    d -= 0.5;  fails += eq_f("double -=", d, 12.0, 1e-9);
+    d *= 2.0;  fails += eq_f("double *=", d, 24.0, 1e-9);
+    d /= 3.0;  fails += eq_f("double /=", d, 8.0, 1e-9);
+
+    // ---- D. container-for element binding: `elem OP= k` mutates in place ----
+    // This is the regression. Each op runs on a fresh [1,2,3]; the loop must
+    // TERMINATE (cursor not clobbered) and the array must be mutated.
+    int[] ap = [1, 2, 3];  for ap: e { e += 10; } fails += eq_i("for-elem +=",  ap[0]+ap[1]+ap[2], 36);
+    int[] am = [1, 2, 3];  for am: e { e *= 10; } fails += eq_i("for-elem *=",  am[0]+am[1]+am[2], 60);
+    int[] asb = [1, 2, 3]; for asb: e { e -= 1; } fails += eq_i("for-elem -=",  asb[0]+asb[1]+asb[2], 3);
+    int[] an = [1, 2, 3];  for an: e { e &= 2; }  fails += eq_i("for-elem &=",  an[0]+an[1]+an[2], 4);
+    int[] ao = [1, 2, 3];  for ao: e { e |= 4; }  fails += eq_i("for-elem |=",  ao[0]+ao[1]+ao[2], 18);
+    int[] ax = [1, 2, 3];  for ax: e { e ^= 1; }  fails += eq_i("for-elem ^=",  ax[0]+ax[1]+ax[2], 5);
+    int[] al = [1, 2, 3];  for al: e { e <<= 1; } fails += eq_i("for-elem <<=", al[0]+al[1]+al[2], 12);
+    int[] ar = [4, 6, 8];  for ar: e { e >>= 1; } fails += eq_i("for-elem >>=", ar[0]+ar[1]+ar[2], 9);
+    int[] ad = [10, 20, 30]; for ad: e { e /= 10; } fails += eq_i("for-elem /=", ad[0]+ad[1]+ad[2], 6);
+    int[] aq = [10, 21, 32]; for aq: e { e %= 10; } fails += eq_i("for-elem %=", aq[0]+aq[1]+aq[2], 3);
+
+    // Larger array: proves the loop bound is intact under the mutation (a
+    // clobbered cursor would run off the end / hang rather than sum cleanly).
+    int[] big;
+    for 0..int(100): i { push(big, i); }
+    for big: e { e *= 2; }
+    int bigsum = 0;
+    for big: const v { bigsum += v; }
+    fails += eq_i("for-elem *= over 100", bigsum, 9900);   // 2 * (0+..+99)
+
+    // ---- E. container-for element binding on a double array ----
+    double[] df = [1.0, 2.0, 3.0];
+    for df: x { x *= 2.5; }
+    fails += eq_f("for-elem double *=", df[0] + df[1] + df[2], 15.0, 1e-9);
+
+    // ---- F. explicit `*ptr OP= k` auto-deref ----
+    // (The pointer forms `+=@`/`-=@` live in pointer_ops_selftest.)
+    int base = 7;
+    int* p = &base;
+    *p += 3;   fails += eq_i("*ptr +=", base, 10);
+    *p *= 2;   fails += eq_i("*ptr *=", base, 20);
+
+    if (fails == 0) { print("compound_assign_selftest: all passed"); }
+    else { print(`compound_assign_selftest: {fails} FAIL`); }
+    return fails;
+}

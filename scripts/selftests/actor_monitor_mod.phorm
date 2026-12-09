@@ -1,0 +1,19 @@
+// Helper module for actor_monitor_xmod_selftest: a module that installs a
+// monitor() -- which synthesizes a __monitor_thunk_N whose address is taken
+// (FUNC_ADDR). Exercises that the synthesized thunk is serialized into the
+// consumer's JIT function table, so its FUNC_ADDR resolves.
+import string;
+enum MonMsg { Down(i64), Done }
+actor mon_worker() receives int { int x = receive(); }
+actor mon_sup() receives MonMsg {
+    actor<mon_worker>* w = spawn(mon_worker);
+    actor<mon_sup>* me = self();
+    i64 ref = monitor(w, closure(i64 r, ExitReason er, char* msg, size_t msg_len) -> void { send(me, MonMsg::Down(r)); });
+    send(w, 42);
+    MonMsg m = receive();
+}
+export function run_monitored() -> int {
+    actor<mon_sup>* s = spawn(mon_sup);
+    bool died = wait_for_actor(s, 5000);
+    return died ? 0 : 1;
+}

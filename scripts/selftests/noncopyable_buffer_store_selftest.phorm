@@ -1,0 +1,53 @@
+// Regression: an owned temporary of a NON-COPYABLE owning buffer (Handle<1>: one
+// 8-byte element with a destructor and no copy ctor) assigned to a member or an
+// element is moved in. A buffer's value is its address at any size; a move that
+// stores that address as the contents of a buffer <= 8 bytes leaves the element
+// reading back as a pointer, and its destructor freeing an address never allocated.
+import testkit;
+
+struct Handle { int* p; }
+int g_drops = 0;
+function Handle(int v) -> Handle {
+    Handle h;
+    h.p =@ alloc(8);
+    h.p = v;
+    return h;
+}
+destructor Handle {
+    if (this.p !=@ null) { ++g_drops; free(this.p); }
+}
+
+struct Box { Handle<1> hs; int tag; }
+
+function make_one(int v) -> Handle<1> {
+    Handle<1> r = [Handle(v)];
+    return r;
+}
+
+Handle<1> GH;
+
+function main() -> int {
+    int fails = 0;
+    {
+        Box b;
+        b.tag = 7;
+        b.hs = [Handle(41)];
+        fails += eq_i("member <- buffer literal", b.hs[0].p, 41);
+        b.hs = make_one(42);
+        fails += eq_i("member <- call result", b.hs[0].p, 42);
+        fails += eq_i("neighbouring field intact", b.tag, 7);
+    }
+    fails += eq_i("member drops", g_drops, 2);
+    {
+        Handle<1><2> arr;
+        arr[1] = [Handle(43)];
+        fails += eq_i("element <- buffer literal", arr[1][0].p, 43);
+    }
+    fails += eq_i("element drops", g_drops, 3);
+    GH = [Handle(44)];
+    fails += eq_i("global <- buffer literal", GH[0].p, 44);
+    GH = make_one(45);
+    fails += eq_i("global <- call result", GH[0].p, 45);
+    fails += eq_i("global drops the value it replaced", g_drops, 4);
+    return fails;
+}

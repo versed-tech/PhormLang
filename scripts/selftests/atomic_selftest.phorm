@@ -1,0 +1,377 @@
+// Self-test: the `atomic` module's in-place API.
+//
+// Distinct from atomic_asm_selftest, which covers the raw INSTRUCTIONS
+// (LOCK XADD / CMPXCHG / XCHG and the fences) reached directly from `#asm`.
+// This one covers the LIBRARY on top of them: the generic `_at` functions,
+// their width dispatch, the MemoryOrder overloads, and the contracts callers
+// actually depend on.
+//
+// Three things are checked separately because they fail differently:
+//
+//   1. SEMANTICS -- which value comes back, and what memory holds afterwards.
+//      Single-threaded; a wrong answer is deterministic.
+//   2. WIDTH DISPATCH -- the same source line must work at 4 and 8 bytes.
+//      `#switch (T)` picks a different `#asm` body per width, and a wrong
+//      register there is a silent truncation, not a crash.
+//   3. ATOMICITY -- that a contended RMW loses nothing. This is the claim the
+//      whole module exists for, and the only one that needs more than one
+//      thread to observe.
+//
+// The sweep runs this under interp AND JIT x -O0/-O2, so claim 3 covers both
+// the interpreter's std::atomic_ref handlers and the emitted lock-prefixed
+// bytes with identical assertions.
+import string;
+import atomic;
+import testkit;
+
+i64 g_counter = 0;
+
+const int ITERS  = 20000;
+const int ACTORS = 4;
+
+actor bumper(int iters) {
+    int i = 0;
+    while (i < iters) {
+        atomic_fetch_add_at(&g_counter, 1);
+        ++i;
+    }
+}
+
+// --- semantics, 8-byte ------------------------------------------------------
+
+function t_load_store() -> int {
+    int f = 0;
+
+    { i64 v = 41;
+      f += eq_i("load returns the current value", int(atomic_load_at(&v)), 41); }
+
+    // seq_cst store lowers to `xchg`, which both stores and fences.
+    { i64 v = 1;
+      atomic_store_at(&v, 77);
+      f += eq_i("store (seq_cst) writes memory", int(v), 77); }
+
+    // relaxed/release take the plain-mov arm -- a different branch of
+    // atomic_store_at, so it needs its own check rather than being assumed
+    // equivalent to the one above.
+    { i64 v = 1;
+      atomic_store_at(&v, 88, MemoryOrder::relaxed());
+      f += eq_i("store (relaxed) writes memory", int(v), 88); }
+
+    { i64 v = 1;
+      atomic_store_at(&v, 99, MemoryOrder::seq_cst());
+      f += eq_i("store (explicit seq_cst) writes memory", int(v), 99); }
+
+    { i64 v = 5;
+      f += eq_i("load with an explicit order agrees with the bare form",
+                int(atomic_load_at(&v, MemoryOrder::acquire())), 5); }
+
+    return f;
+}
+
+function t_exchange_and_fetch() -> int {
+    int f = 0;
+
+    { i64 v = 7;
+      i64 old = atomic_exchange_at(&v, 42);
+      f += eq_i("exchange returns the old value", int(old), 7);
+      f += eq_i("exchange installs the new value", int(v), 42); }
+
+    // fetch_add returns the value BEFORE the add. Getting this backwards is
+    // the classic off-by-one in a slot-reservation loop, so both halves are
+    // asserted.
+    { i64 v = 10;
+      i64 old = atomic_fetch_add_at(&v, 5);
+      f += eq_i("fetch_add returns the PRE-add value", int(old), 10);
+      f += eq_i("fetch_add updates memory", int(v), 15); }
+
+    { i64 v = 10;
+      i64 old = atomic_fetch_sub_at(&v, 4);
+      f += eq_i("fetch_sub returns the PRE-sub value", int(old), 10);
+      f += eq_i("fetch_sub updates memory", int(v), 6); }
+
+    // Negative delta: fetch_sub is implemented as fetch_add of the negation,
+    // so a signed-ness slip here would show as a huge unsigned result.
+    { i64 v = 3;
+      atomic_fetch_add_at(&v, -10);
+      f += eq_i("fetch_add with a negative delta", int(v), -7); }
+
+    { i64 v = 10;
+      i64 old = atomic_fetch_add_at(&v, 1, MemoryOrder::relaxed());
+      f += eq_i("fetch_add with an explicit order", int(old) + int(v), 21); }
+
+    return f;
+}
+
+// --- compare-and-swap -------------------------------------------------------
+
+function t_cas() -> int {
+    int f = 0;
+
+    { i64 v = 42;
+      i64 expected = 42;
+      bool ok = atomic_cas_at(&v, &expected, 77);
+      f += ok("cas succeeds when memory matches", ok);
+      f += eq_i("cas success swaps", int(v), 77);
+      f += eq_i("cas success leaves expected alone", int(expected), 42); }
+
+    // The failure contract is the half that makes retry loops possible, and
+    // the half a naive implementation gets wrong: `expected` must be UPDATED
+    // to what was actually observed.
+    { i64 v = 42;
+      i64 expected = 1;
+      bool ok = atomic_cas_at(&v, &expected, 77);
+      f += ok("cas fails when memory does not match", !ok);
+      f += eq_i("cas failure does NOT swap", int(v), 42);
+      f += eq_i("cas failure updates expected to what it saw", int(expected), 42); }
+
+    // The documented retry idiom, exercised end to end: if the failure path
+    // did not refresh `cur`, this would spin forever rather than fail.
+    { i64 v = 10;
+      i64 cur = atomic_load_at(&v);
+      while (!atomic_cas_at(&v, &cur, cur * 3)) { }
+      f += eq_i("cas retry loop converges", int(v), 30); }
+
+    { i64 v = 5;
+      i64 expected = 5;
+      bool ok = atomic_cas_at(&v, &expected, 6,
+                              MemoryOrder::seq_cst(), MemoryOrder::acquire());
+      f += ok("cas with explicit success/failure orders", ok && v == 6); }
+
+    return f;
+}
+
+// --- width dispatch ---------------------------------------------------------
+
+// `#switch (T)` selects a different `#asm` body per width. A wrong register
+// there (rax where eax belongs) truncates silently rather than faulting, so
+// each width is exercised through the same generic call.
+function t_widths() -> int {
+    int f = 0;
+
+    { i32 v = 10;
+      i32 old = atomic_fetch_add_at(&v, 5);
+      f += eq_i("i32 fetch_add", int(old) + int(v), 25); }
+
+    { u32 v = 10;
+      u32 old = atomic_fetch_add_at(&v, 5);
+      f += eq_i("u32 fetch_add", int(old) + int(v), 25); }
+
+    { int v = 10;
+      int old = atomic_fetch_add_at(&v, 5);
+      f += eq_i("int fetch_add", old + v, 25); }
+
+    { u64 v = 10;
+      u64 old = atomic_fetch_add_at(&v, 5);
+      f += eq_i("u64 fetch_add", int(old) + int(v), 25); }
+
+    { size_t v = 10;
+      size_t old = atomic_fetch_add_at(&v, 5);
+      f += eq_z("size_t fetch_add", old + v, 25); }
+
+    // A 32-bit op must not disturb the neighbouring 4 bytes. Two adjacent
+    // i32s catch a body that used the 64-bit register by mistake.
+    { i32<2> pair;
+      pair[0] = 1;
+      pair[1] = 0x7FFFFFFF;
+      atomic_fetch_add_at(&pair[0], 1);
+      f += eq_i("32-bit op leaves the neighbouring word alone",
+                pair[1], 0x7FFFFFFF);
+      f += eq_i("32-bit op updated its own word", pair[0], 2); }
+
+    { i32 v = 7;
+      f += eq_i("i32 exchange", int(atomic_exchange_at(&v, 9)) + int(v), 16); }
+
+    { i32 v = 4;
+      i32 expected = 4;
+      f += ok("i32 cas", atomic_cas_at(&v, &expected, 5) && v == 5); }
+
+    return f;
+}
+
+// --- fences -----------------------------------------------------------------
+
+// Fences carry no observable value on their own; the check is that they
+// encode, execute, and leave the surrounding computation intact.
+function t_fences() -> int {
+    int f = 0;
+    i64 v = 5;
+    atomic_fence_release();
+    i64 old = atomic_fetch_add_at(&v, 1);
+    atomic_fence_acquire();
+    atomic_fence_seq_cst();
+    return f + eq_i("fences do not disturb the RMW around them",
+                    int(old) + int(v), 11);
+}
+
+// --- atomicity under contention ---------------------------------------------
+
+// The claim the module exists for. Unsynchronised, two actors on one plain
+// global lose ~88% of updates (measured); here the same shape through
+// atomic_fetch_add_at must lose exactly none.
+//
+// The unsynchronised control is deliberately NOT asserted -- a test that
+// requires a race to manifest is a flaky test.
+function t_contention() -> int {
+    actor<bumper>* a = spawn(bumper, ITERS);
+    actor<bumper>* b = spawn(bumper, ITERS);
+    actor<bumper>* c = spawn(bumper, ITERS);
+    actor<bumper>* d = spawn(bumper, ITERS);
+    wait_for_actor(a, 60000);
+    wait_for_actor(b, 60000);
+    wait_for_actor(c, 60000);
+    wait_for_actor(d, 60000);
+
+    i64 expected = i64(ITERS) * i64(ACTORS);
+    int f = ok("contended fetch_add loses nothing", g_counter == expected);
+    unless (g_counter == expected) {
+        print(`  counter={g_counter} expected={expected} lost={expected - g_counter}`);
+    }
+    return f;
+}
+
+// --- the in-place wrapper ---------------------------------------------------
+
+// A global of wrapper type, which is the shape the module exists to serve:
+// zero-initialised by the universal initialization model, so it needs no
+// constructor call and no startup hook.
+atomic<i64> g_hits;
+
+actor wrapper_bumper(int iters) {
+    int i = 0;
+    while (i < iters) {
+        fetch_add(&g_hits, 1);
+        ++i;
+    }
+}
+
+function t_wrapper() -> int {
+    int f = 0;
+
+    { atomic<i64> a;
+      f += eq_i("default-constructed wrapper is zero", int(a.load()), 0); }
+
+    { atomic<i64> a = atomic<i64>(41);
+      f += eq_i("ctor installs the initial value", int(a.load()), 41); }
+
+    // Both spellings must reach the same function: `a.store(..)` is UFCS for
+    // `store(&a, ..)`, with auto-& supplying the address. Checked together
+    // because a wrapper that only worked one way would still look fine in
+    // whichever style the rest of this file happened to use.
+    { atomic<i64> a;
+      store(&a, 7);
+      f += eq_i("free-function store/load", int(load(&a)), 7);
+      a.store(8);
+      f += eq_i("UFCS store/load", int(a.load()), 8); }
+
+    { atomic<i64> a = atomic<i64>(10);
+      f += eq_i("wrapper fetch_add returns the PRE-add value", int(a.fetch_add(5)), 10);
+      f += eq_i("wrapper fetch_add updates storage", int(a.load()), 15);
+      f += eq_i("wrapper fetch_sub returns the PRE-sub value", int(a.fetch_sub(3)), 15);
+      f += eq_i("wrapper fetch_sub updates storage", int(a.load()), 12);
+      f += eq_i("wrapper exchange returns the old value", int(a.exchange(1)), 12);
+      f += eq_i("wrapper exchange installs the new value", int(a.load()), 1); }
+
+    { atomic<i64> a = atomic<i64>(42);
+      i64 expected = 42;
+      f += ok("wrapper cas succeeds on match", a.compare_exchange(&expected, 77));
+      f += eq_i("wrapper cas swapped", int(a.load()), 77);
+      i64 wrong = 1;
+      f += ok("wrapper cas fails on mismatch", !a.compare_exchange(&wrong, 5));
+      f += eq_i("wrapper cas failure refreshes expected", int(wrong), 77); }
+
+    { atomic<i64> a = atomic<i64>(1);
+      f += eq_i("wrapper load with an explicit order",
+                int(a.load(MemoryOrder::acquire())), 1);
+      a.store(2, MemoryOrder::release());
+      f += eq_i("wrapper store with an explicit order", int(a.load()), 2);
+      a.fetch_add(3, MemoryOrder::relaxed());
+      f += eq_i("wrapper fetch_add with an explicit order", int(a.load()), 5); }
+
+    // The `_at` call inside each method is generic over the FIELD type, so the
+    // width dispatch has to be re-checked through the wrapper rather than
+    // assumed to carry over from the raw form.
+    { atomic<i32> a = atomic<i32>(10);
+      f += eq_i("i32 wrapper fetch_add", int(a.fetch_add(5)) + int(a.load()), 25); }
+
+    { atomic<u64> a = atomic<u64>(10);
+      f += eq_i("u64 wrapper fetch_add", int(a.fetch_add(5)) + int(a.load()), 25); }
+
+    // The wrapper must be EXACTLY its payload. If it ever grew a header or
+    // trailing padding, `&a.value` would stop being the address the caller
+    // reasons about, and alignment -- the property the wrapper guarantees and
+    // the raw form only promises -- would no longer follow from the field type.
+    f += eq_z("wrapper is the size of its payload",
+              sizeof<atomic<i64>>(), sizeof<i64>());
+
+    return f;
+}
+
+// Same contention claim as t_contention, but through the wrapper. Worth its own
+// run because the wrapper adds a level of indirection (`&a.value` through a
+// `atomic<T>*` parameter) that a mis-lowered auto-& could turn into an
+// operation on a COPY -- which would still pass every single-threaded check
+// above while losing every concurrent update.
+function t_wrapper_contention() -> int {
+    actor<wrapper_bumper>* a = spawn(wrapper_bumper, ITERS);
+    actor<wrapper_bumper>* b = spawn(wrapper_bumper, ITERS);
+    actor<wrapper_bumper>* c = spawn(wrapper_bumper, ITERS);
+    actor<wrapper_bumper>* d = spawn(wrapper_bumper, ITERS);
+    wait_for_actor(a, 60000);
+    wait_for_actor(b, 60000);
+    wait_for_actor(c, 60000);
+    wait_for_actor(d, 60000);
+
+    i64 expected = i64(ITERS) * i64(ACTORS);
+    i64 got = g_hits.load();
+    int f = ok("contended wrapper fetch_add loses nothing", got == expected);
+    unless (got == expected) {
+        print(`  hits={got} expected={expected} lost={expected - got}`);
+    }
+    return f;
+}
+
+// --- ordering: what an atomic publishes ---------------------------------------
+
+// The reader takes `data`, waits for the writer's flag, and reads `data` again; nothing but
+// the wait lies between the two reads. The second read must happen AFTER the wait, so it sees
+// the writer's value. An atomic load's `#asm` treated as a plain MemorySSA Use orders
+// nothing, so Load-CSE merges the two reads across the wait and the function returns 0
+// whatever the writer published. The writer holds off 50 ms so the reader's first read comes
+// first; a signal from the reader would be a store or a call, either of which hides the bug.
+i64 g_published = 0;
+i64 g_data = 0;
+
+actor publisher(int value) {
+    u64 t = timer_start();
+    while (timer_elapsed_us(t) < 50000.0) {}
+    g_data = value;
+    atomic_store_at(&g_published, 1);
+}
+
+#noinline function read_around(i64* flag, i64* data) -> i64 {
+    const i64 before = *data;
+    while (atomic_load_at(flag) == 0) {}
+    return *data - before;
+}
+
+function t_publish() -> int {
+    g_data = 3;
+    actor<publisher>* w = spawn(publisher, 8);
+    const i64 seen = read_around(&g_published, &g_data);
+    wait_for_actor(w, 60000);
+    return eq_i("a read after an atomic wait sees what the wait published", int(seen), 5);
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_publish();
+    fails += t_load_store();
+    fails += t_exchange_and_fetch();
+    fails += t_cas();
+    fails += t_widths();
+    fails += t_fences();
+    fails += t_contention();
+    fails += t_wrapper();
+    fails += t_wrapper_contention();
+    return fails;
+}

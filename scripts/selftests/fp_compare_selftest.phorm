@@ -1,0 +1,103 @@
+// Self-test: FP comparisons are IEEE 754 -- every ordered relation is FALSE when either
+// side is a NaN, and != is TRUE.
+//
+// The oracle does not use an FP compare: each of testkit's fp_edge_values() (ordered as
+// the reals, NaN last) gets an integer RANK from its position -- -0.0 and +0.0 share one,
+// the NaN has none -- so the expected answer is an integer comparison of ranks, or
+// `op is !=` when either side is the NaN. Each operator is checked as a VALUE
+// (`bool r = a < b`), as a BRANCH (an `if` holding opaque_call(), so it stays a branch)
+// and as a SELECT (`a < b ? 1 : 0`, which if-conversion may turn into a cmov), in doubles
+// and in floats, in both engines.
+import array;
+import testkit;
+
+#noinline function v_lt(double a, double b) -> bool { return a < b; }
+#noinline function v_le(double a, double b) -> bool { return a <= b; }
+#noinline function v_gt(double a, double b) -> bool { return a > b; }
+#noinline function v_ge(double a, double b) -> bool { return a >= b; }
+#noinline function v_eq(double a, double b) -> bool { return a == b; }
+#noinline function v_ne(double a, double b) -> bool { return a != b; }
+
+#noinline function b_lt(double a, double b) -> int { if (a < b) { opaque_call(); return 1; } return 0; }
+#noinline function b_le(double a, double b) -> int { if (a <= b) { opaque_call(); return 1; } return 0; }
+#noinline function b_gt(double a, double b) -> int { if (a > b) { opaque_call(); return 1; } return 0; }
+#noinline function b_ge(double a, double b) -> int { if (a >= b) { opaque_call(); return 1; } return 0; }
+#noinline function b_eq(double a, double b) -> int { if (a == b) { opaque_call(); return 1; } return 0; }
+#noinline function b_ne(double a, double b) -> int { if (a != b) { opaque_call(); return 1; } return 0; }
+
+#noinline function s_lt(double a, double b) -> int { return a < b ? 1 : 0; }
+#noinline function s_le(double a, double b) -> int { return a <= b ? 1 : 0; }
+#noinline function s_gt(double a, double b) -> int { return a > b ? 1 : 0; }
+#noinline function s_ge(double a, double b) -> int { return a >= b ? 1 : 0; }
+#noinline function s_eq(double a, double b) -> int { return a == b ? 1 : 0; }
+#noinline function s_ne(double a, double b) -> int { return a != b ? 1 : 0; }
+
+#noinline function f_lt(float a, float b) -> bool { return a < b; }
+#noinline function f_le(float a, float b) -> bool { return a <= b; }
+#noinline function f_eq(float a, float b) -> bool { return a == b; }
+#noinline function f_ne(float a, float b) -> bool { return a != b; }
+#noinline function fb_lt(float a, float b) -> int { if (a < b) { opaque_call(); return 1; } return 0; }
+#noinline function fb_ne(float a, float b) -> int { if (a != b) { opaque_call(); return 1; } return 0; }
+
+// The rank of fp_edge_values()[i]: its place among the reals, -0.0 (2) and +0.0 (3)
+// sharing one, -1 for the NaN (7).
+function rank_of(size_t i) -> int {
+    if (i == 7) { return -1; }
+    return i <= 2 ? int(i) : int(i) - 1;
+}
+
+// op: 0 <, 1 <=, 2 >, 3 >=, 4 ==, 5 !=. rank -1 = NaN.
+function expect(int op, int ra, int rb) -> bool {
+    if (ra < 0 || rb < 0) { return op == 5; }
+    if (op == 0) { return ra < rb; }
+    if (op == 1) { return ra <= rb; }
+    if (op == 2) { return ra > rb; }
+    if (op == 3) { return ra >= rb; }
+    if (op == 4) { return ra == rb; }
+    return ra != rb;
+}
+
+function main() -> int {
+    int fails = 0;
+    double[] v = fp_edge_values();
+    int wrongValue = 0;
+    int wrongBranch = 0;
+    int wrongSelect = 0;
+    int wrongFloat = 0;
+    for v : pa, i {
+        for v : pb, j {
+            const double a = pa;
+            const double b = pb;
+            const int ra = rank_of(i);
+            const int rb = rank_of(j);
+            bool[] got;
+            push(got, v_lt(a, b)); push(got, v_le(a, b)); push(got, v_gt(a, b));
+            push(got, v_ge(a, b)); push(got, v_eq(a, b)); push(got, v_ne(a, b));
+            int[] br;
+            push(br, b_lt(a, b)); push(br, b_le(a, b)); push(br, b_gt(a, b));
+            push(br, b_ge(a, b)); push(br, b_eq(a, b)); push(br, b_ne(a, b));
+            int[] sel;
+            push(sel, s_lt(a, b)); push(sel, s_le(a, b)); push(sel, s_gt(a, b));
+            push(sel, s_ge(a, b)); push(sel, s_eq(a, b)); push(sel, s_ne(a, b));
+            for 0..6 : op {
+                const bool want = expect(int(op), ra, rb);
+                if (got[op] != want) { wrongValue += 1; }
+                if ((br[op] == 1) != want) { wrongBranch += 1; }
+                if ((sel[op] == 1) != want) { wrongSelect += 1; }
+            }
+            const float fa = float(a);
+            const float fb = float(b);
+            if (f_lt(fa, fb) != expect(0, ra, rb)) { wrongFloat += 1; }
+            if (f_le(fa, fb) != expect(1, ra, rb)) { wrongFloat += 1; }
+            if (f_eq(fa, fb) != expect(4, ra, rb)) { wrongFloat += 1; }
+            if (f_ne(fa, fb) != expect(5, ra, rb)) { wrongFloat += 1; }
+            if ((fb_lt(fa, fb) == 1) != expect(0, ra, rb)) { wrongFloat += 1; }
+            if ((fb_ne(fa, fb) == 1) != expect(5, ra, rb)) { wrongFloat += 1; }
+        }
+    }
+    fails += eq_i("double compares as values that are not IEEE", wrongValue, 0);
+    fails += eq_i("double compares as branches that are not IEEE", wrongBranch, 0);
+    fails += eq_i("double compares as selects that are not IEEE", wrongSelect, 0);
+    fails += eq_i("float compares that are not IEEE", wrongFloat, 0);
+    return fails;
+}

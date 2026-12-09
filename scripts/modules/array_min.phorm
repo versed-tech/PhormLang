@@ -1,0 +1,128 @@
+// array_min.phorm — minimal Array<T> with only what ast.phorm needs:
+// constructors (default/copy/move), destructor, push, resize, len, operator[].
+// Layout as array.phorm's: { ptr, length, capacity }, `ptr` the allocation itself.
+import memory;   // store_at
+
+export const size_t ARRAY_MIN_CAP = 4;
+
+export struct<T> Array {
+    T* ptr;
+    size_t length;
+    size_t capacity;
+}
+
+export function<T> len(const Array<T> arr) -> size_t { return arr.length; }
+
+export function<T> capacity(const Array<T> arr) -> size_t { return arr.capacity; }
+
+export function<T> _set_size(Array<T> arr, size_t n) -> void {
+    arr.length = n;
+}
+
+export function<T> _grow(Array<T> arr, size_t min_cap) -> void {
+    // Same realloc-relocates-every-element hole as array.phorm's _grow_uninit.
+    // This module is the lean variant, so it needs its own guard.
+    #assert(is_relocatable<T>(),
+            "Array element type is PINNED (or contains a pinned value): array growth reallocs, which would move it");
+    size_t cur_cap = capacity(arr);
+    if (min_cap <= cur_cap) { return; }
+    size_t new_cap = cur_cap * 2;
+    if (new_cap < min_cap) { new_cap = min_cap; }
+    if (new_cap < ARRAY_MIN_CAP) { new_cap = ARRAY_MIN_CAP; }
+    arr.ptr =@ T*(realloc(arr.ptr, new_cap * sizeof<T>()));
+    arr.capacity = new_cap;
+}
+
+// Default constructor — creates empty array with ARRAY_MIN_CAP capacity
+function<T> Array() -> Array<T> {
+    Array<T> result;
+    result.ptr =@ T*(alloc(ARRAY_MIN_CAP * sizeof<T>()));
+    result.capacity = ARRAY_MIN_CAP;
+    return result;
+}
+
+// Copy constructor — deep copies from source
+function<T> Array(const Array<T>* src) -> Array<T> {
+    Array<T> result;
+    size_t sz = len(*src);
+    size_t cap = capacity(*src);
+    if (cap == 0) { return result; }
+    size_t elem_size = sizeof<T>();
+    T* new_ptr = T*(alloc(cap * elem_size));
+    if (sz > 0) {
+        #if (has_copy_constructor<T>() || needs_cleanup<T>())
+        for (size_t i = 0; i < sz; ++i) {
+            *(new_ptr +@ i) = *(src.ptr +@ i);
+        }
+        #else
+        memcpy(new_ptr, src.ptr, sz * elem_size);
+        #endif
+    }
+    result.ptr =@ new_ptr;
+    result.length = sz;
+    result.capacity = cap;
+    return result;
+}
+
+// Move constructor — takes ownership, nulls source
+function<T> Array(Array<T>&& src) -> Array<T> {
+    Array<T> result;
+    memcpy(&result, &src, sizeof<Array<T>>());
+    memset(&src, 0, sizeof<Array<T>>());
+    return result;
+}
+
+destructor<T> Array<T> {
+    if (this.ptr !=@ null) {
+        size_t sz = len(*this);
+        #if (needs_cleanup<T>())
+        for (size_t i = 0; i < sz; ++i) {
+            destroy(this.ptr +@ i);
+        }
+        #endif
+        free(this.ptr);
+        this.ptr =@ null;
+        this.length = 0;
+        this.capacity = 0;
+    }
+}
+
+export function<T> reserve(Array<T> arr, size_t min_cap) -> void {
+    _grow(arr, min_cap);
+}
+
+export function<T> push(Array<T> arr, const T val) -> size_t {
+    size_t sz = len(arr);
+    _grow(arr, sz + 1);
+    store_at(arr.ptr +@ sz, val);
+    size_t new_sz = sz + 1;
+    _set_size(arr, new_sz);
+    return new_sz;
+}
+
+export function<T> resize(Array<T> arr, size_t new_len) -> size_t {
+    size_t sz = len(arr);
+    // Mirrors `array`'s resize, including why: `needs_cleanup` rather than
+    // `has_destructor`, which is one flag bit that a BUFFER of managed elements
+    // never gets -- see `array`'s clear for the whole difference. And the
+    // destroyed range is ZEROED, because a later push into a slot holding freed
+    // bits destructs them a second time.
+    #if (needs_cleanup<T>())
+    if (new_len < sz) {
+        for (size_t i = new_len; i < sz; ++i) {
+            destroy(arr.ptr +@ i);
+        }
+        memset(arr.ptr +@ new_len, 0, (sz - new_len) * sizeof<T>());
+    }
+    #endif
+    if (new_len > sz) {
+        _grow(arr, new_len);
+        memset(arr.ptr +@ sz, 0, (new_len - sz) * sizeof<T>());
+    }
+    _set_size(arr, new_len);
+    return new_len;
+}
+
+export operator<T> [] (Array<T> arr, size_t index) -> T* {
+    return arr.ptr +@ index;
+}

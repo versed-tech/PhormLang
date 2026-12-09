@@ -1,0 +1,220 @@
+// actor_charging_served_glue_selftest.phorm -- a charging build that synthesizes another module's
+// copy glue builds the charging version of the specialization that glue calls, though this compile
+// never instantiated it. cv_quant's actor-reachable cv_quantize copies a graph (`p.g = cond ? a : b`),
+// so its charging build synthesizes cv_dag's DagGraph copy, which calls Array<DagNode>'s copy. That
+// copy constructor was instantiated by an earlier compile (cv_build copies graphs too), and this
+// compile only had it served, with no declaration to build a charging version from: the actor
+// program failed with "actor code reaches 'array.Array@const Array<cv_dag.DagNode>*', and this
+// compile no longer holds its declaration" -- cacotopos's dev_viewer, reduced. The charging version
+// is now built from the template (TypeChecker::specializedAstFor).
+//
+// Each piece below was needed for the failure: a program with no actors compiling the modules
+// first; cv_build's graph copy through a pointer; cv_quant's setter with an interpolated panic and
+// its loop over a graph's edges; and cv_class between the program and cv_quant.
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_modules(const string dir) -> void {
+    must(write_text(join(dir, "cv_dag.phorm"), "import array;
+import string;
+import result;
+export struct DagNode {
+    string id;
+    i64 k;
+}
+export struct DagEdge {
+    i64 src;
+    i64 dst;
+}
+export struct DagGraph {
+    i64 T;
+    DagNode[] nodes;
+    DagEdge[] edges;
+    i64 input;
+    i64 output;
+}
+export function DagGraph(i64 T) -> DagGraph {
+    DagGraph g;
+    g.T = T;
+    return g;
+}
+export function dag_nodes(const DagGraph* g) -> i64 { return len(g.nodes); }
+function index_of(const DagGraph* g, const string id) -> i64 {
+    for g.nodes : n, i {
+        if (n.id == id) { return i; }
+    }
+    panic(\"cv_dag: no node \" + id);
+}
+export function dag_node(DagGraph* g, const string id, i64 k) -> void {
+    DagNode n;
+    n.id = id;
+    n.k = k;
+    push(g.nodes, n);
+}
+export function dag_edge(DagGraph* g, const string src, const string dst) -> void {
+    DagEdge e;
+    e.src = index_of(g, src);
+    e.dst = index_of(g, dst);
+    push(g.edges, e);
+}
+export function dag_ends(DagGraph* g, const string input, const string output) -> void {
+    g.input = index_of(g, input);
+    g.output = index_of(g, output);
+}
+export function dag_validate(const DagGraph* g) -> Result<string, bool> {
+    for g.nodes : n {
+        if (n.k < 1) { return Result<string, bool>::error(\"node \" + n.id + \": k must be >= 1\"); }
+    }
+    return Result<string, bool>::ok(true);
+}
+export function dag_width(const DagGraph* g, i64 n) -> i64 { return g.nodes[n].k * g.T; }
+export function dag_edge_params(const DagGraph* g) -> i64 {
+    i64 p = 0;
+    for g.edges : e { p += dag_width(g, e.src) * dag_width(g, e.dst); }
+    return p;
+}
+"));
+    must(write_text(join(dir, "cv_build.phorm"), "import array;
+import string;
+import cv_dag;
+function absi(i64 v) -> i64 { return v < 0 ? 0 - v : v; }
+function maxi(i64 a, i64 b) -> i64 { return a > b ? a : b; }
+export struct DagChoice {
+    DagGraph g;
+    string knobs;
+    double rel_err;
+}
+export function dag_rel_err(const DagGraph* g, i64 target) -> double {
+    return double(absi(dag_edge_params(g) - target)) / maxi(target, 1);
+}
+struct Search {
+    i64 target;
+    bool has;
+    DagChoice best;
+}
+function consider(Search* s, const DagGraph* g, const string knobs) -> bool {
+    const double err = dag_rel_err(g, s.target);
+    if (!s.has || err < s.best.rel_err) {
+        s.has = true;
+        s.best.g = *g;
+        s.best.knobs = knobs;
+        s.best.rel_err = err;
+    }
+    return err < 0.05;
+}
+export function dag_pick(const DagGraph* g, i64 target) -> DagChoice {
+    Search s;
+    s.target = target;
+    consider(&s, g, \"k=1\");
+    return s.best;
+}
+"));
+    must(write_text(join(dir, "cv_quant.phorm"), "import array;
+import string;
+import result;
+import cv_dag;
+import cv_build;
+export enum DevVerdict : u8 { viable, no_hidden, no_path, budget }
+export struct DevQuantize {
+    i64 bin;
+    i64 min_neurons;
+    i64 budget;
+}
+export function DevQuantize(i64 T, i64 k_io, i64 budget) -> DevQuantize {
+    DevQuantize q;
+    q.bin = 4;
+    q.min_neurons = 2;
+    q.budget = budget;
+    return q;
+}
+export function dev_set_bin(DevQuantize* q, i64 bin, i64 neurons) -> void {
+    if (bin < 1 || neurons < 1) { panic(`cv_quant: a bin of {bin} squares a side, a node at {neurons} neurons`); }
+    q.bin = bin;
+    q.min_neurons = neurons;
+}
+export struct DevPhenotype {
+    DevVerdict verdict;
+    DagGraph g;
+    double rel_err;
+}
+function build(i64 k) -> DagGraph {
+    DagGraph g = DagGraph(8);
+    dag_node(&g, \"in\", 1);
+    dag_node(&g, \"h\", k);
+    dag_node(&g, \"out\", 1);
+    dag_edge(&g, \"in\", \"h\");
+    dag_edge(&g, \"h\", \"out\");
+    dag_ends(&g, \"in\", \"out\");
+    return g;
+}
+export function cv_quantize(const DevQuantize* q) -> DevPhenotype {
+    DevPhenotype p;
+    const DagGraph below = build(2);
+    const DagGraph above = build(3);
+    const bool take_below = dag_rel_err(&below, q.budget) < dag_rel_err(&above, q.budget);
+    p.g = take_below ? below : above;
+    p.rel_err = dag_rel_err(&p.g, q.budget);
+    const Result<string, bool> v = dag_validate(&p.g);
+    if (v.tag == Result<string, bool>::error) { panic(\"cv_quant: invalid\"); }
+    p.verdict = DevVerdict::viable;
+    return p;
+}
+export function cv_shape_key(const DagGraph* g) -> string {
+    const i64 n = dag_nodes(g);
+    i64[] fin;
+    i64[] fout;
+    resize(fin, n);
+    resize(fout, n);
+    for g.edges : e {
+        fout[e.src] += 1;
+        fin[e.dst] += 1;
+    }
+    string s;
+    return s;
+}
+"));
+    must(write_text(join(dir, "cv_class.phorm"), "import cv_quant;
+export function cv_grow(const DevQuantize* q) -> DevPhenotype { return cv_quantize(q); }
+"));
+    must(write_text(join(dir, "cv_plain.phorm"), "import cv_quant;
+import cv_class;
+function main() -> int {
+    const DevQuantize q = DevQuantize(8, 1, 1280);
+    const DevPhenotype p = cv_grow(&q);
+    return p.verdict == DevVerdict::viable ? 0 : 1;
+}
+"));
+    must(write_text(join(dir, "cv_actor.phorm"), "import cv_quant;
+import cv_class;
+int g_out = 0;
+actor cv_worker() receives int {
+    const int s = receive();
+    const DevQuantize q = DevQuantize(8, 1, 1280 + s);
+    const DevPhenotype p = cv_grow(&q);
+    g_out = p.verdict == DevVerdict::viable ? 1 : 2;
+}
+function main() -> int {
+    actor<cv_worker>* a = spawn(cv_worker);
+    send(a, 3);
+    while (alive(a)) { }
+    return g_out == 1 ? 0 : 1;
+}
+"));
+}
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    const string dir = scratch_dir("actor_charging_served_glue");
+    write_modules(dir);
+    const PhormRun plain = run_phorm(["-O2", join(dir, "cv_plain.phorm")]);
+    fails += ok(`a program with no actors compiles the modules, and main returns 0 ({plain.exitCode}: {plain.err})`,
+                plain.ran && plain.exitCode == 0);
+    const PhormRun with_actor = run_phorm(["-O2", join(dir, "cv_actor.phorm")]);
+    fails += ok(`then the actor program compiles their charging versions, and main returns 0 ({with_actor.exitCode}: {with_actor.err})`,
+                with_actor.ran && with_actor.exitCode == 0);
+    must(remove_all(dir));
+    return fails;
+}

@@ -1,0 +1,172 @@
+// =============================================================================
+// stackexchange.phorm -- Stack Exchange API v2.3 client (Stack Overflow etc.)
+//
+// Search questions and read answer bodies as PLAIN TEXT, so a research question
+// ("has anyone else seen this?") can be answered from the shell instead of a
+// browser.
+//
+// Usage:
+//   import stackexchange;
+//   SoQuestion[] qs = so_search("bimodal loop performance", 5)!;
+//   for qs : q { print(`{q.score}  {q.title}  {q.link}`); }
+//   SoAnswer[] as = so_answers(qs[0].question_id, 3)!;
+//   print(as[0].body);            // tags stripped, entities decoded
+//
+// CLI wrapper: scripts/so.phorm
+//
+// NOTES
+//   * Anonymous access is rate-limited to 300 requests/day per IP; the quota
+//     left is returned in every response and surfaced as `so_quota_remaining()`.
+//   * We deliberately do NOT send Accept-Encoding, so the API replies with
+//     identity-coded JSON. Asking for gzip would need the `gzip` module and buy
+//     nothing at these sizes.
+//   * `site` defaults to stackoverflow; pass another (superuser, serverfault,
+//     unix, ...) to reach the rest of the network.
+// =============================================================================
+
+import std;
+import webclient;
+import json;
+import encoding;
+
+export struct SoQuestion {
+    i64 question_id;
+    i64 score;
+    i64 answer_count;
+    bool is_answered;
+    string title;
+    string link;
+};
+
+export struct SoAnswer {
+    i64 answer_id;
+    i64 score;
+    bool is_accepted;
+    string body;        // plain text
+};
+
+export using<T> SoResult = Result<string, T>;
+
+const string SE_API = "https://api.stackexchange.com/2.3";
+
+i64 g_quota_remaining = -1;
+
+// Requests left in today's anonymous quota, or -1 before the first call.
+export function so_quota_remaining() -> i64 { return g_quota_remaining; }
+
+// Strip HTML tags and decode entities. Answer bodies come back as HTML; for
+// reading in a terminal the markup is pure noise. Code blocks keep their text
+// (only the <pre>/<code> tags go), which is what makes an answer's asm listing
+// still readable.
+export function strip_html(string h) -> string {
+    string out;
+    bool in_tag = false;
+    for 0..int(len(h)) : i {
+        char c = data(h)[i];
+        if (c == '<') { in_tag = true; }
+        else if (c == '>') { in_tag = false; }
+        else if (!in_tag) { out << c; }
+    }
+    return html_decode(out);
+}
+
+// GET + parse, mapping both transport and API-level failures onto SoResult.
+// The API reports its own errors INSIDE a 200 body (`error_message`), so a
+// status check alone would silently treat a throttle notice as data.
+function _get_json(string url) -> SoResult<JsonValue> {
+    HttpResult<HttpResponse> r = http_get(url);
+    if (r.tag == HttpResult<HttpResponse>::error) {
+        return SoResult<JsonValue>::error(`http: {r.error}`);
+    }
+    HttpResponse resp = r.ok;
+    if (resp.status != 200) {
+        return SoResult<JsonValue>::error(`http status {resp.status}`);
+    }
+    JsonResult<JsonValue> j = json_parse(resp.body);
+    if (j.tag == JsonResult<JsonValue>::error) {
+        return SoResult<JsonValue>::error(`json: {j.error}`);
+    }
+    JsonValue v = j.ok;
+    string err = as_string_or(v["error_message"], "");
+    if (!empty(err)) { return SoResult<JsonValue>::error(`api: {err}`); }
+    g_quota_remaining = as_int_or(v["quota_remaining"], -1);
+    return SoResult<JsonValue>::ok(v);
+}
+
+function _q_url(string path, string query, int pagesize, string site) -> string {
+    string url = `{SE_API}{path}?order=desc&sort=votes&pagesize={pagesize}&site={site}`;
+    if (!empty(query)) { url << "&q=" << url_encode(query); }
+    return url;
+}
+
+// Search questions, highest-voted first.
+export function so_search(string query, int pagesize, string site) -> SoResult<SoQuestion[]> {
+    SoQuestion[] out;
+    SoResult<JsonValue> jr = _get_json(_q_url("/search/advanced", query, pagesize, site));
+    if (jr.tag == SoResult<JsonValue>::error) {
+        return SoResult<SoQuestion[]>::error(jr.error);
+    }
+    JsonValue root = jr.ok;
+    JsonValue[]? arr = as_array(root["items"]);
+    if (arr.tag == Optional<JsonValue[]>::none) {
+        return SoResult<SoQuestion[]>::ok(out);
+    }
+    for arr.value : it {
+        SoQuestion q;
+        q.question_id = as_int_or(it["question_id"], 0);
+        q.score       = as_int_or(it["score"], 0);
+        q.answer_count= as_int_or(it["answer_count"], 0);
+        q.is_answered = as_bool_or(it["is_answered"], false);
+        q.title       = html_decode(as_string_or(it["title"], ""));
+        q.link        = as_string_or(it["link"], "");
+        push(out, q);
+    }
+    return SoResult<SoQuestion[]>::ok(out);
+}
+
+export function so_search(string query, int pagesize) -> SoResult<SoQuestion[]> {
+    return so_search(query, pagesize, "stackoverflow");
+}
+
+// Answers for a question, highest-voted first, bodies as plain text.
+export function so_answers(i64 question_id, int pagesize, string site) -> SoResult<SoAnswer[]> {
+    SoAnswer[] out;
+    string url = `{SE_API}/questions/{question_id}/answers?order=desc&sort=votes&pagesize={pagesize}&site={site}&filter=withbody`;
+    SoResult<JsonValue> jr = _get_json(url);
+    if (jr.tag == SoResult<JsonValue>::error) {
+        return SoResult<SoAnswer[]>::error(jr.error);
+    }
+    JsonValue root = jr.ok;
+    JsonValue[]? arr = as_array(root["items"]);
+    if (arr.tag == Optional<JsonValue[]>::none) {
+        return SoResult<SoAnswer[]>::ok(out);
+    }
+    for arr.value : it {
+        SoAnswer a;
+        a.answer_id   = as_int_or(it["answer_id"], 0);
+        a.score       = as_int_or(it["score"], 0);
+        a.is_accepted = as_bool_or(it["is_accepted"], false);
+        a.body        = strip_html(as_string_or(it["body"], ""));
+        push(out, a);
+    }
+    return SoResult<SoAnswer[]>::ok(out);
+}
+
+export function so_answers(i64 question_id, int pagesize) -> SoResult<SoAnswer[]> {
+    return so_answers(question_id, pagesize, "stackoverflow");
+}
+
+// The question's own body as plain text.
+export function so_question_body(int question_id, string site) -> SoResult<string> {
+    string url = `{SE_API}/questions/{question_id}?order=desc&sort=votes&site={site}&filter=withbody`;
+    SoResult<JsonValue> jr = _get_json(url);
+    if (jr.tag == SoResult<JsonValue>::error) {
+        return SoResult<string>::error(jr.error);
+    }
+    JsonValue root = jr.ok;
+    return SoResult<string>::ok(strip_html(as_string_or(root["items"][0]["body"], "")));
+}
+
+export function so_question_body(int question_id) -> SoResult<string> {
+    return so_question_body(question_id, "stackoverflow");
+}

@@ -1,0 +1,104 @@
+// Self-test: compiling from inside a running program (the `compiler` module --
+// what the LSP and the dump tools do).
+//
+// Five things that only show when a program compiles WHILE IT RUNS:
+//
+//   (1) A module holding a `quote` with fills must decode. The C++ writer
+//       carries a quote's fills; a reader that reads the body alone reads
+//       every field after a quote from the wrong offset (`string` quotes).
+//   (2) compile() must not unpublish the RUNNING program's dispatch table.
+//       compile() destroys a Runtime, and a ~Runtime that clears the table
+//       unconditionally leaves the program's next spawn_thread with none.
+//   (3) resolve_module() must work on any thread. The search paths are
+//       per-thread, not only set up on a thread that built a Runtime.
+//   (4) A held CompileSession keeps the store between compiles, and the same
+//       result comes back either way.
+//   (5) A module's own source compiled as that module (how the LSP loads an
+//       import) must check clean: its types and its functions must register
+//       under the same module, or `string`'s constructors split from `string`.
+import string;
+import fs;
+import testkit;
+import compiler;
+import thread;
+import ast;
+
+// (1) The fill is what a body-only reader skips; the SECOND function is what
+// decodes wrongly after it.
+function quote_module() -> string {
+    string src = "import macro;\n";
+    src += "export function scale(int n) -> Syntax { return quote { $n * 10 }; }\n";
+    src += "export function after_the_quote(int x) -> int { return x + 1; }\n";
+    return src;
+}
+
+function exported_function_named(CompileResult* cr, string want) -> bool {
+    for 0..int(cr.ast.top_level.len()) : i {
+        int idx = cr.ast.top_level[i];
+        if (idx < 0) { continue; }
+        Node n = cr.ast.nodes[idx];
+        if (n.body.tag == NodeBody::ExportDecl) {
+            int inner = n.body.ExportDecl.declaration;
+            if (inner < 0 || inner >= int(len(cr.ast.nodes))) { continue; }
+            n = cr.ast.nodes[inner];
+        }
+        if (n.body.tag == NodeBody::FunctionDecl
+            && compare(to_string(n.body.FunctionDecl.name), want) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    {
+        CompileResult cr = compile_module_with_lsp(quote_module(), "quote_mod");
+        fails += eq_z("a module with a quote compiles clean", len(cr.diagnostics), 0);
+        fails += ok("the quoting function decodes", exported_function_named(&cr, "scale"));
+        fails += ok("and so does the one after the quote", exported_function_named(&cr, "after_the_quote"));
+    }
+
+    {
+        CompileResult cr = compile("function main() -> int { return 0; }");
+        int ran = 0;
+        int* ran_p = &ran;   // a closure captures by value; the pointer is how the body reports back
+        Thread t = spawn_thread(closure() -> void { ran_p = 1; });
+        fails += ok("spawn_thread still works after compile()", t.tag == Thread::ok);
+        if (t.tag == Thread::ok) { join(t.ok); }
+        fails += eq_i("and the thread body ran", ran, 1);
+    }
+
+    {
+        bool found = false;
+        bool* found_p = &found;
+        Thread t = spawn_thread(closure() -> void { found_p = !(resolve_module("string") ==@ null); });
+        if (t.tag == Thread::ok) { join(t.ok); }
+        fails += ok("resolve_module works on a thread that never compiled", found);
+    }
+
+    {
+        char* path = resolve_module("string");
+        FsResult<string> src = read_text(path);
+        fails += ok("string's source is readable", src.tag == FsResult<string>::ok);
+        if (src.tag == FsResult<string>::ok) {
+            CompileResult cr = compile_module_with_lsp(src.ok, "string");
+            fails += eq_z("string's own source checks clean as module string", len(cr.diagnostics), 0);
+        }
+    }
+
+    {
+        string src = "import string;\nfunction main() -> int { string s = \"hi\"; return int(len(s)); }";
+        CompileResult cold = compile(src);
+        CompileSession session = CompileSession();
+        CompileResult warm1 = compile(src);
+        CompileResult warm2 = compile(src);
+        fails += eq_z("a one-off compile is clean", len(cold.diagnostics), 0);
+        fails += eq_z("so is one under a held session", len(warm1.diagnostics), 0);
+        fails += eq_z("and a second one reusing it", len(warm2.diagnostics), 0);
+        fails += eq_z("with the same AST each time", len(warm2.ast.nodes), len(cold.ast.nodes));
+    }
+
+    return fails;
+}

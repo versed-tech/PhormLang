@@ -1,0 +1,82 @@
+// Compare two `--flag dump-code=asm` listings function by function: the frame each one reserves
+// (its first `sub rsp, N`) and its instruction count. For an IRGen change that moves where values
+// are built (explicit_destinations.md step 7), a deterministic measure of what it bought.
+//
+//     phorm -O2 scripts/frame_diff.phorm BEFORE.txt AFTER.txt
+//
+// Prints each function whose frame or instruction count changed, then the totals over the
+// functions both listings contain.
+import std;
+import analyze;
+
+struct FnShape {
+    i64 frame;
+    i64 instrs;
+}
+
+// The frame a function reserves and its instruction count, from its section of the dump.
+function shape_of(string_view body) -> FnShape {
+    FnShape s;
+    bool framed = false;
+    for split(body, '\n') : line {
+        // An instruction is indented; a label (`entry.b0:`) and a blank line are not.
+        if (len(line) < 3 || line[0] != ' ' || line[1] != ' ') { continue; }
+        s.instrs += 1;
+        string_view ins = trim(line);
+        if (!framed && starts_with(ins, "sub rsp, ")) {
+            int n = 0;
+            if (parse_int(substr(ins, 9, len(ins) - 9), &n)) {
+                s.frame = n;
+                framed = true;
+            }
+        }
+    }
+    return s;
+}
+
+function shapes_of(string path, umap<string, FnShape>* out) -> bool {
+    FsResult<string> rt = read_text(path);
+    if (rt.tag == FsResult<string>::error) {
+        print(`cannot read {path}: {rt.error}`);
+        return false;
+    }
+    for split_sections(rt.ok) : sec {
+        set(out, string(sec.name), shape_of(sec.body));
+    }
+    return true;
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc != 3) {
+        print("usage: frame_diff BEFORE.txt AFTER.txt");
+        return 2;
+    }
+    umap<string, FnShape> before;
+    umap<string, FnShape> after;
+    if (!shapes_of(argv[1], &before) || !shapes_of(argv[2], &after)) { return 1; }
+
+    i64 frameBefore = 0;
+    i64 frameAfter = 0;
+    i64 instrsBefore = 0;
+    i64 instrsAfter = 0;
+    int common = 0;
+    int changed = 0;
+    for keys(before) : name {
+        FnShape a;
+        if (!try_get(after, name, &a)) { continue; }
+        FnShape b;
+        try_get(before, name, &b);
+        common += 1;
+        frameBefore += b.frame;
+        frameAfter += a.frame;
+        instrsBefore += b.instrs;
+        instrsAfter += a.instrs;
+        if (a.frame != b.frame || a.instrs != b.instrs) {
+            changed += 1;
+            print(`{name}: frame {b.frame} -> {a.frame}, instructions {b.instrs} -> {a.instrs}`);
+        }
+    }
+    print(`{common} functions in both, {changed} changed`);
+    print(`frames: {frameBefore} -> {frameAfter} bytes; instructions: {instrsBefore} -> {instrsAfter}`);
+    return 0;
+}

@@ -1,0 +1,188 @@
+// =============================================================================
+// phorm_min_server.phorm -- hand-rolled HTTP, the like-for-like opponent for the
+// Rust and Node rows in http_compare.phorm.
+//
+// WHY THIS EXISTS. server_demo.phorm is a FRAMEWORK: generic route matching,
+// CORS and compression middleware, query parsing into a map, per-request
+// HttpRequestView construction. rust_std_server / rust_tokio_server /
+// node_bench_mw.js are a three-branch match on the request target. Racing those
+// against server_demo charges Phorm for work the others never do, so the
+// comparison would measure framework-vs-hand-rolled and report it as a language
+// result.
+//
+// This file is that row: the same three-branch match, on raw sockets,
+// with no framework. Byte-identical responses to every other stack.
+//
+// Two modes, mirroring the Rust pair exactly:
+//   0 = actors  (async I/O + scheduler)      <-> rust_tokio_server
+//   1 = threads (blocking, one per connection) <-> rust_std_server
+//
+// Usage: phorm_min_server.phorm [port] [mode] [workers-unused]
+// PHORM_WORKERS sizes the actor pool in mode 0.
+// =============================================================================
+
+import std;
+import thread;
+import args;
+
+const string HOME = "<h1>Welcome to Phorm!</h1><p>A web server written in Phorm.</p>";
+const string USERS = "[\"alice\",\"bob\",\"charlie\"]";
+
+// Build the full response for a request target. Mirrors routes.rs: same bodies,
+// same headers, same order, including the CORS header the Node and Rust servers
+// set. Percent-decoding is omitted on every stack alike.
+function build_response(string_view target, bool keep) -> string {
+    size_t q = find(target, "?");
+    string_view path = target;
+    string_view query = "";
+    if (q != NPOS) {
+        path = subview(target, 0, q);
+        query = subview(target, q + 1, len(target) - q - 1);
+    }
+
+    string body;
+    string ctype;
+    if (path == string_view("/hello")) {
+        string_view name = "World";
+        size_t np = find(query, "name=");
+        if (np != NPOS) {
+            size_t vs = np + 5;
+            size_t amp = find(query, "&", vs);
+            if (amp == NPOS) { amp = len(query); }
+            if (amp > vs) { name = subview(query, vs, amp - vs); }
+        }
+        body = `Hello, {name}!`;
+        ctype = "text/plain";
+    } else if (path == string_view("/api/users")) {
+        body = USERS;
+        ctype = "application/json";
+    } else {
+        body = HOME;
+        ctype = "text/html";
+    }
+
+    string conn = keep ? string("keep-alive") : string("close");
+    return `HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\nConnection: {conn}\r\n\r\n{body}`;
+}
+
+// One connection, request loop. Shared by both modes so the only difference
+// between them is how the connection is carried, not how HTTP is handled.
+// Returns true if the peer asked the server to quit.
+function serve_conn(int clientSock, bool* shutdown) -> bool {
+    Socket sock = Socket::handle(clientSock);
+    u8<8192> buf;
+    u8* bp = begin(buf);
+    size_t total = 0;
+    bool quit = false;
+
+    while (!*shutdown) {
+        // Accumulate until the header block is complete. GET carries no body,
+        // so the terminator ends the request.
+        size_t hdr_end = NPOS;
+        while (true) {
+            if (total > 0) {
+                string_view have = string_view(bp, total);
+                hdr_end = find(have, "\r\n\r\n");
+                if (hdr_end != NPOS) { break; }
+            }
+            if (total >= 8192) { break; }
+            SocketRW rd = io_read(sock, bp +@ total, 8192 - total);
+            if (rd.tag != SocketRW::bytes || rd.bytes <= 0) { break; }
+            total += rd.bytes;
+        }
+        if (hdr_end == NPOS) { break; }
+
+        string_view head = string_view(bp, hdr_end);
+        // Request target is the second space-separated field of the request line.
+        size_t sp1 = find(head, " ");
+        if (sp1 == NPOS) { break; }
+        size_t sp2 = find(head, " ", sp1 + 1);
+        if (sp2 == NPOS) { break; }
+        string_view target = subview(head, sp1 + 1, sp2 - sp1 - 1);
+
+        // HTTP/1.1 defaults to keep-alive; header names are case-insensitive.
+        string head_lc = to_lower(head);
+        bool keep = find(head_lc, "connection: close") == NPOS;
+
+        if (target == string_view("/quit")) {
+            string bye = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nquitting";
+            io_write_all(sock, data(bye), len(bye));
+            quit = true;
+            break;
+        }
+
+        string resp = build_response(target, keep);
+        io_write_all(sock, data(resp), len(resp));
+
+        // Drop the consumed request, keeping any pipelined remainder.
+        size_t consumed = hdr_end + 4;
+        size_t left = total - consumed;
+        if (left > 0) { memmove(bp, bp +@ consumed, left); }
+        total = left;
+
+        if (!keep) { break; }
+    }
+
+    close_socket(sock);
+    return quit;
+}
+
+// --- mode 0: actors ---
+
+actor _conn(int clientSock, bool* shutdown) {
+    if (serve_conn(clientSock, shutdown)) { *shutdown = true; }
+}
+
+actor _acceptor(int listenSock, bool* shutdown) {
+    while (!*shutdown) {
+        Socket client = accept(Socket::handle(listenSock));
+        if (*shutdown) { break; }
+        if (client.tag == Socket::handle) {
+            spawn<64>(_conn, client.handle, shutdown);
+        }
+    }
+}
+
+function run_actor_server(int port, bool* shutdown) -> void {
+    Socket ls = listen(port);
+    if (ls.tag == Socket::error) { print(`listen failed: {ls.error}`); return; }
+    print(`listening on {port} (actors)`);
+    actor<_acceptor>* acc = spawn(_acceptor, ls.handle, shutdown);
+    wait_for_actor(acc, 30000);
+    close_socket(ls);
+}
+
+// --- mode 1: one OS thread per connection, blocking ---
+
+function run_thread_server(int port, bool* shutdown) -> void {
+    Socket ls = listen(port);
+    if (ls.tag == Socket::error) { print(`listen failed: {ls.error}`); return; }
+    print(`listening on {port} (threads)`);
+
+    Thread[] conns;
+    while (!*shutdown) {
+        Socket client = accept(ls);
+        if (*shutdown) { break; }
+        if (client.tag == Socket::handle) {
+            int cs = client.handle;
+            Thread t = spawn_thread(closure() -> void {
+                if (serve_conn(cs, shutdown)) { *shutdown = true; }
+            });
+            if (t.tag == Thread::ok) { push(conns, t); }
+        }
+    }
+    for conns : t { join(t.ok); }
+    close_socket(ls);
+}
+
+function main(int argc, char** argv) -> int {
+    int port = arg_int_or(argc, argv, 1, 9106);
+    int mode = arg_int_or(argc, argv, 2, 0);
+
+    bool shutdown = false;
+    bool* shutdown_ptr = &shutdown;
+
+    if (mode == 1) { run_thread_server(port, shutdown_ptr); }
+    else { run_actor_server(port, shutdown_ptr); }
+    return 0;
+}

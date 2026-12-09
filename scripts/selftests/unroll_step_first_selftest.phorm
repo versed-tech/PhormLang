@@ -1,0 +1,37 @@
+// Self-test: a loop whose IV step is computed FIRST and the body then uses it
+// (`j = i + 1 ; a[i] = j ; i = j`). Every partial-unroll path ends the cloned work at the
+// step and rewrites the step to `+ U` in place, so work after it would never be cloned and
+// would read `i + U` (unrolled 8x, ONE store of `i + 8`). The unroller declines that shape.
+import array;
+import testkit;
+
+#noinline function fill_next(int n) -> int {
+    int[] a;
+    for 0..n : z { push(a, 0); }
+    int i = 0;
+    while (i < n) {
+        int j = i + 1;
+        a[i] = j;
+        i = j;
+    }
+    int s = 0;
+    for 0..n : k { s += a[k] * (k + 1); }
+    return s;
+}
+
+// The rolled reference: the same values, with an exit that keeps the loop rolled.
+function fill_next_rolled(int n) -> int {
+    int s = 0;
+    for 0..n : k {
+        s += (k + 1) * (k + 1);
+        if (s == 2147483647) { break; }
+    }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("step-first loop, 3 trips", fill_next(3), fill_next_rolled(3));
+    fails += eq_i("step-first loop, 37 trips", fill_next(37), fill_next_rolled(37));
+    return fails;
+}

@@ -1,0 +1,14 @@
+// entry_point_selftest.phorm -- `main` is an ordinary function: a call to it reaches its own
+// body. A declaration mangled `main@void` with its body registered as `main` would resolve a
+// call to a callable with no body ("function body not linked for 'main@void'" in the
+// interpreter, a jump to null under the JIT).
+import testkit;
+
+int g_depth = 0;
+
+function main() -> int {
+    g_depth += 1;
+    if (g_depth < 3) { return main(); }
+    expect_checks(1);
+    return eq_i("main called itself twice", g_depth, 3);
+}

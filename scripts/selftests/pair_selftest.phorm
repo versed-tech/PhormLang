@@ -1,0 +1,19 @@
+// Self-test: Pair<K,V> — makePair construction and first/second field access,
+// including a heterogeneous string-keyed pair.
+import pair;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    Pair<int, int> p = makePair(3, 4);
+    fails += eq_i("p.first", p.first, 3);
+    fails += eq_i("p.second", p.second, 4);
+
+    Pair<string, int> q = makePair(string("age"), 30);
+    fails += eq_s("q.first", q.first, "age");
+    fails += eq_i("q.second", q.second, 30);
+
+    return fails;
+}

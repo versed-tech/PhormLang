@@ -1,0 +1,104 @@
+// walkoset.phorm -- the oset half of the walk 2x2, isolated for codegen_compare.
+//
+// THE QUESTION HERE IS ABOUT GCC, not about us. Measured on the corpus:
+// gcc runs its oset `while` form at 47,563 us and its oset `for` form at 74,408, a
+// 56% spread, while its two omap forms sit within 1% of each other. Our four are flat
+// (68,276..70,319). So gcc gains something on THIS ONE SHAPE and we want to know what.
+//
+// Kept in lockstep with walkoset.cpp: same constants, same four functions in the same
+// order, same statements inside them. The two axes are the SENTINEL (hoisted into a
+// local, or evaluated in the condition) and the LOOP FORM (while with the step in the
+// body, or a C-style for with the step in the latch).
+//
+// NOT a benchmark module: bench/cpp_std_compile.phorm's module list is an explicit
+// sequence of `Mod(...)` pushes, so a file added here joins no corpus.
+import std;
+import oset;
+
+const size_t TREE_LEN = 4096;
+// Coprime with TREE_LEN, so the build order is scrambled and splits go both ways.
+const size_t BUILD_STRIDE = 1237;
+
+function build(oset<int>* s) -> void {
+    for 0..TREE_LEN : i { add(s, int((i * BUILD_STRIDE) % TREE_LEN)); }
+}
+
+// while + sentinel hoisted. THE FAST ONE FOR GCC (47,563 us).
+function walk_while(oset<int>* s) -> size_t {
+    size_t walked = 0;
+    OSetIter<int> itr = begin(s);
+    OSetIter<int> stop = end(s);
+    while (itr != stop) {
+        walked += elem(itr);
+        advance(&itr);
+    }
+    return walked;
+}
+
+// while + sentinel in the condition.
+function walk_while_cond(oset<int>* s) -> size_t {
+    size_t walked = 0;
+    OSetIter<int> itr = begin(s);
+    while (itr != end(s)) {
+        walked += elem(itr);
+        advance(&itr);
+    }
+    return walked;
+}
+
+// C-style for + sentinel hoisted. THE SLOW ONE FOR GCC (74,408 us).
+function walk_for(oset<int>* s) -> size_t {
+    size_t walked = 0;
+    OSetIter<int> stop = end(s);
+    for (OSetIter<int> itr = begin(s); itr != stop; advance(&itr)) {
+        walked += elem(itr);
+    }
+    return walked;
+}
+
+// C-style for + sentinel in the condition.
+function walk_for_cond(oset<int>* s) -> size_t {
+    size_t walked = 0;
+    for (OSetIter<int> itr = begin(s); itr != end(s); advance(&itr)) {
+        walked += elem(itr);
+    }
+    return walked;
+}
+
+// argv[1] = iters, argv[2] = order (0 = while first, 1 = for first). The ORDER knob
+// is the point: the corpus runs these rows in a fixed sequence inside one process, so
+// a difference between two identically-compiled loops could be ordering rather than
+// code. Running both orders separates them.
+function main(int argc, char** argv) -> int {
+    size_t iters = 200;
+    int order = 0;
+    if (argc > 1) { int v = 0; if (parse_int(argv[1], &v) && v > 0) { iters = v; } }
+    if (argc > 2) { int o = 0; if (parse_int(argv[2], &o)) { order = o; } }
+
+    oset<int> s;
+    build(&s);
+
+    size_t a = 0;
+    size_t c = 0;
+    double usWhile = 0.0;
+    double usFor = 0.0;
+
+    if (order == 0) {
+        auto t0 = timer_start();
+        for 0..iters : i { a += walk_while(&s); }
+        usWhile = timer_elapsed_us(t0);
+        auto t1 = timer_start();
+        for 0..iters : i { c += walk_for(&s); }
+        usFor = timer_elapsed_us(t1);
+    } else {
+        auto t1 = timer_start();
+        for 0..iters : i { c += walk_for(&s); }
+        usFor = timer_elapsed_us(t1);
+        auto t0 = timer_start();
+        for 0..iters : i { a += walk_while(&s); }
+        usWhile = timer_elapsed_us(t0);
+    }
+
+    print(`order={order} while {usWhile} us   for {usFor} us   (sums {a} {c})`);
+    return a == c ? 0 : 1;
+}

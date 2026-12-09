@@ -1,0 +1,26 @@
+# Adversarial / degenerate : empty inputs, pure anchors, nullable-in-concat,
+# catastrophic-backtrack shapes, sub-capture over quantified groups. PCRE2 oracle.
+E	^$	NULL	?
+E	a*	NULL	?
+E	^a*$	aaa	?
+E	^	abc	?
+E	$	abc	?
+E	(a*)*b	aaab	?	capdiff
+E	(a?)+	aaa	?	capdiff
+E	((a*)*)*	aaa	?	capdiff
+E	(a*b*)*	abab	?	capdiff
+E	()	abc	?
+E	(cat|car|ca)	card	?
+E	(ca|car|cat)	card	?
+E	((a|b)|c)+	abc	?
+E	[\d.]+	3.14	?
+E	[a-fA-F0-9]+	beef	?
+E	[-a]+	-a-	?
+E	[a-]+	a-a	?
+E	(a+)+b	aaab	?
+E	(a+)+	aaaa	?
+E	a+b+c+	aabbcc	?
+E	(ab)+	abab	?
+E	x?y?z?	xyz	?
+E	.*	abc	?
+E	a|	b	?

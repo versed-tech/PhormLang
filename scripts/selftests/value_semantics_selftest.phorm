@@ -1,0 +1,157 @@
+// Self-test: value semantics of aggregates across every IRGen path that lowers the same
+// operation separately. Each group guards a path that re-derives a decision its
+// canonical helper makes:
+//
+//   - a LARGE POD (16 bytes, no cleanup) passed by value to a user binary / unary
+//     operator, a constructor, operator[] or operator(): the callee's write to its
+//     copy must not reach the caller (genParamArgument decides pass-by-pointer for
+//     all of them, on passByPointer, not needsCleanup);
+//   - a `char*` LVALUE into a `const string` parameter is converted, not borrowed
+//     (findConstructor must match a const target);
+//   - `return *p` of an owning struct is a borrow, not a MOVE out of the pointee
+//     (finishReturnTransfer);
+//   - stores into each lvalue kind, returns from each source and every T&& flow.
+import array;
+import string;
+import testkit;
+
+struct Big { int a; int b; int c; int d; };
+struct Holder { int k; };
+struct Fn { int base; };
+
+#noinline operator + (Big x, Big y) -> int { x.a = 999; y.a = 888; return x.b + y.c; }
+#noinline operator - (Big x) -> int { x.a = 777; return x.b; }
+function Holder(Big v) -> Holder { v.a = 555; Holder h; h.k = v.b; return h; }
+#noinline operator [] (Holder* h, Big i) -> int { i.a = 444; return h.k + i.c; }
+#noinline operator () (Fn f, Big v) -> int { v.a = 333; return f.base + v.d; }
+#noinline function plain_call(Big v) -> int { v.a = 222; return v.b; }
+
+struct Rec { string name; int n; };
+struct Box { Rec r; int pad; };
+struct H { char* p; };
+
+Rec g_rec;
+
+function make_rec(int n) -> Rec {
+    Rec r;
+    r.name = `record-{n}-with-a-long-heap-backed-name`;   // 37 bytes: heap, not SSO
+    r.n = n;
+    return r;
+}
+
+// `#noinline` so the out-of-line path is what runs.
+#noinline function takes_const(const string s) -> int { return int(len(s)); }
+#noinline function takes_plain(string s) -> int { return int(len(s)); }
+
+#noinline function deref_ptr(Rec* p) -> Rec { return *p; }
+#noinline function deref_at(Rec[]* a) -> Rec { return *at(a, 0); }
+function i_deref_ptr(Rec* p) -> Rec { return *p; }
+#inline function bail_with(Rec* p) -> void { #return *p; }
+function via_caller_return(Rec* p) -> Rec { bail_with(p); return make_rec(0); }
+
+#noinline function ret_param(Rec r) -> Rec { return r; }
+#noinline function ret_field(Box* b) -> Rec { return b.r; }
+#noinline function ret_global() -> Rec { return g_rec; }
+#noinline function ret_cond(Rec* a, Rec* b, bool first) -> Rec { return first ? *a : *b; }
+
+#noinline function name_len(Rec&& r) -> int { return int(len(r.name)); }
+#noinline function by_value(Rec r) -> int { return int(len(r.name)) + r.n; }
+#noinline function forward(Rec&& r) -> int { return name_len(move(r)); }
+#noinline function copy_out(Rec&& r) -> int { return by_value(r); }
+#noinline function sink(Rec&& r) -> int { Rec kept = move(r); return kept.n; }
+#noinline operator << (Rec* dst, Rec&& src) -> int { *dst = move(src); return dst.n; }
+
+function recLen(Rec* r) -> int { return r.n + int(len(r.name)); }
+
+function main() -> int {
+    expect_checks(33);
+    int fails = 0;
+
+    // --- a large POD by value, through every argument path ---
+    Big p = Big{1, 2, 3, 4};
+    Big q = Big{1, 20, 30, 40};
+    fails += eq_i("plain call returns", plain_call(p), 2);
+    fails += eq_i("plain call keeps caller's copy", p.a, 1);
+    fails += eq_i("binary operator returns", p + q, 32);
+    fails += eq_i("binary operator keeps both copies", p.a + q.a, 2);
+    fails += eq_i("unary operator returns", -p, 2);
+    fails += eq_i("unary operator keeps caller's copy", p.a, 1);
+    Holder h = p;
+    fails += eq_i("constructor (var-decl) keeps caller's copy", p.a, 1);
+    fails += eq_i("constructor (expression) keeps caller's copy", Holder(p).k + p.a, 3);
+    fails += eq_i("operator[] returns", h[p], 5);
+    fails += eq_i("operator[] keeps caller's copy", p.a, 1);
+    Fn f = Fn{100};
+    fails += eq_i("operator() returns", f(p), 104);
+    fails += eq_i("operator() keeps caller's copy", p.a, 1);
+
+    // --- a char* lvalue converted into a const string parameter ---
+    char* cp = "hello world";
+    H hp;
+    hp.p =@ "a string held in a field";
+    fails += eq_i("plain string param, identifier", takes_plain(cp), 11);
+    fails += eq_i("const string param, identifier", takes_const(cp), 11);
+    fails += eq_i("const string param, field", takes_const(hp.p), 24);
+    fails += eq_i("const string param, literal", takes_const("literal!"), 8);
+
+    // --- return *p copies; the pointee survives ---
+    Rec x = make_rec(1);
+    Rec y = make_rec(2);
+    Rec z = make_rec(4);
+    Rec[] arr;
+    push(arr, make_rec(3));
+    Rec ra = deref_ptr(&x);
+    Rec rb = i_deref_ptr(&y);
+    Rec rc = deref_at(&arr);
+    Rec rd = via_caller_return(&z);
+    fails += eq_i("return *p (out of line) keeps the pointee", recLen(&x), 1 + 37);
+    fails += eq_i("return *p (inlined) keeps the pointee", recLen(&y), 2 + 37);
+    fails += eq_i("return *at() keeps the element", recLen(at(arr, 0)), 3 + 37);
+    fails += eq_i("#return *p keeps the pointee", recLen(&z), 4 + 37);
+    fails += eq_i("return *p results", recLen(&ra) + recLen(&rb) + recLen(&rc) + recLen(&rd),
+                  (1 + 37) + (2 + 37) + (3 + 37) + (4 + 37));
+
+    // --- returns from each source leave the source intact ---
+    Rec src = make_rec(5);
+    Box box;
+    box.r = make_rec(6);
+    g_rec = make_rec(7);
+    Rec other = make_rec(8);
+    Rec r1 = ret_param(src);              r1.n = 100;
+    Rec r2 = ret_field(&box);             r2.n = 100;
+    Rec r3 = ret_global();                r3.n = 100;
+    Rec r4 = ret_cond(&src, &other, false); r4.n = 100;
+    fails += eq_i("return of a by-value param keeps the argument", recLen(&src), 5 + 37);
+    fails += eq_i("return of a field keeps the field", recLen(&box.r), 6 + 37);
+    fails += eq_i("return of a global keeps the global", recLen(&g_rec), 7 + 37);
+    fails += eq_i("return of a conditional keeps its arm", recLen(&other), 8 + 37);
+
+    // --- stores into each lvalue kind: copies are independent ---
+    Rec s = make_rec(9);
+    Rec local;
+    local = s;
+    Box sbox;
+    sbox.r = s;
+    Rec target;
+    Rec* tp = &target;
+    *tp = s;
+    s.name = "changed";
+    fails += eq_i("store copy to local", recLen(&local), 9 + 37);
+    fails += eq_i("store copy to field", recLen(&sbox.r), 9 + 37);
+    fails += eq_i("store copy through pointer", recLen(&target), 9 + 37);
+
+    // --- every T&& flow ---
+    Rec m1 = make_rec(10);
+    fails += eq_i("field through T&&", name_len(move(m1)), 38);
+    Rec m2 = make_rec(11);
+    fails += eq_i("T&& forwarded onward", forward(move(m2)), 38);
+    Rec m3 = make_rec(12);
+    fails += eq_i("copy out of T&&", copy_out(move(m3)), 38 + 12);
+    Rec m4 = make_rec(13);
+    fails += eq_i("move-construct from T&&", sink(move(m4)), 13);
+    Rec m5 = make_rec(14);
+    Rec m6;
+    fails += eq_i("T&& operator", m6 << move(m5), 14);
+
+    return fails;
+}

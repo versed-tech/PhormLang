@@ -1,0 +1,230 @@
+// SSE framing, both directions.
+//
+// Pure: the parser is a function over a buffer and the writer produces a
+// string, so this runs in the gate with no socket. The networked half is
+// `http_stream_selftest.phorm`.
+//
+// The writer and the parser check EACH OTHER wherever they can, for the same
+// reason the chunked codec does: a byte string written here would only prove
+// the author and the code share a reading of the spec.
+import sse;
+import string;
+import array;
+import testkit;
+
+// Feed a whole stream `step` bytes at a time and collect the dispatched events
+// as "name|data" so one comparison covers both fields.
+function drain(string wire, size_t step, string[]* out) -> void {
+    SseParser p = SseParser();
+    size_t at = 0;
+    while (at < len(wire)) {
+        size_t n = len(wire) - at < step ? len(wire) - at : step;
+        sse_feed(&p, substr(wire, at, n));
+        at += n;
+        while (true) {
+            SseOutcome o = sse_next(&p);
+            if (o.tag != SseOutcome::event) { break; }
+            push(out, `{o.event.event}|{o.event.data}`);
+        }
+    }
+}
+
+// Indexing an empty Array<string> is an access violation, not a diagnostic, so
+// every assertion below goes through this: a missing event should read as a
+// failed comparison, not as a crashed test run.
+function at(string[]* xs, size_t i) -> string {
+    if (i >= len(xs)) { return "<none>"; }
+    return xs[i];
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- the basic shape ---
+    {
+        string[] got;
+        drain("data: hello\n\n", 1024, &got);
+        fails += eq_z("one event", len(got), 1);
+        fails += eq_s("defaults to the message type", at(&got, 0),"message|hello");
+    }
+
+    // --- a named event ---
+    {
+        string[] got;
+        drain("event: tick\ndata: 1\n\n", 1024, &got);
+        fails += eq_s("a named event", at(&got, 0),"tick|1");
+    }
+
+    // --- multiple data lines join with LF, and the join is BETWEEN them ---
+    {
+        string[] got;
+        drain("data: a\ndata: b\n\n", 1024, &got);
+        fails += eq_s("data lines join with LF", at(&got, 0),"message|a\nb");
+    }
+
+    // --- three terminators are all legal ---
+    //
+    // A reader that handles only CRLF works against every server until it meets
+    // one that does not, so all three are checked rather than assumed.
+    {
+        string[] crlf;  drain("data: x\r\n\r\n", 1024, &crlf);
+        string[] lf;    drain("data: x\n\n", 1024, &lf);
+        // The trailing terminator here is CRLF, so the FIRST one is a bare CR
+        // and that is what this checks. A stream cannot end on a bare CR and be
+        // parsed -- see the ambiguity case below.
+        string[] cr;    drain("data: x\r\r\n", 1024, &cr);
+        fails += eq_s("CRLF terminates", at(&crlf, 0), "message|x");
+        fails += eq_s("LF terminates", at(&lf, 0), "message|x");
+        fails += eq_s("bare CR terminates", at(&cr, 0), "message|x");
+    }
+
+    // A TRAILING BARE CR IS AMBIGUOUS AND MUST WAIT. The LF of a CRLF may
+    // simply not have arrived, and treating the CR as a terminator now would
+    // split one line in two the moment a feed is chopped exactly there -- a
+    // corruption that appears only under a particular packet boundary.
+    {
+        SseParser p = SseParser();
+        sse_feed(&p, "data: x\r\r");
+        SseOutcome o = sse_next(&p);
+        fails += ok("a trailing bare CR does not dispatch yet",
+                    o.tag == SseOutcome::need);
+        sse_feed(&p, "\n");
+        SseOutcome o2 = sse_next(&p);
+        bool got2 = o2.tag == SseOutcome::event;
+        fails += ok("and dispatches once the next byte decides it", got2);
+        // Guarded: reading the payload of the wrong variant is a hard runtime
+        // error, which would abort the run and hide every check after this one.
+        fails += eq_s("with the payload intact",
+                      got2 ? o2.event.data : string("<not an event>"), "x");
+    }
+
+    // --- EVERY split point gives the same events ---
+    //
+    // The boundary cases are the ones nobody picks by hand: mid-field, between
+    // the CR and the LF of one terminator, and inside the blank line that
+    // dispatches. A bare CR at the end of a feed is genuinely ambiguous -- the
+    // LF may not have arrived -- and getting it wrong splits one event into two.
+    {
+        string wire = "event: a\r\ndata: one\r\n\r\ndata: two\r\ndata: three\r\n\r\n";
+        bool allSame = true;
+        for 1..(len(wire) + 1) : step {
+            string[] got;
+            drain(wire, step, &got);
+            if (len(got) != 2) { allSame = false; break; }
+            if (at(&got, 0) != string("a|one")) { allSame = false; break; }
+            if (at(&got, 1) != string("message|two\nthree")) { allSame = false; break; }
+        }
+        fails += ok("every split point yields the same events", allSame);
+    }
+
+    // --- comments do not dispatch ---
+    //
+    // A keep-alive comment exists to put bytes on an idle connection. Waking the
+    // caller with an empty event for each one would defeat the purpose.
+    {
+        string[] got;
+        drain(": keep-alive\n\ndata: real\n\n", 1024, &got);
+        fails += eq_z("a comment dispatches nothing", len(got), 1);
+        fails += eq_s("and the real event survives it", at(&got, 0),"message|real");
+    }
+
+    // --- an event with no data is not dispatched ---
+    {
+        string[] got;
+        drain("event: empty\n\ndata: x\n\n", 1024, &got);
+        fails += eq_z("a data-less event does not dispatch", len(got), 1);
+        fails += eq_s("and does not leak its name onto the next", at(&got, 0),"message|x");
+    }
+
+    // --- one optional space after the colon, and only one ---
+    {
+        string[] a; drain("data:x\n\n", 1024, &a);
+        string[] b; drain("data:  x\n\n", 1024, &b);
+        fails += eq_s("no space is fine", at(&a, 0), "message|x");
+        fails += eq_s("exactly one space is stripped", at(&b, 0), "message| x");
+    }
+
+    // --- id and retry are stream state, carried across events ---
+    {
+        SseParser p = SseParser();
+        sse_feed(&p, "id: 7\nretry: 4000\ndata: a\n\ndata: b\n\n");
+        SseOutcome o1 = sse_next(&p);
+        SseOutcome o2 = sse_next(&p);
+        bool e1 = o1.tag == SseOutcome::event;
+        bool e2 = o2.tag == SseOutcome::event;
+        fails += ok("first event dispatches", e1);
+        fails += eq_s("with the id", e1 ? o1.event.id : string("?"), "7");
+        fails += eq_i("and the retry", e1 ? o1.event.retry : 0, 4000);
+        fails += ok("second event dispatches", e2);
+        fails += eq_s("inheriting the id", e2 ? o2.event.id : string("?"), "7");
+        fails += eq_i("and the retry", e2 ? o2.event.retry : 0, 4000);
+    }
+
+    // A non-numeric retry is ignored rather than taken as zero.
+    {
+        SseParser p = SseParser();
+        sse_feed(&p, "retry: soon\ndata: a\n\n");
+        SseOutcome o = sse_next(&p);
+        fails += eq_i("a non-numeric retry is ignored",
+                      o.tag == SseOutcome::event ? o.event.retry : 0, -1);
+    }
+
+    // An unknown field is ignored -- the spec's forward-compatibility hook.
+    {
+        string[] got;
+        drain("weird: 1\ndata: a\n\n", 1024, &got);
+        fails += eq_s("an unknown field is ignored", at(&got, 0),"message|a");
+    }
+
+    // --- incomplete input is `need`, never a half event ---
+    {
+        SseParser p = SseParser();
+        sse_feed(&p, "data: partial\n");    // no blank line yet
+        SseOutcome o = sse_next(&p);
+        fails += ok("an unterminated event needs more", o.tag == SseOutcome::need);
+        sse_feed(&p, "\n");
+        SseOutcome o2 = sse_next(&p);
+        bool ev = o2.tag == SseOutcome::event;
+        fails += ok("and completes once the blank line lands", ev);
+        fails += eq_s("with the whole payload",
+                      ev ? o2.event.data : string("?"), "partial");
+    }
+
+    // --- writer against parser ---
+    {
+        string wire = sse_event("tick", "42");
+        string[] got;
+        drain(wire, 1024, &got);
+        fails += eq_s("a written event parses back", at(&got, 0),"tick|42");
+    }
+    {
+        // A MULTI-LINE PAYLOAD must survive. Writing it raw would embed a bare
+        // newline, and the next blank line would dispatch early -- the classic
+        // way to inject a spurious event boundary.
+        string wire = sse_event("multi\nline\npayload");
+        string[] got;
+        drain(wire, 1024, &got);
+        fails += eq_z("a multi-line payload is one event", len(got), 1);
+        fails += eq_s("and round-trips intact", at(&got, 0),
+                      "message|multi\nline\npayload");
+    }
+    {
+        string wire = sse_comment("ping");
+        wire << sse_event("after");
+        string[] got;
+        drain(wire, 1024, &got);
+        fails += eq_z("a written comment dispatches nothing", len(got), 1);
+        fails += eq_s("and the next event survives", at(&got, 0),"message|after");
+    }
+    {
+        string wire = sse_retry(2500);
+        wire << sse_event("x");
+        SseParser p = SseParser();
+        sse_feed(&p, wire);
+        SseOutcome o = sse_next(&p);
+        fails += eq_i("a written retry parses back",
+                      o.tag == SseOutcome::event ? o.event.retry : 0, 2500);
+    }
+
+    return fails;
+}

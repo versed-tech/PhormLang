@@ -1,0 +1,400 @@
+// Self-test: #inline directive -- function/operator inlining, #return
+// (caller return), #return_type (caller return-type resolution), and the
+// try_unwrap-style postfix ! operator (plain + generic).
+//
+// The compile-artifact case "no CALL instruction for inline function" (it
+// inspects IR) is in conphorm's [inline] suite in test_comptime.cpp. Prints are
+// observed here as pointer/flag side-effects.
+
+import string;
+import array;
+import testkit;
+import inline_mangle_a;
+import inline_mangle_b;
+
+// --- basic inlining ---
+#inline function in_double(int x) -> int { return x * 2; }
+#inline function in_clamp(int x, int lo, int hi) -> int {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+#inline function in_set_flag(int* flag) -> void { *flag = 7; }
+#inline function in_increment(int* p) -> void { *p = *p + 1; }
+#inline function in_add_ten(int x) -> int { return x + 10; }
+#inline function in_use_twice(int x) -> int { return x + x; }
+#inline function in_add(int a, int b) -> int { return a + b; }
+#inline function in_mul(int a, int b) -> int { return a * b; }
+#inline function in_square(int x) -> int { return x * x; }
+
+// --- inline operators ---
+struct Vec2 { int x; int y; };
+#inline operator + (Vec2 a, Vec2 b) -> Vec2 { return Vec2{ a.x + b.x, a.y + b.y }; }
+struct Money { int cents; };
+#inline operator == (Money a, Money b) -> bool { return a.cents == b.cents; }
+
+// --- #return (exit the caller) ---
+#inline function in_guard99(int x) -> void { if (x < 0) { #return 99; } }
+#inline function in_bail_void(int x) -> void { if (x < 0) { #return; } }
+#inline function in_req_pos(int x) -> void { if (x <= 0) { #return -1; } }
+
+function h_guard(int x) -> int { in_guard99(x); return 42; }
+function h_bail(int x, int* reached) -> void { in_bail_void(x); *reached = 1; }
+function h_reqpos(int a, int b) -> int { in_req_pos(a); in_req_pos(b); return a + b; }
+
+// --- #return_type (resolve #return against the caller's return type) ---
+enum IRes : u8 { ok(int), error(int) };
+#inline function in_unwrap(IRes r) -> int {
+    if (r.tag == IRes::error) { #return #return_type::error(r.error); }
+    return r.ok;
+}
+function rt_compute_err() -> IRes { IRes r = IRes::error(42); int val = in_unwrap(r); return IRes::ok(val); }
+function rt_compute_ok() -> IRes { IRes r = IRes::ok(99);  int val = in_unwrap(r); return IRes::ok(val + 1); }
+function rt_s1() -> IRes { return IRes::ok(10); }
+function rt_s2() -> IRes { return IRes::ok(20); }
+function rt_s3_err() -> IRes { return IRes::error(77); }
+function rt_s3_ok() -> IRes { return IRes::ok(12); }
+function rt_pipe_err() -> IRes {
+    int a = in_unwrap(rt_s1()); int b = in_unwrap(rt_s2()); int c = in_unwrap(rt_s3_err());
+    return IRes::ok(a + b + c);
+}
+function rt_pipe_ok() -> IRes {
+    int a = in_unwrap(rt_s1()); int b = in_unwrap(rt_s2()); int c = in_unwrap(rt_s3_ok());
+    return IRes::ok(a + b + c);
+}
+
+// --- postfix ! : try_unwrap function form (SRes: ok(int)/error(string)) ---
+enum SRes : u8 { ok(int), error(string) };
+#inline function in_try_unwrap(SRes r) -> int {
+    if (r.tag == SRes::error) { #return #return_type::error(r.error); }
+    return r.ok;
+}
+function su_parse(string s) -> SRes { if (s == "42") { return SRes::ok(42); } return SRes::error("parse failed"); }
+function su_compute() -> SRes { int val = in_try_unwrap(su_parse("42")); return SRes::ok(val * 2); }
+function su_compute_fail() -> SRes { int val = in_try_unwrap(su_parse("bad")); return SRes::ok(val * 2); }
+
+// --- postfix ! : operator form (ERes: error(int)/ok(int)) ---
+//
+// The declaration says `postfix`: `!` is valid on both sides, and an unstated
+// one is read as prefix, which would let `!someResult` resolve to propagation.
+enum ERes : u8 { error(int), ok(int) };
+#inline operator postfix ! (ERes r) -> int {
+    if (r.tag == ERes::error) { #return #return_type::error(r.error); }
+    return r.ok;
+}
+function eb_compute_ok() -> ERes { ERes r = ERes::ok(21);    int val = r!; return ERes::ok(val * 2); }
+function eb_compute_err() -> ERes { ERes r = ERes::error(99); int val = r!; return ERes::ok(val * 2); }
+function eb_s1() -> ERes { return ERes::ok(10); }
+function eb_s2_ok() -> ERes { return ERes::ok(20); }
+function eb_s2_err() -> ERes { return ERes::error(77); }
+function eb_s3() -> ERes { return ERes::ok(12); }
+function eb_pipe_ok() -> ERes { int a = eb_s1()!; int b = eb_s2_ok()!;  int c = eb_s3()!; return ERes::ok(a + b + c); }
+function eb_pipe_err() -> ERes { int a = eb_s1()!; int b = eb_s2_err()!; int c = eb_s3()!; return ERes::ok(a + b + c); }
+
+// --- generic postfix ! operator (GRes<T>: error(int)/ok(T)) ---
+enum<T> GRes : u8 { error(int), ok(T) };
+#inline operator<T> postfix ! (GRes<T> r) -> T {
+    if (r.tag == GRes<T>::error) { #return #return_type::error(r.error); }
+    return r.ok;
+}
+function gi_ok() -> GRes<int> { return GRes<int>::ok(21); }
+function gi_err() -> GRes<int> { return GRes<int>::error(77); }
+function gb_ok() -> GRes<bool> { return GRes<bool>::ok(true); }
+function g_compute_ok() -> GRes<int> { int val = gi_ok()!; return GRes<int>::ok(val * 2); }
+function g_compute_err() -> GRes<int> { int val = gi_err()!; return GRes<int>::ok(val * 2); }
+function g_compute_multi() -> GRes<int> {
+    bool flag = gb_ok()!; int val = gi_ok()!;
+    if (flag) { return GRes<int>::ok(val + 21); }
+    return GRes<int>::ok(val);
+}
+function gp_s3_err() -> GRes<int> { return GRes<int>::error(99); }
+function g_pipe_err() -> GRes<int> {
+    int a = gi_ok()!;   // 21
+    int b = gp_s3_err()!;
+    return GRes<int>::ok(a + b);
+}
+
+// ---------------------------------------------------------------------------
+function t_inline_basic() -> int {
+    int f = 0;
+    f += eq_i("inline basic value", in_double(21), 42);
+    f += eq_i("inline multiple returns clamp", in_clamp(50, 0, 10) * 100 + in_clamp(-5, 0, 10) * 10 + in_clamp(5, 0, 10), 1005);
+    { int flag = 0; in_set_flag(&flag); f += eq_i("inline void body runs", flag, 7); }
+    { int x = 41; in_increment(&x); f += eq_i("inline mutate via ptr param", x, 42); }
+    { int val = 32; f += eq_i("inline AST substitution", in_add_ten(val), 42); }
+    f += eq_i("inline arg evaluated once", in_use_twice(3 + 4), 14);
+    f += eq_i("inline nested calls", in_add(in_mul(3, 4), in_mul(5, 6)), 42);
+    f += eq_i("inline called multiple times", in_square(3) + in_square(4) + in_square(5), 50);
+    return f;
+}
+
+function t_inline_operators() -> int {
+    int f = 0;
+    { Vec2 a = Vec2{1, 2}; Vec2 b = Vec2{3, 4}; Vec2 c = a + b; f += eq_i("inline binary op struct", c.x + c.y, 10); }
+    { Vec2 a = Vec2{1, 0}; Vec2 b = Vec2{0, 2}; Vec2 c = Vec2{3, 0}; Vec2 d = a + b + c; f += eq_i("inline chained ops", d.x + d.y, 6); }
+    { Money a = Money{100}; Money b = Money{100}; Money c = Money{200};
+      int r = 0; if (a == b) { r += 1; } if (a == c) { r += 10; }
+      f += eq_i("inline comparison op", r, 1); }
+    return f;
+}
+
+function t_inline_return() -> int {
+    int f = 0;
+    f += eq_i("inline #return taken", h_guard(-1), 99);
+    f += eq_i("inline #return not taken", h_guard(5), 42);
+    { int reached = 0; h_bail(-1, &reached); f += eq_i("inline #return void skips rest", reached, 0); }
+    { int reached = 0; h_bail(5, &reached);  f += eq_i("inline #return void continues", reached, 1); }
+    f += eq_i("inline multiple #return guards ok", h_reqpos(10, 20), 30);
+    f += eq_i("inline #return from second guard", h_reqpos(10, -5), -1);
+    return f;
+}
+
+function t_inline_return_type() -> int {
+    int f = 0;
+    { IRes r = rt_compute_err(); f += eq_i("#return_type error prop", r.error, 42); }
+    { IRes r = rt_compute_ok();  f += eq_i("#return_type success path", r.ok, 100); }
+    { IRes r = rt_pipe_err(); f += eq_i("#return_type chain stops at error", r.error, 77); }
+    { IRes r = rt_pipe_ok();  f += eq_i("#return_type all succeed", r.ok, 42); }
+    return f;
+}
+
+function t_inline_postfix_bang() -> int {
+    int f = 0;
+    { SRes a = su_compute(); SRes b = su_compute_fail();
+      int va = 0; int vb = 0;
+      if (a.tag == SRes::ok) { va = a.ok; }
+      if (b.tag == SRes::error) { vb = int(len(b.error)); }
+      f += eq_i("! try_unwrap function form", va * 100 + vb, 8412); }
+    { ERes r = eb_compute_ok();  f += eq_i("! operator unwraps ok", r.ok, 42); }
+    { ERes r = eb_compute_err(); f += eq_i("! operator propagates error", r.error, 99); }
+    { ERes r = eb_pipe_ok();  f += eq_i("! chained unwrap", r.ok, 42); }
+    { ERes r = eb_pipe_err(); f += eq_i("! chain stops at first error", r.error, 77); }
+    return f;
+}
+
+function t_inline_generic_bang() -> int {
+    int f = 0;
+    { GRes<int> r = g_compute_ok();  f += eq_i("generic ! unwraps ok", r.ok, 42); }
+    { GRes<int> r = g_compute_err(); f += eq_i("generic ! propagates error", r.error, 77); }
+    { GRes<int> r = g_compute_multi(); f += eq_i("generic ! multiple specializations", r.ok, 42); }
+    { GRes<int> r = g_pipe_err(); f += eq_i("generic ! chained pipeline", r.error, 99); }
+    return f;
+}
+
+#inline function in_is_positive(int x) -> bool { return x > 0; }
+#inline function in_min(int a, int b) -> int { if (a < b) { return a; } return b; }
+#inline function in_abs(int x) -> int { if (x < 0) { return -x; } return x; }
+
+function t_inline_edge() -> int {
+    int f = 0;
+    { int r = 0; if (in_is_positive(5)) { r = 1; } f += eq_i("inline bool return", r, 1); }
+    { int r = 1000; int[] arr = [5, 3, 8, 1, 9];
+      for arr : v { r = in_min(r, v); }
+      f += eq_i("inline used in loop", r, 1); }
+    f += eq_i("inline in expression position", in_abs(-42) + in_abs(8), 50);
+    return f;
+}
+
+// --- REGRESSION: recursively auto-inlined FP body beside an RAII local -------
+//
+// bench/kernels/recur.phorm's `tre_fp` shape, a JIT access violation at -O0 and
+// -O2. Nothing here is about #inline: the body is auto-inlined by the
+// `inline-recursive` rule (a self-recursive body calling only itself, twice or
+// more). Two independent defects had to line up, so the shape needs both halves:
+//
+//   - the FP RECURSION drives the vreg count high enough that a name whose
+//     instructions were later deleted still CLAIMED an id the minter then
+//     handed out again, so a fresh GPR address inherited a dead XMM name's
+//     register class;
+//   - the RAII LOCAL is what puts a `mem_zero` in the loop body -- zero-init of
+//     a type with a destructor -- giving that address a scratch temp to collide
+//     with. Colouring the address out of the XMM file and the temp out of the
+//     GPR file landed both on index 0, which post-RA is XMM0 *and* RAX, so the
+//     lowering emitted `xor eax,eax ; mov [rax],rax`: a store through null.
+//
+// The value is the oracle rather than the exit code: a wrong answer is
+// deterministic where the fault is chance. `rec_fp(n)` is Fib(n+1), so
+// rec_fp(12) is 233 and three reps sum to 699, and the guard's destructor must
+// have run once per rep.
+struct InlRecGuard { int* sink; }
+destructor InlRecGuard { this.sink[0] += 1; }
+
+function rec_fp(int n) -> double {
+    if (n < 2) { return 1.0; }
+    return rec_fp(n - 1) + rec_fp(n - 2);
+}
+
+function t_inline_recursive_fp() -> int {
+    int f = 0;
+    int drops = 0;
+    double total = 0.0;
+    for 0..3 : r {
+        InlRecGuard g;
+        g.sink =@ &drops;
+        total += rec_fp(12);
+    }
+    f += eq_f("recursive FP auto-inline beside an RAII local", total, 699.0, 0.0001);
+    f += eq_i("the RAII local still dropped once per iteration", drops, 3);
+    return f;
+}
+
+// A mangled name is NOT a function's identity across modules: it is built from
+// the name and the parameters' UNQUALIFIED type names, so two modules that each
+// define a `State` and export a one-line `poke(State*, u8)` over it mangle the
+// same. An inline recursion guard comparing those names reads B's poke
+// forwarding to A's as a function calling itself and refuses the program
+// ("Recursive #inline function: poke"), so the check is that this file
+// compiles at all. Both halves must be small enough to inline for it to surface.
+function t_inline_xmod_mangle() -> int {
+    int f = 0;
+    inline_mangle_b.State b;
+    inline_mangle_b.poke(&b, 5);
+    f += eq_i("forward to a same-mangled fn in another module", b.inner.v, 5);
+    // The forwarded-to module still works on its own, so the guard was not
+    // simply disabled.
+    inline_mangle_a.State a;
+    inline_mangle_a.poke(&a, 9);
+    f += eq_i("and the target module direct", a.v, 9);
+    return f;
+}
+
+// --- Inlining must not change parameter semantics -------------------------
+//
+// An inliner that binds the CALLER's variable straight into the parameter name
+// when the argument is a plain identifier makes a body that assigns to its
+// parameter write through to the caller:
+//
+//     bump(b); bump(b);   // b == 201, having started at 1
+//
+// A small parameter arrives in a REGISTER (a copy), and the reference says POD
+// "modifications don't affect caller"; the inlined form must agree with the
+// out-of-line call. These functions are deliberately tiny so they ARE inlined.
+struct InlPoint { int x; int y; };
+
+function inl_bump(int n) -> int { n = n + 100; return n; }
+function inl_twice(int n) -> int { n = n * 2; return n; }
+function inl_pt(InlPoint p) -> int { p.x = 500; return p.x; }
+function inl_scale(double d) -> double { d = d * 2.0; return d; }
+function inl_u8(u8 b) -> u8 { b = b + u8(1); return b; }
+
+// A FLOATING-POINT parameter bound from a POINTER argument, which is a different
+// branch from inl_scale above: there the argument is a `double` and the parameter
+// takes the caller's register, here the argument is a `double*` and the body must
+// LOAD through it. The load has to pick the register CLASS from the type, and
+// post-RA GPR and XMM share the vreg index space -- so a `double` loaded into a
+// GPR and then described as XMM is read from an unrelated register and comes back
+// as 0, with no diagnostic anywhere.
+//
+// A CONTAINER-FOR loop variable binds as `T*`, so `for xs : v { sink(dst, v); }`
+// reaches this branch without any pointer in the source: every double pushed in
+// such a loop stores 0 once `push` is inlined.
+//
+// Both widths are checked on purpose: the load picks MOVSD or MOVSS, and `f64` is
+// a distinct interned type from `double`, so a pointer-identity test there would
+// take the MOVSS arm and move 4 of the 8 bytes.
+function inl_add1_d(double d) -> double { return d + 1.0; }
+function inl_add1_f(float f) -> float { return f + 1.0; }
+
+function t_inline_fp_autoderef() -> int {
+    int fails = 0;
+
+    double[] xs;
+    push(xs, 10.0);
+    push(xs, 20.0);
+    push(xs, 30.0);
+
+    // `v` binds as `double*`; `push`'s `val` is a by-value `double`, so the
+    // binding must load through the pointer into an XMM register. A wrong load
+    // stores 0 for every element while the array still grows, so only the
+    // values show it.
+    double[] copy;
+    for xs : v { push(copy, v); }
+    fails += eq_z("container-for push copies the length", len(copy), 3);
+    fails += eq_f("container-for push copies value 0", copy[0], 10.0, 0.0001);
+    fails += eq_f("container-for push copies value 1", copy[1], 20.0, 0.0001);
+    fails += eq_f("container-for push copies value 2", copy[2], 30.0, 0.0001);
+
+    // Same binding, reaching a by-value FP parameter of an ordinary function
+    // rather than of push, so the coverage does not depend on array internals.
+    double dsum = 0.0;
+    for xs : v { dsum = dsum + inl_add1_d(v); }
+    fails += eq_f("by-value double param bound from a loop cursor", dsum, 63.0, 0.0001);
+
+    // The MOVSS arm. `f64` is a distinct interned type from `double`, so a
+    // pointer-identity test in the load would take this arm for a double and move
+    // 4 of the 8 bytes; a float-only check is what notices the reverse.
+    float[] fs;
+    push(fs, 1.5);
+    push(fs, 2.5);
+    float fsum = 0.0;
+    for fs : v { fsum = fsum + inl_add1_f(v); }
+    fails += eq_f("by-value float param bound from a loop cursor", fsum, 6.0, 0.0001);
+
+    float[] fcopy;
+    for fs : v { push(fcopy, v); }
+    fails += eq_f("container-for push copies a float", fcopy[1], 2.5, 0.0001);
+
+    return fails;
+}
+
+function t_inline_param_semantics() -> int {
+    int fails = 0;
+
+    int a = 1;
+    int r = inl_bump(a);
+    fails += eq_i("inlined body does not mutate the caller's int", a, 1);
+    fails += eq_i("inlined body still computes on its own copy", r, 101);
+
+    // Repeated calls must not accumulate -- the shape that made the bug obvious.
+    int b = 1;
+    inl_bump(b);
+    inl_bump(b);
+    fails += eq_i("repeated inlined calls do not accumulate", b, 1);
+
+    // A POD struct, whose write goes through a member chain rather than the
+    // bare parameter name.
+    InlPoint p;
+    p.x = 7;
+    p.y = 8;
+    int px = inl_pt(p);
+    fails += eq_i("inlined body does not mutate the caller's struct", p.x, 7);
+    fails += eq_i("inlined struct body computes on its own copy", px, 500);
+
+    // The argument must still be READ correctly -- a fix that copied the wrong
+    // way round would pass the checks above while feeding the body garbage.
+    int c = 21;
+    fails += eq_i("inlined body reads the argument value", inl_twice(c), 42);
+    fails += eq_i("and leaves it alone", c, 21);
+
+    // A floating-point parameter takes the XMM branch of the isolation (a
+    // movsd rather than a mov), which no other check here reaches.
+    double dv = 3.5;
+    double dr = inl_scale(dv);
+    fails += eq_f("inlined body does not mutate the caller's double", dv, 3.5, 0.0001);
+    fails += eq_f("inlined double body computes on its own copy", dr, 7.0, 0.0001);
+
+    // A sub-word type, whose caller variable is register-resident like an enum
+    // (the shape that made a size- or composite-based predicate split wrong).
+    u8 bv = 7;
+    u8 br = inl_u8(bv);
+    fails += eq_i("inlined body does not mutate the caller's u8", bv, 7);
+    fails += eq_i("inlined u8 body computes on its own copy", br, 8);
+
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_inline_param_semantics();
+    fails += t_inline_fp_autoderef();
+    fails += t_inline_xmod_mangle();
+    fails += t_inline_basic();
+    fails += t_inline_operators();
+    fails += t_inline_return();
+    fails += t_inline_return_type();
+    fails += t_inline_postfix_bang();
+    fails += t_inline_generic_bang();
+    fails += t_inline_edge();
+    fails += t_inline_recursive_fp();
+    return fails;
+}

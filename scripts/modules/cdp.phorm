@@ -1,0 +1,1015 @@
+// cdp.phorm -- a headless browser (Chromium, Chrome or Edge) driven over the Chrome DevTools
+// Protocol: launch it, open a page, run JavaScript in it, and act on it with REAL input -- mouse,
+// keys, text, HTML5 drag and drop -- the way a person would, then read back what happened
+// (values, console output, uncaught errors, dialogs, a screenshot).
+//
+//     // in a function returning a Result, so `!` passes an error up
+//     Browser b;
+//     launch(&b, CdpOptions())!;
+//     navigate(&b, "file:///tmp/app/index.html")!;
+//     click(&b, "#add")!;                         // waits until it can be clicked
+//     type_text(&b, "a card")!;
+//     press_key(&b, "Enter")!;
+//     key_down(&b, "Shift")!;                      // held until key_up: a shift-click
+//     click(&b, "tr:nth-child(5)")!;
+//     key_up(&b, "Shift")!;
+//     JsonValue n = evaluate(&b, "document.querySelectorAll('.card').length")!;
+//     browser_close(&b);                          // also run by the destructor
+//
+// WHY REAL INPUT. A test that fires events from inside the page (`el.click()`, a hand-made
+// DragEvent) runs the handlers whether or not a person could have triggered them: an element
+// with `draggable=""` (not a valid value, so not draggable) still "drags", and a button under
+// a modal still "clicks". Input sent through the protocol goes where the browser sends a real
+// pointer or key, so those bugs fail the test as they fail the user.
+//
+// ELEMENTS ARE NAMED BY JAVASCRIPT, not by a selector language of our own: `click(&b, css)`
+// takes a CSS selector for `document.querySelector`, and every `*_element` form takes any JS
+// expression that yields an element (`element_by_text` builds one that finds an element by its
+// text). Before a click or drag the element is scrolled into view, measured, and hit-tested at
+// the point the input will go to: an element covered by another (a modal, an overlay) is
+// reported as covered, naming what covers it, rather than clicked through.
+//
+// ONE CONNECTION, ONE PAGE: the browser's own WebSocket, with the page attached as a flattened
+// session. Events arriving while a command waits are handled as they come: console calls and
+// uncaught exceptions are collected (`b.console`, `b.errors`), and a JavaScript dialog (alert,
+// confirm, prompt) is accepted and recorded in `b.dialogs` -- an unanswered dialog would block
+// the page, and every command after it, for good.
+//
+// EVERY WAIT IS BOUNDED, by `CdpOptions.timeout_ms` (10 s by default) or the caller's limit, so
+// a hung page or browser fails a check in seconds and says what it was waiting for.
+//
+// Which browser: `CdpOptions.browser`, else the CDP_BROWSER environment variable, else the
+// first found of Edge and Chrome (Windows) or chromium, google-chrome, microsoft-edge on PATH.
+// Each launch gets a fresh profile in the temp directory (no cookies, no localStorage), removed
+// by browser_close; one left behind by a killed run is swept by a later launch.
+
+import std;
+import json;
+import process;
+import encoding;
+import websocket;
+import ws_client;
+import image;
+import png;
+
+export using<T> CdpResult = Result<string, T>;
+
+export struct CdpOptions {
+    string browser;      // the executable; "" = CDP_BROWSER, then find_browser()
+    string profile;      // the user-data directory; "" = a fresh one, removed on close
+    int width;           // the page's viewport, CSS pixels
+    int height;
+    int timeout_ms;      // the limit on any one wait: a command's answer, a load, an element
+    string[] args;       // more command-line flags for the browser
+};
+
+export function CdpOptions() -> CdpOptions {
+    CdpOptions o;
+    o.width = 1280;
+    o.height = 800;
+    o.timeout_ms = 10000;
+    return o;
+}
+
+export struct CdpPoint {
+    double x;
+    double y;
+};
+
+export struct Browser {
+    Process proc;
+    WsClient ws;
+    string profile;
+    bool own_profile;    // made by launch, so browser_close removes it
+    string session;      // the page's flattened session id
+    i64 next_id;
+    int timeout_ms;
+    int trace_ms;        // > 0: every command answered slower than this is printed (a debugging aid)
+    bool live;           // launched and not yet closed
+    int buttons;         // the mouse buttons held: 1 = left
+    int modifiers;       // the modifier keys held by key_down ("Shift", "Control", "Alt", "Meta"):
+                         // Alt 1, Control 2, Meta 4, Shift 8, carried by every mouse and key event
+                         // until key_up, so key_down("Shift"), a click, key_up("Shift") is a
+                         // shift-click
+    // What the page did, oldest first. Read them directly; clear them with clear_logs.
+    string[] console;    // "log: text", "error: text", ... one per console call, and per message
+                         // the browser logs itself (a resource that failed to load, a blocked
+                         // request), as Playwright's console events also carry
+    string[] errors;     // uncaught exceptions and rejections, and a crashed page
+    string[] dialogs;    // "confirm: message", ... each one accepted
+    // Event state the waits read.
+    bool loaded;         // a load event since the last navigation began
+};
+
+destructor Browser {
+    browser_close(&this);
+}
+
+// =============================================================================
+// Finding and launching the browser
+// =============================================================================
+
+// The first Chromium-family browser found, or "" when there is none.
+export function find_browser() -> string {
+    const string named = getenv_or("CDP_BROWSER", "");
+    if (len(named) > 0) { return named; }
+    #if (PLATFORM == "Windows")
+    for ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] : root {
+        const string base = getenv_or(*root, "");
+        if (len(base) == 0) { continue; }
+        for ["/Microsoft/Edge/Application/msedge.exe", "/Google/Chrome/Application/chrome.exe"] : rel {
+            const string p = base + *rel;
+            if (is_file(p)) { return p; }
+        }
+    }
+    #else
+    for split(getenv_or("PATH", ""), ':') : dir {
+        for ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+             "microsoft-edge", "microsoft-edge-stable"] : name {
+            const string p = string(*dir) + "/" + *name;
+            if (is_file(p)) { return p; }
+        }
+    }
+    #endif
+    return "";
+}
+
+// Profiles this module made more than CDP_STALE_S ago, removed. A run killed before
+// browser_close leaves its profile, and on a test machine those fill the disk (uge's suite left
+// 670 of them on the HP, 2026-11-27). Another process may be removing one at the same moment,
+// so a failure here is ignored: the next sweep tries again.
+const i64 CDP_STALE_S = 600;
+function _sweep_profiles() -> void {
+    const FsResult<Array<DirEntry>> listed = list_dir(temp_dir());
+    if (listed.tag != FsResult<Array<DirEntry>>::ok) { return; }
+    const i64 now_s = now().secs;
+    for listed.ok : e {
+        if (!e.is_dir || !starts_with(e.name, "phorm_cdp_")) { continue; }
+        const string_view[] parts = split(e.name, '_');
+        int made = 0;
+        if (len(parts) < 4 || !parse_int(parts[2], &made) || now_s - made < CDP_STALE_S) { continue; }
+        const FsResult<bool> removed = remove_all(e.path);
+    }
+}
+
+// The browser started headless on `o` with its debugging port open, connected to, and a blank
+// page attached; on an error nothing is left running.
+export function launch(Browser* b, const CdpOptions o) -> CdpResult<bool> {
+    if (b.live) { return CdpResult<bool>::error("launch: this Browser is already running"); }
+    const string exe = len(o.browser) > 0 ? o.browser : find_browser();
+    if (len(exe) == 0) {
+        return CdpResult<bool>::error(
+            "launch: no browser found (install Chromium, Chrome or Edge, or set CdpOptions.browser or CDP_BROWSER)");
+    }
+    b.timeout_ms = o.timeout_ms > 0 ? o.timeout_ms : 10000;
+    b.own_profile = len(o.profile) == 0;
+    if (b.own_profile) {
+        _sweep_profiles();
+        b.profile = `{temp_dir()}/phorm_cdp_{now().secs}_{timer_start()}`;
+    } else {
+        b.profile = o.profile;
+    }
+    // A port file left in a reused profile would be read as this run's.
+    const string port_file = b.profile + "/DevToolsActivePort";
+    if (exists(port_file)) { const FsResult<bool> gone = remove_all(port_file); }
+
+    // Playwright's switches for an automated Chromium (its chromiumSwitches, 2026-12), less what
+    // concerns only its own features. They are load-bearing, not hygiene: with only the first line
+    // and the throttling ones, a page left idle about 10 s answered every mouse move after 1 s
+    // (Chromium's fallback when no frame comes) and a screenshot not at all, so a drag's last
+    // moves reached the page after the test had read it. The extension switches alone cured it,
+    // so a built-in extension's background page is the likely cause; others in the set cured it
+    // too, so the whole set is kept (measured 2026-12-03, Chromium on Arch Linux).
+    string[] argv = [exe, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                     "--mute-audio", "--hide-scrollbars", "--remote-debugging-port=0",
+                     "--disable-field-trial-config", "--disable-background-networking",
+                     "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+                     "--disable-renderer-backgrounding", "--disable-hang-monitor", "--disable-ipc-flooding-protection",
+                     "--allow-pre-commit-input", "--disable-back-forward-cache", "--disable-breakpad",
+                     "--disable-component-extensions-with-background-pages", "--disable-component-update",
+                     "--disable-default-apps", "--disable-extensions", "--disable-popup-blocking",
+                     "--disable-prompt-on-repost", "--disable-sync", "--disable-dev-shm-usage",
+                     "--force-color-profile=srgb", "--metrics-recording-only", "--password-store=basic",
+                     "--use-mock-keychain", "--no-service-autorun",
+                     "--disable-features=PaintHolding,AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,MediaRouter,OptimizationHints",
+                     "--enable-features=CDPScreenshotNewSurface"];
+    argv.push("--user-data-dir=" + b.profile);
+    argv.push(`--window-size={o.width},{o.height}`);
+    for o.args : a { argv.push(*a); }
+    argv.push("about:blank");
+    RunOpts ro = RunOpts();
+    ro.stdout_mode = Stdio::Null;
+    ro.stderr_mode = Stdio::Null;
+    ro.kill_tree = true;
+    ProcResult<Process> started = start(&argv, ro);
+    if (started.tag == ProcResult<Process>::error) {
+        return CdpResult<bool>::error(`launch: cannot start {exe}: {started.error}`);
+    }
+    b.proc = started.ok;
+    b.live = true;
+
+    // The browser writes its port, and the path of its WebSocket, once it listens.
+    int port = 0;
+    string path;
+    const u64 t0 = timer_start();
+    while (port == 0) {
+        const FsResult<string> text = read_text(port_file);
+        if (text.tag == FsResult<string>::ok) {
+            const string_view[] lines = split(text.ok, '\n');
+            if (len(lines) >= 2 && parse_int(trim(lines[0]), &port) && len(trim(lines[1])) > 0) {
+                path = trim(lines[1]);
+            } else {
+                port = 0;
+            }
+        }
+        if (port != 0) { break; }
+        const Optional<int> ended = try_wait(&b.proc);
+        if (ended.tag == Optional<int>::value) {
+            b.live = false;
+            _remove_profile(b);
+            return CdpResult<bool>::error(`launch: {exe} exited with {ended.value} before opening its debugging port`);
+        }
+        if (i64(timer_elapsed_ms(t0)) > i64(b.timeout_ms)) {
+            _stop(b);
+            return CdpResult<bool>::error(`launch: {exe} opened no debugging port within {b.timeout_ms} ms`);
+        }
+        sleep_ms(20);
+    }
+
+    // Constructed here, not left as the Browser's zero-initialized field: WsClient's constructor
+    // sets its parser to client mode and its size limits, and a zeroed parser rejects the
+    // browser's first (unmasked, server-to-client) frame as a protocol violation.
+    b.ws = WsClient();
+    WsClientConfig cfg = WsClientConfig();
+    ws_client_set_keepalive(&cfg, 0, 0);   // every wait here is bounded already
+    const WsClientResult conn = ws_client_connect(&b.ws, "127.0.0.1", port, path, cfg);
+    if (conn.tag == WsClientResult::error) {
+        _stop(b);
+        return CdpResult<bool>::error(`launch: cannot connect to the browser on port {port}: {conn.error}`);
+    }
+
+    const CdpResult<bool> page = _open_page(b, o);
+    if (page.tag == CdpResult<bool>::error) {
+        _stop(b);
+        return page;
+    }
+    return CdpResult<bool>::ok(true);
+}
+
+// The tab the browser opened at start (about:blank), attached as a flattened session, its events
+// turned on (they are collected from before the first navigation, so an error thrown while a
+// page loads is seen). THE START TAB, NOT A NEW ONE: a tab made with Target.createTarget is a
+// background tab, which Chromium draws once a second; every mouse move is answered after the
+// next frame, so moves took 1 to 5 s each and a drag's last moves reached the page after the
+// test had read it (measured 2026-12-03).
+function _open_page(Browser* b, const CdpOptions o) -> CdpResult<bool> {
+    umap<string, JsonValue> none;
+    JsonValue target = JsonValue::Null();
+    const JsonValue listed = _browser_call(b, "Target.getTargets", json_obj(none))!;
+    const JsonValue infos = _get(listed, "targetInfos");
+    if (infos.tag == JsonValue::Arr) {
+        for infos.Arr : info {
+            if (target.tag == JsonValue::Null && as_string_or(_get(*info, "type"), "") == "page") {
+                target = _get(*info, "targetId");
+            }
+        }
+    }
+    if (target.tag == JsonValue::Null) {
+        umap<string, JsonValue> t;
+        t["url"] = json_str("about:blank");
+        const JsonValue made = _browser_call(b, "Target.createTarget", json_obj(t))!;
+        target = _get(made, "targetId");
+    }
+    umap<string, JsonValue> a;
+    a["targetId"] = target;
+    a["flatten"] = json_bool(true);
+    const JsonValue attached = _browser_call(b, "Target.attachToTarget", json_obj(a))!;
+    b.session = as_string_or(_get(attached, "sessionId"), "");
+    if (len(b.session) == 0) { return CdpResult<bool>::error("launch: the page gave no session"); }
+    cdp_call(b, "Page.enable", json_obj(none))!;
+    cdp_call(b, "Runtime.enable", json_obj(none))!;
+    cdp_call(b, "Log.enable", json_obj(none))!;   // what the browser itself reports: a failed load
+    // The page made the front tab, and told it has the focus: a tab created beside the browser's
+    // first one is a background tab, and once Chromium stopped drawing it (after a few seconds
+    // without input), each mouse move waited 5 s for a frame (measured 2026-12-03).
+    cdp_call(b, "Page.bringToFront", json_obj(none))!;
+    umap<string, JsonValue> focus;
+    focus["enabled"] = json_bool(true);
+    cdp_call(b, "Emulation.setFocusEmulationEnabled", json_obj(focus))!;
+    set_viewport(b, o.width, o.height, 1.0, false)!;
+    return CdpResult<bool>::ok(true);
+}
+
+// The browser asked to quit, then stopped, and a profile this module made removed. Safe to call
+// twice, and on a Browser never launched.
+export function browser_close(Browser* b) -> void {
+    if (!b.live) { return; }
+    umap<string, JsonValue> none;
+    i64 id = 0;
+    if (_send(b, "Browser.close", json_obj(none), false, &id)) {
+        const CdpResult<JsonValue> bye = _await(b, id, "Browser.close", 2000);
+    }
+    ws_client_close(&b.ws, 1000, "");
+    const u64 t0 = timer_start();
+    while (try_wait(&b.proc).tag != Optional<int>::value && i64(timer_elapsed_ms(t0)) < 5000) {
+        sleep_ms(20);
+    }
+    _stop(b);
+}
+
+// The browser killed if still running, and the profile removed if this module made it. Its
+// processes hold files of the profile for a while after they end (0.3 to 6 s for Edge on a busy
+// Windows machine, once 21 s), so the removal is retried; what is still left goes to a later
+// launch's sweep.
+const i64 CDP_GONE_MS = 20000;
+function _stop(Browser* b) -> void {
+    if (try_wait(&b.proc).tag != Optional<int>::value) {
+        const ProcResult<bool> killed = kill(&b.proc);
+    }
+    b.live = false;
+    _remove_profile(b);
+}
+
+function _remove_profile(Browser* b) -> void {
+    if (!b.own_profile || !exists(b.profile)) { return; }
+    const u64 t0 = timer_start();
+    while (exists(b.profile) && i64(timer_elapsed_ms(t0)) < CDP_GONE_MS) {
+        const FsResult<bool> removed = remove_all(b.profile);
+        if (exists(b.profile)) { sleep_ms(200); }
+    }
+}
+
+// =============================================================================
+// The protocol: commands, answers, events
+// =============================================================================
+
+// `v`'s member `key`, or null.
+function _get(const JsonValue v, const string key) -> JsonValue {
+    if (v.tag == JsonValue::Obj) {
+        JsonValue out;
+        if (try_get(v.Obj, key, &out)) { return out; }
+    }
+    return JsonValue::Null();
+}
+
+// `s` as a JavaScript string literal.
+export function js_string(const string s) -> string {
+    return stringify(json_str(s));
+}
+
+function _send(Browser* b, const string method, const JsonValue params, bool to_page, i64* id) -> bool {
+    ++b.next_id;
+    *id = b.next_id;
+    umap<string, JsonValue> m;
+    m["id"] = json_int(b.next_id);
+    m["method"] = json_str(method);
+    m["params"] = params;
+    if (to_page) { m["sessionId"] = json_str(b.session); }
+    return ws_client_send_text(&b.ws, stringify(json_obj(m)));
+}
+
+// The answer to command `id`, handling every event that arrives first.
+function _await(Browser* b, i64 id, const string method, int timeout_ms) -> CdpResult<JsonValue> {
+    const u64 t0 = timer_start();
+    while (true) {
+        const i64 left = i64(timeout_ms) - i64(timer_elapsed_ms(t0));
+        if (left <= 0) {
+            return CdpResult<JsonValue>::error(`{method}: no answer within {timeout_ms} ms`);
+        }
+        const Optional<WsEvent> got = ws_client_recv_within(&b.ws, int(left));
+        if (got.tag == Optional<WsEvent>::none) { continue; }
+        const WsEvent ev = got.value;
+        if (ev.tag == WsEvent::Ping || ev.tag == WsEvent::Pong || ev.tag == WsEvent::Binary) { continue; }
+        if (ev.tag == WsEvent::Close) {
+            return CdpResult<JsonValue>::error(
+                `{method}: the browser closed its connection ({int(ev.Close.code)} {ev.Close.reason})`);
+        }
+        if (ev.tag == WsEvent::Error) {
+            return CdpResult<JsonValue>::error(`{method}: the connection failed: {ev.Error}`);
+        }
+        if (ev.tag != WsEvent::Text) {
+            return CdpResult<JsonValue>::error(`{method}: the browser dropped its connection`);
+        }
+        const JsonResult<JsonValue> parsed = json_parse(ev.Text);
+        if (parsed.tag != JsonResult<JsonValue>::ok) { continue; }
+        const JsonValue answered = _get(parsed.ok, "id");
+        if (answered.tag != JsonValue::Int) {
+            _on_event(b, parsed.ok);
+            continue;
+        }
+        if (answered.Int != id) { continue; }   // a command not waited for (a dialog's answer)
+        const JsonValue err = _get(parsed.ok, "error");
+        if (err.tag != JsonValue::Null) {
+            return CdpResult<JsonValue>::error(`{method}: {as_string_or(_get(err, "message"), stringify(err))}`);
+        }
+        return CdpResult<JsonValue>::ok(_get(parsed.ok, "result"));
+    }
+    return CdpResult<JsonValue>::error(`{method}: unreachable`);
+}
+
+// Any protocol command on the page: its result, or the browser's error. The escape hatch for
+// what this module has no function for (see the CDP reference, chromedevtools.github.io).
+export function cdp_call(Browser* b, const string method, const JsonValue params) -> CdpResult<JsonValue> {
+    if (!b.live) { return CdpResult<JsonValue>::error(`{method}: the browser is not running`); }
+    i64 id = 0;
+    const u64 t0 = timer_start();
+    if (!_send(b, method, params, true, &id)) {
+        return CdpResult<JsonValue>::error(`{method}: cannot send to the browser`);
+    }
+    const CdpResult<JsonValue> r = _await(b, id, method, b.timeout_ms);
+    if (b.trace_ms > 0 && i64(timer_elapsed_ms(t0)) > i64(b.trace_ms)) {
+        print(`cdp: {method} took {timer_elapsed_ms(t0)} ms: {stringify(params)}`);
+    }
+    return r;
+}
+
+function _browser_call(Browser* b, const string method, const JsonValue params) -> CdpResult<JsonValue> {
+    i64 id = 0;
+    if (!_send(b, method, params, false, &id)) {
+        return CdpResult<JsonValue>::error(`{method}: cannot send to the browser`);
+    }
+    return _await(b, id, method, b.timeout_ms);
+}
+
+// One console argument as text: a primitive's value, else the browser's description of it.
+function _arg_text(const JsonValue a) -> string {
+    if (contains(a, string("value"))) {
+        const JsonValue v = _get(a, "value");
+        return v.tag == JsonValue::Str ? v.Str : stringify(v);
+    }
+    const JsonValue d = _get(a, "description");
+    if (d.tag == JsonValue::Str) { return d.Str; }
+    return as_string_or(_get(a, "type"), "?");
+}
+
+function _on_event(Browser* b, const JsonValue msg) -> void {
+    const string method = as_string_or(_get(msg, "method"), "");
+    const JsonValue p = _get(msg, "params");
+    if (method == "Runtime.consoleAPICalled") {
+        string line = as_string_or(_get(p, "type"), "log");
+        line += ":";
+        const JsonValue args = _get(p, "args");
+        if (args.tag == JsonValue::Arr) {
+            for args.Arr : a { line << " " << _arg_text(*a); }
+        }
+        b.console.push(line);
+    } else if (method == "Log.entryAdded") {
+        const JsonValue e = _get(p, "entry");
+        b.console.push(`{as_string_or(_get(e, "level"), "info")}: {as_string_or(_get(e, "text"), "")}`);
+    } else if (method == "Runtime.exceptionThrown") {
+        const JsonValue d = _get(p, "exceptionDetails");
+        const JsonValue exc = _get(d, "exception");
+        const JsonValue desc = _get(exc, "description");
+        b.errors.push(desc.tag == JsonValue::Str ? desc.Str : as_string_or(_get(d, "text"), "an exception"));
+    } else if (method == "Page.javascriptDialogOpening") {
+        b.dialogs.push(`{as_string_or(_get(p, "type"), "dialog")}: {as_string_or(_get(p, "message"), "")}`);
+        umap<string, JsonValue> r;
+        r["accept"] = json_bool(true);
+        r["promptText"] = json_str(as_string_or(_get(p, "defaultPrompt"), ""));
+        i64 id = 0;
+        const bool sent = _send(b, "Page.handleJavaScriptDialog", json_obj(r), true, &id);
+    } else if (method == "Page.loadEventFired") {
+        b.loaded = true;
+    } else if (method == "Inspector.targetCrashed") {
+        b.errors.push("the page crashed");
+    }
+}
+
+// `ms` spent handling whatever the page sends (console output, dialogs, a load). Use it where a
+// test would otherwise sleep, so a dialog opened meanwhile is answered.
+export function pause(Browser* b, int ms) -> void {
+    const u64 t0 = timer_start();
+    while (b.live) {
+        const i64 left = i64(ms) - i64(timer_elapsed_ms(t0));
+        if (left <= 0) { return; }
+        const Optional<WsEvent> got = ws_client_recv_within(&b.ws, int(left));
+        if (got.tag == Optional<WsEvent>::none) { return; }
+        if (got.value.tag != WsEvent::Text) {
+            if (got.value.tag == WsEvent::Ping || got.value.tag == WsEvent::Pong) { continue; }
+            if (b.trace_ms > 0) {
+                string what = `event tag {int(got.value.tag)}`;
+                if (got.value.tag == WsEvent::Error) { what << ": " << got.value.Error; }
+                if (got.value.tag == WsEvent::Close) { what << ": close " << int(got.value.Close.code) << " " << got.value.Close.reason; }
+                print(`cdp: pause ended after {timer_elapsed_ms(t0)} ms by {what}`);
+            }
+            return;
+        }
+        const JsonResult<JsonValue> parsed = json_parse(got.value.Text);
+        if (parsed.tag == JsonResult<JsonValue>::ok && _get(parsed.ok, "id").tag != JsonValue::Int) {
+            _on_event(b, parsed.ok);
+        }
+    }
+}
+
+// The collected console lines, errors and dialogs emptied.
+export function clear_logs(Browser* b) -> void {
+    clear(b.console);
+    clear(b.errors);
+    clear(b.dialogs);
+}
+
+// =============================================================================
+// Pages
+// =============================================================================
+
+function _await_load(Browser* b, const string what) -> CdpResult<bool> {
+    const u64 t0 = timer_start();
+    while (!b.loaded) {
+        const i64 left = i64(b.timeout_ms) - i64(timer_elapsed_ms(t0));
+        if (left <= 0) {
+            return CdpResult<bool>::error(`{what}: not loaded within {b.timeout_ms} ms`);
+        }
+        pause(b, left < 50 ? int(left) : 50);
+        if (!b.live) { return CdpResult<bool>::error(`{what}: the browser is gone`); }
+    }
+    return CdpResult<bool>::ok(true);
+}
+
+// `url` opened, waiting for its load event (images and scripts loaded, `onload` run).
+export function navigate(Browser* b, const string url) -> CdpResult<bool> {
+    b.loaded = false;
+    umap<string, JsonValue> p;
+    p["url"] = json_str(url);
+    const JsonValue r = cdp_call(b, "Page.navigate", json_obj(p))!;
+    const string failed = as_string_or(_get(r, "errorText"), "");
+    if (len(failed) > 0) { return CdpResult<bool>::error(`navigate {url}: {failed}`); }
+    // A move within the document (a #fragment) loads nothing.
+    if (_get(r, "loaderId").tag != JsonValue::Str) { return CdpResult<bool>::ok(true); }
+    return _await_load(b, `navigate {url}`);
+}
+
+// The page reloaded, as by the browser's reload button (localStorage and cookies kept).
+export function reload(Browser* b) -> CdpResult<bool> {
+    b.loaded = false;
+    umap<string, JsonValue> none;
+    cdp_call(b, "Page.reload", json_obj(none))!;
+    return _await_load(b, "reload");
+}
+
+// The viewport `width` by `height` CSS pixels at `scale` device pixels each; `mobile` also
+// turns on touch and the mobile layout rules (a phone's, as DevTools' device list emulates).
+export function set_viewport(Browser* b, int width, int height, double scale, bool mobile) -> CdpResult<bool> {
+    umap<string, JsonValue> m;
+    m["width"] = json_int(width);
+    m["height"] = json_int(height);
+    m["deviceScaleFactor"] = json_float(scale);
+    m["mobile"] = json_bool(mobile);
+    cdp_call(b, "Emulation.setDeviceMetricsOverride", json_obj(m))!;
+    umap<string, JsonValue> t;
+    t["enabled"] = json_bool(mobile);
+    t["maxTouchPoints"] = json_int(mobile ? 5 : 1);
+    cdp_call(b, "Emulation.setTouchEmulationEnabled", json_obj(t))!;
+    return CdpResult<bool>::ok(true);
+}
+
+// The page as PNG bytes; `full` captures the whole document, not just the viewport.
+function _capture(Browser* b, bool full) -> CdpResult<string> {
+    umap<string, JsonValue> p;
+    p["format"] = json_str("png");
+    p["captureBeyondViewport"] = json_bool(full);
+    const JsonValue r = cdp_call(b, "Page.captureScreenshot", json_obj(p))!;
+    const EncodingResult<string> png = base64_decode(as_string_or(_get(r, "data"), ""));
+    if (png.tag != EncodingResult<string>::ok) {
+        return CdpResult<string>::error(`screenshot: the image did not decode: {png.error}`);
+    }
+    return CdpResult<string>::ok(png.ok);
+}
+
+// The page as a PNG at `path`; `full` captures the whole document, not just the viewport.
+export function screenshot(Browser* b, const string path, bool full) -> CdpResult<bool> {
+    const string png = _capture(b, full)!;
+    const FsResult<bool> written = write_text(path, png);
+    if (written.tag != FsResult<bool>::ok) {
+        return CdpResult<bool>::error(`screenshot: cannot write {path}: {written.error}`);
+    }
+    return CdpResult<bool>::ok(true);
+}
+
+// The page as pixels, for a check that reads them (`pixel(&img, x, y)`) or compares them with
+// a golden, without a file in between. Coordinates are CSS pixels times the device scale.
+export function screenshot_image(Browser* b, bool full) -> CdpResult<Image> {
+    const string png = _capture(b, full)!;
+    u8[] bytes = string_to_bytes(png);
+    Image img;
+    if (!png_decode(&bytes, &img)) {
+        return CdpResult<Image>::error("screenshot: the browser's PNG did not decode");
+    }
+    return CdpResult<Image>::ok(img);
+}
+
+// =============================================================================
+// JavaScript
+// =============================================================================
+
+// `js` evaluated in the page as an expression (a Promise is awaited): its value as JSON, null
+// for undefined or a value JSON cannot hold. A thrown exception is the error.
+export function evaluate(Browser* b, const string js) -> CdpResult<JsonValue> {
+    umap<string, JsonValue> p;
+    p["expression"] = json_str(js);
+    p["returnByValue"] = json_bool(true);
+    p["userGesture"] = json_bool(true);
+    p["awaitPromise"] = json_bool(true);
+    const JsonValue r = cdp_call(b, "Runtime.evaluate", json_obj(p))!;
+    const JsonValue thrown = _get(r, "exceptionDetails");
+    if (thrown.tag != JsonValue::Null) {
+        const JsonValue desc = _get(_get(thrown, "exception"), "description");
+        const string why = desc.tag == JsonValue::Str ? desc.Str : as_string_or(_get(thrown, "text"), "an exception");
+        return CdpResult<JsonValue>::error(`evaluate: {why}`);
+    }
+    return CdpResult<JsonValue>::ok(_get(_get(r, "result"), "value"));
+}
+
+// Waits until `js` is truthy in the page, checking every 50 ms for up to `timeout_ms`.
+export function wait_for(Browser* b, const string js, int timeout_ms) -> CdpResult<bool> {
+    const string probe = `!!({js})`;
+    const u64 t0 = timer_start();
+    string last;
+    while (true) {
+        const CdpResult<JsonValue> v = evaluate(b, probe);
+        if (v.tag == CdpResult<JsonValue>::ok && v.ok.tag == JsonValue::Bool && v.ok.Bool) {
+            return CdpResult<bool>::ok(true);
+        }
+        if (v.tag == CdpResult<JsonValue>::error) { last = v.error; }
+        if (!b.live) { return CdpResult<bool>::error(`wait_for {js}: the browser is gone`); }
+        if (i64(timer_elapsed_ms(t0)) >= i64(timeout_ms)) {
+            string m = `wait_for {js}: not true within {timeout_ms} ms`;
+            if (len(last) > 0) { m << " (" << last << ")"; }
+            return CdpResult<bool>::error(m);
+        }
+        pause(b, 50);
+    }
+    return CdpResult<bool>::error("wait_for: unreachable");
+}
+
+// =============================================================================
+// Elements
+// =============================================================================
+
+// The JS for `document.querySelector(css)`.
+export function element_css(const string css) -> string {
+    return `document.querySelector({js_string(css)})`;
+}
+
+// The JS for the first element matching `css` whose text, trimmed, is `text` (a button by its
+// label: element_by_text("button", "Add card")).
+export function element_by_text(const string css, const string text) -> string {
+    return `Array.from(document.querySelectorAll({js_string(css)})).find(e => e.textContent.trim() === {js_string(text)})`;
+}
+
+// Where a pointer would hit the element `element_js` yields: scrolled into view, its centre, if
+// the element (or something inside it) is what is on top there. Not waiting: see `locate`.
+//
+// Through shadow roots: the document's elementFromPoint answers a shadow root's HOST for anything
+// inside it, so the hit is taken down through each shadow root's own elementFromPoint to the
+// innermost element, and "inside the element" is asked up the composed tree (a shadow root's
+// parent is its host). Without it, every element of a web component read as covered by its host.
+function _locate_once(Browser* b, const string element_js) -> CdpResult<CdpPoint> {
+    const string js = `(() => {{
+  const el = ({element_js});
+  if (!el) return {{err: "no such element"}};
+  if (!(el instanceof Element)) return {{err: "not an element"}};
+  el.scrollIntoView({{block: "center", inline: "center"}});
+  const r = el.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return {{err: "not visible (" + r.width + "x" + r.height + ")"}};
+  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+  let top = document.elementFromPoint(x, y);
+  while (top && top.shadowRoot) {{
+    const inner = top.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === top) break;
+    top = inner;
+  }}
+  let inside = false;
+  for (let n = top; n; n = n.parentNode || n.host) {{
+    if (n === el) {{ inside = true; break; }}
+  }}
+  if (!inside) {{
+    if (!top) return {{err: "outside the viewport"}};
+    let name = top.tagName.toLowerCase() + (top.id ? "#" + top.id : "");
+    if (typeof top.className === "string" && top.className.trim()) name += "." + top.className.trim().split(/\s+/).join(".");
+    return {{err: "covered by " + name}};
+  }}
+  return {{x: x, y: y}};
+}})()`;
+    const JsonValue r = evaluate(b, js)!;
+    const string err = as_string_or(_get(r, "err"), "");
+    if (len(err) > 0) { return CdpResult<CdpPoint>::error(err); }
+    CdpPoint at;
+    at.x = as_float_or(_get(r, "x"), 0.0);
+    at.y = as_float_or(_get(r, "y"), 0.0);
+    return CdpResult<CdpPoint>::ok(at);
+}
+
+// Where to click the element `element_js` yields, waiting (up to the timeout) until it exists,
+// is visible, and is not covered: an element that is still being animated in, or whose modal
+// is still opening, gets its chance. The error names the last reason it could not be clicked.
+export function locate(Browser* b, const string element_js) -> CdpResult<CdpPoint> {
+    const u64 t0 = timer_start();
+    while (true) {
+        const CdpResult<CdpPoint> at = _locate_once(b, element_js);
+        if (at.tag == CdpResult<CdpPoint>::ok) { return at; }
+        if (!b.live || i64(timer_elapsed_ms(t0)) >= i64(b.timeout_ms)) {
+            return CdpResult<CdpPoint>::error(`{element_js}: {at.error} (waited {b.timeout_ms} ms)`);
+        }
+        pause(b, 50);
+    }
+    return CdpResult<CdpPoint>::error("locate: unreachable");
+}
+
+// =============================================================================
+// Mouse
+// =============================================================================
+
+function _mouse(Browser* b, const string type, double x, double y, const string button, int clicks) -> CdpResult<bool> {
+    umap<string, JsonValue> m;
+    m["type"] = json_str(type);
+    m["x"] = json_float(x);
+    m["y"] = json_float(y);
+    m["button"] = json_str(button);
+    m["buttons"] = json_int(b.buttons);
+    m["clickCount"] = json_int(clicks);
+    m["modifiers"] = json_int(b.modifiers);
+    cdp_call(b, "Input.dispatchMouseEvent", json_obj(m))!;
+    return CdpResult<bool>::ok(true);
+}
+
+// The pointer moved to (x, y), CSS pixels from the viewport's top left: with the left button
+// held (mouse_down), a drag.
+export function mouse_move(Browser* b, double x, double y) -> CdpResult<bool> {
+    return _mouse(b, "mouseMoved", x, y, b.buttons != 0 ? "left" : "none", 0);
+}
+
+export function mouse_down(Browser* b, double x, double y) -> CdpResult<bool> {
+    mouse_move(b, x, y)!;
+    b.buttons = 1;
+    return _mouse(b, "mousePressed", x, y, "left", 1);
+}
+
+export function mouse_up(Browser* b, double x, double y) -> CdpResult<bool> {
+    b.buttons = 0;
+    return _mouse(b, "mouseReleased", x, y, "left", 1);
+}
+
+// A left click at (x, y), whatever is there.
+export function click_at(Browser* b, double x, double y) -> CdpResult<bool> {
+    mouse_down(b, x, y)!;
+    return mouse_up(b, x, y);
+}
+
+// A left click on the element `element_js` yields, once it can be clicked (see `locate`).
+export function click_element(Browser* b, const string element_js) -> CdpResult<bool> {
+    const CdpPoint at = locate(b, element_js)!;
+    return click_at(b, at.x, at.y);
+}
+
+// A left click on `document.querySelector(css)`.
+export function click(Browser* b, const string css) -> CdpResult<bool> {
+    return click_element(b, element_css(css));
+}
+
+// The element `from_js` yields dragged with the left button onto the one `to_js` yields, as a
+// person drags: pressed, moved in steps, released. True when the browser began an HTML5 drag (a
+// `draggable` element: dragstart, then dragenter, dragover and drop on the target, all from the
+// browser's own drag handling); false when it did not, which is a pointer-events drag (a canvas,
+// a slider) or an element that cannot be dragged at all -- the page's state says which.
+//
+// PLAIN INPUT, NOT INTERCEPTED. With Input.setInterceptDrags on and the drop replayed through
+// Input.dispatchDragEvent (old Puppeteer's way), Chromium's DevTools drag controller was left
+// mid-drag: every later mouse move waited on a drag-over reply, about 1 s each, and a pointer
+// drag after it reached the page late (measured 2026-12-03). Current Puppeteer's mouse sends
+// only mouse events, and Chromium runs the HTML5 drag itself.
+export function drag(Browser* b, const string from_js, const string to_js) -> CdpResult<bool> {
+    locate(b, from_js)!;   // scrolled into view first, so the target is found where it will be
+    const CdpPoint to = _locate_once(b, to_js)!;   // nothing should cover the target now
+    return drag_to(b, from_js, to);
+}
+
+// `drag`, to a point of the viewport rather than an element: a drop where the page has no element
+// of its own, as past the last column of a board.
+export function drag_to(Browser* b, const string from_js, CdpPoint to) -> CdpResult<bool> {
+    const CdpPoint from = locate(b, from_js)!;
+    // Whether an HTML5 drag began, seen by a listener of the page's own (capture, so a handler
+    // that stops the event's propagation cannot hide it).
+    evaluate(b, "(() => { window.__cdpDragStarted = false; addEventListener('dragstart', () => { window.__cdpDragStarted = true; }, {capture: true, once: true}); return true; })()")!;
+    mouse_down(b, from.x, from.y)!;
+    // Past the browser's drag threshold first, then on to the target in steps, as a hand moves.
+    mouse_move(b, from.x + 6.0, from.y + 6.0)!;
+    for 1..9 : i {
+        const double f = i / 8.0;
+        mouse_move(b, from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f)!;
+    }
+    mouse_move(b, to.x, to.y)!;   // a last dragover on the target before the drop
+    mouse_up(b, to.x, to.y)!;
+    const JsonValue started = evaluate(b, "window.__cdpDragStarted === true")!;
+    return CdpResult<bool>::ok(started.tag == JsonValue::Bool && started.Bool);
+}
+
+// =============================================================================
+// Keyboard
+// =============================================================================
+
+struct _Key {
+    string key;      // KeyboardEvent.key
+    string code;     // KeyboardEvent.code
+    int vk;          // the Windows virtual key code the browser also wants
+    string text;     // what the key types, "" for none
+    int modifiers;   // Alt 1, Control 2, Meta 4, Shift 8
+    int holds;       // a modifier key itself (Shift, ...): its bit, held from key_down to key_up
+};
+
+function _key(const string key, const string code, int vk, const string text) -> _Key {
+    _Key k;
+    k.key = key;
+    k.code = code;
+    k.vk = vk;
+    k.text = text;
+    return k;
+}
+
+// A key with a name: what `name` is called by (KeyboardEvent.key, or "Space"), the event's
+// fields, and for a modifier key the bit it holds while down.
+struct _NamedKey {
+    string name;
+    _Key k;
+};
+
+function _named(const string name, const string key, const string code, int vk, const string text, int holds) -> _NamedKey {
+    _NamedKey n;
+    n.name = name;
+    n.k = _key(key, code, vk, text);
+    n.k.holds = holds;
+    return n;
+}
+
+// The keys pressed by name. The modifiers come first: their names are also the "Name+" prefixes,
+// and their `holds` the bits of a modifiers mask (Alt 1, Control 2, Meta 4, Shift 8).
+const int MODIFIER_KEYS = 4;
+_NamedKey[] g_named_keys = [
+    _named("Alt", "Alt", "AltLeft", 18, "", 1),
+    _named("Control", "Control", "ControlLeft", 17, "", 2),
+    _named("Meta", "Meta", "MetaLeft", 91, "", 4),
+    _named("Shift", "Shift", "ShiftLeft", 16, "", 8),
+    _named("Enter", "Enter", "Enter", 13, "\r", 0),
+    _named("Escape", "Escape", "Escape", 27, "", 0),
+    _named("Tab", "Tab", "Tab", 9, "", 0),
+    _named("Backspace", "Backspace", "Backspace", 8, "", 0),
+    _named("Delete", "Delete", "Delete", 46, "", 0),
+    _named(" ", " ", "Space", 32, " ", 0),
+    _named("Space", " ", "Space", 32, " ", 0),
+    _named("ArrowLeft", "ArrowLeft", "ArrowLeft", 37, "", 0),
+    _named("ArrowUp", "ArrowUp", "ArrowUp", 38, "", 0),
+    _named("ArrowRight", "ArrowRight", "ArrowRight", 39, "", 0),
+    _named("ArrowDown", "ArrowDown", "ArrowDown", 40, "", 0),
+    _named("Home", "Home", "Home", 36, "", 0),
+    _named("End", "End", "End", 35, "", 0),
+    _named("PageUp", "PageUp", "PageUp", 33, "", 0),
+    _named("PageDown", "PageDown", "PageDown", 34, "", 0)
+];
+
+// A key's name as the DOM spells KeyboardEvent.key ("Enter", "ArrowLeft", "a", "7", " ", "Shift"),
+// with any of "Control+", "Shift+", "Alt+", "Meta+" in front.
+function _parse_key(const string name, _Key* out) -> bool {
+    string rest = name;
+    int mods = 0;
+    bool more = true;
+    while (more && len(rest) > 1) {
+        more = false;
+        for 0..i64(MODIFIER_KEYS) : i {
+            string p = g_named_keys[i].name;
+            p << "+";
+            if (starts_with(rest, p) && len(rest) > len(p)) {
+                mods = mods | g_named_keys[i].k.holds;
+                rest = string(substr(rest, len(p), len(rest) - len(p)));
+                more = true;
+            }
+        }
+    }
+    _Key k;
+    bool found = false;
+    for g_named_keys : n {
+        if (!found && n.name == rest) {
+            k = n.k;
+            found = true;
+        }
+    }
+    if (!found && len(rest) != 1) { return false; }
+    if (!found) {
+        const char c = rest[0];
+        if (c >= 'a' && c <= 'z') {
+            const char up = char(int(c) - 32);
+            string code = "Key";
+            code += up;
+            k = _key(rest, code, up, rest);
+        } else if (c >= 'A' && c <= 'Z') {
+            string code = "Key";
+            code += c;
+            k = _key(rest, code, c, rest);
+            mods = mods | 8;
+        } else if (c >= '0' && c <= '9') {
+            string code = "Digit";
+            code += c;
+            k = _key(rest, code, c, rest);
+        } else {
+            k = _key(rest, "", 0, rest);
+        }
+    }
+    // A key typed with Control, Alt or Meta held is a shortcut, not text.
+    if ((mods & 7) != 0) { k.text = ""; }
+    k.modifiers = mods;
+    *out = k;
+    return true;
+}
+
+function _key_event(Browser* b, const string type, const _Key k) -> CdpResult<bool> {
+    umap<string, JsonValue> m;
+    m["type"] = json_str(type);
+    m["key"] = json_str(k.key);
+    m["code"] = json_str(k.code);
+    m["windowsVirtualKeyCode"] = json_int(k.vk);
+    m["nativeVirtualKeyCode"] = json_int(k.vk);
+    // Its own "Name+" modifiers and those held by key_down; with Control, Alt or Meta held a
+    // key is a shortcut and types nothing.
+    const int mods = k.modifiers | b.modifiers;
+    m["modifiers"] = json_int(mods);
+    if (type == "keyDown") {
+        const string text = (mods & 7) != 0 ? "" : k.text;
+        m["text"] = json_str(text);
+        m["unmodifiedText"] = json_str(text);
+    }
+    cdp_call(b, "Input.dispatchKeyEvent", json_obj(m))!;
+    return CdpResult<bool>::ok(true);
+}
+
+function _key_or_error(const string name, _Key* k) -> CdpResult<bool> {
+    if (!_parse_key(name, k)) {
+        return CdpResult<bool>::error(`key: no key named '{name}' (DOM key names: Enter, ArrowLeft, a, ...)`);
+    }
+    return CdpResult<bool>::ok(true);
+}
+
+// The key `name` pressed and held (see `_parse_key` for the names). For a key held down while
+// something else happens, as a game's movement; `press_key` is a press and release.
+export function key_down(Browser* b, const string name) -> CdpResult<bool> {
+    _Key k;
+    _key_or_error(name, &k)!;
+    b.modifiers = b.modifiers | k.holds;   // a modifier is held from here: its own keydown reports it, as a browser's does
+    return _key_event(b, len(k.text) > 0 && (b.modifiers & 7) == 0 ? "keyDown" : "rawKeyDown", k);
+}
+
+export function key_up(Browser* b, const string name) -> CdpResult<bool> {
+    _Key k;
+    _key_or_error(name, &k)!;
+    b.modifiers = b.modifiers & (15 - k.holds);
+    return _key_event(b, "keyUp", k);
+}
+
+// The key `name` pressed and released, to whatever has the focus: "Enter", "Escape",
+// "ArrowLeft", "a", "Shift+Tab", "Control+a".
+export function press_key(Browser* b, const string name) -> CdpResult<bool> {
+    key_down(b, name)!;
+    return key_up(b, name);
+}
+
+// `text` typed into whatever has the focus, as one input (an IME's commit), so a field's input
+// event fires once with all of it.
+export function type_text(Browser* b, const string text) -> CdpResult<bool> {
+    umap<string, JsonValue> m;
+    m["text"] = json_str(text);
+    cdp_call(b, "Input.insertText", json_obj(m))!;
+    return CdpResult<bool>::ok(true);
+}
+
+// The field `css` names clicked, emptied, and `text` typed into it.
+export function fill(Browser* b, const string css, const string text) -> CdpResult<bool> {
+    click(b, css)!;
+    const string js = `(() => {{
+  const el = {element_css(css)};
+  if ("value" in el) {{ el.select ? el.select() : (el.value = ""); }}
+  else {{ const r = document.createRange(); r.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }}
+  return true;
+}})()`;
+    evaluate(b, js)!;
+    if (len(text) == 0) { return press_key(b, "Backspace"); }
+    return type_text(b, text);
+}
+
+// The option of the `<select>` `css` names whose value, or else whose text, is `choice`,
+// selected, with the input and change events a person's choice fires. (A select's list is
+// drawn by the browser outside the page, where protocol input cannot reach it.)
+export function select_option(Browser* b, const string css, const string choice) -> CdpResult<bool> {
+    const string js = `(() => {{
+  const el = {element_css(css)};
+  if (!el || el.tagName !== "SELECT") return "no <select> matches";
+  const want = {js_string(choice)};
+  const opt = Array.from(el.options).find(o => o.value === want) || Array.from(el.options).find(o => o.text.trim() === want);
+  if (!opt) return "no option " + JSON.stringify(want) + " among " + JSON.stringify(Array.from(el.options).map(o => o.value));
+  el.focus();
+  el.value = opt.value;
+  el.dispatchEvent(new Event("input", {{bubbles: true}}));
+  el.dispatchEvent(new Event("change", {{bubbles: true}}));
+  return "";
+}})()`;
+    const JsonValue r = evaluate(b, js)!;
+    const string err = as_string_or(r, "");
+    if (len(err) > 0) { return CdpResult<bool>::error(`select_option {css}: {err}`); }
+    return CdpResult<bool>::ok(true);
+}

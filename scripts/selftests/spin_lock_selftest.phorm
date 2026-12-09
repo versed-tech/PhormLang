@@ -1,0 +1,44 @@
+// SpinLock (thread): a lock actors share. Eight actors each add 1 to a counter 300 times
+// with a plain read-modify-write under the lock, the critical section holding a loop so the
+// holder is preempted inside it (the reduction budget is about twenty loop iterations). The
+// count is exact only if no two actors were ever inside at once, and the run ends only if a
+// preempted holder got to release it.
+import std;
+import thread;
+import testkit;
+
+const int ACTORS = 8;
+const int ROUNDS = 300;
+
+SpinLock g_lock;
+i64 g_count = 0;
+size_t g_sink = 0;
+i64 g_inside = -1;
+int g_overlaps = 0;
+int[] g_done;
+
+actor adder(size_t id) {
+    for 0..ROUNDS : r {
+        SpinGuard g = &g_lock;
+        g_inside = i64(id);
+        const i64 before = g_count;
+        for 0..60 : k { g_sink += k; }
+        if (g_inside != i64(id)) { ++g_overlaps; }
+        g_count = before + 1;
+    }
+    g_done[id] = 1;
+}
+
+function main() -> int {
+    expect_checks(3);
+    resize(g_done, ACTORS);
+    actor<adder>*[] pool;
+    for 0..ACTORS : w { push(pool, spawn(adder, size_t(w))); }
+    bool ended = true;
+    for 0..ACTORS : w { if (!wait_for_actor(pool[w], 60000) || g_done[w] == 0) { ended = false; } }
+    int fails = 0;
+    fails += ok("every actor finished: a holder preempted inside the lock still released it", ended);
+    fails += eq_i("no actor saw another inside the critical section", g_overlaps, 0);
+    fails += ok(`the count is exact: {ACTORS} x {ROUNDS}`, g_count == i64(ACTORS * ROUNDS));
+    return fails;
+}

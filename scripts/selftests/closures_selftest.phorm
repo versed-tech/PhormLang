@@ -1,0 +1,249 @@
+// Self-test: closures. Covers capture (single/multiple/param/value-semantics/
+// mixed), globals reached directly (read, write, current value, a shadowing
+// local), immediate
+// invocation, control flow / loop bodies, multiple + nested closures, passing
+// as an argument, returning a closure from a function, multiple calls, void
+// return via pointer, the stack-spilled closure-param regressions (5th/7th
+// param, forwarded through nested generics, needsCleanup param before it), and
+// a generic call inside a void closure body; a closure's or lambda's local, parameter and capture
+// whose address is taken only on a path not run, read on the other.
+import array;
+import testkit;
+
+int g_val = 10;
+int g_a2 = 10;
+int g_b2 = 20;
+int g_base = 30;
+
+// A global of an OWNING type (copy ctor / destructor), referenced from a
+// closure that is then copied.
+string g_owned;
+int g_seen_len = -1;
+function _record_len(int n) -> void { g_seen_len = n; }
+
+// Globals are never captured: a closure body reaches them directly.
+int g_count = 0;
+int g_live = 0;
+string g_shadow = "global";
+
+function applyClosure(closure(int) -> int f, int x) -> int { return f(x); }
+function makeAdder(int n) -> closure(int) -> int { return closure(int x) -> int { return x + n; }; }
+function makeMultiplier(int n) -> closure(int) -> int { return closure(int x) -> int { return x * n; }; }
+
+function<C> apply5(int a, int b, int c, int d, C comp) -> bool { return comp(a, b); }
+function<C> inner5(int a, int b, int c, int d, C comp) -> bool { return comp(a, b); }
+function<C> outer5(int a, int b, int c, int d, C comp) -> bool { return inner5(a, b, c, d, comp); }
+function<C> apply7(int a, int b, int c, int d, int e, int f, C comp) -> int { if (comp(a, b)) { return 1; } return 0; }
+function<T, C> apply_arr(T arr, int lo, int hi, C comp) -> bool { return comp(lo, hi); }
+
+// A parameter named like a function: used as a value in a closure it is the
+// parameter, and is captured -- even though a function of that name is visible;
+// called, the name is still the function's.
+function shadow_price(int a, int b) -> int { return a * b; }
+function shifted_by(int shadow_price) -> int {
+    auto add = closure(int x) -> int { return x + shadow_price; };
+    return add(1);
+}
+function calls_the_function(int shadow_price) -> int {
+    auto mul = closure(int x) -> int { return shadow_price(x, 2); };
+    return mul(21);
+}
+
+function main() -> int {
+    int fails = 0;
+
+    fails += eq_i("a captured parameter named like a function", shifted_by(41), 42);
+    fails += eq_i("the same name called is the function", calls_the_function(5), 42);
+
+    // --- capture ---
+    int csx = 10;
+    auto addX = closure(int y) -> int { return csx + y; };
+    fails += eq_i("capture single variable", addX(32), 42);
+    int ca = 10; int cb = 20; int cc = 12;
+    auto csum = closure() -> int { return ca + cb + cc; };
+    fails += eq_i("capture multiple variables", csum(), 42);
+    int mult = 6;
+    auto multiply = closure(int x) -> int { return x * mult; };
+    fails += eq_i("capture with parameter", multiply(7), 42);
+    int vsx = 42;
+    auto getX = closure() -> int { return vsx; };
+    vsx = 100;
+    fails += eq_i("capture value semantics (by value)", getX(), 42);
+
+    // --- immediate invocation ---
+    int off = 40;
+    fails += eq_i("immediate invocation", closure(int x) -> int { return x + off; }(2), 42);
+
+    // --- control flow / loop bodies ---
+    int threshold = 50;
+    auto clamp = closure(int x) -> int { if (x > threshold) { return threshold; } return x; };
+    fails += eq_i("closure with control flow", clamp(42), 42);
+    int factor = 2;
+    auto sumDoubled = closure(int n) -> int { int total = 0; for 1..=n: i { total += i * factor; } return total; };
+    fails += eq_i("closure with loop", sumDoubled(6), 42);
+
+    // --- multiple + nested ---
+    int ma = 10; int mb = 32;
+    auto useA = closure() -> int { return ma; };
+    auto useB = closure() -> int { return mb; };
+    fails += eq_i("multiple closures different captures", useA() + useB(), 42);
+    int nx = 2;
+    auto outer = closure(int y) -> int { int z = 3; auto inner = closure(int w) -> int { return nx * z * w; }; return inner(y); };
+    fails += eq_i("nested closures", outer(7), 42);
+
+    // --- passed / returned / multiple calls ---
+    int aoff = 35;
+    auto addOffset = closure(int x) -> int { return x + aoff; };
+    fails += eq_i("closure passed as argument", applyClosure(addOffset, 7), 42);
+    // A call's closure, never bound: a statement temporary, destroyed through its handle (the
+    // drop spilled the handle and passed THAT slot's address, so the destructor freed a frame
+    // address).
+    fails += eq_i("a returned closure passed straight on", applyClosure(makeAdder(4), 1), 5);
+    auto add40 = makeAdder(40);
+    fails += eq_i("closure returned from function", add40(2), 42);
+    int base = 10;
+    auto add = closure(int x) -> int { return base + x; };
+    fails += eq_i("multiple calls same closure", add(10) + add(12), 42);
+    auto times7 = makeMultiplier(7);
+    fails += eq_i("capture function parameter (returned closure)", times7(6), 42);
+
+    // --- void return via pointer ---
+    int vr = 0; int inc = 42;
+    auto addToResult = closure(int* p) -> void { *p = *p + inc; };
+    addToResult(&vr);
+    fails += eq_i("void return type closure", vr, 42);
+
+    // --- globals are reached directly, never captured ---
+    auto gadd = closure(int x) -> int { return g_val + x; };
+    fails += eq_i("read a global", gadd(32), 42);
+    auto gsum = closure(int x) -> int { return g_a2 + g_b2 + x; };
+    fails += eq_i("read multiple globals", gsum(12), 42);
+    int localAdd = 12;
+    auto combine = closure() -> int { return g_base + localAdd; };
+    fails += eq_i("mix of captured local and global", combine(), 42);
+    auto bump = closure() -> void { g_count = g_count + 1; };
+    bump(); bump(); bump();
+    fails += eq_i("a closure's write updates the global", g_count, 3);
+    g_live = 10;
+    auto peek = closure() -> int { return g_live; };
+    g_live = 20;
+    fails += eq_i("a closure reads the global's current value", peek(), 20);
+    {
+        // A local shadowing a global of ANOTHER type is what gets captured; the
+        // capture set once took the global's binding for the shared name.
+        int g_shadow = 41;
+        auto sh = closure() -> int { return g_shadow + 1; };
+        fails += eq_i("a local shadowing a global is the capture", sh(), 42);
+    }
+
+    // --- stack-spilled closure params (regressions) ---
+    int t5 = 5;
+    fails += ok("5th param stack-spilled closure", apply5(3, 7, 0, 0, closure(int a, int b) -> bool { return a + b > t5; }));
+    fails += ok("5th param forwarded through nested generics", outer5(3, 7, 0, 0, closure(int a, int b) -> bool { return a + b > t5; }));
+    int t7 = 100;
+    fails += eq_i("7th param deeply stack-spilled", apply7(3, 7, 0, 0, 0, 0, closure(int a, int b) -> bool { return a + b + t7 > 100; }), 1);
+    int[] arr = [1, 2, 3];
+    fails += ok("needsCleanup param before stack-spilled closure", apply_arr(arr, 3, 7, closure(int a, int b) -> bool { return a + b > t5; }));
+
+    // --- generic call inside void closure body (return-type bleed regression) ---
+    int hit = 0;
+    auto run = closure() -> void { int[] a; push(a, 7); push(a, 9); };
+    run();
+    hit = 42;
+    fails += eq_i("generic call inside void closure body", hit, 42);
+
+    // --- a closure must not disturb the ENCLOSING body's address-taken set ---
+    //
+    // The address-taken set is per-function state, seeded by a scan over the
+    // function's body, and the reset at the start of every function body clears
+    // it. A closure body is generated MID-WAY through the enclosing function, so
+    // unless the saved/restored IRGen context includes that set, the closure's
+    // scan overwrites main's and every LATER `&x` in main loses its stack home:
+    // the victim is register-homed and spilled at the &-site, and with the
+    // &-site in a loop (under a branch, so it does not dominate the back edge)
+    // each iteration re-stores the stale entry value -- 1 rather than 3.
+    //
+    // The closure need not be CALLED or touch the victim -- only exist, generated
+    // before the `&x`. The closure below is deliberately unrelated to `acc`.
+    {
+        int unrelated = 0;
+        int* up = &unrelated;
+        closure() -> void noop = closure() -> void { *up = *up + 1; };
+        noop();
+
+        i64 acc = 0;
+        int i = 0;
+        while (i < 6) {
+            if (i % 2 == 0) {
+                i64* p = &acc;
+                *p = *p + i64(1);
+            }
+            ++i;
+        }
+        fails += eq_i("closure does not clobber the enclosing address-taken set",
+                      int(acc), 3);
+        fails += eq_i("the unrelated closure still ran", unrelated, 1);
+    }
+
+    // A closure reading a global whose type OWNS storage, then COPIED (the env
+    // deep copy `spawn_thread` makes). Asserts the content read, not just the
+    // absence of a crash.
+    {
+        g_owned = "abc";
+        g_seen_len = -1;
+        closure() -> void cap = closure() -> void { _record_len(int(len(g_owned))); };
+        closure() -> void capCopy = cap;      // deep-copies the env
+        capCopy();
+        fails += eq_i("an owning global read survives a closure copy", g_seen_len, 3);
+        g_seen_len = -1;
+        cap();
+        fails += eq_i("the original closure still reads it", g_seen_len, 3);
+    }
+
+    // --- a capture of every width and class reads back as its own type ---
+    {
+        i8 wa = -5; u8 wb = 200; u16 wc = 60000; u32 wd = 2147483648; i64 we = -9000000000;
+        bool wf = true; float wx = 1.5f; double wy = -2.25;
+        int target = 77;
+        int* wp = &target;
+        auto widths = closure() -> int {
+            int bad = 0;
+            i64 sa = wa;
+            if (wa != -5 || sa != -5) { bad += 1; }
+            i64 zb = wb;
+            if (wb != 200 || zb != 200) { bad += 2; }
+            if (wc != 60000) { bad += 4; }
+            u64 wide = wd;
+            if (wide != 2147483648) { bad += 8; }
+            if (we != -9000000000) { bad += 16; }
+            if (!wf) { bad += 32; }
+            if (wx != 1.5f) { bad += 64; }
+            if (wy != -2.25) { bad += 128; }
+            if (*wp != 77) { bad += 256; }
+            return bad;
+        };
+        fails += eq_i("captures of every width and class", widths(), 0);
+    }
+
+    // A variable whose address is taken only on a path not run: its value read on the other path.
+    // A closure, lambda or coroutine body got no address-taken pre-scan, so the variable lived in
+    // a register until the &-site spilled it, and the read past it found the slot unwritten
+    // (BotCrucible's poker_handhq sized every Full Tilt table from 0xCCCC...).
+    {
+        const int zero = 0;
+        fails += eq_i("a closure's local, its address taken on a path not run",
+                      applyClosure(closure(int v) -> int { int n = v + zero; if (n <= 0) { _poke(&n); } return n; }, 6), 6);
+        fails += eq_i("a closure's parameter, likewise",
+                      applyClosure(closure(int v) -> int { if (v + zero <= 0) { _poke(&v); } return v; }, 7), 7);
+        int captured = 8;
+        fails += eq_i("a closure's capture, likewise",
+                      applyClosure(closure(int v) -> int { if (v > zero) { _poke(&captured); } return captured; }, 0), 8);
+        fails += eq_i("a lambda's local, likewise",
+                      applyLambda(lambda(int v) -> int { int m = v; if (m <= 0) { _poke(&m); } return m; }, 9), 9);
+    }
+
+    return fails;
+}
+
+function _poke(int* p) -> void { *p = 1; }
+function applyLambda(lambda(int) -> int f, int x) -> int { return f(x); }

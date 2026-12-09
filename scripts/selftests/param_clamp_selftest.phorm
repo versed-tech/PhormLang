@@ -1,0 +1,79 @@
+// Self-test: a CONDITIONALLY REASSIGNED PARAMETER keeps its incoming value.
+//
+// (-O2, interpreter AND JIT, so a shared IR transform rather than codegen.)
+//
+// A parameter ARRIVES at a function, so `ReachingDefs` needs a synthetic entry
+// definition for it (carrying no value). Without one, clamping it
+//
+//     if (w < 0) { w = 0; }
+//
+// leaves the untaken path contributing no def: `getDefsReachingUse` answers with
+// exactly the `MOV_RI w, 0`, and const_prop / copy_prop read "one reaching def"
+// as "the value is known" and fold every later use of `w` to zero.
+//
+// It takes TWO passes to appear: the first ConstProp/DCE round collapses
+// `mov w, tmp; mov tmp, 0` into `MOV_RI w, 0`, and only the second sees a
+// constant to fold.
+import string;
+import array;
+import testkit;
+
+struct Sized { i32 w; i32 h; u8[] cov; };
+
+// The exact shape that crashed: clamp, store into fields, then use the clamped
+// values in a product passed as a call argument, from an NRVO struct return.
+// Removing ANY of those four made it compile correctly, which is why the test
+// keeps all four rather than the smallest thing that is wrong today.
+function make(i32 w, i32 h) -> Sized {
+    Sized r;
+    if (w < 0) { w = 0; }
+    if (h < 0) { h = 0; }
+    r.w = w;
+    r.h = h;
+    resize(r.cov, size_t(w) * size_t(h));
+    return r;
+}
+
+function clamp_one(i32 w) -> i32 {
+    if (w < 0) { w = 0; }
+    return w;
+}
+
+function area(i32 w, i32 h) -> size_t {
+    if (w < 0) { w = 0; }
+    if (h < 0) { h = 0; }
+    return size_t(w) * size_t(h);
+}
+
+// The parameter reassigned on BOTH arms, which must still fold to neither.
+function pick(i32 w) -> i32 {
+    if (w < 0) { w = 0 - w; }
+    else { w = w + 1; }
+    return w;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    fails += eq_i("a clamped parameter keeps a positive value", clamp_one(13), 13);
+    fails += eq_i("and still clamps a negative one", clamp_one(i32(0 - 5)), 0);
+
+    fails += eq_i("two clamped parameters multiply", int(area(13, 16)), 208);
+    fails += eq_i("with one negative", int(area(i32(0 - 3), 16)), 0);
+
+    fails += eq_i("both arms assigning still reads the argument", pick(7), 8);
+    fails += eq_i("and the other arm", pick(i32(0 - 7)), 7);
+
+    // The original crash: the size reached `resize` as a real product rather
+    // than as a folded zero.
+    Sized a = make(13, 16);
+    fails += eq_i("the struct kept its width", a.w, 13);
+    fails += eq_i("and its height", a.h, 16);
+    fails += eq_i("and sized its buffer from the product", int(len(a.cov)), 208);
+
+    Sized b = make(i32(0 - 4), 16);
+    fails += eq_i("a clamped-to-zero width gives an empty buffer", int(len(b.cov)), 0);
+    fails += eq_i("and a zero width", b.w, 0);
+
+    return fails;
+}

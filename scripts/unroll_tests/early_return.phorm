@@ -1,0 +1,8 @@
+import string;
+function ff(int target) -> int {
+    int<10> a = noinit;
+    for 0..10 : i { a[i] = int(i) * int(i); }
+    for 0..10 : i { if (a[i] == target) { return int(i); } }
+    return -1;
+}
+function main() -> int { print(`r={ff(36)}`); return 0; }

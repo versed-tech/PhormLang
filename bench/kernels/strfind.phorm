@@ -1,0 +1,46 @@
+// String-find kernel -- bench tool input (pure module, no imports).
+//
+// Naive O(n*m) substring search over caller-allocated buffers. NO
+// SSO, NO string struct ; just (char*, int) pairs. Hot loop = nested
+// compare with two early-exit branches -- a code shape the existing
+// matmul/sha1/fib/shuffle/sort family doesn't really hit (string
+// pointer-walk + branch-heavy match attempt).
+
+// Returns the index of the first occurrence of `n[0..nlen)` in
+// `h[0..hlen)`, or -1 if not present.
+export function s_find(char* h, int hlen, char* n, int nlen) -> int {
+    if (nlen == 0) { return 0; }
+    if (nlen > hlen) { return -1; }
+    int last = hlen - nlen;
+    for 0..last + 1 : i {
+        int j = 0;
+        while (j < nlen && h[i + j] == n[j]) { ++j; }
+        if (j == nlen) { return i; }
+    }
+    return -1;
+}
+
+// Run s_find `iters` times scanning the whole haystack for a needle the
+// caller has arranged to be absent, so every call walks the full haystack.
+// Returns a checksum so the caller can verify codegen equivalence.
+//
+// How far each position gets before mismatching is a property of the caller's
+// DATA, which this module never sees. The distinction is not pedantic -- the
+// average inner-`while` trip
+// count is exactly what a codegen change trading setup cost against
+// inner-loop cost gets judged on, and the same LSR build scores +3.3% on a
+// 2-trip input and -4.8% on an 8-trip one. bench/harness.phorm supplies both,
+// as `strfind` and `strfind_deep`; the arithmetic is documented there.
+//
+// The haystack is shortened by `it & 7` per call, which is load-bearing: `s_find`
+// is pure, so with invariant arguments a compiler may run it ONCE and multiply --
+// gcc does, and reports a 218x "win" that is one search against 500.
+// Eight distinct lengths beat any unroll factor; the work moves under 0.02%.
+// Must stay IDENTICAL to bench/kernels/cpp/strfind.cpp.
+export function s_find_all_misses(char* h, int hlen, char* n, int nlen, int iters) -> i64 {
+    i64 sum = 0;
+    for 0..iters : it {
+        sum += s_find(h, hlen - (it & 7), n, nlen);
+    }
+    return sum;
+}

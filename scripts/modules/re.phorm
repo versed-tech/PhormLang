@@ -1,0 +1,733 @@
+// re.phorm -- PCRE2 through FFI, with the `re_/pattern/flags` literal. The language's
+// regex engine is the `regex` module; this one is for programs that want PCRE2 itself,
+// and the oracle `regex` is validated against (regex_conformance).
+//
+// This module talks to pcre2-8.dll directly via FFI — no C++ wrappers,
+// no compiler-side regex infrastructure. PCRE2's internal allocations
+// are routed through a `pcre2_general_context` bound to phorm_alloc /
+// phorm_free, so the runtime allocator tracks every byte. Match-data
+// handles are wrapped in an RAII type so scope exit frees them.
+
+import memory;
+import string;
+import array;
+
+// =============================================================================
+// PCRE2 FFI bindings
+//
+// pcre2-8.dll exports its 8-bit width API with the `_8` suffix. All
+// opaque PCRE2 handles (compiled patterns, match data, contexts) come
+// through as `u8*` — Phorm's void-pointer equivalent.
+// =============================================================================
+
+#from #if (PLATFORM == "Windows") "pcre2-8" #else "libpcre2-8.so.0" #endif {
+    extern function pcre2_compile_8(
+        const u8* pattern, size_t length, u32 options,   // PCRE2_SPTR: read-only
+        int* errorcode, size_t* erroroffset, u8* ccontext
+    ) -> u8* as _pcre2_compile;
+
+    extern function pcre2_code_free_8(u8* code) -> void as _pcre2_code_free;
+
+    // JIT-compile an already-compiled pattern. Returns 0 on success,
+    // negative on failure (JIT unsupported in this build / pattern
+    // feature JIT can't handle / OOM). Non-fatal: pcre2_match falls
+    // back to the interpreter automatically when no JIT code attached.
+    extern function pcre2_jit_compile_8(
+        u8* code, u32 options
+    ) -> int as _pcre2_jit_compile;
+
+    extern function pcre2_match_data_create_from_pattern_8(
+        u8* code, u8* gcontext
+    ) -> u8* as _pcre2_match_data_create_from_pattern;
+
+    extern function pcre2_match_data_free_8(u8* data) -> void as _pcre2_match_data_free;
+
+    extern function pcre2_match_8(
+        u8* code, u8* subject, size_t length,
+        size_t offset, u32 options,
+        u8* match_data, u8* mcontext
+    ) -> int as _pcre2_match;
+
+    extern function pcre2_substitute_8(
+        u8* code, u8* subject, size_t length,
+        size_t startoffset, u32 options,
+        u8* match_data, u8* mcontext,
+        u8* replacement, size_t rlength,
+        u8* outputbuffer, size_t* outlengthptr
+    ) -> int as _pcre2_substitute;
+
+    extern function pcre2_pattern_info_8(
+        u8* code, u32 what, u8* where
+    ) -> int as _pcre2_pattern_info;
+
+    extern function pcre2_get_ovector_pointer_8(
+        u8* match_data
+    ) -> size_t* as _pcre2_get_ovector_pointer;
+
+    extern function pcre2_get_error_message_8(
+        int errorcode, u8* buffer, size_t bufflen
+    ) -> int as _pcre2_get_error_message;
+
+    extern function pcre2_general_context_create_8(
+        function_ptr(size_t, u8*) -> u8* alloc_fn,
+        function_ptr(u8*, u8*) -> void free_fn,
+        u8* memory_data
+    ) -> u8* as _pcre2_general_context_create;
+
+    extern function pcre2_compile_context_create_8(
+        u8* gcontext
+    ) -> u8* as _pcre2_compile_context_create;
+}
+
+// =============================================================================
+// PCRE2 option-flag constants (subset — extend as we wire more API surface)
+// =============================================================================
+
+export const u32 PCRE2_CASELESS                   = u32(0x00000008);
+export const u32 PCRE2_DOTALL                     = u32(0x00000020);
+export const u32 PCRE2_EXTENDED                   = u32(0x00000080);
+export const u32 PCRE2_MULTILINE                  = u32(0x00000400);
+export const u32 PCRE2_UCP                        = u32(0x00020000);
+export const u32 PCRE2_UTF                        = u32(0x00080000);
+export const u32 PCRE2_SUBSTITUTE_GLOBAL          = u32(0x00000100);
+export const u32 PCRE2_SUBSTITUTE_OVERFLOW_LENGTH = u32(0x00001000);
+export const u32 PCRE2_JIT_COMPLETE               = u32(0x00000001);
+export const int PCRE2_ERROR_NOMATCH              = -1;
+export const int PCRE2_ERROR_NOMEMORY             = -48;
+export const u32 PCRE2_INFO_CAPTURECOUNT          = u32(4);
+
+// =============================================================================
+// Memory adapters for PCRE2's allocator hook
+//
+// pcre2_general_context_create takes a (size_t, void*) → void* allocator
+// and a (void*, void*) → void free callback, both with an extra
+// `memory_data` ctx slot we don't use. Adapt them to phorm's alloc /
+// free so PCRE2-internal allocations (compiled patterns, match data,
+// ovector buffers) live in the same heap the runtime tracker watches.
+// =============================================================================
+
+function _pcre2_alloc_adapter(size_t n, u8* ctx) -> u8* {
+    return alloc(n);
+}
+
+function _pcre2_free_adapter(u8* ptr, u8* ctx) -> void {
+    free(ptr);
+}
+
+// The adapters as function_ptr values, for the PCRE2 context wiring
+// below (disabled; see there).
+function_ptr(size_t, u8*) -> u8* _pcre2_alloc_fp = _pcre2_alloc_adapter;
+function_ptr(u8*, u8*)    -> void _pcre2_free_fp  = _pcre2_free_adapter;
+
+// =============================================================================
+// PCRE2 general context — bound to phorm_alloc / phorm_free, created
+// lazily on first use. Initializing this as a top-level global with
+// an FFI-call initializer fails today: IRGen's name resolution for
+// global initializer expressions doesn't see extern callables.
+// Lazy init keeps the work zero-cost when no regex is ever used and
+// sidesteps the resolver gap.
+// =============================================================================
+
+// PCRE2 context wiring — TEMPORARILY DISABLED.
+//
+// Both contexts are intended to be lazy-initialized on first use,
+// binding PCRE2's general and compile contexts to phorm_alloc /
+// phorm_free so the runtime allocator tracks every PCRE2-internal
+// byte. The wiring is correct (general context for runtime allocs,
+// compile context wrapping general for compile-time), but enabling
+// it makes pcre2_match fail (returns negative without populating
+// match data).
+//
+// Suspected cause: Phorm function values passed as function_ptr
+// across FFI aren't C-ABI-callable from PCRE2's internal code.
+// PCRE2 stores the alloc/free pointers and invokes them with C
+// calling convention; if Phorm's function-pointer values aren't
+// emitted as direct C-callable addresses (i.e., no trampoline), the
+// internal alloc/free calls land somewhere bad and PCRE2 silently
+// fails. Needs compiler work to emit C-ABI trampolines for Phorm
+// functions used as callbacks. Until then, pass null to use PCRE2's
+// default malloc/free for internal allocations.
+//
+// u8* g_pcre2_general_ctx = null;
+// u8* g_pcre2_compile_ctx = null;
+//
+// function _pcre2_ctx() -> u8* {
+//     if (g_pcre2_general_ctx ==@ null) {
+//         g_pcre2_general_ctx =@ _pcre2_general_context_create(
+//             _pcre2_alloc_fp, _pcre2_free_fp, null);
+//     }
+//     return g_pcre2_general_ctx;
+// }
+//
+// function _pcre2_ccx() -> u8* {
+//     if (g_pcre2_compile_ctx ==@ null) {
+//         g_pcre2_compile_ctx =@ _pcre2_compile_context_create(_pcre2_ctx());
+//     }
+//     return g_pcre2_compile_ctx;
+// }
+
+function _pcre2_ctx() -> u8* { return null; }
+function _pcre2_ccx() -> u8* { return null; }
+
+// =============================================================================
+// Flag-string parsing — translates "im" / "s" / etc. to PCRE2 option bits.
+// =============================================================================
+
+function _re_parse_flags(const char* flags, size_t n) -> u32 {
+    u32 opts = 0;
+    size_t i = 0;
+    while (i < n) {
+        char c = *(flags +@ i);
+        if (c == 'i')      opts |= PCRE2_CASELESS;
+        else if (c == 'm') opts |= PCRE2_MULTILINE;
+        else if (c == 's') opts |= PCRE2_DOTALL;
+        else if (c == 'x') opts |= PCRE2_EXTENDED;
+        // Unicode: the pattern and subject are UTF-8, and \w \d \s \b and the POSIX classes
+        // use Unicode properties -- the oracle for `regex` in Unicode mode.
+        else if (c == 'u') opts |= PCRE2_UTF | PCRE2_UCP;
+        ++i;
+    }
+    return opts;
+}
+
+// JIT-compile a freshly-compiled pattern in place and pass it through.
+// PCRE2's JIT is a large speedup (interpreted matching is the slow
+// path) and `pcre2_match` / `pcre2_substitute` transparently dispatch
+// to the JIT-generated code when it's attached — no match-site change
+// needed. Failure is non-fatal: if this PCRE2 build lacks JIT, or the
+// pattern uses a construct the JIT can't handle, the return is
+// negative and the interpreter path is used automatically, so the
+// result is discarded. Null code (compile failed) passes straight
+// through. NOTE: the default JIT machine stack (~32 KiB) is used; a
+// pathological pattern on a huge subject could hit
+// PCRE2_ERROR_JITSTACKLIMIT (callers already treat rc<0 as no-match /
+// error). A per-thread custom JIT stack is a future hardening step,
+// deferred because a shared stack is not thread-safe under the actor
+// runtime.
+function _re_jit(u8* code) -> u8* {
+    if (code !=@ null) {
+        _pcre2_jit_compile(code, PCRE2_JIT_COMPLETE);
+    }
+    return code;
+}
+
+// =============================================================================
+// Re — compiled regex (owns the PCRE2 compiled pattern)
+// =============================================================================
+
+export struct Re {
+    u8* compiled;
+    string pattern;
+    string flags;
+}
+
+function Re(char* pattern, char* flags) -> Re {
+    Re out;
+    size_t plen = cstr_len(pattern);
+    size_t flen = cstr_len(flags);
+    u32 opts = _re_parse_flags(flags, flen);
+    int errorcode = 0;
+    size_t erroroffset = 0;
+    out.compiled =@ _re_jit(_pcre2_compile(
+        pattern, plen, opts,
+        &errorcode, &erroroffset,
+        _pcre2_ccx()));
+    out.pattern = pattern;
+    out.flags = flags;
+    return out;
+}
+
+// Copy constructor — recompiles the pattern so source and destination
+// each own their own pcre2_code*. Without this, field-wise copy would
+// share `compiled` and the second destructor would double-free.
+function Re(const Re* src) -> Re {
+    Re out;
+    out.pattern = src.pattern;
+    out.flags = src.flags;
+    size_t flen = len(src.flags);
+    u32 opts = _re_parse_flags(data(src.flags), flen);
+    int errorcode = 0;
+    size_t erroroffset = 0;
+    out.compiled =@ _re_jit(_pcre2_compile(
+        data(src.pattern), len(src.pattern), opts,
+        &errorcode, &erroroffset,
+        _pcre2_ctx()));
+    return out;
+}
+
+// Move constructor — bit-swap with the zero-filled `out`, leaving
+// `src` zeroed so its destructor is a no-op. `swap<T>` (from
+// memory.phorm, transitively imported) does a memcpy-based exchange
+// that bypasses copy-ctor / dtor and is the only correct shape for
+// moving a struct with non-trivial fields.
+function Re(Re&& src) -> Re {
+    Re out;
+    swap(&out, &src);
+    return out;
+}
+
+// Nulled after the free: a destructor must leave its value safe to drop again (the
+// RAII contract drop elaboration relies on -- a repeat drop is a null-drop).
+destructor Re {
+    if (this.compiled !=@ null) {
+        _pcre2_code_free(this.compiled);
+        this.compiled =@ null;
+    }
+}
+
+// =============================================================================
+// ReGlobal — same FFI plumbing as Re, distinct type. The sigil
+// handler emits a `ReGlobal(...)` constructor call when the flag
+// string contains 'g', so `text =~ re_/.../g` dispatches to the
+// `(string*, ReGlobal) -> Array<ReMatch>` overload (returning every
+// match for container-for iteration), while `text =~ re_/.../`
+// dispatches to `(string*, Re) -> bool` (just the existence test).
+//
+// The two types diverge only in operator selection — the compiled
+// pattern, lifetime, and destructor logic are identical. Duplicated
+// rather than wrapped to keep copy/move ctor semantics straightforward.
+// =============================================================================
+
+export struct ReGlobal {
+    u8* compiled;
+    string pattern;
+    string flags;
+}
+
+function ReGlobal(char* pattern, char* flags) -> ReGlobal {
+    ReGlobal out;
+    size_t plen = cstr_len(pattern);
+    size_t flen = cstr_len(flags);
+    u32 opts = _re_parse_flags(flags, flen);
+    int errorcode = 0;
+    size_t erroroffset = 0;
+    out.compiled =@ _re_jit(_pcre2_compile(
+        pattern, plen, opts,
+        &errorcode, &erroroffset,
+        _pcre2_ccx()));
+    out.pattern = pattern;
+    out.flags = flags;
+    return out;
+}
+
+function ReGlobal(const ReGlobal* src) -> ReGlobal {
+    ReGlobal out;
+    out.pattern = src.pattern;
+    out.flags = src.flags;
+    size_t flen = len(src.flags);
+    u32 opts = _re_parse_flags(data(src.flags), flen);
+    int errorcode = 0;
+    size_t erroroffset = 0;
+    out.compiled =@ _re_jit(_pcre2_compile(
+        data(src.pattern), len(src.pattern), opts,
+        &errorcode, &erroroffset,
+        _pcre2_ccx()));
+    return out;
+}
+
+function ReGlobal(ReGlobal&& src) -> ReGlobal {
+    ReGlobal out;
+    swap(&out, &src);
+    return out;
+}
+
+destructor ReGlobal {
+    if (this.compiled !=@ null) {
+        _pcre2_code_free(this.compiled);
+        this.compiled =@ null;
+    }
+}
+
+// =============================================================================
+// ReMatchData — RAII wrapper around pcre2_match_data*. The
+// pcre2_match_8 call needs a match-data buffer allocated against the
+// compiled pattern; this struct owns it and frees it on scope exit.
+// =============================================================================
+
+struct ReMatchData {
+    u8* data;
+}
+
+function ReMatchData(u8* compiled) -> ReMatchData {
+    ReMatchData out;
+    out.data =@ _pcre2_match_data_create_from_pattern(compiled, _pcre2_ctx());
+    return out;
+}
+
+destructor ReMatchData {
+    if (this.data !=@ null) {
+        _pcre2_match_data_free(this.data);
+        this.data =@ null;
+    }
+}
+
+// =============================================================================
+// ReMatch — one match's offsets plus capture groups (full match at [0],
+// captures at [1..]).
+//
+// Capture groups are `string_view`s into the caller's subject storage.
+// **Lifetime contract:** a ReMatch's groups remain valid only while the
+// original subject is alive. `find` / `find_all` take the subject
+// by pointer to make the dependency explicit — callers pass an lvalue
+// and auto-ref does the rest.
+// =============================================================================
+
+export struct ReMatch {
+    bool matched;
+    size_t start;
+    size_t end;
+    Array<string_view> groups;
+}
+
+// Read the i-th size_t element from an ovector (size_t* pointer, byte
+// arithmetic). PCRE2's ovector layout: [start0, end0, start1, end1, ...]
+// where pair `i` is the start/end of capture group `i` (with group 0 =
+// the full match).
+function _ovec_at(size_t* ovector, size_t i) -> size_t {
+    return *size_t*(u8*(ovector) +@ i * 8);
+}
+
+// Populate a ReMatch from the match_data buffer of a successful
+// pcre2_match call. `rc` is pcre2_match's return value (group count,
+// including the full match at index 0).
+function _re_fill_match(ReMatch* m, u8* match_data, char* subj, int rc) -> void {
+    m.matched = true;
+    size_t* ov = _pcre2_get_ovector_pointer(match_data);
+    size_t pairs = rc;
+    m.start = _ovec_at(ov, 0);
+    m.end   = _ovec_at(ov, 1);
+    size_t i = 0;
+    while (i < pairs) {
+        size_t s = _ovec_at(ov, i * 2);
+        size_t e = _ovec_at(ov, i * 2 + 1);
+        push(m.groups, string_view(subj +@ s, e - s));
+        ++i;
+    }
+}
+
+// =============================================================================
+// Public API
+// =============================================================================
+
+// Canonical raw-pointer match / find / find_all impls. The public
+// overloads (string* and char*) each extract (char* ptr, size_t len)
+// from their arg shape and delegate here. The compiled pattern is
+// passed as a borrowed `u8*` (NOT a Re value) so the helpers can be
+// reused by ReGlobal's operator overloads without synthesizing a Re
+// wrapper that would double-free `compiled` on destruction.
+
+function _re_match_raw(u8* compiled, char* subj, size_t subj_len) -> bool {
+    if (compiled ==@ null) return false;
+    ReMatchData md = compiled;
+    int rc = _pcre2_match(
+        compiled, subj, subj_len,
+        0, 0, md.data, null);
+    return rc >= 0;
+}
+
+function _re_find_raw(u8* compiled, char* subj, size_t subj_len) -> ReMatch {
+    ReMatch m;
+    m.matched = false;
+    m.start = 0;
+    m.end   = 0;
+    if (compiled ==@ null) return m;
+
+    ReMatchData md = compiled;
+    int rc = _pcre2_match(
+        compiled, subj, subj_len,
+        0, 0, md.data, null);
+    if (rc < 0) return m;
+
+    _re_fill_match(&m, md.data, subj, rc);
+    return m;
+}
+
+function _re_find_all_raw(u8* compiled, char* subj, size_t subj_len) -> Array<ReMatch> {
+    Array<ReMatch> result;
+    if (compiled ==@ null) return result;
+
+    ReMatchData md = compiled;
+    size_t offset = 0;
+
+    while (offset <= subj_len) {
+        int rc = _pcre2_match(
+            compiled, subj, subj_len,
+            offset, 0, md.data, null);
+        if (rc < 0) break;
+
+        ReMatch m;
+        m.matched = false;
+        m.start = 0;
+        m.end   = 0;
+        _re_fill_match(&m, md.data, subj, rc);
+        push(result, m);
+
+        // Step past the match. Zero-length matches advance by one byte
+        // so we don't spin in place.
+        offset = m.end == m.start ? m.end + 1 : m.end;
+    }
+
+    return result;
+}
+
+// Split `subj` on every non-overlapping match of the pattern. Returns
+// the segments *between* matches (delimiters dropped) as string_views
+// into the caller's subject storage — same lifetime contract as
+// find. No matches => one element, the whole subject. Zero-length
+// matches advance one byte so the walk terminates.
+function _re_split_raw(u8* compiled, char* subj, size_t subj_len) -> Array<string_view> {
+    Array<string_view> result;
+    if (compiled ==@ null) return result;
+
+    ReMatchData md = compiled;
+    size_t offset = 0;
+    size_t seg_start = 0;
+
+    while (offset <= subj_len) {
+        int rc = _pcre2_match(
+            compiled, subj, subj_len,
+            offset, 0, md.data, null);
+        if (rc < 0) break;
+
+        size_t* ov = _pcre2_get_ovector_pointer(md.data);
+        size_t mstart = _ovec_at(ov, 0);
+        size_t mend   = _ovec_at(ov, 1);
+
+        push(result, string_view(subj +@ seg_start, mstart - seg_start));
+        seg_start = mend;
+        offset = mend == mstart ? mend + 1 : mend;
+    }
+
+    // Trailing segment after the last match (or the whole subject when
+    // there were no matches).
+    push(result, string_view(subj +@ seg_start, subj_len - seg_start));
+    return result;
+}
+
+// Plain match-or-not test. No capture extraction.
+
+export function match(string* s, Re r) -> bool {
+    return _re_match_raw(r.compiled, data(s), len(s));
+}
+
+export function match(char* s, Re r) -> bool {
+    return _re_match_raw(r.compiled, s, cstr_len(s));
+}
+
+// Find the first match (or matched=false if none). Captures are
+// `string_view`s into the caller's subject storage — for `char*`
+// literal subjects, that's rodata (lives forever); for `string*`
+// lvalues, the views remain valid only while the lvalue is alive.
+
+export function find(string* subject, Re r) -> ReMatch {
+    return _re_find_raw(r.compiled, data(subject), len(subject));
+}
+
+export function find(char* subject, Re r) -> ReMatch {
+    return _re_find_raw(r.compiled, subject, cstr_len(subject));
+}
+
+// Find all non-overlapping matches. Same lifetime contract as find.
+
+export function find_all(string* subject, Re r) -> Array<ReMatch> {
+    return _re_find_all_raw(r.compiled, data(subject), len(subject));
+}
+
+export function find_all(char* subject, Re r) -> Array<ReMatch> {
+    return _re_find_all_raw(r.compiled, subject, cstr_len(subject));
+}
+
+// Split the subject on the pattern. Segments are string_views into the
+// caller's subject storage; same lifetime contract as find.
+
+export function split(string* subject, Re r) -> Array<string_view> {
+    return _re_split_raw(r.compiled, data(subject), len(subject));
+}
+
+export function split(char* subject, Re r) -> Array<string_view> {
+    return _re_split_raw(r.compiled, subject, cstr_len(subject));
+}
+
+// Substitute matches of `r` in `subject` with `replacement`. `flags`
+// is the raw `u32` PCRE2 substitute-options bitmask — replace
+// passes 0 (replace first match), replace_all passes
+// PCRE2_SUBSTITUTE_GLOBAL.
+//
+// Calling pattern (PCRE2's standard idiom): first call with
+// PCRE2_SUBSTITUTE_OVERFLOW_LENGTH and a generous initial buffer; if
+// the output fits, we're done. If PCRE2 reports NOMEMORY, the
+// out_len has been written with the required size — reallocate and
+// call again without OVERFLOW_LENGTH.
+// Canonical substitute implementation — takes raw (char*, size_t)
+// pairs for subject and replacement to avoid forcing either through a
+// `string` parameter that would deep-copy. Each public overload below
+// extracts (char*, size_t) from its arg shape and delegates here.
+function _re_substitute_raw(u8* compiled, char* subj, size_t subj_len,
+                            char* repl, size_t repl_len,
+                            u32 base_flags) -> string {
+    string result;
+    if (compiled ==@ null) return result;
+
+    ReMatchData md = compiled;
+
+    // Generous first estimate: subject + replacement room + slack.
+    size_t buf_len = subj_len + repl_len + 64;
+    u8* buf = alloc(buf_len);
+    size_t out_len = buf_len;
+
+    int rc = _pcre2_substitute(
+        compiled, subj, subj_len, 0,
+        base_flags | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH,
+        md.data, null,
+        repl, repl_len,
+        buf, &out_len);
+
+    if (rc == PCRE2_ERROR_NOMATCH) {
+        free(buf);
+        // No matches — caller convention: return original subject.
+        result = string(subj, subj_len);
+        return result;
+    }
+
+    if (rc == PCRE2_ERROR_NOMEMORY) {
+        // out_len now holds the required size (including null).
+        free(buf);
+        buf =@ alloc(out_len);
+        size_t retry_len = out_len;
+        rc = _pcre2_substitute(
+            compiled, subj, subj_len, 0,
+            base_flags,
+            md.data, null,
+            repl, repl_len,
+            buf, &retry_len);
+        out_len = retry_len;
+    }
+
+    if (rc < 0) {
+        free(buf);
+        return result;   // empty string on error
+    }
+
+    // Success: out_len holds the substituted text length (excluding null).
+    result = string(buf, out_len);
+    free(buf);
+    return result;
+}
+
+// Four overloads cover every (string|char*) × (string|char*) shape
+// without copies — string lvalues go by pointer (auto-ref'd at the
+// call site), char* literals stay as raw pointers + cstr_len().
+
+export function replace(string* subject, Re r, string* replacement) -> string {
+    return _re_substitute_raw(r.compiled, data(subject), len(subject),
+                              data(replacement), len(replacement), 0);
+}
+
+export function replace(string* subject, Re r, char* replacement) -> string {
+    return _re_substitute_raw(r.compiled, data(subject), len(subject),
+                              replacement, cstr_len(replacement), 0);
+}
+
+export function replace(char* subject, Re r, string* replacement) -> string {
+    return _re_substitute_raw(r.compiled, subject, cstr_len(subject),
+                              data(replacement), len(replacement), 0);
+}
+
+export function replace(char* subject, Re r, char* replacement) -> string {
+    return _re_substitute_raw(r.compiled, subject, cstr_len(subject),
+                              replacement, cstr_len(replacement), 0);
+}
+
+export function replace_all(string* subject, Re r, string* replacement) -> string {
+    return _re_substitute_raw(r.compiled, data(subject), len(subject),
+                              data(replacement), len(replacement),
+                              PCRE2_SUBSTITUTE_GLOBAL);
+}
+
+export function replace_all(string* subject, Re r, char* replacement) -> string {
+    return _re_substitute_raw(r.compiled, data(subject), len(subject),
+                              replacement, cstr_len(replacement),
+                              PCRE2_SUBSTITUTE_GLOBAL);
+}
+
+export function replace_all(char* subject, Re r, string* replacement) -> string {
+    return _re_substitute_raw(r.compiled, subject, cstr_len(subject),
+                              data(replacement), len(replacement),
+                              PCRE2_SUBSTITUTE_GLOBAL);
+}
+
+export function replace_all(char* subject, Re r, char* replacement) -> string {
+    return _re_substitute_raw(r.compiled, subject, cstr_len(subject),
+                              replacement, cstr_len(replacement),
+                              PCRE2_SUBSTITUTE_GLOBAL);
+}
+
+// =============================================================================
+// `=~` / `!~` operator overloads for Re. Standard operator-resolution
+// (`tryResolveOperator`) runs before the type-checker's hardcoded
+// `t_regex` check in type_checker.cpp:3327, so these overloads win
+// for `string =~ Re` / `string !~ Re` without any compiler change.
+// =============================================================================
+
+// (force-recompile marker — change to invalidate compiler hash)
+export operator =~ (string s, Re r) -> bool {
+    return match(s, r);
+}
+
+export operator !~ (string s, Re r) -> bool {
+    return !match(s, r);
+}
+
+export operator =~ (char* s, Re r) -> bool {
+    return match(s, r);
+}
+
+export operator !~ (char* s, Re r) -> bool {
+    return !match(s, r);
+}
+
+// `=~` / `!~` for ReGlobal — same call shape as Re's but returning
+// every match (for container-for iteration) instead of a bool test.
+//
+// Reuses the raw helpers directly so callers don't pay a copy on the
+// subject lvalue; the operator's `string s` / `char* s` is by-value
+// because operators in Phorm don't auto-ref their LHS.
+
+export operator =~ (string s, ReGlobal r) -> Array<ReMatch> {
+    return _re_find_all_raw(r.compiled, data(s), len(s));
+}
+
+export operator !~ (string s, ReGlobal r) -> bool {
+    Array<ReMatch> ms = _re_find_all_raw(r.compiled, data(s), len(s));
+    return len(ms) == 0;
+}
+
+export operator =~ (char* s, ReGlobal r) -> Array<ReMatch> {
+    return _re_find_all_raw(r.compiled, s, cstr_len(s));
+}
+
+export operator !~ (char* s, ReGlobal r) -> bool {
+    Array<ReMatch> ms = _re_find_all_raw(r.compiled, s, cstr_len(s));
+    return len(ms) == 0;
+}
+
+// =============================================================================
+// `re_/pattern/flags`: the PCRE2 literal
+// =============================================================================
+//
+// The language's regex literals, bare `/.../` and `re/.../`, belong to the
+// `regex` module; this one is PCRE2's, so a program can import both. A `g` flag
+// makes a ReGlobal, otherwise an Re. The body and flags are spliced as char*,
+// which the quote substrate lifts to string literals. There is no failure path
+// here: a malformed pattern surfaces from PCRE2 at run time.
+function _re_sigil_lower(char* body_c, char* flags_c) -> Syntax {
+    string flags = flags_c;
+    if (find(flags, 'g') != NPOS) {
+        return quote { ReGlobal($body_c, $flags_c) };
+    }
+    return quote { Re($body_c, $flags_c) };
+}
+
+#literal re_ // lambda (char* body_c, char* flags_c) -> Syntax {
+    return _re_sigil_lower(body_c, flags_c);
+}

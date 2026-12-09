@@ -1,0 +1,1392 @@
+% Chapter 7: Memory Management
+
+\chapter{Memory Management}
+\label{ch:memory}
+
+Phorm provides explicit memory management without garbage collection. This chapter
+describes memory allocation, pointer operations, and automatic cleanup mechanisms.
+
+\section{Memory Model}
+
+\subsection{Memory Regions}
+
+Phorm programs use three memory regions:
+
+\begin{enumerate}
+    \item \textbf{Stack} --- Automatic storage for local variables and function frames
+    \item \textbf{Heap} --- Dynamic storage for explicitly allocated memory
+    \item \textbf{Global} --- Storage for global variables and read-only data (string literals stored as \texttt{char*} pointers to null-terminated data)
+\end{enumerate}
+
+\subsection{Values, Owned Storage and Handles}
+
+Every Phorm type is a value type: a variable holds its data inline. There are no reference
+types. Some values own heap storage through a pointer they hold, and a few are handles.
+
+\subsubsection{Values}
+
+\begin{itemize}
+    \item \textbf{Primitives}: \texttt{int}, \texttt{float}, \texttt{bool}, \texttt{char}, etc.
+    \item \textbf{Structs}: Field data stored contiguously (no indirection)
+    \item \textbf{Enums}: Tag and payload stored contiguously
+    \item \textbf{Buffers} (\texttt{T<N>}): fixed-size arrays, stored inline
+\end{itemize}
+
+Small values ($\leq$8 bytes) can be passed in registers as packed 64-bit values.
+Larger values are passed by address.
+
+\begin{lstlisting}
+struct Point { int x; int y; };  // 8 bytes (int is 4 bytes)
+struct Small { int x; };         // 4 bytes, packs into a register
+
+Point p = Point{10, 20};         // p contains the data directly
+Small s = makeSmall();           // Return value packed in register
+\end{lstlisting}
+
+\subsubsection{Values That Own Heap Storage}
+
+The standard containers are ordinary structs whose fields include a pointer to memory they own
+(and free in their destructor):
+
+\begin{itemize}
+    \item \textbf{Arrays}: the \texttt{array} module's \texttt{Array<T>} struct---24 bytes: a \texttt{T*} to the heap elements, the length and the capacity
+    \item \textbf{Maps and sets}: a struct of the entries' storage and a count (32 bytes for the hashed \texttt{umap}/\texttt{uset}, whose buckets are an \texttt{Array}; 16 for the ordered \texttt{omap}/\texttt{oset}, a tree root), with the entries on the heap
+    \item \textbf{Strings}: the \texttt{string} module's 16-byte struct, SSO for $\leq$14 chars, else \texttt{ThinArray<char>} heap data (a single pointer, its length and capacity in a header before the characters)
+\end{itemize}
+
+\begin{lstlisting}
+int[] arr = [1, 2, 3];           // the struct on the stack, the elements on the heap
+umap<int,int> m = {1: 100};      // the struct on the stack, the buckets on the heap
+string s = "Hello, World!";      // SSO: data inline (14 chars max)
+\end{lstlisting}
+
+\subsubsection{Handles}
+
+Closures, coroutines and actors are handles: the value is a pointer or an integer identifier
+(8 bytes) naming state the runtime keeps. A closure's handle points to a 40-byte block ---
+the function, the captured environment's pointer and size, and the environment's drop and copy
+functions --- followed by the environment itself.
+
+\subsubsection{Deep Copy Semantics}
+
+Types that own memory require deep copy when a borrowed value is stored to an
+owned location. The compiler emits copy sequences at compile time using copy
+constructors --- no runtime type dispatch occurs.
+
+\begin{itemize}
+    \item \textbf{Types with copy constructors} (arrays, strings, maps, sets,
+        closures): The compiler calls the type's copy constructor directly.
+    \item \textbf{Structs without copy constructors}: The compiler emits a
+        \texttt{memcpy} followed by recursive field-by-field copy constructor
+        calls for fields that have them.
+    \item \textbf{Enums with payloads}: The compiler emits a \texttt{memcpy}
+        followed by a tag switch, calling copy constructors on the active
+        payload variant.
+    \item \textbf{Buffers}: \texttt{memcpy} followed by per-element copy
+        constructor calls if the element type has one.
+\end{itemize}
+
+Simple enums (no payloads) and POD types are copied by value (bitwise copy).
+
+For closures, deep copy duplicates both the closure's 40-byte block and the
+entire captured environment buffer (through its copy function), ensuring each copy is
+independent.
+
+\subsection{Value Storage}
+
+Phorm values are stored according to their type:
+
+\begin{itemize}
+    \item \textbf{Primitives}: Stored directly (size depends on type: i8, i16, i32, i64, etc.)
+    \item \textbf{Floats}: IEEE 754 format (f32 or f64)
+    \item \textbf{Pointers}: Memory addresses
+    \item \textbf{Booleans}: 0 (false) or 1 (true)
+    \item \textbf{Small structs/enums}: Inline storage ($\leq$8 bytes)
+    \item \textbf{Large structs/enums}: Pointer to data location
+    \item \textbf{Handles} (closures, coroutines, actors): the pointer or identifier itself
+\end{itemize}
+
+\subsection{Thread-Local Globals}
+\label{sec:threadlocal}
+
+A global declared \texttt{threadlocal} has one instance per operating-system thread: the main
+thread, each actor worker, and each thread \texttt{spawn\_thread} starts (module
+\texttt{thread}). Each instance starts zero-initialized, like any variable; one with an
+initializer is constructed on its thread's first use, and one with a destructor is destroyed when
+its thread ends (not yet the main thread's, at program exit).
+
+\begin{lstlisting}
+import std;
+import thread;
+
+threadlocal int calls;
+
+function count_call() -> int {
+    calls += 1;
+    return calls;
+}
+
+function main() -> int {
+    count_call();
+    count_call();
+    i64 worker = must(spawn_thread(closure() -> void {
+        count_call();
+        print(`worker thread: {calls}`);    // worker thread: 1
+    }));
+    join(worker);
+    print(`main thread: {calls}`);          // main thread: 2
+    return 0;
+}
+\end{lstlisting}
+
+\texttt{threadlocal} applies to globals only (a local is already per call), cannot be combined
+with \texttt{const}, and can be exported like any global. It is local to a THREAD, not to an
+actor: actors run on a pool of worker threads and move between them, so an actor that yields
+(at a \texttt{receive}, an I/O wait, or preemption) may continue on another worker and see that
+worker's instance. Per-actor state belongs in the actor's own variables.
+
+\section{Stack Allocation}
+
+\subsection{Automatic Variables}
+
+Local variables are allocated on the stack automatically:
+
+\begin{lstlisting}
+function example() -> void {
+    int x = 10;         // Stack allocated
+    float y = 3.14;     // Stack allocated
+    bool flag = true;   // Stack allocated
+    // All deallocated when function returns
+}
+\end{lstlisting}
+
+\subsection{Variable Lifetime}
+
+Stack variables have automatic lifetime:
+
+\begin{itemize}
+    \item Created when declaration is executed
+    \item Destroyed when scope exits
+    \item No explicit deallocation needed
+\end{itemize}
+
+\begin{lstlisting}
+{
+    int x = 10;     // x created
+    {
+        int y = 20; // y created
+    }               // y destroyed
+}                   // x destroyed
+\end{lstlisting}
+
+\subsection{Temporary Lifetime}
+
+A \emph{temporary} is a value an expression creates without naming it: a call's
+result read only for a field (\texttt{make\_tag(4).id}), a converted argument
+(\texttt{string("abc")} passed by value), a literal built for one use. A temporary
+is destroyed at the \textbf{end of the full statement} that created it, and the
+temporaries of one statement are destroyed in \textbf{reverse order of
+construction}. This is the rule C++ uses for the end of a full-expression.
+
+\begin{lstlisting}
+struct Tag { int id; };
+destructor Tag { log += `~{this.id}`; }
+
+int s = make_tag(4).id + make_tag(5).id;   // ~5 ~4 run here
+log += `={s}`;                             // log is "~5~4=9"
+\end{lstlisting}
+
+\begin{itemize}
+    \item The rule does not depend on how the callee returns its value, on whether the
+          call is inlined, or on the temporary's size.
+    \item A declared variable is not a temporary: in \texttt{T x = f(...);} the
+          value moves into \texttt{x}, which lives until its scope exits. Only the
+          other temporaries of the initializer end with the statement.
+    \item Leaving a statement early (\texttt{return}, \texttt{break},
+          \texttt{continue}, or the error path of the postfix \texttt{!} operator)
+          destroys its temporaries on the way out.
+    \item A view or pointer into a temporary (a \texttt{string\_view} of a
+          \texttt{string(...)} temporary, for instance) does not extend its lifetime;
+          bind the temporary to a variable first if the view must outlive the statement.
+          The compiler refuses a read of such a view after its temporary is gone.
+    \item A \textbf{condition} is a full expression of its own: the temporaries of an
+          \texttt{if}, \texttt{unless}, \texttt{while}, \texttt{until} or \texttt{for}
+          condition, and of a \texttt{do} loop's test, are destroyed once it has been
+          evaluated, before a branch or the loop body runs, and again for each evaluation
+          of a loop condition. The right operand of \texttt{\&\&} or \texttt{||} in a
+          condition runs only sometimes, so its temporaries are destroyed as soon as it
+          has been evaluated.
+    \item A \textbf{block expression} (the expansion of a backtick string, for instance)
+          is not a full statement. Its value, and the temporaries of its last
+          expression, belong to the statement it appears in.
+    \item The \textbf{source} of a \texttt{for} over a container, a buffer or a
+          coroutine lives as long as the loop, so the loop variable may view it; it is
+          destroyed when the loop ends.
+\end{itemize}
+
+\subsection{Views of Locals}
+
+A local variable is destroyed when its block ends, and a variable declared in a loop
+body is a new variable on each iteration. A view or pointer into one does not extend
+its life, and the compiler refuses:
+
+\begin{itemize}
+    \item a \textbf{read} of a value after a variable it points into has gone out of
+          scope, including the variable of an earlier iteration;
+    \item a \textbf{return} of a value pointing into a local (\texttt{return \&x;},
+          \texttt{return view(s);}). Every local is destroyed by the return itself.
+\end{itemize}
+
+\begin{lstlisting}
+string_view v;
+{ string s = make(); v = view(s); }   // fine: v is not read here
+print(v);                             // error: `v` points into `s`, out of scope
+\end{lstlisting}
+
+Storing such a value is not an error, only reading it afterwards, and destroying the
+variable that holds it is not a read. Returning a local \textbf{moves} it, and the
+storage it manages moves with it, so a struct holding a \texttt{string} and views into
+that same string may be returned. A copy of a value owns its storage: a
+\texttt{string} copied out of a container points into nothing of the container.
+
+When a link in the chain is code the compiler cannot see (an \texttt{extern}
+function, or a call through a function pointer or closure), the call is assumed to
+return into, and store between, its pointer arguments, and the finding is a warning
+naming that call rather than an error.
+
+\subsection{Views Across a Change}
+
+A value that manages its storage (a \texttt{string}, an array) may free or move that
+storage when it changes: an array that grows reallocates, a \texttt{string} that is
+appended to or assigned a new value replaces its buffer. A view or pointer into the old
+storage then points at freed memory. The compiler refuses a \textbf{read} of such a view
+after a change that may free or move what it points into:
+
+\begin{lstlisting}
+int[] a;
+push(a, 1);
+int* p = at(a, 0);
+push(a, 2);                           // may reallocate a's storage
+return *p;                            // error: `p` points into the storage of `a`
+
+string s = make();
+string_view v = view(s);
+s += "more";                          // may move s's buffer
+print(v);                             // error: `v` points into the storage of `s`
+\end{lstlisting}
+
+Which calls may free or move an argument's storage is inferred from their bodies, as the
+other facts are; nothing is annotated. As with views of locals, holding the view across
+the change is not an error, only reading it afterwards; taking it again after the change
+(\texttt{p =@ at(a, 0);}) is the fix. A pointer to the variable itself
+(\texttt{\&a}) and a copy are untouched. A field of a plain struct is a part with storage
+of its own: a change to \texttt{b.items} ends views into \texttt{b.items} and not into
+\texttt{b.other}. A change to one element (\texttt{a[i] = x}) is not tracked, since which
+element is a value. A call through code the compiler cannot see is assumed not to free
+or move a Phorm value's storage. When the argument may name either of two values, the
+finding is a warning.
+
+\subsection{Universal Zero-Initialization}
+
+A bare declaration \texttt{T x;} \emph{always} zero-initializes every
+field. It does not invoke a constructor of \texttt{T}, and it does not
+recursively run field constructors --- nothing implicit ever calls a
+constructor. The lowering is a \texttt{memset} of \texttt{sizeof<T>()}
+bytes.
+
+\textbf{Padding has no defined value}, as in C: the bytes between and after
+a struct's fields are not part of any field, and a program that reads them
+(through a \texttt{u8*} to the struct) reads whatever is there. So when the
+statements right after \texttt{T x;} assign every field of \texttt{x} with a
+plain \texttt{x.f = expr} that does not read \texttt{x}, and \texttt{T}
+needs no cleanup, the compiler omits the fill: no field can be observed
+before it is written. This is the constructor idiom below
+(\texttt{Point r; r.x = v; r.y = v; return r;}), which therefore costs only
+its field stores. A field left unassigned, or one read before it is
+assigned, keeps the fill.
+
+To run the default constructor, write \texttt{T x = T();}; for a
+parameterized constructor, \texttt{T x = T(args);}. Two distinct
+phrasings, two distinct behaviors:
+
+\begin{lstlisting}
+struct Point {
+    int x;
+    int y;
+};
+
+function Point(int v) -> Point { Point r; r.x = v; r.y = v; return r; }
+
+function example() -> void {
+    Point p1;            // pure zero-init: p1 = (0, 0); no constructor call
+    Point p2 = Point();  // default constructor; synthesized here, so (0, 0)
+    Point p3 = Point(5); // parameterized constructor: (5, 5)
+}
+\end{lstlisting}
+
+\texttt{Point} above declares no zero-arg constructor, and
+\texttt{Point()} still resolves: when a struct declares none, the
+compiler \emph{synthesizes} \texttt{function T() -> T} returning the
+zero value, on demand at the first call site that needs it. So
+\texttt{T x;} and \texttt{T x = T();} produce the same bytes for such a
+type; the difference is that the second is an \emph{expression}, and is
+therefore the only way to say ``reset this to zero'' for a variable
+already in scope, which a declaration cannot express. A hand-written
+\texttt{T()} always wins over the synthesized one, including when it is
+declared later in the file.
+
+The one type that does not get it is a \texttt{NEEDS\_INIT} type: that
+trait exists to declare that all-zero bytes are \emph{not} a valid
+value of \texttt{T}, so a synthesized zero-returning constructor would
+hand back exactly what the trait forbids. \texttt{T()} on such a type
+is an error unless the author wrote a zero-arg constructor themselves.
+
+This is the Go ``the zero value is useful'' rule, adapted to a
+language with RAII. The standard modules are built around it: every \texttt{std}
+type's destructor is safe on all-zero bytes (\texttt{Array<T>}'s
+\texttt{ptr} is null, \texttt{string}'s \texttt{data} is null, etc.).
+The contract that makes this work --- ``every destructor must be a
+safe no-op on all-zero bytes'' --- is enforced at compile time; see
+the \emph{zero-safe-destructor contract} note in
+\textsection{}``User-Defined Destructors'' below.
+
+Types that genuinely cannot be zero-initialized opt out via the
+\texttt{NEEDS\_INIT} trait (\texttt{\#addTrait T "NEEDS\_INIT";}); the
+compiler then rejects bare \texttt{T x;} declarations for those types.
+
+\section{Heap Allocation}
+
+Heap memory is allocated automatically for composite types:
+
+\begin{lstlisting}
+int[] arr = [1, 2, 3];          // Array allocated on heap
+Point p = Point{10, 20};        // Struct allocated on heap
+string s = "Hello, World!";     // Long strings on heap
+umap<int, int> m = {1: 100};     // Map allocated on heap
+\end{lstlisting}
+
+\subsection{Automatic Cleanup}
+
+Heap allocations are tracked and automatically freed when the owning scope exits:
+
+\begin{lstlisting}
+function example() -> void {
+    int[] arr = [1, 2, 3];
+    // arr automatically freed when function returns
+}
+\end{lstlisting}
+
+Arrays use the \texttt{array} module's \texttt{Array<T>} destructor for cleanup.
+Maps, sets, and strings have their own modules' destructors.
+
+\section{Pointers}
+
+\subsection{Pointer Declaration}
+
+\begin{lstlisting}
+int* p;         // Pointer to int
+float* q;       // Pointer to float
+Point* r;       // Pointer to Point
+void* generic;  // Generic pointer
+\end{lstlisting}
+
+\subsection{Address-Of Operator}
+
+Get the address of a variable using \texttt{\&}:
+
+\begin{lstlisting}
+int x = 42;
+int* p = &x;        // p points to x
+\end{lstlisting}
+
+\subsection{Dereference Operator}
+
+Access value through pointer using \texttt{*}:
+
+\begin{lstlisting}
+int* p = &x;
+int val = *p;       // val = 42
+*p = 100;           // x now 100
+\end{lstlisting}
+
+\subsection{Auto-Dereferencing}
+
+Pointers automatically dereference for value operations:
+
+\begin{lstlisting}
+int x = 10;
+int* p = &x;
+
+// Value operations auto-dereference
+int val = p + 5;        // Equivalent to: *p + 5 = 15
+bool test = p > 5;      // Equivalent to: *p > 5
+int result = p * 2;     // Equivalent to: *p * 2 = 20
+\end{lstlisting}
+
+Auto-deref is \textbf{one level deep, not chained}, and it applies on
+the assignment LHS as well. When the left-hand side of \texttt{=} has
+type \texttt{T*}, the assignment value-copies the right-hand side into
+the pointee (\texttt{*lhs = rhs}). This rule is uniform across every
+lvalue shape:
+
+\begin{lstlisting}
+int x = 10;
+int y = 20;
+int* p = &x;
+int* q = &y;
+
+p = q;           // Equivalent to: *p = *q  -- copies y's value into x
+                 // (does NOT rebind p to point at y)
+p = 99;          // Equivalent to: *p = 99 -- writes 99 through p
+
+struct S { int* fld; };
+S s = S{&x};     // Struct literal initialises s.fld to &x -- no auto-deref
+s.fld = q;       // Assignment: *s.fld = *q  -- value-copy via auto-deref
+s.fld =@ q;      // Rebind s.fld to point at q's target
+\end{lstlisting}
+
+To rebind the pointer slot itself rather than dereference, use the
+\texttt{=@} form (see \emph{Pointer Assignment} below).
+
+A string literal is a \texttt{char*}, so the rule applies to it as to
+any other pointer: where a non-pointer is wanted, it reads as its first
+character, which then converts like any \texttt{char} (widened to a
+number, or handed to a constructor taking a \texttt{char}). Because the
+literal's text says something other than one character was meant, the
+compiler warns wherever a literal is read through this way (a
+declaration, assignment, argument or return). A type built from the
+text, whose constructor takes the \texttt{char*} itself (\texttt{string}),
+does not read through, and a named \texttt{char*} read the same way is
+not warned:
+
+\begin{lstlisting}
+struct Rune { char c; }
+function Rune(char c) -> Rune { Rune r; r.c = c; return r; }
+
+int a = "text";      // 116, the 't' -- warned
+Rune r = "x";        // Rune('x') -- warned
+string s = "text";   // the text -- not warned
+char* p = "text";
+int b = p;           // 116 -- not warned: p is an ordinary pointer
+\end{lstlisting}
+
+\subsection{Pointer Arithmetic}
+
+Explicit pointer arithmetic uses the \texttt{@} suffix:
+
+\begin{lstlisting}
+int* p = &arr[0];
+int* q = p +@ 3;        // q points 3 elements ahead
+int* r = q -@ 1;        // r points 1 element back
+\end{lstlisting}
+
+Pointer arithmetic accounts for element size:
+
+\begin{lstlisting}
+int* p = &arr[0];
+p +@ 1      // Adds sizeof(int) = 4 bytes
+
+float* q = &farr[0];
+q +@ 1      // Adds sizeof(float) = 4 bytes
+\end{lstlisting}
+
+\subsection{Pointer Assignment}
+
+The \texttt{@}-suffixed operators rebind the pointer itself
+(\emph{slot store}), bypassing the auto-dereference rule from the
+previous subsection:
+
+\begin{lstlisting}
+int x = 10;
+int y = 20;
+int* p = &x;
+int* q = &y;
+
+p =@ q;          // Rebind p to point at the same target as q
+                 // Now *p == 20; x is unchanged.
+p +=@ 3;         // Equivalent to: p =@ p +@ 3 (advance by 3 elements)
+p -=@ 1;         // Equivalent to: p =@ p -@ 1
+\end{lstlisting}
+
+Mental model: \texttt{=} treats both sides as values to copy through
+the pointer; \texttt{=@} treats the LHS slot as the destination and
+writes the RHS pointer value into it.
+
+\textbf{Why the \texttt{@} forms exist.} A data pointer is used in two
+ways -- writing through it, and reassigning it -- and a single \texttt{=}
+cannot say which. Auto-dereference makes \texttt{=} mean the first; the
+\texttt{@} suffix selects the second. It is a disambiguation and nothing
+more.
+
+\textbf{Function pointers have no such distinction.} A
+\texttt{function\_ptr} points at code, which cannot be written through, so
+assignment has only one meaning: plain \texttt{=} rebinds it
+(\texttt{fp = other\_fn;}). The \texttt{@} forms are never used with
+function pointers, and \texttt{fp =@ other\_fn;} is rejected by the type
+checker. Container internals — \texttt
+{push}, \texttt{insert}, hash-map slot writes for pointer-typed
+values, B-tree root rebinds, etc. — use \texttt{=@} when they intend
+slot-store semantics. The type checker emits a "Likely typo" warning
+whenever both sides of \texttt{=} are pointers with the same base type,
+to flag sites where the choice between value-copy and rebind is
+ambiguous.
+
+The same rebind rule applies to every lvalue shape:
+
+\begin{lstlisting}
+p =@ q;             // bare identifier
+obj.field =@ q;     // struct field
+arr[i] =@ q;        // array element
+*ptr =@ q;          // pointer-to-pointer slot
+\end{lstlisting}
+
+\subsection{Pointer Increment/Decrement}
+
+\begin{lstlisting}
+int* p = &arr[0];
+
+++@p;           // Pre-increment pointer
+--@p;           // Pre-decrement pointer
+p@++;           // Post-increment pointer
+p@--;           // Post-decrement pointer
+\end{lstlisting}
+
+\subsection{Null Pointers}
+
+The \texttt{null} literal represents a null pointer:
+
+\begin{lstlisting}
+int* p = null;
+if (p == null) {
+    // Handle null case
+}
+\end{lstlisting}
+
+Null pointers have context-sensitive typing:
+
+\begin{lstlisting}
+int* ip = null;         // null typed as int*
+float* fp = null;       // null typed as float*
+void* vp = null;        // null typed as void*
+\end{lstlisting}
+
+\section{Array Memory Management}
+
+Arrays are implemented as \texttt{Array<T>}, a generic struct defined in the
+\texttt{array} module. The \texttt{int[]} syntax is sugar for \texttt{Array<int>}, and so on
+for all element types.
+
+\subsection{Array Allocation}
+
+An array is a 24-byte struct, \texttt{\{T* ptr; size\_t length; size\_t capacity;\}},
+stored on the stack or in a struct field, whose \texttt{ptr} is the heap allocation
+holding the elements:
+
+\begin{itemize}
+    \item A zero-initialized array is empty: null \texttt{ptr}, nothing allocated
+    \item Growing reallocates \texttt{ptr}; \texttt{length} and \texttt{capacity} live in the struct
+\end{itemize}
+
+\subsection{Array Literals}
+
+Array literals allocate heap storage automatically:
+
+\begin{lstlisting}
+int[] arr = [1, 2, 3, 4, 5];
+// The 24-byte Array on the stack, the five elements in one heap block.
+// A literal of constants is copied from read-only data, with no stack temporary.
+// Cleanup automatic when arr goes out of scope
+\end{lstlisting}
+
+\subsection{Array Cleanup}
+
+Array cleanup destroys the elements and frees the one allocation:
+
+\begin{lstlisting}
+function example() -> void {
+    int[] arr = [1, 2, 3];
+    // free(arr.ptr) at scope end
+}
+\end{lstlisting}
+
+\section{Struct Memory Management}
+
+\subsection{Struct Storage}
+
+Structs are value types---their data is stored inline, not via pointer indirection:
+
+\begin{lstlisting}
+Point p = Point{10, 20};
+// Data stored directly in p's storage location
+\end{lstlisting}
+
+\subsubsection{Small Struct Optimization}
+
+Structs of 8 bytes or less can be packed into a single 64-bit value and passed in registers:
+
+\begin{lstlisting}
+struct Point { int x; int y; }; // 8 bytes - packed into register
+
+function makePoint(int x, int y) -> Point {
+    return Point{x, y};         // Returns packed in register
+}
+
+Point p = makePoint(10, 20);    // Unpacked to local storage
+int x = makePoint(10, 20).x;    // Direct member access on return value
+
+function readPoint(Point p) -> int {
+    return p.x + p.y;           // p unpacked from register to stack
+}
+\end{lstlisting}
+
+For function parameters, passing depends on \texttt{hasDestructor}:
+\begin{itemize}
+    \item \textbf{POD structs}: Passed by value; modifications don't affect caller
+    \item \textbf{Structs with a field whose type has a destructor}: Passed by reference; mutations affect caller
+\end{itemize}
+
+See Chapter~\ref{ch:functions} for complete parameter passing rules.
+
+\subsection{Struct Cleanup}
+
+Struct memory is automatically managed based on storage location:
+
+\begin{lstlisting}
+function example() -> void {
+    Point p = Point{5, 10};
+    // p cleaned up when scope exits
+}
+\end{lstlisting}
+
+Fields that own memory (arrays, strings, maps, sets) are deep-copied on assignment, through their copy constructors.
+
+\subsection{User-Defined Destructors}
+
+Structs with user-defined destructors receive automatic destructor calls at scope
+exit, function return, and variable reassignment. The destructor runs \textbf{before}
+the built-in field cleanup, allowing custom resource release while still relying
+on the compiler for standard field destruction. The receiver is the implicit
+\texttt{this} keyword:
+
+\begin{lstlisting}
+struct Connection {
+    int socket;
+};
+
+destructor Connection {
+    if (this.socket != 0) {        // zero-safe: skip when bytes are all-zero
+        close_socket(this.socket);
+    }
+}
+
+function serve() -> void {
+    Connection c = Connection(open_socket());
+    // ... use connection ...
+}   // Destructor called: socket closed, then struct freed
+\end{lstlisting}
+
+On reassignment, the destructor is called on the old value before the new value
+is stored:
+
+\begin{lstlisting}
+Connection c = Connection(open_socket());
+c = Connection(open_socket());  // Old socket closed, new one stored
+\end{lstlisting}
+
+\subsubsection*{The zero-safe-destructor contract}
+
+Every destructor must be a safe no-op on all-zero bytes. The contract
+applies because three independent paths can run a destructor on a
+zero/raw value: bare declarations (\texttt{T x;}), the source side of
+a move (\texttt{memcpy(dst, src); memset(src, 0);}), and exception-
+unwinding paths through drop-elaboration. The compiler enforces the
+contract \emph{at build time} by synthesizing a \texttt{\#run}-wrapped
+\texttt{\{ T \_v; \}} block per registered destructor and feeding it
+to the compile-time interpreter --- a destructor that crashes on zero
+crashes the compile, with the most recent \texttt{[validate] \~T} line
+on stdout naming the culprit.
+
+Types that genuinely cannot be zero-initialized (a wrapper around a
+non-nullable OS handle, say) opt out via the \texttt{NEEDS\_INIT}
+trait:
+
+\begin{lstlisting}
+#addTrait OsHandle "NEEDS_INIT";
+\end{lstlisting}
+
+For a \texttt{NEEDS\_INIT}-marked type the compiler rejects bare
+\texttt{T x;} declarations and requires \texttt{T x = T(args);}.
+\texttt{needs\_init<T>()} is the comptime intrinsic over the trait.
+\texttt{NEEDS\_INIT} does not exempt the destructor from the zero-safe
+contract --- move semantics still zero the source on a movable
+\texttt{NEEDS\_INIT} type, and the source's destructor still runs.
+
+\section{Enum Memory Management}
+
+\subsection{Enum Storage}
+
+Enums are value types with two storage models:
+
+\subsubsection{Simple Enums (No Payloads)}
+
+Simple enums store only the tag value (1--8 bytes based on tag type):
+
+\begin{lstlisting}
+enum Color : u8 { Red, Green, Blue }
+
+Color c = Color::Red;           // 1 byte (u8 tag only)
+// Can be stored in register, passed by value
+\end{lstlisting}
+
+Simple enums behave like integer constants and can be promoted to virtual registers.
+
+\subsubsection{Enums with Payloads}
+
+Enums with payloads store the tag, then the payload directly after it:
+
+\begin{lstlisting}
+enum Option : u8 { Some(int), None }
+
+Option opt = Option::Some(42);
+// Layout: [tag: u8 @ 0] [payload: int @ 1] [3 bytes to round to 8]
+// Total: 8 bytes
+
+enum OptionD : u8 { Some(double), None }
+// Layout: [tag: u8 @ 0] [payload: double @ 1]
+// Total: 9 bytes
+\end{lstlisting}
+
+Enums with payloads require addressable storage (stack or heap) because member access uses byte offsets. They cannot be promoted to registers.
+
+\subsubsection{Inline Storage in Structs and Arrays}
+
+Enums are value types and are stored \textbf{inline} within containing structures and arrays. The entire enum data (tag + payload) is embedded directly at the field or element location:
+
+\begin{lstlisting}
+struct Container {
+    Option opt;     // Enum stored inline (16 bytes)
+    int value;      // Follows after enum
+}
+
+Container c = Container{Option::Some(42), 100};
+// Memory layout of c:
+// [opt.tag: u8 @ 0] [padding @ 1-7] [opt.payload: int @ 8]
+// [value: int @ 16]
+// Total: 24 bytes (with padding)
+\end{lstlisting}
+
+Similarly, arrays of enums store elements inline:
+
+\begin{lstlisting}
+Option[] arr = [Option::Some(1), Option::None, Option::Some(3)];
+// Each element occupies 16 bytes inline in array storage
+\end{lstlisting}
+
+This inline storage ensures predictable memory layout and efficient access without indirection.
+
+\subsection{Enum Function Parameters}
+
+Enum parameter passing depends on \texttt{hasDestructor}:
+
+\begin{itemize}
+    \item \textbf{Simple enums} (no \texttt{hasDestructor} payloads): Passed by value
+    \item \textbf{Complex enums} (with \texttt{hasDestructor} payloads): Passed by reference
+\end{itemize}
+
+\begin{lstlisting}
+// Simple enum (1 byte) - passed by value
+enum Color : u8 { Red, Green, Blue }
+
+function isRed(Color c) -> bool {
+    return c == Color::Red;     // c is a local copy
+}
+
+// Enum with POD payload - passed by value
+enum Option : u8 { Some(int), None }
+
+function getValue(Option opt) -> int {
+    if (opt.tag == Option::Some) {
+        return opt.Some;        // Accesses payload via offset
+    }
+    return -1;
+}
+
+// Enum with a payload that has a destructor - passed by reference
+enum Result { Ok(int[]), Err(string) }
+
+function appendToResult(Result r, int val) -> void {
+    if (r.tag == Result::Ok) {
+        push(r.Ok, val);        // Modifies caller's payload
+    }
+}
+\end{lstlisting}
+
+See Chapter~\ref{ch:functions} for complete parameter passing rules.
+
+\section{Escape Analysis}
+
+\subsection{Optimization Goals}
+
+The compiler performs CFG-based escape analysis (similar to LLVM's mem2reg pass)
+to optimize variable storage:
+
+\begin{itemize}
+    \item Variables that don't escape: allocated to virtual registers
+    \item Address-taken variables: allocated to stack slots
+    \item Escaping variables: allocated on heap
+\end{itemize}
+
+\subsection{Escape Conditions}
+
+A variable escapes to the heap if:
+
+\begin{itemize}
+    \item Its address is \textbf{returned} from a function (\texttt{return \&var})
+    \item Its address is \textbf{passed} to a function call (conservative analysis)
+    \item It's assigned to a variable that escapes
+\end{itemize}
+
+\textbf{Important:} Simply taking an address (\texttt{int* p = \&x}) does \textbf{not}
+cause escape. Address-taken variables use stack slots, not heap allocation.
+
+\subsection{Non-Escaping Example}
+
+\begin{lstlisting}
+function example() -> int {
+    int x = 10;     // Non-escaping
+    int y = 20;     // Non-escaping
+    return x + y;   // Returns value, not reference
+}
+// x and y allocated to virtual registers
+\end{lstlisting}
+
+\subsection{Address-Taken But Non-Escaping}
+
+\begin{lstlisting}
+function example() -> int {
+    int x = 42;
+    int* p = &x;    // Address taken, but doesn't escape
+    return *p;      // Returns value, not address
+}
+// x allocated to stack slot (not heap!)
+// p allocated to virtual register
+\end{lstlisting}
+
+\subsection{Escaping Example}
+
+\begin{lstlisting}
+function get_pointer() -> int* {
+    int x = 10;     // Escaping (returned by reference)
+    return &x;
+}
+// x must be heap-allocated
+\end{lstlisting}
+
+\subsection{Optimization Results}
+
+In typical code, 60-80\% of variables are non-escaping and optimized to virtual
+registers.
+
+\subsection{Implementation}
+
+Phorm uses a mem2reg-style approach:
+
+\begin{enumerate}
+    \item \textbf{IRGen}: Generates conservative IR (all scalars use stack slots)
+    \item \textbf{CFG Escape Analysis}: Identifies non-escaping variables
+    \item \textbf{RegisterPromotion}: Promotes eligible stack slots to registers
+\end{enumerate}
+
+This separates concerns and allows the optimizer to make decisions based on
+control-flow-sensitive analysis rather than AST walking.
+
+\section{Cleanup and RAII}
+
+\subsection{Drop Elaboration (Compile-Time RAII)}
+
+Phorm uses compile-time Drop Elaboration rather than runtime cleanup handlers.
+The \texttt{DropElaboration} CFG transform (\texttt{cfg/transforms/drop\_elaboration.h})
+inserts explicit \texttt{DROP} instructions into the IR before each return point
+and scope exit:
+
+\begin{itemize}
+    \item Tracks all allocations (arrays, maps, sets, closures, structs with
+    container fields, structs with user destructors) through the CFG
+    \item Uses dominance analysis for correct handling of multiple return paths
+    \item Inserts DROP instructions in LIFO order (last allocated = first destroyed)
+    \item Detects ownership transfer (e.g., returning a container) to avoid
+    double-free
+    \item Handles variable reassignment by emitting DROP for the old value
+    before the new allocation overwrites the slot
+\end{itemize}
+
+\subsection{DROP Instruction}
+
+The \texttt{DROP} instruction is a compile-time-expanded destructor call.
+Drop Elaboration recursively walks the type at compile time and emits leaf
+\texttt{DROP} instructions, each calling the type's destructor directly ---
+no runtime type dispatch or flag computation occurs.
+
+\textbf{Expansion rules:}
+
+\begin{itemize}
+    \item \textbf{Structs}: User destructor call (if defined) $\rightarrow$
+        field DROPs in reverse declaration order
+    \item \textbf{Enums}: Tag switch $\rightarrow$ per-variant payload DROPs
+    \item \textbf{Buffers}: Reverse loop $\rightarrow$ per-element DROPs
+    \item \textbf{Leaf types} (arrays, strings, maps, sets, closures):
+        Direct call to the type's registered destructor
+\end{itemize}
+
+Each leaf \texttt{DROP} carries the type ID and references the type's destructor
+pointer at execution time. The interpreter calls the destructor directly; the
+JIT emitter resolves it via the dispatch table and generates a direct \texttt{call}
+instruction.
+
+\subsection{Cleanup Ordering}
+
+DROP instructions run in reverse allocation order (LIFO) when:
+
+\begin{itemize}
+    \item Function returns normally
+    \item Function returns via early return
+    \item Scope exits (block, loop, branch)
+\end{itemize}
+
+This compile-time approach eliminates the overhead of maintaining a runtime
+cleanup handler stack and enables the optimizer to see and reason about
+resource lifetimes.
+
+\subsection{Move Semantics}
+
+The \texttt{move()} expression explicitly transfers ownership of a variable,
+invalidating the source and preventing deep copies:
+
+\begin{lstlisting}
+int[] a = [1, 2, 3];
+int[] b = move(a);     // Calls move constructor -- a is zeroed, b owns data
+// a is now invalid -- any use is a compile error
+\end{lstlisting}
+
+\texttt{move(x)} produces type \texttt{T\&\&} (rvalue reference), enabling
+overload resolution to pick move-aware constructors and functions.
+
+\textbf{Rules:}
+\begin{itemize}
+    \item The argument is a place: a variable, a field (\texttt{h.name}), an element
+          (\texttt{xs[i]}) or a value through a pointer (\texttt{*p}). Only a variable moved
+          whole is tracked by name; a moved field or element is left zeroed, which its
+          owner's destructor skips
+    \item A type with no cleanup (a POD: primitives, pointers, enums and structs with
+          nothing to clean up) is not given up: \texttt{move(x)} of one is a plain copy, the
+          source is neither zeroed nor marked moved, and any POD value binds a \texttt{T\&\&}
+          parameter as a copy. So one generic \texttt{function<T> f(T\&\& v)} serves an
+          \texttt{int} and a \texttt{string}
+    \item Using a moved variable is a compile-time error: \texttt{"Use of moved variable 'a'"}.
+          The check follows the paths of an \texttt{if}: a move in a branch that
+          leaves the function (a \texttt{return}, or a call that cannot return) does
+          not reach the code after the \texttt{if}, and a move in one arm is not a
+          move in the other. A move that can reach a later use on \emph{some} path
+          -- a branch that falls through, or leaves a loop by \texttt{break} -- is
+          still an error there.
+    \item \texttt{move()} on a \emph{plain by-value parameter}, or a part of one, is
+          rejected: \texttt{"Cannot move parameter 'v'"}. A non-POD parameter declared
+          \texttt{T} is passed by address and aliases the caller's object, so
+          moving out of one would empty the caller's own variable --- and the
+          caller wrote an ordinary argument, with nothing at the call site
+          marking it as consumed. Declare the parameter \texttt{T\&\&} to take
+          ownership (see below), or copy out of it. This holds for a function's,
+          a closure's and a lambda's parameters; an actor's and a coroutine
+          function's own parameters are theirs, and move.
+    \item \texttt{move()} of a global takes its value and leaves it empty (zeroed, its
+          valid empty state), as assigning it a new value would. The global is not marked
+          moved: every function may go on reading it.
+    \item \texttt{move()} of a \texttt{const} value is rejected: a move empties its source.
+\end{itemize}
+
+\subsubsection{Move Constructors}
+
+A move constructor is a function whose name is the type, whose return
+type is the type, and whose single parameter is \texttt{T\&\&}. It
+transfers ownership by copying the raw bytes and zeroing the source:
+
+\begin{lstlisting}
+function<T> Array(Array<T>&& src) -> Array<T> {
+    Array<T> r;
+    memcpy(u8*(&r), u8*(&src), sizeof<Array<T>>());
+    memset(u8*(&src), 0, sizeof<Array<T>>());
+    return r;
+}
+\end{lstlisting}
+
+Move constructors are ordinary constructor overloads with \texttt{T\&\&}
+parameters --- no special compiler support needed. Overload resolution
+picks them when the argument type is \texttt{T\&\&} (from \texttt{move()}).
+
+\subsubsection{Rvalue Reference Parameters (\texttt{T\&\&})}
+
+\texttt{T\&\&} can be used in any parameter declaration to accept moved values:
+
+\begin{lstlisting}
+// Move-aware push -- stores element without deep copy
+function<T> push(Array<T> arr, T&& val) -> size_t {
+    size_t sz = len(arr);
+    _grow(arr, sz + size_t(1));
+    memcpy(u8*(arr.ptr +@ sz), u8*(&val), sizeof<T>());
+    memset(u8*(&val), 0, sizeof<T>());
+    size_t new_sz = sz + size_t(1);
+    _set_size(arr, new_sz);
+    return new_sz;
+}
+\end{lstlisting}
+
+\texttt{T\&\&} parameters are passed by address (like borrowed \texttt{T})
+but the callee \emph{owns} the data. The callee is responsible for zeroing
+the source after taking the data, matching C++ move constructor conventions.
+
+\textbf{Use with containers:}
+\begin{lstlisting}
+int[] x = [1, 2, 3];
+int[][] list = [];
+push(list, move(x));     // Picks push(Array<T>, T&&) -- no deep copy
+push(list, [4, 5, 6]);   // Owned literal -- no copy needed
+push(list, clone(y));     // Explicit copy -- y remains valid
+\end{lstlisting}
+
+\subsection{Copy Elision}
+
+The compiler eliminates unnecessary copies in several situations, constructing
+values directly in their final destination.
+
+\subsubsection{Named Return Value Optimization (NRVO)}
+
+When a function constructs a local variable and returns it, the compiler can
+eliminate the copy by constructing the value directly into the caller's memory:
+
+\begin{lstlisting}
+function makeArray() -> int[] {
+    int[] result = [1, 2, 3];
+    push(result, 4);
+    return result;        // No copy -- result was built in caller's slot
+}
+
+int[] x = makeArray();    // Zero copies
+\end{lstlisting}
+
+\textbf{NRVO eligibility:} A function qualifies for NRVO when all return paths
+return the same local variable (not a parameter or global). The compiler performs
+an AST pre-scan to identify the ``return variable'' and aliases its stack slot
+to the caller's hidden return pointer.
+
+Without NRVO: construct local $\rightarrow$ copy to caller $\rightarrow$ destroy local.
+With NRVO: construct directly at caller's address. No copy, no destroy.
+
+\subsubsection{Return Expression Elision}
+
+When a return expression is itself a function call
+(\texttt{return someFunc(...)}), the compiler threads the caller's hidden
+return pointer directly into the nested call, avoiding an intermediate copy:
+
+\begin{lstlisting}
+function wrapArray(int n) -> int[] {
+    return makeRange(0, n);   // makeRange writes directly to caller's slot
+}
+\end{lstlisting}
+
+This also applies to ternary expressions and converting constructors in return
+position. For example, returning a \texttt{char*} where a \texttt{string} is
+expected constructs the string directly into the caller's buffer:
+
+\begin{lstlisting}
+function label(bool ok) -> string {
+    return ok ? "yes" : "no";  // char* -> string constructed at caller's slot
+}
+\end{lstlisting}
+
+\subsubsection{Call-Init Elision}
+
+When a variable is initialized from a function call that returns a large type,
+the callee writes directly into the variable's stack slot via the hidden return
+pointer:
+
+\begin{lstlisting}
+int[] x = makeArray();    // makeArray writes directly into x's memory
+\end{lstlisting}
+
+When combined with NRVO, this creates a double elision: the callee's NRVO
+variable is aliased to the caller's hidden return pointer, which itself points
+to the final destination variable.
+
+\section{Memory Safety}
+
+\subsection{Compile-Time Checks}
+
+The compiler enforces:
+
+\begin{itemize}
+    \item Type safety (no uninitialized pointers)
+    \item No pointer arithmetic without explicit operators
+    \item Automatic cleanup (no manual free needed)
+\end{itemize}
+
+\subsection{Runtime Behavior}
+
+Runtime characteristics:
+
+\begin{itemize}
+    \item Deterministic allocation and deallocation
+    \item No garbage collection pauses
+    \item Predictable memory usage
+    \item Minimal allocation overhead
+\end{itemize}
+
+\subsection{Best Practices}
+
+\begin{itemize}
+    \item Prefer stack allocation (automatic variables)
+    \item Use heap only when necessary
+    \item Avoid pointer aliasing when possible
+    \item Let escape analysis optimize storage
+\end{itemize}
+
+\section{Memory Layout Examples}
+
+\subsection{Simple Variable}
+
+\begin{lstlisting}
+int x = 42;
+// Stack: [42] (8 bytes)
+\end{lstlisting}
+
+\subsection{Pointer}
+
+\begin{lstlisting}
+int x = 42;
+int* p = &x;
+// Stack: [42] [address_of_x]
+\end{lstlisting}
+
+\subsection{Array}
+
+\begin{lstlisting}
+int[] arr = [10, 20, 30];
+// Stack: [thin_ptr] (8 bytes, points to elem0)
+// Heap: [capacity=3] [size=3] [10] [20] [30]
+//       ^ block      ^ -8     ^ thin_ptr points here
+\end{lstlisting}
+
+\subsection{Struct (Value Type)}
+
+\begin{lstlisting}
+Point p = Point{10, 20};
+// Stack or heap (based on escape analysis): [10] [20]
+// Data inline, no indirection
+\end{lstlisting}
+
+\subsection{Enum with Payload}
+
+\begin{lstlisting}
+enum Option : u8 { Some(int), None }
+Option opt = Option::Some(42);
+// Stack: [tag=0] [padding...] [payload=42]
+// Layout: 16 bytes (8-byte aligned payload)
+\end{lstlisting}
+
+\subsection{Small Struct (Packed)}
+
+\begin{lstlisting}
+struct Coord { int x; };        // 8 bytes total
+Coord c = makeCoord(10);
+// Return value: packed into 64-bit register
+// Assignment: unpacked to stack slot [10]
+\end{lstlisting}
+
+\section{Memory Allocation Intrinsics}
+\label{sec:memory-intrinsics}
+
+Phorm provides low-level memory allocation and manipulation functions as built-in
+intrinsics. All pointer parameters use \texttt{u8*} (generic pointer), which
+implicitly converts to/from any typed pointer \texttt{T*}.
+
+\subsection{Allocation Functions}
+
+\begin{lstlisting}
+u8* alloc(size_t bytes);              // Zero-initialized
+u8* malloc(size_t bytes);             // Uninitialized
+u8* realloc(u8* ptr, size_t bytes);   // Resize
+void free(u8* ptr);                   // Free (null-safe)
+\end{lstlisting}
+
+Example:
+
+\begin{lstlisting}
+u8* raw = alloc(100 * sizeof<int>());
+int* data = int*(raw);   // Cast to typed pointer
+*data = 42;
+free(data);              // Implicit int* -> u8*
+\end{lstlisting}
+
+\subsection{Memory Operation Functions}
+
+\begin{lstlisting}
+void memcpy(u8* dst, u8* src, size_t n);   // Non-overlapping copy
+void memmove(u8* dst, u8* src, size_t n);  // Overlapping-safe copy
+void memset(u8* dst, int val, size_t n);   // Fill with byte value
+int  memcmp(u8* a, u8* b, size_t n);       // Compare (0 if equal)
+\end{lstlisting}
+
+\subsection{Allocation Tracking and Memory Safety}
+
+The runtime ships with an allocation-lifecycle tracker that detects three
+classes of heap-ownership bug:
+
+\begin{itemize}
+\item \textbf{Leaks} --- allocations that are still live at
+    \texttt{dump\_allocs()} time or at process exit.
+\item \textbf{Double-free} --- \texttt{free(p)} on a pointer that was
+    previously freed.
+\item \textbf{Free of unallocated memory} --- \texttt{free(p)} on a pointer
+    the tracker never saw as an allocation (for example an interior pointer
+    computed via \texttt{p +@ n}, or a stale value).
+\end{itemize}
+
+It is the primary memory-safety mechanism used by the test suite: faster than
+AddressSanitizer and gives Phorm-level call-site diagnostics, with no extra
+build configuration in Release mode. AddressSanitizer remains available via
+the \texttt{Release+ASan} configuration when additional coverage is needed
+(buffer overflows, use-after-free reads, uninitialized-memory reads, bugs in
+C++ code paths not owned by the Phorm runtime).
+
+The tracker is compile-time gated on the \texttt{PHORM\_TRACK\_ALLOCS}
+preprocessor symbol. The Release configuration of \texttt{platphorm} defines it
+by default, so \texttt{phorm.exe} and \texttt{conphorm.exe} built in Release
+get tracking automatically. When \texttt{PHORM\_TRACK\_ALLOCS} is
+\emph{not} defined, the \texttt{alloc}/\texttt{malloc}/\texttt{realloc}/
+\texttt{free} wrappers are plain \texttt{std::malloc}/\texttt{std::free} pairs
+with no added overhead: no branch, no atomic load, no return-address capture.
+
+When tracking is enabled, every allocation goes through a mutex-protected
+hashmap keyed by the returned pointer. Each entry records:
+
+\begin{itemize}
+\item the size of the allocation in bytes,
+\item the call site that allocated it (an interpreter-mode IR
+    \texttt{Instruction*} hint when available, otherwise the C++-level
+    return address --- which under JIT resolves to a
+    \texttt{function+offset} pair),
+\item the call site of the first free (null while the allocation is live),
+\item a \texttt{freed} flag.
+\end{itemize}
+
+Entries are kept in the map after free so subsequent frees of the same
+pointer can be recognized as double-frees. When the underlying allocator
+recycles a pointer, a fresh allocation simply overwrites the stale entry.
+
+\paragraph{Reporting live allocations.}
+The tracker is queried from Phorm code via the \texttt{dump\_allocs}
+intrinsic:
+
+\begin{lstlisting}
+void dump_allocs();
+\end{lstlisting}
+
+The output reports the total number of live allocations, total live bytes,
+and a per-call-site grouping. Freed entries are excluded. Call sites are
+resolved to Phorm function names when possible.
+
+\begin{lstlisting}
+function main() -> int {
+    u8* p1 = alloc(size_t(100));
+    u8* p2 = alloc(size_t(200));
+    dump_allocs();   // [ALLOC] live=2 allocations, 300 bytes ...
+    free(p1);
+    free(p2);
+    dump_allocs();   // [ALLOC] live=0 allocations, 0 bytes
+    return 0;
+}
+\end{lstlisting}
+
+\paragraph{Reporting misuse.}
+Double-free and free-of-unallocated errors are reported by throwing a
+\texttt{std::runtime\_error} from the runtime with a diagnostic that names
+the allocation site, the first-free site, and the offending free site. The
+interpreter's instruction-dispatch loop catches \texttt{std::exception}, so
+test harnesses receive the failing case without the entire process
+aborting. Example output for a double-free:
+
+\begin{verbatim}
+[TRACK_ALLOCS] phorm_free: double-free of 000001A1A340F760 (16 bytes)
+    allocated at: main
+    first freed at: main
+    second free at: main
+\end{verbatim}
+
+\paragraph{Scope and limitations.}
+The tracker only sees allocations that go through the Phorm runtime
+intrinsics (\texttt{alloc}, \texttt{malloc}, \texttt{realloc}, \texttt{free}).
+C++ \texttt{new}/\texttt{delete} and STL internal allocations (for example
+\texttt{std::vector} reallocations inside the interpreter) bypass the
+tracker. That is the right scope for hunting Phorm-level ownership bugs in
+drop elaboration and user code; for compiler-internal diagnostics, use the
+\texttt{Release+ASan} configuration.
+
+The tracker does not detect buffer overflows, reads of uninitialized memory,
+or use-after-free reads --- those are AddressSanitizer's responsibilities.
+The tracker's per-entry mutex is contended under heavy multi-worker load, so
+it is intended as a diagnostic aid, not a production-grade hot path.
+
+\section{Compile-Time Type Intrinsics}
+
+These intrinsics are resolved entirely at compile time to constant values---no
+runtime function call is emitted.
+
+\begin{lstlisting}
+size_t sizeof<T>();                  // Size of type T in bytes
+bool   has_constructor<T>();         // True if T has any constructor
+bool   has_default_constructor<T>(); // True if T has a default (no-arg) ctor
+bool   has_copy_constructor<T>();    // True if T has a copy ctor
+bool   has_destructor<T>();          // True if T needs cleanup
+\end{lstlisting}
+
+\texttt{sizeof<T>()} returns the size of any type:
+
+\begin{lstlisting}
+sizeof<int>()     // 4
+sizeof<double>()  // 8
+sizeof<Point>()   // Size of Point struct in bytes
+\end{lstlisting}
+
+The constructor/destructor intrinsics enable generic code to handle both POD and
+complex types:
+
+\begin{lstlisting}
+has_constructor<int>()              // false
+has_constructor<string>()           // true
+has_default_constructor<int[]>()    // true
+has_copy_constructor<int[]>()       // true
+has_copy_constructor<int>()         // false (POD)
+has_destructor<string>()            // true
+has_destructor<int[]>()             // true
+\end{lstlisting}
+
+\texttt{has\_copy\_constructor<T>()} is used by generic copy constructors to
+decide between element-by-element deep copy and bulk \texttt{memcpy}:
+
+\begin{lstlisting}
+// In Array<T> copy constructor:
+#if (has_copy_constructor<T>())
+    for (size_t i = size_t(0); i < sz; i = i + size_t(1)) {
+        // Call T's copy constructor on each element
+    }
+#endif
+\end{lstlisting}
+
+\section{Performance Characteristics}
+
+\begin{itemize}
+    \item \textbf{Stack allocation}: O(1), ~1-2 cycles
+    \item \textbf{Heap allocation}: O(1) amortized (allocator-dependent)
+    \item \textbf{Cleanup handlers}: O(1) per handler
+    \item \textbf{Virtual registers}: O(1) array access
+    \item \textbf{Escape analysis}: Compile-time, no runtime cost
+\end{itemize}

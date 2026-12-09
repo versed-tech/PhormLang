@@ -1,0 +1,244 @@
+// png_diff -- compare two PNGs and say what actually changed.
+//
+//   phorm tools/png_diff.phorm OLD NEW [--bands]
+//
+// Built for the UI goldens (tools/ui_goldens.sh), where the question is never
+// "are these identical" -- `cmp` answers that -- but "WHERE and BY HOW MUCH", and
+// whether one change explains all of it.
+//
+// `png_decode` is the same knowledge as `png_encode`, read backwards, in one
+// place: no interpreter dependency, and no second implementation of the PNG
+// format outside the module that owns it, free to drift.
+//
+// WHAT IT REPORTS, and why each part earns its line:
+//   - the count, so a one-glyph change is not confused with a re-theme
+//   - the bounding box, which is what says "one text row" rather than "the frame"
+//   - the most common colour SWAPS, which separate a recolour (one direction) from
+//     a movement (both directions, in pairs)
+//   - the best whole-pixel SHIFT along the affected rows, because text that moved
+//     by a cell is the single most likely cause of a large-looking diff and is
+//     indistinguishable from a redraw by count alone
+//
+// The last one is the point. "4407 pixels differ" reads as a regression; "the
+// affected rows are one cell to the right, and nothing else moved" reads as one
+// string getting one character longer, which is a different conversation.
+import std;
+import gl_kit;
+import png;
+import image;
+
+struct Diff {
+    int count;
+    int minX;
+    int maxX;
+    int minY;
+    int maxY;
+};
+
+function Diff() -> Diff {
+    Diff d;
+    d.minX = 0x7FFFFFFF;
+    d.minY = 0x7FFFFFFF;
+    d.maxX = -1;
+    d.maxY = -1;
+    return d;
+}
+
+function pixel_at(Image* img, int x, int y) -> u32 {
+    size_t i = (size_t(y) * size_t(img.width) + x) * 4;
+    return (u32(img.pixels[i]) << u32(24)) | (u32(img.pixels[i + 1]) << u32(16))
+         | (u32(img.pixels[i + 2]) << u32(8)) | u32(img.pixels[i + 3]);
+}
+
+function hex2(string* out, u32 v) -> void {
+    char* digits = "0123456789abcdef";
+    out << digits[int((v >> u32(4)) & u32(15))];
+    out << digits[int(v & u32(15))];
+}
+
+function hex_rgba(u32 c) -> string {
+    string out;
+    hex2(&out, (c >> u32(24)) & u32(255));
+    hex2(&out, (c >> u32(16)) & u32(255));
+    hex2(&out, (c >> u32(8)) & u32(255));
+    hex2(&out, c & u32(255));
+    return out;
+}
+
+// The best whole-pixel horizontal shift over one row: the offset `d` maximising
+// the count of x where old[x] == new[x + d].
+//
+// A CLEAR WINNER IS THE FINDING. Text moved by one cell scores near the row's
+// full width at exactly one offset and poorly at every other, which is a
+// different signature from a redraw (no offset does well) or a recolour (offset 0
+// does best but not perfectly).
+function best_shift(Image* a, Image* b, int y, int x0, int x1, int* score) -> int {
+    int bestD = 0;
+    int bestScore = -1;
+    int reach = 24;
+    for 0..(reach * 2 + 1) : k {
+        int d = k - reach;
+        int hits = 0;
+        for x0..x1 : x {
+            int sx = x + d;
+            if (sx < 0 || sx >= b.width) { continue; }
+            if (pixel_at(a, x, y) == pixel_at(b, sx, y)) { ++hits; }
+        }
+        if (hits > bestScore) { bestScore = hits; bestD = d; }
+    }
+    *score = bestScore;
+    return bestD;
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc < 3) {
+        print(string("usage: png_diff OLD NEW [--bands]"));
+        return 2;
+    }
+    string oldPath = argv[1];
+    string newPath = argv[2];
+    bool bands = false;
+    for 3..argc : i {
+        if (string(argv[i]) == string("--bands")) { bands = true; }
+    }
+
+    Image a;
+    Image b;
+    if (!load_png(oldPath, &a)) { return 1; }
+    if (!load_png(newPath, &b)) { return 1; }
+
+    if (a.width != b.width || a.height != b.height) {
+        string why;
+        why << "SIZE DIFFERS: " << a.width << "x" << a.height << " vs "
+            << b.width << "x" << b.height
+            << " -- two images of different sizes cannot be compared pixelwise,"
+            << " and a golden that changed size changed by more than a colour.";
+        print(why);
+        return 2;
+    }
+
+    Diff d = Diff();
+    // Colour swaps, kept as parallel arrays keyed by the (old, new) pair. A umap
+    // over a packed 64-bit key would need the pair encoded anyway, and a frame's
+    // diff has a handful of distinct pairs -- the linear scan is over that
+    // handful, not over the pixels.
+    u32[] fromCol;
+    u32[] toCol;
+    int[] pairCount;
+    // Which rows changed, so the shift probe below runs on those and not on 800
+    // untouched ones.
+    int[] hitRows;
+
+    for 0..a.height : y {
+        bool rowHit = false;
+        for 0..a.width : x {
+            u32 pa = pixel_at(&a, x, y);
+            u32 pb = pixel_at(&b, x, y);
+            if (pa == pb) { continue; }
+            ++d.count;
+            rowHit = true;
+            if (x < d.minX) { d.minX = x; }
+            if (x > d.maxX) { d.maxX = x; }
+            if (y < d.minY) { d.minY = y; }
+            if (y > d.maxY) { d.maxY = y; }
+
+            size_t at = len(fromCol);
+            for 0..len(fromCol) : k {
+                if (fromCol[k] == pa && toCol[k] == pb) { at = k; }
+            }
+            if (at == len(fromCol)) {
+                push(fromCol, pa); push(toCol, pb); push(pairCount, 0);
+            }
+            pairCount[at] += 1;
+        }
+        if (rowHit) { push(hitRows, y); }
+    }
+
+    string head;
+    head << oldPath << "\n" << newPath << "\n" << a.width << "x" << a.height
+         << ": " << d.count << " of " << (a.width * a.height) << " pixels differ";
+    print(head);
+
+    if (d.count == 0) {
+        print(string("IDENTICAL"));
+        return 0;
+    }
+
+    string box;
+    box << "  bbox x " << d.minX << ".." << d.maxX
+        << "   y " << d.minY << ".." << d.maxY
+        << "   (" << (d.maxX - d.minX + 1) << "x" << (d.maxY - d.minY + 1)
+        << ", " << len(hitRows) << " rows touched)";
+    print(box);
+
+    // Top swaps by count, selection-picked: there are a handful of pairs and this
+    // needs no comparator plumbing.
+    print(string("  most common colour swaps:"));
+    bool[] taken;
+    resize(taken, len(pairCount));
+    int shown = 0;
+    while (shown < 6) {
+        size_t best = len(pairCount);
+        for 0..len(pairCount) : k {
+            if (taken[k]) { continue; }
+            if (best == len(pairCount) || pairCount[k] > pairCount[best]) { best = k; }
+        }
+        if (best == len(pairCount)) { break; }
+        taken[best] = true;
+        string ln;
+        ln << "    " << hex_rgba(fromCol[best]) << " -> " << hex_rgba(toCol[best])
+           << "   x" << pairCount[best];
+        print(ln);
+        ++shown;
+    }
+    if (len(pairCount) > size_t(shown)) {
+        string more;
+        more << "    (" << int(len(pairCount) - shown) << " further pairs)";
+        print(more);
+    }
+
+    // THE SHIFT PROBE, on the row with the most differences: one row is enough to
+    // separate "moved" from "redrawn", and reporting every row would bury it.
+    int probeRow = hitRows[0];
+    int probeBest = -1;
+    for hitRows : y {
+        int c = 0;
+        for d.minX..(d.maxX + 1) : x {
+            if (pixel_at(&a, x, y) != pixel_at(&b, x, y)) { ++c; }
+        }
+        if (c > probeBest) { probeBest = c; probeRow = y; }
+    }
+    int score = 0;
+    int shift = best_shift(&a, &b, probeRow, d.minX, d.maxX + 1, &score);
+    int span = d.maxX - d.minX + 1;
+    string sh;
+    sh << "  row " << probeRow << " (the busiest): best alignment at shift "
+       << shift << ", matching " << score << " of " << span << " px";
+    print(sh);
+    if (shift != 0 && score * 10 >= span * 9) {
+        string verdict;
+        verdict << "  => THIS IS A SHIFT, not a redraw: the new row is " << shift
+                << " px right of the old one and otherwise identical."
+                << " Look for text that changed LENGTH, not colour.";
+        print(verdict);
+    }
+
+    if (bands) {
+        print(string("  per-row counts:"));
+        for hitRows : y {
+            int c = 0;
+            int first = -1;
+            int last = -1;
+            for 0..a.width : x {
+                if (pixel_at(&a, x, y) == pixel_at(&b, x, y)) { continue; }
+                ++c;
+                if (first < 0) { first = x; }
+                last = x;
+            }
+            string ln;
+            ln << "    y=" << y << "  n=" << c << "  x " << first << ".." << last;
+            print(ln);
+        }
+    }
+    return 2;
+}

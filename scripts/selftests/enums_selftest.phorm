@@ -1,0 +1,268 @@
+// Self-test: enums. In conphorm (test_enums.cpp): the two [clone] IR-inspection
+// cases and the two wrong-variant-access cases (which assert a THROW is raised via
+// REQUIRE_THROWS_WITH + exercise JIT-frame unwind metadata) -- neither is
+// expressible by a running program. Everything here is runtime behavior:
+// construction, payload access, tag comparisons / control flow, enum params &
+// returns, arrays of enums, struct<->enum nesting, try_get (int/string/float/
+// array/multi-variant + failure semantics), float/double payloads, destructible
+// struct payloads surviving return, lvalue copy-ctor deep-copy, rvalue-temporary
+// payload access, and owning-temporary ownership transfer.
+import array;
+import string;
+import result;   // for the Result<E,T> rvalue-payload regression
+import testkit;
+
+enum Color   { Red, Green, Blue };
+enum Option  { Some(int), None };
+enum Op      { Add(int), Sub(int), Mul(int) };
+enum ResultType { Error(string), Ok(int) };
+enum Variant { Int(int), Float(float), Text(string) };
+enum FVal    { Float(float), Int(int), None };
+enum DVal    { Double(double), Int(int), None };
+enum DataBox { Data(int[]), Empty };
+
+struct Container { int id; Option value; };
+struct Vector2   { float x; float y; };
+enum Shape       { Circle(float), Rect(Vector2), None };
+
+struct NameData  { size_t id; string[] names; };
+enum Parsed      { POk(NameData), PErr(size_t) };
+
+// destructible struct payloads (must survive enum return).
+struct Handle { int id; int id2; };
+function Handle() -> Handle { Handle result; return result; }
+function Handle(const Handle* src) -> Handle { Handle result; result.id = src.id; result.id2 = src.id2; return result; }
+destructor Handle { this.id = 0; this.id2 = 0; }
+enum HResult : u8 { error(int), ok(Handle) };
+
+struct Resource { int value; };
+function Resource() -> Resource { Resource result; return result; }
+function Resource(const Resource* src) -> Resource { Resource result; result.value = src.value; return result; }
+destructor Resource { this.value = 0; }
+enum Outcome : u8 { fail(int), success(Resource) };
+
+// lvalue copy-ctor deep-copy of a managed (string) field.
+struct SBox { string s; };
+function SBox() -> SBox { SBox r; r.s = ""; return r; }
+function SBox(const SBox* src) -> SBox { SBox r; r.s = src.s; return r; }
+destructor SBox { }
+enum SBoxOpt { sok(SBox) };
+
+// A payload copied from a borrow is built in the payload itself, and `f()!` on a temporary
+// moves the payload out through its move constructor: each once, nothing copied twice or shared.
+int g_counted_copies = 0;
+struct Counted { string s; };
+function Counted(const Counted* src) -> Counted { Counted r; r.s = src.s; ++g_counted_copies; return r; }
+function Counted(Counted&& src) -> Counted { Counted r; r.s = src.s; src.s = ""; return r; }
+destructor Counted { }
+
+function counted_ok(const Counted* p) -> Counted! { return Counted!::ok(*p); }
+function counted_bang(const Counted* p) -> string! {
+    const Counted c = counted_ok(p)!;
+    return string!::ok(c.s);
+}
+
+// owning temporary into a payload ctor must transfer ownership (not re-deref).
+struct Box { int* data; };
+function Box(int v) -> Box { Box r; r.data =@ int*(alloc(8)); *r.data = v; return r; }
+function Box(const Box* src) -> Box { Box r; r.data =@ int*(alloc(8)); *r.data = *src.data; return r; }
+destructor Box { free(this.data); }
+enum BoxOpt { bv(Box) };
+
+// --- helpers ---
+function isGreen(Color c) -> int { Color g = Color::Green; if (c.tag == g.tag) { return 1; } return 0; }
+function getValue(Option opt) -> int { return opt.Some; }
+function getBlue() -> Color { return Color::Blue; }
+function makeSome(int x) -> Option { return Option::Some(x); }
+function apply(int value, Op op) -> int {
+    if (op.tag == Op::Add) { return value + op.Add; }
+    else if (op.tag == Op::Sub) { return value - op.Sub; }
+    else if (op.tag == Op::Mul) { return value * op.Mul; }
+    return value;
+}
+function extractValue(Container c) -> int {
+    if (c.value.tag == Option::Some) { return c.id + c.value.Some; }
+    return c.id;
+}
+function describe(Variant v) -> int {
+    int i; float f; string s;
+    if (try_get(v.Int, &i)) { return 1; }
+    if (try_get(v.Float, &f)) { return 2; }
+    if (try_get(v.Text, &s)) { return 3; }
+    return 0;
+}
+function unwrapOr(Option opt, int default_val) -> int {
+    int value;
+    if (try_get(opt.Some, &value)) { return value; }
+    return default_val;
+}
+function make_handle() -> HResult { Handle h; h.id = 42; h.id2 = 99; return HResult::ok(h); }
+function create_res(int v) -> Outcome { Resource r; r.value = v; return Outcome::success(r); }
+function via_local() -> SBoxOpt { SBox h; h.s = "twelve chars long string here"; return SBoxOpt::sok(h); }
+function box_named() -> int { Box b = 7; BoxOpt e = BoxOpt::bv(b); return *e.bv.data; }
+function box_tmp()   -> int { BoxOpt e = BoxOpt::bv(Box(5)); return *e.bv.data; }
+function mk_ok_str() -> Result<int, string> { return Result<int, string>::ok(string("hello")); }
+function mk_ok_int() -> Result<string, int> { return Result<string, int>::ok(42); }
+
+enum Lane { a, b, c, d }
+enum Wide : u16 { w0, w100, w200, w300 }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- simple construction / comparison ---
+    Color c1 = Color::Red; Color e1 = Color::Red;
+    fails += ok("simple enum construction", c1.tag == e1.tag);
+    Color c2 = Color::Blue; Color e2 = Color::Blue;
+    fails += ok("simple enum different variant", c2.tag == e2.tag);
+
+    // --- payload construction / access / tags ---
+    Option os = Option::Some(42);
+    fails += eq_i("payload construct tag (Some=0)", os.tag, 0);
+    fails += eq_i("payload access", os.Some, 42);
+    Option on = Option::None();
+    fails += eq_i("None variant tag (None=1)", on.tag, 1);
+    Option a10 = Option::Some(10); Option b20 = Option::Some(20);
+    fails += eq_i("different payload values", a10.Some + b20.Some, 30);
+
+    // --- params / returns ---
+    fails += eq_i("simple enum as param", isGreen(Color::Green), 1);
+    fails += eq_i("payload enum as param", getValue(Option::Some(99)), 99);
+    Color gb = getBlue(); Color eb = Color::Blue;
+    fails += ok("simple enum as return", gb.tag == eb.tag);
+    fails += eq_i("payload enum as return", makeSome(123).Some, 123);
+
+    // --- tag-based control flow ---
+    Option tc = Option::Some(42);
+    fails += eq_i("tag == in if", (tc.tag == Option::Some) ? tc.Some : -1, 42);
+    Option tn = Option::None();
+    fails += eq_i("tag == None", (tn.tag == Option::None) ? 100 : -1, 100);
+    int x = 10;
+    x = apply(x, Op::Add(5)); x = apply(x, Op::Mul(2)); x = apply(x, Op::Add(12));
+    fails += eq_i("if-else chain with enum constants", x, 42);
+    Option ne = Option::Some(42);
+    fails += eq_i("!= comparison with enum constant", (ne.tag != Option::None) ? ne.Some : -1, 42);
+
+    // --- arrays of enums ---
+    Option[] arr = [Option::Some(10), Option::Some(20), Option::None()];
+    fails += eq_i("array of enums with payload", arr[0].Some + arr[1].Some, 30);
+    Option[] marr = [Option::Some(1), Option::Some(2)];
+    marr[0] = Option::Some(100);
+    fails += eq_i("modify array element enum", marr[0].Some + marr[1].Some, 102);
+
+    // --- struct <-> enum nesting ---
+    Container cn = Container{42, Option::Some(100)};
+    fails += eq_i("struct containing enum", cn.id + cn.value.Some, 142);
+    fails += eq_i("pass struct-with-enum to function", extractValue(Container{10, Option::Some(90)}), 100);
+    NameData nd = NameData{42, ["hello", "world", "this is a very long string that goes on the heap"]};
+    Parsed pr = Parsed::POk(nd);
+    fails += eq_i("enum w/ struct payload + string array", int(pr.POk.id + len(pr.POk.names)), 45);
+
+    // --- clone independence: enum payload from a borrowed array deep-copies ---
+    int[] src = [10, 20, 30];
+    DataBox db = DataBox::Data(src);
+    db.Data[0] = 100;
+    fails += eq_i("enum payload clone preserves independence", src[0], 10);
+
+    // --- try_get ---
+    int tv;
+    fails += ok("try_get int success", try_get(Option::Some(42).Some, &tv) && tv == 42);
+    int wv = 999;
+    Option wn = Option::None();
+    try_get(wn.Some, &wv);
+    fails += eq_i("try_get wrong variant leaves target", wv, 999);
+    string tmsg;
+    ResultType rt = ResultType::Error("something went wrong");
+    fails += ok("try_get string payload", try_get(rt.Error, &tmsg) && tmsg == "something went wrong");
+    Variant va = Variant::Int(10); Variant vb = Variant::Float(3.14); Variant vc = Variant::Text("hello");
+    fails += eq_i("try_get multiple variants", describe(va) * 100 + describe(vb) * 10 + describe(vc), 123);
+    Option ea = Option::Some(10); Option eb2 = Option::Some(32);
+    int ex; int ey;
+    fails += ok("try_get extracts correct values", try_get(ea.Some, &ex) && try_get(eb2.Some, &ey) && ex + ey == 42);
+    fails += eq_i("try_get in function (some+none default)", unwrapOr(Option::Some(42), 0) + unwrapOr(Option::None(), 100), 142);
+    DataBox dc = DataBox::Data([10, 20, 12]);
+    int[] tarr; int tsum = 0;
+    if (try_get(dc.Data, &tarr)) { for tarr: v { tsum += v; } }
+    fails += eq_i("try_get array payload", tsum, 42);
+    int nm = 42;
+    Option nn = Option::None();
+    try_get(nn.Some, &nm);
+    fails += eq_i("try_get does not modify target on failure", nm, 42);
+
+    // --- float / double payloads ---
+    FVal fv = FVal::Float(42.5f);
+    fails += eq_i("float payload init", (fv.tag == FVal::Float) ? int(fv.Float) : -1, 42);
+    DVal dv = DVal::Double(123.75);
+    fails += eq_i("double payload init", (dv.tag == DVal::Double) ? int(dv.Double) : -1, 123);
+    Shape sc = Shape::Circle(25.5f);
+    fails += eq_i("struct-enum float scalar payload", (sc.tag == Shape::Circle) ? int(sc.Circle * 2.0f) : -1, 51);
+    Shape sr = Shape::Rect(Vector2{10.0f, 20.0f});
+    fails += eq_i("struct-enum struct-with-float payload", (sr.tag == Shape::Rect) ? int(sr.Rect.x + sr.Rect.y) : -1, 30);
+
+    // --- destructible struct payloads survive enum return ---
+    HResult hr = make_handle();
+    fails += eq_i("destructible struct payload survives return",
+                  (hr.tag == HResult::error) ? -1 : (hr.ok.id + hr.ok.id2), 141);
+    Outcome oc = create_res(77);
+    fails += eq_i("destructible payload via function chain",
+                  (oc.tag == Outcome::fail) ? -1 : oc.success.value, 77);
+
+    // --- lvalue variant-construct routes through user copy ctor (deep copy) ---
+    SBoxOpt sb = via_local();
+    fails += ok("lvalue copy-ctor deep-copies managed field",
+                sb.sok.s == "twelve chars long string here" && int(len(sb.sok.s)) == 29);
+
+    // --- payload access on an rvalue (call temporary) with non-trivial payload ---
+    string hlen = mk_ok_str().ok;
+    fails += eq_i("rvalue payload access (string)", int(len(hlen)), 5);
+    fails += eq_i("rvalue payload access (int value path)", mk_ok_int().ok, 42);
+
+    // --- owning temporary into payload ctor transfers ownership ---
+    fails += eq_i("owning-temporary ownership transfer", box_named() * 100 + box_tmp(), 705);
+
+    // --- move() of a needsCleanup enum ---
+    // An enum needs move glue beside its `__dtor_`/`__copy_` glue, or `move()` fails
+    // with "it needs cleanup but has no move constructor". The payload must arrive
+    // intact and the source must be emptied, which is what makes it a move and not
+    // the shallow copy that would double-free the string.
+    {
+        SBoxOpt src = via_local();
+        SBoxOpt dst = move(src);
+        fails += ok("move() of a managed enum carries the payload",
+                    dst.sok.s == "twelve chars long string here");
+    }
+
+    // --- a payload-less enum casts to an integer: its tag (ch03's "named integer
+    // constants"), widened from the tag type, zero-extended.
+    {
+        Lane l = lane_of(2);
+        fails += eq_i("int(e) of a payload-less enum is its tag", int(l), 2);
+        fails += eq_i("int(e.tag) too", int(l.tag), 2);
+        Wide w = Wide::w300;
+        fails += eq_i("a u16 tag widens whole", int(w), 3);
+        fails += ok("u64(e) zero-extends", u64(Lane::d) == u64(3));
+    }
+
+    // --- a borrowed payload copied into a Result, and `!` moving it out of a temporary ---
+    {
+        Counted a;
+        a.s = "a borrowed payload, long enough for the heap";
+        g_counted_copies = 0;
+        const Counted! r = counted_ok(&a);
+        fails += eq_i("a borrowed payload is copied once", g_counted_copies, 1);
+        a.s = "changed";
+        fails += ok("the payload owns its copy", r.ok.s == "a borrowed payload, long enough for the heap");
+        const string! got = counted_bang(&a);
+        fails += ok("`!` on a temporary moves its payload out whole", got.ok == "changed");
+    }
+
+    return fails;
+}
+
+// Through a call, so the value is not a folded constant.
+function lane_of(int i) -> Lane {
+    if (i == 0) { return Lane::a; }
+    if (i == 1) { return Lane::b; }
+    if (i == 2) { return Lane::c; }
+    return Lane::d;
+}

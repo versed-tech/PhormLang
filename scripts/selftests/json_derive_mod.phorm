@@ -1,0 +1,14 @@
+// Helper for json_derive_selftest: an exported struct and enum taking @json in their own
+// module, read and written by the module that imports them.
+import string;
+import json_derive;
+
+@json
+export enum Shade : u8 { light, dark }
+
+@json
+export struct Swatch {
+    string name;
+    Shade shade;
+    float alpha;
+};

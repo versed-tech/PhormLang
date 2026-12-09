@@ -1,0 +1,16 @@
+// Helper module for comptime_rp_selftest (not a *_selftest, so the runner never
+// runs it directly -- it is resolved via `import` from the selftest's directory,
+// like testkit). Its whole job is to EXPORT a struct whose destructor body
+// contains a backtick `#literal`. That interpolation pulls the string-append
+// specialization closure (append_cstr / len@string) into whatever comptime IR
+// imports this module -- the ingredient that can derail a comprehension eval at
+// -O2. See comptime_rp_selftest.phorm.
+import string;
+
+export struct BtHolder {
+    string name;
+};
+
+destructor BtHolder {
+    print(`bye {this.name}`);
+}

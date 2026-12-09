@@ -1,0 +1,122 @@
+// run_oset_tu.phorm -- EXECUTION timing for the ported oset, matched against
+// run_oset_tu.cpp. The oset twin of run_tu.phorm, same contract and same protocol.
+//
+// Separate from oset_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `oset` and nothing else, or its number is mostly fixed cost. This
+// one imports std freely: nothing here affects the timed region.
+//
+// THREE WORKLOADS, and they are NOT umap's: a tree is descended and walked, not probed.
+//
+//   lifecycle -- the full exerciser in a loop. Allocation-dominated -- a B-tree allocates a
+//                node per split -- and the two sides do NOT share an allocator, so this row
+//                is "container PLUS its allocator" and is NOT codegen evidence.
+//
+//   lookup    -- `contains` on PRESENT elements over a prebuilt tree, no allocation in the
+//                timed region. THE codegen row for this container: a binary search inside a
+//                node, then a pointer hop to a child, repeated per level. That is a different
+//                access shape from either a scaled load or a masked probe, which is the whole
+//                reason an ordered container is worth its own measurement.
+//
+//   walk      -- a full in-order traversal through the iterator. The tree's other
+//                characteristic loop, and the one that exercises the explicit ancestor stack
+//                rather than the descent.
+//
+// Kept in lockstep with run_oset_tu.cpp: same types, same workloads, same order.
+import std;
+import exercise_oset;
+import tu_iters;
+
+// Matches run_tu's TRAVERSE_LEN so the containers' hot-loop rows are comparable to each
+// other, which is the point of holding every other axis fixed across the corpus.
+const size_t TREE_LEN = 4096;
+// Coprime with TREE_LEN, so the build order is scrambled and splits go both ways.
+const size_t BUILD_STRIDE = 1237;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle     = iters_for(&iters, "lifecycle");
+    size_t n_lookup        = iters_for(&iters, "lookup");
+    size_t n_walk          = iters_for(&iters, "walk");
+    size_t n_walk_cond     = iters_for(&iters, "walk_cond");
+    size_t n_walk_for      = iters_for(&iters, "walk_for");
+    size_t n_walk_for_cond = iters_for(&iters, "walk_for_cond");
+
+    int[] elems;
+    for 0..(OSET_N + 1) : i { push(elems, int(i)); }
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise_oset(elems); }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed regions on purpose: those rows exist to exclude allocation.
+    oset<int> s;
+    for 0..TREE_LEN : i { add(s, int((i * BUILD_STRIDE) % TREE_LEN)); }
+
+    size_t hits = 0;
+    auto t1 = timer_start();
+    for 0..n_lookup : it {
+        for 0..TREE_LEN : i { if (contains(s, int(i))) { hits += 1; } }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    size_t walked = 0;
+    auto t2 = timer_start();
+    for 0..n_walk : it {
+        OSetIter<int> itr = begin(s);
+        OSetIter<int> stop = end(s);
+        while (itr != stop) {
+            walked += elem(itr);
+            advance(&itr);
+        }
+    }
+    double usC = timer_elapsed_us(t2);
+
+    // The other three of the 2x2. See run_omap_tu.phorm for why the sentinel spelling and
+    // the loop form are separate axes and why both languages run all four.
+    size_t walked_c = 0;
+    auto t3 = timer_start();
+    for 0..n_walk_cond : it {
+        auto itr = begin(s);
+        while (itr != end(s)) {
+            walked_c += elem(itr);
+            advance(&itr);
+        }
+    }
+    double usD = timer_elapsed_us(t3);
+
+    size_t walked_f = 0;
+    auto t4 = timer_start();
+    for 0..n_walk_for : it {
+        // Explicit type, not `auto`: a C-style for-init takes a registered TYPE NAME then an
+        // identifier, so `for (auto itr = ...)` does not parse.
+        OSetIter<int> stop_f = end(s);
+        for (OSetIter<int> itr = begin(s); itr != stop_f; advance(&itr)) {
+            walked_f += elem(itr);
+        }
+    }
+    double usE = timer_elapsed_us(t4);
+
+    size_t walked_fc = 0;
+    auto t5 = timer_start();
+    for 0..n_walk_for_cond : it {
+        for (OSetIter<int> itr = begin(s); itr != end(s); advance(&itr)) {
+            walked_fc += elem(itr);
+        }
+    }
+    double usF = timer_elapsed_us(t5);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT lookup {usB}`);
+    print(`BENCHRESULT walk {usC}`);
+    print(`BENCHRESULT walk_cond {usD}`);
+    print(`BENCHRESULT walk_for {usE}`);
+    print(`BENCHRESULT walk_for_cond {usF}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM lookup {hits}`);
+    print(`CHECKSUM walk {walked}`);
+    print(`CHECKSUM walk_cond {walked_c}`);
+    print(`CHECKSUM walk_for {walked_f}`);
+    print(`CHECKSUM walk_for_cond {walked_fc}`);
+    return 0;
+}

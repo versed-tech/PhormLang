@@ -1,0 +1,85 @@
+// Self-test: a call to a function that only reads, made with the same arguments on every
+// iteration, runs once ahead of its loop -- where that cannot change what the program does.
+// The callee here has a loop of its own (so the compiler cannot show it returns), and each
+// function below is a loop that calls it: hoistable, or a near miss the hoist must leave
+// alone. A wrong hoist shows as a total that ignores a write made inside the loop, or as a
+// call made for a loop that never runs.
+import testkit;
+
+// The index of the first `c` in `s[0..n)`, or -1.
+#noinline function first_at(const char* s, int n, char c) -> int {
+    for 0..n : i { if (s[i] == c) { return i; } }
+    return -1;
+}
+
+// The same answer every iteration, and nothing ahead of the call in the loop.
+#noinline function repeat_find(const char* s, int n, char c, int iters) -> i64 {
+    i64 sum = 0;
+    for 0..iters : _ { sum += first_at(s, n, c); }
+    return sum;
+}
+
+// The loop moves the byte the callee looks for: a different answer each time.
+#noinline function find_moving(char* s, int n, int iters) -> i64 {
+    i64 sum = 0;
+    for 0..iters : i {
+        sum += first_at(s, n, '#');
+        s[i] = '.';
+        s[i + 1] = '#';
+    }
+    return sum;
+}
+
+// A store ahead of the call, into memory the callee does not read.
+#noinline function mark_then_find(const char* s, int n, char c, int iters, int* marks) -> i64 {
+    i64 sum = 0;
+    for 0..iters : i {
+        marks[i] = i + 1;
+        sum += first_at(s, n, c);
+    }
+    return sum;
+}
+
+// The argument changes with the loop.
+#noinline function find_each(const char* s, int n, const char* wanted, int count) -> i64 {
+    i64 sum = 0;
+    for 0..count : i { sum += first_at(s, n, wanted[i]); }
+    return sum;
+}
+
+// The call sits under a condition: it runs on some iterations only.
+#noinline function find_on_even(const char* s, int n, char c, int iters) -> i64 {
+    i64 sum = 0;
+    for 0..iters : i {
+        if (i % 2 == 0) { sum += first_at(s, n, c); }
+    }
+    return sum;
+}
+
+function main() -> int {
+    int fails = 0;
+    const char* text = "the quick brown fox jumps over the lazy dog";
+
+    fails += eq_i64("the same search a hundred times", repeat_find(text, 43, 'z', 100), 3700);
+    fails += eq_i64("a search that finds nothing", repeat_find(text, 43, '!', 10), -10);
+    fails += eq_i64("no iterations", repeat_find(text, 43, 'z', 0), 0);
+    // No text at all and no iterations: a call made anyway would read through null.
+    fails += eq_i64("no iterations and nothing to read", repeat_find(null, 43, 'z', 0), 0);
+
+    char<16> moving;
+    for 0..16 : i { moving[i] = '.'; }
+    moving[0] = '#';
+    // The mark is found at 0, 1, 2, 3, 4.
+    fails += eq_i64("the loop moves what is searched for", find_moving(&moving[0], 16, 5), 10);
+
+    int<8> marks;
+    fails += eq_i64("a store ahead of the call", mark_then_find(text, 43, 'x', 8, &marks[0]), 144);
+    int seen = 0;
+    for 0..8 : i { seen += marks[i]; }
+    fails += eq_i("and every store was made", seen, 36);
+
+    // t 0, h 1, e 2, q 4
+    fails += eq_i64("a different byte each time", find_each(text, 43, "theq", 4), 7);
+    fails += eq_i64("on the even iterations only", find_on_even(text, 43, 'z', 7), 148);
+    return fails;
+}

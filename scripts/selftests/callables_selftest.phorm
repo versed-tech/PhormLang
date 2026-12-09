@@ -1,0 +1,191 @@
+// Self-test: callables returning needsCleanup structs (hidden-return-pointer
+// behavior). The codegen/optimizer regression cases are in conphorm
+// (test_callables.cpp):
+// copy-elim+peephole param-home, SSA CALL fp-intrinsic XMM/GPR aliasing, Belady
+// spill phi, buffer-lift overload scoring, NRVO clobber, odd-sized struct spill,
+// inliner `!` double-free, and emitStoreGlobal deep-copy -- each pins a specific
+// pass/allocator bug and belongs with the compiler harness.
+//
+// Here: a struct with a string field returned by a plain function, a
+// function_ptr (+ struct param), a lambda, closures (single / chain /
+// capturing fp+closure), a coroutine, a generator, two actors, the
+// function_ptr null check via ==@/!=@, and closure and lambda literals with a
+// `return` inside a `?:` branch.
+import string;
+import testkit;
+
+struct Resp { string body; int status; };
+struct RPair { string first; string second; };
+struct Req { string method; string url; };
+struct Item { string name; int value; };
+
+function makeResp(int code) -> Resp { Resp r; r.body = "hello"; r.status = code; return r; }
+function makePair(string a, string b) -> RPair { RPair p; p.first = a; p.second = b; return p; }
+function makeRespOk(int code) -> Resp { Resp r; r.body = "ok"; r.status = code; return r; }
+function handleReq(Req req) -> Resp { Resp r; r.body = req.method; r.status = 200; return r; }
+function makeRespClosure(int code) -> Resp { Resp r; r.body = "closure"; r.status = code; return r; }
+function handlerChain(Req req) -> Resp { Resp r; r.body = req.method; r.status = 200; return r; }
+
+using MW = function_ptr(int, closure(int) -> Resp) -> Resp;
+function myHandler(int x) -> Resp { Resp r; r.body = "handled"; r.status = x; return r; }
+function myMw(int x, closure(int) -> Resp next) -> Resp { Resp r = next(x); r.status = r.status + 100; return r; }
+
+coroutine makeInts() -> int { yield 20; yield 22; }
+
+function helper(int x) -> int { return x + 1; }
+function<F> apply_int(F f, int v) -> int { return f(v); }
+
+// TAKE A POINTER TO A CALLABLE and read it back through another one. Both
+// parameters are `T*`, which is the whole point: a callable-typed variable has
+// to be addressable like any other, or a lookup that fills an out-parameter
+// (`try_get(map, key, &handler)`) cannot be written at all.
+//
+// THROUGH ALIASES, because the pointer has to be spelled somehow: written out,
+// `function_ptr(int) -> int*` reads as a function returning `int*`, and the
+// `*` cannot be attached to the callable type itself.
+using IntFn = function_ptr(int) -> int;
+using IntCl = closure(int) -> int;
+
+function out_fp(IntFn* src, IntFn* dst) -> void {
+    *dst = *src;
+}
+
+function out_cl(IntCl* src, IntCl* dst) -> void {
+    *dst = *src;
+}
+
+int gActorFn = 0;
+function actorMakeResp(int code) -> Resp { Resp r; r.body = "actor"; r.status = code; return r; }
+actor workerFn(int code) { Resp r = actorMakeResp(code); gActorFn = r.status; }
+
+int gActorCl = 0;
+function actorMakeRespCl(int code) -> Resp { Resp r; r.body = "from-closure"; r.status = code; return r; }
+actor workerCl(int code) {
+    function_ptr(int) -> Resp handler = actorMakeRespCl;
+    closure(int) -> Resp wrapped = closure(int c) -> Resp { return handler(c); };
+    Resp r = wrapped(code);
+    gActorCl = r.status;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- plain function returning struct-with-string ---
+    Resp fr = makeResp(200);
+    fails += ok("function returns struct w/ string field", fr.body == "hello" && fr.status == 200);
+    RPair pr = makePair("hello", "world");
+    fails += ok("function returns struct w/ multiple string fields", pr.first == "hello" && pr.second == "world");
+
+    // --- function pointer ---
+    function_ptr(int) -> Resp fp = makeRespOk;
+    Resp fpr = fp(200);
+    fails += ok("function pointer returns struct w/ string", fpr.body == "ok" && fpr.status == 200);
+    function_ptr(Req) -> Resp fph = handleReq;
+    Req rq; rq.method = "GET"; rq.url = "/test";
+    Resp fphr = fph(rq);
+    fails += ok("function pointer struct param + struct return", fphr.body == "GET" && fphr.status == 200);
+
+    // --- lambda ---
+    auto lm = lambda(int code) -> Resp { Resp r; r.body = "lambda"; r.status = code; return r; };
+    Resp lmr = lm(42);
+    fails += ok("lambda returns struct w/ string", lmr.body == "lambda" && lmr.status == 42);
+
+    // --- closures ---
+    function_ptr(int) -> Resp ch = makeRespClosure;
+    closure(int) -> Resp wrapped = closure(int r) -> Resp { return ch(r); };
+    Resp cr = wrapped(42);
+    fails += ok("closure returns struct w/ string", cr.body == "closure" && cr.status == 42);
+
+    function_ptr(Req) -> Resp hc = handlerChain;
+    closure(Req) -> Resp inner = closure(Req r) -> Resp { return hc(r); };
+    closure(Req) -> Resp prev = inner;
+    closure(Req) -> Resp outer = closure(Req r) -> Resp { Resp resp = prev(r); resp.status = resp.status + 1; return resp; };
+    Req rq2; rq2.method = "POST";
+    Resp chr = outer(rq2);
+    fails += ok("closure chain (middleware) struct return", chr.body == "POST" && chr.status == 201);
+
+    function_ptr(int) -> Resp mh = myHandler;
+    MW mw = myMw;
+    closure(int) -> Resp base = closure(int n) -> Resp { return mh(n); };
+    closure(int) -> Resp cprev = base;
+    closure(int) -> Resp chain = closure(int n) -> Resp { return mw(n, cprev); };
+    Resp mwr = chain(42);
+    fails += ok("closure capturing fp + closure, struct return", mwr.body == "handled" && mwr.status == 142);
+
+    // --- coroutine yielding struct-with-string ---
+    auto coro = coroutine() -> Item {
+        Item a; a.name = "first"; a.value = 10; yield a;
+        Item b; b.name = "second"; b.value = 32; yield b;
+    };
+    int ctotal = 0; Item it;
+    while (try_get(resume(coro).Value, &it)) { ctotal += it.value; }
+    fails += eq_i("coroutine yielding struct w/ string", ctotal, 42);
+
+    // --- coroutine declared with the function form ---
+    auto gen = makeInts();
+    int gtotal = 0; int gv;
+    while (try_get(resume(gen).Value, &gv)) { gtotal += gv; }
+    fails += eq_i("func-decl coroutine yielding integers", gtotal, 42);
+
+    // --- actors calling function / closure returning struct ---
+    actor<workerFn>* af = spawn(workerFn, 42);
+    while (alive(af)) { }
+    fails += eq_i("actor calling function returning struct", gActorFn, 42);
+    actor<workerCl>* ac = spawn(workerCl, 42);
+    while (alive(ac)) { }
+    fails += eq_i("actor calling closure returning struct", gActorCl, 42);
+
+    // --- function_ptr null check via ==@ / !=@ ---
+    function_ptr(int) -> int unset;
+    function_ptr(int) -> int set_ = helper;
+    int score = 0;
+    if (unset ==@ null) { score += 10; }
+    if (set_ !=@ null) { score += 20; }
+    if (set_ ==@ null) { ++score; }
+    if (unset !=@ null) { ++score; }
+    if (set_ !=@ null) { score += set_(69); }
+    fails += eq_i("function_ptr null check via ==@/!=@", score, 100);
+
+    // --- THE ADDRESS OF A CALLABLE-TYPED VARIABLE ---
+    //
+    // `&fp` is the address of the VARIABLE, exactly as it is for an int. The type
+    // checker special-cases `&name` when the name is a function, and every function
+    // declaration also binds its name in the ordinary variable scope, so that
+    // special case has to tell a function from a variable holding one.
+    //
+    // Reached through `out_fp`, because a POINTER PARAMETER is where this is
+    // needed -- `try_get(map, key, &handler)` is the shape gl_kit's message table
+    // uses.
+    function_ptr(int) -> int taken = helper;
+    function_ptr(int) -> int landed;
+    out_fp(&taken, &landed);
+    fails += ok("the address of a function_ptr variable reaches a T* parameter",
+                landed !=@ null);
+    // CALLED THROUGH, not merely non-null: a wrong address that happens to be
+    // non-null passes the check above and nothing else.
+    fails += eq_i("and what arrives through it is the same function",
+                  landed(41), 42);
+
+    // The same for a closure variable, which shares the callable predicate that
+    // caused this and would have been broken in the same way.
+    closure(int) -> int addCl = closure(int x) -> int { return x + 2; };
+    closure(int) -> int clLanded;
+    out_cl(&addCl, &clLanded);
+    fails += eq_i("the address of a closure variable round-trips",
+                  clLanded(40), 42);
+
+    // --- A CALLABLE LITERAL INSIDE A `?:` BRANCH ---
+    //
+    // The parser wraps each branch of `c ? a : b` in a block expression, and a
+    // `return` inside a block expression is refused. A closure or lambda body is
+    // its own callable, so its `return` is its own; checked at the enclosing
+    // block-expression depth, it fails to compile ("'return' statement cannot be
+    // used in block expressions").
+    const bool pick = true;
+    fails += eq_i("a closure with a return inside a ?: branch",
+                  pick ? apply_int(closure(int x) -> int { return x + 2; }, 40) : 0, 42);
+    fails += eq_i("a lambda with a return inside a ?: branch",
+                  !pick ? 0 : apply_int(lambda (int x) -> int { return x * 2; }, 21), 42);
+
+    return fails;
+}

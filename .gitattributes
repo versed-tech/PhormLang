@@ -1,0 +1,62 @@
+# Line-ending policy. Git auto-detects text vs binary; text blobs are stored
+# normalized to LF in the repository (checkout follows core.autocrlf on Windows).
+# This is the canonical fix for the historical CRLF-in-repo vs LF-in-worktree
+# churn that made ~215 C++ files show as perpetually "modified".
+* text=auto
+
+# Windows tooling requires CRLF on disk for these (cmd.exe parses .bat by line
+# boundary; Visual Studio rewrites project files with CRLF). Stored LF, checked
+# out CRLF.
+*.bat              text eol=crlf
+*.cmd              text eol=crlf
+*.ps1              text eol=crlf
+*.sln              text eol=crlf
+*.vcxproj          text eol=crlf
+*.vcxproj.filters  text eol=crlf
+
+# The mirror rule, and the one that was missing. Shell scripts must be LF ON
+# DISK even in a Windows worktree, because they are executed by bash -- via WSL
+# against /mnt/c for the Linux gate, and on the Linux CI checkout. Under
+# `text=auto` + core.autocrlf=true they were checked out CRLF, and bash reports
+# it as `$'\r': command not found` / `syntax error near unexpected token $'{\r'`
+# -- which read as a broken script rather than a line-ending problem, and made
+# the Linux gate unrunnable from this checkout.
+*.sh               text eol=lf
+*.bash             text eol=lf
+
+# Generated sources are written by a build tool, not checked out by git, and the
+# generator emits LF. Under `text=auto` + core.autocrlf=true git expects CRLF on
+# disk, so a regenerated LF file never matches the form git believes it wrote:
+# the stat cache can never settle and the file shows as perpetually "modified"
+# even though it hashes identical to the index (`git diff` empty, `git status`
+# M). Pinning eol=lf makes the expected worktree form match what the generator
+# actually produces. Real content changes still show normally -- not an ignore.
+*.gen.cpp  text eol=lf
+*.gen.h    text eol=lf
+# Same generator run (prephorm RegenEncTable), same LF output; its extension is the
+# only reason the two rules above missed it.
+inphorm/encoder_matrix.goldens  text eol=lf
+# The Unicode table modules (tools/unicode_gen). For these it is also correctness: the
+# gate's `gen_unicode_tables --check` compares the bytes on disk with the generator's
+# LF output, so a CRLF checkout would fail it on every file.
+scripts/modules/unicode_*_data.phorm  text eol=lf
+# math's generated tables (tools/gen_math_data): the generator writes LF, and its `--section`
+# splice finds a section's marker line by its LF ending, so a CRLF checkout fails it.
+scripts/modules/math_data.phorm  text eol=lf
+
+# Binary assets -- never apply end-of-line conversion.
+*.dll   binary
+*.lib   binary
+*.exe   binary
+*.pdb   binary
+*.obj   binary
+*.pmod  binary
+*.pdf   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.zip   binary
+# The self-tests' reference rows (tools/gen_math_ref.py, read by scripts/selftests/ref_data.phorm).
+*.bin   binary

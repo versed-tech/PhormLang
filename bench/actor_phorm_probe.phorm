@@ -1,0 +1,596 @@
+// Phorm half of the Phorm-actor vs Rust-async comparison.
+//
+// Mirrors bench/actor_rs/src/main.rs probe-for-probe and emits the same
+// `BENCHRESULT <tag> <value>` contract, so bench/actor_vs_tokio.phorm can
+// harvest both identically.
+//
+// Run a probe directly, or let the driver do it:
+//   phorm bench/actor_phorm_probe.phorm latency 4 40000 20000
+import std;
+import algorithm;
+import os;
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function GetCurrentProcess() -> u8*;
+    extern function K32GetProcessMemoryInfo(u8* h, u8* counters, u32 cb) -> int;
+}
+
+// PROCESS_MEMORY_COUNTERS. Two u32 then eight SIZE_T, so the layout is
+// 4 + 4 + 8*8 = 72 bytes with no interior padding on x64.
+struct ProcessMemoryCounters {
+    u32 cb;
+    u32 pageFaultCount;
+    size_t peakWorkingSetSize;
+    size_t workingSetSize;
+    size_t quotaPeakPagedPoolUsage;
+    size_t quotaPagedPoolUsage;
+    size_t quotaPeakNonPagedPoolUsage;
+    size_t quotaNonPagedPoolUsage;
+    size_t pagefileUsage;
+    size_t peakPagefileUsage;
+};
+#endif
+
+function working_set_bytes() -> u64 {
+#if (PLATFORM == "Windows")
+    ProcessMemoryCounters pmc;
+    pmc.cb = u32(sizeof<ProcessMemoryCounters>());
+    int ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, pmc.cb);
+    if (ok == 0) { return 0; }
+    return pmc.workingSetSize;
+#else
+    return 0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Shared state. Actors report through globals; there is one probe per process
+// run, so there is no cross-probe interference to worry about.
+// ---------------------------------------------------------------------------
+int    g_sink = 0;
+double g_gaps_p99 = 0.0;
+double g_gaps_max = 0.0;
+double g_first_turn_us = 0.0;
+double g_completion_us = 0.0;
+int    g_hog_done = 0;
+double[] g_gaps;
+
+const u32 K1 = 2654435761;
+const u32 K2 = 1597334677;
+const u32 K3 = 2246822519;
+
+// Same shape as work_unit in the Rust probe: a serial dependency chain the
+// optimizer cannot delete or vectorize away.
+function work_unit(u32 x) -> u32 {
+    u32 a = x * K1;
+    a = a ^ (a >> 13);
+    a = a * K2;
+    a = a ^ (a >> 16);
+    a = a + (a << 3);
+    a = a ^ (a >> 7);
+    a = a * K3;
+    a = a ^ (a >> 11);
+    return a;
+}
+
+// ---------------------------------------------------------------------------
+// Workload generation
+// ---------------------------------------------------------------------------
+//
+// A fixed-size hog cannot show what preemption is worth. Real service times
+// vary, and non-preemption hurts in proportion to that variance: under uniform
+// work every task blocks its worker equally briefly, while under a heavy tail
+// one unlucky job holds it orders of magnitude longer.
+//
+// xorshift64*, the SAME algorithm and seed as bench/actor_rs/src/main.rs, so
+// both languages execute the identical sequence of service times. Two
+// schedulers compared on two different random workloads would be measuring the
+// workloads.
+// Heavy-tail cap, as a multiple of the mean service time. MUST match
+// SERVICE_CLAMP in bench/actor_rs/src/main.rs or the two languages run
+// different workloads.
+const double SERVICE_CLAMP = 1000.0;
+
+const u64 RNG_MUL = 2685821657736338717;
+const u64 RNG_SEED = 11400714819323198485;   // 0x9E3779B97F4A7C15
+
+function rng_next(u64* s) -> u64 {
+    u64 x = s;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    s = x;
+    return x * RNG_MUL;
+}
+
+// Half-open [0,1), never exactly 0 -- log(0) is -inf.
+function rng_unit(u64* s) -> double {
+    double v = (rng_next(s) >> 11) * (1.0 / 9007199254740992.0);
+    if (v <= 0.0) { return 0.000000000001; }
+    return v;
+}
+
+const int DIST_UNIFORM = 0;
+const int DIST_NORMAL = 1;
+const int DIST_EXPONENTIAL = 2;
+const int DIST_PARETO = 3;
+const int DIST_POISSON = 4;
+
+function parse_dist(string s) -> int {
+    if (s == "normal") { return DIST_NORMAL; }
+    if (s == "exponential" || s == "exp") { return DIST_EXPONENTIAL; }
+    if (s == "pareto" || s == "heavy") { return DIST_PARETO; }
+    if (s == "poisson") { return DIST_POISSON; }
+    return DIST_UNIFORM;
+}
+
+// Service time in us, mean-preserving across every distribution so the total
+// work is comparable and only its SHAPE changes.
+//
+// On POISSON: a Poisson process is defined by arrival COUNTS and its
+// inter-arrival times are exponentially distributed -- the same process seen
+// from two angles. There is no "Poisson service time", so this mode holds
+// service at the mean and draws exponential gaps BETWEEN jobs, which is the
+// genuine Poisson arrival process.
+function service_us(int dist, double mean, u64* s) -> double {
+    if (dist == DIST_POISSON) { return mean; }
+    if (dist == DIST_EXPONENTIAL) { return -mean * log(rng_unit(s)); }
+    if (dist == DIST_NORMAL) {
+        double u1 = rng_unit(s);
+        double u2 = rng_unit(s);
+        double z = sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
+        double v = mean + z * (mean / 3.0);
+        if (v < 0.0) { return 0.0; }
+        return v;
+    }
+    if (dist == DIST_PARETO) {
+        // alpha = 1.5: infinite variance, finite mean -- the case that punishes
+        // a non-preemptive scheduler hardest.
+        //
+        // CLAMPED at SERVICE_CLAMP x mean, identically to the Rust side. An
+        // unclamped alpha=1.5 tail is unbounded and a single multi-second draw
+        // makes the sweep's wall time a function of one outlier rather than of
+        // the scheduler. Three orders of magnitude is still a heavy tail.
+        double alpha = 1.5;
+        double xm = mean * (alpha - 1.0) / alpha;
+        double v = xm * pow(rng_unit(s), -1.0 / alpha);
+        double cap = mean * SERVICE_CLAMP;
+        if (v > cap) { return cap; }
+        return v;
+    }
+    return 2.0 * mean * rng_unit(s);
+}
+
+// Inter-arrival gap in us. Only Poisson has one; the rest are closed-loop.
+//
+// The mean is POISSON_GAP_US (1ms), NOT the service mean. Neither runtime can
+// express a sub-millisecond sleep: `sleep_ms(int(50.0 / 1000.0))` is
+// sleep_ms(0), which does not sleep at all, while tokio's timer rounds the same
+// 50us up to ~1ms. At a 50us mean the two sides would therefore do completely
+// different things. 1ms is representable on both sides.
+const double POISSON_GAP_US = 1000.0;
+const int POISSON_JOBS = 800;
+
+function arrival_gap_us(int dist, u64* s) -> double {
+    if (dist == DIST_POISSON) { return -POISSON_GAP_US * log(rng_unit(s)); }
+    return 0.0;
+}
+
+// Work units per microsecond on THIS machine, so a drawn service time becomes
+// real CPU work. Calibrated identically on both sides.
+function calibrate_units_per_us() -> double {
+    u32 acc = 1;
+    int probe = 200000;
+    u64 t0 = timer_start();
+    int i = 0;
+    while (i < probe) {
+        ++i;
+        acc = work_unit(acc);
+    }
+    double us = timer_elapsed_us(t0);
+    g_sink = g_sink + int(acc & 1);
+    if (us <= 0.0) { return 1.0; }
+    return probe / us;
+}
+
+function burn_us(double targetUs, double unitsPerUs, u32 seed) -> u32 {
+    int units = int(targetUs * unitsPerUs);
+    u32 acc = seed | 1;
+    int i = 0;
+    while (i < units) {
+        ++i;
+        acc = work_unit(acc);
+    }
+    return acc;
+}
+
+function emit(string tag, double v) -> void {
+    print(`BENCHRESULT {tag} {to_fixed(v, 4)}`);
+}
+
+function percentile(double[]* xs, double p) -> double {
+    size_t n = len(xs);
+    if (n == 0) { return 0.0; }
+    size_t idx = size_t((n - 1) * p + 0.5);   // narrowing: keep
+    if (idx >= n) { idx = n - 1; }
+    return xs[idx];
+}
+
+// ---------------------------------------------------------------------------
+// latency -- responsiveness while a CPU-bound actor runs
+// ---------------------------------------------------------------------------
+//
+// The Phorm hog has NO yield discipline in it at all, and that is the point:
+// the compiler put a reduction check at its loop head, so the scheduler can
+// take the worker away. The tokio `rude` hog is the same source shape and
+// cannot be preempted; the tokio `polite` hog is what an author must write by
+// hand to get this behaviour.
+actor hog(int iters) {
+    u32 acc = 1;
+    int i = 0;
+    while (i < iters) {
+        ++i;
+        acc = work_unit(acc);
+        acc = work_unit(acc);
+        acc = work_unit(acc);
+        acc = work_unit(acc);
+        acc = work_unit(acc);
+        acc = work_unit(acc);
+        acc = work_unit(acc);
+        acc = work_unit(acc);
+    }
+    g_sink = g_sink + int(acc & 1);
+    g_hog_done = 1;
+}
+
+// The clock starts OUTSIDE this actor, in `spawnedAt`. Measuring gaps between
+// the pinger's own turns cannot see starvation: an actor that is not running
+// records no samples, so one that only gets scheduled after the hogs finish
+// reports uniformly tiny gaps and the starvation is invisible. first-turn and
+// completion are both measured from a point the starved actor does not control.
+actor pinger(int iters, u64 spawnedAt) {
+    g_first_turn_us = timer_elapsed_us(spawnedAt);
+    double[] gaps;
+    reserve(gaps, iters);
+    u64 last = timer_start();
+    int i = 0;
+    while (i < iters) {
+        ++i;
+        double gap = timer_elapsed_us(last);
+        last = timer_start();
+        push(gaps, gap);
+    }
+    g_completion_us = timer_elapsed_us(spawnedAt);
+    sort(gaps);
+    g_gaps_p99 = percentile(&gaps, 0.99);
+    g_gaps_max = percentile(&gaps, 1.0);
+}
+
+function probe_latency(int hogs, int hogIters, int pingIters) -> void {
+    // `hogs` must be >= workers or nothing is contended and every scheduler
+    // looks perfect -- measured at 4 workers / 1 hog, Phorm and tokio were
+    // indistinguishable because two runnable tasks on four workers never queue
+    // behind each other.
+    g_hog_done = 0;
+    actor<hog>*[] hs;
+    for 0..hogs : i {
+        push(hs, spawn(hog, hogIters));
+    }
+    u64 spawnedAt = timer_start();
+    actor<pinger>* p = spawn(pinger, pingIters, spawnedAt);
+    wait_for_actor(p, 300000);
+    for hs : h {
+        wait_for_actor(h, 300000);
+    }
+    emit("phorm.latency.first_turn_us", g_first_turn_us);
+    emit("phorm.latency.completion_us", g_completion_us);
+    emit("phorm.latency.p99", g_gaps_p99);
+    emit("phorm.latency.max", g_gaps_max);
+}
+
+// ---------------------------------------------------------------------------
+// spawn -- cost of creating and retiring an actor
+// ---------------------------------------------------------------------------
+actor noop_actor(int n) {
+    g_sink = g_sink + n;
+}
+
+function probe_spawn(int n) -> void {
+    // Spawn ALL, then reap all -- matching the Rust side. Spawning and waiting
+    // one at a time measures round-trip latency with zero concurrency, which is
+    // a different quantity and makes Phorm look ~45x worse than it is.
+    u64 t0 = timer_start();
+    actor<noop_actor>*[] hs;
+    reserve(hs, n);
+    for 0..n : i {
+        push(hs, spawn(noop_actor, 1));
+    }
+    for hs : a {
+        wait_for_actor(a, 60000);
+    }
+    double us = timer_elapsed_us(t0);
+    emit("phorm.spawn.us_per_task", us / n);
+    emit("phorm.spawn.total_us", us);
+}
+
+// ---------------------------------------------------------------------------
+// msgthru -- mailbox throughput
+// ---------------------------------------------------------------------------
+//
+// Deliberately NOT a round trip. A true ping-pong needs the receiver to know
+// who sent it, which means a message carrying an actor handle on the Phorm
+// side; keeping both halves to a one-way drain is what makes the two numbers
+// comparable. So this measures enqueue + deliver + dequeue cost, not
+// per-message scheduling latency.
+actor drain_actor() receives int {
+    bool running = true;
+    while (running) {
+        int m = receive();
+        if (m < 0) { running = false; }
+    }
+}
+
+function probe_msgthru(int n) -> void {
+    actor<drain_actor>* b = spawn(drain_actor);
+    u64 t0 = timer_start();
+    for 0..n : i {
+        send(b, i);
+    }
+    send(b, -1);
+    wait_for_actor(b, 120000);
+    double us = timer_elapsed_us(t0);
+    emit("phorm.msgthru.us_per_message", us / n);
+}
+
+// ---------------------------------------------------------------------------
+// throughput -- aggregate work across concurrent actors
+// ---------------------------------------------------------------------------
+actor worker(int iters) {
+    u32 acc = 1;
+    int i = 0;
+    while (i < iters) {
+        ++i;
+        acc = work_unit(acc);
+    }
+    g_sink = g_sink + int(acc & 1);
+}
+
+function probe_throughput(int tasks, int iters) -> void {
+    u64 t0 = timer_start();
+    actor<worker>*[] hs;
+    for 0..tasks : i {
+        push(hs, spawn(worker, iters));
+    }
+    for hs : h {
+        wait_for_actor(h, 120000);
+    }
+    double us = timer_elapsed_us(t0);
+    // us per 1000 iterations, so LOWER IS BETTER like every other metric here
+    // (see the note on us_per_turn). double() on the product is not noise:
+    // tasks * iters in int would overflow for a large sweep.
+    emit("phorm.throughput.us_per_kiter", us / ((double(tasks) * iters) / 1000.0));
+}
+
+// ---------------------------------------------------------------------------
+// mem -- resident bytes per LIVE parked actor
+// ---------------------------------------------------------------------------
+//
+// This is where the fiber stack shows up. A parked Phorm actor owns a real
+// stack (kActorStackKb, default 16 KB, rounded up to a power of two); a parked
+// tokio task is a state machine.
+actor parked_actor() receives int {
+    int m = receive();
+    g_sink = g_sink + m;
+}
+
+function probe_mem(int n) -> void {
+    actor<parked_actor>* warm = spawn(parked_actor);
+    send(warm, 0);
+    wait_for_actor(warm, 60000);
+    u64 before = working_set_bytes();
+
+    actor<parked_actor>*[] hs;
+    for 0..n : i {
+        push(hs, spawn(parked_actor));
+    }
+    sleep_ms(200);
+    u64 after = working_set_bytes();
+
+    double per = 0.0;
+    // double(n) is NOT noise: both operands are integral, so without it this is
+    // integer division and a sub-1-byte-per-task result would floor to 0.
+    if (after > before) { per = (after - before) / double(n); }
+    emit("phorm.mem.bytes_per_task", per);
+    double totalKb = 0.0;
+    if (after > before) { totalKb = (after - before) / 1024.0; }
+    emit("phorm.mem.total_kb", totalKb);
+
+    for hs : h {
+        send(h, 1);
+    }
+    for hs : h {
+        wait_for_actor(h, 60000);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// workload -- distribution-driven jobs plus a responsive actor
+// ---------------------------------------------------------------------------
+//
+// Unlike `latency`, jobs here are many and short, so the responsive actor DOES
+// interleave and its turn-gap percentiles are meaningful rather than blind.
+// p999 and max are the rows to read: that is where a heavy tail shows up.
+double  g_units_per_us = 1.0;
+int     g_wl_dist = 0;
+double  g_wl_mean = 50.0;
+double  g_wl_p50 = 0.0;
+double  g_wl_p99 = 0.0;
+double  g_wl_p999 = 0.0;
+double  g_wl_max = 0.0;
+double  g_wl_samples = 0.0;
+int     g_wl_stop = 0;
+
+actor wl_worker(int taskIndex, int jobs) {
+    u64 s = RNG_SEED ^ (taskIndex * 19088743);
+    u32 acc = 1;
+    int j = 0;
+    while (j < jobs) {
+        ++j;
+        double d = service_us(g_wl_dist, g_wl_mean, &s);
+        acc = burn_us(d, g_units_per_us, acc);
+        double gap = arrival_gap_us(g_wl_dist, &s);
+        // Round to the nearest ms rather than truncating: int(0.6) is 0, so
+        // truncation would turn most gaps into no sleep at all.
+        if (gap > 0.0) { sleep_ms(int(gap / 1000.0 + 0.5)); }
+        if (g_wl_stop != 0) { j = jobs; }
+    }
+    g_sink = g_sink + int(acc & 1);
+}
+
+// budgetUs, not ms: a timer_elapsed_ms guard trips on the second iteration and
+// the probe collects 2 samples. Everything else here measures in us and
+// timer_elapsed_us is the form the rest of this file relies on.
+//
+// The worker jobs MUST outlast this window, or the tail of the sample is taken
+// on an idle machine and the percentiles come out flattering. The driver sizes
+// jobs from the window and the mean; probe_workload checks it.
+actor wl_pinger(int budgetUs) {
+    double[] gaps;
+    reserve(gaps, 65536);
+
+    // Warm up BEFORE starting the clock. The first iteration of this loop
+    // JIT-compiles push / Array<double> / the timer intrinsics; unwarmed, that
+    // compile lands inside the sample window and the budget check trips on
+    // iteration one. The window should contain steady state, not the compiler.
+    int w = 0;
+    while (w < 512) {
+        ++w;
+        push(gaps, timer_elapsed_us(timer_start()));
+    }
+    clear(gaps);
+
+    u64 start = timer_start();
+    u64 last = timer_start();
+    int n = 0;
+    bool running = true;
+    while (running) {
+        ++n;
+        double gap = timer_elapsed_us(last);
+        last = timer_start();
+        push(gaps, gap);
+        double e = timer_elapsed_us(start);
+        if (e >= budgetUs) { running = false; }
+    }
+    sort(gaps);
+    g_wl_p50 = percentile(&gaps, 0.50);
+    g_wl_p99 = percentile(&gaps, 0.99);
+    g_wl_p999 = percentile(&gaps, 0.999);
+    g_wl_max = percentile(&gaps, 1.0);
+    g_wl_samples = len(gaps);
+    g_wl_stop = 1;
+}
+
+function probe_workload(int tasks, int jobs, double meanUs, string distName) -> void {
+    g_units_per_us = calibrate_units_per_us();
+    g_wl_dist = parse_dist(distName);
+    g_wl_mean = meanUs;
+    g_wl_stop = 0;
+
+    // Sample window, and the workload has to outlast it or the tail of the
+    // sample is taken on an idle machine.
+    int windowUs = 1000000;
+    double coverUs = jobs * meanUs;
+    if (coverUs < windowUs) {
+        print(`[warn] workload covers only {coverUs}us of a {windowUs}us window`
+              + ` -- raise jobs to at least {windowUs / meanUs}`);
+    }
+
+    // Poisson spends most of its time asleep, so it needs far fewer jobs to
+    // cover the window than a closed-loop distribution does.
+    if (g_wl_dist == DIST_POISSON && jobs > POISSON_JOBS) { jobs = POISSON_JOBS; }
+
+    actor<wl_worker>*[] hs;
+    for 0..tasks : t {
+        push(hs, spawn(wl_worker, t, jobs));
+    }
+    actor<wl_pinger>* p = spawn(wl_pinger, windowUs);
+    wait_for_actor(p, 300000);
+    for hs : h {
+        wait_for_actor(h, 300000);
+    }
+    // us_per_turn is the HEADLINE, not the percentiles.
+    //
+    // Percentiles over this sample are blind to what is being measured: a
+    // starved actor records nothing WHILE starved, so total starvation
+    // collapses to one sample and p50 == p99 == p999 == max. Mean time BETWEEN
+    // turns rises toward the whole window instead, which IS the signal.
+    //
+    // Expressed as us-per-turn rather than turns-per-ms so that LOWER IS BETTER
+    // like every other metric here. That uniformity is what lets the driver run
+    // every number through the same hardened path -- pipeline's record_round
+    // takes the MIN within a round, which would pick the WORST sample for a
+    // higher-is-better metric.
+    // The distribution is IN the tag: a round runs every distribution in one
+    // pass, so a shared tag would collide in the driver's flat tag store and
+    // silently blend five different workloads into one series.
+    double perTurn = windowUs;
+    if (g_wl_samples > 0.0) { perTurn = windowUs / g_wl_samples; }
+    string tag = "phorm.workload." + distName + ".";
+    emit(tag + "us_per_turn", perTurn);
+    emit(tag + "p50", g_wl_p50);
+    emit(tag + "p99", g_wl_p99);
+    emit(tag + "max", g_wl_max);
+    emit(tag + "samples", g_wl_samples);
+}
+
+function _arg(int argc, char** argv, int i, int dflt) -> int {
+    if (argc <= i) { return dflt; }
+    int v = dflt;
+    if (!parse_int(argv[i], &v)) { panic(`argument {i}, "{string(argv[i])}", is not a whole number`); }
+    return v;
+}
+
+function main(int argc, char** argv) -> int {
+    string probe = "all";
+    if (argc > 1) { probe = argv[1]; }
+    // argv[2] is the worker count, consumed by the driver via PHORM_WORKERS
+    // rather than here -- the runtime reads it at process start.
+
+    // The actor runtime starts on the first spawn: its worker threads, the completion port,
+    // ~1.1-2 ms measured. Every tokio probe builds its runtime BEFORE starting its clock, so
+    // start ours here too, untimed; otherwise the spawn, msgthru and throughput rows charge
+    // Phorm a one-time process cost tokio's rows exclude (the first of 8 spawns takes
+    // 1108-1962 us, the other seven 2-13 us).
+    wait_for_actor(spawn(noop_actor, 0), -1);
+
+    if (probe == "latency") {
+        int workers = _arg(argc, argv, 2, 4);
+        probe_latency(_arg(argc, argv, 3, workers),
+                      _arg(argc, argv, 4, 40000),
+                      _arg(argc, argv, 5, 5000));
+    } else if (probe == "spawn") {
+        probe_spawn(_arg(argc, argv, 3, 2000));
+    } else if (probe == "msgthru") {
+        probe_msgthru(_arg(argc, argv, 3, 100000));
+    } else if (probe == "throughput") {
+        probe_throughput(_arg(argc, argv, 3, 8), _arg(argc, argv, 4, 200000));
+    } else if (probe == "mem") {
+        probe_mem(_arg(argc, argv, 3, 2000));
+    } else if (probe == "workload") {
+        int workers = _arg(argc, argv, 2, 4);
+        string distName = "uniform";
+        if (argc > 6) { distName = argv[6]; }
+        probe_workload(_arg(argc, argv, 3, workers),
+                       _arg(argc, argv, 4, 20000),
+                       _arg(argc, argv, 5, 50),
+                       distName);
+    } else {
+        probe_latency(4, 40000, 5000);
+        probe_spawn(2000);
+        probe_msgthru(100000);
+        probe_throughput(8, 200000);
+        probe_mem(2000);
+    }
+    return 0;
+}

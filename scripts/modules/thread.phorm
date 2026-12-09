@@ -1,0 +1,604 @@
+// thread.phorm -- Thread, Mutex, and CondVar primitives
+//
+// Atomics are NOT here: they live in the `atomic` module (in `std`), as the
+// in-place `atomic<T>` type and the `atomic_*_at` functions.
+
+import string;
+import result;
+import array;
+import atomic;
+import macro;    // for the @once decorator
+
+// =============================================================================
+// Type Aliases
+// =============================================================================
+
+export using Thread = Result<string, i64>;
+
+// =============================================================================
+// Thread Functions
+// =============================================================================
+
+// Spawn a new OS thread running the given closure.
+export function spawn_thread(closure() -> void body) -> Thread {
+    i64 h = _thread_spawn(body);
+    if (h == 0) {
+        return Thread::error("failed to spawn thread");
+    }
+    return Thread::ok(h);
+}
+
+// Block until the thread completes.
+export function join(i64 handle) -> void {
+    _thread_join(handle);
+}
+
+// Return the number of hardware threads.
+export function thread_count() -> int {
+    return int(_thread_count());
+}
+
+// =============================================================================
+// Mutex -- the platform's own lock, reached by FFI. NO intrinsics.
+// =============================================================================
+//
+// `Mutex` is a VALUE, not an `i64` handle to a heap
+// allocation: it embeds in a struct, needs no create call, cannot fail, and has
+// nothing to destroy.
+//
+// It is built on the primitive the C++ runtime uses underneath, not on a lock
+// rolled from `atomic<T>`:
+//
+//   Windows : MSVC's `std::mutex` IS an SRWLOCK (one pointer-sized word in a
+//             64-byte ABI-frozen wrapper -- `__msvc_threads_core.hpp`).
+//   Linux   : libstdc++'s IS a `pthread_mutex_t`, on the statically-initialised
+//             branch that has no destructor (`std_mutex.h` + `gthr-default.h`).
+//
+// Both are reachable from Phorm FFI, so the whole thing costs ZERO compiler
+// intrinsics -- which is the point: an intrinsic is something only the C++ host
+// can supply, and this module is on the path to a self-hosted runtime. An FFI
+// call to a system library is not an intrinsic; self-hosted C still calls the OS.
+//
+// SIZE AND ALIGNMENT ARE LOAD-BEARING. Both initialisers are entirely zero
+// bytes (measured), so Phorm's universal zero-init IS the initialiser. The
+// storage is `u64`-based rather than `u8<N>` because a buffer inherits its
+// ELEMENT alignment (`type_registry.cpp`), and `u8` is align-1 -- an
+// under-aligned lock is corruption exactly as an undersized one is. The
+// self-test asserts both against the platform.
+//
+// Non-recursive, matching `std::mutex`: locking twice from one thread deadlocks.
+// Exclusive only -- no reader/writer form.
+
+#if (PLATFORM == "Windows")
+
+#from "kernel32" {
+    extern function AcquireSRWLockExclusive(u8* srw) -> void;
+    extern function ReleaseSRWLockExclusive(u8* srw) -> void;
+    extern function TryAcquireSRWLockExclusive(u8* srw) -> u8;
+    // The SRW-paired condition variable. NOT SleepConditionVariable, which
+    // takes a CRITICAL_SECTION -- passing an SRWLOCK to that one is a type
+    // confusion the compiler cannot catch through a u8* FFI boundary.
+    extern function SleepConditionVariableSRW(u8* cv, u8* srw, u32 ms, u32 flags) -> int;
+    extern function WakeConditionVariable(u8* cv) -> void;
+    extern function WakeAllConditionVariable(u8* cv) -> void;
+}
+
+// SRWLOCK: one pointer-sized word. SRWLOCK_INIT is all-zero.
+export struct Mutex {
+    u64 storage;
+};
+
+// CONDITION_VARIABLE: also one pointer-sized word, also all-zero when
+// initialised (CONDITION_VARIABLE_INIT). Same "no create, no destroy, cannot
+// fail" story as the lock.
+export struct CondVar {
+    u64 storage;
+};
+
+const u32 WAIT_FOREVER  = 4294967295;   // INFINITE
+const u32 LOCKMODE_EXCL = 0;            // exclusive; SHARED is not offered
+
+// Acquire (blocking).
+export function lock(Mutex* m) -> void {
+    AcquireSRWLockExclusive(&m.storage);
+}
+
+// Release.
+export function unlock(Mutex* m) -> void {
+    ReleaseSRWLockExclusive(&m.storage);
+}
+
+// Try to acquire without blocking. false = already held.
+export function try_lock(Mutex* m) -> bool {
+    return TryAcquireSRWLockExclusive(&m.storage) != u8(0);
+}
+
+// Atomically release `m` and block until notified, reacquiring `m` on return.
+// SPURIOUS WAKEUPS ARE PERMITTED on both platforms, so every caller must
+// re-test its predicate in a loop -- `wait` returning is not evidence that the
+// condition holds.
+export function wait(CondVar* cv, Mutex* m) -> void {
+    SleepConditionVariableSRW(&cv.storage, &m.storage, WAIT_FOREVER, LOCKMODE_EXCL);
+}
+
+// Wake one waiter / every waiter. Neither requires the lock to be held, but
+// holding it across the notify is what makes the wakeup non-lossy against a
+// waiter that has tested its predicate and not yet parked.
+export function notify_one(CondVar* cv) -> void {
+    WakeConditionVariable(&cv.storage);
+}
+
+export function notify_all(CondVar* cv) -> void {
+    WakeAllConditionVariable(&cv.storage);
+}
+
+#else
+
+#from "libc.so.6" {
+    // glibc merged the pthread symbols into libc at 2.34, so there is no
+    // libpthread dependency to add. Verified with `nm -D --defined-only`.
+    extern function pthread_mutex_lock(u8* m) -> int;
+    extern function pthread_mutex_unlock(u8* m) -> int;
+    extern function pthread_mutex_trylock(u8* m) -> int;
+    extern function pthread_cond_wait(u8* cv, u8* m) -> int;
+    extern function pthread_cond_signal(u8* cv) -> int;
+    extern function pthread_cond_broadcast(u8* cv) -> int;
+}
+
+// pthread_mutex_t: 40 bytes, align 8 on glibc x86-64 (measured).
+// PTHREAD_MUTEX_INITIALIZER is all-zero.
+// MacOS / Darwin sizes are NOT this -- measure before enabling that platform.
+export struct Mutex {
+    u64<5> storage;
+};
+
+// pthread_cond_t: 48 bytes, align 8 on glibc x86-64 (measured).
+// PTHREAD_COND_INITIALIZER is all-zero, so zero-init is a valid initialiser
+// here exactly as it is for the mutex. u64<6>, never u8<48>: a buffer inherits
+// its ELEMENT's alignment, so a u8 buffer would be align-1 and hand the kernel
+// an under-aligned object.
+export struct CondVar {
+    u64<6> storage;
+};
+
+export function lock(Mutex* m) -> void {
+    // Error returns (EINVAL / EDEADLK) are ignored, matching
+    // `std::mutex`'s practical behaviour. Do not grow a Result-typed lock API.
+    pthread_mutex_lock(&m.storage[0]);
+}
+
+export function unlock(Mutex* m) -> void {
+    pthread_mutex_unlock(&m.storage[0]);
+}
+
+export function try_lock(Mutex* m) -> bool {
+    return pthread_mutex_trylock(&m.storage[0]) == 0;
+}
+
+// See the Windows arm for the spurious-wakeup contract: it applies here too,
+// and pthread_cond_wait is the primitive the C standard wording is written
+// about. Callers loop on their predicate.
+export function wait(CondVar* cv, Mutex* m) -> void {
+    pthread_cond_wait(&cv.storage[0], &m.storage[0]);
+}
+
+export function notify_one(CondVar* cv) -> void {
+    pthread_cond_signal(&cv.storage[0]);
+}
+
+export function notify_all(CondVar* cv) -> void {
+    pthread_cond_broadcast(&cv.storage[0]);
+}
+
+#endif
+
+// The OS owns this word AT A FIXED ADDRESS: waiters hold the address, so a
+// copy / move / swap / Array growth that relocates the bytes is undefined
+// behaviour. PINNED implies NONCOPYABLE + NONMOVABLE, and the deleted copy
+// constructor is what derives NONCOPYABLE (it is never marked by hand).
+//
+// This is the same machinery `atomic<T>` uses, for a DIFFERENT reason: there it
+// is about the atomicity of the word, here it is about address stability.
+function Mutex(Mutex* src) -> Mutex = delete;
+#addTrait Mutex "PINNED";
+
+// CondVar is pinned for the same reason and more sharply: a waiter parked
+// inside the OS wait is registered against THIS address, so relocating the
+// bytes loses the wakeup outright.
+function CondVar(CondVar* src) -> CondVar = delete;
+#addTrait CondVar "PINNED";
+
+// =============================================================================
+// LockGuard — RAII mutex guard
+// =============================================================================
+//
+// FIBER SAFETY (actors / coroutines): prefer LockGuard over raw lock()/unlock()
+// on any code that can run inside an actor or coroutine body. An actor/coro that is
+// killed (or that throws / hardware-faults) has its fiber abandoned: the C++ stack
+// is never unwound. A raw `lock(m)` whose matching `unlock(m)` sits past
+// the abandon point NEVER runs, so `m` is stranded (locked forever) and the next
+// acquirer deadlocks.
+//
+// LockGuard is a *Phorm* owning local, and Phorm RAII IS recovered on abandon: the
+// body's per-suspend frame destructor runs the LockGuard destructor (-> unlock)
+// when the fiber is torn down at a suspend point. So a lock held across a
+// receive() / yield / async I/O is released if the actor/coro is killed while
+// parked there. Use it scoped:
+//
+//     LockGuard g = &m;  // locks; unlocks at scope end OR on abandon
+//     ... critical section, may receive()/yield() while holding ...
+//
+// A `with` block works too, but only over an IDENTIFIER -- `with LockGuard(&m)`
+// does not parse ("'with' only supports direct identifiers"), and that is a
+// general restriction on `with`, not something about LockGuard:
+//
+//     LockGuard g = &m;
+//     with g { ... }
+//
+// CAVEAT: recovery is per-suspend-point (the frame dtor is keyed on the suspend id
+// the body is parked at). A lock held across a NON-suspending fault mid-body (e.g.
+// a stack overflow between two suspend points) can still strand — the same
+// best-effort limitation that applies to every other owning local. Keep critical
+// sections free of fault-prone work, exactly as in the C++ runtime.
+
+export struct LockGuard {
+    Mutex* m;
+};
+// The guard points at a mutex it does not own (its destructor unlocks it, never frees it), so
+// the borrow check must not take `m` for the guard's own storage: a guard outliving its mutex is
+// a dangling pointer, and a copy shares the mutex.
+#addTrait LockGuard "NON_OWNING";
+
+function LockGuard(Mutex* m) -> LockGuard {
+    LockGuard result;
+    result.m =@ m;        // =@ stores the POINTER; plain `=` would write through it
+    lock(m);
+    return result;
+}
+
+destructor LockGuard {
+    // Zero-safe: a zero-init'd LockGuard has m == null. The validator runs us
+    // on all-zero bytes; skipping the unlock there is correct.
+    if (this.m !=@ null) {
+        unlock(this.m);
+    }
+}
+
+// =============================================================================
+// SpinLock -- a lock actors may share
+// =============================================================================
+//
+// A Mutex is an OS lock, and actors are fibers: a fiber holding one can be
+// preempted at any loop head of anything it calls (the reduction budget) and
+// resumed on ANOTHER worker thread, which then releases a lock it never
+// acquired, while every waiter blocks its whole worker thread in the OS wait. With
+// all workers blocked, or one worker, that is a hang.
+//
+// A SpinLock is one atomic word, owned by no thread, so a holder may be preempted
+// and move. A waiter retries the compare-and-swap in a plain loop, and a loop in
+// actor code is a preemption point, so waiting gives the fiber up every budget
+// rather than blocking the thread: the holder gets to run and release. Use it for
+// short critical sections; a waiter spends its slices spinning. Outside an actor (a
+// thread, `main`) a waiter spins on its own thread while the holder runs on another.
+//
+// Zero-initialized is unlocked, and it is PINNED like Mutex: waiters hold its address.
+export struct SpinLock {
+    u32 held;
+};
+function SpinLock(SpinLock* src) -> SpinLock = delete;
+#addTrait SpinLock "PINNED";
+
+export function lock(SpinLock* l) -> void {
+    u32 expected = 0;
+    while (!atomic_cas_at(&l.held, &expected, u32(1))) { expected = 0; }
+}
+
+export function unlock(SpinLock* l) -> void { atomic_store_at(&l.held, u32(0)); }
+
+// LockGuard's shape for a SpinLock: unlocks at scope end, and on a fiber's abandon at a
+// suspend point (LockGuard's FIBER SAFETY note).
+export struct SpinGuard {
+    SpinLock* l;
+};
+#addTrait SpinGuard "NON_OWNING";
+
+function SpinGuard(SpinLock* l) -> SpinGuard {
+    SpinGuard result;
+    result.l =@ l;
+    lock(l);
+    return result;
+}
+
+destructor SpinGuard {
+    if (this.l !=@ null) { unlock(this.l); }
+}
+
+// =============================================================================
+// Once -- run a function exactly once, however many threads ask
+// =============================================================================
+//
+// `std::call_once`'s shape: one word with three states. After the first call every
+// call is ONE acquire load and a branch; the acquire pairs with the release that
+// publishes `done`, so a caller that sees `done` also sees everything the function
+// wrote. The first callers take the mutex: one claims the run, the rest wait on the
+// condition variable until it is done. There is no retry path, because Phorm has no
+// exceptions -- a panic inside the function ends the process.
+//
+// Calling call_once on the same Once from inside its own function waits forever,
+// as std::call_once's does. Inside an actor a waiter blocks its worker thread
+// rather than its fiber, the same as a Mutex.
+//
+// Zero-initialized is not-run (the Mutex and CondVar initialize to zero too), and a
+// Once is PINNED like them: waiters hold its address.
+//
+// The decorator below, `@once`, is the usual way to use it.
+
+const u32 ONCE_NOT_RUN = 0;
+const u32 ONCE_RUNNING = 1;
+const u32 ONCE_DONE    = 2;
+
+export struct Once {
+    atomic<u32> state;
+    Mutex m;
+    CondVar cv;
+};
+
+function Once(Once* src) -> Once = delete;
+#addTrait Once "PINNED";
+
+// Generic over the callable: a named function arrives as its function_ptr, a closure literal as
+// its closure, each instantiating its own copy, so neither is converted into the other.
+export function<F> call_once(Once* o, F f) -> void {
+    if (load(&o.state, MemoryOrder::acquire()) == ONCE_DONE) { return; }
+    {
+        LockGuard g = &o.m;
+        while (load(&o.state, MemoryOrder::relaxed()) == ONCE_RUNNING) { wait(&o.cv, &o.m); }
+        if (load(&o.state, MemoryOrder::relaxed()) == ONCE_DONE) { return; }
+        store(&o.state, ONCE_RUNNING, MemoryOrder::relaxed());
+    }
+    f();
+    LockGuard g = &o.m;
+    store(&o.state, ONCE_DONE, MemoryOrder::release());
+    notify_all(&o.cv);
+}
+
+// `@once` on a parameterless void function: its body runs once, whoever calls it and
+// however many threads do; every later call is call_once's fast path.
+//
+//   @once
+//   function init_tables() -> void { ... }
+//
+// expands to
+//
+//   Once _init_tables_once;
+//   function _init_tables_once_impl() -> void { ... }
+//   function init_tables() -> void { call_once(&_init_tables_once, _init_tables_once_impl); }
+//
+// A value computed once is an @once function filling a global, read as a global: a
+// decorator cannot intercept a variable's reads, and a wrapper returning the value
+// would copy it on every call. A function with parameters is @memoize's job.
+export function once(Syntax fn) -> Syntax {
+    if (!fn.is_function()) {
+        return compile_error("@once: must decorate a function");
+    }
+    string orig = fn.name();
+    if (fn.param_count() != size_t(0)) {
+        string msg = `@once: '{orig}' takes parameters; once means one run, so it takes none (per-argument caching is @memoize)`;
+        return compile_error(data(&msg));
+    }
+    if (fn.return_type().name() != string("void")) {
+        string msg = `@once: '{orig}' returns a value; make it void and have it fill a global`;
+        return compile_error(data(&msg));
+    }
+    string impl_name = `_{orig}_once_impl`;
+    Syntax renamed = fn.rename(impl_name);
+    string flag_src = `Once _{orig}_once;`;
+    string wrapper_src = `function {orig}() -> void {{
+    call_once(&_{orig}_once, {impl_name});
+}}`;
+    char* flag_c = data(&flag_src);
+    char* wrapper_c = data(&wrapper_src);
+    return quote {
+        #flag_c;
+        $renamed;
+        #wrapper_c;
+    };
+}
+
+// =============================================================================
+// Parallel Dispatch (work-stealing)
+// =============================================================================
+
+// Execute body(index) for each index in [0, count), distributed across `workers`
+// threads. Uses atomic work-stealing: all threads race to claim work items.
+// Caller thread participates as a worker. Blocks until all work is done.
+//
+// WHY THE WORKER COUNT IS EXPLICIT: the one-argument form below uses every hardware
+// thread, which is right when a work item is a leaf computation and wrong when the
+// item is ITSELF parallel. Running the gate's conphorm configurations is the second
+// case -- each leg is a child process whose own compile pool is sized by
+// PHORM_PARALLEL_THREADS -- so the useful shape is a few workers each handing its
+// child several threads (4 workers x 4 compile threads on a 16-thread host), not 14
+// workers fighting over the same cores.
+export function parallel(int count, int workers, closure(i64) -> void body) -> void {
+    if (count <= 0) { return; }
+    if (count == 1) { body(0); return; }
+
+    int nw = workers;
+    if (nw < 1) { nw = 1; }
+    if (nw > count) { nw = count; }
+    // The `handles` buffer below IS the spawn cap: nw - 1 threads are spawned and
+    // every handle is stored, so nw - 1 has to fit in it. Clamped here rather than
+    // trusted from the caller, because the one-argument form passes thread_count()
+    // and a host with more hardware threads than the buffer has slots would write
+    // PAST it.
+    if (nw > 17) { nw = 17; }
+
+    // Both counters live in THIS frame and are reached by address. parallel()
+    // does not return until every worker has been joined, so the frame outlives
+    // all of them -- which is what makes a stack home correct here, and why
+    // these need neither a heap allocation nor a destroy call. `counter` starts
+    // at 0 from the universal initialization model, so only `done` is stored.
+    atomic<i64> counter;
+    atomic<i64> done;
+    done.store(i64(nw));
+    atomic<i64>* counter_p = &counter;
+    atomic<i64>* done_p = &done;
+
+    // The completion lock and its condition variable, on the same footing as
+    // the counters above: plain frame locals, reached by address, outlived by
+    // the frame. Zero-init IS the platform initialiser for both, so there is no
+    // create to fail and no destroy to forget. Pointers because a closure
+    // captures BY VALUE and both types are PINNED -- capturing either by value
+    // would not compile, which is the trait doing its job.
+    Mutex mtx;
+    CondVar cv;
+    Mutex* mtx_p = &mtx;
+    CondVar* cv_p = &cv;
+
+    i64 cnt = count;
+
+    // Spawn nw-1 worker threads
+    i64<16> handles;
+    int w = 0;
+    while (w < nw - 1) {
+        closure() -> void worker = closure() -> void {
+            while (true) {
+                i64 idx = fetch_add(counter_p, 1);
+                if (idx >= cnt) { break; }
+                body(idx);
+            }
+            if (fetch_add(done_p, i64(-1)) == 1) {
+                LockGuard g = mtx_p;
+                notify_one(cv_p);
+            }
+        };
+        Thread th = spawn_thread(worker);
+        if (th.tag == Thread::ok) {
+            handles[w] = th.ok;
+        }
+        ++w;
+    }
+
+    // Caller participates as a worker
+    while (true) {
+        i64 idx = fetch_add(counter_p, 1);
+        if (idx >= cnt) { break; }
+        body(idx);
+    }
+
+    // Wait for all workers to finish
+    if (fetch_add(done_p, i64(-1)) != 1) {
+        LockGuard g = mtx_p;
+        // Loop, do not `if`: both platforms permit spurious wakeups, and the
+        // counter is the authority on whether the work is actually finished.
+        while (load(done_p) > 0) {
+            wait(cv_p, mtx_p);
+        }
+    }
+
+    // Join threads
+    w = 0;
+    while (w < nw - 1) {
+        join(handles[w]);
+        ++w;
+    }
+}
+
+// Every hardware thread, which is the right default when a work item is a leaf
+// computation. Delegates rather than repeating the dispatch: two copies of a
+// work-stealing loop is two places for a fix to land.
+export function parallel(int count, closure(i64) -> void body) -> void {
+    parallel(count, thread_count(), body);
+}
+
+// =============================================================================
+// parallel_reduce — combine all elements using an associative operation
+// =============================================================================
+//
+// Splits the array into chunks, reduces each chunk in parallel, then
+// sequentially combines the partial results.
+//
+// Example:
+//   int sum = parallel_reduce(arr, 0, lambda(int a, int b) -> int { return a + b; });
+
+export function<T, F> parallel_reduce(T[] arr, T init, F combine) -> T {
+    int n = int(len(arr));
+    if (n == 0) { return init; }
+
+    int nw = thread_count();
+    int chunk = n / nw;
+    if (chunk < 1) { chunk = 1; }
+    if (nw > n) { nw = n; }
+
+    T<16> partials;
+    T* pp = &partials[0];
+    T* ap = begin(arr);
+    T ini = init;
+
+    parallel(nw, closure(i64 wi) -> void {
+        int w = int(wi);
+        int start = w * chunk;
+        int end_idx = start + chunk;
+        if (w == nw - 1) { end_idx = n; }
+        T acc = ini;
+        int j = start;
+        while (j < end_idx) {
+            acc = combine(acc, *(ap +@ j));
+            ++j;
+        }
+        *(pp +@ w) = acc;
+    });
+
+    T result = partials[0];
+    int i = 1;
+    while (i < nw) {
+        result = combine(result, partials[i]);
+        ++i;
+    }
+    return result;
+}
+
+// =============================================================================
+// parallel_filter — select elements matching a predicate
+// =============================================================================
+//
+// Evaluates the predicate in parallel, then sequentially compacts matching
+// elements into the result array.
+//
+// Example:
+//   int[] evens = parallel_filter(arr, lambda(int x) -> bool { return x % 2 == 0; });
+
+export function<T, F> parallel_filter(T[] arr, F predicate) -> T[] {
+    int n = int(len(arr));
+    if (n == 0) {
+        T[] empty;
+        return empty;
+    }
+
+    // Evaluate predicate in parallel — store match flags
+    int[] flags;
+    resize(flags, n);
+    int* fp = begin(flags);
+    T* ap = begin(arr);
+
+    parallel(n, closure(i64 i) -> void {
+        int idx = int(i);
+        if (predicate(*(ap +@ idx))) {
+            *(fp +@ idx) = 1;
+        } else {
+            *(fp +@ idx) = 0;
+        }
+    });
+
+    // Sequential compaction
+    T[] result;
+    int i = 0;
+    while (i < n) {
+        if (flags[i] != 0) {
+            push(result, arr[i]);
+        }
+        ++i;
+    }
+    return result;
+}

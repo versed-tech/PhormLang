@@ -1,0 +1,1326 @@
+// ============================================================================
+// unicode.phorm -- Unicode character properties, codepoint sets, UTF-8 sequences
+// ============================================================================
+//
+// The general-purpose Unicode module. Its tables are
+// generated from the vendored UCD (unicode_data/<version>/) by tools/unicode_gen into
+// the unicode_* table modules, and so are the sets and value indices it derives from
+// them (unicode_derived); UTF-8 itself lives in unicode_utf8, and CodepointSet, its
+// algebra and the loose name matching in unicode_core, which the generator shares.
+//
+//   general_category(cp)            what category a codepoint is in
+//   general_category_set(name)      every codepoint in a category or grouping
+//   script(cp), script_set(name), script_extensions_set(name)
+//   binary_property_set(name)       White_Space, Alphabetic, Emoji, ...
+//   age(cp), age_set(name)          the version that assigned a codepoint
+//   simple_lowercase(cp) ... full_case_fold(cp)   case mapping and folding
+//   CodepointSet + | & - ^ negate   sets of codepoints and their algebra
+//   utf8_sequences(set)             the set as UTF-8 byte-range sequences, the
+//                                   form a byte automaton (regex) matches it in
+//
+// Property and value names match loosely, per UAX #44 LM3: case, spaces,
+// underscores and hyphens are ignored, and so is a leading "is" ("Lu",
+// "uppercase letter" and "isLu" are the same name).
+
+import std;
+import unicode_utf8;
+import unicode_ucd;
+import unicode_gc;
+import unicode_script;
+import unicode_props;
+import unicode_age;
+import unicode_case;
+import unicode_segment;
+import unicode_norm;
+import unicode_width;
+import unicode_linebreak;
+import unicode_core;
+import unicode_derived;
+import unicode_derived_data;
+
+// ----------------------------------------------------------------------------
+// UTF-8 sequences: a codepoint set as byte-range sequences
+// ----------------------------------------------------------------------------
+
+// `len` successive byte ranges: a byte string matches when its k-th byte is in
+// [lo[k], hi[k]] for every k.
+export struct Utf8Sequence {
+    u32 len;
+    u8<4> lo;
+    u8<4> hi;
+}
+
+function _max_scalar_of_width(u32 nbytes) -> u32 {
+    if (nbytes == 1) { return 0x7F; }
+    if (nbytes == 2) { return 0x7FF; }
+    if (nbytes == 3) { return 0xFFFF; }
+    return MAX_SCALAR;
+}
+
+// The scalar values of `s` as disjoint UTF-8 byte-range sequences, in ascending
+// codepoint order; surrogates are never included (UTF-8 cannot encode them).
+// Port of regex-syntax's Utf8Sequences (RE2's, after Plan 9 grep).
+export function utf8_sequences(const CodepointSet s) -> Utf8Sequence[] {
+    Utf8Sequence[] out;
+    u32[] stack;   // pending ranges, as (lo, hi) pairs; popped from the back
+    for 0..range_count(s) : i {
+        size_t r = range_count(s) - 1 - i;   // push in reverse so the lowest pops first
+        push(stack, s.ranges[2 * r]);
+        push(stack, s.ranges[2 * r + 1]);
+    }
+    while (len(stack) > 0) {
+        u32 end = stack[len(stack) - 1];
+        u32 start = stack[len(stack) - 2];
+        resize(stack, len(stack) - 2);
+        bool emitted = false;
+        while (!emitted) {
+            if (start < 0xE000 && end > 0xD7FF) {   // straddles the surrogates: split around them
+                push(stack, 0xE000);
+                push(stack, end);
+                end = 0xD7FF;
+                continue;
+            }
+            if (start > end) { break; }
+            bool split = false;
+            for u32(1)..u32(4) : w {
+                u32 max = _max_scalar_of_width(w);
+                if (start <= max && max < end) {   // spans two encoding widths
+                    push(stack, max + 1);
+                    push(stack, end);
+                    end = max;
+                    split = true;
+                    break;
+                }
+            }
+            if (split) { continue; }
+            if (end <= 0x7F) {
+                Utf8Sequence one;
+                one.len = 1;
+                one.lo[0] = u8(start);
+                one.hi[0] = u8(end);
+                push(out, one);
+                emitted = true;
+                continue;
+            }
+            for u32(1)..u32(4) : w {
+                u32 m = (u32(1) << (6 * w)) - 1;
+                if ((start & ~m) != (end & ~m)) {
+                    if ((start & m) != 0) {   // align the start up to a continuation-byte boundary
+                        push(stack, (start | m) + 1);
+                        push(stack, end);
+                        end = start | m;
+                        split = true;
+                        break;
+                    }
+                    if ((end & m) != m) {     // align the end down
+                        push(stack, end & ~m);
+                        push(stack, end);
+                        end = (end & ~m) - 1;
+                        split = true;
+                        break;
+                    }
+                }
+            }
+            if (split) { continue; }
+            Utf8Sequence seq;
+            u8<4> a;
+            u8<4> b;
+            seq.len = utf8_encode(start, &a[0]);
+            utf8_encode(end, &b[0]);
+            for 0..seq.len : k {
+                seq.lo[k] = a[k];
+                seq.hi[k] = b[k];
+            }
+            push(out, seq);
+            emitted = true;
+        }
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------------------
+// The table shapes (unicode_ucd)
+// ----------------------------------------------------------------------------
+
+function _stage(const StageTable* t, u32 cp) -> u8 {
+    size_t block = t.stage1[cp >> 8];
+    return t.stage2[block * 256 + (cp & 255)];
+}
+
+// ----------------------------------------------------------------------------
+// General_Category
+// ----------------------------------------------------------------------------
+
+// Number of General_Category values; general_category returns 0..count-1.
+export function general_category_count() -> size_t {
+    return len(GC.values);
+}
+
+// The General_Category of `cp` (any value 0..U+10FFFF), as a value index.
+export function general_category(u32 cp) -> u8 {
+    return _stage(&GC.lookup, cp);
+}
+
+// The short name of a General_Category value ("Lu").
+export function general_category_name(u8 gc) -> string_view {
+    return GC.values[gc][0];
+}
+
+// The long name of a General_Category value ("Uppercase_Letter").
+export function general_category_long_name(u8 gc) -> string_view {
+    return GC.values[gc][1];
+}
+
+// The value index of a General_Category value name, matched loosely.
+export function general_category_value(string_view name) -> Result<string, u8> {
+    return gc_value_in(&GC, name);
+}
+
+// Every codepoint whose General_Category is `name` -- a value ("Lu",
+// "Uppercase_Letter") or a grouping ("L", "Letter", "LC", ...) -- matched loosely.
+export function general_category_set(string_view name) -> Result<string, CodepointSet> {
+    return gc_set_in(&GC, name);
+}
+
+// ----------------------------------------------------------------------------
+// Script and Script_Extensions
+// ----------------------------------------------------------------------------
+
+// Number of Script values; script returns 0..count-1.
+export function script_count() -> size_t {
+    return len(SCRIPTS.values);
+}
+
+// The Script of `cp`, as a value index (Zzzz, Unknown, for an unassigned codepoint).
+export function script(u32 cp) -> u8 {
+    return _stage(&SCRIPTS.lookup, cp);
+}
+
+// The short name of a Script value ("Latn").
+export function script_name(u8 sc) -> string_view {
+    return SCRIPTS.values[sc][0];
+}
+
+// The long name of a Script value ("Latin").
+export function script_long_name(u8 sc) -> string_view {
+    return SCRIPTS.values[sc][1];
+}
+
+// The value index of a Script name ("Latn", "Latin"), matched loosely.
+export function script_value(string_view name) -> Result<string, u8> {
+    return Result<string, u8>::ok(u8(value_of(&SCRIPTS.values, "Script", name)!));
+}
+
+// Every codepoint whose Script is `name` (\p{sc=Greek}).
+export function script_set(string_view name) -> Result<string, CodepointSet> {
+    return Result<string, CodepointSet>::ok(value_set(&SCRIPTS.ranges, script_value(name)!));
+}
+
+// Every codepoint whose Script_Extensions include `name` (\p{scx=Greek}, and what
+// UTS #18 recommends a bare \p{Greek} mean): a codepoint used by several scripts, like
+// U+00B7 MIDDLE DOT, is in each of their sets.
+export function script_extensions_set(string_view name) -> Result<string, CodepointSet> {
+    return Result<string, CodepointSet>::ok(value_set(&SCRIPTS.extensions, script_value(name)!));
+}
+
+// ----------------------------------------------------------------------------
+// Binary properties
+// ----------------------------------------------------------------------------
+
+// Every codepoint with the binary property `name` ("White_Space", "WSpace",
+// "Alphabetic", "Emoji", ...), matched loosely.
+export function binary_property_set(string_view name) -> Result<string, CodepointSet> {
+    return binary_set_in(&BINARY, name);
+}
+
+// ----------------------------------------------------------------------------
+// The UTS #18 classes: \w, \d, \s
+// ----------------------------------------------------------------------------
+//
+// The \w and \s sets, \w's bits below U+0800 (WORD_LOW) and Decimal_Number's value
+// (GC_ND) are derived by tools/unicode_gen (unicode_derived). WORD_LOW is is_word's fast
+// path: Latin, Greek, Cyrillic, Hebrew and Arabic text decodes there, and the range search
+// was ~6 ns a call -- a Unicode \b asks twice per position (rebar's words/long-russian, all
+// on the Pike VM, whose lazy DFA quits at a Unicode \b beside a non-ASCII byte as Rust's
+// does).
+
+// The \w set, and whether `cp` is in it.
+export function word_set() -> CodepointSet { return DERIVED.word; }
+export function is_word(u32 cp) -> bool {
+    if (cp < 2048) { return ((WORD_LOW[size_t(cp >> 6)] >> u64(cp & 63)) & u64(1)) != 0; }
+    return contains(DERIVED.word, cp);
+}
+
+// The \d set (Decimal_Number), and whether `cp` is in it.
+export function digit_set() -> CodepointSet { return known(general_category_set("Nd")); }
+export function is_digit(u32 cp) -> bool { return general_category(cp) == GC_ND; }
+
+// The \s set (White_Space), and whether `cp` is in it.
+export function space_set() -> CodepointSet { return DERIVED.space; }
+export function is_space(u32 cp) -> bool { return contains(DERIVED.space, cp); }
+
+// ----------------------------------------------------------------------------
+// Property lookup: what \p{...} matches
+// ----------------------------------------------------------------------------
+
+// The three names UTS #18 RL1.2 adds beside the General_Category values.
+const char*<3> _SPECIALS = ["Any", "Assigned", "ASCII"];
+
+// A General_Category value or grouping, or Any / Assigned / ASCII.
+function _gc_query(string_view name) -> Result<string, CodepointSet> {
+    string key = loose_name_key(name);
+    if (key == "any") { return Result<string, CodepointSet>::ok(CodepointSet(0, MAX_SCALAR)); }
+    if (key == "assigned") { return Result<string, CodepointSet>::ok(negate(known(general_category_set("Cn")))); }
+    if (key == "ascii") { return Result<string, CodepointSet>::ok(CodepointSet(0, 0x7F)); }
+    return general_category_set(name);
+}
+
+// The codepoints \p{name} matches: a binary property ("Alphabetic", "WSpace"), a
+// General_Category value or grouping ("Lu", "Letter"), Any / Assigned / ASCII, or a
+// script ("Greek") -- tried in that order, as Rust's regex-syntax does. Two departures,
+// both deliberate: "cf", "sc" and "lc" are the General_Category values (Format,
+// Currency_Symbol, Cased_Letter), not the properties those are also short names of, as
+// Rust also does; and a script name means Script_Extensions, as UTS #18 recommends and
+// PCRE2 does, where Rust means Script.
+export function property_set(string_view name) -> Result<string, CodepointSet> {
+    string key = loose_name_key(name);
+    if (key != "cf" && key != "sc" && key != "lc") {
+        size_t? b = match_value(&BINARY.names, name);
+        if (b.tag == Optional<size_t>::value) {
+            return Result<string, CodepointSet>::ok(value_set(&BINARY.ranges, b.value));
+        }
+    }
+    Result<string, CodepointSet> gc = _gc_query(name);
+    if (gc.tag == Result<string, CodepointSet>::ok) { return gc; }
+    size_t? sc = match_value(&SCRIPTS.values, name);
+    if (sc.tag == Optional<size_t>::value) {
+        return Result<string, CodepointSet>::ok(value_set(&SCRIPTS.extensions, sc.value));
+    }
+    NearestName n = name;
+    consider_all(&n, &BINARY.names);
+    consider_all(&n, &GC.values);
+    for GC.groups : g { for g.names : gn { consider(&n, gn); } }
+    for _SPECIALS : s { consider(&n, *s); }
+    consider_all(&n, &SCRIPTS.values);
+    return Result<string, CodepointSet>::error(unknown_name("property", name, &n));
+}
+
+// The property names property_set(name, value) takes, short name first.
+const char*<14> _BY_VALUE_NAMES = ["gc", "General_Category", "sc", "Script", "scx",
+                                   "Script_Extensions", "age", "Age", "gcb",
+                                   "Grapheme_Cluster_Break", "wb", "Word_Break", "sb",
+                                   "Sentence_Break"];
+
+// The codepoints \p{name=value} matches: General_Category (gc), Script (sc),
+// Script_Extensions (scx), Age (every version up to `value`, UTS #18), the UAX #29 break
+// properties (gcb, wb, sb -- \p{gcb=Extend}, as Rust takes them), or a binary property
+// with a Yes / No value (Y, True, T / N, False, F).
+export function property_set(string_view name, string_view value) -> Result<string, CodepointSet> {
+    string key = loose_name_key(name);
+    if (key == "gc" || key == "generalcategory") { return _gc_query(value); }
+    if (key == "sc" || key == "script") { return script_set(value); }
+    if (key == "scx" || key == "scriptextensions") { return script_extensions_set(value); }
+    if (key == "age") { return age_set(value); }
+    if (key == "gcb" || key == "graphemeclusterbreak") {
+        return _segment_value_set(&SEGMENT.gcb, "Grapheme_Cluster_Break", value);
+    }
+    if (key == "wb" || key == "wordbreak") { return _segment_value_set(&SEGMENT.wb, "Word_Break", value); }
+    if (key == "sb" || key == "sentencebreak") {
+        return _segment_value_set(&SEGMENT.sb, "Sentence_Break", value);
+    }
+    size_t? b = match_value(&BINARY.names, name);
+    if (b.tag == Optional<size_t>::value) {
+        CodepointSet has = value_set(&BINARY.ranges, b.value);
+        string v = loose_name_key(value);
+        if (v == "yes" || v == "y" || v == "true" || v == "t") { return Result<string, CodepointSet>::ok(has); }
+        if (v == "no" || v == "n" || v == "false" || v == "f") { return Result<string, CodepointSet>::ok(negate(has)); }
+        string m;
+        m << "a binary property's value is Yes or No (Y, True, T / N, False, F), not '" << value << "'";
+        return Result<string, CodepointSet>::error(m);
+    }
+    NearestName n = name;
+    for _BY_VALUE_NAMES : p { consider(&n, *p); }
+    consider_all(&n, &BINARY.names);
+    return Result<string, CodepointSet>::error(unknown_name("property", name, &n));
+}
+
+// The codepoints whose break property `p` has value `value`, or the lookup error naming
+// the nearest value.
+function _segment_value_set(const SegmentProperty* p, string_view what, string_view value) -> Result<string, CodepointSet> {
+    size_t v = value_of(&p.values, what, value)!;
+    return Result<string, CodepointSet>::ok(value_set(&p.ranges, v));
+}
+
+// ----------------------------------------------------------------------------
+// Age
+// ----------------------------------------------------------------------------
+
+// The Unicode version that assigned `cp`, as a value index (NA when unassigned).
+export function age(u32 cp) -> u8 {
+    return _stage(&AGE.lookup, cp);
+}
+
+// The name of an Age value ("6.0", or "NA").
+export function age_name(u8 a) -> string_view {
+    return AGE.values[a][0];
+}
+
+// The codepoints assigned by version `name` -- in it or any earlier version, as UTS #18
+// defines \p{Age=6.0}. "NA" is the unassigned codepoints.
+export function age_set(string_view name) -> Result<string, CodepointSet> {
+    size_t v = value_of(&AGE.values, "Age", name)!;
+    if (AGE.values[v][0] == "NA") {
+        return Result<string, CodepointSet>::ok(value_set(&AGE.ranges, v));
+    }
+    CodepointSet s;
+    for 0..=v : older { s = s | value_set(&AGE.ranges, older); }
+    return Result<string, CodepointSet>::ok(s);
+}
+
+// ----------------------------------------------------------------------------
+// Case mapping and folding (per codepoint)
+// ----------------------------------------------------------------------------
+
+function _simple(const SimpleCaseMap* m, u32 cp) -> u32 {
+    size_t lo = 0;
+    size_t hi = len(m.from);
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (cp < m.from[mid]) { hi = mid; }
+        else if (cp > m.from[mid]) { lo = mid + 1; }
+        else { return m.to[mid]; }
+    }
+    return cp;
+}
+
+function _full(const FullCaseMap* m, const SimpleCaseMap* simple, u32 cp) -> u32[] {
+    u32[] out;
+    size_t lo = 0;
+    size_t hi = len(m.from);
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (cp < m.from[mid]) { hi = mid; }
+        else if (cp > m.from[mid]) { lo = mid + 1; }
+        else {
+            for m.start[mid]..m.start[mid + 1] : i { push(out, m.data[i]); }
+            return out;
+        }
+    }
+    push(out, _simple(simple, cp));
+    return out;
+}
+
+// Simple (one-to-one) mappings: Simple_Lowercase_Mapping and its kin. A codepoint
+// without one maps to itself.
+export function simple_lowercase(u32 cp) -> u32 { return _simple(&CASE.lower, cp); }
+export function simple_uppercase(u32 cp) -> u32 { return _simple(&CASE.upper, cp); }
+export function simple_titlecase(u32 cp) -> u32 { return _simple(&CASE.title, cp); }
+export function simple_case_fold(u32 cp) -> u32 { return _simple(&CASE.fold, cp); }
+
+// Full mappings, which may produce several codepoints (U+00DF's uppercase is "SS");
+// unconditional only (see unicode_case).
+export function full_lowercase(u32 cp) -> u32[] { return _full(&CASE.full_lower, &CASE.lower, cp); }
+export function full_uppercase(u32 cp) -> u32[] { return _full(&CASE.full_upper, &CASE.upper, cp); }
+export function full_titlecase(u32 cp) -> u32[] { return _full(&CASE.full_title, &CASE.title, cp); }
+export function full_case_fold(u32 cp) -> u32[] { return _full(&CASE.full_fold, &CASE.fold, cp); }
+
+// `s` closed under simple case folding: every codepoint with the same simple fold as a
+// member is added ('k' brings 'K' and U+212A KELVIN SIGN). What a case-insensitive
+// regex class matches. Port of regex-syntax's interval `case_fold_simple`: it walks only
+// the folding classes that touch `s`, never the codepoints of a large range.
+export function case_fold_simple(const CodepointSet s) -> CodepointSet {
+    const FoldOrbits* o = &CASE.orbits;
+    u32[] extra;
+    for 0..range_count(s) : r {
+        u32 lo = s.ranges[2 * r];
+        u32 hi = s.ranges[2 * r + 1];
+        size_t a = 0;   // the first class codepoint >= lo
+        size_t b = len(o.cps);
+        while (a < b) {
+            size_t mid = (a + b) / 2;
+            if (o.cps[mid] < lo) { a = mid + 1; } else { b = mid; }
+        }
+        for (size_t i = a; i < len(o.cps) && o.cps[i] <= hi; ++i) {
+            u32 c = o.class_of[i];
+            for o.start[c]..o.start[c + 1] : m { push(extra, o.members[m]); }
+        }
+    }
+    sort(extra);
+    CodepointSet added;
+    for extra : cp { append_ascending(&added, cp, cp); }
+    return s | added;
+}
+
+// ----------------------------------------------------------------------------
+// Case mapping and folding (strings)
+// ----------------------------------------------------------------------------
+//
+// Full mappings over a UTF-8 string. Bytes that are not well-formed UTF-8 are copied
+// through unchanged: mapping case never loses data. These are the Unicode forms; the
+// `string` module's to_lower / to_upper map ASCII letters only. Cased and Case_Ignorable
+// are unicode_derived's sets.
+
+// Does the codepoint at boundary `pos` sit in Final_Sigma context (Unicode 3.13, Table 3-17):
+// preceded by a cased letter, case-ignorables between, and not followed by one, the same?
+function _final_sigma(const string s, size_t pos, size_t after) -> bool {
+    size_t p = pos;
+    bool cased_before = false;
+    while (p > 0) {
+        DecodedChar c = decode_before(s, p);
+        p -= c.len;
+        if (c.valid && contains(DERIVED.case_ignorable, c.cp)) { continue; }
+        cased_before = c.valid && contains(DERIVED.cased, c.cp);
+        break;
+    }
+    if (!cased_before) { return false; }
+    size_t q = after;
+    while (q < len(s)) {
+        DecodedChar c = decode_at(s, q);
+        q += c.len;
+        if (c.valid && contains(DERIVED.case_ignorable, c.cp)) { continue; }
+        return !(c.valid && contains(DERIVED.cased, c.cp));
+    }
+    return true;
+}
+
+// `s` with every codepoint replaced by its full mapping in `full` (falling back to
+// `simple`); U+03A3 GREEK CAPITAL LETTER SIGMA lowercases to final sigma U+03C2 in
+// Final_Sigma context when `final_sigma`.
+function _map_string(const string s, const FullCaseMap* full, const SimpleCaseMap* simple, bool final_sigma) -> string {
+    string out;
+    size_t pos = 0;
+    while (pos < len(s)) { pos = _map_one(&out, s, pos, full, simple, final_sigma); }
+    return out;
+}
+
+// Append the mapping of the unit at `pos` to `out` (ill-formed bytes copied as they are);
+// returns the position after it.
+function _map_one(string* out, const string s, size_t pos, const FullCaseMap* full, const SimpleCaseMap* simple,
+                  bool final_sigma) -> size_t {
+    DecodedChar c = decode_at(s, pos);
+    size_t next = pos + c.len;
+    if (!c.valid) {
+        for pos..next : i { push_back(out, charAt(s, i)); }
+    } else if (final_sigma && c.cp == 0x3A3 && _final_sigma(s, pos, next)) {
+        append_codepoint(out, 0x3C2);
+    } else {
+        for _full(full, simple, c.cp) : m { append_codepoint(out, *m); }
+    }
+    return next;
+}
+
+// Full lowercase, final sigma included ("ΟΔΟΣ" -> "οδος").
+export function lowercase(const string s) -> string {
+    return _map_string(s, &CASE.full_lower, &CASE.lower, true);
+}
+
+// Full uppercase ("straße" -> "STRASSE").
+export function uppercase(const string s) -> string {
+    return _map_string(s, &CASE.full_upper, &CASE.upper, false);
+}
+
+// Full case folding (CaseFolding C + F): the form two strings are compared in, caselessly
+// ("Straße" and "STRASSE" both fold to "strasse").
+export function case_fold(const string s) -> string {
+    return _map_string(s, &CASE.full_fold, &CASE.fold, false);
+}
+
+// ----------------------------------------------------------------------------
+// Segmentation (UAX #29): grapheme clusters, words, sentences
+// ----------------------------------------------------------------------------
+//
+// Each kind has one rule evaluator, `_X_break(s, pos)`: is the codepoint boundary `pos`
+// (0 < pos < len) a boundary of that kind? It reads only as far back or ahead as the rules
+// need, so stepping a cursor costs a few codepoints, not a scan of the string. Positions
+// are byte offsets. A byte that is not well-formed UTF-8 is its own grapheme (it reads as
+// Control) and reads as Other for words and sentences. Checked against every case of the
+// UCD's GraphemeBreakTest, WordBreakTest and SentenceBreakTest (unicode_selftest).
+
+// No codepoint: the start or end of the text, beyond every rule's reach.
+const u8 _EDGE = 255;
+
+// The break properties' value indices the rules compare against, by name (unicode_derived).
+const GcbValues _G = gcb_values();
+const IncbValues _I = incb_values();
+const WbValues _W = wb_values();
+const SbValues _S = sb_values();
+
+// A decoded codepoint's value in `t`, or `bad` for an ill-formed unit.
+function _seg(const StageTable* t, DecodedChar c, u8 bad) -> u8 {
+    return c.valid ? _stage(t, c.cp) : bad;
+}
+
+function _gcb(DecodedChar c) -> u8 { return _seg(&SEGMENT.gcb.lookup, c, _G.control); }
+function _incb(DecodedChar c) -> u8 { return _seg(&SEGMENT.incb.lookup, c, 0); }
+function _pict(DecodedChar c) -> bool { return _seg(&SEGMENT.ext_pict, c, 0) == 1; }
+function _wb(DecodedChar c) -> u8 { return _seg(&SEGMENT.wb.lookup, c, _W.other); }
+function _sb(DecodedChar c) -> u8 { return _seg(&SEGMENT.sb.lookup, c, _S.other); }
+
+// The segmenters read the text through a string_view, so a caller holding bytes that are
+// not a `string` -- regex's haystack, for \b{word} -- asks without copying them.
+function _dat(string_view s, size_t pos) -> DecodedChar { return utf8_decode(u8*(data(&s)), len(&s), pos); }
+function _dbefore(string_view s, size_t pos) -> DecodedChar { return utf8_decode_before(u8*(data(&s)), len(&s), pos); }
+
+// --- Grapheme clusters (extended) -------------------------------------------------
+
+function _gcb_break(string_view s, size_t pos) -> bool {
+    DecodedChar ca = _dbefore(s, pos);
+    DecodedChar cb = _dat(s, pos);
+    u8 a = _gcb(ca);
+    u8 b = _gcb(cb);
+    if (a == _G.cr && b == _G.lf) { return false; }                                      // GB3
+    if (a == _G.control || a == _G.cr || a == _G.lf) { return true; }                    // GB4
+    if (b == _G.control || b == _G.cr || b == _G.lf) { return true; }                    // GB5
+    if (a == _G.l && (b == _G.l || b == _G.v || b == _G.lv || b == _G.lvt)) { return false; }  // GB6
+    if ((a == _G.lv || a == _G.v) && (b == _G.v || b == _G.t)) { return false; }         // GB7
+    if ((a == _G.lvt || a == _G.t) && b == _G.t) { return false; }                        // GB8
+    if (b == _G.extend || b == _G.zwj) { return false; }                                   // GB9
+    if (b == _G.spacing) { return false; }                                                  // GB9a
+    if (a == _G.prepend) { return false; }                                                  // GB9b
+    // GB9c: Consonant [Extend Linker]* Linker [Extend Linker]* x Consonant.
+    if (_incb(cb) == _I.consonant) {
+        size_t p = pos;
+        bool linker = false;
+        while (p > 0) {
+            DecodedChar c = _dbefore(s, p);
+            u8 v = _incb(c);
+            p -= c.len;
+            if (v == _I.linker) { linker = true; continue; }
+            if (v == _I.extend) { continue; }
+            if (v == _I.consonant && linker) { return false; }
+            break;
+        }
+    }
+    // GB11: ExtPict Extend* ZWJ x ExtPict.
+    if (a == _G.zwj && _pict(cb)) {
+        size_t p = pos - ca.len;
+        while (p > 0) {
+            DecodedChar c = _dbefore(s, p);
+            p -= c.len;
+            if (_gcb(c) == _G.extend) { continue; }
+            if (_pict(c)) { return false; }
+            break;
+        }
+    }
+    // GB12, GB13: regional indicators pair up from the start of their run.
+    if (a == _G.ri && b == _G.ri) {
+        size_t run = 0;
+        size_t p = pos;
+        while (p > 0) {
+            DecodedChar c = _dbefore(s, p);
+            if (_gcb(c) != _G.ri) { break; }
+            ++run;
+            p -= c.len;
+        }
+        if (run % 2 == 1) { return false; }
+    }
+    return true;                                                                            // GB999
+}
+
+// --- Words --------------------------------------------------------------------------
+
+function _wb_ignorable(u8 v) -> bool { return v == _W.extend || v == _W.format || v == _W.zwj; }
+function _wb_newline(u8 v) -> bool { return v == _W.cr || v == _W.lf || v == _W.newline; }
+function _wb_ahletter(u8 v) -> bool { return v == _W.aletter || v == _W.hebrew; }
+function _wb_midnumletq(u8 v) -> bool { return v == _W.midnumlet || v == _W.squote; }
+
+// WB4: Extend, Format and ZWJ attach to what precedes them, except the start of the text,
+// CR, LF and Newline -- after those they stand as themselves. The value of the character
+// ending at `p` with that applied, and where it starts (_EDGE at the start of the text).
+function _wb_prev(string_view s, size_t p, size_t* start) -> u8 {
+    size_t q = p;
+    while (q > 0) {
+        DecodedChar c = _dbefore(s, q);
+        u8 v = _wb(c);
+        q -= c.len;
+        if (!_wb_ignorable(v) || q == 0 || _wb_newline(_wb(_dbefore(s, q)))) {
+            *start = q;
+            return v;
+        }
+    }
+    *start = 0;
+    return _EDGE;
+}
+
+// The value of the character starting at `p`, and where it ends with the Extend, Format
+// and ZWJ that attach to it (_EDGE at the end of the text).
+function _wb_next(string_view s, size_t p, size_t* end) -> u8 {
+    if (p >= len(s)) {
+        *end = len(s);
+        return _EDGE;
+    }
+    DecodedChar c = _dat(s, p);
+    u8 v = _wb(c);
+    size_t q = p + c.len;
+    if (!_wb_newline(v)) {
+        while (q < len(s)) {
+            DecodedChar n = _dat(s, q);
+            if (!_wb_ignorable(_wb(n))) { break; }
+            q += n.len;
+        }
+    }
+    *end = q;
+    return v;
+}
+
+function _word_break(string_view s, size_t pos) -> bool {
+    DecodedChar ca = _dbefore(s, pos);
+    DecodedChar cb = _dat(s, pos);
+    u8 ra = _wb(ca);
+    u8 rb = _wb(cb);
+    if (ra == _W.cr && rb == _W.lf) { return false; }                                     // WB3
+    if (_wb_newline(ra)) { return true; }                                                  // WB3a
+    if (_wb_newline(rb)) { return true; }                                                  // WB3b
+    if (ra == _W.zwj && _pict(cb)) { return false; }                                       // WB3c
+    if (ra == _W.wseg && rb == _W.wseg) { return false; }                                  // WB3d
+    if (_wb_ignorable(rb)) { return false; }                                               // WB4
+    size_t a_start = 0;
+    u8 a = _wb_prev(s, pos, &a_start);
+    size_t b_end = 0;
+    u8 b = _wb_next(s, pos, &b_end);
+    size_t unused = 0;
+    u8 a2 = a_start > 0 ? _wb_prev(s, a_start, &unused) : _EDGE;
+    u8 b2 = _wb_next(s, b_end, &unused);
+    if (_wb_ahletter(a) && _wb_ahletter(b)) { return false; }                              // WB5
+    if (_wb_ahletter(a) && (b == _W.midletter || _wb_midnumletq(b)) && _wb_ahletter(b2)) { return false; }  // WB6
+    if (_wb_ahletter(a2) && (a == _W.midletter || _wb_midnumletq(a)) && _wb_ahletter(b)) { return false; }  // WB7
+    if (a == _W.hebrew && b == _W.squote) { return false; }                                // WB7a
+    if (a == _W.hebrew && b == _W.dquote && b2 == _W.hebrew) { return false; }            // WB7b
+    if (a2 == _W.hebrew && a == _W.dquote && b == _W.hebrew) { return false; }            // WB7c
+    if (a == _W.numeric && b == _W.numeric) { return false; }                              // WB8
+    if (_wb_ahletter(a) && b == _W.numeric) { return false; }                              // WB9
+    if (a == _W.numeric && _wb_ahletter(b)) { return false; }                              // WB10
+    if (a2 == _W.numeric && (a == _W.midnum || _wb_midnumletq(a)) && b == _W.numeric) { return false; }  // WB11
+    if (a == _W.numeric && (b == _W.midnum || _wb_midnumletq(b)) && b2 == _W.numeric) { return false; }  // WB12
+    if (a == _W.katakana && b == _W.katakana) { return false; }                            // WB13
+    if ((_wb_ahletter(a) || a == _W.numeric || a == _W.katakana || a == _W.extendnumlet)
+        && b == _W.extendnumlet) { return false; }                                         // WB13a
+    if (a == _W.extendnumlet && (_wb_ahletter(b) || b == _W.numeric || b == _W.katakana)) { return false; }  // WB13b
+    // WB15, WB16: regional indicators pair up from the start of their run.
+    if (a == _W.ri && b == _W.ri) {
+        size_t run = 0;
+        size_t p = pos;
+        while (p > 0) {
+            size_t start = 0;
+            if (_wb_prev(s, p, &start) != _W.ri) { break; }
+            ++run;
+            p = start;
+        }
+        if (run % 2 == 1) { return false; }
+    }
+    return true;                                                                            // WB999
+}
+
+// --- Sentences ----------------------------------------------------------------------
+
+function _sb_ignorable(u8 v) -> bool { return v == _S.extend || v == _S.format; }
+function _sb_parasep(u8 v) -> bool { return v == _S.sep || v == _S.cr || v == _S.lf; }
+function _sb_saterm(u8 v) -> bool { return v == _S.sterm || v == _S.aterm; }
+
+// SB5: Extend and Format attach to what precedes them, except the start of the text and
+// a paragraph separator. As _wb_prev / _wb_next, for Sentence_Break.
+function _sb_prev(string_view s, size_t p, size_t* start) -> u8 {
+    size_t q = p;
+    while (q > 0) {
+        DecodedChar c = _dbefore(s, q);
+        u8 v = _sb(c);
+        q -= c.len;
+        if (!_sb_ignorable(v) || q == 0 || _sb_parasep(_sb(_dbefore(s, q)))) {
+            *start = q;
+            return v;
+        }
+    }
+    *start = 0;
+    return _EDGE;
+}
+
+function _sb_next(string_view s, size_t p, size_t* end) -> u8 {
+    if (p >= len(s)) {
+        *end = len(s);
+        return _EDGE;
+    }
+    DecodedChar c = _dat(s, p);
+    u8 v = _sb(c);
+    size_t q = p + c.len;
+    if (!_sb_parasep(v)) {
+        while (q < len(s)) {
+            DecodedChar n = _dat(s, q);
+            if (!_sb_ignorable(_sb(n))) { break; }
+            q += n.len;
+        }
+    }
+    *end = q;
+    return v;
+}
+
+function _sentence_break(string_view s, size_t pos) -> bool {
+    u8 ra = _sb(_dbefore(s, pos));
+    u8 rb = _sb(_dat(s, pos));
+    if (ra == _S.cr && rb == _S.lf) { return false; }                                     // SB3
+    if (_sb_parasep(ra)) { return true; }                                                  // SB4
+    if (_sb_ignorable(rb)) { return false; }                                               // SB5
+    size_t a_start = 0;
+    u8 a = _sb_prev(s, pos, &a_start);
+    size_t b_end = 0;
+    u8 b = _sb_next(s, pos, &b_end);
+    size_t unused = 0;
+    u8 a2 = a_start > 0 ? _sb_prev(s, a_start, &unused) : _EDGE;
+    if (a == _S.aterm && b == _S.numeric) { return false; }                                // SB6
+    if ((a2 == _S.upper || a2 == _S.lower) && a == _S.aterm && b == _S.upper) { return false; }  // SB7
+    // What precedes `pos` as SATerm Close* Sp*: the terminator (or _EDGE when it is not
+    // that shape) and whether any Sp was skipped.
+    u8 term = _EDGE;
+    bool sp = false;
+    {
+        u8 v = a;
+        size_t st = a_start;
+        while (v == _S.sp && st > 0) {
+            sp = true;
+            v = _sb_prev(s, st, &st);
+        }
+        while (v == _S.close && st > 0) { v = _sb_prev(s, st, &st); }
+        if (_sb_saterm(v)) { term = v; }
+    }
+    if (term == _S.aterm) {                                                                // SB8
+        size_t q = pos;
+        u8 v = b;
+        size_t qend = b_end;
+        while (v != _EDGE && v != _S.oletter && v != _S.upper && v != _S.lower && !_sb_parasep(v)
+               && !_sb_saterm(v)) {
+            q = qend;
+            v = _sb_next(s, q, &qend);
+        }
+        if (v == _S.lower) { return false; }
+    }
+    if (_sb_saterm(term) && (b == _S.scontinue || _sb_saterm(b))) { return false; }        // SB8a
+    if (_sb_saterm(term) && !sp && (b == _S.close || b == _S.sp || _sb_parasep(b))) { return false; }  // SB9
+    if (_sb_saterm(term) && (b == _S.sp || _sb_parasep(b))) { return false; }             // SB10
+    if (_sb_saterm(term)) { return true; }                                                 // SB11
+    return false;                                                                           // SB998
+}
+
+// --- The public forms, one set per kind ---------------------------------------------
+
+export enum Segmentation { grapheme, word, sentence }
+
+function _seg_break(Segmentation kind, string_view s, size_t pos) -> bool {
+    switch (kind) {
+        case Segmentation::grapheme: { return _gcb_break(s, pos); }
+        case Segmentation::word: { return _word_break(s, pos); }
+        case Segmentation::sentence: { return _sentence_break(s, pos); }
+    }
+    panic("unicode: unknown Segmentation");
+    return true;
+}
+
+// Is byte `pos` a `kind` boundary of `s`? The ends always are; a position inside a
+// codepoint never is. The view form is what a caller with bytes rather than a `string`
+// uses (regex's \b{word}).
+export function is_boundary(Segmentation kind, string_view s, size_t pos) -> bool {
+    if (pos == 0 || pos == len(s)) { return true; }
+    if (pos > len(s) || utf8_floor_boundary(u8*(data(&s)), len(s), pos) != pos) { return false; }
+    return _seg_break(kind, s, pos);
+}
+export function is_boundary(Segmentation kind, const string s, size_t pos) -> bool {
+    return is_boundary(kind, string_view(data(s), len(s)), pos);
+}
+
+// The `kind` boundary after boundary `pos` (len(s) at the end).
+export function next_boundary(Segmentation kind, const string s, size_t pos) -> size_t {
+    if (pos >= len(s)) { return len(s); }
+    string_view v = string_view(data(s), len(s));
+    size_t p = next_codepoint_start(s, pos);
+    while (p < len(s) && !_seg_break(kind, v, p)) { p = next_codepoint_start(s, p); }
+    return p;
+}
+
+// The `kind` boundary before `pos` (0 at the start).
+export function prev_boundary(Segmentation kind, const string s, size_t pos) -> size_t {
+    if (pos == 0) { return 0; }
+    string_view v = string_view(data(s), len(s));
+    size_t p = prev_codepoint_start(s, pos);
+    while (p > 0 && !_seg_break(kind, v, p)) { p = prev_codepoint_start(s, p); }
+    return p;
+}
+
+// Full titlecase (Unicode 3.13, toTitlecase): in each word (UAX #29), the first cased
+// character takes its titlecase mapping and every character after it its lowercase mapping;
+// what precedes it is left as it is ("hello wORLD" -> "Hello World", "ǆemal" -> "ǅemal").
+export function titlecase(const string s) -> string {
+    string out;
+    size_t start = 0;
+    while (start < len(s)) {
+        size_t end = next_boundary(Segmentation::word, s, start);
+        bool seen = false;
+        size_t pos = start;
+        while (pos < end) {
+            DecodedChar c = decode_at(s, pos);
+            if (seen) {
+                pos = _map_one(&out, s, pos, &CASE.full_lower, &CASE.lower, true);
+            } else if (c.valid && contains(DERIVED.cased, c.cp)) {
+                seen = true;
+                pos = _map_one(&out, s, pos, &CASE.full_title, &CASE.title, false);
+            } else {
+                for pos..pos + c.len : i { push_back(&out, charAt(s, i)); }
+                pos += c.len;
+            }
+        }
+        start = end;
+    }
+    return out;
+}
+
+// Every `kind` boundary of `s`, 0 and len(s) included.
+export function boundaries(Segmentation kind, const string s) -> size_t[] {
+    size_t[] out;
+    push(out, 0);
+    size_t p = 0;
+    while (p < len(s)) {
+        p = next_boundary(kind, s, p);
+        push(out, p);
+    }
+    return out;
+}
+
+// ----------------------------------------------------------------------------
+// Normalization (UAX #15): NFC, NFD, NFKC, NFKD
+// ----------------------------------------------------------------------------
+//
+// Decompose (canonical, or compatibility for the K forms; Hangul arithmetically), put
+// each run of non-starters in canonical order, and for the C forms compose again
+// (Unicode 3.11). Bytes that are not well-formed UTF-8 are copied through and end the
+// run around them, as nothing composes across them. Checked against every line of
+// NormalizationTest.txt (unicode_selftest).
+
+export enum Normalization { nfc, nfd, nfkc, nfkd }
+
+// Hangul syllable arithmetic, Unicode 3.12.
+const u32 _S_BASE = 0xAC00;
+const u32 _L_BASE = 0x1100;
+const u32 _V_BASE = 0x1161;
+const u32 _T_BASE = 0x11A7;
+const u32 _L_COUNT = 19;
+const u32 _V_COUNT = 21;
+const u32 _T_COUNT = 28;
+const u32 _N_COUNT = 588;     // V_COUNT * T_COUNT
+const u32 _S_COUNT = 11172;   // L_COUNT * N_COUNT
+
+// The Canonical_Combining_Class of `cp`.
+export function combining_class(u32 cp) -> u8 {
+    return _stage(&NORM.ccc, cp);
+}
+
+function _sequence_of(const SequenceMap* m, u32 cp, u32[]* out) {
+    size_t lo = 0;
+    size_t hi = len(m.from);
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (cp < m.from[mid]) { hi = mid; }
+        else if (cp > m.from[mid]) { lo = mid + 1; }
+        else {
+            for m.start[mid]..m.start[mid + 1] : i { push(out, m.data[i]); }
+            return;
+        }
+    }
+    push(out, cp);
+}
+
+// Append the full decomposition of `cp`.
+function _decompose(u32 cp, bool compat, u32[]* out) {
+    if (cp >= _S_BASE && cp < _S_BASE + _S_COUNT) {
+        u32 s = cp - _S_BASE;
+        push(out, _L_BASE + s / _N_COUNT);
+        push(out, _V_BASE + (s % _N_COUNT) / _T_COUNT);
+        if (s % _T_COUNT != 0) { push(out, _T_BASE + s % _T_COUNT); }
+        return;
+    }
+    _sequence_of(compat ? &NORM.compat : &NORM.canonical, cp, out);
+}
+
+// The primary composite of `a` then `b`, or 0 when they do not compose.
+function _compose(u32 a, u32 b) -> u32 {
+    if (a >= _L_BASE && a < _L_BASE + _L_COUNT && b >= _V_BASE && b < _V_BASE + _V_COUNT) {
+        return _S_BASE + ((a - _L_BASE) * _V_COUNT + (b - _V_BASE)) * _T_COUNT;
+    }
+    if (a >= _S_BASE && a < _S_BASE + _S_COUNT && (a - _S_BASE) % _T_COUNT == 0
+        && b > _T_BASE && b < _T_BASE + _T_COUNT) {
+        return a + (b - _T_BASE);
+    }
+    u64 key = (u64(a) << 21) | b;
+    size_t lo = 0;
+    size_t hi = len(NORM.pair);
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (key < NORM.pair[mid]) { hi = mid; }
+        else if (key > NORM.pair[mid]) { lo = mid + 1; }
+        else { return NORM.composite[mid]; }
+    }
+    return 0;
+}
+
+// Normalize one well-formed run of codepoints, appending its UTF-8 to `out`.
+function _normalize_run(u32[]* run, Normalization form, string* out) {
+    bool compat = form == Normalization::nfkc || form == Normalization::nfkd;
+    u32[] d;
+    for run : cp { _decompose(*cp, compat, &d); }
+    // Canonical ordering: a stable sort by combining class of each run of non-starters.
+    size_t i = 0;
+    while (i < len(d)) {
+        if (combining_class(d[i]) == 0) {
+            ++i;
+            continue;
+        }
+        size_t end = i;
+        while (end < len(d) && combining_class(d[end]) != 0) { ++end; }
+        for (size_t k = i + 1; k < end; ++k) {
+            u32 c = d[k];
+            u8 cc = combining_class(c);
+            size_t j = k;
+            while (j > i && combining_class(d[j - 1]) > cc) {
+                d[j] = d[j - 1];
+                --j;
+            }
+            d[j] = c;
+        }
+        i = end;
+    }
+    if (form == Normalization::nfc || form == Normalization::nfkc) {
+        // Canonical composition: each character composes with the last starter unless
+        // something between them blocks it (combining class 0, or one >= its own).
+        u32[] c;
+        size_t starter = 0;
+        bool have_starter = false;
+        u8 last = 0;   // combining class of the last character kept after the starter
+        for d : cp {
+            u8 cc = combining_class(*cp);
+            if (have_starter) {
+                bool adjacent = starter + 1 == len(c);
+                if (adjacent || (last != 0 && last < cc)) {
+                    u32 composite = _compose(c[starter], *cp);
+                    if (composite != 0) {
+                        c[starter] = composite;
+                        continue;
+                    }
+                }
+            }
+            if (cc == 0) {
+                starter = len(c);
+                have_starter = true;
+            }
+            last = cc;
+            push(c, *cp);
+        }
+        for c : cp { append_codepoint(out, *cp); }
+        return;
+    }
+    for d : cp { append_codepoint(out, *cp); }
+}
+
+// `s` in normalization form `form`.
+export function normalize(Normalization form, const string s) -> string {
+    string out;
+    u32[] run;
+    size_t pos = 0;
+    while (pos < len(s)) {
+        DecodedChar c = decode_at(s, pos);
+        if (c.valid) {
+            push(run, c.cp);
+        } else {
+            _normalize_run(&run, form, &out);
+            clear(&run);
+            for pos..pos + c.len : i { push_back(&out, charAt(s, i)); }
+        }
+        pos += c.len;
+    }
+    _normalize_run(&run, form, &out);
+    return out;
+}
+
+// Do `a` and `b` match caselessly? Unicode's canonical caseless match (3.13, D145):
+// NFD(case_fold(NFD(X))) is equal for both, so "Straße" matches "STRASSE" and a precomposed
+// "é" matches "e" + U+0301 in either case.
+export function equals_ignore_case(const string a, const string b) -> bool {
+    return normalize(Normalization::nfd, case_fold(normalize(Normalization::nfd, a)))
+        == normalize(Normalization::nfd, case_fold(normalize(Normalization::nfd, b)));
+}
+
+// Is `s` in NFC? The quick check (UAX #15 section 9) answers most strings in one pass; only a
+// Maybe normalizes to compare. Text that is not well-formed UTF-8 is not in any form.
+export function is_nfc(const string s) -> bool {
+    u8 last = 0;
+    bool maybe = false;
+    size_t pos = 0;
+    while (pos < len(s)) {
+        DecodedChar c = decode_at(s, pos);
+        if (!c.valid) { return false; }
+        u8 cc = combining_class(c.cp);
+        if (cc != 0 && last > cc) { return false; }
+        u8 qc = _stage(&NORM.nfc_qc, c.cp);
+        if (qc == 1) { return false; }
+        if (qc == 2) { maybe = true; }
+        last = cc;
+        pos += c.len;
+    }
+    return !maybe || normalize(Normalization::nfc, s) == s;
+}
+
+// ----------------------------------------------------------------------------
+// Display width (UAX #11 and emoji presentation): columns in a monospace grid
+// ----------------------------------------------------------------------------
+//
+// A codepoint takes 0, 1 or 2 columns (unicode_width's table: Wide and Fullwidth take
+// two; marks, format and control characters, default-ignorables and Hangul medial and
+// final jamo none). A string's width is per grapheme cluster: the sum of its codepoints,
+// except that an emoji followed by VS16 (U+FE0F) is 2 and by VS15 (U+FE0E) is 1, and a
+// ZWJ sequence beginning with an Extended_Pictographic is 2 -- it renders as one glyph.
+// An ill-formed byte takes 1 (it shows as one replacement character).
+
+// East Asian Ambiguous characters (UAX #11, ea=A: Greek, Cyrillic, box drawing, ...) take
+// one column, or two in a CJK context.
+export enum AmbiguousWidth { narrow, wide }
+
+// Columns `cp` takes on its own.
+export function display_width(u32 cp, AmbiguousWidth ambiguous) -> u32 {
+    u8 w = _stage(&WIDTH, cp);
+    if (w == WIDTH_AMBIGUOUS) { return ambiguous == AmbiguousWidth::wide ? 2 : 1; }
+    return w;
+}
+
+// Columns the grapheme cluster s[start .. end) takes.
+function _cluster_width(const string s, size_t start, size_t end, AmbiguousWidth ambiguous) -> u32 {
+    DecodedChar first = decode_at(s, start);
+    u32 sum = 0;
+    bool vs15 = false;
+    bool vs16 = false;
+    bool zwj = false;
+    size_t p = start;
+    while (p < end) {
+        DecodedChar c = decode_at(s, p);
+        if (!c.valid) {
+            ++sum;
+        } else {
+            if (c.cp == 0xFE0E) { vs15 = true; }
+            if (c.cp == 0xFE0F) { vs16 = true; }
+            if (c.cp == 0x200D) { zwj = true; }
+            sum += display_width(c.cp, ambiguous);
+        }
+        p += c.len;
+    }
+    if (first.valid && contains(DERIVED.emoji, first.cp)) {
+        if (vs16) { return 2; }
+        if (vs15) { return 1; }
+    }
+    if (zwj && _pict(first)) { return 2; }
+    return sum;
+}
+
+// Columns `s` takes, cluster by cluster.
+export function display_width(const string s, AmbiguousWidth ambiguous) -> size_t {
+    size_t total = 0;
+    size_t p = 0;
+    while (p < len(s)) {
+        size_t next = next_boundary(Segmentation::grapheme, s, p);
+        total += _cluster_width(s, p, next, ambiguous);
+        p = next;
+    }
+    return total;
+}
+
+// ----------------------------------------------------------------------------
+// Line breaking (UAX #14)
+// ----------------------------------------------------------------------------
+//
+// The rules as LineBreakTest.html (Unicode 17.0.0) numbers them -- each `// N.NN` below
+// is that rule -- applied over the text's units after LB9 / LB10: a CM or ZWJ attaches to
+// the character before it (its unit keeps that character's class and properties) unless
+// that is BK, CR, LF, NL, SP or ZW, and one left alone is AL. A whole-text pass, because a
+// wrapping layout wants every opportunity in a paragraph and the rules look several units
+// both ways. An ill-formed byte is a unit of its own, of class AL. Checked against every
+// line of LineBreakTest.txt (unicode_selftest).
+
+// A place `s` may (or, after a hard line break, must) be broken: before byte `pos`.
+export struct LineBreak {
+    size_t pos;
+    bool mandatory;
+}
+
+// The Line_Break value indices the rules compare against, by name (unicode_derived).
+const LbValues _L = lb_values();
+
+const u32 _DOTTED_CIRCLE = 0x25CC;
+
+// One unit of the text after LB9 / LB10.
+struct _LbUnit {
+    size_t start;       // byte offset of its first codepoint
+    u8 cls;             // resolved class (LB1, LB10)
+    u8 flags;           // its first codepoint's LB_* flags
+    u32 cp;             // its first codepoint (U+FFFD for an ill-formed byte)
+    bool ends_zwj;      // its last codepoint is ZWJ (8.1 reads the raw text)
+}
+
+function _lb_units(const string s) -> _LbUnit[] {
+    _LbUnit[] u;
+    size_t pos = 0;
+    while (pos < len(s)) {
+        DecodedChar c = decode_at(s, pos);
+        u8 cls = c.valid ? _stage(&LINEBREAK.cls, c.cp) : _L.al;
+        u8 flags = c.valid ? _stage(&LINEBREAK.flags, c.cp) : u8(0);
+        bool zwj = cls == _L.zwj;
+        size_t n = len(u);
+        if ((cls == _L.cm || zwj) && n > 0) {
+            u8 x = u[n - 1].cls;
+            if (x != _L.bk && x != _L.cr && x != _L.lf && x != _L.nl && x != _L.sp && x != _L.zw) {
+                u[n - 1].ends_zwj = zwj;                                     // 9.0
+                pos += c.len;
+                continue;
+            }
+        }
+        _LbUnit unit;
+        unit.start = pos;
+        unit.cls = (cls == _L.cm || zwj) ? _L.al : cls;                     // 10.0
+        unit.flags = flags;
+        unit.cp = c.valid ? c.cp : REPLACEMENT_CHARACTER;
+        unit.ends_zwj = zwj;
+        push(u, unit);
+        pos += c.len;
+    }
+    return u;
+}
+
+// Is there a break before unit i (0 < i < n)? 1 no, 2 allowed, 3 mandatory.
+function _lb_decide(_LbUnit[]* u, size_t i) -> u8 {
+    size_t n = len(*u);
+    u8 a = u[i - 1].cls;
+    u8 b = u[i].cls;
+    // The class of unit k, or _EDGE outside the text (sot / eot).
+    u8 at2 = i >= 2 ? u[i - 2].cls : _EDGE;
+    u8 next = i + 1 < n ? u[i + 1].cls : _EDGE;
+    bool ea_a = (u[i - 1].flags & LB_EAST_ASIAN) != 0;
+    bool ea_b = (u[i].flags & LB_EAST_ASIAN) != 0;
+    if (a == _L.bk) { return 3; }                                                      // 4.0
+    if (a == _L.cr && b == _L.lf) { return 1; }                                        // 5.01
+    if (a == _L.cr || a == _L.lf || a == _L.nl) { return 3; }                          // 5.02-5.04
+    if (b == _L.bk || b == _L.cr || b == _L.lf || b == _L.nl) { return 1; }            // 6.0
+    if (b == _L.sp || b == _L.zw) { return 1; }                                        // 7.01, 7.02
+    // The unit before the run of SP that ends at i - 1 (i - 1 itself when it is not SP).
+    size_t j = i - 1;
+    while (j > 0 && u[j].cls == _L.sp) { --j; }
+    u8 before_sp = u[j].cls;
+    bool sp_all_the_way = u[j].cls == _L.sp;   // the text up to i is all SP
+    if (!sp_all_the_way && before_sp == _L.zw) { return 2; }                          // 8.0
+    if (u[i - 1].ends_zwj) { return 1; }                                               // 8.1
+    if (b == _L.wj || a == _L.wj) { return 1; }                                        // 11.01, 11.02
+    if (a == _L.gl) { return 1; }                                                      // 12.0
+    if (b == _L.gl && a != _L.sp && a != _L.ba && a != _L.hy && a != _L.hh) { return 1; }  // 12.1
+    if (b == _L.ex || b == _L.cl || b == _L.cp || b == _L.sy) { return 1; }            // 13.01-13.04
+    if (!sp_all_the_way && before_sp == _L.op) { return 1; }                          // 14.0
+    // 15.11: (BK|CR|LF|NL|OP|QU|GL|SP|ZW|sot) QU_Pi SP* x
+    if (!sp_all_the_way && u[j].cls == _L.qu && (u[j].flags & LB_PI) != 0) {
+        u8 pre = j > 0 ? u[j - 1].cls : _EDGE;
+        if (pre == _EDGE || pre == _L.bk || pre == _L.cr || pre == _L.lf || pre == _L.nl
+            || pre == _L.op || pre == _L.qu || pre == _L.gl || pre == _L.sp || pre == _L.zw) { return 1; }
+    }
+    // 15.21: x QU_Pf (SP|GL|WJ|CL|QU|CP|EX|IS|SY|BK|CR|LF|NL|ZW|eot)
+    if (b == _L.qu && (u[i].flags & LB_PF) != 0
+        && (next == _EDGE || next == _L.sp || next == _L.gl || next == _L.wj || next == _L.cl
+            || next == _L.qu || next == _L.cp || next == _L.ex || next == _L.is_ || next == _L.sy
+            || next == _L.bk || next == _L.cr || next == _L.lf || next == _L.nl || next == _L.zw)) { return 1; }
+    if (a == _L.sp && b == _L.is_ && next == _L.nu) { return 2; }                     // 15.3
+    if (b == _L.is_) { return 1; }                                                     // 15.4
+    if (b == _L.ns && !sp_all_the_way && (before_sp == _L.cl || before_sp == _L.cp)) { return 1; }  // 16.0
+    if (b == _L.b2 && !sp_all_the_way && before_sp == _L.b2) { return 1; }            // 17.0
+    if (a == _L.sp) { return 2; }                                                      // 18.0
+    if (b == _L.qu && (u[i].flags & LB_PI) == 0) { return 1; }                         // 19.01
+    if (a == _L.qu && (u[i - 1].flags & LB_PF) == 0) { return 1; }                     // 19.02
+    if (b == _L.qu && !ea_a) { return 1; }                                             // 19.1
+    if (b == _L.qu && (i + 1 == n || (u[i + 1].flags & LB_EAST_ASIAN) == 0)) { return 1; }  // 19.11
+    if (a == _L.qu && !ea_b) { return 1; }                                             // 19.12
+    if (a == _L.qu && (i < 2 || (u[i - 2].flags & LB_EAST_ASIAN) == 0)) { return 1; }  // 19.13
+    if (b == _L.cb || a == _L.cb) { return 2; }                                        // 20.01, 20.02
+    // 20.1: (BK|CR|LF|NL|SP|ZW|CB|GL|sot) (HY|HH) x (AL|HL)
+    if ((a == _L.hy || a == _L.hh) && (b == _L.al || b == _L.hl)
+        && (at2 == _EDGE || at2 == _L.bk || at2 == _L.cr || at2 == _L.lf || at2 == _L.nl
+            || at2 == _L.sp || at2 == _L.zw || at2 == _L.cb || at2 == _L.gl)) { return 1; }
+    if (b == _L.ba || b == _L.hh || b == _L.hy || b == _L.ns) { return 1; }           // 21.01-21.04
+    if (a == _L.bb) { return 1; }                                                      // 21.05
+    if (at2 == _L.hl && (a == _L.hy || a == _L.hh) && b != _L.hl) { return 1; }        // 21.1
+    if (a == _L.sy && b == _L.hl) { return 1; }                                        // 21.2
+    if (b == _L.in_) { return 1; }                                                     // 22.0
+    bool a_alpha = a == _L.al || a == _L.hl;
+    bool b_alpha = b == _L.al || b == _L.hl;
+    if (a_alpha && b == _L.nu) { return 1; }                                           // 23.02
+    if (a == _L.nu && b_alpha) { return 1; }                                           // 23.03
+    if (a == _L.pr && (b == _L.id || b == _L.eb || b == _L.em)) { return 1; }          // 23.12
+    if ((a == _L.id || a == _L.eb || a == _L.em) && b == _L.po) { return 1; }          // 23.13
+    if ((a == _L.pr || a == _L.po) && b_alpha) { return 1; }                           // 24.02
+    if (a_alpha && (b == _L.pr || b == _L.po)) { return 1; }                           // 24.03
+    // 25.01-25.06: NU (SY|IS)* [CL|CP] x (PO|PR)
+    if (b == _L.po || b == _L.pr) {
+        size_t k = i - 1;
+        if (u[k].cls == _L.cl || u[k].cls == _L.cp) { k = k > 0 ? k - 1 : k; }
+        while (k > 0 && (u[k].cls == _L.sy || u[k].cls == _L.is_)) { --k; }
+        if (u[k].cls == _L.nu) { return 1; }
+    }
+    u8 next2 = i + 2 < n ? u[i + 2].cls : _EDGE;
+    if ((a == _L.po || a == _L.pr) && b == _L.op
+        && (next == _L.nu || (next == _L.is_ && next2 == _L.nu))) { return 1; }        // 25.07, 25.08, 25.1, 25.11
+    if ((a == _L.po || a == _L.pr || a == _L.hy || a == _L.is_) && b == _L.nu) { return 1; }  // 25.09, 25.12-25.14
+    if (b == _L.nu) {                                                                  // 25.15
+        size_t k = i - 1;
+        while (k > 0 && (u[k].cls == _L.sy || u[k].cls == _L.is_)) { --k; }
+        if (u[k].cls == _L.nu) { return 1; }
+    }
+    if (a == _L.jl && (b == _L.jl || b == _L.jv || b == _L.h2 || b == _L.h3)) { return 1; }  // 26.01
+    if ((a == _L.jv || a == _L.h2) && (b == _L.jv || b == _L.jt)) { return 1; }       // 26.02
+    if ((a == _L.jt || a == _L.h3) && b == _L.jt) { return 1; }                        // 26.03
+    bool a_hangul = a == _L.jl || a == _L.jv || a == _L.jt || a == _L.h2 || a == _L.h3;
+    bool b_hangul = b == _L.jl || b == _L.jv || b == _L.jt || b == _L.h2 || b == _L.h3;
+    if (a_hangul && b == _L.po) { return 1; }                                          // 27.01
+    if (a == _L.pr && b_hangul) { return 1; }                                          // 27.02
+    if (a_alpha && b_alpha) { return 1; }                                              // 28.0
+    // 28.11-28.14: the Brahmic orthographic syllable (AK, AS, DottedCircle, AP, VF, VI).
+    bool a_aks = a == _L.ak || a == _L.as_ || u[i - 1].cp == _DOTTED_CIRCLE;
+    bool b_aks = b == _L.ak || b == _L.as_ || u[i].cp == _DOTTED_CIRCLE;
+    if (a == _L.ap && b_aks) { return 1; }                                             // 28.11
+    if (a_aks && (b == _L.vf || b == _L.vi)) { return 1; }                             // 28.12
+    if (i >= 2 && (at2 == _L.ak || at2 == _L.as_ || u[i - 2].cp == _DOTTED_CIRCLE) && a == _L.vi
+        && (b == _L.ak || u[i].cp == _DOTTED_CIRCLE)) { return 1; }                    // 28.13
+    if (a_aks && b_aks && next == _L.vf) { return 1; }                                 // 28.14
+    if (a == _L.is_ && b_alpha) { return 1; }                                          // 29.0
+    if ((a_alpha || a == _L.nu) && b == _L.op && !ea_b) { return 1; }                  // 30.01
+    if (a == _L.cp && !ea_a && (b_alpha || b == _L.nu)) { return 1; }                  // 30.02
+    if (a == _L.ri && b == _L.ri) {                                                    // 30.11-30.13
+        size_t run = 0;
+        size_t k = i;
+        while (k > 0 && u[k - 1].cls == _L.ri) {
+            ++run;
+            --k;
+        }
+        return run % 2 == 1 ? u8(1) : u8(2);
+    }
+    if (a == _L.eb && b == _L.em) { return 1; }                                        // 30.21
+    if ((u[i - 1].flags & LB_EXTPICT_UNASSIGNED) != 0 && b == _L.em) { return 1; }     // 30.22
+    return 2;                                                                          // 999.0
+}
+
+// Every place `s` may be broken, in order, the end of the text included (LB3: always a
+// break, mandatory). The start of the text is never one (LB2).
+export function line_breaks(const string s) -> LineBreak[] {
+    LineBreak[] out;
+    _LbUnit[] u = _lb_units(s);
+    for 1..len(u) : i {
+        u8 d = _lb_decide(&u, i);
+        if (d == 1) { continue; }
+        LineBreak b;
+        b.pos = u[i].start;
+        b.mandatory = d == 3;
+        push(out, b);
+    }
+    if (len(s) > 0) {
+        LineBreak end;
+        end.pos = len(s);
+        end.mandatory = true;
+        push(out, end);
+    }
+    return out;
+}

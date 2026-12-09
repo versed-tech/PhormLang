@@ -1,0 +1,58 @@
+// Numerics test: roots -- widen_bracket, brent, find_root. Known roots to the
+// tolerance asked, a bracket found from a start that holds none, a caller's
+// error passed through unchanged, and the refusals (no sign change, no
+// convergence in the iterations allowed).
+import result;
+import math;
+import string;
+import roots;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // sqrt(2), from a bracket that holds it.
+    auto square = closure(double x) -> Result<string, double> { return Result<string, double>::ok(x * x - 2.0); };
+    Result<string, double> r = brent(square, 0.0, 2.0, 1.0e-14, 200);
+    fails += ok("brent finds sqrt 2", r.tag == Result<string, double>::ok && fabs(r.ok - sqrt(2.0)) <= 1.0e-14);
+
+    // A root exactly at an end of the bracket comes back as that end.
+    auto line = closure(double x) -> Result<string, double> { return Result<string, double>::ok(x - 1.0); };
+    r = brent(line, 1.0, 3.0, 1.0e-14, 200);
+    fails += ok("a root at an end", r.tag == Result<string, double>::ok && r.ok == 1.0);
+
+    // cos x = x (the Dottie number), a transcendental root.
+    auto dottie = closure(double x) -> Result<string, double> { return Result<string, double>::ok(cos(x) - x); };
+    r = brent(dottie, 0.0, 1.0, 1.0e-15, 200);
+    fails += ok("brent finds cos x = x", r.tag == Result<string, double>::ok && fabs(r.ok - 0.7390851332151607) <= 1.0e-15);
+
+    // A start that holds no root: the bracket widens to one. (x - 10)^3 has its
+    // root far outside [0, 1].
+    auto far = closure(double x) -> Result<string, double> { return Result<string, double>::ok((x - 10.0) * (x - 10.0) * (x - 10.0)); };
+    double lo = 0.0;
+    double hi = 1.0;
+    Result<string, bool> w = widen_bracket(far, &lo, &hi, 1.6, 50);
+    fails += ok("widen reaches a sign change", w.tag == Result<string, bool>::ok && lo <= 10.0 && hi >= 10.0);
+    r = find_root(far, 0.0, 1.0, 1.0e-12);
+    fails += ok("find_root from a start without a root", r.tag == Result<string, double>::ok && fabs(r.ok - 10.0) <= 1.0e-4);
+
+    // No sign change anywhere: widening gives up, brent refuses.
+    auto positive = closure(double x) -> Result<string, double> { return Result<string, double>::ok(x * x + 1.0); };
+    lo = -1.0;
+    hi = 1.0;
+    fails += ok("widen gives up on a function with no root", widen_bracket(positive, &lo, &hi, 1.6, 10).tag == Result<string, bool>::error);
+    fails += ok("brent refuses a bracket without a sign change", brent(positive, -1.0, 1.0, 1.0e-12, 200).tag == Result<string, double>::error);
+
+    // Too few iterations is an error, not a silent answer.
+    fails += ok("an iteration cap is an error", brent(dottie, 0.0, 1.0, 1.0e-15, 2).tag == Result<string, double>::error);
+
+    // The caller's own error comes back unchanged.
+    auto refusing = closure(double x) -> Result<string, double> {
+        if (x > 0.5) { return Result<string, double>::error("x is out of the caller's domain"); }
+        return Result<string, double>::ok(x - 0.25);
+    };
+    r = brent(refusing, 0.0, 1.0, 1.0e-12, 200);
+    fails += ok("a caller's error passes through", r.tag == Result<string, double>::error && r.error == "x is out of the caller's domain");
+
+    return fails;
+}

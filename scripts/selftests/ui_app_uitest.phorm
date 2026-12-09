@@ -1,0 +1,143 @@
+// ui_app -- the app scaffolding: config resolution, font choice, the window
+// list, the handler set every window gets.
+//
+// A *_uitest because the code under test is the UI KIT, an application written
+// in Phorm rather than part of the language. It opens NO WINDOW: everything here
+// runs before a surface exists, the half a headless machine can check.
+//
+// It does not pin the teardown defect of `ui_app`'s window array: importing
+// `testkit` serves the specialization destructor by another route and hides it,
+// so every testkit-based test is blind to that class. `ui_app_import_uitest`
+// covers it.
+//
+// The handler-declaration checks that would need `MsgHandler` live in
+// `gl_kit_uitest`, which owns `handler_reserved`. What `ui_app` adds on top --
+// the same handler set applied to every window it opens -- needs a window, and
+// is not a headless check at all.
+import std;
+import ui_app;
+import ui_app_run;
+import ui_config;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // --- config resolution ---
+    //
+    // A missing ui.json is not a problem: an app with none runs on defaults, and
+    // that is the ordinary case rather than a degraded one. What must hold is
+    // that the result is USABLE -- the failure this replaced returned a config
+    // whose window was 0x0, which opens a window nobody can see.
+    UiConfig c = app_load_config();
+    fails += ok("a config is always returned, defaults included", c.window.width > 0);
+    fails += ok("and it carries a usable height", c.window.height > 0);
+    fails += ok("and a title", len(c.window.title) > 0);
+
+    // The paths are resolved BESIDE THE SCRIPT rather than against the working
+    // directory, which is what makes an app find its own files when launched
+    // from anywhere. Asserted as a suffix rather than a full path, because the
+    // prefix is wherever this test happens to live.
+    string cfgPath = app_config_path();
+    fails += ok("the config path ends in ui.json", ends_with(cfgPath, string("ui.json")));
+    fails += ok("the themes directory is named themes",
+                ends_with(app_themes_dir(), string("themes")));
+
+    // --- the face ---
+    //
+    // A CONFIGURED FACE REPLACES THE PLATFORM DEFAULT rather than merging with
+    // it: someone who names a regular path and no bold one wants that face, and
+    // pairing their choice with the platform's bold would be a worse answer.
+    // Both directions are checked, because the bug this shape prevents is the
+    // one where a partially-specified font silently keeps half of the default.
+    UiConfig plain = UiConfig();
+    string r;
+    string b;
+    app_font_paths(&plain, &r, &b);
+    fails += ok("with no configured font, a platform default is chosen", len(r) > 0);
+
+    UiConfig custom = UiConfig();
+    custom.font.path = "/fonts/mine.ttf";
+    string cr;
+    string cb;
+    app_font_paths(&custom, &cr, &cb);
+    fails += eq_s("a configured regular face is used verbatim", cr, "/fonts/mine.ttf");
+    fails += ok("and an unspecified bold is left unset rather than defaulted",
+                len(cb) == 0);
+
+    // --- the window list ---
+    //
+    // SELF-INITIALIZING: the first window is needed before it is opened, because
+    // the font is chosen while there is still no context to rasterize into.
+    fails += eq_i("no windows exist until one is asked for",
+                  int(app_window_count()), 0);
+    AppWindow* first = app_main_window();
+    fails += eq_i("asking for the main window creates exactly one",
+                  int(app_window_count()), 1);
+    fails += eq_i("and it starts attached to no root", first.root, -1);
+    fails += ok("asking again answers the same window",
+                app_main_window() ==@ first);
+
+    AppWindow* second = app_add_window();
+    fails += eq_i("an additional window takes a second slot",
+                  int(app_window_count()), 2);
+    fails += ok("and is a different window", !(second ==@ first));
+
+    // A RELEASED SLOT IS REUSED rather than grown past, or a session that opens
+    // and closes windows repeatedly grows this list without bound. Released
+    // EXPLICITLY: "handed out but not yet given a subtree" and "closed" both read
+    // as no root, and treating the first as free hands out the main window.
+    app_release_window(second);
+    AppWindow* reused = app_add_window();
+    fails += eq_i("a closed slot is reused before the list grows",
+                  int(app_window_count()), 2);
+    fails += ok("and it is the slot that was free", reused ==@ second);
+
+    // --- the smoke script parser ----------------------------------------------
+    //
+    // `app_parse_key_script` turns `UI_SMOKE_KEYS` into keystrokes. The MODE needs a
+    // window; the parser does not. A bracketed step goes to `parse_chord`, so this
+    // asserts the WIRING to it -- `ui_cmd` owns what chords mean, with its own tests.
+    //
+    // THE TWO `ui_app_run:` LINES THIS PRINTS ARE EXPECTED: the last two cases feed
+    // it a bad script deliberately, and the complaint on the terminal is half of
+    // what they assert.
+    {
+        KeyEvent[] typed = app_parse_key_script("hi");
+        fails += eq_i("plain characters become one keystroke each",
+                      int(typed.len()), 2);
+        fails += ok("and they are the characters written",
+                    typed[size_t(0)].ch == u32(u8('h')) && typed[size_t(1)].ch == u32(u8('i')));
+        fails += ok("with no modifiers of their own",
+                    typed[size_t(0)].mods == MOD_NONE);
+
+        KeyEvent[] mixed = app_parse_key_script("hi<enter>");
+        fails += eq_i("a bracketed step is one keystroke, not its spelling",
+                      int(mixed.len()), 3);
+        fails += ok("and it is the named key", mixed[size_t(2)].code == KeyCode::Enter());
+
+        KeyEvent[] chord = app_parse_key_script("<ctrl+o>");
+        fails += eq_i("a chord is one keystroke", int(chord.len()), 1);
+        fails += ok("carrying its modifier", chord[size_t(0)].mods == MOD_CTRL);
+
+        // A SCRIPT IS NOT A BINDING. `parse_chord` answers Unknown for a typo so a
+        // mistyped binding is inert rather than arbitrary; here inert would make a
+        // driven run pass for the wrong reason, so the step is still emitted (and
+        // reported on the terminal) rather than dropped, leaving the run visibly
+        // wrong instead of quietly short.
+        KeyEvent[] bad = app_parse_key_script("<nosuchkey>");
+        fails += eq_i("an unknown step still occupies its place in the script",
+                      int(bad.len()), 1);
+        fails += ok("and is marked unknown rather than guessed at",
+                    bad[size_t(0)].code == KeyCode::Unknown());
+
+        // An unclosed bracket stops the script rather than typing its characters:
+        // `<ent` is a mistake, and typing "<ent" into whatever had focus is a
+        // stranger outcome than stopping and saying so.
+        KeyEvent[] unclosed = app_parse_key_script("ab<ent");
+        fails += eq_i("an unclosed bracket ends the script at that point",
+                      int(unclosed.len()), 2);
+    }
+
+    return fails;
+}

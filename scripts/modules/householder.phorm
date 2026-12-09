@@ -1,0 +1,795 @@
+// householder.phorm -- Householder reflectors and the orthogonal factorizations built on them:
+// LAPACK 3.12's DLARFG, DLARF1F, DLARFT (the level-2 form, DIRECT = 'F'), DLARFB (forward),
+// DGEQR2 / DGEQRF, DGELQ2 / DGELQF, DORM2R / DORMQR, DORML2 / DORMLQ, DORG2R / DORGQR, DORGL2 /
+// DORGLQ. Generic over the element type, the reference's loops one for one, 0-based; the cores are
+// column-major as LAPACK's are.
+//
+// A row-major entry is the column-major routine of the TRANSPOSED view, by the QR / LQ duality:
+// the QR of a row-major A is the LQ of the column-major A^T -- the same reflectors from the same
+// numbers in the same order, stored in A^T's rows where QR stores them in A's columns -- so a
+// row-major ?geqrf IS a column-major ?gelqf, ?orgqr an ?orglq, and ?ormqr an ?ormlq applied from
+// the other side (Q^T is the LQ's Q, each reflector being symmetric). No transposed copy is made.
+//
+// Block sizes are ILAENV's (NB 32, the unblocked crossover NX 128, NBMIN 2), fixed: the work a
+// routine needs, and so the order of its arithmetic, depends on the shape alone.
+//
+// LAPACK is Copyright (c) 1992-2023 The University of Tennessee and The University of
+// Tennessee Research Foundation; (c) 2000-2023 The University of California Berkeley;
+// (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
+// license in lapack-netlib/LICENSE.
+
+import math;         // fabs
+import result;       // BlasResult
+import blas;
+import lapack_aux;   // lapy2, signed_like
+
+const i64 HH_NB = 32;     // ILAENV(1, ...) for every routine here
+const i64 HH_NX = 128;    // ILAENV(3, ...): below it the blocked loops do not start
+const i64 HH_LDT = 65;    // DORMQR / DORMLQ's NBMAX + 1, the leading dimension of their T
+
+// ---- the reflectors ------------------------------------------------------------
+
+// H = I - tau v v^T with v(0) = 1 taking (alpha, x) to (beta, 0) (DLARFG): beta into *alpha, v's
+// tail over x, tau returned (0 when x is already zero: H = I). x is n - 1 long.
+export function<T> larfg(i64 n, T* alpha, T* x, i64 incx) -> T {
+    if (n <= 1) { return T(0); }
+    T xnorm = vnrm2(n - 1, x, incx);
+    if (xnorm == T(0)) { return T(0); }
+    T beta = -signed_like(lapy2(*alpha, xnorm), *alpha);
+    const T safmin = sfmin_of(T(0)) / eps_of(T(0));
+    int knt = 0;
+    if (fabs(beta) < safmin) {
+        // beta may be inaccurate: scale x and recompute (at most 20 times)
+        const T rsafmn = T(1) / safmin;
+        while (true) {
+            knt += 1;
+            vscal(n - 1, rsafmn, x, incx);
+            beta = beta * rsafmn;
+            *alpha = *alpha * rsafmn;
+            if (!(fabs(beta) < safmin && knt < 20)) { break; }
+        }
+        xnorm = vnrm2(n - 1, x, incx);
+        beta = -signed_like(lapy2(*alpha, xnorm), *alpha);
+    }
+    const T tau = (beta - *alpha) / beta;
+    vscal(n - 1, T(1) / (*alpha - beta), x, incx);
+    for 0..knt : j { beta = beta * safmin; }
+    *alpha = beta;
+    return tau;
+}
+
+// The 1-based index of A's last non-zero column, 0 for a zero A (ILADLC); m >= 1.
+function<T> iladlc(i64 m, i64 n, const T* a, i64 lda) -> i64 {
+    if (n == 0) { return 0; }
+    if (a[(n - 1) * lda] != T(0) || a[m - 1 + (n - 1) * lda] != T(0)) { return n; }
+    for (i64 j = n; j >= 1; --j) {
+        for 0..m : i { if (a[i + (j - 1) * lda] != T(0)) { return j; } }
+    }
+    return 0;
+}
+
+// The 1-based index of A's last non-zero row, 0 for a zero A (ILADLR); n >= 1.
+function<T> iladlr(i64 m, i64 n, const T* a, i64 lda) -> i64 {
+    if (m == 0) { return 0; }
+    if (a[m - 1] != T(0) || a[m - 1 + (n - 1) * lda] != T(0)) { return m; }
+    i64 last = 0;
+    for 0..n : j {
+        i64 i = m;
+        while (i >= 1 && a[i - 1 + j * lda] == T(0)) { i -= 1; }
+        last = maxv(last, i);
+    }
+    return last;
+}
+
+// C = H C (left) or C H (right), H = I - tau v v^T with v(0) taken as 1, C m x n (DLARF1F): the
+// trailing zeros of v and the zero rows / columns of C it would meet are skipped. work: n (left)
+// or m (right).
+export function<T> larf1f(bool left, i64 m, i64 n, const T* v, i64 incv, T tau, T* c, i64 ldc, T* work) -> void {
+    i64 lastv = 1;
+    i64 lastc = 0;
+    if (tau != T(0)) {
+        lastv = left ? m : n;
+        i64 i = incv > 0 ? (lastv - 1) * incv : i64(0);
+        while (lastv > 1 && v[i] == T(0)) {
+            lastv -= 1;
+            i -= incv;
+        }
+        lastc = left ? iladlc(lastv, n, c, ldc) : iladlr(m, lastv, c, ldc);
+    }
+    if (lastc == 0) { return; }
+    if (left) {
+        if (lastv == 1) {
+            vscal(lastc, T(1) - tau, c, ldc);
+            return;
+        }
+        // w = C(1:, :)^T v(1:) + C(0, :)^T; C(0, :) -= tau w^T; C(1:, :) -= tau v(1:) w^T
+        must(vgemv(Layout::ColMajor, Transpose::Trans, lastv - 1, lastc, T(1), c +@ 1, ldc, v +@ incv, incv, T(0), work, 1));
+        vaxpy(lastc, T(1), c, ldc, work, 1);
+        vaxpy(lastc, -tau, work, 1, c, ldc);
+        must(vger(Layout::ColMajor, lastv - 1, lastc, -tau, v +@ incv, incv, work, 1, c +@ 1, ldc));
+    } else {
+        if (lastv == 1) {
+            vscal(lastc, T(1) - tau, c, 1);
+            return;
+        }
+        must(vgemv(Layout::ColMajor, Transpose::NoTrans, lastc, lastv - 1, T(1), c +@ ldc, ldc, v +@ incv, incv, T(0), work, 1));
+        vaxpy(lastc, T(1), c, 1, work, 1);
+        vaxpy(lastc, -tau, work, 1, c, 1);
+        must(vger(Layout::ColMajor, lastc, lastv - 1, -tau, work, 1, v +@ incv, incv, c +@ ldc, ldc));
+    }
+}
+
+// The k x k upper triangular T of the block reflector H = H(0) H(1) ... H(k-1) = I - V T V^T
+// (DLARFT_LVL2, DIRECT = 'F'): V's reflectors in its columns (QR's storage) or its rows (LQ's),
+// each with an implicit unit leading entry, n their length. Index arithmetic as the reference's,
+// 1-based where it names a reflector or a row of V. LAPACK 3.12's DLARFT is recursive but runs
+// DLARFT_LVL2 below k = 64 (ILAENV(3, 'DLARFT')), and every k here is at most NB = 32.
+export function<T> larft(bool rowwise, i64 n, i64 k, const T* v, i64 ldv, const T* tau, T* t, i64 ldt) -> void {
+    if (n == 0) { return; }
+    i64 prevlastv = n;
+    for 1..k + 1 : ii {
+        prevlastv = maxv(ii, prevlastv);
+        const T ti = tau[ii - 1];
+        T* tcol = t +@ (ii - 1) * ldt;
+        if (ti == T(0)) {
+            for 0..ii : j { tcol[j] = T(0); }
+            continue;
+        }
+        i64 lastv = n;
+        if (!rowwise) {
+            while (lastv > ii && v[lastv - 1 + (ii - 1) * ldv] == T(0)) { lastv -= 1; }
+            for 0..ii - 1 : j { tcol[j] = -ti * v[ii - 1 + j * ldv]; }
+            const i64 jj = minv(lastv, prevlastv);
+            must(vgemv(Layout::ColMajor, Transpose::Trans, jj - ii, ii - 1, -ti, v +@ ii, ldv, v +@ (ii + (ii - 1) * ldv), 1,
+                  T(1), tcol, 1));
+        } else {
+            while (lastv > ii && v[ii - 1 + (lastv - 1) * ldv] == T(0)) { lastv -= 1; }
+            for 0..ii - 1 : j { tcol[j] = -ti * v[j + (ii - 1) * ldv]; }
+            const i64 jj = minv(lastv, prevlastv);
+            must(vgemv(Layout::ColMajor, Transpose::NoTrans, ii - 1, jj - ii, -ti, v +@ ii * ldv, ldv,
+                  v +@ (ii - 1 + ii * ldv), ldv, T(1), tcol, 1));
+        }
+        must(vtrmv(Layout::ColMajor, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, ii - 1, t, ldt, tcol, 1));
+        tcol[ii - 1] = ti;
+        prevlastv = ii > 1 ? maxv(prevlastv, lastv) : lastv;
+    }
+}
+
+// C = op(H) C (left) or C op(H) (right), H = I - V T V^T the block reflector larft built (DLARFB,
+// DIRECT = 'F'), C m x n, V's k reflectors in columns or rows. work: ldwork x k, ldwork >= n
+// (left) or m (right).
+export function<T> larfb(bool left, Transpose trans, bool rowwise, i64 m, i64 n, i64 k, const T* v, i64 ldv,
+                         const T* t, i64 ldt, T* c, i64 ldc, T* work, i64 ldwork) -> void {
+    if (m <= 0 || n <= 0) { return; }
+    const Transpose transt = trans == Transpose::NoTrans ? Transpose::Trans : Transpose::NoTrans;
+    const Layout cm = Layout::ColMajor;
+    const Transpose N = Transpose::NoTrans;
+    const Transpose Tr = Transpose::Trans;
+    const T one = T(1);
+    // W = C1^T (left) or C1 (right): C's first k rows / columns.
+    const i64 wrows = left ? n : m;
+    for 0..k : j {
+        if (left) {
+            vcopy(n, c +@ j, ldc, work +@ j * ldwork, 1);
+        } else {
+            vcopy(m, c +@ j * ldc, 1, work +@ j * ldwork, 1);
+        }
+    }
+    // V1 is V's leading k x k unit triangle (lower for columns, upper for rows); V2 the rest.
+    const Uplo v1uplo = rowwise ? Uplo::Upper : Uplo::Lower;
+    const Transpose v1first = rowwise ? Tr : N;     // W = W V1 (left: C1^T V1)
+    const Transpose v1last = rowwise ? N : Tr;      // W = W V1^T
+    must(vtrmm(cm, Side::Right, v1uplo, v1first, UnitDiag::Unit, wrows, k, one, v, ldv, work, ldwork));
+    const i64 rest = left ? m - k : n - k;
+    const T* v2 = rowwise ? v +@ k * ldv : v +@ k;
+    if (rest > 0) {
+        // W += C2^T V2 (left) or C2 V2 (right), V2 as stored (rows: its transpose)
+        if (left) {
+            must(vgemm(cm, Tr, rowwise ? Tr : N, n, k, rest, one, c +@ k, ldc, v2, ldv, one, work, ldwork, null, 0));
+        } else {
+            must(vgemm(cm, N, rowwise ? Tr : N, m, k, rest, one, c +@ k * ldc, ldc, v2, ldv, one, work, ldwork, null, 0));
+        }
+    }
+    must(vtrmm(cm, Side::Right, Uplo::Upper, left ? transt : trans, UnitDiag::NonUnit, wrows, k, one, t, ldt, work, ldwork));
+    if (rest > 0) {
+        // C2 -= V2 W^T (left) or W V2^T (right)
+        if (left) {
+            must(vgemm(cm, rowwise ? Tr : N, Tr, rest, n, k, -one, v2, ldv, work, ldwork, one, c +@ k, ldc, null, 0));
+        } else {
+            must(vgemm(cm, N, rowwise ? N : Tr, m, rest, k, -one, work, ldwork, v2, ldv, one, c +@ k * ldc, ldc, null, 0));
+        }
+    }
+    must(vtrmm(cm, Side::Right, v1uplo, v1last, UnitDiag::Unit, wrows, k, one, v, ldv, work, ldwork));
+    // C1 -= W^T (left) or W (right)
+    for 0..k : j {
+        for 0..wrows : i {
+            if (left) {
+                c[j + i * ldc] = c[j + i * ldc] - work[i + j * ldwork];
+            } else {
+                c[i + j * ldc] = c[i + j * ldc] - work[i + j * ldwork];
+            }
+        }
+    }
+}
+
+// ---- QR and LQ (column-major cores) ---------------------------------------------
+
+// A = Q R unblocked (DGEQR2): R in the upper triangle, the reflectors below it, tau[0..min(m, n)).
+// work: n.
+export function<T> geqr2(i64 m, i64 n, T* a, i64 lda, T* tau, T* work) -> void {
+    const i64 k = minv(m, n);
+    for 0..k : i {
+        tau[i] = larfg(m - i, a +@ (i + i * lda), a +@ (minv(i + 1, m - 1) + i * lda), 1);
+        if (i < n - 1) { larf1f(true, m - i, n - i - 1, a +@ (i + i * lda), 1, tau[i], a +@ (i + (i + 1) * lda), lda, work); }
+    }
+}
+
+// A = L Q unblocked (DGELQ2): L in the lower triangle, the reflectors right of it. work: m.
+export function<T> gelq2(i64 m, i64 n, T* a, i64 lda, T* tau, T* work) -> void {
+    const i64 k = minv(m, n);
+    for 0..k : i {
+        tau[i] = larfg(n - i, a +@ (i + i * lda), a +@ (i + minv(i + 1, n - 1) * lda), lda);
+        if (i < m - 1) { larf1f(false, m - i - 1, n - i, a +@ (i + i * lda), lda, tau[i], a +@ (i + 1 + i * lda), lda, work); }
+    }
+}
+
+// Whether the blocked forms run for k reflectors (NB < k and the crossover below k).
+function hh_blocked(i64 k) -> bool { return HH_NB < k && HH_NX < k; }
+
+// The unblocked QR (geqr2) or LQ (gelq2, `rowwise`).
+function<T> factor2(bool rowwise, i64 m, i64 n, T* a, i64 lda, T* tau, T* work) -> void {
+    if (rowwise) { gelq2(m, n, a, lda, tau, work); } else { geqr2(m, n, a, lda, tau, work); }
+}
+
+// A = Q R (DGEQRF) or A = L Q (DGELQF, `rowwise`): panels of NB, each factored unblocked, the rest
+// of A updated by the panel's block reflector. work: n * NB (QR) or m * NB (LQ).
+function<T> factor_cm(bool rowwise, i64 m, i64 n, T* a, i64 lda, T* tau, T* work) -> void {
+    const i64 k = minv(m, n);
+    if (k == 0) { return; }
+    const i64 ldw = rowwise ? m : n;    // the trailing dimension the panel's reflector is applied over
+    const i64 len = rowwise ? n : m;    // a reflector's length
+    i64 i = 0;
+    if (hh_blocked(k)) {
+        while (i < k - HH_NX) {
+            const i64 ib = minv(k - i, HH_NB);
+            T* aii = a +@ (i + i * lda);
+            factor2(rowwise, rowwise ? ib : m - i, rowwise ? n - i : ib, aii, lda, tau +@ i, work);
+            if (i + ib < ldw) {
+                larft(rowwise, len - i, ib, aii, lda, tau +@ i, work, ldw);
+                if (rowwise) {
+                    larfb(false, Transpose::NoTrans, true, m - i - ib, n - i, ib, aii, lda, work, ldw,
+                          a +@ (i + ib + i * lda), lda, work +@ ib, ldw);
+                } else {
+                    larfb(true, Transpose::Trans, false, m - i, n - i - ib, ib, aii, lda, work, ldw,
+                          a +@ (i + (i + ib) * lda), lda, work +@ ib, ldw);
+                }
+            }
+            i += HH_NB;
+        }
+    }
+    if (i < k) { factor2(rowwise, m - i, n - i, a +@ (i + i * lda), lda, tau +@ i, work); }
+}
+export function<T> geqrf_cm(i64 m, i64 n, T* a, i64 lda, T* tau, T* work) -> void { factor_cm(false, m, n, a, lda, tau, work); }
+export function<T> gelqf_cm(i64 m, i64 n, T* a, i64 lda, T* tau, T* work) -> void { factor_cm(true, m, n, a, lda, tau, work); }
+
+// C = op(Q) C or C op(Q) one reflector at a time: Q = H(0) ... H(k-1) from geqrf, its reflectors
+// in A's columns (DORM2R), or Q = H(k-1) ... H(0) from gelqf, in A's rows (DORML2, `rowwise`).
+// work: n (left) or m (right).
+export function<T> orm_unblocked(bool rowwise, bool left, bool trans, i64 m, i64 n, i64 k, const T* a, i64 lda,
+                                 const T* tau, T* c, i64 ldc, T* work) -> void {
+    if (m == 0 || n == 0 || k == 0) { return; }
+    const bool forward = rowwise ? left != trans : left == trans;
+    const i64 incv = rowwise ? lda : i64(1);
+    for 0..k : q {
+        const i64 i = forward ? q : k - 1 - q;
+        if (left) {
+            larf1f(true, m - i, n, a +@ (i + i * lda), incv, tau[i], c +@ i, ldc, work);
+        } else {
+            larf1f(false, m, n - i, a +@ (i + i * lda), incv, tau[i], c +@ i * ldc, ldc, work);
+        }
+    }
+}
+
+// The work ?ormqr / ?ormlq need: nw * NB for the block reflector's W, LDT * NB for its T.
+function orm_nw(bool left, i64 m, i64 n) -> i64 { return maxv(i64(1), left ? n : m); }
+export function orm_work_size(bool left, i64 m, i64 n) -> i64 { return orm_nw(left, m, n) * HH_NB + HH_LDT * HH_NB; }
+
+// The shared blocked loop of DORMQR (rowwise false) and DORMLQ (rowwise true): blocks of NB
+// reflectors, T for each at work + nw * NB, then the block reflector applied.
+function<T> orm_blocked(bool rowwise, bool left, bool trans, i64 m, i64 n, i64 k, const T* a, i64 lda, const T* tau,
+                        T* c, i64 ldc, T* work) -> void {
+    const i64 nq = left ? m : n;
+    const i64 nw = orm_nw(left, m, n);
+    if (HH_NB >= k) {
+        orm_unblocked(rowwise, left, trans, m, n, k, a, lda, tau, c, ldc, work);
+        return;
+    }
+    T* tw = work +@ nw * HH_NB;
+    const bool forward = rowwise ? left != trans : left == trans;
+    // DORMLQ applies op(Q) through the block reflector of the opposite transpose
+    const Transpose bt = (trans != rowwise) ? Transpose::Trans : Transpose::NoTrans;
+    const i64 first = forward ? 0 : ((k - 1) / HH_NB) * HH_NB;
+    const i64 nblocks = (k + HH_NB - 1) / HH_NB;
+    for 0..nblocks : bq {
+        const i64 i = forward ? first + bq * HH_NB : first - bq * HH_NB;
+        const i64 ib = minv(HH_NB, k - i);
+        larft(rowwise, nq - i, ib, a +@ (i + i * lda), lda, tau +@ i, tw, HH_LDT);
+        if (left) {
+            larfb(true, bt, rowwise, m - i, n, ib, a +@ (i + i * lda), lda, tw, HH_LDT, c +@ i, ldc, work, nw);
+        } else {
+            larfb(false, bt, rowwise, m, n - i, ib, a +@ (i + i * lda), lda, tw, HH_LDT, c +@ i * ldc, ldc, work, nw);
+        }
+    }
+}
+export function<T> ormqr_cm(bool left, bool trans, i64 m, i64 n, i64 k, const T* a, i64 lda, const T* tau, T* c,
+                            i64 ldc, T* work) -> void {
+    if (m == 0 || n == 0 || k == 0) { return; }
+    orm_blocked(false, left, trans, m, n, k, a, lda, tau, c, ldc, work);
+}
+export function<T> ormlq_cm(bool left, bool trans, i64 m, i64 n, i64 k, const T* a, i64 lda, const T* tau, T* c,
+                            i64 ldc, T* work) -> void {
+    if (m == 0 || n == 0 || k == 0) { return; }
+    orm_blocked(true, left, trans, m, n, k, a, lda, tau, c, ldc, work);
+}
+
+// Q's first n columns from geqrf's k reflectors, over A (DORG2R). work: n.
+export function<T> org2r(i64 m, i64 n, i64 k, T* a, i64 lda, const T* tau, T* work) -> void {
+    if (n <= 0) { return; }
+    for k..n : j {
+        for 0..m : l { a[l + j * lda] = T(0); }
+        a[j + j * lda] = T(1);
+    }
+    for (i64 i = k - 1; i >= 0; --i) {
+        if (i < n - 1) { larf1f(true, m - i, n - i - 1, a +@ (i + i * lda), 1, tau[i], a +@ (i + (i + 1) * lda), lda, work); }
+        if (i < m - 1) { vscal(m - i - 1, -tau[i], a +@ (i + 1 + i * lda), 1); }
+        a[i + i * lda] = T(1) - tau[i];
+        for 0..i : l { a[l + i * lda] = T(0); }
+    }
+}
+
+// Q's first m rows from gelqf's k reflectors, over A (DORGL2). work: m.
+export function<T> orgl2(i64 m, i64 n, i64 k, T* a, i64 lda, const T* tau, T* work) -> void {
+    if (m <= 0) { return; }
+    if (k < m) {
+        for 0..n : j {
+            for k..m : l { a[l + j * lda] = T(0); }
+            if (j >= k && j < m) { a[j + j * lda] = T(1); }
+        }
+    }
+    for (i64 i = k - 1; i >= 0; --i) {
+        if (i < n - 1) {
+            if (i < m - 1) {
+                larf1f(false, m - i - 1, n - i, a +@ (i + i * lda), lda, tau[i], a +@ (i + 1 + i * lda), lda, work);
+            }
+            vscal(n - i - 1, -tau[i], a +@ (i + (i + 1) * lda), lda);
+        }
+        a[i + i * lda] = T(1) - tau[i];
+        for 0..i : l { a[i + l * lda] = T(0); }
+    }
+}
+
+// Q's first n columns, blocked (DORGQR): the last blocks unblocked, then each earlier block's
+// reflector applied to what follows it, backwards. work: n * NB.
+export function<T> orgqr_cm(i64 m, i64 n, i64 k, T* a, i64 lda, const T* tau, T* work) -> void {
+    if (n <= 0) { return; }
+    i64 ki = 0;
+    i64 kk = 0;
+    if (hh_blocked(k)) {
+        ki = ((k - HH_NX - 1) / HH_NB) * HH_NB;
+        kk = minv(k, ki + HH_NB);
+        for kk..n : j { for 0..kk : i { a[i + j * lda] = T(0); } }
+    }
+    if (kk < n) { org2r(m - kk, n - kk, k - kk, a +@ (kk + kk * lda), lda, tau +@ kk, work); }
+    if (kk > 0) {
+        for (i64 i = ki; i >= 0; i -= HH_NB) {
+            const i64 ib = minv(HH_NB, k - i);
+            if (i + ib < n) {
+                larft(false, m - i, ib, a +@ (i + i * lda), lda, tau +@ i, work, n);
+                larfb(true, Transpose::NoTrans, false, m - i, n - i - ib, ib, a +@ (i + i * lda), lda, work, n,
+                      a +@ (i + (i + ib) * lda), lda, work +@ ib, n);
+            }
+            org2r(m - i, ib, ib, a +@ (i + i * lda), lda, tau +@ i, work);
+            for i..i + ib : j { for 0..i : l { a[l + j * lda] = T(0); } }
+        }
+    }
+}
+
+// Q's first m rows, blocked (DORGLQ). work: m * NB.
+export function<T> orglq_cm(i64 m, i64 n, i64 k, T* a, i64 lda, const T* tau, T* work) -> void {
+    if (m <= 0) { return; }
+    i64 ki = 0;
+    i64 kk = 0;
+    if (hh_blocked(k)) {
+        ki = ((k - HH_NX - 1) / HH_NB) * HH_NB;
+        kk = minv(k, ki + HH_NB);
+        for 0..kk : j { for kk..m : i { a[i + j * lda] = T(0); } }
+    }
+    if (kk < m) { orgl2(m - kk, n - kk, k - kk, a +@ (kk + kk * lda), lda, tau +@ kk, work); }
+    if (kk > 0) {
+        for (i64 i = ki; i >= 0; i -= HH_NB) {
+            const i64 ib = minv(HH_NB, k - i);
+            if (i + ib < m) {
+                larft(true, n - i, ib, a +@ (i + i * lda), lda, tau +@ i, work, m);
+                larfb(false, Transpose::Trans, true, m - i - ib, n - i, ib, a +@ (i + i * lda), lda, work, m,
+                      a +@ (i + ib + i * lda), lda, work +@ ib, m);
+            }
+            orgl2(ib, n - i, ib, a +@ (i + i * lda), lda, tau +@ i, work);
+            for 0..i : j { for i..i + ib : l { a[l + j * lda] = T(0); } }
+        }
+    }
+}
+
+// ---- the bidiagonal reduction ------------------------------------------------------
+
+// A = Q B P^T, B upper bidiagonal or lower, unblocked (DGEBD2): d the diagonal, e the
+// off-diagonal, Q's reflectors (tauq) in A's columns below B, P's (taup) in its rows right of B.
+// LAPACK's choice is upper iff m >= n; `upper` is a parameter because a row-major A is reduced as
+// the column-major A^T, whose square case must take the mirrored (lower) branch. upper needs
+// m >= n, lower m <= n. work: max(m, n).
+export function<T> gebd2(bool upper, i64 m, i64 n, T* a, i64 lda, T* d, T* e, T* tauq, T* taup, T* work) -> void {
+    if (upper) {
+        for 0..n : i {
+            T* aii = a +@ (i + i * lda);
+            tauq[i] = larfg(m - i, aii, a +@ (minv(i + 1, m - 1) + i * lda), 1);
+            d[i] = *aii;
+            if (i < n - 1) {
+                larf1f(true, m - i, n - i - 1, aii, 1, tauq[i], a +@ (i + (i + 1) * lda), lda, work);
+                T* ai1 = a +@ (i + (i + 1) * lda);
+                taup[i] = larfg(n - i - 1, ai1, a +@ (i + minv(i + 2, n - 1) * lda), lda);
+                e[i] = *ai1;
+                larf1f(false, m - i - 1, n - i - 1, ai1, lda, taup[i], a +@ (i + 1 + (i + 1) * lda), lda, work);
+            } else {
+                taup[i] = T(0);
+            }
+        }
+    } else {
+        for 0..m : i {
+            T* aii = a +@ (i + i * lda);
+            taup[i] = larfg(n - i, aii, a +@ (i + minv(i + 1, n - 1) * lda), lda);
+            d[i] = *aii;
+            if (i < m - 1) {
+                larf1f(false, m - i - 1, n - i, aii, lda, taup[i], a +@ (i + 1 + i * lda), lda, work);
+                T* a1i = a +@ (i + 1 + i * lda);
+                tauq[i] = larfg(m - i - 1, a1i, a +@ (minv(i + 2, m - 1) + i * lda), 1);
+                e[i] = *a1i;
+                larf1f(true, m - i - 1, n - i - 1, a1i, 1, tauq[i], a +@ (i + 1 + (i + 1) * lda), lda, work);
+            } else {
+                tauq[i] = T(0);
+            }
+        }
+    }
+}
+
+// The first nb rows and columns of A to bidiagonal form, returning X (m x nb) and Y (n x nb) for
+// the trailing update A -= V Y^T + X U^T (DLABRD), call for call: its reflectors' unit leading
+// entries are written into A (gebrd restores d and e there). upper as gebd2's.
+export function<T> labrd(bool upper, i64 m, i64 n, i64 nb, T* a, i64 lda, T* d, T* e, T* tauq, T* taup, T* x,
+                         i64 ldx, T* y, i64 ldy) -> void {
+    if (m <= 0 || n <= 0) { return; }
+    const Layout cm = Layout::ColMajor;
+    const Transpose N = Transpose::NoTrans;
+    const Transpose Tr = Transpose::Trans;
+    const T one = T(1);
+    const T zero = T(0);
+    for 0..nb : i {
+        T* aii = a +@ (i + i * lda);
+        if (upper) {
+            // update A(i:m, i), generate Q(i) annihilating A(i+1:m, i)
+            must(vgemv(cm, N, m - i, i, -one, a +@ i, lda, y +@ i, ldy, one, aii, 1));
+            must(vgemv(cm, N, m - i, i, -one, x +@ i, ldx, a +@ i * lda, 1, one, aii, 1));
+            tauq[i] = larfg(m - i, aii, a +@ (minv(i + 1, m - 1) + i * lda), 1);
+            d[i] = *aii;
+            if (i < n - 1) {
+                *aii = one;
+                // Y(i+1:n, i)
+                T* yi = y +@ (i + 1 + i * ldy);
+                must(vgemv(cm, Tr, m - i, n - i - 1, one, a +@ (i + (i + 1) * lda), lda, aii, 1, zero, yi, 1));
+                must(vgemv(cm, Tr, m - i, i, one, a +@ i, lda, aii, 1, zero, y +@ i * ldy, 1));
+                must(vgemv(cm, N, n - i - 1, i, -one, y +@ (i + 1), ldy, y +@ i * ldy, 1, one, yi, 1));
+                must(vgemv(cm, Tr, m - i, i, one, x +@ i, ldx, aii, 1, zero, y +@ i * ldy, 1));
+                must(vgemv(cm, Tr, i, n - i - 1, -one, a +@ (i + 1) * lda, lda, y +@ i * ldy, 1, one, yi, 1));
+                vscal(n - i - 1, tauq[i], yi, 1);
+                // update A(i, i+1:n), generate P(i) annihilating A(i, i+2:n)
+                T* ai1 = a +@ (i + (i + 1) * lda);
+                must(vgemv(cm, N, n - i - 1, i + 1, -one, y +@ (i + 1), ldy, a +@ i, lda, one, ai1, lda));
+                must(vgemv(cm, Tr, i, n - i - 1, -one, a +@ (i + 1) * lda, lda, x +@ i, ldx, one, ai1, lda));
+                taup[i] = larfg(n - i - 1, ai1, a +@ (i + minv(i + 2, n - 1) * lda), lda);
+                e[i] = *ai1;
+                *ai1 = one;
+                // X(i+1:m, i)
+                T* xi = x +@ (i + 1 + i * ldx);
+                must(vgemv(cm, N, m - i - 1, n - i - 1, one, a +@ (i + 1 + (i + 1) * lda), lda, ai1, lda, zero, xi, 1));
+                must(vgemv(cm, Tr, n - i - 1, i + 1, one, y +@ (i + 1), ldy, ai1, lda, zero, x +@ i * ldx, 1));
+                must(vgemv(cm, N, m - i - 1, i + 1, -one, a +@ (i + 1), lda, x +@ i * ldx, 1, one, xi, 1));
+                must(vgemv(cm, N, i, n - i - 1, one, a +@ (i + 1) * lda, lda, ai1, lda, zero, x +@ i * ldx, 1));
+                must(vgemv(cm, N, m - i - 1, i, -one, x +@ (i + 1), ldx, x +@ i * ldx, 1, one, xi, 1));
+                vscal(m - i - 1, taup[i], xi, 1);
+            }
+        } else {
+            // update A(i, i:n), generate P(i) annihilating A(i, i+1:n)
+            must(vgemv(cm, N, n - i, i, -one, y +@ i, ldy, a +@ i, lda, one, aii, lda));
+            must(vgemv(cm, Tr, i, n - i, -one, a +@ i * lda, lda, x +@ i, ldx, one, aii, lda));
+            taup[i] = larfg(n - i, aii, a +@ (i + minv(i + 1, n - 1) * lda), lda);
+            d[i] = *aii;
+            if (i < m - 1) {
+                *aii = one;
+                // X(i+1:m, i)
+                T* xi = x +@ (i + 1 + i * ldx);
+                must(vgemv(cm, N, m - i - 1, n - i, one, a +@ (i + 1 + i * lda), lda, aii, lda, zero, xi, 1));
+                must(vgemv(cm, Tr, n - i, i, one, y +@ i, ldy, aii, lda, zero, x +@ i * ldx, 1));
+                must(vgemv(cm, N, m - i - 1, i, -one, a +@ (i + 1), lda, x +@ i * ldx, 1, one, xi, 1));
+                must(vgemv(cm, N, i, n - i, one, a +@ i * lda, lda, aii, lda, zero, x +@ i * ldx, 1));
+                must(vgemv(cm, N, m - i - 1, i, -one, x +@ (i + 1), ldx, x +@ i * ldx, 1, one, xi, 1));
+                vscal(m - i - 1, taup[i], xi, 1);
+                // update A(i+1:m, i), generate Q(i) annihilating A(i+2:m, i)
+                T* a1i = a +@ (i + 1 + i * lda);
+                must(vgemv(cm, N, m - i - 1, i, -one, a +@ (i + 1), lda, y +@ i, ldy, one, a1i, 1));
+                must(vgemv(cm, N, m - i - 1, i + 1, -one, x +@ (i + 1), ldx, a +@ i * lda, 1, one, a1i, 1));
+                tauq[i] = larfg(m - i - 1, a1i, a +@ (minv(i + 2, m - 1) + i * lda), 1);
+                e[i] = *a1i;
+                *a1i = one;
+                // Y(i+1:n, i)
+                T* yi = y +@ (i + 1 + i * ldy);
+                must(vgemv(cm, Tr, m - i - 1, n - i - 1, one, a +@ (i + 1 + (i + 1) * lda), lda, a1i, 1, zero, yi, 1));
+                must(vgemv(cm, Tr, m - i - 1, i, one, a +@ (i + 1), lda, a1i, 1, zero, y +@ i * ldy, 1));
+                must(vgemv(cm, N, n - i - 1, i, -one, y +@ (i + 1), ldy, y +@ i * ldy, 1, one, yi, 1));
+                must(vgemv(cm, Tr, m - i - 1, i + 1, one, x +@ (i + 1), ldx, a1i, 1, zero, y +@ i * ldy, 1));
+                must(vgemv(cm, Tr, i + 1, n - i - 1, -one, a +@ (i + 1) * lda, lda, y +@ i * ldy, 1, one, yi, 1));
+                vscal(n - i - 1, tauq[i], yi, 1);
+            }
+        }
+    }
+}
+
+export function gebrd_work_size(i64 m, i64 n) -> i64 { return maxv(i64(1), (m + n) * HH_NB); }
+
+// A = Q B P^T (DGEBRD): panels of NB by labrd with the trailing matrix updated by two gemms, the
+// last NX rows and columns by gebd2. upper as gebd2's. work: (m + n) * NB.
+export function<T> gebrd_cm(bool upper, i64 m, i64 n, T* a, i64 lda, T* d, T* e, T* tauq, T* taup, T* work) -> void {
+    const i64 minmn = minv(m, n);
+    if (minmn == 0) { return; }
+    const i64 nx = HH_NB < minmn && HH_NX < minmn ? HH_NX : minmn;
+    const i64 ldx = m;
+    const i64 ldy = n;
+    T* x = work;
+    T* y = work +@ ldx * HH_NB;
+    i64 i = 0;
+    while (i < minmn - nx) {
+        labrd(upper, m - i, n - i, HH_NB, a +@ (i + i * lda), lda, d +@ i, e +@ i, tauq +@ i, taup +@ i, x, ldx, y,
+              ldy);
+        // A(i+nb:, i+nb:) -= V Y^T + X U^T
+        must(vgemm(Layout::ColMajor, Transpose::NoTrans, Transpose::Trans, m - i - HH_NB, n - i - HH_NB, HH_NB, T(-1),
+              a +@ (i + HH_NB + i * lda), lda, y +@ HH_NB, ldy, T(1), a +@ (i + HH_NB + (i + HH_NB) * lda), lda, null, 0));
+        must(vgemm(Layout::ColMajor, Transpose::NoTrans, Transpose::NoTrans, m - i - HH_NB, n - i - HH_NB, HH_NB, T(-1),
+              x +@ HH_NB, ldx, a +@ (i + (i + HH_NB) * lda), lda, T(1), a +@ (i + HH_NB + (i + HH_NB) * lda), lda, null, 0));
+        // B's diagonal and off-diagonal back over labrd's unit entries
+        for i..i + HH_NB : j {
+            a[j + j * lda] = d[j];
+            if (upper) { a[j + (j + 1) * lda] = e[j]; } else { a[j + 1 + j * lda] = e[j]; }
+        }
+        i += HH_NB;
+    }
+    gebd2(upper, m - i, n - i, a +@ (i + i * lda), lda, d +@ i, e +@ i, tauq +@ i, taup +@ i, work);
+}
+
+// Which of gebrd's orthogonal factors ?ormbr applies (DORMBR's VECT).
+export enum BrVect { Q, P };
+
+// C = op(F) C or C op(F), F gebrd's Q or P (DORMBR), C m x n column-major; k is the order of the
+// matrix gebrd reduced in the dimension F spans (A's n for Q, its m for P). F = H(1) ... H(k) over
+// the reflectors in A, so F is ormqr's Q when they are columns and ormlq's Q^T when rows: Q's are
+// columns, P's rows, and `rowwise` (a row-major A, seen transposed) swaps the two. A factor of
+// order nq <= k (nq < k for Q) keeps its first row and column, its reflectors starting one past.
+// work: ?ormqr's for the side.
+export function<T> ormbr_cm(BrVect vect, bool rowwise, bool left, bool trans, i64 m, i64 n, i64 k, const T* a,
+                            i64 lda, const T* tau, T* c, i64 ldc, T* work) -> void {
+    if (m == 0 || n == 0) { return; }
+    const bool p = vect == BrVect::P;
+    const bool lq = p != rowwise;
+    // P's op flips in either storage: P = ormlq's Q^T, and the dual's op(P)^T is ormqr's op(Q)^T
+    const bool t = trans != p;
+    const i64 nq = left ? m : n;
+    if (p ? nq > k : nq >= k) {
+        if (lq) { ormlq_cm(left, t, m, n, k, a, lda, tau, c, ldc, work); }
+        else { ormqr_cm(left, t, m, n, k, a, lda, tau, c, ldc, work); }
+    } else if (nq > 1) {
+        const i64 mi = left ? m - 1 : m;
+        const i64 ni = left ? n : n - 1;
+        T* c11 = left ? c +@ 1 : c +@ ldc;    // C(i1, i2): the block past the kept row or column
+        if (lq) { ormlq_cm(left, t, mi, ni, nq - 1, a +@ lda, lda, tau, c11, ldc, work); }
+        else { ormqr_cm(left, t, mi, ni, nq - 1, a +@ 1, lda, tau, c11, ldc, work); }
+    }
+}
+
+// ---- the entries: Layout first, positions as LAPACKE's -------------------------------
+
+export function geqrf_work_size(i64 m, i64 n) -> i64 { return maxv(i64(1), n) * HH_NB; }
+export function gelqf_work_size(i64 m, i64 n) -> i64 { return maxv(i64(1), m) * HH_NB; }
+export function orgqr_work_size(i64 m, i64 n, i64 k) -> i64 { return maxv(i64(1), n) * HH_NB; }
+export function orglq_work_size(i64 m, i64 n, i64 k) -> i64 { return maxv(i64(1), m) * HH_NB; }
+
+// A = Q R (?geqrf): positions layout 1, m 2, n 3, a 4, lda 5, tau 6, work 7, lwork 8. A null work
+// is allocated here.
+#inline function<T> geqrf(Layout layout, i64 m, i64 n, T* a, i64 lda, T* tau, T* work, i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (lda < maxv(i64(1), row ? n : m)) { return bad_argument(5, "lda < max(1, a stored row or column)"); }
+    // row-major: the column-major LQ of the n x m A^T, whose work is its m * NB
+    const i64 need = row ? gelqf_work_size(n, m) : geqrf_work_size(m, n);
+    if (work !=@ null && lwork < need) { return bad_argument(8, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    if (row) { gelqf_cm(n, m, a, lda, tau, ws.p); } else { geqrf_cm(m, n, a, lda, tau, ws.p); }
+    return BlasResult::ok(0);
+}
+// A = L Q (?gelqf), positions as ?geqrf's.
+#inline function<T> gelqf(Layout layout, i64 m, i64 n, T* a, i64 lda, T* tau, T* work, i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (lda < maxv(i64(1), row ? n : m)) { return bad_argument(5, "lda < max(1, a stored row or column)"); }
+    const i64 need = row ? geqrf_work_size(n, m) : gelqf_work_size(m, n);
+    if (work !=@ null && lwork < need) { return bad_argument(8, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    if (row) { geqrf_cm(n, m, a, lda, tau, ws.p); } else { gelqf_cm(m, n, a, lda, tau, ws.p); }
+    return BlasResult::ok(0);
+}
+// Q (m x n) from ?geqrf's k reflectors (?orgqr): positions layout 1, m 2, n 3, k 4, a 5, lda 6,
+// tau 7, work 8, lwork 9.
+#inline function<T> orgqr(Layout layout, i64 m, i64 n, i64 k, T* a, i64 lda, const T* tau, T* work,
+                          i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    if (n < 0 || n > m) { return bad_argument(3, "n < 0 or n > m"); }
+    if (k < 0 || k > n) { return bad_argument(4, "k < 0 or k > n"); }
+    if (lda < maxv(i64(1), row ? n : m)) { return bad_argument(6, "lda < max(1, a stored row or column)"); }
+    const i64 need = row ? orglq_work_size(n, m, k) : orgqr_work_size(m, n, k);
+    if (work !=@ null && lwork < need) { return bad_argument(9, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    if (row) { orglq_cm(n, m, k, a, lda, tau, ws.p); } else { orgqr_cm(m, n, k, a, lda, tau, ws.p); }
+    return BlasResult::ok(0);
+}
+// Q (m x n) from ?gelqf's k reflectors (?orglq), positions as ?orgqr's.
+#inline function<T> orglq(Layout layout, i64 m, i64 n, i64 k, T* a, i64 lda, const T* tau, T* work,
+                          i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    if (n < m) { return bad_argument(3, "n < m"); }
+    if (k < 0 || k > m) { return bad_argument(4, "k < 0 or k > m"); }
+    if (lda < maxv(i64(1), row ? n : m)) { return bad_argument(6, "lda < max(1, a stored row or column)"); }
+    const i64 need = row ? orgqr_work_size(n, m, k) : orglq_work_size(m, n, k);
+    if (work !=@ null && lwork < need) { return bad_argument(9, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    if (row) { orgqr_cm(n, m, k, a, lda, tau, ws.p); } else { orglq_cm(m, n, k, a, lda, tau, ws.p); }
+    return BlasResult::ok(0);
+}
+// C = op(Q) C or C op(Q) with Q from ?geqrf (?ormqr): positions layout 1, side 2, trans 3, m 4,
+// n 5, k 6, a 7, lda 8, tau 9, c 10, ldc 11, work 12, lwork 13.
+#inline function<T> orm(bool lq, Layout layout, Side side, Transpose trans, i64 m, i64 n, i64 k, const T* a, i64 lda,
+                        const T* tau, T* c, i64 ldc, T* work, i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    const bool left = side == Side::Left;
+    const i64 nq = left ? m : n;
+    if (m < 0) { return bad_argument(4, "m < 0"); }
+    if (n < 0) { return bad_argument(5, "n < 0"); }
+    if (k < 0 || k > nq) { return bad_argument(6, "k < 0 or k > Q's order"); }
+    // QR's reflectors are A's columns (nq x k), LQ's its rows (k x nq)
+    const i64 astored = lq == row ? nq : k;
+    if (lda < maxv(i64(1), astored)) { return bad_argument(8, "lda < max(1, a stored row or column)"); }
+    if (ldc < maxv(i64(1), row ? n : m)) { return bad_argument(11, "ldc < max(1, a stored row or column of C)"); }
+    // row-major: C^T is column-major, so the other side, the dual factorization, m and n swapped
+    const bool cleft = left != row;
+    const i64 cm_ = row ? n : m;
+    const i64 cn = row ? m : n;
+    const i64 need = orm_work_size(cleft, cm_, cn);
+    if (work !=@ null && lwork < need) { return bad_argument(13, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    const bool t = trans != Transpose::NoTrans;
+    if (lq != row) { ormlq_cm(cleft, t, cm_, cn, k, a, lda, tau, c, ldc, ws.p); }
+    else { ormqr_cm(cleft, t, cm_, cn, k, a, lda, tau, c, ldc, ws.p); }
+    return BlasResult::ok(0);
+}
+export function ormqr_work_size(Side side, i64 m, i64 n) -> i64 { return orm_work_size(side == Side::Left, m, n); }
+export function ormlq_work_size(Side side, i64 m, i64 n) -> i64 { return orm_work_size(side == Side::Left, m, n); }
+export function ormbr_work_size(Side side, i64 m, i64 n) -> i64 { return orm_work_size(side == Side::Left, m, n); }
+
+// A = Q B P^T (?gebrd): positions layout 1, m 2, n 3, a 4, lda 5, d 6, e 7, tauq 8, taup 9, work 10,
+// lwork 11. Row-major reduces the column-major A^T, the mirror of A's reduction: its P's
+// reflectors are A's Q's, so tauq and taup trade places, and B^T's shape is B's flipped.
+#inline function<T> gebrd(Layout layout, i64 m, i64 n, T* a, i64 lda, T* d, T* e, T* tauq, T* taup, T* work,
+                          i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (lda < maxv(i64(1), row ? n : m)) { return bad_argument(5, "lda < max(1, a stored row or column)"); }
+    const i64 need = gebrd_work_size(m, n);
+    if (work !=@ null && lwork < need) { return bad_argument(11, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    if (row) { gebrd_cm(n > m, n, m, a, lda, d, e, taup, tauq, ws.p); }
+    else { gebrd_cm(m >= n, m, n, a, lda, d, e, tauq, taup, ws.p); }
+    return BlasResult::ok(0);
+}
+// C = op(Q) C, C op(Q), op(P) C or C op(P) with ?gebrd's Q or P (?ormbr): positions layout 1,
+// vect 2, side 3, trans 4, m 5, n 6, k 7, a 8, lda 9, tau 10, c 11, ldc 12, work 13, lwork 14.
+#inline function<T> ormbr(Layout layout, BrVect vect, Side side, Transpose trans, i64 m, i64 n, i64 k, const T* a,
+                          i64 lda, const T* tau, T* c, i64 ldc, T* work, i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    const bool left = side == Side::Left;
+    const i64 nq = left ? m : n;
+    if (m < 0) { return bad_argument(5, "m < 0"); }
+    if (n < 0) { return bad_argument(6, "n < 0"); }
+    if (k < 0) { return bad_argument(7, "k < 0"); }
+    // Q's reflectors are A's columns (nq x min(nq, k)), P's its rows (min(nq, k) x nq)
+    const i64 astored = (vect == BrVect::P) != row ? minv(nq, k) : nq;
+    if (lda < maxv(i64(1), astored)) { return bad_argument(9, "lda < max(1, a stored row or column)"); }
+    if (ldc < maxv(i64(1), row ? n : m)) { return bad_argument(12, "ldc < max(1, a stored row or column of C)"); }
+    const bool cleft = left != row;
+    const i64 cm_ = row ? n : m;
+    const i64 cn = row ? m : n;
+    const i64 need = orm_work_size(cleft, cm_, cn);
+    if (work !=@ null && lwork < need) { return bad_argument(14, "lwork below the routine's work size"); }
+    Workspace<T> ws = Workspace(work, need);
+    ormbr_cm(vect, row, cleft, trans != Transpose::NoTrans, cm_, cn, k, a, lda, tau, c, ldc, ws.p);
+    return BlasResult::ok(0);
+}
+
+export function dgeqrf(Layout layout, i64 m, i64 n, double* a, i64 lda, double* tau, double* work, i64 lwork) -> BlasResult {
+    return geqrf<double>(layout, m, n, a, lda, tau, work, lwork);
+}
+export function sgeqrf(Layout layout, i64 m, i64 n, float* a, i64 lda, float* tau, float* work, i64 lwork) -> BlasResult {
+    return geqrf<float>(layout, m, n, a, lda, tau, work, lwork);
+}
+export function dgelqf(Layout layout, i64 m, i64 n, double* a, i64 lda, double* tau, double* work, i64 lwork) -> BlasResult {
+    return gelqf<double>(layout, m, n, a, lda, tau, work, lwork);
+}
+export function sgelqf(Layout layout, i64 m, i64 n, float* a, i64 lda, float* tau, float* work, i64 lwork) -> BlasResult {
+    return gelqf<float>(layout, m, n, a, lda, tau, work, lwork);
+}
+export function dorgqr(Layout layout, i64 m, i64 n, i64 k, double* a, i64 lda, const double* tau, double* work,
+                       i64 lwork) -> BlasResult {
+    return orgqr<double>(layout, m, n, k, a, lda, tau, work, lwork);
+}
+export function sorgqr(Layout layout, i64 m, i64 n, i64 k, float* a, i64 lda, const float* tau, float* work,
+                       i64 lwork) -> BlasResult {
+    return orgqr<float>(layout, m, n, k, a, lda, tau, work, lwork);
+}
+export function dorglq(Layout layout, i64 m, i64 n, i64 k, double* a, i64 lda, const double* tau, double* work,
+                       i64 lwork) -> BlasResult {
+    return orglq<double>(layout, m, n, k, a, lda, tau, work, lwork);
+}
+export function sorglq(Layout layout, i64 m, i64 n, i64 k, float* a, i64 lda, const float* tau, float* work,
+                       i64 lwork) -> BlasResult {
+    return orglq<float>(layout, m, n, k, a, lda, tau, work, lwork);
+}
+export function dormqr(Layout layout, Side side, Transpose trans, i64 m, i64 n, i64 k, const double* a, i64 lda,
+                       const double* tau, double* c, i64 ldc, double* work, i64 lwork) -> BlasResult {
+    return orm<double>(false, layout, side, trans, m, n, k, a, lda, tau, c, ldc, work, lwork);
+}
+export function sormqr(Layout layout, Side side, Transpose trans, i64 m, i64 n, i64 k, const float* a, i64 lda,
+                       const float* tau, float* c, i64 ldc, float* work, i64 lwork) -> BlasResult {
+    return orm<float>(false, layout, side, trans, m, n, k, a, lda, tau, c, ldc, work, lwork);
+}
+export function dormlq(Layout layout, Side side, Transpose trans, i64 m, i64 n, i64 k, const double* a, i64 lda,
+                       const double* tau, double* c, i64 ldc, double* work, i64 lwork) -> BlasResult {
+    return orm<double>(true, layout, side, trans, m, n, k, a, lda, tau, c, ldc, work, lwork);
+}
+export function sormlq(Layout layout, Side side, Transpose trans, i64 m, i64 n, i64 k, const float* a, i64 lda,
+                       const float* tau, float* c, i64 ldc, float* work, i64 lwork) -> BlasResult {
+    return orm<float>(true, layout, side, trans, m, n, k, a, lda, tau, c, ldc, work, lwork);
+}
+export function dgebrd(Layout layout, i64 m, i64 n, double* a, i64 lda, double* d, double* e, double* tauq,
+                       double* taup, double* work, i64 lwork) -> BlasResult {
+    return gebrd<double>(layout, m, n, a, lda, d, e, tauq, taup, work, lwork);
+}
+export function sgebrd(Layout layout, i64 m, i64 n, float* a, i64 lda, float* d, float* e, float* tauq, float* taup,
+                       float* work, i64 lwork) -> BlasResult {
+    return gebrd<float>(layout, m, n, a, lda, d, e, tauq, taup, work, lwork);
+}
+export function dormbr(Layout layout, BrVect vect, Side side, Transpose trans, i64 m, i64 n, i64 k, const double* a,
+                       i64 lda, const double* tau, double* c, i64 ldc, double* work, i64 lwork) -> BlasResult {
+    return ormbr<double>(layout, vect, side, trans, m, n, k, a, lda, tau, c, ldc, work, lwork);
+}
+export function sormbr(Layout layout, BrVect vect, Side side, Transpose trans, i64 m, i64 n, i64 k, const float* a,
+                       i64 lda, const float* tau, float* c, i64 ldc, float* work, i64 lwork) -> BlasResult {
+    return ormbr<float>(layout, vect, side, trans, m, n, k, a, lda, tau, c, ldc, work, lwork);
+}

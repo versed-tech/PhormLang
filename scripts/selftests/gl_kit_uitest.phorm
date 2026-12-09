@@ -1,0 +1,596 @@
+// gl_kit: window, GL context, drawing, render targets, images, clipboard, input.
+//
+// A *_uitest because the code under test is the UI KIT, an application built on
+// Phorm rather than part of the language. It opens a real window and needs a
+// live GL context, so it cannot run headless.
+//
+// Everything here is asserted on READ-BACK PIXELS or a round-trip, never on "the
+// frame did not crash": a broken frame can still produce a clean-looking run.
+import std;
+import gl_kit;
+import foreign_handle;
+import testkit;
+import image;
+
+// PLATFORM-GATED, because an unresolvable library is not a skipped test: a
+// from-block naming a DLL that does not exist takes the whole process down
+// rather than failing one case. Everything below only runs where a window opens
+// anyway, so the gate costs nothing.
+#if (PLATFORM == "Windows")
+// DECLARED BEFORE THE from-BLOCK THAT TAKES IT: a parameter's type has to be known
+// when the signature is parsed. `_T` like the message constants below, because
+// gl_kit exports its own Win32Point and an unqualified type defined in two modules
+// is ambiguous rather than shadowed.
+struct Win32PointT { i32 x; i32 y; };
+struct Win32RectT { i32 left; i32 top; i32 right; i32 bottom; };
+
+// x low, y high -- the layout Win64 gives a POINT passed by value, and the same
+// packing gl_kit does internally. Spelled out here so the checks below test that
+// convention rather than trusting it.
+function pack_pt(i32 x, i32 y) -> u64 {
+    return u32(x) | (u64(u32(y)) << u64(32));
+}
+
+#from "user32" {
+    // SendMessageW, not PostMessageW: it reaches the window procedure
+    // SYNCHRONOUSLY, so the latch is set by the time the next line reads it and
+    // the test needs no pump and no waiting.
+    extern function SendMessageW(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64;
+    // A handle that is definitely NOT one of the kit's, to check ownership
+    // rejects as well as accepts. The desktop is the one window guaranteed to
+    // exist and guaranteed not to be ours.
+    extern function GetDesktopWindow() -> Hwnd;
+    extern function GetCursorPos(Win32PointT* p) -> int;
+    // ScreenToClient of the SCREEN ORIGIN is the negated client origin, which is
+    // the only quantity the cursor check below needs -- and it runs in the same
+    // direction as the function under test, so no ClientToScreen is required.
+    extern function ScreenToClient(Hwnd hWnd, Win32PointT* p) -> int;
+    // TAKES A POINT BY VALUE like WindowFromPoint, so it exercises the same ABI
+    // assumption -- an 8-byte POD packed into one register -- but with an answer
+    // that is arithmetic rather than "whatever is on screen". That makes it the
+    // check that can catch a SWAPPED or SIGN-MANGLED half, which two symmetric
+    // screen probes cannot.
+    extern function PtInRect(Win32RectT* r, u64 packedPoint) -> int;
+}
+const u32 _WM_LBUTTONDOWN_T = 0x0201;
+const u32 _WM_LBUTTONUP_T   = 0x0202;
+const u32 _WM_CLOSE_T       = 0x0010;
+#endif
+
+const char* SOLID_FS =
+    "#version 330 core\n"
+    "uniform float uAmount;\n"
+    "out vec4 fragColor;\n"
+    "void main(){ fragColor = vec4(uAmount, 0.0, 0.0, 1.0); }\n";
+
+function near(float a, float b) -> bool {
+    float d = a - b;
+    if (d < float(0.0)) { d = -d; }
+    return d < float(0.02);
+}
+
+function same(string what, Color got, Color want) -> int {
+    return ok(what, near(got.r, want.r) && near(got.g, want.g) && near(got.b, want.b));
+}
+
+#if (PLATFORM == "Windows")
+// --- message-handler fixtures: what a registered handler records when it runs ---
+//
+// GLOBALS RATHER THAN A CAPTURE, because a handler is a plain function pointer
+// with the window procedure's ABI -- it closes over nothing, which is the whole
+// reason it can be called from inside DispatchMessageW.
+int _probeFired = 0;
+i64 _probeWp = 0;
+u32 _probeMsg = 0;
+
+const u32 _WM_PROBE_T   = 0x0401;   // WM_USER + 1, a message nothing else sends
+const u32 _WM_DECLINE_T = 0x0402;
+
+function on_probe(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> MsgResult {
+    _probeFired += 1;
+    _probeWp = i64(wp);
+    _probeMsg = msg;
+    // A VALUE NOTHING ELSE WOULD PRODUCE. DefWindowProcW answers 0 for an
+    // unhandled WM_USER message, so a 0 here would pass whether or not the
+    // handler ever ran.
+    return msg_handled(12345);
+}
+
+function on_decline(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> MsgResult {
+    _probeFired += 1;
+    return msg_ignored();
+}
+#endif
+
+function main() -> int {
+    int fails = 0;
+
+    GlResult<Window> wr = open("gl_kit uitest", 400, 300);
+    if (wr.tag == GlResult<Window>::error) {
+        // No GL context available (headless session, no driver): report rather
+        // than fail, so the sweep on a machine without a display is not a red
+        // herring. A machine that CAN open a window runs every check below.
+        print(`gl_kit: skipped, no window: {wr.error}`);
+        return 0;
+    }
+    Window w = move(wr.ok);
+    fails += ok("client area is the size requested", w.width == 400 && w.height == 300);
+
+    Color bg     = rgba(0x102030FF);
+    Color accent = rgba(0xFF8800FF);
+    Color white  = rgba(0xFFFFFFFF);
+    Color green  = rgba(0x00FF00FF);
+
+    // --- drawing: one SDF program covers all four raylib shapes ---
+    u8<4> red = [255, 0, 0, 255];
+    Texture tex = texture(begin(red), 1, 1, 4);
+    viewport(0, 0, w.width, w.height);
+    clear(bg);
+    w.draw_rect(Rect(50, 50, 100, 100), accent);
+    w.draw_rect(Rect(200, 50, 100, 100), accent, 40.0);
+    w.draw(&tex, Rect(50, 200, 100, 60), white);
+    glFinish();
+
+    fails += same("background clears", w.pixel(10, 10), bg);
+    fails += same("solid rect", w.pixel(100, 100), accent);
+    fails += same("rounded rect centre", w.pixel(250, 100), accent);
+    // The radius must actually cut the corner, or "rounded" is a no-op that the
+    // centre check above would never notice.
+    fails += same("radius cuts the corner", w.pixel(202, 52), bg);
+    fails += same("texture colour samples", w.pixel(100, 230), rgba(0xFF0000FF));
+
+    // --- shapes: circle, ellipse, regular polygon, triangle ---
+    //
+    // Each is checked INSIDE near its edge and OUTSIDE but within its bounding
+    // box: a shape that filled the whole box, or drew nothing, fails one of the two.
+    clear(bg);
+    w.draw_circle(Point(80, 80), 40.0, accent);
+    w.draw_ellipse(Point(220, 80), 60.0, 25.0, accent);
+    w.draw_polygon(Point(80, 200), 6, 40.0, 0.0, accent);   // a vertex points right
+    w.draw_triangle(Point(220, 160), Point(340, 160), Point(280, 260), accent);
+    glFinish();
+    fails += same("circle centre", w.pixel(80, 80), accent);
+    fails += same("circle reaches near its edge", w.pixel(80, 43), accent);
+    fails += same("circle leaves its box's corner", w.pixel(44, 44), bg);
+    fails += same("ellipse centre", w.pixel(220, 80), accent);
+    fails += same("ellipse reaches along its long axis", w.pixel(275, 80), accent);
+    fails += same("ellipse stops at its short axis", w.pixel(220, 50), bg);
+    fails += same("ellipse is not its box", w.pixel(270, 60), bg);
+    fails += same("hexagon centre", w.pixel(80, 200), accent);
+    fails += same("hexagon reaches toward a vertex", w.pixel(117, 200), accent);
+    fails += same("hexagon reaches its flat top", w.pixel(80, 170), accent);
+    fails += same("hexagon stops above its flat top", w.pixel(80, 163), bg);
+    fails += same("triangle centroid", w.pixel(280, 193), accent);
+    fails += same("triangle reaches its top edge", w.pixel(280, 164), accent);
+    fails += same("triangle leaves its box's corner", w.pixel(232, 250), bg);
+    fails += same("triangle stops above its top edge", w.pixel(280, 155), bg);
+
+    // --- uniforms: the sampler split is load-bearing ---
+    // No `!` in here: propagation needs an enum-returning caller, and a uitest's
+    // main returns the FAIL COUNT.
+    GlResult<Shader> shr = shader("", SOLID_FS);
+    if (shr.tag == GlResult<Shader>::error) {
+        print(`gl_kit: shader failed: {shr.error}`);
+        return fails + 1;
+    }
+    Shader sh = move(shr.ok);
+    sh.use();
+    fails += ok("no GL error before uniforms", glGetError() == 0);
+    sh.set("uAmount", float(1.0));
+    fails += ok("float uniform accepted", glGetError() == 0);
+    // A single `set(..., int)` overload beside the float one would raise
+    // GL_INVALID_OPERATION here and silently keep the old value, so samplers
+    // have their own set_sampler.
+    sh.set_sampler("uTex", 0);
+    fails += ok("sampler uniform accepted", glGetError() == 0);
+
+    GlResult<Shader> bad = shader("", "#version 330 core\nvoid main(){ nope; }\n");
+    fails += ok("a bad shader reports instead of aborting",
+                bad.tag == GlResult<Shader>::error);
+
+    // --- render target: closure form, and w.width keeps meaning the window ---
+    GlResult<Target> rtr = target(64, 64);
+    if (rtr.tag == GlResult<Target>::error) {
+        print(`gl_kit: render target failed: {rtr.error}`);
+        return fails + 1;
+    }
+    Target rt = move(rtr.ok);
+    // Both captures are POINTERS. A closure copies what it captures, so taking
+    // the Window by value would duplicate ownership of its shader and texture.
+    int seenWidth = 0;
+    int* seen = &seenWidth;
+    Window* wp = &w;
+    w.render_to(&rt, closure() -> void {
+        clear(green);
+        *seen = wp.width;
+    });
+    fails += ok("window size survives render_to", w.width == 400 && w.height == 300);
+    fails += ok("w.width means the WINDOW inside render_to", seenWidth == 400);
+    clear(bg);
+    w.draw(&rt.tex, Rect(100, 100, 120, 120), white);
+    glFinish();
+    fails += same("target contents sample back", w.pixel(160, 160), green);
+
+    // --- images ---
+    Image shot = w.screenshot();
+    fails += ok("screenshot size", shot.width == 400 && shot.height == 300);
+    // GL reads bottom-up; a capture that is upside down would still "work".
+    fails += same("screenshot row order", shot.pixel(160, 160), green);
+    Image cut = shot.crop(100, 100, 60, 60);
+    fails += ok("crop size", cut.width == 60 && cut.height == 60);
+    fails += same("crop content", cut.pixel(10, 10), green);
+    Image gen = image(4, 4, accent);
+    fails += same("generated image", gen.pixel(2, 2), accent);
+
+    // --- clipboard: non-ASCII on purpose ---
+    // A set_clipboard one code unit short makes the receiver read PAST the
+    // string into allocation garbage (GMEM_MOVEABLE memory is not zeroed).
+    // ASCII-only text would not catch it.
+    string sent;
+    append(sent, "gl_kit ");
+    append(sent, char(0xC3)); append(sent, char(0xA9));
+    append(sent, char(0xE4)); append(sent, char(0xB8)); append(sent, char(0xAD));
+    // SKIPPED, not failed, when the OS will not grant clipboard access, as ttf skips
+    // an unreadable font file. Windows denies the clipboard to a process that is not
+    // the foreground one, and the other configs of this file running in parallel can
+    // take it between the write and the read. `clipboard()` answers "" for a denied
+    // open and for an empty clipboard alike, so both operations report access
+    // separately from content, and the attempt itself reports why: a re-probe
+    // afterwards proves nothing about the instant the write ran. `refused` -- opened
+    // and then rejected the data -- is a real failure; `unreachable` is the
+    // environment and skips, saying which end lost.
+    string back;
+    ClipWrite wrote = w.clipboard_write(sent);
+    bool read = w.clipboard_read(&back);
+    if (wrote.tag == ClipWrite::refused) {
+        fails += ok("set_clipboard stored the data", false);
+    } else if (wrote.tag == ClipWrite::ok && read) {
+        fails += ok("clipboard round-trips non-ASCII", back == sent);
+    } else {
+        print("  [skip] clipboard held elsewhere or denied -- not a gl_kit failure");
+    }
+
+    // --- timing and input ---
+    w.set_target_fps(60);
+    float first = w.frame_time();
+    sleep_ms(20);
+    fails += ok("frame_time advances", w.frame_time() > float(0.0));
+    fails += ok("key queue starts empty", w.next_key() == 0 && w.next_char() == 0);
+    fails += ok("wheel is consumed by reading", w.take_wheel() == float(0.0));
+
+    // --- mouse edges: the transition, and that reading takes it ---
+    //
+    // Driven through the REAL window procedure rather than by poking state, so
+    // what is asserted is the path a click actually travels. The held bit and the
+    // edge latch are checked together: they are set in one place precisely so
+    // they cannot disagree, and a button reading as down with no press ever seen
+    // is the defect that would follow if they did.
+#if (PLATFORM == "Windows")
+    fails += ok("no press at rest", !w.took_press(0));
+    SendMessageW(w.handle(), _WM_LBUTTONDOWN_T, 0, null);
+    fails += ok("a press latches", w.took_press(0));
+    fails += ok("reading consumes the press", !w.took_press(0));
+    fails += ok("held state follows the press", w.mouse_down(0));
+    SendMessageW(w.handle(), _WM_LBUTTONUP_T, 0, null);
+    fails += ok("a release latches", w.took_release(0));
+    fails += ok("reading consumes the release", !w.took_release(0));
+    fails += ok("held state follows the release", !w.mouse_down(0));
+#endif
+
+    // --- window shape ---
+    //
+    // LAST, because both of these resize the window and every check above reads
+    // pixels at coordinates that assume 400x300.
+    //
+    // RESIZABLE IS CHECKED BEFORE ANY MINIMUM IS SET. Restyling holds the CLIENT
+    // area fixed while the frame around it changes, so a window that gained or
+    // lost the border's worth of drawing area would leave every pixel coordinate
+    // off by it -- but a minimum in force clamps the client back up either way,
+    // which would hide that.
+    int keepW = w.width;
+    int keepH = w.height;
+    w.resizable(false);
+    w.poll();
+    w.took_resize();
+    fails += ok("resizable(false) keeps the client size",
+                w.width == keepW && w.height == keepH);
+    w.resizable(true);
+    w.poll();
+    w.took_resize();
+    fails += ok("resizable(true) keeps the client size",
+                w.width == keepW && w.height == keepH);
+
+    // The minimum is asserted by watching a window that is UNDER it grow, which
+    // works only because nothing computes that size except the WM_GETMINMAXINFO
+    // handler: min_size asks for the size the window already has and lets the
+    // handler clamp. It is a CLIENT size, so 600 has to come back as 600 and not
+    // as 600 minus the frame.
+    w.min_size(600, 450);
+    w.poll();
+    w.took_resize();
+    fails += ok("min_size grows a window that is under it",
+                w.width >= 600 && w.height >= 450);
+
+    // A RESIZE NEEDS NO ASKING: poll alone brings the size and the viewport to the new
+    // client area, which a game's loop relies on (it has no layout to redo, so it never
+    // calls took_resize). A draw near the new far corner is visible only if the viewport
+    // followed.
+    w.min_size(700, 520);
+    w.poll();
+    fails += ok("poll alone keeps the size current", w.width >= 700 && w.height >= 520);
+    clear(bg);
+    w.draw_rect(Rect(w.width - 30, w.height - 30, 20, 20), accent);
+    glFinish();
+    fails += same("and a draw reaches the new area", w.pixel(w.width - 20, w.height - 20), accent);
+
+    // --- outline and custom-shader draws ---
+    //
+    // LAST, because both repaint the window, and after the resize above so the
+    // viewport has to be re-established against the new size.
+    viewport(0, 0, w.width, w.height);
+    clear(bg);
+    // A RING, NOT A FILL, and the hole is what the check is really for: an
+    // outline that quietly filled would satisfy any test that only looked at
+    // the stroke.
+    w.draw_rect_outline(Rect(50, 50, 120, 120), accent, 0.0, 6.0);
+    glFinish();
+    fails += same("outline covers its own edge", w.pixel(53, 110), accent);
+    fails += same("outline leaves the middle empty", w.pixel(110, 110), bg);
+    fails += same("outline stays inside its rect", w.pixel(45, 110), bg);
+
+    // The caller's OWN shader through the kit's quad -- raylib's
+    // BeginShaderMode/DrawTexturePro/EndShaderMode in one call. SOLID_FS paints
+    // vec4(uAmount, 0, 0, 1), so a red read-back proves both that the program
+    // was the one used and that the caller's uniform survived to the draw.
+    clear(bg);
+    sh.use();
+    sh.set("uAmount", float(1.0));
+    w.draw_with(&sh, &tex, Rect(200, 50, 80, 80));
+    glFinish();
+    fails += same("draw_with runs the caller's shader", w.pixel(240, 90),
+                  rgba(0xFF0000FF));
+    fails += same("draw_with honours its rect", w.pixel(190, 90), bg);
+
+    // --- two windows ----------------------------------------------------------
+    //
+    // The only place the per-window state and the share group can be shown to
+    // work: with one window, a per-HWND lookup and a file-scope global agree on
+    // every answer.
+    // BIG ENOUGH TO CLEAR THE SYSTEM MINIMUM: an OVERLAPPEDWINDOW cannot be
+    // narrower than SM_CXMINTRACK, which scales with DPI, and the OS raises a
+    // smaller request silently. Still distinct from the 600x450 above, which is
+    // the leak this check watches for.
+    GlResult<Window> wr2 = open("gl_kit uitest 2", 640, 480);
+    if (wr2.tag == GlResult<Window>::error) {
+        print(`gl_kit: second window did not open: {wr2.error}`);
+        return fails + 1;
+    }
+    Window w2 = move(wr2.ok);
+    fails += ok("the second window gets its own client size",
+                w2.width == 640 && w2.height == 480);
+
+#if (PLATFORM == "Windows")
+    // INPUT ROUTES BY WINDOW. The same message to one of them is seen by that one
+    // and not the other, which is precisely what a shared latch cannot do.
+    fails += ok("neither window has a press at rest",
+                !w.took_press(0) && !w2.took_press(0));
+    // THE SIBLING IS ASKED FIRST, AND THAT ORDER IS THE WHOLE TEST. `took_press`
+    // CONSUMES the latch, so asking the target first would leave a single shared
+    // latch already cleared and the sibling would answer "no press" for the wrong
+    // reason -- both checks passing on the bug they exist to catch.
+    SendMessageW(w2.handle(), _WM_LBUTTONDOWN_T, 0, null);
+    fails += ok("the first window did not see the second's press", !w.took_press(0));
+    fails += ok("the second window latches its own press", w2.took_press(0));
+    SendMessageW(w.handle(), _WM_LBUTTONDOWN_T, 0, null);
+    fails += ok("the second window did not see the first's press", !w2.took_press(0));
+    fails += ok("the first window latches its own press", w.took_press(0));
+    SendMessageW(w.handle(), _WM_LBUTTONUP_T, 0, null);
+    SendMessageW(w2.handle(), _WM_LBUTTONUP_T, 0, null);
+    fails += ok("each release lands on its own window",
+                w.took_release(0) && w2.took_release(0));
+
+    // SO DOES CLOSING: the window asked to close is the one that reports it, and
+    // a single quit flag would take its sibling down with it.
+    fails += ok("neither window is closing",
+                !w.should_close() && !w2.should_close());
+    SendMessageW(w2.handle(), _WM_CLOSE_T, 0, null);
+    fails += ok("the window asked to close reports it", w2.should_close());
+    fails += ok("its sibling is unaffected", !w.should_close());
+#endif
+
+    // RENDER INDEPENDENTLY, each into its own framebuffer. Both are cleared before
+    // either is read: a draw path that ignored the current context would put both
+    // clears in one window, and the other would still be holding the older colour.
+    fails += ok("the first window can be made current", w.make_current());
+    viewport(0, 0, w.width, w.height);
+    clear(accent);
+    glFinish();
+    fails += ok("the second window can be made current", w2.make_current());
+    viewport(0, 0, w2.width, w2.height);
+    clear(bg);
+    glFinish();
+    fails += same("the second window holds its own clear", w2.pixel(100, 75), bg);
+    w.make_current();
+    fails += same("the first window kept its own", w.pixel(200, 150), accent);
+
+    // THE SHARE GROUP, read back rather than assumed: draw_rect goes through the
+    // quad program and the white texture that the FIRST window created, so a
+    // solid rect appearing in the second window's framebuffer is the evidence
+    // that wglShareLists took and that one upload serves both.
+    w2.make_current();
+    clear(bg);
+    w2.draw_rect(Rect(20, 20, 60, 40), accent);
+    glFinish();
+    fails += same("the first window's GL objects draw in the second's context",
+                  w2.pixel(50, 40), accent);
+    fails += same("that draw stayed inside its rect", w2.pixel(90, 40), bg);
+
+    // A SIBLING'S CLOSE MUST NOT TAKE THE SHARED OBJECTS WITH IT. They belong to
+    // the group, so they live until the last member goes -- if the creating window
+    // owned them, or the first close deleted them, this draw would come back
+    // as the background.
+    w2.close();
+    w.make_current();
+    clear(bg);
+    w.draw_rect(Rect(30, 30, 60, 40), accent);
+    glFinish();
+    fails += same("shared objects survive a sibling's close",
+                  w.pixel(60, 50), accent);
+
+    // Win32 below: the pointer queries and the handler table talk to user32 directly.
+#if (PLATFORM == "Windows")
+    // --- where the pointer is, across windows ---------------------------------
+    //
+    // WindowFromPoint takes a POINT BY VALUE, which Win64 passes as a packed
+    // integer in one register -- so the binding is declared u64 and the packing is
+    // ours to get right. These checks move no mouse and do not depend on which
+    // window is on top. A point far off every monitor belongs to no window; a
+    // mispacked argument lands the query somewhere real.
+    // An ASYMMETRIC RECT, x in [10,30) and y in [20,40), so a transposed packing
+    // cannot pass: (15,25) is inside and (25,15) is not. Negative coordinates are
+    // ordinary (a monitor left of the primary one), and a sign-extended half
+    // overwrites the other one when it is shifted.
+    Win32RectT pr;
+    pr.left = 10; pr.top = 20; pr.right = 30; pr.bottom = 40;
+    fails += ok("a point inside the rect reads as inside",
+                PtInRect(&pr, pack_pt(15, 25)) != 0);
+    fails += ok("its transpose reads as outside", PtInRect(&pr, pack_pt(25, 15)) == 0);
+    Win32RectT nr;
+    nr.left = -30; nr.top = -40; nr.right = -10; nr.bottom = -20;
+    fails += ok("negative coordinates survive the packing",
+                PtInRect(&nr, pack_pt(-20, -30)) != 0);
+    fails += ok("and are not confused with their positives",
+                PtInRect(&nr, pack_pt(20, 30)) == 0);
+
+    // Where THIS window's client area sits on screen. `org` is ScreenToClient of
+    // the screen origin, which is the client origin negated -- so a screen point
+    // maps INTO client space as `p + org`. The cursor check below is written
+    // against it, which is what keeps it independent of where the window landed.
+    Win32PointT org;
+    ScreenToClient(w.handle(), &org);
+
+    fails += ok("no window far off every monitor", is_null(window_at(-31000, -31000)));
+
+    // DELIBERATELY NO POSITIVE `window_at` CHECK. WindowFromPoint answers only for
+    // a window composited on a desktop -- nothing is hit-testable when the gate
+    // runs over ssh -- and which window is on top at a point is decided by every
+    // other application (BringWindowToTop is advisory without foreground rights).
+    // The packing is covered by the PtInRect cases above, ownership by the
+    // is_kit_window checks below, and the negative by the off-monitor check.
+
+    // Ownership is asked of a HANDLE directly, never through a hit test, so it
+    // cannot be perturbed by which window happens to be on top.
+    fails += ok("this window is recognised as the kit's own", is_kit_window(w.handle()));
+    fails += ok("the desktop is not one of ours", !is_kit_window(GetDesktopWindow()));
+    fails += ok("no window is not one of ours", !is_kit_window(Hwnd()));
+
+    // The cursor in this window's frame. Its actual position is whatever the user
+    // left it at, so the assertion is an IDENTITY rather than a comparison of two
+    // values: the client coordinate is the screen one plus `org`, exactly, on both
+    // axes. That holds wherever the cursor is and wherever the window landed, and
+    // fails if the conversion is dropped or aimed at the wrong window. Asserting
+    // only that the two DIFFER would fail for a window at 0,0, which is what a
+    // headless session gives.
+    Win32PointT cur;
+    if (GetCursorPos(&cur) != 0) {
+        fails += ok("client coordinates are the screen ones less this window's origin",
+                    cursor_client_x(&w) == cur.x + org.x
+                    && cursor_client_y(&w) == cur.y + org.y);
+    } else {
+        // No cursor to report is a real state (no input desktop), and gl_kit
+        // documents what it answers then. Asserting that is not a skip.
+        fails += ok("with no cursor to report, the conversion answers zero",
+                    cursor_client_x(&w) == 0 && cursor_client_y(&w) == 0);
+    }
+#endif
+
+    // --- the caption ---
+    //
+    // The title bar is DWM's pixels, outside the framebuffer `pixel` reads, and DWM
+    // offers no get for the colour attributes. The checkable fact is the HRESULT,
+    // and refusing is a supported outcome below Windows 11 build 22000, so whether
+    // it was ACCEPTED is reported and everything asserted below holds either way.
+    CaptionStyle dark = CaptionStyle(rgba(0x101116FF), rgba(0xE0E4EEFF),
+                                     rgba(0x5C647AFF), CaptionCorner::Round);
+    CaptionStyle light = CaptionStyle(rgba(0xF2F2F5FF), rgba(0x1A1A20FF),
+                                      rgba(0xC0C4CEFF), CaptionCorner::RoundSmall);
+
+    // NO HANDLE, NO CLAIM. A window that has not been created has been told
+    // nothing, and answering true would be a lie a caller cannot check.
+    Window unopened;
+    fails += ok("a window with no handle refuses the caption",
+                !unopened.set_caption_style(dark));
+
+    bool applied = w.set_caption_style(dark);
+    string verdict = "refused (expected below Windows 11 22000)";
+    if (applied) { verdict = "accepted"; }
+    print(`gl_kit: caption attributes {verdict} by DWM`);
+
+    // THE CACHE MUST NOT CHANGE THE ANSWER. The second call returns early
+    // without touching DWM, and a caller putting this in its frame loop -- which
+    // is what the early return is FOR -- would otherwise see the answer flip
+    // between frames on which nothing changed.
+    fails += ok("an identical re-apply answers the same",
+                w.set_caption_style(dark) == applied);
+    // And a real change still goes through: the same answer here means the
+    // second call reached DWM and was treated the same way, not that it was
+    // swallowed. A cache that answered from the wrong slot would show up as a
+    // disagreement on one of these two lines.
+    fails += ok("a changed caption answers the same",
+                w.set_caption_style(light) == applied);
+    fails += ok("switching back answers the same",
+                w.set_caption_style(dark) == applied);
+
+#if (PLATFORM == "Windows")
+    // --- the message-handler table ---
+    //
+    // ASSERTED ON THE LRESULT SendMessageW HANDS BACK, which is the window
+    // procedure's own return value -- so these checks run the real Win32 path. A
+    // test that called the handler itself would pass just as well against a
+    // dispatcher that answers a hardcoded 0.
+    fails += ok("a handler installs on a message the kit does not own",
+                add_handler(&w, _WM_PROBE_T, on_probe));
+    fails += ok("and the window reports holding it", has_handler(&w, _WM_PROBE_T));
+
+    i64 answer = SendMessageW(w.handle(), _WM_PROBE_T, 7, null);
+    fails += eq_i("the handler's LRESULT reaches Win32", int(answer), 12345);
+    fails += eq_i("it ran exactly once", _probeFired, 1);
+    fails += eq_i("it was handed wParam", int(_probeWp), 7);
+    // The message is passed as well as the handle and parameters, which is what
+    // lets one handler serve several messages.
+    fails += ok("it was told which message it is in", _probeMsg == _WM_PROBE_T);
+
+    // A RESERVED MESSAGE IS REFUSED AT REGISTRATION, not accepted and stranded.
+    // WM_KEYDOWN is answered by the kit before the table is consulted, so a
+    // handler for it could never fire.
+    fails += ok("a message the kit answers itself is refused",
+                !add_handler(&w, 0x0100, on_probe));
+    fails += ok("and nothing was installed", !has_handler(&w, 0x0100));
+    // WM_SYSKEYDOWN is the other side of that line: the kit records the key and
+    // falls through, so a handler DOES run and registering is allowed.
+    fails += ok("a message the kit falls through on is allowed",
+                add_handler(&w, 0x0104, on_probe));
+    remove_handler(&w, 0x0104);
+
+    // DECLINING IS NOT THE SAME AS HAVING NO HANDLER. The counter proves it ran;
+    // the 0 proves the result came from DefWindowProcW afterwards rather than
+    // from the handler.
+    _probeFired = 0;
+    fails += ok("a declining handler installs",
+                add_handler(&w, _WM_DECLINE_T, on_decline));
+    i64 declined = SendMessageW(w.handle(), _WM_DECLINE_T, 0, null);
+    fails += eq_i("the declining handler ran", _probeFired, 1);
+    fails += eq_i("and the message fell through to the system default",
+                  int(declined), 0);
+
+    fails += ok("a handler can be removed", remove_handler(&w, _WM_PROBE_T));
+    fails += ok("removing it twice reports nothing to remove",
+                !remove_handler(&w, _WM_PROBE_T));
+    _probeFired = 0;
+    SendMessageW(w.handle(), _WM_PROBE_T, 0, null);
+    fails += eq_i("a removed handler does not run", _probeFired, 0);
+#endif
+
+    w.swap();
+    return fails;
+}

@@ -1,0 +1,298 @@
+{
+  "comment": [
+    "Sample configuration for the Phorm UI kit (scripts/ui_gl_demo.phorm).",
+    "",
+    "To use it: copy this file to ui.json in the directory you launch from,",
+    "or point the UI_CONFIG environment variable at it. The variable is NOT",
+    "called PHORM_UI_CONFIG on purpose -- PHORM_ is the compiler's own flag",
+    "namespace and it rejects any PHORM_* variable it does not recognise.",
+    "",
+    "JSON has no comments, so every object here accepts a 'comment' field that",
+    "the parser ignores. That is the whole mechanism: a config stays real JSON",
+    "and every standard reader still parses it.",
+    "",
+    "Everything below is optional, and the values shown ARE the defaults. A",
+    "missing file, a missing section and an empty object all mean the same",
+    "thing: no overrides. Problems never abort startup -- the affected setting",
+    "keeps its default and the reason is printed at launch and written to the",
+    "log pane, so one bad line stays one bad line.",
+    "",
+    "This is the TEMPLATE. scripts/ui.json beside it is the demo's live config",
+    "and is deliberately tiny -- it carries only what that app changes. Copy",
+    "from here, edit, delete the rest."
+  ],
+
+  "comment_themePack": [
+    "themePack is a STRING, not a section -- its note has to live out here",
+    "beside it, because the parser type-checks the value itself.",
+    "",
+    "A pack is the whole skin behind one name: role colours, the chrome",
+    "geometry that changes the look, and the FX profile. Built in are",
+    "quiet-dark (the default) and crt-dark, which is quiet-dark's tokens with",
+    "the retro chain on rather than a second colour table.",
+    "",
+    "A file at themes/<name>.json BEATS a built-in of the same name, so",
+    "re-skinning even quiet-dark is dropping a file rather than editing Phorm.",
+    "themes/nord.json ships as a worked example. The pack lands BEFORE the",
+    "sections below, so anything you set here wins over it."
+  ],
+  "themePack": "quiet-dark",
+
+  "window": {
+    "comment": [
+      "Sized in PIXELS. The old cols/rows sizing multiplied by the font, so",
+      "changing the font resized the window -- which is why it is pixels now.",
+      "",
+      "minWidth/minHeight are enforced by the surface: below roughly this, a",
+      "pane's content box goes to zero rows and draws NOTHING, silently. Not a",
+      "comfort setting."
+    ],
+    "width": 1280,
+    "height": 800,
+    "minWidth": 480,
+    "minHeight": 320,
+    "title": "Phorm UI",
+    "targetFps": 60,
+    "resizable": true
+  },
+
+  "layout": {
+    "comment": [
+      "Spacing BETWEEN and INSIDE elements, in pixels. Separate from `chrome`",
+      "below, which is the geometry of the decoration itself: these two move",
+      "for different reasons, and a theme wanting a denser layout should not",
+      "have to restyle the chrome to get it.",
+      "",
+      "`pad` is CSS's shorthand, same order and meaning -- a bare number, or",
+      "an array of one to four:",
+      "    8              all four sides",
+      "    [6, 10]        vertical, horizontal",
+      "    [6, 10, 4]     top, horizontal, bottom",
+      "    [6, 10, 4, 12] top, right, bottom, left",
+      "A wrong count is reported rather than guessed at.",
+      "",
+      "The default is [6, 10]: vertical tighter than horizontal ON PURPOSE, as",
+      "a line of text already carries leading above and below it, so equal",
+      "insets look bottom-heavy.",
+      "",
+      "`dividers` chooses NEGATIVE SPACE versus DELIMITERS between panes. Off",
+      "is the kit's quiet default -- the gap is the separator, and each pane's",
+      "own fill already reads against the window. Turn it on for hairlines",
+      "(which is what VS Code and Cursor both draw); chrome.dividerThickness",
+      "below says how heavy they are."
+    ],
+    "gap": 8,
+    "rootMargin": 8,
+    "pad": [6, 10],
+    "dividers": false
+  },
+
+  "chrome": {
+    "comment": [
+      "Pixel geometry of the decoration. `focus` keeps its own section below,",
+      "which predates this one and is what an existing config already spells.",
+      "",
+      "cardThickness is 0 and that is a decision, not an omission: a pane's",
+      "card is separated from the window by its FILL and from its neighbours by",
+      "the layout gap, so a stroke as well is the same thing said three times,",
+      "on every pane at once. Set it if you want outlined cards -- the colour",
+      "comes from the `surface` token's fg.",
+      "",
+      "controlPad is the air INSIDE a control that wraps a line of text -- a tab",
+      "button, a dialog's answer button -- and barPad is the inset between a",
+      "strip and the pane edge it sits in. Different things: padding the strip",
+      "alone just moves a tight box further down.",
+      "",
+      "Both take the same CSS shorthand as layout.pad, and BOTH DEFAULT TO -1,",
+      "which means AUTO: derived from the cell so it grows with the font. That",
+      "matters because the font size changes at runtime (font.bigger /",
+      "font.smaller) -- a pinned pixel count that looks right at 18 is a",
+      "hairline at 40 and a chasm at 9. Pin a side only if you mean it; -1 on",
+      "the others keeps them scaling. 0 is a real value (no padding at all),",
+      "which is why the auto sentinel is -1."
+    ],
+    "pad": 10,
+    "shadow": 8,
+    "scrollbar": 6,
+    "panelRadius": 12,
+    "panelThickness": 2,
+    "dividerThickness": 2,
+    "cardRadius": 12,
+    "cardThickness": 0,
+    "controlPad": -1,
+    "barPad": -1
+  },
+
+  "font": {
+    "comment": [
+      "Leave path empty to keep the platform default (Consolas on Windows,",
+      "DejaVu Sans Mono elsewhere). Setting path REPLACES that default outright",
+      "rather than merging with it, so if you name a regular face and no bold",
+      "one, bold is synthesised from your face instead of being taken from",
+      "some unrelated system font.",
+      "Size is in pixels and changes the cell grid, so the layout reflows."
+    ],
+    "path": "",
+    "boldPath": "",
+    "size": 18
+  },
+
+  "repeat": {
+    "comment": [
+      "Key auto-repeat, in seconds. 'delay' is the wait before the first",
+      "repeat; 'interval' is the gap between them afterwards.",
+      "'modalInterval' applies while a modal (the command palette) is open.",
+      "It is deliberately slower: a log scrolls by lines and should feel",
+      "continuous, while each palette step is a discrete choice that has to",
+      "land deliberately, and at the log's rate the options blur past."
+    ],
+    "delay": 0.35,
+    "interval": 0.03,
+    "modalInterval": 0.07
+  },
+
+  "effects": {
+    "comment": [
+      "Post-process pass. If the driver will not compile the shader the UI",
+      "still runs, just without it. waveAmp of 0 disables the glyph wave.",
+      "",
+      "FOUR INDEPENDENT UNIFORMS, not one CRT knob: scanline, glow, vignette",
+      "and aberration each have their own value. `profile` names a complete",
+      "preset over them and the keys below override whatever it set --",
+      "  off      the default: the chain is gated off entirely",
+      "  reading  scanline and aberration ZEROED (they are the two that fight",
+      "           glyph edges), glow and vignette kept low",
+      "  crt      the retro preset, which is these values with enabled true",
+      "",
+      "off and crt differ ONLY in `enabled`, which is exactly what the single",
+      "boolean meant before profiles existed: the values were always retro and",
+      "the switch chose whether you saw them."
+    ],
+    "profile": "off",
+    "enabled": false,
+    "scanline": 0.10,
+    "glow": 0.35,
+    "vignette": 0.45,
+    "aberration": 0.6,
+    "waveAmp": 0.0
+  },
+
+  "focus": {
+    "comment": [
+      "The focus ring drawn around whichever pane is active. It is chrome in",
+      "pixel space, so its corners can be as tight as you like rather than",
+      "landing on cell boundaries -- deliberately tighter than a modal panel's,",
+      "since a pane is not a raised card.",
+      "",
+      "'offset' is where the line sits relative to the pane's edge, in pixels.",
+      "This is CSS's outline-offset, with one deliberate difference: 0 here",
+      "means the line's OUTER edge lies on the pane, so it is flush and fully",
+      "inside. CSS measures outward from the border edge, which would put the",
+      "whole line outside the pane -- and a pane flush against the window edge",
+      "would lose it to clipping. Negative pulls the line inward, off the",
+      "content; positive pushes it out, and will clip at a window edge exactly",
+      "as a browser clips an outline.",
+      "",
+      "Thickness, colour and dash patterns all fit the same BorderStyle and",
+      "none is exposed here yet."
+    ],
+    "radius": 10,
+    "offset": 0
+  },
+
+  "theme": {
+    "comment": [
+      "Colours by ROLE, not by widget. A widget says 'this is an error' and",
+      "the theme decides what that looks like, so changing the palette is one",
+      "edit here rather than a sweep through the code.",
+      "",
+      "Values are CSS notation: #RRGGBB, or #RRGGBBAA if you want alpha. Six",
+      "digits mean fully opaque -- alpha 0 is reserved to mean 'inherit the",
+      "surface's own colour', which is what 'default' is set to below and why",
+      "unstyled text does not fight a light or dark background.",
+      "",
+      "null leaves a token at its built-in value, the same as it does in keys.",
+      "EVERY TOKEN IS null BELOW, and that is deliberate. This file used to",
+      "list hex values claiming they were the built-ins; they drifted, and by",
+      "the time anyone noticed it was documenting a LIGHT status bar against a",
+      "dark one. A template that restates values it cannot keep in step is",
+      "worse than one that names the tokens and says where the real numbers",
+      "live. For a full authored palette see themes/nord.json, which is a",
+      "complete pack and cannot drift because it IS the values.",
+      "",
+      "A bare string sets the FOREGROUND, which is what a text role wants. Use",
+      "{ \"fg\": ..., \"bg\": ... } for a role that paints, and either key may",
+      "be omitted. 'selection' is the case that needs it: it is a background",
+      "with no opinion about text colour, so selected lines keep whatever",
+      "colour their own role gave them instead of being inverted.",
+      "",
+      "'status' and 'panel' are SURFACES rather than text: fg is what is drawn",
+      "ON them (the bar's text, the panel's outline) and bg is the surface",
+      "itself. A panel is chrome drawn in pixel space, so its corners are round",
+      "and its border is thinner than a cell -- neither of which a grid could",
+      "express."
+    ],
+    "default": null,
+    "muted":   null,
+    "accent":  null,
+    "error":   null,
+    "warn":    null,
+    "success": null,
+    "info":    null,
+    "selection": null,
+    "status":    null,
+    "panel":     null,
+    "surface":   null
+  },
+
+  "keys": {
+    "comment": [
+      "Maps an action id to a chord. Three forms are accepted:",
+      "  \"app.quit\": \"ctrl+q\"                      bind",
+      "  \"app.quit\": { \"key\": \"ctrl+q\", \"comment\": \"...\" }   bind, annotated",
+      "  \"app.quit\": null                          unbind, keeping no default",
+      "",
+      "A chord is modifiers plus a key, joined by '+': ctrl, alt, shift.",
+      "A SEQUENCE is chords separated by a space, as in log.clear below.",
+      "",
+      "An action id that no command claims is reported by name, and so is a",
+      "chord claimed twice -- in a conflict the first binding wins. Those are",
+      "the two mistakes worth catching, and both need the full command list,",
+      "which is why they are checked at startup rather than while parsing.",
+      "",
+      "Every action the demo registers is listed here at its default, except",
+      "fx.crt, fx.subtle and demo.hello, which ship with no chord and are",
+      "reached from the command palette. Add them here if you use them often.",
+      "",
+      "view.splitRight / view.splitDown / view.mergePane are the structural",
+      "surgery commands, and demo.approve raises the trapping confirm dialog.",
+      "",
+      "Note that every key in this object is an ACTION ID, so a note cannot be",
+      "parked here under a made-up name -- it would be reported as an unknown",
+      "command. Annotate an individual binding with the object form instead."
+    ],
+
+    "app.palette": "ctrl+shift+p",
+    "app.quit": "ctrl+q",
+
+    "view.focusNext": "tab",
+    "view.nextTab": "ctrl+tab",
+    "view.splitRight": "ctrl+shift+h",
+    "view.splitDown": "ctrl+shift+j",
+    "view.mergePane": "ctrl+shift+m",
+
+    "demo.approve": "ctrl+shift+a",
+
+    "log.clear": "ctrl+k ctrl+c",
+    "log.top": "ctrl+home",
+    "log.bottom": "ctrl+end",
+    "log.copySelection": "ctrl+c",
+    "log.paste": "ctrl+v",
+
+    "font.bigger": "ctrl+=",
+    "font.smaller": "ctrl+-",
+
+    "fx.toggle": "ctrl+shift+e",
+    "fx.wave": { "key": "ctrl+shift+w", "comment": "the annotated form" }
+  }
+}

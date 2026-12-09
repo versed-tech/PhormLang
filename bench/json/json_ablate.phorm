@@ -1,0 +1,146 @@
+// bench/json/json_ablate.phorm -- json_fast.md F0: where json_parse's time goes, by ablation (timer
+// zones at ~100 ns a value would move the split they measure). Each arm times one ingredient of a
+// parse over the same document:
+//
+//   parse+free   json_parse with its tree dropped each time (json_bench's number)
+//   parse        json_parse, the trees kept and freed after the clock stops (yyjson's number)
+//   free         dropping those trees
+//   copy         copying a parsed tree: every allocation, string copy and member insert a parse
+//                makes, with no text read -- the build floor
+//   advance      ParseState's advance() over every byte -- position tracking at its per-byte cost
+//   advance_by   one advance_by() over the whole text -- position tracking at its cheapest
+//   hash keys    hash() of every object key
+//
+// parse - copy is the reading: scanning, numbers, calls, results and moves.
+//
+//   PHORM_MODULES_PATH="bench;scripts/modules" phorm -O2 bench/json/json_ablate.phorm [--affinity HEX]
+//
+// Pinned as json_bench is (json_bench_kit's run_pinned); the fastest of JSON_ROUNDS rounds.
+import string;
+import array;
+import result;
+import args;
+import parsing;
+import json;
+import json_bench_kit;
+
+function corpus_files() -> string[] {
+    return ["view_pairs.json", "small_objects.json", "large_objects.json", "magic_game.json", "magic_cards.json",
+            "twitter.json", "canada.json"];
+}
+
+function collect_keys(const JsonValue v, string[]* keys) -> void {
+    if (v.tag == JsonValue::Arr) {
+        for 0..len(v.Arr) : i { collect_keys(v.Arr[i], keys); }
+    } else if (v.tag == JsonValue::Obj) {
+        for v.Obj : k, x {
+            push(*keys, *k);
+            collect_keys(*x, keys);
+        }
+    }
+}
+
+struct Arms {
+    double parse_free;
+    double parse;
+    double free;
+    double copy;
+    double advance;
+    double advance_by;
+    double hash_keys;
+    size_t keys;
+};
+
+function measure(const string text) -> Arms {
+    Arms a;
+    a.parse_free = 1e18;
+    a.parse = 1e18;
+    a.free = 1e18;
+    a.copy = 1e18;
+    a.advance = 1e18;
+    a.advance_by = 1e18;
+    a.hash_keys = 1e18;
+    const JsonValue tree = must(json_parse(text));
+    string[] keys;
+    collect_keys(tree, &keys);
+    a.keys = len(keys);
+    const int reps = json_reps_for(len(text));
+    size_t sink = 0;
+    for 0..JSON_ROUNDS : r {
+        u64 t = timer_start();
+        for 0..reps : k { JsonResult<JsonValue> x = json_parse(text); }
+        keep_lowest(&a.parse_free, timer_elapsed_us(t) / reps);
+
+        JsonResult<JsonValue>[] kept;
+        reserve(kept, reps);
+        t = timer_start();
+        for 0..reps : k { push(kept, json_parse(text)); }
+        keep_lowest(&a.parse, timer_elapsed_us(t) / reps);
+        t = timer_start();
+        clear(kept);
+        keep_lowest(&a.free, timer_elapsed_us(t) / reps);
+
+        JsonValue[] copies;
+        reserve(copies, reps);
+        t = timer_start();
+        for 0..reps : k { push(copies, tree); }
+        keep_lowest(&a.copy, timer_elapsed_us(t) / reps);
+        clear(copies);
+
+        t = timer_start();
+        for 0..reps : k {
+            ParseState ps = text;
+            while (!at_end(&ps)) { advance(&ps); }
+            sink += ps.line;
+        }
+        keep_lowest(&a.advance, timer_elapsed_us(t) / reps);
+
+        t = timer_start();
+        for 0..reps : k {
+            ParseState ps = text;
+            advance_by(&ps, len(text));
+            sink += ps.col;
+        }
+        keep_lowest(&a.advance_by, timer_elapsed_us(t) / reps);
+
+        t = timer_start();
+        for 0..reps : k {
+            for keys : key { sink += hash(*key); }
+        }
+        keep_lowest(&a.hash_keys, timer_elapsed_us(t) / reps);
+    }
+    if (sink == 0) { panic("json_ablate: nothing was measured"); }
+    return a;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs = pinned_specs();
+    push(specs, str_opt("only", 'o', "measure only this corpus file (its name, e.g. canada.json)"));
+    ArgsResult<ArgResult> pa = parse_args_strict(args_view(argc, argv), specs);
+    if (pa.tag != Result<string, ArgResult>::ok) {
+        print(`json_ablate: {pa.error}`);
+        print(format_usage("json_ablate", specs));
+        return 2;
+    }
+    const string only = pa.ok.get_str_or("only", "");
+    if (!is_worker(&pa.ok)) {
+        string[] extra;
+        if (len(only) > 0) {
+            push(extra, string("--only"));
+            push(extra, only);
+        }
+        return run_pinned("bench/json/json_ablate.phorm", pinned_mask(&pa.ok), extra);
+    }
+    print(`json_ablate: fastest of {JSON_ROUNDS} rounds; {capped_text(worker_capped(&pa.ok))}; us`);
+    print("file                 parse+free     parse      free      copy   advance advance_by  hash keys   keys | parse-copy");
+    for corpus_files() : name {
+        if (len(only) > 0 && *name != only) { continue; }
+        const Arms a = measure(corpus_text(*name));
+        string s;
+        s << pad_right(*name, 19) << col(a.parse_free, 1, 10) << col(a.parse, 1, 9) << col(a.free, 1, 9)
+          << col(a.copy, 1, 9) << col(a.advance, 1, 9) << col(a.advance_by, 1, 10) << col(a.hash_keys, 1, 10)
+          << pad_left(to_string(a.keys), 7) << " |" << col(a.parse - a.copy, 1, 10);
+        print(s);
+    }
+    return 0;
+}

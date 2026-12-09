@@ -1,0 +1,22 @@
+// Spec-store coverage fixture: the second sibling builder (see ss_left).
+import std;
+import ss_box;
+
+export function right_total() -> int {
+    Box<int>[] bs;
+    push(bs, box_make(11, "r"));
+    push(bs, box_make(13, "r"));
+    Box<string> named = box_make(string("right"), "n");
+    Box<string> copy = named;
+    Tag t = Tag{"right", 2};
+    Tag u = t;
+    return box_sum(&bs) + int(len(box_get(&copy))) + u.id;
+}
+
+// Only this module and ss_steal build box_sum over Box<u8>: under the selftest's schedule
+// ss_steal steals this module's job while it runs, and the job fills the entry.
+export function right_byte() -> int {
+    Box<u8>[] bs;
+    push(bs, box_make(u8(9), "r"));
+    return box_sum(&bs);
+}

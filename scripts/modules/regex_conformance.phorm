@@ -1,0 +1,241 @@
+// =============================================================================
+// regex_conformance.phorm -- DIFFERENTIAL regex-vs-PCRE2 over an external corpus
+// =============================================================================
+//
+// WHY THIS IS A MODULE AND NOT PART OF THE BENCH DRIVER. Inside
+// `bench/regex/regex_bench.phorm`, which is a PROGRAM, the differ could only be run
+// by hand, and "there is a driver you can run" is not a gate: defects that only it
+// sees ride through green gates.
+//
+// A module, so the same code has two callers: the bench driver's `--mode
+// correctness`, and `scripts/selftests/regex_conformance_selftest.phorm`, which
+// the sweep runs in all four configs. One differ, not two that drift.
+//
+// PCRE2 (`re`) is the ORACLE. For each (pattern, flags, input) both engines run
+// `find_all` and must agree on the match count, each match's [start, end) span,
+// and every capture-group substring. Any divergence is a `regex` bug. (`regex_native` is
+// frozen; `regex_parity` holds the two equal while the bench still compares them.) The corpus is
+// the Fowler testregex `.dat` format (see `bench/regex/corpus/`); its
+// POSIX-longest `expected` column is ignored, because both engines are
+// leftmost-first and PCRE2 gives the truth.
+//
+// An optional 5th tab-column carries a per-case divergence tag:
+//   capdiff  regex, being an automata (Pike VM), legitimately keeps a
+//            different SUB-CAPTURE than PCRE2's backtracker on degenerate
+//            nested nullable quantifiers -- e.g. (a*)* keeps group 1 = "aaa"
+//            where PCRE2's trailing empty iteration overwrites it with "".
+//            (The same divergence RE2 shows vs PCRE.) For these, count + spans
+//            are still checked strictly; only capture-CONTENT comparison is
+//            skipped, so a span/count regression still FAILs.
+
+import regex;
+import re;
+import fs;
+
+// Read a corpus file, or report which one is missing and how to get it. Exported
+// because the bench driver's PERF path loads its own corpora the same way, and a
+// second copy of the "run fetch_corpora first" message is a second place for that
+// instruction to go stale.
+export function load_corpus_text(string path) -> string {
+    FsResult<string> r = read_text(path);
+    if (r.tag != FsResult<string>::ok) {
+        print(`ERROR: can't read {path} -- run bench/fetch_corpora.phorm first`);
+        string empty;
+        return empty;
+    }
+    return r.ok;
+}
+
+export struct DiffStats {
+    int passed;
+    int failed;
+    int engine_gap;   // PCRE2 compiled the pattern but regex rejected it
+    int skipped;      // PCRE2 could not compile it (no oracle) -> not counted
+}
+
+// One corpus case, already in engine terms: `flags` translated from the Fowler
+// column, `input` with the NULL sentinel resolved, `tag` "capdiff" for a case
+// whose sub-captures are engine-defined (a per-case 5th column, or a whole
+// `# spans-only` file).
+export struct CorpusCase {
+    string flags;
+    string pattern;
+    string input;
+    string tag;
+}
+
+export function diff_case(CorpusCase* c, bool verbose, DiffStats* st) -> void {
+    string pattern = c.pattern;
+    string eflags = c.flags;
+    string input = c.input;
+    string_view tag = c.tag;
+
+    // Oracle compile (PCRE2). A null `compiled` means PCRE2 rejected it.
+    re.Re pc = re.Re(data(pattern), data(eflags));
+    if (pc.compiled ==@ null) {
+        st.skipped += 1;
+        if (verbose) { print(`  [skip] PCRE2 rejected /{pattern}/`); }
+        return;
+    }
+    Result<regex.RegexError, regex.Re> nc = re_compile(pattern, eflags);
+    if (nc.tag != Result<regex.RegexError, regex.Re>::ok) {
+        st.engine_gap += 1;
+        print(`  [gap]  regex rejected /{pattern}/ (PCRE2 accepts)`);
+        return;
+    }
+    regex.Re nre = nc.ok;
+
+    Array<re.ReMatch> pm = find_all(&input, pc);
+    regex.CaptureSet nm = find_all(&input, nre);
+
+    // `capdiff`-tagged cases: automata sub-capture legitimately differs from
+    // PCRE2's backtracker (see header) -- verify count + spans, skip captures.
+    bool caps_strict = compare(tag, "capdiff") != 0;
+
+    bool ok = true;
+    if (len(pm) != nm.count()) { ok = false; }
+    else {
+        for 0..len(pm) : i {
+            // `at(i)` is a lightweight view onto match i's offset row; group g
+            // is materialised on demand as a string_view? (none = unmatched).
+            regex.Captures nci = nm.at(i);
+            if (pm[i].start != nci.start || pm[i].end != nci.end) { ok = false; break; }
+            if (!caps_strict) { continue; }
+            // Captures (whole match already compared via start/end). Compare
+            // by CONTENT, tolerant of representation differences: PCRE2 omits
+            // trailing UNSET groups (ngroups = highest participating group + 1)
+            // while regex reports every group (unmatched -> none -> empty). An
+            // absent group on either side reads as empty -- a real capture
+            // divergence (different non-empty content) still fails.
+            size_t np = len(pm[i].groups);
+            size_t nn = nci.ngroups;
+            size_t maxg = (np > nn) ? np : nn;
+            bool gok = true;
+            for 1..maxg : g {
+                string_view pv;
+                if (g < np) { pv = pm[i].groups[g]; }
+                string_view nv;
+                if (g < nn) { nv = nci.group(g) ?? nv; }
+                if (compare(pv, nv) != 0) { gok = false; break; }
+            }
+            if (!gok) { ok = false; break; }
+        }
+    }
+
+    if (ok) {
+        st.passed += 1;
+        if (verbose) { print(`  [ok]   /{pattern}/ on "{input}" -> {len(pm)} match(es)`); }
+    } else {
+        st.failed += 1;
+        string ps = "";
+        for 0..len(pm) : i { ps = concat(ps, `({pm[i].start},{pm[i].end})`); }
+        string ns = "";
+        for 0..nm.count() : i {
+            regex.Captures nci = nm.at(i);
+            ns = concat(ns, `({nci.start},{nci.end})`);
+        }
+        print(`  [FAIL] /{pattern}/ on "{input}"`);
+        print(`         PCRE2  {len(pm)}: {ps}`);
+        print(`         regex  {nm.count()}: {ns}`);
+    }
+}
+
+// The cases of one .dat corpus file. Handles both the hand-authored corpus and
+// the canonical AT&T/Fowler testregex format (Cox leftmost-first variant,
+// imported verbatim) : columns are tab-separated with EMPTY fields where the
+// format pads a column with consecutive tabs (the real input is the first
+// non-empty field after the pattern ; an empty input is the explicit NULL
+// sentinel), the pattern `SAME` reuses the previous line's pattern, and a
+// leading `# spans-only` directive switches the whole file to count+span
+// comparison (the standard corpora's sub-captures are engine-defined for the
+// nullable patterns that dominate them, so comparing capture CONTENT vs PCRE2
+// would just re-report the documented automata-vs-backtracker difference -- see
+// `capdiff`).
+export function corpus_file_cases(string path, CorpusCase[]* out) -> void {
+    string text = load_corpus_text(path);
+    if (len(text) == 0) { return; }
+    string_view[] lines = split(string_view(text), '\n');
+    bool spans_only = false;
+    string prev_pattern;
+    for 0..len(lines) : li {
+        string_view line = lines[li];
+        // Tolerate CRLF checkouts : strip a trailing CR.
+        if (len(line) > 0 && charAt(line, len(line) - 1) == '\r') {
+            line = subview(line, 0, len(line) - 1);
+        }
+        if (len(line) == 0) { continue; }
+        if (charAt(line, 0) == '#') {
+            if (find(line, string_view("spans-only")) != NPOS) { spans_only = true; }
+            continue;
+        }
+        // Collapse empty fields (Fowler consecutive-tab column padding).
+        string_view[] raw = split(line, '\t');
+        string_view[] f;
+        for 0..len(raw) : ri { if (len(raw[ri]) > 0) { push(&f, raw[ri]); } }
+        if (len(f) < 3) { continue; }
+        if (find(f[0], 'E') == NPOS) { continue; }   // ERE lines only
+        // Fowler `SAME` : reuse the previous line's pattern.
+        string_view pat = f[1];
+        if (compare(pat, "SAME") == 0) { pat = prev_pattern; }
+        else { prev_pattern = pat; }
+        // Every field ASSIGNED, never left zero-initialized: a zero string's data()
+        // is null, and the PCRE2 oracle takes data(flags) as a C string.
+        CorpusCase c;
+        // Translate Fowler flags -> engine flags. Only case-insensitive ('i') is
+        // portable to both engines; the ERE/BRE/newline selectors are not engine
+        // flags and are handled by the E-filter / oracle instead.
+        c.flags = find(f[0], 'i') != NPOS ? "i" : "";
+        c.pattern = pat;
+        // Fowler sentinel: NULL means the empty subject string.
+        c.input = compare(f[2], "NULL") != 0 ? string(f[2]) : string("");
+        c.tag = "";
+        // spans-only file -> reuse the capdiff path (count+spans strict,
+        // capture content skipped) ; otherwise honour a per-case 5th-column tag.
+        if (spans_only) { c.tag = "capdiff"; }
+        else if (len(f) >= 5) { c.tag = f[4]; }
+        push(out, c);
+    }
+}
+
+// The .dat files `corpus` names: itself if it is one, else every *.dat directly
+// under it. False when the directory cannot be listed.
+export function corpus_files(string corpus, string[]* out) -> bool {
+    if (ends_with(string_view(corpus), string_view(".dat"))) {
+        push(out, corpus);
+        return true;
+    }
+    FsResult<Array<DirEntry>> ls = list_dir(corpus);
+    if (ls.tag == FsResult<Array<DirEntry>>::error) {
+        print(`ERROR: cannot list corpus dir {corpus}`);
+        return false;
+    }
+    Array<DirEntry> es = ls.ok;
+    for 0..int(len(es)) : i {
+        DirEntry e = es[i];
+        if (!e.is_file) { continue; }
+        if (!ends_with(e.name, ".dat")) { continue; }
+        push(out, e.path);
+    }
+    return true;
+}
+
+// `corpus` is either a single .dat file or a directory of .dat files (all
+// *.dat under it are run and their results aggregated). Returns the stats so a
+// caller decides what is fatal: the bench driver prints and exits, the selftest
+// asserts. An engine gap (regex rejects a pattern PCRE2 accepts) is a feature gap
+// to triage, not a match divergence.
+export function run_corpus(string corpus, bool verbose, DiffStats* st) -> bool {
+    string[] files;
+    if (!corpus_files(corpus, &files)) { return false; }
+    for files : path {
+        print(`-- {path} --`);
+        CorpusCase[] cases;
+        corpus_file_cases(path, &cases);
+        for 0..len(cases) : i { diff_case(&cases[i], verbose, st); }
+    }
+    return true;
+}
+
+export function total_cases(DiffStats* st) -> int {
+    return st.passed + st.failed + st.engine_gap + st.skipped;
+}

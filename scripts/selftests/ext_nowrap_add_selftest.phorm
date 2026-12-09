@@ -1,0 +1,74 @@
+// Distributing a sign extension over an add (ssa_pipeline.cpp distributeExtOverNoWrapAdd):
+// `int s = x + c; i64 w = s;` becomes `sext(x) + c` only where a dominating compare proves
+// x + c cannot wrap. The sum is stored in an int first because that is what makes the add
+// 32-bit -- `i64 w = x + c` adds at the destination's width. At the top of the range the
+// two spellings differ by 2^32, so every case runs there. The `fold_*` functions have the
+// proof; the `keep_*` functions do not, and must give the wrapped sum.
+import testkit;
+
+#noinline function fold_lt(int x, int n) -> i64 {
+    if (x < n) { int s = x + 1; i64 w = s; return w; }
+    return 0;
+}
+#noinline function fold_gt_swapped(int x, int n) -> i64 {
+    if (n > x) { int s = x + 1; i64 w = s; return w; }
+    return 0;
+}
+#noinline function fold_le_const(int x) -> i64 {
+    if (x <= 2147483645) { int s = x + 2; i64 w = s; return w; }
+    return 0;
+}
+// A phi of two values each bounded on its own incoming edge.
+#noinline function fold_phi(int x, int y, int n, bool pick) -> i64 {
+    int v = 0;
+    if (pick) {
+        if (x >= n) { return 0; }
+        v = x;
+    } else {
+        if (y >= n) { return 0; }
+        v = y;
+    }
+    int s = v + 1;
+    i64 w = s;
+    return w;
+}
+
+// No guard at all.
+#noinline function keep_unguarded(int x) -> i64 {
+    int s = x + 1;
+    i64 w = s;
+    return w;
+}
+// The guard admits INT_MAX itself.
+#noinline function keep_le_max(int x) -> i64 {
+    if (x <= 2147483647) { int s = x + 1; i64 w = s; return w; }
+    return 0;
+}
+// `x < n` leaves room for +1 only.
+#noinline function keep_lt_plus2(int x, int n) -> i64 {
+    if (x < n) { int s = x + 2; i64 w = s; return w; }
+    return 0;
+}
+// The guard bounds the wrong side.
+#noinline function keep_gt(int x, int n) -> i64 {
+    if (x > n) { int s = x + 1; i64 w = s; return w; }
+    return 0;
+}
+
+function main() -> int {
+    const int imax = 2147483647;
+    const i64 wrapped = -2147483647 - 1;
+    const i64 top = 2147483647;
+    int fails = 0;
+    fails += eq_u64("fold_lt edge", fold_lt(imax - 1, imax), top);
+    fails += eq_u64("fold_lt neg", fold_lt(-5, 3), i64(-4));
+    fails += eq_u64("fold_gt_swapped edge", fold_gt_swapped(imax - 1, imax), top);
+    fails += eq_u64("fold_le_const edge", fold_le_const(imax - 2), top);
+    fails += eq_u64("fold_phi x", fold_phi(imax - 1, 0, imax, true), top);
+    fails += eq_u64("fold_phi y", fold_phi(0, imax - 1, imax, false), top);
+    fails += eq_u64("keep_unguarded", keep_unguarded(imax), wrapped);
+    fails += eq_u64("keep_le_max", keep_le_max(imax), wrapped);
+    fails += eq_u64("keep_lt_plus2", keep_lt_plus2(imax - 1, imax), wrapped);
+    fails += eq_u64("keep_gt", keep_gt(imax, 0), wrapped);
+    return fails;
+}

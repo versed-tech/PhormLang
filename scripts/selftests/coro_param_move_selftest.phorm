@@ -1,0 +1,115 @@
+// Self-test: a coroutine FUNCTION owns its owning parameters. The call MOVES each
+// owning argument into the coroutine's environment -- a temporary is retired at the
+// call, a named variable is passed as move(x) (using it afterwards is a compile error) -- and the
+// environment drops it once, at every death: run to completion, destroyed mid-way, never
+// resumed. The runner's allocation ledger (0 live) is half of every check.
+//
+// On Windows and on some Linux allocators a freed block keeps its bytes, which hides a
+// use-after-free, so each temporary is followed by an allocation of the same size before
+// the first resume -- where the block IS reused, a borrowed parameter reads the
+// newcomer's values.
+import array;
+import string;
+import fs;
+import testkit;
+
+function mkA(int a, int b) -> int[] {
+    int[] r;
+    push(r, a);
+    push(r, b);
+    return r;
+}
+
+coroutine sumArr(int[] a) -> int {
+    for (size_t k = 0; k < len(a); ++k) { yield a[k]; }
+}
+
+coroutine lenStr(string s) -> int {
+    yield int(len(s));
+}
+
+coroutine firstOfBuf(int[]<1> b) -> int {
+    yield int(len(b[0]));
+}
+
+// The body hands its parameter OUT: the env keeps the original (a copy is yielded).
+coroutine giveBack(int[] a) -> int[] {
+    yield a;
+}
+
+// A pointer parameter is a borrow: nothing is consumed.
+coroutine peek(int[]* a) -> int {
+    yield int(len(a));
+}
+
+function drain(coroutine<int>* c) -> int {
+    int s = 0;
+    int y;
+    while (try_get(resume(c).Value, &y)) { s += y; }
+    return s;
+}
+
+function main() -> int {
+    expect_checks(9);
+    int fails = 0;
+
+    // A temporary int[], resumed after a same-size allocation.
+    auto g1 = sumArr(mkA(6, 7));
+    int[] junk1 = mkA(99, 99);
+    fails += eq_i("temporary int[] moved in, resumed after an allocation", drain(&g1), 13);
+
+    // A named int[] is moved in with move() (using `v` after the call would not compile).
+    int[] v = mkA(2, 3);
+    auto g2 = sumArr(move(v));
+    fails += eq_i("named int[] moved in", drain(&g2), 5);
+
+    // A temporary string, resumed after a same-size allocation.
+    auto g3 = lenStr("a temporary string long enough for the heap");
+    string junk3 = "a different string, the same length xxxxxxx";
+    int y3;
+    try_get(resume(g3).Value, &y3);
+    fails += eq_i("temporary string moved in", y3, 43);
+
+    // A named string.
+    string s = "a named string long enough for the heap buffer";
+    auto g4 = lenStr(move(s));
+    int y4;
+    try_get(resume(g4).Value, &y4);
+    fails += eq_i("named string moved in", y4, 46);
+
+    // An owning buffer of one int[].
+    int[]<1> b;
+    b[0] = mkA(4, 5);
+    auto g5 = firstOfBuf(move(b));
+    int y5;
+    try_get(resume(g5).Value, &y5);
+    fails += eq_i("int[]<1> moved in", y5, 2);
+
+    // Never resumed: only the env drop can release the argument.
+    {
+        auto g6 = sumArr(mkA(1, 1));
+    }
+    fails += eq_i("a coroutine never resumed still ran its env drop", 1, 1);
+
+    // The body yields its parameter out: a copy, the env keeps (and drops) the original.
+    auto g7 = giveBack(mkA(8, 9));
+    int[] out;
+    try_get(resume(g7).Value, &out);
+    fails += eq_i("a yielded parameter arrives whole", int(len(out)), 2);
+
+    // Destroyed mid-way, after yielding the copy.
+    {
+        auto g8 = giveBack(mkA(1, 2));
+        int[] early;
+        try_get(resume(g8).Value, &early);
+    }
+
+    // A pointer argument is borrowed: the caller keeps it.
+    int[] kept = mkA(3, 4);
+    auto g9 = peek(&kept);
+    int y9;
+    try_get(resume(g9).Value, &y9);
+    fails += eq_i("a pointer argument is read", y9, 2);
+    fails += eq_i("and the caller still owns it", int(len(kept)), 2);
+    return fails;
+}

@@ -1,0 +1,83 @@
+// exercise -- the ONE Phorm exerciser body, specialized per element type.
+//
+// WHY AN EXERCISER AT ALL. Phorm compiles only the specializations something reaches, and a
+// C++ header instantiates nothing until used, so both sides must reach the SAME API surface
+// over the SAME element types or the numbers compare different amounts of work. Every entry
+// point is called below for that reason, not for coverage.
+//
+// WHY A SEPARATE MODULE. Three things specialize this: the hand-written single point
+// (array_tu.phorm), the fixed-cost baseline (baseline_tu.phorm, which imports it and
+// specializes nothing), and every generated rung of the element-type ladder
+// (bench/cpp_std_compile.phorm). Four copies of a 50-line body that must stay identical
+// across two languages is the divergence this corpus cannot survive: the moment the
+// generated rungs exercise a different API surface than the hand-written point, the ladder
+// and the single point stop measuring the same thing and nothing says so.
+//
+// Kept in lockstep with exercise.hpp: same operations, same order.
+import array;
+
+export function<T> exercise(T a_val, T b_val) -> size_t {
+    T[] a;
+    for 0..64 : i { push(a, a_val); }
+
+    // NO element-level `move(...)` here. Phorm rejects `move()` on a type without ownership
+    // semantics ("move() is not meaningful for type 'int'"), so a generic exerciser cannot
+    // move an arbitrary T -- where C++'s std::move(int) is legal and degrades to a copy.
+    // The rvalue `push` overload is still reached below via the Array moves, which ARE
+    // owning for every T. Divergence recorded in README.md.
+    T* slot = push_empty(&a);
+    *slot = b_val;
+
+    reserve(&a, 256);
+    // Append from a SEPARATE source. `append(&a, a.ptr, 8)` is self-referential: append
+    // calls _grow, which reallocs and invalidates the very pointer it is copying from.
+    T[] src;
+    for 0..8 : j { push(src, b_val); }
+    append(&a, src.ptr, 8);
+    resize(&a, 40);
+    insert(&a, 3, b_val);
+    erase_range(&a, 10, 4);
+    shrink_to_fit(&a);
+
+    T[] copy = a;                 // copy ctor
+    T[] taken = move(copy);       // move ctor
+    T[] assigned = taken;         // copy
+    T[] moved_into = move(taken); // move
+
+    T[] joined = concat(a, assigned);
+    insert_range(&joined, 0, a);
+
+    size_t acc = 0;
+    acc += len(a) + capacity(a);
+    if (empty(a)) { acc += 1; }
+    acc += len(joined) + len(moved_into);
+    if (find(a, b_val) == NPOS) { acc += 1; }
+    if (contains(a, a_val)) { acc += 1; }
+    if (a == assigned) { acc += 1; }
+    if (a != joined) { acc += 1; }
+
+    if (!empty(a)) {
+        acc += len(a) - 1;
+        T* f = front(a);
+        T* b = back(a);
+        T* s = begin(a);
+        T* e = end(a);
+        acc += size_t(e -@ s);
+        // `const T[]` would bind const to the BASE and spell `Array<const T>` -- a type you
+        // can name but not use. The read-only spellings are `const Array<T>` and
+        // `T[] const`.
+        const Array<T> ca = a;
+        const T* cf = at(ca, 0);
+        const T* cb = back(ca);
+    }
+
+    swap(&a, &assigned);
+    T popped = pop(&a);
+    // `erase` only after checking non-empty: the `pop` above can empty a short array, and
+    // erasing from an empty one is a bounds violation, not a measurement.
+    if (!empty(a)) {
+        T erased = erase(&a, 0);
+    }
+    clear(&a);
+    return acc;
+}

@@ -1,0 +1,186 @@
+// test_env -- the checkout and the compiler under test, for any program under scripts/ that
+// runs one: a language test compiling a fixture, a shell recipe, a probe tool.
+//
+// Not testkit: testkit's #on_entry / #on_exit hooks print a test's verdict, and an imported
+// module's hooks run in every program that imports it, so a tool importing it would print one.
+// Not an application's module either: a language test must not depend on one. And testkit
+// does not import THIS: an import is visible transitively, so fs and process (and pair,
+// result, datetime behind them) would be visible in every test, and a test defining its own
+// `Pair`, `Date` or `!` typesuffix would not compile. A test that uses these imports test_env.
+// Not a test itself, so the name matches neither suffix the runner collects.
+import string;
+import array;
+import os;        // args, getenv, parse_int
+import fs;        // parent, join, mkdir, remove_all, is_absolute, cwd
+import process;   // run, RunOpts, current_process_id
+
+// `scripts/`, located from the running test file rather than the working directory.
+export function scripts_dir() -> string {
+    string[] a = args();
+    if (len(a) == 0) { return "scripts"; }
+    return parent(parent(a[0]));
+}
+
+// The repo root, one further up; `.` when argv[0] was relative, which IS where the run
+// started.
+export function repo_root() -> string {
+    string up = parent(scripts_dir());
+    return up.len() > 0 ? up : string(".");
+}
+
+// A path of this run's own under the checkout's trace/: `trace/selftest_scratch/<pid>/<name>`.
+// trace/ because every run's output goes there and no two worktrees share one; a directory per
+// process because two runs in one checkout (a test's configs, a gate beside a hand run) must not
+// share one either, and `name` keeps its extension (a `.cmd` must stay one). With fixed names
+// in the user's temp directory, which every process of that user shares, a run clearing its
+// directory would delete another's files mid-test.
+// Absolute and '/'-separated, as temp_dir() is: a test hands it to a child, to a resolution
+// under test (process_selftest's .cmd), or into JSON (tool_registry_uitest), where a '\' would
+// be an escape. Nothing is created but the per-process directory.
+// GATE_SCRATCH_DIR, when the runner sets it, replaces trace/selftest_scratch: the Linux gate
+// on WSL2 points it at native ext4, since on the /mnt/c 9P mount inotify sees no writes and a
+// directory watch waits out every deadline (fs_watch_parked passes from ext4, fails from /mnt/c).
+export function scratch_file(string name) -> string {
+    char* given = getenv("GATE_SCRATCH_DIR");
+    string dir;
+    if (given !=@ null && len(given) > 0) {
+        dir = given;
+    } else {
+        string root = repo_root();
+        if (!is_absolute(root)) { root = root == "." ? cwd() : join(cwd(), root); }
+        dir = join([root, "trace", "selftest_scratch"]);
+    }
+    for 0..int(len(dir)) : i { if (data(dir)[i] == '\\') { data(dir)[i] = '/'; } }
+    must(mkdir(dir));
+    dir = join(dir, `{current_process_id()}`);
+    must(mkdir(dir));
+    return join(dir, name);
+}
+
+// scratch_file's path as an empty directory (removed first, if a run with the same id left
+// it). The caller removes it when done.
+export function scratch_dir(string name) -> string {
+    string dir = scratch_file(name);
+    must(remove_all(dir));
+    must(mkdir(dir));
+    return dir;
+}
+
+// A WORKSPACE for the shell, empty: `<temp>/phorm_<name>_<pid>`. NOT under trace/, because the
+// shell asks git about its workspace (`rev-parse --show-toplevel`, `status`), and inside the
+// checkout the answer is the whole repository -- another project, other marks, a status that
+// takes seconds -- where a test means a fresh directory of its own. The process id keeps two
+// runs apart, as scratch_dir's does. The caller removes it when done.
+export function workspace_dir(string name) -> string {
+    string dir = workspace_path(name);
+    must(remove_all(dir));
+    must(mkdir(dir));
+    return dir;
+}
+
+// workspace_dir's path, for a caller that makes the directory itself; nothing is created.
+export function workspace_path(string name) -> string {
+    return join(temp_dir(), `phorm_{name}_{current_process_id()}`);
+}
+
+// THE BINARY UNDER TEST, published by the runner. Guessing `x64/Release/phorm.exe`
+// would spawn a DIFFERENT binary from the one running the test -- and the ASan sweep,
+// which exists to find exactly what a second binary would hide, is where that matters.
+// Empty when unset; a caller fails rather than skips.
+export function phorm_bin() -> string {
+    char* v = getenv("GATE_PHORM_BIN");
+    if (v ==@ null) { return ""; }
+    return v;
+}
+
+// The module path a child compile gets: this run's own PHORM_MODULES_PATH, which the runner
+// publishes. Not rebuilt from the checkout's layout, because a test in another checkout (an
+// application's, importing this one's modules) needs both repositories' directories on it.
+// Empty when unset; a caller fails rather than guesses.
+export function child_modules_path() -> string {
+    char* v = getenv("PHORM_MODULES_PATH");
+    if (v ==@ null) { return ""; }
+    return v;
+}
+
+export struct PhormRun {
+    bool ran;           // false when GATE_PHORM_BIN is unset or the process could not start
+    string error;       // why it did not run, when it did not (a timeout included)
+    int exitCode;
+    string out;
+    string err;
+};
+
+// The binary under test run once on `args` (flags, script, the script's own arguments), with
+// the module path set and the runner's engine passed on (PHORM_JIT), so a test's JIT legs check
+// the JIT. A bound, so a wedged child fails its test rather than hangs the sweep. A child that
+// did not run is printed with the reason here, since most callers check only `ran`. With
+// TEST_CHILD_TIMES set, each child's wall time is printed with its arguments: where a test that
+// spawns compiles spends its time.
+export function run_phorm(string[] args) -> PhormRun { return run_phorm_before(args, ""); }
+
+// run_phorm with the directories `first` (';'-separated, "" for none) ahead of the runner's module
+// path: a test of how a compile resolves module names.
+export function run_phorm_before(string[] args, const string first) -> PhormRun {
+    u64 started = timer_start();
+    PhormRun result = run_phorm_untimed(args, first);
+    if (getenv("TEST_CHILD_TIMES") !=@ null) {
+        string said;
+        for args : a { said += ` {a}`; }
+        print(`run_phorm: {int(timer_elapsed_us(started) / 1000.0)} ms:{said}`);
+    }
+    return result;
+}
+
+function run_phorm_untimed(string[] args, const string first) -> PhormRun {
+    PhormRun result;
+    string bin = phorm_bin();
+    if (bin.len() == 0) {
+        result.error = "GATE_PHORM_BIN is not set; the runner publishes it";
+        print(`run_phorm: {result.error}`);
+        return result;
+    }
+    string modules = child_modules_path();
+    if (modules.len() == 0) {
+        result.error = "PHORM_MODULES_PATH is not set; the runner publishes it";
+        print(`run_phorm: {result.error}`);
+        return result;
+    }
+    if (len(first) > 0) { modules = first + ";" + modules; }
+    // The bound is the deadline the runner gave this test (its watchdog), not a fixed one: a
+    // cold child compiling std under ASan took 51 s alone and over 60 s beside the sweep's other
+    // workers, so a fixed 60 s failed correct runs.
+    char* deadline = getenv("PHORM_WATCHDOG_MS");
+    int timeout_ms = 0;
+    if (deadline ==@ null || !parse_int(deadline, &timeout_ms) || timeout_ms <= 0) {
+        result.error = "PHORM_WATCHDOG_MS is not a positive count of milliseconds; the runner publishes it";
+        print(`run_phorm: {result.error}`);
+        return result;
+    }
+    string[] argv;
+    argv.push(bin);
+    for args : a { argv.push(a); }
+    RunOpts opts = RunOpts();
+    opts.timeout_ms = timeout_ms;
+    opts.env_keys.push("PHORM_MODULES_PATH");
+    opts.env_vals.push(modules);
+    char* jit = getenv("PHORM_JIT");
+    if (jit !=@ null) {
+        opts.env_keys.push("PHORM_JIT");
+        opts.env_vals.push(string(jit));
+    }
+    ProcResult<ProcessResult> r = process.run(&argv, opts);
+    if (r.tag != ProcResult<ProcessResult>::ok) {
+        result.error = r.error;
+        string said;
+        for args : a { said += ` {a}`; }
+        print(`run_phorm: did not run [{said} ]: {result.error}`);
+        return result;
+    }
+    ProcessResult pr = move(r.ok);
+    result.ran = true;
+    result.exitCode = pr.exit_code;
+    result.out = len(pr.stdout) > size_t(0) ? string(begin(pr.stdout), len(pr.stdout)) : string("");
+    result.err = len(pr.stderr) > size_t(0) ? string(begin(pr.stderr), len(pr.stderr)) : string("");
+    return result;
+}

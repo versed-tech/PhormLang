@@ -1,0 +1,26 @@
+import array;
+
+function main() -> int {
+    int[] doubled = {
+        int[] __comp_result_0;
+
+        int[] __source = {
+            int[] arr;
+            reserve(arr, 4);
+            push(arr, 1);
+            push(arr, 2);
+            push(arr, 3);
+            arr
+        };
+
+        int* elem = begin(__source);
+        int* end_ptr = end(__source);
+        while (elem !=@ end_ptr) {
+            push(__comp_result_0, *elem * 2);
+            elem +=@ 4;
+        }
+
+        __comp_result_0
+    };
+    return doubled[0] + doubled[1] + doubled[2];
+}

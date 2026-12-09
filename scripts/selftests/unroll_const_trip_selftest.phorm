@@ -1,0 +1,70 @@
+// Self-test: partial unrolling of a CONSTANT-trip loop too large to unroll fully. The unroll
+// count must divide the trip (LLVM's shouldPartialUnroll), so no guard and no remainder loop
+// exist -- and the loop-carried values must leave through the last copy.
+import testkit;
+
+// A body big enough that full unrolling of 240 / 256 / 257 trips is refused.
+// A literal bound in the compare is what makes the trip a CONSTANT for the unroller (a range
+// loop's bound is a register and takes the runtime path, guard and remainder included).
+#noinline function mix_sum(int seed, int n_unused) -> int {
+    int acc = seed;
+    int x = 1;
+    int i = 0;
+    while (i < 240) {
+        acc = acc * 31 + i;
+        x = x ^ (acc >> 3);
+        acc = acc + (x & 7);
+        i = i + 1;
+    }
+    return acc + x;
+}
+
+function mix_sum_rolled(int seed) -> int {
+    int acc = seed;
+    int x = 1;
+    int i = 0;
+    while (i < 240) {
+        acc = acc * 31 + i;
+        x = x ^ (acc >> 3);
+        acc = acc + (x & 7);
+        i = i + 1;
+        if (acc == 2147483647) { break; }   // an exit that keeps this one rolled
+    }
+    return acc + x;
+}
+
+#noinline function fill_read(int v, int pick) -> int {
+    int<256> t = noinit;
+    int j = 0;
+    while (j < 256) { t[j] = v + j; ++j; }
+    return t[pick];
+}
+
+// 257 is prime: no count divides it, so the loop stays rolled and must still be right.
+#noinline function prime_trip(int seed) -> int {
+    int acc = seed;
+    int i = 0;
+    while (i < 257) { acc = acc * 7 + i; acc = acc ^ (acc >> 5); i = i + 1; }
+    return acc;
+}
+
+function prime_trip_rolled(int seed) -> int {
+    int acc = seed;
+    int i = 0;
+    while (i < 257) {
+        acc = acc * 7 + i;
+        acc = acc ^ (acc >> 5);
+        i = i + 1;
+        if (acc == 2147483647) { break; }
+    }
+    return acc;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("reduction over a 240-trip loop", mix_sum(3, 0), mix_sum_rolled(3));
+    fails += eq_i("256-trip table fill, first entry", fill_read(5, 0), 5);
+    fails += eq_i("256-trip table fill, last entry", fill_read(5, 255), 260);
+    fails += eq_i("257-trip loop (no divisor)", prime_trip(9), prime_trip_rolled(9));
+    return fails;
+}

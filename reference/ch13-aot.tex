@@ -1,0 +1,193 @@
+\chapter{Ahead-of-Time Compilation}
+\label{ch:aot}
+
+A Phorm program normally runs inside the compiler: \texttt{phorm prog.phorm} compiles it and
+runs it in the interpreter, with optional JIT compilation of its functions to native code.
+Ahead-of-time (AOT) compilation instead produces a native artifact that runs without the
+compiler: an executable, a shared library for C callers, or a static library for other Phorm
+programs. The code in it is the same code a JIT run produces, from the same pipeline; what
+differs is where it lands (an object file, linked by the platform's linker) and what runtime
+it carries.
+
+\section{Executables}
+
+\begin{lstlisting}[language={}]
+# Windows: a console program, then one that opens no console
+phorm --aot prog.phorm -o prog.exe
+phorm --aot prog.phorm -o prog.exe --subsystem windows
+# Linux
+phorm --aot prog.phorm -o prog
+\end{lstlisting}
+
+The executable holds every function \texttt{main} reaches, imported modules' included, with
+their read-only data and global variables. The program starts exactly as a run inside the
+compiler does: each imported module's initialization and \texttt{\#on\_entry} hooks in
+dependency order, then \texttt{main}; after \texttt{main} returns, the program's actors and
+threads are waited for, then the \texttt{\#on\_exit} hooks and global teardown run. Both
+\texttt{main} signatures, \texttt{main()} and \texttt{main(int argc, char** argv)}, are accepted;
+\texttt{argc} and \texttt{argv} are the process's own.
+
+\subsection{What an executable links}
+
+An executable links the Phorm runtime and the C runtime statically, and nothing else of the
+compiler. Only what the program's code reaches is linked: a program that never spawns an actor
+or makes a coroutine carries no scheduler and no fiber code, and one that never calls an
+\texttt{extern} carries no library loader. It imports only system libraries (on Windows,
+\texttt{KERNEL32} and what the runtime parts it uses need; on Linux, the C library: the C++
+runtime is linked statically unless the image is built with
+\texttt{-{}-flag aot-static-cxx-runtime=0}).
+
+\texttt{extern} functions are bound when the program starts, by loading the library their
+\texttt{\#from} clause names (\texttt{LoadLibrary} / \texttt{dlopen}). A symbol that does not
+resolve is not an error at startup: calling it ends the program with a report.
+
+A program that calls the compiler at run time (the \texttt{compile} natives, comptime
+reflection) cannot be compiled ahead of time; the compiler refuses it by name.
+
+\subsection{The linker}
+
+The compiler writes an object file beside the output (\texttt{prog.obj} or \texttt{prog.o}) and
+runs the platform's linker on it: on Windows MSVC's \texttt{link.exe} (found on \texttt{PATH},
+else through the Visual Studio installation), on Linux the C compiler driver \texttt{cc}.
+\texttt{-{}-flag linker=<path>} chooses another, and \texttt{-{}-flag linker-args="..."} appends
+arguments to the link line. A failed link reports the linker's own output.
+
+\subsection{Flags in an executable}
+
+A compiled program's command line is its own: the runtime reads no \texttt{-{}-flag} arguments
+from it. Runtime flags (the \texttt{PHORM\_*} settings, such as the actor worker count
+\texttt{PHORM\_WORKERS}) come from the environment only: \texttt{PHORM\_FLAGS}, then each \texttt{PHORM\_<NAME>}, then the
+file \texttt{PHORM\_CONFIG} names. A compiler flag named there is the compiler's and is skipped
+silently; a name neither the runtime nor the compiler defines is reported, so a typo stays
+visible.
+
+\subsection{Faults, panics and allocation tracking}
+
+A hardware fault (an access violation, a division by zero) prints a \texttt{[CRASH]} report
+with the registers and the stack, then the process dies with the fault's status. A
+\texttt{panic} that escapes \texttt{main} still runs the \texttt{\#on\_exit} hooks and global
+teardown before the process reports it and exits with status~1. A fault or panic on an actor
+ends that actor, as it does in a run inside the compiler.
+
+The allocation tracker (leak reports, double-free and free-of-never-allocated detection,
+\texttt{fill-freed}) is not linked into a compiled program unless it is built with
+\texttt{-{}-flag aot-track-allocs=1}. A debugging build then catches what the compiler's runs
+catch; a shipped build allocates untracked.
+
+\section{Shared libraries for C callers}
+
+\begin{lstlisting}[language={}]
+# Windows: writes geom.dll, its import library geom.lib, and geom.h
+phorm --aot-shared geom.phorm -o geom.dll
+# Linux: writes libgeom.so and geom.h
+phorm --aot-shared geom.phorm -o libgeom.so
+\end{lstlisting}
+
+A module compiles to a shared library whose entry points are the functions it
+\texttt{export}s, each under its own name, callable from C (or any language with a C foreign
+function interface). Phorm programs do not call each other through shared libraries: that is
+what static libraries are for.
+
+\subsection{What crosses}
+
+Every exported function must take and return C types:
+
+\begin{itemize}
+    \item integers (\texttt{int}, \texttt{i8} \ldots\ \texttt{u64}, \texttt{size\_t}),
+          \texttt{float}, \texttt{double}, \texttt{bool}, \texttt{char};
+    \item any pointer, \texttt{char*} included;
+    \item a struct without a destructor whose fields are themselves C types (a fixed-size array
+          may be a field), passed and returned by value as C passes it;
+    \item an enum without payloads, as its tag;
+    \item a \texttt{function\_ptr}, as a C function pointer, in either direction.
+\end{itemize}
+
+Anything else is refused, with every offending export named in one error: closures, handles,
+\texttt{string} and the containers, generics, operators, overloaded names, an exported actor.
+
+\subsection{The C header}
+
+Beside the library the compiler writes \texttt{<module>.h}: the structs, enums (with a constant
+per variant) and function-pointer types the exports use, and every prototype. Each struct comes
+with static assertions of its size and field offsets, so a C compiler that would lay it out
+differently fails to compile the header instead of corrupting data.
+
+\begin{lstlisting}
+// geom.phorm
+export struct Point { double x; double y; };
+export function midpoint(Point a, Point b) -> Point {
+    Point m;
+    m.x = (a.x + b.x) / 2.0;
+    m.y = (a.y + b.y) / 2.0;
+    return m;
+}
+\end{lstlisting}
+
+\begin{lstlisting}[language=C]
+// caller.c
+#include "geom.h"
+int main(void) {
+    Point a = {0.0, 0.0}, b = {2.0, 4.0};
+    /* The first call of an export initializes the library. */
+    Point m = midpoint(a, b);
+    return m.y == 2.0 ? 0 : 1;
+}
+\end{lstlisting}
+
+\subsection{Initialization and shutdown}
+
+Nothing of Phorm runs while the library is being loaded. The library initializes on the first
+call of any export, or earlier through \texttt{<module>\_init()}, which returns 0 on success (1
+with the reason on standard error) and may be called any number of times. Initialization binds
+the module's externs and runs the module initialization and \texttt{\#on\_entry} hooks of the
+module and its imports.
+
+\texttt{<module>\_shutdown()} waits for the library's actors, joins its threads, and runs the
+\texttt{\#on\_exit} hooks and teardown. It is final: an export called afterwards ends the process
+with a report. A host that unloads the library should call it first.
+
+\subsection{Threads, panics and faults}
+
+Any C thread may call an export. A thread the library has not seen gets its own
+\texttt{threadlocal} variables on its first call, and their destructors run when the thread
+ends.
+
+A \texttt{panic} cannot unwind into C code: outside an actor it reports and ends the process. On
+an actor it ends that actor, as anywhere. The library installs no fault handler in the host
+process until it first runs an actor or a coroutine.
+
+\subsection{A library of its own code alone}
+
+A module whose code calls nothing outside itself (no runtime function, no extern, no hooks,
+threadlocals or function pointers) compiles to a library with no Phorm runtime at all: each
+export is the function itself, \texttt{<module>\_init} and \texttt{<module>\_shutdown} do
+nothing, and when nothing else is left undefined, no C runtime either. A module of arithmetic
+functions is a library of a few kilobytes that imports nothing.
+
+\section{Static libraries}
+
+\begin{lstlisting}[language={}]
+phorm --aot-static geom.phorm -o geom.lib    # Windows
+phorm --aot-static geom.phorm -o libgeom.a   # Linux
+\end{lstlisting}
+
+A static library archives a module's compiled code so that a program built with \texttt{-{}-aot}
+that imports it links the archive instead of compiling the module again. It is the
+Phorm-to-Phorm form: unlike a shared library it carries no runtime, and its exports are not
+restricted to C types. \texttt{-{}-preempt} also archives versions of its functions that charge
+an actor's time slice, so an actor calling into the library can be preempted inside it.
+
+\section{Comparison}
+
+\begin{center}
+\begin{tabular}{llll}
+\toprule
+ & \textbf{executable} & \textbf{shared library} & \textbf{static library} \\
+\midrule
+Command & \texttt{-{}-aot} & \texttt{-{}-aot-shared} & \texttt{-{}-aot-static} \\
+Entry & \texttt{main} & each export, C ABI & linked into an \texttt{-{}-aot} program \\
+Runtime & what it reaches & what it reaches & none (the program's) \\
+Callers & the OS & C & Phorm \\
+\bottomrule
+\end{tabular}
+\end{center}

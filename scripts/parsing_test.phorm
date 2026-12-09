@@ -1,0 +1,355 @@
+import parsing;
+
+function assert_eq(int actual, int expected, char* label) -> void {
+    if (actual != expected) {
+        print(`FAIL {label}: expected {expected}, got {actual}`);
+    }
+}
+
+function assert_str(string actual, char* expected, char* label) -> void {
+    if (actual != expected) {
+        print(`FAIL {label}: expected "{expected}", got "{actual}"`);
+    }
+}
+
+function assert_true(bool val, char* label) -> void {
+    if (!val) { print(`FAIL {label}: expected true`); }
+}
+
+function assert_false(bool val, char* label) -> void {
+    if (val) { print(`FAIL {label}: expected false`); }
+}
+
+// --- Character classification ---
+
+function test_classification() -> void {
+    print("--- Character classification ---");
+
+    // Whitespace
+    assert_true(is_ws(' '), "is_ws space");
+    assert_true(is_ws('\t'), "is_ws tab");
+    assert_true(is_ws('\n'), "is_ws newline");
+    assert_true(is_ws('\r'), "is_ws cr");
+    assert_false(is_ws('a'), "is_ws a");
+    assert_false(is_ws('0'), "is_ws 0");
+
+    // Digits
+    assert_true(is_digit('0'), "is_digit 0");
+    assert_true(is_digit('9'), "is_digit 9");
+    assert_false(is_digit('a'), "is_digit a");
+    assert_false(is_digit(' '), "is_digit space");
+
+    // Hex
+    assert_true(is_hex('0'), "is_hex 0");
+    assert_true(is_hex('9'), "is_hex 9");
+    assert_true(is_hex('a'), "is_hex a");
+    assert_true(is_hex('f'), "is_hex f");
+    assert_true(is_hex('A'), "is_hex A");
+    assert_true(is_hex('F'), "is_hex F");
+    assert_false(is_hex('g'), "is_hex g");
+    assert_false(is_hex('G'), "is_hex G");
+
+    // Alpha
+    assert_true(is_alpha('a'), "is_alpha a");
+    assert_true(is_alpha('z'), "is_alpha z");
+    assert_true(is_alpha('A'), "is_alpha A");
+    assert_true(is_alpha('Z'), "is_alpha Z");
+    assert_false(is_alpha('0'), "is_alpha 0");
+    assert_false(is_alpha(' '), "is_alpha space");
+
+    // Alnum
+    assert_true(is_alnum('a'), "is_alnum a");
+    assert_true(is_alnum('0'), "is_alnum 0");
+    assert_false(is_alnum(' '), "is_alnum space");
+
+    // Structural
+    assert_true(is_structural('{'), "is_structural {");
+    assert_true(is_structural('}'), "is_structural }");
+    assert_true(is_structural('['), "is_structural [");
+    assert_true(is_structural(']'), "is_structural ]");
+    assert_true(is_structural(':'), "is_structural :");
+    assert_true(is_structural(','), "is_structural ,");
+    assert_false(is_structural('a'), "is_structural a");
+
+    // hex_val
+    assert_eq(hex_val('0'), 0, "hex_val 0");
+    assert_eq(hex_val('9'), 9, "hex_val 9");
+    assert_eq(hex_val('a'), 10, "hex_val a");
+    assert_eq(hex_val('f'), 15, "hex_val f");
+    assert_eq(hex_val('A'), 10, "hex_val A");
+    assert_eq(hex_val('F'), 15, "hex_val F");
+    assert_eq(hex_val('g'), -1, "hex_val g");
+
+    print("  classification: ok");
+}
+
+// --- ParseState basics ---
+
+function test_parse_state() -> void {
+    print("--- ParseState basics ---");
+
+    // Constructor from string
+    string s = "hello";
+    ParseState ps = s;
+    assert_eq(int(ps.pos), 0, "init pos");
+    assert_eq(ps.line, 1, "init line");
+    assert_eq(ps.col, 1, "init col");
+    assert_false(at_end(&ps), "not at end");
+
+    // Constructor from char*
+    ParseState ps2 = "world";
+    assert_eq(int(ps2.pos), 0, "char* init pos");
+
+    // Constructor from string_view
+    string_view sv = view(s);
+    ParseState ps3 = sv;
+    assert_eq(int(ps3.pos), 0, "sv init pos");
+
+    print("  parse_state: ok");
+}
+
+// --- peek / advance / at_end ---
+
+function test_peek_advance() -> void {
+    print("--- peek / advance / at_end ---");
+
+    ParseState ps = "abc";
+
+    assert_eq(peek(&ps), 'a', "peek a");
+    assert_eq(peek_at(&ps, 1), 'b', "peek_at 1");
+    assert_eq(peek_at(&ps, 2), 'c', "peek_at 2");
+    assert_eq(peek_at(&ps, 3), 0, "peek_at past end");
+
+    char c = advance(&ps);
+    assert_eq(c, 'a', "advance returns a");
+    assert_eq(ps.col, 2, "col after advance");
+
+    advance(&ps);
+    advance(&ps);
+    assert_true(at_end(&ps), "at end after 3 advances");
+    assert_eq(peek(&ps), 0, "peek at end");
+    assert_eq(advance(&ps), 0, "advance at end");
+
+    print("  peek/advance: ok");
+}
+
+// --- Line/column tracking ---
+
+function test_line_col() -> void {
+    print("--- Line/column tracking ---");
+
+    ParseState ps = "ab\ncd\ne";
+    advance(&ps); // a -> col=2
+    advance(&ps); // b -> col=3
+    assert_eq(ps.line, 1, "line before newline");
+    assert_eq(ps.col, 3, "col before newline");
+
+    advance(&ps); // \n -> line=2, col=1
+    assert_eq(ps.line, 2, "line after newline");
+    assert_eq(ps.col, 1, "col after newline");
+
+    advance(&ps); // c -> col=2
+    advance(&ps); // d -> col=3
+    advance(&ps); // \n -> line=3, col=1
+    assert_eq(ps.line, 3, "line after second newline");
+
+    advance(&ps); // e -> col=2
+    assert_eq(ps.col, 2, "col after e");
+
+    print("  line/col: ok");
+}
+
+// --- skip_ws ---
+
+function test_skip_ws() -> void {
+    print("--- skip_ws ---");
+
+    ParseState ps = "  \t\nhello";
+    skip_ws(&ps);
+    assert_eq(int(ps.pos), 4, "skip_ws pos");
+    assert_eq(peek(&ps), 'h', "skip_ws peek");
+    assert_eq(ps.line, 2, "skip_ws line");
+
+    // skip_ws at non-whitespace is no-op
+    skip_ws(&ps);
+    assert_eq(int(ps.pos), 4, "skip_ws no-op");
+
+    // skip_ws at end is no-op
+    ParseState ps2 = "   ";
+    skip_ws(&ps2);
+    assert_true(at_end(&ps2), "skip_ws to end");
+
+    print("  skip_ws: ok");
+}
+
+// --- scan_while ---
+
+function test_scan_while() -> void {
+    print("--- scan_while ---");
+
+    ParseState ps = "hello world 123";
+    string_view word = scan_while(&ps, is_alpha);
+    assert_str(to_string(word), "hello", "scan_while alpha");
+    assert_eq(int(ps.pos), 5, "scan_while pos");
+
+    skip_ws(&ps);
+    string_view word2 = scan_while(&ps, is_alpha);
+    assert_str(to_string(word2), "world", "scan_while alpha 2");
+
+    skip_ws(&ps);
+    string_view digits = scan_while(&ps, is_digit);
+    assert_str(to_string(digits), "123", "scan_while digit");
+
+    // scan_while with no match returns empty view
+    ParseState ps2 = "123abc";
+    string_view empty_sv = scan_while(&ps2, is_alpha);
+    assert_eq(int(len(empty_sv)), 0, "scan_while no match");
+
+    print("  scan_while: ok");
+}
+
+// --- scan_until ---
+
+function test_scan_until() -> void {
+    print("--- scan_until ---");
+
+    ParseState ps = "hello:world";
+    string_view before = scan_until(&ps, ':');
+    assert_str(to_string(before), "hello", "scan_until colon");
+    assert_eq(peek(&ps), ':', "scan_until stops at delim");
+
+    advance(&ps); // skip ':'
+    string_view after = scan_until(&ps, ':');
+    assert_str(to_string(after), "world", "scan_until to end");
+
+    print("  scan_until: ok");
+}
+
+// --- scan_exact ---
+
+function test_scan_exact() -> void {
+    print("--- scan_exact ---");
+
+    ParseState ps = "true false null";
+    assert_true(scan_exact(&ps, "true"), "scan_exact true");
+    assert_eq(int(ps.pos), 4, "scan_exact pos after true");
+
+    assert_false(scan_exact(&ps, "false"), "scan_exact false without ws");
+
+    skip_ws(&ps);
+    assert_true(scan_exact(&ps, "false"), "scan_exact false");
+
+    skip_ws(&ps);
+    assert_true(scan_exact(&ps, "null"), "scan_exact null");
+    assert_true(at_end(&ps), "scan_exact at end");
+
+    // scan_exact past end fails
+    assert_false(scan_exact(&ps, "x"), "scan_exact past end");
+
+    // scan_exact partial match doesn't advance
+    ParseState ps2 = "truthy";
+    size_t before_pos = ps2.pos;
+    assert_false(scan_exact(&ps2, "true!"), "scan_exact partial");
+    assert_eq(int(ps2.pos), int(before_pos), "scan_exact no advance on fail");
+
+    print("  scan_exact: ok");
+}
+
+// --- scan_int ---
+
+function test_scan_int() -> Result<string, bool> {
+    print("--- scan_int ---");
+
+    ParseState ps = "42 -7 0 abc";
+    int val = scan_int(&ps)!;
+    assert_eq(val, 42, "scan_int 42");
+
+    skip_ws(&ps);
+    int val2 = scan_int(&ps)!;
+    assert_eq(val2, -7, "scan_int -7");
+
+    skip_ws(&ps);
+    int val3 = scan_int(&ps)!;
+    assert_eq(val3, 0, "scan_int 0");
+
+    // scan_int on non-digit returns error
+    skip_ws(&ps);
+    Result<string, int> r = scan_int(&ps);
+    assert_true(r.tag == Result<string, int>::error, "scan_int error");
+
+    print("  scan_int: ok");
+    return Result<string, bool>::ok(true);
+}
+
+// --- expect ---
+
+function test_expect() -> Result<string, bool> {
+    print("--- expect ---");
+
+    ParseState ps = ":=x";
+    expect(&ps, ':')!;
+    assert_eq(int(ps.pos), 1, "expect colon pos");
+
+    expect(&ps, '=')!;
+    assert_eq(int(ps.pos), 2, "expect equals pos");
+
+    // expect wrong char returns error
+    Result<string, bool> r = expect(&ps, '!');
+    assert_true(r.tag == Result<string, bool>::error, "expect wrong char");
+
+    print("  expect: ok");
+    return Result<string, bool>::ok(true);
+}
+
+// --- parse_error ---
+
+function test_parse_error() -> void {
+    print("--- parse_error ---");
+
+    ParseState ps = "ab\ncd";
+    advance(&ps); advance(&ps); advance(&ps); // past newline
+    string err = parse_error(&ps, "unexpected token");
+    // Should contain "line 2" and "column 1"
+    if (find(err, "line 2") == NPOS) { print(`FAIL parse_error line: {err}`); }
+    if (find(err, "column 1") == NPOS) { print(`FAIL parse_error col: {err}`); }
+
+    print("  parse_error: ok");
+}
+
+// --- Function pointer passing ---
+
+function test_func_ptr() -> void {
+    print("--- Function pointer passing ---");
+
+    // Imported function used as function_ptr variable
+    function_ptr(char) -> bool fp = is_alpha;
+    assert_true(fp('A'), "fp is_alpha A");
+    assert_false(fp('0'), "fp is_alpha 0");
+
+    // Passed directly to scan_while
+    ParseState ps = "abc123";
+    string_view alpha = scan_while(&ps, is_alpha);
+    assert_str(to_string(alpha), "abc", "fp scan_while alpha");
+
+    string_view digits = scan_while(&ps, is_digit);
+    assert_str(to_string(digits), "123", "fp scan_while digit");
+
+    print("  func_ptr: ok");
+}
+
+function main() -> int {
+    test_classification();
+    test_parse_state();
+    test_peek_advance();
+    test_line_col();
+    test_skip_ws();
+    test_scan_while();
+    test_scan_until();
+    test_scan_exact();
+    must(test_scan_int());
+    must(test_expect());
+    test_parse_error();
+    test_func_ptr();
+    print("All parsing tests passed");
+    return 0;
+}

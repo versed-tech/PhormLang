@@ -1,0 +1,2202 @@
+// codegen_compare -- side-by-side codegen comparison for a bench kernel.
+//
+// It shares the reference compilers' flags (`bench/native_cc.phorm`) with
+// `native.phorm` and `disasm.phorm`: a private copy of them drifts, and a number
+// printed under drifted flags is not evidence about the bench it was meant to
+// explain.
+//
+// The compiler is importable, so for OUR pipeline blocks, loops and pressure
+// come from the analyses that produced the code rather than from a re-parse of
+// its printout. The gcc side still needs its dump parsing; gcc is not importable.
+
+import string;
+import array;
+import optional;
+import result;
+import fs;
+import uset;
+import umap;
+import algorithm;  // sort / reverse / swap
+
+import os;         // parse_int -- the one shared string-to-int
+import process;
+import args;
+import native_cc;   // cc_flags -- the ONE definition, shared with the bench
+import analyze;     // split_sections / find_section -- the ONE reader of the
+                    // compiler's `; ===== <name> =====` dump format
+import pipeline;    // _win -- the shared path converter every bench tool uses
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+const string OUTDIR = "trace/codegen_compare";
+
+function repo_root() -> string { return "."; }
+
+function cpp_src(string kernel) -> string { return corpus_for(kernel).cpp; }
+function phorm_src(string kernel) -> string { return corpus_for(kernel).phorm; }
+
+// ---------------------------------------------------------------------------
+// The environment every Phorm compile this tool drives runs under
+// ---------------------------------------------------------------------------
+
+// PHORM_PARALLEL_THREADS=1 IS FORCED, and this is the one setting here that is
+// load-bearing rather than convenience.
+//
+// The per-function compile fan-out is unconditional, so with a live pool several
+// worker threads write [PASS] and [PRESSURE] lines into one stream and they
+// interleave MID-LINE. That does not merely lose detail -- it silently
+// FABRICATES pass activity: passes reported deleting and re-adding instructions
+// that, run serially, they never touch. A corrupt row that reads like a real
+// optimisation is worse than a missing one, because it gets believed.
+//
+// Codegen is unaffected, so this costs only wall time: threads=1 and the default
+// produce BYTE-IDENTICAL asm (verified on hmap). An explicit
+// `--phorm-env PHORM_PARALLEL_THREADS=N` still wins, since caller pairs are
+// applied after these -- which keeps the pool itself testable through this tool.
+function phorm_env_keys() -> string[] {
+    string[] k;
+    push(k, string("PHORM_MODULES_PATH"));
+    push(k, string("PHORM_FORCE_RECOMPILE"));
+    push(k, string("PHORM_PARALLEL_THREADS"));
+    return k;
+}
+
+// Takes the kernel because the module path is a property of the CORPUS, not of this
+// tool: the std twins compile against `bench/cpp_std` and the kernels against
+// `bench/kernels`, and a Phorm side compiled with the wrong one either fails to
+// resolve or silently picks up a different `array`.
+function phorm_env_vals(string kernel) -> string[] {
+    string[] v;
+    push(v, corpus_for(kernel).modpath);
+    push(v, string("1"));
+    push(v, string("1"));
+    return v;
+}
+
+// The include flags the C++ twin needs, RETURNED IN THE SAME SHAPE AS cc_flags so
+// every compile site appends both with the same one-line idiom. Three sites build a
+// C++ command here (asm, gcc's dump pass, clang's dump pass) and a site that
+// appended the flags but forgot the includes would fail only for the corpus whose
+// twins have headers -- i.e. it would look fine until someone used it.
+// Empty for the kernels corpus, whose twins include nothing of their own.
+function cc_includes(string kernel) -> string[] {
+    string[] f;
+    string inc = corpus_for(kernel).incdir;
+    if (!empty(inc)) { push(f, string("-I")); push(f, inc); }
+    return f;
+}
+
+// ---------------------------------------------------------------------------
+// Native (gcc / clang) invocation
+// ---------------------------------------------------------------------------
+
+struct NativeBuild {
+    string asm_path;    // "" when the build did not happen
+    string err;         // why, when it did not
+    string dump_err;    // why the dump set is missing, when the asm build worked
+}
+
+// Emit `kernel`'s C++ twin to assembly with `style`'s compiler.
+//
+// `passes` additionally requests the dump set. `-fdump-rtl-ira` goes on
+// UNCONDITIONALLY for gcc: it is one extra dump and it carries
+// `Pressure: GENERAL_REGS=`, the number that says whether gcc is solving the
+// same allocation problem Phorm is. Without it the default mode would either
+// omit that comparison or, worse, read a stale `.ira` from an earlier run and
+// report it as current. Under `passes` the TREE dumps join the RTL ones,
+// because RTL is too late for a whole class of question -- gcc folds branches,
+// propagates ranges and strength-reduces in GIMPLE, so "which pass killed this?"
+// is unanswerable from RTL alone.
+function build_native(string kernel, string style, bool passes,
+                      bool vectorize, const CcVariant variant) -> NativeBuild {
+    NativeBuild nb;
+    string src = cpp_src(kernel);
+    if (!file_exists(src)) {
+        nb.err = `no C++ counterpart ({src})`;
+        return nb;
+    }
+    string exe = (style == "gcc") ? string("g++") : string("clang++");
+    string d = `{OUTDIR}/{style}`;
+    if (!is_dir(d)) {
+        FsResult<bool> mr = mkdir(d);
+        if (mr.tag == FsResult<bool>::error) {
+            nb.err = `cannot create {d}: {mr.error}`;
+            return nb;
+        }
+    }
+    string s = `{d}/{kernel}.s`;
+
+    string[] argv;
+    push(argv, exe);
+    for cc_flags_variant(style, vectorize, variant) : f { push(argv, f); }
+    for cc_includes(kernel) : inc { push(argv, inc); }
+    push(argv, string("-S"));
+    push(argv, src);
+    push(argv, string("-o"));
+    push(argv, s);
+
+    RunOpts o = RunOpts();
+    ProcResult<ProcessResult> r = run(argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok) {
+        nb.err = `{exe} failed to start: {r.error}`;
+        return nb;
+    }
+    if (r.ok.exit_code != 0) {
+        nb.err = string(begin(r.ok.stderr), len(r.ok.stderr));
+        return nb;
+    }
+
+    if (style == "gcc") {
+        string[] dv;
+        push(dv, exe);
+        for cc_flags_variant(style, vectorize, variant) : f { push(dv, f); }
+        for cc_includes(kernel) : inc { push(dv, inc); }
+        push(dv, string("-c"));
+        push(dv, src);
+        if (passes) {
+            push(dv, string("-fdump-rtl-all"));
+            // -details, not plain -fdump-tree-all. The TREE dumps are read for
+            // the DECISIONS gcc narrates, and without -details it narrates none
+            // of them (no `Replacing exit test`, no `Folding predicate`). A
+            // reader would otherwise conclude gcc made no decisions rather than
+            // that the dump was not asked for them.
+            push(dv, string("-fdump-tree-all-details"));
+            // The IPA phase too, and it is not redundant with the above:
+            // -fdump-tree-all covers dumps 006..060 and then 105.., and the
+            // GAP is the whole-program phase, where INLINING happens. Without
+            // it the one decision most of these questions turn on is invisible,
+            // and a reader with only the tree dumps credits the first later pass
+            // that prints loop notes for an inline that happened ~40 passes
+            // earlier.
+            push(dv, string("-fdump-ipa-all-details"));
+        } else {
+            push(dv, string("-fdump-rtl-ira"));
+        }
+        // Steer the dumps with -dumpdir/-dumpbase rather than by running gcc
+        // FROM `d`. Changing the working directory breaks the SOURCE path,
+        // which is relative to the repo root: gcc exits with "No such file or
+        // directory", and because these dumps are best-effort it does so
+        // silently, so every reader below reports "gcc states no pressure" for
+        // a compiler that was never asked. -dumpbase pins the
+        // `<kernel>.cpp.NNNr.<pass>` stem those readers match on, rather than
+        // leaving it to be derived from -o.
+        push(dv, string("-dumpdir"));
+        push(dv, `{d}/`);
+        push(dv, string("-dumpbase"));
+        push(dv, `{kernel}.cpp`);
+        push(dv, string("-o"));
+        push(dv, `{d}/{kernel}.o`);
+        RunOpts o2 = RunOpts();
+        ProcResult<ProcessResult> dr = run(dv, o2);
+        // Non-fatal, but not invisible. Every table below degrades to
+        // "not stated" when the dumps are missing, and that reads as a fact
+        // about gcc unless the real reason is carried out to the caller.
+        if (dr.tag != ProcResult<ProcessResult>::ok) {
+            nb.dump_err = `dump compile failed to start: {dr.error}`;
+        } else if (dr.ok.exit_code != 0) {
+            nb.dump_err = string(begin(dr.ok.stderr), len(dr.ok.stderr));
+        }
+    }
+    nb.asm_path = s;
+    return nb;
+}
+
+// ---------------------------------------------------------------------------
+// Phorm invocation
+// ---------------------------------------------------------------------------
+
+// A flag's NAME is not its environment variable: `foo-bar` is read as
+// PHORM_FOO_BAR. --ab takes a flag name; pushed VERBATIM as an env key, the
+// child compile would never see it and BOTH columns would be built in the same
+// configuration -- the very self-comparison the explicit `=0` side exists to
+// prevent. Nothing downstream catches it: a key without the PHORM_ prefix is
+// not an unregistered flag, just an unrelated environment variable, so the
+// compile succeeds and the table prints two identical rows.
+function flag_env_name(string flag) -> string {
+    return `PHORM_{to_upper(replace_all(flag, "-", "_"))}`;
+}
+
+// The Phorm side's compile of `kernel`, shared by both dumps: the command (scalar unless
+// `vectorize`, as the C++ side's flags are) and its environment -- the kernel's module path,
+// `extra_env_keys`/`_vals` (the dump's own switches), the [PRESSURE] trace, then the caller's
+// --phorm-env pairs LAST so they win. Empty, or why there is no compile.
+//
+// Peak live count comes from the compiler's own liveness, not from parsing the dump. It rides
+// along on every run because the two are read together: the traffic numbers and the phase
+// table say WHERE traffic appeared and the pressure pair says whether the allocator or its
+// input is to blame for it.
+function phorm_dump_setup(string kernel, string[] dump_keys, string[] dump_vals, string[] extra_keys,
+                          string[] extra_vals, bool vectorize, string[]* argv, RunOpts* o) -> string {
+    string src = phorm_src(kernel);
+    if (!file_exists(src)) { return `no Phorm kernel ({src})`; }
+    argv = code_dump_argv(phorm_exe(), src, "asm", false, -1, vectorize);
+    o.env_keys = phorm_env_keys();
+    o.env_vals = phorm_env_vals(kernel);
+    for dump_keys : k { push(o.env_keys, k); }
+    for dump_vals : v { push(o.env_vals, v); }
+    push(o.env_keys, string("PHORM_PRESSURE_TRACE"));
+    push(o.env_vals, string("1"));
+    for extra_keys : k { push(o.env_keys, k); }
+    for extra_vals : v { push(o.env_vals, v); }
+    return "";
+}
+
+// Emit the Phorm asm dump for `kernel`. `extra_keys`/`extra_vals` are the
+// caller's --phorm-env pairs, applied AFTER the base set so they win.
+// `err_path` receives stderr, which carries the [PRESSURE] lines. It is a
+// SEPARATE file so the .asm artifact stays a listing: the pressure pair belongs
+// beside the traffic numbers (it is what says whether a spill difference is
+// allocator quality or a harder input), so it is collected on every run rather
+// than only under --passes.
+function build_phorm(string kernel, string[] extra_keys, string[] extra_vals,
+                     string out_path, string err_path, bool vectorize) -> string {
+    string[] argv;
+    RunOpts o = RunOpts();
+    string[] none;
+    string why = phorm_dump_setup(kernel, none, none, extra_keys, extra_vals, vectorize, &argv, &o);
+    if (!empty(why)) { return why; }
+
+    ProcResult<ProcessResult> r = run(argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok) { return `phorm failed to start: {r.error}`; }
+    string errtext = string(begin(r.ok.stderr), len(r.ok.stderr));
+    // The pressure trace is an aid, not the run's result: a failed write is said, and the run goes on.
+    FsResult<bool> traced = write_text(err_path, errtext);
+    if (traced.tag != FsResult<bool>::ok) { print(`note: the pressure trace was not written: {traced.error}`); }
+    string text = string(begin(r.ok.stdout), len(r.ok.stdout));
+    // stderr is APPENDED rather than discarded: a compile error there is the
+    // explanation for an empty dump, and dropping it turns a clear failure into
+    // a confusing empty table.
+    if (r.ok.exit_code != 0) {
+        text += string("\n; --- phorm stderr ---\n");
+        text += string(begin(r.ok.stderr), len(r.ok.stderr));
+    }
+    FsResult<bool> w = write_text(out_path, text);
+    if (w.tag == FsResult<bool>::error) { return `cannot write {out_path}: {w.error}`; }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Per-phase table: the Phorm IR after every pass
+// ---------------------------------------------------------------------------
+
+// One block of one snapshot.
+//
+// The loop fields come from the compiler's OWN LoopAnalysis -- dumpPassIr
+// prints `loop=bH depth=D [header]` -- not from re-deriving dominators and back
+// edges out of the edge sets. That is not an academic distinction: a
+// re-derivation reports the loops the EDGES imply, whereas every pass in the
+// pipeline acted on the loops recorded in the dump, and the two disagree exactly
+// when a transform has restructured a loop, which is the situation anyone
+// reading a per-phase table is investigating.
+struct PassBlk {
+    size_t id;
+    string label;
+    size_t depth;         // 0 = outside every loop
+    size_t loop_header;   // meaningful only when depth > 0
+    bool is_header;
+    string[] ins;         // rendered line, raw-operand comment INCLUDED
+}
+
+// One dump of one pass.
+//
+// A pass that runs more than once gets one snapshot PER RUN, suffixed `#2`,
+// `#3`. Keying by pass name instead appends the later runs' blocks onto the
+// earlier row (on loop_algebra alone nine passes repeat), so those rows report
+// double or triple the blocks and instructions they hold and every delta after
+// them is measuring the merge rather than the pass.
+struct PassSnap {
+    string name;
+    PassBlk[] blocks;
+}
+
+struct Traffic {
+    size_t blocks; size_t loops; size_t instrs; size_t phi; size_t copy;
+    size_t vreg;   size_t preg;  size_t spillops; size_t stack;
+    size_t hot_instrs; size_t hot_stack; size_t hot_copy; size_t hot_vreg;
+}
+
+// The rendered instruction with dumpPassIr's trailing raw-operand comment
+// removed.
+//
+// Every classifier below tests the MNEMONIC and its operands, and the suffix
+// defeats them if left on. `mov rax, 0  ; rd=v0 rs1=no_reg rs2=no_reg` is a
+// constant materialise, but an "is the source an immediate" test reads the
+// source as `0  ; rd=v0 ...`, which is not a number -- and counts every
+// materialise in the program as a register copy. Strip once, here, rather
+// than re-deriving the cut in each test.
+function _body(string ins) -> string {
+    size_t c = find(ins, string("  ; "));
+    return (c == NPOS) ? ins : trim(substr(ins, 0, c));
+}
+
+// Identifier-ish words, in order. Mirrors _abstract_regs' tokenizer in
+// disasm.phorm; kept separate because that one rewrites the string and this one
+// only reads it.
+function _tokens(string s) -> string[] {
+    string[] out;
+    string word;
+    for 0..len(s) : i {
+        char c = charAt(s, i);
+        bool idc = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_';
+        if (idc) { push_back(&word, c); continue; }
+        if (!empty(word)) { push(out, word); word = ""; }
+    }
+    if (!empty(word)) { push(out, word); }
+    return out;
+}
+
+function _is_vreg(string w) -> bool {
+    if (len(w) < 2 || charAt(w, 0) != 'v') { return false; }
+    for 1..len(w) : i {
+        char c = charAt(w, i);
+        if (c < '0' || c > '9') { return false; }
+    }
+    return true;
+}
+
+// The 64-bit identity of a register name of any width, or "" if not a register.
+//
+// preg counts DISTINCT PHYSICAL REGISTERS, so widths have to collapse -- `eax`
+// and `al` are `rax`, and counting them apart would report a working set larger
+// than the machine has. disasm.phorm's _reg_kind is deliberately NOT reused: it
+// answers a different question (which CLASS, for abstracting a diff) and maps
+// all sixteen GPRs onto one token, which would make this column read 1.
+function _canon_reg(string w) -> string {
+    if (starts_with(w, string("xmm")) || starts_with(w, string("ymm"))
+        || starts_with(w, string("zmm"))) {
+        return `x{substr(w, 3, len(w) - 3)}`;
+    }
+    // r8 .. r15, with an optional d/w/b width suffix.
+    if (len(w) >= 2 && charAt(w, 0) == 'r' && charAt(w, 1) >= '0' && charAt(w, 1) <= '9') {
+        size_t i = 1;
+        while (i < len(w) && charAt(w, i) >= '0' && charAt(w, i) <= '9') { ++i; }
+        if (i == len(w)) { return w; }
+        if (i + 1 == len(w)) {
+            char sfx = charAt(w, i);
+            if (sfx == 'd' || sfx == 'w' || sfx == 'b') { return substr(w, 0, i); }
+        }
+        return "";
+    }
+    if (w == "rax" || w == "eax" || w == "ax" || w == "al" || w == "ah") { return "rax"; }
+    if (w == "rbx" || w == "ebx" || w == "bx" || w == "bl" || w == "bh") { return "rbx"; }
+    if (w == "rcx" || w == "ecx" || w == "cx" || w == "cl" || w == "ch") { return "rcx"; }
+    if (w == "rdx" || w == "edx" || w == "dx" || w == "dl" || w == "dh") { return "rdx"; }
+    if (w == "rsi" || w == "esi" || w == "si" || w == "sil") { return "rsi"; }
+    if (w == "rdi" || w == "edi" || w == "di" || w == "dil") { return "rdi"; }
+    if (w == "rsp" || w == "esp" || w == "sp" || w == "spl") { return "rsp"; }
+    if (w == "rbp" || w == "ebp" || w == "bp" || w == "bpl") { return "rbp"; }
+    return "";
+}
+
+// Distinct virtual and physical registers referenced, counted over the BODY.
+//
+// Scanning the body rather than the whole line is what keeps each column to one
+// meaning. Post-RegRewrite the rendering names physical registers while the
+// `; rd=` suffix keeps the numeric index, so a scan that included the suffix
+// would go on reporting `v12` for what is now RSI -- the vreg column would never
+// fall to zero and the two columns would both be counting the same registers.
+// The cost is that a two-address op's hidden rs1 (`add v39, v40`) is not counted
+// separately; in practice it is rd, which is counted.
+function _count_regs(string[] ins, size_t* nv, size_t* np) -> void {
+    uset<string> vs;
+    uset<string> ps;
+    for ins : line {
+        for _tokens(_body(line)) : w {
+            if (_is_vreg(w)) { add(vs, w); continue; }
+            string c = _canon_reg(w);
+            if (!empty(c)) { add(ps, c); }
+        }
+    }
+    nv = len(vs);
+    np = len(ps);
+}
+
+function _is_phi(string ins) -> bool { return starts_with(_body(ins), string("PHI")); }
+
+// SPILL / RELOAD exist in the IR only BEFORE SpillLower turns them into ordinary
+// stack moves. Counting these AND the raw frame references is what lets one
+// table span the whole pipeline: early passes show the explicit ops, late ones
+// show the frame traffic they became.
+function _is_spill_op(string ins) -> bool {
+    string b = _body(ins);
+    return starts_with(b, string("SPILL")) || starts_with(b, string("RELOAD"));
+}
+
+// A reference to the stack frame, in either rendering. Before FrameFinalize a
+// slot renders as `[rip + <packed FrameSlotId>]`, which no rsp/rbp pattern can
+// match -- so dumpPassIr tags those instructions `; FRAME_SLOT` rather than
+// leaving a reader to infer frame-ness from the size of a displacement.
+function _is_frame_ref(string ins) -> bool {
+    if (contains(ins, string("; FRAME_SLOT"))) { return true; }
+    string b = _body(ins);
+    return contains(b, string("[rsp")) || contains(b, string("[rbp"));
+}
+
+// `mov dst, src` where src is another register: a copy the allocator could have
+// coalesced. Memory on either side is traffic, not a copy, and `mov rcx, 1`
+// materialises a constant.
+function _is_copy(string ins) -> bool {
+    string b = _body(ins);
+    if (!starts_with(b, string("mov "))) { return false; }
+    size_t comma = find(b, string(", "));
+    if (comma == NPOS) { return false; }
+    string dst = substr(b, 4, comma - 4);
+    string src = trim(substr(b, comma + 2, len(b) - comma - 2));
+    if (contains(dst, string("[")) || contains(src, string("["))) { return false; }
+    if (empty(src)) { return false; }
+    char c0 = charAt(src, 0);
+    if ((c0 >= '0' && c0 <= '9') || c0 == '-') { return false; }
+    return true;
+}
+
+// Distinct innermost loop headers = the loop count. Every loop contributes its
+// own header block, whose innermost containing loop is itself, so no loop of the
+// nest is missed by looking only at innermost membership.
+function _loop_headers(PassBlk[] blocks) -> size_t[] {
+    size_t[] hs;
+    for blocks : b {
+        if (b.depth > 0 && !contains(hs, b.loop_header)) { push(hs, b.loop_header); }
+    }
+    return hs;
+}
+
+// The hot loop: deepest, preferring one that contains a call. Because the loop
+// tags are the compiler's, this picks the loop the passes were reasoning about.
+// For the deepest loop, "blocks whose innermost loop is H" IS the whole body --
+// there is nothing nested inside it to have been excluded.
+function hot_loop_header(PassBlk[] blocks) -> size_t {
+    size_t best = NPOS;
+    size_t best_depth = 0;
+    bool best_call = false;
+    for _loop_headers(blocks) : h {
+        size_t d = 0;
+        bool call = false;
+        for blocks : b {
+            if (b.depth == 0 || b.loop_header != h) { continue; }
+            d = b.depth;
+            for b.ins : i {
+                if (starts_with(_body(i), string("call"))) { call = true; }
+            }
+        }
+        bool better = (best == NPOS) || (call && !best_call)
+                   || (call == best_call && d > best_depth);
+        if (better) { best = h; best_depth = d; best_call = call; }
+    }
+    return best;
+}
+
+function traffic_of(PassBlk[] blocks) -> Traffic {
+    Traffic t;
+    size_t hot = hot_loop_header(blocks);
+    string[] all;
+    string[] hotins;
+    for blocks : b {
+        bool is_hot = (hot != NPOS) && b.depth > 0 && b.loop_header == hot;
+        for b.ins : i {
+            push(all, i);
+            if (is_hot) { push(hotins, i); }
+        }
+    }
+    t.blocks = len(blocks);
+    t.loops = len(_loop_headers(blocks));
+    t.instrs = len(all);
+    for all : i {
+        if (_is_phi(i))       { ++t.phi; }
+        if (_is_copy(i))      { ++t.copy; }
+        if (_is_spill_op(i))  { ++t.spillops; }
+        if (_is_frame_ref(i)) { ++t.stack; }
+    }
+    t.hot_instrs = len(hotins);
+    for hotins : i {
+        if (_is_copy(i))      { ++t.hot_copy; }
+        if (_is_frame_ref(i)) { ++t.hot_stack; }
+    }
+    size_t v = 0;
+    size_t p = 0;
+    _count_regs(all, &v, &p);
+    t.vreg = v;
+    t.preg = p;
+    size_t hv = 0;
+    size_t hp = 0;
+    _count_regs(hotins, &hv, &hp);
+    t.hot_vreg = hv;
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// Parsing the pass dump
+// ---------------------------------------------------------------------------
+
+// The unsigned number starting at `pos`, or 0 if there is none (or it does not fit an int).
+function _num_at(string s, size_t pos) -> size_t {
+    string d;
+    while (pos < len(s) && charAt(s, pos) >= '0' && charAt(s, pos) <= '9') {
+        push_back(&d, charAt(s, pos));
+        ++pos;
+    }
+    int v = 0;
+    return parse_int(d, &v) ? v : 0;
+}
+
+// A run-disambiguated name for a pass that has already been seen.
+function _snap_name(PassSnap[] seen, string base) -> string {
+    size_t n = 0;
+    for seen : s {
+        if (s.name == base || starts_with(s.name, `{base}#`)) { ++n; }
+    }
+    return (n == 0) ? base : `{base}#{n + 1}`;
+}
+
+// PHORM_DUMP_PASS_FN output -> one snapshot per pass RUN, in pass order.
+//
+// The edges and the loop structure are both EXPLICIT in this dump, so unlike the
+// assembly path there is no jump parsing, no leader algorithm and no dominator
+// computation -- the CFG is taken from the compiler rather than reconstructed.
+function parse_pass_dump(string text, string want_fn) -> PassSnap[] {
+    PassSnap[] out;
+
+    string cur_name;
+    PassBlk[] cur_blocks;
+    bool have_cur = false;
+
+    PassBlk blk;
+    string[] blk_ins;
+    bool have_blk = false;
+    bool taking = false;
+
+    for split(text, '\n') : lv {
+        string line = lv;
+        if (!starts_with(line, string("[PASS "))) { continue; }
+        size_t close = find(line, string("] "));
+        if (close == NPOS) { continue; }
+        string pass = substr(line, 6, close - 6);
+        string t = trim(substr(line, close + 2, len(line) - close - 2));
+        if (empty(t)) { continue; }
+
+        // `======== fn ========` opens a snapshot.
+        if (charAt(t, 0) == '=') {
+            if (have_blk) { blk.ins = blk_ins; push(cur_blocks, blk); have_blk = false; }
+            if (have_cur) {
+                PassSnap s;
+                s.name = cur_name;
+                s.blocks = cur_blocks;
+                push(out, s);
+                have_cur = false;
+            }
+            clear(cur_blocks);
+            string fn = trim(replace_all(t, "=", " "));
+            taking = contains(fn, want_fn);
+            if (taking) {
+                cur_name = _snap_name(out, pass);
+                have_cur = true;
+            }
+            continue;
+        }
+        if (!taking || !have_cur) { continue; }
+
+        // `b12 while.body:  succs=[..] preds=[..] loop=b3 depth=2 header`
+        if (charAt(t, 0) == 'b' && contains(t, string("succs=["))) {
+            if (have_blk) { blk.ins = blk_ins; push(cur_blocks, blk); }
+            PassBlk nb;
+            blk = nb;
+            clear(blk_ins);
+            have_blk = true;
+            size_t sp = find(t, string(" "));
+            if (sp == NPOS) { continue; }
+            blk.id = _num_at(t, 1);
+            size_t colon = find(t, string(":"));
+            if (colon != NPOS && colon > sp) {
+                blk.label = trim(substr(t, sp + 1, colon - sp - 1));
+            }
+            size_t lp = find(t, string(" loop=b"));
+            if (lp != NPOS) {
+                blk.loop_header = _num_at(t, lp + 7);
+                size_t dp = find(t, string(" depth="));
+                if (dp != NPOS) { blk.depth = _num_at(t, dp + 7); }
+                blk.is_header = ends_with(t, string(" header"));
+            }
+            continue;
+        }
+
+        // `[7] mov v20, 0  ; rd=v20 rs1=no_reg rs2=no_reg`
+        if (charAt(t, 0) == '[' && have_blk) {
+            size_t c = find(t, string("] "));
+            if (c != NPOS) { push(blk_ins, trim(substr(t, c + 2, len(t) - c - 2))); }
+        }
+    }
+
+    if (have_blk) { blk.ins = blk_ins; push(cur_blocks, blk); }
+    if (have_cur) {
+        PassSnap s;
+        s.name = cur_name;
+        s.blocks = cur_blocks;
+        push(out, s);
+    }
+    return out;
+}
+
+// Emit the per-pass IR dump for `kernel`, driven by PHORM_DUMP_PASS_FN.
+function build_phorm_passes(string kernel, string fn, string[] extra_keys,
+                            string[] extra_vals, string out_path, bool vectorize) -> string {
+    string[] argv;
+    RunOpts o = RunOpts();
+    string[] pass_keys = [string("PHORM_DUMP_PASS_FN")];
+    string[] pass_vals = [fn];
+    string why = phorm_dump_setup(kernel, pass_keys, pass_vals, extra_keys, extra_vals, vectorize, &argv, &o);
+    if (!empty(why)) { return why; }
+
+    ProcResult<ProcessResult> r = run(argv, o);
+    if (r.tag != ProcResult<ProcessResult>::ok) { return `phorm failed to start: {r.error}`; }
+    // The dump goes to stderr; stdout is the ordinary asm listing, kept so that a
+    // compile failure is still explicable from the single artifact.
+    string text = string(begin(r.ok.stderr), len(r.ok.stderr));
+    text += string(begin(r.ok.stdout), len(r.ok.stdout));
+    FsResult<bool> w = write_text(out_path, text);
+    if (w.tag == FsResult<bool>::error) { return `cannot write {out_path}: {w.error}`; }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Assembly-level comparison: the same measurement on all three engines
+// ---------------------------------------------------------------------------
+//
+// This table is deliberately NOT built on the compiler's own CFG, unlike the
+// per-phase table and the pressure pair above. The headline numbers compare
+// Phorm against gcc and clang, and an IR instruction count is not commensurable
+// with gcc's assembly count -- the only way the three columns mean the same
+// thing is to measure all three the same way, on the emitted assembly. So the
+// blocks and loops here are reconstructed from text for every engine including
+// ours, and the compiler's own analyses are used where the question is about
+// OUR pipeline rather than about a comparison.
+
+struct AsmBlock {
+    string name;
+    size_t idx;
+    string[] ins;
+    size_t[] succ;
+}
+
+struct AsmLoop {
+    size_t header;
+    bool[] in_body;   // membership, one slot per block
+    size_t count;
+}
+
+struct Measure {
+    size_t instrs;
+    size_t stack;
+    size_t calls;
+    string[] idiom_mn;
+    size_t[] idiom_n;
+}
+
+function _rj(string s, size_t w) -> string {
+    return (len(s) >= w) ? s : `{repeat(" ", w - len(s))}{s}`;
+}
+
+function _lj(string s, size_t w) -> string {
+    return (len(s) >= w) ? s : `{s}{repeat(" ", w - len(s))}`;
+}
+
+// Phorm's dump writes `jae -> while.exit`; the arrow is not part of the target.
+function _dejump(string s) -> string {
+    return replace_all(s, "-> ", "");
+}
+
+// The comment and token helpers are analyze.phorm's `strip_asm_comment` /
+// `asm_tokens_ws` / `asm_word_at`, beside `extract_function`: bench/ladder.phorm
+// reads the same two dump formats, and a second copy of these rules would drift.
+
+// `.L5:` / `foo:` alone on a line.
+function _is_label(string s) -> bool {
+    if (len(s) < 2 || charAt(s, len(s) - 1) != ':') { return false; }
+    for 0..(len(s) - 1) : i {
+        char c = charAt(s, i);
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+               || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$'
+               || c == '@' || c == '?' || c == '"';
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+function _is_ret(string s) -> bool {
+    string w = asm_word_at(_dejump(s), 0);
+    return w == "ret" || w == "retq" || w == "ud2" || w == "hlt";
+}
+
+// "" when the instruction is not an unconditional jump.
+function _uncond_target(string s) -> string {
+    string d = _dejump(s);
+    string w = asm_word_at(d, 0);
+    if (!starts_with(w, string("jmp"))) { return ""; }
+    return asm_word_at(d, 1);
+}
+
+// "" when the instruction is not a conditional jump. `jmp`/`jmpq` are tested
+// for FIRST by the caller, so a leading 'j' here is a condition code.
+function _cond_target(string s) -> string {
+    string d = _dejump(s);
+    string w = asm_word_at(d, 0);
+    if (len(w) < 2 || charAt(w, 0) != 'j' || starts_with(w, string("jmp"))) {
+        return "";
+    }
+    return asm_word_at(d, 1);
+}
+
+function _is_terminator(string s) -> bool {
+    return _is_ret(s) || !empty(_uncond_target(s)) || !empty(_cond_target(s));
+}
+
+// gcc/clang spell it `call`, clang `callq`. Anchored so a symbol whose name
+// merely contains "call" is not counted as one.
+function _is_call(string s) -> bool {
+    string w = asm_word_at(s, 0);
+    return starts_with(w, string("call")) && len(w) <= 5;
+}
+
+// A stack-frame reference in either syntax.
+function _is_stack_ref(string line, bool att) -> bool {
+    if (att) {
+        return contains(line, string("(%rsp)")) || contains(line, string("(%rbp)"));
+    }
+    return contains(line, string("[rsp")) || contains(line, string("[rbp"));
+}
+
+// One function's body: gcc/clang from the label to `.size`, Phorm from its
+// `; ===== name =====` banner to the next one.
+//
+// It is analyze.phorm's `extract_function`, shared with bench/ladder.phorm: the
+// native label is the MANGLED symbol, so a private match rule that drifts reads
+// as "no such function" rather than failing.
+
+// Textbook basic blocks: leaders are the first instruction, any labelled
+// instruction, and any instruction FOLLOWING a jump or return.
+//
+// Splitting only at labels is wrong and silently loses loops. gcc emits
+//     .L5:  ...  jne .L5      <- back edge, mid-"block"
+//           movq %r8, %rax    <- fall-through, NO label
+// so a label-only split puts the branch in the middle of a block, examines only
+// the trailing `ret`, and reports the function as loop-free.
+function build_cfg(string[] body, bool att) -> AsmBlock[] {
+    AsmBlock[] blocks;
+
+    string[] ins;
+    string[] lbl;          // the pending label for ins[i], or ""
+    string pending;
+    for body : raw {
+        string s = strip_asm_comment(raw);
+        if (empty(s)) { continue; }
+        // Label test FIRST: gcc/clang local labels are `.L2:`, which also start
+        // with a dot, and skipping dot-lines as directives first would collapse
+        // every gcc function to a single block.
+        if (_is_label(s)) { pending = substr(s, 0, len(s) - 1); continue; }
+        if (att && starts_with(s, string("."))) { continue; }
+        if (!att && starts_with(s, string(";"))) { continue; }
+        // Our listing shows the FP constant pool as `db ...` data after the last
+        // instruction: bytes, but not an instruction.
+        if (!att && starts_with(s, string("db "))) { continue; }
+        // `nop xN ; align 32` is our spelling of gcc/clang's `.p2align`, skipped above
+        // as a directive. Counted, it would be an instruction they never are, and
+        // after a `jmp` a predecessor-less block.
+        if (!att && starts_with(s, string("nop x"))) { continue; }
+        push(ins, s);
+        push(lbl, pending);
+        pending = "";
+    }
+
+    bool after_term = true;
+    for 0..len(ins) : i {
+        if (!empty(lbl[i]) || after_term || empty(blocks)) {
+            AsmBlock b;
+            b.name = empty(lbl[i]) ? `<bb{len(blocks)}>` : lbl[i];
+            b.idx = len(blocks);
+            push(blocks, b);
+        }
+        push(blocks[len(blocks) - 1].ins, ins[i]);
+        after_term = _is_terminator(ins[i]);
+    }
+    if (empty(blocks)) { return blocks; }
+
+    for 0..len(blocks) : i {
+        if (empty(blocks[i].ins)) { continue; }
+        string last = blocks[i].ins[len(blocks[i].ins) - 1];
+        if (_is_ret(last)) { continue; }
+        string u = _uncond_target(last);
+        if (!empty(u)) {
+            for 0..len(blocks) : j {
+                if (blocks[j].name == u) { push(blocks[i].succ, j); }
+            }
+            continue;
+        }
+        string c = _cond_target(last);
+        if (!empty(c)) {
+            for 0..len(blocks) : j {
+                if (blocks[j].name == c) { push(blocks[i].succ, j); }
+            }
+        }
+        if (i + 1 < len(blocks)) { push(blocks[i].succ, i + 1); }
+    }
+    return blocks;
+}
+
+// Iterative dominators as an n*n membership matrix; blocks[0] is the entry.
+function dominators(AsmBlock[] blocks) -> bool[] {
+    size_t n = len(blocks);
+    bool[] dom;
+    resize(dom, n * n);
+    for 0..n : i {
+        for 0..n : j { dom[i * n + j] = (i == 0) ? (i == j) : true; }
+    }
+    // An unreachable predecessor dominates nothing and must not join the meet: its
+    // own set collapses to itself, and intersecting with it would erase dominance
+    // for every block it fed -- whole loop nests would read as loop-free.
+    bool[] reach;
+    resize(reach, n);
+    reach[0] = true;
+    size_t[] work;
+    push(work, 0);
+    while (!empty(work)) {
+        size_t b = pop(work);
+        for blocks[b].succ : s {
+            if (!reach[s]) { reach[s] = true; push(work, s); }
+        }
+    }
+    bool changed = true;
+    bool[] acc;
+    resize(acc, n);
+    while (changed) {
+        changed = false;
+        for 1..n : i {
+            for 0..n : j { acc[j] = true; }
+            bool any_pred = false;
+            for 0..n : q {
+                if (!reach[q] || !contains(blocks[q].succ, i)) { continue; }
+                any_pred = true;
+                for 0..n : j { if (!dom[q * n + j]) { acc[j] = false; } }
+            }
+            if (!any_pred) { for 0..n : j { acc[j] = false; } }
+            acc[i] = true;
+            for 0..n : j {
+                if (dom[i * n + j] != acc[j]) { dom[i * n + j] = acc[j]; changed = true; }
+            }
+        }
+    }
+    return dom;
+}
+
+// Back edges and their natural loops, merged by header.
+function natural_loops(AsmBlock[] blocks) -> AsmLoop[] {
+    AsmLoop[] loops;
+    size_t n = len(blocks);
+    if (n == 0) { return loops; }
+    bool[] dom = dominators(blocks);
+
+    for 0..n : b {
+        for blocks[b].succ : s {
+            if (!dom[b * n + s]) { continue; }   // s must dominate b
+            // Natural loop of back edge b -> s.
+            bool[] body;
+            resize(body, n);
+            body[s] = true;
+            size_t[] stack;
+            push(stack, b);
+            while (!empty(stack)) {
+                size_t m = stack[len(stack) - 1];
+                pop(stack);
+                if (body[m]) { continue; }
+                body[m] = true;
+                for 0..n : x {
+                    if (contains(blocks[x].succ, m)) { push(stack, x); }
+                }
+            }
+            size_t cnt = 0;
+            for 0..n : x { if (body[x]) { ++cnt; } }
+            // Merge with an existing loop sharing this header: several back
+            // edges to one header are one loop, not several.
+            bool merged = false;
+            for 0..len(loops) : li {
+                if (loops[li].header != s) { continue; }
+                merged = true;
+                for 0..n : x { if (body[x]) { loops[li].in_body[x] = true; } }
+                size_t c2 = 0;
+                for 0..n : x { if (loops[li].in_body[x]) { ++c2; } }
+                loops[li].count = c2;
+            }
+            if (!merged) {
+                AsmLoop L;
+                L.header = s;
+                L.in_body = body;
+                L.count = cnt;
+                push(loops, L);
+            }
+        }
+    }
+    // Innermost first. Nothing downstream depends on the order, but it makes
+    // the listing read from the hot loop outwards.
+    for 0..len(loops) : i {
+        for (size_t j = i + 1; j < len(loops); ++j) {
+            if (loops[j].count < loops[i].count) { swap(loops[i], loops[j]); }
+        }
+    }
+    return loops;
+}
+
+// Nesting depth of loop i: how many OTHER loops strictly contain its body.
+//
+// Counting how many loop bodies a BLOCK appears in is not the same thing and
+// gives every loop the same depth, since each block of an inner loop is also in
+// every enclosing one.
+function loop_depth(AsmLoop[] loops, size_t i) -> size_t {
+    size_t d = 0;
+    for 0..len(loops) : j {
+        if (j == i || loops[j].count <= loops[i].count) { continue; }
+        bool subset = true;
+        for 0..len(loops[i].in_body) : x {
+            if (loops[i].in_body[x] && !loops[j].in_body[x]) { subset = false; }
+        }
+        if (subset) { ++d; }
+    }
+    return d;
+}
+
+function measure(AsmBlock[] blocks, bool[] want, bool att) -> Measure {
+    Measure m;
+    for 0..len(blocks) : i {
+        if (!want[i]) { continue; }
+        for blocks[i].ins : line {
+            ++m.instrs;
+            if (_is_call(line)) { ++m.calls; }
+            if (!_is_stack_ref(line, att)) { continue; }
+            ++m.stack;
+            string mn = asm_word_at(line, 0);
+            bool seen = false;
+            for 0..len(m.idiom_mn) : k {
+                if (m.idiom_mn[k] == mn) { seen = true; ++m.idiom_n[k]; }
+            }
+            if (!seen) { push(m.idiom_mn, mn); push(m.idiom_n, 1); }
+        }
+    }
+    return m;
+}
+
+// The `mnemonic xN` list, busiest first, capped at `top`.
+function _idiom_text(Measure m, size_t top) -> string {
+    string out;
+    size_t[] n = m.idiom_n;
+    for 0..top : rank {
+        size_t best = NPOS;
+        size_t bestn = 0;
+        for 0..len(n) : i { if (n[i] > bestn) { best = i; bestn = n[i]; } }
+        if (best == NPOS) { break; }
+        if (!empty(out)) { out += string(", "); }
+        out += `{m.idiom_mn[best]} x{n[best]}`;
+        n[best] = 0;
+    }
+    return out;
+}
+
+// `<tag>  N instrs  N stack  N call`, column-aligned.
+function _row_line(string tag, Measure m) -> string {
+    string i = `{m.instrs}`;
+    string s = `{m.stack}`;
+    return `  {_lj(tag, 26)} {_rj(i, 4)} instrs {_rj(s, 3)} stack {m.calls} call`;
+}
+
+struct Analysis {
+    bool found;
+    Measure whole;
+    bool has_hot;
+    string hot_tag;
+    Measure hot;
+}
+
+function analyse(string text, string fn, bool att, string title) -> Analysis {
+    Analysis a;
+    print(`\n=== {title} :: {fn} ===`);
+    string[] body = extract_function(text, fn, att);
+    if (empty(body)) { print("  function not found"); return a; }
+    AsmBlock[] blocks = build_cfg(body, att);
+    if (empty(blocks)) { print("  no instructions"); return a; }
+    a.found = true;
+    AsmLoop[] loops = natural_loops(blocks);
+
+    bool[] all;
+    resize(all, len(blocks));
+    for 0..len(blocks) : i { all[i] = true; }
+    Measure whole = measure(blocks, all, att);
+    print(_row_line("FUNCTION", whole)
+          + `  ({len(blocks)} blocks, {len(loops)} loops)`);
+    // Function-level idiom is reported because it does NOT depend on loop
+    // attribution being right -- it is the one spill-shape number safe to quote
+    // even when the loop mapping is in doubt.
+    if (!empty(whole.idiom_mn)) { print(`       idiom: {_idiom_text(whole, 8)}`); }
+    a.whole = whole;
+
+    bool best_call = false;
+    size_t best_depth = 0;
+    for 0..len(loops) : li {
+        size_t d = loop_depth(loops, li);
+        Measure m = measure(blocks, loops[li].in_body, att);
+        // Block names repeat in Phorm dumps (several `rangefor.cond`), so carry
+        // the block index or two loops print identically.
+        string hdr = blocks[loops[li].header].name;
+        string tag = `loop@{hdr}#{loops[li].header} d={d}`;
+        print(_row_line(tag, m));
+        if (!empty(m.idiom_mn)) { print(`       idiom: {_idiom_text(m, 6)}`); }
+        // The hot loop: deepest, preferring one that contains a call.
+        bool has_call = m.calls > 0;
+        bool better = !a.has_hot || (has_call && !best_call)
+                   || (has_call == best_call && d > best_depth);
+        if (better) {
+            a.has_hot = true;
+            a.hot_tag = tag;
+            a.hot = m;
+            best_call = has_call;
+            best_depth = d;
+        }
+    }
+    return a;
+}
+
+// Print an assembly listing with the CFG and loop structure made explicit.
+//
+// This is exactly what reading a raw dump by eye does badly and gets wrong:
+// which block is in which loop, at what depth, and which edge is the back edge.
+// All three come from the same dominator / natural-loop code the tables use, so
+// a listing and a measurement can never disagree with each other.
+function render_asm_ir(AsmBlock[] blocks, bool att, string title) -> void {
+    size_t n = len(blocks);
+    AsmLoop[] loops = natural_loops(blocks);
+    bool[] dom = dominators(blocks);
+    print(`\n=== {title} === ({n} blocks, {len(loops)} loops)`);
+
+    string backs;
+    for 0..n : b {
+        bool in_loop = false;
+        bool is_header = false;
+        size_t deepest = 0;
+        for 0..len(loops) : li {
+            if (loops[li].header == b) { is_header = true; }
+            if (!loops[li].in_body[b]) { continue; }
+            size_t ld = loop_depth(loops, li);
+            if (!in_loop || ld > deepest) { deepest = ld; }
+            in_loop = true;
+        }
+        string succ;
+        for blocks[b].succ : s {
+            if (!empty(succ)) { succ += string(","); }
+            succ += `b{s}`;
+            // A back edge is one whose target DOMINATES its source.
+            if (dom[b * n + s]) {
+                succ += string("*");
+                if (!empty(backs)) { backs += string(", "); }
+                backs += `b{b}->b{s}`;
+            }
+        }
+        string marks;
+        if (is_header) { marks = "LOOP-HEADER"; }
+        if (in_loop) {
+            if (!empty(marks)) { marks += string(" "); }
+            marks += `depth={deepest}`;
+        }
+        string idx = `{b}`;
+        string nm = `{blocks[b].name}:`;
+        print(`  b{_lj(idx, 3)} {_lj(nm, 24)} succs=[{succ}]   {marks}`);
+        for blocks[b].ins : line {
+            string tail = _is_stack_ref(line, att) ? string("  ; STACK") : string("");
+            print(`        {_lj(line, 52)}{tail}`);
+        }
+    }
+    if (!empty(backs)) { print(`  (back edges marked *: {backs})`); }
+}
+
+// The same listing for one snapshot of the Phorm IR. The loop facts here are the
+// COMPILER's (`loop=`/`depth=` from the dump) rather than a re-derivation, so
+// this shows what the pass in question was actually looking at.
+function render_pass_ir(PassBlk[] blocks, string title) -> void {
+    print(`\n=== {title} === ({len(blocks)} blocks)`);
+    for blocks : b {
+        string marks;
+        if (b.depth > 0) {
+            marks = `loop=b{b.loop_header} depth={b.depth}`;
+            if (b.is_header) { marks += string(" LOOP-HEADER"); }
+        }
+        string nm = `b{b.id} {b.label}:`;
+        print(`  {_lj(nm, 30)}   {marks}`);
+        for b.ins : line { print(`        {line}`); }
+    }
+}
+
+// The headline: the hot loop of each engine, side by side.
+function print_summary(string[] labels, Analysis[] rows) -> void {
+    print(`\n{repeat("=", 70)}`);
+    print(`{_lj("config", 24)} {_rj("instrs", 8)} {_rj("stack", 8)} {_rj("calls", 8)}   hot loop`);
+    print(repeat("-", 70));
+    for 0..len(rows) : i {
+        if (!rows[i].found || !rows[i].has_hot) { continue; }
+        // Flag the case where the function calls but the selected loop does
+        // not: the rows are then NOT measuring the same thing and must not be
+        // compared as if they were.
+        string warn;
+        if (rows[i].whole.calls > 0 && rows[i].hot.calls == 0) {
+            warn = "  <-- selected loop has NO call; rows not comparable";
+        }
+        string ii = `{rows[i].hot.instrs}`;
+        string ss = `{rows[i].hot.stack}`;
+        string cc = `{rows[i].hot.calls}`;
+        print(`{_lj(labels[i], 24)} {_rj(ii, 8)} {_rj(ss, 8)} {_rj(cc, 8)}   {rows[i].hot_tag}{warn}`);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Register pressure: the comparison that says WHICH problem to work on
+// ---------------------------------------------------------------------------
+
+struct Peak {
+    string block;
+    size_t live;
+}
+
+// Peak simultaneously-live GPR values per block, from PHORM_PRESSURE_TRACE.
+//
+// Taken from the compiler's OWN liveness rather than approximated from the dump
+// text. That matters here more than anywhere else in this tool: the quantity
+// being compared against gcc is the allocator's INPUT difficulty, and an
+// approximation that over-counts on one side answers the question wrongly while
+// looking precise.
+//
+// `callee_peak` is the same maximum over the callee-saved subset: the column
+// that says whether pressure is costing prologue traffic as well as spills.
+function phorm_peak_pressure(string text, string fn, size_t* callee_peak) -> Peak[] {
+    Peak[] peaks;
+    size_t cpeak = 0;
+    for split(text, '\n') : lv {
+        string line = trim(string(lv));
+        if (!starts_with(line, string("[PRESSURE] "))) { continue; }
+        size_t at = find(line, string(" @ "));
+        if (at == NPOS) { continue; }
+        string who = trim(substr(line, 11, at - 11));
+        if (!contains(who, fn)) { continue; }
+        size_t gp = find(line, string("gpr_live="));
+        if (gp == NPOS) { continue; }
+        size_t live = _num_at(line, gp + 9);
+        size_t cl = find(line, string("callee_live="));
+        if (cl != NPOS) {
+            size_t c = _num_at(line, cl + 12);
+            if (c > cpeak) { cpeak = c; }
+        }
+        // `if.end[7]` -- the block name, without the instruction index.
+        string rest = trim(substr(line, at + 3, gp - at - 3));
+        size_t br = find(rest, string("["));
+        string blk = (br == NPOS) ? rest : substr(rest, 0, br);
+        bool seen = false;
+        for 0..len(peaks) : i {
+            if (peaks[i].block != blk) { continue; }
+            seen = true;
+            if (live > peaks[i].live) { peaks[i].live = live; }
+        }
+        if (!seen) {
+            Peak p;
+            p.block = blk;
+            p.live = live;
+            push(peaks, p);
+        }
+    }
+    callee_peak = cpeak;
+    return peaks;
+}
+
+// Does a `;; Function <pretty> (<mangled>, funcdef_no=...)` header name `fn`?
+//
+// The pretty name is QUALIFIED whenever the function is not at global scope: a
+// bench kernel in an anonymous namespace reads `{anonymous}::walk_while`, a
+// template instantiation reads `pstd::_os_free_subtree<int>`. A bare ` {fn} `
+// test misses both, and the miss is SILENT -- the slice comes back empty and
+// every caller then reports "gcc states no loops / no pressure" for a dump that
+// states five loops plainly. So compare the NAME: drop the namespace
+// qualification and the template argument list, then match exactly.
+function gcc_header_names(string line, string fn) -> bool {
+    string_view[] w = split(line, ' ');
+    if (len(w) < 3) { return false; }
+    string_view base = split(w[2], '<')[0];
+    return base == fn || ends_with(base, `::{fn}`);
+}
+
+// The `;; Function <fn>` section of one gcc dump.
+function gcc_function_slice(string path, string fn) -> string {
+    FsResult<string> rt = read_text(path);
+    if (rt.tag == FsResult<string>::error) { return ""; }
+    string out;
+    bool on = false;
+    for split(rt.ok, '\n') : lv {
+        string line = lv;
+        if (starts_with(line, string(";; Function "))) {
+            on = gcc_header_names(line, fn);
+            continue;
+        }
+        if (on) { out += line; out += string("\n"); }
+    }
+    return out;
+}
+
+// gcc's own per-region pressure, as IRA states it in the .ira dump.
+//
+// The kernel prefix is not optional: this directory accumulates dumps for EVERY
+// kernel built here, so `callpress` and `callpress_norec` both match a bare
+// `*.NNNr.ira` test. Without the filter the later filename wins, and since
+// callpress_norec's function is `cp_run_nr` the slice for `cp_run` comes back
+// empty -- reporting "gcc states no pressure" for a dump that states it six
+// times.
+function gcc_peak_pressure(string dir, string kernel, string fn) -> size_t[] {
+    size_t[] out;
+    if (!is_dir(dir)) { return out; }
+    FsResult<Array<DirEntry>> ls = list_dir(dir);
+    if (ls.tag == FsResult<Array<DirEntry>>::error) { return out; }
+    string[] names;
+    for ls.ok : e {
+        if (starts_with(e.name, `{kernel}.`) && ends_with(e.name, string("r.ira"))) {
+            push(names, e.name);
+        }
+    }
+    sort(names);
+    for names : n {
+        string slice = gcc_function_slice(`{dir}/{n}`, fn);
+        size_t[] found;
+        size_t at = find(slice, string("Pressure: GENERAL_REGS="));
+        while (at != NPOS) {
+            push(found, _num_at(slice, at + 23));
+            at = find(slice, string("Pressure: GENERAL_REGS="), at + 23);
+        }
+        // Last dump wins: a later RTL dump states the
+        // pressure IRA actually solved for.
+        if (!empty(found)) { out = found; }
+    }
+    return out;
+}
+
+// The comparison that decides whether the allocator or its INPUT is the target.
+//
+// If both compilers see the same peak live count they are solving the same
+// problem, and any difference in spill traffic is allocator quality. If the
+// counts differ materially the lever is upstream, and no allocator change
+// closes the gap. So the discriminator is LIVE-VALUE COUNT at the innermost
+// point, not stack-ref count.
+function print_pressure_comparison(string phorm_text, string phorm_fn,
+                                   string gcc_dir, string kernel,
+                                   string cpp_fn) -> void {
+    size_t callee = 0;
+    Peak[] pk = phorm_peak_pressure(phorm_text, phorm_fn, &callee);
+    if (empty(pk)) {
+        print("\n  phorm peak live: no [PRESSURE] lines (pressure-trace did not fire)");
+    } else {
+        size_t hi = 0;
+        for pk : p { if (p.live > hi) { hi = p.live; } }
+        // The five busiest blocks, so a single hot block is distinguishable
+        // from uniform pressure across the function.
+        string top;
+        for 0..5 : rank {
+            size_t best = NPOS;
+            size_t bestlive = 0;
+            for 0..len(pk) : i {
+                if (pk[i].live > bestlive) { best = i; bestlive = pk[i].live; }
+            }
+            if (best == NPOS) { break; }
+            if (!empty(top)) { top += string(", "); }
+            top += `{pk[best].block}={pk[best].live}`;
+            pk[best].live = 0;    // consumed
+        }
+        print(`\n  phorm peak live GPR values (own liveness): {hi}  [{top}]`);
+        print(`  phorm peak callee-saved live:              {callee}`);
+    }
+
+    size_t[] g = gcc_peak_pressure(gcc_dir, kernel, cpp_fn);
+    if (empty(g)) {
+        print("  gcc   peak live: no `Pressure: GENERAL_REGS=` (no .ira dump for this kernel)");
+        return;
+    }
+    size_t ghi = 0;
+    for g : x { if (x > ghi) { ghi = x; } }
+    size_t[] distinct;
+    for g : x { if (!contains(distinct, x)) { push(distinct, x); } }
+    sort(distinct);
+    reverse(distinct);
+    string regions;
+    for distinct : x {
+        if (!empty(regions)) { regions += string(", "); }
+        regions += `{x}`;
+    }
+    print(`  gcc   peak live GPR values (IRA per region):  {ghi}  [regions: {regions}]`);
+}
+
+// clang's IR after every pass; with `mir`, the MACHINE passes too.
+//
+// The machine pipeline is the half that matters for a spill question -- regalloc,
+// the spiller and the rewriter all run there -- and it only appears when clang
+// compiles through to assembly, because -print-after-all paired with -emit-llvm
+// stops at the last IR pass. bench/dump_clang_ir.phorm makes the same distinction
+// and for the same reason.
+//
+// The dump is written, not parsed: clang's textual IR is a third syntax on top of
+// the two this tool already reads, and nothing here needs a number out of it that
+// the phase table and the pressure pair do not already give for Phorm.
+function build_clang_passes(string kernel, bool mir, bool vectorize, const CcVariant variant,
+                            string out_path) -> string {
+    string src = cpp_src(kernel);
+    if (!file_exists(src)) { return `no C++ counterpart ({src})`; }
+    string d = `{OUTDIR}/clang`;
+    if (!is_dir(d)) {
+        FsResult<bool> mr = mkdir(d);
+        if (mr.tag == FsResult<bool>::error) { return `cannot create {d}: {mr.error}`; }
+    }
+
+    string[] argv;
+    push(argv, string("clang++"));
+    for cc_flags_variant("clang", vectorize, variant) : f { push(argv, f); }
+    for cc_includes(kernel) : inc { push(argv, inc); }
+    push(argv, string("-mllvm"));
+    push(argv, string("-print-after-all"));
+    if (!mir) { push(argv, string("-emit-llvm")); }
+    push(argv, string("-S"));
+    push(argv, src);
+    push(argv, string("-o"));
+    push(argv, `{d}/{kernel}.pass.out`);
+
+    RunOpts o = RunOpts();
+    ProcResult<ProcessResult> pr = run(argv, o);
+    if (pr.tag != ProcResult<ProcessResult>::ok) {
+        return `clang++ failed to start: {pr.error}`;
+    }
+    // -print-after-all goes to stderr; stdout carries what -S produced.
+    string text = string(begin(pr.ok.stdout), len(pr.ok.stdout));
+    text += string(begin(pr.ok.stderr), len(pr.ok.stderr));
+    FsResult<bool> w = write_text(out_path, text);
+    if (w.tag == FsResult<bool>::error) { return `cannot write {out_path}: {w.error}`; }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// gcc's own pipeline: the RTL phase table, its loop table, its TREE decisions
+// ---------------------------------------------------------------------------
+
+struct GccStats {
+    bool valid;
+    size_t insns;
+    size_t sfp;
+    size_t pseudo;   // NPOS = not stated by this dump form, printed as "-"
+    size_t hard;     // NPOS likewise
+    size_t loops;
+}
+
+struct GccLoop {
+    size_t id;
+    size_t header;
+    size_t depth;
+    size_t nodes;
+}
+
+function _skip_digits(string s, size_t pos) -> size_t {
+    while (pos < len(s) && charAt(s, pos) >= '0' && charAt(s, pos) <= '9') { ++pos; }
+    return pos;
+}
+
+function _count_sub(string s, string sub) -> size_t {
+    size_t n = 0;
+    size_t at = find(s, sub);
+    while (at != NPOS) { ++n; at = find(s, sub, at + len(sub)); }
+    return n;
+}
+
+// `<kernel>.cpp.329r.ira` -> (329, "ira") for kind 'r'; the same shape with 't'
+// is a TREE dump and with 'i' an IPA (whole-program) one. The numbering is ONE
+// sequence across all three, so sorting on it interleaves them in the order gcc
+// ran them. Filtering by KERNEL is not optional: this directory
+// accumulates dumps for every kernel ever built here, so a bare `.NNNr.` test
+// mixes callpress with callpress_norec.
+function _gcc_dump_id(string name, string kernel, char kind,
+                      size_t* num, string* pass) -> bool {
+    if (!starts_with(name, `{kernel}.`)) { return false; }
+    string_view[] parts = split(name, '.');
+    for 0..len(parts) : i {
+        string p = parts[i];
+        if (len(p) < 2 || charAt(p, len(p) - 1) != kind) { continue; }
+        bool alldigits = true;
+        for 0..(len(p) - 1) : k {
+            char c = charAt(p, k);
+            if (c < '0' || c > '9') { alldigits = false; }
+        }
+        if (!alldigits || i + 1 >= len(parts)) { continue; }
+        num = _num_at(p, 0);
+        pass = string(parts[i + 1]);
+        return true;
+    }
+    return false;
+}
+
+// `(insn 123 ...`, `(jump_insn 123 ...`, `(call_insn 123 ...`
+function _gcc_insn_uid(string line, size_t* uid) -> bool {
+    if (empty(line) || charAt(line, 0) != '(') { return false; }
+    size_t sp = find(line, string(" "));
+    if (sp == NPOS) { return false; }
+    string w = substr(line, 1, sp - 1);
+    if (w != "insn" && w != "jump_insn" && w != "call_insn") { return false; }
+    size_t i = sp;
+    while (i < len(line) && charAt(line, i) == ' ') { ++i; }
+    if (i >= len(line) || charAt(line, i) < '0' || charAt(line, i) > '9') { return false; }
+    uid = _num_at(line, i);
+    return true;
+}
+
+// A top-level RTL item, i.e. the previous insn's body has ended.
+function _gcc_is_top(string line) -> bool {
+    if (empty(line) || charAt(line, 0) != '(') { return false; }
+    size_t sp = find(line, string(" "));
+    string w = (sp == NPOS) ? substr(line, 1, len(line) - 1) : substr(line, 1, sp - 1);
+    return w == "insn" || w == "jump_insn" || w == "call_insn"
+        || w == "note" || w == "barrier" || w == "code_label";
+}
+
+// `;;   12-->b 3: i  456   ...` -- the compact scheduler listing, where one
+// line IS the whole insn rather than the head of a body.
+function _gcc_sched_uid(string line, size_t* uid) -> bool {
+    string t = trim(line);
+    if (!starts_with(t, string(";;"))) { return false; }
+    size_t ar = find(t, string("-->"));
+    if (ar == NPOS) { return false; }
+    size_t ip = find(t, string(": i"), ar);
+    if (ip == NPOS) { return false; }
+    size_t i = ip + 3;
+    while (i < len(t) && charAt(t, i) == ' ') { ++i; }
+    if (i >= len(t) || charAt(t, i) < '0' || charAt(t, i) > '9') { return false; }
+    uid = _num_at(t, i);
+    return true;
+}
+
+// `(reg:SI 123 [` / `(reg:SI 123)` is a PSEUDO; `(reg:SI 0 ax` is a HARD
+// register. One scan yields both, since they differ only in what follows the
+// number.
+function _gcc_scan_regs(string body, size_t* pseudos, size_t* hards) -> void {
+    uset<size_t> ps;
+    uset<string> hs;
+    size_t at = find(body, string("(reg"));
+    while (at != NPOS) {
+        size_t i = at + 4;
+        if (i < len(body) && (charAt(body, i) == ':' || charAt(body, i) == '/')) {
+            ++i;
+            while (i < len(body)) {
+                char c = charAt(body, i);
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { ++i; } else { break; }
+            }
+            size_t beforeSpace = i;
+            while (i < len(body) && charAt(body, i) == ' ') { ++i; }
+            if (i > beforeSpace && i < len(body)
+                && charAt(body, i) >= '0' && charAt(body, i) <= '9') {
+                size_t num = _num_at(body, i);
+                size_t j = _skip_digits(body, i);
+                while (j < len(body) && charAt(body, j) == ' ') { ++j; }
+                if (j < len(body) && charAt(body, j) >= 'a' && charAt(body, j) <= 'z') {
+                    string nm;
+                    while (j < len(body)) {
+                        char c = charAt(body, j);
+                        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                            push_back(&nm, c);
+                            ++j;
+                        } else { break; }
+                    }
+                    add(hs, nm);
+                } else if (j < len(body) && (charAt(body, j) == '[' || charAt(body, j) == ')')) {
+                    add(ps, num);
+                }
+            }
+        }
+        at = find(body, string("(reg"), at + 4);
+    }
+    pseudos = len(ps);
+    hards = len(hs);
+}
+
+// Per-pass RTL stats, DEDUPLICATED BY INSN UID.
+//
+// Some passes print the function's RTL twice in one section -- ce3 does, with
+// no second `;; Function` header -- so counting matching lines reports double
+// and reads as "this pass doubled the code". UIDs are unique per insn within a
+// function, so keying on them is correct however many times a pass prints.
+function gcc_pass_stats(string path, string fn) -> GccStats {
+    GccStats t;
+    t.pseudo = NPOS;
+    t.hard = NPOS;
+    string slice = gcc_function_slice(path, fn);
+    if (empty(slice)) { return t; }
+    t.valid = true;
+
+    umap<size_t, size_t> idxOf;      // insn uid -> index into `bodies`
+    string[] bodies;
+    size_t cur = NPOS;               // index of the body being accumulated
+    bool sched = false;
+
+    string_view[] lines = split(slice, '\n');
+    for lines : lv {
+        string line = lv;
+        size_t uid = 0;
+        if (_gcc_sched_uid(line, &uid)) {
+            if (contains(idxOf, uid)) { bodies[get(idxOf, uid)] = line; }
+            else { set(idxOf, uid, len(bodies)); push(bodies, line); }
+            cur = NPOS;
+            sched = true;
+            continue;
+        }
+        if (_gcc_insn_uid(line, &uid)) {
+            if (contains(idxOf, uid)) {
+                cur = get(idxOf, uid);
+                bodies[cur] = line;          // last print of a repeated insn wins
+            } else {
+                cur = len(bodies);
+                set(idxOf, uid, cur);
+                push(bodies, line);
+            }
+            continue;
+        }
+        if (_gcc_is_top(line)) { cur = NPOS; }
+        if (cur != NPOS) { bodies[cur] += `\n{line}`; }
+    }
+
+    string body;
+    for bodies : b { body += b; body += string("\n"); }
+    t.insns = len(bodies);
+    // The scheduler's frame references are `[sp+0x..]`, not `%sfp`.
+    t.sfp = _count_sub(body, "%sfp")
+          + _count_sub(body, "[sp+0x")
+          + _count_sub(body, "[sp-0x");
+    // Register columns are RTL-only: the compact scheduler form writes bare
+    // names (`dx`, `r15`) with no pseudo/hard distinction, so reporting 0 there
+    // would be a fabricated number rather than a missing one. NPOS prints "-".
+    if (!sched) {
+        size_t p = 0;
+        size_t h = 0;
+        _gcc_scan_regs(body, &p, &h);
+        t.pseudo = p;
+        t.hard = h;
+    }
+    // `;; Loop N` immediately followed by `;; header H`.
+    uset<size_t> loopIds;
+    for 0..len(lines) : i {
+        string a = trim(string(lines[i]));
+        if (!starts_with(a, string(";; Loop "))) { continue; }
+        if (i + 1 >= len(lines)) { continue; }
+        if (!contains(string(lines[i + 1]), string("header "))) { continue; }
+        add(loopIds, _num_at(a, 8));
+    }
+    t.loops = len(loopIds);
+    return t;
+}
+
+function _gcc_cell(size_t v, size_t prev, bool has_prev) -> string {
+    if (v == NPOS) { return _rj("-", 9); }
+    if (!has_prev || prev == NPOS || v == prev) { return _rj(`{v}`, 9); }
+    if (v > prev) { return _rj(`{v}+{v - prev}`, 9); }
+    return _rj(`{v}-{prev - v}`, 9);
+}
+
+// gcc's own pipeline, phase by phase, in the same shape as Phorm's.
+function gcc_phase_table(string dir, string kernel, string fn,
+                         bool only_changed) -> void {
+    if (!is_dir(dir)) { return; }
+    FsResult<Array<DirEntry>> ls = list_dir(dir);
+    if (ls.tag == FsResult<Array<DirEntry>>::error) { return; }
+
+    size_t[] nums;
+    string[] passes;
+    string[] paths;
+    for ls.ok : e {
+        size_t n = 0;
+        string p;
+        if (!_gcc_dump_id(e.name, kernel, 'r', &n, &p)) { continue; }
+        push(nums, n);
+        push(passes, p);
+        push(paths, `{dir}/{e.name}`);
+    }
+    if (empty(nums)) { return; }
+    for 0..len(nums) : i {
+        for (size_t j = i + 1; j < len(nums); ++j) {
+            if (nums[j] < nums[i]) {
+                swap(nums, i, j);
+                swap(passes, i, j);
+                swap(paths, i, j);
+            }
+        }
+    }
+
+    string[] hs;
+    push(hs, string("insns"));
+    push(hs, string("pseudo"));
+    push(hs, string("hard"));
+    push(hs, string("sfp"));
+    push(hs, string("lp"));
+    string hdr = _lj("gcc RTL pass", 34);
+    for hs : h { hdr += _rj(h, 9); }
+    print(`\n{hdr}`);
+    print(repeat("-", 34 + 9 * len(hs)));
+
+    GccStats prev;
+    bool has_prev = false;
+    size_t peak = 0;
+    for 0..len(paths) : i {
+        GccStats t = gcc_pass_stats(paths[i], fn);
+        if (!t.valid) { continue; }
+        string label = `{nums[i]} {passes[i]}`;
+        if (len(label) > 34) { label = substr(label, 0, 34); }
+
+        // Not every gcc dump prints the WHOLE function. Verified: 370r.final
+        // lists 3 RTL insns for cp_step, a function that emits 9 assembly
+        // instructions, so the late dumps are not complete listings. Such a dump
+        // is textually indistinguishable from a pass that deleted half the code.
+        // A dump holding under half the
+        // largest count seen so far is printed but marked, and deliberately does
+        // NOT become the baseline for the next delta, so one incomplete listing
+        // cannot corrupt the rest of the column.
+        if (peak > 0 && t.insns * 2 < peak) {
+            string row = _lj(label, 34);
+            row += _gcc_cell(t.insns, 0, false);
+            row += _gcc_cell(t.pseudo, 0, false);
+            row += _gcc_cell(t.hard, 0, false);
+            row += _gcc_cell(t.sfp, 0, false);
+            row += _gcc_cell(t.loops, 0, false);
+            print(`{row}   ? incomplete listing, NOT a code change`);
+            continue;
+        }
+        if (t.insns > peak) { peak = t.insns; }
+
+        bool same = has_prev && t.insns == prev.insns && t.pseudo == prev.pseudo
+                 && t.hard == prev.hard && t.sfp == prev.sfp && t.loops == prev.loops;
+        if (only_changed && same) { prev = t; continue; }
+
+        string row = _lj(label, 34);
+        row += _gcc_cell(t.insns, prev.insns, has_prev);
+        row += _gcc_cell(t.pseudo, prev.pseudo, has_prev);
+        row += _gcc_cell(t.hard, prev.hard, has_prev);
+        row += _gcc_cell(t.sfp, prev.sfp, has_prev);
+        row += _gcc_cell(t.loops, prev.loops, has_prev);
+        print(row);
+        prev = t;
+        has_prev = true;
+    }
+    print("\n  `sfp` counts memory operands annotated with the stack frame pointer,");
+    print("  i.e. spill-slot accesses; `pseudo` goes to 0 when reload assigns.");
+    print("  `lp` alternates between a count and 0 because only SOME dumps print the");
+    print("  `;; Loop N` notes it is read from -- a 0 means that dump did not state a");
+    print("  loop structure, not that gcc had stopped seeing one.");
+}
+
+// gcc's OWN loop analysis, for cross-checking ours.
+//
+// Sliced to the FUNCTION: one .cpp holds several kernels (loop_algebra has four), so the unsliced form
+// reports every function's loops as if they were this one's -- and IRA prints
+// its table twice, so identical records are folded rather than listed twice.
+function gcc_loop_table(string path, string fn) -> GccLoop[] {
+    GccLoop[] out;
+    string slice = gcc_function_slice(path, fn);
+    if (empty(slice)) { return out; }
+    GccLoop cur;
+    bool open = false;
+    for split(slice, '\n') : lv {
+        string t = trim(string(lv));
+        if (starts_with(t, string(";; Loop "))) {
+            cur = GccLoop();
+            cur.id = _num_at(t, 8);
+            open = true;
+            continue;
+        }
+        if (!open) { continue; }
+        size_t h = find(t, string("header "));
+        if (h != NPOS) { cur.header = _num_at(t, h + 7); continue; }
+        size_t d = find(t, string("depth "));
+        if (d != NPOS) { cur.depth = _num_at(t, d + 6); continue; }
+        size_t n = find(t, string("nodes:"));
+        if (n != NPOS) {
+            cur.nodes = len(asm_tokens_ws(substr(t, n + 6, len(t) - n - 6)));
+            bool dup = false;
+            for out : L {
+                if (L.id == cur.id && L.header == cur.header
+                    && L.depth == cur.depth && L.nodes == cur.nodes) { dup = true; }
+            }
+            if (!dup) { push(out, cur); }
+            open = false;
+        }
+    }
+    return out;
+}
+
+// Surface the DECISIONS gcc records in its tree (GIMPLE) dumps.
+//
+// gcc narrates the reasoning RTL can only show the result of: evrp prints
+// `Folding predicate h_29 < 0 to 0` when value-range propagation kills a
+// branch, and the ivopts/sccp dumps name the induction variables they rewrite.
+// Those are the two questions that keep coming up against this compiler --
+// "why did that test vanish?" and "what did it strength-reduce?".
+function _gcc_decision_label(string_view line) -> string {
+    if (contains(line, "Folding predicate ") && contains(line, " to ")) {
+        return "folded branch";
+    }
+    string_view t = trim(line);
+    if ((starts_with(t, "Range for ") || starts_with(t, "range for ")
+         || starts_with(t, "Global Range for ")
+         || starts_with(t, "Global range for "))
+        && contains(t, ":")) {
+        return "range";
+    }
+    // `Rewriting use ` and not a bare `Rewriting`: the points-to solver prints
+    // "Rewriting constraints and unifying variables" in ealias/alias/pre, which
+    // is alias analysis and not an induction variable at all; a loose test
+    // reports those lines as IV rewrites, a confident wrong answer to "what did
+    // it strength-reduce?".
+    if (contains(line, "Rewriting use ")
+        || contains(line, "Selected IV set")
+        || contains(line, "Replacing exit test")) {
+        return "IV rewrite";
+    }
+    // The inline decision, both halves. `optimized:  Inlining <callee> into
+    // <caller>.` is a yes; `missed:` + `inline` is a no, and gcc states the
+    // reason in the same line. This is the decision most cross-language
+    // questions here turn on, and it is worth both halves because the NOs are
+    // the informative ones: on walkoset, early inline declines `advance` (growth)
+    // and `_os_advance_slow` into it (cold), so gcc arrives at a split fast/slow
+    // path on its own and only then inlines the fast half into the walk.
+    // BOTH spellings of the yes: early inline prints `Inlining X into Y.`, the
+    // IPA pass prints `Inlined X into Y which now has time ... size ...`. The
+    // ` into ` is what makes this a decision rather than one of the `Inlining X
+    // to Y with frequency` notes that repeat it.
+    if ((contains(line, "Inlining ") || contains(line, "Inlined "))
+        && contains(line, " into ")) {
+        return "inlined";
+    }
+    if (contains(line, "missed:") && contains(line, "inline")) {
+        return "inline declined";
+    }
+    return "";
+}
+
+function gcc_tree_decisions(string dir, string kernel) -> void {
+    if (!is_dir(dir)) { return; }
+    FsResult<Array<DirEntry>> ls = list_dir(dir);
+    if (ls.tag == FsResult<Array<DirEntry>>::error) { return; }
+
+    size_t[] nums;
+    string[] passes;
+    string[] paths;
+    for ls.ok : e {
+        size_t n = 0;
+        string p;
+        // Filtered by KERNEL: the tree dumps in the directory accumulate across
+        // kernels, so an unfiltered
+        // scan attributes another kernel's decisions to this one.
+        //
+        // TREE and IPA both, because the INLINE decision lives in the IPA half
+        // and the tree numbering skips straight over it (006..060, then 105..).
+        if (!_gcc_dump_id(e.name, kernel, 't', &n, &p)
+            && !_gcc_dump_id(e.name, kernel, 'i', &n, &p)) { continue; }
+        push(nums, n);
+        push(passes, p);
+        push(paths, `{dir}/{e.name}`);
+    }
+    if (empty(nums)) { return; }
+    for 0..len(nums) : i {
+        for (size_t j = i + 1; j < len(nums); ++j) {
+            if (nums[j] < nums[i]) {
+                swap(nums, i, j);
+                swap(passes, i, j);
+                swap(paths, i, j);
+            }
+        }
+    }
+
+    string[] seen;
+    bool titled = false;
+    for 0..len(paths) : i {
+        FsResult<string> rt = read_text(paths[i]);
+        if (rt.tag == FsResult<string>::error) { continue; }
+        for split(rt.ok, '\n') : lv {
+            string label = _gcc_decision_label(lv);
+            if (empty(label)) { continue; }
+            string_view text = trim(lv);
+            // gcc prefixes its inline narration with `file:line:col: optimized: `
+            // or `: missed: `. Cut to that marker: the prefix is the CALL SITE,
+            // which the text already names, and keeping it pushes the caller --
+            // the half that says where the call went -- past the width limit.
+            size_t m = find(text, "optimized: ");
+            if (m == NPOS) { m = find(text, "missed: "); }
+            if (m != NPOS) { text = trim(substr(text, m, len(text) - m)); }
+            // Wider than the other decision classes need because an inline row
+            // carries two C++ signatures and gcc's reason for the verdict.
+            if (len(text) > 150) { text = substr(text, 0, 150); }
+            string key = `{passes[i]}|{text}`;
+            if (contains(seen, key)) { continue; }
+            push(seen, key);
+            if (!titled) {
+                print("\n  gcc TREE + IPA decisions (the reasoning RTL only shows the result of):");
+                titled = true;
+            }
+            print(`    {_lj(passes[i], 14)} {_lj(label, 14)} {text}`);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------
+
+function _cell(size_t v, size_t prev, bool has_prev) -> string {
+    if (!has_prev || v == prev) { return _rj(`{v}`, 9); }
+    if (v > prev) { return _rj(`{v}+{v - prev}`, 9); }
+    return _rj(`{v}-{prev - v}`, 9);
+}
+
+function _headers() -> string[] {
+    string[] h;
+    push(h, string("blk"));     push(h, string("lp"));     push(h, string("instrs"));
+    push(h, string("phi"));     push(h, string("copy"));   push(h, string("vreg"));
+    push(h, string("preg"));    push(h, string("sp/rl"));  push(h, string("stack"));
+    push(h, string("|hot-in")); push(h, string("hot-st")); push(h, string("hot-cp"));
+    push(h, string("hot-vr"));
+    return h;
+}
+
+function _cols(Traffic t) -> size_t[] {
+    size_t[] c;
+    push(c, t.blocks);     push(c, t.loops);     push(c, t.instrs);
+    push(c, t.phi);        push(c, t.copy);      push(c, t.vreg);
+    push(c, t.preg);       push(c, t.spillops);  push(c, t.stack);
+    push(c, t.hot_instrs); push(c, t.hot_stack); push(c, t.hot_copy);
+    push(c, t.hot_vreg);
+    return c;
+}
+
+// Spill traffic per phase, with the delta against the previous phase.
+//
+// The delta column answers "which pass introduced this traffic", the question
+// every spill investigation actually asks, and one that reading consecutive
+// dumps by eye answers badly.
+function print_phase_summary(PassSnap[] passes, bool only_changed) -> void {
+    string[] hs = _headers();
+    string hdr = _lj("phase", 28);
+    for hs : h { hdr += _rj(h, 9); }
+    print(hdr);
+    print(repeat("-", 28 + 9 * len(hs)));
+
+    size_t[] prev;
+    bool has_prev = false;
+    for passes : s {
+        if (empty(s.blocks)) { continue; }
+        size_t[] c = _cols(traffic_of(s.blocks));
+        bool changed = !has_prev;
+        if (has_prev) {
+            for 0..len(c) : i { if (c[i] != prev[i]) { changed = true; } }
+        }
+        if (only_changed && !changed) { continue; }
+        string row = _lj(len(s.name) > 28 ? substr(s.name, 0, 28) : s.name, 28);
+        for 0..len(c) : i { row += _cell(c[i], has_prev ? prev[i] : 0, has_prev); }
+        print(row);
+        prev = c;
+        has_prev = true;
+    }
+    print("");
+    print("  vreg is 0 after RegRewrite by construction (the rendering names physregs);");
+    print("  read vreg before it and preg after.");
+    print("  lp/hot-* are the compiler's own LoopAnalysis. It is not populated until the");
+    print("  first pass that needs it, so lp=0 on the earliest phases means 'not computed");
+    print("  yet', not 'no loops'. `#2`/`#3` mark the 2nd and 3rd RUN of a repeated pass.");
+}
+
+// State what was measured. A table whose flags are invisible hides a flag
+// drift, so the flags are printed, not assumed.
+function print_flags(string style, bool vectorize, const CcVariant variant) -> void {
+    print(`  {style}: {cc_flags_variant_text(style, vectorize, variant)}`);
+}
+
+function main(int argc, char** argv) -> int {
+    string_view[] cli = args_view(argc, argv);
+
+    ArgSpec[] specs;
+    push(specs, required(str_opt("kernel", 0,
+        "kernel base name; resolved in bench/kernels/<k>.phorm + cpp/<k>.cpp, else bench/cpp_std/<k>.{phorm,cpp}")));
+    push(specs, str_opt("phorm-fn", 0, "function to analyse on the Phorm side"));
+    push(specs, str_opt("cpp-fn", 0, "function to analyse on the C++ side"));
+    push(specs, repeatable(str_opt("phorm-env", 0,
+        "KEY=VALUE for the Phorm compile; repeatable, wins over the base env")));
+    push(specs, flag("gcc-passes", 0, "also collect gcc's per-pass RTL + TREE dumps"));
+    push(specs, flag("no-clang", 0, "skip the clang column"));
+    push(specs, flag("vectorize", 0, "keep the auto-vectorizer ON (default: scalar)"));
+    push(specs, flag("dump-ir", 0, "print the listing, not just the tables"));
+    push(specs, flag("passes", 0,
+        "per-phase table: the Phorm IR after EVERY pass, via PHORM_DUMP_PASS_FN"));
+    push(specs, str_opt("pass-filter", 0,
+        "with --passes, only phases whose name contains this"));
+    push(specs, flag("all-phases", 0,
+        "with --passes, list every phase, not only the ones that changed a number"));
+    push(specs, str_opt("ab", 0,
+        "FLAG: compare the Phorm column with FLAG=0 against FLAG=1"));
+    push(specs, flag("mir", 0,
+        "with --passes, include clang's MACHINE passes (regalloc / spiller / rewriter)"));
+    push(specs, flag("ref-ub", 0,
+        "build the references WITHOUT -fwrapv (C's signed-overflow UB): how much of a gap is that"));
+    push(specs, repeatable(str_opt("ref-flag", 0,
+        "a flag appended to the references' set (e.g. -mprefer-vector-width=512); repeatable")));
+
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`codegen_compare: {parsed.error}`);
+        return 2;
+    }
+    ArgResult r = parsed.ok;
+
+    string kernel = get_str_or(r, "kernel", "");
+    string cpp_fn = get_str_or(r, "cpp-fn", "");
+    if (empty(cpp_fn)) { cpp_fn = kernel; }
+    string phorm_fn = get_str_or(r, "phorm-fn", "");
+    if (empty(phorm_fn)) { phorm_fn = cpp_fn; }
+    bool vectorize = get_flag(r, "vectorize");
+    bool gcc_passes = get_flag(r, "gcc-passes");
+    bool no_clang = get_flag(r, "no-clang");
+    CcVariant variant;
+    variant.ub = get_flag(r, "ref-ub");
+    // A repeatable option lands in ArgResult::multi (see phorm-env below).
+    if (contains(r.multi, string_view("ref-flag"))) {
+        for get(r.multi, string_view("ref-flag")) : rf { push(variant.extra, string(*rf)); }
+    }
+
+    // Resolve the corpus ONCE, up front, and fail LOUDLY. Deferring it to the first
+    // build turns "no such kernel" into "no C++ counterpart ()" with an empty path,
+    // and an ambiguous name into a silent pick between two corpora.
+    Corpus corp = corpus_for(kernel);
+    if (!empty(corp.err)) {
+        print(`codegen_compare: {corp.err}`);
+        return 2;
+    }
+
+    if (!is_dir(OUTDIR)) { must(mkdir(OUTDIR)); }
+
+    print(`### codegen_compare :: {kernel} [corpus {corp.name}] (phorm fn {phorm_fn}, c++ fn {cpp_fn})`);
+    print("  flags (shared with native.phorm / disasm.phorm via native_cc):");
+    print_flags("gcc", vectorize, variant);
+    if (!no_clang) { print_flags("clang", vectorize, variant); }
+
+    // --- Phorm ---
+    string[] ek;
+    string[] ev;
+    // A repeatable option lands in ArgResult::multi; there is no dedicated
+    // accessor, so read the map directly.
+    if (contains(r.multi, string_view("phorm-env"))) {
+        string_view[] envs = get(r.multi, string_view("phorm-env"));
+        for envs : e {
+            string kv = e;
+            size_t eq = find(kv, string("="));
+            // A bare KEY means KEY=1.
+            if (eq == NPOS) { push(ek, kv); push(ev, string("1")); }
+            else {
+                push(ek, substr(kv, 0, eq));
+                push(ev, substr(kv, eq + 1, len(kv) - eq - 1));
+            }
+        }
+    }
+    // --ab FLAG builds the Phorm column TWICE. The off side sets FLAG=0
+    // EXPLICITLY rather than leaving it unset: unset takes the flag's
+    // compiled-in default, so for a default-ON flag both columns would be the
+    // same configuration and every --ab run would silently compare a config
+    // against itself.
+    string ab = get_str_or(r, "ab", "");
+    string[] ph_labels;
+    string[] ph_paths;
+    if (empty(ab)) {
+        push(ph_labels, string("phorm"));
+        push(ph_paths, `{OUTDIR}/{kernel}.phorm.asm`);
+    } else {
+        push(ph_labels, `phorm[{ab}=0]`);
+        push(ph_paths, `{OUTDIR}/{kernel}.phorm.ab0.asm`);
+        push(ph_labels, `phorm[{ab}=1]`);
+        push(ph_paths, `{OUTDIR}/{kernel}.phorm.ab1.asm`);
+    }
+
+    string[] ph_ok_labels;
+    string[] ph_ok_paths;
+    for 0..len(ph_paths) : i {
+        string[] k = ek;
+        string[] v = ev;
+        if (!empty(ab)) {
+            push(k, flag_env_name(ab));
+            push(v, (i == 0) ? string("0") : string("1"));
+        }
+        string e = build_phorm(kernel, k, v, ph_paths[i], `{ph_paths[i]}.pressure.txt`, vectorize);
+        if (!empty(e)) { print(`  {ph_labels[i]}: SKIP -- {e}`); continue; }
+        print(`  {ph_labels[i]} asm -> {ph_paths[i]}`);
+        push(ph_ok_labels, ph_labels[i]);
+        push(ph_ok_paths, ph_paths[i]);
+    }
+    string ph_out = ph_paths[0];
+    string perr = empty(ph_ok_paths) ? string("all phorm builds failed") : string("");
+    if (!empty(perr)) { print(`  phorm: SKIP -- {perr}`); }
+
+    // --- gcc / clang ---
+    NativeBuild g = build_native(kernel, "gcc", gcc_passes, vectorize, variant);
+    if (empty(g.asm_path)) { print(`  gcc: SKIP -- {g.err}`); }
+    else { print(`  gcc asm   -> {g.asm_path}`); }
+    if (!empty(g.dump_err)) { print(`  gcc dumps: NOT collected -- {g.dump_err}`); }
+
+    NativeBuild c;
+    if (!no_clang) {
+        c = build_native(kernel, "clang", false, vectorize, variant);
+        if (empty(c.asm_path)) { print(`  clang: SKIP -- {c.err}`); }
+        else { print(`  clang asm -> {c.asm_path}`); }
+    }
+
+    // --- the headline comparison, measured identically on all three ---
+    string[] labels;
+    Analysis[] rows;
+    bool dump_ir = get_flag(r, "dump-ir");
+    for 0..len(ph_ok_paths) : i {
+        FsResult<string> t = read_text(ph_ok_paths[i]);
+        if (t.tag != FsResult<string>::ok) { continue; }
+        push(labels, ph_ok_labels[i]);
+        push(rows, analyse(t.ok, phorm_fn, false, ph_ok_labels[i]));
+        if (dump_ir && rows[len(rows) - 1].found) {
+            string ttl = `{ph_ok_labels[i]} :: {phorm_fn} [final]`;
+            render_asm_ir(build_cfg(extract_function(t.ok, phorm_fn, false), false),
+                          false, ttl);
+        }
+    }
+    if (!empty(g.asm_path)) {
+        FsResult<string> t = read_text(g.asm_path);
+        if (t.tag == FsResult<string>::ok) {
+            push(labels, string("gcc"));
+            push(rows, analyse(t.ok, cpp_fn, true, "gcc"));
+            if (dump_ir && rows[len(rows) - 1].found) {
+                render_asm_ir(build_cfg(extract_function(t.ok, cpp_fn, true), true),
+                              true, `gcc :: {cpp_fn} [final]`);
+            }
+        }
+    }
+    if (!empty(c.asm_path)) {
+        FsResult<string> t = read_text(c.asm_path);
+        if (t.tag == FsResult<string>::ok) {
+            push(labels, string("clang"));
+            push(rows, analyse(t.ok, cpp_fn, true, "clang"));
+            if (dump_ir && rows[len(rows) - 1].found) {
+                render_asm_ir(build_cfg(extract_function(t.ok, cpp_fn, true), true),
+                              true, `clang :: {cpp_fn} [final]`);
+            }
+        }
+    }
+    if (!empty(rows)) { print_summary(labels, rows); }
+
+    // The pressure pair belongs beside the traffic numbers, not behind a flag:
+    // it is what decides whether a spill-traffic difference is allocator quality
+    // or a harder input. Under --passes the per-pass branch prints it instead,
+    // after the gcc dumps it needs, so it is not printed twice.
+    if (!get_flag(r, "passes") && !empty(ph_ok_paths)) {
+        FsResult<string> pt = read_text(`{ph_ok_paths[0]}.pressure.txt`);
+        if (pt.tag == FsResult<string>::ok) {
+            print_pressure_comparison(pt.ok, phorm_fn, `{OUTDIR}/gcc`, kernel, cpp_fn);
+        }
+    }
+
+    // gcc's own loop analysis, for cross-checking the reconstruction above.
+    // Only the FIRST allocator dump is read: they all state the same loop
+    // structure, and printing one keeps this a cross-check rather than a dump.
+    if (gcc_passes && !empty(g.asm_path)) {
+        string gd = `{OUTDIR}/gcc`;
+        FsResult<Array<DirEntry>> gls = list_dir(gd);
+        if (gls.tag == FsResult<Array<DirEntry>>::ok) {
+            string[] ra;
+            for gls.ok : e {
+                if (!starts_with(e.name, `{kernel}.`)) { continue; }
+                if (ends_with(e.name, string("r.ira")) || ends_with(e.name, string("r.reload"))
+                    || ends_with(e.name, string("r.lra"))) { push(ra, e.name); }
+            }
+            sort(ra);
+            if (!empty(ra)) {
+                GccLoop[] tbl = gcc_loop_table(`{gd}/{ra[0]}`, cpp_fn);
+                if (!empty(tbl)) {
+                    string s;
+                    for tbl : L {
+                        if (!empty(s)) { s += string(", "); }
+                        s += `L{L.id} d={L.depth} hdr={L.header} n={L.nodes}`;
+                    }
+                    print(`\n  gcc's own loop table ({ra[0]}): {s}`);
+                }
+            }
+        }
+    }
+
+    // --- per-phase table ---
+    if (get_flag(r, "passes")) {
+        string pp = `{OUTDIR}/{kernel}.phorm.passes.txt`;
+        string err = build_phorm_passes(kernel, phorm_fn, ek, ev, pp, vectorize);
+        if (!empty(err)) { print(`\n### phorm passes -- SKIP: {err}`); return 0; }
+
+        FsResult<string> rt = read_text(pp);
+        if (rt.tag == FsResult<string>::error) {
+            print(`\n### phorm passes -- cannot read {pp}: {rt.error}`);
+            return 0;
+        }
+        PassSnap[] ph = parse_pass_dump(rt.ok, phorm_fn);
+        string pf = get_str_or(r, "pass-filter", "");
+        if (!empty(pf)) {
+            PassSnap[] keep;
+            for ph : s { if (contains(s.name, pf)) { push(keep, s); } }
+            ph = keep;
+        }
+        if (empty(ph)) {
+            print(`\n### phorm passes -- no phases matched (is --phorm-fn right? tried {phorm_fn})`);
+        } else {
+            print(`\n### phorm :: {phorm_fn} -- {len(ph)} phases`);
+            print_phase_summary(ph, !get_flag(r, "all-phases"));
+            if (dump_ir) {
+                for ph : s { render_pass_ir(s.blocks, `phorm [{s.name}] {phorm_fn}`); }
+            }
+        }
+
+        // clang's per-pass dump. Written, not parsed -- see build_clang_passes.
+        if (!no_clang) {
+            bool mir = get_flag(r, "mir");
+            string cp = `{OUTDIR}/clang/{kernel}.after_all`;
+            if (mir) { cp += string("_mir"); }
+            cp += string(".txt");
+            string cerr = build_clang_passes(kernel, mir, vectorize, variant, cp);
+            if (!empty(cerr)) { print(`\n  clang passes: SKIP -- {cerr}`); }
+            else {
+                string what = mir ? string("IR + MACHINE")
+                                  : string("IR only, pass --mir for regalloc");
+                print(`\n  clang per-pass dump ({what}): {cp}`);
+            }
+        }
+        // gcc's half of the per-pass view. Needs the TREE dumps, which only
+        // --gcc-passes asks for: -fdump-tree-all alone is ~250 files per
+        // kernel, so it is not on by default.
+        if (gcc_passes) {
+            string gd = `{OUTDIR}/gcc`;
+            FsResult<Array<DirEntry>> gls = list_dir(gd);
+            if (gls.tag == FsResult<Array<DirEntry>>::ok) {
+                size_t nr = 0;
+                size_t nt = 0;
+                size_t ni = 0;
+                for gls.ok : e {
+                    size_t n = 0;
+                    string p;
+                    if (_gcc_dump_id(e.name, kernel, 'r', &n, &p)) { ++nr; }
+                    else if (_gcc_dump_id(e.name, kernel, 't', &n, &p)) { ++nt; }
+                    else if (_gcc_dump_id(e.name, kernel, 'i', &n, &p)) { ++ni; }
+                }
+                print(`\n  gcc per-pass RTL dumps: {nr}   TREE dumps: {nt}   IPA dumps: {ni}`);
+                gcc_phase_table(gd, kernel, cpp_fn, !get_flag(r, "all-phases"));
+                gcc_tree_decisions(gd, kernel);
+            }
+        }
+
+        // LAST, because it needs the gcc dumps the block above produces.
+        print_pressure_comparison(rt.ok, phorm_fn, `{OUTDIR}/gcc`, kernel, cpp_fn);
+        print(`\n  phorm per-pass dump: {pp}`);
+    }
+
+    return 0;
+}

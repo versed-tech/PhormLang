@@ -1,0 +1,80 @@
+// mustfix -- wraps in `must(...)` the calls the compiler reports as dropping a value that must be
+// used ("'f' returns a 'T' that nothing uses"), for the functions named with --call: the calls
+// whose failure, where they stand, is a broken invariant (a test's scratch file, an internal
+// BLAS call whose dimensions the algorithm computed), so a failure panics naming its error
+// instead of vanishing.
+//
+//   phorm -O2 tools/mustfix.phorm --call write_text --call mkdir --plan OUT [--only PATH] [--exclude PATH]...
+//   phorm -O2 tools/mustfix.phorm --call ... --apply [--plan OUT] ...
+//
+// The files, the in-process compile, the plan and the edits' application are sitefix's; this
+// tool is its finder. A site is the call node whose callee starts where the warning points:
+// written `f(` ... `)` from there, and not a method call (`x.f(...)`, whose wrapping would not
+// start at the name) -- anything else is skipped, for a hand to fix. The file must see
+// result's `must` (std imports it).
+import std;
+import args;
+import ast;
+import compiler;
+import sitefix;
+
+// The name a discarded-value warning gives, or "" when `msg` is not one.
+function discarded_name(const string msg) -> string {
+    if (!contains(msg, "' that nothing uses") || len(msg) < 2 || msg[0] != '\'') { return ""; }
+    const size_t close = find(msg, '\'', 1);
+    return close == NPOS ? "" : substr(msg, 1, close - 1);
+}
+
+// The call whose callee starts at line:col, or -1.
+function call_at(const AstBundle* a, int line, int col) -> int {
+    for a.nodes : n, i {
+        if (n.body.tag == NodeBody::Call && n.body.Call.callee >= 0) {
+            const Node* callee = &a.nodes[n.body.Call.callee];
+            if (callee.start.line == line && callee.start.col == col) { return int(i); }
+        }
+    }
+    return -1;
+}
+
+function must_sites(const string path, const string src, const CompileResult* r, const string[] calls, Edit[]* edits,
+                    string* report) -> void {
+    const size_t[] starts = line_starts(src);
+    for r.diagnostics : d {
+        const string name = discarded_name(d.message);
+        if (empty(name) || find(calls, name) == NPOS) {
+            continue;
+        }
+        const string where = `{path}:{d.start_line}:{d.start_col}`;
+        const int call = call_at(&r.ast, d.start_line, d.start_col);
+        if (call < 0) {
+            *report << `SKIP {where}: no call's callee starts there ({d.message})\n`;
+            continue;
+        }
+        const Node* n = &r.ast.nodes[call];
+        const size_t at = starts[d.start_line - 1] + size_t(d.start_col - 1);
+        const size_t past = starts[n.end_.line - 1] + size_t(n.end_.col - 1);
+        if (past > len(src) || at + len(name) >= past || substr(src, at, len(name)) != name || src[past - 1] != ')') {
+            *report << `SKIP {where}: the source there is not written \`{name}(...)\`\n`;
+            continue;
+        }
+        size_t before = at;
+        while (before > 0 && (src[before - 1] == ' ' || src[before - 1] == '\t')) { --before; }
+        if (before > 0 && src[before - 1] == '.') {
+            *report << `SKIP {where}: a method call, wrapped by hand\n`;
+            continue;
+        }
+        Edit e;
+        e.at = at;
+        e.past = past;
+        e.repl = "must(" + substr(src, at, past - at) + ")";
+        e.kind = "wrapped";
+        e.note = name;
+        e.line = d.start_line;
+        e.col = d.start_col;
+        push(*edits, e);
+    }
+}
+
+function main(int argc, char** argv) -> int {
+    return sitefix_main("mustfix", argc, argv, "call", "wrap the dropped values of this function", must_sites);
+}

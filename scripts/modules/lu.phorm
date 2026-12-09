@@ -1,0 +1,425 @@
+// lu -- LU factorization with partial pivoting and its solves (the dense solve an implicit step
+// needs): ?laswp, ?getrf, ?getrs, ?gesv, f64 and f32.
+//
+// Ports of LAPACK's (lapack-netlib/SRC dlaswp, dgetrf2, dgetrf, dgetrs, dgesv): the same pivoting,
+// the same recursive panel (getrf2), the same blocking (getrf's panels of GETRF_NB = 64 columns,
+// ILAENV's choice for DGETRF), the same order of operations, BLAS's part through this library's
+// trsm and gemm. Both layouts, written once over a matrix's row and column steps (blas's row_step /
+// col_step) rather than LAPACKE's transposed copies: a row-major factorization is the column-major
+// one of the same matrix, its row interchanges contiguous.
+//
+// Argument order and positions are LAPACKE's, then work and lwork (?getrf_work_size,
+// ?getrs_work_size, ?gesv_work_size; a null work allocates it). What a routine reports: ok(0),
+// bad_shape for an argument by its position, singular(i) for LAPACK's info > 0 -- U(i, i) exactly
+// zero, i 1-based, the factorization completed (a solve is not attempted). A pivot index in ipiv is
+// 0-based (LAPACK's is 1-based): row i was interchanged with row ipiv[i].
+//
+// LAPACK is Copyright (c) 1992-2023 The University of Tennessee and The University of
+// Tennessee Research Foundation; (c) 2000-2023 The University of California Berkeley;
+// (c) 2006-2023 The University of Colorado Denver; distributed under the modified BSD
+// license in lapack-netlib/LICENSE.
+import result;   // BlasResult
+import string;   // ldb_fault's reason
+import math;     // fabs
+import blas;
+
+const i64 GETRF_NB = 64;     // getrf's panel width: ILAENV(1, 'DGETRF') in reference LAPACK
+// getrf2's base: a column-major panel this narrow or narrower is getf2's, whole. Measured over
+// 4 / 8 / 16 / 32: 8 is fastest in
+// every getrf cell, both precisions -- against recursing to single columns, dgetrf 32 / 64 / 128
+// -43 / -30 / -18%, sgetrf -49 / -37 / -22%, 1024 -2%; 16 and 32 less so, 4 slower than 8.
+const i64 GETF2_NB = 8;
+// The row-major panel's (getf2_right), and the tallest it takes: a taller one has ger update
+// each of its many rows with an axpy of a few elements, and the recursion's trsm and gemm do
+// those better. Measured as GETF2_NB was: width 8 (of 8 / 16 / 32) and a cap of 64 rows (of
+// none / 64 / 128) -- dgetrf_row 32 / 64 / 128 -43 / -26 / -5%; uncapped, 256 / 512 / 1024
+// were +6 / +11 / +5%, capped noise.
+const i64 GETF2_ROWS_NB = 8;
+const i64 GETF2_ROWS_MAX_M = 64;
+
+// A(i, j)'s address, `rs` and `cs` the steps between A's rows and its columns.
+#inline function<T> at(T* a, i64 rs, i64 cs, i64 i, i64 j) -> T* { return a +@ (i * rs + j * cs); }
+
+// ---- laswp --------------------------------------------------------------------------------
+
+// Row interchanges on the n columns of A (LAPACK's DLASWP, 0-based): for each i from k1 to k2
+// inclusive, row i with row ipiv[k1 + (i - k1) incx]; with incx < 0 the rows run from k2 down to
+// k1, the pivots read in that order -- what undoes them. A row-major A swaps whole rows, each
+// contiguous. A column-major one takes one column at a time, every interchange applied within it
+// before the next: DLASWP's 32-column blocks walk 32 columns lda apart for each interchange, and
+// measure 29% of a column-major dgetrf at n = 1024 (13.5 of 46.9 ms). An interchange is
+// exact, so the order cannot change a bit of the result.
+export function<T> laswp(Layout layout, i64 n, T* a, i64 lda, i64 k1, i64 k2, const i64* ipiv, i64 incx) -> void {
+    if (incx == 0 || n <= 0) { return; }
+    const i64 rows = k2 - k1 + 1;
+    const i64 inc = incx > 0 ? incx : -incx;
+    if (layout == Layout::RowMajor) {
+        for 0..rows : q {
+            const i64 i = incx > 0 ? k1 + q : k2 - q;
+            const i64 ip = ipiv[k1 + (incx > 0 ? q : rows - 1 - q) * inc];
+            if (ip != i) { vswap(n, a +@ i * lda, 1, a +@ ip * lda, 1); }
+        }
+        return;
+    }
+    for 0..n : j {
+        T* col = a +@ j * lda;
+        for 0..rows : q {
+            const i64 i = incx > 0 ? k1 + q : k2 - q;
+            const i64 ip = ipiv[k1 + (incx > 0 ? q : rows - 1 - q) * inc];
+            if (ip != i) {
+                const T t = col[i];
+                col[i] = col[ip];
+                col[ip] = t;
+            }
+        }
+    }
+}
+// LAPACKE_dlaswp's positions (1 layout, 2 n, 3 a, 4 lda, 5 k1, 6 k2, 7 ipiv, 8 incx).
+#inline function<T> laswp_checked(Layout layout, i64 n, T* a, i64 lda, i64 k1, i64 k2, const i64* ipiv,
+                                  i64 incx) -> BlasResult {
+    if (n < 0) { return bad_argument(2, "n < 0"); }
+    if (k1 < 0) { return bad_argument(5, "k1 < 0"); }
+    if (k2 < k1) { return bad_argument(6, "k2 < k1"); }
+    const i64 need = layout == Layout::ColMajor ? k2 + 1 : n;
+    if (lda < (need > 1 ? need : 1)) { return bad_argument(4, "lda < max(1, a stored row or column of A)"); }
+    laswp(layout, n, a, lda, k1, k2, ipiv, incx);
+    return BlasResult::ok(0);
+}
+export function dlaswp(Layout layout, i64 n, double* a, i64 lda, i64 k1, i64 k2, const i64* ipiv,
+                       i64 incx) -> BlasResult {
+    return laswp_checked(layout, n, a, lda, k1, k2, ipiv, incx);
+}
+export function slaswp(Layout layout, i64 n, float* a, i64 lda, i64 k1, i64 k2, const i64* ipiv,
+                       i64 incx) -> BlasResult {
+    return laswp_checked(layout, n, a, lda, k1, k2, ipiv, incx);
+}
+
+// ---- getrf --------------------------------------------------------------------------------
+
+// The n entries x, inc apart, below a nonzero pivot piv, divided by it: scaled by its reciprocal,
+// or divided one by one when piv is below the safe minimum and the reciprocal would overflow
+// (LAPACK's DGETF2 and DGETRF2).
+#inline function<T> scale_below_pivot(i64 n, T piv, T* x, i64 inc) -> void {
+    if (fabs(piv) >= sfmin_of(T(0))) {
+        vscal(n, T(1) / piv, x, inc);
+    } else {
+        for 0..n : i { x[i * inc] /= piv; }
+    }
+}
+
+// The unblocked panel below getrf2's recursion (OpenBLAS's getf2_k.c order, left-looking): for
+// each column j, the interchanges so far applied to it, its top j entries solved by L's rows (one
+// dot each), the rest updated by one gemv of the columns to its left, then pivoted on its largest
+// entry (the first of equals) and scaled by its reciprocal -- divided, below the safe minimum, as
+// LAPACK's DGETF2 and getrf2's single column do. A narrow panel this way is a few kernel calls a
+// column, where getrf2 recursing to single columns spends two laswp, a trsm and a gemm around
+// a few dozen flops each step. ok(info) as getrf2's; ipiv 0-based from A's top.
+function<T> getf2_left(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv) -> BlasResult {
+    const i64 rs = row_step(layout, lda);
+    const i64 cs = col_step(layout, lda);
+    int info = 0;
+    for 0..n : j {
+        T* b = at(a, rs, cs, 0, j);
+        const i64 len = minv(j, m);
+        for 0..len : i {
+            const i64 ip = ipiv[i];
+            if (ip != i) {
+                const T t = b[i * rs];
+                b[i * rs] = b[ip * rs];
+                b[ip * rs] = t;
+            }
+        }
+        for 1..len : i { b[i * rs] -= vdot(i, at(a, rs, cs, i, 0), cs, b, rs); }
+        if (j >= m) { continue; }
+        if (j > 0) {
+            vgemv(layout, Transpose::NoTrans, m - j, j, T(-1), at(a, rs, cs, j, 0), lda, b, rs, T(1),
+                  b +@ j * rs, rs)!;
+        }
+        const i64 p = j + viamax(m - j, b +@ j * rs, rs);
+        ipiv[j] = p;
+        const T piv = b[p * rs];
+        if (piv == T(0)) {
+            if (info == 0) { info = int(j + 1); }
+            continue;
+        }
+        if (p != j) { vswap(j + 1, at(a, rs, cs, j, 0), cs, at(a, rs, cs, p, 0), cs); }
+        scale_below_pivot(m - j - 1, piv, b +@ (j + 1) * rs, rs);
+    }
+    return BlasResult::ok(info);
+}
+
+// The same panel in LAPACK's DGETF2 order, right-looking: for each column j, pivoted on its
+// largest entry (the first of equals), the WHOLE rows j and p interchanged, the entries below
+// the pivot scaled, and the trailing block updated by one rank-1 ger. The row-major panel's: its
+// interchanges and ger's updates are rows, contiguous there; only the pivot search and the scale
+// walk the column. ok(info) and ipiv as getf2_left's.
+function<T> getf2_right(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv) -> BlasResult {
+    const i64 rs = row_step(layout, lda);
+    const i64 cs = col_step(layout, lda);
+    const i64 mn = minv(m, n);
+    int info = 0;
+    for 0..mn : j {
+        T* d = at(a, rs, cs, j, j);
+        const i64 p = j + viamax(m - j, d, rs);
+        ipiv[j] = p;
+        const T piv = a[p * rs + j * cs];
+        if (piv != T(0)) {
+            if (p != j) { vswap(n, at(a, rs, cs, j, 0), cs, at(a, rs, cs, p, 0), cs); }
+            scale_below_pivot(m - j - 1, piv, d +@ rs, rs);
+        } else if (info == 0) {
+            info = int(j + 1);
+        }
+        if (j + 1 < mn) {
+            vger(layout, m - j - 1, n - j - 1, T(-1), d +@ rs, rs, d +@ cs, cs, at(a, rs, cs, j + 1, j + 1), lda)!;
+        }
+    }
+    return BlasResult::ok(info);
+}
+
+// The recursive panel factorization (LAPACK's DGETRF2): A m x n = P L U. One column: its largest
+// entry pivots (the first of equals), the rest scaled by its reciprocal, or divided when it is
+// below the safe minimum. Wider: the left half of min(m, n) columns factored, its interchanges
+// applied to the right half, the right half's top solved and its bottom updated, the bottom
+// factored, and its interchanges applied back to the left. ok(info): 0, or the 1-based column of
+// the first exactly-zero pivot.
+function<T> getrf2(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv, T* work, i64 lwork) -> BlasResult {
+    if (m == 0 || n == 0) { return BlasResult::ok(0); }
+    // Each layout its own order: a column-major panel left-looking (its columns contiguous), a
+    // row-major one right-looking (its rows).
+    if (layout == Layout::ColMajor && n <= GETF2_NB) { return getf2_left(layout, m, n, a, lda, ipiv); }
+    if (layout == Layout::RowMajor && n <= GETF2_ROWS_NB && m <= GETF2_ROWS_MAX_M) {
+        return getf2_right(layout, m, n, a, lda, ipiv);
+    }
+    const i64 rs = row_step(layout, lda);
+    const i64 cs = col_step(layout, lda);
+    if (m == 1) {
+        ipiv[0] = 0;
+        return BlasResult::ok(a[0] == T(0) ? 1 : 0);
+    }
+    if (n == 1) {
+        const i64 p = viamax(m, a, rs);
+        ipiv[0] = p;
+        if (a[p * rs] == T(0)) { return BlasResult::ok(1); }
+        if (p != 0) {
+            const T t = a[0];
+            a[0] = a[p * rs];
+            a[p * rs] = t;
+        }
+        scale_below_pivot(m - 1, a[0], a +@ rs, rs);
+        return BlasResult::ok(0);
+    }
+    const i64 mn = minv(m, n);
+    const i64 n1 = mn / 2;
+    const i64 n2 = n - n1;
+    T* a12 = at(a, rs, cs, 0, n1);
+    T* a21 = at(a, rs, cs, n1, 0);
+    T* a22 = at(a, rs, cs, n1, n1);
+    int info = getrf2(layout, m, n1, a, lda, ipiv, work, lwork)!;
+    laswp(layout, n2, a12, lda, 0, n1 - 1, ipiv, 1);
+    vtrsm(layout, Side::Left, Uplo::Lower, Transpose::NoTrans, UnitDiag::Unit, n1, n2, T(1), a, lda, a12, lda, work,
+          lwork)!;
+    vgemm(layout, Transpose::NoTrans, Transpose::NoTrans, m - n1, n2, n1, T(-1), a21, lda, a12, lda, T(1), a22, lda,
+          work, lwork)!;
+    const int info2 = getrf2(layout, m - n1, n2, a22, lda, ipiv +@ n1, work, lwork)!;
+    if (info == 0 && info2 > 0) { info = info2 + int(n1); }
+    for n1..mn : i { ipiv[i] += n1; }
+    laswp(layout, n1, a, lda, n1, mn - 1, ipiv, 1);
+    return BlasResult::ok(info);
+}
+
+// The blocked factorization (LAPACK's DGETRF): panels of GETRF_NB columns, each factored by
+// getrf2, its interchanges applied to the columns either side, the block row to its right solved
+// and the trailing matrix updated by one gemm. A matrix no wider than a panel is getrf2 whole.
+// ok(info) as getrf2's. `work` holds getrf_work_size's elements.
+function<T> getrf_core(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv, T* work, i64 lwork) -> BlasResult {
+    const i64 mn = minv(m, n);
+    if (GETRF_NB >= mn) { return getrf2(layout, m, n, a, lda, ipiv, work, lwork); }
+    const i64 rs = row_step(layout, lda);
+    const i64 cs = col_step(layout, lda);
+    int info = 0;
+    for (i64 j = 0; j < mn; j += GETRF_NB) {
+        const i64 jb = minv(mn - j, GETRF_NB);
+        const int iinfo = getrf2(layout, m - j, jb, at(a, rs, cs, j, j), lda, ipiv +@ j, work, lwork)!;
+        if (info == 0 && iinfo > 0) { info = iinfo + int(j); }
+        for j..minv(m, j + jb) : i { ipiv[i] += j; }
+        laswp(layout, j, a, lda, j, j + jb - 1, ipiv, 1);
+        if (j + jb < n) {
+            const i64 rest = n - j - jb;
+            laswp(layout, rest, at(a, rs, cs, 0, j + jb), lda, j, j + jb - 1, ipiv, 1);
+            vtrsm(layout, Side::Left, Uplo::Lower, Transpose::NoTrans, UnitDiag::Unit, jb, rest, T(1),
+                  at(a, rs, cs, j, j), lda, at(a, rs, cs, j, j + jb), lda, work, lwork)!;
+            if (j + jb < m) {
+                vgemm(layout, Transpose::NoTrans, Transpose::NoTrans, m - j - jb, rest, jb, T(-1),
+                      at(a, rs, cs, j + jb, j), lda, at(a, rs, cs, j, j + jb), lda, T(1),
+                      at(a, rs, cs, j + jb, j + jb), lda, work, lwork)!;
+            }
+        }
+    }
+    return BlasResult::ok(info);
+}
+
+// The work getrf needs: its largest trsm's and its largest gemm's, each bounded by the whole
+// shape (their work grows with every dimension).
+export function<T> getrf_work_size(T z, Layout layout, i64 m, i64 n) -> i64 {
+    if (m <= 0 || n <= 0) { return 0; }
+    const i64 mn = minv(m, n);
+    return maxv(vtrsm_work(z, layout, Side::Left, mn, n),
+                vgemm_work(z, layout, Transpose::NoTrans, Transpose::NoTrans, m, n, mn));
+}
+export function dgetrf_work_size(Layout layout, i64 m, i64 n) -> i64 { return getrf_work_size(0.0, layout, m, n); }
+export function sgetrf_work_size(Layout layout, i64 m, i64 n) -> i64 { return getrf_work_size(0.0f, layout, m, n); }
+
+// Why lda does not fit an m x n A in `layout`, at `position`, or ok.
+function lda_args(Layout layout, i64 m, i64 n, i64 lda, int position) -> BlasResult {
+    const i64 need = layout == Layout::ColMajor ? m : n;
+    if (lda < (need > 1 ? need : 1)) {
+        return bad_argument(position, layout == Layout::ColMajor ? "lda < max(1, m)" : "lda < max(1, n)");
+    }
+    return BlasResult::ok(0);
+}
+
+// The outcome of a factorization's info.
+function factored(int info) -> BlasResult {
+    if (info > 0) { return BlasResult::error(SolveError::singular(info)); }
+    return BlasResult::ok(0);
+}
+
+// A = P L U (LAPACKE_dgetrf's positions: 1 layout, 2 m, 3 n, 4 a, 5 lda, 6 ipiv; then 7 work,
+// 8 lwork). ipiv holds min(m, n) entries.
+#inline function<T> getrf(Layout layout, i64 m, i64 n, T* a, i64 lda, i64* ipiv, T* work, i64 lwork) -> BlasResult {
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    lda_args(layout, m, n, lda, 5)!;
+    const i64 need = getrf_work_size(T(0), layout, m, n);
+    if (work !=@ null && lwork < need) { return bad_argument(8, "lwork below the work size"); }
+    if (m == 0 || n == 0) { return BlasResult::ok(0); }
+    Workspace<T> ws = Workspace(work, need);
+    return factored(getrf_core(layout, m, n, a, lda, ipiv, ws.p, need)!);
+}
+export function dgetrf(Layout layout, i64 m, i64 n, double* a, i64 lda, i64* ipiv, double* work,
+                       i64 lwork) -> BlasResult {
+    return getrf<double>(layout, m, n, a, lda, ipiv, work, lwork);
+}
+export function sgetrf(Layout layout, i64 m, i64 n, float* a, i64 lda, i64* ipiv, float* work,
+                       i64 lwork) -> BlasResult {
+    return getrf<float>(layout, m, n, a, lda, ipiv, work, lwork);
+}
+
+// ---- getrs, gesv --------------------------------------------------------------------------
+
+// op(A) X = B with getrf's factors, B n x nrhs, overwritten by X (LAPACK's DGETRS): NoTrans
+// applies the interchanges, then solves L and U; Trans solves U^T and L^T, then undoes them.
+function<T> getrs_core(Layout layout, Transpose trans, i64 n, i64 nrhs, const T* a, i64 lda, const i64* ipiv, T* b,
+                       i64 ldb, T* work, i64 lwork) -> BlasResult {
+    if (trans == Transpose::NoTrans) {
+        laswp(layout, nrhs, b, ldb, 0, n - 1, ipiv, 1);
+        vtrsm(layout, Side::Left, Uplo::Lower, Transpose::NoTrans, UnitDiag::Unit, n, nrhs, T(1), a, lda, b, ldb, work,
+              lwork)!;
+        vtrsm(layout, Side::Left, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, n, nrhs, T(1), a, lda, b, ldb,
+              work, lwork)!;
+    } else {
+        vtrsm(layout, Side::Left, Uplo::Upper, Transpose::Trans, UnitDiag::NonUnit, n, nrhs, T(1), a, lda, b, ldb,
+              work, lwork)!;
+        vtrsm(layout, Side::Left, Uplo::Lower, Transpose::Trans, UnitDiag::Unit, n, nrhs, T(1), a, lda, b, ldb, work,
+              lwork)!;
+        laswp(layout, nrhs, b, ldb, 0, n - 1, ipiv, -1);
+    }
+    return BlasResult::ok(0);
+}
+
+// The work getrs needs: its triangular solves'.
+export function<T> getrs_work_size(T z, Layout layout, i64 n, i64 nrhs) -> i64 {
+    return vtrsm_work(z, layout, Side::Left, n, nrhs);
+}
+export function dgetrs_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return getrs_work_size(0.0, layout, n, nrhs); }
+export function sgetrs_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return getrs_work_size(0.0f, layout, n, nrhs); }
+
+// Why ldb does not fit an n x nrhs B in `layout`, at `position`, or ok.
+function ldb_args(Layout layout, i64 n, i64 nrhs, i64 ldb, int position) -> BlasResult {
+    const string bad = ldb_fault(layout, n, nrhs, ldb);
+    if (len(bad) > 0) { return bad_argument(position, bad); }
+    return BlasResult::ok(0);
+}
+
+// LAPACKE_dgetrs's positions (1 layout, 2 trans, 3 n, 4 nrhs, 5 a, 6 lda, 7 ipiv, 8 b, 9 ldb; then
+// 10 work, 11 lwork).
+#inline function<T> getrs(Layout layout, Transpose trans, i64 n, i64 nrhs, const T* a, i64 lda, const i64* ipiv, T* b,
+                          i64 ldb, T* work, i64 lwork) -> BlasResult {
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (nrhs < 0) { return bad_argument(4, "nrhs < 0"); }
+    lda_args(layout, n, n, lda, 6)!;
+    ldb_args(layout, n, nrhs, ldb, 9)!;
+    const i64 need = getrs_work_size(T(0), layout, n, nrhs);
+    if (work !=@ null && lwork < need) { return bad_argument(11, "lwork below the work size"); }
+    if (n == 0 || nrhs == 0) { return BlasResult::ok(0); }
+    Workspace<T> ws = Workspace(work, need);
+    return getrs_core(layout, trans, n, nrhs, a, lda, ipiv, b, ldb, ws.p, need);
+}
+export function dgetrs(Layout layout, Transpose trans, i64 n, i64 nrhs, const double* a, i64 lda, const i64* ipiv,
+                       double* b, i64 ldb, double* work, i64 lwork) -> BlasResult {
+    return getrs<double>(layout, trans, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}
+export function sgetrs(Layout layout, Transpose trans, i64 n, i64 nrhs, const float* a, i64 lda, const i64* ipiv,
+                       float* b, i64 ldb, float* work, i64 lwork) -> BlasResult {
+    return getrs<float>(layout, trans, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}
+
+// The work gesv needs: its factorization's or its solve's, whichever is more.
+export function<T> gesv_work_size(T z, Layout layout, i64 n, i64 nrhs) -> i64 {
+    return maxv(getrf_work_size(z, layout, n, n), getrs_work_size(z, layout, n, nrhs));
+}
+export function dgesv_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return gesv_work_size(0.0, layout, n, nrhs); }
+export function sgesv_work_size(Layout layout, i64 n, i64 nrhs) -> i64 { return gesv_work_size(0.0f, layout, n, nrhs); }
+
+// A X = B: getrf, then getrs (LAPACK's DGESV; LAPACKE_dgesv's positions: 1 layout, 2 n, 3 nrhs,
+// 4 a, 5 lda, 6 ipiv, 7 b, 8 ldb; then 9 work, 10 lwork). A singular A is reported and B left
+// as it was, as DGESV leaves it.
+#inline function<T> gesv(Layout layout, i64 n, i64 nrhs, T* a, i64 lda, i64* ipiv, T* b, i64 ldb, T* work,
+                         i64 lwork) -> BlasResult {
+    if (n < 0) { return bad_argument(2, "n < 0"); }
+    if (nrhs < 0) { return bad_argument(3, "nrhs < 0"); }
+    lda_args(layout, n, n, lda, 5)!;
+    ldb_args(layout, n, nrhs, ldb, 8)!;
+    const i64 need = gesv_work_size(T(0), layout, n, nrhs);
+    if (work !=@ null && lwork < need) { return bad_argument(10, "lwork below the work size"); }
+    if (n == 0) { return BlasResult::ok(0); }
+    Workspace<T> ws = Workspace(work, need);
+    factored(getrf_core(layout, n, n, a, lda, ipiv, ws.p, need)!)!;
+    if (nrhs == 0) { return BlasResult::ok(0); }
+    return getrs_core(layout, Transpose::NoTrans, n, nrhs, a, lda, ipiv, b, ldb, ws.p, need);
+}
+export function dgesv(Layout layout, i64 n, i64 nrhs, double* a, i64 lda, i64* ipiv, double* b, i64 ldb, double* work,
+                      i64 lwork) -> BlasResult {
+    return gesv<double>(layout, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}
+export function sgesv(Layout layout, i64 n, i64 nrhs, float* a, i64 lda, i64* ipiv, float* b, i64 ldb, float* work,
+                      i64 lwork) -> BlasResult {
+    return gesv<float>(layout, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}
+
+// ---- by precision, for generic callers ----------------------------------------------------
+
+export function vgetrf(Layout layout, i64 m, i64 n, double* a, i64 lda, i64* ipiv, double* work,
+                       i64 lwork) -> BlasResult {
+    return dgetrf(layout, m, n, a, lda, ipiv, work, lwork);
+}
+export function vgetrf(Layout layout, i64 m, i64 n, float* a, i64 lda, i64* ipiv, float* work,
+                       i64 lwork) -> BlasResult {
+    return sgetrf(layout, m, n, a, lda, ipiv, work, lwork);
+}
+export function vgetrs(Layout layout, Transpose trans, i64 n, i64 nrhs, const double* a, i64 lda, const i64* ipiv,
+                       double* b, i64 ldb, double* work, i64 lwork) -> BlasResult {
+    return dgetrs(layout, trans, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}
+export function vgetrs(Layout layout, Transpose trans, i64 n, i64 nrhs, const float* a, i64 lda, const i64* ipiv,
+                       float* b, i64 ldb, float* work, i64 lwork) -> BlasResult {
+    return sgetrs(layout, trans, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}
+export function vgesv(Layout layout, i64 n, i64 nrhs, double* a, i64 lda, i64* ipiv, double* b, i64 ldb, double* work,
+                      i64 lwork) -> BlasResult {
+    return dgesv(layout, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}
+export function vgesv(Layout layout, i64 n, i64 nrhs, float* a, i64 lda, i64* ipiv, float* b, i64 ldb, float* work,
+                      i64 lwork) -> BlasResult {
+    return sgesv(layout, n, nrhs, a, lda, ipiv, b, ldb, work, lwork);
+}

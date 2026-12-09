@@ -1,0 +1,58 @@
+// Self-test: timer intrinsics -- timer_start / timer_elapsed_us / _ms / _s.
+// Property-based (never exact timing): a fresh start is non-zero, elapsed after
+// real work is positive, more work takes longer, and the us/ms/s units are
+// mutually consistent within a generous ratio band.
+//
+// Work loops are sized large enough that the measured interval is comfortably
+// above timer resolution across interp/JIT x O0/O2, so the >0 / monotonic
+// assertions don't flake. The loop result is routed to a global sink so the
+// optimizer can't dead-code the work away; its value is never asserted on
+// (int is 32-bit, so the running sum overflows harmlessly).
+
+import string;
+import testkit;
+
+int g_timer_sink = 0;
+
+function timer_busywork(int n) -> int {
+    int sum = 0;
+    for 0..n : i { sum += i; }
+    return sum;
+}
+
+function t_timer() -> int {
+    int f = 0;
+
+    f += ok("timer_start non-zero", timer_start() != u64(0));
+
+    { u64 s = timer_start(); g_timer_sink = timer_busywork(200000);
+      f += ok("timer_elapsed_us > 0 after work", timer_elapsed_us(s) > 0.0); }
+
+    { u64 s = timer_start(); g_timer_sink = timer_busywork(200000);
+      f += ok("timer_elapsed_ms > 0 after work", timer_elapsed_ms(s) > 0.0); }
+
+    { u64 s = timer_start(); g_timer_sink = timer_busywork(200000);
+      f += ok("timer_elapsed_s > 0 after work", timer_elapsed_s(s) > 0.0); }
+
+    // More work must take longer (100x the iterations).
+    { u64 s1 = timer_start(); g_timer_sink = timer_busywork(2000);   double e1 = timer_elapsed_us(s1);
+      u64 s2 = timer_start(); g_timer_sink = timer_busywork(200000); double e2 = timer_elapsed_us(s2);
+      f += ok("more work takes longer", e2 > e1); }
+
+    // Unit consistency: us ~= ms*1000 ~= s*1e6, measured from one start.
+    { u64 s = timer_start(); g_timer_sink = timer_busywork(200000);
+      double us = timer_elapsed_us(s);
+      double ms = timer_elapsed_ms(s);
+      double sec = timer_elapsed_s(s);
+      double r_us_ms = us / (ms * 1000.0);
+      double r_ms_s  = ms / (sec * 1000.0);
+      f += ok("us/ms unit consistency", r_us_ms > 0.5 && r_us_ms < 2.0);
+      f += ok("ms/s unit consistency", r_ms_s > 0.5 && r_ms_s < 2.0); }
+
+    return f;
+}
+
+function main() -> int {
+    int fails = t_timer();
+    return fails;
+}

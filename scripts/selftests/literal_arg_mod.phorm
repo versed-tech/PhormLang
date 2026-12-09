@@ -1,0 +1,4 @@
+// Helper for literal_arg_selftest: parameters of a type narrower than a literal's default,
+// in a module the test imports.
+export function lit_scale(float x) -> float { return x * 2.0; }
+export function lit_width(u16 n) -> int { return n + 1; }

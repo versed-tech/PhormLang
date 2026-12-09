@@ -1,0 +1,104 @@
+// determinism_kit -- what the program_determinism tests share: compiling an input in a child
+// phorm with --flag dump-code=asm (not run), and comparing two such dumps per function after
+// dropping what does vary with completion order and is not code: comments, and the table / id
+// numbers in operands. Un-suffixed, so the sweep never runs it as a test.
+import string;
+import array;
+import umap;
+import fs;
+import testkit;
+import test_env;
+
+// A dump line without its comment and with every `table[N` / `id[N` number dropped.
+export function normalized(string line) -> string {
+    size_t semi = find(line, string(";"), size_t(0));
+    string s = semi == NPOS ? line : substr(line, 0, semi);
+    string out;
+    size_t i = 0;
+    while (i < len(s)) {
+        out.push_back(s[i]);
+        if (s[i] == '[' && (ends_with(out, string("table[")) || ends_with(out, string("id[")))) {
+            ++i;
+            while (i < len(s) && s[i] >= '0' && s[i] <= '9') { ++i; }
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
+// The line of `dump` at `start`, without its newline; `start` moves past it.
+export function next_line(string dump, size_t* start) -> string {
+    size_t end = find(dump, string("\n"), start);
+    if (end == NPOS) { end = len(dump); }
+    string line = substr(dump, start, end - start);
+    start = end + 1;
+    return line;
+}
+
+// The function a `; ===== name =====` banner opens, or empty for any other line.
+export function banner_name(string line) -> string {
+    if (!starts_with(line, string("; ===== "))) { return ""; }
+    string rest = substr(line, 8, len(line) - size_t(8));
+    size_t close = find(rest, string(" ====="), size_t(0));
+    return close == NPOS ? rest : substr(rest, 0, close);
+}
+
+// The dump's functions: name -> normalized body.
+export function functions_of(string dump) -> umap<string, string> {
+    umap<string, string> fns;
+    string name;
+    string body;
+    size_t start = 0;
+    while (start < len(dump)) {
+        string line = next_line(dump, &start);
+        string opened = banner_name(line);
+        if (len(opened) > size_t(0)) {
+            if (len(name) > size_t(0)) { set(fns, name, body); }
+            name = opened;
+            body = "";
+            continue;
+        }
+        if (len(name) > size_t(0)) { body += normalized(line); body += "\n"; }
+    }
+    if (len(name) > size_t(0)) { set(fns, name, body); }
+    return fns;
+}
+
+export function dump_of(string input, string[] flags) -> PhormRun {
+    string[] a;
+    a.push(string("-O2"));
+    for flags : f { a.push(f); }
+    a.push(string("--flag"));
+    a.push(string("dump-code=asm"));
+    a.push(join(join(scripts_dir(), "selftests"), input));
+    return run_phorm(a);
+}
+
+// Do the two runs of `input` emit the same code in every function they both have, and does the
+// second have no function the first lacks? `firstMayHaveMore` admits functions only the first
+// has: a cold compile's program serves cross-module specializations from the in-process store
+// into its own IR, where a warm one links them from the module images that hold them, so the
+// cold dump lists copies (identical code, different home) the warm one does not.
+export function same_code(string what, string input, PhormRun one, PhormRun two, bool firstMayHaveMore) -> int {
+    int fails = 0;
+    fails += ok(`{what}: both compiles ran`, one.ran && two.ran && one.exitCode == 0 && two.exitCode == 0);
+    if (!one.ran || !two.ran) { return fails; }
+    umap<string, string> a = functions_of(one.out);
+    umap<string, string> b = functions_of(two.out);
+    fails += ok(`{what}: the dump has functions`, len(a) > size_t(0));
+    int onlyFirst = 0;
+    int differ = 0;
+    for a: name, body {
+        if (!contains(b, name)) { ++onlyFirst; continue; }
+        if (*get(b, name) != *body) { print(`  {what}: differs: {name}`); ++differ; }
+    }
+    int onlySecond = 0;
+    for b: name, body {
+        if (!contains(a, name)) { print(`  {what}: only in the second: {name}`); ++onlySecond; }
+    }
+    if (!firstMayHaveMore && onlyFirst > 0) { print(`  {what}: {onlyFirst} function(s) only in the first`); }
+    fails += eq_i(`{what}: functions missing from either dump`, onlySecond + (firstMayHaveMore ? 0 : onlyFirst), 0);
+    fails += eq_i(`{what}: functions whose code differs`, differ, 0);
+    return fails;
+}

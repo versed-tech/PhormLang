@@ -1,0 +1,30 @@
+// Helper module for lea_sib_selftest (not a *_selftest, so the runner never
+// runs it directly -- it is resolved via `import` from the selftest's
+// directory, like testkit).
+//
+// Its whole job is to be a MODULE, so everything here makes the .pmod round
+// trip. The strength reducer rewrites `x*3|5|9` into a scaled LEA
+// (`lea rd,[x + x*2|4|8]`), and the SIB half of that address lives in the
+// instruction's rs2 + scale fields. Those fields are only serialized if the
+// op's operand shape declares them, so a module is the only place the bug can
+// show: the same source compiled as a script never round-trips. Nothing in the
+// std library produces a SIB-carrying LEA, so no other .pmod round trip
+// exercises this path.
+
+export function lea_mul3(u64 x) -> u64 { return u64(3) * x; }
+export function lea_mul5(u64 x) -> u64 { return u64(5) * x; }
+export function lea_mul9(u64 x) -> u64 { return u64(9) * x; }
+
+// Size-4 form: the rule is restricted to sizes 4 and 8 (the encoder has no
+// 8/16-bit LEA), so cover both widths rather than just the 64-bit one.
+export function lea_mul5_i32(int x) -> int { return 5 * x; }
+
+// The shape that matters. Tail-recursion elimination turns this into a loop
+// carrying two accumulators, and the loop-carried update `m_acc *= 5` becomes
+// `lea rdx,[rdx+rdx*4]`. With the SIB dropped on the round trip that LEA decays
+// to an identity a later pass deletes, so m_acc stays 1 and the function
+// returns n+1 instead of the polynomial.
+export function lea_horner(int n) -> u64 {
+    if (n == 0) { return 1; }
+    return u64(3) + u64(5) * lea_horner(n - 1);
+}

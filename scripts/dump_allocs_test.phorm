@@ -1,0 +1,28 @@
+// Verify dump_allocs intrinsic and the allocation tracker.
+//
+// Build phorm with -DPHORM_TRACK_ALLOCS (Release or Debug).
+
+function main() -> int {
+    print("--- before any leak ---");
+    dump_allocs();
+
+    u8* p1 = alloc(100);
+    u8* p2 = alloc(200);
+    u8* p3 = alloc(300);
+
+    print("--- after 3 allocs (100, 200, 300) ---");
+    dump_allocs();
+
+    free(p2);
+
+    print("--- after freeing the 200-byte one ---");
+    dump_allocs();
+
+    free(p1);
+    free(p3);
+
+    print("--- after freeing all ---");
+    dump_allocs();
+
+    return 0;
+}

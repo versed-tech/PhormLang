@@ -1,0 +1,191 @@
+// advinline -- does an EXPLICIT inline request recover the oset walk's out-of-line
+// advance? Paired with advinline.cpp: same containers, same monolithic advance body,
+// same walk, same protocol.
+//
+// THE ONE VARIABLE IS THE INLINE REQUEST, and it is varied in BOTH languages. `oset.hpp`
+// says `inline void advance(...)` and `oset.phorm` splits `advance` from
+// `_os_advance_slow` instead, to fit an auto-inline budget of six statements; measured,
+// that split is ~20% of this row. So the question is not "is Phorm
+// slower" but "does asking for inlining do the same thing on both sides":
+//
+//     auto    -- monolithic body, NO inline request: subject to the auto budget
+//               (phorm inline-hot-stmt-max = 6 ; gcc max-inline-insns-auto = 15)
+//     inline  -- the same body WITH the request
+//               (phorm `#inline`, which skips the size test ; gcc `inline`,
+//                which moves it to max-inline-insns-single = 70)
+//
+// TWO CALL SITES PER VARIANT, and that is not padding: gcc inlines a function called
+// exactly once whatever the budget says (-finline-functions-called-once, on from -O1),
+// so a single-call `auto` arm would be inlined anyway and the arm would measure nothing.
+// The decoy caller has a DIFFERENT body so -fipa-icf cannot alias the two back into one.
+//
+// The advance body is oset.hpp's `advance`, monolithic, statement for statement, with
+// its early returns expressed as else/break. The end test is `depth != 0` in every walk
+// so the sentinel comparison is not a second variable.
+import std;
+import oset;
+
+const size_t TREE_LEN = 4096;
+const size_t BUILD_STRIDE = 1237;
+
+function adv_auto(OSetIter<int>* it) -> void {
+    size_t d = it.depth - 1;
+    OSetNode<int>* node = it.stack[d];
+    size_t idx = it.indices[d];
+    if (node.is_leaf == 0) {
+        it.indices[d] = idx + 1;
+        OSetNode<int>* child = node.children[idx + 1];
+        while (true) {
+            it.stack[it.depth] =@ child;
+            it.indices[it.depth] = 0;
+            it.depth = it.depth + 1;
+            if (child.is_leaf != 0) { break; }
+            child =@ child.children[0];
+        }
+    } else {
+        idx += 1;
+        if (idx < node.num_keys) {
+            it.indices[d] = idx;
+        } else {
+            it.depth = it.depth - 1;
+            while (it.depth > 0) {
+                d = it.depth - 1;
+                node =@ it.stack[d];
+                idx = it.indices[d];
+                if (idx < node.num_keys) { break; }
+                it.depth = it.depth - 1;
+            }
+        }
+    }
+}
+
+#inline function adv_inline(OSetIter<int>* it) -> void {
+    size_t d = it.depth - 1;
+    OSetNode<int>* node = it.stack[d];
+    size_t idx = it.indices[d];
+    if (node.is_leaf == 0) {
+        it.indices[d] = idx + 1;
+        OSetNode<int>* child = node.children[idx + 1];
+        while (true) {
+            it.stack[it.depth] =@ child;
+            it.indices[it.depth] = 0;
+            it.depth = it.depth + 1;
+            if (child.is_leaf != 0) { break; }
+            child =@ child.children[0];
+        }
+    } else {
+        idx += 1;
+        if (idx < node.num_keys) {
+            it.indices[d] = idx;
+        } else {
+            it.depth = it.depth - 1;
+            while (it.depth > 0) {
+                d = it.depth - 1;
+                node =@ it.stack[d];
+                idx = it.indices[d];
+                if (idx < node.num_keys) { break; }
+                it.depth = it.depth - 1;
+            }
+        }
+    }
+}
+
+function walk_auto(oset<int>* s) -> size_t {
+    size_t walked = 0;
+    OSetIter<int> itr = begin(s);
+    while (itr.depth != 0) {
+        // Reads through the STACK, not `elem`, and not by accident: this file's
+        // `adv_auto` / `adv_inline` are hand-written copies of the monolithic advance and
+        // they maintain `stack` / `indices` / `depth` only. `elem` reads oset.phorm's
+        // denormalised hot pair `{node, pos}`, which they do not touch -- using it here
+        // would sum `keys[0]` 4096 times and report a checksum of 0 on BOTH sides. This
+        // file measures INLINE POLICY, so it has no business depending on the iterator's
+        // internal invariant.
+        size_t d = itr.depth - 1;
+        walked += itr.stack[d].keys[itr.indices[d]];
+        adv_auto(&itr);
+    }
+    return walked;
+}
+
+function walk_inline(oset<int>* s) -> size_t {
+    size_t walked = 0;
+    OSetIter<int> itr = begin(s);
+    while (itr.depth != 0) {
+        // Reads through the STACK, not `elem`, and not by accident: this file's
+        // `adv_auto` / `adv_inline` are hand-written copies of the monolithic advance and
+        // they maintain `stack` / `indices` / `depth` only. `elem` reads oset.phorm's
+        // denormalised hot pair `{node, pos}`, which they do not touch -- using it here
+        // would sum `keys[0]` 4096 times and report a checksum of 0 on BOTH sides. This
+        // file measures INLINE POLICY, so it has no business depending on the iterator's
+        // internal invariant.
+        size_t d = itr.depth - 1;
+        walked += itr.stack[d].keys[itr.indices[d]];
+        adv_inline(&itr);
+    }
+    return walked;
+}
+
+// The second call site for each variant. Deliberately a DIFFERENT shape from the walks
+// above (bounded, and it multiplies) so nothing can merge it with them.
+function decoy_auto(oset<int>* s, size_t k) -> size_t {
+    size_t acc = 1;
+    size_t n = 0;
+    OSetIter<int> itr = begin(s);
+    while (itr.depth != 0 && n < k) {
+        size_t d = itr.depth - 1;
+        acc = acc * 3 + itr.stack[d].keys[itr.indices[d]];
+        adv_auto(&itr);
+        n += 1;
+    }
+    return acc;
+}
+
+function decoy_inline(oset<int>* s, size_t k) -> size_t {
+    size_t acc = 1;
+    size_t n = 0;
+    OSetIter<int> itr = begin(s);
+    while (itr.depth != 0 && n < k) {
+        size_t d = itr.depth - 1;
+        acc = acc * 3 + itr.stack[d].keys[itr.indices[d]];
+        adv_inline(&itr);
+        n += 1;
+    }
+    return acc;
+}
+
+function main(int argc, char** argv) -> int {
+    size_t iters = 4000;
+    int rounds = 10;
+    if (argc > 1) { int v = 0; if (parse_int(argv[1], &v) && v > 0) { iters = v; } }
+    if (argc > 2) { int v = 0; if (parse_int(argv[2], &v) && v > 0) { rounds = v; } }
+
+    oset<int> s;
+    for 0..TREE_LEN : i { add(s, int((i * BUILD_STRIDE) % TREE_LEN)); }
+
+    size_t ca = walk_auto(&s);
+    size_t ci = walk_inline(&s);
+    print(`CHECKSUM auto {ca}`);
+    print(`CHECKSUM inline {ci}`);
+
+    // MIN-OF-N, ROUNDS OUTER so both rows sample the same thermal window.
+    double bestA = 0.0;
+    double bestI = 0.0;
+    size_t sink = 0;
+    for 0..rounds : rd {
+        auto t0 = timer_start();
+        for 0..iters : i { sink += walk_auto(&s); }
+        double a = timer_elapsed_us(t0);
+        auto t1 = timer_start();
+        for 0..iters : i { sink += walk_inline(&s); }
+        double b = timer_elapsed_us(t1);
+        if (rd == 0 || a < bestA) { bestA = a; }
+        if (rd == 0 || b < bestI) { bestI = b; }
+    }
+    sink += decoy_auto(&s, 3) + decoy_inline(&s, 3);
+
+    print(`BENCHRESULT auto {bestA}`);
+    print(`BENCHRESULT inline {bestI}`);
+    print(`[advinline] inline vs auto: {(bestI - bestA) / bestA * 100.0} %  (sink {sink})`);
+    return 0;
+}

@@ -1,0 +1,223 @@
+// Self-test: nested composite types. Exercises deep copy + independence +
+// scope-exit destruction for structs/enums/arrays that nest owning fields
+// (int[]/string/umap/omap/uset/oset) and value-type
+// buffer fields (int<N>): field copy, struct-in-struct, enum payloads, arrays
+// of composites, function arg/return ownership, member/index/buffer-index
+// assignment independence, scope-exit + loop create/destroy, and overwrite.
+//
+// One program needs one namespace, so every struct/enum here has a unique name
+// (NA* array-half, NB* buffer-half).
+// (The buffer-index-assign case uses the `[...]` buffer-literal form.)
+import array;
+import string;
+import umap;
+import omap;
+import uset;
+import oset;
+import testkit;
+
+// --- array-half types ---
+struct NA1  { int[] items; };
+struct NA2  { string name; int id; };
+struct NA3i { int[] data; };            struct NA3o { NA3i inner; int tag; };
+struct NA4  { umap<string, int> settings; };
+struct NA5  { umap<string, int> settings; };
+struct NA6  { omap<string, int> entries; };
+struct NA7  { uset<int> ids; };
+struct NA8  { oset<int> ids; };
+enum   NA9  { nums(int[]), none };
+enum   NA10 { ok(string), err(string) };
+struct NA11p { int[] values; int count; };  enum NA11 { data(NA11p), empty };
+struct NA12g { float radius; };  enum NA12s : u8 { circle(NA12g), rect(NA12g) };  struct NA12 { NA12s shape; int id; };
+struct NA13v { int x; int y; };  enum NA13s : u8 { point(NA13v) };  struct NA13 { NA13s shape; int id; };
+enum   NA14c { items(int[]), text(string), none };  struct NA14 { NA14c content; int version; };
+struct NA15 { int[] cols; };
+struct NA16i { int[] data; };  struct NA16o { NA16i inner; };
+struct NA17 { int[] cols; };
+struct NA18 { int[] cols; };
+struct NA19 { int x; int y; };
+struct NA20 { int[] items; };
+struct NA21 { int[] items; };
+enum   NA22 { nums(int[]), none };
+struct NA23i { int x; int y; };  enum NA23 { ok(NA23i), err(int) };
+struct NA24c { int[] vals; };  struct NA24b { NA24c c; };  struct NA24a { NA24b b; int id; };
+struct NA25d { int w; int h; };  enum NA25s : u8 { rect(NA25d), circle(int) };  struct NA25 { NA25s shape; int color; };
+struct NA26v { int x; int y; };  enum NA26g : u8 { point(NA26v), size(NA26v) };  struct NA26 { NA26g bounds; int id; };
+struct NA27 { int[] items; };
+enum   NA28 { nums(int[]), none };
+enum   NA29p { data(int[]), empty };  struct NA29 { NA29p payload; int seq; };
+struct NA31 { int[] items; };
+enum   NA32 { nums(int[]), text(string), none };
+
+// --- buffer-half types ---
+struct NB1  { int<3> items; };
+struct NB2i { int<3> data; };  struct NB2o { NB2i inner; int tag; };
+enum   NB3  { nums(int<3>), none };
+struct NB4p { int<2> values; int count; };  enum NB4 { data(NB4p), empty };
+enum   NB5c { items(int<3>), none };  struct NB5 { NB5c content; int version; };
+struct NB6  { int<2> cols; };
+struct NB7  { int<2> xy; };
+struct NB8  { int<3> items; };
+struct NB9  { int<3> items; };
+enum   NB10 { nums(int<2>), none };
+struct NB11c { int<3> vals; };  struct NB11b { NB11c c; };  struct NB11a { NB11b b; int id; };
+struct NB12 { int<3> items; };
+enum   NB13 { nums(int<3>), none };
+enum   NB14p { data(int<2>), empty };  struct NB14 { NB14p payload; int seq; };
+struct NB15 { int<3> items; };
+enum   NB16 { nums(int<3>), none };
+
+// --- helpers ---
+function sumA20(NA20 b) -> int { int s = 0; for b.items: v { s += v; } return s; }
+function makeA21() -> NA21 { return NA21{[5, 10, 15]}; }
+function procA22(NA22 d) -> int { if (d.tag == NA22::nums) { int[] arr = d.nums; return arr[0] + arr[1]; } return 0; }
+function compA23() -> NA23 { return NA23::ok(NA23i{42, 58}); }
+function areaA25(NA25 o) -> int {
+    if (o.shape.tag == NA25s::rect) { NA25d d = o.shape.rect; return d.w * d.h; }
+    return o.shape.circle * o.shape.circle;
+}
+function sumB8(NB8 b) -> int { return b.items[0] + b.items[1] + b.items[2]; }
+function makeB9() -> NB9 { return NB9{[5, 10, 15]}; }
+function procB10(NB10 d) -> int { if (d.tag == NB10::nums) { int<2> buf = d.nums; return buf[0] + buf[1]; } return 0; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- struct fields: copy + independence ---
+    NA1 a1 = NA1{[10, 20, 30]};  NA1 b1 = a1;  b1.items[0] = 99;
+    fails += eq_i("struct array field copy independence", a1.items[0] + b1.items[0], 109);
+    NA2 a2 = NA2{"hello", 1};  NA2 b2 = a2;
+    fails += eq_i("struct string field copy", a2.id + b2.id, 2);
+    NA3o a3 = NA3o{NA3i{[1, 2, 3]}, 42};  NA3o b3 = a3;  b3.inner.data[0] = 99;
+    fails += eq_i("struct struct-array field copy", a3.inner.data[0] + b3.inner.data[0] + a3.tag, 142);
+
+    // --- struct with container fields ---
+    NA4 c4;  set(c4.settings, "width", 800);  set(c4.settings, "height", 600);
+    fails += eq_i("struct umap field", get(c4.settings, "width") + get(c4.settings, "height"), 1400);
+    NA5 a5;  set(a5.settings, "x", 10);  NA5 b5 = a5;  set(b5.settings, "x", 99);
+    fails += eq_i("struct umap field copy", get(a5.settings, "x") + get(b5.settings, "x"), 109);
+    NA6 a6;  set(a6.entries, "x", 10);  NA6 b6 = a6;  set(b6.entries, "x", 99);
+    fails += eq_i("struct omap field copy", get(a6.entries, "x") + get(b6.entries, "x"), 109);
+    NA7 a7;  add(a7.ids, 10);  NA7 b7 = a7;  add(b7.ids, 20);
+    int r7 = 0;
+    if (contains(a7.ids, 10)) { ++r7; }    if (contains(a7.ids, 20)) { r7 += 10; }
+    if (contains(b7.ids, 10)) { r7 += 100; }  if (contains(b7.ids, 20)) { r7 += 1000; }
+    fails += eq_i("struct uset field copy", r7, 1101);
+    NA8 a8;  add(a8.ids, 10);  NA8 b8 = a8;  add(b8.ids, 20);
+    int r8 = 0;
+    if (contains(a8.ids, 10)) { ++r8; }    if (contains(a8.ids, 20)) { r8 += 10; }
+    if (contains(b8.ids, 10)) { r8 += 100; }  if (contains(b8.ids, 20)) { r8 += 1000; }
+    fails += eq_i("struct oset field copy", r8, 1101);
+
+    // --- enum with reference payloads ---
+    NA9 a9 = NA9::nums([5, 10, 15]);  NA9 b9 = a9;
+    int[] arr9;
+    fails += ok("enum array payload copy", try_get(b9.nums, &arr9) && arr9[0] + arr9[1] + arr9[2] == 30);
+    NA10 a10 = NA10::ok("success");  NA10 b10 = a10;
+    fails += eq_i("enum string payload copy", int(len(b10.ok)), 7);
+    NA11 a11 = NA11::data(NA11p{[10, 20], 2});  NA11 b11 = a11;
+    fails += eq_i("enum struct-array payload copy", b11.data.values[0] + b11.data.values[1] + b11.data.count, 32);
+
+    // --- struct containing enum ---
+    NA12 a12 = NA12{NA12s::circle(NA12g{5.0f}), 1};  NA12 b12 = a12;
+    fails += eq_i("struct enum field copy", a12.id + b12.id, 2);
+    NA13 o13 = NA13{NA13s::point(NA13v{5, 5}), 1};  o13.shape.point.x = 10;
+    fails += eq_i("struct enum field lvalue write", o13.shape.point.x, 10);
+    NA14 d14 = NA14{NA14c::items([1, 2, 3]), 1};  NA14 d14b = d14;
+    int[] arr14 = d14b.content.items;
+    fails += eq_i("struct enum-array payload copy", arr14[0] + arr14[1] + arr14[2] + d14b.version, 7);
+
+    // --- arrays of composites ---
+    NA15[] rows15 = [NA15{[1, 2]}, NA15{[3, 4]}, NA15{[5, 6]}];
+    int s15 = 0;
+    for rows15: r { s15 += r.cols[0] + r.cols[1]; }
+    fails += eq_i("array of structs with array fields", s15, 21);
+    NA16i src16 = NA16i{[10, 20, 30]};  NA16o o16 = NA16o{NA16i{[0]}};  o16.inner = src16;
+    fails += eq_i("member assign struct with array field", o16.inner.data[1], 20);
+    NA17[] arr17 = [NA17{[0, 0]}, NA17{[0, 0]}];  NA17 src17 = NA17{[10, 20]};  arr17[0] = src17;  src17.cols[1] = 99;
+    fails += eq_i("index assign struct-array independence", arr17[0].cols[1], 20);
+    NA18<2> buf18 = [NA18{[0, 0]}, NA18{[0, 0]}];  NA18 src18 = NA18{[10, 20]};  buf18[0] = src18;  src18.cols[1] = 99;
+    fails += eq_i("buffer-index assign struct-array independence", buf18[0].cols[1], 20);
+    NA19[] a19 = [NA19{1, 2}, NA19{3, 4}];  NA19[] b19 = a19;  b19[0].x = 99;
+    fails += eq_i("array of structs copy independence", a19[0].x + b19[0].x, 100);
+
+    // --- function arg / return ownership ---
+    fails += eq_i("pass struct with array to function", sumA20(NA20{[10, 20, 30]}), 60);
+    NA21 mb = makeA21();
+    fails += eq_i("return struct with array from function", mb.items[0] + mb.items[1] + mb.items[2], 30);
+    fails += eq_i("pass enum with array payload to function", procA22(NA22::nums([100, 200])), 300);
+    NA23 rc = compA23();
+    fails += eq_i("return enum with struct payload from function", rc.ok.x + rc.ok.y, 100);
+
+    // --- deeply nested ---
+    NA24a a24 = NA24a{NA24b{NA24c{[7, 8, 9]}}, 1};  NA24a b24 = a24;
+    fails += eq_i("struct-in-struct-in-struct with arrays", b24.b.c.vals[0] + b24.b.c.vals[2] + b24.id, 17);
+    NA25[] objs = [NA25{NA25s::rect(NA25d{3, 4}), 1}, NA25{NA25s::circle(5), 2}];
+    fails += eq_i("enum in struct in array full pipeline", areaA25(objs[0]) + areaA25(objs[1]), 37);
+    NA26 w26 = NA26{NA26g::point(NA26v{0, 0}), 1};  w26.bounds.point.x = 10;  w26.bounds.point.y = 20;
+    fails += eq_i("multiple enum lvalue writes through struct", w26.bounds.point.x + w26.bounds.point.y, 30);
+
+    // --- scope-exit / loop create-destroy ---
+    int r27 = 0;
+    { NA27 a = NA27{[1, 2, 3]};  NA27 b = NA27{[4, 5, 6]};  NA27 c = NA27{[7, 8, 9]};  r27 = a.items[2] + b.items[2] + c.items[2]; }
+    fails += eq_i("multiple structs destroyed on scope exit", r27, 18);
+    int r28 = 0;
+    { NA28 d = NA28::nums([10, 20, 30]);  int[] arr = d.nums;  r28 = arr[0] + arr[1] + arr[2]; }
+    fails += eq_i("enum array payload destroyed on scope exit", r28, 60);
+    int t29 = 0;  int i29 = 0;
+    while (i29 < 5) { NA29 m = NA29{NA29p::data([i29, i29 * 2]), i29};  int[] arr = m.payload.data;  t29 += arr[0] + arr[1];  ++i29; }
+    fails += eq_i("struct with enum-array in loop", t29, 30);
+
+    // --- umap with string keys ---
+    umap<string, int> m30;  set(m30, "a", 10);  set(m30, "b", 20);
+    fails += eq_i("umap with string keys", get(m30, "a") + get(m30, "b"), 30);
+
+    // --- overwrite with cleanup ---
+    NA31 b31 = NA31{[1, 2, 3]};  b31 = NA31{[10, 20, 30]};
+    fails += eq_i("overwrite struct with array field", b31.items[0] + b31.items[1] + b31.items[2], 60);
+    NA32 d32 = NA32::nums([1, 2, 3]);  d32 = NA32::nums([10, 20, 30]);
+    int[] arr32 = d32.nums;
+    fails += eq_i("overwrite enum with array payload", arr32[0] + arr32[1] + arr32[2], 60);
+
+    // ====================== buffer variants ======================
+    NB1 ab1 = NB1{[10, 20, 30]};  NB1 bb1 = ab1;  bb1.items[0] = 99;
+    fails += eq_i("struct buffer field copy independence", ab1.items[0] + bb1.items[0], 109);
+    NB2o ab2 = NB2o{NB2i{[1, 2, 3]}, 42};  NB2o bb2 = ab2;  bb2.inner.data[0] = 99;
+    fails += eq_i("struct struct-buffer field copy", ab2.inner.data[0] + bb2.inner.data[0] + ab2.tag, 142);
+    NB3 ab3 = NB3::nums([5, 10, 15]);  NB3 bb3 = ab3;
+    int<3> buf3;
+    fails += ok("enum buffer payload copy", try_get(bb3.nums, &buf3) && buf3[0] + buf3[1] + buf3[2] == 30);
+    NB4 ab4 = NB4::data(NB4p{[10, 20], 2});  NB4 bb4 = ab4;
+    fails += eq_i("enum struct-buffer payload copy", bb4.data.values[0] + bb4.data.values[1] + bb4.data.count, 32);
+    NB5 d5 = NB5{NB5c::items([1, 2, 3]), 1};  NB5 d5b = d5;
+    int<3> buf5 = d5b.content.items;
+    fails += eq_i("struct enum-buffer payload copy", buf5[0] + buf5[1] + buf5[2] + d5b.version, 7);
+    NB6[] rows6 = [NB6{[1, 2]}, NB6{[3, 4]}, NB6{[5, 6]}];
+    int s6 = 0;
+    for rows6: r { s6 += r.cols[0] + r.cols[1]; }
+    fails += eq_i("array of structs with buffer fields", s6, 21);
+    NB7[] ab7 = [NB7{[1, 2]}, NB7{[3, 4]}];  NB7[] bb7 = ab7;  bb7[0].xy[0] = 99;
+    fails += eq_i("array of structs with buffer copy", ab7[0].xy[0] + bb7[0].xy[0], 100);
+    fails += eq_i("pass struct with buffer to function", sumB8(NB8{[10, 20, 30]}), 60);
+    NB9 mb9 = makeB9();
+    fails += eq_i("return struct with buffer from function", mb9.items[0] + mb9.items[1] + mb9.items[2], 30);
+    fails += eq_i("pass enum with buffer payload to function", procB10(NB10::nums([100, 200])), 300);
+    NB11a ab11 = NB11a{NB11b{NB11c{[7, 8, 9]}}, 1};  NB11a bb11 = ab11;
+    fails += eq_i("struct-in-struct-in-struct with buffers", bb11.b.c.vals[0] + bb11.b.c.vals[2] + bb11.id, 17);
+    int r12 = 0;
+    { NB12 a = NB12{[1, 2, 3]};  NB12 b = NB12{[4, 5, 6]};  NB12 c = NB12{[7, 8, 9]};  r12 = a.items[2] + b.items[2] + c.items[2]; }
+    fails += eq_i("multiple structs with buffers scope exit", r12, 18);
+    int r13 = 0;
+    { NB13 d = NB13::nums([10, 20, 30]);  int<3> buf = d.nums;  r13 = buf[0] + buf[1] + buf[2]; }
+    fails += eq_i("enum buffer payload scope exit", r13, 60);
+    int t14 = 0;  int i14 = 0;
+    while (i14 < 5) { NB14 m = NB14{NB14p::data([i14, i14 * 2]), i14};  int<2> buf = m.payload.data;  t14 += buf[0] + buf[1];  ++i14; }
+    fails += eq_i("struct with enum-buffer in loop", t14, 30);
+    NB15 b15 = NB15{[1, 2, 3]};  b15 = NB15{[10, 20, 30]};
+    fails += eq_i("overwrite struct with buffer field", b15.items[0] + b15.items[1] + b15.items[2], 60);
+    NB16 d16 = NB16::nums([1, 2, 3]);  d16 = NB16::nums([10, 20, 30]);
+    int<3> buf16 = d16.nums;
+    fails += eq_i("overwrite enum with buffer payload", buf16[0] + buf16[1] + buf16[2], 60);
+
+    return fails;
+}

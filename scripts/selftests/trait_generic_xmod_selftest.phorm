@@ -1,0 +1,65 @@
+// Self-test: `#addTrait<T> Name<T> "TRAIT"` -- marking a generic TEMPLATE so
+// every specialization inherits the trait.
+//
+// `#addTrait Name<int> "TRAIT"` marks one specialization and cannot express "this
+// holds for every Name", because a specialization is minted on demand and most of
+// them cannot be named by hand at any single point in the source -- least of all
+// in the module that defines the template.
+//
+// A bare name is NOT the spelling for "the template": a concrete type and a
+// generic template of the same name can coexist, keyed separately in the
+// registry, and `#addTrait Box "X"` already means the concrete one. So the type
+// arguments carry the distinction, and the leading `<T>` declares the
+// placeholders -- which is what makes a typo an error rather than a silent
+// widening to the whole template.
+//
+// Cross-module on purpose. The interesting specializations are the ones the
+// PRODUCER never minted, so the mark has to survive the .pmod boundary as a
+// mark on the template, not as a list of the specializations that happened to
+// exist at export time. It also checks where the mark is stored: the template
+// is re-registered between the interface publish and the pmod serialize, which
+// would silently reset a mark kept on the GenericTypeTemplate to 0.
+import string;
+import trait_generic_mod;
+import testkit;
+
+struct LocalOnly { int q; };
+
+function main() -> int {
+    int fails = 0;
+
+    // Minted by the producer -- existed at export time.
+    fails += ok("template mark: producer-minted TraitBox<int>",
+                hasTrait<TraitBox<int>>("SERIALIZABLE_GEN"));
+
+    // Never minted by the producer. These exist only here, which is the case
+    // per-specialization marking cannot cover.
+    fails += ok("template mark: consumer-minted TraitBox<double>",
+                hasTrait<TraitBox<double>>("SERIALIZABLE_GEN"));
+    fails += ok("template mark: consumer-minted TraitBox<char>",
+                hasTrait<TraitBox<char>>("SERIALIZABLE_GEN"));
+    fails += ok("template mark: consumer-minted TraitBox<string>",
+                hasTrait<TraitBox<string>>("SERIALIZABLE_GEN"));
+
+    // A consumer-LOCAL element type: the producer could not have named this one
+    // even in principle.
+    fails += ok("template mark: element type local to the consumer",
+                hasTrait<TraitBox<LocalOnly>>("SERIALIZABLE_GEN"));
+
+    // Multi-parameter template.
+    fails += ok("template mark: two-param TraitPair<int,char>",
+                hasTrait<TraitPair<int, char>>("SERIALIZABLE_GEN"));
+    fails += ok("template mark: two-param TraitPair<string,double>",
+                hasTrait<TraitPair<string, double>>("SERIALIZABLE_GEN"));
+
+    // An unmarked template must NOT pick the trait up -- the mark is per
+    // template, not global.
+    fails += ok("unmarked template stays unmarked",
+                !hasTrait<Array<int>>("SERIALIZABLE_GEN"));
+
+    // The producer's own code still works.
+    fails += eq_i("producer function over a marked specialization",
+                  traitbox_int(7), 7);
+
+    return fails;
+}

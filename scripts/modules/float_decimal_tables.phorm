@@ -1,0 +1,42 @@
+// float_decimal_tables -- the 128-bit powers of five a decimal-to-double conversion multiplies by
+// (Eisel and Lemire's algorithm, fast_float's table). For q in [F64_POW5_MIN, F64_POW5_MAX]:
+//
+//   q >= 0    5^q scaled by a power of two to exactly 128 bits, truncated;
+//   q < 0     the reciprocal 2^b // 5^-q + 1, truncated to 128 bits, where z is the bit length of
+//             5^-q and b = z + 127 for q >= -27, else 2z + 128.
+//
+// tools/gen_f64_pow5.phorm writes them into float_decimal_data; float_decimal_numtest recomputes
+// them here and compares bit for bit, so the two cannot differ in how an entry is derived.
+import bignat;
+import float_decimal_data;   // F64_POW5_MIN / F64_POW5_MAX, the range derived
+
+// The low 128 bits of `b` (whose bit length is at most 128) as two u64s.
+function _halves(const BigNat b, u64* hi, u64* lo) -> void {
+    *lo = to_u64(b);
+    *hi = to_u64(shr(b, 64));
+}
+
+// The entry for 5^q: its high and low 64 bits.
+export function f64_pow5_entry(i64 q, u64* hi, u64* lo) -> void {
+    BigNat c;
+    if (q >= 0) {
+        c = pow_small(5, q);
+        const i64 bits = bit_len(c);
+        if (bits > 128) {
+            c = shr(c, bits - 128);
+        } else {
+            shl(&c, 128 - bits);
+        }
+    } else {
+        const BigNat p5 = pow_small(5, -q);
+        const i64 z = bit_len(p5);
+        BigNat two_b = bignat(1);
+        shl(&two_b, q >= -27 ? z + 127 : 2 * z + 128);
+        BigNat r;
+        divmod(two_b, p5, &c, &r);
+        add_small(&c, 1);
+        const i64 bits = bit_len(c);
+        if (bits > 128) { c = shr(c, bits - 128); }
+    }
+    _halves(c, hi, lo);
+}

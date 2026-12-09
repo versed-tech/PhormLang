@@ -1,0 +1,320 @@
+// Self-test: global variables. Globals, helper functions and local struct/enum
+// types carry unique names so the cases can coexist in one program.
+import array;
+import string;
+import umap;
+import omap;
+import uset;
+import oset;
+import dtorglobal_holder;
+import testkit;
+
+// --- scalar / string globals ---
+int gReadInit = 42;
+int gWrite = 0;
+int gCompound = 10;
+int gMultiA = 10;
+int gMultiB = 20;
+int gMultiC = 12;
+const int gConstRead = 42;
+int gUninit;
+int gSetByFn = 0;
+int gCounter = 0;
+bool gFlag = true;
+int gLambda = 10;
+string gStrRead = "hello";
+string gStrPrint = "Test message";
+
+// --- struct globals ---
+struct GPoint { int x; int y; };
+GPoint gPodRead = GPoint{10, 32};
+GPoint gPodWrite = GPoint{0, 0};
+struct GPerson { string name; int age; };
+GPerson gPersonRead = GPerson{"Alice", 42};
+GPerson gPersonPrint = GPerson{"First", 1};
+GPerson gPersonLen = GPerson{"hello", 0};
+
+// --- array globals ---
+int[] gArrRead = [10, 20, 12];
+int[] gArrLen = [1, 2, 3, 4, 5];
+int[] gArrWrite = [0, 0, 0];
+string[] gStrArrRead = ["hello", "world"];
+string[] gStrArrPrint = ["Second"];
+int[] gArrEmpty;
+int[] gArrPush = [10, 20];
+int[] gArrPop = [10, 20, 30];
+int[] gArrFirstLast = [10, 20, 32];
+int[] gArrContains = [10, 20, 30];
+int[] gArrFind = [10, 20, 30];
+int[] gArrClear = [10, 20, 30];
+int[] gArrInsert = [10, 30];
+int[] gArrErase = [10, 99, 32];
+int[] gArrForLoop = [10, 12, 20];
+int[] gArrLoop = [10, 20, 30, 40];
+
+// --- hmap globals ---
+umap<int, int> gMapEmpty;
+umap<int, int> gMapIntKV = {1: 10, 2: 20, 3: 12};
+umap<int, int> gMapLen = {1: 10, 2: 20};
+umap<int, int> gMapSet = {1: 10};
+umap<int, int> gMapContains = {1: 10, 2: 20};
+umap<int, int> gMapRemove = {1: 10, 2: 20, 3: 30};
+umap<string, int> gMapStrKey = {"a": 10, "b": 32};
+umap<int, string> gMapStrVal = {1: "hello"};
+
+// --- omap globals ---
+omap<int, int> gOMapEmpty;
+omap<int, int> gOMapIntKV = {1: 10, 2: 20, 3: 12};
+omap<int, int> gOMapSetContains = {1: 10};
+
+// --- uset globals ---
+uset<int> gSetEmpty;
+uset<int> gSetAddContains;
+uset<int> gSetRemove;
+
+// --- oset globals ---
+oset<int> gOSetEmpty;
+oset<int> gOSetAddContains;
+
+// --- nested / complex globals ---
+struct GCache { umap<string, int> data; int hits; };
+GCache gCache;
+struct GEntry { string name; int value; };
+GEntry[] gEntries;
+umap<string, int[]> gDataMap;
+umap<string, umap<string, int> > gNested;
+
+// --- buffer globals ---
+int<3> gBuf;
+int<3> gBufInit = [10, 20, 30];
+int<3> gBufFn;
+int<5> gBufLen;
+int<3> gBufReassign = [1, 2, 3];
+
+// --- increment/decrement globals ---
+int gPreInc = 10;
+int gPostInc = 10;
+int gPreDec = 10;
+int gPostDec = 10;
+
+// --- enum globals ---
+enum GColor { Red, Green, Blue };
+GColor gColor = GColor::Green;
+enum GResult { Ok(int), Err(int) };
+GResult gRes = GResult::Ok(42);
+enum GOp { Add, Sub, Mul };
+GOp gOp = GOp::Mul;
+
+// --- explicit ctor / negative-literal float globals ---
+string gHi = string("hi");
+const float gNegFlt = -0.279208571;
+const double gNegDbl = -0.498910338;
+const float gPosFlt = 0.230836749;
+
+// A global whose TYPE IS MODULE-QUALIFIED. A top-level parser that decides "is
+// this a declaration?" by asking whether the FIRST token names a registered type
+// sees the MODULE in `umap.umap<...>`, reads the line as a member-access
+// expression, and produces NO GLOBAL with no diagnostic -- the error appears
+// later, at the first use, as "unresolved variable".
+umap.umap<int, int> gQualifiedMap;
+string.string gQualifiedStr;
+
+function setGlobalFn(int x) -> void { gSetByFn = x; }
+function incrementCounter() -> void { ++gCounter; }
+function fillBuf() -> void { gBufFn[0] = 1; gBufFn[1] = 2; gBufFn[2] = 3; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- scalars / strings ---
+    fails += eq_i("read initialized int", gReadInit, 42);
+    gWrite = 42;
+    fails += eq_i("write and read int", gWrite, 42);
+    gCompound += 32;
+    fails += eq_i("compound assignment", gCompound, 42);
+    fails += eq_i("multiple globals", gMultiA + gMultiB + gMultiC, 42);
+    fails += eq_i("const read", gConstRead, 42);
+    fails += eq_i("uninitialized defaults to zero", gUninit + 42, 42);
+    setGlobalFn(42);
+    fails += eq_i("modified by called function", gSetByFn, 42);
+    incrementCounter(); incrementCounter(); incrementCounter();
+    fails += eq_i("used across multiple functions", gCounter + 39, 42);
+    fails += ok("bool type", gFlag);
+    auto addToGlobal = lambda(int x) -> int { return gLambda + x; };
+    fails += eq_i("accessed from lambda", addToGlobal(32), 42);
+    fails += ok("string read", len(gStrRead) == 5);
+    print(gStrPrint);
+    fails += ok("string print (intact after print)", len(gStrPrint) == 12);
+
+    // --- structs ---
+    fails += eq_i("POD struct read fields", gPodRead.x + gPodRead.y, 42);
+    gPodWrite.x = 10; gPodWrite.y = 32;
+    fails += eq_i("POD struct write field", gPodWrite.x + gPodWrite.y, 42);
+    fails += eq_i("struct with string field read", gPersonRead.age, 42);
+    print(gPersonPrint.name);
+    fails += eq_i("struct with string field print", gPersonPrint.age, 1);
+    fails += ok("struct with string field len", len(gPersonLen.name) == 5);
+
+    // --- arrays ---
+    fails += eq_i("int array read", gArrRead[0] + gArrRead[1] + gArrRead[2], 42);
+    fails += ok("int array len", len(gArrLen) == 5);
+    gArrWrite[0] = 10; gArrWrite[1] = 20; gArrWrite[2] = 12;
+    fails += eq_i("int array write", gArrWrite[0] + gArrWrite[1] + gArrWrite[2], 42);
+    fails += ok("string array read", len(gStrArrRead[0]) == 5 && len(gStrArrRead[1]) == 5);
+    print(gStrArrPrint[0]);
+    fails += ok("string array print (intact)", len(gStrArrPrint[0]) == 6);
+    fails += ok("empty array", len(gArrEmpty) == 0);
+    push(gArrPush, 12);
+    fails += eq_i("array push", gArrPush[0] + gArrPush[1] + gArrPush[2], 42);
+    int popX = pop(gArrPop);
+    fails += eq_i("array pop", int(len(gArrPop)) + popX + 10, 42);
+    fails += eq_i("array first/last element", gArrFirstLast[0] + gArrFirstLast[int(len(gArrFirstLast)) - 1], 42);
+    fails += ok("array contains", contains(gArrContains, 20) && !contains(gArrContains, 99));
+    fails += ok("array find", find(gArrFind, 20) == 1);
+    clear(gArrClear);
+    fails += ok("array clear", len(gArrClear) == 0);
+    insert(gArrInsert, 1, 2);
+    fails += eq_i("array insert", gArrInsert[0] + int(len(gArrInsert)) * 10 + gArrInsert[1], 42);
+    erase(gArrErase, 1);
+    fails += eq_i("array erase", gArrErase[0] + gArrErase[1], 42);
+    int arrForSum = 0;
+    for gArrForLoop : x { arrForSum += x; }
+    fails += eq_i("array for loop", arrForSum, 42);
+
+    // --- hmaps ---
+    fails += ok("empty hmap", len(gMapEmpty) == 0);
+    fails += eq_i("hmap int keys and values", gMapIntKV[1] + gMapIntKV[2] + gMapIntKV[3], 42);
+    fails += ok("hmap len", int(len(gMapLen)) == 2);
+    set(gMapSet, 2, 32);
+    fails += eq_i("hmap set", gMapSet[1] + gMapSet[2], 42);
+    fails += ok("hmap contains", contains(gMapContains, 1) && !contains(gMapContains, 99));
+    remove(gMapRemove, 2);
+    fails += ok("hmap remove", int(len(gMapRemove)) == 2 && !contains(gMapRemove, 2));
+    fails += eq_i("hmap with string keys", gMapStrKey["a"] + gMapStrKey["b"], 42);
+    set(gMapStrVal, 2, "world");
+    fails += ok("hmap with string values", int(len(gMapStrVal)) == 2);
+
+    // --- omaps ---
+    fails += ok("empty map", len(gOMapEmpty) == 0);
+    fails += eq_i("map int keys and values", gOMapIntKV[1] + gOMapIntKV[2] + gOMapIntKV[3], 42);
+    set(gOMapSetContains, 2, 32);
+    fails += ok("map set and contains", contains(gOMapSetContains, 2) && gOMapSetContains[1] + gOMapSetContains[2] == 42);
+
+    // --- usets ---
+    fails += ok("empty hset", len(gSetEmpty) == 0);
+    add(gSetAddContains, 10); add(gSetAddContains, 20); add(gSetAddContains, 12);
+    fails += ok("hset add and contains", contains(gSetAddContains, 10) && contains(gSetAddContains, 20) && int(len(gSetAddContains)) == 3);
+    add(gSetRemove, 10); add(gSetRemove, 20); remove(gSetRemove, 10);
+    fails += ok("hset remove", !contains(gSetRemove, 10) && contains(gSetRemove, 20) && int(len(gSetRemove)) == 1);
+
+    // --- osets ---
+    fails += ok("empty set", len(gOSetEmpty) == 0);
+    add(gOSetAddContains, 10); add(gOSetAddContains, 20); add(gOSetAddContains, 12);
+    fails += ok("set add and contains", contains(gOSetAddContains, 10) && contains(gOSetAddContains, 20) && int(len(gOSetAddContains)) == 3);
+
+    // --- nested / complex ---
+    umap<string, int> cacheM = {"a": 10, "b": 32};
+    gCache.data = cacheM;
+    gCache.hits = 2;
+    fails += eq_i("struct containing hmap", gCache.data["a"] + gCache.data["b"], 42);
+    push(gEntries, GEntry{"first", 10});
+    push(gEntries, GEntry{"second", 32});
+    fails += eq_i("array of structs with container fields", gEntries[0].value + gEntries[1].value, 42);
+    int[] dm1 = [10, 20];
+    int[] dm2 = [5, 7];
+    set(gDataMap, "nums", dm1);
+    set(gDataMap, "more", dm2);
+    fails += eq_i("hmap with array values", gDataMap["nums"][0] + gDataMap["nums"][1] + gDataMap["more"][0] + gDataMap["more"][1], 42);
+    umap<string, int> inner1 = {"x": 10, "y": 20};
+    umap<string, int> inner2 = {"a": 5, "b": 7};
+    set(gNested, "first", inner1);
+    set(gNested, "second", inner2);
+    fails += eq_i("nested hmap", gNested["first"]["x"] + gNested["first"]["y"] + gNested["second"]["a"] + gNested["second"]["b"], 42);
+
+    // --- buffers ---
+    gBuf[0] = 10; gBuf[1] = 20; gBuf[2] = 30;
+    fails += eq_i("buffer variable", gBuf[0] + gBuf[1] + gBuf[2], 60);
+    fails += eq_i("buffer with initializer", gBufInit[0] + gBufInit[1] + gBufInit[2], 60);
+    fillBuf();
+    fails += eq_i("buffer modified by function", gBufFn[0] + gBufFn[1] + gBufFn[2], 6);
+    fails += eq_i("buffer len intrinsic", int(len(gBufLen)), 5);
+    gBufReassign = [10, 20, 30];
+    fails += eq_i("buffer reassignment", gBufReassign[0] + gBufReassign[1] + gBufReassign[2], 60);
+
+    // --- increment / decrement ---
+    int aPreInc = ++gPreInc;
+    fails += eq_i("prefix increment", aPreInc + gPreInc, 22);
+    int aPostInc = gPostInc++;
+    fails += eq_i("postfix increment", aPostInc + gPostInc, 21);
+    int aPreDec = --gPreDec;
+    fails += eq_i("prefix decrement", aPreDec + gPreDec, 18);
+    int aPostDec = gPostDec--;
+    fails += eq_i("postfix decrement", aPostDec + gPostDec, 19);
+
+    // --- enums ---
+    fails += ok("simple enum tag access", gColor.tag == GColor::Green);
+    fails += eq_i("enum with payload tag check", (gRes.tag == GResult::Ok) ? gRes.Ok : -1, 42);
+    int opResult = 0;
+    switch (gOp.tag) {
+        case GOp::Add: opResult = 1;
+        case GOp::Sub: opResult = 2;
+        case GOp::Mul: opResult = 3;
+    }
+    fails += eq_i("enum switch", opResult, 3);
+
+    // --- array loop ---
+    int loopSum = 0;
+    for gArrLoop : val { loopSum += val; }
+    fails += eq_i("array loop", loopSum, 100);
+
+    // --- explicit ctor + negative-literal floats ---
+    fails += eq_i("explicit constructor call as initializer", int(len(gHi)), 2);
+    fails += eq_i("const float negative literal", int(gNegFlt * -1000000.0), 279208);
+    fails += eq_i("const double negative literal", int(gNegDbl * -1000000.0), 498910);
+    fails += eq_i("const float positive literal (control)", int(gPosFlt * 1000000.0), 230836);
+
+    // --- imported-module global vs this program's own globals ---
+    // A GLOBAL_ADDR's disp is MODULE-LOCAL: the address is base[owner] + disp.
+    // An address-CSE key without the owner makes an imported global collide
+    // with a program global at the same offset, and either read returns the
+    // other block's bytes. It takes BOTH in the same compile to expose.
+    size_t importedNpos = NPOS;
+    fails += ok("imported global reads its OWN module's block", importedNpos == 0 - 1);
+    fails += eq_i("program global intact after an imported-global read", gReadInit, 42);
+
+    // --- globals declared with a MODULE-QUALIFIED type ---
+    // Asserting they are USABLE, not merely that the file parsed: the failure
+    // produces no global at all, so any read is the test. Both a generic and a
+    // plain one, since the generic form carries `<...>` past the qualifier.
+    set(gQualifiedMap, 7, 70);
+    fails += eq_i("module-qualified global map holds its value", get(gQualifiedMap, 7), 70);
+    gQualifiedStr = "qualified";
+    fails += eq_s("module-qualified global string holds its value", gQualifiedStr, "qualified");
+
+    // --- A MODULE GLOBAL WHOSE TYPE HAS BOTH MANAGED FIELDS AND A USER
+    //     DESTRUCTOR (dtorglobal_holder holds one of dtorglobal_mod's Held) ---
+    //
+    // What this pins happens AFTER MAIN RETURNS: the two checks below are the
+    // setup and the CLEAN EXIT is the assertion. The teardown runs in this
+    // module's `__phorm_fini`, where the drop glue calls the user destructor
+    // through the ci its PRODUCER resolved -- an object of another registry.
+    // Asking only that object whether it has a body says no while this
+    // program's canonical ci sits linked beside it ("function body not linked
+    // for 'destructor@Held*'" at exit). A LOCAL of the same type cannot show it:
+    // it drops inside a function where the on-demand hook is installed.
+    fails += eq_i("a module global of an imported owning type is readable", held_v(), 7);
+    fails += eq_s("and its owning field survived module init", held_name(), "held");
+
+    // The same shape one level up: a module global of a GENERIC SPECIALIZATION
+    // over that type, filled rather than left empty so the teardown has elements
+    // to destroy.
+    //
+    // This is coverage, not a pin: a specialization whose own destructor is
+    // never served (the canonical ci is the same object AND unlinked) does not
+    // reproduce here; `ui_app_uitest` pins it through `ui_app`'s window array.
+    fails += eq_i("a module global of a generic specialization accepts an element",
+                  int(shelf_push(11, "shelf")), 1);
+    fails += eq_i("and reads it back", shelf_v(0), 11);
+
+    return fails;
+}

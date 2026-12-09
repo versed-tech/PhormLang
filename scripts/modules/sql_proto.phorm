@@ -1,0 +1,287 @@
+// sql_proto.phorm
+//
+// The shared SQL surface sqlite and odbc both use. This module imports neither
+// driver, so using it does not load sqlite3.dll or odbc32.dll.
+//
+// One spelling for both drivers:
+//
+//   SqlResult<T> = Result<string, T>. One error string, unwrapped with !.
+//   Cell is the wide set (bool, date, time, timestamp, zoned timestamp).
+//   A column is read by index or by name. Indexes are 0-based.
+//   A parameter list is a Params of Cells. Binds are 1-based.
+//   A failed bind is an error. It is not stored as NULL.
+//   next returns SqlResult<bool>: ok(true) is a row, ok(false) is the end,
+//   and an error is not the end. A loop is `while (q.next()!)`.
+//
+//   sqlp[1, "abc", null] is a list of parameters. The handler only splits the
+//   text. Each element is spliced into to_cell(...), which runs when the
+//   block runs. The element `null` is not Phorm's pointer null: the handler
+//   emits Cell::Null() for that word.
+//
+//       {
+//           Cell[] __sql;
+//           push(__sql, to_cell(1));
+//           push(__sql, to_cell("abc"));
+//           push(__sql, Cell::Null());
+//           __sql
+//       }
+//
+// The connection handle stays in the driver. sqlite's Db and odbc's DbState
+// hold different native state, and one name `Db` in both modules is ambiguous
+// in a program that imports both.
+
+import array;
+import datetime;
+import result;
+import string;
+import umap;
+
+export using<T> SqlResult = Result<string, T>;
+
+export enum ColType : u8 {
+    Unknown, Integer, Float, Text, Bool, Date, Time, Timestamp, Binary
+};
+
+export struct Column {
+    string name;
+    ColType col_type;
+    int sql_type;
+    int size;
+    int decimals;
+    bool nullable;
+};
+
+export enum Cell : u8 {
+    Null,
+    Int(int),
+    Double(double),
+    Text(string),
+    Bool(bool),
+    Date(Date),
+    Time(Time),
+    Timestamp(DateTime),
+    TimestampTz(DateTimeTz),
+    I64(i64),     // a BIGINT whole (Int is 32 bits)
+    Bytes(u8[])   // a BLOB / bytea
+};
+
+export struct Row {
+    Array<Cell> cells;
+};
+
+export struct ResultSet {
+    Array<Column> columns;
+    umap<string, int> col_index;
+    Array<Row> rows;
+};
+
+export struct Params {
+    Array<Cell> values;
+};
+
+// The first failure among several bind results, or "" when every one held.
+// A caller that must roll back keeps the string instead of returning with !.
+export function first_error(SqlResult<bool>[] results) -> string {
+    for results : r {
+        if (r.tag != SqlResult<bool>::ok) { return r.error; }
+    }
+    return "";
+}
+
+export function add_int(Params* p, int value) -> void {
+    push(p.values, Cell::Int(value));
+}
+
+export function add_double(Params* p, double value) -> void {
+    push(p.values, Cell::Double(value));
+}
+
+export function add_text(Params* p, char* value) -> void {
+    push(p.values, Cell::Text(string(value)));
+}
+
+export function add_text(Params* p, const string value) -> void {
+    push(p.values, Cell::Text(value));
+}
+
+export function add_bool(Params* p, bool value) -> void {
+    push(p.values, Cell::Bool(value));
+}
+
+export function add_date(Params* p, Date value) -> void {
+    push(p.values, Cell::Date(value));
+}
+
+export function add_time(Params* p, Time value) -> void {
+    push(p.values, Cell::Time(value));
+}
+
+export function add_timestamp(Params* p, DateTime value) -> void {
+    push(p.values, Cell::Timestamp(value));
+}
+
+export function add_timestamp_tz(Params* p, DateTimeTz value) -> void {
+    push(p.values, Cell::TimestampTz(value));
+}
+
+export function add_i64(Params* p, i64 value) -> void {
+    push(p.values, Cell::I64(value));
+}
+
+export function add_bytes(Params* p, const u8[] value) -> void {
+    push(p.values, Cell::Bytes(value));
+}
+
+export function add_null(Params* p) -> void {
+    push(p.values, Cell::Null());
+}
+
+export function add(Params* p, Cell c) -> void {
+    push(p.values, c);
+}
+
+export function param_count(Params p) -> int {
+    return int(len(p.values));
+}
+
+export function cell(Row row, int col) -> Cell {
+    return row.cells[col];
+}
+
+export function cell_count(Row row) -> int {
+    return int(len(row.cells));
+}
+
+export function row_count(ResultSet rs) -> int {
+    return int(len(rs.rows));
+}
+
+export function col_count(ResultSet rs) -> int {
+    return int(len(rs.columns));
+}
+
+export function row(ResultSet rs, int index) -> Row {
+    return rs.rows[index];
+}
+
+export function cell(ResultSet rs, int row_idx, int col) -> Cell {
+    return rs.rows[row_idx].cells[col];
+}
+
+export function cell(ResultSet rs, int row_idx, char* name) -> Cell {
+    int idx = find_col(rs, name);
+    if (idx < 0) { return Cell::Null(); }
+    return rs.rows[row_idx].cells[idx];
+}
+
+export function columns(ResultSet rs) -> Array<Column> {
+    return rs.columns;
+}
+
+export function find_col(ResultSet rs, char* name) -> int {
+    int idx = -1;
+    try_get(rs.col_index, string(name), &idx);
+    return idx;
+}
+
+export function find_col(ResultSet rs, string name) -> int {
+    int idx = -1;
+    try_get(rs.col_index, name, &idx);
+    return idx;
+}
+
+// The conversion sqlp[...] splices around an element. Overload resolution
+// happens when the expanded block is typechecked, not inside the handler.
+export function to_cell(int value) -> Cell { return Cell::Int(value); }
+export function to_cell(double value) -> Cell { return Cell::Double(value); }
+export function to_cell(bool value) -> Cell { return Cell::Bool(value); }
+export function to_cell(char* value) -> Cell { return Cell::Text(string(value)); }
+export function to_cell(const string value) -> Cell { return Cell::Text(value); }
+export function to_cell(Date value) -> Cell { return Cell::Date(value); }
+export function to_cell(Time value) -> Cell { return Cell::Time(value); }
+export function to_cell(DateTime value) -> Cell { return Cell::Timestamp(value); }
+export function to_cell(DateTimeTz value) -> Cell { return Cell::TimestampTz(value); }
+export function to_cell(i64 value) -> Cell { return Cell::I64(value); }
+export function to_cell(const u8[] value) -> Cell { return Cell::Bytes(value); }
+
+// Top-level byte, skipping () [] {} and " ' ` literals. Same scan as the
+// struct literal's field splitter.
+function _sql_find_top_byte(string_view body, size_t start, char target) -> size_t {
+    size_t n = len(body);
+    int depth = 0;
+    size_t i = start;
+    while (i < n) {
+        char c = charAt(body, i);
+        if (c == '"' || c == '\'' || c == '`') {
+            char q = c;
+            ++i;
+            while (i < n) {
+                char d = charAt(body, i);
+                if (d == '\\') { i += 2; }
+                else { bool stop = (d == q); ++i; if (stop) { break; } }
+            }
+        } else if (c == '(' || c == '[' || c == '{') {
+            ++depth; ++i;
+        } else if (c == ')' || c == ']' || c == '}') {
+            --depth; ++i;
+        } else if (depth == 0 && c == target) {
+            return i;
+        } else {
+            ++i;
+        }
+    }
+    return NPOS;
+}
+
+function _sql_is_null(string_view seg) -> bool {
+    if (len(seg) != 4) { return false; }
+    return charAt(seg, 0) == 'n' && charAt(seg, 1) == 'u'
+        && charAt(seg, 2) == 'l' && charAt(seg, 3) == 'l';
+}
+
+// One element. `null` is the handler's word for SQL null. Everything else
+// is re-parsed at the splice and passed to to_cell.
+function _sql_emit(string_view seg) -> Syntax {
+    if (_sql_is_null(seg)) {
+        char* nul = "Cell::Null()";
+        return quote { push(__sql, #nul); };
+    }
+    string src = seg;
+    char* src_c = data(&src);
+    return quote { push(__sql, to_cell(#src_c)); };
+}
+
+// sqlp[1, "abc", null] -> a Cell[] built when the block runs.
+//
+// NOT `sql`. A literal claims its word in every program that can see it, the drivers'
+// importers included, and the parser has no variable scopes: `sql` is the natural name of a
+// query string, and `sql[i]` indexing would be taken for a parameter list. Nothing in the
+// tree is spelled `sqlp`.
+#literal sqlp [] lambda (char* body_c, char* suffix_c) -> Syntax {
+    Syntax[] stmts;
+    auto body = trim(string_view(body_c));
+    size_t n = len(body);
+    if (n > 0) {
+        size_t segStart = 0;
+        while (segStart <= n) {
+            size_t comma = _sql_find_top_byte(body, segStart, ',');
+            size_t segEnd = (comma == NPOS) ? n : comma;
+            auto seg = trim(substr(body, segStart, segEnd - segStart));
+            if (empty(seg)) {
+                if (comma != NPOS) {
+                    return compile_error("sqlp[...]: empty element");
+                }
+            } else {
+                push(stmts, _sql_emit(seg));
+            }
+            if (comma == NPOS) { break; }
+            segStart = comma + 1;
+        }
+    }
+    char* ty = "Cell[]";
+    return quote {
+        #ty __sql;
+        $@stmts;
+        __sql
+    };
+}

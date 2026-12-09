@@ -1,0 +1,97 @@
+// run_tu.phorm -- EXECUTION timing for the ported container, matched against run_tu.cpp.
+//
+// Separate from array_tu.phorm because the two measurements want opposite things. The
+// compile-time TU must import as little as possible (`import array;` only) or its number is
+// mostly fixed cost. This one imports std freely: nothing here affects the timed region, and
+// it needs `print` formatting and `parse_int`.
+//
+// ONE element type, not N. The compile-time ladder varies the type COUNT because that is
+// what instantiation cost scales with; execution speed does not depend on how many distinct
+// types were instantiated, so a second axis here would add cost and answer nothing.
+//
+// TWO WORKLOADS, because one number cannot answer the question:
+//
+//   lifecycle -- the full exerciser in a loop. Allocation-dominated, and the two sides do
+//                NOT share an allocator: `array.phorm`'s `alloc`/`realloc` reach PhormAllocator in
+//                a Release build, while `array.hpp` calls std::malloc/std::realloc. This row
+//                is therefore "container implementation PLUS its allocator", which is what a
+//                user actually feels, and NOT evidence about codegen.
+//
+//   traverse  -- a prebuilt array walked element-wise, with NO allocation inside the timed
+//                region. That is the row that isolates codegen on the container access path,
+//                and the one to read when asking what an -O2 bought.
+//
+// Both emit the bench's existing `BENCHRESULT <tag> <us>` and `CHECKSUM <tag> <value>`
+// protocol, so pipeline's harvesters read them unchanged and the checksums cross-check the
+// two languages computed the same thing.
+import std;
+import exercise;
+import tu_iters;
+
+struct Elem {
+    int a;
+    int[] tags;
+};
+
+operator == (Elem x, Elem y) -> bool { return x.a == y.a; }
+
+// Long enough to leave L1 (4096 * 16 bytes) so the traverse row is not purely a
+// cache-resident register dance, short enough to stay in L2.
+const size_t TRAVERSE_LEN = 4096;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle        = iters_for(&iters, "lifecycle");
+    size_t n_traverse         = iters_for(&iters, "traverse");
+    size_t n_traverse_checked = iters_for(&iters, "traverse_checked");
+
+    Elem a;
+    a.a = 1;
+    Elem b;
+    b.a = 2;
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise(a, b); }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed region on purpose: this row exists to exclude allocation.
+    Elem[] arr;
+    for 0..TRAVERSE_LEN : i {
+        Elem e;
+        e.a = int(i);
+        push(arr, e);
+    }
+    // UNCHECKED indexing, matching what run_tu.cpp does with `arr.ptr[i]` -- the port has no
+    // operator[], so this is the like-for-like pair. `operator []`'s bounds check is behind
+    // `#if (#defined(ARRAY_CHECKED))` and compiled out by default, exactly as the port's
+    // raw indexing has none.
+    size_t sum = 0;
+    auto t1 = timer_start();
+    for 0..n_traverse : it {
+        for 0..TRAVERSE_LEN : i { sum += arr[i].a; }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    // CHECKED indexing, its own row rather than folded into the one above. Both languages
+    // bounds-check here, so it isolates ONE difference: whether the checked `at` inlines.
+    //
+    // If `at` does not inline, every element pays a real CALL and this row reads 8.4x the
+    // one above. Measured through bench/cpp_std_compile.phorm's execution axis, 5 rounds at
+    // 5000 iters: at -O2 the two rows are at PARITY (9444.6 vs 9514.2 us, checked marginally
+    // faster), and at -O0 the ratio is 2.08x (28588.6 vs 13744.2).
+    size_t sumc = 0;
+    auto t2 = timer_start();
+    for 0..n_traverse_checked : it {
+        for 0..TRAVERSE_LEN : i { sumc += at(arr, i).a; }
+    }
+    double usC = timer_elapsed_us(t2);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT traverse {usB}`);
+    print(`BENCHRESULT traverse_checked {usC}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM traverse {sum}`);
+    print(`CHECKSUM traverse_checked {sumc}`);
+    return 0;
+}

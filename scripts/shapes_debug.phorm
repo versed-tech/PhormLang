@@ -1,0 +1,55 @@
+// shapes_debug.phorm - Debug version to test Vector2 operators
+
+import std;
+import raylib;
+import raylib_ext;   // Vector2 operators; raylib itself is generated
+
+struct AnimatedShape {
+    Vector2 pos;
+    Vector2 vel;
+};
+
+function main() -> int {
+    float screenW = 1024.0f;
+    float screenH = 768.0f;
+
+    raylib.InitWindow(int(screenW), int(screenH), "Debug");
+    raylib.SetTargetFPS(60);
+
+    // Create a simple shape
+    Vector2 startPos = Vector2{100.0f, 100.0f};
+    Vector2 startVel = Vector2{3.0f, 2.0f};
+
+    print(`Initial pos: {startPos.x}, {startPos.y}`);
+    print(`Initial vel: {startVel.x}, {startVel.y}`);
+
+    AnimatedShape shape = AnimatedShape{startPos, startVel};
+
+    print(`Shape pos after init: {shape.pos.x}, {shape.pos.y}`);
+    print(`Shape vel after init: {shape.vel.x}, {shape.vel.y}`);
+
+    int iteration = 0;
+    until (raylib.WindowShouldClose() || iteration >= 10) {
+        print(`\n--- Iteration {iteration} ---`);
+        print(`Before update - pos: {shape.pos.x}, {shape.pos.y}`);
+        print(`Before update - vel: {shape.vel.x}, {shape.vel.y}`);
+
+        // Test the operator
+        Vector2 newPos = shape.pos + shape.vel;
+        print(`After + operator - newPos: {newPos.x}, {newPos.y}`);
+
+        shape.pos = newPos;
+        print(`After assignment - shape.pos: {shape.pos.x}, {shape.pos.y}`);
+
+        // Draw
+        raylib.BeginDrawing();
+        raylib.ClearBackground(rgba(30, 30, 40, 255));   // rgba lives in raylib_ext
+        raylib.DrawCircle(int(shape.pos.x), int(shape.pos.y), 20.0f, raylib.WHITE);
+        raylib.EndDrawing();
+
+        ++iteration;
+    }
+
+    raylib.CloseWindow();
+    return 0;
+}

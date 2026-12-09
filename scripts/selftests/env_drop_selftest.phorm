@@ -1,0 +1,56 @@
+// Self-test: an executable's environment owns its owning slots and drops each exactly
+// once, for closures and coroutine literals alike. The runner's allocation ledger (0 live
+// at exit) is half of every check here: a leak or a double free fails the run even when
+// the values print right.
+import array;
+import string;
+import testkit;
+
+// A closure returning a captured int[] hands out a COPY: the env keeps the original and
+// drops it once. A capture returned shallowly from a register would leave the env, r1 and
+// r2 holding one buffer (a double free at the second drop).
+function t_closure_returns_capture() -> int {
+    int f = 0;
+    int[] c;
+    push(c, 7); push(c, 8); push(c, 9);
+    auto get = closure () -> int[] { return c; };
+    int[] r1 = get();
+    int[] r2 = get();
+    f += eq_i("closure returning a captured int[]: first copy", int(len(r1)), 3);
+    f += eq_i("and a second call still returns it whole", int(len(r2)), 3);
+    return f;
+}
+
+// A coroutine literal's env is dropped by phorm_coro_destroy through the same helper a
+// closure's is. Before, coroutines freed the env raw and each owning capture leaked.
+function t_coroutine_literal_capture_lifetimes() -> int {
+    int f = 0;
+    string s = "a captured string long enough to live on the heap";
+    int total = 0;
+    {
+        auto c = coroutine () -> int { yield int(len(s)); yield 1; };
+        int y;
+        while (try_get(resume(c).Value, &y)) { total += y; }
+    }
+    f += eq_i("coroutine literal run to completion reads its capture", total, 50);
+    {
+        auto c = coroutine () -> int { yield int(len(s)); yield 1; };
+        int y;
+        try_get(resume(c).Value, &y);
+        f += eq_i("destroyed after one resume", y, 49);
+    }
+    {
+        // Never resumed: only the env drop can release the capture.
+        auto c = coroutine () -> int { yield int(len(s)); };
+    }
+    f += eq_i("the source string is untouched by any of them", int(len(s)), 49);
+    return f;
+}
+
+function main() -> int {
+    expect_checks(5);
+    int fails = 0;
+    fails += t_closure_returns_capture();
+    fails += t_coroutine_literal_capture_lifetimes();
+    return fails;
+}

@@ -1,0 +1,90 @@
+// Nested const-trip loop kernels — exercise NESTED full unroll. clang/msvc
+// fully flatten a small NxN nest (and constant-fold the compile-time-known
+// form). Phorm does too, through the nested full-unroll FIXED POINT in
+// loop_unroll.cpp (the shape gcc's tree_unroll_loops_completely uses): the
+// unroller takes innermost loops only, but fully unrolling one DELETES it,
+// which makes its parent innermost, so re-analyzing and re-unrolling to a fixed
+// point flattens the whole nest. N=8 (a 64-iteration nest), `iters` outer reps.
+//
+// AND THEN THE FLATTENED BODY FOLDS -- FOR nested_ct ONLY. Once the unrolled
+// copies' constants fold, nested_ct's accumulator has a closed form and it
+// compiles to straight-line arithmetic with no loop at all, measuring ~0us. A
+// 0 there has not been mismeasured; a real number there means the fold was lost.
+//
+// nested_rt MUST NOT FOLD. Its `s` is an `int` holding `2016 + 64k`, which passes INT32_MAX at
+// k = 33554401; Phorm's int is defined two's-complement wrap, so from there the
+// loop adds sign-extended NEGATIVE values while the closed form
+// `2016*iters + 64*(iters*(iters-1)/2)` evaluated at 64-bit keeps counting up.
+// nested_rt(33554500) is 36028584418365696, and the closed form gives
+// 36029009620128000 -- one 2^32 per wrapped iteration. That fold is a
+// miscompile, and `iters = 2000000` is below the wrap, so per-kernel checksum
+// parity cannot see it.
+//
+// gcc and clang decline the identical fold, and NOT out of conservatism:
+// bench/native_cc.phorm passes them -fwrapv to match Phorm's defined wrap. So
+// nested_rt reading a real number is CORRECT, and a future 0 there is the bug.
+// nested_ct is unaffected because its `s` is the loop-invariant constant 2016 --
+// nothing narrow varies, so nothing can wrap.
+//
+// (Verified by dumping this file's asm: nested_rt is three blocks --
+// entry / while.body / while.exit -- with all 64 iterations inline in
+// while.body and no rangefor block anywhere.)
+
+// RUN-TIME variant: the nest depends on the loop counter `k` (runtime, varies
+// every iteration), so it can be neither hoisted nor constant-folded -- a clean
+// signal for nested-unroll quality alone (64 flat adds per k).
+export function nested_rt(int iters) -> i64 {
+    i64 acc = 0;
+    int k = 0;
+    while (k < iters) {
+        int s = 0;
+        for 0..8 : i { for 0..8 : j { s = s + (int(i) * 8 + int(j)) + k; } }
+        acc += s;
+        ++k;
+    }
+    return acc;
+}
+
+// COMPILE-TIME variant: the nest is loop-invariant AND fully compile-time-known.
+// clang/msvc fold it to a constant and hoist it out of the k loop; this probes
+// whether Phorm folds/hoists a const nested loop or re-runs it every iteration.
+export function nested_ct(int iters) -> i64 {
+    i64 acc = 0;
+    int k = 0;
+    while (k < iters) {
+        int s = 0;
+        for 0..8 : i { for 0..8 : j { s = s + int(i) * 8 + int(j); } }
+        acc = acc + s + k;
+        ++k;
+    }
+    return acc;
+}
+
+// PURE-UNROLL variant: a strict-IEEE FP reduction over a runtime buffer. Unlike
+// the integer variants, the optimizers CANNOT strength-reduce or constant-fold
+// this -- FP addition is non-associative, so under default /fp:precise (no
+// -ffast-math) clang/msvc must emit every add in source order; the `+ double(k)`
+// makes the nest depend on the loop counter so it can't be hoisted either. So
+// all three compilers actually execute the 8x8 nest every iteration, and the
+// gap reflects unroll/scheduling QUALITY, not analytical loop elimination.
+//
+// Against `clang++ -O2 -fno-vectorize -fno-slp-vectorize` (a fair SCALAR
+// comparison; strict IEEE forbids reassociating the reduction) the gap is a
+// FULL-UNROLL HEURISTIC gap, not vectorization and not address-math. clang is
+// SELECTIVE -- it fully unrolls the small hot 8x8 nest (134 addsd, no back-edge)
+// and keeps the cold 64-trip init loop tight (4 mulsd, x4-rolled); unrolling the
+// cold loop is pure code bloat. The kernel is also FP-latency-bound (serial addsd
+// chain), so any unroll win is bounded.
+export function nested_fp(int iters) -> i64 {
+    double<64> buf = noinit;
+    for 0..64 : t { buf[int(t)] = double(int(t)) * 1.5 + double(iters & 1); }
+    double acc = 0.0;
+    int k = 0;
+    while (k < iters) {
+        double s = 0.0;
+        for 0..8 : i { for 0..8 : j { s = s + buf[int(i) * 8 + int(j)] + double(k); } }
+        acc += s;
+        ++k;
+    }
+    return i64(acc);
+}

@@ -1,0 +1,2905 @@
+% Chapter 9: Advanced Features
+
+\chapter{Advanced Features}
+\label{ch:advanced}
+
+This chapter covers advanced features of Phorm, including custom operators,
+the with statement, and compiler internals.
+
+\section{Custom Operators}
+
+Phorm allows defining custom binary operators with specified precedence and
+associativity.
+
+\subsection{Operator Declaration}
+
+Custom operators are declared using the operator registry:
+
+\begin{lstlisting}
+// In compiler/language definition
+OperatorRegistry::declareBinary("~>", 15, Assoc::LEFT);
+OperatorRegistry::declareBinary("**", 25, Assoc::RIGHT);
+\end{lstlisting}
+
+\subsection{Operator Precedence Levels}
+
+Precedence levels (higher number = higher precedence):
+
+\begin{itemize}
+    \item 1-5: Lowest precedence (assignment-like)
+    \item 10-15: Logical operators
+    \item 20-25: Arithmetic operators
+    \item 30+: Highest precedence (exponentiation, etc.)
+\end{itemize}
+
+\subsection{Associativity}
+
+Operators can be left-associative or right-associative:
+
+\begin{itemize}
+    \item \textbf{Left associative}: \texttt{a op b op c} $\Rightarrow$ \texttt{(a op b) op c}
+    \item \textbf{Right associative}: \texttt{a op b op c} $\Rightarrow$ \texttt{a op (b op c)}
+\end{itemize}
+
+Example:
+\begin{lstlisting}
+// Exponentiation (right-associative)
+a ** b ** c  // Parses as: a ** (b ** c)
+
+// Subtraction (left-associative)
+a - b - c    // Parses as: (a - b) - c
+\end{lstlisting}
+
+\subsection{Operator Overloading}
+
+Custom behavior for operators can be defined through the type system:
+
+\begin{lstlisting}
+// Define operator overload
+OperatorRegistry::addOverload("+", type_int(), type_int(), type_int());
+OperatorRegistry::addOverload("+", type_float(), type_float(), type_float());
+\end{lstlisting}
+
+\section{The With Statement}
+
+The \texttt{with} statement enables implicit member access within a scope.
+
+\subsection{Basic Usage}
+
+\begin{lstlisting}
+struct Particle {
+    float x;
+    float y;
+    float velocity_x;
+    float velocity_y;
+}
+
+Particle p = Particle{0.0, 0.0, 1.0, 1.0};
+float dt = 0.016;  // 16ms time step
+
+with p {
+    .x += .velocity_x * dt;
+    .y += .velocity_y * dt;
+}
+\end{lstlisting}
+
+\subsection{With Statement Semantics}
+
+Inside a \texttt{with} block:
+
+\begin{itemize}
+    \item \texttt{.field} accesses fields of the with object
+    \item Normal member access still works: \texttt{obj.field}
+    \item With scopes can be nested
+\end{itemize}
+
+\subsection{Nested With Statements}
+
+\begin{lstlisting}
+struct Inner {
+    int value;
+}
+
+struct Outer {
+    Inner inner;
+    int count;
+}
+
+Outer obj = Outer{Inner{10}, 5};
+
+with obj {
+    .count += 1;
+    with .inner {
+        .value *= 2;
+    }
+}
+\end{lstlisting}
+
+\subsection{Benefits of With Statements}
+
+\begin{itemize}
+    \item Reduces repetition of object names
+    \item Clearer intent for bulk field updates
+    \item Improves readability for complex structs
+\end{itemize}
+
+\section{Type Inference}
+
+The \texttt{auto} keyword enables automatic type deduction.
+
+\subsection{Auto Variables}
+
+\begin{lstlisting}
+auto x = 42;            // Deduced as int
+auto y = 3.14;          // Deduced as double
+auto s = "hello";       // Deduced as char*
+auto arr = [1, 2, 3];   // Deduced as int[]
+\end{lstlisting}
+
+\subsection{Type Deduction Rules}
+
+Type is inferred from the initializer:
+
+\begin{itemize}
+    \item Integer literal → \texttt{int}
+    \item Floating-point literal → \texttt{double}
+    \item String literal → \texttt{char*} (implicitly converts to \texttt{string})
+    \item Array literal → \texttt{T[]} where T is element type
+    \item Function call → return type of function
+\end{itemize}
+
+\subsection{Auto with Arrays}
+
+\begin{lstlisting}
+auto numbers = [1, 2, 3, 4];     // int[]
+auto values = [1.0, 2.0, 3.0];   // double[]
+\end{lstlisting}
+
+\subsection{Auto with Functions}
+
+\begin{lstlisting}
+function get_value() -> int {
+    return 42;
+}
+
+auto result = get_value();  // Deduced as int
+\end{lstlisting}
+
+\section{Null Handling}
+
+\subsection{Context-Sensitive Null}
+
+The \texttt{null} literal has context-sensitive typing:
+
+\begin{lstlisting}
+int* p = null;          // null typed as int*
+if (p == null) { }      // null typed from p
+
+float* q = null;        // null typed as float*
+void* v = null;         // null typed as void*
+\end{lstlisting}
+
+\subsection{Null Checks}
+
+\begin{lstlisting}
+function safe_access(int* ptr) -> int {
+    if (ptr == null) {
+        return 0;
+    }
+    return *ptr;
+}
+\end{lstlisting}
+
+\subsection{Default Null Type}
+
+When context doesn't specify a type, \texttt{null} defaults to \texttt{void*}:
+
+\begin{lstlisting}
+auto p = null;  // p has type void*
+\end{lstlisting}
+
+\section{Compiler Architecture}
+
+\subsection{Compilation Pipeline}
+
+The Phorm compiler uses a multi-stage pipeline:
+
+\begin{enumerate}
+    \item \textbf{Lexical Analysis} --- Tokenize source code
+    \item \textbf{Parsing} --- Build Abstract Syntax Tree (AST)
+    \item \textbf{Type Checking} --- Semantic analysis and type validation
+    \item \textbf{Escape Analysis} --- Determine optimal variable storage
+    \item \textbf{IR Generation} --- Lower AST to intermediate representation
+    \item \textbf{Optimization} --- SSA optimization, register allocation
+    \item \textbf{Execution/Compilation} --- Interpret or JIT-compile
+\end{enumerate}
+
+\subsection{Abstract Syntax Tree}
+
+Phorm uses a tagged union AST for performance:
+
+\begin{itemize}
+    \item \textbf{Type checking}: O(1) via enum comparison (1-2 CPU cycles)
+    \item \textbf{Memory layout}: Contiguous, cache-friendly
+    \item \textbf{Performance}: 100x faster than dynamic\_cast-based polymorphism
+\end{itemize}
+
+\subsection{Type System Implementation}
+
+Types are interned in a global registry:
+
+\begin{itemize}
+    \item Type equality is pointer comparison (O(1))
+    \item No duplicate type representations
+    \item Efficient type checking
+\end{itemize}
+
+\subsection{Escape Analysis}
+
+The compiler analyzes variable usage to determine optimal storage:
+
+\begin{lstlisting}
+function example() -> void {
+    int x = 10;         // Non-escaping: virtual register
+    int y = 20;         // Non-escaping: virtual register
+    int* p = &y;        // y escapes: stack slot
+}
+\end{lstlisting}
+
+Escape conditions:
+\begin{itemize}
+    \item Address taken
+    \item Passed to function
+    \item Returned from function
+    \item Assigned to escaping variable
+\end{itemize}
+
+\subsection{Intermediate Representation}
+
+Phorm uses SSA-based IR:
+
+\begin{itemize}
+    \item \textbf{Three-address code}: Each instruction has at most two operands
+    \item \textbf{Static Single Assignment}: Each value assigned exactly once
+    \item \textbf{Typed values}: All values have compile-time known types
+    \item \textbf{Basic blocks}: Code organized into linear sequences
+\end{itemize}
+
+\subsection{Value Storage Locations}
+
+IR values can be stored in different locations:
+
+\begin{enumerate}
+    \item \textbf{VIRTUAL\_REG} --- Fast register-like storage (array-based)
+    \item \textbf{STACK\_SLOT} --- Stack memory (for address-taken variables)
+    \item \textbf{HEAP\_PTR} --- Heap-allocated (for escaping variables)
+    \item \textbf{PARAM} --- Function parameters
+    \item \textbf{GLOBAL} --- Global variables (planned)
+\end{enumerate}
+
+\subsection{Optimization Passes}
+
+Current optimizations:
+
+\begin{itemize}
+    \item \textbf{Escape analysis}: Optimal storage allocation
+    \item \textbf{Register allocation}: 60-80\% variables in registers
+    \item \textbf{Dead code elimination}: Remove unused computations
+    \item \textbf{Constant folding}: Evaluate constants at compile time
+\end{itemize}
+
+Planned optimizations:
+
+\begin{itemize}
+    \item Inlining
+    \item Loop optimizations
+    \item Tail call optimization
+\end{itemize}
+
+\section{Intrinsic Functions}
+
+Intrinsic functions are built-in functions with special compiler support.
+They fall into several categories:
+
+\subsection{Console I/O}
+
+\begin{lstlisting}
+print("Hello");                      // Print string with newline
+print(`x = {x}`);                    // String interpolation
+\end{lstlisting}
+
+\subsection{Memory Intrinsics}
+
+Low-level memory allocation and manipulation. All pointer parameters use
+\texttt{u8*} (generic pointer). See Chapter~\ref{ch:memory} for details.
+
+\begin{lstlisting}
+u8* alloc(size_t bytes);              // Zero-initialized allocation
+u8* malloc(size_t bytes);             // Uninitialized allocation
+u8* realloc(u8* ptr, size_t bytes);   // Resize allocation
+void free(u8* ptr);                   // Free (null-safe)
+void memcpy(u8* dst, u8* src, size_t n);
+void memset(u8* dst, int val, size_t n);
+void memmove(u8* dst, u8* src, size_t n);
+int  memcmp(u8* a, u8* b, size_t n);
+\end{lstlisting}
+
+\subsection{Compile-Time Type Intrinsics}
+
+Resolved entirely at compile time to constant values --- no runtime call.
+See Chapter~\ref{ch:comptime} for details.
+
+\begin{lstlisting}
+sizeof<T>()                  // Size of type T in bytes
+has_constructor<T>()         // True if T has any constructor
+has_default_constructor<T>() // True if T has a default constructor
+has_copy_constructor<T>()    // True if T has a copy constructor
+has_destructor<T>()          // True if T needs cleanup
+needs_cleanup<T>()           // Recursive: T or fields need cleanup
+needs_construction<T>()      // Recursive: T or fields need construction
+hasTrait<T>("NAME")          // True if T has the named trait
+\end{lstlisting}
+
+\subsection{Compile-Time Assertions}
+
+\begin{lstlisting}
+#assert(sizeof<int>() == 4);                        // Static assertion
+#assert(hasTrait<K>("HASHABLE"), "key must hash");  // With message
+\end{lstlisting}
+
+\subsection{Container Functions}
+
+Array, string, map, and set operations are provided by their modules
+(\texttt{array}, \texttt{string}, \texttt{umap}, \ldots; all in \texttt{std}) as free
+functions, not compiler intrinsics. They support UFCS for method-like syntax:
+
+\begin{lstlisting}
+int[] arr = [1, 2, 3];
+arr.len()               // 3 (UFCS for len(arr))
+arr.push(4)             // Append element
+arr.contains(2)         // true
+
+string s = "  hello  ";
+s.trim().to_lower()     // "hello" (chained UFCS)
+\end{lstlisting}
+
+See Chapter~\ref{ch:stdlib} for the complete standard library reference.
+
+\subsection{Timer Intrinsics}
+
+\begin{lstlisting}
+u64 timer_start();                   // High-resolution timestamp
+f64 timer_elapsed_us(u64 start);     // Microseconds since start
+f64 timer_elapsed_ms(u64 start);     // Milliseconds since start
+f64 timer_elapsed_s(u64 start);      // Seconds since start
+\end{lstlisting}
+
+\subsection{Random Number Generation}
+
+Random number generation is provided by the \texttt{rng} module (pure Phorm, xoshiro256**):
+
+\begin{lstlisting}
+import rng;
+
+Rng r = Rng(u64(42));           // Create with seed
+r.seed(u64(99));                // Reseed
+u64 raw = r.next();             // Raw u64 output
+double d = r.next_double();     // Uniform double in [0, 1)
+float f = r.next_float();       // Uniform float in [0, 1)
+int n = r.next_int(1, 6);      // Uniform int in [lo, hi]
+bool b = r.next_bool(0.5);     // Boolean with probability p
+double z = r.next_normal();    // Standard normal (Marsaglia polar)
+\end{lstlisting}
+
+\subsection{Hashing}
+
+\begin{lstlisting}
+size_t hash(T value);                // one overload per hashable type
+\end{lstlisting}
+
+\texttt{hash} is not an intrinsic: the \texttt{hash} module (part of \texttt{std}) defines it
+for the integer types, the \texttt{string} module for \texttt{string}, and a user type gets
+one by defining its own overload.
+
+\subsection{Compiler Intrinsic: destroy}
+
+\begin{lstlisting}
+void destroy(T* ptr);                // Recursive destructor call
+\end{lstlisting}
+
+The \texttt{destroy} intrinsic is expanded by the compiler at compile time into
+concrete per-field destructor calls. See Chapter~\ref{ch:stdlib} for details.
+
+\subsection{Module-Provided Functions}
+
+All container operations (\texttt{len}, \texttt{push}, \texttt{get}, etc.),
+string functions, file I/O and network I/O are provided by the standard
+modules (\texttt{import std;}), and regular expressions by the \texttt{regex} module
+(imported explicitly), not as compiler intrinsics.
+See Chapter~\ref{ch:stdlib} for full documentation.
+
+\section{Coroutines}
+\label{sec:coroutines}
+
+Coroutines are functions that can suspend execution and be resumed later.
+They enable cooperative multitasking and lazy evaluation patterns.
+
+\subsection{Coroutine Declaration}
+
+Coroutines are declared using the \texttt{coroutine} keyword:
+
+\begin{lstlisting}
+coroutine counter(int max) -> int {
+    int i = 0;
+    while (i < max) {
+        yield i;
+        i = i + 1;
+    }
+}
+\end{lstlisting}
+
+\subsection{yield Statement}
+
+The \texttt{yield} statement suspends the coroutine and returns a value to the caller:
+
+\begin{lstlisting}
+coroutine fibonacci() -> int {
+    int a = 0;
+    int b = 1;
+    while (true) {
+        yield a;
+        int temp = a;
+        a = b;
+        b = temp + b;
+    }
+}
+\end{lstlisting}
+
+\subsection{Creating and Resuming Coroutines}
+
+Use function call syntax to create a coroutine instance, and \texttt{resume()}
+to execute it:
+
+\begin{lstlisting}
+auto c = counter(3);                    // Create coroutine
+
+ExecutableResult<int> r = resume(c);    // Resume execution
+// r.tag == ExecutableResult<int>::Value
+// r.Value == 0
+
+r = resume(c);                          // Resume again
+// r.Value == 1
+
+r = resume(c);                          // Resume again
+// r.Value == 2
+
+r = resume(c);                          // Coroutine complete
+// r.tag == ExecutableResult<int>::Done
+\end{lstlisting}
+
+\paragraph{A coroutine owns its parameters.} Creating a coroutine \emph{moves} each argument of an owning type (one with a destructor, or with owning fields) into the coroutine, exactly as \texttt{spawn} moves an actor's arguments (see ``Message Ownership and Move Semantics''): the argument must be a temporary or written \texttt{move(x)}, which leaves \texttt{x} moved-from, or \texttt{clone(x)} to pass a copy. The type's move constructor runs when it has one. The coroutine drops what it owns when it dies, whether it finished, was destroyed while suspended, or was never resumed at all. To let a coroutine \emph{borrow} a value instead --- to iterate over a container, say --- pass a pointer to it:
+
+\begin{lstlisting}
+coroutine each(int[]* xs) -> int {      // borrows: the caller keeps xs
+    for (int i = 0; i < len(xs); ++i) { yield xs[i]; }
+}
+\end{lstlisting}
+
+\subsection{ExecutableResult Enum}
+
+The \texttt{resume()} intrinsic returns an \texttt{ExecutableResult<T>} enum:
+
+\begin{lstlisting}
+enum ExecutableResult<T> {
+    Value(T),   // Coroutine yielded a value
+    Done        // Coroutine completed (no more values)
+}
+\end{lstlisting}
+
+\subsection{ExecutableStatus Enum}
+
+Check coroutine state with \texttt{status()}:
+
+\begin{lstlisting}
+enum ExecutableStatus {
+    Created,    // Not yet started
+    Running,    // Currently executing
+    Suspended,  // Paused at yield
+    Dead        // Completed or error
+}
+
+auto c = counter(3);
+status(c)               // Created
+resume(c);
+status(c)               // Suspended
+// ... resume until done ...
+status(c)               // Dead
+\end{lstlisting}
+
+\subsection{Complete Coroutine Example}
+
+\begin{lstlisting}
+coroutine range(int start, int end) -> int {
+    int i = start;
+    while (i < end) {
+        yield i;
+        i = i + 1;
+    }
+}
+
+function main() -> int {
+    auto r = range(1, 4);
+    int sum = 0;
+
+    while (status(r) != ExecutableStatus::Dead) {
+        ExecutableResult<int> result = resume(r);
+        if (result.tag == ExecutableResult<int>::Value) {
+            sum = sum + result.Value;
+        }
+    }
+
+    return sum;  // 1 + 2 + 3 = 6
+}
+\end{lstlisting}
+
+\subsection{Bidirectional Communication}
+
+Coroutines support bidirectional communication using \texttt{send()} and \texttt{recv()}.
+To use these operations, declare the coroutine with a \texttt{receives} clause specifying the message type:
+
+\begin{lstlisting}
+// Declare message type with 'receives' clause
+auto coro = coroutine() -> int receives int {
+    int x = recv();     // Receive int from caller
+    yield x * 2;        // Yield double the received value
+};
+
+send(coro, 21);         // Send 21 into coroutine
+int result = resume(coro);  // result = 42
+\end{lstlisting}
+
+The \texttt{receives} clause separates the yield type from the message type, allowing them to differ:
+
+\begin{lstlisting}
+// Yield strings, receive commands
+enum Command { Add(int), Sub(int), Mul(int) }
+
+auto calc = coroutine() -> int receives Command {
+    int value = 0;
+    Command cmd = recv();
+    switch (cmd.tag) {
+        case Command::Add: value = value + cmd.Add;
+        case Command::Sub: value = value - cmd.Sub;
+        case Command::Mul: value = value * cmd.Mul;
+    }
+    yield value;
+};
+
+send(calc, Command::Add(42));
+int result = resume(calc);  // result = 42
+\end{lstlisting}
+
+\textbf{Important}: The \texttt{send()} and \texttt{recv()} functions require the coroutine to be declared with a \texttt{receives} clause.
+Calling them on a coroutine without typed messages is a compile-time error.
+
+\paragraph{Messages are moved.} \texttt{send} moves a message of an owning type into the coroutine, as an actor \texttt{send} does: the message is a temporary, \texttt{move(x)} or \texttt{clone(x)}, and \texttt{recv()} returns a value the receiver owns. A coroutine holds at most one pending message. Sending a second one before the coroutine has received the first is a runtime error (``send to a coroutine with a message already pending''): the rejected message is dropped and the first one stays, to be received as usual. A coroutine that dies with a message still pending drops it.
+
+Here is a more complete example with multiple send/recv exchanges:
+
+\begin{lstlisting}
+auto adder = coroutine() -> int receives int {
+    int total = 0;
+    int x = recv();
+    total = total + x;
+    yield total;        // 10
+
+    x = recv();
+    total = total + x;
+    yield total;        // 30
+
+    x = recv();
+    total = total + x;
+    yield total;        // 42
+};
+
+send(adder, 10);
+int r1 = resume(adder);  // r1 = 10
+
+send(adder, 20);
+int r2 = resume(adder);  // r2 = 30
+
+send(adder, 12);
+int r3 = resume(adder);  // r3 = 42
+\end{lstlisting}
+
+\subsection{Inline Coroutine Literals}
+
+Coroutines can be created inline with variable capture:
+
+\begin{lstlisting}
+int base = 100;
+
+auto co = coroutine() -> int {
+    yield base + 1;     // Captures base
+    yield base + 2;
+    yield base + 3;
+};
+
+auto r1 = resume(co);   // r1.Value = 101
+auto r2 = resume(co);   // r2.Value = 102
+auto r3 = resume(co);   // r3.Value = 103
+\end{lstlisting}
+
+Inline coroutines use capture-by-value semantics like closures:
+
+\begin{lstlisting}
+int x = 10;
+auto co = coroutine() -> int {
+    yield x;            // Captures 10
+};
+
+x = 999;                // Change original
+auto r = resume(co);    // r.Value = 10 (captured value)
+\end{lstlisting}
+
+A captured value of an owning type is a copy the coroutine owns, made through the type's copy constructor as a closure's capture is; the coroutine drops it when it dies, however it dies.
+
+\subsection{Coroutine Intrinsics}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lp{9cm}}
+\toprule
+\textbf{Intrinsic} & \textbf{Description} \\
+\midrule
+\texttt{resume(coro)} & Resume execution, returns yielded value \\
+\texttt{dead(coro)} & Returns true if coroutine has completed \\
+\texttt{suspended(coro)} & Returns true if coroutine is suspended at a yield \\
+\texttt{send(coro, value)} & Send value into coroutine (requires \texttt{receives} clause) \\
+\texttt{recv()} & Receive value sent by caller (requires \texttt{receives} clause) \\
+\bottomrule
+\end{tabular}
+\caption{Coroutine intrinsic functions}
+\end{table}
+
+\subsection{Coroutine Cleanup}
+
+A coroutine handle can leave scope while the body is still parked at a \texttt{yield} --- iteration aborted early, an exception unwound past it, the handle's owner went out of scope. The runtime guarantees that whatever the body owned at the parked-at point has its destructor run before the coroutine's fiber stack is reclaimed. Heap-owning locals (arrays, strings, hashmaps) and owned struct handles are cleaned up automatically; the user does not need to drain the coroutine to its natural completion.
+
+\begin{lstlisting}
+function take_first() -> int {
+    auto g = coroutine() -> int {
+        Array<string> buf;        // owns heap
+        push(buf, "hello");
+        yield 1;
+        yield 2;                  // never reached if caller breaks early
+    };
+    int first = resume(g).Value;
+    return first;                 // g goes out of scope here;
+                                  // buf's destructor runs, no leak
+}
+\end{lstlisting}
+
+If the coroutine body itself crashes (\textit{e.g.} a wrong-variant access on an enum), behavior depends on context. Outside an actor, a coroutine crash terminates the process --- Phorm has no \texttt{try}/\texttt{catch}, and the process tear-down is the only available recovery. \emph{Inside} an actor, the runtime catches the crash, marks the parent actor as \texttt{ExitReason::Exception}, runs the coroutine's per-suspend cleanup (destroying its locals), then runs the actor's per-suspend cleanup (destroying the coroutine handle and any other actor-local owned values), and reaps both fiber stacks. The supervisor sees the actor's \texttt{Exception} reason; no resources leak. See the Actors section's ``Crash Recovery and Exit Reasons'' subsection for the full picture.
+
+\section{Coroutine Iteration}
+\label{sec:generators}
+
+A coroutine that only yields is a sequence producer, and the for-loop
+consumes one directly. There is no separate generator construct: iterating
+is a property of yielding, which every coroutine does.
+
+\begin{lstlisting}
+coroutine range(int start, int end) -> int {
+    int i = start;
+    while (i < end) {
+        yield i;
+        i = i + 1;
+    }
+}
+\end{lstlisting}
+
+\subsection{Consuming with resume}
+
+\texttt{resume()} returns an \texttt{ExecutableResult<T>}, whose tag is
+\texttt{Value} for each yield and \texttt{Done} once the body completes.
+\texttt{try\_get} unwraps the payload and reports exhaustion:
+
+\begin{lstlisting}
+auto g = range(1, 4);
+int val;
+while (try_get(resume(g).Value, &val)) {
+    print(val);
+}
+// Output: 1 2 3
+\end{lstlisting}
+
+\subsection{The for-loop form}
+
+The for-loop resumes until \texttt{Done} and binds each yielded value:
+
+\begin{lstlisting}
+// Iterate directly over the coroutine
+for range(1, 10): val {
+    print(val);
+}
+// Output: 1 2 3 4 5 6 7 8 9
+
+// With index binding
+for range(100, 105): val, idx {
+    print(idx, val);
+}
+// Output: 0 100, 1 101, 2 102, 3 103, 4 104
+\end{lstlisting}
+
+A coroutine that also declares \texttt{receives} may be iterated too. It is
+resumed and consumed like any other; it simply never receives.
+
+\subsection{Examples}
+
+\begin{lstlisting}
+// Fibonacci sequence
+coroutine fibonacci(int limit) -> int {
+    int a = 0;
+    int b = 1;
+    while (a < limit) {
+        yield a;
+        int temp = a;
+        a = b;
+        b = temp + b;
+    }
+}
+
+for fibonacci(100): fib {
+    print(fib);
+}
+// Output: 0 1 1 2 3 5 8 13 21 34 55 89
+\end{lstlisting}
+
+Because the producer keeps its state in its own call stack, a recursive
+walk needs no hand-maintained worklist. The recursion is expressed by
+iterating a nested instance and re-yielding:
+
+\begin{lstlisting}
+coroutine inorder(Node* n) -> int {
+    if (n !=@ null) {
+        for inorder(n.left): v { yield v; }
+        yield n.value;
+        for inorder(n.right): v { yield v; }
+    }
+}
+\end{lstlisting}
+
+Each level of the recursion is a live coroutine with its own fiber stack,
+so a depth-\texttt{D} traversal holds \texttt{D} stacks and each yielded
+value passes through \texttt{D} context switches. For flat producers,
+prefer a closure or the iterator protocol, which need neither.
+
+\section{Actors}
+\label{sec:actors}
+
+Actors provide Erlang-style message-passing concurrency: many actors scheduled on a small pool of
+worker threads, each with its own mailbox, processing its messages one at a time, and preempted
+so that none can starve the others.
+
+\textbf{Erlang-style scheduling, not Erlang's isolation.} Actors share the process's heap, and
+globals are not protected: a global that two actors write at once is an ordinary unsynchronised
+read-modify-write. Measured with two actors each incrementing a plain global 200,000 times, on two
+and on four workers, 88--90\% of the increments were lost, and nothing reports it. When actors
+share mutable state, synchronise it: a \texttt{Mutex} (module \texttt{thread}) or atomic
+operations (module \texttt{atomic}). This is the position of C, C++ and Go, and it is what lets a
+Phorm actor be an ordinary function on its own stack that the scheduler can preempt. State that
+belongs to one actor lives in its own variables; a message passes ownership of its contents
+(section~\ref{sec:actor-ownership}).
+
+An actor declared \texttt{export actor} in a module can be spawned by a program that imports the
+module, like an exported function.
+
+\subsection{Actor Declaration}
+
+Actors are declared using the \texttt{actor} keyword. The optional \texttt{receives} clause declares the message type:
+
+\begin{lstlisting}
+actor counter(int initial) receives int {
+    int count = initial;
+    while (true) {
+        int msg = receive();
+        count = count + msg;
+    }
+}
+\end{lstlisting}
+
+Actor functions:
+\begin{itemize}
+    \item Have implicit \texttt{void} return type
+    \item Use \texttt{receives Type} to declare message type (required for \texttt{receive()} and \texttt{send()})
+    \item \texttt{receive()} returns the declared message type by value
+    \item \texttt{receive(\&out, timeout\_ms)} returns \texttt{bool} (\texttt{true} = got a message, \texttt{false} = timed out)
+    \item \texttt{send()} validates message type at compile time
+    \item Can use \texttt{self()} to get their own handle
+    \item Run until completion or forever (with loops)
+    \item Actors without \texttt{receives} cannot receive messages (pure I/O or compute actors)
+\end{itemize}
+
+\subsection{Spawning Actors}
+
+Use \texttt{spawn()} to create an actor instance:
+
+\begin{lstlisting}
+actor worker(int id) receives int {
+    int msg = receive();
+    print("Worker ", id, " received: ", msg);
+}
+
+function main() -> int {
+    actor<worker>* w1 = spawn(worker, 1);
+    actor<worker>* w2 = spawn(worker, 2);
+
+    send(w1, 100);
+    send(w2, 200);
+
+    return 0;
+}
+\end{lstlisting}
+
+The \texttt{spawn()} function returns a typed actor handle \texttt{actor<ActorName>*}. The bare value form \texttt{actor<T>} is rejected by the type checker --- handles always live behind a pointer, since the runtime treats them as 8-byte pointers to the underlying \texttt{RuntimeActor} structure. Pointers are POD: free to copy, store in fields, send to other actors, with no copy-ctor / move-ctor / destructor concerns. The handle is a \emph{weak} reference (Erlang PID style) --- the actor self-manages its lifetime; the pointer carries no cleanup obligation.
+
+\paragraph{Per-spawn fiber stack size.} Actors run on cooperatively-scheduled fibers; the default fiber stack is 16 KB, which is small enough to host millions of concurrent actors but too small for actors that drive heavy synchronous work (a nested compile, a recursive descent parser, a deeply-nested AST visitor). Use the \texttt{spawn<N>(...)} form to request a larger fiber stack for a specific spawn:
+
+\begin{lstlisting}
+actor compiler_actor() receives string {
+    string source = receive();
+    CompileResult r = compile(source);   // needs ~80 KB stack
+    // ...
+}
+
+function main() -> int {
+    actor<compiler_actor>* w = spawn<256>(compiler_actor);
+    send(w, clone(source_text));
+    wait_for_actor(w, 5000);
+    return 0;
+}
+\end{lstlisting}
+
+\texttt{N} is in kilobytes, must be an integer literal in the inclusive range \texttt{[4, 1024]}. The runtime allocator rounds up to the next power of two. If you omit the \texttt{<N>}, the default 16 KB applies.
+
+The override is per-\emph{spawn}, not per-actor-type: different call sites of the same actor can request different stack sizes. \texttt{PHORM\_ACTOR\_STACK\_KB=N} sets the process-wide default if you want to change all unspecified spawns at once.
+
+\paragraph{Compile-time stack check.} The compiler adds up the stack frames along the deepest chain of calls each actor can make and compares the total with the smallest stack any of its spawns gives it, a spawn without \texttt{<N>} counting as the default. A total over the stack is an error, and one over half of it a warning; both print the chain. A call through a function pointer is assumed to reach any function whose address is taken and whose parameters match, and a cycle of calls (recursion) has no bound, which is a warning naming a function on the cycle. A finding is reported by the compile whose code it is about, as a C compiler warns where a file is compiled rather than where its header is included: a module's actors are checked when the module is compiled, and a program's build reports only the findings its own code takes part in (its own actors, the actors it spawns, and chains or cycles passing through its functions). A module compiled alone does not count the frames of the modules it imports; a chain into one says so.
+
+\subsection{Message Passing}
+
+Use \texttt{send()} and \texttt{receive()} for communication:
+
+\begin{lstlisting}
+actor accumulator() receives int {
+    int sum = 0;
+    while (true) {
+        int msg = receive();   // Block until message arrives
+        sum = sum + msg;
+        print("Sum: ", sum);
+    }
+}
+
+function main() -> int {
+    actor<accumulator>* acc = spawn(accumulator);
+
+    send(acc, 10);    // Fire-and-forget
+    send(acc, 20);
+    send(acc, 12);
+
+    return 0;
+}
+\end{lstlisting}
+
+Key semantics:
+\begin{itemize}
+    \item \texttt{send(actor, msg)} is asynchronous (fire-and-forget)
+    \item \texttt{receive()} blocks until a message is available; returns the message by value, owned by the receiver (a \texttt{receive()} whose result is not kept drops the message)
+    \item Messages are queued in the actor's mailbox (FIFO order)
+    \item Messages can be any type (primitives, arrays, structs)
+    \item A message of an owning type is given to the actor: a temporary, \texttt{move(x)} or \texttt{clone(x)} (see Move Semantics below); a message of a type with no destructor is copied and the variable stays usable
+\end{itemize}
+
+\paragraph{Timed receive.} For actors that need to wake up if no message arrives within a deadline, use the two-arg form:
+
+\begin{lstlisting}
+actor heartbeat() receives string {
+    while (true) {
+        string msg;
+        if (receive(&msg, 1000)) {
+            // got a message within 1 s
+            print(`got: {msg}`);
+        } else {
+            // 1 s elapsed with no message -- emit a heartbeat
+            print("tick");
+        }
+    }
+}
+\end{lstlisting}
+
+\texttt{receive(\&out, timeout\_ms)} returns \texttt{true} when a message arrived, \texttt{false} on timeout. \texttt{out} holds a live value: a delivered message drops that value and moves the message into its place, and a timeout leaves it untouched. The timeout follows the standard POSIX \texttt{poll} / Windows \texttt{WaitForSingleObject} convention:
+\begin{itemize}
+    \item \texttt{timeout\_ms < 0} --- block forever (equivalent to plain \texttt{receive()})
+    \item \texttt{timeout\_ms == 0} --- non-blocking poll: probe the mailbox once and return immediately
+    \item \texttt{timeout\_ms > 0} --- wait up to that many milliseconds
+\end{itemize}
+
+The runtime tracks per-actor receive deadlines in a multimap; the worker thread's IOCP poll loop clamps its wait to the nearest deadline so timed receives wake within ${\sim}1$~ms of their target.
+
+\paragraph{Sending a global.} A global is sent like any other variable: \texttt{clone(G)} to send a copy, or \texttt{move(G)} to give its value to the actor, which leaves the global empty (zeroed, its valid empty value) for every later reader. A \texttt{const} global can only be cloned:
+
+\begin{lstlisting}
+const string MSG = "exit";
+
+function main() -> int {
+    actor<w>* h = spawn(w);
+    send(h, MSG);              // ERROR: send takes its argument
+    send(h, clone(MSG));       // OK: explicit copy
+    return 0;
+}
+\end{lstlisting}
+
+If the actor is meant to mutate the global directly, declare its parameter as a pointer (\texttt{T*}) and pass \texttt{\&MSG} --- pointers are POD, so no move is needed and the actor sees the same memory as the caller.
+
+\subsection{Actor Lifecycle}
+
+Check if an actor is still running with \texttt{alive()}:
+
+\begin{lstlisting}
+actor shortLived() receives int {
+    int msg = receive();
+    // Actor terminates after processing one message
+}
+
+function main() -> int {
+    actor<shortLived>* a = spawn(shortLived);
+
+    if (alive(a)) {
+        print("Actor is running");
+    }
+
+    send(a, 42);
+
+    if (!alive(a)) {
+        print("Actor has terminated");
+    }
+
+    return 0;
+}
+\end{lstlisting}
+
+To block until an actor terminates, use \texttt{wait\_for\_actor(actor, timeout\_ms)} instead of polling \texttt{alive()} in a sleep loop. The call is signalled by a condition variable the runtime notifies on actor death, so wake latency is sub-millisecond:
+
+\begin{lstlisting}
+function main() -> int {
+    actor<shortLived>* a = spawn(shortLived);
+    send(a, 42);
+    wait_for_actor(a, -1);  // Block indefinitely until dead.
+    // Or: wait_for_actor(a, 1000); returns false on 1s timeout.
+    return 0;
+}
+\end{lstlisting}
+
+\texttt{timeout\_ms $<$ 0} waits forever, \texttt{0} is a non-blocking poll, \texttt{$>$0} waits up to that many milliseconds. Returns \texttt{true} if the actor died, \texttt{false} on timeout. Prefer this over \texttt{while (alive(a)) \{ sleep\_ms(1); \}} --- the sleep-poll version pays at least one Windows timer tick per iteration and burns the worker's IOCP wake budget.
+
+Actor states:
+\begin{itemize}
+    \item \textbf{Created}: Spawned but not yet run
+    \item \textbf{Runnable}: In the run queue, waiting for a worker
+    \item \textbf{Running}: Currently executing on a worker thread
+    \item \textbf{IoWaiting}: Blocked on async I/O (accept, read, write, connect)
+    \item \textbf{Suspended}: Blocked on \texttt{receive()} or preempted
+    \item \textbf{Dead}: Completed or terminated
+\end{itemize}
+
+\subsection{Complete Example}
+
+\begin{lstlisting}
+// Worker that multiplies received values by a factor
+actor multiplier(int factor) receives int {
+    while (true) {
+        int value = receive();
+        if (value < 0) {
+            return;  // Negative value signals shutdown
+        }
+        print(value, " * ", factor, " = ", value * factor);
+    }
+}
+
+function main() -> int {
+    actor<multiplier>* m2 = spawn(multiplier, 2);
+    actor<multiplier>* m10 = spawn(multiplier, 10);
+
+    send(m2, 5);     // Prints: 5 * 2 = 10
+    send(m10, 5);    // Prints: 5 * 10 = 50
+    send(m2, 7);     // Prints: 7 * 2 = 14
+
+    send(m2, -1);    // Shutdown m2
+    send(m10, -1);   // Shutdown m10
+
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{Preemption}
+
+To ensure fair scheduling, the compiler inserts preemption checks at loop
+headers in actor functions. This prevents any single actor from monopolizing
+execution.
+
+\begin{lstlisting}
+actor busyWorker() {
+    int count = 0;
+    while (count < 1000000) {
+        // Preemption check inserted here by compiler
+        count = count + 1;
+    }
+}
+\end{lstlisting}
+
+\subsection{Actor Intrinsics}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{p{5cm}p{7.5cm}}
+\toprule
+\textbf{Intrinsic} & \textbf{Description} \\
+\midrule
+\texttt{spawn(actor, args...)} & Create and start an actor, returns \texttt{actor<T>*} \\
+\texttt{spawn<N>(actor, args...)} & Same, with per-spawn fiber stack of \texttt{N} KB ($[4, 1024]$) \\
+\texttt{send(actor, msg)} & Send message to actor (asynchronous, transfers ownership) \\
+\texttt{receive()} & Block and return the next message by value (inside actor only) \\
+\texttt{receive(\&out, tmo\_ms)} & Timed receive: \texttt{true} on success, \texttt{false} on timeout. \texttt{tmo\_ms$<$0} blocks, \texttt{==0} polls, \texttt{>0} waits up to ms \\
+\texttt{self()} & Get current actor's handle (inside actor only) \\
+\texttt{alive(actor)} & Returns \texttt{true} if actor is still running \\
+\texttt{kill(actor)} & Force-terminate the actor before it returns naturally \\
+\texttt{wait\_for\_actor(actor, tmo\_ms)} & Block until actor dies or timeout; \texttt{tmo\_ms$<$0} waits forever \\
+\texttt{actor\_exit\_reason(actor)} & Returns the \texttt{ExitReason} the actor died with (\texttt{Unknown} if still alive) \\
+\texttt{monitor(target, closure)} & Install a death notification, returns an \texttt{i64} ref. The closure has signature \texttt{closure(i64 ref, ExitReason, string) -> void} and is invoked on \texttt{target}'s death; it \emph{sends the message itself} (see below) \\
+\texttt{monitor\_by\_id(id, closure)} & As \texttt{monitor}, taking a raw actor id rather than a handle \\
+\texttt{demonitor(target, ref)} & Remove a previously installed monitor (idempotent), returns \texttt{bool} \\
+\texttt{clone(value)} & Deep copy a value (use before send to retain a copy) \\
+\bottomrule
+\end{tabular}
+\caption{Actor intrinsic functions}
+\end{table}
+
+These are not built-in keywords --- when an actor type is registered, the runtime installs them as ordinary callables parameterised on the actor's handle pointer (\texttt{actor<X>*}) and message type, then standard overload resolution picks the right variant at each call site. The \texttt{receive(\&out, tmo\_ms)} form is only available when the actor declared a \texttt{receives} clause. \texttt{spawn} and \texttt{self} are the exceptions: those two are dedicated grammar forms.
+
+\textbf{The monitor closure sends its own message.} It returns \texttt{void} and calls \texttt{send} in its body, rather than returning a value the runtime delivers for you:
+
+\begin{lstlisting}
+actor watcher() receives Msg {
+    actor<worker>* w = spawn(worker);
+    actor<watcher>* me = self();
+    i64 ref = monitor(w, closure(i64 r, ExitReason er, string msg) -> void {
+        send(me, Msg::Down(r));
+    });
+    Msg m = receive();      // arrives when `w` dies
+}
+\end{lstlisting}
+
+The consequence is worth stating plainly: \emph{nothing checks that the closure sends the watcher's own message type, or that it sends at all}. A monitor whose closure forgets to send installs cleanly and then silently never notifies. This is a deliberate simplification over the originally planned form, in which the closure returned the watcher's message type \texttt{M} and the runtime performed the send, making the type correct by construction.
+
+\subsection{Crash Recovery and Exit Reasons}
+
+When an actor body dies, the runtime stamps a reason on the actor handle that survivors can query via \texttt{actor\_exit\_reason(handle)}. The reason is one of:
+
+\begin{lstlisting}
+enum ExitReason : u8 {
+    Unknown,        // Still alive, or never spawned
+    Normal,         // Body returned naturally
+    Killed,         // Explicit kill() by another actor
+    Exception,      // Body threw (any C++ exception, wrong-variant, etc.)
+    StackOverflow,  // Body exhausted its fiber stack
+}
+\end{lstlisting}
+
+Every death path stamps a reason: natural completion stamps \texttt{Normal}, \texttt{kill(handle)} stamps \texttt{Killed}, hardware faults / C++ throws on the fiber stamp \texttt{Exception}, and a fault inside the fiber's guard page (or a proactive depth check at loop heads) stamps \texttt{StackOverflow}. The reason is preserved in a graveyard map after the actor's storage is reclaimed, so a query racing with cleanup still gets the right answer.
+
+\begin{lstlisting}
+actor failing() {
+    int[] arr = []; arr[0];   // out-of-bounds throws
+}
+
+function main() -> int {
+    actor<failing>* a = spawn(failing);
+    wait_for_actor(a, 5000);
+    ExitReason r = actor_exit_reason(a);
+    if (r == ExitReason::Exception) {
+        print(`actor died with exception`);
+    }
+    return 0;
+}
+\end{lstlisting}
+
+\textbf{Resource cleanup on crash.} When an actor body crashes mid-execution, every owned local it had constructed up to that point gets its destructor run --- arrays, strings, hashmaps, owned struct handles, captured closures, captured coroutines. The runtime wires this up by inserting cleanup checkpoints after every owned-resource allocation in the body; on crash, the worker walks the live-set at the parked-at checkpoint and invokes per-slot destructors. From a user perspective: \emph{a crashed actor leaks no more memory than a normal-return actor}, and the supervisor sees \texttt{ExitReason::Exception}.
+
+\textbf{Coroutines inside actors.} If an actor spawns a coroutine and the coroutine body crashes, the entire actor dies with \texttt{ExitReason::Exception} (Phorm has no try/catch, so the actor cannot recover). The runtime cleans up the coroutine's locals and fiber stack, then the actor's locals (including the coroutine handle), then the actor's fiber stack. This is the Erlang ``linked process'' pattern: the worker thread keeps running, the actor and its child coroutine both die cleanly, and a monitoring actor sees the exit.
+
+\textbf{Standalone coroutine crashes.} A coroutine resumed from a non-actor context (\textit{e.g.} \texttt{main}) has no recovery target. If its body throws, the process terminates --- the OS reclaims everything. There is no language-level recovery for this case because Phorm has no \texttt{try}/\texttt{catch}.
+
+\subsection{Runtime Implementation}
+
+The actor runtime provides M:N scheduling (many actors on few OS threads):
+
+\begin{itemize}
+    \item \textbf{Multi-worker}: Configurable worker thread pool (\texttt{PHORM\_WORKERS} env var; default \texttt{hardware\_concurrency}). Each worker drains its sharded run queue, then polls IOCP directly --- no separate I/O thread.
+    \item \textbf{Sharded run queue}: One run-queue shard per worker, 64-byte aligned so producer writes on one shard don't ping-pong cachelines with another worker's consumer reads. Producers round-robin across shards via an atomic counter; consumers scan outward from their home shard.
+    \item \textbf{Sharded actor map}: The \texttt{RuntimeActor*} $\rightarrow$ owning-pointer map is a \texttt{ShardedMap} --- \texttt{spawn} inserts into one shard, worker cleanup erases from the shard the actor hashes to. Cross-actor cleanup on different shards runs in parallel.
+    \item \textbf{JIT fiber-stack pool}: Per-size-class Treiber stack (lock-free LIFO) for JIT-mode actor/coroutine stacks. First allocation mints pages via \texttt{VirtualAlloc+VirtualProtect} (with a guard page); subsequent allocations are a lock-free pop. Configurable via \texttt{PHORM\_ACTOR\_STACK\_KB} (default 16, range 4--1024, rounded up to next power of 2).
+    \item \textbf{CAS state machine}: Atomic compare-and-swap transitions prevent two workers from running the same actor simultaneously.
+    \item \textbf{Transparent async I/O}: \texttt{accept()}, \texttt{io\_read()}, \texttt{io\_write()}, \texttt{connect()} automatically yield actors and resume on I/O completion.
+    \item \textbf{Cooperative preemption}: Compiler-inserted checks at loop headers yield long-running actors back to the scheduler.
+    \item \textbf{Platform I/O}: IOCP on Windows, epoll planned for Linux. \texttt{TCP\_NODELAY} set on all accepted sockets.
+    \item \textbf{Coalesced scheduling wakeups}: \texttt{scheduleActor} only posts a sentinel IOCP completion (\texttt{PostQueuedCompletionStatus}) when a worker is actually parked. A four-level fast path --- (1) skip if the target shard was already non-empty, (2) skip if \texttt{parkedWorkers\_ == 0}, (3) dedupe duplicate producers against a \texttt{wakePending\_} flag, (4) otherwise post --- combined with a spin-before-park in the worker (brief \texttt{\_mm\_pause} loop on lock-free per-shard size hints) turns what would be tens of thousands of syscalls per spawn burst into a handful. At sustained 500\,k spawns/sec the syscall count drops from $\sim$10\,000 to $\sim$100.
+    \item \textbf{Event-driven \texttt{wait\_for\_actor}}: Waiters block on a condition variable that worker cleanup notifies on actor death --- no polling, no \texttt{sleep\_ms} tax.
+    \item \textbf{High-resolution \texttt{sleep\_ms}}: Uses Windows waitable timers with the high-resolution flag (Win10 1803+) for ${\sim}1$~ms precision without bumping the system-wide timer period.
+\end{itemize}
+
+\subsubsection{Performance}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{llr}
+\toprule
+\textbf{Server} & \textbf{Mode} & \textbf{req/s} \\
+\midrule
+Phorm HTTP server & JIT, 1 worker & 11,374 \\
+Phorm HTTP server & JIT, server\_demo (routing) & 10,277 \\
+IIS 10 & native & 9,366 \\
+Node.js & single-threaded & 9,061 \\
+Phorm HTTP server & interpreter, 1 worker & 4,102 \\
+Python http.server & single-threaded & 3,873 \\
+\bottomrule
+\end{tabular}
+\caption{HTTP server throughput (10,000 requests, 10 concurrent, raw socket client)}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{rrr}
+\toprule
+\textbf{Workers} & \textbf{spawn-only (k/s)} & \textbf{spawn+wait (k/s)} \\
+\midrule
+1 & 702 & 701 \\
+2 & 704 & 636 \\
+4 & 624 & 631 \\
+8 & 624 & 576 \\
+\bottomrule
+\end{tabular}
+\caption{Spawn-heavy scaling, JIT, 10\,000 actors per run. The 1$\rightarrow$8 regression is 1.12$\times$ on spawn-only and 1.22$\times$ on spawn+wait (down from 2.0$\times$ before the scheduleActor coalescer and spin-before-park landed).}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{rr}
+\toprule
+\textbf{Workers} & \textbf{req/s} \\
+\midrule
+1 & 47,000 \\
+2 & 79,000 \\
+4 & 126,000 \\
+8 & 140,000 \\
+\bottomrule
+\end{tabular}
+\caption{HTTP in-process bench (JIT, 64\,000 requests keep-alive, concurrency 8). 3$\times$ throughput gain from 1 to 8 workers --- I/O-dominated workloads scale linearly to \texttt{PHORM\_WORKERS}.}
+\end{table}
+
+\subsection{Message Ownership and Move Semantics}
+\label{sec:actor-ownership}
+
+When sending a message to an actor, \textbf{ownership of the value is transferred}, and
+the transfer is always written. A message of an owning type must be an rvalue: a temporary
+(a call's result, a literal), \texttt{move(x)}, which gives \texttt{x} up, or
+\texttt{clone(x)}, which sends a copy and keeps \texttt{x}. Naming a variable, an element, a
+field or a value through a pointer is refused, so nothing is moved out of live storage
+without a \texttt{move} at the call:
+
+\begin{lstlisting}
+actor receiver() receives int[] {
+    int[] msg = receive();
+    // msg is now owned by this actor
+}
+
+function main() -> int {
+    actor<receiver>* a = spawn(receiver);
+    int[] data = [1, 2, 3];
+    send(a, data);        // ERROR: send takes its 'int[]' argument:
+                          //   write move(data) or clone(data)
+    send(a, move(data));  // Ownership transfers to actor
+    // int x = data[0];   // ERROR: Use of moved variable 'data'
+    return 0;
+}
+\end{lstlisting}
+
+To retain a copy while also sending to an actor, use \texttt{clone()}:
+
+\begin{lstlisting}
+function main() -> int {
+    actor<receiver>* a = spawn(receiver);
+    int[] data = [1, 2, 3];
+    send(a, clone(data));      // a deep copy is sent
+    return data[0];            // data is still valid
+}
+\end{lstlisting}
+
+A message of a type with no cleanup (a POD: an \texttt{int}, a pointer, a struct of them) is
+copied, and the variable stays usable. The same rule holds at every position that consumes
+its argument: actor and coroutine \texttt{send}, \texttt{spawn}, \texttt{monitor} and
+\texttt{monitor\_by\_id}, and a call to a coroutine function.
+
+Inside a function, a by-value parameter is a borrow of the caller's variable
+(chapter~\ref{ch:memory}, Move Semantics), so it cannot be moved on: send
+\texttt{clone(s)}, or declare the parameter \texttt{T\&\&} so the caller gives it up. An
+actor's own parameters are its own, and \texttt{send(to, move(s))} passes one on.
+
+This ensures actors never share mutable state---a core principle of the actor model.
+The compiler statically detects use-after-move errors at compile time.
+
+\subsubsection{Spawn Argument Ownership Transfer}
+
+The same no-sharing rule applies to \texttt{spawn()} arguments: an argument with ownership semantics (user destructor, or owning fields) is a temporary, \texttt{move(x)} or \texttt{clone(x)}, and is transferred to the actor at spawn time; a moved variable is moved-from and is not dropped at scope exit. The arguments are dropped when the actor dies, however it dies: its body returns, it is killed (even before it first runs), or it crashes. \texttt{spawn} checks its arguments as a call does: one per parameter, each of the parameter's type or converting to it.
+
+The move runs the type's move constructor \texttt{function T(T\&\& src) -> T} when it has one, which gives explicit control over the transfer (bit-copy, pointer-steal, handle-duplicate, etc.); otherwise the value's bytes are copied into the actor's argument environment and the source is zeroed. A type \texttt{move()} refuses (a PINNED one, whose address must not change) cannot be passed by move; pass a pointer to it instead.
+
+\begin{lstlisting}
+struct Buffer {
+    u8* data;
+};
+function Buffer(int n) -> Buffer {
+    Buffer r; r.data = alloc(size_t(n)); return r;
+}
+function Buffer(Buffer&& src) -> Buffer {   // Move ctor -- preferred.
+    Buffer r; r.data = src.data;
+    src.data = null;
+    return r;
+}
+destructor Buffer {
+    if (this.data !=@ null) { free(this.data); this.data = null; }
+}
+
+actor worker(Buffer b) { /* owns b */ }
+
+function main() -> int {
+    Buffer b = Buffer(1024);
+    actor<worker>* a = spawn(worker, move(b));  // Calls Buffer's move ctor,
+                                                 // b.data becomes null, no double-free.
+    wait_for_actor(a, -1);
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{Current Limitations}
+
+\begin{itemize}
+    \item No selective receive (pattern matching on messages)
+    \item No actor \emph{linking} (\texttt{link} / \texttt{trap\_exit}), so no supervision trees. Monitoring exists --- see \texttt{monitor} / \texttt{demonitor} above --- but it is one-directional and does not propagate death
+    \item No distributed actors (cross-process/cross-machine)
+    \item No HTTP keep-alive (each request creates a new connection)
+\end{itemize}
+
+\section{Async I/O with Actors}
+\label{sec:async-io}
+
+Actors use \textbf{transparent async I/O} --- calling \texttt{accept()}, \texttt{io\_read()}, \texttt{io\_write()}, or \texttt{connect()} from an actor automatically submits the operation asynchronously and yields the actor. When the I/O completes, the actor resumes with the result. No manual async API or event loop needed.
+
+This follows the Erlang/Go model: each worker thread IS an event loop, polling IOCP directly when the run queue is empty. There is no separate I/O thread; completions are handled inline by workers. Multiple workers can poll the same IOCP handle concurrently, enabling true multi-core I/O processing. A CAS-based state machine and two-phase I/O parking protocol ensure correctness under concurrent access.
+
+\subsection{Platform Backend}
+
+The I/O backend uses platform-specific APIs for maximum performance:
+\begin{itemize}
+    \item \textbf{Windows}: I/O Completion Ports (IOCP)
+    \item \textbf{Linux}: epoll (planned)
+\end{itemize}
+
+\subsection{Actor Echo Server Example}
+
+Actors write synchronous-looking code. The runtime transparently converts I/O calls to async operations:
+
+\begin{lstlisting}
+actor clientHandler(int clientSock) {
+    char[] readBuffer;
+    reserve(readBuffer, 1024);
+    char[] lineBuffer;
+    reserve(lineBuffer, 1024);
+
+    while (true) {
+        // Yields actor until data arrives
+        SocketRW rd = io_read(Socket::handle(clientSock),
+                              readBuffer, 1024);
+        if (rd.tag == SocketRW::error) { break; }
+        if (rd.bytes <= 0) { break; }
+
+        // Buffer until newline, then echo
+        int i = 0;
+        while (i < rd.bytes) {
+            char c = readBuffer[i];
+            push(lineBuffer, c);
+            if (c == '\n') {
+                // Yields actor until write completes
+                io_write(Socket::handle(clientSock),
+                         lineBuffer, int(len(lineBuffer)));
+                clear(lineBuffer);
+            }
+            i = i + 1;
+        }
+    }
+    close_socket(Socket::handle(clientSock));
+}
+
+actor acceptor(int listenSock) {
+    while (true) {
+        // Yields actor until connection arrives
+        Socket client = accept(Socket::handle(listenSock));
+        if (client.tag == Socket::handle) {
+            spawn(clientHandler, client.handle);
+        }
+    }
+}
+
+function main() -> int {
+    Socket s = listen(9999);
+    if (s.tag == Socket::error) { return 1; }
+    actor<acceptor>* a = spawn(acceptor, s.handle);
+    while (alive(a)) { Sleep(10); }
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{Explicit Async I/O}
+
+For non-actor code, manual async I/O is available via \texttt{io\_accept\_async}, \texttt{io\_read\_async}, \texttt{io\_write\_async}, and \texttt{io\_poll}:
+
+\begin{lstlisting}
+io_accept_async(listenSock);
+IoCompletion[] comps = io_poll(5000);
+if (comps[size_t(0)].tag == IoCompletion::Accept) {
+    int clientSock = comps[size_t(0)].Accept;
+    // ...
+}
+\end{lstlisting}
+
+\subsection{IoCompletion Enum}
+
+\texttt{IoCompletion} is a discriminated union for async I/O results:
+
+\begin{lstlisting}
+struct IoRWResult {
+    int socket;           // Socket the operation was on
+    int bytesTransferred; // Bytes read/written
+}
+
+enum IoCompletion {
+    Accept(int),          // New client socket handle
+    AcceptError,          // Accept failed
+    Read(IoRWResult),     // Read succeeded
+    ReadError(int),       // Read failed (socket)
+    Write(IoRWResult),    // Write succeeded
+    WriteError(int),      // Write failed (socket)
+    Connect(int),         // Connect succeeded
+    ConnectError,         // Connect failed
+    Close(int)            // Socket closed
+}
+\end{lstlisting}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lp{8cm}}
+\toprule
+\textbf{Variant} & \textbf{Description} \\
+\midrule
+\texttt{Accept(int)} & New connection accepted; payload is client socket handle \\
+\texttt{AcceptError} & Accept operation failed \\
+\texttt{Read(IoRWResult)} & Data received; payload has socket and bytesTransferred \\
+\texttt{ReadError(int)} & Read failed or connection closed; payload is socket \\
+\texttt{Write(IoRWResult)} & Data sent; payload has socket and bytesTransferred \\
+\texttt{WriteError(int)} & Write failed; payload is socket \\
+\texttt{Connect(int)} & Outbound connection established; payload is socket \\
+\texttt{ConnectError} & Connect operation failed \\
+\texttt{Close(int)} & Socket closed; payload is socket \\
+\bottomrule
+\end{tabular}
+\caption{IoCompletion enum variants}
+\end{table}
+
+\section{Structured Data Parallelism}
+\label{sec:parallel}
+
+The \texttt{parallel()} intrinsic dispatches a closure body across a per-core thread pool for CPU-bound parallelism. Each worker thread pulls work items dynamically via an atomic counter --- no pre-computed chunks.
+
+\begin{lstlisting}
+// Disjoint buffer writes -- each index written by exactly one thread
+int<1000> results;
+int* rp = &results[0];
+parallel(1000, closure(i64 i) -> void {
+    int idx = int(i);
+    *(rp +@ idx) = expensive_compute(idx);
+});
+\end{lstlisting}
+
+For small inputs (\texttt{< 64} items), execution falls back to sequential on the calling thread. The calling thread participates in parallel work alongside the pool.
+
+\subsection{parallel\_reduce}
+
+Provided by the \texttt{algorithm} module. Splits an array into chunks, reduces each in parallel, then combines partial results sequentially.
+
+\begin{lstlisting}
+import algorithm;
+int sum = parallel_reduce(data, 0,
+    lambda(int a, int b) -> int { return a + b; });
+\end{lstlisting}
+
+Fully generic: \texttt{parallel\_reduce<T, F>(T[] arr, T init, F combine) -> T}. The combiner can be a function pointer, lambda, or closure. The operation must be associative.
+
+\subsection{parallel\_filter}
+
+Evaluates a predicate in parallel, then compacts matching elements sequentially.
+
+\begin{lstlisting}
+import algorithm;
+int[] evens = parallel_filter(data,
+    lambda(int x) -> bool { return x \% 2 == 0; });
+\end{lstlisting}
+
+\subsection{Environment Variables}
+
+\begin{itemize}
+    \item \texttt{PHORM\_PARALLEL\_THREADS} --- override thread count (default: one per core minus one for the calling thread)
+\end{itemize}
+
+\section{Performance Features}
+
+\subsection{Zero-Cost Abstractions}
+
+High-level features compile to efficient code:
+
+\begin{itemize}
+    \item Struct access → direct memory offset
+    \item Array indexing → pointer arithmetic
+    \item Function calls → direct jump (inlining when beneficial)
+\end{itemize}
+
+\subsection{Compile-Time Constant Folding}
+
+Constants evaluated at compile time:
+
+\begin{lstlisting}
+const int SIZE = 100;
+int arr_size = SIZE * 4;    // Computed at compile time
+\end{lstlisting}
+
+\subsection{Inline Constants}
+
+Constants stored inline in IR (JIT-ready):
+
+\begin{itemize}
+    \item No hash map lookup required
+    \item Direct value access (1-2 CPU cycles)
+    \item Can be inlined as immediate values in machine code
+\end{itemize}
+
+\section{Native Compilation (JIT)}
+\label{sec:jit}
+
+A program is JIT-compiled by default: the
+program's functions --- imported modules' included --- are compiled to native x86-64
+machine code before \texttt{main} runs, and any function the JIT cannot compile stays
+interpreted. Native and interpreted code call each other transparently through a shared
+dispatch table. The same code generator produces ahead-of-time images
+(Chapter~\ref{ch:aot}).
+
+\subsection{Choosing the Engine}
+
+JIT compilation is the default; \texttt{jit=0} runs the whole program in the interpreter
+instead. The interpreter's own instruments, the instruction trace (\texttt{dump-trace}) and
+the profiler (\texttt{PHORM\_PROFILE}), select it themselves and say so on standard error,
+unless \texttt{jit} is set explicitly:
+
+\begin{lstlisting}[language=bash]
+# Run with the JIT (the default)
+phorm script.phorm
+
+# Run in the interpreter
+PHORM_JIT=0 phorm script.phorm
+phorm --flag jit=0 script.phorm
+
+# Print the code a run produces instead of running it
+phorm -O2 --flag dump-code=asm script.phorm      # annotated assembly
+phorm -O2 --flag dump-code=bytes script.phorm    # encoded bytes and relocations
+\end{lstlisting}
+
+\texttt{PHORM\_JIT\_DEBUG=1} adds a log of the JIT's decisions on standard error.
+
+\subsection{How It Works}
+
+After the CFG pipeline (x86 lowering, calling convention lowering, register
+allocation, peephole optimization), the IR consists of physical-register x86-64
+instructions. The emitter encodes each one directly into machine-code bytes with the
+compiler's own x86-64 encoder --- no assembler is involved --- into the code cache,
+and points the function's dispatch entry at the result.
+
+\subsection{Dispatch Table}
+
+Function calls resolve through a dispatch table indexed by a per-function integer ID:
+
+\begin{itemize}
+    \item \textbf{Compiled}: the entry is the function's native code; calls between
+    compiled functions stay in native code.
+    \item \textbf{Interpreted}: the entry is a trampoline into the interpreter, so native
+    code calls an interpreted function the same way it calls a compiled one.
+\end{itemize}
+
+A call whose target is known is emitted as a direct call; one through a function pointer
+goes through the table.
+
+\subsection{Eligibility}
+
+A function is compiled when it has an entry block and the encoder can emit every
+instruction in it. Any other function stays interpreted, reached through its trampoline.
+
+\subsection{Code Cache}
+
+Compiled machine code is stored in a code cache: executable memory pages of 64~KB,
+bump-allocated. Imported modules' compiled code is cached and reused by later runs in the
+same process, with its addresses re-patched for each.
+
+\subsection{Runtime Helpers}
+
+Compiled code calls the runtime's \texttt{extern "C"} helpers (allocation, timing, actors,
+coroutines, I/O) directly; they are the same functions the interpreter's intrinsics call, so
+the two engines cannot disagree about what an intrinsic does.
+
+\subsection{Calling Convention}
+
+Phorm functions follow the platform's C calling convention (Microsoft x64 on Windows, System V
+on Linux), so a compiled function's entry is directly callable from C --- which is what
+\texttt{c\_callback} hands out. The one difference: on Windows, C passes a struct of 3, 5, 6 or
+7 bytes by address and Phorm passes it in a register, so an AOT shared library exporting such a
+function adds a small thunk (Chapter~\ref{ch:aot}).
+
+\section{Platform Considerations}
+
+\subsection{Platform Detection}
+
+Phorm provides compile-time platform detection via the compiler-injected
+\texttt{PLATFORM} comptime define --- the standard compiler-provided target
+marker, like C's \texttt{\_WIN32} or Rust's \texttt{cfg(windows)}:
+
+\begin{lstlisting}
+// PLATFORM is a compiler-injected comptime define of type char*,
+// set to "Windows", "Linux", or "MacOS" for the compilation target.
+// There is no built-in OS enum; a cross-compile / CI overrides it with
+// --define=PLATFORM=Linux.
+
+// Compile-time: conditionally include platform-specific code
+#if (PLATFORM == "Windows")
+#from "ucrtbase" {
+    extern function sin(double x) -> double;
+}
+#else
+#from "libm.so.6" {
+    extern function sin(double x) -> double;
+}
+#endif
+\end{lstlisting}
+
+\texttt{PLATFORM} is a compile-time define, not a runtime global. Code that
+needs a \emph{runtime} OS check writes ordinary code / FFI, or defines its own
+enum --- there is no language builtin for it.
+
+See Section~\ref{sec:comptime-conditional} in Chapter~\ref{ch:comptime}
+for full details on \texttt{\#if}/\texttt{\#else}/\texttt{\#endif} directives.
+
+\subsection{64-Bit Platform}
+
+Phorm targets 64-bit platforms:
+
+\begin{itemize}
+    \item Pointers are 64-bit addresses
+    \item \texttt{int} matches C's \texttt{int} size (platform-dependent)
+    \item Fixed-size types available (i8, i16, i32, i64, u8, u16, u32, u64)
+\end{itemize}
+
+\subsection{Calling Conventions}
+
+Phorm uses a real CPU stack model with platform-aware calling conventions:
+
+\begin{itemize}
+    \item \textbf{Shared register file}: A single set of 16 GPR and 16 XMM registers
+    per execution context (not per frame), matching a real CPU core
+    \item \textbf{Parameter passing}: Platform-dependent register allocation---Windows
+    x64 uses 4 integer (RCX, RDX, R8, R9) and 4 float (XMM0--XMM3) parameter
+    registers; System V uses 6 integer (RDI, RSI, RDX, RCX, R8, R9) and 8 float
+    (XMM0--XMM7) registers. Additional arguments are pushed onto the stack
+    \item \textbf{Shadow space}: On Windows, 32-byte caller-allocated region before
+    every CALL for the callee to optionally spill register parameters
+    \item \textbf{Frame pointer}: Standard RBP-based frames with PUSH RBP / MOV RBP,RSP
+    prologue; locals accessed via negative RBP offsets
+    \item \textbf{Return values}: Integer/pointer in RAX, float/double in XMM0
+    \item \textbf{RAII cleanup}: Drop Elaboration inserts explicit DROP instructions
+    at compile time---no runtime cleanup handler stack needed
+    \item \textbf{Callee-saved registers}: GPR saved via PUSH/POP; XMM saved via
+    MOVSD to stack slots. Callee-saved sets are platform-dependent (e.g.,
+    XMM6--XMM15 on Windows; none on System V)
+\end{itemize}
+
+\subsection{Memory Alignment}
+
+Structs are aligned for optimal performance:
+
+\begin{itemize}
+    \item Fields aligned to their natural boundaries
+    \item Padding inserted as needed
+    \item Total struct size aligned to 8 bytes
+\end{itemize}
+
+\section{C Interoperability (FFI)}
+
+Phorm provides Foreign Function Interface (FFI) capabilities for calling C functions
+from external libraries.
+
+\subsection{Overview}
+
+The \texttt{\#from} block and \texttt{extern} declarations enable calling native C
+functions. \texttt{\#from} is a directive, not a keyword, so \texttt{from} is still
+an ordinary identifier:
+
+\begin{lstlisting}
+#from "msvcrt.dll" {
+    extern function abs(int x) -> int;
+}
+
+int result = abs(-42);  // Calls C abs() function
+\end{lstlisting}
+
+\subsection{Implementation Details}
+
+Phorm calls foreign functions with no FFI library:
+
+\begin{itemize}
+    \item \textbf{Library loading}: \texttt{LoadLibraryA} on Windows, \texttt{dlopen} on Linux
+    \item \textbf{Symbol resolution}: \texttt{GetProcAddress} / \texttt{dlsym}. A symbol that does
+          not resolve is bound to a trap, which reports when the function is called
+    \item \textbf{Calling convention}: a marshal stub the compiler generates itself, following the
+          platform's C convention (Microsoft x64 on Windows, System V on Linux)
+    \item \textbf{Library caching}: Libraries loaded once and cached
+\end{itemize}
+
+\subsection{Type Marshaling}
+
+Phorm types map to C types for FFI calls:
+
+\begin{itemize}
+    \item \texttt{int} maps to C's \texttt{int}
+    \item \texttt{i32}, \texttt{i64}, etc. map to fixed-size C types
+    \item \texttt{float}/\texttt{double} map directly
+    \item Pointers are passed as addresses
+    \item A \texttt{string} is not converted implicitly: pass \texttt{data(\&s)}, its
+          null-terminated \texttt{char*}, to a C function taking \texttt{char*}
+    \item Structs can be passed by value (layout must match C struct)
+\end{itemize}
+
+\subsubsection{Struct Parameters}
+
+Structs can be passed by value to C functions. The Phorm struct layout must match the
+corresponding C struct:
+
+\begin{lstlisting}
+// Phorm struct matching C's Vector2
+struct Vector2 {
+    float x;
+    float y;
+};
+
+#from "raylib.dll" {
+    extern function DrawPoly(Vector2 center, int sides,
+                             float radius, float rotation,
+                             u32 color) -> void;
+}
+
+Vector2 pos = Vector2{100.0f, 200.0f};
+DrawPoly(pos, 6, 40.0, 0.0, 0xFFFFFFFF);  // Pass struct by value
+\end{lstlisting}
+
+Struct fields are marshaled according to their individual types, and the marshal stub
+passes a struct by value as the platform's C convention requires.
+
+\subsection{Extern Function Pointers}
+
+Extern functions integrate with Phorm's function pointer system:
+
+\begin{lstlisting}
+#from "msvcrt.dll" {
+    extern function abs(int x) -> int;
+}
+
+// An extern function is a value by its name
+auto fp = abs;
+
+// Pass to higher-order function
+function apply(function_ptr(int)->int fn, int val) -> int {
+    return fn(val);
+}
+
+int result = apply(fp, -100);  // result = 100
+\end{lstlisting}
+
+Extern function pointers use low-bit tagging to distinguish from Phorm function pointers
+at runtime.
+
+\subsection{Error Handling}
+
+FFI errors are reported at runtime:
+
+\begin{itemize}
+    \item \textbf{Library not found}: Runtime error with library path
+    \item \textbf{Symbol not found}: Runtime error with function name
+    \item \textbf{CIF preparation failure}: Runtime error (type mismatch)
+\end{itemize}
+
+\subsection{Limitations}
+
+Current FFI limitations:
+
+\begin{itemize}
+    \item Windows (\texttt{LoadLibraryA}) and Linux (\texttt{dlopen}); Mac is untested
+    \item No variadic function support
+    \item No callback support (passing Phorm functions to C)
+\end{itemize}
+
+\subsection{Best Practices}
+
+\begin{itemize}
+    \item Use fixed-size types (\texttt{i64}, \texttt{u32}, etc.) when C functions require specific sizes
+    \item Group related extern declarations in a single \texttt{\#from} block
+    \item Match Phorm types to C types carefully (see type mapping table)
+    \item Handle potential null returns from C functions
+\end{itemize}
+
+\section{Inline Assembly (\texttt{\#asm})}
+\label{sec:inline-asm}
+
+The \texttt{\#asm} directive embeds a block of x86-64 instructions written
+against fixed physical registers, with declared inputs, outputs, clobbers,
+and optional memory-effect declarations. Register allocation synthesizes
+marshal MOVs between the compiler's vregs and the user-named physical
+registers ; the encoder walks the inner instruction list byte-by-byte
+through the same tables the compiler itself uses. No external assembler
+(FASM, NASM) is involved.
+
+The model is GCC / LLVM extended inline asm. Reach for \texttt{\#asm} when a
+hot kernel has been hand-tuned for a specific physical-register layout that
+the compiler's register allocator would spill (SIMD Horner-style polynomial
+evaluation, Mu{\l}a-style popcount, lane-shuffle sequences, bit-twiddling) ;
+when an algorithm already exists in an external assembler and porting is
+faster than reimplementing ; or when you need an instruction the intrinsic
+surface doesn't yet expose. For everything else, ordinary Phorm code
+compiles to competitive machine code and should be preferred.
+
+\subsection{Overview}
+
+\begin{lstlisting}
+function fast_sqrt(double x) -> double {
+    double y;
+    #asm out(xmm0, y), in(xmm0, x) {
+        SQRTSD xmm0, xmm0;
+    }
+    return y;
+}
+\end{lstlisting}
+
+The constraint clauses appear before the \texttt{\{}. The braced body holds
+one instruction per statement, terminated by \texttt{;}. Comments run from
+\texttt{//} to end of line as in ordinary Phorm code.
+
+\subsection{Register Constraint Clauses}
+
+\textbf{\texttt{in(reg, expr)}} loads \texttt{reg} with the value of
+\texttt{expr} before the block begins. \texttt{expr} may be any Phorm
+expression whose type matches the register's class and width -- an
+\texttt{i64} into \texttt{rax}, an \texttt{i32} into \texttt{eax}, a
+\texttt{double} into an XMM register. The compiler synthesizes the load ;
+you do not write the MOV yourself.
+
+\textbf{\texttt{out(reg, lvalue)}} writes the register's final value back
+into \texttt{lvalue} after the block ends. The lvalue may be a bare
+identifier (\texttt{out(eax, r)}) or an indexed array reference
+(\texttt{out(eax, arr[i])}). The indexed form allocates a scratch vreg to
+receive the marshal-out and emits a store to the array slot after the block.
+
+The same register may appear as both \texttt{in} and \texttt{out} ;
+this is equivalent to LLVM's \texttt{+} constraint (read + written).
+
+\textbf{\texttt{clobber(reg, \ldots)}} declares registers the block writes
+without surfacing to the caller. Anything live in a clobbered register
+across the block is spilled by the allocator. Simple blocks often need no
+explicit \texttt{clobber} clause : the compiler derives an effective
+clobber set from the inner instruction list and adds implicit reads (of
+RFLAGS, for instance) automatically.
+
+Clauses can appear in any order.
+
+\subsection{Memory-Effect Clauses}
+
+By default, the block's memory effect is inferred from the mnemonics in
+the body. A block whose instructions never read or write memory (all
+register-register operations) emits no memory access record and is free
+to be reordered against surrounding Phorm loads and stores. A block that
+contains any store-form mnemonic (\texttt{MOV\_MR}, \texttt{MOVSD\_MR},
+\texttt{VMOVDQU\_MR}, \ldots) is treated as writing an unknown memory
+range, and a block with any load-form mnemonic is treated as reading an
+unknown range. This is safe by construction but conservative --
+Load-CSE and Dead-Store elimination cannot see past a block that writes
+memory.
+
+Two clauses let you narrow that surface :
+
+\textbf{\texttt{memread(base, bytes)}} promises the block reads at most
+\texttt{bytes} bytes starting at the pointer expression \texttt{base}.
+
+\textbf{\texttt{memwrite(base, bytes)}} promises the block writes at most
+\texttt{bytes} bytes starting at \texttt{base}.
+
+\begin{lstlisting}
+function copy4(u8* dst, u8* src) -> void {
+    #asm in(rsi, src), in(rdi, dst),
+         memread(src, 4), memwrite(dst, 4) {
+        MOV eax, [rsi];
+        MOV [rdi], eax;
+    }
+}
+\end{lstlisting}
+
+\texttt{base} must resolve to a pointer at type-check ; \texttt{bytes}
+must be a non-negative integer literal. When a block declares exactly one
+\texttt{memwrite} range (and no \texttt{memread}), the alias analysis
+substitutes a precise \texttt{Def} at \texttt{(base, bytes)} instead of an
+opaque clobber-all ; the same holds symmetrically for a single
+\texttt{memread} with no \texttt{memwrite}. Multi-range or mixed cases
+degrade to the wildcard fallback (soundness preserved, precision
+degraded). If the block has no memory-touching mnemonics, the clauses are
+accepted but redundant.
+
+\subsection{Instruction Body}
+
+Each statement is a mnemonic followed by comma-separated operands and a
+terminating semicolon :
+
+\begin{lstlisting}
+#asm out(xmm0, y), in(xmm0, x), in(xmm1, k), clobber(xmm2) {
+    MOVSD xmm2, xmm0;    // preserve x
+    MULSD xmm0, xmm1;    // xmm0 = x * k
+    ADDSD xmm0, xmm2;    // xmm0 = x*k + x
+}
+\end{lstlisting}
+
+\begin{itemize}
+    \item \textbf{Mnemonics} must exist in the compiler's instruction
+    table. Unknown mnemonics are a compile-time error naming the operand
+    types that were tried, so typos are easy to fix. Aliases like
+    \texttt{MOVSXD} resolve to the underlying \texttt{MOVX\_RR} the
+    encoder emits ; the lane-width AVX2 shifts \texttt{VPSLLW} /
+    \texttt{VPSLLD} / \texttt{VPSLLQ} resolve to a single \texttt{VPSLL}
+    op with size 2 / 4 / 8.
+    \item \textbf{Register operands} are physical names --
+    \texttt{rax}, \texttt{eax}, \texttt{r12d}, \texttt{xmm0},
+    \texttt{ymm5}. Sub-registers of the same physical register
+    (\texttt{rax} / \texttt{eax} / \texttt{ax} / \texttt{al}) alias.
+    \item \textbf{Integer-literal operands} appear as the LAST operand of
+    their instruction. imm8-shaped operands are validated at parse
+    against \texttt{-128 to 255}. This covers PSHUFD shuffle controls,
+    PALIGNR concatenation offsets, VROUNDPS rounding modes, VPSLLW /
+    VPSRLW shift counts, and every other imm8 slot.
+    \item \textbf{Memory operands} take the form
+    \texttt{[base + index*scale + disp]}. \texttt{base} is a GPR
+    declared through an \texttt{in()} clause ; \texttt{index} is an
+    optional GPR (also usually a declared input), \texttt{scale} is one
+    of \texttt{1 / 2 / 4 / 8}, and \texttt{disp} is a signed 32-bit
+    integer literal (default 0). The full form is
+    \texttt{[rsi + rcx*4 + 8]} ; degenerate forms like \texttt{[rax]}
+    and \texttt{[rax + 16]} are also accepted. Base and index may
+    appear in any order between the plus signs, but the base must be
+    listed first ; index cannot be negated.
+    \item \textbf{Stack-local operands} write \texttt{[name]} where
+    \texttt{name} was declared with a \texttt{local} form (below). No
+    other reference form -- displacement, index, or scale -- is allowed
+    with a local ; if you need pointer arithmetic on a local's address,
+    \texttt{LEA} it into a GPR first.
+    \item \textbf{Comments} use \texttt{//} to end of line.
+\end{itemize}
+
+The set of encodable mnemonics covers general-purpose arithmetic and
+logic ; SSE / SSE2 scalar and packed float ; SSE4.1 blend and compare ;
+SSSE3 shuffle and align ; BMI1 / BMI2 (ANDN, PEXT, PDEP, SHLX, SHRX,
+SARX, POPCNT, LZCNT, TZCNT, BSWAP) ; the AVX2 YMM packed-integer
+family (VPADD / VPSUB / VPAND / VPOR / VPXOR / VPANDN / VPCMPEQ /
+VPCMPGT byte / word / dword / qword) ; VPSLL / VPSRL / VPSRA
+shift-by-imm8 ; VPSHUFB, VPSADBW, VBROADCASTSS/SD, VMOVUPS/UPD,
+VMOVDQU ; VFMADD213/231 PS/PD/SS/SD ; VSQRTPS/PD/SS/SD ;
+VCVTPS2DQ / VCVTDQ2PS / VCVTTPS2DQ ; VROUNDPS/PD ; VBLENDVPS/PD ;
+and the VPGATHER family.
+
+\subsection{Labels and Jumps}
+
+The block is not restricted to straight-line code. A label is written as
+an identifier followed by \texttt{:} at the start of a statement ; jumps
+reference the label by name :
+
+\begin{lstlisting}
+#asm out(eax, count) {
+    MOV eax, 0;
+  top:
+    ADD eax, 1;
+    CMP eax, 10;
+    JL  top;
+}
+\end{lstlisting}
+
+Labels are block-local. A jump to a label defined in another
+\texttt{\#asm} block is rejected at type-check. Every unconditional
+jump (\texttt{JMP}) and conditional jump (\texttt{JE} / \texttt{JNE} /
+\texttt{JL} / \texttt{JLE} / \texttt{JG} / \texttt{JGE} / \texttt{JB} /
+\texttt{JBE} / \texttt{JA} / \texttt{JAE} / \texttt{JS} / \texttt{JNS})
+is accepted as a jump-target position ; other mnemonics reject a label
+operand with a precise diagnostic. The encoder uses the MachBuffer
+label / bind / use machinery to resolve each jump at emit time, so
+short-form encodings are chosen automatically when the displacement
+fits.
+
+\subsection{Stack Locals}
+
+Stack scratch is declared at the top of the block :
+
+\begin{lstlisting}
+#asm out(rax, r) {
+    local i64 tmp;
+    local m128 shuf;
+
+    MOV [tmp], rax;
+    MOVDQA [shuf], xmm0;
+    ...
+    MOV rax, [tmp];
+}
+\end{lstlisting}
+
+Each declaration reserves a slot in the host function's frame ;
+references use the plain \texttt{[name]} form in a memory-operand
+position. Supported types :
+
+\begin{itemize}
+    \item \texttt{i8} / \texttt{i16} / \texttt{i32} / \texttt{i64} --
+    1, 2, 4, and 8-byte scalar slots with matching alignment.
+    \item \texttt{m128} / \texttt{m256} -- 16 and 32-byte
+    SIMD-aligned slots suitable for \texttt{MOVDQA} or \texttt{VMOVDQA}
+    round-trips.
+\end{itemize}
+
+\texttt{local} declarations must appear before the first instruction.
+Duplicate names, unknown types, and dangling \texttt{[name]}
+references (a use of a name that wasn't declared) are all rejected at
+type-check.
+
+Writing directly to \texttt{rsp} or \texttt{rbp} inside the body
+remains prohibited ; the frame is compiler-owned. Use \texttt{local}
+for scratch and let the encoder produce the correct RBP-relative
+displacements.
+
+\subsection{Modes : shim (default) and pin}
+
+The block header optionally specifies a mode :
+
+\begin{lstlisting}
+#asm shim out(eax, r), in(eax, x) { ADD eax, 1; }   // default
+#asm pin  out(eax, r), in(eax, x) { ADD eax, 1; }   // hard guarantee
+\end{lstlisting}
+
+\textbf{Shim} is the default and the working assumption for every
+example in this section. The compiler's pin-aware coalescer tries to
+merge the marshal MOV between the \texttt{in()} vreg and the pinned
+physical register so that no boundary MOV is emitted ; when the
+coalescer succeeds, shim mode is optimal ; when it can't (a competing
+live value already claims the physical register), a marshal MOV
+survives and the block still compiles and runs correctly.
+
+\textbf{Pin} promotes the coalesce from best-effort to a compile-time
+guarantee : if the block would emit any surviving marshal MOV at its
+boundary, the compiler rejects it with a diagnostic naming the
+function and pointing at the offending constraint. Pin is a
+regression-guard for hand-tuned inner loops -- when you've laid out
+the surrounding code so that the pinned register is genuinely free at
+the boundary, pin catches a future refactor that reintroduces a MOV.
+
+Pin also detects trivially-impossible constraint sets at type-check :
+two \texttt{in()} clauses (or two \texttt{out()} clauses) naming the
+same physical register with distinct value expressions cannot be
+satisfied and are rejected immediately, without waiting for the
+coalescer.
+
+Pin never produces fewer instructions than shim ; it produces the
+same instructions or a compile error. For blocks where boundary MOVs
+don't matter (cold code, kernel dominated by inner work, uncertain
+caller layout), shim is the right choice.
+
+\subsection{Restrictions}
+
+The following are rejected at type-check with a diagnostic :
+
+\begin{itemize}
+    \item \textbf{Calls into Phorm code} from inside the block. Blocks
+    are opaque leaf sequences ; helper calls belong at the Phorm level,
+    with the \texttt{\#asm} block split across the call point.
+    \item \textbf{Stack pointer / frame pointer writes} (\texttt{SUB
+    rsp, N}, \texttt{PUSH}, \texttt{POP}, direct \texttt{MOV} to
+    \texttt{rsp} / \texttt{rbp}). These invalidate the SEH unwind
+    invariants covering the block's RIP range. Use \texttt{local} for
+    stack scratch instead.
+    \item \textbf{Non-x86-64 targets.} \texttt{\#asm} is x86-64 only.
+\end{itemize}
+
+Because no ownership crosses the block boundary -- inputs are
+read-only views into vreg slots, outputs are writes into vreg slots or
+indexed lvalues -- drop elaboration steps over an \texttt{\#asm}
+block cleanly. No destructors run inside, no allocations, no captures.
+
+\subsection{Examples}
+
+\subsubsection{Bit manipulation via BMI}
+
+\begin{lstlisting}
+function count_bits(u64 x) -> u64 {
+    u64 y;
+    #asm out(rax, y), in(rcx, x) {
+        POPCNT rax, rcx;
+    }
+    return y;
+}
+\end{lstlisting}
+
+\subsubsection{SIMD Horner polynomial}
+
+A 4-lane single-precision Horner evaluation using packed FMA:
+
+\begin{lstlisting}
+function eval_horner(float* xs, float c3, float c2, float c1, float c0)
+    -> float
+{
+    float y;
+    #asm out(xmm0, y),
+         in(xmm0, xs[0]), in(xmm1, c3), in(xmm2, c2),
+         in(xmm3, c1),    in(xmm4, c0)
+    {
+        // y = ((c3*x + c2)*x + c1)*x + c0
+        VFMADD213SS xmm1, xmm0, xmm2;
+        VFMADD213SS xmm1, xmm0, xmm3;
+        VFMADD213SS xmm1, xmm0, xmm4;
+        MOVSS       xmm0, xmm1;
+    }
+    return y;
+}
+\end{lstlisting}
+
+Each \texttt{VFMADD213SS xmm1, xmm0, xmm4} computes
+\texttt{xmm1 = xmm1 * xmm0 + xmm4} in a single instruction with a single
+rounding step.
+
+\subsubsection{Byte-scan via PMOVMSKB}
+
+Extracts a bitmask of matching lanes after a packed compare :
+
+\begin{lstlisting}
+function has_null(u8* p) -> u64 {
+    u64 mask;
+    #asm out(rax, mask), in(rcx, p), memread(p, 16),
+         clobber(xmm0, xmm1)
+    {
+        MOVDQU    xmm0, [rcx];
+        PXOR      xmm1, xmm1;
+        PCMPEQB   xmm0, xmm1;
+        PMOVMSKB  eax, xmm0;
+    }
+    return mask;
+}
+\end{lstlisting}
+
+The memory operand \texttt{[rcx]} loads 16 bytes directly ; the
+\texttt{memread(p, 16)} clause tells alias analysis exactly what range
+the block touches, so surrounding Phorm loads and stores can be
+reordered around it precisely.
+
+\subsubsection{Bounded loop with a stack scratch}
+
+Sum an integer array using a block-local counter :
+
+\begin{lstlisting}
+function sum_first_n(int* arr, int n) -> int {
+    int r;
+    #asm out(eax, r), in(rcx, arr), in(edx, n) {
+        local i32 i;
+
+        XOR eax, eax;
+        MOV dword [i], 0;
+      top:
+        MOV r8d, dword [i];
+        CMP r8d, edx;
+        JGE done;
+        ADD eax, dword [rcx + r8*4];
+        INC r8d;
+        MOV dword [i], r8d;
+        JMP top;
+      done:
+    }
+    return r;
+}
+\end{lstlisting}
+
+The loop counter lives in a \texttt{local i32} slot ; the array elements
+are read through the memory-operand form \texttt{[rcx + r8*4]}.
+
+\subsection{Diagnostics}
+
+Every \texttt{\#asm} construct is validated at type-check :
+
+\begin{itemize}
+    \item Unknown register name -- lists the ISA-valid names.
+    \item Operand width mismatch (\texttt{i64} into \texttt{eax},
+    \texttt{double} into \texttt{rax}) -- names the expected class and
+    width.
+    \item Unknown opcode mnemonic -- catches typos before code
+    generation.
+    \item Imm operand out of \texttt{imm8} range or not the last
+    operand -- caught at parse.
+    \item \texttt{memread} / \texttt{memwrite} base isn't a pointer, or
+    the byte-count is not a non-negative integer literal.
+    \item Duplicate label, cross-block label reference, label operand
+    on a non-jump mnemonic.
+    \item Duplicate \texttt{local} name, unknown \texttt{local} type,
+    dangling \texttt{[name]} reference.
+    \item \texttt{pin} mode : two \texttt{in()}s or two \texttt{out()}s
+    naming the same physical register with distinct value expressions.
+    \item Write to \texttt{rsp} or \texttt{rbp}, or emission of
+    \texttt{CALL} / \texttt{RET} inside the body -- the SEH unwind
+    invariants.
+\end{itemize}
+
+Constraint-side value expressions go through the same type-checker as
+Phorm code, so a bad conversion or an undeclared identifier surfaces
+with a normal Phorm diagnostic.
+
+\subsection{Implementation Notes}
+
+An \texttt{\#asm} block flows through the pipeline as a single virtual
+IR instruction with a rich side payload :
+
+\begin{itemize}
+    \item \textbf{Parse.} \texttt{\#asm} becomes an \texttt{ASM\_BLOCK}
+    AST node carrying the mode (shim / pin), the constraint list, the
+    \texttt{local} declarations, and a pre-decoded inner instruction
+    list. Memory operands mark whether their base is a physical
+    register (from an \texttt{in()} clause) or a local name.
+    \item \textbf{Type check.} Constraint types, register-class /
+    width matches, mnemonic existence, local declarations, and
+    label / operand consistency are validated. \texttt{memread} /
+    \texttt{memwrite} base expressions are type-checked as pointer
+    expressions.
+    \item \textbf{IRGen.} One virtual \texttt{ASM\_BLOCK} IR
+    instruction with an explicit def-set (outputs plus clobbers) and
+    use-set (inputs). Local declarations reserve frame slots via the
+    normal per-function stack layout ; \texttt{[name]} references are
+    rewritten to \texttt{[rbp + slot\_offset]} before the encoder ever
+    sees them. \texttt{memread} / \texttt{memwrite} bases are
+    materialized into vregs on the payload so MemorySSA can trace
+    them.
+    \item \textbf{Register allocation.} Vregs feeding inputs and
+    receiving outputs allocate normally ; a pin-aware coalescer tries
+    to merge each vreg's live range with the pinned physical
+    register so no marshal MOV is emitted. When the merge succeeds,
+    the marshal COPY collapses to a self-move that
+    \texttt{CopyEliminationSsa} deletes. When it doesn't, a real MOV
+    remains ; \texttt{pin} mode refuses to accept the block at this
+    point.
+    \item \textbf{Alias analysis.} The block's memory effect is
+    derived from the mnemonics : a payload with no memory-touching
+    ops produces no MemoryAccess record ; a payload with any load
+    produces a \texttt{Use} ; a payload with any store produces a
+    \texttt{Def}. \texttt{memread} / \texttt{memwrite} clauses
+    override the range with a precise \texttt{(base, size)} instead of
+    the wildcard fallback.
+    \item \textbf{Peephole / CSE / LICM.} The block carries a
+    \texttt{HAS\_SIDE\_EFFECTS} bit and does not participate. Around
+    the block, however, MemorySSA lets Load-CSE and Dead-Store elim
+    reason precisely about which loads and stores commute with the
+    block's declared range.
+    \item \textbf{Encoding.} At emit time each inner instruction is
+    routed through \texttt{emit\_synth()} -- the same entry point the
+    compiler's own codegen uses. Labels are resolved through the
+    MachBuffer's \texttt{label} / \texttt{bind} / \texttt{use}
+    machinery, so short-form jumps are chosen automatically when the
+    displacement fits.
+    \item \textbf{Serialization.} The block's payload -- mode,
+    constraints, locals, memory ranges, inner instructions, mode
+    flag -- rides along in the \texttt{.pmod} on-disk module format,
+    so \texttt{\#asm} can live inside library modules and be imported
+    like any other function.
+\end{itemize}
+
+Boundary MOV overhead depends on whether the pin-aware coalescer
+succeeds. For a well-shaped kernel where the inputs live in the
+right physical registers already at the call site, both shim and
+pin mode emit zero marshal MOVs and the block is byte-identical to
+handwritten assembly. For a poorly-shaped call site (a call to the
+kernel from code where the coalescer can't merge the live ranges),
+shim emits one MOV per unresolved input plus one per unresolved
+output, and pin refuses to compile so the caller learns to
+rearrange.
+
+\section{Module System}
+\label{sec:modules}
+
+Phorm supports a module system for organizing code into reusable units. Modules
+enable code sharing, encapsulation, and separate compilation.
+
+\subsection{Creating a Module}
+
+A module is a Phorm source file that exports symbols. The module name is derived
+from the filename (without extension):
+
+\begin{lstlisting}
+// math.phorm - A math library module
+
+// Import C math functions
+#from "msvcrt.dll" {
+    extern function sin(double x) -> double as _c_sin;
+    extern function cos(double x) -> double as _c_cos;
+    extern function sqrt(double x) -> double as _c_sqrt;
+}
+
+// Export as function pointers
+export function_ptr(double) -> double sin = _c_sin;
+export function_ptr(double) -> double cos = _c_cos;
+export function_ptr(double) -> double sqrt = _c_sqrt;
+
+// Export constants
+export const double PI = 3.14159265358979323846;
+export const double E = 2.71828182845904523536;
+export const double SQRT2 = 1.41421356237309504880;
+
+// Export functions
+export function add(int a, int b) -> int {
+    return a + b;
+}
+\end{lstlisting}
+
+\subsection{The Export Keyword}
+
+The \texttt{export} keyword marks declarations as publicly accessible:
+
+\begin{itemize}
+    \item \textbf{Constants}: \texttt{export const int MAX = 100;}
+    \item \textbf{Global variables}: \texttt{export string GREETING = "hello";}
+    \item \textbf{Struct types}: \texttt{export struct Point \{ int x; int y; \};}
+    \item \textbf{Enum types}: \texttt{export enum Color : u8 \{ Red, Green, Blue \};}
+    \item \textbf{Generic structs}: \texttt{export struct<T> Box \{ T value; \};}
+    \item \textbf{Generic enums}: \texttt{export enum<T> Option \{ None, Some(T) \};}
+    \item \textbf{Functions}: \texttt{export function add(int a, int b) -> int \{...\}}
+    \item \textbf{Generic functions}: \texttt{export function<T> identity(T x) -> T \{...\}}
+    \item \textbf{Function pointers}: \texttt{export function\_ptr(...) sin = \_c\_sin;}
+\end{itemize}
+
+Symbols without \texttt{export} are module-private and cannot be accessed from
+importing code. However, non-exported helper functions and internal globals
+(such as float constants generated during compilation) are still included in
+the \texttt{.pmod} file so that exported functions which reference them work
+correctly at import time. Only the public API needs \texttt{export}.
+
+\subsection{Compiling Modules}
+
+Compile a module to a binary \texttt{.pmod} file using the \texttt{-c} flag:
+
+\begin{verbatim}
+phorm -c math.phorm
+\end{verbatim}
+
+This produces \texttt{math.pmod} containing:
+\begin{itemize}
+    \item Type information for exported structs, enums, and container types
+    \item Global variable data (the module's own read-only and initialized mutable data; dependency data is not embedded)
+    \item Function signatures and IR (including internal helper functions referenced by exports)
+    \item Extern function declarations for runtime registration
+    \item Generic templates (ASTs for generic structs, enums, and functions)
+\end{itemize}
+
+\subsection{Importing Modules}
+
+Use the \texttt{import} statement to load a compiled module:
+
+\begin{lstlisting}
+import math;
+
+function main() -> int {
+    // Access exports with module-qualified names
+    double x = math.sin(math.PI / 4.0);
+    double y = math.sqrt(2.0);
+
+    print("sin(PI/4) = ", x);
+    print("sqrt(2) = ", y);
+    print("SQRT2 = ", math.SQRT2);
+
+    // Call exported functions
+    int sum = math.add(3, 4);
+    print("3 + 4 = ", sum);
+
+    return 0;
+}
+\end{lstlisting}
+
+\subsubsection{Module Aliases}
+
+Use the \texttt{as} keyword to create a shorter alias for a module:
+
+\begin{lstlisting}
+import test_constants as tc;
+
+function main() -> int {
+    // Access via alias instead of full module name
+    print(`PI = {tc.PI}\n`);
+    print(`add(3, 4) = {tc.add(3, 4)}\n`);
+    return 0;
+}
+\end{lstlisting}
+
+Aliases are useful when module names are long or when you want a more concise prefix.
+An alias stands for its module everywhere a module qualifier is written: calls
+(\texttt{tc.add}), globals and constants (\texttt{tc.PI}), function-pointer globals
+(\texttt{tc.handler(x)}), and operators (\texttt{a tc.+ b}, see
+Section~\ref{sec:qualified-operators}). Importing a module under an alias and again under
+its own name (directly or through a dependency) imports it once.
+
+\subsection{Module Search Path}
+
+A module named in an \texttt{import} is looked for in these places:
+\begin{enumerate}
+    \item The directory containing the importing source file
+    \item The current working directory
+    \item The module path: the directories listed in the \texttt{PHORM\_MODULES\_PATH}
+        environment variable (semicolon-separated) when it is set; otherwise the library of
+        the installation \texttt{phorm} runs from, \texttt{lib/} beside the \texttt{bin/}
+        directory that holds \texttt{phorm}
+\end{enumerate}
+
+A module found in more than one of these places is an error, not a choice: nothing is
+shadowed silently. That is why \texttt{PHORM\_MODULES\_PATH} replaces the installed library
+rather than adding to it; a program that needs both lists both.
+
+\noindent Example:
+
+\begin{verbatim}
+set PHORM_MODULES_PATH=c:\phorm\lib;c:\project\modules
+phorm script.phorm
+\end{verbatim}
+
+\subsection{Module Dependencies}
+
+Modules can import other modules. Before any module is loaded, the compiler
+builds a dependency DAG from all imports, topologically sorts it (leaves first),
+and checks each module for staleness. Stale modules are recompiled in the
+correct order so that transitive changes cascade automatically. Circular
+dependencies are detected during the topological sort and reported as errors.
+Each module's globals are merged into a single shared global data segment with
+offset rebasing.
+
+\textbf{Import ordering rule}: All \texttt{import} statements must appear
+before any other declarations in a source file. The compiler enforces this ---
+an \texttt{import} after a function, struct, or other declaration is an error.
+Compile-time directives (\texttt{\#if}/\texttt{\#else}/\texttt{\#endif}) may
+appear in the import preamble to conditionally select imports.
+
+\begin{lstlisting}
+// geometry.phorm
+import math;
+
+export function circle_area(double radius) -> double {
+    return math.PI * radius * radius;
+}
+
+export function distance(double x1, double y1, double x2, double y2) -> double {
+    double dx = x2 - x1;
+    double dy = y2 - y1;
+    return math.sqrt(dx * dx + dy * dy);
+}
+\end{lstlisting}
+
+\subsection{Automatic Recompilation}
+
+The compiler automatically recompiles \texttt{.pmod} files when they become
+stale. Before loading any modules, the compiler builds a dependency DAG from
+all imports (by scanning \texttt{.pmod} headers), topologically sorts it
+(leaves first), and checks each module for staleness:
+
+\begin{enumerate}
+    \item \textbf{Dependency changed}: A module that this module depends on was
+        recompiled earlier in the current pass.
+    \item \textbf{Source hash}: The \texttt{.pmod} header stores an FNV-1a hash
+        of the source file at compile time. If the source file has been modified
+        since the module was compiled, the hash will differ and the module is
+        recompiled automatically.
+    \item \textbf{Compiler hash}: The \texttt{.pmod} header stores a hash of the
+        compiler binary that produced it. If the compiler itself has changed
+        (e.g., after rebuilding with code generation fixes), all modules compiled
+        by the old compiler are automatically recompiled.
+\end{enumerate}
+
+\noindent Topological ordering ensures correct transitive recompilation: if
+module~C changes, module~B (which depends on~C) is recompiled next, then
+module~A (which depends on~B) is recompiled last.
+
+\begin{verbatim}
+$ phorm script.phorm
+Auto-compiling parsing.phorm (source changed)...
+Auto-compiling http_proto.phorm (dependency changed)...
+Auto-compiling webserver.phorm (dependency changed)...
+\end{verbatim}
+
+If the source file is not available (e.g., the \texttt{.pmod} was distributed
+without source), the existing module is used as-is.
+
+\subsubsection{Where Compiled Modules Are Kept}
+
+A module's \texttt{.pmod} is written beside its source. When the source's directory cannot be
+written, as with an installed library, it goes to a per-user cache instead: the
+\texttt{module-cache-dir} flag (environment \texttt{PHORM\_MODULE\_CACHE\_DIR}) when it is set,
+otherwise \texttt{\%LOCALAPPDATA\%\textbackslash phorm\textbackslash cache} on Windows and
+\texttt{\$XDG\_CACHE\_HOME/phorm} (or \texttt{\textasciitilde/.cache/phorm}) on Linux, in a
+subdirectory named for the source's directory. Deleting the cache is always safe: the modules
+are compiled again on next use.
+
+\subsubsection{Config-Specific Module Files}
+
+Compilers built in different configurations (Debug, Release, Release+ASan), modules compiled
+at different optimization levels, and modules compiled under a flag that changes the code they
+contain cannot share compiled modules. The file name keeps them apart: a configuration prefix,
+then \texttt{O1.} or \texttt{O2.} above \texttt{-O0}, then \texttt{f<hash>.} when a
+code-changing flag is set, then the module name:
+
+\begin{itemize}
+    \item \texttt{array.pmod} --- Release, \texttt{-O0}
+    \item \texttt{O2.array.pmod} --- Release, \texttt{-O2}
+    \item \texttt{releaseasan.O2.array.pmod} --- Release+ASan, \texttt{-O2}
+    \item \texttt{debug.array.pmod} --- Debug, \texttt{-O0}
+    \item \texttt{O2.f0c7949d5.array.pmod} --- \texttt{-O2} with a code-changing flag set
+\end{itemize}
+
+This requires no user action --- the compiler looks for the name its own configuration, level
+and flags produce. A rebuilt compiler also recompiles every module it loads.
+
+\subsection{Binary Module Format}
+
+The \texttt{.pmod} file format is a compact binary representation:
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lp{8cm}}
+\toprule
+\textbf{Section} & \textbf{Contents} \\
+\midrule
+Header & Magic number, version, source hash, compiler hash, section offsets \\
+String Table & Interned strings (names, symbols) \\
+Type Table & Serialized type information (structs, enums, containers) \\
+Interface & Exported functions, structs, enums, globals, externs \\
+Dependencies & Required module names and hashes \\
+Rodata & Read-only data (string literals, initial values) \\
+Data & Global variable segment (sizes, initial bytes) \\
+IR & Function bodies and instructions \\
+AST & Generic type and function templates \\
+\bottomrule
+\end{tabular}
+\caption{PMOD binary file sections}
+\end{table}
+
+\subsection{Extern Function Re-Export}
+
+An extern declared in a plain \texttt{\#from} block is private to the module that declares
+it: importers cannot name it, bare or qualified. To publish a C function as part of a
+module's interface, declare it in an \texttt{export \#from} block:
+
+\begin{lstlisting}
+// cstr.phorm
+export #from "ucrtbase" {
+    extern function strlen(char* s) -> size_t as cstr_len;
+}
+#from "ucrtbase" {
+    extern function abs(int x) -> int as _abs;   // private to cstr
+}
+\end{lstlisting}
+
+An importer calls \texttt{cstr\_len(s)}, \texttt{cstr.cstr\_len(s)}, or the name through
+an import alias, exactly like an exported function. The older shim, an exported
+function-pointer global initialized from a private extern, still works:
+
+\begin{lstlisting}
+// math.phorm
+#from "msvcrt.dll" {
+    extern function sin(double x) -> double as _c_sin;
+}
+export function_ptr(double) -> double sin = _c_sin;
+\end{lstlisting}
+
+It remains the right tool for a pointer that is assigned at runtime (a GLAD-style loader);
+for a fixed C function, \texttt{export \#from} publishes it without the indirection. When the
+module is loaded, extern functions are registered with the FFI runtime, and
+function-pointer globals are initialized with the resolved addresses.
+
+\subsection{Global Variable Storage}
+
+Modules can export global variables of any type. Initialization uses a two-tier strategy:
+
+\begin{itemize}
+    \item \textbf{Static initialization}: Primitives (int, float, bool, etc.), negated literals, and \texttt{char*} string literals are evaluated at compile time and written directly into the data segment. No runtime work is needed.
+    \item \textbf{Runtime initialization}: All other types---strings, arrays, maps, sets, structs with container fields, enums with reference payloads, and arbitrary expressions---store a serialized copy of their initializer AST in the module file. At load time, the module's \texttt{\_\_phorm\_init} function evaluates each AST expression using \texttt{genExpr()}, producing the value exactly as a local variable initializer would. This handles arbitrarily nested types (e.g., an array of structs containing maps) without type-specific dispatch.
+    \item \textbf{User constructors}: If a global's type has a user-defined constructor, it runs after the initializer expression is stored, just as it would for a local variable declaration.
+\end{itemize}
+
+When a module is imported, its global data is initialized independently before being
+merged into the importing program's global segment. This ensures each module's globals
+are fully constructed with correct heap pointers before the importing code accesses them.
+
+\subsection{Complete Module Example}
+
+\begin{lstlisting}
+// game_data.phorm - Demonstrates various export types
+
+export struct Point {
+    int x;
+    int y;
+};
+
+export enum Direction : u8 {
+    North,
+    South,
+    East,
+    West
+};
+
+// Primitive constants
+export const int MAX_LEVEL = 100;
+export const double GRAVITY = 9.81;
+
+// String global
+export string TITLE = "My Game";
+
+// Struct global
+export Point ORIGIN = Point{0, 0};
+
+// Array global
+export int[] PRIMES = [2, 3, 5, 7, 11];
+
+// Map global
+export umap<int, string> LEVEL_NAMES = {1: "Forest", 2: "Desert"};
+
+// Exported functions
+export function distance(Point a, Point b) -> double {
+    int dx = b.x - a.x;
+    int dy = b.y - a.y;
+    return double(dx * dx + dy * dy);
+}
+\end{lstlisting}
+
+Consumer code:
+
+\begin{lstlisting}
+import game_data;
+
+function main() -> int {
+    // Access types - can be used unqualified
+    Point p = Point{3, 4};
+    Direction d = Direction::North;
+
+    // Access globals - must be module-qualified
+    print(`Title: {game_data.TITLE}`);
+    print(`Max level: {game_data.MAX_LEVEL}`);
+    print(`Gravity: {game_data.GRAVITY}`);
+
+    // Access struct globals
+    int ox = game_data.ORIGIN.x;
+    int oy = game_data.ORIGIN.y;
+    print(`Origin: {ox},{oy}`);
+
+    // Access array globals (clone on assignment)
+    int[] primes = game_data.PRIMES;
+    print(`First prime: {primes[0]}`);
+
+    // Access map globals (clone on assignment)
+    umap<int, string> names = game_data.LEVEL_NAMES;
+    string lvl1 = get(names, 1);
+    print(`Level 1: {lvl1}`);
+
+    // Call exported functions
+    double dist = game_data.distance(game_data.ORIGIN, p);
+    print(`Distance: {dist}`);
+
+    return 0;
+}
+\end{lstlisting}
+
+\subsection{Exporting Generic Types and Functions}
+\label{sec:module-generic-export}
+
+Modules can export generic structs, enums, and functions. The compiler
+serializes the AST template into the \texttt{.pmod} file. When the module is
+imported, the templates are restored and available for specialization in the
+importing code.
+
+\begin{lstlisting}
+// collections.phorm
+export struct<T> Box { T value; };
+export enum<T> Option { None, Some(T) };
+export function<T> identity(T x) -> T { return x; }
+\end{lstlisting}
+
+\begin{lstlisting}
+// main.phorm
+import collections;
+
+function main() -> int {
+    // Generic struct - type args required
+    Box<int> b = Box<int>{42};
+
+    // Generic enum
+    Option<string> o = Option<string>::Some("hello");
+
+    // Generic function - type inferred from arguments
+    int v = identity(b.value);
+
+    return v;
+}
+\end{lstlisting}
+
+Generic types are available unqualified (like non-generic exported types).
+Generic functions use type inference at the call site---the compiler
+specializes the template using the deserialized AST.
+
+Template constructors and destructors associated with generic types are also
+serialized and restored automatically.
+
+\subsection{Qualified and Unqualified Name Resolution}
+\label{sec:module-name-resolution}
+
+Module symbols are accessed using dot-separated qualified names: \texttt{module.symbol}.
+However, some categories of symbols can also be used without qualification when unambiguous.
+
+\subsubsection{Types (Structs and Enums)}
+
+Exported struct and enum types are automatically available as unqualified names in the
+importing program. Qualified access is also supported:
+
+\begin{lstlisting}
+import shapes;
+
+// Both forms work for type names:
+Rect r1 = Rect{10, 20};             // Unqualified
+shapes.Rect r2 = shapes.Rect{5, 8}; // Qualified
+\end{lstlisting}
+
+If two modules export a type with the same name, the compiler reports an ambiguity error
+and requires the qualified form:
+
+\begin{lstlisting}
+import graphics;   // exports Point
+import geometry;   // also exports Point
+
+// Error: Ambiguous type 'Point' found in modules: graphics, geometry.
+//        Use qualified name (e.g., graphics.Point)
+Point p = Point{1, 2};
+
+// Fix: use qualified name
+graphics.Point p = graphics.Point{1, 2};
+\end{lstlisting}
+
+\subsubsection{Functions}
+
+Imported functions can be called without qualification when the name is unique across
+all imported modules:
+
+\begin{lstlisting}
+import math_utils as m1;
+import string_utils as m2;
+
+function main() -> int {
+    // negate() only exists in m1, trim() only in m2
+    int a = negate(5);       // Resolves to m1.negate
+    string s = trim("  hi ");  // Resolves to m2.trim
+
+    // add() exists in both modules - must be qualified
+    int c = m1.add(1, 2);
+    int d = m2.add(1, 2);
+
+    return 0;
+}
+\end{lstlisting}
+
+If a function name exists in multiple imported modules, calling it without qualification
+produces a compile-time error listing which modules define it. This includes a module's
+own function colliding with an import's: inside the module, write \texttt{.name(...)} for
+its own.
+
+Only what a module \emph{exports} is visible to an importer. A function, generic function
+or operator declared without \texttt{export} (and not a constructor or destructor of an
+exported type, which go out with the type) cannot be named by an importer, bare or
+qualified, even though its body travels with the module for inlining and specialization.
+The module's own exported code still reaches it wherever that code is expanded:
+
+\begin{lstlisting}
+// util.phorm
+function helper(int x) -> int { return x + 1; }       // private
+export function api(int x) -> int { return helper(x); }
+
+// main.phorm
+import util;
+int a = api(1);        // OK: 2, even when api is inlined here
+int b = helper(1);     // Error: helper is not exported
+\end{lstlisting}
+
+\paragraph{Generic bodies and their type arguments.} A generic function's body is checked
+as the module that wrote it, so it sees that module's names, private ones included. It
+also sees the modules its type arguments come from (argument-dependent lookup): the type's
+own module and those of its element, pointee and generic-argument types. So a generic in one
+module can use \texttt{+} or \texttt{==} that another module (or the importing script)
+defines for the type it is instantiated with, although the generic's module never imported
+that module:
+
+\begin{lstlisting}
+// algo.phorm
+export function<T> sum3(T a, T b, T c) -> T { return a + b + c; }
+
+// main.phorm
+import algo;
+struct Money { int cents; };
+operator + (Money a, Money b) -> Money { return Money{a.cents + b.cents}; }
+Money m = sum3(Money{1}, Money{2}, Money{3});   // sum3's body finds main's +
+\end{lstlisting}
+
+Only the associated modules' \emph{exported} names become visible this way.
+
+\subsubsection{Global Variables and Constants}
+
+Global variables and constants \emph{always} require module-qualified access:
+
+\begin{lstlisting}
+import config;
+
+function main() -> int {
+    // Globals must be qualified
+    int x = config.MAX_SIZE;       // Correct
+    string s = config.APP_NAME;    // Correct
+
+    // int x = MAX_SIZE;           // Error: undeclared variable
+    return 0;
+}
+\end{lstlisting}
+
+\subsubsection{Operators}
+\label{sec:qualified-operators}
+
+Operators resolve like functions: a bare operator (\texttt{a + b}) is looked up among
+the visible modules, and if two modules define the same signature the use is an
+ambiguity error. Defining the same operator in two modules is not itself an error; a
+use picks one by qualifying the operator with its module, written directly before
+the operator with no space before the dot:
+
+\begin{lstlisting}
+import vec_a;     // exports operator + (Vec, Vec), operator - (Vec), ...
+import vec_b;     // exports the same signatures
+
+Vec c = a vec_a.+ b;      // infix
+Vec n = vec_b.-a;         // prefix
+int v = r vec_a.!;        // postfix
+a vec_b.+= b;             // compound assignment
+Vec d = a + b;            // Error: Ambiguous operator '+' -- candidates from
+                          // multiple modules: vec_a.+ vec_b.+
+\end{lstlisting}
+
+A qualified operator:
+\begin{itemize}
+    \item binds with the same precedence and associativity as the bare operator;
+    \item resolves in the named module \emph{only}. There is no fallback to another
+          module's operator or to the built-in one: \texttt{1 vec\_a.+ 2} is an error
+          unless \texttt{vec\_a} defines \texttt{+} for \texttt{int};
+    \item must name a module visible where it is written (imported directly or
+          transitively), and may use an alias: after \texttt{import vec\_a as va;},
+          \texttt{a va.+ b} is the same operator;
+    \item keeps its module when the function containing it is inlined into another
+          module.
+\end{itemize}
+
+A leading dot names the compilation unit's own operator: \texttt{a .+ b} in a script is
+the script's \texttt{+}; inside a module it is that module's own (see below).
+
+\subsubsection{The Unit's Own Names: Leading Dot}
+
+A leading dot names a definition of the compilation unit being compiled rather than of an
+import: \texttt{.Name} for a type, \texttt{.name(args)} for a function, \texttt{.x} for a
+global, and \texttt{.+} for an operator. In a script that is the script's own definition;
+inside a module, the module's own. It is the escape hatch when a local definition shares
+its name with an import, which would otherwise be ambiguous.
+
+\begin{lstlisting}
+import datetime;                   // exports struct Time
+struct Time { int ticks; };        // the script's own
+
+.Time t = .Time{5};                // the script's Time, not datetime's
+\end{lstlisting}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lcc}
+\toprule
+\textbf{Symbol Kind} & \textbf{Unqualified} & \textbf{Qualified} \\
+\midrule
+Struct types & Yes (if unique) & Yes \\
+Enum types & Yes (if unique) & Yes \\
+Functions & Yes (if unique) & Yes \\
+Operators & Yes (if unique) & Yes (\texttt{a m.+ b}) \\
+Global variables & No & Yes \\
+Constants & No & Yes \\
+\bottomrule
+\end{tabular}
+\caption{Name resolution for imported symbols}
+\end{table}
+
+\subsection{Auto-Recompilation}
+\label{sec:module-auto-recompile}
+
+When a \texttt{.pmod} file cannot be found, the compiler automatically searches for
+a matching \texttt{.phorm} source file and compiles it. If a \texttt{.pmod} file exists
+but is stale (its embedded source hash differs from the current \texttt{.phorm} file),
+the compiler recompiles it before loading.
+
+Source hashes are stored in the \texttt{.pmod} header and computed from the
+\texttt{.phorm} file contents using FNV-1a. This ensures modules stay up to date
+without manual recompilation.
+
+\subsection{The Standard Modules (\texttt{std})}
+\label{sec:std-modules}
+
+Nothing is imported implicitly: a program's imports are exactly what its source says. The
+standard library is a set of ordinary modules, and \texttt{std} is an aggregator that imports
+them all, so most programs begin with
+
+\begin{lstlisting}
+import std;
+\end{lstlisting}
+
+\texttt{std} brings in \texttt{memory}, \texttt{array}, \texttt{span}, \texttt{deque},
+\texttt{stable\_array}, \texttt{small\_array}, \texttt{ring\_array}, \texttt{priority\_queue},
+\texttt{bitset}, \texttt{hash}, \texttt{string}, \texttt{result}, \texttt{optional},
+\texttt{pair}, \texttt{umap}, \texttt{uset}, \texttt{omap}, \texttt{oset}, \texttt{io},
+\texttt{comprehension}, \texttt{os}, \texttt{macro}, \texttt{structs}, \texttt{algorithm},
+\texttt{rng}, \texttt{math}, \texttt{datetime}, \texttt{fs}, \texttt{encoding} and
+\texttt{atomic}. A program (or a module) may instead import just the modules it uses, e.g.\
+\texttt{import string; import array;}, which keeps a module's dependency tree minimal.
+
+Modules that need an external shared library are not part of \texttt{std} and are imported
+explicitly: \texttt{re} (PCRE2), \texttt{tls}, \texttt{webclient},
+\texttt{webserver}, \texttt{websocket}, \texttt{odbc}, \texttt{gzip} and \texttt{raylib}.
+Regular expressions, the \texttt{regex} module, need no external library but are also outside
+\texttt{std}: \texttt{import regex;}.
+
+\texttt{phorm -e '...'} is the one shorthand: an inline program gets \texttt{import std;}
+added, so a one-liner needs no import line.
+
+\texttt{std} and its modules are normal \texttt{.phorm} source files compiled to \texttt{.pmod}
+files; they take part in the standard module search path and auto-recompilation like any other
+module.
+
+\subsection{Module System Limitations}
+
+Current limitations:
+
+\begin{itemize}
+    \item No selective imports (\texttt{from math import sin, cos})
+    \item No cyclic dependencies between modules
+    \item Struct and enum exports require all field types to be exportable
+\end{itemize}
+

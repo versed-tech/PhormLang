@@ -1,0 +1,56 @@
+// Self-test: #SOB (struct-of-buffers) -- buffer-per-field layout with
+// per-field indexing, len(), multi-field read/write, and a `using` alias
+// naming an #SOB type. (The plain `using X = int/umap<...>` type-alias cases are
+// in generics_selftest.phorm with the generic-using tests.)
+
+import array;
+import testkit;
+
+struct SobF { float x; float y; };
+struct SobI { int x; int y; };
+struct SobV { int a; int b; };
+struct SobU { int x; int y; };
+using SobUV = #SOB(SobU, 2);
+
+function t_sob_basic() -> int {
+    int f = 0;
+    #SOB(SobF, 4) ps;
+    ps.x[0] = 1.0;
+    ps.y[0] = 2.0;
+    f += eq_i("sob float field read/write", int(ps.x[0] + ps.y[0]), 3);
+    return f;
+}
+
+function t_sob_len() -> int {
+    int f = 0;
+    #SOB(SobI, 8) ps;
+    f += eq_i("sob buffer length matches count", int(len(ps.x)), 8);
+    return f;
+}
+
+function t_sob_multifield() -> int {
+    int f = 0;
+    #SOB(SobV, 3) vs;
+    vs.a[0] = 10;
+    vs.b[0] = 20;
+    f += eq_i("sob multi-field read/write", vs.a[0] + vs.b[0], 30);
+    return f;
+}
+
+function t_sob_using_alias() -> int {
+    int f = 0;
+    SobUV ps;
+    ps.x[0] = 5;
+    ps.x[1] = 7;
+    f += eq_i("using alias names an #SOB type", ps.x[0] + ps.x[1], 12);
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_sob_basic();
+    fails += t_sob_len();
+    fails += t_sob_multifield();
+    fails += t_sob_using_alias();
+    return fails;
+}

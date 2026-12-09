@@ -1,0 +1,1103 @@
+// bench/ab.phorm -- generic A/B (or N-way) hardened benchmark runner.
+//
+// Every A/B has the same shape (clock pin / affinity pinned / warm-up /
+// interleaved rounds / two-level trim-mean), differing only in which env
+// vars it toggles and which harness it targets.
+//
+// USAGE
+//
+//   phorm bench/ab.phorm [options] LABEL[:KEY=VAL[,KEY=VAL...]] ...
+//
+// Each positional is a config : a label, optional `:`, optional comma-
+// separated env overrides for the "on" side. Empty overrides = baseline.
+//
+//   off:                                  -- no env overrides
+//   on:PHORM_INVHOIST=1,PHORM_IDXBASE_NOGATE=1
+//   exp:PHORM_FULL_UNROLL=1
+//   base:root=../PhormLang-other          -- another tree's compiler (_arm_root)
+//   base:exe=../PhormLang-other/x64/Release/phorm.exe       -- another binary, this tree's code
+//
+// `root=<tree>` runs the arm from another checkout: its phorm.exe, its modules and its copy
+// of each target under this tree. That A/Bs two compilers (a branch against trunk), where an
+// env override cannot; the two are separate builds, so code placement differs by a few
+// percent before any change does. `exe=<path>` swaps only the binary: both arms run this
+// tree's targets and modules, so the A/B measures the two binaries on one program. With either,
+// the arms on this tree's binary get module-cache files of their own (_separate_module_caches).
+//
+// EVERY config runs with PHORM_FUNC_BASE_ALIGN=128 (see run_one_round). The
+// JIT places functions in compile order at 32B alignment, so a change to code
+// SIZE moves every later function and shifts hot code across cache/page
+// boundaries: kernels whose own asm is byte-identical between the columns
+// measured 3-9% apart at the default alignment, and +0.02%/+0.25%/noise at
+// 128. An A/B is a question about a DELTA, so the layout must be held still.
+// `bench/native.phorm` deliberately does NOT do this -- it reports absolute
+// standing vs gcc/clang/msvc and must run the shipping configuration.
+//
+// OPTIONS
+//
+//   --rounds N            measured rounds per config and layout (default 2)
+//   --salts K             run every config under K code layouts (default 4;
+//                         0 = one fixed layout at a 128-byte base), K x the work
+//                         (func-base-salt 0..K-1: a seeded gap of 0-4 KB in front
+//                         of each JIT function, at a 32-byte base). A fixed layout
+//                         is ONE draw of the placement lottery, and on a core with
+//                         a uop cache that draw alone moved byte-identical code 10%.
+//                         Each cell is then a mean over layouts, and
+//                         the verdict pairs the arms by salt -- the same seed gives
+//                         an unchanged function the same gap in both -- and calls
+//                         WIN / REGRESS only outside the 95% interval of the
+//                         per-salt deltas. Curtsinger & Berger, STABILIZER (ASPLOS
+//                         2013); Mytkowicz et al., "Producing Wrong Data Without
+//                         Doing Anything Obviously Wrong!" (ASPLOS 2009).
+//   --affinity HEX        CPU mask (default 4 = core 2). An arm written
+//                         `LABEL@HEX:...` runs on its own mask instead, and is
+//                         judged against the first arm on the SAME mask: two
+//                         core types differ as hardware, so a code verdict
+//                         needs both sides on one core.
+//   --target PATH         harness/.phorm to run (default bench/harness.phorm)
+//                         Repeatable -- pass --target multiple times to
+//                         sweep several benches under the same A/B.
+//                         Each target's BENCHRESULT tags are prefixed
+//                         with `<basename>/` so labels stay disjoint.
+//   --clear-pmods DIR[,DIR...]
+//                         per-run pmod-cache clear (relative or absolute).
+//                         DEFAULT TO NOT PASSING THIS. A registered Flag is part
+//                         of the pmod FINGERPRINT, so each config already gets its
+//                         own pmod file (`O2.strfind.pmod` vs
+//                         `O2.f<hash>.strfind.pmod`) and configs cannot contaminate
+//                         each other. Clearing then forces a fresh RECOMPILE every
+//                         round, and the resulting code-placement churn lands
+//                         directly in the timing spread: on a strfind A/B it held
+//                         the `on` column at CoV 10% and reported a real -11.5%
+//                         WIN as "noise" at -8.8%. Removing the flag dropped CoV
+//                         to 7.8% and recovered the full delta.
+//                         Pass it ONLY when the switch is NOT in the fingerprint
+//                         (a raw getenv rather than a registered Flag) -- and the
+//                         better fix there is to register the Flag, so the
+//                         fingerprint separates the configs for you.
+//
+// EXAMPLES
+//
+//   # Two registered Flags (no --clear-pmods: the pmod fingerprint already
+//   # separates the two configs) :
+//   phorm bench/ab.phorm off: on:PHORM_INVHOIST=1,PHORM_IDXBASE_NOGATE=1
+//
+//   # One kernel only, the fast way to check a codegen change :
+//   phorm bench/ab.phorm --kernels strfind off: on:PHORM_JUMP_THREAD=1
+//
+//   # A different target :
+//   phorm bench/ab.phorm --target scripts/sha1_time.phorm \
+//                        off: on:PHORM_FULL_UNROLL=1
+//
+//   # The same A/B on a P-core (4) and an E-core (100) in one run -- a delta
+//   # one core type shows and the other does not is the hardware, not the code :
+//   phorm bench/ab.phorm --kernels tree_sum_ptr \
+//        old@4:PHORM_COPYPROP_LIVE_SOURCE=0 new@4: \
+//        old_e@100:PHORM_COPYPROP_LIVE_SOURCE=0 new_e@100:
+//
+//   # A single config :
+//   phorm bench/ab.phorm baseline:
+//
+//   # Hunt for passes blind to the rs2-base fused-load family. Supplies its own
+//   # fusion-on/off pair, so no config positional; sweeps every kernel unless a
+//   # --target narrows it :
+//   phorm bench/ab.phorm --mode memclass
+
+import io;
+import string;
+import array;
+import optional;
+import result;
+import process;
+import umap;
+import oset;
+import os;             // parse_int -- the fused-count scrape in --mode memclass
+import fs;             // list_dir  -- memclass defaults to the whole kernel corpus
+import algorithm;      // sort      -- memclass ranks its suspect list
+import args;
+import pipeline;
+import textdiff;        // split_lines -- the ONE line splitter
+import analyze;         // split_sections -- the ONE reader of the compiler's
+                        // `; ===== <name> =====` dump format
+import baseline;        // record_machine -- machine identity + its sidecar
+import results_db;      // --db: append this run to a SQLite results database
+
+// Worktree-relative roots — set in main() from argv[0] (= <ROOT>/bench/ab.phorm)
+// so the bench drives the phorm.exe of whatever worktree it is run from, not a
+// hardcoded absolute path that would silently measure another checkout's binary.
+string ROOT = ".";
+string PHORM_EXE = "";     // set in main: phorm_exe_of(ROOT)
+// --kernels list (timings mode): comma-separated kernel names passed to the
+// harness as argv[1] so it runs only those. Empty = run all.
+string BENCH_KERNELS = "";
+// --salts K: every config runs under code layouts 0..K-1 (func-base-salt); 0 = one
+// fixed layout at a 128-byte function base.
+int SALTS = 0;
+
+struct Config {
+    string label;
+    string[] env_keys;
+    string[] env_vals;
+    string affinity;      // the arm's own CPU mask (hex); empty = --affinity
+    string root;          // the tree the arm runs from (`root=<path>`); empty = ROOT
+    string exe;           // another phorm.exe on this tree's targets (`exe=<path>`); empty = the root's
+};
+
+// The tree an arm runs from: its phorm.exe, its modules and its copy of each target. Another
+// tree is how two COMPILERS are A/Bed (a branch against trunk): the harness and modules come from
+// the same tree as the binary, since each may have changed with it.
+function _arm_root(const Config* c) -> string {
+    return empty(c.root) ? ROOT : c.root;
+}
+
+function _arm_exe(const Config* c) -> string {
+    if (!empty(c.exe)) { return c.exe; }
+    return phorm_exe_of(_arm_root(c));
+}
+
+function _arm_mods(const Config* c) -> string {
+    const string r = _arm_root(c);
+    return r + "/bench/kernels;" + r + "/bench;" + r + "/scripts/modules";
+}
+
+// Two compiler builds on one tree's modules share the default module-cache files, and each discards
+// the other's (the compiler hash is checked inside a file, not keyed into its name), so every run of
+// an A/B across binaries recompiles its modules. When an arm runs another binary, each arm on this
+// tree's own binary gets module-cache-tag = its label, and with it cache files of its own. Only this
+// tree's binary is tagged: it has the flag, and an older one would refuse an unknown flag.
+function _separate_module_caches(Config[]* configs) -> void {
+    bool foreign = false;
+    for 0..int(len(configs)) : i {
+        if (!empty(configs[i].exe) || !empty(configs[i].root)) { foreign = true; }
+    }
+    if (!foreign) { return; }
+    for 0..int(len(configs)) : i {
+        if (!empty(configs[i].exe) || !empty(configs[i].root)) { continue; }
+        push(configs[i].env_keys, "PHORM_MODULE_CACHE_TAG");
+        push(configs[i].env_vals, configs[i].label);
+    }
+}
+
+// A target under ROOT, moved to the arm's tree; one outside ROOT is the same file for every arm.
+function _arm_target(const Config* c, string target) -> string {
+    if (empty(c.root)) { return target; }
+    const string here = _win(ROOT + "/");
+    if (!starts_with(target, here)) { return target; }
+    return _win(c.root + "/") + string(data(target) +@ len(here), len(target) - len(here));
+}
+
+// "LABEL@HEX" names the arm LABEL and pins it to mask HEX.
+function _split_affinity(Config* c) -> void {
+    size_t at = find(c.label, '@');
+    if (at == NPOS) { return; }
+    c.affinity = string(data(c.label) +@ (at + 1), len(c.label) - at - 1);
+    c.label = string(data(c.label), at);
+}
+
+// The mask an arm runs on.
+function _arm_mask(Config* c, string mask_hex) -> string {
+    return empty(c.affinity) ? mask_hex : c.affinity;
+}
+
+// Parse "LABEL[@HEX][:K=V,K=V,...]" into a Config.
+function _parse_config_spec(string spec) -> Config {
+    Config c;
+    size_t colon = find(spec, ':');
+    if (colon == NPOS) {
+        c.label = spec;
+        _split_affinity(&c);
+        return c;
+    }
+    c.label = string(data(spec), colon);
+    _split_affinity(&c);
+    if (colon + 1 >= len(spec)) { return c; }
+    string rest = string(data(spec) +@ (colon + 1), len(spec) - colon - 1);
+    // Split rest on ','.
+    size_t i = 0;
+    while (i < len(rest)) {
+        size_t comma = i;
+        while (comma < len(rest) && data(rest)[comma] != ',') { ++comma; }
+        if (comma > i) {
+            string kv = string(data(rest) +@ i, comma - i);
+            size_t eq = find(kv, '=');
+            if (eq != NPOS) {
+                string key = string(data(kv), eq);
+                string val = string(data(kv) +@ (eq + 1), len(kv) - eq - 1);
+                // `root` and `exe` name the arm's tree and binary, not environment variables
+                // (lower case, as no environment variable here is).
+                if (key == "root") {
+                    c.root = val;
+                } else if (key == "exe") {
+                    c.exe = val;
+                } else {
+                    push(c.env_keys, key);
+                    push(c.env_vals, val);
+                }
+            } else {
+                // Bare KEY means KEY=1.
+                push(c.env_keys, kv);
+                push(c.env_vals, "1");
+            }
+        }
+        i = comma + 1;
+    }
+    return c;
+}
+
+// Convert a path that may use forward slashes into Windows-friendly form
+// while preserving an already-absolute path.
+function _abs_target(string t) -> string {
+    if (len(t) >= 2 && data(t)[1] == ':') { return _win(t); }
+    return _win(ROOT + "/" + t);
+}
+
+// `_parent_dir` / `_derive_root` are shared from the `pipeline` module (imported
+// above) -- the run-from-root argv[0]-derivation technique, used by ab.phorm and
+// loop_harness alike.
+
+// `split_csv` is shared from the `pipeline` module (native.phorm parses the same
+// `--kernels a,b` form).
+
+// Extract a filename stem (basename without extension) for tag-prefixing.
+function _stem(string path) -> string {
+    size_t last_sep = NPOS;
+    for 0..int(len(path)) : i {
+        char c = data(path)[i];
+        if (c == '/' || c == '\\') { last_sep = i; }
+    }
+    size_t start = (last_sep == NPOS) ? 0 : last_sep + 1;
+    string base = string(data(path) +@ start, len(path) - start);
+    size_t dot = find(base, '.');
+    if (dot == NPOS) { return base; }
+    return string(data(base), dot);
+}
+
+// Run one (config, round, target). Adds PHORM_MODULES_PATH, PHORM_JIT=1,
+// PHORM_FUNC_BASE_ALIGN=128, PHORM_PARALLEL_THREADS=1 and PHORM_TRACK_ALLOCS=0 implicitly (callers can
+// override any via the config's env list). When tag_prefix is non-empty, each harvested tag gets
+// "<prefix>/" prepended -- used for multi-target sweeps so different
+// benches' identical-named tags (e.g. "checksum") don't collide.
+// `diag` receives the child's outcome, so a caller that harvests nothing can say
+// WHY: whether the child spawned, what it exited with, and what it printed.
+// `salt` >= 0 (--salts): the run is one draw of the code layout. It sets
+// PHORM_FUNC_BASE_SALT and drops the base to 32 bytes, so the per-function gap
+// moves code in 32-byte steps -- the offsets below 128 are where layout effects
+// live, and a 128-byte base would hold them still in every draw.
+function run_one_round(Config cfg, string target_path, string mask_hex,
+                       string tag_prefix, int salt, RunOutcome* diag) -> string[] {
+    string[] argv = [_arm_exe(&cfg), "-O2", _arm_target(&cfg, target_path)];
+    // --kernels: pass the filter to the harness as argv[1] (it runs only those).
+    if (!empty(BENCH_KERNELS)) { push(argv, BENCH_KERNELS); }
+    RunOpts opts = RunOpts();
+    opts.affinity_mask = parse_hex_u64(_arm_mask(&cfg, mask_hex));
+    // PHORM_FUNC_BASE_ALIGN=128 is implicit here, and it is what makes an A/B
+    // measure the CHANGE rather than an ADDRESS.
+    //
+    // The JIT places functions in compile order at 32-byte alignment, so any
+    // change to code SIZE ripples through every later address and moves hot
+    // functions relative to cache/page boundaries. Measured: with the default
+    // alignment, kernels whose own asm is BYTE-IDENTICAL between
+    // the two columns still differ by 3-9% -- inline_leaves +3.74%, qsort_int
+    // +2.82%, shuffle +9% -- purely because unrelated functions upstream
+    // changed size. At 128 those fall to +0.02% / +0.25% / noise. 256/512/4096
+    // behave the same; 128 is the smallest tested that works.
+    //
+    // This buys STABILITY, not speed: at 128 inline_leaves locks at its slower
+    // value and qsort at its faster one. That is the right trade for an A/B,
+    // where the absolute number is not the product -- the DELTA is.
+    //
+    // NOT the shipping default (it costs ~13.7% code-cache footprint: this
+    // harness spans 62944 bytes at align 32 and 71552 at 128, for the same
+    // 45799 bytes of actual code), and deliberately NOT applied by
+    // bench/native.phorm, which reports our standing against gcc/clang/msvc
+    // and so must run the configuration we actually ship.
+    //
+    // Override it in a config (`x:PHORM_FUNC_BASE_ALIGN=32`) to A/B the
+    // alignment itself; config entries are pushed after these and win.
+    //
+    // PHORM_PARALLEL_THREADS=1: each child compiles on one thread: a pool per child
+    // across a 13-target corpus can run the machine out of memory. What a child compiles
+    // is small: bench/harness.phorm is a `main` over the module kernel_harness, which is
+    // compiled once per flag set and cached (so an arm's FIRST child pays for it, in the
+    // warm-up, and the rest load it).
+    //
+    // PHORM_TRACK_ALLOCS=0: the allocation tracker (default ON in Release) adds a ledger write to
+    // every phorm-heap alloc/free, so an allocation-heavy kernel measured the tracker. Pinned like
+    // PHORM_JIT rather than trusted to the caller's configs/bench.conf.
+    string[] keys = ["PHORM_MODULES_PATH", "PHORM_JIT", "PHORM_FUNC_BASE_ALIGN", "PHORM_PARALLEL_THREADS",
+                     "PHORM_TRACK_ALLOCS"];
+    string[] vals = [_arm_mods(&cfg), "1", salt >= 0 ? string("32") : string("128"), "1", "0"];
+    if (salt >= 0) {
+        push(keys, "PHORM_FUNC_BASE_SALT");
+        push(vals, to_string(salt));
+    }
+    for 0..int(len(cfg.env_keys)) : i {
+        push(keys, cfg.env_keys[i]);
+        push(vals, cfg.env_vals[i]);
+    }
+    opts.env_keys = keys;
+    opts.env_vals = vals;
+    // Each child's wall time, so a slow A/B shows WHICH runs were slow (an arm, a salt, a cold cache)
+    // instead of only a total.
+    u64 t0 = timer_start();
+    RunOutcome out = run_pinned_ex(argv, opts);
+    print(`[bench/ab]   run {cfg.label} salt={salt} {_stem(target_path)}: {to_fixed(timer_elapsed_us(t0) / 1000000.0, 2)} s`);
+    string[] pairs = harvest_benchresults(out.out);
+    diag = out;
+    if (empty(tag_prefix)) { return pairs; }
+    // Prefix every tag (entries 0, 2, 4, ... ; us values stay at 1, 3, 5, ...).
+    int n = int(len(pairs));
+    int i = 0;
+    while (i + 1 < n) {
+        pairs[i] = tag_prefix + "/" + pairs[i];
+        i += 2;
+    }
+    return pairs;
+}
+
+function run_pipeline(Config[] configs, string[] targets, string mask_hex,
+                      int rounds, string[] clear_dirs, string db_path) -> int {
+    if (empty(configs)) {
+        print("[bench/ab] no config positional arg ; use e.g. `off:` or `on:KEY=VAL`");
+        return 1;
+    }
+    if (empty(targets)) {
+        print("[bench/ab] no --target ; use --target bench/harness.phorm");
+        return 1;
+    }
+
+    bool clear = !empty(clear_dirs);
+    bool multi = len(targets) > 1;
+
+    // The clock of every CPU an arm runs on: the default mask and each arm's own.
+    u64 armCpus = parse_hex_u64(mask_hex);
+    for configs : c { armCpus = armCpus | parse_hex_u64(_arm_mask(&c, mask_hex)); }
+    string saved = powercfg_pin(armCpus);
+    print(`[bench/ab] clock pinned, affinity={mask_hex}, rounds={rounds}, targets={int(len(targets))}`);
+    string cfg_summary = "";
+    for configs : c {
+        if (!empty(c.affinity) && parse_hex_u64(c.affinity) == 0) {
+            print(`[bench/ab] config '{c.label}': affinity '{c.affinity}' is not a nonzero hex mask`);
+            powercfg_restore(saved);
+            return 1;
+        }
+        cfg_summary = cfg_summary + " " + c.label + "@" + _arm_mask(&c, mask_hex) + "("
+                    + to_string(int(len(c.env_keys))) + " env)";
+    }
+    print(`[bench/ab] configs:{cfg_summary}`);
+
+    // The label is the data key, so two arms with one label -- `x@100:` and `x@4:`,
+    // the same config on two cores -- would pool into one column and compare the
+    // pooled data with itself.
+    string[] cfg_labels;
+    for configs : c {
+        for cfg_labels : seen {
+            if (seen == c.label) {
+                print(`[bench/ab] two configs are labelled '{c.label}'; labels must be unique (e.g. {c.label}_e@100)`);
+                powercfg_restore(saved);
+                return 1;
+            }
+        }
+        push(cfg_labels, c.label);
+    }
+
+    // Precompute tag prefixes (basename without extension) per target.
+    // Empty when single-target to keep label noise low.
+    string[] prefixes;
+    for targets : t { push(prefixes, multi ? _stem(t) : string("")); }
+
+    umap<string, double[]> data;
+    oset<string> all_tags;
+
+    // CHECKSUM PARITY across the arms, keyed `tag#config`, harvested from the
+    // warm-up so a miscompiled arm is caught BEFORE any timing is collected.
+    //
+    // This is the tool you reach for when A/B-ing a risky codegen flag, and a
+    // transform that DELETES work reports as the biggest win on the table: a
+    // 4.2x "win" from a reassociation flag means nothing until the kernel is
+    // shown to still compute the right answer.
+    umap<string, string> ck;
+    oset<string> ck_tags;
+    string baseline_label = configs[0].label;
+
+    print(`[bench/ab] warm-up`);
+    for configs : c {
+        if (clear) { clear_pmods_in(clear_dirs); }
+        for 0..int(len(targets)) : ti {
+            RunOutcome warmDiag;
+            string[] warm = run_one_round(c, targets[ti], mask_hex, prefixes[ti],
+                                          SALTS > 0 ? 0 : -1, &warmDiag);
+            // Same flat [tag, value, tag, value, ...] shape as the benchresults,
+            // and prefixed the same way so multi-target runs stay unambiguous.
+            string[] cks = harvest_checksums(warmDiag.out);
+            size_t ci = 0;
+            while (ci + 1 < len(cks)) {
+                string tg = empty(prefixes[ti])
+                          ? cks[ci]
+                          : prefixes[ti] + string("/") + cks[ci];
+                set(&ck, tg + string("#") + c.label, cks[ci + 1]);
+                add(&ck_tags, tg);
+                ci += 2;
+            }
+            // Fail loud on a config/target that harvests NOTHING: a broken kernel,
+            // a wrong modules path, or a target that never emits BENCHRESULT would
+            // otherwise silently record an empty (near-zero) row and the summary
+            // would compare noise against noise. Restore the clock first.
+            if (empty(warm)) {
+                print(`[bench/ab] ERROR: config '{c.label}' target '{targets[ti]}' produced NO`);
+                print(`[bench/ab]   BENCHRESULT lines during warm-up -- broken kernel/harness or`);
+                print(`[bench/ab]   wrong PHORM_MODULES_PATH. Aborting before the timed rounds.`);
+                // Say what the child actually did. Without this the three ways a
+                // run can fail look identical and the evidence dies with the
+                // process, leaving the next reader to guess.
+                print(`[bench/ab]   child: started={warmDiag.started} exit={warmDiag.exit_code} `
+                      + `drained={warmDiag.drained} stdout={len(warmDiag.out)}B `
+                      + `stderr={len(warmDiag.err)}B`);
+                if (!empty(warmDiag.err)) {
+                    print("[bench/ab]   --- child stderr ---");
+                    print(warmDiag.err);
+                    print("[bench/ab]   --- end child stderr ---");
+                }
+                if (!empty(warmDiag.out)) {
+                    print("[bench/ab]   --- child stdout ---");
+                    print(warmDiag.out);
+                    print("[bench/ab]   --- end child stdout ---");
+                }
+                powercfg_restore(saved);
+                return 1;
+            }
+        }
+    }
+
+    // Compare every arm against the FIRST config, which is the baseline by
+    // convention (`off:` first, then the variants). A mismatch means that arm
+    // miscompiled the kernel, so its timings are not slow-or-fast, they are
+    // meaningless -- and a deleted-work miscompile looks like a huge win.
+    {
+        int ck_bad = 0;
+        int ck_unpaired = 0;
+        // Count comparisons PERFORMED, not tags seen. Reporting the tag count
+        // would print "N kernels compared" for a single-arm run that compared
+        // nothing at all -- a check that cannot fail, which is worse than no
+        // check because it is believed. (native.phorm's own comment flags the
+        // same trap for its unpaired case.)
+        int ck_cmp = 0;
+        for ck_tags : tag {
+            string bkey = tag + string("#") + baseline_label;
+            // A tag the baseline never reported cannot be compared. Name it
+            // rather than counting it as checked: silence here is how a
+            // "parity OK (N kernels)" line gets printed for kernels nobody
+            // actually compared.
+            if (!contains(&ck, bkey)) {
+                print(`[bench/ab] {tag}: no '{baseline_label}' checksum -- not compared`);
+                ++ck_unpaired;
+                continue;
+            }
+            string bv = *get(&ck, bkey);
+            for configs : c2 {
+                if (c2.label == baseline_label) { continue; }
+                string key = tag + string("#") + c2.label;
+                if (!contains(&ck, key)) { continue; }
+                string nv = *get(&ck, key);
+                ++ck_cmp;
+                if (nv != bv) {
+                    print(`[bench/ab] CHECKSUM MISMATCH {tag}: {baseline_label}={bv} {c2.label}={nv}`);
+                    ++ck_bad;
+                }
+            }
+        }
+        if (ck_bad == 0 && ck_cmp == 0) {
+            // Nothing was verified. Say so instead of printing a green line: a
+            // single-arm run, or arms whose kernels never emit CHECKSUM, both
+            // land here and neither is evidence of anything.
+            print(`[bench/ab] checksum parity NOT CHECKED (0 comparisons; {len(ck_tags)} tag(s), {ck_unpaired} unpaired)`);
+        } else if (ck_bad == 0) {
+            print(`[bench/ab] checksum parity OK ({ck_cmp} comparison(s), {ck_unpaired} unpaired)`);
+        } else {
+            // ABORT. native.phorm only warns, because there a mismatch can mean
+            // the C++ and Phorm ports genuinely differ. Here both arms are the
+            // SAME source through the SAME compiler with one flag moved, so a
+            // difference can only be a miscompile, and there is no reading of
+            // the timing table that is worth producing.
+            print(`[bench/ab] {ck_bad} CHECKSUM MISMATCH(ES) -- a flag under test miscompiles. ABORTING.`);
+            powercfg_restore(saved);
+            return 1;
+        }
+    }
+
+    for 1..rounds + 1 : r {
+        print(`[bench/ab] round {r}/{rounds}`);
+        for configs : c {
+            // Every salt in every round, so a layout and a round's machine state
+            // are not confounded.
+            for 0..(SALTS > 0 ? SALTS : 1) : s {
+                const int salt = SALTS > 0 ? s : -1;
+                const string col = SALTS > 0 ? salted_label(c.label, salt) : c.label;
+                for 0..int(len(targets)) : ti {
+                    if (clear) { clear_pmods_in(clear_dirs); }
+                    RunOutcome roundDiag;
+                    string[] pairs = run_one_round(c, targets[ti], mask_hex,
+                                                   prefixes[ti], salt, &roundDiag);
+                    // A measured round that harvests nothing would record a near-zero
+                    // row and quietly poison the trimmed mean. Warn with the same
+                    // detail the warm-up abort prints.
+                    if (empty(pairs)) {
+                        print(`[bench/ab] WARNING: round {r} config '{col}' harvested nothing`
+                              + ` (started={roundDiag.started} exit={roundDiag.exit_code}`
+                              + ` bytes={len(roundDiag.out)})`);
+                    }
+                    record_round(&data, &all_tags, col, pairs);
+                }
+            }
+        }
+    }
+
+    powercfg_restore(saved);
+    print(`[bench/ab] clock restored`);
+    // Each arm against the FIRST arm on its own core: two cores differ as hardware,
+    // so a verdict across them is not about the code. An arm alone on its core is
+    // compared with arm 0 and marked.
+    int[] base;
+    bool[] otherCore;
+    const string mask0 = _arm_mask(&configs[0], mask_hex);
+    for 0..int(len(configs)) : ci {
+        const string m = _arm_mask(&configs[ci], mask_hex);
+        int b = 0;
+        for 0..ci : cj {
+            if (_arm_mask(&configs[cj], mask_hex) == m) { b = cj; break; }
+        }
+        push(base, b);
+        push(otherCore, b == 0 && m != mask0);
+    }
+    render_table_vs(&data, &all_tags, cfg_labels, base, otherCore, SALTS);
+
+    // Recorded AFTER the table is printed, and never in a way that can change
+    // the exit status: the numbers are the product, the database is a
+    // by-product. `clock_pinned` is true because this driver pins the clock for
+    // the whole measured section (powercfg_pin above) -- an unpinned run is not
+    // comparable to a pinned one and the column has to say which it was.
+    if (!empty(db_path)) {
+        RunMeta meta = git_meta();
+        meta.tool = "ab";
+        // Same machine identity native.phorm records -- a hash of the CPU/OS
+        // description, with the description written alongside. Not
+        // getenv("COMPUTERNAME"): that would make the two drivers' rows
+        // unjoinable on the one column whose purpose is saying which box
+        // produced the numbers.
+        meta.machine = record_machine();
+        meta.rounds = rounds;
+        meta.opt_level = 2;
+        meta.jit = true;
+        // MEASURED, not assumed: powercfg_pin reports whether the cap actually
+        // held (it needs admin). Recording an unpinned run as pinned would put a
+        // drifting number into the history looking comparable.
+        meta.clock_pinned = !turbo_uncapped();
+        meta.notes = _cfg_summary_note(configs);
+
+        // The per-column overrides ARE the experiment, so they go in as data.
+        string[] ov_cols;
+        string[] ov_keys;
+        string[] ov_vals;
+        for configs : c {
+            for 0..(SALTS > 0 ? SALTS : 1) : s {
+                const string col = SALTS > 0 ? salted_label(c.label, s) : c.label;
+                for 0..int(len(c.env_keys)) : i {
+                    push(ov_cols, col);
+                    push(ov_keys, c.env_keys[i]);
+                    push(ov_vals, c.env_vals[i]);
+                }
+                if (SALTS > 0) {
+                    push(ov_cols, col); push(ov_keys, "PHORM_FUNC_BASE_SALT"); push(ov_vals, to_string(s));
+                    push(ov_cols, col); push(ov_keys, "PHORM_FUNC_BASE_ALIGN"); push(ov_vals, "32");
+                }
+            }
+        }
+        record_table(db_path, &meta, PHORM_EXE, &data, ov_cols, ov_keys, ov_vals);
+    }
+    return 0;
+}
+
+// The A/B's own subject, in one line: which configs were compared and with what
+// overrides. The per-run flag capture records the flags the DRIVER process saw,
+// which are not the per-config overrides this tool sets on each CHILD -- so
+// without this the database would show two columns and no record of what made
+// them differ.
+function _cfg_summary_note(Config[] configs) -> string {
+    string s;
+    for configs : c {
+        if (!empty(s)) { s += "; "; }
+        s += c.label;
+        if (!empty(c.affinity)) { s += "@" + c.affinity; }
+        for 0..int(len(c.env_keys)) : i {
+            s += (i == 0) ? string(":") : string(",");
+            s += c.env_keys[i] + "=" + c.env_vals[i];
+        }
+    }
+    return s;
+}
+
+// ---- codegen A/B (--mode bytes|instructions) -----------------------------
+// Deterministic codegen comparison across configs, complementing the timing
+// A/B. A timing A/B can't tell a real regression from alignment noise: a
+// fingerprinted pmod (any ModuleOutput env switch) relocates the JIT code, so
+// IDENTICAL codegen still shows per-config runtime deltas. These modes diff the
+// generated code directly -- `bytes` (`dump-code=bytes`, placement-dependent
+// fields masked), `asm` (`dump-code=asm`, padding dropped) or `instructions`
+// (`dump-code=ir` count) -- of the WHOLE program the target runs, imports
+// included, from the run's own compile. So "did this switch change the code at
+// all" is answered authoritatively from one dump per config (no clock pin /
+// rounds needed).
+
+function _starts_with(string s, string p) -> bool {
+    if (len(s) < len(p)) { return false; }
+    for 0..int(len(p)) : i { if (data(s)[i] != data(p)[i]) { return false; } }
+    return true;
+}
+
+
+// Dump lines with every `[Tag] ...` diagnostic removed.
+//
+// NOT just "[dump]": CFG_DEBUG writes to STDOUT, so --mode memclass -- the one
+// mode that turns it on, to scrape the per-function [LoadOpFuse] counts -- would
+// otherwise feed hundreds of lines of pass chatter into the instruction count.
+//
+// A LEADING BRACKET IS NOT THE TAG TEST. That holds for the ASM dump (an emitted
+// instruction is indented and starts with a mnemonic, a label ends in ':', a
+// comment starts with ';') but NOT for the IR dump, which writes every
+// instruction as `    [N] OPCODE ...` -- see phorm_runtime.cpp, renderIrDump,
+// `out << "    [" << i << "] "`. That is exactly the shape `_count_instrs`
+// counts, so dropping it would make EVERY config report 0 instructions,
+// identically, with no error. Two configs that agree on zero look just like two
+// configs that agree.
+//
+// What separates them is the character AFTER the bracket: a diagnostic tag is
+// `[Word]`, an IR index is `[0]`. Digit means keep.
+function _dump_lines(string raw) -> string[] {
+    string[] out;
+    // textdiff's split, which drops each line's CRLF '\r' -- every mode's counting
+    // depends on that (see split_lines).
+    for split_lines(raw) : view {
+        string line = view;
+        string t = _trim_lead(line);
+        bool tagged = _starts_with(t, "[")
+                   && !(len(t) > 1 && charAt(t, 1) >= '0' && charAt(t, 1) <= '9');
+        if (!tagged) { push(out, line); }
+    }
+    return out;
+}
+
+// Strip leading spaces (the dump indents instructions by two).
+function _trim_lead(string s) -> string {
+    size_t i = 0;
+    while (i < len(s) && data(s)[i] == ' ') { ++i; }
+    return string(data(s) +@ i, len(s) - i);
+}
+
+// asm signature lines: the asm dump MINUS alignment/erratum padding. The
+// emitter prints padding as `nop xN ; align 32 ...` / `nop xN ; jcc-erratum ...`,
+// whose COUNT depends on the loop's absolute byte offset -- i.e. on upstream
+// code size, not on the loop's own codegen. Dropping every trimmed-"nop x" line
+// makes the diff answer the one question a `bytes` diff cannot: did the REAL
+// instruction stream change, or did only alignment shift? (bytes includes the
+// pad, so an alignment-only shift reads as DIFFERS there; here it reads
+// IDENTICAL, which is the actionable signal.)
+function _asm_sig_lines(string raw) -> string[] {
+    string[] out;
+    for _dump_lines(raw) : ln {
+        if (_starts_with(_trim_lead(ln), "nop x")) { continue; }
+        push(out, ln);
+    }
+    return out;
+}
+
+// A bytes dump's lines with every placement-dependent field masked, function by function
+// (analyze::mask_relocated_bytes), banner included so a moved function still differs.
+function _masked_byte_lines(string raw) -> string[] {
+    string all = "";
+    for split_sections(raw) : sec {
+        all += "; ===== " + string(sec.name) + " =====\n";
+        all += mask_relocated_bytes(sec.body);
+    }
+    return _dump_lines(all);
+}
+
+function _count_instrs(string[] lines) -> int {
+    int n = 0;
+    for lines : ln {
+        size_t i = 0;
+        while (i < len(ln) && data(ln)[i] == ' ') { ++i; }
+        if (i < len(ln) && data(ln)[i] == '[') { ++n; }   // "[N] OPCODE ..." IR lines
+    }
+    return n;
+}
+
+function _lines_equal(string[]* a, string[]* b) -> bool {
+    if (len(a) != len(b)) { return false; }
+    for 0..int(len(a)) : i { if (a[i] != b[i]) { return false; } }
+    return true;
+}
+
+// Both child streams. The codegen diffs read `out`; --mode memclass also needs
+// `err`, where CFG_DEBUG prints the per-function [LoadOpFuse] counts.
+struct Capture {
+    string out;
+    string err;
+    bool failed;
+};
+
+// Run `target` through phorm.exe's own compile under a config's env and capture the
+// code dump of kind `kind` (ir / asm / bytes) instead of running it.
+function _run_capture(Config cfg, string kind, string target) -> Capture {
+    Capture cap;
+    string[] argv = code_dump_argv(_arm_exe(&cfg), _arm_target(&cfg, target), kind, true, -1, true);
+    RunOpts opts = RunOpts();
+    // THE CHILD MUST COMPILE SERIALLY, or this comparison is worthless. With the
+    // compile pool on, two dumps of the SAME configuration disagree in two
+    // run-dependent ways, neither of which is a codegen difference:
+    //   * function EMISSION ORDER in the dump (pool completion order);
+    //   * `funcId=NNNN` in the call comments (ids are handed out as functions
+    //     finish, so the numbering follows that same order).
+    // Instruction selection and register allocation are NOT what varies: one
+    // configuration dumped twice at PHORM_PARALLEL_THREADS=1 is identical. Without
+    // this pin the codegen modes report DIFFERS for configurations that generate
+    // identical code, which is the opposite of what they exist for. Compile speed
+    // does not matter here; determinism does.
+    string[] keys = ["PHORM_MODULES_PATH", "PHORM_PARALLEL_THREADS"];
+    string[] vals = [_arm_mods(&cfg), "1"];
+    for 0..int(len(cfg.env_keys)) : i {
+        push(keys, cfg.env_keys[i]);
+        push(vals, cfg.env_vals[i]);
+    }
+    opts.env_keys = keys;
+    opts.env_vals = vals;
+    ProcResult<ProcessResult> r = run(&argv, opts);
+    if (r.tag == Result<string, ProcessResult>::error) {
+        print(`[bench/ab] {cfg.label}: cannot run phorm on {target}: {r.error}`);
+        cap.failed = true;
+        return cap;
+    }
+    cap.out = bytes_to_string(&r.ok.stdout);
+    cap.err = bytes_to_string(&r.ok.stderr);
+    if (r.ok.exit_code != 0) {
+        print(`[bench/ab] {cfg.label}: dump-code={kind} failed on {target} (exit {r.ok.exit_code}):`);
+        print(cap.out);
+        print(cap.err);
+        cap.failed = true;
+    }
+    return cap;
+}
+
+function run_codegen_ab(Config[] configs, string[] targets, string mode) -> int {
+    if (empty(configs)) { print("[bench/ab] no config positional arg ; e.g. `off:` `on:KEY=VAL`"); return 1; }
+    if (empty(targets)) { print("[bench/ab] codegen mode needs --target <kernel source>"); return 1; }
+    string kind = (mode == "instructions") ? "ir" : mode;
+    print(`[bench/ab] codegen A/B  mode={mode}  targets={int(len(targets))}  configs={int(len(configs))}`);
+    int changed = 0;
+    int failed = 0;
+    for targets : t {
+        string base = _stem(t);
+        if (mode == "instructions") {
+            string row = base;
+            int first = 0;
+            bool ok = true;
+            for 0..int(len(configs)) : ci {
+                Capture cap = _run_capture(configs[ci], kind, t);
+                if (cap.failed) { ok = false; break; }
+                string[] lines = _dump_lines(cap.out);
+                int n = _count_instrs(lines);
+                if (ci == 0) { first = n; }
+                row = row + "  " + configs[ci].label + "=" + to_string(n);
+                if (ci > 0 && n != first) { ++changed; }
+            }
+            if (ok) { print(row); } else { print(`{base}  FAILED`); ++failed; }
+        } else {
+            // bytes: final machine bytes (alignment INCLUDED -- an align shift
+            // reads as DIFFERS), placement-dependent fields masked. asm:
+            // instruction stream with padding stripped (an align-only shift reads
+            // as IDENTICAL, isolating real codegen).
+            bool is_asm = (mode == "asm");
+            Capture cap0 = _run_capture(configs[0], kind, t);
+            bool ok = !cap0.failed;
+            bool same = true;
+            if (ok) {
+                string[] ref = is_asm ? _asm_sig_lines(cap0.out) : _masked_byte_lines(cap0.out);
+                for 1..int(len(configs)) : ci {
+                    Capture cap = _run_capture(configs[ci], kind, t);
+                    if (cap.failed) { ok = false; break; }
+                    string[] cur = is_asm ? _asm_sig_lines(cap.out) : _masked_byte_lines(cap.out);
+                    if (!_lines_equal(&ref, &cur)) { same = false; }
+                }
+            }
+            if (!ok) {
+                print(`{base}  FAILED`);
+                ++failed;
+            } else {
+                print(`{base}  {same ? "IDENTICAL" : "DIFFERS"}`);
+                if (!same) { ++changed; }
+            }
+        }
+    }
+    print(`[bench/ab] codegen A/B: {changed} difference(s) across configs, {failed} target(s) FAILED`);
+    if (failed > 0) { return 1; }
+    return changed > 0 ? 2 : 0;
+}
+
+// ---- memory-class probe (--mode memclass) --------------------------------
+// Find passes that are blind to the rs2-base ARITH_RM (fused load-op) family.
+//
+// THE BUG CLASS. A pass asks "is this a memory access?" or "where is its
+// address?" with a predicate or operand slot that assumes base-position Rs1 (a
+// load) or Rd (a store), and so ignores ARITH_RM, whose base is rs2 and index
+// rs3. What makes it systematic rather than incidental is that foldLoadIntoAlu
+// CONVERTS the first form into the second, mid-pipeline: every pass downstream
+// is exposed, and the failure is silent -- the pass sees fewer accesses and
+// quietly does less (ScalarEvolution::getAccessAddr and
+// dependenceSafeToVectorize missing it cost aos_dot 22% and left a hole in the
+// vectorizer's dependence test).
+//
+// THE DETECTOR. Fusion is semantics-preserving and removes EXACTLY the loads it
+// reports, so per function:
+//
+//     excess = instrs(fused) - (instrs(nofuse) - fused_count)
+//
+// `excess` is the work a downstream pass failed to do purely because the
+// operand moved from rs1-base to rs2-base. Zero is healthy. This needs no text
+// parsing of pass output and no per-pass curation, which is the point: it finds
+// passes nobody thought to check. It is arithmetic on a rewrite that is
+// supposed to be free.
+//
+// Unlike the other codegen modes this one supplies BOTH configs itself -- the
+// comparison is against fusion-off, not against a user's A/B pair -- so it
+// takes no config positional.
+//
+// CAVEAT, so the output is read correctly: fusion also shifts register pressure
+// and code layout, so a small non-zero excess can be an allocator artefact
+// rather than a blind pass. This is a ranked SUSPECT LIST, largest first, not a
+// bug list. A large excess concentrated in one function is the strong signal;
+// confirm by diffing a pass' decision counts across the flag before believing
+// it. (prefix_sum's standing +3 was checked that way and is pure layout: LSR
+// sees the same 24 IV-derived uses either way.)
+struct MemRow {
+    int excess;
+    string kernel;
+    string fn;
+    int off_n;
+    int on_n;
+    int fused;
+};
+
+// Per-function instruction counts from an asm dump. Labels, comments and
+// `nop xN` alignment padding are not work the passes control, so they do not
+// count.
+function _asm_fn_counts(string raw) -> umap<string, int> {
+    umap<string, int> counts;
+    // The banner split is analyze::split_sections -- the ONE reader of the
+    // compiler's `; ===== <name> =====` format. Keys stay the FULL name the
+    // banner carries rather than the bare one, because these counts are only
+    // ever compared against another dump's, so the key only has to be
+    // consistent between the two.
+    for split_sections(raw) : sec {
+        int n = 0;
+        for _dump_lines(sec.body) : ln {
+            string s = _trim_lead(ln);
+            if (empty(s)) { continue; }
+            if (data(s)[len(s) - 1] == ':') { continue; }
+            if (data(s)[0] == ';') { continue; }
+            if (_starts_with(s, "nop x")) { continue; }
+            ++n;
+        }
+        set(counts, string(sec.name), n);
+    }
+    return counts;
+}
+
+// Per-function fused-load counts, scraped from the CFG_DEBUG stream:
+//   [LoadOpFuse] <fn>: fused <N> load(s) into ALU ops
+function _fused_counts(string raw) -> umap<string, int> {
+    umap<string, int> fused;
+    for split_lines(raw) : raw_ln {   // _dump_lines would drop the [LoadOpFuse] lines
+        string ln = _trim_lead(raw_ln);
+        if (!_starts_with(ln, "[LoadOpFuse] ")) { continue; }
+        size_t colon = find(ln, ": fused ");
+        if (colon == NPOS) { continue; }
+        string fn = string(data(ln) +@ 13, colon - 13);
+        size_t ns = colon + 8;
+        size_t ne = ns;
+        while (ne < len(ln) && data(ln)[ne] != ' ') { ++ne; }
+        int add = 0;
+        if (!parse_int(string(data(ln) +@ ns, ne - ns), &add)) { continue; }
+        int prev = 0;
+        try_get(fused, fn, &prev);
+        set(fused, fn, prev + add);
+    }
+    return fused;
+}
+
+function _memclass_config(string label, bool skip_fusion) -> Config {
+    Config c;
+    c.label = label;
+    push(c.env_keys, string("PHORM_CFG_DEBUG"));  push(c.env_vals, string("1"));
+    // ONE compile thread, and this is REQUIRED, not tidiness. The fused counts
+    // are scraped from CFG_DEBUG, which writes to stderr DURING compilation, so
+    // a parallel compile interleaves lines from several functions and splices
+    // them mid-line -- corrupting exactly the `[LoadOpFuse] <fn>: fused <N>`
+    // pattern this depends on. The tell is that the captured stderr is
+    // BYTE-IDENTICAL run to run while the parse result is not: same bytes,
+    // different arrangement. Two sweeps of an unchanged binary then disagree on
+    // which functions fused, which reads as flaky codegen and is not. Nothing else is affected: the .pmod artifacts are
+    // byte-identical whatever the thread count, and so is the dump on stdout --
+    // it is written after compilation, from one thread.
+    push(c.env_keys, string("PHORM_PARALLEL_THREADS")); push(c.env_vals, string("1"));
+    if (skip_fusion) {
+        push(c.env_keys, string("PHORM_SKIP_LOAD_OP_FUSE"));
+        push(c.env_vals, string("1"));
+    }
+    return c;
+}
+
+
+function run_memclass_probe(string[] targets) -> int {
+    Config on_cfg = _memclass_config("fused", false);
+    Config off_cfg = _memclass_config("nofuse", true);
+
+    print(`[bench/ab] memclass probe  targets={int(len(targets))}`);
+    MemRow[] rows;
+    int failed = 0;
+    for targets : t {
+        string kern = _stem(t);
+        Capture on_cap = _run_capture(on_cfg, "asm", t);
+        Capture off_cap = _run_capture(off_cfg, "asm", t);
+        if (on_cap.failed || off_cap.failed) { ++failed; continue; }
+        umap<string, int> on_counts = _asm_fn_counts(on_cap.out);
+        umap<string, int> off_counts = _asm_fn_counts(off_cap.out);
+        umap<string, int> on_fused = _fused_counts(on_cap.err);
+
+        string[] fns = keys(on_counts);
+        for fns : fn {
+            int nf = 0;
+            if (!try_get(on_fused, fn, &nf) || nf == 0) { continue; }  // fusion never fired
+            int off_n = 0;
+            if (!try_get(off_counts, fn, &off_n)) { continue; }        // absent from one side
+            int on_n = 0;
+            try_get(on_counts, fn, &on_n);
+            MemRow row;
+            row.excess = on_n - (off_n - nf);
+            row.kernel = kern;
+            row.fn = fn;
+            row.off_n = off_n;
+            row.on_n = on_n;
+            row.fused = nf;
+            push(rows, row);
+        }
+    }
+
+    sort(rows, lambda(const MemRow a, const MemRow b) -> bool { return a.excess > b.excess; });
+
+    print(" excess  nofuse  fused    N  kernel / function");
+    print("------------------------------------------------------------------------------");
+    int bad = 0;
+    for rows : r {
+        string flag = (r.excess > 0) ? "  <-- SUSPECT" : "";
+        if (r.excess > 0) { ++bad; }
+        print(`{pad_left(to_string(r.excess), 7)}  {pad_left(to_string(r.off_n), 6)} {pad_left(to_string(r.on_n), 6)} {pad_left(to_string(r.fused), 4)}  {r.kernel}: {r.fn}{flag}`);
+    }
+    print("");
+    print(`{int(len(rows))} function(s) where fusion fired; {bad} with a positive excess.`);
+    if (bad > 0) {
+        print("Re-run the top one with PHORM_CFG_DEBUG=1 and diff a pass' decision");
+        print("counts across PHORM_SKIP_LOAD_OP_FUSE to name the pass.");
+    }
+    if (failed > 0) {
+        print(`{failed} target(s) FAILED to dump (above); their functions are not in this list.`);
+        return 1;
+    }
+    return 0;
+}
+
+function build_specs() -> ArgSpec[] {
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("rounds", 0,
+        "measured rounds per config and layout (timings mode)"), "2"));
+    push(specs, with_default(int_opt("salts", 0,
+        "run every config under K code layouts (func-base-salt 0..K-1) and judge each delta PAIRED by layout against its 95% interval; 0 = one fixed layout"), "4"));
+    push(specs, with_default(str_opt("affinity", 0,
+        "CPU affinity mask, hex"), "4"));
+    push(specs, repeatable(str_opt("target", 0,
+        "harness/.phorm (timings) or kernel source (bytes/instructions); repeatable, csv ok")));
+    push(specs, str_opt("clear-pmods", 0,
+        "per-run pmod-cache clear dirs (csv). RARELY WANTED -- a registered Flag is already in the pmod fingerprint, so configs get separate pmods; clearing just forces a per-round recompile whose code-placement churn inflates the timing CoV and can hide a real win. Use only for a switch outside the fingerprint (raw getenv). See the header comment."));
+    push(specs, str_opt("kernels", 0,
+        "comma-separated kernel names to run (timings mode); default all. Passed to harness.phorm as argv[1] so it runs (and reports) only those -- isolates a kernel from cross-kernel interference in the shared harness process."));
+    push(specs, with_choices(with_default(str_opt("mode", 0,
+        "timings (default) | bytes | asm | instructions | memclass -- bytes/asm/instructions are deterministic codegen A/Bs (asm strips alignment padding to isolate REAL codegen from an alignment shift); memclass supplies its own fusion-on/off pair and ranks functions by the work a pass failed to do once a load became rs2-base"),
+        "timings"), ["timings", "bytes", "asm", "instructions", "memclass"]));
+    push(specs, str_opt("db", 0,
+        "append this run to a SQLite results database (e.g. bench/results.db). Stores the PER-ROUND minima -- not just the trimmed mean, which is what hides an outlier round -- plus the commit, the tracked-dirty flag, and every flag whose effective value differs from its default at that commit. Off when unset; a write failure is reported and never fails the run."));
+    return specs;
+}
+
+function main(int argc, char** argv) -> int {
+    // Adapt every path to THIS worktree (derived from argv[0]) before first use.
+    ROOT = _derive_root(argv[0]);
+    PHORM_EXE = phorm_exe_of(ROOT);
+
+    ArgSpec[] specs = build_specs();
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict_with_positional(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/ab: {parsed.error}`);
+        print(format_usage("bench/ab.phorm", specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+
+    int rounds = get_int_or(r, "rounds", 2);
+    SALTS = get_int_or(r, "salts", 4);
+    string mask_hex = get_str_or(r, "affinity", "4");
+    string mode = get_str_or(r, "mode", "timings");
+    BENCH_KERNELS = get_str_or(r, "kernels", "");
+
+    // --target is repeatable and each value may itself be a csv list.
+    string[] targets;
+    string_view[] tvals = get_all(r, "target");
+    for 0..int(len(tvals)) : ti {
+        string[] paths = split_csv(tvals[ti]);
+        for paths : p { push(targets, _abs_target(p)); }
+    }
+
+    string[] clear_dirs;
+    string cp = get_str_or(r, "clear-pmods", "");
+    if (!empty(cp)) {
+        string[] csv = split_csv(cp);
+        for csv : d {
+            if (len(d) >= 2 && data(d)[1] == ':') { push(clear_dirs, d); }
+            else { push(clear_dirs, ROOT + "/" + d); }
+        }
+    }
+
+    // Positionals are the A/B configs: LABEL[:K=V,...].
+    Config[] configs;
+    for 0..int(len(r.positional)) : pi { push(configs, _parse_config_spec(r.positional[pi])); }
+    _separate_module_caches(&configs);
+
+    if (mode == "memclass") {
+        // Defaults to the whole kernel corpus: the probe's value is the sweep,
+        // and a single --target answers a question you already knew to ask.
+        if (empty(targets)) {
+            FsResult<Array<DirEntry>> ents = list_dir(ROOT + "/bench/kernels");
+            if (ents.tag == FsResult<Array<DirEntry>>::error) {
+                print(`[bench/ab] memclass: cannot list bench/kernels: {ents.error}`);
+                return 1;
+            }
+            for ents.ok : e { if (ends_with(e.name, ".phorm")) { push(targets, e.path); } }
+            sort(targets);                     // stable, reproducible sweep order
+        }
+        return run_memclass_probe(targets);
+    }
+    if (mode == "bytes" || mode == "asm" || mode == "instructions") {
+        return run_codegen_ab(configs, targets, mode);
+    }
+    if (empty(targets)) { push(targets, _abs_target("bench/harness.phorm")); }
+    string db_path = get_str_or(r, "db", "");
+    return run_pipeline(configs, targets, mask_hex, rounds, clear_dirs, db_path);
+}

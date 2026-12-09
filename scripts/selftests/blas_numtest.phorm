@@ -1,0 +1,837 @@
+// blas_numtest.phorm -- the numerics core's Level 1 routines against references that need
+// no outside library. The OpenBLAS comparison is bench/blas/blas_bench.phorm --check.
+//
+// Three kinds of reference:
+//   * small-integer inputs, whose every product and partial sum is exact in a float, so a
+//     result must equal the true value bit for bit -- every stride form, and the n <= 0 /
+//     inc <= 0 rules;
+//   * random inputs against a compensated (Kahan) double reference, within the standard bound
+//     for a recursively summed reduction, |error| <= (gamma_n + u) * sum |term_i| with
+//     gamma_n = n u / (1 - n u), u the accumulator's unit roundoff (a `ds` routine's products
+//     are exact in double, so only its summation contributes);
+//   * placement: the same values at every offset within a 64-byte line give the same bits.
+import std;
+import rng;
+import blas;
+import blas_testkit;
+import testkit;
+
+// A reduction's compensated value and the sum of its terms' magnitudes (for the bound).
+struct Ref {
+    double value;
+    double mag;
+}
+
+function kahan_add(Ref* r, double* c, double term) -> void {
+    r.mag += absd(term);
+    double t = r.value + (term - *c);
+    *c = (t - r.value) - (term - *c);
+    r.value = t;
+}
+
+// What each reduction sums, term i, read as double from either precision.
+const int DOT = 0;
+const int ASUM = 1;
+const int SUM = 2;
+const int SUMSQ = 3;
+
+function term_d(int kind, double* x, double* y, i64 ix, i64 iy) -> double {
+    if (kind == DOT) { return x[ix] * y[iy]; }
+    if (kind == ASUM) { return absd(x[ix]); }
+    if (kind == SUM) { return x[ix]; }
+    return x[ix] * x[ix];
+}
+
+function ref_d(int kind, i64 n, double* x, i64 incx, double* y, i64 incy) -> Ref {
+    Ref r;
+    double c = 0.0;
+    for 0..n : i { kahan_add(&r, &c, term_d(kind, x, y, at(i, n, incx), at(i, n, incy))); }
+    return r;
+}
+
+// The float data's terms in double: a float product is exact there.
+function ref_f(int kind, i64 n, float* x, i64 incx, float* y, i64 incy) -> Ref {
+    Ref r;
+    double c = 0.0;
+    for 0..n : i {
+        const double a = x[at(i, n, incx)];
+        const double b = y[at(i, n, incy)];
+        double t = a * a;
+        if (kind == DOT) { t = a * b; }
+        if (kind == ASUM) { t = absd(a); }
+        if (kind == SUM) { t = a; }
+        kahan_add(&r, &c, t);
+    }
+    return r;
+}
+
+function within(string what, double got, double want, double bound) -> int {
+    return ok(`{what}: |{got} - {want}| <= {bound}`, absd(got - want) <= bound);
+}
+
+// ---- exact cases ---------------------------------------------------------------
+
+function exact_cases() -> int {
+    int fails = 0;
+    double<16> x;
+    double<16> y;
+    float<16> xf;
+    float<16> yf;
+    for 0..16 : i {
+        x[i] = i + 1;
+        y[i] = 2.0;
+        xf[i] = float(i + 1);
+        yf[i] = 2.0;
+    }
+    const double* px = &x[0];
+    const float* pf = &xf[0];
+    // dot: every stride form.
+    fails += ok("ddot n = 0 is 0", ddot(0, px, 1, &y[0], 1) == 0.0);
+    fails += ok("ddot n < 0 is 0", ddot(-3, px, 1, &y[0], 1) == 0.0);
+    fails += ok("ddot unit, 16", ddot(16, px, 1, &y[0], 1) == 272.0);
+    fails += ok("ddot incx = 2", ddot(8, px, 2, &y[0], 1) == 128.0);
+    fails += ok("ddot incx = -1", ddot(6, px, -1, px, 1) == 56.0);
+    fails += ok("ddot incx = incy = -1", ddot(6, px, -1, px, -1) == 91.0);
+    fails += ok("ddot incx = -2", ddot(4, px, -2, px, 1) == 30.0);
+    fails += ok("ddot incx = 0", ddot(5, px, 0, px, 1) == 15.0);
+    fails += ok("sdot unit, 16", sdot(16, pf, 1, &yf[0], 1) == float(272.0));
+    fails += ok("sdot incx = -1", sdot(6, pf, -1, pf, 1) == float(56.0));
+    fails += ok("dsdot unit, 16", dsdot(16, pf, 1, &yf[0], 1) == 272.0);
+    fails += ok("dsdot incx = 0", dsdot(5, pf, 0, pf, 1) == 15.0);
+    // asum / sum over signed values: 1, -2, 3, -4, ...
+    double<16> a;
+    float<16> af;
+    for 0..16 : i {
+        a[i] = i % 2 == 0 ? i + 1 : 0.0 - (i + 1);
+        af[i] = float(a[i]);
+    }
+    fails += ok("dasum 16", dasum(16, &a[0], 1) == 136.0);
+    fails += ok("dasum incx = 3", dasum(6, &a[0], 3) == 1.0 + 4.0 + 7.0 + 10.0 + 13.0 + 16.0);
+    fails += ok("dasum incx <= 0 is 0", dasum(5, &a[0], 0) == 0.0 && dasum(5, &a[0], -1) == 0.0);
+    fails += ok("sasum 16", sasum(16, &af[0], 1) == float(136.0));
+    fails += ok("dsasum 16", dsasum(16, &af[0], 1) == 136.0);
+    fails += ok("dsum 16", dsum(16, &a[0], 1) == -8.0);
+    fails += ok("ssum 16", ssum(16, &af[0], 1) == float(-8.0));
+    fails += ok("dssum incx = 2", dssum(8, &af[0], 2) == 64.0);
+    // nrm2 of (3, 4) and of 3-4-12-84 families: exact squares and roots.
+    double<4> q;
+    q[0] = 3.0; q[1] = 4.0; q[2] = 12.0; q[3] = 84.0;
+    float<4> qf;
+    for 0..4 : i { qf[i] = float(q[i]); }
+    fails += ok("dnrm2 (3, 4) is 5", dnrm2(2, &q[0], 1) == 5.0);
+    fails += ok("dnrm2 (3, 4, 12, 84) is 85", dnrm2(4, &q[0], 1) == 85.0);
+    fails += ok("dnrm2 incx = -1", dnrm2(4, &q[0], -1) == 85.0);
+    fails += ok("dnrm2 n = 0 is 0", dnrm2(0, &q[0], 1) == 0.0);
+    fails += ok("snrm2 is 85", snrm2(4, &qf[0], 1) == float(85.0));
+    fails += ok("dsnrm2 is 85", dsnrm2(4, &qf[0], 1) == 85.0);
+    // iamax: first of the largest |x|, 0-based.
+    fails += ok("idamax of 1, -2, ..., -16 is 15", idamax(16, &a[0], 1) == 15);
+    fails += ok("idamax incx = 2 (1, 3, ..., 15) is 7", idamax(8, &a[0], 2) == 7);
+    fails += ok("idamax n = 0 is 0", idamax(0, &a[0], 1) == 0);
+    fails += ok("isamax is 15", isamax(16, &af[0], 1) == 15);
+    // axpy, scal, copy, vmul.
+    double<16> w;
+    for 0..16 : i { w[i] = 1.0; }
+    daxpy(16, 3.0, px, 1, &w[0], 1);
+    fails += ok("daxpy w = 1 + 3 x", w[0] == 4.0 && w[15] == 49.0);
+    daxpy(4, 1.0, px, -1, &w[0], 2);   // w[0], w[2], w[4], w[6] += x[3], x[2], x[1], x[0]
+    fails += ok("daxpy incx = -1, incy = 2", w[0] == 8.0 && w[2] == 13.0 && w[4] == 18.0 && w[6] == 23.0);
+    daxpy(16, 0.0, px, 1, &w[0], 1);
+    fails += ok("daxpy alpha = 0 leaves y", w[1] == 7.0);
+    dscal(16, 0.5, &w[0], 1);
+    fails += ok("dscal", w[1] == 3.5 && w[15] == 24.5);
+    dscal(8, 2.0, &w[0], 2);
+    fails += ok("dscal incx = 2", w[0] == 8.0 && w[1] == 3.5 && w[2] == 13.0);
+    dcopy(4, px, -1, &w[0], 1);
+    fails += ok("dcopy incx = -1", w[0] == 4.0 && w[3] == 1.0);
+    dvmul(16, px, 1, px, 1, &w[0], 1);
+    fails += ok("dvmul", w[0] == 1.0 && w[15] == 256.0);
+    float<16> wf;
+    scopy(16, pf, 1, &wf[0], 1);
+    saxpy(16, 2.0, pf, 1, &wf[0], 1);
+    sscal(16, 0.5, &wf[0], 1);
+    svmul(16, &wf[0], 1, pf, 1, &wf[0], 1);
+    fails += ok("scopy, saxpy, sscal, svmul", wf[0] == float(1.5) && wf[15] == float(384.0));
+    return fails;
+}
+
+// ---- random cases ----------------------------------------------------------------
+
+
+function reduction_cases() -> int {
+    int fails = 0;
+    Rng r = 20261017;
+    i64[] lengths = [1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1000, 100003];
+    i64[] incs = [1, 3, -1, -2];
+    for lengths : each_n {
+        i64 n = each_n;   // a value: the binder's interpolation would print its address
+        for incs : each_inc {
+            const i64 inc = each_inc;
+            const i64 m = vector_extent(n, inc) + 1;
+            double* x = alloc(m * 8);
+            double* y = alloc(m * 8);
+            float* xf = alloc(m * 4);
+            float* yf = alloc(m * 4);
+            fill_random(&r, x, m);
+            fill_random(&r, y, m);
+            for 0..m : i {
+                xf[i] = float(x[i]);
+                yf[i] = float(y[i]);
+            }
+            const string tag = `n = {n}, inc = {inc}`;
+            Ref d = ref_d(DOT, n, x, inc, y, inc);
+            fails += within(`ddot {tag}`, ddot(n, x, inc, y, inc), d.value, (gamma(n, U_D) + U_D) * d.mag);
+            Ref fd = ref_f(DOT, n, xf, inc, yf, inc);
+            fails += within(`sdot {tag}`, sdot(n, xf, inc, yf, inc), fd.value, (gamma(n, U_F) + U_F) * fd.mag);
+            fails += within(`dsdot {tag}`, dsdot(n, xf, inc, yf, inc), fd.value, gamma(n, U_D) * fd.mag);
+            Ref q = ref_d(SUMSQ, n, x, inc, x, inc);
+            const double norm = sqrt(q.value);
+            fails += within(`dnrm2 {tag}`, dnrm2(n, x, inc), norm, (gamma(n, U_D) + 2.0 * U_D) * norm);
+            Ref qf = ref_f(SUMSQ, n, xf, inc, xf, inc);
+            const double normf = sqrt(qf.value);
+            fails += within(`dsnrm2 {tag}`, dsnrm2(n, xf, inc), normf, (gamma(n, U_D) + 2.0 * U_D) * normf);
+            fails += within(`snrm2 {tag}`, snrm2(n, xf, inc), normf, (gamma(n, U_D) + 2.0 * U_F) * normf);
+            if (inc > 0) {   // asum and sum take inc <= 0 as nothing to do
+                Ref a = ref_d(ASUM, n, x, inc, x, inc);
+                fails += within(`dasum {tag}`, dasum(n, x, inc), a.value, gamma(n, U_D) * a.mag);
+                Ref af = ref_f(ASUM, n, xf, inc, xf, inc);
+                fails += within(`sasum {tag}`, sasum(n, xf, inc), af.value, (gamma(n, U_F) + U_F) * af.mag);
+                fails += within(`dsasum {tag}`, dsasum(n, xf, inc), af.value, gamma(n, U_D) * af.mag);
+                Ref s = ref_d(SUM, n, x, inc, x, inc);
+                fails += within(`dsum {tag}`, dsum(n, x, inc), s.value, gamma(n, U_D) * s.mag);
+                Ref sf = ref_f(SUM, n, xf, inc, xf, inc);
+                fails += within(`ssum {tag}`, ssum(n, xf, inc), sf.value, (gamma(n, U_F) + U_F) * sf.mag);
+                fails += within(`dssum {tag}`, dssum(n, xf, inc), sf.value, gamma(n, U_D) * sf.mag);
+            }
+            free(x); free(y); free(xf); free(yf);
+        }
+    }
+    return fails;
+}
+
+// axpy / scal / copy / vmul against the element-wise expression: one rounding each (axpy's
+// may be fused, so it is held to one rounding of either form).
+function vector_cases() -> int {
+    int fails = 0;
+    Rng r = 99;
+    i64[] lengths = [1, 5, 16, 17, 33, 1000, 4099];
+    for lengths : each_n {
+        i64 n = each_n;
+        double* x = alloc(n * 8);
+        double* y = alloc(n * 8);
+        double* z = alloc(n * 8);
+        fill_random(&r, x, n);
+        fill_random(&r, y, n);
+        const double alpha = 0.7;
+        dcopy(n, y, 1, z, 1);
+        daxpy(n, alpha, x, 1, z, 1);
+        bool good = true;
+        for 0..n : i {
+            const double want = y[i] + alpha * x[i];
+            if (absd(z[i] - want) > 2.0 * U_D * (absd(y[i]) + absd(alpha * x[i]))) { good = false; }
+        }
+        fails += ok(`daxpy n = {n}`, good);
+        dcopy(n, x, 1, z, 1);
+        dscal(n, alpha, z, 1);
+        good = true;
+        for 0..n : i { if (z[i] != x[i] * alpha) { good = false; } }
+        fails += ok(`dscal n = {n}`, good);
+        dvmul(n, x, 1, y, 1, z, 1);
+        good = true;
+        for 0..n : i { if (z[i] != x[i] * y[i]) { good = false; } }
+        fails += ok(`dvmul n = {n}`, good);
+        free(x); free(y); free(z);
+    }
+    return fails;
+}
+
+// iamax across chunk boundaries, with ties: the first index of the largest |x| wins.
+function naive_iamax(i64 n, double* x) -> i64 {
+    i64 at = 0;
+    for 1..n : i { if (absd(x[i]) > absd(x[at])) { at = i; } }
+    return at;
+}
+
+function iamax_cases() -> int {
+    int fails = 0;
+    Rng r = 5;
+    i64[] lengths = [1, 15, 16, 17, 1023, 1024, 1025, 2048, 3000, 10007];
+    for lengths : each_n {
+        i64 n = each_n;
+        double* x = alloc(n * 8);
+        float* xf = alloc(n * 4);
+        fill_random(&r, x, n);
+        for 0..n : i { x[i] = x[i] * 0.5; }
+        // A tie for the largest: the earlier index must win, in every placement of the two.
+        const i64 first = n / 3;
+        const i64 second = n - 1;
+        x[first] = -0.9;
+        x[second] = 0.9;
+        for 0..n : i { xf[i] = float(x[i]); }
+        fails += ok(`idamax n = {n}, tie at {first} and {second}`, idamax(n, x, 1) == naive_iamax(n, x));
+        fails += ok(`isamax n = {n}`, isamax(n, xf, 1) == naive_iamax(n, x));
+        x[second] = 0.95;
+        fails += ok(`idamax n = {n}, largest last`, idamax(n, x, 1) == naive_iamax(n, x));
+        free(x); free(xf);
+    }
+    return fails;
+}
+
+// max, the value: every stride form against a naive scan, and the special values.
+function naive_max(i64 n, double* x, i64 inc) -> double {
+    double best = x[at(0, n, inc)];
+    for 1..n : i {
+        const double v = x[at(i, n, inc)];
+        if (v > best || best != best) { best = v; }
+    }
+    return best;
+}
+
+function max_cases() -> int {
+    int fails = 0;
+    double<40> x;
+    float<40> xf;
+    for 0..40 : i {
+        x[i] = double(i % 7) - 20.0 + double(i) * 0.25;
+        xf[i] = float(x[i]);
+    }
+    fails += ok("dmax n = 0 is 0", dmax(0, &x[0], 1) == 0.0);
+    fails += ok("dmax incx = 0 is x[0]", dmax(5, &x[0], 0) == x[0]);
+    fails += ok("smax incx = 0 is x[0]", smax(5, &xf[0], 0) == xf[0]);
+    fails += ok("dmax of negatives", dmax(3, &x[0], 1) == x[2]);
+    const double nan = 0.0 / 0.0;
+    const double ninf = -1.0 / 0.0;
+    double<40> v;
+    for 0..40 : i { v[i] = nan; }
+    const double allnan = dmax(40, &v[0], 1);
+    fails += ok("dmax of NaNs is NaN", allnan != allnan);
+    v[17] = ninf;
+    fails += ok("dmax of NaNs and -inf is -inf", dmax(40, &v[0], 1) == ninf);
+    v[35] = -3.0;
+    fails += ok("dmax: a NaN never wins (lanes)", dmax(40, &v[0], 1) == -3.0);
+    fails += ok("dmax: a NaN never wins (stride 5)", dmax(8, &v[0], 5) == -3.0);
+    fails += ok("dmax: a NaN never wins (stride -5)", dmax(8, &v[0], -5) == -3.0);
+    for 0..40 : i { v[i] = ninf; }
+    fails += ok("dmax of -infs is -inf", dmax(40, &v[0], 1) == ninf);
+
+    Rng r = 11;
+    i64[] lengths = [1, 2, 15, 16, 17, 31, 32, 33, 1000, 10007];
+    i64[] incs = [1, 3, -1, -2];
+    for lengths : each_n {
+        for incs : each_inc {
+            const i64 n = each_n;
+            const i64 inc = each_inc;
+            const i64 span = vector_extent(n, inc);
+            double* y = alloc(span * 8);
+            float* yf = alloc(span * 4);
+            fill_random(&r, y, span);
+            for 0..span : i { yf[i] = float(y[i]); y[i] = yf[i]; }
+            fails += ok(`dmax n = {n} inc = {inc}`, dmax(n, y, inc) == naive_max(n, y, inc));
+            fails += ok(`smax n = {n} inc = {inc}`, double(smax(n, yf, inc)) == naive_max(n, y, inc));
+            free(y); free(yf);
+        }
+    }
+    return fails;
+}
+
+// ---- gemv ------------------------------------------------------------------------
+
+// Every shape against a naive reference in double (op(A) read element by element, through
+// the layout), each element of y within the bound of its sum's terms: both layouts, both
+// transposes, unit / strided / negative increments, a padded lda, alpha and beta of 0, 1 and
+// otherwise, and zero dimensions; f64 and f32 (the float data read exactly in double). A NaN
+// in y where beta == 0 must not survive.
+function gemv_cases() -> int {
+    int fails = 0;
+    Rng r = 42;
+    double[] alphas = [1.0, 0.5, 0.0];
+    double[] betas = [0.0, 1.0, -2.0];
+    i64 cases = 0;
+    MatShape[] shapes = matrix_shapes([0, 1, 2, 3, 5, 8, 17, 33], 3);
+    // a strided y longer than the chunks gemv's row axpys walk it in (two and a remainder)
+    for [Layout::RowMajor, Layout::ColMajor] : each_layout {
+        push(shapes, mat_shape(300, 5, each_layout, 3));
+        push(shapes, mat_shape(5, 300, each_layout, 3));
+    }
+    for shapes : s {
+        const i64 m = s.m;
+        const i64 n = s.n;
+        const Layout layout = s.layout;
+        const i64 lda = s.lda;
+        TestMat mat = TestMat(&r, *s);
+        const double* a = mat.a;
+        const float* af = mat.af;
+        VecCase[] vcases = vector_cases(*s, [Transpose::NoTrans, Transpose::Trans], [1, 2, -1]);
+        for vcases : v {
+            const Transpose trans = v.trans;
+            const bool t = v.t;
+            const i64 ylen = v.ylen;
+            const i64 xlen = v.xlen;
+            const i64 inc = v.inc;
+            const i64 span = v.span;
+            TestVecs vecs = TestVecs(&r, span);
+            const double* x = vecs.x;
+            const float* xf = vecs.xf;
+            const double* y0 = vecs.y;   // y's input; y / yf are the runs' copies of it
+            float* yf = vecs.yf;
+            double* y = alloc(span * 8);
+            for alphas : each_alpha {
+                for betas : each_beta {
+                    const double alpha = each_alpha;
+                    const double beta = each_beta;
+                    for 0..span : i {
+                        y[i] = y0[i];
+                        yf[i] = float(y0[i]);
+                    }
+                    // A NaN where beta == 0 sets y without reading it -- not where a
+                    // quick return (m == 0, n == 0) leaves y alone.
+                    if (beta == 0.0 && ylen > 0 && m > 0 && n > 0) {
+                        y[at(0, ylen, inc)] = 0.0 / 0.0;
+                        yf[at(0, ylen, inc)] = float(0.0 / 0.0);
+                    }
+                    const BlasResult rd = dgemv(layout, trans, m, n, alpha, a, lda, x, inc, beta, y, inc);
+                    const BlasResult rf = sgemv(layout, trans, m, n, float(alpha), af, lda, xf, inc,
+                                                float(beta), yf, inc);
+                    if (rd.tag != BlasResult::ok || rf.tag != BlasResult::ok) {
+                        fails += ok(`gemv m={m} n={n}: a valid call reported an error`, false);
+                        continue;
+                    }
+                    cases += 1;
+                    const bool touched = m > 0 && n > 0 && !(alpha == 0.0 && beta == 1.0);
+                    for 0..ylen : k {
+                        double sum = 0.0;
+                        double mag = 0.0;
+                        for 0..xlen : c {
+                            const double e = t ? a_at(a, layout, lda, c, k) : a_at(a, layout, lda, k, c);
+                            const double term = e * x[at(c, xlen, inc)];
+                            sum += term;
+                            mag += absd(term);
+                        }
+                        const double yin = y0[at(k, ylen, inc)];
+                        const double base = !touched ? yin : (beta == 0.0 ? 0.0 : beta * yin);
+                        const double want = base + (touched ? alpha * sum : 0.0);
+                        const double scale = absd(alpha) * mag + absd(base);
+                        const double gd = d_got(y, at(k, ylen, inc));
+                        const double gf = yf[at(k, ylen, inc)];
+                        const bool bad = !(absd(gd - want) <= 2.0 * (gamma(xlen + 2, U_D) + U_D) * scale) ||
+                                         !(absd(gf - want) <= 2.0 * (gamma(xlen + 2, U_F) + U_F) * scale);
+                        if (bad) {
+                            fails += ok(`gemv {layout == Layout::RowMajor ? "row" : "col"} {t ? "T" : "N"} m={m} n={n} inc={inc} alpha={alpha} beta={beta} y[{k}]: d {gd} f {gf} want {want}`, false);
+                        }
+                    }
+                }
+            }
+            free(y);
+        }
+    }
+    fails += ok(`gemv: {cases} cases checked`, cases > 0);
+    // The invalid arguments, each reported by the position reference BLAS names.
+    double<4> a4;
+    double<4> v4;
+    const BlasResult e3 = dgemv(Layout::RowMajor, Transpose::NoTrans, -1, 2, 1.0, &a4[0], 2, &v4[0], 1, 0.0, &v4[0], 1);
+    const BlasResult e7 = dgemv(Layout::RowMajor, Transpose::NoTrans, 2, 2, 1.0, &a4[0], 1, &v4[0], 1, 0.0, &v4[0], 1);
+    const BlasResult e9 = dgemv(Layout::ColMajor, Transpose::Trans, 2, 2, 1.0, &a4[0], 2, &v4[0], 0, 0.0, &v4[0], 1);
+    const BlasResult e12 = dgemv(Layout::RowMajor, Transpose::Trans, 2, 2, 1.0, &a4[0], 2, &v4[0], 1, 0.0, &v4[0], 0);
+    fails += ok("gemv m < 0 is argument 3", position_of(e3) == 3);
+    fails += ok("gemv lda < n is argument 7", position_of(e7) == 7);
+    fails += ok("gemv incx == 0 is argument 9", position_of(e9) == 9);
+    fails += ok("gemv incy == 0 is argument 12", position_of(e12) == 12);
+    return fails;
+}
+
+// nrm2 where squares overflow or underflow: the scaled pass, and the special values.
+function nrm2_extremes() -> int {
+    int fails = 0;
+    double<8> v;
+    for 0..8 : i { v[i] = 1.0e300; }
+    const double big = sqrt(8.0) * 1.0e300;
+    fails += within("dnrm2 of eight 1e300", dnrm2(8, &v[0], 1), big, 4.0 * U_D * big);
+    for 0..8 : i { v[i] = 1.0e-300; }
+    const double tiny = sqrt(8.0) * 1.0e-300;
+    fails += within("dnrm2 of eight 1e-300", dnrm2(8, &v[0], 1), tiny, 4.0 * U_D * tiny);
+    v[0] = 1.0; v[1] = 1.0e-300;
+    fails += within("dnrm2 mixing 1 and tiny", dnrm2(8, &v[0], 1), 1.0, 4.0 * U_D);
+    for 0..8 : i { v[i] = 0.0; }
+    fails += ok("dnrm2 of zeros is 0", dnrm2(8, &v[0], 1) == 0.0);
+    v[3] = 1.0 / 0.0;
+    fails += ok("dnrm2 with an infinity is infinite", dnrm2(8, &v[0], 1) == 1.0 / 0.0);
+    v[3] = 0.0 / 0.0;
+    const double nan = dnrm2(8, &v[0], 1);
+    fails += ok("dnrm2 with a NaN is NaN", nan != nan);
+    return fails;
+}
+
+// The result depends on the shape alone. The same values copied to every offset within
+// a 64-byte line give the same bits.
+function placement_cases() -> int {
+    int fails = 0;
+    Rng r = 7;
+    i64 n = 1027;
+    double* src = alloc(n * 16);
+    fill_random(&r, src, n * 2);
+    double* buf = alloc((n * 2 + 16) * 8);
+    float* fbuf = alloc((n * 2 + 32) * 4);
+    double<16> first;
+    bool same = true;
+    for 0..i64(8) : off {
+        double* x = buf +@ off;
+        double* y = buf +@ (off + n + 8);
+        float* xf = fbuf +@ off;
+        float* yf = fbuf +@ (off + n + 8);
+        for 0..n : i {
+            x[i] = src[i];
+            y[i] = src[n + i];
+            xf[i] = float(src[i]);
+            yf[i] = float(src[n + i]);
+        }
+        double<16> got;
+        got[0] = ddot(n, x, 1, y, 1);
+        got[1] = sdot(n, xf, 1, yf, 1);
+        got[2] = dsdot(n, xf, 1, yf, 1);
+        got[3] = dasum(n, x, 1);
+        got[4] = sasum(n, xf, 1);
+        got[5] = dsasum(n, xf, 1);
+        got[6] = dsum(n, x, 1);
+        got[7] = ssum(n, xf, 1);
+        got[8] = dssum(n, xf, 1);
+        got[9] = dnrm2(n, x, 1);
+        got[10] = dsnrm2(n, xf, 1);
+        got[11] = snrm2(n, xf, 1);
+        got[12] = idamax(n, x, 1);
+        got[13] = isamax(n, xf, 1);
+        got[14] = dmax(n, x, 1);
+        got[15] = smax(n, xf, 1);
+        for 0..i64(16) : k {
+            if (off == 0) { first[k] = got[k]; }
+            if (bit_cast<u64>(got[k]) != bit_cast<u64>(first[k])) { same = false; }
+        }
+    }
+    fails += ok("every reduction is bit-identical at every offset within a cache line", same);
+    free(buf);
+    free(fbuf);
+    free(src);
+    return fails;
+}
+
+// ger: A += alpha x y^T over every shape, both layouts, strides incl. negative, alpha 0 (a
+// quick return); each element within the bound of its one product and add, the lda padding
+// and the element past A untouched. Then the argument positions.
+function ger_cases() -> int {
+    int fails = 0;
+    Rng r = 7;
+    double[] alphas = [1.0, -0.75, 0.0];
+    i64 cases = 0;
+    MatShape[] shapes = matrix_shapes([0, 1, 2, 3, 5, 8, 17, 33], 3);
+    for shapes : s {
+        const i64 m = s.m;
+        const i64 n = s.n;
+        const i64 lda = s.lda;
+        TestMat mat = TestMat(&r, *s);   // A's input; a / af are the runs' copies of it
+        const i64 asz = mat.size;
+        const double* a0 = mat.a;
+        float* af = mat.af;
+        double* a = alloc(asz * 8);
+        VecCase[] vcases = vector_cases(*s, [Transpose::NoTrans], [1, 2, -1]);
+        for vcases : v {
+            const i64 inc = v.inc;
+            TestVecs vecs = TestVecs(&r, v.span);
+            for alphas : each_alpha {
+                const double alpha = each_alpha;
+                for 0..asz : i {
+                    a[i] = a0[i];
+                    af[i] = float(a0[i]);
+                }
+                const BlasResult rd = dger(s.layout, m, n, alpha, vecs.x, inc, vecs.y, inc, a, lda);
+                const BlasResult rf = sger(s.layout, m, n, float(alpha), vecs.xf, inc, vecs.yf, inc, af, lda);
+                if (rd.tag != BlasResult::ok || rf.tag != BlasResult::ok) {
+                    fails += ok(`ger m={m} n={n}: a valid call reported an error`, false);
+                    continue;
+                }
+                cases += 1;
+                for 0..asz : idx {
+                    const double prod = ger_term(*s, idx, alpha, vecs.x, vecs.y, inc);
+                    const double want = a0[idx] + prod;
+                    const double scale = absd(a0[idx]) + absd(prod);
+                    const double gd = d_got(a, idx);
+                    const double gf = af[idx];
+                    if (!(absd(gd - want) <= 2.0 * gamma(3, U_D) * scale) ||
+                        !(absd(gf - want) <= 2.0 * gamma(3, U_F) * scale)) {
+                        fails += ok(`ger {s.row ? "row" : "col"} m={m} n={n} inc={inc} alpha={alpha} a[{idx}]: d {gd} f {gf} want {want}`, false);
+                    }
+                }
+            }
+        }
+        free(a);
+    }
+    fails += ok(`ger: {cases} cases checked`, cases > 0);
+    double<4> v4;
+    double<16> m16;
+    fails += ok("ger m < 0 is argument 2", position_of(dger(Layout::RowMajor, -1, 2, 1.0, &v4[0], 1, &v4[0], 1, &m16[0], 2)) == 2);
+    fails += ok("ger n < 0 is argument 3", position_of(dger(Layout::RowMajor, 2, -1, 1.0, &v4[0], 1, &v4[0], 1, &m16[0], 2)) == 3);
+    fails += ok("ger incx == 0 is argument 6", position_of(dger(Layout::RowMajor, 2, 2, 1.0, &v4[0], 0, &v4[0], 1, &m16[0], 2)) == 6);
+    fails += ok("ger incy == 0 is argument 8", position_of(dger(Layout::RowMajor, 2, 2, 1.0, &v4[0], 1, &v4[0], 0, &m16[0], 2)) == 8);
+    fails += ok("ger lda < n (row-major) is argument 10", position_of(dger(Layout::RowMajor, 2, 3, 1.0, &v4[0], 1, &v4[0], 1, &m16[0], 2)) == 10);
+    fails += ok("ger lda < m (col-major) is argument 10", position_of(dger(Layout::ColMajor, 3, 2, 1.0, &v4[0], 1, &v4[0], 1, &m16[0], 2)) == 10);
+    return fails;
+}
+
+// A triangular A's element (i, j) as ?trmm / ?trmv read it: zero outside the triangle, one on
+// the diagonal when it is unit.
+function tri_at(const double* a, Layout layout, i64 lda, bool upper, bool unit, i64 i, i64 j) -> double {
+    if (i == j) { return unit ? 1.0 : a_at(a, layout, lda, i, j); }
+    return (upper ? i < j : i > j) ? a_at(a, layout, lda, i, j) : 0.0;
+}
+
+// op(A)'s (i, j) for a triangular A.
+function tri_op(const double* a, Layout layout, i64 lda, bool upper, bool unit, bool trans, i64 i, i64 j) -> double {
+    return trans ? tri_at(a, layout, lda, upper, unit, j, i) : tri_at(a, layout, lda, upper, unit, i, j);
+}
+
+// trmm: B = alpha op(A) B or alpha B op(A) over every side, triangle, transpose, diagonal and
+// layout, alpha 1 / -0.75 / 0, padded leading dimensions, against the dense product of the masked
+// triangle (double, float-exact inputs), each element within the summation bound of its
+// products' magnitudes, both precisions. trmv on the same A: x = op(A) x, x at strides 1, 2, -1.
+function trmm_cases() -> int {
+    int fails = 0;
+    Rng r = 11;
+    i64 cases = 0;
+    // 70: past a full register block of the right side's rows at both precisions (32 doubles,
+    // 64 floats), with a remainder -- against a smaller other side, which keeps the dense
+    // reference cheap for the interpreter
+    i64[] dims = [0, 1, 3, 8, 17, 70];
+    double[] alphas = [1.0, -0.75, 0.0];
+    i64[] incs = [1, 2, -1];
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::RowMajor : Layout::ColMajor;
+        const bool row = layout == Layout::RowMajor;
+        for dims : pm {
+            for dims : pn {
+                const i64 m = pm;
+                const i64 n = pn;
+                if (m == 70 && n == 70) { continue; }   // one side past a block reaches it
+                for 0..16 : combo {
+                    const bool left = (combo & 1) != 0;
+                    const bool upper = (combo & 2) != 0;
+                    const bool trans = (combo & 4) != 0;
+                    const bool unit = (combo & 8) != 0;
+                    const Side side = left ? Side::Left : Side::Right;
+                    const Uplo uplo = upper ? Uplo::Upper : Uplo::Lower;
+                    const Transpose tr = trans ? Transpose::Trans : Transpose::NoTrans;
+                    const UnitDiag diag = unit ? UnitDiag::Unit : UnitDiag::NonUnit;
+                    const i64 na = left ? m : n;
+                    const i64 lda = na + 2;
+                    const i64 ldb = (row ? n : m) + 1;
+                    const i64 asz = lda * maxv(na, i64(1));
+                    const i64 bsz = ldb * maxv(row ? m : n, i64(1));
+                    double* a = alloc(asz * 8);
+                    double* b0 = alloc(bsz * 8);
+                    double* b = alloc(bsz * 8);
+                    float* af = alloc(asz * 4);
+                    float* bf = alloc(bsz * 4);
+                    fill_random(&r, a, asz);
+                    fill_random(&r, b0, bsz);
+                    float_pair(a, af, asz);
+                    float_pair(b0, bf, bsz);
+                    for 0..asz : i { a[i] = af[i]; }
+                    for 0..bsz : i { b0[i] = bf[i]; }
+                    for alphas : each {
+                        const double alpha = each;
+                        for 0..bsz : i {
+                            b[i] = b0[i];
+                            bf[i] = float(b0[i]);
+                        }
+                        const BlasResult rd = dtrmm(layout, side, uplo, tr, diag, m, n, alpha, a, lda, b, ldb);
+                        const BlasResult rf = strmm(layout, side, uplo, tr, diag, m, n, float(alpha), af, lda, bf, ldb);
+                        if (rd.tag != BlasResult::ok || rf.tag != BlasResult::ok) {
+                            fails += ok(`trmm m={m} n={n} combo={combo}: a valid call reported an error`, false);
+                            continue;
+                        }
+                        cases += 1;
+                        for 0..m : i {
+                            for 0..n : j {
+                                double want = 0.0;
+                                double scale = 0.0;
+                                for 0..na : k {
+                                    const double t = left ? tri_op(a, layout, lda, upper, unit, trans, i, k) * a_at(b0, layout, ldb, k, j)
+                                                          : a_at(b0, layout, ldb, i, k) * tri_op(a, layout, lda, upper, unit, trans, k, j);
+                                    want += t;
+                                    scale += absd(t);
+                                }
+                                want = alpha * want;
+                                scale = absd(alpha) * scale;
+                                const i64 idx = row ? i * ldb + j : j * ldb + i;
+                                const double gd = d_got(b, idx);
+                                const double gf = bf[idx];
+                                if (!(absd(gd - want) <= 2.0 * gamma(na + 2, U_D) * scale) ||
+                                    !(absd(gf - want) <= 2.0 * gamma(na + 2, U_F) * scale)) {
+                                    fails += ok(`trmm {li} m={m} n={n} combo={combo} alpha={alpha} ({i},{j}): d {gd} f {gf} want {want}`, false);
+                                }
+                            }
+                        }
+                    }
+                    if (na > 0) {
+                        const i64 inc = incs[combo % 3];
+                        const i64 span = na * 2 + 1;
+                        double* x0 = alloc(span * 8);
+                        double* x = alloc(span * 8);
+                        fill_random(&r, x0, span);
+                        for 0..span : i { x[i] = x0[i]; }
+                        const BlasResult rv = dtrmv(layout, uplo, tr, diag, na, a, lda, x, inc);
+                        fails += ok(`trmv n={na} combo={combo}: a valid call reported an error`, rv.tag == BlasResult::ok);
+                        const i64 base = inc < 0 ? (1 - na) * inc : 0;
+                        for 0..na : i {
+                            double want = 0.0;
+                            double scale = 0.0;
+                            for 0..na : k {
+                                const double t = tri_op(a, layout, lda, upper, unit, trans, i, k) * x0[base + k * inc];
+                                want += t;
+                                scale += absd(t);
+                            }
+                            const double got = d_got(x, base + i * inc);
+                            if (!(absd(got - want) <= 2.0 * gamma(na + 2, U_D) * scale)) {
+                                fails += ok(`trmv {li} n={na} combo={combo} inc={inc} x[{i}]: {got} want {want}`, false);
+                            }
+                        }
+                        free(x0);
+                        free(x);
+                    }
+                    free(a);
+                    free(b0);
+                    free(b);
+                    free(af);
+                    free(bf);
+                }
+            }
+        }
+    }
+    fails += ok(`trmm: {cases} cases checked`, cases > 0);
+    double<16> m16;
+    fails += ok("trmm m < 0 is argument 6", position_of(dtrmm(Layout::ColMajor, Side::Left, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, -1, 2, 1.0, &m16[0], 2, &m16[0], 2)) == 6);
+    fails += ok("trmm lda < m (left) is argument 10", position_of(dtrmm(Layout::ColMajor, Side::Left, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, 3, 2, 1.0, &m16[0], 2, &m16[0], 3)) == 10);
+    fails += ok("trmm ldb < m (col-major) is argument 12", position_of(dtrmm(Layout::ColMajor, Side::Right, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, 3, 2, 1.0, &m16[0], 2, &m16[0], 2)) == 12);
+    fails += ok("trmv incx == 0 is argument 9", position_of(dtrmv(Layout::ColMajor, Uplo::Upper, Transpose::NoTrans, UnitDiag::NonUnit, 2, &m16[0], 2, &m16[0], 0)) == 9);
+    return fails;
+}
+
+// ?rot, ?swap and every ?rotm form against a naive in-order reference, small integers so the
+// results are exact: unit and strided walks, negative increments, n = 0, 1 and 17 (past a
+// vector width, with a tail). The reference walks as reference BLAS does: a negative increment
+// starts (1 - n) * inc past the pointer.
+function walk_start(i64 n, i64 inc) -> i64 { return inc < 0 ? (1 - n) * inc : 0; }
+
+function rot_ref(i64 n, double* x, i64 incx, double* y, i64 incy, double h11, double h21, double h12,
+                 double h22) -> void {
+    i64 ix = walk_start(n, incx);
+    i64 iy = walk_start(n, incy);
+    for 0..n : i {
+        const double a = x[ix];
+        const double b = y[iy];
+        x[ix] = h11 * a + h12 * b;
+        y[iy] = h21 * a + h22 * b;
+        ix += incx;
+        iy += incy;
+    }
+}
+
+// which: 0 rot, 1 swap, 2 rotm flag -1, 3 rotm flag 0, 4 rotm flag 1, 5 rotm flag -2.
+function rotation_case(string tag, i64 n, i64 incx, i64 incy, int which) -> int {
+    double<64> x;
+    double<64> y;
+    double<64> rx;
+    double<64> ry;
+    float<64> xf;
+    float<64> yf;
+    for 0..64 : i {
+        x[i] = double(i % 7) - 3.0;
+        y[i] = double(i % 5) + 1.0;
+        rx[i] = x[i];
+        ry[i] = y[i];
+        xf[i] = float(x[i]);
+        yf[i] = float(y[i]);
+    }
+    double h11 = 1.0;
+    double h21 = 0.0;
+    double h12 = 0.0;
+    double h22 = 1.0;
+    if (which == 0) {
+        drot(n, &x[0], incx, &y[0], incy, 2.0, 3.0);
+        srot(n, &xf[0], incx, &yf[0], incy, 2.0, 3.0);
+        h11 = 2.0;
+        h12 = 3.0;
+        h21 = -3.0;
+        h22 = 2.0;
+    } else if (which == 1) {
+        dswap(n, &x[0], incx, &y[0], incy);
+        sswap(n, &xf[0], incx, &yf[0], incy);
+        h11 = 0.0;
+        h12 = 1.0;
+        h21 = 1.0;
+        h22 = 0.0;
+    } else {
+        double[] flags = [-1.0, 0.0, 1.0, -2.0];
+        double<5> p;
+        float<5> pf;
+        p[0] = flags[which - 2];
+        p[1] = 2.0;
+        p[2] = -1.0;
+        p[3] = 3.0;
+        p[4] = -2.0;
+        for 0..5 : k { pf[k] = float(p[k]); }
+        drotm(n, &x[0], incx, &y[0], incy, &p[0]);
+        srotm(n, &xf[0], incx, &yf[0], incy, &pf[0]);
+        if (which == 2) {
+            h11 = 2.0;
+            h21 = -1.0;
+            h12 = 3.0;
+            h22 = -2.0;
+        } else if (which == 3) {
+            h21 = -1.0;
+            h12 = 3.0;
+        } else if (which == 4) {
+            h11 = 2.0;
+            h21 = -1.0;
+            h12 = 1.0;
+            h22 = -2.0;
+        }
+    }
+    rot_ref(n, &rx[0], incx, &ry[0], incy, h11, h21, h12, h22);
+    bool same = true;
+    for 0..64 : i {
+        if (x[i] != rx[i] || y[i] != ry[i]) { same = false; }
+        if (double(xf[i]) != rx[i] || double(yf[i]) != ry[i]) { same = false; }
+    }
+    return ok(tag, same);
+}
+
+function rotation_cases() -> int {
+    int fails = 0;
+    string[] names = ["rot", "swap", "rotm flag -1", "rotm flag 0", "rotm flag 1", "rotm flag -2"];
+    i64[] lens = [0, 1, 17];
+    for 0..6 : w {
+        for 0..3 : li {
+            const i64 n = lens[li];
+            fails += rotation_case(`{names[w]} n={n} unit`, n, 1, 1, int(w));
+            fails += rotation_case(`{names[w]} n={n} incx=2 incy=3`, n, 2, 3, int(w));
+            fails += rotation_case(`{names[w]} n={n} incx=-1 incy=2`, n, -1, 2, int(w));
+            fails += rotation_case(`{names[w]} n={n} incx=-2 incy=-1`, n, -2, -1, int(w));
+        }
+    }
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += exact_cases();
+    fails += rotation_cases();
+    fails += reduction_cases();
+    fails += vector_cases();
+    fails += iamax_cases();
+    fails += max_cases();
+    fails += gemv_cases();
+    fails += ger_cases();
+    fails += trmm_cases();
+    fails += nrm2_extremes();
+    fails += placement_cases();
+    if (fails == 0) { print("[OK] blas"); }
+    return fails;
+}

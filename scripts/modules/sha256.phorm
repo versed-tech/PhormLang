@@ -1,0 +1,198 @@
+// sha256.phorm — SHA-256 (FIPS 180-4) implementation in pure Phorm.
+//
+// A direct structural port of sha1.phorm. Same Merkle–Damgård frame
+// (64-byte blocks, big-endian word loads, 0x80 + zero pad + 64-bit
+// big-endian bit-length tail), but with the SHA-256 differences:
+//   - 8-word state instead of 5
+//   - 64 rounds instead of 80, each with its own K constant
+//   - rotate-RIGHT (SHA-1 used rotate-left)
+//   - σ0/σ1 message-schedule mixing and Σ0/Σ1 + Ch/Maj round functions
+//
+// All math is u32 with modular wrap (the spec is defined over u32).
+// Phorm `u32 >>` is a logical shift, so it doubles as the spec's `>>>`.
+
+import string;
+
+export struct Sha256Digest {
+    u8<32> bytes;
+}
+
+// 32-bit rotate-right. n is constant at every call site, so the JIT can
+// fold both shifts into a single rotate.
+function _rotr32(u32 x, int n) -> u32 {
+    return (x >> n) | (x << (32 - n));
+}
+
+// Process one 64-byte block, mutating the running hash state in `h`.
+// `k` points at the 64-entry round-constant table (built once by the
+// caller, mirroring how sha1.phorm threads its state pointer down).
+function _sha256_block(u32* h, u32* k, const u8* block) -> void {
+    u32<64> w;
+
+    // Load 16 big-endian u32 words from the block. Pointer-walking form,
+    // same as sha1.phorm: two moving pointers, no per-iter index scale.
+    u32* wp = &w[0];
+    const u8* bp = block;
+    for 0..16: i {
+        *wp = (u32(*bp)        << 24)
+            | (u32(*(bp +@ 1)) << 16)
+            | (u32(*(bp +@ 2)) <<  8)
+            |  (*(bp +@ 3));
+        wp +=@ 1;   // u32*: element-scaled, advance one word
+        bp +=@ 4;   // u8* : advance four bytes
+    }
+
+    // Message schedule extension (t = 16..63):
+    //   σ0(x) = ror(x,7)  ^ ror(x,18) ^ (x >>> 3)
+    //   σ1(x) = ror(x,17) ^ ror(x,19) ^ (x >>> 10)
+    //   W[t]  = W[t-16] + σ0(W[t-15]) + W[t-7] + σ1(W[t-2])
+    for 16..64: i {
+        u32 s0 = _rotr32(w[i-15], 7) ^ _rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+        u32 s1 = _rotr32(w[i-2], 17) ^ _rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+
+    u32 a = h[0]; u32 b = h[1]; u32 c = h[2]; u32 d = h[3];
+    u32 e = h[4]; u32 f = h[5]; u32 g = h[6]; u32 hh = h[7];
+
+    for 0..64: i {
+        // Σ1(e) = ror(e,6) ^ ror(e,11) ^ ror(e,25)
+        u32 S1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25);
+        // Ch(e,f,g) = (e AND f) XOR (NOT e AND g)
+        u32 ch = (e & f) ^ ((~e) & g);
+        u32 t1 = hh + S1 + ch + k[i] + w[i];
+        // Σ0(a) = ror(a,2) ^ ror(a,13) ^ ror(a,22)
+        u32 S0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22);
+        // Maj(a,b,c) = (a AND b) XOR (a AND c) XOR (b AND c)
+        u32 mj = (a & b) ^ (a & c) ^ (b & c);
+        u32 t2 = S0 + mj;
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+
+    h[0] = h[0] + a;
+    h[1] = h[1] + b;
+    h[2] = h[2] + c;
+    h[3] = h[3] + d;
+    h[4] = h[4] + e;
+    h[5] = h[5] + f;
+    h[6] = h[6] + g;
+    h[7] = h[7] + hh;
+}
+
+// Fill the 64-entry round-constant table (first 32 bits of the
+// fractional parts of the cube roots of the first 64 primes).
+function _sha256_init_k(u32* k) -> void {
+    k[0]=0x428a2f98;  k[1]=0x71374491;  k[2]=0xb5c0fbcf;  k[3]=0xe9b5dba5;
+    k[4]=0x3956c25b;  k[5]=0x59f111f1;  k[6]=0x923f82a4;  k[7]=0xab1c5ed5;
+    k[8]=0xd807aa98;  k[9]=0x12835b01;  k[10]=0x243185be; k[11]=0x550c7dc3;
+    k[12]=0x72be5d74; k[13]=0x80deb1fe; k[14]=0x9bdc06a7; k[15]=0xc19bf174;
+    k[16]=0xe49b69c1; k[17]=0xefbe4786; k[18]=0x0fc19dc6; k[19]=0x240ca1cc;
+    k[20]=0x2de92c6f; k[21]=0x4a7484aa; k[22]=0x5cb0a9dc; k[23]=0x76f988da;
+    k[24]=0x983e5152; k[25]=0xa831c66d; k[26]=0xb00327c8; k[27]=0xbf597fc7;
+    k[28]=0xc6e00bf3; k[29]=0xd5a79147; k[30]=0x06ca6351; k[31]=0x14292967;
+    k[32]=0x27b70a85; k[33]=0x2e1b2138; k[34]=0x4d2c6dfc; k[35]=0x53380d13;
+    k[36]=0x650a7354; k[37]=0x766a0abb; k[38]=0x81c2c92e; k[39]=0x92722c85;
+    k[40]=0xa2bfe8a1; k[41]=0xa81a664b; k[42]=0xc24b8b70; k[43]=0xc76c51a3;
+    k[44]=0xd192e819; k[45]=0xd6990624; k[46]=0xf40e3585; k[47]=0x106aa070;
+    k[48]=0x19a4c116; k[49]=0x1e376c08; k[50]=0x2748774c; k[51]=0x34b0bcb5;
+    k[52]=0x391c0cb3; k[53]=0x4ed8aa4a; k[54]=0x5b9cca4f; k[55]=0x682e6ff3;
+    k[56]=0x748f82ee; k[57]=0x78a5636f; k[58]=0x84c87814; k[59]=0x8cc70208;
+    k[60]=0x90befffa; k[61]=0xa4506ceb; k[62]=0xbef9a3f7; k[63]=0xc67178f2;
+}
+
+// Public: compute SHA-256 over `msg_len` bytes starting at `msg`.
+// Bytes are not modified.
+export function sha256_bytes(const u8* msg, size_t msg_len) -> Sha256Digest {
+    u32<64> k;
+    _sha256_init_k(&k[0]);
+
+    u32<8> h;
+    h[0] = 0x6a09e667; h[1] = 0xbb67ae85;
+    h[2] = 0x3c6ef372; h[3] = 0xa54ff53a;
+    h[4] = 0x510e527f; h[5] = 0x9b05688c;
+    h[6] = 0x1f83d9ab; h[7] = 0x5be0cd19;
+
+    // Process all complete 64-byte blocks.
+    size_t full = msg_len & ~63;
+    size_t off = 0;
+    while (off < full) {
+        _sha256_block(&h[0], &k[0], msg +@ off);
+        off += 64;
+    }
+
+    // Padding tail: trailing bytes + 0x80 + zeros + 8-byte big-endian
+    // bit length. One block when the remainder < 56, otherwise two.
+    size_t remaining = msg_len - full;
+    u8<128> tail;
+    for 0..int(remaining): kk {
+        tail[kk] = msg[full + kk];
+    }
+    tail[int(remaining)] = 0x80;
+
+    int total_blocks_bytes;
+    if (remaining < 56) {
+        total_blocks_bytes = 64;
+    } else {
+        total_blocks_bytes = 128;
+    }
+
+    int pad_from = int(remaining) + 1;
+    int pad_to   = total_blocks_bytes - 8;
+    for pad_from..pad_to: kk {
+        tail[kk] = 0;
+    }
+
+    size_t bit_len = msg_len << 3;
+    for 0..8: kk {
+        size_t shift = 56 - 8 * kk;
+        tail[total_blocks_bytes - 8 + kk] = u8(bit_len >> shift);
+    }
+
+    _sha256_block(&h[0], &k[0], &tail[0]);
+    if (total_blocks_bytes == 128) {
+        _sha256_block(&h[0], &k[0], &tail[64]);
+    }
+
+    Sha256Digest out;
+    for 0..8: i {
+        out.bytes[i*4]     = u8(h[i] >> 24);
+        out.bytes[i*4 + 1] = u8(h[i] >> 16);
+        out.bytes[i*4 + 2] = u8(h[i] >> u32( 8));
+        out.bytes[i*4 + 3] = u8(h[i]);
+    }
+    return out;
+}
+
+// Convenience: SHA-256 over a string. The string's bytes are not
+// modified; the returned digest owns its 32-byte buffer.
+export function sha256(const string s) -> Sha256Digest {
+    return sha256_bytes(data(&s), len(s));
+}
+
+// Lower-case hex encoding of a digest (64 chars), each word zero-padded
+// to 8 digits (JS's `('00000000'+x.toString(16)).slice(-8)`).
+export function sha256_hex(Sha256Digest d) -> string {
+    string out = "";
+    reserve(&out, 64);
+    for 0..32: i {
+        u8 b = d.bytes[i];
+        u8 hi = b >> 4;
+        u8 lo = b & u8(0x0F);
+        char ch_hi = hi < 10 ? char(int('0') + int(hi)) : char(int('a') + int(hi) - 10);
+        char ch_lo = lo < 10 ? char(int('0') + int(lo)) : char(int('a') + int(lo) - 10);
+        char<2> tmp;
+        tmp[0] = ch_hi; tmp[1] = 0;
+        append(&out, begin(tmp));
+        tmp[0] = ch_lo; tmp[1] = 0;
+        append(&out, begin(tmp));
+    }
+    return out;
+}

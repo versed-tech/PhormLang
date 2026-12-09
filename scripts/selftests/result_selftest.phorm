@@ -1,0 +1,166 @@
+// Self-test: Result<E,T> — ok/error construction, tag + payload access, and
+// the postfix ! unwrap/propagate operator.
+import result;
+import string;
+import testkit;
+
+function get_ok() -> Result<string, int> { return Result<string, int>::ok(42); }
+function get_err() -> Result<string, int> { return Result<string, int>::error("boom"); }
+
+struct Held {
+    Result<string, int> r;
+}
+function or_zero(const Held* h) -> int { return h.r ?? 0; }
+
+// `!` unwraps ok (yielding the int) or propagates the error to the caller.
+function via_ok() -> Result<string, int> {
+    int v = get_ok()!;
+    return Result<string, int>::ok(v + 1);   // 43
+}
+function via_err() -> Result<string, int> {
+    int v = get_err()!;                       // propagates -> returns error
+    return Result<string, int>::ok(v + 1);
+}
+
+// `!` AS A CONDITION. Postfix `!` builds the same UNARY node as logical NOT, and the
+// condition fast path must not treat `r!` as `!r`, or `while (more()!)` runs zero times
+// and `if (r!)` takes the wrong arm.
+int g_left = 0;
+function more() -> Result<string, bool> {
+    if (g_left < 0) { return Result<string, bool>::error("ran dry"); }
+    if (g_left == 0) { return Result<string, bool>::ok(false); }
+    --g_left;
+    return Result<string, bool>::ok(true);
+}
+function count_in_while() -> Result<string, int> {
+    int n = 0;
+    while (more()!) { ++n; }
+    return Result<string, int>::ok(n);
+}
+function taken_in_if() -> Result<string, int> {
+    if (more()!) { return Result<string, int>::ok(1); }
+    return Result<string, int>::ok(0);
+}
+function picked_in_ternary() -> Result<string, int> {
+    return Result<string, int>::ok(more()! ? 1 : 0);
+}
+
+// THE ERROR KEEPS ITS MESSAGE when the `!` is in the condition of a ternary that is the
+// whole return, its branches Results returned by address. The return slot advertised for
+// the branches reached the condition, the `!`'s error was built in it, and the return then
+// zeroed it as a moved-from source: an error with an empty message.
+function branch_text(int v) -> Result<string, string> { return Result<string, string>::ok(to_string(v)); }
+#noinline function returned_ternary() -> Result<string, string> { return more()! ? branch_text(1) : branch_text(2); }
+enum Pick : u8 { plain, ternary }
+#noinline function returned_ternary_in_case(Pick p) -> Result<string, string> {
+    switch (p) {
+        case Pick::plain:
+            return branch_text(0);
+        case Pick::ternary:
+            return more()! ? branch_text(1) : branch_text(2);
+    }
+}
+// `return x!` where x's ok payload is the function's own Result: the return slot is the
+// expansion's result, and its error path is a second value for the same slot.
+function layered(bool fails) -> Result<string, Result<string, string>> {
+    if (fails) { return Result<string, Result<string, string>>::error("outer failed"); }
+    return Result<string, Result<string, string>>::ok(Result<string, string>::ok(string("inner")));
+}
+#noinline function peeled(bool fails) -> Result<string, string> { return layered(fails)!; }
+
+function main() -> int {
+    int fails = 0;
+
+    Result<string, int> a = get_ok();
+    fails += ok("ok tag", a.tag == Result<string, int>::ok);
+    fails += eq_i("ok payload", a.ok, 42);
+
+    Result<string, int> b = get_err();
+    fails += ok("error tag", b.tag == Result<string, int>::error);
+    fails += eq_s("error payload", b.error, "boom");
+
+    Result<string, int> c = via_ok();
+    fails += ok("! unwrap chain", c.tag == Result<string, int>::ok && c.ok == 43);
+
+    Result<string, int> d = via_err();
+    fails += ok("! propagate", d.tag == Result<string, int>::error && d.error == "boom");
+
+    g_left = 3;
+    fails += eq_i("! in a while condition yields the value", count_in_while().ok, 3);
+    g_left = 1;
+    fails += eq_i("! in an if condition yields the value", taken_in_if().ok, 1);
+    g_left = 1;
+    fails += eq_i("! in a ternary condition yields the value", picked_in_ternary().ok, 1);
+    // AND STILL PROPAGATES from a condition: the error leaves the enclosing function.
+    g_left = -1;
+    Result<string, int> dry = count_in_while();
+    fails += ok("! in a condition propagates the error",
+                dry.tag == Result<string, int>::error && dry.error == "ran dry");
+    g_left = -1;
+    Result<string, string> rt = returned_ternary();
+    fails += ok("! in a returned ternary's condition keeps the error's message",
+                rt.tag == Result<string, string>::error && rt.error == "ran dry");
+    g_left = -1;
+    Result<string, string> rc = returned_ternary_in_case(Pick::ternary);
+    fails += ok("... and in a switch case", rc.tag == Result<string, string>::error && rc.error == "ran dry");
+    g_left = 1;
+    Result<string, string> rk = returned_ternary();
+    fails += ok("... and picks the branch when ok", rk.tag == Result<string, string>::ok && rk.ok == "1");
+    Result<string, string> pe = peeled(true);
+    fails += ok("return x! of a nested Result propagates the outer error intact",
+                pe.tag == Result<string, string>::error && pe.error == "outer failed");
+    Result<string, string> po = peeled(false);
+    fails += ok("... and unwraps the inner Result when ok", po.tag == Result<string, string>::ok && po.ok == "inner");
+
+    // `??` IS THE HALF `!` CANNOT COVER: `!` needs an enclosing function that
+    // returns a Result to propagate INTO, and a great many callers have a sensible
+    // fallback and nobody to propagate to. Without it they had to open the enum by
+    // hand, which is the friction that keeps people returning sentinels instead.
+    fails += eq_i("?? yields the value when ok", get_ok() ?? -1, 42);
+    fails += eq_i("?? yields the default when error", get_err() ?? -1, -1);
+    // THE DEFAULT IS NOT EVALUATED INTO THE RESULT: an ok answer must come back
+    // unchanged even when the fallback would have been a perfectly good value.
+    fails += eq_i("?? does not prefer the default", get_ok() ?? 42, 42);
+    // It works for any payload type, which is what makes it usable on the kit's
+    // BoolResult as well as on node lookups.
+    Result<string, bool> t = Result<string, bool>::ok(true);
+    Result<string, bool> f = Result<string, bool>::error(string("no"));
+    fails += ok("?? on a bool payload", (t ?? false) == true);
+    fails += ok("?? on a failed bool payload", (f ?? false) == false);
+    // A const result (one read through a const pointer) binds: `??` only reads it.
+    Held held;
+    held.r = get_ok();
+    fails += eq_i("?? on a const result", or_zero(&held), 42);
+
+    // A MANAGED PAYLOAD SURVIVES IT, since `??` hands back one of two owned values
+    // and the other has to be released rather than leaked.
+    u64 qBefore = alloc_live_count();
+    {
+        string picked = Result<string, string>::ok(string("chosen-payload-past-inline"))
+                            ?? string("fallback-payload-past-inline");
+        string fell = Result<string, string>::error(string("gone-payload-past-inline"))
+                            ?? string("fallback-payload-past-inline");
+    }
+    size_t qLeaked = size_t(alloc_live_count() - qBefore);
+    fails += eq_z("?? leaks neither side", qLeaked, 0);
+
+    // BOTH VARIANTS carry managed payloads and both must give them back --
+    // including when one variant is assigned over the other, which is where a
+    // tagged union is easiest to get wrong. Asserted with `alloc_live_count`; a
+    // leak passes every value check. Nothing may allocate inside the window.
+    u64 rBefore = alloc_live_count();
+    {
+        Result<string, string> r =
+            Result<string, string>::ok(string("ok-payload-padded-past-inline-storage"));
+        r = Result<string, string>::error(string("err-payload-padded-past-inline-storage"));
+        r = Result<string, string>::ok(string("second-ok-padded-past-inline-storage"));
+        Result<string, string> e =
+            Result<string, string>::error(string("other-err-padded-past-inline-storage"));
+    }
+    // On its own statement: inlined as an `eq_z` argument, the assertion's own
+    // message becomes a `string` during argument evaluation and is counted.
+    size_t rLeaked = size_t(alloc_live_count() - rBefore);
+    fails += eq_z("managed payloads leak nothing", rLeaked, 0);
+
+    return fails;
+}

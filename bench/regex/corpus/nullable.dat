@@ -1,0 +1,16 @@
+# Hand-authored nullable / empty-match / repetition edge cases (PCRE2 oracle).
+# Stresses find_all empty-match enumeration. expected column (?) is IGNORED.
+E	(a*)*	aaa	?	capdiff
+E	(a?)*	aaa	?	capdiff
+E	(a|)*	aaa	?	capdiff
+E	(a*)+	b	?
+E	(ab)*	ababab	?
+E	a*b*	aabb	?
+E	(a+)*	aaa	?
+E	(|a)*	aa	?
+E	a{0,3}	aaaaa	?
+E	(a){2,4}	aaaaa	?
+E	(ab)+	ababc	?
+E	(a|b|c)*	abcabc	?
+E	a?a?a?aaa	aaa	?
+E	(a*)(a*)	aaa	?

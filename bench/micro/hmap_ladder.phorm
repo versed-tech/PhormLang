@@ -1,0 +1,596 @@
+import string;
+import array;
+import pipeline;   // trimmed_mean, cov_pct, powercfg_pin/restore, turbo_uncapped
+
+// hmap_ladder.phorm -- prices EVERY difference between bench/kernels/hmap.phorm
+// and gcc's code for the same source, ONE CHANGE PER STEP, for BOTH halves of
+// the kernel.
+//
+// THE RUNGS ARE CUMULATIVE, AND EACH STEP ADDS EXACTLY ONE CHANGE. Rung N is
+// rung N-1 plus one difference, so each CONSECUTIVE delta attributes exactly one
+// thing, and the last rung is the whole gap. Both halves of that sentence are
+// load-bearing, and the second is the one that is easy to get wrong: a rung must
+// move ONE thing IN THE CODEGEN, not one thing in the source text (see the
+// CAUTION below, which is why D4 is split into D4a and D4b).
+//
+// (For D4 the cumulative and isolated forms agree -- stacked -3.26% vs
+// isolated-against-baseline -3.13% -- so stacking does not distort a rung;
+// bundling two changes does.)
+//
+// WHY BOTH HALVES. `hmap_mixed` is insert + lookup, and native.phorm puts the
+// whole kernel behind gcc. Laddering the lookup alone and quoting its total
+// against the whole-kernel gap compares a half against a whole: lookup is only
+// ~50% of the work.
+//
+// THE DIFFERENCES, read off the actual asm (bench/codegen_compare.phorm
+// --kernel hmap, then trace/codegen_compare/{hmap.phorm.asm,gcc/hmap.s}), not
+// invented. gcc's loop and ours differ in exactly these ways:
+//
+//   D1  k*31 as an additive IV        gcc `addl $31,%ebx`; we emit `imul ...,31`
+//   D2  *17 as (x<<4)+x               gcc `sall $4 / addl`; we emit `imul ...,17`
+//   D3  no `h < 0` guard              gcc none; we emit 5 instrs
+//                                     (mov/neg/and/test/cmovl)
+//   D4a widen the index ONCE          gcc widens once and reuses the register
+//                                     for all three arrays. *** The compiler
+//                                     does this too (definingExtThroughCopies,
+//                                     ssa_pipeline.cpp), so the BASELINE below
+//                                     has it: insert 1 movx, lookup 1, scale+add
+//                                     folded into a SIB. Worth ~1.1 points of
+//                                     the whole-kernel gcc gap. There is no
+//                                     rung for it because it is not a
+//                                     difference. ***
+//   D4b keep the widened index OFF    the ONE remaining widen is coalesced onto
+//       the loop-carried register     the carried register (`movx rbx, ebx`), so
+//                                     the next iteration's `inc ebx` waits on
+//                                     it; gcc's lives in a separate register
+//   D5  hold the slot ADDRESS         gcc `leaq (%r8,%rdx),%rcx`, reused by the
+//                                     `cmpb` AND the `movb $1` ; we recompute
+//                                     `[r8 + rdi + 0]` at each touch
+//
+// Not rungs, because they are not source-expressible: D6 alignment NOPs inside
+// the probe path (`nop x7`), and D7 loop shape (gcc PEELS the first probe test
+// into the outer body; we jump to `while.cond`).
+//
+// A difference that is NOT one: `k*7+1` is ALREADY an additive IV on our side
+// (`add r11, 7`), matching gcc's `addl $7,%edi`. Do not add a rung for it.
+//
+// CAUTION -- A SOURCE RUNG CAN MOVE MORE THAN ONE THING IN THE CODEGEN, and
+// then its delta is not the attribution its name claims. This is the one real
+// trap in the method. Hoisting `size_t hh = size_t(h)` produces BOTH "one widen
+// instead of per-use" (D4a) AND "the widened value lives in a register off the
+// loop-carried chain" (D4b). The undivided rung reads -4.2%, of which D4a is
+// worth only ~1.1 points of the whole-kernel gap: D4b is the larger half, and
+// with D4a in the baseline the rung is STILL ~3% ahead. The asm says why:
+//
+//     baseline  movx rbx, ebx              <- widen coalesced ONTO the carried
+//               cmp byte [r8 + rbx + 0], 0    register, so `inc ebx` next
+//               cmp dword [rcx + rbx*4], r11d iteration waits on it
+//     D4 rung   mov rdi, rbx               <- copy to a DIFFERENT register,
+//               cmp byte [r8 + rdi + 0], 0    off the carried chain, and a
+//               shl rdi, 2                    mov r64,r64 is move-eliminated
+//               cmp dword [rcx + rdi + 0], r11d
+//
+// The rung has MORE instructions (9 v 8) and is FASTER: the widen sits in the
+// probe loop's carried dependency chain. Whenever a rung and a compiler change
+// disagree, diff the asm -- do not assume the rung measured what its name says.
+//
+// HARDENING, and why. Min-of-60 per rung inside one unpinned process is not a
+// result: seven consecutive runs put one rung at -1.44%, -1.64%, +2.02%,
+// +0.57%, -0.10%, -0.31%, -1.38% -- a 3.5-point spread that flips the sign. So:
+//
+//   1. ROTATED RUNG ORDER. With the baseline always first and the last rung
+//      always last, any monotonic drift within a rep (turbo ramp, thermal decay)
+//      lands as a systematic per-rung bias that repetition cannot remove. Each
+//      rep ROTATES the starting rung, so each rung spends an equal share of time
+//      in each position and drift cancels instead of accumulating.
+//   2. CAPPED TURBO. Turbo can drift to twice base and back. `powercfg_pin()`
+//      caps it and VERIFIES the cap; unprivileged it warns loudly rather than
+//      silently reporting drift.
+//   3. AFFINITY PIN. A mid-run core migration injects a cold-cache round.
+//   4. DISPERSION. Each rung yields one min per ROUND,
+//      reduced across rounds by `trimmed_mean` with `cov_pct` beside it, and a
+//      delta smaller than the combined CoV prints as NOISE, not as a number.
+//
+// The statistics and the turbo/affinity control are the shared bench ones
+// (bench/pipeline.phorm), not a second implementation.
+//
+// Absolute microsecond figures must NOT be compared across invocations: the
+// baseline drifts ~2% between processes with turbo verified capped (per-process
+// code-layout lottery, fixed within a process). Every rung is a RATIO measured
+// inside one process for exactly that reason.
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function GetCurrentProcess() -> i64;
+    extern function SetProcessAffinityMask(i64 h, u64 mask) -> int;
+}
+#endif
+
+// Pin the whole process to the cores in `mask` so a mid-run core migration
+// can't inject a cold-cache round. No-op on non-Windows / mask 0.
+function _pin_affinity(u64 mask) -> void {
+#if (PLATFORM == "Windows")
+    if (mask != 0) { SetProcessAffinityMask(GetCurrentProcess(), mask); }
+#endif
+}
+
+function clear_used(u8* used, int cap) -> void {
+    for 0..cap : i { used[i] = u8(0); }
+}
+
+// ===========================================================================
+// LOOKUP. L0 is the kernel's hmap_lookup_sum with `_hash` inlined; every other
+// rung is L0 with EXACTLY ONE difference applied.
+// ===========================================================================
+
+// L0 -- baseline.
+function l0(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    int mask = cap - 1;
+    i64 sum = i64(0);
+    for 0..n : k {
+        int h = k * 31;
+        h = (h ^ (h >> 13)) * 17;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        if (h < 0) { h = -h & mask; }
+        while (true) {
+            if (used[h] == u8(0)) { break; }
+            if (keys[h] == k) { sum = sum + i64(vals[h]); break; }
+            h = (h + 1) & mask;
+        }
+    }
+    return sum;
+}
+
+// L-D1 -- ONLY k*31 as an additive IV.
+function l_d1(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    int mask = cap - 1;
+    i64 sum = i64(0);
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = (h ^ (h >> 13)) * 17;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        if (h < 0) { h = -h & mask; }
+        while (true) {
+            if (used[h] == u8(0)) { break; }
+            if (keys[h] == k) { sum = sum + i64(vals[h]); break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+    return sum;
+}
+
+// L-D2 -- L-D1 plus *17 as (x<<4)+x.
+function l_d2(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    int mask = cap - 1;
+    i64 sum = i64(0);
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = h ^ (h >> 13);
+        h = (h << 4) + h;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        if (h < 0) { h = -h & mask; }
+        while (true) {
+            if (used[h] == u8(0)) { break; }
+            if (keys[h] == k) { sum = sum + i64(vals[h]); break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+    return sum;
+}
+
+// L-D3 -- L-D2 plus the guard removed. Sound, and ours to take: gcc deletes it by
+// ordinary value-range propagation (evrp), NOT by exploiting out-of-bounds UB.
+// Its `irange` carries a KNOWN-BITS mask beside the interval, so it proves bit31
+// clear on k*31, carries that through `>>`/`^`/`*`, and then observes that AND
+// only CLEARS bits -- so `h & mask` keeps bit31 clear WHATEVER mask is. The
+// mask's sign never enters the proof. The one link we must supply differently
+// is the bound on k: gcc takes it from signed-overflow UB (`-fwrapv` keeps the
+// guard), which Phorm cannot use since it pins wrapping -- we must take it from
+// the LOOP BOUND.
+function l_d3(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    int mask = cap - 1;
+    i64 sum = i64(0);
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = h ^ (h >> 13);
+        h = (h << 4) + h;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        while (true) {
+            if (used[h] == u8(0)) { break; }
+            if (keys[h] == k) { sum = sum + i64(vals[h]); break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+    return sum;
+}
+
+// L-D4b -- L-D3 plus the widened index kept OFF the loop-carried register.
+// D4a (one widen instead of per-use) is already in the baseline, done by the
+// compiler; what this rung still adds is the register placement. See the CAUTION.
+function l_d4(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    int mask = cap - 1;
+    i64 sum = i64(0);
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = h ^ (h >> 13);
+        h = (h << 4) + h;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        while (true) {
+            size_t hh = size_t(h);
+            if (used[hh] == u8(0)) { break; }
+            if (keys[hh] == k) { sum = sum + i64(vals[hh]); break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+    return sum;
+}
+
+// L-D5 -- L-D4b plus the `used` slot address held in a register. This is the
+// full stack, so it is also the whole lookup-side gap.
+function l_d5(int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    int mask = cap - 1;
+    i64 sum = i64(0);
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = h ^ (h >> 13);
+        h = (h << 4) + h;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        while (true) {
+            size_t hh = size_t(h);
+            u8* slot = used +@ hh;
+            if (*slot == u8(0)) { break; }
+            if (keys[hh] == k) { sum = sum + i64(vals[hh]); break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+    return sum;
+}
+
+// ===========================================================================
+// INSERT. I0 is the kernel's hmap_insert_n with `_hash` inlined; every other
+// rung is I0 with EXACTLY ONE difference. Each expects a CLEARED `used`; main
+// clears it outside the timed region.
+// ===========================================================================
+
+// I0 -- baseline.
+function i0(int* keys, int* vals, u8* used, int cap, int n) -> void {
+    int mask = cap - 1;
+    for 0..n : k {
+        int h = k * 31;
+        h = (h ^ (h >> 13)) * 17;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        if (h < 0) { h = -h & mask; }
+        while (true) {
+            if (used[h] == u8(0)) {
+                used[h] = u8(1); keys[h] = k; vals[h] = k * 7 + 1; break;
+            }
+            if (keys[h] == k) { vals[h] = k * 7 + 1; break; }
+            h = (h + 1) & mask;
+        }
+    }
+}
+
+// I-D1 -- ONLY k*31 as an additive IV.
+function i_d1(int* keys, int* vals, u8* used, int cap, int n) -> void {
+    int mask = cap - 1;
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = (h ^ (h >> 13)) * 17;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        if (h < 0) { h = -h & mask; }
+        while (true) {
+            if (used[h] == u8(0)) {
+                used[h] = u8(1); keys[h] = k; vals[h] = k * 7 + 1; break;
+            }
+            if (keys[h] == k) { vals[h] = k * 7 + 1; break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+}
+
+// I-D2 -- I-D1 plus *17 as (x<<4)+x.
+function i_d2(int* keys, int* vals, u8* used, int cap, int n) -> void {
+    int mask = cap - 1;
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = h ^ (h >> 13);
+        h = (h << 4) + h;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        if (h < 0) { h = -h & mask; }
+        while (true) {
+            if (used[h] == u8(0)) {
+                used[h] = u8(1); keys[h] = k; vals[h] = k * 7 + 1; break;
+            }
+            if (keys[h] == k) { vals[h] = k * 7 + 1; break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+}
+
+// I-D3 -- I-D2 plus the guard removed.
+function i_d3(int* keys, int* vals, u8* used, int cap, int n) -> void {
+    int mask = cap - 1;
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = h ^ (h >> 13);
+        h = (h << 4) + h;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        while (true) {
+            if (used[h] == u8(0)) {
+                used[h] = u8(1); keys[h] = k; vals[h] = k * 7 + 1; break;
+            }
+            if (keys[h] == k) { vals[h] = k * 7 + 1; break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+}
+
+// I-D4b -- I-D3 plus the widened index kept OFF the loop-carried register.
+function i_d4(int* keys, int* vals, u8* used, int cap, int n) -> void {
+    int mask = cap - 1;
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = h ^ (h >> 13);
+        h = (h << 4) + h;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        while (true) {
+            size_t hh = size_t(h);
+            if (used[hh] == u8(0)) {
+                used[hh] = u8(1); keys[hh] = k; vals[hh] = k * 7 + 1; break;
+            }
+            if (keys[hh] == k) { vals[hh] = k * 7 + 1; break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+}
+
+// I-D5 -- I-D4b plus the `used` slot address held in a register. This is where
+// gcc gains most: it reuses the same %rcx for the `cmpb` test AND the `movb $1`.
+// Full stack, so also the whole insert-side gap.
+function i_d5(int* keys, int* vals, u8* used, int cap, int n) -> void {
+    int mask = cap - 1;
+    int k31 = 0;
+    for 0..n : k {
+        int h = k31;
+        h = h ^ (h >> 13);
+        h = (h << 4) + h;
+        h = h ^ (h >> 7);
+        h = h & mask;
+        while (true) {
+            size_t hh = size_t(h);
+            u8* slot = used +@ hh;
+            if (*slot == u8(0)) {
+                *slot = u8(1); keys[hh] = k; vals[hh] = k * 7 + 1; break;
+            }
+            if (keys[hh] == k) { vals[hh] = k * 7 + 1; break; }
+            h = (h + 1) & mask;
+        }
+        k31 += 31;
+    }
+}
+
+// Rung dispatch by index, so the rep loop can ROTATE the order. Every rung pays
+// the same one indirect step, so the comparison stays fair.
+function run_l(int idx, int* keys, int* vals, u8* used, int cap, int n) -> i64 {
+    switch (idx) {
+        case 0: return l0(keys, vals, used, cap, n);
+        case 1: return l_d1(keys, vals, used, cap, n);
+        case 2: return l_d2(keys, vals, used, cap, n);
+        case 3: return l_d3(keys, vals, used, cap, n);
+        case 4: return l_d4(keys, vals, used, cap, n);
+        case 5: return l_d5(keys, vals, used, cap, n);
+    }
+    return i64(0);
+}
+
+function run_i(int idx, int* keys, int* vals, u8* used, int cap, int n) -> void {
+    switch (idx) {
+        case 0: i0(keys, vals, used, cap, n); return;
+        case 1: i_d1(keys, vals, used, cap, n); return;
+        case 2: i_d2(keys, vals, used, cap, n); return;
+        case 3: i_d3(keys, vals, used, cap, n); return;
+        case 4: i_d4(keys, vals, used, cap, n); return;
+        case 5: i_d5(keys, vals, used, cap, n); return;
+    }
+}
+
+// One rung against the BASELINE, reported only when it clears the combined
+// dispersion of the two series it is built from. Below that the honest answer is
+// NOISE, not a smaller number.
+function report_rung(string label, double base, double cur,
+                     double base_cov, double cur_cov) -> double {
+    double d = (cur - base) / base * 100.0;
+    double band = base_cov + cur_cov;
+    if (d < 0.0 ? -d < band : d < band) {
+        print(`  {label}  {d}%   NOISE (band +-{band}%)`);
+    } else {
+        print(`  {label}  {d}%   (band +-{band}%)`);
+    }
+    return d;
+}
+
+function main() -> int {
+    int cap = 131072;
+    int n = 65536;
+    int rounds = 20;
+    int reps = 6;
+    int NR = 6;              // baseline + 5 cumulative rungs
+
+    int* keys = int*(alloc(size_t(cap) * 4));
+    int* vals = int*(alloc(size_t(cap) * 4));
+    u8* used = alloc(size_t(cap));
+
+    // --- correctness gates, BEFORE any timing -----------------------------
+    clear_used(used, cap);
+    i0(keys, vals, used, cap, n);
+    i64 ref = l0(keys, vals, used, cap, n);
+    for 1..NR : r {
+        clear_used(used, cap);
+        run_i(int(r), keys, vals, used, cap, n);
+        i64 got = l0(keys, vals, used, cap, n);
+        if (got != ref) {
+            print(`LADDER BROKEN: insert rung {r} builds a different map ({got} != {ref})`);
+            free(keys); free(vals); free(used);
+            return 1;
+        }
+    }
+    clear_used(used, cap);
+    i0(keys, vals, used, cap, n);
+    for 0..NR : r {
+        i64 got = run_l(int(r), keys, vals, used, cap, n);
+        if (got != ref) {
+            print(`LADDER BROKEN: lookup rung {r} disagrees ({got} != {ref})`);
+            free(keys); free(vals); free(used);
+            return 1;
+        }
+    }
+    print(`checksum {ref} (all 12 rungs agree)`);
+
+    _pin_affinity(u64(4));            // core 2, matching the bench default
+    #if (PLATFORM == "Windows")
+    string tok = powercfg_pin(u64(4));
+    #else
+    string tok = powercfg_pin(u64(0));   // _pin_affinity pins nothing off Windows
+    #endif
+    if (turbo_uncapped()) {
+        print("WARNING: turbo is NOT capped (needs an elevated shell).");
+        print("         Rung deltas below the printed band are meaningless.");
+    }
+
+    // Warmup: JIT entry, page-in and cache fill, so round 1 is not the outlier
+    // that skews every reduction after it.
+    i64 sink = i64(0);
+    for 0..NR : w { sink += run_l(int(w), keys, vals, used, cap, n); }
+    for 0..NR : w {
+        clear_used(used, cap);
+        run_i(int(w), keys, vals, used, cap, n);
+    }
+
+    // --- phase A: lookup, against the map I0 built ------------------------
+    clear_used(used, cap);
+    i0(keys, vals, used, cap, n);
+    double[] ls0; double[] ls1; double[] ls2; double[] ls3;
+    double[] ls4; double[] ls5;
+    for 0..rounds : round {
+        double<8> best;
+        for 0..NR : x { best[x] = 1.0e18; }
+        for 0..reps : rep {
+            for 0..NR : pos {
+                int idx = int((pos + rep) % size_t(NR));
+                i64 t = timer_start();
+                sink += run_l(idx, keys, vals, used, cap, n);
+                double e = timer_elapsed_us(t);
+                if (e < best[idx]) { best[idx] = e; }
+            }
+        }
+        push(ls0, best[0]); push(ls1, best[1]); push(ls2, best[2]);
+        push(ls3, best[3]); push(ls4, best[4]); push(ls5, best[5]);
+    }
+
+    // --- phase B: insert, cleared before each timed call (clear untimed) --
+    double[] is0; double[] is1; double[] is2; double[] is3;
+    double[] is4; double[] is5;
+    for 0..rounds : round {
+        double<8> best;
+        for 0..NR : x { best[x] = 1.0e18; }
+        for 0..reps : rep {
+            for 0..NR : pos {
+                int idx = int((pos + rep) % size_t(NR));
+                clear_used(used, cap);
+                i64 t = timer_start();
+                run_i(idx, keys, vals, used, cap, n);
+                double e = timer_elapsed_us(t);
+                if (e < best[idx]) { best[idx] = e; }
+            }
+        }
+        push(is0, best[0]); push(is1, best[1]); push(is2, best[2]);
+        push(is3, best[3]); push(is4, best[4]); push(is5, best[5]);
+    }
+
+    powercfg_restore(tok);
+
+    double lm0 = trimmed_mean(ls0); double lv0 = cov_pct(ls0);
+    double lm1 = trimmed_mean(ls1); double lv1 = cov_pct(ls1);
+    double lm2 = trimmed_mean(ls2); double lv2 = cov_pct(ls2);
+    double lm3 = trimmed_mean(ls3); double lv3 = cov_pct(ls3);
+    double lm4 = trimmed_mean(ls4); double lv4 = cov_pct(ls4);
+    double lm5 = trimmed_mean(ls5); double lv5 = cov_pct(ls5);
+
+    double im0 = trimmed_mean(is0); double iv0 = cov_pct(is0);
+    double im1 = trimmed_mean(is1); double iv1 = cov_pct(is1);
+    double im2 = trimmed_mean(is2); double iv2 = cov_pct(is2);
+    double im3 = trimmed_mean(is3); double iv3 = cov_pct(is3);
+    double im4 = trimmed_mean(is4); double iv4 = cov_pct(is4);
+    double im5 = trimmed_mean(is5); double iv5 = cov_pct(is5);
+
+    print(`{rounds} rounds x {reps} reps, rotated order, trimmed mean.`);
+    print("CUMULATIVE: each rung is the previous plus ONE change, so each");
+    print("consecutive delta attributes exactly that one change.");
+    print("LOOKUP");
+    print(`  L0 baseline            {lm0} us  (CoV {lv0}%)`);
+    print(`  +D1  k*31 as IV        {lm1} us  (CoV {lv1}%)`);
+    print(`  +D2  (x<<4)+x          {lm2} us  (CoV {lv2}%)`);
+    print(`  +D3  no h<0 guard      {lm3} us  (CoV {lv3}%)`);
+    print(`  +D4b widen off-chain   {lm4} us  (CoV {lv4}%)`);
+    print(`  +D5  hold slot addr    {lm5} us  (CoV {lv5}%)`);
+    print("  consecutive deltas (the attribution):");
+    report_rung("D1 ", lm0, lm1, lv0, lv1);
+    report_rung("D2 ", lm1, lm2, lv1, lv2);
+    report_rung("D3 ", lm2, lm3, lv2, lv3);
+    report_rung("D4b", lm3, lm4, lv3, lv4);
+    report_rung("D5 ", lm4, lm5, lv4, lv5);
+    report_rung("lookup total", lm0, lm5, lv0, lv5);
+
+    print("INSERT");
+    print(`  I0 baseline            {im0} us  (CoV {iv0}%)`);
+    print(`  +D1  k*31 as IV        {im1} us  (CoV {iv1}%)`);
+    print(`  +D2  (x<<4)+x          {im2} us  (CoV {iv2}%)`);
+    print(`  +D3  no h<0 guard      {im3} us  (CoV {iv3}%)`);
+    print(`  +D4b widen off-chain   {im4} us  (CoV {iv4}%)`);
+    print(`  +D5  hold slot addr    {im5} us  (CoV {iv5}%)`);
+    print("  consecutive deltas (the attribution):");
+    report_rung("D1 ", im0, im1, iv0, iv1);
+    report_rung("D2 ", im1, im2, iv1, iv2);
+    report_rung("D3 ", im2, im3, iv2, iv3);
+    report_rung("D4b", im3, im4, iv3, iv4);
+    report_rung("D5 ", im4, im5, iv4, iv5);
+    report_rung("insert total", im0, im5, iv0, iv5);
+
+    // The only number comparable to native.phorm's whole-kernel gcc gap.
+    double base = lm0 + im0;
+    double full = lm5 + im5;
+    print(`WHOLE KERNEL  L0+I0 {base} us -> D5+D5 {full} us  = {(full - base) / base * 100.0}%`);
+    print(`sink {sink}`);
+
+    free(keys); free(vals); free(used);
+    return 0;
+}

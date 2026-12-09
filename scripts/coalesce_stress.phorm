@@ -1,0 +1,19 @@
+// Coalescing stress: a 14-term window-shift recurrence. Each iteration folds the
+// window into a new term, then shifts (t0<-t1<-...<-t13<-nt). The 14 loop-carried
+// terms sit right at the GPR budget (k=14), so the per-term phi (init merges the
+// shifted-in value) MUST coalesce onto one register; if coalescing splits any
+// phi-def from its incoming value the window-shift permutation needs scratch the
+// budget doesn't have -> spill of a loop-carried term -> reload every iteration.
+function recur(int n) -> i64 {
+    i64 t0=1;  i64 t1=2;  i64 t2=3;  i64 t3=4;
+    i64 t4=5;  i64 t5=6;  i64 t6=7;  i64 t7=8;
+    i64 t8=9;  i64 t9=10; i64 t10=11; i64 t11=12;
+    i64 t12=13; i64 t13=14;
+    for 0..n : i {
+        i64 nt = (t0 ^ t7) + (t3 ^ t11) + (t5 ^ t13) + i;
+        t0=t1; t1=t2; t2=t3; t3=t4; t4=t5; t5=t6; t6=t7;
+        t7=t8; t8=t9; t9=t10; t10=t11; t11=t12; t12=t13; t13=nt;
+    }
+    return t0^t1^t2^t3^t4^t5^t6^t7^t8^t9^t10^t11^t12^t13;
+}
+function main() -> int { return int(recur(1000)); }

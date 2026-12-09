@@ -1,0 +1,47 @@
+// argon2 (OpenSSL's Argon2id): RFC 9106's own test vector (section 5.3), so the binding is checked
+// against the standard rather than against the library it calls; the same input gives the same
+// hash; another salt, password or cost gives another; refused parameters are refused.
+import string;
+import array;
+import result;
+import encoding;
+import argon2;
+import testkit;
+
+function filled(size_t n, u8 value) -> u8[] {
+    u8[] b;
+    for 0..n : i { b.push(value); }
+    return b;
+}
+
+function hex(u8[] b) -> string { return hex_encode(bytes_to_string(&b)); }
+
+function hash_hex(Result<string, u8[]> r) -> string {
+    if (r.tag != Result<string, u8[]>::ok) { return "error: " + r.error; }
+    return hex(r.ok);
+}
+
+function main() -> int {
+    int fails = 0;
+    // RFC 9106 5.3: Argon2id, t = 3, m = 32 KiB, 4 lanes, a 32-byte tag over 32 bytes of 0x01,
+    // a salt of 16 bytes of 0x02, a secret of 8 bytes of 0x03 and associated data of 12 bytes of 0x04.
+    const string rfc = hash_hex(argon2id_with(filled(32, 1), filled(16, 2), filled(8, 3), filled(12, 4),
+                                              Argon2Cost(3, 32, 4), 32));
+    fails += eq_s("RFC 9106 5.3 Argon2id test vector", rfc,
+                  "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659");
+
+    const Argon2Cost cost = Argon2Cost(2, 64, 1);
+    const u8[] pw = string_to_bytes("correct horse");
+    const string a = hash_hex(argon2id(pw, filled(16, 7), cost, 32));
+    fails += ok("a hash of the asked length", a.len() == 64);
+    fails += eq_s("the same input, the same hash", hash_hex(argon2id(pw, filled(16, 7), cost, 32)), a);
+    fails += ok("another salt, another hash", hash_hex(argon2id(pw, filled(16, 8), cost, 32)) != a);
+    fails += ok("another password, another hash", hash_hex(argon2id(string_to_bytes("correct horsf"), filled(16, 7), cost, 32)) != a);
+    fails += ok("another cost, another hash", hash_hex(argon2id(pw, filled(16, 7), Argon2Cost(3, 64, 1), 32)) != a);
+
+    Result<string, u8[]> short_salt = argon2id(pw, filled(4, 7), cost, 32);
+    fails += ok("a 4-byte salt is refused", short_salt.tag != Result<string, u8[]>::ok);
+    Result<string, u8[]> no_pass = argon2id(pw, filled(16, 7), Argon2Cost(0, 64, 1), 32);
+    fails += ok("t = 0 is refused", no_pass.tag != Result<string, u8[]>::ok);
+    return fails;
+}

@@ -1,0 +1,16 @@
+import std;
+int sink = 0;
+#noinline function tiny(int n) -> int {
+    for (int i = 0; i < 3; ++i) { sink += i; }
+    return n;
+}
+actor a_hold(int n) {
+    string s = "held across the call";
+    sink += tiny(n);
+    print(s);
+}
+function main() -> int {
+    actor<a_hold>* a = spawn(a_hold, 1);
+    while (alive(a)) { }
+    return 0;
+}

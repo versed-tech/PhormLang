@@ -1,0 +1,16 @@
+// `export #from "lib" { extern function ...; }` publishes a C function as part of a module's
+// interface: an importer calls it by name, qualified, or through an alias -- with no
+// function_ptr-global shim. An extern in a plain `#from` stays private to the module
+// (conphorm "a module's private extern is not visible to an importer").
+import testkit;
+import exfrom_mod;
+import exfrom_mod as xf;
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_i("an exported extern, by name", int(exfrom_strlen("hello")), 5);
+    fails += eq_i("qualified", int(exfrom_mod.exfrom_strlen("hi")), 2);
+    fails += eq_i("through an alias", int(xf.exfrom_strlen("abc")), 3);
+    fails += eq_i("the module still uses its private extern", exfrom_magnitude(-7), 7);
+    return fails;
+}

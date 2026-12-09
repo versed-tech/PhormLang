@@ -1,0 +1,240 @@
+// Self-test: coroutines. Two cases are in conphorm (test_coroutines.cpp): the
+// per-suspend frame-dtor cleanup cases, which assert (via the C++ alloc tracker)
+// that a coroutine dropped mid-yield leaks NO allocations -- a harness-level
+// count delta a running program can't express. Everything here is runtime
+// behavior: yield / resume / try_get, ExecutableResult Value/Done tags,
+// dead/suspended status, capture, conditional yield, send/recv (int/i64/double/
+// string/enum, single + multi-round), typed yields (float/double/string/enum
+// payload), and the `coroutine name(...) -> T` declaration form (params, float
+// body, float/double multi-resume, multiple instances, loop bodies).
+import string;
+import testkit;
+
+enum Command { Add, Sub, Mul };
+enum Op { Add(int), Sub(int), Mul(int) };
+enum CResult { Ok(int), Err(int) };
+
+coroutine counterC() -> int { yield 42; }
+coroutine floatProducer() -> int { double x = 1.0 / 3.0; yield int(x * 126.0); }
+coroutine adderC(int a, int b) -> int { yield a + b; }
+coroutine rotator(float speed) -> float { float angle = 0.0f; while (true) { yield angle; angle += speed; } }
+coroutine accumulatorC(double step) -> double { double total = 0.0; while (true) { yield total; total += step; } }
+coroutine rangeC(int start, int count) -> int { int i = start; int n = 0; while (n < count) { yield i; ++i; ++n; } }
+coroutine counterN(int start) -> int { int i = start; while (true) { yield i; ++i; } }
+coroutine sizePulse(int minSize, int maxSize) -> int {
+    int size = minSize; int dir = 1;
+    while (true) { yield size; size += dir; if (size >= maxSize) { dir = -1; } else if (size <= minSize) { dir = 1; } }
+}
+
+// The intrinsics take a borrow, so a handle reaches them in one of two shapes:
+// as an lvalue the call site auto-&s, or -- below -- as a `coroutine<T>*`
+// parameter that is ALREADY the pointer. Every lowering has to deref the second
+// shape, or passing a borrow onward fails with "resume() on non-coroutine".
+function sumThrough(coroutine<int>* c) -> int {
+    int s = 0; int v = 0;
+    while (try_get(resume(c).Value, &v)) { s += v; }
+    return s;
+}
+function probeThrough(coroutine<int>* c) -> int {
+    int bits = 0;
+    if (suspended(c))   { bits += 1; }
+    if (!dead(c))       { bits += 2; }
+    if (!running(c))    { bits += 4; }
+    if (status(c) == 2) { bits += 8; }   // ExecutableStatus::Suspended
+    return bits;
+}
+function deadThrough(coroutine<int>* c) -> bool { return dead(c); }
+function feedThrough(coroutine<int, int>* c, int x) -> int {
+    send(c, x);
+    int v = 0;
+    if (try_get(resume(c).Value, &v)) { return v; }
+    return -1;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- basic yield / resume / try_get ---
+    auto c1 = coroutine() -> int { yield 42; };
+    fails += eq_i("simple yield", resume(c1).Value, 42);
+
+    auto c2 = coroutine() -> int { yield 10; yield 20; yield 12; };
+    int s2 = 0; int v2;
+    while (try_get(resume(c2).Value, &v2)) { s2 += v2; }
+    fails += eq_i("multiple yields summed", s2, 42);
+
+    auto c3 = coroutine() -> int { int i = 0; while (i < 5) { yield i; ++i; } };
+    int s3 = 0; int v3;
+    while (try_get(resume(c3).Value, &v3)) { s3 += v3; }
+    fails += eq_i("yield in loop", s3, 10);
+
+    int base = 40;
+    auto c4 = coroutine() -> int { yield base + 2; };
+    fails += eq_i("capture variable", resume(c4).Value, 42);
+
+    // --- tags / try_get / status ---
+    auto c5 = coroutine() -> int { yield 1; };
+    resume(c5); auto r5 = resume(c5);
+    fails += ok("ExecutableResult Done tag", r5.tag == ExecutableResult<int>::Done);
+    auto c6 = coroutine() -> int { yield 1; yield 2; };
+    fails += ok("ExecutableResult Value tag", resume(c6).tag == ExecutableResult<int>::Value);
+    auto c7 = coroutine() -> int { yield 42; };
+    int v7;
+    fails += ok("try_get Value succeeds", try_get(resume(c7).Value, &v7) && v7 == 42);
+    auto c8 = coroutine() -> int { yield 1; };
+    resume(c8); auto r8 = resume(c8);
+    int v8 = 42;
+    if (try_get(r8.Value, &v8)) { v8 = -1; }
+    fails += eq_i("try_get Value fails on Done leaves target", v8, 42);
+    auto c9 = coroutine() -> int { yield 1; };
+    resume(c9); resume(c9);
+    fails += ok("status dead after completion", dead(c9));
+    auto c10 = coroutine() -> int { yield 1; yield 2; };
+    resume(c10);
+    fails += ok("status suspended after first yield", suspended(c10));
+
+    // --- sequential / conditional / multi-capture ---
+    auto fib = coroutine() -> int { int a = 0; int b = 1; yield a; yield b; int c = a + b; yield c; a = b; b = c; c = a + b; yield c; };
+    int sf = 0; int vf;
+    while (try_get(resume(fib).Value, &vf)) { sf += vf; }
+    fails += eq_i("sequential values (fib)", sf, 4);
+    int threshold = 5;
+    auto ccy = coroutine() -> int { int i = 0; while (i < 10) { if (i >= threshold) { yield i; } ++i; } };
+    int scy = 0; int vcy;
+    while (try_get(resume(ccy).Value, &vcy)) { scy += vcy; }
+    fails += eq_i("conditional yield", scy, 35);
+    int ma = 10; int mb = 20;
+    auto cmc = coroutine() -> int { yield ma; yield mb; yield ma + mb + 2; };
+    int smc = 0; int vmc;
+    while (try_get(resume(cmc).Value, &vmc)) { smc += vmc; }
+    fails += eq_i("capture multiple variables", smc - 20, 42);
+    auto ceb = coroutine() -> int { };
+    fails += ok("empty body returns done", resume(ceb).tag == ExecutableResult<int>::Done);
+
+    // --- send / recv ---
+    auto sr = coroutine() -> int receives int { int x = recv(); yield x * 2; };
+    send(sr, 21);
+    fails += eq_i("send/recv basic", resume(sr).Value, 42);
+    auto adder = coroutine() -> int receives int {
+        int total = 0; int x = recv(); total += x; yield total;
+        x = recv(); total += x; yield total;
+        x = recv(); total += x; yield total;
+    };
+    int va; send(adder, 10); try_get(resume(adder).Value, &va);
+    send(adder, 20); try_get(resume(adder).Value, &va);
+    send(adder, 12); try_get(resume(adder).Value, &va);
+    fails += eq_i("send/recv multiple rounds", va, 42);
+    int multiplier = 6;
+    auto scv = coroutine() -> int receives int { int x = recv(); yield x * multiplier; };
+    send(scv, 7);
+    fails += eq_i("send with captured variable", resume(scv).Value, 42);
+
+    // --- typed send/recv ---
+    auto cd = coroutine() -> double receives double { double x = recv(); yield x * 2.0; };
+    send(cd, 21.0);
+    fails += eq_i("typed send/recv double", int(resume(cd).Value), 42);
+    auto cdm = coroutine() -> double receives double { double x = recv(); yield x; double y = recv(); yield x + y; };
+    send(cdm, 20.5); resume(cdm); send(cdm, 21.5);
+    fails += eq_i("typed send/recv multiple doubles", int(resume(cdm).Value), 42);
+    auto acc = coroutine() -> i64 receives i64 {
+        i64 total = 0; i64 val = recv(); total += val; yield total;
+        val = recv(); total += val; yield total;
+        val = recv(); total += val; yield total;
+        val = recv(); total += val; yield total;
+    };
+    i64 vi;
+    send(acc, 10); try_get(resume(acc).Value, &vi);
+    send(acc, 15); try_get(resume(acc).Value, &vi);
+    send(acc, 7);  try_get(resume(acc).Value, &vi);
+    send(acc, 10); try_get(resume(acc).Value, &vi);
+    fails += eq_i("typed send/recv i64 accumulator", int(vi), 42);
+
+    // --- strings ---
+    auto ys = coroutine() -> string { yield "hello"; yield "world"; };
+    string ys1 = resume(ys).Value; string ys2 = resume(ys).Value;
+    fails += ok("yield string lengths", len(ys1) == 5 && len(ys2) == 5);
+    auto srs = coroutine() -> string receives string { string s = recv(); yield s + "!"; };
+    send(srs, "hello"); string svs;
+    fails += ok("send/recv string", try_get(resume(srs).Value, &svs) && len(svs) == 6);
+    auto mse = coroutine() -> string receives string {
+        string s1 = recv(); yield s1 + "!"; string s2 = recv(); yield s2 + "?"; string s3 = recv(); yield s3 + ".";
+    };
+    string vm;
+    send(mse, "one");   try_get(resume(mse).Value, &vm); string mr1 = vm;
+    send(mse, "two");   try_get(resume(mse).Value, &vm); string mr2 = vm;
+    send(mse, "three"); try_get(resume(mse).Value, &vm); string mr3 = vm;
+    fails += eq_i("multiple string exchanges total len", int(len(mr1)) + int(len(mr2)) + int(len(mr3)), 14);
+
+    // --- enums ---
+    auto sec = coroutine() -> int receives Command {
+        int value = 10; Command cmd = recv();
+        switch (cmd.tag) { case Command::Add: value += 32; case Command::Sub: value -= 5; case Command::Mul: value *= 2; }
+        yield value;
+    };
+    send(sec, Command::Add);
+    fails += eq_i("send/recv simple enum", resume(sec).Value, 42);
+    auto sep = coroutine() -> int receives Op {
+        int value = 0;
+        Op op1 = recv(); switch (op1.tag) { case Op::Add: value += op1.Add; case Op::Sub: value -= op1.Sub; case Op::Mul: value *= op1.Mul; } yield value;
+        Op op2 = recv(); switch (op2.tag) { case Op::Add: value += op2.Add; case Op::Sub: value -= op2.Sub; case Op::Mul: value *= op2.Mul; } yield value;
+    };
+    int vep;
+    send(sep, Op::Add(20)); try_get(resume(sep).Value, &vep);
+    send(sep, Op::Add(22)); try_get(resume(sep).Value, &vep);
+    fails += eq_i("send/recv enum with payload", vep, 42);
+    auto yep = coroutine() -> CResult { yield CResult::Ok(42); yield CResult::Err(1); };
+    CResult yr1 = resume(yep).Value;
+    int yepv = -1;
+    switch (yr1.tag) { case CResult::Ok: yepv = yr1.Ok; case CResult::Err: yepv = yr1.Err; }
+    fails += eq_i("yield enum with payload", yepv, 42);
+
+    // --- coroutine function-declaration form ---
+    // Bound to a local first: resume() BORROWS (`coroutine<T>*`), so its argument
+    // has to be an lvalue. Naming the coroutine is the point rather than a chore --
+    // `resume(counterC())` allocated a fiber stack, resumed once and dropped it at
+    // end of statement, with the whole lifetime invisible. Matches `rot` below.
+    auto simpleC = counterC();
+    fails += eq_i("func decl simple", resume(simpleC).Value, 42);
+    auto floatC = floatProducer();
+    fails += eq_i("func decl float in body (MXCSR)", resume(floatC).Value, 42);
+    auto adderCo = adderC(17, 25);
+    fails += eq_i("func decl with parameters", resume(adderCo).Value, 42);
+    auto rot = rotator(2.0f);
+    fails += ok("func decl float yield multi-resume",
+                resume(rot).Value == 0.0f && resume(rot).Value == 2.0f && resume(rot).Value == 4.0f);
+    auto accd = accumulatorC(1.5);
+    fails += ok("func decl double yield multi-resume",
+                resume(accd).Value == 0.0 && resume(accd).Value == 1.5 && resume(accd).Value == 3.0 && resume(accd).Value == 4.5);
+    float scale = 3.0f;
+    auto icf = coroutine() -> float { float v = 1.0f; yield v * scale; v += 1.0f; yield v * scale; v += 1.0f; yield v * scale; };
+    fails += ok("inline coroutine capture float",
+                resume(icf).Value == 3.0f && resume(icf).Value == 6.0f && resume(icf).Value == 9.0f);
+    double pid = 3.14159;
+    auto icd = coroutine() -> double { yield pid; yield pid * 2.0; };
+    fails += ok("inline coroutine capture double",
+                resume(icd).Value == 3.14159 && resume(icd).Value == 6.28318);
+    string prefix = "item";
+    auto ics = coroutine() -> int { string s1 = `{prefix}_1`; yield int(len(s1)); string s2 = `{prefix}_2`; yield int(len(s2)); };
+    fails += ok("inline coroutine capture string", resume(ics).Value == 6 && resume(ics).Value == 6);
+    auto rg = rangeC(10, 3);
+    int srg = 0; int vrg;
+    while (try_get(resume(rg).Value, &vrg)) { srg += vrg; }
+    fails += eq_i("func decl multiple yields with loop", srg, 33);
+    auto ia = counterN(0); auto ib = counterN(100);
+    fails += eq_i("func decl multiple instances", resume(ia).Value + resume(ib).Value + resume(ia).Value + resume(ib).Value, 202);
+    auto pulse = sizePulse(10, 12);
+    fails += eq_i("func decl resume loop tag check", resume(pulse).Value + resume(pulse).Value + resume(pulse).Value, 33);
+
+    // --- handle passed on as a `coroutine<T>*` borrow ---
+    auto bs = rangeC(10, 3);
+    fails += eq_i("resume through borrow param", sumThrough(bs), 33);
+    auto bp = rangeC(1, 5);
+    int vbp; try_get(resume(bp).Value, &vbp);   // bp is now Suspended
+    fails += eq_i("status/dead/suspended/running through borrow param", probeThrough(bp), 15);
+    while (try_get(resume(bp).Value, &vbp)) { }
+    fails += ok("dead through borrow param after exhaustion", deadThrough(bp));
+    auto bf = coroutine() -> int receives int { int x = recv(); yield x * 3; };
+    fails += eq_i("send through borrow param", feedThrough(bf, 14), 42);
+
+    return fails;
+}

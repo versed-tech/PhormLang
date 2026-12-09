@@ -1,0 +1,47 @@
+import string;
+
+// Correctness test for `...` interpolated strings.
+// Backtick interpolation is the bare no-prefix `#literal `` ` handler in
+// string.phorm (prelude) — the compiler has no hardcoded backtick path —
+// so no extra import is needed. Each case compares the interpolated
+// result against the hand-computed plain string literal it must equal.
+
+function main() -> int {
+    // ---- plain text, no interpolation ----
+    if (`hello world` != "hello world")                   return 1;
+
+    // ---- single expression ----
+    int x = 42;
+    if (`x={x}` != "x=42")                                return 2;
+
+    // ---- text + multiple exprs ----
+    string name = "Phorm";
+    if (`Hi {name}, {1 + 2} and {x * 2}!`
+         != "Hi Phorm, 3 and 84!")                        return 3;
+
+    // ---- leading/trailing expr ----
+    if (`{x} trailing` != "42 trailing")                  return 4;
+    if (`leading {x}` != "leading 42")                    return 5;
+
+    // ---- {{ }} brace escapes ----
+    if (`a {{ b }} c {x}` != "a { b } c 42")              return 6;
+
+    // ---- backslash escapes (\n \t) ----
+    if (`line1\nline2\tend` != "line1\nline2\tend")       return 7;
+
+    // ---- string literal containing } inside an expr ----
+    string s = "}";
+    if (`brace={s} done` != "brace=} done")               return 8;
+
+    // (Nested same-delimiter interpolation is unsupported by a flat
+    //  scanner, so it's not a case here.)
+
+    // ---- empty ----
+    if (`` != "")                                         return 10;
+
+    // ---- escaped backtick in body ----
+    if (len(`tick\`tock`) != 9)                           return 11;  // tick`tock
+
+    print("fstring_test: all `...` interpolation cases match");
+    return 0;
+}

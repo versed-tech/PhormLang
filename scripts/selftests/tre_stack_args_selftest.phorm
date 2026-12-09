@@ -1,0 +1,97 @@
+// Self-test: tail recursion elimination of a function with stack-passed parameters
+// (more than four, Win64's register count). The self call becomes a jump, so its
+// fifth and later arguments reach the loop header's phis as values, never through
+// the outgoing argument area. Each case varies a different stack-passed parameter --
+// rotated, accumulated, passed through unchanged -- and is checked against an
+// iterative reference. The count_ge cases also rotate a loop whose body branches.
+import string;
+import testkit;
+
+// The fifth parameter is the accumulator.
+function sum5(int a, int b, int c, int d, i64 acc) -> i64 {
+    if (a == 0) { return acc + i64(b + c + d); }
+    return sum5(a - 1, b, c, d, acc + i64(a * b - c));
+}
+
+// Six parameters that rotate: every stack-passed slot takes a register-passed value
+// and the reverse, so a lost or swapped carry changes the result.
+function rot6(int n, int a, int b, int c, int d, int e) -> int {
+    if (n == 0) { return a + 2 * b + 3 * c + 4 * d + 5 * e; }
+    return rot6(n - 1, e, a + 1, b, c * 3 + 1, d);
+}
+
+// A pointer and a bound passed through unchanged on the stack, an index that varies.
+function count_ge(int* p, int lo, int hi, int k, int unused, int i, int acc) -> int {
+    if (i >= hi) { return acc + unused; }
+    int add = p[i] >= k ? 1 : 0;
+    return count_ge(p, lo, hi, k, unused, i + 1, acc + add);
+}
+
+// The same branchy body in registers only: TRE's rotated loop must put its phis
+// where the branch's arms can read them, not in the block the arms rejoin.
+function count_ge4(int* p, int k, int i, int acc) -> int {
+    if (i >= 4000) { return acc; }
+    int add = p[i] >= k ? 1 : 0;
+    return count_ge4(p, k, i + 1, acc + add);
+}
+
+// The accumulator form on a stack-passed parameter: `x + f(...)`.
+function tri7(int a, int b, int c, int d, int n, int step, int bias) -> int {
+    if (n <= 0) { return bias; }
+    return n + c + tri7(a, b, c, d, n - step, step, bias);
+}
+
+function main() -> int {
+    int fails = 0;
+
+    for 0..4 : t {
+        int n = 3000 + int(t);
+        i64 want = 0;
+        for 1..n + 1 : a { want = want + i64(a * 7 - 3); }
+        want = want + i64(7 + 3 + 11);
+        fails += eq_u64(`sum5({n})`, sum5(n, 7, 3, 11, 0), want);
+    }
+
+    for 0..5 : t {
+        int n = 1000 + int(t);
+        int a = 1;
+        int b = 2;
+        int c = 3;
+        int d = 4;
+        int e = 5;
+        for 0..n : unused {
+            int na = e;
+            int nb = a + 1;
+            int nc = b;
+            int nd = c * 3 + 1;
+            int ne = d;
+            a = na; b = nb; c = nc; d = nd; e = ne;
+        }
+        int want = a + 2 * b + 3 * c + 4 * d + 5 * e;
+        fails += eq_u64(`rot6({n})`, i64(rot6(n, 1, 2, 3, 4, 5)), i64(want));
+    }
+
+    int len = 4000;
+    int* p = alloc(len * 4);
+    for 0..len : i { p[i] = (i * 37) % 101; }
+    for 0..3 : t {
+        int k = 20 + 30 * int(t);
+        int want = 9;
+        for 0..len : i { if (p[i] >= k) { ++want; } }
+        fails += eq_u64(`count_ge(k={k})`, i64(count_ge(p, 0, len, k, 9, 0, 0)),
+                        i64(want));
+        fails += eq_u64(`count_ge4(k={k})`, i64(count_ge4(p, k, 0, 0)),
+                        i64(want - 9));
+    }
+    free(p);
+
+    for 1..4 : t {
+        int step = int(t);
+        int want = 5;
+        int n = 2500;
+        while (n > 0) { want = want + n + 4; n = n - step; }
+        fails += eq_u64(`tri7(step={step})`, i64(tri7(1, 2, 4, 8, 2500, step, 5)),
+                        i64(want));
+    }
+    return fails;
+}

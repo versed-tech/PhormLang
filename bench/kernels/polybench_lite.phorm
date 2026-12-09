@@ -1,0 +1,75 @@
+// PolyBench-lite ports -- bench tool input (pure module, no imports).
+//
+// Two dense matrix-vector kernels from PolyBench/C, scalar and at a fixed small
+// size, chosen because they walk the matrix in opposite orders (PolyBench's mvt
+// and bicg are the same two shapes).
+//
+//   gesummv  y = alpha*A*x + beta*B*x   -- two row-major dot products fused in
+//            one j loop: two independent FP accumulators per row
+//   atax     y = A^T * (A*x)            -- a row dot product, then the SAME row
+//            scattered into y: the second j loop is a column update with a
+//            loop-carried store into y, not a reduction
+//
+// FP adds are not reassociated by any engine here (no fast-math), so every
+// engine executes every multiply-add in source order; the inputs are small
+// integers so the results are exact and the checksums agree bit for bit.
+// alpha / the scale move with the outer iteration so the call cannot be hoisted.
+
+// gesummv over n x n row-major A and B.
+export function gesummv(double* A, double* B, double* x, double* y, double* tmp, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double alpha = 1.5 + double(t % 4);
+        double beta = 1.25;
+        int i = 0;
+        while (i < n) {
+            tmp[i] = 0.0;
+            y[i] = 0.0;
+            int j = 0;
+            while (j < n) {
+                tmp[i] = A[i * n + j] * x[j] + tmp[i];
+                y[i] = B[i * n + j] * x[j] + y[i];
+                ++j;
+            }
+            y[i] = alpha * tmp[i] + beta * y[i];
+            ++i;
+        }
+        acc += i64(y[t % n]);
+        ++t;
+    }
+    return acc;
+}
+
+// atax over n x n row-major A: tmp = A*x, then y = A^T * tmp, one row at a time.
+export function atax(double* A, double* x, double* y, double* tmp, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        double scale = double(1 + t % 4);
+        int i = 0;
+        while (i < n) {
+            y[i] = 0.0;
+            ++i;
+        }
+        i = 0;
+        while (i < n) {
+            tmp[i] = 0.0;
+            int j = 0;
+            while (j < n) {
+                tmp[i] = tmp[i] + A[i * n + j] * x[j];
+                ++j;
+            }
+            tmp[i] = tmp[i] * scale;
+            j = 0;
+            while (j < n) {
+                y[j] = y[j] + A[i * n + j] * tmp[i];
+                ++j;
+            }
+            ++i;
+        }
+        acc += i64(y[t % n]);
+        ++t;
+    }
+    return acc;
+}

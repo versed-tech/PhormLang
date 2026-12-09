@@ -1,0 +1,148 @@
+// bench/rebar/setup.phorm -- register the phorm/regex runner in a rebar checkout.
+//
+//   phorm bench/rebar/setup.phorm --rebar <rebar checkout> --root <PhormLang checkout>
+//
+// 1. benchmarks/engines.toml gets the `phorm/regex` engine, between marker comments so a
+//    rerun replaces it: built ahead of time from bench/rebar/main.phorm with the flags in
+//    bench/rebar/phorm-regex.conf (`rebar build -e phorm/regex`), run as phorm-regex.exe.
+// 2. Every benchmark definition that lists `rust/regex` lists `phorm/regex` beside it, so
+//    `rebar measure -e phorm/regex` measures it on everything rust/regex runs. A benchmark
+//    whose syntax regex refuses then fails in rebar's report -- listed, not hidden.
+//
+// Idempotent: a second run changes nothing.
+import std;
+import fs;
+import args;
+import pipeline;   // phorm_exe_of
+
+const string BEGIN = "# BEGIN phorm/regex (written by PhormLang bench/rebar/setup.phorm)";
+const string END = "# END phorm/regex";
+
+// The engines.toml block for a PhormLang checkout at `root` (forward slashes).
+function _engine_block(string root) -> string {
+    string dir = root + "/bench/rebar";
+    string b;
+    b << BEGIN << "\n";
+    b << "# Phorm's regex module, Unicode mode by default. The runner is bench/rebar/main.phorm.\n";
+    b << "[[engine]]\n";
+    b << "  name = \"phorm/regex\"\n";
+    b << "  cwd = \"" << dir << "\"\n";
+    b << "  [engine.version]\n";
+    b << "    bin = \"./phorm-regex.exe\"\n";
+    b << "    args = [\"--version\"]\n";
+    b << "  [engine.run]\n";
+    b << "    bin = \"./phorm-regex.exe\"\n";
+    // The checkout's compiler, in forward slashes (a TOML string takes a backslash as an escape).
+    string phorm = phorm_exe_of(root);
+    for 0..len(phorm) : i { if (phorm[i] == '\\') { phorm[i] = '/'; } }
+    b << "  [[engine.build]]\n";
+    b << "    bin = \"" << phorm << "\"\n";
+    b << "    args = [\"--config\", \"phorm-regex.conf\", \"--aot\", \"main.phorm\", \"-o\", \"phorm-regex.exe\"]\n";
+    b << "  [[engine.clean]]\n";
+    #if (PLATFORM == "Windows")
+    b << "    bin = \"cmd\"\n";
+    b << "    args = [\"/c\", \"del\", \"/q\", \"phorm-regex.exe\"]\n";
+    #else
+    b << "    bin = \"rm\"\n";
+    b << "    args = [\"-f\", \"phorm-regex.exe\"]\n";
+    #endif
+    b << END << "\n";
+    return b;
+}
+
+// `text` with the marked block (if any) replaced by `block`, or `block` appended.
+function _with_block(string text, string block) -> string {
+    size_t at = find(text, BEGIN);
+    if (at == NPOS) {
+        string out = text;
+        if (len(out) > 0 && charAt(out, len(out) - 1) != '\n') { out += "\n"; }
+        out += "\n";
+        out += block;
+        return out;
+    }
+    size_t end_at = find(text, END, at);
+    if (end_at == NPOS) { panic("engines.toml: a BEGIN phorm/regex marker without its END"); }
+    size_t after = end_at + len(END);
+    if (after < len(text) && charAt(text, after) == '\n') { ++after; }
+    return substr(text, 0, at) + block + substr(text, after, len(text) - after);
+}
+
+// `text` with `'phorm/regex',` listed before each `'rust/regex',` that lacks it; *added
+// counts the insertions. Line endings are kept as they are.
+function _with_engine(string text, int* added) -> string {
+    string out;
+    size_t pos = 0;
+    while (pos < len(text)) {
+        size_t nl = find(text, "\n", pos);
+        size_t end = nl == NPOS ? len(text) : nl + 1;
+        string line = substr(text, pos, end - pos);
+        string_view t = trim(string_view(line));
+        if (t == string_view("'rust/regex',")) {
+            string prev_t;
+            size_t pend = len(out);
+            if (pend > 0) {
+                size_t ps = pend - 1;
+                while (ps > 0 && charAt(out, ps - 1) != '\n') { --ps; }
+                prev_t = trim(string_view(substr(out, ps, pend - ps)));
+            }
+            if (prev_t != "'phorm/regex',") {
+                size_t indent = 0;
+                while (indent < len(line) && (charAt(line, indent) == ' ' || charAt(line, indent) == '\t')) { ++indent; }
+                out += substr(line, 0, indent);
+                out += "'phorm/regex',";
+                out += ends_with(line, "\r\n") ? "\r\n" : "\n";
+                ++*added;
+            }
+        }
+        out += line;
+        pos = end;
+    }
+    return out;
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("rebar", 0, "the rebar checkout"));
+    push(specs, str_opt("root", 0, "the PhormLang checkout holding bench/rebar"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/rebar/setup: {parsed.error}`);
+        print(format_usage("bench/rebar/setup.phorm", specs));
+        return 2;
+    }
+    string rebar = get_str_or(parsed.ok, "rebar", "");
+    string root = get_str_or(parsed.ok, "root", "");
+    if (empty(rebar) || empty(root)) {
+        print(format_usage("bench/rebar/setup.phorm", specs));
+        return 2;
+    }
+    Result<string, int> done = _setup(rebar, replace_all(root, "\\", "/"));
+    if (done.tag == Result<string, int>::error) {
+        print(`bench/rebar/setup: {done.error}`);
+        return 1;
+    }
+    return 0;
+}
+
+function _setup(string rebar, string root) -> Result<string, int> {
+    string engines = rebar + "/benchmarks/engines.toml";
+    string et = read_text(engines)!;
+    write_text(engines, _with_block(et, _engine_block(root)))!;
+    print(`{engines}: phorm/regex engine written`);
+
+    int files = 0;
+    int benches = 0;
+    for walk(rebar + "/benchmarks/definitions")! : e {
+        if (!e.is_file || !ends_with(e.path, ".toml")) { continue; }
+        string text = read_text(e.path)!;
+        int added = 0;
+        string out = _with_engine(text, &added);
+        if (added > 0) {
+            write_text(e.path, out)!;
+            ++files;
+            benches += added;
+        }
+    }
+    print(`definitions: phorm/regex listed in {benches} benchmarks across {files} files`);
+    return Result<string, int>::ok(benches);
+}

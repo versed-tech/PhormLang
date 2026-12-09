@@ -1,0 +1,7 @@
+// qualified_operator_selftest: a module whose own + (QV, QV) clashes with an import's.
+// Inside it, `.+` names qualop_m's own and `qualop_a.+` the import's.
+import qualop_v;
+import qualop_a;
+operator + (QV a, QV b) -> int { return 4; }
+export #noinline function qualop_m_own(QV x, QV y) -> int { return x .+ y; }
+export #noinline function qualop_m_a(QV x, QV y) -> int { return x qualop_a.+ y; }

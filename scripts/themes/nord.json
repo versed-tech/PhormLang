@@ -1,0 +1,35 @@
+{
+  "comment": "Nord. An authored pack, and the worked example of the whole mechanism: this file is not built into the kit -- select it with \"themePack\": \"nord\" in ui.json and the app finds it here. Copy it to start your own.",
+  "name": "nord",
+
+  "comment_completeness": "Every role is listed even where the value is close to the default. A pack that names only what it disagrees with silently inherits the rest of another ladder and looks half-themed; a pack is complete, not sparse. Sparse overrides are still fine in ui.json, on TOP of whichever pack is selected.",
+
+  "theme": {
+    "comment": "Nord's polar-night greys carry the elevation ladder, snow-storm carries text, and the frost/aurora hues carry the roles. The three surface steps must stay EVEN -- a card four units above the window and a panel twenty above the card reads as one flat thing and one floating thing rather than three layers.",
+
+    "default": "#D8DEE9",
+    "muted":   "#7B88A1",
+    "accent":  "#88C0D0",
+    "error":   "#BF616A",
+    "warn":    "#EBCB8B",
+    "success": "#A3BE8C",
+    "info":    "#81A1C1",
+
+    "comment_surfaces": "The painted roles. surface is the card, panel is the raised step above it, status is the quiet band below it, and the window sits below all three. selection is a background with no opinion about text colour, which is why it is the object form.",
+    "selection": { "bg": "#434C5E" },
+    "status":    { "fg": "#7B88A1", "bg": "#2E3440" },
+    "panel":     { "fg": "#4C566A", "bg": "#434C5E" },
+    "surface":   { "fg": "#3B4252", "bg": "#3B4252" }
+  },
+
+  "chrome": {
+    "comment": "Look geometry only. Nord is a flatter palette than the default, so the card carries a slightly tighter radius; the stroke stays off, because a card is separated from the window by its fill and from its neighbours by the layout gap.",
+    "cardRadius": 10,
+    "cardThickness": 0
+  },
+
+  "effects": {
+    "comment": "A pack picks an FX profile the same way it picks colours. reading keeps the two terms that do not touch glyph edges and zeroes the two that do.",
+    "profile": "reading"
+  }
+}

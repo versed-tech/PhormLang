@@ -1,0 +1,88 @@
+// run_small_array_tu.phorm -- EXECUTION timing for the ported small_array, matched against
+// run_small_array_tu.cpp. The small_array twin of run_tu.phorm, same contract and protocol.
+//
+// Separate from small_array_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `small_array` and nothing else, or its number is mostly fixed
+// cost. This one imports std freely: nothing here affects the timed region.
+//
+// THREE WORKLOADS:
+//
+//   lifecycle        -- the full exerciser in a loop. Allocation-dominated, and the two
+//                       sides do NOT share an allocator, so this row is "container PLUS its
+//                       allocator" and is NOT evidence about codegen.
+//
+//   traverse         -- a prebuilt small_array walked through the UNCHECKED `[]`, no
+//                       allocation in the timed region. THE codegen row, and the reason this
+//                       container is worth its own measurement: the two representations are
+//                       overlaid in a union and the live arm is known only from a tag bit,
+//                       so every access funnels through a BRANCHING `data()`. Whether that
+//                       branch hoists out of the loop is the whole question.
+//
+//   traverse_checked -- the same walk through `at`, which range-checks. Its own row rather
+//                       than folded in, so it isolates ONE difference at a time -- the same
+//                       split run_tu uses.
+//
+// N IS DELIBERATELY SMALLER THAN THE ELEMENT COUNT: small_array<Elem, 4> holding 4096
+// elements is on its HEAP arm, so `data()` takes the spilled branch. Measuring the inline
+// arm instead would measure a fixed-size buffer and tell us nothing about this container.
+//
+// Kept in lockstep with run_small_array_tu.cpp: same element type, same workloads, same order.
+import std;
+import exercise_small_array;
+import tu_iters;
+
+struct Elem {
+    int a;
+    int[] tags;
+}
+
+operator == (Elem x, Elem y) -> bool { return x.a == y.a; }
+
+// Matches run_tu's TRAVERSE_LEN so the containers' traverse rows compare to each other.
+const size_t TRAVERSE_LEN = 4096;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle        = iters_for(&iters, "lifecycle");
+    size_t n_traverse         = iters_for(&iters, "traverse");
+    size_t n_traverse_checked = iters_for(&iters, "traverse_checked");
+
+    Elem a;
+    a.a = 1;
+    Elem b;
+    b.a = 2;
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise_small_array<Elem, 4>(a, b); }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed region on purpose: this row exists to exclude allocation.
+    small_array<Elem, 4> sa;
+    for 0..TRAVERSE_LEN : i {
+        Elem e;
+        e.a = int(i);
+        push(&sa, e);
+    }
+    size_t sum = 0;
+    auto t1 = timer_start();
+    for 0..n_traverse : it {
+        for 0..TRAVERSE_LEN : i { sum += sa[i].a; }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    size_t sumc = 0;
+    auto t2 = timer_start();
+    for 0..n_traverse_checked : it {
+        for 0..TRAVERSE_LEN : i { sumc += at(&sa, i).a; }
+    }
+    double usC = timer_elapsed_us(t2);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT traverse {usB}`);
+    print(`BENCHRESULT traverse_checked {usC}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM traverse {sum}`);
+    print(`CHECKSUM traverse_checked {sumc}`);
+    return 0;
+}

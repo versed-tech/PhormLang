@@ -1,0 +1,419 @@
+// bench/baseline.phorm — record + diff bench results against named
+// baselines.
+//
+// Workflow:
+//   phorm bench/bench.phorm all --record mybranch
+//     -> serialize this run's per-kernel × per-column counts to
+//        bench/baselines/mybranch.json
+//
+//   <edit compiler>
+//
+//   phorm bench/bench.phorm all --compare mybranch
+//     -> rerun + print a diff vs the recorded baseline; per-cell
+//        deltas highlighted when |delta| >= 1 instruction.
+//
+// Baselines are keyed by tag: name them after the commit short SHA /
+// branch name / topic.
+//
+// File format: stringify(json_obj(...)) from the json module. Format
+// kept human-readable so the baseline file diffs cleanly in git when
+// commit-tracked.
+
+import array;
+import string;
+import io;
+import fs;
+import sysinfo;   // machine_id() -- CPU/OS provenance for a snapshot
+import json;
+import result;
+import optional;
+
+import analyze;
+import report;
+
+// =============================================================================
+// On-disk JSON shape
+// =============================================================================
+//
+// {
+//   "tag": "<tag>",
+//   "kernels": [
+//     {
+//       "name": "sha1",
+//       "columns": [
+//         { "name": "phorm",
+//           "counts": { "lines": 198, "rol": 4, "mov": 86, ... } },
+//         { "name": "gcc-O2",
+//           "counts": { "lines": 125, ... } },
+//         ...
+//       ]
+//     },
+//     ...
+//   ],
+//   "perf": [
+//     { "kernel": "sha1", "config": "phorm", "us": 1964.79, "cov": 1.33 },
+//     ...
+//   ]
+// }
+
+// One kernel's full report — kernel name + the columns the bench
+// driver produced for it. Same shape the report module already
+// hands the user, just packaged for serialization.
+export struct KernelReport {
+    string name;
+    Column[] columns;
+}
+
+// A snapshot's written axis is static instruction counts (`kernels`), which
+// are deterministic and diff cleanly; a `perf` section already in the file is
+// carried through. Timing runs go to SQLite (bench/results_db.phorm), where the
+// per-round values and the commit / flag / clock-pin context live.
+
+// =============================================================================
+// Serialization
+// =============================================================================
+
+// Build a {metric: count} JSON object for one MnemonicCounts. Mirrors
+// the field order in report.phorm's metric_label table so the file
+// diffs are stable across runs.
+function counts_to_json(MnemonicCounts c) -> JsonValue {
+    umap<string, JsonValue> m;
+    set(m, "lines",  json_int(c.lines));
+    set(m, "rol",    json_int(c.rol));
+    set(m, "ror",    json_int(c.ror));
+    set(m, "shl",    json_int(c.shl));
+    set(m, "shr",    json_int(c.shr));
+    set(m, "sar",    json_int(c.sar));
+    set(m, "mov",    json_int(c.mov));
+    set(m, "movzx",  json_int(c.movzx));
+    set(m, "lea",    json_int(c.lea));
+    set(m, "alu",    json_int(c.alu));
+    set(m, "add",    json_int(c.add));
+    set(m, "sub",    json_int(c.sub));
+    set(m, "and_",   json_int(c.and_));
+    set(m, "or_",    json_int(c.or_));
+    set(m, "xor_",   json_int(c.xor_));
+    set(m, "not_",   json_int(c.not_));
+    set(m, "cmp",    json_int(c.cmp));
+    set(m, "test",   json_int(c.test));
+    set(m, "jcc",    json_int(c.jcc));
+    set(m, "jmp",    json_int(c.jmp));
+    set(m, "call",   json_int(c.call));
+    set(m, "push",   json_int(c.push));
+    set(m, "pop",    json_int(c.pop));
+    set(m, "load",   json_int(c.load));
+    set(m, "store",  json_int(c.store));
+    return json_obj(m);
+}
+
+// One mnemonic count of a baseline file's object (0 when absent); a function's counts are
+// far inside an int.
+function _count(const JsonValue v, const string key) -> int {
+    return int(as_int_or(v[key], 0));
+}
+
+function counts_from_json(JsonValue v) -> MnemonicCounts {
+    MnemonicCounts c;
+    if (!is_object(v)) { return c; }
+    c.lines = _count(v, "lines");
+    c.rol   = _count(v, "rol");
+    c.ror   = _count(v, "ror");
+    c.shl   = _count(v, "shl");
+    c.shr   = _count(v, "shr");
+    c.sar   = _count(v, "sar");
+    c.mov   = _count(v, "mov");
+    c.movzx = _count(v, "movzx");
+    c.lea   = _count(v, "lea");
+    c.alu   = _count(v, "alu");
+    c.add   = _count(v, "add");
+    c.sub   = _count(v, "sub");
+    c.and_  = _count(v, "and_");
+    c.or_   = _count(v, "or_");
+    c.xor_  = _count(v, "xor_");
+    c.not_  = _count(v, "not_");
+    c.cmp   = _count(v, "cmp");
+    c.test  = _count(v, "test");
+    c.jcc   = _count(v, "jcc");
+    c.jmp   = _count(v, "jmp");
+    c.call  = _count(v, "call");
+    c.push  = _count(v, "push");
+    c.pop   = _count(v, "pop");
+    c.load  = _count(v, "load");
+    c.store = _count(v, "store");
+    return c;
+}
+
+function baseline_path(string tag) -> string {
+    string p = "bench/baselines/";
+    append(p, tag);
+    append(p, ".json");
+    return p;
+}
+
+// Parse a tagged baseline file into its raw root object, if it exists and
+// parses. Used by the two writers to carry the OTHER driver's section
+// through unchanged (counts and runtime are recorded by separate runs).
+function read_root(string tag) -> Optional<JsonValue> {
+    string path = baseline_path(tag);
+    if (!file_exists(path)) { return Optional<JsonValue>::none(); }
+    File f = file_open(path, "rb");
+    if (f.tag == File::error) { return Optional<JsonValue>::none(); }
+    string body = file_read_all(f);
+    file_close(f);
+    JsonResult<JsonValue> pr = json_parse(body);
+    if (pr.tag == JsonResult<JsonValue>::error) { return Optional<JsonValue>::none(); }
+    if (!is_object(pr.ok)) { return Optional<JsonValue>::none(); }
+    return Optional<JsonValue>::value(pr.ok);
+}
+
+// Serialize `root` to the tag's baseline path, creating the dir on demand.
+function write_root(string tag, JsonValue root) -> bool {
+    string dir = "bench/baselines";
+    if (!is_dir(dir)) {
+        FsResult<bool> mr = mkdir(dir);
+        if (mr.tag == FsResult<bool>::error) {
+            print(`bench: cannot create {dir}: {mr.error}`);
+            return false;
+        }
+    }
+    string body = pretty(root, 2);
+    string path = baseline_path(tag);
+    File f = file_open(path, "wb");
+    if (f.tag == File::error) {
+        print(`bench: cannot open {path}: {f.error}`);
+        return false;
+    }
+    file_write(f, body);
+    file_close(f);
+    return true;
+}
+
+
+// Record this machine and return its id. The snapshot stores only the HASH --
+// short, and one token to compare -- but a hash nobody can read is useless when
+// you later ask "what box produced these numbers?", so the raw description is
+// written alongside it as a sidecar file named by the id.
+//
+// Keyed by the hash, so it is written once per machine no matter how many
+// snapshots that machine records, and two people recording on identical hardware
+// land on the same file instead of duplicating it. Written only when absent:
+// the content is a pure function of the id, so re-writing could only churn.
+// Exported for the results database, which stores a machine ID: this is what
+// makes that ID resolvable to an actual description of the box.
+export function record_machine() -> string {
+    string id = machine_id();
+    string dir = "bench/baselines/machines";
+    if (!is_dir(dir)) {
+        FsResult<bool> mr = mkdir(dir);
+        if (mr.tag == FsResult<bool>::error) { return id; }   // id still usable
+    }
+    string path = dir + string("/") + id + string(".txt");
+    if (!file_exists(path)) {
+        File f = file_open(path, "wb");
+        if (f.tag == File::handle) {
+            // One fact per line for reading. cpu_info() joins with '|' because
+            // that form is what gets hashed; the hash input is deliberately NOT
+            // reformatted here, so the id stays stable regardless of how this
+            // file is laid out.
+            string body = replace_all(cpu_info(), "|", "\n");
+            file_write(f, body + string("\n") + os_name() + string("\n"));
+            file_close(f);
+        }
+    }
+    return id;
+}
+
+// Write the current run's reports as a tagged baseline. Returns true
+// on success; logs (but doesn't fail the bench) on write error so a
+// failed record doesn't blow up an otherwise-good run.
+export function write_baseline(string tag, KernelReport[] reports) -> bool {
+    JsonValue[] kernel_arr;
+    for reports: kr {
+        JsonValue[] col_arr;
+        for kr.columns: c {
+            umap<string, JsonValue> col_obj;
+            set(col_obj, "name",   json_str(c.name));
+            set(col_obj, "counts", counts_to_json(c.counts));
+            push(col_arr, json_obj(col_obj));
+        }
+        umap<string, JsonValue> kobj;
+        set(kobj, "name",    json_str(kr.name));
+        set(kobj, "columns", json_arr(col_arr));
+        push(kernel_arr, json_obj(kobj));
+    }
+
+    umap<string, JsonValue> root;
+    set(root, "tag",     json_str(tag));
+    set(root, "kernels", json_arr(kernel_arr));
+    Optional<JsonValue> prev = read_root(tag);
+    if (prev.tag == Optional<JsonValue>::value && contains(prev.value, "perf")) {
+        set(root, "perf", prev.value.Obj["perf"]);   // keep runtime numbers
+    }
+    return write_root(tag, json_obj(root));
+}
+
+// Read a tagged baseline. Returns the parsed reports; none() on miss
+// (file not found, parse error, etc.) with a diagnostic printed.
+export function read_baseline(string tag) -> Optional<KernelReport[]> {
+    string path = baseline_path(tag);
+    if (!file_exists(path)) {
+        print(`bench: no baseline at {path}`);
+        return Optional<KernelReport[]>::none();
+    }
+    File f = file_open(path, "rb");
+    if (f.tag == File::error) {
+        print(`bench: cannot open {path}: {f.error}`);
+        return Optional<KernelReport[]>::none();
+    }
+    string body = file_read_all(f);
+    file_close(f);
+
+    JsonResult<JsonValue> pr = json_parse(body);
+    if (pr.tag == JsonResult<JsonValue>::error) {
+        print(`bench: baseline {tag} parse failed: {pr.error}`);
+        return Optional<KernelReport[]>::none();
+    }
+    JsonValue root = pr.ok;
+    if (!is_object(root) || !contains(root, "kernels")) {
+        print(`bench: baseline {tag} missing 'kernels' field`);
+        return Optional<KernelReport[]>::none();
+    }
+    JsonValue ks = root.Obj["kernels"];
+    if (!is_array(ks)) {
+        print(`bench: baseline {tag} 'kernels' is not an array`);
+        return Optional<KernelReport[]>::none();
+    }
+
+    KernelReport[] out;
+    JsonValue[] kernel_arr = ks.Arr;
+    for kernel_arr: kjson {
+        KernelReport kr;
+        kr.name = as_string_or(kjson.Obj["name"], "");
+        JsonValue cols = kjson.Obj["columns"];
+        if (is_array(cols)) {
+            JsonValue[] col_arr = cols.Arr;
+            for col_arr: cjson {
+                Column c;
+                c.name   = as_string_or(cjson.Obj["name"], "");
+                c.counts = counts_from_json(cjson.Obj["counts"]);
+                // asm_text stays empty — baselines don't carry the
+                // raw asm (would balloon file size); diff is over
+                // counts only.
+                push(kr.columns, c);
+            }
+        }
+        push(out, kr);
+    }
+    return Optional<KernelReport[]>::value(out);
+}
+
+// =============================================================================
+// Diff rendering
+// =============================================================================
+
+// Print delta lines for one kernel × one column pair (cur vs base).
+// Only emits a line when at least one metric changed; otherwise
+// returns the empty string.
+function diff_column(string kernel_name, Column cur, Column base) -> string {
+    string out = "";
+    string[] names;
+    push(names, "lines"); push(names, "rol"); push(names, "ror");
+    push(names, "shl");   push(names, "shr"); push(names, "sar");
+    push(names, "mov");   push(names, "movzx"); push(names, "lea");
+    push(names, "alu");
+    push(names, "  add"); push(names, "  sub"); push(names, "  and");
+    push(names, "  or");  push(names, "  xor"); push(names, "  not");
+    push(names, "cmp");   push(names, "test");
+    push(names, "jcc");   push(names, "jmp");   push(names, "call");
+    push(names, "push");  push(names, "pop");
+    push(names, "load");  push(names, "store");
+
+    int[] cur_vals;  push_counts(cur.counts, cur_vals);
+    int[] base_vals; push_counts(base.counts, base_vals);
+
+    bool any_delta = false;
+    int n = int(len(cur_vals));
+    int i = 0;
+    while (i < n) {
+        int d = cur_vals[i] - base_vals[i];
+        if (d != 0) {
+            if (!any_delta) {
+                append(out, `  {kernel_name} / {cur.name}:\n`);
+                any_delta = true;
+            }
+            char sign = (d > 0) ? '+' : ' ';   // ' ' for negative is fine; the - is in the number
+            append(out, `    {names[i]}  {to_string(base_vals[i])} -> {to_string(cur_vals[i])}  ({sign}{to_string(d)})\n`);
+        }
+        ++i;
+    }
+    return out;
+}
+
+function push_counts(MnemonicCounts c, int[] dst) -> void {
+    push(dst, c.lines);
+    push(dst, c.rol);   push(dst, c.ror);
+    push(dst, c.shl);   push(dst, c.shr);   push(dst, c.sar);
+    push(dst, c.mov);   push(dst, c.movzx); push(dst, c.lea);
+    push(dst, c.alu);
+    push(dst, c.add);   push(dst, c.sub);   push(dst, c.and_);
+    push(dst, c.or_);   push(dst, c.xor_);  push(dst, c.not_);
+    push(dst, c.cmp);   push(dst, c.test);
+    push(dst, c.jcc);   push(dst, c.jmp);   push(dst, c.call);
+    push(dst, c.push);  push(dst, c.pop);
+    push(dst, c.load);  push(dst, c.store);
+}
+
+// Format a full diff report. The output's small when nothing changed
+// — just a "no regressions" line — and grows with the number of
+// per-cell deltas. The caller picks how to react (print, threshold,
+// fail the build, etc.).
+export function format_baseline_diff(string tag, KernelReport[] current, KernelReport[] baseline) -> string {
+    string out = "";
+    append(out, `Baseline diff vs '{tag}'\n`);
+    append(out, "========================\n");
+
+    bool any_change = false;
+    for current: cur_kr {
+        // Find the matching baseline kernel.
+        KernelReport base_kr;
+        bool found = false;
+        for baseline: bk {
+            if (bk.name == cur_kr.name) {
+                base_kr = bk;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            append(out, `  {cur_kr.name}: NEW (not in baseline)\n`);
+            any_change = true;
+            continue;
+        }
+        // Diff each column. Columns matched by name.
+        for cur_kr.columns: cur_col {
+            Column base_col;
+            bool col_found = false;
+            for base_kr.columns: bc {
+                if (bc.name == cur_col.name) {
+                    base_col = bc;
+                    col_found = true;
+                    break;
+                }
+            }
+            if (!col_found) {
+                append(out, `  {cur_kr.name} / {cur_col.name}: NEW column\n`);
+                any_change = true;
+                continue;
+            }
+            string col_diff = diff_column(cur_kr.name, cur_col, base_col);
+            if (!empty(col_diff)) {
+                append(out, col_diff);
+                any_change = true;
+            }
+        }
+    }
+    if (!any_change) {
+        append(out, "  (no codegen deltas — bit-for-bit identical to baseline)\n");
+    }
+    return out;
+}

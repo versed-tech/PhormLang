@@ -1,0 +1,127 @@
+// Self-test: actor receive takes its message through the one IR path coroutine recv()
+// uses. The runtime hands back the message word; an untimed receive() is an OWNED
+// temporary, so a discarded one drops its message, and the timed form replaces `*out`
+// only when a message arrives -- a timeout leaves the old value in place. The runner's
+// allocation ledger (0 live) is half of every check.
+import array;
+import string;
+import testkit;
+
+function mk4(int base) -> u8<4> {
+    u8<4> r;
+    for (int k = 0; k < 4; ++k) { r[k] = u8(base + k); }
+    return r;
+}
+function sum4(u8<4> b) -> int {
+    int s = 0;
+    for (int k = 0; k < 4; ++k) { s += b[k]; }
+    return s;
+}
+
+int g_str_len;
+int g_arr_sum;
+int g_discarded;
+int g_timeout_len;
+int g_got_len;
+int g_neg;
+int g_byte;
+int g_tenths;
+int g_tmo_int;
+int g_tmo_tenths;
+int g_tmo_buf;
+
+actor recv_str() receives string { string s = receive(); g_str_len = int(len(s)); }
+actor recv_arr() receives int[] { int[] a = receive(); g_arr_sum = a[0] + a[1]; }
+actor recv_discard() receives string { receive(); g_discarded = 1; }
+actor recv_tmo_str() receives string {
+    string dst = "an initial value long enough to live on the heap";
+    bool got = receive(&dst, 0);
+    g_timeout_len = got ? -1 : int(len(dst));
+    got = receive(&dst, 5000);
+    g_got_len = got ? int(len(dst)) : -1;
+}
+actor recv_int() receives int { g_neg = receive(); }
+actor recv_u8() receives u8 { g_byte = receive(); }
+actor recv_dbl() receives double { g_tenths = int(receive() * 10.0); }
+actor recv_tmo_int() receives int {
+    int v = 3;
+    if (receive(&v, 5000)) { g_tmo_int = v; }
+}
+actor recv_tmo_dbl() receives double {
+    double v = 0.0;
+    if (receive(&v, 5000)) { g_tmo_tenths = int(v * 10.0); }
+}
+actor recv_tmo_buf() receives u8<4> {
+    u8<4> v = mk4(0);
+    if (receive(&v, 5000)) { g_tmo_buf = sum4(v); }
+}
+
+function main() -> int {
+    expect_checks(13);
+    int fails = 0;
+
+    actor<recv_str>* a1 = spawn(recv_str);
+    send(a1, "a message long enough to live on the heap");
+    while (alive(a1)) { }
+    fails += eq_i("receive() of a string", g_str_len, 41);
+
+    actor<recv_arr>* a2 = spawn(recv_arr);
+    int[] v;
+    push(v, 4);
+    push(v, 5);
+    send(a2, move(v));
+    while (alive(a2)) { }
+    fails += eq_i("receive() of an int[]", g_arr_sum, 9);
+
+    actor<recv_discard>* a3 = spawn(recv_discard);
+    send(a3, "a discarded message long enough to live on the heap");
+    while (alive(a3)) { }
+    fails += eq_i("a discarded receive() drops its message", g_discarded, 1);
+
+    actor<recv_tmo_str>* a4 = spawn(recv_tmo_str);
+    sleep_ms(50);
+    send(a4, "the delivered message, also long enough for the heap");
+    while (alive(a4)) { }
+    fails += eq_i("a timed-out receive leaves *out unchanged", g_timeout_len, 48);
+    fails += eq_i("a delivered timed receive replaces *out", g_got_len, 52);
+
+    actor<recv_int>* a5 = spawn(recv_int);
+    send(a5, -7);
+    while (alive(a5)) { }
+    fails += eq_i("receive() of a negative int", g_neg, -7);
+
+    actor<recv_u8>* a6 = spawn(recv_u8);
+    send(a6, u8(200));
+    while (alive(a6)) { }
+    fails += eq_i("receive() of a u8", g_byte, 200);
+
+    actor<recv_dbl>* a7 = spawn(recv_dbl);
+    send(a7, 2.5);
+    while (alive(a7)) { }
+    fails += eq_i("receive() of a double", g_tenths, 25);
+
+    actor<recv_tmo_int>* a8 = spawn(recv_tmo_int);
+    send(a8, -9);
+    while (alive(a8)) { }
+    fails += eq_i("timed receive of a negative int", g_tmo_int, -9);
+
+    actor<recv_tmo_dbl>* a9 = spawn(recv_tmo_dbl);
+    send(a9, 1.5);
+    while (alive(a9)) { }
+    fails += eq_i("timed receive of a double", g_tmo_tenths, 15);
+
+    actor<recv_tmo_buf>* a10 = spawn(recv_tmo_buf);
+    send(a10, mk4(30));
+    while (alive(a10)) { }
+    fails += eq_i("timed receive of a u8<4>", g_tmo_buf, 30 * 4 + 6);
+
+    // A char* variable sent as a string: the CONVERSION's result moves, and the
+    // variable stays usable.
+    actor<recv_str>* a11 = spawn(recv_str);
+    char* c = "a char pointer converted to a string";
+    send(a11, c);
+    while (alive(a11)) { }
+    fails += eq_i("receive() of a converted char*", g_str_len, 36);
+    fails += eq_i("  and the char* is still usable", int(len(string(c))), 36);
+    return fails;
+}

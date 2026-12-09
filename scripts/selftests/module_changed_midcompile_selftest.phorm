@@ -1,0 +1,55 @@
+// module_changed_midcompile_selftest.phorm -- one compile builds one version of a module. The
+// dependency graph reads each module's source at the start; an actor's charging build reads its
+// module again at the program's link. A module edited in between was built twice, from two texts:
+// cacotopos's dev_viewer, compiled while dag.phorm was being edited, failed with "actor code reaches
+// 'array.Array@const Array<dag.DagNode>*', and this compile no longer holds its declaration" or with
+// a charging version's call target missing, and a quieter case compiled with the two versions mixed.
+// The program here rewrites its own module from a #run, which runs between the two reads, so the
+// edit lands there every time; the compile is refused, naming the module. me_value loops on its
+// argument and is not inlined, so the actor's call needs me_mod's charging build.
+import string;
+import fs;
+import testkit;
+import test_env;
+
+function write_program(const string dir) -> void {
+    must(write_text(join(dir, "me_mod.phorm"), "export #noinline function me_value(int n) -> int {
+    int s = 0;
+    for 0..n : i { s += i; }
+    return s;
+}
+"));
+    must(write_text(join(dir, "me_main.phorm"), `import string;
+import fs;
+import me_mod;
+function rewrite() -> int {{
+    write_text("{join(dir, "me_mod.phorm")}", "export function me_value(int n) -> int {{ return n * 99; }}\n");
+    return 1;
+}}
+const int REWROTE = #run {{ return rewrite(); }};
+int g_out = 0;
+actor me_worker() receives int {{ g_out = me_value(receive()); }}
+function main() -> int {{
+    actor<me_worker>* a = spawn(me_worker);
+    send(a, REWROTE * 5);
+    while (alive(a)) {{ }}
+    string out;
+    out << g_out;
+    print(out);
+    return 0;
+}}
+`));
+}
+
+function main() -> int {
+    expect_checks(2);
+    int fails = 0;
+    const string dir = scratch_dir("module_changed_midcompile");
+    write_program(dir);
+    const PhormRun r = run_phorm(["-O2", join(dir, "me_main.phorm")]);
+    fails += ok(`the compile is refused, not run (it would print 10 from the old text, 495 from the new: {r.out})`,
+                r.ran && r.exitCode != 0);
+    fails += ok(`naming the module that changed: {r.err}`, contains(r.err, "module 'me_mod' changed while this compile was running"));
+    must(remove_all(dir));
+    return fails;
+}

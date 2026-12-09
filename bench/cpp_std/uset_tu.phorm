@@ -1,0 +1,53 @@
+// uset_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for uset,
+// matched operation-for-operation against uset_tu.cpp.
+//
+// The exerciser body lives in `exercise_uset.phorm`; this file contributes only the RUNGS and
+// the calls that specialize over them.
+//
+// THE RUNGS ARE ELEMENT TYPES, back to the axis array/deque/small_array use -- a set has one
+// type parameter where umap has two. Two integer widths, which select different `hash`
+// overloads, plus a MANAGED user-hashable struct, which is the shape that forces the
+// relocate and destroy paths and the one on the vacated-slot path.
+//
+// IMPORTS ONLY `uset` (which pulls array + hash + memory + umap) and `hash` for `hash_mix`,
+// NOT `std` -- the fairness requirement a C++ TU imposes by only paying for the headers it
+// includes. That is also why `main` returns its accumulator instead of printing it.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with uset_tu.cpp: same rungs, same order.
+import uset;
+import hash;
+import exercise_uset;
+
+struct HKey {
+    int a;
+    int[] tags;
+};
+
+operator == (const HKey x, const HKey y) -> bool { return x.a == y.a; }
+
+// HASHABLE is DERIVED from registering a `hash` taking exactly this type.
+function hash(const HKey k) -> size_t { return hash_mix(k.a); }
+
+function main() -> int {
+    int[] ai;
+    u64[] au;
+    HKey[] ak;
+    for 0..(USET_N + 1) : i {
+        push(ai, int(i));
+        push(au, u64(i));
+        HKey k;
+        k.a = int(i);
+        push(k.tags, int(i));
+        push(ak, k);
+    }
+
+    size_t acc = 0;
+    acc += exercise_uset(ai);            // int element
+    acc += exercise_uset(au);            // u64 element: a different hash overload
+    acc += exercise_uset(ak);            // MANAGED, user-hashable element
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form".
+    // `exercise_uset` returns 293 for every element type, so three rungs give 879.
+    return int(acc) - 879;
+}

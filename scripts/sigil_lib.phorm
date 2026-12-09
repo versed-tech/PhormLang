@@ -1,0 +1,5 @@
+import string;
+
+#literal foo // lambda (char* body, char* suffix) -> Syntax {
+    return parse_expr(body);
+}

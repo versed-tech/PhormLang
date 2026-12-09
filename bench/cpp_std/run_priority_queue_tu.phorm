@@ -1,0 +1,99 @@
+// run_priority_queue_tu.phorm -- EXECUTION timing for the ported priority_queue, matched
+// against run_priority_queue_tu.cpp. Same contract and protocol as run_tu.phorm.
+//
+// Separate from priority_queue_tu.phorm because the two measurements want opposite things. The
+// compile-time TU imports `priority_queue` and nothing else, or its number is mostly fixed
+// cost. This one imports std freely: nothing here affects the timed region.
+//
+// THREE WORKLOADS, and none of them is a `traverse`:
+//
+//   lifecycle -- the full exerciser in a loop. Allocation-dominated, and the two sides do NOT
+//                share an allocator, so this row is "container PLUS its allocator" and is NOT
+//                evidence about codegen.
+//
+//   push      -- n pushes into a RESERVED queue, so the timed region allocates nothing. Each
+//                push is one array append plus a sift-up, and a sift-up is a loop of
+//                COMPARISONS -- which for this container means a loop of INDIRECT CALLS
+//                through the stored closure. That is the codegen question here.
+//
+//   pop       -- n pops from a prebuilt heap. The sift-down half, and the more comparison-
+//                heavy one: _heap_adjust_c walks the hole to the bottom at one comparison per
+//                level and then sifts back up, so a pop costs about log2(n) indirect calls
+//                against a push's usually-one.
+//
+// THERE IS NO `traverse` ROW because a heap has no traversal order worth walking: reading the
+// backing array in index order is reading an Array<T>, which run_tu already measures, and it
+// would say nothing about this container. The rows that matter are the two that drive the
+// comparator.
+//
+// THE COMPARATOR IS THE POINT, and it is why this row is worth having at all. Both sides store
+// the comparator as a VALUE (a closure with a heap environment), not as a template parameter,
+// so every comparison is an indirect call on both sides. std::priority_queue takes its
+// comparator as a TYPE and inlines the comparison away; porting it that way would have handed
+// the C++ column an inlined integer compare where Phorm performs a call, which is the single
+// biggest way this row could be made to lie. See priority_queue.hpp.
+//
+// Kept in lockstep with run_priority_queue_tu.cpp: same element type, same workloads, same
+// order.
+import std;
+import exercise_priority_queue;
+import tu_iters;
+
+// Matches run_tu's element count so the containers' rows stay comparable.
+const size_t HEAP_N = 4096;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle = iters_for(&iters, "lifecycle");
+    size_t n_push      = iters_for(&iters, "push");
+    size_t n_pop       = iters_for(&iters, "pop");
+
+    // The element ladder the exerciser wants: 64 distinct values in increasing order.
+    int[] elems;
+    for 0..PQ_N : i { push(elems, int(i)); }
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise_priority_queue(elems); }
+    double usA = timer_elapsed_us(t0);
+
+    // Scrambled input, built OUTSIDE the timed regions: a stride coprime with HEAP_N visits
+    // every value once, so the sift paths are driven in both directions rather than pushing an
+    // already-sorted run (which makes every push a new maximum and exercises one branch).
+    int[] vals;
+    for 0..HEAP_N : i { push(vals, int((i * 1027) % HEAP_N)); }
+
+    // PUSH: reserved up front so the timed region allocates nothing.
+    size_t pushSum = 0;
+    auto t1 = timer_start();
+    for 0..n_push : it {
+        priority_queue<int> pq = priority_queue<int>();
+        reserve(&pq, HEAP_N);
+        for 0..HEAP_N : i { push(&pq, vals[i]); }
+        pushSum += len(&pq);
+    }
+    double usB = timer_elapsed_us(t1);
+
+    // POP: the heap is rebuilt outside the clock each round, and only the draining is timed.
+    size_t popSum = 0;
+    auto t2 = timer_start();
+    double rebuildUs = 0.0;
+    for 0..n_pop : it {
+        auto tr = timer_start();
+        priority_queue<int> pq = vals;   // Floyd, O(n), outside the count
+        rebuildUs += timer_elapsed_us(tr);
+        for 0..HEAP_N : i {
+            popSum += *top(&pq);
+            pop(&pq);
+        }
+    }
+    double usC = timer_elapsed_us(t2) - rebuildUs;
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT push {usB}`);
+    print(`BENCHRESULT pop {usC}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM push {pushSum}`);
+    print(`CHECKSUM pop {popSum}`);
+    return 0;
+}

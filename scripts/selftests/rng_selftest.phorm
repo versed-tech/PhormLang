@@ -1,0 +1,168 @@
+// Self-test: rng module (splitmix/xoshiro PRNG). Property-based -- exact
+// outputs are algorithm-specific, but determinism and bounds are contractual.
+import rng;
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // Determinism: identical seeds must yield identical sequences.
+    Rng a; seed(&a, 12345);
+    Rng b; seed(&b, 12345);
+    bool deterministic = true;
+    for 0..16 : i {
+        if (next(&a) != next(&b)) { deterministic = false; break; }
+    }
+    fails += ok("determinism (same seed, same sequence)", deterministic);
+
+    // next_int(lo, hi) is inclusive on both ends.
+    Rng c; seed(&c, 7);
+    bool intInRange = true;
+    for 0..200 : i {
+        int x = next_int(&c, 10, 20);
+        if (x < 10 || x > 20) { intInRange = false; break; }
+    }
+    fails += ok("next_int in [10,20]", intInRange);
+
+    // next_below(n) is in [0, n), at n = 1 always 0, and as close to uniform as a
+    // chi-square with 6 degrees of freedom says (22.46 is its 0.999 quantile).
+    Rng nb; seed(&nb, 31);
+    bool belowInRange = true;
+    for 0..1000 : i {
+        if (next_below(&nb, 7) >= 7 || next_below(&nb, 1) != 0) { belowInRange = false; break; }
+    }
+    fails += ok("next_below in [0,n)", belowInRange);
+    i64<7> hits;
+    for 0..7 : i { hits[i] = 0; }
+    for 0..70000 : i { hits[i64(next_below(&nb, 7))] += 1; }
+    double chi = 0.0;
+    for 0..7 : i { chi += double(hits[i] - 10000) * double(hits[i] - 10000) / 10000.0; }
+    fails += ok("next_below uniform (chi-square)", chi < 22.46);
+
+    // shuffle: a permutation, reproducible from the seed, and element 0 lands in each of the
+    // 5 places about equally often (chi-square, 4 degrees of freedom, 0.999 quantile 18.47).
+    Rng sa; seed(&sa, 5);
+    Rng sb; seed(&sb, 5);
+    i64<10> p;
+    i64<10> q;
+    for 0..10 : i { p[i] = i; q[i] = i; }
+    shuffle(&sa, 10, &p[0]);
+    shuffle(&sb, 10, &q[0]);
+    bool permutation = true;
+    bool sameOrder = true;
+    for 0..10 : v {
+        int seen = 0;
+        for 0..10 : i { if (p[i] == v) { seen += 1; } }
+        if (seen != 1) { permutation = false; }
+        if (p[v] != q[v]) { sameOrder = false; }
+    }
+    fails += ok("shuffle is a permutation", permutation);
+    fails += ok("shuffle reproducible from the seed", sameOrder);
+    i64<5> at;
+    for 0..5 : i { at[i] = 0; }
+    i64<5> s;
+    for 0..50000 : t {
+        for 0..5 : i { s[i] = i; }
+        shuffle(&sa, 5, &s[0]);
+        for 0..5 : i { if (s[i] == 0) { at[i] += 1; } }
+    }
+    double chiAt = 0.0;
+    for 0..5 : i { chiAt += double(at[i] - 10000) * double(at[i] - 10000) / 10000.0; }
+    fails += ok("shuffle uniform (chi-square)", chiAt < 18.47);
+
+    // next_double in [0, 1).
+    Rng d; seed(&d, 99);
+    bool doubleInRange = true;
+    for 0..200 : i {
+        double v = next_double(&d);
+        if (v < 0.0 || v >= 1.0) { doubleInRange = false; break; }
+    }
+    fails += ok("next_double in [0,1)", doubleInRange);
+
+    // A different seed should not produce the same first draw as `a`'s seed.
+    Rng e; seed(&e, 999);
+    Rng f; seed(&f, 12345);
+    fails += ok("distinct seeds -> distinct first draw", next(&e) != next(&f));
+
+    // next_float in [0, 1).
+    Rng g; seed(&g, 12345);
+    bool floatInRange = true;
+    for 0..100 : i {
+        float v = next_float(&g);
+        if (v < 0.0f || v >= 1.0f) { floatInRange = false; break; }
+    }
+    fails += ok("next_float in [0,1)", floatInRange);
+
+    // next_bool at the probability extremes is deterministic.
+    Rng h; seed(&h, 42);
+    bool alwaysFalse = true;
+    for 0..100 : i { if (next_bool(&h, 0.0)) { alwaysFalse = false; break; } }
+    fails += ok("next_bool(0.0) always false", alwaysFalse);
+
+    Rng k; seed(&k, 42);
+    bool alwaysTrue = true;
+    for 0..100 : i { if (!next_bool(&k, 1.0)) { alwaysTrue = false; break; } }
+    fails += ok("next_bool(1.0) always true", alwaysTrue);
+
+    // next_normal: standard normal -> mean near 0, variance near 1.
+    Rng m; seed(&m, 42);
+    double sum = 0.0; double sumSq = 0.0;
+    for 0..10000 : i {
+        double x = next_normal(&m);
+        sum += x; sumSq += x * x;
+    }
+    double mean = sum / 10000.0;
+    double variance = sumSq / 10000.0 - mean * mean;
+    fails += ok("next_normal mean near 0", mean > -0.1 && mean < 0.1);
+    fails += ok("next_normal variance near 1", variance > 0.8 && variance < 1.2);
+
+    // Mt19937 IS a specific algorithm, so its outputs are exact. std::mt19937's check from the C++
+    // standard ([rand.predef]): the 10000th output of the default seed 5489 is 4123659995.
+    {
+        Mt19937 t = 5489;
+        u32 last = 0;
+        for 0..10000 : _ { last = next_u32(&t); }
+        fails += eq_u64("std::mt19937 (5489), 10000th output", last, 4123659995);
+    }
+    // Python's random.Random(seed).getrandbits(32), three draws (Python 3.14), one-word and
+    // two-word keys.
+    {
+        const u64<4> seeds = [0, 1, 12345, 1099511627783];
+        const u64<12> want = [3626764237, 1654615998, 3255389356, 577090037, 2444712010, 3639700191,
+                              1789368711, 3146859322, 43676229, 2635837658, 3209733218, 3500038837];
+        for seeds : s, i {
+            Mt19937 py = mt19937_python(s);
+            for 0..3 : k {
+                string what = "Python random.Random(";
+                what << s << ") draw " << k;
+                fails += eq_u64(what, next_u32(&py), want[i * 3 + k]);
+            }
+        }
+    }
+    // random.Random(3)._randbelow(7), eight draws; random.Random(s).shuffle(list(range(10))).
+    {
+        Mt19937 py = mt19937_python(3);
+        const u64<8> below = [1, 4, 4, 1, 2, 4, 3, 5];
+        for below : w, k {
+            string what = "Python _randbelow(7) draw ";
+            what << k;
+            fails += eq_u64(what, python_randbelow(&py, 7), w);
+        }
+        const i64<30> shuffled = [7, 8, 1, 5, 3, 4, 2, 0, 9, 6, 6, 8, 9, 7, 5, 3, 0, 4, 1, 2, 5, 9, 3, 4, 6, 7, 2, 8, 1, 0];
+        for 0..3 : s {
+            Mt19937 sh = mt19937_python(s);
+            i64<10> p = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            python_shuffle(&sh, 10, &p[0]);
+            bool same = true;
+            for p : v, k {
+                if (v != shuffled[s * 10 + k]) { same = false; }
+            }
+            string what = "Python shuffle of range(10), seed ";
+            what << s;
+            fails += ok(what, same);
+        }
+    }
+
+    return fails;
+}

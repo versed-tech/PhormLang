@@ -1,0 +1,58 @@
+import array;
+import string;
+import io;
+
+// Simple echo server - single read/write, no loop
+
+function main() -> int {
+    int port = 9999;
+    print(`Starting simple echo server on port {port}...`);
+
+    Socket listenSock = listen(port);
+    if (listenSock.tag == Socket::error) {
+        print(`Failed to listen: {listenSock.error}`);
+        return 1;
+    }
+
+    print(`Listening. Waiting for connection...`);
+
+    Socket clientSock = accept(listenSock);
+    if (clientSock.tag == Socket::error) {
+        print(`Accept failed: {clientSock.error}`);
+        close_socket(listenSock);
+        return 2;
+    }
+
+    print(`Client connected!`);
+
+    char[] buffer;
+    reserve(buffer, 1024);
+
+    print(`Reading...`);
+    SocketRW readResult = io_read(clientSock, begin(buffer), 1024);
+
+    if (readResult.tag == SocketRW::error) {
+        print(`Read error: {readResult.error}`);
+        close_socket(clientSock);
+        close_socket(listenSock);
+        return 3;
+    }
+
+    int bytesRead = readResult.bytes;
+    print(`Read {bytesRead} bytes`);
+
+    if (bytesRead > 0) {
+        print(`Writing...`);
+        SocketRW writeResult = io_write(clientSock, begin(buffer), bytesRead);
+        if (writeResult.tag == SocketRW::error) {
+            print(`Write error: {writeResult.error}`);
+        } else {
+            print(`Wrote {writeResult.bytes} bytes`);
+        }
+    }
+
+    close_socket(clientSock);
+    close_socket(listenSock);
+    print(`Done.`);
+    return 0;
+}

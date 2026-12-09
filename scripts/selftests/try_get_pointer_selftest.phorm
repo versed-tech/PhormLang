@@ -1,0 +1,36 @@
+// `try_get` through a POINTER to an enum. Member access auto-derefs, so the checker
+// accepted `try_get(q.square, &v)` for `Shape* q` -- and IRGen then threw
+// "__enum_tag_check first argument must be an enum", because the desugar's temporary is
+// the pointer. Covers a local pointer, a pointer parameter, and a struct payload.
+import pair;
+import testkit;
+
+enum Shape { circle(int), square(int) };
+struct Pair { int a; int b; };
+enum Boxed { none, pair(Pair) };
+
+function via_param(Shape* p) -> int {
+    int v = 0;
+    if (try_get(p.circle, &v)) { return 1000 + v; }
+    if (try_get(p.square, &v)) { return 2000 + v; }
+    return -1;
+}
+
+function main() -> int {
+    int fails = 0;
+    Shape s = Shape::square(7);
+    Shape* q = &s;
+    int v = 0;
+    fails += eq_i("matching variant through a pointer", try_get(q.square, &v) ? 1 : 0, 1);
+    fails += eq_i("its payload", v, 7);
+    fails += eq_i("other variant through a pointer", try_get(q.circle, &v) ? 1 : 0, 0);
+    Shape c = Shape::circle(3);
+    fails += eq_i("pointer parameter, square", via_param(&s), 2007);
+    fails += eq_i("pointer parameter, circle", via_param(&c), 1003);
+    Boxed bx = Boxed::pair(Pair{4, 5});
+    Boxed* bp = &bx;
+    Pair got;
+    fails += eq_i("struct payload through a pointer", try_get(bp.pair, &got) ? 1 : 0, 1);
+    fails += eq_i("its fields", got.a * 10 + got.b, 45);
+    return fails;
+}

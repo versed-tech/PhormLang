@@ -1,0 +1,15 @@
+[package]
+name = "regex_oracle"
+version = "0.1.0"
+edition = "2021"
+
+# Reference oracle for the Phorm native-regex differential corpus. rust-regex
+# is a leftmost-first Thompson engine -- the same semantics regex_native
+# targets -- so it is the correct cross-check for the corpus (PCRE2 is the
+# in-harness oracle; V8/Node is a backtracker that diverges on degenerate
+# empty-quantifier cases like /(|a)*/ and must NOT be used here).
+[dependencies]
+regex = "1"
+
+[profile.release]
+opt-level = 3

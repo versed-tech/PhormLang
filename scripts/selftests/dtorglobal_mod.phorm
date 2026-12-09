@@ -1,0 +1,45 @@
+// Fixture for globals_selftest: the TYPE half.
+//
+// The shape that matters is a struct with BOTH an owning field AND a
+// user-written destructor. That pairing is what makes its teardown a GLUE
+// function (`__dtor_Held`, which runs the field) that in turn CALLs the user
+// form (`destructor@Held*`) -- two functions, in this module, one calling the
+// other.
+//
+// The global that holds one lives in `dtorglobal_holder`, and the program that
+// imports it is the self-test. Three units, because the defect this pins needs
+// all three: the body is produced HERE, the teardown runs from THERE, and the
+// consumer is a third registry that has to resolve one against the other.
+import std;
+
+export struct Held {
+    int v;
+    string name;   // an owning field: this is what makes the teardown glue
+};
+
+destructor Held {
+    // DELIBERATELY NOT EMPTY. A destructor that does nothing is one a future
+    // optimisation may reasonably decline to emit, and this fixture would then
+    // stop testing anything without ever saying so.
+    this.v = 0;
+}
+
+export function Held(int v, string name) -> Held {
+    Held h;
+    h.v = v;
+    h.name = name;
+    return h;
+}
+
+// A GLOBAL OF ITS OWN SPECIALIZATION of the same template the holder uses: two
+// specializations of one template, in two modules, one importing the other (as
+// `gl_kit`'s `stable_array<WndProcState,4>` and `ui_app`'s
+// `stable_array<AppWindow,4>` are). This is coverage of the arrangement, not a
+// pin: the holder's `Shelved` global is the shape that pins a defect.
+stable_array<Held, 2> _own;
+
+export function own_push(int v) -> size_t {
+    Held* slot = push_empty(_own);
+    slot.v = v;
+    return len(_own);
+}

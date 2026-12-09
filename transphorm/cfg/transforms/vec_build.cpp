@@ -1,0 +1,242 @@
+#include <transphorm/cfg/transforms/vec_build.h>
+
+#include <inphorm/ir_ops.h>          // opToString
+#include <inphorm/vreg.h>            // kXmmBytes, kYmmBytes, vecWidth
+
+#include <transphorm/ir_instruction.h>
+#include <transphorm/ir_operand_shape.h>   // requireXmmRdRs1: vop's op fixes its classes
+#include <transphorm/op_registry.h>   // OpRegistry::NOP
+#include <transphorm/target_isa.h>    // targetIsa().level: packedMinMaxOf's qword forms
+
+#include <transphorm/cfg/vreg_minter.h>
+
+#include <stdexcept>
+#include <string>
+
+Instruction vop(Op op, VReg rd, VReg rs1, VReg rs2, uint8_t size) {
+    opshape::requireXmmRdRs1(op, "vop");
+    Instruction v{op};
+    v.rd = rd;
+    v.rs1 = rs1;
+    v.rs2 = rs2;
+    v.size = size;
+    return v;
+}
+
+Instruction vcmpk(Op op, VReg kd, VReg a, VReg b, uint8_t size, int64_t pred) {
+    if (opshape::fixedRdClass(op) != opshape::Cls::Mask || opshape::fixedRs1Class(op) != opshape::Cls::Xmm)
+        throw std::logic_error(std::string("vcmpk: ") + opToString(op) + " is no compare of vectors into a mask");
+    Instruction v{op};
+    v.rd = kd;
+    v.rs1 = a;
+    v.rs2 = b;
+    v.size = size;
+    v.imm = pred;
+    return v;
+}
+
+// `op` of a and b at `size` bytes with an imm8 selector.
+static Instruction vopImm(Op op, VReg rd, VReg a, VReg b, uint8_t size, int64_t imm) {
+    Instruction v = vop(op, rd, a, b, size);
+    v.imm = imm;
+    return v;
+}
+
+std::vector<VReg> emitTranspose(const std::vector<VReg>& rows, bool f64, VRegMinter& minter,
+                                std::vector<Instruction>& out) {
+    const size_t vf = f64 ? 4 : 8;
+    if (rows.size() != vf)
+        throw std::logic_error("emitTranspose: " + std::to_string(rows.size()) + " rows for a " +
+                               std::to_string(vf) + "-lane block");
+    auto push = [&](Instruction v) {
+        out.push_back(v);
+        return v.rd;
+    };
+    auto mint = [&] { return minter.mintVector(kYmmBytes); };
+    // The pairs: each 128-bit half of t holds two rows' elements interleaved.
+    const Op lo = f64 ? Op::VUNPCKLPD_RR : Op::VUNPCKLPS_RR;
+    const Op hi = f64 ? Op::VUNPCKHPD_RR : Op::VUNPCKHPS_RR;
+    std::vector<VReg> t;
+    for (size_t i = 0; i < vf; i += 2) {
+        t.push_back(push(vop(lo, mint(), rows[i], rows[i + 1], kYmmBytes)));
+        t.push_back(push(vop(hi, mint(), rows[i], rows[i + 1], kYmmBytes)));
+    }
+    // f32: four rows' elements per half (s), each half then one 4x4 block of the result.
+    std::vector<VReg> s = t;
+    if (!f64) {
+        s.clear();
+        for (size_t g = 0; g < 2; ++g) {   // rows 0-3, rows 4-7
+            const VReg* q = &t[g * 4];
+            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[0], q[2], kYmmBytes, 0x44)));
+            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[0], q[2], kYmmBytes, 0xEE)));
+            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[1], q[3], kYmmBytes, 0x44)));
+            s.push_back(push(vopImm(Op::VSHUFPS_RRRI, mint(), q[1], q[3], kYmmBytes, 0xEE)));
+        }
+    }
+    // The halves: column j < vf/2 from the low halves of the first and second row groups,
+    // column j + vf/2 from their high halves.
+    const size_t h = vf / 2;
+    std::vector<VReg> cols(vf, NO_REG);
+    for (size_t j = 0; j < h; ++j) {
+        // f64: s = t = {lo01, hi01, lo23, hi23}; the pair for column j is (s[j], s[j + 2]).
+        // f32: s = {c0..c3 of rows 0-3, c0..c3 of rows 4-7}; the pair is (s[j], s[j + 4]).
+        const VReg a = s[j];
+        const VReg b = s[j + h];
+        cols[j] = push(vopImm(Op::VPERM2F128_RRRI, mint(), a, b, kYmmBytes, 0x20));
+        cols[j + h] = push(vopImm(Op::VPERM2F128_RRRI, mint(), a, b, kYmmBytes, 0x31));
+    }
+    return cols;
+}
+
+VReg emitAssembleLanes(const std::vector<VReg>& lanes, bool f64, VRegMinter& minter,
+                       std::vector<Instruction>& out) {
+    const size_t vf = f64 ? 4 : 8;
+    if (lanes.size() != vf)
+        throw std::logic_error("emitAssembleLanes: " + std::to_string(lanes.size()) + " lanes for " +
+                               std::to_string(vf));
+    auto push = [&](Instruction v) {
+        out.push_back(v);
+        return v.rd;
+    };
+    std::vector<VReg> pairs;
+    for (size_t i = 0; i < vf; i += 2)
+        pairs.push_back(push(vop(f64 ? Op::VUNPCKLPD_RR : Op::VUNPCKLPS_RR, minter.mintVector(kXmmBytes), lanes[i],
+                                 lanes[i + 1], kXmmBytes)));
+    std::vector<VReg> halves = pairs;   // f64: one pair a half
+    if (!f64) {
+        halves.clear();
+        for (size_t i = 0; i < pairs.size(); i += 2)
+            halves.push_back(push(vopImm(Op::VSHUFPS_RRRI, minter.mintVector(kXmmBytes), pairs[i], pairs[i + 1], kXmmBytes, 0x44)));
+    }
+    return push(vopImm(Op::VINSERTF128_RRRI, minter.mintVector(kYmmBytes), halves[0], halves[1], kYmmBytes, 1));
+}
+
+VReg emitExtractLane(VReg v, int lane, bool f64, VRegMinter& minter, std::vector<Instruction>& out) {
+    const int perHalf = f64 ? 2 : 4;
+    if (lane < 0 || lane >= 2 * perHalf) throw std::logic_error("emitExtractLane: lane " + std::to_string(lane));
+    VReg half = v;
+    if (lane >= perHalf) {
+        Instruction top = vop(Op::VEXTRACTF128_RRI, minter.mintVector(kXmmBytes), v, NO_REG, kYmmBytes);
+        top.imm = 1;
+        out.push_back(top);
+        half = top.rd;
+    }
+    const int k = lane % perHalf;
+    if (k == 0) return half;
+    const Instruction e = f64 ? vop(Op::VUNPCKHPD_RR, minter.mintVector(kXmmBytes), half, half, kXmmBytes)
+                              : vopImm(Op::VSHUFPS_RRRI, minter.mintVector(kXmmBytes), half, half, kXmmBytes, k);
+    out.push_back(e);
+    return e.rd;
+}
+
+Instruction broadcastInto(VReg rd, VReg scalar, bool f64) {
+    Instruction b{f64 ? Op::VBROADCASTSD_RR : Op::VBROADCASTSS_RR};
+    b.rd = rd;
+    b.rs1 = scalar;
+    b.size = static_cast<uint8_t>(vecWidth(rd.bytes()));
+    return b;
+}
+
+Op packedShiftImmOf(Op scalarShift, int laneBytes) {
+    const int lane = laneBytes == 2 ? 0 : laneBytes == 4 ? 1 : laneBytes == 8 ? 2 : -1;
+    if (lane < 0) return OpRegistry::NOP;
+    static const Op sll[3] = {Op::VPSLLW_RRI, Op::VPSLLD_RRI, Op::VPSLLQ_RRI};
+    static const Op srl[3] = {Op::VPSRLW_RRI, Op::VPSRLD_RRI, Op::VPSRLQ_RRI};
+    static const Op sra[3] = {Op::VPSRAW_RRI, Op::VPSRAD_RRI, OpRegistry::NOP};
+    switch (scalarShift) {
+        case Op::SHL_RI: return sll[lane];
+        case Op::SHR_RI: return srl[lane];
+        case Op::SAR_RI: return sra[lane];
+        default: return OpRegistry::NOP;
+    }
+}
+
+bool isPackedShiftImm(Op op) {
+    switch (op) {
+        case Op::VPSLLW_RRI: case Op::VPSLLD_RRI: case Op::VPSLLQ_RRI:
+        case Op::VPSRLW_RRI: case Op::VPSRLD_RRI: case Op::VPSRLQ_RRI:
+        case Op::VPSRAW_RRI: case Op::VPSRAD_RRI: case Op::VPSRAQ_RRI:
+            return true;
+        default:
+            return false;
+    }
+}
+
+Op packedMinMaxOf(int laneBytes, bool max, bool isUnsigned) {
+    if (laneBytes == 4)
+        return max ? (isUnsigned ? Op::VPMAXUD_RR : Op::VPMAXSD_RR) : (isUnsigned ? Op::VPMINUD_RR : Op::VPMINSD_RR);
+    if (laneBytes == 8 && targetIsa().level >= 4)
+        return max ? (isUnsigned ? Op::VPMAXUQ_RR : Op::VPMAXSQ_RR) : (isUnsigned ? Op::VPMINUQ_RR : Op::VPMINSQ_RR);
+    return OpRegistry::NOP;
+}
+
+bool isPlainFpMove(Op op) {
+    return op == Op::MOVSD_RM || op == Op::MOVSD_MR || op == Op::MOVSS_RM || op == Op::MOVSS_MR;
+}
+
+Op broadcastLoadOf(Op op) {
+    switch (op) {
+        case Op::MOVSD_RM: return Op::VBROADCASTSD_RM;
+        case Op::MOVSS_RM: return Op::VBROADCASTSS_RM;
+        default: throw std::logic_error(std::string("broadcastLoadOf: not a plain FP load: ") + opToString(op));
+    }
+}
+
+Op packedMoveOf(Op op) {
+    switch (op) {
+        case Op::MOVSD_RM: return Op::VMOVUPD_RM;
+        case Op::MOVSS_RM: return Op::VMOVUPS_RM;
+        case Op::MOVSD_MR: return Op::VMOVUPD_MR;
+        case Op::MOVSS_MR: return Op::VMOVUPS_MR;
+        default: throw std::logic_error(std::string("packedMoveOf: not a plain FP access: ") + opToString(op));
+    }
+}
+
+Op packedOf(Op op) {
+    switch (op) {
+        case Op::ADDSD_RR: return Op::VADDPD_RR;
+        case Op::SUBSD_RR: return Op::VSUBPD_RR;
+        case Op::MULSD_RR: return Op::VMULPD_RR;
+        case Op::DIVSD_RR: return Op::VDIVPD_RR;
+        case Op::SQRTSD_RR: return Op::VSQRTPD_RR;
+        case Op::ROUNDSD_RRI: return Op::VROUNDPD_RI;   // the mode rides in imm
+        case Op::FMA_SD_RRR: return Op::FMA_PD_RRR;
+        case Op::ADDSS_RR: return Op::VADDPS_RR;
+        case Op::SUBSS_RR: return Op::VSUBPS_RR;
+        case Op::MULSS_RR: return Op::VMULPS_RR;
+        case Op::DIVSS_RR: return Op::VDIVPS_RR;
+        case Op::SQRTSS_RR: return Op::VSQRTPS_RR;
+        case Op::ROUNDSS_RRI: return Op::VROUNDPS_RI;
+        case Op::FMA_SS_RRR: return Op::FMA_PS_RRR;
+        case Op::ANDPD_RR: return Op::VANDPD_RR;    // lane-neutral: both widths' sign masks
+        case Op::ORPD_RR: return Op::VORPD_RR;
+        case Op::XORPD_RR: return Op::VXORPD_RR;
+        case Op::VCMPSD_RRRI: return Op::VCMPPD_RRRI;
+        case Op::VCMPSS_RRRI: return Op::VCMPPS_RRRI;
+        case Op::VBLENDVPD_RR: return Op::VBLENDVPD_RR;
+        case Op::VBLENDVPS_RR: return Op::VBLENDVPS_RR;
+        case Op::MAXSD_RR: return Op::VMAXPD_RR;    // if-conversion's max / min: the packed
+        case Op::MINSD_RR: return Op::VMINPD_RR;    // forms answer a NaN or a signed zero
+        case Op::MAXSS_RR: return Op::VMAXPS_RR;    // the same way, lane for lane
+        case Op::MINSS_RR: return Op::VMINPS_RR;
+        default: return OpRegistry::NOP;
+    }
+}
+
+bool packedIsF64(Op packed) {
+    switch (packed) {
+        case Op::VADDPD_RR: case Op::VSUBPD_RR: case Op::VMULPD_RR: case Op::VDIVPD_RR:
+        case Op::VSQRTPD_RR: case Op::VROUNDPD_RI: case Op::FMA_PD_RRR:
+        case Op::VCMPPD_RRRI: case Op::VBLENDVPD_RR: case Op::VMAXPD_RR: case Op::VMINPD_RR:
+            return true;
+        case Op::VADDPS_RR: case Op::VSUBPS_RR: case Op::VMULPS_RR: case Op::VDIVPS_RR:
+        case Op::VSQRTPS_RR: case Op::VROUNDPS_RI: case Op::FMA_PS_RRR:
+        case Op::VCMPPS_RRRI: case Op::VBLENDVPS_RR: case Op::VMAXPS_RR: case Op::VMINPS_RR:
+            return false;
+        default: throw std::logic_error(std::string("packedIsF64: not a packed FP op: ") + opToString(packed));
+    }
+}
+
+bool packedIsLaneNeutral(Op packed) {
+    return packed == Op::VANDPD_RR || packed == Op::VORPD_RR || packed == Op::VXORPD_RR;
+}

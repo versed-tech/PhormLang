@@ -1,0 +1,235 @@
+// Self-test: heap operations in the algorithm module.
+//
+// The five operations are small, but two details in them are easy to get wrong
+// and silent when wrong, so they get systematic coverage rather than spot checks:
+//
+//   - `_heap_adjust_c` walks the hole to the bottom and only then sifts up, and
+//     its descent loop requires BOTH children to exist. An even-length heap has
+//     exactly one node with a left child and no right one, which the loop stops
+//     one level short of; a separate branch drops through it. That branch runs
+//     for even n and not odd, so every size sweep below covers both parities
+//     rather than picking a length and hoping.
+//   - index arithmetic on `size_t` underflows rather than going negative, so the
+//     `(hole-1)/2` and `(n-1)/2` sites are checked at n = 0, 1 and 2 where the
+//     subtraction is at its edge.
+//
+// A heap is only a partial order, so "is it right" cannot be an equality check
+// against an expected array: the same input admits several valid heaps. The
+// assertions are therefore the invariant itself (`is_heap`), the maximum being
+// at index 0, and -- the strongest available -- that `sort_heap` agrees element
+// for element with `sort` on the same input.
+import algorithm;
+import array;
+import memory;
+import string;
+import testkit;
+
+// Deterministic pseudo-random fill: no rng dependency, and a failure reproduces.
+function fill_scrambled(int[] a, size_t n) -> void {
+    clear(a);
+    for 0..n : i {
+        push(a, int((i * 37 + 11) % 101));
+    }
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- make_heap establishes the invariant and puts the max at the root ---
+    {
+        int[] a;
+        a.push(5); a.push(3); a.push(8); a.push(1); a.push(3); a.push(9);
+        make_heap(a);
+        fails += ok("make_heap satisfies the heap invariant", is_heap(a));
+        fails += eq_i("and the maximum is at index 0", a[0], 9);
+        fails += eq_z("without changing the length", len(a), 6);
+    }
+
+    // --- is_heap actually rejects a non-heap ---
+    // Without this the invariant checks above could all pass vacuously.
+    {
+        int[] a;
+        a.push(1); a.push(9); a.push(2);
+        fails += ok("is_heap is false when a child exceeds its parent", !is_heap(a));
+        make_heap(a);
+        fails += ok("and true once heapified", is_heap(a));
+    }
+
+    // --- EVERY LENGTH from 0 to 33: both parities, both edge branches ---
+    {
+        int bad_heap = 0;
+        int bad_max = 0;
+        int bad_sort = 0;
+        for 0..34 : n {
+            int[] a;
+            fill_scrambled(a, n);
+
+            int[] expect;
+            fill_scrambled(expect, n);
+            sort(expect);
+
+            make_heap(a);
+            if (!is_heap(a)) { bad_heap += 1; }
+
+            // The root must be the maximum. Checked against the sorted copy so
+            // the test does not reimplement max_element's answer.
+            if (n > 0) {
+                if (a[0] != expect[n - 1]) { bad_max += 1; }
+            }
+
+            sort_heap(a);
+            for 0..n : i {
+                if (a[i] != expect[i]) { bad_sort += 1; }
+            }
+        }
+        fails += eq_i("make_heap holds the invariant at every length 0..33", bad_heap, 0);
+        fails += eq_i("the root is the maximum at every length", bad_max, 0);
+        fails += eq_i("sort_heap agrees with sort at every length", bad_sort, 0);
+    }
+
+    // --- push_heap: grow a heap one element at a time ---
+    {
+        int[] a;
+        int bad = 0;
+        for 0..25 : i {
+            push(a, int((i * 53 + 7) % 61));
+            push_heap(a);
+            if (!is_heap(a)) { bad += 1; }
+        }
+        fails += eq_i("push_heap keeps the invariant across 25 inserts", bad, 0);
+        fails += eq_z("and the length tracks the pushes", len(a), 25);
+
+        // The root must be the largest of everything inserted so far.
+        int want = 0;
+        for 0..25 : i {
+            int v = int((i * 53 + 7) % 61);
+            if (v > want) { want = v; }
+        }
+        fails += eq_i("the root is the running maximum", a[0], want);
+    }
+
+    // --- pop_heap parks the max at the end and re-heapifies the rest ---
+    {
+        int[] a;
+        fill_scrambled(a, 12);
+        make_heap(a);
+        int top = a[0];
+        pop_heap(a);
+        fails += eq_z("pop_heap does NOT shrink the array", len(a), 12);
+        fails += eq_i("the maximum is parked at the end", a[11], top);
+
+        // The remaining prefix must still be a heap. is_heap looks at the whole
+        // array, so drop the parked element to ask about the prefix.
+        pop(a);
+        fails += eq_z("after pop the length is 11", len(a), 11);
+        fails += ok("and the remaining prefix is still a heap", is_heap(a));
+    }
+
+    // --- drain: repeated pop_heap + pop yields descending order ---
+    {
+        int[] a;
+        fill_scrambled(a, 20);
+        make_heap(a);
+        int[] out;
+        while (len(a) > 0) {
+            pop_heap(a);
+            push(out, back(a));
+            pop(a);
+        }
+        fails += eq_z("drained every element", len(out), 20);
+        int bad = 0;
+        for 1..20 : i {
+            if (out[i] > out[i - 1]) { bad += 1; }
+        }
+        fails += eq_i("a heap drains in descending order", bad, 0);
+    }
+
+    // --- edge sizes, where the size_t arithmetic is at its limit ---
+    {
+        int[] e;
+        make_heap(e);
+        fails += ok("make_heap on empty is a no-op", is_heap(e) && len(e) == 0);
+        pop_heap(e);
+        sort_heap(e);
+        push_heap(e);
+        fails += eq_z("and every operation on empty is safe", len(e), 0);
+
+        int[] one;
+        one.push(42);
+        make_heap(one);
+        fails += ok("a single element is a heap", is_heap(one));
+        pop_heap(one);
+        fails += eq_i("pop_heap on one element leaves it put", one[0], 42);
+        sort_heap(one);
+        fails += eq_i("sort_heap on one element leaves it put", one[0], 42);
+
+        int[] two;
+        two.push(1); two.push(2);
+        make_heap(two);
+        fails += eq_i("two elements heapify to max-first", two[0], 2);
+        pop_heap(two);
+        fails += ok("and pop_heap swaps them", two[0] == 1 && two[1] == 2);
+    }
+
+    // --- all-equal input: every comparison is false, and nothing must loop ---
+    {
+        int[] a;
+        for 0..16 : i { push(a, 7); }
+        make_heap(a);
+        fails += ok("an all-equal array is a heap", is_heap(a));
+        sort_heap(a);
+        int bad = 0;
+        for 0..16 : i { if (a[i] != 7) { bad += 1; } }
+        fails += eq_i("and survives sort_heap unchanged", bad, 0);
+    }
+
+    // --- a custom comparator inverts it into a MIN-heap ---
+    {
+        int[] a;
+        fill_scrambled(a, 15);
+        make_heap(a, lambda(int x, int y) -> bool { return x > y; });
+        fails += ok("a reversed comparator builds a valid min-heap",
+                    is_heap(a, lambda(int x, int y) -> bool { return x > y; }));
+
+        int want = 101;
+        for 0..15 : i {
+            int v = int((i * 37 + 11) % 101);
+            if (v < want) { want = v; }
+        }
+        fails += eq_i("whose root is the MINIMUM", a[0], want);
+
+        sort_heap(a, lambda(int x, int y) -> bool { return x > y; });
+        int bad = 0;
+        for 1..15 : i { if (a[i] > a[i - 1]) { bad += 1; } }
+        fails += eq_i("and which sorts descending", bad, 0);
+    }
+
+    // --- MANAGED elements: correct order, and destroyed exactly once ---
+    // Every move in the hole-walk is a copy-assign for a managed T, so a missed
+    // or doubled one shows up here as a leak or a double free rather than as a
+    // wrong value. Strings are past the SSO boundary so each owns a block.
+    {
+        size_t base = alloc_live_count();
+        {
+            string[] s;
+            push(s, string("delta a string comfortably past the SSO boundary"));
+            push(s, string("alpha a string comfortably past the SSO boundary"));
+            push(s, string("echo  a string comfortably past the SSO boundary"));
+            push(s, string("bravo a string comfortably past the SSO boundary"));
+            push(s, string("charlie string comfortably past the SSO boundary"));
+
+            make_heap(s, lambda(string x, string y) -> bool { return compare(x, y) < 0; });
+            fails += ok("a heap of managed elements holds its invariant",
+                        is_heap(s, lambda(string x, string y) -> bool { return compare(x, y) < 0; }));
+
+            sort_heap(s, lambda(string x, string y) -> bool { return compare(x, y) < 0; });
+            fails += ok("and sorts ascending", compare(s[0], s[4]) < 0);
+            fails += ok("with the smallest first", find(s[0], "alpha") == 0);
+            fails += ok("and the largest last", find(s[4], "echo") == 0);
+        }
+        size_t after = alloc_live_count();
+        fails += eq_z("managed heap elements are freed exactly once", after, base);
+    }
+
+    return fails;
+}

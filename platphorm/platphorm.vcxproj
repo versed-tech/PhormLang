@@ -1,0 +1,226 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+Opt|x64">
+      <Configuration>Release+Opt</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+ASan|x64">
+      <Configuration>Release+ASan</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{6cac7128-92cc-4b51-a218-4d9cd17c0852}</ProjectGuid>
+    <RootNamespace>platphorm</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <!-- See transphorm.vcxproj — LTCG + /Z7 in v145 produces LNK1103 on
+         incremental builds. Disabling LTCG is the simpler fix. -->
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="Shared">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>_DEBUG;_LIB;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_LIB;PHORM_TRACK_ALLOCS;PHORM_ALLOC_TRACKER_SPLIT;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <Optimization>MaxSpeed</Optimization>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <!-- Embed debug info in each .obj (Z7) instead of a shared .pdb (Zi).
+           MultiProcessorCompilation + LTCG + Zi races multiple cl.exe writes
+           into one PDB, corrupts type records, and emits LNK4020. Z7 has no
+           shared write target. -->
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_LIB;PHORM_TRACK_ALLOCS;PHORM_ALLOC_TRACKER_SPLIT;PHORM_FIBER_LOCK_AUDIT;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <Optimization>MaxSpeed</Optimization>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableAddressSanitizer>true</EnableAddressSanitizer>
+      <!-- See Release|x64 above for rationale. -->
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="alloc_sites.cpp" />
+    <ClCompile Include="runtime_helpers.cpp" />
+    <ClCompile Include="runtime_simd.cpp" />
+    <ClCompile Include="runtime_io.cpp" />
+    <ClCompile Include="flag_registry.cpp" />
+    <ClCompile Include="image_run.cpp" />
+    <ClCompile Include="stack_danger.cpp" />
+    <ClCompile Include="foreign_bind.cpp" />
+    <ClCompile Include="cxa_throw_wrap.cpp" />
+    <ClCompile Include="allocator.cpp" />
+    <ClCompile Include="native_library.cpp" />
+    <ClCompile Include="image_main.cpp" />
+    <ClCompile Include="image_library.cpp" />
+    <ClCompile Include="runtime_flags.cpp" />
+    <ClCompile Include="coroutine_runtime.cpp" />
+    <ClCompile Include="actor_runtime.cpp" />
+    <ClCompile Include="actor_state.cpp" />
+    <ClCompile Include="alloc_tracker.cpp" />
+    <ClCompile Include="heap.cpp" />
+    <ClCompile Include="runtime_symbols.cpp" />
+    <ClCompile Include="runtime_hooks.cpp" />
+    <ClCompile Include="dispatch_table.cpp" />
+    <ClCompile Include="crash_report.cpp" />
+    <ClCompile Include="context_switch.cpp" />
+    <ClCompile Include="cpu_features.cpp" />
+    <ClCompile Include="context_switch_blob.gen.cpp" />
+    <ClCompile Include="fault_guard.cpp" />
+    <ClCompile Include="fiber_seh.cpp" />
+    <ClCompile Include="fiber_lock_audit.cpp" />
+    <ClCompile Include="thread_runtime.cpp" />
+    <ClCompile Include="tls_runtime.cpp" />
+    <ClCompile Include="signal_runtime.cpp" />
+    <ClCompile Include="jit_unwind.cpp" />
+    <ClCompile Include="io_backend_iocp.cpp" />
+    <ClCompile Include="runtime_callbacks.cpp" />
+    <ClCompile Include="phorm_trace.cpp" />
+    <ClCompile Include="profile_scope.cpp" />
+    <ClCompile Include="symbol_resolve.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="alloc_sites.h" />
+    <ClInclude Include="runtime_helpers.h" />
+    <ClInclude Include="marshal_ctx.h" />
+    <ClInclude Include="phorm_trace.h" />
+    <ClInclude Include="profile_scope.h" />
+    <ClInclude Include="symbol_resolve.h" />
+    <ClInclude Include="sharded_map.h" />
+    <ClInclude Include="jit_debug.h" />
+    <ClInclude Include="comptime_debug.h" />
+    <ClInclude Include="phorm_asan.h" />
+    <ClInclude Include="allocator.h" />
+    <ClInclude Include="heap.h" />
+    <ClInclude Include="native_library.h" />
+    <ClInclude Include="runtime_simd.h" />
+    <ClInclude Include="runtime_io.h" />
+    <ClInclude Include="thread_runtime.h" />
+    <ClInclude Include="tls_runtime.h" />
+    <ClInclude Include="signal_runtime.h" />
+    <ClInclude Include="signal_defs.h" />
+    <ClInclude Include="runtime_callbacks.h" />
+    <ClInclude Include="coroutine_runtime.h" />
+    <ClInclude Include="actor_runtime.h" />
+    <ClInclude Include="context_switch.h" />
+    <ClInclude Include="cpu_features.h" />
+    <ClInclude Include="tagged_free_list.h" />
+    <ClInclude Include="steady_ms.h" />
+    <ClInclude Include="context_switch_blob.h" />
+    <ClInclude Include="executable_status.h" />
+    <ClInclude Include="fault_guard.h" />
+    <ClInclude Include="fiber_seh.h" />
+    <ClInclude Include="fiber_lock_audit.h" />
+    <ClInclude Include="io_backend.h" />
+    <ClInclude Include="image_run.h" />
+    <ClInclude Include="stack_danger.h" />
+    <ClInclude Include="foreign_bind.h" />
+    <ClInclude Include="jit_unwind.h" />
+    <ClInclude Include="flag_registry.h" />
+    <ClInclude Include="fnv1a.h" />
+    <ClInclude Include="runtime_flags.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <!--
+      Build-order ONLY (no link): stubphorm must build before platphorm so its
+      CheckContextSwitchBlob target has verified context_switch_blob.gen.cpp
+      against a fresh emit before platphorm compiles it.
+
+      platphorm does NOT link the encoder. The context-switch stub's bytes are
+      frozen and committed, so the runtime references no emit_synth /
+      MachBuffer; the only remaining inphorm include (jit_unwind.cpp ->
+      x64_regs.h) is header-only. inphorm reaches the executables through
+      transphorm, which references it directly.
+    -->
+    <ProjectReference Include="..\stubphorm\stubphorm.vcxproj">
+      <Project>{e7a1c3b9-4d52-4f60-9a1e-7c8b5d2f03a4}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>

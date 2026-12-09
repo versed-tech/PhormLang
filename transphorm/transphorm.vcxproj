@@ -1,0 +1,686 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+ASan|Win32">
+      <Configuration>Release+ASan</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+ASan|x64">
+      <Configuration>Release+ASan</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+Opt|x64">
+      <Configuration>Release+Opt</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{A1B2C3D4-E5F6-4A5B-9C8D-1E2F3A4B5C6D}</ProjectGuid>
+    <RootNamespace>transphorm</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|Win32'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <!-- LTCG (WholeProgramOptimization) + /Z7 (DebugInformationFormat=OldStyle)
+         in v145 corrupts CodeView when LTCG merges newly-added lambdas /
+         templates into the prior .obj's intermediate IR, producing LNK1103
+         on every link. Disabling LTCG keeps builds reliable; runtime cost
+         is ~5%, well worth it given how iteration-heavy compiler dev is. -->
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>false</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="Shared">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|Win32'" Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>WIN32;_DEBUG;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+    </ClCompile>
+    <Lib>
+      <AdditionalDependencies>
+      </AdditionalDependencies>
+    </Lib>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+    </ClCompile>
+    <Lib>
+      <AdditionalDependencies>
+      </AdditionalDependencies>
+    </Lib>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|Win32'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <EnableAddressSanitizer>true</EnableAddressSanitizer>
+    </ClCompile>
+    <Lib>
+      <AdditionalDependencies>
+      </AdditionalDependencies>
+    </Lib>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>_DEBUG;_LIB;PHORM_MODULE_PREFIX="debug.";%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+    <Lib>
+      <AdditionalDependencies>
+      </AdditionalDependencies>
+    </Lib>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_LIB;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <Optimization>MaxSpeed</Optimization>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <!-- Embed debug info in each .obj (Z7) instead of a shared .pdb (Zi).
+           MultiProcessorCompilation + LTCG + Zi races multiple cl.exe writes
+           into one PDB, corrupts type records, and emits LNK4020. Z7 has no
+           shared write target. -->
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
+    </ClCompile>
+    <Lib>
+      <AdditionalDependencies>
+      </AdditionalDependencies>
+    </Lib>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_LIB;PHORM_MODULE_PREFIX="releaseasan.";%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <Optimization>MaxSpeed</Optimization>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableAddressSanitizer>true</EnableAddressSanitizer>
+      <!-- See Release|x64 above for rationale. -->
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
+    </ClCompile>
+    <Lib>
+      <AdditionalDependencies>
+      </AdditionalDependencies>
+    </Lib>
+  </ItemDefinitionGroup>
+  <!--
+    transphorm.lib depends on inphorm.lib for: kInstrTable, the encoder
+    table (kEncTable/kEncodingPool in inphorm/enc_table.gen.cpp, regenerated
+    by prephorm at build time), MachBuffer impl, encode_row() impl.
+  -->
+  <ItemGroup>
+    <ProjectReference Include="..\inphorm\inphorm.vcxproj">
+      <Project>{c1d2e3f4-a5b6-4789-9abc-def012345678}</Project>
+    </ProjectReference>
+    <ProjectReference Include="..\platphorm\platphorm.vcxproj">
+      <Project>{6cac7128-92cc-4b51-a218-4d9cd17c0852}</Project>
+    </ProjectReference>
+    <ProjectReference Include="..\objphorm\objphorm.vcxproj">
+      <Project>{b7c3e9a1-5d2f-4e8a-9b61-0c4d7f2a8e35}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="bump_arena.cpp" />
+    <ClCompile Include="cfg\transforms\copy_elim_ssa.cpp" />
+    <ClCompile Include="ISymbolMtx.cpp" />
+    <ClCompile Include="ast.cpp" />
+    <ClCompile Include="use_tally.cpp" />
+    <ClCompile Include="ast_ser_des.cpp" />
+    <ClCompile Include="capture_analyzer.cpp" />
+    <ClCompile Include="actor_stack_analysis.cpp" />
+    <ClCompile Include="purity_analysis.cpp" />
+    <ClCompile Include="ir_core.cpp" />
+    <ClCompile Include="ir_instruction.cpp" />
+    <ClCompile Include="mem_operand.cpp" />
+    <ClCompile Include="diagnostic.cpp" />
+    <ClCompile Include="environment_builder.cpp" />
+    <ClCompile Include="interpreter_actors.cpp" />
+    <ClCompile Include="interpreter_bounds_checking.cpp" />
+    <ClCompile Include="interpreter_execution.cpp" />
+    <ClCompile Include="interpreter_intrinsics.cpp" />
+    <ClCompile Include="macro_intrinsics.cpp" />
+    <ClCompile Include="lsp_intrinsics.cpp" />
+    <ClCompile Include="ast_json.cpp" />
+    <ClCompile Include="asm_name.cpp" />
+    <ClCompile Include="arg_binding.cpp" />
+    <ClCompile Include="borrow_infer.cpp" />
+    <ClCompile Include="compile_timing.cpp" />
+    <ClCompile Include="phorm_runtime.cpp" />
+    <ClCompile Include="op_registry.cpp" />
+    <ClCompile Include="crash_diagnostics.cpp" />
+    <ClCompile Include="interpreter.cpp" />
+    <ClCompile Include="execution_stats.cpp" />
+    <ClCompile Include="irgen.cpp" />
+    <ClCompile Include="irgen_stmts.cpp" />
+    <ClCompile Include="irgen_exprs.cpp" />
+    <ClCompile Include="irgen_closures.cpp" />
+    <ClCompile Include="irgen_runtime.cpp" />
+    <ClCompile Include="jit_compiler.cpp" />
+    <ClCompile Include="program_image.cpp" />
+    <ClCompile Include="fixup.cpp" />
+    <ClCompile Include="aot_c_header.cpp" />
+    <ClCompile Include="aot_image.cpp" />
+    <ClCompile Include="aot_library_manifest.cpp" />
+    <ClCompile Include="actor_charging.cpp" />
+    <ClCompile Include="phorm_flags.cpp" />
+    <ClCompile Include="pun_check.cpp" />
+    <ClCompile Include="executable_path.cpp" />
+    <ClCompile Include="read_file.cpp" />
+    <ClCompile Include="intrinsic_natives.cpp" />
+    <ClCompile Include="jit_emitter_self.cpp" />
+    <ClCompile Include="interpreter_runtime.cpp" />
+    <ClCompile Include="keyword_registry.cpp" />
+    <ClCompile Include="lexer.cpp" />
+    <ClCompile Include="callable_registry.cpp" />
+    <ClCompile Include="comptime_cond.cpp" />
+    <ClCompile Include="const_fold.cpp" />
+    <ClCompile Include="comptime_defines.cpp" />
+    <ClCompile Include="parser.cpp" />
+    <ClCompile Include="punctuation_registry.cpp" />
+    <ClCompile Include="Strng.cpp" />
+    <ClCompile Include="ISymbol.cpp" />
+    <ClCompile Include="target_isa.cpp" />
+    <ClCompile Include="type_checker.cpp" />
+    <ClCompile Include="type_registry.cpp" />
+    <ClCompile Include="validation_registry.cpp" />
+    <ClCompile Include="module_writer.cpp" />
+    <ClCompile Include="file_holders.cpp" />
+    <ClCompile Include="pmod_file.cpp" />
+    <ClCompile Include="payload_type_dict.cpp" />
+    <ClCompile Include="module_reader.cpp" />
+    <ClCompile Include="module_format.cpp" />
+    <ClCompile Include="module_loader.cpp" />
+    <ClCompile Include="parallel_compiler.cpp" />
+    <ClCompile Include="work_stealing_pool.cpp" />
+    <ClCompile Include="cfg\transforms\block_layout.cpp" />
+    <ClCompile Include="cfg\transforms\chain_placement.cpp" />
+    <ClCompile Include="cfg\transforms\cfg_simplify.cpp" />
+    <ClCompile Include="cfg\transforms\byte_combine.cpp" />
+    <ClCompile Include="cfg\transforms\emit_lower_runtime_ops.cpp" />
+    <ClCompile Include="cfg\transforms\lowering_clobber_check.cpp" />
+    <ClCompile Include="cfg\transforms\emit_cursor_indep_rewrites.cpp" />
+    <ClCompile Include="cfg\transforms\frame_finalize.cpp" />
+    <ClCompile Include="frame_slot.cpp" />
+    <ClCompile Include="cfg\transforms\peephole.cpp" />
+    <ClCompile Include="cfg\transforms\super_instr_fuse.cpp" />
+    <ClCompile Include="cfg\transforms\erase_nops.cpp" />
+    <ClCompile Include="cfg\transforms\emit_prepare.cpp" />
+    <ClCompile Include="ir_serialization.cpp" />
+    <ClCompile Include="ir_operand_shape.cpp" />
+    <ClCompile Include="cfg\analysis.cpp" />
+    <ClCompile Include="cfg\cfg_debug.cpp" />
+    <ClCompile Include="cfg\analysis_registry.cpp" />
+    <ClCompile Include="cfg\pipeline.cpp" />
+    <ClCompile Include="cfg\pass_registry.cpp" />
+    <ClCompile Include="ir_access.cpp" />
+    <ClCompile Include="cfg\cfg_access.cpp" />
+    <ClCompile Include="cfg\vreg_minter.cpp" />
+    <ClCompile Include="cfg\frame_layout.cpp" />
+    <ClCompile Include="cfg\cfg.cpp" />
+    <ClCompile Include="cfg\transforms\cc_lowering.cpp" />
+    <ClCompile Include="cfg\transforms\drop_elaboration.cpp" />
+    <ClCompile Include="cfg\transforms\ssa_construct.cpp" />
+    <ClCompile Include="cfg\transforms\ssa_rename.cpp" />
+    <ClCompile Include="cfg\transforms\ssa_validate.cpp" />
+    <ClCompile Include="cfg\transforms\belady_spill.cpp" />
+    <ClCompile Include="cfg\transforms\cssa_isolate.cpp" />
+    <ClCompile Include="cfg\transforms\spill_in_place.cpp" />
+    <ClCompile Include="cfg\transforms\spilled_phi_lower.cpp" />
+    <ClCompile Include="cfg\transforms\live_range_split.cpp" />
+    <ClCompile Include="cfg\transforms\call_split.cpp" />
+    <ClCompile Include="cfg\transforms\loop_unroll.cpp" />
+    <ClCompile Include="cfg\transforms\if_convert_arms.cpp" />
+    <ClCompile Include="cfg\transforms\loop_tail_dup.cpp" />
+    <ClCompile Include="cfg\transforms\libcall_simplify.cpp" />
+    <ClCompile Include="cfg\transforms\loop_rotation.cpp" />
+    <ClCompile Include="cfg\transforms\loop_strength_reduce.cpp" />
+    <ClCompile Include="cfg\transforms\loop_deletion.cpp" />
+    <ClCompile Include="cfg\transforms\loop_idiom.cpp" />
+    <ClCompile Include="cfg\transforms\loop_unswitch.cpp" />
+    <ClCompile Include="cfg\transforms\loop_vectorize.cpp" />
+    <ClCompile Include="cfg\transforms\vec_build.cpp" />
+    <ClCompile Include="cfg\transforms\slp_vectorize.cpp" />
+    <ClCompile Include="cfg\transforms\loop_version.cpp" />
+    <ClCompile Include="cfg\transforms\loop_copy.cpp" />
+    <ClCompile Include="cfg\transforms\eq_exit_unroll.cpp" />
+    <ClCompile Include="cfg\transforms\scan_loop_split.cpp" />
+    <ClCompile Include="cfg\transforms\wide_scan.cpp" />
+    <ClCompile Include="cfg\transforms\loop_peel.cpp" />
+    <ClCompile Include="cfg\transforms\block_copy.cpp" />
+    <ClCompile Include="cfg\transforms\loop_rotate_ssa.cpp" />
+    <ClCompile Include="cfg\transforms\loop_invariance.cpp" />
+    <ClCompile Include="cfg\transforms\dominating_condition.cpp" />
+    <ClCompile Include="cfg\transforms\cfg_edit.cpp" />
+    <ClCompile Include="cfg\transforms\tail_recursion.cpp" />
+    <ClCompile Include="cfg\transforms\direct_call.cpp" />
+    <ClCompile Include="cfg\transforms\store_imm.cpp" />
+    <ClCompile Include="cfg\transforms\copy_forward.cpp" />
+    <ClCompile Include="cfg\transforms\select_setcc.cpp" />
+    <ClCompile Include="cfg\transforms\switch_table.cpp" />
+    <ClCompile Include="cfg\transforms\load_cse.cpp" />
+    <ClCompile Include="cfg\transforms\sra.cpp" />
+    <ClCompile Include="cfg\transforms\store_to_load.cpp" />
+    <ClCompile Include="cfg\transforms\narrow_iv_recurrence.cpp" />
+    <ClCompile Include="cfg\transforms\loop_carried_load.cpp" />
+    <ClCompile Include="cfg\transforms\latch_iv_sink.cpp" />
+    <ClCompile Include="cfg\transforms\parallel_accumulators.cpp" />
+    <ClCompile Include="cfg\transforms\induction_rebase.cpp" />
+    <ClCompile Include="cfg\transforms\select_sink.cpp" />
+    <ClCompile Include="cfg\transforms\jump_thread.cpp" />
+    <ClCompile Include="cfg\transforms\fsm_thread.cpp" />
+    <ClCompile Include="cfg\transforms\mem_rmw_fuse.cpp" />
+    <ClCompile Include="cfg\transforms\dead_store.cpp" />
+    <ClCompile Include="cfg\transforms\recon_equiv.cpp" />
+    <ClCompile Include="cfg\transforms\register_names_check.cpp" />
+    <ClCompile Include="cfg\transforms\remat.cpp" />
+    <ClCompile Include="cfg\transforms\slot_color.cpp" />
+    <ClCompile Include="cfg\transforms\fp_const_fold.cpp" />
+    <ClCompile Include="cfg\transforms\fp_contract.cpp" />
+    <ClCompile Include="cfg\transforms\integrated_alloc.cpp" />
+    <ClCompile Include="cfg\transforms\coalesce.cpp" />
+    <ClCompile Include="cfg\transforms\prune_dead_phis.cpp" />
+    <ClCompile Include="cfg\transforms\phi_destruct.cpp" />
+    <ClCompile Include="cfg\transforms\ssa_pipeline.cpp" />
+    <ClCompile Include="cfg\transforms\reg_rewrite.cpp" />
+    <ClCompile Include="cfg\transforms\spill_lower.cpp" />
+    <ClCompile Include="cfg\analyses\memory_location.cpp" />
+    <ClCompile Include="cfg\analyses\memory_ssa.cpp" />
+    <ClCompile Include="cfg\analyses\reachability.cpp" />
+    <ClCompile Include="cfg\analyses\dominance.cpp" />
+    <ClCompile Include="cfg\analyses\post_dominance.cpp" />
+    <ClCompile Include="cfg\analyses\escape.cpp" />
+    <ClCompile Include="cfg\analyses\liveness.cpp" />
+    <ClCompile Include="cfg\analyses\unreachable.cpp" />
+    <ClCompile Include="cfg\analyses\block_frequency.cpp" />
+    <ClCompile Include="cfg\analyses\branch_probability.cpp" />
+    <ClCompile Include="cfg\analyses\loops.cpp" />
+    <ClCompile Include="cfg\analyses\affine_iv.cpp" />
+    <ClCompile Include="cfg\analyses\scev.cpp" />
+    <ClCompile Include="cfg\analyses\register_pressure.cpp" />
+    <ClCompile Include="cfg\analyses\kept_liveness.cpp" />
+    <ClCompile Include="cfg\analyses\scev_expander.cpp" />
+    <ClCompile Include="cfg\analyses\arm_tree_match.cpp" />
+    <ClCompile Include="cfg\analyses\available_exprs.cpp" />
+    <ClCompile Include="cfg\analyses\reaching_defs.cpp" />
+    <ClCompile Include="cfg\analyses\gen_kill.cpp" />
+    <ClCompile Include="cfg\analyses\mention_index.cpp" />
+    <ClCompile Include="cfg\analyses\const_operand.cpp" />
+    <ClCompile Include="cfg\analyses\induction_vars.cpp" />
+    <ClCompile Include="cfg\analyses\ssa_liveness.cpp" />
+    <ClCompile Include="cfg\analyses\live_ranges.cpp" />
+    <ClCompile Include="cfg\analyses\next_use_distance.cpp" />
+    <ClCompile Include="cfg\analyses\interference_graph.cpp" />
+    <ClCompile Include="cfg\analyses\interference_query.cpp" />
+    <ClCompile Include="cfg\analyses\vreg_audit.cpp" />
+    <ClCompile Include="cfg\analyses\region_map.cpp" />
+    <ClCompile Include="cfg\analyses\regional_liveness.cpp" />
+    <ClCompile Include="cfg\analyses\regional_liveness_build.cpp" />
+    <ClCompile Include="cfg\transforms\reg_alloc.cpp" />
+    <ClCompile Include="cfg\transforms\dce.cpp" />
+    <ClCompile Include="cfg\transforms\licm.cpp" />
+    <ClCompile Include="cfg\transforms\cse.cpp" />
+    <ClCompile Include="cfg\transforms\const_prop.cpp" />
+    <ClCompile Include="cfg\transforms\reassociate.cpp" />
+    <ClCompile Include="cfg\transforms\copy_prop.cpp" />
+    <ClCompile Include="cfg\transforms\strength_reduce.cpp" />
+    <ClCompile Include="cfg\transforms\tail_call.cpp" />
+    <ClCompile Include="cfg\transforms\tail_call_lower.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="bump_arena.h" />
+    <ClInclude Include="cfg\transforms\copy_elim_ssa.h" />
+    <ClInclude Include="json_escape.h" />
+    <ClInclude Include="asm_name.h" />
+    <ClInclude Include="arg_binding.h" />
+    <ClInclude Include="borrow_facts.h" />
+    <ClInclude Include="borrow_frame_audit.h" />
+    <ClInclude Include="borrow_infer.h" />
+    <ClInclude Include="ISymbolMtx.h" />
+    <ClInclude Include="fast_hash.h" />
+    <ClInclude Include="mix_hash.h" />
+    <ClInclude Include="compile_trace.h" />
+    <ClInclude Include="ast.h" />
+    <ClInclude Include="use_tally.h" />
+    <ClInclude Include="btree.h" />
+    <ClInclude Include="map_subscript.h" />
+    <ClInclude Include="builtin_enums.h" />
+    <ClInclude Include="capture_analyzer.h" />
+    <ClInclude Include="cfg\analyses\dominance.h" />
+    <ClInclude Include="cfg\analyses\register_pressure.h" />
+    <ClInclude Include="cfg\analyses\kept_liveness.h" />
+    <ClInclude Include="cfg\analyses\post_dominance.h" />
+    <ClInclude Include="cfg\analyses\escape.h" />
+    <ClInclude Include="cfg\analyses\liveness.h" />
+    <ClInclude Include="cfg\analyses\unreachable.h" />
+    <ClInclude Include="cfg\analyses\block_frequency.h" />
+    <ClInclude Include="cfg\analyses\branch_probability.h" />
+    <ClInclude Include="cfg\analyses\loops.h" />
+    <ClInclude Include="cfg\analyses\affine_iv.h" />
+    <ClInclude Include="cfg\analyses\arm_tree_match.h" />
+    <ClInclude Include="cfg\analyses\available_exprs.h" />
+    <ClInclude Include="cfg\analyses\reaching_defs.h" />
+    <ClInclude Include="cfg\analyses\gen_kill.h" />
+    <ClInclude Include="cfg\analyses\mention_index.h" />
+    <ClInclude Include="cfg\analyses\const_operand.h" />
+    <ClInclude Include="cfg\analyses\induction_vars.h" />
+    <ClInclude Include="cfg\analyses\ssa_liveness.h" />
+    <ClInclude Include="cfg\analyses\live_ranges.h" />
+    <ClInclude Include="cfg\analyses\next_use_distance.h" />
+    <ClInclude Include="cfg\analyses\interference_graph.h" />
+    <ClInclude Include="cfg\analyses\interference_query.h" />
+    <ClInclude Include="cfg\analyses\vreg_audit.h" />
+    <ClInclude Include="cfg\analyses\region_map.h" />
+    <ClInclude Include="cfg\analyses\regional_liveness.h" />
+    <ClInclude Include="cfg\analyses\interference_rules.h" />
+    <ClInclude Include="cfg\analyses\definite_assignment.h" />
+    <ClInclude Include="cfg\analyses\memory_location.h" />
+    <ClInclude Include="cfg\analyses\memory_ssa.h" />
+    <ClInclude Include="cfg\analyses\reachability.h" />
+    <ClInclude Include="cfg\analysis.h" />
+    <ClInclude Include="cfg\bitvector.h" />
+    <ClInclude Include="cfg\bitvector.h" />
+    <ClInclude Include="cfg\cfg.h" />
+    <ClInclude Include="cfg\loop_shape.h" />
+    <ClInclude Include="cfg\compact_vreg_set.h" />
+    <ClInclude Include="cfg\cfg_debug.h" />
+    <ClInclude Include="cfg\frame_layout.h" />
+    <ClInclude Include="ir_access.h" />
+    <ClInclude Include="cfg\cfg_access.h" />
+    <ClInclude Include="cfg\vreg_minter.h" />
+    <ClInclude Include="cfg\drop_callees.h" />
+    <ClInclude Include="cfg\pipeline.h" />
+    <ClInclude Include="cfg\transforms\cc_lowering.h" />
+    <ClInclude Include="cfg\transforms\drop_elaboration.h" />
+    <ClInclude Include="cfg\transforms\ssa_construct.h" />
+    <ClInclude Include="cfg\transforms\ssa_rename.h" />
+    <ClInclude Include="cfg\transforms\ssa_validate.h" />
+    <ClInclude Include="cfg\transforms\belady_spill.h" />
+    <ClInclude Include="cfg\transforms\cssa_isolate.h" />
+    <ClInclude Include="cfg\transforms\spill_in_place.h" />
+    <ClInclude Include="cfg\transforms\spilled_phi_lower.h" />
+    <ClInclude Include="cfg\transforms\live_range_split.h" />
+    <ClInclude Include="cfg\transforms\call_split.h" />
+    <ClInclude Include="cfg\transforms\loop_unroll.h" />
+    <ClInclude Include="cfg\transforms\loop_vectorize.h" />
+    <ClInclude Include="cfg\transforms\vec_build.h" />
+    <ClInclude Include="cfg\transforms\slp_vectorize.h" />
+    <ClInclude Include="cfg\transforms\if_convert_arms.h" />
+    <ClInclude Include="cfg\transforms\loop_deletion.h" />
+    <ClInclude Include="cfg\transforms\loop_idiom.h" />
+    <ClInclude Include="cfg\transforms\loop_tail_dup.h" />
+    <ClInclude Include="cfg\transforms\libcall_simplify.h" />
+    <ClInclude Include="cfg\transforms\loop_rotation.h" />
+    <ClInclude Include="cfg\transforms\load_cse.h" />
+    <ClInclude Include="cfg\transforms\sra.h" />
+    <ClInclude Include="cfg\transforms\store_to_load.h" />
+    <ClInclude Include="cfg\transforms\narrow_iv_recurrence.h" />
+    <ClInclude Include="cfg\transforms\loop_carried_load.h" />
+    <ClInclude Include="cfg\transforms\latch_iv_sink.h" />
+    <ClInclude Include="cfg\transforms\parallel_accumulators.h" />
+    <ClInclude Include="cfg\transforms\induction_rebase.h" />
+    <ClInclude Include="cfg\transforms\select_sink.h" />
+    <ClInclude Include="cfg\transforms\jump_thread.h" />
+    <ClInclude Include="cfg\transforms\fsm_thread.h" />
+    <ClInclude Include="cfg\transforms\mem_rmw_fuse.h" />
+    <ClInclude Include="cfg\transforms\dead_store.h" />
+    <ClInclude Include="cfg\transforms\copy_forward.h" />
+    <ClInclude Include="cfg\transforms\select_setcc.h" />
+    <ClInclude Include="cfg\transforms\switch_table.h" />
+    <ClInclude Include="cfg\transforms\recon_equiv.h" />
+    <ClInclude Include="cfg\transforms\register_names_check.h" />
+    <ClInclude Include="cfg\transforms\remat.h" />
+    <ClInclude Include="cfg\transforms\slot_color.h" />
+    <ClInclude Include="cfg\transforms\fp_const_fold.h" />
+    <ClInclude Include="cfg\transforms\fp_contract.h" />
+    <ClInclude Include="cfg\transforms\integrated_alloc.h" />
+    <ClInclude Include="cfg\transforms\coalesce.h" />
+    <ClInclude Include="cfg\transforms\prune_dead_phis.h" />
+    <ClInclude Include="cfg\transforms\phi_destruct.h" />
+    <ClInclude Include="cfg\transforms\ssa_pipeline.h" />
+    <ClInclude Include="cfg\transforms\reg_rewrite.h" />
+    <ClInclude Include="cfg\transforms\spill_lower.h" />
+    <ClInclude Include="cfg\transforms\block_layout.h" />
+    <ClInclude Include="cfg\transforms\chain_placement.h" />
+    <ClInclude Include="cfg\transforms\emit_passes.h" />
+    <ClInclude Include="cfg\transforms\lowering_clobber_check.h" />
+    <ClInclude Include="cfg\transforms\frame_finalize.h" />
+    <ClInclude Include="cfg\transforms\peephole.h" />
+    <ClInclude Include="cfg\transforms\super_instr_fuse.h" />
+    <ClInclude Include="cfg\transforms\erase_nops.h" />
+    <ClInclude Include="cfg\transforms\zero_stores.h" />
+    <ClInclude Include="cfg\transforms\dce.h" />
+    <ClInclude Include="cfg\transforms\licm.h" />
+    <ClInclude Include="cfg\transforms\cse.h" />
+    <ClInclude Include="cfg\transforms\const_prop.h" />
+    <ClInclude Include="cfg\transforms\reassociate.h" />
+    <ClInclude Include="cfg\transforms\copy_prop.h" />
+    <ClInclude Include="cfg\transforms\strength_reduce.h" />
+    <ClInclude Include="cfg\transforms\tail_call.h" />
+    <ClInclude Include="cfg\transforms\tail_call_lower.h" />
+    <ClInclude Include="cfg\transforms\reg_alloc.h" />
+    <ClInclude Include="irgen.h" />
+    <ClInclude Include="actor_stack_analysis.h" />
+    <ClInclude Include="purity_analysis.h" />
+    <ClInclude Include="basic_block.h" />
+    <ClInclude Include="ir_core.h" />
+    <ClInclude Include="compile_context.h" />
+    <ClInclude Include="global_at.h" />
+    <ClInclude Include="ir_instruction.h" />
+    <ClInclude Include="mem_operand.h" />
+    <ClInclude Include="frame_slot.h" />
+    <ClInclude Include="ir_serialization.h" />
+    <ClInclude Include="instr_encoding.h" />
+    <ClInclude Include="ir_operand_shape.h" />
+    <ClInclude Include="sse_round.h" />
+    <ClInclude Include="mul_wide.h" />
+    <ClInclude Include="diagnostic.h" />
+    <ClInclude Include="source_location.h" />
+    <ClInclude Include="environment_builder.h" />
+    <ClInclude Include="execution_context.h" />
+    <ClInclude Include="execution_stats.h" />
+    <ClInclude Include="hashmap.h" />
+    <ClInclude Include="memory_layout.h" />
+    <ClInclude Include="compile_timing.h" />
+    <ClInclude Include="phorm_runtime.h" />
+    <ClInclude Include="opt_level.h" />
+    <ClInclude Include="op_registry.h" />
+    <ClInclude Include="crash_diagnostics.h" />
+    <ClInclude Include="compile_function.h" />
+    <ClInclude Include="interpreter.h" />
+    <ClInclude Include="interp_flags.h" />
+    <ClInclude Include="interp_memory.h" />
+    <ClInclude Include="lsp_intrinsics.h" />
+    <ClInclude Include="macro_intrinsics.h" />
+    <ClInclude Include="comptime_arena.h" />
+    <ClInclude Include="comptime_cond.h" />
+    <ClInclude Include="const_fold.h" />
+    <ClInclude Include="comptime_defines.h" />
+    <ClInclude Include="jit_compiler.h" />
+    <ClInclude Include="program_image.h" />
+    <ClInclude Include="code_image.h" />
+    <ClInclude Include="fixup.h" />
+    <ClInclude Include="aot_c_header.h" />
+    <ClInclude Include="aot_image.h" />
+    <ClInclude Include="aot_subsystem.h" />
+    <ClInclude Include="aot_library_manifest.h" />
+    <ClInclude Include="actor_charging.h" />
+    <ClInclude Include="section_bytes.h" />
+    <ClInclude Include="phorm_flags.h" />
+    <ClInclude Include="pun_check.h" />
+    <ClInclude Include="executable_path.h" />
+    <ClInclude Include="read_file.h" />
+    <ClInclude Include="intrinsic_natives.h" />
+    <ClInclude Include="jit_emit_context.h" />
+    <ClInclude Include="jit_emitter_self.h" />
+    <ClInclude Include="interpreter_runtime.h" />
+    <ClInclude Include="keyword_registry.h" />
+    <ClInclude Include="lexer.h" />
+    <ClInclude Include="lexer_simd.h" />
+    <ClInclude Include="callable_registry.h" />
+    <ClInclude Include="operator_fixity.h" />
+    <ClInclude Include="parser.h" />
+    <ClInclude Include="punctuation_registry.h" />
+    <ClInclude Include="Strng.h" />
+    <ClInclude Include="ISymbol.h" />
+    <ClInclude Include="symbols.h" />
+    <ClInclude Include="strng_hash.h" />
+    <ClInclude Include="target_isa.h" />
+    <ClInclude Include="type_checker.h" />
+    <ClInclude Include="type_info.h" />
+    <ClInclude Include="type_registry.h" />
+    <ClInclude Include="validation_registry.h" />
+    <ClInclude Include="visible_set.h" />
+    <ClInclude Include="module_facts.h" />
+    <ClInclude Include="module_format.h" />
+    <ClInclude Include="module_writer.h" />
+    <ClInclude Include="file_holders.h" />
+    <ClInclude Include="pmod_file.h" />
+    <ClInclude Include="payload_type_dict.h" />
+    <ClInclude Include="module_reader.h" />
+    <ClInclude Include="module_loader.h" />
+    <ClInclude Include="parallel_compiler.h" />
+    <ClInclude Include="work_stealing_pool.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>

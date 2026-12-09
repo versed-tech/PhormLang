@@ -1,0 +1,8 @@
+// `while (true) { if (...) break; }` -- infinite loop with a data-dependent exit
+// (rotation must handle the break edge, not just the latch). r=45.
+import string;
+function main() -> int {
+    int s = 0; int i = 0;
+    while (true) { if (i >= 10) { break; } s += i; ++i; }
+    print(`r={s}`); return 0;
+}

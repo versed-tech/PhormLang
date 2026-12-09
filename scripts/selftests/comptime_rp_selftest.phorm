@@ -1,0 +1,35 @@
+// Regression: comptime-eval return-point stamping.
+//
+// Importing a module whose struct DESTRUCTOR contains a backtick `#literal`
+// (comptime_rp_mod::BtHolder) pulls the string-append specialization closure into
+// this program's comptime IR. At -O2 those specs (append_cstr@string* ->
+// len@string) materialize AFTER the comptime interpreter built its return points,
+// so a comprehension's `#literal` handler executes a CALL that the interpreter
+// must stamp on demand (op_registry.cpp); an unstamped one would return early
+// and leave the graft with "invalid Syntax handle returned by comptime eval".
+//
+// The trigger is the mere PRESENCE of the backtick-destructor module in the
+// prefix (no BtHolder value need be constructed); the comprehension below is the
+// victim. It must pass cold at -O2, interp AND JIT.
+//
+// This file checks the BEHAVIOR. Whether the late-materialization window is still
+// exercised at all is asserted by conphorm ("Comptime: late-materialized body's
+// CALLs get return points stamped", test_comptime.cpp).
+import comprehension;
+import array;
+import comptime_rp_mod;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    // The comprehension whose comptime `#literal` handler is at risk.
+    size_t[] sq = [x * x for 1..5 : x];
+    fails += eq_z("comprehension len after backtick-destructor import", len(sq), 4);
+    fails += eq_z("comprehension [0]", sq[0], 1);
+    fails += eq_z("comprehension [1]", sq[1], 4);
+    fails += eq_z("comprehension [2]", sq[2], 9);
+    fails += eq_z("comprehension [3]", sq[3], 16);
+
+    return fails;
+}

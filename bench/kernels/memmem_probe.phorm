@@ -1,0 +1,50 @@
+// bench/kernels/memmem_probe.phorm -- regex._simd_memmem_avx, for an asm ladder against
+// regex_native's #asm memmem.
+//
+// A Phorm-vs-Phorm probe like matmul_probe: no C++ twin, not in the timing table. The
+// reference is regex_native._simd_memmem_avx, an #asm block, so there is no C++ side
+// to transcribe; bench/ladder.phorm --ours-only generates OUR endpoint from this file.
+//
+// memmem_scan is regex._simd_memmem_avx VERBATIM (and probe_verify regex._batch_verify's
+// exact mode, which is not exported): a ladder endpoint has to be the code the module
+// compiles, so this copy is kept identical rather than simplified. With m == 4 and
+// sherlock 1 MB, "QZXJ" (0 first+last candidates) times the scan and "http" (965) adds
+// the candidate path.
+
+function probe_verify(u8* src, size_t cand, u8* needle, size_t m) -> bool {
+    for 1..m - 1 : k {
+        u8 b = src[cand + k];
+        if (b != needle[k]) { return false; }
+    }
+    return true;
+}
+
+export function memmem_scan(u8* src, size_t n, u8* needle, size_t m,
+                            u8* first_bcast, u8* last_bcast) -> size_t {
+    if (m > n) { return n; }
+    size_t last = n - m;
+    u8 first = first_bcast[0];
+    u8 lastb = last_bcast[0];
+    size_t i = 0;
+    while (i + 31 <= last) {
+        size_t mask = 0;
+        for 0..32 : k {
+            u8 a = src[i + k];
+            u8 b = src[i + k + m - 1];
+            if (a == first && b == lastb) { mask |= size_t(1) << k; }
+        }
+        while (mask != 0) {
+            size_t pos = i + simd_bsf(mask);
+            if (probe_verify(src, pos, needle, m)) { return pos; }
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    while (i <= last) {
+        if (src[i] == first && src[i + m - 1] == lastb && probe_verify(src, i, needle, m)) {
+            return i;
+        }
+        ++i;
+    }
+    return n;
+}

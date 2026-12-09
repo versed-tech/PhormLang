@@ -1,0 +1,41 @@
+// Integer idioms -- bench tool input (pure module, no imports).
+//
+// The high half of a widening multiply, and division by constants.
+
+// mul_high_pattern: (a * b) >> 32 on unsigned 32-bit inputs widened to 64. Hypothesis: one 64-bit
+// multiply and a shift, with no extension instructions around it.
+export function mul_high_pattern(u32* a, u32* b, int n, int iters) -> i64 {
+    u64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        u64 s = t;
+        int i = 0;
+        while (i < n) {
+            s = s + ((u64(a[i]) * u64(b[i])) >> 32);
+            ++i;
+        }
+        acc = acc + s;
+        ++t;
+    }
+    return i64(acc);
+}
+
+// sdiv_const: signed division and remainder by constants. Hypothesis: a multiply by a
+// magic reciprocal plus a sign fix-up instead of idiv (strength reduction's
+// reduceSignedMagicDivides).
+export function sdiv_const(int* a, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int i = 0;
+        while (i < n) {
+            int v = a[i];
+            s = s + v / 7 + v / 10 - v % 3;
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}

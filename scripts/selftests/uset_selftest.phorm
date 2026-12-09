@@ -1,0 +1,136 @@
+// Self-test: uset (unordered hash set). The [uset][typechecker] cases (compile-time
+// element-constraint rejects: non-hashable struct, array element) cannot run as a
+// self-test and are in conphorm.
+import uset;
+import string;
+import testkit;
+
+// Set-literal global (the `[...]` set-literal form at global scope).
+uset<int> NUMS = [10, 20, 30];
+
+// A set that lives and dies inside a call — exercises drop elaboration /
+// scope-exit cleanup (a leak would trip the sweep's allocation tracker).
+function make_and_drop() -> int {
+    uset<int> s;
+    add(s, 1); add(s, 2);
+    return 42;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- declaration / add / dup-reject / len ---
+    uset<int> none;
+    fails += eq_z("empty decl len", len(none), 0);
+    uset<int> s;
+    fails += ok("add(10) new -> true", add(s, 10));
+    add(s, 20); add(s, 30);
+    fails += ok("add(10) dup -> false", !add(s, 10));
+    fails += eq_z("len after 3 distinct", len(s), 3);
+
+    // --- contains (present / absent) ---
+    fails += ok("contains(20)", contains(s, 20));
+    fails += ok("contains(99) absent", !contains(s, 99));
+
+    // --- remove ---
+    fails += ok("remove(20)", remove(s, 20));
+    fails += ok("contains(20) after remove absent", !contains(s, 20));
+    fails += ok("remove(20) again -> false", !remove(s, 20));
+    fails += eq_z("len after remove", len(s), 2);
+
+    // --- clear / empty ---
+    uset<int> cl; add(cl, 1); add(cl, 2); add(cl, 3);
+    clear(cl);
+    fails += eq_z("clear -> len 0", len(cl), 0);
+    uset<int> em;
+    fails += ok("empty() on empty", empty(em));
+    add(em, 42);
+    fails += ok("not empty() after add", !empty(em));
+
+    // --- iteration: sum, empty, break ---
+    uset<int> it; add(it, 10); add(it, 20); add(it, 30);
+    int sum = 0;
+    for it: e { sum += e; }
+    fails += eq_i("iter sum", sum, 60);
+    uset<int> ei;
+    int esum = 0;
+    for ei: e { esum += e; }
+    fails += eq_i("iter empty sum", esum, 0);
+    uset<int> br; add(br, 1); add(br, 2); add(br, 3); add(br, 4); add(br, 5);
+    int cnt = 0;
+    for br: e { ++cnt; if (cnt == 3) { break; } }
+    fails += eq_i("iter break at 3", cnt, 3);
+
+    // --- multiple independent sets ---
+    uset<int> a; uset<int> b;
+    add(a, 1); add(a, 2);
+    add(b, 10); add(b, 20); add(b, 30);
+    fails += eq_z("two sets combined len", len(a) + len(b), 5);
+
+    // --- string elements (dup reject on equal strings) ---
+    uset<string> ss;
+    add(ss, "hello"); add(ss, "world"); add(ss, "hello");
+    fails += eq_z("string set dedup len", len(ss), 2);
+    fails += ok("string set contains", contains(ss, "world"));
+    fails += ok("string set absent", !contains(ss, "foo"));
+
+    // --- set literals: basic, trailing comma, single+trailing, strings ---
+    uset<int> lit = [1, 2, 3];
+    fails += eq_z("set literal len", len(lit), 3);
+    fails += ok("set literal contains", contains(lit, 2));
+    uset<int> tc = [1, 2, 3,];
+    fails += eq_z("set literal trailing comma", len(tc), 3);
+    uset<int> one = [42,];
+    fails += eq_z("set literal single + trailing comma", len(one), 1);
+    uset<string> sl = ["hello", "world"];
+    fails += eq_z("string set literal len", len(sl), 2);
+    fails += ok("string set literal contains", contains(sl, "hello"));
+
+    // --- global set literal ---
+    fails += eq_z("global set literal len", len(NUMS), 3);
+    fails += ok("global set literal contains", contains(NUMS, 20));
+    fails += ok("global set literal absent", !contains(NUMS, 99));
+
+    // --- scope-exit cleanup ---
+    fails += eq_i("set drops cleanly in a call", make_and_drop(), 42);
+
+    // --- growth must not leak managed elements ---
+    //
+    // A `_us_grow` that frees the old bucket block RAW after COPYING each entry
+    // into the new table leaks every heap element it copied. A leak changes no
+    // VALUE, so this assertion counts allocations.
+    //
+    // Elements must exceed the 14-char SSO limit (an inline string allocates
+    // nothing), and there must be enough of them to force several rehashes,
+    // since the leak is per-growth rather than per-insert.
+    size_t live_before = alloc_live_count();
+    {
+        uset<string> grow;
+        for 0..400 : i { add(grow, `xxxxxxxxxxxxxxxxxxxx{i}`); }
+    }
+    size_t leaked = alloc_live_count() - live_before;
+    fails += eq_z("uset growth leaks nothing", leaked, 0);
+
+    // --- reserve ---
+    // Pre-sizing must round up to a power of two (the home bucket is a mask),
+    // preserve everything already present, and leak nothing on the rehash it
+    // performs.
+    uset<size_t> pre;
+    for 0..10 : i { add(pre, i); }
+    size_t cap = reserve(pre, 100);
+    fails += eq_z("reserve rounds to a power of two", cap, 128);
+    fails += eq_z("reserve keeps the existing elements", len(pre), 10);
+    fails += ok("reserve preserves membership", contains(pre, 7));
+    fails += ok("reserve leaves room to grow", len(pre) < cap);
+
+    size_t rlive = alloc_live_count();
+    {
+        uset<string> r;
+        reserve(r, 512);
+        for 0..300 : i { add(r, `xxxxxxxxxxxxxxxxxxxx{i}`); }
+    }
+    size_t rleak = alloc_live_count() - rlive;
+    fails += eq_z("reserved uset leaks nothing", rleak, 0);
+
+    return fails;
+}

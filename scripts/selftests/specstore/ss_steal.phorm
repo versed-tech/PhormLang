@@ -1,0 +1,11 @@
+// Spec-store coverage fixture: the STEALER. Under the specstore selftest's schedule it
+// asks for box_sum over Box<u8> once ss_right's backend job for it is running, steals
+// that job, and the job fills the entry, so the steal returns to it filled.
+import std;
+import ss_box;
+
+export function steal_byte() -> int {
+    Box<u8>[] bs;
+    push(bs, box_make(u8(10), "s"));
+    return box_sum(&bs);
+}

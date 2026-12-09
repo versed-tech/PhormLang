@@ -1,0 +1,2034 @@
+// blas -- the pointer-based core of the numerics library.
+//
+// BLAS's names and argument meanings: a routine takes raw pointers, a length or shape,
+// and a stride (`inc`) or leading dimension (`ld`) per operand, so a caller can hand it
+// any part of any buffer and check the result against a reference BLAS. Precisions by
+// prefix: `s` float, `d` double, `ds` float data accumulated in double (BLAS's own
+// `dsdot` precedent). Each exported name is a concrete wrapper over one generic kernel
+// (a DLL exports symbols, not generics).
+//
+// DIMENSIONS AND STRIDES ARE i64. Reference BLAS takes 32-bit ints; this follows the
+// 64-bit (ILP64) convention that BLIS and numpy use, because these values become
+// addresses, and index arithmetic into memory is 64-bit. A
+// C-compatible 32-bit surface, if wanted, belongs to the C export layer.
+//
+// INCREMENTS AS REFERENCE BLAS: in `dot`, `axpy` and `copy` a negative increment walks its
+// vector backwards from the element (1 - n) * inc past the pointer given, and 0 repeats the
+// first element; `nrm2` does the same (LAPACK 3.10, OpenBLAS). `asum`, `sum`, `iamax` and
+// `scal` take n <= 0 or inc <= 0 as nothing to do. An index is 0-based, as CBLAS returns it.
+//
+// DETERMINISTIC BY CONSTRUCTION: the summation order depends on the
+// shape alone, never on a buffer's address or on anything chosen at run time. A unit
+// stride reduction keeps sixteen (double) or thirty-two (float) partial sums -- the
+// vectorizer packs them into four ymm accumulators, as OpenBLAS's Haswell kernels keep
+// four -- and from 64 doubles / 128 floats twice that, eight ymm, then one fixed tree over
+// them and the tail in order. Which of the two depends on n alone.
+//
+// No threads and no allocation inside a routine: every routine runs on the
+// caller's thread or actor, on the caller's buffers.
+import math;     // sqrt, fabs (one andpd: a compiler intrinsic, so a loop of them packs)
+import memory;   // bit_cast, Workspace's alloc and free
+import result;   // Level 2's BlasResult
+import string;   // bad_shape's message
+import blas_kernels;   // gemm's microkernels and packing
+#if (#defined(BLAS_LEVEL1_OPENBLAS))
+import openblas;   // gated: vdot / vaxpy through OpenBLAS's cblas_*, for a like-for-like comparison only
+#endif
+
+// ---- shared pieces --------------------------------------------------------------
+
+// The element a strided walk starts at: BLAS starts a negative increment (1 - n) * inc past
+// the pointer given, so the walk visits the vector in reverse.
+export function<T> walk_from(const T* x, i64 n, i64 inc) -> const T* {
+    if (inc < 0) { return x +@ (1 - n) * inc; }
+    return x;
+}
+export function<T> walk_from_mut(T* x, i64 n, i64 inc) -> T* {
+    if (inc < 0) { return x +@ (1 - n) * inc; }
+    return x;
+}
+
+// The elements a strided vector of n occupies, from its first to its last: what a caller
+// allocates for one (the reference BLAS's `1 + (n-1)*abs(inc)`).
+export function vector_extent(i64 n, i64 inc) -> i64 {
+    if (n <= 0) { return 0; }
+    return 1 + (n - 1) * (inc < 0 ? 0 - inc : inc);
+}
+
+// The larger of two, as the trees below take it (`a > b ? a : b`, one maxsd).
+export function<A> larger(A a, A b) -> A { return a > b ? a : b; }
+export function<A> smaller(A a, A b) -> A { return a < b ? a : b; }
+
+// The partial sums' fixed trees: sixteen doubles, thirty-two floats, VERTICAL first -- lane k
+// with lane k + n/2, then k + n/4, ... -- so each level pairs lane k of one accumulator vector
+// with lane k of another, and SLP's lane repack reduces whole vectors (three `vaddpd ymm` and
+// a half `vaddpd xmm` for sixteen doubles) instead of extracting every lane. A fixed order all
+// the same: the result depends on the shape alone. Written out: a helper reading a part
+// of the buffer would copy all of it, which keeps the buffer from promoting.
+function tree(const double<16> s) -> double {
+    return (((s[0] + s[8]) + (s[4] + s[12])) + ((s[2] + s[10]) + (s[6] + s[14])))
+         + (((s[1] + s[9]) + (s[5] + s[13])) + ((s[3] + s[11]) + (s[7] + s[15])));
+}
+function tree(const float<32> s) -> float {
+    return ((((s[0] + s[16]) + (s[8] + s[24])) + ((s[4] + s[20]) + (s[12] + s[28])))
+          + (((s[2] + s[18]) + (s[10] + s[26])) + ((s[6] + s[22]) + (s[14] + s[30]))))
+         + ((((s[1] + s[17]) + (s[9] + s[25])) + ((s[5] + s[21]) + (s[13] + s[29])))
+          + (((s[3] + s[19]) + (s[11] + s[27])) + ((s[7] + s[23]) + (s[15] + s[31]))));
+}
+// The wide reduction's (reduce_wide): thirty-two doubles, sixty-four floats, eight ymm.
+function tree(const double<32> s) -> double {
+    return ((((s[0] + s[16]) + (s[8] + s[24])) + ((s[4] + s[20]) + (s[12] + s[28])))
+          + (((s[2] + s[18]) + (s[10] + s[26])) + ((s[6] + s[22]) + (s[14] + s[30]))))
+         + ((((s[1] + s[17]) + (s[9] + s[25])) + ((s[5] + s[21]) + (s[13] + s[29])))
+          + (((s[3] + s[19]) + (s[11] + s[27])) + ((s[7] + s[23]) + (s[15] + s[31]))));
+}
+function tree(const float<64> s) -> float {
+    return (((((s[0] + s[32]) + (s[16] + s[48])) + ((s[8] + s[40]) + (s[24] + s[56])))
+           + (((s[4] + s[36]) + (s[20] + s[52])) + ((s[12] + s[44]) + (s[28] + s[60]))))
+          + ((((s[2] + s[34]) + (s[18] + s[50])) + ((s[10] + s[42]) + (s[26] + s[58])))
+           + (((s[6] + s[38]) + (s[22] + s[54])) + ((s[14] + s[46]) + (s[30] + s[62])))))
+         + (((((s[1] + s[33]) + (s[17] + s[49])) + ((s[9] + s[41]) + (s[25] + s[57])))
+           + (((s[5] + s[37]) + (s[21] + s[53])) + ((s[13] + s[45]) + (s[29] + s[61]))))
+          + ((((s[3] + s[35]) + (s[19] + s[51])) + ((s[11] + s[43]) + (s[27] + s[59])))
+           + (((s[7] + s[39]) + (s[23] + s[55])) + ((s[15] + s[47]) + (s[31] + s[63])))));
+}
+// gemv N's per-row sums (two ymm a row, `dot4`): eight doubles, sixteen floats, vertical.
+function tree(const double<8> s) -> double {
+    return ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
+}
+function tree(const float<16> s) -> float {
+    return (((s[0] + s[8]) + (s[4] + s[12])) + ((s[2] + s[10]) + (s[6] + s[14])))
+         + (((s[1] + s[9]) + (s[5] + s[13])) + ((s[3] + s[11]) + (s[7] + s[15])));
+}
+// The lane maxima's fixed trees, the same shapes. #inline because the lane repack works on
+// the loop's accumulator vectors and needs the tree in the same function: `tree` makes no
+// call and is inlined anyway, but `lanemax` calls `larger`, which the inliner prices as a
+// call boundary.
+#inline function lanemax(const double<16> s) -> double {
+    return larger(larger(larger(larger(s[0], s[8]), larger(s[4], s[12])), larger(larger(s[2], s[10]), larger(s[6], s[14]))),
+                  larger(larger(larger(s[1], s[9]), larger(s[5], s[13])), larger(larger(s[3], s[11]), larger(s[7], s[15]))));
+}
+#inline function lanemax(const float<32> s) -> float {
+    return larger(larger(larger(larger(larger(s[0], s[16]), larger(s[8], s[24])), larger(larger(s[4], s[20]), larger(s[12], s[28]))),
+                         larger(larger(larger(s[2], s[18]), larger(s[10], s[26])), larger(larger(s[6], s[22]), larger(s[14], s[30])))),
+                  larger(larger(larger(larger(s[1], s[17]), larger(s[9], s[25])), larger(larger(s[5], s[21]), larger(s[13], s[29]))),
+                         larger(larger(larger(s[3], s[19]), larger(s[11], s[27])), larger(larger(s[7], s[23]), larger(s[15], s[31])))));
+}
+
+// ---- the reductions -------------------------------------------------------------
+
+// What a reduction sums, term by term, from an element of each operand (read in the
+// accumulator's precision): x_i y_i, |x_i|, x_i, x_i^2. One-operand reductions pass x twice.
+struct DotTerm {}
+struct AbsTerm {}
+struct SumTerm {}
+struct SquareTerm {}
+function<A> term(DotTerm k, A a, A b) -> A { return a * b; }
+function<A> term(AbsTerm k, A a, A b) -> A { return fabs(a); }
+function<A> term(SumTerm k, A a, A b) -> A { return a; }
+function<A> term(SquareTerm k, A a, A b) -> A { return a * a; }
+
+// The unit-stride reduction from n = 4L up: 2L partial sums (eight ymm chains, where four leave
+// the vector add's latency uncovered), then ONE L-wide block into lanes 0..L-1 when L or more
+// remain (so the in-order tail is under L, as reduce's own), the fixed tree, the tail. Below 4L
+// the four chains are faster: eight cost more to zero and save (xmm6-9 are Windows's callee-saved)
+// and to fold than they gain. The choice is by n alone, so the order is still the shape's.
+#inline function<K, T, A, size_t L> reduce_wide(i64 n, const T* x, const T* y) -> A {
+    K kind;
+    A<L * 2> s;
+    const i64 lanes = 2 * i64(L);
+    const i64 half = i64(L);
+    const i64 m = n - n % lanes;
+    i64 i = 0;
+    while (i < m) {
+        for 0..lanes : k { s[k] += term(kind, A(x[i + k]), A(y[i + k])); }
+        i += lanes;
+    }
+    while (n - i >= half) {
+        for 0..half : k { s[k] += term(kind, A(x[i + k]), A(y[i + k])); }
+        i += half;
+    }
+    A sum = tree(s);
+    for i..n : j { sum += term(kind, A(x[j]), A(y[j])); }
+    return sum;
+}
+
+// sum of term(x_i, y_i) over n elements, data T summed in A: L partial sums, a fixed tree
+// over them, and the tail in order, at unit stride (reduce_wide's 2L from n = 4L); walked in
+// order otherwise. n <= 0 is 0.
+#inline function<K, T, A, size_t L> reduce(i64 n, const T* x, i64 incx, const T* y, i64 incy) -> A {
+    K kind;
+    A sum;
+    if (n <= 0) { return sum; }
+    if (incx == 1 && incy == 1) {
+        if (n >= 4 * i64(L)) { return reduce_wide<K, T, A, L>(n, x, y); }
+        A<L> s;
+        const i64 lanes = i64(L);
+        const i64 m = n - n % lanes;
+        i64 i = 0;
+        while (i < m) {
+            for 0..lanes : k { s[k] += term(kind, A(x[i + k]), A(y[i + k])); }
+            i += lanes;
+        }
+        sum = tree(s);
+        for m..n : j { sum += term(kind, A(x[j]), A(y[j])); }
+        return sum;
+    }
+    const T* px = walk_from(x, n, incx);
+    const T* py = walk_from(y, n, incy);
+    for 0..n : i {
+        sum += term(kind, A(*px), A(*py));
+        px +=@ incx;
+        py +=@ incy;
+    }
+    return sum;
+}
+
+// x . y.
+export function ddot(i64 n, const double* x, i64 incx, const double* y, i64 incy) -> double {
+    return reduce<DotTerm, double, double, 16>(n, x, incx, y, incy);
+}
+export function sdot(i64 n, const float* x, i64 incx, const float* y, i64 incy) -> float {
+    return reduce<DotTerm, float, float, 32>(n, x, incx, y, incy);
+}
+// Float data, each product formed and summed in double (BLAS dsdot).
+export function dsdot(i64 n, const float* x, i64 incx, const float* y, i64 incy) -> double {
+    return reduce<DotTerm, float, double, 16>(n, x, incx, y, incy);
+}
+
+// sum |x_i|.
+export function dasum(i64 n, const double* x, i64 incx) -> double {
+    if (incx <= 0) { return 0.0; }
+    return reduce<AbsTerm, double, double, 16>(n, x, incx, x, incx);
+}
+export function sasum(i64 n, const float* x, i64 incx) -> float {
+    if (incx <= 0) { return 0.0; }
+    return reduce<AbsTerm, float, float, 32>(n, x, incx, x, incx);
+}
+export function dsasum(i64 n, const float* x, i64 incx) -> double {
+    if (incx <= 0) { return 0.0; }
+    return reduce<AbsTerm, float, double, 16>(n, x, incx, x, incx);
+}
+
+// sum x_i (not in BLAS; OpenBLAS's cblas_dsum extension).
+export function dsum(i64 n, const double* x, i64 incx) -> double {
+    if (incx <= 0) { return 0.0; }
+    return reduce<SumTerm, double, double, 16>(n, x, incx, x, incx);
+}
+export function ssum(i64 n, const float* x, i64 incx) -> float {
+    if (incx <= 0) { return 0.0; }
+    return reduce<SumTerm, float, float, 32>(n, x, incx, x, incx);
+}
+export function dssum(i64 n, const float* x, i64 incx) -> double {
+    if (incx <= 0) { return 0.0; }
+    return reduce<SumTerm, float, double, 16>(n, x, incx, x, incx);
+}
+
+// ---- nrm2 -------------------------------------------------------------------
+
+// sqrt(sum x_i^2) for float data, in double: a float's square can neither overflow nor
+// underflow a double, so no scaling is ever needed.
+export function dsnrm2(i64 n, const float* x, i64 incx) -> double {
+    return sqrt(reduce<SquareTerm, float, double, 16>(n, x, incx, x, incx));
+}
+
+// The float norm: the double one rounded once, as OpenBLAS's x86-64 snrm2 accumulates in
+// double.
+export function snrm2(i64 n, const float* x, i64 incx) -> float {
+    return float(dsnrm2(n, x, incx));
+}
+
+// 2^e, e within the normal exponents.
+function pow2(int e) -> double {
+    return bit_cast<double>(u64(e + 1023) << 52);
+}
+
+// floor(a / 2) and ceil(a / 2) for any sign of a (`/` truncates toward zero).
+function floor_half(int a) -> int { return a >= 0 ? a / 2 : -((1 - a) / 2); }
+function ceil_half(int a) -> int { return -floor_half(-a); }
+
+// Double's format in the model x = f 2^e, f in [1/2, 1): significant bits and exponent range.
+const int DBL_DIGITS = 53;
+const int DBL_EMIN = -1021;
+const int DBL_EMAX = 1024;
+
+// Blue's scaled sum of squares (Blue 1978; LAPACK 3.10 dnrm2.f90, Anderson 2017): three
+// accumulators -- big values scaled down by sbig, small ones up by ssml, the rest unscaled --
+// combined so neither overflow nor underflow loses the result. One pass, a branch an element:
+// dnrm2's slow path only. The thresholds and scales are Blue's formulas on double's format:
+// tsml 2^-511, tbig 2^486, ssml 2^537, sbig 2^-538.
+function dnrm2_blue(i64 n, const double* x, i64 incx) -> double {
+    const double tsml = pow2(ceil_half(DBL_EMIN - 1));
+    const double tbig = pow2(floor_half(DBL_EMAX - DBL_DIGITS + 1));
+    const double ssml = pow2(-floor_half(DBL_EMIN - DBL_DIGITS));
+    const double sbig = pow2(-ceil_half(DBL_EMAX + DBL_DIGITS - 1));
+    bool notbig = true;
+    double asml = 0.0;
+    double amed = 0.0;
+    double abig = 0.0;
+    const double* p = walk_from(x, n, incx);
+    for 0..n : i {
+        const double ax = fabs(*p);
+        if (ax > tbig) {
+            abig += (ax * sbig) * (ax * sbig);
+            notbig = false;
+        } else if (ax < tsml) {
+            if (notbig) { asml += (ax * ssml) * (ax * ssml); }
+        } else {
+            amed += ax * ax;
+        }
+        p +=@ incx;
+    }
+    double scl = 1.0;
+    double sumsq = amed;
+    if (abig > 0.0) {
+        if (amed > 0.0 || amed != amed) { abig += (amed * sbig) * sbig; }
+        scl = 1.0 / sbig;
+        sumsq = abig;
+    } else if (asml > 0.0) {
+        if (amed > 0.0 || amed != amed) {
+            const double rmed = sqrt(amed);
+            const double rsml = sqrt(asml) / ssml;
+            double ymin = rsml;
+            double ymax = rmed;
+            if (rsml > rmed) {
+                ymin = rmed;
+                ymax = rsml;
+            }
+            sumsq = ymax * ymax * (1.0 + (ymin / ymax) * (ymin / ymax));
+        } else {
+            scl = 1.0 / ssml;
+            sumsq = asml;
+        }
+    }
+    return scl * sqrt(sumsq);
+}
+
+// sqrt(sum x_i^2) without overflow or underflow where the result is representable. One
+// vectorized pass of plain squares, checked after: an overflow shows as an infinite sum, and
+// a square that underflowed lost at most 2^-1075, below one rounding of any sum at least
+// n * 2^-1023. Either failing -- a vector of huge or tiny values, rare in practice -- the
+// scaled pass (dnrm2_blue) recomputes. A NaN input makes the sum NaN, which is the result.
+// The path taken depends on the values only, never on placement.
+export function dnrm2(i64 n, const double* x, i64 incx) -> double {
+    if (n <= 0) { return 0.0; }
+    const double ss = reduce<SquareTerm, double, double, 16>(n, x, incx, x, incx);
+    if (ss != ss) { return ss; }
+    if (ss - ss == 0.0 && ss >= n * pow2(-1022) * 0.5) { return sqrt(ss); }
+    return dnrm2_blue(n, x, incx);
+}
+
+// ---- iamax --------------------------------------------------------------------
+
+// The first index of the largest |x_i|, 0-based as CBLAS returns it; 0 for n <= 0 or
+// inc <= 0. A NaN never wins (reference BLAS's `|x_i| > max`).
+//
+// Unit stride in one pass: each chunk of up to IAMAX_CHUNK elements gives its largest |x_i|
+// from L lane maxima, packed and starting at 0 since |x_i| >= 0; the first chunk with a
+// strictly larger one is kept, and only that chunk -- in cache -- is scanned again for the
+// first element equal to it. The order depends on the values alone.
+const i64 IAMAX_CHUNK = 1024;
+
+#inline function<T, size_t L> iamax(i64 n, const T* x, i64 incx) -> i64 {
+    if (n <= 0 || incx <= 0) { return 0; }
+    i64 at = 0;
+    T best = fabs(x[0]);
+    if (incx != 1) {
+        const T* p = x;
+        for 0..n : i {
+            const T a = fabs(*p);
+            if (a > best) {
+                best = a;
+                at = i;
+            }
+            p +=@ incx;
+        }
+        return at;
+    }
+    // Chunks of at most IAMAX_CHUNK, the last one shorter, each a whole number of L-lane
+    // steps; only the last n % L are scalar.
+    const i64 step = i64(L);
+    const i64 lanes = n - n % step;
+    i64 bestFrom = -1;
+    i64 bestLen = 0;
+    best = T(-1);
+    i64 from = 0;
+    while (from < lanes) {
+        const i64 len = lanes - from < IAMAX_CHUNK ? lanes - from : IAMAX_CHUNK;
+        const T* q = x +@ from;
+        T<L> s;
+        i64 i = 0;
+        while (i < len) {
+            for 0..step : k {
+                const T a = fabs(q[i + k]);
+                s[k] = a > s[k] ? a : s[k];
+            }
+            i += step;
+        }
+        const T m = lanemax(s);
+        if (m > best) {
+            best = m;
+            bestFrom = from;
+            bestLen = len;
+        }
+        from += len;
+    }
+    // The chunked part's winner, then the tail against it in order.
+    if (bestFrom >= 0) {
+        at = bestFrom;
+        const i64 end = bestFrom + bestLen;
+        for bestFrom..end : i {
+            if (fabs(x[i]) == best) {
+                at = i;
+                break;
+            }
+        }
+    } else {
+        at = 0;
+        best = fabs(x[0]);
+    }
+    for lanes..n : i {
+        const T a = fabs(x[i]);
+        if (a > best) {
+            best = a;
+            at = i;
+        }
+    }
+    return at;
+}
+
+export function idamax(i64 n, const double* x, i64 incx) -> i64 { return iamax<double, 16>(n, x, incx); }
+export function isamax(i64 n, const float* x, i64 incx) -> i64 { return iamax<float, 32>(n, x, incx); }
+
+// The largest x_i, the value itself (OpenBLAS's `dmax_` / `smax_`): 0 for n <= 0, x[0] for
+// inc == 0. A negative increment visits the elements its magnitude does, in the other order,
+// which a maximum does not see. A NaN never wins; the result is NaN only when every x_i is.
+//
+// Unit stride: L lane maxima from -inf, packed, then the fixed tree and the tail in order.
+// Only an all -inf / NaN vector reaches the second pass, which tells the two apart.
+#inline function<T, size_t L> maxval(i64 n, const T* x, i64 incx) -> T {
+    if (n <= 0) { return T(0); }
+    if (incx == 0) { return x[0]; }
+    const i64 inc = incx < 0 ? 0 - incx : incx;
+    const T none = T(-1) / T(0);
+    T best = none;
+    i64 lanes = 0;
+    if (inc == 1) {
+        const i64 step = i64(L);
+        lanes = n - n % step;
+        T<L> s;
+        for 0..step : k { s[k] = none; }
+        i64 i = 0;
+        while (i < lanes) {
+            for 0..step : k {
+                const T a = x[i + k];
+                s[k] = a > s[k] ? a : s[k];
+            }
+            i += step;
+        }
+        best = lanemax(s);
+    }
+    const T* p = x +@ lanes * inc;
+    for lanes..n : i {
+        const T a = *p;
+        best = a > best ? a : best;
+        p +=@ inc;
+    }
+    if (best == none) {
+        const T* q = x;
+        for 0..n : i {
+            if (*q == *q) { return best; }
+            q +=@ inc;
+        }
+        return x[0];
+    }
+    return best;
+}
+
+export function dmax(i64 n, const double* x, i64 incx) -> double { return maxval<double, 16>(n, x, incx); }
+export function smax(i64 n, const float* x, i64 incx) -> float { return maxval<float, 32>(n, x, incx); }
+
+// ---- axpy, scal, copy, vmul ----------------------------------------------------
+
+// y += alpha * x. alpha == 0 leaves y as it is (reference BLAS).
+#inline function<T> axpy(i64 n, T alpha, const T* x, i64 incx, T* y, i64 incy) -> void {
+    if (n <= 0 || alpha == T(0)) { return; }
+    if (incx == 1 && incy == 1) {
+        for 0..n : i { y[i] += alpha * x[i]; }
+        return;
+    }
+    const T* px = walk_from(x, n, incx);
+    T* py = walk_from_mut(y, n, incy);
+    for 0..n : i {
+        *py += alpha * *px;
+        px +=@ incx;
+        py +=@ incy;
+    }
+}
+export function daxpy(i64 n, double alpha, const double* x, i64 incx, double* y, i64 incy) -> void {
+    axpy(n, alpha, x, incx, y, incy);
+}
+export function saxpy(i64 n, float alpha, const float* x, i64 incx, float* y, i64 incy) -> void {
+    axpy(n, alpha, x, incx, y, incy);
+}
+
+// x *= alpha. Every element is multiplied, alpha == 0 included, so a NaN or an infinity in x
+// stays visible (reference BLAS).
+#inline function<T> scal(i64 n, T alpha, T* x, i64 incx) -> void {
+    if (n <= 0 || incx <= 0) { return; }
+    if (incx == 1) {
+        for 0..n : i { x[i] *= alpha; }
+        return;
+    }
+    T* p = x;
+    for 0..n : i {
+        *p *= alpha;
+        p +=@ incx;
+    }
+}
+export function dscal(i64 n, double alpha, double* x, i64 incx) -> void { scal(n, alpha, x, incx); }
+export function sscal(i64 n, float alpha, float* x, i64 incx) -> void { scal(n, alpha, x, incx); }
+
+// y = x.
+#inline function<T> copy(i64 n, const T* x, i64 incx, T* y, i64 incy) -> void {
+    if (n <= 0) { return; }
+    if (incx == 1 && incy == 1) {
+        for 0..n : i { y[i] = x[i]; }
+        return;
+    }
+    const T* px = walk_from(x, n, incx);
+    T* py = walk_from_mut(y, n, incy);
+    for 0..n : i {
+        *py = *px;
+        px +=@ incx;
+        py +=@ incy;
+    }
+}
+export function dcopy(i64 n, const double* x, i64 incx, double* y, i64 incy) -> void { copy(n, x, incx, y, incy); }
+export function scopy(i64 n, const float* x, i64 incx, float* y, i64 incy) -> void { copy(n, x, incx, y, incy); }
+
+// x <-> y.
+#inline function<T> swap(i64 n, T* x, i64 incx, T* y, i64 incy) -> void {
+    if (n <= 0) { return; }
+    if (incx == 1 && incy == 1) {
+        for 0..n : i {
+            const T t = x[i];
+            x[i] = y[i];
+            y[i] = t;
+        }
+        return;
+    }
+    T* px = walk_from_mut(x, n, incx);
+    T* py = walk_from_mut(y, n, incy);
+    for 0..n : i {
+        const T t = *px;
+        *px = *py;
+        *py = t;
+        px +=@ incx;
+        py +=@ incy;
+    }
+}
+export function dswap(i64 n, double* x, i64 incx, double* y, i64 incy) -> void { swap(n, x, incx, y, incy); }
+export function sswap(i64 n, float* x, i64 incx, float* y, i64 incy) -> void { swap(n, x, incx, y, incy); }
+
+// The plane rotation (x, y) <- (c x + s y, c y - s x), reference BLAS's ?rot. Each element is
+// two products and an add in that order.
+#inline function<T> rot(i64 n, T* x, i64 incx, T* y, i64 incy, T c, T s) -> void {
+    if (n <= 0) { return; }
+    if (incx == 1 && incy == 1) {
+        for 0..n : i {
+            const T a = x[i];
+            const T b = y[i];
+            x[i] = c * a + s * b;
+            y[i] = c * b - s * a;
+        }
+        return;
+    }
+    T* px = walk_from_mut(x, n, incx);
+    T* py = walk_from_mut(y, n, incy);
+    for 0..n : i {
+        const T a = *px;
+        const T b = *py;
+        *px = c * a + s * b;
+        *py = c * b - s * a;
+        px +=@ incx;
+        py +=@ incy;
+    }
+}
+export function drot(i64 n, double* x, i64 incx, double* y, i64 incy, double c, double s) -> void {
+    rot(n, x, incx, y, incy, c, s);
+}
+export function srot(i64 n, float* x, i64 incx, float* y, i64 incy, float c, float s) -> void {
+    rot(n, x, incx, y, incy, c, s);
+}
+
+// The Level 1 routines by precision, one overloaded name each, so a generic routine over T
+// (eigen's, iterative's) names one.
+//
+// --define=BLAS_LEVEL1_OPENBLAS (bench/blas on the module path) routes vdot and vaxpy to
+// OpenBLAS's AVX2 cblas_?dot / cblas_?axpy: LAPACK's ?gesvj takes its dot products and its
+// shears' axpys there, so a scalar build of ours then runs the same mix -- scalar rotations, AVX2
+// dots and axpys -- and what is left between the two is the sweep itself.
+#if (#defined(BLAS_LEVEL1_OPENBLAS))
+export function vdot(i64 n, const double* x, i64 incx, const double* y, i64 incy) -> double {
+    return cblas_ddot(int(n), x, int(incx), y, int(incy));
+}
+export function vdot(i64 n, const float* x, i64 incx, const float* y, i64 incy) -> float {
+    return cblas_sdot(int(n), x, int(incx), y, int(incy));
+}
+#else
+export function vdot(i64 n, const double* x, i64 incx, const double* y, i64 incy) -> double { return ddot(n, x, incx, y, incy); }
+export function vdot(i64 n, const float* x, i64 incx, const float* y, i64 incy) -> float { return sdot(n, x, incx, y, incy); }
+#endif
+export function vnrm2(i64 n, const double* x, i64 incx) -> double { return dnrm2(n, x, incx); }
+export function vnrm2(i64 n, const float* x, i64 incx) -> float { return snrm2(n, x, incx); }
+export function viamax(i64 n, const double* x, i64 incx) -> i64 { return idamax(n, x, incx); }
+export function viamax(i64 n, const float* x, i64 incx) -> i64 { return isamax(n, x, incx); }
+export function vscal(i64 n, double a, double* x, i64 incx) -> void { dscal(n, a, x, incx); }
+export function vscal(i64 n, float a, float* x, i64 incx) -> void { sscal(n, a, x, incx); }
+#if (#defined(BLAS_LEVEL1_OPENBLAS))
+export function vaxpy(i64 n, double a, const double* x, i64 incx, double* y, i64 incy) -> void {
+    cblas_daxpy(int(n), a, x, int(incx), y, int(incy));
+}
+export function vaxpy(i64 n, float a, const float* x, i64 incx, float* y, i64 incy) -> void {
+    cblas_saxpy(int(n), a, x, int(incx), y, int(incy));
+}
+#else
+export function vaxpy(i64 n, double a, const double* x, i64 incx, double* y, i64 incy) -> void { daxpy(n, a, x, incx, y, incy); }
+export function vaxpy(i64 n, float a, const float* x, i64 incx, float* y, i64 incy) -> void { saxpy(n, a, x, incx, y, incy); }
+#endif
+export function vcopy(i64 n, const double* x, i64 incx, double* y, i64 incy) -> void { dcopy(n, x, incx, y, incy); }
+export function vcopy(i64 n, const float* x, i64 incx, float* y, i64 incy) -> void { scopy(n, x, incx, y, incy); }
+export function vswap(i64 n, double* x, i64 incx, double* y, i64 incy) -> void { dswap(n, x, incx, y, incy); }
+export function vswap(i64 n, float* x, i64 incx, float* y, i64 incy) -> void { sswap(n, x, incx, y, incy); }
+export function vrot(i64 n, double* x, i64 incx, double* y, i64 incy, double c, double s) -> void { drot(n, x, incx, y, incy, c, s); }
+export function vrot(i64 n, float* x, i64 incx, float* y, i64 incy, float c, float s) -> void { srot(n, x, incx, y, incy, c, s); }
+
+// The modified plane rotation (x, y) <- (h11 x + h12 y, h21 x + h22 y), reference BLAS's ?rotm,
+// H given as param = [flag, h11, h21, h12, h22]: flag -1 all four as given; 0 the diagonal 1
+// (x + h12 y, h21 x + y); 1 the off-diagonal 1 and -1 (h11 x + y, h22 y - x); -2 H = I, nothing.
+// The flag-0 form is two FMAs an element pair against ?rot's two products and two FMAs: the
+// "fast rotation" of one-sided Jacobi (Anda and Park).
+#inline function<T> rotm_apply(i64 n, T* x, i64 incx, T* y, i64 incy, T h11, T h21, T h12, T h22, int form) -> void {
+    T* px = walk_from_mut(x, n, incx);
+    T* py = walk_from_mut(y, n, incy);
+    if (incx == 1 && incy == 1) {
+        if (form == 0) {
+            for 0..n : i {
+                const T a = x[i];
+                const T b = y[i];
+                x[i] = a + h12 * b;
+                y[i] = h21 * a + b;
+            }
+        } else if (form == 1) {
+            for 0..n : i {
+                const T a = x[i];
+                const T b = y[i];
+                x[i] = h11 * a + b;
+                y[i] = h22 * b - a;
+            }
+        } else {
+            for 0..n : i {
+                const T a = x[i];
+                const T b = y[i];
+                x[i] = h11 * a + h12 * b;
+                y[i] = h21 * a + h22 * b;
+            }
+        }
+        return;
+    }
+    for 0..n : i {
+        const T a = *px;
+        const T b = *py;
+        if (form == 0) {
+            *px = a + h12 * b;
+            *py = h21 * a + b;
+        } else if (form == 1) {
+            *px = h11 * a + b;
+            *py = h22 * b - a;
+        } else {
+            *px = h11 * a + h12 * b;
+            *py = h21 * a + h22 * b;
+        }
+        px +=@ incx;
+        py +=@ incy;
+    }
+}
+#inline function<T> rotm(i64 n, T* x, i64 incx, T* y, i64 incy, const T* param) -> void {
+    const T flag = param[0];
+    if (n <= 0 || flag == T(-2)) { return; }
+    const int form = flag == T(0) ? 0 : (flag == T(1) ? 1 : -1);
+    rotm_apply(n, x, incx, y, incy, param[1], param[2], param[3], param[4], form);
+}
+export function drotm(i64 n, double* x, i64 incx, double* y, i64 incy, const double* param) -> void {
+    rotm(n, x, incx, y, incy, param);
+}
+export function srotm(i64 n, float* x, i64 incx, float* y, i64 incy, const float* param) -> void {
+    rotm(n, x, incx, y, incy, param);
+}
+
+// z_i = x_i * y_i (not in BLAS; MKL's vdMul). Strided as BLAS.
+#inline function<T> vmul(i64 n, const T* x, i64 incx, const T* y, i64 incy, T* z, i64 incz) -> void {
+    if (n <= 0) { return; }
+    if (incx == 1 && incy == 1 && incz == 1) {
+        for 0..n : i { z[i] = x[i] * y[i]; }
+        return;
+    }
+    const T* px = walk_from(x, n, incx);
+    const T* py = walk_from(y, n, incy);
+    T* pz = walk_from_mut(z, n, incz);
+    for 0..n : i {
+        *pz = *px * *py;
+        px +=@ incx;
+        py +=@ incy;
+        pz +=@ incz;
+    }
+}
+export function dvmul(i64 n, const double* x, i64 incx, const double* y, i64 incy, double* z, i64 incz) -> void {
+    vmul(n, x, incx, y, incy, z, incz);
+}
+export function svmul(i64 n, const float* x, i64 incx, const float* y, i64 incy, float* z, i64 incz) -> void {
+    vmul(n, x, incx, y, incy, z, incz);
+}
+
+// ---- Level 2 --------------------------------------------------------------------
+
+// CBLAS's operand layouts and transposes. A payload-free enum crosses to C as its tag, 0, 1, 2
+// in declaration order; the C layer maps CBLAS's codes (101 / 102, 111 / 112 / 113) onto them.
+export enum Layout { RowMajor, ColMajor };
+export enum Transpose { NoTrans, Trans, ConjTrans };
+export enum Uplo { Upper, Lower };   // which triangle a symmetric (or triangular) operand stores
+export enum Side { Left, Right };    // which side of B a triangular A multiplies (?trmm)
+export enum UnitDiag { NonUnit, Unit };  // a triangular A's diagonal as stored, or taken as ones (CBLAS_DIAG)
+
+// What a routine reports: `bad_shape` an invalid argument,
+// by the 1-based position reference BLAS's xerbla names (CBLAS's layout first) and why.
+// `no_convergence` an iteration that stopped at its sweep limit, LAPACK's info > 0 for ?gesvj
+// (its outputs are still a decomposition, only not to the requested orthogonality).
+export enum SolveError { singular(int), not_positive_definite(int), bad_shape(string), no_convergence(int) };
+using BlasResult = Result<SolveError, int>;
+
+// The error as a caller's message says it.
+export function to_string(const SolveError e) -> string {
+    switch (e) {
+        case SolveError::singular(i): return `singular at {i}`;
+        case SolveError::not_positive_definite(i): return `not positive definite at {i}`;
+        case SolveError::bad_shape(s): return s;
+        case SolveError::no_convergence(i): return `no convergence after {i}`;
+    }
+}
+
+// gemv N's four rows at once against a unit-stride x, into out[0..4): each x element is
+// loaded once for four rows, as OpenBLAS's dgemv_t_4 does. Each row keeps L partial sums (two
+// ymm), so eight chains carry the sums -- enough for FMA contraction to take them (four do
+// not) -- then its fixed tree and the tail in order: the order depends on the shape alone.
+#inline function<T, size_t L> dot4(i64 len, const T* r0, const T* r1, const T* r2, const T* r3, const T* x,
+                                   T* out) -> void {
+    T<L> s0;
+    T<L> s1;
+    T<L> s2;
+    T<L> s3;
+    const i64 step = i64(L);
+    const i64 m = len - len % step;
+    i64 j = 0;
+    while (j < m) {
+        for 0..step : k {
+            const T v = x[j + k];
+            s0[k] += r0[j + k] * v;
+            s1[k] += r1[j + k] * v;
+            s2[k] += r2[j + k] * v;
+            s3[k] += r3[j + k] * v;
+        }
+        j += step;
+    }
+    T d0 = tree(s0);
+    T d1 = tree(s1);
+    T d2 = tree(s2);
+    T d3 = tree(s3);
+    for m..len : t {
+        d0 += r0[t] * x[t];
+        d1 += r1[t] * x[t];
+        d2 += r2[t] * x[t];
+        d3 += r3[t] * x[t];
+    }
+    out[0] = d0;
+    out[1] = d1;
+    out[2] = d2;
+    out[3] = d3;
+}
+
+// The steps between a stored matrix's rows and between its columns, in each layout, `ld` its
+// leading dimension: A(i, j) is at a[i * row_step + j * col_step].
+export #inline function row_step(Layout layout, i64 ld) -> i64 { return layout == Layout::ColMajor ? 1 : ld; }
+export #inline function col_step(Layout layout, i64 ld) -> i64 { return layout == Layout::ColMajor ? ld : 1; }
+
+// Why ldb does not fit an n x nrhs right-hand side B in `layout`, or "" (LAPACKE's B: ldb >= n
+// column-major, ldb >= nrhs row-major).
+export function ldb_fault(Layout layout, i64 n, i64 nrhs, i64 ldb) -> string {
+    const i64 need = layout == Layout::ColMajor ? n : nrhs;
+    if (ldb < (need > 1 ? need : 1)) {
+        return layout == Layout::ColMajor ? "ldb < max(1, n)" : "ldb < max(1, nrhs)";
+    }
+    return "";
+}
+
+// An invalid argument, by its 1-based position (CBLAS / LAPACKE order, the layout first).
+export function bad_argument(int position, const string why) -> BlasResult {
+    return BlasResult::error(SolveError::bad_shape(`argument {position}: {why}`));
+}
+
+// The workspace a routine runs in: the caller's `work`, or, when that is null, `size`
+// elements allocated here and freed when the Workspace goes out of scope.
+export struct<T> Workspace {
+    T* p;
+    bool own;
+}
+export function<T> Workspace(T* work, i64 size) -> Workspace<T> {
+    Workspace<T> ws;
+    ws.own = work ==@ null;
+    ws.p =@ ws.own ? T*(alloc(size * i64(sizeof<T>()))) : work;
+    return ws;
+}
+destructor<T> Workspace<T> {
+    if (this.own) { free(this.p); }
+    this.own = false;   // a repeat drop is a null-drop
+}
+// `p` is the caller's `work` unless `own`: a view the borrow check must follow (its own
+// allocation points into nothing, so the mark costs nothing there).
+#addTrait<T> Workspace<T> "NON_OWNING";
+
+// y = alpha op(A) x + beta y, A m x n with leading dimension lda (CBLAS's ?gemv). ONE
+// implementation, row-major: a column-major A is the row-major n x m matrix A^T, so its call
+// is the row-major one with the dimensions swapped and the transpose flipped (ConjTrans is
+// Trans: the data is real). As reference BLAS: m == 0, n == 0 or (alpha == 0 and beta == 1)
+// does nothing; beta == 0 sets y without reading it, so a NaN there does not survive.
+//
+// No transpose: each y_i += alpha (R_i . x), four rows a pass (`dot4`: x loaded once for the
+// four, L4 partial sums a row); the last m % 4 rows through the Level 1 reduction (L partial
+// sums). A strided x is gathered first (more than one row), so the order depends on the shape
+// alone, not the stride; one row of a strided x is the reduction walking it.
+// Transpose: y += (alpha x_i) R_i for each row i, EIGHT ROWS A PASS over a unit-stride y --
+// y_j = ((y_j + t0 R0_j) + t1 R1_j) + ... + t7 R7_j, exactly the eight passes' order, so
+// the blocking changes the traffic (y once per eight rows of A) and not the result; the
+// last rows (fewer than eight) one at a time. A strided y is gathered, updated and scattered
+// back (more than one row), which is the same per-element order.
+// y = beta y over n elements `inc` apart (inc > 0), BLAS's beta: 0 writes zeros without
+// reading y (a NaN there does not survive), 1 touches nothing.
+export #inline function<T> beta_scale(i64 n, T beta, T* y, i64 inc) -> void {
+    if (beta == T(0)) {
+        // Widened at inc == 1 by the loop vectorizer's stride check (loop-vectorize-unit-stride):
+        // scalar, its 256 stores were 7% of sgemv T at 256 x 256.
+        for 0..n : j { y[j * inc] = T(0); }
+    } else if (beta != T(1)) {
+        scal(n, beta, y, inc);
+    }
+}
+
+// gemv's vector lengths for an m x n A: x has op(A)'s columns, y its rows (A^T for Trans and
+// ConjTrans).
+export function gemv_x_length(Transpose trans, i64 m, i64 n) -> i64 { return trans == Transpose::NoTrans ? n : m; }
+export function gemv_y_length(Transpose trans, i64 m, i64 n) -> i64 { return trans == Transpose::NoTrans ? m : n; }
+
+const i64 GEMV_Y_CHUNK = 128;   // a strided y's elements gemv's row axpys run over at a time
+
+#inline function<T, size_t L, size_t L4> gemv(Layout layout, Transpose trans, i64 m, i64 n, T alpha, const T* a, i64 lda,
+                                   const T* x, i64 incx, T beta, T* y, i64 incy) -> BlasResult {
+    const i64 stored = layout == Layout::RowMajor ? n : m;   // the length of a stored row
+    if (m < 0) { return bad_argument(3, "m < 0"); }
+    if (n < 0) { return bad_argument(4, "n < 0"); }
+    if (lda < (stored > 1 ? stored : 1)) { return bad_argument(7, "lda < max(1, a row's length)"); }
+    if (incx == 0) { return bad_argument(9, "incx == 0"); }
+    if (incy == 0) { return bad_argument(12, "incy == 0"); }
+    if (m == 0 || n == 0 || (alpha == T(0) && beta == T(1))) { return BlasResult::ok(0); }
+    bool t = trans != Transpose::NoTrans;
+    i64 rows = m;
+    i64 len = n;
+    if (layout == Layout::ColMajor) {
+        t = !t;
+        rows = n;
+        len = m;
+    }
+    const i64 ylen = gemv_y_length(trans, m, n);
+    // y = beta y, element by element, so the order of the walk does not matter: the positive
+    // increment of the same magnitude visits the same elements (scal takes no negative one).
+    beta_scale<T>(ylen, beta, y, incy < 0 ? 0 - incy : incy);
+    if (alpha == T(0)) { return BlasResult::ok(0); }
+    // A strided vector the passes stream over (x of the row dots, y of the row axpys) is copied
+    // to a contiguous buffer once, as OpenBLAS's kernels do, so the unit-stride form runs over it:
+    // otherwise every row walks it again, `rows` passes touching one cache line an element (a
+    // row of A against a tall n x 32 panel, labrd's shape: 11x OpenBLAS's time).
+    T* none = null;
+    if (!t) {
+        if (incx != 1 && rows > 1) {
+            Workspace<T> xs = Workspace(none, len);
+            copy(len, x, incx, xs.p, 1);
+            gemv_dots<T, L, L4>(rows, len, alpha, a, lda, xs.p, 1, y, incy);
+        } else {
+            gemv_dots<T, L, L4>(rows, len, alpha, a, lda, x, incx, y, incy);
+        }
+        return BlasResult::ok(0);
+    }
+    if (incy != 1 && rows > 1) {
+        // GEMV_Y_CHUNK elements at a time, so the scatter writes back lines the gather just read
+        // while they are still in L1: one trip to memory a line, as OpenBLAS's buffer makes. Whole,
+        // a strided y of 1000 elements is 64 KB of lines and the scatter misses on every one
+        // (labrd's row of A: 1.36x OpenBLAS). Element by element, so the sums' order is
+        // the unit-stride form's.
+        const i64 ch = minv(len, GEMV_Y_CHUNK);
+        Workspace<T> ys = Workspace(none, ch);
+        const i64 step = incy < 0 ? 0 - incy : incy;
+        for (i64 j0 = 0; j0 < len; j0 += ch) {
+            const i64 c = minv(ch, len - j0);
+            // the chunk's first stored element: a negative increment stores the vector backwards
+            T* yc = incy > 0 ? y +@ j0 * step : y +@ (len - j0 - c) * step;
+            copy(c, yc, incy, ys.p, 1);
+            gemv_axpys<T>(rows, c, alpha, a +@ j0, lda, x, incx, ys.p, 1);
+            copy(c, ys.p, 1, yc, incy);
+        }
+    } else {
+        gemv_axpys<T>(rows, len, alpha, a, lda, x, incx, y, incy);
+    }
+    return BlasResult::ok(0);
+}
+
+// gemv's no-transpose form over row-major storage: y_i += alpha (R_i . x) for `rows` rows of A,
+// each len long, `lda` apart.
+#inline function<T, size_t L, size_t L4> gemv_dots(i64 rows, i64 len, T alpha, const T* a, i64 lda, const T* x,
+                                                   i64 incx, T* y, i64 incy) -> void {
+    T* py = walk_from_mut(y, rows, incy);
+    i64 i = 0;
+    if (incx == 1) {   // four rows a pass, x shared (dot4); the rest one row at a time
+        T<4> d;
+        while (i + 4 <= rows) {
+            const T* r0 = a +@ i * lda;
+            dot4<T, L4>(len, r0, r0 +@ lda, r0 +@ 2 * lda, r0 +@ 3 * lda, x, &d[0]);
+            for 0..4 : k {
+                *py += alpha * d[k];
+                py +=@ incy;
+            }
+            i += 4;
+        }
+    }
+    while (i < rows) {
+        *py += alpha * reduce<DotTerm, T, T, L>(len, a +@ i * lda, 1, x, incx);
+        py +=@ incy;
+        i += 1;
+    }
+}
+
+// gemv's transpose form over row-major storage: y += (alpha x_i) R_i for `rows` rows of A, y
+// len long.
+#inline function<T> gemv_axpys(i64 rows, i64 len, T alpha, const T* a, i64 lda, const T* x, i64 incx, T* y,
+                               i64 incy) -> void {
+    const T* px = walk_from(x, rows, incx);
+    i64 i = 0;
+    if (incy == 1) {
+        // Eight rows a pass: y read and written once per eight rows of A, eight FMAs to a load
+        // and store of y. Its eight row pointers and eight scales are two register files'
+        // worth, each under the rotation cap (rotate-cap-per-class), so the loop widens.
+        // Measured at 256^2 f32 (capped clock, CPU 2): 4.90 us against four rows' 5.17.
+        while (i + 8 <= rows) {
+            const T t0 = alpha * *px;
+            px +=@ incx;
+            const T t1 = alpha * *px;
+            px +=@ incx;
+            const T t2 = alpha * *px;
+            px +=@ incx;
+            const T t3 = alpha * *px;
+            px +=@ incx;
+            const T t4 = alpha * *px;
+            px +=@ incx;
+            const T t5 = alpha * *px;
+            px +=@ incx;
+            const T t6 = alpha * *px;
+            px +=@ incx;
+            const T t7 = alpha * *px;
+            px +=@ incx;
+            const T* r0 = a +@ i * lda;
+            const T* r1 = r0 +@ lda;
+            const T* r2 = r1 +@ lda;
+            const T* r3 = r2 +@ lda;
+            const T* r4 = r3 +@ lda;
+            const T* r5 = r4 +@ lda;
+            const T* r6 = r5 +@ lda;
+            const T* r7 = r6 +@ lda;
+            for 0..len : j {
+                y[j] = (((((((y[j] + t0 * r0[j]) + t1 * r1[j]) + t2 * r2[j]) + t3 * r3[j]) + t4 * r4[j]) +
+                        t5 * r5[j]) + t6 * r6[j]) + t7 * r7[j];
+            }
+            i += 8;
+        }
+    }
+    while (i < rows) {
+        axpy(len, alpha * *px, a +@ i * lda, 1, y, incy);
+        px +=@ incx;
+        i += 1;
+    }
+}
+
+export function dgemv(Layout layout, Transpose trans, i64 m, i64 n, double alpha, const double* a, i64 lda,
+                      const double* x, i64 incx, double beta, double* y, i64 incy) -> BlasResult {
+    return gemv<double, 16, 8>(layout, trans, m, n, alpha, a, lda, x, incx, beta, y, incy);
+}
+export function sgemv(Layout layout, Transpose trans, i64 m, i64 n, float alpha, const float* a, i64 lda,
+                      const float* x, i64 incx, float beta, float* y, i64 incy) -> BlasResult {
+    return gemv<float, 32, 16>(layout, trans, m, n, alpha, a, lda, x, incx, beta, y, incy);
+}
+// ?gemv by precision (the Level 1 overloads' reason).
+export function vgemv(Layout l, Transpose t, i64 m, i64 n, double alpha, const double* a, i64 lda,
+                      const double* x, i64 incx, double beta, double* y, i64 incy) -> BlasResult {
+    return dgemv(l, t, m, n, alpha, a, lda, x, incx, beta, y, incy);
+}
+export function vgemv(Layout l, Transpose t, i64 m, i64 n, float alpha, const float* a, i64 lda,
+                      const float* x, i64 incx, float beta, float* y, i64 incy) -> BlasResult {
+    return sgemv(l, t, m, n, alpha, a, lda, x, incx, beta, y, incy);
+}
+
+// A += alpha x y^T, A m x n, CBLAS's arguments (positions as cblas_?ger's). Each stored row is
+// one axpy: row-major, row i += (alpha x_i) y; column-major, column j += (alpha y_j) x -- the
+// row-major update of A^T with x and y swapped. The scale first, as the reference's
+// `temp = alpha*y(j)`, so each element is A_ij + s_i * v_j in one order.
+#inline function<T> ger(Layout layout, i64 m, i64 n, T alpha, const T* x, i64 incx, const T* y, i64 incy, T* a,
+                        i64 lda) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    const i64 stored = row ? n : m;
+    if (m < 0) { return bad_argument(2, "m < 0"); }
+    if (n < 0) { return bad_argument(3, "n < 0"); }
+    if (incx == 0) { return bad_argument(6, "incx == 0"); }
+    if (incy == 0) { return bad_argument(8, "incy == 0"); }
+    if (lda < (stored > 1 ? stored : 1)) { return bad_argument(10, "lda < max(1, a row's length)"); }
+    if (m == 0 || n == 0 || alpha == T(0)) { return BlasResult::ok(0); }
+    const i64 rows = row ? m : n;
+    const T* s = row ? x : y;
+    const i64 incs = row ? incx : incy;
+    const T* v = row ? y : x;
+    const i64 incv = row ? incy : incx;
+    const T* ps = walk_from(s, rows, incs);
+    for 0..rows : i {
+        axpy(stored, alpha * *ps, v, incv, a +@ i * lda, 1);
+        ps +=@ incs;
+    }
+    return BlasResult::ok(0);
+}
+export function dger(Layout layout, i64 m, i64 n, double alpha, const double* x, i64 incx, const double* y,
+                     i64 incy, double* a, i64 lda) -> BlasResult {
+    return ger<double>(layout, m, n, alpha, x, incx, y, incy, a, lda);
+}
+export function sger(Layout layout, i64 m, i64 n, float alpha, const float* x, i64 incx, const float* y,
+                     i64 incy, float* a, i64 lda) -> BlasResult {
+    return ger<float>(layout, m, n, alpha, x, incx, y, incy, a, lda);
+}
+
+// x = op(A) x, A n x n triangular (CBLAS's ?trmv, positions as cblas_?trmv's). Reference BLAS's
+// loops, column-major: a row-major A is the column-major A^T, so its call flips both the
+// triangle and the transpose. Element i of x is x0[i * incx], x0 the lowest address.
+#inline function<T> trmv_cm(bool upper, bool trans, bool unit, i64 n, const T* a, i64 lda, T* x, i64 incx) -> void {
+    T* x0 = x +@ (incx > 0 ? i64(0) : (1 - n) * incx);
+    if (!trans && upper) {
+        for 0..n : j {
+            const T t = x0[j * incx];
+            if (t != T(0)) {
+                for 0..j : i { x0[i * incx] = x0[i * incx] + t * a[i + j * lda]; }
+                if (!unit) { x0[j * incx] = x0[j * incx] * a[j + j * lda]; }
+            }
+        }
+    } else if (!trans) {
+        for (i64 j = n - 1; j >= 0; --j) {
+            const T t = x0[j * incx];
+            if (t != T(0)) {
+                for (i64 i = n - 1; i > j; --i) { x0[i * incx] = x0[i * incx] + t * a[i + j * lda]; }
+                if (!unit) { x0[j * incx] = x0[j * incx] * a[j + j * lda]; }
+            }
+        }
+    } else if (upper) {
+        for (i64 j = n - 1; j >= 0; --j) {
+            T t = x0[j * incx];
+            if (!unit) { t = t * a[j + j * lda]; }
+            for (i64 i = j - 1; i >= 0; --i) { t = t + a[i + j * lda] * x0[i * incx]; }
+            x0[j * incx] = t;
+        }
+    } else {
+        for 0..n : j {
+            T t = x0[j * incx];
+            if (!unit) { t = t * a[j + j * lda]; }
+            for j + 1..n : i { t = t + a[i + j * lda] * x0[i * incx]; }
+            x0[j * incx] = t;
+        }
+    }
+}
+#inline function<T> trmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const T* a, i64 lda, T* x,
+                         i64 incx) -> BlasResult {
+    if (n < 0) { return bad_argument(5, "n < 0"); }
+    if (lda < (n > 1 ? n : 1)) { return bad_argument(7, "lda < max(1, n)"); }
+    if (incx == 0) { return bad_argument(9, "incx == 0"); }
+    if (n == 0) { return BlasResult::ok(0); }
+    const bool row = layout == Layout::RowMajor;
+    const bool upper = (uplo == Uplo::Upper) != row;
+    const bool t = (trans != Transpose::NoTrans) != row;
+    trmv_cm(upper, t, diag == UnitDiag::Unit, n, a, lda, x, incx);
+    return BlasResult::ok(0);
+}
+export function dtrmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const double* a, i64 lda,
+                      double* x, i64 incx) -> BlasResult {
+    return trmv<double>(layout, uplo, trans, diag, n, a, lda, x, incx);
+}
+export function strmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const float* a, i64 lda,
+                      float* x, i64 incx) -> BlasResult {
+    return trmv<float>(layout, uplo, trans, diag, n, a, lda, x, incx);
+}
+
+// ---- Level 3: gemm ------------------------------------------------------------------------
+//
+// C = alpha op(A) op(B) + beta C, CBLAS's arguments plus a workspace (`work`, `lwork`
+// elements; null allocates). BLIS's five loops: jc over n by NC, pc over k
+// by KC (pack op(B)'s KC x NC panel), ic over m by MC (pack op(A)'s MC x KC block), then jr /
+// ir over the tiles, the microkernel (blas_kernels) on each MR x NR one. Block sizes are
+// BLIS haswell's, constants: the k sum is per k inside a KC block, then block by block,
+// fixed by the shape alone. The first KC block applies beta, the later ones beta = 1. An
+// edge tile runs the sup kernel (below) over the packed panels, its rows x cols only. A product
+// gemm_takes_sup picks (small k, or a narrow C) runs the blocked sup path instead, unpacked; one
+// gemm_transposes picks (a narrow, tall C with a long k) runs as its transpose on that path.
+
+export const i64 DGEMM_MC = 72;
+export const i64 DGEMM_KC = 256;
+export const i64 DGEMM_NC = 4080;
+export const i64 SGEMM_MC = 168;
+export const i64 SGEMM_KC = 256;
+export const i64 SGEMM_NC = 4080;
+
+function round_up(i64 v, i64 m) -> i64 { return (v + m - 1) / m * m; }
+
+// Elements of workspace a row-major gemm of this shape packs into.
+function gemm_work_size(i64 m, i64 n, i64 k, i64 mr, i64 nr, i64 mc, i64 kc, i64 nc) -> i64 {
+    if (m <= 0 || n <= 0 || k <= 0) { return 0; }
+    const i64 kb = smaller(kc, k);
+    return round_up(smaller(mc, m), mr) * kb + kb * round_up(smaller(nc, n), nr);
+}
+
+// The row-major problem a call computes: column-major is C^T = op(B)^T op(A)^T, the operands
+// and their transposes swapped. Exported for pblas, which tiles that problem.
+export struct GemmProblem {
+    bool ta;
+    bool tb;
+    i64 m;
+    i64 n;
+}
+export function gemm_problem(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n) -> GemmProblem {
+    GemmProblem g;
+    const bool row = layout == Layout::RowMajor;
+    g.ta = (row ? ta : tb) != Transpose::NoTrans;
+    g.tb = (row ? tb : ta) != Transpose::NoTrans;
+    g.m = row ? m : n;
+    g.n = row ? n : m;
+    return g;
+}
+
+// Elements of workspace a call of row-major problem g needs: C^T's for a product gemm computes
+// transposed (gemm_transposes), else the packed blocks'.
+function gemm_need(GemmProblem g, i64 k, i64 mr, i64 nr, i64 mc, i64 kc, i64 nc) -> i64 {
+    if (gemm_transposes(g, k)) { return g.m * g.n; }
+    if (gemm_transposes_b(g, k)) { return g.n * k; }
+    return gemm_work_size(g.m, g.n, k, mr, nr, mc, kc, nc);
+}
+
+export function dgemm_work_size(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k) -> i64 {
+    const GemmProblem g = gemm_problem(layout, ta, tb, m, n);
+    return gemm_need(g, k, DGEMM_MR, DGEMM_NR, DGEMM_MC, DGEMM_KC, DGEMM_NC);
+}
+export function sgemm_work_size(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k) -> i64 {
+    const GemmProblem g = gemm_problem(layout, ta, tb, m, n);
+    return gemm_need(g, k, SGEMM_MR, SGEMM_NR, SGEMM_MC, SGEMM_KC, SGEMM_NC);
+}
+
+// C = beta C over the m x n block, row by row.
+#inline function<T> gemm_scale_c(i64 m, i64 n, T beta, T* c, i64 ldc) -> void {
+    for 0..m : i { beta_scale<T>(n, beta, c +@ i * ldc, 1); }
+}
+
+// The row-major core: op(A) m x k, op(B) k x n, C m x n; `work` holds at least
+// gemm_work_size(m, n, k) elements. Out of line: inlined, its packing loops would make every
+// gemm entry save all eight callee-saved GPRs and ten XMM registers, which a small call's sup
+// path would pay on each call.
+#noinline function<T, size_t MR, size_t NR, size_t MC, size_t KC, size_t NC> gemm_rm(bool ta, bool tb, i64 m, i64 n, i64 k,
+        T alpha, const T* a, i64 lda, const T* b, i64 ldb, T beta, T* c, i64 ldc, T* work) -> void {
+    const i64 mr = i64(MR);
+    const i64 nr = i64(NR);
+    T* ap = work;
+    T* bp = work +@ round_up(smaller(i64(MC), m), mr) * smaller(i64(KC), k);
+    T<2> coef;
+    coef[0] = alpha;
+    for (i64 jc = 0; jc < n; jc += i64(NC)) {
+        const i64 nc = smaller(i64(NC), n - jc);
+        for (i64 pc = 0; pc < k; pc += i64(KC)) {
+            const i64 kc = smaller(i64(KC), k - pc);
+            const T beta_k = pc == 0 ? beta : T(1);
+            coef[1] = beta_k;
+            pack_b<T, NR>(b, tb, ldb, pc, kc, jc, nc, bp);
+            for (i64 ic = 0; ic < m; ic += i64(MC)) {
+                const i64 mc = smaller(i64(MC), m - ic);
+                pack_a<T, MR>(a, ta, lda, ic, mc, pc, kc, ap);
+                for (i64 jr = 0; jr < nc; jr += nr) {
+                    const i64 cols = smaller(nr, nc - jr);
+                    const T* bpanel = bp +@ (jr / nr) * kc * nr;
+                    for (i64 ir = 0; ir < mc; ir += mr) {
+                        const i64 rows = smaller(mr, mc - ir);
+                        const T* apanel = ap +@ (ir / mr) * kc * mr;
+                        T* ct = c +@ ((ic + ir) * ldc + jc + jr);
+                        if (rows == mr && cols == nr) {
+                            gemm_ukr(kc, apanel, bpanel, ct, ldc, &coef[0]);
+                        } else {
+                            // An edge tile, rows x cols of it only: the sup kernel reads the
+                            // packed panels as the strided matrices they are (A's element (i, p)
+                            // at p MR + i, B's (p, j) at p NR + j). A full tile into a local one
+                            // cost the padding's rows as well: 32 rows were 36's time, 1.16x
+                            // OpenBLAS at 992 x 32 x 992.
+                            i64 j = 0;
+                            while (j < cols) {
+                                const i64 w = sup_width<T>(cols - j);
+                                sup_rv(rows, w, 1, kc, apanel, 1, mr, 0, bpanel +@ j, nr, 0, ct +@ j, ldc, 0, &coef[0]);
+                                j += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The dimension checks gemm and gemm_batch_strided share: m, n, k (positions 4, 5, 6 in both)
+// and each leading dimension against its operand's stored row, reported at the caller's
+// positions for lda / ldb / ldc. ok(0) when they hold. pblas checks a whole call with it
+// before splitting it (a tile's own checks see only the tile's width).
+export function gemm_dims_check(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, i64 lda, i64 ldb,
+                         i64 ldc, int pos_lda, int pos_ldb, int pos_ldc) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    const bool at = ta != Transpose::NoTrans;
+    const bool bt = tb != Transpose::NoTrans;
+    if (m < 0) { return bad_argument(4, "m < 0"); }
+    if (n < 0) { return bad_argument(5, "n < 0"); }
+    if (k < 0) { return bad_argument(6, "k < 0"); }
+    // A stored: op(A) is m x k, so A is m x k or k x m; a row is its columns' count.
+    const i64 a_row = row ? (at ? m : k) : (at ? k : m);
+    const i64 b_row = row ? (bt ? k : n) : (bt ? n : k);
+    const i64 c_row = row ? n : m;
+    if (lda < (a_row > 1 ? a_row : 1)) { return bad_argument(pos_lda, "lda < max(1, a stored row of A)"); }
+    if (ldb < (b_row > 1 ? b_row : 1)) { return bad_argument(pos_ldb, "ldb < max(1, a stored row of B)"); }
+    if (ldc < (c_row > 1 ? c_row : 1)) { return bad_argument(pos_ldc, "ldc < max(1, a stored row of C)"); }
+    return BlasResult::ok(0);
+}
+
+// Argument checks at CBLAS's positions (1 layout, 2 transA, 3 transB, 4 M, 5 N, 6 K, 7 alpha,
+// 8 A, 9 lda, 10 B, 11 ldb, 12 beta, 13 C, 14 ldc) and the workspace's 15 work, 16 lwork.
+#inline function<T, size_t MR, size_t NR, size_t MC, size_t KC, size_t NC> gemm(Layout layout, Transpose ta, Transpose tb,
+        i64 m, i64 n, i64 k, T alpha, const T* a, i64 lda, const T* b, i64 ldb, T beta, T* c, i64 ldc, T* work,
+        i64 lwork) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    const BlasResult dims = gemm_dims_check(layout, ta, tb, m, n, k, lda, ldb, ldc, 9, 11, 14);
+    if (dims.tag != BlasResult::ok) { return dims; }
+    const GemmProblem g = gemm_problem(layout, ta, tb, m, n);
+    const T* pa = row ? a : b;
+    const T* pb = row ? b : a;
+    const i64 plda = row ? lda : ldb;
+    const i64 pldb = row ? ldb : lda;
+    const i64 need = gemm_need(g, k, i64(MR), i64(NR), i64(MC), i64(KC), i64(NC));
+    if (work !=@ null && lwork < need) { return bad_argument(16, "lwork below the work size"); }
+    if (g.m == 0 || g.n == 0) { return BlasResult::ok(0); }
+    if (alpha == T(0) || k == 0) {
+        gemm_scale_c<T>(g.m, g.n, beta, c, ldc);
+        return BlasResult::ok(0);
+    }
+    if (gemm_transposes(g, k)) {
+        Workspace<T> ws = Workspace(work, need);
+        gemm_by_transpose<T>(g, k, alpha, pa, plda, pb, pldb, beta, c, ldc, ws.p);
+        return BlasResult::ok(0);
+    }
+    if (gemm_transposes_b(g, k)) {
+        Workspace<T> ws = Workspace(work, need);
+        gemm_with_b_transposed<T>(g, k, alpha, pa, plda, pb, pldb, beta, c, ldc, ws.p);
+        return BlasResult::ok(0);
+    }
+    if (gemm_takes_sup(g, k)) {
+        T<2> coef;
+        coef[0] = alpha;
+        coef[1] = beta;
+        sup_rm<T>(g.ta, g.tb, 1, g.m, g.n, k, pa, plda, 0, pb, pldb, 0, c, ldc, 0, &coef[0]);
+        return BlasResult::ok(0);
+    }
+    Workspace<T> ws = Workspace(work, need);
+    gemm_rm<T, MR, NR, MC, KC, NC>(g.ta, g.tb, g.m, g.n, k, alpha, pa, plda, pb, pldb, beta, c, ldc, ws.p);
+    return BlasResult::ok(0);
+}
+
+// Whether a product runs unpacked (the sup kernels, blocked) rather than packed: where packing
+// op(B) costs more than it saves. Measured against OpenBLAS at a 992-long C (laptop CPU 2): with k <= 32 and C at most 200 rows (the row-major problem's), sup 0.87 - 1.01 against
+// packed 1.03 - 1.17; with op(B) transposed (rd) and a 32-row C, at any k, 0.98 against 1.07.
+// Elsewhere packed is as fast or faster (992 x 992 x 32: 1.005 against 1.03). With op(A)
+// transposed (TN) and a 32-row C, at any k and n, sup against packed (laptop CPU 2, f32, m 8 .. 256, n 8 .. 1024, k 64 .. 1024): 1.19 - 4.3x at every 32-row-or-less C (4.2x at
+// 8 x 8 x 128, a block DAG's edge weight gradient); a 128-row C lost at n 1024, k 1024 (0.86x).
+const i64 SUP_SMALL_K = 32;
+const i64 SUP_NARROW = 200;
+const i64 SUP_RD_NARROW = 32;
+function gemm_takes_sup(GemmProblem g, i64 k) -> bool {
+    if (g.ta && g.tb) { return false; }
+    if (k <= SUP_SMALL_K && g.m <= SUP_NARROW) { return true; }
+    return (g.ta || g.tb) && g.m <= SUP_RD_NARROW;
+}
+
+// Whether a product runs as its transpose, C^T = op(B)^T op(A)^T, into the workspace and then
+// into C: a narrow, tall C (at most GEMM_NARROW columns, more rows) with k past the sup path's
+// small k, whose transpose the sup path takes unpacked, so op(A)'s rows (most of the data) are
+// read where they are instead of packed on every call. A packed C that narrow is all edge tiles
+// in float32 (NR 16). Measured (laptop, NT, m 64 .. 4096, n 8 .. 32, k 64 .. 2048):
+// 1.02 - 3.7x faster at every shape this picks (3.4x at 128 x 8 x 784 in float32, a block DAG's
+// input projection); a 32-wide C at k 64 lost at m >= 512 (0.94 - 0.96x in float32), so a C
+// wider than 16 needs k > 64. TN takes it since the sup path takes a TN product with a narrow C:
+// 1.45 - 3.5x (laptop CPU 2, f32, m 64 .. 2048, n 8 .. 32, k 64 .. 1024), even where
+// a 32-wide C's k 64 keeps it packed. pblas never makes a tile this narrow, so a tile takes this
+// path only when its whole call does.
+export const i64 GEMM_NARROW = 32;
+function gemm_transposes(GemmProblem g, i64 k) -> bool {
+    if (g.n > GEMM_NARROW || g.m <= GEMM_NARROW || k <= SUP_SMALL_K) { return false; }
+    if (g.n > 16 && k <= 64) { return false; }
+    if (gemm_takes_sup(g, k)) { return false; }
+    return gemm_takes_sup(gemm_transposed(g), k);
+}
+
+// Whether a small-k product the sup path takes with op(B) transposed (rd: a length-k dot
+// product per element of C) runs instead with B^T copied into the workspace (n x k elements,
+// a 1/m share of the product's reads), through the sup path's untransposed kernels. Measured
+// (laptop CPU 2, f32, NT, m 32 .. 200, n 8 .. 64, k 4 .. 32): 1.3 - 8x faster at every shape,
+// 3.1x at 128 x 8 x 8 (a block DAG's edge), the least at k 32. It depends on m and k only, so a
+// pblas tile takes it exactly when its whole call does.
+function gemm_transposes_b(GemmProblem g, i64 k) -> bool {
+    return g.tb && !g.ta && k <= SUP_SMALL_K && g.m <= SUP_NARROW;
+}
+
+// C = alpha op(A) B^T + beta C with B (n x k) copied to B^T (k x n) in `bt` first, then the sup
+// path's NoTrans B. Out of line, as gemm_rm.
+#noinline function<T> gemm_with_b_transposed(GemmProblem g, i64 k, T alpha, const T* a, i64 lda, const T* b, i64 ldb,
+                                              T beta, T* c, i64 ldc, T* bt) -> void {
+    for 0..g.n : j {
+        for 0..k : p { bt[p * g.n + j] = b[j * ldb + p]; }
+    }
+    T<2> coef;
+    coef[0] = alpha;
+    coef[1] = beta;
+    sup_rm<T>(g.ta, false, 1, g.m, g.n, k, a, lda, 0, bt, g.n, 0, c, ldc, 0, &coef[0]);
+}
+
+// The row-major problem of C^T = op(B)^T op(A)^T.
+function gemm_transposed(GemmProblem g) -> GemmProblem {
+    GemmProblem t;
+    t.ta = !g.tb;
+    t.tb = !g.ta;
+    t.m = g.n;
+    t.n = g.m;
+    return t;
+}
+
+// C = alpha op(A) op(B) + beta C computed as its transpose: S = alpha op(B)^T op(A)^T (n x m,
+// zeroed first) by the sup path into `s`, then C = beta C + S^T, beta 0 writing C without reading
+// it. Out of line, as gemm_rm.
+#noinline function<T> gemm_by_transpose(GemmProblem g, i64 k, T alpha, const T* a, i64 lda, const T* b, i64 ldb, T beta,
+                                         T* c, i64 ldc, T* s) -> void {
+    const GemmProblem t = gemm_transposed(g);
+    for 0..g.m * g.n : i { s[i] = T(0); }
+    T<2> coef;
+    coef[0] = alpha;
+    coef[1] = T(0);
+    sup_rm<T>(t.ta, t.tb, 1, t.m, t.n, k, b, ldb, 0, a, lda, 0, s, g.m, 0, &coef[0]);
+    gemm_scale_c<T>(g.m, g.n, beta, c, ldc);
+    for 0..g.m : i {
+        for 0..g.n : j { c[i * ldc + j] += s[j * g.m + i]; }
+    }
+}
+
+export function dgemm(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, double alpha, const double* a,
+                      i64 lda, const double* b, i64 ldb, double beta, double* c, i64 ldc, double* work,
+                      i64 lwork) -> BlasResult {
+    return gemm<double, DGEMM_MR, DGEMM_NR, DGEMM_MC, DGEMM_KC, DGEMM_NC>(layout, ta, tb, m, n, k, alpha, a, lda, b,
+                                                                         ldb, beta, c, ldc, work, lwork);
+}
+
+export function sgemm(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, float alpha, const float* a,
+                      i64 lda, const float* b, i64 ldb, float beta, float* c, i64 ldc, float* work,
+                      i64 lwork) -> BlasResult {
+    return gemm<float, SGEMM_MR, SGEMM_NR, SGEMM_MC, SGEMM_KC, SGEMM_NC>(layout, ta, tb, m, n, k, alpha, a, lda, b,
+                                                                        ldb, beta, c, ldc, work, lwork);
+}
+// ?gemm by precision (the Level 1 overloads' reason).
+export function vgemm(Layout l, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, double alpha, const double* a,
+                      i64 lda, const double* b, i64 ldb, double beta, double* c, i64 ldc, double* work,
+                      i64 lwork) -> BlasResult {
+    return dgemm(l, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, work, lwork);
+}
+export function vgemm(Layout l, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, float alpha, const float* a,
+                      i64 lda, const float* b, i64 ldb, float beta, float* c, i64 ldc, float* work,
+                      i64 lwork) -> BlasResult {
+    return sgemm(l, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, work, lwork);
+}
+export function vrotm(i64 n, double* x, i64 incx, double* y, i64 incy, const double* h) -> void { drotm(n, x, incx, y, incy, h); }
+export function vrotm(i64 n, float* x, i64 incx, float* y, i64 incy, const float* h) -> void { srotm(n, x, incx, y, incy, h); }
+
+// LAPACK's DLAMCH('E'), ('S') and ('O') by precision, the argument only choosing it: the unit
+// roundoff, the safe minimum (the smallest normal), the overflow threshold (the largest finite).
+export function eps_of(double z) -> double { return bit_cast<double>(u64(0x3CA0000000000000)); }
+export function eps_of(float z) -> float { return bit_cast<float>(u32(0x33800000)); }
+export function sfmin_of(double z) -> double { return bit_cast<double>(u64(0x0010000000000000)); }
+export function sfmin_of(float z) -> float { return bit_cast<float>(u32(0x00800000)); }
+export function big_of(double z) -> double { return bit_cast<double>(u64(0x7FEFFFFFFFFFFFFF)); }
+export function big_of(float z) -> float { return bit_cast<float>(u32(0x7F7FFFFF)); }
+export function<T> maxv(T a, T b) -> T { return a > b ? a : b; }
+export function<T> minv(T a, T b) -> T { return a < b ? a : b; }
+
+export function vgemm_work(double z, Layout l, Transpose ta, Transpose tb, i64 m, i64 n, i64 k) -> i64 {
+    return dgemm_work_size(l, ta, tb, m, n, k);
+}
+export function vgemm_work(float z, Layout l, Transpose ta, Transpose tb, i64 m, i64 n, i64 k) -> i64 {
+    return sgemm_work_size(l, ta, tb, m, n, k);
+}
+
+// ---- Level 3: trmm ------------------------------------------------------------------------
+
+const i64 TRMM_STRIP = 256;   // B's rows a pass of trmm's right side: 256 x 32 doubles, 64 KB, in L2
+
+// B = alpha op(A) B (Left) or alpha B op(A) (Right), A triangular, B m x n (CBLAS's ?trmm,
+// positions as cblas_?trmm's). Reference BLAS's loops, column-major: a row-major B is the
+// column-major B^T, so its call is the other side with the triangle flipped and m and n swapped
+// (B^T = alpha op(A)^T B^T, and the row-major A is the column-major A^T). alpha == 0 zeroes B.
+#inline function<T> trmm_cm(bool left, bool upper, bool trans, bool unit, i64 m, i64 n, T alpha, const T* a,
+                            i64 lda, T* b, i64 ldb) -> void {
+    if (alpha == T(0)) {
+        for 0..n : j { for 0..m : i { b[i + j * ldb] = T(0); } }
+        return;
+    }
+    if (left && !trans && upper) {
+        for 0..n : j {
+            for 0..m : k {
+                if (b[k + j * ldb] != T(0)) {
+                    T t = alpha * b[k + j * ldb];
+                    for 0..k : i { b[i + j * ldb] = b[i + j * ldb] + t * a[i + k * lda]; }
+                    if (!unit) { t = t * a[k + k * lda]; }
+                    b[k + j * ldb] = t;
+                }
+            }
+        }
+    } else if (left && !trans) {
+        for 0..n : j {
+            for (i64 k = m - 1; k >= 0; --k) {
+                if (b[k + j * ldb] != T(0)) {
+                    const T t = alpha * b[k + j * ldb];
+                    b[k + j * ldb] = t;
+                    if (!unit) { b[k + j * ldb] = b[k + j * ldb] * a[k + k * lda]; }
+                    for k + 1..m : i { b[i + j * ldb] = b[i + j * ldb] + t * a[i + k * lda]; }
+                }
+            }
+        }
+    } else if (left && upper) {
+        for 0..n : j {
+            for (i64 i = m - 1; i >= 0; --i) {
+                T t = b[i + j * ldb];
+                if (!unit) { t = t * a[i + i * lda]; }
+                for 0..i : k { t = t + a[k + i * lda] * b[k + j * ldb]; }
+                b[i + j * ldb] = alpha * t;
+            }
+        }
+    } else if (left) {
+        for 0..n : j {
+            for 0..m : i {
+                T t = b[i + j * ldb];
+                if (!unit) { t = t * a[i + i * lda]; }
+                for i + 1..m : k { t = t + a[k + i * lda] * b[k + j * ldb]; }
+                b[i + j * ldb] = alpha * t;
+            }
+        }
+    } else {
+        // The right side a strip of B's rows at a time (B op(A) acts on each row alone, so every
+        // element sees the same operations in the same order): a strip of TRMM_STRIP rows stays
+        // in L2 across the triangle's column passes, where all of B would be re-read from memory
+        // per entry -- 1.96x OpenBLAS at 4000 x 32, against 1.03x at 256 x 32. Strips of 64 rows
+        // are slower still: 16x the axpy calls, each one's fixed cost over 64 elements.
+        trmm_right_blocked(upper, trans, unit, m, n, alpha, a, lda, b, ldb);
+    }
+}
+
+const i64 TRMM_BLOCK_BYTES = 256;   // one column of a trmm right-side block: 8 AVX2 accumulators
+
+// trmm's right side over `m` rows of B, a block of TRMM_BLOCK_BYTES of rows at a time: each output
+// column j of a block accumulated in registers, acc = t_j b_j, then acc += (alpha A) b_k over j's
+// triangle -- one load per multiply-add, where the axpy form loads b_k and loads and stores b_j.
+// Eight accumulators, so the adds on them do not wait out each other's latency. j runs in the order
+// that leaves every b_k it reads untouched: from the right for an upper A, from the left for a lower
+// one, and the reverse of each for op(A)^T. A zero coefficient is added like any other, as
+// OpenBLAS's kernels do (reference BLAS skips it).
+#inline function<T> trmm_right_blocked(bool upper, bool trans, bool unit, i64 m, i64 n, T alpha, const T* a, i64 lda,
+                                       T* b, i64 ldb) -> void {
+    const i64 rows = TRMM_BLOCK_BYTES / i64(sizeof<T>());
+    for (i64 i0 = 0; i0 < m; i0 += rows) {
+        const i64 rb = minv(rows, m - i0);
+        T* bi = b +@ i0;
+        for 0..n : q {
+            // non-trans: column j sums over column j of A (k < j upper, k > j lower);
+            // trans: over row j of A (k > j upper, k < j lower)
+            const bool descending = upper != trans;
+            const i64 j = descending ? n - 1 - q : q;
+            T t = alpha;
+            if (!unit) { t *= a[j + j * lda]; }
+            const bool below = upper == trans;   // k past j when true, before it when false
+            const i64 nk = below ? n - 1 - j : j;
+            // the terms in the order they are added: lower op(A)^T from the right, the rest from
+            // the left. k = kfirst + s * kstep; A's entry for k at ak[k * astep]
+            const bool kdown = trans && !upper;
+            const i64 kfirst = kdown ? j - 1 : (below ? j + 1 : 0);
+            const i64 kstep = kdown ? -1 : 1;
+            const T* ak = trans ? a +@ j : a +@ j * lda;
+            const i64 astep = trans ? lda : 1;
+            if (rb == rows) {
+                // a full block: constant indices only, so the accumulator is registers
+                T<64> acc;
+                for 0..rows : r { acc[r] = t * bi[r + j * ldb]; }
+                for 0..nk : s {
+                    const i64 k = kfirst + s * kstep;
+                    const T c = alpha * ak[k * astep];
+                    const T* bk = bi +@ k * ldb;
+                    for 0..rows : r { acc[r] += c * bk[r]; }
+                }
+                for 0..rows : r { bi[r + j * ldb] = acc[r]; }
+            } else {
+                // the last rows, one running sum each
+                for 0..rb : r {
+                    T sum = t * bi[r + j * ldb];
+                    for 0..nk : s {
+                        const i64 k = kfirst + s * kstep;
+                        sum += alpha * ak[k * astep] * bi[r + k * ldb];
+                    }
+                    bi[r + j * ldb] = sum;
+                }
+            }
+        }
+    }
+}
+
+// trmm's right side over `m` rows of B (a strip of them).
+#inline function<T> trmm_right_strip(bool upper, bool trans, bool unit, i64 m, i64 n, T alpha, const T* a, i64 lda,
+                                     T* b, i64 ldb) -> void {
+    if (!trans) {
+        // B's column j = (alpha A_jj) b_j + sum over A's other entries in column j of
+        // (alpha A_kj) b_k: from the right for an upper A (each b_k read is not yet updated), from
+        // the left for a lower one. axpy skips a zero A_kj as the reference does.
+        for 0..n : q {
+            const i64 j = upper ? n - 1 - q : q;
+            T t = alpha;
+            if (!unit) { t = t * a[j + j * lda]; }
+            scal(m, t, b +@ j * ldb, 1);
+            const i64 k0 = upper ? 0 : j + 1;
+            const i64 k1 = upper ? j : n;
+            for k0..k1 : k { axpy(m, alpha * a[k + j * lda], b +@ k * ldb, 1, b +@ j * ldb, 1); }
+        }
+    } else {
+        // B op(A)^T: column k's contributions to the columns its row of A reaches, then column k
+        // scaled -- from the left for an upper A, from the right for a lower one.
+        for 0..n : q {
+            const i64 k = upper ? q : n - 1 - q;
+            const i64 j0 = upper ? 0 : k + 1;
+            const i64 j1 = upper ? k : n;
+            for j0..j1 : j { axpy(m, alpha * a[j + k * lda], b +@ k * ldb, 1, b +@ j * ldb, 1); }
+            T t = alpha;
+            if (!unit) { t = t * a[k + k * lda]; }
+            if (t != T(1)) { scal(m, t, b +@ k * ldb, 1); }
+        }
+    }
+}
+// The argument checks trmm and trsm share, at CBLAS's positions (6 M, 7 N, 10 lda, 12 ldb).
+function triangle_args(Layout layout, Side side, i64 m, i64 n, i64 lda, i64 ldb) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    const i64 na = side == Side::Left ? m : n;
+    if (m < 0) { return bad_argument(6, "m < 0"); }
+    if (n < 0) { return bad_argument(7, "n < 0"); }
+    if (lda < (na > 1 ? na : 1)) { return bad_argument(10, "lda < max(1, the triangle's order)"); }
+    if (ldb < ((row ? n : m) > 1 ? (row ? n : m) : 1)) { return bad_argument(12, "ldb < max(1, a stored row or column of B)"); }
+    return BlasResult::ok(0);
+}
+#inline function<T> trmm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, T alpha,
+                         const T* a, i64 lda, T* b, i64 ldb) -> BlasResult {
+    const bool row = layout == Layout::RowMajor;
+    triangle_args(layout, side, m, n, lda, ldb)!;
+    if (m == 0 || n == 0) { return BlasResult::ok(0); }
+    const bool left = (side == Side::Left) != row;
+    const bool upper = (uplo == Uplo::Upper) != row;
+    trmm_cm(left, upper, trans != Transpose::NoTrans, diag == UnitDiag::Unit, row ? n : m, row ? m : n, alpha, a, lda,
+            b, ldb);
+    return BlasResult::ok(0);
+}
+export function dtrmm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, double alpha,
+                      const double* a, i64 lda, double* b, i64 ldb) -> BlasResult {
+    return trmm<double>(layout, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+}
+export function strmm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, float alpha,
+                      const float* a, i64 lda, float* b, i64 ldb) -> BlasResult {
+    return trmm<float>(layout, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+}
+export function vtrmm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, double alpha,
+                      const double* a, i64 lda, double* b, i64 ldb) -> BlasResult {
+    return dtrmm(layout, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+}
+export function vtrmm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, float alpha,
+                      const float* a, i64 lda, float* b, i64 ldb) -> BlasResult {
+    return strmm(layout, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+}
+export function vtrmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const double* a, i64 lda,
+                      double* x, i64 incx) -> BlasResult {
+    return dtrmv(layout, uplo, trans, diag, n, a, lda, x, incx);
+}
+export function vtrmv(Layout layout, Uplo uplo, Transpose trans, UnitDiag diag, i64 n, const float* a, i64 lda,
+                      float* x, i64 incx) -> BlasResult {
+    return strmv(layout, uplo, trans, diag, n, a, lda, x, incx);
+}
+
+// ---- Level 3: trsm ------------------------------------------------------------------------
+
+const i64 TRSM_NB = 64;   // the largest triangle trsm's loops solve directly; a larger one splits
+
+// trsm's right side, column-major: reference BLAS's DTRSM loops, the same operations in the same
+// order (a zero A(k, j) skipped where it skips one, the diagonal applied as a multiply by its
+// reciprocal, as there).
+#inline function<T> trsm_right_loops(bool upper, bool trans, bool unit, i64 m, i64 n, T alpha, const T* a, i64 lda,
+                                     T* b, i64 ldb) -> void {
+    if (!trans) {
+        for 0..n : q {
+            const i64 j = upper ? q : n - 1 - q;
+            T* bj = b +@ j * ldb;
+            if (alpha != T(1)) { for 0..m : i { bj[i] *= alpha; } }
+            const i64 k0 = upper ? 0 : j + 1;
+            const i64 k1 = upper ? j : n;
+            for k0..k1 : k {
+                const T akj = a[k + j * lda];
+                if (akj != T(0)) {
+                    const T* bk = b +@ k * ldb;
+                    for 0..m : i { bj[i] -= akj * bk[i]; }
+                }
+            }
+            if (!unit) {
+                const T r = T(1) / a[j + j * lda];
+                for 0..m : i { bj[i] *= r; }
+            }
+        }
+    } else {
+        for 0..n : q {
+            const i64 k = upper ? n - 1 - q : q;
+            T* bk = b +@ k * ldb;
+            if (!unit) {
+                const T r = T(1) / a[k + k * lda];
+                for 0..m : i { bk[i] *= r; }
+            }
+            const i64 j0 = upper ? 0 : k + 1;
+            const i64 j1 = upper ? k : n;
+            for j0..j1 : j {
+                const T ajk = a[j + k * lda];
+                if (ajk != T(0)) {
+                    T* bj = b +@ j * ldb;
+                    for 0..m : i { bj[i] -= ajk * bk[i]; }
+                }
+            }
+            if (alpha != T(1)) { for 0..m : i { bk[i] *= alpha; } }
+        }
+    }
+}
+
+// Columns 0 .. bw of one solved row xi (rows w apart in `scratch`, both already offset to the
+// slice): alpha times itself, less coef_k times each solved row k, divided by d. `bw` is a
+// constant where this is inlined, so the slice's lanes are registers (full unrolling, then SLP's
+// carried accumulators).
+#inline function<T> trsm_row_slice(T* xi, const T* scratch, i64 w, i64 bw, i64 nk, i64 kfirst, i64 kstep,
+                                   const T* ai, i64 astep, T alpha, bool unit, T d) -> void {
+    T<64> acc;
+    for 0..bw : c { acc[c] = alpha * xi[c]; }
+    for 0..nk : s {
+        const i64 k = kfirst + s * kstep;
+        const T coef = ai[k * astep];
+        const T* xk = scratch +@ k * w;
+        for 0..bw : c { acc[c] -= coef * xk[c]; }
+    }
+    if (!unit) { for 0..bw : c { acc[c] /= d; } }
+    for 0..bw : c { xi[c] = acc[c]; }
+}
+
+// The left side's loops by rows of B, TRMM_BLOCK_BYTES of B's columns at a time: the block copied
+// into `scratch` row-major (its rows w apart), each row then built in registers -- alpha times
+// itself, less op(A)(i, k) times each solved row k, divided by op(A)(i, i) -- and copied back.
+// A row is built in slices of w, w/2, w/4 and w/8 columns (trsm_row_slice, each its own constant
+// width), so a block narrower than w -- getrf2's right halves at small n -- stays in registers too;
+// only the last few columns run one at a time. Every element sees reference DTRSM's operations in
+// DTRSM's order (k rising, but falling for an upper A untransposed, where DTRSM walks k down);
+// what changes is one load per multiply-add, where DTRSM's per-column axpys load and store B on
+// each. A zero x_k is subtracted where DTRSM skips it (the same value unless A holds an infinity
+// or a NaN).
+#inline function<T> trsm_left_rows(bool upper, bool trans, bool unit, i64 m, i64 n, T alpha, const T* a, i64 lda,
+                                   T* b, i64 ldb, T* scratch) -> void {
+    const i64 w = TRMM_BLOCK_BYTES / i64(sizeof<T>());
+    const bool down = upper != trans;   // op(A) upper: rows solved from the last
+    const bool kdown = upper && !trans;
+    for (i64 j0 = 0; j0 < n; j0 += w) {
+        const i64 cw = minv(w, n - j0);
+        for 0..cw : c {
+            const T* bc = b +@ (j0 + c) * ldb;
+            for 0..m : r { scratch[r * w + c] = bc[r]; }
+        }
+        for 0..m : q {
+            const i64 i = down ? m - 1 - q : q;
+            T* xi = scratch +@ i * w;
+            // the solved rows i depends on: k past i for op(A) upper, before it otherwise
+            const i64 nk = down ? m - 1 - i : i;
+            const i64 kfirst = kdown ? m - 1 : (down ? i + 1 : 0);
+            const i64 kstep = kdown ? -1 : 1;
+            const T* ai = trans ? a +@ i * lda : a +@ i;   // op(A)(i, k) at ai[k * astep]
+            const i64 astep = trans ? 1 : lda;
+            const T d = a[i + i * lda];
+            i64 c0 = 0;
+            if (cw == w) {
+                trsm_row_slice(xi, scratch, w, w, nk, kfirst, kstep, ai, astep, alpha, unit, d);
+                c0 = w;
+            }
+            if (cw - c0 >= w / 2) {
+                trsm_row_slice(xi +@ c0, scratch +@ c0, w, w / 2, nk, kfirst, kstep, ai, astep, alpha, unit, d);
+                c0 += w / 2;
+            }
+            if (cw - c0 >= w / 4) {
+                trsm_row_slice(xi +@ c0, scratch +@ c0, w, w / 4, nk, kfirst, kstep, ai, astep, alpha, unit, d);
+                c0 += w / 4;
+            }
+            if (cw - c0 >= w / 8) {
+                trsm_row_slice(xi +@ c0, scratch +@ c0, w, w / 8, nk, kfirst, kstep, ai, astep, alpha, unit, d);
+                c0 += w / 8;
+            }
+            for c0..cw : c {
+                T v = alpha * xi[c];
+                for 0..nk : s {
+                    const i64 k = kfirst + s * kstep;
+                    v -= ai[k * astep] * scratch[k * w + c];
+                }
+                if (!unit) { v /= d; }
+                xi[c] = v;
+            }
+        }
+        for 0..cw : c {
+            T* bc = b +@ (j0 + c) * ldb;
+            for 0..m : r { bc[r] = scratch[r * w + c]; }
+        }
+    }
+}
+
+// The scratch trsm_left_rows needs: TRSM_NB rows of TRMM_BLOCK_BYTES.
+#inline function<T> trsm_scratch(T z) -> i64 { return TRSM_NB * (TRMM_BLOCK_BYTES / i64(sizeof<T>())); }
+
+// B = alpha op(A)^-1 B (Left) or alpha B op(A)^-1 (Right), column-major, A's triangle of order
+// na (m Left, n Right). Up to TRSM_NB, the left side by trsm_left_rows (in the first
+// trsm_scratch elements of `work`), the right side by trsm_right_loops. Larger, LAPACK's recursive shape: split the
+// triangle in two, solve the half op(A) makes independent of the other, update the other by one
+// gemm (B_s = alpha B_s - op(A)_off X_f), and solve it with alpha 1 -- so a large solve's flops are
+// gemm's. The off-diagonal block is A12 for an upper A and A21 for a lower one, transposed with
+// op(A). The split points depend on the shape alone; `work` serves every gemm below
+// (trsm_work_size covers the largest).
+function<T> trsm_cm(bool left, bool upper, bool trans, bool unit, i64 m, i64 n, T alpha, const T* a, i64 lda, T* b,
+                    i64 ldb, T* work, i64 lwork) -> BlasResult {
+    const i64 na = left ? m : n;
+    if (na <= TRSM_NB) {
+        if (left) {
+            trsm_left_rows(upper, trans, unit, m, n, alpha, a, lda, b, ldb, work);
+        } else {
+            trsm_right_loops(upper, trans, unit, m, n, alpha, a, lda, b, ldb);
+        }
+        return BlasResult::ok(0);
+    }
+    // the gemms' work past the base case's scratch
+    T* gwork = work +@ trsm_scratch(alpha);
+    const i64 glwork = lwork - trsm_scratch(alpha);
+    const i64 n1 = na / 2;
+    const bool first = left ? upper == trans : upper != trans;   // the first half solved first
+    const i64 nf = first ? n1 : na - n1;
+    const i64 ns = na - nf;
+    const T* a11 = a;
+    const T* a22 = a +@ (n1 + n1 * lda);
+    const T* off = upper ? a +@ n1 * lda : a +@ n1;
+    const Transpose t_off = trans ? Transpose::Trans : Transpose::NoTrans;
+    const i64 step = left ? 1 : ldb;   // B's step along the triangle's order: its rows, or its columns
+    T* bf = first ? b : b +@ n1 * step;
+    T* bs = first ? b +@ n1 * step : b;
+    if (left) {
+        trsm_cm(true, upper, trans, unit, nf, n, alpha, first ? a11 : a22, lda, bf, ldb, work, lwork)!;
+        vgemm(Layout::ColMajor, t_off, Transpose::NoTrans, ns, n, nf, T(-1), off, lda, bf, ldb, alpha, bs, ldb, gwork,
+              glwork)!;
+        trsm_cm(true, upper, trans, unit, ns, n, T(1), first ? a22 : a11, lda, bs, ldb, work, lwork)!;
+    } else {
+        trsm_cm(false, upper, trans, unit, m, nf, alpha, first ? a11 : a22, lda, bf, ldb, work, lwork)!;
+        vgemm(Layout::ColMajor, Transpose::NoTrans, t_off, m, ns, nf, T(-1), bf, ldb, off, lda, alpha, bs, ldb, gwork,
+              glwork)!;
+        trsm_cm(false, upper, trans, unit, m, ns, T(1), first ? a22 : a11, lda, bs, ldb, work, lwork)!;
+    }
+    return BlasResult::ok(0);
+}
+
+// The column-major problem a trsm call solves: a row-major B is the column-major B^T, so its call
+// is the other side with the triangle flipped and m and n swapped, as trmm's.
+struct TrsmProblem {
+    bool left;
+    bool upper;
+    i64 m;
+    i64 n;
+}
+function trsm_problem(Layout layout, Side side, Uplo uplo, i64 m, i64 n) -> TrsmProblem {
+    const bool row = layout == Layout::RowMajor;
+    TrsmProblem p;
+    p.left = (side == Side::Left) != row;
+    p.upper = (uplo == Uplo::Upper) != row;
+    p.m = row ? n : m;
+    p.n = row ? m : n;
+    return p;
+}
+
+// The work a trsm call needs: the base case's scratch (trsm_scratch, first), then its
+// largest gemm's, bounded by one of B's whole shape and the triangle's order as its k (gemm's work
+// grows with each); none for a right side the loops solve whole.
+export function<T> trsm_work_size(T z, Layout layout, Side side, i64 m, i64 n) -> i64 {
+    const TrsmProblem p = trsm_problem(layout, side, Uplo::Upper, m, n);
+    const i64 na = p.left ? p.m : p.n;
+    if (m <= 0 || n <= 0) { return 0; }
+    if (na <= TRSM_NB) { return p.left ? trsm_scratch(z) : 0; }
+    return trsm_scratch(z) + vgemm_work(z, Layout::ColMajor, Transpose::NoTrans, Transpose::NoTrans, p.m, p.n, na);
+}
+export function dtrsm_work_size(Layout layout, Side side, i64 m, i64 n) -> i64 {
+    return trsm_work_size(0.0, layout, side, m, n);
+}
+export function strsm_work_size(Layout layout, Side side, i64 m, i64 n) -> i64 {
+    return trsm_work_size(0.0f, layout, side, m, n);
+}
+
+// Argument checks at CBLAS's positions (1 layout, 2 side, 3 uplo, 4 transA, 5 diag, 6 M, 7 N,
+// 8 alpha, 9 A, 10 lda, 11 B, 12 ldb) and the workspace's 13 work, 14 lwork. alpha == 0 zeroes B without
+// reading A, as reference BLAS.
+#inline function<T> trsm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, T alpha,
+                         const T* a, i64 lda, T* b, i64 ldb, T* work, i64 lwork) -> BlasResult {
+    triangle_args(layout, side, m, n, lda, ldb)!;
+    const i64 need = trsm_work_size(alpha, layout, side, m, n);
+    if (work !=@ null && lwork < need) { return bad_argument(14, "lwork below the work size"); }
+    if (m == 0 || n == 0) { return BlasResult::ok(0); }
+    const TrsmProblem p = trsm_problem(layout, side, uplo, m, n);
+    if (alpha == T(0)) {
+        for 0..p.n : j { for 0..p.m : i { b[i + j * ldb] = T(0); } }
+        return BlasResult::ok(0);
+    }
+    Workspace<T> ws = Workspace(work, need);
+    return trsm_cm(p.left, p.upper, trans != Transpose::NoTrans, diag == UnitDiag::Unit, p.m, p.n, alpha, a, lda, b,
+                   ldb, ws.p, need);
+}
+export function dtrsm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, double alpha,
+                      const double* a, i64 lda, double* b, i64 ldb, double* work, i64 lwork) -> BlasResult {
+    return trsm<double>(layout, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb, work, lwork);
+}
+export function strsm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, float alpha,
+                      const float* a, i64 lda, float* b, i64 ldb, float* work, i64 lwork) -> BlasResult {
+    return trsm<float>(layout, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb, work, lwork);
+}
+export function vtrsm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, double alpha,
+                      const double* a, i64 lda, double* b, i64 ldb, double* work, i64 lwork) -> BlasResult {
+    return dtrsm(layout, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb, work, lwork);
+}
+export function vtrsm(Layout layout, Side side, Uplo uplo, Transpose trans, UnitDiag diag, i64 m, i64 n, float alpha,
+                      const float* a, i64 lda, float* b, i64 ldb, float* work, i64 lwork) -> BlasResult {
+    return strsm(layout, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb, work, lwork);
+}
+export function vtrsm_work(double z, Layout layout, Side side, i64 m, i64 n) -> i64 {
+    return dtrsm_work_size(layout, side, m, n);
+}
+export function vtrsm_work(float z, Layout layout, Side side, i64 m, i64 n) -> i64 {
+    return strsm_work_size(layout, side, m, n);
+}
+export function vger(Layout layout, i64 m, i64 n, double alpha, const double* x, i64 incx, const double* y,
+                     i64 incy, double* a, i64 lda) -> BlasResult {
+    return dger(layout, m, n, alpha, x, incx, y, incy, a, lda);
+}
+export function vger(Layout layout, i64 m, i64 n, float alpha, const float* x, i64 incx, const float* y,
+                     i64 incy, float* a, i64 lda) -> BlasResult {
+    return sger(layout, m, n, alpha, x, incx, y, incy, a, lda);
+}
+
+// ---- Small, unpacked GEMMs (BLIS's gemmsup) and the batched entry ----
+//
+// No packing and no workspace: a small product reads its operands where they are. The
+// storage case picks the kernel family (blas_sup_gen), C always row-stored (the row-major
+// problem):
+//   op(A) N or T, op(B) N  rv: A broadcast at its strides, B's rows as vectors; 6-row bands,
+//                          each band's columns in the widest kernels that fit;
+//   op(A) N, op(B) T       rd: dot products along k, A's rows and B's columns contiguous;
+//   op(A) T, op(B) T       rv on C^T = B A into a local tile, merged into C transposed as
+//                          fma(beta, c, t), the edge-tile merge of the packed path.
+
+const i64 SUP_KC = 256;   // the sup path's k block (BLIS haswell's KC_SUP)
+const i64 SUP_NC = 64;    // its column block: 256 x 64 doubles of B, 128 KB, held in L2
+
+#inline function<T> sup_width(i64 left) -> i64 {
+    #if (T == double)
+    return sup_rv_width_d(left);
+    #else
+    return sup_rv_width_s(left);
+    #endif
+}
+
+// One row-major product C = alpha op(A) op(B) + beta C, coef = [alpha, beta]; alpha != 0, k > 0.
+// `count` row-major products C = alpha op(A) op(B) + beta C, the q-th's operands sa / sb / sc
+// elements after the (q-1)-th's; coef = [alpha, beta]; alpha != 0, k > 0. Each TILE
+// POSITION runs across the whole batch in one kernel call: the kernel's fixed cost (its
+// saves, zeroing, VZEROUPPER) is paid once per position rather than once per product, and
+// the products' independent FMA chains overlap.
+#inline function<T> sup_rm(bool ta, bool tb, i64 count, i64 m, i64 n, i64 k, const T* a, i64 lda, i64 sa,
+                           const T* b, i64 ldb, i64 sb, T* c, i64 ldc, i64 sc, const T* coef) -> void {
+    // In CHUNKS of products whose operands fit L1 (32 KB of A, B and C): a shape of several
+    // tile positions reads each product's operands once per position, which across a whole
+    // batch larger than a cache level would be a re-stream from memory per position. The chunk
+    // is the shape's alone.
+    const i64 per = (m * k + k * n + m * n) * i64(sizeof<T>());
+    const i64 chunk = per >= 32768 ? 1 : 32768 / per;
+    if (count > chunk) {
+        for (i64 q = 0; q < count; q += chunk) {
+            sup_rm_chunk<T>(ta, tb, smaller(chunk, count - q), m, n, k, a +@ q * sa, lda, sa, b +@ q * sb, ldb, sb,
+                            c +@ q * sc, ldc, sc, coef);
+        }
+        return;
+    }
+    sup_rm_chunk<T>(ta, tb, count, m, n, k, a, lda, sa, b, ldb, sb, c, ldc, sc, coef);
+}
+
+// The rv (op(B) N) and rd (op(A) N, op(B) T) families over B in blocks of SUP_KC rows of k by
+// SUP_NC columns, each block held in L2 while every band of C's rows uses it (BLIS's sup var2m
+// without its packing). Unblocked, each band would re-stream all of B: 1.66x OpenBLAS at a
+// 32-row C with k 992. The k sum is block by block, the first block applying beta, the rest
+// beta = 1, fixed by the shape.
+#inline function<T> sup_blocked(bool ta, bool tb, i64 count, i64 m, i64 n, i64 k, const T* a, i64 lda, i64 sa,
+                                const T* b, i64 ldb, i64 sb, T* c, i64 ldc, i64 sc, const T* coef) -> void {
+    const i64 rsa = ta ? 1 : lda;   // rv reads A at its strides
+    const i64 csa = ta ? lda : 1;
+    T<2> kcoef;
+    kcoef[0] = coef[0];
+    for (i64 pc = 0; pc < k; pc += SUP_KC) {
+        const i64 kc = smaller(SUP_KC, k - pc);
+        kcoef[1] = pc == 0 ? coef[1] : T(1);
+        for (i64 jc = 0; jc < n; jc += SUP_NC) {
+            const i64 j1 = jc + smaller(SUP_NC, n - jc);
+            if (!tb) {
+                for (i64 i = 0; i < m; i += 6) {
+                    i64 j = jc;
+                    while (j < j1) {
+                        const i64 w = sup_width<T>(j1 - j);
+                        sup_rv(smaller(6, m - i), w, count, kc, a +@ (i * rsa + pc * csa), rsa, csa, sa, b +@ (pc * ldb + j),
+                               ldb, sb, c +@ (i * ldc + j), ldc, sc, &kcoef[0]);
+                        j += w;
+                    }
+                }
+            } else {
+                for (i64 i = 0; i < m; i += 3) {
+                    i64 j = jc;
+                    while (j < j1) {
+                        const i64 w = sup_rd_width(j1 - j);
+                        sup_rd(smaller(3, m - i), w, count, kc, a +@ (i * lda + pc), lda, sa, b +@ (j * ldb + pc), ldb, sb,
+                               c +@ (i * ldc + j), ldc, sc, &kcoef[0]);
+                        j += w;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#inline function<T> sup_rm_chunk(bool ta, bool tb, i64 count, i64 m, i64 n, i64 k, const T* a, i64 lda, i64 sa,
+                                 const T* b, i64 ldb, i64 sb, T* c, i64 ldc, i64 sc, const T* coef) -> void {
+    if (!tb || !ta) {
+        sup_blocked<T>(ta, tb, count, m, n, k, a, lda, sa, b, ldb, sb, c, ldc, sc, coef);
+        return;
+    }
+    sup_rm_tt<T>(count, m, n, k, a, lda, sa, b, ldb, sb, c, ldc, sc, coef);
+}
+
+// Both operands transposed, out of line: inlined, its local tile and loop nest would make every
+// gemm entry save every callee-saved register and reserve the tile's frame, a cost the small
+// non-transposed calls a factorization makes would pay each time (as gemm_rm).
+// C^T = B A: B stored n x k (row j along k), A stored k x m (row p along m), one product at
+// a time through a local tile.
+#noinline function<T> sup_rm_tt(i64 count, i64 m, i64 n, i64 k, const T* a, i64 lda, i64 sa,
+                                const T* b, i64 ldb, i64 sb, T* c, i64 ldc, i64 sc, const T* coef) -> void {
+    T<96> tile;   // up to 6 x 16
+    T<2> tcoef;
+    tcoef[0] = coef[0];
+    tcoef[1] = T(0);
+    const T beta = coef[1];
+    for 0..count : q {
+        const T* aq = a +@ q * sa;
+        const T* bq = b +@ q * sb;
+        T* cq = c +@ q * sc;
+        for (i64 j = 0; j < n; j += 6) {
+            const i64 rows = smaller(6, n - j);
+            i64 i = 0;
+            while (i < m) {
+                const i64 w = sup_width<T>(m - i);
+                sup_rv(rows, w, 1, k, bq +@ j * ldb, ldb, 1, 0, aq +@ i, lda, 0, &tile[0], 16, 0, &tcoef[0]);
+                for 0..rows : r {
+                    for 0..w : p {
+                        const T t = tile[r * 16 + p];
+                        T* e = cq +@ ((i + p) * ldc + j + r);
+                        *e = beta == T(0) ? t : __fma(beta, *e, t);
+                    }
+                }
+                i += w;
+            }
+        }
+    }
+}
+
+// CBLAS / MKL's batch_strided at their positions (1 layout, 2 transA, 3 transB, 4 M, 5 N, 6 K,
+// 7 alpha, 8 A, 9 lda, 10 stridea, 11 B, 12 ldb, 13 strideb, 14 beta, 15 C, 16 ldc,
+// 17 stridec, 18 batch): `batch` products of one shape, the i-th operands `stride` elements
+// after the (i-1)-th. A and B may repeat (stride 0); the C's may not overlap.
+#inline function<T> gemm_batch_strided(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, T alpha,
+        const T* a, i64 lda, i64 stridea, const T* b, i64 ldb, i64 strideb, T beta, T* c, i64 ldc, i64 stridec,
+        i64 batch) -> BlasResult {
+    const BlasResult dims = gemm_dims_check(layout, ta, tb, m, n, k, lda, ldb, ldc, 9, 12, 16);
+    if (dims.tag != BlasResult::ok) { return dims; }
+    if (stridea < 0) { return bad_argument(10, "stridea < 0"); }
+    if (strideb < 0) { return bad_argument(13, "strideb < 0"); }
+    const bool row = layout == Layout::RowMajor;
+    const i64 c_elems = (row ? m : n) * ldc;
+    if (batch > 1 && stridec < c_elems) { return bad_argument(17, "stridec below one C: the outputs overlap"); }
+    if (batch < 0) { return bad_argument(18, "batch < 0"); }
+    const GemmProblem g = gemm_problem(layout, ta, tb, m, n);
+    if (g.m == 0 || g.n == 0) { return BlasResult::ok(0); }
+    const T* pa = row ? a : b;
+    const T* pb = row ? b : a;
+    const i64 plda = row ? lda : ldb;
+    const i64 pldb = row ? ldb : lda;
+    const i64 psa = row ? stridea : strideb;
+    const i64 psb = row ? strideb : stridea;
+    T<2> coef;
+    coef[0] = alpha;
+    coef[1] = beta;
+    if (batch == 0) { return BlasResult::ok(0); }
+    if (alpha == T(0) || k == 0) {
+        for 0..batch : q { gemm_scale_c<T>(g.m, g.n, beta, c +@ q * stridec, ldc); }
+        return BlasResult::ok(0);
+    }
+    sup_rm<T>(g.ta, g.tb, batch, g.m, g.n, k, pa, plda, psa, pb, pldb, psb, c, ldc, stridec, &coef[0]);
+    return BlasResult::ok(0);
+}
+
+export function dgemm_batch_strided(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, double alpha,
+                                    const double* a, i64 lda, i64 stridea, const double* b, i64 ldb, i64 strideb,
+                                    double beta, double* c, i64 ldc, i64 stridec, i64 batch) -> BlasResult {
+    return gemm_batch_strided<double>(layout, ta, tb, m, n, k, alpha, a, lda, stridea, b, ldb, strideb, beta, c, ldc,
+                                      stridec, batch);
+}
+
+export function sgemm_batch_strided(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, float alpha,
+                                    const float* a, i64 lda, i64 stridea, const float* b, i64 ldb, i64 strideb,
+                                    float beta, float* c, i64 ldc, i64 stridec, i64 batch) -> BlasResult {
+    return gemm_batch_strided<float>(layout, ta, tb, m, n, k, alpha, a, lda, stridea, b, ldb, strideb, beta, c, ldc,
+                                     stridec, batch);
+}

@@ -1,0 +1,180 @@
+// concurrency_kit -- the numerics concurrency test as a harness: every routine run from many
+// actors at once, on buffers of their own, must give the single call's result bit for bit:
+// no hidden state, nothing shared between calls, and the order of the arithmetic depending
+// on the shape alone, not on where the buffers are or who calls.
+//
+// A case is a function that builds its inputs from a fixed seed in an arena, runs its
+// routines, and writes every output into `out` (a float widened to a double, which keeps its
+// bits); it returns how many it wrote. The arena places each buffer `off` bytes into a fresh
+// allocation, so each actor's inputs sit at its own alignment. `conc_check` runs every case
+// once on the calling thread (off 0, before any actor exists) for the reference, then on
+// `actors` actors `reps` times each (actor a at off a), and reports one check per case.
+//
+// Un-suffixed, so the self-test sweep never runs it; a test imports it from this directory.
+import array;
+import memory;    // alloc, free, bit_cast
+import string;
+import testkit;   // ok
+
+// A case's buffers, each `off` bytes into its own allocation; freed with the arena.
+export struct ConcArena {
+    u8*[] blocks;
+    i64 off;
+}
+
+export using ConcRun = function_ptr(ConcArena*, double*) -> i64;
+
+export struct ConcCase {
+    char* name;
+    ConcRun run;
+    i64 cap;   // the most outputs the case writes
+}
+export function ConcCase(char* name, ConcRun run, i64 cap) -> ConcCase {
+    ConcCase c;
+    c.name =@ name;
+    c.run = run;
+    c.cap = cap;
+    return c;
+}
+export function ConcArena(i64 off) -> ConcArena {
+    ConcArena a;
+    a.off = off;
+    return a;
+}
+destructor ConcArena {
+    for this.blocks : b { free(*b); }
+}
+export function doubles(ConcArena* a, i64 n) -> double* {
+    u8* p = alloc((n + 8) * 8);
+    push(a.blocks, p);
+    return p +@ a.off;
+}
+export function floats(ConcArena* a, i64 n) -> float* {
+    u8* p = alloc((n + 16) * 4);
+    push(a.blocks, p);
+    return p +@ a.off;
+}
+export function i64s(ConcArena* a, i64 n) -> i64* {
+    u8* p = alloc((n + 8) * 8);
+    push(a.blocks, p);
+    return p +@ a.off;
+}
+
+// n outputs into out from the run's position `at`: doubles as they are, floats widened.
+export function put(double* out, i64* at, i64 n, const double* x) -> void {
+    for 0..n : i { out[*at + i] = x[i]; }
+    *at += n;
+}
+export function put(double* out, i64* at, i64 n, const float* x) -> void {
+    for 0..n : i { out[*at + i] = x[i]; }
+    *at += n;
+}
+export function put(double* out, i64* at, double v) -> void {
+    out[*at] = v;
+    *at += 1;
+}
+
+export function bits_equal(i64 n, const double* x, const double* y) -> bool {
+    for 0..n : i { if (bit_cast<u64>(x[i]) != bit_cast<u64>(y[i])) { return false; } }
+    return true;
+}
+
+// Returns once none of the n actors is alive.
+export function<A> await_all(A* live, int n) -> void {
+    bool running = true;
+    while (running) {
+        running = false;
+        for 0..n : a { if (alive(live[a])) { running = true; } }
+    }
+}
+
+function maxv_i64(i64 a, i64 b) -> i64 { return a > b ? a : b; }
+
+// The run the actors share: the cases, each actor's outputs (case c's at c's offset in its
+// row), whether every repetition repeated the first, and how many outputs each wrote.
+ConcCase* g_conc_cases;
+i64 g_conc_ncases;
+i64 g_conc_row;          // the outputs one actor writes, all cases
+i64* g_conc_at;          // case c's offset in a row
+double* g_conc_out;      // actors x row
+bool* g_conc_same;       // actors x cases
+i64* g_conc_count;       // actors x cases
+int g_conc_reps;
+
+actor conc_worker(int id) {
+    for 0..g_conc_ncases : c {
+        const ConcCase* k = g_conc_cases +@ c;
+        double* first = g_conc_out +@ (id * g_conc_row + g_conc_at[c]);
+        double* again = alloc(maxv_i64(k.cap, 1) * 8);
+        i64 n = 0;
+        {
+            ConcArena a = i64(id);
+            n = k.run(&a, first);
+        }
+        bool same = true;
+        for 1..g_conc_reps : rep {
+            ConcArena a = i64(id);
+            const i64 m = k.run(&a, again);
+            same = same && m == n && bits_equal(n, again, first);
+        }
+        free(again);
+        g_conc_same[id * g_conc_ncases + c] = same;
+        g_conc_count[id * g_conc_ncases + c] = n;
+    }
+}
+
+// Every case once here, then on `actors` actors (at most 16) `reps` times each: one check per
+// case, that every actor's every run gave the single call's bits. The failures.
+export function conc_check(ConcCase[] const cases, int actors, int reps) -> int {
+    if (actors > 16) { panic("conc_check: at most 16 actors"); }
+    const i64 nc = i64(len(cases));
+    i64* at = alloc(maxv_i64(nc, 1) * 8);
+    i64 row = 0;
+    for 0..nc : c {
+        at[c] = row;
+        row += cases[c].cap;
+    }
+    // the reference: one call of each, before any actor exists
+    double* want = alloc(maxv_i64(row, 1) * 8);
+    i64* wantN = alloc(maxv_i64(nc, 1) * 8);
+    for 0..nc : c {
+        ConcArena a = 0;
+        wantN[c] = cases[c].run(&a, want +@ at[c]);
+        if (wantN[c] > cases[c].cap) { panic(`conc_check: case {string(cases[c].name)} wrote past its cap`); }
+    }
+    g_conc_cases =@ ConcCase*(alloc(maxv_i64(nc, 1) * i64(sizeof<ConcCase>())));
+    for 0..nc : c { g_conc_cases[c] = cases[c]; }
+    g_conc_ncases = nc;
+    g_conc_row = row;
+    g_conc_at =@ at;
+    g_conc_out =@ double*(alloc(maxv_i64(actors * row, 1) * 8));
+    g_conc_same =@ bool*(alloc(maxv_i64(actors * nc, 1)));
+    g_conc_count =@ i64*(alloc(maxv_i64(actors * nc, 1) * 8));
+    g_conc_reps = reps;
+    actor<conc_worker>*<16> live;
+    for 0..actors : a { live[a] =@ spawn(conc_worker, a); }
+    await_all(&live[0], actors);
+    int fails = 0;
+    for 0..nc : c {
+        bool match = true;
+        for 0..actors : a {
+            const i64 k = a * nc + c;
+            const bool same = g_conc_same[k] && g_conc_count[k] == wantN[c] &&
+                              bits_equal(wantN[c], g_conc_out +@ (a * row + at[c]), want +@ at[c]);
+            if (!same) {
+                print(`  {string(cases[c].name)}: actor {a} (offset {a}) differs from the single call`);
+                match = false;
+            }
+        }
+        fails += ok(`{string(cases[c].name)}: {actors} actors x {reps} runs, {wantN[c]} outputs, bit for bit`,
+                    match && wantN[c] > 0);
+    }
+    free(g_conc_cases);
+    free(g_conc_out);
+    free(g_conc_same);
+    free(g_conc_count);
+    free(want);
+    free(wantN);
+    free(at);
+    return fails;
+}

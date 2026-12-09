@@ -1,0 +1,795 @@
+// ui_style -- named styles with context modifiers.
+//
+// A STYLE IS A NAMED BUNDLE OF PROPERTY VALUES, and a pack decides what the names
+// mean. A style may set any subset of the properties, and it may be qualified by
+// CONTEXT -- `muted` is the general answer, `muted@status` the answer inside the
+// status bar.
+//
+// WHAT THIS IS NOT: a CSS engine. There is no selector language, no specificity
+// weighting across selector KINDS, and no inheritance. A qualifier is an unordered
+// SET of context names and matching is subset containment, which is all the kit
+// needs and all it has a vocabulary for -- `active_contexts` already produces
+// exactly such a set for keybindings.
+import std;
+import ui;
+
+// --- lengths -----------------------------------------------------------------
+
+// A length is a CHOICE BETWEEN KINDS, so it is an enum rather than a (value, unit)
+// pair: a pair can drift out of step with itself, an enum cannot, and the rule that
+// an enum switch enumerates every case with `default:` only throwing makes
+// resolution total by construction.
+//
+// `Em` is relative to THIS style's own resolved size and needs no parent, so no
+// nesting is needed. `Rem` is relative to the root size,
+// so `font.bigger` still scales the UI proportionally.
+//
+// `Ch` IS THE CELL ADVANCE WIDTH, as in CSS (the width of the "0" glyph), because
+// the kit's padding is often in character units: `confirm` pads a button by a FULL
+// CELL WIDTH sideways and a quarter of the cell HEIGHT vertically, and those two
+// differ by the face's advance ratio, so no multiple of `Em` spells the first one.
+export enum Length {
+    Px(i32),
+    Em(float),
+    Rem(float),
+    Ch(float)
+};
+
+// A Phorm enum variant takes ONE payload type, so a multi-value arm carries a
+// struct -- the same shape `WidgetCmd::AdoptChild` uses for `Adopt`.
+export struct LengthPair { Length a; Length b; };
+export struct LengthQuad { Length top; Length right; Length bottom; Length left; };
+
+// CSS's 1/2/4 shorthand, which earns its keep because packs are authored as config
+// files, where spelling out four values for the common case is exactly the tedium
+// shorthand exists to remove.
+//
+// EdgeLengths and CornerLengths stay SEPARATE types although their arms match,
+// because the two-value form means different things -- vertical/horizontal for
+// edges, the two diagonals for corners. One shared type would make that arm
+// ambiguous, and an ambiguity that reads fine is one that gets used wrongly.
+export enum EdgeLengths {
+    All(Length),
+    Axis(LengthPair),
+    Each(LengthQuad)
+};
+
+export enum CornerLengths {
+    All(Length),
+    Diagonal(LengthPair),
+    Each(LengthQuad)
+};
+
+// The RESOLVED corner quad. `ui.Edges` is already the resolved edge quad and is
+// reused rather than duplicated.
+export struct Corners { i32 tl; i32 tr; i32 br; i32 bl; };
+
+// Resolve one length. `own` is this style's resolved size in pixels, `root` the
+// root size, `cell` the cell ADVANCE WIDTH. Total: every arm of the enum is handled
+// and there is no default.
+//
+// NO CLAMPING HERE. The surface already owns minimum legibility -- `if (w < 2.0) {
+// w = 2.0; }` in the scrollbar arm -- and two places deciding one thing is how they
+// come to disagree.
+export function resolve_len(Length l, i32 own, i32 root, i32 cell) -> i32 {
+    switch (l) {
+        case Length::Px(v):  return v;
+        case Length::Em(f):  return i32(float(own) * f);
+        case Length::Rem(f): return i32(float(root) * f);
+        case Length::Ch(f):  return i32(float(cell) * f);
+    }
+}
+
+export function resolve_edges(EdgeLengths e, i32 own, i32 root, i32 cell) -> Edges {
+    Edges out;
+    switch (e) {
+        case EdgeLengths::All(l): {
+            i32 v = resolve_len(l, own, root, cell);
+            out.top = v; out.right = v; out.bottom = v; out.left = v;
+        }
+        case EdgeLengths::Axis(p): {
+            i32 v = resolve_len(p.a, own, root, cell);
+            i32 h = resolve_len(p.b, own, root, cell);
+            out.top = v; out.bottom = v; out.left = h; out.right = h;
+        }
+        case EdgeLengths::Each(q): {
+            out.top    = resolve_len(q.top, own, root, cell);
+            out.right  = resolve_len(q.right, own, root, cell);
+            out.bottom = resolve_len(q.bottom, own, root, cell);
+            out.left   = resolve_len(q.left, own, root, cell);
+        }
+    }
+    return out;
+}
+
+export function resolve_corners(CornerLengths c, i32 own, i32 root, i32 cell) -> Corners {
+    Corners out;
+    switch (c) {
+        case CornerLengths::All(l): {
+            i32 v = resolve_len(l, own, root, cell);
+            out.tl = v; out.tr = v; out.br = v; out.bl = v;
+        }
+        // The two DIAGONALS, which is what CSS's two-value border-radius means:
+        // the first is top-left and bottom-right, the second the other pair.
+        case CornerLengths::Diagonal(p): {
+            i32 a = resolve_len(p.a, own, root, cell);
+            i32 b = resolve_len(p.b, own, root, cell);
+            out.tl = a; out.br = a; out.tr = b; out.bl = b;
+        }
+        case CornerLengths::Each(q): {
+            out.tl = resolve_len(q.top, own, root, cell);
+            out.tr = resolve_len(q.right, own, root, cell);
+            out.br = resolve_len(q.bottom, own, root, cell);
+            out.bl = resolve_len(q.left, own, root, cell);
+        }
+    }
+    return out;
+}
+
+// The largest of the four, for a consumer that can hold only ONE radius.
+//
+// It exists because the platform sometimes cannot take four. Windows rounds a
+// window's corners all together or not at all, so a caption asking the OS to
+// match a pack has to reduce the four to one, and the reduction has to have an
+// author rather than being whichever corner a call site happened to read.
+//
+// THE LARGEST, not the first: a pack that rounds any corner is asking for a
+// rounded shape, and answering with `tl` alone would report square for a style
+// that rounded only its bottom edge.
+export function corner_max(Corners c) -> i32 {
+    i32 m = c.tl;
+    if (c.tr > m) { m = c.tr; }
+    if (c.br > m) { m = c.br; }
+    if (c.bl > m) { m = c.bl; }
+    return m;
+}
+
+// --- the properties ----------------------------------------------------------
+
+// ONE ARM PER PROPERTY, EACH CARRYING ITS OWN VALUE TYPE. This is the same argument
+// `Length` makes forty lines up -- "a pair can drift out of step with itself, an enum
+// cannot" -- applied one level out. A `(property, value)` pair would make
+// `(PADDING, Px(4))` and `(PADDING, Each(...))` equally representable, and only one
+// of them means anything; an arm cannot be built wrong.
+//
+// The property list appears here and in `prop_index`, and both are switches the
+// compiler checks for exhaustiveness. A FLAT STRUCT of every property plus a
+// bitmask would spell the list out SIX times -- the mask bit, the authored field,
+// the resolved field, a line in `_merge`, a block in `style_resolve`, an override
+// setter -- with nothing making the six agree.
+//
+// It is also much smaller. A flat `Style` would be 232 bytes, 132 of them four
+// length-shorthand enums (`EdgeLengths` / `CornerLengths` are 33 each, sized by their
+// largest arm), paid whether or not the style mentioned them. Measured against the
+// baked pack: 25 styles set 43 properties between them -- a mean of 1.7, with 21 of
+// the 25 setting two or fewer.
+export enum PropVal {
+    Fg(u32),
+    Bg(u32),
+    Bold(bool),
+    Dim(bool),
+    Reverse(bool),
+    Underline(bool),
+    Family(string),
+    Size(Length),
+    CornerRadius(CornerLengths),
+    OutlineWidth(EdgeLengths),
+    OutlineOffset(Length),
+    Shadow(Length),
+    Padding(EdgeLengths),
+    // MARGIN AND GAP complete the box model's spacing: the tree lays out a full CSS
+    // box model -- margin -> border box -> padding -> content box -- so all of its
+    // spacing is style. `gap` is the boundary case (breathing room between cards is
+    // close to pure look), and it is the pack's.
+    Margin(EdgeLengths),
+    Gap(Length),
+    // AXIS is the CONTAINER half of flexbox, and it is here ahead of the per-child
+    // half for the reason CSS splits them: `flex-direction` is set on the container
+    // while `flex-basis` and `flex-grow` are set on the items. A stack holds ONE axis
+    // and a whole array of bases and weights, so the two halves are not the same kind
+    // of thing and do not arrive the same way. This one is an ordinary property of a
+    // stack's own style, exactly as `gap` is.
+    //
+    // Safe as a style because of origins: a direction set by the application at
+    // `Origin::App` is one a user's `ui.json` cannot reach.
+    Axis(u8),
+    // THE PER-CHILD HALF OF FLEXBOX. CSS sets `flex-basis` and `flex-grow`
+    // on the ITEMS while `flex-direction` goes on the container, and the kit's shapes
+    // already match that split -- a stack holds ONE axis and a whole list of bases and
+    // weights -- so these arrive per child while `Axis` is a property of the stack's
+    // own style.
+    //
+    // TWO PROPERTIES, ONE STYLE NAME. A child points at a single `flexStyle` and the
+    // style it names may set either or both; CSS spells them as one `flex` shorthand
+    // for the same reason. Splitting them here rather than carrying a pair keeps the
+    // cascade able to override one without restating the other.
+    //
+    // `basis` IS A LENGTH, not a pixel count, so `rem` works and a basis does not
+    // freeze at the cell size the stack was built with -- the same argument `gap`
+    // makes. `weight` is a unitless share and has no unit to resolve against.
+    //
+    // Safe as styles because of origins: a flex value set by the application at
+    // `Origin::App` is one a user's `ui.json` cannot reweight.
+    Basis(Length),
+    Weight(i32),
+    // A SLANT, as `bold` is a weight: the surface draws the face sheared (a synthetic
+    // oblique), so the layout -- the advances -- is the same as upright. Last, so it moves no
+    // other property's mask bit.
+    Italic(bool)
+};
+
+// The arm's position, which is its bit in `Style.set` and its ordering key in
+// `Style.props`. A switch rather than a readable tag because an enum's `.tag` is of
+// the ENUM's type, not an integer.
+//
+// TOTAL BY CONSTRUCTION: every arm returns and there is no `default:`, so adding an
+// arm to `PropVal` without adding it here does not compile.
+export function prop_index(PropVal* v) -> size_t {
+    switch (*v) {
+        case PropVal::Fg(x):            return 0;
+        case PropVal::Bg(x):            return 1;
+        case PropVal::Bold(x):          return 2;
+        case PropVal::Dim(x):           return 3;
+        case PropVal::Reverse(x):       return 4;
+        case PropVal::Underline(x):     return 5;
+        case PropVal::Family(x):        return 6;
+        case PropVal::Size(x):          return 7;
+        case PropVal::CornerRadius(x):  return 8;
+        case PropVal::OutlineWidth(x):  return 9;
+        case PropVal::OutlineOffset(x): return 10;
+        case PropVal::Shadow(x):        return 11;
+        case PropVal::Padding(x):       return 12;
+        case PropVal::Margin(x):        return 13;
+        case PropVal::Gap(x):           return 14;
+        case PropVal::Axis(x):          return 15;
+        case PropVal::Basis(x):         return 16;
+        case PropVal::Weight(x):        return 17;
+        case PropVal::Italic(x):        return 18;
+    }
+}
+
+// How many properties exist. Used by callers iterating the space and by the
+// selftest's check that the mask is wide enough for the last arm.
+export const size_t PROP_COUNT = 19;
+
+// THE MASK IS `bitset<32>`, NOT `bitset<PROP_COUNT>`, because a value argument must
+// be a literal at the use site. So the width is not self-sizing and a 33rd property
+// still needs this number changed -- but the failure mode is the thing that matters
+// and it is LOUD: `add` panics for an index outside the set's range, where a
+// narrower integer mask would WRAP, and a wrapped bit reads as "this style never set
+// that property", resolves to the inherited value, and is indistinguishable from a
+// pack that simply did not mention it.
+//
+// 32 for headroom at four bytes.
+
+// --- cascade origins ---------------------------------------------------------
+
+// WHO wrote a style, which is the OUTERMOST key of the cascade -- ahead of
+// specificity, as in CSS. Three writers, and CSS already names all three:
+//
+//   KIT  = user-agent. `default_pack()` / `BASE_STYLES`, baked into the binary.
+//          Firefox's `html.css` is the same thing in the same position.
+//   USER = the end user's `ui.json`, arriving as `UiConfig.styleOverrides`.
+//   APP  = author. What the application built on this kit declares.
+//
+// CSS's order for normal declarations is UA < user < author, and each step of that
+// earns its place here: USER above KIT (a config beats the baked pack), and APP
+// above USER -- an opinion the application ships that a user config cannot clobber.
+//
+// AN ENUM, not three integer constants. The ordering is the only behaviour an origin
+// has, and a payload-free enum compares by DECLARATION ORDER, so the variant order
+// below IS the cascade order and every call site reads `a.origin < b.origin`. A
+// fourth origin is ranked by where it is declared.
+//
+// KIT IS FIRST SO THE DEFAULT IS RIGHT. `Style(name)` zero-inits and declaration
+// order fixes the tag, so every style nobody stamped -- the entire baked pack --
+// is `Kit` without being told, which is exactly its origin.
+export enum Origin : u8 {
+    Kit,
+    User,
+    App
+};
+
+// --- a style, as authored ----------------------------------------------------
+
+export struct Style {
+    string name;
+    // The QUALIFIER: an unordered set of context names. Empty means the general
+    // answer, which applies wherever the name is asked for.
+    string[] qualifiers;
+    // WHICH properties this style specifies, one bit per `prop_index`. A style sets a
+    // SUBSET and resolution merges least-to-most specific, so "did this style say
+    // anything about fg?" has to be answerable separately from "what is its fg" -- and
+    // no sentinel can do that job, because COLOR_DEFAULT is a legitimate background
+    // ("no background") and 0 is a legitimate outline width.
+    //
+    // KEPT ALONGSIDE THE SPARSE LIST RATHER THAN DERIVED FROM IT, and it is what makes
+    // the sparse shape affordable. Presence is the dominant question in this file --
+    // `_merge` asks it once per property and `style_resolve` once per length -- and
+    // deriving it would turn each of those into a scan of `props`. With the mask,
+    // presence is one test and the slot is one `rank`, so nothing here scans.
+    bitset<32> set;
+    // WHO wrote it. Outranks `qualifiers` in the cascade. Stamped by whoever adopts
+    // the style into a table, not by the parser: one pack format is read at all
+    // three origins, so the text cannot say which it is.
+    Origin origin;
+
+    // The values, ASCENDING BY `prop_index` -- which is what lets `rank` be the slot.
+    // The ordering is an INVARIANT, not an incidental, and `style_put` is the only
+    // thing that may write it: a list out of step with `set` does not read as empty,
+    // it reads as some OTHER property's value, because the rank would point at the
+    // wrong slot. `style_check` asserts the pair.
+    PropVal[] props;
+};
+
+export function Style(string name) -> Style {
+    Style result;
+    result.name = name;
+    return result;
+}
+
+// --- reading and writing one property ----------------------------------------
+
+// THE ONLY WRITER. Sets `v`, replacing any previous value for the same property, and
+// keeps `set` and `props` in step. Every override and every parser key goes through
+// here, which is what keeps the invariant a single-site concern.
+export function style_put(Style* s, PropVal v) -> void {
+    size_t p = prop_index(&v);
+    // `rank` is the slot when present, and the slot it BELONGS at when absent -- the
+    // same number, which is what makes insert and overwrite one code path.
+    size_t at = rank(&s.set, p);
+    if (!s.set.contains(p)) {
+        // Open the slot first, so the assignment below is the ONE place `v` is
+        // consumed. The placeholder is overwritten immediately and never read; going
+        // straight to `s.props.insert(at, move(v))` here would put a second `move` of
+        // `v` in the function, and the move checker is not flow-sensitive enough to see
+        // that only one of them can run.
+        PropVal hole = PropVal::Axis(0);
+        s.props.insert(at, move(hole));
+        add(&s.set, p);
+    }
+    // COPIED, NOT MOVED, and this is not a missed optimisation. A by-value parameter
+    // in this language is not a private copy -- moving out of one reaches the CALLER's
+    // object -- so a callee may only consume its parameter when every caller
+    // relinquishes it at the call site, the way `style_add`'s callers all write
+    // `style_add(&t, move(s))`. `_merge` hands over a TABLE ENTRY it must leave intact,
+    // so consuming here would silently empty the style being merged FROM: the root
+    // seed would contribute two properties to the first resolve and one to every
+    // resolve after, because the first had stolen one.
+    s.props[at] = v;
+}
+
+// Does this style specify property `p` (a `prop_index` value)? One bit test.
+export function style_has(Style* s, size_t p) -> bool {
+    return s.set.contains(p);
+}
+
+// The value of property `p`, or null when unset. The slot is `rank`, so this is one
+// popcount rather than a search -- see `Style.props`.
+export function style_at(Style* s, size_t p) -> PropVal* {
+    if (!s.set.contains(p)) { return null; }
+    return &s.props[rank(&s.set, p)];
+}
+
+// --- a style, as resolved ----------------------------------------------------
+
+// ONE struct carrying every property rather than one per draw kind. Splitting it
+// into a text bundle and a box bundle would only move the question of which one a
+// caller wants. This is what a browser calls a computed style.
+export struct ResolvedStyle {
+    u32 fg;
+    u32 bg;
+    bool bold;
+    bool italic;
+    bool dim;
+    bool reverse;
+    bool underline;
+    i32 face;            // resolved (family, size); 0 is the default face
+    i32 size;            // px, resolved first because Em lengths need it
+    // WHICH FAMILY the text is set in -- "mono", "sans", or any name an application
+    // registered with the surface. A span is monospaced or proportional because of
+    // this, not because of the path that draws it. A name rather than an id: this
+    // resolver has no font table, and the surface maps (family, size) to a face. Short
+    // names stay in the string's inline buffer, so copying a resolved style allocates
+    // nothing.
+    string family;
+    Corners cornerRadius;
+    Edges outlineWidth;
+    i32 outlineOffset;
+    i32 shadow;
+    Edges padding;
+    Edges margin;
+    i32 gap;
+    u8 axis;
+    // The per-child flex pair, resolved. `basis` in pixels; `weight` is a share and
+    // needed no resolving. Both read 0 when the style says nothing, which is the same
+    // contract `gap` has: a `gapStyle` naming a style with no `gap` resolves to 0, and
+    // the place to put a default is the root style.
+    i32 basis;
+    i32 weight;
+};
+
+// --- the table ---------------------------------------------------------------
+
+// The style every other one is seeded from. A NAME rather than a special record,
+// so a pack sets the ground the same way it sets anything else, and can qualify it
+// by context (`default@modal`) like anything else.
+export const string ROOT_STYLE = "default";
+
+export struct StyleTable {
+    Style[] styles;
+    // Bumped on every change to the table. It exists for CACHE INVALIDATION: a
+    // widget's cached measurement (`doc`'s block heights) was made through this
+    // table, and a pack swap can change a family or a size while bumping no widget's
+    // own content revision. Without this, re-skinning would leave every cached
+    // measure at the previous type until something else happened to dirty it --
+    // the invalidation bug a cache is most likely to ship with.
+    i32 rev;
+};
+
+export function StyleTable() -> StyleTable {
+    StyleTable result;
+    return result;
+}
+
+// ADOPTS A COPY. `s` is a plain by-value parameter, which in this language is a
+// BORROW passed by hidden pointer, so consuming it would empty the caller's own
+// variable -- the compiler rejects that outright. Taking `Style&&` instead is the
+// declared way to own an argument, but it only binds an explicit `move(...)`, and most
+// callers here pass a temporary (`style_add(&t, fg_style(...))`), which has nothing to
+// move. A copy is a 40-byte struct plus its property list; the table is built once.
+// THE SINGLE MUTATION FUNNEL, which is what makes one `++rev` here enough:
+// `style_merge_over` goes through it for every row it merges, and a table built by
+// `parse_styles` is a fresh value whose rev starts at zero and only matters once it
+// has been merged into a live one.
+export function style_add(StyleTable* t, Style s) -> void {
+    t.styles.push(s);
+    ++t.rev;
+}
+
+export function style_count(StyleTable* t) -> int { return int(t.styles.len()); }
+
+// --- matching ----------------------------------------------------------------
+
+function _has(string[] set, string name) -> bool {
+    for 0..len(set) : i {
+        if (set[i] == name) { return true; }
+    }
+    return false;
+}
+
+// Does this style APPLY? Its qualifier set must be a SUBSET of the active set.
+// An unqualified style always applies, which is what makes it the general answer.
+export function style_applies(Style* s, string[] active) -> bool {
+    for 0..len(s.qualifiers) : i {
+        if (!_has(active, s.qualifiers[i])) { return false; }
+    }
+    return true;
+}
+
+// Where a style's earliest qualifier sits in the active list, or a large number for
+// an unqualified style. Lower is MORE specific.
+//
+// The active list is deliberately ordered and its order is already a precedence
+// rule, justified where it is built: a modal comes first, `global` comes last. So
+// the tie-break is free rather than invented, and style precedence ends up the same
+// concept as keybinding precedence.
+function _earliest(Style* s, string[] active) -> int {
+    int best = 1000000;
+    for 0..len(s.qualifiers) : i {
+        for 0..len(active) : j {
+            if (active[j] == s.qualifiers[i]) {
+                if (int(j) < best) { best = int(j); }
+                break;
+            }
+        }
+    }
+    return best;
+}
+
+// Does `a` lose to `b`? THE CASCADE'S SORT KEY, in CSS's order: origin first, then
+// specificity, then -- left to the caller's insertion order -- position in the
+// table.
+//
+// ORIGIN AHEAD OF SPECIFICITY is CSS's rule and it is not a detail: it is what makes
+// an origin a guarantee rather than a nudge. If specificity came first, a KIT style
+// with one qualifier would beat a USER style with none, so a user's `muted` would
+// silently keep failing to apply wherever the pack had written `muted@status` -- and
+// an APP's flex value would be one `@ctx` in a config away from being overridden,
+// which is the whole thing origins exist to prevent.
+function _weaker(Style* a, Style* b, string[] active) -> bool {
+    if (a.origin != b.origin) { return a.origin < b.origin; }
+    int ca = int(a.qualifiers.len());
+    int cb = int(b.qualifiers.len());
+    if (ca != cb) { return ca < cb; }
+    return _earliest(a, active) > _earliest(b, active);
+}
+
+// --- resolution --------------------------------------------------------------
+
+// Merge one style's SET properties over an accumulator. Only the properties it
+// actually specifies are copied, which is what makes a qualified style an override
+// rather than a replacement -- `muted@status` saying only `fg` keeps everything
+// else `muted` said.
+// ONE LOOP over what the source ACTUALLY SET: 1.7 entries on the measured pack, and
+// a property added to `PropVal` needs no line here at all.
+function _merge(Style* s, Style* into) -> void {
+    for 0..len(s.props) : i {
+        style_put(into, s.props[i]);
+    }
+}
+
+// Resolve a name against an active context set.
+//
+// EVERY MATCHING STYLE CONTRIBUTES, merged from least to most specific -- this is a
+// cascade, not a pick. A pack that writes `muted` and then `muted@status { fg }`
+// expects the status variant to inherit everything else `muted` said, which is the
+// whole reason overriding is cheaper than restating.
+//
+// `rootSize` is the root font size in pixels, which `Rem` is measured against.
+function _merge_matching(StyleTable* t, const string name, string[] active, Style* acc) -> void {
+    // Collect the applying styles, WEAKEST first -- by origin, then specificity. An
+    // insertion sort over a handful of matches, which is what this always is: the
+    // number of variants of ONE name across the packs in play.
+    //
+    // A full tie falls through to the end of `order`, so table position decides it
+    // and the later entry wins. That is the third of CSS's three keys, and it is why
+    // an override appended to a table still works within one origin.
+    int[] order;
+    for 0..len(t.styles) : i {
+        Style* s = &t.styles[i];
+        if (s.name != name) { continue; }
+        if (!style_applies(s, active)) { continue; }
+        int at = int(order.len());
+        for 0..order.len() : j {
+            if (_weaker(s, &t.styles[order[j]], active)) {
+                at = int(j);
+                break;
+            }
+        }
+        order.push(0);
+        for 0..(int(order.len()) - 1 - at) : k {
+            size_t idx = order.len() - 1 - k;
+            order[idx] = order[idx - 1];
+        }
+        order[at] = int(i);
+    }
+    for 0..order.len() : i {
+        _merge(&t.styles[order[i]], acc);
+    }
+}
+
+export function style_resolve(StyleTable* t, const string name, string[] active,
+                              i32 rootSize, i32 cellW) -> ResolvedStyle {
+    Style acc = name;
+    // THE ROOT SEED, and it is what a browser calls an INITIAL VALUE rather than
+    // inheritance. Without it an unset `fg` resolves to 0 -- transparent black --
+    // which is indistinguishable from "this style did not say", because
+    // ResolvedStyle carries no `set` mask outward. Seeding from the root style
+    // gives every name a real starting point in ONE lookup.
+    //
+    // It is deliberately NOT `inherit`: nothing walks an ancestor chain, and a
+    // style still cannot read its parent. What varies by place is said by a context
+    // QUALIFIER (`muted@status`), which the seed honours too -- `default@modal`
+    // seeds a modal's styles -- so the root is subject to context like anything
+    // else. Skipped when resolving the root itself, which would merge it twice.
+    if (name != ROOT_STYLE) { _merge_matching(t, ROOT_STYLE, active, &acc); }
+    _merge_matching(t, name, active, &acc);
+
+    // SIZE FIRST, because every Em length is measured against it and it depends on
+    // nothing itself -- which is exactly why Em is not offered on size. A total
+    // order with no cycle.
+    //
+    // FETCHED DIRECTLY rather than relied on falling out of the walk below in the
+    // right order. `Size` does happen to precede every length-valued property in
+    // `prop_index`, so iterating would work today -- and that is exactly the kind of
+    // accident that breaks the day someone reorders the enum for an unrelated reason.
+    // One `style_at` is O(1) and says what it depends on.
+    ResolvedStyle out;
+    out.size = rootSize;
+    PropVal sizeProbe = PropVal::Size(Length::Px(0));
+    PropVal* sz = style_at(&acc, prop_index(&sizeProbe));
+    if (sz !=@ null) {
+        switch (*sz) {
+            case PropVal::Size(l): { out.size = resolve_len(l, rootSize, rootSize, cellW); }
+            default: { }
+        }
+    }
+    i32 own = out.size;
+    out.face = 0;
+
+    // ONE EXHAUSTIVE SWITCH over what the style set. Adding a property means adding its arm
+    // here and nowhere else -- and because there is no `default:`, forgetting to does
+    // not compile.
+    for 0..len(acc.props) : i {
+        switch (acc.props[i]) {
+            case PropVal::Fg(c):        { out.fg = c; }
+            case PropVal::Bg(c):        { out.bg = c; }
+            case PropVal::Bold(b):      { out.bold = b; }
+            case PropVal::Dim(b):       { out.dim = b; }
+            case PropVal::Reverse(b):   { out.reverse = b; }
+            case PropVal::Underline(b): { out.underline = b; }
+            // CARRIED, not resolved: the face is chosen from (family, size) by the
+            // surface, and this resolver has no font table.
+            case PropVal::Family(f):    { out.family = f; }
+            // Already resolved above, and re-resolving would be harmless but would
+            // duplicate the one ordering rule this function has.
+            case PropVal::Size(l):      { }
+            case PropVal::CornerRadius(c): {
+                out.cornerRadius = resolve_corners(c, own, rootSize, cellW);
+            }
+            case PropVal::OutlineWidth(e): {
+                out.outlineWidth = resolve_edges(e, own, rootSize, cellW);
+            }
+            case PropVal::OutlineOffset(l): {
+                out.outlineOffset = resolve_len(l, own, rootSize, cellW);
+            }
+            case PropVal::Shadow(l):  { out.shadow = resolve_len(l, own, rootSize, cellW); }
+            case PropVal::Padding(e): { out.padding = resolve_edges(e, own, rootSize, cellW); }
+            case PropVal::Margin(e):  { out.margin = resolve_edges(e, own, rootSize, cellW); }
+            case PropVal::Gap(l):     { out.gap = resolve_len(l, own, rootSize, cellW); }
+            // NOT a length, so it is carried rather than resolved: an axis is a choice
+            // between two, and there is no cell size or root size for it to mean
+            // anything against.
+            case PropVal::Axis(a):    { out.axis = a; }
+            // A length, so it resolves against this style's own size like any other --
+            // `basis: 2rem` scales with the UI.
+            case PropVal::Basis(l):   { out.basis = resolve_len(l, own, rootSize, cellW); }
+            // A unitless share: carried, with nothing to measure it against.
+            case PropVal::Weight(w):  { out.weight = w; }
+            case PropVal::Italic(b):  { out.italic = b; }
+        }
+    }
+    return out;
+}
+
+// --- overrides ---------------------------------------------------------------
+//
+// Set one property on the UNQUALIFIED style of a name, appending an empty style if
+// the table has none. This is the shape an override needs -- a config says "muted
+// is this colour" and means it whatever the pack said.
+//
+// APPENDED rather than merged in place when absent, and the position is what makes
+// it an override: two styles of one name with equal qualifier counts are merged in
+// TABLE ORDER, so the later one wins. A config's edits therefore land on top of the
+// baked defaults by arriving after them, with no precedence rule of their own.
+function _slot_for(StyleTable* t, string name) -> size_t {
+    for 0..len(t.styles) : i {
+        if (t.styles[i].name == name && t.styles[i].qualifiers.len() == 0) { return i; }
+    }
+    style_add(t, name);
+    return t.styles.len() - 1;
+}
+
+// ONE GENERIC OVERRIDE: `PropVal` carries which property it is, so one function
+// takes a value of any property's type, with nothing to ignore.
+export function style_override(StyleTable* t, string name, PropVal v) -> void {
+    style_put(&t.styles[_slot_for(t, name)], v);
+}
+
+// The NAMED overrides stay as one-liners over it, and they are not ceremony: each
+// encodes the unit convention its config key arrives in, which is the part a caller
+// would otherwise get wrong.
+//
+// A config's `chrome` and `focus` sections go through the same table as its colours,
+// so "make cards rounder" and "make cards darker" land in one place and a pack is
+// never half-overridden.
+//
+// PIXELS, because that is what a config file states. The pack text can say `0.25rem`
+// and have it scale with the type; a number typed into `chrome.pad` is a number of
+// pixels and pretending otherwise would silently rescale it.
+export function style_override_fg(StyleTable* t, string name, u32 col) -> void {
+    style_override(t, name, PropVal::Fg(col));
+}
+
+export function style_override_bg(StyleTable* t, string name, u32 col) -> void {
+    style_override(t, name, PropVal::Bg(col));
+}
+
+export function style_override_radius(StyleTable* t, string name, i32 px) -> void {
+    style_override(t, name, PropVal::CornerRadius(CornerLengths::All(Length::Px(px))));
+}
+
+export function style_override_outline(StyleTable* t, string name, i32 px) -> void {
+    style_override(t, name, PropVal::OutlineWidth(EdgeLengths::All(Length::Px(px))));
+}
+
+export function style_override_offset(StyleTable* t, string name, i32 px) -> void {
+    style_override(t, name, PropVal::OutlineOffset(Length::Px(px)));
+}
+
+export function style_override_shadow(StyleTable* t, string name, i32 px) -> void {
+    style_override(t, name, PropVal::Shadow(Length::Px(px)));
+}
+
+// Resolved edges to a `Each` quad: a config states four independent pixel counts and
+// there is no shorthand to preserve.
+function _quad_px(Edges e) -> EdgeLengths {
+    LengthQuad q;
+    q.top = Length::Px(e.top);
+    q.right = Length::Px(e.right);
+    q.bottom = Length::Px(e.bottom);
+    q.left = Length::Px(e.left);
+    return EdgeLengths::Each(q);
+}
+
+export function style_override_padding(StyleTable* t, string name, Edges e) -> void {
+    style_override(t, name, PropVal::Padding(_quad_px(e)));
+}
+
+export function style_override_margin(StyleTable* t, string name, Edges e) -> void {
+    style_override(t, name, PropVal::Margin(_quad_px(e)));
+}
+
+export function style_override_gap(StyleTable* t, string name, i32 px) -> void {
+    style_override(t, name, PropVal::Gap(Length::Px(px)));
+}
+
+// ADOPT every style of `src` into `dst` AT `origin`. What an app does with a
+// config's overrides after loading a pack: `style_merge_over(&tree.core.styles,
+// &cfg.styleOverrides, Origin::User)`.
+//
+// The origin is STAMPED here, overwriting whatever `src` carried, and the reason is
+// that one pack format is parsed at all three origins -- the same text is the kit's
+// baked default, a user's `ui.json`, or an app's own sheet, and nothing in it says
+// which. Only the code adopting it knows, so that is where it is said. It also means
+// a caller cannot smuggle a higher origin in through a table it built.
+//
+// Appending still decides ties WITHIN one origin, which is what keeps an override
+// working against a pack loaded at the same origin.
+export function style_merge_over(StyleTable* dst, StyleTable* src, Origin origin) -> void {
+    for 0..len(src.styles) : i {
+        Style copy = src.styles[i];
+        copy.origin = origin;
+        style_add(dst, move(copy));
+    }
+}
+
+// --- validation --------------------------------------------------------------
+
+// `Em` ON `size` IS CIRCULAR and is rejected rather than given a meaning. It would
+// mean 1.5x its own size; CSS escapes that because `font-size: 1.5em` is the
+// PARENT's size, which needs inheritance this model deliberately does not have.
+// "A heading is 1.5x the body" is `Rem(1.5)`, and all `Em` would add here is
+// compounding scale factors -- a known CSS footgun rather than a feature.
+//
+// Returns "" when the style is sound, otherwise the reason. A LOUD failure rather
+// than a silent fallback: the pack parser reports it against the offending key.
+export function style_check(Style* s) -> string {
+    // THE STORAGE INVARIANT FIRST, because a violation of it is worse than any value
+    // error: `style_at` locates a value by `rank`, so a mask and a list out of step do
+    // not read as empty, they read as some OTHER property's value. Cheap to assert and
+    // impossible to debug from the symptom.
+    if (s.set.len() != s.props.len()) {
+        return `style '{s.name}' is corrupt: mask says {s.set.len()} properties, list holds {s.props.len()}`;
+    }
+    for 0..len(s.props) : i {
+        if (rank(&s.set, prop_index(&s.props[i])) != i) {
+            return `style '{s.name}' is corrupt: property at slot {i} is out of rank order`;
+        }
+    }
+
+    PropVal sizeProbe = PropVal::Size(Length::Px(0));
+    PropVal* sz = style_at(s, prop_index(&sizeProbe));
+    if (sz !=@ null) {
+        Length l = Length::Px(0);
+        switch (*sz) {
+            case PropVal::Size(got): { l = got; }
+            default: { }
+        }
+        switch (l) {
+            case Length::Em(f): {
+                return `size cannot be em (it would be relative to itself); use rem or px`;
+            }
+            // `Ch` IS CIRCULAR ON SIZE FOR THE SAME REASON, one step further round:
+            // the cell advance width comes from the FACE, and the face is chosen by
+            // (family, size). So `size: 1ch` asks for a size derived from a width
+            // derived from that size.
+            case Length::Ch(f): {
+                return `size cannot be ch (the cell width comes from the size); use rem or px`;
+            }
+            default: { }
+        }
+    }
+    return "";
+}

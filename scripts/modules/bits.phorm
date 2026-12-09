@@ -1,0 +1,102 @@
+// bits.phorm -- integer bit primitives, as a LEAF module.
+//
+// This module imports NOTHING, deliberately: a container that needs one LZCNT
+// to index itself reaches it here without inheriting a float dependency, and
+// without pasting the `#asm` block into each such container.
+//
+// Not in `std` on its own account. `std` pulls it in transitively through the
+// containers that use it, and a program wanting the names directly writes
+// `import bits;`.
+
+// ilog2(u64) -> u64 : floor(log2(x)), i.e. the position of the highest set bit.
+//
+// x = 0 returns 64, the operand width. That is the BMI1 LZCNT-on-zero contract
+// rather than a chosen convention, and it is kept verbatim because `fastlog2`
+// documented it and `simd_bsf` matches it. Callers that care must test for zero
+// first; nothing here can distinguish "no bits set" from a valid answer.
+export function ilog2(u64 x) -> u64 {
+    u64 y;
+    #asm out(rax, y), in(rcx, x) {
+        LZCNT rax, rcx;
+        XOR rax, 63;
+    }
+    return y;
+}
+
+// popcount(u64) -> u64 : the number of set bits. POPCNT, a single instruction.
+//
+// Here for the same reason `ilog2` is: `bitset` counts its members with one of
+// these per word.
+export function popcount(u64 x) -> u64 {
+    u64 y;
+    #asm out(rax, y), in(rcx, x) {
+        POPCNT rax, rcx;
+    }
+    return y;
+}
+
+// ctz(u64) -> u64 : count trailing zeros, i.e. the index of the LOWEST set bit.
+//
+// x = 0 returns 64, the operand width -- the BMI1 TZCNT-on-zero contract, and
+// deliberately the same shape as `ilog2`'s LZCNT-on-zero answer so the two edge
+// cases are one rule rather than two. A caller that must distinguish "no bits
+// set" from a valid answer tests for zero first; nothing here can tell them
+// apart. `bitset`'s scan relies on exactly that: a zero word yields 64, which
+// steps it to the next word without a branch of its own.
+export function ctz(u64 x) -> u64 {
+    u64 y;
+    #asm out(rax, y), in(rcx, x) {
+        TZCNT rax, rcx;
+    }
+    return y;
+}
+
+// clz(u64) -> u64 : count leading zeros; clz(0) = 64, LZCNT's answer (as ilog2's).
+export function clz(u64 x) -> u64 {
+    u64 y;
+    #asm out(rax, y), in(rcx, x) {
+        LZCNT rax, rcx;
+    }
+    return y;
+}
+
+// mul_wide(a, b, hi) -> u64 : the full 128-bit product a * b, its low 64 bits returned and its
+// high 64 in *hi. One widening MUL, RDX:RAX = RAX * b: what a float parse multiplies a decimal's
+// digits by a 128-bit power of five with (float_decimal).
+export function mul_wide(u64 a, u64 b, u64* hi) -> u64 {
+    u64 lo;
+    u64 h;
+    #asm out(rax, lo), out(rdx, h), in(rax, a), in(rcx, b) {
+        MUL rcx;
+    }
+    *hi = h;
+    return lo;
+}
+
+// bit_width(u64) -> u64 : how many bits are needed to represent x.
+// bit_width(0) == 0, bit_width(1) == 1, bit_width(255) == 8, bit_width(256) == 9.
+//
+// Unlike `ilog2` this is total: it answers 0 for 0 rather than the LZCNT width,
+// so it is the one to reach for when zero is an ordinary input.
+export function bit_width(u64 x) -> u64 {
+    if (x == 0) { return 0; }
+    return ilog2(x) + 1;
+}
+
+// is_pow2(u64) -> bool : exactly one bit set. Zero is NOT a power of two, which
+// is why the `x != 0` guard is part of the expression and not an oversight.
+export function is_pow2(u64 x) -> bool {
+    if (x == 0) { return false; }
+    return (x & (x - 1)) == 0;
+}
+
+// next_pow2(u64) -> u64 : the smallest power of two >= x, with next_pow2(0) == 1.
+//
+// Already-a-power-of-two returns ITSELF (next_pow2(8) == 8), matching Zig's
+// `ceilPowerOfTwo` and Rust's `next_power_of_two` rather than "strictly next".
+// Container sizing wants this one: rounding a capacity that is already 8 up to
+// 16 would double every allocation for nothing.
+export function next_pow2(u64 x) -> u64 {
+    if (x <= 1) { return 1; }
+    return u64(1) << (ilog2(x - 1) + 1);
+}

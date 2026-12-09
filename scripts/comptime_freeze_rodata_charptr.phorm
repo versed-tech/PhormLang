@@ -1,0 +1,32 @@
+// Spec repro -- comptime value materialization.
+// Acceptance: reloc class 2. A frozen value whose field
+// is a `char*` string literal points into the PARENT IR's rodata, not
+// the freeze arena. It must be recorded as a parent-rodata reloc
+// (slot -> rodataOffset) and rebased by `rodataBase` at thaw — coexists
+// with class-1 (arena) relocs in the same value. Expected: exit 0.
+import string;
+
+struct Config {
+    char*  name;   // class 2: points into parent rodata
+    int    port;
+    string note;   // class 1: heap string, arena-internal reloc
+}
+
+function build() -> Config {
+    Config c;
+    c.name =@ "localhost.example.internal";  // rebind: point at the rodata literal
+    c.port = 8080;
+    c.note = "a heap-allocated note long enough to avoid SSO inlining";
+    return c;
+}
+
+Config G = #run { return build(); };
+
+function main() -> int {
+    string nameStr = G.name;                 // char* -> string
+    if (nameStr != "localhost.example.internal")                 return 1;
+    if (G.port != 8080)                                          return 2;
+    if (G.note != "a heap-allocated note long enough to avoid SSO inlining") return 3;
+    print(`comptime_freeze_rodata_charptr ok: {G.name}:{G.port}`);
+    return 0;
+}

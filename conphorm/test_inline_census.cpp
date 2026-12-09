@@ -1,0 +1,357 @@
+// Inline CALL-SITE CENSUS tests.
+//
+// `CallableInfo::inlineCallSites` feeds the called-once shrink: a callable with
+// one call site loses its out-of-line body when that site expands, so the
+// expansion is free whatever its size. The count is taken from source
+// resolutions, and an expansion that keeps its own body duplicates every call
+// inside it -- the census has to follow, or a callee resolved once but reached
+// through N expansions takes the shrink at all N.
+
+#include <transphorm/module_loader.h>
+#include <transphorm/phorm_flags.h>             // kNoInline
+#include <transphorm/phorm_runtime.h>
+
+#include <conphorm/catch.hpp>
+#include <conphorm/tools.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+// `module`, whose text is `moduleText`, exports a hot-only `early` (its call to the recursive
+// `later` survives, so it expands only at a hot site, and only if its body travels) and `src`
+// calls it in a loop: the program returns 50, and in the importer's IR `early`'s call is gone
+// while `later`'s stays.
+void checkHotOnlyBodyTravels(const char* module, const char* moduleText, const char* src,
+                             const char* earlyCall, const char* laterCall) {
+    auto dir = testTempDir() / (std::string("phorm_census_") + module);
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream m(dir / (std::string(module) + ".phorm"));
+        m << moduleText;
+    }
+    Runtime rt;
+    rt.addModuleSearchPath(dir.string());
+    ModuleLoader::clear();
+    auto result = rt.run(Strng(src), g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 50);
+
+    // The [no-inline] gate config disables auto-inline globally, so nothing expands there.
+    if (!kNoInline.asBool()) {
+        Runtime irRt;
+        irRt.addModuleSearchPath(dir.string());
+        IR* ir = generateTestIR(irRt, src);
+        REQUIRE(ir);
+        CHECK(countCalls(*ir, ISymbol::intern(earlyCall)) == 0);
+        CHECK(countCalls(*ir, ISymbol::intern(laterCall)) >= 1);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// The VISIBILITY census decides whether a hot-only body may travel to importers: it may not
+// if it names a function an importer cannot resolve. Reading "exported" from a set filled as
+// the statement pass reaches each `export` would make a body calling an export declared
+// LATER read it as private and stay home, and every importer's hot call to it stay a CALL.
+TEST_CASE("InlineCensus: a later export is visible to the transport census",
+          "[inline][census][modules][regression]") {
+    checkHotOnlyBodyTravels("censusord",
+                            "export function early(int x) -> int { return later(x) + 1; }\n"
+                            "export function later(int x) -> int {\n"
+                            "    if (x > 1000000) { return later(x - 1); }\n"
+                            "    return x * 3;\n"
+                            "}\n",
+                            "import censusord;\n"
+                            "function main() -> int {\n"
+                            "    int s = 0;\n"
+                            "    for (int i = 0; i < 100; ++i) { s += early(i); }\n"
+                            "    return s - 14900;\n"
+                            "}\n",
+                            "censusord.early@int", "censusord.later@int");
+}
+
+// A pointer type's built-in operators (`*p`, `p +@ n`, `p ==@ q`) are owned by the module of the
+// type pointed to, so `*c` for a module's own `Cell*` resolves to an operator of that module. It
+// is no function an importer could fail to find -- every registry makes a pointer type's
+// operators when the type exists -- but read as one it held back every hot-only body that
+// dereferenced its own type: string's push_back and append (`len(*s)`), so each character a
+// program appended to a string was a call.
+TEST_CASE("InlineCensus: a pointer type's built-in operators are visible to the transport census",
+          "[inline][census][modules][regression]") {
+    checkHotOnlyBodyTravels("censusderef",
+                            "export struct Cell { int n; };\n"
+                            "export function later(int x) -> int {\n"
+                            "    if (x > 1000000) { return later(x - 1); }\n"
+                            "    return x * 3;\n"
+                            "}\n"
+                            "export function early(Cell* c) -> int { Cell v = *c; return later(v.n) + 1; }\n",
+                            "import censusderef;\n"
+                            "function main() -> int {\n"
+                            "    int s = 0;\n"
+                            "    Cell c;\n"
+                            "    for (int i = 0; i < 100; ++i) { c.n = i; s += early(&c); }\n"
+                            "    return s - 14900;\n"
+                            "}\n",
+                            "censusderef.early@Cell*", "censusderef.later@int");
+}
+
+// A body that travels is checked again in the importer, so the importer must be able to
+// resolve everything it calls. A declaration initialized through a CONVERTING constructor
+// calls one without naming it, so no walk of the body's calls finds it: when the type is
+// private and the constructor's parameter is not, nothing else declared it to importers, and
+// every program importing the module failed to compile at `PState st = o;` (bindgen_pp's
+// preprocess_file, once a body declaring a constructed local could travel).
+TEST_CASE("InlineCensus: a carried body's converting constructor of a private type resolves in the importer",
+          "[inline][census][modules][regression]") {
+    auto dir = testTempDir() / "phorm_census_privctor_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream m(dir / "privctor.phorm");
+        m << "import array;\n"
+             "export struct POpts { int base; }\n"
+             "struct PState { int total; int[] seen; }\n"
+             "function PState(POpts* o) -> PState { PState s; s.total = o.base; return s; }\n"
+             "function bump(PState* s, int v) -> void {\n"
+             "    if (v > 1000000) { bump(s, v - 1); }\n"
+             "    s.total += v;\n"
+             "    push(s.seen, v);\n"
+             "}\n"
+             "export function run_state(POpts* o, int v) -> int {\n"
+             "    PState st = o;\n"
+             "    bump(&st, v);\n"
+             "    return st.total + int(len(st.seen));\n"
+             "}\n";
+    }
+    Runtime rt;
+    rt.addModuleSearchPath(dir.string());
+    ModuleLoader::clear();
+    const char* src =
+        "import privctor;\n"
+        "function main() -> int {\n"
+        "    POpts o;\n"
+        "    o.base = 5;\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < 10; ++i) { s += run_state(&o, i); }\n"
+        "    return s;\n"
+        "}\n";
+    auto result = rt.run(Strng(src), g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(*result == 105);
+    std::filesystem::remove_all(dir);
+}
+
+// A specialization another module BUILT can be in this compile's registry, linked, before this
+// compile specializes the template itself: here a graft generator from a module runs `vuser`'s
+// code at compile time, which links its specializations of `stable_array`. Resolution then binds
+// `main`'s hot `at` to that body; were it to carry no inline decision, the call would stay a
+// CALL cold and warm. The builder's verdict travels with the body (Function::inlineVerdict) and resolution
+// reaches such a body through its template, so it expands.
+TEST_CASE("InlineCensus: a specialization built elsewhere keeps its builder's inline verdict",
+          "[inline][census][modules][regression]") {
+    auto dir = testTempDir() / "phorm_served_verdict_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream m(dir / "vuser.phorm");
+        m << "import stable_array;\n"
+             "export struct VBox { int a; int b; }\n"
+             "export function vuser_add(stable_array<VBox, 4>* s, int v) -> void {\n"
+             "    VBox* b = push_empty(s);\n"
+             "    b.a = v;\n"
+             "}\n"
+             "export function vuser_first(stable_array<VBox, 4>* s) -> int { return at(s, 0).a; }\n";
+    }
+    {
+        std::ofstream m(dir / "vgen.phorm");
+        m << "import macro;\n"
+             "import string;\n"
+             "import stable_array;\n"
+             "import vuser;\n"
+             "export function vgen() -> Syntax {\n"
+             "    stable_array<VBox, 4> t;\n"
+             "    vuser_add(&t, 5);\n"
+             "    int k = vuser_first(&t);\n"
+             "    string out = `function kval() -> int {{ return {k}; }}`;\n"
+             "    return parse_stmt(data(&out));\n"
+             "}\n";
+    }
+    const char* src =
+        "import stable_array;\n"
+        "import vuser;\n"
+        "import vgen;\n"
+        "#graft vgen();\n"
+        "function main() -> int {\n"
+        "    stable_array<VBox, 4> s;\n"
+        "    vuser_add(&s, 3);\n"
+        "    int r = vuser_first(&s) + kval();\n"
+        "    for (int i = 0; i < 10; ++i) { r += at(&s, 0).a; }\n"
+        "    return r;\n"
+        "}\n";
+    {
+        Runtime rt;
+        rt.addModuleSearchPath(dir.string());
+        ModuleLoader::clear();
+        auto result = rt.run(Strng(src), g_testOptLevel);
+        REQUIRE(result.has_value());
+        CHECK(*result == 38);
+    }
+    if (!kNoInline.asBool()) {
+        Runtime irRt;
+        irRt.addModuleSearchPath(dir.string());
+        IR* ir = generateTestIR(irRt, src);
+        REQUIRE(ir);
+        CHECK_FALSE(mainHasCall(*ir, ISYM("stable_array.at@stable_array<VBox,4>*@size_t")));
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("InlineCensus: an expansion that keeps its body duplicates the calls inside it",
+          "[inline][census][regression]") {
+    // `cold` is resolved ONCE in source, inside `check`, and `check` is expanded
+    // at four sites (#inline, so the expansions do not depend on the price). A
+    // census leaving `cold` at one site would let all four copies of `check`
+    // splice `cold` in as a "shrink", no call to it surviving. Each copy is a
+    // real call edge, as it is in gcc's and LLVM's inliners, so `cold` is priced
+    // as an ordinary site and, costing more than nothing outside a loop, stays a
+    // call. `sink` is recursive so `cold` keeps a surviving call and
+    // is hot-only rather than always-inline; `argc` keeps the `i > 100` branch
+    // from folding away.
+    Strng source = R"(
+        function sink(int n) -> int {
+            if (n <= 0) { return 0; }
+            return sink(n - 1) + 1;
+        }
+        function cold(int i) -> int {
+            int a = i * 3;
+            a += sink(i);
+            a += i - 7;
+            a += i * i;
+            a += 11;
+            a += i + 5;
+            a += i * 13;
+            return a;
+        }
+        #inline function check(int i) -> int {
+            if (i > 100) { return cold(i); }
+            return i;
+        }
+        function main(int argc, char** argv) -> int {
+            int s = check(argc);
+            s += check(argc + 1);
+            s += check(argc + 2);
+            s += check(argc + 3);
+            return s - 4 * argc;
+        }
+    )";
+
+    auto result = Runtime().run(source, g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 6);
+
+    Runtime rt;
+    IR* ir = generateTestIR(rt, source.c_str());
+    REQUIRE(ir);
+    CHECK(countCalls(*ir, ISYM("cold@int")) >= 1);
+}
+
+// The called-once shrink is priced on the out-of-line body going away once its one call site
+// expands, so that body must be removed: otherwise every such body is compiled twice, expanded
+// and again as its own backend job (regex._find_all absorbs seven strategies that way). `helper` is
+// hot-only (its call to the recursive `sink` survives), private, and called once, at depth 0,
+// where only the shrink admits it. `kept` is called once too, but its address is also taken,
+// so its body must stay for the pointer call.
+TEST_CASE("InlineCensus: a called-once body is gone once its one call site expands",
+          "[inline][census][regression]") {
+    if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
+    Strng source = R"(
+        function sink(int n) -> int {
+            if (n <= 0) { return 0; }
+            return sink(n - 1) + 1;
+        }
+        function helper(int x) -> int {
+            int a = x * 3 + sink(x);
+            a += x * x - 7;
+            a += x * 13 + 5;
+            return a;
+        }
+        function kept(int x) -> int {
+            int a = x * 5 + sink(x);
+            a += x * x - 9;
+            return a;
+        }
+        function apply(function_ptr(int) -> int fp, int v) -> int { return fp(v); }
+        function main() -> int {
+            int s = helper(1);
+            s += kept(2);
+            s += apply(kept, 3);
+            return s - 41;
+        }
+    )";
+
+    auto result = Runtime().run(source, g_testOptLevel);
+    REQUIRE(result.has_value());
+    CHECK(result.value() == 0);   // helper(1) 16, kept(2) 7, kept(3) 18
+
+    Runtime rt;
+    IR* ir = generateTestIR(rt, source.c_str());
+    REQUIRE(ir);
+    Function* mainFn = findFunctionByName(ir, "main");
+    REQUIRE(mainFn);
+    CHECK_FALSE(functionHasCall(mainFn, "helper@int"));
+    CHECK(findFunctionByName(ir, "helper") == nullptr);
+    CHECK(findFunctionByName(ir, "kept") != nullptr);
+}
+
+// gcc's caller_growth_limits: once a function is LARGE (inline-large-function-insns), hot-only
+// expansions may grow it to at most (1 + inline-large-function-growth%) of the biggest body
+// involved; past that the call stays a CALL. `early` is hot-only (its call to the recursive
+// `later` survives), so it expands only inside a loop, and its arithmetic makes each expansion
+// cost more than the call it replaces. `small` calls it twice and is nowhere near large: both
+// sites expand. `big` calls it 600 times in one loop body: its own size passes the threshold,
+// and the expansions would more than double it, so some stay calls.
+TEST_CASE("InlineGrowth: a large function stops expanding hot-only calls past its growth limit",
+          "[inline][growth]") {
+    if (kNoInline.asBool()) return;   // the [no-inline] gate config expands nothing
+    std::string src =
+        "function later(int x) -> int {\n"
+        "    if (x > 1000000) { return later(x - 1); }\n"
+        "    return x * 3;\n"
+        "}\n"
+        "function early(int x) -> int {\n"
+        "    int a = x * 7 + 3;\n"
+        "    int b = a ^ (x << 2);\n"
+        "    int c = (a + b) * (a - b) + 11;\n"
+        "    int d = c ^ (a >> 1);\n"
+        "    int e = (d + a) * (c - b) ^ (d >> 3);\n"
+        "    int f = (e ^ c) * 13 + (b >> 2);\n"
+        "    int g = (f + d) * (e - a) ^ (f >> 5);\n"
+        "    int h = (g ^ e) * 17 + (c >> 1);\n"
+        "    int j = (h + f) * (g - d) ^ (h >> 2);\n"
+        "    int k = (j ^ g) * 19 + (e >> 3);\n"
+        "    return later(d) + a + b + c + e + f + g + h + j + k;\n"
+        "}\n"
+        "function small(int n) -> int {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < n; ++i) { s += early(i); s += early(i + 1); }\n"
+        "    return s;\n"
+        "}\n"
+        "function big(int n) -> int {\n"
+        "    int s = 0;\n"
+        "    for (int i = 0; i < n; ++i) {\n";
+    for (int k = 0; k < 600; ++k) src += "        s += early(i + " + std::to_string(k) + ");\n";
+    src +=
+        "    }\n"
+        "    return s;\n"
+        "}\n"
+        "function main() -> int { return small(3) + big(1) - small(3) - big(1); }\n";
+    Runtime rt;
+    IR* ir = generateTestIR(rt, src.c_str());
+    REQUIRE(ir);
+    Function* smallFn = findFunctionByName(ir, "small");
+    Function* bigFn = findFunctionByName(ir, "big");
+    REQUIRE((smallFn && bigFn));
+    CHECK_FALSE(functionHasCall(smallFn, "early@int"));
+    CHECK(functionHasCall(bigFn, "early@int"));
+}

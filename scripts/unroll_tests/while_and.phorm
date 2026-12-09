@@ -1,0 +1,9 @@
+// Compound-condition loop `while (a && b)` -- the multi-exit shape rotation
+// splits into a peeled guard + phi.split landing pads. Exits on i==7 (via go)
+// before the i<20 bound. r=0+1+..+6=21.
+import string;
+function main() -> int {
+    int s = 0; int i = 0; bool go = true;
+    while (i < 20 && go) { s += i; ++i; if (i == 7) { go = false; } }
+    print(`r={s}`); return 0;
+}

@@ -1,0 +1,314 @@
+// bench/blas/blas_bench_driver.phorm -- the numerics core against OpenBLAS, hardened. The
+// same pipeline as bench/native.phorm and the regex driver: clock pinned (turbo capped), every measured process affinity-pinned to one core,
+// N interleaved rounds, within-process MIN per cell (blas_bench.phorm reports it), then the
+// TRIMMED MEAN and CoV across rounds.
+//
+// For each cell it prints phorm's time, its bandwidth and the fraction of the roof that
+// working set allows (the roof that matches the routine's traffic: read-only or
+// read-and-write), and OpenBLAS's time beside it.
+//
+// Run (bench/ on the module path for `pipeline`):
+//   PHORM_MODULES_PATH="scripts/modules;bench" PHORM_JIT=1 \
+//     phorm -O2 bench/blas/blas_bench_driver.phorm --rounds 8 [--affinity 4]
+import process;
+import pipeline;
+import string;
+import array;
+import umap;
+import oset;
+import args;
+import baseline;
+import results_db;
+
+string BB_ROOT = "";   // set in main: --root, else derived from argv[0]
+
+function _round(string mask_hex, string only) -> string[] {
+    RunOpts opts = RunOpts();
+    opts.affinity_mask = parse_hex_u64(mask_hex);
+    string[] argv = [phorm_exe_of(BB_ROOT), "-O2",
+                     _win(BB_ROOT + "/bench/blas/blas_bench.phorm")];
+    if (!empty(only)) {
+        push(argv, string("--only"));
+        push(argv, only);
+    }
+    opts.env_keys = ["PHORM_MODULES_PATH", "PHORM_JIT"];
+    opts.env_vals = [_win(BB_ROOT + "/scripts/modules") + ";" + _win(BB_ROOT + "/bench"), "1"];
+    return harvest_benchresults(run_pinned(argv, opts));
+}
+
+// The roof each routine is judged against: the one of its traffic SHAPE (streams read and
+// written, per element), in its precision -- a routine reading floats (an `s` one, and a
+// `ds` one, which accumulates in double) against the float twin, over float arrays of the
+// same count. Its bytes are its roof's: the shapes are defined by what they move. A routine
+// missing here is an error, not a row without a roof. gemv and ger: n is the matrix's
+// element count (x and y are a side's worth).
+function op_shape(const string op) -> string {
+    if (op == "ddot" || op == "sdot" || op == "dsdot") { return "roof.read2"; }
+    if (op == "dnrm2" || op == "snrm2" || op == "dsnrm2" || op == "dasum" || op == "sasum" || op == "dsasum" ||
+        op == "dsum" || op == "ssum" || op == "dssum" || op == "idamax" || op == "isamax" || op == "dmax" ||
+        op == "smax" || op == "dgemv_n" || op == "dgemv_t" || op == "sgemv_n" || op == "sgemv_t") {
+        return "roof.read1";
+    }
+    if (op == "dvmul" || op == "svmul") { return "roof.triad"; }
+    if (op == "dcopy" || op == "scopy") { return "roof.copy"; }
+    if (op == "daxpy" || op == "saxpy") { return "roof.update2"; }
+    if (op == "dscal" || op == "sscal" || op == "dger" || op == "sger") { return "roof.update1"; }
+    if (op == "dgbmv_n" || op == "dgbmv_t") { return "roof.band5"; }   // banded's gbmv, kl = ku = 2
+    panic(`blas_bench_driver: no roof for '{op}'`);
+    return "";
+}
+function reads_floats(const string op) -> bool {
+    return starts_with(op, "s") || starts_with(op, "is") || op == "dsdot" || op == "dsnrm2" || op == "dsasum" ||
+           op == "dssum";
+}
+function op_roof(const string op) -> string { return reads_floats(op) ? op_shape(op) + "f" : op_shape(op); }
+// Bytes per element of a roof: a float twin (`...f`) moves half its shape's.
+function roof_bytes(const string roof) -> double {
+    if (ends_with(roof, "f")) { return roof_bytes(substr(roof, 0, len(roof) - 1)) / 2.0; }
+    if (roof == "roof.read1") { return 8.0; }
+    if (roof == "roof.read2") { return 16.0; }
+    if (roof == "roof.copy") { return 16.0; }
+    if (roof == "roof.triad") { return 24.0; }
+    if (roof == "roof.update2") { return 24.0; }
+    if (roof == "roof.update1") { return 16.0; }
+    if (roof == "roof.band5") { return 64.0; }   // five diagonals and x read, y read and written
+    panic(`blas_bench_driver: no traffic model for '{roof}'`);
+    return 0.0;
+}
+function op_bytes(const string op) -> double { return roof_bytes(op_roof(op)); }
+
+function _tmean(umap<string, double[]>* data, const string tag) -> double {
+    string key = tag + "#all";
+    if (!contains(data, key)) { return 0.0; }
+    return trimmed_mean(*get(data, key));
+}
+function _tcov(umap<string, double[]>* data, const string tag) -> double {
+    string key = tag + "#all";
+    if (!contains(data, key)) { return 0.0; }
+    return cov_pct(*get(data, key));
+}
+
+// us for `bytes` bytes -> GB/s.
+function gbps(double bytes, double us) -> double { return us > 0.0 ? bytes / us / 1000.0 : 0.0; }
+
+// Level 3 is compute-bound: its rows are GFLOP/s, n the matrices' side (2 n^3 a call), and
+// the gate is the OpenBLAS ratio rather than a roof.
+// The batch rows are per matrix, so the same 2 n^3; they are judged against the FMA peak
+// (roof.fma_d, whose n is its flop count; f32's is twice f64's: 8 lanes to 4).
+// The lu section's rows are Level 3 too, each at its own flop count (level3_flops).
+function is_level3(const string op) -> bool {
+    return op == "dgemm" || op == "sgemm" || op == "dgemm_batch" || op == "sgemm_batch" || op == "dgemm_loop" ||
+           op == "dgetrf" || op == "sgetrf" || op == "dgetrf_row" || op == "dgetrs" || op == "dtrsm";
+}
+
+// A Level 3 call's flops at side n: a product 2 n^3; LU 2/3 n^3 (LAPACK's count, to leading
+// order); a solve with n right-hand sides 2 n^3 (two triangles); one triangle with n of them n^3.
+function level3_flops(const string op, double n) -> double {
+    if (op == "dgetrf" || op == "sgetrf" || op == "dgetrf_row") { return 2.0 * n * n * n / 3.0; }
+    if (op == "dtrsm") { return n * n * n; }
+    return 2.0 * n * n * n;
+}
+
+// The f64 FMA peak in GFLOP/s, from the roof.fma_d row; 0 when the run has none.
+function fma_peak_d(umap<string, double[]>* data, oset<string>* tags) -> double {
+    for *tags : tag {
+        if (!starts_with(tag, "roof.fma_d.")) { continue; }
+        const double flops = parse_double_or_zero(substr(tag, 11, len(tag) - 11));
+        const double us = _tmean(data, tag);
+        return us > 0.0 ? flops / us / 1000.0 : 0.0;
+    }
+    return 0.0;
+}
+
+function _render_level3(umap<string, double[]>* data, const string tag, const string op, const string cell, double n, double peak) -> void {
+    const double flops = level3_flops(op, n);
+    double us = _tmean(data, tag);
+    double ob = _tmean(data, "openblas." + cell);
+    const double ours = us > 0.0 ? flops / us / 1000.0 : 0.0;
+    string line;
+    line << "  " << op << " n=" << n << " | phorm " << us << " us " << ours << " GFLOP/s CoV " << _tcov(data, tag) << "%";
+    if (peak > 0.0) {
+        const double p = starts_with(op, "s") ? 2.0 * peak : peak;
+        line << " (" << 100.0 * ours / p << "% of the FMA peak " << p << ")";
+    }
+    if (contains(data, "openblas." + cell + "#all")) {
+        line << " | openblas " << ob << " us " << (ob > 0.0 ? flops / ob / 1000.0 : 0.0) << " GFLOP/s CoV "
+             << _tcov(data, "openblas." + cell) << "%";
+        line << " | phorm/openblas " << (ob > 0.0 ? us / ob : 0.0) << "x";
+    }
+    print(line);
+}
+
+// The streaming batch row: n is the side, a product moves 3 n^2 doubles; judged against
+// roof.triad (two streams read, one written: the same traffic), whose n is its element count.
+function _render_stream(umap<string, double[]>* data, oset<string>* tags, const string tag, double n) -> void {
+    const double us = _tmean(data, tag);
+    const double ours = gbps(3.0 * n * n * 8.0, us);
+    double roof = 0.0;
+    for *tags : t {
+        if (!starts_with(t, "roof.triad.")) { continue; }
+        roof = gbps(24.0 * parse_double_or_zero(substr(t, 11, len(t) - 11)), _tmean(data, t));
+    }
+    string line;
+    line << "  dgemm_stream n=" << n << " | phorm " << us << " us a product, " << ours << " GB/s (" <<
+        (roof > 0.0 ? 100.0 * ours / roof : 0.0) << "% of roof.triad " << roof << " GB/s) CoV " << _tcov(data, tag) << "%";
+    print(line);
+}
+
+// The plain loops (`plain.<op>.<n>`) beside the shipped kernel of the same cell: each one's
+// rate (GB/s and % of its roof, or GFLOP/s and % of the FMA peak) and how many times slower
+// the obvious code is. An op with a loop-order suffix (`dgemm_ikj`) is judged as its op.
+function _render_plain(umap<string, double[]>* data, oset<string>* tags, double peak) -> void {
+    bool header = false;
+    for *tags : tag {
+        if (!starts_with(tag, "plain.")) { continue; }
+        if (!header) {
+            print("-- plain loops through the vectorizer vs the shipped kernels --");
+            header = true;
+        }
+        const string cell = substr(tag, 6, len(tag) - 6);
+        const size_t dot = find(cell, '.');
+        const string op = substr(cell, 0, dot);
+        const string nstr = substr(cell, dot + 1, len(cell) - dot - 1);
+        const double n = parse_double_or_zero(nstr);
+        const string base = ends_with(op, "_ikj") ? substr(op, 0, len(op) - 4) : op;
+        const double us = _tmean(data, tag);
+        const double shipped = _tmean(data, "phorm." + base + "." + nstr);
+        string line;
+        line << "  " << op << " n=" << nstr << " | plain " << us << " us ";
+        if (is_level3(base)) {
+            const double flops = level3_flops(base, n);
+            const double rate = us > 0.0 ? flops / us / 1000.0 : 0.0;
+            const double p = starts_with(base, "s") ? 2.0 * peak : peak;
+            line << rate << " GFLOP/s";
+            if (p > 0.0) { line << " (" << 100.0 * rate / p << "% of the FMA peak)"; }
+        } else {
+            const string roof = op_roof(base);
+            const double roofGbps = gbps(roof_bytes(roof) * n, _tmean(data, roof + "." + nstr));
+            const double rate = gbps(op_bytes(base) * n, us);
+            line << rate << " GB/s (" << (roofGbps > 0.0 ? 100.0 * rate / roofGbps : 0.0) << "% of " << roof << ")";
+        }
+        line << " CoV " << _tcov(data, tag) << "%";
+        if (shipped > 0.0) {
+            line << " | phorm." << base << " " << shipped << " us | plain/phorm " << us / shipped << "x";
+        } else {
+            line << " | no shipped row in this run";
+        }
+        print(line);
+    }
+}
+
+function _render(umap<string, double[]>* data, oset<string>* tags) -> void {
+    print("-- blas vs OpenBLAS (trimmed-mean us over rounds; GB/s; % of the matching roof) --");
+    const double peak = fma_peak_d(data, tags);
+    if (peak > 0.0) { print(`  FMA peak (f64): {peak} GFLOP/s`); }
+    for *tags : tag {
+        if (!starts_with(tag, "phorm.")) { continue; }
+        string cell = substr(tag, 6, len(tag) - 6);   // <op>.<n>
+        size_t dot = find(cell, '.');
+        string op = substr(cell, 0, dot);
+        string nstr = substr(cell, dot + 1, len(cell) - dot - 1);
+        double n = parse_double_or_zero(nstr);
+        if (is_level3(op)) {
+            _render_level3(data, tag, op, cell, n, peak);
+            continue;
+        }
+        if (op == "dgemm_stream") {
+            _render_stream(data, tags, tag, n);
+            continue;
+        }
+        double bytes = op_bytes(op) * n;
+        string roof = op_roof(op);
+        double us = _tmean(data, tag);
+        double ob = _tmean(data, "openblas." + cell);
+        double ru = _tmean(data, roof + "." + nstr);
+        double roofGbps = gbps(roof_bytes(roof) * n, ru);
+        double ours = gbps(bytes, us);
+        string line;
+        line << "  " << op << " n=" << nstr << " | phorm " << us << " us " << ours << " GB/s";
+        line << " (" << (roofGbps > 0.0 ? 100.0 * ours / roofGbps : 0.0) << "% of " << roof << " " << roofGbps << " GB/s)";
+        line << " CoV " << _tcov(data, tag) << "%";
+        if (contains(data, "openblas." + cell + "#all")) {
+            line << " | openblas " << ob << " us " << gbps(bytes, ob) << " GB/s CoV " << _tcov(data, "openblas." + cell) << "%";
+            line << " | phorm/openblas " << (ob > 0.0 ? us / ob : 0.0) << "x";
+        } else {
+            line << " | openblas: no counterpart";
+        }
+        print(line);
+    }
+    _render_plain(data, tags, peak);
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("rounds", char(0), "interleaved measured rounds"), "8"));
+    push(specs, with_default(str_opt("affinity", char(0), "CPU affinity mask, hex"), "4"));
+    push(specs, str_opt("root", char(0), "absolute worktree root (default: derived from argv[0])"));
+    push(specs, str_opt("db", char(0), "SQLite results database to append this run to (default <root>/bench/results.db)"));
+    push(specs, flag("no-db", char(0), "do not record this run"));
+    push(specs, str_opt("only", char(0), "one section of the bench: level1, level2, level3, batch, band or lu (default: all)"));
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/blas/blas_bench_driver: {parsed.error}`);
+        print(format_usage("bench/blas/blas_bench_driver.phorm", specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+    int rounds = get_int_or(r, "rounds", 8);
+    string mask_hex = get_str_or(r, "affinity", "4");
+    string root_flag = get_str_or(r, "root", "");
+    string db_flag = get_str_or(r, "db", "");
+    bool no_db = get_flag(r, "no-db");
+    string only = get_str_or(r, "only", "");
+    if (!empty(root_flag)) {
+        BB_ROOT = root_flag;
+    } else {
+        string derived = _derive_root_abs(argv[0], 3);
+        if (empty(derived)) {
+            print(`[blas_bench] ERROR: argv[0] is relative and no --root was given; pass --root <abs-path>.`);
+            return 1;
+        }
+        BB_ROOT = derived;
+    }
+    print(`[blas_bench] root={BB_ROOT}`);
+    string db_path;
+    if (!no_db) { db_path = empty(db_flag) ? BB_ROOT + "/bench/results.db" : db_flag; }
+
+    string saved = powercfg_pin(parse_hex_u64(mask_hex));
+    print(`[blas_bench] clock pinned (turbo capped), affinity={mask_hex}, rounds={rounds}`);
+    umap<string, double[]> data;
+    oset<string> all_tags;
+    // Fail loud when the warm-up harvests nothing (a bench that does not compile, a missing
+    // OpenBLAS): an empty table would read as "no difference" rather than "measured nothing".
+    if (len(_round(mask_hex, only)) == 0) {
+        powercfg_restore(saved);
+        print(`[blas_bench] ERROR: warm-up harvested NO BENCHRESULT lines; run blas_bench.phorm alone to see why.`);
+        return 1;
+    }
+    for 1..rounds + 1 : k {
+        print(`[blas_bench] round {k}/{rounds}`);
+        record_round(&data, &all_tags, "all", _round(mask_hex, only));
+    }
+    const bool pinned = !turbo_uncapped();
+    powercfg_restore(saved);
+    print(`[blas_bench] clock restored`);
+    _render(&data, &all_tags);
+
+    if (!empty(db_path)) {
+        RunMeta meta = git_meta();
+        meta.tool = "blas";
+        meta.machine = record_machine();
+        meta.rounds = rounds;
+        meta.opt_level = 2;
+        meta.jit = true;
+        meta.clock_pinned = pinned;
+        meta.notes = empty(only) ? `affinity={mask_hex}` : `affinity={mask_hex} only={only}`;
+        string[] no_cols;
+        string[] no_keys;
+        string[] no_vals;
+        umap<string, double[]> rows = rows_by_engine(&data);
+        record_table(db_path, &meta, phorm_exe_of(BB_ROOT), &rows, no_cols, no_keys, no_vals);
+    }
+    return 0;
+}

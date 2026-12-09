@@ -1,0 +1,116 @@
+// exercise_priority_queue -- the ONE Phorm priority_queue exerciser body, specialized per
+// element type. Same contract as exercise_oset.phorm, whose shape it follows.
+//
+// TAKES THE ELEMENTS AS AN ARRAY, as exercise_oset and exercise_uset do and for the same
+// reason: an ordered element type need not support arithmetic, and the managed struct that
+// matters most here does not. The caller supplies 64 elements in INCREASING order.
+//
+// THE ORACLE IS THE POP ORDER, not a count of pushes. A priority queue that kept the right
+// NUMBER of elements and lost the heap property would pass a length-only check, and that is
+// exactly the failure a hand-written comparator causes. So the body drains the queue and
+// COUNTS DESCENDING ADJACENT PAIRS: 64 distinct elements popped from a max-heap give 63.
+// `is_valid` is folded in as well, but it is the weaker statement -- it checks the invariant
+// the implementation believes in, where the pop order checks the one the caller sees.
+//
+// THE PUSHES GO IN SCRAMBLED, by a stride coprime with the count, so every element is visited
+// exactly once and the sift-up path is driven in both directions. Pushing in increasing order
+// would make every push a new maximum and exercise one branch only.
+//
+// THE SEQUENCE IS BUILT TO BE PREDICTABLE IN CLOSED FORM. Every term is a length, a flag, or a
+// count -- never a capacity, which here is `Array<T>`'s growth policy and would be testing the
+// wrong module (the same line exercise_small_array draws). With 64 elements the body returns
+//
+//     327
+//
+// for EVERY element type. Derivation, in order:
+//
+//     len on empty                        0        len of the Floyd-built queue  +64
+//     empty flag                         +1        its is_valid flag              +1
+//     len after 64 scrambled pushes     +64        empty flag after clear         +1
+//     is_valid flag                      +1        len after clear                +0
+//     top == the largest                 +1        len of the min-heap queue     +64
+//     elements popped                   +64        its is_valid flag              +1
+//     descending adjacent pairs         +63        its top == the smallest        +1
+//     len after draining                 +0                                     = 327
+//     empty flag after draining          +1
+//
+// THREE CONSTRUCTORS ARE REACHED, which is most of what this adaptor is: the default one, the
+// Floyd `make_heap` one that adopts an array in O(n) rather than n log n, and the one taking a
+// CUSTOM COMPARATOR. The custom one is the point of the type -- it binds the comparator to the
+// container so that push and pop cannot disagree -- and reversing `<` turns the max-heap into
+// a min-heap, which the last term checks by asking for the smallest element at the top.
+//
+// Kept in lockstep with exercise_priority_queue.hpp: same operations, same order.
+import priority_queue;
+import array;
+
+export const size_t PQ_N = 64;
+// Coprime with 64 so the scrambled push order visits every element exactly once.
+export const size_t PQ_STRIDE = 23;
+
+export function<T> exercise_priority_queue(T[] elems) -> size_t {
+    size_t acc = 0;
+
+    // THE EXPLICIT CONSTRUCTOR CALL IS REQUIRED, not stylistic. A bare `priority_queue<T> pq;`
+    // zero-initializes and does NOT run the default constructor -- Phorm's universal
+    // initialization model -- so `pq.less` would be a NULL closure and the second push (the
+    // first to reach _heap_sift_up_c, since push_heap returns early below n = 2) would call
+    // through address 0. It compiles cleanly and crashes. The C++ twin's identical spelling
+    // DOES run the default constructor, so the bare form is the rare case where the two
+    // languages read the same and mean different things; both files use the explicit call so
+    // they stay literally parallel.
+    priority_queue<T> pq = priority_queue<T>();
+    acc += len(&pq);                                 // 0
+    if (empty(&pq)) { acc += 1; }                    // +1
+
+    for 0..PQ_N : i { push(&pq, elems[(i * PQ_STRIDE) % PQ_N]); }
+    acc += len(&pq);                                 // +64
+    if (is_valid(&pq)) { acc += 1; }                 // +1
+
+    // A max-heap's top is the LARGEST, which is the last of the increasing input.
+    T* tp = top(&pq);
+    if (*tp == elems[PQ_N - 1]) { acc += 1; }        // +1
+
+    // Drain it. The pop ORDER is the real oracle -- see the header comment.
+    size_t popped = 0;
+    size_t in_order = 0;
+    bool have_prev = false;
+    T prev;
+    while (!empty(&pq)) {
+        T v = *top(&pq);
+        // Descending: every element out is no greater than the one before it.
+        if (have_prev && !(prev < v)) { in_order += 1; }
+        prev = v;
+        have_prev = true;
+        popped += 1;
+        pop(&pq);
+    }
+    acc += popped;                                   // +64
+    acc += in_order;                                 // +63
+    acc += len(&pq);                                 // +0
+    if (empty(&pq)) { acc += 1; }                    // +1
+
+    // FLOYD'S CONSTRUCTION: adopt a whole array and heapify in one O(n) pass, rather than 64
+    // pushes at O(n log n).
+    T[] batch;
+    for 0..PQ_N : i { push(batch, elems[i]); }
+    priority_queue<T> pq2 = priority_queue(batch);
+    acc += len(&pq2);                                // +64
+    if (is_valid(&pq2)) { acc += 1; }                // +1
+
+    clear(&pq2);
+    if (empty(&pq2)) { acc += 1; }                   // +1
+    acc += len(&pq2);                                // +0
+
+    // A CUSTOM COMPARATOR, reversed, which makes this a MIN-heap. The reason the adaptor
+    // exists: the comparator is bound to the container, so push and pop cannot disagree.
+    priority_queue<T> pq3 = priority_queue(closure(T a, T b) -> bool { return b < a; });
+    for 0..PQ_N : i { push(&pq3, elems[(i * PQ_STRIDE) % PQ_N]); }
+    acc += len(&pq3);                                // +64
+    if (is_valid(&pq3)) { acc += 1; }                // +1
+    // Under the reversed comparator the top is the SMALLEST.
+    T* tp3 = top(&pq3);
+    if (*tp3 == elems[0]) { acc += 1; }              // +1
+
+    return acc;                                      // 327
+}

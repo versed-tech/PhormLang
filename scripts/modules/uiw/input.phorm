@@ -1,0 +1,231 @@
+// LineInput -- a single editable line with a cursor.
+//
+// A leaf: no children.
+import ui;
+import ui_core;
+import array;
+import string;
+import text_edit;
+
+export struct State {
+    string text;
+    int cursor;      // byte index within text, always at the start of a character
+    int anchor;      // the other end of the selection; == cursor when nothing is selected
+
+    // A role for the TYPED TEXT as a whole -- an input that does not parse can
+    // go TOKEN_ERROR and say so without a second widget.
+    //
+    // Deliberately one style name rather than a Span[], unlike every other widget
+    // here. This text is an EDITING BUFFER: insert, delete and cursor motion
+    // would each have to maintain span boundaries across it, which is real cost
+    // for a field whose roles do not vary WITHIN the line anyway. Whole-field is
+    // the granularity that actually occurs.
+    //
+    // A NAME, and the APP's choice at runtime -- the demo tints the row by
+    // whether a search matched -- which is exactly why it could not be a style
+    // this widget names for itself.
+    string styleName;
+
+    // What this widget calls itself, for a tab bar to draw.
+    string name;
+
+    // MULTI-LINE: Shift+Enter inserts a newline, the field grows to
+    // MAX_LINES and scrolls past that. Off, the field is one line and a paste's newlines
+    // become spaces.
+    bool multiline;
+    int topLine;       // first line shown
+};
+
+export const int MAX_LINES = 8;
+
+export function State() -> State {
+    State result;
+    result.cursor = 0;
+    result.styleName = "default";
+    return result;
+}
+
+export function set_multiline(State* d, bool on) -> void { d.multiline = on; }
+
+export function set_text(State* d, string text) -> void {
+    d.text = text;
+    // The cursor is a byte index into `text`; leaving it past the new end would
+    // put the block cursor beyond the buffer on the next paint.
+    if (d.cursor > int(d.text.len())) { d.cursor = int(d.text.len()); }
+    d.anchor = d.cursor;
+}
+
+// Byte offsets where each line starts.
+function line_starts(string text) -> int[] {
+    int[] out;
+    out.push(0);
+    for 0..text.len() : i { if (text[i] == '\n') { out.push(int(i) + 1); } }
+    return out;
+}
+
+// The line the cursor is on.
+function cursor_line(State* d, int[] starts) -> int {
+    int line = 0;
+    for 0..len(starts) : i { if (starts[i] <= d.cursor) { line = int(i); } }
+    return line;
+}
+
+function line_end(State* d, int[] starts, int line) -> int {
+    return line + 1 < int(len(starts)) ? starts[line + 1] - 1 : int(d.text.len());
+}
+
+// Clipboard text at the cursor, replacing the selection. CRs go (a Windows clipboard ends lines
+// with CRLF); a single-line field takes newlines as spaces.
+export function paste(State* d, string text) -> WidgetCmd {
+    string clean;
+    for 0..text.len() : i {
+        char c = text[i];
+        if (c == '\r') { continue; }
+        clean << (c == '\n' && !d.multiline ? ' ' : c);
+    }
+    te_insert(&d.text, &d.cursor, &d.anchor, clean);
+    return cmd_consumed();
+}
+
+// The selected text for the clipboard, removed when cutting; '' when nothing is selected.
+export function copy(State* d, bool cut) -> string {
+    if (!te_has_selection(d.cursor, d.anchor)) { return ""; }
+    string out = te_selection(&d.text, d.cursor, d.anchor);
+    if (cut) { te_delete_selection(&d.text, &d.cursor, &d.anchor); }
+    return out;
+}
+
+export function set_style(State* d, string styleName) -> void { d.styleName = styleName; }
+
+export function label(State* d) -> string { return d.name; }
+export function set_name(State* d, string n) -> void { d.name = n; }
+
+// Always, for both: there is always somewhere to type, so an input both holds
+// focus and has something to do.
+export function focusable(State* d) -> bool { return true; }
+export function interactive(UiCore* c, State* d, Rect r) -> bool { return true; }
+
+// The widget names its own keymap context, instead of a central function
+// switching on kind to decide what to call it.
+export function contexts(State* d) -> string[] {
+    string[] out;
+    out.push(string("input"));
+    return out;
+}
+
+// Editing is the widget's own business, not a case in a switch over every widget
+// kind, and a key it does not use bubbles to whatever does.
+//
+// Enter is deliberately NOT consumed: submitting means doing something this
+// widget knows nothing about, so it stays the caller's decision. The keys are `text_edit`'s,
+// shared with `form`'s field editor.
+export function key(State* d, KeyEvent k) -> WidgetCmd {
+    return te_key(&d.text, &d.cursor, &d.anchor, d.multiline, k);
+}
+
+export function clear_text(State* d) -> void {
+    d.text = "";
+    d.cursor = 0;
+    d.anchor = 0;
+    d.topLine = 0;
+}
+
+// AS TALL AS ITS LINES, up to MAX_LINES; one line when single-line. Measured, for the same
+// reason `status` is: an entry frozen at a startup pixel basis loses its only line the
+// moment the font grows, and a text widget with no room draws nothing. No width of its
+// own: it spans what it is given.
+export function measure(UiCore* c, State* d, Rect r) -> Extent {
+    int lines = d.multiline ? int(len(line_starts(d.text))) : 1;
+    if (lines > MAX_LINES) { lines = MAX_LINES; }
+    return Extent(0, text_metrics(c, d.styleName).lineH * i32(lines));
+}
+
+export function paint(UiCore* c, State* d, Rect r, bool focused) -> void {
+    if (r.w <= 0 || r.h <= 0) { return; }
+    // STYLED, NOT BRANCHED. Focus is a CONTEXT the tree pushes, and the pack's
+    // `default@input,focused` makes everything drawn here bold -- prompt and text,
+    // each in its own colour -- so a pack restyles focus without touching this file.
+    // The bool parameter stays for the cursor below, which is a structural decision
+    // rather than a style: whether a cursor EXISTS is not a property a pack should own.
+    TextMetrics tm = text_metrics(c, d.styleName);
+
+    // The prompt is chrome, so it recedes: what the user typed should be the thing
+    // their eye lands on, not the marker in front of it.
+    Span[] prompt;
+    prompt.push(Span(string("> "), string("muted")));
+    // CLIPPED TO THE RECT IT WAS GIVEN, so a box too short for a line draws nothing
+    // rather than spilling below itself -- padding can starve a one-line pane.
+    put_text_in(c, r, r.y, prompt, TEXT_NO_WRAP, 0.0, COLOR_DEFAULT);
+    i32 promptW = i32(text_width(c, prompt) + 0.5);
+
+    // `d.styleName` is the APP's choice at runtime -- the demo tints the row by
+    // whether a search matched -- naming a style a pack can define. The text stops a
+    // character short of the edge, which is where the cursor goes at the end.
+    //
+    // ONE ROW PER LINE, the prompt on the first and the rest aligned under its text. Past
+    // MAX_LINES the rows scroll to keep the cursor's line in view.
+    int[] starts = line_starts(d.text);
+    int lines = int(len(starts));
+    int curLine = cursor_line(d, starts);
+    int rows = lines < MAX_LINES ? lines : MAX_LINES;
+    if (curLine < d.topLine) { d.topLine = curLine; }
+    if (curLine >= d.topLine + rows) { d.topLine = curLine - rows + 1; }
+    if (d.topLine > lines - rows) { d.topLine = lines - rows; }
+    if (d.topLine < 0) { d.topLine = 0; }
+    i32 lineH = tm.lineH;
+    // Each row CLIPPED TO THE RECT it was given, so a box too short for a line draws nothing.
+    i32 bottom = r.y + r.h;
+    int selLo = d.cursor < d.anchor ? d.cursor : d.anchor;
+    int selHi = d.cursor < d.anchor ? d.anchor : d.cursor;
+    u32 selBg = style_of(c, "selection").bg;
+    for 0..rows : k {
+        int li = d.topLine + k;
+        i32 y = r.y + i32(k) * lineH;
+        if (y >= bottom) { break; }
+        Rect field = Rect(r.x + promptW, y, r.w - promptW - tm.charW, bottom - y < lineH ? bottom - y : lineH);
+        int end = line_end(d, starts, li);
+        // THE SELECTION, under the text: its part of this line, and a space's width more where
+        // it runs on past the line's end (a selected newline).
+        if (selLo < selHi && selLo <= end && selHi > starts[li]) {
+            int a = selLo > starts[li] ? selLo : starts[li];
+            int b = selHi < end ? selHi : end;
+            Span[] before;
+            before.push(Span(substr(d.text, starts[li], size_t(a - starts[li])), d.styleName));
+            Span[] upto;
+            upto.push(Span(substr(d.text, starts[li], size_t(b - starts[li])), d.styleName));
+            i32 xa = field.x + i32(text_width(c, before) + 0.5);
+            i32 xb = field.x + i32(text_width(c, upto) + 0.5) + (selHi > end ? tm.charW : i32(0));
+            if (xb > xa) { decor_fill(&c.decor, Rect(xa, y, xb - xa, field.h), selBg, 0, 0); }
+        }
+        Span[] typed;
+        typed.push(Span(substr(d.text, starts[li], size_t(end - starts[li])), d.styleName));
+        put_text_in(c, field, y, typed, TEXT_NO_WRAP, 0.0, COLOR_DEFAULT);
+    }
+
+    // A BLOCK CURSOR: the character under the caret drawn again over itself under
+    // `input-cursor`, which the pack reverses -- so it keeps that character's own
+    // colours and weight and only swaps them, rather than dropping to a palette of
+    // its own. At the end of a line it is a space. Its position is MEASURED: the
+    // width of what precedes it on its line, which is a column only when the face is mono.
+    if (focused) {
+        int ls = starts[curLine];
+        i32 y = r.y + i32(curLine - d.topLine) * lineH;
+        Span[] head;
+        head.push(Span(substr(d.text, ls, size_t(d.cursor - ls)), d.styleName));
+        i32 cx = r.x + promptW + i32(text_width(c, head) + 0.5);
+        string under = " ";
+        if (size_t(d.cursor) < d.text.len() && d.text[size_t(d.cursor)] != '\n') {
+            under = substr(d.text, d.cursor, decode_at(d.text, d.cursor).len);
+        }
+        Span[] caret;
+        caret.push(Span(under, d.styleName));
+        string[] ctx;
+        ctx.push(string("input-cursor"));
+        ctx_push(c, ctx);
+        put_text_in(c, Rect(cx, y, r.x + r.w - cx, bottom - y < lineH ? bottom - y : lineH), y,
+                    caret, TEXT_NO_WRAP, 0.0, COLOR_DEFAULT);
+        ctx_pop(c, 1);
+    }
+}
+
+// A leaf: neither `children` nor `arrange`, both defaulted by the generator.

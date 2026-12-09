@@ -1,0 +1,26 @@
+# Character classes, class escapes, anchored alternation, boundaries, i-flag.
+# PCRE2 oracle; cross-checked with tools/regex_oracle (rust-regex).
+E	[abc]+	cabbage	?
+E	[^abc]+	cabxyz	?
+E	[a-z0-9]+	abc123!	?
+E	[\s]+	a  b	?
+E	[\S]+	 abc 	?
+E	[\w.]+	a.b c	?
+E	[.]	a.b	?
+E	[-abc]+	-a-	?
+E	[abc-]+	a-c	?
+E	[^\d]+	12ab34	?
+E	^(cat|dog)	cats	?
+E	(cat|dog)$	hotdog	?
+E	^(a|ab)	abc	?
+E	(ab|b)$	cab	?
+E	\Bfoo	afoo foo	?
+E	foo\B	foobar foo	?
+E	(a|b){2,3}	abab	?
+E	(ab|cd){2}	abcdef	?
+E	(\d{1,3})\.(\d{1,3})	10.0.0.1	?
+E	\w+\.\w+	file.txt	?
+Ei	abc	xABCy	?
+Ei	[a-z]+	HeLLo	?
+Ei	hello	say HELLO now	?
+Ei	(foo|bar)	FOObar	?

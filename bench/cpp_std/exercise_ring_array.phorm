@@ -1,0 +1,109 @@
+// exercise_ring_array -- the ONE Phorm ring_array exerciser body, specialized per element
+// type. Same contract as exercise.phorm and exercise_deque.phorm.
+//
+// THE SEQUENCE IS BUILT TO BE PREDICTABLE IN CLOSED FORM, and it returns
+//
+//     179
+//
+// for every element type. Derivation, in order of the statements below:
+//
+//     empty flag                              +1
+//     capacity after reserve(16)             +16
+//     len after 8 push_back                   +8
+//     len after 4 push_front                 +12
+//     const reads, returning len             +12
+//     len after pop_front                    +11
+//     len after pop_back                     +10
+//     len of the make_contiguous span        +10
+//     capacity after make_contiguous         +16
+//     len after 7 more push_back             +17
+//     capacity after crossing 16             +32
+//     empty flag after clear                  +1
+//     len after clear                         +0
+//     capacity after clear                   +32
+//     len after one refilling push_back       +1
+//                                           = 179
+//
+// CAPACITY IS ACCUMULATED HERE, WHERE small_array's EXERCISER REFUSED TO. That is not an
+// inconsistency: the rule is "never a value that depends on a growth policy belonging to
+// another module". small_array's post-spill capacity is `Array<T>`'s policy and would test the
+// wrong module. ring_array's capacity is its OWN policy (0 -> 8 -> doubling) and, crucially, is
+// INDEPENDENT OF sizeof(T) -- `capacity` reads `len(buf)`, which `_ring_array_relinearize`
+// sets to exactly the requested power of two. An oracle that varied by element type would be
+// measuring the slab arithmetic; this one cannot, so the capacity terms are as safe as a
+// length. They are also the only way to check the growth policy at all.
+//
+// THE RING IS DELIBERATELY WRAPPED BEFORE EVERY INTERESTING OPERATION. 8 push_back then 4
+// push_front leaves head at 12 with capacity 16, so the live elements occupy slots 12..15 and
+// 0..7 -- two runs, not one. Everything after that point (the accessors, the pops,
+// make_contiguous, and the growth) is therefore exercising the two-run path rather than the
+// linear one a naive fill would leave. push_front is also what drives head UNDERFLOW, the case
+// the module writes as `(head + cap - 1) & (cap - 1)` because head is unsigned.
+//
+// Kept in lockstep with exercise_ring_array.hpp: same operations, same order.
+import ring_array;
+import span;
+
+// The const readers, reached through a const receiver.
+export function<T> ring_array_const_reads(const ring_array<T>* r) -> size_t {
+    const T* f = front(r);
+    const T* b = back(r);
+    const T* a0 = at(r, 0);
+    // `&r[0]`, not `r[0]`: the operator returns `T*`, but indexing AUTO-DEREFS it, so `r[0]`
+    // is the element and `&r[0]` is the pointer the operator actually returned.
+    const T* s0 = &r[0];
+    return len(r);
+}
+
+export function<T> exercise_ring_array(T a_val, T b_val) -> size_t {
+    size_t acc = 0;
+
+    ring_array<T> r;
+    if (empty(&r)) { acc += 1; }              // +1
+
+    // 0 -> 8 -> 16 by the module's own doubling, so this is exactly 16.
+    reserve(&r, 16);
+    acc += capacity(&r);                      // +16
+
+    for 0..8 : i { push_back(&r, a_val); }
+    acc += len(&r);                           // +8
+
+    // Head UNDERFLOWS on each of these: 0 -> 15 -> 14 -> 13 -> 12. The ring is now wrapped.
+    for 0..4 : i { push_front(&r, b_val); }
+    acc += len(&r);                           // +12
+
+    // Reached for the calls, not for the value: nothing address-derived is accumulated.
+    T* f = front(&r);
+    T* b = back(&r);
+    T* a0 = at(&r, 0);
+    T* s0 = &r[0];
+
+    acc += ring_array_const_reads(&r);        // +12
+
+    pop_front(&r);
+    acc += len(&r);                           // +11
+    pop_back(&r);
+    acc += len(&r);                           // +10
+
+    // Still wrapped (head is 13), so this takes the REBUILD path rather than the early out.
+    // The span is read immediately: the push_back loop below grows the ring and invalidates
+    // it, exactly as it would invalidate a `T*` into an Array.
+    span<T> sp = make_contiguous(&r);
+    acc += len(sp);                           // +10
+    acc += capacity(&r);                      // +16, relinearize keeps the capacity
+
+    // Crosses 16 on the last of these, doubling to 32.
+    for 0..7 : i { push_back(&r, a_val); }
+    acc += len(&r);                           // +17
+    acc += capacity(&r);                      // +32
+
+    clear(&r);
+    if (empty(&r)) { acc += 1; }              // +1
+    acc += len(&r);                           // +0
+    acc += capacity(&r);                      // +32, clear keeps the block
+
+    push_back(&r, a_val);
+    acc += len(&r);                           // +1
+
+    return acc;                               // 179
+}

@@ -1,0 +1,121 @@
+// Spec-store coverage fixture: the TEMPLATE HOME. Every specialization of these
+// generics is homed here, whichever module builds it.
+import std;
+
+// Generic with an owning field: its specializations need drop/copy/move glue.
+export struct<T> Box {
+    T value;
+    string label;
+};
+
+export function<T> box_make(T v, char* lbl) -> Box<T> {
+    Box<T> b;
+    b.value = v;
+    b.label = lbl;
+    return b;
+}
+
+export function<T> box_get(Box<T>* b) -> T {
+    return b.value;
+}
+
+export function<T> box_sum(Box<T>[]* bs) -> T {
+    T s;
+    for (int i = 0; i < len(bs); ++i) s += bs[i].value;
+    return s;
+}
+
+// Non-generic with an owning field and no declared ctors: its copy and move ctors
+// are SYNTHESIZED here and exported, so a consumer that copies one is served the
+// home's synthesized member.
+export struct Tag {
+    string name;
+    int id;
+};
+
+// Owning fields, no declared constructor, returned as an array inside a Result. The
+// backtick literal in rules_result runs the string module's #literal handler at
+// compile time, and that comptime evaluation first builds the glue of every enum this
+// module has instantiated -- before the deferred-glue window opens. So
+// __copy_Result<string,Array<Rule>> is built eagerly, needs Array<Rule>'s copy ctor,
+// which needs Rule's: built on demand there, the lifecycle-body site. syntax's
+// Result<string, Grammar> reaches it the same way.
+export struct Rule {
+    string open;
+    string close;
+    int weight;
+};
+
+export using RuleList = Result<string, Rule[]>;
+
+export function rules_result() -> RuleList {
+    int want = 2;
+    if (want != 2) return RuleList::error(`wanted {want} rules`);
+    Rule[] rules;
+    for (int i = 0; i < 2; ++i) {
+        Rule r;
+        r.open = "(";
+        r.close = ")";
+        r.weight = i + 2;
+        push(rules, r);
+    }
+    // MOVED, not copied: a copy here would need Array<Rule>'s copy ctor inside the
+    // window and register Rule's early, and the enum glue would find it built.
+    return RuleList::ok(move(rules));
+}
+
+export function rule_weight_total() -> int {
+    RuleList r = rules_result();
+    if (r.tag == RuleList::error) return -1;
+    return r.ok[0].weight + r.ok[1].weight;
+}
+
+// PRIVATE, with owning fields, and copied by a function a dependent runs at compile time
+// (ss_comptime's CT_SHAPE). Its synthesized copy ctor is not part of the interface, but
+// the published body of shape_of calls it, so it is published with the interface's
+// members (their backend jobs finish before the interface is published) rather than left
+// to the backend tail -- which a dependent's comptime run can come before.
+struct Shape {
+    string code;
+    string value;
+    bool fallible;
+};
+
+function shape_of(string_view type) -> Result<string, Shape> {
+    Shape s;
+    if (type == "double") {
+        s.code = "B";
+    } else if (type == "string") {
+        s.code = "D%";
+        s.value << type << "!";
+        s.fallible = true;
+    } else {
+        return Result<string, Shape>::error("has no form");
+    }
+    return Result<string, Shape>::ok(s);
+}
+
+export function shape_code(string_view type) -> string {
+    switch (shape_of(type)) {
+        case Result<string, Shape>::ok(s): return s.code;
+        case Result<string, Shape>::error(why): return why;
+    }
+}
+
+// A coroutine whose frame holds an owning local across a yield. Its frame destructor
+// needs the body's suspend points, which exist only after the pipeline, so only the
+// backend tail builds it (the backend-tail site).
+coroutine box_words() -> int {
+    string tag = "w";
+    yield int(len(tag));
+    yield 2;
+}
+
+export function box_word_total() -> int {
+    int sum = 0;
+    for box_words() : x { sum += x; }
+    return sum;
+}
+
+// A global with an initializer gives this module an init function to publish.
+export int[] BOX_SEEDS = [3, 5, 7];

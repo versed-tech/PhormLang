@@ -1,0 +1,66 @@
+// stable_array_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for
+// stable_array<T, PREALLOC>, matched operation-for-operation against stable_array_tu.cpp.
+//
+// The exerciser body lives in `exercise_stable_array.phorm`; this file contributes only the
+// ELEMENT TYPES and the calls that specialize over them.
+//
+// SAME THREE ELEMENT TYPES AS array_tu.phorm, deque_tu.phorm and small_array_tu.phorm,
+// deliberately: holding the type axis fixed is what lets the containers' rungs be compared to
+// each other rather than only to their own baseline. That is also why `operator ==` is defined
+// for both structs here even though nothing in this exerciser calls it -- the element type
+// DEFINITIONS are what is being held fixed, so they stay identical across the TUs, and an
+// unused operator costs both columns the same parse.
+//
+// PREALLOC = 4 for every type, matching small_array's N so the two inline-storage containers
+// cross their boundary at the same element count. PREALLOC is part of the TYPE, so a second
+// value would be a second specialization of every function -- a real axis, but a different one
+// from the element-type ladder, and mixing them would make neither readable.
+//
+// PREALLOC IS >= 1 ON BOTH SIDES. `stable_array<T, 0>` is legal in Phorm and is not
+// expressible in C++, where `T inline_seg[0]` is ill-formed; the shelf math is independent of
+// PREALLOC, so nothing measured changes. See stable_array.hpp for the full list of the three
+// forced divergences.
+//
+// IMPORTS ONLY `stable_array` (which pulls memory + bits), NOT `std` -- the fairness
+// requirement a C++ TU imposes by only paying for the headers it includes. That is also why
+// `Owning` holds an `int[]` rather than a `string`, and why `main` returns its accumulator
+// instead of printing it.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with stable_array_tu.cpp: same element types, same order, same PREALLOC.
+import stable_array;
+import array;
+import exercise_stable_array;
+
+struct Point {
+    int x;
+    int y;
+}
+
+operator == (Point a, Point b) -> bool { return a.x == b.x && a.y == b.y; }
+
+struct Owning {
+    int[] tags;
+}
+
+operator == (Owning a, Owning b) -> bool { return len(a.tags) == len(b.tags); }
+
+function main() -> int {
+    size_t acc = 0;
+    acc += exercise_stable_array<int, 4>(7, 11);
+    Point p1; p1.x = 1; p1.y = 2;
+    Point p2; p2.x = 3; p2.y = 4;
+    acc += exercise_stable_array<Point, 4>(p1, p2);
+    Owning o1;
+    push(o1.tags, 1);
+    Owning o2;
+    push(o2.tags, 1);
+    push(o2.tags, 2);
+    acc += exercise_stable_array<Owning, 4>(o1, o2);
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form" and anything
+    // else means "did not". `exercise_stable_array<T, P>` returns `8P + 5`, so three types at
+    // P = 4 give 3 * (8 * 4 + 5) = 111. See array_tu.cpp for why a difference and not a
+    // reduction.
+    return int(acc) - 111;
+}

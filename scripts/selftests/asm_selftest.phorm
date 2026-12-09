@@ -1,0 +1,336 @@
+// Self-test: `#asm` across EXECUTION CONTEXTS -- the axis, not the opcodes.
+//
+// conphorm's test_inline_asm.cpp covers the feature surface by breadth (every
+// constraint kind, both modes, GPR/XMM/YMM, locals, labels, indexed outputs),
+// but each case executes its block EXACTLY ONCE, from a plain function body.
+// The miscompiles this file guards produce silently wrong values on the SECOND
+// execution, or from what a NESTED function does to the enclosing one -- so it
+// varies the context and keeps the instruction trivial.
+//
+// The instructions here are deliberately boring (MOV / ADD / LOCK XADD). If a
+// check fails it is the surrounding machinery -- marshalling, cloning,
+// address-taken analysis, capture -- not the encoding. Encoding lives in
+// test_encode_dispatch.cpp and atomic_asm_selftest.phorm.
+//
+// The sweep runs this under interp AND JIT x -O0/-O2: some of these shapes
+// fail only at -O2 (loop unrolling).
+import string;
+import testkit;
+
+// A generic `#asm` body, instantiated at two widths. There was no `#asm` inside
+// a generic anywhere in the suite, yet that is exactly what the `atomic` module
+// is built from -- every one of its operations is a `#switch (T)` over widths.
+function<T> asm_double(T x) -> T {
+    T r = x;
+    #switch (T) {
+        case i64:
+            #asm out(rax, r), in(rax, r) { ADD rax, rax; }
+        case i32:
+            #asm out(eax, r), in(eax, r) { ADD eax, eax; }
+        default:
+            #assert(false, "asm_double: 4- and 8-byte types only");
+    }
+    return r;
+}
+
+i64 g_actor_total = 0;
+
+actor asm_actor_bumper(int n) {
+    int i = 0;
+    while (i < n) {
+        i64 one = 1;
+        #asm out(rax, one), in(rax, one), in(rcx, &g_actor_total) {
+            LOCK XADD [rcx], rax;
+        }
+        ++i;
+    }
+}
+
+// --- the loop axis ----------------------------------------------------------
+
+function t_loops() -> int {
+    int f = 0;
+
+    // A plain in/out pin, executed repeatedly. `while` rather than `for 0..N`
+    // on purpose: an unrolled range loop can dilute a per-iteration fault into
+    // something that still looks plausible.
+    { i64 total = 0;
+      i64 step = 5;
+      int i = 0;
+      while (i < 4) {
+          i64 got = step;
+          #asm out(rax, got), in(rax, got) { ADD rax, rax; }
+          total += got;
+          ++i;
+      }
+      f += eq_i("in/out pin in a loop", int(total), 40); }
+
+    // The output consumed INSIDE the loop, with a constant trip count so the
+    // loop fully unrolls. Reading the output only after the loop passes even
+    // when the per-iteration marshalling is broken, because the last copy
+    // happens to leave the right value behind.
+    { i64 sum = 0;
+      i64 v = 7;
+      int i = 0;
+      while (i < 3) {
+          i64 got = 0;
+          #asm out(rax, got), in(rcx, v) { MOV rax, rcx; }
+          sum += got;
+          ++i;
+      }
+      f += eq_i("output consumed inside an unrolled loop", int(sum), 21); }
+
+    // A runtime trip count takes the non-unrolled path, which is separate code.
+    { i64 sum = 0;
+      i64 v = 7;
+      int n = 3;
+      int i = 0;
+      while (i < n) {
+          i64 got = 0;
+          #asm out(rax, got), in(rcx, v) { MOV rax, rcx; }
+          sum += got;
+          ++i;
+      }
+      f += eq_i("output consumed inside a runtime-count loop", int(sum), 21); }
+
+    // An indexed-lvalue output, written once per iteration to a different slot.
+    { int<4> arr;
+      int i = 0;
+      while (i < 4) {
+          int x = i + 10;
+          #asm out(eax, arr[i]), in(eax, x) { ADD eax, 1; }
+          ++i;
+      }
+      f += eq_i("indexed out() in a loop",
+                arr[0] + arr[1] + arr[2] + arr[3], 11 + 12 + 13 + 14); }
+
+    // A frame-slot `local`, re-entered each iteration.
+    { i64 total = 0;
+      int i = 0;
+      while (i < 3) {
+          i64 v = 7;
+          i64 got = 0;
+          #asm out(rax, got), in(rcx, v) {
+              local i64 slot;
+              MOV [slot], rcx;
+              MOV rax, [slot];
+          }
+          total += got;
+          ++i;
+      }
+      f += eq_i("local frame slot in a loop", int(total), 21); }
+
+    // An XMM pin, which marshals through a different register file.
+    { double acc = 0.0;
+      int i = 0;
+      while (i < 3) {
+          double one = 1.5;
+          double got = 0.0;
+          #asm out(xmm0, got), in(xmm0, one) { ADDSD xmm0, xmm0; }
+          acc += got;
+          ++i;
+      }
+      f += eq_i("xmm pin in a loop", int(acc), 9); }
+
+    // A nested loop: the inner body is cloned within an outer that also repeats.
+    { i64 c = 0;
+      int a = 0;
+      while (a < 3) {
+          int b = 0;
+          while (b < 4) {
+              i64 one = 1;
+              #asm out(rax, one), in(rax, one), in(rcx, &c) { LOCK XADD [rcx], rax; }
+              ++b;
+          }
+          ++a;
+      }
+      f += eq_i("nested loops", int(c), 12); }
+
+    return f;
+}
+
+// --- taking an address inside a constraint ----------------------------------
+
+function t_address_of() -> int {
+    int f = 0;
+
+    // `&c` appearing ONLY inside a constraint. If the address-taken scan does
+    // not walk constraint expressions, `c` stays register-homed and is spilled
+    // to its slot at the &-site -- inside the loop -- so each iteration
+    // re-stores the stale entry value. Symptom: 1 for any trip count.
+    { i64 c = 0;
+      int i = 0;
+      while (i < 50) {
+          i64 one = 1;
+          #asm out(rax, one), in(rax, one), in(rcx, &c) { LOCK XADD [rcx], rax; }
+          ++i;
+      }
+      f += eq_i("&local used only in a constraint, in a loop", int(c), 50); }
+
+    // Reached through a pointer variable instead, which marshals differently.
+    { i64 c = 0;
+      i64* p = &c;
+      int i = 0;
+      while (i < 50) {
+          i64 one = 1;
+          #asm out(rax, one), in(rax, one), in(rcx, p) { LOCK XADD [rcx], rax; }
+          ++i;
+      }
+      f += eq_i("pointer variable in a constraint, in a loop", int(c), 50); }
+
+    // Guarded by a branch, so the &-site does NOT dominate the loop back edge.
+    { i64 c = 0;
+      int i = 0;
+      while (i < 6) {
+          if (i % 2 == 0) {
+              i64 one = 1;
+              #asm out(rax, one), in(rax, one), in(rcx, &c) { LOCK XADD [rcx], rax; }
+          }
+          ++i;
+      }
+      f += eq_i("asm under an if, inside a loop", int(c), 3); }
+
+    return f;
+}
+
+// --- nested functions -------------------------------------------------------
+
+function t_nested_contexts() -> int {
+    int f = 0;
+
+    // A captured variable whose ONLY use is an asm constraint. If the capture
+    // analyzer does not walk constraints it is never captured, and this fails to
+    // COMPILE ("unresolved variable ... not a local, parameter, capture, or
+    // global") for a variable plainly in scope. Any other mention of it in the
+    // body hides this, so it must be the sole use.
+    { i64 s = 0;
+      i64* p = &s;
+      closure() -> void bump = closure() -> void {
+          i64 one = 1;
+          #asm out(rax, one), in(rax, one), in(rcx, p) { LOCK XADD [rcx], rax; }
+      };
+      int i = 0;
+      while (i < 5) { bump(); ++i; }
+      f += eq_i("closure capturing a var used only in a constraint", int(s), 5); }
+
+    // A coroutine body runs on a fiber stack, so a frame-relative `local` slot
+    // resolves against a different stack than the enclosing function's.
+    { auto co = coroutine() -> int {
+          int k = 0;
+          while (k < 4) {
+              i64 v = 3;
+              i64 got = 0;
+              #asm out(rax, got), in(rcx, v) {
+                  local i64 slot;
+                  MOV [slot], rcx;
+                  MOV rax, [slot];
+              }
+              yield int(got);
+              ++k;
+          }
+      };
+      int sum = 0;
+      int got;
+      while (try_get(resume(co).Value, &got)) { sum += got; }
+      f += eq_i("asm with a local slot inside a coroutine", sum, 12); }
+
+    // An actor body, which the scheduler may preempt between iterations.
+    { actor<asm_actor_bumper>* a = spawn(asm_actor_bumper, 50);
+      wait_for_actor(a, 30000);
+      f += eq_i("asm in an actor loop", int(g_actor_total), 50); }
+
+    return f;
+}
+
+// --- generics ---------------------------------------------------------------
+
+function t_generic() -> int {
+    int f = 0;
+
+    // Two instantiations of one generic asm body, both driven in a loop. A
+    // width-dispatched `#asm` that shared state across specializations, or
+    // picked the wrong arm, shows up here and nowhere else.
+    { i64 a = 1;
+      i32 b = 1;
+      int i = 0;
+      while (i < 4) { a = asm_double(a); b = asm_double(b); ++i; }
+      f += eq_i("generic asm, i64 instantiation", int(a), 16);
+      f += eq_i("generic asm, i32 instantiation", b, 16); }
+
+    // A single call of each, to prove the loop result above is not an artifact
+    // of the loop machinery masking a wrong arm.
+    f += eq_i("generic asm, single call i64", int(asm_double(i64(21))), 42);
+    f += eq_i("generic asm, single call i32", asm_double(i32(21)), 42);
+
+    return f;
+}
+
+// --- the out target across AUTO-INLINING ------------------------------------
+//
+// A tiny `#asm` wrapper is exactly what auto-inlining takes, and inlining moves the
+// `out` target into the CALLER's frame. Whether that target still gets a home vreg
+// there depends on the caller, so an `#asm` body that is correct compiled standalone
+// can break silently once inlined: the marshal-out writes to no register, the
+// variable keeps its zero-initialised slot, and the function returns 0 for every
+// input. VALUES are asserted, not just non-crash, because a `!= 0` check would pass.
+//
+// LIMIT: a same-file callee's out target always gets a home vreg, so these checks
+// pass even without the compiler fix. The case needs the `#asm` callee in an
+// IMPORTED MODULE, inlined into a caller carrying other module calls; the guard
+// for that is `bitset_selftest`'s `ctz(0) == 64` / `popcount(~0) == 64` block.
+function inl_popcount(u64 x) -> u64 {
+    u64 y = 0;
+    #asm out(rax, y), in(rcx, x) { popcnt rax, rcx; }
+    return y;
+}
+
+function inl_tzcnt(u64 x) -> u64 {
+    u64 y = 0;
+    #asm out(rax, y), in(rcx, x) { tzcnt rax, rcx; }
+    return y;
+}
+
+function t_inlined_out_target() -> int {
+    int f = 0;
+
+    // Several call sites of one small wrapper, which is what makes it an inline
+    // candidate. Each input has a DISTINCT answer so a single wrong constant cannot
+    // satisfy them.
+    f += eq_i("inlined asm out: popcount(0)", int(inl_popcount(0)), 0);
+    f += eq_i("inlined asm out: popcount(1)", int(inl_popcount(1)), 1);
+    f += eq_i("inlined asm out: popcount(3)", int(inl_popcount(3)), 2);
+    f += eq_i("inlined asm out: popcount(255)", int(inl_popcount(255)), 8);
+    f += eq_i("inlined asm out: popcount(~0)", int(inl_popcount(~u64(0))), 64);
+    f += eq_i("inlined asm out: tzcnt(0) is the width", int(inl_tzcnt(0)), 64);
+    f += eq_i("inlined asm out: tzcnt(1)", int(inl_tzcnt(1)), 0);
+    f += eq_i("inlined asm out: tzcnt(8)", int(inl_tzcnt(8)), 3);
+    f += eq_i("inlined asm out: tzcnt(256)", int(inl_tzcnt(256)), 8);
+
+    // Inlined into a LOOP body and accumulated, so a marshal that lands nowhere
+    // sums to zero rather than tripping one comparison.
+    { u64 acc = 0;
+      int i = 0;
+      while (i < 8) { acc += inl_popcount(255); ++i; }
+      f += eq_i("inlined asm out, accumulated in a loop", int(acc), 64); }
+
+    // Nested in a caller that also has other locals and calls competing for
+    // registers, which is the pressure that decides whether the target is
+    // register-homed or memory-only in the first place.
+    { u64 a = inl_popcount(7);
+      u64 b = inl_tzcnt(64);
+      u64 c = inl_popcount(1023);
+      u64 d = inl_tzcnt(1024);
+      f += eq_i("inlined asm out, four live results", int(a + b + c + d), 3 + 6 + 10 + 10); }
+
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+    fails += t_loops();
+    fails += t_address_of();
+    fails += t_nested_contexts();
+    fails += t_generic();
+    fails += t_inlined_out_target();
+    return fails;
+}

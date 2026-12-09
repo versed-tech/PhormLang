@@ -1,0 +1,104 @@
+// Patches as the tools write them (textdiff.file_patch) and as every view reads them
+// (unidiff.classify): exact hunks and line numbers, the bounded diff, and git detection.
+import array;
+import string;
+import textdiff;
+import unidiff;
+import testkit;
+
+function numbered(int from, int to) -> string {
+    string out;
+    for from..=to : i { out << "line " << i << "\n"; }
+    return out;
+}
+
+function hunks(string patch) -> int {
+    int n = 0;
+    for unidiff.classify(patch) : u { if (u.hunkHeader) { ++n; } }
+    return n;
+}
+
+function kinds_of(string text) -> string {
+    string out;
+    for unidiff.classify(text) : u {
+        if (u.kind == unidiff.LINE_HEADER) { out << (u.hunkHeader ? "@" : "h"); }
+        if (u.kind == unidiff.LINE_ADDED) { out << "+"; }
+        if (u.kind == unidiff.LINE_REMOVED) { out << "-"; }
+        if (u.kind == unidiff.LINE_CONTEXT) { out << "."; }
+    }
+    return out;
+}
+
+function main() -> int {
+    expect_checks(17);
+    int fails = 0;
+
+    // --- a patch -----------------------------------------------------------------------
+    string before = numbered(1, 20);
+    string after = before;
+    after = replace_all(after, "line 10\n", "line ten\n");
+    fails += eq_s("one changed line: headers, a hunk of three context either side",
+                  textdiff.file_patch("a.txt", before, after),
+                  "--- a/a.txt\n+++ b/a.txt\n@@ -7,7 +7,7 @@\n line 7\n line 8\n line 9\n"
+                  "-line 10\n+line ten\n line 11\n line 12\n line 13\n");
+    fails += eq_s("nothing changed, no patch", textdiff.file_patch("a.txt", before, before), "");
+
+    // Two changes six lines apart share a hunk (the gap is not more than twice the context);
+    // two far apart are two hunks.
+    string near = replace_all(replace_all(before, "line 5\n", "five\n"), "line 11\n", "eleven\n");
+    string p1 = textdiff.file_patch("a.txt", before, near);
+    fails += ok("changes close together share a hunk", hunks(p1) == 1);
+    string far = replace_all(replace_all(before, "line 2\n", "two\n"), "line 19\n", "nineteen\n");
+    string p2 = textdiff.file_patch("a.txt", before, far);
+    fails += ok("changes far apart are two hunks", hunks(p2) == 2);
+    fails += ok("each numbered where it is", contains(p2, "@@ -1,5 +1,5 @@")
+                                              && contains(p2, "@@ -16,5 +16,5 @@"));
+
+    // A new file is all additions, its old side empty and numbered as git numbers it.
+    string fresh = textdiff.file_patch("n.txt", "", "one\ntwo\n");
+    fails += eq_s("a new file", fresh, "--- a/n.txt\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n");
+
+    // The bounded diff keeps the shared ends as context, however long the file.
+    string big = numbered(1, 3000);
+    string bigAfter = replace_all(big, "line 1500\n", "middle\n");
+    string p3 = textdiff.file_patch("big.txt", big, bigAfter);
+    fails += ok("a one-line change to a long file is one small hunk",
+                hunks(p3) == 1 && contains(p3, "@@ -1497,7 +1497,7 @@"));
+
+    // --- reading a patch --------------------------------------------------------------
+    fails += eq_s("a patch's lines classified", kinds_of(fresh), "hh@++");
+    // The gutter: a removed line shows its OLD number, every other its NEW one; headers none.
+    {
+        string nums;
+        for unidiff.classify(textdiff.file_patch("a.txt", before, after)) : u {
+            nums << unidiff.gutter_number(u) << " ";
+        }
+        fails += eq_s("each line numbered from its hunk header", nums,
+                      "0 0 0 7 8 9 10 10 11 12 13 ");
+    }
+    {
+        // An added line moves the new side on, so the context after it is one further on.
+        string nums;
+        for unidiff.classify("@@ -5,2 +5,3 @@\n a\n+b\n c\n") : u {
+            nums << u.oldNo << "/" << u.newNo << " ";
+        }
+        fails += eq_s("old and new numbers kept apart", nums, "0/0 5/5 0/6 6/7 ");
+    }
+    fails += eq_s("and the first one's", kinds_of(textdiff.file_patch("a.txt", before, after)),
+                  "hh@...-+...");
+    // Inside a hunk the counts decide: a removed line reading "--- x" is still removed.
+    fails += eq_s("a removed line that looks like a header", kinds_of(
+                  "--- a/f\n+++ b/f\n@@ -1,2 +1,1 @@\n--- old\n keep\n"), "hh@-.");
+    unidiff.UniLine[] git = unidiff.classify(
+        "diff --git a/src/x.c b/src/x.c\nindex 1..2 100644\n--- a/src/x.c\n+++ b/src/x.c\n"
+        "@@ -1 +1 @@\n-a\n+b\n");
+    fails += ok("the path comes from the headers", git[6].path == "src/x.c" && git[6].hunk == 0);
+    // A model's loose diff, no headers: the first character decides.
+    fails += eq_s("a loose diff", kinds_of("- old\n+ new\n  same\n"), "-+.");
+
+    fails += ok("git's own header is a git diff", unidiff.is_git_diff("\ndiff --git a/x b/x\n"));
+    fails += ok("a patch without it is not", !unidiff.is_git_diff("--- a/x\n+++ b/x\n"));
+    fails += ok("the bands are the pane's", unidiff.band_style(unidiff.LINE_ADDED) == "added"
+                                            && unidiff.band_style(unidiff.LINE_CONTEXT) == "");
+    return fails;
+}

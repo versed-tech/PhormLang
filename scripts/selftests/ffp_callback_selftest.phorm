@@ -1,0 +1,80 @@
+// Self-test: c_callback -- a C API calling back into Phorm.
+//
+// The two directions are not symmetric: an address becomes a callable by
+// REGISTERING (`F(addr)`, cheap -- a record), while a callable becomes an
+// address only if something hands out a real C-callable entry point. That entry
+// point already exists as the dispatch slot: JIT code for a compiled function, or
+// a trampoline that bridges into the interpreter for one the JIT skipped. Both
+// follow the platform ABI.
+//
+// qsort is the test, rather than a unit test of the mechanism, because libc
+// does the calling, from its own frames, on its own schedule.
+// Nothing here invokes the comparator. If the address were not genuinely
+// C-callable this would fault rather than mis-sort.
+//
+// Cross-platform on purpose. The inbound path is where Win64 and SysV differ
+// most (four arg registers vs six, shadow space vs none, and a different rule
+// for which register a float arrives in), and this is the test that runs that
+// code on both.
+
+import string;
+import testkit;
+
+#from #if (PLATFORM == "Windows") "ucrtbase" #else "libc.so.6" #endif {
+    extern function qsort(u8* base, size_t n, size_t width, u8* compare) -> void;
+}
+
+using PFN_CMP = function_ptr(u8*, u8*) -> i32;
+
+function cmp_asc(u8* a, u8* b) -> i32 {
+    i32* x = a;
+    i32* y = b;
+    if (*x < *y) { return -1; }
+    if (*x > *y) { return 1; }
+    return 0;
+}
+
+// Descending, so the ordering depends on what the callback RETURNS rather than
+// on qsort happening to produce a sorted array.
+function cmp_desc(u8* a, u8* b) -> i32 {
+    i32* x = a;
+    i32* y = b;
+    if (*x < *y) { return 1; }
+    if (*x > *y) { return -1; }
+    return 0;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    i32<8> a;
+    a[0] = 42; a[1] = 7; a[2] = 99; a[3] = 1;
+    a[4] = 13; a[5] = 64; a[6] = 5;  a[7] = 28;
+
+    PFN_CMP asc = cmp_asc;
+    u8* cb = c_callback(asc);
+    fails += ok("c_callback yields an address", cb !=@ null);
+    if (cb ==@ null) { return fails; }
+
+    qsort(&a[0], 8, 4, cb);
+    fails += eq_i("qsort ascending, first",  a[0], 1);
+    fails += eq_i("qsort ascending, third",  a[2], 7);
+    fails += eq_i("qsort ascending, last",   a[7], 99);
+
+    // A SECOND callback, to a different function. Two c_callback sites must
+    // yield two entry points; sharing would make this re-sort ascending.
+    PFN_CMP desc = cmp_desc;
+    u8* cb2 = c_callback(desc);
+    fails += ok("second c_callback yields an address", cb2 !=@ null);
+    if (cb2 ==@ null) { return fails; }
+
+    qsort(&a[0], 8, 4, cb2);
+    fails += eq_i("qsort descending, first", a[0], 99);
+    fails += eq_i("qsort descending, last",  a[7], 1);
+
+    // The first callback still works after the second was taken.
+    qsort(&a[0], 8, 4, cb);
+    fails += eq_i("first callback survives the second", a[0], 1);
+
+    return fails;
+}

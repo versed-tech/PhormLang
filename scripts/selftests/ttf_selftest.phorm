@@ -1,0 +1,328 @@
+// Self-test: the `ttf` module -- TrueType table parsing.
+//
+// The HERMETIC tests build bytes by hand: the big-endian readers, the bounds
+// checks, and every way a file can be rejected. They must hold on any machine,
+// and they are what a malformed or hostile font exercises -- a config can name
+// any path.
+//
+// The REAL-FONT tests are guarded on the file existing, and skip rather than
+// fail when it does not. Only a real face proves the offsets were interpreted
+// the way the format uses them.
+import string;
+import array;
+import fs;
+import raster;
+import ttf;
+import testkit;
+
+// The platform's static monospace face (with its units an em), a variable one, and a COLR v0
+// emoji face: Windows' Consolas, Cascadia and Segoe UI Emoji. Off Windows the static face is the
+// repository's own Iosevka (scripts/fonts, run from the repository root: the same file on every
+// machine; DejaVu Sans Mono states no cap height, its OS/2 being too old) and the variable one
+// Ubuntu Mono's. Linux's emoji face (Noto Color Emoji) is a bitmap one (CBDT), so the colour
+// checks skip there; a skip is said.
+#if (PLATFORM == "Windows")
+const string CONSOLAS = string("C:/Windows/Fonts/consola.ttf");
+const int MONO_UPEM = 2048;
+const string CASCADIA = string("C:/Windows/Fonts/CascadiaMono.ttf");
+const string EMOJI = string("C:/Windows/Fonts/seguiemj.ttf");
+#else
+const string CONSOLAS = string("scripts/fonts/Iosevka-Regular.ttf");
+const int MONO_UPEM = 1000;
+const string CASCADIA = string("/usr/share/fonts/truetype/ubuntu/UbuntuMono[wght].ttf");
+const string EMOJI = string("");
+#endif
+
+// A byte array from a list, so a test can spell a header out.
+function bytes(int[] vals) -> u8[] {
+    u8[] out;
+    for 0..len(vals) : i { push(out, u8(vals[i])); }
+    return out;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- big-endian readers --------------------------------------------------
+    //
+    // TrueType predates the x86 monoculture and never moved, so every
+    // multi-byte field is most-significant byte first. Getting this backwards
+    // does not crash -- it yields plausible-looking numbers, which is why it is
+    // pinned rather than assumed.
+    {
+        u8[] d = bytes([0x12, 0x34, 0x56, 0x78, 0xFF, 0xFE]);
+        fails += eq_i("be_u8", int(be_u8(d, 0)), 0x12);
+        fails += eq_i("be_u16 is big-endian", int(be_u16(d, 0)), 0x1234);
+        fails += eq_i("be_u32 is big-endian", int(be_u32(d, 0)), 0x12345678);
+
+        // FWord: a design-grid distance that can be negative, which is how a
+        // descender comes back below the baseline. 0xFFFE is -2, not 65534.
+        fails += eq_i("be_i16 sign-extends", be_i16(d, 4), -2);
+        fails += eq_i("be_i16 leaves positives alone", be_i16(d, 0), 0x1234);
+    }
+    {
+        // PAST THE END READS ZERO rather than reading whatever follows. A font
+        // file is user input and a truncated one must produce a face that says
+        // it is broken, never a read outside the buffer.
+        u8[] d = bytes([0x01, 0x02]);
+        fails += eq_i("be_u16 past the end is 0", int(be_u16(d, 1)), 0);
+        fails += eq_i("be_u32 past the end is 0", int(be_u32(d, 0)), 0);
+        fails += eq_i("be_u8 past the end is 0", int(be_u8(d, 9)), 0);
+        u8[] empty;
+        fails += eq_i("and an empty buffer is not special", int(be_u16(empty, 0)), 0);
+    }
+
+    // --- rejection paths -----------------------------------------------------
+    {
+        u8[] tiny = bytes([0x00, 0x01, 0x00]);
+        Face f = face_parse(tiny);
+        fails += ok("a stub is rejected", !f.ok);
+        fails += ok("and says why", len(f.error) > size_t(0));
+    }
+    {
+        // 'OTTO' is a real font with CUBIC outlines in a `CFF ` table rather
+        // than quadratics in `glyf`. Named separately because "unsupported
+        // outline format" sends a reader somewhere useful and "no glyf table"
+        // does not.
+        u8[] otto = bytes([0x4F, 0x54, 0x54, 0x4F, 0, 1, 0, 0, 0, 0, 0, 0]);
+        Face f = face_parse(otto);
+        fails += ok("OpenType/CFF is rejected", !f.ok);
+        fails += ok("and named as such",
+                    find(f.error, string("CFF")) != NPOS);
+    }
+    {
+        u8[] junk = bytes([0xDE, 0xAD, 0xBE, 0xEF, 0, 1, 0, 0, 0, 0, 0, 0]);
+        Face f = face_parse(junk);
+        fails += ok("a bad sfnt version is rejected", !f.ok);
+    }
+    {
+        // A WELL-FORMED HEADER POINTING AT NOTHING. sfnt version is right and
+        // the directory claims one table, so the shape is valid and only the
+        // contents are wrong -- which is the case a version check alone lets
+        // through.
+        u8[] d = bytes([0x00, 0x01, 0x00, 0x00,   // sfntVersion
+                        0x00, 0x01,               // numTables = 1
+                        0, 0, 0, 0, 0, 0,         // the three search hints
+                        0x63, 0x6D, 0x61, 0x70,   // tag 'cmap'
+                        0, 0, 0, 0,               // checksum
+                        0, 0, 0, 0,               // offset
+                        0, 0, 0, 0]);             // length
+        Face f = face_parse(d);
+        fails += ok("a font with no head table is rejected", !f.ok);
+        fails += ok("and says which table is missing",
+                    find(f.error, string("head")) != NPOS);
+    }
+
+    // --- a real face ---------------------------------------------------------
+    //
+    // Guarded, not assumed: the gate must pass on a machine without this font.
+    // A skip is reported so it cannot pass silently by testing nothing.
+    Face c = face_load(CONSOLAS);
+    if (!c.ok) {
+        print(`  [skip] {CONSOLAS} not readable -- real-face checks skipped`);
+    } else {
+        // Design grid. 2048 is the TrueType convention (a power of two, so the
+        // scale is exact in binary); 1000 is the PostScript one.
+        fails += eq_i("the monospace face's unitsPerEm", c.unitsPerEm, MONO_UPEM);
+        fails += ok("and a plausible glyph count", c.numGlyphs > 200);
+
+        // THE NUMBERS THIS MODULE EXISTS FOR -- the ones raylib's `Font` does
+        // not carry, which is why gl_text_dy had to infer them from bitmaps.
+        fails += ok("ascender is above the baseline", c.ascender > 0);
+        fails += ok("descender is BELOW it, i.e. negative", c.descender < 0);
+        fails += ok("OS/2 is present", c.hasOs2);
+        fails += ok("and states a cap height", c.hasCapHeight);
+        // Cap height sits between the x-height and the ascender, always. If the
+        // offsets were misread this ordering is what breaks first.
+        fails += ok("x-height < cap height < ascender",
+                    c.xHeight > 0 && c.xHeight < c.capHeight
+                    && c.capHeight < c.ascender);
+
+        // cmap. Glyph 0 is the missing-glyph box by definition, so a real
+        // character resolving to 0 means the lookup failed.
+        int gM = face_glyph(&c, 'M');
+        int gA = face_glyph(&c, 'A');
+        int gg = face_glyph(&c, 'g');
+        fails += ok("'M' resolves to a real glyph", gM > 0);
+        fails += ok("'A' too", gA > 0);
+        fails += ok("'g' too", gg > 0);
+        fails += ok("and they are different glyphs", gM != gA && gA != gg);
+        // A codepoint no text font has. Zero is the ANSWER here, not a failure:
+        // it is the missing-glyph box, which is what should be drawn.
+        fails += eq_i("an unmapped codepoint is glyph 0",
+                      face_glyph(&c, 0x10FFFD), 0);
+
+        // MONOSPACE, asserted through the metric rather than the name. `hmtx`
+        // compresses its tail -- one advance, then every later glyph reuses it
+        // -- and reading `numberOfHMetrics` wrongly shows up exactly here.
+        fails += eq_i("a monospace face advances every glyph equally",
+                      face_advance(&c, gM), face_advance(&c, gg));
+        fails += ok("and the advance is not zero", face_advance(&c, gM) > 0);
+
+        // Scaling. Font units are stored unscaled so one face serves several
+        // sizes; these check the conversion rather than a specific face.
+        fails += eq_i("scaling the em gives the pixel size back",
+                      face_px(&c, c.unitsPerEm, 18), 18);
+        fails += ok("a line box is taller than the cap",
+                    face_line_height(&c, 18) > face_px(&c, c.capHeight, 18));
+        // Guarded division: a face that failed to parse must not divide by a
+        // zero unitsPerEm.
+        Face broken = Face();
+        fails += eq_i("an unparsed face scales to nothing",
+                      face_px(&broken, 1000, 18), 0);
+    }
+
+    // --- a VARIABLE face -----------------------------------------------------
+    //
+    // Cascadia ships one file per family with a weight AXIS rather than a
+    // separate bold sibling. That is why `face_has_table` exists: pointing the
+    // regular and bold paths at the same variable file yields two identical
+    // faces under a rasterizer that only builds the default instance, and bold
+    // silently stops being bold.
+    Face v = face_load(CASCADIA);
+    if (!v.ok) {
+        print(`  [skip] {CASCADIA} not readable -- variable-face checks skipped`);
+    } else {
+        fails += ok("Cascadia is a variable font", face_has_table(&v, "fvar"));
+        fails += ok("with glyph deltas", face_has_table(&v, "gvar"));
+        fails += ok("and it still parses as TrueType", v.ok && v.unitsPerEm > 0);
+        if (c.ok) {
+            fails += ok("the monospace face, by contrast, is static",
+                        !face_has_table(&c, "fvar"));
+        }
+    }
+
+    // --- the rasterizer ------------------------------------------------------
+    //
+    // Hermetic: polygons in, coverage out, no font on disk.
+    {
+        // A rectangle on integer boundaries is fully covered inside and empty
+        // outside, with no partial edge anywhere. Anything else means the span
+        // arithmetic or the half-open y rule is off.
+        Contour c = Contour();
+        push(c.pts, Pt(1.0, 1.0));
+        push(c.pts, Pt(9.0, 1.0));
+        push(c.pts, Pt(9.0, 6.0));
+        push(c.pts, Pt(1.0, 6.0));
+        Contour[] cs;
+        push(cs, c);
+        Bitmap b = raster_fill(cs, 11, 8);
+        fails += eq_i("inside a rectangle is solid", bitmap_at(&b, 4, 3), 255);
+        fails += eq_i("its first covered column too", bitmap_at(&b, 1, 3), 255);
+        fails += eq_i("the column left of it is empty", bitmap_at(&b, 0, 3), 0);
+        fails += eq_i("the row above is empty", bitmap_at(&b, 4, 0), 0);
+        fails += eq_i("and the row below", bitmap_at(&b, 4, 6), 0);
+    }
+    {
+        // A HOLE, which is the whole reason the rule is nonzero winding rather
+        // than even-odd: the inner contour is wound the other way and cancels.
+        // This is a glyph counter -- the middle of an 'o' -- reduced to squares.
+        Contour outer = Contour();
+        push(outer.pts, Pt(0.0, 0.0));
+        push(outer.pts, Pt(10.0, 0.0));
+        push(outer.pts, Pt(10.0, 10.0));
+        push(outer.pts, Pt(0.0, 10.0));
+        Contour inner = Contour();
+        push(inner.pts, Pt(3.0, 3.0));
+        push(inner.pts, Pt(3.0, 7.0));
+        push(inner.pts, Pt(7.0, 7.0));
+        push(inner.pts, Pt(7.0, 3.0));
+        Contour[] cs;
+        push(cs, outer);
+        push(cs, inner);
+        Bitmap b = raster_fill(cs, 10, 10);
+        fails += eq_i("the ring is solid", bitmap_at(&b, 1, 5), 255);
+        fails += eq_i("on the other side too", bitmap_at(&b, 8, 5), 255);
+        fails += eq_i("and the counter is EMPTY", bitmap_at(&b, 5, 5), 0);
+    }
+    {
+        // THE CROSSING ORDER MUST NOT MATTER. The crossings of a scanline arrive
+        // in contour order, not left to right, so the sort must handle input
+        // that is not already sorted (every scanline through an 'H' above the
+        // crossbar is; below it, it is not).
+        //
+        // Same square ring, with the inner contour listed FIRST so the
+        // crossings arrive out of order.
+        Contour inner = Contour();
+        push(inner.pts, Pt(3.0, 3.0));
+        push(inner.pts, Pt(3.0, 7.0));
+        push(inner.pts, Pt(7.0, 7.0));
+        push(inner.pts, Pt(7.0, 3.0));
+        Contour outer = Contour();
+        push(outer.pts, Pt(0.0, 0.0));
+        push(outer.pts, Pt(10.0, 0.0));
+        push(outer.pts, Pt(10.0, 10.0));
+        push(outer.pts, Pt(0.0, 10.0));
+        Contour[] cs;
+        push(cs, inner);
+        push(cs, outer);
+        Bitmap b = raster_fill(cs, 10, 10);
+        fails += eq_i("contour order does not change the ring",
+                      bitmap_at(&b, 1, 5), 255);
+        fails += eq_i("nor the counter", bitmap_at(&b, 5, 5), 0);
+    }
+
+    // --- real glyphs ---------------------------------------------------------
+    if (c.ok) {
+        int gH = face_glyph(&c, 'H');
+        RasterGlyph rH = face_raster(&c, gH, 20);
+        fails += ok("'H' rasterizes", rH.ok && rH.bmp.w > 0 && rH.bmp.h > 0);
+        // BOTH STEMS, at a row below the crossbar -- the exact rows the sort bug
+        // blanked. Read from the outer columns, which a stem must cover.
+        i32 low = rH.bmp.h - i32(2);
+        fails += ok("'H' has a left stem below the crossbar",
+                    int(bitmap_at(&rH.bmp, 0, low)) > 128);
+        fails += ok("and a right stem",
+                    int(bitmap_at(&rH.bmp, rH.bmp.w - i32(1), low)) > 128);
+
+        int gO = face_glyph(&c, 'o');
+        RasterGlyph rO = face_raster(&c, gO, 20);
+        fails += ok("'o' rasterizes", rO.ok && rO.bmp.w > 0);
+        fails += ok("and its counter is open",
+                    int(bitmap_at(&rO.bmp, rO.bmp.w / i32(2), rO.bmp.h / i32(2))) < 64);
+
+        // A space has an advance and no ink, and that is a success rather than
+        // a failure to rasterize.
+        int gSp = face_glyph(&c, ' ');
+        RasterGlyph rSp = face_raster(&c, gSp, 20);
+        fails += ok("a space rasterizes to nothing but still advances",
+                    rSp.ok && rSp.bmp.w == i32(0) && rSp.advance > 0);
+
+        // SHEARED (a synthetic oblique): the same advance, a wider box, ink leaning right --
+        // the top of 'H''s left stem sits further right than its foot. No shear is upright.
+        RasterGlyph sH = face_raster_sheared(&c, gH, 20, 0.21);
+        fails += ok("a sheared glyph keeps its advance and widens",
+                    sH.ok && sH.advance == rH.advance && sH.bmp.w > rH.bmp.w);
+        i32 top = 1;
+        i32 bottom = sH.bmp.h - i32(2);
+        i32 xTop = 0;
+        while (xTop < sH.bmp.w && int(bitmap_at(&sH.bmp, xTop, top)) < 128) { ++xTop; }
+        i32 xBottom = 0;
+        while (xBottom < sH.bmp.w && int(bitmap_at(&sH.bmp, xBottom, bottom)) < 128) { ++xBottom; }
+        fails += ok("and leans right", xTop > xBottom);
+        // IN COLOUR: an emoji face's COLR v0 layers composited in their CPAL colours, and a
+        // glyph with no layers left to the ordinary raster. Needs the platform's emoji face.
+        Face emoji = face_load(EMOJI);
+        if (emoji.ok) {
+            int gKey = face_glyph(&emoji, 0x1F680);    // a rocket: many layers, many colours
+            RasterGlyph key = face_raster_color(&emoji, gKey, 32, 0.0);
+            umap<u32, int> colours;
+            for 0..(size_t(key.bmp.w) * size_t(key.bmp.h)) : i {
+                if (key.rgba[i * 4 + 3] < u8(200)) { continue; }
+                set(colours, (u32(key.rgba[i * 4]) << 16) | (u32(key.rgba[i * 4 + 1]) << 8)
+                             | u32(key.rgba[i * 4 + 2]), 1);
+            }
+            fails += ok("an emoji rasterizes in several colours",
+                        face_has_color(&emoji) && key.ok && len(colours) > 2
+                        && key.advance == face_raster(&emoji, gKey, 32).advance);
+            fails += ok("a glyph with no colour layers is not a colour glyph",
+                        !face_raster_color(&emoji, face_glyph(&emoji, 'A'), 32, 0.0).ok);
+        }
+        RasterGlyph zH = face_raster_sheared(&c, gH, 20, 0.0);
+        fails += ok("no shear is the upright glyph",
+                    zH.bmp.w == rH.bmp.w && zH.bmp.h == rH.bmp.h && zH.left == rH.left
+                    && bitmap_at(&zH.bmp, 0, low) == bitmap_at(&rH.bmp, 0, low));
+    }
+
+    return fails;
+}

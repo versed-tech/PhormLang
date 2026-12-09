@@ -1,0 +1,55 @@
+import array;
+import string;
+
+// index_vs_pointer.phorm — isolates array-index addressing vs a moving
+// pointer over the SAME reduction. The "index" kernel recomputes
+// base + i*stride every iteration (a shl/imul + add per element); the
+// "pointer" kernel carries one running pointer (one add per element).
+// This is the canonical input for LSR (array-index -> pointer):
+// without it the two diverge, with it they should converge. timer brackets the hot loop only, so BENCHRESULT
+// is kernel-time (no process startup / compile).
+
+function sum_index(int* a, int n, int reps) -> i64 {
+    i64 s = 0;
+    for 0..reps : r {
+        for 0..n : i { s = s + (*(a +@ i)); }
+    }
+    return s;
+}
+
+function sum_pointer(int* a, int n, int reps) -> i64 {
+    i64 s = 0;
+    for 0..reps : r {
+        int* p = a;
+        for 0..n : i { s = s + (*p); p +=@ 1; }
+    }
+    return s;
+}
+
+function main() -> int {
+    int n = 1000000;
+    int reps = 60;
+    int[] arr;
+    reserve(&arr, size_t(n));
+    int seed = 12345;
+    for 0..n : i {
+        seed = seed * 1103515245 + 12345;
+        push(&arr, seed);
+    }
+    int* base = &arr[0];
+
+    i64 t1 = timer_start();
+    i64 s1 = sum_index(base, n, reps);
+    double ms1 = timer_elapsed_ms(t1);
+
+    i64 t2 = timer_start();
+    i64 s2 = sum_pointer(base, n, reps);
+    double ms2 = timer_elapsed_ms(t2);
+
+    print(`index   sum={s1} {ms1} ms`);
+    print(`pointer sum={s2} {ms2} ms`);
+    print(`BENCHRESULT index_vs_pointer.index {ms1} ms`);
+    print(`BENCHRESULT index_vs_pointer.pointer {ms2} ms`);
+    if (s1 != s2) { print(`MISMATCH {s1} != {s2}`); return 1; }
+    return 0;
+}

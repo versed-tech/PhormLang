@@ -1,0 +1,37 @@
+// Regression: an INLINED function returning an owning buffer of <= 8 bytes. An inline
+// expansion produces an address-carried result into a slot and hands on its address;
+// a buffer is address-carried at every size. An expansion deciding by `size > 8` treats
+// `int[]<1>` like an 8-byte handle, so the result register holds the address of the
+// callee's local, which the expansion's scope exit drops: the caller reads an empty array
+// and frees a pointer that was never allocated.
+import array;
+import testkit;
+
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+
+#inline function in_mk1(int a) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    return r;
+}
+
+#inline function in_pick(bool c) -> int[]<1> {
+    if (c) { return in_mk1(10); }
+    return in_mk1(20);
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    fails += eq_i("inlined return of a local owning buffer", total(in_mk1(9)), 9);
+    int[]<1> held = in_mk1(4);
+    push(held[0], 5);
+    fails += eq_i("...bound to a variable", total(held), 9);
+    fails += eq_i("nested inline, first return", total(in_pick(true)), 10);
+    fails += eq_i("nested inline, second return", total(in_pick(false)), 20);
+    return fails;
+}

@@ -1,0 +1,567 @@
+// io.phorm — File I/O, Socket I/O, Async I/O types and wrappers
+
+import array;
+import string;
+import result;
+import atomic;
+
+// =============================================================================
+// File I/O Types and Wrappers
+// =============================================================================
+
+// File enum: result of file_open
+// error(string) = tag 0 (falsy), handle(u8*) = tag 1 (truthy)
+// `_io_park_wait`'s result, named once for every caller (fs's watches, process's
+// pipes). >= 0 is progress. The failures are distinct because they send a reader to
+// different places: a caller outside an actor made a usage mistake, an OS error is an I/O
+// problem. Sharing one code would report a watch whose directory was deleted under a
+// parked ACTOR as "requires an actor".
+export const int IO_PARK_TIMEOUT = -2;
+// Called outside an actor (no worker to free, no scheduler to hold the deadline). A value
+// no OS error can take: an OS failure arrives as -(its error code), and codes are positive.
+export const int IO_PARK_NOT_AN_ACTOR = 0 - 2147483647 - 1;
+
+// Why a park failed, for the caller's message: "" when `n` is not a failure (progress, or
+// the deadline, which callers report as an ordinary empty result).
+export function io_park_failure(int n) -> string {
+    if (n >= 0 || n == IO_PARK_TIMEOUT) { return ""; }
+    if (n == IO_PARK_NOT_AN_ACTOR) {
+        return "parked waiting requires an actor (only an actor has a worker to free while it waits)";
+    }
+    if (n == -1) { return "the wait could not be submitted (the OS reported no error)"; }
+    string msg;
+    msg << "OS error " << (0 - n);
+    return msg;
+}
+
+export enum File : u8 { error(string), handle(u8*) };
+
+// POSTFIX, for the reason `result` states: `!` is valid on both sides, and a
+// declaration that does not say which is read as prefix. Tested for the variant the
+// fall-through reads, also as `result`'s is: the read's own tag guard then repeats the
+// test and is dropped.
+export #inline operator postfix ! (File r) -> u8* {
+    if (r.tag != File::handle) { #return #return_type::error(r.error); }
+    return r.handle;
+}
+
+// FileRW enum: result of file_read/file_write
+// error(string) = tag 0 (falsy), bytes(int) = tag 1 (truthy)
+export enum FileRW : u8 { error(string), bytes(int) };
+
+export #inline operator postfix ! (FileRW r) -> int {
+    if (r.tag != FileRW::bytes) { #return #return_type::error(r.error); }
+    return r.bytes;
+}
+
+export function file_exists(const char* path) -> bool {
+    return _file_exists(path);
+}
+
+export function file_exists(const string path) -> bool {
+    return _file_exists(data(path));
+}
+
+export function file_open(const char* path, const char* mode) -> File {
+    u8* fp = _file_open(path, mode);
+    if (fp ==@ null) { return File::error(string(_strerror(_file_errno()))); }
+    return File::handle(fp);
+}
+
+export function file_open(const string path, const string mode) -> File {
+    u8* fp = _file_open(data(path), data(mode));
+    if (fp ==@ null) { return File::error(string(_strerror(_file_errno()))); }
+    return File::handle(fp);
+}
+
+export function file_close(File f) -> void {
+    if (f.tag == File::handle) {
+        _file_close(f.handle);
+    }
+}
+
+export function file_read(File f, u8* buf, size_t size) -> FileRW {
+    if (f.tag == File::error) { return FileRW::error(string("invalid file handle")); }
+    int n = _file_read(f.handle, buf, size);
+    if (n < 0) { return FileRW::error(string(_strerror(-n))); }
+    return FileRW::bytes(n);
+}
+
+export function file_write(File f, const u8* buf, size_t size) -> FileRW {
+    if (f.tag == File::error) { return FileRW::error(string("invalid file handle")); }
+    int n = _file_write(f.handle, buf, size);
+    if (n < 0) { return FileRW::error(string(_strerror(-n))); }
+    return FileRW::bytes(n);
+}
+
+export function file_write(File f, const string str) -> FileRW {
+    return file_write(f, data(str), len(str));
+}
+
+export function file_read_all(File f) -> string {
+    if (f.tag == File::error) { return ""; }
+    size_t sz = file_size(f);
+    if (sz == 0) { return ""; }
+    // Allocate a ThinArray<char>-formatted buffer (string's heap arm):
+    // [capacity(8)][size(8)][data...NUL]
+    u8* block = alloc(16 + sz + 1);
+    *size_t*(block) = sz + 1;
+    char* ptr = block +@ 16;
+    // Read file data directly into buffer
+    size_t total = 0;
+    while (total < sz) {
+        int n = _file_read(f.handle, u8*(ptr) +@ total, sz - total);
+        if (n <= 0) { break; }
+        total += n;
+    }
+    ptr +@ total = 0;
+    *size_t*(block +@ 8) = total;
+    // Build string in heap mode — zero-copy adopt
+    string res;
+    res.data.heap.ptr =@ ptr;
+    res.info = 0;
+    return res;
+}
+
+export function file_size(File f) -> size_t {
+    if (f.tag == File::error) { return 0; }
+    int n = _file_size(f.handle);
+    if (n < 0) { return 0; }
+    return n;
+}
+
+// =============================================================================
+// Socket I/O Types and Wrappers
+// =============================================================================
+
+// Socket enum: result of listen/connect/accept
+// error(string) = tag 0 (falsy), handle(int) = tag 1 (truthy)
+export enum Socket : u8 { error(string), handle(int) };
+
+export #inline operator postfix ! (Socket r) -> int {
+    if (r.tag != Socket::handle) { #return #return_type::error(r.error); }
+    return r.handle;
+}
+
+// SocketRW enum: result of io_read/io_write/io_read_tmo.
+// error(string) = tag 0 (falsy), bytes(int) = tag 1 (truthy),
+// timeout    = tag 2 (only produced by io_read_tmo on deadline expiry).
+// The plain io_read/io_write paths never produce `timeout`, so existing
+// `r.tag == SocketRW::error` / `r.tag == SocketRW::bytes` checks remain
+// exhaustive for them.
+export enum SocketRW : u8 { error(string), bytes(int), timeout };
+
+export #inline operator postfix ! (SocketRW r) -> int {
+    if (r.tag == SocketRW::error) { #return #return_type::error(r.error); }
+    return r.bytes;
+}
+
+// getsockname: which local address a socket is bound to. The Socket's handle IS the
+// OS socket (phorm_listen returns the platform backend's SOCKET / fd unchanged).
+#from #if (PLATFORM == "Windows") "ws2_32" #else "libc.so.6" #endif {
+    extern function getsockname(i64 s, u8* name, int* namelen) -> int as _c_getsockname;
+}
+
+// The local port a socket is bound to, or -1. `listen(0)` lets the OS choose a free
+// port; this is how to learn which one it chose. A test that binds a FIXED port
+// collides with any other process on the machine running the same test, and the
+// other process's server then answers this one's requests.
+export function local_port(Socket s) -> int {
+    if (s.tag == Socket::error) { return -1; }
+    u8<128> addr;   // room for any sockaddr (sockaddr_storage is 128 bytes)
+    int addrlen = 128;
+    if (_c_getsockname(s.handle, &addr[0], &addrlen) != 0) { return -1; }
+    // sockaddr_in and sockaddr_in6 both carry the port at bytes 2-3, big-endian.
+    return (int(addr[2]) << 8) | addr[3];
+}
+
+// Listens on every interface.
+export function listen(int port) -> Socket {
+    return listen_on("0.0.0.0", port);
+}
+
+// Listens on one interface, named by a numeric IPv4 address: "127.0.0.1" accepts only
+// connections from this machine (what a test server wants -- nothing outside can reach
+// it, and Windows raises no firewall prompt for it), "0.0.0.0" every interface.
+export function listen_on(string address, int port) -> Socket {
+    int sock = _listen(data(&address), port);
+    if (sock < 0) { return Socket::error(_io_strerror(-sock)); }
+    socket_trace("listen", sock);
+    return Socket::handle(sock);
+}
+
+// Under --define=SOCKET_TRACE, one line for a socket's open or close (`what`) by handle, so a
+// handle closed twice, and what the OS gave the number to between, shows in the log. listen,
+// connect, accept and close say it here; the web server's owners (server_sockets) name themselves
+// before they close one ("by-shutdown", "by-http-connection", "by-ws-connection"). It found the
+// web server closing WebSocket handles twice (server_sockets' header).
+export function socket_trace(const char* what, i64 handle) -> void {
+#if (#defined(SOCKET_TRACE))
+    print(`[socket] {what} {handle}`);
+#endif
+}
+
+// The host as a view, which any text binds to; the C call needs it NUL-terminated, so it is
+// copied into a string once here.
+export function connect(string_view host, int port) -> Socket {
+    string host_z = host;
+    int sock = _connect(data(&host_z), port);
+    if (sock < 0) { return Socket::error(_io_strerror(-sock)); }
+    socket_trace("connect", sock);
+    return Socket::handle(sock);
+}
+
+// `connect` to `port` on loopback once something listens there, retrying every 10 ms for up to
+// `timeout_ms`: for a client racing a server it started itself (a test's server thread), which
+// fails loudly when the server never comes up rather than hanging.
+export function connect_when_listening(int port, int timeout_ms) -> Socket {
+    for (int waited = 0; waited < timeout_ms; waited += 10) {
+        Socket s = connect("127.0.0.1", port);
+        if (s.tag == Socket::handle) { return s; }
+        sleep_ms(10);
+    }
+    return Socket::error(`nothing listened on port {port} within {timeout_ms} ms`);
+}
+
+export function accept(Socket s) -> Socket {
+    if (s.tag == Socket::error) { return Socket::error("invalid socket"); }
+    int sock = _accept(s.handle);
+    if (sock < 0) { return Socket::error(_io_strerror(-sock)); }
+    socket_trace("accept", sock);
+    return Socket::handle(sock);
+}
+
+export function io_read(Socket s, u8* buf, size_t size) -> SocketRW {
+    if (s.tag == Socket::error) { return SocketRW::error("invalid socket"); }
+    int n = _io_read(s.handle, buf, size);
+    if (n < 0) { return SocketRW::error(_io_strerror(-n)); }
+    return SocketRW::bytes(n);
+}
+
+// Same as io_read but with a deadline. timeout_ms < 0 means "no
+// deadline" — plain blocking io_read. A non-negative timeout is always
+// honored: inside an actor it registers a deadline with the runtime
+// (the pending IOCP read is cancelled on expiry); outside an actor (or
+// in the interpreter) the fd is poll()ed first, so synchronous callers
+// get a real timeout too. Either way, expiry → SocketRW::timeout.
+//   _io_read_tmo encoding:
+//     >= 0  bytes read
+//     -1    submit failure
+//     -2    deadline expired (mapped to SocketRW::timeout below)
+//     other  -errno on the underlying socket
+export function io_read_tmo(Socket s, u8* buf, size_t size, int timeout_ms) -> SocketRW {
+    if (s.tag == Socket::error) { return SocketRW::error("invalid socket"); }
+    int n = _io_read_tmo(s.handle, buf, size, timeout_ms);
+    if (n == -2)  { return SocketRW::timeout(); }
+    if (n < 0)    { return SocketRW::error(_io_strerror(-n)); }
+    return SocketRW::bytes(n);
+}
+
+// =============================================================================
+// Multiplex primitive: io_select
+// =============================================================================
+
+// SelectResult — the outcome of one io_select call. Returned by an
+// actor body that wants to wait on three things at once: bytes
+// arriving on its socket, a message arriving in its mailbox, or an
+// idle deadline expiring. Patterned after Erlang's selective receive
+// + Cowboy's websocket_handle/websocket_info split — the actor sees
+// one event per call and decides what to do with it.
+//
+// Bytes(n)  — n bytes were read into the caller's buffer.
+//             n > 0: real data; n == 0: EOF / connection closed.
+// Message   — a mailbox message arrived. Caller's next step is
+//             receive() to consume it. Any in-flight read on the
+//             socket has been cancelled to avoid bytes landing in a
+//             buffer the caller may have moved on from.
+// Timeout   — the idle_ms deadline expired. The pending read was
+//             cancelled. Typical use: send a keepalive ping and loop.
+// Error(s)  — IO error (connection reset, network failure, etc.).
+//             The string is the platform errno description.
+export enum SelectResult : u8 {
+    Bytes(int),
+    Message,
+    Timeout,
+    Error(string),
+};
+
+// io_select — Inside an actor, wait on (bytes on `s`) | (mailbox
+// message) | (idle deadline). Returns whichever fires first, with
+// IoComplete > Message > Timer priority on simultaneous readiness so
+// data is never dropped in favor of a message.
+//
+// idle_ms < 0 disables the timer (Bytes / Message / Error only). The
+// caller's buffer must remain valid through one call; on Message
+// return, any in-flight read is cancelled, so the buffer is safe to
+// reuse on the next call.
+//
+// Outside an actor (or in the interpreter's non-actor fallback), this
+// degenerates to a plain blocking io_read — no mailbox, no timer.
+export function io_select(Socket s, u8* buf, size_t size, int idle_ms) -> SelectResult {
+    if (s.tag == Socket::error) { return SelectResult::Error("invalid socket"); }
+    int n = _actor_select_read(s.handle, buf, size, idle_ms);
+    if (n == -1) { return SelectResult::Message(); }
+    if (n == -2) { return SelectResult::Timeout(); }
+    if (n < 0)   { return SelectResult::Error(_io_strerror(-n)); }
+    return SelectResult::Bytes(n);
+}
+
+export function<B> io_read(Socket s, B* buf) -> SocketRW {
+    if (s.tag == Socket::error) { return SocketRW::error("invalid socket"); }
+    #if (B == Array<char>)
+        int n = _io_read(s.handle, begin(*buf), capacity(*buf));
+    #else
+        int n = _io_read(s.handle, begin(*buf), len(*buf));
+    #endif
+    if (n < 0) { return SocketRW::error(_io_strerror(-n)); }
+    return SocketRW::bytes(n);
+}
+
+// NOTE: intentionally NO generic `io_read<B>(Socket, B*, size)`. It would
+// share arity with the raw `io_read(Socket, u8*, size)` above, and a `u8*`
+// argument matches BOTH (B=u8) — genuinely ambiguous. The two supported
+// forms have disjoint arities: whole-buffer `io_read(s, buf)` (no size,
+// reads its full length) and raw `io_read(s, ptr, size)` for incremental /
+// partial fills where you pass the pointer + size yourself.
+
+export function io_write(Socket s, const u8* buf, size_t size) -> SocketRW {
+    if (s.tag == Socket::error) { return SocketRW::error("invalid socket"); }
+    int n = _io_write(s.handle, buf, size);
+    if (n < 0) { return SocketRW::error(_io_strerror(-n)); }
+    return SocketRW::bytes(n);
+}
+
+// NOTE: no generic `io_write<B>(Socket, B*, size)` — same arity/ambiguity as
+// the raw form above. Writes pass an explicit length, so use the raw
+// `io_write(s, ptr, size)` (e.g. `io_write(s, begin(buf), n)`).
+
+// io_write_all: write all bytes, retrying on partial sends
+export function io_write_all(Socket s, const u8* buf, size_t size) -> SocketRW {
+    if (s.tag == Socket::error) { return SocketRW::error("invalid socket"); }
+    size_t sent = 0;
+    while (sent < size) {
+        int n = _io_write(s.handle, buf +@ sent, size - sent);
+        if (n < 0) { return SocketRW::error(_io_strerror(-n)); }
+        if (n == 0) { return SocketRW::error("connection closed"); }
+        sent += n;
+    }
+    return SocketRW::bytes(int(sent));
+}
+
+export function close_socket(Socket s) -> void {
+    if (s.tag == Socket::handle) {
+        socket_trace("close", s.handle);
+        _close_socket(s.handle);
+    }
+}
+
+// shutdown_socket: half-close a socket (proper TCP teardown per Beej's Guide)
+// how: 0=stop receiving, 1=stop sending, 2=stop both
+export function shutdown_socket(Socket s, int how) -> void {
+    if (s.tag == Socket::handle) {
+        _shutdown_socket(s.handle, how);
+    }
+}
+
+// =============================================================================
+// Abandoning a connection from ANOTHER actor
+// =============================================================================
+//
+// An actor parked in io_read runs no code, so a cancellation FLAG cannot reach it: only
+// making the I/O end does. `io_cancel` ends every I/O in flight on the socket -- the read
+// fails (Windows) or sees end of stream (Linux), TLS reads under it included -- and leaves
+// the socket open for its owner to close.
+//
+// Calling it with a raw socket from another actor races the owner's close: a closed handle's
+// NUMBER is reused at once, and the cancel would land on a stranger's connection. IoCancel is
+// the safe way: the owner attaches the socket while it is in use and detaches it before it
+// closes; the canceller requests, and the cancel is issued only to a socket still attached,
+// under the same lock. A request made while nothing is attached is remembered, so the owner
+// sees it at its next attach or check.
+export function io_cancel(Socket s) -> bool {
+    if (s.tag != Socket::handle) { return false; }
+    return _io_cancel_socket(s.handle) != 0;
+}
+
+export struct IoCancel {
+    atomic<i32> lock;
+    atomic<i32> requested;
+    bool attached;
+    int sock;
+};
+
+function _iocancel_lock(IoCancel* c) -> void {
+    i32 free = 0;
+    while (!compare_exchange(&c.lock, &free, 1)) { free = 0; }
+}
+
+function _iocancel_unlock(IoCancel* c) -> void { store(&c.lock, 0); }
+
+// Owner: `s` is in use from now on. False when a cancel was already requested -- the socket
+// is cancelled at once, and the owner should abandon it.
+export function io_cancel_attach(IoCancel* c, Socket s) -> bool {
+    if (s.tag != Socket::handle) { return true; }
+    _iocancel_lock(c);
+    c.attached = true;
+    c.sock = s.handle;
+    bool live = load(&c.requested) == 0;
+    if (!live) { _io_cancel_socket(c.sock); }
+    _iocancel_unlock(c);
+    return live;
+}
+
+// Owner: before closing the socket, so no cancel can reach the number after it is reused.
+export function io_cancel_detach(IoCancel* c) -> void {
+    _iocancel_lock(c);
+    c.attached = false;
+    _iocancel_unlock(c);
+}
+
+// Canceller, from any actor or thread.
+export function io_cancel_request(IoCancel* c) -> void {
+    store(&c.requested, 1);
+    _iocancel_lock(c);
+    if (c.attached) { _io_cancel_socket(c.sock); }
+    _iocancel_unlock(c);
+}
+
+export function io_cancel_requested(IoCancel* c) -> bool { return load(&c.requested) != 0; }
+
+// setsockopt: set socket option (general-purpose)
+// Returns 0 on success, -1 on error.
+export function setsockopt(Socket s, int level, int optname, u8* optval, int optlen) -> int {
+    if (s.tag == Socket::handle) {
+        return _setsockopt(s.handle, level, optname, optval, optlen);
+    }
+    return -1;
+}
+
+// Socket option constants
+#if (PLATFORM == "Windows")
+const int SOL_SOCKET = 65535;
+const int SO_RCVTIMEO = 4102;
+const int SO_SNDTIMEO = 4101;
+const int SO_LINGER   = 128;
+
+// Windows: SO_RCVTIMEO takes a DWORD (milliseconds)
+export function set_recv_timeout(Socket s, int ms) -> int {
+    return setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &ms, 4);
+}
+#else
+const int SOL_SOCKET = 1;
+const int SO_RCVTIMEO = 20;
+const int SO_SNDTIMEO = 21;
+const int SO_LINGER   = 13;
+
+// POSIX: SO_RCVTIMEO takes a struct timeval { long tv_sec; long tv_usec; }
+export function set_recv_timeout(Socket s, int ms) -> int {
+    size_t sec = size_t(ms / 1000);
+    size_t usec = size_t((ms % 1000) * 1000);
+    size_t<2> tv;
+    tv[0] = sec;
+    tv[1] = usec;
+    return setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv[0], int(sizeof<size_t>()) * 2);
+}
+#endif
+
+// Enable SO_LINGER with a 0-second timeout on the socket. When the socket
+// is closed, this sends a TCP RST instead of FIN and bypasses the TIME_WAIT
+// state entirely — the kernel releases the socket and its ephemeral port
+// immediately. Necessary for high-rate close-mode benchmarking on Windows
+// where TIME_WAIT on ~16k ephemeral ports would otherwise exhaust the port
+// pool within a few seconds of bursting.
+//
+// Windows: struct linger { u_short l_onoff; u_short l_linger; } — 4 bytes
+// POSIX:   struct linger { int     l_onoff; int     l_linger; } — 8 bytes
+#if (PLATFORM == "Windows")
+export function set_linger_zero(Socket s) -> int {
+    u16<2> linger;
+    linger[0] = 1;  // l_onoff = 1 (enable)
+    linger[1] = 0;  // l_linger = 0 seconds (abortive close)
+    return setsockopt(s, SOL_SOCKET, SO_LINGER, &linger[0], 4);
+}
+#else
+export function set_linger_zero(Socket s) -> int {
+    int<2> linger;
+    linger[0] = 1;
+    linger[1] = 0;
+    return setsockopt(s, SOL_SOCKET, SO_LINGER, &linger[0], 8);
+}
+#endif
+
+// =============================================================================
+// Async I/O Types and Wrappers
+// =============================================================================
+
+export struct IoRWResult { int socket; int bytesTransferred; };
+
+export enum IoCompletion : u8 {
+    Accept(int),
+    AcceptError,
+    Read(IoRWResult),
+    ReadError(int),
+    Write(IoRWResult),
+    WriteError(int),
+    Connect(int),
+    ConnectError,
+    Close(int)
+};
+
+export function io_accept_async(Socket s) -> bool {
+    if (s.tag == Socket::error) { return false; }
+    return _io_accept_async(s.handle);
+}
+
+export function io_read_async(int sock, u8* buf, size_t size) -> bool {
+    return _io_read_async(sock, buf, size);
+}
+
+// No generic `io_read_async<B>(int, B*, size)` — same-arity ambiguity with
+// the raw form above; raw + size for partial fills, no-size generic below
+// for whole-buffer reads.
+export function<B> io_read_async(int sock, B* buf) -> bool {
+    #if (B == Array<char>)
+        return _io_read_async(sock, begin(*buf), capacity(*buf));
+    #else
+        return _io_read_async(sock, begin(*buf), len(*buf));
+    #endif
+}
+
+export function io_write_async(int sock, const u8* buf, size_t size) -> bool {
+    return _io_write_async(sock, buf, size);
+}
+
+// No generic `io_write_async<B>(int, B*, size)` — same-arity ambiguity with
+// the raw form above.
+export function<B> io_write_async(int sock, B* buf) -> bool {
+    return _io_write_async(sock, begin(*buf), len(*buf));
+}
+
+export function io_poll(int timeout) -> Array<IoCompletion> {
+    size_t count = _io_poll_start(timeout);
+    Array<IoCompletion> result;
+    reserve(result, count);
+    size_t i = 0;
+    while (i < count) {
+        // The runtime reports each completion by its IoCompletion variant's tag
+        // (phorm_io_poll_tag), and the payload in socket/bytes.
+        u8 tag = _io_poll_tag(i);
+        int sock = _io_poll_socket(i);
+        int bytes = _io_poll_bytes(i);
+        switch (tag) {
+            case IoCompletion::Accept:       { push(result, IoCompletion::Accept(sock)); }
+            case IoCompletion::AcceptError:  { push(result, IoCompletion::AcceptError()); }
+            case IoCompletion::Read:         { push(result, IoCompletion::Read(IoRWResult{sock, bytes})); }
+            case IoCompletion::ReadError:    { push(result, IoCompletion::ReadError(sock)); }
+            case IoCompletion::Write:        { push(result, IoCompletion::Write(IoRWResult{sock, bytes})); }
+            case IoCompletion::WriteError:   { push(result, IoCompletion::WriteError(sock)); }
+            case IoCompletion::Connect:      { push(result, IoCompletion::Connect(sock)); }
+            case IoCompletion::ConnectError: { push(result, IoCompletion::ConnectError()); }
+            case IoCompletion::Close:        { push(result, IoCompletion::Close(sock)); }
+            default: { panic(`io_poll: the runtime reported completion tag {tag}, no IoCompletion variant`); }
+        }
+        ++i;
+    }
+    return result;
+}
+

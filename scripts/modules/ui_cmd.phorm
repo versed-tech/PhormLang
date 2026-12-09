@@ -1,0 +1,650 @@
+// Commands, bindings, and dispatch.
+//
+// One registry is the single source of truth for three consumers: the key
+// dispatcher, the help listing, and the palette. Generated help cannot drift
+// from the bindings, which hand-written help always does.
+//
+// Commands are GLOBAL ACTIONS WITH A SCOPE PREDICATE rather than methods on a
+// focused widget. A palette that can only reach the focused widget is not much
+// of a palette: "clear the log" has to work while the cursor is in the input.
+// Scope decides availability; it does not decide who receives a key.
+//
+// Context is an opaque u8*, so this module depends on `ui` for KeyEvent and
+// nothing else -- not on the widget kit. The app passes its own state and its
+// predicates take it back out, which is also the only way a predicate can ask
+// a question about app state the widget tree does not hold.
+//
+// Pure: no I/O, no surface. It tests headless like the rest of the kit.
+
+import std;
+import ui;
+
+export using CommandScope = function_ptr(u8*) -> bool;
+export using CommandRun   = function_ptr(u8*) -> void;
+
+// The name of the keymap a binding lives in.
+//
+// Always active, and last in the search order, so a binding with nowhere more
+// specific to go still works.
+export const string CONTEXT_GLOBAL = "global";
+
+export struct Command {
+    string id;          // namespaced, e.g. "log.pageUp", "app.quit"
+    string title;       // human text, shown in the palette and in help
+    KeyEvent[] binding; // a SEQUENCE; empty means palette-only, no key
+    // Which KEYMAP this binding belongs to. A NAME, deliberately, and not a
+    // predicate: the whole point is that two commands claiming one binding can
+    // be checked at registration, and you cannot ask a `function_ptr(u8*) ->
+    // bool` whether it could ever be true at the same time as another one. With
+    // a name it is a string comparison.
+    //
+    // Ctrl+K may mean "clear log" in "log" and "kill line" in "input" -- that is
+    // two keymaps, not a conflict. Ctrl+K twice in ONE keymap is the conflict,
+    // and add_command refuses it.
+    string context;
+    // Whether the command can run RIGHT NOW, which is a different question from
+    // which keymap it is in. "Clear log" belongs to the log context whether or
+    // not the log has anything in it; being empty makes it unavailable, not
+    // differently-mapped. Kept as a predicate because that question genuinely
+    // is dynamic, and it drives the palette's filtering.
+    CommandScope scope; // null = always available
+    CommandRun run;
+};
+
+export struct Registry {
+    Command[] commands;
+    // A partially matched binding sequence. Chord sequences (Ctrl+K then
+    // Ctrl+S) need somewhere to remember that the prefix arrived, and it has
+    // to live across calls because each key is a separate event.
+    KeyEvent[] pending;
+};
+
+export function Registry() -> Registry {
+    Registry result;
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Binding syntax
+// ---------------------------------------------------------------------------
+//
+// "ctrl+p", "ctrl+shift+f5", "ctrl+k ctrl+s". Spaces separate the steps of a
+// sequence; '+' separates modifiers from the key. Parsing a string rather than
+// building KeyEvents by hand is what makes bindings declarable in config.
+
+function _named_key(string n) -> KeyCode {
+    if (n == string("enter"))     { return KeyCode::Enter(); }
+    if (n == string("tab"))       { return KeyCode::Tab(); }
+    if (n == string("esc"))       { return KeyCode::Esc(); }
+    if (n == string("escape"))    { return KeyCode::Esc(); }
+    if (n == string("backspace")) { return KeyCode::Backspace(); }
+    if (n == string("up"))        { return KeyCode::Up(); }
+    if (n == string("down"))      { return KeyCode::Down(); }
+    if (n == string("left"))      { return KeyCode::Left(); }
+    if (n == string("right"))     { return KeyCode::Right(); }
+    if (n == string("pageup"))    { return KeyCode::PageUp(); }
+    if (n == string("pagedown"))  { return KeyCode::PageDown(); }
+    if (n == string("home"))      { return KeyCode::Home(); }
+    if (n == string("end"))       { return KeyCode::End(); }
+    if (n == string("insert"))    { return KeyCode::Insert(); }
+    if (n == string("delete"))    { return KeyCode::Delete(); }
+    if (n == string("f1"))        { return KeyCode::F1(); }
+    if (n == string("f2"))        { return KeyCode::F2(); }
+    if (n == string("f3"))        { return KeyCode::F3(); }
+    if (n == string("f4"))        { return KeyCode::F4(); }
+    if (n == string("f5"))        { return KeyCode::F5(); }
+    if (n == string("f6"))        { return KeyCode::F6(); }
+    if (n == string("f7"))        { return KeyCode::F7(); }
+    if (n == string("f8"))        { return KeyCode::F8(); }
+    if (n == string("f9"))        { return KeyCode::F9(); }
+    if (n == string("f10"))       { return KeyCode::F10(); }
+    if (n == string("f11"))       { return KeyCode::F11(); }
+    if (n == string("f12"))       { return KeyCode::F12(); }
+    return KeyCode::Unknown();
+}
+
+// One step, e.g. "ctrl+shift+p". Returns a KeyEvent whose code is Unknown when
+// the step does not parse, so a typo in a binding is inert rather than bound to
+// something arbitrary.
+export function parse_chord(string step) -> KeyEvent {
+    string low = to_lower(step);
+
+    // The KEY is the last '+'-separated token and the modifiers are whatever
+    // remains, which is exactly what chop_right peels off.
+    string_view rest = low;
+    string_view keyv = chop_right(&rest, '+');
+
+    // '+' is both the separator and a key. "ctrl++" therefore chops to an EMPTY
+    // key, which is the signal that the final '+' WAS the key -- so peel the
+    // separator that preceded it and `rest` holds only modifiers.
+    //
+    // Worth handling rather than documenting around: a binding that parses to
+    // nothing is INERT, not loud, so the command simply looks unbound.
+    // "ctrl++" and "ctrl+" BOTH chop to an empty key, and they are not the same
+    // thing: the first is Ctrl plus the '+' key, the second is a trailing
+    // separator with no key at all. Only a doubled '+' (or a lone one) is the
+    // plus key; anything else is malformed and must void rather than quietly
+    // drop its modifiers.
+    bool plusKey = false;
+    if (keyv.len() == 0) {
+        bool lonePlus = low.len() == 1 && charAt(low, 0) == '+';
+        if (!lonePlus && !ends_with(low, string("++"))) {
+            return KeyEvent(KeyCode::Unknown(), u8(0), MOD_NONE);
+        }
+        plusKey = true;
+        chop_right(&rest, '+');
+    }
+
+    u8 mods = MOD_NONE;
+    string_view[] modParts = split(rest, '+');
+    for (size_t i = 0; i < modParts.len(); ++i) {
+        string m = modParts[i];
+        // split keeps empty fields, and an empty modifier slot is not an error
+        // -- it is what a chopped separator leaves behind.
+        if (m.len() == 0) { continue; }
+        if (m == string("ctrl"))  { mods = mods | MOD_CTRL; }
+        else if (m == string("alt"))   { mods = mods | MOD_ALT; }
+        else if (m == string("shift")) { mods = mods | MOD_SHIFT; }
+        else if (m == string("super")) { mods = mods | MOD_SUPER; }
+        else { return KeyEvent(KeyCode::Unknown(), u8(0), MOD_NONE); }
+    }
+
+    if (plusKey) { return KeyEvent(KeyCode::Char(), u8('+'), mods); }
+
+    string key = keyv;
+    if (key == string("space")) { return KeyEvent(KeyCode::Char(), u8(' '), mods); }
+    if (key.len() == 1) {
+        char c = charAt(key, 0);
+        // Letters are stored as the LOWERCASE base with shift in mods, which
+        // is the convention BOTH surfaces produce. One table, two backends.
+        return KeyEvent(KeyCode::Char(), u8(c), mods);
+    }
+    KeyCode named = _named_key(key);
+    if (named == KeyCode::Unknown()) {
+        return KeyEvent(KeyCode::Unknown(), u8(0), MOD_NONE);
+    }
+    return KeyEvent(named, u8(0), mods);
+}
+
+// A whole binding: space-separated steps. An empty string is a valid binding
+// meaning "no key" -- the command exists, reachable only from the palette.
+export function parse_binding(const string spec) -> KeyEvent[] {
+    KeyEvent[] out;
+    string_view[] steps = split(spec, ' ');
+    for (size_t i = 0; i < steps.len(); ++i) {
+        // split keeps empty fields, so doubled or trailing spaces produce them;
+        // they are whitespace, not a malformed step.
+        if (steps[i].len() == 0) { continue; }
+        KeyEvent e = parse_chord(steps[i]);
+        if (e.code == KeyCode::Unknown()) {
+            KeyEvent[] none;          // a bad step voids the whole binding
+            return none;
+        }
+        out.push(e);
+    }
+    return out;
+}
+
+function _chord_name(KeyEvent k) -> string {
+    string s;
+    if ((k.mods & MOD_CTRL)  != u8(0)) { append(s, "Ctrl+"); }
+    if ((k.mods & MOD_ALT)   != u8(0)) { append(s, "Alt+"); }
+    if ((k.mods & MOD_SHIFT) != u8(0)) { append(s, "Shift+"); }
+    if ((k.mods & MOD_SUPER) != u8(0)) { append(s, "Super+"); }
+    if (k.code == KeyCode::Char()) {
+        if (k.ch == u8(' ')) { append(s, "Space"); }
+        else if (k.ch >= u8('a') && k.ch <= u8('z')) {
+            // Bindings STORE the lowercase base -- that is the convention both
+            // surfaces produce, and shift lives in mods. Display is a separate
+            // matter: a shortcut reads as Ctrl+K, never Ctrl+k.
+            append(s, char(k.ch - u8(32)));
+        }
+        else { append(s, char(k.ch)); }
+        return s;
+    }
+    if (k.code == KeyCode::Enter())     { append(s, "Enter"); return s; }
+    if (k.code == KeyCode::Tab())       { append(s, "Tab"); return s; }
+    if (k.code == KeyCode::Esc())       { append(s, "Esc"); return s; }
+    if (k.code == KeyCode::Backspace()) { append(s, "Backspace"); return s; }
+    if (k.code == KeyCode::Up())        { append(s, "Up"); return s; }
+    if (k.code == KeyCode::Down())      { append(s, "Down"); return s; }
+    if (k.code == KeyCode::Left())      { append(s, "Left"); return s; }
+    if (k.code == KeyCode::Right())     { append(s, "Right"); return s; }
+    if (k.code == KeyCode::PageUp())    { append(s, "PageUp"); return s; }
+    if (k.code == KeyCode::PageDown())  { append(s, "PageDown"); return s; }
+    if (k.code == KeyCode::Home())      { append(s, "Home"); return s; }
+    if (k.code == KeyCode::End())       { append(s, "End"); return s; }
+    if (k.code == KeyCode::Insert())    { append(s, "Insert"); return s; }
+    if (k.code == KeyCode::Delete())    { append(s, "Delete"); return s; }
+    append(s, "?");
+    return s;
+}
+
+// The inverse of parse_binding, for help and the palette. Round-tripping is
+// what keeps displayed shortcuts honest: the string shown is derived from the
+// binding that actually fires, not typed out beside it.
+export function format_binding(KeyEvent[] binding) -> string {
+    string s;
+    for (size_t i = 0; i < binding.len(); ++i) {
+        if (i > 0) { append(s, " "); }
+        append(s, _chord_name(binding[i]));
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Registration and lookup
+// ---------------------------------------------------------------------------
+
+// Register a command in the global keymap.
+#if (#defined(CMD_TRACE))
+size_t _cmd_clock = 0;
+bool _cmd_clock_started = false;
+#endif
+
+export function add_command(Registry* r, string id, string title, string binding,
+                            CommandScope scope, CommandRun run) -> bool {
+    return add_command_in(r, id, title, binding, CONTEXT_GLOBAL, scope, run);
+}
+
+// Register a command in a named keymap.
+//
+// Returns FALSE and registers nothing when the binding is already taken in that
+// keymap. Phorm has no exceptions, and this is not a condition to signal with a
+// value nobody reads: registration happens during app startup, so a false here
+// is a startup-time programming error an app asserts on, not something to
+// discover on a keystroke.
+//
+// The check is possible at all only because the context is a NAME. This is the
+// whole return on making it data.
+export function add_command_in(Registry* r, const string id, const string title,
+                               const string binding, const string context,
+                               CommandScope scope, CommandRun run) -> bool {
+    // Registration is startup-only, but ~25 commands can be two seconds of blank
+    // window in the interpreter. The three phases have very different
+    // shapes -- a string parse, an O(n) scan, and a deep copy into a growing
+    // array of an OWNING aggregate -- so they are timed apart rather than as a
+    // lump. Gated: off costs nothing, `--define=CMD_TRACE=1` turns it on.
+    #if (#defined(CMD_TRACE))
+    // Absolute progression as well as per-call cost: the per-call numbers were all
+    // small while the BLOCK was seconds, which only a running total can explain.
+    if (!_cmd_clock_started) { _cmd_clock = timer_start(); _cmd_clock_started = true; }
+    size_t _t_all = timer_start();
+    size_t _t = timer_start();
+    #endif
+
+    KeyEvent[] seq = parse_binding(binding);
+
+    #if (#defined(CMD_TRACE))
+    i64 _us_parse = i64(timer_elapsed_us(_t));
+    _t = timer_start();
+    #endif
+
+    // An empty binding is palette-only and collides with nothing: any number of
+    // commands may be reachable by name alone.
+    bool taken = seq.len() > 0 && binding_taken(r, seq, context);
+
+    #if (#defined(CMD_TRACE))
+    i64 _us_taken = i64(timer_elapsed_us(_t));
+    _t = timer_start();
+    #endif
+
+    if (taken) { return false; }
+
+    Command c;
+    c.id = id;
+    c.title = title;
+    c.binding = seq;
+    c.context = context;
+    c.scope = scope;
+    c.run = run;
+    r.commands.push(c);
+
+    #if (#defined(CMD_TRACE))
+    i64 _us_push = i64(timer_elapsed_us(_t));
+    eprint(`[cmd] {id} parse={int(_us_parse)}us taken={int(_us_taken)}us push={int(_us_push)}us BODY={int(i64(timer_elapsed_us(_t_all)))}us n={int(r.commands.len())} at={int(i64(timer_elapsed_ms(_cmd_clock)))}ms\n`);
+    #endif
+    return true;
+}
+
+// Is this exact sequence already bound in this keymap?
+export function binding_taken(Registry* r, const KeyEvent[] seq, const string context) -> bool {
+    if (seq.len() == 0) { return false; }
+    for r.commands : c {
+        if (c.context != context) { continue; }
+        if (c.binding.len() != seq.len()) { continue; }
+        bool same = true;
+        for 0..len(seq) : i {
+            if (!_chord_eq(c.binding[i], seq[i])) { same = false; }
+        }
+        if (same) { return true; }
+    }
+    return false;
+}
+
+export function command_count(Registry* r) -> size_t { return r.commands.len(); }
+
+export function command_available(Registry* r, size_t i, u8* ctx) -> bool {
+    if (i >= r.commands.len()) { return false; }
+    if (r.commands[i].scope == null) { return true; }
+    return r.commands[i].scope(ctx);
+}
+
+export function find_command(Registry* r, string id) -> int {
+    for (size_t i = 0; i < r.commands.len(); ++i) {
+        if (r.commands[i].id == id) { return int(i); }
+    }
+    return -1;
+}
+
+export function run_command(Registry* r, size_t i, u8* ctx) -> bool {
+    if (i >= r.commands.len()) { return false; }
+    if (!command_available(r, i, ctx)) { return false; }
+    if (r.commands[i].run == null) { return false; }
+    r.commands[i].run(ctx);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+function _chord_eq(KeyEvent a, KeyEvent b) -> bool {
+    if (a.code != b.code) { return false; }
+    if (a.mods != b.mods) { return false; }
+    if (a.code == KeyCode::Char()) { return a.ch == b.ch; }
+    return true;
+}
+
+// Does `binding` begin with the whole of `prefix`?
+function _starts_with(KeyEvent[] binding, KeyEvent[] prefix) -> bool {
+    if (prefix.len() > binding.len()) { return false; }
+    for (size_t i = 0; i < prefix.len(); ++i) {
+        if (!_chord_eq(binding[i], prefix[i])) { return false; }
+    }
+    return true;
+}
+
+export function pending_count(Registry* r) -> size_t { return r.pending.len(); }
+export function clear_pending(Registry* r) -> void { r.pending.clear(); }
+
+// A partially typed sequence, for the status bar: showing "Ctrl+K ..." is the
+// difference between a leader that feels broken and one that feels deliberate.
+export function pending_name(Registry* r) -> string {
+    if (r.pending.len() == 0) { return ""; }
+    string s = format_binding(r.pending);
+    append(s, " ...");
+    return s;
+}
+
+// Feed one key. Returns true when the key was consumed -- either it completed a
+// command or it extended a live prefix.
+//
+// Availability is checked at MATCH time, not registration time, which is what
+// makes a scope predicate meaningful: the same chord can belong to different
+// commands in different contexts, and an unavailable one must not swallow the
+// key from an available one.
+export function dispatch_key(Registry* r, KeyEvent k, u8* ctx) -> bool {
+    string[] only;
+    only.push(CONTEXT_GLOBAL);
+    return dispatch_key_in(r, k, ctx, only);
+}
+
+// Dispatch against an ordered stack of active keymaps, INNERMOST FIRST.
+//
+// The order is the resolution rule, and it is stated rather than discovered:
+// with ["input", "global"] a Ctrl+K bound in "input" shadows one bound in
+// "global", deterministically. That is a shadow, not a conflict -- a conflict
+// is two commands sharing a binding in ONE keymap, and add_command refuses to
+// create one.
+//
+// A keymap is searched completely before the next is tried, so a PREFIX in an
+// inner keymap also wins over an exact match in an outer one. Otherwise typing
+// the first key of an inner chord would fire an outer command instead, and the
+// chord could never be completed.
+export function dispatch_key_in(Registry* r, KeyEvent k, u8* ctx,
+                                string[] contexts) -> bool {
+    KeyEvent[] attempt;
+    for (size_t i = 0; i < r.pending.len(); ++i) { attempt.push(r.pending[i]); }
+    attempt.push(k);
+
+    int exact = -1;
+    bool prefix = false;
+    for contexts : want {
+        for (size_t i = 0; i < r.commands.len(); ++i) {
+            if (r.commands[i].context != want) { continue; }
+            if (r.commands[i].binding.len() == 0) { continue; }
+            if (!_starts_with(r.commands[i].binding, attempt)) { continue; }
+            if (!command_available(r, i, ctx)) { continue; }
+            if (r.commands[i].binding.len() == attempt.len()) {
+                if (exact < 0) { exact = int(i); }
+            } else {
+                prefix = true;
+            }
+        }
+        // This keymap answered. An outer one may bind the same key, and not
+        // looking is precisely what makes the inner one shadow it.
+        if (exact >= 0 || prefix) { break; }
+    }
+
+    // An exact match wins even when a longer binding also matches. The
+    // alternative is waiting to see whether the next key extends it, which
+    // means every Ctrl+K feels frozen until you press something else.
+    if (exact >= 0) {
+        r.pending.clear();
+        return run_command(r, exact, ctx);
+    }
+    if (prefix) {
+        r.pending = attempt;
+        return true;
+    }
+    // No match. A dangling prefix is dropped rather than retried, so a
+    // mistyped sequence does not silently arm the next keystroke.
+    r.pending.clear();
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Continuations -- "what can I press next"
+// ---------------------------------------------------------------------------
+
+// One reachable next chord.
+//
+// `count` is how many commands sit under it, so a group can say how much it
+// hides without the caller walking the registry a second time.
+export struct Continuation {
+    KeyEvent key;       // the chord to press next
+    // The command this key would RUN, or "" when it only leads somewhere.
+    // Non-empty and `isPrefix` together are not a contradiction: a keymap may
+    // bind both `ctrl+s` and `ctrl+s x`, and dispatch prefers the exact match,
+    // so the key both runs something and continues.
+    string label;
+    bool isPrefix;      // at least one longer binding continues through this key
+    int count;          // commands reachable through this key (1 for a lone leaf)
+}
+
+export function Continuation() -> Continuation {
+    Continuation result;
+    result.key = KeyEvent(KeyCode::Unknown(), 0, MOD_NONE);
+    result.isPrefix = false;
+    result.count = 0;
+    return result;
+}
+
+// Every chord that could come next, given what is already held or typed.
+//
+// TWO PREFIX SOURCES, ONE QUERY, because which-key is about a PREFIX and not
+// about modifiers:
+//   * `pending` -- a partially typed chord SEQUENCE (`Ctrl+X` of `Ctrl+X s`).
+//     Pass `pending_binding(r)`.
+//   * `mods` -- a currently HELD modifier set. MOD_NONE means "no filter"; any
+//     other value keeps only continuations whose next chord carries exactly
+//     those modifiers, which is what makes holding Ctrl and then adding Shift
+//     REPLACE the list rather than extend it.
+// Building only the first and bolting the second on later means two walks over
+// one registry, and they drift.
+//
+// SHADOWING IS RESOLVED PER KEY, the way dispatch resolves it. `dispatch_key_in`
+// stops at the first keymap that answers FOR THE KEY IT WAS GIVEN; it does not
+// stop at the first keymap that answers for anything. So a key bound only in an
+// outer context is still reachable and still belongs in this list -- taking the
+// first keymap that yields any match at all would hide it, and the hint would
+// then disagree with what the keystroke actually does. Walking contexts
+// innermost-first and letting the FIRST claimant of a key keep it reproduces
+// dispatch exactly.
+//
+// Availability is checked with the same `command_available` dispatch uses, so a
+// listed binding is one that would really fire.
+export function continuations(Registry* r, u8* ctx, string[] contexts,
+                              KeyEvent[] pending, u8 mods) -> Continuation[] {
+    Continuation[] out;
+    string[] claimedBy;     // parallel to `out`: the keymap that claimed that key
+    size_t depth = pending.len();
+
+    for contexts : want {
+        for (size_t i = 0; i < r.commands.len(); ++i) {
+            if (r.commands[i].context != want) { continue; }
+            KeyEvent[] b = r.commands[i].binding;
+            if (b.len() <= depth) { continue; }        // nothing follows
+            if (!_starts_with(b, pending)) { continue; }
+            if (!command_available(r, i, ctx)) { continue; }
+
+            KeyEvent next = b[depth];
+            if (mods != MOD_NONE && next.mods != mods) { continue; }
+
+            // First claimant keeps the key: contexts are walked innermost-first,
+            // so this is the command the keystroke would run.
+            int at = -1;
+            for (size_t j = 0; j < out.len(); ++j) {
+                if (_chord_eq(out[j].key, next)) { at = int(j); }
+            }
+            if (at >= 0) {
+                // SHADOW vs GROUP, and conflating them is what makes a hint
+                // lie. Claimed by an OUTER keymap means this command is
+                // unreachable -- the inner binding wins the key -- so it is
+                // not listed and does not inflate the group count. Claimed by
+                // THIS keymap means two commands genuinely sit under one key.
+                if (claimedBy[at] != want) { continue; }
+                out[at].count += 1;
+                if (b.len() == depth + 1) {
+                    out[at].label = r.commands[i].title;
+                } else {
+                    out[at].isPrefix = true;
+                }
+                continue;
+            }
+
+            Continuation c = Continuation();
+            c.key = next;
+            c.count = 1;
+            c.isPrefix = b.len() > depth + 1;
+            if (!c.isPrefix) { c.label = r.commands[i].title; }
+            out.push(c);
+            claimedBy.push(want);
+        }
+    }
+    return out;
+}
+
+// The live partial sequence, so a caller can hand it straight back to
+// `continuations` without reaching into the Registry.
+export function pending_binding(Registry* r) -> KeyEvent[] {
+    KeyEvent[] out;
+    for (size_t i = 0; i < r.pending.len(); ++i) { out.push(r.pending[i]); }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Palette filtering
+// ---------------------------------------------------------------------------
+
+// Subsequence match with a bias toward matches at a word start, which is what
+// makes "lc" find "log.clear" ahead of "locale". Returns -1 for no match.
+// The shared walk behind both the score and the highlight.
+//
+// Two callers want different things out of one traversal: ranking wants the
+// number, the palette wants the POSITIONS to embolden. Writing a second matcher
+// "just to find the positions" is how a highlight ends up marking characters
+// that did not earn the score -- they agree only if they are the same walk.
+function _fuzzy_scan(string hay, string needle, int[]* pos) -> int {
+    if (needle.len() == 0) { return 0; }
+    string h = to_lower(hay);
+    string n = to_lower(needle);
+
+    int score = 0;
+    size_t hi = 0;
+    size_t ni = 0;
+    int streak = 0;
+    while (hi < h.len() && ni < n.len()) {
+        if (charAt(h, hi) == charAt(n, ni)) {
+            score += 1 + streak;
+            // A match right after a separator is a word start, and worth more
+            // than one buried mid-token.
+            if (hi == 0) { score += 4; }
+            else {
+                char prev = charAt(h, hi - 1);
+                if (prev == '.' || prev == ' ' || prev == '_') { score += 4; }
+            }
+            pos.push(int(hi));
+            ++streak;
+            ++ni;
+        } else {
+            streak = 0;
+        }
+        ++hi;
+    }
+    if (ni < n.len()) { return -1; }
+    return score;
+}
+
+export function fuzzy_score(string hay, string needle) -> int {
+    int[] pos;
+    return _fuzzy_scan(hay, needle, &pos);
+}
+
+// Byte offsets in `hay` that matched, empty when there is no match at all.
+//
+// Cleared on a failed match rather than returned partially filled: a partial
+// walk has real positions in it, and handing those back would highlight a
+// prefix of a command that was filtered OUT.
+export function fuzzy_positions(string hay, string needle) -> int[] {
+    int[] pos;
+    int s = _fuzzy_scan(hay, needle, &pos);
+    if (s < 0) { pos.clear(); }
+    return pos;
+}
+
+// Command indices matching `filter`, best first, restricted to what is
+// currently available. Empty filter lists everything available.
+export function palette_matches(Registry* r, string filter, u8* ctx) -> int[] {
+    int[] hits;
+    int[] scores;
+    for (size_t i = 0; i < r.commands.len(); ++i) {
+        if (!command_available(r, i, ctx)) { continue; }
+        // Match against the title AND the id: the title is what a newcomer
+        // reads, the id is what someone who knows the system types.
+        int a = fuzzy_score(r.commands[i].title, filter);
+        int b = fuzzy_score(r.commands[i].id, filter);
+        int best = a;
+        if (b > best) { best = b; }
+        if (best < 0) { continue; }
+        hits.push(int(i));
+        scores.push(best);
+    }
+    // Insertion sort: the list is short and stability keeps registration order
+    // as the tie-break, so an unfiltered palette reads in a deliberate order
+    // rather than an arbitrary one.
+    for (size_t i = 1; i < hits.len(); ++i) {
+        int h = hits[i];
+        int s = scores[i];
+        size_t j = i;
+        while (j > 0 && scores[j - 1] < s) {
+            hits[j] = hits[j - 1];
+            scores[j] = scores[j - 1];
+            --j;
+        }
+        hits[j] = h;
+        scores[j] = s;
+    }
+    return hits;
+}

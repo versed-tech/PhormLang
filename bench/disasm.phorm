@@ -1,0 +1,541 @@
+// bench/disasm.phorm -- diff Phorm's OWN codegen against a native compiler
+// (clang or msvc) for a bench kernel, using the shared `textdiff` module for
+// the aligned side-by-side view.
+//
+// Phorm's asm comes from `phorm --flag dump-code=asm` (the code a run of
+// bench/kernels/<name>.phorm places). The native side compiles bench/kernels/cpp/
+// <name>.cpp with the SAME flags as native.phorm and disassembles the .obj:
+// with no LTO its function bytes are what the linked bench exe runs -- ground
+// truth.
+//
+// Both listings are normalized to bare `mnemonic operands` before diffing:
+//   - strip addresses, byte columns, section/file chrome, and label lines
+//   - collapse whitespace; drop objdump `# imm` comments and `<sym>` targets
+//   - canonicalize every immediate to lowercase hex (Phorm prints decimal,
+//     objdump `0x..`, dumpbin `..h` -- otherwise every ALU line reads as
+//     "changed")
+//   - reduce branches/calls to the mnemonic alone (targets are addresses vs
+//     named labels and can never align)
+// so the LCS line-diff snaps structurally-identical runs together and marks
+// the genuine divergences with < (phorm-only) / > (native-only) / ~ (changed).
+//
+// Usage (run from the worktree root):
+//   phorm bench/disasm.phorm <kernel> <clang|gcc|msvc> [--fn=NAME] [--vectorize] [--width=N] [--raw]
+//
+// <kernel> names both bench/kernels/<kernel>.phorm and bench/kernels/cpp/
+// <kernel>.cpp : int_alu_mix inline_leaves call_overhead shuffle fib matmul sha1_block
+// nested sort hmap strfind. --raw also dumps the two un-normalized listings.
+//
+// clang needs clang++ + llvm-objdump ; msvc needs cl + dumpbin (the VS x64
+// Native Tools prompt provides all four). Raw + normalized listings and the
+// rendered diff persist under bench/disasm/ (gitignored, regenerable).
+
+import process;
+import string;
+import array;
+import os;         // parse_uint -- validates and converts in one call
+import analyze;    // split_sections / section_base_name -- the ONE reader of
+                   // the compiler's `; ===== <name> =====` dump format
+import fs;
+import textdiff;
+import native_cc;  // cc_flags -- shared with native.phorm, so the disassembly
+                   // is of the same code the timing table measured
+
+string OUT_DIR = "bench/disasm";
+
+// ---------------------------------------------------------------------------
+// Small numeric helpers. The parsing itself is `os::parse_uint`, which
+// validates AND converts in one call, so a malformed operand is left alone
+// rather than normalized to a plausible number.
+// ---------------------------------------------------------------------------
+
+// Canonical lowercase-hex form of a value, no leading zeros: 0x12345.
+function _hex(size_t v) -> string {
+    string h = to_hex(v);   // 16-digit zero-padded lowercase, no prefix
+    size_t i = 0;
+    while (i + 1 < len(h) && charAt(h, i) == '0') { ++i; }
+    return concat("0x", substr(h, i));
+}
+
+// ---------------------------------------------------------------------------
+// Normalization.
+// ---------------------------------------------------------------------------
+
+// Trim, replace tabs with spaces, collapse internal whitespace runs to one.
+function _collapse(string s) -> string {
+    string t = replace_all(s, "\t", " ");
+    string_view[] toks = split(t, ' ');
+    string out = "";
+    for toks: tk {
+        if (len(tk) == 0) { continue; }
+        if (len(out) > 0) { append(out, " "); }
+        append(out, tk);
+    }
+    return out;
+}
+
+// A jump / call / ret : its operand is a target that never aligns, so keep
+// the mnemonic alone.
+function _is_branch(string mn) -> bool {
+    if (mn == "jmp" || mn == "call" || mn == "ret" || mn == "retn") { return true; }
+    if (len(mn) >= 2 && charAt(mn, 0) == 'j') { return true; }   // je/jne/jle/jge/ja/jb/...
+    if (starts_with(mn, "loop")) { return true; }
+    return false;
+}
+
+// Canonicalize one operand token: numerics -> lowercase hex, else verbatim.
+function _canon_tok(string t) -> string {
+    string s = trim(t);
+    if (len(s) == 0) { return ""; }
+    bool neg = starts_with(s, "-");
+    string body = neg ? substr(s, 1) : s;
+    string sign = neg ? "-" : "";
+    u64 v = 0;
+    if (parse_uint(body, 10, &v)) { return concat(sign, _hex(v)); }
+    if (starts_with(body, "0x") || starts_with(body, "0X")) {
+        if (parse_uint(substr(body, 2), 16, &v)) { return concat(sign, _hex(v)); }
+    }
+    if (ends_with(body, "h") || ends_with(body, "H")) {
+        if (parse_uint(substr(body, 0, len(body) - 1), 16, &v)) {
+            return concat(sign, _hex(v));
+        }
+    }
+    return s;
+}
+
+// What a bare identifier denotes: "" = not a register, "r" = allocatable GPR,
+// "x" = vector register, "sp"/"bp" = the frame registers, kept LITERAL.
+//
+// The frame registers stay because they are not an allocation choice: an
+// operand naming rsp/rbp is stack traffic, which is exactly what a shape diff
+// should still show. Collapsing them into "r" would hide the one difference
+// worth seeing (gcc touches the frame 54 times on tiled_unroll4 where we touch
+// it 93) behind a wall of identical-looking lines.
+function _reg_kind(string w) -> string {
+    if (w == "rsp" || w == "esp" || w == "sp" || w == "spl") { return "sp"; }
+    if (w == "rbp" || w == "ebp" || w == "bp" || w == "bpl") { return "bp"; }
+    if (starts_with(w, "xmm") || starts_with(w, "ymm") || starts_with(w, "zmm"))
+        { return "x"; }
+    // r8 .. r15, with an optional d/w/b width suffix.
+    if (len(w) >= size_t(2) && charAt(w, 0) == 'r') {
+        size_t i = 1;
+        bool digits = false;
+        while (i < len(w) && charAt(w, i) >= '0' && charAt(w, i) <= '9') { digits = true; i += 1; }
+        if (digits) {
+            if (i == len(w)) { return "r"; }
+            if (i + 1 == len(w)) {
+                char sfx = charAt(w, i);
+                if (sfx == 'd' || sfx == 'w' || sfx == 'b') { return "r"; }
+            }
+        }
+    }
+    if (w == "rax" || w == "rbx" || w == "rcx" || w == "rdx"
+        || w == "rsi" || w == "rdi") { return "r"; }
+    if (w == "eax" || w == "ebx" || w == "ecx" || w == "edx"
+        || w == "esi" || w == "edi") { return "r"; }
+    if (w == "ax" || w == "bx" || w == "cx" || w == "dx"
+        || w == "si" || w == "di") { return "r"; }
+    if (w == "al" || w == "bl" || w == "cl" || w == "dl"
+        || w == "ah" || w == "bh" || w == "ch" || w == "dh"
+        || w == "sil" || w == "dil") { return "r"; }
+    return "";
+}
+
+// Replace every register name in an operand with its class, leaving the rest of
+// the operand's shape intact: `qword ptr [rbx + 8*r11 + 0x8]` becomes
+// `qword ptr [r + 8*r + 0x8]`. Two functions that differ only in which
+// registers the allocator picked then normalize to the SAME text, so the diff
+// can align them and show what actually differs.
+function _abstract_regs(string s) -> string {
+    string out = "";
+    string word = "";
+    for 0..len(s) : i {
+        char c = charAt(s, i);
+        bool idc = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_';
+        if (idc) { push_back(&word, c); continue; }
+        if (!empty(word)) {
+            string k = _reg_kind(word);
+            append(out, empty(k) ? word : k);
+            word = "";
+        }
+        push_back(&out, c);
+    }
+    if (!empty(word)) {
+        string k = _reg_kind(word);
+        append(out, empty(k) ? word : k);
+    }
+    return out;
+}
+
+// Reduce one raw listing line to canonical `mnemonic op, op`, or "" to drop it.
+function _norm_line(string raw, bool is_phorm, bool noregs) -> string {
+    string line = trim(raw);
+    if (len(line) == 0) { return ""; }
+
+    if (is_phorm) {
+        if (starts_with(line, ";")) { return ""; }         // header / annotation
+        size_t sc = find(line, ';');                       // trailing comment
+        if (sc != NPOS) { line = trim(substr(line, 0, sc)); }
+        if (len(line) == 0) { return ""; }
+        if (ends_with(line, ":") && find(line, ' ') == NPOS) { return ""; }  // label
+    } else {
+        if (ends_with(line, "):") || ends_with(line, ">:")) { return ""; }   // fn header
+        if (starts_with(line, "Dump of file") || starts_with(line, "File Type")
+            || starts_with(line, "Disassembly") || starts_with(line, "Summary")
+            || contains(line, "file format")) { return ""; }
+        size_t colon = find(line, ':');                    // strip leading address
+        if (colon != NPOS) {
+            string pre = trim(substr(line, 0, colon));
+            u64 addr = 0;
+            if (parse_uint(pre, 16, &addr)) { line = substr(line, colon + 1); }
+        }
+        size_t lt = find(line, " <");                      // objdump target symbol
+        if (lt != NPOS) { line = substr(line, 0, lt); }
+        size_t hash = find(line, " #");                    // objdump imm comment
+        if (hash != NPOS) { line = substr(line, 0, hash); }
+    }
+
+    line = _collapse(line);
+    if (len(line) == 0) { return ""; }
+
+    size_t sp = find(line, ' ');
+    string mn = (sp == NPOS) ? line : substr(line, 0, sp);
+    if (_is_branch(mn)) { return mn; }
+    if (starts_with(mn, "nop")) { return "nop"; }
+    if (sp == NPOS) { return mn; }
+
+    string ops = trim(substr(line, sp + 1));
+    string_view[] parts = split(ops, ',');
+    string out = mn;
+    bool first = true;
+    for parts: p {
+        append(out, first ? " " : ", ");
+        string tok = _canon_tok(to_string(p));
+        append(out, noregs ? _abstract_regs(tok) : tok);
+        first = false;
+    }
+    return out;
+}
+
+// Normalize a whole listing to one canonical instruction per line.
+function _normalize(string raw, bool is_phorm, bool noregs) -> string {
+    string_view[] lines = split_lines(raw);
+    string out = "";
+    for lines: ln {
+        string n = _norm_line(to_string(ln), is_phorm, noregs);
+        if (len(n) == 0) { continue; }
+        append(out, n);
+        append(out, "\n");
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Per-function slicing.
+//
+// The diff takes ONE function per side. Normalization deliberately drops label
+// and header lines, so a whole-file listing leaves the LCS nothing to anchor
+// on: diffing matmul's five kernels against the native listing's five reported
+// "294 native-only, 0 phorm-only" -- every line an insertion, which is what a
+// failed alignment looks like, not a codegen difference.
+//
+// Filtering by name works because the two sides already agree on it: every
+// bench kernel exports the same function names on the Phorm and C++ sides
+// (matmul: naive interchange inter_unroll4 tiled tiled_unroll4, both sides).
+// Where the C++ file has extra internal helpers (sort's `_qsort`), the filter
+// simply skips them.
+// ---------------------------------------------------------------------------
+
+// `; ===== tiled@double*@double*@int =====` -> `tiled`.
+
+// The identifier against the LAST '(' of a native header line. Both backends
+// print a demangled signature -- objdump `<int __cdecl f(char *)>:` and dumpbin
+// `?f@@YA... (int __cdecl f(char *)):` -- and in both the name sits there.
+function _fn_of_native(string line) -> string {
+    size_t open_ = NPOS;
+    for 0..len(line) : i { if (charAt(line, i) == '(') { open_ = i; } }
+    if (open_ == NPOS || open_ == size_t(0)) { return ""; }
+    size_t b = open_;
+    while (b > size_t(0)) {
+        char c = charAt(line, b - 1);
+        bool idc = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_';
+        if (!idc) { break; }
+        b -= size_t(1);
+    }
+    string out = "";
+    for b..open_ : i { push_back(&out, charAt(line, i)); }
+    return out;
+}
+
+// The function a NATIVE header line names, or "" if it is not a header.
+// The Phorm side does not come through here: its `; ===== <name> =====` banner
+// is the compiler's own format and is read by analyze::split_sections, which
+// every reader of that format shares.
+function _fn_of_native_hdr(string line) -> string {
+    // Native body lines are indented instructions; only a header is flush-left
+    // and carries a demangled signature.
+    if (starts_with(line, " ") || starts_with(line, "\t")) { return ""; }
+    if (find(line, "(") == NPOS) { return ""; }
+    return _fn_of_native(line);
+}
+
+// Every function a listing defines, in order.
+function _functions_in(string raw, bool is_phorm) -> string[] {
+    string[] names;
+    if (is_phorm) {
+        for split_sections(raw) : s {
+            push(&names, string(section_base_name(s.name)));
+        }
+        return names;
+    }
+    string_view[] lines = split_lines(raw);
+    for lines: ln {
+        string n = _fn_of_native_hdr(to_string(ln));
+        if (!empty(n)) { push(&names, n); }
+    }
+    return names;
+}
+
+// Just `fn`'s body lines: from its header to the next header (exclusive).
+function _slice_fn(string raw, bool is_phorm, string fn) -> string {
+    string out = "";
+    if (is_phorm) {
+        bool found = false;
+        FuncSection s = find_section(split_sections(raw),
+                                     fn, &found);
+        if (found) { append(out, string(s.body)); }
+        return out;
+    }
+    bool in_fn = false;
+    string_view[] lines = split_lines(raw);
+    for lines: ln {
+        string line = to_string(ln);
+        string n = _fn_of_native_hdr(line);
+        if (!empty(n)) { in_fn = (n == fn); continue; }
+        if (in_fn) { append(out, line); append(out, "\n"); }
+    }
+    return out;
+}
+
+function _join(string[] xs) -> string {
+    string out = "";
+    for xs: x { if (!empty(out)) { append(out, " "); } append(out, x); }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Process helpers.
+// ---------------------------------------------------------------------------
+
+function _run(string[] argv, string what) -> bool {
+    ProcResult<ProcessResult> r = run(&argv, RunOpts());
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        print(`  {what}: process failed to launch (on PATH?)`);
+        return false;
+    }
+    if (r.ok.exit_code != 0) {
+        print(`  {what} FAILED (exit {r.ok.exit_code}):`);
+        print(string(begin(r.ok.stderr), len(r.ok.stderr)));
+        return false;
+    }
+    return true;
+}
+
+function _capture(string[] argv, string what) -> string {
+    ProcResult<ProcessResult> r = run(&argv, RunOpts());
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        print(`  {what}: process failed to launch (on PATH?)`);
+        return "";
+    }
+    return string(begin(r.ok.stdout), len(r.ok.stdout));
+}
+
+// Compile the C++ kernel with `platform` and return its disassembly (Intel).
+function _native_asm(string name, string platform, bool vec) -> string {
+    string cpp = `bench/kernels/cpp/{name}.cpp`;
+    if (platform == "clang" || platform == "gcc") {
+        // gcc rides the same llvm-objdump path: it reads the COFF object g++
+        // emits and prints the identical `0000 <name(args)>:` headers, so the
+        // header parser and normalizer need no special case. Only the compiler
+        // and the vectorizer-off spelling differ -- gcc REJECTS clang's, which
+        // is why the flags cannot simply be shared (see native.phorm).
+        bool is_gcc = platform == "gcc";
+        string obj = `trace/{name}_{platform}.obj`;
+        // Code-affecting flags come from bench/native_cc.phorm, the ONE
+        // definition native.phorm also uses. A disassembly taken under
+        // different flags than the timing table is not evidence about the
+        // timing table, and nothing warns you.
+        string[] cc = [is_gcc ? string("g++") : string("clang++")];
+        for cc_flags(is_gcc ? string("gcc") : string("clang"), vec) : cf {
+            push(cc, cf);
+        }
+        push(cc, string("-c")); push(cc, cpp); push(cc, string("-o")); push(cc, obj);
+        if (!_run(cc, is_gcc ? "g++" : "clang++")) { return ""; }
+        string[] od = ["llvm-objdump", "-d", "--demangle", "--no-show-raw-insn",
+                       "--x86-asm-syntax=intel", obj];
+        return _capture(od, "llvm-objdump");
+    }
+    string mobj = `trace/{name}_msvc.obj`;
+    string[] mc = ["cl", "/O2", "/nologo", "/EHsc"];
+    if (!vec) { push(mc, string("/DPHORM_NOVEC")); }
+    push(mc, string("/c")); push(mc, cpp); push(mc, `/Fo{mobj}`);
+    if (!_run(mc, "cl")) { return ""; }
+    string[] dd = ["dumpbin", "/disasm:nobytes", "/nologo", mobj];
+    return _capture(dd, "dumpbin");
+}
+
+function _save(string path, string content) -> void {
+    FsResult<bool> w = write_text(path, content);
+    if (w.tag == Result<string, bool>::ok) { print(`  saved -> {path}`); }
+    else { print(`  WARN: could not write {path}`); }
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc < 3) {
+        print("usage: phorm bench/disasm.phorm <kernel> <clang|gcc|msvc> [--fn=NAME] [--noregs] [--vectorize] [--width=N] [--raw]");
+        print("  --noregs abstracts allocatable registers to r/x (rsp/rbp stay literal),");
+        print("  so code differing only in register choice aligns and the SHAPES diff.");
+        print("  kernel names bench/kernels/<kernel>.phorm + bench/kernels/cpp/<kernel>.cpp :");
+        print("    int_alu_mix inline_leaves call_overhead single_call shuffle fib recur matmul sha1_block");
+        print("    nested sort hmap hmap_u strfind callpress callpress_norec");
+        print("    array1d loop_algebra indirect_mem byte_scan mem_shapes branch_shapes");
+        print("    bytes_peep parse_lite sort_adjacent filter_compact select_arith polybench_lite");
+        print("    iv_shapes mem_loops spmv call_shapes int_idioms parse_scan sort_more negative_controls");
+        print("    linalg_lite vec_modes matmul_arr");
+        print("  (matmul_probe / matmul_tiled_probe are Phorm-vs-Phorm probes with no C++");
+        print("  twin, so they cannot be diffed here.)");
+        print("  --fn=NAME diffs ONE function. Required when the kernel file holds");
+        print("  more than one (matmul: naive interchange inter_unroll4 tiled tiled_unroll4;");
+        print("  array1d: prefix_sum saxpy dot; loop_algebra: triangular_nest poly_eval_iter");
+        print("  iter_sum_n iter_gcd; indirect_mem: gather_sum scatter_add histogram_u8;");
+        print("  byte_scan: early_exit_scan memchr_scalar strlen_scalar strlen_short memchr_short");
+        print("  slen_call_short;");
+        print("  mem_shapes: list_sum stencil_1d aos_dot soa_dot;");
+        print("  branch_shapes: binary_search state_machine interp_dispatch switch_const switch_work;");
+        print("  bytes_peep: bswap_buffer pack_bytes unpack_bytes; parse_lite: atoi_loop ws_skip;");
+        print("  sort_adjacent: insertion_sort heapsort_iter;");
+        print("  select_arith: clamp_loop abs_diff_sum count_if count_lt_u8;");
+        print("  polybench_lite: gesummv atax; iv_shapes: geom_series countdown_iv strided_sum;");
+        print("  mem_loops: memcpy_loop memset_loop; call_shapes: mutual_even_odd many_leaves");
+        print("  tree_sum_ptr; int_idioms: mul_high_pattern sdiv_const; parse_scan: csv_split_count");
+        print("  line_hash utf8_validate_ascii; sort_more: merge_pass counting_sort_u8;");
+        print("  negative_controls: volatile_acc ordered_fp_sum opaque_div;");
+        print("  linalg_lite: gemv_row gemv_col ger transpose conv1d mm4x4;");
+        print("  vec_modes: saxpy_f32 isum_i32 isum_i64 fmax_f64 cvt_i32_f64 select_f64 cmul_aos).");
+        return 1;
+    }
+    string name = argv[1];
+    string platform = argv[2];
+    if (platform != "clang" && platform != "gcc" && platform != "msvc") {
+        print(`error: platform must be 'clang', 'gcc' or 'msvc' (got '{platform}')`);
+        return 1;
+    }
+    bool vec = false;
+    bool raw = false;
+    bool noregs = false;
+    int width = 40;
+    string fn = "";
+    for 3..argc : i {
+        string a = argv[i];
+        if (a == "--vectorize") { vec = true; }
+        else if (a == "--raw") { raw = true; }
+        else if (a == "--noregs") { noregs = true; }
+        else if (starts_with(a, "--width=")) {
+            // Validated, not silently zeroed: `--width=abc` is an error, not
+            // width 0.
+            u64 w = 0;
+            if (!parse_uint(substr(a, 8), 10, &w)) {
+                print(`disasm: bad --width= value in '{a}'`);
+                return 2;
+            }
+            width = int(w);
+        }
+        else if (starts_with(a, "--fn=")) { fn = substr(a, 5); }
+    }
+
+    // Phorm side: the kernel's code as a run compiles it.
+    string kpath = `bench/kernels/{name}.phorm`;
+    Result<string, string> kd = code_dump(kpath, "asm", false, -1, vec);
+    if (kd.tag == Result<string, string>::error) {
+        print(`error: {kd.error}`);
+        return 1;
+    }
+    string phorm_asm = kd.ok;
+
+    // Native side.
+    string nat_asm = _native_asm(name, platform, vec);
+    if (empty(nat_asm)) {
+        print("error: native disassembly is empty (compile/dump failed above)");
+        return 1;
+    }
+
+    // ONE function per side. With several in the file the diff has to be told
+    // which; guessing would silently compare the wrong pair, and comparing all
+    // of them at once produces the all-insertions non-result.
+    string[] pfns = _functions_in(phorm_asm, true);
+    string[] nfns = _functions_in(nat_asm, false);
+    if (empty(fn)) {
+        if (len(pfns) == size_t(1)) {
+            fn = pfns[0];
+        } else {
+            print(`error: {name} defines {len(pfns)} functions -- name one with --fn=NAME`);
+            print(`  phorm: {_join(pfns)}`);
+            print(`  {platform}: {_join(nfns)}`);
+            return 1;
+        }
+    }
+    string sel_phorm = _slice_fn(phorm_asm, true, fn);
+    string sel_nat = _slice_fn(nat_asm, false, fn);
+    if (empty(sel_phorm)) {
+        print(`error: no function '{fn}' in the phorm listing -- have: {_join(pfns)}`);
+        return 1;
+    }
+    if (empty(sel_nat)) {
+        print(`error: no function '{fn}' in the {platform} listing -- have: {_join(nfns)}`);
+        return 1;
+    }
+
+    string norm_phorm = _normalize(sel_phorm, true, noregs);
+    string norm_nat = _normalize(sel_nat, false, noregs);
+
+    string_view[] la = split_lines(norm_phorm);
+    string_view[] lb = split_lines(norm_nat);
+    DiffOp[] ops = diff_lines(la, lb);
+
+    int only_phorm = 0;
+    int only_nat = 0;
+    diff_counts(ops, &only_phorm, &only_nat);
+
+    string tag = vec ? "vec" : "scalar";
+    string rendered = render_side_by_side(ops, "phorm", platform, width);
+
+    print(`\n===== {name}:{fn} : phorm vs {platform} ({tag}) =====`);
+    print(`markers:  ' ' equal   '~' changed   '<' phorm-only   '>' {platform}-only`);
+    print(`lines: {len(la)} phorm / {len(lb)} {platform}   diverging: {only_phorm} phorm-only, {only_nat} {platform}-only\n`);
+    print(rendered);
+
+    if (raw) {
+        print("\n----- raw phorm -----");
+        print(sel_phorm);
+        print(`\n----- raw {platform} -----`);
+        print(sel_nat);
+    }
+
+    // Named per FUNCTION: a run for matmul's `tiled` must not overwrite the
+    // artifacts of a run for `tiled_unroll4`.
+    string shape = noregs ? ".noregs" : "";
+    FsResult<bool> _md = mkdir(OUT_DIR);
+    _save(`{OUT_DIR}/{name}.{fn}.phorm.asm`, sel_phorm);
+    _save(`{OUT_DIR}/{name}.{fn}.{platform}.{tag}.asm`, sel_nat);
+    _save(`{OUT_DIR}/{name}.{fn}.vs.{platform}.{tag}{shape}.diff`, rendered);
+    // The normalized forms are the diff's actual input; keep them when shapes
+    // are being compared, since "why did these two not align" is answered there
+    // and nowhere else.
+    if (noregs) {
+        _save(`{OUT_DIR}/{name}.{fn}.phorm.shape`, norm_phorm);
+        _save(`{OUT_DIR}/{name}.{fn}.{platform}.shape`, norm_nat);
+    }
+    return 0;
+}

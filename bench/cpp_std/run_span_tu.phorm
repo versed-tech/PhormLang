@@ -1,0 +1,58 @@
+// run_span_tu.phorm -- EXECUTION timing for the ported span, matched against
+// run_span_tu.cpp. The span twin of run_tu.phorm, same contract and same protocol.
+//
+// TWO WORKLOADS, because a span has nothing else to measure:
+//
+//   lifecycle -- the full exerciser in a loop. DO NOT COMPARE THIS ROW ACROSS LANGUAGES: it
+//                is the one lifecycle row in the corpus the C++ side can CONSTANT-FOLD.
+//                Every other module's allocates, which defeats folding; a span allocates
+//                nothing and the exerciser is pure with a loop-invariant argument, so clang
+//                computes the whole thing at compile time and reports 0.3 us for 200
+//                iterations of a 338-step body against phorm's 130. The checksums still
+//                agree because folding gets the right answer -- it just gets it early.
+//                Kept because it still exercises the API surface for the COMPILE axis.
+//
+//   traverse  -- a full walk through `operator []`, the write path. THE codegen row: with no
+//                allocation, no growth policy and no cleanup anywhere, this isolates pure
+//                index-and-load codegen more cleanly than any other module can.
+//
+// Kept in lockstep with run_span_tu.cpp: same types, same workloads, same order.
+import std;
+import exercise_span;
+import tu_iters;
+
+// Matches run_tu's TRAVERSE_LEN so the containers' hot-loop rows are comparable.
+const size_t VIEW_LEN = 4096;
+
+function main(int argc, char** argv) -> int {
+    TuIters iters = parse_tu_iters(argc, argv, 200);
+    size_t n_lifecycle = iters_for(&iters, "lifecycle");
+    size_t n_traverse  = iters_for(&iters, "traverse");
+
+    int[] small;
+    for 0..SPAN_N : i { push(small, int(i)); }
+
+    size_t acc = 0;
+    auto t0 = timer_start();
+    for 0..n_lifecycle : it { acc += exercise_span(small); }
+    double usA = timer_elapsed_us(t0);
+
+    // Built OUTSIDE the timed region: the traverse row exists to exclude allocation, and a
+    // span cannot allocate anyway.
+    int[] backing;
+    for 0..VIEW_LEN : i { push(backing, int(i)); }
+    span<int> sp = span(backing);
+
+    size_t sum = 0;
+    auto t1 = timer_start();
+    for 0..n_traverse : it {
+        for 0..VIEW_LEN : i { sum += sp[i]; }
+    }
+    double usB = timer_elapsed_us(t1);
+
+    print(`BENCHRESULT lifecycle {usA}`);
+    print(`BENCHRESULT traverse {usB}`);
+    print(`CHECKSUM lifecycle {acc}`);
+    print(`CHECKSUM traverse {sum}`);
+    return 0;
+}

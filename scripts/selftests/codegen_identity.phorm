@@ -1,0 +1,112 @@
+// codegen_identity -- does a compiler change leave the generated code alone? Every self-test and
+// numerics test is compiled (not run) with --flag dump-code=asm and dump-code-imports=1, so its
+// imported module code is in the dump too, at each opt level; the reference phase saves the
+// dumps, the compare phase compiles them again and reports each function whose code differs,
+// after determinism_kit's normalization (comments and table / id numbers dropped).
+//
+// Two phases, each its own run, because two compilers cannot alternate: each binary's compiler
+// hash invalidates the other's pmods. Build the reference first, then the change:
+//
+//   copy x64/Release/phorm.exe x64/Release/phorm_ref.exe   (before the change)
+//   GATE_PHORM_BIN=x64/Release/phorm_ref.exe PHORM_WATCHDOG_MS=600000 PHORM_JIT=1 \
+//     PHORM_MODULES_PATH=scripts/modules x64/Release/phorm.exe -O2 \
+//     scripts/selftests/codegen_identity.phorm --phase ref
+//   (rebuild with the change)
+//   GATE_PHORM_BIN=x64/Release/phorm.exe ... scripts/selftests/codegen_identity.phorm --phase new
+//
+// Not a test: the name matches neither suffix the runner collects.
+import std;
+import args;
+import test_env;          // run_phorm, scripts_dir
+import determinism_kit;   // functions_of
+
+function corpus() -> string[] {
+    string[] out;
+    FsResult<Array<DirEntry>> ls = list_dir(join(scripts_dir(), "selftests"));
+    if (ls.tag == FsResult<Array<DirEntry>>::error) { return out; }
+    for ls.ok : e {
+        if (ends_with(e.name, string("_selftest.phorm")) || ends_with(e.name, string("_numtest.phorm"))) {
+            out.push(e.name);
+        }
+    }
+    sort(out);
+    return out;
+}
+
+function dump_at(string input, string opt) -> PhormRun {
+    string[] a;
+    a.push(`-{opt}`);
+    a.push(string("--flag"));
+    a.push(string("dump-code=asm"));
+    a.push(string("--flag"));
+    a.push(string("dump-code-imports=1"));
+    a.push(join(join(scripts_dir(), "selftests"), input));
+    return run_phorm(a);
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("phase", 'p', "ref: save every dump; new: compare against the saved ones"));
+    push(specs, with_default(str_opt("opts", 'o', "opt levels, comma-separated"), "O0,O2"));
+    push(specs, with_default(str_opt("dir", 'd', "where the reference dumps live"), "trace/codegen_identity"));
+    push(specs, str_opt("only", 's', "only inputs whose name contains this"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("codegen_identity", specs));
+        return 2;
+    }
+    ArgResult opts_ = parsed.ok;
+    if (get_flag(&opts_, "help")) { print(format_help("codegen_identity", specs)); return 0; }
+    string phase = get_str_or(&opts_, "phase", "");
+    if (phase != "ref" && phase != "new") { print("codegen_identity: --phase ref or --phase new"); return 2; }
+    string dir = get_str_or(&opts_, "dir", "trace/codegen_identity");
+    string only = get_str_or(&opts_, "only", "");
+    string[] levels;
+    for split(get_str_or(&opts_, "opts", "O0,O2"), ',') : o { levels.push(string(o)); }
+
+    string[] inputs = corpus();
+    int compared = 0;
+    int failedRef = 0;
+    int failedNew = 0;
+    int differFns = 0;
+    int differInputs = 0;
+    int missingFns = 0;
+    for levels : opt {
+        must(mkdir(join(dir, opt)));
+        for inputs : input {
+            if (only.len() > 0 && !contains(input, only)) { continue; }
+            string saved = join(join(dir, opt), input + ".txt");
+            PhormRun run = dump_at(input, opt);
+            const bool ok = run.ran && run.exitCode == 0;
+            if (phase == "ref") {
+                if (!ok) { print(`  ref failed: {opt} {input} (exit {run.exitCode})`); ++failedRef; continue; }
+                must(write_text(saved, run.out));
+                continue;
+            }
+            FsResult<string> ref = read_text(saved);
+            if (ref.tag == FsResult<string>::error) { continue; }   // the reference did not compile it
+            if (!ok) { print(`  NEW FAILED: {opt} {input} (exit {run.exitCode})`); ++failedNew; continue; }
+            ++compared;
+            umap<string, string> a = functions_of(ref.ok);
+            umap<string, string> b = functions_of(run.out);
+            int here = 0;
+            for a : name, body {
+                string* now = get(b, name);
+                if (now ==@ null) { print(`  missing: {opt} {input}: {name}`); ++missingFns; ++here; continue; }
+                if (*now != *body) { print(`  DIFFERS: {opt} {input}: {name}`); ++differFns; ++here; }
+            }
+            for b : name, body {
+                if (!contains(a, name)) { print(`  new function: {opt} {input}: {name}`); ++missingFns; ++here; }
+            }
+            if (here > 0) { ++differInputs; }
+        }
+    }
+    if (phase == "ref") {
+        print(`codegen_identity: reference dumps saved under {dir} ({failedRef} input(s) did not compile)`);
+        return 0;
+    }
+    print(`codegen_identity: {compared} dumps compared; {differInputs} with differences ({differFns} function(s) differ, {missingFns} only on one side); {failedNew} failed to compile with the new binary`);
+    return differInputs == 0 && failedNew == 0 ? 0 : 1;
+}

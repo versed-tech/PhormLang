@@ -1,0 +1,31 @@
+// array_min holding pointers: `push` stores the pointer in its slot (memory's store_at, `=@`),
+// never assigning through the slot into a pointee. Before store_at, array_min's push wrote
+// `*slot = val`, which for a pointer T auto-derefs once: through a fresh (null) slot, or into the
+// object an earlier pointer named; and a `const P*` element was refused outright.
+//
+// No testkit: it imports the full `array`, whose Array<T> would clash with array_min's.
+import array_min;
+
+struct P {
+    int x;
+};
+
+function main() -> int {
+    int fails = 0;
+    P a;
+    a.x = 7;
+    P b;
+    b.x = 5;
+    Array<P*> ps;
+    push(ps, &a);
+    push(ps, &b);
+    if (!(ps[0] ==@ &a && ps[1] ==@ &b)) { print("FAIL: push stores the pointers themselves"); ++fails; }
+    if (!(a.x == 7 && b.x == 5)) { print("FAIL: and writes through neither"); ++fails; }
+
+    Array<const P*> cs;
+    push(cs, &a);
+    if (!(cs[0] ==@ &a && cs[0].x == 7)) { print("FAIL: a const P* element is stored too"); ++fails; }
+
+    if (fails == 0) { print("array_min pointers: 3 checks ok"); }
+    return fails;
+}

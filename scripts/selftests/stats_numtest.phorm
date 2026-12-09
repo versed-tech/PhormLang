@@ -1,0 +1,54 @@
+// Numerics test: stats -- column means, the centred data, covariance and correlation, against
+// values worked by hand (two proportional columns: means 3 and 6, covariance [4 8; 8 16],
+// correlation 1; an anti-correlated pair), the covariance's two triangles equal on a wider
+// matrix, and the refusals (one observation; a column that does not vary).
+import result;
+import string;
+import math;
+import matrix;
+import stats;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+
+    matrix x = matrix_base<double>(3, 2, [1.0, 2.0, 3.0, 6.0, 5.0, 10.0]);
+    double[] m = column_means(x);
+    fails += ok("column means", m[0] == 3.0 && m[1] == 6.0);
+    matrix d = centred(x);
+    fails += ok("centred", *at(d, 0, 0) == -2.0 && *at(d, 2, 1) == 4.0);
+    Result<string, matrix> c = covariance(x);
+    fails += ok("covariance by hand", c.tag == Result<string, matrix>::ok && *at(c.ok, 0, 0) == 4.0 &&
+                *at(c.ok, 0, 1) == 8.0 && *at(c.ok, 1, 0) == 8.0 && *at(c.ok, 1, 1) == 16.0);
+    Result<string, matrix> r = correlation(x);
+    fails += ok("correlation of proportional columns", r.tag == Result<string, matrix>::ok &&
+                fabs(*at(r.ok, 0, 1) - 1.0) < 1e-15 && *at(r.ok, 0, 0) == 1.0);
+    Result<string, matrix> anti = correlation(matrix_base<double>(3, 2, [1.0, 3.0, 2.0, 2.0, 3.0, 1.0]));
+    fails += ok("anti-correlated", anti.tag == Result<string, matrix>::ok && fabs(*at(anti.ok, 1, 0) + 1.0) < 1e-15);
+
+    // A wider matrix: the covariance exactly symmetric, its diagonal each column's variance.
+    matrix w = matrix_base<double>(40, 9);
+    for 0..40 : i {
+        for 0..9 : j { *at(w, i, j) = sin(0.3 * double(i * 9 + j)) + 0.1 * double(j) * cos(0.7 * double(i)); }
+    }
+    Result<string, matrix> cw = covariance(w);
+    bool symmetric = cw.tag == Result<string, matrix>::ok;
+    double worst = 0.0;
+    if (symmetric) {
+        double[] mw = column_means(w);
+        for 0..9 : p {
+            for 0..9 : q { if (*at(cw.ok, p, q) != *at(cw.ok, q, p)) { symmetric = false; } }
+            double v = 0.0;
+            for 0..40 : i { v += (*at(w, i, p) - mw[p]) * (*at(w, i, p) - mw[p]); }
+            worst = fmax(worst, fabs(*at(cw.ok, p, p) - v / 39.0));
+        }
+    }
+    fails += ok("covariance exactly symmetric", symmetric);
+    fails += ok("covariance diagonal the variances", worst <= 1e-14);
+
+    fails += ok("one observation refused", covariance(matrix_base<double>(1, 2, [1.0, 2.0])).tag == Result<string, matrix>::error);
+    fails += ok("a constant column refused", correlation(matrix_base<double>(2, 2, [1.0, 5.0, 2.0, 5.0])).tag == Result<string, matrix>::error);
+
+    if (fails == 0) { print("[OK] stats"); }
+    return fails;
+}

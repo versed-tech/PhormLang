@@ -1,0 +1,160 @@
+// json_object_selftest.phorm -- json's objects keep their members in insertion order:
+// `set` of a key already there replaces its value in
+// place, a new key is appended, `remove` keeps the others' order; past JSON_INDEX_AT members an
+// index is kept and dropped again below half of it; iteration, copy and move keep the order; a
+// key given twice in a document keeps its first position with the later value, or is refused
+// when asked.
+import string;
+import array;
+import umap;
+import json;
+import pair;
+import testkit;
+
+function keys_text(const JsonObject o) -> string {
+    string out;
+    for o.keys() : k { out << *k << " "; }
+    return out;
+}
+
+function numbered(int n) -> JsonObject {
+    JsonObject o;
+    for 0..n : i {
+        string k;
+        k << "k" << i;
+        o.set(k, json_int(i));
+    }
+    return o;
+}
+
+// Every key of `numbered(n)` minus the removed ones found under its own value.
+function all_found(const JsonObject o) -> bool {
+    for o.members : m {
+        const JsonValue* v = o.lookup(m.name);
+        if (v ==@ null || v.Int != m.value.Int) { return false; }
+    }
+    return true;
+}
+
+function main() -> int {
+    expect_checks(37);
+    int fails = 0;
+
+    JsonObject o;
+    o.set("c", json_int(1));
+    o.set("a", json_int(2));
+    o.set("b", json_int(3));
+    fails += ok("members in insertion order", o.keys_text() == "c a b ");
+    o.set("a", json_int(20));
+    fails += ok("a key set again keeps its place", o.keys_text() == "c a b " && o.lookup("a").Int == 20);
+    fails += ok("remove keeps the others' order", o.remove("c") && o.keys_text() == "a b ");
+    fails += ok("remove of an absent key is false", !o.remove("zz") && o.len() == 2);
+    fails += ok("stringify writes insertion order", stringify(json_obj(o)) == "{\"a\":20,\"b\":3}");
+
+    JsonObject big = numbered(20);
+    fails += ok("no index at JSON_INDEX_AT members", numbered(16).index ==@ null);
+    fails += ok("an index past JSON_INDEX_AT members", big.index !=@ null);
+    fails += ok("every key found through the index", big.all_found());
+    const JsonObject huge = numbered(100);
+    fails += ok("an index rebuilt larger as it fills (100 members)", huge.index !=@ null && huge.all_found() &&
+                huge.lookup("k99").Int == 99 && huge.lookup("k100") ==@ null);
+    for 0..12 : i {
+        string k;
+        k << "k" << i * 1;
+        bool gone = big.remove(k);
+    }
+    fails += ok("the index dropped below half of JSON_INDEX_AT", big.index ==@ null && big.len() == 8);
+    fails += ok("every key found by scanning after it", big.all_found() && big.keys_text() == "k12 k13 k14 k15 k16 k17 k18 k19 ");
+
+    i64 sum = 0;
+    string seen;
+    for o : k, v {
+        seen << *k << " ";
+        sum += v.Int;
+    }
+    fails += ok("for o : k, v in insertion order", seen == "a b " && sum == 23);
+    const JsonObject frozen = o;
+    i64 csum = 0;
+    for frozen : k, v { csum += v.Int; }
+    fails += ok("a const object iterates too", csum == 23);
+
+    JsonObject copied = numbered(20);
+    JsonObject twin = copied;
+    twin.set("k0", json_int(100));
+    fails += ok("a copy is its own", copied.lookup("k0").Int == 0 && twin.lookup("k0").Int == 100);
+    fails += ok("a copy of an indexed object has its own index", twin.index !=@ null && twin.index !=@ copied.index);
+    JsonObject taken = move(copied);
+    fails += ok("a move takes the members and the index", taken.len() == 20 && taken.index !=@ null && taken.all_found());
+
+    JsonObject g;
+    JsonValue* fresh = g.get("x");
+    fails += ok("get appends a null for an absent key", fresh.is_null() && g.len() == 1);
+    g["y"] = json_int(5);
+    fails += ok("[] appends and returns the slot", g.keys_text() == "x y " && g.lookup("y").Int == 5);
+
+    const JsonValue d = must(json_parse("{\"b\":1,\"a\":2,\"b\":3}"));
+    fails += ok("a key given twice keeps its first place with the later value",
+                d.Obj.keys_text() == "b a " && d.Obj.lookup("b").Int == 3);
+    JsonParseOptions strict;
+    strict.refuse_duplicate_keys = true;
+    const JsonResult<JsonValue> refused = json_parse("{\"b\":1,\"b\":3}", strict);
+    fails += ok("or is refused when asked", refused.tag == JsonResult<JsonValue>::error && contains(refused.error, "given twice"));
+    string wide = "{";
+    for 0..40 : i { wide << "\"k" << i << "\":" << i << ","; }
+    wide << "\"k7\":700}";
+    const JsonValue w = must(json_parse(wide));
+    fails += ok("a large parsed object: indexed, a late duplicate found", w.Obj.index !=@ null && w.Obj.len() == 40 &&
+                w.Obj.lookup("k7").Int == 700 && w.Obj.members[7].name == "k7");
+
+    umap<string, JsonValue> m;
+    set(m, "p", json_int(1));
+    set(m, "q", json_int(2));
+    const JsonValue from_umap = json_obj(m);
+    fails += ok("json_obj of a umap holds its members", from_umap.Obj.len() == 2 && from_umap.Obj.lookup("q").Int == 2);
+
+    const JsonValue p = must(json_parse("{\"z\":1,\"a\":2}"));
+    fails += ok("pretty sorts by key by default", pretty(p, 1) == "{\n \"a\": 2,\n \"z\": 1\n}");
+    fails += ok("or writes insertion order", pretty(p, 1, JsonKeyOrder::insertion) == "{\n \"z\": 1,\n \"a\": 2\n}");
+
+    const JsonValue lit = json_obj({"z": json_int(1), "a": json_str("x")});
+    fails += ok("json_obj of a {} literal keeps its order", stringify(lit) == "{\"z\":1,\"a\":\"x\"}");
+    Pair<string, JsonValue>[] run;
+    for 0..20 : i { push(run, makePair(`k{i}`, json_int(i64(i)))); }
+    const JsonValue from_list = json_obj(run);
+    fails += ok("json_obj of a list of pairs, indexed past JSON_INDEX_AT", from_list.Obj.index !=@ null && from_list.Obj.all_found() &&
+        from_list.Obj.lookup("k19").Int == 19);
+
+    // Maps as values: what a parse hands back and a program builds.
+    JsonValue mv = json_map();
+    map_set(&mv, "b", json_int(2));
+    map_set(&mv, "a", json_str("x"));
+    map_set(&mv, "b", json_int(3));
+    fails += ok("map_set replaces in place and appends a new key", stringify(mv) == "{\"b\":3,\"a\":\"x\"}");
+    fails += ok("map_get, map_int and map_str read a map the program built",
+        map_int(mv, "b") == 3 && map_str(mv, "a") == "x" && map_has(mv, "a") && !map_has(mv, "c") && map_len(mv) == 2);
+    const JsonValue? none = map_find(mv, "c");
+    fails += ok("map_find of a missing key is none", none.tag == Optional<JsonValue>::none);
+    const JsonValue! missing = field(mv, "c");
+    const string! wrong = field_str(mv, "b");
+    fails += ok("field and field_str fail on data, naming the key",
+        missing.tag == JsonValue!::error && missing.error == "no \"c\" in {\"b\":3,\"a\":\"x\"}" &&
+        wrong.tag == string!::error && wrong.error == "\"b\" is 3, not a string" && must(field_int(mv, "b")) == 3);
+    const JsonValue entries = map_entries(mv);
+    const JsonValue back = must(map_from_entries(entries));
+    fails += ok("map_entries and map_from_entries round-trip, in order", stringify(back) == stringify(mv) && stringify(map_keys(mv)) == "[\"b\",\"a\"]");
+    const JsonValue! twice = map_from_entries(must(json_parse("[[\"k\",1],[\"k\",2]]")));
+    fails += ok("a key given twice in the entries is refused", twice.tag == JsonValue!::error);
+    JsonValue more = json_obj({"a": json_int(9), "c": json_null()});
+    map_merge(&mv, more);
+    fails += ok("map_merge sets in place and appends", stringify(mv) == "{\"b\":3,\"a\":9,\"c\":null}");
+    fails += ok("map_remove keeps the others' order", map_remove(&mv, "a") && !map_remove(&mv, "a") && stringify(mv) == "{\"b\":3,\"c\":null}");
+    fails += ok("same_value: 1 is not 1.0, and a map's order does not count",
+        !same_value(json_int(1), json_float(1.0)) && same_value(must(json_parse("{\"x\":1,\"y\":[2]}")), must(json_parse("{\"y\":[2],\"x\":1}"))));
+    JsonValue list = json_list();
+    JsonValue* slot = pushed(&list, json_map());
+    map_set(slot, "k", json_int(1));
+    fails += ok("pushed hands back the new element to fill in place", stringify(list) == "[{\"k\":1}]");
+    const JsonResult<JsonValue> dup = load_value("{\"k\":1,\"k\":2}");
+    fails += ok("load_value refuses a key given twice", dup.tag == JsonResult<JsonValue>::error);
+    return fails;
+}

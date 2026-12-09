@@ -1,0 +1,99 @@
+// Loop-algebra kernels -- bench tool input (pure module, no imports).
+//
+// Scalar loops whose trip count or accumulator has a closed form, or whose
+// address math is the whole cost.
+//
+// THREE OF THE FOUR ARE ITERATIVE TWINS OF `recur`'s TRE KERNELS, and that is
+// the point. `tre_sum`, `tre_horner` and `tre_gcd` measure tail-recursion
+// elimination AND the loop that TRE produces, fused into one number. Writing
+// the loop directly separates them: a difference between `iter_sum_n` and
+// `tre_sum` is TRE quality, and a difference between `iter_sum_n` and the other
+// engines is loop quality. Neither question is answerable from `recur` alone.
+//
+// Sized to the same band as the rest of the corpus (about 1% of a round).
+
+// TRIANGULAR bounds: the inner trip count depends on the outer IV, so the total
+// is n*(n-1)/2 rather than a rectangle. nested_* is rectangular and cannot ask
+// this. Primary hypothesis: whether SCEV derives the triangular trip count, or
+// gives up and leaves the nest rolled.
+export function triangular_nest(int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = 0;
+        int i = 0;
+        while (i < n) {
+            int j = 0;
+            while (j < i) {
+                s = s + i * 8 + j + t;
+                ++j;
+            }
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+// Horner's rule as a LOOP over a coefficient array -- the iterative twin of
+// `tre_horner`. Reassociation and LSR without TRE in the picture.
+export function poly_eval_iter(int* coeff, int deg, int x, int iters) -> i64 {
+    i64 ck = 0;
+    int t = 0;
+    while (t < iters) {
+        int acc = coeff[0] + t;
+        int i = 1;
+        while (i <= deg) {
+            acc = acc * x + coeff[i];
+            ++i;
+        }
+        ck += acc;
+        ++t;
+    }
+    return ck;
+}
+
+// The iterative twin of `tre_sum`: sum 0..n-1. Has a closed form (n*(n-1)/2),
+// so an engine with closed-form loop reduction deletes the loop outright and an
+// engine without it runs every iteration. That difference is an ANALYSIS gap,
+// not instruction selection -- read it the way nested_ct is read.
+export function iter_sum_n(int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int i = 0;
+        while (i < n) {
+            s = s + i;
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+// Euclid's algorithm as a LOOP -- the iterative twin of `tre_gcd`. Data-
+// dependent trip count, so nothing can be unrolled or strength-reduced; what is
+// measured is the modulo and the branch.
+export function iter_gcd(int reps, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int k = 0;
+        while (k < reps) {
+            int a = 1071 + k + t;
+            int b = 462 + k;
+            while (b != 0) {
+                int r = a % b;
+                a = b;
+                b = r;
+            }
+            acc += a;
+            ++k;
+        }
+        ++t;
+    }
+    return acc;
+}

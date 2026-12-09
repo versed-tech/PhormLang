@@ -1,0 +1,67 @@
+{
+    "name": "phorm",
+    "displayName": "Phorm",
+    "description": "Phorm language support: diagnostics, hover, go to definition, references, rename, completion, outline and highlighting, from the Phorm language server.",
+    "version": "2026.12.0",
+    "publisher": "versed-tech",
+    "license": "SEE LICENSE IN LICENSE",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/versed-tech/PhormLang"
+    },
+    "engines": { "vscode": "^1.75.0" },
+    "categories": ["Programming Languages"],
+    "main": "./out/extension.js",
+    "contributes": {
+        "languages": [{
+            "id": "phorm",
+            "extensions": [".phorm"],
+            "aliases": ["Phorm"],
+            "configuration": "./language-configuration.json"
+        }],
+        "configuration": {
+            "type": "object",
+            "title": "Phorm",
+            "properties": {
+                "phorm.serverPath": {
+                    "type": "string",
+                    "default": "phorm",
+                    "description": "The phorm executable. A bare name is looked up on PATH; give a full path to use a particular build."
+                },
+                "phorm.serverArgs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": ["--flag", "jit=1", "-e", "import lsp; function main() -> int { return run_stdio(); }"],
+                    "description": "Arguments for the phorm executable. The default runs the language server (the lsp module) over stdio, compiled just in time."
+                },
+                "phorm.modulesPath": {
+                    "type": "string",
+                    "default": "",
+                    "description": "PHORM_MODULES_PATH for the language server. Empty: a Phorm source checkout's scripts/modules if the workspace is one, else the library installed beside phorm."
+                },
+                "phorm.trace.server": {
+                    "type": "string",
+                    "enum": ["off", "messages", "verbose"],
+                    "default": "off",
+                    "description": "Show the LSP traffic in the Output panel."
+                }
+            }
+        }
+    },
+    "scripts": {
+        "compile": "tsc -p ./",
+        "watch": "tsc -watch -p ./",
+        "package": "npm run compile && node -e \"require('fs').copyFileSync('../../LICENSE', 'LICENSE')\" && vsce package --out phorm.vsix",
+        "test": "npm run compile && node ./out/test/run.js"
+    },
+    "dependencies": {
+        "vscode-languageclient": "^9.0.1"
+    },
+    "devDependencies": {
+        "@types/node": "^20.0.0",
+        "@types/vscode": "^1.75.0",
+        "@vscode/test-electron": "^2.4.0",
+        "@vscode/vsce": "^3.0.0",
+        "typescript": "^5.0.0"
+    }
+}

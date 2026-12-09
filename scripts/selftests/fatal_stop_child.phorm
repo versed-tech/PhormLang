@@ -1,0 +1,88 @@
+// Child of fatal_stop_selftest: panics in main with something still running, in the mode
+// argv[1] names. Its global's destructor and its #on_exit hook each print a marker, so the
+// parent can tell which steps of the fatal teardown ran.
+//
+//   actor        a parked actor and one spinning on a global: both are killed and reaped,
+//                so the globals are destroyed as on any panic.
+//   thread_short a thread that finishes well inside fatal-stop-ms: joined, the same.
+//   thread_long  a thread still asleep at the deadline: it keeps the program's memory, so
+//                the destructor must NOT run (it would free what the thread reads next).
+//   actor_panic  an ACTOR panics: it dies, its monitor is told why, and main -- which
+//                waited for it -- returns 0, which is the exit status (an actor's
+//                panic kills that actor only; the monitor decides what follows).
+import std;
+import thread;
+
+struct Marker { int x; }
+destructor Marker { print("fini ran"); }
+Marker g_marker;
+string g_owner = string("a global the stragglers keep reading after main panics");
+
+#on_exit function report_exit() -> void { print("on_exit ran"); }
+
+actor parked() receives int {
+    int msg = receive();   // nothing is ever sent: parked for good
+    if (msg < 0) { return; }
+}
+
+// `receives`, though it never reads one: monitor() is generated only for an actor that has
+// a mailbox type.
+actor panicker() receives int {
+    panic("deliberate: an actor panics");
+}
+
+actor spinner() {
+    int n = 0;
+    while (true) { n = n + int(len(g_owner)); }
+}
+
+function read_global(int times) -> int {
+    int n = 0;
+    for (int j = 0; j < times; ++j) { n = n + int(len(g_owner)); }
+    return n;
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc < 2) {
+        print("usage: fatal_stop_child <actor|thread_short|thread_long|actor_panic>");
+        return 2;
+    }
+    string mode = argv[1];
+    if (mode == "actor_panic") {
+        actor<panicker>* a = spawn(panicker);
+        string seen;
+        string* seenp = &seen;
+        monitor(a, closure(i64 r, ExitReason er, char* msg, size_t msg_len) -> void {
+            *seenp = string(msg, msg_len);
+        });
+        while (alive(a)) { sleep_ms(1); }
+        for 0..200 : i { if (len(seen) > size_t(0)) { break; } sleep_ms(5); }
+        print(string("monitor saw: ") + seen);
+        print("main returns 0");
+        return 0;
+    }
+    if (mode == "actor") {
+        actor<parked>* p = spawn(parked);
+        actor<spinner>* s = spawn(spinner);
+        sleep_ms(50);   // both running before the panic
+    } else if (mode == "thread_short") {
+        closure() -> void body = closure() -> void { int n = read_global(1000); if (n < 0) { print("?"); } };
+        Thread th = spawn_thread(body);
+    } else if (mode == "thread_long") {
+        closure() -> void body = closure() -> void {
+            sleep_ms(3000);
+            int n = read_global(1000);
+            if (n < 0) { print("?"); }
+        };
+        Thread th = spawn_thread(body);
+    } else {
+        // Concatenation, not a backtick literal: a literal is expanded by running its handler
+        // at compile time, which builds this file's globals and destroys them again -- and the
+        // destructor's "fini ran" would then reach the output the parent reads for the RUNTIME
+        // teardown. This program must run no compile-time code.
+        print(string("unknown mode ") + mode);
+        return 2;
+    }
+    panic("deliberate: main panics with work still running");
+    return 0;
+}

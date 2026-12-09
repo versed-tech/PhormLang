@@ -1,0 +1,123 @@
+// What Unicode normalization (UAX #15) reads, from UnicodeData.txt (combining classes
+// and decomposition mappings) and DerivedNormalizationProps.txt
+// (Full_Composition_Exclusion, NFC_QC). Run by gen_unicode_tables.phorm; see unicode_ucd
+// and unicode_norm.
+//
+// Decompositions are stored FULLY expanded -- each mapping applied recursively here --
+// so normalizing never recurses. Hangul syllables are not in these tables: the standard
+// defines their decomposition and composition arithmetically (3.12), and the `unicode`
+// module does that.
+
+import std;
+import unicode_ucd;
+
+// One codepoint's mapping, as UnicodeData.txt's decomposition field states it.
+struct _Mapping {
+    bool compat;
+    u32[] cps;
+}
+
+// Append the full decomposition of `cp` to `out`: `cp` itself when it has none (or only a
+// compatibility one and `compat` is off), else each codepoint of its mapping, recursively.
+function _expand(umap<u32, _Mapping>* raw, u32 cp, bool compat, u32[]* out) {
+    _Mapping m;
+    if (!try_get(*raw, cp, &m) || (m.compat && !compat)) {
+        push(out, cp);
+        return;
+    }
+    for m.cps : c { _expand(raw, *c, compat, out); }
+}
+
+function _sequence_map(umap<u32, _Mapping>* raw, u32[] cps, bool compat) -> SequenceMap {
+    SequenceMap t;
+    push(t.start, 0);
+    for cps : cp {
+        u32[] full;
+        _expand(raw, *cp, compat, &full);
+        if (len(full) == 1 && full[0] == *cp) { continue; }   // no mapping of this kind
+        push(t.from, *cp);
+        for full : c { push(t.data, *c); }
+        push(t.start, u32(len(t.data)));
+    }
+    return t;
+}
+
+export function build_norm() -> NormTables {
+    NormTables t;
+    u16[] ccc;
+    resize(ccc, CODEPOINT_LIMIT);
+    umap<u32, _Mapping> raw;
+    u32[] mapped;   // codepoints with a mapping, ascending (UnicodeData order)
+    for unicode_data_rows() : row {
+        u64 c = 0;
+        unless (parse_uint(row.fields[2], 10, &c)) { panic("unicode_norm: bad combining class"); }
+        for row.lo..=row.hi : cp { ccc[cp] = u16(c); }
+        string_view d = row.fields[4];
+        if (empty(d)) { continue; }
+        _Mapping m;
+        if (starts_with(d, "<")) {
+            m.compat = true;
+            d = substr(d, find(d, '>') + 1, len(d) - find(d, '>') - 1);
+        }
+        for split(d, ' ') : hex { if (!empty(hex)) { push(m.cps, parse_codepoint(hex)); } }
+        set(raw, row.lo, move(m));
+        push(mapped, row.lo);
+    }
+    t.ccc = two_stage(ccc);
+    t.canonical = _sequence_map(&raw, mapped, false);
+    t.compat = _sequence_map(&raw, mapped, true);
+
+    // Primary composites: a canonical mapping of exactly two codepoints whose source is not
+    // Full_Composition_Exclusion (which covers singletons, non-starter decompositions and
+    // the script-specific exclusions).
+    bool[] excluded;
+    resize(excluded, CODEPOINT_LIMIT);
+    u16[] qc;
+    resize(qc, CODEPOINT_LIMIT);
+    u64 qc_no = 0;
+    u64 qc_maybe = 0;
+    for ucd_rows("DerivedNormalizationProps.txt") : row {
+        if (row.fields[0] == "Full_Composition_Exclusion") {
+            for row.lo..=row.hi : cp { excluded[cp] = true; }
+        } else if (row.fields[0] == "NFC_QC") {
+            u16 v = row.fields[1] == "N" ? 1 : 2;
+            for row.lo..=row.hi : cp {
+                qc[cp] = v;
+                if (v == 1) { ++qc_no; } else { ++qc_maybe; }
+            }
+        }
+    }
+    u64 want_no = 0;
+    u64 want_maybe = 0;
+    for ucd_totals("DerivedNormalizationProps.txt") : total {
+        if (len(total.fields) != 2 || total.fields[0] != "NFC_QC") { continue; }
+        if (total.fields[1] == "N") { want_no = total.count; } else { want_maybe = total.count; }
+    }
+    if (want_no == 0 || qc_no != want_no || qc_maybe != want_maybe) {
+        panic(`unicode_norm: NFC_QC read N={qc_no} M={qc_maybe}, the file states N={want_no} M={want_maybe}`);
+    }
+    t.nfc_qc = two_stage(qc);
+
+    u64[] keyed;   // the pair keys, in UnicodeData order
+    u32[] sources;
+    for mapped : cp {
+        _Mapping m;
+        unless (try_get(raw, *cp, &m)) { continue; }
+        if (m.compat || len(m.cps) != 2 || excluded[*cp]) { continue; }
+        push(keyed, (u64(m.cps[0]) << 21) | m.cps[1]);
+        push(sources, *cp);
+    }
+    u64[] order;   // key (42 bits) << 22 | index: sorting these sorts by key
+    for keyed : k, i {
+        u64 packed = *k;
+        packed = (packed << 22) | i;
+        push(order, packed);
+    }
+    sort(order);
+    for order : o {
+        u64 i = *o & 0x3FFFFF;
+        push(t.pair, keyed[i]);
+        push(t.composite, sources[i]);
+    }
+    return t;
+}

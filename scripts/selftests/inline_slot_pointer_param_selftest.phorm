@@ -1,0 +1,41 @@
+// Regression: an inlined by-value OWNING parameter (passed by reference) bound to a
+// caller's STACK-HOMED pointer variable (a loop-carried `string* p`, auto-deref'd into
+// a `string` parameter). The parameter's slot holds the caller's POINTER, so an
+// assignment to it must go through that pointer. A store over it instead writes the
+// new string over the pointer, and destroying the old value destroys the slot as a
+// string -- a free of memory never allocated, inlined only.
+import string;
+import testkit;
+
+function setit(string s) -> int {
+    s = "changed to a string long enough to live on the heap";
+    return int(len(s));
+}
+function appendit(string s) -> int {
+    s += "!";
+    return int(len(s));
+}
+
+function main() -> int {
+    int fails = 0;
+    string a = "orig";
+    string* p = &a;
+    int total = 0;
+    for (int i = 0; i < 3; ++i) {
+        total += setit(p);
+        p =@ &a;
+    }
+    fails += eq_i("assignment reached the caller", int(len(a)), 51);
+    fails += eq_i("each call saw the assigned value", total, 153);
+
+    string b = "ab";
+    string* q = &b;
+    int last = 0;
+    for (int i = 0; i < 3; ++i) {
+        last = appendit(q);
+        q =@ &b;
+    }
+    fails += eq_i("compound assignment reached the caller", int(len(b)), 5);
+    fails += eq_i("the last call saw every append", last, 5);
+    return fails;
+}

@@ -1,0 +1,57 @@
+// small_array_tu.phorm -- the Phorm translation unit whose COMPILE TIME is measured for
+// small_array<T, N>, matched operation-for-operation against small_array_tu.cpp.
+//
+// The exerciser body lives in `exercise_small_array.phorm`; this file contributes only the
+// ELEMENT TYPES and the calls that specialize over them.
+//
+// SAME THREE ELEMENT TYPES AS array_tu.phorm and deque_tu.phorm, deliberately: holding the
+// type axis fixed is what lets the three containers' rungs be compared to each other rather
+// than only to their own baseline.
+//
+// N = 4 for every type, so the inline buffer is small enough that N + 1 pushes reach the
+// spill without a long loop. N is part of the TYPE here, so a second N would be a second
+// specialization of every function -- a real axis, but a different one from the element-type
+// ladder, and mixing them would make neither readable.
+//
+// IMPORTS ONLY `small_array` (which pulls array + memory), NOT `std` -- the fairness
+// requirement a C++ TU imposes by only paying for the headers it includes. That is also why
+// `Owning` holds an `int[]` rather than a `string`, and why `main` returns its accumulator
+// instead of printing it.
+//
+// Run with --norun (compile only); the driver is bench/cpp_std_compile.phorm.
+//
+// Kept in lockstep with small_array_tu.cpp: same element types, same order, same N.
+import small_array;
+import exercise_small_array;
+
+struct Point {
+    int x;
+    int y;
+}
+
+operator == (Point a, Point b) -> bool { return a.x == b.x && a.y == b.y; }
+
+struct Owning {
+    int[] tags;
+}
+
+operator == (Owning a, Owning b) -> bool { return len(a.tags) == len(b.tags); }
+
+function main() -> int {
+    size_t acc = 0;
+    acc += exercise_small_array<int, 4>(7, 11);
+    Point p1; p1.x = 1; p1.y = 2;
+    Point p2; p2.x = 3; p2.y = 4;
+    acc += exercise_small_array<Point, 4>(p1, p2);
+    Owning o1;
+    push(o1.tags, 1);
+    Owning o2;
+    push(o2.tags, 1);
+    push(o2.tags, 2);
+    acc += exercise_small_array<Owning, 4>(o1, o2);
+    // RETURN THE DIFFERENCE, NOT THE VALUE, so 0 means "matched the closed form" and
+    // anything else means "did not". `exercise_small_array<T, N>` returns `7N + 10`, so three
+    // types at N=4 give 3 * (7 * 4 + 10) = 114. See array_tu.cpp for why a difference and not
+    // a reduction.
+    return int(acc) - 114;
+}

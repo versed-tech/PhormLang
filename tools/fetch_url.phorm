@@ -1,0 +1,38 @@
+// Fetch one URL to a file, following redirects, with the headers a browser sends
+// (some sites refuse a request without them).
+//
+// Usage:
+//   phorm tools/fetch_url.phorm <url> <out_path>
+
+import webclient;
+import string;
+import io;
+import fs;
+
+function main(int argc, char** argv) -> int {
+    if (argc != 3) {
+        print("usage: phorm fetch_url.phorm <url> <out_path>");
+        return 64;
+    }
+    const string out_path = argv[2];
+
+    HttpRequest req;
+    req.url = argv[1];
+    req.method = "GET";
+    set_header(&req, "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    set_header(&req, "Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    set_header(&req, "Accept-Language", "en-US,en;q=0.9");
+
+    HttpResult<HttpResponse> r = http_send_following(req, 5);
+    if (r.tag == HttpResult<HttpResponse>::error) {
+        print(`http error: {r.error}`);
+        return 1;
+    }
+    HttpResponse resp = r.ok;
+    print(`status {resp.status}, {len(resp.body)} bytes`);
+    for ["Content-Type", "Content-Length", "Transfer-Encoding", "Content-Encoding", "Location"] : name {
+        for values(resp.headers, string(name)) : v { print(`  {name}: {*v}`); }
+    }
+    must(write_text(out_path, resp.body));
+    return resp.status == 200 ? 0 : 2;
+}

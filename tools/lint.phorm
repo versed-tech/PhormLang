@@ -1,0 +1,268 @@
+// tools/lint.phorm -- judgement checks over a Phorm file's typed AST, the compiler's own
+// (`compiler.compile_at`), so no type is re-derived here. A fact the language fixes is a compiler
+// warning instead. The checks:
+//
+//   case chain     an if / else-if chain of MIN_ARMS or more arms, each comparing one expression
+//                  with a literal: a closed set is an enum and one table.
+//   table length   a constant initialized with the element count of an array table in the same
+//                  file, and about that table: used in a statement that names the table too, or
+//                  named for it (HEADER_FIELDS beside HEADER). The count is len(TABLE), which
+//                  cannot drift from the table. An equal count alone is a coincidence (a 256 beside
+//                  a table of 256 bytes).
+//
+//   --file F    report on F, only on the lines `git diff HEAD` adds to it (all of F when git does
+//               not track it yet). What the edit hook runs: exit 2 on a finding, 0 otherwise. A
+//               file that does not compile is not checked and exits 0: there is nothing to lint
+//               yet, and its compile reports why (an edit made in several steps does not compile
+//               between them, and the hook runs after every step).
+//   --all-lines report on every line of F, new or not (a sweep of existing code).
+//   --literals  also the repeated string literal check (repeated_literals), report-only while it
+//               is measured: the edit hook does not pass it.
+//
+// Run from the repository root:
+//   phorm -O2 tools/lint.phorm --file F
+import std;
+import args;
+import ast;
+import compiler;
+import diff_lines;
+import git;
+
+const i64 MIN_ARMS = 3;
+
+struct Finding {
+    i64 line;
+    i64 last;      // the last line it covers; a finding is reported when any line in it is new
+    string text;
+};
+
+function body_of(const AstBundle* a, int n) -> const NodeBody* { return &a.nodes[n].body; }
+
+function is_literal(const AstBundle* a, int n) -> bool {
+    const NodeBody* b = body_of(a, n);
+    return b.tag == NodeBody::Literal || b.tag == NodeBody::StringLiteral || b.tag == NodeBody::CharLiteral;
+}
+
+// Whether nodes i and j are one expression written twice: the subject of a case chain.
+function same_expr(const AstBundle* a, int i, int j) -> bool {
+    const NodeBody* x = body_of(a, i);
+    const NodeBody* y = body_of(a, j);
+    if (x.tag != y.tag) { return false; }
+    switch (*x) {
+        case NodeBody::Identifier(d): return d.name == y.Identifier.name && d.module == y.Identifier.module;
+        case NodeBody::MemberAccess(d):
+            return d.member == y.MemberAccess.member && same_expr(a, d.object, y.MemberAccess.object);
+        case NodeBody::Unary(d):
+            return d.lexeme == y.Unary.lexeme && same_expr(a, d.operand, y.Unary.operand);
+        case NodeBody::Index(d):
+            if (len(d.indices) != len(y.Index.indices) || !same_expr(a, d.array_node, y.Index.array_node)) {
+                return false;
+            }
+            for d.indices : k, at { if (!same_expr(a, k, y.Index.indices[at])) { return false; } }
+            return true;
+        case NodeBody::Literal(d): return d.value == y.Literal.value;
+        case NodeBody::StringLiteral(d): return d.value == y.StringLiteral.value;
+        case NodeBody::CharLiteral(d): return d.value == y.CharLiteral.value;
+        default: return false;
+    }
+}
+
+// The expression `cond` compares with a literal by `==`, or -1.
+function compared_with_literal(const AstBundle* a, int cond) -> int {
+    const NodeBody* b = body_of(a, cond);
+    if (b.tag != NodeBody::Binary || b.Binary.lexeme != "==") { return -1; }
+    const bool l = is_literal(a, b.Binary.left);
+    const bool r = is_literal(a, b.Binary.right);
+    if (l == r) { return -1; }
+    return l ? b.Binary.right : b.Binary.left;
+}
+
+// The if statement an else branch continues the chain with: `else if` directly, or a block holding
+// only an if. -1 when the chain ends.
+function next_arm(const AstBundle* a, int els) -> int {
+    if (els < 0) { return -1; }
+    const NodeBody* b = body_of(a, els);
+    if (b.tag == NodeBody::IfStmt) { return els; }
+    if (b.tag == NodeBody::Block && len(b.Block.statements) == 1 &&
+        body_of(a, b.Block.statements[0]).tag == NodeBody::IfStmt) {
+        return b.Block.statements[0];
+    }
+    return -1;
+}
+
+function case_chains(const AstBundle* a, Finding[]* out) -> void {
+    bool[] seen;
+    resize(seen, len(a.nodes));
+    for a.nodes : n, i {
+        if (seen[i] || n.body.tag != NodeBody::IfStmt) { continue; }
+        int subject = -1;
+        i64 arms = 0;
+        i64 last = n.start.line;
+        int cur = int(i);
+        while (cur >= 0) {
+            seen[cur] = true;
+            const int s = compared_with_literal(a, body_of(a, cur).IfStmt.condition);
+            if (s < 0 || (subject >= 0 && !same_expr(a, s, subject))) { break; }
+            subject = s;
+            ++arms;
+            last = a.nodes[cur].start.line;
+            cur = next_arm(a, body_of(a, cur).IfStmt.else_branch);
+        }
+        if (arms >= MIN_ARMS) {
+            out.push(Finding{n.start.line, last,
+                `{arms} arms compare one expression with a literal each: a closed set is an enum and one table`});
+        }
+    }
+}
+
+// A global's name and initializer node, when it is const and initialized.
+function const_global(const AstBundle* a, int n, string_view* name, int* init) -> bool {
+    const NodeBody* b = body_of(a, n);
+    if (b.tag != NodeBody::GlobalVarDecl || !b.GlobalVarDecl.is_const || b.GlobalVarDecl.init < 0) { return false; }
+    *name = b.GlobalVarDecl.name;
+    *init = b.GlobalVarDecl.init;
+    return true;
+}
+
+function is_statement(const NodeBody* b) -> bool {
+    return b.tag == NodeBody::ExprStmt || b.tag == NodeBody::VarDecl || b.tag == NodeBody::ReturnStmt ||
+           b.tag == NodeBody::IfStmt || b.tag == NodeBody::WhileStmt || b.tag == NodeBody::DoStmt ||
+           b.tag == NodeBody::ForStmt || b.tag == NodeBody::RangeForStmt || b.tag == NodeBody::ForEachStmt;
+}
+
+// Whether node n lies under node root.
+function under(const AstBundle* a, int n, int root) -> bool {
+    int at = n;
+    while (at >= 0) {
+        if (at == root) { return true; }
+        at = a.nodes[at].parent_idx;
+    }
+    return false;
+}
+
+// Whether a statement that uses `constant` also names `table`.
+function used_with(const AstBundle* a, string_view constant, string_view table) -> bool {
+    for a.nodes : n, i {
+        if (n.body.tag != NodeBody::Identifier || n.body.Identifier.name != constant) { continue; }
+        int stmt = int(i);
+        while (stmt >= 0 && !is_statement(body_of(a, stmt))) { stmt = a.nodes[stmt].parent_idx; }
+        if (stmt < 0) { continue; }
+        for a.nodes : m, j {
+            if (m.body.tag == NodeBody::Identifier && m.body.Identifier.name == table && under(a, int(j), stmt)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function table_lengths(const AstBundle* a, Finding[]* out) -> void {
+    string[] tables;
+    i64[] counts;
+    for a.top_level : n {
+        string_view name;
+        int init = -1;
+        if (!const_global(a, n, &name, &init) || body_of(a, init).tag != NodeBody::BufferLiteral) { continue; }
+        const i64 count = len(body_of(a, init).BufferLiteral.elements);
+        if (count >= 2) { tables.push(string(name)); counts.push(count); }
+    }
+    for a.top_level : n {
+        string_view name;
+        int init = -1;
+        if (!const_global(a, n, &name, &init) || body_of(a, init).tag != NodeBody::Literal) { continue; }
+        const string_view value = body_of(a, init).Literal.value;
+        for tables : t, k {
+            if (to_string(counts[k]) != value) { continue; }
+            if (!contains(string(name), t) && !used_with(a, name, view(t))) { continue; }
+            out.push(Finding{a.nodes[n].start.line, a.nodes[n].start.line,
+                `{name} is {value}, the length of {t}: write len({t})`});
+        }
+    }
+}
+
+// A string literal of MIN_LITERAL_LEN or more characters written MIN_REPEATS or more times in one
+// file, a constant's own initializer aside: a name says what it is, once. REPORT-ONLY (--literals)
+// until measured: the plan's noisiest judgement check (code_quality_checks.md).
+const i64 MIN_REPEATS = 3;
+const i64 MIN_LITERAL_LEN = 4;
+
+function repeated_literals(const AstBundle* a, Finding[]* out) -> void {
+    uset<int> named;   // the constants' initializers
+    for a.top_level : n {
+        string_view name;
+        int init = -1;
+        if (const_global(a, n, &name, &init)) { named.add(init); }
+    }
+    umap<string, i64[]> seen;
+    for 0..int(len(a.nodes)) : n {
+        const NodeBody* b = body_of(a, n);
+        if (b.tag != NodeBody::StringLiteral || named.contains(n)) { continue; }
+        const string value = b.StringLiteral.value;
+        if (len(value) < MIN_LITERAL_LEN) { continue; }
+        if (!contains(seen, value)) {
+            i64[] none;
+            set(seen, value, none);
+        }
+        get(seen, value).push(a.nodes[n].start.line);
+    }
+    for seen : value, at {
+        if (len(at) < MIN_REPEATS) { continue; }
+        out.push(Finding{at[0], at[0], `"{value}" is written {len(at)} times: name it once`});
+    }
+}
+
+function run(const string root, const string target, bool all_lines, bool literals) -> Result<string, int> {
+    const string path = join(root, target);
+    const CompileResult r = compile_at(read_text(path)!, path);
+    for r.diagnostics : d {
+        if (d.severity == 0) {
+            print(`lint: {target} does not compile here, so it is not checked (line {d.start_line}: {d.message})`);
+            return Result<string, int>::ok(0);
+        }
+    }
+    Finding[] found;
+    case_chains(&r.ast, &found);
+    table_lengths(&r.ast, &found);
+    if (literals) { repeated_literals(&r.ast, &found); }
+    sort(found, lambda(const Finding a, const Finding b) -> bool { return a.line < b.line; });
+
+    bool[] added;
+    bool tracked = false;
+    string[] files;
+    string why;
+    if (git_tracked_files(root, &files, &why)) { for files : f { if (f == target) { tracked = true; } } }
+    const bool known = !all_lines && tracked && git_added_lines(root, target, &added);
+    int shown = 0;
+    for found : f {
+        bool fresh = !known;
+        for f.line..f.last + 1 : no { if (no < len(added) && added[no]) { fresh = true; } }
+        if (!fresh) { continue; }
+        print(`{target}:{f.line}: {f.text}`);
+        ++shown;
+    }
+    return Result<string, int>::ok(shown);
+}
+
+function main(int argc, char** argv) -> int {
+    ArgSpec[] specs;
+    push(specs, str_opt("file", 'f', "the file to check, on the lines git diff HEAD adds to it; exit 2 on a finding"));
+    push(specs, flag("all-lines", 'a', "report on every line of the file, new or not"));
+    push(specs, flag("literals", 'l', "also report a string literal written three or more times (report-only, being measured)"));
+    push(specs, flag("help", 'h', "this message"));
+    ArgsResult<ArgResult> parsed = parse_args_strict(args_view(argc, argv), specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(parsed.error);
+        print(format_usage("lint", specs));
+        return 1;
+    }
+    ArgResult opts = parsed.ok;
+    if (get_flag(&opts, "help")) { print(format_help("lint", specs)); return 0; }
+    Optional<string_view> fopt = get_str(&opts, "file");
+    if (fopt.tag == Optional<string_view>::none) { print(format_usage("lint", specs)); return 1; }
+    const string root = cwd();
+    const string target = repo_relative(root, fopt.value);
+    unless (ends_with(target, ".phorm")) { return 0; }
+    const Result<string, int> r = run(root, target, get_flag(&opts, "all-lines"), get_flag(&opts, "literals"));
+    if (r.tag == Result<string, int>::error) { print(r.error); return 1; }
+    return r.ok > 0 ? 2 : 0;
+}

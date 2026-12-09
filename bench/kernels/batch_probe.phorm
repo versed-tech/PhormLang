@@ -1,0 +1,135 @@
+// bench/kernels/batch_probe.phorm -- regex._batch_region, for an asm ladder against
+// regex_native's #asm `_scan_literal_batch`.
+//
+// A Phorm-vs-Phorm probe like memmem_probe: no C++ twin, not in the timing table. The
+// reference is an #asm block, so bench/ladder.phorm --ours-only generates OUR endpoint
+// from this file.
+//
+// _batch_region and its helpers are regex.phorm's VERBATIM (only `export` added to
+// _batch_region): a ladder endpoint has to be the code the module compiles, so this copy
+// is kept identical rather than simplified. The cell it models is `literal` (`the`) over
+// sherlock 1 MB, where hits are dense and the scan stays in its scalar loop.
+import std;
+
+const int BATCH_EXACT = 0;     // first+last filter, middle verified exactly
+const int BATCH_FOLDED = 1;    // the same, case-folded (needle already lowercase)
+const int BATCH_RARE = 2;      // the byte at rare_off filters, all m bytes verified
+
+// Bit k set iff candidate start cur + k has the needle's first and last bytes
+// (`first`, `lastb`: read once by _batch_region, before its loop). Both bytes are
+// read at every k, for the reason _simd_memmem_avx gives.
+function _batch_mask_first_last(u8* src, size_t cur, size_t m, u8 first, u8 lastb) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        u8 a = src[cur + k];
+        u8 b = src[cur + k + m - 1];
+        if (a == first && b == lastb) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// The same, with each subject byte case-folded (| 0x20) first.
+function _batch_mask_first_last_folded(u8* src, size_t cur, size_t m, u8 first, u8 lastb) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        u8 a = src[cur + k];
+        u8 b = src[cur + k + m - 1];
+        if ((a | 0x20) == first && (b | 0x20) == lastb) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// Bit k set iff src[at + k] is `b`.
+function _batch_mask_byte(u8* src, size_t at, u8 b) -> size_t {
+    size_t mask = 0;
+    for 0..32 : k {
+        if (src[at + k] == b) { mask |= size_t(1) << k; }
+    }
+    return mask;
+}
+
+// Whether the needle is at `cand`, given what the mode's filter already checked.
+function _batch_verify(u8* src, size_t cand, u8* needle, size_t m, int mode) -> bool {
+    if (mode == BATCH_RARE) { return memcmp(src +@ cand, needle, m) == 0; }
+    for 1..m - 1 : k {
+        u8 b = src[cand + k];
+        if (mode == BATCH_FOLDED) { b |= 0x20; }
+        if (b != needle[k]) { return false; }
+    }
+    return true;
+}
+
+// The candidates of one window, lowest first: the first that verifies is recorded
+// and the scan resumes at cand + m, so hits never overlap; with none, at cur + 32.
+// Returns that resume position.
+function _batch_take(u8* src, size_t cur, size_t mask, u8* needle, size_t m, int mode,
+                     u64* out_hits, size_t* count) -> size_t {
+    while (mask != 0) {
+        size_t cand = cur + simd_bsf(mask);
+        if (_batch_verify(src, cand, needle, m, mode)) {
+            out_hits[*count] = cand;
+            *count += 1;
+            return cand + m;
+        }
+        mask &= mask - 1;
+    }
+    return cur + 32;
+}
+
+// The exact mode of _batch_region alone: its loop, verbatim. The whole function cannot be
+// transcribed (every callee-saved register is taken and a vector moves through its frame,
+// so the generator has nothing to re-home the frame with); the ladder runs on this, and it
+// stands for the module's only as far as its time against native matches the cell's.
+export function batch_exact(u8* src, size_t simd_end, u8* needle, size_t m,
+                            size_t start, u64* out_hits, size_t cap, size_t* count) -> size_t {
+    size_t cur = start;
+    u8 first = needle[0];
+    u8 lastb = needle[m - 1];
+    while (cur <= simd_end) {
+        size_t mask = _batch_mask_first_last(src, cur, m, first, lastb);
+        if (mask == 0) { cur += 32; continue; }
+        cur = _batch_take(src, cur, mask, needle, m, BATCH_EXACT, out_hits, count);
+        if (*count >= cap) { return cur; }
+    }
+    return cur;
+}
+
+// Scan candidate starts [start, simd_end], appending hits to out_hits from
+// *count. Returns where the scan stopped: cand + m after the hit that filled
+// `cap`, else the first candidate it did not reach (> simd_end).
+//
+// ONE LOOP PER MODE, the mode tested once (regex_native's shape): each loop reads
+// its own filter bytes once, and its mask build runs every iteration, so the
+// broadcasts hoist out of it.
+export function _batch_region(u8* src, size_t simd_end, u8* needle, size_t m, size_t rare_off,
+                       int mode, size_t start, u64* out_hits, size_t cap, size_t* count) -> size_t {
+    size_t cur = start;
+    if (mode == BATCH_RARE) {
+        u8 b = needle[rare_off];
+        while (cur <= simd_end) {
+            size_t mask = _batch_mask_byte(src, cur + rare_off, b);
+            if (mask == 0) { cur += 32; continue; }
+            cur = _batch_take(src, cur, mask, needle, m, BATCH_RARE, out_hits, count);
+            if (*count >= cap) { return cur; }
+        }
+    } else if (mode == BATCH_FOLDED) {
+        u8 first = needle[0];
+        u8 lastb = needle[m - 1];
+        while (cur <= simd_end) {
+            size_t mask = _batch_mask_first_last_folded(src, cur, m, first, lastb);
+            if (mask == 0) { cur += 32; continue; }
+            cur = _batch_take(src, cur, mask, needle, m, BATCH_FOLDED, out_hits, count);
+            if (*count >= cap) { return cur; }
+        }
+    } else {
+        u8 first = needle[0];
+        u8 lastb = needle[m - 1];
+        while (cur <= simd_end) {
+            size_t mask = _batch_mask_first_last(src, cur, m, first, lastb);
+            if (mask == 0) { cur += 32; continue; }
+            cur = _batch_take(src, cur, mask, needle, m, BATCH_EXACT, out_hits, count);
+            if (*count >= cap) { return cur; }
+        }
+    }
+    return cur;
+}

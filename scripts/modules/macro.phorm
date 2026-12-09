@@ -1,0 +1,292 @@
+// macro.phorm — ergonomic surface for the macro-kernel reflection
+// intrinsics. The underscore-prefixed `_type_*` / `_decl_*` intrinsics
+// in the compiler are the raw substrate. This module remaps them to a
+// UFCS-friendly shape: `s.name()`, `s.field_count()`, `s.kind()`
+// instead of `decl_name(s)` / `type_field_count(s)` / etc.
+//
+// Where the type-reflection and decl-reflection surfaces overlap
+// (`name`, `field_count`, `field_name`, `field_type`), one Phorm
+// wrapper dispatches on the wrapped node's kind — TYPE_REF Syntax
+// goes through `_type_*`, AST decl Syntax goes through `_decl_*`.
+// The user just writes `s.field_count()`.
+//
+// Self-imposed constraint: `string.phorm` (loaded foundationally,
+// holds the f-string interpolation handlers) MUST NOT import this
+// module — the f-string handlers call the raw underscore intrinsics
+// directly to keep the dependency graph acyclic.
+import array;
+import string;
+
+// =============================================================================
+// TypeKind — mirrors `TypeInfo::Kind` in `type_info.h`. Values are
+// explicit ints matching the C++ enum positions. Drift here ↔ C++
+// produces silently wrong reflection; update both sides together.
+// =============================================================================
+
+export const int TYPE_PRIMITIVE          = 0;
+export const int TYPE_STRUCT             = 1;
+export const int TYPE_ENUM               = 2;
+export const int TYPE_POINTER            = 3;
+export const int TYPE_RVALUEREF          = 4;
+export const int TYPE_BUFFER             = 5;
+export const int TYPE_CONST              = 6;
+export const int TYPE_FUNCTION_PTR       = 7;
+export const int TYPE_LAMBDA             = 8;
+export const int TYPE_COROUTINE          = 9;
+export const int TYPE_EXECUTABLE_RESULT  = 10;
+export const int TYPE_CLOSURE            = 11;
+export const int TYPE_ACTOR              = 12;
+export const int TYPE_TYPE_PARAM         = 13;
+export const int TYPE_SCOPED_TYPE_ALIAS  = 14;
+export const int TYPE_VALUE_CONST        = 15;
+export const int TYPE_VALUE_PARAM        = 16;
+
+// =============================================================================
+// DeclKind — the AST `NodeKind` values that `_decl_kind` can return.
+// Values match `NodeKind` positions in `ast.h`. `DECL_TYPE_REF` is
+// included here because `_decl_kind` happily reports it for Syntax
+// handles that wrap a parsed type — letting the dispatch wrappers
+// below detect a TYPE_REF and route to `_type_*` intrinsics.
+// =============================================================================
+
+export const int DECL_VAR                = 22;
+export const int DECL_FUNCTION           = 24;
+export const int DECL_ENUM               = 25;
+export const int DECL_STRUCT             = 26;
+export const int DECL_COROUTINE_FUNCTION = 40;
+export const int DECL_GLOBAL_VAR         = 42;
+export const int DECL_ACTOR_FUNCTION     = 43;
+export const int DECL_TYPE_REF           = 59;
+export const int DECL_FIELD              = 60;
+
+// Outcomes of `module_has<Sig>("module.function")` -- the compile-time query
+// that asks whether a module exports a given function with a given signature.
+// The query itself is a compiler intrinsic and needs no import; these only
+// give its three codes names.
+//
+// MISMATCH and MISSING are kept apart because they send a reader to different
+// places: MISSING is a function that is not there (forgotten, or misspelled),
+// MISMATCH is one that is plainly there with the wrong type. Collapsing them
+// into a bool is what makes "not a valid plugin" diagnostics useless.
+export const int MODULE_HAS_OK       = 0;
+export const int MODULE_HAS_MISMATCH = 1;
+export const int MODULE_HAS_MISSING  = 2;
+
+// =============================================================================
+// Universal: works on any Syntax.
+// =============================================================================
+
+// Raw NodeKind of the wrapped AST node (one of `DECL_*` above, or
+// other NodeKind values for non-decl Syntax handles).
+export function kind(Syntax s) -> int {
+    return _decl_kind(s);
+}
+
+// Name as a `string`. Dispatches on the wrapped node's kind: TYPE_REF
+// reads the TypeInfo name; decl kinds read the AST name field.
+export function name(Syntax s) -> string {
+    if (_decl_kind(s) == DECL_TYPE_REF) {
+        return _type_name(s);
+    }
+    return _decl_name(s);
+}
+
+// =============================================================================
+// Type reflection — operates on a Syntax wrapping a TYPE_REF.
+// =============================================================================
+
+// TypeInfo::Kind value (one of `TYPE_*` constants). Only meaningful
+// for a Syntax wrapping a TYPE_REF; an error is reported otherwise.
+export function type_kind(Syntax s) -> int {
+    return _type_kind(s);
+}
+
+// Trait check on a TYPE_REF Syntax. Same trait-name vocabulary as the
+// `hasTrait<T>("NAME")` comptime intrinsic (HASHABLE, HAS_CONSTRUCTOR,
+// HAS_DEFAULT_CTOR, HAS_DESTRUCTOR, etc.) but takes a Syntax handle so
+// handlers can introspect a runtime-resolved type (expected_type()
+// result, _type_field_type return, parse_type output, …).
+export function has_trait(Syntax s, char* name) -> bool {
+    return _type_has_trait(s, name);
+}
+
+// =============================================================================
+// Field reflection — overlapping surface for STRUCT_DECL and TYPE_REF
+// (wrapping a struct type). Dispatches on the wrapped node's kind.
+// =============================================================================
+
+export function field_count(Syntax s) -> size_t {
+    if (_decl_kind(s) == DECL_TYPE_REF) {
+        return _type_field_count(s);
+    }
+    return _decl_field_count(s);
+}
+
+export function field_name(Syntax s, size_t i) -> string {
+    if (_decl_kind(s) == DECL_TYPE_REF) {
+        return _type_field_name(s, i);
+    }
+    return _decl_field_name(s, i);
+}
+
+export function field_type(Syntax s, size_t i) -> Syntax {
+    if (_decl_kind(s) == DECL_TYPE_REF) {
+        return _type_field_type(s, i);
+    }
+    return _decl_field_type(s, i);
+}
+
+export function field_names(Syntax s) -> string[] {
+    string[] out;
+    size_t n = field_count(s);
+    for (size_t i = 0; i < n; ++i) {
+        push(&out, field_name(s, i));
+    }
+    return out;
+}
+
+// =============================================================================
+// Decl mutation — `s.rename(new_name)` clones the wrapped decl with a
+// fresh name. Used to splice the original out from under its public
+// name so a wrapper can take over (the canonical `@memoize` shape).
+// =============================================================================
+
+export function rename(Syntax s, string new_name) -> Syntax {
+    return _decl_rename(s, data(&new_name));
+}
+
+// =============================================================================
+// Function-shape reflection — requires FUNCTION_DECL.
+// =============================================================================
+
+export function param_count(Syntax s) -> size_t {
+    return _decl_param_count(s);
+}
+
+export function param_name(Syntax s, size_t i) -> string {
+    return _decl_param_name(s, i);
+}
+
+export function param_type(Syntax s, size_t i) -> Syntax {
+    return _decl_param_type(s, i);
+}
+
+export function return_type(Syntax s) -> Syntax {
+    return _decl_return_type(s);
+}
+
+// Function body as a Syntax handle wrapping a BLOCK node. Useful for
+// handlers that need to re-emit a modified copy of the body.
+export function body(Syntax s) -> Syntax {
+    return _decl_body(s);
+}
+
+// Function body's statements as a flat array. Pair with `$@stmts` in
+// a quote body to splice them at the SAME lexical level as macro-
+// introduced code — unlike `$body` which nests a BLOCK. Needed for
+// hygiene-relevant patterns where the macro introduces its own
+// locals alongside the user's statements.
+export function body_stmts(Syntax s) -> Syntax[] {
+    Syntax[] out;
+    size_t n = _decl_body_stmt_count(s);
+    for (size_t i = 0; i < n; ++i) {
+        push(&out, _decl_body_stmt(s, i));
+    }
+    return out;
+}
+
+export function param_names(Syntax s) -> string[] {
+    string[] out;
+    size_t n = _decl_param_count(s);
+    for (size_t i = 0; i < n; ++i) {
+        push(&out, string(_decl_param_name(s, i)));
+    }
+    return out;
+}
+
+// =============================================================================
+// Enum-shape reflection — requires ENUM_DECL.
+// =============================================================================
+
+export function variant_count(Syntax s) -> size_t {
+    return _decl_variant_count(s);
+}
+
+export function variant_name(Syntax s, size_t i) -> string {
+    return _decl_variant_name(s, i);
+}
+
+export function variant_has_payload(Syntax s, size_t i) -> bool {
+    return _decl_variant_has_payload(s, i);
+}
+
+export function variant_payload_type(Syntax s, size_t i) -> Syntax {
+    return _decl_variant_payload_type(s, i);
+}
+
+export function tag_type(Syntax s) -> Syntax {
+    return _decl_tag_type(s);
+}
+
+export function variant_names(Syntax s) -> string[] {
+    string[] out;
+    size_t n = _decl_variant_count(s);
+    for (size_t i = 0; i < n; ++i) {
+        push(&out, string(_decl_variant_name(s, i)));
+    }
+    return out;
+}
+
+// =============================================================================
+// Generic-parameter reflection — works on FUNCTION/STRUCT/ENUM decls.
+// =============================================================================
+
+export function type_param_count(Syntax s) -> size_t {
+    return _decl_type_param_count(s);
+}
+
+export function type_param_name(Syntax s, size_t i) -> string {
+    return _decl_type_param_name(s, i);
+}
+
+export function type_param_names(Syntax s) -> string[] {
+    string[] out;
+    size_t n = _decl_type_param_count(s);
+    for (size_t i = 0; i < n; ++i) {
+        push(&out, string(_decl_type_param_name(s, i)));
+    }
+    return out;
+}
+
+export function is_generic(Syntax s) -> bool {
+    return _decl_type_param_count(s) > 0;
+}
+
+// Non-type generic parameters (NTTP). FUNCTION_DECL only.
+export function value_param_count(Syntax s) -> size_t {
+    return _decl_value_param_count(s);
+}
+
+export function value_param_name(Syntax s, size_t i) -> string {
+    return _decl_value_param_name(s, i);
+}
+
+// =============================================================================
+// Predicates over Syntax kind.
+// =============================================================================
+
+export function is_function(Syntax s) -> bool { return _decl_kind(s) == DECL_FUNCTION; }
+export function is_struct(Syntax s)   -> bool { return _decl_kind(s) == DECL_STRUCT;   }
+export function is_enum(Syntax s)     -> bool { return _decl_kind(s) == DECL_ENUM;     }
+export function is_var(Syntax s)      -> bool { return _decl_kind(s) == DECL_VAR;      }
+export function is_field(Syntax s)    -> bool { return _decl_kind(s) == DECL_FIELD;    }
+export function is_type(Syntax s)     -> bool { return _decl_kind(s) == DECL_TYPE_REF; }
+
+// True when the wrapped TYPE_REF points at a generic type parameter
+// (e.g., `T` inside `struct<T> Holder { T a; }`). Handlers iterating
+// fields of a generic decl use this to detect type-param positions
+// and route to the struct's type-param name (`decl.type_param_name`)
+// rather than the synthetic `$0` / `$1` placeholder name.
+export function is_type_param(Syntax s) -> bool {
+    return _decl_kind(s) == DECL_TYPE_REF && _type_kind(s) == TYPE_TYPE_PARAM;
+}

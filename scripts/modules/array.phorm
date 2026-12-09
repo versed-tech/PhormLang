@@ -1,0 +1,772 @@
+// array.phorm — Dynamic array and clone
+
+// The ONLY imports this module may have: `fmt_min` and `memory` import nothing, so
+// they cannot cycle back. `string` is unavailable here by construction -- it imports
+// THIS module, and the loader rejects the cycle -- which is why the bounds-check
+// message is composed rather than interpolated.
+import fmt_min;
+import memory;   // store_at
+
+// Sentinel value for "not found" in search functions (max size_t)
+export const size_t NPOS = 0 - 1;
+
+// Minimum capacity for all Array<T> allocations
+export const size_t ARRAY_MIN_CAP = 4;
+
+// =============================================================================
+// Array<T> — Phorm-native generic dynamic array
+// 24 bytes: the element pointer, the length and the capacity, all in the struct.
+// `ptr` is the allocation itself, so the elements start on the allocator's
+// alignment. All-zero is the empty array (no block); a block is never shared.
+// The one-pointer layout (length and capacity in a header before the elements)
+// is `ThinArray<T>`.
+// =============================================================================
+
+export struct<T> Array {
+    using element_type = T;
+    T* ptr;
+    size_t length;
+    size_t capacity;
+};
+
+// `T[]` is sugar for `Array<T>` — registered as a #typesuffix here (the
+// library, not the compiler, owns the `[]` → Array<T> mapping). Cross-module
+// visible, so importers get `int[]`.
+#typesuffix T [] = Array<T>;
+
+// Fast O(1) array swap: the three fields. Overrides the fully-general
+// `swap<T>(T* a, T* b)` in memory.phorm -- which does three memcpy CALLS --
+// with an assignment body that auto-inlines. Matters in hot loops that
+// double-buffer arrays per iteration (e.g. the regex Pike VM swaps its
+// clist/nlist arrays once per input byte).
+export function<T> swap(Array<T>* a, Array<T>* b) -> void {
+    T* t = a.ptr;
+    a.ptr =@ b.ptr;
+    b.ptr =@ t;
+    const size_t n = a.length;
+    a.length = b.length;
+    b.length = n;
+    const size_t c = a.capacity;
+    a.capacity = b.capacity;
+    b.capacity = c;
+}
+
+// --- Metadata accessors (by value — read-only) ---
+
+// A reader that returns a VALUE takes a const receiver and needs only ONE
+// definition: adding const to an argument is implicit, so a mutable `Array<T>`
+// binds here too. Only a reader handing back a pointer INTO the container needs
+// the const/mutable pair, because only there does the return type differ.
+export function<T> len(const Array<T> arr) -> size_t { return arr.length; }
+
+export function<T> capacity(const Array<T> arr) -> size_t { return arr.capacity; }
+
+export function<T> empty(const Array<T> arr) -> bool {
+    return len(arr) == 0;
+}
+
+// --- Internal helpers ---
+
+// Set the length. `arr` is a borrow (a by-value parameter of a type needing
+// cleanup is passed by address), so the write reaches the caller's array.
+export function<T> _set_size(Array<T> arr, size_t n) -> void {
+    arr.length = n;
+}
+
+// Free the block WITHOUT destroying any element, and leave `arr` empty. For a
+// caller that has already relocated every element out (a hash table's rehash),
+// where running the element destructors over the vacated slots would be wasted.
+export function<T> _free_storage(Array<T> arr) -> void {
+    if (arr.ptr !=@ null) { free(arr.ptr); }
+    arr.ptr =@ null;
+    arr.length = 0;
+    arr.capacity = 0;
+}
+
+// Grow the backing block to hold at least `min_cap` elements WITHOUT
+// zero-filling the newly added capacity. The new slots are raw garbage —
+// the caller MUST write every slot before reading it. This is the
+// primitive `_grow` and `emplaceSlots` build on; prefer `_grow`
+// (zero-filled) unless you overwrite every new slot yourself.
+export function<T> _grow_uninit(Array<T> arr, size_t min_cap) -> void {
+    // A PINNED element cannot live in an Array: growth is a realloc, which moves
+    // every live element to a new address without calling anything. insert/erase
+    // memmove for the same reason. This is the site that makes it true rather
+    // than merely documented. A fixed buffer `T<N>` stays legal: it never moves.
+    #assert(is_relocatable<T>(),
+            "Array element type is PINNED (or contains a pinned value): array growth reallocs, which would move it");
+    size_t cur_cap = capacity(arr);
+    if (min_cap <= cur_cap) { return; }
+    size_t new_cap = cur_cap * 2;
+    if (new_cap < min_cap) { new_cap = min_cap; }
+    if (new_cap < ARRAY_MIN_CAP) { new_cap = ARRAY_MIN_CAP; }
+    arr.ptr =@ T*(realloc(arr.ptr, new_cap * sizeof<T>()));
+    arr.capacity = new_cap;
+}
+
+// Ensure capacity, may reallocate. Newly added capacity is zero-filled
+// so that *ptr = val into a fresh slot can rely on the "old" bytes being
+// all-zero (the language treats zero bytes as a destruction-safe state
+// for owning types — string buf=null, Array ptr=null, etc.). Built on
+// `_grow_uninit` + a memset of only the newly-added slots [old_cap, new_cap).
+export function<T> _grow(Array<T> arr, size_t min_cap) -> void {
+    size_t old_cap = capacity(arr);
+    if (min_cap <= old_cap) { return; }
+    _grow_uninit(arr, min_cap);
+    size_t new_cap = capacity(arr);
+    size_t elem_size = sizeof<T>();
+    memset(u8*(arr.ptr) +@ (old_cap * elem_size), 0, (new_cap - old_cap) * elem_size);
+}
+
+// --- Constructor / Destructor ---
+//
+// Constructors are ordinary functions named after the type, returning the
+// type (`function<T> Array(…) -> Array<T>`). NRVO collapses the return
+// to a direct write into the caller's slot (the hidden-return-pointer ABI).
+
+// Default constructor — creates empty array
+function<T> Array() -> Array<T> {
+    #assert(is_relocatable<T>(), "Array element type is PINNED and cannot be stored in an Array");
+    Array<T> result;
+    result.ptr =@ T*(alloc(ARRAY_MIN_CAP * sizeof<T>()));
+    result.capacity = ARRAY_MIN_CAP;
+    return result;
+}
+
+// Copies `n` elements from `src` into `dst`, a block `alloc` just returned (zero-filled). Element
+// by element when T has a copy constructor (it may run custom logic) or transitively owns heap (a
+// plain memcpy would alias what each element owns, and both copies would free it); memcpy when
+// neither holds. `*slot = src[i]` is a copy-ASSIGN that destroys the slot's prior value first,
+// a no-op on a zero-filled slot. (Mirrors the umap/uset copy ctors.) `S` is T or const T, as the
+// caller's source is: an element whose copy constructor takes a mutable source (`T(T* src)`) can
+// be copied from `Array(T* data, n)`'s data, not from a const one.
+export #inline function<T, S> _copy_into_fresh(T* dst, S* src, size_t n) -> void {
+    #if (has_copy_constructor<T>() || needs_cleanup<T>())
+    for (size_t i = 0; i < n; ++i) {
+        *(dst +@ i) = *(src +@ i);
+    }
+    #else
+    memcpy(dst, src, n * sizeof<T>());
+    #endif
+}
+
+// Copy constructor — deep copies from source array
+function<T> Array(const Array<T>* src) -> Array<T> {
+    size_t sz = len(*src);
+    size_t cap = capacity(*src);
+    // Empty source (null storage — e.g. a zero-initialized `T[] a;`): the copy
+    // is also empty, so keep the all-zero representation rather than allocating
+    // a zero-byte block. push()/reserve() allocate lazily.
+    Array<T> result;   // zero-init: ptr = null, empty
+    if (cap == 0) { return result; }
+    size_t elem_size = sizeof<T>();
+    T* new_ptr = T*(alloc(cap * elem_size));
+    result.ptr =@ new_ptr;
+    result.length = sz;
+    result.capacity = cap;
+    if (sz > 0) _copy_into_fresh(new_ptr, src.ptr, sz);
+    return result;
+}
+
+// Move constructor — takes ownership, leaves the source empty
+function<T> Array(Array<T>&& src) -> Array<T> {
+    Array<T> result;
+    result.ptr =@ src.ptr;
+    result.length = src.length;
+    result.capacity = src.capacity;
+    src.ptr =@ null;
+    src.length = 0;
+    src.capacity = 0;
+    return result;
+}
+
+// Converting constructor — lifts a fixed-size stack buffer `T<N>` to a
+// heap `Array<T>`. This is the sole path that materialises a buffer into
+// an Array; `[...]` literals go through it the same way `char*` → `string`
+// is handled. `N`
+// is a non-type (value) template param, inferred from the buffer. `const`: it
+// only reads the buffer, and a literal of number constants then binds read-only
+// data -- no stack temporary, no store per element (IRGen::genConvertSource).
+function<T, size_t N> Array(const T<N> buf) -> Array<T> {
+    size_t elem_size = sizeof<T>();
+    Array<T> result;
+    T* new_ptr = T*(alloc(N * elem_size));
+    result.ptr =@ new_ptr;
+    result.length = N;
+    result.capacity = N;
+    if (N > 0) _copy_into_fresh(new_ptr, &buf[0], N);
+    return result;
+}
+
+function<T> Array(T* data, size_t count) -> Array<T> {
+    Array<T> result;
+    if (count == 0) { return result; }
+    result.ptr =@ T*(alloc(count * sizeof<T>()));
+    result.length = count;
+    result.capacity = count;
+    // Copied as the other constructors copy: a memcpy of a T that owns storage shared each
+    // element's storage with `data`, and both freed it.
+    _copy_into_fresh(result.ptr, data, count);
+    return result;
+}
+
+destructor<T> Array<T> {
+    if (this.ptr !=@ null) {
+        // needs_cleanup<T>() instead of has_destructor<T>() so we also
+        // destroy composite element types whose fields need cleanup (e.g.
+        // UMapBucket<K,V> has no user dtor but its K/V fields may be
+        // strings or other managed types). destroy() dispatches via field
+        // recursion for structs without user destructors.
+        #if (needs_cleanup<T>())
+        size_t sz = len(*this);
+        for (size_t i = 0; i < sz; ++i) {
+            destroy(this.ptr +@ i);
+        }
+        #endif
+        free(this.ptr);
+        this.length = 0;
+        this.capacity = 0;
+        // Null it, exactly as `destructor string` does and for the same reason:
+        // a REPEAT DROP MUST BE A NULL-DROP. Guarding on `!=@ null` above is only
+        // half the contract -- without clearing the pointer the guard still sees
+        // the stale non-null value and frees the buffer a second time. Drop
+        // elaboration places a drop at EVERY exit of a short-circuit region
+        // (regionExitsForDeadSlot), which is sound only because repeat drops
+        // are no-ops.
+        this.ptr =@ null;
+    }
+}
+
+// --- Growth functions ---
+
+export function<T> push(Array<T> arr, const T val) -> size_t {
+    size_t sz = len(arr);
+    _grow(arr, sz + 1);
+    store_at(arr.ptr +@ sz, val);
+    size_t new_sz = sz + 1;
+    _set_size(arr, new_sz);
+    return new_sz;
+}
+
+// Move-aware push — takes ownership of val, no deep copy
+// Grow the array by one slot and return a pointer to that slot. The
+// slot is zero-initialized (`_grow` memsets newly-allocated bytes to
+// 0), so the caller can write fields directly without first
+// constructing and copying a temporary. Equivalent in spirit to
+// Zig's `ArrayList(T).addOne()` -- bypasses the value-copy + drop of
+// `push(Array<T>, const T)` and the memcpy/memset of `push(Array<T>,
+// T&&)`. Useful for hot loops that build a struct slot-by-slot
+// (e.g. regex find_all collecting Captures : ~30 ns/match → ~15 ns/
+// match for `class/[A-Za-z]+` on a 1 MB corpus).
+export function<T> push_empty(Array<T>* arr) -> T* {
+    size_t sz = len(*arr);
+    ++sz;
+    _grow(*arr, sz);
+    _set_size(*arr, sz);
+    return (*arr).ptr +@ (sz - 1);
+}
+
+// Batched emplace : grow to hold `n` more elements, bump the length in one shot,
+// and return a pointer to the FIRST of the `n` new slots. The bulk form of
+// push_empty (Zig's ArrayList.addManyAsSlice). CONTRACT: the slots are BLANK --
+// the caller must write every one before it is read. #inline because the
+// auto-inliner rejects it (it contains calls). Uses _grow_uninit (NOT _grow) :
+// the "write every slot" contract makes the zero-fill redundant.
+export #inline function<T> emplaceSlots(Array<T>* arr, size_t n) -> T* {
+    size_t sz = len(*arr);
+    _grow_uninit(*arr, sz + n);
+    _set_size(*arr, sz + n);
+    return (*arr).ptr +@ sz;
+}
+
+export function<T> push(Array<T> arr, T&& val) -> size_t {
+    size_t sz = len(arr);
+    _grow(arr, sz + 1);
+    memcpy(arr.ptr +@ sz, &val, sizeof<T>());
+    memset(&val, 0, sizeof<T>());
+    size_t new_sz = sz + 1;
+    _set_size(arr, new_sz);
+    return new_sz;
+}
+
+// The elements from `at` to the end, moved out into a new array of exactly that many (one
+// allocation, nothing copied), and `arr` cut back to `at`, keeping its block for more (Rust's
+// Vec::split_off). What builds a list on the top of a scratch array -- a parser's elements,
+// a nested list's above its parent's -- takes it off this way at its exact size.
+export function<T> split_off(Array<T> arr, size_t at) -> Array<T> {
+    const size_t sz = len(arr);
+    if (at > sz) { panic("array: split_off past the end"); }
+    Array<T> out;
+    const size_t n = sz - at;
+    if (n == 0) { return out; }
+    out.ptr =@ T*(alloc(n * sizeof<T>()));
+    out.length = n;
+    out.capacity = n;
+    memcpy(out.ptr, arr.ptr +@ at, n * sizeof<T>());
+    memset(arr.ptr +@ at, 0, n * sizeof<T>());
+    _set_size(arr, at);
+    return out;
+}
+
+export function<T> reserve(Array<T> arr, size_t new_cap) -> size_t {
+    _grow(arr, new_cap);
+    return capacity(arr);
+}
+
+// Bulk-append `n` elements from a raw `src` region onto the end of the
+// array (mirrors string's `append(string*, char*, size_t)`). Used for
+// byte-buffer accumulation -- e.g. WebSocket fragment reassembly into an
+// Array<u8>. Returns new length.
+//
+// An OWNING T is copied element-wise, like every other bulk copy in this module: a
+// memcpy would give the array aliased inner pointers that the source's destructor frees,
+// leaving it reading a freed header.
+export function<T> append(Array<T> arr, T* src, size_t n) -> size_t {
+    size_t sz = len(arr);
+    if (n == 0) { return sz; }
+    _grow(arr, sz + n);
+    #if (needs_cleanup<T>())
+    // Destination slots are past the old length, so they are zero: `_grow` zero-fills new
+    // capacity and every removal path here zeroes the slots it vacates.
+    for 0..n : k { *(arr.ptr +@ (sz + k)) = *(src +@ k); }
+    #else
+    memcpy(arr.ptr +@ sz, src, n * sizeof<T>());
+    #endif
+    size_t new_sz = sz + n;
+    _set_size(arr, new_sz);
+    return new_sz;
+}
+
+export function<T> resize(Array<T> arr, size_t new_len) -> size_t {
+    size_t sz = len(arr);
+    // Shrinking is the operation `clear` performs on a sub-range, with the same
+    // guard and the same zeroing of what it destroyed: `resize` down and then
+    // `push` would otherwise write into a slot still holding freed bits, and
+    // push's destruct-the-old-scratch would free them again.
+    #if (needs_cleanup<T>())
+    if (new_len < sz) {
+        for (size_t i = new_len; i < sz; ++i) {
+            destroy(arr.ptr +@ i);
+        }
+        memset(arr.ptr +@ new_len, 0, (sz - new_len) * sizeof<T>());
+    }
+    #endif
+    _grow(arr, new_len);
+    if (new_len > sz) {
+        memset(arr.ptr +@ sz, 0, (new_len - sz) * sizeof<T>());
+    }
+    _set_size(arr, new_len);
+    return sz;
+}
+
+export function<T> insert(Array<T> arr, size_t index, const T val) -> size_t {
+    size_t sz = len(arr);
+    _grow(arr, sz + 1);
+    size_t elem_size = sizeof<T>();
+    if (index < sz) {
+        memmove(arr.ptr +@ (index + 1),
+                arr.ptr +@ index,
+                (sz - index) * elem_size);
+        #if (needs_cleanup<T>())
+        // The memmove SHIFTED, so slot `index` still holds a bit-copy of the element that
+        // now also lives at `index + 1`. The assignment below would release that slot's
+        // inner pointer -- now owned by the shifted copy -- and the shifted copy's
+        // destructor would free it again. Zero first, so the assignment constructs into an
+        // empty slot, as insert_range does. (index == sz needs nothing:
+        // that slot is fresh capacity, which `_grow` zero-filled.)
+        memset(arr.ptr +@ index, 0, elem_size);
+        #endif
+    }
+    store_at(arr.ptr +@ index, val);
+    size_t new_sz = sz + 1;
+    _set_size(arr, new_sz);
+    return new_sz;
+}
+
+// --- Non-growth functions (take Array<T> by value) ---
+
+export function<T> pop(Array<T> arr) -> T {
+    size_t sz = len(arr);
+    // POPPING AN EMPTY ARRAY is UB in the same way `std::vector::pop_back` is,
+    // so it is checked on the SAME TERMS as `[]` -- off by default, on under
+    // `--define=ARRAY_CHECKED` -- rather than costing a branch on the hot path
+    // of every pop. `at` is the module's one always-checked entry point and
+    // stays that way.
+    //
+    // Unchecked, `sz - 1` on an empty array is size_t underflow, so the read is
+    // at `ptr + SIZE_MAX` (address -1 for a never-allocated array).
+    //
+    // Index ZERO is the right thing to test: in range for every non-empty
+    // array, out of range only for an empty one.
+    #if (#defined(ARRAY_CHECKED))
+        _bounds_check(arr, size_t(0), "pop");
+    #endif
+    T val = *(arr.ptr +@ (sz - 1));
+    // DESTROY the popped slot, then zero it.
+    //
+    // `T val = *(ptr)` is a COPY, so the slot still owns the original: without
+    // the destroy, the memset drops the only handle to it. Destroying cannot
+    // disturb `val`, because it is a copy.
+    //
+    // The zeroing is for push: `*slot = val` codegens to save-old-to-scratch +
+    // copy-ctor(slot, val) + __dtor(scratch), so the old slot contents must be
+    // either valid or zero-init, and stale bits make that scratch destructor
+    // free a pointer twice.
+    //
+    // The `needs_cleanup<T>()` guard skips both for element types where nothing
+    // would recursively destruct (POD, buffers of POD, unions of POD, etc.).
+    // `needs_cleanup` is the recursive check (T's own dtor OR any
+    // field/element/payload that needs cleanup), which is what matters here:
+    // push's implicit __dtor_T on the saved-old scratch fires whenever ANY level
+    // needs cleaning up. `has_destructor<T>` is one flag bit and a BUFFER of
+    // managed elements never gets it -- see `clear`.
+    #if (needs_cleanup<T>())
+    destroy(arr.ptr +@ (sz - 1));
+    memset(arr.ptr +@ (sz - 1), 0, sizeof<T>());
+    #endif
+    _set_size(arr, sz - 1);
+    return val;
+}
+
+export function<T> clear(Array<T> arr) -> size_t {
+    size_t old_sz = len(arr);
+    if (arr.ptr !=@ null) {
+        // `needs_cleanup`, NOT `has_destructor`.
+        //
+        // `has_destructor` reads one flag bit. `needs_cleanup` is that bit OR a
+        // structural recursion: any struct field, buffer element or enum payload
+        // that itself needs cleanup. For STRUCTS and ENUMS the compiler keeps
+        // the bit in step -- registerStructLifecycle synthesises a glue
+        // destructor for a needsCleanup struct and sets HAS_DESTRUCTOR, and
+        // enums get the same at finalizeEnum -- so those two agree once
+        // lifecycle registration has run for the type.
+        //
+        // NOTHING REGISTERS A LIFECYCLE FOR A BUFFER. `string<4>` therefore has
+        // no bit and never gets one, while needs_cleanup sees straight through
+        // to the element: permanently divergent, and the shape a generic
+        // container hits as soon as someone writes `Array<string<4>>`.
+        //
+        // The second divergence is timing -- the bit is only true AFTER
+        // registration, so a comptime query can be asked earlier and get false
+        // for a type that will later have one. `needs_cleanup` answers
+        // structurally and cannot drift. This loop asks "does anything in T own
+        // memory", which is the structural question.
+        #if (needs_cleanup<T>())
+        for (size_t i = 0; i < old_sz; ++i) {
+            destroy(arr.ptr +@ i);
+        }
+        // AND ZERO WHAT WAS JUST DESTROYED, as `pop` and `erase` do with the
+        // slot they vacate (see `pop`): `push`'s `*slot = val` lowers to
+        // save-old-to-scratch, copy-construct into the slot, then destruct the
+        // scratch -- so a slot holding stale bits makes the first push back in
+        // free a pointer this loop has already freed.
+        //
+        // One memset over the whole range rather than one per element: the loop
+        // above has already run every destructor that needed to see the bytes.
+        memset(arr.ptr, 0, old_sz * sizeof<T>());
+        #endif
+        _set_size(arr, 0);
+    }
+    return old_sz;
+}
+
+export function<T> erase(Array<T> arr, size_t index) -> T {
+    size_t sz = len(arr);
+    // Same terms as `pop` and `[]`: an out-of-range erase is UB, checked only
+    // under `--define=ARRAY_CHECKED`. Unchecked, `erase(a, 0)` on an empty
+    // array reads through a null pointer.
+    #if (#defined(ARRAY_CHECKED))
+        _bounds_check(arr, index, "erase");
+    #endif
+    size_t elem_size = sizeof<T>();
+    T val = *(arr.ptr +@ index);
+    // Destroy the erased element BEFORE the memmove buries it. `val` is a COPY
+    // of it, not a move, so the slot still owns the original -- and the memmove
+    // overwrites those bytes with the next element's, dropping the only handle
+    // to the buffer. Ordering matters: after the memmove there is nothing left
+    // here to destroy.
+    #if (needs_cleanup<T>())
+    destroy(arr.ptr +@ index);
+    #endif
+    if (index < sz - 1) {
+        memmove(arr.ptr +@ index,
+                arr.ptr +@ (index + 1),
+                (sz - index - 1) * elem_size);
+    }
+    // Same rationale as pop : zero the now-past-the-end slot so a
+    // future push into it doesn't hit push's destroy-old codegen on
+    // a stale pointer that `val`'s destructor will free. `memmove`
+    // above left the last-element bits duplicated at both `sz-2` and
+    // `sz-1` positions ; the memmove-source position is what's now
+    // past-the-end after `_set_size` and needs the wipe.
+    // `needs_cleanup`, as in `pop`: a BUFFER of managed elements never gets the
+    // destructor bit (see `clear`), so the narrower guard would skip this wipe
+    // for `Array<string<4>>`.
+    #if (needs_cleanup<T>())
+    memset(arr.ptr +@ (sz - 1), 0, elem_size);
+    #endif
+    _set_size(arr, sz - 1);
+    return val;
+}
+
+// --- Access & Search (all by value — read-only) ---
+
+// Bounds check shared by `at` and, when enabled, `[]`. Factored so the two can
+// never disagree about what "out of range" means.
+//
+// PANICS rather than returning an error: this is `std::vector::at`'s contract
+// (it throws), Phorm has no exceptions, and there is no sensible in-band value
+// -- a null `T*` would be dereferenced by the caller one line later, turning a
+// precise report into a segfault at a different address.
+// The COLD half: build the diagnostic and panic. Split out of `_bounds_check` so the check
+// itself is a bare compare, which is what lets the check INLINE -- the auto-inliner sizes a
+// body by its whole text, so twelve statements of message formatting on the never-taken path
+// would be charged to every call of it. Unsplit, `at(arr,i).a` measures 19118 us against
+// `arr[i].a` 2283 on 12.3M reads, because neither `at` nor `_bounds_check` can inline and
+// each element pays a real call.
+//
+// NOT marked `#noinline`: the heuristic already declines it (12 statements and calls).
+//
+// `fmt_min` rather than interpolation: `string` imports THIS module, so `import string;`
+// here is a cycle the loader rejects outright.
+function<T> _bounds_fail(const Array<T> arr, size_t index, char* who) -> void {
+    size_t n = len(arr);
+    char<160> msg;
+    char<24> num;
+    char* b = begin(msg);
+    size_t p = append(b, 0, "array ");
+    p = append(b, p, who);
+    p = append(b, p, ": index ");
+    p = append(b, p, to_string_u(u64(index), begin(num)));
+    p = append(b, p, " out of range, length ");
+    p = append(b, p, to_string_u(u64(n), begin(num)));
+    panic(b);
+}
+
+// The HOT half: one compare, and a call only on the failing path. Two CALL nodes (`len` and
+// `_bounds_fail`) but exactly ONE surviving call boundary, since `len` is itself inline.
+function<T> _bounds_check(const Array<T> arr, size_t index, char* who) -> void {
+    if (index >= len(arr)) { _bounds_fail(arr, index, who); }
+}
+
+// UNCHECKED by default, exactly as `std::vector::operator[]` is -- indexing is
+// on the hot path of every loop and a branch per access is not something a
+// caller can opt out of once it is compiled in.
+//
+// `--define=ARRAY_CHECKED` turns it into a checked access for a whole build,
+// which is what you want under test without editing call sites. Same shape as
+// `ATOMIC_CHECKED` in the atomic module.
+export operator<T> [] (Array<T> arr, size_t index) -> T* {
+    #if (#defined(ARRAY_CHECKED))
+        _bounds_check(arr, index, "[]");
+    #endif
+    return arr.ptr +@ index;
+}
+
+// ALWAYS checked, at any build setting -- the point of `at` is that the check
+// is part of the contract rather than a build option. `std::vector` draws the
+// line in the same place.
+export function<T> at(Array<T> arr, size_t index) -> T* {
+    _bounds_check(arr, index, "at");
+    return arr.ptr +@ index;
+}
+
+export function<T> front(Array<T> arr) -> T* { return arr.ptr; }
+export function<T> back(Array<T> arr) -> T* { return arr.ptr +@ (len(arr) - 1); }
+export function<T> begin(Array<T> arr) -> T* { return arr.ptr; }
+export function<T> end(Array<T> arr) -> T* { return arr.ptr +@ len(arr); }
+
+export function<T> find(const Array<T> arr, const T val) -> size_t {
+    size_t sz = len(arr);
+    size_t i = 0;
+    while (i < sz) {
+        if (*(arr.ptr +@ i) == val) { return i; }
+        ++i;
+    }
+    return NPOS;
+}
+
+export function<T> contains(const Array<T> arr, const T val) -> bool {
+    return find(arr, val) != NPOS;
+}
+
+// ============================================================================
+// Const readers
+// ============================================================================
+//
+// The C++ shape: a const receiver yields a CONST pointer. Without these, a
+// `const Array<T>` is unusable rather than merely read-only -- `len(a)` fails
+// because dropping const to bind the mutable parameter is not allowed, and
+// `a[i]` fails because there is no const `operator []` to select.
+//
+// Const is shallow, as in C++, so these overloads are what make `const Array<T>`
+// read-only: a const array binds no mutable reader, and every one of these hands
+// back a `const T*` or a value. Note the pair is asymmetric on purpose: a
+// non-const receiver still picks the mutable overload (exact match wins), so
+// nothing that compiles today changes behaviour.
+//
+// Returning `const T*` rather than `T` by value is the deliberate half. The
+// alternative -- what `span` does -- copies the element, which is wrong the
+// moment T is large or owns a resource.
+
+export function<T> at(const Array<T> arr, size_t index) -> const T* {
+    _bounds_check(arr, index, "at");
+    return arr.ptr +@ index;
+}
+
+export operator<T> [] (const Array<T> arr, size_t index) -> const T* {
+    #if (#defined(ARRAY_CHECKED))
+        _bounds_check(arr, index, "[]");
+    #endif
+    return arr.ptr +@ index;
+}
+
+export function<T> front(const Array<T> arr) -> const T* { return arr.ptr; }
+export function<T> back(const Array<T> arr) -> const T* { return arr.ptr +@ (len(arr) - 1); }
+
+export function<T> begin(const Array<T> arr) -> const T* { return arr.ptr; }
+export function<T> end(const Array<T> arr) -> const T* { return arr.ptr +@ len(arr); }
+
+// Element-wise equality. Length first, then pairwise `==` on the ELEMENTS, so a
+// T with its own `==` (a string, a struct that defines one) is compared by that
+// rather than by bytes -- which is the difference between comparing two
+// `string[]` correctly and comparing their heap pointers.
+export operator<T> == (Array<T> a, Array<T> b) -> bool {
+    size_t n = len(a);
+    if (n != len(b)) { return false; }
+    for 0..n : i {
+        if (!(*(a.ptr +@ i) == *(b.ptr +@ i))) { return false; }
+    }
+    return true;
+}
+
+export operator<T> != (Array<T> a, Array<T> b) -> bool { return !(a == b); }
+
+// Erase `count` elements starting at `first`. Returns the new length.
+//
+// One memmove: erasing in a loop is quadratic, since each single-element `erase`
+// shifts the whole tail.
+//
+// A count that runs past the end is CLAMPED rather than rejected: "erase from
+// here to the end" is the common call, and making the caller compute the exact
+// count invites the off-by-one this is meant to remove.
+export function<T> erase_range(Array<T> arr, size_t first, size_t count) -> size_t {
+    size_t sz = len(arr);
+    if (first >= sz || count == 0) { return sz; }
+    size_t n = count;
+    if (first + n > sz) { n = sz - first; }
+    size_t elem_size = sizeof<T>();
+
+    // Destroy the erased elements BEFORE the memmove overwrites them -- after
+    // it, their handles are gone and their heap blocks leak.
+    #if (needs_cleanup<T>())
+    for 0..n : k { destroy(arr.ptr +@ (first + k)); }
+    #endif
+
+    size_t tail = sz - first - n;
+    if (tail > 0) {
+        memmove(arr.ptr +@ first, arr.ptr +@ (first + n), tail * elem_size);
+    }
+    // Same rationale as pop/erase: zero the now-past-the-end slots so a later
+    // push into one does not hit push's destroy-old codegen on a stale pointer.
+    // `needs_cleanup`, as the destroy loop above uses: a narrower predicate here
+    // would leave destroyed slots holding the freed bits.
+    #if (needs_cleanup<T>())
+    memset(arr.ptr +@ (sz - n), 0, n * elem_size);
+    #endif
+    _set_size(arr, sz - n);
+    return sz - n;
+}
+
+// Insert every element of `src` at `index`. Returns the new length.
+// One grow and one memmove instead of `count` of each.
+export function<T> insert_range(Array<T> arr, size_t index, Array<T> src) -> size_t {
+    size_t add = len(src);
+    size_t sz = len(arr);
+    if (add == 0) { return sz; }
+    size_t at_ = index > sz ? sz : index;     // clamp, as insert does
+    _grow(arr, sz + add);
+    size_t elem_size = sizeof<T>();
+
+    size_t tail = sz - at_;
+    if (tail > 0) {
+        memmove(arr.ptr +@ (at_ + add), arr.ptr +@ at_, tail * elem_size);
+    }
+    #if (needs_cleanup<T>())
+    // The memmove SHIFTED the tail forward without clearing the slots it left behind, so
+    // [at_, at_ + add) still holds bit-copies of elements that now ALSO live at
+    // [at_ + add, ...). Assigning over those bits runs copy-assign, which releases the
+    // destination's old inner pointer -- the one the shifted copy now owns -- and the
+    // shifted copy's destructor then frees it a second time.
+    //
+    // Zeroing first is what makes the assignment below a construct rather than an
+    // overwrite, and is exactly what erase_range does to the slots IT vacates. Cheap:
+    // comptime-gated, so a trivially-copyable T emits nothing.
+    memset(arr.ptr +@ at_, 0, add * elem_size);
+    #endif
+    // Element-wise assignment, NOT a memcpy of the source: an owning T (a
+    // string, a nested array) must be COPIED, or both arrays would own one heap
+    // block and the second destructor would free it twice.
+    for 0..add : k {
+        *(arr.ptr +@ (at_ + k)) = *(src.ptr +@ k);
+    }
+    _set_size(arr, sz + add);
+    return sz + add;
+}
+
+// Release capacity beyond the current length. `reserve` and growth only ever
+// grow, so an array that spiked and drained keeps its peak block forever --
+// this is the only way to give it back.
+//
+// Mirrors `_grow_uninit`'s shape exactly, including rebinding `arr.ptr`, since
+// that is the pattern the whole module already relies on for a realloc to be
+// visible to the caller.
+export function<T> shrink_to_fit(Array<T> arr) -> void {
+    size_t sz = len(arr);
+    size_t cap = capacity(arr);
+    if (arr.ptr ==@ null || cap == sz) { return; }
+    if (sz == 0) {
+        // Nothing to keep: give the block back entirely. The slots past the
+        // length are already destroyed and zeroed, so nothing is skipped.
+        _free_storage(arr);
+        return;
+    }
+    arr.ptr =@ T*(realloc(arr.ptr, sz * sizeof<T>()));
+    arr.capacity = sz;
+}
+
+export function<T> concat(const Array<T> a, const Array<T> b) -> Array<T> {
+    size_t len_a = len(a);
+    size_t len_b = len(b);
+    size_t total = len_a + len_b;
+    Array<T> result;
+    size_t min_cap = total;
+    if (min_cap < ARRAY_MIN_CAP) { min_cap = ARRAY_MIN_CAP; }
+    reserve(&result, min_cap);
+    #if (needs_cleanup<T>())
+    // Element-wise assignment, NOT a memcpy of the sources -- the same rule insert_range
+    // states two functions up, and for the same reason: an owning T (a string, a nested
+    // array) must be COPIED, or `result` and the source would both own one heap block and
+    // the second destructor to run would free it twice.
+    //
+    // The relocatability contract this module enforces licenses a memmove that SHIFTS
+    // elements within ONE array, where ownership moves and the element count is preserved.
+    // It does not license DUPLICATING them, which is what a concat does.
+    //
+    // Assigning into the destination slots is safe because reserve's block is zero-filled,
+    // so there is no stale pointer for the assignment to free.
+    for 0..len_a : i { *(result.ptr +@ i) = *(a.ptr +@ i); }
+    for 0..len_b : i { *(result.ptr +@ (len_a + i)) = *(b.ptr +@ i); }
+    #else
+    if (len_a > 0) {
+        memcpy(result.ptr, a.ptr, len_a * sizeof<T>());
+    }
+    if (len_b > 0) {
+        memcpy(result.ptr +@ len_a, b.ptr, len_b * sizeof<T>());
+    }
+    #endif
+    _set_size(result, total);
+    return result;
+}
+
+// =============================================================================

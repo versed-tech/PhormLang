@@ -1,0 +1,189 @@
+// Variants of the umap-in-struct leak repro to triangulate which language
+// feature is missing its destructor in drop elaboration.
+//
+//   PHORM_NO_PRELUDE=1 phorm.exe leak_variants.phorm
+//
+// Each variant runs 1000 iterations and we dump_allocs() between them so
+// the per-variant deltas are visible in one run.
+
+import array;
+import string;
+import umap;
+
+const int N = 1000;
+
+// ---------------------------------------------------------------------------
+// Variant A: bare umap<string,string> local in a loop body, no struct,
+// no function. Tests whether the umap destructor itself fires on backedge.
+// ---------------------------------------------------------------------------
+function variant_a() -> void {
+    int i = 0;
+    while (i < N) {
+        umap<string, string> m;
+        set(m, string("Host"), string("example.com"));
+        set(m, string("Connection"), string("keep-alive"));
+        set(m, string("Content-Length"), string("0"));
+        if (len(m) == 0) { return; }
+        ++i;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variant B: function returns umap directly (no struct wrapper).
+// ---------------------------------------------------------------------------
+function make_map() -> umap<string, string> {
+    umap<string, string> m;
+    set(m, string("Host"), string("example.com"));
+    set(m, string("Connection"), string("keep-alive"));
+    set(m, string("Content-Length"), string("0"));
+    return m;
+}
+
+function variant_b() -> void {
+    int i = 0;
+    while (i < N) {
+        umap<string, string> m = make_map();
+        if (len(m) == 0) { return; }
+        ++i;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variant C: struct with ONLY a string field (no umap) returned from a
+// function. Tests whether plain string-in-struct leaks too.
+// ---------------------------------------------------------------------------
+struct StringBag {
+    string body;
+};
+
+function make_string_bag(int i) -> StringBag {
+    StringBag b;
+    b.body = `body iter {i}`;
+    return b;
+}
+
+function variant_c() -> void {
+    int i = 0;
+    while (i < N) {
+        StringBag b = make_string_bag(i);
+        if (len(b.body) == 0) { return; }
+        ++i;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variant D: struct with umap declared OUTSIDE the loop, replaced inside.
+// Tests whether reassignment-drop fires (vs scope-end drop).
+// ---------------------------------------------------------------------------
+struct Bag {
+    umap<string, string> headers;
+    string body;
+};
+
+function make_bag(int i) -> Bag {
+    Bag b;
+    set(b.headers, string("Host"), string("example.com"));
+    set(b.headers, string("Connection"), string("keep-alive"));
+    set(b.headers, string("Content-Length"), string("0"));
+    b.body = `body for iteration {i}`;
+    return b;
+}
+
+function variant_d() -> void {
+    Bag b;
+    int i = 0;
+    while (i < N) {
+        b = make_bag(i);
+        if (len(b.body) == 0) { return; }
+        ++i;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variant E: original — struct with umap field, declared INSIDE the loop.
+// This is the leaker we already saw; included so the deltas line up
+// against the others.
+// ---------------------------------------------------------------------------
+function variant_e() -> void {
+    int i = 0;
+    while (i < N) {
+        Bag b = make_bag(i);
+        if (len(b.body) == 0) { return; }
+        ++i;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variant F: `struct.field = Type(args...)` — explicit constructor call as
+// rvalue assigned to a field. IRGen's isConstructorCall path (genCall) must
+// emit a STACK_ALLOC marker for the constructed temp's stack slot, or drop
+// elaboration never sees it and every heap resource inside the temp leaks.
+// ---------------------------------------------------------------------------
+struct Req {
+    string method;
+    string url;
+    umap<string, string> headers;
+};
+
+function variant_f() -> void {
+    int i = 0;
+    while (i < N) {
+        Req r;
+        r.method = "POST request method";
+        r.url = "/some/url/longer/than/sso";
+        set(r.headers, string("Host"), string("example.com"));
+        set(r.headers, string("Content-Type"), string("application/json"));
+        if (len(r.url) == 0) { return; }
+        ++i;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variant G: explicit constructor call used directly as a function argument
+// (not assigned to a variable first). Same STACK_ALLOC gap — the constructed
+// temp lives on the caller's stack and must be dropped at scope exit.
+// ---------------------------------------------------------------------------
+function variant_g() -> void {
+    int i = 0;
+    while (i < N) {
+        if (len(string("inline constructed string longer than sso")) == 0) {
+            return;
+        }
+        ++i;
+    }
+}
+
+function main() -> int {
+    print("=== baseline ===");
+    dump_allocs();
+
+    print("=== variant A: bare umap in loop ===");
+    variant_a();
+    dump_allocs();
+
+    print("=== variant B: function returns umap ===");
+    variant_b();
+    dump_allocs();
+
+    print("=== variant C: struct with only string ===");
+    variant_c();
+    dump_allocs();
+
+    print("=== variant D: struct outside loop, reassigned ===");
+    variant_d();
+    dump_allocs();
+
+    print("=== variant E: original — struct with umap inside loop ===");
+    variant_e();
+    dump_allocs();
+
+    print("=== variant F: field assign = explicit constructor call ===");
+    variant_f();
+    dump_allocs();
+
+    print("=== variant G: constructor call as function arg ===");
+    variant_g();
+    dump_allocs();
+
+    return 0;
+}

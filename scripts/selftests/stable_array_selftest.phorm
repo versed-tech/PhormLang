@@ -1,0 +1,167 @@
+// Self-test: stable_array module.
+//
+// The type exists for ONE property, so that is what most of this asserts: a `T*`
+// handed out by `push_empty` stays valid no matter how much is appended
+// afterwards. `Array<T>` fails that by construction (growth reallocs), which is
+// why three of the compiler's own containers are `std::deque`.
+//
+// The interesting boundaries are the inline segment's edge (PREALLOC-1 ->
+// PREALLOC, where storage moves from the container itself to the first heap
+// shelf) and each shelf doubling after it, so the index checks straddle both.
+import stable_array;
+import array;
+import memory;
+import string;
+import testkit;
+
+struct Node {
+    int id;
+    int next;
+};
+
+function main() -> int {
+    int fails = 0;
+
+    // --- empty allocates nothing ---
+    size_t before_empty = alloc_live_count();
+    {
+        stable_array<int, 8> sa;
+        fails += eq_z("a fresh stable_array is empty", len(&sa), 0);
+        fails += ok("and reports empty", empty(&sa));
+        fails += eq_z("inline capacity is the PREALLOC argument", inline_capacity(&sa), 8);
+    }
+    size_t after_empty = alloc_live_count();
+    fails += eq_z("an unused stable_array never allocates", after_empty, before_empty);
+
+    // --- the inline segment really is inline: no allocation until it fills ---
+    // Every alloc_live_count() is captured into its OWN statement before being
+    // compared. Inlining one as an argument counts the assertion's own message
+    // string and reports a spurious delta (measured: "got 4 want 2").
+    {
+        size_t base = alloc_live_count();
+        stable_array<int, 8> sa;
+        for 0..8 : i { int* s = push_empty(&sa); *s = int(i) + 1; }
+        size_t after_inline = alloc_live_count();
+        fails += eq_z("filled the inline segment", len(&sa), 8);
+        fails += eq_z("and still allocated nothing", after_inline, base);
+        int* s9 = push_empty(&sa);
+        *s9 = 9;
+        size_t after_heap = alloc_live_count();
+        fails += ok("the 9th element did allocate", after_heap > after_inline);
+        fails += eq_i("inline element 0", *at(&sa, 0), 1);
+        fails += eq_i("last inline element", *at(&sa, 7), 8);
+        fails += eq_i("first heap element", *at(&sa, 8), 9);
+    }
+
+    // --- indexing across many shelf doublings ---
+    {
+        stable_array<int, 4> sa;
+        for 0..5000 : i { int* s = push_empty(&sa); *s = int(i) * 3; }
+        fails += eq_z("length after 5000 appends", len(&sa), 5000);
+        fails += eq_i("index 0", *at(&sa, 0), 0);
+        fails += eq_i("last inline index", *at(&sa, 3), 9);
+        fails += eq_i("first shelf index", *at(&sa, 4), 12);
+        fails += eq_i("index 1000", *at(&sa, 1000), 3000);
+        fails += eq_i("index 4999", *at(&sa, 4999), 14997);
+        // `sa[i]` yields T, not T*: the subscript path auto-derefs a
+        // pointer-returning operator so indexing reads like built-in indexing.
+        fails += eq_i("operator [] agrees with at", sa[1234], *at(&sa, 1234));
+
+        // Every element readable and correct -- catches an off-by-one in the
+        // shelf/box split, which a few spot checks can miss.
+        int bad = 0;
+        for 0..5000 : i { if (*at(&sa, i) != int(i) * 3) { bad += 1; } }
+        fails += eq_i("every one of 5000 elements reads back correctly", bad, 0);
+    }
+
+    // --- the value-taking push mirrors array's ---
+    {
+        stable_array<int, 2> sa;
+        push(&sa, 10);
+        push(&sa, 20);
+        push(&sa, 30);
+        fails += eq_z("push length", len(&sa), 3);
+        fails += eq_i("push value 0", *at(&sa, 0), 10);
+        fails += eq_i("push value 2 (first heap shelf)", *at(&sa, 2), 30);
+    }
+
+    // --- THE GUARANTEE: held pointers survive growth ---
+    {
+        stable_array<Node, 4> sa;
+        // Hold a pointer to an element in the inline segment AND one on an early
+        // heap shelf, then force many more shelves to be allocated.
+        Node* first = push_empty(&sa);
+        first.id = 111;
+        for 0..20 : i { Node* n = push_empty(&sa); n.id = int(i); }
+        Node* early = at(&sa, 10);
+        early.next = 999;
+
+        for 0..20000 : i { Node* n = push_empty(&sa); n.id = int(i); }
+
+        fails += eq_i("a pointer into the inline segment survives 20k appends", first.id, 111);
+        fails += eq_i("a pointer into an early shelf survives too", early.next, 999);
+        fails += ok("and they still alias the container's own storage",
+                    at(&sa, 0) ==@ first && at(&sa, 10) ==@ early);
+    }
+
+    // --- the PREALLOC boundaries: 0 and 1 ---
+    // 0 means no inline segment at all, so everything starts on the heap. A
+    // zero-length buffer field read as an INCOMPLETE type would defer its
+    // enclosing struct forever and leave it reporting sizeof 0.
+    {
+        stable_array<int, 0> sa;
+        fails += eq_z("PREALLOC 0 has no inline capacity", inline_capacity(&sa), 0);
+        for 0..100 : i { int* s = push_empty(&sa); *s = int(i); }
+        fails += eq_z("PREALLOC 0 length", len(&sa), 100);
+        fails += eq_i("PREALLOC 0 index 0", *at(&sa, 0), 0);
+        fails += eq_i("PREALLOC 0 index 99", *at(&sa, 99), 99);
+    }
+    {
+        stable_array<int, 1> sa;
+        fails += eq_z("PREALLOC 1 inline capacity", inline_capacity(&sa), 1);
+        for 0..100 : i { int* s = push_empty(&sa); *s = int(i); }
+        fails += eq_z("PREALLOC 1 length", len(&sa), 100);
+        fails += eq_i("PREALLOC 1 the single inline element", *at(&sa, 0), 0);
+        fails += eq_i("PREALLOC 1 first heap element", *at(&sa, 1), 1);
+        fails += eq_i("PREALLOC 1 index 99", *at(&sa, 99), 99);
+    }
+
+    // --- distinct PREALLOC values are distinct TYPES ---
+    // Not a formality: it is what proves the value reached type identity rather
+    // than being erased. Two of these must not share a layout.
+    fails += ok("stable_array<int,4> and <int,64> have different sizes",
+                sizeof<stable_array<int, 4>>() != sizeof<stable_array<int, 64>>());
+
+    // --- clear() resets but keeps the storage ---
+    {
+        stable_array<int, 4> sa;
+        for 0..200 : i { int* s = push_empty(&sa); *s = int(i); }
+        clear(&sa);
+        fails += eq_z("clear empties it", len(&sa), 0);
+        fails += ok("and it reports empty", empty(&sa));
+        int* s = push_empty(&sa);
+        *s = 42;
+        fails += eq_i("refilling after clear works", *at(&sa, 0), 42);
+    }
+
+    // --- managed elements are destroyed exactly once ---
+    // `string` owns a heap buffer, so a missed destroy leaks and a double
+    // destroy is a double free. The live count returning to baseline is the
+    // assertion; drop elaboration runs the destructor at scope exit.
+    {
+        size_t base = alloc_live_count();
+        {
+            stable_array<string, 4> sa;
+            for 0..50 : i {
+                string* s = push_empty(&sa);
+                *s = "a moderately long string that will not fit in SSO storage";
+            }
+            fails += eq_z("stable_array of strings length", len(&sa), 50);
+        }
+        size_t after_strings = alloc_live_count();
+        fails += eq_z("a stable_array of managed elements frees everything it owned",
+                      after_strings, base);
+    }
+
+    return fails;
+}

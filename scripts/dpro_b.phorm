@@ -1,0 +1,8 @@
+// Minimal reproduction module B — wraps g_fill (which uses callee-saved
+// registers due to many live values across calls).
+
+import dpro_a;
+
+export function b_run(Box<int>* b, int base) -> void {
+    g_fill(b, base);
+}

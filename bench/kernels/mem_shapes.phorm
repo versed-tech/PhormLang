@@ -1,0 +1,101 @@
+// Memory-shape kernels -- bench tool input (pure module, no imports).
+//
+// The rest of the corpus addresses memory two ways: matmul/nested walk with a
+// stride the compiler knows, and hmap/indirect_mem address through a loaded
+// value. These four are about the SHAPE of the access rather than its
+// predictability.
+//
+//   list_sum    p = p.next          -- a serial DEPENDENCE chain. The next
+//               address is not known until the current load retires, so no
+//               amount of unrolling or reordering buys anything; this is the
+//               negative control for every addressing optimisation in the
+//               corpus.
+//   stencil_1d  a[i-1]+a[i]+a[i+1]  -- an overlapping WINDOW. Consecutive
+//               iterations read two of the same three elements, so the whole
+//               kernel is a question about load-CSE across an iteration.
+//   aos_dot     p[i].x*q[i].x + ..  -- interleaved fields, one stride of 12.
+//   soa_dot     px[i]*qx[i] + ..    -- three arrays, three strides of 4.
+//
+// aos_dot AND soa_dot COMPUTE EXACTLY THE SAME NUMBER, and that is the point:
+// same arithmetic, same trip count, same checksum, differing only in how the
+// six operands are addressed. Either row alone says little; the DIFFERENCE
+// between them is the measurement. Keep them in step if you resize either.
+//
+// The list is linked in a scrambled order so it is a real chase rather than a
+// sequential walk a prefetcher would hide, but sized to stay in L1 -- this is a
+// codegen bench, not a cache-miss bench, and a chase over a working set larger
+// than L2 measures the memory system instead of the dependence.
+
+export struct Node { Node* next; int val; int pad; }
+export struct Vec3 { int x; int y; int z; }
+
+// Serial dependence chain: the next address comes out of the current load.
+export function list_sum(Node* head, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        Node* p = head;
+        // `=@` REBINDS the cursor; a plain `=` would write THROUGH it and copy
+        // a whole Node over the current one. The C++ twin's `p = p->next` is a
+        // rebind, so this is what keeps the two the same kernel.
+        while (p !=@ null) {
+            s += p.val;
+            p =@ p.next;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+// Overlapping window: iteration i and i+1 share two of three loads.
+export function stencil_1d(int* dst, int* src, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int i = 1;
+        while (i < n - 1) {
+            dst[i] = src[i - 1] + src[i] + src[i + 1];
+            ++i;
+        }
+        acc += dst[n - 2];
+        ++t;
+    }
+    return acc;
+}
+
+// Interleaved fields: one base, stride 12, three offsets.
+export function aos_dot(Vec3* p, Vec3* q, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int i = 0;
+        while (i < n) {
+            s += p[i].x * q[i].x + p[i].y * q[i].y + p[i].z * q[i].z;
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+// The same sum from six separate arrays: three strides of 4, six bases.
+export function soa_dot(int* px, int* py, int* pz,
+                        int* qx, int* qy, int* qz, int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int i = 0;
+        while (i < n) {
+            s += px[i] * qx[i] + py[i] * qy[i] + pz[i] * qz[i];
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}

@@ -1,0 +1,297 @@
+// =============================================================================
+// pmd.phorm — permessage-deflate codec for WebSocket (RFC 7692)
+//
+// Per-message zlib-style deflate compression for WebSocket frames. The
+// payload bytes of a compressed message are raw deflate (RFC 1951) —
+// NO zlib wrapper, NO checksum. Per RFC 7692 §7.2.2 the receiver must
+// append the empty non-compressed block trailer 0x00 0x00 0xFF 0xFF to
+// the compressed data before inflating, restoring the trailer that the
+// sender stripped.
+//
+// Each message is inflated as a one-shot, with no per-connection state. That
+// is correct because both ends negotiate `client_no_context_takeover` and
+// `server_no_context_takeover` (ws_server, ws_client), so every message is
+// self-contained.
+//
+// windowBits = -15 selects raw deflate (zlib's "negative wbits" mode).
+// Distinct from gzip.phorm (windowBits = 31) so the two modules can
+// coexist without their inflater state interfering.
+// =============================================================================
+
+import result;
+import string;
+import array;
+
+#from #if (PLATFORM == "Windows") "zlib1" #else "libz.so.1" #endif {
+    extern function deflateInit2_(u8* strm, int level, int method, int windowBits,
+                                  int memLevel, int strategy, char* version, int stream_size) -> int;
+    extern function deflate(u8* strm, int flush) -> int;
+    extern function deflateEnd(u8* strm) -> int;
+    extern function inflateInit2_(u8* strm, int windowBits, char* version, int stream_size) -> int;
+    extern function inflate(u8* strm, int flush) -> int;
+    extern function inflateEnd(u8* strm) -> int;
+}
+
+const int Z_OK = 0;
+const int Z_STREAM_END = 1;
+const int Z_BUF_ERROR = -5;
+const int Z_NO_FLUSH = 0;
+const int Z_SYNC_FLUSH = 2;
+const int Z_FINISH = 4;
+const int Z_DEFLATED = 8;
+const int Z_DEFAULT_COMPRESSION = -1;
+const int Z_DEFAULT_STRATEGY = 0;
+const int DEF_MEM_LEVEL = 8;
+const int PMD_WBITS = -15;  // raw deflate (no zlib header / checksum)
+
+// Mirror of zlib's z_stream — same layout as gzip.phorm's ZStream.
+// Kept private to this module so callers don't reach into FFI state.
+struct PmdStream {
+    u8* next_in;
+    int avail_in;
+    ulong total_in;
+    u8* next_out;
+    int avail_out;
+    ulong total_out;
+    u8* msg;
+    u8* state;
+    u8* zalloc;
+    u8* zfree;
+    u8* opaque;
+    int data_type;
+    ulong adler;
+    ulong reserved;
+};
+
+const char* ZLIB_VERSION = "1.2.13";
+
+// Result over byte buffers — `ok` is the (de)compressed bytes, `error`
+// is a human-readable failure string for the 1007-close path.
+using<T> PmdResult = Result<string, T>;
+
+// =============================================================================
+// pmd_inflate — RFC 7692 §7.2.2 receive path
+// =============================================================================
+//
+// Takes the un-masked, fully-reassembled compressed payload of a single
+// WebSocket message (after fragmentation reassembly). Appends the
+// 0x00 0x00 0xFF 0xFF trailer the sender stripped, runs raw inflate to
+// completion, and returns the decompressed bytes.
+//
+// Returns error("...") on any zlib failure — the caller is expected to
+// translate that into a 1007 protocol-error close.
+export function pmd_inflate(u8[] compressed) -> PmdResult<u8[]> {
+    size_t in_len = len(compressed);
+
+    // Build the inflate input: original payload + 4-byte BFINAL=0,BTYPE=0
+    // empty-block trailer. RFC 7692 §7.2.2: "Append 4 octets of 0x00
+    // 0x00 0xff 0xff to the tail end of the payload of the message."
+    size_t framed_len = in_len + 4;
+    u8* framed = alloc(framed_len);
+    if (in_len > 0) {
+        memcpy(framed, begin(compressed), in_len);
+    }
+    u8* trailer = framed +@ in_len;
+    trailer[0] = 0x00;
+    trailer[1] = 0x00;
+    trailer[2] = 0xff;
+    trailer[3] = 0xff;
+
+    // Output buffer: start at 4× input, grow as needed. Compressed
+    // ratios up to ~1000× are possible for highly-redundant payloads;
+    // the realloc-on-Z_BUF_ERROR loop handles whatever the actual
+    // ratio turns out to be.
+    size_t out_cap = framed_len * 4;
+    if (out_cap < 256) { out_cap = 256; }
+    u8* out = alloc(out_cap);
+
+    PmdStream strm;
+    memset(&strm, u8(0), sizeof<PmdStream>());
+
+    int ret = inflateInit2_(&strm, PMD_WBITS, ZLIB_VERSION, int(sizeof<PmdStream>()));
+    if (ret != Z_OK) {
+        free(framed);
+        free(out);
+        return PmdResult<u8[]>::error("inflateInit2 failed");
+    }
+
+    strm.next_in =@ framed;
+    strm.avail_in = int(framed_len);
+    strm.next_out =@ out;
+    strm.avail_out = int(out_cap);
+
+    // Drive inflate to Z_STREAM_END (or Z_OK with input exhausted).
+    // PMD inflate is one-shot per message: a successful run consumes
+    // all input bytes and produces the message exactly once.
+    //
+    // zlib under Z_SYNC_FLUSH can legitimately return Z_OK (or
+    // Z_BUF_ERROR) with both avail_in > 0 AND avail_out > 0 mid-block —
+    // e.g. it just finished a literal block and is ready to consume
+    // more on the next call. The only true stall is "no input was
+    // consumed AND no output was produced this iteration"; anything
+    // else means call inflate again.
+    size_t produced = 0;
+    while (true) {
+        int prev_avail_in  = strm.avail_in;
+        int prev_avail_out = strm.avail_out;
+        ret = inflate(&strm, Z_SYNC_FLUSH);
+        produced = out_cap - strm.avail_out;
+
+        if (ret == Z_STREAM_END) { break; }
+        if (ret != Z_OK && ret != Z_BUF_ERROR) {
+            inflateEnd(&strm);
+            free(framed);
+            free(out);
+            return PmdResult<u8[]>::error("inflate failed");
+        }
+        // All input consumed and zlib's happy → message decoded.
+        if (strm.avail_in == 0 && ret == Z_OK) { break; }
+        // Output buffer full — grow and continue.
+        if (strm.avail_out == 0) {
+            size_t new_cap = out_cap * 2;
+            out =@ realloc(out, new_cap);
+            strm.next_out =@ out +@ produced;
+            strm.avail_out = int(new_cap - produced);
+            out_cap = new_cap;
+            continue;
+        }
+        // Both buffers had room and zlib still has work (mid-block).
+        // Real stall iff neither counter moved this iteration.
+        if (strm.avail_in == prev_avail_in && strm.avail_out == prev_avail_out) {
+            inflateEnd(&strm);
+            free(framed);
+            free(out);
+            return PmdResult<u8[]>::error("inflate stalled");
+        }
+    }
+
+    inflateEnd(&strm);
+    free(framed);
+
+    u8[] result = Array<u8>(out, produced);
+    free(out);
+    return PmdResult<u8[]>::ok(result);
+}
+
+// =============================================================================
+// pmd_deflate — RFC 7692 §7.2.1 send path
+// =============================================================================
+//
+// Compress one whole WebSocket message into a permessage-deflate
+// payload. The bytes returned go directly into a Text/Binary frame
+// with RSV1=1; framing/masking is the caller's responsibility.
+//
+// Per RFC 7692 §7.2.1: deflate the message with Z_SYNC_FLUSH, then
+// strip the trailing 4 octets `0x00 0x00 0xff 0xff` (the empty
+// non-compressed-block trailer that sync-flush emits — pmd_inflate
+// puts it back at the receiver side).
+//
+// One-shot per message: the deflater is initialized, used, and ended
+// inside this call. That matches the `server_no_context_takeover`
+// parameter we propose in negotiation; no per-connection deflater
+// state survives across calls.
+// Default-window wrapper: deflate with the maximum 15-bit (32 KiB)
+// LZ77 window. Used by the server send path, which never negotiates a
+// smaller client window — RFC 7692 lets a peer that didn't accept a
+// `*_max_window_bits` parameter use any window it likes.
+export function pmd_deflate(u8[] input) -> PmdResult<u8[]> {
+    return pmd_deflate_w(input, 15);
+}
+
+// Window-parameterized deflate. `window_bits` is 8..15 (zlib treats 8
+// as 9 internally for raw deflate); raw mode is selected by passing the
+// negative value to deflateInit2_. The WS client uses this when the
+// server negotiated `client_max_window_bits=N` (RFC 7692 §7.1.2.2) —
+// the client MUST then deflate with a window of at most 2^N bytes, or
+// the server's inflate (configured for an N-bit window) can't decode.
+export function pmd_deflate_w(u8[] input, int window_bits) -> PmdResult<u8[]> {
+    size_t in_len = len(input);
+    // Clamp to the valid raw-deflate window range; zlib rejects
+    // anything outside 8..15 (and silently bumps 8→9).
+    if (window_bits < 8)  { window_bits = 8; }
+    if (window_bits > 15) { window_bits = 15; }
+    int wbits = -window_bits;
+
+    // Empty payload: per RFC 7692 §7.2.3.6, an empty message compresses
+    // to a single 0x00 byte (one empty non-compressed block, BFINAL=0).
+    // Skip the deflater for this corner case — zlib's sync-flush of an
+    // empty stream emits the 4-byte sync trailer and our strip would
+    // leave nothing, but the receiver still needs ≥1 byte of payload to
+    // run inflate on. The 0x00 byte is what every compliant peer emits
+    // for an empty PMD message.
+    if (in_len == 0) {
+        u8 zero = 0;
+        return PmdResult<u8[]>::ok(Array<u8>(&zero, 1));
+    }
+
+    // Output cap: deflateBound-style — input + ~0.1% + 64 bytes covers
+    // worst-case incompressible input plus per-block overhead. Doubling
+    // grow loop handles anything beyond.
+    size_t out_cap = in_len + in_len / 1000 + 64;
+    if (out_cap < 128) { out_cap = 128; }
+    u8* out = alloc(out_cap);
+
+    PmdStream strm;
+    memset(&strm, u8(0), sizeof<PmdStream>());
+
+    int ret = deflateInit2_(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                            wbits, DEF_MEM_LEVEL, Z_DEFAULT_STRATEGY,
+                            ZLIB_VERSION, int(sizeof<PmdStream>()));
+    if (ret != Z_OK) {
+        free(out);
+        return PmdResult<u8[]>::error("deflateInit2 failed");
+    }
+
+    strm.next_in =@ begin(input);
+    strm.avail_in = int(in_len);
+    strm.next_out =@ out;
+    strm.avail_out = int(out_cap);
+
+    size_t produced = 0;
+    while (true) {
+        ret = deflate(&strm, Z_SYNC_FLUSH);
+        produced = out_cap - strm.avail_out;
+
+        if (ret != Z_OK && ret != Z_BUF_ERROR) {
+            deflateEnd(&strm);
+            free(out);
+            return PmdResult<u8[]>::error("deflate failed");
+        }
+        // Z_SYNC_FLUSH consumes all input and writes a flush marker;
+        // we're done when avail_in is 0 AND we have output room left
+        // (zlib guarantees the sync marker fits when avail_out >= 6).
+        if (strm.avail_in == 0 && strm.avail_out > 0) { break; }
+
+        // Need more output room — grow and continue.
+        size_t new_cap = out_cap * 2;
+        u8* new_out = alloc(new_cap);
+        memcpy(new_out, out, produced);
+        free(out);
+        out =@ new_out;
+        strm.next_out =@ out +@ produced;
+        strm.avail_out = int(new_cap - produced);
+        out_cap = new_cap;
+    }
+
+    deflateEnd(&strm);
+
+    // Strip trailing 0x00 0x00 0xff 0xff that Z_SYNC_FLUSH appended;
+    // RFC 7692 §7.2.1 puts the sender on the hook to remove it. If for
+    // any reason the trailer isn't there (malformed zlib output), keep
+    // the bytes as-is — better to send slightly oversized data than to
+    // truncate real payload.
+    size_t out_len = produced;
+    if (out_len >= 4) {
+        u8* tail = out +@ (out_len - 4);
+        if (tail[0] == u8(0x00) &&
+            tail[1] == u8(0x00) &&
+            tail[2] == u8(0xff) &&
+            tail[3] == u8(0xff)) {
+            out_len -= 4;
+        }
+    }
+
+    u8[] result = Array<u8>(out, out_len);
+    free(out);
+    return PmdResult<u8[]>::ok(result);
+}

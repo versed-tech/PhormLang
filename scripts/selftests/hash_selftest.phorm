@@ -1,0 +1,155 @@
+// Self-test: the `hash` module, and the two properties the open-addressing
+// containers depend on.
+//
+// This is a DISTRIBUTION test, not a timing test: a timing assertion would be
+// flaky and would not say what broke. Counting distinct home buckets says it
+// exactly, and fails the same way on every machine.
+import hash;
+import string;
+import umap;
+import uset;
+import testkit;
+
+const size_t CAP = 1024;
+const u64 STRIDE = 1048576;   // 2^20, far above the 10-bit mask
+
+// The home bucket exactly as umap and uset compute it.
+function home(u64 key) -> size_t {
+    return hash_nonzero(hash(key)) & (CAP - 1);
+}
+
+function distinct_homes(u64 stride) -> size_t {
+    uset<size_t> seen;
+    for 0..CAP : i { add(seen, home(i * stride)); }
+    return len(seen);
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // The mix must avalanche, so the low bits a mask reads are usable. For 1024
+    // keys in 1024 bins a good hash yields ~647 distinct (n*(1-1/e)); anything
+    // far below that means the input is not reaching the low bits.
+    //
+    // Both bounds matter. The floor catches a mix that does not reach the low
+    // bits (strided keys in ONE bucket) or forces every home bucket odd (dense
+    // keys in 512). The ceiling catches a "hash" that is secretly a permutation:
+    // a bare Fibonacci multiply scores a perfect 1024 on dense keys because it
+    // is bijective on the low bits and therefore not mixing at all.
+    size_t dense = distinct_homes(1);
+    fails += ok("dense keys spread (>= 550)", dense >= 550);
+    fails += ok("dense keys are not a permutation (<= 800)", dense <= 800);
+
+    // The regression that motivated all of this: keys differing only ABOVE the
+    // mask. A multiply-only hash scores 1 here, because the low bits of a
+    // product never depend on the high bits of the inputs.
+    size_t strided = distinct_homes(STRIDE);
+    fails += ok("keys i*2^20 spread (>= 550)", strided >= 550);
+
+    // A second stride, in case 2^20 ever lands on a lucky constant.
+    size_t strided32 = distinct_homes(4294967296);
+    fails += ok("keys i*2^32 spread (>= 550)", strided32 >= 550);
+
+    // hash_nonzero reserves 0 for the empty-bucket marker, and must be the
+    // identity everywhere else -- a `| 1` would cost a whole bit of the bucket
+    // index.
+    fails += eq_z("hash_nonzero(0) nudged", hash_nonzero(0), 1);
+    fails += eq_z("hash_nonzero(1) identity", hash_nonzero(1), 1);
+    fails += eq_z("hash_nonzero(2) identity", hash_nonzero(2), 2);
+    fails += eq_z("hash_nonzero(1<<40) identity", hash_nonzero(1099511627776), 1099511627776);
+
+    // Determinism, and that distinct inputs do not trivially collide.
+    fails += eq_u64("hash is deterministic", hash(12345), hash(12345));
+    fails += ok("hash(1) != hash(2)", hash(1) != hash(2));
+    fails += ok("bool overload distinguishes", hash(true) != hash(false));
+
+    // Every integer key type resolves -- a compile-time check as much as a
+    // runtime one.
+    u8 a = 3; u16 b = 3; u32 c = 3; u64 d = 3;
+    i8 e = 3; i16 f = 3; i32 g = 3; i64 h = 3;
+    int i_ = 3; size_t j = 3; char k = 'x';
+    fails += ok("u8 key",  hash(a) != 0);
+    fails += ok("u16 key", hash(b) != 0);
+    fails += ok("u32 key", hash(c) != 0);
+    fails += ok("u64 key", hash(d) != 0);
+    fails += ok("i8 key",  hash(e) != 0);
+    fails += ok("i16 key", hash(f) != 0);
+    fails += ok("i32 key", hash(g) != 0);
+    fails += ok("i64 key", hash(h) != 0);
+    fails += ok("int key", hash(i_) != 0);
+    fails += ok("size_t key", hash(j) != 0);
+    fails += ok("char key", hash(k) != 0);
+
+    // And that they actually work as umap keys END TO END -- every one of them.
+    // A key type whose hash has no native address is a compile error under the
+    // JIT only ("lower_call_direct : target is interpreter-only intrinsic"), and
+    // only the map instantiation reaches it, not a hash-only assertion.
+    umap<u8, int> m8;    set(m8, a, 1);   fails += eq_i("umap<u8,int>", get(m8, a), 1);
+    umap<u16, int> m16;  set(m16, b, 2);  fails += eq_i("umap<u16,int>", get(m16, b), 2);
+    umap<u32, int> m32;  set(m32, c, 3);  fails += eq_i("umap<u32,int>", get(m32, c), 3);
+    umap<u64, int> mu;   set(mu, d, 7);   fails += eq_i("umap<u64,int>", get(mu, d), 7);
+    umap<i8, int> mi8;   set(mi8, e, 4);  fails += eq_i("umap<i8,int>", get(mi8, e), 4);
+    umap<i16, int> mi16; set(mi16, f, 5); fails += eq_i("umap<i16,int>", get(mi16, f), 5);
+    umap<i32, int> mi;   set(mi, g, 9);   fails += eq_i("umap<i32,int>", get(mi, g), 9);
+    umap<i64, int> mi64; set(mi64, h, 6); fails += eq_i("umap<i64,int>", get(mi64, h), 6);
+    umap<int, int> mint; set(mint, i_, 8); fails += eq_i("umap<int,int>", get(mint, i_), 8);
+    umap<size_t, int> mz; set(mz, j, 10); fails += eq_i("umap<size_t,int>", get(mz, j), 10);
+    umap<char, int> mc;  set(mc, k, 11);  fails += eq_i("umap<char,int>", get(mc, k), 11);
+    umap<bool, int> mb;  set(mb, true, 12); fails += eq_i("umap<bool,int>", get(mb, true), 12);
+
+    // --- HASHABLE is DERIVED, not asserted ---
+    //
+    // The trait comes from the registration of a hash(T), so a type is hashable
+    // exactly when something implements it. float and double must NOT be:
+    // nothing settles what -0.0 and NaN mean, and claiming the trait anyway lets
+    // `umap<double,V>` pass umap's own #assert and then fail INSIDE umap with
+    // "Undefined variable 'h'". If a float hash is ever added, these two flip,
+    // and that is correct.
+    fails += ok("double is not hashable", !hasTrait<double>("HASHABLE"));
+    fails += ok("float is not hashable", !hasTrait<float>("HASHABLE"));
+    fails += ok("int is hashable", hasTrait<int>("HASHABLE"));
+    fails += ok("u64 is hashable", hasTrait<u64>("HASHABLE"));
+    fails += ok("bool is hashable", hasTrait<bool>("HASHABLE"));
+    fails += ok("string is hashable", hasTrait<string>("HASHABLE"));
+
+    // --- String hashing (the wyhash port) ---
+
+    // Same distribution bound as the integer case. Raw DJB2 scored 420 here,
+    // below the ~647 a good hash gives, which is what motivated the port.
+    uset<size_t> shomes;
+    for 0..CAP : i {
+        string k = `k{i}`;
+        add(shomes, hash_nonzero(hash(k)) & (CAP - 1));
+    }
+    fails += ok("string keys spread (>= 550)", len(shomes) >= 550);
+
+    // string_view must hash identically to the string it views, or it cannot be
+    // used as a key for the same map.
+    string hello = "hello world, long enough to take the >16 path";
+    string_view hv = hello;
+    fails += eq_u64("string_view hashes as its string", hash(hv), hash(hello));
+
+    string tiny = "ab";
+    string_view tv = tiny;
+    fails += eq_u64("string_view parity, short key", hash(tv), hash(tiny));
+
+    // Length is folded into the mix, and each length branch must be reachable
+    // and distinct: 1-3, 4-8, 9-16, >16.
+    fails += eq_z("empty string hashes to 0", hash(string("")), 0);
+    fails += ok("len 3 vs 4 differ", hash(string("abc")) != hash(string("abcd")));
+    fails += ok("len 8 vs 9 differ", hash(string("abcdefgh")) != hash(string("abcdefghi")));
+    fails += ok("len 16 vs 17 differ",
+                hash(string("0123456789abcdef")) != hash(string("0123456789abcdefg")));
+    fails += ok("long keys differ in the middle block",
+                hash(string("0123456789abcdefghijklmnopqrstuvwxyz")) !=
+                hash(string("0123456789abcdefgHijklmnopqrstuvwxyz")));
+
+    umap<string, int> ms;
+    set(ms, string("key"), 11);
+    set(ms, string("a much longer key that exercises the block loop"), 12);
+    fails += eq_i("umap<string,int> short", get(ms, string("key")), 11);
+    fails += eq_i("umap<string,int> long",
+                  get(ms, string("a much longer key that exercises the block loop")), 12);
+
+    return fails;
+}

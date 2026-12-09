@@ -1,0 +1,136 @@
+// program_determinism_selftest.phorm -- the code a program compiles to does not depend on how
+// its modules were compiled: fresh or loaded from their images, nor (for its dispatch ids) on
+// how many threads compiled them cold. Each input is compiled in a child phorm with --flag
+// dump-code=asm, not run (determinism_kit). The thread and layout checks are
+// program_determinism_threads_selftest, the AOT image ones program_determinism_image_selftest:
+// apart, the runner runs the three at once.
+//
+// CACHE STATE (sqlite_selftest, imported functions included). A module compiled in the same
+// process as a dependency must see the same backend facts (purity, termination) as one
+// compiled over the dependency's image, or a cold build and a warm one differ.
+// force-recompile makes the first compile cold.
+//
+// ONE CONFIG: every check compares the output of child compiles, so this program's own
+// engine and opt level change nothing it checks (tools/run_selftests.phorm,
+// declared_cfg_mask).
+// selftest-configs: jit-O2
+import string;
+import array;
+import umap;
+import fs;
+import os;
+import testkit;
+import test_env;
+import determinism_kit;
+
+// How many modules a compile loaded from their images, from dump-dag's `walked the DAG: N reused,
+// M fresh-loaded` line on stderr; -1 when the line is missing.
+function fresh_loaded(PhormRun* r) -> int {
+    size_t at = find(r.err, string("walked the DAG: "), size_t(0));
+    if (at == NPOS) { return -1; }
+    size_t comma = find(r.err, string(", "), at);
+    size_t num = comma + size_t(2);
+    size_t sp = find(r.err, string(" "), num);
+    if (comma == NPOS || sp == NPOS) { return -1; }
+    int n = 0;
+    if (!parse_int(substr(r.err, num, sp - num), &n)) { return -1; }
+    return n;
+}
+
+// Each function's call annotations, ids kept: `funcId=N ...` to the end of the line, in order.
+function ids_of(string dump) -> umap<string, string> {
+    umap<string, string> ids;
+    string name;
+    string body;
+    size_t start = 0;
+    while (start < len(dump)) {
+        string line = next_line(dump, &start);
+        string opened = banner_name(line);
+        if (len(opened) > size_t(0)) {
+            if (len(name) > size_t(0)) { set(ids, name, body); }
+            name = opened;
+            body = "";
+            continue;
+        }
+        size_t at = find(line, string("funcId="), size_t(0));
+        if (len(name) > size_t(0) && at != NPOS) { body += substr(line, at, len(line) - at); body += "\n"; }
+    }
+    if (len(name) > size_t(0)) { set(ids, name, body); }
+    return ids;
+}
+
+// IDS. The parallel compile registers a cross-module specialization when a thread first
+// reaches it, so registration order follows thread timing; the link barrier renumbers dispatch
+// ids -- the value of a function_ptr, an indirect call's table slot -- by (module, mangled
+// name).
+function same_ids(string what, PhormRun one, PhormRun two) -> int {
+    int fails = 0;
+    fails += ok(`{what}: both compiles ran`, one.ran && two.ran && one.exitCode == 0 && two.exitCode == 0);
+    if (!one.ran || !two.ran) { return fails; }
+    umap<string, string> a = ids_of(one.out);
+    umap<string, string> b = ids_of(two.out);
+    fails += ok(`{what}: the dump has functions`, len(a) > size_t(0));
+    int differ = 0;
+    for a: name, body {
+        if (!contains(b, name)) { continue; }
+        if (*get(b, name) != *body) {
+            if (differ < 5) { print(`  {what}: ids differ: {name}`); }
+            ++differ;
+        }
+    }
+    fails += eq_i(`{what}: functions whose call ids differ`, differ, 0);
+    return fails;
+}
+
+function main() -> int {
+    expect_checks(9);
+    int fails = 0;
+
+    // ONE ALL-COLD COMPILE serves two checks: the ids check's four-thread leg, and the cache
+    // check's all-cold side. NO STAMP, over the one the runner gives every child
+    // (PHORM_RECOMPILE_SINCE, its sweep's epoch): with it a compile loads every image written
+    // since the sweep began -- this test's own std rebuild included -- and is not cold.
+    string input = "sqlite_selftest.phorm";
+    PhormRun i1 = dump_of(input, [string("--flag"), string("parallel-threads=1"),
+                                  string("--flag"), string("force-recompile=1"),
+                                  string("--flag"), string("recompile-since="),
+                                  string("--flag"), string("dump-code-imports=1")]);
+    PhormRun cold = dump_of(input, [string("--flag"), string("parallel-threads=4"),
+                                    string("--flag"), string("force-recompile=1"),
+                                    string("--flag"), string("recompile-since="),
+                                    string("--flag"), string("dump-code-imports=1"),
+                                    string("--flag"), string("dump-dag=1")]);
+    fails += same_ids("ids, cold, 1 vs 4 compile threads", i1, cold);
+    fails += eq_i(`the all-cold compile loaded no module image`, fresh_loaded(&cold), 0);
+
+    // sqlite compiled cold with std cold, against sqlite compiled cold over WARM std images. A
+    // cold compile followed by a warm one would only replay the images the first wrote. The
+    // stamp is the recompile epoch: std is rebuilt after it (so its images are newer and reused),
+    // and sqlite, whose image predates it, is recompiled over them.
+    //
+    // The rebuild imports `process` too (test_env's, so sqlite's), whose image then holds types a
+    // program that is not sqlite brought in. Loading it registers umap<string, string>, and the
+    // program must not build that type's glue when nothing calls it -- neither directly nor
+    // through the type checker's pre-eval drain when a comptime eval (a backtick literal,
+    // sqlp[...]) runs in the program.
+    string dir = scratch_dir("program_determinism");
+    string stamp = join(dir, "epoch");
+    string stdOnly = join(dir, "std_only.phorm");
+    must(write_text(stamp, "epoch"));
+    must(write_text(stdOnly, "import std;\nimport process;\nimport sqlite;\nfunction main() -> int { return 0; }\n"));
+    string since = string("recompile-since=") + stamp;
+    // Four threads: the runner gives each test one (PHORM_PARALLEL_THREADS), and its children
+    // inherit it -- 10.9 s for this cold rebuild of std against 2.5 s.
+    PhormRun s = run_phorm([string("-O2"), string("--flag"), string("parallel-threads=4"),
+                            string("--flag"), string("force-recompile=1"),
+                            string("--flag"), since, stdOnly]);
+    fails += ok(`std rebuilt after the stamp`, s.ran && s.exitCode == 0);
+    // Four threads, as the cold side: the two differ in cache state alone.
+    PhormRun mixed = dump_of(input, [string("--flag"), string("parallel-threads=4"),
+                                     string("--flag"), string("force-recompile=1"),
+                                     string("--flag"), since,
+                                     string("--flag"), string("dump-code-imports=1")]);
+    fails += same_code("all cold vs sqlite cold over warm std", input, cold, mixed, true);
+    must(remove_all(dir));
+    return fails;
+}

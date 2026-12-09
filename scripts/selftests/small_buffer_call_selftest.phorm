@@ -1,0 +1,49 @@
+// Regression: a buffer of <= 8 bytes crossing a call. A buffer is carried by address at
+// every size, so the call boundary must not decide by `size <= 8`:
+//  - returning one must not hand back the address of the callee's own (dead) frame;
+//  - a temporary passed as a by-value parameter must arrive as an address, and the
+//    statement-temporary cleanup must not drop it as a value;
+//  - an inlined callee must not bind its buffer parameter as a value.
+// Checked with plain `int<2>` and with the owning `int[]<1>` (8 bytes, needs cleanup).
+import array;
+import testkit;
+
+function pair(int a, int b) -> int<2> {
+    int<2> r;
+    r[0] = a;
+    r[1] = b;
+    return r;
+}
+
+function sum2(int<2> v) -> int { return v[0] + v[1]; }
+
+function mk(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+
+function main() -> int {
+    expect_checks(5);
+    int fails = 0;
+
+    int<2> p = pair(20, 22);
+    fails += eq_i("int<2> returned by value", sum2(p), 42);
+    fails += eq_i("int<2> temporary as a parameter", sum2(pair(1, 2)), 3);
+
+    int[]<1> a = mk(1, 2);
+    fails += eq_i("int[]<1> returned by value", total(a), 3);
+    fails += eq_i("int[]<1> temporary as a parameter", total(mk(5, 6)), 11);
+
+    bool c = total(a) > 0;
+    int[]<1> t = c ? mk(7, 8) : mk(9, 10);
+    fails += eq_i("int[]<1> ternary of calls", total(t), 15);
+    return fails;
+}

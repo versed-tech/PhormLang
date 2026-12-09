@@ -1,0 +1,43 @@
+// Module half of generic_default_ctor_selftest: one generic struct with no declared
+// constructor and two specializations, each default-constructed with `T()` in this module's
+// own bodies -- one of them as an extern's argument, the shape gl_kit's `Hwnd()` takes.
+
+export struct<K> Handle { u64 v; };
+export struct TagA {};
+export struct TagB {};
+export using HA = Handle<TagA>;
+export using HB = Handle<TagB>;
+
+export function<K> is_null(Handle<K> h) -> bool { return h.v == 0; }
+
+// Any extern taking the handle in one 64-bit register, which answers 0 for a null one; its
+// answer is not the point. Windows: a window-taking call, the shape gl_kit's is. Elsewhere libc's
+// labs, the same register.
+#if (PLATFORM == "Windows")
+#from "user32" {
+    extern function IsWindow(HA h) -> int as probe_handle;
+}
+#else
+#from "libc.so.6" {
+    extern function labs(HA h) -> int as probe_handle;
+}
+#endif
+
+export struct Holder { HA a; HB b; };
+
+// A GLOBAL WHOSE TEARDOWN DEFAULT-CONSTRUCTS THE HANDLE: the comptime interpreter runs this
+// module's init and fini, so it serves this destructor's compiled body, and registers the
+// constructor it calls from the module's entry for it -- the path that misnamed it.
+struct Owner { HA a; };
+destructor Owner { this.a = HA(); }
+Owner g_owner;
+
+export function holder_reset(Holder* h) -> void {
+    h.a = HA();
+    h.b = HB();
+}
+
+export function holder_probe(Holder* h) -> int {
+    if (!is_null(h.a)) { return -1; }
+    return probe_handle(HA());
+}

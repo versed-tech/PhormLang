@@ -1,0 +1,27 @@
+// Helper module for actor_preempt_xmod_selftest: an actor with a LOOP, so
+// IRGen emits `__check_preempt(cost)` at its loop head and the CALL plus its
+// argument have to survive this module's .pmod round-trip.
+//
+// The loop is required: actor_monitor_mod's actors are loop-free, so no
+// preemption check is emitted for them.
+
+int mp_iterations = 0;
+int mp_preemptions = 0;
+
+actor mp_busy(int limit) {
+    while (mp_iterations < limit) {
+        ++mp_iterations;
+    }
+    mp_preemptions = actor_preemption_count(self());
+}
+
+// Runs a module-compiled looping actor and returns its preemption count.
+// The charge is a flat 100 against a 2000 budget, so this is limit / 20.
+export function run_preempt_probe(int limit) -> int {
+    mp_iterations = 0;
+    mp_preemptions = 0;
+    actor<mp_busy>* a = spawn(mp_busy, limit);
+    while (alive(a)) { }
+    if (mp_iterations != limit) { return -1; }
+    return mp_preemptions;
+}

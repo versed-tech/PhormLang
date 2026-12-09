@@ -1,0 +1,111 @@
+// gl_bindings: the instancing entry points draw what they are asked to.
+//
+// One glDrawArraysInstanced call draws a 40-pixel square three times. Each
+// instance takes its position from a float attribute and its colour from an
+// INTEGER attribute, both advancing once per instance (glVertexAttribDivisor),
+// the integer one bound through glVertexAttribIPointer. Asserted on read-back
+// pixels: a wrong signature for any of the three draws the wrong squares or
+// none, where a check that the pointers resolved would still pass.
+import std;
+import gl_kit;
+import testkit;
+import image;
+
+const char* INSTANCED_VS =
+    "#version 330 core\n"
+    "layout(location = 0) in vec2 aCorner;\n"
+    "layout(location = 1) in vec2 aOffset;\n"
+    "layout(location = 2) in int aColour;\n"
+    "flat out int vColour;\n"
+    "void main(){\n"
+    "  vec2 p = aOffset + aCorner * 40.0;\n"
+    "  gl_Position = vec4(p.x / 300.0 * 2.0 - 1.0, 1.0 - p.y / 100.0 * 2.0, 0.0, 1.0);\n"
+    "  vColour = aColour;\n"
+    "}\n";
+
+const char* INSTANCED_FS =
+    "#version 330 core\n"
+    "flat in int vColour;\n"
+    "out vec4 fragColor;\n"
+    "void main(){\n"
+    "  vec3 c = vColour == 0 ? vec3(1.0, 0.0, 0.0)\n"
+    "         : vColour == 1 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);\n"
+    "  fragColor = vec4(c, 1.0);\n"
+    "}\n";
+
+function near(float a, float b) -> bool {
+    float d = a - b;
+    if (d < 0.0) { d = -d; }
+    return d < 0.02;
+}
+
+function same(string what, Color got, Color want) -> int {
+    return ok(what, near(got.r, want.r) && near(got.g, want.g) && near(got.b, want.b));
+}
+
+// One buffer per attribute, so every attribute starts at offset 0.
+function array_buffer(u8* data, int bytes) -> u32 {
+    u32 vbo = 0;
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, bytes, data, GL_STATIC_DRAW);
+    return vbo;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    GlResult<Window> wr = open("gl instancing uitest", 300, 100);
+    if (wr.tag == GlResult<Window>::error) {
+        print(`gl_instancing: skipped, no window: {wr.error}`);
+        return 0;
+    }
+    Window w = move(wr.ok);
+
+    GlResult<Shader> shr = shader(INSTANCED_VS, INSTANCED_FS);
+    if (shr.tag == GlResult<Shader>::error) {
+        print(`gl_instancing: shader failed: {shr.error}`);
+        return fails + 1;
+    }
+    Shader sh = move(shr.ok);
+
+    float<8> corners = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    float<6> offsets = [20.0, 30.0, 130.0, 30.0, 240.0, 30.0];
+    i32<3> colours = [0, 1, 2];
+
+    u32 vao = 0;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    u32 cornerVbo = array_buffer(begin(corners), 32);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 8, null);
+    u32 offsetVbo = array_buffer(begin(offsets), 24);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, 0, 8, null);
+    glVertexAttribDivisor(1, 1);
+    u32 colourVbo = array_buffer(begin(colours), 12);
+    glEnableVertexAttribArray(2);
+    glVertexAttribIPointer(2, 1, GL_INT, 4, null);
+    glVertexAttribDivisor(2, 1);
+
+    Color bg = rgba(0x000000FF);
+    viewport(0, 0, w.width, w.height);
+    clear(bg);
+    sh.use();
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 3);
+    glFinish();
+    fails += ok("no GL error from the instanced draw", glGetError() == 0);
+
+    fails += same("instance 0 at its offset, colour 0", w.pixel(40, 50), rgba(0xFF0000FF));
+    fails += same("instance 1 at its offset, colour 1", w.pixel(150, 50), rgba(0x00FF00FF));
+    fails += same("instance 2 at its offset, colour 2", w.pixel(260, 50), rgba(0x0000FFFF));
+    fails += same("nothing drawn between instances", w.pixel(95, 50), bg);
+    fails += same("nothing drawn above the row", w.pixel(150, 10), bg);
+
+    glBindVertexArray(0);
+    glDeleteBuffers(1, &cornerVbo);
+    glDeleteBuffers(1, &offsetVbo);
+    glDeleteBuffers(1, &colourVbo);
+    glDeleteVertexArrays(1, &vao);
+    return fails;
+}

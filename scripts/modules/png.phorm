@@ -1,0 +1,1199 @@
+// PNG encoding for gl_kit images -- self-contained, no external library.
+//
+// WHY NOT zlib: a PNG writer does not need it. A small LZ77 plus FIXED-HUFFMAN
+// encoder is what stb_image_write uses for the same job, and it keeps the UI
+// stack's dependency set EMPTY.
+//
+// `zlib1.dll` would have been the obvious shortcut and is the wrong one: it is
+// not a Windows system component (nothing named zlib1.dll or zlib.dll exists in
+// System32), it ships in `deps/` only because the opt-in `gzip` module binds it,
+// and routing the UI's screenshots through it would promote that module from
+// opt-in to required-for-the-UI.
+//
+// FIXED Huffman rather than dynamic, which is stb's choice too: the code lengths
+// are defined by RFC 1951, so there are no trees to build, no code-length
+// alphabet and no second pass. It costs a few percent of ratio against dynamic
+// and removes most of what there is to get wrong.
+import std;
+import image;
+// The decode's stages as profile zones, compiled in only on request (`--define=PNG_PROFILE`).
+#if (#defined(PNG_PROFILE))
+import profile;
+#endif
+
+// --- checksums ---------------------------------------------------------------
+//
+// Both are tiny and fully specified, and both are checked against an independent
+// implementation in the selftest rather than against my own reading of the spec.
+
+// Eight tables of 256 (slicing-by-8): table 0 the byte-at-a-time one, table k what a byte
+// k places further back contributes, so eight bytes go through at once.
+u32[] _crcTab;
+
+function _crc_init() -> void {
+    if (len(_crcTab) == 2048) { return; }
+    resize(_crcTab, 2048);
+    for 0..256 : n {
+        // The REFLECTED polynomial. PNG's CRC processes each byte low bit first,
+        // which is what makes 0xEDB88320 the right constant rather than the
+        // textbook 0x04C11DB7 written the other way round.
+        u32 c = u32(n);
+        for 0..8 : k {
+            if ((c & u32(1)) != u32(0)) { c = u32(0xEDB88320) ^ (c >> u32(1)); }
+            else { c = c >> u32(1); }
+        }
+        _crcTab[n] = c;
+    }
+    for 1..8 : k {
+        for 0..256 : n {
+            u32 prev = _crcTab[(k - 1) * 256 + n];
+            _crcTab[k * 256 + n] = (prev >> u32(8)) ^ _crcTab[int(prev & u32(255))];
+        }
+    }
+}
+
+// Seeded so a caller can run one CRC across two buffers -- PNG needs the chunk
+// type and the chunk data covered as a single run. Eight bytes at a time (two little-endian
+// words, the CRC folded into the first), then the rest a byte at a time.
+export function crc32(u32 seed, u8* buf, size_t n) -> u32 {
+    _crc_init();
+    u32* t = begin(_crcTab);
+    u32 c = seed ^ u32(0xFFFFFFFF);
+    size_t i = 0;
+    while (i + 8 <= n) {
+        u32* w = u32*(buf +@ i);
+        u32 lo = c ^ w[0];
+        u32 hi = w[1];
+        c = t[1792 + int(lo & u32(255))] ^ t[1536 + int((lo >> u32(8)) & u32(255))]
+          ^ t[1280 + int((lo >> u32(16)) & u32(255))] ^ t[1024 + int(lo >> u32(24))]
+          ^ t[768 + int(hi & u32(255))] ^ t[512 + int((hi >> u32(8)) & u32(255))]
+          ^ t[256 + int((hi >> u32(16)) & u32(255))] ^ t[int(hi >> u32(24))];
+        i += 8;
+    }
+    while (i < n) {
+        c = t[int((c ^ u32(buf[i])) & u32(255))] ^ (c >> u32(8));
+        ++i;
+    }
+    return c ^ u32(0xFFFFFFFF);
+}
+
+// The zlib stream's trailer. Two running sums mod 65521 (the largest prime below
+// 2^16), high half first on the wire.
+//
+// IN BLOCKS, not a byte at a time: over a block of `k` bytes s1 grows by their sum and s2 by
+// k*s1 plus each byte weighted by how many of the block's sums it is in (k for the first, 1
+// for the last). Both are plain reductions over the block, with no division and no chain
+// through s1, so the loop is one the vectorizer takes; the modulo runs once a block. Per
+// byte, two divisions over a 268 MB atlas were 570 of its 1950 ms. ADLER_BLOCK keeps every
+// sum in u32: the weighted one is at most 255 * k(k+1)/2, 2.14e9 at 4096, and s2's update
+// adds k * 65520 and 65520 to it.
+const size_t ADLER_BLOCK = 4096;
+
+export function adler32(u8* buf, size_t n) -> u32 {
+    u32 s1 = 1;
+    u32 s2 = 0;
+    size_t at = 0;
+    while (at < n) {
+        size_t k = n - at < ADLER_BLOCK ? n - at : ADLER_BLOCK;
+        u8* p = buf +@ at;
+        u32 sum = 0;
+        u32 weighted = 0;
+        for 0..k : i {
+            u32 v = p[i];
+            sum += v;
+            weighted += u32(k - i) * v;
+        }
+        s2 = (s2 + u32(k) * s1 + weighted) % u32(65521);
+        s1 = (s1 + sum) % u32(65521);
+        at += k;
+    }
+    return (s2 << u32(16)) | s1;
+}
+
+// --- bit writer --------------------------------------------------------------
+//
+// Deflate packs bits into bytes LEAST significant first, so `_put_bits` appends
+// at the top of an accumulator and drains whole bytes off the bottom.
+
+struct BitOut {
+    string out;
+    u32 acc;
+    int nbits;
+};
+
+function _put_bits(BitOut* b, u32 v, int n) -> void {
+    b.acc = b.acc | ((v & ((u32(1) << u32(n)) - u32(1))) << u32(b.nbits));
+    b.nbits += n;
+    while (b.nbits >= 8) {
+        append(b.out, char(b.acc & u32(255)));
+        b.acc = b.acc >> u32(8);
+        b.nbits -= 8;
+    }
+}
+
+function _flush_bits(BitOut* b) -> void {
+    if (b.nbits > 0) {
+        append(b.out, char(b.acc & u32(255)));
+        b.acc = 0;
+        b.nbits = 0;
+    }
+}
+
+// HUFFMAN CODES GO OUT MOST SIGNIFICANT BIT FIRST, which is the one place
+// deflate reverses its own bit order: the packing is LSB-first, but a code is
+// defined MSB-first, so the code is reversed here and then packed normally.
+// Extra bits are NOT reversed -- they are plain values, LSB-first like everything
+// else. Getting this backwards produces a stream that looks right and decodes to
+// garbage.
+function _rev_bits(u32 v, int n) -> u32 {
+    u32 r = 0;
+    for 0..n : i {
+        r = (r << u32(1)) | ((v >> u32(i)) & u32(1));
+    }
+    return r;
+}
+
+function _put_code(BitOut* b, u32 code, int nbits) -> void {
+    _put_bits(b, _rev_bits(code, nbits), nbits);
+}
+
+// The fixed literal/length alphabet, RFC 1951 section 3.2.6. Four ranges with
+// three different code lengths -- note 256..279 are SEVEN bits, which is why the
+// end-of-block symbol is the cheapest thing in the stream.
+function _put_literal(BitOut* b, int sym) -> void {
+    if (sym <= 143)      { _put_code(b, u32(0x30 + sym), 8); }
+    else if (sym <= 255) { _put_code(b, u32(0x190 + sym - 144), 9); }
+    else if (sym <= 279) { _put_code(b, u32(sym - 256), 7); }
+    else                 { _put_code(b, u32(0xC0 + sym - 280), 8); }
+}
+
+// RFC 1951 section 3.2.5. Length 258 is the deliberate irregularity: it gets its
+// own code (285) with no extra bits rather than extending 227-257's range.
+int[] _LEN_BASE  = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,
+                    67,83,99,115,131,163,195,227,258];
+int[] _LEN_EXTRA = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,
+                    4,4,4,4,5,5,5,5,0];
+
+int[] _DIST_BASE  = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,
+                     1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+int[] _DIST_EXTRA = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,
+                     9,9,10,10,11,11,12,12,13,13];
+
+function _put_length(BitOut* b, int length) -> void {
+    int i = 28;
+    while (i > 0 && length < _LEN_BASE[i]) { --i; }
+    _put_literal(b, 257 + i);
+    if (_LEN_EXTRA[i] > 0) {
+        _put_bits(b, u32(length - _LEN_BASE[i]), _LEN_EXTRA[i]);
+    }
+}
+
+function _put_distance(BitOut* b, int dist) -> void {
+    int i = 29;
+    while (i > 0 && dist < _DIST_BASE[i]) { --i; }
+    // Distance codes are a FIXED 5-bit alphabet, so unlike the literal side
+    // there is no length table -- every code is five bits, still MSB-first.
+    _put_code(b, i, 5);
+    if (_DIST_EXTRA[i] > 0) {
+        _put_bits(b, u32(dist - _DIST_BASE[i]), _DIST_EXTRA[i]);
+    }
+}
+
+// --- LZ77 --------------------------------------------------------------------
+
+const int _MIN_MATCH = 3;
+const int _MAX_MATCH = 258;
+const int _WINDOW    = 32768;
+const int _HASH_SIZE = 32768;
+// How far back along one hash chain to look. The chain is in most-recent-first
+// order, so a cap trades ratio for time rather than correctness -- any match it
+// finds is valid, it simply may not be the longest.
+const int _MAX_CHAIN = 128;
+
+function _hash3(u8* p) -> int {
+    return int(((u32(p[0]) << u32(10)) ^ (u32(p[1]) << u32(5)) ^ u32(p[2]))
+               & u32(_HASH_SIZE - 1));
+}
+
+// One deflate block, BFINAL set, fixed Huffman.
+function _deflate_fixed(u8* src, size_t n) -> string {
+    BitOut b;
+    _put_bits(&b, 1, 1);   // BFINAL: this is the only block
+    _put_bits(&b, 1, 2);   // BTYPE 01: fixed Huffman
+
+    // head[h] = most recent position with hash h; prev[p] = the one before it.
+    // -1 means "none", so these are SIGNED and initialized to -1 rather than
+    // zeroed: position 0 is a legitimate match source.
+    int[] head;
+    int[] prev;
+    resize(head, _HASH_SIZE);
+    resize(prev, _WINDOW);
+    for 0.._HASH_SIZE : i { head[i] = -1; }
+    for 0.._WINDOW : i { prev[i] = -1; }
+
+    int pos = 0;
+    int limit = int(n);
+    while (pos < limit) {
+        int bestLen = 0;
+        int bestDist = 0;
+
+        // A match needs three bytes to be worth coding and three bytes to hash.
+        if (pos + _MIN_MATCH <= limit) {
+            int h = _hash3(src +@ pos);
+            int cand = head[h];
+            int chain = 0;
+            int maxLen = limit - pos;
+            if (maxLen > _MAX_MATCH) { maxLen = _MAX_MATCH; }
+
+            while (cand >= 0 && chain < _MAX_CHAIN) {
+                int dist = pos - cand;
+                if (dist <= 0 || dist > _WINDOW) { break; }
+                // Compare only while it can still beat what we have: the first
+                // test rejects most candidates in one byte.
+                if (src[cand + bestLen] == src[pos + bestLen]) {
+                    int l = 0;
+                    while (l < maxLen && src[cand + l] == src[pos + l]) { ++l; }
+                    if (l > bestLen) {
+                        bestLen = l;
+                        bestDist = dist;
+                        if (l >= maxLen) { break; }
+                    }
+                }
+                cand = prev[cand & (_WINDOW - 1)];
+                ++chain;
+            }
+        }
+
+        if (bestLen >= _MIN_MATCH) {
+            _put_length(&b, bestLen);
+            _put_distance(&b, bestDist);
+        } else {
+            bestLen = 1;
+            _put_literal(&b, src[pos]);
+        }
+
+        // EVERY position covered by the emitted token is inserted into the
+        // chains, not just the one at `pos`. Skipping the interior is what turns
+        // a run of identical bytes into a chain that can never be matched
+        // against, and a screenshot is mostly such runs.
+        for 0..bestLen : k {
+            int p = pos + k;
+            if (p + _MIN_MATCH > limit) { break; }
+            int hh = _hash3(src +@ p);
+            prev[p & (_WINDOW - 1)] = head[hh];
+            head[hh] = p;
+        }
+        pos += bestLen;
+    }
+
+    // ONE comparison per image, kept permanently. A deflate that covers the
+    // wrong number of bytes produces a stream that still looks like a PNG and
+    // fails only inside somebody else's inflate. Cheap here, unfindable there.
+    if (pos != limit) {
+        print(`[png] BUG: deflate covered {pos} bytes of {limit}`);
+    }
+    _put_literal(&b, 256);   // end of block
+    _flush_bits(&b);
+    return b.out;
+}
+
+// The zlib wrapper PNG's IDAT is defined to carry: a two-byte header whose
+// 16-bit big-endian value must be a multiple of 31, then the deflate stream,
+// then Adler-32 of the UNCOMPRESSED bytes.
+function _zlib_stream(u8* src, size_t n) -> string {
+    string out;
+    append(out, char(0x78));   // CM=8 (deflate), CINFO=7 (32K window)
+    append(out, char(0x01));   // 0x7801 == 31 * 991, and FLEVEL/FDICT clear
+    append(out, _deflate_fixed(src, n));
+    u32 a = adler32(src, n);
+    append(out, char((a >> u32(24)) & u32(255)));
+    append(out, char((a >> u32(16)) & u32(255)));
+    append(out, char((a >> u32(8)) & u32(255)));
+    append(out, char(a & u32(255)));
+    return out;
+}
+
+// --- PNG container -----------------------------------------------------------
+
+// THE 8 SIGNATURE BYTES, spelled as numbers rather than as an escaped literal.
+// The conventional "\x89PNG\r\n\x1a\n" is ambiguous even in C -- a hex escape
+// runs on into the following digits, so \x89P is one token, not two -- and the
+// high byte, the CRLF and the EOF byte are all deliberate: they are what makes a
+// transfer that mangles line endings or strips the eighth bit detectable.
+function _signature(string* out) -> void {
+    append(out, char(137)); append(out, char(80));   // 0x89, 'P'
+    append(out, char(78));  append(out, char(71));   // 'N', 'G'
+    append(out, char(13));  append(out, char(10));   // CR, LF
+    append(out, char(26));  append(out, char(10));   // EOF, LF
+}
+
+// Big-endian, which is PNG's byte order for every length, dimension and CRC.
+function _be32(string* out, u32 v) -> void {
+    append(out, char((v >> u32(24)) & u32(255)));
+    append(out, char((v >> u32(16)) & u32(255)));
+    append(out, char((v >> u32(8)) & u32(255)));
+    append(out, char(v & u32(255)));
+}
+
+// One chunk: length, then type+data, then the CRC OF TYPE AND DATA TOGETHER.
+// That the type is covered is the detail most easily missed, and getting it
+// wrong yields a file every decoder rejects without saying which chunk is bad --
+// so the two are built as one buffer here and the caller never gets the chance
+// to hand over only half of it.
+function _chunk(string* out, string tag, string* body) -> void {
+    _be32(out, u32(len(body)));
+    string typed;
+    append(typed, tag);
+    append(typed, body);
+    append(out, typed);
+    _be32(out, crc32(0, data(typed), len(typed)));
+}
+
+// Encode an RGBA image as PNG bytes. Empty on a zero-sized image.
+//
+// COLOUR TYPE 6 (RGBA), 8 bits: gl_kit's Image is already exactly that in
+// memory, so the pixels go out untouched and nothing has to decide what to do
+// with the alpha channel.
+export function png_encode(Image* img) -> string {
+    string out;
+    if (img.width <= 0 || img.height <= 0) { return out; }
+
+    _signature(&out);
+
+    string ihdr;
+    _be32(&ihdr, img.width);
+    _be32(&ihdr, img.height);
+    append(&ihdr, char(8));    // bit depth
+    append(&ihdr, char(6));    // colour type: truecolour with alpha
+    append(&ihdr, char(0));    // compression: deflate, the only value defined
+    append(&ihdr, char(0));    // filter method: the only value defined
+    append(&ihdr, char(0));    // interlace: none
+    _chunk(&out, "IHDR", &ihdr);
+
+    // A FILTER BYTE PER SCANLINE, and it is not padding: a decoder reads one
+    // before every row, so a stream without them is off by one from the first
+    // pixel and decodes to noise.
+    //
+    // Filter 1 (Sub) rather than 0 (None): it stores each byte as the difference
+    // from the same channel of the pixel to its left, which turns a flat span --
+    // most of any UI screenshot -- into a run of zeros for LZ77 to swallow. It
+    // is the cheapest filter that pays for itself, needing no previous row.
+    size_t stride = img.width * 4;
+    u8[] raw;
+    resize(raw, (stride + 1) * img.height);
+    for 0..img.height : row {
+        size_t dst = row * (stride + 1);
+        size_t srcRow = row * stride;
+        raw[dst] = 1;
+        // The first pixel of a row has nothing to its left, so its four bytes
+        // are stored as-is; every later byte subtracts the one four back.
+        memcpy(begin(raw) +@ (dst + 1), begin(img.pixels) +@ srcRow, 4);
+        for 4..stride : i {
+            raw[dst + 1 + i] = img.pixels[srcRow + i] - img.pixels[srcRow + i - 4];
+        }
+    }
+
+    string idat = _zlib_stream(begin(raw), len(raw));
+    _chunk(&out, "IDAT", &idat);
+
+    string empty;
+    _chunk(&out, "IEND", &empty);
+    return out;
+}
+
+// =============================================================================
+// DECODING -- the inverse.
+//
+// WHY A DECODER LIVES HERE. A screenshot nobody can read back can only be
+// compared by eye or by an outside tool, and the goldens (tools/ui_goldens.sh)
+// exist to be compared. `png_decode` is this file's format knowledge read
+// backwards, in the file that owns it, reusing the very tables `_put_length` and
+// `_put_distance` encode with, so no second implementation can drift from it.
+// See tools/png_diff.phorm for the consumer.
+//
+// SCOPE: 8-bit RGB or RGBA, and 1/2/4/8-bit palette (PLTE, tRNS), no interlace. A
+// PNG outside that -- greyscale, 16-bit, interlaced -- is REFUSED BY NAME rather than half-decoded:
+// each would otherwise produce plausible garbage, and a golden comparison
+// against garbage is worse than one that did not run. Widen it when something
+// needs it, with the selftest first.
+
+// The bits not yet used, LSB-first, in a 64-bit buffer kept topped up a byte at a time: a
+// Huffman code (up to 15 bits) is then looked at whole, through a table, instead of drawn a
+// bit at a time.
+struct BitIn {
+    u8* src;
+    size_t n;
+    size_t pos;      // next byte to draw from
+    u64 acc;
+    int nbits;
+    bool bad;        // ran off the end; every later read is a no-op
+};
+
+function BitIn(u8* src, size_t n) -> BitIn {
+    BitIn b;
+    b.src =@ src;
+    b.n = n;
+    return b;
+}
+
+// The buffer topped up to at least 56 bits, or with every byte the stream has left. With eight
+// bytes ahead it is one load: the whole bytes that fit are counted in, and any part of the next
+// one above them is the same byte the next top-up puts there again.
+function _fill(BitIn* b) -> void {
+    if (b.nbits <= 56 && b.pos + 8 <= b.n) {
+        u64* w = u64*(b.src +@ b.pos);
+        b.acc = b.acc | (w[0] << u64(b.nbits));
+        int took = (63 - b.nbits) >> 3;
+        b.pos += took;
+        b.nbits += took * 8;
+        return;
+    }
+    while (b.nbits <= 56 && b.pos < b.n) {
+        b.acc = b.acc | (u64(b.src[b.pos]) << u64(b.nbits));
+        ++b.pos;
+        b.nbits += 8;
+    }
+}
+
+// `n` bits used. Fewer left than that sets `bad`: a truncated stream is a real possibility (a
+// half-written file), and it has to end the decode instead of the process.
+function _drop_bits(BitIn* b, int n) -> void {
+    if (n > b.nbits) {
+        b.bad = true;
+        return;
+    }
+    b.acc = b.acc >> u64(n);
+    b.nbits -= n;
+}
+
+// LSB-first, mirroring `_put_bits`. An over-read sets `bad` and returns zero rather than
+// reading past the buffer.
+function _get_bits(BitIn* b, int n) -> u32 {
+    if (b.nbits < n) { _fill(b); }
+    if (b.nbits < n) {
+        b.bad = true;
+        return 0;
+    }
+    u32 v = u32(b.acc & ((u64(1) << u64(n)) - u64(1)));
+    b.acc = b.acc >> u64(n);
+    b.nbits -= n;
+    return v;
+}
+
+// A canonical Huffman code, held as RFC 1951 3.2.2 defines one: the count of
+// codes at each length, and the symbols in canonical order. No tree nodes --
+// the lengths ARE the code, and decoding walks them. Taking the alphabet as
+// data serves the fixed alphabet and a dynamic block's own (block type 2)
+// alike: the fixed case is a table rather than a special path.
+// A fast table besides, for the codes of FAST_BITS or fewer (nearly all of an image's): indexed
+// by the next FAST_BITS bits of the stream, an entry is its code's length (above bit 9) and its
+// symbol (below), 0 where the code is longer and the canonical walk decodes it.
+const int FAST_BITS = 10;
+const u64 FAST_MASK = u64(1023);
+
+struct Huffman {
+    int[] counts;     // counts[n] = codes of length n, n in 0..15
+    int[] symbols;    // used symbols, ordered by (length, symbol)
+    u16[] fast;       // 1 << FAST_BITS entries
+};
+
+// Build from a per-symbol length array. A length of 0 means the symbol does not
+// occur and takes no code, which is why `counts[0]` is cleared rather than
+// counted: RFC 1951 says such symbols "should not participate".
+function huffman(int[] lengths) -> Huffman {
+    Huffman h;
+    resize(h.counts, size_t(16));
+    // AN INDEX LOOP, NOT `for lengths : l`: a container-for binds its cursor as a
+    // POINTER, and using that cursor AS A SUBSCRIPT is miscompiled -- the address is
+    // scaled instead of the value. Revert to the container form once that is fixed.
+    for 0..len(lengths) : i { h.counts[size_t(lengths[i])] += 1; }
+    h.counts[size_t(0)] = 0;
+
+    // Where each length's run starts in `symbols`; the prefix sum of the counts.
+    int[] offsets;
+    resize(offsets, size_t(16));
+    for 1..16 : n { offsets[n] = offsets[n - 1] + h.counts[n - 1]; }
+
+    int used = 0;
+    for h.counts : c { used += c; }
+    resize(h.symbols, size_t(used));
+    for 0..len(lengths) : sym {
+        int l = lengths[sym];
+        if (l == 0) { continue; }
+        h.symbols[size_t(offsets[size_t(l)])] = int(sym);
+        offsets[size_t(l)] += 1;
+    }
+
+    // The fast table: each short code's canonical value (RFC 1951 3.2.2: a length's codes
+    // follow on from the shorter ones', in symbol order), reversed to the order the bits
+    // arrive, filled in at every index whose low bits are it.
+    resize(h.fast, size_t(1) << size_t(FAST_BITS));
+    int<16> next;
+    int code = 0;
+    for 1..16 : n {
+        code = (code + h.counts[n - 1]) << 1;
+        next[n] = code;
+    }
+    for 0..len(lengths) : sym {
+        int l = lengths[sym];
+        if (l == 0 || l > FAST_BITS) {
+            if (l != 0) { next[l] += 1; }
+            continue;
+        }
+        u32 rev = _rev_bits(next[l], l);
+        next[l] += 1;
+        u16 entry = u16((l << 9) | int(sym));
+        for (u32 k = rev; k < u32(1) << u32(FAST_BITS); k += u32(1) << u32(l)) { h.fast[size_t(k)] = entry; }
+    }
+    return h;
+}
+
+// One symbol, MSB-first.
+//
+// The decode is the inverse of the construction and needs no table: at each
+// length, `first` is the numeric value of the first code of that length and the
+// codes of that length are consecutive, so `code - first` indexes straight into
+// that length's run of symbols. Walking lengths shortest-first is what makes the
+// code self-terminating.
+function _decode_symbol(BitIn* b, Huffman* h) -> int {
+    if (b.nbits < 15) { _fill(b); }
+    // A short code: one look in the fast table.
+    int e = h.fast[size_t(b.acc & FAST_MASK)];
+    if (e != 0) {
+        _drop_bits(b, e >> 9);
+        return b.bad ? -1 : e & 511;
+    }
+    // A long one: the canonical walk over the bits as they stand, used once it lands.
+    int code = 0;
+    int first = 0;
+    int index = 0;
+    for 1..16 : length {
+        if (length > b.nbits) {
+            b.bad = true;
+            return -1;
+        }
+        code = code | int((b.acc >> u64(length - 1)) & u64(1));
+        int count = h.counts[length];
+        if (code - first < count) {
+            _drop_bits(b, int(length));
+            return h.symbols[size_t(index + code - first)];
+        }
+        index += count;
+        first = (first + count) << 1;
+        code = code << 1;
+    }
+    // Sixteen bits without landing in a run: the stream is not what it claims.
+    // LOUD, because a silent zero decodes as a black pixel and the caller would
+    // compare images that were never read.
+    return -1;
+}
+
+// The fixed alphabets of RFC 1951 3.2.6, as lengths rather than as ranges.
+function _fixed_literal_tree() -> Huffman {
+    int[] lengths;
+    resize(&lengths, size_t(288));
+    for 0..144 : i { lengths[i] = 8; }
+    for 144..256 : i { lengths[i] = 9; }
+    for 256..280 : i { lengths[i] = 7; }
+    for 280..288 : i { lengths[i] = 8; }
+    return huffman(lengths);
+}
+
+function _fixed_distance_tree() -> Huffman {
+    int[] lengths;
+    resize(&lengths, size_t(32));
+    for 0..32 : i { lengths[i] = 5; }
+    return huffman(lengths);
+}
+
+// The code-length alphabet's lengths arrive in this order, not in symbol order
+// (RFC 1951 3.2.7). The permutation front-loads the lengths most likely to be
+// non-zero so HCLEN can stop early.
+// Not `const`, matching `_LEN_BASE` and friends above: an array global needs its
+// initializer to run, and the tables that already work here are declared this way.
+int[] _CLEN_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+// Read the two trees a dynamic block carries in front of its data.
+function _dynamic_trees(BitIn* b, Huffman* lit, Huffman* dist) -> bool {
+    int hlit = int(_get_bits(b, 5)) + 257;
+    int hdist = int(_get_bits(b, 5)) + 1;
+    int hclen = int(_get_bits(b, 4)) + 4;
+    if (b.bad) { print(string("[png] truncated dynamic block header")); return false; }
+
+    int[] clen;
+    resize(&clen, size_t(19));
+    for 0..hclen : i { clen[size_t(_CLEN_ORDER[size_t(i)])] = int(_get_bits(b, 3)); }
+    if (b.bad) { print(string("[png] truncated code-length lengths")); return false; }
+    Huffman clTree = huffman(clen);
+
+    // The two alphabets' lengths are coded as ONE run and split afterwards,
+    // because a repeat (16) may legally straddle the boundary between them.
+    int[] lengths;
+    while (int(len(lengths)) < hlit + hdist) {
+        int sym = _decode_symbol(b, &clTree);
+        if (sym < 0) { print(string("[png] bad code-length symbol")); return false; }
+        if (sym < 16) { lengths.push(sym); continue; }
+
+        int repeat = 0;
+        int value = 0;
+        if (sym == 16) {
+            if (len(lengths) == size_t(0)) {
+                print(string("[png] repeat with no previous code length"));
+                return false;
+            }
+            value = lengths[len(lengths) - size_t(1)];
+            repeat = 3 + int(_get_bits(b, 2));
+        } else if (sym == 17) {
+            repeat = 3 + int(_get_bits(b, 3));
+        } else {
+            repeat = 11 + int(_get_bits(b, 7));
+        }
+        if (b.bad) { print(string("[png] truncated repeat")); return false; }
+        for 0..repeat : k { lengths.push(value); }
+    }
+    if (int(len(lengths)) != hlit + hdist) {
+        print(string("[png] code lengths overrun their alphabets"));
+        return false;
+    }
+
+    int[] litLengths;
+    int[] distLengths;
+    for 0..hlit : i { litLengths.push(lengths[size_t(i)]); }
+    for hlit..(hlit + hdist) : i { distLengths.push(lengths[size_t(i)]); }
+    *lit = huffman(litLengths);
+    *dist = huffman(distLengths);
+    return true;
+}
+
+// Inflate a deflate stream into `out`, which it sizes to `expect` bytes (an image's, known from
+// its header: written in place, not pushed a byte at a time) and then to what the stream held.
+// Returns false on anything it cannot decode, having said why; a stream that would hold more
+// than `expect` is one of those.
+function _inflate(u8* src, size_t n, u8[]* out, size_t expect) -> bool {
+    resize(*out, expect);
+    u8* o = begin(*out);
+    size_t op = 0;
+    #if (#defined(PNG_PROFILE))
+        i64 nLiterals = 0;
+        i64 nMatches = 0;
+        i64 nOverlaps = 0;
+        i64 matchBytes = 0;
+        i64 overlapBytes = 0;
+    #endif
+    BitIn b = BitIn(src, n);
+    bool last = false;
+    while (!last) {
+        last = _get_bits(&b, 1) != u32(0);
+        u32 btype = _get_bits(&b, 2);
+        if (b.bad) { print(string("[png] truncated deflate stream")); return false; }
+
+        if (btype == u32(0)) {
+            // STORED: discard the partial byte, and give back the whole bytes the buffer
+            // read ahead; then a length and its complement.
+            _drop_bits(&b, b.nbits % 8);
+            b.pos -= size_t(b.nbits / 8);
+            b.acc = 0;
+            b.nbits = 0;
+            if (b.pos + 4 > b.n) { print(string("[png] truncated stored block")); return false; }
+            size_t blockLen = b.src[b.pos] | (size_t(b.src[b.pos + 1]) << size_t(8));
+            b.pos += 4;
+            if (b.pos + blockLen > b.n) { print(string("[png] stored block overruns")); return false; }
+            if (op + blockLen > expect) { print(string("[png] more data than the image holds")); return false; }
+            memcpy(o +@ op, b.src +@ b.pos, blockLen);
+            op += blockLen;
+            b.pos += blockLen;
+            continue;
+        }
+        if (btype == u32(3)) {
+            print(string("[png] deflate block type 3 is not a type (reserved)"));
+            return false;
+        }
+
+        // ONE DECODE LOOP FOR BOTH CODED TYPES. The only difference between a
+        // fixed and a dynamic block is where its two alphabets come from.
+        Huffman lit;
+        Huffman dist;
+        if (btype == u32(1)) {
+            lit = _fixed_literal_tree();
+            dist = _fixed_distance_tree();
+        } else {
+            if (!_dynamic_trees(&b, &lit, &dist)) { return false; }
+        }
+
+        while (true) {
+            int sym = _decode_symbol(&b, &lit);
+            if (sym < 0) { print(string("[png] bad Huffman code")); return false; }
+            if (sym == 256) { break; }
+            if (sym < 256) {
+                if (op >= expect) { print(string("[png] more data than the image holds")); return false; }
+                o[op] = u8(sym);
+                ++op;
+                #if (#defined(PNG_PROFILE))
+                    ++nLiterals;
+                #endif
+                continue;
+            }
+
+            int li = sym - 257;
+            if (li > 28) { print(string("[png] length symbol out of range")); return false; }
+            int length = _LEN_BASE[li];
+            if (_LEN_EXTRA[li] > 0) { length += int(_get_bits(&b, _LEN_EXTRA[li])); }
+
+            // The distance alphabet is a Huffman code like the literal one. In a
+            // FIXED block its lengths happen to be a flat 5 bits; a dynamic
+            // block's is not flat, so the code has to be decoded rather than read.
+            int dcode = _decode_symbol(&b, &dist);
+            if (dcode < 0) { print(string("[png] bad distance code")); return false; }
+            if (dcode > 29) { print(string("[png] distance symbol out of range")); return false; }
+            int distance = _DIST_BASE[dcode];
+            if (_DIST_EXTRA[dcode] > 0) {
+                distance += int(_get_bits(&b, _DIST_EXTRA[dcode]));
+            }
+            if (size_t(distance) > op) {
+                print(string("[png] back-reference before the start of the stream"));
+                return false;
+            }
+            if (op + length > expect) { print(string("[png] more data than the image holds")); return false; }
+
+            // A match may overlap its own output (dist 1, length 200 is a 200-byte run): a
+            // block copy of the whole would read bytes before this copy wrote them. It is the
+            // `distance` bytes behind it repeated, so it is copied as that pattern in blocks
+            // that double (d, then 2d, 4d, ... from the pattern's start), each reading only
+            // bytes already written: a quarter of the atlas's output is such runs. Apart, it
+            // is one block copy.
+            // Not `from`: that is the FFI block's keyword.
+            size_t backAt = op - distance;
+            #if (#defined(PNG_PROFILE))
+                ++nMatches;
+                matchBytes += length;
+                if (distance < length) {
+                    ++nOverlaps;
+                    overlapBytes += length;
+                }
+            #endif
+            if (distance >= length) {
+                memcpy(o +@ op, o +@ backAt, length);
+            } else {
+                size_t done = 0;
+                size_t chunk = distance;
+                while (done < size_t(length)) {
+                    size_t take = length - done < chunk ? length - done : chunk;
+                    memcpy(o +@ (op + done), o +@ backAt, take);
+                    done += take;
+                    chunk = done + distance;
+                }
+            }
+            op += length;
+        }
+    }
+    resize(*out, op);
+    #if (#defined(PNG_PROFILE))
+        profile_counter("png.literals", nLiterals);
+        profile_counter("png.matches", nMatches);
+        profile_counter("png.match_bytes", matchBytes);
+        profile_counter("png.overlaps", nOverlaps);
+        profile_counter("png.overlap_bytes", overlapBytes);
+    #endif
+    return true;
+}
+
+// The Paeth predictor (PNG spec 6.6): of the three neighbours, the one closest
+// to `a + b - c`. Computed in int and not u8 -- `a + b - c` is genuinely outside
+// 0..255 for ordinary images, and doing it in bytes picks the wrong neighbour on
+// exactly the pixels where the predictor earns its keep.
+function _paeth(int a, int b, int c) -> int {
+    int p = a + b - c;
+    int pa = p > a ? p - a : a - p;
+    int pb = p > b ? p - b : b - p;
+    int pc = p > c ? p - c : c - p;
+    if (pa <= pb && pa <= pc) { return a; }
+    return pb <= pc ? b : c;
+}
+
+// Undo the per-scanline filters. ALL FIVE, which is what reading a PNG from
+// anywhere else requires: an encoder picks a filter per row on a heuristic, so a
+// real file mixes them and refusing any one refuses most files. `bpp` is the
+// filter's notion of "the pixel before", which the spec defines as a byte
+// offset, so it is the channel count and not a pixel width -- and 1 for a palette image
+// under 8 bits, whose pixels share bytes. `stride` is a row's bytes after its filter byte.
+// Four bytes added each to its own, a byte's carry kept out of the next: the low seven bits of
+// each added, then each top bit put back as the sum of the two top bits and the carry into it.
+function _add_bytes4(u32 a, u32 b) -> u32 {
+    u32 low = (a & u32(0x7F7F7F7F)) + (b & u32(0x7F7F7F7F));
+    return low ^ ((a ^ b) & u32(0x80808080));
+}
+
+// Sub on RGBA, a pixel at a time: each pixel is the filtered one plus the pixel before it, the
+// four bytes at once (every row of the atlas is Sub; a byte at a time it is a chain four times as
+// long).
+function _unfilter_sub4(u32* x, u32* cur, size_t pixels) -> void {
+    u32 before = 0;
+    for 0..pixels : p {
+        before = _add_bytes4(x[p], before);
+        cur[p] = before;
+    }
+}
+
+// Four Sub rows on RGBA at once. A Sub row reads only itself, never the row above, so four are
+// four chains that do not wait on each other: one row's is a pixel after a pixel, latency-bound
+// (2 ns a pixel), and four side by side keep the core's adders busy. `x` and `cur` are the
+// first of the four rows; the others follow `xStep` and `curStep` bytes on.
+function _unfilter_sub4x4(u8* x, size_t xStep, u8* cur, size_t curStep, size_t pixels) -> void {
+    u32* x0 = x;
+    u32* x1 = x +@ xStep;
+    u32* x2 = x +@ (xStep * 2);
+    u32* x3 = x +@ (xStep * 3);
+    u32* c0 = cur;
+    u32* c1 = cur +@ curStep;
+    u32* c2 = cur +@ (curStep * 2);
+    u32* c3 = cur +@ (curStep * 3);
+    u32 b0 = 0;
+    u32 b1 = 0;
+    u32 b2 = 0;
+    u32 b3 = 0;
+    for 0..pixels : p {
+        b0 = _add_bytes4(x0[p], b0);
+        b1 = _add_bytes4(x1[p], b1);
+        b2 = _add_bytes4(x2[p], b2);
+        b3 = _add_bytes4(x3[p], b3);
+        c0[p] = b0;
+        c1[p] = b1;
+        c2[p] = b2;
+        c3[p] = b3;
+    }
+}
+
+// One scanline: its filtered bytes `x` (after the filter byte) reconstructed into `cur`, the row
+// above already reconstructed in `prev` (zeros above the first row). The filter is chosen once
+// a row, not once a byte, so each one is a loop of its own: None a copy, Up a straight sum the
+// vectorizer takes, and the rest walk the row from the left. For the first `bpp` bytes there
+// is no pixel before (a and c are zero), so each filter starts with them on their own.
+function _unfilter_row(u8 filter, u8* x, u8* prev, u8* cur, size_t stride, size_t bpp) -> void {
+    size_t lead = bpp < stride ? bpp : stride;
+    switch (filter) {
+        case u8(0): memcpy(cur, x, stride);
+        case u8(1): {
+            if (bpp == 4 && stride % 4 == 0) {
+                _unfilter_sub4(x, cur, stride / 4);
+                return;
+            }
+            for 0..lead : i { cur[i] = x[i]; }
+            for lead..stride : i { cur[i] = u8(int(x[i]) + int(cur[i - bpp])); }
+        }
+        case u8(2): {
+            for 0..stride : i { cur[i] = u8(int(x[i]) + int(prev[i])); }
+        }
+        // Average FLOORS the mean, and the sum is taken in int: a + b reaches 510,
+        // which wraps in a byte and shifts the whole row.
+        case u8(3): {
+            for 0..lead : i { cur[i] = u8(x[i] + int(prev[i]) / 2); }
+            for lead..stride : i { cur[i] = u8(x[i] + (int(cur[i - bpp]) + int(prev[i])) / 2); }
+        }
+        // Paeth with no pixel before is the pixel above (a and c are zero).
+        case u8(4): {
+            for 0..lead : i { cur[i] = u8(int(x[i]) + int(prev[i])); }
+            for lead..stride : i {
+                cur[i] = u8(x[i] + _paeth(cur[i - bpp], prev[i], prev[i - bpp]));
+            }
+        }
+    }
+}
+
+// The scanlines of `raw` (each a filter byte and `stride` bytes) reconstructed into `out`
+// (stride * height bytes, the caller's). Every filter reads only bytes already reconstructed --
+// the same row to the left, and the row above -- so it walks forward and needs no second buffer.
+function _unfilter_rows(u8[]* raw, size_t stride, int width, int height, int bpp, u8* out) -> bool {
+    size_t want = (stride + 1) * height;
+    if (len(*raw) != want) {
+        string why;
+        why << "[png] decoded " << int(len(*raw)) << " bytes, expected "
+            << int(want) << " for " << width << "x" << height;
+        print(why);
+        return false;
+    }
+    u8[] zeros;
+    resize(&zeros, stride);
+    u8* src = begin(*raw);
+    size_t line = stride + 1;
+    bool subFours = bpp == 4 && stride % 4 == 0;
+    int row = 0;
+    while (row < height) {
+        u8 filter = src[row * line];
+        if (filter > u8(4)) {
+            string why;
+            why << "[png] scanline filter " << int(filter) << " is not one of the five";
+            print(why);
+            return false;
+        }
+        // Four Sub rows on RGBA in a row: undone together.
+        if (subFours && filter == u8(1) && row + 4 <= height && src[size_t(row + 1) * line] == u8(1)
+            && src[size_t(row + 2) * line] == u8(1) && src[size_t(row + 3) * line] == u8(1)) {
+            _unfilter_sub4x4(src +@ (row * line + 1), line, out +@ (row * stride), stride, stride / 4);
+            #if (#defined(PNG_PROFILE))
+                profile_counter("png.filter_1", 4);
+            #endif
+            row += 4;
+            continue;
+        }
+        #if (#defined(PNG_PROFILE))
+            profile_counter(`png.filter_{int(filter)}`, 1);
+        #endif
+        u8* cur = out +@ (row * stride);
+        u8* prev = row > 0 ? out +@ (size_t(row - 1) * stride) : begin(zeros);
+        _unfilter_row(filter, src +@ (row * line + 1), prev, cur, stride, bpp);
+        ++row;
+    }
+    return true;
+}
+
+// A palette image's rows (unfiltered, `depth` bits per index, MSB first) to RGBA through
+// PLTE (three bytes an entry) and tRNS (an alpha per leading entry; the rest opaque). An
+// index past the palette is refused: the spec makes it an error, and it would read past
+// PLTE.
+function _expand_palette(u8[]* recon, size_t stride, int width, int height, int depth,
+                         u8[]* plte, u8[]* trns, Image* img) -> bool {
+    size_t entries = len(*plte) / 3;
+    img.width = width;
+    img.height = height;
+    resize(img.pixels, size_t(width) * size_t(height) * size_t(4));
+    int perByte = 8 / depth;
+    int mask = (1 << depth) - 1;
+    for 0..height : y {
+        for 0..width : x {
+            u8 b = (*recon)[y * stride + size_t(x / perByte)];
+            int shift = 8 - depth - (x % perByte) * depth;
+            size_t e = size_t((int(b) >> shift) & mask);
+            if (e >= entries) {
+                string why;
+                why << "[png] palette index " << int(e) << " past the " << int(entries)
+                    << "-entry PLTE";
+                print(why);
+                return false;
+            }
+            size_t p = (size_t(y) * size_t(width) + x) * 4;
+            img.pixels[p]     = (*plte)[e * 3];
+            img.pixels[p + 1] = (*plte)[e * 3 + 1];
+            img.pixels[p + 2] = (*plte)[e * 3 + 2];
+            img.pixels[p + 3] = e < len(*trns) ? (*trns)[e] : u8(255);
+        }
+    }
+    return true;
+}
+
+function _unfilter(u8[]* raw, int width, int height, int bpp, Image* img) -> bool {
+    img.width = width;
+    img.height = height;
+    resize(img.pixels, size_t(width) * size_t(height) * size_t(4));
+    // RGBA is what `Image` holds: reconstructed straight into it.
+    if (bpp == 4) { return _unfilter_rows(raw, size_t(width) * size_t(4), width, height, 4, begin(img.pixels)); }
+
+    // To RGBA from RGB. A three-channel source gets an opaque alpha rather than a
+    // zero one: the file says the image has no transparency, not that it is
+    // entirely transparent.
+    u8[] recon;
+    resize(&recon, size_t(width) * size_t(3) * height);
+    if (!_unfilter_rows(raw, size_t(width) * size_t(3), width, height, 3, begin(recon))) { return false; }
+    for 0..(size_t(width) * size_t(height)) : p {
+        img.pixels[p * size_t(4)]                  = recon[p * size_t(3)];
+        img.pixels[p * size_t(4) + size_t(1)]      = recon[p * size_t(3) + size_t(1)];
+        img.pixels[p * size_t(4) + size_t(2)]      = recon[p * size_t(3) + size_t(2)];
+        img.pixels[p * size_t(4) + size_t(3)]      = 255;
+    }
+    return true;
+}
+
+// `n` bytes from `src` added to the end of `dst`, in one block copy.
+function _append(u8[]* dst, u8* src, size_t n) -> void {
+    size_t at = len(*dst);
+    resize(*dst, at + n);
+    memcpy(begin(*dst) +@ at, src, n);
+}
+
+function _be32_read(u8* p) -> u32 {
+    return (u32(p[0]) << u32(24)) | (u32(p[1]) << u32(16))
+         | (u32(p[2]) << u32(8)) | u32(p[3]);
+}
+
+// Decode a PNG of the SCOPE above. `false` means the bytes were read but are not
+// that -- the reason is already on stdout.
+//
+// TAKES `u8[]`, NOT `string`: `string`'s `char*` constructor measures with strlen,
+// so a PNG assigned into one is truncated at its first zero byte -- which for an
+// image is usually within the IHDR. Binary in, binary out.
+//
+// BY POINTER: `bytes` is only read. (`const u8[]` is the read-only array, and a
+// by-value array parameter is borrowed, not copied.)
+export function png_decode(u8[]* bytes, Image* out) -> bool {
+    size_t n = len(*bytes);
+    if (n < 8) { print(string("[png] too short to be a PNG")); return false; }
+    u8* p = begin(*bytes);
+
+    // The eight-byte signature, checked rather than skipped: the commonest way
+    // to arrive here with the wrong bytes is a path that named something else.
+    u8[] sig = [137, 80, 78, 71, 13, 10, 26, 10];
+    for 0..8 : i {
+        if (p[i] != sig[i]) { print(string("[png] not a PNG (bad signature)")); return false; }
+    }
+
+    int width = 0;
+    int height = 0;
+    // Bytes per pixel in the FILTERED data, which is what the filters step by
+    // and what the scanline length is computed from. Set from the colour type.
+    int channels = 4;
+    bool palette = false;
+    int depth = 8;
+    u8[] plte;
+    u8[] trns;
+    bool sawHeader = false;
+    // IDAT MAY BE SPLIT across chunks -- the spec allows it and the concatenation
+    // is the zlib stream, so they are gathered before anything is inflated.
+    u8[] idat;
+
+    size_t at = 8;
+    #if (#defined(PNG_PROFILE))
+        ProfileZone zc = "png.chunks";
+    #endif
+    while (at + 8 <= n) {
+        size_t clen = _be32_read(p +@ at);
+        size_t body = at + 8;
+        if (body + clen + 4 > n) { print(string("[png] chunk overruns the file")); return false; }
+
+        // EVERY CHUNK'S CRC IS CHECKED, including ones this decoder then ignores.
+        // It covers the type and the data together, which is why `crc32` is
+        // seeded rather than run twice.
+        //
+        // This is the per-chunk integrity check and it is not made redundant by
+        // the Adler-32 at the end: the CRC catches bytes that changed between
+        // writing and reading (a truncated copy, a corrupted file), while the
+        // Adler catches this decoder producing different bytes than were
+        // compressed. Different failures, and a golden comparison wants both
+        // refused rather than reported as pixel differences -- which is exactly
+        // how a damaged file would otherwise present.
+        u32 wantCrc = _be32_read(p +@ (body + clen));
+        u32 gotCrc = crc32(0, p +@ (at + 4), clen + 4);
+        if (wantCrc != gotCrc) {
+            string why;
+            why << "[png] CRC mismatch in chunk '"
+                << char(p[at + 4]) << char(p[at + 5])
+                << char(p[at + 6]) << char(p[at + 7])
+                << "' -- the file is damaged, not merely unsupported";
+            print(why);
+            return false;
+        }
+        bool isIHDR = p[at + 4] == u8('I') && p[at + 5] == u8('H')
+                   && p[at + 6] == u8('D') && p[at + 7] == u8('R');
+        bool isIDAT = p[at + 4] == u8('I') && p[at + 5] == u8('D')
+                   && p[at + 6] == u8('A') && p[at + 7] == u8('T');
+        bool isIEND = p[at + 4] == u8('I') && p[at + 5] == u8('E')
+                   && p[at + 6] == u8('N') && p[at + 7] == u8('D');
+        bool isPLTE = p[at + 4] == u8('P') && p[at + 5] == u8('L')
+                   && p[at + 6] == u8('T') && p[at + 7] == u8('E');
+        bool istRNS = p[at + 4] == u8('t') && p[at + 5] == u8('R')
+                   && p[at + 6] == u8('N') && p[at + 7] == u8('S');
+
+        if (isIHDR) {
+            if (clen < 13) { print(string("[png] short IHDR")); return false; }
+            width = int(_be32_read(p +@ body));
+            height = int(_be32_read(p +@ (body + 4)));
+            u8 bits = p[body + 8];
+            u8 ctype = p[body + 9];
+            u8 interlace = p[body + 12];
+            // TRUECOLOUR, WITH OR WITHOUT ALPHA, at 8 bits -- colour type 2 is what a
+            // screenshot of an opaque window usually is -- and PALETTE (3) at 1, 2, 4 or 8
+            // bits, which is how much hand-made art (LPC's sheets) is stored. Greyscale,
+            // 16-bit and interlaced images still refuse rather than guess.
+            bool truecolour = bits == u8(8) && (ctype == u8(6) || ctype == u8(2));
+            bool indexed = ctype == u8(3)
+                && (bits == u8(1) || bits == u8(2) || bits == u8(4) || bits == u8(8));
+            if (!(truecolour || indexed) || interlace != u8(0)) {
+                string why;
+                why << "[png] unsupported image: depth " << int(bits)
+                    << ", colour type " << int(ctype) << ", interlace "
+                    << int(interlace)
+                    << " (this decoder reads 8-bit RGB or RGBA and 1/2/4/8-bit palette, non-interlaced)";
+                print(why);
+                return false;
+            }
+            palette = indexed;
+            depth = bits;
+            channels = ctype == u8(6) ? 4 : 3;
+            if (width <= 0 || height <= 0) { print(string("[png] empty image")); return false; }
+            sawHeader = true;
+        } else if (isIDAT) {
+            if (!sawHeader) { print(string("[png] IDAT before IHDR")); return false; }
+            _append(&idat, p +@ body, clen);
+        } else if (isPLTE) {
+            _append(&plte, p +@ body, clen);
+        } else if (istRNS) {
+            _append(&trns, p +@ body, clen);
+        } else if (isIEND) {
+            break;
+        }
+        at = body + clen + 4;
+    }
+
+    if (!sawHeader) { print(string("[png] no IHDR")); return false; }
+    if (len(idat) < 3) { print(string("[png] no image data")); return false; }
+
+    // Past the two-byte zlib header. The Adler-32 trailer is checked below, on
+    // the bytes it actually covers. What it inflates to is known from the header: every
+    // scanline, a filter byte and its row's bytes.
+    size_t rowBytes = palette ? (size_t(width) * size_t(depth) + 7) / 8 : size_t(width) * size_t(channels);
+    u8[] raw;
+    {
+        #if (#defined(PNG_PROFILE))
+            ProfileZone zi = "png.inflate";
+        #endif
+        if (!_inflate(begin(idat) +@ 2, len(idat) - 2, &raw, (rowBytes + 1) * height)) { return false; }
+    }
+    #if (#defined(PNG_PROFILE))
+        ProfileZone zu = "png.unfilter";
+    #endif
+    if (palette) {
+        if (len(plte) == 0 || len(plte) % 3 != 0) {
+            print(string("[png] a palette image needs a PLTE of whole RGB entries"));
+            return false;
+        }
+        size_t stride = (size_t(width) * size_t(depth) + 7) / 8;
+        u8[] recon;
+        resize(&recon, stride * height);
+        if (!_unfilter_rows(&raw, stride, width, height, 1, begin(recon))) { return false; }
+        if (!_expand_palette(&recon, stride, width, height, depth, &plte, &trns, out)) { return false; }
+    } else if (!_unfilter(&raw, width, height, channels, out)) {
+        return false;
+    }
+
+    // THE TRAILER IS VERIFIED, not skipped. It is four bytes and it is the only
+    // end-to-end check that the bytes which came out are the bytes that went in;
+    // a golden comparison is worth nothing if a decode can be quietly wrong.
+    u32 want = _be32_read(begin(idat) +@ (len(idat) - 4));
+    #if (#defined(PNG_PROFILE))
+        ProfileZone za = "png.adler";
+    #endif
+    u32 got = adler32(begin(raw), len(raw));
+    if (want != got) {
+        print(string("[png] Adler-32 mismatch: the decoded bytes are not the encoded ones"));
+        return false;
+    }
+    return true;
+}
+
+// `read_bytes`, never `read_text`: see png_decode on why a PNG cannot travel in
+// a `string`.
+export function load_png(string path, Image* out) -> bool {
+    FsResult<u8[]> body = read_bytes(path);
+    if (body.tag == FsResult<u8[]>::error) {
+        string why;
+        why << "[png] cannot read " << path << ": " << body.error;
+        print(why);
+        return false;
+    }
+    return png_decode(body.ok, out);
+}
+
+export function save_png(Image* img, string path) -> bool {
+    string bytes = png_encode(img);
+    if (len(bytes) == 0) { return false; }
+    FsResult<bool> r = write_text(path, bytes);
+    return r.tag != Result<string, bool>::error;
+}

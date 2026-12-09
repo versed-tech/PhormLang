@@ -1,0 +1,60 @@
+// Once / call_once / @once (thread module): a function body runs exactly once, however many
+// calls and however many threads ask, and every caller returns after it has finished.
+
+import atomic;
+import thread;
+import testkit;
+
+int g_direct_runs = 0;
+function direct_body() -> void { ++g_direct_runs; }
+
+int g_decorated_runs = 0;
+@once
+function init_counter() -> void { ++g_decorated_runs; }
+
+// Concurrent first calls: the body is slow enough that every thread arrives while it runs.
+// Each thread then reads what the body wrote; a caller returning before the body finished
+// would read 0.
+int g_racy_runs = 0;
+int g_racy_value = 0;
+@once
+function init_racy() -> void {
+    ++g_racy_runs;
+    sleep_ms(50);
+    g_racy_value = 42;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    Once o;
+    call_once(&o, direct_body);
+    call_once(&o, direct_body);
+    call_once(&o, direct_body);
+    fails += ok("call_once runs its function once", g_direct_runs == 1);
+
+    // A capturing closure: call_once is generic over the callable, so this instantiates for
+    // the closure as the line above did for the named function's function_ptr.
+    Once oc;
+    int closure_runs = 0;
+    int* runs_p = &closure_runs;
+    call_once(&oc, closure() -> void { *runs_p += 1; });
+    call_once(&oc, closure() -> void { *runs_p += 1; });
+    fails += ok("call_once runs a closure once", closure_runs == 1);
+
+    init_counter();
+    init_counter();
+    init_counter();
+    fails += ok("an @once function's body runs once", g_decorated_runs == 1);
+
+    atomic<i64> seen = i64(0);
+    atomic<i64>* seen_p = &seen;
+    parallel(8, 8, closure(i64 i) -> void {
+        init_racy();
+        if (g_racy_value == 42) { fetch_add(seen_p, i64(1)); }
+    });
+    fails += ok("concurrent first calls run the body once", g_racy_runs == 1);
+    fails += ok("every concurrent caller returns after the body finished",
+                load(&seen) == i64(8));
+    return fails;
+}

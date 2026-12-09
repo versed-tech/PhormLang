@@ -1,0 +1,213 @@
+// pblas_numtest.phorm -- pgemm, the gemm split across actors:
+//   * the serial call's bits, both layouts, all four transpose pairs, f64 and f32, ways 1 to
+//     8: on the packed path, on both unpacked (sup) paths -- small k, and op(B) transposed
+//     with a short C -- with a ragged last tile, padded leading dimensions and beta != 0;
+//   * how many tiles a call takes: none below the size threshold, at most `ways`, none narrower
+//     than 48 columns (past blas's GEMM_NARROW), so a narrow C computed transposed never splits;
+//   * a workspace given (exactly pgemm_work) and none give the same bits;
+//   * the argument positions: ways at 17, lwork at 16, and ldc checked against the WHOLE C;
+//   * composed with actors: 8 actors at once, each making 4-way calls on buffers of its own,
+//     every result the single serial call's bit for bit (the helpers nest under busy actors).
+// Compiled only: the products are hundreds of MFLOPs, 56 s of the interpreter's time (passing).
+// selftest-configs: jit-O0 jit-O2
+import std;
+import rng;
+import blas;
+import pblas;
+import blas_testkit;   // position_of
+import testkit;
+import concurrency_kit;
+
+struct Shape {
+    Layout layout;
+    Transpose ta;
+    Transpose tb;
+    i64 m;
+    i64 n;
+    i64 k;
+    i64 pad;   // added to every leading dimension
+}
+function Shape(Layout layout, Transpose ta, Transpose tb, i64 m, i64 n, i64 k, i64 pad) -> Shape {
+    Shape s;
+    s.layout = layout;
+    s.ta = ta;
+    s.tb = tb;
+    s.m = m;
+    s.n = n;
+    s.k = k;
+    s.pad = pad;
+    return s;
+}
+
+// A stored as rows x cols with leading dimension ld (row-major: ld >= cols; column-major: >= rows).
+function stored_ld(Layout l, i64 rows, i64 cols, i64 pad) -> i64 { return (l == Layout::RowMajor ? cols : rows) + pad; }
+function stored_len(Layout l, i64 rows, i64 cols, i64 ld) -> i64 { return (l == Layout::RowMajor ? rows : cols) * ld; }
+
+struct<T> Operands {
+    i64 lda;
+    i64 ldb;
+    i64 ldc;
+    T[] a;
+    T[] b;
+    T[] c;
+}
+function<T> operands(const Shape* s, u64 seed_) -> Operands<T> {
+    Operands<T> o;
+    Rng g = Rng(seed_);
+    const bool at = s.ta != Transpose::NoTrans;
+    const bool bt = s.tb != Transpose::NoTrans;
+    const i64 ar = at ? s.k : s.m;
+    const i64 ac = at ? s.m : s.k;
+    const i64 br = bt ? s.n : s.k;
+    const i64 bc = bt ? s.k : s.n;
+    o.lda = stored_ld(s.layout, ar, ac, s.pad);
+    o.ldb = stored_ld(s.layout, br, bc, s.pad);
+    o.ldc = stored_ld(s.layout, s.m, s.n, s.pad);
+    for 0..stored_len(s.layout, ar, ac, o.lda) : i { push(o.a, T(next_double(&g) * 2.0 - 1.0)); }
+    for 0..stored_len(s.layout, br, bc, o.ldb) : i { push(o.b, T(next_double(&g) * 2.0 - 1.0)); }
+    for 0..stored_len(s.layout, s.m, s.n, o.ldc) : i { push(o.c, T(next_double(&g) * 2.0 - 1.0)); }
+    return o;
+}
+
+function<T> same_bits(const T[] x, const T[] y) -> bool {
+    if (len(x) != len(y)) { return false; }
+    for 0..i64(len(x)) : i {
+        if (bit_cast<u64>(double(x[i])) != bit_cast<u64>(double(y[i]))) { return false; }
+    }
+    return true;
+}
+
+function shape_name(const Shape* s) -> string {
+    const string l = s.layout == Layout::RowMajor ? "row" : "col";
+    const string ta = s.ta == Transpose::NoTrans ? "N" : "T";
+    const string tb = s.tb == Transpose::NoTrans ? "N" : "T";
+    return `{l} {ta}{tb} {s.m}x{s.n}x{s.k} pad {s.pad}`;
+}
+
+// The serial call against pgemm at every `ways`, with and without a workspace.
+function<T> against_serial(const Shape* s, const string prec) -> int {
+    int fails = 0;
+    const Operands<T> o = operands<T>(s, u64(s.m * 131 + s.n * 7 + s.k));
+    const T alpha = T(0.75);
+    const T beta = T(-0.5);
+    T[] want = o.c;
+    const BlasResult r0 = vgemm(s.layout, s.ta, s.tb, s.m, s.n, s.k, alpha, &o.a[0], o.lda, &o.b[0], o.ldb, beta,
+                                &want[0], o.ldc, null, 0);
+    fails += ok(`{prec} {shape_name(s)}: the serial call`, r0.tag == BlasResult::ok);
+    i64[] ways = [1, 2, 3, 4, 8];
+    i64 most = 1;
+    bool same = true;
+    for ways : wp {
+        const i64 ways_ = *wp;
+        most = maxv(most, pgemm_tiles(s.layout, s.ta, s.tb, s.m, s.n, s.k, ways_));
+        T[] got = o.c;
+        const BlasResult r = pgemm(s.layout, s.ta, s.tb, s.m, s.n, s.k, alpha, &o.a[0], o.lda, &o.b[0], o.ldb, beta,
+                                   &got[0], o.ldc, null, 0, ways_);
+        T[] gotw = o.c;
+        T[] work;
+        resize(work, size_t(maxv(pgemm_work(T(0), s.layout, s.ta, s.tb, s.m, s.n, s.k, ways_), i64(1))));
+        const BlasResult rw = pgemm(s.layout, s.ta, s.tb, s.m, s.n, s.k, alpha, &o.a[0], o.lda, &o.b[0], o.ldb, beta,
+                                    &gotw[0], o.ldc, &work[0], i64(len(work)), ways_);
+        const bool here = r.tag == BlasResult::ok && rw.tag == BlasResult::ok && same_bits(got, want) &&
+                          same_bits(gotw, want);
+        if (!here) { print(`  {prec} {shape_name(s)}: ways {ways_} differs from the serial call`); }
+        same = same && here;
+    }
+    fails += ok(`{prec} {shape_name(s)}: pgemm at ways 1..8 is the serial call bit for bit (up to {most} tiles)`, same);
+    return fails;
+}
+
+function shapes() -> Shape[] {
+    const Layout rm = Layout::RowMajor;
+    const Layout cm = Layout::ColMajor;
+    const Transpose nt = Transpose::NoTrans;
+    const Transpose tr = Transpose::Trans;
+    Shape[] v;
+    Layout[] layouts = [rm, cm];
+    for layouts : l {
+        push(v, Shape(*l, nt, nt, 96, 517, 300, 0));   // packed, a ragged last tile
+        push(v, Shape(*l, tr, nt, 96, 517, 300, 3));
+        push(v, Shape(*l, nt, tr, 96, 517, 300, 1));
+        push(v, Shape(*l, tr, tr, 96, 517, 300, 0));
+        push(v, Shape(*l, nt, nt, 150, 900, 24, 2));   // small k: the sup path
+        push(v, Shape(*l, nt, tr, 30, 700, 400, 0));   // op(B) transposed, a short C: sup rd
+        push(v, Shape(*l, nt, tr, 200, 8, 784, 1));    // a narrow, tall C: computed transposed (row-major)
+        push(v, Shape(*l, nt, nt, 8, 40, 8, 0));       // too small to split
+    }
+    return v;
+}
+
+function tile_counts() -> int {
+    int fails = 0;
+    const Layout rm = Layout::RowMajor;
+    const Transpose nt = Transpose::NoTrans;
+    fails += ok("an 8x16x32 product does not split", pgemm_tiles(rm, nt, nt, 8, 16, 32, 8) == 1);
+    fails += ok("ways 1 does not split", pgemm_tiles(rm, nt, nt, 512, 1024, 1024, 1) == 1);
+    fails += ok("a large product splits into ways tiles", pgemm_tiles(rm, nt, nt, 512, 1024, 1024, 8) == 8);
+    // a tile is wider than GEMM_NARROW (48 columns, PGEMM_ALIGN's multiple past it), so no tile
+    // computes transposed when its whole call does not
+    fails += ok("a 40-column C does not split: a tile is wider than GEMM_NARROW", pgemm_tiles(rm, nt, nt, 4096, 40, 4096, 8) == 1);
+    fails += ok("never more tiles than 48-wide columns", pgemm_tiles(rm, nt, nt, 4096, 100, 4096, 8) == 3);
+    fails += ok("a C narrow enough to compute transposed does not split",
+                pgemm_tiles(rm, nt, Transpose::Trans, 4096, 32, 4096, 8) == 1);
+    // column-major tiles the row-major problem's columns, which are C's rows
+    fails += ok("column-major tiles C's rows", pgemm_tiles(Layout::ColMajor, nt, nt, 1024, 8, 1024, 4) == 4);
+    return fails;
+}
+
+function positions() -> int {
+    int fails = 0;
+    const Layout rm = Layout::RowMajor;
+    const Transpose nt = Transpose::NoTrans;
+    double[] a;
+    double[] b;
+    double[] c;
+    resize(a, size_t(512 * 512));
+    resize(b, size_t(512 * 512));
+    resize(c, size_t(512 * 512));
+    fails += ok("ways 0 is argument 17",
+                position_of(pgemm(rm, nt, nt, 4, 4, 4, 1.0, &a[0], 4, &b[0], 4, 0.0, &c[0], 4, null, 0, 0)) == 17);
+    // ldc 300 holds every 64-column tile but not C's 512 columns: the whole call is checked
+    fails += ok("ldc below the WHOLE C's row is argument 14",
+                position_of(pgemm(rm, nt, nt, 64, 512, 512, 1.0, &a[0], 512, &b[0], 512, 0.0, &c[0], 300, null, 0, 8)) == 14);
+    double[] w;
+    resize(w, size_t(8));
+    fails += ok("lwork below pgemm_work is argument 16",
+                position_of(pgemm(rm, nt, nt, 64, 512, 512, 1.0, &a[0], 512, &b[0], 512, 0.0, &c[0], 512, &w[0], 8, 8)) == 16);
+    return fails;
+}
+
+// The composition case: pgemm at 4 ways inside each actor, its outputs for conc_check.
+function compose_case(ConcArena* arena, double* out) -> i64 {
+    const i64 m = 64;
+    const i64 n = 400;
+    const i64 k = 256;
+    double* a = doubles(arena, m * k);
+    double* b = doubles(arena, k * n);
+    double* c = doubles(arena, m * n);
+    Rng g = u64(77);
+    for 0..m * k : i { a[i] = next_double(&g) - 0.5; }
+    for 0..k * n : i { b[i] = next_double(&g) - 0.5; }
+    for 0..m * n : i { c[i] = 0.0; }
+    const BlasResult r = pgemm(Layout::RowMajor, Transpose::NoTrans, Transpose::NoTrans, m, n, k, 1.0, a, k, b, n, 0.0,
+                               c, n, null, 0, 4);
+    if (r.tag != BlasResult::ok) { return 0; }
+    i64 at = 0;
+    put(out, &at, m * n, c);
+    return at;
+}
+
+function main() -> int {
+    int fails = 0;
+    for shapes() : s {
+        fails += against_serial<double>(s, "f64");
+        fails += against_serial<float>(s, "f32");
+    }
+    fails += tile_counts();
+    fails += positions();
+    ConcCase[] cases;
+    push(cases, ConcCase("pgemm 4 ways, 64 x 400 x 256", compose_case, 64 * 400));
+    fails += conc_check(cases, 8, 3);
+    if (fails == 0) { print("[OK] pblas"); }
+    return fails;
+}

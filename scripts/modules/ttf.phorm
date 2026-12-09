@@ -1,0 +1,1013 @@
+// TrueType font TABLES and glyph OUTLINES.
+//
+// WHY THIS IS PHORM AND NOT A BINDING. The same reason `inphorm` self-emits
+// x86-64 rather than binding an assembler: binding FreeType or stb_truetype
+// would be a fifth DLL beside raylib, pcre2, sqlite3 and zlib, bought to avoid
+// writing the part that best shows what the language can do.
+//
+// WHAT IS MISSING WITHOUT IT. raylib's `Font` carries `baseSize`, `glyphCount`,
+// `glyphPadding`, `texture`, `recs` and `glyphs` -- and no ascender, descender,
+// line gap or cap height, so a caller would have to INFER the cap box from the
+// rasterized bitmap of 'M' and the descender from 'g'. Those numbers live in
+// `hhea` and `OS/2`, four bytes at a time, and this module reads them.
+//
+// EVERYTHING IS BIG-ENDIAN. TrueType predates the x86 monoculture and never
+// moved; every multi-byte field below is most-significant byte first, which is
+// why there is a reader per width rather than a cast over the bytes.
+import std;
+import raster;   // Pt / Contour / Bitmap: the geometry this hands downstream
+
+// A parsed face. Holds the file bytes, because the tables are offsets INTO them
+// and the outline reader wants the same buffer for `glyf` -- copying each table out would
+// mean holding the file twice for no gain.
+export struct Face {
+    u8[] data;
+    bool ok;
+    string error;
+
+    // --- head ---
+    i32 unitsPerEm;      // the design grid; 1000 or 2048 in practice
+    bool longLoca;       // indexToLocFormat: 0 = u16 offsets (halved), 1 = u32
+
+    // --- maxp ---
+    i32 numGlyphs;
+
+    // --- hhea ---
+    //
+    // In FONT UNITS, not pixels: divide by `unitsPerEm` and multiply by the
+    // pixel size. Kept unscaled because a face is loaded once and rendered at
+    // several sizes, and rounding at load time would bake one size's error into
+    // all of them.
+    i32 ascender;
+    i32 descender;       // NEGATIVE, by convention: it hangs below the baseline
+    i32 lineGap;
+    i32 numHMetrics;
+
+    // --- OS/2 ---
+    //
+    // `capHeight` and `xHeight` only exist from version 2 of the table. A face
+    // that predates it reports 0 and the caller has to fall back to measuring a
+    // glyph, which is what `hasCapHeight` is for -- a zero that means "not
+    // stated" and a zero that means "no cap height" would otherwise be the same
+    // value.
+    bool hasOs2;
+    bool hasCapHeight;
+    i32 capHeight;
+    i32 xHeight;
+    i32 typoAscender;
+    i32 typoDescender;
+    i32 typoLineGap;
+
+    // --- table locations, for the readers below ---
+    u32 cmapOff;
+    u32 locaOff;
+    u32 locaLen;
+    u32 glyfOff;
+    u32 glyfLen;
+    u32 hmtxOff;
+    u32 hmtxLen;
+};
+
+export function Face() -> Face {
+    Face result;
+    result.ok = false;
+    return result;
+}
+
+// --- big-endian readers ------------------------------------------------------
+//
+// BOUNDS-CHECKED, returning 0 past the end rather than reading whatever follows.
+// A font file is user input -- a config can name any path -- so a truncated or
+// hostile file must produce a face that says it is broken, never a read outside
+// the buffer. The `ok` flag carries that decision; these just refuse to be the
+// thing that crashes.
+
+export function be_u8(u8[] d, size_t at) -> u32 {
+    if (at >= len(d)) { return 0; }
+    return d[at];
+}
+
+export function be_u16(u8[] d, size_t at) -> u32 {
+    if (at + 1 >= len(d)) { return 0; }
+    return (u32(d[at]) << 8) | u32(d[at + 1]);
+}
+
+// A signed 16-bit field (the spec calls it FWord when it is a design-grid
+// distance). Sign-extended by hand: the top bit set means the value is negative,
+// which is how a descender comes back below zero.
+export function be_i16(u8[] d, size_t at) -> i32 {
+    u32 v = be_u16(d, at);
+    if (v >= u32(0x8000)) { return i32(v) - 65536; }
+    return i32(v);
+}
+
+export function be_u32(u8[] d, size_t at) -> u32 {
+    if (at + 3 >= len(d)) { return 0; }
+    return (u32(d[at]) << 24) | (u32(d[at + 1]) << 16)
+         | (u32(d[at + 2]) << 8) | u32(d[at + 3]);
+}
+
+// --- table directory ---------------------------------------------------------
+
+// Find a table by its four-character tag. Returns false when the font does not
+// have it, which several callers below treat as "fall back" rather than "fail":
+// `OS/2` is genuinely optional, `head` is not.
+function find_table(u8[] d, string tag, u32* outOff, u32* outLen) -> bool {
+    if (len(tag) != size_t(4)) { return false; }
+    u32 numTables = be_u16(d, 4);
+    // Each record is 16 bytes: tag, checksum, offset, length. The directory
+    // starts at 12, after sfntVersion, numTables and the three binary-search
+    // hints nothing here uses -- they describe a search this does linearly,
+    // over at most a few dozen entries.
+    for 0..numTables : i {
+        size_t rec = size_t(12) + size_t(i) * size_t(16);
+        if (rec + 15 >= len(d)) { return false; }
+        bool match = true;
+        for 0..4 : k {
+            if (d[rec + k] != u8(charAt(tag, k))) { match = false; }
+        }
+        if (!match) { continue; }
+        outOff = be_u32(d, rec + size_t(8));
+        outLen = be_u32(d, rec + size_t(12));
+        return true;
+    }
+    return false;
+}
+
+// Does this face carry a given table? The question a caller asks before
+// deciding what a face CAN do -- `fvar` means a variable font with axes rather
+// than one static instance, `CFF ` means cubic outlines this reader cannot draw,
+// `kern` means pair kerning exists to be honoured.
+//
+// Takes the parsed face rather than raw bytes so a caller does not have to keep
+// both around.
+// WHERE a table lives, for a caller that wants its BYTES and not merely its presence:
+// `scripts/ttf_subset.phorm` copies head / hhea / OS/2 / name straight through, because a
+// subset changes which glyphs exist and nothing about the face's identity or its vertical
+// metrics. `face_has_table` is this with the answer thrown away, and is written in terms of
+// it so there is one lookup rather than two that can disagree.
+export function face_table(Face* f, string tag, u32* off, u32* length) -> bool {
+    return find_table(f.data, tag, off, length);
+}
+
+export function face_has_table(Face* f, string tag) -> bool {
+    u32 off = 0;
+    u32 length = 0;
+    return face_table(f, tag, &off, &length);
+}
+
+// --- parsing -----------------------------------------------------------------
+
+function fail(Face* f, string why) -> void {
+    f.ok = false;
+    f.error = why;
+}
+
+// Parse a face from bytes already in hand. Separate from `face_load` so a test
+// can build a malformed header without touching the filesystem, and so a caller
+// that got the bytes some other way (an archive, an embedded blob) is not forced
+// through a path.
+export function face_parse(u8[] data) -> Face {
+    Face f = Face();
+    f.data = data;
+
+    if (len(data) < size_t(12)) {
+        fail(&f, "not a font: fewer than 12 bytes");
+        return f;
+    }
+
+    // sfntVersion. 0x00010000 is TrueType outlines; 'true' is the same thing
+    // as Apple wrote it. 'OTTO' is CFF/PostScript outlines -- a real font, but
+    // its glyphs are cubic curves in a `CFF ` table rather than quadratics in
+    // `glyf`, so the outline reader cannot draw it and saying so here is more use than
+    // failing later with a missing table.
+    u32 ver = be_u32(data, 0);
+    if (ver == u32(0x4F54544F)) {
+        fail(&f, "OpenType/CFF outlines are not supported; this reads TrueType `glyf`");
+        return f;
+    }
+    if (ver != u32(0x00010000) && ver != u32(0x74727565)) {
+        fail(&f, "not a TrueType font: bad sfnt version");
+        return f;
+    }
+
+    u32 off = 0;
+    u32 length = 0;
+
+    // --- head, and the magic number that proves the offset was right ---------
+    if (!find_table(data, "head", &off, &length)) {
+        fail(&f, "no head table");
+        return f;
+    }
+    // 0x5F0F3CF5 sits at head+12 in every valid font. Checked because a wrong
+    // table offset otherwise reads plausible-looking integers out of the middle
+    // of some other table, and the failure surfaces much later as a face with
+    // absurd metrics rather than as a bad file.
+    if (be_u32(data, size_t(off) + size_t(12)) != u32(0x5F0F3CF5)) {
+        fail(&f, "head table magic is wrong; the file is damaged");
+        return f;
+    }
+    f.unitsPerEm = i32(be_u16(data, size_t(off) + size_t(18)));
+    if (f.unitsPerEm <= 0) {
+        fail(&f, "unitsPerEm is zero; every scaled metric would divide by it");
+        return f;
+    }
+    f.longLoca = be_i16(data, size_t(off) + size_t(50)) != 0;
+
+    // --- maxp ---------------------------------------------------------------
+    if (!find_table(data, "maxp", &off, &length)) {
+        fail(&f, "no maxp table");
+        return f;
+    }
+    f.numGlyphs = i32(be_u16(data, size_t(off) + size_t(4)));
+
+    // --- hhea, THE REASON THIS MODULE EXISTS --------------------------------
+    if (!find_table(data, "hhea", &off, &length)) {
+        fail(&f, "no hhea table");
+        return f;
+    }
+    f.ascender    = be_i16(data, size_t(off) + size_t(4));
+    f.descender   = be_i16(data, size_t(off) + size_t(6));
+    f.lineGap     = be_i16(data, size_t(off) + size_t(8));
+    f.numHMetrics = i32(be_u16(data, size_t(off) + size_t(34)));
+
+    // --- OS/2, optional ------------------------------------------------------
+    //
+    // Optional in the spec and present in every font anyone ships, but a face
+    // without it still lays out: `hhea` already gave the line box, and what is
+    // lost is only the cap height, which the caller can measure instead.
+    if (find_table(data, "OS/2", &off, &length)) {
+        f.hasOs2 = true;
+        u32 os2ver = be_u16(data, off);
+        f.typoAscender  = be_i16(data, size_t(off) + size_t(68));
+        f.typoDescender = be_i16(data, size_t(off) + size_t(70));
+        f.typoLineGap   = be_i16(data, size_t(off) + size_t(72));
+        // sxHeight and sCapHeight were added in version 2. Reading them from a
+        // version 0 or 1 table would be reading whatever table follows.
+        if (os2ver >= u32(2) && length >= u32(90)) {
+            f.xHeight      = be_i16(data, size_t(off) + size_t(86));
+            f.capHeight    = be_i16(data, size_t(off) + size_t(88));
+            f.hasCapHeight = true;
+        }
+    }
+
+    // --- locations the rest of the work needs -------------------------------
+    if (find_table(data, "cmap", &off, &length)) { f.cmapOff = off; }
+    if (find_table(data, "loca", &off, &length)) {
+        f.locaOff = off;
+        f.locaLen = length;
+    }
+    if (find_table(data, "glyf", &off, &length)) {
+        f.glyfOff = off;
+        f.glyfLen = length;
+    }
+    if (find_table(data, "hmtx", &off, &length)) {
+        f.hmtxOff = off;
+        f.hmtxLen = length;
+    }
+
+    f.ok = true;
+    return f;
+}
+
+// Read a font file and parse it. The I/O is here rather than in the caller
+// because a path is what every caller actually has, and `ui_gl` already holds
+// one per face.
+export function face_load(const string path) -> Face {
+    FsResult<u8[]> r = read_bytes(path);
+    if (r.tag == FsResult<u8[]>::error) {
+        Face f = Face();
+        fail(&f, `could not read {path}: {r.error}`);
+        return f;
+    }
+    return face_parse(r.ok);
+}
+
+// --- cmap --------------------------------------------------------------------
+
+// Codepoint to glyph index, or 0 -- which IS the answer for "not in this font",
+// since glyph 0 is the missing-glyph box by definition and every font has one.
+//
+// Two subtable formats are read, and between them they cover everything a UI
+// meets: format 4 is the segmented BMP mapping every font has, and format 12 is
+// the flat 32-bit one a font needs to reach past U+FFFF. Formats 0, 2, 6 and 13
+// are deliberately absent -- 0 and 6 are byte-era mappings, 2 is CJK
+// legacy-encoding, 13 is a many-to-one used by last-resort fonts -- and a font
+// carrying only those answers 0 for everything rather than being misread.
+export function face_glyph(Face* f, int codepoint) -> int {
+    if (!f.ok || f.cmapOff == u32(0)) { return 0; }
+    size_t base = f.cmapOff;
+    u32 numTables = be_u16(f.data, base + size_t(2));
+
+    // PICK THE BEST SUBTABLE, rather than the first that parses. A font commonly
+    // carries several encodings of the same glyphs -- a Mac-era one and a
+    // Windows one -- and the Windows full-repertoire table is the one that
+    // reaches past the BMP. Preference: (3,10) full > (3,1) BMP > (0,x) Unicode.
+    u32 best = 0;
+    int bestScore = -1;
+    for 0..numTables : i {
+        size_t rec = base + size_t(4) + size_t(i) * size_t(8);
+        u32 plat = be_u16(f.data, rec);
+        u32 enc  = be_u16(f.data, rec + size_t(2));
+        u32 sub  = be_u32(f.data, rec + size_t(4));
+        int score = -1;
+        if (plat == u32(3) && enc == u32(10))     { score = 3; }
+        else if (plat == u32(3) && enc == u32(1)) { score = 2; }
+        else if (plat == u32(0))                  { score = 1; }
+        if (score > bestScore) { bestScore = score; best = sub; }
+    }
+    if (bestScore < 0) { return 0; }
+
+    size_t sub = base + best;
+    u32 format = be_u16(f.data, sub);
+
+    if (format == u32(4)) { return _cmap4(f, sub, codepoint); }
+    if (format == u32(12)) { return _cmap12(f, sub, codepoint); }
+    return 0;
+}
+
+// Format 4: sorted segments, each mapping a contiguous codepoint range either by
+// adding a delta or by indexing into a shared glyph array.
+function _cmap4(Face* f, size_t sub, int codepoint) -> int {
+    // Format 4 addresses 16 bits and nothing else. Anything above the BMP is
+    // simply not in this subtable.
+    if (codepoint < 0 || codepoint > 0xFFFF) { return 0; }
+    u32 cp = codepoint;
+
+    u32 segX2 = be_u16(f.data, sub + size_t(6));
+    if (segX2 == u32(0)) { return 0; }
+    size_t segCount = size_t(segX2) / size_t(2);
+
+    size_t endBase   = sub + size_t(14);
+    size_t startBase = endBase + segX2 + size_t(2);   // + reservedPad
+    size_t deltaBase = startBase + segX2;
+    size_t rangeBase = deltaBase + segX2;
+
+    // Linear over the segments. The table carries binary-search hints and the
+    // segments are sorted, but a face has on the order of a hundred of them and
+    // this is called once per codepoint per atlas miss, not per frame.
+    for 0..segCount : s {
+        size_t at = s * size_t(2);
+        u32 endCode = be_u16(f.data, endBase + at);
+        if (cp > endCode) { continue; }
+        u32 startCode = be_u16(f.data, startBase + at);
+        if (cp < startCode) { return 0; }   // sorted: past it, so absent
+
+        u32 rangeOffset = be_u16(f.data, rangeBase + at);
+        if (rangeOffset == u32(0)) {
+            // The simple arm: add idDelta, modulo 65536.
+            i32 delta = be_i16(f.data, deltaBase + at);
+            i32 g = i32(cp) + delta;
+            return int(g & 0xFFFF);
+        }
+        // THE AWKWARD ARM, and the reason this format has a reputation.
+        // `idRangeOffset` is a byte offset measured FROM ITS OWN SLOT, into the
+        // glyph array that follows the table -- so the address arithmetic has to
+        // start at the slot rather than at the array.
+        size_t slot = rangeBase + at;
+        size_t gi = slot + rangeOffset + size_t(cp - startCode) * size_t(2);
+        u32 g = be_u16(f.data, gi);
+        // A zero here is a real "absent" and must NOT have the delta added:
+        // doing so is the classic misreading, and it hands back a glyph that
+        // renders as some unrelated character.
+        if (g == u32(0)) { return 0; }
+        i32 delta = be_i16(f.data, deltaBase + at);
+        return int((i32(g) + delta) & 0xFFFF);
+    }
+    return 0;
+}
+
+// Format 12: flat groups over the full 32-bit space.
+function _cmap12(Face* f, size_t sub, int codepoint) -> int {
+    if (codepoint < 0) { return 0; }
+    u32 cp = codepoint;
+    u32 nGroups = be_u32(f.data, sub + size_t(12));
+    for 0..nGroups : g {
+        size_t rec = sub + size_t(16) + size_t(g) * size_t(12);
+        u32 first = be_u32(f.data, rec);
+        u32 last  = be_u32(f.data, rec + size_t(4));
+        if (cp < first) { return 0; }        // groups are sorted
+        if (cp > last) { continue; }
+        u32 startGlyph = be_u32(f.data, rec + size_t(8));
+        return int(startGlyph + (cp - first));
+    }
+    return 0;
+}
+
+// --- hmtx --------------------------------------------------------------------
+
+// A glyph's advance width, in font units.
+//
+// THE TAIL OF THE TABLE IS COMPRESSED, which is the one thing about `hmtx`
+// worth knowing: a monospace font stores ONE advance and then says every
+// remaining glyph reuses it. `numberOfHMetrics` is where the pairs stop, and
+// every glyph at or past it takes the last one.
+export function face_advance(Face* f, int glyph) -> i32 {
+    if (!f.ok || f.hmtxOff == u32(0) || f.numHMetrics <= 0) { return 0; }
+    if (glyph < 0) { return 0; }
+    int at = glyph;
+    if (at >= f.numHMetrics) { at = f.numHMetrics - 1; }
+    return i32(be_u16(f.data, f.hmtxOff + size_t(at) * size_t(4)));
+}
+
+// --- scaling -----------------------------------------------------------------
+
+// Font units to pixels at a given em size. The whole reason the fields above are
+// stored unscaled: one face, several sizes, and rounding once per query rather
+// than once at load.
+export function face_scale(Face* f, i32 pixelSize) -> double {
+    if (!f.ok || f.unitsPerEm <= 0) { return 0.0; }
+    return double(pixelSize) / double(f.unitsPerEm);
+}
+
+export function face_px(Face* f, i32 fontUnits, i32 pixelSize) -> i32 {
+    return i32(double(fontUnits) * face_scale(f, pixelSize));
+}
+
+// The line box `hhea` describes, in pixels: ascender up, descender down, plus
+// the gap the designer asked for between lines.
+export function face_line_height(Face* f, i32 pixelSize) -> i32 {
+    if (!f.ok) { return 0; }
+    i32 units = f.ascender - f.descender + f.lineGap;
+    return face_px(f, units, pixelSize);
+}
+
+// =============================================================================
+// OUTLINES
+// =============================================================================
+//
+// A glyph is a set of closed contours of QUADRATIC Beziers, stored in a form
+// built for 1980s memory budgets: coordinates are deltas, the deltas are one
+// byte when they fit, the flags saying which are run-length encoded, and control
+// points are interleaved with anchors in the same array rather than kept apart.
+//
+// The one genuinely surprising rule is IMPLIED ON-CURVE POINTS: two consecutive
+// off-curve points have an on-curve point exactly halfway between them which is
+// never written down. It saves a point per joined curve, and a reader that
+// assumes a strict alternation produces garbage on most round shapes.
+
+// A glyph's outline, in FONT UNITS with y UP -- the file's own coordinate
+// system. Scaling and the flip to y-down happen at rasterization, so one outline
+// serves every pixel size.
+export struct Outline {
+    bool ok;
+    Contour[] contours;
+    i32 xMin;
+    i32 yMin;
+    i32 xMax;
+    i32 yMax;
+    i32 advance;
+};
+
+export function Outline() -> Outline {
+    Outline result;
+    result.ok = false;
+    return result;
+}
+
+// Where glyph `g`'s data sits in `glyf`, via `loca`.
+//
+// `loca` has one MORE entry than there are glyphs, so entry i+1 is the end of
+// glyph i. Equal entries mean an EMPTY glyph -- a space -- which is not an error
+// and must not be read as a zero-length header.
+// EXPORTED because a subsetter copies a glyph's bytes rather than re-encoding its outline:
+// `face_outline` is the lossy view (it drops composite 2x2 transforms and hinting), while
+// the raw span is exactly what has to survive into the output file.
+export function face_glyph_span(Face* f, int g, u32* outStart, u32* outEnd) -> bool {
+    if (!f.ok || f.locaOff == u32(0) || g < 0 || g >= f.numGlyphs) { return false; }
+    size_t at = f.locaOff;
+    if (f.longLoca) {
+        outStart = be_u32(f.data, at + size_t(g) * size_t(4));
+        outEnd   = be_u32(f.data, at + size_t(g + 1) * size_t(4));
+    } else {
+        // The short form stores HALVED offsets, since every glyph is
+        // word-aligned. Forgetting the doubling reads the first half of the
+        // glyph data as though it were all of it.
+        outStart = be_u16(f.data, at + size_t(g) * size_t(2)) * u32(2);
+        outEnd   = be_u16(f.data, at + size_t(g + 1) * size_t(2)) * u32(2);
+    }
+    return true;
+}
+
+const u8 _ON_CURVE   = u8(0x01);
+const u8 _X_SHORT    = u8(0x02);
+const u8 _Y_SHORT    = u8(0x04);
+const u8 _REPEAT     = u8(0x08);
+const u8 _X_SAME_POS = u8(0x10);
+const u8 _Y_SAME_POS = u8(0x20);
+
+function _abs(double v) -> double { return v < 0.0 ? 0.0 - v : v; }
+
+// How finely a quadratic becomes straight segments.
+//
+// Chosen from the curve's size in FONT UNITS rather than in pixels, so one
+// outline serves every size -- which is the reason the outline is kept unscaled.
+// The divisor gives a full-em curve about sixteen segments; past that they are
+// shorter than a pixel at any UI size and cost time for nothing.
+//
+// THIS IS THE "LINE BOIL" KNOB, turned the other way. Coarse flattening is
+// visible faceting, and faceting perturbed per frame is the hand-drawn wobble
+// Tsoding's sowon digits have. Here the same parameter buys stillness.
+function _quad_steps(Face* f, double x0, double y0, double cx, double cy,
+                     double x1, double y1) -> int {
+    double dx = _abs(cx - x0) + _abs(x1 - cx);
+    double dy = _abs(cy - y0) + _abs(y1 - cy);
+    double span = dx > dy ? dx : dy;
+    int n = int(span * 16.0 / double(f.unitsPerEm)) + 2;
+    if (n > 32) { n = 32; }
+    return n;
+}
+
+// Flatten one quadratic onto the end of a contour. The start point is already
+// there; this appends the interior samples and the endpoint.
+function _emit_quad(Contour* c, Face* f, double x0, double y0,
+                    double cx, double cy, double x1, double y1) -> void {
+    int n = _quad_steps(f, x0, y0, cx, cy, x1, y1);
+    for 1..(n + 1) : i {
+        double t = double(i) / double(n);
+        double u = 1.0 - t;
+        double x = u * u * x0 + 2.0 * u * t * cx + t * t * x1;
+        double y = u * u * y0 + 2.0 * u * t * cy + t * t * y1;
+        push(c.pts, Pt(x, y));
+    }
+}
+
+// One SIMPLE glyph (numberOfContours >= 0).
+function _simple_outline(Face* f, size_t at, int numContours, Outline* out) -> bool {
+    size_t p = at + size_t(10);
+
+    i32[] ends;
+    for 0..numContours : i {
+        push(ends, i32(be_u16(f.data, p + size_t(i) * size_t(2))));
+    }
+    p += size_t(numContours) * size_t(2);
+
+    int numPts = numContours > 0 ? int(ends[size_t(numContours - 1)]) + 1 : 0;
+    if (numPts <= 0) { return false; }
+
+    // Skip the hinting bytecode. It is not run: hinting is a per-size program
+    // that nudges points onto the pixel grid and honouring it means implementing
+    // a stack machine. Unhinted with real antialiasing is the modern trade, and
+    // what every macOS renderer does.
+    u32 instrLen = be_u16(f.data, p);
+    p += size_t(2) + size_t(instrLen);
+
+    // Flags, with the run-length encoding expanded.
+    u8[] flags;
+    while (int(len(flags)) < numPts) {
+        if (p >= len(f.data)) { return false; }
+        u8 fl = f.data[p];
+        ++p;
+        push(flags, fl);
+        if ((fl & _REPEAT) != u8(0)) {
+            if (p >= len(f.data)) { return false; }
+            u32 rep = f.data[p];
+            ++p;
+            for 0..rep : k {
+                if (int(len(flags)) >= numPts) { break; }
+                push(flags, fl);
+            }
+        }
+    }
+
+    // X then Y, each a delta chain over every point. The x array must be walked
+    // in full before y begins, because its LENGTH IS NOT STORED -- a coordinate
+    // that repeats the previous one occupies no bytes at all.
+    i32[] xs;
+    i32 x = 0;
+    for 0..numPts : i {
+        u8 fl = flags[size_t(i)];
+        if ((fl & _X_SHORT) != u8(0)) {
+            if (p >= len(f.data)) { return false; }
+            i32 d = i32(u32(f.data[p]));
+            ++p;
+            // With X_SHORT set, X_SAME_POS is a SIGN bit rather than a repeat
+            // flag: set means plus, clear means minus. One bit, two meanings,
+            // chosen by another bit.
+            x += (fl & _X_SAME_POS) != u8(0) ? d : 0 - d;
+        } else if ((fl & _X_SAME_POS) == u8(0)) {
+            x += be_i16(f.data, p);
+            p += size_t(2);
+        }
+        push(xs, x);
+    }
+
+    i32[] ys;
+    i32 y = 0;
+    for 0..numPts : i {
+        u8 fl = flags[size_t(i)];
+        if ((fl & _Y_SHORT) != u8(0)) {
+            if (p >= len(f.data)) { return false; }
+            i32 d = i32(u32(f.data[p]));
+            ++p;
+            y += (fl & _Y_SAME_POS) != u8(0) ? d : 0 - d;
+        } else if ((fl & _Y_SAME_POS) == u8(0)) {
+            y += be_i16(f.data, p);
+            p += size_t(2);
+        }
+        push(ys, y);
+    }
+
+    int first = 0;
+    for 0..numContours : ci {
+        int last = ends[size_t(ci)];
+        if (last < first) { first = last + 1; continue; }
+        int n = last - first + 1;
+        if (n < 2) { first = last + 1; continue; }
+
+        Contour c = Contour();
+
+        // FIND A POINT TO START ON. A contour may begin on an off-curve point,
+        // in which case the real start is the implied midpoint before it.
+        // Beginning naively at index 0 puts a control point where an anchor
+        // belongs and bulges the whole contour.
+        int startIdx = -1;
+        for 0..n : k {
+            if ((flags[size_t(first + k)] & _ON_CURVE) != u8(0)) {
+                startIdx = first + k;
+                break;
+            }
+        }
+        double sx = 0.0;
+        double sy = 0.0;
+        if (startIdx < 0) {
+            // Every point off-curve: a contour of pure curves, which is legal.
+            sx = (double(int(xs[size_t(first)])) + double(int(xs[size_t(last)]))) * 0.5;
+            sy = (double(int(ys[size_t(first)])) + double(int(ys[size_t(last)]))) * 0.5;
+            startIdx = first;
+        } else {
+            sx = int(xs[size_t(startIdx)]);
+            sy = int(ys[size_t(startIdx)]);
+        }
+        push(c.pts, Pt(sx, sy));
+
+        double curX = sx;
+        double curY = sy;
+        bool havePending = false;
+        double pcx = 0.0;
+        double pcy = 0.0;
+
+        // One full lap from the start, wrapping within the contour.
+        for 1..(n + 1) : k {
+            int idx = first + ((startIdx - first) + k) % n;
+            bool on = (flags[size_t(idx)] & _ON_CURVE) != u8(0);
+            double px = int(xs[size_t(idx)]);
+            double py = int(ys[size_t(idx)]);
+
+            if (on) {
+                if (havePending) {
+                    _emit_quad(&c, f, curX, curY, pcx, pcy, px, py);
+                    havePending = false;
+                } else {
+                    push(c.pts, Pt(px, py));
+                }
+                curX = px;
+                curY = py;
+                continue;
+            }
+
+            if (havePending) {
+                // TWO OFF-CURVE POINTS IN A ROW: the anchor between them is
+                // implied at their midpoint and is not stored. This is the rule
+                // a strict-alternation reader gets wrong, and most round shapes
+                // are built this way.
+                double mx = (pcx + px) * 0.5;
+                double my = (pcy + py) * 0.5;
+                _emit_quad(&c, f, curX, curY, pcx, pcy, mx, my);
+                curX = mx;
+                curY = my;
+            }
+            pcx = px;
+            pcy = py;
+            havePending = true;
+        }
+        if (havePending) {
+            _emit_quad(&c, f, curX, curY, pcx, pcy, sx, sy);
+        }
+
+        push(out.contours, c);
+        first = last + 1;
+    }
+    return true;
+}
+
+// A glyph's outline. Empty for a space, which reports `ok` with no contours --
+// an advance and no ink is a perfectly good glyph.
+export function face_outline(Face* f, int glyph) -> Outline {
+    Outline out = Outline();
+    u32 start = 0;
+    u32 end = 0;
+    if (!face_glyph_span(f, glyph, &start, &end)) { return out; }
+    out.advance = face_advance(f, glyph);
+
+    if (end <= start) {
+        out.ok = true;
+        return out;
+    }
+
+    size_t at = size_t(f.glyfOff) + size_t(start);
+    if (at + size_t(10) > len(f.data)) { return out; }
+
+    int numContours = be_i16(f.data, at);
+    out.xMin = be_i16(f.data, at + size_t(2));
+    out.yMin = be_i16(f.data, at + size_t(4));
+    out.xMax = be_i16(f.data, at + size_t(6));
+    out.yMax = be_i16(f.data, at + size_t(8));
+
+    if (numContours >= 0) {
+        out.ok = _simple_outline(f, at, numContours, &out);
+        return out;
+    }
+
+    // A COMPOSITE GLYPH: other glyphs placed by offset. Every accented letter is
+    // built this way, which is why a face has 1780 glyphs and far fewer distinct
+    // shapes.
+    //
+    // OFFSETS ONLY. The format also allows a 2x2 transform per component, for
+    // mirrored and rotated parts; those come out untransformed here. That is
+    // wrong for a handful of glyphs in a handful of faces, and it is recorded as
+    // a limitation rather than pretended away -- Latin and box-drawing use
+    // translation.
+    size_t p = at + size_t(10);
+    bool more = true;
+    while (more) {
+        if (p + size_t(4) > len(f.data)) { return out; }
+        u32 cflags = be_u16(f.data, p);
+        int cglyph = int(be_u16(f.data, p + size_t(2)));
+        p += size_t(4);
+
+        double dx = 0.0;
+        double dy = 0.0;
+        bool wordArgs = (cflags & u32(0x0001)) != u32(0);   // ARG_1_AND_2_ARE_WORDS
+        bool xyValues = (cflags & u32(0x0002)) != u32(0);   // ARGS_ARE_XY_VALUES
+        if (wordArgs) {
+            if (xyValues) {
+                dx = int(be_i16(f.data, p));
+                dy = int(be_i16(f.data, p + size_t(2)));
+            }
+            p += size_t(4);
+        } else {
+            if (xyValues) {
+                // A byte here is SIGNED when it is a coordinate and an unsigned
+                // point index when it is not: same two bytes, different type,
+                // decided by a flag four bits away.
+                u32 b0 = be_u8(f.data, p);
+                u32 b1 = be_u8(f.data, p + size_t(1));
+                dx = int(b0 >= u32(128) ? i32(b0) - 256 : i32(b0));
+                dy = int(b1 >= u32(128) ? i32(b1) - 256 : i32(b1));
+            }
+            p += size_t(2);
+        }
+
+        if ((cflags & u32(0x0008)) != u32(0))      { p += size_t(2); }   // WE_HAVE_A_SCALE
+        else if ((cflags & u32(0x0040)) != u32(0)) { p += size_t(4); }   // X_AND_Y_SCALE
+        else if ((cflags & u32(0x0080)) != u32(0)) { p += size_t(8); }   // TWO_BY_TWO
+
+        // Recurse, then translate. A component may itself be composite.
+        if (cglyph != glyph) {
+            Outline part = face_outline(f, cglyph);
+            if (part.ok) {
+                for 0..len(part.contours) : ci {
+                    Contour moved = Contour();
+                    for 0..len(part.contours[ci].pts) : pi {
+                        Pt q = part.contours[ci].pts[pi];
+                        push(moved.pts, Pt(q.x + dx, q.y + dy));
+                    }
+                    push(out.contours, moved);
+                }
+            }
+        }
+
+        more = (cflags & u32(0x0020)) != u32(0);   // MORE_COMPONENTS
+    }
+    out.ok = true;
+    return out;
+}
+
+// --- rasterization -----------------------------------------------------------
+
+// A rasterized glyph: coverage plus where to put it.
+//
+// `left` and `top` are the offset from the pen position at the BASELINE to the
+// bitmap's top-left corner -- the same contract raylib's `GlyphInfo`
+// offsetX/offsetY use, so swapping one for the other does not also mean
+// rewriting the placement arithmetic.
+export struct RasterGlyph {
+    bool ok;
+    Bitmap bmp;
+    i32 left;
+    i32 top;
+    i32 advance;
+    // A COLOUR glyph's pixels (`face_raster_color`): straight RGBA, `bmp.w * bmp.h * 4`, drawn in
+    // its own colours; `bmp` then holds their alpha. Empty for an ordinary glyph, which is
+    // coverage in `bmp` drawn in the text's colour.
+    u8[] rgba;
+};
+
+export function RasterGlyph() -> RasterGlyph {
+    RasterGlyph result;
+    result.ok = false;
+    return result;
+}
+
+// Rasterize a glyph at a pixel size.
+//
+// THE FLIP HAPPENS HERE. Font units run y-UP from the baseline; a bitmap runs
+// y-DOWN from its top-left corner. Doing it at this boundary rather than inside
+// the rasterizer is what lets `raster` stay a general polygon filler.
+export function face_raster(Face* f, int glyph, i32 pixelSize) -> RasterGlyph {
+    return face_raster_sheared(f, glyph, pixelSize, 0.0);
+}
+
+// The same glyph SHEARED, x moved right by `shear` times its height above the baseline: a
+// synthetic oblique (an italic drawn from the upright face), at about 0.21 (12 degrees) the
+// slant an oblique cut uses. The advance is the upright one, so a line laid out upright is
+// drawn slanted in the same place.
+export function face_raster_sheared(Face* f, int glyph, i32 pixelSize, double shear) -> RasterGlyph {
+    RasterGlyph out = RasterGlyph();
+    if (!f.ok || pixelSize <= 0) { return out; }
+
+    Outline o = face_outline(f, glyph);
+    if (!o.ok) { return out; }
+
+    double s = face_scale(f, pixelSize);
+    out.advance = i32(double(int(o.advance)) * s + 0.5);
+
+    if (len(o.contours) == 0) {
+        out.ok = true;      // a space: no ink, a real advance
+        return out;
+    }
+
+    // The bitmap covers the outline's bounds, rounded OUTWARD. Rounding inward
+    // clips the antialiased edge, and the clipped column is exactly the one
+    // carrying the partial coverage that makes the edge smooth.
+    // Sheared, the box's x reach is set by its corners: the bottom-left one for the left
+    // edge and the top-right one for the right (for a positive shear; the min and max cover
+    // either sign).
+    double ylo = int(o.yMin);
+    double yhi = int(o.yMax);
+    double xlo = double(int(o.xMin)) + (shear * ylo < shear * yhi ? shear * ylo : shear * yhi);
+    double xhi = double(int(o.xMax)) + (shear * ylo > shear * yhi ? shear * ylo : shear * yhi);
+    double x0 = xlo * s;
+    double y0 = ylo * s;
+    double x1 = xhi * s;
+    double y1 = yhi * s;
+    i32 bx = i32(floor(x0));
+    i32 by = i32(floor(y0));
+    i32 bw = i32(ceil(x1)) - bx;
+    i32 bh = i32(ceil(y1)) - by;
+    if (bw <= 0 || bh <= 0) { out.ok = true; return out; }
+
+    // Scale, flip and move into the bitmap's frame in one pass.
+    Contour[] placed;
+    for 0..len(o.contours) : ci {
+        Contour c = Contour();
+        for 0..len(o.contours[ci].pts) : pi {
+            Pt q = o.contours[ci].pts[pi];
+            push(c.pts, Pt((q.x + shear * q.y) * s - double(int(bx)),
+                           double(int(by + bh)) - q.y * s));
+        }
+        push(placed, c);
+    }
+
+    out.bmp = raster_fill(placed, bw, bh);
+    out.left = bx;
+    // `top` measures DOWN from the baseline, so a glyph rising above it has a
+    // negative top -- which is what nearly every glyph does.
+    out.top = 0 - (by + bh);
+    out.ok = true;
+    return out;
+}
+
+// --- colour glyphs: COLR v0 layers in CPAL colours ------------------------------------------
+//
+// An emoji face draws a glyph as a STACK OF OUTLINES, each in a palette colour. COLR version 0
+// is that stack; version 1 adds gradients and transforms, and a v1 table keeps the v0 records
+// for readers that take only those (Segoe UI Emoji has v0 layers for all 3,487 of its emoji).
+// Each layer is an ordinary outline, so it rasterizes like any glyph -- sheared too -- and the
+// layers are composited bottom first.
+
+// Whether `f` colours its glyphs (COLR with a CPAL palette).
+export function face_has_color(Face* f) -> bool {
+    return face_has_table(f, "COLR") && face_has_table(f, "CPAL");
+}
+
+struct _ColorLayer {
+    int glyph;
+    u32 rgba;       // 0xRRGGBBAA
+};
+
+// Glyph `glyph`'s colour layers, bottom first, from COLR's version-0 records; false when it has
+// none. Colours from CPAL palette 0; the foreground entry (0xFFFF) is drawn white.
+function _color_layers(Face* f, int glyph, _ColorLayer[]* out) -> bool {
+    u32 colr = 0;
+    u32 colrLen = 0;
+    u32 cpal = 0;
+    u32 cpalLen = 0;
+    if (!face_table(f, "COLR", &colr, &colrLen) || !face_table(f, "CPAL", &cpal, &cpalLen)) {
+        return false;
+    }
+    size_t c = colr;
+    i64 numBase = be_u16(f.data, c + 2);
+    size_t baseAt = c + be_u32(f.data, c + 4);
+    size_t layerAt = c + be_u32(f.data, c + 8);
+    // The base records are sorted by glyph id.
+    i64 lo = 0;
+    i64 hi = numBase - 1;
+    i64 found = -1;
+    while (lo <= hi) {
+        i64 mid = (lo + hi) / 2;
+        i64 gid = be_u16(f.data, baseAt + size_t(mid) * 6);
+        if (gid == i64(glyph)) { found = mid; break; }
+        if (gid < i64(glyph)) { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    if (found < 0) { return false; }
+    size_t rec = baseAt + size_t(found) * 6;
+    u32 first = be_u16(f.data, rec + 2);
+    u32 count = be_u16(f.data, rec + 4);
+
+    size_t p = cpal;
+    u32 entries = be_u16(f.data, p + 2);
+    size_t colorsAt = p + be_u32(f.data, p + 8);
+    u32 palette0 = be_u16(f.data, p + 12);
+    for 0..count : k {
+        size_t lr = layerAt + size_t(first + k) * 4;
+        _ColorLayer l;
+        l.glyph = int(be_u16(f.data, lr));
+        u32 index = be_u16(f.data, lr + 2);
+        l.rgba = 0xFFFFFFFF;
+        if (index != u32(0xFFFF) && index < entries) {
+            // A colour record is B, G, R, A.
+            size_t cr = colorsAt + size_t(palette0 + index) * 4;
+            l.rgba = (be_u8(f.data, cr + 2) << 24) | (be_u8(f.data, cr + 1) << 16)
+                   | (be_u8(f.data, cr) << 8) | be_u8(f.data, cr + 3);
+        }
+        out.push(l);
+    }
+    return out.len() > 0;
+}
+
+// Glyph `glyph` in its own colours: its layers rasterized (sheared like `face_raster_sheared`)
+// and composited bottom first into `rgba`, with `bmp` the composite's alpha. Not `ok` when the
+// glyph has no colour layers, so a caller falls back to the ordinary raster.
+export function face_raster_color(Face* f, int glyph, i32 pixelSize, double shear) -> RasterGlyph {
+    RasterGlyph out = RasterGlyph();
+    _ColorLayer[] layers;
+    if (!f.ok || pixelSize <= 0 || !_color_layers(f, glyph, &layers)) { return out; }
+    out.advance = i32(double(int(face_advance(f, glyph))) * face_scale(f, pixelSize) + 0.5);
+
+    RasterGlyph[] parts;
+    i32 x0 = 1 << 30;
+    i32 y0 = 1 << 30;
+    i32 x1 = 0 - (1 << 30);
+    i32 y1 = 0 - (1 << 30);
+    for layers : l {
+        RasterGlyph r = face_raster_sheared(f, l.glyph, pixelSize, shear);
+        if (r.ok && r.bmp.w > 0 && r.bmp.h > 0) {
+            if (r.left < x0) { x0 = r.left; }
+            if (r.top < y0) { y0 = r.top; }
+            if (r.left + r.bmp.w > x1) { x1 = r.left + r.bmp.w; }
+            if (r.top + r.bmp.h > y1) { y1 = r.top + r.bmp.h; }
+        }
+        parts.push(r);
+    }
+    out.ok = true;
+    if (x1 <= x0 || y1 <= y0) { return out; }    // no ink: an advance alone
+
+    i32 w = x1 - x0;
+    i32 h = y1 - y0;
+    out.bmp = Bitmap(w, h);
+    resize(out.rgba, size_t(w) * size_t(h) * 4);
+    for 0..parts.len() : k {
+        RasterGlyph* part = &parts[k];
+        if (!part.ok || part.bmp.w <= 0) { continue; }
+        u32 col = layers[k].rgba;
+        double sr = double((col >> 24) & u32(255));
+        double sg = double((col >> 16) & u32(255));
+        double sb = double((col >> 8) & u32(255));
+        double alpha = double(col & u32(255)) / 255.0;
+        for 0..part.bmp.h : yy {
+            for 0..part.bmp.w : xx {
+                u8 cov = bitmap_at(&part.bmp, xx, yy);
+                if (cov == u8(0)) { continue; }
+                i32 dx = part.left - x0 + xx;
+                i32 dy = part.top - y0 + yy;
+                size_t at = (size_t(dy) * size_t(w) + dx) * 4;
+                // SOURCE OVER, straight alpha: the layer at its coverage over what is below.
+                double sa = double(cov) / 255.0 * alpha;
+                double da = double(out.rgba[at + 3]) / 255.0;
+                double oa = sa + da * (1.0 - sa);
+                if (oa <= 0.0) { continue; }
+                double keep = da * (1.0 - sa);
+                out.rgba[at]     = u8((sr * sa + double(out.rgba[at]) * keep) / oa + 0.5);
+                out.rgba[at + 1] = u8((sg * sa + double(out.rgba[at + 1]) * keep) / oa + 0.5);
+                out.rgba[at + 2] = u8((sb * sa + double(out.rgba[at + 2]) * keep) / oa + 0.5);
+                out.rgba[at + 3] = u8(oa * 255.0 + 0.5);
+                out.bmp.cov[size_t(dy) * size_t(w) + dx] = out.rgba[at + 3];
+            }
+        }
+    }
+    out.left = x0;
+    out.top = y0;
+    return out;
+}

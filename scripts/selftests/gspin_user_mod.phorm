@@ -1,0 +1,8 @@
+// actor_preempt_spec_chain_selftest's actor-less user: its plain compile builds gs_outer<int> and
+// gs_inner<int>, so its charging build is served gs_outer<int> already pipelined -- a
+// specialization with no loop that leads to one.
+import gspin_mod;
+
+export #noinline function gu_run(int n) -> int {
+    return gs_outer(n);
+}

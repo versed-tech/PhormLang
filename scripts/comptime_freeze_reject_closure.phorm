@@ -1,0 +1,19 @@
+// Spec repro -- comptime value materialization (NEGATIVE test).
+// Acceptance: a `#run` result holding a closure / function_ptr /
+// global-address (a non-owned, boundary-crossing code pointer) is
+// REJECTED with a clear diagnostic -- never silently miscompiled.
+//
+// Expected: compilation fails with a targeted message (e.g. "comptime
+// value holds a non-owned/code pointer; not freezable"). It must NOT
+// crash and must NOT produce a running binary.
+
+function build() -> closure() -> int {
+    int captured = 7;
+    return closure() -> int { return captured; };
+}
+
+closure() -> int Gbad = #run { return build(); };
+
+function main() -> int {
+    return Gbad();   // unreachable: compilation must fail before this
+}

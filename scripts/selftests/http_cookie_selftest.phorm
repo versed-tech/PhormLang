@@ -1,0 +1,95 @@
+// http_cookie_selftest.phorm -- webclient's cookie jar against webserver over a
+// loopback socket: cookies set across a chain of redirects, one replaced and one
+// deleted on the way, reach the last hop and the next request.
+//
+// A site whose form needs its session cookie back (a GET for the form, a POST, a
+// redirect to the result) cannot be read without this. Each response here sets
+// more than one cookie, so it also covers a header that repeats: last-write-wins
+// would keep only one Set-Cookie.
+//
+// Run: phorm scripts/selftests/http_cookie_selftest.phorm
+import array;
+import string;
+import optional;
+import webserver;
+import webclient;
+import http_proto;
+import thread;
+import io;
+import loopback_server;
+
+function _login(HttpRequestView req) -> HttpResponse {
+    HttpResponse r = redirect("/next");
+    add_header(&r, "Set-Cookie", "session=abc; Path=/; HttpOnly");
+    add_header(&r, "Set-Cookie", "token=t1");
+    add_header(&r, "Set-Cookie", "gone=x");
+    return r;
+}
+
+// Replaces one cookie and deletes another (Max-Age=0, RFC 6265 section 5.2.2).
+function _next(HttpRequestView req) -> HttpResponse {
+    HttpResponse r = redirect("/echo");
+    add_header(&r, "Set-Cookie", "token=t2; Secure");
+    add_header(&r, "Set-Cookie", "gone=; Max-Age=0");
+    return r;
+}
+
+// The Cookie header the request carried, or "none".
+function _echo(HttpRequestView req) -> HttpResponse {
+    string_view? c = get_header(&req, "Cookie");
+    if (c.tag == Optional<string_view>::value) { return ok(to_string(c.value)); }
+    return ok("none");
+}
+
+function main() -> int {
+    Route[] routes;
+    push(routes, get("/login", _login));
+    push(routes, get("/next", _next));
+    push(routes, get("/echo", _echo));
+    int port = 0;
+    Thread srv = serve_loopback(routes, &port);
+    if (srv.tag != Thread::ok || port == 0) { print("FAIL: the server did not start"); return 1; }
+    string base = `http://127.0.0.1:{port}`;
+    int bad = 0;
+
+    // Without a jar nothing is sent back: the redirects are followed, the cookies dropped.
+    HttpResult<HttpResponse> plain = http_get(`{base}/login`);
+    if (plain.tag == HttpResult<HttpResponse>::error) {
+        print(`FAIL: plain request: {plain.error}`);
+        ++bad;
+    } else if (plain.ok.body != "none") {
+        print(`FAIL: without a jar the last hop saw cookies: {plain.ok.body}`);
+        ++bad;
+    }
+
+    // With one, each hop's cookies go to the next: token replaced in place, gone deleted.
+    CookieJar jar;
+    HttpRequest login;
+    login.method = "GET";
+    login.url = `{base}/login`;
+    HttpResult<HttpResponse> r = http_send_with_cookies(&jar, login, 5);
+    string want = "session=abc; token=t2";
+    if (r.tag == HttpResult<HttpResponse>::error) {
+        print(`FAIL: request with a jar: {r.error}`);
+        ++bad;
+    } else {
+        print(`last hop saw: {r.ok.body}`);
+        if (r.ok.body != want) { print(`FAIL: expected '{want}'`); ++bad; }
+    }
+    if (cookie_header(&jar) != want) { print(`FAIL: the jar holds '{cookie_header(&jar)}'`); ++bad; }
+
+    // And to a later request.
+    HttpRequest again;
+    again.method = "GET";
+    again.url = `{base}/echo`;
+    HttpResult<HttpResponse> r2 = http_send_with_cookies(&jar, again, 5);
+    if (r2.tag == HttpResult<HttpResponse>::error || r2.ok.body != want) {
+        print("FAIL: a later request did not carry the jar's cookies");
+        ++bad;
+    }
+
+    request_shutdown();
+    join(srv.ok);
+    if (bad == 0) { print("http_cookie: all checks passed"); }
+    return bad;
+}

@@ -1,0 +1,556 @@
+% Chapter 2: Lexical Structure
+
+\chapter{Lexical Structure}
+\label{ch:lexical}
+
+This chapter describes the lexical structure of Phorm, including tokens,
+identifiers, literals, keywords, and operators.
+
+\section{Source Code Representation}
+
+Phorm source code consists of Unicode characters encoded in UTF-8. The basic
+lexical unit is the \textit{token}.
+
+\subsection{Tokens}
+
+A token is the smallest meaningful unit in Phorm. Tokens include:
+
+\begin{itemize}
+    \item Identifiers
+    \item Keywords
+    \item Literals (integer, floating-point, character, string)
+    \item Operators
+    \item Punctuation (parentheses, braces, semicolons, etc.)
+\end{itemize}
+
+Whitespace (spaces, tabs, newlines) separates tokens but is otherwise ignored
+except within string and character literals.
+
+\section{Comments}
+
+Phorm supports two styles of comments:
+
+\subsection{Line Comments}
+
+Line comments begin with \texttt{//} and continue to the end of the line:
+
+\begin{lstlisting}
+// This is a line comment
+int x = 42;  // Comments can appear after code
+\end{lstlisting}
+
+\subsection{Block Comments}
+
+Block comments begin with \texttt{/*} and end with \texttt{*/}, and may span
+multiple lines:
+
+\begin{lstlisting}
+/* This is a block comment
+   spanning multiple lines */
+int y = /* inline comment */ 10;
+\end{lstlisting}
+
+Block comments do not nest in the current implementation.
+
+\section{Identifiers}
+
+An identifier is a name used to identify a variable, function, type, or other
+program entity.
+
+\subsection{Identifier Syntax}
+
+Identifiers must:
+\begin{itemize}
+    \item Start with a letter (a-z, A-Z) or underscore (\_)
+    \item Contain only letters, digits (0-9), and underscores
+    \item Not be a reserved keyword
+\end{itemize}
+
+\textbf{Grammar:}
+\begin{verbatim}
+identifier ::= (letter | '_') (letter | digit | '_')*
+letter     ::= 'a'..'z' | 'A'..'Z'
+digit      ::= '0'..'9'
+\end{verbatim}
+
+\subsection{Valid Identifiers}
+
+\begin{lstlisting}
+x
+counter
+_private
+userName
+calculate_distance
+Point2D
+\end{lstlisting}
+
+\subsection{Invalid Identifiers}
+
+\begin{lstlisting}
+2fast        // Cannot start with digit
+my-var       // Hyphen not allowed
+class        // Reserved keyword
+\end{lstlisting}
+
+\section{Keywords}
+
+Keywords are reserved identifiers with special meaning in the language. They
+cannot be used as identifiers.
+
+\subsection{Keyword List}
+
+\begin{longtable}{lll}
+\toprule
+\textbf{Control Flow} & \textbf{Declarations} & \textbf{Types} \\
+\midrule
+\texttt{if} & \texttt{function} & \texttt{int} \\
+\texttt{else} & \texttt{struct} & \texttt{float} \\
+\texttt{unless} & \texttt{enum} & \texttt{double} \\
+\texttt{while} & \texttt{lambda} & \texttt{char} \\
+\texttt{until} & \texttt{destructor} & \texttt{bool} \\
+\texttt{do} & & \texttt{void} \\
+\texttt{for} & \textbf{Other} & \texttt{auto} \\
+\texttt{break} & \texttt{return} & \\
+\texttt{continue} & \texttt{with} & \\
+& \texttt{const} & \\
+& \texttt{null} & \\
+& \texttt{true} & \\
+& \texttt{false} & \\
+& \texttt{this} & \\
+\bottomrule
+\end{longtable}
+
+\textbf{No \texttt{constructor} keyword.} A constructor is a function
+whose name matches a registered type and whose return type is that
+type (\texttt{function StructName(...) -> StructName \{ ... \}}); the
+compiler classifies it as a constructor at name-resolution time. See
+Chapter~\ref{ch:functions} for details. \texttt{this} is reserved for
+the implicit value-receiver inside a \texttt{destructor T \{ ... \}}
+body.
+
+\textbf{Note:} The \textbf{Types} column lists the built-in primitive
+type names. Type names that \emph{look} built-in but are \emph{not}
+keywords --- \texttt{string}, \texttt{Array<T>}, \texttt{umap<K,V>},
+\texttt{oset<T>}, etc. --- are module-defined structs (e.g.\ \texttt{string}
+and \texttt{Array<T>} live in modules \texttt{string} / \texttt{array}),
+recognized through the type registry, not the lexer. (String literals
+\texttt{"..."} have type \texttt{char*} and implicitly construct a
+\texttt{string} via a converting constructor where one is expected ---
+see the \emph{String Literals} subsection below.)
+
+See Appendix~\ref{app:keywords} for complete keyword descriptions.
+
+\section{Literals}
+
+Literals represent constant values of various types.
+
+\subsection{Integer Literals}
+
+Integer literals represent whole numbers in decimal, octal, or hexadecimal notation:
+
+\begin{lstlisting}
+42          // Decimal
+0           // Zero
+-100        // Negative (unary minus operator)
+0xFF        // Hexadecimal (255)
+0x1A2B      // Hexadecimal (6699)
+010         // Octal (8) -- warns
+\end{lstlisting}
+
+Integer literals infer their type from context. Without context, they default to \texttt{int}.
+
+As in C, a leading \texttt{0} makes an integer literal \emph{octal}. Because that
+silently changes the number for a reader who did not intend it, the compiler warns
+on every octal literal whose octal and decimal readings differ (\texttt{010} is 8;
+\texttt{00} through \texttt{07} read the same in both bases and do not warn). A digit
+\texttt{8} or \texttt{9} in an octal literal is an error. A floating-point literal
+is always decimal: \texttt{09.5} is 9.5.
+
+\textbf{Grammar:}
+\begin{verbatim}
+integer-literal ::= decimal-literal | octal-literal | hex-literal
+decimal-literal ::= '0' | nonzero-digit digit*
+octal-literal   ::= '0' octal-digit+
+hex-literal     ::= '0' ('x' | 'X') hex-digit+
+nonzero-digit   ::= '1'..'9'
+octal-digit     ::= '0'..'7'
+hex-digit       ::= digit | 'a'..'f' | 'A'..'F'
+\end{verbatim}
+
+\textbf{Note:} Binary literals (\texttt{0b...}) are planned but not yet implemented.
+
+\subsection{Floating-Point Literals}
+
+Floating-point literals represent real numbers:
+
+\begin{lstlisting}
+3.14        // Double precision
+2.0
+0.001
+\end{lstlisting}
+
+Floating-point literals infer their type from context, as integer literals do: a
+declaration or parameter of a floating type gives the literal that type
+(\texttt{float y = 3.14;}), and so does the floating operand beside it in an expression
+(\texttt{a * 0.5 - 6.0} on a \texttt{float} \texttt{a} is \texttt{float} arithmetic). A
+signed literal (\texttt{-3.0}) is a literal all the same. Without context, they default to
+\texttt{double} (64-bit IEEE 754).
+
+\textbf{Grammar:}
+\begin{verbatim}
+float-literal ::= digit+ '.' digit+ (exponent)?
+exponent      ::= ('e' | 'E') ('+' | '-')? digit+
+\end{verbatim}
+
+Scientific notation (e.g., \texttt{1.23e-4}) is supported.
+
+\subsection{Character Literals}
+
+Character literals represent single characters enclosed in single quotes:
+
+\begin{lstlisting}
+'a'
+'Z'
+'0'
+'\n'        // Newline
+'\t'        // Tab
+'\\'        // Backslash
+'\''        // Single quote
+\end{lstlisting}
+
+Character literals are of type \texttt{char} (8-bit ASCII character).
+
+\textbf{Escape Sequences:}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Sequence} & \textbf{Meaning} \\
+\midrule
+\texttt{\textbackslash n} & Newline (line feed) \\
+\texttt{\textbackslash r} & Carriage return \\
+\texttt{\textbackslash t} & Horizontal tab \\
+\texttt{\textbackslash\textbackslash} & Backslash \\
+\texttt{\textbackslash'} & Single quote \\
+\texttt{\textbackslash"} & Double quote \\
+\texttt{\textbackslash 0} & Null character \\
+\texttt{\textbackslash`}, \texttt{\textbackslash\{}, \texttt{\textbackslash\}} & Backtick, braces (for interpolated literals) \\
+\texttt{\textbackslash x}\textit{HH} & The byte with hex value \textit{HH} (exactly two digits) \\
+\texttt{\textbackslash u\{}\textit{H\ldots}\texttt{\}} & A Unicode scalar value (1--6 hex digits), as its UTF-8 bytes \\
+\bottomrule
+\end{tabular}
+\caption{Character escape sequences}
+\end{table}
+
+\texttt{\textbackslash x} gives any byte, including one that is not well-formed UTF-8 (a lone
+continuation byte, a truncated sequence) -- the way to write such input on purpose.
+\texttt{\textbackslash u\{\ldots\}} rejects a surrogate (D800--DFFF) and a value above 10FFFF,
+and writes one to four bytes: \texttt{"\textbackslash u\{430\}"} is the two bytes
+\texttt{D0 B0}. A character literal is one byte, so in one \texttt{\textbackslash u\{\ldots\}}
+must be at most \texttt{7F}.
+
+\subsection{String Literals}
+
+String literals represent sequences of characters enclosed in double quotes:
+
+\begin{lstlisting}
+"Hello, World!"
+"Phorm Language"
+""              // Empty string
+"Line 1\nLine 2"
+\end{lstlisting}
+
+String literals are of type \texttt{char*} (pointer to null-terminated read-only character data). They implicitly convert to \texttt{string} when assigned to a \texttt{string} variable or passed where a \texttt{string} is expected.
+
+String literals support the same escape sequences as character literals.
+
+\subsubsection{Adjacent Literal Concatenation}
+
+Two or more string literals separated only by whitespace form a single literal,
+as in C:
+
+\begin{lstlisting}
+char* greeting = "Hello, " "World!";       // "Hello, World!"
+
+char* usage = "usage: phorm [options] FILE\n"
+              "  -O<n>   optimization level\n"
+              "  -e EXPR evaluate EXPR\n";
+\end{lstlisting}
+
+The join happens at parse time, before any value exists: the pieces are never
+separate strings, so there is no allocation and no runtime concatenation, and
+the result is a single read-only entry indistinguishable from the same text
+written as one piece. Escape sequences are resolved per piece and survive the
+join. The purpose is breaking a long literal across source lines without either
+an over-long line or a runtime call.
+
+Only plain literals join. An interpolated (backtick) literal is a different
+token that produces a \texttt{string} rather than a \texttt{char*}, so it never
+merges with an adjacent string literal.
+
+Note the hazard this inherits from C: because the separator is nothing at all, a
+\emph{missing} comma in a list is silently valid and yields one element fewer.
+
+\begin{lstlisting}
+char*<3> a = ["x", "y", "z"];    // three elements
+char*<3> b = ["x", "y" "z"];     // TWO: "x" and "yz"
+\end{lstlisting}
+
+\subsection{Interpolated String Literals}
+
+Interpolated strings use backticks and allow embedded expressions:
+
+\begin{lstlisting}
+`Hello {name}!`
+`The sum is {a + b}`
+`Value: {x}, Double: {x * 2}`
+\end{lstlisting}
+
+\textbf{Syntax:}
+\begin{itemize}
+    \item Delimited by backticks (\texttt{`})
+    \item Expressions inside \texttt{\{...\}} are evaluated and converted to strings
+    \item Use \texttt{\{\{} to produce a literal \texttt{\{}
+\end{itemize}
+
+\textbf{Desugaring:}
+
+Backtick interpolation is not a built-in lexer or parser form---it is the
+\texttt{string} module's bare no-prefix \texttt{\#literal} handler (defined in
+\texttt{string.phorm}; see the compile-time chapter). The handler expands each
+backtick literal at compile time into a block expression that concatenates the
+literal text segments with \texttt{to\_string} of each interpolated expression:
+
+\begin{lstlisting}
+// Source:
+string msg = `Hello {name}, you are {age} years old`;
+
+// Expands to (block-local __fs):
+string msg = {
+    string __fs = "";
+    __fs += "Hello ";
+    __fs += to_string(name);
+    __fs += ", you are ";
+    __fs += to_string(age);
+    __fs += " years old";
+    __fs
+};
+\end{lstlisting}
+
+\textbf{Escape Sequences:}
+\begin{lstlisting}
+`Use {{braces}} like this`  // Result: "Use {braces} like this"
+\end{lstlisting}
+
+\textbf{Nested Expressions:}
+
+Expressions can contain nested braces (e.g., map access):
+\begin{lstlisting}
+`Value: {get(myMap, "key")}`
+\end{lstlisting}
+
+\subsection{Boolean Literals}
+
+Boolean literals represent truth values:
+
+\begin{lstlisting}
+true        // Boolean true (1)
+false       // Boolean false (0)
+\end{lstlisting}
+
+Boolean literals are of type \texttt{bool}.
+
+\subsection{Null Literal}
+
+The null literal represents a null pointer:
+
+\begin{lstlisting}
+null        // Null pointer
+\end{lstlisting}
+
+The \texttt{null} literal has context-sensitive typing, similar to C++'s
+\texttt{nullptr}. Its type is inferred from context, defaulting to
+\texttt{void*} when no context is available.
+
+\section{Operators}
+
+Phorm supports a rich set of operators for various operations. Operators are
+classified into several categories.
+
+\subsection{Arithmetic Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operator} & \textbf{Meaning} & \textbf{Example} \\
+\midrule
+\texttt{+} & Addition & \texttt{a + b} \\
+\texttt{-} & Subtraction & \texttt{a - b} \\
+\texttt{*} & Multiplication & \texttt{a * b} \\
+\texttt{/} & Division & \texttt{a / b} \\
+\texttt{\%} & Modulo & \texttt{a \% b} \\
+\texttt{-} & Negation (unary) & \texttt{-a} \\
+\bottomrule
+\end{tabular}
+\caption{Arithmetic operators}
+\end{table}
+
+\subsection{Comparison Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operator} & \textbf{Meaning} & \textbf{Example} \\
+\midrule
+\texttt{==} & Equal to & \texttt{a == b} \\
+\texttt{!=} & Not equal to & \texttt{a != b} \\
+\texttt{<} & Less than & \texttt{a < b} \\
+\texttt{<=} & Less than or equal & \texttt{a <= b} \\
+\texttt{>} & Greater than & \texttt{a > b} \\
+\texttt{>=} & Greater than or equal & \texttt{a >= b} \\
+\bottomrule
+\end{tabular}
+\caption{Comparison operators}
+\end{table}
+
+\subsection{Logical Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operator} & \textbf{Meaning} & \textbf{Example} \\
+\midrule
+\texttt{\&\&} & Logical AND & \texttt{a \&\& b} \\
+\texttt{||} & Logical OR & \texttt{a || b} \\
+\texttt{!} & Logical NOT & \texttt{!a} \\
+\bottomrule
+\end{tabular}
+\caption{Logical operators}
+\end{table}
+
+\subsection{Bitwise Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operator} & \textbf{Meaning} & \textbf{Example} \\
+\midrule
+\texttt{\&} & Bitwise AND & \texttt{a \& b} \\
+\texttt{|} & Bitwise OR & \texttt{a | b} \\
+\texttt{\^{}} & Bitwise XOR & \texttt{a \^{} b} \\
+\texttt{\~{}} & Bitwise NOT & \texttt{\~{}a} \\
+\texttt{<<} & Left shift & \texttt{a << b} \\
+\texttt{>>} & Right shift & \texttt{a >> b} \\
+\bottomrule
+\end{tabular}
+\caption{Bitwise operators}
+\end{table}
+
+\subsection{Assignment Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operator} & \textbf{Meaning} & \textbf{Example} \\
+\midrule
+\texttt{=} & Assignment & \texttt{a = b} \\
+\texttt{+=} & Add and assign & \texttt{a += b} \\
+\texttt{-=} & Subtract and assign & \texttt{a -= b} \\
+\texttt{*=} & Multiply and assign & \texttt{a *= b} \\
+\texttt{/=} & Divide and assign & \texttt{a /= b} \\
+\texttt{\%=} & Modulo and assign & \texttt{a \%= b} \\
+\bottomrule
+\end{tabular}
+\caption{Assignment operators}
+\end{table}
+
+\subsection{Pointer Operators}
+
+Phorm provides explicit operators for pointer arithmetic, distinguished from
+value operations by the \texttt{@} symbol:
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operator} & \textbf{Meaning} & \textbf{Example} \\
+\midrule
+\texttt{\&} & Address-of & \texttt{\&x} \\
+\texttt{*} & Dereference & \texttt{*p} \\
+\texttt{+@} & Pointer addition & \texttt{p +@ 3} \\
+\texttt{-@} & Pointer subtraction & \texttt{p -@ 2} \\
+\texttt{=@} & Pointer assignment & \texttt{p =@ q} \\
+\texttt{+=@} & Pointer increment & \texttt{p +=@ 1} \\
+\texttt{-=@} & Pointer decrement & \texttt{p -=@ 1} \\
+\texttt{++@} & Prefix pointer increment & \texttt{++@p} \\
+\texttt{-{}-@} & Prefix pointer decrement & \texttt{-{}-@p} \\
+\texttt{@++} & Postfix pointer increment & \texttt{p@++} \\
+\texttt{@-{}-} & Postfix pointer decrement & \texttt{p@-{}-} \\
+\texttt{==@} & Pointer equality & \texttt{p ==@ q} \\
+\texttt{!=@} & Pointer inequality & \texttt{p !=@ q} \\
+\texttt{<@} & Pointer less than & \texttt{p <@ q} \\
+\texttt{<=@} & Pointer less or equal & \texttt{p <=@ q} \\
+\texttt{>@} & Pointer greater than & \texttt{p >@ q} \\
+\texttt{>=@} & Pointer greater or equal & \texttt{p >=@ q} \\
+\bottomrule
+\end{tabular}
+\caption{Pointer operators}
+\end{table}
+
+\subsection{Increment and Decrement}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operator} & \textbf{Meaning} & \textbf{Example} \\
+\midrule
+\texttt{++} & Prefix increment & \texttt{++x} \\
+\texttt{-{}-} & Prefix decrement & \texttt{-{}-x} \\
+\texttt{++} & Postfix increment & \texttt{x++} \\
+\texttt{-{}-} & Postfix decrement & \texttt{x-{}-} \\
+\bottomrule
+\end{tabular}
+\caption{Increment and decrement operators}
+\end{table}
+
+\subsection{Other Operators}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Operator} & \textbf{Meaning} & \textbf{Example} \\
+\midrule
+\texttt{.} & Member access & \texttt{obj.field} \\
+\texttt{[]} & Array subscript & \texttt{arr[i]} \\
+\texttt{()} & Function call & \texttt{func(args)} \\
+\bottomrule
+\end{tabular}
+\caption{Access and call operators}
+\end{table}
+
+\section{Punctuation}
+
+Punctuation tokens delimit and structure code:
+
+\begin{itemize}
+    \item \texttt{;} --- Statement terminator
+    \item \texttt{,} --- Separator (parameters, arguments, elements)
+    \item \texttt{:} --- Type annotation, range separator
+    \item \texttt{\{} \texttt{\}} --- Block delimiters
+    \item \texttt{(} \texttt{)} --- Expression grouping, parameter lists
+    \item \texttt{[} \texttt{]} --- Array literals, indexing
+    \item \texttt{->} --- Function return type
+\end{itemize}
+
+\section{Operator Precedence}
+
+See Appendix~\ref{app:operators} for complete operator precedence and
+associativity tables.

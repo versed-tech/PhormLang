@@ -1,0 +1,33 @@
+// Regression: `move()` out of a `T&&` whose T is an OWNING buffer of 8 bytes crashed in
+// all five configurations. `int[]<1>` is one Array handle: address-carried (a buffer's
+// value is its address) but 8 bytes, and the move chose between its aggregate and
+// small-handle paths by `size > 8` -- so the 8 bytes were loaded as a "handle" and then
+// used as the buffer's address. `push(Array<T>, T&&)` is this shape for T = int[]<1>.
+import array;
+import testkit;
+
+function mk(int a, int b) -> int[]<1> {
+    int[]<1> r;
+    push(r[0], a);
+    push(r[0], b);
+    return r;
+}
+function total(int[]<1> v) -> int {
+    int s = 0;
+    for (size_t k = 0; k < len(v[0]); ++k) { s += v[0][k]; }
+    return s;
+}
+function takeMove(int[]<1>&& v) -> int {
+    int[]<1> mine = move(v);
+    return total(mine);
+}
+
+function main() -> int {
+    int fails = 0;
+    int[]<1> c = mk(10, 20);
+    fails += eq_i("move out of an int[]<1>&& parameter", takeMove(move(c)), 30);
+    int[]<1> a = mk(3, 4);
+    int[]<1> b = move(a);
+    fails += eq_i("move of an int[]<1> local", total(b), 7);
+    return fails;
+}

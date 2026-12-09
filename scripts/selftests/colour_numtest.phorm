@@ -1,0 +1,144 @@
+// Self-test: colour module. Every conversion and its inverse, f64 and f32, against correctly
+// rounded rows (colour_ref.phorm, tools/gen_colour_ref.py, mpmath at 300 bits), as the largest
+// ulp distance per component -- or, for a component whose terms cancel (a*, b*, Cb, Cr of a grey),
+// within a few epsilons of the terms' summed magnitude; the buffer over many colours against the
+// same colours one at a time, bit for bit; the sRGB transfer per value; and round trips.
+import colour;
+import colour_ref;
+import memory;
+import string;
+import testkit;
+import ulp_rows;   // check, ulps
+
+// The conversion over `rows` rows of (3 input bits, 3 correctly rounded results, 3 scales).
+function<T, B> check_colours(const B* ref, i64 rows, const char* name, i64 bound, T tol,
+                             function_ptr(i64, const T*, T*) -> void f) -> int {
+    T* x = alloc(rows * 3 * i64(sizeof<T>()));
+    T* y = alloc(rows * 3 * i64(sizeof<T>()));
+    T* one = alloc(3 * i64(sizeof<T>()));
+    for 0..rows : i {
+        for 0..i64(3) : k { x[3 * i + k] = bit_cast<T>(ref[9 * i + k]); }
+    }
+    f(rows, x, y);
+    i64 worst = 0;
+    i64 at = 0;
+    i64 off = 0;
+    i64 scaled = 0;
+    i64 split = 0;
+    for 0..rows : i {
+        f(1, x +@ 3 * i, one);
+        for 0..i64(3) : k {
+            const T got = y[3 * i + k];
+            if (bit_cast<B>(got) != bit_cast<B>(one[k])) { ++split; }
+            const i64 u = ulps<T, B>(got, ref[9 * i + 3 + k]);
+            if (u != 0) { ++off; }
+            const T err = got - bit_cast<T>(ref[9 * i + 3 + k]);
+            if (u > bound && (err < T(0.0) ? -err : err) <= tol * bit_cast<T>(ref[9 * i + 6 + k])) {
+                ++scaled;
+                continue;
+            }
+            if (u > worst) { worst = u; at = i; }
+        }
+    }
+    const string near = scaled > 0 ? ` ({scaled} more within {tol} of the terms' size)` : string("");
+    print(`  {name}: {off} of {rows * 3} components not correctly rounded, max {worst} ulp at ({x[3 * at]}, {x[3 * at + 1]}, {x[3 * at + 2]}){near}`);
+    free(x);
+    free(y);
+    free(one);
+    int fails = 0;
+    fails += eq_i(`{name}: many colours give each colour's bits`, int(split), 0);
+    fails += ok(`{name}: within {bound} ulp of correctly rounded`, worst <= bound);
+    return fails;
+}
+
+#noinline function lin1(double x) -> double { double y = 0.0; srgb_to_linear(1, &x, &y); return y; }
+#noinline function lin1f(float x) -> float { float y = 0.0f; srgb_to_linear(1, &x, &y); return y; }
+#noinline function enc1(double x) -> double { double y = 0.0; linear_to_srgb(1, &x, &y); return y; }
+#noinline function enc1f(float x) -> float { float y = 0.0f; linear_to_srgb(1, &x, &y); return y; }
+#noinline function lin_n(i64 n, const double* x, double* y) -> void { srgb_to_linear(n, x, y); }
+#noinline function lin_nf(i64 n, const float* x, float* y) -> void { srgb_to_linear(n, x, y); }
+#noinline function enc_n(i64 n, const double* x, double* y) -> void { linear_to_srgb(n, x, y); }
+#noinline function enc_nf(i64 n, const float* x, float* y) -> void { linear_to_srgb(n, x, y); }
+
+#noinline function lind1(double x) -> double { double y = 0.0; srgb_to_linear_deriv(1, &x, &y); return y; }
+#noinline function lind1f(float x) -> float { float y = 0.0f; srgb_to_linear_deriv(1, &x, &y); return y; }
+#noinline function lind_n(i64 n, const double* x, double* y) -> void { srgb_to_linear_deriv(n, x, y); }
+#noinline function lind_nf(i64 n, const float* x, float* y) -> void { srgb_to_linear_deriv(n, x, y); }
+#noinline function encd1(double x) -> double { double y = 0.0; linear_to_srgb_deriv(1, &x, &y); return y; }
+#noinline function encd1f(float x) -> float { float y = 0.0f; linear_to_srgb_deriv(1, &x, &y); return y; }
+#noinline function encd_n(i64 n, const double* x, double* y) -> void { linear_to_srgb_deriv(n, x, y); }
+#noinline function encd_nf(i64 n, const float* x, float* y) -> void { linear_to_srgb_deriv(n, x, y); }
+#noinline function labf1(double x) -> double { double y = 0.0; cielab_f(1, &x, &y); return y; }
+#noinline function labf1f(float x) -> float { float y = 0.0f; cielab_f(1, &x, &y); return y; }
+#noinline function labf_n(i64 n, const double* x, double* y) -> void { cielab_f(n, x, y); }
+#noinline function labf_nf(i64 n, const float* x, float* y) -> void { cielab_f(n, x, y); }
+#noinline function labd1(double x) -> double { double y = 0.0; cielab_f_deriv(1, &x, &y); return y; }
+#noinline function labd1f(float x) -> float { float y = 0.0f; cielab_f_deriv(1, &x, &y); return y; }
+#noinline function labd_n(i64 n, const double* x, double* y) -> void { cielab_f_deriv(n, x, y); }
+#noinline function labd_nf(i64 n, const float* x, float* y) -> void { cielab_f_deriv(n, x, y); }
+
+// Row `part` (0 H, 1 S, 2 V) of HSV's Jacobian, as a conversion of n colours.
+function<T> hsv_jac_row(i64 n, const T* x, T* y, i64 part) -> void {
+    T* jac = alloc(9 * n * i64(sizeof<T>()));
+    rgb_to_hsv_jacobian(n, x, jac);
+    for 0..n : i {
+        for 0..i64(3) : k { y[3 * i + k] = jac[9 * i + 3 * part + k]; }
+    }
+    free(jac);
+}
+#noinline function jac_h_d(i64 n, const double* x, double* y) -> void { hsv_jac_row(n, x, y, 0); }
+#noinline function jac_s_d(i64 n, const double* x, double* y) -> void { hsv_jac_row(n, x, y, 1); }
+#noinline function jac_v_d(i64 n, const double* x, double* y) -> void { hsv_jac_row(n, x, y, 2); }
+#noinline function jac_h_f(i64 n, const float* x, float* y) -> void { hsv_jac_row(n, x, y, 0); }
+#noinline function jac_s_f(i64 n, const float* x, float* y) -> void { hsv_jac_row(n, x, y, 1); }
+#noinline function jac_v_f(i64 n, const float* x, float* y) -> void { hsv_jac_row(n, x, y, 2); }
+
+#noinline function ycc_d(i64 n, const double* x, double* y) -> void { rgb_to_ycbcr(n, x, y); }
+#noinline function ycc_inv_d(i64 n, const double* x, double* y) -> void { ycbcr_to_rgb(n, x, y); }
+#noinline function hsv_d(i64 n, const double* x, double* y) -> void { rgb_to_hsv(n, x, y); }
+#noinline function hsv_inv_d(i64 n, const double* x, double* y) -> void { hsv_to_rgb(n, x, y); }
+#noinline function lab_d(i64 n, const double* x, double* y) -> void { rgb_to_lab(n, x, y); }
+#noinline function lab_inv_d(i64 n, const double* x, double* y) -> void { lab_to_rgb(n, x, y); }
+#noinline function ycc_f(i64 n, const float* x, float* y) -> void { rgb_to_ycbcr(n, x, y); }
+#noinline function ycc_inv_f(i64 n, const float* x, float* y) -> void { ycbcr_to_rgb(n, x, y); }
+#noinline function hsv_f(i64 n, const float* x, float* y) -> void { rgb_to_hsv(n, x, y); }
+#noinline function hsv_inv_f(i64 n, const float* x, float* y) -> void { hsv_to_rgb(n, x, y); }
+#noinline function lab_f(i64 n, const float* x, float* y) -> void { rgb_to_lab(n, x, y); }
+#noinline function lab_inv_f(i64 n, const float* x, float* y) -> void { lab_to_rgb(n, x, y); }
+
+function main() -> int {
+    int fails = 0;
+    const double tol_d = 8.0 * 2.220446049250313e-16;
+    const float tol_f = 8.0f * 1.1920929e-7f;
+    fails += check_colours<double, u64>(&YCBCR_REF_D[0], YCBCR_REF_D_ROWS, "rgb_to_ycbcr f64", 2, tol_d, ycc_d);
+    fails += check_colours<double, u64>(&YCBCR_INV_REF_D[0], YCBCR_INV_REF_D_ROWS, "ycbcr_to_rgb f64", 2, tol_d, ycc_inv_d);
+    fails += check_colours<double, u64>(&HSV_REF_D[0], HSV_REF_D_ROWS, "rgb_to_hsv f64", 2, tol_d, hsv_d);
+    fails += check_colours<double, u64>(&HSV_INV_REF_D[0], HSV_INV_REF_D_ROWS, "hsv_to_rgb f64", 2, tol_d, hsv_inv_d);
+    fails += check_colours<double, u64>(&LAB_REF_D[0], LAB_REF_D_ROWS, "rgb_to_lab f64", 2, tol_d, lab_d);
+    fails += check_colours<double, u64>(&LAB_INV_REF_D[0], LAB_INV_REF_D_ROWS, "lab_to_rgb f64", 2, tol_d, lab_inv_d);
+    fails += check_colours<float, u32>(&YCBCR_REF_F[0], YCBCR_REF_F_ROWS, "rgb_to_ycbcr f32", 3, tol_f, ycc_f);
+    fails += check_colours<float, u32>(&YCBCR_INV_REF_F[0], YCBCR_INV_REF_F_ROWS, "ycbcr_to_rgb f32", 3, tol_f, ycc_inv_f);
+    fails += check_colours<float, u32>(&HSV_REF_F[0], HSV_REF_F_ROWS, "rgb_to_hsv f32", 3, tol_f, hsv_f);
+    fails += check_colours<float, u32>(&HSV_INV_REF_F[0], HSV_INV_REF_F_ROWS, "hsv_to_rgb f32", 3, tol_f, hsv_inv_f);
+    fails += check_colours<float, u32>(&LAB_REF_F[0], LAB_REF_F_ROWS, "rgb_to_lab f32", 3, tol_f, lab_f);
+    fails += check_colours<float, u32>(&LAB_INV_REF_F[0], LAB_INV_REF_F_ROWS, "lab_to_rgb f32", 3, tol_f, lab_inv_f);
+    fails += check_colours<double, u64>(&HSV_JAC_H_REF_D[0], HSV_JAC_H_REF_D_ROWS, "rgb_to_hsv_jacobian H f64", 2, tol_d, jac_h_d);
+    fails += check_colours<double, u64>(&HSV_JAC_S_REF_D[0], HSV_JAC_S_REF_D_ROWS, "rgb_to_hsv_jacobian S f64", 2, tol_d, jac_s_d);
+    fails += check_colours<double, u64>(&HSV_JAC_V_REF_D[0], HSV_JAC_V_REF_D_ROWS, "rgb_to_hsv_jacobian V f64", 0, tol_d, jac_v_d);
+    fails += check_colours<float, u32>(&HSV_JAC_H_REF_F[0], HSV_JAC_H_REF_F_ROWS, "rgb_to_hsv_jacobian H f32", 3, tol_f, jac_h_f);
+    fails += check_colours<float, u32>(&HSV_JAC_S_REF_F[0], HSV_JAC_S_REF_F_ROWS, "rgb_to_hsv_jacobian S f32", 3, tol_f, jac_s_f);
+    fails += check_colours<float, u32>(&HSV_JAC_V_REF_F[0], HSV_JAC_V_REF_F_ROWS, "rgb_to_hsv_jacobian V f32", 0, tol_f, jac_v_f);
+    fails += check<double, u64>(&SRGB_LINEAR_REF_D[0], SRGB_LINEAR_REF_D_ROWS, "srgb_to_linear f64", 6, lin1, lin_n);
+    fails += check<double, u64>(&LINEAR_SRGB_REF_D[0], LINEAR_SRGB_REF_D_ROWS, "linear_to_srgb f64", 3, enc1, enc_n);
+    fails += check<float, u32>(&SRGB_LINEAR_REF_F[0], SRGB_LINEAR_REF_F_ROWS, "srgb_to_linear f32", 6, lin1f, lin_nf);
+    fails += check<float, u32>(&LINEAR_SRGB_REF_F[0], LINEAR_SRGB_REF_F_ROWS, "linear_to_srgb f32", 2, enc1f, enc_nf);
+    fails += check<double, u64>(&SRGB_LINEAR_DERIV_REF_D[0], SRGB_LINEAR_DERIV_REF_D_ROWS, "srgb_to_linear_deriv f64", 4, lind1, lind_n);
+    fails += check<float, u32>(&SRGB_LINEAR_DERIV_REF_F[0], SRGB_LINEAR_DERIV_REF_F_ROWS, "srgb_to_linear_deriv f32", 5, lind1f, lind_nf);
+    fails += check<double, u64>(&LINEAR_SRGB_DERIV_REF_D[0], LINEAR_SRGB_DERIV_REF_D_ROWS, "linear_to_srgb_deriv f64", 4, encd1, encd_n);
+    fails += check<float, u32>(&LINEAR_SRGB_DERIV_REF_F[0], LINEAR_SRGB_DERIV_REF_F_ROWS, "linear_to_srgb_deriv f32", 3, encd1f, encd_nf);
+    fails += check<double, u64>(&LAB_F_REF_D[0], LAB_F_REF_D_ROWS, "cielab_f f64", 1, labf1, labf_n);
+    fails += check<float, u32>(&LAB_F_REF_F[0], LAB_F_REF_F_ROWS, "cielab_f f32", 1, labf1f, labf_nf);
+    fails += check<double, u64>(&LAB_F_DERIV_REF_D[0], LAB_F_DERIV_REF_D_ROWS, "cielab_f_deriv f64", 3, labd1, labd_n);
+    fails += check<float, u32>(&LAB_F_DERIV_REF_F[0], LAB_F_DERIV_REF_F_ROWS, "cielab_f_deriv f32", 3, labd1f, labd_nf);
+    return fails;
+}

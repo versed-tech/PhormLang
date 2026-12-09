@@ -1,0 +1,20 @@
+// An Array of a module's enum builds from a buffer literal, as it does for a local enum. The
+// module's interface names `const CNode` (cn_is_leaf's parameter) before CNode's layout is final
+// (it is recursive), and that const type kept the size it had then, 0: the buffer `const CNode<2>`
+// the Array(const T<N>) constructor takes was 0 bytes, so `CNode<2>` never converted to it
+// ("Cannot initialize variable 'xs' of type 'Array<CNode>' with value of type 'CNode<2>'" --
+// scripts/server_demo.phorm's `JsonValue[] names = [...]`, the HTTP race's baseline server).
+import string;
+import testkit;
+import constlayout_mod;
+
+function main() -> int {
+    expect_checks(3);
+    int fails = 0;
+    CNode[] xs = [cn_leaf(1), cn_leaf(2), cn_leaf(3)];
+    fails += eq_i("an array of a module's recursive enum, from a buffer literal", int(len(xs)), 3);
+    fails += ok("its elements are what the literal held", cn_is_leaf(xs[0]) && xs[2].Leaf == 3);
+    const CNode one = cn_leaf(7);
+    fails += ok("a const one reads as it", cn_is_leaf(one) && one.Leaf == 7);
+    return fails;
+}

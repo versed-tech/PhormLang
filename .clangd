@@ -1,0 +1,45 @@
+# clangd is not used for this project. The build is C++20 via MSVC
+# v145 (see PhormLang.sln); clangd has no compile_commands.json, so it
+# mis-parses every TU (spurious "no std::string_view", "C++17
+# extension", "unused include" noise on otherwise-correct code) and
+# its index goes stale on project renames (the 2026-06-11 perphorm ->
+# transphorm + transphorm -> prephorm shuffle left stale paths
+# everywhere).
+#
+# Disable everything the .clangd config surface allows :
+#   Diagnostics    : all categories suppressed, unused/missing off,
+#                    clang-tidy completely off
+#   Index          : no background indexing, no standard-library scan
+#   InlayHints     : every category off
+#   Hover          : minimal (clangd still does some lookups)
+#
+# If diagnostics STILL leak through to the editor (e.g. "(clang) Too
+# many errors emitted" on transphorm/emit.cpp -- a file renamed to
+# prephorm/emit.cpp), the source is the editor harness running clang
+# directly OUTSIDE clangd. Disable the clangd / C++ language-server
+# extension in the editor to stop them ; this config doesn't reach
+# that path.
+#
+# Build + correctness is enforced by MSBuild + conphorm. The editor
+# is just a text surface here.
+
+Diagnostics:
+  Suppress: '*'
+  UnusedIncludes: None
+  MissingIncludes: None
+  ClangTidy:
+    Remove: '*'
+
+Index:
+  Background: Skip
+  StandardLibrary: No
+
+InlayHints:
+  Enabled: No
+  ParameterNames: No
+  DeducedTypes: No
+  Designators: No
+  BlockEnd: No
+
+Hover:
+  ShowAKA: No

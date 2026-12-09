@@ -1,0 +1,281 @@
+// =============================================================================
+// actor_preempt_bench.phorm - scheduler preemption: tail latency + throughput
+// =============================================================================
+//
+// Two metrics, kept apart because they answer different questions and one number
+// would hide one of them:
+//
+//   LATENCY    - a hog actor holds a worker; a ping actor measures how long a
+//               message waits before it is scheduled. That depends on how often
+//               the hog yields, so the LIGHT vs HEAVY loop bodies below show
+//               whether preemption follows the work a loop actually does.
+//
+//   THROUGHPUT - what the preemption checks cost a loop that never exhausts its
+//               budget, where each check is pure overhead.
+//
+// Run with PHORM_WORKERS=1 for the sharpest latency signal (hog and ping must
+// share a worker; with more workers the ping just runs elsewhere and the
+// quantum stops mattering). Sweep PHORM_WORKERS for the throughput number.
+//
+//   PHORM_JIT=1 PHORM_WORKERS=1 phorm bench/actor_preempt_bench.phorm
+//
+// Per bench/README.md: turbo disabled, believe deltas only past CoV.
+
+import std;
+
+// --- tuning ---------------------------------------------------------------
+//
+// LIGHT_ITERS / HEAVY_ITERS are sized so the two hogs occupy a worker for
+// roughly the SAME wall time (~300ms). That equalization is the whole point of
+// the latency comparison: same occupancy, different body weight, so any
+// difference in ping latency comes from how often the hog yields rather than
+// from one hog simply running longer. Measured baseline on this machine:
+// 400k crossings = 8.0ms light / 20.3ms heavy.
+//
+// They must also comfortably outlive the send window. `sleep_ms(1)` is ~1.5ms
+// on Windows, so MSG_COUNT samples span ~1.5*MSG_COUNT ms; a hog that finishes
+// early leaves the tail measuring an IDLE scheduler, which is what the first
+// version of this bench accidentally did.
+const int MSG_COUNT   = 100;      // latency samples (~150ms of sending)
+const int LIGHT_ITERS = 30000000; // light hog, must outlive the send window
+const int BLOCK_ITERS = 120000;   // 256KB memcpy each (L2-resident, so fast)
+const int QW_ITERS    = 400000;   // quantum-weight probe (short, run alone)
+const int TP_ACTORS   = 8;        // throughput: concurrent actors
+const int TP_ITERS    = 200000;   // throughput: iterations each
+
+const u64 PING_STOP = u64(0);
+
+// --- latency state --------------------------------------------------------
+double[] g_lat;
+int      g_hogPreemptions = 0;
+double   g_hogWallUs = 0.0;
+int      g_sink = 0;
+
+// A loop-FREE unit of work. This is the whole point of the heavy variant: the
+// preemption check is emitted at loop heads, so a body made of straight-line
+// work is charged exactly the same flat 100 as `++i` no matter how long it
+// actually runs. A loop-free callee is also the M3 gap in miniature - nothing
+// inside it can ever yield.
+function _work_unit(u32 x) -> u32 {
+    u32 a = x * u32(2654435761);
+    a = a ^ (a >> u32(13));
+    a = a * u32(1597334677);
+    a = a ^ (a >> u32(16));
+    a = a + (a << u32(3));
+    a = a ^ (a >> u32(7));
+    a = a * u32(2246822519);
+    a = a ^ (a >> u32(11));
+    return a;
+}
+
+// LIGHT body: one increment per loop-head crossing.
+actor hog_light(int iters) {
+    int acc = 0;
+    int i = 0;
+    while (i < iters) {
+        ++i;
+        ++acc;
+    }
+    g_sink = g_sink + acc;
+    g_hogPreemptions = actor_preemption_count(self());
+}
+
+// BLOCK body: one big memcpy per crossing. This is the realistic shape of the
+// defect and the one the latency probe needs.
+//
+// A memcpy is loop-free at the Phorm level, so the body is charged exactly one
+// flat 100 no matter how many bytes move. At 256 KB per crossing a single
+// quantum (20 crossings) is milliseconds of uninterruptible work, which is
+// what makes the ping latency measurable at all -- the `_work_unit` hog below
+// has ~1us quanta, far under the ~1.5ms `sleep_ms` granularity, so it cannot
+// show a latency signal even though it shows the charge defect perfectly in
+// the quantum-weight probe.
+const size_t BLOCK_BYTES = size_t(262144);
+
+actor hog_block(int iters) {
+    u8* src = alloc(BLOCK_BYTES);
+    u8* dst = alloc(BLOCK_BYTES);
+    memset(src, 1, BLOCK_BYTES);
+    int i = 0;
+    while (i < iters) {
+        ++i;
+        memcpy(dst, src, BLOCK_BYTES);
+    }
+    g_sink = g_sink + dst[0];
+    g_hogPreemptions = actor_preemption_count(self());
+    free(src);
+    free(dst);
+}
+
+// HEAVY body: the same number of crossings, far more work between them.
+// Charged identically today. That is the bug this bench exists to show.
+actor hog_heavy(int iters) {
+    u32 acc = 1;
+    int i = 0;
+    while (i < iters) {
+        ++i;
+        acc = _work_unit(acc);
+        acc = _work_unit(acc);
+        acc = _work_unit(acc);
+        acc = _work_unit(acc);
+        acc = _work_unit(acc);
+        acc = _work_unit(acc);
+        acc = _work_unit(acc);
+        acc = _work_unit(acc);
+    }
+    g_sink = g_sink + int(acc & u32(1));
+    g_hogPreemptions = actor_preemption_count(self());
+}
+
+// Measures its own scheduling delay: the message carries the send timestamp,
+// so the sample is "how long from send until this actor actually ran".
+actor ping() receives u64 {
+    while (true) {
+        u64 stamp = receive();
+        if (stamp == PING_STOP) { return; }
+        push(&g_lat, timer_elapsed_us(stamp));
+    }
+}
+
+function _pct(double[]* xs, int pct) -> double {
+    size_t n = len(xs);
+    if (n == 0) { return 0.0; }
+    size_t idx = (n * pct) / 100;
+    if (idx >= n) { idx = n - 1; }
+    return xs[idx];
+}
+
+// Sends MSG_COUNT timestamps to `p`, one a millisecond, while a hog holds a worker; the time
+// that took.
+function probe(actor<ping>* p) -> double {
+    u64 tSend = timer_start();
+    for 0..MSG_COUNT : k {
+        send(p, timer_start());
+        sleep_ms(1);
+    }
+    return timer_elapsed_us(tSend);
+}
+
+function _latency_round(char* label, bool heavy) -> void {
+    clear(&g_lat);
+    g_hogPreemptions = 0;
+    g_hogWallUs = 0.0;
+    double sendWindowUs = 0.0;
+
+    actor<ping>* p = spawn(ping);
+
+    // Start the hog, then probe it. Both are spawned before any send so the
+    // hog is already occupying a worker when the first sample is taken.
+    u64 tHog = timer_start();
+    if (heavy) {
+        actor<hog_block>* h = spawn(hog_block, BLOCK_ITERS);
+        sendWindowUs = probe(p);
+        while (alive(h)) { }
+    } else {
+        actor<hog_light>* h = spawn(hog_light, LIGHT_ITERS);
+        sendWindowUs = probe(p);
+        while (alive(h)) { }
+    }
+    g_hogWallUs = timer_elapsed_us(tHog);
+
+    // send() MOVES its argument, so hand it a local rather than the const
+    // global (which would be moved-from and unusable on the next round).
+    u64 stop = PING_STOP;
+    send(p, stop);
+    while (alive(p)) { }
+
+    sort(g_lat);
+    // p90 not p99: with MSG_COUNT=100 the p99 index IS the last element, so it
+    // would just be `max` under a different name.
+    double p50 = _pct(&g_lat, 50);
+    double p90 = _pct(&g_lat, 90);
+    double mx  = _pct(&g_lat, 100);
+    // hogWall is load-bearing, not decoration: the samples are only meaningful
+    // while a hog is actually occupying the worker. If a hog finishes before
+    // the send loop does, the tail is measuring an idle scheduler.
+    print(`  {pad_right(label, 6)} samples={pad_left(to_string(len(g_lat)), 4)}  p50={pad_left(to_fixed(p50, 1), 8)}us  p90={pad_left(to_fixed(p90, 1), 8)}us  max={pad_left(to_fixed(mx, 1), 8)}us  hogPreempts={pad_left(to_string(g_hogPreemptions), 7)}  hogWall={pad_left(to_fixed(g_hogWallUs, 1), 9)}us  sendWindow={pad_left(to_fixed(sendWindowUs, 1), 9)}us`);
+}
+
+// Throughput: N actors each burning a fixed loop. Reports aggregate
+// iterations per microsecond, which is what M2's check elimination moves.
+actor burner(int iters) {
+    int acc = 0;
+    int i = 0;
+    while (i < iters) {
+        ++i;
+        ++acc;
+    }
+    g_sink = g_sink + acc;
+}
+
+function _throughput_round() -> void {
+    actor<burner>*[] hs;
+    u64 t0 = timer_start();
+    for 0..TP_ACTORS : k {
+        push(&hs, spawn(burner, TP_ITERS));
+    }
+    for hs : h {
+        while (alive(h)) { }
+    }
+    double us = timer_elapsed_us(t0);
+    double total = double(TP_ACTORS) * double(TP_ITERS);
+    print(`  actors={TP_ACTORS} iters={TP_ITERS}  wall={pad_left(to_fixed(us, 1), 10)}us  aggregate={pad_left(to_fixed(total / us, 2), 9)} iters/us`);
+}
+
+// Quantum weight: run one hog ALONE and divide its wall time by the number of
+// times it was preempted. That is us-of-work-per-quantum -- the reduction
+// charge measured in the only unit that matters.
+//
+// This is the headline metric, and it is a DIRECT measurement rather than a
+// proxy: no second actor, no message timing, no sleep granularity. A flat
+// charge means light and heavy report the same preemption count for the same
+// crossing count while differing several-fold here. M1 should collapse that
+// ratio toward 1.0; nothing else in this bench states the defect so plainly.
+function _quantum_weight_round(char* label, bool heavy) -> void {
+    g_hogPreemptions = 0;
+    u64 t0 = timer_start();
+    if (heavy) {
+        actor<hog_heavy>* h = spawn(hog_heavy, QW_ITERS);
+        while (alive(h)) { }
+    } else {
+        actor<hog_light>* h = spawn(hog_light, QW_ITERS);
+        while (alive(h)) { }
+    }
+    double us = timer_elapsed_us(t0);
+    int pre = g_hogPreemptions;
+    double perQ = 0.0;
+    if (pre > 0) { perQ = us / double(pre); }
+    print(`  {pad_right(label, 6)} crossings={QW_ITERS}  wall={pad_left(to_fixed(us, 1), 10)}us  preempts={pad_left(to_string(pre), 6)}  us/quantum={pad_left(to_fixed(perQ, 3), 8)}`);
+}
+
+function main() -> int {
+    print("=== actor preemption bench ===");
+    print(`  reduction model today: budget 2000, flat charge 100 per loop head`);
+    print(`  => one preemption per 20 crossings, independent of body weight`);
+    print("");
+
+    print("-- quantum weight (the defect, measured directly) --");
+    _quantum_weight_round("light", false);
+    _quantum_weight_round("heavy", true);
+    print("");
+    print("  Same crossings, same preempt count, different us/quantum = the");
+    print("  scheduler believes these did equal work. M1 should drive the");
+    print("  heavy/light us/quantum ratio toward 1.0.");
+    print("");
+
+    print("-- tail latency (run with PHORM_WORKERS=1 for the sharp signal) --");
+    _latency_round("light", false);
+    _latency_round("block", true);
+    print("");
+    print("  block/light gap = the user-visible consequence. A 256KB memcpy is");
+    print("  ONE loop-head crossing charged a flat 100, so the scheduler lets");
+    print("  it hold the worker for a whole quantum of block copies while the");
+    print("  ping waits. Check hogWall > sendWindow on BOTH rows: a hog that");
+    print("  finished early leaves the tail measuring an idle scheduler.");
+    print("");
+
+    print("-- throughput --");
+    _throughput_round();
+
+    return 0;
+}

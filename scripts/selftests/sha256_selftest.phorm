@@ -1,0 +1,27 @@
+// Self-test: sha256 module vs FIPS 180-4 known-answer vectors.
+// Convention: main() returns the number of failed checks (0 = all pass).
+// A regression guard across interp/JIT x -O0/-O2 for a JIT-path miscompile:
+// a self-emitter BSWAP_R encoder row that hardcoded REX.W made the size-4
+// big-endian word-load BSWAP emit a 64-bit `bswap rax`, and the digest came
+// out constant-wrong.
+import sha256;
+import string;
+import testkit;  // shared eq_* / ok assertion helpers
+
+function main() -> int {
+    int fails = 0;
+    fails += eq_s("sha256 empty", sha256_hex(sha256("")),
+                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    fails += eq_s("sha256 abc", sha256_hex(sha256("abc")),
+                 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    fails += eq_s("sha256 two-block",
+                 sha256_hex(sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+                 "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    // Proof-of-work shape (nonce + ":" + n): a single-block message ending in a
+    // colon+digit. The expected
+    // digest is computed independently (Python hashlib), not from this
+    // implementation.
+    fails += eq_s("sha256 pow-shape nonce:n", sha256_hex(sha256("dbf0bb1fb67a967a:0")),
+                 "28acc9934f3795f8f66a7991a70bb977147019719c2463e63cf82f102c8b2509");
+    return fails;
+}

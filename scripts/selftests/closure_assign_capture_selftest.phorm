@@ -1,0 +1,33 @@
+// Regression: assigning to a CAPTURED variable of an address-carried type inside the
+// closure body. The body binds such a capture as its env slot's address in a register,
+// not flagged a pointer parameter; a store taking the register arm would REBIND the
+// variable to the assigned value's storage instead of copying the value into the env
+// slot, leaking the assigned string. Captures are
+// by value: the outer variable must stay as it was.
+import string;
+import testkit;
+
+function main() -> int {
+    int fails = 0;
+    string s = "original";
+    auto f = closure() -> int {
+        s = "reassigned inside the closure, long enough for the heap";
+        s += "!";
+        return int(len(s));
+    };
+    fails += eq_i("first call sees the assignment", f(), 56);
+    fails += eq_i("second call reassigns the same slot", f(), 56);
+    fails += eq_i("the outer string is untouched", int(len(s)), 8);
+
+    u8<16> buf;
+    buf[0] = 7;
+    auto g = closure() -> int {
+        u8<16> other;
+        other[0] = 9;
+        buf = other;
+        return buf[0];
+    };
+    fails += eq_i("a captured buffer takes the assigned bytes", g(), 9);
+    fails += eq_i("the outer buffer is untouched", buf[0], 7);
+    return fails;
+}

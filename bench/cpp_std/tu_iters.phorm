@@ -1,0 +1,50 @@
+// tu_iters.phorm -- per-row iteration counts for the twin runners (run_*_tu.phorm).
+//
+// argv[1] is the default count; every later argument `row=N` overrides it for that row. One
+// shared count was the cost problem: the walks need thousands of iterations to rise above
+// timer noise, and the same multiplier made each `lookup` cell run for seconds.
+//
+// The C++ twin is tu_iters.hpp; the driver is bench/cpp_std_compile.phorm (--row-iters),
+// which also rejects an override naming no row that exists.
+import string;
+import array;
+import os;
+
+export struct TuIters {
+    size_t fallback;
+    string[] names;
+    size_t[] counts;
+};
+
+// Checked: a silently-zero or silently-ignored count would make a row read as instant.
+export function parse_tu_iters(int argc, char** argv, size_t fallback) -> TuIters {
+    TuIters t;
+    t.fallback = fallback;
+    if (argc > 1) {
+        string first = argv[1];
+        int parsed = 0;
+        if (!parse_int(first, &parsed) || parsed <= 0) {
+            panic(`bad iteration count '{first}'`);
+        }
+        t.fallback = parsed;
+    }
+    for 2..argc : i {
+        string arg = argv[i];
+        size_t eq = find(arg, '=');
+        int parsed = 0;
+        if (eq == NPOS || eq == 0 || !parse_int(substr(arg, eq + 1), &parsed) || parsed <= 0) {
+            panic(`bad row iteration argument '{arg}' (want row=N)`);
+        }
+        push(t.names, substr(arg, 0, eq));
+        push(t.counts, size_t(parsed));
+    }
+    return t;
+}
+
+export function iters_for(TuIters* t, char* row) -> size_t {
+    string want = row;
+    for 0..len(t.names) : i {
+        if (t.names[i] == want) { return t.counts[i]; }
+    }
+    return t.fallback;
+}

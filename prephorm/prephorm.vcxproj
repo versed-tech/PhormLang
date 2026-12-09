@@ -1,0 +1,220 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    prephorm.vcxproj — build-time encoding generator for the self-emitter.
+
+    Builds `prephorm.exe`. Drives FASM on representative instruction
+    variants, infers REX/ModR-M rule bits by diffing the byte sequences,
+    and overwrites `inphorm/enc_table.gen.cpp` with the
+    inferred per-Op encoding rows.
+  -->
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+Opt|x64">
+      <Configuration>Release+Opt</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release+ASan|x64">
+      <Configuration>Release+ASan</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="infer.cpp" />
+    <ClCompile Include="emit.cpp" />
+    <ClCompile Include="fasm_driver.cpp" />
+    <ClCompile Include="stress_check.cpp" />
+    <ClCompile Include="matrix_goldens.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="infer.h" />
+    <ClInclude Include="emit.h" />
+    <ClInclude Include="fasm_driver.h" />
+    <ClInclude Include="stress_check.h" />
+    <ClInclude Include="matrix_goldens.h" />
+  </ItemGroup>
+  <!--
+    prephorm depends ONLY on cophorm.lib (kInstrTable + the table-free encoder
+    core it needs to self-verify a generated row via encode_row / MachBuffer).
+    Crucially NOT inphorm: inphorm holds the GENERATED table (enc_table.gen.cpp)
+    that prephorm WRITES, so depending on it would be a cycle. Linking cophorm
+    instead is what lets inphorm depend on prephorm (build-order) so the
+    generator is current when RegenEncTable runs.
+  -->
+  <ItemGroup>
+    <ProjectReference Include="..\cophorm\cophorm.vcxproj">
+      <Project>{d4e5f6a7-b8c9-4a1b-9c2d-3e4f5a6b7c8d}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{B3E1F2A4-C5D6-4789-ABCD-EF0123456789}</ProjectGuid>
+    <RootNamespace>prephorm</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>false</EnableASAN>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <EnableASAN>true</EnableASAN>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <!-- Unique per-project intermediate dir. Without this prephorm's IntDir
+       collides with transphorm's shared x64\$(Configuration)\ (MSB8028). OutDir
+       stays the solution-level x64\$(Configuration)\ so prephorm.exe lands where
+       the regen target + consumers expect it. -->
+  <PropertyGroup>
+    <IntDir>$(MSBuildProjectDirectory)\x64\$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'" Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="('$(Configuration)'=='Release' Or '$(Configuration)'=='Release+Opt') And '$(Platform)'=='x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalOptions>/ignore:4099 %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release+ASan|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/w44296 %(AdditionalOptions)</AdditionalOptions>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <EnableAddressSanitizer>true</EnableAddressSanitizer>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <LinkTimeCodeGeneration>Default</LinkTimeCodeGeneration>
+      <AdditionalOptions>/ignore:4099 %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+  <!--
+    Regenerate inphorm/enc_table.gen.cpp from the instruction table. The output
+    is a pure function of the op set (inphorm/instr_table.cpp + the InstrDesc /
+    FasmKind / EncRow shapes in instr_table.h / enc_table.h) and THIS generator's
+    derivation logic (main/infer/emit/fasm_driver). The Inputs/Outputs gate lets
+    MSBuild SKIP this entirely when enc_table.gen.cpp is already newer than all of
+    them - the common build does zero work. It runs only when the table or the
+    generator changed, and because the Target is AfterTargets="Build" it runs the
+    JUST-BUILT prephorm.exe - never a stale generator.
+    NOTE: prephorm.exe itself is NOT an input; the source files above are the
+    true content inputs.
+  -->
+  <!--
+    The SAME run also writes inphorm/encoder_matrix.goldens, the FASM-oracle cases
+    conphorm [encoder_matrix] checks emit_instr against. Regenerating them with the
+    table gives every row a case; they are FASM's bytes, not inphorm's, so the
+    comparison stays honest.
+  -->
+  <!--
+    Only where FASMX64.DLL is (Directory.Build.targets' FasmDll): it is not in the repository.
+    Without it the committed enc_table.gen.cpp and goldens are used, which the gate (it has
+    FASM) keeps in step with the table; a change to the table or the generator then needs FASM
+    to take effect, and RegenEncTableNoFasm says so.
+  -->
+  <PropertyGroup>
+    <EncTableInputs>$(SolutionDir)inphorm\instr_table.cpp;$(SolutionDir)inphorm\instr_table.h;$(SolutionDir)inphorm\ir_ops.h;$(SolutionDir)inphorm\enc_table.h;main.cpp;infer.cpp;infer.h;emit.cpp;emit.h;fasm_driver.cpp;fasm_driver.h;matrix_goldens.cpp;matrix_goldens.h</EncTableInputs>
+    <EncTableOutputs>$(SolutionDir)inphorm\enc_table.gen.cpp;$(SolutionDir)inphorm\encoder_matrix.goldens</EncTableOutputs>
+  </PropertyGroup>
+  <Target Name="RegenEncTableNoFasm" AfterTargets="Build" Condition="'$(FasmDll)' == ''"
+          Inputs="$(EncTableInputs)" Outputs="$(EncTableOutputs)">
+    <Message Importance="high" Text="prephorm : FASMX64.DLL not found (deps\ or FASM_DLL): the committed enc_table.gen.cpp is used; regenerating it after a change to the instruction table or the generator needs FASM" />
+  </Target>
+  <Target Name="RegenEncTable" AfterTargets="Build" Condition="'$(FasmDll)' != ''"
+          Inputs="$(EncTableInputs)" Outputs="$(EncTableOutputs)">
+    <Message Importance="high" Text="prephorm : regenerating enc_table.gen.cpp (table or generator changed)" />
+    <!-- prephorm exits 0 (unchanged) or 3 (rewrote); BOTH succeed, because the
+         inphorm->prephorm build-order dependency (inphorm.vcxproj) runs this regen
+         BEFORE inphorm compiles enc_table.gen.cpp, so the fresh table lands in the
+         SAME build (no fail-and-rerun). 1/2/4+ are real errors. The exit code is
+         captured in MSBuild because an Exec that fails on exit 3 reports a build
+         failure (MSB3073). -->
+    <Exec Command="&quot;$(TargetPath)&quot; --write --out &quot;$(SolutionDir)inphorm\enc_table.gen.cpp&quot; --write-matrix-goldens &quot;$(SolutionDir)inphorm\encoder_matrix.goldens&quot;"
+          IgnoreExitCode="true">
+      <Output TaskParameter="ExitCode" PropertyName="PrephormExitCode" />
+    </Exec>
+    <Error Condition="'$(PrephormExitCode)' != '0' And '$(PrephormExitCode)' != '3'"
+           Text="prephorm enc-table regen failed (exit $(PrephormExitCode))" />
+  </Target>
+</Project>

@@ -1,0 +1,34 @@
+// Self-test: `regex` in byte mode (regex_native with its #asm written as plain Phorm)
+// gives EXACTLY regex_native's results, save where PCRE2 shows native wrong -- see
+// scripts/modules/regex_parity.phorm.
+//
+// The whole conformance corpus, plus the length/offset sweep over the lengths either side
+// of each chunk edge. The bench's `--mode parity` runs the long sweep and the real corpora.
+//
+// COMPILED ONLY: a high-performance engine checked against another; the interpreter
+// configs took 17 s a stage and checked nothing the compiled ones do not.
+// selftest-configs: jit-O0 jit-O2
+import array;
+import string;
+import regex_parity;
+import testkit;
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+
+    SweepStats c = parity_corpus("bench/regex/corpus", 20);
+    fails += eq_b("the conformance corpus was readable", c.listed, true);
+    // Floor well under the corpus's size, well over zero: a vanished corpus must
+    // not read as a pass.
+    fails += eq_b("the corpus produced a meaningful number of cases", c.cases > 300, true);
+    fails += eq_i("corpus cases where regex differs from regex_native", c.fails, 0);
+
+    size_t[] lengths = [0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129];
+    size_t[] marks = [0, 15, 31, 63];
+    SweepStats s = parity_sweep(lengths, marks, 20);
+    fails += eq_i("sweep cases where regex differs from regex_native", s.fails, 0);
+
+    print(`  regex_parity: {c.cases} corpus cases, {s.cases} sweep cases; regex_native defects settled by PCRE2: {c.native_defects} corpus, {s.native_defects} sweep`);
+    return fails;
+}

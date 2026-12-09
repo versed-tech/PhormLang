@@ -1,0 +1,221 @@
+// callpress kernel -- bench tool input (pure module, no imports).
+//
+// THE SHAPE: a real, non-inlined CALL inside a hot loop,
+// with many values live ACROSS that call, plus guarded blocks inside the loop.
+//
+// Why it exists. Several register-allocator decisions are gated on
+// `acrossCallGpr` -- a value whose live range crosses a full-clobber call, and
+// therefore needs a callee-saved register. Belady's callee-saved sub-budget,
+// the subclass-C cold-use drop (`cold-use-drop`, default ON), `cold-by-freq`
+// and `spare-encl-hot-any` all hang off it. Every other kernel in this bench
+// has a call-free hot loop, so `acrossCallGpr` is empty and NONE of those
+// decisions execute: A/B-ing `PHORM_COLD_USE_DROP=0` across the whole kernel
+// set is byte-identical, which is proof the path never runs, not evidence that
+// it does not matter. `spare-encl-hot-any`'s own flag text records the same
+// complaint ("unreachable in a calls-free function").
+//
+// So this kernel is not here to be fast. It is here so that those flags have
+// something to be measured ON.
+//
+// The three properties it has to have, and how each is obtained:
+//
+//   1. A CALL IN THE HOT LOOP that survives auto-inlining. `#noinline` is the
+//      escape hatch; without it `cp_step` is a small leaf and
+//      inlining deletes the very thing being measured. call_overhead.phorm
+//      deliberately does the opposite -- its leaves are inlinable, so it
+//      measures inlining quality.
+//
+//   2. MANY VALUES LIVE ACROSS THE CALL. The eight accumulators are all read
+//      AFTER `cp_step` returns in the same iteration, so each one's live range
+//      crosses the call and wants a callee-saved seat. There are more of them
+//      than there are callee-saved registers, which is what puts the sub-budget
+//      under actual pressure rather than merely exercising it.
+//
+//   3. GUARDED BLOCKS INSIDE THE LOOP, at two very different frequencies. This
+//      is what the coldness predicates classify, and the two guards are chosen
+//      to make the competing predicates DISAGREE:
+//        - `(t & 7) != 0` is taken ~7 times in 8. Back-edge dominance calls it
+//          COLD (it does not dominate the latch); block frequency calls it HOT.
+//          That disagreement is the entire question `cold-by-freq` answers.
+//        - `(t & 1023) == 0` is taken ~1 time in 1024. Both predicates agree it
+//          is cold, so it is the control.
+//
+// Deliberately NOT vectorizable and NOT foldable: every accumulator feeds the
+// next iteration through the call's return value, so the chain is serial and
+// nothing hoists.
+//
+// WHAT IT DOES AND DOES NOT YET EXERCISE -- read before assuming a flag is
+// covered here.
+//
+//   DOES: a surviving call in the hot loop; 20 values live across it; 49 spills;
+//   and the largest dominance-vs-frequency disagreement measured anywhere in the
+//   build -- the outer loop scores domHot=4 vs freqHot=9, disagree=5, because
+//   the INNER loop's blocks do not dominate the outer latch and so read as
+//   "cold" to the dominance predicate while running n times per outer iteration.
+//   That disagreement is precisely what `cold-by-freq` exists to resolve.
+//
+//   DOES: run the transit-drop machinery with a non-empty candidate set, which
+//   nothing else in the bench does. `transit-pressure: peakG=31 peakGCallee=28
+//   k_gpr=15 calleeBudget=8 transitDropOK=1`, then `quantized-transit-drop:
+//   cands=4 excess=16 drop=4`. c0..c3 are the candidates.
+//
+//   DOES: fire the subclass-C cold-use drop, and CHANGE THE EMITTED CODE with
+//   it -- `PHORM_COLD_USE_DROP=0` is byte-DIFFERENT here and byte-identical on
+//   every other kernel. Two drops (e0, e1). Wall-clock numbers, 6 rounds:
+//       base 47812.1   cold-use-drop=0  48155.8  (+0.72%, inside noise)
+//                      cold-freq-pct=40 48595.8  (+1.64% REGRESS)
+//   The pct=40 column is the informative one: forcing the guard to read HOT
+//   declines the drop, and that costs 1.64% -- so the drop is right here, and
+//   the default threshold of 50 is better than 40 on evidence rather than
+//   assertion.
+//
+//   DOES NOT: separate `cold-by-freq` from dominance AT THE DEFAULT THRESHOLD.
+//   The guard is data-dependent (`a0 & 3`), which no static heuristic can
+//   predict, so BFI assigns it the 50/50 default -- landing exactly ON
+//   cold-freq-pct=50 and agreeing with dominance. The knob does bite: the
+//   classification flips between pct=40 (DIFFERS) and pct=60 (IDENTICAL), which
+//   brackets the block at ~50%. Separating the two predicates at the default
+//   needs a guard whose probability a static heuristic actually estimates high,
+//   which source code cannot dictate -- it wants PGO, or one of the recognised
+//   branch shapes.
+//
+//   DOES NOT: move `spare-encl-hot-any` or the transit-drop flags, for reasons
+//   that are structural rather than "not enough pressure":
+//     - quantized-vs-all-drop cannot differ while cands (4) <= excess (16),
+//       because both then drop every candidate. It needs cands > excess. (Not
+//       uncovered anyway -- it is worth -13.4% on matmul_tiled_unroll4.)
+//     - spare-encl-hot-transit has nothing to spare: the transit values are
+//       hot nowhere.
+//
+//   MEASUREMENT TRAP: `max_gpr` in the
+//   SsaPipeline line SATURATES at the budget. It reported 15 at 14 accumulators
+//   and still 15 at 20 with 49 spills, because belady's pressure walk runs with
+//   `earlyExitOverBudget` and stops counting once it is over. It is not a demand
+//   figure; use the spill/reload counts to tell whether a function is loaded.
+
+// The callee. Opaque by construction -- `#noinline` keeps it a real call, and
+// the body is a cheap integer mix so the measurement is dominated by the call
+// and the surrounding pressure rather than by the callee's own work.
+export #noinline function cp_step(int x, int y) -> int {
+    int a = x * 1664525 + 1013904223;
+    int b = y * 22695477 + 1;
+    return (a ^ (b >> 7)) + (a >> 11);
+}
+
+// `iters` outer passes over `n` inner steps. Both come from the caller (never
+// literals) so nothing constant-folds the loop away -- the same trap
+// kernels/cpp/harness.cpp documents for the tre_* kernels, where passing
+// constants let clang fold an entire repeat loop and report a 287x "win".
+export function cp_run(int iters, int n) -> i64 {
+    int a0 = 1;  int a1 = 2;  int a2 = 3;  int a3 = 5;
+    int a4 = 7;  int a5 = 11; int a6 = 13; int a7 = 17;
+    int a8 = 19; int a9 = 23; int a10 = 29; int a11 = 31;
+    int a12 = 37; int a13 = 41; int a14 = 43; int a15 = 47;
+    int a16 = 53; int a17 = 59; int a18 = 61; int a19 = 67;
+    // TRANSIT values w.r.t. the inner loop: written in the outer loop BEFORE it,
+    // never read inside it, consumed AFTER it. That is the exact shape
+    // transit-drop exists for -- a value the inner loop must keep resident
+    // (across a call, so in a callee-saved seat) while never using it, so
+    // dropping it to a slot for the loop's duration costs nothing but the
+    // reload at the exit. Pressure alone does not produce this shape; every
+    // accumulator above is read every iteration and so is never transit.
+    //
+    // Hot NOWHERE, deliberately. Written once before the nest and read once
+    // after it, so they are transit w.r.t. BOTH loops. Written in the outer loop
+    // each iteration they would be hot in the enclosing loop, and
+    // `spare-encl-hot-transit` (default ON) would spare every one of them,
+    // leaving `cands=0 excess=18` and the whole transit-drop machinery running
+    // on an empty candidate set. Being transit w.r.t. the
+    // INNER loop is not enough; the value has to be cold in the outer one too.
+    //
+    // Derived from iters/n rather than literals so they are real runtime values:
+    // a constant-rooted value is REMATERIALIZED instead of spilled (remat.h), so
+    // constants would be filtered out of the candidate set for a second reason.
+    int c0 = iters * 7 + 1;
+    int c1 = n * 13 + 3;
+    int c2 = (iters ^ n) + 5;
+    int c3 = (iters + n) * 3;
+    // COLD-USE-ONLY values: written once here, read ONLY inside the rare guard
+    // below. Subclass C (`cold-use-drop`) targets exactly this -- used in the
+    // loop, but only in blocks that do not dominate the latch -- and keeping
+    // them resident forces a reload on the hot back edge for a consumer that
+    // runs about once in 1024 iterations.
+    int d0 = 211; int d1 = 223;
+    // The pair that makes the two coldness predicates DISAGREE about a value
+    // the decision actually consults. Read only inside a guard in the OUTER
+    // loop, placed after the inner loop, and live across that inner loop -- so
+    // across the call in it.
+    //
+    // Why the guard is FREQUENTLY taken (~3 in 4) rather than rare: the guard
+    // block does not dominate the outer latch, so back-edge dominance calls it
+    // COLD and subclass-C would drop e0/e1 -- putting a reload on a path taken
+    // three times in four. Block frequency calls it HOT and declines the drop.
+    // That is `cold-by-freq` changing a decision, in the direction that avoids
+    // the bad drop, on the loop the decision is actually classified against.
+    //
+    // d0/d1 above sit in the INNER loop's rare guard, where the two predicates
+    // agree; they are the control.
+    int e0 = (iters | 5) + 9;
+    int e1 = (n * 3) ^ 17;
+    // `i`/`j` are int here, matching kernels/cpp/callpress.cpp's `int i`: a range-for binds
+    // the induction variable to the type of its BOUND, and `iters`/`n` are int params. (A
+    // bare literal bound like `for 0..3` would bind size_t instead -- verified, and worth
+    // knowing before comparing this kernel's codegen against the C++ one.) Casting the
+    // bounds to int explicitly is therefore a no-op: measured byte-identical.
+    for 0..iters : i {
+        for 0..n : j {
+            // The call. Everything below reads an accumulator that was already
+            // live before it, so all fourteen cross the call.
+            //
+            // TWENTY of them, a count set by measurement. At eight the function
+            // peaks at max_gpr=12 -- inside the budget, so `transitDropOK` (the
+            // precondition on the whole transit / cold-use drop machinery) stays
+            // false and every flag gated on it is byte-identical. At fourteen it
+            // peaks at exactly 15, and `transitDropOK` is `peakG > k_gpr` --
+            // 15 > 15 is FALSE, so it is STILL dormant. The budget has to be
+            // cleared, not merely reached.
+            //
+            // A kernel that merely CONTAINS a call does not exercise these
+            // paths; it has to contain a call the allocator cannot afford.
+            int t = cp_step(a0 + j, a1 ^ i);
+            a0 = a0 + t;
+            a1 = a1 ^ (t + 1);
+            a2 = a2 + (t & 255);
+            a3 = a3 ^ (t >> 3);
+            a8 = a8 + (t | 1);
+            a9 = a9 ^ (t + a8);
+            a10 = a10 + (t & 63);
+            a11 = a11 ^ (t >> 5);
+            a12 = a12 + (t & 31);
+            a13 = a13 ^ (t + 3);
+            a14 = a14 + (t & 7);
+            a15 = a15 ^ (t + 5);
+            a16 = a16 + (t | 3);
+            a17 = a17 ^ (t >> 9);
+            a18 = a18 + (t & 127);
+            a19 = a19 ^ (t + 11);
+            // HOT guard (~7/8): dominance says cold, frequency says hot.
+            if ((t & 7) != 0) {
+                a4 = a4 + a5 + t;
+            }
+            // COLD guard (~1/1024): both predicates agree.
+            if ((t & 1023) == 0) {
+                a6 = a6 ^ (a7 + t);
+                a7 = a7 + 1;
+                a2 = a2 + d0 + d1;   // the ONLY read of d0/d1 in the loop
+            }
+            a5 = a5 + (t & 15);
+        }
+        // OUTER-loop guard, ~3 in 4 taken. The only read of e0/e1.
+        if ((a0 & 3) != 0) {
+            a9 = a9 + e0 + e1;
+        }
+    }
+    return i64(a0) + i64(a1) + a2 + a3
+         + a4 + a5 + a6 + a7
+         + a8 + a9 + a10 + a11
+         + a12 + a13 + a14 + a15
+         + a16 + a17 + a18 + a19
+         + c0 + c1 + c2 + c3
+         + d0 + d1 + e0 + e1;
+}

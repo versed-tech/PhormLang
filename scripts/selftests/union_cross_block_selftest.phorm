@@ -1,0 +1,51 @@
+// Regression: the post-coloring cross-class slot fold forwarded a union store to a
+// read in its own block, then deleted the store because no OTHER read in that block
+// remained -- while a read in another block still needed it. That read then saw
+// uninitialized stack (0xCC.. under the interpreter, garbage under the JIT), at -O0.
+// A store is dead only when no read anywhere in the function can reach its bytes.
+import testkit;
+
+union FB {
+    f(float),
+    bits(u32)
+};
+
+union DB {
+    d(double),
+    bits(u64)
+};
+
+int g_one = 1;   // a runtime value, so nothing below folds to a constant
+
+function float_bits(float x, int c) -> u32 {
+    FB fb = noinit;
+    fb.f = x;
+    u32 a = fb.bits;
+    if (c > 0) {
+        return fb.bits + u32(c);
+    }
+    return a;
+}
+
+function double_bits(double x, int c) -> u64 {
+    DB db = noinit;
+    db.d = x;
+    u64 a = db.bits;
+    if (c > 0) {
+        return db.bits + c;
+    }
+    return a;
+}
+
+function main() -> int {
+    expect_checks(4);
+    int fails = 0;
+    // 1.0f is 0x3F800000, 1.0 is 0x3FF0000000000000.
+    fails += eq_i("float bits read in the store's block", int(float_bits(1.0, 0)), 1065353216);
+    fails += eq_i("float bits read in another block", int(float_bits(g_one, g_one)), 1065353217);
+    fails += eq_i("double bits read in the store's block",
+                  int(double_bits(1.0, 0) >> 32), 1072693248);
+    fails += eq_i("double bits read in another block",
+                  int((double_bits(g_one, g_one) - 1) >> 32), 1072693248);
+    return fails;
+}

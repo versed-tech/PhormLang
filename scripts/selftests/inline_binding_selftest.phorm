@@ -1,0 +1,108 @@
+// Self-test: how an EXPANDED body binds its arguments, and what may be threaded past.
+//
+//   - `push(out, move(x))`, push expanded (called-once shrink): a T&& parameter bound
+//     as a register makes `&val` the spill slot, so the moved-from source keeps its
+//     bytes and the caller frees the strings the array now holds.
+//   - a string_view LVALUE into an expanded body's `string` parameter must be
+//     converted, not borrowed as a string (its ptr/len read as a string's layout).
+//   - testkit's own eq_i, expanded inside a loop with a ternary argument: correlated-
+//     merge jump threading must not bypass the merge block holding the expansion's
+//     `++g_tk_checks` and a temporary's zero-init. expect_checks sees missing checks.
+//   - `send(wrap(n))`, both expanded, where `wrap` is `return mk(n);` and `mk` stays a
+//     call: an owned result leaving the expansion through a register copy only is
+//     dropped at the end of `wrap`'s return, through the slot the consumer's by-value
+//     parameter later uses.
+//   - `vals[k]` with `k` a container-for binding (`int*`) into the expanded
+//     `operator []`'s `size_t` index: auto-deref plus a widening has no alias form,
+//     so aliasing the parameter to the pointer makes the index the element's address.
+import array;
+import string;
+import testkit;
+
+struct Info {
+    string id;
+    string title;
+    int n;
+};
+
+// Called once, so push<Info> takes the called-once shrink and expands here.
+function build(int count) -> Info[] {
+    Info[] out;
+    for 0..count : i {
+        Info x;
+        x.id = `session-{i}-with-a-long-enough-id`;
+        x.title = "a title long enough to live on the heap";
+        x.n = i;
+        push(out, move(x));
+    }
+    return out;
+}
+
+struct Req { string_view path; int pad; };
+
+// Small and called in a loop, so it expands at the hot callsite.
+function path_len(string p) -> int { return int(len(p)); }
+
+struct BigVal { int a; int b; int c; int d; };
+function read_big(BigVal v) -> int { return v.a; }
+
+// `mk` has a loop, so it stays a call; `wrap` and `send` are small and expand.
+function mk(int n) -> u8[] {
+    u8[] out;
+    for 0..n : i { out.push(u8(i)); }
+    return out;
+}
+function wrap(int n) -> u8[] { return mk(n); }
+function send(u8[] b) -> int { return int(len(b)); }
+
+function main() -> int {
+    expect_checks(13);
+    int fails = 0;
+
+    Info[] all = build(3);
+    int good = 0;
+    for 0..len(all) : i {
+        Info* s = at(all, i);
+        if (len(s.id) > 0 && len(s.title) == 39 && s.n == int(i)) { ++good; }
+    }
+    fails += eq_i("moved elements arrive intact", good, 3);
+    fails += eq_i("moved array length", int(len(all)), 3);
+
+    // A slice starting INSIDE the heap buffer: a whole-string view would pass by
+    // accident, because read as a string its ptr lands on the backing buffer, whose
+    // length header then answers correctly.
+    string backing = "/api/v1/sessions/and/more";
+    Req r;
+    r.path = substr(string_view(backing), 1, 10);
+    string_view sv = substr(string_view(backing), 1, 10);
+    int viaField = 0;
+    int viaIdent = 0;
+    for 0..4 : i {
+        viaField += path_len(r.path);
+        viaIdent += path_len(sv);
+    }
+    fails += eq_i("string_view field into an expanded string param", viaField, 4 * 10);
+    fails += eq_i("string_view variable into an expanded string param", viaIdent, 4 * 10);
+
+    // Two iterations: two eq_i expansions whose increments must both land.
+    BigVal[] bigs = [BigVal{1, 2, 3, 4}, BigVal{5, 6, 7, 8}];
+    for bigs : b2 { fails += eq_i("loop var through an expanded eq_i", read_big(b2) > 0 ? 1 : 0, 1); }
+    fails += eq_i("after the loop", 1, 1);
+    fails += eq_i("and once more", 2, 2);
+    fails += eq_i("and last", 3, 3);
+
+    fails += eq_i("an expanded return of a call result reaches a by-value param",
+                  send(wrap(3)), 3);
+    int sent = 0;
+    for 0..4 : i { sent += send(wrap(int(i))); }
+    fails += eq_i("and in a loop, where each iteration frees its own", sent, 6);
+
+    int[] order = [2, 0, 1];
+    int[] vals = [10, 20, 30];
+    int picked = 0;
+    for order : k { picked += vals[k]; }
+    fails += eq_i("a loop binding as an expanded operator []'s index", picked, 60);
+    int* first = &order[0];
+    fails += eq_i("a pointer local as an expanded operator []'s index", vals[first], 30);
+    return fails;
+}

@@ -1,0 +1,470 @@
+// blas_testkit -- what the blas tests share: blas_numtest (against a naive reference) and
+// blas_bench --check (against OpenBLAS). The rounding bound's pieces, BLAS's strided walk,
+// the Level 2 cases (matrix shapes, and for one shape every (transpose, stride) vector case
+// with the buffer it needs), and the buffers themselves, each in double and float. Also what
+// the eigen tests share with eigen_check: a dense symmetric matrix as an operator. Test
+// support, not part of blas: nothing here is a BLAS routine.
+import array;
+import blas;
+import blas_kernels;   // op_at
+import linop;          // DenseSym's operator
+import math;           // sqrt
+import rng;
+import string;   // position_of reads bad_shape's message
+
+export const double U_D = 1.1102230246251565e-16;   // 2^-53
+export const double U_F = 5.9604644775390625e-8;    // 2^-24
+
+// Higham's gamma_n = n u / (1 - n u): the bound on n roundings' accumulated relative error.
+export function gamma(i64 n, double u) -> double {
+    double nu = n * u;
+    return nu / (1.0 - nu);
+}
+
+export function absd(double v) -> double { return v < 0.0 ? 0.0 - v : v; }
+
+// The index BLAS's walk visits as its i-th element: a negative increment starts at
+// (1 - n) * inc.
+export function at(i64 i, i64 n, i64 inc) -> i64 {
+    if (inc < 0) { return (1 - n) * inc + i * inc; }
+    return i * inc;
+}
+
+// n values uniform in [-1, 1).
+export function fill_random(Rng* r, double* p, i64 n) -> void {
+    for 0..n : i { p[i] = r.next_double() * 2.0 - 1.0; }
+}
+
+// `d`'s first n values rounded to float into `f`, and `d` set to them exactly: the double
+// and float runs then see one set of inputs, which double represents without error.
+export function float_pair(double* d, float* f, i64 n) -> void {
+    for 0..n : i {
+        f[i] = float(d[i]);
+        d[i] = f[i];
+    }
+}
+
+// An m x n matrix in one layout, lda `pad` past a stored row (padding no routine may touch),
+// `arows` stored rows of `stored` elements.
+export struct MatShape {
+    i64 m;
+    i64 n;
+    Layout layout;
+    bool row;
+    i64 stored;
+    i64 lda;
+    i64 arows;
+}
+
+export function mat_shape(i64 m, i64 n, Layout layout, i64 pad) -> MatShape {
+    MatShape s;
+    s.m = m;
+    s.n = n;
+    s.layout = layout;
+    s.row = layout == Layout::RowMajor;
+    s.stored = s.row ? n : m;
+    s.lda = (s.stored > 1 ? s.stored : 1) + pad;
+    s.arows = s.row ? m : n;
+    return s;
+}
+
+// Every m x n of `dims`, both layouts.
+export function matrix_shapes(i64[] const dims, i64 pad) -> MatShape[] {
+    Layout[] layouts = [Layout::RowMajor, Layout::ColMajor];
+    MatShape[] out;
+    for dims : each_m {
+        for dims : each_n {
+            for layouts : each_layout { push(out, mat_shape(each_m, each_n, each_layout, pad)); }
+        }
+    }
+    return out;
+}
+
+// A's element (i, j) through its layout: a column-major A is the row-major read of A^T.
+export function a_at(const double* a, Layout layout, i64 lda, i64 i, i64 j) -> double {
+    return op_at<double>(a, layout == Layout::ColMajor, lda, i, j);
+}
+
+// op(A)'s element (i, j): A's (j, i) when `trans`.
+export function op_at_layout(const double* a, Layout layout, i64 lda, bool trans, i64 i, i64 j) -> double {
+    return trans ? a_at(a, layout, lda, j, i) : a_at(a, layout, lda, i, j);
+}
+
+// An element as a routine left it, read through a #noinline so the check is of the stored value.
+export #noinline function d_got(double* y, i64 i) -> double { return y[i]; }
+
+// The argument position a bad_shape names (`argument N: ...`), or -1.
+export function position_of(const BlasResult res) -> int {
+    if (res.tag != BlasResult::error || res.error.tag != SolveError::bad_shape) { return -1; }
+    const string msg = res.error.bad_shape;
+    int at = 9;   // past "argument "
+    int v = 0;
+    while (at < int(len(msg)) && msg[at] >= '0' && msg[at] <= '9') {
+        v = v * 10 + int(msg[at] - '0');
+        ++at;
+    }
+    return v;
+}
+
+// A call a test makes as valid: its ok value, or a panic naming `what` -- where an error means
+// the test set the call up wrong, and carrying on would test nothing (a concurrency case that
+// errors the same way on every actor still compares equal).
+export function must_ok(const BlasResult res, const string what) -> int {
+    if (res.tag != BlasResult::ok) { panic(`{what}: a valid call reported an error`); }
+    return res.ok;
+}
+
+// A shape's stored matrix and one past it (an element no routine may write), random, in
+// double and float (float_pair).
+export struct TestMat {
+    i64 size;
+    double* a;
+    float* af;
+}
+export function TestMat(Rng* r, const MatShape s) -> TestMat {
+    TestMat t;
+    t.size = s.arows * s.lda + 1;
+    t.a = alloc(t.size * 8);
+    t.af = alloc(t.size * 4);
+    fill_random(r, t.a, t.size);
+    float_pair(t.a, t.af, t.size);
+    return t;
+}
+destructor TestMat {
+    free(this.a);
+    free(this.af);
+}
+
+// One vector case of a shape: gemv's x and y lengths for `trans` (ger reads them as NoTrans:
+// x of m, y of n), one stride for both, and a buffer long enough for either plus one.
+export struct VecCase {
+    Transpose trans;
+    bool t;
+    i64 xlen;
+    i64 ylen;
+    i64 inc;
+    i64 span;
+}
+
+export function vector_cases(const MatShape s, Transpose[] const transes, i64[] const incs) -> VecCase[] {
+    VecCase[] out;
+    for transes : each_trans {
+        for incs : each_inc {
+            VecCase v;
+            v.trans = each_trans;
+            v.t = v.trans != Transpose::NoTrans;
+            v.xlen = gemv_x_length(v.trans, s.m, s.n);
+            v.ylen = gemv_y_length(v.trans, s.m, s.n);
+            v.inc = each_inc;
+            v.span = vector_extent(v.xlen > v.ylen ? v.xlen : v.ylen, v.inc) + 1;
+            push(out, v);
+        }
+    }
+    return out;
+}
+
+// A vector case's x and y, random, in double and float (float_pair).
+export struct TestVecs {
+    double* x;
+    double* y;
+    float* xf;
+    float* yf;
+}
+export function TestVecs(Rng* r, i64 span) -> TestVecs {
+    TestVecs t;
+    t.x = alloc(span * 8);
+    t.y = alloc(span * 8);
+    t.xf = alloc(span * 4);
+    t.yf = alloc(span * 4);
+    fill_random(r, t.x, span);
+    fill_random(r, t.y, span);
+    float_pair(t.x, t.xf, span);
+    float_pair(t.y, t.yf, span);
+    return t;
+}
+destructor TestVecs {
+    free(this.x);
+    free(this.y);
+    free(this.xf);
+    free(this.yf);
+}
+
+// The (i, j) a matrix's stored element `idx` holds; false in the lda padding and past it.
+export function elem_of(const MatShape s, i64 idx, i64* i, i64* j) -> bool {
+    const i64 p = idx / s.lda;   // the stored row, and the place in it
+    const i64 q = idx % s.lda;
+    if (p >= s.arows || q >= s.stored) { return false; }
+    *i = s.row ? p : q;
+    *j = s.row ? q : p;
+    return true;
+}
+
+// ger's term at A's stored element `idx`, alpha x_i y_j for the (i, j) it holds, or 0 in the
+// lda padding and past A.
+export function ger_term(const MatShape s, i64 idx, double alpha, const double* x, const double* y, i64 inc) -> double {
+    i64 i = 0;
+    i64 j = 0;
+    if (!elem_of(s, idx, &i, &j)) { return 0.0; }
+    return alpha * x[at(i, s.m, inc)] * y[at(j, s.n, inc)];
+}
+
+// One gemm case's matrices in `layout`: A (op(A) m x k), B (op(B) k x n) and C (m x n), each
+// with its own lda padding.
+export struct GemmShapes {
+    MatShape sa;
+    MatShape sb;
+    MatShape sc;
+}
+export function GemmShapes(Layout layout, bool ta, bool tb, i64 m, i64 n, i64 k) -> GemmShapes {
+    GemmShapes g;
+    g.sa = ta ? mat_shape(k, m, layout, 3) : mat_shape(m, k, layout, 3);
+    g.sb = tb ? mat_shape(n, k, layout, 2) : mat_shape(k, n, layout, 2);
+    g.sc = mat_shape(m, n, layout, 1);
+    return g;
+}
+
+// The naive value of C's element (i, j), and the magnitude its rounding bound scales by.
+export struct GemmRef {
+    double want;
+    double scale;
+}
+export function gemm_ref(Layout layout, bool ta, bool tb, i64 k, double alpha, const double* a, i64 lda,
+                         const double* b, i64 ldb, double beta, double cin, i64 i, i64 j) -> GemmRef {
+    double sum = 0.0;
+    double mag = 0.0;
+    for 0..k : p {
+        const double term = op_at_layout(a, layout, lda, ta, i, p) * op_at_layout(b, layout, ldb, tb, p, j);
+        sum += term;
+        mag += absd(term);
+    }
+    // BLAS: alpha == 0 or k == 0 leaves C = beta C, and beta == 0 sets C without reading it.
+    const double base = beta == 0.0 ? 0.0 : beta * cin;
+    GemmRef r;
+    r.want = base + (alpha == 0.0 ? 0.0 : alpha * sum);
+    r.scale = absd(alpha) * mag + absd(base);
+    return r;
+}
+
+// gemm's bound on one element: k products and adds, one more per KC block for the block
+// sums, the alpha scale and the beta update, in unit roundoff `u`.
+export function gemm_bound(i64 k, double u, double scale) -> double {
+    return 2.0 * (gamma(k + k / 256 + 3, u) + u) * scale;
+}
+
+// A dense symmetric n x n matrix, column-major, applied as an operator through dgemv:
+// what the spectral routines' tests hand power iteration and Lanczos.
+export struct DenseSym {
+    i64 n;
+    double[] a;
+}
+export function apply_dense_sym(const u8* ctx, const double* x, double* y) -> void {
+    const DenseSym* m = ctx;
+    must(dgemv(Layout::ColMajor, Transpose::NoTrans, m.n, m.n, 1.0, &m.a[0], m.n, x, 1, 0.0, y, 1));
+}
+export function dense_sym_op(const DenseSym* m) -> LinOpD { return LinOpD(m, m.n, apply_dense_sym); }
+
+// ---- the 2D Poisson problem: iterative_numtest and bench/relax/relax_check ------------------
+
+// (A x)_k for the 5-point Laplacian on an m x m grid, unknowns row by row: 4 on the diagonal,
+// -1 to each neighbour inside the grid.
+export function<T> poisson_at(i64 m, const T* x, i64 k) -> T {
+    const i64 r = k / m;
+    const i64 c = k % m;
+    T v = T(4) * x[k];
+    if (r > 0) { v -= x[k - m]; }
+    if (r + 1 < m) { v -= x[k + m]; }
+    if (c > 0) { v -= x[k - 1]; }
+    if (c + 1 < m) { v -= x[k + 1]; }
+    return v;
+}
+export struct Grid { i64 m; }
+export function apply_poisson(const u8* ctx, const double* x, double* y) -> void {
+    const Grid* g = ctx;
+    const i64 m = g.m;
+    for 0..m * m : k { y[k] = poisson_at(m, x, k); }
+}
+
+// The same matrix times s as a block operator: blocks of one unknown (point relaxation), or of
+// one grid row (line relaxation, the diagonal block s tridiag(-1, 4, -1) solved by the Thomas
+// algorithm, its elimination factors set up once so the solve writes nothing shared).
+export struct PoissonBlocks {
+    i64 m;
+    bool lines;
+    double s;
+    i64[] offset;
+    double[] c;     // the eliminated superdiagonal
+    double[] inv;   // 1 / the eliminated diagonal
+}
+export function PoissonBlocks(i64 m, bool lines, double s) -> PoissonBlocks {
+    PoissonBlocks p;
+    p.m = m;
+    p.lines = lines;
+    p.s = s;
+    const i64 size = lines ? m : 1;
+    for 0..m * m / size + 1 : i { push(p.offset, i * size); }
+    double cprev = 0.0;
+    for 0..m : j {
+        const double den = 4.0 + cprev;
+        push(p.inv, 1.0 / den);
+        cprev = -1.0 / den;
+        push(p.c, cprev);
+    }
+    return p;
+}
+function<T> poisson_row(const u8* ctx, i64 i, const T* x, T* y) -> void {
+    const PoissonBlocks* p = ctx;
+    const i64 lo = p.offset[i];
+    for lo..p.offset[i + 1] : k { y[k - lo] = T(p.s) * poisson_at(p.m, x, k); }
+}
+function<T> poisson_diag(const u8* ctx, i64 i, const T* r, T* d) -> void {
+    const PoissonBlocks* p = ctx;
+    if (!p.lines) {
+        d[0] = r[0] / (T(4) * T(p.s));
+        return;
+    }
+    const i64 m = p.m;
+    T prev = T(0);
+    for 0..m : j {
+        prev = (r[j] / T(p.s) + prev) * T(p.inv[j]);
+        d[j] = prev;
+    }
+    for 1..m : t {
+        const i64 j = m - 1 - t;
+        d[j] -= T(p.c[j]) * d[j + 1];
+    }
+}
+function<T> poisson_row_op(const BlockOp<T>* op, i64 i, const T* x, T* y) -> void { poisson_row(op.ctx, i, x, y); }
+function<T> poisson_diag_op(const BlockOp<T>* op, i64 i, const T* r, T* d) -> void { poisson_diag(op.ctx, i, r, d); }
+// p's rows and diagonal blocks as a BlockOp of `nblocks` blocks starting at `offset` (a test
+// builds deliberately malformed ones from them); the general relax_row, as an operator of rows
+// and diagonal blocks alone has.
+export function<T> poisson_block_op(const PoissonBlocks* p, i64 nblocks, const i64* offset) -> BlockOp<T> {
+    return BlockOp(p, nblocks, offset, poisson_row_op<T>, poisson_diag_op<T>, residual_relax_row<T, BlockOp<T>>,
+                   no_fault<T>);
+}
+export function block_op(const PoissonBlocks* p) -> BlockOpD {
+    return poisson_block_op<double>(p, i64(len(p.offset)) - 1, &p.offset[0]);
+}
+export function block_op_f(const PoissonBlocks* p) -> BlockOpS {
+    return poisson_block_op<float>(p, i64(len(p.offset)) - 1, &p.offset[0]);
+}
+
+// The same matrix stored as CSR, one row a block: what hypre relaxes (bench/relax/relax_check),
+// so a comparison against it relaxes the same representation rather than a stencil with bounds
+// tests. The diagonal is each row's first entry, as hypre's ParCSR keeps it. csr_op is the static
+// linop.CsrOp over the arrays; linop.block_op_of(&op, &p.offset[0]) runs the same CsrOp as a
+// BlockOp, so the two dispatches compare on one matrix and one algorithm.
+export struct PoissonCsr {
+    i64 n;
+    i64[] rowptr;    // n + 1
+    i64[] col;
+    double[] val;
+    i64[] offset;    // 0 .. n: one row a block
+}
+export function PoissonCsr(i64 m) -> PoissonCsr {
+    PoissonCsr p;
+    p.n = m * m;
+    push(p.rowptr, 0);
+    for 0..p.n : k {
+        const i64 r = k / m;
+        const i64 c = k % m;
+        push(p.col, k);
+        push(p.val, 4.0);
+        if (r > 0)     { push(p.col, k - m); push(p.val, -1.0); }
+        if (r + 1 < m) { push(p.col, k + m); push(p.val, -1.0); }
+        if (c > 0)     { push(p.col, k - 1); push(p.val, -1.0); }
+        if (c + 1 < m) { push(p.col, k + 1); push(p.val, -1.0); }
+        push(p.rowptr, i64(len(p.col)));
+    }
+    for 0..p.n + 1 : i { push(p.offset, i); }
+    return p;
+}
+export function csr_op(const PoissonCsr* p) -> CsrOpD { return CsrOp(p.n, &p.rowptr[0], &p.col[0], &p.val[0]); }
+
+// The m x m Poisson problem: a random solution xs in [-0.5, 0.5) and b = A xs.
+export struct Poisson {
+    Grid grid;
+    double[] xs;
+    double[] b;
+}
+export function poisson_op(const Poisson* p) -> LinOpD { return LinOpD(&p.grid, p.grid.m * p.grid.m, apply_poisson); }
+export function Poisson(Rng* g, i64 m) -> Poisson {
+    Poisson p;
+    p.grid.m = m;
+    for 0..m * m : i {
+        push(p.xs, next_double(g) - 0.5);
+        push(p.b, 0.0);
+    }
+    apply_op(poisson_op(&p), &p.xs[0], &p.b[0]);
+    return p;
+}
+
+// ---- dense factorizations: householder_numtest and bidiag_numtest ----------------------
+
+// Element (i, j) of a matrix stored by `layout` with leading dimension ld.
+export function mat_ix(Layout layout, i64 ld, i64 i, i64 j) -> i64 { return layout == Layout::RowMajor ? i * ld + j : i + j * ld; }
+
+// The largest |X - Y| over r x c, X and Y in one layout, Y a double reference.
+export function<T> maxdiff_ref(Layout layout, i64 r, i64 c, const T* x, i64 ldx, const double* y, i64 ldy) -> double {
+    double d = 0.0;
+    for 0..r : i { for 0..c : j { d = maxv(d, absd(double(x[mat_ix(layout, ldx, i, j)]) - y[mat_ix(layout, ldy, i, j)])); } }
+    return d;
+}
+
+// The Frobenius norm of r x c X.
+export function<T> fro_norm(Layout layout, i64 r, i64 c, const T* x, i64 ld) -> double {
+    double s = 0.0;
+    for 0..r : i { for 0..c : j { s += double(x[mat_ix(layout, ld, i, j)]) * double(x[mat_ix(layout, ld, i, j)]); } }
+    return sqrt(s);
+}
+
+// A random r x c matrix in a layout, its leading dimension padded by `pad`: x what the routine
+// gets, x0 exactly the same values in double, so the reference sees what the routine sees.
+export struct<T> RandMat {
+    double* x0;
+    T* x;
+    i64 ld;
+}
+export function<T> RandMat(Layout layout, i64 r, i64 c, i64 pad, Rng* g, T z) -> RandMat<T> {
+    const bool row = layout == Layout::RowMajor;
+    RandMat<T> t;
+    t.ld = (row ? c : r) + pad;
+    const i64 sz = t.ld * maxv(row ? r : c, i64(1));
+    t.x0 =@ alloc(sz * 8);
+    t.x =@ alloc(sz * i64(sizeof<T>()));
+    fill_random(g, t.x0, sz);
+    for 0..sz : i {
+        t.x[i] = T(t.x0[i]);
+        t.x0[i] = double(t.x[i]);
+    }
+    return t;
+}
+destructor<T> RandMat<T> {
+    free(this.x0);
+    free(this.x);
+}
+
+// |Q^T Q - I| over Q's k columns of length len, or |Q Q^T - I| over its k rows (`rows`).
+export function<T> orth_err(Layout layout, bool rows, const T* q, i64 ldq, i64 k, i64 len) -> double {
+    double orth = 0.0;
+    for 0..k : p {
+        for 0..k : s {
+            double d = 0.0;
+            for 0..len : t {
+                const double x = rows ? double(q[mat_ix(layout, ldq, p, t)]) : double(q[mat_ix(layout, ldq, t, p)]);
+                const double y = rows ? double(q[mat_ix(layout, ldq, s, t)]) : double(q[mat_ix(layout, ldq, t, s)]);
+                d += x * y;
+            }
+            orth = maxv(orth, absd(d - (p == s ? 1.0 : 0.0)));
+        }
+    }
+    return orth;
+}
+
+// The nq x nq identity in `layout`, leading dimension ld, allocated (the caller frees it).
+export function<T> identity_mat(Layout layout, i64 nq, i64 ld, T z) -> T* {
+    T* f = alloc(maxv(ld * nq, i64(1)) * i64(sizeof<T>()));
+    for 0..ld * nq : i { f[i] = T(0); }
+    for 0..nq : i { f[mat_ix(layout, ld, i, i)] = T(1); }
+    return f;
+}

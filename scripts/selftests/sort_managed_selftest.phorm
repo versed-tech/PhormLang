@@ -1,0 +1,64 @@
+// Regression: sort() over elements that OWN memory.
+//
+// algorithm_selftest sorts int[] only, so needs_cleanup is false for every
+// element it touches and its deep-copy path is untested.
+//
+// algorithm::swap does `T::element_type tmp = *pi;`, and a deref is ALWAYS a
+// borrow (effectivelyOwnedExpr says so). A var-decl path that classifies `*pi`
+// as an OWNED rvalue skips the deep copy: `tmp` aliases the pointee's buffer,
+// `*pi = *pj` frees it and `*pj = tmp` deep-copies from freed memory.
+// `resolvedOp != nullptr` does not exclude `*ptr`, because a pointer to a
+// managed struct does resolve an operator.
+//
+// Without ANY one of these the program passes against that bug:
+//
+// (1) The element type is declared HERE, in the program: a MODULE generic
+//     specialized over a SCRIPT-LOCAL type is generated before
+//     registerAllLifecycle synthesizes that type's copy ctor, and where a ctor
+//     is available the ctor branch wins.
+// (2) The input is UNSORTED under the comparator. _find_run_c returns early on
+//     an ordered run and never reaches swap; ascending input under a descending
+//     comparator takes its reversing branch, which calls swap.
+// (3) Nothing is sorted BEFORE this: an earlier int[] sort instantiates the
+//     same generics after the ctor exists.
+// (4) The loop below binds BY VALUE and INTERPOLATES the managed field. The
+//     corruption is latent -- the fields read right after sort() -- and the
+//     copy interpolation makes is what faults.
+//
+// Re-verify an edit to this file by removing the fix and rebuilding, not by
+// reading it.
+import string;
+import array;
+import algorithm;
+import testkit;
+
+struct Row {
+    int n;
+    string tag;   // managed: this is what makes the element need a deep copy
+};
+
+function mk_row(int n, string tag) -> Row {
+    Row r;
+    r.n = n;
+    r.tag = tag;
+    return r;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    Row[] rows;
+    push(rows, mk_row(1, "one-long-enough-to-be-a-heap-allocation"));
+    push(rows, mk_row(3, "three-long-enough-to-be-a-heap-allocation"));
+
+    // Ascending input, descending comparator -> _find_run_c reverses -> swap.
+    sort(rows, lambda(const Row x, const Row y) -> bool { return x.n > y.n; });
+
+    string acc = "";
+    for rows : r { acc += `{r.n}:{r.tag} `; }
+
+    fails += ok("sorted elements keep their own managed field",
+                acc == "3:three-long-enough-to-be-a-heap-allocation "
+                       "1:one-long-enough-to-be-a-heap-allocation ");
+    return fails;
+}

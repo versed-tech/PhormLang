@@ -1,0 +1,71 @@
+// Reference tables kept in a generated data file beside the test script. tools/gen_math_ref.py
+// writes <name>.bin together with the module naming its tables, so the rows never pass through the
+// lexer: as literals, math_ref's 254k of them would fill the compiler's symbol pool.
+//
+// The file, little-endian: "PHREF001", a u64 table count, then per table a u64 name length, the
+// name padded to 8 bytes, the element width (4 or 8) and the element count as u64s, and the
+// elements padded to 8.
+import fs;
+import os;
+import memory;
+import string;
+import array;
+
+export struct RefData { u8[] bytes; }
+
+function pad8(u64 n) -> u64 { return (n + 7) / 8 * 8; }
+
+function word_at(const RefData* d, u64 at) -> u64 {
+    if (at + 8 > len(d.bytes)) { panic(`ref_data: a header at byte {at} runs past the file's end`); }
+    u64 w = 0;
+    memcpy(&w, &d.bytes[at], 8);
+    return w;
+}
+
+// `file` from the running script's directory (args()[0]), read whole; a missing file or a wrong
+// magic panics.
+export function ref_load(const char* file) -> RefData {
+    const string path = join(parent(args()[0]), file);
+    FsResult<u8[]> r = read_bytes(path);
+    if (r.tag == FsResult<u8[]>::error) { panic(`ref_data: reading {path}: {r.error}`); }
+    RefData d;
+    d.bytes = move(r.ok);
+    if (len(d.bytes) < 16 || memcmp(&d.bytes[0], "PHREF001", 8) != 0) {
+        panic(`ref_data: {path} is not a reference data file`);
+    }
+    return d;
+}
+
+// The byte offset of table `name`'s elements, checked against the `width` and `count` the
+// generated module declares, so a stale data file fails here, naming the table.
+export function ref_offset(const RefData* d, const char* name, u64 width, u64 count) -> u64 {
+    const u64 tables = word_at(d, 8);
+    const u64 want = cstr_len(name);
+    u64 at = 16;
+    for 0..tables : t {
+        const u64 nlen = word_at(d, at);
+        const u64 head = at + 8 + pad8(nlen);
+        const u64 w = word_at(d, head);
+        const u64 n = word_at(d, head + 8);
+        const u64 body = head + 16;
+        if (nlen == want && memcmp(&d.bytes[at + 8], name, want) == 0) {
+            if (w != width || n != count) {
+                panic(`ref_data: table {name} holds {n} elements of {w} bytes, the module declares {count} of {width}; rerun the generator`);
+            }
+            if (body + n * w > len(d.bytes)) { panic(`ref_data: table {name} runs past the file's end`); }
+            return body;
+        }
+        at = body + pad8(n * w);
+    }
+    panic(`ref_data: no table {name}; rerun the generator`);
+    return 0;
+}
+
+// Table `name` as `count` elements of T, copied out of the file.
+export function<T> ref_table(const RefData* d, const char* name, u64 count) -> T[] {
+    const u64 at = ref_offset(d, name, sizeof<T>(), count);
+    T[] out;
+    resize(out, count);
+    memcpy(&out[0], &d.bytes[at], count * sizeof<T>());
+    return out;
+}

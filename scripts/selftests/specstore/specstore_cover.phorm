@@ -1,0 +1,34 @@
+// Spec-store coverage fixture: the program. Compile with --flag compile-trace=1 and
+// read the "[spec]" lines: each names the site that keyed or filled an entry and the
+// outcome every serve request met. A cold compile of these modules covers every build
+// site; a warm one serves from module images; the spec-hold-* flags (see
+// specstore_selftest) order the modules so consumers meet entries mid-build.
+import std;
+import ss_box;
+import ss_left;
+import ss_right;
+import ss_comptime;
+import ss_steal;
+import ss_mcons;
+
+// A program global with an initializer: the program's own init is generated after its
+// deferred-glue window, so the specializations it needs (umap<string,int> and the
+// Array<UMapBucket<string,int>> copy ctor behind it) are built and published eagerly.
+umap<string,int> COUNTS = {"a": 1, "b": 2};
+
+function main() -> int {
+    Box<int> local = box_make(4, "main");
+    umap<string,int> counts = COUNTS;
+    int got = left_total() + right_total() + CT_TOTAL + CT_NOTES + CT_TAG + box_get(&local)
+            + rule_weight_total() + counts["a"] + counts["b"]
+            + right_byte() + steal_byte() + CT_SHAPE + box_word_total() + mcons_total();
+    // left 15+4+1+1, right 24+5+2, comptime 42+8, notes 3+4, tag 9+8, main 4, rules 2+3,
+    // counts 1+2, u8 boxes 9+10, shape "D%", words 1+2, even/odd component 1+2
+    int want = 21 + 31 + 50 + 7 + 17 + 4 + 5 + 3 + 19 + 2 + 3 + 3;
+    if (got != want) {
+        print(`specstore_cover: got {got} want {want}`);
+        return 1;
+    }
+    print("specstore_cover: ok");
+    return 0;
+}

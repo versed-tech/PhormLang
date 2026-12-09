@@ -1,0 +1,239 @@
+// oset.phorm — B-tree ordered set
+
+import array;
+import btree;   // the tree and its walk, shared with omap
+
+// =============================================================================
+// oset<T> — B-tree ordered set (order 10)
+// The tree is btree's, shared with omap; a node here holds keys alone. Sorted unique
+// elements.
+// =============================================================================
+
+export struct<T> OSetNode {
+    size_t num_keys;
+    size_t is_leaf;
+    T<9> keys;
+    OSetNode<T>*<10> children;
+};
+
+export struct<T> oset {
+    OSetNode<T>* root;
+    size_t count;
+};
+
+// `node` / `pos` are THE CURRENT POSITION, held denormalised in front of the ancestor
+// stack; the walk over them, its invariant and the measurements behind it are in
+// btree.phorm.
+export struct<T> OSetIter {
+    OSetNode<T>* node;
+    size_t pos;
+    OSetNode<T>*<20> stack;
+    size_t<20> indices;
+    size_t depth;
+};
+
+// --- Internal helpers ---
+
+// The node's slots, for btree's shared tree code (its header lists the contract). An oset
+// entry is its key alone: `add` passes the key as its own value, and the value hooks ignore
+// it. (`lo`/`hi` rather than `from`/`to`: `from` is the FFI-block keyword.)
+export function<T> _bt_new_node(const OSetNode<T>* like) -> OSetNode<T>* {
+    size_t sz = sizeof<OSetNode<T>>();
+    OSetNode<T>* node = OSetNode<T>*(alloc(sz));
+    memset(node, 0, sz);
+    return node;
+}
+
+export function<T> _bt_move_slot(OSetNode<T>* dst, size_t di, const OSetNode<T>* src, size_t si) -> void {
+    dst.keys[di] = src.keys[si];
+}
+
+export function<T> _bt_store(OSetNode<T>* node, size_t i, const T key, const T val) -> void {
+    node.keys[i] = key;
+}
+
+export function<T> _bt_update(OSetNode<T>* node, size_t i, const T val) -> void {}
+
+export function<T> _bt_retire(OSetNode<T>* node, size_t lo, size_t hi) -> void {
+    #if (needs_cleanup<T>())
+    for (size_t i = lo; i < hi; ++i) {
+        destroy(&node.keys[i]);
+        memset(&node.keys[i], 0, sizeof<T>());
+    }
+    #endif
+}
+
+export function<T> _bt_release(OSetNode<T>* node, size_t lo, size_t hi) -> void {
+    #if (needs_cleanup<T>())
+    for (size_t i = lo; i < hi; ++i) { destroy(&node.keys[i]); }
+    #endif
+}
+
+// --- Lifecycle ---
+
+// Default constructor: init empty set
+function<T> oset() -> oset<T> {
+    #assert(hasTrait<T>("ORDERED"), "oset element type must be ordered");
+    #assert(hasTrait<T>("EQUATABLE"), "oset element type must be equatable");
+    oset<T> result;
+    return result;
+}
+
+// Copy constructor: deep-copy from source
+function<T> oset(const oset<T>* src) -> oset<T> {
+    #assert(hasTrait<T>("ORDERED"), "oset element type must be ordered");
+    #assert(hasTrait<T>("EQUATABLE"), "oset element type must be equatable");
+    oset<T> result;
+    result.count = src.count;
+    result.root =@ _bt_clone_subtree(src.root);
+    return result;
+}
+
+// Converting constructor: build an ordered set from a buffer of elements. A
+// plain buffer literal `<a, b, c>` lifts into an oset when the expected type is
+// `oset<T>`. See uset.phorm for the rationale.
+function<T,size_t N> oset(T<N> elems) -> oset<T> {
+    oset<T> result;
+    for (size_t i = 0; i < N; ++i) {
+        add(result, elems[i]);
+    }
+    return result;
+}
+
+destructor<T> oset<T> {
+    _bt_free_subtree(this.root);
+}
+
+// --- Public API ---
+
+// Value-returning readers take a CONST receiver in their single definition: a
+// mutable `oset` binds here too, since adding const to an argument is implicit.
+export function<T> len(const oset<T> s) -> size_t {
+    return s.count;
+}
+
+export function<T> empty(const oset<T> s) -> bool {
+    return s.count == 0;
+}
+
+export function<T> contains(const oset<T> s, const T key) -> bool {
+    size_t pos = 0;
+    return _bt_find(s.root, key, &pos) !=@ null;
+}
+
+export function<T> add(oset<T> s, const T key) -> bool {
+    bool added = false;
+    s.root =@ _bt_insert(s.root, key, key, &added);
+    if (added) { s.count = s.count + 1; }
+    return added;
+}
+
+export function<T> remove(oset<T> s, const T key) -> bool {
+    bool removed = false;
+    s.root =@ _bt_remove(s.root, key, &removed);
+    if (removed) { s.count = s.count - 1; }
+    return removed;
+}
+
+export function<T> clear(oset<T> s) -> size_t {
+    size_t old_count = s.count;
+    _bt_free_subtree(s.root);
+    s.root =@ null;
+    s.count = 0;
+    return old_count;
+}
+
+// --- Iterator ---
+
+// CONST POINTER RECEIVERS, as `omap`'s, which carries the full reasoning.
+// `OSetIter<T>` is a 20-deep node stack plus 20 indices plus a depth, so a
+// by-value comparison would copy the whole thing TWICE per walk step (a type
+// needing no cleanup is copied, not borrowed). One definition each: these return a value, so a mutable
+// argument binds to the const parameter. One comparison with `!=` delegating: both stay
+// inside the auto-inline budget, so the walk loop pays no call per step.
+export operator<T> ==(const OSetIter<T>* a, const OSetIter<T>* b) -> bool {
+    return _bt_iter_eq(a, b);
+}
+
+export operator<T> !=(const OSetIter<T>* a, const OSetIter<T>* b) -> bool {
+    // Written `*a == *b` only to suppress the two-pointer warning: both operands are
+    // pointers here, so the bare form is auto-dereffed to the same call. Verified at
+    // PHORM_NO_INLINE: the operator body is identical either way, seven instructions
+    // that pass the pointers straight through. No copy of the iterator is materialized,
+    // which is the thing that would matter -- see the by-value note above.
+    return !(*a == *b);
+}
+
+// What a CONST set iterates with -- C++'s const_iterator: the same walk over `const`
+// nodes.
+export struct<T> OSetConstIter {
+    const OSetNode<T>* node;
+    size_t pos;
+    const OSetNode<T>*<20> stack;
+    size_t<20> indices;
+    size_t depth;
+};
+
+export operator<T> ==(const OSetConstIter<T>* a, const OSetConstIter<T>* b) -> bool {
+    return _bt_iter_eq(a, b);
+}
+
+export operator<T> !=(const OSetConstIter<T>* a, const OSetConstIter<T>* b) -> bool {
+    return !(*a == *b);
+}
+
+// `= noinit`: btree's `_bt_begin` carries why it is safe and what it buys.
+export function<T> begin(oset<T> s) -> OSetIter<T> {
+    OSetIter<T> it = noinit;
+    _bt_begin(&it, s.root);
+    return it;
+}
+
+export function<T> begin(const oset<T> s) -> OSetConstIter<T> {
+    OSetConstIter<T> it = noinit;
+    _bt_begin(&it, s.root);
+    return it;
+}
+
+export function<T> end(oset<T> s) -> OSetIter<T> {
+    OSetIter<T> it = noinit;
+    _bt_end(&it);
+    return it;
+}
+
+export function<T> end(const oset<T> s) -> OSetConstIter<T> {
+    OSetConstIter<T> it = noinit;
+    _bt_end(&it);
+    return it;
+}
+
+export function<T> advance(OSetIter<T>* it) -> void { _bt_advance(it); }
+export function<T> advance(OSetConstIter<T>* it) -> void { _bt_advance(it); }
+
+// Const receiver. The element by `const` pointer, as omap's `key`: `for s : x` binds the set's
+// own element instead of copying it every iteration, and `const` because changing it in place
+// would break the order. See the note on `==` for why the receivers are pointers. Reads the hot
+// pair: two plain loads, where indexing the stack by a runtime depth cost three and one of them
+// fed the other's address.
+export function<T> elem(const OSetIter<T>* it) -> const T* {
+    return &it.node.keys[it.pos];
+}
+
+export function<T> elem(const OSetConstIter<T>* it) -> const T* {
+    return &it.node.keys[it.pos];
+}
+
+// Returns iterator to first element >= search key, or end() if none
+export function<T> lower_bound(oset<T> s, const T search) -> OSetIter<T> {
+    OSetIter<T> it = noinit;
+    _bt_lower_bound(&it, s.root, search);
+    return it;
+}
+
+// Returns iterator to first element > search key, or end() if none
+export function<T> upper_bound(oset<T> s, const T search) -> OSetIter<T> {
+    OSetIter<T> it = lower_bound(s, search);
+    _bt_skip_equal(&it, search);
+    return it;
+}
+

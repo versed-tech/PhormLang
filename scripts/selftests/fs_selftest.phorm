@@ -1,0 +1,274 @@
+// Self-test: fs module -- pure path manipulation plus a temp-file write/read/
+// exists/remove round-trip (in temp_dir(), cleaned up).
+import fs;
+import string;
+import testkit;  // shared eq_* / ok assertion helpers
+import test_env; // scratch_dir, and current_process_id through process
+
+// Poll until `name` shows up in a batch, or the tries run out.
+//
+// Waiting for the NAME rather than for any event at all is what makes this
+// reliable: a drain is non-blocking by design, so batches arrive split across
+// polls in whatever way the kernel posted them; returning on the first non-empty
+// batch could hand back leftover events for the temp file while the rename is
+// still in flight.
+//
+// Polling a bounded number of times is what a real caller does too. `sleep_ms` is
+// fine HERE because this is a plain program; inside an actor it would block a
+// worker rather than park.
+// Matches the KIND as well as the name. Name alone would pass against a broken
+// action mapping -- the rename-over test in particular reports the right file
+// whichever way the FILE_ACTION_* codes are translated, so a name-only
+// assertion cannot tell a working mapping from one that calls everything
+// `modified`.
+function wait_for_kind(fs.Watcher* w, string name, fs.FileChange kind,
+                       int tries) -> bool {
+    for 0..tries : i {
+        FsResult<Array<fs.FileEvent>> r = drain(w);
+        if (r.tag == FsResult<Array<fs.FileEvent>>::ok) {
+            for r.ok : e {
+                if (e.name == name && e.kind.tag == kind.tag) { return true; }
+            }
+        }
+        sleep_ms(20);
+    }
+    return false;
+}
+
+function wait_for(fs.Watcher* w, string name, int tries) -> bool {
+    for 0..tries : i {
+        FsResult<Array<fs.FileEvent>> r = drain(w);
+        if (r.tag == FsResult<Array<fs.FileEvent>>::ok) {
+            for r.ok : e { if (e.name == name) { return true; } }
+        }
+        sleep_ms(20);
+    }
+    return false;
+}
+
+function t_watch() -> int {
+    int f = 0;
+    string dir = scratch_dir("fs_watch_test");
+
+    FsResult<fs.Watcher> wr = watch_dir(dir);
+    if (wr.tag == FsResult<fs.Watcher>::error) {
+        // Not a failure off Windows: a platform without a watcher reports
+        // that explicitly rather than pretending to work.
+        #if (PLATFORM == "Windows")
+            f += ok("watch_dir opened", false);
+        #endif
+        must(remove_all(dir));
+        return f;
+    }
+    // BORROWED out of the Result, not extracted: the copy ctor is deleted, and
+    // the Result stays the owner so scope exit closes the watch.
+    fs.Watcher* w = &wr.ok;
+
+    // --- create ---
+    string a = join(dir, "a.txt");
+    must(write_text(a, "one"));
+    f += ok("create is reported as appeared",
+            wait_for_kind(w, "a.txt", fs.FileChange::appeared(), 25));
+
+    // --- modify ---
+    must(write_text(a, "two"));
+    f += ok("modify is reported as modified",
+            wait_for_kind(w, "a.txt", fs.FileChange::modified(), 25));
+
+    // --- THE RENAME-OVER CASE, which is why the directory is the primitive ---
+    //
+    // This is how editors and compilers save: write a temp file, then rename it
+    // over the target. A watch bound to the target's INODE (inotify on the file,
+    // kqueue on an fd) survives this pointed at an unreachable inode and goes
+    // silently deaf. Watching the directory sees the new name arrive.
+    string tmp = join(dir, "a.txt.tmp");
+    must(write_text(tmp, "three"));
+    // Waiting for the temp's own event first SYNCHRONISES: it guarantees the
+    // queue is caught up to just before the rename, so what follows cannot be
+    // satisfied by a stale batch.
+    wait_for(w, "a.txt.tmp", 25);
+    must(rename(tmp, a));
+    // APPEARED, not modified: the target name arrives via RENAMED_NEW_NAME.
+    // That is the whole point -- an inode-bound watch sees nothing here.
+    f += ok("rename-over reports the TARGET name as appeared",
+            wait_for_kind(w, "a.txt", fs.FileChange::appeared(), 25));
+
+    // --- delete ---
+    must(remove(a));
+    f += ok("delete is reported as vanished",
+            wait_for_kind(w, "a.txt", fs.FileChange::vanished(), 25));
+
+    // --- debounce: a burst inside one window collapses to a single event ---
+    //
+    // Two assertions, because either alone is passable by a broken
+    // implementation: withholding-only would pass a debounce that simply
+    // dropped everything, and counting-only would pass one that deduplicated
+    // without ever holding (so a caller still saw a half-written file).
+    watch_debounce(w, 120.0);
+    string b = join(dir, "b.txt");
+    must(write_text(b, "1"));
+    must(write_text(b, "2"));
+    must(write_text(b, "3"));
+
+    bool leaked = false;
+    FsResult<Array<fs.FileEvent>> early = drain(w);
+    if (early.tag == FsResult<Array<fs.FileEvent>>::ok) {
+        for early.ok : e { if (e.name == string("b.txt")) { leaked = true; } }
+    }
+    f += ok("a debounced burst is withheld inside the window", !leaked);
+
+    // Past the window. Keep polling after the first sighting rather than
+    // stopping at it -- stopping would hide a second copy, which is exactly the
+    // failure the coalescing is supposed to prevent.
+    sleep_ms(160);
+    int seen = 0;
+    for 0..10 : i {
+        FsResult<Array<fs.FileEvent>> late = drain(w);
+        if (late.tag == FsResult<Array<fs.FileEvent>>::ok) {
+            for late.ok : e { if (e.name == string("b.txt")) { seen += 1; } }
+        }
+        sleep_ms(20);
+    }
+    f += ok("a debounced burst arrives as exactly one event", seen == 1);
+
+    // --- PARTIAL release: some names come out while others are still held ----
+    //
+    // The drain releases by compacting survivors to the front of `held` and
+    // erasing the spent tail in one go. The failure that shape invites is
+    // LOSING A SURVIVOR: an off-by-one in the compaction drops a name still
+    // inside its window, and it is never reported. This holds several names,
+    // releases only the older half, and checks the younger half still arrives;
+    // asserting on the FULL SET keeps it robust against events split across
+    // polls.
+    string[] got;
+    for 0..4 : i { must(write_text(join(dir, `p{i}.txt`), "x")); }
+    sleep_ms(220);                                   // p* now past the window
+    for 0..3 : i { must(write_text(join(dir, `q{i}.txt`), "x")); }
+
+    // Until all seven are in: a lost survivor runs the polls out and fails below.
+    int haveP = 0;
+    int haveQ = 0;
+    for 0..30 : poll {
+        FsResult<Array<fs.FileEvent>> r3 = drain(w);
+        if (r3.tag == FsResult<Array<fs.FileEvent>>::ok) {
+            for r3.ok : e {
+                if (!contains(got, e.name)) { push(got, e.name); }
+            }
+        }
+        haveP = 0;
+        haveQ = 0;
+        for 0..4 : i { if (contains(got, `p{i}.txt`)) { haveP += 1; } }
+        for 0..3 : i { if (contains(got, `q{i}.txt`)) { haveQ += 1; } }
+        if (haveP == 4 && haveQ == 3) { break; }
+        sleep_ms(20);
+    }
+    f += eq_i("every older name was released", haveP, 4);
+    f += eq_i("and every held name survived compaction", haveQ, 3);
+
+    watch_debounce(w, 0.0);
+
+    // --- closure form: same events, delivered through a callback ---
+    //
+    // The closure runs on THIS thread, so it may mutate a local reached by
+    // address -- which is also what makes the counts below trustworthy: they
+    // are written by the callback itself, not inferred from a return value.
+    int all = 0;
+    int hits = 0;
+    int other = 0;
+    int* all_p = &all;
+    int* hits_p = &hits;
+    int* other_p = &other;
+
+    string c = join(dir, "c.txt");
+    string d = join(dir, "d.txt");
+    must(write_text(c, "c"));
+    must(write_text(d, "d"));
+    for 0..12 : i {
+        must(watch_pump(w, closure(fs.FileEvent e) -> void { *all_p += 1; }));
+        if (all > 0) { break; }
+        sleep_ms(10);
+    }
+    f += ok("watch_pump delivers through the closure", all > 0);
+
+    // BOTH halves of the filter are measured by the SAME pump, and that is the
+    // point: counting the skipped name with a separate unfiltered pump would
+    // pass whenever those events had already been consumed elsewhere, which is
+    // exactly what the polling above does.
+    must(write_text(c, "cc"));
+    must(write_text(d, "dd"));
+    for 0..12 : i {
+        must(watch_pump_file(w, "c.txt", closure(fs.FileEvent e) -> void {
+            if (e.name == string("c.txt")) { *hits_p += 1; }
+            // `overflow` is deliberately delivered through the filter, so it is
+            // not a filter leak and must not be counted as one.
+            else if (e.kind.tag != fs.FileChange::overflow) { *other_p += 1; }
+        }));
+        sleep_ms(10);
+    }
+    f += ok("watch_pump_file delivered the watched name", hits > 0);
+    f += ok("watch_pump_file delivered nothing else", other == 0);
+    must(remove(c));
+    must(remove(d));
+
+    // --- close is idempotent, and drain refuses afterwards ---
+    watch_close(w);
+    watch_close(w);
+    FsResult<Array<fs.FileEvent>> after = drain(w);
+    f += ok("drain on a closed watcher errors",
+            after.tag == FsResult<Array<fs.FileEvent>>::error);
+
+    must(remove_all(dir));
+    return f;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // Path manipulation (separator-tolerant; extension includes the dot).
+    fails += eq_s("filename",       filename("dir/sub/file.txt"), "file.txt");
+    fails += eq_s("parent",         parent("dir/sub/file.txt"),   "dir/sub");
+    fails += eq_s("stem",           stem("archive.tar.gz"),       "archive.tar");
+    fails += eq_s("extension",      extension("archive.tar.gz"),  ".gz");
+    fails += eq_s("extension none", extension("noext"),           "");
+    fails += eq_s("with_extension", with_extension("file.txt", "md"), "file.md");
+    fails += ok("is_absolute(relative) false", !is_absolute("relative/path"));
+
+    // The running executable: phorm.exe (phorm on Linux), absolute, '/'-separated, existing.
+    const string exe = executable_path();
+    fails += ok("executable_path: an absolute path to the running phorm, which exists",
+        is_absolute(exe) && exists(exe) && find(exe, '\\') == NPOS && starts_with(filename(exe), "phorm"));
+
+    // Temp round-trip: write -> exists -> read-back -> remove -> gone.
+    // temp_dir() + join() rather than getenv("TEMP") + a literal "\\": TEMP is
+    // unset on Linux, so the raw getenv returned null and the string ctor
+    // segfaulted in strlen before the first assertion ran. In temp_dir() itself, which is what
+    // this checks; the process id keeps two runs (every process of a user shares it) apart.
+    fails += ok("temp_dir non-empty", len(temp_dir()) > 0);
+    string path = join(temp_dir(), `phorm_fs_selftest_{current_process_id()}.tmp`);
+
+    FsResult<bool> w = write_text(path, "hello fs");
+    fails += ok("write_text", w.tag == FsResult<bool>::ok);
+    fails += ok("exists after write", exists(path));
+
+    FsResult<string> r = read_text(path);
+    fails += ok("read_text", r.tag == FsResult<string>::ok);
+    if (r.tag == FsResult<string>::ok) {
+        fails += eq_s("read_text content", r.ok, "hello fs");
+    }
+
+    // NUL bytes are content: read_text stopped at the first (a NUL-terminated string
+    // ctor) and returned "" for a file starting with one.
+    string nul = "a";
+    push_back(&nul, 0);
+    nul += "b";
+    must(write_text(path, nul));
+    FsResult<string> rn = read_text(path);
+    fails += eq_z("read_text keeps NUL bytes", rn.tag == FsResult<string>::ok ? len(rn.ok) : 0, 3);
+
+    must(remove(path));
+    fails += ok("removed -> absent", !exists(path));
+    fails += ok("remove_all of what is not there succeeds: nothing is there", remove_all(path).tag == FsResult<bool>::ok);
+
+    fails += t_watch();
+    return fails;
+}

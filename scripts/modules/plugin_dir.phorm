@@ -1,0 +1,29 @@
+// plugin_dir.phorm -- the modules a `#module_dir` directory holds, for a comptime generator.
+//
+// A plugin kit is a pair: `#module_dir "spec";` imports every module in a directory, and a
+// `#graft` generator emits code over the same set (a widget enum, a tool registration). The
+// two must read ONE directory. The directive resolves a relative spec against the module
+// search paths before the working directory, so the generator asks the compiler where the
+// directive looked (`module_dir_path`) instead of listing `spec` itself, which would see the
+// working directory only.
+import string;
+import array;
+import fs;
+import algorithm;
+
+// The module names in the directory `#module_dir spec` imports, sorted; empty when the spec
+// names no directory.
+export function plugin_modules(string spec) -> string[] {
+    string[] names;
+    string dir = module_dir_path(spec.data());
+    if (empty(dir)) { return names; }
+    Result<string, DirEntry[]> r = list_dir(dir);
+    if (r.tag == Result<string, DirEntry[]>::error) { return names; }
+    for r.ok : e {
+        string n = e.name;
+        if (!ends_with(n, ".phorm")) { continue; }
+        names.push(substr(n, 0, n.len() - 6));
+    }
+    sort(names);
+    return names;
+}

@@ -1,0 +1,13 @@
+// ============================================================================
+// unicode_script.phorm -- Script and Script_Extensions, from the UCD
+// ============================================================================
+//
+// Built from Scripts.txt, ScriptExtensions.txt and the sc lines of
+// PropertyValueAliases.txt by tools/unicode_gen (see unicode_ucd) into
+// unicode_script_data. Programs use it through the `unicode` module.
+
+import std;
+import unicode_ucd;
+import unicode_script_data;
+
+export const ScriptTables SCRIPTS = script_tables();

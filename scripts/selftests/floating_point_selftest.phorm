@@ -1,0 +1,375 @@
+// Self-test: float / double -- scalar arithmetic, the six comparisons, register +
+// stack-overflow param marshalling (incl. the cyclic-marshal resolver case), struct
+// fields, pointer writes, control flow, float/double conversions, the game-loop
+// "bounce" pattern, and the mixed-type comparison-operator permutations
+// (int/float/double + auto-deref through ptrs).
+import string;
+import testkit;
+
+#noinline function _neg_d(double x) -> double { return -x; }
+#noinline function _neg_f(float x) -> float { return -x; }
+
+// --- param-marshalling helpers (register + stack overflow) ---
+function double_it(float x) -> float { return x * 2.0f; }
+function add2(float a, float b) -> float { return a + b; }
+function sum4(float a, float b, float c, float d) -> float { return a + b + c + d; }
+function mix(int a, float b, int c, float d) -> int { return a + int(b) + c + int(d); }
+function sum5(float a, float b, float c, float d, float e) -> float { return a + b + c + d + e; }
+function sum6(float a, float b, float c, float d, float e, float f) -> float {
+    return a + b + c + d + e + f;
+}
+// cyclic-marshal: forwarding params reversed forces the resolver to break a
+// register-swap cycle with a scratch (a clobbered scratch yields a wrong number).
+function combine6(float a, float b, float c, float d, float e, float f) -> float {
+    return a*100000.0f + b*10000.0f + c*1000.0f + d*100.0f + e*10.0f + f;
+}
+function shuffle6(float a, float b, float c, float d, float e, float f) -> float {
+    return combine6(f, e, d, c, b, a);
+}
+// SysV passes EIGHT float arguments in registers (XMM0-XMM7) where Win64
+// passes four, so a full eight-way reversal is the widest marshal cycle the
+// ABI admits: every XMM parameter register is a destination, and the
+// cycle-break scratch has to come from outside the parameter set entirely.
+// A scratch search sized to Win64's six caller-saved XMMs finds nothing here
+// and falls back to a memory break that no later pass lowers. Accumulate in
+// double -- 87654321 needs 27 mantissa bits, more than a float carries.
+//
+// `#noinline` is load-bearing: auto-inlining folds the forwarding call away and
+// the reversal never becomes a register marshal at all (so `shuffle6` above,
+// whose `call combine6` does not survive in the -O0 IR, exercises no marshal
+// cycle on SysV).
+#noinline function combine8(float a, float b, float c, float d,
+                            float e, float f, float g, float h) -> double {
+    return double(a)*10000000.0 + double(b)*1000000.0 + double(c)*100000.0
+         + double(d)*10000.0    + double(e)*1000.0    + double(f)*100.0
+         + double(g)*10.0       + double(h);
+}
+function shuffle8(float a, float b, float c, float d,
+                  float e, float f, float g, float h) -> double {
+    return combine8(h, g, f, e, d, c, b, a);
+}
+// The shape this surfaced through. Reading two parameters inside ONE
+// interpolation keeps both live across the string-building calls, so a
+// marshal that handed two parameter registers the same value shows up as
+// `f` returning e's value rather than as a quietly unused register.
+function param6_across_calls(float a, float b, float c, float d,
+                             float e, float f) -> float {
+    string s = `{double(e)} {double(f)}`;
+    if (len(s) == 0) { return 0.0f; }
+    return f;
+}
+
+struct Vec2  { float x; float y; };
+struct Point { float x; float y; };
+
+// struct-ptr + float overflow params (mixed integer + XMM overflow slots)
+function ovf_test(Vec2 pos, int mode, float w, float h, float margin) -> int {
+    return int(w + h + margin) + mode;
+}
+
+function pi_f() -> float { return 3.14f; }
+function pi_d() -> double { return 3.14; }
+function distance_sq(Point p) -> float { return p.x * p.x + p.y * p.y; }
+function negate_f(float* p) -> void { *p = -*p; }
+function flip(Vec2* v) -> void { v.x = -v.x; v.y = -v.y; }
+function clamp_f(float x, float lo, float hi) -> float {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+function in_range(float x, float lo, float hi) -> bool { return x >= lo && x <= hi; }
+
+// game-loop bounce: reflect velocity off the four walls.
+function bounce(Vec2 pos, Vec2* vel, float w, float h, float margin) -> void {
+    if (pos.x <= margin && vel.x < 0.0f) { vel.x = -vel.x; }
+    if (pos.x >= w - margin && vel.x > 0.0f) { vel.x = -vel.x; }
+    if (pos.y <= margin && vel.y < 0.0f) { vel.y = -vel.y; }
+    if (pos.y >= h - margin && vel.y > 0.0f) { vel.y = -vel.y; }
+}
+
+// Out-param writers for the pointer-store checks below. Small on purpose: the
+// bug they cover only appears when the body is INLINED into its caller, because
+// the out-of-line version leaves the constant in a GPR and the (wrong) integer
+// store is accidentally right.
+function _set_double_out(double* out) -> void { double v = 42.5;  out = v; }
+function _set_float_out(float* out)   -> void { float  v = 3.25f; out = v; }
+function _set_int_out(int* out)       -> void { int    v = 7;     out = v; }
+function _add_double_out(double* out) -> void { out += 2.5; }
+
+// f64 (not `double`) payload, so the enum-payload load has to pick MOVSD from
+// a structural test rather than pointer identity against t_double.
+enum F64Box { none, value(f64) };
+
+function _f64_payload_roundtrip() -> double {
+    F64Box b = F64Box::value(12345.6789);
+    if (b.tag != F64Box::value) { return 0.0; }
+    return b.value;
+}
+
+// Same for the coroutine yield path.
+function _f64_yield_roundtrip() -> double {
+    coroutine<f64> c = coroutine() -> f64 {
+        yield 9876.54321;
+    };
+    double got = 0.0;
+    for c : v {
+        got = v;
+    }
+    return got;
+}
+
+// A negative int arithmetic result meeting a floating operand. The 32-bit result sits
+// zero-extended in its register, and a mixed-operand conversion reading it at 64 bits
+// turns 2 - 8 into 4294967290 (a 30/360 fraction across a month boundary).
+struct Ymd { int y; int m; int d; };
+#noinline function _months_d(Ymd a, Ymd b) -> double { return 30.0 * (b.m - a.m); }
+#noinline function _months_f(Ymd a, Ymd b) -> float { return 2.0f * (b.m - a.m); }
+#noinline function _months_acc(Ymd a, Ymd b) -> double {
+    double d = 1.0;
+    d += b.m - a.m;
+    return d;
+}
+
+function main() -> int {
+    int fails = 0;
+
+    // --- scalar float arithmetic ---
+    float fa = 3.5f; float fb = 2.5f;
+    fails += eq_f("float add", fa + fb, 6.0f, 0.0001f);
+    fails += eq_f("float sub", 10.0f - 3.0f, 7.0f, 0.0001f);
+    fails += eq_f("float mul", 4.0f * 3.0f, 12.0f, 0.0001f);
+    fails += eq_f("float div", 15.0f / 3.0f, 5.0f, 0.0001f);
+    float fn = -7.0f;
+    fails += eq_f("float negation", -fn, 7.0f, 0.0001f);
+    float c2 = 2.0f; float c3 = 3.0f; float c4 = 4.0f;
+    fails += eq_f("float compound", (c2 + c3) * c4 - c2, 18.0f, 0.0001f);
+
+    // --- scalar double arithmetic ---
+    double da = 3.5; double db = 2.5;
+    fails += eq_f("double add", da + db, 6.0, 0.000001);
+    double d2 = 2.0; double d3 = 3.0; double d4 = 4.0;
+    fails += eq_f("double compound", (d2 + d3) * d4 - d2, 18.0, 0.000001);
+
+    // --- float comparisons ---
+    fails += ok("float less than", 1.0f < 2.0f);
+    fails += ok("float greater than", 5.0f > 2.0f);
+    fails += ok("float less-or-equal (equal)", 3.0f <= 3.0f);
+    float xn = -3.0f;
+    fails += ok("float negative < 0", xn < 0.0f);
+    float xz = 0.0f;
+    fails += ok("float 0 >= 0", xz >= 0.0f);
+
+    // --- register-passed params ---
+    fails += eq_f("single float param", double_it(5.0f), 10.0f, 0.0001f);
+    fails += eq_f("two float params", add2(3.0f, 4.0f), 7.0f, 0.0001f);
+    fails += eq_f("four float params (all reg)", sum4(1.0f, 2.0f, 3.0f, 4.0f), 10.0f, 0.0001f);
+    fails += eq_i("mixed int/float params", mix(1, 2.0f, 3, 4.0f), 10);
+
+    // --- stack-overflow params (5th+) ---
+    fails += eq_f("five float params (1 overflow)", sum5(1.0f, 2.0f, 3.0f, 4.0f, 5.0f), 15.0f, 0.0001f);
+    fails += eq_f("six float params (2 overflow)", sum6(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f), 21.0f, 0.0001f);
+    fails += eq_i("cyclic-marshal six params", int(shuffle6(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f)), 654321);
+    fails += eq_f("cyclic-marshal eight params (SysV register width)",
+                  shuffle8(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f),
+                  87654321.0, 0.5);
+    fails += eq_f("six float params live across calls",
+                  param6_across_calls(1.0f, 2.0f, 3.0f, 4.0f, -1.5f, 2.5f),
+                  2.5, 0.0001);
+    Vec2 ovp = Vec2{1.0f, 2.0f};
+    fails += eq_i("struct-ptr + float overflow params", ovf_test(ovp, 100, 10.0f, 20.0f, 30.0f), 160);
+
+    // --- returns ---
+    fails += eq_f("return float", pi_f() * 100.0f, 314.0f, 0.01f);
+    fails += eq_f("return double", pi_d() * 100.0, 314.0, 0.0001);
+
+    // --- struct fields ---
+    Point sp = Point{3.0f, 4.0f};
+    fails += eq_f("struct field read", sp.x + sp.y, 7.0f, 0.0001f);
+    Point wp = Point{1.0f, 2.0f};
+    wp.x = 10.0f; wp.y = 20.0f;
+    fails += eq_f("struct field write", wp.x + wp.y, 30.0f, 0.0001f);
+    fails += eq_f("struct passed to function", distance_sq(Point{3.0f, 4.0f}), 25.0f, 0.0001f);
+
+    // --- pointer writes ---
+    float pv = 5.0f;
+    negate_f(&pv);
+    fails += eq_f("write through pointer", pv, -5.0f, 0.0001f);
+    Vec2 fv = Vec2{3.0f, 4.0f};
+    flip(&fv);
+    fails += eq_f("struct field write through pointer", fv.x + fv.y, -7.0f, 0.0001f);
+
+    // --- control flow ---
+    fails += eq_f("if/else on float compare", clamp_f(-5.0f, 0.0f, 10.0f), 0.0f, 0.0001f);
+    float wsum = 0.0f; int wi = 0;
+    while (wi < 5) { wsum += float(wi); ++wi; }
+    fails += eq_f("while loop float accumulator", wsum, 10.0f, 0.0001f);
+    float prod = 1.0f;
+    for 1..=5 : i { prod *= float(i); }
+    fails += eq_f("for loop float product", prod, 120.0f, 0.0001f);
+    int rr = 0;
+    if (in_range(5.0f, 0.0f, 10.0f))  { ++rr; }
+    if (in_range(-1.0f, 0.0f, 10.0f)) { rr += 10; }
+    if (in_range(15.0f, 0.0f, 10.0f)) { rr += 100; }
+    fails += eq_i("&& with float comparisons", rr, 1);
+
+    // --- conversions ---
+    int ix = 42;
+    fails += eq_i("int->float->int round trip", int(float(ix)), 42);
+    float wf = 3.14f;
+    fails += eq_f("float->double widening", double(wf) * 100.0, 314.0, 1.0);
+    double nd = 7.5;
+    fails += eq_f("double->float narrowing", float(nd) * 2.0f, 15.0f, 0.0001f);
+
+    // --- string interpolation of a float (must not crash) ---
+    float ipx = 3.14f;
+    string s = `x={ipx}`;
+    fails += ok("float interpolation non-empty", len(s) > 2);
+
+    // --- bounce pattern (game-loop velocity reflection) ---
+    Vec2 pos1 = Vec2{10.0f, 20.0f};
+    Vec2 vel1 = Vec2{-3.0f, 4.0f};
+    bounce(pos1, &vel1, 800.0f, 600.0f, 50.0f);
+    fails += eq_f("bounce single wall (left)", vel1.x, 3.0f, 0.0001f);
+    fails += eq_i("bounce four-condition composite", int(vel1.x * 10.0f + vel1.y), 34);
+    Vec2 pos2 = Vec2{760.0f, 300.0f};
+    Vec2 vel2 = Vec2{5.0f, -2.0f};
+    bounce(pos2, &vel2, 800.0f, 600.0f, 50.0f);
+    fails += eq_i("bounce right wall hit", int(vel2.x * 10.0f + vel2.y), -52);
+
+    // --- comparison-operator type permutations (genBinary -> genFloatOp when
+    //     either operand is FP, even though the result type is bool) ---
+    int perm = 0;
+    double pd1 = 1.0; double pd2 = 2.0;
+    if (!(pd1 < pd2)) { perm += 1; }
+    if (pd2 < pd1)    { perm += 1; }
+    float pf1 = 1.0f; float pf2 = 2.0f;
+    if (!(pf1 < pf2)) { perm += 1; }
+    if (pf2 < pf1)    { perm += 1; }
+    int pi1 = 1; double pd3 = 2.0;
+    if (!(pi1 < pd3)) { perm += 1; }       // int < double
+    double pd4 = 1.0; int pi2 = 2;
+    if (!(pd4 < pi2)) { perm += 1; }       // double < int
+    int pi3 = 1; float pf3 = 2.0f;
+    if (!(pi3 < pf3)) { perm += 1; }       // int < float
+    float pf4 = 1.0f; int pi4 = 2;
+    if (!(pf4 < pi4)) { perm += 1; }       // float < int
+    float pf5 = 1.0f; double pd5 = 2.0;
+    if (!(pf5 < pd5)) { perm += 1; }       // float < double
+    double pd6 = 1.0; float pf6 = 2.0f;
+    if (!(pd6 < pf6)) { perm += 1; }       // double < float
+    fails += eq_i("mixed-type < permutations", perm, 0);
+
+    // --- comparison / arithmetic through auto-deref pointers ---
+    int pderr = 0;
+    double za = 1.0; double* zpa = &za;
+    if (!(*zpa < 2.0)) { pderr += 1; }              // *dptr < d
+    double zb = 2.0; double* zpb = &zb;
+    if (!(1.0 < *zpb)) { pderr += 1; }              // d < *dptr
+    double zc = 3.0; double* zpc = &zc;
+    if (int(*zpc + 4.0) != 7) { pderr += 1; }       // *dptr + d
+    float za2 = 1.0f; float* zpa2 = &za2;
+    if (!(*zpa2 < 2.0f)) { pderr += 1; }            // *fptr < f
+    float zb2 = 3.0f; float* zpb2 = &zb2;
+    if (int(*zpb2 + 4.0f) != 7) { pderr += 1; }     // *fptr + f
+    double zx = 1.0; double zy = 2.0;
+    double* zpx = &zx; double* zpy = &zy;
+    if (!(*zpx < *zpy)) { pderr += 1; }             // *dptr < *dptr
+    int ia = 1; int* ipa = &ia;
+    if (!(*ipa < 2.0)) { pderr += 1; }              // *iptr < d
+    int ib = 2; int* ipb = &ib;
+    if (!(1.0 < *ipb)) { pderr += 1; }              // d < *iptr
+    double zd = 1.0; double* zpd = &zd;
+    if (!(*zpd < 2)) { pderr += 1; }                // *dptr < i
+    double ze = 2.0; double* zpe = &ze;
+    if (!(1 < *zpe)) { pderr += 1; }                // i < *dptr
+    int ic = 1; int* ipc = &ic;
+    if (!(*ipc < 2.0f)) { pderr += 1; }             // *iptr < f
+    float zfc = 1.0f; float* zpfc = &zfc;
+    if (!(*zpfc < 2)) { pderr += 1; }               // *fptr < i
+    fails += eq_i("auto-deref pointer FP compares", pderr, 0);
+
+    // --- f64 is `double` STRUCTURALLY, not by pointer identity ---
+    //
+    // `double` and `f64` are separately created interned types, and every
+    // floating-point intrinsic is registered as f64. A site testing the type with
+    // `== builtins().t_double`, which is FALSE for an f64 value, takes its 32-bit
+    // arm on 64-bit data: the statement-level FP compare emits UCOMISS (the low
+    // 32 bits as a float), and enum payload and coroutine yield loads emit MOVSS
+    // (4 of 8 bytes). Storing into a `double` local first hides all three, so
+    // these tests use the value directly.
+    int f64err = 0;
+
+    // Comparison against an f64-returning intrinsic, used inline. The timer
+    // cannot have advanced 1e9 us, so every one of these must be false.
+    u64 t0 = timer_start();
+    if (timer_elapsed_us(t0) >= 1000000000.0) { f64err += 1; }
+    double lim = 1000000000.0;
+    if (timer_elapsed_us(t0) >= lim) { f64err += 1; }
+    if (timer_elapsed_ms(t0) >= 1000000000.0) { f64err += 1; }
+    // ... and the true direction, so a stuck-false compare cannot pass.
+    if (!(timer_elapsed_us(t0) >= -1.0)) { f64err += 1; }
+    fails += eq_i("f64 intrinsic compared inline", f64err, 0);
+
+    // Enum payload and coroutine yield: the other two sites, which take the
+    // MOVSS arm on an f64 payload and lose the high half.
+    fails += eq_f("f64 enum payload round-trip", _f64_payload_roundtrip(),
+                  12345.6789, 0.0001);
+    fails += eq_f("f64 coroutine yield round-trip", _f64_yield_roundtrip(),
+                  9876.54321, 0.0001);
+
+    // --- storing a float through a pointer (auto-deref assignment) ---
+    // `out = v` on a `double*` must not take the SIZE-driven integer store: the
+    // 8-byte value would go out as MOV_MR with an XMM source vreg, and since GPR
+    // and XMM share the vreg index space after regalloc it reads the GPR of the
+    // same index (`mov [rax], rax`: the POINTER written over the value).
+    //
+    // Out of line the constant sits in a GPR and the integer store happens to be
+    // right, so these are small functions the inliner takes; the int/struct
+    // cases alongside are the control.
+    {
+        double d = 0.0;
+        _set_double_out(&d);
+        fails += eq_f("double out-param stores the value, not the pointer",
+                      d, 42.5, 0.0001);
+
+        float ff = 0.0;
+        _set_float_out(&ff);
+        fails += eq_f("float out-param stores the value", ff, 3.25, 0.0001);
+
+        int i = 0;
+        _set_int_out(&i);
+        fails += eq_i("int out-param (control: always worked)", i, 7);
+
+        // Compound assignment through the same pointer shape: this arm already
+        // routed through storeThroughPtr, which checked the class. Kept so the
+        // two arms cannot drift apart again.
+        double c = 10.0;
+        _add_double_out(&c);
+        fails += eq_f("double compound assign through pointer", c, 12.5, 0.0001);
+    }
+
+    // Negation flips the sign bit (IEEE), so it is exact on zeros and NaNs, where
+    // `0.0 - x` is not: -(+0.0) is -0.0, and a NaN keeps its payload.
+    {
+        fails += eq_u64("-(+0.0) is -0.0", f64_bits(_neg_d(0.0)), 0x8000000000000000);
+        fails += eq_u64("-(-0.0) is +0.0", f64_bits(_neg_d(f64_from_bits(0x8000000000000000))), 0);
+        fails += eq_u64("-NaN keeps its payload", f64_bits(_neg_d(f64_from_bits(0x7FF8000000000001))),
+                        0xFFF8000000000001);
+        fails += eq_u64("-1.5", f64_bits(_neg_d(1.5)), f64_bits(-1.5));
+        fails += eq_u64("float -(+0.0f) is -0.0f", f32_bits(_neg_f(0.0f)), 0x80000000);
+        fails += eq_u64("float -2.5f", f32_bits(_neg_f(2.5f)), 0xC0200000);
+    }
+
+    // --- a negative int operand converts as signed ---
+    {
+        Ymd aug;
+        aug.m = 8;
+        Ymd feb;
+        feb.m = 2;
+        fails += ok("double * (int - int) below zero", _months_d(aug, feb) == -180.0);
+        fails += ok("float * (int - int) below zero", _months_f(aug, feb) == -12.0f);
+        fails += ok("double += (int - int) below zero", _months_acc(aug, feb) == -5.0);
+    }
+
+    return fails;
+}

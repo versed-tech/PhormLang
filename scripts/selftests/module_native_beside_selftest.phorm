@@ -1,0 +1,57 @@
+// module_native_beside_selftest.phorm -- a module that wraps a native library ships it beside
+// itself, and a bare `#from "lib.dll"` finds it there. The OS search never looks in the module's
+// directory (it tries the exe's, the system directories, the current one and PATH), so such a
+// module worked only once someone put its directory on PATH: phosphor's audio.phorm beside
+// phorm_audio.dll failed with "LoadLibraryA ... error 126" from the repository root.
+//
+// Two shapes. The program imports the wrapping module itself; and the program imports only a
+// module in ANOTHER directory that imports it, whose pmod carries the extern and so registers it
+// first (phosphor's ark_sim registered audio's externs before audio did) -- the library is still
+// the one beside the module that declared it.
+//
+// The library is the build's zlib1.dll, copied under a name no search would find otherwise, into
+// a module directory that is neither the child's working directory nor on PATH.
+// Windows only: it borrows a DLL the Windows build ships.
+import std;
+import fs;
+import testkit;
+import test_env;
+
+// Run `main` (a file in `dir`) with `path` ahead of the module path; it prints zlib's version.
+function runs(string dir, string main, string path, string label) -> int {
+    PhormRun r = run_phorm_before([string("-O2"), join(dir, main)], path);
+    int fails = 0;
+    fails += ok(`{label}: loads from beside its module ({r.exitCode}): {r.err}`, r.ran && r.exitCode == 0);
+    fails += ok(`{label}: and is called: {r.out}`, contains(r.out, string("zlib 1.")));
+    return fails;
+}
+
+function main() -> int {
+    #if (PLATFORM == "Windows")
+    expect_checks(5);
+    int fails = 0;
+    string dir = scratch_dir("module_native_beside");
+    string lib = join(dir, "lib");
+    string user = join(dir, "user");
+    must(mkdir(lib));
+    must(mkdir(user));
+    string zlib = join(parent(phorm_bin()), "zlib1.dll");
+    fails += ok(`the build ships {zlib}`, exists(zlib));
+    must(copy(zlib, join(lib, "phorm_beside_z.dll")));
+    must(write_text(join(lib, "nb_mod.phorm"),
+               "import string;\n#from \"phorm_beside_z.dll\" { extern function zlibVersion() -> const char*; }\nexport function nb_version() -> string { return string(zlibVersion()); }\n"));
+    must(write_text(join(user, "nb_user.phorm"),
+               "import string;\nimport nb_mod;\nexport function nb_line() -> string { return string(\"zlib \") + nb_version(); }\n"));
+    must(write_text(join(dir, "nb_main.phorm"),
+               "import std;\nimport nb_mod;\nfunction main() -> int { print(`zlib {nb_version()}`); return 0; }\n"));
+    must(write_text(join(dir, "nb_main_via.phorm"),
+               "import std;\nimport nb_user;\nfunction main() -> int { print(nb_line()); return 0; }\n"));
+    string path = user + ";" + lib;
+    fails += runs(dir, "nb_main.phorm", path, "imported directly");
+    fails += runs(dir, "nb_main_via.phorm", path, "through an importer");
+    must(remove_all(dir));
+    return fails;
+    #else
+    return 0;
+    #endif
+}

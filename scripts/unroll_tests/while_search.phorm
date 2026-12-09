@@ -1,0 +1,11 @@
+// Data-dependent-exit search `while (i<n && a[i] != t)` -- the strfind inner
+// shape: compound condition with the array read guarded by the bound check
+// (short-circuit). Finds 9 at index 3. r=3.
+import array;
+import string;
+function main() -> int {
+    int[] a = [5, 3, 7, 9, 2];
+    int i = 0; int n = 5; int t = 9;
+    while (i < n && a[i] != t) { ++i; }
+    print(`r={i}`); return 0;
+}

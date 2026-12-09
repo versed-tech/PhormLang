@@ -1,0 +1,685 @@
+// =============================================================================
+// websocket_selftest.phorm — Phorm-side tests for scripts/modules/websocket.phorm
+//
+// Scenarios as helpers, main() runs each in turn, returns 0 on success and 1 on
+// first failure with a diagnostic print.
+//
+//     phorm.exe scripts/selftests/websocket_selftest.phorm
+//
+// Scenarios: the handshake helper, frame parsing, fragmentation reassembly,
+// UTF-8 validation, close handshake. Each scenario gets its own helper so a
+// failure can be localised without needing a debugger.
+// =============================================================================
+
+import websocket;
+import ws_server;
+import webserver;
+import thread;
+import io;
+import string;
+import loopback_server;
+
+// -----------------------------------------------------------------------------
+// Scenario 1: compute_accept_key against the RFC 6455 sec 1.3 worked example.
+//
+// The spec literally writes out
+//     Sec-WebSocket-Key:    dGhlIHNhbXBsZSBub25jZQ==
+//     Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+// so passing this means our SHA-1 + base64 + concat-with-GUID chain
+// matches the reference. A miss anywhere in the chain (off-by-one in
+// padding, wrong endianness in word load, base64 alphabet mismatch)
+// shows up here.
+// -----------------------------------------------------------------------------
+function run_accept_key_scenario() -> bool {
+    string got  = compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
+    string want = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    if (compare(got, want) != 0) {
+        print(`compute_accept_key mismatch: got="{got}" want="{want}"`);
+        return false;
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Scenario 2: ws() route handles a real Upgrade request with a 101 response
+//
+// Boots the webserver with a single ws("/chat") route in a worker thread,
+// connects via raw socket, sends a minimal HTTP/1.1 GET with the
+// Upgrade/Connection/Sec-WebSocket-Key headers, and verifies the server
+// replies with 101 + the correct Sec-WebSocket-Accept (against the same
+// RFC 6455 sec 1.3 vector we tested in scenario 1).
+// -----------------------------------------------------------------------------
+// Stash for the connection-actor handle, captured on the first text
+// frame so the broadcast scenario can later send a WsOutbound::Text
+// message to that connection from outside its fiber. Driver runs
+// scenarios sequentially against a single server, so a single global
+// suffices — production code with multiple connections would key
+// these by clientSock or by user-provided name.
+actor<ws_connection>* g_broadcast_target;
+
+// Echo callbacks for the driver's ws() route. on_text and on_binary
+// just bounce the message back; on_ping/on_pong/on_close/on_error
+// remain null (the framework's auto-Pong / close-handshake / error-
+// notification paths still run).
+//
+// on_text additionally snapshots conn.actor_ref into g_broadcast_target
+// so the broadcast scenario can target this specific connection.
+// Capturing every iteration is harmless — the connection's actor
+// handle is stable for its lifetime, so repeated assignment writes
+// the same value.
+function _echo_on_text(WsConn* conn, string msg) -> void {
+    g_broadcast_target =@ conn.actor_ref;
+    ws_send_text(conn, msg);
+}
+
+function _echo_on_binary(WsConn* conn, u8[] msg) -> void {
+    ws_send_binary(conn, msg);
+}
+
+// `HttpRequestView`, not `HttpRequest`: every handler takes the borrowing view.
+function _driver_upgrade_handler(HttpRequestView r) -> WsHandler {
+    WsCallbacks cb;
+    cb.on_text = _echo_on_text;
+    cb.on_binary = _echo_on_binary;
+    return ws_callbacks(cb);
+}
+
+// Read until exactly `n` bytes have arrived or EOF. Returns the
+// accumulated bytes (may be < n on EOF). 100 spin cap is overkill for
+// any of these tests but cheap insurance against a misbehaving server.
+function _read_n(Socket sock, size_t n) -> string {
+    string out = "";
+    u8<4096> buf;
+    int spins = 0;
+    while (len(out) < n && spins < 100) {
+        size_t want = n - len(out);
+        if (want > 4096) { want = 4096; }
+        SocketRW rw = io_read(sock, begin(buf), want);
+        if (rw.tag != SocketRW::bytes || rw.bytes <= 0) { break; }
+        append(out, begin(buf), rw.bytes);
+        ++spins;
+    }
+    return out;
+}
+
+// Read response headers up to and including "\r\n\r\n".
+function _read_until_headers(Socket sock) -> string {
+    string out = "";
+    u8<512> buf;
+    int spins = 0;
+    while (find(out, "\r\n\r\n") == NPOS && spins < 20) {
+        SocketRW rw = io_read(sock, begin(buf), 512);
+        if (rw.tag != SocketRW::bytes || rw.bytes <= 0) { break; }
+        append(out, begin(buf), rw.bytes);
+        ++spins;
+    }
+    return out;
+}
+
+// Drive a WS handshake on `sock`. Returns the raw response (caller
+// asserts on it). Uses the RFC 6455 §1.3 vector for both Key and
+// expected Accept.
+function _ws_handshake(Socket sock) -> string {
+    string req = "GET /chat HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    io_write_all(sock, data(req), len(req));
+    return _read_until_headers(sock);
+}
+
+// A connection to the echo server with the handshake done: an error Socket when the server
+// never came up or did not switch protocols (101).
+function _ws_open(int port) -> Socket {
+    Socket sock = connect_when_listening(port, 5000);
+    if (sock.tag != Socket::handle) { return sock; }
+    string resp = _ws_handshake(sock);
+    if (find(resp, " 101 ") == NPOS) {
+        close_socket(sock);
+        return Socket::error(`no 101 Switching Protocols: {resp}`);
+    }
+    return sock;
+}
+
+function _scenario_handshake(int port) -> bool {
+    Socket sock = connect_when_listening(port, 5000);
+    if (sock.tag != Socket::handle) {
+        print("ws handshake: connect failed");
+        return false;
+    }
+    string resp = _ws_handshake(sock);
+    close_socket(sock);
+
+    bool ok_status  = starts_with(resp, "HTTP/1.1 101 ") || starts_with(resp, "HTTP/1.0 101 ");
+    bool ok_accept  = find(resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != NPOS;
+    bool ok_upgrade = find(resp, "Upgrade: websocket") != NPOS;
+    if (ok_status && ok_accept && ok_upgrade) { return true; }
+    print(`ws handshake: bad reply (status={ok_status} accept={ok_accept} upgrade={ok_upgrade})`);
+    return false;
+}
+
+// Build a client→server frame: FIN=1, MASK=1, mask=0 (so payload bytes
+// pass through unchanged on XOR — easy to construct without an RNG).
+function _client_frame(u8 opcode, string payload) -> string {
+    string out = "";
+    u8 b0 = u8(0x80) | (opcode & u8(0x0F));
+    append(out, &b0, 1);
+    size_t plen = len(payload);
+    if (plen < 126) {
+        u8 b1 = u8(0x80) | u8(plen);   // MASK=1
+        append(out, &b1, 1);
+    } else {
+        // Tests don't exceed 125 bytes — fail loudly if a future test does.
+        print("client frame: payload too large for this helper");
+        return "";
+    }
+    // 4-byte mask = all zeroes → XOR is a no-op.
+    u8<4> zeromask;
+    zeromask[0] = 0; zeromask[1] = 0; zeromask[2] = 0; zeromask[3] = 0;
+    append(out, begin(zeromask), 4);
+    append(out, payload);
+    return out;
+}
+
+// Assert that a server frame echoed back is a Close (opcode 0x8) with
+// FIN=1, MASK=0, and a 2-byte payload carrying the expected close code.
+function _check_server_close(string frame, u16 expected_code) -> bool {
+    if (len(frame) < 4) {
+        print(`ws close check: frame too short ({len(frame)})`);
+        return false;
+    }
+    u8 b0 = charAt(frame, 0);
+    u8 b1 = charAt(frame, 1);
+    bool fin    = (b0 & u8(0x80)) != u8(0);
+    u8   opcode =  b0 & u8(0x0F);
+    bool masked = (b1 & u8(0x80)) != u8(0);
+    u8   plen   =  b1 & u8(0x7F);
+    if (!fin || opcode != u8(0x8) || masked || plen != u8(2)) {
+        print(`ws close check: bad header b0={b0} b1={b1}`);
+        return false;
+    }
+    u16 got = (u16(u8(charAt(frame, 2))) << u16(8)) | u16(u8(charAt(frame, 3)));
+    if (got != expected_code) {
+        print(`ws close check: code {got}, expected {expected_code}`);
+        return false;
+    }
+    return true;
+}
+
+// Decode a single server frame from `buf` starting at byte 0. Asserts
+// FIN=1, MASK=0, returns the (opcode, payload) extracted. Only handles
+// 7-bit length frames since that's all the echo tests need; sufficient
+// payloads in this driver are well under 126 bytes.
+function _check_server_data_frame(string buf, u8 expected_opcode, string expected_payload) -> bool {
+    if (len(buf) < 2 + len(expected_payload)) {
+        print(`ws data check: frame too short ({len(buf)})`);
+        return false;
+    }
+    u8 b0 = charAt(buf, 0);
+    u8 b1 = charAt(buf, 1);
+    bool fin    = (b0 & u8(0x80)) != u8(0);
+    u8   opcode =  b0 & u8(0x0F);
+    bool masked = (b1 & u8(0x80)) != u8(0);
+    u8   plen   =  b1 & u8(0x7F);
+    if (!fin || opcode != expected_opcode || masked) {
+        print(`ws data check: bad header b0={b0} b1={b1} expect_op={expected_opcode}`);
+        return false;
+    }
+    if (plen != u8(len(expected_payload))) {
+        print(`ws data check: plen {plen}, expected {len(expected_payload)}`);
+        return false;
+    }
+    string got = substr(buf, 2, plen);
+    if (compare(got, expected_payload) != 0) {
+        print(`ws data check: payload mismatch got="{got}" want="{expected_payload}"`);
+        return false;
+    }
+    return true;
+}
+
+// Send a single-frame text (opcode 0x1) message and verify the server
+// echoes it as a text frame. Mask=0 keeps payload bytes unchanged after
+// the XOR so we can compare round-trip without randomness in the test.
+function _scenario_text_echo(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    string body = "Hello, WebSocket!";
+    string frame = _client_frame(0x1, body);
+    io_write_all(sock, data(frame), len(frame));
+
+    // Echo header is 2 bytes (FIN+opcode + len, no MASK) then payload.
+    size_t expected = 2 + len(body);
+    string echo = _read_n(sock, expected);
+    close_socket(sock);
+    return _check_server_data_frame(echo, 0x1, body);
+}
+
+// Same idea, opcode 0x2 (binary). The server is opcode-blind for echo —
+// this just confirms the dispatch code is symmetric and not text-only.
+function _scenario_binary_echo(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    // 8 raw bytes including high-bit values to make sure binary != text.
+    string body = "";
+    u8 i = 0;
+    while (i < 8) {
+        u8 v = u8(0x80 + i);
+        append(body, &v, 1);
+        ++i;
+    }
+    string frame = _client_frame(0x2, body);
+    io_write_all(sock, data(frame), len(frame));
+
+    size_t expected = 2 + len(body);
+    string echo = _read_n(sock, expected);
+    close_socket(sock);
+    return _check_server_data_frame(echo, 0x2, body);
+}
+
+// Send a text frame whose payload is valid multi-byte UTF-8 ("héllo"
+// = 0x68 0xC3 0xA9 0x6C 0x6C 0x6F). The DFA should accept it and the
+// server should echo it back unchanged.
+function _scenario_utf8_valid(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    // Build "héllo" byte-by-byte to avoid relying on source-file
+    // encoding for the multi-byte sequence.
+    string body = "";
+    u8 b;
+    b = 0x68; append(body, &b, 1);  // h
+    b = 0xC3; append(body, &b, 1);  // é byte 1
+    b = 0xA9; append(body, &b, 1);  // é byte 2
+    b = 0x6C; append(body, &b, 1);  // l
+    b = 0x6C; append(body, &b, 1);  // l
+    b = 0x6F; append(body, &b, 1);  // o
+    string frame = _client_frame(0x1, body);
+    io_write_all(sock, data(frame), len(frame));
+
+    size_t expected = 2 + len(body);
+    string echo = _read_n(sock, expected);
+    close_socket(sock);
+    return _check_server_data_frame(echo, 0x1, body);
+}
+
+// Send a text frame whose payload is *invalid* UTF-8 (a lone
+// continuation byte 0xA0 has no leading byte). RFC 6455 §8.1 / Autobahn
+// case 6.* says the server must Close 1007. The echo path must not
+// fire — if the server replies with a frame other than a 1007 Close
+// we've leaked invalid bytes back to the client.
+function _scenario_utf8_invalid(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    string body = "";
+    u8 b;
+    b = 0x68; append(body, &b, 1);  // h (valid)
+    b = 0xA0; append(body, &b, 1);  // lone continuation → reject
+    b = 0x6F; append(body, &b, 1);  // o (never reached by DFA)
+    string frame = _client_frame(0x1, body);
+    io_write_all(sock, data(frame), len(frame));
+
+    // Server responds with a 4-byte Close (0x88 0x02 0x03 0xEF) carrying
+    // the 1007 code; everything else (incl. an echo of the bad bytes)
+    // is a failure.
+    string echo = _read_n(sock, 4);
+    close_socket(sock);
+    return _check_server_close(echo, 1007);
+}
+
+// Build a single client→server frame with the FIN bit explicitly
+// controllable. Used by fragmentation scenarios; the existing
+// _client_frame always sets FIN=1.
+function _client_frame_fin(u8 opcode, string payload, bool fin) -> string {
+    string out = "";
+    u8 b0 = (fin ? u8(0x80) : u8(0)) | (opcode & u8(0x0F));
+    append(out, &b0, 1);
+    size_t plen = len(payload);
+    if (plen >= 126) {
+        print("client frame: payload too large for this helper");
+        return "";
+    }
+    u8 b1 = u8(0x80) | u8(plen);   // MASK=1
+    append(out, &b1, 1);
+    u8<4> zeromask;
+    zeromask[0] = 0; zeromask[1] = 0; zeromask[2] = 0; zeromask[3] = 0;
+    append(out, begin(zeromask), 4);
+    append(out, payload);
+    return out;
+}
+
+// Split a text message across two frames: first fragment is Text+FIN=0
+// with "Hello, ", continuation+FIN=1 with "World!". Server should
+// reassemble and echo the joined message as a single Text frame.
+// Autobahn §5.* covers this.
+function _scenario_fragment_text(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    string part1 = "Hello, ";
+    string part2 = "World!";
+    string full  = "Hello, World!";
+
+    string f1 = _client_frame_fin(0x1, part1, false);  // Text, FIN=0
+    string f2 = _client_frame_fin(0x0, part2, true);   // Continuation, FIN=1
+    io_write_all(sock, data(f1), len(f1));
+    io_write_all(sock, data(f2), len(f2));
+
+    size_t expected = 2 + len(full);
+    string echo = _read_n(sock, expected);
+    close_socket(sock);
+    return _check_server_data_frame(echo, 0x1, full);
+}
+
+// Interleave a Ping between two Text fragments. RFC 6455 §5.4 allows
+// control frames inside a fragmented message; the server must Pong
+// the Ping and then complete the message reassembly. We expect the
+// Pong frame first, then the joined Text echo, on the same socket.
+function _scenario_fragment_ping_interleaved(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    string part1 = "abc";
+    string part2 = "def";
+    string full  = "abcdef";
+
+    string f1 = _client_frame_fin(0x1, part1, false);    // Text, FIN=0
+    string ping_frame = _client_frame(0x9, "ping-data"); // Ping (FIN=1)
+    string f2 = _client_frame_fin(0x0, part2, true);     // Continuation, FIN=1
+    io_write_all(sock, data(f1), len(f1));
+    io_write_all(sock, data(ping_frame), len(ping_frame));
+    io_write_all(sock, data(f2), len(f2));
+
+    // Server replies with a Pong (opcode 0xA, len 9) carrying the
+    // ping payload, followed by the joined Text echo.
+    size_t pong_size = 2 + 9;
+    size_t echo_size = 2 + len(full);
+    string both = _read_n(sock, pong_size + echo_size);
+    close_socket(sock);
+
+    if (len(both) < pong_size) {
+        print(`fragment+ping: short read ({len(both)})`);
+        return false;
+    }
+    string pong = substr(both, 0, pong_size);
+    string echo = substr(both, pong_size, echo_size);
+    if (!_check_server_data_frame(pong, 0xA, "ping-data")) {
+        print("fragment+ping: pong check failed");
+        return false;
+    }
+    return _check_server_data_frame(echo, 0x1, full);
+}
+
+// UTF-8 validation must fire on the offending byte even when it
+// straddles a fragment boundary. Send first fragment "h" + 0xC3 (start
+// of a 2-byte sequence) FIN=0, then continuation with 0xFF (invalid
+// continuation byte). DFA must reject mid-stream → 1007 Close, no echo.
+function _scenario_fragment_utf8_split(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    string part1 = "";
+    u8 b;
+    b = 0x68; append(part1, &b, 1);  // h
+    b = 0xC3; append(part1, &b, 1);  // start of 2-byte
+    string part2 = "";
+    b = 0xFF; append(part2, &b, 1);  // invalid continuation
+
+    string f1 = _client_frame_fin(0x1, part1, false);
+    string f2 = _client_frame_fin(0x0, part2, true);
+    io_write_all(sock, data(f1), len(f1));
+    io_write_all(sock, data(f2), len(f2));
+
+    string close_frame = _read_n(sock, 4);
+    close_socket(sock);
+    return _check_server_close(close_frame, 1007);
+}
+
+// Send Close with a valid code 1001 plus a UTF-8 reason. Server should
+// echo the same code (reason is optional; we don't require it back).
+function _scenario_close_with_reason(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    string body = "";
+    u8 hi = u8(1001 >> 8);
+    u8 lo = u8(1001);
+    append(body, &hi, 1);
+    append(body, &lo, 1);
+    append(body, "going away");
+    string close_frame = _client_frame(0x8, body);
+    io_write_all(sock, data(close_frame), len(close_frame));
+
+    // Server echoes a Close with code 1001 (4 bytes total: 0x88 0x02 hi lo).
+    string echo = _read_n(sock, 4);
+    close_socket(sock);
+    return _check_server_close(echo, 1001);
+}
+
+// Send Close with a reserved/invalid code (1006). Server must reply with
+// a Close carrying 1002 (protocol error) per RFC 6455 §7.4.
+function _scenario_close_reserved_code(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    string body = "";
+    u8 hi = u8(1006 >> 8);
+    u8 lo = u8(1006);
+    append(body, &hi, 1);
+    append(body, &lo, 1);
+    string close_frame = _client_frame(0x8, body);
+    io_write_all(sock, data(close_frame), len(close_frame));
+
+    string echo = _read_n(sock, 4);
+    close_socket(sock);
+    return _check_server_close(echo, 1002);
+}
+
+// Send Close with a valid code (1000) but a reason whose bytes are not
+// valid UTF-8 (lone 0xA0 continuation). Server must reply with 1007.
+function _scenario_close_bad_reason_utf8(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+    string body = "";
+    u8 hi = u8(1000 >> 8);
+    u8 lo = u8(1000);
+    u8 bad = 0xA0;
+    append(body, &hi, 1);
+    append(body, &lo, 1);
+    append(body, &bad, 1);
+    string close_frame = _client_frame(0x8, body);
+    io_write_all(sock, data(close_frame), len(close_frame));
+
+    string echo = _read_n(sock, 4);
+    close_socket(sock);
+    return _check_server_close(echo, 1007);
+}
+
+// idle_ping_ms expires with no client traffic → server should send
+// a Ping (opcode 0x9). After we Pong it, the connection should stay
+// open and serve a normal Close roundtrip without complaint.
+function _scenario_server_ping(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+
+    // Server-initiated Ping has FIN=1, opcode 0x9, MASK=0, len=0:
+    // wire bytes 0x89 0x00. Read exactly 2 bytes.
+    string ping = _read_n(sock, 2);
+    if (len(ping) != 2) {
+        print(`server ping: short read ({len(ping)})`);
+        close_socket(sock);
+        return false;
+    }
+    u8 b0 = charAt(ping, 0);
+    u8 b1 = charAt(ping, 1);
+    if (b0 != u8(0x89) || b1 != u8(0x00)) {
+        print(`server ping: bad header b0={b0} b1={b1}`);
+        close_socket(sock);
+        return false;
+    }
+
+    // Reply with a (masked, empty) Pong — opcode 0xA, mask=0.
+    string pong = _client_frame(0xA, "");
+    io_write_all(sock, data(pong), len(pong));
+
+    // Now send a client Close to wind down cleanly. Server should echo
+    // the matching Close, proving the post-pong state machine survived.
+    string close_body = "";
+    u8 hi = u8(1000 >> 8); u8 lo = u8(1000);
+    append(close_body, &hi, 1);
+    append(close_body, &lo, 1);
+    string close_frame = _client_frame(0x8, close_body);
+    io_write_all(sock, data(close_frame), len(close_frame));
+
+    string echo = _read_n(sock, 4);
+    close_socket(sock);
+    return _check_server_close(echo, 1000);
+}
+
+// idle_ping_ms triggers a Ping; we deliberately don't reply. After
+// pong_timeout_ms the server must send Close 1011 and disconnect.
+function _scenario_pong_timeout(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+
+    // Read the Ping (2 bytes) and discard.
+    string ping = _read_n(sock, 2);
+    if (len(ping) != 2) {
+        print(`pong timeout: no ping arrived ({len(ping)} bytes)`);
+        close_socket(sock);
+        return false;
+    }
+
+    // Don't pong. Wait for the server's 1011 Close. 4-byte frame
+    // (0x88 0x02 0x03 0xF3 — 0x03F3 = 1011).
+    string close_frame = _read_n(sock, 4);
+    close_socket(sock);
+    return _check_server_close(close_frame, 1011);
+}
+
+// Broadcast scenario -- exercise the WsOutbound mailbox path on
+// ws_connection. The driver:
+//   1. Connects + handshakes.
+//   2. Sends a regular text frame ("trigger"). The server's on_text
+//      callback echoes it AND captures conn.actor_ref into the
+//      module-global g_broadcast_target (populated by ws_connection
+//      via self() at startup, before the first callback fires).
+//   3. Reads the echo to confirm the round-trip and that the actor
+//      ref is now stashed.
+//   4. Calls ws_broadcast_text(g_broadcast_target, "broadcast hello")
+//      — the driver is NOT an actor, but the runtime accepts cross-
+//      thread sends to actor mailboxes. The connection actor's
+//      io_select wakes on Message and emits a Text frame.
+//   5. Reads the broadcast frame from the socket and verifies content.
+//
+// Validates that:
+//   - WsConn.actor_ref is correctly populated.
+//   - WsOutbound::Text drives the connection actor's Message branch.
+//   - The Message-branch write doesn't race with the read loop (the
+//     reads in step 3 and step 5 are well-formed framed responses).
+function _scenario_broadcast(int port) -> bool {
+    Socket sock = _ws_open(port);
+    if (sock.tag != Socket::handle) { return false; }
+
+    // Step 2: send "trigger" — server echoes + captures actor_ref.
+    string trigger_body = "trigger";
+    string trigger_frame = _client_frame(0x1, trigger_body);
+    io_write_all(sock, data(trigger_frame), len(trigger_frame));
+
+    // Step 3: read the echo (2-byte header + payload).
+    size_t echo_len = 2 + len(trigger_body);
+    string echo = _read_n(sock, echo_len);
+    if (!_check_server_data_frame(echo, 0x1, trigger_body)) {
+        print("broadcast: trigger echo malformed");
+        close_socket(sock);
+        return false;
+    }
+
+    if (g_broadcast_target ==@ null) {
+        print("broadcast: g_broadcast_target was not captured");
+        close_socket(sock);
+        return false;
+    }
+
+    // Step 4: broadcast from main-thread context. The connection
+    // actor's mailbox gets WsOutbound::Text(...); io_select wakes it
+    // on Message; the body emits a Text frame.
+    string bcast_body = "broadcast hello";
+    ws_broadcast_text(g_broadcast_target, bcast_body);
+
+    // Step 5: read the broadcast frame.
+    size_t bcast_len = 2 + len(bcast_body);
+    string bcast = _read_n(sock, bcast_len);
+    close_socket(sock);
+    return _check_server_data_frame(bcast, 0x1, bcast_body);
+}
+
+// Open a WS connection, finish the upgrade, then send a client Close
+// (opcode 0x8, code 1000). The ws_connection actor must echo a
+// matching server Close (opcode 0x8, FIN=1, MASK=0, len=2, code 1000)
+// and then close the socket.
+function _scenario_close_roundtrip(int port) -> bool {
+    Socket sock = connect_when_listening(port, 5000);
+    if (sock.tag != Socket::handle) {
+        print("ws close roundtrip: connect failed");
+        return false;
+    }
+    string resp = _ws_handshake(sock);
+    if (find(resp, " 101 ") == NPOS) {
+        print("ws close roundtrip: handshake didn't reach 101");
+        close_socket(sock);
+        return false;
+    }
+    // Body is "\x03\xE8" = code 1000. _client_frame masks with zero
+    // so payload bytes survive the XOR unchanged.
+    string close_body = "";
+    u8 hi = u8(1000 >> 8);
+    u8 lo = u8(1000);
+    append(close_body, &hi, 1);
+    append(close_body, &lo, 1);
+    string close_frame = _client_frame(0x8, close_body);
+    io_write_all(sock, data(close_frame), len(close_frame));
+
+    string echo = _read_n(sock, 4);  // server Close: 0x88 0x02 0x03 0xE8
+    close_socket(sock);
+    return _check_server_close(echo, 1000);
+}
+
+function run_ws_server_scenarios() -> bool {
+    // Tight keepalive windows so the auto-ping scenarios run in well
+    // under a second. Existing scenarios complete in <50ms each per
+    // connection, so they finish before a Ping ever fires — they're
+    // unaffected by the short idle.
+    ws_set_keepalive(150, 150);
+
+    Route[] routes;
+    push(routes, ws("/chat", _driver_upgrade_handler));
+    int port = 0;
+    Thread srv = serve_loopback(routes, &port);
+    if (srv.tag != Thread::ok || port == 0) {
+        print("ws scenarios: the server did not start");
+        return false;
+    }
+
+    bool ok = true;
+    if (!_scenario_handshake(port))         { ok = false; print("FAIL: handshake"); }
+    if (!_scenario_text_echo(port))         { ok = false; print("FAIL: text echo"); }
+    if (!_scenario_binary_echo(port))       { ok = false; print("FAIL: binary echo"); }
+    if (!_scenario_utf8_valid(port))        { ok = false; print("FAIL: utf8 valid"); }
+    if (!_scenario_utf8_invalid(port))      { ok = false; print("FAIL: utf8 invalid"); }
+    if (!_scenario_fragment_text(port))     { ok = false; print("FAIL: fragment text"); }
+    if (!_scenario_fragment_ping_interleaved(port)) { ok = false; print("FAIL: fragment+ping"); }
+    if (!_scenario_fragment_utf8_split(port)){ ok = false; print("FAIL: fragment utf8 split"); }
+    if (!_scenario_close_with_reason(port)) { ok = false; print("FAIL: close with reason"); }
+    if (!_scenario_close_reserved_code(port)){ ok = false; print("FAIL: close reserved code"); }
+    if (!_scenario_close_bad_reason_utf8(port)){ ok = false; print("FAIL: close bad reason utf8"); }
+    if (!_scenario_close_roundtrip(port))   { ok = false; print("FAIL: close roundtrip"); }
+    if (!_scenario_server_ping(port))       { ok = false; print("FAIL: server ping"); }
+    if (!_scenario_pong_timeout(port))      { ok = false; print("FAIL: pong timeout"); }
+    if (!_scenario_broadcast(port))         { ok = false; print("FAIL: broadcast"); }
+
+    // Tell serve() to drain and stop, then wait for the worker thread
+    // to finish. Without this the process hangs at exit because the
+    // server thread is still blocked in serve()'s shutdown loop.
+    request_shutdown();
+    join(srv.ok);
+    return ok;
+}
+
+function main() -> int {
+    if (!run_accept_key_scenario())   { return 1; }
+    if (!run_ws_server_scenarios())   { return 1; }
+
+    print("ws driver: all scenarios passed");
+    return 0;
+}

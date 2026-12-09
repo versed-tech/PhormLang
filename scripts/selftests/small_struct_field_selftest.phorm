@@ -1,0 +1,118 @@
+// Self-test: reading a field of a REGISTER-SIZED struct that sits in storage (`p[i].a` over an
+// 8-byte V2). The read takes the field at the element's own address, as a store to it does,
+// rather than loading the whole element and spilling it to a fresh slot; that lets a loop over
+// such an array vectorize. Each shape that path takes -- and the ones that must still spill (a
+// by-value operator[], a call's result) -- is checked against a value computed without the
+// struct.
+import array;
+import string;
+import testkit;
+
+struct V2 { int a; int b; }
+struct Pair8 { i32 x; i32 y; }
+struct Outer { V2 inner; int tag; }
+struct Holder { V2* items; }
+
+// The vectorizable shape, and one where the two fields are used differently (no flat-int trick).
+#noinline function sum_same(V2* p, int k, int n) -> int {
+    int s = 5;
+    for 0..n : i { s += p[i].a * k + p[i].b * k; }
+    return s;
+}
+#noinline function sum_mixed(V2* p, int n) -> int {
+    int s = 0;
+    for 0..n : i { s += p[i].a * 3 - p[i].b; }
+    return s;
+}
+
+// A store and a read of the same element in one iteration: the read must see the store.
+#noinline function write_then_read(V2* p, int n) -> int {
+    int s = 0;
+    for 0..n : i {
+        p[i].b = p[i].a + 1;
+        s += p[i].b;
+    }
+    return s;
+}
+
+// Through a pointer field, then an index: `h.items[i].a`.
+#noinline function through_holder(Holder* h, int n) -> int {
+    int s = 0;
+    for 0..n : i { s += h.items[i].b; }
+    return s;
+}
+
+// A small struct nested in a local, and in an array element.
+#noinline function nested(Outer* os, int n) -> int {
+    Outer local;
+    local.inner.a = 11;
+    local.inner.b = 13;
+    int s = local.inner.a + local.inner.b;
+    for 0..n : i { s += os[i].inner.a; }
+    return s;
+}
+
+// A user operator[] returning BY VALUE: a fresh result, not storage -- keeps the old path.
+struct Grid { V2* cells; }
+operator [] (Grid g, size_t i) -> V2 { return g.cells[i]; }
+#noinline function by_value_index(Grid g, int n) -> int {
+    int s = 0;
+    for 0..n : i { s += g[size_t(i)].a; }
+    return s;
+}
+
+// A call's result: no storage either.
+function make_outer(int v) -> Outer { Outer o; o.inner.a = v; o.inner.b = v * 2; return o; }
+
+// A fixed buffer of small structs, and an Array<V2> (operator[] returning a pointer).
+#noinline function buffer_and_array(int n) -> int {
+    Pair8<8> buf;
+    for 0..8 : i { buf[i].x = int(i); buf[i].y = int(i) * 10; }
+    V2[] arr;
+    for 0..n : i { V2 v; v.a = i; v.b = 2; arr.push(v); }
+    int s = 0;
+    for 0..8 : i { s += buf[i].y; }
+    for 0..n : i { s += arr[size_t(i)].a + arr[size_t(i)].b; }
+    return s;
+}
+
+function main() -> int {
+    int fails = 0;
+    int n = 64;
+    V2* r = alloc(8 * 64);
+    Outer* os = alloc(sizeof<Outer>() * 64);
+    int expectSame = 5;
+    int expectMixed = 0;
+    int expectWR = 0;
+    int expectNested = 24;
+    for 0..n : i {
+        int k = i;
+        r[i].a = k;
+        r[i].b = 3;
+        os[i].inner.a = k * 2;
+        expectSame += k * 2 + 3 * 2;
+        expectMixed += k * 3 - 3;
+        expectWR += k + 1;
+        expectNested += k * 2;
+    }
+    fails += eq_i("p[i].a and p[i].b, the same use (vectorizes)", sum_same(r, 2, n), expectSame);
+    fails += eq_i("p[i].a and p[i].b, used differently", sum_mixed(r, n), expectMixed);
+
+    Holder h;
+    h.items =@ r;
+    fails += eq_i("h.items[i].b through a pointer field", through_holder(&h, n), 3 * n);
+
+    fails += eq_i("a store then a read of the same element", write_then_read(r, n), expectWR);
+    fails += eq_i("nested: local.inner.a and os[i].inner.a", nested(os, n), expectNested);
+
+    Grid g;
+    g.cells =@ r;
+    fails += eq_i("a by-value operator[] result's field", by_value_index(g, n), expectWR - n);
+    fails += eq_i("a call result's nested field", make_outer(21).inner.b, 42);
+    fails += eq_i("a buffer of Pair8 and an Array<V2>", buffer_and_array(10), 280 + 45 + 20);
+
+    free(r);
+    free(os);
+    if (fails == 0) { print("[ok]   small_struct_field"); }
+    return fails;
+}

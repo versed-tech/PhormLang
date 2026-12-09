@@ -1,0 +1,281 @@
+// Self-test: structs. The compile-artifact cases are in conphorm
+// (test_structs.cpp): the three [clone] IR-inspection cases (assert a
+// clone/copy-ctor CALL is / isn't emitted) and the two unresolved-function_ptr-
+// field cases (assert the program fails to COMPILE cleanly instead of crashing).
+// Everything here is runtime behavior: field access/assignment,
+// pointers, small/large by-value params, nested structs, returns (incl. the
+// hidden-return-pointer offset regression at 5/6 params), arrays of structs,
+// user-defined operators (+ - == < unary- += -=), float/double fields, and the
+// clone-independence guarantee.
+import array;
+import string;
+import testkit;
+
+// ONE BYTE. The frame grows downward from 0, so the first 1-byte local lands at
+// offset -1; if -1 also means "this variable has no stack home", taking its
+// address fails to compile ("Variable has no storage location"). Two bytes lands
+// at -2 and never shows it.
+struct Tiny    { u8 v; };
+struct TinyBox { Tiny inner; };
+
+struct Point   { int x; int y; };
+struct Named   { string name; int n; };
+struct Triple  { int a; int b; int c; };
+struct Line    { Point start; Point end; };
+struct Counter { int value; };
+struct Vector2 { float x; float y; };
+struct Shape   { Vector2 pos; Vector2 vel; };
+struct PointD  { double x; double y; };
+struct Data    { int[] values; };
+
+// Two size classes for the by-value copy cases below: BigVal is 16 bytes and
+// takes the memcpy path, SmallVal is 8 and takes the load-through path.
+struct BigVal   { int a; int b; int c; int d; };
+struct SmallVal { int a; int b; };
+
+// large-return regression scaffolding (>8-byte return uses a hidden ret ptr).
+struct Time     { int hour; int minute; int second; int nanos; };
+struct Date     { int rata_die; int year; int month; int day; };
+struct DateTime { Date date; Time time; };
+struct Big      { int a; int b; int c; int d; };
+
+// --- user-defined operators on Point ---
+operator +  (Point a, Point b)  -> Point { return Point{a.x + b.x, a.y + b.y}; }
+operator -  (Point a, Point b)  -> Point { return Point{a.x - b.x, a.y - b.y}; }
+operator == (Point a, Point b)  -> bool  { if (a.x != b.x) { return false; } if (a.y != b.y) { return false; } return true; }
+operator <  (Point a, Point b)  -> bool  { if (a.x < b.x) { return true; } if (a.x > b.x) { return false; } return a.y < b.y; }
+operator -  (Point a)           -> Point { return Point{-a.x, -a.y}; }
+operator += (Point* a, Point b) -> void  { a.x = a.x + b.x; a.y = a.y + b.y; }
+operator -= (Point* a, Point b) -> void  { a.x = a.x - b.x; a.y = a.y - b.y; }
+operator +  (Vector2 a, Vector2 b) -> Vector2 { return Vector2{a.x + b.x, a.y + b.y}; }
+
+// --- helpers ---
+function readPoint(Point* p) -> int { return p.x + p.y; }
+function setPoint(Point* p, int x, int y) -> void { p.x = x; p.y = y; }
+function sumPoint(Point p) -> int { return p.x + p.y; }
+function makePoint(int x, int y) -> Point { return Point{x, y}; }
+function sumTriple(Triple t) -> int { return t.a + t.b + t.c; }
+function lineLength(Line ln) -> int { return (ln.end.x - ln.start.x) + (ln.end.y - ln.start.y); }
+// Assign to a by-value parameter. If the parameter aliases the caller's object
+// the write lands there, which is exactly what these detect.
+function clobber_big(BigVal v) -> void { v.a = 999; }
+function clobber_small(SmallVal v) -> void { v.a = 999; }
+function read_big(BigVal v) -> int { return v.a; }
+
+function doubleIt(float x) -> float { return x * 2.0f; }
+function sum3(float a, float b, float c) -> float { return a + b + c; }
+function bounce(Vector2 pos, Vector2* vel, float margin) -> void {
+    if (pos.x <= margin && vel.x < 0.0f) { vel.x = -vel.x; }
+}
+function make_time(int hour, int minute, int second) -> Time {
+    Time t; t.hour = hour; t.minute = minute; t.second = second; t.nanos = 0; return t;
+}
+function make_dt(int year, int month, int day, int hour, int minute, int second) -> DateTime {
+    DateTime dt;
+    dt.date.year = year; dt.date.month = month; dt.date.day = day;
+    dt.time = make_time(hour, minute, second);
+    return dt;
+}
+function make_big(int a, int b, int c, int d, int e) -> Big {
+    Big r; r.a = a; r.b = b; r.c = c; r.d = d + e; return r;
+}
+// Declared bare, then assigned field by field (IRGen skips the zero fill only when every
+// field is assigned before anything reads the struct).
+struct Padded { int a; size_t b; u32 c; };
+#noinline function padded_full(int x, size_t y) -> Padded { Padded r; r.c = 7; r.a = x; r.b = y; return r; }
+#noinline function padded_partial(int x) -> Padded { Padded r; r.a = x; r.c = 1; return r; }
+#noinline function padded_reads_itself(int x) -> Padded {
+    Padded r; r.a = x; r.b = r.c + 5; r.c = 2; return r;
+}
+
+function poke_tiny(Tiny* s, u8 x) -> void { s.v = x; }
+function poke_tiny_box(TinyBox* s, u8 x) -> void { s.inner.v = x; }
+
+function main() -> int {
+    int fails = 0;
+
+    // --- one-byte structs: address-of must find a home ---
+    // A 1-byte struct alone and reached through an outer struct. A regression
+    // here shows up as a COMPILE failure of this whole file.
+    Tiny ty; poke_tiny(&ty, 200);
+    fails += eq_i("address of a 1-byte struct", ty.v, 200);
+    TinyBox tb; poke_tiny_box(&tb, 7);
+    fails += eq_i("address of a struct wrapping one byte", tb.inner.v, 7);
+
+    // --- field access / assignment / multi-field ---
+    Point p = Point{10, 20};
+    fails += eq_i("simple field access", p.x + p.y, 30);
+    Point pa = Point{1, 2}; pa.x = 100; pa.y = 200;
+    fails += eq_i("field assignment", pa.x + pa.y, 300);
+    Triple t3 = Triple{1, 2, 3};
+    fails += eq_i("three fields", t3.a * 100 + t3.b * 10 + t3.c, 123);
+
+    // --- pointers ---
+    Point pt = Point{5, 7};
+    fails += eq_i("pointer auto-deref read", readPoint(&pt), 12);
+    Point pm = Point{0, 0}; setPoint(&pm, 42, 58);
+    fails += eq_i("modify through pointer", pm.x + pm.y, 100);
+
+    // --- by-value params (small + large) ---
+    fails += eq_i("small struct by value param", sumPoint(Point{15, 25}), 40);
+    fails += eq_i("large struct (>8B) by value param", sumTriple(Triple{10, 20, 30}), 60);
+
+    // --- nested structs ---
+    Line ln = Line{Point{1, 2}, Point{3, 4}};
+    fails += eq_i("nested field access", ln.start.x + ln.start.y + ln.end.x + ln.end.y, 10);
+    fails += eq_i("nested struct as param", lineLength(Line{Point{1, 2}, Point{4, 6}}), 7);
+
+    // --- returns ---
+    Point rp = makePoint(11, 22);
+    fails += eq_i("struct return value", rp.x + rp.y, 33);
+    DateTime dt = make_dt(2024, 3, 15, 14, 30, 45);
+    fails += eq_i("large return, 6 params (ret-ptr offset)",
+                  (dt.time.hour == 14 && dt.time.minute == 30 && dt.time.second == 45 && dt.date.year == 2024) ? 0 : 1, 0);
+    Big bg = make_big(10, 20, 30, 40, 2);
+    fails += eq_i("large return, 5 params (boundary)", bg.d, 42);
+
+    // --- compound assignment to field ---
+    Counter c = Counter{10}; c.value += 5; c.value *= 2;
+    fails += eq_i("compound assignment to field", c.value, 30);
+
+    // --- arrays of structs (small + large + mutation) ---
+    Point[] points = [Point{1, 2}, Point{3, 4}, Point{5, 6}];
+    int psum = 0;
+    for points: q { psum += q.x + q.y; }
+    fails += eq_i("array of structs", psum, 21);
+    Point[] pm2 = [Point{1, 1}, Point{2, 2}];
+    pm2[0].x = 100; pm2[1].y = 200;
+    fails += eq_i("modify array element field", pm2[0].x + pm2[1].y, 300);
+    Triple[] tarr = [Triple{1, 2, 3}, Triple{4, 5, 6}];
+    fails += eq_i("array of large structs",
+                  tarr[0].a + tarr[0].b + tarr[0].c + tarr[1].a + tarr[1].b + tarr[1].c, 21);
+    Triple[] tmod = [Triple{1, 1, 1}, Triple{2, 2, 2}];
+    tmod[0].c = 100; tmod[1].a = 200;
+    fails += eq_i("modify large struct array element", tmod[0].c + tmod[1].a, 300);
+
+    // --- user-defined operators ---
+    Point o1 = Point{1, 2}; Point o2 = Point{3, 4}; Point o3 = o1 + o2;
+    fails += eq_i("operator + (binary)", o3.x + o3.y, 10);
+    Point s1 = Point{10, 20}; Point s2 = Point{3, 5}; Point s3 = s1 - s2;
+    fails += eq_i("operator - (binary)", s3.x + s3.y, 22);
+    Point e1 = Point{5, 10}; Point e2 = Point{5, 10}; Point e3 = Point{5, 11};
+    int eqr = 0; if (e1 == e2) { eqr += 1; } if (e1 == e3) { eqr += 10; }
+    fails += eq_i("operator == ", eqr, 1);
+    Point l1 = Point{1, 5}; Point l2 = Point{2, 3}; Point l3 = Point{1, 10};
+    int ltr = 0; if (l1 < l2) { ltr += 1; } if (l2 < l1) { ltr += 10; } if (l1 < l3) { ltr += 100; }
+    fails += eq_i("operator < ", ltr, 101);
+    Point up = Point{3, 4}; Point un = -up;
+    fails += eq_i("operator - (unary)", un.x + un.y, -7);
+    Point ch = Point{1, 1} + Point{2, 2} + Point{3, 3};
+    fails += eq_i("chained operators", ch.x + ch.y, 12);
+    Point mx = Point{10, 20} + Point{5, 10};
+    fails += eq_i("mixed built-in + user-defined", mx.x * 2 + mx.y, 60);
+    Point cp = Point{1, 2}; cp += Point{3, 4};
+    fails += eq_i("compound operator += ", cp.x + cp.y, 10);
+    Point cs = Point{10, 20}; cs -= Point{3, 5};
+    fails += eq_i("compound operator -= ", cs.x + cs.y, 22);
+    Point cc = Point{1, 1}; cc += Point{2, 2}; cc += Point{3, 3};
+    fails += eq_i("chained compound operators", cc.x + cc.y, 12);
+
+    // --- float / double struct fields ---
+    Vector2 vi = Vector2{100.0f, 200.0f};
+    fails += ok("float field init in range", vi.x > 99.0f && vi.x < 101.0f && vi.y > 199.0f && vi.y < 201.0f);
+    Vector2 vr = Vector2{50.0f, 75.0f};
+    fails += eq_i("float field read", int(vr.x + vr.y), 125);
+    Vector2 vw = Vector2{0.0f, 0.0f}; vw.x = 10.5f; vw.y = 20.5f;
+    fails += eq_i("float field assignment", int(vw.x + vw.y), 31);
+    Vector2 vpos = Vector2{100.0f, 200.0f}; Vector2 vvel = Vector2{3.0f, 2.0f};
+    vpos.x = vpos.x + vvel.x; vpos.y = vpos.y + vvel.y;
+    fails += eq_i("float field arithmetic", int(vpos.x + vpos.y), 305);
+    Vector2 op = Vector2{100.0f, 100.0f} + Vector2{3.0f, 2.0f};
+    fails += eq_i("float struct operator", int(op.x + op.y), 205);
+    Vector2[] varr = [Vector2{10.0f, 20.0f}, Vector2{30.0f, 40.0f}];
+    fails += eq_i("float struct in array", int(varr[0].x + varr[1].y), 50);
+    Shape[] shapes = [Shape{Vector2{100.0f, 100.0f}, Vector2{3.0f, 2.0f}}];
+    for shapes: s { s.pos.x = s.pos.x + s.vel.x; s.pos.y = s.pos.y + s.vel.y; }
+    fails += eq_i("float struct for-loop mutation", int(shapes[0].pos.x + shapes[0].pos.y), 205);
+    PointD pd = PointD{100.5, 200.5};
+    fails += eq_i("double field init", int(pd.x + pd.y), 301);
+
+    // --- float params ---
+    fails += eq_i("float function parameter", int(doubleIt(21.0f)), 42);
+    fails += eq_i("multiple float parameters", int(sum3(10.0f, 20.0f, 12.0f)), 42);
+    Vector2 bp = Vector2{30.0f, 100.0f}; Vector2 bv = Vector2{-5.0f, 2.0f};
+    bounce(bp, &bv, 50.0f);
+    fails += eq_i("float param with pointer modification", int(bv.x), 5);
+
+    // --- clone independence: struct field from a borrowed array deep-copies ---
+    int[] arr = [10, 20, 30];
+    Data d = Data{arr};
+    d.values[0] = 100;
+    fails += eq_i("clone preserves independence", arr[0], 10);
+
+    // --- a by-value parameter is a COPY, including from a container-for ---
+    //
+    // A container-for loop variable binds as `T*`, so passing it to a by-value
+    // `T` parameter is the `T*` -> `T` shape. It can fail two ways, depending on
+    // whether the callee is inlined:
+    //
+    //   - inlined, a binder that aliases the caller's element makes a callee
+    //     that assigns to its parameter write through into the container;
+    //   - not inlined, the call fails to compile -- "No converting constructor
+    //     from 'T*' to 'T'".
+    //
+    // The gate runs a no-inline config, so these cases cover both paths.
+    //
+    // Both size classes: >8 bytes takes the memcpy path, <=8 the load-through.
+    BigVal[] bigs = [BigVal{1, 2, 3, 4}, BigVal{5, 6, 7, 8}];
+    for bigs : b { clobber_big(b); }
+    fails += eq_i("large by-value param copies (loop var)", bigs[0].a, 1);
+    fails += eq_i("large by-value param copies (second elem)", bigs[1].a, 5);
+
+    SmallVal[] smalls = [SmallVal{11, 22}];
+    for smalls : s2 { clobber_small(s2); }
+    fails += eq_i("small by-value param copies (loop var)", smalls[0].a, 11);
+
+    // ...and the value actually arrives, so the copy is not merely zeroing.
+    fails += eq_i("large by-value param reads through", read_big(bigs[1]), 5);
+    for bigs : b2 { fails += eq_i("loop var reads through", read_big(b2) > 0 ? 1 : 0, 1); }
+
+    // A plain local is the control: ordinary by-value passing.
+    BigVal plain = BigVal{9, 9, 9, 9};
+    clobber_big(plain);
+    fails += eq_i("large by-value param copies (plain local)", plain.a, 9);
+
+    // --- fieldwise initialization ---
+    Padded pf = padded_full(3, 40);
+    fails += eq_i("every field assigned", pf.a + int(pf.b) + int(pf.c), 50);
+    Padded pp = padded_partial(4);
+    fails += eq_i("an unassigned field stays zero", int(pp.b), 0);
+    fails += eq_i("the assigned fields of a partial init", pp.a + int(pp.c), 5);
+    Padded pr = padded_reads_itself(6);
+    fails += eq_i("a field read before it is assigned reads zero", int(pr.b), 5);
+
+    // --- with: `.field` is the field of the innermost `with` object ---
+    Point wp;
+    with wp {
+        .x = 3;
+        .y = .x + 1;
+    }
+    fails += eq_i("with writes a field", wp.x, 3);
+    fails += eq_i("with reads a field it wrote", wp.y, 4);
+    Line wl;
+    with wl {
+        .start = Point{1, 2};
+        Point inner;
+        with inner {
+            .x = 7;
+        }
+        .end = inner;
+    }
+    fails += eq_i("an inner with names its own object", wl.end.x, 7);
+    fails += eq_i("the outer with's field after an inner one", wl.start.y, 2);
+    Named wn;
+    with wn {
+        .name = "abc";
+        .n = int(len(.name));
+    }
+    fails += eq_i("with on a field that owns storage", wn.n, 3);
+
+    return fails;
+}

@@ -1,0 +1,381 @@
+// bench/rebar/main.phorm -- the `phorm/regex` runner for rebar
+// (https://github.com/BurntSushi/rebar).
+//
+// rebar runs one process per benchmark: the benchmark arrives on stdin in its KLV format
+// (rebar KLV.md: `key:length:value\n`, repeated), the runner executes the requested model
+// and prints one `<nanoseconds>,<count>` line per measured iteration; rebar checks every
+// count against the benchmark's expected one. Built ahead of time (bench/rebar/setup.phorm
+// writes the engines.toml entry that does it), so a run pays no compile.
+//
+// Models: compile, count, count-spans, count-captures, grep, grep-captures, regex-redux
+// (rebar MODELS.md). Options: `case-insensitive` is the `i` flag; `unicode` false is byte
+// mode, `(?-u)`. Several patterns are one leftmost-first alternation of them, as
+// regex-automata's build_many treats a pattern set when counting matches. A pattern regex
+// refuses is an error on stderr and exit 1: rebar reports the benchmark as one this engine
+// sits out.
+import std;
+import regex;
+#if (#defined(PROFILE_REGEX))
+import profile;   // --profile's report: regex's engine slots (bench/rebar/profile.conf)
+#endif
+
+struct Bench {
+    string name;
+    string model;
+    string[] patterns;
+    bool case_insensitive;
+    bool unicode;
+    string haystack;
+    char* hay;              // what the models scan: the haystack's bytes, or their large-page copy
+    size_t hay_len;
+    u64 max_iters;
+    u64 max_warmup_iters;
+    u64 max_time;          // nanoseconds
+    u64 max_warmup_time;   // nanoseconds
+}
+
+function _fail(string what) -> int {
+    eprint(`phorm/regex: {what}`);
+    return 1;
+}
+
+#if (PLATFORM == "Windows")
+#from "kernel32" {
+    extern function VirtualAlloc(u8* addr, size_t size, u32 type, u32 protect) -> u8* as _VirtualAlloc;
+    extern function GetLargePageMinimum() -> size_t as _GetLargePageMinimum;
+    extern function GetLastError() -> u32 as _GetLastError;
+}
+#endif
+
+// REBAR_LARGE_PAGES=1 (not PHORM_*: the phorm driver refuses an unknown PHORM_ variable,
+// and this one passes through measure.phorm's driver to reach the runner): the models scan a copy of the haystack in large pages, so
+// which cache sets it occupies follows its virtual address instead of the physical pages
+// a process happens to get. The page is never freed; the process ends after the run.
+// Needs the "Lock pages in memory" right (SeLockMemoryPrivilege).
+function _place_haystack(Bench* b) -> string {
+    b.hay =@ data(&b.haystack);
+    b.hay_len = len(b.haystack);
+    if (getenv_or("REBAR_LARGE_PAGES", "0") != "1") { return ""; }
+#if (PLATFORM == "Windows")
+    size_t page = _GetLargePageMinimum();
+    if (page == 0) { return "large pages: the processor has none"; }
+    size_t size = (b.hay_len + page - 1) / page * page;
+    if (size == 0) { size = page; }
+    u8* p = _VirtualAlloc(null, size, u32(0x1000 | 0x2000 | 0x20000000), 0x04);   // MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE
+    if (p ==@ null) { return `large pages: VirtualAlloc of {size} bytes failed, error {_GetLastError()}`; }
+    memcpy(p, b.hay, b.hay_len);
+    b.hay =@ p;
+    return "";
+#else
+    return "large pages: Windows only";
+#endif
+}
+
+// All of stdin, as bytes.
+function _read_stdin() -> string {
+    string all;
+    u8<65536> buf;
+    while (true) {
+        int n = stdin_read(&buf[0], 65536);
+        if (n <= 0) { break; }
+        for 0..n : i { push_back(&all, char(buf[i])); }
+    }
+    return all;
+}
+
+function _parse_u64(string_view s, u64* out) -> bool {
+    if (len(s) == 0) { return false; }
+    u64 v = 0;
+    for 0..len(s) : i {
+        char c = charAt(&s, i);
+        if (c < '0' || c > '9') { return false; }
+        v = v * 10 + u64(c - '0');
+    }
+    *out = v;
+    return true;
+}
+
+// KLV.md: a key without ':', ':', a decimal length, ':', exactly that many bytes, '\n'.
+function _parse_klv(string* raw, Bench* b) -> string {
+    size_t pos = 0;
+    size_t n = len(*raw);
+    char* d = data(raw);
+    while (pos < n) {
+        size_t k = pos;
+        while (k < n && d[k] != ':') { ++k; }
+        if (k >= n) { return "KLV: a key without ':'"; }
+        string key = string(d +@ pos, k - pos);
+        size_t l = k + 1;
+        while (l < n && d[l] != ':') { ++l; }
+        if (l >= n) { return `KLV: key '{key}' has no length`; }
+        u64 vlen = 0;
+        if (!_parse_u64(string_view(d +@ (k + 1), l - k - 1), &vlen)) { return `KLV: key '{key}': bad length`; }
+        size_t vstart = l + 1;
+        if (vstart + size_t(vlen) > n) { return `KLV: key '{key}': value runs past the input`; }
+        string value = string(d +@ vstart, size_t(vlen));
+        pos = vstart + size_t(vlen);
+        if (pos >= n || d[pos] != '\n') { return `KLV: no newline after key '{key}'`; }
+        ++pos;
+        if (key == "name") { b.name = value; }
+        else if (key == "model") { b.model = value; }
+        else if (key == "pattern") { push(&b.patterns, value); }
+        else if (key == "case-insensitive") { b.case_insensitive = value == "true"; }
+        else if (key == "unicode") { b.unicode = value == "true"; }
+        else if (key == "haystack") { b.haystack = value; }
+        else if (key == "max-iters") { _parse_u64(value, &b.max_iters); }
+        else if (key == "max-warmup-iters") { _parse_u64(value, &b.max_warmup_iters); }
+        else if (key == "max-time") { _parse_u64(value, &b.max_time); }
+        else if (key == "max-warmup-time") { _parse_u64(value, &b.max_warmup_time); }
+        else { return `KLV: unrecognized key '{key}'`; }
+    }
+    return "";
+}
+
+// The one pattern regex compiles for `b`: byte mode unless `unicode`, a set of patterns
+// as an ordered alternation.
+function _pattern_of(Bench* b, string[]* pats) -> string {
+    string p = b.unicode ? string("") : string("(?-u)");
+    if (len(*pats) == 1) { p += (*pats)[0]; return p; }
+    for 0..len(*pats) : i {
+        if (i > 0) { p += "|"; }
+        p += "(?:";
+        p += (*pats)[i];
+        p += ")";
+    }
+    return p;
+}
+
+function _compile(Bench* b, string[]* pats, regex.Re* out) -> string {
+    Result<regex.RegexError, regex.Re> c = re_compile(_pattern_of(b, pats), b.case_insensitive ? "i" : "");
+    if (c.tag != Result<regex.RegexError, regex.Re>::ok) {
+        if (c.error.tag == regex.RegexError::Syntax) { return `compile: {c.error.Syntax.message}`; }
+        if (c.error.tag == regex.RegexError::TooLarge) { return "compile: the NFA exceeds regex's size budget"; }
+        if (c.error.tag == regex.RegexError::RepetitionTooLarge) { return "compile: a repetition count over the limit"; }
+        return "compile: refused";
+    }
+    *out = c.ok;
+    return "";
+}
+
+// --- the models' measured work, each returning the count rebar verifies ---------------
+
+// The groups that took part in every match, a match at a time into one reused set, as the
+// rust/regex runner does (search_captures from the last match's end; the benchmark
+// definitions rule out empty matches).
+function _count_captures_in(char* d, size_t n, regex.Re* r, regex.CaptureSet* caps,
+                            regex.ReCache* cache) -> u64 {
+    u64 count = 0;
+    size_t from = 0;
+    while (find_at_bytes(d, n, from, *r, caps, cache)) {
+        for 0..caps.stride / 2 : g {
+            if (caps.offsets[2 * g] != regex.CAP_NONE) { ++count; }
+        }
+        size_t end = caps.offsets[1];
+        from = end > caps.offsets[0] ? end : end + 1;   // past an empty match, not onto it again
+    }
+    return count;
+}
+
+// Each line of the haystack without its terminator (bstr's `lines`: '\n', and a '\r'
+// before it; no empty line after a final '\n'). Found with memchr, as bstr does: a byte
+// loop over the 32 MB haystacks was a third of a grep model's time.
+function _for_lines(char* d, size_t n, regex.Re* r, bool captures) -> u64 {
+    size_t start = 0;
+    u64 count = 0;
+    regex.CaptureSet caps;
+    regex.ReCache cache;
+    while (start < n) {
+        size_t end = start + _simd_memchr(u8*(d) +@ start, n - start, '\n');
+        size_t stop = end;
+        if (stop > start && d[stop - 1] == '\r') { --stop; }
+        if (captures) {
+            count += _count_captures_in(d +@ start, stop - start, r, &caps, &cache);
+        } else if (match_bytes(d +@ start, stop - start, *r)) {
+            ++count;
+        }
+        start = end + 1;
+    }
+    return count;
+}
+
+function _model_once(Bench* b, regex.Re* r) -> u64 {
+    char* d = b.hay;
+    size_t n = b.hay_len;
+    if (b.model == "count") { return count_matches_bytes(d, n, *r); }
+    if (b.model == "count-spans") {
+        regex.CaptureSet m = find_all_spans_bytes(d, n, *r);
+        u64 total = 0;
+        for 0..m.count : i { total += u64(m.offsets[i * m.stride + 1] - m.offsets[i * m.stride]); }
+        return total;
+    }
+    if (b.model == "count-captures") {
+        regex.CaptureSet caps;
+        regex.ReCache cache;
+        return _count_captures_in(d, n, r, &caps, &cache);
+    }
+    if (b.model == "grep") { return _for_lines(d, n, r, false); }
+    return _for_lines(d, n, r, true);   // grep-captures
+}
+
+// --- regex-redux (rebar shared/regexredux) -----------------------------------------
+
+// Replace every match of `r` in `s` with `rep`, leftmost-first, as regexredux's
+// replace_all does.
+function _replace(string* s, regex.Re* r, string rep) -> string {
+    regex.CaptureSet m = find_all_bytes(data(s), len(*s), *r);
+    string out;
+    size_t at = 0;
+    for 0..m.count : i {
+        size_t ms = m.offsets[i * m.stride];
+        size_t me = m.offsets[i * m.stride + 1];
+        append(&out, string(data(s) +@ at, ms - at));
+        append(&out, rep);
+        at = me;
+    }
+    append(&out, string(data(s) +@ at, len(*s) - at));
+    return out;
+}
+
+function _redux_re(Bench* b, string pattern, regex.Re* out) -> string {
+    string[] one = [pattern];
+    return _compile(b, &one, out);
+}
+
+// One iteration; the result length, or 0 with *err set.
+function _redux_once(Bench* b, string* err) -> u64 {
+    string seq = b.haystack;
+    size_t ilen = len(seq);
+    regex.Re flat;
+    *err = _redux_re(b, ">[^\\n]*\\n|\\n", &flat);
+    if (len(*err) > 0) { return 0; }
+    seq = _replace(&seq, &flat, "");
+    size_t clen = len(seq);
+    string[] variants = ["agggtaaa|tttaccct", "[cgt]gggtaaa|tttaccc[acg]", "a[act]ggtaaa|tttacc[agt]t",
+                         "ag[act]gtaaa|tttac[agt]ct", "agg[act]taaa|ttta[agt]cct", "aggg[acg]aaa|ttt[cgt]ccct",
+                         "agggt[cgt]aa|tt[acg]accct", "agggta[cgt]a|t[acg]taccct", "agggtaa[cgt]|[acg]ttaccct"];
+    string out;
+    for variants : v {
+        regex.Re vr;
+        *err = _redux_re(b, *v, &vr);
+        if (len(*err) > 0) { return 0; }
+        out += *v;
+        out += ` {count_matches_bytes(data(&seq), len(seq), vr)}\n`;
+    }
+    string[] pats = ["tHa[Nt]", "aND|caN|Ha[DS]|WaS", "a[NSt]|BY", "<[^>]*>", "\\|[^|][^|]*\\|"];
+    string[] reps = ["<4>", "<3>", "<2>", "|", "-"];
+    for 0..len(pats) : i {
+        regex.Re sr;
+        *err = _redux_re(b, pats[i], &sr);
+        if (len(*err) > 0) { return 0; }
+        seq = _replace(&seq, &sr, reps[i]);
+    }
+    out += `\n{ilen}\n{clen}\n{len(seq)}\n`;
+    string expected = string("agggtaaa|tttaccct 6\n[cgt]gggtaaa|tttaccc[acg] 26\na[act]ggtaaa|tttacc[agt]t 86\n")
+        + "ag[act]gtaaa|tttac[agt]ct 58\nagg[act]taaa|ttta[agt]cct 113\naggg[acg]aaa|ttt[cgt]ccct 31\n"
+        + "agggt[cgt]aa|tt[acg]accct 31\nagggta[cgt]a|t[acg]taccct 32\nagggtaa[cgt]|[acg]ttaccct 43\n"
+        + "\n1016745\n1000000\n547899\n";
+    if (out != expected) { *err = "regex-redux: output did not match what was expected"; return 0; }
+    return len(seq);
+}
+
+// --- the timer (rebar shared/timer: warm up, then measure, each bounded by iterations
+// and by time, whichever ends first) ----------------------------------------------------
+
+function _ns_since(u64 t0) -> u64 { return u64(timer_elapsed_us(t0) * 1000.0); }
+
+// --profile: one warm iteration, then one measured with regex's counters reset, and the
+// report of where that iteration's time went (bench/rebar/profile.conf builds them in).
+function _profile(Bench* b, regex.Re* r) -> int {
+    string[] pats = b.patterns;
+    print(`{b.name}: model {b.model}, {len(b.haystack)} haystack bytes, pattern {len(_pattern_of(b, &pats))} bytes, flags {b.case_insensitive ? "i" : "-"}{b.unicode ? "u" : "-"}`);
+    print(`  nfa {len(r._nfa.instrs)} instrs, {r._nfa.num_groups} groups; dfa {r._dfa.supported} (look-around {r._dfa.lookaround}), udfa {r._udfa.supported}, glushkov {r._pnfa.supported}, onepass {r._onepass.supported}, prefilter {r._nfa.prefilter_enabled}, lf-hazard {r._nfa.leftmost_first_hazard}`);
+    _model_once(b, r);
+#if (#defined(PROFILE_REGEX))
+    profile_reset();
+#endif
+    u64 t = timer_start();
+    u64 count = _model_once(b, r);
+    double us = timer_elapsed_us(t);
+    print(`  count {count}, {us} us wall`);
+    print(`  fingerprint {r._nfa.fp_enabled}, dfa prefilter {r._dfa.prefilter}: {r._dfa.pf_candidates} candidates, {r._dfa.pf_skipped} bytes skipped (cumulative); unanchored gave up {r._dfa.unanchored_gave_up}`);
+#if (#defined(PROFILE_REGEX))
+    profile_report();
+#else
+    print("  no engine slots: build with --define=PROFILE_REGEX (bench/rebar/profile.conf)");
+#endif
+    return 0;
+}
+
+function main(int argc, char** argv) -> int {
+    set_stdio_binary();
+    bool profile = false;
+    for 1..argc : a {
+        if (string(argv[a]) == "--version") { print("0.1.0"); return 0; }
+        if (string(argv[a]) == "--profile") { profile = true; }
+    }
+    string raw = _read_stdin();
+    Bench b;
+    string err = _parse_klv(&raw, &b);
+    if (len(err) > 0) { return _fail(err); }
+    err = _place_haystack(&b);
+    if (len(err) > 0) { return _fail(err); }
+    bool compile_model = b.model == "compile";
+    bool redux = b.model == "regex-redux";
+    if (!compile_model && !redux && b.model != "count" && b.model != "count-spans" &&
+        b.model != "count-captures" && b.model != "grep" && b.model != "grep-captures") {
+        return _fail(`unrecognized benchmark model '{b.model}'`);
+    }
+    regex.Re r;
+    if (!redux) {
+        err = _compile(&b, &b.patterns, &r);
+        if (len(err) > 0) { return _fail(err); }
+    }
+    if (profile) {
+        if (redux) { return _fail("--profile: not for regex-redux"); }
+        if (compile_model) { return 0; }   // re_compile printed its stages above
+        return _profile(&b, &r);
+    }
+
+    u64 warm0 = timer_start();
+    for 0..b.max_warmup_iters : i {
+        if (redux) {
+            _redux_once(&b, &err);
+            if (len(err) > 0) { return _fail(err); }
+        } else if (compile_model) {
+            regex.Re w;
+            _compile(&b, &b.patterns, &w);
+        } else {
+            _model_once(&b, &r);
+        }
+        if (_ns_since(warm0) >= b.max_warmup_time) { break; }
+    }
+
+    u64[] durations;
+    u64[] counts;
+    u64 run0 = timer_start();
+    for 0..b.max_iters : i {
+        u64 count = 0;
+        u64 t = timer_start();
+        if (redux) {
+            count = _redux_once(&b, &err);
+        } else if (compile_model) {
+            regex.Re c;
+            _compile(&b, &b.patterns, &c);
+            u64 elapsed = _ns_since(t);
+            // The verification count is outside the measured time (MODELS.md `compile`).
+            count = count_matches_bytes(b.hay, b.hay_len, c);
+            push(&durations, elapsed);
+            push(&counts, count);
+            if (_ns_since(run0) >= b.max_time) { break; }
+            continue;
+        } else {
+            count = _model_once(&b, &r);
+        }
+        push(&durations, _ns_since(t));
+        if (len(err) > 0) { return _fail(err); }
+        push(&counts, count);
+        if (_ns_since(run0) >= b.max_time) { break; }
+    }
+    for 0..len(durations) : i { print(`{durations[i]},{counts[i]}`); }
+    return 0;
+}

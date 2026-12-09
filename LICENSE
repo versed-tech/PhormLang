@@ -1,0 +1,46 @@
+MIT License
+
+Copyright (c) Marc Paschover
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---- Exception for compiled programs ----
+
+As an exception, if, as a result of your compiling your source code, portions
+of this Software are embedded into a compiled form of such source code, you
+may redistribute such embedded portions in such compiled form without
+including the above copyright notice and permission notice.
+
+"Compiled form" means any form resulting from mechanical transformation or
+translation of source code, including an object file, an executable, a
+library and a compiled module. Such portions include code from the Software's
+runtime library and from its modules, and code the compiler generates. The
+exception holds whichever compiler produced the compiled form, including the
+Software with or without modifications, and anyone who receives the compiled
+form may redistribute those portions in it on the same terms.
+
+The condition above applies in all other respects; for example, to the
+Software in source form, and to the compiler, its runtime library and its
+modules when distributed other than as portions embedded in such a compiled
+form.
+
+Third-party components included in this repository are under their own
+licences, which this exception does not change, also where a module that
+contains one is compiled into your program; see THIRD_PARTY_NOTICES.md and
+the LICENSES directory.

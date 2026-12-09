@@ -1,0 +1,23 @@
+// Producer half of trait_generic_xmod_selftest: registers a user trait and
+// marks a generic TEMPLATE with it, so every specialization inherits -- including
+// the ones only the CONSUMER ever mints, which per-specialization marking
+// structurally cannot reach.
+
+#trait "SERIALIZABLE_GEN";
+
+export struct<T> TraitBox { T v; };
+
+#addTrait<T> TraitBox<T> "SERIALIZABLE_GEN";
+
+// A two-parameter template, to cover the multi-param mark.
+export struct<K, V> TraitPair { K k; V v; };
+
+#addTrait<K, V> TraitPair<K, V> "SERIALIZABLE_GEN";
+
+// One specialization the producer itself mints, so the round-trip covers both
+// "existed at export time" and "consumer minted it fresh".
+export function traitbox_int(int x) -> int {
+    TraitBox<int> b;
+    b.v = x;
+    return b.v;
+}

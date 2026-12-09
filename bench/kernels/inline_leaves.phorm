@@ -1,0 +1,36 @@
+// inline_leaves kernel -- bench tool input (pure module, no imports).
+//
+// The leaves here are bare and small, so every compiler under test INLINES
+// them, and after inlining there is not a single call left in `bench`. What
+// remains is:
+//
+//   1. inlining quality (did the leaves go away at all),
+//   2. strength reduction of the arithmetic they left behind -- `i+3`, `t*2+1`,
+//      `t ^ (t<<3)` all become induction variables incremented by a constant,
+//   3. a loop-carried ACCUMULATOR chain, `acc += t`.
+//
+// Verified: the emitted `bench` contains ZERO call instructions, and the hot
+// loop is `add r9,8 / add r10,64 / ...` -- pure strength-reduced IVs.
+//
+// So a win here (a reassociation change measures -8%) is an accumulator-chain
+// win, not a call-overhead one; the kernel that measures a surviving call is
+// call_overhead.phorm, which uses `#noinline`.
+//
+// `bench` is the hot loop and the code-dump / disasm-comparison target; the
+// leaves (add1/mul2/mix3) appear in the dump too -- as definitions nothing
+// calls.
+
+function add1(int a, int b) -> int { return a + b; }
+function mul2(int x) -> int { return x * 2 + 1; }
+function mix3(int x) -> int { return (x ^ (x << 3)) + 7; }
+
+export function bench(int iters) -> i64 {
+    i64 acc = 0;
+    for 0..iters : i {
+        int t = add1(i, 3);
+        t = mul2(t);
+        t = mix3(t);
+        acc += t;
+    }
+    return acc;
+}

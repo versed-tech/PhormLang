@@ -1,0 +1,208 @@
+// Self-test: the atomic RMW instructions (LOCK XADD / CMPXCHG / XCHG) and the
+// fences, reached from `#asm`.
+//
+// Two distinct claims, checked separately because they fail differently:
+//
+//   1. SEMANTICS -- which value lands in the register, and cmpxchg's RAX/ZF
+//      contract. Single-threaded; a wrong answer here is deterministic.
+//
+//   2. ATOMICITY -- that a contended read-modify-write loses nothing. This is
+//      the claim the instructions exist for, and the one an interpreter can
+//      quietly fail: interp-mode actors share one address space across worker
+//      threads, so a handler written as load-compute-store would disagree with
+//      the JIT only under contention, and only as lost updates.
+//
+// The sweep runs this under interp AND JIT x -O0/-O2, so claim 2 covers the
+// interpreter's std::atomic_ref handlers and the emitted lock-prefixed bytes
+// with the same assertions.
+//
+// The unsynchronised control is deliberately NOT asserted to lose updates --
+// a test that requires a race to manifest is a flaky test. It exists only so
+// the two numbers are printed side by side on failure.
+import string;
+import testkit;
+import atomic;   // only for the inlined-into-a-loop case at the end
+
+i64 g_atomic = 0;
+
+const int ITERS  = 20000;
+const int ACTORS = 4;
+
+// `lock xadd [p], delta` returns the PRE-add value: fetch-and-add, not add.
+function fetch_add(i64* p, i64 delta) -> i64 {
+    i64 old;
+    #asm out(rax, old), in(rcx, p), in(rdx, delta) {
+        MOV rax, rdx;
+        LOCK XADD [rcx], rax;
+    }
+    return old;
+}
+
+function xchg(i64* p, i64 v) -> i64 {
+    i64 old;
+    #asm out(rax, old), in(rcx, p), in(rdx, v) {
+        MOV rax, rdx;
+        XCHG [rcx], rax;
+    }
+    return old;
+}
+
+// Returns what cmpxchg OBSERVED in memory: `expected` when the swap happened,
+// otherwise the current value -- which is what lets a CAS loop retry.
+function cas_observed(i64* p, i64 expected, i64 desired) -> i64 {
+    i64 seen;
+    #asm out(rax, seen), in(rcx, p), in(rdx, expected), in(r8, desired) {
+        MOV rax, rdx;
+        LOCK CMPXCHG [rcx], r8;
+    }
+    return seen;
+}
+
+function fences() -> void {
+    #asm {
+        MFENCE;
+        LFENCE;
+        SFENCE;
+    }
+}
+
+actor bumper(int iters) {
+    int i = 0;
+    while (i < iters) {
+        fetch_add(&g_atomic, 1);
+        ++i;
+    }
+}
+
+function main() -> int {
+    int f = 0;
+
+    // ---- semantics -------------------------------------------------------
+    { i64 v = 10;
+      i64 old = fetch_add(&v, 5);
+      f += eq_i("xadd returns the pre-add value", int(old), 10);
+      f += eq_i("xadd updates memory",            int(v),   15); }
+
+    { i64 v = 7;
+      i64 old = xchg(&v, 99);
+      f += eq_i("xchg returns the old value", int(old), 7);
+      f += eq_i("xchg updates memory",        int(v),   99); }
+
+    { i64 v = 42;
+      i64 seen = cas_observed(&v, 42, 77);
+      f += eq_i("cmpxchg success observes expected", int(seen), 42);
+      f += eq_i("cmpxchg success swaps",             int(v),    77); }
+
+    { i64 v = 42;
+      i64 seen = cas_observed(&v, 1, 77);
+      f += eq_i("cmpxchg failure observes current", int(seen), 42);
+      f += eq_i("cmpxchg failure leaves memory",    int(v),    42); }
+
+    // Fences carry no observable value; the check is that they encode, execute
+    // and do not disturb the surrounding computation.
+    { i64 v = 5;
+      fences();
+      i64 old = fetch_add(&v, 1);
+      fences();
+      f += eq_i("fences do not disturb the RMW around them", int(old) + int(v), 11); }
+
+    // ---- atomicity under contention --------------------------------------
+    {
+        actor<bumper>* a = spawn(bumper, ITERS);
+        actor<bumper>* b = spawn(bumper, ITERS);
+        actor<bumper>* c = spawn(bumper, ITERS);
+        actor<bumper>* d = spawn(bumper, ITERS);
+        wait_for_actor(a, 60000);
+        wait_for_actor(b, 60000);
+        wait_for_actor(c, 60000);
+        wait_for_actor(d, 60000);
+        i64 expected = i64(ITERS) * i64(ACTORS);
+        f += ok("contended fetch_add loses nothing", g_atomic == expected);
+        unless (g_atomic == expected) {
+            print(`  atomic={g_atomic} expected={expected} lost={expected - g_atomic}`);
+        }
+    }
+
+    // ---- an `#asm` block INSIDE A LOOP -----------------------------------
+    //
+    // Everything above executes each `#asm` once per call, which hides loop
+    // bugs: silently wrong arithmetic from any `#asm` with these operand shapes
+    // in a loop, not specific to atomics.
+    //
+    // A `while` is used rather than `for 0..N` deliberately: an unrolled range
+    // loop can dilute a per-iteration bug into something that still looks
+    // plausible.
+    {
+        // `&c` appears ONLY inside an asm constraint. The address-taken scan
+        // did not walk constraint expressions, so `c` stayed register-homed and
+        // IRGen spilled it to its slot at the &-site -- inside the loop. Every
+        // iteration therefore re-stored c's stale entry value, discarding what
+        // the previous XADD had added. Symptom: c == 1 for any iteration count.
+        i64 c = 0;
+        int j = 0;
+        while (j < 100) {
+            i64 one = 1;
+            #asm out(rax, one), in(rax, one), in(rcx, &c) {
+                LOCK XADD [rcx], rax;
+            }
+            ++j;
+        }
+        f += eq_i("asm taking &local in a constraint, in a loop", int(c), 100);
+    }
+
+    {
+        // The `in(rax, ...)` marshal COPY writes a PHYSICAL register that the
+        // XADD overwrites every iteration, so it must not be hoisted into the
+        // preheader ("rematerializable implies loop-invariant" holds for SSA
+        // virtuals, not physregs). Hoisted, each iteration adds the PREVIOUS
+        // result instead of the delta: a huge wrong number, not a shortfall.
+        i64 c = 0;
+        i64* p = &c;
+        int j = 0;
+        while (j < 100) {
+            i64 one = 1;
+            #asm out(rax, one), in(rax, one), in(rcx, p) {
+                LOCK XADD [rcx], rax;
+            }
+            ++j;
+        }
+        f += eq_i("asm with an in/out physreg pin, in a loop", int(c), 100);
+    }
+
+    {
+        // The same shape reached through the module's generic function, which is
+        // how a real program meets it: inlined into the caller's loop, so the
+        // marshal and the loop belong to different functions in the source.
+        i64 c = 0;
+        i64* p = &c;
+        int j = 0;
+        while (j < 100) { atomic_fetch_add_at(p, i64(1)); ++j; }
+        f += eq_i("atomic_fetch_add_at inlined into a loop", int(c), 100);
+    }
+
+    {
+        // The block's OUTPUT consumed inside the loop, with a CONSTANT trip
+        // count so the loop is fully unrolled -- both halves matter.
+        //
+        // Unrolling clones the body, and a clone classifier that recognises the
+        // INPUT marshal (`COPY <phys>, <vreg>`) but not its mirror, the output
+        // marshal (`COPY <vreg>, <phys>`), treats the output as loop-invariant
+        // and folds it away. The trip count is small enough to unroll, and the
+        // accumulation is what notices: reading the output only AFTER the loop
+        // passes, because the last copy leaves the right value.
+        i64 sum = 0;
+        i64 v = 7;
+        int k = 0;
+        while (k < 3) {
+            i64 got = 0;
+            #asm out(rax, got), in(rcx, v) {
+                MOV rax, rcx;
+            }
+            sum += got;
+            ++k;
+        }
+        f += eq_i("asm output consumed inside an unrolled loop", int(sum), 21);
+    }
+
+    return f;
+}

@@ -1,0 +1,73 @@
+// Call shapes -- bench tool input (pure module, no imports).
+//
+// Mutual recursion, a loop over many tiny helpers, and non-tail recursion over a
+// tree held in arrays.
+// Every call's arguments move with the outer pass: a pure callee called with an
+// invariant argument may legally run once (the strfind / tre_* lesson).
+
+// mutual_even_odd: even/odd by mutual recursion. Hypothesis: whether the pair of sibling calls
+// becomes a loop (tail calls across two functions) or stays n frames deep.
+function is_even(int n) -> int {
+    if (n == 0) { return 1; }
+    return is_odd(n - 1);
+}
+
+function is_odd(int n) -> int {
+    if (n == 0) { return 0; }
+    return is_even(n - 1);
+}
+
+export function mutual_even_odd(int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        acc += i64(is_even(n - t % 8)) + i64(t);
+        ++t;
+    }
+    return acc;
+}
+
+// many_leaves: eight one-operation helpers chained per element. Hypothesis: auto-inline
+// profitability on many small callees, where call_overhead has one.
+function leaf_a(int x) -> int { return x + 3; }
+function leaf_b(int x) -> int { return x * 5; }
+function leaf_c(int x) -> int { return x ^ 90; }
+function leaf_d(int x) -> int { return x >> 1; }
+function leaf_e(int x) -> int { return x - 7; }
+function leaf_f(int x) -> int { return x & 1048575; }
+function leaf_g(int x) -> int { return x * x; }
+function leaf_h(int x) -> int { return x | 17; }
+
+export function many_leaves(int n, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        int s = t;
+        int i = 0;
+        while (i < n) {
+            s = leaf_h(leaf_g(leaf_f(leaf_e(leaf_d(leaf_c(leaf_b(leaf_a(s + i))))))));
+            ++i;
+        }
+        acc += s;
+        ++t;
+    }
+    return acc;
+}
+
+// tree_sum_ptr: sum a binary tree held as left / right index arrays (-1 for none). Hypothesis:
+// non-tail recursion with two calls per node, which TRE cannot remove.
+function tree_sum(int* left, int* right, int* val, int node, int bias) -> i64 {
+    if (node < 0) { return 0; }
+    return i64(val[node] + bias) + tree_sum(left, right, val, left[node], bias) +
+           tree_sum(left, right, val, right[node], bias);
+}
+
+export function tree_sum_ptr(int* left, int* right, int* val, int root, int iters) -> i64 {
+    i64 acc = 0;
+    int t = 0;
+    while (t < iters) {
+        acc += tree_sum(left, right, val, root, t % 8);
+        ++t;
+    }
+    return acc;
+}

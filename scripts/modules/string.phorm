@@ -1,0 +1,2269 @@
+// string.phorm — String, StringView, to_string
+
+import array;
+import thin_array;   // the heap arm: one pointer, so the union stays 15 bytes
+import hash;   // `mix64` + the wyhash seeds behind _hash_bytes
+import unicode_utf8;   // the one UTF-8 implementation; the UTF-8 helpers below wrap it
+import float_decimal;  // to_string_shortest: a double's shortest text, correctly rounded
+
+// wyhash's seed constants, as used by ISymbol.cpp's fast_hash32.
+const u64 _HASH_SEED = 0xA0761D6478BD642F;
+const u64 _HASH_P1   = 0xE7037ED1A0B428DB;
+
+// Windows-only split: ucrtbase.dll exports no plain `snprintf` symbol (UCRT's
+// conformant snprintf is a header-inline over __stdio_common_vsnprintf, not a
+// loadable export), so the number formatters must bind the legacy `_snprintf`
+// from msvcrt. POSIX has the standard `snprintf` in libc. The differing symbol
+// names are why this can't collapse into one `#from #if` block like the other
+// FFI modules.
+#if (PLATFORM == "Windows")
+#from "ucrtbase" {
+    extern function strlen(const char* s) -> size_t as _c_strlen;
+    extern function strcmp(const char* a, const char* b) -> int as _c_strcmp;
+    extern function strncmp(const char* a, const char* b, size_t n) -> int as _c_strncmp;
+    extern function strtod(const char* str, const char** endptr) -> double as _c_strtod;
+}
+#from "msvcrt" {
+    extern function _snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
+    extern function _snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
+    extern function _snprintf(char* buf, size_t n, char* fmt, i64 val, ...) -> int as _snprintf_i64;
+    extern function _snprintf(char* buf, size_t n, char* fmt, double val, ...) -> int as _snprintf_double;
+}
+#else
+#from "libc.so.6" {
+    extern function strlen(const char* s) -> size_t as _c_strlen;
+    extern function strcmp(const char* a, const char* b) -> int as _c_strcmp;
+    extern function strncmp(const char* a, const char* b, size_t n) -> int as _c_strncmp;
+    extern function strtod(const char* str, const char** endptr) -> double as _c_strtod;
+    extern function snprintf(char* buf, size_t n, char* fmt, int val, ...) -> int as _snprintf_int;
+    extern function snprintf(char* buf, size_t n, char* fmt, size_t val, ...) -> int as _snprintf_uint;
+    extern function snprintf(char* buf, size_t n, char* fmt, i64 val, ...) -> int as _snprintf_i64;
+    extern function snprintf(char* buf, size_t n, char* fmt, double val, ...) -> int as _snprintf_double;
+}
+#endif
+
+export function_ptr(const char*) -> size_t strlen = _c_strlen;
+export function_ptr(const char*, const char*) -> int strcmp = _c_strcmp;
+export function_ptr(const char*, const char*, size_t) -> int strncmp = _c_strncmp;
+
+// =============================================================================
+// string — SSO (Small string Optimization) string type
+// 16 bytes total: 15-byte union (stringData) + 1-byte info tag
+// Memory layout:
+//   SSO mode  (info & 0x80 set):  data = inline char[15], info[0:6] = length
+//   Heap mode (info & 0x80 clear): data = ThinArray<char>, info = 0
+// SSO holds up to 14 chars inline. At length 14, the 15th byte is the null
+// terminator. Heap mode stores data in a ThinArray<char> with a trailing null:
+// an 8-byte handle (length and capacity in the block's header), which is what
+// lets it share 15 bytes with the inline buffer. Array<char> is 24 bytes.
+// =============================================================================
+
+export const u8 STRING_IS_SSO = u8(0x80);
+export const size_t SSO_MAX = 14;
+
+export union stringData {
+    heap(ThinArray<char>),
+    sso(u8<15>)
+};
+
+export struct string {
+    stringData data;
+    u8 info;
+};
+
+// --- Char classification helpers ---
+
+export function is_space(char c) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+export function is_upper(char c) -> bool {
+    return c >= 'A' && c <= 'Z';
+}
+
+export function is_lower(char c) -> bool {
+    return c >= 'a' && c <= 'z';
+}
+
+// --- Core Accessors ---
+
+export function is_sso(const string s) -> bool {
+    return (s.info & STRING_IS_SSO) != 0;
+}
+
+// Value-returning readers take a CONST receiver in their single definition: a
+// mutable `string` binds here too (adding const to an argument is implicit), so
+// a const string is readable without a second overload and without duplicating
+// the body.
+export function len(const string s) -> size_t {
+    if (is_sso(s)) {
+        return size_t(s.info & u8(0x7F));
+    }
+    if (s.data.heap.ptr ==@ null) { return 0; }
+    return len(s.data.heap);
+}
+
+// The const/mutable pair array's `at` has: a mutable receiver binds the first exactly, a
+// const one only the second, and a pointer into a const string is read-only through it.
+export function data(string s) -> char* {
+    if (is_sso(s)) {
+        return char*(&s.data);
+    }
+    return s.data.heap.ptr;
+}
+
+export function data(const string s) -> const char* {
+    if (is_sso(s)) {
+        return char*(&s.data);
+    }
+    return s.data.heap.ptr;
+}
+
+// release — hand a string's contents out as an owned, plain,
+// NUL-terminated char*. Used by #literal/#insert handlers so the
+// compiler's macro boundary stays string-agnostic: it receives a raw
+// char* it can free with one plain free() at the #literal/#insert site.
+//
+// Semantics (copy, not detach): allocate a fresh n+1 buffer,
+// copy the n bytes (SSO or heap, via the SSO-aware data()), NUL-
+// terminate, return it. `*s` is LEFT INTACT and destructs normally —
+// a separate allocation/owner. So: two distinct owners, no double
+// free, no leak, no SSO/heap asymmetry. The copy cannot be skipped:
+// a heap string's text is at data.heap.ptr but its allocation base is
+// ptr-16, the ThinArray<char> header -- not a plain free-able char*.
+export function release(string* s) -> char* {
+    size_t n = len(*s);
+    char* out = alloc(n + 1);
+    if (n > 0) { memcpy(out, data(s), n); }
+    *(out +@ n) = 0;
+    return out;
+}
+
+// strdup -- own a raw char* by value. The #insert/#literal contract is
+// that every source yields an OWNED char* the compiler frees once at the boundary. A
+// string/rodata literal is NOT owned (rodata; freeing it traps), so a
+// handler/source producing a literal or a borrowed view must hand out
+// an owned copy explicitly:
+//   #insert strdup("function f() -> int { return 1; }");
+// Allocate cstr_len+1, copy, NUL-terminate, return the owned buffer.
+export function strdup(const char* s) -> char* {
+    size_t n = cstr_len(s);
+    char* out = alloc(n + 1);
+    if (n > 0) { memcpy(out, s, n); }
+    *(out +@ n) = 0;
+    return out;
+}
+
+export function capacity(const string s) -> size_t {
+    if (is_sso(s)) { return SSO_MAX; }
+    if (s.data.heap.ptr ==@ null) { return 0; }
+    return capacity(s.data.heap) - 1;
+}
+
+export function empty(const string s) -> bool {
+    return len(s) == 0;
+}
+
+export function charAt(const string s, size_t i) -> char {
+    return *(data(s) +@ i);
+}
+
+// --- UTF-8 (unicode_utf8 is the implementation; these are its string forms) ---
+
+// Append scalar `cp` as UTF-8.
+export function append_codepoint(string* s, u32 cp) -> void {
+    u8<4> b;
+    u32 n = utf8_encode(cp, &b[0]);
+    for 0..n : i { push_back(s, char(b[i])); }
+}
+
+// The scalar starting at byte `pos` (< len(s)) and its length in bytes; an ill-formed
+// sequence is an error covering its maximal subpart (see unicode_utf8).
+export function decode_at(const string s, size_t pos) -> DecodedChar {
+    return utf8_decode(data(s), len(s), pos);
+}
+
+// The scalar ending just before byte `pos` (0 < pos <= len(s)): a backward step.
+export function decode_before(const string s, size_t pos) -> DecodedChar {
+    return utf8_decode_before(data(s), len(s), pos);
+}
+
+// Character boundaries (unicode_utf8: an ill-formed subpart counts as one character, so
+// stepping either way visits the same positions). One step back (0 at the start), so a
+// cursor or Backspace never lands inside a character.
+export function prev_codepoint_start(const string s, size_t pos) -> size_t {
+    return utf8_prev_boundary(data(s), len(s), pos);
+}
+
+// One step forward (len(s) at the end).
+export function next_codepoint_start(const string s, size_t pos) -> size_t {
+    return utf8_next_boundary(data(s), len(s), pos);
+}
+
+// The start of the character containing byte `pos` (len(s) when pos is past the end):
+// snaps a byte offset computed some other way, such as a column, onto a boundary.
+export function codepoint_start(const string s, size_t pos) -> size_t {
+    return utf8_floor_boundary(data(s), len(s), pos);
+}
+
+// Is `s` well-formed UTF-8?
+export function utf8_valid(const string s) -> bool {
+    return utf8_valid(data(s), len(s));
+}
+
+// Scalars in `s`, each ill-formed subpart counting as one.
+export function utf8_count(const string s) -> size_t {
+    return utf8_count(data(s), len(s));
+}
+
+export function front(const string s) -> char {
+    return *data(s);
+}
+
+export function back(const string s) -> char {
+    return *(data(s) +@ (len(s) - 1));
+}
+
+// --- Helpers ---
+
+export function cstr_len(const char* s) -> size_t {
+    size_t n = 0;
+    while (*(s +@ n) != char(0)) {
+        ++n;
+    }
+    return n;
+}
+
+// --- Constructor / Destructor ---
+//
+// Constructors are ordinary functions named after the type, returning the
+// type. Build a `string result;` (which zero-inits under the universal
+// initialization model), populate fields, return — NRVO collapses the
+// return to a direct write into the caller's slot.
+
+export function string(const char* src) -> string {
+    string result;
+    size_t n = _c_strlen(src);
+    if (n <= SSO_MAX) {
+        if (n > 0) {
+            memcpy(&result.data, src, n);
+        }
+        result.info = u8(n) | STRING_IS_SSO;
+    } else {
+        reserve(result.data.heap, n + 1);
+        memcpy(result.data.heap.ptr, src, n);
+        *(result.data.heap.ptr +@ n) = 0;
+        _set_size(result.data.heap, n);
+    }
+    return result;
+}
+
+export function string(const char* src, size_t n) -> string {
+    string result;
+    if (n <= SSO_MAX) {
+        if (n > 0) {
+            memcpy(&result.data, src, n);
+        }
+        result.info = u8(n) | STRING_IS_SSO;
+    } else {
+        reserve(result.data.heap, n + 1);
+        memcpy(result.data.heap.ptr, src, n);
+        *(result.data.heap.ptr +@ n) = 0;
+        _set_size(result.data.heap, n);
+    }
+    return result;
+}
+
+// Decode a byte buffer as text: the counted form of string(char*), for buffers
+// that are NOT NUL-terminated. Captured child stdout/stderr (process::run) and
+// file reads both arrive as u8[]. Truncating at an embedded NUL is intentional --
+// the caller asked for a string.
+export function bytes_to_string(const u8[]* b) -> string {
+    size_t n = len(b);
+    if (n == 0) { return ""; }
+    return string(begin(b), n);
+}
+
+// The bytes of `s` (its UTF-8, every byte, NUL included): bytes_to_string's inverse, for an API
+// that takes a byte buffer (a socket write, a WebSocket frame).
+export function string_to_bytes(const string s) -> u8[] {
+    u8[] out;
+    const size_t n = len(s);
+    resize(out, n);
+    if (n > 0) { memcpy(&out[0], data(s), n); }
+    return out;
+}
+
+// Default constructor — creates empty SSO string
+export function string() -> string {
+    string result;
+    result.info = STRING_IS_SSO;
+    return result;
+}
+
+// Copy constructor — deep copies heap buffer if needed. Exported: a type's
+// copy ctor is consumer-facing interface (a consumer that holds a string by
+// value across a module/spec boundary needs it) — without export the v2/lazy
+// per-function spec-serve can't materialize it when reached transitively (e.g.
+// a frozen struct's synthesized copy ctor calling string@string*).
+export function string(const string* src) -> string {
+    string result;
+    // Copy entire 16-byte struct (handles SSO inline data + info byte)
+    memcpy(&result, src, 16);
+    // If heap-allocated, deep copy the buffer
+    if ((src.info & STRING_IS_SSO) == 0 && src.data.heap.ptr !=@ null) {
+        size_t n = len(src.data.heap);
+        size_t cap = capacity(src.data.heap);
+        u8* new_block = alloc(16 + cap);
+        *size_t*(new_block) = cap;
+        *size_t*(new_block +@ 8) = n;
+        char* new_ptr = char*(new_block +@ 16);
+        if (n > 0) {
+            memcpy(new_ptr, src.data.heap.ptr, n + 1);
+        }
+        result.data.heap.ptr =@ new_ptr;
+    }
+    return result;
+}
+
+// Move constructor — takes ownership, nulls source
+export function string(string&& src) -> string {
+    string result;
+    memcpy(&result, &src, sizeof<string>());
+    memset(&src, 0, sizeof<string>());
+    return result;
+}
+
+destructor string {
+    if ((this.info & STRING_IS_SSO) == 0 && this.data.heap.ptr !=@ null) {
+        free(this.data.heap.ptr -@ 16);
+        // Null the pointer so the asymmetric-RAII field drop that runs
+        // after this user destructor sees a no-op ThinArray<char> and skips
+        // freeing the buffer a second time.
+        this.data.heap.ptr =@ null;
+    }
+}
+
+// adopt — Take RAII ownership of a `phorm_alloc`'d, NUL-terminated
+// `char*`. The C++ boundary primitive: a runtime intrinsic that
+// produces text (the compiler module's verify report) allocates a
+// plain `char*`, returns it, and the Phorm side calls
+// `adopt(target, ptr)` to wrap it in a string -- no layout
+// knowledge on the C++ side.
+//
+// Behavior:
+//   - SSO path (n <= SSO_MAX): copy n bytes into target's inline
+//     storage, NUL-terminate, free the input.
+//   - Heap path (n > SSO_MAX): allocate a fresh header-bearing
+//     ThinArray<char> buffer, copy n bytes into it, NUL-terminate, free
+//     the input. The extra copy is forced by the header (data.heap.ptr
+//     must point AFTER the 16-byte header) -- a plain ptr from `alloc`
+//     can't be installed directly.
+//
+// Returns false if ptr is null.
+export function adopt(string* target, char* ptr) -> bool {
+    if (ptr ==@ null) { return false; }
+    size_t n = cstr_len(ptr);
+    if (n <= SSO_MAX) {
+        if (n > 0) { memcpy(u8*(&target.data), u8*(ptr), n); }
+        *(char*(&target.data) +@ n) = 0;
+        target.info = u8(n) | STRING_IS_SSO;
+    } else {
+        // Forced copy: the heap arm's text sits after a 16-byte header.
+        reserve(target.data.heap, n + 1);
+        memcpy(target.data.heap.ptr, ptr, n);
+        *(target.data.heap.ptr +@ n) = 0;
+        _set_size(target.data.heap, n);
+        target.info = 0;
+    }
+    free(ptr);
+    return true;
+}
+
+// --- Internal Mutation Helpers ---
+
+export function set_len(string* s, size_t n) -> void {
+    if ((s.info & STRING_IS_SSO) != 0) {
+        s.info = u8(n) | STRING_IS_SSO;
+        *(char*(&s.data) +@ n) = 0;
+    } else if (s.data.heap.ptr !=@ null) {
+        _set_size(s.data.heap, n);
+        *(s.data.heap.ptr +@ n) = 0;
+    } else {
+        // Zero-init string (info=0, no buffer): normalize to a valid SSO string
+        // rather than dereferencing the null heap pointer. n is expected to be 0
+        // here -- resize/append call ensure_capacity before ever setting a
+        // nonzero length -- so the inline buffer suffices.
+        memset(s, 0, 16);
+        s.info = u8(n) | STRING_IS_SSO;
+    }
+}
+
+export function ensure_capacity(string* s, size_t needed) -> void {
+    if ((s.info & STRING_IS_SSO) != 0) {
+        if (needed <= SSO_MAX) { return; }
+        // SSO -> heap transition: save SSO data before overwriting union
+        size_t n = size_t(s.info & u8(0x7F));
+        u8<15> saved;
+        memcpy(u8*(&saved), u8*(&s.data), 15);
+        // Initialize heap pointer and switch mode
+        s.data.heap.ptr =@ null;
+        s.info = 0;
+        reserve(s.data.heap, needed + 1);
+        if (n > 0) {
+            memcpy(s.data.heap.ptr, u8*(&saved), n);
+        }
+        *(s.data.heap.ptr +@ n) = 0;
+        _set_size(s.data.heap, n);
+    } else if (s.data.heap.ptr ==@ null && needed <= SSO_MAX) {
+        // A zeroed string (a plain declaration, a zeroed slot) holds nothing and no buffer: what
+        // fits inline becomes an empty inline string, not a heap reservation for a few bytes.
+        memset(s, 0, 16);
+        s.info = STRING_IS_SSO;
+    } else {
+        size_t cur_cap = capacity(s.data.heap);
+        if (needed + 1 > cur_cap) {
+            reserve(s.data.heap, needed + 1);
+        }
+    }
+}
+
+// --- Construction ---
+
+export function from_cstr(const char* src) -> string {
+    string s = src;
+    return s;
+}
+
+export function from_char(char c, size_t count) -> string {
+    string s;
+    memset(u8*(&s), 0, 16);
+    if (count <= SSO_MAX) {
+        memset(u8*(&s.data), u8(c), count);
+        s.info = u8(count) | STRING_IS_SSO;
+    } else {
+        reserve(s.data.heap, count + 1);
+        memset(s.data.heap.ptr, u8(c), count);
+        *(s.data.heap.ptr +@ count) = 0;
+        _set_size(s.data.heap, count);
+    }
+    return s;
+}
+
+// --- Mutation ---
+
+// The append family returns `s` (the same buffer, an alias -- NOT a new
+// object, so no ownership transfer / drop). Returning the pointer lets the
+// `+=` / `<<` operators be one-liners (`return append(s, x);`) and lets a
+// caller chain via UFCS: `s.append(a).append(b)`. `<<` is the left-associative
+// operator surface that chains in one expression (`s << a << b`); see below.
+export function append(string* s, const string other) -> string* {
+    size_t slen = len(*s);
+    size_t olen = len(other);
+    if (olen == 0) { return s; }
+    ensure_capacity(s, slen + olen);
+    memcpy(u8*(data(*s) +@ slen), u8*(data(other)), olen);
+    set_len(s, slen + olen);
+    return s;
+}
+
+export function append_cstr(string* s, const char* src) -> string* {
+    size_t slen = len(*s);
+    size_t olen = _c_strlen(src);
+    if (olen == 0) { return s; }
+    ensure_capacity(s, slen + olen);
+    memcpy(u8*(data(*s) +@ slen), u8*(src), olen);
+    set_len(s, slen + olen);
+    return s;
+}
+
+export function append(string* s, const char* src, size_t n) -> string* {
+    if (n == 0) { return s; }
+    size_t slen = len(*s);
+    ensure_capacity(s, slen + n);
+    memcpy(u8*(data(*s) +@ slen), u8*(src), n);
+    set_len(s, slen + n);
+    return s;
+}
+
+export function push_back(string* s, char c) -> void {
+    size_t n = len(*s);
+    ensure_capacity(s, n + 1);
+    *(data(*s) +@ n) = c;
+    set_len(s, n + 1);
+}
+
+export function pop_back(string* s) -> void {
+    size_t n = len(*s);
+    if (n > 0) {
+        set_len(s, n - 1);
+    }
+}
+
+export function insert(string* s, size_t pos, const string other) -> void {
+    size_t slen = len(*s);
+    size_t olen = len(other);
+    if (olen == 0) { return; }
+    ensure_capacity(s, slen + olen);
+    char* p = data(*s);
+    if (pos < slen) {
+        memmove(u8*(p +@ (pos + olen)), u8*(p +@ pos), slen - pos);
+    }
+    memcpy(u8*(p +@ pos), u8*(data(other)), olen);
+    set_len(s, slen + olen);
+}
+
+export function erase(string* s, size_t pos, size_t count) -> void {
+    size_t slen = len(*s);
+    if (pos >= slen) { return; }
+    if (pos + count > slen) { count = slen - pos; }
+    char* p = data(*s);
+    if (pos + count < slen) {
+        memmove(u8*(p +@ pos), u8*(p +@ (pos + count)), slen - pos - count);
+    }
+    set_len(s, slen - count);
+}
+
+export function replace(string* s, size_t pos, size_t count, const string rep) -> void {
+    size_t slen = len(*s);
+    size_t rlen = len(rep);
+    if (pos > slen) { return; }
+    if (pos + count > slen) { count = slen - pos; }
+    size_t new_len = slen - count + rlen;
+    ensure_capacity(s, new_len);
+    char* p = data(*s);
+    if (count != rlen && pos + count < slen) {
+        memmove(u8*(p +@ (pos + rlen)), u8*(p +@ (pos + count)), slen - pos - count);
+    }
+    if (rlen > 0) {
+        memcpy(u8*(p +@ pos), u8*(data(rep)), rlen);
+    }
+    set_len(s, new_len);
+}
+
+// Reset to empty KEEPING the allocation (std::string::clear semantics): a later
+// re-fill reuses the buffer with no realloc -- what a per-connection response
+// buffer wants. set_len never frees, so this is just a robust length reset (it
+// also normalizes a zero-init string). To actually release the heap, use
+// shrink_to_fit or drop the string.
+export function clear(string* s) -> void {
+    set_len(s, 0);
+}
+
+export function resize(string* s, size_t n, char fill) -> void {
+    size_t slen = len(*s);
+    if (n > slen) {
+        ensure_capacity(s, n);
+        memset(u8*(data(*s) +@ slen), u8(fill), n - slen);
+    }
+    set_len(s, n);
+}
+
+export function reserve(string* s, size_t cap) -> void {
+    ensure_capacity(s, cap);
+}
+
+export function shrink_to_fit(string* s) -> void {
+    if ((s.info & STRING_IS_SSO) != 0) { return; }
+    size_t n = len(*s);
+    if (n <= SSO_MAX) {
+        char* old_ptr = s.data.heap.ptr;
+        u8<15> temp;
+        if (n > 0) {
+            memcpy(u8*(&temp), u8*(old_ptr), n);
+        }
+        free(u8*(old_ptr) -@ 16);
+        memset(u8*(&s.data), 0, 15);
+        if (n > 0) {
+            memcpy(u8*(&s.data), u8*(&temp), n);
+        }
+        s.info = u8(n) | STRING_IS_SSO;
+    }
+}
+
+// --- Search ---
+
+export function find(const string s, const string needle, size_t start) -> size_t {
+    size_t slen = len(s);
+    size_t nlen = len(needle);
+    if (nlen == 0) { return start; }
+    if (start + nlen > slen) { return NPOS; }
+    const char* sp = data(s);
+    const char* np = data(needle);
+
+    // Short needles (≤4 bytes — covers HTTP CRLF, JSON 2-3 byte escapes,
+    // common single-char punctuation searches) dispatch to the SSE2
+    // simd_memmem intrinsic. ~3-4x faster than the scalar memcmp loop on
+    // any input bigger than a few hundred bytes ; on shorter inputs the
+    // SIMD startup cost is amortised by the inner-loop pcmpeqb being
+    // dramatically faster than the byte-by-byte first-byte check.
+    if (nlen <= 4) {
+        size_t avail = slen - start;
+        size_t at = simd_memmem(sp +@ start, avail, np, nlen);
+        if (at == avail) { return NPOS; }
+        return start + at;
+    }
+
+    // Boyer-Moore-Horspool: skip table on last byte of window. `noinit`: the loop below
+    // writes all 256 entries before any read, so zero-filling 1 KB first would be dead work on
+    // every call.
+    int<256> skip = noinit;
+    int inlen = int(nlen);
+    int j = 0;
+    while (j < 256) {
+        skip[j] = inlen;
+        ++j;
+    }
+    j = 0;
+    while (j < inlen - 1) {
+        skip[int(u8(*(np +@ j)))] = inlen - 1 - j;
+        ++j;
+    }
+
+    // Search: compare window, skip by last byte of window on mismatch
+    size_t i = start;
+    size_t last = nlen - 1;
+    size_t limit = slen - nlen;
+    while (i <= limit) {
+        if (memcmp(u8*(sp +@ i), u8*(np), nlen) == 0) {
+            return i;
+        }
+        i += skip[int(u8(*(sp +@ (i + last))))];
+    }
+    return NPOS;
+}
+
+export function find(const string s, const string needle) -> size_t {
+    return find(s, needle, 0);
+}
+
+export function find(const string s, const char* needle) -> size_t {
+    return find(s, string(needle), 0);
+}
+
+export function find(const string s, const char* needle, size_t start) -> size_t {
+    return find(s, string(needle), start);
+}
+
+export function rfind(const string s, const string needle) -> size_t {
+    size_t slen = len(s);
+    size_t nlen = len(needle);
+    if (nlen == 0) { return slen; }
+    if (nlen > slen) { return NPOS; }
+    const char* sp = data(s);
+    const char* np = data(needle);
+    size_t i = slen - nlen;
+    while (true) {
+        if (memcmp(u8*(sp +@ i), u8*(np), nlen) == 0) {
+            return i;
+        }
+        if (i == 0) { break; }
+        --i;
+    }
+    return NPOS;
+}
+
+// A LITERAL NEEDLE, explicitly. Without this overload `rfind(s, "ZZ")` decays the `char*` to a
+// `char` and matches `rfind(string, char)` exactly, answering where the last 'Z' is (9 for
+// "abcXYZ-dZZ", where 8 is right). `find` has `char*` forms for the same reason. `string(needle)` here picks the `string` overload; it is not a widening.
+export function rfind(const string s, const char* needle) -> size_t {
+    return rfind(s, string(needle));
+}
+
+export function find(const string s, char c, size_t start) -> size_t {
+    size_t slen = len(s);
+    const char* sp = data(s);
+    size_t i = start;
+    while (i < slen) {
+        if (*(sp +@ i) == c) { return i; }
+        ++i;
+    }
+    return NPOS;
+}
+
+export function find(const string s, char c) -> size_t {
+    return find(s, c, 0);
+}
+
+export function rfind(const string s, char c) -> size_t {
+    size_t slen = len(s);
+    if (slen == 0) { return NPOS; }
+    const char* sp = data(s);
+    size_t i = slen - 1;
+    while (true) {
+        if (*(sp +@ i) == c) { return i; }
+        if (i == 0) { break; }
+        --i;
+    }
+    return NPOS;
+}
+
+export function find_first_of(const string s, const string chars) -> size_t {
+    size_t slen = len(s);
+    size_t clen = len(chars);
+    const char* sp = data(s);
+    const char* cp = data(chars);
+    size_t i = 0;
+    while (i < slen) {
+        size_t j = 0;
+        while (j < clen) {
+            if (*(sp +@ i) == *(cp +@ j)) { return i; }
+            ++j;
+        }
+        ++i;
+    }
+    return NPOS;
+}
+
+export function find_last_of(const string s, const string chars) -> size_t {
+    size_t slen = len(s);
+    if (slen == 0) { return NPOS; }
+    size_t clen = len(chars);
+    const char* sp = data(s);
+    const char* cp = data(chars);
+    size_t i = slen - 1;
+    while (true) {
+        size_t j = 0;
+        while (j < clen) {
+            if (*(sp +@ i) == *(cp +@ j)) { return i; }
+            ++j;
+        }
+        if (i == 0) { break; }
+        --i;
+    }
+    return NPOS;
+}
+
+// --- Comparison ---
+
+export function compare(const string a, const string b) -> int {
+    size_t alen = len(a);
+    size_t blen = len(b);
+    size_t minlen = alen;
+    if (blen < minlen) { minlen = blen; }
+    if (minlen > 0) {
+        int c = memcmp(u8*(data(a)), u8*(data(b)), minlen);
+        if (c != 0) { return c; }
+    }
+    if (alen < blen) { return -1; }
+    if (alen > blen) { return 1; }
+    return 0;
+}
+
+export function starts_with(const string s, const string prefix) -> bool {
+    size_t slen = len(s);
+    size_t plen = len(prefix);
+    if (plen > slen) { return false; }
+    if (plen == 0) { return true; }
+    return memcmp(u8*(data(s)), u8*(data(prefix)), plen) == 0;
+}
+
+export function ends_with(const string s, const string suffix) -> bool {
+    size_t slen = len(s);
+    size_t xlen = len(suffix);
+    if (xlen > slen) { return false; }
+    if (xlen == 0) { return true; }
+    return memcmp(u8*(data(s) +@ (slen - xlen)), u8*(data(suffix)), xlen) == 0;
+}
+
+// Return `s` with a trailing `suffix` removed if present, else `s` unchanged
+// (Go strings.TrimSuffix / Rust str::strip_suffix). Pairs with ends_with.
+export function strip_suffix(const string s, const string suffix) -> string {
+    if (ends_with(s, suffix)) {
+        return substr(s, 0, len(s) - len(suffix));
+    }
+    return s;
+}
+
+// Symmetric: drop a leading `prefix` if present, else `s` unchanged.
+export function strip_prefix(const string s, const string prefix) -> string {
+    if (starts_with(s, prefix)) {
+        return substr(s, len(prefix));
+    }
+    return s;
+}
+
+export function contains(const string s, const string sub) -> bool {
+    return find(s, sub) != NPOS;
+}
+
+// --- Transforms (return new string) ---
+
+export function concat(const string a, const string b) -> string {
+    size_t alen = len(a);
+    size_t blen = len(b);
+    size_t total = alen + blen;
+    string result;   // zero-initialized: no default ctor runs, so info is 0 until a branch sets it
+    if (total <= SSO_MAX) {
+        if (alen > 0) {
+            memcpy(u8*(&result.data), u8*(data(a)), alen);
+        }
+        if (blen > 0) {
+            memcpy(u8*(&result.data) +@ alen, u8*(data(b)), blen);
+        }
+        result.info = u8(total) | STRING_IS_SSO;
+    } else {
+        reserve(result.data.heap, total + 1);
+        if (alen > 0) {
+            memcpy(result.data.heap.ptr, u8*(data(a)), alen);
+        }
+        if (blen > 0) {
+            memcpy(u8*(result.data.heap.ptr +@ alen), u8*(data(b)), blen);
+        }
+        *(result.data.heap.ptr +@ total) = 0;
+        _set_size(result.data.heap, total);
+    }
+    return result;
+}
+
+export function substr(const string s, size_t start) -> string {
+    size_t slen = len(s);
+    if (start >= slen) {
+        string empty_s;
+        memset(u8*(&empty_s), 0, 16);
+        empty_s.info = STRING_IS_SSO;
+        return empty_s;
+    }
+    return string(data(s) +@ start, slen - start);
+}
+
+export function substr(const string s, size_t start, size_t n) -> string {
+    size_t slen = len(s);
+    if (start >= slen) {
+        string empty_s;
+        memset(u8*(&empty_s), 0, 16);
+        empty_s.info = STRING_IS_SSO;
+        return empty_s;
+    }
+    if (start + n > slen) { n = slen - start; }
+    return string(data(s) +@ start, n);
+}
+
+export function repeat(const string s, size_t count) -> string {
+    size_t slen = len(s);
+    size_t total = slen * count;
+    string result;
+    memset(u8*(&result), 0, 16);
+    if (total == 0) {
+        result.info = STRING_IS_SSO;
+        return result;
+    }
+    if (total <= SSO_MAX) {
+        size_t i = 0;
+        while (i < count) {
+            memcpy(u8*(&result.data) +@ (i * slen), u8*(data(s)), slen);
+            ++i;
+        }
+        result.info = u8(total) | STRING_IS_SSO;
+    } else {
+        reserve(result.data.heap, total + 1);
+        size_t i = 0;
+        while (i < count) {
+            memcpy(u8*(result.data.heap.ptr +@ (i * slen)), u8*(data(s)), slen);
+            ++i;
+        }
+        *(result.data.heap.ptr +@ total) = 0;
+        _set_size(result.data.heap, total);
+    }
+    return result;
+}
+
+export function to_lower(const string s) -> string {
+    size_t n = len(s);
+    string result = s;
+    char* p = data(result);
+    size_t i = 0;
+    while (i < n) {
+        char c = *(p +@ i);
+        if (is_upper(c)) {
+            *(p +@ i) = char(int(c) + 32);
+        }
+        ++i;
+    }
+    return result;
+}
+
+export function to_upper(const string s) -> string {
+    size_t n = len(s);
+    string result = s;
+    char* p = data(result);
+    size_t i = 0;
+    while (i < n) {
+        char c = *(p +@ i);
+        if (is_lower(c)) {
+            *(p +@ i) = char(int(c) - 32);
+        }
+        ++i;
+    }
+    return result;
+}
+
+export function trim_left(const string s) -> string {
+    size_t n = len(s);
+    const char* p = data(s);
+    size_t start = 0;
+    while (start < n && is_space(*(p +@ start))) {
+        ++start;
+    }
+    return substr(s, start, n - start);
+}
+
+export function trim_right(const string s) -> string {
+    size_t n = len(s);
+    const char* p = data(s);
+    size_t end_ = n;
+    while (end_ > 0 && is_space(*(p +@ (end_ - 1)))) {
+        --end_;
+    }
+    return substr(s, 0, end_);
+}
+
+export function trim(const string s) -> string {
+    return trim_left(trim_right(s));
+}
+
+// The same text with terminal colour codes removed, for output captured from a program that
+// coloured because it believed it had a terminal.
+//
+// A CSI sequence is ESC '[' , parameter bytes, then one final byte in the range @-~.
+// Dropping through that final byte removes the whole sequence without needing to know
+// which code it was, so this handles colour, cursor moves and the rest alike. A lone ESC
+// not followed by '[' is left as data rather than guessed at.
+export function strip_ansi(const string s) -> string {
+    string out;
+    size_t n = len(s);
+    size_t i = 0;
+    while (i < n) {
+        char c = charAt(s, i);
+        if (c == char(27) && i + size_t(1) < n && charAt(s, i + size_t(1)) == '[') {
+            i += size_t(2);
+            while (i < n) {
+                char t = charAt(s, i);
+                ++i;
+                if (t >= '@' && t <= '~') { break; }
+            }
+        } else {
+            out += c;
+            ++i;
+        }
+    }
+    return out;
+}
+
+export function reverse(const string s) -> string {
+    size_t n = len(s);
+    string result = s;
+    char* p = data(result);
+    size_t i = 0;
+    size_t j = n - 1;
+    while (i < j) {
+        char tmp = *(p +@ i);
+        *(p +@ i) = *(p +@ j);
+        *(p +@ j) = tmp;
+        ++i;
+        --j;
+    }
+    return result;
+}
+
+// _hash_bytes -- length-aware wyhash-style mix, ported from ISymbol.cpp's
+// fast_hash32 (the compiler's own interner hash).
+//
+// A byte-at-a-time hash costs N strictly serial multiplies for an N-byte key; this one
+// is length-branched so no key pays for machinery it does not need. Up to 16 bytes it
+// is TWO loads and one mix64, with the second load tail-aligned so the two overlap
+// rather than needing a partial-word path: every byte contributes, and there is no
+// loop at all. Beyond 16 it mixes the leading 16, then whole middle blocks, then a
+// tail-aligned final 16.
+//
+// Length is folded in for short keys so "abc" and "abc\0" cannot collide.
+//
+// mix64 already avalanches (it folds a 128-bit product to lo ^ hi), so no separate
+// finalizer is needed before umap masks the low bits.
+export function _hash_bytes(const char* p, size_t n) -> size_t {
+    if (n == 0) { return 0; }
+
+    u64 a;
+    u64 b;
+    if (n <= 3) {
+        // 1-3 bytes: first, middle and last, so every byte contributes without
+        // a load that could run past the end. Read as u8 -- a signed char
+        // sign-extends, and a byte over 0x7F would corrupt the mix.
+        u64 b0 = u8(*(p +@ 0));
+        u64 b1 = u8(*(p +@ (n >> 1)));
+        u64 b2 = u8(*(p +@ (n - 1)));
+        a = (b0 << 16) | (b1 << 8) | b2;
+        b = n;
+    } else if (n <= 8) {
+        // 4-8: two 4-byte loads, the second tail-aligned. They overlap for
+        // 4-7 and are disjoint at 8.
+        a = *u32*(p);
+        u64 tail = *u32*(p +@ (n - 4));
+        b = tail ^ (n << 32);
+    } else if (n <= 16) {
+        // 9-16: two 8-byte loads, the second tail-aligned.
+        a = *u64*(p);
+        b = *u64*(p +@ (n - 8));
+    } else {
+        u64 h = _HASH_SEED ^ n;
+        h = mix64(h ^ *u64*(p), _HASH_P1 ^ *u64*(p +@ 8));
+        // Middle blocks, then a tail-aligned final 16 that may OVERLAP the last
+        // full block. The overlap is what makes coverage complete.
+        //
+        // The condition is `i + 16 <= n`, not `i + 32 <= n` (ISymbol.cpp's
+        // fast_hash32 uses the latter). Blocks advance by 16, so with
+        // `i + 32 <= n` the loop stops one block early and bytes [16, n-16)
+        // go unread whenever 33 <= n <= 47: two 36-byte strings differing
+        // only at byte 17 would hash identically. hash_selftest's "long keys
+        // differ in the middle block" checks it.
+        size_t i = 16;
+        while (i + 16 <= n) {
+            h = mix64(h ^ *u64*(p +@ i), _HASH_P1 ^ *u64*(p +@ (i + 8)));
+            i += 16;
+        }
+        h = mix64(h ^ *u64*(p +@ (n - 16)), _HASH_P1 ^ *u64*(p +@ (n - 8)));
+        return h;
+    }
+
+    return mix64(a ^ _HASH_SEED, b ^ _HASH_P1);
+}
+
+export function hash(const string s) -> size_t {
+    return _hash_bytes(data(&s), len(s));
+}
+
+export function replace_all(const string s, const string old, const string rep) -> string {
+    size_t olen = len(old);
+    if (olen == 0) { return s; }
+    size_t slen = len(s);
+    string result;
+    memset(u8*(&result), 0, 16);
+    result.info = STRING_IS_SSO;
+    size_t pos = 0;
+    size_t found = find(s, old, pos);
+    while (found != NPOS) {
+        if (found > pos) {
+            string chunk = substr(s, pos, found - pos);
+            append(&result, chunk);
+        }
+        append(&result, rep);
+        pos = found + olen;
+        found = find(s, old, pos);
+    }
+    if (pos < slen) {
+        string rem = substr(s, pos, slen - pos);
+        append(&result, rem);
+    }
+    return result;
+}
+
+// --- Operators ---
+
+export operator + (const string a, const string b) -> string {
+    return concat(a, b);
+}
+
+// THIS OVERLOAD IS LOAD-BEARING, NOT SYMMETRY: **`char*` implicitly converts to `char`**
+// in Phorm, the pointer decaying to its pointee. Without an exact `char*` match here,
+// `s + "literal"` resolves to the `char` overload below -- a builtin conversion beats the
+// converting constructor to `string` -- and every literal collapses to its first
+// character, `ca + ""` appending the NUL terminator.
+//
+// The same applies to any overload set that gains a `char` arm: give it a `char*` arm in
+// the same edit. `+=` is safe because `operator += (string*, char*)` sits beside it.
+export operator + (const string a, const char* b) -> string {
+    return concat(a, string(b));
+}
+
+// The non-mutating half of the char case below. Shipping `+=` for a char without this
+// would trade one sharp edge for a subtler one: `s += c` compiling while `s = s + c`
+// does not is harder to explain than either rule on its own.
+export operator + (const string a, char b) -> string {
+    string result = a;
+    push_back(&result, b);
+    return result;
+}
+
+export operator += (string* a, const string b) -> string* {
+    return append(a, b);
+}
+
+export operator += (string* a, const char* b) -> string* {
+    return append_cstr(a, b);
+}
+
+// A CHAR APPENDS AS A CHARACTER, and it is unambiguous here in a way it would not be in
+// a language where `string + <number>` renders the number: there is no such overload, so
+// `s += c` has exactly one possible meaning. `operator <<` takes a `char` the same way;
+// this only spells it the way people reach for.
+export operator += (string* a, char b) -> string* {
+    push_back(a, b);
+    return a;
+}
+
+export operator == (const string a, const string b) -> bool {
+    return compare(a, b) == 0;
+}
+
+export operator != (const string a, const string b) -> bool {
+    return compare(a, b) != 0;
+}
+
+export operator < (const string a, const string b) -> bool {
+    return compare(a, b) < 0;
+}
+
+export operator <= (const string a, const string b) -> bool {
+    return compare(a, b) <= 0;
+}
+
+export operator > (const string a, const string b) -> bool {
+    return compare(a, b) > 0;
+}
+
+export operator >= (const string a, const string b) -> bool {
+    return compare(a, b) >= 0;
+}
+
+export operator == (const string a, const char* b) -> bool {
+    return compare(a, b) == 0;
+}
+
+export operator != (const string a, const char* b) -> bool {
+    return compare(a, b) != 0;
+}
+
+export operator [] (string s, size_t i) -> char* {
+    return data(s) +@ i;
+}
+// The const reader of the pair: a const receiver yields a const pointer. Without it
+// `msg[i]` of a `const string` found no `[]` at all.
+export operator [] (const string s, size_t i) -> const char* {
+    return data(s) +@ i;
+}
+
+// --- Output ---
+
+export function print(const string s) -> void {
+    print(data(&s));
+}
+
+// Same shape as print, but writes to stderr — keep this overload
+// alongside print so callers can `eprint(`my interpolated {x}`)`
+// without going through `data(&s)` themselves.
+export function eprint(const string s) -> void {
+    eprint(data(&s));
+}
+
+// Same shape again for panic, and for the same reason: the message is almost
+// always interpolated (`panic(`bad index {i} for len {n}`)`), and a panic that
+// forced `data(&s)` at the call site would be at its most awkward exactly where
+// it is most needed -- in the middle of a broken invariant.
+export function panic(const string s) -> void {
+    panic(data(&s));
+}
+
+// =============================================================================
+// string_view — non-owning view into string data (char* + length)
+// Memory layout:
+//   [0]: pointer to first character of the string
+//   [8]: string length
+// =============================================================================
+
+export struct string_view {
+    const char* ptr;
+    size_t length;
+};
+
+// --- string_view Constructors ---
+
+export function string_view() -> string_view {
+    string_view result;
+    result.ptr =@ null;
+    return result;
+}
+
+export function string_view(const string_view* src) -> string_view {
+    string_view result;
+    result.ptr =@ src.ptr;
+    result.length = src.length;
+    return result;
+}
+
+export function string_view(const char* s) -> string_view {
+    string_view result;
+    result.ptr =@ s;
+    result.length = _c_strlen(s);
+    return result;
+}
+
+export function string_view(const char* s, size_t n) -> string_view {
+    string_view result;
+    result.ptr =@ s;
+    result.length = n;
+    return result;
+}
+
+export function string_view(const string s) -> string_view {
+    string_view result;
+    result.ptr =@ data(s);
+    result.length = len(s);
+    return result;
+}
+
+// `string` constructor from a string_view — owning copy of the viewed
+// bytes. Same SSO/heap split as the `(char*, size_t)` ctor; uses the
+// view's ptr+length pair directly. Placed here (rather than alongside
+// the other `string(...)` ctors near the top) because it depends on
+// `struct string_view` being declared above.
+export function string(string_view sv) -> string {
+    string result;
+    size_t n = sv.length;
+    if (n <= SSO_MAX) {
+        if (n > 0) { memcpy(&result.data, sv.ptr, n); }
+        result.info = u8(n) | STRING_IS_SSO;
+    } else {
+        reserve(result.data.heap, n + 1);
+        memcpy(result.data.heap.ptr, sv.ptr, n);
+        *(result.data.heap.ptr +@ n) = 0;
+        _set_size(result.data.heap, n);
+    }
+    return result;
+}
+
+// --- string_view Core Accessors ---
+//
+// POINTER RECEIVERS on everything that only READS. A `string_view` is a pointer
+// plus a length, so 16 bytes and cleanup-free: the one shape `passByPointer` hands
+// over through a PRIVATE STACK SLOT with a memcpy at every call, and inlining does
+// not remove it. `span<T>` is the identical shape (1.66x on its traverse row). A
+// cleanup type (`string` itself) is already borrowed and gains nothing; a type of
+// 8 bytes or less would be made WORSE, since a pointer would cost it a register.
+//
+// `const`, so a temporary still binds: an rvalue of the SAME type is materialised
+// into a slot, and an argument of a CONVERTIBLE type is constructed through its
+// ctor first -- `charAt("ABCDE", i)` passes a `char*`, which is a POINTER and must
+// not reach the callee as the literal's address standing for the view.
+//
+// THE SLICERS BELOW STAY BY VALUE ON PURPOSE. They return a view, so they chain
+// (`trim(substr(sv, 1))`), and a non-const pointer receiver cannot bind the
+// temporary chaining produces. Same decision as `span`'s `subspan`.
+
+export function len(const string_view* sv) -> size_t {
+    return sv.length;
+}
+
+export function data(const string_view* sv) -> const char* {
+    return sv.ptr;
+}
+
+export function empty(const string_view* sv) -> bool {
+    return sv.length == 0;
+}
+
+export function charAt(const string_view* sv, size_t i) -> char {
+    return *(sv.ptr +@ i);
+}
+
+export function front(const string_view* sv) -> char {
+    return *sv.ptr;
+}
+
+export function back(const string_view* sv) -> char {
+    return *(sv.ptr +@ (sv.length - 1));
+}
+
+// --- string_view Slicing (zero-copy) ---
+
+// substr(sv, start) — non-owning view of the tail starting at `start`.
+// Returns an empty view if `start >= sv.length`. The result aliases the
+// same backing storage as `sv`; the caller must keep that storage alive
+// for the view's lifetime (same rules as any other string_view).
+export function substr(string_view sv, size_t start) -> string_view {
+    string_view out;
+    if (start >= sv.length) {
+        out.ptr =@ null;
+        out.length = 0;
+        return out;
+    }
+    out.ptr =@ sv.ptr +@ start;
+    out.length = sv.length - start;
+    return out;
+}
+
+// substr(sv, start, n) — non-owning view of `n` bytes starting at
+// `start`. Clamped to the view's length.
+export function substr(string_view sv, size_t start, size_t n) -> string_view {
+    string_view out;
+    if (start >= sv.length) {
+        out.ptr =@ null;
+        out.length = 0;
+        return out;
+    }
+    if (start + n > sv.length) { n = sv.length - start; }
+    out.ptr =@ sv.ptr +@ start;
+    out.length = n;
+    return out;
+}
+
+// --- string_view chopping (tsoding nob.h style: consume in place) ---
+
+// Chop the first `n` bytes off the FRONT of `*sv`: return them as a view and
+// advance `*sv` past them (n clamped to the view's length). The classic
+// tokenizing primitive -- `chop_left(&sv, k)` peels a fixed-width head, leaving
+// `sv` pointing at the remainder.
+export function chop_left(string_view* sv, size_t n) -> string_view {
+    if (n > sv.length) { n = sv.length; }
+    string_view head;
+    head.ptr =@ sv.ptr;
+    head.length = n;
+    sv.ptr =@ sv.ptr +@ n;
+    sv.length = sv.length - n;
+    return head;
+}
+
+// Chop the last `n` bytes off the END of `*sv`: return them as a view and shrink
+// `*sv` from the right (n clamped to the view's length). Symmetric to chop_left.
+export function chop_right(string_view* sv, size_t n) -> string_view {
+    if (n > sv.length) { n = sv.length; }
+    size_t keep = sv.length - n;
+    string_view tail;
+    tail.ptr =@ sv.ptr +@ keep;
+    tail.length = n;
+    sv.length = keep;
+    return tail;
+}
+
+// Delimiter overload: chop the head up to (not including) the FIRST `delim`,
+// advancing `*sv` PAST the delimiter. If `delim` is absent, return the whole view
+// and leave `*sv` empty. The classic tokenizer -- loop `chop_left(&sv, '/')` to
+// walk path segments. tsoding nob.h sv_chop_by_delim.
+export function chop_left(string_view* sv, char delim) -> string_view {
+    size_t i = 0;
+    while (i < sv.length && *char*(sv.ptr +@ i) != delim) { ++i; }
+    string_view head;
+    head.ptr =@ sv.ptr;
+    head.length = i;
+    if (i < sv.length) { i += 1; }              // skip the delimiter, if any
+    sv.ptr =@ sv.ptr +@ i;
+    sv.length = sv.length - i;
+    return head;
+}
+
+// Symmetric delimiter overload: chop the tail after the LAST `delim`, shrinking
+// `*sv` to before it. If `delim` is absent, return the whole view and leave `*sv`
+// empty.
+export function chop_right(string_view* sv, char delim) -> string_view {
+    size_t i = sv.length;
+    bool found = false;
+    while (i > size_t(0)) {
+        i -= 1;
+        if (*char*(sv.ptr +@ i) == delim) { found = true; break; }
+    }
+    string_view tail;
+    if (found) {
+        tail.ptr =@ sv.ptr +@ (i + 1);
+        tail.length = sv.length - (i + 1);
+        sv.length = i;                          // drop the delimiter and the tail
+    } else {
+        tail.ptr =@ sv.ptr;
+        tail.length = sv.length;
+        sv.length = 0;
+    }
+    return tail;
+}
+
+// --- string_view Comparison ---
+
+export function compare(string_view a, string_view b) -> int {
+    size_t alen = a.length;
+    size_t blen = b.length;
+    size_t minlen = alen;
+    if (blen < minlen) { minlen = blen; }
+    if (minlen > 0) {
+        int c = memcmp(u8*(a.ptr), u8*(b.ptr), minlen);
+        if (c != 0) { return c; }
+    }
+    if (alen < blen) { return -1; }
+    if (alen > blen) { return 1; }
+    return 0;
+}
+
+export function starts_with(string_view s, string_view prefix) -> bool {
+    if (prefix.length > s.length) { return false; }
+    if (prefix.length == 0) { return true; }
+    return memcmp(u8*(s.ptr), u8*(prefix.ptr), prefix.length) == 0;
+}
+
+export function ends_with(string_view s, string_view suffix) -> bool {
+    if (suffix.length > s.length) { return false; }
+    if (suffix.length == 0) { return true; }
+    return memcmp(u8*(s.ptr +@ (s.length - suffix.length)), u8*(suffix.ptr), suffix.length) == 0;
+}
+
+export operator == (string_view a, string_view b) -> bool {
+    return compare(a, b) == 0;
+}
+
+export operator != (string_view a, string_view b) -> bool {
+    return compare(a, b) != 0;
+}
+
+export operator == (string_view a, const char* b) -> bool {
+    return compare(a, b) == 0;
+}
+
+export operator != (string_view a, const char* b) -> bool {
+    return compare(a, b) != 0;
+}
+
+export operator < (string_view a, string_view b) -> bool {
+    return compare(a, b) < 0;
+}
+
+export operator <= (string_view a, string_view b) -> bool {
+    return compare(a, b) <= 0;
+}
+
+export operator > (string_view a, string_view b) -> bool {
+    return compare(a, b) > 0;
+}
+
+export operator >= (string_view a, string_view b) -> bool {
+    return compare(a, b) >= 0;
+}
+
+export operator [] (string_view sv, size_t i) -> const char* {
+    return sv.ptr +@ i;
+}
+
+// --- string_view Search ---
+
+export function find(string_view s, string_view needle, size_t start) -> size_t {
+    size_t nlen = needle.length;
+    if (nlen == 0) { return start; }
+    if (start + nlen > s.length) { return NPOS; }
+
+    // Short needles (≤4 bytes) — see the string overload above for the
+    // SIMD rationale ; identical pattern, same simd_memmem dispatch.
+    if (nlen <= 4) {
+        size_t avail = s.length - start;
+        size_t at = simd_memmem(s.ptr +@ start, avail, needle.ptr, nlen);
+        if (at == avail) { return NPOS; }
+        return start + at;
+    }
+
+    // Boyer-Moore-Horspool. `noinit`: every entry is written below before any read.
+    int<256> skip = noinit;
+    int inlen = int(nlen);
+    int j = 0;
+    while (j < 256) {
+        skip[j] = inlen;
+        ++j;
+    }
+    j = 0;
+    while (j < inlen - 1) {
+        skip[int(u8(*(needle.ptr +@ j)))] = inlen - 1 - j;
+        ++j;
+    }
+
+    size_t i = start;
+    size_t last = nlen - 1;
+    size_t limit = s.length - nlen;
+    while (i <= limit) {
+        if (memcmp(u8*(s.ptr +@ i), u8*(needle.ptr), nlen) == 0) {
+            return i;
+        }
+        i += skip[int(u8(*(s.ptr +@ (i + last))))];
+    }
+    return NPOS;
+}
+
+export function find(string_view s, string_view needle) -> size_t {
+    return find(s, needle, 0);
+}
+
+export function find(string_view s, char c, size_t start) -> size_t {
+    size_t i = start;
+    while (i < s.length) {
+        if (*(s.ptr +@ i) == c) { return i; }
+        ++i;
+    }
+    return NPOS;
+}
+
+export function find(string_view s, char c) -> size_t {
+    return find(s, c, 0);
+}
+
+// char* needle overloads, matching the ones `string` already has.
+//
+// WITHOUT these, `find(view, "literal")` would not fail -- it would silently resolve
+// to find(string_view, char) and search for the needle's FIRST BYTE ONLY,
+// because a char* argument reaches a char parameter by the pointer auto-deref
+// rule at cost 2, which beats the converting-ctor lift to string_view at cost
+// 5 (type_registry.cpp compatibilityBase). So find(sv, "\r\n\r\n") returned the
+// offset of the first '\r'. Same shape for the rest of the family below.
+export function find(string_view s, const char* needle) -> size_t {
+    return find(s, string_view(needle), 0);
+}
+
+export function find(string_view s, const char* needle, size_t start) -> size_t {
+    return find(s, string_view(needle), start);
+}
+
+export function rfind(string_view s, string_view needle) -> size_t {
+    if (needle.length == 0) { return s.length; }
+    if (needle.length > s.length) { return NPOS; }
+    size_t i = s.length - needle.length;
+    while (true) {
+        if (memcmp(u8*(s.ptr +@ i), u8*(needle.ptr), needle.length) == 0) {
+            return i;
+        }
+        if (i == 0) { break; }
+        --i;
+    }
+    return NPOS;
+}
+
+export function rfind(string_view s, char c) -> size_t {
+    if (s.length == 0) { return NPOS; }
+    size_t i = s.length - 1;
+    while (true) {
+        if (*(s.ptr +@ i) == c) { return i; }
+        if (i == 0) { break; }
+        --i;
+    }
+    return NPOS;
+}
+
+export function find_first_of(string_view s, string_view chars) -> size_t {
+    size_t i = 0;
+    while (i < s.length) {
+        size_t j = 0;
+        while (j < chars.length) {
+            if (*(s.ptr +@ i) == *(chars.ptr +@ j)) { return i; }
+            ++j;
+        }
+        ++i;
+    }
+    return NPOS;
+}
+
+export function find_last_of(string_view s, string_view chars) -> size_t {
+    if (s.length == 0) { return NPOS; }
+    size_t i = s.length - 1;
+    while (true) {
+        size_t j = 0;
+        while (j < chars.length) {
+            if (*(s.ptr +@ i) == *(chars.ptr +@ j)) { return i; }
+            ++j;
+        }
+        if (i == 0) { break; }
+        --i;
+    }
+    return NPOS;
+}
+
+export function contains(string_view s, string_view sub) -> bool {
+    return find(s, sub) != NPOS;
+}
+
+export function contains(string_view s, const char* sub) -> bool {
+    return find(s, string_view(sub), 0) != NPOS;
+}
+
+export function starts_with(string_view s, const char* prefix) -> bool {
+    return starts_with(s, string_view(prefix));
+}
+
+export function ends_with(string_view s, const char* suffix) -> bool {
+    return ends_with(s, string_view(suffix));
+}
+
+export function rfind(string_view s, const char* needle) -> size_t {
+    return rfind(s, string_view(needle));
+}
+
+// --- string_view Zero-Copy Transforms ---
+
+export function subview(string_view sv, size_t start, size_t n) -> string_view {
+    if (start >= sv.length) {
+        string_view empty_sv;
+        empty_sv.ptr =@ sv.ptr;
+        empty_sv.length = 0;
+        return empty_sv;
+    }
+    if (start + n > sv.length) { n = sv.length - start; }
+    string_view result;
+    result.ptr =@ sv.ptr +@ start;
+    result.length = n;
+    return result;
+}
+
+// 2-arg form: a view from `start` to the end (mirrors substr(string, start)).
+export function subview(string_view sv, size_t start) -> string_view {
+    if (start >= sv.length) {
+        string_view empty_sv;
+        empty_sv.ptr =@ sv.ptr;
+        empty_sv.length = 0;
+        return empty_sv;
+    }
+    return subview(sv, start, sv.length - start);
+}
+
+// Split `sv` on a single delimiter byte into fields. Each field is a zero-copy
+// subview into `sv` (the delimiter is not included). Adjacent delimiters yield
+// empty fields and a trailing delimiter yields a trailing empty field, so the
+// field count is always (delimiter count) + 1 and `join(split(s,d), d) == s`.
+// `split("", d)` is a single empty field. Same single-char semantics as
+// Python/Go's str.Split.
+export function split(string_view sv, char delim) -> string_view[] {
+    string_view[] out;
+    size_t start = 0;
+    while (true) {
+        size_t idx = find(sv, delim, start);
+        if (idx == NPOS) {
+            push(&out, subview(sv, start));
+            break;
+        }
+        push(&out, subview(sv, start, idx - start));
+        start = idx + 1;
+    }
+    return out;
+}
+
+// Convenience overload for `string` (forwards to the string_view core).
+export function split(const string s, char delim) -> string_view[] {
+    return split(string_view(s), delim);
+}
+
+// `parts` in order with `sep` between each two: `join(["a", "b"], ", ")` is "a, b", no parts is "",
+// and `join(split(s, d), d) == s`. The inverse of split.
+export function join(const string_view[] parts, string_view sep) -> string {
+    string out;
+    for parts : p, i {
+        if (i > 0) { append(&out, sep); }
+        append(&out, *p);
+    }
+    return out;
+}
+
+export function join(const string[] parts, string_view sep) -> string {
+    string out;
+    for parts : p, i {
+        if (i > 0) { append(&out, sep); }
+        out << *p;
+    }
+    return out;
+}
+
+// A one-character separator, as split takes.
+export function join(const string_view[] parts, char sep) -> string { return join(parts, string_view(&sep, 1)); }
+
+export function join(const string[] parts, char sep) -> string { return join(parts, string_view(&sep, 1)); }
+
+export function trim_left(string_view sv) -> string_view {
+    size_t start = 0;
+    while (start < sv.length && is_space(*(sv.ptr +@ start))) {
+        ++start;
+    }
+    string_view result;
+    result.ptr =@ sv.ptr +@ start;
+    result.length = sv.length - start;
+    return result;
+}
+
+export function trim_right(string_view sv) -> string_view {
+    size_t end_ = sv.length;
+    while (end_ > 0 && is_space(*(sv.ptr +@ (end_ - 1)))) {
+        --end_;
+    }
+    string_view result;
+    result.ptr =@ sv.ptr;
+    result.length = end_;
+    return result;
+}
+
+export function trim(string_view sv) -> string_view {
+    return trim_left(trim_right(sv));
+}
+
+// --- string_view Interop ---
+
+export function to_string(string_view sv) -> string {
+    return string(sv.ptr, sv.length);
+}
+
+export function append(string* s, string_view sv) -> string* {
+    size_t slen = len(*s);
+    if (sv.length == 0) { return s; }
+    ensure_capacity(s, slen + sv.length);
+    memcpy(u8*(data(*s) +@ slen), u8*(sv.ptr), sv.length);
+    set_len(s, slen + sv.length);
+    return s;
+}
+
+export function view(const string s) -> string_view {
+    string_view sv;
+    sv.ptr =@ data(s);
+    sv.length = len(s);
+    return sv;
+}
+
+// _hash_bytes over the viewed bytes -- as hash(string), so a
+// string_view and the string it views hash identically. Makes string_view
+// usable as a umap/uset key (it already defines == / <).
+export function hash(string_view sv) -> size_t {
+    return _hash_bytes(sv.ptr, sv.length);
+}
+
+// =============================================================================
+// to_string — Convert primitive types to string
+// Uses snprintf via FFI for formatting
+// =============================================================================
+
+export function to_string(int val) -> string {
+    char<32> buf;
+    int n = _snprintf_int(begin(buf), 32, "%d", val);
+    return string(begin(buf), n);
+}
+
+// Every unsigned width prints through here. Each needs its own overload: without one, u64
+// would bind the SIGNED i64 overload below and u32 the int one, so both would print negative
+// at their top bit (`u64 x = u64(0) - u64(1)` gives -1).
+function _to_string_unsigned(size_t val) -> string {
+    char<32> buf;
+    int n = _snprintf_uint(begin(buf), 32, "%llu", val);
+    return string(begin(buf), n);
+}
+
+export function to_string(size_t val) -> string { return _to_string_unsigned(val); }
+export function to_string(u64 val) -> string { return _to_string_unsigned(val); }
+export function to_string(u32 val) -> string { return _to_string_unsigned(val); }
+
+// Signed 64-bit. Without this overload `i64` would bind the UNSIGNED size_t one
+// above, so every negative i64 would print as its two's-complement bit pattern:
+// `i64 y = i64(-5); print(`{y}`)` gives 18446744073709551611. Narrower signed
+// types widen to `int` and take the %d overload.
+export function to_string(i64 val) -> string {
+    char<32> buf;
+    int n = _snprintf_i64(begin(buf), 32, "%lld", val);
+    return string(begin(buf), n);
+}
+
+// `%g`-family formatting, the same on every platform. msvcrt prints a three-digit exponent
+// (`1e-007`) where C99 and glibc print at least two (`1e-07`), so the leading zero is dropped.
+// UCRT prints two as well, but exports no snprintf to bind: it is an inline in the headers.
+function _format_g(char* fmt, double v) -> string {
+    char<64> buf;
+    int n = _snprintf_double(begin(buf), 64, fmt, v);
+    for 0..n : i {
+        if (buf[i] == 'e') {
+            size_t d = i + 2;   // past the exponent's sign
+            if (n - d == 3 && buf[d] == '0') {
+                buf[d] = buf[d + 1];
+                buf[d + 1] = buf[d + 2];
+                n -= 1;
+            }
+            break;
+        }
+    }
+    return string(begin(buf), n);
+}
+
+export function to_string(float val) -> string {
+    return _format_g("%g", val);
+}
+
+export function to_string(double val) -> string {
+    return _format_g("%g", val);
+}
+
+// Enough digits to read back as the same double: 17 significant (`%.17g`). For an answer
+// compared with another program's, where to_string's six digits would hide the difference.
+export function to_string_exact(double val) -> string {
+    return _format_g("%.17g", val);
+}
+
+// Parse a double from a string, correctly rounded (C's strtod). Returns true on success,
+// writes the result to *out; rejects an empty string, no number, and trailing
+// non-whitespace.
+export function parse_double(const string s, double* out) -> bool {
+    const char* p = data(&s);
+    if (p ==@ null || *p == char(0)) { return false; }
+    const char* end = null;
+    *out = _c_strtod(p, &end);
+    if (end ==@ p) { return false; }
+    while (*end == char(32) || *end == char(9)) { ++@end; }
+    return *end == char(0);
+}
+
+// The fewest significant digits, of 15, 16 and 17, that read back as the same double: for
+// a value written to be read again, where to_string's six lose digits and to_string_exact's
+// seventeen write 0.1 as 0.10000000000000001. A double of at most 15 digits keeps them.
+// The shortest of %.15g, %.16g and %.17g that reads back to `val`, correctly rounded (float_decimal,
+// on every platform: msvcrt's printf is not correctly rounded, so on Windows this differs from
+// to_string_shortest_printf for about 0.8% of doubles, a digit lower or one fewer, and reads back
+// as exactly). A NaN or an infinity is written as the C runtime writes it.
+export function to_string_shortest(double val) -> string {
+    if (val - val != 0.0) { return to_string_shortest_printf(val); }
+    char<32> buf;
+    return string(&buf[0], f64_shortest_text(val, &buf[0]));
+}
+
+// printf's %.15g, %.16g or %.17g, the first strtod reads back to `val`, as the C runtime rounds
+// them: how a NaN or an infinity is written, and float_decimal_selftest's comparison.
+export function to_string_shortest_printf(double val) -> string {
+    for ["%.15g", "%.16g"] : fmt {
+        string s = _format_g(*fmt, val);
+        double back = 0.0;
+        if (parse_double(s, &back) && back == val) { return s; }
+    }
+    return _format_g("%.17g", val);
+}
+
+export function to_string(bool val) -> string {
+    if (val) { return "true"; }
+    return "false";
+}
+
+// `s` right-aligned in a field of `width`: spaces before it, nothing cut when it is already
+// wider. Interpolation has no width spec (`{x:>8}` does not parse), so a column is written
+// `{pad_left(to_string(n), 8)}`. Counts BYTES, which is a column for ASCII; text that is not
+// wants unicode's display_width.
+export function pad_left(string_view s, size_t width) -> string {
+    size_t n = len(s);
+    string out;
+    if (n < width) { out = repeat(" ", width - n); }
+    append(&out, s);
+    return out;
+}
+
+// `s` left-aligned in a field of `width`: spaces after it. See pad_left.
+export function pad_right(string_view s, size_t width) -> string {
+    string out = s;
+    size_t n = len(s);
+    if (n < width) { append(&out, repeat(" ", width - n)); }
+    return out;
+}
+
+// `v` with exactly `decimals` digits after the point, ROUNDED, never in scientific notation
+// (to_string(double) is `%g`, which switches past 1e6). `decimals` is held to at most 30.
+export function to_fixed(double v, size_t decimals) -> string {
+    size_t d = decimals;
+    if (d > 30) { d = 30; }
+    string fmt = string("%.") + to_string(d) + string("f");
+    // The widest %f of a double: 309 integer digits, a sign, the point and 30 decimals.
+    char<400> buf;
+    int n = _snprintf_double(begin(buf), 400, data(fmt), v);
+    return string(begin(buf), size_t(n));
+}
+
+// `v` to `digits` SIGNIFICANT digits, rounded (`%.Ng`): scientific past the range `%g` keeps
+// fixed, trailing zeros dropped. 17 digits round-trip any double. `digits` is held to 1..30.
+export function to_precision(double v, size_t digits) -> string {
+    size_t d = digits;
+    if (d < 1) { d = 1; }
+    if (d > 30) { d = 30; }
+    string fmt = string("%.") + to_string(d) + string("g");
+    return _format_g(data(fmt), v);
+}
+
+// Bit-reinterpret helpers used by the to_hex(float) / to_hex(double)
+// overloads below. Declared at module scope because Phorm doesn't allow
+// union definitions inside a function body. Not re-exported --
+// callers should use to_hex() and get a hex string back.
+union _StringFB { f(float),  b(u32) };
+union _StringDB { d(double), b(u64) };
+
+// to_hex — lowercase, zero-padded, fixed-width hex without "0x" prefix.
+// Width matches the natural byte size of the input type (8 chars for
+// u32/int, 16 for u64/size_t, 2 for u8, 4 for u16). Useful in
+// interpolated debug strings, e.g. `h={to_hex(h)}`. Handy enough that
+// we don't need a printf-style format spec on the interpolation site —
+// the type-specific overload picks the width for you.
+export function to_hex(int val) -> string {
+    char<16> buf;
+    int n = _snprintf_int(begin(buf), 16, "%08x", val);
+    return string(begin(buf), n);
+}
+
+export function to_hex(size_t val) -> string {
+    char<24> buf;
+    int n = _snprintf_uint(begin(buf), 24, "%016llx", val);
+    return string(begin(buf), n);
+}
+
+// u8 / u16 / u32 / u64 don't have their own snprintf bindings; widen
+// to int / size_t at the call site (the printf "%x" treats its int
+// arg as unsigned and prints the low 32 bits, which is what callers
+// of to_hex(u32) actually want).
+export function to_hex(u8 val)  -> string {
+    char<8> buf;
+    int n = _snprintf_int(begin(buf), 8, "%02X", val);
+    return string(begin(buf), n);
+}
+
+export function to_hex(u16 val) -> string {
+    char<8> buf;
+    int n = _snprintf_int(begin(buf), 8, "%04X", val);
+    return string(begin(buf), n);
+}
+
+export function to_hex(u32 val) -> string {
+    char<16> buf;
+    int n = _snprintf_int(begin(buf), 16, "%08X", int(val));
+    return string(begin(buf), n);
+}
+
+export function to_hex(u64 val) -> string {
+    char<24> buf;
+    int n = _snprintf_uint(begin(buf), 24, "%016llX", val);
+    return string(begin(buf), n);
+}
+
+// to_hex(float / double) : the IEEE-754 bit pattern as fixed-width hex.
+// Motivation : `to_string(float)` uses `%g` (6 sig digits) which loses
+// ~2-3 bits of precision on round-trip through .phorm text form ;
+// callers that need round-trip fidelity (code generators emitting float
+// constants, checksum diagnostics, byte-level cross-tool comparisons)
+// want the bit-exact representation. Unions declared at module scope
+// (they can't be defined inside a function body).
+export function to_hex(float val) -> string {
+    _StringFB u = noinit;   // skip universal-init memset ; we're about to fill .f
+    u.f = val;
+    return to_hex(u.b);
+}
+
+export function to_hex(double val) -> string {
+    _StringDB u = noinit;
+    u.d = val;
+    return to_hex(u.b);
+}
+
+export function to_string(char val) -> string {
+    char<2> buf;
+    buf[0] = val;
+    return string(begin(buf), 1);
+}
+
+export function to_string(const char* s) -> string {
+    return s;
+}
+
+export function to_string(u8* ptr) -> string {
+    char<32> buf;
+    int n = _snprintf_uint(begin(buf), 32, "0x%llX", ptr);
+    return string(begin(buf), n);
+}
+
+export function to_string(const string s) -> string {
+    return s;
+}
+
+// =============================================================================
+// String-builder surface: append-any-type + the `<<` streaming operator.
+//
+// The macro-free alternative to backtick f-strings for hot compile paths.
+// `` `read {path}: {err}` `` runs a #literal MACRO at compile time (the comptime
+// interpreter, one expansion at a time on the serial FE thread -- the dominant
+// FE compile cost in interpolation-heavy modules). The `<<` form is plain
+// operator calls, so it costs nothing at compile time, and it appends into ONE
+// growing buffer (like the backtick desugar's `__fs += ...`) instead of a
+// `+`-chain's intermediate temporaries. `<<` is LEFT-associative, so
+// `s << a << b << c` == `((s << a) << b) << c` -- the correct builder order.
+// (`+=` is right-associative and so cannot chain in one expression; use it
+// per-statement or use `<<`.)
+//
+//   string s;
+//   s << "read " << path << ": " << err;   // any to_string-able type
+//   return s;
+// =============================================================================
+
+// Specific fast paths -- a direct byte copy, no to_string temporary:
+export function append(string* s, const char* src) -> string* { return append_cstr(s, src); }
+export function append(string* s, char x)    -> string* { push_back(s, x); return s; }
+
+// Generic append: ANY to_string-able T -- built-in numerics/bool AND user types
+// that define a `to_string(T)` overload. The specific `append(string*, string)`
+// / `append_cstr` / the two fast paths above win for those exact types (a
+// non-generic exact match beats this template); everything else routes through
+// to_string here.
+export function<T> append(string* s, T x) -> string* { return append(s, to_string(x)); }
+
+// `<<` streaming operator -- the chainable builder surface over `append`.
+// String/char*/char have specific overloads (skip the to_string temporary); the
+// generic covers every other to_string-able type.
+export operator << (string* s, const string x) -> string* { return append(s, x); }
+export operator << (string* s, const char* x)  -> string* { return append_cstr(s, x); }
+export operator << (string* s, char x)   -> string* { push_back(s, x); return s; }
+export operator<T> << (string* s, T x)   -> string* { return append(s, x); }
+
+// Escape an arbitrary byte sequence so it can be safely embedded between
+// the double-quotes of a Phorm `"..."` string literal in emitted source.
+// Used by `#literal` handlers (and any other comptime code that builds
+// source strings) to neutralize backslashes, embedded quotes, newlines,
+// and control characters in the body bytes they were given:
+//
+//   #literal re // (string pattern, string flags) -> string {
+//       return `regex_compile("{escape_cstr(pattern)}", "{flags}")`;
+//   }
+//
+// Escapes:
+//   \\ \" \n \r \t \0    — single-letter forms for the common cases
+//   \xNN                 — for any other byte < 0x20 or == 0x7f
+//   everything else       — passed through verbatim (UTF-8 stays UTF-8)
+export function escape_cstr(const string s) -> string {
+    string out;
+    reserve(out, len(s) + 16);
+    int n = int(len(s));
+    for 0..n : i {
+        char c = charAt(s, i);
+        if (c == '\\')      { append(out, "\\\\"); }
+        else if (c == '"')  { append(out, "\\\""); }
+        else if (c == '\n') { append(out, "\\n"); }
+        else if (c == '\r') { append(out, "\\r"); }
+        else if (c == '\t') { append(out, "\\t"); }
+        else if (c == char(0)) { append(out, "\\0"); }
+        else if (u8(c) < u8(0x20) || u8(c) == u8(0x7f)) {
+            append(out, "\\x");
+            append(out, to_hex(c));
+        }
+        else {
+            push_back(out, c);
+        }
+    }
+    return out;
+}
+
+// The byte a backslash escape stands for, from a table of (letter, byte) pairs: false when
+// `letter` is not one of its escapes. A decoder's escapes are its table, as json's and the
+// backtick handler's are.
+export function escape_byte(const char* pairs, size_t n, char letter, char* out) -> bool {
+    for (size_t k = 0; k + 1 < n; k += 2) {
+        if (pairs[k] == letter) {
+            out = pairs[k + 1];
+            return true;
+        }
+    }
+    return false;
+}
+
+// =============================================================================
+// `...` interpolated strings via the #literal sigil
+//
+// Backtick interpolation lives entirely in the `string` module on the
+// #literal mechanism: the compiler has no hardcoded backtick path; it is a
+// library-defined macro handler. Registered here (not a separate module) so
+// the no-prefix `` ` `` sigil is bootstrapped before any std module that
+// interpolates. string.phorm and everything compiled at-or-before it
+// (memory, array) use no real backtick interpolation, and this handler's
+// call graph (escape_cstr/escape_byte/to_string/charAt/push_back/reserve/len,
+// all above) is backtick-free, so comptime-evaluating it never recurses.
+//
+// The handler is the bare `` ` `` no-prefix sigil: the lexer scans the
+// raw body between backticks and routes it here, and this handler emits
+// the desugaring as source:
+//
+//   `Hello {name}! {1 + 2}`
+//     -> { string __fs = ""; __fs += "Hello "; __fs += to_string(name);
+//          __fs += "! "; __fs += to_string(1 + 2); __fs }
+//
+// Hygiene: each expansion is its own `{ ... }` block with a block-local
+// `__fs`, so nested interpolations shadow correctly without a counter.
+//
+// GATED ON `NO_STRING_INTERP`, exactly as pair's `{}` map-literal sigil is gated on
+// `NO_MAP_LITERAL`: the default is the expected behaviour (backticks work), and a build that
+// wants to EXCLUDE the sigil says so explicitly. The name says INTERP and not LITERAL on
+// purpose -- a "string literal" is `"..."`, a compiler builtin that this does not touch; what
+// the gate removes is backtick INTERPOLATION.
+//
+// The handler is a COMPTIME MACRO, which C++ has no equivalent of, so excluding it keeps
+// `import string;` comparable with a C++ translation unit in `bench/cpp_std`'s compile-time
+// rows. The saving is modest: `import string;` at -O0 serial goes from 69.9 ms / 206 backend
+// jobs to 59.9 ms / 196 with the gate; the bulk of `string`'s cost is the string TYPE itself.
+//
+// `escape_cstr`, the one function in this call graph that is part of the public API, is
+// defined ABOVE the gate, so it survives.
+//
+// THE REGISTRATION LINE STAYS OUTSIDE THE GATE, so the handler is ALWAYS registered and the
+// gate removes only its BODY plus the three helpers below -- which is where the compile cost
+// is anyway. A program that defines NO_STRING_INTERP and then writes a backtick gets the
+// handler's own compile_error, naming the define, which is a better diagnostic than the
+// generic "no handler registered" it would get with the registration gated out.
+#if (!#defined(NO_STRING_INTERP))
+
+// Cook the recognized backslash escapes in a TEXT run to byte values,
+// matching the bare-backtick lexer. The result is run through
+// escape_cstr for safe embedding in the emitted "..." literal; the
+// normal string lexer re-cooks it, so the round trip is exact.
+// Unrecognized escapes pass through verbatim.
+const char<14> _FSTR_ESCAPES = ['n', '\n', 't', '\t', 'r', '\r', '0', 0, '\\', '\\', '"', '"', '`', '`'];
+
+function _fstr_cook(const string raw) -> string {
+    string out;
+    size_t n = len(raw);
+    reserve(out, n);
+    size_t i = 0;
+    while (i < n) {
+        char c = charAt(raw, i);
+        char cooked;
+        if (c == '\\' && i + 1 < n &&
+            escape_byte(begin(_FSTR_ESCAPES), len(_FSTR_ESCAPES), charAt(raw, i + 1), &cooked)) {
+            push_back(out, cooked);
+            i += 2;
+            continue;
+        }
+        push_back(out, c);
+        ++i;
+    }
+    return out;
+}
+
+// Build `quote { __fs += <cooked_text>; }` for an accumulated TEXT run, one statement per
+// piece. A piece is lifted via `$p` into a STRING_LITERAL, a char*, which ends at a NUL, so a
+// cooked `\0` splits the run and is appended as a char between its pieces. __syn_str_lit
+// interns the bytes, so each `piece` can drop after its quote evaluates synchronously.
+// Returns Syntax[] (COMPTIME_ONLY) — the return type is what puts the body in a comptime
+// context (escape rule).
+function _fstr_emit_text(string text) -> Syntax[] {
+    string cooked = _fstr_cook(text);
+    Syntax[] out;
+    size_t n = len(cooked);
+    size_t start = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        if (i < n && charAt(cooked, i) != '\0') continue;
+        if (i > start) {
+            string piece = substr(cooked, start, i - start);
+            char* p = data(&piece);
+            push(out, quote { __fs += $p; });
+        }
+        if (i < n) push(out, quote { __fs += '\0'; });
+        start = i + 1;
+    }
+    return out;
+}
+
+// Build `quote { __fs += to_string(<expr>); }` for an interpolated
+// expression. The `#` sigil at expression position re-enters the
+// parser at apply time on the source bytes, lifting them into a
+// Syntax inside the substrate.
+function _fstr_emit_expr(string ex) -> Syntax {
+    // Borrow (`data`) not transfer (`release`): the # sigil's apply-
+    // time parse interns the bytes during its synchronous run; the
+    // local `ex` drops normally at scope-end.
+    char* ex_c = data(&ex);
+    return quote { __fs += to_string(#ex_c); };
+}
+
+// The #literal handler contract is `(char* body, char* suffix) ->
+// Syntax`. The compiler stays string-agnostic at the macro boundary
+// (`char*` is a builtin; no `string`-type dependency). On failure the
+// handler returns `compile_error("…")` which both reports a comptime
+// diagnostic and produces a sentinel Syntax the substrate recognizes.
+// This handler can't fail (a malformed body cooks into literal text) unless NO_STRING_INTERP
+// gated its body away, in which case failing IS the contract -- see the gate comment above for
+// why the registration itself cannot be gated.
+#endif   // !NO_STRING_INTERP  (helpers only; the registration below is unconditional)
+
+#literal `` lambda (char* body_c, char* suffix_c) -> Syntax {
+#if (#defined(NO_STRING_INTERP))
+    // The sigil is still REGISTERED -- it has to be, or its own delimiters would fail to lex in
+    // the skipped region -- but it expands to a diagnostic naming the define that disabled it,
+    // which is more useful than the generic "no handler registered". Everything expensive (the
+    // cook/emit helpers and this body's ~90 lines of comptime string building) is gone, which is
+    // the point: `import string;` then costs the compile axis only the string TYPE, not a
+    // comptime macro the C++ side of bench/cpp_std has no equivalent for.
+    return compile_error("backtick interpolation is disabled by NO_STRING_INTERP");
+#else
+    string body = body_c;
+    Syntax[] stmts;
+    string text = "";
+    size_t n = len(body);
+    size_t i = 0;
+
+    while (i < n) {
+        char c = charAt(body, i);
+
+        if (c == '{') {
+            // `{{` -> literal `{`
+            if (i + 1 < n && charAt(body, i + 1) == '{') {
+                push_back(text, '{');
+                i += 2;
+                continue;
+            }
+            // Flush accumulated text as a `__fs += "<cooked>";` stmt.
+            if (len(text) > 0) {
+                for _fstr_emit_text(text) : s { push(stmts, s); }
+                text = "";
+            }
+
+            // Balanced `{ ... }` expression; skip "..." so a `}` inside
+            // a string literal doesn't end the interpolation early.
+            ++i;  // consume `{`
+            string ex = "";
+            int depth = 1;
+            while (i < n && depth > 0) {
+                char ec = charAt(body, i);
+                if (ec == '{') {
+                    ++depth;
+                    push_back(ex, ec);
+                    ++i;
+                } else if (ec == '}') {
+                    --depth;
+                    if (depth > 0) push_back(ex, ec);
+                    ++i;
+                } else if (ec == '"') {
+                    push_back(ex, ec);
+                    ++i;
+                    while (i < n && charAt(body, i) != '"') {
+                        if (charAt(body, i) == '\\' && i + 1 < n) {
+                            push_back(ex, charAt(body, i));
+                            ++i;
+                            push_back(ex, charAt(body, i));
+                            ++i;
+                        } else {
+                            push_back(ex, charAt(body, i));
+                            ++i;
+                        }
+                    }
+                    if (i < n) { push_back(ex, '"'); ++i; }
+                } else {
+                    push_back(ex, ec);
+                    ++i;
+                }
+            }
+            push(stmts, _fstr_emit_expr(ex));
+            continue;
+        }
+
+        if (c == '}') {
+            // `}}` -> literal `}`; a lone `}` is also literal.
+            if (i + 1 < n && charAt(body, i + 1) == '}') {
+                push_back(text, '}');
+                i += 2;
+                continue;
+            }
+            push_back(text, '}');
+            ++i;
+            continue;
+        }
+
+        push_back(text, c);
+        ++i;
+    }
+
+    if (len(text) > 0) {
+        for _fstr_emit_text(text) : s { push(stmts, s); }
+    }
+
+    // Compose the final block-expr via $@ at
+    // statement-list position. `quote { … }` is itself the block-expr;
+    // inner `{ … }` would parse as a BLOCK (statement, no trailing-
+    // value support).
+    return quote { auto __fs = string(""); $@stmts; __fs };
+#endif   // NO_STRING_INTERP
+}
+
+

@@ -1,0 +1,412 @@
+// lu: ?getrf / ?getrs / ?gesv / ?laswp, and blas's ?trsm under them. A factorization is
+// checked by LAPACK's DGET01 ratio ||P A - L U||_1 / (n ||A||_1 eps),
+// a solve by DGET02's ||B - op(A) X||_1 / (||op(A)||_1 ||X||_1 n eps), both at most 30, LAPACK's
+// threshold; f64's pivots against plain partial-pivoting elimination in double. Shapes below and
+// past getrf's 64-column panel and trsm's 64-order split, both layouts, padded leading dimensions,
+// f64 and f32. A different leading dimension, or a workspace given rather than allocated,
+// gives the same bits. A singular A reports its first zero pivot and leaves B alone; laswp with
+// incx -1 undoes incx 1; argument positions.
+//
+// COMPILED ONLY: the references are plain loops over shapes up to 200 x 200 (the interpreter took
+// 47 s at -O0).
+// selftest-configs: jit-O0 jit-O2
+import std;
+import rng;
+import blas;
+import lu;
+import blas_testkit;   // RandMat, mat_ix, absd, position_of
+import testkit;
+
+const double RATIO_MAX = 30.0;   // LAPACK's test threshold
+
+function layout_name(Layout layout) -> string { return layout == Layout::RowMajor ? "row" : "col"; }
+function<T> prec_name(T z) -> string { return sizeof<T>() == 8 ? "f64" : "f32"; }
+
+// ||X||_1 of r x c X: its largest column sum of magnitudes.
+function<T> norm1(Layout layout, i64 r, i64 c, const T* x, i64 ld) -> double {
+    double best = 0.0;
+    for 0..c : j {
+        double s = 0.0;
+        for 0..r : i { s += absd(x[mat_ix(layout, ld, i, j)]); }
+        best = maxv(best, s);
+    }
+    return best;
+}
+
+// DGET01: the factors in f (L below the diagonal, unit; U on and above) against P A, the rows of
+// A (a0, its own ld) interchanged by ipiv in order.
+function<T> lu_ratio(Layout layout, i64 m, i64 n, const double* a0, i64 ld0, const T* f, i64 ldf, const i64* ipiv,
+                     double eps) -> double {
+    const i64 mn = minv(m, n);
+    double[] pa;
+    for 0..m * n : k { push(pa, 0.0); }
+    for 0..m : i { for 0..n : j { pa[i * n + j] = a0[mat_ix(layout, ld0, i, j)]; } }
+    for 0..mn : i {
+        const i64 p = ipiv[i];
+        if (p != i) {
+            for 0..n : j {
+                const double t = pa[i * n + j];
+                pa[i * n + j] = pa[p * n + j];
+                pa[p * n + j] = t;
+            }
+        }
+    }
+    double worst = 0.0;
+    for 0..n : j {
+        double col = 0.0;
+        for 0..m : i {
+            double s = 0.0;
+            const i64 top = minv(minv(i, j), mn - 1);
+            for 0..=top : k {
+                const double l = k == i ? 1.0 : f[mat_ix(layout, ldf, i, k)];
+                s += l * f[mat_ix(layout, ldf, k, j)];
+            }
+            col += absd(s - pa[i * n + j]);
+        }
+        worst = maxv(worst, col);
+    }
+    const double anorm = norm1(layout, m, n, a0, ld0);
+    if (anorm == 0.0) { return worst == 0.0 ? 0.0 : 1e30; }
+    return worst / (double(maxv(n, i64(1))) * anorm * eps);
+}
+
+// The pivots plain partial-pivoting elimination picks, in double (the first largest magnitude).
+function ref_pivots(Layout layout, i64 m, i64 n, const double* a0, i64 ld0) -> i64[] {
+    double[] w;
+    for 0..m * n : k { push(w, 0.0); }
+    for 0..m : i { for 0..n : j { w[i * n + j] = a0[mat_ix(layout, ld0, i, j)]; } }
+    i64[] piv;
+    for 0..minv(m, n) : k {
+        i64 p = k;
+        for k + 1..m : i { if (absd(w[i * n + k]) > absd(w[p * n + k])) { p = i; } }
+        push(piv, p);
+        for 0..n : j {
+            const double t = w[k * n + j];
+            w[k * n + j] = w[p * n + j];
+            w[p * n + j] = t;
+        }
+        if (w[k * n + k] == 0.0) { continue; }
+        for k + 1..m : i {
+            const double l = w[i * n + k] / w[k * n + k];
+            for k..n : j { w[i * n + j] -= l * w[k * n + j]; }
+        }
+    }
+    return piv;
+}
+
+// A copy of r x c X in a fresh buffer of leading dimension ld (its padding NaN, so a read of it
+// shows up in the result).
+function<T> copy_mat(Layout layout, i64 r, i64 c, const T* x, i64 ldx, i64 ld) -> T* {
+    const i64 len = ld * maxv(layout == Layout::RowMajor ? r : c, i64(1));
+    T* y = alloc(len * i64(sizeof<T>()));
+    T zero;
+    for 0..len : k { y[k] = zero / zero; }
+    for 0..r : i { for 0..c : j { y[mat_ix(layout, ld, i, j)] = x[mat_ix(layout, ldx, i, j)]; } }
+    return y;
+}
+
+// Whether r x c X and Y hold the same bits.
+function<T> same_bits(Layout layout, i64 r, i64 c, const T* x, i64 ldx, const T* y, i64 ldy) -> bool {
+    for 0..r : i {
+        for 0..c : j {
+            const T a = x[mat_ix(layout, ldx, i, j)];
+            const T b = y[mat_ix(layout, ldy, i, j)];
+            if (a != b) { return false; }
+        }
+    }
+    return true;
+}
+
+// One factorization of a random m x n A: DGET01, f64's pivots, and placement (a wider leading
+// dimension, and a caller's workspace, give the same bits and pivots).
+function<T> getrf_case(Layout layout, i64 m, i64 n, Rng* g, T z) -> int {
+    int fails = 0;
+    const string what = `getrf {layout_name(layout)} {m}x{n} {prec_name(z)}`;
+    const double eps = eps_of(z);
+    const i64 mn = minv(m, n);
+    RandMat<T> am = RandMat(layout, m, n, 2, g, z);
+    T* f = copy_mat(layout, m, n, am.x, am.ld, am.ld);
+    i64[] ipiv;
+    for 0..maxv(mn, i64(1)) : k { push(ipiv, -1); }
+    const BlasResult r = vgetrf(layout, m, n, f, am.ld, &ipiv[0], null, 0);
+    fails += ok(`{what}: reports ok`, r.tag == BlasResult::ok);
+    const double ratio = lu_ratio(layout, m, n, am.x0, am.ld, f, am.ld, &ipiv[0], eps);
+    fails += ok(`{what}: P A = L U (ratio {ratio})`, ratio <= RATIO_MAX);
+    if (sizeof<T>() == 8) {
+        const i64[] want = ref_pivots(layout, m, n, am.x0, am.ld);
+        bool same = true;
+        for 0..mn : k { if (ipiv[k] != want[k]) { same = false; } }
+        fails += ok(`{what}: the pivots partial pivoting picks`, same);
+    }
+    // another leading dimension, and a given workspace
+    const i64 ld2 = am.ld + 5;
+    T* f2 = copy_mat(layout, m, n, am.x, am.ld, ld2);
+    i64[] ipiv2;
+    for 0..maxv(mn, i64(1)) : k { push(ipiv2, -1); }
+    const i64 lwork = getrf_work_size(z, layout, m, n);
+    T* work = alloc(maxv(lwork, i64(1)) * i64(sizeof<T>()));
+    const BlasResult r2 = vgetrf(layout, m, n, f2, ld2, &ipiv2[0], work, lwork);
+    bool piv_same = true;
+    for 0..mn : k { if (ipiv[k] != ipiv2[k]) { piv_same = false; } }
+    fails += ok(`{what}: the same bits at ld + 5 with a given workspace`,
+                r2.tag == BlasResult::ok && piv_same && same_bits(layout, m, n, f, am.ld, f2, ld2));
+    free(work);
+    free(f2);
+    free(f);
+    return fails;
+}
+
+// DGET02 over nrhs columns: max_j ||b_j - op(A) x_j||_1 / (||op(A)||_1 ||x_j||_1 n eps).
+function<T> solve_ratio(Layout layout, bool trans, i64 n, i64 nrhs, const double* a0, i64 lda, const double* b0,
+                        const T* x, i64 ldb, double eps) -> double {
+    double anorm = 0.0;
+    for 0..n : j {
+        double s = 0.0;
+        for 0..n : i { s += absd(trans ? a0[mat_ix(layout, lda, j, i)] : a0[mat_ix(layout, lda, i, j)]); }
+        anorm = maxv(anorm, s);
+    }
+    double worst = 0.0;
+    for 0..nrhs : c {
+        double rnorm = 0.0;
+        double xnorm = 0.0;
+        for 0..n : i {
+            double s = b0[mat_ix(layout, ldb, i, c)];
+            for 0..n : k {
+                const double aik = trans ? a0[mat_ix(layout, lda, k, i)] : a0[mat_ix(layout, lda, i, k)];
+                s -= aik * x[mat_ix(layout, ldb, k, c)];
+            }
+            rnorm += absd(s);
+            xnorm += absd(x[mat_ix(layout, ldb, i, c)]);
+        }
+        if (xnorm > 0.0) { worst = maxv(worst, rnorm / (anorm * xnorm * double(n) * eps)); }
+    }
+    return worst;
+}
+
+// Solves with a random n x n A and n x nrhs B: getrs both ways by DGET02, and gesv the same bits
+// as getrf then getrs.
+function<T> solve_case(Layout layout, i64 n, i64 nrhs, Rng* g, T z) -> int {
+    int fails = 0;
+    const string what = `getrs {layout_name(layout)} n {n} nrhs {nrhs} {prec_name(z)}`;
+    const double eps = eps_of(z);
+    RandMat<T> am = RandMat(layout, n, n, 1, g, z);
+    RandMat<T> bm = RandMat(layout, n, nrhs, 3, g, z);
+    T* f = copy_mat(layout, n, n, am.x, am.ld, am.ld);
+    i64[] ipiv;
+    for 0..n : k { push(ipiv, -1); }
+    fails += ok(`{what}: getrf reports ok`, vgetrf(layout, n, n, f, am.ld, &ipiv[0], null, 0).tag == BlasResult::ok);
+    for 0..2 : t {
+        const bool trans = t == 1;
+        T* x = copy_mat(layout, n, nrhs, bm.x, bm.ld, bm.ld);
+        const BlasResult r = vgetrs(layout, trans ? Transpose::Trans : Transpose::NoTrans, n, nrhs, f, am.ld, &ipiv[0],
+                                    x, bm.ld, null, 0);
+        const double ratio = solve_ratio(layout, trans, n, nrhs, am.x0, am.ld, bm.x0, x, bm.ld, eps);
+        fails += ok(`{what} {trans ? "Trans" : "NoTrans"}: solves (ratio {ratio})`,
+                    r.tag == BlasResult::ok && ratio <= RATIO_MAX);
+        if (!trans) {
+            T* a2 = copy_mat(layout, n, n, am.x, am.ld, am.ld);
+            T* x2 = copy_mat(layout, n, nrhs, bm.x, bm.ld, bm.ld);
+            i64[] ipiv2;
+            for 0..n : k { push(ipiv2, -1); }
+            const BlasResult rs = vgesv(layout, n, nrhs, a2, am.ld, &ipiv2[0], x2, bm.ld, null, 0);
+            fails += ok(`{what}: gesv the same bits as getrf, getrs`,
+                        rs.tag == BlasResult::ok && same_bits(layout, n, nrhs, x, bm.ld, x2, bm.ld));
+            free(x2);
+            free(a2);
+        }
+        free(x);
+    }
+    free(f);
+    return fails;
+}
+
+// A random triangle of order na in an na x na A (the other triangle NaN, never to be read), its
+// diagonal outweighing its row, so the solution stays in range in f32 at any order.
+function<T> tri_mat(Layout layout, bool upper, i64 na, Rng* g, T z) -> RandMat<T> {
+    RandMat<T> a = RandMat(layout, na, na, 1, g, z);
+    T zero;
+    for 0..na : i {
+        for 0..na : j {
+            const i64 at = mat_ix(layout, a.ld, i, j);
+            if (upper ? j < i : j > i) {
+                a.x[at] = zero / zero;
+                a.x0[at] = 0.0;
+            } else if (i == j) {
+                a.x[at] = T(a.x0[at] + double(a.x0[at] < 0.0 ? -na : na));
+                a.x0[at] = a.x[at];
+            }
+        }
+    }
+    return a;
+}
+
+// trsm, every side x triangle x transpose x diagonal at one shape and layout: op(A) X against
+// alpha B (Left) or X op(A) (Right), by DGET02's ratio over B's columns or rows.
+function<T> trsm_case(Layout layout, i64 m, i64 n, Rng* g, T z) -> int {
+    int fails = 0;
+    const double eps = eps_of(z);
+    const T alpha = T(0.75);
+    for 0..16 : form {
+        const bool left = (form & 1) == 0;
+        const bool upper = (form & 2) == 0;
+        const bool trans = (form & 4) != 0;
+        const bool unit = (form & 8) != 0;
+        const i64 na = left ? m : n;
+        RandMat<T> a = tri_mat(layout, upper, na, g, z);
+        RandMat<T> b = RandMat(layout, m, n, 2, g, z);
+        T* x = copy_mat(layout, m, n, b.x, b.ld, b.ld);
+        const BlasResult r = vtrsm(layout, left ? Side::Left : Side::Right, upper ? Uplo::Upper : Uplo::Lower,
+                                   trans ? Transpose::Trans : Transpose::NoTrans,
+                                   unit ? UnitDiag::Unit : UnitDiag::NonUnit, m, n, alpha, a.x, a.ld, x, b.ld, null, 0);
+        // op(A)'s (i, k) entry as the solve saw it
+        double worst = 0.0;
+        double anorm = 0.0;
+        for 0..na : i {
+            double s = 0.0;
+            for 0..na : k {
+                const i64 ri = trans ? k : i;
+                const i64 ck = trans ? i : k;
+                const bool inside = upper ? ck >= ri : ck <= ri;
+                s += inside ? (ri == ck && unit ? 1.0 : absd(a.x0[mat_ix(layout, a.ld, ri, ck)])) : 0.0;
+            }
+            anorm = maxv(anorm, s);
+        }
+        const i64 lines = left ? n : m;   // B's columns (Left) or rows (Right), each one system
+        for 0..lines : c {
+            double rnorm = 0.0;
+            double xnorm = 0.0;
+            for 0..na : i {
+                double s = alpha * (left ? b.x0[mat_ix(layout, b.ld, i, c)] : b.x0[mat_ix(layout, b.ld, c, i)]);
+                for 0..na : k {
+                    // Left: (op(A) X)(i, c) = sum_k op(A)(i, k) X(k, c); Right: (X op(A))(c, i) = sum_k X(c, k) op(A)(k, i)
+                    const i64 ri = left ? (trans ? k : i) : (trans ? i : k);
+                    const i64 ck = left ? (trans ? i : k) : (trans ? k : i);
+                    const bool inside = upper ? ck >= ri : ck <= ri;
+                    if (!inside) { continue; }
+                    const double av = ri == ck && unit ? 1.0 : a.x0[mat_ix(layout, a.ld, ri, ck)];
+                    const double xv = left ? x[mat_ix(layout, b.ld, k, c)] : x[mat_ix(layout, b.ld, c, k)];
+                    s -= av * xv;
+                }
+                rnorm += absd(s);
+                xnorm += absd(left ? x[mat_ix(layout, b.ld, i, c)] : x[mat_ix(layout, b.ld, c, i)]);
+            }
+            if (xnorm > 0.0) { worst = maxv(worst, rnorm / (anorm * xnorm * double(na) * eps)); }
+        }
+        fails += ok(`trsm {layout_name(layout)} {m}x{n} {prec_name(z)} {left ? "L" : "R"}{upper ? "U" : "L"}` +
+                    `{trans ? "T" : "N"}{unit ? "U" : "N"}: solves (ratio {worst})`,
+                    r.tag == BlasResult::ok && worst <= RATIO_MAX);
+        free(x);
+    }
+    return fails;
+}
+
+// A singular A, column `zero_col` all zeros: getrf and gesv report singular at the first zero
+// pivot, getrf having finished the factorization, gesv leaving B as it was.
+function singular_cases(Rng* g) -> int {
+    int fails = 0;
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        const i64 n = 90;
+        const i64 zero_col = 70;
+        RandMat<double> am = RandMat(layout, n, n, 0, g, 0.0);
+        for 0..n : i {
+            am.x[mat_ix(layout, am.ld, i, zero_col)] = 0.0;
+            am.x0[mat_ix(layout, am.ld, i, zero_col)] = 0.0;
+        }
+        i64[] ipiv;
+        for 0..n : k { push(ipiv, -1); }
+        double* f = copy_mat(layout, n, n, am.x, am.ld, am.ld);
+        const BlasResult r = dgetrf(layout, n, n, f, am.ld, &ipiv[0], null, 0);
+        const bool at_col = r.tag == BlasResult::error && r.error.tag == SolveError::singular && r.error.singular == 71;
+        fails += ok(`getrf {layout_name(layout)}: a zero column 70 is singular at 71`, at_col);
+        fails += ok(`getrf {layout_name(layout)}: the factorization still completes`,
+                    lu_ratio(layout, n, n, am.x0, am.ld, f, am.ld, &ipiv[0], eps_of(0.0)) <= RATIO_MAX);
+        RandMat<double> bm = RandMat(layout, n, 2, 0, g, 0.0);
+        double* a2 = copy_mat(layout, n, n, am.x, am.ld, am.ld);
+        const BlasResult rs = dgesv(layout, n, 2, a2, am.ld, &ipiv[0], bm.x, bm.ld, null, 0);
+        bool untouched = true;
+        for 0..n : i { for 0..2 : j { if (bm.x[mat_ix(layout, bm.ld, i, j)] != bm.x0[mat_ix(layout, bm.ld, i, j)]) { untouched = false; } } }
+        fails += ok(`gesv {layout_name(layout)}: singular, B left as it was`, rs.tag == BlasResult::error && untouched);
+        free(a2);
+        free(f);
+    }
+    return fails;
+}
+
+// laswp with incx -1 undoes the same pivots applied with incx 1.
+function laswp_cases(Rng* g) -> int {
+    int fails = 0;
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        const i64 m = 40;
+        const i64 n = 70;   // past laswp's 32-column block
+        RandMat<double> am = RandMat(layout, m, n, 1, g, 0.0);
+        i64[] ipiv;
+        for 0..m : i { push(ipiv, i + (i * 7 + 3) % (m - i)); }
+        fails += ok(`laswp {layout_name(layout)}: forward reports ok`,
+                    dlaswp(layout, n, am.x, am.ld, 0, m - 1, &ipiv[0], 1).tag == BlasResult::ok);
+        fails += ok(`laswp {layout_name(layout)}: backward reports ok`,
+                    dlaswp(layout, n, am.x, am.ld, 0, m - 1, &ipiv[0], -1).tag == BlasResult::ok);
+        bool back = true;
+        for 0..m : i { for 0..n : j { if (am.x[mat_ix(layout, am.ld, i, j)] != am.x0[mat_ix(layout, am.ld, i, j)]) { back = false; } } }
+        fails += ok(`laswp {layout_name(layout)}: incx -1 undoes incx 1`, back);
+    }
+    return fails;
+}
+
+function position_cases() -> int {
+    int fails = 0;
+    double<64> m;
+    i64<8> p;
+    const Layout cm = Layout::ColMajor;
+    const Layout rm = Layout::RowMajor;
+    const Transpose nt = Transpose::NoTrans;
+    fails += ok("getrf m < 0 is argument 2", position_of(dgetrf(cm, -1, 2, &m[0], 2, &p[0], null, 0)) == 2);
+    fails += ok("getrf n < 0 is argument 3", position_of(dgetrf(cm, 2, -1, &m[0], 2, &p[0], null, 0)) == 3);
+    fails += ok("getrf lda < m is argument 5", position_of(dgetrf(cm, 3, 2, &m[0], 2, &p[0], null, 0)) == 5);
+    fails += ok("getrf lda < n (row) is argument 5", position_of(dgetrf(rm, 2, 3, &m[0], 2, &p[0], null, 0)) == 5);
+    fails += ok("getrs n < 0 is argument 3", position_of(dgetrs(cm, nt, -1, 1, &m[0], 1, &p[0], &m[0], 1, null, 0)) == 3);
+    fails += ok("getrs nrhs < 0 is argument 4", position_of(dgetrs(cm, nt, 2, -1, &m[0], 2, &p[0], &m[0], 2, null, 0)) == 4);
+    fails += ok("getrs lda < n is argument 6", position_of(dgetrs(cm, nt, 3, 1, &m[0], 2, &p[0], &m[0], 3, null, 0)) == 6);
+    fails += ok("getrs ldb < nrhs (row) is argument 9", position_of(dgetrs(rm, nt, 2, 3, &m[0], 2, &p[0], &m[0], 2, null, 0)) == 9);
+    fails += ok("gesv n < 0 is argument 2", position_of(dgesv(cm, -1, 1, &m[0], 1, &p[0], &m[0], 1, null, 0)) == 2);
+    fails += ok("gesv ldb < n is argument 8", position_of(dgesv(cm, 3, 1, &m[0], 3, &p[0], &m[0], 2, null, 0)) == 8);
+    fails += ok("gesv lwork short is argument 10", position_of(dgesv(cm, 200, 1, &m[0], 200, &p[0], &m[0], 200, &m[0], 1)) == 10);
+    fails += ok("trsm m < 0 is argument 6", position_of(dtrsm(cm, Side::Left, Uplo::Upper, nt, UnitDiag::NonUnit, -1, 2, 1.0, &m[0], 1, &m[0], 1, null, 0)) == 6);
+    fails += ok("trsm lda < n (right) is argument 10", position_of(dtrsm(cm, Side::Right, Uplo::Upper, nt, UnitDiag::NonUnit, 2, 3, 1.0, &m[0], 2, &m[0], 2, null, 0)) == 10);
+    fails += ok("trsm ldb < m is argument 12", position_of(dtrsm(cm, Side::Left, Uplo::Upper, nt, UnitDiag::NonUnit, 3, 2, 1.0, &m[0], 3, &m[0], 2, null, 0)) == 12);
+    fails += ok("trsm lwork short is argument 14", position_of(dtrsm(cm, Side::Left, Uplo::Upper, nt, UnitDiag::NonUnit, 200, 2, 1.0, &m[0], 200, &m[0], 200, &m[0], 1)) == 14);
+    fails += ok("laswp k2 < k1 is argument 6", position_of(dlaswp(cm, 2, &m[0], 4, 3, 2, &p[0], 1)) == 6);
+    return fails;
+}
+
+function main() -> int {
+    int fails = 0;
+    Rng g = 4096;
+    i64[] ms = [1, 2, 7, 64, 65, 130, 200];
+    i64[] ns = [1, 3, 64, 97, 200];
+    for 0..2 : li {
+        const Layout layout = li == 0 ? Layout::ColMajor : Layout::RowMajor;
+        for ms : m {
+            for ns : n {
+                fails += getrf_case(layout, m, n, &g, 0.0);
+                if (m * n <= 20000) { fails += getrf_case(layout, m, n, &g, 0.0f); }
+            }
+        }
+        fails += solve_case(layout, 1, 1, &g, 0.0);
+        fails += solve_case(layout, 9, 3, &g, 0.0);
+        fails += solve_case(layout, 150, 100, &g, 0.0);
+        fails += solve_case(layout, 150, 100, &g, 0.0f);
+        fails += solve_case(layout, 200, 1, &g, 0.0);
+        fails += trsm_case(layout, 5, 3, &g, 0.0);
+        fails += trsm_case(layout, 70, 9, &g, 0.0);
+        fails += trsm_case(layout, 9, 70, &g, 0.0);
+        fails += trsm_case(layout, 150, 40, &g, 0.0);
+        fails += trsm_case(layout, 40, 150, &g, 0.0f);
+    }
+    fails += singular_cases(&g);
+    fails += laswp_cases(&g);
+    fails += position_cases();
+    if (fails == 0) { print("[OK] lu"); }
+    return fails;
+}

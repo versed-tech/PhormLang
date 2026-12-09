@@ -1,0 +1,66 @@
+// Pane -- a container whose children are always Tabs.
+//
+// It has NO layout code of its own: it holds a `stack.State` and forwards to it.
+// PaneStack and Pane are a stack with a ChildType -- the flex resolution, the gap
+// handling and the divider all live in one module, and this one contributes a
+// single declaration.
+//
+// `using ChildType = tabs.State` is the whole of its structural contribution.
+// Present means "my children are always this, so the tree layer can make me
+// one", which is what lets ONE AdoptChild command mean a merge in one place and
+// a split in another.
+//
+// It deliberately answers no drop. A Pane does NOT lay itself out -- its parent
+// does -- so it cannot know where its own edges are, and an event it has no good
+// answer for should keep rising. A `SplitSelf` command would require a child to
+// do its parent's job.
+import ui;
+import ui_core;
+import array;
+import stack;
+import tabs;
+
+// `.State` throughout: importing `stack` and `tabs` puts two more `State`s in
+// scope, so the bare name is a hard ambiguity error.
+export struct State {
+    stack.State layout;
+    using ChildType = tabs.State;
+};
+
+export function State() -> .State {
+    .State result;
+    result.layout = stack.State();
+    // One child filling the pane. The axis is immaterial for a single child but
+    // is set so a Pane that ever holds two behaves predictably rather than
+    // inheriting whatever zero happens to mean.
+    result.layout.axis = AXIS_VERTICAL;
+    return result;
+}
+
+export function paint(UiCore* c, .State* s, Rect r, bool focused) -> void {
+    stack.paint(c, &s.layout, r, focused);
+}
+
+export function children(.State* s) -> int[] { return stack.children(&s.layout); }
+
+export function arrange(UiCore* c, .State* s, Rect r, ChildInfo[] kids) -> Rect[] {
+    return stack.arrange(c, &s.layout, r, kids);
+}
+
+export function width_from_children(UiCore* c, .State* s, ChildInfo[] kids) -> i32 {
+    return stack.width_from_children(c, &s.layout, kids);
+}
+
+export function adopt(.State* s, int child, int pos) -> void {
+    stack.adopt(&s.layout, child, pos);
+}
+
+export function remove_child(.State* s, int child) -> void {
+    stack.remove_child(&s.layout, child);
+}
+
+// An empty Pane is degenerate: say so and let the parent deal with it. The
+// collapse cascade is this answer repeated up the tree.
+export function child_removed(.State* s, int child) -> WidgetCmd {
+    return stack.child_removed(&s.layout, child);
+}

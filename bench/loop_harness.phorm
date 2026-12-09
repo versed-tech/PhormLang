@@ -1,0 +1,335 @@
+// Differential loop-shape codegen test harness. For each loop-shape program
+// under scripts/unroll_tests/, run phorm.exe -O2 twice -- once with the
+// mode's flag OFF (the reference) and once ON -- and assert identical stdout.
+// A mismatch is a miscompile in whatever pass the flag gates.
+//
+//   PHORM_MODULES_PATH=scripts/modules phorm.exe bench/loop_harness.phorm unroll
+//   PHORM_MODULES_PATH=scripts/modules phorm.exe bench/loop_harness.phorm rotation
+//
+// Run WITHOUT the mode's flag in the parent env (the OFF child inherits the
+// parent env ; we explicitly set the flag to "0" for OFF so an outer "1" can't
+// leak through).
+//
+// Exit code = number of shape mismatches (0 = all match). Uses the try_main
+// pattern: harness() returns Result and uses `!` freely; main() unwraps once.
+//
+// Modes :
+//   unroll          -- PHORM_FULL_UNROLL ; PHORM_UNROLL_REPORT marker "fn=main "
+//   rotation        -- PHORM_LOOP_ROTATE ; STRUCTURAL top->bottom rotation
+//                      (loop_rotation.cpp + .rotcond markers -- the shape that
+//                      matters for compound-condition / multi-exit loops)
+//   rotation-layout -- PHORM_BB_BACKEDGE_FALLTHROUGH ; block-PLACEMENT back-edge
+//                      fall-through (block_layout.cpp), a distinct layout tweak
+//
+// Adding a new mode : extend `pick_mode` with another branch ; the rest of the
+// harness is mode-agnostic.
+
+import string;
+import process;
+import fs;         // cwd() -- fallback when argv[0] is a bare relative path
+import pipeline;   // _win / _derive_root / _parent_dir -- shared bench-script path helpers
+
+// cwd-relative by default, so the harness drives whichever worktree it is run
+// from (invoke it with cwd = the repo root). Override both by passing them as
+// the 2nd/3rd CLI args:  loop_harness.phorm <mode> [phorm_exe] [scripts_dir].
+string PHORM = "";      // set in main: this worktree's (phorm_exe_of)
+string MODS  = "scripts";
+// Explicit child cwd so the cwd-relative shape paths (scripts/unroll_tests/...)
+// resolve no matter where the harness itself is launched from. Empty => inherit.
+string ROOT  = "";
+
+// Self-contained description of one A/B mode : which compiler env var flips
+// behavior, plus an OPTIONAL stderr-scan marker that proves the gated pass
+// actually fired on the test program (otherwise a "match" is vacuous because
+// nothing changed). Empty `detect_flag` skips the firing check.
+struct Mode {
+    string name;
+    string flag;            // env var to set for OFF/ON
+    string off_val;         // value for the OFF child ("" => default "0")
+    string on_val;          // value for the ON child  ("" => default "1")
+    string detect_flag;     // env var that enables the firing report ("" = none)
+    string detect_marker;   // substring to look for in stderr (only used if detect_flag set)
+    string detect_label;    // short label printed in the report row (e.g. "unrolled")
+}
+
+function pick_mode(string name) -> Mode {
+    Mode m;
+    if (compare(name, "unroll") == 0) {
+        m.name = "unroll";
+        m.flag = "PHORM_FULL_UNROLL";
+        m.detect_flag = "PHORM_UNROLL_REPORT";
+        m.detect_marker = "fn=main ";
+        m.detect_label = "unrolled";
+        return m;
+    }
+    if (compare(name, "rotation") == 0) {
+        // STRUCTURAL top->bottom loop rotation (loop_rotation.cpp + IRGen
+        // .rotcond markers) -- builds the peeled-guard + compound .rotmemb shape
+        // (the phi.split-landing-pad source). This is the rotation that matters
+        // for correctness of compound-condition / multi-exit loops.
+        m.name = "rotation";
+        m.flag = "PHORM_LOOP_ROTATE";
+        m.detect_flag = "";
+        m.detect_marker = "";
+        m.detect_label = "rotated";
+        return m;
+    }
+    if (compare(name, "rotation-layout") == 0) {
+        // Block-PLACEMENT back-edge fall-through (block_layout.cpp) -- reorders
+        // blocks so an unconditional back-edge JMP elides. A layout tweak,
+        // distinct from the structural rotation above.
+        m.name = "rotation-layout";
+        m.flag = "PHORM_BB_BACKEDGE_FALLTHROUGH";
+        m.detect_flag = "";
+        m.detect_marker = "";
+        m.detect_label = "tail-placed";
+        return m;
+    }
+    if (compare(name, "mbpchain") == 0) {
+        // The chain placer (chain_placement.cpp) -- a whole-
+        // function block REORDERING. OFF = the shipping default (loopchain); ON
+        // = mbpchain. A pure permutation: every cell MUST print identically, so
+        // a mismatch is an mbpchain layout miscompile (a block emitted where its
+        // terminator no longer reaches the right successor).
+        m.name = "mbpchain";
+        m.flag = "PHORM_BB_LAYOUT";
+        m.off_val = "loopchain";
+        m.on_val = "mbpchain";
+        m.detect_flag = "";
+        m.detect_marker = "";
+        m.detect_label = "mbp-placed";
+        return m;
+    }
+    if (compare(name, "promote") == 0) {
+        m.name = "promote";
+        m.flag = "PHORM_STORE_PROMOTE";      // LICM scalar store promotion
+        m.detect_flag = "";
+        m.detect_marker = "";
+        m.detect_label = "promoted";
+        return m;
+    }
+    if (compare(name, "partial") == 0) {
+        // Partial (runtime-bound) unroll -- unrollOne -- is ON by default at
+        // -O2, so the only knob is no-unroll (INVERTED): flag "0" leaves the
+        // shipped unroller ON (the run under test), flag "1" disables it (the
+        // reference). A mismatch is a partial-unroll miscompile. No firing
+        // marker -- the report keys on `fn=main`, but partial unroll can fire
+        // in an imported callee (e.g. string.find's Boyer-Moore skip loop),
+        // so firing is asserted out-of-band by each shape's comment, not here.
+        m.name = "partial";
+        m.flag = "PHORM_NO_UNROLL";
+        m.detect_flag = "";
+        m.detect_marker = "";
+        m.detect_label = "unrolled";
+        return m;
+    }
+    // Empty m signals "no such mode" to the caller (m.name is empty).
+    return m;
+}
+
+struct ShapeRun { string out; bool fired; }
+
+// One matrix cell : a (opt-level, engine, gate-flag) triple. The harness runs
+// every shape through all cells and asserts they all produce the reference
+// (O0/interp/off) output. A divergence localises the bug: an O2-only cell ->
+// an optimization miscompile ; a jit-only cell -> a codegen/self-emit bug ; a
+// flag-on-only cell -> the gated pass itself. Some miscompiles surface in only
+// ONE engine (e.g. an unroll SSA break the JIT's RegRewrite happens to collapse
+// but the interpreter executes literally), which is why both engines run.
+struct Cell { string label; string opt; bool jit; bool on; }
+
+// Worktree root is derived from argv[0] via pipeline::_derive_root (the shared
+// bench-script technique): CreateProcess will not resolve a relative EXE path
+// against the cwd, so the harness must spawn phorm.exe by an ABSOLUTE path or it
+// dies with "CreateProcess failed: error 2". Deriving ROOT from argv[0] also makes
+// the harness drive the phorm.exe of WHATEVER worktree it is run from -- a sibling
+// worktree must not silently drive trunk's exe. See main() below.
+
+// Run one shape in one matrix cell. `!` propagates a process-spawn error.
+function run_cell(string prog, Mode mode, Cell cell) -> ProcResult<ShapeRun> {
+    string[] argv;
+    push(argv, PHORM);
+    push(argv, cell.opt);            // "-O0" or "-O2"
+    push(argv, prog);
+
+    RunOpts opts = RunOpts();
+    if (len(ROOT) > 0) { opts.cwd = ROOT; }
+    push(opts.env_keys, string("PHORM_MODULES_PATH")); push(opts.env_vals, MODS);
+    push(opts.env_keys, string("PHORM_JIT")); push(opts.env_vals, cell.jit ? string("1") : string("0"));
+    // Explicitly set the gated flag : "1" enables, "0" disables. Setting "0"
+    // (rather than leaving unset) makes the OFF child immune to a stray "1"
+    // in the parent env -- the diff result must not depend on the caller's
+    // shell state.
+    push(opts.env_keys, mode.flag);
+    string onv = len(mode.on_val) > 0 ? mode.on_val : string("1");
+    string offv = len(mode.off_val) > 0 ? mode.off_val : string("0");
+    push(opts.env_vals, cell.on ? onv : offv);
+    // Enable firing-report only on the ON side, and only if the mode has one.
+    if (cell.on && len(mode.detect_flag) > 0) {
+        push(opts.env_keys, mode.detect_flag);
+        push(opts.env_vals, string("1"));
+    }
+
+    ProcessResult r = run(&argv, opts)!;
+    ShapeRun sr;
+    sr.out = string(begin(r.stdout), len(r.stdout));
+    string err = string(begin(r.stderr), len(r.stderr));
+    sr.fired = cell.on && len(mode.detect_marker) > 0 && contains(err, mode.detect_marker);
+    return ProcResult<ShapeRun>::ok(sr);
+}
+
+function harness(Mode mode) -> ProcResult<int> {
+    string[] shapes;
+    push(shapes, string("scripts/unroll_tests/rangefor_sum.phorm"));
+    push(shapes, string("scripts/unroll_tests/multi_carry.phorm"));
+    push(shapes, string("scripts/unroll_tests/dowhile_single.phorm"));
+    push(shapes, string("scripts/unroll_tests/dowhile_multiblock.phorm"));
+    push(shapes, string("scripts/unroll_tests/buffer_fill_cast.phorm"));
+    push(shapes, string("scripts/unroll_tests/two_buffers_cast.phorm"));
+    push(shapes, string("scripts/unroll_tests/ifchain.phorm"));
+    push(shapes, string("scripts/unroll_tests/nested_const.phorm"));
+    push(shapes, string("scripts/unroll_tests/fp_accum.phorm"));
+    push(shapes, string("scripts/unroll_tests/while_loop.phorm"));
+    push(shapes, string("scripts/unroll_tests/large_trip.phorm"));
+    push(shapes, string("scripts/unroll_tests/cond_accum.phorm"));
+    push(shapes, string("scripts/unroll_tests/switch_loop.phorm"));
+    push(shapes, string("scripts/unroll_tests/nested_carry.phorm"));
+    push(shapes, string("scripts/unroll_tests/buffer_rmw.phorm"));
+    push(shapes, string("scripts/unroll_tests/signed_neg.phorm"));
+    push(shapes, string("scripts/unroll_tests/inc_range.phorm"));
+    push(shapes, string("scripts/unroll_tests/step2_while.phorm"));
+    push(shapes, string("scripts/unroll_tests/desc_while.phorm"));
+    push(shapes, string("scripts/unroll_tests/ge_desc.phorm"));
+    push(shapes, string("scripts/unroll_tests/step3_while.phorm"));
+    push(shapes, string("scripts/unroll_tests/bit_shift.phorm"));
+    push(shapes, string("scripts/unroll_tests/ternary_accum.phorm"));
+    push(shapes, string("scripts/unroll_tests/modulo_accum.phorm"));
+    push(shapes, string("scripts/unroll_tests/minmax.phorm"));
+    push(shapes, string("scripts/unroll_tests/xor_reduce.phorm"));
+    push(shapes, string("scripts/unroll_tests/u32_wrap.phorm"));
+    push(shapes, string("scripts/unroll_tests/two_fp_acc.phorm"));
+    push(shapes, string("scripts/unroll_tests/continue_loop.phorm"));
+    push(shapes, string("scripts/unroll_tests/struct_accum.phorm"));
+    push(shapes, string("scripts/unroll_tests/array_of_structs.phorm"));
+    push(shapes, string("scripts/unroll_tests/break_loop.phorm"));
+    push(shapes, string("scripts/unroll_tests/early_return.phorm"));
+    push(shapes, string("scripts/unroll_tests/compound_assign.phorm"));
+    push(shapes, string("scripts/unroll_tests/near_cap.phorm"));
+    push(shapes, string("scripts/unroll_tests/pointer_walk.phorm"));
+    push(shapes, string("scripts/unroll_tests/store_promote_sc.phorm"));
+    push(shapes, string("scripts/unroll_tests/bool_reduce.phorm"));
+    push(shapes, string("scripts/unroll_tests/nested_flat.phorm"));
+    push(shapes, string("scripts/unroll_tests/u64_ops.phorm"));
+    push(shapes, string("scripts/unroll_tests/struct_rmw.phorm"));
+    push(shapes, string("scripts/unroll_tests/nested_struct.phorm"));
+    push(shapes, string("scripts/unroll_tests/mixed_acc.phorm"));
+    push(shapes, string("scripts/unroll_tests/carry3.phorm"));
+    push(shapes, string("scripts/unroll_tests/struct_2d.phorm"));
+    push(shapes, string("scripts/unroll_tests/nested_rt.phorm"));
+    push(shapes, string("scripts/unroll_tests/while_aos.phorm"));
+    push(shapes, string("scripts/unroll_tests/while_carry3.phorm"));
+    push(shapes, string("scripts/unroll_tests/while_nested_struct.phorm"));
+    push(shapes, string("scripts/unroll_tests/while_mixed.phorm"));
+    push(shapes, string("scripts/unroll_tests/skip_table.phorm"));
+    push(shapes, string("scripts/unroll_tests/find_skip.phorm"));
+    // Compound-condition / multi-exit shapes -- the `while (a && b)` family that
+    // rotation lowers into a peeled guard + phi.split landing pads (the strfind
+    // class). These exercise the multi-exit / short-circuit paths the counted-loop
+    // shapes above do not.
+    push(shapes, string("scripts/unroll_tests/while_and.phorm"));
+    push(shapes, string("scripts/unroll_tests/while_or.phorm"));
+    push(shapes, string("scripts/unroll_tests/while_and3.phorm"));
+    push(shapes, string("scripts/unroll_tests/until_loop.phorm"));
+    push(shapes, string("scripts/unroll_tests/do_until.phorm"));
+    push(shapes, string("scripts/unroll_tests/inf_break.phorm"));
+    push(shapes, string("scripts/unroll_tests/while_search.phorm"));
+    push(shapes, string("scripts/unroll_tests/substr_search.phorm"));
+
+    // The correctness matrix. cells[0] (O0/interp/off) is the reference truth
+    // (minimal opts, no unroll, interpreter); every other cell must reproduce
+    // it byte-for-byte. O0/off omits the flag axis (the gated pass is O2-only,
+    // so O0/on == O0/off) -- it exists only to prove interp==jit at O0.
+    Cell[] cells;
+    push(cells, Cell{string("O0/interp   "), string("-O0"), false, false});   // reference
+    push(cells, Cell{string("O0/jit      "), string("-O0"), true,  false});
+    push(cells, Cell{string("O2/interp/off"), string("-O2"), false, false});
+    push(cells, Cell{string("O2/interp/on"), string("-O2"), false, true});
+    push(cells, Cell{string("O2/jit/off  "), string("-O2"), true,  false});
+    push(cells, Cell{string("O2/jit/on   "), string("-O2"), true,  true});
+
+    int fails = 0;
+    int notFired = 0;
+    bool tracksFiring = len(mode.detect_marker) > 0;
+    for shapes : prog {
+        string refOut;
+        bool haveRef = false;
+        bool shapeFail = false;
+        bool anyFired = false;
+        string[] diags;
+        for cells : cell {
+            ShapeRun rr = run_cell(prog, mode, cell)!;
+            if (rr.fired) { anyFired = true; }
+            if (!haveRef) { refOut = rr.out; haveRef = true; }
+            else if (compare(refOut, rr.out) != 0) {
+                shapeFail = true;
+                push(diags, `  {cell.label} : {trim(rr.out)}`);
+            }
+        }
+        string o = trim(refOut);
+        string fstate;
+        if (tracksFiring) {
+            fstate = anyFired ? mode.detect_label : string("NOT ");
+            if (!anyFired) { append(fstate, mode.detect_label); ++notFired; }
+            fstate = pad_right(fstate, 12);
+        } else {
+            fstate = "            ";
+        }
+        if (!shapeFail) {
+            print(`PASS  [{fstate}]  {prog}  -> {o}`);
+        } else {
+            print(`FAIL  [{fstate}]  {prog}   (ref O0/interp = {o})`);
+            for diags : d { print(d); }
+            ++fails;
+        }
+    }
+    int total = int(len(shapes));
+    if (tracksFiring) {
+        int fired = total - notFired;
+        print(`=== {mode.name} harness: {total - fails}/{total} matrix-consistent; {fired}/{total} actually {mode.detect_label} ===`);
+        if (notFired > 0) {
+            print(`(NOT-{mode.detect_label} shapes are recognizer-rejection tests or a regression; inspect the list above.)`);
+        }
+    } else {
+        print(`=== {mode.name} harness: {total - fails}/{total} matrix-consistent (O0/interp == all of interp/jit x O0/O2 x off/on) ===`);
+    }
+    return ProcResult<int>::ok(fails);
+}
+
+function main(int argc, char** argv) -> int {
+    if (argc < 2) {
+        print(`usage: loop_harness.phorm <mode>  (modes: unroll | rotation | rotation-layout | promote | partial)`);
+        return 2;
+    }
+    Mode mode = pick_mode(argv[1]);
+    if (len(mode.name) == 0) {
+        print(`unknown mode: '{string(argv[1])}'  (modes: unroll | rotation | rotation-layout | promote | partial)`);
+        return 2;
+    }
+    // Derive the worktree root from argv[0] and build ABSOLUTE paths (the
+    // bench-script technique), so the harness drives THIS worktree's phorm.exe
+    // regardless of cwd. A bare relative argv[0] (ROOT ".") falls back to cwd().
+    ROOT = _derive_root(argv[0]);
+    if (!is_absolute(ROOT)) { ROOT = cwd(); }   // not absolute -> use cwd
+    PHORM = phorm_exe_of(ROOT);
+    MODS  = ROOT + string("/scripts/modules");
+    // Optional explicit overrides still win: argv[2]=phorm.exe, argv[3]=mods, argv[4]=root.
+    if (argc >= 3) { PHORM = argv[2]; }
+    if (argc >= 4) { MODS = argv[3]; }
+    if (argc >= 5) { ROOT = argv[4]; }
+    ProcResult<int> res = harness(mode);
+    if (res.tag == ProcResult<int>::error) {
+        print(`harness infra error: {res.error}`);
+        return 2;
+    }
+    return res.ok;
+}

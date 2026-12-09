@@ -1,0 +1,25 @@
+// A handle to something a foreign library owns: a Win32 window, a GL context, a loaded
+// sound. NOT A POINTER, though C declares most of these as one (`struct HWND__ *`, a
+// `void*`): the program never dereferences it, it only hands it back.
+//
+// Spelled `u8*`, every extern returning one is assumed to point into the extern's pointer
+// arguments -- the borrow checker cannot see into foreign code -- so a struct holding the
+// handle "points into" whatever locals were passed to create it, and returning that struct
+// warns. As a value it carries no such link, and the warning's premise is gone.
+//
+// ONE KIND PER HANDLE: `using Hwnd = ForeignHandle<WindowKind>;`, a tag struct per kind,
+// so two kinds do not convert into each other (an Hdc passed as an Hwnd does not compile),
+// what C's STRICT handles give. Eight bytes, so it crosses to and from foreign code in one
+// register exactly as the pointer did, as an argument, a result, or a callback's
+// parameter. The zero value is no handle.
+export struct<K> ForeignHandle { u64 v; };
+
+export function<K> is_null(ForeignHandle<K> h) -> bool { return h.v == 0; }
+
+export operator<K> == (ForeignHandle<K> a, ForeignHandle<K> b) -> bool {
+    return a.v == b.v;
+}
+
+export operator<K> != (ForeignHandle<K> a, ForeignHandle<K> b) -> bool {
+    return a.v != b.v;
+}

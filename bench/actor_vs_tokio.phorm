@@ -1,0 +1,350 @@
+// Phorm actors vs Rust/tokio: a side-by-side of two opposite concurrency bets.
+//
+//   phorm bench/actor_vs_tokio.phorm [--workers N] [--hogs N] [--affinity HEX]
+//                                    [--skip-build]
+//
+// Phorm actors are stackful fibers the compiler makes preemptible at every loop
+// head. Tokio tasks are stackless state
+// machines that are never preempted. Neither is strictly better, and this
+// harness is built to show BOTH directions rather than to win an argument:
+//
+//   latency    -- Phorm should win. It can take the worker away from a
+//                 CPU-bound actor; tokio structurally cannot.
+//   spawn, mem -- tokio should win. A state machine costs a few hundred bytes;
+//                 a fiber costs its stack.
+//   msgthru    -- mailbox vs channel, no strong prior.
+//   throughput -- NOT a clean scheduler measurement. See the note it prints.
+//
+// Both halves emit the same `BENCHRESULT <tag> <value>` lines that
+// bench/pipeline.phorm already harvests from the C++ kernel harness, so the
+// driver treats the two languages identically.
+import io;
+import process;
+import string;
+import array;
+import optional;
+import fs;
+import args;
+import pipeline;
+import math;
+
+string ROOT = "";
+
+function rs_exe() -> string {
+    return _win(ROOT + "/bench/actor_rs/target/release/actor_rs.exe");
+}
+
+function build_rust() -> bool {
+    print("[actor_vs_tokio] building the tokio side (cargo build --release)...");
+    string[] argv = ["cargo", "build", "--release"];
+    RunOpts o = RunOpts();
+    o.cwd = _win(ROOT + "/bench/actor_rs");
+    ProcResult<ProcessResult> r = run(&argv, o);
+    if (r.tag != Result<string, ProcessResult>::ok) {
+        print("[actor_vs_tokio] cargo not found or failed to start.");
+        return false;
+    }
+    if (r.ok.exit_code != 0) {
+        print(`[actor_vs_tokio] cargo build failed (exit {r.ok.exit_code}).`);
+        print("  If the linker error mentions /usr/bin/link, build from a VS");
+        print("  developer PowerShell: Git Bash's coreutils `link` shadows MSVC's.");
+        return false;
+    }
+    return true;
+}
+
+// One full pass of every probe for ONE language, returning the concatenated
+// BENCHRESULT pairs. Rounds call this per language and interleave them, which
+// is what makes the comparison robust to drift: a thermal ramp or a background
+// process that hits round 3 hits BOTH languages in round 3, instead of landing
+// entirely on whichever one happened to run second.
+function run_round(bool isPhorm, u64 mask, int workers, int hogs, string[] dists) -> string[] {
+    string[] out;
+    string w = to_string(workers);
+    string h = to_string(hogs);
+
+    // Built with push rather than a bracket literal: a literal infers its
+    // element type from the FIRST entry, so `["latency", w, ...]` types itself
+    // char*[] and then rejects the string variables. Pushing sidesteps that
+    // without sprinkling string() casts over every literal.
+    string[][] probes;
+    string[] a1; push(a1, "latency"); push(a1, w); push(a1, h);
+                 push(a1, "20000");  push(a1, "3000");
+    push(probes, a1);
+    string[] a2; push(a2, "spawn"); push(a2, w); push(a2, "20000");
+    push(probes, a2);
+    string[] a3; push(a3, "mem"); push(a3, w); push(a3, "5000");
+    push(probes, a3);
+    string[] a4; push(a4, "msgthru"); push(a4, w); push(a4, "100000");
+    push(probes, a4);
+    string[] a5; push(a5, "throughput"); push(a5, w); push(a5, "8"); push(a5, "100000");
+    push(probes, a5);
+    for dists : d {
+        string[] aw; push(aw, "workload"); push(aw, w); push(aw, h);
+                     push(aw, "25000");    push(aw, "50"); push(aw, d);
+        push(probes, aw);
+    }
+
+    // Per-probe progress. A silent multi-minute stall is indistinguishable from
+    // a hang, and this driver spawns ~10 children per pass -- naming the one in
+    // flight is the difference between "it is slow" and "it is stuck on X".
+    for probes : p {
+        u64 t0 = timer_start();
+        string[] pairs = isPhorm ? run_phorm(p, mask, workers) : run_tokio(p, mask);
+        print(`      {isPhorm ? "phorm" : "tokio"} {p[0]}{len(p) > 5 ? " " + p[5] : ""}`
+              + ` -> {len(pairs) / 2} tags in {timer_elapsed_ms(t0)}ms`);
+        for pairs : x { push(out, x); }
+    }
+    return out;
+}
+
+// Harvested BENCHRESULT pairs are a flat [tag, value, tag, value, ...].
+function lookup(string[]* pairs, string tag) -> double {
+    size_t i = 0;
+    while (i + 1 < len(pairs)) {
+        if (pairs[i] == tag) { return parse_double_or_zero(pairs[i + 1]); }
+        i += 2;
+    }
+    return 0.0;
+}
+
+function run_phorm(string[] probeArgs, u64 mask, int workers) -> string[] {
+    string[] argv = [phorm_exe_of(ROOT), "-O2",
+                     _win(ROOT + "/bench/actor_phorm_probe.phorm")];
+    for probeArgs : a { push(argv, a); }
+    RunOpts o = RunOpts();
+    o.affinity_mask = mask;
+    o.env_keys = ["PHORM_MODULES_PATH", "PHORM_JIT", "PHORM_WORKERS"];
+    o.env_vals = [_win(ROOT + "/scripts/modules"), "1", to_string(workers)];
+    return harvest_benchresults(run_pinned(argv, o));
+}
+
+function run_tokio(string[] probeArgs, u64 mask) -> string[] {
+    string[] argv = [rs_exe()];
+    for probeArgs : a { push(argv, a); }
+    RunOpts o = RunOpts();
+    o.affinity_mask = mask;
+    return harvest_benchresults(run_pinned(argv, o));
+}
+
+
+
+
+function ratio_note(double phorm, double tokio_, bool lowerIsBetter) -> string {
+    if (phorm <= 0.0 || tokio_ <= 0.0) { return "--"; }
+    double a = phorm;
+    double b = tokio_;
+    bool phormWins = lowerIsBetter ? (a < b) : (a > b);
+    double r = phormWins ? (lowerIsBetter ? b / a : a / b)
+                         : (lowerIsBetter ? a / b : b / a);
+    if (r < 1.15) { return "~even"; }
+    string who = phormWins ? "phorm" : "tokio";
+    return who + " " + to_fixed(r, 1) + "x";
+}
+
+// Trimmed mean of the per-round minima for one tag, plus its CoV, exactly as
+// bench/native.phorm reports. `--` when the tag never appeared.
+function stat(umap<string, double[]>* data, string tag, string cfg) -> double {
+    string key = tag + "#" + cfg;
+    if (!contains(data, key)) { return 0.0; }
+    return trimmed_mean(*get(data, key));
+}
+
+function statCov(umap<string, double[]>* data, string tag, string cfg) -> double {
+    string key = tag + "#" + cfg;
+    if (!contains(data, key)) { return 0.0; }
+    return cov_pct(*get(data, key));
+}
+
+// A row sourced from the round store rather than a single measurement. The CoV
+// column is the honesty check: a double-digit CoV means the machine was noisy
+// and the ratio beside it should not be quoted.
+function rowS(umap<string, double[]>* data, char* label, string ptag, string ttag) -> void {
+    double p = stat(data, ptag, "phorm");
+    double t = stat(data, ttag, "tokio");
+    print("  " + pad_right(label, 24)
+              + pad_left(to_fixed(p, 3), 12)
+              + pad_left(to_fixed(t, 3), 14)
+              + pad_left(to_fixed(statCov(data, ptag, "phorm"), 1) + "/"
+                     + to_fixed(statCov(data, ttag, "tokio"), 1), 12)
+              + "   " + ratio_note(p, t, true));
+}
+
+function headerS() -> void {
+    print("  " + pad_right("metric (lower=better)", 24)
+              + pad_left("phorm", 12) + pad_left("tokio", 14)
+              + pad_left("CoV% p/t", 12) + "   winner");
+}
+
+function row(char* label, double phorm, double tokio_, bool lowerIsBetter) -> void {
+    print("  " + pad_right(label, 24)
+              + pad_left(to_fixed(phorm, 3), 12)
+              + pad_left(to_fixed(tokio_, 3), 14)
+              + "   " + ratio_note(phorm, tokio_, lowerIsBetter));
+}
+
+// Three-column row for the workload sweep: phorm, tokio rude, tokio polite.
+// The winner is judged on the RUDE column -- polite is what an author gets only
+// by remembering to yield, so comparing against it flatters tokio in exactly
+// the case the comparison is about.
+function row_wl(char* label, double phorm, double rude, double polite) -> void {
+    print("  " + pad_right(label, 16)
+              + pad_right(to_fixed(phorm, 2), 12)
+              + pad_right(to_fixed(rude, 2), 13)
+              + pad_right(to_fixed(polite, 2), 13)
+              + "   " + ratio_note(phorm, rude, true));
+}
+
+function header() -> void {
+    print("  " + pad_right("metric", 24)
+              + pad_left("phorm", 12)
+              + pad_left("tokio", 14) + "   winner");
+}
+
+function main(int argc, char** argv) -> int {
+    ROOT = _derive_root_abs(argv[0], 2);
+
+    ArgSpec[] specs;
+    push(specs, with_default(int_opt("workers", 0, "worker threads / actor workers"), "4"));
+    push(specs, with_default(int_opt("hogs", 0, "CPU-bound tasks (default = workers)"), "0"));
+    push(specs, with_default(str_opt("affinity", 0, "CPU affinity mask, hex"), "F"));
+    push(specs, flag("skip-build", 0, "do not run cargo build"));
+    push(specs, flag("dists", 0, "also sweep the 5 service-time distributions (adds ~85s/round)"));
+    push(specs, with_default(int_opt("rounds", 0, "measured rounds (min-within-round, trimmed mean)"), "3"));
+
+    string_view[] cli = args_view(argc, argv);
+    ArgsResult<ArgResult> parsed = parse_args_strict(cli, specs);
+    if (parsed.tag == ArgsResult<ArgResult>::error) {
+        print(`bench/actor_vs_tokio: {parsed.error}`);
+        print(format_usage("bench/actor_vs_tokio.phorm", specs));
+        return 1;
+    }
+    ArgResult r = parsed.ok;
+
+    const int workers = get_int_or(&r, "workers", 4);
+    int hogs = get_int_or(&r, "hogs", 0);
+    if (hogs <= 0) { hogs = workers; }
+    string mask_hex = get_str_or(r, "affinity", "F");
+    u64 mask = parse_hex_u64(mask_hex);
+    int rounds = get_int_or(&r, "rounds", 3);
+    if (rounds < 1) { rounds = 1; }
+
+    if (!get_flag(&r, "skip-build")) {
+        if (!build_rust()) { return 1; }
+    }
+    if (!exists(rs_exe())) {
+        print(`[actor_vs_tokio] missing {rs_exe()} -- build it first (drop --skip-build).`);
+        return 1;
+    }
+
+    // Clear cached pmods so a stale one cannot make either side look fast, then
+    // pin the clock (turbo capped) -- same hardening bench/native.phorm applies.
+    clear_pmods_in([ROOT + "/scripts", ROOT + "/bench", ROOT + "/scripts/modules" ]);
+    string pinToken = powercfg_pin(mask);
+
+    print("");
+    print("=== Phorm actors vs Rust/tokio ===");
+    print(`  workers={workers}  hogs={hogs}  affinity=0x{mask_hex}  rounds={rounds}`);
+    print("  clock pinned (turbo capped); min-within-round, trimmed mean, CoV%");
+    print("  Phorm: stackful fibers, preempted at loop heads by the compiler.");
+    print("  Tokio: stackless state machines, never preempted.");
+    print("");
+
+    // Opt-in: the sweep adds 5 distributions to EVERY round. A benchmark you
+    // cannot afford to run is one nobody runs.
+    string[] dists;
+    bool doDists = get_flag(&r, "dists");
+    if (doDists) { dists = ["uniform", "normal", "exponential", "pareto", "poisson"]; }
+
+    // Warm-up, discarded. The first invocation of each side pays JIT compile
+    // (Phorm) and cold page-ins (both), which is not what we are measuring.
+    print("  warm-up ...");
+    string[] _wp = run_round(true,  mask, workers, hogs, dists);
+    string[] _wt = run_round(false, mask, workers, hogs, dists);
+
+    umap<string, double[]> data;
+    oset<string> all_tags;
+    for 1..rounds + 1 : rnd {
+        print(`  round {rnd}/{rounds}`);
+        record_round(&data, &all_tags, "phorm", run_round(true,  mask, workers, hogs, dists));
+        record_round(&data, &all_tags, "tokio", run_round(false, mask, workers, hogs, dists));
+    }
+    powercfg_restore(pinToken);
+    print("  clock restored");
+    print("");
+
+    print("-- responsiveness while CPU-bound tasks saturate every worker --");
+    print("  (hogs >= workers, or nothing is contended and both look perfect)");
+    headerS();
+    rowS(&data, "first turn (us)", "phorm.latency.first_turn_us",
+                                   "tokio.latency.rude.first_turn_us");
+    rowS(&data, "completion (us)", "phorm.latency.completion_us",
+                                   "tokio.latency.rude.completion_us");
+    rowS(&data, "p99 turn gap (us)", "phorm.latency.p99", "tokio.latency.rude.p99");
+    rowS(&data, "MAX turn gap (us)", "phorm.latency.max", "tokio.latency.rude.max");
+    print("  tokio POLITE (same hog, yielding by hand every 64 iterations): MAX gap "
+          + to_fixed(stat(&data, "tokio.latency.polite.max", "tokio"), 1) + "us");
+    print("    tokio CAN be responsive here. The difference is that it is the");
+    print("    author's job there and the compiler's job in Phorm -- forget the");
+    print("    yield and the max gap is the rude row.");
+    print("");
+
+    print("-- what a task COSTS (tokio's side of the trade) --");
+    headerS();
+    rowS(&data, "spawn (us/task)", "phorm.spawn.us_per_task", "tokio.spawn.us_per_task");
+    rowS(&data, "live task (bytes)", "phorm.mem.bytes_per_task", "tokio.mem.bytes_per_task");
+    print("  A parked Phorm actor owns a real stack (kActorStackKb, default 16 KB,");
+    print("  rounded up to a power of two). That stack is exactly what makes it");
+    print("  preemptible -- it is the price of the row above, not a defect.");
+    print("");
+
+    print("-- messaging and raw work --");
+    headerS();
+    rowS(&data, "message (us/msg)", "phorm.msgthru.us_per_message",
+                                    "tokio.msgthru.us_per_message");
+    rowS(&data, "work (us/1k iters)", "phorm.throughput.us_per_kiter",
+                                      "tokio.throughput.us_per_kiter");
+    print("  CAVEAT on the work row: NOT a clean scheduler measurement. It mixes");
+    print("  runtime overhead with how well each compiler emits work_unit, and");
+    print("  rustc is LLVM. The codegen half belongs in bench/native.phorm.");
+    print("");
+
+    if (doDists) {
+        // One fixed-size hog cannot show what preemption is worth: non-preemption
+        // hurts in proportion to how VARIABLE service times are. Both sides draw
+        // from the same PRNG with the same seed, so they run the identical
+        // sequence of service times.
+        print("-- responsiveness vs workload SHAPE (same seed, same job sequence) --");
+        print("  us_per_turn is the row to read. Percentiles go BLIND under");
+        print("  starvation: a task that is not running records no samples, so a");
+        print("  fully starved side collapses to one sample and p50 == p99 == max.");
+        print("");
+        for dists : dist {
+            print("  " + pad_right(dist, 22) + pad_left("phorm", 12) + pad_left("tokio rude", 14)
+                       + pad_left("tokio polite", 14));
+            string pp = "phorm.workload." + dist + ".";
+            string tr = "tokio.workload." + dist + ".rude.";
+            string tp = "tokio.workload." + dist + ".polite.";
+            print("    " + pad_right("us_per_turn", 20)
+                         + pad_left(to_fixed(stat(&data, pp + "us_per_turn", "phorm"), 2), 12)
+                         + pad_left(to_fixed(stat(&data, tr + "us_per_turn", "tokio"), 2), 14)
+                         + pad_left(to_fixed(stat(&data, tp + "us_per_turn", "tokio"), 2), 14));
+            print("    " + pad_right("MAX gap (us)", 20)
+                         + pad_left(to_fixed(stat(&data, pp + "max", "phorm"), 1), 12)
+                         + pad_left(to_fixed(stat(&data, tr + "max", "tokio"), 1), 14)
+                         + pad_left(to_fixed(stat(&data, tp + "max", "tokio"), 1), 14));
+            print("    " + pad_right("samples", 20)
+                         + pad_left(to_fixed(stat(&data, pp + "samples", "phorm"), 0), 12)
+                         + pad_left(to_fixed(stat(&data, tr + "samples", "tokio"), 0), 14)
+                         + pad_left(to_fixed(stat(&data, tp + "samples", "tokio"), 0), 14));
+            print("");
+        }
+        print("  poisson is the ARRIVAL process, not a service distribution: a Poisson");
+        print("  process has exponentially distributed inter-arrival times, so that");
+        print("  mode holds service at the mean and draws exponential gaps between");
+        print("  jobs. The pareto tail is clamped at 1000x the mean on BOTH sides --");
+        print("  unclamped, one draw decided the whole run's wall time.");
+        print("");
+    }
+    return 0;
+}

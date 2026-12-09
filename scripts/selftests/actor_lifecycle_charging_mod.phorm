@@ -1,0 +1,50 @@
+// Helper module for actor_lifecycle_charging_selftest: a struct whose own copy constructor and
+// destructor loop. Actor code reaches them through drop and copy glue and a container's push,
+// never by a call it writes, and each must be charged there like any function the actor calls.
+import array;
+
+export int g_lc_copy_spin = 0;   // the copy constructor's loop length
+export int g_lc_drop_spin = 0;   // the destructor's
+
+export struct Spinner {
+    int[] cells;
+    i64 sum;
+};
+
+export function Spinner(int n) -> Spinner {
+    Spinner s;
+    for 0..n : i { push(&s.cells, i); }
+    return s;
+}
+
+export function Spinner(const Spinner* src) -> Spinner {
+    Spinner s;
+    for src.cells : c { push(&s.cells, *c); }
+    i64 acc = 0;
+    for 0..g_lc_copy_spin : i { acc += i64(i) % 7; }
+    s.sum = src.sum + acc;
+    return s;
+}
+
+destructor Spinner {
+    i64 acc = 0;
+    for 0..g_lc_drop_spin : i { acc += i64(i) % 5; }
+    this.sum = acc;
+}
+
+// A payload's, as JsonValue's Obj holds a JsonObject: the enum's copy and drop glue call
+// Spinner's copy constructor and destructor.
+export enum Box {
+    none,
+    one(Spinner)
+};
+
+// A copy and a drop at compile time, through the glue: the module build publishes Spinner's copy
+// constructor and destructor then, and the charging build takes them served, as json's #asserts
+// served JsonObject's (which the build then gave no version).
+function lc_copies_at_comptime() -> bool {
+    const Box a = Box::one(Spinner(3));
+    const Box b = a;
+    return b.tag == Box::one && len(b.one.cells) == 3;
+}
+#assert(lc_copies_at_comptime(), "actor_lifecycle_charging_mod: a Box copies at compile time");

@@ -1,0 +1,70 @@
+// HashMap benchmark - compare with Python dict performance
+
+import rng;
+import umap;     // umap<int,int> -- the hash map this benchmarks
+import string;   // backtick interpolation in the report lines
+
+function main() -> int {
+    umap<int, int> d;
+    int NUM_ITEMS = 10000;
+
+    // Insert benchmark
+    i64 t1 = timer_start();
+    for 0..NUM_ITEMS: i {
+        int k = i;          // range var is size_t; the map is umap<int,int>
+        set(d, k, k * 2);
+    }
+    double insert_us = timer_elapsed_us(t1);
+
+    // Lookup benchmark
+    i64 t2 = timer_start();
+    int found = 0;
+    for 0..50000: j {
+        int key = int(j) % NUM_ITEMS;
+        if (contains(d, key)) {
+            ++found;
+        }
+    }
+    double lookup_us = timer_elapsed_us(t2);
+
+    // Mixed workload - 50% insert, 40% lookup, 10% delete
+    umap<int, int> d2;
+    Rng rg = u64(42);
+    i64 t3 = timer_start();
+    int inserts = 0;
+    int lookups = 0;
+    int deletes = 0;
+
+    for 0..50000: iter {
+        int op = rg.next_int(0, 100);
+        int key = rg.next_int(0, NUM_ITEMS);
+
+        if (op < 50) {
+            // Insert
+            set(d2, key, int(iter));   // range var is size_t; map values are int
+            ++inserts;
+        } else if (op < 90) {
+            // Lookup
+            if (contains(d2, key)) {
+                int val = get(d2, key);
+            }
+            ++lookups;
+        } else {
+            // Delete
+            if (contains(d2, key)) {
+                remove(d2, key);
+            }
+            ++deletes;
+        }
+    }
+    double mixed_us = timer_elapsed_us(t3);
+
+    print(`Insert {NUM_ITEMS} items: {insert_us} us`);
+    print(`Lookup 50000 items: {lookup_us} us (found={found})`);
+    print(`Mixed 50000 ops: {mixed_us} us (ins={inserts}, lkp={lookups}, del={deletes})`);
+    print(`BENCHRESULT hmap_bench.insert {insert_us} us`);
+    print(`BENCHRESULT hmap_bench.lookup {lookup_us} us`);
+    print(`BENCHRESULT hmap_bench.mixed {mixed_us} us`);
+
+    return 0;
+}

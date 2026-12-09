@@ -1,0 +1,378 @@
+// bench/dump_clang_ir.phorm -- dump clang's LLVM IR evolution for a bench kernel.
+//
+// For a kernel with a C/C++ twin in bench/kernels/cpp/<kernel>.cpp, compiles it
+// with clang -O2 and writes, under trace/clang_ir/<kernel>/:
+//   <kernel>.opt.ll        final optimized IR      (-emit-llvm -S)
+//   <kernel>.after_all.txt per-pass evolution      (-mllvm -print-after-all)
+//   <kernel>.after_all_mir.txt  IR + MACHINE-pass evolution   (only with --mir)
+//   <kernel>.mir.s         asm from the --mir run  (only with --mir)
+//   passes_mir.txt         the IR + machine pass sequence      (only with --mir)
+//   passes.txt             the distinct pass sequence
+//   <kernel>.s             final asm               (only with --asm)
+// This makes a mid-end comparison against clang (its ground truth: LoopRotate +
+// IndVarSimplify counted-form, no shared exit merge) reproducible for ANY kernel,
+// not just the hand-written s_find.c.
+//
+// Kernels compile as C by default (unmangled, Phorm-like names + cleaner IR);
+// one that needs C++ (STL etc.) auto-falls-back to -x c++.
+//
+// The clang invocation MIRRORS bench/native.phorm's scalar comparison: the
+// auto-vectorizer is OFF by default (-fno-vectorize -fno-slp-vectorize), because
+// that is how the timing bench compiles the reference columns (Phorm has no
+// vectorizer, so the apples-to-apples comparison is scalar codegen quality). Pass
+// --vec to re-enable it (clang -O2 default) when you specifically want to see the
+// vectorized form. Getting this wrong makes clang look like it wins on SIMD when
+// the real lever is scalar (LSR / unrolling).
+//
+// Usage:
+//   phorm bench/dump_clang_ir.phorm <kernel> [opts]
+//   phorm bench/dump_clang_ir.phorm --list
+// Options:
+//   --func <n[,n2]>  restrict the evolution to these functions (by source name;
+//                    resolved to the real IR symbol so it works when C++-mangled)
+//   --asm            also emit the final .s
+//   --mir            also dump the MACHINE-pass evolution (regalloc, spiller,
+//                    rewriter, machine scheduler). The default dump stops at the
+//                    last IR pass because -print-after-all is paired with
+//                    -emit-llvm; --mir compiles through to .s so the backend
+//                    runs. Needed for any spill/reload PLACEMENT question.
+//   --vec            enable the auto-vectorizer (default: OFF, matching the bench)
+//   -O<N>            optimization level (default -O2)
+//   --cxx            force C++ (skip the C auto-detect)
+//   --target <t>     target triple (default: clang host default)
+//   --root <dir>     repo root (default: derived from argv[0], i.e. THIS worktree)
+//   --clang <exe>    clang to run (default: "clang" on PATH)
+//   --list           list available kernels
+//   -h | --help      this help
+
+import std;
+import process;
+import pipeline;   // _derive_root_abs: resolve THIS worktree, not a hardcoded one
+
+struct ClangOut {
+    int code;      // exit code, or -1 if the process failed to start
+    string out;    // captured stdout
+    string err;    // captured stderr
+};
+
+// Run clang (or any argv) capturing both streams.
+function clang_run(string[]* argv) -> ClangOut {
+    ClangOut c;
+    ProcResult<ProcessResult> r = run(argv, RunOpts());
+    if (r.tag == Result<string, ProcessResult>::error) {
+        c.code = -1;
+        c.err = r.error;
+        return c;
+    }
+    ProcessResult pr = r.ok;
+    c.code = pr.exit_code;
+    c.out = string(begin(pr.stdout), len(pr.stdout));
+    c.err = string(begin(pr.stderr), len(pr.stderr));
+    return c;
+}
+
+// A fresh base argv matching bench/native.phorm's scalar clang compile:
+// `clang -x <lang> <opt> -fno-discard-value-names [-std=c++17] [-fno-vectorize
+// -fno-slp-vectorize] [--target=..]`. Vectorizer OFF unless `vectorize` is set.
+function base_argv(string exe, string lang, string opt, string target, bool vectorize) -> string[] {
+    string[] a;
+    push(a, exe);
+    push(a, string("-x"));
+    push(a, lang);
+    push(a, opt);
+    if (lang == "c++") { push(a, string("-std=c++17")); }   // as the bench compiles it
+    push(a, string("-fno-discard-value-names"));   // keep %-named values readable
+    if (!vectorize) {                              // scalar comparison, like the bench
+        push(a, string("-fno-vectorize"));
+        push(a, string("-fno-slp-vectorize"));
+    }
+    if (len(target) > 0) { push(a, string("--target=") + target); }
+    return a;
+}
+
+// Split a string on ',' (no split() in the string module).
+function split_commas(string s) -> string[] {
+    string[] out;
+    size_t start = 0;
+    size_t n = len(s);
+    for (size_t i = 0; i < n; ++i) {
+        if (charAt(s, i) == ',') {
+            push(out, substr(s, start, i - start));
+            start = i + 1;
+        }
+    }
+    push(out, substr(s, start));
+    return out;
+}
+
+// From an .ll module, find `define ... @<symbol>(` whose <symbol> contains any
+// requested token; return them comma-joined for clang -filter-print-funcs.
+// Handles C (unmangled `s_find`) and C++ (mangled `?s_find@@...`).
+function resolve_symbols(string ir, string[]* tokens) -> string {
+    string[] hits;
+    string marker = "define ";
+    size_t pos = find(ir, marker, size_t(0));
+    while (pos != NPOS) {
+        size_t at = find(ir, '@', pos);
+        size_t eol = find(ir, '\n', pos);
+        if (at != NPOS && (eol == NPOS || at < eol)) {
+            size_t lp = find(ir, '(', at);
+            if (lp != NPOS && (eol == NPOS || lp < eol)) {
+                string sym = substr(ir, at + 1, lp - at - 1);   // between @ and (
+                // strip the quotes LLVM wraps around special-char symbols
+                if (len(sym) >= 2 && charAt(sym, 0) == '"'
+                        && charAt(sym, len(sym) - 1) == '"') {
+                    sym = substr(sym, 1, len(sym) - 2);
+                }
+                for (size_t k = 0; k < len(*tokens); ++k) {
+                    string t = (*tokens)[k];
+                    if (len(t) > 0 && contains(sym, t) && !contains(hits, sym)) {
+                        push(hits, sym);
+                    }
+                }
+            }
+        }
+        pos = find(ir, marker, (eol == NPOS) ? pos + len(marker) : eol);
+    }
+    string joined;
+    for (size_t i = 0; i < len(hits); ++i) {
+        if (i > 0) { joined = joined + ","; }
+        joined = joined + hits[i];
+    }
+    return joined;
+}
+
+// Extract the distinct pass sequence from a -print-after-all dump.
+function pass_sequence(string dump) -> string[] {
+    string[] passes;
+    string marker = "IR Dump After ";
+    size_t pos = find(dump, marker, size_t(0));
+    while (pos != NPOS) {
+        size_t s = pos + len(marker);
+        size_t e = find(dump, ' ', s);   // pass name ends at the next space
+        if (e == NPOS) { break; }
+        string name = substr(dump, s, e - s);
+        if (!contains(passes, name)) { push(passes, name); }
+        pos = find(dump, marker, e);
+    }
+    return passes;
+}
+
+function is_loop_relevant(string p) -> bool {
+    return contains(p, "Loop") || contains(p, "IndVar") || contains(p, "SimplifyCFG")
+        || contains(p, "JumpThread") || contains(p, "Correlated") || contains(p, "LICM");
+}
+
+function list_kernels(string kdir) -> void {
+    print(`kernels with a C/C++ twin in {kdir}:`);
+    FsResult<DirEntry[]> ls = list_dir(kdir);
+    if (ls.tag == Result<string, DirEntry[]>::error) {
+        print(`  (cannot read {kdir}: {ls.error})`);
+        return;
+    }
+    DirEntry[] ents = ls.ok;
+    for ents : e {
+        string nm = e.name;
+        if ((ends_with(nm, ".cpp") || ends_with(nm, ".c")) && !starts_with(nm, "harness")) {
+            size_t dot = find(nm, '.');
+            print(`  {substr(nm, 0, dot)}`);
+        }
+    }
+}
+
+function main(int argc, char** argv) -> int {
+    string[] args;
+    for (int i = 0; i < argc; ++i) { push(args, string(argv[i])); }
+
+    string kernel;
+    string func;
+    string opt = "-O2";
+    string target;
+    // Resolve THIS worktree from argv[0], the way the other bench scripts do. This
+    // was hardcoded to one fixed checkout path, so every run from a sibling worktree
+    // read that worktree's kernel sources and wrote its artifacts into TRUNK's
+    // trace/ -- silently, since the tool prints the relative path it MEANT to use.
+    // `--root` still overrides.
+    string root = _derive_root_abs(argv[0], 2);
+    string clangexe = "clang";
+    bool want_asm = false;
+    bool want_mir = false;
+    bool force_cxx = false;
+    bool do_list = false;
+    bool vectorize = false;   // default OFF to mirror bench/native.phorm's scalar compile
+
+    for (size_t i = 1; i < len(args); ++i) {
+        string a = args[i];
+        if (a == "-h" || a == "--help") { print("see header of bench/dump_clang_ir.phorm"); return 0; }
+        else if (a == "--list") { do_list = true; }
+        else if (a == "--asm") { want_asm = true; }
+        else if (a == "--mir") { want_mir = true; }
+        else if (a == "--vec") { vectorize = true; }
+        else if (a == "--no-vec") { vectorize = false; }
+        else if (a == "--cxx") { force_cxx = true; }
+        else if (a == "--func" && i + 1 < len(args)) { ++i; func = args[i]; }
+        else if (a == "--target" && i + 1 < len(args)) { ++i; target = args[i]; }
+        else if (a == "--root" && i + 1 < len(args)) { ++i; root = args[i]; }
+        else if (a == "--clang" && i + 1 < len(args)) { ++i; clangexe = args[i]; }
+        else if (starts_with(a, "-O")) { opt = a; }
+        else if (starts_with(a, "-")) { print(`error: unknown option {a}`); return 2; }
+        else if (len(kernel) == 0) { kernel = a; }
+        else { print(`error: unexpected argument {a}`); return 2; }
+    }
+
+    // _derive_root_abs returns "" only when argv[0] is relative AND cwd() failed.
+    // Fail loudly rather than fall back to a guess: a wrong root silently reads
+    // another worktree's kernels and writes that worktree's trace/.
+    if (len(root) == 0) {
+        print("error: cannot resolve the worktree root from argv[0] (cwd() failed).");
+        print("       pass --root <dir> explicitly.");
+        return 2;
+    }
+
+    string kdir = root + "/bench/kernels/cpp";
+    if (do_list) { list_kernels(kdir); return 0; }
+    if (len(kernel) == 0) { print("error: no kernel given (try --list)"); return 2; }
+
+    // Resolve the source: a bench kernel name, or a path to a .c/.cpp.
+    string src;
+    string name;
+    if (exists(kernel)) {
+        src = kernel;
+        size_t slash = kernel.rfind('/');
+        string base = (slash == NPOS) ? kernel : substr(kernel, slash + 1);
+        size_t dot = find(base, '.');
+        name = (dot == NPOS) ? base : substr(base, 0, dot);
+    } else {
+        name = kernel;
+        src = kdir + "/" + name + ".cpp";
+        if (!exists(src)) { src = kdir + "/" + name + ".c"; }
+        if (!exists(src)) {
+            print(`error: no C/C++ twin for '{name}' in {kdir}`);
+            list_kernels(kdir);
+            return 1;
+        }
+    }
+
+    string outdir = root + "/trace/clang_ir/" + name;
+    must(mkdir(root + "/trace/clang_ir"));   // succeeds when it already exists
+    must(mkdir(outdir));
+
+    // Language: C for unmangled Phorm-like IR; fall back to C++.
+    string lang = "c";
+    if (force_cxx) {
+        lang = "c++";
+    } else {
+        string[] chk;
+        push(chk, clangexe);
+        push(chk, string("-x")); push(chk, string("c"));
+        push(chk, string("-fsyntax-only")); push(chk, src);
+        ClangOut cr = clang_run(&chk);
+        if (cr.code == -1) { print(`error: cannot run clang ('{clangexe}'): {cr.err}`); return 1; }
+        if (cr.code != 0) { lang = "c++"; }
+    }
+
+    print(`== dump_clang_ir: {name} ==`);
+    print(`  src : bench/kernels/cpp/{name}.{lang == "c" ? "c/cpp" : "cpp"}   (as {lang})`);
+    print(`  opt : {opt}   vectorize={vectorize ? "on" : "off (scalar, matches bench)"}{len(target) > 0 ? "   target=" + target : ""}`);
+    // Print the RESOLVED absolute path, not the relative one it is supposed to be:
+    // the relative form looks correct even when root points at another worktree,
+    // which is exactly how the hardcoded-root bug stayed invisible.
+    print(`  out : {outdir}/`);
+
+    // 1) final optimized IR
+    string optll = outdir + "/" + name + ".opt.ll";
+    string[] a1 = base_argv(clangexe, lang, opt, target, vectorize);
+    push(a1, string("-emit-llvm")); push(a1, string("-S"));
+    push(a1, string("-o")); push(a1, optll);
+    push(a1, src);
+    ClangOut r1 = clang_run(&a1);
+    if (r1.code != 0) { print(`  [err] opt IR compile failed:\n{r1.err}`); return 1; }
+    print(`  [ir ] {name}.opt.ll`);
+
+    // 2) resolve --func to real IR symbols (handles C++ mangling)
+    string filter;
+    if (len(func) > 0) {
+        FsResult<string> fr = read_text(optll);
+        if (fr.tag == Result<string, string>::ok) {
+            string[] toks = split_commas(func);
+            filter = resolve_symbols(fr.ok, &toks);
+        }
+        if (len(filter) == 0) { print(`  [warn] --func '{func}' matched no symbol; dumping ALL`); }
+        else { print(`  [fn ] filter: {filter}`); }
+    }
+
+    // 3) per-pass evolution (-print-after-all -> stderr), optionally filtered
+    string[] a2 = base_argv(clangexe, lang, opt, target, vectorize);
+    push(a2, string("-mllvm")); push(a2, string("-print-after-all"));
+    if (len(filter) > 0) {
+        push(a2, string("-mllvm")); push(a2, string("-filter-print-funcs=") + filter);
+    }
+    push(a2, string("-emit-llvm")); push(a2, string("-S"));
+    push(a2, string("-o")); push(a2, string("-"));   // IR to stdout (discarded)
+    push(a2, src);
+    ClangOut r2 = clang_run(&a2);
+    if (r2.code != 0) { print(`  [err] print-after-all run failed:\n{r2.err}`); return 1; }
+    string after = outdir + "/" + name + ".after_all.txt";
+    must(write_text(after, r2.err));
+
+    string[] passes = pass_sequence(r2.err);
+    string seq;
+    for (size_t i = 0; i < len(passes); ++i) {
+        seq = seq + to_string(i + size_t(1)) + ": " + passes[i] + "\n";
+    }
+    must(write_text(outdir + "/passes.txt", seq));
+    print(`  [evo] {name}.after_all.txt  ({len(passes)} distinct passes{len(filter) > 0 ? ", filtered" : ""})`);
+
+    // 4) optional final asm
+    if (want_asm) {
+        string[] a3 = base_argv(clangexe, lang, opt, target, vectorize);
+        push(a3, string("-S"));
+        push(a3, string("-o")); push(a3, outdir + "/" + name + ".s");
+        push(a3, src);
+        ClangOut r3 = clang_run(&a3);
+        if (r3.code == 0) { print(`  [asm] {name}.s`); }
+    }
+
+    // 5) optional MACHINE-pass evolution.
+    //
+    // Step 3 pairs -print-after-all with `-emit-llvm -S`, which halts before
+    // codegen -- so its dump ends at the last IR pass and contains NO machine
+    // passes at all. Compiling through to .s with the same flag continues into
+    // the backend and prints after each machine pass: Greedy Register
+    // Allocator, Virtual Register Rewriter, PHI elimination, Machine Copy
+    // Propagation, the machine scheduler. That is the only place spill/reload
+    // PLACEMENT is visible, which is where phorm and clang actually diverge.
+    //
+    // Read the traffic AFTER the rewriter, not after Greedy: MIR still prints
+    // virtual registers until VirtRegRewriter runs, so the post-Greedy dump
+    // looks nearly spill-free while the spiller's loads are still %stack.N
+    // references on virtual regs.
+    if (want_mir) {
+        string[] a4 = base_argv(clangexe, lang, opt, target, vectorize);
+        push(a4, string("-mllvm")); push(a4, string("-print-after-all"));
+        if (len(filter) > 0) {
+            push(a4, string("-mllvm")); push(a4, string("-filter-print-funcs=") + filter);
+        }
+        push(a4, string("-S"));
+        push(a4, string("-o")); push(a4, outdir + "/" + name + ".mir.s");
+        push(a4, src);
+        ClangOut r4 = clang_run(&a4);
+        if (r4.code != 0) { print(`  [err] MIR run failed:\n{r4.err}`); return 1; }
+        string mirPath = outdir + "/" + name + ".after_all_mir.txt";
+        must(write_text(mirPath, r4.err));
+        string[] mirPasses = pass_sequence(r4.err);
+        string mseq;
+        for (size_t i = 0; i < len(mirPasses); ++i) {
+            mseq = mseq + to_string(i + size_t(1)) + ": " + mirPasses[i] + "\n";
+        }
+        must(write_text(outdir + "/passes_mir.txt", mseq));
+        print(`  [mir] {name}.after_all_mir.txt  ({len(mirPasses)} distinct passes, IR + machine)`);
+    }
+
+    print("");
+    print("loop/CFG-relevant passes (the strfind-style mid-end read):");
+    for passes : p {
+        if (is_loop_relevant(p)) { print(`  {p}`); }
+    }
+    return 0;
+}

@@ -1,0 +1,14 @@
+{
+    "_comment": "Autobahn fuzzingclient spec. Run via tools/run_autobahn_server.bat which mounts this file at /spec.json inside the docker image and binds /reports to host trace/autobahn-report. The host's :9001 echo server is reached via host.docker.internal — Docker Desktop maps it to the host gateway. Categories 1.*-10.* are RFC 6455 framing/UTF-8/close/limits; 12.*/13.* are permessage-deflate (RFC 7692). The echo server must enable WsConfig.pmd_enabled for 12.*/13.* to round-trip cleanly.",
+    "outdir": "/reports",
+    "servers": [
+        {
+            "agent": "phorm",
+            "url": "ws://host.docker.internal:9001",
+            "options": { "version": 18 }
+        }
+    ],
+    "cases": ["1.*", "2.*", "3.*", "4.*", "5.*", "6.*", "7.*", "9.*", "10.*", "12.*", "13.*"],
+    "exclude-cases": [],
+    "exclude-agent-cases": {}
+}
