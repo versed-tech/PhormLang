@@ -31,20 +31,55 @@ destructor calls and checks ownership statically.
 
 ```phorm
 struct Buffer { string name; u8* data; }
+// A constructor is an ordinary function named after its type...
 function Buffer(const char* name, size_t n) -> Buffer {
     Buffer b; b.name = name; b.data =@ alloc(n); return b;
 }
+// ...and only a destructor has syntax of its own.
 destructor Buffer { free(this.data); print(`freed {this.name}`); }
 
 Buffer a = Buffer("a", 1024);
 Buffer b = Buffer("b", 4096);   // at the end of the scope: "freed b", then "freed a"
 ```
 
+### Copies and destruction, generated
+
+As in C++, the compiler writes the copy constructor and the destructor a struct needs from its
+fields: a struct of strings copies and frees its strings with no code. `= delete` removes the
+copy constructor. A type with its own destructor and no copy constructor cannot be copied at
+all, since a field-by-field copy would free the same memory twice.
+
+```phorm
+struct Person { string name; string[] tags; }   // copied and destroyed field by field
+
+struct Handle { u8* raw; }
+function Handle(Handle* src) -> Handle = delete;   // never copied
+
+Person p = Person{"Ada", ["math"]};
+Person q = p;               // a deep copy: q has its own strings
+Handle h;
+Handle h2 = h;              // error: Handle's copy constructor is deleted
+```
+
+### Universal zero initialization
+
+Every variable starts zeroed, so nothing is ever read uninitialized. A buffer that is about to
+be overwritten opts out with `noinit`, which the compiler refuses for a type with a destructor.
+
+```phorm
+struct Point { double x; double y; }
+
+Point p;                          // every field 0.0
+int[] xs;                         // an empty array, ready to push to
+double<4096> scratch = noinit;    // not zeroed: about to be overwritten
+```
+
 ### Pointers that read like values
 
 A pointer dereferences automatically, and a struct, string or container passed where a pointer
-to it is expected has its address taken for it (auto-ref). Pointer arithmetic, rebinding and
-address comparison are explicit operators: `+@`, `=@`, `==@`.
+to it is expected has its address taken for it (auto-ref). An operator with `@` works on the
+pointer itself: arithmetic (`+@`, `-@`, `++@`, `+=@`), rebinding (`=@`) and address comparison
+(`==@`, `<@`).
 
 ```phorm
 struct Counter { int hits; }
@@ -52,10 +87,11 @@ function record(Counter* c) -> void { ++c.hits; }   // c.hits reads through the 
 
 Counter c;
 record(c);                  // auto-ref: record gets &c
-int[] xs = [10, 20, 30];
+int[] xs = [10, 20, 30, 40];
 int* p = &xs[0];
-p =@ p +@ 2;                // move the pointer: now at xs[2]
-p = 99;                     // write through it: xs[2] is 99
+++@p;                       // the next element: xs[1]
+p +=@ 2;                    // two further: xs[3]
+p = 99;                     // write through it: xs[3] is 99
 ```
 
 ### Generics
@@ -83,13 +119,36 @@ Vec2 v = Vec2{1.0, 2.0} + Vec2{3.0, 4.0};
 v += Vec2{0.5, 0.5};        // auto-ref passes &v: v is {4.5, 6.5}
 ```
 
+### Enums and switch instead of class hierarchies
+
+Phorm has no classes. A value that is one of several kinds is an enum whose variants carry
+their own data, and an operation on it is a function with one `switch`. The values sit in an
+array by value, with no allocation each, and a new variant makes every `switch` that misses it
+a compile error. `scripts/shapes_showcase.phorm` is the whole example, five shapes animated in a
+window.
+
+```phorm
+struct Size { double w; double h; }
+enum Shape : u8 { circle(double), rect(Size) }
+
+function area(Shape s) -> double {
+    switch (s) {
+        case Shape::circle(r): return 3.14159 * r * r;
+        case Shape::rect(sz): return sz.w * sz.h;
+    }
+}
+```
+
 ### Strings and containers from a library
 
 `string`, arrays, hash and ordered maps and sets, deques and more are ordinary Phorm modules,
-not built into the compiler; `import std;` brings them in. String interpolation is a library
-macro too.
+not built into the compiler. `std` is an aggregate: `import std;` brings in all of them, and a
+program can import just the ones it uses instead. String interpolation is a library macro too.
 
 ```phorm
+import string;   // or `import std;`, which brings in every container module at once
+import umap;
+
 umap<string, int> counts;
 for split("the cat and the hat", ' ') : word {
     const string w = word;
@@ -251,6 +310,18 @@ The rest of this file is about building and testing from the source.
 MSBuild PhormLang.sln -p:Configuration=Release -p:Platform=x64
 ```
 
+Without Visual Studio, GCC or Clang for MinGW-w64 build it through CMake and Ninja. GCC must be
+a build with MCF threads (WinLibs has one); builds with POSIX threads free thread-local storage
+before its destructors run, which the runtime cannot work with. Clang is LLVM's, targeting
+`x86_64-w64-windows-gnu` against the same MinGW-w64 headers and libraries, and linking with lld.
+
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=g++
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_CXX_COMPILER_TARGET=x86_64-w64-windows-gnu -DCMAKE_LINKER_TYPE=LLD
+cmake --build build --target phorm conphorm
+```
+
 **Linux:** CMake and a C++20 compiler.
 
 ```
@@ -258,8 +329,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build --target phorm conphorm -j
 ```
 
-The programs land in `x64/Release` on Windows and in `build` on Linux; the commands below
-assume that directory is on your `PATH`.
+The programs land in `x64/Release` for the Visual Studio build and in `build` for a CMake one;
+the commands below assume that directory is on your `PATH`.
 
 ## Running programs
 
