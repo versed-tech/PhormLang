@@ -94,3 +94,6 @@ todo.md
 *.env
 !.env.example
 !*.env.example
+
+# A local tool's cache
+.flywheel/
