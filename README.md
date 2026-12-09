@@ -285,8 +285,10 @@ print(`{c_strlen("hello")}`);   // 5
 An SSA optimizer with loop and SLP vectorization (AVX2 and AVX-512), and an x86-64 encoder
 written for it, used by the JIT and by ahead-of-time compilation to an executable.
 
-The language reference is in `reference/` (LaTeX; build it with `pdflatex phorm-reference.tex`,
-twice for the table of contents).
+The language reference is
+[a PDF with each release](https://github.com/versed-tech/PhormLang/releases/latest/download/phorm-reference.pdf);
+its source is in `reference/` (LaTeX; build it with `pdflatex phorm-reference.tex`, twice for the
+table of contents).
 
 ## Using a release
 
