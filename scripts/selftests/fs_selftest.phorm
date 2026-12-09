@@ -2,6 +2,7 @@
 // exists/remove round-trip (in temp_dir(), cleaned up).
 import fs;
 import string;
+import datetime; // now, seconds: stat's modified time against the clock
 import testkit;  // shared eq_* / ok assertion helpers
 import test_env; // scratch_dir, and current_process_id through process
 
@@ -246,9 +247,22 @@ function main() -> int {
     fails += ok("temp_dir non-empty", len(temp_dir()) > 0);
     string path = join(temp_dir(), `phorm_fs_selftest_{current_process_id()}.tmp`);
 
+    const Instant before = now();
     FsResult<bool> w = write_text(path, "hello fs");
+    const Instant after = now();
     fails += ok("write_text", w.tag == FsResult<bool>::ok);
     fails += ok("exists after write", exists(path));
+
+    // stat: the kind, the size and the last write time, from one system call. The write time is
+    // the file system's clock, which may round, so it is checked to within two seconds.
+    const FsResult<FileInfo> st = stat(path);
+    fails += ok("stat of a file", st.tag == FsResult<FileInfo>::ok && st.ok.is_file && !st.ok.is_dir);
+    fails += eq_i("stat size", st.tag == FsResult<FileInfo>::ok ? int(st.ok.size) : -1, 8);
+    fails += ok("stat modified: when the write happened",
+        st.tag == FsResult<FileInfo>::ok && st.ok.modified >= before - seconds(2) && st.ok.modified <= after + seconds(2));
+    const FsResult<FileInfo> sd = stat(temp_dir());
+    fails += ok("stat of a directory", sd.tag == FsResult<FileInfo>::ok && sd.ok.is_dir && !sd.ok.is_file);
+    fails += ok("stat of nothing is an error", stat(`{path}.absent`).tag == FsResult<FileInfo>::error);
 
     FsResult<string> r = read_text(path);
     fails += ok("read_text", r.tag == FsResult<string>::ok);

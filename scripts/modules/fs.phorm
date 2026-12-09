@@ -64,6 +64,8 @@ const int INVALID_HANDLE = -1;
     extern function CopyFileA(const char* src, const char* dst, int failIfExists) -> int as _CopyFile;
     extern function MoveFileExA(const char* src, const char* dst, int flags) -> int as _MoveFileEx;
     extern function GetFileAttributesA(const char* path) -> int as _GetFileAttributes;
+    // infoLevel 0 (GetFileExInfoStandard) fills a WIN32_FILE_ATTRIBUTE_DATA (see _fs_stat).
+    extern function GetFileAttributesExA(const char* path, int infoLevel, void* info) -> int as _GetFileAttributesEx;
     extern function SetFileAttributesA(const char* path, u32 attrs) -> int as _SetFileAttributes;
     // nBufferLength=0 returns the required size (incl. NUL); otherwise the
     // count of chars written (excl. NUL), or 0 on failure.
@@ -251,7 +253,48 @@ export struct FileInfo {
     bool is_file;
     bool is_dir;
     bool is_readonly;
+    Instant modified;   // the last write, UTC (datetime's Instant: compare, subtract, format)
 };
+
+// stat's one system call per platform, filling the whole FileInfo; false when `path` cannot be read.
+#if (PLATFORM == "Windows")
+// GetFileAttributesEx's WIN32_FILE_ATTRIBUTE_DATA, as u32s: the attributes at [0], the last write
+// time at [5] (low) and [6] (high) as a FILETIME (100 ns ticks since 1601-01-01 UTC), the size at
+// [7] (high) and [8] (low).
+function _fs_stat(const char* path, FileInfo* info) -> bool {
+    u32<9> d;
+    if (_GetFileAttributesEx(path, 0, begin(d)) == 0) { return false; }
+    info.is_dir = (d[0] & u32(FILE_ATTRIBUTE_DIRECTORY)) != 0;
+    info.is_file = !info.is_dir;
+    info.is_readonly = (d[0] & u32(FILE_ATTRIBUTE_READONLY)) != 0;
+    i64 size_hi = d[7];
+    info.size = info.is_file ? (size_hi << 32) | d[8] : 0;
+    i64 ticks = d[6];
+    ticks = (ticks << 32) | d[5];
+    ticks -= 116444736000000000;   // 1601-01-01 to 1970-01-01, in 100 ns ticks
+    i64 secs = ticks / 10000000;
+    i64 rem = ticks % 10000000;
+    if (rem < 0) { --secs; rem += 10000000; }   // before 1970: nanos stay non-negative
+    info.modified.secs = secs;
+    info.modified.nanos = rem * 100;
+    return true;
+}
+#else
+// glibc's x86-64 struct stat (144 bytes): st_mode u32 at 24, st_size i64 at 48, st_mtim at 88
+// (i64 seconds and i64 nanoseconds since 1970-01-01 UTC).
+function _fs_stat(const char* path, FileInfo* info) -> bool {
+    u8<160> st;
+    if (_c_stat(path, begin(st)) != 0) { return false; }
+    const u32 mode = *(u32*(begin(st) +@ 24));
+    info.is_dir = (mode & u32(0xF000)) == u32(0x4000);
+    info.is_file = !info.is_dir;
+    info.is_readonly = _c_access(path, 2) != 0;   // W_OK = 2
+    info.size = info.is_file ? *(i64*(begin(st) +@ 48)) : 0;
+    info.modified.secs = *(i64*(begin(st) +@ 88));
+    info.modified.nanos = *(i64*(begin(st) +@ 96));
+    return true;
+}
+#endif
 
 // ============================================================================
 // Path manipulation (pure string operations, no I/O)
@@ -596,25 +639,10 @@ export function is_file(const string path) -> bool {
 }
 
 export function stat(const string path) -> FsResult<FileInfo> {
-    int attr = _GetFileAttributes(data(path));
-    if (attr == -1) {
+    FileInfo info;
+    unless (_fs_stat(data(path), &info)) {
         string m; m << "path not found: " << path;
         return FsResult<FileInfo>::error(m);
-    }
-    FileInfo info;
-    info.is_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    info.is_file = !info.is_dir;
-    info.is_readonly = (attr & FILE_ATTRIBUTE_READONLY) != 0;
-    if (info.is_file) {
-        File f = file_open(data(path), "rb");
-        if (f.tag == File::handle) {
-            info.size = _file_size(f.handle);
-            file_close(f);
-        } else {
-            info.size = 0;
-        }
-    } else {
-        info.size = 0;
     }
     return FsResult<FileInfo>::ok(info);
 }
