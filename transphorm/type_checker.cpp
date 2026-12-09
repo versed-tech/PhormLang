@@ -15810,14 +15810,19 @@ TypeChecker::BodyContextScope::BodyContextScope(TypeChecker& checker, const Node
 }
 
 TypeChecker::CallableLiteralScope::CallableLiteralScope(TypeChecker& checker, TypeInfo::ConstPointer returnType)
-    : tc(checker), closureReturnType(checker.closureReturnType), blockExprDepth(checker.blockExprDepth) {
+    : tc(checker), closureReturnType(checker.closureReturnType), blockExprDepth(checker.blockExprDepth),
+      runExprReturnType(checker.runExprReturnType_), runExprDepth(checker.runExprDepth_) {
     tc.closureReturnType = returnType;
     tc.blockExprDepth = 0;
+    tc.runExprReturnType_ = nullptr;
+    tc.runExprDepth_ = 0;
 }
 
 TypeChecker::CallableLiteralScope::~CallableLiteralScope() {
     tc.closureReturnType = closureReturnType;
     tc.blockExprDepth = blockExprDepth;
+    tc.runExprReturnType_ = runExprReturnType;
+    tc.runExprDepth_ = runExprDepth;
 }
 
 TypeChecker::BodyContextScope::~BodyContextScope() {

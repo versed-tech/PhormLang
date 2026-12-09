@@ -732,6 +732,21 @@ TEST_CASE("Comptime: a #run reads a buffer an earlier #run computed", "[comptime
     REQUIRE(*result == 0);
 }
 
+// A closure inside a #run returns its own type: its `return` is the closure's, not the block's
+// (it was checked as the block's, "Inconsistent return types in #run block").
+TEST_CASE("Comptime: a closure's return inside a #run is the closure's", "[comptime][run][exec]") {
+    auto result = Runtime().run(R"(
+        import std;
+        const int N = #run {
+            closure(int) -> bool even = closure(int v) -> bool { return v % 2 == 0; };
+            return even(4) ? 40 : 0;
+        };
+        function main() -> int { return N; }
+    )", g_testOptLevel);
+    REQUIRE(result.has_value());
+    REQUIRE(*result == 40);
+}
+
 // A struct with constructors is still plain data: the #run already constructed the value, and
 // fields of plain types own nothing. Refusing it would send `dd<23>` (dd has ctors) to a runtime
 // init, and a later #run would read the table as zeros.

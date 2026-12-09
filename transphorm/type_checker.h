@@ -189,13 +189,16 @@ public:
     };
 
     // A lambda, closure or coroutine literal's body: its returns are its own, so for the
-    // scope's life the closure return type is `returnType` and the block-expression depth
-    // zero (each branch of a `?:` is a block expression, so a literal in one would have every
-    // `return` refused). Both are restored on destruction.
+    // scope's life the closure return type is `returnType`, the block-expression depth zero
+    // (each branch of a `?:` is a block expression, so a literal in one would have every
+    // `return` refused), and no #run block encloses it (a literal inside `#run { ... }` would
+    // have its returns checked as the block's). All are restored on destruction.
     struct CallableLiteralScope {
         TypeChecker& tc;
         TypeInfo::ConstPointer closureReturnType;
         int blockExprDepth;
+        TypeInfo::ConstPointer runExprReturnType;
+        int runExprDepth;
         CallableLiteralScope(TypeChecker& checker, TypeInfo::ConstPointer returnType);
         ~CallableLiteralScope();
         CallableLiteralScope(const CallableLiteralScope&) = delete;
